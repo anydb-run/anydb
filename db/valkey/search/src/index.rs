@@ -388,7 +388,11 @@ impl SearchIndex {
   ) -> Result<()> {
     let handle = Handle::Common(doc.key.to_vec());
     let scope = self.data_key.scope();
-    let write = GinWriteKey::new(GinDocKey::new(scope.tenant_id, scope.db_id), 0, budget);
+    let write = GinWriteKey::new(
+      GinDocKey::new(scope.tenant_id, scope.phys_db.database()),
+      0,
+      budget,
+    );
     for (field_id, spec) in self.record.schema.field_li.iter().enumerate() {
       let field_id =
         u32::try_from(field_id).map_err(|_| Error::Schema(Box::from("field id overflow")))?;

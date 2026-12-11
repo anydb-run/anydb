@@ -6,7 +6,7 @@ use anydb_kv::{CdcPollReq, CdcSource};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_repl::{REPL_SOURCE_TAG, ReplPos, ValkeyReplSource, source_tag};
 use anydb_valkey_store::{
-  ValkeyKeyspace, ValkeyMeta, ValkeyStore, ValkeyType, encode_meta, meta_key,
+  PhysDb, ValkeyKeyspace, ValkeyMeta, ValkeyStore, ValkeyType, encode_meta, meta_key,
 };
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -17,6 +17,10 @@ fn tenant() -> TenantId {
 
 fn db() -> DatabaseId {
   DatabaseId::new(2)
+}
+
+fn phys() -> PhysDb {
+  PhysDb::identity(db().get())
 }
 
 fn string_meta(version: u64, value: &[u8]) -> Vec<u8> {
@@ -45,7 +49,7 @@ fn tagged_batch_lands_physically_and_is_loop_filtered() {
   runtime.block_on(async {
     let cluster = MockCluster::new();
     let mut source = ValkeyReplSource::new(store(&cluster), ReplPos::default());
-    let key = meta_key(tenant(), db(), b"user:1");
+    let key = meta_key(tenant(), phys(), b"user:1");
     let value = string_meta(9, b"persisted");
     let mutation = LogicalMutation {
       op: ChangeOp::Put,
@@ -118,7 +122,7 @@ fn untagged_batch_is_rejected_without_writing() {
   runtime.block_on(async {
     let cluster = MockCluster::new();
     let mut source = ValkeyReplSource::new(store(&cluster), ReplPos::default());
-    let key = meta_key(tenant(), db(), b"user:2");
+    let key = meta_key(tenant(), phys(), b"user:2");
     let value = string_meta(3, b"rejected");
     let mutation = LogicalMutation {
       op: ChangeOp::Put,

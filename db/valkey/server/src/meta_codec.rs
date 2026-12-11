@@ -320,10 +320,10 @@ pub fn cdc_logical_key(key: &[u8]) -> Option<&[u8]> {
   anydb_valkey_store::parse_meta_key(key).map(|view| view.key)
 }
 
-/// Extracts the `(tenant, database)` scope of one physical user key.
+/// Extracts the `(tenant, physical database)` scope of one physical user key.
 #[must_use]
 pub fn user_key_scope(key: &[u8]) -> Option<(TenantId, u64)> {
-  anydb_valkey_store::parse_user_key_scope(key).map(|(tenant, db)| (tenant, db.get()))
+  anydb_valkey_store::parse_user_key_scope(key).map(|(tenant, phys)| (tenant, phys.id()))
 }
 
 /// Encodes a metadata epoch counter in canonical big-endian layout.

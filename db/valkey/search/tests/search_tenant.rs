@@ -1,11 +1,11 @@
 mod common;
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::TenantId;
 use anydb_fts_core::TsConfig;
 use anydb_index::VectorMetric;
 use anydb_kv_mock::MockTiKvClient;
 use anydb_valkey_search::{Document, IndexSchema, ParamBag, SearchEngine, VectorAlgo};
-use anydb_valkey_store::SYS_VALKEY_GC;
+use anydb_valkey_store::{PhysDb, SYS_VALKEY_GC};
 use common::{Fixture, block_on};
 
 type Engine = SearchEngine<MockTiKvClient>;
@@ -47,9 +47,9 @@ fn any_starts_with(key_li: &[Vec<u8>], prefix: &[u8]) -> bool {
 #[test]
 fn same_name_indexes_are_isolated_across_tenant_and_database() {
   let fixture = Fixture::new();
-  let tenant_one = fixture.engine_at(TenantId::new(1), DatabaseId::new(0), 1);
-  let tenant_two = fixture.engine_at(TenantId::new(2), DatabaseId::new(0), 1);
-  let other_db = fixture.engine_at(TenantId::new(1), DatabaseId::new(7), 1);
+  let tenant_one = fixture.engine_at(TenantId::new(1), PhysDb::identity(0), 1);
+  let tenant_two = fixture.engine_at(TenantId::new(2), PhysDb::identity(0), 1);
+  let other_db = fixture.engine_at(TenantId::new(1), PhysDb::identity(7), 1);
   block_on(async {
     for engine in [&tenant_one, &tenant_two, &other_db] {
       engine.create_index(schema()).await.unwrap();

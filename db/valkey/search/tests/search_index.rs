@@ -1,9 +1,9 @@
 mod common;
 
-use anydb_base::{DatabaseId, KeyspaceId, TenantId};
+use anydb_base::{KeyspaceId, TenantId};
 use anydb_fts_core::TsConfig;
 use anydb_valkey_search::{RowScope, SearchCfg, ValkeySearchKey, document_vector, parse_query};
-use anydb_valkey_store::{SubTag, ValkeyKeyspace, sub_key, version_start};
+use anydb_valkey_store::{PhysDb, SubTag, ValkeyKeyspace, sub_key, version_start};
 
 fn cfg() -> SearchCfg {
   SearchCfg::new(TsConfig::Simple)
@@ -13,7 +13,7 @@ fn key() -> ValkeySearchKey {
   let keyspace = ValkeyKeyspace::new(KeyspaceId::new(3).unwrap(), "valkey");
   ValkeySearchKey::new(
     keyspace,
-    RowScope::new(TenantId::new(1), DatabaseId::new(2), 5),
+    RowScope::new(TenantId::new(1), PhysDb::identity(2), 5),
   )
 }
 
@@ -44,7 +44,7 @@ fn builds_the_gin_operator_under_its_logical_prefix() {
 fn document_key_uses_versioned_sub_key_layout() {
   let key = key();
   let doc_key = key.doc_key(9, 17);
-  let versioned = sub_key(TenantId::new(1), DatabaseId::new(2), 5, SubTag::Index, &[]);
+  let versioned = sub_key(TenantId::new(1), PhysDb::identity(2), 5, SubTag::Index, &[]);
   assert!(doc_key.starts_with(&versioned));
   assert!(
     key
@@ -57,6 +57,6 @@ fn document_key_uses_versioned_sub_key_layout() {
   // An index-owned layout moves every data row to its own container version.
   let index_key = key.with_version(77);
   let data_key = index_key.doc_key(9, 17);
-  assert!(data_key.starts_with(&version_start(TenantId::new(1), DatabaseId::new(2), 77)));
+  assert!(data_key.starts_with(&version_start(TenantId::new(1), PhysDb::identity(2), 77)));
   assert!(!data_key.starts_with(&versioned));
 }

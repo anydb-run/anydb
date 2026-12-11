@@ -7,13 +7,13 @@
 
 use core::result::Result as CoreResult;
 
-use anydb_base::{DatabaseId, EngineKind, Error, TenantId, Tso};
+use anydb_base::{EngineKind, Error, TenantId, Tso};
 use anydb_cdc::PipelineCfg;
 use anydb_engine_spi::{
   CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, ReplSourceSpi, ReplicaTag,
 };
 use anydb_kv::{KvClient, MutationEntry, TiKvClient};
-use anydb_valkey_store::{SubTag, ValkeyKeyspace, ValkeyStore, sub_key};
+use anydb_valkey_store::{PhysDb, SubTag, ValkeyKeyspace, ValkeyStore, sub_key};
 use hio_sync::AbortToken;
 
 use crate::error::{Error as ReplError, Result};
@@ -176,11 +176,11 @@ pub const fn pipeline_cfg(start_ts: Tso) -> PipelineCfg {
 pub fn replay_key(
   keyspace: &ValkeyKeyspace,
   tenant_id: TenantId,
-  db_id: DatabaseId,
+  phys_db: PhysDb,
   pos: ReplPos,
 ) -> Vec<u8> {
   let mut payload = Vec::with_capacity(REPL_ID_LEN + 8);
   payload.extend_from_slice(&pos.repl_id);
   payload.extend_from_slice(&pos.offset.to_be_bytes());
-  keyspace.pack(&sub_key(tenant_id, db_id, 0, SubTag::Group, &payload))
+  keyspace.pack(&sub_key(tenant_id, phys_db, 0, SubTag::Group, &payload))
 }

@@ -407,10 +407,11 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
         // Resolve first so a peer rotation is observed before the stat scan.
         self.backend.ensure_db(tenant_id, db_id, false).await?;
         let store = self.backend.open(tenant_id, db_id)?;
-        let (key_cnt, expire_cnt) = store.db_stat().await?;
-        if key_cnt > 0 {
+        let stat = store.db_key_stat().await?;
+        if stat.key_cnt > 0 {
           text.push_str(&format!(
-            "db{db_raw}:keys={key_cnt},expires={expire_cnt},avg_ttl=0\r\n"
+            "db{db_raw}:keys={},expires={},avg_ttl={}\r\n",
+            stat.key_cnt, stat.expire_cnt, stat.avg_ttl_ms
           ));
         }
       }

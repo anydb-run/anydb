@@ -7,11 +7,12 @@
 
 use core::{future::Future, time::Duration};
 
-use anydb_base::{DatabaseId, Result as BaseResult, TenantId, Tso};
+use anydb_base::{Result as BaseResult, TenantId, Tso};
 use anydb_cdc::CdcChange;
 use anydb_engine_spi::{CdcOrigin, ChangeOp};
 use anydb_kv::KvClient;
 use anydb_net::Shutdown;
+use anydb_valkey_store::PhysDb;
 use hio::{Either, select, time::sleep};
 
 use crate::cdc_handle::ValkeyCdcHandle;
@@ -47,10 +48,11 @@ pub const DATA_CDC_RANGE_LI: [CdcRange; 3] = [
 
 /// Metadata interval of one database that holds a blocked consumer.
 #[must_use]
-pub fn meta_cdc_range(tenant_id: TenantId, db_id: DatabaseId) -> (Vec<u8>, Vec<u8>) {
+pub fn meta_cdc_range(tenant_id: TenantId, phys_db: impl Into<PhysDb>) -> (Vec<u8>, Vec<u8>) {
+  let phys_db = phys_db.into();
   (
-    anydb_valkey_store::meta_db_prefix(tenant_id, db_id),
-    anydb_valkey_store::meta_db_end(tenant_id, db_id),
+    anydb_valkey_store::meta_db_prefix(tenant_id, phys_db),
+    anydb_valkey_store::meta_db_end(tenant_id, phys_db),
   )
 }
 

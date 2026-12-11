@@ -5,8 +5,8 @@
 //! without any resident registry. Logical keys stay relative to the API v2
 //! keyspace; the backend injects the physical `x{keyspace}` prefix.
 
-use anydb_base::{DatabaseId, TenantId, WireWriter};
-use anydb_valkey_store::{SubTag, ValkeyKeyspace, sub_key, version_start};
+use anydb_base::{TenantId, WireWriter};
+use anydb_valkey_store::{PhysDb, SubTag, ValkeyKeyspace, sub_key, version_start};
 
 use crate::{
   codec::Reader,
@@ -50,13 +50,13 @@ const TAG_TAG: u8 = b'T';
 /// Cursor state row.
 const CURSOR_TAG: u8 = b'C';
 
-/// Tenant, database and container version owning one search row.
+/// Tenant, physical database and container version owning one search row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RowScope {
   /// Tenant id.
   pub tenant_id: TenantId,
-  /// Database id.
-  pub db_id: DatabaseId,
+  /// Physical database owning the row.
+  pub phys_db: PhysDb,
   /// Container version.
   pub version: u64,
 }
@@ -65,10 +65,10 @@ impl RowScope {
   /// Builds one row scope.
   #[inline]
   #[must_use]
-  pub const fn new(tenant_id: TenantId, db_id: DatabaseId, version: u64) -> Self {
+  pub const fn new(tenant_id: TenantId, phys_db: PhysDb, version: u64) -> Self {
     Self {
       tenant_id,
-      db_id,
+      phys_db,
       version,
     }
   }
@@ -127,7 +127,7 @@ impl ValkeySearchKey {
   /// Versioned logical prefix `v{tid}{did}V{ver}` of one index.
   #[must_use]
   pub fn version_prefix(&self) -> Vec<u8> {
-    version_start(self.scope.tenant_id, self.scope.db_id, self.scope.version)
+    version_start(self.scope.tenant_id, self.scope.phys_db, self.scope.version)
   }
 
   /// Logical prefix of the GIN posting space of one text field.
@@ -320,7 +320,7 @@ impl ValkeySearchKey {
   fn logical_at(&self, version: u64, payload: &[u8]) -> Vec<u8> {
     sub_key(
       self.scope.tenant_id,
-      self.scope.db_id,
+      self.scope.phys_db,
       version,
       SubTag::Index,
       payload,

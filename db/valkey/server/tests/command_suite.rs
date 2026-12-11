@@ -60,16 +60,20 @@ fn hello_negotiates_resp3_and_resp2() {
 }
 
 #[test]
-fn ping_and_select_u64() {
+fn ping_and_select_signed_index() {
   let server = server();
   let mut session = open_session();
   let (out, _) = run(&server, &mut session, &["PING"]);
   assert_eq!(out, b"+PONG\r\n");
   let (out, _) = run(&server, &mut session, &["PING", "hi"]);
   assert_eq!(out, b"$2\r\nhi\r\n");
-  let (out, _) = run(&server, &mut session, &["SELECT", "18446744073709551615"]);
+  let (out, _) = run(&server, &mut session, &["SELECT", "9223372036854775807"]);
   assert_eq!(out, b"+OK\r\n");
-  assert_eq!(session.db_id, DatabaseId::new(u64::MAX));
+  assert_eq!(session.db_id, DatabaseId::new(i64::MAX as u64));
+  // The wire parser accepts only the signed range; a larger or negative
+  // index never reaches the session.
+  let (out, _) = run(&server, &mut session, &["SELECT", "18446744073709551615"]);
+  assert!(text(&out).starts_with("-ERR"));
   let (out, _) = run(&server, &mut session, &["SELECT", "-1"]);
   assert!(text(&out).starts_with("-ERR"));
 }

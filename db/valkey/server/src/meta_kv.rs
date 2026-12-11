@@ -9,7 +9,7 @@ use anydb_base::{
 use anydb_catalog::{CancelAuth, CancelReason, CancelSignal, cancel_signal_prefix};
 use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode, ScanReq, TiKvTxn, TxnCfg};
 use anydb_valkey_store::{
-  Error as StoreError, GcTask, Result as StoreResult, SYS_VALKEY_GC, SYS_VALKEY_GC_END,
+  Error as StoreError, GcTask, PhysDb, Result as StoreResult, SYS_VALKEY_GC, SYS_VALKEY_GC_END,
 };
 use hio::RemoteWake;
 
@@ -386,7 +386,7 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
   /// repeats both fields, so decoding the value yields the exact scope the
   /// background drain must open. This replaces the former per-core touched
   /// database list with the durable queue itself.
-  pub(crate) async fn gc_scope_li(&self, tenant_id: TenantId) -> StoreResult<Vec<DatabaseId>> {
+  pub(crate) async fn gc_scope_li(&self, tenant_id: TenantId) -> StoreResult<Vec<PhysDb>> {
     let mut begin = SYS_VALKEY_GC.to_vec();
     begin.extend_from_slice(&tenant_id.get().to_be_bytes());
     let end = match tenant_id.get().checked_add(1) {
@@ -401,12 +401,12 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
     let pair_li = kv_scan_at_ts(self.client(), begin, &end, ts)
       .await
       .map_err(BaseError::from)?;
-    let mut scope_li: Vec<DatabaseId> = Vec::new();
+    let mut scope_li: Vec<PhysDb> = Vec::new();
     for (_, value) in pair_li {
       let task = GcTask::decode(&value)?;
-      let db_id = DatabaseId::new(task.db_id.get());
-      if !scope_li.contains(&db_id) {
-        scope_li.push(db_id);
+      let phys = task.phys_db()?;
+      if !scope_li.contains(&phys) {
+        scope_li.push(phys);
       }
     }
     Ok(scope_li)
@@ -441,7 +441,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
   /// Returns the number of scopes whose drain failed.
   pub(crate) async fn drain_tenant_gc(&self, tenant_id: TenantId, batch: usize) -> usize {
     let mut failed = 0_usize;
-    let mut drained_phys_li: Vec<DatabaseId> = Vec::new();
+    let mut drained_phys_li: Vec<PhysDb> = Vec::new();
     let db_id_li = match self.backend.db_logical_li(tenant_id).await {
       Ok(db_id_li) => db_id_li,
       Err(_) => return 1,
@@ -452,7 +452,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
         failed = failed.saturating_add(1);
         continue;
       };
-      let phys = DatabaseId::new(entry.phys_db_id);
+      let phys = entry.phys;
       if drained_phys_li.contains(&phys) {
         continue;
       }

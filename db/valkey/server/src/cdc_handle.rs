@@ -252,7 +252,7 @@ impl<B: KvClient + 'static> ValkeyCdcHandle<B> {
     };
     let Some(queue) = self
       .backend
-      .get_cached_queue(meta.tenant_id, DatabaseId::new(meta.db_id.get()))
+      .get_cached_queue(meta.tenant_id, DatabaseId::new(meta.phys_db.id()))
     else {
       return Ok(0);
     };

@@ -8,7 +8,7 @@ use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
 use anydb_kv::{TiKvTxn, TxnCfg};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_search::SearchEngine;
-use anydb_valkey_store::ValkeyKeyspace;
+use anydb_valkey_store::{PhysDb, ValkeyKeyspace};
 
 pub fn block_on<F: Future>(fut: F) -> F::Output {
   let mut fut = pin!(fut);
@@ -37,6 +37,10 @@ pub fn db() -> DatabaseId {
   DatabaseId::new(0)
 }
 
+pub fn phys() -> PhysDb {
+  PhysDb::identity(db().get())
+}
+
 pub struct Fixture {
   pub cluster: MockCluster,
   pub keyspace: ValkeyKeyspace,
@@ -61,18 +65,18 @@ impl Fixture {
   pub fn engine_in(&self, cluster: MockCluster) -> SearchEngine<MockTiKvClient> {
     let codec = self.keyspace.codec().clone();
     let client = MockTiKvClient::new(cluster, codec);
-    SearchEngine::with_scope(client, self.keyspace.clone(), tenant(), db(), 1)
+    SearchEngine::with_scope(client, self.keyspace.clone(), tenant(), phys(), 1)
   }
 
   pub fn engine_at(
     &self,
     tenant_id: TenantId,
-    db_id: DatabaseId,
+    phys_db: PhysDb,
     version: u64,
   ) -> SearchEngine<MockTiKvClient> {
     let codec = self.keyspace.codec().clone();
     let client = MockTiKvClient::new(self.cluster.clone(), codec);
-    SearchEngine::with_scope(client, self.keyspace.clone(), tenant_id, db_id, version)
+    SearchEngine::with_scope(client, self.keyspace.clone(), tenant_id, phys_db, version)
   }
 
   pub fn physical(&self, logical: &[u8]) -> Vec<u8> {
@@ -90,7 +94,7 @@ fn helper_wiring_is_alive() {
   let engine = fixture.engine();
   let other = fixture.engine_in(fixture.cluster.clone());
   let _client = fixture.client();
-  let scoped = fixture.engine_at(TenantId::new(2), DatabaseId::new(3), 1);
+  let scoped = fixture.engine_at(TenantId::new(2), PhysDb::identity(3), 1);
   assert_eq!(tenant().get(), 1);
   assert_eq!(db().get(), 0);
   assert_eq!(block_on(engine.ft_list()).unwrap().len(), 0);

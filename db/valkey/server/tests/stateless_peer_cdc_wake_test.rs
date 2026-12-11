@@ -13,12 +13,12 @@ use std::{
   rc::Rc,
 };
 
-use anydb_base::{DatabaseId, TenantId, Tso};
+use anydb_base::{TenantId, Tso};
 use anydb_cdc::{WatchEvent, WatchKind, WatchPayload};
 use anydb_net::{CoreServer, ListenerCfg, NetListener, Shutdown};
 use anydb_valkey_proto::{Error as RespError, RespDecoder};
 use anydb_valkey_server::{ActiveSessionTable, ValkeyCdcHandle, core_cfg};
-use anydb_valkey_store::meta_key;
+use anydb_valkey_store::{PhysDb, meta_key};
 use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
   net::current_net_core,
@@ -138,7 +138,7 @@ async fn cdc_event_wakes_cross_peer_blpop() {
       sleep(Duration::from_millis(20)).await;
       let push = call_tcp(&mut pusher, &mut buf_push, &[b"RPUSH", b"q", b"v"]).await;
       let event = WatchEvent {
-        payload: WatchPayload::Key(meta_key(TenantId::new(1), DatabaseId::new(5), b"q")),
+        payload: WatchPayload::Key(meta_key(TenantId::new(1), PhysDb::identity(5), b"q")),
         resolved_ts: Tso::ZERO,
         kind: WatchKind::BlockingList,
       };

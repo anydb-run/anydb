@@ -6,7 +6,7 @@ use anydb_frame::Frame;
 use anydb_valkey_proto::{RespDecoder, RespFrame, RespVersion};
 use anydb_valkey_repl::{OutboundCfg, ValkeyCdcEncoder};
 use anydb_valkey_store::{
-  HLL_DENSE_BYTES, SubTag, ValkeyMeta, ValkeyType, chunk_key, encode_meta, hash_field_key,
+  HLL_DENSE_BYTES, PhysDb, SubTag, ValkeyMeta, ValkeyType, chunk_key, encode_meta, hash_field_key,
   meta_key, set_data_key, sub_key, zset_data_key,
 };
 
@@ -20,8 +20,12 @@ pub(crate) fn db() -> DatabaseId {
   DatabaseId::new(2)
 }
 
+pub(crate) fn phys() -> PhysDb {
+  PhysDb::identity(db().get())
+}
+
 pub(crate) fn encoder() -> ValkeyCdcEncoder {
-  ValkeyCdcEncoder::new(OutboundCfg::new(tenant(), db(), VERSION))
+  ValkeyCdcEncoder::new(OutboundCfg::new(tenant(), db(), phys(), VERSION))
 }
 
 /// Encodes one framed list chunk with the given window start offset.
@@ -248,27 +252,27 @@ pub(crate) fn expected_hll_wire(dense: &[u8]) -> Vec<u8> {
 }
 
 pub(crate) fn meta_key_of(key: &[u8]) -> Vec<u8> {
-  meta_key(tenant(), db(), key)
+  meta_key(tenant(), phys(), key)
 }
 
 pub(crate) fn hash_key(version: u64, field: &[u8]) -> Vec<u8> {
-  hash_field_key(tenant(), db(), version, field)
+  hash_field_key(tenant(), phys(), version, field)
 }
 
 pub(crate) fn set_key(version: u64, member: &[u8]) -> Vec<u8> {
-  set_data_key(tenant(), db(), version, member)
+  set_data_key(tenant(), phys(), version, member)
 }
 
 pub(crate) fn zset_key(version: u64, member: &[u8]) -> Vec<u8> {
-  zset_data_key(tenant(), db(), version, member)
+  zset_data_key(tenant(), phys(), version, member)
 }
 
 pub(crate) fn data_key(version: u64, payload: &[u8]) -> Vec<u8> {
-  sub_key(tenant(), db(), version, SubTag::Data, payload)
+  sub_key(tenant(), phys(), version, SubTag::Data, payload)
 }
 
 pub(crate) fn json_chunk_key(version: u64, index: u32) -> Vec<u8> {
-  chunk_key(tenant(), db(), version, index)
+  chunk_key(tenant(), phys(), version, index)
 }
 
 pub(crate) fn put<'a>(key: &'a [u8], value: &'a [u8]) -> LogicalMutation<'a> {

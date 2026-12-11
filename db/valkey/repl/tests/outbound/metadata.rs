@@ -1,10 +1,10 @@
 //! Metadata rows, container learning and anti-loop filtering.
 
-use anydb_base::{DatabaseId, EngineKind, TenantId, Tso};
+use anydb_base::{EngineKind, TenantId, Tso};
 use anydb_engine_spi::{CdcOrigin, ChangeOp, LogicalMutation};
 use anydb_valkey_queue::encode_chunk;
 use anydb_valkey_repl::{Error, source_tag};
-use anydb_valkey_store::{Error as StoreError, ValkeyType};
+use anydb_valkey_store::{Error as StoreError, PhysDb, ValkeyType};
 
 use crate::support::{
   batch, body_meta, cmd, data_key, decode_command_li, delete, encoder, external_meta, hash_key,
@@ -17,7 +17,7 @@ use crate::support::{
 fn filters_foreign_scope_and_emits_select_once() {
   let mut encoder = encoder();
   let owner_key = meta_key_of(b"user:1");
-  let foreign_key = anydb_valkey_store::meta_key(TenantId::new(9), DatabaseId::new(2), b"user:1");
+  let foreign_key = anydb_valkey_store::meta_key(TenantId::new(9), PhysDb::identity(2), b"user:1");
   let system_key = b"SYS_VALKEY_GC\x00\x00\x00\x00\x00\x00\x00\x01";
   let owner_value = string_meta(5, b"hello", 0);
   let foreign_value = string_meta(5, b"foreign", 0);
@@ -447,7 +447,7 @@ fn chunk_rows_from_another_tenant_never_reach_a_chunked_document() {
   let doc = json_payload("{\"a\":1}");
   let value = body_meta(ValkeyType::Json, 77, 1, doc.len() as i64, Vec::new());
   let first = json_chunk_key(77, 0);
-  let foreign = anydb_valkey_store::chunk_key(TenantId::new(9), DatabaseId::new(2), 77, 1);
+  let foreign = anydb_valkey_store::chunk_key(TenantId::new(9), PhysDb::identity(2), 77, 1);
   let mutation_li = [
     put(&key, &value),
     put(&first, doc.as_slice()),

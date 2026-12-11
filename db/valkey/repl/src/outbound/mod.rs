@@ -8,7 +8,7 @@ use anydb_base::{DatabaseId, EngineKind, TenantId};
 use anydb_engine_spi::{ChangeOp, LogicalBatch, LogicalMutation};
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_store::{
-  HASH_ENC_INLINE, JSON_ENC_CHUNKED, JSON_ENC_INLINE, LIST_ENC_INLINE, PhysicalVersionKey,
+  HASH_ENC_INLINE, JSON_ENC_CHUNKED, JSON_ENC_INLINE, LIST_ENC_INLINE, PhysDb, PhysicalVersionKey,
   SET_ENC_INLINE, STRING_ENC_INT64, SubTag, ValkeyMeta, ValkeyType, ZSET_ENC_INLINE, decode_meta,
   parse_meta_key, parse_version_key,
 };
@@ -53,8 +53,10 @@ const ONE_TOKEN: &[u8] = b"1";
 pub struct OutboundCfg {
   /// Tenant exported by the stream.
   pub tenant_id: TenantId,
-  /// Database exported by the stream.
+  /// Logical database reported to the replica by `SELECT`.
   pub db_id: DatabaseId,
+  /// Physical database whose rows the stream exports.
+  pub phys_db: PhysDb,
   /// RESP dialect of the emitted frames.
   pub version: RespVersion,
 }
@@ -63,10 +65,16 @@ impl OutboundCfg {
   /// Builds one projector configuration.
   #[inline]
   #[must_use]
-  pub const fn new(tenant_id: TenantId, db_id: DatabaseId, version: RespVersion) -> Self {
+  pub const fn new(
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    phys_db: PhysDb,
+    version: RespVersion,
+  ) -> Self {
     Self {
       tenant_id,
       db_id,
+      phys_db,
       version,
     }
   }
@@ -447,7 +455,7 @@ impl ValkeyCdcEncoder {
   fn user_meta_key<'a>(&self, key: &'a [u8]) -> Option<&'a [u8]> {
     let parsed = parse_meta_key(key)?;
     self
-      .in_scope(parsed.tenant_id, parsed.db_id)
+      .in_scope(parsed.tenant_id, parsed.phys_db)
       .then_some(parsed.key)
   }
 
@@ -455,13 +463,13 @@ impl ValkeyCdcEncoder {
   fn user_version_key<'a>(&self, key: &'a [u8]) -> Option<PhysicalVersionKey<'a>> {
     let parsed = parse_version_key(key)?;
     self
-      .in_scope(parsed.tenant_id, parsed.db_id)
+      .in_scope(parsed.tenant_id, parsed.phys_db)
       .then_some(parsed)
   }
 
   /// Whether one decoded row belongs to the exported tenant and database.
-  fn in_scope(&self, tenant_id: TenantId, db_id: DatabaseId) -> bool {
-    tenant_id == self.cfg.tenant_id && db_id == self.cfg.db_id
+  fn in_scope(&self, tenant_id: TenantId, phys_db: PhysDb) -> bool {
+    tenant_id == self.cfg.tenant_id && phys_db == self.cfg.phys_db
   }
 }
 

@@ -15,8 +15,8 @@ use anydb_valkey_lua::{FunctionRegistry, ScriptStore};
 use anydb_valkey_queue::{QueueCfg, Result as QueueResult, ValkeyQueue};
 use anydb_valkey_search::{SEARCH_META_VERSION, SearchEngine};
 use anydb_valkey_store::{
-  DbMapCache, DbMapEntry, Error as StoreError, JsonBlobStore, JsonEdit, Result as StoreResult,
-  STRING_CHUNK_BYTES, ValkeyKeyspace, ValkeyStore,
+  DbMapCache, DbMapEntry, Error as StoreError, JsonBlobStore, JsonEdit, PhysDb,
+  Result as StoreResult, STRING_CHUNK_BYTES, ValkeyKeyspace, ValkeyStore,
 };
 use hio::{
   select,
@@ -495,15 +495,21 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
   pub(crate) fn physical_store(
     &self,
     tenant_id: TenantId,
-    phys_db_id: DatabaseId,
+    phys_db: PhysDb,
   ) -> StoreResult<StoreHandle<B>> {
     Ok(Rc::new(
       ValkeyStore::new(
         self.client.clone(),
         self.keyspace.clone(),
         tenant_id,
-        phys_db_id,
+        phys_db.database(),
       )?
+      // The drain only scans and deletes queue rows, so it never opens a
+      // fenced user write transaction and the rotation epoch is irrelevant.
+      .with_db_map(DbMapEntry {
+        phys: phys_db,
+        db_epoch: 0,
+      })
       .with_inline_max_byte(self.inline_max_byte),
     ))
   }
@@ -550,16 +556,16 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
       .db_map
       .resolve(&self.client, &self.keyspace, tenant_id, db_id.get(), record)
       .await?;
-    let phys = DatabaseId::new(entry.phys_db_id);
+    let phys = entry.phys;
     let key = (tenant_id, db_id);
     let stale = self
       .store_map
       .peek(&key)
-      .is_some_and(|store| store.phys_db_id() != phys || store.db_epoch() != entry.db_epoch)
+      .is_some_and(|store| store.phys_db() != phys || store.db_epoch() != entry.db_epoch)
       || self
         .queue_map
         .peek(&key)
-        .is_some_and(|queue| queue.db_id() != phys)
+        .is_some_and(|queue| queue.phys_db() != phys)
       || self.search_map.peek(&key).is_some();
     if stale {
       self.evict_db(tenant_id, db_id);
@@ -569,11 +575,11 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
 
   /// Physical database currently backing one logical database.
   #[inline]
-  fn phys_db(&self, tenant_id: TenantId, db_id: DatabaseId) -> DatabaseId {
+  fn phys_db(&self, tenant_id: TenantId, db_id: DatabaseId) -> PhysDb {
     self
       .db_map
       .get(tenant_id, db_id.get())
-      .map_or(db_id, |entry| DatabaseId::new(entry.phys_db_id))
+      .map_or_else(|| PhysDb::identity(db_id.get()), |entry| entry.phys)
   }
 
   /// Drops every cached engine and the map entry of one logical database.
@@ -633,13 +639,20 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
     };
     // The queue engine keys every list, stream and sorted-set row by the
     // physical database, so a rotation moves its rows with the data plane.
-    let queue = Rc::new(ValkeyQueue::new(
-      self.client.clone(),
-      self.keyspace.clone(),
-      tenant_id,
-      self.phys_db(tenant_id, db_id),
-      cfg,
-    )?);
+    let entry = self
+      .db_map
+      .get(tenant_id, db_id.get())
+      .unwrap_or_else(|| DbMapEntry::identity(db_id.get()));
+    let queue = Rc::new(
+      ValkeyQueue::new(
+        self.client.clone(),
+        self.keyspace.clone(),
+        tenant_id,
+        db_id,
+        cfg,
+      )?
+      .with_db_map(entry),
+    );
     drop(self.queue_map.insert(key, Rc::clone(&queue)));
     Ok(queue)
   }

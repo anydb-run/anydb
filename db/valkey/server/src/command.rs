@@ -322,11 +322,17 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       }
       Ok(CoreCmd::Auth(arg)) => Box::pin(self.cmd_auth(session, arg, out, abort)).await?,
       Ok(CoreCmd::Select(arg)) => {
-        if !self.backend.db_in_range(arg.db) {
+        // The wire parser keeps the full signed range so a negative index is
+        // reported as an out-of-range database instead of a syntax error.
+        let Ok(db) = u64::try_from(arg.db) else {
+          put_err_msg(out, b"DB index is out of range")?;
+          return Ok(SessionControl::Continue);
+        };
+        if !self.backend.db_in_range(db) {
           put_err_msg(out, b"DB index is out of range")?;
           return Ok(SessionControl::Continue);
         }
-        if !session.policy.allows_db(arg.db) {
+        if !session.policy.allows_db(db) {
           put_noperm_reply(out, name)?;
           return Ok(SessionControl::Continue);
         }
@@ -339,10 +345,10 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
         if session.tenant_id().get() != 0 {
           self
             .backend
-            .ensure_db(session.tenant_id(), DatabaseId::new(arg.db), false)
+            .ensure_db(session.tenant_id(), DatabaseId::new(db), false)
             .await?;
         }
-        session.select(arg.db);
+        session.select(db);
         put_ok(out)?;
         SessionControl::Continue
       }

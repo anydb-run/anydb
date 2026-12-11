@@ -9,10 +9,10 @@
 use core::str;
 use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 
-use anydb_base::{DatabaseId, TenantId, TimeoutBudget, WireWriter, tso_physical_ms};
+use anydb_base::{TenantId, TimeoutBudget, WireWriter, tso_physical_ms};
 use anydb_kv::{KvClient, TiKvTxn, TxnCfg};
 use anydb_kv_proto::kvrpcpb::Assertion;
-use anydb_valkey_store::{GcTask, ValkeyKeyspace};
+use anydb_valkey_store::{GcTask, PhysDb, ValkeyKeyspace};
 
 use crate::{
   aggregate::{AggPipeline, AggregateReply, aggregate},
@@ -70,19 +70,19 @@ pub struct SearchEngine<B: KvClient + Clone + 'static> {
 }
 
 impl<B: KvClient + Clone + 'static> SearchEngine<B> {
-  /// Binds the engine to an explicit tenant, database and container version.
+  /// Binds the engine to an explicit tenant, physical database and version.
   #[must_use]
   pub fn with_scope(
     backend: B,
     keyspace: ValkeyKeyspace,
     tenant_id: TenantId,
-    db_id: DatabaseId,
+    phys_db: PhysDb,
     version: u64,
   ) -> Self {
     Self {
       backend,
       keyspace,
-      scope: RowScope::new(tenant_id, db_id, version),
+      scope: RowScope::new(tenant_id, phys_db, version),
       cache: RefCell::new(None),
     }
   }
@@ -175,7 +175,7 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
     schema_gen::bump(&mut txn, &self.key().schema_gen_key()).await?;
     let task = GcTask::new(
       self.scope.tenant_id,
-      self.scope.db_id,
+      self.scope.phys_db,
       version,
       tso_physical_ms(txn.start_ts()),
     );
@@ -200,7 +200,7 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
       let record = IndexRecord::decode(&raw)?;
       let task = GcTask::new(
         self.scope.tenant_id,
-        self.scope.db_id,
+        self.scope.phys_db,
         record.index_version,
         tso_physical_ms(txn.start_ts()),
       );

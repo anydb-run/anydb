@@ -4,7 +4,7 @@ use anydb_fts_core::TsConfig;
 use anydb_index::VectorMetric;
 use anydb_valkey_search::{Document, IndexSchema, ParamBag, VectorAlgo};
 use anydb_valkey_store::{GcTask, ValkeyStore, version_end, version_start};
-use common::{Fixture, begin, block_on, db, tenant};
+use common::{Fixture, begin, block_on, db, phys, tenant};
 
 fn schema() -> IndexSchema {
   let mut schema = IndexSchema::new("idx", TsConfig::Simple).unwrap();
@@ -56,10 +56,10 @@ fn drop_index_enqueues_one_version_task_and_drain_reclaims_it() {
     let record_key = fixture.physical(&engine.key().record_key("idx").unwrap());
     let keep_record = fixture.physical(&engine.key().record_key("keep").unwrap());
     let schema_gen = fixture.physical(&engine.key().schema_gen_key());
-    let drop_begin = fixture.physical(&version_start(tenant(), db(), version));
-    let drop_end = fixture.physical(&version_end(tenant(), db(), version));
-    let keep_begin = fixture.physical(&version_start(tenant(), db(), keep.index_version()));
-    let keep_end = fixture.physical(&version_end(tenant(), db(), keep.index_version()));
+    let drop_begin = fixture.physical(&version_start(tenant(), phys(), version));
+    let drop_end = fixture.physical(&version_end(tenant(), phys(), version));
+    let keep_begin = fixture.physical(&version_start(tenant(), phys(), keep.index_version()));
+    let keep_end = fixture.physical(&version_end(tenant(), phys(), keep.index_version()));
     assert!(range_cnt(&fixture, &drop_begin, &drop_end) > 0);
     assert!(range_cnt(&fixture, &keep_begin, &keep_end) > 0);
 
@@ -176,8 +176,8 @@ fn flush_db_removes_every_search_row_and_invalidates_the_cache() {
     }
     let index = engine.index("idx").await.unwrap();
     let version = index.index_version();
-    let data_begin = fixture.physical(&version_start(tenant(), db(), version));
-    let data_end = fixture.physical(&version_end(tenant(), db(), version));
+    let data_begin = fixture.physical(&version_start(tenant(), phys(), version));
+    let data_end = fixture.physical(&version_end(tenant(), phys(), version));
     assert!(range_cnt(&fixture, &data_begin, &data_end) > 0);
     let record_key = fixture.physical(&engine.key().record_key("idx").unwrap());
     let alias_key = fixture.physical(&engine.key().alias_key("alias").unwrap());
@@ -222,7 +222,7 @@ fn user_container_gc_never_touches_the_search_registry() {
   block_on(async {
     engine.create_index(keep_schema()).await.unwrap();
     let record_key = engine.key().record_key("keep").unwrap();
-    let meta_prefix = sub_key(tenant(), db(), SEARCH_META_VERSION, SubTag::Index, b"");
+    let meta_prefix = sub_key(tenant(), phys(), SEARCH_META_VERSION, SubTag::Index, b"");
     assert!(record_key.starts_with(&meta_prefix));
     let physical_record = fixture.physical(&record_key);
     assert!(value(&fixture, &physical_record).is_some());
