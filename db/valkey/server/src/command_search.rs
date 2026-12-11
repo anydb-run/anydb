@@ -1,46 +1,26 @@
-//! `FT.*` command dispatch and transactional index maintenance hooks.
+//! `FT.*` command dispatch.
 //!
 //! Every command reaches one persisted [`SearchEngine`] scope; the wire layer
-//! only encodes the reply through [`ReplySink`]. The hooks at the bottom keep
-//! the indexes synchronized with Hash and JSON writes: a document is indexed
-//! right after the command that wrote it commits, so the next `FT.SEARCH`
-//! observes the new payload.
+//! only encodes the reply through [`ReplySink`]. The data commands reconcile
+//! the indexes inside their own transaction through
+//! [`crate::search_hook::SearchHook`], so a `FT.SEARCH` observes the payload of
+//! the write that produced it.
 
-use core::{result::Result as CoreResult, str::from_utf8};
+use core::str::from_utf8;
 
-use anydb_base::TimeoutBudget;
 use anydb_kv::KvClient;
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_search::{
   AggValue, AggregateReply, CursorReply, Error as SearchError, FieldValue, IndexInfo, OnKind,
-  ParamBag, ParamValue, RawHashField, SearchIndex, SearchOption, SearchReply,
+  ParamBag, ParamValue, SearchOption, SearchReply,
 };
-use anydb_valkey_store::{Error as StoreError, JsonBlobStore, ValkeyType};
 
 use crate::{
-  backend::{SearchHandle, StoreCtx},
+  backend::StoreCtx,
   command_store::{arity_err, format_f64, parse_i64, syntax_err},
   error::Result,
-  reply::{ReplySink, store_err_body},
+  reply::ReplySink,
 };
-
-/// Index maintenance failure crossing a data command.
-pub(crate) enum IndexError {
-  /// The Valkey store rejected a document row.
-  Store(StoreError),
-  /// The search engine rejected an index or document write.
-  Search(SearchError),
-}
-
-impl IndexError {
-  /// Error body of this failure without the leading `-`.
-  pub(crate) fn body(self) -> Vec<u8> {
-    match self {
-      Self::Store(err) => store_err_body(err),
-      Self::Search(err) => format!("ERR {err}").into_bytes(),
-    }
-  }
-}
 
 /// Executes one `FT.*` command or returns `false` when `name` is not one.
 pub(crate) async fn exec_search_cmd<B: KvClient + 'static>(
@@ -177,18 +157,40 @@ async fn cmd_search<B: KvClient + 'static>(
   }
 }
 
+/// Option names recognized at the top level of `FT.SEARCH`.
+const SEARCH_OPTION_LI: [&str; 15] = [
+  "SORTBY",
+  "LIMIT",
+  "RETURN",
+  "LOAD",
+  "NOCONTENT",
+  "WITHSCORES",
+  "SCORER",
+  "PARAMS",
+  "DIALECT",
+  "INKEYS",
+  "INFIELDS",
+  "NOSTOPWORDS",
+  "VERBATIM",
+  "FILTER",
+  "WITHCURSOR",
+];
+
 /// Splits the raw option tail into UTF-8 tokens and the `PARAMS` byte bag.
 ///
-/// `PARAMS` values are kept as raw bytes so a binary `FLOAT32` vector survives
-/// the wire, while every other option must be UTF-8. The clause is removed from
-/// the token list so `SearchOption::parse` cannot re-bind its value as text.
+/// The grammar is walked structurally: every clause advances by its own arity,
+/// so a `PARAMS` token that is really a `RETURN` field, a `LOAD`/`FILTER`
+/// operand or any other clause payload is never mistaken for the parameter
+/// clause. `PARAMS` values stay raw bytes so a binary `FLOAT32` vector survives
+/// the wire, while every other option must be UTF-8.
 fn parse_search_option(opt_raw: &[Vec<u8>]) -> Option<(Vec<&str>, ParamBag)> {
   let mut opt_li = Vec::with_capacity(opt_raw.len());
   let mut bag = ParamBag::new();
   let mut idx = 0_usize;
   while let Some(token) = opt_raw.get(idx) {
-    if token.eq_ignore_ascii_case(b"PARAMS") {
-      let cnt = usize::try_from(parse_i64(opt_raw.get(idx + 1)?)?).ok()?;
+    let name = text(token)?;
+    if name.eq_ignore_ascii_case("PARAMS") {
+      let cnt = parse_usize_arg(opt_raw.get(idx + 1)?)?;
       if !cnt.is_multiple_of(2) {
         return None;
       }
@@ -205,10 +207,94 @@ fn parse_search_option(opt_raw: &[Vec<u8>]) -> Option<(Vec<&str>, ParamBag)> {
       idx = end;
       continue;
     }
-    opt_li.push(text(token)?);
-    idx += 1;
+    let end = search_clause_end(opt_raw, idx, name)?;
+    let clause = opt_raw.get(idx..end)?;
+    for token in clause {
+      opt_li.push(text(token)?);
+    }
+    idx = end;
   }
   Some((opt_li, bag))
+}
+
+/// One past the last token of the clause starting at `idx`.
+///
+/// An unknown token consumes only itself, so `SearchOption::parse` reports the
+/// precise syntax error instead of this splitter guessing a clause body.
+fn search_clause_end(opt_raw: &[Vec<u8>], idx: usize, name: &str) -> Option<usize> {
+  let len = opt_raw.len();
+  if name.eq_ignore_ascii_case("RETURN") {
+    // `RETURN count token...`; without a count the field list runs until the
+    // next recognized option.
+    return match opt_raw.get(idx + 1) {
+      Some(raw) => match parse_usize_arg(raw) {
+        Some(cnt) => Some(idx.checked_add(2)?.checked_add(cnt)?.min(len)),
+        None => {
+          let mut pos = idx + 1;
+          while pos < len && !is_search_option(&opt_raw[pos]) {
+            pos += 1;
+          }
+          Some(pos)
+        }
+      },
+      None => Some(len),
+    };
+  }
+  if name.eq_ignore_ascii_case("LOAD") {
+    let raw = opt_raw.get(idx + 1)?;
+    if raw.as_slice() == b"*" {
+      return Some(idx + 2);
+    }
+    let cnt = parse_usize_arg(raw)?;
+    return Some(idx.checked_add(2)?.checked_add(cnt)?.min(len));
+  }
+  if name.eq_ignore_ascii_case("INKEYS") || name.eq_ignore_ascii_case("INFIELDS") {
+    let cnt = parse_usize_arg(opt_raw.get(idx + 1)?)?;
+    return Some(idx.checked_add(2)?.checked_add(cnt)?.min(len));
+  }
+  if name.eq_ignore_ascii_case("FILTER") {
+    return Some(idx + 4);
+  }
+  if name.eq_ignore_ascii_case("LIMIT") {
+    return Some(idx + 3);
+  }
+  if name.eq_ignore_ascii_case("SORTBY") {
+    let mut end = idx + 2;
+    if opt_raw
+      .get(end)
+      .is_some_and(|raw| raw.eq_ignore_ascii_case(b"ASC") || raw.eq_ignore_ascii_case(b"DESC"))
+    {
+      end += 1;
+    }
+    return Some(end);
+  }
+  if name.eq_ignore_ascii_case("DIALECT") || name.eq_ignore_ascii_case("SCORER") {
+    return Some(idx + 2);
+  }
+  if name.eq_ignore_ascii_case("WITHCURSOR") {
+    let mut end = idx + 1;
+    while let Some(raw) = opt_raw.get(end) {
+      if raw.eq_ignore_ascii_case(b"COUNT") || raw.eq_ignore_ascii_case(b"MAXIDLE") {
+        end += 2;
+      } else {
+        break;
+      }
+    }
+    return Some(end.min(len));
+  }
+  Some(idx + 1)
+}
+
+/// Whether one raw token starts a recognized `FT.SEARCH` option.
+fn is_search_option(raw: &[u8]) -> bool {
+  SEARCH_OPTION_LI
+    .iter()
+    .any(|name| raw.eq_ignore_ascii_case(name.as_bytes()))
+}
+
+/// Parses one non-negative count argument.
+fn parse_usize_arg(raw: &[u8]) -> Option<usize> {
+  usize::try_from(parse_i64(raw)?).ok()
 }
 
 /// Serves `FT.AGGREGATE index query [pipeline]`.
@@ -472,203 +558,6 @@ fn put_pair(sink: &mut ReplySink<'_>, key: &str, value: &[u8]) -> Result<()> {
   Ok(())
 }
 
-/// Refreshes the search documents of one Hash key.
-///
-/// The per-database schema generation row is read first, so a database without
-/// any search index returns after one small point read instead of scanning the
-/// hash and every registered index. Once an index claims the key, the raw field
-/// bytes go through `on_hash_raw_write`, which decodes binary `FLOAT32` vectors
-/// per index schema, and every returned vector index is flushed after the
-/// commit so no HNSW merge is missed.
-pub(crate) async fn sync_hash_write<B: KvClient + 'static>(
-  ctx: &StoreCtx<'_, B>,
-  key: &[u8],
-) -> CoreResult<(), IndexError> {
-  if !schema_present(ctx).await? {
-    return Ok(());
-  }
-  let store = ctx.open().map_err(IndexError::Store)?;
-  match store.hlen(key).await {
-    Ok(0) => return sync_delete(ctx, key).await,
-    Ok(_) => {}
-    Err(err) => return Err(IndexError::Store(err)),
-  }
-  let engine = ctx.open_search();
-  if matching_index_li(&engine, key, OnKind::Hash)
-    .await?
-    .is_empty()
-  {
-    return Ok(());
-  }
-  let field_li: Vec<RawHashField> = store.hgetall(key).await.map_err(IndexError::Store)?;
-  let mut txn = store.begin_txn().await.map_err(IndexError::Store)?;
-  let flush_li = engine
-    .on_hash_raw_write(&mut txn, key, &field_li)
-    .await
-    .map_err(IndexError::Search)?;
-  txn
-    .commit()
-    .await
-    .map_err(|err| IndexError::Store(StoreError::from(err)))?;
-  flush_named(&engine, &flush_li).await
-}
-
-/// Refreshes the search documents of one JSON key.
-///
-/// The schema generation read keeps the no-index path free of a full document
-/// deserialization; a key claimed by an index is parsed once and written through
-/// the transactional hook, then every touched vector index is flushed.
-pub(crate) async fn sync_json_write<B: KvClient + 'static>(
-  ctx: &StoreCtx<'_, B>,
-  key: &[u8],
-) -> CoreResult<(), IndexError> {
-  if !schema_present(ctx).await? {
-    return Ok(());
-  }
-  let store = ctx.open().map_err(IndexError::Store)?;
-  let doc = match store.json_load(key).await {
-    Ok(Some(doc)) => doc,
-    Ok(None) => return sync_delete(ctx, key).await,
-    Err(StoreError::WrongType) => return Ok(()),
-    Err(err) => return Err(IndexError::Store(err)),
-  };
-  let engine = ctx.open_search();
-  if matching_index_li(&engine, key, OnKind::Json)
-    .await?
-    .is_empty()
-  {
-    return Ok(());
-  }
-  let mut txn = store.begin_txn().await.map_err(IndexError::Store)?;
-  let flush_li = engine
-    .on_json_write(&mut txn, key, doc.as_bytes())
-    .await
-    .map_err(IndexError::Search)?;
-  txn
-    .commit()
-    .await
-    .map_err(|err| IndexError::Store(StoreError::from(err)))?;
-  flush_named(&engine, &flush_li).await
-}
-
-/// Removes one key from every index that claims it.
-///
-/// The removal runs per index through `SearchIndex::remove_key` instead of the
-/// blanket `on_key_delete` hook: a key that was never indexed changes no row,
-/// so the read-only transaction can be dropped before a commit that would lack
-/// a primary key.
-pub(crate) async fn sync_delete<B: KvClient + 'static>(
-  ctx: &StoreCtx<'_, B>,
-  key: &[u8],
-) -> CoreResult<(), IndexError> {
-  if !schema_present(ctx).await? {
-    return Ok(());
-  }
-  let engine = ctx.open_search();
-  let name_li = engine.ft_list().await.map_err(IndexError::Search)?;
-  if name_li.is_empty() {
-    return Ok(());
-  }
-  let store = ctx.open().map_err(IndexError::Store)?;
-  let mut index_li = Vec::with_capacity(name_li.len());
-  for name in name_li {
-    let index = engine.index(&name).await.map_err(IndexError::Search)?;
-    if index.schema().matches_prefix(key) {
-      index_li.push(index);
-    }
-  }
-  if index_li.is_empty() {
-    return Ok(());
-  }
-  let mut txn = store.begin_txn().await.map_err(IndexError::Store)?;
-  let mut changed = false;
-  for index in &index_li {
-    changed |= index
-      .remove_key(&mut txn, key, TimeoutBudget::empty())
-      .await
-      .map_err(IndexError::Search)?;
-  }
-  // An empty transaction has no primary key to commit, so a key that was never
-  // indexed simply drops the read-only transaction.
-  if changed {
-    txn
-      .commit()
-      .await
-      .map_err(|err| IndexError::Store(StoreError::from(err)))?;
-  }
-  for index in &index_li {
-    engine
-      .flush_index(index)
-      .await
-      .map_err(IndexError::Search)?;
-  }
-  Ok(())
-}
-
-/// Refreshes one key according to its current container type.
-pub(crate) async fn sync_key<B: KvClient + 'static>(
-  ctx: &StoreCtx<'_, B>,
-  key: &[u8],
-) -> CoreResult<(), IndexError> {
-  let store = ctx.open().map_err(IndexError::Store)?;
-  match store.type_of(key).await.map_err(IndexError::Store)? {
-    Some(ValkeyType::Hash) => sync_hash_write(ctx, key).await,
-    Some(ValkeyType::Json) => sync_json_write(ctx, key).await,
-    _ => sync_delete(ctx, key).await,
-  }
-}
-
-/// Whether the bound database has ever registered a search index.
-///
-/// The generation row is the same fence the search write hooks consult, so a
-/// missing row proves that no index can claim the key and the caller skips the
-/// record scan entirely.
-async fn schema_present<B: KvClient + 'static>(
-  ctx: &StoreCtx<'_, B>,
-) -> CoreResult<bool, IndexError> {
-  let store = ctx.open().map_err(IndexError::Store)?;
-  let engine = ctx.open_search();
-  let txn = store.begin_txn().await.map_err(IndexError::Store)?;
-  let present = txn
-    .get(&engine.key().schema_gen_key())
-    .await
-    .map_err(|err| IndexError::Store(StoreError::from(err)))?
-    .is_some();
-  Ok(present)
-}
-
-/// Every registered index of `on` that claims `key`.
-async fn matching_index_li<B: KvClient + 'static>(
-  engine: &SearchHandle<B>,
-  key: &[u8],
-  on: OnKind,
-) -> CoreResult<Vec<SearchIndex>, IndexError> {
-  let name_li = engine.ft_list().await.map_err(IndexError::Search)?;
-  let mut index_li = Vec::with_capacity(name_li.len());
-  for name in name_li {
-    let index = engine.index(&name).await.map_err(IndexError::Search)?;
-    if index.on() == on && index.schema().matches_prefix(key) {
-      index_li.push(index);
-    }
-  }
-  Ok(index_li)
-}
-
-/// Flushes the pending HNSW merges of every named index returned by a hook.
-async fn flush_named<B: KvClient + 'static>(
-  engine: &SearchHandle<B>,
-  name_li: &[Box<str>],
-) -> CoreResult<(), IndexError> {
-  for name in name_li {
-    let index = engine.index(name).await.map_err(IndexError::Search)?;
-    engine
-      .flush_index(&index)
-      .await
-      .map_err(IndexError::Search)?;
-  }
-  Ok(())
-}
-
 /// Writes the shared `OK` status.
 fn ok(sink: &mut ReplySink<'_>) -> Result<bool> {
   sink.status(b"OK")?;
@@ -678,13 +567,6 @@ fn ok(sink: &mut ReplySink<'_>) -> Result<bool> {
 /// Writes one search engine error as a RESP error reply.
 pub(crate) fn search_err(sink: &mut ReplySink<'_>, err: SearchError) -> Result<bool> {
   let body = format!("ERR {err}").into_bytes();
-  sink.error_body(&body)?;
-  Ok(true)
-}
-
-/// Writes one index maintenance failure as a RESP error reply.
-pub(crate) fn index_err(sink: &mut ReplySink<'_>, err: IndexError) -> Result<bool> {
-  let body = err.body();
   sink.error_body(&body)?;
   Ok(true)
 }

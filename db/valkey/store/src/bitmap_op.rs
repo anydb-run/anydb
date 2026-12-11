@@ -6,10 +6,12 @@
 //! every source in full. Sources are read before the destination is replaced,
 //! so `BITOP ... dst dst other` keeps working.
 
+use core::result::Result as CoreResult;
+
 use anydb_kv::{KvClient, MutationEntry};
 
 use crate::{
-  Error, Result, ValkeyMeta, ValkeyStore, ValkeyType,
+  Error, NoHook, Result, TxnHook, ValkeyMeta, ValkeyStore, ValkeyType,
   bitmap::BitOp,
   key::{STRING_CHUNK_BYTES, chunk_key},
   meta::{STRING_ENC_CHUNKED, STRING_ENC_INLINE},
@@ -31,8 +33,24 @@ struct Source {
 impl<B: KvClient + 'static> ValkeyStore<B> {
   /// `BITOP`: combines sources into `dst` and returns its byte length.
   pub async fn bit_op(&self, op: BitOp, dst: &[u8], src_li: &[Vec<u8>]) -> Result<u64> {
+    self.bit_op_with_hook(op, dst, src_li, &NoHook).await
+  }
+
+  /// `BITOP` with a secondary-index hook running in the same transaction.
+  pub async fn bit_op_with_hook<H, E>(
+    &self,
+    op: BitOp,
+    dst: &[u8],
+    src_li: &[Vec<u8>],
+    hook: &H,
+  ) -> CoreResult<u64, E>
+  where
+    H: TxnHook<B>,
+    H::Error: From<Error>,
+    E: From<Error> + From<H::Error>,
+  {
     if src_li.is_empty() || (op == BitOp::Not && src_li.len() != 1) {
-      return Err(Error::BadOption);
+      return Err(Error::BadOption.into());
     }
     let txn = self.begin_txn().await?;
     let view = View::Txn(&txn);
@@ -72,7 +90,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       if let Some(meta) = &dst_meta {
         self.push_drop(dst, meta, &mut mutation_li)?;
       }
-      self.finish_txn(txn, mutation_li).await?;
+      self
+        .finish_txn_with_hook(txn, mutation_li, &[dst], hook)
+        .await?;
       return Ok(0);
     }
     let version = self.next_version(&txn, dst_meta.as_ref()).await?;
@@ -99,7 +119,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
             match fetched.next().flatten() {
               Some(raw) => {
                 if raw.len() != expected {
-                  return Err(Error::CorruptChunk);
+                  return Err(Error::CorruptChunk.into());
                 }
                 raw
               }
@@ -158,7 +178,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     if let Some(meta) = &dst_meta {
       self.push_gc(meta, &mut mutation_li)?;
     }
-    self.finish_txn(txn, mutation_li).await?;
-    u64::try_from(max_len).map_err(|_| Error::TooLarge)
+    self
+      .finish_txn_with_hook(txn, mutation_li, &[dst], hook)
+      .await?;
+    Ok(u64::try_from(max_len).map_err(|_| Error::TooLarge)?)
   }
 }

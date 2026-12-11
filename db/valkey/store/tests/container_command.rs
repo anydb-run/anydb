@@ -223,3 +223,26 @@ fn copy_to_db_moves_inline_external_and_replaced_versions_atomically() {
     Err(Error::BadOption)
   ));
 }
+
+#[test]
+fn copy_to_db_pages_a_large_external_container_in_bounded_batches() {
+  let cluster = MockCluster::new();
+  let codec = cluster.codec("anydb").unwrap();
+  let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
+  let src = store_in(&cluster, &keyspace, db());
+  let dst_db = DatabaseId::new(3);
+  let dst = store_in(&cluster, &keyspace, dst_db);
+
+  // 300 external rows of 512 bytes both force the external promotion and
+  // overflow one copy page, so the destination interval is filled by several
+  // bounded pre-commits instead of one wide write set.
+  let value = vec![b'v'; 512];
+  let pair_li: Vec<KeyValue> = (0..300)
+    .map(|idx| (format!("f{idx:03}").into_bytes(), value.clone()))
+    .collect();
+  block_on(src.hset(b"wide", &pair_li)).unwrap();
+
+  assert!(block_on(src.copy_to_db(b"wide", dst_db, b"wide", false)).unwrap());
+  assert_eq!(block_on(dst.hlen(b"wide")).unwrap(), 300);
+  assert_eq!(block_on(dst.hget(b"wide", b"f299")).unwrap(), Some(value));
+}

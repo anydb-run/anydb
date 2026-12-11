@@ -7,11 +7,13 @@
 //! inside the same transaction that replaces the destination key, so a reader
 //! never observes a partial result.
 
+use core::result::Result as CoreResult;
+
 use anydb_kv::KvClient;
 use ihash::HashSet;
 
 use crate::{
-  Error, Result, ValkeyMeta, ValkeyStore,
+  Error, NoHook, Result, TxnHook, ValkeyMeta, ValkeyStore,
   key::{set_data_end, set_data_start},
   set::{set_inline_decode, set_is_inline},
   store::View,
@@ -186,17 +188,62 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
 
   /// `SINTERSTORE`: replaces `dst` with the intersection and returns its size.
   pub async fn sinterstore(&self, dst: &[u8], key_li: &[Vec<u8>]) -> Result<u64> {
-    self.set_store_op(dst, key_li, SetOp::Intersect).await
+    self.sinterstore_with_hook(dst, key_li, &NoHook).await
+  }
+
+  /// `SINTERSTORE` with a secondary-index hook running in the same transaction.
+  pub async fn sinterstore_with_hook<H, E>(
+    &self,
+    dst: &[u8],
+    key_li: &[Vec<u8>],
+    hook: &H,
+  ) -> CoreResult<u64, E>
+  where
+    H: TxnHook<B>,
+    H::Error: From<Error>,
+    E: From<Error> + From<H::Error>,
+  {
+    self.set_store_op(dst, key_li, SetOp::Intersect, hook).await
   }
 
   /// `SUNIONSTORE`: replaces `dst` with the union and returns its size.
   pub async fn sunionstore(&self, dst: &[u8], key_li: &[Vec<u8>]) -> Result<u64> {
-    self.set_store_op(dst, key_li, SetOp::Union).await
+    self.sunionstore_with_hook(dst, key_li, &NoHook).await
+  }
+
+  /// `SUNIONSTORE` with a secondary-index hook running in the same transaction.
+  pub async fn sunionstore_with_hook<H, E>(
+    &self,
+    dst: &[u8],
+    key_li: &[Vec<u8>],
+    hook: &H,
+  ) -> CoreResult<u64, E>
+  where
+    H: TxnHook<B>,
+    H::Error: From<Error>,
+    E: From<Error> + From<H::Error>,
+  {
+    self.set_store_op(dst, key_li, SetOp::Union, hook).await
   }
 
   /// `SDIFFSTORE`: replaces `dst` with the difference and returns its size.
   pub async fn sdiffstore(&self, dst: &[u8], key_li: &[Vec<u8>]) -> Result<u64> {
-    self.set_store_op(dst, key_li, SetOp::Diff).await
+    self.sdiffstore_with_hook(dst, key_li, &NoHook).await
+  }
+
+  /// `SDIFFSTORE` with a secondary-index hook running in the same transaction.
+  pub async fn sdiffstore_with_hook<H, E>(
+    &self,
+    dst: &[u8],
+    key_li: &[Vec<u8>],
+    hook: &H,
+  ) -> CoreResult<u64, E>
+  where
+    H: TxnHook<B>,
+    H::Error: From<Error>,
+    E: From<Error> + From<H::Error>,
+  {
+    self.set_store_op(dst, key_li, SetOp::Diff, hook).await
   }
 
   /// Computes one algebra result in a read transaction.
@@ -217,7 +264,18 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   /// Only the source keys are type checked. The destination may hold any type:
   /// its metadata is deleted and its external rows are queued for GC when the
   /// computed set replaces or empties it.
-  async fn set_store_op(&self, dst: &[u8], key_li: &[Vec<u8>], op: SetOp) -> Result<u64> {
+  async fn set_store_op<H, E>(
+    &self,
+    dst: &[u8],
+    key_li: &[Vec<u8>],
+    op: SetOp,
+    hook: &H,
+  ) -> CoreResult<u64, E>
+  where
+    H: TxnHook<B>,
+    H::Error: From<Error>,
+    E: From<Error> + From<H::Error>,
+  {
     let txn = self.begin_txn().await?;
     let view = View::Txn(&txn);
     let mut mutation_li = Vec::new();
@@ -239,7 +297,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         &mut mutation_li,
       )
       .await?;
-    self.finish_txn(txn, mutation_li).await?;
+    self
+      .finish_txn_with_hook(txn, mutation_li, &[dst], hook)
+      .await?;
     Ok(cnt)
   }
 

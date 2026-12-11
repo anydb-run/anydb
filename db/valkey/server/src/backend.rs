@@ -25,7 +25,7 @@ use hio::{
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
-use crate::{acl::AclPolicy, session::ValkeySession};
+use crate::{acl::AclPolicy, search_hook::SearchHook, session::ValkeySession};
 
 /// Live connection identity and kill handle tracked per worker core.
 pub(crate) struct ActiveSession {
@@ -198,6 +198,20 @@ impl<'a, B: KvClient + 'static> StoreCtx<'a, B> {
     self.backend.open_search(self.tenant_id, self.db_id)
   }
 
+  /// Opens the secondary-index hook of the selected database.
+  #[inline]
+  pub(crate) fn search_hook(&self) -> StoreResult<SearchHook<B>> {
+    self.search_hook_db(self.db_id)
+  }
+
+  /// Opens the secondary-index hook of one explicit database.
+  pub(crate) fn search_hook_db(&self, db_id: DatabaseId) -> StoreResult<SearchHook<B>> {
+    Ok(SearchHook::new(
+      self.backend.open(self.tenant_id, db_id)?,
+      self.backend.open_search(self.tenant_id, db_id),
+    ))
+  }
+
   /// Accumulates one payload write.
   #[inline]
   pub(crate) fn add_written(&self, byte: usize) {
@@ -267,19 +281,30 @@ type QueueHandle<B> = Rc<ValkeyQueue<B>>;
 /// The engine borrows the store through an `Rc`, so the document engine and
 /// the data command family share one deferred expiry queue and one sampling
 /// seed instead of opening a second store per database.
-pub(crate) struct JsonStore<B: KvClient + 'static>(Rc<ValkeyStore<B>>);
+pub(crate) struct JsonStore<B: KvClient + 'static> {
+  store: Rc<ValkeyStore<B>>,
+  engine: SearchHandle<B>,
+}
 
 impl<B: KvClient + 'static> JsonStore<B> {
-  /// Binds the document engine to one cached store.
+  /// Binds the document engine to one cached store and search engine.
   #[inline]
-  pub(crate) fn new(store: Rc<ValkeyStore<B>>) -> Self {
-    Self(store)
+  pub(crate) fn new(store: Rc<ValkeyStore<B>>, engine: SearchHandle<B>) -> Self {
+    Self { store, engine }
+  }
+
+  /// Builds the secondary-index hook of one document edit.
+  fn hook(&self) -> SearchHook<B> {
+    SearchHook::new(Rc::clone(&self.store), Rc::clone(&self.engine))
   }
 }
 
 impl<B: KvClient + 'static> Clone for JsonStore<B> {
   fn clone(&self) -> Self {
-    Self(Rc::clone(&self.0))
+    Self {
+      store: Rc::clone(&self.store),
+      engine: Rc::clone(&self.engine),
+    }
   }
 }
 
@@ -293,7 +318,9 @@ impl<B: KvClient + 'static> JsonBlobStore for JsonStore<B> {
     F: FnOnce(Option<&JsonbDoc>) -> CoreResult<JsonEdit<T>, E>,
     E: From<StoreError>,
   {
-    self.0.json_edit(key, edit)
+    let store = Rc::clone(&self.store);
+    let hook = self.hook();
+    async move { store.json_edit_with_hook(key, &hook, edit).await }
   }
 
   fn json_edit_many<T, E, F>(
@@ -305,18 +332,20 @@ impl<B: KvClient + 'static> JsonBlobStore for JsonStore<B> {
     F: FnOnce(&[Option<JsonbDoc>]) -> CoreResult<(Vec<Option<JsonbDoc>>, T), E>,
     E: From<StoreError>,
   {
-    self.0.json_edit_many(key_li, edit)
+    let store = Rc::clone(&self.store);
+    let hook = self.hook();
+    async move { store.json_edit_many_with_hook(key_li, &hook, edit).await }
   }
 
   fn json_load(&self, key: &[u8]) -> impl Future<Output = StoreResult<Option<JsonbDoc>>> {
-    self.0.json_load(key)
+    self.store.json_load(key)
   }
 
   fn json_load_many(
     &self,
     key_li: &[Vec<u8>],
   ) -> impl Future<Output = StoreResult<Vec<Option<JsonbDoc>>>> {
-    self.0.json_load_many(key_li)
+    self.store.json_load_many(key_li)
   }
 }
 
@@ -472,8 +501,10 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
     if let Some(engine) = self.json_map.get(&(tenant_id, db_id)) {
       return Ok(engine);
     }
+    let search = self.open_search(tenant_id, db_id);
     let engine = Rc::new(JsonEngine::new(JsonStore::new(
       self.open(tenant_id, db_id)?,
+      search,
     )));
     drop(self.json_map.insert((tenant_id, db_id), Rc::clone(&engine)));
     Ok(engine)

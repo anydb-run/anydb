@@ -8,10 +8,12 @@
 //! mutation reads and writes in one optimistic transaction so a concurrent
 //! writer forces a conflict.
 
+use core::result::Result as CoreResult;
+
 use anydb_kv::KvClient;
 
 use crate::{
-  Error, Result, ValkeyMeta, ValkeyStore, ValkeyType,
+  Error, NoHook, Result, TxnHook, ValkeyMeta, ValkeyStore, ValkeyType,
   key::{KeyValue, STRING_CHUNK_BYTES, STRING_MAX_BYTES, chunk_key},
   meta::{STRING_ENC_CHUNKED, STRING_ENC_INT64},
   number::{format_float, normalize_zero, parse_f64, parse_i64},
@@ -204,11 +206,27 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
 
   /// `SET`: writes one string value with optional expiry and existence guards.
   pub async fn set(&self, key: &[u8], value: &[u8], cfg: SetCfg) -> Result<SetOutcome> {
+    self.set_with_hook(key, value, cfg, &NoHook).await
+  }
+
+  /// `SET` with a secondary-index hook running in the same transaction.
+  pub async fn set_with_hook<H, E>(
+    &self,
+    key: &[u8],
+    value: &[u8],
+    cfg: SetCfg,
+    hook: &H,
+  ) -> CoreResult<SetOutcome, E>
+  where
+    H: TxnHook<B>,
+    H::Error: From<Error>,
+    E: From<Error> + From<H::Error>,
+  {
     if cfg.nx && cfg.xx {
-      return Err(Error::BadOption);
+      return Err(Error::BadOption.into());
     }
     if cfg.keep_ttl && cfg.expire.is_some() {
-      return Err(Error::BadOption);
+      return Err(Error::BadOption.into());
     }
     let txn = self.begin_txn().await?;
     let view = View::Txn(&txn);
@@ -221,7 +239,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let old_value = match (&old_meta, cfg.get) {
       (Some(meta), true) => {
         if meta.kind != ValkeyType::String {
-          return Err(Error::WrongType);
+          return Err(Error::WrongType.into());
         }
         Some(self.read_value_view(&view, meta).await?)
       }
@@ -234,7 +252,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       None => None,
     };
     if (cfg.nx && exists) || (cfg.xx && !exists) {
-      self.finish_txn(txn, mutation_li).await?;
+      self
+        .finish_txn_with_hook(txn, mutation_li, &[key], hook)
+        .await?;
       return Ok(SetOutcome {
         applied: false,
         old: old_value,
@@ -244,7 +264,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       if let Some(meta) = &old_meta {
         self.push_drop(key, meta, &mut mutation_li)?;
       }
-      self.finish_txn(txn, mutation_li).await?;
+      self
+        .finish_txn_with_hook(txn, mutation_li, &[key], hook)
+        .await?;
       return Ok(SetOutcome {
         applied: true,
         old: old_value,
@@ -266,7 +288,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       },
       &mut mutation_li,
     )?;
-    self.finish_txn(txn, mutation_li).await?;
+    self
+      .finish_txn_with_hook(txn, mutation_li, &[key], hook)
+      .await?;
     Ok(SetOutcome {
       applied: true,
       old: old_value,
@@ -340,6 +364,16 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
 
   /// `MSET`: writes every pair atomically with no TTL.
   pub async fn mset(&self, pair_li: &[KeyValue]) -> Result<()> {
+    self.mset_with_hook(pair_li, &NoHook).await
+  }
+
+  /// `MSET` with a secondary-index hook running in the same transaction.
+  pub async fn mset_with_hook<H, E>(&self, pair_li: &[KeyValue], hook: &H) -> CoreResult<(), E>
+  where
+    H: TxnHook<B>,
+    H::Error: From<Error>,
+    E: From<Error> + From<H::Error>,
+  {
     let idx_li = pair_last_index_li(pair_li);
     let key_li: Vec<Vec<u8>> = idx_li.iter().map(|idx| pair_li[*idx].0.clone()).collect();
     let txn = self.begin_txn().await?;
@@ -366,11 +400,25 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         &mut mutation_li,
       )?;
     }
-    self.finish_txn(txn, mutation_li).await
+    let key_ref_li: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
+    self
+      .finish_txn_with_hook(txn, mutation_li, &key_ref_li, hook)
+      .await
+      .map_err(E::from)
   }
 
   /// `MSETNX`: writes every pair only when none of the keys exists.
   pub async fn msetnx(&self, pair_li: &[KeyValue]) -> Result<bool> {
+    self.msetnx_with_hook(pair_li, &NoHook).await
+  }
+
+  /// `MSETNX` with a secondary-index hook running in the same transaction.
+  pub async fn msetnx_with_hook<H, E>(&self, pair_li: &[KeyValue], hook: &H) -> CoreResult<bool, E>
+  where
+    H: TxnHook<B>,
+    H::Error: From<Error>,
+    E: From<Error> + From<H::Error>,
+  {
     if pair_li.is_empty() {
       return Ok(true);
     }
@@ -385,7 +433,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       self.push_drop(expired_key, meta, &mut mutation_li)?;
     }
     if meta_li.iter().any(Option::is_some) {
-      self.finish_txn(txn, mutation_li).await?;
+      let key_ref_li: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
+      self
+        .finish_txn_with_hook(txn, mutation_li, &key_ref_li, hook)
+        .await?;
       return Ok(false);
     }
     for idx in idx_li {
@@ -402,7 +453,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         &mut mutation_li,
       )?;
     }
-    self.finish_txn(txn, mutation_li).await?;
+    let key_ref_li: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
+    self
+      .finish_txn_with_hook(txn, mutation_li, &key_ref_li, hook)
+      .await?;
     Ok(true)
   }
 

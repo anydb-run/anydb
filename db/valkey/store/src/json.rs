@@ -13,7 +13,7 @@ use anydb_base::JsonbDoc;
 use anydb_kv::{KvClient, MutationEntry};
 
 use crate::{
-  Error, Result, ValkeyMeta, ValkeyStore, ValkeyType,
+  Error, NoHook, Result, TxnHook, ValkeyMeta, ValkeyStore, ValkeyType,
   key::{STRING_CHUNK_BYTES, STRING_MAX_BYTES, chunk_key},
   meta::encode_meta,
   store::View,
@@ -135,11 +135,18 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     Ok(version)
   }
 
-  /// Applies one document edit inside `txn` and commits the result.
-  async fn json_edit_txn<T, E, F>(&self, key: &[u8], edit: F) -> CoreResult<JsonEdit<T>, E>
+  /// Edits one document and runs `hook` in the same transaction.
+  pub async fn json_edit_with_hook<H, T, E, F>(
+    &self,
+    key: &[u8],
+    hook: &H,
+    edit: F,
+  ) -> CoreResult<JsonEdit<T>, E>
   where
+    H: TxnHook<B>,
+    H::Error: From<Error>,
+    E: From<Error> + From<H::Error>,
     F: FnOnce(Option<&JsonbDoc>) -> CoreResult<JsonEdit<T>, E>,
-    E: From<Error>,
   {
     let txn = self.begin_txn().await?;
     let view = View::Txn(&txn);
@@ -171,24 +178,25 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         }
       }
     }
-    self.finish_txn(txn, mutation_li).await?;
+    self
+      .finish_txn_with_hook(txn, mutation_li, &[key], hook)
+      .await
+      .map_err(E::from)?;
     Ok(JsonEdit { doc: next, value })
   }
-}
 
-impl<B: KvClient + 'static> JsonBlobStore for ValkeyStore<B> {
-  async fn json_edit<T, E, F>(&self, key: &[u8], edit: F) -> CoreResult<JsonEdit<T>, E>
+  /// Edits several documents and runs `hook` in the same transaction.
+  pub async fn json_edit_many_with_hook<H, T, E, F>(
+    &self,
+    key_li: &[Vec<u8>],
+    hook: &H,
+    edit: F,
+  ) -> CoreResult<T, E>
   where
-    F: FnOnce(Option<&JsonbDoc>) -> CoreResult<JsonEdit<T>, E>,
-    E: From<Error>,
-  {
-    self.json_edit_txn(key, edit).await
-  }
-
-  async fn json_edit_many<T, E, F>(&self, key_li: &[Vec<u8>], edit: F) -> CoreResult<T, E>
-  where
+    H: TxnHook<B>,
+    H::Error: From<Error>,
+    E: From<Error> + From<H::Error>,
     F: FnOnce(&[Option<JsonbDoc>]) -> CoreResult<(Vec<Option<JsonbDoc>>, T), E>,
-    E: From<Error>,
   {
     let txn = self.begin_txn().await?;
     let view = View::Txn(&txn);
@@ -235,8 +243,30 @@ impl<B: KvClient + 'static> JsonBlobStore for ValkeyStore<B> {
         }
       }
     }
-    self.finish_txn(txn, mutation_li).await?;
+    let key_ref_li: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
+    self
+      .finish_txn_with_hook(txn, mutation_li, &key_ref_li, hook)
+      .await
+      .map_err(E::from)?;
     Ok(value)
+  }
+}
+
+impl<B: KvClient + 'static> JsonBlobStore for ValkeyStore<B> {
+  async fn json_edit<T, E, F>(&self, key: &[u8], edit: F) -> CoreResult<JsonEdit<T>, E>
+  where
+    F: FnOnce(Option<&JsonbDoc>) -> CoreResult<JsonEdit<T>, E>,
+    E: From<Error>,
+  {
+    self.json_edit_with_hook(key, &NoHook, edit).await
+  }
+
+  async fn json_edit_many<T, E, F>(&self, key_li: &[Vec<u8>], edit: F) -> CoreResult<T, E>
+  where
+    F: FnOnce(&[Option<JsonbDoc>]) -> CoreResult<(Vec<Option<JsonbDoc>>, T), E>,
+    E: From<Error>,
+  {
+    self.json_edit_many_with_hook(key_li, &NoHook, edit).await
   }
 
   async fn json_load(&self, key: &[u8]) -> Result<Option<JsonbDoc>> {

@@ -188,7 +188,7 @@ async fn json_document_family_and_logical_bytes() {
   assert_eq!(text(&out), "*1\r\n:5\r\n");
 
   let (out, _) = run_cmd(&server, &mut session, &arg_li(&["JSON.RESP", "j", "$.ok"])).await;
-  assert_eq!(text(&out), "*1\r\n$5\r\nfalse\r\n");
+  assert_eq!(text(&out), "*1\r\n+false\r\n");
 
   let (out, _) = run_cmd(
     &server,

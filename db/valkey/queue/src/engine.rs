@@ -5,7 +5,10 @@
 //! helpers. What remains here is the per-core waiter registry, the key-wake
 //! inbox and the AutoID cache that only make sense on one worker core.
 
-use core::cell::{Cell, RefCell};
+use core::{
+  cell::{Cell, RefCell},
+  result::Result as CoreResult,
+};
 use std::rc::Rc;
 
 use anydb_autoid::{BoundedAutoIdCache, TiKvAutoIdStore};
@@ -14,8 +17,8 @@ use anydb_cdc::{WatchEvent, WatchKind};
 use anydb_kv::{KvClient, MutationEntry, TiKvTxn};
 pub(crate) use anydb_valkey_store::View;
 use anydb_valkey_store::{
-  SubTag, ValkeyKeyspace, ValkeyMeta, ValkeyStore, ValkeyType, counter_slot_key, hash_data_end,
-  sub_key,
+  Error as StoreError, SubTag, TxnHook, ValkeyKeyspace, ValkeyMeta, ValkeyStore, ValkeyType,
+  counter_slot_key, hash_data_end, sub_key,
 };
 use hio_sync::AbortToken;
 use ihash::{HashMap, HashMapExt, HashSet};
@@ -23,7 +26,7 @@ use ihash::{HashMap, HashMapExt, HashSet};
 use crate::{
   block::{BlockGuard, BlockState},
   cfg::QueueCfg,
-  error::Result,
+  error::{Error, Result},
   wake::{KeyWakeHandle, KeyWakeInbox, WakeSlot},
 };
 
@@ -52,6 +55,25 @@ impl<'a, B: KvClient + 'static> TxnCtx<'a, B> {
   #[inline]
   pub(crate) fn view(&self) -> View<'_, B> {
     View::Txn(self.txn)
+  }
+}
+
+/// No-op hook of a queue command that maintains no secondary index.
+struct NoHook;
+
+impl<B: KvClient + 'static> TxnHook<B> for NoHook {
+  type Error = Error;
+
+  async fn attach<'a>(
+    &'a self,
+    _txn: &'a mut TiKvTxn<B>,
+    _key_li: &'a [&'a [u8]],
+  ) -> CoreResult<Vec<Box<str>>, Error> {
+    Ok(Vec::new())
+  }
+
+  async fn after_commit<'a>(&'a self, _name_li: &'a [Box<str>]) -> CoreResult<(), Error> {
+    Ok(())
   }
 }
 
@@ -381,6 +403,16 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
   /// queue collects them from the group rows and hands every one to the shared
   /// GC queue instead of leaving the sub-rows behind as permanent orphans.
   pub async fn del(&self, key_li: &[Vec<u8>]) -> Result<u64> {
+    self.del_with_hook(key_li, &NoHook).await
+  }
+
+  /// `DEL` with a secondary-index hook running in the same transaction.
+  pub async fn del_with_hook<H, E>(&self, key_li: &[Vec<u8>], hook: &H) -> CoreResult<u64, E>
+  where
+    H: TxnHook<B>,
+    H::Error: From<StoreError>,
+    E: From<Error> + From<StoreError> + From<H::Error>,
+  {
     let mut seen: HashSet<&[u8]> = HashSet::default();
     let mut unique_key_li = Vec::with_capacity(key_li.len());
     for key in key_li {
@@ -404,7 +436,11 @@ impl<B: KvClient + 'static> ValkeyQueue<B> {
       self.drop_container(&mut ctx, key, &meta).await?;
       cnt = cnt.saturating_add(1);
     }
-    self.store.finish_txn(txn, mutation_li).await?;
+    let key_ref_li: Vec<&[u8]> = unique_key_li.iter().map(Vec::as_slice).collect();
+    self
+      .store
+      .finish_txn_with_hook(txn, mutation_li, &key_ref_li, hook)
+      .await?;
     Ok(cnt)
   }
 }

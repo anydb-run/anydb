@@ -6,11 +6,13 @@
 //! source. The `*STORE` forms compute the result inside the same transaction
 //! that replaces the destination, so a reader never observes a partial result.
 
+use core::result::Result as CoreResult;
+
 use anydb_kv::{KvClient, MutationEntry};
 use ihash::{HashMap, HashSet};
 
 use crate::{
-  Error, Result, ValkeyMeta, ValkeyStore,
+  Error, NoHook, Result, TxnHook, ValkeyMeta, ValkeyStore,
   store::View,
   zset::{
     ZAggregate, ZItem, zset_data_end, zset_data_start, zset_inline_decode, zset_is_inline,
@@ -221,9 +223,28 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     weight_li: &[f64],
     aggregate: ZAggregate,
   ) -> Result<u64> {
+    self
+      .zunionstore_with_hook(dst, key_li, weight_li, aggregate, &NoHook)
+      .await
+  }
+
+  /// `ZUNIONSTORE` with a secondary-index hook running in the same transaction.
+  pub async fn zunionstore_with_hook<H, E>(
+    &self,
+    dst: &[u8],
+    key_li: &[Vec<u8>],
+    weight_li: &[f64],
+    aggregate: ZAggregate,
+    hook: &H,
+  ) -> CoreResult<u64, E>
+  where
+    H: TxnHook<B>,
+    H::Error: From<Error>,
+    E: From<Error> + From<H::Error>,
+  {
     zset_weight_check(key_li.len(), weight_li)?;
     self
-      .zset_algebra_store(dst, key_li, weight_li, aggregate, ZSetOp::Union)
+      .zset_algebra_store(dst, key_li, (weight_li, aggregate, ZSetOp::Union), hook)
       .await
   }
 
@@ -235,16 +256,50 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     weight_li: &[f64],
     aggregate: ZAggregate,
   ) -> Result<u64> {
+    self
+      .zinterstore_with_hook(dst, key_li, weight_li, aggregate, &NoHook)
+      .await
+  }
+
+  /// `ZINTERSTORE` with a secondary-index hook running in the same transaction.
+  pub async fn zinterstore_with_hook<H, E>(
+    &self,
+    dst: &[u8],
+    key_li: &[Vec<u8>],
+    weight_li: &[f64],
+    aggregate: ZAggregate,
+    hook: &H,
+  ) -> CoreResult<u64, E>
+  where
+    H: TxnHook<B>,
+    H::Error: From<Error>,
+    E: From<Error> + From<H::Error>,
+  {
     zset_weight_check(key_li.len(), weight_li)?;
     self
-      .zset_algebra_store(dst, key_li, weight_li, aggregate, ZSetOp::Intersect)
+      .zset_algebra_store(dst, key_li, (weight_li, aggregate, ZSetOp::Intersect), hook)
       .await
   }
 
   /// `ZDIFFSTORE`: replaces `dst` with the difference and returns its size.
   pub async fn zdiffstore(&self, dst: &[u8], key_li: &[Vec<u8>]) -> Result<u64> {
+    self.zdiffstore_with_hook(dst, key_li, &NoHook).await
+  }
+
+  /// `ZDIFFSTORE` with a secondary-index hook running in the same transaction.
+  pub async fn zdiffstore_with_hook<H, E>(
+    &self,
+    dst: &[u8],
+    key_li: &[Vec<u8>],
+    hook: &H,
+  ) -> CoreResult<u64, E>
+  where
+    H: TxnHook<B>,
+    H::Error: From<Error>,
+    E: From<Error> + From<H::Error>,
+  {
     self
-      .zset_algebra_store(dst, key_li, &[], ZAggregate::Sum, ZSetOp::Diff)
+      .zset_algebra_store(dst, key_li, (&[], ZAggregate::Sum, ZSetOp::Diff), hook)
       .await
   }
 
@@ -264,14 +319,18 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     Ok(item_li)
   }
 
-  async fn zset_algebra_store(
+  async fn zset_algebra_store<H, E>(
     &self,
     dst: &[u8],
     key_li: &[Vec<u8>],
-    weight_li: &[f64],
-    aggregate: ZAggregate,
-    op: ZSetOp,
-  ) -> Result<u64> {
+    (weight_li, aggregate, op): (&[f64], ZAggregate, ZSetOp),
+    hook: &H,
+  ) -> CoreResult<u64, E>
+  where
+    H: TxnHook<B>,
+    H::Error: From<Error>,
+    E: From<Error> + From<H::Error>,
+  {
     let txn = self.begin_txn().await?;
     let view = View::Txn(&txn);
     let mut mutation_li = Vec::new();
@@ -293,7 +352,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         &mut mutation_li,
       )
       .await?;
-    self.finish_txn(txn, mutation_li).await?;
+    self
+      .finish_txn_with_hook(txn, mutation_li, &[dst], hook)
+      .await?;
     Ok(cnt)
   }
 

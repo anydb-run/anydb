@@ -7,12 +7,12 @@
 //! length field and invalidates it on every add. `PFMERGE` loads every source
 //! through one `batch_get` and takes the maximum register of every input.
 
-use core::slice;
+use core::{result::Result as CoreResult, slice};
 
 use anydb_kv::{KvClient, MutationEntry};
 
 use crate::{
-  Error, Result, ValkeyMeta, ValkeyStore, ValkeyType,
+  Error, NoHook, Result, TxnHook, ValkeyMeta, ValkeyStore, ValkeyType,
   hll::{
     HLL_DENSE_BYTES, HLL_ENC_DENSE, HLL_ENC_SPARSE, HLL_REG_CNT, HllData, hll_estimate,
     hll_merge_into, hll_raw_dense, hll_raw_sparse, hll_sparse_decode, hll_sparse_encode,
@@ -102,6 +102,21 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   /// Every metadata row is read through one `batch_get`; the dense payloads are
   /// inline, so merging never issues a per-source round trip.
   pub async fn pfmerge(&self, dst: &[u8], src_li: &[Vec<u8>]) -> Result<()> {
+    self.pfmerge_with_hook(dst, src_li, &NoHook).await
+  }
+
+  /// `PFMERGE` with a secondary-index hook running in the same transaction.
+  pub async fn pfmerge_with_hook<H, E>(
+    &self,
+    dst: &[u8],
+    src_li: &[Vec<u8>],
+    hook: &H,
+  ) -> CoreResult<(), E>
+  where
+    H: TxnHook<B>,
+    H::Error: From<Error>,
+    E: From<Error> + From<H::Error>,
+  {
     let txn = self.begin_txn().await?;
     let view = View::Txn(&txn);
     let mut key_li = Vec::with_capacity(src_li.len() + 1);
@@ -135,7 +150,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     } else {
       self.hll_push_sparse(dst, version, &pair_li, expire_at_ms, &mut mutation_li)?;
     }
-    self.finish_txn(txn, mutation_li).await
+    self
+      .finish_txn_with_hook(txn, mutation_li, &[dst], hook)
+      .await
+      .map_err(E::from)
   }
 
   /// Loads one HyperLogLog metadata row and validates its encoding.

@@ -25,6 +25,7 @@ mod bitmap_field;
 mod bitmap_op;
 mod container;
 mod container_copy;
+mod container_expire;
 mod counter;
 mod error;
 mod gc;
@@ -40,6 +41,7 @@ mod hash_scan;
 mod hash_ttl;
 mod hll;
 mod hll_command;
+mod hook;
 mod json;
 mod key;
 mod keyspace;
@@ -57,6 +59,7 @@ mod string;
 mod string_chunk;
 mod string_read;
 mod system_key;
+mod txn_read;
 mod zset;
 mod zset_algebra;
 mod zset_bct;
@@ -90,6 +93,7 @@ pub use hash_scan::{
   HSCAN_DEFAULT_COUNT, HSCAN_MAX_COUNT, HSCAN_WORK_FACTOR, HScanCfg, HScanCursor, HScanPage,
 };
 pub use hll::{HLL_DENSE_BYTES, HLL_ENC_DENSE, HLL_ENC_SPARSE, HLL_REG_CNT, HLL_SPARSE_MAX_BYTES};
+pub use hook::{NoHook, TxnHook};
 pub use json::{JSON_ENC_CHUNKED, JSON_ENC_INLINE, JSON_INLINE_MAX_BYTES, JsonBlobStore, JsonEdit};
 pub use key::{
   ByteRange, COUNTER_SHARD_CNT, INLINE_MAX_ITEMS, JSON_TYPE_NAME, KEY_HASH_LEN, KeyValue,

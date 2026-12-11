@@ -10,11 +10,10 @@ use anydb_valkey_store::{
 
 use crate::{
   backend::StoreCtx,
-  command_search::{index_err, sync_delete},
   command_store::{
-    arity_err, cursor_decode, cursor_text, format_f64, integer_reply, parse_f64, parse_i64,
-    parse_lex_bound, parse_mpop, parse_positive_count, parse_score_bound, parse_zset_side,
-    store_err, syntax_err,
+    arity_err, cursor_decode, cursor_text, format_f64, integer_reply, open_hook, parse_f64,
+    parse_i64, parse_lex_bound, parse_mpop, parse_positive_count, parse_score_bound,
+    parse_zset_side, store_err, syntax_err,
   },
   command_zset::wake_pop_waiter,
   error::Result,
@@ -153,16 +152,17 @@ async fn cmd_zrangestore<B: KvClient + 'static>(
     Ok(cnt) => cnt,
     Err(err) => return store_err(sink, err),
   };
-  match handle.zrange_store(dst, src, &by, cfg).await {
+  let Some(hook) = open_hook(ctx, sink)? else {
+    return Ok(true);
+  };
+  match handle
+    .zrange_store_with_hook(dst, src, &by, cfg, &hook)
+    .await
+  {
     Ok(cnt) => {
       add_store_delta(ctx, before, cnt);
       if cnt > 0 {
         wake_pop_waiter(ctx, dst);
-      }
-      // The destination is now a sorted set, so an indexed Hash or JSON
-      // document it replaced must leave the search engine.
-      if let Err(err) = sync_delete(ctx, dst).await {
-        return index_err(sink, err);
       }
       integer_reply(sink, cnt)
     }
@@ -414,15 +414,18 @@ async fn cmd_algebra_store<B: KvClient + 'static>(
     Ok(cnt) => cnt,
     Err(err) => return store_err(sink, err),
   };
+  let Some(hook) = open_hook(ctx, sink)? else {
+    return Ok(true);
+  };
   let res = if diff {
-    handle.zdiffstore(dst, &key_li).await
+    handle.zdiffstore_with_hook(dst, &key_li, &hook).await
   } else if name.eq_ignore_ascii_case(b"ZINTERSTORE") {
     handle
-      .zinterstore(dst, &key_li, &weight_li, aggregate)
+      .zinterstore_with_hook(dst, &key_li, &weight_li, aggregate, &hook)
       .await
   } else {
     handle
-      .zunionstore(dst, &key_li, &weight_li, aggregate)
+      .zunionstore_with_hook(dst, &key_li, &weight_li, aggregate, &hook)
       .await
   };
   match res {
@@ -430,9 +433,6 @@ async fn cmd_algebra_store<B: KvClient + 'static>(
       add_store_delta(ctx, before, cnt);
       if cnt > 0 {
         wake_pop_waiter(ctx, dst);
-      }
-      if let Err(err) = sync_delete(ctx, dst).await {
-        return index_err(sink, err);
       }
       integer_reply(sink, cnt)
     }

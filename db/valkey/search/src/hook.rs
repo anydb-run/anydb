@@ -26,6 +26,24 @@ use crate::{
   schema_gen,
 };
 
+/// Index kinds claiming one document key.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IndexClaim {
+  /// A Hash index claims the key.
+  pub hash: bool,
+  /// A JSON index claims the key.
+  pub json: bool,
+}
+
+impl IndexClaim {
+  /// Whether no registered index claims the key.
+  #[inline]
+  #[must_use]
+  pub const fn is_empty(self) -> bool {
+    !self.hash && !self.json
+  }
+}
+
 /// Encoded width of one `FLOAT32` vector element.
 const F32_BYTES: usize = size_of::<f32>();
 
@@ -142,6 +160,24 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
       }
     }
     Ok(flush_li)
+  }
+
+  /// Index kinds claiming `key`, reusing the cached generation.
+  ///
+  /// A database without any index answers with one point read, and a write
+  /// whose kind no index claims never reads the container payload.
+  pub async fn claim_key(&self, txn: &mut TiKvTxn<B>, key: &[u8]) -> Result<IndexClaim> {
+    let mut claim = IndexClaim::default();
+    for index in self.hook_index_li(txn).await?.iter() {
+      if !index.schema().matches_prefix(key) {
+        continue;
+      }
+      match index.on() {
+        OnKind::Hash => claim.hash = true,
+        OnKind::Json => claim.json = true,
+      }
+    }
+    Ok(claim)
   }
 
   /// Index list of the current generation, rebuilt only when it changed.

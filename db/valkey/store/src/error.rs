@@ -80,6 +80,9 @@ pub enum Error {
   /// A geohash coordinate is outside the WGS-84 indexable area.
   #[error("invalid valkey geohash coordinate")]
   BadGeo,
+  /// A secondary-index hook failed while committing a data command.
+  #[error("valkey search index failed: {0}")]
+  Index(Box<str>),
 }
 
 /// Result alias for Valkey store operations.

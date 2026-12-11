@@ -233,6 +233,19 @@ impl AclPolicy {
     if matched { allow } else { !has_allow }
   }
 
+  /// Whether this policy grants access to every key.
+  ///
+  /// The default user and a user whose only key rule is `~*` reach every key;
+  /// any narrower allow rule or any deny rule keeps the answer conservative.
+  #[must_use]
+  pub fn allows_all_keys(&self) -> bool {
+    self.key_rule_li.is_empty()
+      || self
+        .key_rule_li
+        .iter()
+        .all(|rule| rule.allow && rule.glob.as_slice() == b"*")
+  }
+
   /// Whether `name` is runnable under this policy.
   #[must_use]
   pub fn allows_command(&self, name: &[u8]) -> bool {

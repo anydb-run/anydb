@@ -11,7 +11,6 @@ use crate::{
   command_json::{
     ROOT_PATH, add_written_li, doc_size, int_li, json_err, open, parse_opt_i64, str_li, text,
   },
-  command_search::{index_err, sync_json_write},
   command_store::{arity_err, parse_i64, syntax_err},
   error::Result,
   reply::ReplySink,
@@ -71,10 +70,6 @@ async fn cmd_arr_append<B: KvClient + 'static>(
   match engine.arr_append(key, path, &value_li).await {
     Ok(len) => {
       add_written_li(ctx, &value_li);
-      match sync_json_write(ctx, key).await {
-        Ok(()) => {}
-        Err(err) => return index_err(sink, err),
-      }
       sink.integer(i64::try_from(len).unwrap_or(i64::MAX))?;
       Ok(true)
     }
@@ -141,10 +136,6 @@ async fn cmd_arr_insert<B: KvClient + 'static>(
   match engine.arr_insert(key, path, index, &value_li).await {
     Ok(len) => {
       add_written_li(ctx, &value_li);
-      match sync_json_write(ctx, key).await {
-        Ok(()) => {}
-        Err(err) => return index_err(sink, err),
-      }
       sink.integer(i64::try_from(len).unwrap_or(i64::MAX))?;
       Ok(true)
     }
@@ -201,10 +192,6 @@ async fn cmd_arr_pop<B: KvClient + 'static>(
   match engine.arr_pop(key, path, index).await {
     Ok(Some(text)) => {
       ctx.add_removed(text.len());
-      match sync_json_write(ctx, key).await {
-        Ok(()) => {}
-        Err(err) => return index_err(sink, err),
-      }
       sink.bulk(Some(text.as_bytes()))?;
       Ok(true)
     }
@@ -248,10 +235,6 @@ async fn cmd_arr_trim<B: KvClient + 'static>(
     let delta =
       i64::try_from(after).unwrap_or(i64::MAX) - i64::try_from(before).unwrap_or(i64::MAX);
     ctx.add_logical(delta);
-  }
-  match sync_json_write(ctx, key).await {
-    Ok(()) => {}
-    Err(err) => return index_err(sink, err),
   }
   sink.integer(i64::try_from(len).unwrap_or(i64::MAX))?;
   Ok(true)
