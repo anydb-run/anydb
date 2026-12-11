@@ -8,7 +8,7 @@
 //! it only moves the existing per-batch hand-off allocation, it does not add
 //! a second one.
 
-use core::{cell::RefCell, future::Future, pin::Pin};
+use core::cell::RefCell;
 use std::{collections::VecDeque, mem::size_of, rc::Rc, time::Instant};
 
 use anydb_base::{

@@ -1,4 +1,6 @@
 use core::str::from_utf8;
+#[cfg(debug_assertions)]
+use core::{future::Future, pin::Pin};
 
 use anydb_base::{JsonbDoc, JsonbRef};
 use hipstr::{LocalHipByt, LocalHipStr};
