@@ -4,7 +4,7 @@ use core::{cell::Cell, error, fmt::Debug, net::SocketAddr, str::from_utf8};
 use std::{rc::Rc, thread::Builder};
 
 use anydb::{AnyDbConfig, PgTenantAuth};
-use anydb_base::{DatabaseId, TenantId, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{DatabaseId, NodeId, TenantId, TimeoutBudget, TimeoutCeiling};
 use anydb_cli::{
   cfg::SslMode,
   wire::{ClientCfg, PgClient},
@@ -106,8 +106,8 @@ pub(crate) async fn start_cluster() -> Result<HaCluster, String> {
 pub(crate) async fn start_cluster_with(server_cfg: ServerCfg) -> Result<HaCluster, String> {
   let cfg = AnyDbConfig::default();
   let (mut node_a, cluster) = engine_parts(&cfg).map_err(err_str)?;
-  node_a.node_id = anydb_base::NodeId::new(u64::from(NODE_A))
-    .ok_or_else(|| String::from("node id must be non-zero"))?;
+  node_a.node_id =
+    NodeId::new(u64::from(NODE_A)).ok_or_else(|| String::from("node id must be non-zero"))?;
   node_a.set_core_id(0);
   let engine_a = Rc::new(node_a);
   let (tenant, db, mut role) = engine_a

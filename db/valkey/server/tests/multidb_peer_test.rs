@@ -4,6 +4,7 @@
 //! `SYS_VALKEY_DB_MAP` change. The suite applies exactly those rows, so the
 //! peer must drop its cached physical range and abort a concurrent `WATCH`.
 
+use anydb_valkey_proto::RespFrame;
 #[path = "support/peer.rs"]
 mod peer;
 mod support;
@@ -153,7 +154,7 @@ async fn swapdb_aborts_a_peer_watch_and_flushall_rotates_every_database() {
         .await
         .expect("get after swap")
     ),
-    anydb_valkey_proto::RespFrame::Bulk(Some(b"one"))
+    RespFrame::Bulk(Some(b"one"))
   );
 
   assert_eq!(
@@ -180,7 +181,7 @@ async fn swapdb_aborts_a_peer_watch_and_flushall_rotates_every_database() {
           .await
           .expect("get after flush")
       ),
-      anydb_valkey_proto::RespFrame::Bulk(None)
+      RespFrame::Bulk(None)
     );
   }
   let info_raw = call_tcp(&mut a, &mut buf_a, &[b"INFO", b"keyspace"])

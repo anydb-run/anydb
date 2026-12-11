@@ -6,8 +6,8 @@ use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
 use anydb_kv::{MutationEntry, TiKvTxn, TxnCfg};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
-  DbMapCache, DbMapEntry, Error, SetCfg, ValkeyKeyspace, ValkeyStore, db_map_decode, db_map_encode,
-  db_map_key,
+  DbMapCache, DbMapEntry, Error, Expire, SetCfg, ValkeyKeyspace, ValkeyStore, db_map_decode,
+  db_map_encode, db_map_key,
 };
 use hio::MockRuntime;
 
@@ -143,7 +143,7 @@ fn move_db_carries_external_rows_and_ttl() {
     b"big",
     &payload,
     SetCfg {
-      expire: Some(anydb_valkey_store::Expire::Px(600_000)),
+      expire: Some(Expire::Px(600_000)),
       ..SetCfg::default()
     },
   ))
@@ -182,7 +182,7 @@ fn copy_db_inherits_ttl_and_rows() {
     b"src",
     &payload,
     SetCfg {
-      expire: Some(anydb_valkey_store::Expire::Px(600_000)),
+      expire: Some(Expire::Px(600_000)),
       ..SetCfg::default()
     },
   ))

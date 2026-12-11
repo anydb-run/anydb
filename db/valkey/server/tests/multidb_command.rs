@@ -1,5 +1,6 @@
 //! Sparse multi-database `SELECT`, `MOVE`, `COPY DB`, `SWAPDB`, `FLUSH` and `INFO keyspace`.
 
+use anydb_valkey_server::ValkeyServer;
 mod support;
 
 use std::rc::Rc;
@@ -37,7 +38,7 @@ fn server_with_max(max_databases: u64) -> MockServer {
       .with_max_databases(max_databases),
   );
   let auth = Rc::new(auth_default_nopass());
-  anydb_valkey_server::ValkeyServer::with_backend(auth, backend)
+  ValkeyServer::with_backend(auth, backend)
 }
 
 fn mock_server() -> MockServer {

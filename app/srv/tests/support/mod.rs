@@ -11,7 +11,7 @@ use anydb::{
   AnyDbBuilder, AnyDbInstance, EmbedReplBackend, EmbedSqlSession, EngineCtx, Error, PgTenantAuth,
   TikvOpener, cluster::EmbedClusterHook,
 };
-use anydb_base::{KeyspaceId, Tso};
+use anydb_base::{KeyspaceId, NodeId, Tso};
 use anydb_catalog::MeshLockWake;
 use anydb_kv::KeyspaceCodec;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
@@ -119,7 +119,7 @@ pub fn clone_node(
 ) -> anydb::Result<MockEngine> {
   let wake = Rc::new(MeshLockWake::new()?);
   let mut node = EngineCtx::from_backend_with_wake(engine.backend.clone(), cfg, node_id, wake)?;
-  node.node_id = anydb_base::NodeId::new(u64::from(node_id))
+  node.node_id = NodeId::new(u64::from(node_id))
     .ok_or_else(|| Error::Config(String::from("node id must be non-zero")))?;
   node.set_core_id(0);
   Ok(node)

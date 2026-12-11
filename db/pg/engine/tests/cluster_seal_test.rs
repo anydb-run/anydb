@@ -1,5 +1,6 @@
 //! Cluster activity, advisory, cancel and notification loop of the embedded engine.
 
+use anydb_base::NodeId;
 mod support;
 use std::{error, rc::Rc, thread::Builder, time::Instant};
 
@@ -34,7 +35,7 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 
 /// Wraps a non-zero raw node id for the tests that pin one explicitly.
 fn node_id(raw: u64) -> anydb_base::NodeId {
-  anydb_base::NodeId::new(raw).expect("non-zero node id")
+  NodeId::new(raw).expect("non-zero node id")
 }
 
 /// Stack size for the SQL execution chain in debug builds.
