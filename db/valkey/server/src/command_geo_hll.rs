@@ -1,10 +1,14 @@
 //! Valkey HyperLogLog and geospatial command dispatch over [`ValkeyStore`].
 
 use anydb_kv::KvClient;
-use anydb_valkey_store::{GeoAddCfg, GeoFrom, GeoItem, GeoSearchCfg, GeoShape, GeoSort, GeoUnit};
+use anydb_valkey_store::{
+  GeoAddCfg, GeoFrom, GeoItem, GeoSearchCfg, GeoShape, GeoSort, GeoUnit, HLL_DENSE_BYTES,
+  ValkeyType,
+};
 
 use crate::{
   backend::StoreCtx,
+  command_search::{index_err, sync_delete},
   command_store::{
     arity_err, bool_reply, format_f64, integer_reply, parse_f64, parse_i64, store_err, syntax_err,
   },
@@ -12,6 +16,9 @@ use crate::{
   error::Result,
   reply::ReplySink,
 };
+
+/// Approximate logical payload bytes of one stored geo member.
+const GEO_MEMBER_BYTE_EST: usize = 16;
 
 /// Executes one HLL or geo command or returns `false` when `name` is not one.
 pub(crate) async fn exec_geo_hll_cmd<B: KvClient + 'static>(
@@ -62,8 +69,24 @@ pub(crate) async fn exec_geo_hll_cmd<B: KvClient + 'static>(
       Ok(handle) => handle,
       Err(err) => return store_err(sink, err),
     };
+    // A HyperLogLog is not a plain string container, so its payload is bounded
+    // by the dense register array rather than by `STRLEN`.
+    let before = match handle.type_of(dst).await {
+      Ok(Some(ValkeyType::Hll)) => HLL_DENSE_BYTES,
+      Ok(_) => 0,
+      Err(err) => return store_err(sink, err),
+    };
     return match handle.pfmerge(dst, src_li).await {
       Ok(()) => {
+        ctx.add_logical(
+          i64::try_from(HLL_DENSE_BYTES).unwrap_or(i64::MAX)
+            - i64::try_from(before).unwrap_or(i64::MAX),
+        );
+        // The destination is now an HLL, so any indexed container it replaced
+        // must leave the search engine.
+        if let Err(err) = sync_delete(ctx, dst).await {
+          return index_err(sink, err);
+        }
         sink.status(b"OK")?;
         Ok(true)
       }
@@ -247,7 +270,7 @@ async fn cmd_geosearch<B: KvClient + 'static>(
   let Some(key) = arg_li.first() else {
     return arity_err(sink, b"GEOSEARCH");
   };
-  let Some(cfg) = parse_geo_search(&arg_li[1..], true) else {
+  let Some((cfg, _)) = parse_geo_search(&arg_li[1..], true) else {
     sink.error_body(b"ERR syntax error")?;
     return Ok(true);
   };
@@ -258,7 +281,14 @@ async fn cmd_geosearch<B: KvClient + 'static>(
   match handle.geosearch(key, &cfg).await {
     Ok(result_li) => {
       sink.array_len(result_li.len())?;
+      // Without a WITH* option every element is a flat member bulk string; the
+      // nested `[member, ...]` form is only used when an extra attribute exists.
+      let detailed = cfg.with_dist || cfg.with_hash || cfg.with_coord;
       for result in result_li {
+        if !detailed {
+          sink.bulk(Some(&result.member))?;
+          continue;
+        }
         let cap = 1
           + usize::from(result.dist.is_some())
           + usize::from(result.hash.is_some())
@@ -295,15 +325,7 @@ async fn cmd_geosearch_store<B: KvClient + 'static>(
     return arity_err(sink, b"GEOSEARCHSTORE");
   };
   let rest = arg_li.get(2..).unwrap_or(&[]);
-  let store_dist = rest
-    .last()
-    .is_some_and(|flag| flag.eq_ignore_ascii_case(b"STOREDIST"));
-  let search_li = if store_dist {
-    rest.get(..rest.len() - 1).unwrap_or(&[])
-  } else {
-    rest
-  };
-  let Some(cfg) = parse_geo_search(search_li, false) else {
+  let Some((cfg, store_dist)) = parse_geo_search(rest, false) else {
     return syntax_err(sink);
   };
   let handle = match ctx.open() {
@@ -311,13 +333,32 @@ async fn cmd_geosearch_store<B: KvClient + 'static>(
     Err(err) => return store_err(sink, err),
   };
   match handle.geosearch_store(dst, src, &cfg, store_dist).await {
-    Ok(cnt) => integer_reply(sink, cnt),
+    Ok(cnt) => {
+      if cnt > 0 {
+        ctx.add_written(
+          usize::try_from(cnt)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(GEO_MEMBER_BYTE_EST),
+        );
+        wake_pop_waiter(ctx, dst);
+      }
+      // The destination is now a sorted set, so a Hash or JSON document it
+      // replaced must leave the search engine.
+      if let Err(err) = sync_delete(ctx, dst).await {
+        return index_err(sink, err);
+      }
+      integer_reply(sink, cnt)
+    }
     Err(err) => store_err(sink, err),
   }
 }
 
 /// Parses the shared `GEOSEARCH` option block after the key.
-fn parse_geo_search(arg_li: &[Vec<u8>], reply_options: bool) -> Option<GeoSearchCfg> {
+///
+/// Returns the parsed configuration and whether `STOREDIST` was present. The
+/// write form accepts `STOREDIST` at any option position, while the read form
+/// rejects it with the other write-only tokens.
+fn parse_geo_search(arg_li: &[Vec<u8>], reply_options: bool) -> Option<(GeoSearchCfg, bool)> {
   let mut idx = 0_usize;
   let from = match arg_li.get(idx)? {
     flag if flag.eq_ignore_ascii_case(b"FROMMEMBER") => {
@@ -359,6 +400,7 @@ fn parse_geo_search(arg_li: &[Vec<u8>], reply_options: bool) -> Option<GeoSearch
     with_dist: false,
     with_hash: false,
   };
+  let mut store_dist = false;
   while let Some(token) = arg_li.get(idx) {
     if token.eq_ignore_ascii_case(b"ASC") {
       cfg.sort = Some(GeoSort::Asc);
@@ -386,11 +428,14 @@ fn parse_geo_search(arg_li: &[Vec<u8>], reply_options: bool) -> Option<GeoSearch
     } else if reply_options && token.eq_ignore_ascii_case(b"WITHHASH") {
       cfg.with_hash = true;
       idx += 1;
+    } else if !reply_options && token.eq_ignore_ascii_case(b"STOREDIST") {
+      store_dist = true;
+      idx += 1;
     } else {
       return None;
     }
   }
-  Some(cfg)
+  Some((cfg, store_dist))
 }
 
 /// Parses one geo distance unit.

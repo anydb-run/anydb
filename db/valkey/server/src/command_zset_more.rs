@@ -1,20 +1,28 @@
 //! Valkey sorted-set range-store, pop, sampling and algebra commands.
 
+use core::result::Result as CoreResult;
+
 use anydb_kv::KvClient;
 use anydb_valkey_store::{
-  ZAggregate, ZItem, ZLexBound, ZRandMember, ZRangeBy, ZRangeCfg, ZScanCfg, ZScanCursor,
-  ZScoreBound,
+  Error as StoreError, ValkeyStore, ValkeyType, ZAggregate, ZItem, ZRandMember, ZRangeBy,
+  ZRangeCfg, ZScanCfg, ZScanCursor,
 };
 
 use crate::{
   backend::StoreCtx,
+  command_search::{index_err, sync_delete},
   command_store::{
     arity_err, cursor_decode, cursor_text, format_f64, integer_reply, parse_f64, parse_i64,
+    parse_lex_bound, parse_mpop, parse_positive_count, parse_score_bound, parse_zset_side,
     store_err, syntax_err,
   },
+  command_zset::wake_pop_waiter,
   error::Result,
   reply::ReplySink,
 };
+
+/// Approximate logical payload bytes of one stored sorted-set member.
+const ZSET_MEMBER_BYTE_EST: usize = 16;
 
 /// Executes the remaining sorted-set commands or returns `false` when unknown.
 pub(crate) async fn exec_zset_more<B: KvClient + 'static>(
@@ -141,8 +149,23 @@ async fn cmd_zrangestore<B: KvClient + 'static>(
     Ok(handle) => handle,
     Err(err) => return store_err(sink, err),
   };
+  let before = match store_dst_cnt(&handle, dst).await {
+    Ok(cnt) => cnt,
+    Err(err) => return store_err(sink, err),
+  };
   match handle.zrange_store(dst, src, &by, cfg).await {
-    Ok(cnt) => integer_reply(sink, cnt),
+    Ok(cnt) => {
+      add_store_delta(ctx, before, cnt);
+      if cnt > 0 {
+        wake_pop_waiter(ctx, dst);
+      }
+      // The destination is now a sorted set, so an indexed Hash or JSON
+      // document it replaced must leave the search engine.
+      if let Err(err) = sync_delete(ctx, dst).await {
+        return index_err(sink, err);
+      }
+      integer_reply(sink, cnt)
+    }
     Err(err) => store_err(sink, err),
   }
 }
@@ -194,7 +217,7 @@ async fn cmd_zmpop<B: KvClient + 'static>(
   arg_li: &[Vec<u8>],
   sink: &mut ReplySink<'_>,
 ) -> Result<bool> {
-  let Some((key_li, min, count)) = parse_zmpop(arg_li) else {
+  let Some((key_li, min, count)) = parse_mpop(arg_li, parse_zset_side) else {
     return syntax_err(sink);
   };
   let handle = match ctx.open() {
@@ -204,10 +227,7 @@ async fn cmd_zmpop<B: KvClient + 'static>(
   match handle.zmpop(&key_li, min, count).await {
     Ok(Some((key, item_li))) => {
       subtract_item_li(ctx, &item_li);
-      sink.array_len(2)?;
-      sink.bulk(Some(&key))?;
-      put_item_score_li(sink, item_li)?;
-      sink.end()?;
+      put_zmpop(sink, &key, item_li)?;
       Ok(true)
     }
     Ok(None) => {
@@ -294,10 +314,10 @@ async fn cmd_zscan<B: KvClient + 'static>(
       cfg.pattern = Some(pattern.clone());
       idx += 2;
     } else if opt.eq_ignore_ascii_case(b"COUNT") {
-      let Some(raw) = arg_li.get(idx + 1).and_then(|raw| parse_i64(raw)) else {
-        return syntax_err(sink);
+      let Some(count) = parse_positive_count(arg_li.get(idx + 1), sink)? else {
+        return Ok(true);
       };
-      cfg.count = usize::try_from(raw.max(0)).unwrap_or(usize::MAX);
+      cfg.count = count;
       idx += 2;
     } else {
       return syntax_err(sink);
@@ -335,7 +355,7 @@ async fn cmd_algebra_read<B: KvClient + 'static>(
   };
   let diff = name.eq_ignore_ascii_case(b"ZDIFF");
   let (weight_li, aggregate, with_score, _) =
-    match parse_algebra_tail(&arg_li[idx..], key_li.len(), !diff) {
+    match parse_algebra_tail(&arg_li[idx..], key_li.len(), !diff, true) {
       Some(parsed) => parsed,
       None => return syntax_err(sink),
     };
@@ -377,8 +397,9 @@ async fn cmd_algebra_store<B: KvClient + 'static>(
     return syntax_err(sink);
   };
   let diff = name.eq_ignore_ascii_case(b"ZDIFFSTORE");
+  // The store forms never accept `WITHSCORES`; the value is written, not returned.
   let (weight_li, aggregate, _, next) =
-    match parse_algebra_tail(&arg_li[idx..], key_li.len(), !diff) {
+    match parse_algebra_tail(&arg_li[idx..], key_li.len(), !diff, false) {
       Some(parsed) => parsed,
       None => return syntax_err(sink),
     };
@@ -387,6 +408,10 @@ async fn cmd_algebra_store<B: KvClient + 'static>(
   }
   let handle = match ctx.open() {
     Ok(handle) => handle,
+    Err(err) => return store_err(sink, err),
+  };
+  let before = match store_dst_cnt(&handle, dst).await {
+    Ok(cnt) => cnt,
     Err(err) => return store_err(sink, err),
   };
   let res = if diff {
@@ -401,7 +426,16 @@ async fn cmd_algebra_store<B: KvClient + 'static>(
       .await
   };
   match res {
-    Ok(cnt) => integer_reply(sink, cnt),
+    Ok(cnt) => {
+      add_store_delta(ctx, before, cnt);
+      if cnt > 0 {
+        wake_pop_waiter(ctx, dst);
+      }
+      if let Err(err) = sync_delete(ctx, dst).await {
+        return index_err(sink, err);
+      }
+      integer_reply(sink, cnt)
+    }
     Err(err) => store_err(sink, err),
   }
 }
@@ -419,10 +453,14 @@ async fn cmd_zintercard<B: KvClient + 'static>(
     [] => 0,
     [flag, raw] if flag.eq_ignore_ascii_case(b"LIMIT") => {
       let Some(limit) = parse_i64(raw) else {
-        sink.error_body(b"ERR LIMIT can't be negative")?;
+        sink.error_body(b"ERR value is not an integer or out of range")?;
         return Ok(true);
       };
-      usize::try_from(limit.max(0)).unwrap_or(usize::MAX)
+      if limit < 0 {
+        sink.error_body(b"ERR LIMIT can't be negative")?;
+        return Ok(true);
+      }
+      usize::try_from(limit).unwrap_or(usize::MAX)
     }
     _ => return syntax_err(sink),
   };
@@ -430,19 +468,10 @@ async fn cmd_zintercard<B: KvClient + 'static>(
     Ok(handle) => handle,
     Err(err) => return store_err(sink, err),
   };
-  // The algebra read path keeps inline sorted sets correct for every member
-  // probe, so the cardinality derives from the same intersection semantics.
-  let weight_li = vec![1.0_f64; key_li.len()];
-  match handle.zinter(&key_li, &weight_li, ZAggregate::Sum).await {
-    Ok(item_li) => {
-      let cnt = u64::try_from(item_li.len()).unwrap_or(u64::MAX);
-      let cnt = if limit == 0 {
-        cnt
-      } else {
-        cnt.min(u64::try_from(limit).unwrap_or(u64::MAX))
-      };
-      integer_reply(sink, cnt)
-    }
+  // The streaming intersection stops as soon as `LIMIT` is reached, so it never
+  // materialises the whole result set.
+  match handle.zintercard(&key_li, limit).await {
+    Ok(cnt) => integer_reply(sink, cnt),
     Err(err) => store_err(sink, err),
   }
 }
@@ -452,9 +481,6 @@ type KeyNumArg = (Vec<Vec<u8>>, usize);
 
 /// Parsed weights, aggregate, `WITHSCORES` flag and consumed item count.
 type AlgebraTail = (Vec<f64>, ZAggregate, bool, usize);
-
-/// Parsed `numkeys key... MIN|MAX [COUNT n]` group.
-type ZmpopArg = (Vec<Vec<u8>>, bool, Option<i64>);
 
 /// Parses `numkeys key [key...]` starting at `start`, returning the keys and
 /// the index of the first trailing option.
@@ -470,10 +496,13 @@ fn parse_key_num(arg_li: &[Vec<u8>], start: usize) -> Option<KeyNumArg> {
 }
 
 /// Parses `[WEIGHTS ...] [AGGREGATE SUM|MIN|MAX] [WITHSCORES]`.
+///
+/// `allow_with_score` is false for the store forms, where the flag is invalid.
 fn parse_algebra_tail(
   rest: &[Vec<u8>],
   key_cnt: usize,
   allow_weights: bool,
+  allow_with_score: bool,
 ) -> Option<AlgebraTail> {
   let mut weight_li = vec![1.0; key_cnt];
   let mut aggregate = ZAggregate::Sum;
@@ -498,7 +527,7 @@ fn parse_algebra_tail(
         return None;
       };
       idx += 2;
-    } else if token.eq_ignore_ascii_case(b"WITHSCORES") {
+    } else if allow_with_score && token.eq_ignore_ascii_case(b"WITHSCORES") {
       with_score = true;
       idx += 1;
     } else {
@@ -508,29 +537,40 @@ fn parse_algebra_tail(
   Some((weight_li, aggregate, with_score, idx))
 }
 
-/// Parses the optional `MIN|MAX [COUNT count]` tail of `ZMPOP`.
-fn parse_zmpop(arg_li: &[Vec<u8>]) -> Option<ZmpopArg> {
-  let (key_li, idx) = parse_key_num(arg_li, 0)?;
-  let side = arg_li.get(idx)?;
-  let min = if side.eq_ignore_ascii_case(b"MIN") {
-    true
-  } else if side.eq_ignore_ascii_case(b"MAX") {
-    false
-  } else {
-    return None;
-  };
-  let count = match arg_li.get(idx + 1..)? {
-    [] => None,
-    [flag, raw] if flag.eq_ignore_ascii_case(b"COUNT") => {
-      let cnt = parse_i64(raw)?;
-      if cnt <= 0 {
-        return None;
-      }
-      Some(cnt)
-    }
-    _ => return None,
-  };
-  Some((key_li, min, count))
+/// Reports the logical payload change of one overwritten destination set.
+fn add_store_delta<B: KvClient + 'static>(ctx: &StoreCtx<'_, B>, before: u64, after: u64) {
+  let delta = i64::try_from(after).unwrap_or(i64::MAX) - i64::try_from(before).unwrap_or(i64::MAX);
+  ctx.add_logical(delta.saturating_mul(ZSET_MEMBER_BYTE_EST as i64));
+}
+
+/// Cardinality of a destination that already holds a sorted set.
+///
+/// A destination of any other type is about to be replaced, so its previous
+/// payload does not contribute to the sorted-set byte estimate.
+async fn store_dst_cnt<B: KvClient + 'static>(
+  handle: &ValkeyStore<B>,
+  key: &[u8],
+) -> CoreResult<u64, StoreError> {
+  match handle.type_of(key).await? {
+    Some(ValkeyType::ZSet) => handle.zcard(key).await,
+    _ => Ok(0),
+  }
+}
+
+/// Writes one `ZMPOP` reply as `[key, [[member, score], ...]]`.
+fn put_zmpop(sink: &mut ReplySink<'_>, key: &[u8], item_li: Vec<ZItem>) -> Result<()> {
+  sink.array_len(2)?;
+  sink.bulk(Some(key))?;
+  sink.array_len(item_li.len())?;
+  for item in item_li {
+    sink.array_len(2)?;
+    sink.bulk(Some(&item.member))?;
+    sink.bulk(Some(format_f64(item.score).as_bytes()))?;
+    sink.end()?;
+  }
+  sink.end()?;
+  sink.end()?;
+  Ok(())
 }
 
 /// Writes one flat `[member, score, ...]` sequence.
@@ -574,35 +614,4 @@ fn parse_zscan_cursor(raw: &[u8]) -> Option<ZScanCursor> {
       member,
     )),
   })
-}
-
-/// Parses one score bound.
-fn parse_score_bound(raw: &[u8]) -> Option<ZScoreBound> {
-  if raw.eq_ignore_ascii_case(b"-inf") {
-    return Some(ZScoreBound::NegInf);
-  }
-  if raw.eq_ignore_ascii_case(b"+inf") || raw.eq_ignore_ascii_case(b"inf") {
-    return Some(ZScoreBound::PosInf);
-  }
-  if let Some(rest) = raw.strip_prefix(b"(") {
-    return parse_f64(rest).map(ZScoreBound::Excl);
-  }
-  parse_f64(raw).map(ZScoreBound::Incl)
-}
-
-/// Parses one lexicographic bound.
-fn parse_lex_bound(raw: &[u8]) -> Option<ZLexBound> {
-  if raw == b"-" {
-    return Some(ZLexBound::NegInf);
-  }
-  if raw == b"+" {
-    return Some(ZLexBound::PosInf);
-  }
-  if let Some(rest) = raw.strip_prefix(b"[") {
-    return Some(ZLexBound::Incl(rest.to_vec()));
-  }
-  if let Some(rest) = raw.strip_prefix(b"(") {
-    return Some(ZLexBound::Excl(rest.to_vec()));
-  }
-  None
 }

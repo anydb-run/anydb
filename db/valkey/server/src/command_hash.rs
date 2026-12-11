@@ -1,19 +1,16 @@
 //! Valkey hash command dispatch over [`ValkeyStore`].
 
-use std::rc::Rc;
-
 use anydb_kv::KvClient;
 use anydb_valkey_proto::RespVersion;
-use anydb_valkey_store::{
-  FieldExpireCond, HRandField, HRandFieldCfg, HScanCfg, HScanCursor, KeyValue, ValkeyStore,
-};
+use anydb_valkey_store::{FieldExpireCond, HRandField, HRandFieldCfg, HScanCfg, HScanCursor};
+use ihash::{HashSet, HashSetExt};
 
 use crate::{
   backend::StoreCtx,
   command_search::{index_err, sync_hash_write},
   command_store::{
-    arity_err, bool_reply, cursor_decode, cursor_text, format_f64, integer_reply, parse_f64,
-    parse_i64, store_err, syntax_err,
+    arity_err, bool_reply, cursor_decode, cursor_text, format_f64, integer_reply, open, parse_f64,
+    parse_i64, parse_kv_pair_li, parse_positive_count, store_err, syntax_err,
   },
   error::Result,
   reply::ReplySink,
@@ -284,29 +281,38 @@ async fn cmd_hdel<B: KvClient + 'static>(
   let Some(key) = arg_li.first() else {
     return arity_err(sink, b"HDEL");
   };
-  let field_li = arg_li.get(1..).unwrap_or(&[]);
-  if field_li.is_empty() {
+  let raw_li = arg_li.get(1..).unwrap_or(&[]);
+  if raw_li.is_empty() {
     return arity_err(sink, b"HDEL");
   }
+  let mut seen: HashSet<&[u8]> = HashSet::new();
+  let field_li: Vec<Vec<u8>> = raw_li
+    .iter()
+    .filter(|field| seen.insert(field.as_slice()))
+    .cloned()
+    .collect();
   let Some(handle) = open(ctx, sink)? else {
     return Ok(true);
   };
-  let old_li = match handle.hmget(key, field_li).await {
+  let old_li = match handle.hmget(key, &field_li).await {
     Ok(old_li) => old_li,
     Err(err) => return store_err(sink, err),
   };
-  match handle.hdel(key, field_li).await {
+  match handle.hdel(key, &field_li).await {
     Ok(cnt) => {
+      // A repeated field is removed once, so its payload bytes are counted once.
       let removed: usize = old_li
         .iter()
-        .zip(field_li)
+        .zip(&field_li)
         .filter_map(|(value, field)| {
           value
             .as_ref()
             .map(|value| field.len().saturating_add(value.len()))
         })
         .sum();
-      ctx.add_removed(removed);
+      if cnt > 0 {
+        ctx.add_removed(removed);
+      }
       if let Err(err) = sync_hash_write(ctx, key).await {
         return index_err(sink, err);
       }
@@ -339,10 +345,10 @@ async fn cmd_hscan<B: KvClient + 'static>(
       cfg.pattern = Some(pattern.clone());
       idx += 2;
     } else if opt.eq_ignore_ascii_case(b"COUNT") {
-      let Some(raw) = arg_li.get(idx + 1).and_then(|raw| parse_i64(raw)) else {
-        return syntax_err(sink);
+      let Some(count) = parse_positive_count(arg_li.get(idx + 1), sink)? else {
+        return Ok(true);
       };
-      cfg.count = usize::try_from(raw.max(0)).unwrap_or(usize::MAX);
+      cfg.count = count;
       idx += 2;
     } else if opt.eq_ignore_ascii_case(b"NOVALUES") {
       cfg.no_value = true;
@@ -397,8 +403,6 @@ async fn cmd_hrandfield<B: KvClient + 'static>(
       return Ok(true);
     };
     cfg.count = Some(count);
-  } else if arg_li.len() > 1 {
-    return arity_err(sink, b"HRANDFIELD");
   }
   match arg_li.get(2) {
     Some(flag) if flag.eq_ignore_ascii_case(b"WITHVALUES") => cfg.with_value = true,
@@ -476,6 +480,14 @@ async fn cmd_hexpire<B: KvClient + 'static>(
   };
   match res {
     Ok(code_li) => {
+      // A non-positive TTL immediately expires the selected fields, so the
+      // indexed document must be refreshed (and removed when the hash empties).
+      if ttl <= 0
+        && code_li.iter().any(|code| *code > 0)
+        && let Err(err) = sync_hash_write(ctx, key).await
+      {
+        return index_err(sink, err);
+      }
       sink.array_len(code_li.len())?;
       for code in code_li {
         sink.integer(code)?;
@@ -602,28 +614,4 @@ fn parse_hscan_cursor(raw: &[u8]) -> Option<HScanCursor> {
   let part_li = cursor_decode(raw)?;
   let field = part_li.first()?.clone();
   Some(HScanCursor { field: Some(field) })
-}
-
-/// Parses alternating field/value arguments.
-fn parse_kv_pair_li(arg_li: &[Vec<u8>]) -> Vec<KeyValue> {
-  arg_li
-    .as_chunks::<2>()
-    .0
-    .iter()
-    .map(|[field, value]| (field.clone(), value.clone()))
-    .collect()
-}
-
-/// Opens the cached store of one command, writing any open error.
-fn open<B: KvClient + 'static>(
-  ctx: &StoreCtx<'_, B>,
-  sink: &mut ReplySink<'_>,
-) -> Result<Option<Rc<ValkeyStore<B>>>> {
-  match ctx.open() {
-    Ok(handle) => Ok(Some(handle)),
-    Err(err) => {
-      store_err(sink, err)?;
-      Ok(None)
-    }
-  }
 }

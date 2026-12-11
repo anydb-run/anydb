@@ -1,22 +1,27 @@
 //! Valkey key-space and container command dispatch over [`ValkeyStore`].
 
 use core::result::Result as CoreResult;
-use std::rc::Rc;
 
 use anydb_base::DatabaseId;
 use anydb_kv::KvClient;
-use anydb_valkey_store::{KEY_HASH_LEN, ScanCfg, ScanCursor, ValkeyStore, ValkeyType};
+use anydb_valkey_store::{
+  Error as StoreError, KEY_HASH_LEN, ScanCfg, ScanCursor, ValkeyStore, ValkeyType,
+};
+use ihash::{HashSet, HashSetExt};
 
 use crate::{
   backend::StoreCtx,
   command_search::{IndexError, index_err, sync_delete, sync_key},
   command_store::{
-    arity_err, cursor_decode, cursor_text, integer_reply, parse_i64, queue_err, store_err,
-    syntax_err,
+    arity_err, cursor_decode, cursor_text, integer_reply, open, parse_i64, parse_positive_count,
+    queue_err, store_err, syntax_err,
   },
   error::Result,
   reply::ReplySink,
 };
+
+/// Reply body of a `COPY ... DB` denied by the database ACL.
+const NOPERM_DB: &[u8] = b"NOPERM this user has no permissions to access the selected database";
 
 /// Executes one key-space command or returns `false` when `name` is not one.
 pub(crate) async fn exec_key_cmd<B: KvClient + 'static>(
@@ -32,12 +37,21 @@ pub(crate) async fn exec_key_cmd<B: KvClient + 'static>(
     let Some(handle) = open(ctx, sink)? else {
       return Ok(true);
     };
+    // A repeated key is deleted once, so the logical byte accounting and the
+    // index cleanup cannot double-count or run twice.
+    let mut seen: HashSet<&[u8]> = HashSet::new();
+    let key_li: Vec<Vec<u8>> = arg_li
+      .iter()
+      .filter(|key| seen.insert(key.as_slice()))
+      .cloned()
+      .collect();
     // The string length is the only payload size the container API exposes
     // without materialising a non-string container, so it feeds the logical
     // byte accounting for string keys and leaves other types at zero.
-    for key in arg_li {
+    let mut removed = 0_usize;
+    for key in &key_li {
       if let Ok(len) = handle.str_len(key).await {
-        ctx.add_removed(len);
+        removed = removed.saturating_add(len);
       }
     }
     // The queue engine also reclaims the independent consumer-group versions
@@ -46,9 +60,13 @@ pub(crate) async fn exec_key_cmd<B: KvClient + 'static>(
       Ok(queue) => queue,
       Err(err) => return queue_err(sink, err),
     };
-    return match queue.del(arg_li).await {
+    return match queue.del(&key_li).await {
       Ok(cnt) => {
-        for key in arg_li {
+        // Only a successful delete reclaims payload bytes.
+        if cnt > 0 {
+          ctx.add_removed(removed);
+        }
+        for key in &key_li {
           if let Err(err) = sync_delete(ctx, key).await {
             return index_err(sink, err);
           }
@@ -225,7 +243,17 @@ async fn cmd_expire<B: KvClient + 'static>(
     handle.pexpire_at(key, ttl).await
   };
   match res {
-    Ok(ok) => integer_reply(sink, u64::from(ok)),
+    Ok(ok) => {
+      // A non-positive TTL or a past absolute deadline deletes the key, so any
+      // indexed Hash or JSON document must leave the search engine as well.
+      if ok
+        && ttl <= 0
+        && let Err(err) = sync_delete(ctx, key).await
+      {
+        return index_err(sink, err);
+      }
+      integer_reply(sink, u64::from(ok))
+    }
     Err(err) => store_err(sink, err),
   }
 }
@@ -254,10 +282,10 @@ async fn cmd_scan<B: KvClient + 'static>(
       cfg.pattern = Some(pattern.clone());
       idx += 2;
     } else if opt.eq_ignore_ascii_case(b"COUNT") {
-      let Some(raw) = arg_li.get(idx + 1).and_then(|raw| parse_i64(raw)) else {
-        return syntax_err(sink);
+      let Some(count) = parse_positive_count(arg_li.get(idx + 1), sink)? else {
+        return Ok(true);
       };
-      cfg.count = usize::try_from(raw.max(0)).unwrap_or(usize::MAX);
+      cfg.count = count;
       idx += 2;
     } else if opt.eq_ignore_ascii_case(b"TYPE") {
       let Some(raw) = arg_li.get(idx + 1) else {
@@ -278,7 +306,10 @@ async fn cmd_scan<B: KvClient + 'static>(
   };
   let key_li = match type_filter {
     None => page.key_li,
-    Some(filter) => filter_type_li(&handle, page.key_li, &filter).await,
+    Some(filter) => match filter_type_li(&handle, page.key_li, &filter).await {
+      Ok(key_li) => key_li,
+      Err(err) => return store_err(sink, err),
+    },
   };
   let next = if page.cursor.is_start() {
     b"0".to_vec()
@@ -293,21 +324,23 @@ async fn cmd_scan<B: KvClient + 'static>(
 }
 
 /// Keeps the keys whose container type name matches `filter`.
+///
+/// A storage failure propagates instead of silently dropping a key from the
+/// scan page, so a transient read error can never mask entries.
 async fn filter_type_li<B: KvClient + 'static>(
   handle: &ValkeyStore<B>,
   key_li: Vec<Vec<u8>>,
   filter: &[u8],
-) -> Vec<Vec<u8>> {
+) -> CoreResult<Vec<Vec<u8>>, StoreError> {
   let mut out = Vec::with_capacity(key_li.len());
   for key in key_li {
-    let Ok(Some(tp)) = handle.type_of(&key).await else {
-      continue;
-    };
-    if type_matches(filter, tp) {
+    if let Some(tp) = handle.type_of(&key).await?
+      && type_matches(filter, tp)
+    {
       out.push(key);
     }
   }
-  out
+  Ok(out)
 }
 
 /// Whether one advertised `TYPE` name selects a stored container type.
@@ -345,21 +378,28 @@ async fn cmd_copy<B: KvClient + 'static>(
       return syntax_err(sink);
     }
   }
-  let handle = if db_id == ctx.db_id {
-    match ctx.open() {
-      Ok(handle) => handle,
-      Err(err) => return store_err(sink, err),
-    }
-  } else {
-    match ctx.backend.open(ctx.tenant_id, db_id) {
-      Ok(handle) => handle,
-      Err(err) => return store_err(sink, err),
-    }
+  if !ctx.policy.allows_db(db_id.get()) {
+    sink.error_body(NOPERM_DB)?;
+    return Ok(true);
+  }
+  // The source is always read through the selected database; a cross-database
+  // copy writes the destination metadata and rows in the destination database
+  // inside the same transaction.
+  let handle = match ctx.open() {
+    Ok(handle) => handle,
+    Err(err) => return store_err(sink, err),
   };
-  match handle.copy(src, dst, replace).await {
+  let copied_byte = handle.str_len(src).await.unwrap_or(0);
+  let res = if db_id == ctx.db_id {
+    handle.copy(src, dst, replace).await
+  } else {
+    handle.copy_to_db(src, db_id, dst, replace).await
+  };
+  match res {
     Ok(ok) => {
       if ok {
-        let dst_ctx = StoreCtx::new(ctx.backend, ctx.tenant_id, db_id);
+        ctx.add_written(copied_byte);
+        let dst_ctx = StoreCtx::new(ctx.backend, ctx.tenant_id, db_id, ctx.policy);
         if let Err(err) = sync_key(&dst_ctx, dst).await {
           return index_err(sink, err);
         }
@@ -393,18 +433,4 @@ fn parse_scan_cursor(raw: &[u8]) -> Option<ScanCursor> {
   let key = part_li.get(1).cloned().unwrap_or_default();
   let hash8: [u8; KEY_HASH_LEN] = hash.as_slice().try_into().ok()?;
   Some(ScanCursor { hash8, key })
-}
-
-/// Opens the cached store of one command, writing any open error.
-fn open<B: KvClient + 'static>(
-  ctx: &StoreCtx<'_, B>,
-  sink: &mut ReplySink<'_>,
-) -> Result<Option<Rc<ValkeyStore<B>>>> {
-  match ctx.open() {
-    Ok(handle) => Ok(Some(handle)),
-    Err(err) => {
-      store_err(sink, err)?;
-      Ok(None)
-    }
-  }
 }

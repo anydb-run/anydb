@@ -3,11 +3,15 @@
 use anydb_base::Tso;
 use anydb_cdc::{WatchEvent, WatchKind, WatchPayload};
 use anydb_kv::KvClient;
-use anydb_valkey_store::{ZAddCfg, ZItem, ZLexBound, ZRangeBy, ZRangeCfg, ZScoreBound};
+use anydb_valkey_store::{ZAddCfg, ZItem, ZRangeBy, ZRangeCfg};
+use ihash::{HashSet, HashSetExt};
 
 use crate::{
   backend::StoreCtx,
-  command_store::{arity_err, format_f64, parse_f64, parse_i64, store_err, syntax_err},
+  command_store::{
+    arity_err, format_f64, parse_f64, parse_i64, parse_lex_bound, parse_score_bound, store_err,
+    syntax_err,
+  },
   command_zset_more::exec_zset_more,
   error::Result,
   reply::ReplySink,
@@ -99,7 +103,10 @@ async fn cmd_zrevrange<B: KvClient + 'static>(
   arg_li: &[Vec<u8>],
   sink: &mut ReplySink<'_>,
 ) -> Result<bool> {
-  let [key, raw_start, raw_stop] = arg_li else {
+  // Extract the first three positional arguments before parsing the optional
+  // tail, so `WITHSCORES` is never mistaken for an arity violation.
+  let (Some(key), Some(raw_start), Some(raw_stop)) = (arg_li.first(), arg_li.get(1), arg_li.get(2))
+  else {
     return arity_err(sink, b"ZREVRANGE");
   };
   let (Some(start), Some(stop)) = (parse_i64(raw_start), parse_i64(raw_stop)) else {
@@ -269,27 +276,36 @@ async fn cmd_zrem<B: KvClient + 'static>(
   let Some(key) = arg_li.first() else {
     return arity_err(sink, b"ZREM");
   };
-  let member_li = arg_li.get(1..).unwrap_or(&[]);
-  if member_li.is_empty() {
+  let raw_li = arg_li.get(1..).unwrap_or(&[]);
+  if raw_li.is_empty() {
     return arity_err(sink, b"ZREM");
   }
+  let mut seen: HashSet<&[u8]> = HashSet::new();
+  let member_li: Vec<Vec<u8>> = raw_li
+    .iter()
+    .filter(|member| seen.insert(member.as_slice()))
+    .cloned()
+    .collect();
   let handle = match ctx.open() {
     Ok(handle) => handle,
     Err(err) => return store_err(sink, err),
   };
-  let score_li = match handle.zmscore(key, member_li).await {
+  let score_li = match handle.zmscore(key, &member_li).await {
     Ok(score_li) => score_li,
     Err(err) => return store_err(sink, err),
   };
-  match handle.zrem(key, member_li).await {
+  match handle.zrem(key, &member_li).await {
     Ok(cnt) => {
+      // A repeated member is removed once, so its payload is counted once.
       let removed: usize = member_li
         .iter()
         .zip(score_li)
         .filter(|(_, score)| score.is_some())
         .map(|(member, _)| member.len().saturating_add(8))
         .sum();
-      ctx.add_removed(removed);
+      if cnt > 0 {
+        ctx.add_removed(removed);
+      }
       sink.integer(i64::try_from(cnt).unwrap_or(i64::MAX))?;
       Ok(true)
     }
@@ -651,35 +667,6 @@ async fn run_empty_zrange<B: KvClient + 'static>(
     }
     Err(err) => store_err(sink, err),
   }
-}
-
-fn parse_score_bound(raw: &[u8]) -> Option<ZScoreBound> {
-  if raw.eq_ignore_ascii_case(b"-inf") {
-    return Some(ZScoreBound::NegInf);
-  }
-  if raw.eq_ignore_ascii_case(b"+inf") || raw.eq_ignore_ascii_case(b"inf") {
-    return Some(ZScoreBound::PosInf);
-  }
-  if let Some(rest) = raw.strip_prefix(b"(") {
-    return parse_f64(rest).map(ZScoreBound::Excl);
-  }
-  parse_f64(raw).map(ZScoreBound::Incl)
-}
-
-fn parse_lex_bound(raw: &[u8]) -> Option<ZLexBound> {
-  if raw == b"-" {
-    return Some(ZLexBound::NegInf);
-  }
-  if raw == b"+" {
-    return Some(ZLexBound::PosInf);
-  }
-  if let Some(rest) = raw.strip_prefix(b"[") {
-    return Some(ZLexBound::Incl(rest.to_vec()));
-  }
-  if let Some(rest) = raw.strip_prefix(b"(") {
-    return Some(ZLexBound::Excl(rest.to_vec()));
-  }
-  None
 }
 
 /// Wakes one blocked sorted-set consumer after a store-level insert.

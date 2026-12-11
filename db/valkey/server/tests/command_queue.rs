@@ -326,6 +326,33 @@ async fn stream_group_read_claim_and_info() {
 }
 
 #[hio::test]
+async fn abort_token_cancels_blocking_pop_and_clears_blocked_clients() {
+  let server = mock_server();
+  let mut blocked = default_session(&server, 1).await;
+  let mut observer = default_session(&server, 2).await;
+  let owned = vec![b"BLPOP".to_vec(), b"never".to_vec(), b"0".to_vec()];
+  let source = AbortSource::new();
+  let token = source.token();
+  let mut out = LocalBufMut::new();
+  let (result, ()) = support::block_on(support::join2(
+    server.execute(&mut blocked, &owned, &mut out, &token),
+    async {
+      source.abort();
+    },
+  ));
+  assert!(
+    result.is_err(),
+    "an aborted blocking pop must not return a normal reply"
+  );
+  let (out, _) = run_cmd(&server, &mut observer, &arg_li(&["INFO", "clients"])).await;
+  assert!(
+    text(&out).contains("blocked_clients:0"),
+    "a cancelled blocking command must release its blocked slot, got {}",
+    text(&out)
+  );
+}
+
+#[hio::test]
 async fn stream_read_block_times_out_as_null() {
   let server = mock_server();
   let mut session = default_session(&server, 1).await;

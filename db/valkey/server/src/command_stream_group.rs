@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use anydb_kv::KvClient;
+use anydb_valkey_proto::RespVersion;
 use anydb_valkey_queue::{
   ClaimedEntry, ConsumerInfo, GroupInfo, GroupReadId, GroupStart, IdBound, PendingRangeCfg,
   StreamEntry, StreamId, XAutoClaimCfg, XClaimCfg, XReadGroupCfg,
@@ -10,7 +11,9 @@ use anydb_valkey_queue::{
 
 use crate::{
   backend::StoreCtx,
-  command_store::{arity_err, integer_reply, parse_i64, parse_u64, queue_err, syntax_err},
+  command_store::{
+    arity_err, integer_reply, parse_positive_count, parse_u64, queue_err, syntax_err,
+  },
   command_stream::{parse_stream_id_li, put_entry, put_read_li},
   error::Result,
   reply::ReplySink,
@@ -36,6 +39,9 @@ pub(crate) async fn exec_stream_group_cmd<B: KvClient + 'static>(
     let (Some(group), Some(id_raw)) = (arg_li.get(1), arg_li.get(2..)) else {
       return arity_err(sink, b"XACK");
     };
+    if id_raw.is_empty() {
+      return arity_err(sink, b"XACK");
+    }
     let Some(id_li) = parse_stream_id_li(id_raw) else {
       sink.error_body(b"ERR Invalid stream ID specified as stream command argument")?;
       return Ok(true);
@@ -206,10 +212,10 @@ async fn cmd_xreadgroup<B: KvClient + 'static>(
       break;
     }
     if token.eq_ignore_ascii_case(b"COUNT") {
-      let Some(raw) = arg_li.get(idx + 1).and_then(|raw| parse_i64(raw)) else {
-        return syntax_err(sink);
+      let Some(count) = parse_positive_count(arg_li.get(idx + 1), sink)? else {
+        return Ok(true);
       };
-      cfg.count = Some(usize::try_from(raw.max(0)).unwrap_or(usize::MAX));
+      cfg.count = Some(count);
       idx += 2;
       continue;
     }
@@ -317,8 +323,7 @@ async fn cmd_xpending<B: KvClient + 'static>(
     sink.error_body(b"ERR Invalid stream ID specified as stream command argument")?;
     return Ok(true);
   };
-  let Some(count) = parse_i64(raw_count) else {
-    sink.error_body(b"ERR value is not an integer or out of range")?;
+  let Some(count) = parse_positive_count(Some(raw_count), sink)? else {
     return Ok(true);
   };
   let consumer = rest.get(idx + 3).cloned();
@@ -329,7 +334,7 @@ async fn cmd_xpending<B: KvClient + 'static>(
     idle_ms,
     start,
     end,
-    count: usize::try_from(count.max(0)).unwrap_or(usize::MAX),
+    count,
     consumer,
   };
   match queue.xpending_range(key, group, &cfg).await {
@@ -504,9 +509,12 @@ async fn cmd_xinfo<B: KvClient + 'static>(
     Err(err) => return queue_err(sink, err),
   };
   if sub.eq_ignore_ascii_case(b"STREAM") {
+    if arg_li.len() != 2 {
+      return arity_err(sink, b"XINFO");
+    }
     return match queue.xinfo_stream(key).await {
       Ok(info) => {
-        sink.array_len(14)?;
+        put_map_header(sink, 7)?;
         put_field_int(sink, b"length", i64::try_from(info.len).unwrap_or(i64::MAX))?;
         put_field_bulk(
           sink,
@@ -539,6 +547,9 @@ async fn cmd_xinfo<B: KvClient + 'static>(
     };
   }
   if sub.eq_ignore_ascii_case(b"GROUPS") {
+    if arg_li.len() != 2 {
+      return arity_err(sink, b"XINFO");
+    }
     return match queue.xinfo_groups(key).await {
       Ok(group_li) => {
         sink.array_len(group_li.len())?;
@@ -552,6 +563,9 @@ async fn cmd_xinfo<B: KvClient + 'static>(
     };
   }
   if sub.eq_ignore_ascii_case(b"CONSUMERS") {
+    if arg_li.len() != 3 {
+      return arity_err(sink, b"XINFO");
+    }
     let Some(group) = arg_li.get(2) else {
       return arity_err(sink, b"XINFO");
     };
@@ -569,6 +583,15 @@ async fn cmd_xinfo<B: KvClient + 'static>(
   }
   sink.error_body(b"ERR unknown subcommand or wrong number of arguments for XINFO")?;
   Ok(true)
+}
+
+/// Opens one key/value block as a RESP3 map or a flat RESP2 array.
+fn put_map_header(sink: &mut ReplySink<'_>, pair_cnt: usize) -> Result<()> {
+  if sink.version() == RespVersion::Resp3 {
+    sink.map_len(pair_cnt)
+  } else {
+    sink.array_len(pair_cnt.saturating_mul(2))
+  }
 }
 
 /// Writes one `XINFO STREAM` field and integer value.
@@ -593,7 +616,7 @@ fn put_optional_entry(sink: &mut ReplySink<'_>, entry: Option<StreamEntry>) -> R
 
 /// Writes one `XINFO GROUPS` row.
 fn put_group(sink: &mut ReplySink<'_>, group: GroupInfo) -> Result<()> {
-  sink.array_len(12)?;
+  put_map_header(sink, 6)?;
   put_field_bulk(sink, b"name", &group.name)?;
   put_field_int(
     sink,
@@ -617,7 +640,7 @@ fn put_group(sink: &mut ReplySink<'_>, group: GroupInfo) -> Result<()> {
 
 /// Writes one `XINFO CONSUMERS` row.
 fn put_consumer(sink: &mut ReplySink<'_>, consumer: ConsumerInfo) -> Result<()> {
-  sink.array_len(8)?;
+  put_map_header(sink, 4)?;
   put_field_bulk(sink, b"name", &consumer.name)?;
   put_field_int(
     sink,

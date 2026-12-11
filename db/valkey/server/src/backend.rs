@@ -13,7 +13,7 @@ pub use anydb_kv::TiKvClient;
 use anydb_valkey_json::JsonEngine;
 use anydb_valkey_lua::{FunctionRegistry, ScriptStore};
 use anydb_valkey_queue::{QueueCfg, Result as QueueResult, ValkeyQueue};
-use anydb_valkey_search::SearchEngine;
+use anydb_valkey_search::{SEARCH_META_VERSION, SearchEngine};
 use anydb_valkey_store::{
   Error as StoreError, JsonBlobStore, JsonEdit, Result as StoreResult, STRING_CHUNK_BYTES,
   ValkeyKeyspace, ValkeyStore,
@@ -25,7 +25,7 @@ use hio::{
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
-use crate::session::ValkeySession;
+use crate::{acl::AclPolicy, session::ValkeySession};
 
 /// Live connection identity and kill handle tracked per worker core.
 pub(crate) struct ActiveSession {
@@ -142,22 +142,26 @@ pub(crate) struct StoreCtx<'a, B: KvClient + 'static> {
   pub(crate) tenant_id: TenantId,
   /// Selected logical database.
   pub(crate) db_id: DatabaseId,
+  /// ACL policy of the issuing session.
+  pub(crate) policy: &'a AclPolicy,
   /// Net logical payload bytes written by this command.
   logical_byte: Cell<i64>,
 }
 
 impl<'a, B: KvClient + 'static> StoreCtx<'a, B> {
-  /// Binds one command to its backend, tenant and logical database.
+  /// Binds one command to its backend, tenant, logical database and ACL policy.
   #[inline]
   pub(crate) const fn new(
     backend: &'a ValkeyBackend<B>,
     tenant_id: TenantId,
     db_id: DatabaseId,
+    policy: &'a AclPolicy,
   ) -> Self {
     Self {
       backend,
       tenant_id,
       db_id,
+      policy,
       logical_byte: Cell::new(0),
     }
   }
@@ -254,13 +258,6 @@ const JSON_CACHE_CAP: usize = 256;
 
 /// Cached search engines one worker core keeps before the least recently used is dropped.
 const SEARCH_CACHE_CAP: usize = 256;
-
-/// Container version of the persisted search rows of every database.
-///
-/// Search rows are indexed by a fixed version because the schema and document
-/// rows live outside the per-key container version space; dropping an index
-/// reclaims its own interval through `FT.DROPINDEX`.
-const SEARCH_VERSION: u64 = 1;
 
 /// Shared handle of one cached queue engine.
 type QueueHandle<B> = Rc<ValkeyQueue<B>>;
@@ -498,7 +495,7 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
       self.keyspace.clone(),
       tenant_id,
       db_id,
-      SEARCH_VERSION,
+      SEARCH_META_VERSION,
     ));
     drop(
       self
@@ -520,6 +517,15 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
   #[inline]
   pub(crate) fn blocked_cnt(&self) -> usize {
     self.blocked_client.get()
+  }
+
+  /// Drops every cached engine of one `(tenant_id, db_id)` after `FLUSHDB`.
+  pub(crate) fn evict_db(&self, tenant_id: TenantId, db_id: DatabaseId) {
+    let key = (tenant_id, db_id);
+    drop(self.store_map.remove(&key));
+    drop(self.queue_map.remove(&key));
+    drop(self.json_map.remove(&key));
+    drop(self.search_map.remove(&key));
   }
 
   /// Drops every cached store and queue of `tenant_id` after `FLUSHALL`.

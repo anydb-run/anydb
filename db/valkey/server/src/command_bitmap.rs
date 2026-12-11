@@ -7,6 +7,7 @@ use anydb_valkey_store::{BitFieldOffset, BitFieldOp, BitFieldType, BitOp, BitOve
 
 use crate::{
   backend::StoreCtx,
+  command_search::{index_err, sync_delete},
   command_store::{arity_err, integer_reply, parse_i64, parse_u64, store_err, syntax_err},
   error::Result,
   reply::ReplySink,
@@ -39,14 +40,20 @@ pub(crate) async fn exec_bitmap_cmd<B: KvClient + 'static>(
       Ok(handle) => handle,
       Err(err) => return store_err(sink, err),
     };
+    // Only a byte the write extends beyond the previous length is new payload;
+    // flipping a bit inside the existing bytes never changes the size.
+    let before = match handle.str_len(key).await {
+      Ok(len) => len,
+      Err(err) => return store_err(sink, err),
+    };
+    let needed = usize::try_from(offset / 8)
+      .unwrap_or(usize::MAX)
+      .saturating_add(1);
     return match handle.set_bit(key, offset, value).await {
       Ok(old) => {
-        if old != value {
-          if value {
-            ctx.add_written(1);
-          } else {
-            ctx.add_removed(1);
-          }
+        let after = before.max(needed);
+        if after > before {
+          ctx.add_written(after - before);
         }
         integer_reply(sink, u64::from(old))
       }
@@ -94,10 +101,10 @@ async fn cmd_bitcount<B: KvClient + 'static>(
   let Some(key) = arg_li.first() else {
     return arity_err(sink, b"BITCOUNT");
   };
-  let range = match arg_li.get(1..).unwrap_or(&[]) {
-    [] => None,
+  let (range, unit) = match arg_li.get(1..).unwrap_or(&[]) {
+    [] => (None, BitUnit::Byte),
     [raw_start, raw_end] => match (parse_i64(raw_start), parse_i64(raw_end)) {
-      (Some(start), Some(end)) => Some((start, end)),
+      (Some(start), Some(end)) => (Some((start, end)), BitUnit::Byte),
       _ => {
         sink.error_body(b"ERR value is not an integer or out of range")?;
         return Ok(true);
@@ -108,19 +115,12 @@ async fn cmd_bitcount<B: KvClient + 'static>(
         sink.error_body(b"ERR value is not an integer or out of range")?;
         return Ok(true);
       };
-      let Some(_unit) = parse_bit_unit(raw_unit) else {
+      let Some(unit) = parse_bit_unit(raw_unit) else {
         return syntax_err(sink);
       };
-      Some((start, end))
+      (Some((start, end)), unit)
     }
     _ => return syntax_err(sink),
-  };
-  let unit = match arg_li.get(3) {
-    Some(raw) => match parse_bit_unit(raw) {
-      Some(unit) => unit,
-      None => return syntax_err(sink),
-    },
-    None => BitUnit::Byte,
   };
   let handle = match ctx.open() {
     Ok(handle) => handle,
@@ -220,6 +220,11 @@ async fn cmd_bitop<B: KvClient + 'static>(
   match handle.bit_op(op, dst, src_li).await {
     Ok(len) => {
       ctx.add_written(usize::try_from(len).unwrap_or(usize::MAX));
+      // The destination is now a string, so every indexed document it replaced
+      // must leave the search engine.
+      if let Err(err) = sync_delete(ctx, dst).await {
+        return index_err(sink, err);
+      }
       integer_reply(sink, len)
     }
     Err(err) => store_err(sink, err),
@@ -278,8 +283,12 @@ async fn cmd_bitfield<B: KvClient + 'static>(
   };
   match res {
     Ok(val_li) => {
-      for op in &op_li {
-        if let BitFieldOp::Set { kind, .. } | BitFieldOp::IncrBy { kind, .. } = op {
+      // A `FAIL` overflow reports `None` and writes nothing, so only the
+      // operations that returned a value contribute payload bytes.
+      for (op, val) in op_li.iter().zip(&val_li) {
+        if val.is_some()
+          && let BitFieldOp::Set { kind, .. } | BitFieldOp::IncrBy { kind, .. } = op
+        {
           ctx.add_written(usize::from(kind.width().div_ceil(8)));
         }
       }

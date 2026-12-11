@@ -7,19 +7,19 @@
 //! observes the new payload.
 
 use core::{result::Result as CoreResult, str::from_utf8};
-use std::collections::BTreeMap;
 
 use anydb_base::TimeoutBudget;
 use anydb_kv::KvClient;
+use anydb_valkey_proto::RespVersion;
 use anydb_valkey_search::{
-  AggValue, AggregateReply, CursorReply, Error as SearchError, FieldKind, FieldSource, FieldValue,
-  IndexInfo, OnKind, ParamBag, SearchIndex, SearchOption, SearchReply,
+  AggValue, AggregateReply, CursorReply, Error as SearchError, FieldValue, IndexInfo, OnKind,
+  ParamBag, ParamValue, RawHashField, SearchIndex, SearchOption, SearchReply,
 };
-use anydb_valkey_store::{Error as StoreError, JsonBlobStore, KeyValue, ValkeyType};
+use anydb_valkey_store::{Error as StoreError, JsonBlobStore, ValkeyType};
 
 use crate::{
   backend::{SearchHandle, StoreCtx},
-  command_store::{arity_err, format_f64, syntax_err},
+  command_store::{arity_err, format_f64, parse_i64, syntax_err},
   error::Result,
   reply::{ReplySink, store_err_body},
 };
@@ -163,7 +163,7 @@ async fn cmd_search<B: KvClient + 'static>(
     return syntax_err(sink);
   };
   let opt_raw = arg_li.get(2..).unwrap_or(&[]);
-  let Some(opt_li) = str_li(opt_raw) else {
+  let Some((opt_li, param_bag)) = parse_search_option(opt_raw) else {
     return syntax_err(sink);
   };
   let opt = match SearchOption::parse(&opt_li) {
@@ -171,13 +171,44 @@ async fn cmd_search<B: KvClient + 'static>(
     Err(err) => return search_err(sink, err),
   };
   let engine = ctx.open_search();
-  match engine
-    .ft_search(index, query, &opt_li, &ParamBag::new())
-    .await
-  {
+  match engine.ft_search(index, query, &opt_li, &param_bag).await {
     Ok(reply) => put_search(sink, &reply, &opt),
     Err(err) => search_err(sink, err),
   }
+}
+
+/// Splits the raw option tail into UTF-8 tokens and the `PARAMS` byte bag.
+///
+/// `PARAMS` values are kept as raw bytes so a binary `FLOAT32` vector survives
+/// the wire, while every other option must be UTF-8. The clause is removed from
+/// the token list so `SearchOption::parse` cannot re-bind its value as text.
+fn parse_search_option(opt_raw: &[Vec<u8>]) -> Option<(Vec<&str>, ParamBag)> {
+  let mut opt_li = Vec::with_capacity(opt_raw.len());
+  let mut bag = ParamBag::new();
+  let mut idx = 0_usize;
+  while let Some(token) = opt_raw.get(idx) {
+    if token.eq_ignore_ascii_case(b"PARAMS") {
+      let cnt = usize::try_from(parse_i64(opt_raw.get(idx + 1)?)?).ok()?;
+      if !cnt.is_multiple_of(2) {
+        return None;
+      }
+      let start = idx.checked_add(2)?;
+      let end = start.checked_add(cnt)?;
+      let pair_raw = opt_raw.get(start..end)?;
+      for [name_raw, value] in pair_raw.as_chunks::<2>().0 {
+        let name = text(name_raw)?;
+        bag.insert_param(
+          name.trim_start_matches('$'),
+          ParamValue::Blob(value.clone()),
+        );
+      }
+      idx = end;
+      continue;
+    }
+    opt_li.push(text(token)?);
+    idx += 1;
+  }
+  Some((opt_li, bag))
 }
 
 /// Serves `FT.AGGREGATE index query [pipeline]`.
@@ -389,7 +420,12 @@ fn put_info(sink: &mut ReplySink<'_>, name: &str, info: &IndexInfo) -> Result<bo
     OnKind::Hash => "HASH",
     OnKind::Json => "JSON",
   };
-  sink.array_len(12)?;
+  // Valkey returns a map under RESP3 and a flat key/value array under RESP2.
+  if sink.version() == RespVersion::Resp3 {
+    sink.map_len(6)?;
+  } else {
+    sink.array_len(12)?;
+  }
   put_pair(sink, "index_name", name.as_bytes())?;
   sink.bulk(Some(b"index_options"))?;
   sink.array_len(2)?;
@@ -438,13 +474,19 @@ fn put_pair(sink: &mut ReplySink<'_>, key: &str, value: &[u8]) -> Result<()> {
 
 /// Refreshes the search documents of one Hash key.
 ///
-/// The first matching index defines the declared field types; every other Hash
-/// index sharing the prefix receives the same typed document, and fields absent
-/// from a schema stay as text for `RETURN`.
+/// The per-database schema generation row is read first, so a database without
+/// any search index returns after one small point read instead of scanning the
+/// hash and every registered index. Once an index claims the key, the raw field
+/// bytes go through `on_hash_raw_write`, which decodes binary `FLOAT32` vectors
+/// per index schema, and every returned vector index is flushed after the
+/// commit so no HNSW merge is missed.
 pub(crate) async fn sync_hash_write<B: KvClient + 'static>(
   ctx: &StoreCtx<'_, B>,
   key: &[u8],
 ) -> CoreResult<(), IndexError> {
+  if !schema_present(ctx).await? {
+    return Ok(());
+  }
   let store = ctx.open().map_err(IndexError::Store)?;
   match store.hlen(key).await {
     Ok(0) => return sync_delete(ctx, key).await,
@@ -452,28 +494,37 @@ pub(crate) async fn sync_hash_write<B: KvClient + 'static>(
     Err(err) => return Err(IndexError::Store(err)),
   }
   let engine = ctx.open_search();
-  let Some(index) = matching_index(&engine, key, OnKind::Hash).await? else {
+  if matching_index_li(&engine, key, OnKind::Hash)
+    .await?
+    .is_empty()
+  {
     return Ok(());
-  };
-  let pair_li = store.hgetall(key).await.map_err(IndexError::Store)?;
-  let field_map = hash_field_map(&index, &pair_li);
+  }
+  let field_li: Vec<RawHashField> = store.hgetall(key).await.map_err(IndexError::Store)?;
   let mut txn = store.begin_txn().await.map_err(IndexError::Store)?;
-  engine
-    .on_hash_write(&mut txn, key, &field_map)
+  let flush_li = engine
+    .on_hash_raw_write(&mut txn, key, &field_li)
     .await
     .map_err(IndexError::Search)?;
   txn
     .commit()
     .await
     .map_err(|err| IndexError::Store(StoreError::from(err)))?;
-  flush_index(&engine, &index).await
+  flush_named(&engine, &flush_li).await
 }
 
 /// Refreshes the search documents of one JSON key.
+///
+/// The schema generation read keeps the no-index path free of a full document
+/// deserialization; a key claimed by an index is parsed once and written through
+/// the transactional hook, then every touched vector index is flushed.
 pub(crate) async fn sync_json_write<B: KvClient + 'static>(
   ctx: &StoreCtx<'_, B>,
   key: &[u8],
 ) -> CoreResult<(), IndexError> {
+  if !schema_present(ctx).await? {
+    return Ok(());
+  }
   let store = ctx.open().map_err(IndexError::Store)?;
   let doc = match store.json_load(key).await {
     Ok(Some(doc)) => doc,
@@ -482,11 +533,14 @@ pub(crate) async fn sync_json_write<B: KvClient + 'static>(
     Err(err) => return Err(IndexError::Store(err)),
   };
   let engine = ctx.open_search();
-  let Some(index) = matching_index(&engine, key, OnKind::Json).await? else {
+  if matching_index_li(&engine, key, OnKind::Json)
+    .await?
+    .is_empty()
+  {
     return Ok(());
-  };
+  }
   let mut txn = store.begin_txn().await.map_err(IndexError::Store)?;
-  engine
+  let flush_li = engine
     .on_json_write(&mut txn, key, doc.as_bytes())
     .await
     .map_err(IndexError::Search)?;
@@ -494,7 +548,7 @@ pub(crate) async fn sync_json_write<B: KvClient + 'static>(
     .commit()
     .await
     .map_err(|err| IndexError::Store(StoreError::from(err)))?;
-  flush_index(&engine, &index).await
+  flush_named(&engine, &flush_li).await
 }
 
 /// Removes one key from every index that claims it.
@@ -507,6 +561,9 @@ pub(crate) async fn sync_delete<B: KvClient + 'static>(
   ctx: &StoreCtx<'_, B>,
   key: &[u8],
 ) -> CoreResult<(), IndexError> {
+  if !schema_present(ctx).await? {
+    return Ok(());
+  }
   let engine = ctx.open_search();
   let name_li = engine.ft_list().await.map_err(IndexError::Search)?;
   if name_li.is_empty() {
@@ -540,7 +597,10 @@ pub(crate) async fn sync_delete<B: KvClient + 'static>(
       .map_err(|err| IndexError::Store(StoreError::from(err)))?;
   }
   for index in &index_li {
-    flush_index(&engine, index).await?;
+    engine
+      .flush_index(index)
+      .await
+      .map_err(IndexError::Search)?;
   }
   Ok(())
 }
@@ -558,83 +618,55 @@ pub(crate) async fn sync_key<B: KvClient + 'static>(
   }
 }
 
-/// First registered index of `on` claiming `key`.
-async fn matching_index<B: KvClient + 'static>(
+/// Whether the bound database has ever registered a search index.
+///
+/// The generation row is the same fence the search write hooks consult, so a
+/// missing row proves that no index can claim the key and the caller skips the
+/// record scan entirely.
+async fn schema_present<B: KvClient + 'static>(
+  ctx: &StoreCtx<'_, B>,
+) -> CoreResult<bool, IndexError> {
+  let store = ctx.open().map_err(IndexError::Store)?;
+  let engine = ctx.open_search();
+  let txn = store.begin_txn().await.map_err(IndexError::Store)?;
+  let present = txn
+    .get(&engine.key().schema_gen_key())
+    .await
+    .map_err(|err| IndexError::Store(StoreError::from(err)))?
+    .is_some();
+  Ok(present)
+}
+
+/// Every registered index of `on` that claims `key`.
+async fn matching_index_li<B: KvClient + 'static>(
   engine: &SearchHandle<B>,
   key: &[u8],
   on: OnKind,
-) -> CoreResult<Option<SearchIndex>, IndexError> {
+) -> CoreResult<Vec<SearchIndex>, IndexError> {
   let name_li = engine.ft_list().await.map_err(IndexError::Search)?;
+  let mut index_li = Vec::with_capacity(name_li.len());
   for name in name_li {
     let index = engine.index(&name).await.map_err(IndexError::Search)?;
     if index.on() == on && index.schema().matches_prefix(key) {
-      return Ok(Some(index));
+      index_li.push(index);
     }
   }
-  Ok(None)
+  Ok(index_li)
 }
 
-/// Flushes the pending HNSW merges of one index.
-async fn flush_index<B: KvClient + 'static>(
+/// Flushes the pending HNSW merges of every named index returned by a hook.
+async fn flush_named<B: KvClient + 'static>(
   engine: &SearchHandle<B>,
-  index: &SearchIndex,
+  name_li: &[Box<str>],
 ) -> CoreResult<(), IndexError> {
-  let has_vector = index
-    .schema()
-    .field_li
-    .iter()
-    .any(|spec| matches!(spec.kind, FieldKind::Vector { .. }));
-  if !has_vector {
-    return Ok(());
+  for name in name_li {
+    let index = engine.index(name).await.map_err(IndexError::Search)?;
+    engine
+      .flush_index(&index)
+      .await
+      .map_err(IndexError::Search)?;
   }
-  engine.flush_index(index).await.map_err(IndexError::Search)
-}
-
-/// Projects one Hash payload onto the fields of `index`.
-///
-/// Fields declared by the schema take their declared type; every other field
-/// stays a plain text value so `RETURN` can still project it from the stored
-/// document.
-fn hash_field_map(index: &SearchIndex, pair_li: &[KeyValue]) -> BTreeMap<Box<str>, FieldValue> {
-  let mut map = BTreeMap::new();
-  for (field, raw) in pair_li {
-    let Ok(raw) = from_utf8(raw) else {
-      continue;
-    };
-    let Some(name) = from_utf8(field).ok() else {
-      continue;
-    };
-    let spec = index
-      .schema()
-      .field_li
-      .iter()
-      .find(|spec| spec.name.as_ref() == name && matches!(spec.source, FieldSource::Whole));
-    let value = match spec.map(|spec| &spec.kind) {
-      Some(FieldKind::Text { .. }) => FieldValue::Text(Box::from(raw)),
-      Some(FieldKind::Tag { .. }) => FieldValue::Tag(Box::from(raw)),
-      Some(FieldKind::Numeric) => match raw.parse::<f64>() {
-        Ok(value) if value.is_finite() => FieldValue::Number(value),
-        _ => continue,
-      },
-      Some(FieldKind::Vector { dim, .. }) => match parse_vector(raw, *dim) {
-        Some(value) => FieldValue::Vector(value),
-        None => continue,
-      },
-      None => FieldValue::Text(Box::from(raw)),
-    };
-    map.insert(Box::from(name), value);
-  }
-  map
-}
-
-/// Parses one text vector such as `[1,2,3]`.
-fn parse_vector(raw: &str, dim: usize) -> Option<Box<[f32]>> {
-  let inner = raw.strip_prefix('[')?.strip_suffix(']')?;
-  let mut out = Vec::with_capacity(dim);
-  for item in inner.split(',') {
-    out.push(item.trim().parse::<f32>().ok()?);
-  }
-  (out.len() == dim).then(|| out.into_boxed_slice())
+  Ok(())
 }
 
 /// Writes the shared `OK` status.
@@ -644,7 +676,7 @@ fn ok(sink: &mut ReplySink<'_>) -> Result<bool> {
 }
 
 /// Writes one search engine error as a RESP error reply.
-fn search_err(sink: &mut ReplySink<'_>, err: SearchError) -> Result<bool> {
+pub(crate) fn search_err(sink: &mut ReplySink<'_>, err: SearchError) -> Result<bool> {
   let body = format!("ERR {err}").into_bytes();
   sink.error_body(&body)?;
   Ok(true)
