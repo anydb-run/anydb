@@ -32,19 +32,16 @@ pub(crate) fn search_path_li(value: &str) -> Vec<String> {
   out
 }
 
-/// Effective `search_path` of one session, defaulting to `"$user", public`.
+/// Effective `search_path` of one session.
+///
+/// An unset GUC keeps the PostgreSQL default `"$user", public`; an explicitly
+/// empty value resolves to an empty path instead of silently restoring the
+/// default.
 pub(crate) fn effective_search_path(guc: Option<&HashMap<String, String>>) -> Vec<String> {
-  guc.and_then(|map| map.get("search_path")).map_or_else(
-    || vec![String::from("$user"), String::from("public")],
-    |raw| {
-      let path = search_path_li(raw);
-      if path.is_empty() {
-        vec![String::from("$user"), String::from("public")]
-      } else {
-        path
-      }
-    },
-  )
+  match guc.and_then(|map| map.get("search_path")) {
+    None => vec![String::from("$user"), String::from("public")],
+    Some(raw) => search_path_li(raw),
+  }
 }
 
 /// Canonical rendering of one `search_path` value.

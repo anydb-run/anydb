@@ -56,18 +56,22 @@ impl<B: KvClient> EmbedSqlSession<B> {
     revert_plugin_undo_mem(&self.engine, scope, undo_li);
   }
 
-  /// Ends the plugin transaction, rolling it back when requested.
-  pub(super) async fn finish_plugin_txn(
-    &mut self,
-    commit: bool,
-    budget: TimeoutBudget,
-  ) -> PgResult<()> {
-    if !commit {
-      self.rollback_plugin_to(0, budget).await?;
-    }
+  /// Commits the plugin transaction, dropping its undo log.
+  pub(super) fn commit_plugin_txn(&mut self) {
     self.plugin_txn = None;
     self.plugin_savepoint_li.clear();
-    Ok(())
+  }
+
+  /// Rolls back the plugin transaction and clears its state unconditionally.
+  ///
+  /// The undo result is captured before the state is dropped so a failed
+  /// rollback can never leak an undo log or savepoint list into the next
+  /// transaction.
+  pub(super) async fn rollback_plugin_txn(&mut self, budget: TimeoutBudget) -> PgResult<()> {
+    let result = self.rollback_plugin_to(0, budget).await;
+    self.plugin_txn = None;
+    self.plugin_savepoint_li.clear();
+    result
   }
 }
 /// Restores `SYS_META_EXT` rows touched by `undone_li` to their previous state.

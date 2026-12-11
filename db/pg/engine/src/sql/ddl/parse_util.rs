@@ -1,5 +1,7 @@
 //! AST name, option and column-type parsing helpers.
 
+use anydb_kv::KvClient;
+
 use super::{context::node_list_part_li, prelude::*};
 
 pub(super) fn node_list_name(arena: &AstArena<'_>, node_li: NodeList) -> PgResult<String> {
@@ -184,6 +186,9 @@ pub(super) fn extract_add_col_type<'a>(lower: &'a str, col_name: &str) -> &'a st
 /// Resolved column type: base type, array element type and serial flag.
 pub(super) type ColumnType = (SqlType, Option<SqlType>, bool);
 
+/// Resolved declared type: base type, array element type and catalog enum OID.
+pub(super) type DeclaredType = (SqlType, Option<SqlType>, Option<u32>);
+
 pub(super) fn column_type(
   arena: &AstArena<'_>,
   type_name: &TypeName,
@@ -195,17 +200,23 @@ pub(super) fn column_type(
     }
     return Ok((ty, None, false));
   }
-  let raw_name = node_list_name(arena, type_name.name)
-    .unwrap_or_default()
-    .to_ascii_lowercase();
-  let serial = raw_name.ends_with("serial");
+  // Keep a schema qualifier in the resolved text so a built-in name under an
+  // unknown schema is rejected instead of being silently accepted.
+  let part_li = node_list_part_li(arena, type_name.name);
+  let raw_name = match part_li.as_slice() {
+    [] => String::new(),
+    [single] => single.to_ascii_lowercase(),
+    _ => part_li.join(".").to_ascii_lowercase(),
+  };
+  let serial = matches!(
+    raw_name.as_str(),
+    "serial" | "serial4" | "bigserial" | "serial8" | "smallserial" | "serial2"
+  );
   if serial {
-    let ty = if raw_name.contains("bigserial") || raw_name.contains("serial8") {
-      SqlType::Int8
-    } else if raw_name.contains("smallserial") || raw_name.contains("serial2") {
-      SqlType::Int2
-    } else {
-      SqlType::Int4
+    let ty = match raw_name.as_str() {
+      "bigserial" | "serial8" => SqlType::Int8,
+      "smallserial" | "serial2" => SqlType::Int2,
+      _ => SqlType::Int4,
     };
     return Ok((ty, None, true));
   }
@@ -214,17 +225,57 @@ pub(super) fn column_type(
     .or_else(|| raw_name.strip_prefix("pg_catalog."))
     .unwrap_or(&raw_name)
     .trim_matches('"');
+  // Plugin types are registered by bare name; a schema qualifier on one is
+  // accepted exactly like the extension runtime itself does.
+  let plugin_name = stripped.rsplit('.').next().unwrap_or(stripped);
   if let Some(reg) = plugin_reg
-    && let Some(pt) = reg.resolve_type(stripped)
+    && let Some(pt) = reg.resolve_type(plugin_name)
   {
     if type_name.array_dim > 0 {
       return Ok((SqlType::AnyArray, Some(pt.base_ty), false));
     }
     return Ok((pt.base_ty, None, false));
   }
-  let (ty, elem) = resolve_type_and_elem(&raw_name)?;
+  let (ty, elem) = resolve_type_and_elem(stripped)?;
   if type_name.array_dim > 0 && elem.is_none() {
     return Ok((SqlType::AnyArray, Some(ty), false));
   }
   Ok((ty, elem, false))
+}
+
+/// Resolves one raw declared type through catalog enums and plugin types.
+///
+/// The unparsed fallback path recovers the leading identifier from the source
+/// text; an array marker keeps a catalog enum as `anyarray` of text and a
+/// plugin type as `anyarray` of its base type.
+pub(super) fn resolve_declared_type<B: KvClient>(
+  engine: &EngineCtx<B>,
+  resolve_enum: &impl Fn(&[&str]) -> Option<u32>,
+  type_src: &str,
+) -> PgResult<DeclaredType> {
+  let raw = type_src.trim();
+  let name_end = raw
+    .find(|ch: char| ch == '(' || ch == '[' || ch.is_whitespace())
+    .unwrap_or(raw.len());
+  let name = &raw[..name_end];
+  let is_array = raw.contains('[');
+  let part_li: Vec<&str> = name.split('.').collect();
+  if let Some(oid) = resolve_enum(&part_li) {
+    return Ok(if is_array {
+      (SqlType::AnyArray, Some(SqlType::Text), Some(oid))
+    } else {
+      (SqlType::Text, None, Some(oid))
+    });
+  }
+  if let Some(bare) = part_li.last().copied()
+    && let Some(pt) = engine.plugin_reg.borrow().resolve_type(bare)
+  {
+    return Ok(if is_array {
+      (SqlType::AnyArray, Some(pt.base_ty), None)
+    } else {
+      (pt.base_ty, None, None)
+    });
+  }
+  let (ty, elem) = resolve_type_and_elem(raw)?;
+  Ok((ty, elem, None))
 }

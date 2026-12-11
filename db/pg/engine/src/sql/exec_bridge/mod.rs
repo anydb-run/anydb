@@ -65,7 +65,7 @@ use hio::sync::Mutex;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
-use super::{pinned, resolve_type_and_elem, util, util::pg_config_name};
+use super::{pinned, resolve_exact_type_and_elem, util, util::pg_config_name};
 use crate::{
   engine::{EmbedCatalog, EngineCtx, ViewEntry, seed_oid},
   tier2::{GinPending, GinSearchReq, SqlRoutine, Tier2State, type_pg_oid},

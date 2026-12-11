@@ -367,7 +367,8 @@ impl<B: KvClient> EmbedSqlSession<B> {
         })
         .collect();
       if !ddl_li.is_empty() {
-        ddl::preflight_ddl_li(&self.engine, &routine_auth, &ddl_li)?;
+        let search_li = util::effective_search_path(Some(&self.guc));
+        ddl::preflight_ddl_li(&self.engine, &routine_auth, &search_li, &ddl_li)?;
       }
     }
     let mut host = self
@@ -436,9 +437,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       }
       // Transaction-level locks are released only once the commit is durable.
       self.release_xact_advisory().await;
-      if let Err(rollback_err) = self.finish_plugin_txn(true, budget).await {
-        log::warn!("plugin transaction finalisation failed: {rollback_err:?}");
-      }
+      self.commit_plugin_txn();
       if !self.notify_buf.is_empty() {
         let committed = self.notify_buf.commit();
         self.engine.tier2.deliver_from(
@@ -637,9 +636,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
         return Err(err.message.to_string());
       }
       self.release_xact_advisory().await;
-      if let Err(rollback_err) = self.finish_plugin_txn(true, budget).await {
-        log::warn!("plugin transaction finalisation failed: {rollback_err:?}");
-      }
+      self.commit_plugin_txn();
       if !self.notify_buf.is_empty() {
         let committed = self.notify_buf.commit();
         self.engine.tier2.deliver_from(

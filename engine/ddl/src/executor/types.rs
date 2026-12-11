@@ -155,6 +155,28 @@ pub struct DdlCall<'a> {
   pub abort: &'a AbortToken,
 }
 
+/// Explicit physical target of one HNSW build.
+///
+/// A partitioned index stores every leaf row in the parent physical graph, so
+/// the caller overrides the descriptor's own physical identity with the parent
+/// one before the online build starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HnswBuildTarget {
+  /// Physical table that owns the graph and index rows.
+  pub phys_table_id: i64,
+  /// Mode A isolation scope of that physical table.
+  pub scope_id: Option<ScopeId>,
+}
+
+/// Deadline and explicit physical target of one partitioned HNSW build.
+#[derive(Debug, Clone, Copy)]
+pub struct HnswBuildCall<'a> {
+  /// Statement or transaction deadline.
+  pub call: DdlCall<'a>,
+  /// Physical key space shared by every leaf partition.
+  pub target: HnswBuildTarget,
+}
+
 /// One online index request bound to its text-search host.
 pub struct IndexBuildReq<'a, G> {
   /// Deadline and cancellation of the statement.

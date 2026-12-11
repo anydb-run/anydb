@@ -8,6 +8,7 @@ use anydb_kv::KvClient;
 
 use super::{
   acl_owner::{find_kw_pos, parse_owner_to_role, resolve_owner_target},
+  context::resolve_object_schema,
   prelude::*,
 };
 
@@ -169,36 +170,34 @@ pub(super) async fn exec_owner_to_validated<B: KvClient>(
   let (kind, qualifier, object_name) = parse_owner_object(sql)
     .ok_or_else(|| PgDiag::new(SQLSTATE_SYNTAX_ERROR, "OWNER TO target is malformed"))?;
   let is_routine = matches!(kind, OwnerObject::Routine);
+  let object_parts = {
+    let mut parts = Vec::with_capacity(2);
+    if let Some(schema) = &qualifier {
+      parts.push(schema.clone());
+    }
+    parts.push(object_name.clone());
+    parts
+  };
   let schema_id = match kind {
     OwnerObject::View => {
-      let dir = engine.dir.borrow();
-      let found = match qualifier.as_deref() {
-        Some(schema_name) => dir
-          .schema(auth.tenant_id, auth.db_id, schema_name)
-          .and_then(|schema| {
-            dir.view_in(auth.tenant_id, auth.db_id, schema.schema_id, &object_name)
-          }),
-        None => search_li.iter().find_map(|schema_name| {
-          let schema = dir.schema(auth.tenant_id, auth.db_id, schema_name)?;
-          dir.view_in(auth.tenant_id, auth.db_id, schema.schema_id, &object_name)
-        }),
-      };
-      found.map(|entry| entry.meta.schema_id)
+      resolve_object_schema(engine, auth, &object_parts, search_li, |sid, name| {
+        engine
+          .dir
+          .borrow()
+          .view_in(auth.tenant_id, auth.db_id, sid, name)
+          .is_some()
+      })
+      .map(|(schema_id, _)| schema_id)
     }
     OwnerObject::Sequence => {
-      let dir = engine.dir.borrow();
-      let found = match qualifier.as_deref() {
-        Some(schema_name) => dir
-          .schema(auth.tenant_id, auth.db_id, schema_name)
-          .and_then(|schema| {
-            dir.sequence_in(auth.tenant_id, auth.db_id, schema.schema_id, &object_name)
-          }),
-        None => search_li.iter().find_map(|schema_name| {
-          let schema = dir.schema(auth.tenant_id, auth.db_id, schema_name)?;
-          dir.sequence_in(auth.tenant_id, auth.db_id, schema.schema_id, &object_name)
-        }),
-      };
-      found.map(|entry| entry.meta.schema_id)
+      resolve_object_schema(engine, auth, &object_parts, search_li, |sid, name| {
+        engine
+          .dir
+          .borrow()
+          .sequence_in(auth.tenant_id, auth.db_id, sid, name)
+          .is_some()
+      })
+      .map(|(schema_id, _)| schema_id)
     }
     OwnerObject::Routine => routine_schema_id(engine, auth, &object_name, qualifier.as_deref())?,
   };

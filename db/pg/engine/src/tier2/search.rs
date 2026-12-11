@@ -84,38 +84,6 @@ impl<B: KvClient> Tier2State<B> {
     removed_table
   }
 
-  /// Returns the owning table of a GIN index matching `name`.
-  pub(crate) fn gin_table_of_name(
-    &self,
-    name: &str,
-    belongs_to_db: impl Fn(u64) -> bool,
-  ) -> Option<u64> {
-    self
-      .gin_map
-      .borrow()
-      .iter()
-      .find(|((table_id, _), entry)| {
-        belongs_to_db(*table_id) && entry.index_name.eq_ignore_ascii_case(name)
-      })
-      .map(|((table_id, _), _)| *table_id)
-  }
-
-  /// Returns the owning table of an HNSW index matching `name`.
-  pub(crate) fn hnsw_table_of_name(
-    &self,
-    name: &str,
-    belongs_to_db: impl Fn(u64) -> bool,
-  ) -> Option<u64> {
-    self
-      .hnsw_map
-      .borrow()
-      .iter()
-      .find(|((table_id, _), entry)| {
-        belongs_to_db(*table_id) && entry.index_name.eq_ignore_ascii_case(name)
-      })
-      .map(|((table_id, _), _)| *table_id)
-  }
-
   /// Exports every GIN index snapshot owned by `table_id`.
   pub(crate) fn gin_snapshot_li_for_table(&self, table_id: u64) -> Vec<GinEntrySnapshot> {
     self

@@ -4,11 +4,10 @@ use core::{cell::RefCell, mem::take};
 use std::rc::Rc;
 
 use anydb_base::{ColId, OwnedDatum, TimeoutBudget};
-use anydb_index::Error as HnswError;
+use anydb_index::{Error as HnswError, hnsw_node_id};
 use anydb_kv::KvClient;
 use anydb_pg_err::SQLSTATE_INTERNAL_ERROR;
 use anydb_pg_proto::{PgResult, pg_error};
-use ihash::hash64;
 
 use super::{host::EmbedDmlHost, *};
 use crate::engine::EngineCtx;
@@ -113,10 +112,6 @@ impl<B: KvClient> EmbedDmlHost<'_, B> {
     img: &RowImage,
     col_pos_li: &[(ColId, usize)],
   ) {
-    let node_of = |handle: &Handle| match handle {
-      Handle::Int(value) => *value as u64,
-      other => hash64(&other.encode_handle()),
-    };
     let tier2 = &self.bridge.engine.tier2;
     let table_id = self.table.table_id.get();
     let vector_li: Vec<(ColId, Vec<f32>)> = col_pos_li
@@ -133,7 +128,7 @@ impl<B: KvClient> EmbedDmlHost<'_, B> {
       .filter(|((tid, _), _)| *tid == table_id)
       .map(|(key, entry)| (*key, entry.col_id))
       .collect();
-    let node = node_of(handle);
+    let node = hnsw_node_id(handle);
     let buffer = Rc::clone(&self.bridge.hnsw_pending);
     for (key, col_id) in entry_li {
       // A primary-key change writes a new node; the old node must be removed
@@ -143,7 +138,7 @@ impl<B: KvClient> EmbedDmlHost<'_, B> {
       {
         buffer.borrow_mut().push(HnswPending {
           key,
-          node: node_of(old_handle),
+          node: hnsw_node_id(old_handle),
           action: HnswAction::Tombstone,
         });
       }

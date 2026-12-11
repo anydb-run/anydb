@@ -371,7 +371,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     self.clear_pending_routine();
     self.notify_buf.rollback();
     self.restore_local_guc();
-    if let Err(rollback_err) = self.finish_plugin_txn(false, budget).await {
+    if let Err(rollback_err) = self.rollback_plugin_txn(budget).await {
       log::warn!("plugin transaction finalisation failed: {rollback_err:?}");
     }
     self.txn_read_only = false;

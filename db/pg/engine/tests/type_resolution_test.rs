@@ -6,11 +6,16 @@ mod support;
 
 use std::{error, rc::Rc};
 
-use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, SchemaId, SqlType, TenantId, TimeoutBudget};
 use anydb_kv_mock::MockTiKvClient;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{
+  EmbedSqlSession, EngineCtx,
+  auth::auth_lookup,
+  plugin_host::{EmbedPluginHost, PersistedCFunc, PersistedExtension},
+};
 use anydb_pg_err::PgDiag;
 use anydb_pg_proto::SqlSessionSpi;
+use anydb_plugin_spi::{PluginRegistry, PluginScope};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -83,4 +88,191 @@ fn unknown_declared_type_is_rejected_and_catalog_types_resolve() -> TestResult {
     run(&mut session, "CREATE TABLE with_range (r int4range)").await?;
     Ok(())
   })
+}
+
+fn column_of(
+  engine: &EngineCtx<MockTiKvClient>,
+  tenant: TenantId,
+  db: DatabaseId,
+  table: &str,
+  column: &str,
+) -> Result<anydb_catalog::ColumnMeta, Box<dyn error::Error>> {
+  engine
+    .dir
+    .borrow()
+    .table(tenant, db, table)
+    .and_then(|embed| {
+      embed
+        .meta
+        .column_li
+        .iter()
+        .find(|item| item.name.as_str() == column)
+        .cloned()
+    })
+    .ok_or_else(|| format!("column {table}.{column} is missing").into())
+}
+
+#[test]
+fn array_modifiers_builtin_types_and_serial_names() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (engine, mut session, tenant_id, db_id) = new_session().await?;
+    run(
+      &mut session,
+      "CREATE TABLE mod_arrays (a varchar(10)[], b numeric(10, 2)[], c int4[][])",
+    )
+    .await?;
+    let a = column_of(&engine, tenant_id, db_id, "mod_arrays", "a")?;
+    assert_eq!(a.pg_type, SqlType::VarcharArray);
+    assert_eq!(a.elem_type, Some(SqlType::Varchar));
+    assert_eq!(
+      column_of(&engine, tenant_id, db_id, "mod_arrays", "b")?.pg_type,
+      SqlType::NumericArray
+    );
+    assert_eq!(
+      column_of(&engine, tenant_id, db_id, "mod_arrays", "c")?.pg_type,
+      SqlType::Int4Array
+    );
+
+    run(
+      &mut session,
+      "CREATE TABLE builtin_types (v tsvector, q tsquery, m money, x xml)",
+    )
+    .await?;
+    for (name, ty) in [
+      ("v", SqlType::TsVector),
+      ("q", SqlType::TsQuery),
+      ("m", SqlType::Money),
+      ("x", SqlType::Xml),
+    ] {
+      assert_eq!(
+        column_of(&engine, tenant_id, db_id, "builtin_types", name)?.pg_type,
+        ty
+      );
+    }
+
+    run(
+      &mut session,
+      "CREATE TABLE serials (a serial2, b serial4, c serial8, d bigserial)",
+    )
+    .await?;
+    for (name, ty) in [
+      ("a", SqlType::Int2),
+      ("b", SqlType::Int4),
+      ("c", SqlType::Int8),
+      ("d", SqlType::Int8),
+    ] {
+      assert_eq!(
+        column_of(&engine, tenant_id, db_id, "serials", name)?.pg_type,
+        ty
+      );
+    }
+    for sql in [
+      "CREATE TABLE bad_serial (x fakeserial)",
+      "CREATE TABLE bad_schema (x fakeschema.int4)",
+    ] {
+      assert_eq!(run_err(&mut session, sql).await?.sqlstate, "42704", "{sql}");
+    }
+    Ok(())
+  })
+}
+
+#[test]
+fn alter_column_type_enum_and_drop_function_enum_argument() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (engine, mut session, tenant_id, db_id) = new_session().await?;
+    run(&mut session, "CREATE TYPE mood AS ENUM ('sad', 'ok')").await?;
+    run(
+      &mut session,
+      "CREATE TABLE mood_t (id int8 PRIMARY KEY, m text)",
+    )
+    .await?;
+    run(&mut session, "ALTER TABLE mood_t ALTER COLUMN m TYPE mood").await?;
+    let col = column_of(&engine, tenant_id, db_id, "mood_t", "m")?;
+    assert_eq!(col.pg_type, SqlType::Text);
+    assert!(col.enum_type_oid.is_some(), "enum oid must be tracked");
+    run(&mut session, "ALTER TABLE mood_t ALTER COLUMN m TYPE text").await?;
+    assert!(
+      column_of(&engine, tenant_id, db_id, "mood_t", "m")?
+        .enum_type_oid
+        .is_none()
+    );
+
+    run(
+      &mut session,
+      "CREATE FUNCTION mood_name(mood) RETURNS text AS $$ SELECT $1::text $$ LANGUAGE sql IMMUTABLE",
+    )
+    .await?;
+    run(&mut session, "DROP FUNCTION mood_name(mood)").await?;
+    assert_eq!(
+      run_err(&mut session, "DROP FUNCTION mood_name(mood)")
+        .await?
+        .sqlstate,
+      "42883"
+    );
+    assert_eq!(
+      run_err(&mut session, "DROP FUNCTION mood_name(notarealtype)")
+        .await?
+        .sqlstate,
+      "42704"
+    );
+
+    // A modifier-bearing array type keeps its element type in the identity.
+    run(
+      &mut session,
+      "CREATE FUNCTION arr_fn(varchar(10)[]) RETURNS int8 AS $$ SELECT 1 $$ LANGUAGE sql IMMUTABLE",
+    )
+    .await?;
+    run(&mut session, "DROP FUNCTION arr_fn(varchar(10)[])").await?;
+    assert_eq!(
+      run_err(&mut session, "DROP FUNCTION arr_fn(varchar(10)[])")
+        .await?
+        .sqlstate,
+      "42883"
+    );
+    Ok(())
+  })
+}
+
+#[test]
+fn plugin_restore_failure_clears_the_half_registered_scope() -> TestResult {
+  let host = EmbedPluginHost::new();
+  let mut registry = PluginRegistry::new();
+  let (tenant_id, db_id) = (TenantId::new(7), DatabaseId::new(8));
+  let scope = PluginScope::new(tenant_id, db_id);
+  let ext = PersistedExtension {
+    name: String::from("ghost_ext"),
+    schema: String::from("public"),
+    version: String::from("1.0"),
+    relocatable: true,
+    comment: String::new(),
+    from_native_abi: true,
+  };
+  let c_func = PersistedCFunc {
+    name: String::from("ghost_fn"),
+    module_path: String::from("/nonexistent/ghost.so"),
+    symbol: String::from("ghost_fn"),
+    arg_ty_li: Vec::new(),
+    ret_ty: SqlType::Int4,
+    returns_set: false,
+    strict: false,
+    volatility: 0,
+  };
+  let outcome = host.restore_db_ext_li(
+    tenant_id,
+    db_id,
+    &[(SchemaId::new(1), 1, ext)],
+    &[(SchemaId::new(1), 2, c_func)],
+    &mut registry,
+  );
+  assert!(
+    outcome.is_err(),
+    "an unloadable C function must fail the restore"
+  );
+  assert!(
+    registry.installed_in(scope, "ghost_ext").is_none(),
+    "a failed restore must roll back the partial extension install"
+  );
+  Ok(())
 }

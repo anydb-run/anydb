@@ -3,9 +3,7 @@
 use std::time::Instant;
 
 use anydb_base::{ColId, IndexId, ScopeId, TimeoutBudget, TimeoutKind, tso_physical_ms};
-use anydb_catalog::{
-  IndexKind, IndexMeta, IndexState, SchemaDiffKind, TableMeta, gc_task_key, obj_key,
-};
+use anydb_catalog::{IndexKind, IndexState, SchemaDiffKind, TableMeta, gc_task_key, obj_key};
 use anydb_index::{Handle, Maintainer, Row};
 use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
@@ -18,9 +16,7 @@ use super::{
   CreateIndexReport, DdlCall, DdlExecutor, DropIndexReport, GinBackfillHost, IndexBuildReq,
   NoGinHost, decode_projected,
   family::FamilyBuild,
-  index_build::{
-    BackfillCtx, BackfillRun, IndexBuild, RowPair, backfill_projection, validate_build,
-  },
+  index_build::{BackfillCtx, BackfillRun, IndexBuild, RowPair, backfill_projection},
   is_retryable_write, read_required, read_table_at, set_index_state, successor,
 };
 use crate::{
@@ -30,122 +26,6 @@ use crate::{
 };
 
 impl<B: KvClient> DdlExecutor<B> {
-  /// Builds one secondary index online through the forward-only phases.
-  pub async fn create_index(
-    &self,
-    meta: &TableMeta,
-    index: IndexMeta,
-    handle_col: ColId,
-    batch: u32,
-    call: DdlCall<'_>,
-  ) -> Result<CreateIndexReport>
-  where
-    B: Clone,
-  {
-    self
-      .create_index_with_gin(
-        meta,
-        index,
-        handle_col,
-        batch,
-        IndexBuildReq {
-          call,
-          gin: &mut NoGinHost,
-        },
-      )
-      .await
-  }
-
-  /// Builds one secondary index with a host-owned GIN builder.
-  pub async fn create_index_with_gin<G: GinBackfillHost>(
-    &self,
-    meta: &TableMeta,
-    index: IndexMeta,
-    handle_col: ColId,
-    batch: u32,
-    req: IndexBuildReq<'_, G>,
-  ) -> Result<CreateIndexReport>
-  where
-    B: Clone,
-  {
-    let IndexBuildReq { call, gin } = req;
-    let DdlCall { budget, abort } = call;
-    super::validate_table(meta)?;
-    super::validate_column_li(meta)?;
-    validate_build(meta, &index, handle_col, batch)?;
-    if matches!(index.kind, IndexKind::Gin { .. }) {
-      gin.validate()?;
-    }
-    let shard = self.queue.shard_of(meta.tenant_id.get());
-    let lease = self
-      .queue
-      .try_lease(shard, budget)
-      .await
-      .ok_or(Error::LeaseLost)?;
-    let outcome = async {
-      let start_ts = self.backend().tso().await?;
-      let raw_id = self
-        .alloc
-        .next_ddl_job_id(meta.tenant_id, tso_physical_ms(start_ts), budget)
-        .await?;
-      let job_id = u64::try_from(raw_id).map_err(|_| Error::InvalidTable("DDL job id overflow"))?;
-      let mut job = DdlJob::new(
-        job_id,
-        meta.tenant_id.get(),
-        meta.db_id.get(),
-        meta.schema_id.get(),
-        meta.table_id.get(),
-        DdlKind::CreateIndex,
-      );
-      job.set_checkpoint(&JobCheckpoint {
-        object_id: index.index_id.get(),
-        cursor: Vec::new(),
-        applied_n: 0,
-      })?;
-      job.state = DdlJobState::Running;
-      self.queue.submit(&job, &lease, budget).await?;
-      match self
-        .run_index_job(
-          IndexBuild {
-            meta,
-            index: &index,
-            handle_col,
-            batch,
-          },
-          &mut job,
-          &lease,
-          call,
-          gin,
-        )
-        .await
-      {
-        Ok(mut report) => {
-          job.state = DdlJobState::Done;
-          self.queue.archive(&job, &lease, budget).await?;
-          report.job_id = job.job_id;
-          report.shard = shard;
-          Ok(report)
-        }
-        Err(err) => {
-          if let Err(rollback) = self
-            .rollback_index(meta, index.index_id, budget, abort)
-            .await
-          {
-            log::warn!("index rollback failed: {rollback}");
-          }
-          job.state = DdlJobState::Failed;
-          if let Err(archive) = self.queue.archive(&job, &lease, budget).await {
-            log::warn!("failed DDL job could not be archived: {archive}");
-          }
-          Err(err)
-        }
-      }
-    }
-    .await;
-    let _ = self.queue.release(&lease, budget).await;
-    outcome
-  }
-
   /// Resumes one claimed `CREATE INDEX` job from its durable cursor.
   pub async fn resume_index(
     &self,
@@ -213,6 +93,7 @@ impl<B: KvClient> DdlExecutor<B> {
             index: &index,
             handle_col,
             batch,
+            hnsw_target: None,
           },
           job,
           &lease,
@@ -353,7 +234,7 @@ impl<B: KvClient> DdlExecutor<B> {
   }
 
   /// Runs the phase transitions of one job after its row is durable.
-  async fn run_index_job<G: GinBackfillHost>(
+  pub(super) async fn run_index_job<G: GinBackfillHost>(
     &self,
     build: IndexBuild<'_>,
     job: &mut DdlJob,
@@ -369,6 +250,7 @@ impl<B: KvClient> DdlExecutor<B> {
       index,
       handle_col,
       batch,
+      hnsw_target,
     } = build;
     let DdlCall { budget, abort } = call;
     let mut next = meta.clone();
@@ -442,6 +324,7 @@ impl<B: KvClient> DdlExecutor<B> {
               index: &reorg_index,
               store: &store,
             },
+            hnsw_target,
             job,
             lease,
             run,
@@ -671,7 +554,7 @@ impl<B: KvClient> DdlExecutor<B> {
   /// `WriteReorg -> WriteOnly -> DeleteOnly -> Absent`. Only the final
   /// `DeleteOnly -> Absent` transition writes an open GC task, because the
   /// range is still being maintained by DML during the earlier states.
-  async fn rollback_index(
+  pub(super) async fn rollback_index(
     &self,
     meta: &TableMeta,
     index_id: IndexId,

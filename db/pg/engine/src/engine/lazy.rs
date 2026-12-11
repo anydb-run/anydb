@@ -313,16 +313,19 @@ impl<B: KvClient> EngineCtx<B> {
     }
     {
       let mut reg = self.plugin_reg.borrow_mut();
-      self
-        .plugin_host
-        .restore_db_ext_li(
-          tenant_id,
-          db_id,
-          &loaded.extension_li,
-          &loaded.c_func_li,
-          &mut reg,
-        )
-        .map_err(|err| Error::Session(err.message.to_string()))?;
+      if let Err(err) = self.plugin_host.restore_db_ext_li(
+        tenant_id,
+        db_id,
+        &loaded.extension_li,
+        &loaded.c_func_li,
+        &mut reg,
+      ) {
+        drop(reg);
+        // The restore cleared the scope, so the next entry point must read a
+        // fresh snapshot instead of trusting the partially applied one.
+        self.mark_db_stale(tenant_id, db_id, 0, None);
+        return Err(Error::Session(err.message.to_string()));
+      }
     }
     if !changed_seq_li.is_empty() {
       // A changed or removed sequence must not serve a stale cached window or

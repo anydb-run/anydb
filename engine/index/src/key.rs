@@ -111,6 +111,18 @@ impl Handle {
   }
 }
 
+/// Stable HNSW graph node of one row handle.
+///
+/// An integer handle uses its two's-complement bit pattern, so a negative
+/// primary key has exactly one encoding across backfill, update and delete.
+/// Every other handle hashes its base-row bytes.
+pub fn hnsw_node_id(handle: &Handle) -> u64 {
+  match handle {
+    Handle::Int(value) => *value as u64,
+    Handle::Common(_) => ihash::hash64(&handle.encode_handle()),
+  }
+}
+
 /// Decodes the handle tail of a non-unique index key.
 ///
 /// A tagged nine-byte tail is an integer handle. A longer tail that starts

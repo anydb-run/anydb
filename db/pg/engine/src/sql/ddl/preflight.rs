@@ -44,6 +44,7 @@ struct ObjectState {
 pub(crate) fn preflight_ddl_li<B: KvClient>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
+  search_li: &[String],
   ddl_li: &[String],
 ) -> PgResult<()> {
   let mut state_li: Vec<ObjectState> = Vec::new();
@@ -88,7 +89,7 @@ pub(crate) fn preflight_ddl_li<B: KvClient>(
             let Some(name) = parts.last() else {
               continue;
             };
-            if !grant_target_exists(&state_li, engine, auth, object, name) {
+            if !grant_target_exists(&state_li, engine, auth, search_li, object, name) {
               return Err(grant_undefined_error(object, name));
             }
           }
@@ -300,6 +301,7 @@ fn grant_target_exists<B: KvClient>(
   state_li: &[ObjectState],
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
+  search_li: &[String],
   object: anydb_parser::GrantObject,
   name: &str,
 ) -> bool {
@@ -314,26 +316,48 @@ fn grant_target_exists<B: KvClient>(
   if kind == DdlObject::Schema {
     return state_exists(state_li, engine, auth, kind, "", name);
   }
-  if state_li
+  let schema_name_li: Vec<&str> = search_li
     .iter()
-    .any(|entry| entry.kind == kind && entry.exists && entry.name.eq_ignore_ascii_case(name))
-  {
+    .map(|entry| {
+      if entry == "$user" {
+        auth.role_name.as_str()
+      } else {
+        entry.as_str()
+      }
+    })
+    .collect();
+  if state_li.iter().any(|entry| {
+    entry.kind == kind
+      && entry.exists
+      && entry.name.eq_ignore_ascii_case(name)
+      && schema_name_li
+        .iter()
+        .any(|schema| schema.eq_ignore_ascii_case(&entry.schema))
+  }) {
     return true;
   }
   let dir = engine.dir.borrow();
-  match kind {
-    DdlObject::Table => dir.table(auth.tenant_id, auth.db_id, name).is_some(),
-    DdlObject::Sequence => dir
-      .sequence_li(auth.tenant_id, auth.db_id)
-      .any(|entry| entry.meta.name.as_str().eq_ignore_ascii_case(name)),
-    DdlObject::View => dir
-      .view_li(auth.tenant_id, auth.db_id)
-      .any(|entry| entry.meta.name.as_str().eq_ignore_ascii_case(name)),
-    DdlObject::Type => dir
-      .enum_li(auth.tenant_id, auth.db_id)
-      .any(|entry| entry.name.as_str().eq_ignore_ascii_case(name)),
-    DdlObject::Schema => false,
-  }
+  let (tenant_id, db_id) = (auth.tenant_id, auth.db_id);
+  schema_name_li.iter().any(|schema_name| {
+    let Some(schema) = dir.schema(tenant_id, db_id, schema_name) else {
+      return false;
+    };
+    match kind {
+      DdlObject::Table => dir
+        .table_in(tenant_id, db_id, schema.schema_id, name)
+        .is_some(),
+      DdlObject::Sequence => dir
+        .sequence_in(tenant_id, db_id, schema.schema_id, name)
+        .is_some(),
+      DdlObject::View => dir
+        .view_in(tenant_id, db_id, schema.schema_id, name)
+        .is_some(),
+      DdlObject::Type => dir
+        .enum_in(tenant_id, db_id, schema.schema_id, name)
+        .is_some(),
+      DdlObject::Schema => false,
+    }
+  })
 }
 
 /// Builds the PostgreSQL duplicate-object diagnostic of one tracked kind.

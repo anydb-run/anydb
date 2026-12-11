@@ -352,7 +352,7 @@ pub(super) async fn exec_refresh_matview<B: KvClient>(
     );
     // Tier-2 GIN/HNSW indexes are keyed by the physical table, so the swap
     // must rebind them to the fresh physical id even though no rows remain.
-    rebind_ext_after_truncate(engine, auth, executor.as_ref(), &mut backing_meta, budget).await?;
+    rebind_ext_after_truncate(engine, auth, &mut backing_meta).await?;
 
     let mut next_entry = entry;
     next_entry.populated = false;
@@ -494,12 +494,9 @@ pub(super) async fn exec_refresh_matview<B: KvClient>(
       return Err(pg_error(err.sqlstate(), err.to_string()));
     }
     // A staged Tier-2 index was written under the staging physical id; rebind
-    // it to the now-visible id and persist the updated extension payload.
-    let executor = engine
-      .ddl_executor()
-      .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+    // it to the now-visible id.
     let mut updated_meta = host.backing_meta().clone();
-    rebind_ext_after_truncate(engine, auth, executor.as_ref(), &mut updated_meta, budget).await?;
+    rebind_ext_after_truncate(engine, auth, &mut updated_meta).await?;
     if let Some(slot) = engine.dir.borrow_mut().table_mut_in(
       auth.tenant_id,
       auth.db_id,

@@ -18,6 +18,30 @@ use super::{
   prelude::*,
 };
 
+/// Evicts a transaction-local GIN registration when the creating statement fails.
+///
+/// The posting-list backfill resolves its index through the runtime registry,
+/// so the entry exists before the descriptor is durable. Disarming after a
+/// successful publish keeps a failed statement from leaking it into a later
+/// transaction.
+struct GinRegistrationGuard<'a, B: KvClient> {
+  engine: &'a EngineCtx<B>,
+  index_name: &'a str,
+  table_id: u64,
+  armed: bool,
+}
+
+impl<B: KvClient> Drop for GinRegistrationGuard<'_, B> {
+  fn drop(&mut self) {
+    if self.armed {
+      let _removed: Option<u64> = self
+        .engine
+        .tier2
+        .drop_gin_by_name(self.index_name, |tid| tid == self.table_id);
+    }
+  }
+}
+
 pub(super) async fn exec_create_index<B: KvClient>(
   ctx: &DdlCtx<'_, '_, B>,
   catalog: &EmbedCatalog,
@@ -115,7 +139,15 @@ pub(super) async fn exec_create_index<B: KvClient>(
           }
           key_attr_li.push(IndexKeyAttr::new(&coll, &opclass));
         }
-      } else if !is_gin {
+      } else if is_gin {
+        // A GIN expression that is not a recognised text key cannot be
+        // represented by the text-search posting list; silently dropping it
+        // would build an index that misses the declared column.
+        return Err(pg_error(
+          SQLSTATE_FEATURE_NOT_SUPPORTED,
+          "GIN index expression is not supported",
+        ));
+      } else {
         expr_li.push(canonical_index_elem(arena, elem));
         expr_sql_li.push(arena.expr(elem.expr).span().slice(sql).to_owned());
       }
@@ -252,6 +284,37 @@ pub(super) async fn exec_create_index<B: KvClient>(
       gin_registrable,
     )
   };
+  // Validate every HNSW restriction before any OID or descriptor is written,
+  // so a rejected build cannot leave metadata behind.
+  if is_hnsw {
+    if def.unique {
+      return Err(pg_error(
+        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        "access method \"hnsw\" does not support unique indexes",
+      ));
+    }
+    if !expr_li.is_empty() || def.where_clause.is_some() {
+      return Err(pg_error(
+        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        "hnsw index does not support expressions or predicates",
+      ));
+    }
+    let [col_id] = key_col_li.as_slice() else {
+      return Err(pg_error(
+        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        "hnsw index requires exactly one vector key column",
+      ));
+    };
+    if table_meta
+      .column(*col_id)
+      .is_none_or(|column| column.pg_type != SqlType::Vector)
+    {
+      return Err(pg_error(
+        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        "hnsw key column must be a vector column",
+      ));
+    }
+  }
   // `KvHnswIndex` writes graph nodes outside the caller's `SqlTxn`, so a user
   // `ROLLBACK` could not undo a partially built graph. Reject the build inside
   // an explicit transaction block instead of leaving orphaned metadata. The
@@ -371,7 +434,9 @@ pub(super) async fn exec_create_index<B: KvClient>(
         ));
         continue;
       }
-      if let Some(child_embed) = dir.table(auth.tenant_id, auth.db_id, &route.child_name) {
+      if let Some(child_embed) =
+        dir.table_by_id(auth.tenant_id, auth.db_id, TableId::new(route.table_id))
+      {
         out_li.push(child_embed.meta.clone());
       }
     }
@@ -404,6 +469,12 @@ pub(super) async fn exec_create_index<B: KvClient>(
     return Ok(());
   }
 
+  let mut gin_guard = GinRegistrationGuard {
+    engine,
+    index_name: &index_name,
+    table_id: table_meta.table_id.get(),
+    armed: false,
+  };
   // The online executor streams its own bounded backfill and validates unique
   // keys batch by batch, so the in-memory scan below only serves the
   // in-transaction path. Scanning first would pull every row of a large table
@@ -441,7 +512,10 @@ pub(super) async fn exec_create_index<B: KvClient>(
       scanned_target_li.push((target_meta.clone(), target_store, backfill_row_li));
     }
 
-    if new_index.unique && !is_gin && !new_index.key_col_li.is_empty() {
+    if new_index.unique
+      && !is_gin
+      && (!new_index.key_col_li.is_empty() || new_index.expr_raw.is_some())
+    {
       let mut seen_key_set: HashSet<Vec<u8>> = HashSet::default();
       for (target_meta, target_store, backfill_row_li) in &scanned_target_li {
         let target_idx = if target_meta.table_id == table_meta.table_id {
@@ -487,6 +561,7 @@ pub(super) async fn exec_create_index<B: KvClient>(
         gin_cfg,
         gin_expression,
       )?;
+      gin_guard.armed = true;
       let col_pos_li: Vec<(ColId, usize)> = table_meta
         .column_li
         .iter()
@@ -547,7 +622,7 @@ pub(super) async fn exec_create_index<B: KvClient>(
           }
         }
       }
-    } else if !is_gin && !new_index.key_col_li.is_empty() {
+    } else if !is_gin && (!new_index.key_col_li.is_empty() || new_index.expr_raw.is_some()) {
       for (target_meta, target_store, backfill_row_li) in &scanned_target_li {
         if backfill_row_li.is_empty() {
           continue;
@@ -583,8 +658,10 @@ pub(super) async fn exec_create_index<B: KvClient>(
   }
 
   // The in-transaction path keeps the in-memory backfill but publishes the
-  // descriptor through the same single `TableMeta::index_li` track.
-  if is_gin && gin_registrable {
+  // descriptor through the same single `TableMeta::index_li` track. A target
+  // list that already ran the posting-list backfill registered its runtime
+  // index there, so this only covers an index with no leaf to backfill.
+  if is_gin && gin_registrable && target_meta_li.is_empty() {
     register_gin_index(
       engine,
       &table_meta,
@@ -593,6 +670,7 @@ pub(super) async fn exec_create_index<B: KvClient>(
       gin_cfg,
       gin_expression,
     )?;
+    gin_guard.armed = true;
   }
   publish_index_descriptor(IndexPublishReq {
     engine,
@@ -604,6 +682,7 @@ pub(super) async fn exec_create_index<B: KvClient>(
     budget,
   })
   .await?;
+  gin_guard.armed = false;
 
   Ok(())
 }

@@ -26,6 +26,7 @@ mod gin_host;
 mod hnsw;
 mod index;
 mod index_build;
+mod index_online;
 mod schema;
 mod table;
 mod types;

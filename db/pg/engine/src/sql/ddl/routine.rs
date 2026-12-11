@@ -4,7 +4,9 @@ use anydb_kv::KvClient;
 use ihash::HashMap;
 
 use super::{
-  context::{DdlCtx, PluginDdl, node_id_part_li, node_list_part_li, resolve_create_schema},
+  context::{
+    DdlCtx, PluginDdl, enum_oid_of, node_id_part_li, node_list_part_li, resolve_create_schema,
+  },
   extension::record_c_func_meta_scope,
   parse_util::{column_type, node_list_name},
   prelude::*,
@@ -46,23 +48,78 @@ pub(crate) fn default_routine_schema<B: KvClient>(
   String::from("public")
 }
 
-pub(super) fn parse_drop_func_sig(raw: &str) -> Option<Vec<SigArgTy>> {
-  let open = raw.find('(')?;
-  let close = raw.rfind(')')?;
+pub(super) fn parse_drop_func_sig<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  search_li: &[String],
+  raw: &str,
+) -> PgResult<Option<Vec<SigArgTy>>> {
+  let Some(open) = raw.find('(') else {
+    return Ok(None);
+  };
+  let Some(close) = raw.rfind(')') else {
+    return Ok(None);
+  };
   if close <= open {
-    return None;
+    return Ok(None);
   }
   let inner = raw[open + 1..close].trim();
   if inner.is_empty() {
-    return Some(Vec::new());
+    return Ok(Some(Vec::new()));
   }
   let mut out = Vec::new();
   for part in split_top_level(inner, ',') {
-    if let Some(sig) = resolve_drop_arg_type(part) {
+    if let Some(sig) = resolve_catalog_arg_type(engine, auth, search_li, part) {
+      out.push(sig);
+      continue;
+    }
+    // `OUT` parameters are not part of the routine identity.
+    if let Some(sig) = resolve_drop_arg_type(part)? {
       out.push(sig);
     }
   }
-  Some(out)
+  Ok(Some(out))
+}
+
+/// Resolves one `DROP FUNCTION` argument that names a catalog enum or a plugin type.
+fn resolve_catalog_arg_type<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  search_li: &[String],
+  raw: &str,
+) -> Option<SigArgTy> {
+  let lower = raw.trim().to_ascii_lowercase();
+  if lower.starts_with("out ") {
+    return None;
+  }
+  let rest = if let Some(tail) = lower.strip_prefix("in ") {
+    tail.trim()
+  } else if let Some(tail) = lower.strip_prefix("inout ") {
+    tail.trim()
+  } else if let Some(tail) = lower.strip_prefix("variadic ") {
+    tail.trim()
+  } else {
+    lower.as_str()
+  };
+  let name_end = rest
+    .find(|ch: char| ch == '(' || ch == '[' || ch.is_whitespace())
+    .unwrap_or(rest.len());
+  let part_li: Vec<&str> = rest[..name_end].split('.').collect();
+  let is_array = rest.contains('[');
+  let elem = if enum_oid_of(engine, auth, &part_li, search_li).is_some() {
+    SqlType::Text
+  } else {
+    engine
+      .plugin_reg
+      .borrow()
+      .resolve_type(part_li.last().copied()?)
+      .map(|pt| pt.base_ty)?
+  };
+  Some(if is_array {
+    (SqlType::AnyArray, Some(elem))
+  } else {
+    (elem, None)
+  })
 }
 
 /// Requires the caller to hold schema creation privileges (`owner` or superuser).
@@ -221,6 +278,7 @@ pub(super) async fn exec_drop_function<B: KvClient>(
   arena: &AstArena<'_>,
   drop: &DropStmt,
   sql: &str,
+  search_li: &[String],
 ) -> PgResult<()> {
   let PluginDdl {
     engine,
@@ -236,7 +294,7 @@ pub(super) async fn exec_drop_function<B: KvClient>(
       Node::Name { span, .. } => span.slice(sql),
       _ => name,
     };
-    let arg_sig = parse_drop_func_sig(raw);
+    let arg_sig = parse_drop_func_sig(engine, auth, search_li, raw)?;
     let sig_li = engine
       .tier2
       .matching_function_sig_li(auth.tenant_id, auth.db_id, schema, name, arg_sig.as_deref())
