@@ -116,6 +116,12 @@ pub struct ValkeyServer<B: KvClient + 'static = TiKvClient, W: RemoteWake = Noop
   pub(crate) acl_resync_gen: Rc<Cell<u64>>,
   /// Last global ACL generation each tenant loaded from the control plane.
   pub(crate) acl_synced_gen: Rc<RefCell<HashMap<TenantId, u64>>>,
+  /// Latest ACL commit TSO of each tenant, advanced by local writes and CDC.
+  ///
+  /// An idle session whose scan watermark is below this value may no longer
+  /// hold the current user policy, so it must resume through the revalidation
+  /// path instead of the inline fast path.
+  pub(crate) acl_change_tso: Rc<RefCell<HashMap<TenantId, u64>>>,
   /// Bounded ACL denial log shared with `ACL LOG`.
   pub(crate) acl_log: RefCell<AclLog>,
   /// Cluster node identifier stamped into usage slices.
@@ -287,6 +293,7 @@ impl<B: KvClient + 'static> ValkeyServer<B, NoopWake> {
       acl_dirty: Rc::new(RefCell::new(HashSet::new())),
       acl_resync_gen: Rc::new(Cell::new(0)),
       acl_synced_gen: Rc::new(RefCell::new(HashMap::new())),
+      acl_change_tso: Rc::new(RefCell::new(HashMap::new())),
       acl_log: RefCell::new(AclLog::default()),
       node_id: 0,
       core_id: 0,
@@ -401,6 +408,19 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     self.auth.as_ref()
   }
 
+  /// Latest ACL commit TSO observed for one tenant.
+  #[must_use]
+  pub(crate) fn acl_change_tso(&self, tenant_id: TenantId) -> Option<u64> {
+    self.acl_change_tso.borrow().get(&tenant_id).copied()
+  }
+
+  /// Advances the ACL change watermark of one tenant, ignoring older commits.
+  pub(crate) fn advance_acl_change_tso(&self, tenant_id: TenantId, tso: u64) {
+    let mut map = self.acl_change_tso.borrow_mut();
+    let slot = map.entry(tenant_id).or_insert(0);
+    *slot = (*slot).max(tso);
+  }
+
   /// Records one ACL denial in the bounded `ACL LOG` ring.
   pub(crate) fn acl_log_record(&self, session: &ValkeySession, reason: DenyReason, object: &[u8]) {
     let context = if session.in_multi {
@@ -408,14 +428,51 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     } else {
       "toplevel"
     };
+    self.acl_log_record_with(session, reason, context, object);
+  }
+
+  /// Records one ACL denial under an explicit execution context.
+  pub(crate) fn acl_log_record_with(
+    &self,
+    session: &ValkeySession,
+    reason: DenyReason,
+    context: &'static str,
+    object: &[u8],
+  ) {
     let username = session
       .identity
       .as_ref()
       .map_or("default", |identity| identity.role_name.as_str());
+    self.acl_log_entry(reason, context, object, username, session.client_id);
+  }
+
+  /// Records one ACL denial with an explicit user and client identifier.
+  pub(crate) fn acl_log_entry(
+    &self,
+    reason: DenyReason,
+    context: &'static str,
+    object: &[u8],
+    username: &str,
+    client_id: u64,
+  ) {
     self
       .acl_log
       .borrow_mut()
-      .record(reason, context, object, username);
+      .record(reason, context, object, username, client_id);
+  }
+
+  /// Records one pre-login authentication failure.
+  ///
+  /// Upstream stores the attempted user name both as the object and as the
+  /// entry user, because the session never authenticated.
+  pub(crate) fn acl_log_auth_failure(&self, session: &ValkeySession, username: &str) {
+    self.acl_log.borrow_mut().record(
+      DenyReason::Auth,
+      "toplevel",
+      username.as_bytes(),
+      username,
+      session.client_id,
+    );
   }
   /// Deployment default tenant used when no routing hint is present.
   #[inline]

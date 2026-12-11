@@ -3,7 +3,7 @@
 use core::{net::SocketAddr, result::Result as CoreResult};
 use std::rc::Rc;
 
-use anydb_base::Error as BaseError;
+use anydb_base::{Error as BaseError, TenantId};
 use anydb_engine_spi::{ConnLease, DehydratedOverlay, IdleSessionSpi, SessionIdentity};
 use anydb_kv::KvClient;
 use hio_buf::LocalBufMut;
@@ -43,6 +43,8 @@ const IDLE_TLS: u8 = 1 << 1;
 const IDLE_WIRE_CLEAN: u8 = 1 << 2;
 /// Bit flag: the session sat at a clean dehydration boundary.
 const IDLE_DEHYDRATABLE: u8 = 1 << 3;
+/// Bit flag: an ACL scan watermark was captured with the policy.
+const IDLE_ACL_WATERMARK: u8 = 1 << 4;
 /// Idle Valkey session state kept while a socket rests in the idle pool.
 ///
 /// The slot holds only shared handles and scalars; the active [`ValkeySession`]
@@ -63,8 +65,13 @@ pub struct ValkeyIdle {
   pub peer: Option<SocketAddr>,
   /// Relative idle-session timeout carried by the session.
   pub idle_timeout_ms: u64,
-  /// Session flags: authentication, TLS, wire cleanliness and dehydration.
+  /// Session flags: authentication, TLS, wire cleanliness, dehydration and
+  /// whether an ACL watermark is present.
   flags: u8,
+  /// Tenant of the ACL scan that fed `policy`, zero without a watermark.
+  acl_wm_tenant: u64,
+  /// TSO of the ACL scan that fed `policy`.
+  acl_wm_tso: u64,
 }
 impl ValkeyIdle {
   /// Wraps one session for idle parking and releases the active session state.
@@ -93,6 +100,13 @@ impl ValkeyIdle {
         flags |= IDLE_DEHYDRATABLE;
       }
     }
+    let (acl_wm_tenant, acl_wm_tso) = match session.acl_sync.watermark {
+      Some((tenant_id, tso)) => {
+        flags |= IDLE_ACL_WATERMARK;
+        (tenant_id.get(), tso.get())
+      }
+      None => (0, 0),
+    };
     let payload = Some(session.encode_idle_overlay().into_boxed_slice());
     Self {
       identity,
@@ -103,7 +117,17 @@ impl ValkeyIdle {
       peer,
       idle_timeout_ms,
       flags,
+      acl_wm_tenant,
+      acl_wm_tso,
     }
+  }
+
+  /// Whether the parked policy already covers ACL commits up to `tso`.
+  #[must_use]
+  pub(crate) fn acl_watermark_covers(&self, tenant_id: TenantId, tso: u64) -> bool {
+    self.flags & IDLE_ACL_WATERMARK != 0
+      && self.acl_wm_tenant == tenant_id.get()
+      && self.acl_wm_tso >= tso
   }
   /// Whether the deployment default user still requires an explicit `AUTH`.
   #[inline]

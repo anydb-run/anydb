@@ -1,8 +1,8 @@
 //! Whole-invocation ACL evaluation with the Valkey DB/CMD/KEY/CHANNEL priority.
 
 use anydb_valkey_proto::{
-  AclCatFlags, ChannelFlags, CmdArg, CmdFlags, CommandSpec, DbIdArgs, KeySpec, KeySpecFlags,
-  command_spec, command_spec_sub,
+  AclCatFlags, ChannelFlags, CmdArg, CmdFlags, CommandSpec, DbIdArgs, KeySpecFlags, command_spec,
+  command_spec_sub,
 };
 
 use super::{
@@ -10,7 +10,7 @@ use super::{
   policy::AclPolicy,
   selector::{AclSelector, PERM_ALL, PERM_READ, PERM_WRITE},
 };
-use crate::key_meta::key_index_li;
+use crate::key_meta::selector_key_deny;
 
 /// Dimension that denied one invocation, ordered by diagnostic priority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -23,6 +23,8 @@ pub(crate) enum DenyReason {
   Key,
   /// One channel argument is outside the selector.
   Channel,
+  /// The session failed authentication; recorded only in the ACL log.
+  Auth,
 }
 
 impl DenyReason {
@@ -34,6 +36,7 @@ impl DenyReason {
       Self::Command => "command",
       Self::Key => "key",
       Self::Channel => "channel",
+      Self::Auth => "auth",
     }
   }
 }
@@ -80,9 +83,6 @@ impl AclPolicy {
     arg_li: &[CmdArg<'_>],
     db_id: u64,
   ) -> Option<Deny> {
-    if self.selector_li().is_empty() {
-      return None;
-    }
     let invocation = Invocation {
       name,
       sub,
@@ -124,13 +124,13 @@ fn selector_deny(selector: &AclSelector, invocation: &Invocation<'_, '_>) -> Opt
       arg_idx: 0,
     });
   }
-  if let Some(spec) = invocation.spec {
-    if let Some(deny) = key_deny(selector, spec.key_spec_li, invocation.arg_li) {
-      return Some(deny);
-    }
-    if let Some(deny) = channel_deny(selector, spec.channel_spec_li, invocation.arg_li) {
-      return Some(deny);
-    }
+  if let Some(deny) = key_deny(selector, invocation) {
+    return Some(deny);
+  }
+  if let Some(spec) = invocation.spec
+    && let Some(deny) = channel_deny(selector, spec.channel_spec_li, invocation.arg_li)
+  {
+    return Some(deny);
   }
   None
 }
@@ -138,6 +138,8 @@ fn selector_deny(selector: &AclSelector, invocation: &Invocation<'_, '_>) -> Opt
 /// Database-level denial of one selector.
 fn db_deny(selector: &AclSelector, invocation: &Invocation<'_, '_>) -> Option<Deny> {
   let Some(spec) = invocation.spec else {
+    // An uncatalogued command (`JSON.*`) still reads and writes tenant keys,
+    // so it follows the database rule of the selected database.
     return (!selector.allows_db(invocation.db_id)).then_some(Deny {
       reason: DenyReason::Db,
       arg_idx: 0,
@@ -197,54 +199,37 @@ fn db_arg_positions(db_id_arg: DbIdArgs, arg_li: &[CmdArg<'_>]) -> Option<Vec<us
     }
     DbIdArgs::Keyword { keyword, from } => {
       let from = usize::from(from);
-      let (idx, _) = arg_li
+      // `COPY` accepts `DB` after `REPLACE`, so every keyword occurrence names
+      // a target database and the handler rejects a duplicate.
+      let position_li: Vec<usize> = arg_li
         .iter()
         .enumerate()
         .skip(from)
-        .find(|(_, arg)| arg.as_bytes().eq_ignore_ascii_case(keyword))?;
-      idx.checked_add(1).map(|pos| vec![pos])
+        .filter(|(_, arg)| arg.as_bytes().eq_ignore_ascii_case(keyword))
+        .filter_map(|(idx, _)| idx.checked_add(1))
+        .collect();
+      (!position_li.is_empty()).then_some(position_li)
     }
   }
 }
 
 /// Key-level denial of one selector.
-fn key_deny(
-  selector: &AclSelector,
-  key_spec_li: &[KeySpec],
-  arg_li: &[CmdArg<'_>],
-) -> Option<Deny> {
-  for key_spec in key_spec_li {
-    if key_spec.flag.contains(KeySpecFlags::NOT_KEY) {
-      continue;
-    }
-    let perm = key_perm(key_spec.flag);
-    match key_index_li(key_spec, arg_li) {
-      Ok(Some(index_li)) => {
-        for idx in index_li {
-          let Some(arg) = arg_li.get(idx) else {
-            continue;
-          };
-          if !selector.allows_key_access(arg.as_bytes(), perm) {
-            return Some(Deny {
-              reason: DenyReason::Key,
-              arg_idx: idx,
-            });
-          }
-        }
-      }
-      // A runtime-dependent key range is resolved by the same key walker the
-      // data path runs, so no second copy of the `JSON.*` rules lives here.
-      Ok(None) => {}
-      // A malformed count or out-of-range position fails closed.
-      Err(()) => {
-        return Some(Deny {
-          reason: DenyReason::Key,
-          arg_idx: 0,
-        });
-      }
-    }
-  }
-  None
+///
+/// The full key dimension of this selector is evaluated here, including the
+/// runtime rules of scripting and `JSON.*` commands, so no caller can stitch a
+/// command permission from one selector together with a key permission from
+/// another.
+fn key_deny(selector: &AclSelector, invocation: &Invocation<'_, '_>) -> Option<Deny> {
+  selector_key_deny(
+    selector,
+    invocation.name,
+    invocation.spec,
+    invocation.arg_li,
+  )
+  .map(|arg_idx| Deny {
+    reason: DenyReason::Key,
+    arg_idx,
+  })
 }
 
 /// First argument after the command name and its optional subcommand.

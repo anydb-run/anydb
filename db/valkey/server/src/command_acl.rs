@@ -12,46 +12,28 @@ use hio_buf::LocalBufMut;
 
 use crate::{acl::DenyReason, error::Result, session::ValkeySession};
 
-/// Verdict of the pre-dispatch authentication and ACL gate.
+/// Verdict of the pre-dispatch authentication gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Access {
   /// The command may run.
   Allow,
   /// The session must authenticate first.
   NoAuth,
-  /// The authenticated user lacks the command privilege.
-  NoPerm,
 }
 
-/// Evaluates the authentication and command-ACL gate of one invocation.
-pub(crate) fn access(
-  session: &ValkeySession,
-  name: &[u8],
-  sub: Option<&[u8]>,
-  first_arg: Option<&[u8]>,
-  core: Option<&CoreCmd<'_>>,
-) -> Access {
+/// Evaluates the authentication gate of one invocation.
+///
+/// Authorization is deliberately not decided here. The unified
+/// [`crate::acl::AclPolicy::check`] runs later and evaluates the database,
+/// command, key and channel dimensions in one selector pass, so the diagnostic
+/// priority cannot be reordered by a command-only pre-check.
+pub(crate) fn access(session: &ValkeySession, name: &[u8], core: Option<&CoreCmd<'_>>) -> Access {
   let auth_cmd = name.eq_ignore_ascii_case(b"AUTH");
   let hello_auth = matches!(core, Some(CoreCmd::Hello(arg)) if arg.auth.is_some());
-  if session.identity.is_none() {
-    if session.auth_required && !auth_cmd && !hello_auth {
-      return Access::NoAuth;
-    }
-    return Access::Allow;
+  if session.identity.is_none() && session.auth_required && !auth_cmd && !hello_auth {
+    return Access::NoAuth;
   }
-  // `AUTH` must stay reachable for a re-authentication, and `HELLO` only
-  // negotiates the dialect and the inline credentials.
-  if auth_cmd || name.eq_ignore_ascii_case(b"HELLO") {
-    return Access::Allow;
-  }
-  if session
-    .policy
-    .allows_command_invocation(name, sub, first_arg)
-  {
-    Access::Allow
-  } else {
-    Access::NoPerm
-  }
+  Access::Allow
 }
 
 /// Whether `raw` is a non-empty login token without ASCII control bytes.
@@ -104,6 +86,9 @@ pub(crate) fn put_deny_reply(out: &mut LocalBufMut, name: &[u8], reason: DenyRea
       )?;
       Ok(())
     }
+    // `Auth` is only recorded in `ACL LOG` and never returned by the policy
+    // check, so a defensive command denial is the closest RESP error.
+    DenyReason::Auth => put_noperm_reply(out, name),
   }
 }
 

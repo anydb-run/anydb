@@ -37,11 +37,13 @@ pub const CLIENT_CORE_MASK: u64 = ((1_u64 << CLIENT_CORE_BIT) - 1) << CLIENT_COR
 /// Tenant plus client tail appended to a catalog cancel-signal prefix.
 pub const CANCEL_TAIL_LEN: usize = 16;
 
-const ACL_ENC_VERSION: u8 = 1;
+const ACL_ENC_VERSION: u8 = 2;
 const FLAG_ENABLED: u8 = 1 << 0;
 const FLAG_PASS_RESET: u8 = 1 << 1;
 const FLAG_NOPASS: u8 = 1 << 2;
-const FLAG_KNOWN_MASK: u8 = FLAG_ENABLED | FLAG_PASS_RESET | FLAG_NOPASS;
+/// The user owns a runtime-only `SYS_TENANT_ROLE` row.
+const FLAG_RUNTIME_ROLE: u8 = 1 << 3;
+const FLAG_KNOWN_MASK: u8 = FLAG_ENABLED | FLAG_PASS_RESET | FLAG_NOPASS | FLAG_RUNTIME_ROLE;
 
 const CRED_NONE: u8 = 0;
 const CRED_AUTH_NONE: u8 = 1;
@@ -354,6 +356,9 @@ pub fn encode_acl_user(_tenant_id: TenantId, record: &AclUserRecord) -> Result<V
   if record.nopass {
     flag_bits |= FLAG_NOPASS;
   }
+  if record.is_runtime_role {
+    flag_bits |= FLAG_RUNTIME_ROLE;
+  }
   let cred_tag = if record.verifier_li.is_empty() {
     CRED_NONE
   } else {
@@ -446,6 +451,7 @@ pub fn decode_acl_user(
     nopass: (head.flag_bits & FLAG_NOPASS) != 0,
     pass_reset: (head.flag_bits & FLAG_PASS_RESET) != 0,
     verifier_li,
+    is_runtime_role: (head.flag_bits & FLAG_RUNTIME_ROLE) != 0,
     role_id,
     role_name_li,
     policy,

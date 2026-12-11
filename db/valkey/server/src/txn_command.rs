@@ -11,8 +11,8 @@ use core::mem::take;
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv::KvClient;
 use anydb_valkey_proto::{
-  CmdArg, CmdArgList, CoreCmd, Error as ProtoError, RespVersion, SelectDb, put_array_len,
-  put_err_code, put_err_msg, put_null, put_ok, put_queued, put_simple,
+  CmdArg, CmdArgList, CoreCmd, Error as ProtoError, RespVersion, SelectDb, command_spec_sub,
+  put_array_len, put_err_code, put_err_msg, put_null, put_ok, put_queued, put_simple,
 };
 use anydb_valkey_store::DbMapEntry;
 use hio::RemoteWake;
@@ -20,12 +20,10 @@ use hio_buf::LocalBufMut;
 use hio_sync::AbortToken;
 
 use crate::{
-  acl::{AclCatFlags, DenyReason, command_category_li},
-  command::{Parsed, SessionControl, is_db_independent_cmd, put_select_parse_error},
-  command_acl::{put_deny_reply, put_noperm_reply, put_parse_error, sanitize_reply_text},
+  acl::{AclCatFlags, DenyReason, command_category_li, command_has_sub},
+  command::{Parsed, SessionControl, put_select_parse_error},
+  command_acl::{put_deny_reply, put_parse_error, sanitize_reply_text},
   error::Result,
-  key_meta::keys_allowed,
-  pubsub_command::{channel_allowed, put_channel_noperm},
   server::ValkeyServer,
   session::ValkeySession,
 };
@@ -49,10 +47,10 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       }
       return Ok(SessionControl::Continue);
     }
-    let sub = match &core {
-      Ok(CoreCmd::Acl(arg)) | Ok(CoreCmd::Client(arg)) => Some(arg.sub),
-      Ok(CoreCmd::Command(arg)) => arg.sub,
-      _ => None,
+    let sub = if command_has_sub(name) {
+      list.rest().first().map(CmdArg::as_bytes)
+    } else {
+      None
     };
     if command_category_li(name, sub).is_empty() {
       session.txn.dirty = true;
@@ -75,55 +73,31 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       .check(name, sub, list.arg_li(), target_db.get())
     {
       session.txn.dirty = true;
-      let object = list
-        .arg_li()
-        .get(deny.arg_idx)
-        .map_or(name, CmdArg::as_bytes);
+      let object = if deny.reason == DenyReason::Command {
+        sub
+          .and_then(|sub| command_spec_sub(name, sub))
+          .map_or(name, |spec| spec.name)
+      } else {
+        list
+          .arg_li()
+          .get(deny.arg_idx)
+          .map_or(name, CmdArg::as_bytes)
+      };
       self.acl_log_record(session, deny.reason, object);
       put_deny_reply(out, name, deny.reason)?;
       return Ok(SessionControl::Continue);
     }
-    if !keys_allowed(&session.policy, name, list.arg_li()) {
-      session.txn.dirty = true;
-      self.acl_log_record(session, DenyReason::Key, name);
-      put_deny_reply(out, name, DenyReason::Key)?;
-      return Ok(SessionControl::Continue);
-    }
-    if !pubsub_channel_allowed(session, name, list) {
-      session.txn.dirty = true;
-      put_channel_noperm(out)?;
-      return Ok(SessionControl::Continue);
-    }
-    // A queued `SELECT` names its own destination, so the database the
-    // transaction has already reached must not decide its ACL. The new index
-    // is checked explicitly: a denied database rejects the queue entry and
-    // marks the transaction dirty, while an out-of-range value is left for the
-    // replay to reject so the queue stays ordered exactly like the wire.
+    // A queued `SELECT` names its own destination; the unified check above
+    // already validated that argument. The reached database only has to be
+    // recorded so `EXEC` replays the queue in wire order.
     let select_db = match &core {
       Ok(CoreCmd::Select(arg)) => Some(arg.db),
       _ => None,
     };
-    if let Some(SelectDb::Index(db_raw)) = select_db {
-      if !session.policy.allows_db(db_raw) {
-        session.txn.dirty = true;
-        put_noperm_reply(out, name)?;
-        return Ok(SessionControl::Continue);
-      }
-      if self.backend.db_in_range(db_raw) {
-        session.transaction_db_id = Some(DatabaseId::new(db_raw));
-      }
-    } else if select_db.is_none() {
-      // A queued command is checked against the database the transaction has
-      // reached, not the one the session still points at before `EXEC`.
-      let target_db = session.transaction_db_id.unwrap_or(session.db_id);
-      if !is_db_independent_cmd(name)
-        && (!session.policy.allows_db(target_db.get())
-          || (name.eq_ignore_ascii_case(b"FLUSHALL") && !session.policy.allows_all_dbs()))
-      {
-        session.txn.dirty = true;
-        put_noperm_reply(out, name)?;
-        return Ok(SessionControl::Continue);
-      }
+    if let Some(SelectDb::Index(db_raw)) = select_db
+      && self.backend.db_in_range(db_raw)
+    {
+      session.transaction_db_id = Some(DatabaseId::new(db_raw));
     }
     session.txn.queue_li.push(arg_li.to_vec());
     put_queued(out)?;
@@ -211,10 +185,8 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       put_parse_error(out, b"WATCH", &ProtoError::Arity)?;
       return Ok(SessionControl::Continue);
     }
-    if !keys_allowed(&session.policy, b"WATCH", list.arg_li()) {
-      put_noperm_reply(out, b"WATCH")?;
-      return Ok(SessionControl::Continue);
-    }
+    // `dispatch_command` evaluated the full ACL of this `WATCH` invocation
+    // before it reached this handler.
     let tenant_id = session
       .identity
       .as_ref()
@@ -261,24 +233,6 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     put_simple(out, b"RESET")?;
     Ok(SessionControl::Continue)
   }
-}
-
-/// Whether the channel arguments of one queued command are allowed.
-fn pubsub_channel_allowed(session: &ValkeySession, name: &[u8], list: &CmdArgList<'_>) -> bool {
-  if name.eq_ignore_ascii_case(b"PUBLISH") || name.eq_ignore_ascii_case(b"SPUBLISH") {
-    return list
-      .rest()
-      .first()
-      .is_none_or(|channel| session.policy.allows_channel(channel.as_bytes()));
-  }
-  if name.eq_ignore_ascii_case(b"SUBSCRIBE")
-    || name.eq_ignore_ascii_case(b"PSUBSCRIBE")
-    || name.eq_ignore_ascii_case(b"SSUBSCRIBE")
-  {
-    let is_pattern = name.eq_ignore_ascii_case(b"PSUBSCRIBE");
-    return !list.rest().is_empty() && channel_allowed(&session.policy, list.rest(), is_pattern);
-  }
-  true
 }
 
 /// Whether one command must not be queued inside a transaction.

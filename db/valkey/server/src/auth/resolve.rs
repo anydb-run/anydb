@@ -97,7 +97,9 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
           if !record.enabled {
             return Err(Error::Auth);
           }
-          let inherit = !self.is_runtime_role(auth.identity.tenant_id, record.role_id);
+          // A persisted runtime user never inherits the resident credential;
+          // an override of a resident role does.
+          let inherit = !record.is_runtime_role;
           let (nopass, verifier_li) = runtime_verifier_li(&record, &auth, inherit)?;
           let policy = self.effective_policy(tenant_name, &record);
           (auth, policy, nopass, verifier_li)

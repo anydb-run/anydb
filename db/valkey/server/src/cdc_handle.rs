@@ -40,6 +40,8 @@ pub struct ValkeyCdcHandle<B: KvClient + 'static = TiKvClient> {
   pub(crate) backend: Rc<ValkeyBackend<B>>,
   pub(crate) lua: Rc<RefCell<HashMap<TenantId, TenantLuaState>>>,
   pub(crate) acl_dirty: Rc<RefCell<ihash::HashSet<TenantId>>>,
+  /// Latest ACL commit TSO of each tenant, shared with the listener.
+  pub(crate) acl_change_tso: Rc<RefCell<HashMap<TenantId, u64>>>,
   /// Generation bumped by every feed reconnect.
   pub(crate) acl_resync_gen: Rc<Cell<u64>>,
   /// Authoritative ACL cache used to revalidate role members.
@@ -151,6 +153,11 @@ impl<B: KvClient + 'static> ValkeyCdcHandle<B> {
       && engine == EngineKind::Valkey
     {
       self.acl_dirty.borrow_mut().insert(tenant_id);
+      {
+        let mut map = self.acl_change_tso.borrow_mut();
+        let slot = map.entry(tenant_id).or_insert(0);
+        *slot = (*slot).max(change.commit_ts.get());
+      }
       match AclDocKind::from_u8(kind) {
         Some(AclDocKind::User) => {
           let _killed =

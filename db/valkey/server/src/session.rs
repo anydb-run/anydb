@@ -21,7 +21,12 @@ use crate::{
   txn::TxnState,
 };
 
-/// Upper bound of one dehydrated overlay slot.
+/// Upper bound of one parked `ValkeyIdle` memory slot.
+///
+/// The bound covers the whole idle slot, not only the encoded overlay payload:
+/// the shared identity and policy handles, the payload box, the peer address,
+/// the scalars and the ACL watermark all share this budget. `server.rs` asserts
+/// `size_of::<ValkeyIdle>() <= OVERLAY_MAX_BYTE` at compile time.
 pub const OVERLAY_MAX_BYTE: usize = 112;
 /// Upper bound of one `CLIENT SETNAME` value.
 pub const CLIENT_NAME_MAX_BYTE: usize = 64;

@@ -20,9 +20,6 @@ use crate::{
   store_ctx::StoreCtx,
 };
 
-/// Reply body of a `COPY ... DB` denied by the database ACL.
-const NOPERM_DB: &[u8] = b"NOPERM this user has no permissions to access the selected database";
-
 /// Executes one key-space command or returns `false` when `name` is not one.
 pub(crate) async fn exec_key_cmd<B: KvClient + 'static>(
   ctx: &StoreCtx<'_, B>,
@@ -240,10 +237,6 @@ async fn cmd_move<B: KvClient + 'static>(
     return Ok(true);
   }
   let db_id = DatabaseId::new(db_raw);
-  if !ctx.policy.allows_db(db_raw) {
-    sink.error_body(NOPERM_DB)?;
-    return Ok(true);
-  }
   // The destination hook and the destination physical range both need the
   // resolved map entry, so prime the cache before either is opened. The target
   // is registered so a rotation retry refreshes this second range as well.
@@ -417,12 +410,19 @@ async fn cmd_copy<B: KvClient + 'static>(
   };
   let mut replace = false;
   let mut db_id = ctx.db_id;
+  let mut db_seen = false;
   let mut idx = 2_usize;
   while let Some(opt) = arg_li.get(idx) {
     if opt.eq_ignore_ascii_case(b"REPLACE") {
       replace = true;
       idx += 1;
     } else if opt.eq_ignore_ascii_case(b"DB") {
+      // A duplicate target database has no upstream meaning, so the command is
+      // rejected as a syntax error instead of silently using the last value.
+      if db_seen {
+        return syntax_err(sink);
+      }
+      db_seen = true;
       let Some(raw) = arg_li.get(idx + 1).and_then(|raw| parse_i64(raw)) else {
         return syntax_err(sink);
       };
@@ -439,10 +439,6 @@ async fn cmd_copy<B: KvClient + 'static>(
     } else {
       return syntax_err(sink);
     }
-  }
-  if !ctx.policy.allows_db(db_id.get()) {
-    sink.error_body(NOPERM_DB)?;
-    return Ok(true);
   }
   // A cross-database copy resolves the destination range in the same retry
   // contract as `MOVE`, so the target is registered before it is opened.
