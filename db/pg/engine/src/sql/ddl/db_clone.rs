@@ -685,7 +685,15 @@ async fn clone_routine_li<B: KvClient>(
       .tier2
       .register_function_sig_in(tenant_id, dst_db_id, &src, schema_name, true)
       .map_err(|err| pg_error(SQLSTATE_INVALID_OBJECT_DEFINITION, err))?;
-    persist_routine_obj(engine, dst_auth, &registered_sig, &src, budget).await?;
+    persist_routine_obj(
+      engine,
+      dst_auth,
+      &registered_sig,
+      &src,
+      dst_auth.role_id,
+      budget,
+    )
+    .await?;
   }
   for routine in engine.tier2.sql_function_li(tenant_id, src_db_id) {
     let src = routine.src.clone();
@@ -693,7 +701,7 @@ async fn clone_routine_li<B: KvClient>(
       .tier2
       .register_sql_function_sig(tenant_id, dst_db_id, routine, true)
       .map_err(|err| pg_error(SQLSTATE_INVALID_OBJECT_DEFINITION, err))?;
-    persist_routine_obj(engine, dst_auth, &sig_text, &src, budget).await?;
+    persist_routine_obj(engine, dst_auth, &sig_text, &src, dst_auth.role_id, budget).await?;
   }
   Ok(())
 }
