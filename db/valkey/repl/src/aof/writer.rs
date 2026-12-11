@@ -9,6 +9,7 @@ use itoa::Buffer;
 use crate::{
   aof::{AofEntry, AofValue, checkpoint},
   error::{Error, Result},
+  projection::{STREAM_ID_TEXT_MAX, stream_id_parts_text},
   rdb::HashField,
   score::score_text,
 };
@@ -190,17 +191,13 @@ impl AofWriter {
       }
       AofValue::Stream(entry_li) => {
         let mut written = false;
+        let mut id_buf = [0_u8; STREAM_ID_TEXT_MAX];
         for entry in entry_li {
-          let mut id_text = Vec::with_capacity(41);
-          let mut ms_text = Buffer::new();
-          id_text.extend_from_slice(ms_text.format(entry.id.ms).as_bytes());
-          id_text.push(b'-');
-          let mut seq_text = Buffer::new();
-          id_text.extend_from_slice(seq_text.format(entry.id.seq).as_bytes());
+          let id_text = stream_id_parts_text(entry.id.ms, entry.id.seq, &mut id_buf)?;
           let mut arg_li = Vec::with_capacity(3 + entry.field_li.len() * 2);
           arg_li.push(CMD_XADD);
           arg_li.push(key);
-          arg_li.push(id_text.as_slice());
+          arg_li.push(id_text);
           for field in &entry.field_li {
             arg_li.push(field.field.as_slice());
             arg_li.push(field.value.as_slice());

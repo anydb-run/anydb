@@ -17,6 +17,7 @@ workspace = true
 anydb_base.workspace = true
 anydb_cdc.workspace = true
 anydb_engine_spi.workspace = true
+anydb_kv.workspace = true
 anydb_valkey_proto.workspace = true
 anydb_valkey_queue.workspace = true
 anydb_valkey_store.workspace = true
@@ -31,3 +32,5 @@ zmij = "1.0.23"
 
 [dev-dependencies]
 anydb_frame.workspace = true
+anydb_kv_mock.workspace = true
+hio = { workspace = true, features = ["mock"] }

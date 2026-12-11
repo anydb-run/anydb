@@ -2,30 +2,22 @@
 
 mod project;
 
-use core::mem::size_of;
 use std::collections::{BTreeMap, BTreeSet};
 
 use anydb_base::{DatabaseId, EngineKind, TenantId};
 use anydb_engine_spi::{ChangeOp, LogicalBatch, LogicalMutation};
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_store::{
-  HASH_ENC_INLINE, JSON_ENC_CHUNKED, JSON_ENC_INLINE, KEY_HASH_LEN, LIST_ENC_INLINE,
-  SET_ENC_INLINE, STRING_ENC_INT64, SubTag, ValkeyMeta, ValkeyType, ZSET_ENC_INLINE, db_prefix,
-  decode_meta,
+  HASH_ENC_INLINE, JSON_ENC_CHUNKED, JSON_ENC_INLINE, LIST_ENC_INLINE, PhysicalVersionKey,
+  SET_ENC_INLINE, STRING_ENC_INT64, SubTag, ValkeyMeta, ValkeyType, ZSET_ENC_INLINE, decode_meta,
+  parse_meta_key, parse_version_key,
 };
 
 use crate::{
   error::{Error, Result},
-  projection::{decimal, push_command, read_be_u32, read_be_u64},
+  projection::{DECIMAL_TEXT_MAX, decimal, push_command, read_be_u32},
   sink::RespFrameBytes,
 };
-
-/// Metadata row tag.
-const META_TAG: u8 = b'M';
-/// Versioned sub-row tag.
-const VERSION_TAG: u8 = b'V';
-/// Width of the version inside a sub-row key.
-const VERSION_LEN: usize = size_of::<u64>();
 /// Encoding tag of an inline plain string or bitmap.
 const STRING_INLINE_ENCODING: u8 = 0;
 /// Encoding tag of a chunked string or bitmap.
@@ -108,7 +100,6 @@ type ChunkRowMap<'a> = BTreeMap<u64, ChunkRowList<'a>>;
 #[derive(Debug)]
 pub struct ValkeyCdcEncoder {
   cfg: OutboundCfg,
-  scope: Vec<u8>,
   selected: bool,
   offset: u64,
   container_map: BTreeMap<u64, Container>,
@@ -125,7 +116,6 @@ impl ValkeyCdcEncoder {
   pub fn new(cfg: OutboundCfg) -> Self {
     Self {
       cfg,
-      scope: db_prefix(cfg.tenant_id, cfg.db_id),
       selected: false,
       offset: 0,
       container_map: BTreeMap::new(),
@@ -171,12 +161,12 @@ impl ValkeyCdcEncoder {
     // Container resets go first so a sub-row of the same transaction can never
     // be deleted by a metadata row that happens to sort after it.
     for mutation in batch.mutation_li {
-      if self.tag(mutation.key) == Some(META_TAG) {
+      if self.user_meta_key(mutation.key).is_some() {
         mutation_cnt += self.project(mutation, &json_body, &mut frame_li, &mut expire_li)?;
       }
     }
     for mutation in batch.mutation_li {
-      if self.tag(mutation.key) != Some(META_TAG) {
+      if self.user_meta_key(mutation.key).is_none() {
         mutation_cnt += self.project(mutation, &json_body, &mut frame_li, &mut expire_li)?;
       }
     }
@@ -186,12 +176,9 @@ impl ValkeyCdcEncoder {
     }
     let mut next_selected = self.selected;
     if !next_selected {
-      let db_text = decimal(self.cfg.db_id.get());
-      push_command(
-        &mut frame_li,
-        &[CMD_SELECT, db_text.as_slice()],
-        self.cfg.version,
-      )?;
+      let mut decimal_buf = [0_u8; DECIMAL_TEXT_MAX];
+      let db_text = decimal(self.cfg.db_id.get(), &mut decimal_buf);
+      push_command(&mut frame_li, &[CMD_SELECT, db_text], self.cfg.version)?;
       if let Some(select) = frame_li.pop() {
         frame_li.insert(0, select);
       }
@@ -221,19 +208,15 @@ impl ValkeyCdcEncoder {
   /// container that a later local sub-row could resolve through.
   fn collect_container(&mut self, batch: &LogicalBatch<'_>) -> Result<()> {
     for mutation in batch.mutation_li {
-      if mutation.op != ChangeOp::Put
-        || mutation.origin.is_replica()
-        || !self.in_scope(mutation.key)
-        || self.tag(mutation.key) != Some(META_TAG)
-      {
+      if mutation.op != ChangeOp::Put || mutation.origin.is_replica() {
         continue;
       }
+      let Some(key) = self.user_meta_key(mutation.key) else {
+        continue;
+      };
       let Some(raw) = mutation.value else {
         continue;
       };
-      let key = self
-        .meta_user_key(mutation.key)
-        .ok_or(Error::Protocol("truncated valkey metadata key"))?;
       let meta = decode_meta(raw)?;
       // Record the version this key carried before this metadata row overwrites
       // it, including a change introduced earlier in the same batch.
@@ -259,44 +242,29 @@ impl ValkeyCdcEncoder {
     let mut sub_map: ChunkRowMap<'_> = BTreeMap::new();
     let mut meta_map: BTreeMap<u64, (i64, bool)> = BTreeMap::new();
     for mutation in batch.mutation_li {
-      if mutation.op != ChangeOp::Put
-        || mutation.origin.is_replica()
-        || !self.in_scope(mutation.key)
-      {
+      if mutation.op != ChangeOp::Put || mutation.origin.is_replica() {
         continue;
       }
       let Some(raw) = mutation.value else {
         continue;
       };
-      match self.tag(mutation.key) {
-        Some(META_TAG) => {
-          let meta = decode_meta(raw)?;
-          if meta.kind != ValkeyType::Json || meta.encoding_tag() != JSON_ENC_CHUNKED {
-            continue;
-          }
-          let key = self
-            .meta_user_key(mutation.key)
-            .ok_or(Error::Protocol("truncated valkey metadata key"))?;
-          let known = self.version_by_key.get(key) == Some(&meta.version);
-          meta_map.insert(meta.version, (meta.exact_len, known));
+      if let Some(key) = self.user_meta_key(mutation.key) {
+        let meta = decode_meta(raw)?;
+        if meta.kind != ValkeyType::Json || meta.encoding_tag() != JSON_ENC_CHUNKED {
+          continue;
         }
-        Some(VERSION_TAG) => {
-          let version = row_version(mutation.key, self.scope.len())
-            .ok_or(Error::Protocol("truncated valkey version key"))?;
-          if mutation
-            .key
-            .get(self.scope.len() + 1 + VERSION_LEN)
-            .copied()
-            != Some(SubTag::Data.tag())
-          {
-            continue;
-          }
-          let Some(payload) = self.sub_payload(mutation.key) else {
-            continue;
-          };
-          sub_map.entry(version).or_default().push((payload, raw));
+        let known = self.version_by_key.get(key) == Some(&meta.version);
+        meta_map.insert(meta.version, (meta.exact_len, known));
+        continue;
+      }
+      if let Some(parsed) = self.user_version_key(mutation.key) {
+        if parsed.sub_tag != SubTag::Data {
+          continue;
         }
-        _ => {}
+        sub_map
+          .entry(parsed.version)
+          .or_default()
+          .push((parsed.payload, raw));
       }
     }
     let mut body_map = BTreeMap::new();
@@ -336,14 +304,16 @@ impl ValkeyCdcEncoder {
     frame_li: &mut Vec<Vec<u8>>,
     expire_li: &mut Vec<ExpireOp>,
   ) -> Result<usize> {
-    if mutation.origin.is_replica() || !self.in_scope(mutation.key) {
+    if mutation.origin.is_replica() {
       return Ok(0);
     }
-    match self.tag(mutation.key) {
-      Some(META_TAG) => self.project_meta(mutation, json_body, frame_li, expire_li),
-      Some(VERSION_TAG) => self.project_version(mutation, json_body, frame_li),
-      _ => Ok(0),
+    if self.user_meta_key(mutation.key).is_some() {
+      return self.project_meta(mutation, json_body, frame_li, expire_li);
     }
+    if self.user_version_key(mutation.key).is_some() {
+      return self.project_version(mutation, json_body, frame_li);
+    }
+    Ok(0)
   }
 
   /// Projects one metadata row.
@@ -355,7 +325,7 @@ impl ValkeyCdcEncoder {
     expire_li: &mut Vec<ExpireOp>,
   ) -> Result<usize> {
     let key = self
-      .meta_user_key(mutation.key)
+      .user_meta_key(mutation.key)
       .ok_or(Error::Protocol("truncated valkey metadata key"))?;
     if mutation.op == ChangeOp::Delete {
       push_command(frame_li, &[CMD_DEL, key], self.cfg.version)?;
@@ -399,6 +369,13 @@ impl ValkeyCdcEncoder {
     // metadata row even though the row itself carries no inline bytes.
     let has_body = carries_inline_body(&meta) || json_body.contains_key(&meta.version);
     let rebuild = version_changed || has_body;
+    // A metadata row always establishes the live version of its key. When one
+    // batch deletes a key and recreates it at a new version, the earlier
+    // `forget` retired the version learned by `collect_container`; restoring it
+    // here keeps the following sub-rows of the new version projectable instead
+    // of dropping them as stale.
+    self.retired_version.remove(&meta.version);
+    self.remember(key, meta.version, meta.kind);
     let mut cnt = 0_usize;
     if rebuild {
       push_command(frame_li, &[CMD_DEL, key], self.cfg.version)?;
@@ -450,12 +427,13 @@ impl ValkeyCdcEncoder {
 
   /// Emits the deferred key deadline commands after every body command.
   fn flush_expire(&self, expire_li: &[ExpireOp], frame_li: &mut Vec<Vec<u8>>) -> Result<usize> {
+    let mut decimal_buf = [0_u8; DECIMAL_TEXT_MAX];
     for op in expire_li {
       if op.expire_at_ms > 0 {
-        let expire_text = decimal(op.expire_at_ms);
+        let expire_text = decimal(op.expire_at_ms, &mut decimal_buf);
         push_command(
           frame_li,
-          &[CMD_PEXPIREAT, &op.key, expire_text.as_slice()],
+          &[CMD_PEXPIREAT, &op.key, expire_text],
           self.cfg.version,
         )?;
       } else {
@@ -465,24 +443,25 @@ impl ValkeyCdcEncoder {
     Ok(expire_li.len())
   }
 
-  /// Whether `key` belongs to the exported tenant and database.
-  fn in_scope(&self, key: &[u8]) -> bool {
-    key.starts_with(self.scope.as_slice())
+  /// User key of one in-scope metadata row.
+  fn user_meta_key<'a>(&self, key: &'a [u8]) -> Option<&'a [u8]> {
+    let parsed = parse_meta_key(key)?;
+    self
+      .in_scope(parsed.tenant_id, parsed.db_id)
+      .then_some(parsed.key)
   }
 
-  /// Row tag byte following the database prefix.
-  fn tag(&self, key: &[u8]) -> Option<u8> {
-    key.get(self.scope.len()).copied()
+  /// One decoded in-scope versioned sub-row.
+  fn user_version_key<'a>(&self, key: &'a [u8]) -> Option<PhysicalVersionKey<'a>> {
+    let parsed = parse_version_key(key)?;
+    self
+      .in_scope(parsed.tenant_id, parsed.db_id)
+      .then_some(parsed)
   }
 
-  /// User key of one metadata row.
-  fn meta_user_key<'a>(&self, key: &'a [u8]) -> Option<&'a [u8]> {
-    key.get(self.scope.len() + 1 + KEY_HASH_LEN..)
-  }
-
-  /// Sub-row payload after the family tag.
-  fn sub_payload<'a>(&self, key: &'a [u8]) -> Option<&'a [u8]> {
-    key.get(self.scope.len() + 1 + VERSION_LEN + 1..)
+  /// Whether one decoded row belongs to the exported tenant and database.
+  fn in_scope(&self, tenant_id: TenantId, db_id: DatabaseId) -> bool {
+    tenant_id == self.cfg.tenant_id && db_id == self.cfg.db_id
   }
 }
 
@@ -513,12 +492,6 @@ fn push_list_side(
   }
   push_command(frame_li, &arg_li, version)?;
   Ok(1)
-}
-
-/// Container version encoded after the database prefix of one row key.
-fn row_version(key: &[u8], scope_len: usize) -> Option<u64> {
-  let raw = key.get(scope_len + 1..scope_len + 1 + VERSION_LEN)?;
-  read_be_u64(raw).ok()
 }
 
 /// Whether a metadata row carries its whole body inline.

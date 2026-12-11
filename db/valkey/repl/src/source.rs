@@ -1,11 +1,19 @@
 //! Inbound PSYNC2 applier and replication identity.
+//!
+//! [`ValkeyReplSource`] owns the real [`ValkeyStore`] that receives every
+//! inbound CDC batch. Each batch commits as one transaction whose
+//! `txn_source` is [`REPL_SOURCE_TAG`], so a downstream change stream can drop
+//! the write and two-way replication can never echo.
 
 use core::result::Result as CoreResult;
 
 use anydb_base::{DatabaseId, EngineKind, Error, TenantId, Tso};
 use anydb_cdc::PipelineCfg;
-use anydb_engine_spi::{CdcOrigin, LogicalBatch, ReplSourceSpi, ReplicaTag};
-use anydb_valkey_store::{SubTag, ValkeyKeyspace, sub_key};
+use anydb_engine_spi::{
+  CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, ReplSourceSpi, ReplicaTag,
+};
+use anydb_kv::{KvClient, MutationEntry, TiKvClient};
+use anydb_valkey_store::{SubTag, ValkeyKeyspace, ValkeyStore, sub_key};
 use hio_sync::AbortToken;
 
 use crate::error::{Error as ReplError, Result};
@@ -62,22 +70,35 @@ pub const fn source_tag() -> ReplicaTag {
   ReplicaTag::MIN
 }
 
-/// Inbound Valkey replication applier.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct ValkeyReplSource {
+/// Inbound Valkey replication applier over one physical store.
+///
+/// The store is rebound to [`REPL_SOURCE_TAG`] by [`Self::new`], so every
+/// commit it performs carries the anti-loop marker regardless of how the
+/// caller built the store.
+pub struct ValkeyReplSource<B: KvClient = TiKvClient> {
+  store: ValkeyStore<B>,
   checkpoint: ReplPos,
 }
 
-impl ValkeyReplSource {
-  /// Builds an applier starting at `checkpoint`.
+impl<B: KvClient> ValkeyReplSource<B> {
+  /// Builds an applier starting at `checkpoint` over `store`.
+  #[must_use]
+  pub fn new(store: ValkeyStore<B>, checkpoint: ReplPos) -> Self {
+    Self {
+      store: store.with_txn_source(u64::from(REPL_SOURCE_TAG)),
+      checkpoint,
+    }
+  }
+
+  /// Physical store receiving inbound batches.
   #[inline]
   #[must_use]
-  pub const fn new(checkpoint: ReplPos) -> Self {
-    Self { checkpoint }
+  pub const fn store(&self) -> &ValkeyStore<B> {
+    &self.store
   }
 }
 
-impl ReplSourceSpi for ValkeyReplSource {
+impl<B: KvClient> ReplSourceSpi for ValkeyReplSource<B> {
   const ENGINE: EngineKind = EngineKind::Valkey;
   type Batch<'b> = LogicalBatch<'b>;
   type Checkpoint = ReplPos;
@@ -108,6 +129,17 @@ impl ReplSourceSpi for ValkeyReplSource {
         "inbound valkey batch is missing its replica anti-loop tag",
       ));
     }
+    let mutation_li = physical_mutation_li(batch.mutation_li)?;
+    if !mutation_li.is_empty() {
+      let txn = self.store.begin_txn().await.map_err(ReplError::from)?;
+      self
+        .store
+        .finish_txn(txn, mutation_li)
+        .await
+        .map_err(ReplError::from)?;
+    }
+    // Only a durable commit advances the checkpoint, so a failed write never
+    // reports a position the local store has not reached.
     self.checkpoint.offset = batch.resolved_ts.get();
     Ok(self.checkpoint)
   }
@@ -115,6 +147,21 @@ impl ReplSourceSpi for ValkeyReplSource {
   fn checkpoint(&self) -> Self::Checkpoint {
     self.checkpoint
   }
+}
+
+/// Projects one logical batch onto physical TiKV mutations.
+fn physical_mutation_li(mutation_li: &[LogicalMutation<'_>]) -> Result<Vec<MutationEntry>> {
+  let mut out = Vec::with_capacity(mutation_li.len());
+  for mutation in mutation_li {
+    match mutation.op {
+      ChangeOp::Put => {
+        let value = mutation.value.ok_or(ReplError::Corrupt)?;
+        out.push(MutationEntry::put(mutation.key, value));
+      }
+      ChangeOp::Delete => out.push(MutationEntry::delete(mutation.key)),
+    }
+  }
+  Ok(out)
 }
 
 /// CDC configuration for the Valkey engine keyspace.

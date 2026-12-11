@@ -144,9 +144,15 @@ fn read_quicklist2(raw: &[u8], at: usize, limit: &RdbLimit) -> Attempt<SnapshotV
         element_li.push(node);
         1
       }
-      // A packed node carries a listpack of elements.
+      // A packed node carries a listpack of elements. Only the remaining
+      // cross-node budget is in scope, so one oversized node cannot pass the
+      // per-listpack check and then overflow the container limit.
       2 => {
-        let item_li = decode_listpack(&node, limit.element_cnt)?;
+        let remain = limit
+          .element_cnt
+          .checked_sub(total_cnt)
+          .ok_or(Error::Corrupt)?;
+        let item_li = decode_listpack(&node, remain)?;
         let added = u64::try_from(item_li.len()).map_err(|_| Error::Corrupt)?;
         element_li.extend(item_li);
         added

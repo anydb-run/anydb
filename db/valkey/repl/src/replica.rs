@@ -47,6 +47,9 @@ pub async fn replicaof_run<A: ReplicaApply>(
   abort: &AbortToken,
 ) -> Result<()> {
   let mut client = ReplicaClient::new(cfg.clone())?;
+  // Reject an already cancelled link before opening a socket, so a shutdown
+  // never performs a DNS lookup or a connect that it immediately abandons.
+  abort.check().map_err(|_| Error::Canceled)?;
   let mut stream = match select(connect_host(&cfg.host, cfg.port), abort.aborted()).await {
     Either::Left(result) => result.map_err(|_| Error::Link("replica link connect failed"))?,
     Either::Right(()) => return Err(Error::Canceled),
@@ -84,8 +87,8 @@ async fn write_all(stream: &mut TcpStream, raw: Vec<u8>, abort: &AbortToken) -> 
     Either::Right(()) => return Err(Error::Canceled),
   };
   result.map_err(|_| Error::Link("replica link write failed"))?;
-  stream
-    .flush()
-    .await
-    .map_err(|_| Error::Link("replica link flush failed"))
+  match select(stream.flush(), abort.aborted()).await {
+    Either::Left(result) => result.map_err(|_| Error::Link("replica link flush failed")),
+    Either::Right(()) => Err(Error::Canceled),
+  }
 }

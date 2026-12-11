@@ -82,7 +82,7 @@ impl<C: SnapshotCursor> RdbStreamer<C> {
   #[must_use]
   pub fn new(cursor: C, cfg: RdbCfg, abort: AbortToken) -> Self {
     let mut writer = RdbWriter::new(cfg.version);
-    writer.aux(b"valkey-ver", b"9.0.0");
+    writer.aux(b"valkey-ver", cfg.version.valkey_ver());
     writer.aux(b"redis-bits", b"64");
     Self {
       writer,

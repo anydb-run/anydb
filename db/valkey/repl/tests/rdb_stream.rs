@@ -607,3 +607,15 @@ fn hash_field_deadline_above_the_signed_range_is_rejected() {
     Err(Error::Rdb(_))
   ));
 }
+
+#[test]
+fn valkey_version_aux_tracks_the_snapshot_dialect() {
+  for (version, expected) in [(RdbVersion::V80, b"9.0.0"), (RdbVersion::V81, b"9.2.0")] {
+    let raw = encode_snapshot(&[], version, 0, 0).unwrap();
+    let parsed = parse(&raw);
+    assert_eq!(
+      parsed.aux_li[0],
+      (b"valkey-ver".to_vec(), expected.to_vec())
+    );
+  }
+}

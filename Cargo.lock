@@ -1354,6 +1354,8 @@ dependencies = [
  "anydb_cdc",
  "anydb_engine_spi",
  "anydb_frame",
+ "anydb_kv",
+ "anydb_kv_mock",
  "anydb_valkey_proto",
  "anydb_valkey_queue",
  "anydb_valkey_store",

@@ -1,7 +1,9 @@
 use core::result::Result as CoreResult;
 
-use anydb_base::Error as BaseError;
+use anydb_base::{Error as BaseError, TimeoutKind};
+use anydb_cdc::Error as CdcError;
 use anydb_valkey_proto::Error as RespError;
+use anydb_valkey_queue::Error as QueueError;
 use anydb_valkey_store::Error as StoreError;
 use thiserror::Error;
 
@@ -17,6 +19,12 @@ pub enum Error {
   /// A Valkey store row could not be decoded.
   #[error(transparent)]
   Store(#[from] StoreError),
+  /// A Valkey list or stream write failed.
+  #[error(transparent)]
+  Queue(#[from] QueueError),
+  /// A PD 9 safe-point registration failed.
+  #[error(transparent)]
+  Cdc(#[from] CdcError),
   /// The replication identifier is not 40 hexadecimal bytes.
   #[error("invalid valkey replication id")]
   ReplId,
@@ -56,6 +64,34 @@ pub enum Error {
   /// An AOF frame or record is malformed.
   #[error("invalid AOF payload: {0}")]
   Aof(&'static str),
+}
+
+impl From<Error> for BaseError {
+  /// Maps one replication failure onto the engine SPI error surface.
+  ///
+  /// Each category stays distinguishable, so an engine driver can react to a
+  /// cancellation, a scope violation or a corrupt upstream stream correctly
+  /// instead of receiving one opaque internal failure.
+  fn from(err: Error) -> Self {
+    match err {
+      Error::Base(err) => err,
+      Error::Resp(_) => Self::Protocol("valkey replication protocol failure"),
+      Error::Store(_) | Error::Queue(_) => Self::Internal("valkey replication backend failure"),
+      Error::Cdc(err) => err.into(),
+      Error::ReplId | Error::Corrupt | Error::Rdb(_) | Error::Aof(_) => {
+        Self::Codec("corrupt valkey replication payload")
+      }
+      Error::Entropy(_) => Self::Internal("valkey replication entropy source failed"),
+      Error::OffsetOverflow | Error::Backlog => {
+        Self::LimitExceeded("valkey replication byte offset")
+      }
+      Error::Protocol(_) | Error::Link(_) => Self::Protocol("valkey replication protocol failure"),
+      Error::Scope => Self::Scope("valkey replication scope mismatch"),
+      Error::Barrier(_) => Self::Internal("valkey snapshot barrier failure"),
+      Error::Canceled => Self::Canceled,
+      Error::Timeout => Self::Timeout(TimeoutKind::Statement),
+    }
+  }
 }
 
 /// Result alias for Valkey replication operations.
