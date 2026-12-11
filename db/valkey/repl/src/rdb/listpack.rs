@@ -16,7 +16,7 @@ use zerocopy::{
 use super::model::StreamId;
 use crate::{
   error::{Error, Result},
-  rdb::decode::PREALLOC_CAP,
+  rdb::decode::{DEFAULT_RDB_ELEMENT_CNT, PREALLOC_CAP},
 };
 
 /// Terminator of one listpack.
@@ -159,27 +159,41 @@ pub(crate) struct StreamEntryPart {
 ///
 /// A stream listpack starts with a primary entry holding the live count, the
 /// tombstone count, the field count, the shared field names and a zero
-/// terminator. Each following entry stores its identifier as a delta against
-/// the primary identifier kept in the radix-tree key, so `id` must be the
-/// 16-byte key of the listpack rather than a listpack element.
+/// terminator. Each following entry stores its identifier as a signed delta
+/// against the primary identifier kept in the radix-tree key, so `id` must be
+/// the 16-byte key of the listpack rather than a listpack element. The header
+/// counts must match the records actually present, otherwise a malformed frame
+/// could inflate or hide entries.
 pub(crate) fn decode_stream_listpack(id: &[u8; 16], body: &[u8]) -> Result<Vec<StreamEntryPart>> {
   let primary = StreamId::from_wire(id)?;
-  let element_li = decode_listpack(body, u64::MAX)?;
-  let mut at = 1_usize; // Skip the live-entry count.
-  let _deleted_cnt = next_i64(&element_li, &mut at)?;
+  let element_li = decode_listpack(body, DEFAULT_RDB_ELEMENT_CNT)?;
+  let mut at = 0_usize;
+  let live_cnt = next_len(&element_li, &mut at)?;
+  let deleted_cnt = next_len(&element_li, &mut at)?;
   let field_cnt = next_len(&element_li, &mut at)?;
   let field_li = take_element_li(&element_li, &mut at, field_cnt)?;
   if next_i64(&element_li, &mut at)? != 0 {
     return Err(Error::Corrupt);
   }
+  let mut live_seen = 0_usize;
+  let mut deleted_seen = 0_usize;
   let mut entry_li = Vec::new();
   while at < element_li.len() {
     let flags = next_i64(&element_li, &mut at)?;
-    let ms_delta = next_u64(&element_li, &mut at)?;
-    let seq_delta = next_u64(&element_li, &mut at)?;
+    if flags & !(STREAM_ITEM_FLAG_DELETED | STREAM_ITEM_FLAG_SAMEFIELDS) != 0 {
+      return Err(Error::Corrupt);
+    }
+    let ms_delta = next_i64(&element_li, &mut at)?;
+    let seq_delta = next_i64(&element_li, &mut at)?;
     let id = StreamId::new(
-      primary.ms.wrapping_add(ms_delta),
-      primary.seq.wrapping_add(seq_delta),
+      primary
+        .ms
+        .checked_add_signed(ms_delta)
+        .ok_or(Error::Corrupt)?,
+      primary
+        .seq
+        .checked_add_signed(seq_delta)
+        .ok_or(Error::Corrupt)?,
     );
     let samefield = flags & STREAM_ITEM_FLAG_SAMEFIELDS != 0;
     let mut flat_li = Vec::new();
@@ -207,11 +221,17 @@ pub(crate) fn decode_stream_listpack(id: &[u8; 16], body: &[u8]) -> Result<Vec<S
       if flat_li.is_empty() {
         return Err(Error::Corrupt);
       }
+      live_seen += 1;
       entry_li.push(StreamEntryPart {
         id,
         field_li: flat_li,
       });
+    } else {
+      deleted_seen += 1;
     }
+  }
+  if live_seen != live_cnt || deleted_seen != deleted_cnt {
+    return Err(Error::Corrupt);
   }
   Ok(entry_li)
 }
@@ -227,11 +247,6 @@ fn next_i64(element_li: &[Vec<u8>], at: &mut usize) -> Result<i64> {
 /// Reads one non-negative length element and advances the cursor.
 fn next_len(element_li: &[Vec<u8>], at: &mut usize) -> Result<usize> {
   usize::try_from(next_i64(element_li, at)?).map_err(|_| Error::Corrupt)
-}
-
-/// Reads one non-negative identifier delta and advances the cursor.
-fn next_u64(element_li: &[Vec<u8>], at: &mut usize) -> Result<u64> {
-  u64::try_from(next_i64(element_li, at)?).map_err(|_| Error::Corrupt)
 }
 
 /// Clones one element and advances the cursor.

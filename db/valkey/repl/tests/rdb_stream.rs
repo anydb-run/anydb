@@ -1,15 +1,20 @@
-use anydb_base::Tso;
+use anydb_base::{DatabaseId, TenantId, Tso};
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_valkey_queue::{QueueCfg, ValkeyQueue};
 use anydb_valkey_repl::{
   Crc64, Error, HashField, RDB_OPCODE_EOF, RDB_TYPE_HASH_2, RdbCfg, RdbStreamer, RdbVersion,
-  RdbWriter, SnapshotCursor, SnapshotEntry, SnapshotList, SnapshotValue, StreamConsumer,
-  StreamGroup, StreamId, StreamListpack, StreamPending, StreamRecord, ZSetItem, crc64,
-  encode_snapshot,
+  RdbWriter, ReplPos, ReplicaAction, ReplicaApply, SnapshotCursor, SnapshotEntry, SnapshotList,
+  SnapshotValue, StreamConsumer, StreamGroup, StreamId, StreamListpack, StreamPending,
+  StreamRecord, ValkeyStoreApply, ZSetItem, crc64, encode_snapshot,
 };
+use anydb_valkey_store::{ValkeyKeyspace, ValkeyStore};
+use hio::MockRuntime;
 use hio_sync::AbortSource;
 
 type HashBody = Vec<(Vec<u8>, Vec<u8>, Option<u64>)>;
 type AuxPair = (Vec<u8>, Vec<u8>);
 type EntryRow = (u64, Option<u64>, Vec<u8>, u8, Body);
+type StreamRow<'a> = (i64, i64, i64, &'a [u8]);
 
 #[derive(Debug, PartialEq)]
 enum Body {
@@ -617,5 +622,131 @@ fn valkey_version_aux_tracks_the_snapshot_dialect() {
       parsed.aux_li[0],
       (b"valkey-ver".to_vec(), expected.to_vec())
     );
+  }
+}
+
+fn applier(cluster: &MockCluster) -> ValkeyStoreApply<MockTiKvClient> {
+  let codec = cluster.codec("anydb").unwrap();
+  let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
+  let store_client = MockTiKvClient::new(cluster.clone(), codec.clone());
+  let queue_client = MockTiKvClient::new(cluster.clone(), codec);
+  let store = ValkeyStore::new(
+    store_client,
+    keyspace.clone(),
+    TenantId::new(1),
+    DatabaseId::new(2),
+  )
+  .unwrap();
+  let queue = ValkeyQueue::new(
+    queue_client,
+    keyspace,
+    TenantId::new(1),
+    DatabaseId::new(2),
+    QueueCfg::default(),
+  )
+  .unwrap();
+  ValkeyStoreApply::new(store, queue, ReplPos::default()).unwrap()
+}
+
+/// Builds one stream listpack with an explicit header and shared-field rows.
+fn stream_listpack(
+  primary: StreamId,
+  live: i64,
+  deleted: i64,
+  row_li: &[StreamRow<'_>],
+) -> StreamListpack {
+  let mut body = Vec::new();
+  lp_push(&mut body, &lp_int(live));
+  lp_push(&mut body, &lp_int(deleted));
+  lp_push(&mut body, &lp_int(1));
+  lp_push(&mut body, &lp_str(b"f"));
+  lp_push(&mut body, &lp_int(0));
+  for (flags, ms_delta, seq_delta, value) in row_li {
+    lp_push(&mut body, &lp_int(*flags));
+    lp_push(&mut body, &lp_int(*ms_delta));
+    lp_push(&mut body, &lp_int(*seq_delta));
+    lp_push(&mut body, &lp_str(value));
+    lp_push(&mut body, &lp_int(4));
+  }
+  body.push(0xFF);
+  let mut out = Vec::with_capacity(body.len() + 6);
+  out.extend_from_slice(&u32::try_from(body.len() + 6).unwrap().to_le_bytes());
+  out.extend_from_slice(&u16::MAX.to_le_bytes());
+  out.extend_from_slice(&body);
+  StreamListpack {
+    id: primary.to_wire(),
+    body: out,
+  }
+}
+
+fn lp_int(value: i64) -> Vec<u8> {
+  let mut out = Vec::with_capacity(9);
+  out.push(0xF4);
+  out.extend_from_slice(&value.to_le_bytes());
+  out
+}
+
+fn lp_str(value: &[u8]) -> Vec<u8> {
+  assert!(value.len() < 64);
+  let mut out = Vec::with_capacity(value.len() + 1);
+  out.push(0x80 | u8::try_from(value.len()).unwrap());
+  out.extend_from_slice(value);
+  out
+}
+
+fn lp_push(body: &mut Vec<u8>, element: &[u8]) {
+  body.extend_from_slice(element);
+  assert!(element.len() < 128);
+  body.push(u8::try_from(element.len()).unwrap());
+}
+
+#[test]
+fn malformed_stream_listpack_frames_are_rejected() {
+  let row = (2_i64, 0_i64, 0_i64, b"a".as_slice());
+  let unknown_flag = (4_i64, 0_i64, 0_i64, b"a".as_slice());
+  let ms_underflow = (2_i64, -11_i64, 0_i64, b"a".as_slice());
+  let seq_underflow = (2_i64, 0_i64, -6_i64, b"a".as_slice());
+  for (live, deleted, row_li) in [
+    (-1, 0, vec![row]),
+    (1, -1, vec![row]),
+    (1, 0, vec![unknown_flag]),
+    (2, 0, vec![row]),
+    (1, 1, vec![row]),
+    (1, 0, vec![ms_underflow]),
+    (1, 0, vec![seq_underflow]),
+  ] {
+    let runtime = MockRuntime::new().expect("mock runtime");
+    runtime.block_on(async {
+      let cluster = MockCluster::new();
+      let mut applier = applier(&cluster);
+      let value = SnapshotValue::Stream(StreamRecord {
+        listpack_li: vec![stream_listpack(
+          StreamId::new(10, 5),
+          live,
+          deleted,
+          &row_li,
+        )],
+        length: 1,
+        last_id: StreamId::new(10, 5),
+        first_id: StreamId::new(10, 5),
+        max_deleted_id: StreamId::default(),
+        entries_added: 1,
+        group_li: Vec::new(),
+      });
+      assert!(
+        matches!(
+          applier
+            .apply(ReplicaAction::Snapshot(SnapshotEntry {
+              db_id: 2,
+              key: b"st".to_vec(),
+              expire_at_ms: None,
+              value,
+            }))
+            .await,
+          Err(Error::Corrupt)
+        ),
+        "live={live} deleted={deleted} must be rejected"
+      );
+    });
   }
 }
