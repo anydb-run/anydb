@@ -115,28 +115,52 @@ impl<B: KvClient> HashJoinExec<B> {
       self.initialized = true;
       return Ok(());
     }
-    let mut key_li = Vec::with_capacity(self.build_handle_li.len());
-    if let Some(key) = self.build_key_li.first() {
-      for handle in &self.build_handle_li {
-        let chunk = self
-          .build_chunk_li
-          .get(handle.chunk as usize)
-          .ok_or(Error::RowWidth)?;
-        let value = match key {
-          ScalarExpr::Col(col) => chunk.owned(handle.row as usize, *col),
-          _ => Some(key.eval_in(&owned_row(chunk, handle.row as usize)?, ctx)?),
-        };
-        if let Some(value) = value.filter(|value| !value.is_null()) {
-          key_li.push(value);
-        }
+    let key_ty = self.key_ty_li.first().copied().unwrap_or(SqlType::Unknown);
+    // A plain column key streams straight from its lane into the filter; only
+    // an expression key needs an owning value to evaluate per build row.
+    let filter = match self.build_key_li.first() {
+      Some(ScalarExpr::Col(col)) => {
+        let col = *col;
+        let key_li = self.build_handle_li.iter().filter_map(|handle| {
+          self
+            .build_chunk_li
+            .get(handle.chunk as usize)
+            .and_then(|chunk| chunk.datum(handle.row as usize, col))
+        });
+        RuntimeFilter::build_with_null_datum(
+          key_li.filter(|value| !value.is_null()),
+          key_ty,
+          self.collation_is_binary,
+          self.build_has_null,
+        )?
       }
-    }
-    self.filter = Some(Box::new(RuntimeFilter::build_with_null(
-      &key_li,
-      self.key_ty_li.first().copied().unwrap_or(SqlType::Unknown),
-      self.collation_is_binary,
-      self.build_has_null,
-    )?));
+      Some(key) => {
+        let mut key_li = Vec::with_capacity(self.build_handle_li.len());
+        for handle in &self.build_handle_li {
+          let chunk = self
+            .build_chunk_li
+            .get(handle.chunk as usize)
+            .ok_or(Error::RowWidth)?;
+          let value = key.eval_in(&owned_row(chunk, handle.row as usize)?, ctx)?;
+          if !value.is_null() {
+            key_li.push(value);
+          }
+        }
+        RuntimeFilter::build_with_null(
+          &key_li,
+          key_ty,
+          self.collation_is_binary,
+          self.build_has_null,
+        )?
+      }
+      None => RuntimeFilter::build_with_null(
+        &[],
+        key_ty,
+        self.collation_is_binary,
+        self.build_has_null,
+      )?,
+    };
+    self.filter = Some(Box::new(filter));
     self.matched = vec![false; self.build_handle_li.len()];
     self.initialized = true;
     Ok(())
@@ -378,13 +402,17 @@ impl<B: KvClient> HashJoinExec<B> {
         if let Some(filter) = &self.filter
           && !(self.kind == JoinKind::AntiNullAware && filter.forbids_anti_shortcut())
         {
-          let probe_key = match self.probe_key_li.first() {
-            Some(ScalarExpr::Col(col)) => chunk.owned(probe_row, *col).unwrap_or(OwnedDatum::Null),
-            Some(key) => key.eval_in(&owned_row(&chunk, probe_row)?, ctx)?,
-            None => OwnedDatum::Null,
-          };
           let key0_ty = self.key_ty_li.first().copied().unwrap_or(SqlType::Unknown);
-          if !filter.may_contain(&probe_key, key0_ty) {
+          let may_contain = match self.probe_key_li.first() {
+            Some(ScalarExpr::Col(col)) => chunk
+              .datum(probe_row, *col)
+              .is_none_or(|key| filter.may_contain_datum(key, key0_ty)),
+            Some(key) => {
+              filter.may_contain(&key.eval_in(&owned_row(&chunk, probe_row)?, ctx)?, key0_ty)
+            }
+            None => true,
+          };
+          if !may_contain {
             match self.kind {
               JoinKind::Left | JoinKind::Full => {
                 self.push_joined(&mut out, &chunk, probe_row, None)?;

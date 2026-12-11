@@ -404,7 +404,15 @@ impl RuntimeFilter {
   /// `false` proves absence; `true` may be a false positive and must be
   /// verified against the exact hash bucket.
   pub fn may_contain(&self, key: &OwnedDatum, ty: SqlType) -> bool {
-    let Some(hash) = canonical_hash(key, ty) else {
+    self.may_contain_datum(key.as_datum(), ty)
+  }
+
+  /// Probes one borrowed key without copying it into an owning datum.
+  ///
+  /// `false` proves absence; `true` may be a false positive and must be
+  /// verified against the exact hash bucket.
+  pub fn may_contain_datum(&self, key: Datum<'_>, ty: SqlType) -> bool {
+    let Some(hash) = canonical_hash_datum(key, ty) else {
       return true;
     };
     match &self.body {

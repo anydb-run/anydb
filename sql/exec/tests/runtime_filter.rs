@@ -23,8 +23,10 @@ fn small_build_uses_bloom_without_false_negative() {
   assert!(filter.is_enabled());
   for value in [0_i64, 1, 500, 999] {
     assert!(filter.may_contain(&int(value), SqlType::Int8));
+    assert!(filter.may_contain_datum(int(value).as_datum(), SqlType::Int8));
   }
   assert!(!filter.may_contain(&int(9_999_999), SqlType::Int8));
+  assert!(!filter.may_contain_datum(int(9_999_999).as_datum(), SqlType::Int8));
 }
 
 #[test]

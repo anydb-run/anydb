@@ -205,9 +205,9 @@ impl DataChunk {
     }
     let mut chunk = Self::with_lane_capacity(col_ty, row_li.len());
     for row in &row_li {
+      // `push_owned_li` publishes each row, so the batch row count is exact.
       chunk.push_owned_li(row)?;
     }
-    chunk.finish_row_cnt(row_li.len());
     Ok(chunk)
   }
 

@@ -99,12 +99,7 @@ impl<B: KvClient> PointGetExec<B> {
             row_cnt = row_cnt.saturating_add(1);
           }
         }
-        return if row_cnt == 0 {
-          Ok(None)
-        } else {
-          chunk.finish_row_cnt(row_cnt);
-          Ok(Some(chunk))
-        };
+        return if row_cnt == 0 { Ok(None) } else { Ok(Some(chunk)) };
       }
       ctx
         .race(txn.lock_key_li(&key_li, strength, policy))
@@ -167,7 +162,6 @@ impl<B: KvClient> PointGetExec<B> {
     if row_cnt == 0 {
       return Ok(None);
     }
-    chunk.finish_row_cnt(row_cnt);
     Ok(Some(chunk))
   }
 }

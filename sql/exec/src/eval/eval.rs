@@ -8,11 +8,15 @@ pub(crate) struct LeafCfg<'a> {
 fn eval_leaf_fast(
   plan: &PlanRef<'_>,
   expr: ExprId,
-  row: &[OwnedDatum],
-  col_offset: usize,
+  input: EvalRowInput<'_>,
   slot: &SlotValue,
   cfg: LeafCfg<'_>,
 ) -> Result<Option<OwnedDatum>> {
+  let EvalRowInput {
+    row,
+    col_offset,
+    col_li,
+  } = input;
   let Some(node) = plan.expr.node(expr) else {
     return Ok(None);
   };
@@ -33,11 +37,21 @@ fn eval_leaf_fast(
     ExprNode::Float8(v) => OwnedDatum::Float8(*v),
     ExprNode::Text(v) => OwnedDatum::Text((*v).into()),
     ExprNode::Bytea(v) => OwnedDatum::Bytea((*v).into()),
-    ExprNode::Column(col_idx) => (*col_idx as usize)
-      .checked_sub(col_offset)
-      .and_then(|idx| row.get(idx))
-      .cloned()
-      .unwrap_or(OwnedDatum::Null),
+    ExprNode::Column(col_idx) => {
+      let idx = (*col_idx as usize).checked_sub(col_offset);
+      match col_li {
+        // A lane-backed evaluation must read the borrowed column view: the
+        // caller leaves `row` empty to avoid materializing an owning row.
+        Some(col_li) if col_offset == 0 => idx
+          .and_then(|idx| col_li.get(idx).copied())
+          .map(Datum::into_owned)
+          .unwrap_or(OwnedDatum::Null),
+        _ => idx
+          .and_then(|idx| row.get(idx))
+          .cloned()
+          .unwrap_or(OwnedDatum::Null),
+      }
+    }
     ExprNode::Param(slot_idx) => {
       let idx = *slot_idx as usize;
       let Some(entry) = plan.slot_li.get(idx) else {
@@ -415,8 +429,11 @@ fn eval_expr_inner<'a, P: SysViewHostSpi>(
     && let Some(fast) = eval_leaf_fast(
       plan,
       expr,
-      row,
-      col_offset,
+      EvalRowInput {
+        row,
+        col_offset,
+        col_li: shared_col_li,
+      },
       eval_input.slot,
       LeafCfg {
         cached_lit: Some(&scratch.literal_li),
@@ -432,8 +449,11 @@ fn eval_expr_inner<'a, P: SysViewHostSpi>(
     && let Some(inner) = eval_leaf_fast(
       plan,
       *arg,
-      row,
-      col_offset,
+      EvalRowInput {
+        row,
+        col_offset,
+        col_li: shared_col_li,
+      },
       eval_input.slot,
       LeafCfg {
         cached_lit: Some(&scratch.literal_li),

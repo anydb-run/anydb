@@ -321,10 +321,13 @@ impl<B: KvClient> SortedExec<B> {
       let mut top: BinaryHeap<TopItem> =
         BinaryHeap::with_capacity(limit.min(TOP_PREALLOC_MAX).saturating_add(1));
       let mut top_byte = 0usize;
+      let mut resident_byte = 0usize;
       while let Some(chunk) = next_boxed(&mut self.input, ctx).await? {
         ctx.checkpoint().await?;
         let chunk_idx =
           u32::try_from(self.mem_chunk_li.len()).map_err(|_| Error::WorkMemExceeded)?;
+        let incoming_byte = chunk.byte_len();
+        let mut retained = false;
         for row in 0..chunk.row_len() {
           let key = key_row_of(&chunk, row, &self.key_li)?;
           let byte = estimate_row_byte(&key).saturating_add(size_of::<RowHandle>());
@@ -340,6 +343,7 @@ impl<B: KvClient> SortedExec<B> {
               byte,
             });
             top_byte = top_byte.saturating_add(byte);
+            retained = true;
           } else if let Some(greatest) = top.peek()
             && cmp_row(&key, &greatest.key, &key_li) == Ordering::Less
           {
@@ -353,10 +357,23 @@ impl<B: KvClient> SortedExec<B> {
               byte,
             });
             top_byte = top_byte.saturating_add(byte);
+            retained = true;
           }
           ensure_work_mem(top_byte, work_mem)?;
         }
-        self.mem_chunk_li.push(chunk);
+        // A batch whose rows all lost to the heap is dropped right away, so
+        // only batches still referenced by a live handle stay resident.
+        if retained {
+          self.mem_chunk_li.push(chunk);
+          resident_byte = resident_byte.saturating_add(incoming_byte);
+        }
+        // Every resident batch counts against `work_mem`. Crossing the budget
+        // compacts the retained rows first and only then rejects the query.
+        if top_byte.saturating_add(resident_byte) > work_mem {
+          compact_top_heap(&mut top, &mut self.mem_chunk_li)?;
+          resident_byte = chunk_li_byte(&self.mem_chunk_li);
+        }
+        ensure_work_mem(top_byte.saturating_add(resident_byte), work_mem)?;
       }
       let mut entry_li: Vec<SortEntry> = top
         .drain()
@@ -393,6 +410,9 @@ impl<B: KvClient> SortedExec<B> {
           key,
         });
       }
+      // The retained batch owns the row payloads, so its full lane bytes must
+      // count against the run budget instead of only the extracted sort keys.
+      pending_byte = pending_byte.saturating_add(chunk.byte_len());
       chunk_li.push(chunk);
       if pending_byte > run_budget {
         if manager.is_none() {
@@ -492,6 +512,13 @@ impl<B: KvClient> SortedExec<B> {
         &self.mem_entry_li[self.mem_cursor..end],
       )?;
       self.mem_cursor = end;
+      if self.mem_cursor >= self.mem_entry_li.len() {
+        // The memory-sorted rows are fully consumed; release the retained
+        // batches and handles instead of holding them until the next reset.
+        self.mem_chunk_li.clear();
+        self.mem_entry_li.clear();
+        self.mem_cursor = 0;
+      }
       return Ok(Some(chunk));
     }
     let mut row_li = Vec::with_capacity(DEFAULT_CHUNK_ROW_CNT);
@@ -597,6 +624,66 @@ fn gather_chunk(
   }
   out.finish_row_cnt(entry_li.len());
   Ok(out)
+}
+
+/// Total bytes retained by one batch list.
+fn chunk_li_byte(chunk_li: &[DataChunk]) -> usize {
+  chunk_li
+    .iter()
+    .map(DataChunk::byte_len)
+    .fold(0usize, usize::saturating_add)
+}
+
+/// Drops the rows no live top-N handle references and remaps every handle.
+///
+/// The heap is drained once, the surviving rows of each retained batch are
+/// gathered into a dense batch, and the handles are rewritten before the heap
+/// is rebuilt, so a batch that outlived most of its rows no longer pins the
+/// dead payloads against `work_mem`.
+fn compact_top_heap(
+  top: &mut BinaryHeap<TopItem>,
+  chunk_li: &mut Vec<DataChunk>,
+) -> Result<()> {
+  let mut item_li: Vec<TopItem> = top.drain().collect();
+  let mut row_li_of_chunk: Vec<Vec<usize>> = vec![Vec::new(); chunk_li.len()];
+  for item in &item_li {
+    if let Some(row_li) = row_li_of_chunk.get_mut(item.handle.chunk as usize) {
+      row_li.push(item.handle.row as usize);
+    }
+  }
+  let mut remap: Vec<Option<u32>> = vec![None; chunk_li.len()];
+  let mut compact_li: Vec<DataChunk> = Vec::with_capacity(chunk_li.len());
+  for (old, row_li) in row_li_of_chunk.iter_mut().enumerate() {
+    if row_li.is_empty() {
+      continue;
+    }
+    row_li.sort_unstable();
+    row_li.dedup();
+    let chunk = chunk_li.get(old).ok_or(Error::RowWidth)?;
+    compact_li.push(chunk.select(row_li)?);
+    let index =
+      u32::try_from(compact_li.len().saturating_sub(1)).map_err(|_| Error::WorkMemExceeded)?;
+    if let Some(slot) = remap.get_mut(old) {
+      *slot = Some(index);
+    }
+  }
+  for item in &mut item_li {
+    let old = item.handle.chunk as usize;
+    let chunk = remap.get(old).copied().flatten().ok_or(Error::RowWidth)?;
+    let row_li = row_li_of_chunk.get(old).ok_or(Error::RowWidth)?;
+    let row = row_li
+      .binary_search(&(item.handle.row as usize))
+      .map_err(|_| Error::RowWidth)?;
+    item.handle = RowHandle {
+      chunk,
+      row: u32::try_from(row).map_err(|_| Error::WorkMemExceeded)?,
+    };
+  }
+  *chunk_li = compact_li;
+  for item in item_li {
+    top.push(item);
+  }
+  Ok(())
 }
 
 /// Join kind of the executor.

@@ -188,7 +188,6 @@ impl<B: KvClient> TableSampleExec<B> {
     if row_cnt == 0 {
       return Ok(None);
     }
-    chunk.finish_row_cnt(row_cnt);
     Ok(Some(chunk))
   }
 

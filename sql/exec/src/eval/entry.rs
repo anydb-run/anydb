@@ -300,8 +300,11 @@ pub fn eval_expr_offset_env<'a, P: SysViewHostSpi>(
   if let Some(fast) = eval_leaf_fast(
     plan,
     expr,
-    row,
-    col_offset,
+    EvalRowInput {
+      row,
+      col_offset,
+      col_li: None,
+    },
     slot,
     LeafCfg {
       cached_lit: None,
@@ -315,8 +318,11 @@ pub fn eval_expr_offset_env<'a, P: SysViewHostSpi>(
     && let Some(inner) = eval_leaf_fast(
       plan,
       *arg,
-      row,
-      col_offset,
+      EvalRowInput {
+        row,
+        col_offset,
+        col_li: None,
+      },
       slot,
       LeafCfg {
         cached_lit: None,

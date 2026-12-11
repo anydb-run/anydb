@@ -66,6 +66,7 @@ struct GroupFoldCfg<'a> {
   agg_li: &'a [AggSpec],
   set: &'a [usize],
   key_buf: SmallVec<[u8; 32]>,
+  distinct_buf: SmallVec<[u8; 32]>,
 }
 
 /// One selected row of a column batch.
@@ -75,17 +76,19 @@ struct ChunkRow<'a> {
 }
 
 /// Folds one selected row of a column batch into a group table.
-fn fold_group_state<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+///
+/// `col_buf` is owned by the caller and reused across every row of a batch, so
+/// folding a chunk allocates no per-row column buffer.
+fn fold_group_state<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   cfg: &mut GroupFoldCfg<'_>,
   group_map: &mut HashMap<SmallVec<[u8; 32]>, usize>,
   group_li: &mut GroupValueLi,
-  chunk_row: ChunkRow<'_>,
-  distinct_key_buf: &mut SmallVec<[u8; 32]>,
+  chunk_row: ChunkRow<'a>,
+  col_buf: &mut Vec<Datum<'a>>,
   ctx: &ExecContext<D, P, B>,
 ) -> Result<()> {
-  let mut col_li = Vec::with_capacity(chunk_row.chunk.col_len());
-  chunk_row.chunk.datum_li_into(chunk_row.row, &mut col_li)?;
-  fold_group_col_li(cfg, group_map, group_li, &col_li, distinct_key_buf, ctx)
+  chunk_row.chunk.datum_li_into(chunk_row.row, col_buf)?;
+  fold_group_col_li(cfg, group_map, group_li, col_buf, ctx)
 }
 
 /// Folds one owning row, used by the row-based spill reader.
@@ -94,11 +97,10 @@ fn fold_group_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   group_map: &mut HashMap<SmallVec<[u8; 32]>, usize>,
   group_li: &mut GroupValueLi,
   row: &DataRow,
-  distinct_key_buf: &mut SmallVec<[u8; 32]>,
   ctx: &ExecContext<D, P, B>,
 ) -> Result<()> {
   let col_li: SmallVec<[Datum<'_>; 32]> = row.iter().map(OwnedDatum::as_datum).collect();
-  fold_group_col_li(cfg, group_map, group_li, &col_li, distinct_key_buf, ctx)
+  fold_group_col_li(cfg, group_map, group_li, &col_li, ctx)
 }
 
 /// Folds one row read as borrowed column lanes.
@@ -107,7 +109,6 @@ fn fold_group_col_li<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   group_map: &mut HashMap<SmallVec<[u8; 32]>, usize>,
   group_li: &mut GroupValueLi,
   col_li: &[Datum<'_>],
-  distinct_key_buf: &mut SmallVec<[u8; 32]>,
   ctx: &ExecContext<D, P, B>,
 ) -> Result<()> {
   encode_col_key_into_small(col_li, cfg.set, &mut cfg.key_buf)?;
@@ -121,7 +122,7 @@ fn fold_group_col_li<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     }
   };
   if let Some((_, state)) = group_li.get_mut(index) {
-    feed_group_row_opt(cfg.agg_li, col_li, state, distinct_key_buf, ctx)?;
+    feed_group_row_opt(cfg.agg_li, col_li, state, &mut cfg.distinct_buf, ctx)?;
   }
   Ok(())
 }
@@ -392,8 +393,7 @@ impl<B: KvClient> AggregateExec<B> {
         .first()
         .cloned()
         .unwrap_or_else(|| self.group_col_li.clone());
-      let mut distinct_buf = SmallVec::<[u8; 32]>::new();
-      let (mut group_li, manager) = self.fold_stream(ctx, &set, &mut distinct_buf).await?;
+      let (mut group_li, manager) = self.fold_stream(ctx, &set).await?;
       if group_li.is_empty() && set.is_empty() {
         let mut state = self.new_state();
         init_empty_percentile(&self.agg_li, &mut state, ctx)?;
@@ -436,7 +436,6 @@ impl<B: KvClient> AggregateExec<B> {
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
     set: &[usize],
-    distinct_buf: &mut SmallVec<[u8; 32]>,
   ) -> Result<(GroupValueLi, Option<SpillManager<SpillBackend>>)> {
     let work_mem = self.work_mem.min(ctx.work_mem).max(1);
     let mut group_map: HashMap<SmallVec<[u8; 32]>, usize> = HashMap::default();
@@ -447,6 +446,7 @@ impl<B: KvClient> AggregateExec<B> {
       agg_li: &agg_li,
       set,
       key_buf: SmallVec::new(),
+      distinct_buf: SmallVec::new(),
     };
     while let Some(mut chunk) = next_boxed(&mut self.input, ctx).await? {
       ctx.checkpoint().await?;
@@ -456,21 +456,24 @@ impl<B: KvClient> AggregateExec<B> {
       }
       let row_cnt = chunk.row_len();
       let mut spill_from = None;
-      for index in 0..row_cnt {
-        fold_group_state(
-          &mut fold_cfg,
-          &mut group_map,
-          &mut group_li,
-          ChunkRow {
-            chunk: &chunk,
-            row: index,
-          },
-          distinct_buf,
-          ctx,
-        )?;
-        if group_table_byte(&group_li) > work_mem {
-          spill_from = Some(index.saturating_add(1));
-          break;
+      {
+        let mut col_buf: Vec<Datum<'_>> = Vec::with_capacity(chunk.col_len());
+        for index in 0..row_cnt {
+          fold_group_state(
+            &mut fold_cfg,
+            &mut group_map,
+            &mut group_li,
+            ChunkRow {
+              chunk: &chunk,
+              row: index,
+            },
+            &mut col_buf,
+            ctx,
+          )?;
+          if group_table_byte(&group_li) > work_mem {
+            spill_from = Some(index.saturating_add(1));
+            break;
+          }
         }
       }
       if let Some(start) = spill_from {
@@ -532,24 +535,25 @@ impl<B: KvClient> AggregateExec<B> {
       return Ok(AggOut::Empty);
     };
     let work_mem = self.work_mem.min(ctx.work_mem).max(1);
-    let mut distinct_buf = SmallVec::<[u8; 32]>::new();
     let mut group_map: HashMap<SmallVec<[u8; 32]>, usize> = HashMap::default();
     let mut group_li: GroupValueLi = Vec::new();
     let mut fold_cfg = GroupFoldCfg {
       agg_li: &self.agg_li,
       set: &set,
       key_buf: SmallVec::new(),
+      distinct_buf: SmallVec::new(),
     };
     match input {
       InputRows::Memory(chunk_li) => {
         for chunk in &chunk_li {
+          let mut col_buf: Vec<Datum<'_>> = Vec::with_capacity(chunk.col_len());
           for row in 0..chunk.row_len() {
             fold_group_state(
               &mut fold_cfg,
               &mut group_map,
               &mut group_li,
               ChunkRow { chunk, row },
-              &mut distinct_buf,
+              &mut col_buf,
               ctx,
             )?;
             ensure_work_mem(group_table_byte(&group_li), work_mem)?;
@@ -568,7 +572,6 @@ impl<B: KvClient> AggregateExec<B> {
               &mut group_map,
               &mut group_li,
               &row,
-              &mut distinct_buf,
               ctx,
             )?;
             ensure_work_mem(group_table_byte(&group_li), work_mem)?;

@@ -138,9 +138,14 @@ impl<B: KvClient> CopyOutStream<B> {
         .map_err(|_| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "too many COPY columns"))?;
       frame.extend_from_slice(&ncol.to_be_bytes());
       for col in 0..chunk.col_len() {
-        let Some(cell) = chunk.datum(row, col) else {
-          continue;
-        };
+        // The column count already reached the wire, so a missing cell must
+        // fail the statement instead of emitting a truncated frame.
+        let cell = chunk.datum(row, col).ok_or_else(|| {
+          PgDiag::new(
+            SQLSTATE_INTERNAL_ERROR,
+            "COPY output chunk is missing a column",
+          )
+        })?;
         if cell.is_null() {
           frame.extend_from_slice(&(-1_i32).to_be_bytes());
           continue;
