@@ -1,23 +1,22 @@
 //! Runtime ACL CAS persistence and login resolution over `<prefix>_sys`.
 
-use core::{result::Result as CoreResult, str::from_utf8};
+use core::{slice::from_ref, str::from_utf8};
 
-use anydb_base::{EngineKind, TenantId, TimeoutBudget, Tso, cas_backoff_wait, now_ms, strinc};
-use anydb_engine_spi::EngineLoginReq;
+use anydb_base::{EngineKind, TenantId, TimeoutBudget, Tso, cas_backoff_wait, strinc};
 use anydb_kv::{KvClient, MutationEntry, TiKvTxn, TxnCfg, TxnMode};
-use anydb_tenant::{AclDoc, AclDocKind, Error as AnydbTenantError, acl_doc_key, acl_doc_prefix};
+use anydb_tenant::{
+  AclDoc, AclDocKind, Error as AnydbTenantError, TenantRole, acl_doc_key, acl_doc_prefix,
+};
 use anydb_valkey_proto::CmdArg;
-use hio::sync::AbortToken;
 use ihash::{HashSet, HashSetExt};
 
 use crate::{
-  auth::{AclRoleRecord, AclUserRecord, ValkeyAclUser},
+  auth::{AclRoleRecord, AclUserRecord},
   error::{Error, Result},
   meta_codec::{decode_acl_role, decode_acl_user, encode_acl_role, encode_acl_user},
-  meta_kv::{META_CAS_MAX_RETRY, SESSION_ACL_COOLDOWN_MS},
-  meta_store::{AuthRefreshCtx, kv_error},
+  meta_kv::META_CAS_MAX_RETRY,
+  meta_store::{cas_retryable, commit_cas_or_retry, kv_error, lock_and_fetch_or_retry},
   server::ValkeyServer,
-  session::AclSyncClock,
 };
 
 /// Result of one `ACL DELUSER` batch.
@@ -59,7 +58,11 @@ impl<B: KvClient + 'static, W: hio::RemoteWake> ValkeyServer<B, W> {
       .get(&tenant_id)
       .copied()
       .unwrap_or(0);
-    if !force && !self.acl_dirty.borrow().contains(&tenant_id) && synced_gen >= resync_gen {
+    // A feed reconnect forces the reload even without a dirty flag. The scan
+    // snapshot then becomes the tenant baseline that every older parked session
+    // is measured against.
+    let resync = synced_gen < resync_gen;
+    if !force && !self.acl_dirty.borrow().contains(&tenant_id) && !resync {
       return Ok(None);
     }
     // The control-plane client is the same one the CAS writes through, so a
@@ -123,6 +126,14 @@ impl<B: KvClient + 'static, W: hio::RemoteWake> ValkeyServer<B, W> {
       .acl_synced_gen
       .borrow_mut()
       .insert(tenant_id, resync_gen);
+    if resync {
+      // Every parked session scanned before this snapshot may have missed a
+      // row the down feed never delivered, so the baseline advances
+      // monotonically and forces those sessions through a full login.
+      let mut map = self.acl_resync_tso.borrow_mut();
+      let slot = map.entry(tenant_id).or_insert(0);
+      *slot = (*slot).max(snapshot_tso);
+    }
     Ok(Some(Tso::new(snapshot_tso)))
   }
 
@@ -137,7 +148,7 @@ impl<B: KvClient + 'static, W: hio::RemoteWake> ValkeyServer<B, W> {
     tenant_name: &str,
     user_name: &str,
     clause_li: &[Vec<u8>],
-  ) -> Result<(AclUserRecord, Tso)> {
+  ) -> Result<(AclUserRecord, Tso, Option<TenantRole>)> {
     let key = acl_doc_key(
       tenant_id,
       EngineKind::Valkey,
@@ -151,20 +162,34 @@ impl<B: KvClient + 'static, W: hio::RemoteWake> ValkeyServer<B, W> {
         .await
         .map_err(|err| kv_error("valkey ACL txn begin failed", err))?;
       txn.ensure_primary(&guard);
-      // The tenant guard serializes every ACL mutation, and the user row is
-      // locked before it is read so two peers cannot merge clauses over the
-      // same stale document.
-      let lock_key_li = [guard.clone(), key.clone()];
-      let locked = txn
-        .lock_and_fetch_li(&lock_key_li, false, false)
-        .await
-        .map_err(|err| kv_error("valkey ACL document lock failed", err));
-      let value_li = finish_acl_txn(&mut txn, locked).await?;
+      // Every ACL writer takes the tenant guard, then the user document and
+      // only then any role document. The fixed `guard -> doc -> role` order
+      // removes the cross-region cycle a batched lock could form.
+      let Some(_) = lock_and_fetch_or_retry(
+        &mut txn,
+        from_ref(&guard),
+        attempt,
+        "valkey ACL guard lock failed",
+      )
+      .await?
+      else {
+        continue;
+      };
+      let Some(value_li) = lock_and_fetch_or_retry(
+        &mut txn,
+        from_ref(&key),
+        attempt,
+        "valkey ACL document lock failed",
+      )
+      .await?
+      else {
+        continue;
+      };
       let existing = decode_existing_user(
         tenant_id,
         tenant_name,
         user_name,
-        value_li.get(1).and_then(|value| value.as_deref()),
+        value_li.first().and_then(|value| value.as_deref()),
       );
       let existing = finish_acl_txn(&mut txn, existing).await?;
       let updated = self
@@ -186,35 +211,49 @@ impl<B: KvClient + 'static, W: hio::RemoteWake> ValkeyServer<B, W> {
             )
           })
           .collect();
-        let locked = txn
-          .lock_and_fetch_li(&role_key_li, false, false)
-          .await
-          .map_err(|err| kv_error("valkey ACL role lock failed", err));
-        let role_value_li = finish_acl_txn(&mut txn, locked).await?;
+        let Some(role_value_li) = lock_and_fetch_or_retry(
+          &mut txn,
+          &role_key_li,
+          attempt,
+          "valkey ACL role lock failed",
+        )
+        .await?
+        else {
+          continue;
+        };
         if role_value_li.iter().any(Option::is_none) {
           let _ = txn.rollback().await;
           return Err(Error::Protocol("unknown ACL role"));
         }
       }
+      // The authoritative `SYS_TENANT_ROLE` row is written while the guard is
+      // still held, so a concurrent `SETUSER`/`DELUSER` can never leave the ACL
+      // document and the role row describing different users.
+      let role = match self.auth().persist_runtime_role(&updated, tenant_id).await {
+        Ok(role) => role,
+        Err(err) => {
+          let _ = txn.rollback().await;
+          if cas_retryable(&err) && attempt + 1 < META_CAS_MAX_RETRY {
+            cas_backoff_wait(attempt, TimeoutBudget::empty())
+              .await
+              .map_err(Error::Base)?;
+            continue;
+          }
+          return Err(err);
+        }
+      };
       let doc = acl_doc_from_record(tenant_id, &updated);
       let doc = finish_acl_txn(&mut txn, doc).await?;
       let recorded = txn
         .record_mutation_li(vec![MutationEntry::put(&key, &doc)], &key)
         .map_err(|err| kv_error("valkey ACL document record failed", err));
       finish_acl_txn(&mut txn, recorded).await?;
-      match txn.commit().await {
-        Ok(outcome) => return Ok((updated, Tso::new(outcome.commit_ts))),
-        Err(err) if err.is_retryable() && attempt + 1 < META_CAS_MAX_RETRY => {
-          let _ = txn.rollback().await;
-          cas_backoff_wait(attempt, TimeoutBudget::empty())
-            .await
-            .map_err(Error::Base)?;
-        }
-        Err(err) => {
-          let _ = txn.rollback().await;
-          return Err(kv_error("valkey ACL document commit failed", err));
-        }
-      }
+      let Some(commit_ts) =
+        commit_cas_or_retry(&mut txn, attempt, "valkey ACL document commit failed").await?
+      else {
+        continue;
+      };
+      return Ok((updated, Tso::new(commit_ts), role));
     }
     Err(Error::Protocol(
       "valkey ACL document commit retry exhausted",
@@ -234,13 +273,12 @@ impl<B: KvClient + 'static, W: hio::RemoteWake> ValkeyServer<B, W> {
     clause_li: &[Vec<u8>],
   ) -> Result<Tso> {
     let _snapshot_tso = self.sync_acl_if_dirty(tenant_id, tenant_name, true).await?;
-    let (updated, commit_tso) = self
+    let (updated, commit_tso, role) = self
       .cas_set_acl_user(tenant_id, tenant_name, user_name, clause_li)
       .await?;
-    self
-      .auth()
-      .publish_runtime_role(&updated, tenant_id)
-      .await?;
+    if let Some(role) = role {
+      self.auth().install_runtime_role(role)?;
+    }
     self.auth().upsert_user(updated);
     self.advance_acl_change_tso(tenant_id, commit_tso.get());
     self.advance_acl_user_change_tso(tenant_id, user_name, commit_tso.get());
@@ -289,17 +327,21 @@ impl<B: KvClient + 'static, W: hio::RemoteWake> ValkeyServer<B, W> {
       .collect();
     let guard = acl_guard_key(tenant_id);
     let client = self.control_client();
-    for attempt in 0..META_CAS_MAX_RETRY {
+    'attempt: for attempt in 0..META_CAS_MAX_RETRY {
       let mut txn = TiKvTxn::begin(client.clone(), acl_txn_cfg(), TimeoutBudget::empty())
         .await
         .map_err(|err| kv_error("valkey ACL delete txn begin failed", err))?;
       txn.ensure_primary(&guard);
-      let guard_li = [guard.clone()];
-      let locked = txn
-        .lock_and_fetch_li(&guard_li, false, false)
-        .await
-        .map_err(|err| kv_error("valkey ACL delete lock failed", err));
-      finish_acl_txn(&mut txn, locked).await?;
+      let Some(_) = lock_and_fetch_or_retry(
+        &mut txn,
+        from_ref(&guard),
+        attempt,
+        "valkey ACL delete lock failed",
+      )
+      .await?
+      else {
+        continue;
+      };
       // The guard waits for in-flight ACL writers, so this scan sees every commit.
       let synced = self.sync_acl_if_dirty(tenant_id, tenant_name, true).await;
       let snapshot_tso = finish_acl_txn(&mut txn, synced).await?;
@@ -310,11 +352,12 @@ impl<B: KvClient + 'static, W: hio::RemoteWake> ValkeyServer<B, W> {
           return Ok(AclDelUserOutcome::ResidentRole(Box::from(*name)));
         }
       }
-      let locked = txn
-        .lock_and_fetch_li(&key_li, false, false)
-        .await
-        .map_err(|err| kv_error("valkey ACL delete lock failed", err));
-      let value_li = finish_acl_txn(&mut txn, locked).await?;
+      let Some(value_li) =
+        lock_and_fetch_or_retry(&mut txn, &key_li, attempt, "valkey ACL delete lock failed")
+          .await?
+      else {
+        continue;
+      };
       let existing_li: Vec<&str> = name_li
         .iter()
         .zip(value_li.iter())
@@ -334,6 +377,46 @@ impl<B: KvClient + 'static, W: hio::RemoteWake> ValkeyServer<B, W> {
           commit_tso: Tso::ZERO,
         });
       }
+      // The locked rows are decoded here, so the role rows dropped below are
+      // exactly the ones the same transaction is about to delete.
+      let mut deleted_record_li = Vec::with_capacity(existing_li.len());
+      for (name, value) in name_li.iter().zip(value_li.iter()) {
+        let Some(raw) = value else {
+          continue;
+        };
+        let record = AclDoc::decode(raw)
+          .map_err(|_| Error::Protocol("corrupt valkey ACL document"))
+          .and_then(|doc| decode_acl_user(tenant_id, tenant_name, name, &doc.rule_raw));
+        match record {
+          Ok(record) => deleted_record_li.push(record),
+          Err(err) => {
+            let _ = txn.rollback().await;
+            return Err(err);
+          }
+        }
+      }
+      // Dropping the authoritative role rows inside the guard critical section
+      // keeps the ACL document and the role table in step even when a peer
+      // concurrently runs `SETUSER`/`DELUSER` on the same tenant.
+      for record in &deleted_record_li {
+        if !record.is_runtime_role {
+          continue;
+        }
+        if let Err(err) = self
+          .auth()
+          .persist_drop_runtime_role(tenant_id, record.role_id)
+          .await
+        {
+          let _ = txn.rollback().await;
+          if cas_retryable(&err) && attempt + 1 < META_CAS_MAX_RETRY {
+            cas_backoff_wait(attempt, TimeoutBudget::empty())
+              .await
+              .map_err(Error::Base)?;
+            continue 'attempt;
+          }
+          return Err(err);
+        }
+      }
       let mutation_li: Vec<MutationEntry> = key_li
         .iter()
         .zip(value_li.iter())
@@ -344,45 +427,33 @@ impl<B: KvClient + 'static, W: hio::RemoteWake> ValkeyServer<B, W> {
         .record_mutation_li(mutation_li, &key_li[0])
         .map_err(|err| kv_error("valkey ACL delete record failed", err));
       finish_acl_txn(&mut txn, recorded).await?;
-      match txn.commit().await {
-        Ok(outcome) => {
-          let commit_tso = Tso::new(outcome.commit_ts);
-          let removed = u64::try_from(existing_li.len())
-            .map_err(|_| Error::Protocol("valkey ACL delete count overflow"))?;
-          for name in &existing_li {
-            if let Some(record) = self.auth().user(tenant_name, name)
-              && record.is_runtime_role
-            {
-              self
-                .auth()
-                .drop_runtime_role(tenant_id, record.role_id)
-                .await?;
-            }
-          }
-          for name in &existing_li {
-            let _removed = self.auth().del_user(tenant_name, name);
-          }
-          // Revoke every requested name, including one a peer already removed.
-          for name in &name_li {
-            self.advance_acl_user_change_tso(tenant_id, name, commit_tso.get());
-          }
-          self.advance_acl_change_tso(tenant_id, commit_tso.get());
-          return Ok(AclDelUserOutcome::Removed {
-            removed,
-            commit_tso,
-          });
-        }
-        Err(err) if err.is_retryable() && attempt + 1 < META_CAS_MAX_RETRY => {
-          let _ = txn.rollback().await;
-          cas_backoff_wait(attempt, TimeoutBudget::empty())
-            .await
-            .map_err(Error::Base)?;
-        }
-        Err(err) => {
-          let _ = txn.rollback().await;
-          return Err(kv_error("valkey ACL delete commit failed", err));
+      let Some(commit_ts) =
+        commit_cas_or_retry(&mut txn, attempt, "valkey ACL delete commit failed").await?
+      else {
+        continue;
+      };
+      let commit_tso = Tso::new(commit_ts);
+      let removed = u64::try_from(existing_li.len())
+        .map_err(|_| Error::Protocol("valkey ACL delete count overflow"))?;
+      for record in &deleted_record_li {
+        if record.is_runtime_role {
+          self
+            .auth()
+            .install_drop_runtime_role(tenant_id, record.role_id)?;
         }
       }
+      for name in &existing_li {
+        let _removed = self.auth().del_user(tenant_name, name);
+      }
+      // Revoke every requested name, including one a peer already removed.
+      for name in &name_li {
+        self.advance_acl_user_change_tso(tenant_id, name, commit_tso.get());
+      }
+      self.advance_acl_change_tso(tenant_id, commit_tso.get());
+      return Ok(AclDelUserOutcome::Removed {
+        removed,
+        commit_tso,
+      });
     }
     Err(Error::Protocol("valkey ACL delete retry exhausted"))
   }
@@ -408,16 +479,30 @@ impl<B: KvClient + 'static, W: hio::RemoteWake> ValkeyServer<B, W> {
         .await
         .map_err(|err| kv_error("valkey ACL role txn begin failed", err))?;
       txn.ensure_primary(&guard);
-      let lock_key_li = [guard.clone(), key.clone()];
-      let locked = txn
-        .lock_and_fetch_li(&lock_key_li, false, false)
-        .await
-        .map_err(|err| kv_error("valkey ACL role lock failed", err));
-      let value_li = finish_acl_txn(&mut txn, locked).await?;
+      let Some(_) = lock_and_fetch_or_retry(
+        &mut txn,
+        from_ref(&guard),
+        attempt,
+        "valkey ACL role lock failed",
+      )
+      .await?
+      else {
+        continue;
+      };
+      let Some(value_li) = lock_and_fetch_or_retry(
+        &mut txn,
+        from_ref(&key),
+        attempt,
+        "valkey ACL role lock failed",
+      )
+      .await?
+      else {
+        continue;
+      };
       let existing = decode_existing_role(
         tenant_name,
         role_name,
-        value_li.get(1).and_then(|value| value.as_deref()),
+        value_li.first().and_then(|value| value.as_deref()),
       );
       let existing = finish_acl_txn(&mut txn, existing).await?;
       let updated = self
@@ -430,19 +515,12 @@ impl<B: KvClient + 'static, W: hio::RemoteWake> ValkeyServer<B, W> {
         .record_mutation_li(vec![MutationEntry::put(&key, &doc)], &key)
         .map_err(|err| kv_error("valkey ACL role document record failed", err));
       finish_acl_txn(&mut txn, recorded).await?;
-      match txn.commit().await {
-        Ok(outcome) => return Ok((updated, Tso::new(outcome.commit_ts))),
-        Err(err) if err.is_retryable() && attempt + 1 < META_CAS_MAX_RETRY => {
-          let _ = txn.rollback().await;
-          cas_backoff_wait(attempt, TimeoutBudget::empty())
-            .await
-            .map_err(Error::Base)?;
-        }
-        Err(err) => {
-          let _ = txn.rollback().await;
-          return Err(kv_error("valkey ACL role document commit failed", err));
-        }
-      }
+      let Some(commit_ts) =
+        commit_cas_or_retry(&mut txn, attempt, "valkey ACL role document commit failed").await?
+      else {
+        continue;
+      };
+      return Ok((updated, Tso::new(commit_ts)));
     }
     Err(Error::Protocol(
       "valkey ACL role document commit retry exhausted",
@@ -513,12 +591,16 @@ impl<B: KvClient + 'static, W: hio::RemoteWake> ValkeyServer<B, W> {
         .await
         .map_err(|err| kv_error("valkey ACL role delete txn begin failed", err))?;
       txn.ensure_primary(&guard);
-      let guard_li = [guard.clone()];
-      let locked = txn
-        .lock_and_fetch_li(&guard_li, false, false)
-        .await
-        .map_err(|err| kv_error("valkey ACL role delete lock failed", err));
-      finish_acl_txn(&mut txn, locked).await?;
+      let Some(_) = lock_and_fetch_or_retry(
+        &mut txn,
+        from_ref(&guard),
+        attempt,
+        "valkey ACL role delete lock failed",
+      )
+      .await?
+      else {
+        continue;
+      };
       // The guard serializes this delete with every `ACL SETUSER` of the
       // tenant. Acquiring it waited for any in-flight writer to commit, so a
       // fresh scan now observes every member that was just added.
@@ -545,11 +627,16 @@ impl<B: KvClient + 'static, W: hio::RemoteWake> ValkeyServer<B, W> {
           )
         })
         .collect();
-      let locked = txn
-        .lock_and_fetch_li(&key_li, false, false)
-        .await
-        .map_err(|err| kv_error("valkey ACL role delete lock failed", err));
-      let value_li = finish_acl_txn(&mut txn, locked).await?;
+      let Some(value_li) = lock_and_fetch_or_retry(
+        &mut txn,
+        &key_li,
+        attempt,
+        "valkey ACL role delete lock failed",
+      )
+      .await?
+      else {
+        continue;
+      };
       let existing_li: Vec<&str> = name_li
         .iter()
         .zip(value_li.iter())
@@ -570,126 +657,25 @@ impl<B: KvClient + 'static, W: hio::RemoteWake> ValkeyServer<B, W> {
         .record_mutation_li(mutation_li, &key_li[0])
         .map_err(|err| kv_error("valkey ACL role delete record failed", err));
       finish_acl_txn(&mut txn, recorded).await?;
-      match txn.commit().await {
-        Ok(outcome) => {
-          let commit_tso = Tso::new(outcome.commit_ts);
-          let removed = u64::try_from(existing_li.len())
-            .map_err(|_| Error::Protocol("valkey ACL role delete count overflow"))?;
-          for name in existing_li {
-            // Read members before the row disappears; a racing grant may still use it.
-            for user in self.auth().user_name_li_with_role(tenant_name, name) {
-              self.advance_acl_user_change_tso(tenant_id, &user, commit_tso.get());
-            }
-            let _removed = self.auth().del_role(tenant_name, name);
-          }
-          self.advance_acl_change_tso(tenant_id, commit_tso.get());
-          return Ok((removed, commit_tso));
+      let Some(commit_ts) =
+        commit_cas_or_retry(&mut txn, attempt, "valkey ACL role delete commit failed").await?
+      else {
+        continue;
+      };
+      let commit_tso = Tso::new(commit_ts);
+      let removed = u64::try_from(existing_li.len())
+        .map_err(|_| Error::Protocol("valkey ACL role delete count overflow"))?;
+      for name in existing_li {
+        // Read members before the row disappears; a racing grant may still use it.
+        for user in self.auth().user_name_li_with_role(tenant_name, name) {
+          self.advance_acl_user_change_tso(tenant_id, &user, commit_tso.get());
         }
-        Err(err) if err.is_retryable() && attempt + 1 < META_CAS_MAX_RETRY => {
-          let _ = txn.rollback().await;
-          cas_backoff_wait(attempt, TimeoutBudget::empty())
-            .await
-            .map_err(Error::Base)?;
-        }
-        Err(err) => {
-          let _ = txn.rollback().await;
-          return Err(kv_error("valkey ACL role delete commit failed", err));
-        }
+        let _removed = self.auth().del_role(tenant_name, name);
       }
+      self.advance_acl_change_tso(tenant_id, commit_tso.get());
+      return Ok((removed, commit_tso));
     }
     Err(Error::Protocol("valkey ACL role delete retry exhausted"))
-  }
-
-  /// Resolves one login using pure tenant routing before authenticating against KV-synced ACLs.
-  pub(crate) async fn resolve_login_synced(
-    &self,
-    req: &EngineLoginReq<'_>,
-    peer_host: Option<&str>,
-    timeout: TimeoutBudget,
-    abort: &AbortToken,
-    sync: &mut AclSyncClock,
-  ) -> CoreResult<ValkeyAclUser, Error> {
-    let (tenant_id, tenant_name) = self.auth().resolve_tenant(req, timeout, abort).await?;
-    let now = now_ms();
-    let session_fresh = sync.stamp.is_some_and(|(tid, at_ms)| {
-      tid == tenant_id && now.saturating_sub(at_ms) < SESSION_ACL_COOLDOWN_MS
-    });
-    // A dirty tenant or a feed reconnect means the cached table is known to be
-    // stale, so the cooldown can never suppress the mandatory reload.
-    let must_sync = self.acl_dirty.borrow().contains(&tenant_id) || {
-      let synced_gen = self
-        .acl_synced_gen
-        .borrow()
-        .get(&tenant_id)
-        .copied()
-        .unwrap_or(0);
-      synced_gen < self.acl_resync_gen.get()
-    };
-    if must_sync || !session_fresh {
-      // A cold session reloads the tenant ACL documents once, so a login sees
-      // every peer commit even before its CDC event reaches this core. A hot
-      // session relies on the dirty flag instead of polling.
-      if let Some(snapshot_tso) = self
-        .sync_acl_if_dirty(tenant_id, tenant_name.as_str(), true)
-        .await?
-      {
-        sync.watermark = Some((tenant_id, snapshot_tso));
-      }
-      sync.stamp = Some((tenant_id, now));
-    }
-    let res = self
-      .auth()
-      .resolve_with_host(req, peer_host, timeout, abort)
-      .await;
-    if res.is_ok() {
-      return res;
-    }
-    // A failed resolve may mean a peer just committed an ACL document and this
-    // core has not consumed its CDC event yet, so reload once before
-    // reporting the authentication failure.
-    if let Some(snapshot_tso) = self
-      .sync_acl_if_dirty(tenant_id, tenant_name.as_str(), true)
-      .await?
-    {
-      sync.watermark = Some((tenant_id, snapshot_tso));
-    }
-    sync.stamp = Some((tenant_id, now_ms()));
-    // The retry is the authoritative outcome: a credential that only exists in
-    // the refreshed snapshot must succeed, and a retry failure (for example a
-    // storage fault) must reach the caller instead of the first stale error.
-    self
-      .auth()
-      .resolve_with_host(req, peer_host, timeout, abort)
-      .await
-  }
-
-  /// Refreshes ACL overrides once after a password verification miss.
-  pub(crate) async fn refresh_acl_after_auth_miss(
-    &self,
-    ctx: AuthRefreshCtx<'_>,
-    sync: &mut AclSyncClock,
-  ) -> Result<Option<ValkeyAclUser>> {
-    let AuthRefreshCtx {
-      req,
-      peer_host,
-      budget,
-      abort,
-      tenant_id,
-      tenant_name,
-    } = ctx;
-    if let Some(snapshot_tso) = self.sync_acl_if_dirty(tenant_id, tenant_name, true).await? {
-      sync.watermark = Some((tenant_id, snapshot_tso));
-    }
-    sync.stamp = Some((tenant_id, now_ms()));
-    match self
-      .auth()
-      .resolve_with_host(req, peer_host, budget, abort)
-      .await
-    {
-      Ok(user) => Ok(Some(user)),
-      Err(Error::Auth) => Ok(None),
-      Err(err) => Err(err),
-    }
   }
 }
 

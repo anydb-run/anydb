@@ -222,6 +222,34 @@ fn empty_list_wake_reparks_without_ping_pong() {
 }
 
 #[test]
+fn wake_all_blocked_covers_a_waiter_past_the_old_capacity_bound() {
+  let (queue, ..) = wake_setup();
+  let old_key_li = [b"old-key".to_vec()];
+  let mut oldest = pin!(queue.blpop(&old_key_li, None));
+  assert!(poll_until_blocked(&mut oldest, &queue, 1));
+
+  // A bounded registry used to remember only the newest key hashes, so the
+  // oldest waiter was silently forgotten once enough other keys parked. The
+  // live registry must instead wake the oldest waiter regardless of how many
+  // later registrations came and went.
+  const FILLER_CNT: usize = 4_096;
+  for seq in 0..FILLER_CNT {
+    let key_li = [format!("filler:{seq}").into_bytes()];
+    let mut filler = pin!(queue.blpop(&key_li, None));
+    assert!(
+      poll_until_blocked(&mut filler, &queue, 2),
+      "the filler waiter must park"
+    );
+  }
+  assert_eq!(queue.blocked_cnt(), 1);
+  assert_eq!(
+    queue.wake_all_blocked(),
+    1,
+    "the oldest live waiter must survive every later registration"
+  );
+}
+
+#[test]
 fn broadcast_empty_group_read_reparks_every_loser() {
   let (queue, ..) = wake_setup();
   wake_block_on(queue.xgroup_create(b"s", b"g", GroupStart::Id(StreamId::ZERO), true, None))

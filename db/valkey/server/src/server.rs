@@ -122,6 +122,12 @@ pub struct ValkeyServer<B: KvClient + 'static = TiKvClient, W: RemoteWake = Noop
   pub(crate) acl_resync_gen: Rc<Cell<u64>>,
   /// Last global ACL generation each tenant loaded from the control plane.
   pub(crate) acl_synced_gen: Rc<RefCell<HashMap<TenantId, u64>>>,
+  /// Monotonic ACL snapshot TSO of the last post-reconnect reload per tenant.
+  ///
+  /// A parked session whose scan watermark predates this baseline may have
+  /// missed an arbitrary ACL commit while the feed was down, including a
+  /// credential-only change, so it must never resume from its cached policy.
+  pub(crate) acl_resync_tso: Rc<RefCell<HashMap<TenantId, u64>>>,
   /// Latest ACL commit TSO of each tenant, advanced by local writes and CDC.
   ///
   /// An idle session whose scan watermark is below this value may no longer
@@ -306,6 +312,7 @@ impl<B: KvClient + 'static> ValkeyServer<B, NoopWake> {
       acl_dirty: Rc::new(RefCell::new(HashSet::new())),
       acl_resync_gen: Rc::new(Cell::new(0)),
       acl_synced_gen: Rc::new(RefCell::new(HashMap::new())),
+      acl_resync_tso: Rc::new(RefCell::new(HashMap::new())),
       acl_change_tso: Rc::new(RefCell::new(HashMap::new())),
       acl_user_change_tso: Rc::new(RefCell::new(HashMap::new())),
       acl_log: RefCell::new(AclLog::default()),

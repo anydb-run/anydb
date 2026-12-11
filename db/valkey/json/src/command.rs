@@ -22,7 +22,7 @@ use crate::{
   reply::{
     JsonResp, Writer, depth_of, field_count, format_value, json_text, memory_of, resp_of, type_name,
   },
-  types::{GetCfg, MSetItem, SetCfg},
+  type_def::{GetCfg, MSetItem, SetCfg},
 };
 
 /// Executes `JSON.*` commands over one JSON document store.

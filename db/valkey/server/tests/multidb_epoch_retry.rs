@@ -8,25 +8,26 @@ mod support;
 
 use std::rc::Rc;
 
+use anydb_kv_mock::MockCluster;
 use anydb_valkey_proto::{RespDecoder, RespFrame, RespVersion};
 use anydb_valkey_server::{SessionControl, ValkeySession};
 use hio_buf::LocalBufMut;
 use hio_sync::AbortSource;
 use support::{
-  shared::SharedMockValkey,
+  cluster,
   snapshot::{MockServer, TENANT, seeded_auth},
 };
 
-fn attach(shared: &SharedMockValkey, node_id: u64) -> MockServer {
+fn attach(cluster: &MockCluster, node_id: u64) -> MockServer {
   let auth = seeded_auth(
     16,
-    shared.tenant_store("valkey"),
+    cluster::tenant_store(cluster, "valkey"),
     TENANT,
     None,
     u32::try_from(node_id).unwrap_or(1),
     0,
   );
-  shared.attach(Rc::new(auth), "valkey")
+  cluster::attach(cluster, Rc::new(auth), "valkey")
 }
 
 async fn login(server: &MockServer, client_id: u64) -> ValkeySession {
@@ -66,9 +67,9 @@ async fn select(server: &MockServer, session: &mut ValkeySession, db: &[u8]) {
 
 #[hio::test]
 async fn set_and_ft_create_retry_after_an_unseen_rotation() {
-  let shared = SharedMockValkey::new();
-  let peer_a = attach(&shared, 1);
-  let peer_b = attach(&shared, 2);
+  let cluster = cluster::new_cluster();
+  let peer_a = attach(&cluster, 1);
+  let peer_b = attach(&cluster, 2);
   let mut a = login(&peer_a, 1).await;
   let mut b = login(&peer_b, 2).await;
 
@@ -113,9 +114,9 @@ async fn set_and_ft_create_retry_after_an_unseen_rotation() {
 
 #[hio::test]
 async fn move_retry_refreshes_the_rotated_destination_database() {
-  let shared = SharedMockValkey::new();
-  let peer_a = attach(&shared, 1);
-  let peer_b = attach(&shared, 2);
+  let cluster = cluster::new_cluster();
+  let peer_a = attach(&cluster, 1);
+  let peer_b = attach(&cluster, 2);
   let mut a = login(&peer_a, 1).await;
   let mut b = login(&peer_b, 2).await;
 
@@ -154,9 +155,9 @@ async fn move_retry_refreshes_the_rotated_destination_database() {
 
 #[hio::test]
 async fn watch_of_an_absent_key_aborts_without_a_cdc_row() {
-  let shared = SharedMockValkey::new();
-  let peer_a = attach(&shared, 1);
-  let peer_b = attach(&shared, 2);
+  let cluster = cluster::new_cluster();
+  let peer_a = attach(&cluster, 1);
+  let peer_b = attach(&cluster, 2);
   let mut watcher = login(&peer_a, 1).await;
   let mut admin = login(&peer_b, 2).await;
 

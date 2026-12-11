@@ -1,6 +1,6 @@
 //! Stateless KV-backed metadata synchronization and CAS write operations for [`ValkeyServer`].
 
-use core::result::Result as CoreResult;
+use core::{result::Result as CoreResult, slice::from_ref};
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{Error as BaseError, TenantId, TimeoutBudget, cas_backoff_wait, now_ms};
@@ -12,6 +12,7 @@ use hio::{RemoteWake, sync::AbortToken};
 use ihash::{HashSet, HashSetExt};
 
 use crate::{
+  auth::ValkeyAclUser,
   command_lua::FunctionLoadHost,
   error::{Error, Result},
   function_restore::{FunctionRestoreMode, decode_function_restore},
@@ -19,8 +20,9 @@ use crate::{
     decode_epoch, func_entry_key, func_entry_name, func_epoch_key, func_range, script_entry_key,
     script_epoch_key, script_range,
   },
-  meta_kv::{CasOutcome, EpochScan, META_CAS_MAX_RETRY, within_cooldown},
+  meta_kv::{CasOutcome, EpochScan, META_CAS_MAX_RETRY, SESSION_ACL_COOLDOWN_MS, within_cooldown},
   server::ValkeyServer,
+  session::AclSyncClock,
 };
 
 /// Minimum interval between cold-start function-registry probes.
@@ -115,9 +117,14 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     }
     let mut map = self.lua.borrow_mut();
     let state = map.entry(tenant_id).or_default();
+    state.last_sync_ms = now;
+    // A delayed scan may pair an older snapshot with a registry that already
+    // holds a newer commit, so only a strictly newer epoch may replace it.
+    if remote_epoch <= state.func_epoch {
+      return Ok(false);
+    }
     state.registry = Rc::new(fresh);
     state.func_epoch = remote_epoch;
-    state.last_sync_ms = now;
     Ok(true)
   }
 
@@ -220,9 +227,15 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
   ) -> CoreResult<(), LuaError> {
     let mut map = self.lua.borrow_mut();
     let state = map.entry(tenant_id).or_default();
-    state.registry = Rc::new(candidate);
-    state.func_epoch = next_epoch;
     state.last_sync_ms = now_ms();
+    // The CAS already advanced the persisted epoch; a delayed CDC invalidation
+    // may have zeroed the local one, so the install must win. An epoch that is
+    // not strictly newer than the local one is a stale observation and keeps
+    // the current registry.
+    if next_epoch > state.func_epoch {
+      state.registry = Rc::new(candidate);
+      state.func_epoch = next_epoch;
+    }
     Ok(())
   }
 
@@ -236,9 +249,14 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     let now = now_ms();
     let mut map = self.lua.borrow_mut();
     let state = map.entry(tenant_id).or_default();
-    state.registry = Rc::new(FunctionRegistry::new());
-    state.func_epoch = next_epoch;
     state.last_sync_ms = now;
+    // A flush that committed under a newer epoch is the only one allowed to
+    // replace the local registry, so a stale observation cannot clear a load
+    // that a peer committed afterwards.
+    if next_epoch > state.func_epoch {
+      state.registry = Rc::new(FunctionRegistry::new());
+      state.func_epoch = next_epoch;
+    }
     Ok(())
   }
 
@@ -334,7 +352,9 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       .get(&tenant_id)
       .copied()
       .unwrap_or(0);
-    if remote_epoch == local_epoch {
+    // Only a strictly newer flush epoch may discard the local script cache; an
+    // older or equal snapshot leaves a newer local load intact.
+    if remote_epoch <= local_epoch {
       return Ok(());
     }
     let mut map = self.lua.borrow_mut();
@@ -349,8 +369,13 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
   }
 
   /// Records the epoch returned by one successful local `SCRIPT FLUSH`.
+  ///
+  /// The epoch only moves forward, so a delayed local observation can never
+  /// roll the cache back below a flush that another peer already committed.
   pub(crate) fn record_script_epoch(&self, tenant_id: TenantId, epoch: u64) {
-    self.script_epoch.borrow_mut().insert(tenant_id, epoch);
+    let mut map = self.script_epoch.borrow_mut();
+    let slot = map.entry(tenant_id).or_insert(0);
+    *slot = (*slot).max(epoch);
   }
 
   /// Reads the persisted `SCRIPT FLUSH` epoch of one tenant.
@@ -469,27 +494,47 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       let mut txn = TiKvTxn::begin(client.clone(), cfg, TimeoutBudget::empty())
         .await
         .map_err(|err| kv_error("valkey script txn begin failed", err))?;
-      // Holding the epoch row for the whole transaction serializes this load
-      // against `SCRIPT FLUSH`, so snapshot isolation can never let a row be
-      // written under an epoch the flush already replaced.
-      txn
-        .lock_key(&epoch_key)
-        .map_err(|err| kv_error("valkey script epoch lock failed", err))?;
-      let cur_raw = txn
-        .get(&epoch_key)
-        .await
-        .map_err(|err| kv_error("valkey script epoch read failed", err))?;
-      let epoch = decode_epoch(cur_raw.as_deref())?;
+      // The epoch row must be locked through the asynchronous pessimistic lock
+      // path. A buffered `lock_key` is applied at prewrite time with
+      // `for_update_ts > 0`, and a real TiKV 9 cluster then skips the version
+      // check, so a concurrent `SCRIPT FLUSH` could be overwritten silently.
+      // Taking the primary and fetching the row under the pessimistic lock keeps
+      // the read and the write of every script load mutually exclusive with the
+      // flush on a production cluster.
+      txn.ensure_primary(&epoch_key);
+      let Some(mut value_li) = lock_and_fetch_or_retry(
+        &mut txn,
+        from_ref(&epoch_key),
+        attempt,
+        "valkey script epoch lock failed",
+      )
+      .await?
+      else {
+        continue;
+      };
+      let cur_raw = value_li.pop().flatten();
+      let epoch = match decode_epoch(cur_raw.as_deref()) {
+        Ok(epoch) => epoch,
+        Err(err) => {
+          let _ = txn.rollback().await;
+          return Err(err);
+        }
+      };
       let key = script_entry_key(tenant_id, sha1, epoch);
-      txn
-        .record_mutation_li(vec![MutationEntry::put(&key, src)], &key)
-        .map_err(|err| kv_error("valkey script record failed", err))?;
+      if let Err(err) = txn.record_mutation_li(vec![MutationEntry::put(&key, src)], &key) {
+        let _ = txn.rollback().await;
+        return Err(kv_error("valkey script record failed", err));
+      }
       match txn.commit().await {
         Ok(_) => return Ok(epoch),
         Err(err) if err.is_retryable() && attempt + 1 < META_CAS_MAX_RETRY => {
+          let _ = txn.rollback().await;
           cas_backoff_wait(attempt, TimeoutBudget::empty()).await?;
         }
-        Err(err) => return Err(kv_error("valkey script commit failed", err)),
+        Err(err) => {
+          let _ = txn.rollback().await;
+          return Err(kv_error("valkey script commit failed", err));
+        }
       }
     }
     Err(Error::Protocol("valkey script commit retry exhausted"))
@@ -507,6 +552,165 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       .cas_clear_entry_li(&script_epoch_key(tenant_id), &begin, &end)
       .await
   }
+  /// Resolves one login using pure tenant routing before authenticating against KV-synced ACLs.
+  pub(crate) async fn resolve_login_synced(
+    &self,
+    req: &EngineLoginReq<'_>,
+    peer_host: Option<&str>,
+    timeout: TimeoutBudget,
+    abort: &AbortToken,
+    sync: &mut AclSyncClock,
+  ) -> CoreResult<ValkeyAclUser, Error> {
+    let (tenant_id, tenant_name) = self.auth().resolve_tenant(req, timeout, abort).await?;
+    let now = now_ms();
+    let session_fresh = sync.stamp.is_some_and(|(tid, at_ms)| {
+      tid == tenant_id && now.saturating_sub(at_ms) < SESSION_ACL_COOLDOWN_MS
+    });
+    // A dirty tenant or a feed reconnect means the cached table is known to be
+    // stale, so the cooldown can never suppress the mandatory reload.
+    let must_sync = self.acl_dirty.borrow().contains(&tenant_id) || {
+      let synced_gen = self
+        .acl_synced_gen
+        .borrow()
+        .get(&tenant_id)
+        .copied()
+        .unwrap_or(0);
+      synced_gen < self.acl_resync_gen.get()
+    };
+    if must_sync || !session_fresh {
+      // A cold session reloads the tenant ACL documents once, so a login sees
+      // every peer commit even before its CDC event reaches this core. A hot
+      // session relies on the dirty flag instead of polling.
+      if let Some(snapshot_tso) = self
+        .sync_acl_if_dirty(tenant_id, tenant_name.as_str(), true)
+        .await?
+      {
+        sync.watermark = Some((tenant_id, snapshot_tso));
+      }
+      sync.stamp = Some((tenant_id, now));
+    }
+    let res = self
+      .auth()
+      .resolve_with_host(req, peer_host, timeout, abort)
+      .await;
+    if res.is_ok() {
+      return res;
+    }
+    // A failed resolve may mean a peer just committed an ACL document and this
+    // core has not consumed its CDC event yet, so reload once before
+    // reporting the authentication failure.
+    if let Some(snapshot_tso) = self
+      .sync_acl_if_dirty(tenant_id, tenant_name.as_str(), true)
+      .await?
+    {
+      sync.watermark = Some((tenant_id, snapshot_tso));
+    }
+    sync.stamp = Some((tenant_id, now_ms()));
+    // The retry is the authoritative outcome: a credential that only exists in
+    // the refreshed snapshot must succeed, and a retry failure (for example a
+    // storage fault) must reach the caller instead of the first stale error.
+    self
+      .auth()
+      .resolve_with_host(req, peer_host, timeout, abort)
+      .await
+  }
+
+  /// Refreshes ACL overrides once after a password verification miss.
+  pub(crate) async fn refresh_acl_after_auth_miss(
+    &self,
+    ctx: AuthRefreshCtx<'_>,
+    sync: &mut AclSyncClock,
+  ) -> Result<Option<ValkeyAclUser>> {
+    let AuthRefreshCtx {
+      req,
+      peer_host,
+      budget,
+      abort,
+      tenant_id,
+      tenant_name,
+    } = ctx;
+    if let Some(snapshot_tso) = self.sync_acl_if_dirty(tenant_id, tenant_name, true).await? {
+      sync.watermark = Some((tenant_id, snapshot_tso));
+    }
+    sync.stamp = Some((tenant_id, now_ms()));
+    match self
+      .auth()
+      .resolve_with_host(req, peer_host, budget, abort)
+      .await
+    {
+      Ok(user) => Ok(Some(user)),
+      Err(Error::Auth) => Ok(None),
+      Err(err) => Err(err),
+    }
+  }
+}
+
+/// Acquires pessimistic locks and fetches the existing value of every key.
+///
+/// Returns `Ok(None)` when the attempt failed with a retryable lock error, in
+/// which case the transaction is already rolled back and the caller must
+/// back off and restart its CAS loop. A terminal failure is returned as is.
+///
+/// # Errors
+///
+/// Returns the lock failure or a backoff deadline that expired.
+pub(crate) async fn lock_and_fetch_or_retry<B: KvClient + Clone + 'static>(
+  txn: &mut TiKvTxn<B>,
+  key_li: &[Vec<u8>],
+  attempt: u32,
+  message: &'static str,
+) -> Result<Option<Vec<Option<Vec<u8>>>>> {
+  match txn.lock_and_fetch_li(key_li, false, false).await {
+    Ok(value_li) => Ok(Some(value_li)),
+    // A deadlock or write conflict is resolved by restarting from a fresh
+    // snapshot; reporting it as a protocol failure would make the caller give
+    // up on a conflict that is expected under concurrency.
+    Err(err) if err.is_retryable() && attempt + 1 < META_CAS_MAX_RETRY => {
+      let _ = txn.rollback().await;
+      cas_backoff_wait(attempt, TimeoutBudget::empty())
+        .await
+        .map_err(Error::Base)?;
+      Ok(None)
+    }
+    Err(err) => {
+      let _ = txn.rollback().await;
+      Err(kv_error(message, err))
+    }
+  }
+}
+
+/// Commits one CAS transaction, retrying a retryable failure from a fresh attempt.
+///
+/// Returns `Ok(None)` when the commit failed retryably, in which case the
+/// transaction is already rolled back and the caller must restart its loop.
+///
+/// # Errors
+///
+/// Returns the terminal commit failure or an expired backoff deadline.
+pub(crate) async fn commit_cas_or_retry<B: KvClient + Clone + 'static>(
+  txn: &mut TiKvTxn<B>,
+  attempt: u32,
+  message: &'static str,
+) -> Result<Option<u64>> {
+  match txn.commit().await {
+    Ok(outcome) => Ok(Some(outcome.commit_ts)),
+    Err(err) if err.is_retryable() && attempt + 1 < META_CAS_MAX_RETRY => {
+      let _ = txn.rollback().await;
+      cas_backoff_wait(attempt, TimeoutBudget::empty())
+        .await
+        .map_err(Error::Base)?;
+      Ok(None)
+    }
+    Err(err) => {
+      let _ = txn.rollback().await;
+      Err(kv_error(message, err))
+    }
+  }
+}
+
+/// Whether one server-layer failure may be resolved by retrying a CAS loop.
+pub(crate) fn cas_retryable(err: &Error) -> bool {
+  matches!(err, Error::Base(BaseError::Conflict | BaseError::Deadlock))
 }
 
 pub(crate) fn kv_error(msg: &'static str, err: KvError) -> Error {

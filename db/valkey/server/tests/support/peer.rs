@@ -7,7 +7,7 @@ use std::{
   rc::Rc,
 };
 
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_net::{CoreServer, ListenerCfg, NetListener, Shutdown};
 use anydb_valkey_proto::{Error as RespError, RespDecoder, RespFrame};
 use anydb_valkey_server::{ActiveSessionTable, ValkeyCdcHandle, core_cfg};
@@ -18,7 +18,7 @@ use hio::{
   tcp::TcpStream,
 };
 
-use crate::support::{shared::SharedMockValkey, snapshot};
+use crate::support::{cluster, snapshot};
 
 /// Encodes one complete RESP command array.
 #[must_use]
@@ -94,7 +94,7 @@ pub async fn call_tcp(
 /// Panics when the loopback listener or its address cannot be resolved.
 #[must_use]
 pub fn spawn_peer_node(
-  shared: &SharedMockValkey,
+  cluster: &MockCluster,
   node_id: u64,
 ) -> (SocketAddr, Shutdown, ValkeyCdcHandle<MockTiKvClient>) {
   let core = current_net_core();
@@ -104,18 +104,17 @@ pub fn spawn_peer_node(
   let stop = Shutdown::new();
 
   // Each peer owns an independent auth plane, session table, and Lua registry;
-  // only the backing storage cluster (`shared`) is shared across nodes.
+  // only the backing storage cluster is shared across nodes.
   let auth = snapshot::seeded_auth(
     16,
-    shared.tenant_store("valkey"),
+    cluster::tenant_store(cluster, "valkey"),
     "default",
     None,
     u32::try_from(node_id).unwrap_or(1),
     0,
   );
   let active = ActiveSessionTable::new();
-  let server = shared
-    .attach(Rc::new(auth), "valkey")
+  let server = cluster::attach(cluster, Rc::new(auth), "valkey")
     .with_shared_active_table(Rc::new(active))
     .with_node_id(node_id);
 

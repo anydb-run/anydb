@@ -1,6 +1,6 @@
 //! Shared fixtures and a minimal executor of the Valkey server suites.
 
-pub mod shared;
+pub mod cluster;
 pub mod snapshot;
 
 use core::{
@@ -57,10 +57,9 @@ pub async fn join2<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
 
 #[test]
 fn fixture_plane_build() {
-  let shared = shared::SharedMockValkey::new();
-  let _ = shared.cluster();
-  let _ = shared.data_client("valkey");
-  let _ = shared.tenant_store("valkey");
+  let cluster = cluster::new_cluster();
+  let _ = cluster::data_client(&cluster, "valkey");
+  let _ = cluster::tenant_store(&cluster, "valkey");
   let _ = snapshot::auth(&[]);
   let _ = snapshot::auth_with_limit(&[], 1);
   let _ = snapshot::auth_two_tenant();

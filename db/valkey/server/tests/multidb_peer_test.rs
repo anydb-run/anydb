@@ -15,10 +15,11 @@ use anydb_base::{TenantId, TimeoutBudget, Tso};
 use anydb_cdc::CdcChange;
 use anydb_engine_spi::{CdcOrigin, ChangeOp};
 use anydb_kv::{KvClient, ReadMode, ScanReq};
+use anydb_kv_mock::MockCluster;
 use anydb_valkey_server::meta_codec::db_map_range;
 use hio::{net::current_net_core, tcp::TcpStream};
 use peer::{call_tcp, decode_one, spawn_peer_node};
-use support::shared::SharedMockValkey;
+use support::cluster;
 
 fn put_change(key: Vec<u8>, value: Vec<u8>) -> CdcChange {
   CdcChange {
@@ -32,8 +33,8 @@ fn put_change(key: Vec<u8>, value: Vec<u8>) -> CdcChange {
   }
 }
 
-async fn scan_db_map(shared: &SharedMockValkey) -> Vec<(Vec<u8>, Vec<u8>)> {
-  let client = shared.data_client("valkey");
+async fn scan_db_map(cluster: &MockCluster) -> Vec<(Vec<u8>, Vec<u8>)> {
+  let client = cluster::data_client(cluster, "valkey");
   let ts = client.tso().await.expect("db map tso");
   let (begin, end) = db_map_range(TenantId::new(1));
   let mut cursor = begin;
@@ -69,9 +70,9 @@ async fn scan_db_map(shared: &SharedMockValkey) -> Vec<(Vec<u8>, Vec<u8>)> {
 
 #[hio::test]
 async fn swapdb_aborts_a_peer_watch_and_flushall_rotates_every_database() {
-  let shared = SharedMockValkey::new();
-  let (addr_a, stop_a, cdc_a) = spawn_peer_node(&shared, 1);
-  let (addr_b, stop_b, _cdc_b) = spawn_peer_node(&shared, 2);
+  let cluster = cluster::new_cluster();
+  let (addr_a, stop_a, cdc_a) = spawn_peer_node(&cluster, 1);
+  let (addr_b, stop_b, _cdc_b) = spawn_peer_node(&cluster, 2);
 
   let mut a = TcpStream::connect(current_net_core(), addr_a)
     .await
@@ -119,7 +120,7 @@ async fn swapdb_aborts_a_peer_watch_and_flushall_rotates_every_database() {
       .expect("swapdb"),
     b"+OK\r\n"
   );
-  let map_row_li = scan_db_map(&shared).await;
+  let map_row_li = scan_db_map(&cluster).await;
   assert_eq!(map_row_li.len(), 2, "one row per swapped database");
   for (key, value) in map_row_li {
     assert_eq!(
@@ -163,7 +164,7 @@ async fn swapdb_aborts_a_peer_watch_and_flushall_rotates_every_database() {
       .expect("flushall"),
     b"+OK\r\n"
   );
-  for (key, value) in scan_db_map(&shared).await {
+  for (key, value) in scan_db_map(&cluster).await {
     cdc_a
       .apply_cdc_change(&put_change(key, value))
       .expect("flush map row apply");

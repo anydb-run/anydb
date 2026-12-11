@@ -14,7 +14,7 @@ use anydb_tenant::{AclDocKind, acl_doc_key};
 use anydb_valkey_proto::RespFrame;
 use hio::{net::current_net_core, tcp::TcpStream, time::sleep};
 use peer::{call_tcp, decode_one, spawn_peer_node};
-use support::shared::SharedMockValkey;
+use support::cluster;
 
 const USER_NAME: &str = "wm$user";
 const USER_PASSWORD: &str = "pw";
@@ -44,8 +44,8 @@ async fn dial(addr: SocketAddr) -> TcpStream {
 
 #[hio::test]
 async fn stale_acl_cdc_row_spares_a_newer_session() {
-  let shared = SharedMockValkey::new();
-  let (addr, stop, cdc) = spawn_peer_node(&shared, 1);
+  let cluster = cluster::new_cluster();
+  let (addr, stop, cdc) = spawn_peer_node(&cluster, 1);
   let mut admin = dial(addr).await;
   let mut admin_buf = Vec::new();
   let created = call_tcp(

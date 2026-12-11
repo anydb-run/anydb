@@ -5,13 +5,13 @@ mod support;
 use std::rc::Rc;
 
 use anydb_base::AuthCredential;
+use anydb_kv_mock::MockCluster;
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_server::{SessionControl, ValkeySession};
 use hio_buf::LocalBufMut;
 use hio_sync::AbortSource;
 use support::{
-  block_on,
-  shared::SharedMockValkey,
+  block_on, cluster,
   snapshot::{DEFAULT_USER, MockAuthPlane, MockServer, TENANT, auth_plane, snapshot},
 };
 
@@ -31,8 +31,8 @@ fn nopass_auth() -> MockAuthPlane {
 }
 
 /// Builds one peer over the shared data keyspace.
-fn shared_server(shared: &SharedMockValkey) -> MockServer {
-  shared.attach(Rc::new(nopass_auth()), "valkey")
+fn shared_server(cluster: &MockCluster) -> MockServer {
+  cluster::attach(cluster, Rc::new(nopass_auth()), "valkey")
 }
 
 /// Runs one command against one peer.
@@ -59,9 +59,9 @@ fn login(server: &MockServer, client_id: u64) -> ValkeySession {
 
 #[test]
 fn cross_instance_overwrite_aborts_exec() {
-  let shared = SharedMockValkey::new();
-  let server_a = shared_server(&shared);
-  let server_b = shared_server(&shared);
+  let cluster = cluster::new_cluster();
+  let server_a = shared_server(&cluster);
+  let server_b = shared_server(&cluster);
   let mut watcher = login(&server_a, 61);
   let mut writer = login(&server_b, 62);
   assert_eq!(
@@ -82,9 +82,9 @@ fn cross_instance_overwrite_aborts_exec() {
 
 #[test]
 fn cross_instance_creation_aborts_exec() {
-  let shared = SharedMockValkey::new();
-  let server_a = shared_server(&shared);
-  let server_b = shared_server(&shared);
+  let cluster = cluster::new_cluster();
+  let server_a = shared_server(&cluster);
+  let server_b = shared_server(&cluster);
   let mut watcher = login(&server_a, 63);
   let mut writer = login(&server_b, 64);
   assert_eq!(
@@ -103,9 +103,9 @@ fn cross_instance_creation_aborts_exec() {
 
 #[test]
 fn cross_instance_delete_aborts_exec() {
-  let shared = SharedMockValkey::new();
-  let server_a = shared_server(&shared);
-  let server_b = shared_server(&shared);
+  let cluster = cluster::new_cluster();
+  let server_a = shared_server(&cluster);
+  let server_b = shared_server(&cluster);
   let mut watcher = login(&server_a, 65);
   let mut writer = login(&server_b, 66);
   assert_eq!(
@@ -125,9 +125,9 @@ fn cross_instance_delete_aborts_exec() {
 
 #[test]
 fn unchanged_watched_key_commits() {
-  let shared = SharedMockValkey::new();
-  let server_a = shared_server(&shared);
-  let server_b = shared_server(&shared);
+  let cluster = cluster::new_cluster();
+  let server_a = shared_server(&cluster);
+  let server_b = shared_server(&cluster);
   let mut watcher = login(&server_a, 67);
   let mut other = login(&server_b, 68);
   assert_eq!(

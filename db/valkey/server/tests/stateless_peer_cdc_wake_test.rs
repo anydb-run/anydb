@@ -15,6 +15,7 @@ use std::{
 
 use anydb_base::{TenantId, Tso};
 use anydb_cdc::{WatchEvent, WatchKind, WatchPayload};
+use anydb_kv_mock::MockCluster;
 use anydb_net::{CoreServer, ListenerCfg, NetListener, Shutdown};
 use anydb_valkey_proto::{Error as RespError, RespDecoder};
 use anydb_valkey_server::{ActiveSessionTable, ValkeyCdcHandle, core_cfg};
@@ -26,7 +27,7 @@ use hio::{
   tcp::TcpStream,
   time::sleep,
 };
-use support::{join2, shared::SharedMockValkey};
+use support::{cluster, join2};
 
 fn encode_command(arg_li: &[&[u8]]) -> Vec<u8> {
   let mut out = format!("*{}\r\n", arg_li.len()).into_bytes();
@@ -74,7 +75,7 @@ async fn call_tcp(
 }
 
 fn spawn_peer(
-  shared: &SharedMockValkey,
+  cluster: &MockCluster,
   node_id: u64,
 ) -> (
   SocketAddr,
@@ -88,14 +89,13 @@ fn spawn_peer(
   let stop = Shutdown::new();
   let auth = support::snapshot::seeded_auth(
     16,
-    shared.tenant_store("valkey"),
+    cluster::tenant_store(cluster, "valkey"),
     "default",
     None,
     u32::try_from(node_id).unwrap_or(1),
     0,
   );
-  let server = shared
-    .attach(Rc::new(auth), "valkey")
+  let server = cluster::attach(cluster, Rc::new(auth), "valkey")
     .with_shared_active_table(Rc::new(ActiveSessionTable::new()))
     .with_node_id(node_id);
   let cdc = server.cdc_handle();
@@ -112,9 +112,9 @@ fn spawn_peer(
 
 #[hio::test]
 async fn cdc_event_wakes_cross_peer_blpop() {
-  let shared = SharedMockValkey::new();
-  let (addr_a, stop_a, cdc_a) = spawn_peer(&shared, 1);
-  let (addr_b, stop_b, _cdc_b) = spawn_peer(&shared, 2);
+  let cluster = cluster::new_cluster();
+  let (addr_a, stop_a, cdc_a) = spawn_peer(&cluster, 1);
+  let (addr_b, stop_b, _cdc_b) = spawn_peer(&cluster, 2);
 
   let mut blocker = TcpStream::connect(current_net_core(), addr_a)
     .await

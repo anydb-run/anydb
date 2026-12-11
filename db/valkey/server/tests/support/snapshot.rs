@@ -150,15 +150,15 @@ pub fn server() -> MockServer {
 /// Builds a server whose store commands run against a live mock data keyspace.
 #[must_use]
 pub fn server_with_store() -> MockServer {
-  let shared = super::shared::SharedMockValkey::new();
+  let cluster = super::cluster::new_cluster();
   let auth = ValkeyAuth::with_tikv_node(
     8,
-    shared.tenant_store("valkey"),
+    super::cluster::tenant_store(&cluster, "valkey"),
     FIXTURE_NODE_ID,
     FIXTURE_CORE_ID,
   )
   .expect("auth plane");
-  shared.attach(Rc::new(auth), "valkey")
+  super::cluster::attach(&cluster, Rc::new(auth), "valkey")
 }
 
 /// Routing tenant of the fixture catalog.

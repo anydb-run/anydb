@@ -12,7 +12,7 @@ use core::{
 use std::rc::Rc;
 
 use anydb_autoid::{BoundedAutoIdCache, TiKvAutoIdStore};
-use anydb_base::{BoundedLru, DatabaseId, TenantId, tso_physical_ms};
+use anydb_base::{DatabaseId, TenantId, tso_physical_ms};
 use anydb_cdc::{WatchEvent, WatchKind};
 use anydb_kv::{KvClient, MutationEntry, TiKvTxn};
 pub(crate) use anydb_valkey_store::View;
@@ -78,9 +78,6 @@ impl<B: KvClient + 'static> TxnHook<B> for NoHook {
   }
 }
 
-/// Upper bound of the distinct blocked-key hashes one queue remembers.
-const BLOCKED_HASH_CAP: usize = 4_096;
-
 /// One queue engine bound to a tenant and database of a Valkey keyspace.
 pub struct ValkeyQueue<B: KvClient + 'static, W: RemoteWake = NoopWake> {
   pub(crate) cfg: QueueCfg,
@@ -96,12 +93,6 @@ pub struct ValkeyQueue<B: KvClient + 'static, W: RemoteWake = NoopWake> {
   pub(crate) autoid: BoundedAutoIdCache<TiKvAutoIdStore<B>>,
   /// Append observations used to promote a hot queue.
   pub(crate) append_cnt: RefCell<HashMap<[u8; 8], u64>>,
-  /// Key hashes ever watched by a blocked consumer on this core.
-  ///
-  /// A metadata feed opened after a waiter parked may have missed the commit
-  /// it waited for, so one wake over these hashes makes every parked consumer
-  /// recheck. The bound keeps a long-lived queue from growing without limit.
-  blocked_hash: BoundedLru<[u8; 8], ()>,
 }
 
 impl<B: KvClient + 'static> ValkeyQueue<B, NoopWake> {
@@ -124,7 +115,6 @@ impl<B: KvClient + 'static> ValkeyQueue<B, NoopWake> {
       store,
       autoid,
       append_cnt: RefCell::new(HashMap::with_capacity(16)),
-      blocked_hash: BoundedLru::with_const_cap::<BLOCKED_HASH_CAP>(),
     })
   }
 }
@@ -439,12 +429,12 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
 
   /// Wakes every parked consumer of this queue so each rechecks its keys.
   ///
-  /// The wake covers every key hash ever registered on this queue; a stale
-  /// hash simply dispatches nobody. Spurious wakes re-park, so waking all is
-  /// safe and closes the window between waiter registration and feed open.
+  /// The wake covers the key hashes of the live registrations only, so a
+  /// long-lived queue never forgets a waiter behind a capacity bound. Spurious
+  /// wakes re-park, so waking all is safe and closes the window between waiter
+  /// registration and feed open.
   pub fn wake_all_blocked(&self) -> usize {
-    let mut hash_li = Vec::with_capacity(self.blocked_hash.len());
-    self.blocked_hash.for_each(|hash, _| hash_li.push(*hash));
+    let hash_li = self.block.borrow().key_hash_li();
     let mut state = self.block.borrow_mut();
     hash_li
       .into_iter()
@@ -454,11 +444,6 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
 
   /// Registers one waiter and returns its RAII guard.
   pub(crate) fn register_guard(&self, key_li: &[Vec<u8>]) -> BlockGuard {
-    for key in key_li {
-      self
-        .blocked_hash
-        .insert(anydb_valkey_store::key_hash8(key), ());
-    }
     BlockGuard::register(Rc::clone(&self.block), key_li)
   }
 

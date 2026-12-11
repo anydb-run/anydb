@@ -123,6 +123,14 @@ impl BlockState {
     woken
   }
 
+  /// Key hashes holding at least one live registration.
+  ///
+  /// The key queues drop an empty deque on every unlink, so every returned hash
+  /// still has a parked waiter to wake.
+  pub(crate) fn key_hash_li(&self) -> Vec<[u8; 8]> {
+    self.id_li_by_key.keys().copied().collect()
+  }
+
   /// Number of live registrations.
   pub(crate) fn len(&self) -> usize {
     self.entry_by_id.len()

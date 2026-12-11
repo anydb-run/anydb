@@ -94,10 +94,23 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       .get(&tenant_id)
       .copied()
       .unwrap_or(0);
-    // A feed reconnect may have skipped rows, so a table loaded below the
-    // current generation is stale even when no dirty flag arrived.
-    let stale = synced_gen < self.acl_resync_gen.get()
-      || self.acl_dirty.borrow().contains(&tenant_id)
+    // A feed reconnect may have skipped rows. Until this core reloads the
+    // tenant, no parked session may resume. Once another session or a fresh
+    // login performs that reload, the per-tenant baseline TSO keeps every
+    // session parked below the resync snapshot rejected, including a second
+    // session of the same tenant and a credential-only change.
+    let resync_tso = self
+      .acl_resync_tso
+      .borrow()
+      .get(&tenant_id)
+      .copied()
+      .unwrap_or(0);
+    if synced_gen < self.acl_resync_gen.get()
+      || (resync_tso != 0 && !idle.acl_watermark_covers(tenant_id, resync_tso))
+    {
+      return Err(BaseError::Auth);
+    }
+    let stale = self.acl_dirty.borrow().contains(&tenant_id)
       || self
         .acl_change_tso(tenant_id)
         .is_some_and(|tso| !idle.acl_watermark_covers(tenant_id, tso));
@@ -368,7 +381,14 @@ impl<B: KvClient + 'static, W: RemoteWake> ProtocolServerSpi for ValkeyServer<B,
       .get(&tenant_id)
       .copied()
       .unwrap_or(0);
+    let resync_tso = self
+      .acl_resync_tso
+      .borrow()
+      .get(&tenant_id)
+      .copied()
+      .unwrap_or(0);
     if synced_gen < self.acl_resync_gen.get()
+      || (resync_tso != 0 && !slot.acl_watermark_covers(tenant_id, resync_tso))
       || self.acl_dirty.borrow().contains(&tenant_id)
       || self
         .acl_change_tso(tenant_id)
