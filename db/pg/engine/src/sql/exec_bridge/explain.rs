@@ -36,6 +36,15 @@ pub(crate) async fn execute_explain<B: KvClient>(
 
     let cost_li = estimate_cost_li(&inner_ref, inner_root);
     let stat_src = if option.analyze {
+      // `ANALYZE` actually runs the statement, including any data-modifying
+      // CTE, so table privileges are enforced before the first write.
+      check_plan_table_priv_with_transition(
+        ctx.engine,
+        ctx.auth,
+        ctx.catalog.as_deref(),
+        plan,
+        ctx.transition_table_map.as_deref(),
+      )?;
       let started = Instant::now();
       let row_li = execute_query_plan(ctx, &inner_plan, param_li, None, dag_stat.clone()).await?;
       let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;

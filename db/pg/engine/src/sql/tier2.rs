@@ -1,14 +1,13 @@
 //! PL/pgSQL routines, `DO` blocks and Tier-2 statements.
 
-use anydb_base::EngineKind;
 use anydb_kv::KvClient;
-use anydb_pg_err::SQLSTATE_OBJECT_NOT_IN_PREREQUISITE_STATE;
 use anydb_plpgsql::CallCfg;
 
+pub(super) use super::tier2_lit::PlSelectDesc;
 use super::{prelude::*, tier2_lit::*, *};
 use crate::{
   pl_host::{EmbedRoutineHost, HostReq},
-  tier2::{HioSpill, SqlCallArgs, StmtTriggerReq, type_pg_oid},
+  tier2::{HioSpill, StmtTriggerReq, definer_identity},
 };
 
 /// Inputs to execute one Tier-2 PL/pgSQL, `DO` or live SQL-routine statement.
@@ -66,7 +65,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       && is_plpgsql_routine(text);
     if is_fn || is_proc {
       let search_li = util::effective_search_path(Some(&self.guc));
-      let default_schema = ddl::default_routine_schema(&self.engine, &self.auth, &search_li);
+      let default_schema = ddl::default_routine_schema(&self.engine, &self.auth, &search_li)?;
       let (sig_text, sig) = self
         .engine
         .tier2
@@ -92,7 +91,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
           .routine_sig_exists(self.auth.tenant_id, self.auth.db_id, &sig);
       // Another node may have persisted this signature in `SYS_META_EXT`
       // without this core observing the invalidation yet.
-      let live_object_id = if local_exists {
+      let live_row = if local_exists {
         None
       } else {
         live_routine_sig_li(
@@ -105,8 +104,18 @@ impl<B: KvClient> EmbedSqlSession<B> {
         .await
         .map_err(store_diag)?
         .into_iter()
-        .find(|(stored_sig, _)| stored_sig.eq_ignore_ascii_case(&sig_text))
-        .map(|(_, object_id)| object_id)
+        .find(|(stored_sig, ..)| stored_sig.eq_ignore_ascii_case(&sig_text))
+      };
+      let live_object_id = live_row.as_ref().map(|(_, object_id, _)| *object_id);
+      // The recorded creator survives an `OR REPLACE`, so a maintenance
+      // replacement can never take ownership of another role's routine.
+      let existing_owner = if local_exists {
+        self
+          .engine
+          .tier2
+          .routine_owner_of(self.auth.tenant_id, self.auth.db_id, &sig_text)
+      } else {
+        live_row.as_ref().and_then(|(_, _, owner)| *owner)
       };
       if !replace && (local_exists || live_object_id.is_some()) {
         return Err(pg_error(
@@ -115,7 +124,22 @@ impl<B: KvClient> EmbedSqlSession<B> {
         ));
       }
       if replace && (local_exists || live_object_id.is_some()) {
-        ddl::require_routine_replace_owner(&self.engine, &self.auth, &sig_text, budget).await?;
+        ddl::require_routine_replace_owner(
+          &self.engine,
+          &self.auth,
+          &sig_text,
+          existing_owner,
+          budget,
+        )
+        .await?;
+      }
+      if let Some(owner) = existing_owner {
+        self.engine.tier2.record_routine_owner(
+          self.auth.tenant_id,
+          self.auth.db_id,
+          &sig_text,
+          owner,
+        );
       }
       // Appending keeps savepoint truncation exact: rolling back to a mark
       // before an `OR REPLACE` restores the definition staged before it.
@@ -180,15 +204,63 @@ impl<B: KvClient> EmbedSqlSession<B> {
       && let Some(name) = qualified_routine_name(text)
     {
       let search_path = self.expanded_search_path();
-      if self.engine.tier2.has_function_in(
+      let arity = routine_arg_text_li(text).len();
+      // A name shared by PL/pgSQL and `LANGUAGE sql` overloads must resolve by
+      // argument types, not by name, so one language can never shadow the
+      // other. Different arities already disambiguate; equal arities are
+      // resolved against the evaluated argument values below.
+      let pl_cand_li = self.engine.tier2.pl_call_candidate_li(
         self.auth.tenant_id,
         self.auth.db_id,
         &name,
         &search_path,
-      ) {
-        let scalar = self
-          .run_pl_routine(text, Some(&name), param_li, budget, abort)
+        arity,
+      );
+      let sql_cand_li = self.engine.tier2.sql_call_candidate_li(
+        self.auth.tenant_id,
+        self.auth.db_id,
+        &name,
+        &search_path,
+        arity,
+      );
+      let mut pl_arg_li = None;
+      let use_pl = if pl_cand_li.is_empty() {
+        false
+      } else if sql_cand_li.is_empty() {
+        true
+      } else {
+        let arg_li = self
+          .eval_routine_arg_li(text, param_li, budget, abort)
           .await?;
+        let matched = self
+          .engine
+          .tier2
+          .resolve_pl_call(
+            self.auth.tenant_id,
+            self.auth.db_id,
+            &name,
+            &search_path,
+            &arg_li,
+          )
+          .is_some();
+        if matched {
+          pl_arg_li = Some(arg_li);
+        }
+        matched
+      };
+      if use_pl {
+        let scalar = match pl_arg_li {
+          Some(arg_li) => {
+            self
+              .run_pl_with_args(text, Some(&name), arg_li, budget, abort)
+              .await?
+          }
+          None => {
+            self
+              .run_pl_routine(text, Some(&name), param_li, budget, abort)
+              .await?
+          }
+        };
         let value = scalar.unwrap_or(OwnedDatum::Null);
         let ty = value_type(&value);
         let col_label = name.rsplit('.').next().unwrap_or(&name).to_owned();
@@ -203,17 +275,17 @@ impl<B: KvClient> EmbedSqlSession<B> {
         self.out_tag = String::from("SELECT 1");
         return Ok(true);
       }
-      let arity = routine_arg_text_li(text).len();
-      if let Some(sql_routine) = self.engine.tier2.resolve_sql_call(
-        self.auth.tenant_id,
-        self.auth.db_id,
-        &name,
-        &search_path,
-        SqlCallArgs::Arity(arity),
-      ) && self
-        .sql_routine_needs_live_host(&sql_routine, budget)
-        .await?
-      {
+      let mut needs_live = false;
+      for sql_routine in &sql_cand_li {
+        if self
+          .sql_routine_needs_live_host(sql_routine, budget)
+          .await?
+        {
+          needs_live = true;
+          break;
+        }
+      }
+      if needs_live {
         self
           .run_sql_routine(SqlRoutineCallReq {
             text,
@@ -299,7 +371,6 @@ impl<B: KvClient> EmbedSqlSession<B> {
     budget: TimeoutBudget,
     abort: &AbortToken,
   ) -> PgResult<Option<OwnedDatum>> {
-    let explicit = self.txn_state == TransactionStatus::InTransaction;
     // `CALL proc(args)` must forward its actual argument expressions instead
     // of invoking the routine with an empty argument list. Non-literal
     // expressions are evaluated by the session so `CALL p(1 + 2)` forwards 3.
@@ -313,6 +384,21 @@ impl<B: KvClient> EmbedSqlSession<B> {
       }
       None => Vec::new(),
     };
+    self
+      .run_pl_with_args(text, routine, arg_li, budget, abort)
+      .await
+  }
+
+  /// Runs one PL/pgSQL routine with already evaluated arguments.
+  pub(super) async fn run_pl_with_args(
+    &mut self,
+    text: &str,
+    routine: Option<&str>,
+    arg_li: Vec<OwnedDatum>,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<Option<OwnedDatum>> {
+    let explicit = self.txn_state == TransactionStatus::InTransaction;
     if self.txn.is_none() {
       self.txn = Some(Rc::new(Mutex::new(
         self
@@ -347,7 +433,14 @@ impl<B: KvClient> EmbedSqlSession<B> {
     };
     let (routine_auth, routine_bypass) = match &resolved_routine {
       Some((sig_key, compiled)) if compiled.security_definer => {
-        self.definer_identity(&sig_key.sig_text(), budget).await?
+        definer_identity(
+          &self.engine,
+          &self.auth,
+          &sig_key.sig_text(),
+          self.stmt_now_micro,
+          budget,
+        )
+        .await?
       }
       _ => (self.auth.clone(), self.bypass_rls),
     };
@@ -655,98 +748,5 @@ impl<B: KvClient> EmbedSqlSession<B> {
       self.txn_state = TransactionStatus::Idle;
     }
     Ok(cnt)
-  }
-
-  /// Resolves the effective identity and bypass flag of a `SECURITY DEFINER`
-  /// routine strictly from its persisted creator `owner_role_id`.
-  ///
-  /// A routine whose recorded owner is absent, or whose owner role no longer
-  /// exists, is rejected instead of silently running as the invoker: falling
-  /// back to the caller would downgrade a definer routine into an invoker one
-  /// and let the caller keep its own privileges under a definer guarantee.
-  async fn definer_identity(
-    &self,
-    sig_text: &str,
-    budget: TimeoutBudget,
-  ) -> PgResult<(SessionIdentity, bool)> {
-    let Some(owner) =
-      self
-        .engine
-        .tier2
-        .routine_owner_of(self.auth.tenant_id, self.auth.db_id, sig_text)
-    else {
-      return Err(pg_error(
-        SQLSTATE_OBJECT_NOT_IN_PREREQUISITE_STATE,
-        format!("SECURITY DEFINER function \"{sig_text}\" has no recorded owner role"),
-      ));
-    };
-    let Some(role) = self
-      .engine
-      .tenant_store()
-      .map_err(store_diag)?
-      .get_role(self.auth.tenant_id, EngineKind::Pg, owner, budget)
-      .await
-      .map_err(store_diag)?
-    else {
-      return Err(pg_error(
-        SQLSTATE_UNDEFINED_OBJECT,
-        format!(
-          "owner role {} of SECURITY DEFINER function \"{sig_text}\" does not exist",
-          owner.get()
-        ),
-      ));
-    };
-    let mut auth = self.auth.clone();
-    auth.role_id = role.role_id;
-    auth.role_name = role.name.clone();
-    auth.scope = role.scope;
-    auth.is_superuser = role.scope == RoleScope::ClusterSuperuser;
-    auth.can_replicate = role.can_replicate;
-    auth.role_ceiling = role.timeout_ceiling;
-    let bypass = role.bypass_rls || auth.is_superuser;
-    Ok((auth, bypass))
-  }
-}
-
-/// Parameter OIDs and output metadata inferred for one `SELECT pl_fn(...)` call.
-pub(super) type PlSelectDesc = (Rc<Vec<u32>>, Rc<Vec<String>>, Rc<Vec<SqlType>>);
-
-impl<B: KvClient> EmbedSqlSession<B> {
-  /// Describes a top-level `SELECT pl_fn(...)` call for Extended Query `Parse`.
-  pub(super) fn pl_select_describe(&self, text: &str) -> Option<PlSelectDesc> {
-    if !is_simple_select_call(text) {
-      return None;
-    }
-    let name = qualified_routine_name(text)?;
-    let search_path = self.expanded_search_path();
-    let arg_text_li = routine_arg_text_li(text);
-    let probe_li = vec![OwnedDatum::Null; arg_text_li.len()];
-    let (sig_key, _) = self.engine.tier2.resolve_pl_call(
-      self.auth.tenant_id,
-      self.auth.db_id,
-      &name,
-      &search_path,
-      &probe_li,
-    )?;
-    let max_slot = arg_text_li
-      .iter()
-      .filter_map(|arg| param_slot_index(arg))
-      .map(|idx| idx + 1)
-      .max()
-      .unwrap_or(0);
-    let mut inferred_param_li = vec![0_u32; max_slot];
-    for (arg_idx, arg) in arg_text_li.iter().enumerate() {
-      if let Some(slot) = param_slot_index(arg)
-        && let Some((ty, elem)) = sig_key.arg_ty_li.get(arg_idx)
-      {
-        inferred_param_li[slot] = type_pg_oid(*ty, *elem);
-      }
-    }
-    let col_label = name.rsplit('.').next().unwrap_or(&name).to_owned();
-    Some((
-      Rc::new(inferred_param_li),
-      Rc::new(vec![col_label]),
-      Rc::new(vec![SqlType::Unknown]),
-    ))
   }
 }

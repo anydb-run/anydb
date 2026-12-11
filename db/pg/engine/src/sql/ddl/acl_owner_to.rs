@@ -10,7 +10,9 @@ use super::{
   acl_owner::{find_kw_pos, parse_owner_to_role, resolve_owner_target},
   context::resolve_object_schema,
   prelude::*,
+  routine::persist_routine_obj,
 };
+use crate::tier2::require_routine_owner;
 
 /// Transfers schema ownership on `ALTER SCHEMA <name> OWNER TO <role>`.
 pub(super) async fn exec_alter_schema_owner<B: KvClient>(
@@ -164,12 +166,22 @@ pub(super) async fn exec_owner_to_validated<B: KvClient>(
     }
     return Ok(());
   }
-  // Views, sequences and routines carry no owner column in this catalog; their
-  // schema owner is the closest durable ownership boundary. Verify the object
-  // exists first so a missing target is never silently accepted.
+  // Routines carry their own persisted creator, so their transfer checks that
+  // owner directly. Views and sequences have no owner column in this catalog;
+  // their schema owner is the durable privilege boundary.
   let (kind, qualifier, object_name) = parse_owner_object(sql)
     .ok_or_else(|| PgDiag::new(SQLSTATE_SYNTAX_ERROR, "OWNER TO target is malformed"))?;
-  let is_routine = matches!(kind, OwnerObject::Routine);
+  if matches!(kind, OwnerObject::Routine) {
+    return exec_routine_owner(
+      engine,
+      auth,
+      new_owner,
+      &object_name,
+      qualifier.as_deref(),
+      budget,
+    )
+    .await;
+  }
   let object_parts = {
     let mut parts = Vec::with_capacity(2);
     if let Some(schema) = &qualifier {
@@ -178,37 +190,28 @@ pub(super) async fn exec_owner_to_validated<B: KvClient>(
     parts.push(object_name.clone());
     parts
   };
-  let schema_id = match kind {
-    OwnerObject::View => {
-      resolve_object_schema(engine, auth, &object_parts, search_li, |sid, name| {
-        engine
-          .dir
-          .borrow()
-          .view_in(auth.tenant_id, auth.db_id, sid, name)
-          .is_some()
-      })
-      .map(|(schema_id, _)| schema_id)
-    }
-    OwnerObject::Sequence => {
-      resolve_object_schema(engine, auth, &object_parts, search_li, |sid, name| {
-        engine
-          .dir
-          .borrow()
-          .sequence_in(auth.tenant_id, auth.db_id, sid, name)
-          .is_some()
-      })
-      .map(|(schema_id, _)| schema_id)
-    }
-    OwnerObject::Routine => routine_schema_id(engine, auth, &object_name, qualifier.as_deref())?,
+  let schema_id = if matches!(kind, OwnerObject::View) {
+    resolve_object_schema(engine, auth, &object_parts, search_li, |sid, name| {
+      engine
+        .dir
+        .borrow()
+        .view_in(auth.tenant_id, auth.db_id, sid, name)
+        .is_some()
+    })
+    .map(|(schema_id, _)| schema_id)
+  } else {
+    resolve_object_schema(engine, auth, &object_parts, search_li, |sid, name| {
+      engine
+        .dir
+        .borrow()
+        .sequence_in(auth.tenant_id, auth.db_id, sid, name)
+        .is_some()
+    })
+    .map(|(schema_id, _)| schema_id)
   };
   let Some(schema_id) = schema_id else {
-    let sqlstate = if is_routine {
-      SQLSTATE_UNDEFINED_FUNCTION
-    } else {
-      SQLSTATE_UNDEFINED_OBJECT
-    };
     return Err(pg_error(
-      sqlstate,
+      SQLSTATE_UNDEFINED_OBJECT,
       format!("object \"{object_name}\" does not exist"),
     ));
   };
@@ -220,13 +223,8 @@ pub(super) async fn exec_owner_to_validated<B: KvClient>(
         .is_some_and(|schema| schema.name.as_str().eq_ignore_ascii_case(qualifier))
     };
     if !matches {
-      let sqlstate = if is_routine {
-        SQLSTATE_UNDEFINED_FUNCTION
-      } else {
-        SQLSTATE_UNDEFINED_OBJECT
-      };
       return Err(pg_error(
-        sqlstate,
+        SQLSTATE_UNDEFINED_OBJECT,
         format!("object \"{qualifier}.{object_name}\" does not exist"),
       ));
     }
@@ -245,47 +243,83 @@ pub(super) async fn exec_owner_to_validated<B: KvClient>(
   require_object_owner(auth, owner, &object_name)
 }
 
+/// Transfers ownership of every registered overload of one routine.
+///
+/// The permission check reads the persisted creator rather than the schema
+/// owner, and the new owner is written back to both `SYS_META_EXT` and the
+/// in-memory owner registry.
+async fn exec_routine_owner<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  new_owner: RoleId,
+  name: &str,
+  qualifier: Option<&str>,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  let sig_li = routine_sig_li(engine, auth, name, qualifier);
+  if sig_li.is_empty() {
+    return Err(pg_error(
+      SQLSTATE_UNDEFINED_FUNCTION,
+      format!("function \"{name}\" does not exist"),
+    ));
+  }
+  for sig_text in &sig_li {
+    let owner = engine
+      .tier2
+      .routine_owner_of(auth.tenant_id, auth.db_id, sig_text);
+    require_routine_owner(engine, auth, sig_text, owner, budget).await?;
+  }
+  for sig_text in &sig_li {
+    let src = engine
+      .tier2
+      .routine_src_of(auth.tenant_id, auth.db_id, sig_text)
+      .ok_or_else(|| {
+        PgDiag::new(
+          SQLSTATE_INTERNAL_ERROR,
+          format!("source of function \"{sig_text}\" is not loaded"),
+        )
+      })?;
+    engine
+      .tier2
+      .record_routine_owner(auth.tenant_id, auth.db_id, sig_text, new_owner);
+    persist_routine_obj(engine, auth, sig_text, &src, budget).await?;
+  }
+  Ok(())
+}
+
+/// Every registered `sig_text` of one routine name, optionally schema-qualified.
+fn routine_sig_li<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  name: &str,
+  qualifier: Option<&str>,
+) -> Vec<String> {
+  let mut out_li = Vec::new();
+  for (key, _) in engine
+    .tier2
+    .pl_function_entry_li(auth.tenant_id, auth.db_id)
+  {
+    if key.name.eq_ignore_ascii_case(name)
+      && qualifier.is_none_or(|q| key.schema.eq_ignore_ascii_case(q))
+    {
+      out_li.push(key.sig_text());
+    }
+  }
+  for routine in engine.tier2.sql_function_li(auth.tenant_id, auth.db_id) {
+    if routine.name.eq_ignore_ascii_case(name)
+      && qualifier.is_none_or(|q| routine.schema.eq_ignore_ascii_case(q))
+    {
+      out_li.push(routine.sig_key().sig_text());
+    }
+  }
+  out_li
+}
+
 /// Object kinds whose ownership is represented by their schema.
 enum OwnerObject {
   View,
   Sequence,
   Routine,
-}
-
-/// Resolves the schema of one registered PL/pgSQL or `LANGUAGE sql` routine.
-///
-/// Returns `None` when no routine matches the optional schema qualifier, so
-/// the caller can report `42883` instead of silently accepting the statement.
-fn routine_schema_id<B: KvClient>(
-  engine: &EngineCtx<B>,
-  auth: &SessionIdentity,
-  name: &str,
-  qualifier: Option<&str>,
-) -> PgResult<Option<SchemaId>> {
-  let schema_name = engine
-    .tier2
-    .function_schema_name_in(auth.tenant_id, auth.db_id, name, qualifier)
-    .or_else(|| {
-      engine
-        .tier2
-        .sql_function_li(auth.tenant_id, auth.db_id)
-        .into_iter()
-        .find(|routine| {
-          routine.name.eq_ignore_ascii_case(name)
-            && qualifier.is_none_or(|q| routine.schema.eq_ignore_ascii_case(q))
-        })
-        .map(|routine| routine.schema)
-    });
-  let Some(schema_name) = schema_name else {
-    return Ok(None);
-  };
-  Ok(
-    engine
-      .dir
-      .borrow()
-      .schema(auth.tenant_id, auth.db_id, &schema_name)
-      .map(|schema| schema.schema_id),
-  )
 }
 
 /// Rejects an ownership transfer by a caller that is neither superuser nor the

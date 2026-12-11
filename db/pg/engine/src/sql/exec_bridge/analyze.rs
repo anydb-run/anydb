@@ -95,6 +95,18 @@ pub(crate) fn check_plan_table_priv<B: KvClient>(
   catalog: Option<&EmbedCatalog>,
   plan: &PlanIr,
 ) -> PgResult<()> {
+  check_plan_table_priv_with_transition(engine, auth, catalog, plan, None)
+}
+
+/// Checks table privileges, exempting only the explicitly mounted transition
+/// tables named by `transition`.
+pub(crate) fn check_plan_table_priv_with_transition<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  catalog: Option<&EmbedCatalog>,
+  plan: &PlanIr,
+  transition: Option<&TransitionTableMap>,
+) -> PgResult<()> {
   if auth.is_superuser
     || !engine
       .acl
@@ -106,7 +118,38 @@ pub(crate) fn check_plan_table_priv<B: KvClient>(
   for node in PlanIr::as_ref(plan).node_li {
     match node {
       PlanNode::Scan(scan) => {
-        check_table_id_priv(engine, auth, catalog, scan.table_id, PRIV_SELECT)?;
+        check_table_id_priv(
+          engine,
+          auth,
+          catalog,
+          scan.table_id,
+          PRIV_SELECT,
+          transition,
+        )?;
+      }
+      PlanNode::IndexScan(scan) => {
+        check_table_id_priv(
+          engine,
+          auth,
+          catalog,
+          scan.table_id,
+          PRIV_SELECT,
+          transition,
+        )?;
+      }
+      PlanNode::ViewScan(view) => {
+        // A materialized view reads its backing relation directly; a regular
+        // view is checked again once its definition is bound into a subplan.
+        let backing = {
+          let dir = engine.dir.borrow();
+          dir
+            .view_li(auth.tenant_id, auth.db_id)
+            .find(|entry| entry.meta.view_id == view.view_id)
+            .and_then(|entry| entry.backing_table)
+        };
+        if let Some(backing) = backing {
+          check_table_id_priv(engine, auth, catalog, backing, PRIV_SELECT, transition)?;
+        }
       }
       PlanNode::Insert(insert) => {
         let mut req = PRIV_INSERT;
@@ -125,21 +168,21 @@ pub(crate) fn check_plan_table_priv<B: KvClient>(
         if !insert.returning_li.is_empty() {
           req |= PRIV_SELECT;
         }
-        check_table_id_priv(engine, auth, catalog, insert.table_id, req)?;
+        check_table_id_priv(engine, auth, catalog, insert.table_id, req, transition)?;
       }
       PlanNode::Update(update) => {
         let mut req = PRIV_UPDATE;
         if update.filter.is_some() || !update.returning_li.is_empty() {
           req |= PRIV_SELECT;
         }
-        check_table_id_priv(engine, auth, catalog, update.table_id, req)?;
+        check_table_id_priv(engine, auth, catalog, update.table_id, req, transition)?;
       }
       PlanNode::Delete(delete) => {
         let mut req = PRIV_DELETE;
         if delete.filter.is_some() || !delete.returning_li.is_empty() {
           req |= PRIV_SELECT;
         }
-        check_table_id_priv(engine, auth, catalog, delete.table_id, req)?;
+        check_table_id_priv(engine, auth, catalog, delete.table_id, req, transition)?;
       }
       PlanNode::Copy(copy) => {
         if let Some(table_id) = copy.table_id {
@@ -148,7 +191,7 @@ pub(crate) fn check_plan_table_priv<B: KvClient>(
           } else {
             PRIV_SELECT
           };
-          check_table_id_priv(engine, auth, catalog, table_id, req)?;
+          check_table_id_priv(engine, auth, catalog, table_id, req, transition)?;
         }
       }
       PlanNode::Merge(merge) => {
@@ -158,6 +201,7 @@ pub(crate) fn check_plan_table_priv<B: KvClient>(
           catalog,
           merge.table_id,
           PRIV_SELECT | PRIV_INSERT | PRIV_UPDATE | PRIV_DELETE,
+          transition,
         )?;
       }
       _ => {}
@@ -172,6 +216,7 @@ fn check_table_id_priv<B: KvClient>(
   catalog: Option<&EmbedCatalog>,
   table_id: TableId,
   required: u16,
+  transition: Option<&TransitionTableMap>,
 ) -> PgResult<()> {
   let meta = {
     let dir = engine.dir.borrow();
@@ -180,7 +225,15 @@ fn check_table_id_priv<B: KvClient>(
       .map(|entry| entry.meta.clone())
   };
   let Some(meta) = meta else {
-    return Ok(());
+    // Only a mounted trigger transition table is a legitimate scan target
+    // without a catalog row; every other missing relation is a real error.
+    if transition.is_some_and(|map| map.contains_key(&table_id)) {
+      return Ok(());
+    }
+    return Err(pg_error(
+      "42P01",
+      format!("relation with id {} does not exist", table_id.get()),
+    ));
   };
   check_one_table_priv(engine, auth, catalog, &meta, required)
 }

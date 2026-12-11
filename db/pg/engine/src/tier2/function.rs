@@ -263,7 +263,7 @@ impl<B: KvClient> Tier2State<B> {
           && *db == db_id
           && key.name == lower_name
           && lower_schema.as_deref().is_none_or(|s| key.schema == s)
-          && arg_ty_li.is_none_or(|args| sig_args_match(&key.arg_ty_li, args))
+          && arg_ty_li.is_none_or(|arg_li| sig_args_match(&key.arg_ty_li, arg_li))
       })
       .map(|((_, _, key), _)| key.sig_text())
       .collect();
@@ -273,7 +273,7 @@ impl<B: KvClient> Tier2State<B> {
       }
       if sig.name == lower_name
         && lower_schema.as_deref().is_none_or(|s| sig.schema == s)
-        && arg_ty_li.is_none_or(|args| sig_args_match(&sig.arg_ty_li, args))
+        && arg_ty_li.is_none_or(|arg_li| sig_args_match(&sig.arg_ty_li, arg_li))
       {
         out_li.push(sig.sig_text());
       }
@@ -306,7 +306,7 @@ impl<B: KvClient> Tier2State<B> {
           && *db == db_id
           && key.name == lower_name
           && lower_schema.as_deref().is_none_or(|s| key.schema == s)
-          && arg_ty_li.is_none_or(|args| sig_args_match(&key.arg_ty_li, args))
+          && arg_ty_li.is_none_or(|arg_li| sig_args_match(&key.arg_ty_li, arg_li))
       })
       .cloned()
       .collect();
@@ -317,7 +317,7 @@ impl<B: KvClient> Tier2State<B> {
           && *db == db_id
           && sig.name == lower_name
           && lower_schema.as_deref().is_none_or(|s| sig.schema == s)
-          && arg_ty_li.is_none_or(|args| sig_args_match(&sig.arg_ty_li, args))
+          && arg_ty_li.is_none_or(|arg_li| sig_args_match(&sig.arg_ty_li, arg_li))
       })
       .cloned()
       .collect();
@@ -450,6 +450,33 @@ impl<B: KvClient> Tier2State<B> {
       .insert((tenant_id, db_id, sig_text.to_owned()), owner_role_id);
   }
 
+  /// Returns the registered source text of one routine signature.
+  pub(crate) fn routine_src_of(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    sig_text: &str,
+  ) -> Option<String> {
+    self
+      .func_src_map
+      .borrow()
+      .get(&(tenant_id, db_id, sig_text.to_owned()))
+      .cloned()
+  }
+
+  /// Removes the recorded creator `owner_role_id` of one routine signature.
+  pub(crate) fn remove_routine_owner(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    sig_text: &str,
+  ) {
+    self
+      .routine_owner_map
+      .borrow_mut()
+      .remove(&(tenant_id, db_id, sig_text.to_owned()));
+  }
+
   /// Returns creator `owner_role_id` of one persisted routine signature.
   pub(crate) fn routine_owner_of(
     &self,
@@ -566,12 +593,10 @@ impl<B: KvClient> Tier2State<B> {
     db_id: DatabaseId,
     name: &str,
     search_path: &[String],
-    args: SqlCallArgs<'_>,
+    arg_li: &[OwnedDatum],
   ) -> Option<SqlRoutine> {
-    let (arity, arg_li) = match args {
-      SqlCallArgs::Arity(n) => (n, None),
-      SqlCallArgs::ValueLi(li) => (li.len(), Some(li)),
-    };
+    let arity = arg_li.len();
+    let arg_li = Some(arg_li);
     let lower = name.to_ascii_lowercase();
     let (qual, routine) = match lower.rsplit_once('.') {
       Some((s, r)) => (Some(s), r),
@@ -606,37 +631,6 @@ impl<B: KvClient> Tier2State<B> {
       }
     }
     None
-  }
-
-  /// Schema recorded for one registered routine matching the optional
-  /// `qualifier`, resolved from its signature.
-  ///
-  /// Scans every registered signature instead of stopping at the first name
-  /// match, so `s1.fn` and `s2.fn` stay distinguishable.
-  pub(crate) fn function_schema_name_in(
-    &self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    name: &str,
-    qualifier: Option<&str>,
-  ) -> Option<String> {
-    self
-      .func_src_map
-      .borrow()
-      .keys()
-      .find_map(|(tid, db, sig)| {
-        if *tid != tenant_id || *db != db_id {
-          return None;
-        }
-        let (path, _) = sig.split_once('(')?;
-        let (schema, routine) = path.rsplit_once('.')?;
-        if !routine.eq_ignore_ascii_case(name)
-          || qualifier.is_some_and(|q| !schema.eq_ignore_ascii_case(q))
-        {
-          return None;
-        }
-        Some(schema.to_owned())
-      })
   }
 
   /// Compiles one PL/pgSQL routine and returns its canonical signature, defaulting
@@ -730,13 +724,4 @@ impl<B: KvClient> Tier2State<B> {
         && ident_matches(&key.name)
     })
   }
-}
-
-/// Overload selection input for [`Tier2State::resolve_sql_call`].
-#[derive(Clone, Copy)]
-pub(crate) enum SqlCallArgs<'a> {
-  /// Argument count known before expression evaluation.
-  Arity(usize),
-  /// Evaluated argument values used for type-ranked overload resolution.
-  ValueLi(&'a [OwnedDatum]),
 }

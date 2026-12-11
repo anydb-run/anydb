@@ -227,6 +227,16 @@ async fn execute_query_plan_rc_outer<B: KvClient>(
   cte_state: Option<CteStateMap>,
 ) -> PgResult<Vec<DataRow>> {
   Box::pin(async move {
+    // Privileges are enforced before any data-modifying CTE can touch storage,
+    // so no execution path can write a row and only then report a denial.
+    check_billing_privilege(&plan_rc, ctx.auth)?;
+    check_plan_table_priv_with_transition(
+      ctx.engine,
+      ctx.auth,
+      ctx.catalog.as_deref(),
+      &plan_rc,
+      ctx.transition_table_map.as_deref(),
+    )?;
     // Data-modifying CTEs must run once in order, seeding each step into
     // `cte_state` so later CTEs and subqueries can read earlier `RETURNING` rows.
     let mut cte_state = cte_state.unwrap_or_default();
@@ -411,8 +421,6 @@ pub(super) fn compile_plan_rc_with_spi<B: KvClient>(
     outer,
     sql_srf,
   } = cfg;
-  check_billing_privilege(&plan_rc, ctx.auth)?;
-  check_plan_table_priv(ctx.engine, ctx.auth, ctx.catalog.as_deref(), &plan_rc)?;
   // A covering GIN index answers its expression predicate exactly, so drop
   // that conjunct from the residual filter before compilation.
   let plan_rc = if gin.cover_li.is_empty() {

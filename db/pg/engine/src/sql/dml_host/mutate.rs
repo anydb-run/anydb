@@ -296,6 +296,7 @@ fn merge_when_li<B: KvClient>(
   range: Range<u32>,
   full: &[ColId],
   slot: &SlotValue,
+  table: &TableMeta,
 ) -> PgResult<Vec<MergeWhen>> {
   let when_li = ctx
     .plan_ref
@@ -311,6 +312,9 @@ fn merge_when_li<B: KvClient>(
         assignment_li: range,
       } => {
         let assign_li = assignment_li(ctx.plan_ref, range.clone())?;
+        for assignment in &assign_li {
+          super::default::reject_generated_update_col(table, assignment.col_id)?;
+        }
         let set_li = assign_li
           .into_iter()
           .filter_map(|assignment| {
@@ -321,10 +325,11 @@ fn merge_when_li<B: KvClient>(
         MergeActionSpec::Update { set_li }
       }
       MergeActionPlan::Insert { col_li, value_li } => {
-        let col_li = col_ref_li(ctx.plan_ref, col_li.clone())?;
+        let target_col_li = col_ref_li(ctx.plan_ref, col_li.clone())?;
+        super::default::reject_generated_insert(table, &target_col_li)?;
         let value_li = expr_ref_li(ctx.plan_ref, value_li.clone())?;
         MergeActionSpec::Insert {
-          col_li: col_li
+          col_li: target_col_li
             .iter()
             .filter_map(|col| full.iter().position(|item| item == col))
             .collect(),
@@ -478,6 +483,7 @@ pub(super) async fn run_merge<B: KvClient>(
     merge.when_li.clone(),
     &full,
     ctx.slot,
+    &table,
   )?);
   if let Some(corr) = corr {
     exec = exec.with_correlated(corr);

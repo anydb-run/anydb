@@ -172,11 +172,12 @@ async fn run_dml_inner<B: KvClient>(
     raw_sql,
   } = req;
   if root == plan.root() {
-    super::super::exec_bridge::check_plan_table_priv(
+    super::super::exec_bridge::check_plan_table_priv_with_transition(
       bridge.engine,
       bridge.auth,
       bridge.catalog.as_deref(),
       plan,
+      bridge.transition_table_map.as_deref(),
     )?;
   }
   let Some(node) = plan.node(root).cloned() else {

@@ -527,21 +527,21 @@ pub(crate) async fn live_c_func_name_li<B: KvClient>(
   Ok(out)
 }
 
-/// Lists `(signature, object_id)` of routines stored in one schema.
+/// Lists `(signature, object_id, owner_role_id)` of routines stored in one schema.
 pub(crate) async fn live_routine_sig_li<B: KvClient>(
   catalog: &Catalog<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   schema_id: SchemaId,
   budget: TimeoutBudget,
-) -> Result<Vec<(String, u64)>> {
+) -> Result<Vec<(String, u64, Option<RoleId>)>> {
   let mut out = Vec::new();
   for obj in catalog
     .list_extension_li(tenant_id, db_id, schema_id, budget)
     .await?
   {
-    if let DecodedExtPayload::Routine { .. } = decode_ext_payload(&obj)? {
-      out.push((obj.name.to_string(), obj.object_id));
+    if let DecodedExtPayload::Routine { owner_role_id, .. } = decode_ext_payload(&obj)? {
+      out.push((obj.name.to_string(), obj.object_id, owner_role_id));
     }
   }
   Ok(out)

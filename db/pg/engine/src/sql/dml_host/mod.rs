@@ -167,6 +167,27 @@ async fn subquery_slot<B: KvClient>(
               .map_err(|_| pg_error(SQLSTATE_INTERNAL_ERROR, "cannot build subquery array"))?,
           )
         }
+        SubqueryKind::In => {
+          // An uncorrelated `IN` left operand is evaluated once against the
+          // statement slot, then matched against the materialized rows.
+          let left_expr_li = expr_ref_li(ctx.plan_ref, reference.left_li.clone())?;
+          match left_expr_li.first() {
+            Some(left_expr) => {
+              let mut scratch = EvalScratch::new(ctx.plan_ref);
+              let env = EvalEnv {
+                host: ctx.sys_host.as_deref(),
+                policy: dialect_policy::<PgDialect>(),
+                now_micro: Some(ctx.bridge.stmt_now_micro),
+                effect: Some(ctx.bridge.effect.as_ref()),
+              };
+              let left =
+                eval_expr_with_env(ctx.plan_ref, *left_expr, &[], ctx.slot, &mut scratch, env)
+                  .map_err(exec_diag)?;
+              in_datum(&left, &row_li)
+            }
+            None => OwnedDatum::Null,
+          }
+        }
         _ => {
           return Err(pg_error(
             SQLSTATE_FEATURE_NOT_SUPPORTED,
@@ -182,6 +203,34 @@ async fn subquery_slot<B: KvClient>(
     }
   }
   Ok(out)
+}
+
+/// Evaluates `left IN (row_li)` with SQL three-valued logic.
+fn in_datum(left: &OwnedDatum, row_li: &[DataRow]) -> OwnedDatum {
+  if row_li.is_empty() {
+    return OwnedDatum::Bool(false);
+  }
+  if left.is_null() {
+    return OwnedDatum::Null;
+  }
+  let mut saw_null = false;
+  for row in row_li {
+    let Some(candidate) = row.first() else {
+      continue;
+    };
+    if candidate.is_null() {
+      saw_null = true;
+      continue;
+    }
+    if cmp_datum(left, candidate) == Ordering::Equal {
+      return OwnedDatum::Bool(true);
+    }
+  }
+  if saw_null {
+    OwnedDatum::Null
+  } else {
+    OwnedDatum::Bool(false)
+  }
 }
 
 /// Builds the evaluation slot shared by every expression of one DML statement.

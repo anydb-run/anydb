@@ -308,7 +308,7 @@ pub(super) fn build_snapshot_source<B: KvClient>(
       retset: routine.returns_set,
       volatile: routine.volatile,
       strict: routine.strict,
-      secdef: false,
+      secdef: routine.security_definer,
       lang: 14,
       src: routine.body,
     });

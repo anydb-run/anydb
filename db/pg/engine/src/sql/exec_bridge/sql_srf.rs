@@ -7,7 +7,12 @@ use anydb_plpgsql::Error as PlError;
 use anydb_sysview::SequenceState;
 
 use super::{prelude::*, *};
-use crate::{engine::SequenceEvalGuard, pl_host::EmbedRoutineHost, sql::util, tier2::Tier2Error};
+use crate::{
+  engine::SequenceEvalGuard,
+  pl_host::{EmbedRoutineHost, HostReq},
+  sql::util,
+  tier2::{Tier2Error, definer_identity},
+};
 
 /// Registry prefix tagging `LANGUAGE sql` routines in `TableFunc::ExtSrf`.
 const SQL_UDF_PREFIX: &str = "__sql_udf:";
@@ -56,9 +61,6 @@ pub(super) struct SqlSrfOutcome {
 /// Pre-evaluated async `LANGUAGE sql` SRF outputs keyed by `TableFunc` node ID.
 pub(super) type SqlSrfMap = HashMap<PlanId, SqlSrfOutcome>;
 
-/// Boxed future returned by [`eval_sql_srf_map`] to break async recursion cycles.
-type SqlSrfMapFut<'a> = Pin<Box<dyn Future<Output = PgResult<SqlSrfMap>> + 'a>>;
-
 /// One standalone `TableFunc::ExtSrf` SQL call awaiting async evaluation.
 struct PendingSqlSrf {
   plan_id: PlanId,
@@ -75,7 +77,7 @@ pub(super) fn eval_sql_srf_map<'a, B: KvClient>(
   plan_rc: &'a Rc<PlanIr>,
   param_li: &'a [OwnedDatum],
   sys_host: Option<&'a Rc<PgQueryHost<B>>>,
-) -> SqlSrfMapFut<'a> {
+) -> Pin<Box<impl Future<Output = PgResult<SqlSrfMap>> + 'a>> {
   Box::pin(async move {
     let has_sql_srf = plan_rc.node_li.iter().any(|node| {
       matches!(
@@ -163,9 +165,9 @@ pub(super) fn eval_sql_srf_map<'a, B: KvClient>(
       return Ok(HashMap::default());
     }
     let _depth_guard = SqlSrfDepthGuard::enter()?;
-    let Some(mut host) = ctx.routine_host() else {
+    if ctx.catalog.is_none() {
       return Ok(HashMap::default());
-    };
+    }
     let mut out_map = SqlSrfMap::with_capacity(pending_li.len());
     for PendingSqlSrf {
       plan_id,
@@ -176,6 +178,23 @@ pub(super) fn eval_sql_srf_map<'a, B: KvClient>(
       let row_li = if routine.strict && eval_arg_li.iter().any(OwnedDatum::is_null) {
         Vec::new()
       } else {
+        // A definer body must execute under its recorded owner, so each such
+        // routine gets its own host instead of reusing the caller identity.
+        let mut req = HostReq::<B>::from_bridge(ctx)
+          .ok_or_else(|| internal("SQL routine execution requires a catalog snapshot"))?;
+        if routine.security_definer {
+          let (auth, bypass) = definer_identity(
+            &ctx.engine_rc,
+            ctx.auth,
+            &routine.sig_key().sig_text(),
+            ctx.stmt_now_micro,
+            ctx.budget,
+          )
+          .await?;
+          req.auth = auth;
+          req.bypass_rls = bypass;
+        }
+        let mut host = EmbedRoutineHost::<B>::new(req);
         exec_sql_srf_body(&mut host, &ctx.sequence, &routine.exec_body, &eval_arg_li).await?
       };
       out_map.insert(
@@ -198,7 +217,7 @@ async fn exec_sql_srf_body<B: KvClient>(
   eval_arg_li: &[OwnedDatum],
 ) -> PgResult<Vec<Vec<OwnedDatum>>> {
   let _eval_guard = SequenceEvalGuard::new(Rc::clone(sequence));
-  let mut last_rows = Vec::new();
+  let mut last_row_li = Vec::new();
   for stmt in util::split_sql_stmt_li(exec_body) {
     let trimmed = stmt.trim();
     if trimmed.is_empty() {
@@ -207,7 +226,7 @@ async fn exec_sql_srf_body<B: KvClient>(
     loop {
       match Box::pin(host.execute_sql(trimmed, eval_arg_li)).await {
         Ok(outcome) => {
-          last_rows = outcome.row_li;
+          last_row_li = outcome.row_li;
           break;
         }
         Err(PlError::SequenceRefill) => {
@@ -220,5 +239,5 @@ async fn exec_sql_srf_body<B: KvClient>(
       }
     }
   }
-  Ok(last_rows)
+  Ok(last_row_li)
 }

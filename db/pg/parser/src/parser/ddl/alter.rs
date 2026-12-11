@@ -164,6 +164,7 @@ impl<'a> Parser<'a> {
       body: None,
       link_symbol: None,
       strict: false,
+      security_definer: false,
       volatility: 2,
       option_li,
       span: self.span_from(start),

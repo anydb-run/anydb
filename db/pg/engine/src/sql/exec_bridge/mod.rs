@@ -94,7 +94,10 @@ mod sql_srf;
 mod stream;
 
 pub(crate) use self::{
-  analyze::{AnalyzeTarget, check_one_table_priv, check_plan_table_priv, execute_analyze},
+  analyze::{
+    AnalyzeTarget, check_one_table_priv, check_plan_table_priv,
+    check_plan_table_priv_with_transition, execute_analyze,
+  },
   ctx::{
     BridgeCtx, GucUpdateLi, PgHost, PgQueryHost, TransitionTableMap, execute_query_plan,
     execute_query_plan_rc, execute_query_plan_with_cte, prepare_exec_host,

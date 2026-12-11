@@ -356,6 +356,7 @@ impl<'a> Parser<'a> {
     let mut body = None;
     let mut link_symbol = None;
     let mut strict = false;
+    let mut security_definer = false;
     let mut volatility = 2u8;
     let mut option_li: SmallVec<[NodeId; 4]> = SmallVec::new();
     while !self.at_stmt_end() {
@@ -379,7 +380,9 @@ impl<'a> Parser<'a> {
         option_li.extend(self.parse_paren_option_li()?);
       } else {
         let cur_kw = self.current_keyword();
-        self.parse_create_function_option()?;
+        if let Some(definer) = self.parse_create_function_option()? {
+          security_definer = definer;
+        }
         match cur_kw {
           word::IMMUTABLE => volatility = 0,
           word::STABLE => volatility = 1,
@@ -401,6 +404,7 @@ impl<'a> Parser<'a> {
       body,
       link_symbol,
       strict,
+      security_definer,
       volatility,
       option_li: self.arena.push_list(option_li),
       span: self.span_from(start),
@@ -408,7 +412,10 @@ impl<'a> Parser<'a> {
   }
 
   /// Validates one `CREATE FUNCTION` option that carries no AST node.
-  fn parse_create_function_option(&mut self) -> Result<()> {
+  ///
+  /// Returns the `SECURITY DEFINER` flag when the option is a security clause
+  /// so the caller records it on the function definition.
+  fn parse_create_function_option(&mut self) -> Result<Option<bool>> {
     if matches!(
       self.current_keyword(),
       word::IMMUTABLE
@@ -419,41 +426,39 @@ impl<'a> Parser<'a> {
         | word::LEAKPROOF
     ) {
       self.bump()?;
-      return Ok(());
+      return Ok(None);
     }
     if self.eat_word(word::NOT)? {
       self.expect_word(word::LEAKPROOF)?;
-      return Ok(());
+      return Ok(None);
     }
     if self.eat_word(word::CALLED)? {
       self.expect_kw(word::ON)?;
       self.expect_word(word::NULL)?;
       self.expect_word(word::INPUT)?;
-      return Ok(());
+      return Ok(None);
     }
     if self.eat_word(word::RETURNS)? {
       self.expect_word(word::NULL)?;
       self.expect_kw(word::ON)?;
       self.expect_word(word::NULL)?;
       self.expect_word(word::INPUT)?;
-      return Ok(());
+      return Ok(None);
     }
     if self.eat_word("external")? {
       self.expect_kw(word::SECURITY)?;
-      self.expect_security_mode()?;
-      return Ok(());
+      return self.expect_security_mode().map(Some);
     }
     if self.eat_kw(word::SECURITY)? {
-      self.expect_security_mode()?;
-      return Ok(());
+      return self.expect_security_mode().map(Some);
     }
     if self.eat_word(word::PARALLEL)? {
       let _ = self.parse_ident_any()?;
-      return Ok(());
+      return Ok(None);
     }
     if self.eat_word(word::SUPPORT)? {
       let _ = self.parse_name()?;
-      return Ok(());
+      return Ok(None);
     }
     if self.eat_word(word::TRANSFORM)? {
       loop {
@@ -464,11 +469,11 @@ impl<'a> Parser<'a> {
           break;
         }
       }
-      return Ok(());
+      return Ok(None);
     }
     if self.eat_word(word::COST)? || self.eat_word(word::ROWS)? {
       let _ = self.parse_expr()?;
-      return Ok(());
+      return Ok(None);
     }
     if self.eat_kw(word::SET)? {
       let _ = self.parse_name_any()?;
@@ -485,21 +490,22 @@ impl<'a> Parser<'a> {
           }
         }
       }
-      return Ok(());
+      return Ok(None);
     }
     if self.eat_kw(word::RESET)? {
       let _ = self.parse_name_any()?;
-      return Ok(());
+      return Ok(None);
     }
     Err(self.unexpected())
   }
 
   /// Consumes the `DEFINER` or `INVOKER` word after `SECURITY`.
-  fn expect_security_mode(&mut self) -> Result<()> {
+  fn expect_security_mode(&mut self) -> Result<bool> {
     if self.eat_word(word::DEFINER)? {
-      Ok(())
+      Ok(true)
     } else {
-      self.expect_word(word::INVOKER)
+      self.expect_word(word::INVOKER)?;
+      Ok(false)
     }
   }
 
