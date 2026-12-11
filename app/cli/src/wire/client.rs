@@ -180,7 +180,12 @@ impl PgClient {
               set.column_li = column_li_of(&field_li);
             }
             Ok(BeMessage::DataRow(field_li)) => set.row_li.push(owned_row(&field_li)),
-            Ok(BeMessage::CommandComplete { tag }) => set.tag = Some(String::from(tag)),
+            Ok(BeMessage::CommandComplete { tag }) => {
+              // A later completion tag supersedes a preceding empty statement,
+              // so a mixed query like `; SELECT 1` still reports its tag.
+              set.empty_query = false;
+              set.tag = Some(String::from(tag));
+            }
             Ok(BeMessage::EmptyQueryResponse) => set.empty_query = true,
             Ok(BeMessage::ErrorResponse(err)) => error = Some(server_error(&err)),
             Ok(BeMessage::NoticeResponse(notice)) => {
@@ -302,14 +307,17 @@ impl PgClient {
   /// instead of a fabricated tag.
   pub async fn execute(&mut self, sql: &str) -> Result<Option<String>> {
     let set = self.query(sql).await?;
+    // A completion tag wins over an empty-query response, matching the
+    // formatter priority for mixed statements such as `; SELECT 1`.
+    if let Some(tag) = set.tag {
+      return Ok(Some(tag));
+    }
     if set.empty_query {
       return Ok(None);
     }
-    set.tag.map(Some).ok_or_else(|| {
-      Error::Wire(String::from(
-        "command completed without a CommandComplete tag",
-      ))
-    })
+    Err(Error::Wire(String::from(
+      "command completed without a CommandComplete tag",
+    )))
   }
 
   /// Runs several statements in order and returns the last completion tag.

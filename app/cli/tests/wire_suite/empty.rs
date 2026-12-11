@@ -47,6 +47,25 @@ async fn empty_and_comment_only_query_completes_without_a_tag() -> io::Result<()
 }
 
 #[hio::test]
+async fn leading_empty_statement_keeps_the_following_tag() -> io::Result<()> {
+  let (listener, port) = listener()?;
+  let server = accept_one(listener, Auth::Cleartext, None, None, None);
+  let client = async move {
+    let mut client = PgClient::connect(&client_cfg(port)).await.map_err(to_io)?;
+    // The server answers the empty statement first, then tags `SELECT 1`.
+    let tag = client.execute("; SELECT 1").await.map_err(to_io)?;
+    assert_eq!(tag.as_deref(), Some("SELECT 1"));
+    let set = client.query("; SELECT 1").await.map_err(to_io)?;
+    assert!(!set.empty_query, "a following statement clears empty_query");
+    assert_eq!(set.tag.as_deref(), Some("SELECT 1"));
+    client.close().await;
+    Ok::<_, io::Error>(())
+  };
+  hio::try_join(server, client).await?;
+  Ok(())
+}
+
+#[hio::test]
 async fn missing_command_complete_is_a_wire_error() -> io::Result<()> {
   let (listener, port) = listener()?;
   let server = accept_one(listener, Auth::Cleartext, None, None, None);

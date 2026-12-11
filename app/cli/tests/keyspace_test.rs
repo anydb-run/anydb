@@ -2,7 +2,10 @@
 
 use std::{io, net::Ipv4Addr};
 
-use anydb_cli::keyspace::{KeyspaceInfo, encode_segment, load, state_of};
+use anydb_cli::{
+  error::Error as CliError,
+  keyspace::{KeyspaceInfo, encode_segment, load, state_of},
+};
 use hio::{
   buf::{AsyncReadRent, WriteRentExt},
   tcp::{TcpListener, TcpStream, listen},
@@ -56,6 +59,18 @@ async fn load_body(body: &'static str) -> io::Result<KeyspaceInfo> {
   Ok(info)
 }
 
+async fn load_error(body: &'static str) -> CliError {
+  let listener = listen((Ipv4Addr::LOCALHOST, 0)).expect("bind listener");
+  let port = listener.local_addr().expect("local address").port();
+  let server = hio::spawn_local(serve_once(listener, body));
+  let base = format!("http://127.0.0.1:{port}");
+  let error = load(&base, "anydb_pg")
+    .await
+    .expect_err("a malformed keyspace timestamp must be rejected");
+  server.await.expect("join server").expect("server reply");
+  error
+}
+
 #[hio::test]
 async fn loads_the_flat_pd_keyspace_object() -> io::Result<()> {
   let info = load_body(
@@ -75,6 +90,27 @@ async fn omitted_optional_timestamp_stays_null() -> io::Result<()> {
   let info = load_body(r#"{"id":1,"name":"anydb","state":"ENABLED"}"#).await?;
   assert_eq!(info.created_at, None);
   assert_eq!(info.state_changed_at, None);
+  Ok(())
+}
+
+#[hio::test]
+async fn rejects_a_non_integer_created_at() -> io::Result<()> {
+  let error = load_error(r#"{"id":1,"name":"anydb","state":"ENABLED","created_at":"bad"}"#).await;
+  assert!(
+    matches!(&error, CliError::KeyspaceState(message) if message.contains("created_at")),
+    "unexpected error: {error}"
+  );
+  Ok(())
+}
+
+#[hio::test]
+async fn rejects_a_non_integer_state_changed_at() -> io::Result<()> {
+  let error =
+    load_error(r#"{"id":1,"name":"anydb","state":"ENABLED","state_changed_at":true}"#).await;
+  assert!(
+    matches!(&error, CliError::KeyspaceState(message) if message.contains("state_changed_at")),
+    "unexpected error: {error}"
+  );
   Ok(())
 }
 

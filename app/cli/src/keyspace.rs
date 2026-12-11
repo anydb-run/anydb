@@ -166,13 +166,24 @@ fn parse_meta(value: &Value) -> Result<KeyspaceInfo> {
     id: u64_of(value.get("id")).ok_or_else(|| missing_field("id"))?,
     name: text_of(value.get("name")).ok_or_else(|| missing_field("name"))?,
     state: state_of(value.get("state")).ok_or_else(|| missing_field("state"))?,
-    // Both timestamps carry Go `omitempty`, so an absent value is NULL rather
-    // than a fabricated zero or a malformed response.
-    created_at: value.get("created_at").and_then(|item| i64_of(Some(item))),
-    state_changed_at: value
-      .get("state_changed_at")
-      .and_then(|item| i64_of(Some(item))),
+    // Both timestamps carry Go `omitempty`, so an absent value is NULL; a
+    // present but non-integer value is a malformed response.
+    created_at: optional_i64(value.get("created_at"), "created_at")?,
+    state_changed_at: optional_i64(value.get("state_changed_at"), "state_changed_at")?,
   })
+}
+
+/// Parses an optional integer field, rejecting malformed non-null values.
+fn optional_i64(value: Option<&Value>, field: &str) -> Result<Option<i64>> {
+  let Some(item) = value else {
+    return Ok(None);
+  };
+  if item.is_null() {
+    return Ok(None);
+  }
+  i64_of(Some(item))
+    .map(Some)
+    .ok_or_else(|| Error::KeyspaceState(format!("PD keyspace has invalid field `{field}`")))
 }
 
 fn missing_field(field: &str) -> Error {
