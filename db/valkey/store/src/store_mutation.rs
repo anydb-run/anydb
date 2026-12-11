@@ -30,7 +30,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     meta: &ValkeyMeta,
     mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<()> {
-    self.push_drop_db(self.db_id, key, meta, mutation_li)
+    self.push_drop_db(self.phys_db_id.get(), key, meta, mutation_li)
   }
 
   /// Appends a meta delete plus its GC task in one explicit database.
@@ -55,7 +55,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     meta: &ValkeyMeta,
     mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<()> {
-    self.push_gc_db(self.db_id, meta, mutation_li)
+    self.push_gc_db(self.phys_db_id.get(), meta, mutation_li)
   }
 
   /// Appends the GC task of one discarded external version in `db_id`.
@@ -93,7 +93,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     enqueued_ts: u64,
     mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<()> {
-    self.push_gc_task_db(self.db_id, version, enqueued_ts, mutation_li)
+    self.push_gc_task_db(self.phys_db_id.get(), version, enqueued_ts, mutation_li)
   }
 
   /// Appends the GC task of one explicit container version in `db_id`.
@@ -164,7 +164,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     if meta.encoding_tag() == STRING_ENC_CHUNKED {
       for (idx, chunk) in value.chunks(STRING_CHUNK_BYTES).enumerate() {
         let idx = u32::try_from(idx).map_err(|_| Error::TooLarge)?;
-        let chunk_key = chunk_key(self.tenant_id, self.db_id, opt.version, idx);
+        let chunk_key = chunk_key(self.tenant_id, self.phys_db_id.get(), opt.version, idx);
         mutation_li.push(MutationEntry::put(&chunk_key, chunk));
       }
     }
@@ -176,7 +176,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
 
   /// Commits one mutation batch read through `txn` and closes it.
   pub async fn finish_txn(&self, txn: TiKvTxn<B>, mutation_li: Vec<MutationEntry>) -> Result<()> {
-    self.finish_txn_in_db(self.db_id, txn, mutation_li).await
+    self
+      .finish_txn_in_db(self.phys_db_id.get(), txn, mutation_li)
+      .await
   }
 
   /// Commits one mutation batch after a secondary-index hook ran in `txn`.
@@ -197,7 +199,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     H::Error: From<Error>,
   {
     self
-      .finish_txn_in_db_with_hook(self.db_id, txn, mutation_li, key_li, hook)
+      .finish_txn_in_db_with_hook(self.phys_db_id.get(), txn, mutation_li, key_li, hook)
       .await
   }
 

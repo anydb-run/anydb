@@ -27,6 +27,7 @@ mod container;
 mod container_copy;
 mod container_expire;
 mod counter;
+mod db_map;
 mod error;
 mod gc;
 mod geo;
@@ -74,10 +75,12 @@ pub use bitmap::{
   BITMAP_MAX_BITS, BitFieldOffset, BitFieldOp, BitFieldType, BitOp, BitOverflow, BitUnit,
 };
 pub use container::{ExpireCond, ScanCfg, ScanCursor, ScanPage};
+pub use container_copy::MoveCfg;
 pub use counter::{
   ADAPTIVE_COUNTER_SHARD_CNT, ADAPTIVE_COUNTER_SPLIT_THRESHOLD, AdaptiveCounter, CounterDelta,
   CounterPlan, CounterShardKey, ONE_PC_MAX_MUTATION_CNT,
 };
+pub use db_map::DbMapCache;
 pub use error::{Error, Result};
 pub use gc::{GC_TASK_LEN, GcDrain, GcTask};
 pub use geo::{

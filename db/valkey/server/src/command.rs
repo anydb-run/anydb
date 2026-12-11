@@ -13,7 +13,7 @@ use core::{result::Result as CoreResult, str::from_utf8};
 use std::time::{Duration, Instant};
 
 use anydb_base::{
-  AuthCredential, EngineKind, Error as BaseError, GuardedError, TimeoutBudget, guarded,
+  AuthCredential, DatabaseId, EngineKind, Error as BaseError, GuardedError, TimeoutBudget, guarded,
 };
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_kv::KvClient;
@@ -156,6 +156,8 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       }
       session.in_multi = true;
       session.txn.dirty = false;
+      session.transaction_start_db_id = Some(session.db_id);
+      session.transaction_db_id = Some(session.db_id);
       put_ok(out)?;
       return Ok(SessionControl::Continue);
     }
@@ -320,24 +322,34 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       }
       Ok(CoreCmd::Auth(arg)) => Box::pin(self.cmd_auth(session, arg, out, abort)).await?,
       Ok(CoreCmd::Select(arg)) => {
+        if !self.backend.db_in_range(arg.db) {
+          put_err_msg(out, b"DB index is out of range")?;
+          return Ok(SessionControl::Continue);
+        }
         if !session.policy.allows_db(arg.db) {
           put_noperm_reply(out, name)?;
           return Ok(SessionControl::Continue);
         }
+        // A `SELECT` inside `MULTI` is replayed by `EXEC`, so it must not clear
+        // the queue or the `WATCH` set of the session. It only switches the
+        // selected database and primes the physical map; the transaction
+        // snapshot of a watched key keeps its `(tenant, db, key)` scope.
+        // The reserved system tenant owns no data keyspace, so a pre-login
+        // `SELECT` only records the wire state.
+        if session.tenant_id().get() != 0 {
+          self
+            .backend
+            .ensure_db(session.tenant_id(), DatabaseId::new(arg.db), false)
+            .await?;
+        }
         session.select(arg.db);
-        self
-          .backend
-          .record_db_kv(session.tenant_id(), session.db_id)
-          .await?;
-        session.in_multi = false;
-        session.txn.clear();
         put_ok(out)?;
         SessionControl::Continue
       }
       Ok(CoreCmd::Acl(arg)) => Box::pin(self.cmd_acl(session, arg, out)).await?,
       Ok(CoreCmd::Client(arg)) => Box::pin(self.cmd_client(session, arg, out)).await?,
       Ok(CoreCmd::Command(arg)) => self.cmd_command(session, arg, out)?,
-      Ok(CoreCmd::Info(arg)) => self.cmd_info(session, arg, out)?,
+      Ok(CoreCmd::Info(arg)) => self.cmd_info(session, arg, out).await?,
       Ok(CoreCmd::Other) => {
         let other = Parsed {
           name,
@@ -617,9 +629,19 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       put_noperm_reply(out, name)?;
       return Ok(SessionControl::Continue);
     }
-    backend
-      .record_db_kv(session.tenant_id(), session.db_id)
-      .await?;
+    // A write command records the identity map row of a non-zero database so
+    // `FLUSHALL` can discover it without scanning the user keyspace; a read
+    // leaves an empty database at zero cost.
+    let category_li = command_category_li(name);
+    let is_write = category_li.contains(CommandCategory::Write)
+      || category_li.contains(CommandCategory::Dangerous);
+    // The reserved system tenant owns no data keyspace; a pre-login command is
+    // rejected by the store with `ZeroTenant` exactly like before.
+    if session.tenant_id().get() != 0 {
+      backend
+        .ensure_db(session.tenant_id(), session.db_id, is_write)
+        .await?;
+    }
     // `raw_li` still owns the decoded request, so the argument slice borrows it
     // instead of copying every argument into a second vector.
     let arg_li = raw_li.get(1..).unwrap_or(&[]);
@@ -635,7 +657,13 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     } else {
       budget
     };
-    let ctx = StoreCtx::new(backend, session.tenant_id(), session.db_id, &session.policy);
+    let ctx = StoreCtx::new(
+      backend,
+      session.tenant_id(),
+      session.db_id,
+      &session.policy,
+      &self.watch,
+    );
     let mut sink = ReplySink::wire(out, session.version);
     let mark = sink.mark();
     let result = guarded(

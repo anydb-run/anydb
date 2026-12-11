@@ -113,8 +113,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       return Ok(cnt);
     }
     let (start, end) = (
-      set_data_start(self.tenant_id, self.db_id, base.version),
-      set_data_end(self.tenant_id, self.db_id, base.version),
+      set_data_start(self.tenant_id, self.phys_db_id.get(), base.version),
+      set_data_end(self.tenant_id, self.phys_db_id.get(), base.version),
     );
     let prefix = start.clone();
     let mut cursor = start;

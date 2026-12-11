@@ -32,7 +32,7 @@ use anydb_valkey_server::{
   ActiveSessionTable, CdcBatch, CdcDrainOutcome, CdcRow, CdcRowFeed, DATA_CDC_RANGE_LI, ValkeyAuth,
   ValkeyAuthPlane, ValkeyBackend, ValkeyBootstrapReq, ValkeyCdcHandle, ValkeyServer,
   ValkeyTenantStore, bootstrap_default_valkey, consume_cdc_row_feed, core_cfg, meta_cdc_range,
-  meta_codec::decode_cancel_signal_tail,
+  meta_codec::{db_map_cdc_range, decode_cancel_signal_tail},
 };
 use hio::{Either, net::current_net_core, select, spawn_local, time::sleep};
 
@@ -117,12 +117,15 @@ async fn shared_valkey_runtime(
   )
   .map_err(|err| Error::Server(err.to_string()))?
   .with_default_tenant(DEFAULT_VK_TENANT);
-  let backend = Rc::new(ValkeyBackend::from_parts(
-    plane_set.data.client.clone(),
-    plane_set.data.keyspace_id,
-    &plane_set.data.prefix,
-    cfg.valkey.inline_value_max_byte,
-  ));
+  let backend = Rc::new(
+    ValkeyBackend::from_parts(
+      plane_set.data.client.clone(),
+      plane_set.data.keyspace_id,
+      &plane_set.data.prefix,
+      cfg.valkey.inline_value_max_byte,
+    )
+    .with_max_databases(cfg.valkey.max_databases),
+  );
   // The topology installs its core-level billing ring on the scope before the
   // runtime is built, so every session reports into the rollup the admin
   // endpoint serves instead of a private, unobservable ring.
@@ -249,6 +252,8 @@ enum FeedScope {
   Script,
   /// `SYS_VALKEY_FUNC` registry rows.
   Func,
+  /// `SYS_VALKEY_DB_MAP` rotation rows.
+  DbMap,
   /// Metadata rows of one database that holds a blocked consumer.
   Meta {
     tenant_id: TenantId,
@@ -296,9 +301,11 @@ impl<S: CdcFeedSpi> CdcRowFeed for ValkeyCdcFeed<S> {
           .into_iter()
           .filter(|change| match scope {
             FeedScope::Sys => is_control_change(node_id, &change.key),
-            FeedScope::Pubsub | FeedScope::Script | FeedScope::Func | FeedScope::Meta { .. } => {
-              true
-            }
+            FeedScope::Pubsub
+            | FeedScope::Script
+            | FeedScope::Func
+            | FeedScope::DbMap
+            | FeedScope::Meta { .. } => true,
           })
           .map(|change| CdcRow {
             key: change.key,
@@ -345,6 +352,10 @@ fn open_feed(
       DATA_CDC_RANGE_LI[2].0.to_vec(),
       DATA_CDC_RANGE_LI[2].1.to_vec(),
     ),
+    FeedScope::DbMap => {
+      let (begin, end) = db_map_cdc_range();
+      cluster.open_key_range_cdc(EngineKind::Valkey, Tso::new(start_ts), begin, end)
+    }
     FeedScope::Meta { tenant_id, db_id } => {
       let (begin, end) = meta_cdc_range(tenant_id, db_id);
       cluster.open_key_range_cdc(EngineKind::Valkey, Tso::new(start_ts), begin, end)
@@ -575,6 +586,7 @@ fn spawn_cdc_consumer(
       FeedScope::Pubsub,
       FeedScope::Script,
       FeedScope::Func,
+      FeedScope::DbMap,
     ] {
       spawn_feed_task(
         Rc::clone(&cluster),

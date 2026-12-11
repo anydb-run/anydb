@@ -321,12 +321,18 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
 
   /// Builds one hash field data key.
   pub(crate) fn hash_field_key_of(&self, version: u64, field: &[u8]) -> Vec<u8> {
-    hash_field_key(self.tenant_id, self.db_id, version, field)
+    hash_field_key(self.tenant_id, self.phys_db_id.get(), version, field)
   }
 
   /// Builds one hash field-expiry index key.
   pub(crate) fn hash_index_key_of(&self, version: u64, expire_at_ms: u64, field: &[u8]) -> Vec<u8> {
-    hash_index_key(self.tenant_id, self.db_id, version, expire_at_ms, field)
+    hash_index_key(
+      self.tenant_id,
+      self.phys_db_id.get(),
+      version,
+      expire_at_ms,
+      field,
+    )
   }
 
   /// Buffers one field-expiry index row.
@@ -370,8 +376,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   /// Builds the half-open data range of one hash version.
   pub(crate) fn hash_range(&self, version: u64) -> (Vec<u8>, Vec<u8>) {
     (
-      hash_data_start(self.tenant_id, self.db_id, version),
-      hash_data_end(self.tenant_id, self.db_id, version),
+      hash_data_start(self.tenant_id, self.phys_db_id.get(), version),
+      hash_data_end(self.tenant_id, self.phys_db_id.get(), version),
     )
   }
 
@@ -421,7 +427,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     version: u64,
     now: u64,
   ) -> Result<u64> {
-    let begin = hash_index_start(self.tenant_id, self.db_id, version);
+    let begin = hash_index_start(self.tenant_id, self.phys_db_id.get(), version);
     let end = self.hash_index_key_of(version, now.saturating_add(1), b"");
     let mut cursor = begin;
     let mut cnt = 0_u64;

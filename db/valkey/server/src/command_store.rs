@@ -10,7 +10,7 @@ use std::{
   time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-use anydb_base::{Error as BaseError, TimeoutBudget, TimeoutKind};
+use anydb_base::{DatabaseId, Error as BaseError, TimeoutBudget, TimeoutKind};
 use anydb_kv::KvClient;
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_queue::Error as QueueError;
@@ -28,7 +28,7 @@ use crate::{
   command_json::exec_json_cmd,
   command_key::exec_key_cmd,
   command_list::exec_list_cmd,
-  command_search::{exec_search_cmd, search_err},
+  command_search::exec_search_cmd,
   command_set::exec_set_cmd,
   command_stream::exec_stream_cmd,
   command_string::exec_string_cmd,
@@ -40,6 +40,15 @@ use crate::{
 
 /// Maximum logical database count advertised via `CONFIG GET databases`.
 const MAX_DATABASES_TEXT: &[u8] = b"4294967295";
+/// Reply of a database identifier outside the configured bound.
+pub(crate) const DB_INDEX_RANGE: &[u8] = b"ERR DB index is out of range";
+/// Reply of one command denied on the selected destination database.
+const NOPERM_DB: &[u8] = b"NOPERM this user has no permissions to access the selected database";
+
+/// Whether one optional `ASYNC` or `SYNC` argument is valid.
+fn valid_flush_mode(raw: Option<&Vec<u8>>) -> bool {
+  raw.is_none_or(|mode| mode.eq_ignore_ascii_case(b"ASYNC") || mode.eq_ignore_ascii_case(b"SYNC"))
+}
 
 /// Writes a protocol-safe command arity error reply.
 pub(crate) fn arity_err(sink: &mut ReplySink<'_>, name: &[u8]) -> Result<bool> {
@@ -482,7 +491,13 @@ async fn exec_server_cmd<B: KvClient + 'static>(
     }
     if match_db {
       sink.bulk(Some(b"databases"))?;
-      sink.bulk(Some(MAX_DATABASES_TEXT))?;
+      let max_databases = ctx.backend.max_databases();
+      if max_databases == 0 {
+        sink.bulk(Some(MAX_DATABASES_TEXT))?;
+      } else {
+        let mut buf = ItoaBuffer::new();
+        sink.bulk(Some(buf.format(max_databases).as_bytes()))?;
+      }
     }
     sink.end()?;
     return Ok(true);
@@ -491,6 +506,9 @@ async fn exec_server_cmd<B: KvClient + 'static>(
     if arg_li.len() > 1 {
       return arity_err(sink, b"FLUSHDB");
     }
+    if !valid_flush_mode(arg_li.first()) {
+      return syntax_err(sink);
+    }
     let handle = match ctx.open() {
       Ok(handle) => handle,
       Err(err) => return store_err(sink, err),
@@ -498,13 +516,10 @@ async fn exec_server_cmd<B: KvClient + 'static>(
     if let Err(err) = handle.flush_db().await {
       return store_err(sink, err);
     }
-    // A dropped database must not leave zombie search indexes behind: the
-    // registry, aliases, generation fence and every index interval are
-    // reclaimed through the same GC drain as an explicit drop.
-    if let Err(err) = ctx.open_search().flush_db().await {
-      return search_err(sink, err);
-    }
-    ctx.backend.evict_db(ctx.tenant_id, ctx.db_id);
+    // The rotation already moved every user, search and GC row to the new
+    // physical database; only the per-core caches and watch stamps remain.
+    ctx.backend.invalidate_db(ctx.tenant_id, ctx.db_id);
+    ctx.touch_watch_db(ctx.db_id);
     sink.status(b"OK")?;
     return Ok(true);
   }
@@ -512,13 +527,55 @@ async fn exec_server_cmd<B: KvClient + 'static>(
     if arg_li.len() > 1 {
       return arity_err(sink, b"FLUSHALL");
     }
+    if !valid_flush_mode(arg_li.first()) {
+      return syntax_err(sink);
+    }
     return match ctx.backend.flush_all(ctx.tenant_id).await {
       Ok(()) => {
+        ctx.touch_watch_tenant();
         sink.status(b"OK")?;
         Ok(true)
       }
       Err(err) => store_err(sink, err),
     };
+  }
+  if name.eq_ignore_ascii_case(b"SWAPDB") {
+    let [raw_first, raw_second] = arg_li else {
+      return arity_err(sink, b"SWAPDB");
+    };
+    let (Some(first), Some(second)) = (parse_u64(raw_first), parse_u64(raw_second)) else {
+      sink.error_body(b"ERR invalid DB index")?;
+      return Ok(true);
+    };
+    if !ctx.backend.db_in_range(first) || !ctx.backend.db_in_range(second) {
+      sink.error_body(DB_INDEX_RANGE)?;
+      return Ok(true);
+    }
+    if !ctx.policy.allows_db(first) || !ctx.policy.allows_db(second) {
+      sink.error_body(NOPERM_DB)?;
+      return Ok(true);
+    }
+    let db1 = DatabaseId::new(first);
+    let db2 = DatabaseId::new(second);
+    if let Err(err) = ctx.backend.ensure_db(ctx.tenant_id, db1, false).await {
+      return store_err(sink, err);
+    }
+    if let Err(err) = ctx.backend.ensure_db(ctx.tenant_id, db2, false).await {
+      return store_err(sink, err);
+    }
+    let handle = match ctx.open() {
+      Ok(handle) => handle,
+      Err(err) => return store_err(sink, err),
+    };
+    if let Err(err) = handle.swap_db(db1, db2).await {
+      return store_err(sink, err);
+    }
+    ctx.backend.invalidate_db(ctx.tenant_id, db1);
+    ctx.backend.invalidate_db(ctx.tenant_id, db2);
+    ctx.touch_watch_db(db1);
+    ctx.touch_watch_db(db2);
+    sink.status(b"OK")?;
+    return Ok(true);
   }
   if name.eq_ignore_ascii_case(b"DBSIZE") {
     if !arg_li.is_empty() {

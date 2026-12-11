@@ -325,7 +325,12 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
           let start = chunk_key_li.len();
           for chunk_idx in 0..total {
             let idx = u32::try_from(chunk_idx).map_err(|_| Error::TooLarge)?;
-            chunk_key_li.push(chunk_key(self.tenant_id, self.db_id, meta.version, idx));
+            chunk_key_li.push(chunk_key(
+              self.tenant_id,
+              self.phys_db_id.get(),
+              meta.version,
+              idx,
+            ));
           }
           plan_li.push((idx, start, total, len));
         }

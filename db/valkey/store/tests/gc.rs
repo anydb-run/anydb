@@ -129,18 +129,35 @@ fn unlink_uses_the_same_lazy_path() {
   assert!(chunk_value(&cluster, &keyspace, version, 0).is_none());
 }
 
+/// Opens a fresh engine bound to one explicit physical database.
+fn store_at(
+  cluster: &MockCluster,
+  keyspace: &ValkeyKeyspace,
+  db_id: DatabaseId,
+) -> ValkeyStore<MockTiKvClient> {
+  let client = MockTiKvClient::new(cluster.clone(), keyspace.codec().clone());
+  ValkeyStore::new(client, keyspace.clone(), tenant(), db_id)
+    .unwrap()
+    .with_clock(now_ms)
+}
+
 #[test]
-fn flush_db_queues_every_external_version() {
+fn flush_db_rotates_onto_a_fresh_physical_database() {
   let (store, cluster, keyspace) = store();
   block_on(store.set(b"inline", b"small", SetCfg::default())).unwrap();
   block_on(store.set(b"big", &large(b'a'), SetCfg::default())).unwrap();
   let version = version_of(&cluster, &keyspace, b"big");
-  assert_eq!(block_on(store.flush_db()).unwrap(), 2);
+  block_on(store.flush_db()).unwrap();
+  // The engine follows the rotated map, so every old container is invisible
+  // immediately, while the discarded version rows wait for the GC drain.
   assert_eq!(block_on(store.get(b"inline")).unwrap(), None);
   assert_eq!(block_on(store.get(b"big")).unwrap(), None);
   assert!(chunk_value(&cluster, &keyspace, version, 0).is_some());
 
-  let drain = block_on(store.drain_gc(8)).unwrap();
+  // The queued whole-database task belongs to the old physical scope, so the
+  // drain opens that scope explicitly instead of the rotated engine.
+  let old = store_at(&cluster, &keyspace, db());
+  let drain = block_on(old.drain_gc(8)).unwrap();
   assert_eq!(drain.task_cnt, 1);
   assert!(chunk_value(&cluster, &keyspace, version, 0).is_none());
 }
@@ -280,15 +297,19 @@ fn drain_ignores_foreign_queue() {
 }
 
 #[test]
-fn flush_db_deletes_more_than_one_batch() {
+fn flush_db_empties_a_large_database_in_one_rotation() {
   let (store, ..) = store();
   let key_li: Vec<Vec<u8>> = (0..260).map(|idx| format!("k{idx}").into_bytes()).collect();
   for key in &key_li {
     block_on(store.set(key, b"v", SetCfg::default())).unwrap();
   }
-  assert_eq!(block_on(store.flush_db()).unwrap(), 260);
+  block_on(store.flush_db()).unwrap();
   assert_eq!(block_on(store.get(b"k0")).unwrap(), None);
   assert_eq!(block_on(store.get(b"k259")).unwrap(), None);
+  assert_eq!(block_on(store.db_size()).unwrap(), 0);
+  // The rotated database stays writable at its new physical identifier.
+  block_on(store.set(b"after", b"v", SetCfg::default())).unwrap();
+  assert_eq!(block_on(store.get(b"after")).unwrap(), Some(b"v".to_vec()));
 }
 
 #[test]

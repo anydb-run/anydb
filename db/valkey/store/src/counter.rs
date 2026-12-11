@@ -260,7 +260,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     version: u64,
   ) -> Result<Vec<i64>> {
     let key_li: Vec<Vec<u8>> = (0..SHARD_CNT)
-      .map(|slot| counter_slot_key(self.tenant_id, self.db_id, version, slot as u8))
+      .map(|slot| counter_slot_key(self.tenant_id, self.phys_db_id.get(), version, slot as u8))
       .collect();
     let value_li = self.view_get_li(view, key_li).await?;
     let mut out = Vec::with_capacity(SHARD_CNT);
@@ -326,7 +326,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     for (slot, delta) in delta_by_slot {
       let plan = counter.apply_slot(*slot, *delta)?;
       counter.push_mutation_li(
-        (self.tenant_id, self.db_id, meta.version),
+        (self.tenant_id, self.phys_db_id.get(), meta.version),
         plan,
         &mut shard_li,
         mutation_li,

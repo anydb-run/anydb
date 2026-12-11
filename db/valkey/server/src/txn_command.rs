@@ -6,9 +6,9 @@
 //! a key changed by another session, another core or a CDC event aborts the
 //! commit with the dialect's null array.
 
-use core::mem::take;
+use core::{mem::take, str::from_utf8};
 
-use anydb_base::TenantId;
+use anydb_base::{DatabaseId, TenantId};
 use anydb_kv::KvClient;
 use anydb_valkey_proto::{
   CmdArgList, Error as ProtoError, RespVersion, put_array_len, put_err_code, put_err_msg, put_null,
@@ -69,6 +69,18 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       put_channel_noperm(out)?;
       return Ok(SessionControl::Continue);
     }
+    // A queued `SELECT` advances the database the transaction will reach at
+    // `EXEC`; the actual switch happens when the command is replayed. An
+    // out-of-range value is left for the replay to reject, so the queue stays
+    // ordered exactly like the wire.
+    if name.eq_ignore_ascii_case(b"SELECT")
+      && let [raw] = list.rest()
+      && let Ok(text) = from_utf8(raw.as_bytes())
+      && let Ok(db_id) = text.parse::<u64>()
+      && self.backend.db_in_range(db_id)
+    {
+      session.transaction_db_id = Some(DatabaseId::new(db_id));
+    }
     session.txn.queue_li.push(arg_li.to_vec());
     put_queued(out)?;
     Ok(SessionControl::Continue)
@@ -84,6 +96,10 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     let dirty = session.txn.dirty;
     let queue_li = take(&mut session.txn.queue_li);
     session.in_multi = false;
+    // `EXEC` keeps the database of the final replayed `SELECT`; clearing both
+    // captured values makes the following `DISCARD` a no-op.
+    session.transaction_start_db_id = None;
+    session.transaction_db_id = None;
     if dirty {
       session.txn.clear();
       put_err_code(
@@ -128,6 +144,13 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     }
     session.in_multi = false;
     session.txn.clear();
+    // A queued `SELECT` never changed the session outside `EXEC`, so restoring
+    // the captured database is a no-op that also guards any future queue-time
+    // selection change.
+    if let Some(db_id) = session.transaction_start_db_id.take() {
+      session.select(db_id.get());
+    }
+    session.transaction_db_id = None;
     put_ok(out)?;
     Ok(SessionControl::Continue)
   }
@@ -153,6 +176,15 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       .as_ref()
       .map_or(TenantId::new(0), |identity| identity.tenant_id);
     let owned_li: Vec<Vec<u8>> = key_li.iter().map(|key| key.as_bytes().to_vec()).collect();
+    // Prime the physical map before the snapshot so the observed versions come
+    // from the same physical database a later `EXEC` will read. The reserved
+    // system tenant owns no data keyspace and has no map row to resolve.
+    if tenant_id.get() != 0 {
+      self
+        .backend
+        .ensure_db(tenant_id, session.db_id, false)
+        .await?;
+    }
     let version_li = self
       .load_key_version_li(tenant_id, session.db_id, &owned_li)
       .await?;

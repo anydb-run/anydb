@@ -81,6 +81,15 @@ const _: () = assert!(EPOCH_VAL_LEN == 8);
 const _: () = assert!(ACL_USER_HEAD_LEN == 3);
 const _: () = assert!(ACL_RULE_HEAD_LEN == 12);
 
+/// Half-open CDC range covering every tenant database map row.
+#[must_use]
+pub fn db_map_cdc_range() -> (Vec<u8>, Vec<u8>) {
+  (
+    anydb_valkey_store::SYS_VALKEY_DB_MAP.to_vec(),
+    anydb_valkey_store::SYS_VALKEY_DB_MAP_END.to_vec(),
+  )
+}
+
 /// Builds the half-open scan bounds of one tenant sparse database map.
 #[must_use]
 pub fn db_map_range(tenant_id: TenantId) -> (Vec<u8>, Vec<u8>) {

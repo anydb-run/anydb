@@ -78,6 +78,10 @@ pub struct ValkeySession {
   pub usage_sink: Option<UsageSink>,
   /// Whether a multi/exec transaction is open.
   pub in_multi: bool,
+  /// Database captured when `MULTI` opened, restored by `DISCARD`.
+  pub transaction_start_db_id: Option<DatabaseId>,
+  /// Database reached by the queued `SELECT` commands of an open transaction.
+  pub transaction_db_id: Option<DatabaseId>,
   /// Whether the session holds a pub/sub subscription.
   pub subscribed: bool,
   /// Pub/sub subscriptions and out-of-band message queue.
@@ -126,6 +130,8 @@ impl ValkeySession {
       usage,
       usage_sink: None,
       in_multi: false,
+      transaction_start_db_id: None,
+      transaction_db_id: None,
       subscribed: false,
       pubsub: PubSubState::new(),
       txn: TxnState::new(),

@@ -303,15 +303,29 @@ pub struct ValkeyServer<B: KvClient + 'static = TiKvClient, W: RemoteWake = Noop
 impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
   /// Drains one bounded batch of queued GC versions of `(tenant_id, db_id)`.
   pub async fn drain_store_gc(&self, tenant_id: TenantId, db_id: DatabaseId, batch: usize) -> bool {
+    if self
+      .backend
+      .ensure_db(tenant_id, db_id, false)
+      .await
+      .is_err()
+    {
+      return false;
+    }
     let Ok(store) = self.backend.open(tenant_id, db_id) else {
       return false;
     };
     store.drain_gc(batch).await.is_ok()
   }
+
   /// Drains one bounded GC batch of every active tenant and database.
   ///
-  /// Returns the number of `(tenant_id, db_id)` pairs whose drain failed, so
-  /// the caller can log them instead of silently swallowing the error.
+  /// The logical databases come from the durable `SYS_VALKEY_DB_MAP`
+  /// directory, and the physical scopes come from the queued GC tasks
+  /// themselves. A rotated database is therefore reclaimed even after no
+  /// engine is bound to its old physical identifier any more.
+  ///
+  /// Returns the number of scopes whose drain failed, so the caller can log
+  /// them instead of silently swallowing the error.
   pub async fn drain_all_gc(&self, batch: usize) -> usize {
     let mut failed = 0_usize;
     let mut tenant_li = self.auth.tenant_id_li();
@@ -325,14 +339,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       }
     }
     for tenant_id in tenant_li {
-      for db_raw in self.backend.db_id_li(tenant_id) {
-        if !self
-          .drain_store_gc(tenant_id, DatabaseId::new(db_raw), batch)
-          .await
-        {
-          failed = failed.saturating_add(1);
-        }
-      }
+      failed = failed.saturating_add(self.drain_tenant_gc(tenant_id, batch).await);
     }
     if self.consume_cancel_signal().await.is_err() {
       failed = failed.saturating_add(1);

@@ -23,19 +23,25 @@ use crate::{
 impl<B: KvClient + 'static> ValkeyStore<B> {
   /// Builds one primary score row of the bound container.
   pub(crate) fn zset_data_key_of(&self, version: u64, member: &[u8]) -> Vec<u8> {
-    zset_data_key(self.tenant_id, self.db_id, version, member)
+    zset_data_key(self.tenant_id, self.phys_db_id.get(), version, member)
   }
 
   /// Builds one score-order index row of the bound container.
   pub(crate) fn zset_index_key_of(&self, version: u64, sortable: u64, member: &[u8]) -> Vec<u8> {
-    zset_index_key(self.tenant_id, self.db_id, version, sortable, member)
+    zset_index_key(
+      self.tenant_id,
+      self.phys_db_id.get(),
+      version,
+      sortable,
+      member,
+    )
   }
 
   /// Half-open score-order range of one version.
   pub(crate) fn zset_index_range(&self, version: u64) -> (Vec<u8>, Vec<u8>) {
     (
-      zset_index_start(self.tenant_id, self.db_id, version),
-      zset_index_end(self.tenant_id, self.db_id, version),
+      zset_index_start(self.tenant_id, self.phys_db_id.get(), version),
+      zset_index_end(self.tenant_id, self.phys_db_id.get(), version),
     )
   }
 

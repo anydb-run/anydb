@@ -6,15 +6,15 @@ use anydb_base::DatabaseId;
 use anydb_kv::KvClient;
 use anydb_valkey_queue::Error as QueueError;
 use anydb_valkey_store::{
-  Error as StoreError, KEY_HASH_LEN, ScanCfg, ScanCursor, ValkeyStore, ValkeyType,
+  Error as StoreError, KEY_HASH_LEN, MoveCfg, ScanCfg, ScanCursor, ValkeyStore, ValkeyType,
 };
 use ihash::{HashSet, HashSetExt};
 
 use crate::{
   backend::StoreCtx,
   command_store::{
-    arity_err, cursor_decode, cursor_text, integer_reply, open, open_hook, parse_i64,
-    parse_positive_count, queue_err, store_err, syntax_err,
+    DB_INDEX_RANGE, arity_err, cursor_decode, cursor_text, integer_reply, open, open_hook,
+    parse_i64, parse_positive_count, queue_err, store_err, syntax_err,
   },
   error::Result,
   reply::ReplySink,
@@ -207,7 +207,76 @@ pub(crate) async fn exec_key_cmd<B: KvClient + 'static>(
   if name.eq_ignore_ascii_case(b"COPY") {
     return cmd_copy(ctx, arg_li, sink).await;
   }
+  if name.eq_ignore_ascii_case(b"MOVE") {
+    return cmd_move(ctx, arg_li, sink).await;
+  }
   Ok(false)
+}
+
+/// Serves `MOVE key db [REPLACE]`.
+async fn cmd_move<B: KvClient + 'static>(
+  ctx: &StoreCtx<'_, B>,
+  arg_li: &[Vec<u8>],
+  sink: &mut ReplySink<'_>,
+) -> Result<bool> {
+  let (Some(key), Some(raw_db)) = (arg_li.first(), arg_li.get(1)) else {
+    return arity_err(sink, b"MOVE");
+  };
+  let replace = match arg_li.get(2..).unwrap_or(&[]) {
+    [] => false,
+    [flag] if flag.eq_ignore_ascii_case(b"REPLACE") => true,
+    _ => return syntax_err(sink),
+  };
+  let Some(raw) = parse_i64(raw_db) else {
+    sink.error_body(b"ERR DB index is out of range")?;
+    return Ok(true);
+  };
+  let Ok(db_raw) = u64::try_from(raw) else {
+    sink.error_body(b"ERR DB index is out of range")?;
+    return Ok(true);
+  };
+  if !ctx.backend.db_in_range(db_raw) {
+    sink.error_body(DB_INDEX_RANGE)?;
+    return Ok(true);
+  }
+  let db_id = DatabaseId::new(db_raw);
+  if !ctx.policy.allows_db(db_raw) {
+    sink.error_body(NOPERM_DB)?;
+    return Ok(true);
+  }
+  // The destination hook and the destination physical range both need the
+  // resolved map entry, so prime the cache before either is opened.
+  if let Err(err) = ctx.backend.ensure_db(ctx.tenant_id, db_id, true).await {
+    return store_err(sink, err);
+  }
+  let handle = match ctx.open() {
+    Ok(handle) => handle,
+    Err(err) => return store_err(sink, err),
+  };
+  let src_hook = match open_hook(ctx, sink)? {
+    Some(hook) => hook,
+    None => return Ok(true),
+  };
+  let dst_hook = match ctx.search_hook_db(db_id) {
+    Ok(hook) => hook,
+    Err(err) => return store_err(sink, err),
+  };
+  match handle
+    .move_to_db_with_hook(
+      key,
+      db_id,
+      key,
+      MoveCfg {
+        replace,
+        src_hook: &src_hook,
+        dst_hook: &dst_hook,
+      },
+    )
+    .await
+  {
+    Ok(ok) => integer_reply(sink, u64::from(ok)),
+    Err(err) => store_err(sink, err),
+  }
 }
 
 /// Serves `EXPIRE`, `PEXPIRE`, `EXPIREAT` and `PEXPIREAT`.
@@ -356,9 +425,13 @@ async fn cmd_copy<B: KvClient + 'static>(
         return syntax_err(sink);
       };
       let Ok(raw_db) = u64::try_from(raw) else {
-        sink.error_body(b"ERR DB index is out of range")?;
+        sink.error_body(DB_INDEX_RANGE)?;
         return Ok(true);
       };
+      if !ctx.backend.db_in_range(raw_db) {
+        sink.error_body(DB_INDEX_RANGE)?;
+        return Ok(true);
+      }
       db_id = DatabaseId::new(raw_db);
       idx += 2;
     } else {
@@ -368,6 +441,9 @@ async fn cmd_copy<B: KvClient + 'static>(
   if !ctx.policy.allows_db(db_id.get()) {
     sink.error_body(NOPERM_DB)?;
     return Ok(true);
+  }
+  if let Err(err) = ctx.backend.ensure_db(ctx.tenant_id, db_id, true).await {
+    return store_err(sink, err);
   }
   // The source is always read through the selected database; a cross-database
   // copy writes the destination metadata and rows in the destination database

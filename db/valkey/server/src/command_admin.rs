@@ -2,7 +2,7 @@
 
 use core::{fmt::Write, str::from_utf8};
 
-use anydb_base::AuthCredential;
+use anydb_base::{AuthCredential, DatabaseId};
 use anydb_kv::KvClient;
 use anydb_valkey_proto::{
   COMMAND_SPEC_TABLE, CmdArg, CmdFlags, CommandArg, CommandSpec, InfoArg, KeyBeginSearch, KeyFind,
@@ -337,7 +337,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
   }
 
   /// Serves `INFO [section ...]` with the requested sections only.
-  pub(crate) fn cmd_info(
+  pub(crate) async fn cmd_info(
     &self,
     session: &ValkeySession,
     arg: InfoArg<'_>,
@@ -392,6 +392,28 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     }
     if want(b"users") {
       text.push_str(&format!("# Users\r\nuser:{name}\r\n"));
+    }
+    if want(b"keyspace") && session.tenant_id().get() != 0 {
+      let tenant_id = session.tenant_id();
+      let mut db_id_li = self.backend.db_logical_li(tenant_id).await?;
+      if !db_id_li.contains(&session.db_id.get()) {
+        db_id_li.push(session.db_id.get());
+      }
+      db_id_li.sort_unstable();
+      db_id_li.dedup();
+      text.push_str("# Keyspace\r\n");
+      for db_raw in db_id_li {
+        let db_id = DatabaseId::new(db_raw);
+        // Resolve first so a peer rotation is observed before the stat scan.
+        self.backend.ensure_db(tenant_id, db_id, false).await?;
+        let store = self.backend.open(tenant_id, db_id)?;
+        let (key_cnt, expire_cnt) = store.db_stat().await?;
+        if key_cnt > 0 {
+          text.push_str(&format!(
+            "db{db_raw}:keys={key_cnt},expires={expire_cnt},avg_ttl=0\r\n"
+          ));
+        }
+      }
     }
     put_bulk(out, Some(text.as_bytes()))?;
     Ok(SessionControl::Continue)

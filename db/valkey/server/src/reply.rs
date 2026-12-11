@@ -262,6 +262,7 @@ pub(crate) fn store_err_body(err: StoreError) -> Vec<u8> {
     StoreError::BadInteger => b"ERR value is not an integer or out of range".to_vec(),
     StoreError::BadFloat => b"ERR value is not a valid float".to_vec(),
     StoreError::NoSuchKey => b"ERR no such key".to_vec(),
+    StoreError::SameObject => b"ERR source and destination objects are the same".to_vec(),
     StoreError::Overflow => b"ERR increment or decrement would overflow".to_vec(),
     StoreError::BadOption => b"ERR syntax error".to_vec(),
     other => format!("ERR {other}").into_bytes(),
