@@ -3,8 +3,8 @@
 use std::{io::Error as IoError, time::Instant};
 
 use anydb_base::{
-  DatabaseId, Error as BaseError, LeaseOwnerId, TenantId, TimeoutBudget, cas_backoff_wait, now_ms,
-  strinc, tso_physical_ms,
+  DatabaseId, Error as BaseError, LeaseOwnerId, TenantId, TimeoutBudget, cas_backoff_wait, strinc,
+  tso_physical_ms,
 };
 use anydb_catalog::{CancelAuth, CancelReason, CancelSignal, cancel_signal_prefix};
 use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode, ScanReq, TiKvTxn, TxnCfg};
@@ -551,7 +551,9 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       })
       .await
       .map_err(|err| Error::Base(BaseError::from(err)))?;
-    let now_ms = now_ms();
+    // Expiry is judged on the PD TSO that anchored the scan, so a local wall
+    // clock skew can never reclaim a live signal or keep a dead one forever.
+    let now_ms = tso_physical_ms(ts);
     let mut killed = 0_usize;
     let mut primary = None;
     let mut delete_li = Vec::with_capacity(pair_li.len());

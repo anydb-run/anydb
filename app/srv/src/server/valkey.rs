@@ -10,6 +10,14 @@
 //! at the configuration boundary instead of leaking a task. Valkey has no
 //! in-band TLS upgrade frame, so a listener is either plain or encrypted for
 //! its lifetime.
+//!
+//! Fan-out has one track. The plaintext and TLS listeners of one core share a
+//! registry and are linked through [`ValkeyServer::link_mesh`], so a local
+//! publication reaches both without a storage round trip. Every sibling core
+//! of the same node, and every remote node, receives publications only through
+//! the committed `SYS_VALKEY_PUBSUB` CDC rows; the daemon never calls
+//! `add_remote_peer` or attaches a `CoreWakeGate`, so the same message cannot
+//! be delivered twice and no wake path stays half-wired.
 
 use core::future::Future;
 use std::{cell::RefCell, env::var, net::SocketAddr, rc::Rc, time::Duration};
@@ -21,9 +29,9 @@ use anydb_net::{CoreServer, CoreStat as ServerStat, NetListener, Shutdown, TlsMo
 use anydb_tenant::parse_acl_doc_key;
 use anydb_usage::UsageSender;
 use anydb_valkey_server::{
-  ActiveSessionTable, CdcBatch, CdcRow, CdcRowFeed, DATA_CDC_RANGE_LI, ValkeyAuth, ValkeyAuthPlane,
-  ValkeyBackend, ValkeyBootstrapReq, ValkeyCdcHandle, ValkeyServer, ValkeyTenantStore,
-  bootstrap_default_valkey, consume_cdc_row_feed, core_cfg, meta_cdc_range,
+  ActiveSessionTable, CdcBatch, CdcDrainOutcome, CdcRow, CdcRowFeed, DATA_CDC_RANGE_LI, ValkeyAuth,
+  ValkeyAuthPlane, ValkeyBackend, ValkeyBootstrapReq, ValkeyCdcHandle, ValkeyServer,
+  ValkeyTenantStore, bootstrap_default_valkey, consume_cdc_row_feed, core_cfg, meta_cdc_range,
   meta_codec::decode_cancel_signal_tail,
 };
 use hio::{Either, net::current_net_core, select, spawn_local, time::sleep};
@@ -52,6 +60,8 @@ const CDC_SCOPE_REFRESH: Duration = Duration::from_millis(250);
 const CDC_BACKOFF_MIN_MS: u64 = 50;
 /// Ceiling of the exponential reconnect delay.
 const CDC_BACKOFF_MAX_MS: u64 = 5_000;
+/// Scope refresh ticks a metadata feed stays open after its last blocked consumer.
+const META_FEED_IDLE_TICK: u32 = 3;
 
 /// Resolved control plane, data plane and storage backend of one scope.
 struct ValkeyPlaneSet {
@@ -221,7 +231,7 @@ pub(crate) async fn spawn_listener_li(ctx: ModuleCtx<'_>) -> Result<Vec<Listener
     .iter()
     .map(|(_, server)| server.cdc_handle())
     .collect();
-  spawn_cdc_consumer(scope, cdc_li, node_id, stop).await;
+  spawn_cdc_consumer(scope, cdc_li, node_id, stop);
   for (addr, server) in listen_li {
     handle_li.push(spawn_listener(addr, server, stop, stat_li)?);
   }
@@ -244,6 +254,17 @@ enum FeedScope {
     tenant_id: TenantId,
     db_id: DatabaseId,
   },
+}
+
+/// Tenant and database of one metadata feed.
+type MetaScope = (TenantId, DatabaseId);
+
+/// One open metadata feed and its idle debounce counter.
+struct MetaFeedSlot {
+  /// Child shutdown that stops only this feed.
+  shutdown: Shutdown,
+  /// Consecutive refresh ticks the scope held no blocked consumer.
+  idle_tick: u32,
 }
 
 /// Control-plane rows the daemon consumes.
@@ -331,7 +352,34 @@ fn open_feed(
   }
 }
 
+/// Resolves the current PD TSO, retrying until it succeeds or the worker stops.
+///
+/// A startup read that fails must not drop every CDC range, so the failure is
+/// retried with exponential backoff and only a shutdown ends the attempt.
+async fn current_tso(cluster: &CoreClusterRuntime, stop: &Shutdown) -> Option<u64> {
+  let mut backoff_ms = CDC_BACKOFF_MIN_MS;
+  loop {
+    let Some(client) = cluster.keyspace().engine(EngineKind::Valkey) else {
+      log::warn!("valkey CDC consumer has no data keyspace");
+      return None;
+    };
+    match client.tso().await {
+      Ok(ts) => return Some(ts),
+      Err(err) => log::warn!("valkey CDC consumer could not read its start timestamp: {err}"),
+    }
+    if let Either::Left(()) = select(stop.wait(), sleep(Duration::from_millis(backoff_ms))).await {
+      return None;
+    }
+    backoff_ms = (backoff_ms.saturating_mul(2)).min(CDC_BACKOFF_MAX_MS);
+  }
+}
+
 /// Spawns one feed task with exponential-backoff reconnection.
+///
+/// The resume cursor is local to this stream, so a reconnect of one range can
+/// never move another range's cursor or skip its rows. The backoff resets as
+/// soon as a connection delivers a batch, so a healthy stream never keeps a
+/// lock-step five-second delay after one transient failure.
 fn spawn_feed_task(
   cluster: Rc<CoreClusterRuntime>,
   scope: FeedScope,
@@ -342,11 +390,14 @@ fn spawn_feed_task(
 ) {
   let worker_stop = stop.clone();
   spawn_local(async move {
-    let mut resume_ts = start_ts;
+    let mut resume_ts = Tso::new(start_ts);
     let mut backoff_ms = CDC_BACKOFF_MIN_MS;
     loop {
-      let Ok(feed) = open_feed(&cluster, scope, resume_ts) else {
-        log::warn!("valkey CDC feed {scope:?} could not open at {resume_ts}");
+      let Ok(feed) = open_feed(&cluster, scope, resume_ts.get()) else {
+        log::warn!(
+          "valkey CDC feed {scope:?} could not open at {}",
+          resume_ts.get()
+        );
         if let Either::Left(()) =
           select(worker_stop.wait(), sleep(Duration::from_millis(backoff_ms))).await
         {
@@ -360,26 +411,138 @@ fn spawn_feed_task(
         scope,
         node_id,
       };
-      if !consume_cdc_row_feed(&mut feed, handle_li.as_slice(), &worker_stop).await {
-        return;
+      // A metadata feed opened after a waiter parked may start above the commit
+      // that waiter missed, so one explicit wake makes every parked consumer
+      // of the scope recheck before the feed starts delivering.
+      if let FeedScope::Meta { tenant_id, db_id } = scope {
+        for handle in handle_li.iter() {
+          handle.wake_scope(tenant_id, db_id);
+        }
       }
+      let progressed = match consume_cdc_row_feed(
+        &mut feed,
+        handle_li.as_slice(),
+        &worker_stop,
+        &mut resume_ts,
+      )
+      .await
+      {
+        Ok(CdcDrainOutcome::Stop) => return,
+        Ok(CdcDrainOutcome::Reconnect { progressed }) => progressed,
+        Err(err) => {
+          log::warn!("valkey CDC feed {scope:?} apply failed: {err}");
+          false
+        }
+      };
       // A reconnect may have skipped rows, so every locally cached metadata
       // plane reloads from the control plane before it is trusted again.
       for handle in handle_li.iter() {
         handle.mark_resync();
       }
-      resume_ts = handle_li
-        .iter()
-        .map(|handle| handle.resolved_ts().get())
-        .max()
-        .unwrap_or(resume_ts);
-      log::warn!("valkey CDC feed {scope:?} reconnecting from {resume_ts}");
+      if progressed {
+        backoff_ms = CDC_BACKOFF_MIN_MS;
+      }
+      log::warn!(
+        "valkey CDC feed {scope:?} reconnecting from {}",
+        resume_ts.get()
+      );
       if let Either::Left(()) =
         select(worker_stop.wait(), sleep(Duration::from_millis(backoff_ms))).await
       {
         return;
       }
       backoff_ms = (backoff_ms.saturating_mul(2)).min(CDC_BACKOFF_MAX_MS);
+    }
+  });
+}
+
+/// Builds one child shutdown that also fires when its parent stops.
+///
+/// The linker exits as soon as either side fires, so a metadata feed that is
+/// closed early never leaves a watcher behind.
+fn child_shutdown(parent: &Shutdown) -> Shutdown {
+  let child = Shutdown::new();
+  let parent_wait = parent.clone();
+  let child_wait = child.clone();
+  let child_trigger = child.clone();
+  spawn_local(async move {
+    if let Either::Left(()) = select(parent_wait.wait(), child_wait.wait()).await {
+      child_trigger.trigger();
+    }
+  });
+  child
+}
+
+/// Coordinates the metadata feeds of the databases that currently block.
+///
+/// A new scope opens at a fresh TSO, so it can never start behind PD's GC
+/// safepoint. A scope that stays unblocked beyond the debounce window is
+/// closed through its own child shutdown and released from the list, so a
+/// burst of short-lived blockers cannot leak one feed per historical scope.
+fn spawn_meta_coordinator(
+  cluster: Rc<CoreClusterRuntime>,
+  handle_li: Rc<Vec<ValkeyCdcHandle>>,
+  node_id: u64,
+  stop: Shutdown,
+) {
+  spawn_local(async move {
+    // The blocked-scope set of one core is tiny, so a flat list keeps the
+    // bookkeeping trivial and needs no hash dependency in this crate.
+    let mut opened_li: Vec<(MetaScope, MetaFeedSlot)> = Vec::new();
+    loop {
+      let mut seen_li: Vec<MetaScope> = Vec::new();
+      for handle in handle_li.iter() {
+        for key in handle.blocked_scope_li() {
+          if !seen_li.contains(&key) {
+            seen_li.push(key);
+          }
+        }
+      }
+      let mut closing_li = Vec::new();
+      for (key, slot) in &mut opened_li {
+        if seen_li.contains(key) {
+          slot.idle_tick = 0;
+        } else {
+          slot.idle_tick = slot.idle_tick.saturating_add(1);
+          if slot.idle_tick >= META_FEED_IDLE_TICK {
+            closing_li.push(*key);
+          }
+        }
+      }
+      for key in closing_li {
+        if let Some(pos) = opened_li.iter().position(|(held, _)| *held == key) {
+          let (_, slot) = opened_li.swap_remove(pos);
+          slot.shutdown.trigger();
+        }
+      }
+      for key in &seen_li {
+        if opened_li.iter().any(|(held, _)| held == key) {
+          continue;
+        }
+        let (tenant_id, db_id) = *key;
+        let Some(start_ts) = current_tso(&cluster, &stop).await else {
+          return;
+        };
+        let child = child_shutdown(&stop);
+        opened_li.push((
+          *key,
+          MetaFeedSlot {
+            shutdown: child.clone(),
+            idle_tick: 0,
+          },
+        ));
+        spawn_feed_task(
+          Rc::clone(&cluster),
+          FeedScope::Meta { tenant_id, db_id },
+          Rc::clone(&handle_li),
+          node_id,
+          &child,
+          start_ts,
+        );
+      }
+      if let Either::Left(()) = select(stop.wait(), sleep(CDC_SCOPE_REFRESH)).await {
+        return;
+      }
     }
   });
 }
@@ -391,7 +554,7 @@ fn spawn_feed_task(
 /// actually holds a blocked consumer. Every committed change is applied to
 /// every listener handle of the core, so a plaintext and a TLS listener share
 /// one state instead of pulling two full keyspace streams.
-async fn spawn_cdc_consumer(
+fn spawn_cdc_consumer(
   scope: &ModuleScope,
   handle_li: Vec<ValkeyCdcHandle>,
   node_id: u64,
@@ -401,60 +564,33 @@ async fn spawn_cdc_consumer(
     log::warn!("valkey CDC consumer has no resolved cluster runtime");
     return;
   };
-  let worker_stop = stop.clone();
-  let Some(client) = cluster.keyspace().engine(EngineKind::Valkey) else {
-    log::warn!("valkey CDC consumer has no data keyspace");
-    return;
-  };
-  let start_ts = match client.tso().await {
-    Ok(ts) => ts,
-    Err(err) => {
-      log::warn!("valkey CDC consumer could not read its start timestamp: {err}");
-      return;
-    }
-  };
   let handle_li = Rc::new(handle_li);
-  for scope in [
-    FeedScope::Sys,
-    FeedScope::Pubsub,
-    FeedScope::Script,
-    FeedScope::Func,
-  ] {
-    spawn_feed_task(
+  let worker_stop = stop.clone();
+  spawn_local(async move {
+    let Some(start_ts) = current_tso(&cluster, &worker_stop).await else {
+      return;
+    };
+    for feed_scope in [
+      FeedScope::Sys,
+      FeedScope::Pubsub,
+      FeedScope::Script,
+      FeedScope::Func,
+    ] {
+      spawn_feed_task(
+        Rc::clone(&cluster),
+        feed_scope,
+        Rc::clone(&handle_li),
+        node_id,
+        &worker_stop,
+        start_ts,
+      );
+    }
+    spawn_meta_coordinator(
       Rc::clone(&cluster),
-      scope,
       Rc::clone(&handle_li),
       node_id,
-      stop,
-      start_ts,
+      worker_stop.clone(),
     );
-  }
-  let coordinator_handle_li = Rc::clone(&handle_li);
-  spawn_local(async move {
-    let mut opened_li: Vec<(TenantId, DatabaseId)> = Vec::new();
-    loop {
-      for handle in coordinator_handle_li.iter() {
-        for (tenant_id, db_id) in handle.blocked_scope_li() {
-          if !opened_li
-            .iter()
-            .any(|(held_tid, held_db)| *held_tid == tenant_id && *held_db == db_id)
-          {
-            opened_li.push((tenant_id, db_id));
-            spawn_feed_task(
-              Rc::clone(&cluster),
-              FeedScope::Meta { tenant_id, db_id },
-              Rc::clone(&coordinator_handle_li),
-              node_id,
-              &worker_stop,
-              start_ts,
-            );
-          }
-        }
-      }
-      if let Either::Left(()) = select(worker_stop.wait(), sleep(CDC_SCOPE_REFRESH)).await {
-        return;
-      }
-    }
   });
 }
 

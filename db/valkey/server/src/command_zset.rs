@@ -89,7 +89,7 @@ async fn cmd_zincrby<B: KvClient + 'static>(
   match handle.zincrby(key, member, delta).await {
     Ok(score) => {
       ctx.add_written(member.len().saturating_add(8));
-      wake_pop_waiter(ctx, key);
+      wake_pop_waiter(ctx, key)?;
       sink.bulk(Some(format_f64(score).as_bytes()))?;
       Ok(true)
     }
@@ -251,7 +251,7 @@ async fn cmd_zadd<B: KvClient + 'static>(
           .map(|item| item.member.len().saturating_add(8))
           .sum();
         ctx.add_written(written);
-        wake_pop_waiter(ctx, key);
+        wake_pop_waiter(ctx, key)?;
       }
       if cfg.incr {
         match out.score {
@@ -670,12 +670,15 @@ async fn run_empty_zrange<B: KvClient + 'static>(
 }
 
 /// Wakes one blocked sorted-set consumer after a store-level insert.
-pub(crate) fn wake_pop_waiter<B: KvClient + 'static>(ctx: &StoreCtx<'_, B>, key: &[u8]) {
-  if let Ok(queue) = ctx.open_queue() {
-    queue.on_watch_event(&WatchEvent {
-      payload: WatchPayload::Key(key.to_vec()),
-      resolved_ts: Tso::ZERO,
-      kind: WatchKind::BlockingList,
-    });
-  }
+pub(crate) fn wake_pop_waiter<B: KvClient + 'static>(
+  ctx: &StoreCtx<'_, B>,
+  key: &[u8],
+) -> Result<()> {
+  let queue = ctx.open_queue()?;
+  queue.on_watch_event(&WatchEvent {
+    payload: WatchPayload::Key(key.to_vec()),
+    resolved_ts: Tso::ZERO,
+    kind: WatchKind::BlockingList,
+  })?;
+  Ok(())
 }

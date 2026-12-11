@@ -472,11 +472,11 @@ fn stream_watch_event_wakes_a_blocked_reader() {
     resolved_ts: Tso::ZERO,
     kind: WatchKind::StreamRead,
   };
-  assert_eq!(queue.on_watch_event(&event), 1);
+  assert_eq!(queue.on_watch_event(&event).expect("watch wake"), 1);
   assert_eq!(queue.blocked_cnt(), 0);
   let other = WatchEvent {
     kind: WatchKind::Generic,
     ..event
   };
-  assert_eq!(queue.on_watch_event(&other), 0);
+  assert_eq!(queue.on_watch_event(&other).expect("ignored kind"), 0);
 }

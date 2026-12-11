@@ -65,7 +65,7 @@ pub use auth::{
 pub use backend::{ActiveSessionTable, TiKvClient, ValkeyBackend};
 pub use bootstrap::{ValkeyBootstrapReq, bootstrap_default_valkey, seed_tenant_id};
 pub use cdc_consumer::{
-  CDC_FEED_IDLE, CdcBatch, CdcRow, CdcRowFeed, DATA_CDC_RANGE_LI, apply_cdc_batch,
+  CDC_FEED_IDLE, CdcBatch, CdcDrainOutcome, CdcRow, CdcRowFeed, DATA_CDC_RANGE_LI, apply_cdc_batch,
   consume_cdc_row_feed, meta_cdc_range,
 };
 pub use cdc_handle::ValkeyCdcHandle;

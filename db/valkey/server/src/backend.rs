@@ -36,20 +36,37 @@ pub(crate) struct ActiveSession {
 }
 
 /// Per-core active session registry used by `CLIENT KILL`.
+///
+/// The table also owns the connection sequence of its reactor. Every listener
+/// sharing one table (plaintext and TLS of the same core) allocates from the
+/// same sequence, so their wire `client_id` values never collide.
 #[derive(Default)]
-pub struct ActiveSessionTable(RefCell<HashMap<u64, ActiveSession>>);
+pub struct ActiveSessionTable {
+  session: RefCell<HashMap<u64, ActiveSession>>,
+  seq: Cell<u64>,
+}
 
 impl ActiveSessionTable {
   /// Creates an empty session registry.
   #[must_use]
   pub fn new() -> Self {
-    Self(RefCell::new(HashMap::new()))
+    Self::default()
+  }
+
+  /// Allocates the next strictly increasing connection sequence of this core.
+  ///
+  /// The counter starts at one, so zero stays reserved as the invalid wire id.
+  #[inline]
+  pub fn next_seq(&self) -> u64 {
+    let seq = self.seq.get().wrapping_add(1).max(1);
+    self.seq.set(seq);
+    seq
   }
 
   /// Registers one active connection's kill handle.
   pub(crate) fn register(&self, session: &ValkeySession, abort: AbortSource) {
     let (tenant_name, user) = active_identity(session);
-    self.0.borrow_mut().insert(
+    self.session.borrow_mut().insert(
       session.client_id,
       ActiveSession {
         tenant_id: session.tenant_id(),
@@ -62,7 +79,7 @@ impl ActiveSessionTable {
 
   /// Refreshes tracked tenant/user metadata after `AUTH` or `HELLO AUTH`.
   pub(crate) fn sync(&self, session: &ValkeySession) {
-    if let Some(entry) = self.0.borrow_mut().get_mut(&session.client_id) {
+    if let Some(entry) = self.session.borrow_mut().get_mut(&session.client_id) {
       let (tenant_name, user) = active_identity(session);
       entry.tenant_id = session.tenant_id();
       entry.tenant_name = tenant_name;
@@ -72,7 +89,7 @@ impl ActiveSessionTable {
 
   /// Removes one closed or parked connection from active tracking.
   pub(crate) fn remove(&self, client_id: u64) {
-    self.0.borrow_mut().remove(&client_id);
+    self.session.borrow_mut().remove(&client_id);
   }
 
   /// Kills one active connection by wire `client_id` inside `tenant_id`.
@@ -81,7 +98,7 @@ impl ActiveSessionTable {
   /// identifier from another tenant can never abort this connection even if it
   /// reaches the owning core.
   pub(crate) fn kill_by_id(&self, tenant_id: TenantId, client_id: u64) -> u64 {
-    let mut map = self.0.borrow_mut();
+    let mut map = self.session.borrow_mut();
     let matches = map
       .get(&client_id)
       .is_some_and(|entry| entry.tenant_id == tenant_id);
@@ -103,7 +120,7 @@ impl ActiveSessionTable {
     user: &str,
     skip_client_id: Option<u64>,
   ) -> u64 {
-    let mut map = self.0.borrow_mut();
+    let mut map = self.session.borrow_mut();
     let mut killed = 0_u64;
     map.retain(|&id, entry| {
       if Some(id) != skip_client_id
@@ -123,13 +140,13 @@ impl ActiveSessionTable {
   /// Number of live connections tracked on this core.
   #[must_use]
   pub fn len(&self) -> usize {
-    self.0.borrow().len()
+    self.session.borrow().len()
   }
 
   /// Whether no connection is tracked on this core.
   #[must_use]
   pub fn is_empty(&self) -> bool {
-    self.0.borrow().is_empty()
+    self.session.borrow().is_empty()
   }
 }
 

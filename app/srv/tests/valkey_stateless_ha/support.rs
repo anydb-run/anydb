@@ -1,6 +1,13 @@
 //! Shared fixtures and the production-shaped CDC consumer of the HA suite.
 
-use core::{fmt::Display, future::Future, slice, str, time::Duration};
+use core::{
+  fmt::Display,
+  future::{Future, poll_fn},
+  pin::pin,
+  slice, str,
+  task::Poll,
+  time::Duration,
+};
 use std::{
   io,
   net::{Ipv4Addr, SocketAddr},
@@ -38,6 +45,7 @@ type SimRuntime = CoreClusterRuntime<MockTiKvClient, MockCluster, MockCdcFeed>;
 pub struct Peer {
   pub addr: SocketAddr,
   pub stop: Shutdown,
+  pub cdc: ValkeyCdcHandle<MockTiKvClient>,
 }
 /// Minimal RESP reply used by the assertions of this suite.
 #[derive(Debug, PartialEq, Eq)]
@@ -107,6 +115,39 @@ pub fn decode_one(raw: &[u8]) -> Frame {
 /// Maps one hio transport failure onto the suite error.
 pub fn io_error(err: impl Display) -> BaseError {
   BaseError::Io(io::Error::other(err.to_string()))
+}
+
+/// Drives two futures to completion while interleaving their await points.
+///
+/// The deterministic runtime never runs two spawned peers in lock step, so a
+/// concurrency test joins the two command futures itself.
+pub async fn join2<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
+  let mut a = pin!(a);
+  let mut b = pin!(b);
+  let mut a_out = None;
+  let mut b_out = None;
+  poll_fn(|cx| {
+    if a_out.is_none()
+      && let Poll::Ready(value) = a.as_mut().poll(cx)
+    {
+      a_out = Some(value);
+    }
+    if b_out.is_none()
+      && let Poll::Ready(value) = b.as_mut().poll(cx)
+    {
+      b_out = Some(value);
+    }
+    if a_out.is_some() && b_out.is_some() {
+      Poll::Ready(())
+    } else {
+      Poll::Pending
+    }
+  })
+  .await;
+  (
+    a_out.expect("first joined future completed"),
+    b_out.expect("second joined future completed"),
+  )
 }
 pub async fn recv_frame(stream: &mut TcpStream, buf: &mut Vec<u8>) -> TestResult<Vec<u8>> {
   loop {
@@ -292,7 +333,8 @@ fn spawn_feed(
       sys: matches!(scope, Scope::Sys),
       node_id: cdc.node_id(),
     };
-    let _ = consume_cdc_row_feed(&mut feed, slice::from_ref(&cdc), &stop).await;
+    let mut resume_ts = Tso::new(start_ts);
+    let _ = consume_cdc_row_feed(&mut feed, slice::from_ref(&cdc), &stop, &mut resume_ts).await;
   });
 }
 /// Runs the production-shaped consumer of one peer.
@@ -410,12 +452,11 @@ pub async fn build_peer(
     .with_core_id(core_id);
   Ok((server, runtime, start_ts))
 }
-/// Starts one built peer listener and its CDC consumer.
-pub fn spawn_peer(
-  server: ValkeyServer<MockTiKvClient>,
-  runtime: Rc<SimRuntime>,
-  start_ts: u64,
-) -> TestResult<Peer> {
+/// Starts one built peer listener without its CDC consumer.
+///
+/// The isolated peer keeps the handle, so a test can simulate a broken feed
+/// and drive `mark_resync` by hand.
+pub fn spawn_peer_isolated(server: ValkeyServer<MockTiKvClient>) -> TestResult<Peer> {
   let core = current_net_core();
   let listener = NetListener::bind_tcp(core, (Ipv4Addr::LOCALHOST, 0), ListenerCfg::default())
     .map_err(|err| BaseError::Io(io::Error::other(err.to_string())))?;
@@ -429,12 +470,26 @@ pub fn spawn_peer(
   cfg.idle_park_delay = Duration::from_secs(5);
   let mut core_srv = CoreServer::build(listener, server, hook, cfg, stop.clone())
     .map_err(|err| BaseError::Io(io::Error::other(err.to_string())))?;
-  spawn_consumer(Rc::clone(&runtime), cdc.clone(), stop.clone(), start_ts);
   spawn_local(async move {
     let _ = core_srv.run().await;
   });
-  drop(cdc);
-  Ok(Peer { addr, stop })
+  Ok(Peer { addr, stop, cdc })
+}
+
+/// Starts one built peer listener and its CDC consumer.
+pub fn spawn_peer(
+  server: ValkeyServer<MockTiKvClient>,
+  runtime: Rc<SimRuntime>,
+  start_ts: u64,
+) -> TestResult<Peer> {
+  let peer = spawn_peer_isolated(server)?;
+  spawn_consumer(
+    Rc::clone(&runtime),
+    peer.cdc.clone(),
+    peer.stop.clone(),
+    start_ts,
+  );
+  Ok(peer)
 }
 /// Builds and starts one peer.
 pub async fn spawn_node(cluster: &MockCluster, node_id: u64, core_id: u32) -> TestResult<Peer> {

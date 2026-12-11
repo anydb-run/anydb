@@ -128,7 +128,9 @@ async fn high_node_client_kill_reaches_the_exact_peer() {
   assert_eq!(u64::from(signal.pid), client_id & u64::from(u32::MAX));
   // The row addresses node B only; node A never consumes its own signal.
   assert_eq!(
-    cdc_b.apply_cdc_change(&put_change(key.clone(), value.clone())),
+    cdc_b
+      .apply_cdc_change(&put_change(key.clone(), value.clone()))
+      .expect("cancel signal apply"),
     1
   );
   assert!(

@@ -5,6 +5,7 @@ use std::io::Error as IoError;
 
 use anydb_base::Error as BaseError;
 use anydb_valkey_proto::Error as RespError;
+use anydb_valkey_queue::Error as QueueError;
 use anydb_valkey_search::Error as SearchError;
 use anydb_valkey_store::Error as StoreError;
 use thiserror::Error;
@@ -49,6 +50,13 @@ pub enum Error {
 
 /// Result alias for Valkey server operations.
 pub type Result<T> = CoreResult<T, Error>;
+
+impl From<QueueError> for Error {
+  /// Carries a queue boundary failure, including a lost cross-core wake.
+  fn from(err: QueueError) -> Self {
+    Self::Io(IoError::other(err))
+  }
+}
 
 impl From<hio::IoError> for Error {
   /// Carries a cross-core wake failure through the transport error slot.

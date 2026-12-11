@@ -107,18 +107,22 @@ fn remote_sleep_gate_wakes_a_parked_inbox() {
 #[test]
 fn watch_event_routes_only_blocking_list_keys() {
   let inbox = KeyWakeInbox::new();
-  assert!(inbox.apply_watch_event(&watch_event(b"q")));
+  assert!(
+    inbox
+      .apply_watch_event(&watch_event(b"q"))
+      .expect("local wake")
+  );
   assert!(inbox.has_pending());
   let other = WatchEvent {
     kind: WatchKind::Generic,
     ..watch_event(b"q")
   };
-  assert!(!inbox.apply_watch_event(&other));
+  assert!(!inbox.apply_watch_event(&other).expect("ignored kind"));
   let stream = WatchEvent {
     kind: WatchKind::StreamRead,
     ..watch_event(b"s")
   };
-  assert!(inbox.apply_watch_event(&stream));
+  assert!(inbox.apply_watch_event(&stream).expect("stream wake"));
 }
 
 thread_local! {

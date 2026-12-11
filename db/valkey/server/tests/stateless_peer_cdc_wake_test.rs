@@ -142,7 +142,12 @@ async fn cdc_event_wakes_cross_peer_blpop() {
         resolved_ts: Tso::ZERO,
         kind: WatchKind::BlockingList,
       };
-      assert_eq!(cdc_a.apply_watch_event(&event), 1);
+      assert_eq!(
+        cdc_a
+          .apply_watch_event(&event)
+          .expect("cdc watch wake must reach the waiter"),
+        1
+      );
       push
     },
   )
