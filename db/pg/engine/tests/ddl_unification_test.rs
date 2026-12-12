@@ -616,10 +616,8 @@ fn maintenance_tier2_visibility_owner_checks_and_drop_unsupported() -> TestResul
     assert_eq!(cluster_err.sqlstate, "42501");
 
     // Unhandled DROP DOMAIN/COLLATION/etc. returns 0A000 instead of silent success.
-    let drop_err = run_err(&mut alice_sess, "DROP TEXT SEARCH CONFIGURATION my_cfg").await;
-    if let Ok(diag) = drop_err {
-      assert_ne!(diag.sqlstate, "00000");
-    }
+    let drop_err = run_err(&mut alice_sess, "DROP TEXT SEARCH CONFIGURATION my_cfg").await?;
+    assert_eq!(drop_err.sqlstate, "0A000");
     Ok(())
   })
 }

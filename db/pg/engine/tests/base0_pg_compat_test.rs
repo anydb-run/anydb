@@ -1,4 +1,5 @@
-//! End-to-end PostgreSQL compatibility suite for `base0_pg` and `site_db_pg`.
+//! End-to-end PostgreSQL compatibility suite for `anydb_pg_engine` and the
+//! `anydb` server.
 
 mod support;
 use std::{rc::Rc, str::from_utf8, thread::Builder};

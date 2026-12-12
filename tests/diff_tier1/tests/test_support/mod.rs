@@ -219,12 +219,11 @@ fn resolve_keyspace(cluster: &MockCluster, cfg: &AnyDbConfig) -> Result<Keyspace
   }
   match cluster.codec(&cfg.keyspace) {
     Ok(codec) => Ok(codec),
-    Err(err) if cfg.auto_create_keyspace => {
+    Err(_) if cfg.auto_create_keyspace => {
       let meta = cluster.add_keyspace(&cfg.keyspace);
       let raw = meta.id.unwrap_or(1).max(1);
       let id = KeyspaceId::new(raw.min(0x00FF_FFFF))
         .map_err(|err| TestError::Message(format!("invalid keyspace id: {err}")))?;
-      let _ = err;
       Ok(KeyspaceCodec::new(id, &meta.name))
     }
     Err(err) => Err(TestError::Kv(err)),
