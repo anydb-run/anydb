@@ -10,6 +10,7 @@ use anydb_base::{
 use anydb_engine_spi::{ConnLease, SessionIdentity, UsageSinkSpi};
 use anydb_usage::UsageSink;
 use anydb_valkey_proto::RespVersion;
+use anydb_valkey_repl::ReplSession;
 use hipstr::LocalHipStr;
 use itoa::Buffer as ItoaBuffer;
 
@@ -46,6 +47,28 @@ const IDLE_FLAG_AUTH_REQUIRED: u8 = 1 << 0;
 const IDLE_FLAG_TLS: u8 = 1 << 1;
 /// Fixed width of one idle overlay, before the optional stamp, SNI and name.
 const IDLE_OVERLAY_FIXED_BYTE: usize = 84;
+
+/// Attached state of one outbound replica transport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReplAttach {
+  /// Next backlog byte the transport must send.
+  pub(crate) offset: u64,
+  /// Whether the transport still owes a full RDB snapshot.
+  pub(crate) full: bool,
+  /// Snapshot watermark of the full resync, zero for a partial one.
+  pub(crate) snapshot_ts: u64,
+  /// Whether the transport expects a `+FULLRESYNC` status line.
+  pub(crate) announce: bool,
+}
+
+/// Outbound replication handshake negotiated by one connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReplLink {
+  /// Per-connection `REPLCONF` state.
+  pub(crate) session: ReplSession,
+  /// Attached stream state, set once `PSYNC` or `SYNC` succeeded.
+  pub(crate) attach: Option<ReplAttach>,
+}
 
 /// Per-session bookkeeping of the ACL scans that fed the current policy.
 #[derive(Debug, Clone, Copy, Default)]
@@ -128,6 +151,8 @@ pub struct ValkeySession {
   pub lease: Option<ConnLease>,
   /// Handshake dedup stamp and policy scan watermark.
   pub(crate) acl_sync: AclSyncClock,
+  /// Outbound replication handshake and attachment of this connection.
+  pub(crate) repl_link: Option<ReplLink>,
 }
 
 impl ValkeySession {
@@ -176,6 +201,7 @@ impl ValkeySession {
       node_id,
       lease: None,
       acl_sync: AclSyncClock::default(),
+      repl_link: None,
     }
   }
 

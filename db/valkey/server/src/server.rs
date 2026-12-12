@@ -16,6 +16,7 @@ use anydb_usage::UsageSender;
 use anydb_valkey_lua::SharedLuaEnv;
 use anydb_valkey_proto::{CmdArg, RespVersion};
 use anydb_valkey_queue::{FnWake, NoopWake};
+use anydb_valkey_repl::OutboundPlane;
 use anydb_valkey_store::{STRING_CHUNK_BYTES, ValkeyKeyspace};
 use getrandom::fill as fill_random;
 use hio::{
@@ -97,6 +98,8 @@ pub struct ValkeyServer<B: KvClient + 'static = TiKvClient, W: RemoteWake = Noop
   pub(crate) watch: Rc<RefCell<WatchStore>>,
   /// Per-tenant inbound replication links.
   pub(crate) repl: RefCell<ReplPlane>,
+  /// Outbound PSYNC streams of this core, shared with the CDC tap.
+  pub(crate) outbound: Rc<RefCell<OutboundPlane>>,
   /// Live sessions indexed by `client_id` for `CLIENT KILL`.
   pub(crate) active: Rc<ActiveSessionTable>,
   /// Key-value backend serving store commands and Lua `redis.call`.
@@ -308,6 +311,7 @@ impl<B: KvClient + 'static> ValkeyServer<B, NoopWake> {
       mesh_notify: Rc::new(Notify::new()),
       watch: Rc::new(RefCell::new(WatchStore::new())),
       repl: RefCell::new(ReplPlane::new()),
+      outbound: Rc::new(RefCell::new(OutboundPlane::new())),
       active: Rc::new(ActiveSessionTable::new()),
       backend,
       control,
@@ -669,6 +673,10 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
   /// Releases the reserved slot of one closed connection.
   pub(crate) async fn close_conn(&self, mut conn: ValkeyConn) {
     self.active.remove(conn.session.client_id);
+    self
+      .outbound
+      .borrow_mut()
+      .detach_client(conn.session.client_id);
     conn.session.flush_usage();
     if let Some(lease) = conn.lease.take() {
       let _ = self.auth.release_conn_lease(lease).await;

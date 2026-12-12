@@ -301,7 +301,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ProtocolServerSpi for ValkeyServer<B,
             conn.lease = Some(lease);
           }
         }
-        if control == SessionControl::Close || abort.is_aborted() || kill_tok.is_aborted() {
+        if control != SessionControl::Continue || abort.is_aborted() || kill_tok.is_aborted() {
           break;
         }
         match conn.wire.take_buffered_command() {
@@ -319,6 +319,13 @@ impl<B: KvClient + 'static, W: RemoteWake> ProtocolServerSpi for ValkeyServer<B,
         .session
         .add_usage(request_byte.saturating_add(reply_byte), 0, 0, cpu_total);
       if write.is_err() || control == SessionControl::Close {
+        self.close_conn(conn).await;
+        return RunOutcome::Closed;
+      }
+      if control == SessionControl::Replica {
+        // A replica transport ends with the socket; returning the outcome here
+        // keeps the driver's close path identical for every terminal state.
+        let _result = self.serve_replica(&mut conn, &abort, &kill_tok).await;
         self.close_conn(conn).await;
         return RunOutcome::Closed;
       }

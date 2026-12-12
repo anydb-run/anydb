@@ -29,10 +29,10 @@ use anydb_net::{CoreServer, CoreStat as ServerStat, NetListener, Shutdown, TlsMo
 use anydb_tenant::parse_acl_doc_key;
 use anydb_usage::UsageSender;
 use anydb_valkey_server::{
-  ActiveSessionTable, CdcBatch, CdcDrainOutcome, CdcRow, CdcRowFeed, DATA_CDC_RANGE_LI, PhysScope,
-  ValkeyAuth, ValkeyAuthPlane, ValkeyBackend, ValkeyBootstrapReq, ValkeyCdcHandle, ValkeyServer,
-  ValkeyTenantStore, ValkeyWakeMesh, bootstrap_default_valkey, consume_cdc_row_feed, core_cfg,
-  meta_cdc_range,
+  ActiveSessionTable, CDC_FEED_IDLE, CdcBatch, CdcDrainOutcome, CdcRow, CdcRowFeed,
+  DATA_CDC_RANGE_LI, PhysScope, ValkeyAuth, ValkeyAuthPlane, ValkeyBackend, ValkeyBootstrapReq,
+  ValkeyCdcHandle, ValkeyServer, ValkeyTenantStore, ValkeyWakeMesh, bootstrap_default_valkey,
+  consume_cdc_row_feed, core_cfg, meta_cdc_range,
   meta_codec::{db_map_cdc_range, decode_cancel_signal_tail},
 };
 use hio::{Either, net::current_net_core, select, spawn_local, time::sleep};
@@ -267,6 +267,62 @@ pub(crate) async fn spawn_listener_li(ctx: ModuleCtx<'_>) -> Result<Vec<Listener
     .map(|(_, server)| server.cdc_handle())
     .collect();
   spawn_cdc_consumer(scope, cdc_li, node_id, stop);
+  let outbound_tap_li: Vec<_> = listen_li
+    .iter()
+    .map(|(_, server)| server.outbound_tap())
+    .collect();
+  if let Some(cluster) = scope.valkey_plane.borrow().clone() {
+    let worker_stop = stop.clone();
+    spawn_local(async move {
+      let Some(mut resume_ts) = current_tso(&cluster, &worker_stop).await.map(Tso::new) else {
+        return;
+      };
+      loop {
+        let Ok(mut feed) = open_feed(&cluster, FeedScope::Repl, resume_ts.get()) else {
+          if let Either::Left(()) = select(
+            worker_stop.wait(),
+            sleep(Duration::from_millis(CDC_BACKOFF_MIN_MS)),
+          )
+          .await
+          {
+            return;
+          }
+          continue;
+        };
+        loop {
+          match select(worker_stop.wait(), feed.next()).await {
+            Either::Left(()) => {
+              feed.abort();
+              return;
+            }
+            Either::Right(Ok(Some(batch))) => {
+              for tap in &outbound_tap_li {
+                if let Err(err) = tap(batch.change_li.as_slice(), batch.resolved_ts.get()) {
+                  log::warn!("valkey outbound replication tap failed: {err}");
+                }
+              }
+              resume_ts = batch.resolved_ts.max(resume_ts);
+              if !batch.change_li.is_empty() {
+                continue;
+              }
+            }
+            Either::Right(Ok(None)) => {}
+            Either::Right(Err(_)) => {
+              feed.abort();
+              break;
+            }
+          }
+          if let Either::Left(()) = select(worker_stop.wait(), sleep(CDC_FEED_IDLE)).await {
+            feed.abort();
+            return;
+          }
+        }
+        if let Either::Left(()) = select(worker_stop.wait(), sleep(CDC_FEED_IDLE)).await {
+          return;
+        }
+      }
+    });
+  }
   for (addr, server) in listen_li {
     handle_li.push(spawn_listener(addr, server, stop, stat_li)?);
   }
@@ -286,6 +342,8 @@ enum FeedScope {
   Func,
   /// `SYS_VALKEY_DB_MAP` rotation rows.
   DbMap,
+  /// Whole data keyspace tap feeding outbound PSYNC streams.
+  Repl,
   /// Metadata rows of one physical database that holds a blocked consumer.
   Meta {
     tenant_id: TenantId,
@@ -338,6 +396,7 @@ impl<S: CdcFeedSpi> CdcRowFeed for ValkeyCdcFeed<S> {
             | FeedScope::Func
             | FeedScope::DbMap
             | FeedScope::Meta { .. } => true,
+            FeedScope::Repl => false,
           })
           .map(|change| CdcRow {
             key: change.key,
@@ -388,6 +447,15 @@ fn open_feed(
       let (begin, end) = db_map_cdc_range();
       cluster.open_key_range_cdc(EngineKind::Valkey, Tso::new(start_ts), begin, end)
     }
+    // The outbound PSYNC tap watches every logical data row; the projector of
+    // each exported scope drops the rows that belong to another tenant or
+    // database.
+    FeedScope::Repl => cluster.open_key_range_cdc(
+      EngineKind::Valkey,
+      Tso::new(start_ts),
+      Vec::new(),
+      vec![0xFF],
+    ),
     FeedScope::Meta { tenant_id, scope } => {
       let (begin, end) = meta_cdc_range(tenant_id, scope);
       cluster.open_key_range_cdc(EngineKind::Valkey, Tso::new(start_ts), begin, end)

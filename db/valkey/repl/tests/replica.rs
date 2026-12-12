@@ -5,8 +5,8 @@ use std::{cell::Cell, io, net::Ipv4Addr, rc::Rc};
 use anydb_engine_spi::CdcOrigin;
 use anydb_valkey_proto::{RespFrame, RespVersion, encode_vec};
 use anydb_valkey_repl::{
-  Error, ReplPos, ReplicaAction, ReplicaApply, ReplicaCfg, Result as ReplResult, replicaof_run,
-  source_tag,
+  Error, ReplPos, ReplicaAction, ReplicaApply, ReplicaCfg, Result as ReplResult, replica_connect,
+  replicaof_run, source_tag,
 };
 use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, ReadRentExt, WriteRentExt},
@@ -100,8 +100,9 @@ async fn replicaof_run_negotiates_over_tcp_and_applies_a_streamed_write() -> io:
     advanced: Rc::clone(&advanced),
   };
   let cfg = ReplicaCfg::new(addr.ip().to_string(), addr.port(), 7000);
+  let stream = replica_connect(&cfg, &token).await.expect("replica dial");
   let client = async move {
-    let result = replicaof_run(cfg, collector, &token).await;
+    let result = replicaof_run(cfg, stream, collector, &token).await;
     assert!(matches!(result, Err(Error::Canceled)));
     Ok::<(), io::Error>(())
   };
@@ -110,17 +111,6 @@ async fn replicaof_run_negotiates_over_tcp_and_applies_a_streamed_write() -> io:
   // checkpoint must advance to exactly its RESP length.
   assert_eq!(advanced.get(), command(&[b"SET", b"k", b"v"]).len() as u64);
   Ok(())
-}
-
-/// Applier that ignores every action.
-struct Noop;
-
-impl ReplicaApply for Noop {
-  async fn apply(&mut self, _action: ReplicaAction) -> ReplResult<()> {
-    Ok(())
-  }
-
-  fn advance(&mut self, _offset: u64) {}
 }
 
 #[hio::test]
@@ -163,8 +153,9 @@ async fn replicaof_run_resumes_from_the_checkpoint_offset_plus_one() -> io::Resu
     advanced: Rc::clone(&advanced),
   };
   let cfg = ReplicaCfg::new(addr.ip().to_string(), addr.port(), 7000).with_checkpoint(checkpoint);
+  let stream = replica_connect(&cfg, &token).await.expect("replica dial");
   let client = async move {
-    let result = replicaof_run(cfg, collector, &token).await;
+    let result = replicaof_run(cfg, stream, collector, &token).await;
     assert!(matches!(result, Err(Error::Canceled)));
     Ok::<(), io::Error>(())
   };
@@ -179,12 +170,12 @@ async fn replicaof_run_resumes_from_the_checkpoint_offset_plus_one() -> io::Resu
 }
 
 #[hio::test]
-async fn replicaof_run_returns_canceled_when_aborted_before_connect() -> io::Result<()> {
+async fn replica_connect_returns_canceled_when_aborted_before_connect() -> io::Result<()> {
   let source = AbortSource::new();
   source.abort();
   let cfg = ReplicaCfg::new("127.0.0.1", 1, 7000);
   let token = source.token();
-  let result = replicaof_run(cfg, Noop, &token).await;
+  let result = replica_connect(&cfg, &token).await;
   assert!(matches!(result, Err(Error::Canceled)));
   Ok(())
 }

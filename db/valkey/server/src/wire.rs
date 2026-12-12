@@ -219,6 +219,23 @@ impl ValkeyWire {
     self.io.flush().await.map_err(io_error)
   }
 
+  /// Writes one already encoded replication chunk and flushes it.
+  ///
+  /// # Errors
+  ///
+  /// Returns the transport failure.
+  pub async fn write_raw(&mut self, raw: Vec<u8>) -> Result<()> {
+    if raw.is_empty() {
+      return Ok(());
+    }
+    let len = u64::try_from(raw.len())
+      .map_err(|_| Error::Protocol("reply length overflows the byte counter"))?;
+    self.tx_byte = self.tx_byte.saturating_add(len);
+    let (res, _) = self.io.write_all(raw).await;
+    res.map_err(io_error)?;
+    self.io.flush().await.map_err(io_error)
+  }
+
   /// Takes the number of wire bytes written since the previous call.
   #[inline]
   pub fn take_tx_byte(&mut self) -> u64 {

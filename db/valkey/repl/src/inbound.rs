@@ -146,6 +146,8 @@ pub enum ReplicaAction {
   FullResync(ReplPos),
   /// The primary resumed the stream, optionally rotating the identifier.
   Continue(Option<[u8; REPL_ID_LEN]>),
+  /// The full-resync snapshot finished; incremental commands follow.
+  Streaming,
 }
 
 /// Snapshot payload form announced by the primary.
@@ -411,7 +413,7 @@ impl ReplicaClient {
         // that never arrives would stall a truncated snapshot, so the trailer
         // is validated now and a missing `EOF` record surfaces as corruption.
         if remaining == 0 {
-          self.finish_snapshot()?;
+          self.finish_snapshot(action_li)?;
           return Ok(true);
         }
         if self.input.is_empty() {
@@ -424,7 +426,7 @@ impl ReplicaClient {
         self.feed_rdb(&chunk, action_li)?;
         let left = remaining - take as u64;
         if left == 0 {
-          self.finish_snapshot()?;
+          self.finish_snapshot(action_li)?;
         } else {
           self.payload = Payload::Fixed(left);
         }
@@ -445,7 +447,7 @@ impl ReplicaClient {
           let trailing: Vec<u8> = self.diskless_buf[end + EOF_MARKER_LEN..].to_vec();
           self.diskless_buf.clear();
           self.feed_rdb(&body, action_li)?;
-          self.finish_snapshot()?;
+          self.finish_snapshot(action_li)?;
           self.input = trailing;
         } else {
           let keep = EOF_MARKER_LEN - 1;
@@ -497,7 +499,7 @@ impl ReplicaClient {
   }
 
   /// Validates the snapshot trailer and opens the incremental stream.
-  fn finish_snapshot(&mut self) -> Result<()> {
+  fn finish_snapshot(&mut self, action_li: &mut Vec<ReplicaAction>) -> Result<()> {
     self.decoder.finish()?;
     if self.decoder.buffered_byte() != 0 {
       return Err(Error::Corrupt);
@@ -505,6 +507,7 @@ impl ReplicaClient {
     self.payload = Payload::None;
     self.last_ack_offset = self.offset;
     self.state = ReplicaState::Stream;
+    action_li.push(ReplicaAction::Streaming);
     Ok(())
   }
 

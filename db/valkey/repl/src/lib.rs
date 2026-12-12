@@ -43,7 +43,9 @@ pub use inbound::{
   MAX_REPLICA_LINE_BYTES, ReplicaAction, ReplicaAuth, ReplicaCfg, ReplicaClient, ReplicaState,
   ReplicaWrite,
 };
-pub use outbound::{OutboundCfg, ValkeyCdcEncoder};
+pub use outbound::{
+  OutboundCfg, OutboundPlane, SNAPSHOT_PAGE_CNT, StoreSnapshotCursor, ValkeyCdcEncoder,
+};
 pub use psync::{
   MAX_REPL_ARG_BYTES, MAX_REPLICA_ADDRESS_BYTES, OutboundRepl, ReplCfg, ReplReply, ReplScope,
   ReplSession, Replica, ResyncPlan,
@@ -63,7 +65,7 @@ pub use rdb::{
   StreamPending, StreamRecord, ZSetItem, crc64, decode_dump_value, decode_snapshot,
   encode_dump_value, encode_snapshot,
 };
-pub use replica::{ReplicaApply, replicaof_run};
+pub use replica::{ReplicaApply, replica_connect, replicaof_run};
 pub use replid::{REPL_ID_ENTROPY_LEN, ReplIdentity, is_repl_id};
 pub use sink::{RespFrameBytes, ValkeyReplSink};
 pub use source::{
