@@ -433,6 +433,18 @@ version = "0.2.5"
 version = "0.8.66"
 features = ["derive"]
 
+# Wire-protocol authentication primitives. The MariaDB front end verifies the
+# native password plugins and the MariaDB Ed25519 signature with these audited
+# crates instead of carrying a private cryptographic implementation.
+[workspace.dependencies.sha1]
+version = "0.11.0"
+
+[workspace.dependencies.sha2]
+version = "0.11.3"
+
+[workspace.dependencies.ed25519-dalek]
+version = "2.2.0"
+
 # Maximum speed, minimum size. std/core are rebuilt from source with these
 # settings (see `[unstable] build-std` in .cargo/config.toml), so LTO reaches
 # into std instead of linking a prebuilt, unwind-enabled copy.

@@ -1,5 +1,7 @@
 //! Client command packets of the MariaDB text and prepared statement protocol.
 
+use core::str::from_utf8;
+
 use crate::{
   buf::{Reader, write_cstr, write_u32_le},
   error::{Error, Result},
@@ -81,10 +83,9 @@ impl<'a> Command<'a> {
         Ok(Self::Quit)
       }
       COM_INIT_DB => {
-        let mut r = Reader::new(body);
-        let database = r.cstr_str()?;
-        r.finish()?;
-        Ok(Self::InitDb(database))
+        // COM_INIT_DB carries the database name as `string<EOF>`, not a
+        // NUL terminated string.
+        Ok(Self::InitDb(from_utf8(body)?))
       }
       COM_QUERY => Ok(Self::Query(body)),
       COM_FIELD_LIST => {
@@ -125,7 +126,7 @@ impl<'a> Command<'a> {
       Self::Quit => out.push(COM_QUIT),
       Self::InitDb(database) => {
         out.push(COM_INIT_DB);
-        write_cstr(out, database.as_bytes())?;
+        out.extend_from_slice(database.as_bytes());
       }
       Self::Query(sql) => {
         out.push(COM_QUERY);

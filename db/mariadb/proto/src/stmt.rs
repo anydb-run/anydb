@@ -1,5 +1,9 @@
 //! `COM_STMT_EXECUTE` body with the NULL bitmap and binary parameters.
 
+use core::mem::size_of;
+
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, transmute};
+
 use crate::{
   buf::{Reader, write_u32_le},
   command::COM_STMT_EXECUTE,
@@ -7,6 +11,17 @@ use crate::{
   type_code::{PARAM_UNSIGNED, param_is_unsigned},
   value::{BinaryValue, param_type, param_unsigned},
 };
+
+/// Fixed little-endian head of a `COM_STMT_EXECUTE` body.
+#[repr(C)]
+#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+struct StmtExecuteHeadWire {
+  stmt_id: [u8; 4],
+  cursor_flag: u8,
+  iteration_count: [u8; 4],
+}
+
+const _: () = assert!(size_of::<StmtExecuteHeadWire>() == 9);
 
 /// Cursor type that returns the whole result set immediately.
 pub const CURSOR_TYPE_NO_CURSOR: u8 = 0;
@@ -45,10 +60,15 @@ impl<'a> StmtExecute<'a> {
   ///
   /// Returns an error for a truncated header, bitmap or type list.
   pub fn decode(body: &'a [u8], param_count: u16) -> Result<Self> {
-    let mut r = Reader::new(body);
-    let stmt_id = r.u32_le()?;
-    let cursor_flag = r.u8()?;
-    let iteration_count = r.u32_le()?;
+    let (head, after_head) =
+      StmtExecuteHeadWire::ref_from_prefix(body).map_err(|_| Error::Eof {
+        need: size_of::<StmtExecuteHeadWire>(),
+        got: body.len(),
+      })?;
+    let stmt_id = u32::from_le_bytes(head.stmt_id);
+    let cursor_flag = head.cursor_flag;
+    let iteration_count = u32::from_le_bytes(head.iteration_count);
+    let mut r = Reader::new(after_head);
     if param_count == 0 {
       r.finish()?;
       return Ok(Self {
@@ -113,9 +133,12 @@ impl<'a> StmtExecute<'a> {
   /// Returns an error when the stored bitmap or type list does not match the
   /// parameter count.
   pub fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
-    write_u32_le(out, self.stmt_id);
-    out.push(self.cursor_flag);
-    write_u32_le(out, self.iteration_count);
+    let head: [u8; size_of::<StmtExecuteHeadWire>()] = transmute!(StmtExecuteHeadWire {
+      stmt_id: self.stmt_id.to_le_bytes(),
+      cursor_flag: self.cursor_flag,
+      iteration_count: self.iteration_count.to_le_bytes(),
+    });
+    out.extend_from_slice(&head);
     if self.param_count == 0 {
       return Ok(());
     }

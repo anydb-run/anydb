@@ -16,7 +16,7 @@ use anydb_base::EngineKind;
 use anydb_net::{CoreStat as ServerStat, PID_NODE_MASK, Shutdown};
 #[cfg(feature = "oracle")]
 use anydb_net::{ListenerCfg, NetListener};
-#[cfg(any(feature = "valkey", feature = "oracle"))]
+#[cfg(any(feature = "mariadb", feature = "valkey", feature = "oracle"))]
 use anydb_net::{TlsAcceptorSlot, TlsSource};
 #[cfg(feature = "valkey")]
 use anydb_usage::UsageReceiver;
@@ -263,7 +263,7 @@ pub fn spawn_placeholder_tls_listener(
 }
 
 /// Builds the certificate source shared by every enabled engine.
-#[cfg(any(feature = "valkey", feature = "oracle"))]
+#[cfg(any(feature = "mariadb", feature = "valkey", feature = "oracle"))]
 fn tls_source(cfg: &DaemonCfg) -> Result<TlsSource> {
   match (&cfg.engine.tls_cert, &cfg.engine.tls_key) {
     (Some(cert), Some(key)) => Ok(TlsSource::pem(
@@ -280,7 +280,7 @@ fn tls_source(cfg: &DaemonCfg) -> Result<TlsSource> {
 ///
 /// The certificate material is identical across engines, so the SIGHUP reload
 /// watch is armed exactly once per scope and released with it.
-#[cfg(any(feature = "valkey", feature = "oracle"))]
+#[cfg(any(feature = "mariadb", feature = "valkey", feature = "oracle"))]
 pub fn tls_acceptor(cfg: &DaemonCfg, scope: &ModuleScope) -> Result<TlsAcceptorSlot> {
   let mut slot = scope.tls_slot.borrow_mut();
   if let Some(slot) = slot.as_ref() {
@@ -349,7 +349,7 @@ pub(crate) async fn spawn_module_listener_li(ctx: ServeCoreCtx<'_>) -> Result<Ve
             #[cfg(feature = "valkey")]
             wake_mesh: None,
           };
-          handle_li.extend(mariadb::spawn_listener_li(ctx)?);
+          handle_li.extend(mariadb::spawn_listener_li(ctx).await?);
           continue;
         }
         #[cfg(not(feature = "mariadb"))]

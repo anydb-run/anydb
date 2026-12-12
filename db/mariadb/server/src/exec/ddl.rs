@@ -81,7 +81,9 @@ pub(crate) async fn run<B: KvClient>(
       for table in table_li {
         let db = target_db(engine, session, table, budget).await?;
         let name = object_name_tail(table);
-        engine.drop_table(&db, name, *if_exists, budget).await?;
+        engine
+          .drop_table(session.identity.tenant_id, &db, name, *if_exists, budget)
+          .await?;
       }
     }
     DdlAction::Truncate { .. } => {}

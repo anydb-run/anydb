@@ -16,7 +16,7 @@ mod util;
 
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{PrivFlag, RoleId, TenantId, TimeoutBudget, UsageSlice};
+use anydb_base::{PrivFlag, RoleId, SqlType, TenantId, TimeoutBudget, UsageSlice};
 use anydb_catalog::DatabaseMeta;
 use anydb_exec::ddl_implicit_commit;
 use anydb_kv::KvClient;
@@ -40,6 +40,8 @@ use crate::{
 pub struct Outcome {
   /// Result column names.
   pub col_name_li: Vec<String>,
+  /// Result column types, parallel to `col_name_li`.
+  pub col_type_li: Vec<SqlType>,
   /// Result rows; `None` is SQL `NULL`.
   pub row_li: Vec<Vec<Option<Vec<u8>>>>,
   /// Whether the statement produced a result set.
@@ -128,13 +130,14 @@ pub(crate) async fn run<B: KvClient>(
           budget,
           abort,
         };
-        let (col_name_li, _, row_li) = select::materialize(&ctx, stmt).await?;
+        let (col_name_li, col_type_li, row_li) = select::materialize(&ctx, stmt).await?;
         let row_li = row_li
           .iter()
           .map(|row| row.iter().map(datum_raw).collect())
           .collect();
         Outcome {
           col_name_li,
+          col_type_li,
           row_li,
           has_row_set: true,
           affected_row_cnt: 0,
@@ -274,6 +277,10 @@ pub(crate) async fn use_database<B: KvClient>(
   name: &str,
 ) -> Result<()> {
   let engine = session.engine()?.clone();
+  let budget = session.statement_budget(Instant::now());
+  engine
+    .ensure_tenant(session.identity.tenant_id, budget)
+    .await?;
   let Some(db) = engine.database(session.identity.tenant_id, name) else {
     return Err(Error::from(SqlErr::new(
       1049,
@@ -302,6 +309,9 @@ async fn prepare<B: KvClient>(
   }
   let db = engine
     .ensure_database(session.identity.tenant_id, &name, budget)
+    .await?;
+  engine
+    .ensure_namespace(session.identity.tenant_id, &db, budget)
     .await?;
   session.identity.db_id = db.db_id;
   Ok((engine, db, budget))

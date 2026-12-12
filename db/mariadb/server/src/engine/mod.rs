@@ -7,16 +7,16 @@
 //! name table and identifier allocation of one listener.
 
 use core::{
-  cell::{Cell, Ref, RefCell, RefMut},
+  cell::{Ref, RefCell, RefMut},
   num::NonZeroU32,
   result::Result as CoreResult,
 };
 use std::rc::Rc;
 
-use anydb_autoid::{AutoIdCfg, BoundedAutoIdCache, TiKvAutoIdStore};
+use anydb_autoid::{AutoIdCfg, AutoIdErr, BoundedAutoIdCache, SysIdAllocator, TiKvAutoIdStore};
 use anydb_base::{
-  ColId, DatabaseId, IndexId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TenantId, TierPolicy,
-  TimeoutBudget, TimeoutCeiling,
+  ColId, DatabaseId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TenantId, TierPolicy,
+  TimeoutBudget, TimeoutCeiling, now_ms,
 };
 use anydb_catalog::{
   Catalog, ColumnMeta, ConstraintKind, ConstraintMeta, DatabaseMeta, EnumTypeMeta,
@@ -36,10 +36,6 @@ use hipstr::LocalHipStr;
 
 use crate::{acl::AclStore, error::Error};
 
-/// First physical table identifier accepted by the storage layer.
-const FIRST_PHYS_TABLE_ID: i64 = 1024;
-/// First catalog constraint identifier handed out by one listener.
-const FIRST_CONSTRAINT_OID: NonZeroU32 = NonZeroU32::MIN;
 /// Name of the implicit primary key of a table declared without one.
 pub(crate) const IMPLICIT_PK_NAME: &str = "_rowid";
 
@@ -142,6 +138,46 @@ impl Directory {
       .map(|(_, col)| *col)
   }
 
+  /// Adds one catalog database row and its implicit schema when absent.
+  fn ingest_database(&mut self, tenant_id: TenantId, meta: DatabaseMeta) {
+    let db_id = meta.db_id;
+    let schema_id = SchemaId::new(db_id.get());
+    if !self
+      .db_li
+      .iter()
+      .any(|(tenant, held)| *tenant == tenant_id && held.db_id == db_id)
+    {
+      self.db_li.push((tenant_id, meta.clone()));
+    }
+    if !self
+      .schema_li
+      .iter()
+      .any(|schema| schema.schema_id == schema_id)
+    {
+      self.schema_li.push(SchemaMeta {
+        schema_id,
+        db_id,
+        name: meta.name.clone(),
+        owner_role_id: RoleId::new(1),
+      });
+    }
+  }
+
+  /// Adds one catalog table row when absent.
+  fn ingest_table(&mut self, meta: TableMeta) {
+    if self
+      .table_li
+      .iter()
+      .any(|table| table.meta.table_id == meta.table_id)
+    {
+      return;
+    }
+    if let Some(col_id) = meta.identity_col {
+      self.auto_li.push((meta.table_id, col_id));
+    }
+    self.table_li.push(TableSnapshot::from_meta(meta));
+  }
+
   /// Removes every table of one database.
   fn remove_db(&mut self, db_id: DatabaseId) {
     self.schema_li.retain(|schema| schema.db_id != db_id);
@@ -154,110 +190,6 @@ impl Directory {
     self
       .auto_li
       .retain(|(table_id, _)| live_li.contains(table_id));
-  }
-}
-
-/// Read-only view filtered to one tenant.
-pub struct TenantCatalog<'a> {
-  dir: &'a Directory,
-  tenant_id: TenantId,
-}
-
-impl<'a> TenantCatalog<'a> {
-  /// Binds one directory snapshot to a tenant.
-  pub const fn new(dir: &'a Directory, tenant_id: TenantId) -> Self {
-    Self { dir, tenant_id }
-  }
-}
-
-impl CatalogView for TenantCatalog<'_> {
-  fn database_by_id(&self, db_id: DatabaseId) -> Option<&DatabaseMeta> {
-    self.dir.database_by_id(db_id)
-  }
-
-  fn database_by_name(&self, name: &str) -> Option<&DatabaseMeta> {
-    self.dir.database(self.tenant_id, name)
-  }
-
-  fn schema_by_name(&self, db_id: DatabaseId, name: &str) -> Option<&SchemaMeta> {
-    self
-      .dir
-      .schema_li
-      .iter()
-      .find(|schema| schema.db_id == db_id && schema.name.as_str() == name)
-  }
-
-  fn schema_by_id(&self, schema_id: SchemaId) -> Option<&SchemaMeta> {
-    self
-      .dir
-      .schema_li
-      .iter()
-      .find(|schema| schema.schema_id == schema_id)
-  }
-
-  fn table_by_name(&self, schema_id: SchemaId, name: &str) -> Option<&TableSnapshot> {
-    self.dir.table(schema_id, name)
-  }
-
-  fn table_by_name_fold(&self, schema_id: SchemaId, name: &str) -> Option<&TableSnapshot> {
-    self.dir.table_li.iter().find(|table| {
-      table.meta.schema_id == schema_id && table.meta.name.as_str().eq_ignore_ascii_case(name)
-    })
-  }
-
-  fn table_by_id(&self, table_id: TableId) -> Option<&TableSnapshot> {
-    self.dir.table_by_id(table_id)
-  }
-
-  fn view_by_name(&self, _schema_id: SchemaId, _name: &str) -> Option<&ViewMeta> {
-    None
-  }
-
-  fn sequence_by_name(&self, _schema_id: SchemaId, _name: &str) -> Option<&SequenceMeta> {
-    None
-  }
-
-  fn enum_by_name(&self, _schema_id: SchemaId, _name: &str) -> Option<&EnumTypeMeta> {
-    None
-  }
-
-  fn enum_by_oid(&self, _oid: u32) -> Option<&EnumTypeMeta> {
-    None
-  }
-
-  fn is_role_member(&self, _user: &str, _target_role: &str) -> bool {
-    false
-  }
-
-  fn resolve_plugin_func(
-    &self,
-    _schema: Option<&str>,
-    _name: &str,
-    _arg_ty_li: &[SqlType],
-  ) -> Option<PluginFuncDef> {
-    None
-  }
-
-  fn func_arg_name_li(
-    &self,
-    _schema: Option<&str>,
-    _name: &str,
-    _arg_cnt: usize,
-  ) -> Option<Vec<String>> {
-    None
-  }
-
-  fn plugin_op(
-    &self,
-    _symbol: &str,
-    _left_ty: Option<SqlType>,
-    _right_ty: SqlType,
-  ) -> Option<PluginOpDef> {
-    None
-  }
-
-  fn plugin_type(&self, _name: &str) -> Option<PluginTypeDef> {
-    None
   }
 }
 
@@ -287,12 +219,9 @@ pub struct MariaDbEngine<B: KvClient = TiKvClient> {
   acl: RefCell<AclStore>,
   catalog: Catalog<B>,
   auto_id: Rc<AutoIdCache<B>>,
+  /// Cluster-global identifier allocator over `SYS_AUTOID`.
+  sys_id: Rc<SysIdAllocator<TiKvAutoIdStore<B>>>,
   dir: RefCell<Directory>,
-  next_db: Cell<u64>,
-  next_table: Cell<u64>,
-  next_index: Cell<u64>,
-  next_constraint: Cell<NonZeroU32>,
-  next_phys: Cell<i64>,
 }
 
 impl<B: KvClient> MariaDbEngine<B> {
@@ -300,22 +229,23 @@ impl<B: KvClient> MariaDbEngine<B> {
   ///
   /// Returns `None` only when the catalog or the auto-id cache rejects its
   /// configuration.
-  pub fn try_from_backend(backend: B, auto_client: B) -> Option<Self> {
+  pub fn try_from_backend(backend: B, auto_client: B) -> Option<Self>
+  where
+    B: Clone,
+  {
     let catalog = Catalog::new(backend).ok()?;
-    let auto_store = TiKvAutoIdStore::new(auto_client);
+    let auto_store = TiKvAutoIdStore::new(auto_client.clone());
     let auto_id = Rc::new(AutoIdCache::new(
       BoundedAutoIdCache::new(auto_store, AutoIdCfg::default()).ok()?,
     ));
+    let sys_id =
+      Rc::new(SysIdAllocator::new(TiKvAutoIdStore::new(auto_client), AutoIdCfg::default()).ok()?);
     Some(Self {
       acl: RefCell::new(AclStore::new()),
       catalog,
       auto_id,
+      sys_id,
       dir: RefCell::new(Directory::default()),
-      next_db: Cell::new(1),
-      next_table: Cell::new(1),
-      next_index: Cell::new(1),
-      next_constraint: Cell::new(FIRST_CONSTRAINT_OID),
-      next_phys: Cell::new(FIRST_PHYS_TABLE_ID),
     })
   }
 
@@ -369,6 +299,80 @@ impl<B: KvClient> MariaDbEngine<B> {
     self.dir.borrow().database(tenant_id, name).cloned()
   }
 
+  /// Loads the database list of one tenant from the catalog on first touch.
+  ///
+  /// The load is a single point range scan over the tenant's database rows, so
+  /// a cold core observes the databases a peer already created.
+  ///
+  /// # Errors
+  ///
+  /// Returns the catalog failure of the database scan.
+  pub async fn ensure_tenant(&self, tenant_id: TenantId, budget: TimeoutBudget) -> SqlResult<()> {
+    let db_li = self
+      .catalog
+      .list_database_li(tenant_id, budget)
+      .await
+      .map_err(catalog_err)?;
+    let live_li: Vec<DatabaseId> = db_li.iter().map(|meta| meta.db_id).collect();
+    let mut dir = self.dir.borrow_mut();
+    let dropped_li: Vec<DatabaseId> = dir
+      .db_li
+      .iter()
+      .filter(|(tenant, meta)| *tenant == tenant_id && !live_li.contains(&meta.db_id))
+      .map(|(_, meta)| meta.db_id)
+      .collect();
+    for db_id in dropped_li {
+      dir.remove_db(db_id);
+    }
+    dir
+      .db_li
+      .retain(|(tenant, meta)| *tenant != tenant_id || live_li.contains(&meta.db_id));
+    for meta in db_li {
+      dir.ingest_database(tenant_id, meta);
+    }
+    Ok(())
+  }
+
+  /// Loads the table list of one database from the catalog on first touch.
+  ///
+  /// A cold core therefore observes the tables a peer already created, and a
+  /// hot core serves every name lookup from the resident snapshot.
+  ///
+  /// # Errors
+  ///
+  /// Returns the catalog failure of the table scan.
+  pub async fn ensure_namespace(
+    &self,
+    tenant_id: TenantId,
+    db: &DatabaseMeta,
+    budget: TimeoutBudget,
+  ) -> SqlResult<()> {
+    let pair_li = self
+      .catalog
+      .list_table_with_ext_li(tenant_id, db.db_id, budget)
+      .await
+      .map_err(catalog_err)?;
+    let live_li: Vec<TableId> = pair_li.iter().map(|(meta, _)| meta.table_id).collect();
+    let mut dir = self.dir.borrow_mut();
+    let dropped_li: Vec<TableId> = dir
+      .table_li
+      .iter()
+      .filter(|table| table.meta.db_id == db.db_id && !live_li.contains(&table.meta.table_id))
+      .map(|table| table.meta.table_id)
+      .collect();
+    dir
+      .table_li
+      .retain(|table| table.meta.db_id != db.db_id || live_li.contains(&table.meta.table_id));
+    dir
+      .auto_li
+      .retain(|(table_id, _)| !dropped_li.contains(table_id));
+    dir.ingest_database(tenant_id, db.clone());
+    for (meta, _ext) in pair_li {
+      dir.ingest_table(meta);
+    }
+    Ok(())
+  }
+
   /// Looks up one table of `db` by unqualified name.
   pub fn table(&self, db: &DatabaseMeta, name: &str) -> Option<TableMeta> {
     self
@@ -392,6 +396,10 @@ impl<B: KvClient> MariaDbEngine<B> {
     if let Some(existing) = self.database(tenant_id, name) {
       return Ok(existing);
     }
+    self.ensure_tenant(tenant_id, budget).await?;
+    if let Some(existing) = self.database(tenant_id, name) {
+      return Ok(existing);
+    }
     self.create_database(tenant_id, name, true, budget).await?;
     self
       .database(tenant_id, name)
@@ -410,6 +418,7 @@ impl<B: KvClient> MariaDbEngine<B> {
     if_not_exists: bool,
     budget: TimeoutBudget,
   ) -> SqlResult<()> {
+    self.ensure_tenant(tenant_id, budget).await?;
     if self.database(tenant_id, name).is_some() {
       if if_not_exists {
         return Ok(());
@@ -420,8 +429,11 @@ impl<B: KvClient> MariaDbEngine<B> {
         format!("Can't create database '{name}'; database exists"),
       ));
     }
-    let db_id = DatabaseId::new(self.next_db.get());
-    self.next_db.set(self.next_db.get().saturating_add(1));
+    let db_id = self
+      .sys_id
+      .next_database_id(now_ms(), budget)
+      .await
+      .map_err(auto_err)?;
     let schema_id = SchemaId::new(db_id.get());
     let meta = DatabaseMeta {
       pg_oid: 0,
@@ -501,6 +513,7 @@ impl<B: KvClient> MariaDbEngine<B> {
     if_exists: bool,
     budget: TimeoutBudget,
   ) -> SqlResult<()> {
+    self.ensure_tenant(tenant_id, budget).await?;
     let Some(meta) = self.database(tenant_id, name) else {
       if if_exists {
         return Ok(());
@@ -544,6 +557,7 @@ impl<B: KvClient> MariaDbEngine<B> {
       owner,
     } = *req;
     let schema_id = SchemaId::new(db.db_id.get());
+    self.ensure_namespace(tenant_id, db, budget).await?;
     if let Some(existing) = self.table(db, name) {
       if if_not_exists {
         return Ok(existing);
@@ -554,10 +568,17 @@ impl<B: KvClient> MariaDbEngine<B> {
         format!("Table '{name}' already exists"),
       ));
     }
-    let table_id = TableId::new(self.next_table.get());
-    self.next_table.set(self.next_table.get().saturating_add(1));
-    let phys_table_id = self.next_phys.get();
-    self.next_phys.set(phys_table_id.saturating_add(1));
+    let now = now_ms();
+    let table_id = self
+      .sys_id
+      .next_table_id(now, budget)
+      .await
+      .map_err(auto_err)?;
+    let phys_table_id = self
+      .sys_id
+      .next_phys_table_id(now, budget)
+      .await
+      .map_err(auto_err)?;
     let mut column_li = Vec::with_capacity(def.column_li.len().saturating_add(1));
     let mut by_name = Vec::with_capacity(def.column_li.len());
     for (slot, column) in def.column_li.iter().enumerate() {
@@ -573,9 +594,17 @@ impl<B: KvClient> MariaDbEngine<B> {
       column_li.push(meta);
       by_name.push((col_id, column.name.as_str()));
     }
+    // One OID per declared constraint covers every unique index and the
+    // primary key; the implicit primary key of a table without one takes the
+    // next slot.
+    let mut oid_li = Vec::with_capacity(def.constraint_li.len().saturating_add(2));
+    for _ in 0..def.constraint_li.len().saturating_add(2) {
+      oid_li.push(self.alloc_oid(tenant_id, db.db_id, budget).await?);
+    }
+    let mut oid_iter = oid_li.into_iter();
     let mut pk_col_li = primary_key_col_li(&def.constraint_li, &by_name);
-    let index_li = unique_index_li(&def.constraint_li, &by_name, self);
-    let mut constraint_li = primary_constraint(&def.constraint_li, &by_name, self)?;
+    let index_li = unique_index_li(&def.constraint_li, &by_name, &mut oid_iter)?;
+    let mut constraint_li = primary_constraint(&def.constraint_li, &by_name, &mut oid_iter)?;
     let mut auto_id_col = auto_col.and_then(|auto_name| {
       by_name
         .iter()
@@ -594,9 +623,12 @@ impl<B: KvClient> MariaDbEngine<B> {
       column_li.push(hidden);
       pk_col_li.push(col_id);
       auto_id_col = Some(col_id);
+      let pg_oid = oid_iter
+        .next()
+        .ok_or_else(|| SqlErr::internal("implicit primary key has no identifier"))?;
       constraint_li.push(ConstraintMeta {
         name: LocalHipStr::from("PRIMARY"),
-        pg_oid: self.alloc_constraint_oid()?,
+        pg_oid,
         kind: ConstraintKind::PrimaryKey,
         conenforced: true,
         conperiod: false,
@@ -618,7 +650,7 @@ impl<B: KvClient> MariaDbEngine<B> {
       replica_identity: ReplicaIdentity::Default,
       relallfrozen: 0,
       table_version: 1,
-      identity_col: None,
+      identity_col: auto_id_col,
       column_li,
       constraint_li,
       foreign_key_li: Vec::new(),
@@ -656,11 +688,13 @@ impl<B: KvClient> MariaDbEngine<B> {
   /// Returns `1146` when the table is missing and `if_exists` is unset.
   pub async fn drop_table(
     &self,
+    tenant_id: TenantId,
     db: &DatabaseMeta,
     name: &str,
     if_exists: bool,
     budget: TimeoutBudget,
   ) -> SqlResult<()> {
+    self.ensure_namespace(tenant_id, db, budget).await?;
     let Some(meta) = self.table(db, name) else {
       if if_exists {
         return Ok(());
@@ -689,26 +723,30 @@ impl<B: KvClient> MariaDbEngine<B> {
     Ok(())
   }
 
-  /// Allocates one index identifier.
-  fn next_index_id(&self) -> IndexId {
-    let id = self.next_index.get();
-    self.next_index.set(id.saturating_add(1));
-    IndexId::new(id)
-  }
-
-  /// Allocates one unique non-zero catalog constraint identifier.
-  fn alloc_constraint_oid(&self) -> SqlResult<NonZeroU32> {
-    let oid = self.next_constraint.get();
-    let next = oid
-      .checked_add(1)
-      .ok_or_else(|| SqlErr::internal("constraint identifier space exhausted"))?;
-    self.next_constraint.set(next);
-    Ok(oid)
+  /// Allocates one cluster-global user OID inside `(tenant_id, db_id)`.
+  async fn alloc_oid(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    budget: TimeoutBudget,
+  ) -> SqlResult<NonZeroU32> {
+    let oid = self
+      .sys_id
+      .next_oid(tenant_id, db_id, now_ms(), budget)
+      .await
+      .map_err(auto_err)?;
+    NonZeroU32::new(oid).ok_or_else(|| SqlErr::internal("allocated OID is zero"))
   }
 }
 
-/// Maps one catalog failure onto its native diagnostic.
+/// Maps one distributed identifier failure onto its native diagnostic.
+fn auto_err(err: AutoIdErr) -> SqlErr {
+  SqlErr::internal(format!("identifier allocation failed: {err}"))
+}
+
+mod dir;
 mod util;
 
+pub use dir::TenantCatalog;
 pub(crate) use util::object_name_tail;
 use util::*;

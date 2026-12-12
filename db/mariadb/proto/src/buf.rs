@@ -6,19 +6,23 @@ use crate::error::{Error, Result};
 
 /// Cursor over a borrowed message body.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Reader<'a> {
+pub struct Reader<'a> {
   buf: &'a [u8],
   pos: usize,
 }
 
 impl<'a> Reader<'a> {
+  /// Creates a cursor at the start of `buf`.
   #[inline]
-  pub(crate) const fn new(buf: &'a [u8]) -> Self {
+  #[must_use]
+  pub const fn new(buf: &'a [u8]) -> Self {
     Self { buf, pos: 0 }
   }
 
+  /// Bytes left after the cursor.
   #[inline]
-  pub(crate) fn remaining(&self) -> usize {
+  #[must_use]
+  pub fn remaining(&self) -> usize {
     self.buf.len() - self.pos
   }
 
@@ -32,8 +36,13 @@ impl<'a> Reader<'a> {
     self.buf.get(self.pos).copied()
   }
 
+  /// Takes the next `len` bytes.
+  ///
+  /// # Errors
+  ///
+  /// Returns [`Error::Eof`] when fewer than `len` bytes remain.
   #[inline]
-  pub(crate) fn take(&mut self, len: usize) -> Result<&'a [u8]> {
+  pub fn take(&mut self, len: usize) -> Result<&'a [u8]> {
     let rest = self.rest();
     let Some(head) = rest.get(..len) else {
       return Err(Error::Eof {
@@ -108,7 +117,12 @@ impl<'a> Reader<'a> {
 }
 
 /// Reads one length-encoded integer.
-pub(crate) fn read_lenenc_int(r: &mut Reader<'_>) -> Result<u64> {
+///
+/// # Errors
+///
+/// Returns [`Error::Eof`] for a truncated value and [`Error::BadLength`] for an
+/// illegal prefix.
+pub fn read_lenenc_int(r: &mut Reader<'_>) -> Result<u64> {
   let prefix = r.u8()?;
   match prefix {
     0x00..=0xfa => Ok(u64::from(prefix)),
@@ -151,7 +165,7 @@ pub(crate) fn read_lenenc_value<'a>(r: &mut Reader<'a>) -> Result<&'a [u8]> {
 }
 
 /// Writes one canonical length-encoded integer.
-pub(crate) fn write_lenenc_int(out: &mut Vec<u8>, value: u64) {
+pub fn write_lenenc_int(out: &mut Vec<u8>, value: u64) {
   if value < 0xfb {
     out.push(value as u8);
   } else if value <= u64::from(u16::MAX) {

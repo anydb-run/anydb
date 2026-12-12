@@ -1,24 +1,29 @@
 //! MariaDB command dispatch: text queries, prepared statements and the
 //! session surface built on the shared parser.
 
+//! MariaDB command dispatch: text queries, prepared statements and the
+//! session surface built on the shared parser.
+
+mod binary;
+
 use core::{str::from_utf8, time::Duration};
 use std::time::Instant;
 
-use anydb_base::{SchemaId, TimeoutKind};
+use anydb_base::{SchemaId, SqlType, TimeoutKind};
 use anydb_kv::KvClient;
 use anydb_mariadb_err::MariaDbDiag;
 use anydb_mariadb_parser::parse_native;
 use anydb_mariadb_proto::{
-  BinaryValue, COM_STMT_EXECUTE, ColumnDefinition41, Command, Error as ProtoError,
-  SERVER_STATUS_AUTOCOMMIT, SERVER_STATUS_IN_TRANS, SERVER_VERSION, StmtExecute, encode_binary_row,
-  encode_text_row, text_column,
+  COM_STMT_EXECUTE, ColumnDefinition41, Command, Error as ProtoError, SERVER_STATUS_AUTOCOMMIT,
+  SERVER_STATUS_IN_TRANS, SERVER_VERSION, StmtExecute, encode_binary_row, encode_text_row,
+  text_column, typed_column,
 };
 use anydb_sql_ir::{FromItem, IrExpr, IrStmt, SelectCore, SetExpr, ShowStmt};
+use binary::{binary_value, mysql_flag, mysql_type, param_literal};
 use exec::show::run;
 use hio::{Either, select, sync::AbortToken, time::sleep};
 
 use crate::{
-  engine::SqlErr,
   error::{Error, Result},
   exec::{self, Outcome, placeholder_pos_li, substitute_param_li},
   session::{MariaDbSession, Prepared},
@@ -268,7 +273,15 @@ async fn send_outcome<B: KvClient>(
     let column_li = outcome
       .col_name_li
       .iter()
-      .map(|name| text_column(name.as_bytes(), b"", b""))
+      .enumerate()
+      .map(|(idx, name)| {
+        let ty = outcome
+          .col_type_li
+          .get(idx)
+          .copied()
+          .unwrap_or(SqlType::Text);
+        typed_column(name.as_bytes(), mysql_type(ty), mysql_flag(ty))
+      })
       .collect::<Vec<_>>();
     send_result_set(wire, seq, &column_li, &outcome.row_li, binary, session).await
   } else {
@@ -281,6 +294,26 @@ async fn send_outcome<B: KvClient>(
   }
 }
 
+/// Loads the tenant and the current database namespace from the catalog.
+///
+/// A peer may have created the database or table this session names, so a cold
+/// core reads the resident rows once before the name lookups run.
+async fn load_session_namespace<B: KvClient>(session: &MariaDbSession<B>) -> Result<()> {
+  let engine = session.engine()?;
+  let tenant_id = session.identity.tenant_id;
+  let budget = session.statement_budget(Instant::now());
+  engine.ensure_tenant(tenant_id, budget).await?;
+  let name = session.database();
+  if name.is_empty() {
+    return Ok(());
+  }
+  let Some(db) = engine.database(tenant_id, name) else {
+    return Ok(());
+  };
+  engine.ensure_namespace(tenant_id, &db, budget).await?;
+  Ok(())
+}
+
 /// Serves one `SHOW` statement.
 async fn serve_show<B: KvClient>(
   wire: &mut MariaDbWire,
@@ -288,6 +321,7 @@ async fn serve_show<B: KvClient>(
   seq: u8,
   show: &ShowStmt,
 ) -> Result<Control> {
+  load_session_namespace(session).await?;
   match run(session, show) {
     Ok(outcome) => send_outcome(wire, seq, session, &outcome, false).await?,
     Err(err) => send_error(wire, seq, &err.diag()).await?,
@@ -313,6 +347,7 @@ async fn handle_prepare<B: KvClient>(
       return Ok(Control::Continue);
     }
   };
+  load_session_namespace(session).await?;
   let column_cnt = match stmt_li.first() {
     Some(IrStmt::Select(query)) => result_column_cnt(session, &query.body),
     _ => 0,
@@ -422,83 +457,6 @@ async fn handle_execute<B: KvClient>(
     Err(err) => send_error(wire, seq, &err.diag()).await?,
   }
   Ok(Control::Continue)
-}
-
-/// Renders one binary parameter as the SQL literal it substitutes.
-///
-/// Numeric parameters stay unquoted so a bound primary key, `WHERE` comparison
-/// or `LIMIT` keeps its numeric type; strings, bytes and temporal values are
-/// quoted, and `NULL` renders as the SQL keyword.
-fn param_literal(value: &BinaryValue<'_>) -> Result<Vec<u8>> {
-  match value {
-    BinaryValue::Null => Ok(b"NULL".to_vec()),
-    BinaryValue::Int(int) => Ok(int.to_string().into_bytes()),
-    BinaryValue::Uint(int) => Ok(int.to_string().into_bytes()),
-    BinaryValue::Float(float) => Ok(finite_literal(f64::from(*float))?.into_bytes()),
-    BinaryValue::Double(float) => Ok(finite_literal(*float)?.into_bytes()),
-    BinaryValue::Raw(raw) => Ok(quoted_literal(raw)),
-    BinaryValue::Date(date) => {
-      Ok(format!("'{:04}-{:02}-{:02}'", date.year, date.month, date.day).into_bytes())
-    }
-    BinaryValue::DateTime(temporal) => {
-      let mut out = format!(
-        "'{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-        temporal.year,
-        temporal.month,
-        temporal.day,
-        temporal.hour,
-        temporal.minute,
-        temporal.second
-      );
-      append_micro(&mut out, temporal.micro);
-      out.push('\'');
-      Ok(out.into_bytes())
-    }
-    BinaryValue::Time(time) => {
-      let hour_cnt = u64::from(time.day)
-        .saturating_mul(24)
-        .saturating_add(u64::from(time.hour));
-      let sign = if time.negative { "-" } else { "" };
-      let mut out = format!("'{sign}{hour_cnt:02}:{:02}:{:02}", time.minute, time.second);
-      append_micro(&mut out, time.micro);
-      out.push('\'');
-      Ok(out.into_bytes())
-    }
-  }
-}
-
-/// Renders one finite floating-point value as an unquoted SQL literal.
-fn finite_literal(value: f64) -> Result<String> {
-  if value.is_finite() {
-    Ok(value.to_string())
-  } else {
-    Err(Error::from(SqlErr::new(
-      1210,
-      "HY000",
-      "Incorrect arguments to mysqld_stmt_execute",
-    )))
-  }
-}
-
-/// Appends an optional six-digit fractional part.
-fn append_micro(out: &mut String, micro: u32) {
-  if micro != 0 {
-    out.push_str(&format!(".{micro:06}"));
-  }
-}
-
-/// Quotes one string or byte parameter with MariaDB escape rules.
-fn quoted_literal(raw: &[u8]) -> Vec<u8> {
-  let mut out = Vec::with_capacity(raw.len().saturating_add(2));
-  out.push(b'\'');
-  for byte in raw {
-    if *byte == b'\'' || *byte == b'\\' {
-      out.push(b'\\');
-    }
-    out.push(*byte);
-  }
-  out.push(b'\'');
-  out
 }
 
 /// Evaluates one query body into a column set and one row.
@@ -670,7 +628,9 @@ async fn send_prepare_ok<B: KvClient>(
     wire.write_packet(&body, next).await?;
     next = next.wrapping_add(1);
   }
-  if param_cnt > 0 {
+  // With CLIENT_DEPRECATE_EOF the metadata blocks are not terminated at all;
+  // the prepare response already carries the column and parameter counts.
+  if param_cnt > 0 && !session.client_deprecate_eof {
     wire
       .write_packet(&eof_payload(status(session)), next)
       .await?;
@@ -683,7 +643,7 @@ async fn send_prepare_ok<B: KvClient>(
     wire.write_packet(&body, next).await?;
     next = next.wrapping_add(1);
   }
-  if column_cnt > 0 {
+  if column_cnt > 0 && !session.client_deprecate_eof {
     wire
       .write_packet(&eof_payload(status(session)), next)
       .await?;
@@ -712,16 +672,22 @@ async fn send_result_set<B: KvClient>(
     next = next.wrapping_add(1);
   }
   let status = status(session);
-  let terminator = result_terminator(status, session.client_deprecate_eof);
-  wire.write_packet(&terminator, next).await?;
-  next = next.wrapping_add(1);
+  // A peer that negotiated CLIENT_DEPRECATE_EOF omits the EOF after the column
+  // definitions and receives one OK as the trailing terminator instead.
+  if !session.client_deprecate_eof {
+    wire
+      .write_packet(&result_terminator(status, false), next)
+      .await?;
+    next = next.wrapping_add(1);
+  }
   for row in row_li {
     let mut body = Vec::new();
     if binary {
       let value_li = row
         .iter()
-        .map(|value| value.as_deref().map_or(BinaryValue::Null, BinaryValue::Raw))
-        .collect::<Vec<_>>();
+        .zip(column_li.iter())
+        .map(|(value, column)| binary_value(column, value.as_deref()))
+        .collect::<Result<Vec<_>>>()?;
       encode_binary_row(column_li, &value_li, &mut body)?;
     } else {
       let value_li = row.iter().map(Option::as_deref).collect::<Vec<_>>();

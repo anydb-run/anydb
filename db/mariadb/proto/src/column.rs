@@ -6,7 +6,7 @@ use crate::{
     write_u32_le,
   },
   error::{Error, Result},
-  type_code::MYSQL_TYPE_VAR_STRING,
+  type_code::{MYSQL_TYPE_VAR_STRING, is_string_type},
 };
 
 /// Fixed length marker every `ColumnDefinition41` carries.
@@ -179,6 +179,31 @@ pub fn text_column<'a>(
     column_length: 1024,
     column_type: MYSQL_TYPE_VAR_STRING,
     flag: 0,
+    decimal: 0,
+  }
+}
+
+/// Builds one result column with an explicit type code and flag bits.
+///
+/// String types keep the connection collation, while numeric and temporal
+/// columns carry the binary collation (`63`) like a native server.
+#[must_use]
+pub fn typed_column(name: &[u8], column_type: u8, flag: u16) -> ColumnDefinition41<'_> {
+  ColumnDefinition41 {
+    catalog: b"def",
+    schema: b"",
+    table: b"",
+    org_table: b"",
+    name,
+    org_name: name,
+    character_set: if is_string_type(column_type) {
+      0x002d
+    } else {
+      0x003f
+    },
+    column_length: 1024,
+    column_type,
+    flag,
     decimal: 0,
   }
 }

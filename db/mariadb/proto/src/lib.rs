@@ -9,14 +9,14 @@
 //! [`TextRow`], [`BinaryRow`]).
 //!
 //! Authentication helpers implement `mysql_native_password`,
-//! `caching_sha2_password` and MariaDB `client_ed25519` with in-crate SHA-1,
-//! SHA-256, SHA-512 and Ed25519 code, so a session can verify a stored
-//! [`anydb_base::AuthCredential`] without leaving the core.
+//! `caching_sha2_password` and MariaDB `client_ed25519` over the audited
+//! `sha1`, `sha2` and `ed25519-dalek` crates, so a session can verify a stored
+//! [`anydb_base::AuthCredential`] without a private cryptographic code base.
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod auth;
-mod buf;
+pub mod buf;
 mod capability;
 mod column;
 mod command;
@@ -53,7 +53,7 @@ pub use column::{
   COLUMN_FLAG_ENUM, COLUMN_FLAG_MULTIPLE_KEY, COLUMN_FLAG_NO_DEFAULT_VALUE, COLUMN_FLAG_NOT_NULL,
   COLUMN_FLAG_NUM, COLUMN_FLAG_ON_UPDATE_NOW, COLUMN_FLAG_PRIMARY_KEY, COLUMN_FLAG_SET,
   COLUMN_FLAG_TIMESTAMP, COLUMN_FLAG_UNIQUE_KEY, COLUMN_FLAG_UNSIGNED, COLUMN_FLAG_ZEROFILL,
-  ColumnDefinition41, text_column,
+  ColumnDefinition41, text_column, typed_column,
 };
 pub use command::{
   COM_FIELD_LIST, COM_INIT_DB, COM_PING, COM_QUERY, COM_QUIT, COM_RESET_CONNECTION, COM_STMT_CLOSE,
@@ -69,8 +69,8 @@ pub use packet::{
   PacketSplitter, validate_payload_len,
 };
 pub use result::{
-  DEPRECATE_EOF_MIN_LEN, EOF_HEADER, ER_UNKNOWN_ERROR, ERR_HEADER, EofPacket, ErrPacket, OK_HEADER,
-  OkPacket, SQLSTATE_GENERAL_ERROR, UNKNOWN_ERROR_MESSAGE, is_eof_packet,
+  DEPRECATE_EOF_INFO, DEPRECATE_EOF_MIN_LEN, EOF_HEADER, ER_UNKNOWN_ERROR, ERR_HEADER, EofPacket,
+  ErrPacket, OK_HEADER, OkPacket, SQLSTATE_GENERAL_ERROR, UNKNOWN_ERROR_MESSAGE, is_eof_packet,
 };
 pub use row::{
   BinaryRow, BinaryValueIter, TextRow, TextValueIter, encode_binary_row, encode_text_row,
