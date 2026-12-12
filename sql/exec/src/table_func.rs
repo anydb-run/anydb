@@ -102,6 +102,7 @@ impl TableFuncExec {
     }
     let col_li: Vec<Vec<OwnedDatum>> = match self.func {
       TableFunc::GenerateSeries => vec![generate_series(&eval_arg_li)?],
+      TableFunc::GenerateSubscripts => vec![generate_subscripts(&eval_arg_li)?],
       TableFunc::Unnest | TableFunc::RowsFrom => eval_arg_li.iter().map(datum_element_li).collect(),
       TableFunc::JsonbEach | TableFunc::JsonbEachText => {
         jsonb_each_col_li(self.func, eval_arg_li.first().cloned())?
@@ -291,6 +292,7 @@ pub fn table_func_out_ty(plan: &PlanRef<'_>, tf: &TableFuncNode) -> Vec<SqlType>
       Some(SqlType::Float8) => SqlType::Float8,
       _ => SqlType::Int8,
     }],
+    TableFunc::GenerateSubscripts => vec![SqlType::Int4],
     TableFunc::Unnest | TableFunc::RowsFrom => {
       let width = arg_ty_li.len().max(1);
       (0..width)
@@ -363,6 +365,50 @@ pub fn generate_series(arg_li: &[OwnedDatum]) -> Result<Vec<OwnedDatum>> {
     value = value.saturating_add(step);
   }
   Ok(out)
+}
+
+/// Evaluates `generate_subscripts(array, dimension)` over one array.
+pub fn generate_subscripts(arg_li: &[OwnedDatum]) -> Result<Vec<OwnedDatum>> {
+  let dimension = arg_li.get(1).map_or(1, datum_i64);
+  let Some(value) = arg_li.first() else {
+    return Ok(Vec::new());
+  };
+  let (len, base) = match value {
+    OwnedDatum::Null => return Ok(Vec::new()),
+    OwnedDatum::Array(array) => {
+      let view = array.as_ref();
+      if dimension < 1 || dimension > view.ndim() as i64 {
+        return Ok(Vec::new());
+      }
+      let axis = (dimension - 1) as usize;
+      (
+        view.dim_len(axis).unwrap_or(0) as usize,
+        i64::from(view.lbound(axis).unwrap_or(1)),
+      )
+    }
+    OwnedDatum::Text(_) => {
+      if dimension != 1 {
+        return Ok(Vec::new());
+      }
+      (datum_element_li(value).len(), 1)
+    }
+    _ => {
+      if dimension != 1 {
+        return Ok(Vec::new());
+      }
+      (1, 1)
+    }
+  };
+  (0..len)
+    .map(|offset| {
+      i64::try_from(offset)
+        .ok()
+        .and_then(|offset| base.checked_add(offset))
+        .and_then(|index| i32::try_from(index).ok())
+        .map(OwnedDatum::Int4)
+        .ok_or(Error::Invalid("generate_subscripts result exceeds int4"))
+    })
+    .collect()
 }
 
 /// Reads one integer argument as `i64`.

@@ -189,7 +189,12 @@ impl SysViewHostSpi for PgSysViewProvider {
   fn sync_plugin_guc(&self, _name: &str, _value: &str) {}
 
   fn eval_typeof(&self, value: &OwnedDatum, fallback_ty: SqlType) -> ExecResult<OwnedDatum> {
-    let name = value.as_datum().sql_type().unwrap_or(fallback_ty).name();
+    let name = match value {
+      OwnedDatum::Array(array) => {
+        format!("{}[]", array.as_ref().elem_type().name())
+      }
+      _ => String::from(value.as_datum().sql_type().unwrap_or(fallback_ty).name()),
+    };
     Ok(OwnedDatum::Text(name.into()))
   }
 

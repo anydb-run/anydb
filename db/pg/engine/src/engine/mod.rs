@@ -472,6 +472,10 @@ pub struct EngineCtx<B: KvClient = TiKvClient> {
   /// The next forward then publishes a full invalidation first, so a saturated
   /// ring can never silently leave a sibling core with a stale descriptor.
   inv_overflow: Cell<bool>,
+  /// Last wall-clock millisecond when the node lease was published.
+  pub(crate) last_node_lease_ms: Cell<u64>,
+  /// Applied catalog epoch carried by the last published node lease.
+  pub(crate) last_node_lease_ver: Cell<u64>,
   /// Per-database lazy load state and invalidation epochs.
   db_state: RefCell<DbStateMap>,
   /// Per-tenant role, membership and database snapshot used by login.

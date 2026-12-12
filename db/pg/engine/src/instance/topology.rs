@@ -559,6 +559,7 @@ where
   let mut last_prune_ms = last_usage_flush_ms;
   let mut last_gc_ms = 0_u64;
   let mut last_node_lease_ms = 0_u64;
+  let mut last_node_lease_ver = 0_u64;
   let mut coalesced_li: Vec<(InvalidationKey, Tso)> = Vec::new();
   // An injected static backend owns its GC control plane; a real cluster always
   // installs a PD source. Report the absent source once instead of silently
@@ -689,9 +690,16 @@ where
         log::debug!("anydb: infra periodic usage flush failed: {err}");
       }
     }
-    if last_node_lease_ms == 0 || now_ms.saturating_sub(last_node_lease_ms) >= NODE_LEASE_TTL_MS / 3
+    // Publish as soon as the applied catalog version advances: schema
+    // convergence barriers poll the lease row, so waiting for the periodic
+    // heartbeat would stall every local DDL for up to a third of the TTL.
+    let applied_ver = engine.max_db_epoch();
+    if last_node_lease_ms == 0
+      || applied_ver > last_node_lease_ver
+      || now_ms.saturating_sub(last_node_lease_ms) >= NODE_LEASE_TTL_MS / 3
     {
       last_node_lease_ms = now_ms;
+      last_node_lease_ver = applied_ver;
       ran_rpc = true;
       if let Err(err) = engine.publish_node_lease(infra_rpc_budget()).await {
         log::warn!("anydb: infra node lease heartbeat failed: {err}");

@@ -323,6 +323,17 @@ impl<C: CatalogView> Binder<'_, C> {
           }
         }
       }
+      // Catalog vectors are zero-based arrays; a set-returning function's
+      // `anyarray` parameter accepts them through an implicit array cast so
+      // evaluation sees real elements instead of the vector text form.
+      if matches!(func, FuncId::Unnest | FuncId::GenerateSubscripts)
+        && let Some(expr) = arg_id_li.first_mut()
+      {
+        let arg_ty = self.ty_of(*expr).sql_type;
+        if matches!(arg_ty, SqlType::Int2Vector | SqlType::OidVector) {
+          *expr = self.cast_expr(*expr, arg_ty.array_of(), CastContext::Implicit)?;
+        }
+      }
       let ret = if func == FuncId::StringToArray {
         // The result array always has text elements, not the first argument's
         // type.
@@ -334,6 +345,10 @@ impl<C: CatalogView> Binder<'_, C> {
           .first()
           .and_then(|expr| self.ty_of(*expr).sql_type.array_element())
           .unwrap_or(SqlType::Text)
+      } else if func == FuncId::GenerateSubscripts {
+        // A target-list call yields one integer row per array subscript; the
+        // projection executor expands the array this call returns.
+        SqlType::Int4
       } else if matches!(func, FuncId::Greatest | FuncId::Least) {
         // The result follows the common supertype of every argument.
         if extremum_ty != SqlType::Unknown {

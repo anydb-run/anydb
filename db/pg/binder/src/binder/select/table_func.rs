@@ -79,6 +79,7 @@ impl<C: CatalogView> Binder<'_, C> {
     let func = match name.as_str() {
       "unnest" if builtin_tf => TableFunc::Unnest,
       "generate_series" if builtin_tf => TableFunc::GenerateSeries,
+      "generate_subscripts" if builtin_tf => TableFunc::GenerateSubscripts,
       "jsonb_each" if builtin_tf => TableFunc::JsonbEach,
       "json_each" if builtin_tf => TableFunc::JsonEach,
       "jsonb_each_text" | "json_each_text" if builtin_tf => TableFunc::JsonbEachText,
@@ -142,6 +143,16 @@ impl<C: CatalogView> Binder<'_, C> {
       && let Some(arg) = arg_id_li.first_mut()
     {
       *arg = self.cast_expr(*arg, SqlType::Jsonb, CastContext::Assignment)?;
+    }
+    // A zero-based catalog vector satisfies an `anyarray` parameter through
+    // an implicit array cast, so the executor expands real elements.
+    if matches!(func, TableFunc::Unnest | TableFunc::GenerateSubscripts)
+      && let Some(arg) = arg_id_li.first_mut()
+    {
+      let arg_ty = self.ty_of(*arg).sql_type;
+      if matches!(arg_ty, SqlType::Int2Vector | SqlType::OidVector) {
+        *arg = self.cast_expr(*arg, arg_ty.array_of(), CastContext::Implicit)?;
+      }
     }
     let ext_def = if func == TableFunc::ExtSrf {
       let arg_ty_li: Vec<SqlType> = arg_id_li
@@ -319,6 +330,16 @@ impl<C: CatalogView> Binder<'_, C> {
           system: false,
         });
       }
+    } else if func == TableFunc::GenerateSubscripts {
+      col_li.push(BoundColumn {
+        name: LocalHipStr::from("generate_subscripts"),
+        sql_type: SqlType::Int4,
+        typmod: -1,
+        nullable: true,
+        slot: 0,
+        hidden: false,
+        system: false,
+      });
     } else if func == TableFunc::GenerateSeries {
       // `generate_series` keeps the argument domain: timestamps stay
       // timestamps, numerics stay numeric and everything else is a bigint.
@@ -530,6 +551,7 @@ impl<C: CatalogView> Binder<'_, C> {
 fn table_func_arg_name_li(name: &str) -> &'static [&'static str] {
   match name {
     "generate_series" => &["start", "stop", "step"],
+    "generate_subscripts" => &["array", "dim"],
     "unnest" => &["anyarray"],
     "json_each"
     | "json_each_text"

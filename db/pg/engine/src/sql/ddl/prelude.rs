@@ -84,7 +84,7 @@ pub(super) use crate::{
   sql::{
     EmbedTable, clean_ident,
     exec_bridge::{BridgeCtx, engine_diag, execute_query_plan, handle_col, internal, store_diag},
-    pinned, resolve_drop_arg_type, resolve_exact_type_and_elem, resolve_type_and_elem,
+    pinned, resolve_drop_arg_type, resolve_type_and_elem,
     util::{
       effective_search_path, has_kw_prefix, parse_duration_ms, pg_config_name, split_top_level,
     },

@@ -3,7 +3,9 @@
 use core::str::FromStr;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use anydb_base::{Datum, JsonbDoc, SqlArrayBuilder, SqlDecimal, SqlType, parse_array_text};
+use anydb_base::{
+  Datum, JsonbDoc, OwnedDatum, SqlArrayBuilder, SqlDecimal, SqlType, parse_array_text,
+};
 use anydb_fts_core::{TsConfig, parse_or_tokenize_vector, to_tsquery};
 use anydb_int::{ExtInt, ExtIntError, Int128 as Ext128, Uint128 as ExtU128};
 use ipnet::IpNet;
@@ -79,6 +81,21 @@ pub(crate) fn cast_value_mod<'a>(
   }
   if from == to {
     return Ok(value);
+  }
+  // A catalog vector is an array with zero-based subscripts; widening it to a
+  // real array first turns the space-separated text form into elements.
+  if matches!(from, SqlType::Int2Vector | SqlType::OidVector) && to.is_array() {
+    let vector = cast_to_catalog_vector(value, from, ctx)?;
+    return cast_to_array(vector, to, ctx);
+  }
+  // A catalog vector keeps its canonical space-separated text form on the
+  // wire; widening it to a real array parses the elements on demand.
+  if matches!(to, SqlType::Int2Vector | SqlType::OidVector) {
+    let rendered = text::datum_to_text(value).ok_or(Error::InvalidCast {
+      from: from.name(),
+      to: to.name(),
+    })?;
+    return Ok(Datum::Text(ctx.alloc_text_owned(rendered)));
   }
   if to.is_array() {
     return cast_to_array(value, to, ctx);
@@ -156,21 +173,69 @@ pub(crate) fn cast_value_mod<'a>(
       let rendered = to_tsquery(raw, TsConfig::Auto)?.to_string();
       Ok(Datum::Text(ctx.alloc_text_owned(rendered)))
     }
-    // Vector types travel as their canonical space-separated text, so a cast
-    // only retags the payload; the element width is applied by the vector
-    // subscript accessor, not by the cast itself.
-    SqlType::Int2Vector | SqlType::OidVector => {
-      let rendered = text::datum_to_text(value).ok_or(Error::InvalidCast {
-        from: from.name(),
-        to: to.name(),
-      })?;
-      Ok(Datum::Text(ctx.alloc_text_owned(rendered)))
-    }
     _ => Err(Error::InvalidCast {
       from: from.name(),
       to: to.name(),
     }),
   }
+}
+
+/// Casts to one zero-based catalog vector (`int2vector` or `oidvector`).
+///
+/// An already materialized array is returned unchanged; the space-separated
+/// text form that some catalog surfaces still emit is parsed into a real
+/// zero-based array so `unnest` and `generate_subscripts` see the same shape
+/// PostgreSQL exposes.
+fn cast_to_catalog_vector<'a>(
+  value: Datum<'a>,
+  to: SqlType,
+  ctx: &'a EvalCtx<'a>,
+) -> Result<Datum<'a>> {
+  let text = match value {
+    Datum::Array(_) => return Ok(value),
+    Datum::Text(raw) => raw,
+    other => {
+      return Err(Error::InvalidCast {
+        from: type_name(other),
+        to: to.name(),
+      });
+    }
+  };
+  let elem_ty = if to == SqlType::Int2Vector {
+    SqlType::Int2
+  } else {
+    SqlType::Oid
+  };
+  let mut item_li = Vec::new();
+  for token in text.split_ascii_whitespace() {
+    let item = if elem_ty == SqlType::Int2 {
+      token
+        .parse::<i16>()
+        .map(OwnedDatum::Int2)
+        .map_err(|_| Error::InvalidCast {
+          from: "text",
+          to: to.name(),
+        })?
+    } else {
+      token
+        .parse::<u32>()
+        .map(OwnedDatum::Oid)
+        .map_err(|_| Error::InvalidCast {
+          from: "text",
+          to: to.name(),
+        })?
+    };
+    item_li.push(item);
+  }
+  let len = i32::try_from(item_li.len()).map_err(|_| Error::InvalidCast {
+    from: "text",
+    to: to.name(),
+  })?;
+  let mut builder = SqlArrayBuilder::with_dim_li(elem_ty, &[len], &[0], false, 0)?;
+  for item in item_li {
+    builder.push_datum(item.as_datum())?;
+  }
+  store_array(builder, ctx)
 }
 
 /// Casts a PostgreSQL array text literal into a typed array.
@@ -215,7 +280,25 @@ pub(crate) fn cast_to_array<'a>(
       store_array(builder, ctx)
     }
     Datum::Text(raw) => {
-      let parsed = parse_array_text(raw)?;
+      // A zero-element catalog vector is empty text rather than `{}`.
+      if raw.trim().is_empty() && matches!(elem_ty, SqlType::Int2 | SqlType::Oid) {
+        let builder = SqlArrayBuilder::with_dim_li(elem_ty, &[], &[], false, 0)?;
+        return store_array(builder, ctx);
+      }
+      let parsed = if raw.trim_start().starts_with('{') {
+        parse_array_text(raw)?
+      } else if matches!(elem_ty, SqlType::Int2 | SqlType::Oid) {
+        // `int2vector` and `oidvector` text is space-separated with a zero
+        // lower bound, unlike the `{...}` array literal syntax.
+        let joined = raw.split_ascii_whitespace().collect::<Vec<_>>().join(",");
+        let mut parsed = parse_array_text(&format!("{{{joined}}}"))?;
+        if !parsed.item_li.is_empty() {
+          parsed.lbound_li = vec![0];
+        }
+        parsed
+      } else {
+        parse_array_text(raw)?
+      };
       let has_null = parsed.item_li.iter().any(Option::is_none);
       let mut builder =
         SqlArrayBuilder::with_dim_li(elem_ty, &parsed.dim_li, &parsed.lbound_li, has_null, 0)?;

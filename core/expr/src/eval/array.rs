@@ -23,6 +23,40 @@ pub(crate) fn call<'a>(
   ctx: &'a EvalCtx<'a>,
 ) -> Result<Datum<'a>> {
   match id {
+    // A target-list `generate_subscripts` call yields one row per subscript;
+    // the projection executor expands the array this function returns.
+    FuncId::GenerateSubscripts => {
+      let arr = as_array(arg(arg_li, 0, id)?)?;
+      let dimension = as_i64(arg(arg_li, 1, id)?)?;
+      let axis = if dimension >= 1 && dimension <= arr.ndim() as i64 {
+        Some((dimension - 1) as usize)
+      } else {
+        None
+      };
+      let (len, base) = axis.map_or((0, 1), |axis| {
+        (
+          arr.dim_len(axis).unwrap_or(0) as usize,
+          i64::from(arr.lbound(axis).unwrap_or(1)),
+        )
+      });
+      let mut builder = SqlArrayBuilder::with_capacity(SqlType::Int4, len, false, 0)?;
+      for offset in 0..len {
+        let index = i64::try_from(offset)
+          .ok()
+          .and_then(|offset| base.checked_add(offset))
+          .and_then(|index| i32::try_from(index).ok());
+        let Some(value) = index else {
+          return Err(Error::InvalidArgument(
+            "generate_subscripts result exceeds int4",
+          ));
+        };
+        builder.push_datum(Datum::Int4(value))?;
+      }
+      let built = builder
+        .finish()
+        .map_err(|_| Error::InvalidArgument("invalid subscript array shape"))?;
+      store_array(ctx, built)
+    }
     // Catalog vectors travel as their canonical space-separated text and are
     // addressed from subscript zero. The binder keeps `int2vector` and
     // `oidvector` distinct so an all-non-negative `int2vector` keeps its

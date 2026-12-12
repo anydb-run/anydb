@@ -41,6 +41,10 @@ fn type_modifiers_follow_postgres_encoding() {
     format_type(SqlType::VarcharArray, 14),
     "character varying(10)[]"
   );
+  // Catalog vectors stay one-word names even though casts treat them as
+  // arrays.
+  assert_eq!(format_type(SqlType::Int2Vector, -1), "int2vector");
+  assert_eq!(format_type(SqlType::OidVector, -1), "oidvector");
   // Bit lengths are stored directly.
   assert_eq!(format_type(SqlType::Bit, 8), "bit(8)");
   assert_eq!(format_type(SqlType::VarBit, 8), "bit varying(8)");

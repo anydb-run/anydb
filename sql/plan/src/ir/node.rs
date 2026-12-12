@@ -285,6 +285,8 @@ pub enum TableFunc {
   RowsFrom,
   /// `generate_series(start, stop [, step])`.
   GenerateSeries,
+  /// `generate_subscripts(array, dimension)`.
+  GenerateSubscripts,
   /// `jsonb_each(jsonb)`.
   JsonbEach,
   /// `jsonb_each_text(jsonb)`.

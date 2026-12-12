@@ -98,8 +98,8 @@ pub use spill::{
 };
 pub use table_func::{
   TableFuncExec, TableFuncSpec, datum_element_li, datum_i64, ext_srf_out_ty, generate_series,
-  json_each_col_li, json_record_col_li, jsonb_array_element_li, jsonb_each_col_li,
-  jsonb_object_key_li, table_func_out_ty,
+  generate_subscripts, json_each_col_li, json_record_col_li, jsonb_array_element_li,
+  jsonb_each_col_li, jsonb_object_key_li, table_func_out_ty,
 };
 pub use window::{
   FrameBound, FrameSpec, WindowExec, WindowFuncSpec, WindowSpec, default_frame, validate_frame,

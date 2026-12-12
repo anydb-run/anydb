@@ -110,7 +110,8 @@ fn info_column_row<S: MetaSource>(
   let (precision, scale, radix) = numeric_shape(info.sql_type, info.typmod);
   let datetime_precision = match info.sql_type {
     SqlType::Timestamp | SqlType::TimestampTz | SqlType::Time | SqlType::TimeTz => {
-      Some(info.typmod.max(6))
+      // No explicit modifier means PostgreSQL's six-digit default precision.
+      Some(if info.typmod < 0 { 6 } else { info.typmod })
     }
     SqlType::Date => Some(0),
     _ => None,

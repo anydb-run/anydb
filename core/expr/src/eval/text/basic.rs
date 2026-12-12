@@ -653,6 +653,13 @@ fn as_bytea<'a>(value: Datum<'a>) -> Result<&'a [u8]> {
   }
 }
 
+/// `md5(text)` renders the RFC 1321 digest as lowercase hexadecimal.
+pub(crate) fn md5<'a>(value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
+  Ok(Datum::Text(ctx.alloc_text_owned(super::md5::md5_hex(
+    as_text(value)?.as_bytes(),
+  ))))
+}
+
 /// `sha224(bytea)`.
 pub(crate) fn sha224<'a>(value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
   let out = Sha224::digest(as_bytea(value)?);

@@ -395,6 +395,20 @@ fn int_width(ty: SqlType) -> u8 {
   }
 }
 
+/// Whether `ty` is an unsigned object identifier or one of its aliases.
+fn is_oid_like(ty: SqlType) -> bool {
+  matches!(
+    ty,
+    SqlType::Oid
+      | SqlType::Regclass
+      | SqlType::Regproc
+      | SqlType::Regtype
+      | SqlType::Regnamespace
+      | SqlType::Regrole
+      | SqlType::Regconfig
+  )
+}
+
 /// Whether `ty` is a polymorphic pseudo-type resolved from its counterpart.
 fn is_polymorphic(ty: SqlType) -> bool {
   matches!(

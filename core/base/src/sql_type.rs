@@ -232,9 +232,11 @@ sql_type_table! {
 macro_rules! array_type_pair {
   ($( $scalar:ident => $array:ident ),* $(,)?) => {
     /// Whether this is a one-dimensional array type.
+    ///
+    /// The catalog vector types are zero-based arrays of their element type.
     #[inline]
     pub const fn is_array(self) -> bool {
-      matches!(self, $(Self::$array)|*)
+      matches!(self, $(Self::$array)|* | Self::Int2Vector | Self::OidVector)
     }
 
     /// One-dimensional array type of this scalar type.
@@ -247,6 +249,8 @@ macro_rules! array_type_pair {
       match self {
         $(Self::$scalar => Self::$array,)*
         $(Self::$array => Self::$array,)*
+        Self::Int2Vector => Self::Int2Array,
+        Self::OidVector => Self::OidArray,
         _ => Self::AnyArray,
       }
     }
@@ -256,6 +260,8 @@ macro_rules! array_type_pair {
     pub const fn array_element(self) -> Option<Self> {
       match self {
         $(Self::$array => Some(Self::$scalar),)*
+        Self::Int2Vector => Some(Self::Int2),
+        Self::OidVector => Some(Self::Oid),
         _ => None,
       }
     }

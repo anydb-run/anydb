@@ -160,6 +160,7 @@ func_table! {
   Int2VectorGet => "__int2vector_get", [SqlType::Int2Vector, SqlType::Int4], SqlType::Int2, false;
   OidVectorGet => "__oidvector_get", [SqlType::OidVector, SqlType::Int4], SqlType::Oid, false;
   Unnest => "unnest", [SqlType::AnyArray], SqlType::AnyElement, false;
+  GenerateSubscripts => "generate_subscripts", [SqlType::AnyArray, SqlType::Int4], SqlType::Int4Array, false;
   MakeInterval => "make_interval", [
     SqlType::Int4, SqlType::Int4, SqlType::Int4, SqlType::Int4, SqlType::Int4,
     SqlType::Int4, SqlType::Float8
@@ -236,6 +237,7 @@ func_table! {
   Encode => "encode", [SqlType::Bytea, SqlType::Text], SqlType::Text, false;
   ConvertTo => "convert_to", [SqlType::Text, SqlType::Text], SqlType::Bytea, false;
   ConvertFrom => "convert_from", [SqlType::Bytea, SqlType::Text], SqlType::Text, false;
+  Md5 => "md5", [SqlType::Text], SqlType::Text, false;
   Sha224 => "sha224", [SqlType::Bytea], SqlType::Bytea, false;
   Sha256 => "sha256", [SqlType::Bytea], SqlType::Bytea, false;
   Sha384 => "sha384", [SqlType::Bytea], SqlType::Bytea, false;

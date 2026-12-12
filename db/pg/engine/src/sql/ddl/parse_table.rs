@@ -301,7 +301,7 @@ where
               elem,
               serial,
               enum_type_oid,
-              bit_typmod(arena, type_name)?,
+              column_typmod(arena, type_name, ty)?,
             )
           }
           _ => (SqlType::Text, None, false, None, -1),
@@ -563,96 +563,153 @@ where
   })
 }
 
-/// Resolves the `bit(n)` / `varbit(n)` type modifier of a declared column.
-pub(super) fn bit_typmod(arena: &AstArena<'_>, type_name: &TypeName) -> PgResult<i32> {
-  // A schema-qualified name such as `pg_catalog.bit` leaves `builtin` unset,
-  // so fall back to the rendered name before deciding the type's family.
-  let ty = match type_name.builtin {
-    Some(ty) => ty,
-    None => {
-      let raw = node_list_name(arena, type_name.name).unwrap_or_default();
-      // A user-defined or serial type is never `bit`/`varbit`, so an unknown
-      // name simply carries no type modifier.
-      let Some((ty, _)) = resolve_exact_type_and_elem(&raw) else {
-        return Ok(-1);
-      };
-      ty
-    }
+/// Resolves the PostgreSQL type modifier of a declared column.
+///
+/// `varchar(n)`/`character(n)` store `n + VARHDRSZ`, `numeric(p,s)` packs both
+/// fields, and time types store their fractional-second precision directly.
+/// Types without a modifier stay at `-1`.
+pub(super) fn column_typmod(
+  arena: &AstArena<'_>,
+  type_name: &TypeName,
+  ty: SqlType,
+) -> PgResult<i32> {
+  // An array column carries the element type's modifier, so `varchar(3)[]`
+  // and `bit(8)[]` keep their declared width.
+  let family = if ty.is_array() || ty == SqlType::AnyArray {
+    type_name.builtin.unwrap_or(ty)
+  } else {
+    ty
   };
-  if !matches!(ty, SqlType::Bit | SqlType::VarBit) {
-    return Ok(-1);
-  }
-  let explicit = arena
-    .list_slice(type_name.typmod_li)
-    .first()
-    .map(|&id| bit_width_of(arena, id))
-    .transpose()?;
-  bit_typmod_value(ty, explicit)
+  column_typmod_value(family, &typmod_value_li(arena, type_name)?)
 }
 
-/// Parses one explicit `bit`/`varbit` width from the parser AST.
-///
-/// A negative literal arrives as unary minus and an oversized one fails `i32`
-/// parsing; both must be rejected instead of silently dropping the modifier
-/// and falling back to the type's default width.
-fn bit_width_of(arena: &AstArena<'_>, id: NodeId) -> PgResult<i32> {
+/// Shared modifier encoding used by both the AST and rendered-source paths.
+fn column_typmod_value(ty: SqlType, value_li: &[i32]) -> PgResult<i32> {
+  match ty {
+    SqlType::Varchar | SqlType::Bpchar => match value_li.first() {
+      None if ty == SqlType::Bpchar => Ok(5),
+      None => Ok(-1),
+      Some(&width) if width >= 1 => Ok(width.saturating_add(4)),
+      Some(_) => Err(pg_error(
+        SQLSTATE_INVALID_PARAMETER_VALUE,
+        "length must be at least 1",
+      )),
+    },
+    SqlType::Numeric => {
+      let [precision, scale] = match value_li {
+        [] => return Ok(-1),
+        [precision] => [*precision, 0],
+        [precision, scale] => [*precision, *scale],
+        _ => {
+          return Err(pg_error(
+            SQLSTATE_INVALID_PARAMETER_VALUE,
+            "invalid numeric type modifier",
+          ));
+        }
+      };
+      if !(1..=1_000).contains(&precision)
+        || !(-1_000..=1_000).contains(&scale)
+        || scale > precision
+      {
+        return Err(pg_error(
+          SQLSTATE_INVALID_PARAMETER_VALUE,
+          "invalid numeric precision or scale",
+        ));
+      }
+      let raw = (precision << 16) | (scale & 0xffff);
+      Ok(raw.saturating_add(4))
+    }
+    SqlType::Timestamp | SqlType::TimestampTz | SqlType::Time | SqlType::TimeTz => {
+      match value_li.first() {
+        None => Ok(-1),
+        Some(&precision) if (0..=6).contains(&precision) => Ok(precision),
+        Some(_) => Err(pg_error(
+          SQLSTATE_INVALID_PARAMETER_VALUE,
+          "time precision must be between 0 and 6",
+        )),
+      }
+    }
+    SqlType::Bit | SqlType::VarBit => bit_typmod_value(ty, value_li.first().copied()),
+    _ => Ok(-1),
+  }
+}
+
+/// Resolves the type modifier of a rendered type name such as `varchar(50)`.
+pub(super) fn column_typmod_from_str(ty: SqlType, type_src: &str) -> PgResult<i32> {
+  if !matches!(
+    ty,
+    SqlType::Bit
+      | SqlType::VarBit
+      | SqlType::Varchar
+      | SqlType::Bpchar
+      | SqlType::Numeric
+      | SqlType::Timestamp
+      | SqlType::TimestampTz
+      | SqlType::Time
+      | SqlType::TimeTz
+  ) {
+    return Ok(-1);
+  }
+  let value_li = match type_src.find('(') {
+    Some(open) => {
+      let rest = type_src
+        .get(open + 1..)
+        .ok_or_else(|| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, "invalid type modifier"))?;
+      let close = rest
+        .find(')')
+        .ok_or_else(|| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, "invalid type modifier"))?;
+      rest[..close]
+        .split(',')
+        .map(|item| {
+          item
+            .trim()
+            .parse::<i32>()
+            .map_err(|_| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, "invalid type modifier"))
+        })
+        .collect::<PgResult<Vec<_>>>()?
+    }
+    None => Vec::new(),
+  };
+  column_typmod_value(ty, &value_li)
+}
+
+/// Reads every integer literal of a type modifier list.
+fn typmod_value_li(arena: &AstArena<'_>, type_name: &TypeName) -> PgResult<Vec<i32>> {
+  arena
+    .list_slice(type_name.typmod_li)
+    .iter()
+    .map(|&id| typmod_value_of(arena, id))
+    .collect()
+}
+
+/// Reads one signed integer literal of a type modifier.
+fn typmod_value_of(arena: &AstArena<'_>, id: NodeId) -> PgResult<i32> {
   match arena.node(id) {
     Node::Expr(Expr::Literal {
       lit: Literal::Number { text, .. },
       ..
-    }) => parse_bit_width(text),
+    }) => text
+      .trim()
+      .replace('_', "")
+      .parse::<i32>()
+      .map_err(|_| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, "invalid type modifier")),
     Node::Expr(Expr::Unary {
       op: UnaryOp::Plus,
       expr,
       ..
-    }) => bit_width_of(arena, expr.node()),
+    }) => typmod_value_of(arena, expr.node()),
     Node::Expr(Expr::Unary {
       op: UnaryOp::Minus,
       expr,
       ..
-    }) => bit_width_of(arena, expr.node())?
+    }) => typmod_value_of(arena, expr.node())?
       .checked_neg()
-      .ok_or_else(|| {
-        pg_error(
-          SQLSTATE_INVALID_PARAMETER_VALUE,
-          "bit length must be at least 1",
-        )
-      }),
+      .ok_or_else(|| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, "invalid type modifier")),
     _ => Err(pg_error(
       SQLSTATE_INVALID_PARAMETER_VALUE,
-      "bit length must be an integer",
+      "type modifier must be an integer",
     )),
   }
-}
-
-/// Parses a rendered integer width, rejecting overflow.
-fn parse_bit_width(text: &str) -> PgResult<i32> {
-  text
-    .trim()
-    .replace('_', "")
-    .parse::<i32>()
-    .map_err(|_| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, "invalid bit length"))
-}
-
-/// Resolves the `bit(n)` / `varbit(n)` modifier of a rendered type name.
-///
-/// `ALTER TABLE` actions keep their type as source text, so the modifier is
-/// read back from the spelling instead of the AST.
-pub(super) fn bit_typmod_from_str(ty: SqlType, type_src: &str) -> PgResult<i32> {
-  if !matches!(ty, SqlType::Bit | SqlType::VarBit) {
-    return Ok(-1);
-  }
-  let explicit = match type_src.find('(') {
-    Some(open) => {
-      let rest = type_src
-        .get(open + 1..)
-        .and_then(|rest| rest.find(')').map(|close| &rest[..close]))
-        .ok_or_else(|| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, "invalid bit length"))?;
-      Some(parse_bit_width(rest)?)
-    }
-    None => None,
-  };
-  bit_typmod_value(ty, explicit)
 }
 
 /// Validates an explicit bit width and applies the type's default.
