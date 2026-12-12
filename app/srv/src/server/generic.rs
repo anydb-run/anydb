@@ -581,7 +581,7 @@ pub(crate) fn topology_until(cfg: DaemonCfg, stop_rx: MAsyncRx<mpmc::Null>) -> R
               .map_err(|_| String::from("valkey wake peer ring closed"))?,
           );
         }
-        mesh.with_peer_li(peer_li)
+        Some(mesh.with_peer_li(peer_li))
       };
       #[cfg(not(feature = "valkey"))]
       let wake_mesh = ();
@@ -628,7 +628,7 @@ pub(crate) fn topology_until(cfg: DaemonCfg, stop_rx: MAsyncRx<mpmc::Null>) -> R
         core_id: u32::try_from(ctx.core_idx).unwrap_or(0),
         stop: &stop,
         stat_li: boot.stat_li(),
-        wake_mesh: Some(wake_mesh),
+        wake_mesh,
       })
       .await;
       finalize_core_outcome(&boot, result, &signal_tx_li).map_err(|err| err.to_string())
