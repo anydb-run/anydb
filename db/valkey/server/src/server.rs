@@ -14,7 +14,7 @@ use anydb_kv::{KvClient, TiKvClient};
 use anydb_net::{IoStream, TlsAcceptorSlot};
 use anydb_usage::UsageSender;
 use anydb_valkey_lua::SharedLuaEnv;
-use anydb_valkey_proto::RespVersion;
+use anydb_valkey_proto::{CmdArg, RespVersion};
 use anydb_valkey_queue::{FnWake, NoopWake};
 use anydb_valkey_store::{STRING_CHUNK_BYTES, ValkeyKeyspace};
 use getrandom::fill as fill_random;
@@ -31,6 +31,8 @@ use crate::{
   auth::ValkeyAuthPlane,
   backend::{TenantLuaState, ValkeyBackend},
   bootstrap::seed_tenant_id,
+  command_monitor::MonitorHub,
+  command_slowlog::{SLOWLOG_THRESHOLD_US, SlowLog},
   error::{Error, Result},
   idle::{ValkeyConn, ValkeyIdle, shared_idle_policy},
   meta_codec::make_client_id,
@@ -151,8 +153,10 @@ pub struct ValkeyServer<B: KvClient + 'static = TiKvClient, W: RemoteWake = Noop
   total_conn: Cell<u64>,
   /// Commands processed by this core since start.
   total_cmd: Cell<u64>,
-  /// Accumulated command CPU time in microseconds.
-  cpu_us: Cell<u64>,
+  /// Fixed-capacity slow-log ring of this core.
+  pub(crate) slowlog: RefCell<SlowLog>,
+  /// Monitoring sessions of this core.
+  pub(crate) monitor: Rc<RefCell<MonitorHub>>,
 }
 impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
   /// Drains one bounded batch of queued GC versions of `(tenant_id, db_id)`.
@@ -320,7 +324,8 @@ impl<B: KvClient + 'static> ValkeyServer<B, NoopWake> {
       core_id: 0,
       total_conn: Cell::new(0),
       total_cmd: Cell::new(0),
-      cpu_us: Cell::new(0),
+      slowlog: RefCell::new(SlowLog::new()),
+      monitor: Rc::new(RefCell::new(MonitorHub::new())),
     }
   }
 }
@@ -329,10 +334,17 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
   pub(crate) fn record_connection(&self) {
     self.total_conn.set(self.total_conn.get().saturating_add(1));
   }
-  /// Records one processed command and its CPU time.
-  pub(crate) fn record_command(&self, cpu_us: u64) {
+  /// Records one processed command, its measured duration and its slow-log slot.
+  pub(crate) fn record_command(&self, session: &ValkeySession, arg_li: &[Vec<u8>], cpu_us: u64) {
     self.total_cmd.set(self.total_cmd.get().saturating_add(1));
-    self.cpu_us.set(self.cpu_us.get().saturating_add(cpu_us));
+    if cpu_us < SLOWLOG_THRESHOLD_US {
+      return;
+    }
+    let cmd_arg_li: Vec<CmdArg<'_>> = arg_li
+      .iter()
+      .map(|raw| CmdArg::Borrowed(raw.as_slice()))
+      .collect();
+    self.slowlog_record(session, &cmd_arg_li, cpu_us);
   }
   /// Connections accepted by this core since start.
   #[inline]
@@ -343,11 +355,6 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
   #[inline]
   pub(crate) fn total_cmd(&self) -> u64 {
     self.total_cmd.get()
-  }
-  /// Accumulated command CPU time in microseconds.
-  #[inline]
-  pub(crate) fn cpu_us(&self) -> u64 {
-    self.cpu_us.get()
   }
   /// Live connection count of this core.
   #[inline]
@@ -712,6 +719,17 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       deep_delay_ms: 0,
     }))
   }
+  /// Resolves when the session receives either a pub/sub push or a monitor
+  /// line, so a parked monitoring loop flushes at once.
+  pub(crate) async fn await_outbound(&self, session: &ValkeySession) {
+    match &session.monitor {
+      Some(_) => {
+        hio::select(self.await_push(session), self.await_monitor(session)).await;
+      }
+      None => self.await_push(session).await,
+    }
+  }
+
   /// Flushes every push frame queued for one subscribed connection.
   ///
   /// Returns `false` when the reply or the outbox encoding failed, so the
@@ -719,6 +737,11 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
   pub(crate) async fn flush_push(&self, conn: &mut ValkeyConn) -> bool {
     conn.out.clear();
     if self.take_push(&mut conn.session, &mut conn.out).is_err() {
+      return false;
+    }
+    if let Some(monitor) = &conn.session.monitor
+      && monitor.drain(&mut conn.out).is_err()
+    {
       return false;
     }
     if conn.out.is_empty() {

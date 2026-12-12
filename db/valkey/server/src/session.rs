@@ -16,6 +16,7 @@ use itoa::Buffer as ItoaBuffer;
 use crate::{
   acl::AclPolicy,
   auth::ValkeyAclUser,
+  command_monitor::MonitorState,
   error::{Error, Result},
   pubsub::PubSubState,
   txn::TxnState,
@@ -36,7 +37,9 @@ pub const CLIENT_NAME_MAX_BYTE: usize = 64;
 /// length prefix, so the SNI host is never truncated to the shorter client name.
 pub const SNI_MAX_BYTE: usize = 255;
 /// Format tag of one idle-session overlay.
-const IDLE_OVERLAY_TAG: u8 = 1;
+const IDLE_OVERLAY_TAG: u8 = 2;
+/// Upper bound of one `CLIENT SETINFO` value.
+pub const CLIENT_INFO_MAX_BYTE: usize = 128;
 /// Overlay flag: the deployment default user still requires an explicit `AUTH`.
 const IDLE_FLAG_AUTH_REQUIRED: u8 = 1 << 0;
 /// Overlay flag: the transport negotiated TLS.
@@ -73,6 +76,18 @@ pub struct ValkeySession {
   pub db_name: LocalHipStr<'static>,
   /// Client name set through `CLIENT SETNAME`.
   pub client_name: Option<LocalHipStr<'static>>,
+  /// Library name reported by `CLIENT SETINFO LIB-NAME`.
+  pub lib_name: Option<LocalHipStr<'static>>,
+  /// Library version reported by `CLIENT SETINFO LIB-VER`.
+  pub lib_ver: Option<LocalHipStr<'static>>,
+  /// Wall-clock milliseconds at which the connection was accepted.
+  pub connected_at_ms: u64,
+  /// Wall-clock milliseconds of the last processed command.
+  pub last_cmd_ms: u64,
+  /// Name of the command currently being served, if any.
+  pub current_cmd: Option<LocalHipStr<'static>>,
+  /// Out-of-band `MONITOR` stream of this connection.
+  pub(crate) monitor: Option<MonitorState>,
   /// Driver or wire connection identifier.
   pub client_id: u64,
   /// Driver-assigned connection identifier; zero before `conn_started`.
@@ -135,6 +150,12 @@ impl ValkeySession {
       db_id: DatabaseId::new(0),
       db_name: LocalHipStr::borrowed("0"),
       client_name: None,
+      lib_name: None,
+      lib_ver: None,
+      connected_at_ms: now_ms(),
+      last_cmd_ms: now_ms(),
+      current_cmd: None,
+      monitor: None,
       client_id,
       driver_id: 0,
       token,
@@ -197,6 +218,7 @@ impl ValkeySession {
   pub fn is_clean_idle(&self) -> bool {
     !self.in_multi
       && !self.subscribed
+      && self.monitor.is_none()
       && !self.txn.has_watch()
       && self.buffered_byte == 0
       && !self.partial_frame
@@ -294,6 +316,14 @@ impl ValkeySession {
       .sni
       .as_ref()
       .map_or(0, |sni| sni.as_str().len().min(SNI_MAX_BYTE));
+    let lib_name_len = self
+      .lib_name
+      .as_ref()
+      .map_or(0, |name| name.as_str().len().min(CLIENT_INFO_MAX_BYTE));
+    let lib_ver_len = self
+      .lib_ver
+      .as_ref()
+      .map_or(0, |ver| ver.as_str().len().min(CLIENT_INFO_MAX_BYTE));
     let stamp_present = self.acl_sync.stamp.is_some();
     let watermark_len = if self.acl_sync.watermark.is_some() {
       17
@@ -305,7 +335,10 @@ impl ValkeySession {
         + if stamp_present { 16 } else { 0 }
         + watermark_len
         + sni_len
-        + name_len,
+        + name_len
+        + lib_name_len
+        + lib_ver_len
+        + 20,
     );
     out.push(IDLE_OVERLAY_TAG);
     out.push(match self.version {
@@ -353,6 +386,18 @@ impl ValkeySession {
       let raw = name.as_str().as_bytes();
       out.extend_from_slice(&raw[..name_len.min(raw.len())]);
     }
+    out.extend_from_slice(&self.connected_at_ms.to_le_bytes());
+    out.extend_from_slice(&self.last_cmd_ms.to_le_bytes());
+    out.push(lib_name_len as u8);
+    if let Some(name) = &self.lib_name {
+      let raw = name.as_str().as_bytes();
+      out.extend_from_slice(&raw[..lib_name_len.min(raw.len())]);
+    }
+    out.push(lib_ver_len as u8);
+    if let Some(ver) = &self.lib_ver {
+      let raw = ver.as_str().as_bytes();
+      out.extend_from_slice(&raw[..lib_ver_len.min(raw.len())]);
+    }
     out
   }
 
@@ -377,6 +422,10 @@ impl ValkeySession {
     let mut buf = ItoaBuffer::new();
     session.db_name = LocalHipStr::from(buf.format(state.db_id.get()));
     session.client_name = state.client_name;
+    session.lib_name = state.lib_name;
+    session.lib_ver = state.lib_ver;
+    session.connected_at_ms = state.connected_at_ms;
+    session.last_cmd_ms = state.last_cmd_ms;
     session.sni = state.sni;
     session.peer = peer;
     session.driver_id = driver_id;
@@ -436,6 +485,14 @@ pub(crate) struct IdleOverlay {
   pub effective: EffectiveTimeout,
   /// Client name set through `CLIENT SETNAME`.
   pub client_name: Option<LocalHipStr<'static>>,
+  /// Library name reported by `CLIENT SETINFO LIB-NAME`.
+  pub lib_name: Option<LocalHipStr<'static>>,
+  /// Library version reported by `CLIENT SETINFO LIB-VER`.
+  pub lib_ver: Option<LocalHipStr<'static>>,
+  /// Wall-clock milliseconds at which the connection was accepted.
+  pub connected_at_ms: u64,
+  /// Wall-clock milliseconds of the last processed command.
+  pub last_cmd_ms: u64,
   /// TLS SNI host captured during the handshake.
   pub sni: Option<LocalHipStr<'static>>,
   /// Whether the deployment default user requires an explicit `AUTH`.
@@ -501,6 +558,13 @@ pub(crate) fn decode_idle_overlay(payload: &[u8]) -> Result<IdleOverlay> {
   let (sni, next) = read_text(payload, pos)?;
   pos = next;
   let (client_name, next) = read_text(payload, pos)?;
+  pos = next;
+  let connected_at_ms = read_u64(payload, pos)?;
+  let last_cmd_ms = read_u64(payload, pos + 8)?;
+  pos += 16;
+  let (lib_name, next) = read_text(payload, pos)?;
+  pos = next;
+  let (lib_ver, next) = read_text(payload, pos)?;
   if next != payload.len() {
     return Err(Error::Protocol("trailing session overlay bytes"));
   }
@@ -512,6 +576,10 @@ pub(crate) fn decode_idle_overlay(payload: &[u8]) -> Result<IdleOverlay> {
     effective,
     client_name,
     sni,
+    lib_name,
+    lib_ver,
+    connected_at_ms,
+    last_cmd_ms,
     auth_required: flags & IDLE_FLAG_AUTH_REQUIRED != 0,
     is_tls: flags & IDLE_FLAG_TLS != 0,
     acl_sync: AclSyncClock { stamp, watermark },

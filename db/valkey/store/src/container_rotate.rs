@@ -38,6 +38,8 @@ pub struct DbKeyStat {
   pub expire_cnt: u64,
   /// Average remaining TTL of the keys carrying one, in milliseconds.
   pub avg_ttl_ms: u64,
+  /// Encoded bytes of the live metadata rows, including their physical keys.
+  pub used_memory: u64,
 }
 
 /// Maximum map rows read by one page while collecting a tenant rotation.
@@ -257,6 +259,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       }
       let page_len = pair_li.len();
       for (meta_key, raw) in pair_li {
+        let row_byte = meta_key.len().saturating_add(raw.len());
         begin = meta_key;
         begin.push(0);
         let meta = decode_meta(&raw)?;
@@ -264,6 +267,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
           continue;
         }
         stat.key_cnt = stat.key_cnt.saturating_add(1);
+        stat.used_memory = stat
+          .used_memory
+          .saturating_add(u64::try_from(row_byte).unwrap_or(u64::MAX));
         if meta.expire_at_ms != 0 {
           stat.expire_cnt = stat.expire_cnt.saturating_add(1);
           ttl_sum = ttl_sum.saturating_add(u128::from(meta.expire_at_ms.saturating_sub(now)));

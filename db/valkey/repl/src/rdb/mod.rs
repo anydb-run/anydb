@@ -3,6 +3,7 @@
 mod body;
 mod crc64;
 mod decode;
+mod dump;
 mod listpack;
 mod lzf;
 mod model;
@@ -13,6 +14,10 @@ pub use crc64::{Crc64, crc64};
 pub use decode::{
   DEFAULT_RDB_BUFFER_BYTES, DEFAULT_RDB_ELEMENT_CNT, DEFAULT_RDB_STRING_BYTES, RdbAux, RdbDecoder,
   RdbEntry, RdbItem, RdbLimit, RdbParser, RdbResize, decode_snapshot,
+};
+pub use dump::{
+  DUMP_CHECKSUM_LEN, DUMP_VERSION, DUMP_VERSION_LEN, DumpError, decode_dump_value,
+  encode_dump_value,
 };
 pub(crate) use listpack::decode_stream_listpack;
 pub use model::{

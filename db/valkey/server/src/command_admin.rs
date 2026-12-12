@@ -1,8 +1,9 @@
 //! Administration and introspection commands: `ACL`, `CLIENT`, `COMMAND`, `INFO`.
 
 use core::str::from_utf8;
+use std::fs;
 
-use anydb_base::DatabaseId;
+use anydb_base::{DatabaseId, now_ms};
 use anydb_kv::KvClient;
 use anydb_valkey_proto::{
   COMMAND_SPEC_TABLE, CmdArg, CmdFlags, CommandArg, CommandSpec, InfoArg, KeyBeginSearch, KeyFind,
@@ -20,7 +21,7 @@ use crate::{
   login_reply::{clamp_i64, put_str},
   meta_codec::{client_core_id, client_node_id},
   server::ValkeyServer,
-  session::{CLIENT_NAME_MAX_BYTE, ValkeySession},
+  session::{CLIENT_INFO_MAX_BYTE, CLIENT_NAME_MAX_BYTE, ValkeySession},
 };
 
 impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
@@ -54,6 +55,15 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     } else if arg.sub.eq_ignore_ascii_case(b"LIST") {
       let line = client_line(session);
       put_bulk(out, Some(line.as_bytes()))?;
+    } else if arg.sub.eq_ignore_ascii_case(b"INFO") {
+      if !arg.arg_li.is_empty() {
+        put_err_msg(out, b"wrong number of arguments for 'client|info' command")?;
+        return Ok(SessionControl::Continue);
+      }
+      let line = client_info_line(session);
+      put_bulk(out, Some(line.as_bytes()))?;
+    } else if arg.sub.eq_ignore_ascii_case(b"SETINFO") {
+      set_client_info(session, arg.arg_li, out)?;
     } else if arg.sub.eq_ignore_ascii_case(b"KILL") {
       match client_kill_target(arg.arg_li) {
         Some(KillTarget::Id(id)) => {
@@ -230,11 +240,37 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       text.push_str("# Replication\r\n");
       text.push_str(&self.replication_info(session));
     }
-    if want(b"cpu") {
-      let cpu_sec = self.cpu_us() as f64 / 1_000_000.0;
+    if want(b"memory") {
+      let tenant_id = session.tenant_id();
+      let used_memory = if tenant_id.get() == 0 {
+        0
+      } else {
+        let mut db_id_li = self.backend.db_logical_li(tenant_id).await?;
+        if !db_id_li.contains(&session.db_id.get()) {
+          db_id_li.push(session.db_id.get());
+        }
+        db_id_li.sort_unstable();
+        db_id_li.dedup();
+        let mut sum = 0_u64;
+        for db_raw in db_id_li {
+          let db_id = DatabaseId::new(db_raw);
+          self.backend.ensure_db(tenant_id, db_id, false).await?;
+          let store = self.backend.open(tenant_id, db_id)?;
+          sum = sum.saturating_add(store.db_key_stat().await?.used_memory);
+        }
+        sum
+      };
       text.push_str(&format!(
-        "# CPU\r\nused_cpu_sys:0.000000\r\nused_cpu_user:{cpu_sec:.6}\r\n"
+        "# Memory\r\nused_memory:{used_memory}\r\nmaxmemory:0\r\nmaxmemory_policy:noeviction\r\n"
       ));
+    }
+    if want(b"cpu") {
+      text.push_str("# CPU\r\n");
+      if let Some((sys, user)) = process_cpu_seconds() {
+        text.push_str(&format!(
+          "used_cpu_sys:{sys:.6}\r\nused_cpu_user:{user:.6}\r\n"
+        ));
+      }
     }
     if want(b"users") {
       text.push_str(&format!("# Users\r\nuser:{name}\r\n"));
@@ -265,6 +301,20 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     put_bulk(out, Some(text.as_bytes()))?;
     Ok(SessionControl::Continue)
   }
+}
+
+/// Process CPU seconds split into system and user time.
+///
+/// Linux exposes both counters in `/proc/self/stat` as clock ticks; the fixed
+/// `USER_HZ` of the kernel ABI converts them to seconds.
+fn process_cpu_seconds() -> Option<(f64, f64)> {
+  const USER_HZ: f64 = 100.0;
+  let raw = fs::read_to_string("/proc/self/stat").ok()?;
+  let close = raw.rfind(')')?;
+  let field_li: Vec<&str> = raw.get(close + 1..)?.split_whitespace().collect();
+  let utime = field_li.get(11)?.parse::<f64>().ok()?;
+  let stime = field_li.get(12)?.parse::<f64>().ok()?;
+  Some((stime / USER_HZ, utime / USER_HZ))
 }
 
 /// ACL group of one catalogue command, used by `COMMAND DOCS`.
@@ -374,6 +424,76 @@ fn client_line(session: &ValkeySession) -> String {
     session.db_id.get(),
     session.version.hello_ver()
   )
+}
+
+/// Renders the `CLIENT INFO` line of the current session.
+fn client_info_line(session: &ValkeySession) -> String {
+  let name = session.client_name.as_ref().map_or("", LocalHipStr::as_str);
+  let identity = session
+    .identity
+    .as_ref()
+    .map_or("default", |identity| identity.role_name.as_str());
+  let cmd = session.current_cmd.as_ref().map_or("", LocalHipStr::as_str);
+  let addr = session
+    .peer
+    .map_or_else(String::new, |peer| peer.to_string());
+  let lib_name = session.lib_name.as_ref().map_or("", LocalHipStr::as_str);
+  let lib_ver = session.lib_ver.as_ref().map_or("", LocalHipStr::as_str);
+  let now = now_ms();
+  let age = now.saturating_sub(session.connected_at_ms) / 1_000;
+  let idle = now.saturating_sub(session.last_cmd_ms) / 1_000;
+  format!(
+    "id={} addr={} name={} age={age} idle={idle} flags=N db={} resp={} cmd={cmd} user={identity} lib-name={lib_name} lib-ver={lib_ver}",
+    session.client_id,
+    addr,
+    name,
+    session.db_id.get(),
+    session.version.hello_ver()
+  )
+}
+
+/// Applies one `CLIENT SETINFO` option.
+fn set_client_info(
+  session: &mut ValkeySession,
+  arg_li: &[CmdArg<'_>],
+  out: &mut LocalBufMut,
+) -> Result<()> {
+  let [option, value] = arg_li else {
+    put_err_msg(
+      out,
+      b"wrong number of arguments for 'client|setinfo' command",
+    )?;
+    return Ok(());
+  };
+  let raw = value.as_bytes();
+  if raw.len() > CLIENT_INFO_MAX_BYTE {
+    put_err_msg(
+      out,
+      b"lib-name/lib-ver must be a string of 128 characters or less",
+    )?;
+    return Ok(());
+  }
+  let Ok(text) = from_utf8(raw) else {
+    put_err_msg(
+      out,
+      b"lib-name/lib-ver must be a string of 128 characters or less",
+    )?;
+    return Ok(());
+  };
+  let text = LocalHipStr::from(text.to_owned());
+  if option.as_bytes().eq_ignore_ascii_case(b"LIB-NAME") {
+    session.lib_name = Some(text);
+  } else if option.as_bytes().eq_ignore_ascii_case(b"LIB-VER") {
+    session.lib_ver = Some(text);
+  } else {
+    put_err_msg(
+      out,
+      b"CLIENT SETINFO must be specified with one of the following options: LIB-NAME, LIB-VER",
+    )?;
+    return Ok(());
+  }
+  put_ok(out)?;
+  Ok(())
 }
 
 enum KillTarget<'a> {

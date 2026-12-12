@@ -223,17 +223,26 @@ impl RdbWriter {
   /// Starts a new RDB stream with its magic header.
   #[must_use]
   pub fn new(version: RdbVersion) -> Self {
-    let mut this = Self {
-      buf: Vec::with_capacity(1024),
-      crc: Crc64::new(),
-      version,
-      finished: false,
-    };
+    let mut this = Self::new_value(version);
     let magic = RdbMagic {
       bytes: *version.magic(),
     };
     this.emit(magic.as_bytes());
     this
+  }
+
+  /// Starts a bare value writer with no snapshot header.
+  ///
+  /// The `DUMP` codec uses this to encode one object without the file magic,
+  /// database selector or EOF opcode of a snapshot.
+  #[must_use]
+  pub fn new_value(version: RdbVersion) -> Self {
+    Self {
+      buf: Vec::with_capacity(1024),
+      crc: Crc64::new(),
+      version,
+      finished: false,
+    }
   }
 
   /// Dialect being written.
@@ -299,9 +308,42 @@ impl RdbWriter {
     if self.finished {
       return Err(Error::Rdb("writer already finished"));
     }
-    // Validate the body before any byte is written, so a rejected record never
-    // leaves a dangling expiry opcode behind.
-    if let SnapshotValue::Hash(field_li) = &entry.value {
+    // The object type is resolved before any byte is written, so a record the
+    // dialect cannot represent never leaves a dangling expiry opcode behind.
+    let value_type = self.value_type(&entry.value)?;
+    if let Some(expire_at_ms) = entry.expire_at_ms {
+      self.expire_ms(expire_at_ms);
+    }
+    self.header(value_type, &entry.key);
+    self.value_body(&entry.value, value_type);
+    Ok(())
+  }
+
+  /// Writes one bare object value without a key or expiry annotation.
+  ///
+  /// This is the single-value form carried by `DUMP`: the type byte precedes
+  /// the body exactly like a snapshot record, but the user key is absent.
+  ///
+  /// # Errors
+  ///
+  /// Rejects a record after [`Self::finish`], a hash with per-field deadlines
+  /// the dialect cannot represent and a sorted set with a NaN score.
+  pub fn value(&mut self, value: &SnapshotValue) -> Result<()> {
+    if self.finished {
+      return Err(Error::Rdb("writer already finished"));
+    }
+    let value_type = self.value_type(value)?;
+    self.emit(&[value_type]);
+    self.value_body(value, value_type);
+    Ok(())
+  }
+
+  /// Validates one value and resolves its RDB object type.
+  ///
+  /// The body is validated before any byte is written, so a rejected value
+  /// never leaves a dangling type byte behind.
+  fn value_type(&self, value: &SnapshotValue) -> Result<u8> {
+    if let SnapshotValue::Hash(field_li) = value {
       for field in field_li {
         if let Some(expire_at_ms) = field.expire_at_ms
           && expire_at_ms > i64::MAX as u64
@@ -310,27 +352,25 @@ impl RdbWriter {
         }
       }
     }
-    if let SnapshotValue::ZSet(item_li) = &entry.value
+    if let SnapshotValue::ZSet(item_li) = value
       && item_li.iter().any(|item| item.score.is_nan())
     {
       return Err(Error::Rdb("sorted-set score is NaN"));
     }
-    // The object type is resolved before any byte is written, so a record the
-    // dialect cannot represent never leaves a dangling expiry opcode behind.
-    let value_type = match &entry.value {
+    Ok(match value {
       SnapshotValue::String(_) => RDB_TYPE_STRING,
       SnapshotValue::Hash(field_li) => self.hash_type(field_li)?,
       SnapshotValue::Set(_) => RDB_TYPE_SET,
       SnapshotValue::ZSet(_) => RDB_TYPE_ZSET_2,
       SnapshotValue::List(_) => RDB_TYPE_LIST,
       SnapshotValue::Stream(_) => self.version.stream_type(),
-    };
-    if let Some(expire_at_ms) = entry.expire_at_ms {
-      self.expire_ms(expire_at_ms);
-    }
-    self.header(value_type, &entry.key);
-    match &entry.value {
-      SnapshotValue::String(value) => self.raw_string(value),
+    })
+  }
+
+  /// Writes the body of one value selected by [`Self::value_type`].
+  fn value_body(&mut self, value: &SnapshotValue, value_type: u8) {
+    match value {
+      SnapshotValue::String(raw) => self.raw_string(raw),
       SnapshotValue::Hash(field_li) => self.hash_body(field_li, value_type == RDB_TYPE_HASH_2),
       SnapshotValue::Set(member_li) => {
         self.encoded_len(member_li.len() as u64);
@@ -353,7 +393,6 @@ impl RdbWriter {
       }
       SnapshotValue::Stream(record) => self.stream(record),
     }
-    Ok(())
   }
 
   /// Appends the EOF opcode and the CRC-64 trailer.
