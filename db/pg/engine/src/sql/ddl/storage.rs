@@ -1,5 +1,6 @@
 //! Table storage teardown, partition detach staging, and TRUNCATE execution.
 
+use anydb_autoid::AutoIdKey;
 use anydb_kv::KvClient;
 use anydb_sysview::SetvalRequest;
 
@@ -9,9 +10,31 @@ use super::{
 };
 use crate::{
   auth::role_member_pair_li,
-  engine::{EmbedCatalog, PRIV_TRUNCATE},
+  engine::{EmbedCatalog, PRIV_TRUNCATE, auto_id_key_for_column},
   sql::exec_bridge::check_one_table_priv,
 };
+
+/// Storage table component of one table's column auto-id keys.
+fn auto_id_table_key(meta: &TableMeta) -> PgResult<u64> {
+  AutoIdKey::column_table_component(meta.table_id.get(), meta.phys_table_id)
+    .map_err(|err| pg_error(err.sqlstate(), err.to_string()))
+}
+
+/// Removes one sequence's durable `SYS_AUTOID` row and resident windows.
+pub(super) async fn remove_sequence_watermark<B: KvClient>(
+  engine: &EngineCtx<B>,
+  key: AutoIdKey,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  engine
+    .auto_id
+    .0
+    .remove_budget(key, budget)
+    .await
+    .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+  engine.sys_id.invalidate(key);
+  Ok(())
+}
 
 #[inline(never)]
 pub(super) async fn drop_one_table_in<B: KvClient>(
@@ -42,28 +65,47 @@ pub(super) async fn drop_table_storage<B: KvClient>(
   budget: TimeoutBudget,
 ) -> PgResult<()> {
   let tid = embed.meta.table_id.get();
+  let table_key = auto_id_table_key(&embed.meta)?;
   // Collect dependent object ids without mutating Tier-2 state, so a failed
   // storage commit leaves the in-memory catalog untouched.
   let policy_id_li = engine.tier2.policy_id_li_for_table(tid);
   let trigger_id_li = engine.tier2.trigger_id_li_for_table(tid);
   // A `SERIAL`/identity sequence records its owning column, so dropping the
   // table also drops every sequence owned by it and never leaves an orphan
-  // that points at a missing table.
-  let owned_seq_li: Vec<(SchemaId, String, u32)> = engine
-    .dir
-    .borrow()
-    .sequence_li(auth.tenant_id, auth.db_id)
-    .filter_map(|entry| {
-      let (table_id, _) = entry.owned_by?;
-      (table_id == embed.meta.table_id).then(|| {
-        (
-          entry.meta.schema_id,
-          entry.meta.name.to_string(),
+  // that points at a missing table. The durable watermark of each sequence is
+  // removed together with its catalog row.
+  let owned_seq_li: Vec<(SchemaId, LocalHipStr<'static>, u32, AutoIdKey)> = {
+    let dir = engine.dir.borrow();
+    let mut out = Vec::new();
+    for entry in dir.sequence_li(auth.tenant_id, auth.db_id) {
+      let Some((table_id, col_id)) = entry.owned_by else {
+        continue;
+      };
+      if table_id != embed.meta.table_id {
+        continue;
+      }
+      let key = if entry.binds_column_auto_id {
+        auto_id_key_for_column(&embed.meta, col_id)
+          .map_err(engine_diag)?
+          .0
+      } else {
+        AutoIdKey::column(
+          auth.tenant_id.get(),
+          auth.db_id.get(),
+          0,
           entry.meta.pg_oid.get(),
         )
-      })
-    })
-    .collect();
+        .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?
+      };
+      out.push((
+        entry.meta.schema_id,
+        entry.meta.name.clone(),
+        entry.meta.pg_oid.get(),
+        key,
+      ));
+    }
+    out
+  };
 
   let executor = engine
     .ddl_executor()
@@ -95,7 +137,15 @@ pub(super) async fn drop_table_storage<B: KvClient>(
   engine
     .auto_id
     .0
-    .invalidate_table(auth.tenant_id.get(), auth.db_id.get(), tid);
+    .invalidate_table(auth.tenant_id.get(), auth.db_id.get(), table_key);
+  // The DDL executor purges the durable column rows by logical table id. An
+  // embedded table keys them by physical id, so purge the exact component too.
+  engine
+    .auto_id
+    .0
+    .remove_table_budget(auth.tenant_id.get(), auth.db_id.get(), table_key, budget)
+    .await
+    .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
   let _ = engine.tier2.take_table_policy_id_li(tid);
   let _ = engine.tier2.take_table_trigger_id_li(tid);
   engine.tier2.drop_table_gin(tid);
@@ -136,7 +186,7 @@ pub(super) async fn drop_table_storage<B: KvClient>(
   )
   .await
   .map_err(engine_diag)?;
-  for (seq_schema, seq_name, seq_oid) in owned_seq_li {
+  for (seq_schema, seq_name, seq_oid, seq_key) in owned_seq_li {
     catalog_store::delete_sequence_row(
       &engine.catalog,
       auth.tenant_id,
@@ -155,6 +205,7 @@ pub(super) async fn drop_table_storage<B: KvClient>(
       .sequence
       .borrow_mut()
       .invalidate_seq(auth.tenant_id, auth.db_id, seq_schema, &seq_name);
+    remove_sequence_watermark(engine, seq_key, budget).await?;
   }
   Ok(())
 }
@@ -167,22 +218,58 @@ pub(super) async fn drop_owned_sequence_li<B: KvClient>(
   col_id: ColId,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  let owned_seq_li: Vec<(SchemaId, String, u32)> = engine
+  let table_meta = engine
     .dir
     .borrow()
-    .sequence_li(auth.tenant_id, auth.db_id)
-    .filter_map(|entry| {
-      let (owner_table, owner_col) = entry.owned_by?;
-      (owner_table == table_id && owner_col == col_id).then(|| {
-        (
-          entry.meta.schema_id,
-          entry.meta.name.to_string(),
+    .table_by_id(auth.tenant_id, auth.db_id, table_id)
+    .map(|table| table.meta.clone());
+  let owned_seq_li: Vec<(SchemaId, LocalHipStr<'static>, u32, AutoIdKey)> = {
+    let dir = engine.dir.borrow();
+    let mut out = Vec::new();
+    for entry in dir.sequence_li(auth.tenant_id, auth.db_id) {
+      let Some((owner_table, owner_col)) = entry.owned_by else {
+        continue;
+      };
+      if owner_table != table_id || owner_col != col_id {
+        continue;
+      }
+      let key = if entry.binds_column_auto_id {
+        match &table_meta {
+          Some(meta) => auto_id_key_for_column(meta, col_id).map_err(engine_diag)?.0,
+          None => {
+            log::warn!(
+              "table {} left the resident view before dropping sequence {}",
+              table_id.get(),
+              entry.meta.name.as_str()
+            );
+            AutoIdKey::column(
+              auth.tenant_id.get(),
+              auth.db_id.get(),
+              0,
+              entry.meta.pg_oid.get(),
+            )
+            .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?
+          }
+        }
+      } else {
+        AutoIdKey::column(
+          auth.tenant_id.get(),
+          auth.db_id.get(),
+          0,
           entry.meta.pg_oid.get(),
         )
-      })
-    })
-    .collect();
-  for (seq_schema, seq_name, seq_oid) in owned_seq_li {
+        .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?
+      };
+      out.push((
+        entry.meta.schema_id,
+        entry.meta.name.clone(),
+        entry.meta.pg_oid.get(),
+        key,
+      ));
+    }
+    out
+  };
+  for (seq_schema, seq_name, seq_oid, seq_key) in owned_seq_li {
     catalog_store::delete_sequence_row(
       &engine.catalog,
       auth.tenant_id,
@@ -201,6 +288,7 @@ pub(super) async fn drop_owned_sequence_li<B: KvClient>(
       .sequence
       .borrow_mut()
       .invalidate_seq(auth.tenant_id, auth.db_id, seq_schema, &seq_name);
+    remove_sequence_watermark(engine, seq_key, budget).await?;
   }
   Ok(())
 }
@@ -368,7 +456,7 @@ pub(super) async fn exec_truncate<B: KvClient>(
     if let Some(new_scope) = outcome.new_scope_id {
       next_meta.scope_id = Some(ScopeId::new(new_scope));
     }
-    let tid = next_meta.table_id.get();
+    let table_key = auto_id_table_key(&next_meta)?;
     engine.catalog.cache().remove(TableKey::new(
       auth.tenant_id,
       auth.db_id,
@@ -379,7 +467,7 @@ pub(super) async fn exec_truncate<B: KvClient>(
     engine
       .auto_id
       .0
-      .invalidate_table(auth.tenant_id.get(), auth.db_id.get(), tid);
+      .invalidate_table(auth.tenant_id.get(), auth.db_id.get(), table_key);
 
     rebind_ext_after_truncate(engine, auth, &next_meta)?;
 
@@ -404,7 +492,7 @@ pub(super) async fn exec_truncate<B: KvClient>(
       engine.auto_id.0.invalidate_table(
         auth.tenant_id.get(),
         auth.db_id.get(),
-        meta.table_id.get(),
+        auto_id_table_key(meta)?,
       );
       // Ownership is the single source of truth: a renamed table still resets
       // its identity sequences, while an unrelated same-named sequence with no

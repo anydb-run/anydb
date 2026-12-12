@@ -1,0 +1,237 @@
+//! Reload invalidation is scoped per sequence and survives plugin failures.
+
+#[path = "support/pl_sql.rs"]
+mod pl_sql;
+mod support;
+
+use std::rc::Rc;
+
+use anydb_autoid::AutoIdKey;
+use anydb_base::{DatabaseId, SchemaId, TenantId, TimeoutBudget, TimeoutCeiling};
+use anydb_kv_mock::MockTiKvClient;
+use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_plugin_spi::{PgPlugin, PluginManifest, PluginSet, PluginSpec};
+use anydb_runtime::AnyDbConfig;
+use hio::MockRuntime;
+use pl_sql::exec_all;
+use support::SimEngine;
+
+type TestResult = Result<(), String>;
+
+// The shared SQL helper module compiles every entry point into this binary.
+const _: () = {
+  let _ = pl_sql::cell_str;
+  let _ = pl_sql::exec_err;
+};
+
+/// A pure-Rust extension installed before the reload.
+#[derive(Clone)]
+struct FaultPlugin;
+
+impl PgPlugin for FaultPlugin {
+  fn spec(&self) -> PluginSpec {
+    PluginSpec::new(PluginManifest::simple(
+      "fault_ext",
+      "1.0",
+      "fault injection extension",
+    ))
+  }
+}
+
+/// A second extension added remotely so the reload must install it.
+#[derive(Clone)]
+struct FaultPlugin2;
+
+impl PgPlugin for FaultPlugin2 {
+  fn spec(&self) -> PluginSpec {
+    PluginSpec::new(PluginManifest::simple(
+      "fault_ext2",
+      "1.0",
+      "remote fault injection extension",
+    ))
+  }
+}
+
+fn fault_set() -> PluginSet {
+  PluginSet::new()
+    .with_plugin(FaultPlugin)
+    .with_plugin(FaultPlugin2)
+}
+
+fn independent_key(
+  engine: &EngineCtx<MockTiKvClient>,
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+  name: &str,
+) -> Result<AutoIdKey, String> {
+  let pg_oid = engine
+    .dir
+    .borrow()
+    .sequence_in(tenant_id, db_id, SchemaId::new(1), name)
+    .ok_or_else(|| format!("sequence {name} is not resident"))?
+    .meta
+    .pg_oid
+    .get();
+  AutoIdKey::column(tenant_id.get(), db_id.get(), 0, pg_oid).map_err(|e| e.to_string())
+}
+
+#[test]
+fn one_changed_sequence_keeps_the_other_window() -> TestResult {
+  let rt = MockRuntime::new().map_err(|e| e.to_string())?;
+  rt.block_on(async {
+    let cfg = AnyDbConfig::default();
+    let node_a = Rc::new(support::mock_engine(&cfg).map_err(|e| e.to_string())?);
+    let (tenant, db, role) = node_a
+      .seed(
+        "rev07f3e4a_scope",
+        "main_db",
+        "admin",
+        TimeoutCeiling::default(),
+      )
+      .await
+      .map_err(|e| e.to_string())?;
+    let db_id = db.db_id;
+    let mut sess_a = EmbedSqlSession::new(
+      Rc::clone(&node_a),
+      auth_lookup(tenant.clone(), db.clone(), role.clone()).identity,
+    );
+    exec_all(
+      &mut sess_a,
+      "CREATE SEQUENCE a_seq; CREATE SEQUENCE b_seq;\
+       SELECT nextval('a_seq'); SELECT nextval('b_seq');",
+    )
+    .await?;
+    let a_key = independent_key(&node_a, tenant.tenant_id, db_id, "a_seq")?;
+    let b_key = independent_key(&node_a, tenant.tenant_id, db_id, "b_seq")?;
+    assert!(node_a.auto_id.0.slot_of(a_key).is_some());
+    assert!(node_a.auto_id.0.slot_of(b_key).is_some());
+    let b_last =
+      node_a
+        .sequence
+        .borrow()
+        .last_val(tenant.tenant_id, db_id, SchemaId::new(1), "b_seq");
+    assert!(b_last.is_some());
+
+    // A sibling core alters only `a_seq`; the local core still holds the old
+    // spec and both cached windows.
+    let node_b = Rc::new(node_a.clone_core(&cfg).map_err(|e| e.to_string())?);
+    let mut sess_b = EmbedSqlSession::new(
+      node_b,
+      auth_lookup(tenant.clone(), db.clone(), role.clone()).identity,
+    );
+    exec_all(&mut sess_b, "ALTER SEQUENCE a_seq INCREMENT BY 5").await?;
+
+    node_a.mark_db_stale(tenant.tenant_id, db_id, 0, None);
+    node_a
+      .ensure_db_loaded(tenant.tenant_id, db_id, TimeoutBudget::empty())
+      .await
+      .map_err(|e| e.to_string())?;
+
+    assert!(
+      node_a.auto_id.0.slot_of(a_key).is_none(),
+      "the changed sequence window must be dropped"
+    );
+    assert!(
+      node_a.auto_id.0.slot_of(b_key).is_some(),
+      "an unchanged sequence window must survive the reload"
+    );
+    assert_eq!(
+      node_a
+        .sequence
+        .borrow()
+        .last_val(tenant.tenant_id, db_id, SchemaId::new(1), "a_seq"),
+      None,
+      "the changed sequence local cursor must be dropped"
+    );
+    assert_eq!(
+      node_a
+        .sequence
+        .borrow()
+        .last_val(tenant.tenant_id, db_id, SchemaId::new(1), "b_seq"),
+      b_last,
+      "an unchanged sequence local cursor must survive the reload"
+    );
+    Ok(())
+  })
+}
+
+#[test]
+fn failed_plugin_restore_still_invalidates_changed_sequence() -> TestResult {
+  let rt = MockRuntime::new().map_err(|e| e.to_string())?;
+  rt.block_on(async {
+    let cfg = AnyDbConfig::default();
+    let node_a = Rc::new(support::mock_engine(&cfg).map_err(|e| e.to_string())?);
+    node_a
+      .apply_plugin_set(&fault_set())
+      .map_err(|e| e.to_string())?;
+    let (tenant, db, role) = node_a
+      .seed(
+        "rev07f3e4a_fault",
+        "main_db",
+        "admin",
+        TimeoutCeiling::default(),
+      )
+      .await
+      .map_err(|e| e.to_string())?;
+    let db_id = db.db_id;
+    let mut sess_a = EmbedSqlSession::new(
+      Rc::clone(&node_a),
+      auth_lookup(tenant.clone(), db.clone(), role.clone()).identity,
+    );
+    exec_all(
+      &mut sess_a,
+      "CREATE EXTENSION fault_ext;\
+       CREATE SEQUENCE fault_seq;\
+       SELECT nextval('fault_seq');",
+    )
+    .await?;
+    let key = independent_key(&node_a, tenant.tenant_id, db_id, "fault_seq")?;
+    assert!(node_a.auto_id.0.slot_of(key).is_some());
+    assert!(
+      node_a
+        .sequence
+        .borrow()
+        .last_val(tenant.tenant_id, db_id, SchemaId::new(1), "fault_seq")
+        .is_some()
+    );
+
+    let node_b = Rc::new(node_a.clone_core(&cfg).map_err(|e| e.to_string())?);
+    node_b
+      .apply_plugin_set(&fault_set())
+      .map_err(|e| e.to_string())?;
+    let mut sess_b = EmbedSqlSession::new(
+      Rc::clone(&node_b),
+      auth_lookup(tenant.clone(), db.clone(), role.clone()).identity,
+    );
+    // A remote core adds an extension this core never installed, so the reload
+    // must install it before it can finish.
+    exec_all(
+      &mut sess_b,
+      "CREATE EXTENSION fault_ext2; ALTER SEQUENCE fault_seq INCREMENT BY 7;",
+    )
+    .await?;
+
+    // Exhaust the extension OID space so the plugin restore fails after the
+    // directory snapshot has already been swapped.
+    node_a.plugin_reg.borrow_mut().set_next_oid(u32::MAX);
+    node_a.mark_db_stale(tenant.tenant_id, db_id, 0, None);
+    let reload = node_a
+      .ensure_db_loaded(tenant.tenant_id, db_id, TimeoutBudget::empty())
+      .await;
+    assert!(reload.is_err(), "the injected plugin restore must fail");
+
+    assert!(
+      node_a.auto_id.0.slot_of(key).is_none(),
+      "a failed plugin restore must not keep the stale sequence window"
+    );
+    assert_eq!(
+      node_a
+        .sequence
+        .borrow()
+        .last_val(tenant.tenant_id, db_id, SchemaId::new(1), "fault_seq"),
+      None,
+      "a failed plugin restore must not keep the stale local cursor"
+    );
+    Ok(())
+  })
+}

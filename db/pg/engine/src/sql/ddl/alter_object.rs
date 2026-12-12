@@ -414,6 +414,9 @@ pub(super) async fn exec_alter_sequence<B: KvClient>(
   require_schema_id_owner(engine, auth, schema_id, &name)?;
   let previous_owned_by = entry.owned_by;
   let previous_binds_column_auto_id = entry.binds_column_auto_id;
+  let previous_increment_by = entry.increment_by;
+  let previous_min_value = entry.min_value;
+  let previous_max_value = entry.max_value;
   let mut restart = None;
   for &action_id in arena.list_slice(def.action_li) {
     let Node::AlterAction(action) = arena.node(action_id) else {
@@ -463,6 +466,12 @@ pub(super) async fn exec_alter_sequence<B: KvClient>(
     entry.called = false;
   }
   let owned_changed = entry.owned_by != previous_owned_by;
+  // Any option that changes how the next value is derived must drop the local
+  // `AutoIdCache` window: a cached contiguous window was aligned for the old
+  // increment or bounds and would otherwise keep serving old-step values.
+  let options_changed = entry.increment_by != previous_increment_by
+    || entry.min_value != previous_min_value
+    || entry.max_value != previous_max_value;
   // Rebinding a native `SERIAL`/identity sequence to another table or column,
   // or detaching it with `OWNED BY NONE`, severs the shared column watermark:
   // the sequence must allocate on its own `(0, pg_oid)` key and never rebase
@@ -486,6 +495,7 @@ pub(super) async fn exec_alter_sequence<B: KvClient>(
   // rewind the owning column. A fresh, never-advanced sequence needs no rebase
   // at all: an absent watermark already starts at the declared minimum.
   let need_rebase = restart.is_some()
+    || options_changed
     || (owned_changed && previous_binds_column_auto_id && (entry.called || entry.current_val != 0));
   if need_rebase {
     let (key, kind) = engine
@@ -498,7 +508,12 @@ pub(super) async fn exec_alter_sequence<B: KvClient>(
       )
       .map_err(engine_diag)?;
     // Rebase the distributed watermark so a changed owner (a different column
-    // key) or an explicit RESTART resumes from the persisted cursor.
+    // key), an option change or an explicit RESTART resumes from the persisted
+    // cursor. `RESTART` and an option change on an independent, already-called
+    // sequence own the local cursor, so they rewrite the watermark exactly and
+    // may move it below a previously reserved window. A sequence bound to a
+    // shared column watermark only advances, because a sibling core may already
+    // have handed out the reserved range of that column.
     let base_val = if entry.called {
       entry
         .current_val
@@ -506,11 +521,22 @@ pub(super) async fn exec_alter_sequence<B: KvClient>(
     } else {
       entry.current_val.saturating_sub(1)
     };
-    engine
-      .auto_id
-      .force_rebase_budget(key, kind, base_val, budget)
-      .await
-      .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+    let exact =
+      restart.is_some() || (options_changed && entry.called && !entry.binds_column_auto_id);
+    let watermark = if exact {
+      engine
+        .auto_id
+        .0
+        .reset_budget(key, kind, base_val, budget)
+        .await
+    } else {
+      engine
+        .auto_id
+        .0
+        .force_rebase_budget(key, kind, base_val, budget)
+        .await
+    };
+    watermark.map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
     engine
       .sequence
       .borrow_mut()

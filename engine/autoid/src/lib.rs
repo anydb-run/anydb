@@ -9,11 +9,12 @@
 //!
 //! [`BoundedAutoIdCache::try_rollback_last`] reclaims an unconsumed last value,
 //! [`BoundedAutoIdCache::rebase`] advances the durable watermark after an
-//! explicit identifier was inserted, and [`BoundedAutoIdCache::force_rebase_budget`]
-//! rewrites it in either direction for `TRUNCATE ... RESTART IDENTITY` and
-//! `setval`, so a retried `ON CONFLICT` statement and a reset both stay
-//! collision-free. [`SysIdAllocator`] exposes the same windows for every
-//! cluster-global identifier domain.
+//! explicit identifier was inserted, [`BoundedAutoIdCache::force_rebase_budget`]
+//! only raises it, and [`BoundedAutoIdCache::reset_budget`] rewrites it in
+//! either direction for `TRUNCATE ... RESTART IDENTITY` and `setval`, so a
+//! retried `ON CONFLICT` statement and a reset both stay collision-free.
+//! [`SysIdAllocator`] exposes the same windows for every cluster-global
+//! identifier domain.
 
 mod cache;
 mod error;

@@ -244,7 +244,8 @@ impl<B: KvClient> SequenceRuntime<B> {
     };
     self
       .auto_id
-      .force_rebase_budget(key, kind, watermark, budget)
+      .0
+      .reset_budget(key, kind, watermark, budget)
       .await
       .map_err(|err| Error::Session(err.to_string()))?;
     self.sequence.borrow_mut().push_setval_done(req.clone());

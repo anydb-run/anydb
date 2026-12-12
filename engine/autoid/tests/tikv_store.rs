@@ -120,7 +120,7 @@ fn tikv_store_reserves_rebases_and_purges() -> TestResult {
 }
 
 #[test]
-fn force_rebase_resets_and_remove_db_purges_one_database() -> TestResult {
+fn reset_rewrites_and_remove_db_purges_one_database() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -135,7 +135,7 @@ fn force_rebase_resets_and_remove_db_purges_one_database() -> TestResult {
         .map(|(start, end, _)| (start, end))?,
       (1, 8)
     );
-    assert_eq!(store.force_rebase(hot, 0, i64::MAX, budget).await?, 0);
+    assert_eq!(store.reset(hot, 0, i64::MAX, budget).await?, 0);
     assert_eq!(
       store
         .fetch_add(FetchReq::new(hot, 4, 1, 1, i64::MAX), budget)

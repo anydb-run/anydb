@@ -8,7 +8,7 @@
 //! store call through the shared [`anydb_base::SingleFlight`] queue. The resident
 //! window count is hard bounded by the shared [`anydb_base::BoundedLru`].
 //!
-//! A durable reset (`rebase`, `force_rebase`, `remove`) advances a per-key
+//! A durable reset (`rebase`, `force_rebase`, `reset`, `remove`) advances a per-key
 //! generation fence. A refill that started under an older generation of its key
 //! is dropped on install, so a stale reservation can never move the local cursor
 //! below the authoritative watermark. Fencing one key never burns the
@@ -351,11 +351,12 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
     Ok(watermark)
   }
 
-  /// Rewrites the durable watermark, including a downward reset.
+  /// Raises the durable watermark to at least `next_val`.
   ///
   /// The resident window is dropped and the generation fence advances, so the
-  /// next allocation reserves from the new watermark instead of serving a stale
-  /// window. `TRUNCATE ... RESTART IDENTITY` and `setval` use this path.
+  /// next allocation reserves from the advanced watermark instead of serving a
+  /// stale window. A caller can never lower a watermark that another core
+  /// already advanced; use [`Self::reset_budget`] for `setval` and restarts.
   pub async fn force_rebase_budget(
     &self,
     key: AutoIdKey,
@@ -371,6 +372,30 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
       .store
       .force_rebase(key, next_val, type_max, budget)
       .await?;
+    let mut state = self.state.borrow_mut();
+    state.fence_in_flight(key);
+    state.evict_key(key);
+    Ok(watermark)
+  }
+
+  /// Rewrites the durable watermark exactly, including a downward reset.
+  ///
+  /// The resident window is dropped and the generation fence advances, so the
+  /// next allocation reserves from the new watermark instead of serving a stale
+  /// window. `TRUNCATE ... RESTART IDENTITY`, `setval` and
+  /// `ALTER SEQUENCE ... RESTART` use this path.
+  pub async fn reset_budget(
+    &self,
+    key: AutoIdKey,
+    kind: AutoIdKind,
+    next_val: i64,
+    budget: TimeoutBudget,
+  ) -> Result<i64> {
+    let type_max = kind.max_val();
+    if next_val > type_max {
+      return Err(AutoIdErr::Overflow { max: type_max });
+    }
+    let watermark = self.store.reset(key, next_val, type_max, budget).await?;
     let mut state = self.state.borrow_mut();
     state.fence_in_flight(key);
     state.evict_key(key);
@@ -437,7 +462,7 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
   ///
   /// A monotonic batch reservation at or above `slot.end`, or a delayed CDC
   /// echo committed at or before `slot.commit_ts`, leaves this node's disjoint
-  /// `[batch_start, end]` window valid, whereas a newer downward `force_rebase`
+  /// `[batch_start, end]` window valid, whereas a newer downward `reset`
   /// (`setval` / `RESTART IDENTITY`) invalidates it immediately.
   pub fn invalidate_if_watermark_below_at(
     &self,
@@ -460,15 +485,6 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
     state.evict_key(key)
   }
 
-  /// Drops one resident window only if `watermark` sits below its owned ceiling.
-  ///
-  /// A monotonic batch reservation at or above `slot.end` leaves this node's
-  /// disjoint `[batch_start, end]` window valid, whereas a downward `force_rebase`
-  /// (`setval` / `RESTART IDENTITY`) invalidates it immediately.
-  pub fn invalidate_if_watermark_below(&self, key: AutoIdKey, watermark: i64) -> bool {
-    self.invalidate_if_watermark_below_at(key, watermark, 0)
-  }
-
   /// Drops every resident window of one tenant and returns the drop count.
   pub fn invalidate_tenant(&self, tenant_id: u64) -> usize {
     let mut state = self.state.borrow_mut();
@@ -483,25 +499,29 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
     state.evict_where(|slot| slot.key.tenant_id == tenant_id && slot.key.db_id == db_id)
   }
 
-  /// Drops every resident user-column window of one logical table.
+  /// Drops every resident user-column window of one auto-id table component.
+  ///
+  /// `table_key` must be the component stored inside the column key, that is
+  /// [`AutoIdKey::column_table_component`] of the owning table: the logical id
+  /// when it fits the 31-bit field and the physical id for an embedded table.
+  /// Passing a raw 56-bit logical id would silently miss those windows.
   ///
   /// A remote `ALTER TABLE ... RESTART IDENTITY` or column rewrite changes the
-  /// table descriptor, so every window derived from that table id must refill
-  /// from the durable watermark before serving another row.
-  pub fn invalidate_table(&self, tenant_id: u64, db_id: u64, table_id: u64) -> usize {
+  /// table descriptor, so every window derived from that table must refill
+  /// from the durable watermark before serving another row. The table index
+  /// keeps this lookup proportional to the windows of one table instead of
+  /// scanning every resident tenant.
+  pub fn invalidate_table(&self, tenant_id: u64, db_id: u64, table_key: u64) -> usize {
     let mut state = self.state.borrow_mut();
-    state.fence_where(|key| {
-      key.tenant_id == tenant_id
-        && key.db_id == db_id
-        && key.is_column()
-        && key.column_table_id() == table_id
-    });
-    state.evict_where(|slot| {
-      slot.key.tenant_id == tenant_id
-        && slot.key.db_id == db_id
-        && slot.key.is_column()
-        && slot.key.column_table_id() == table_id
-    })
+    let key_li = state.table_key_li(tenant_id, db_id, table_key);
+    let mut dropped = 0;
+    for key in key_li {
+      state.fence_in_flight(key);
+      if state.evict_key(key) {
+        dropped += 1;
+      }
+    }
+    dropped
   }
 
   /// Drops every resident window after a full-cache invalidation.

@@ -78,6 +78,16 @@ impl AutoIdStore for GatedStore {
       .await
   }
 
+  async fn reset(
+    &self,
+    key: AutoIdKey,
+    next_val: i64,
+    type_max: i64,
+    budget: TimeoutBudget,
+  ) -> AutoResult<i64> {
+    self.inner.reset(key, next_val, type_max, budget).await
+  }
+
   async fn remove(&self, key: AutoIdKey, budget: TimeoutBudget) -> AutoResult<()> {
     self.inner.remove(key, budget).await
   }

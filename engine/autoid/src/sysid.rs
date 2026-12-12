@@ -240,7 +240,7 @@ impl<S: AutoIdStore> SysIdAllocator<S> {
       .await
   }
 
-  /// Rewrites one watermark, including a downward reset.
+  /// Raises one watermark to at least `next_val` without ever lowering it.
   pub async fn force_rebase(
     &self,
     key: AutoIdKey,
@@ -252,6 +252,17 @@ impl<S: AutoIdStore> SysIdAllocator<S> {
       .cache
       .force_rebase_budget(key, kind, next_val, budget)
       .await
+  }
+
+  /// Rewrites one watermark exactly, including a downward reset.
+  pub async fn reset(
+    &self,
+    key: AutoIdKey,
+    kind: AutoIdKind,
+    next_val: i64,
+    budget: TimeoutBudget,
+  ) -> Result<i64> {
+    self.cache.reset_budget(key, kind, next_val, budget).await
   }
 
   /// Drops one watermark and its resident window.
@@ -288,11 +299,6 @@ impl<S: AutoIdStore> SysIdAllocator<S> {
     self.cache.invalidate(key)
   }
 
-  /// Drops one resident window only when `watermark` moved below its ceiling.
-  pub fn invalidate_if_watermark_below(&self, key: AutoIdKey, watermark: i64) -> bool {
-    self.cache.invalidate_if_watermark_below(key, watermark)
-  }
-
   /// Drops one resident window only when `watermark` moved below its ceiling
   /// in a commit strictly newer than the window's reservation.
   pub fn invalidate_if_watermark_below_at(
@@ -316,9 +322,9 @@ impl<S: AutoIdStore> SysIdAllocator<S> {
     self.cache.invalidate_tenant(tenant_id)
   }
 
-  /// Drops every resident system-domain window of one logical table.
-  pub fn invalidate_table(&self, tenant_id: u64, db_id: u64, table_id: u64) -> usize {
-    self.cache.invalidate_table(tenant_id, db_id, table_id)
+  /// Drops every resident user-column window of one auto-id table component.
+  pub fn invalidate_table(&self, tenant_id: u64, db_id: u64, table_key: u64) -> usize {
+    self.cache.invalidate_table(tenant_id, db_id, table_key)
   }
 
   /// Drops every resident window after a full-cache invalidation.

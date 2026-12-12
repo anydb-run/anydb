@@ -3,7 +3,8 @@
 mod support;
 use std::{rc::Rc, str::from_utf8};
 
-use anydb_base::{EngineKind, RoleScope, TimeoutBudget, TimeoutCeiling};
+use anydb_autoid::AutoIdKey;
+use anydb_base::{EngineKind, RoleScope, SchemaId, TimeoutBudget, TimeoutCeiling};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_kv_mock::MockTiKvClient;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgTenantAuth};
@@ -532,12 +533,13 @@ fn nested_array_constructor_builds_real_multidimensional_array() -> TestResult {
 }
 
 #[test]
-fn template_clone_preserves_live_sequence_cursor() -> TestResult {
+fn template_clone_clears_the_reserved_sequence_watermark() -> TestResult {
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(async {
     let mut f = build().await?;
     exec_all(&mut f.admin, "CREATE DATABASE seq_tpl;").await?;
     let tpl = login(&f.auth, "review", "admin", "seq_tpl").await?;
+    let tpl_db = tpl.db_id;
     let mut tpl_session = EmbedSqlSession::new(Rc::clone(&f.engine), tpl);
     exec_all(&mut tpl_session, "CREATE SEQUENCE seq;").await?;
     assert_eq!(
@@ -552,15 +554,29 @@ fn template_clone_preserves_live_sequence_cursor() -> TestResult {
         .as_deref(),
       Some("2")
     );
+    let pg_oid = f
+      .engine
+      .dir
+      .borrow()
+      .sequence_in(f.tenant_id, tpl_db, SchemaId::new(1), "seq")
+      .map(|entry| entry.meta.pg_oid.get())
+      .ok_or("template sequence is not resident")?;
+    let key =
+      AutoIdKey::column(f.tenant_id.get(), tpl_db.get(), 0, pg_oid).map_err(|e| e.to_string())?;
+    let reserved = f.engine.auto_id.0.slot_of(key).map_or(0, |slot| slot.end);
+    assert!(reserved >= 2);
+
     exec_all(&mut f.admin, "CREATE DATABASE seq_clone TEMPLATE seq_tpl;").await?;
     let clone = login(&f.auth, "review", "admin", "seq_clone").await?;
     let mut clone_session = EmbedSqlSession::new(Rc::clone(&f.engine), clone);
-    assert_eq!(
-      cell_str(&mut clone_session, "SELECT nextval('seq');")
-        .await?
-        .as_deref(),
-      Some("3"),
-      "the cloned sequence must continue past the live template cursor"
+    let cloned: i64 = cell_str(&mut clone_session, "SELECT nextval('seq');")
+      .await?
+      .ok_or("missing cloned nextval")?
+      .parse()
+      .map_err(|e| format!("bad cloned sequence value: {e}"))?;
+    assert!(
+      cloned > reserved,
+      "cloned sequence {cloned} must clear the reserved watermark {reserved}"
     );
     Ok::<(), String>(())
   })?;

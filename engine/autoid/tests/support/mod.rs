@@ -101,6 +101,26 @@ impl AutoIdStore for MemAutoIdStore {
     if next_val > type_max {
       return Err(AutoIdErr::Overflow { max: type_max });
     }
+    let target = next_val.max(0);
+    let mut state = self.state.borrow_mut();
+    let current = state.water.get(&key).copied().unwrap_or(0);
+    if current >= target {
+      return Ok(current);
+    }
+    state.water.insert(key, target);
+    Ok(target)
+  }
+
+  async fn reset(
+    &self,
+    key: AutoIdKey,
+    next_val: i64,
+    type_max: i64,
+    _budget: TimeoutBudget,
+  ) -> AutoResult<i64> {
+    if next_val > type_max {
+      return Err(AutoIdErr::Overflow { max: type_max });
+    }
     let next = next_val.max(0);
     self.state.borrow_mut().water.insert(key, next);
     Ok(next)
