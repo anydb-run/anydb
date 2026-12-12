@@ -13,7 +13,7 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{EngineKind, LeaseOwnerId, TimeoutBudget, Tso, UsageSlice};
+use anydb_base::{EngineKind, Error as BaseError, LeaseOwnerId, TimeoutBudget, Tso, UsageSlice};
 use anydb_catalog::{CatalogInvalidation, DatabaseMeta};
 use anydb_cdc::{InvalidationKey, WatchEvent, WatchKind, WatchPayload};
 use anydb_ddl::{GcAdvance, GcQueue};
@@ -611,7 +611,7 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
       Either::Right(Ok(Some(batch))) => {
         coalesce_batch_invalidation_li(&batch.change_li, &mut coalesced_li);
         for &(key, commit_ts) in &coalesced_li {
-          self.engine.apply_cdc_invalidation(key, None, commit_ts);
+          self.engine.apply_cdc_invalidation(key, commit_ts);
           sent = sent.saturating_add(self.publish_key(key, commit_ts));
         }
         self.cdc_checkpoint = self.cdc_checkpoint.max(batch.resolved_ts.get());
@@ -734,10 +734,7 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
   }
 
   /// Opens an embedded session for an explicit tenant, database and role.
-  ///
-  /// # Errors
-  ///
-  /// Returns the catalog lookup failure of an unknown tenant or role.
+  /// Returns the lookup failure of an unknown tenant or role.
   pub async fn session_as(
     &mut self,
     tenant: &str,
@@ -760,6 +757,11 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
       .resolve_auth(&req, TimeoutBudget::empty(), &token)
       .await
       .map_err(auth_diag)?;
+    // The wire layer rejects the verifier-less placeholder as `28P01`; an
+    // embedded session has no handshake, so it must fail closed here.
+    if lookup.identity.role_id.get() == 0 {
+      return Err(auth_diag(BaseError::Auth));
+    }
     Ok(SessionHandle::new(
       Rc::clone(&self.engine),
       lookup.identity,

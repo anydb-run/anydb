@@ -3,7 +3,7 @@
 use anydb_pg_err::PgDiag;
 
 use super::*;
-use crate::pl_host::static_sqlstate;
+use crate::pl_host::catalog_sqlstate;
 
 /// Messages raised by one `DO` block.
 pub type NoticeList = Vec<(NoticeLevel, String)>;
@@ -56,7 +56,7 @@ impl Tier2Error {
     match error {
       Error::SequenceRefill => Self::SequenceRefill,
       other => {
-        let sqlstate = static_sqlstate(&other.sqlstate());
+        let sqlstate = catalog_sqlstate(&other.sqlstate());
         Self::sql(sqlstate, other.to_string())
       }
     }

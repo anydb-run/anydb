@@ -554,6 +554,7 @@ fn pg_proc_and_functiondef_reflect_routine_meta() {
     secdef: false,
     lang: 14,
     src: String::from("SELECT $1 + $2"),
+    execute_grantee_li: Vec::new(),
   }]);
   let mut eval = SysFuncEval::new(&ctx, &source);
   let def = eval

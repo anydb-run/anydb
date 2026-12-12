@@ -13,7 +13,7 @@ use super::{
 };
 #[cfg(feature = "pg_abi")]
 use crate::plugin_txn::revert_plugin_undo;
-use crate::tier2::{require_routine_owner, role_inherits_owner};
+use crate::tier2::{drop_acl, ensure_default_acl, require_routine_owner, role_inherits_owner};
 pub(super) fn expr_unquoted_text(
   arena: &AstArena<'_>,
   expr_opt: Option<ExprAstId>,
@@ -176,11 +176,7 @@ pub(crate) async fn require_routine_replace_owner<B: KvClient>(
 }
 
 /// Persists one routine row and records its in-memory identity.
-///
-/// `owner_role_id` is decided by the caller: `CREATE OR REPLACE` passes the
-/// existing owner, a fresh routine passes the current caller, and
-/// `ALTER ... OWNER TO` passes the new owner. The catalog row is written before
-/// any in-memory map changes, so a failed commit leaves both untouched.
+/// The caller decides `owner_role_id`; the catalog row is written first.
 pub(crate) async fn persist_routine_obj<B: KvClient>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
@@ -194,6 +190,7 @@ pub(crate) async fn persist_routine_obj<B: KvClient>(
   let existing = engine
     .tier2
     .routine_meta_of(auth.tenant_id, auth.db_id, sig_text);
+  let fresh = existing.is_none();
   let object_id = match existing {
     Some((_, object_id)) => object_id,
     None => u64::from(
@@ -237,6 +234,8 @@ pub(crate) async fn persist_routine_obj<B: KvClient>(
   engine
     .tier2
     .record_routine_owner(auth.tenant_id, auth.db_id, sig_text, owner_role_id);
+  // A fresh routine starts with PostgreSQL's implicit `PUBLIC` execute grant.
+  ensure_default_acl(engine, auth.tenant_id, auth.db_id, sig_text, fresh, budget).await?;
   Ok(())
 }
 
@@ -400,6 +399,7 @@ pub(super) async fn exec_drop_function<B: KvClient>(
         .await
         .map_err(store_diag)?;
       }
+      drop_acl(engine, auth.tenant_id, auth.db_id, sig_text, budget).await?;
     }
     if let Some((schema_id, object_id)) = c_func {
       catalog_store::delete_ext_row(

@@ -227,6 +227,7 @@ fn routine(namespace_oid: u32) -> RoutineMeta {
     secdef: true,
     lang: 14,
     src: String::from("SELECT $1::text"),
+    execute_grantee_li: Vec::new(),
   }
 }
 

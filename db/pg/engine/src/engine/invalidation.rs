@@ -136,29 +136,25 @@ impl<B: KvClient> EngineCtx<B> {
     self.apply_runtime_invalidation(msg.into())
   }
 
-  /// Applies one CDC invalidation carrying optional committed `value` bytes.
+  /// Applies one CDC invalidation carrying its committed auto-id watermark.
   ///
   /// For `SYS_AUTOID`, monotonic batch commits at or above the local window
   /// ceiling keep the core's disjoint cached range intact across self-echo.
-  pub(crate) fn apply_cdc_invalidation(
-    &self,
-    key: InvalidationKey,
-    value: Option<&[u8]>,
-    commit_ts: Tso,
-  ) {
+  pub(crate) fn apply_cdc_invalidation(&self, key: InvalidationKey, commit_ts: Tso) {
     if let InvalidationKey::AutoId {
       tenant_id,
       db_id,
       seq_id,
-      watermark,
+      watermark: Some(watermark),
     } = key
-      && let Some(wm) = watermark.or_else(|| {
-        value
-          .and_then(|raw| <[u8; 8]>::try_from(raw).ok())
-          .map(i64::from_be_bytes)
-      })
     {
-      self.invalidate_auto_id_seq_if_below(tenant_id.get(), db_id.get(), seq_id, wm, commit_ts);
+      self.invalidate_auto_id_seq_if_below(
+        tenant_id.get(),
+        db_id.get(),
+        seq_id,
+        watermark,
+        commit_ts,
+      );
       return;
     }
     self.apply_runtime_invalidation(RuntimeInvalidation::from_key(key, commit_ts));

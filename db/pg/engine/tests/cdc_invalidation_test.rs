@@ -489,10 +489,14 @@ fn tenant_role_rename_and_conn_limit_follow_cdc_invalidation() -> TestResult {
       .await
       .expect_err("the old tenant name must be evicted");
     assert_eq!(err.sqlstate(), "28000");
-    let err = lookup(&auth, "alice", "acme_db", "acme2")
+    // A missing role resolves to the verifier-less `28P01` password denial.
+    let denied = lookup(&auth, "alice", "acme_db", "acme2")
       .await
-      .expect_err("the old role name must be evicted");
-    assert_eq!(err.sqlstate(), "28000");
+      .map_err(|err| format!("the old role name must be evicted: {err}"))?;
+    assert!(
+      denied.scram_verifier().is_none(),
+      "the evicted role name must not resolve to a verifier"
+    );
     let renamed_lookup = lookup(&auth, "alice2", "acme_db", "acme2").await?;
     assert_eq!(renamed_lookup.identity.tenant_name.as_str(), "acme2");
     assert_eq!(renamed_lookup.identity.role_name.as_str(), "alice2");

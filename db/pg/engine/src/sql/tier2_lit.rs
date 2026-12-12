@@ -18,7 +18,7 @@ use super::{
 };
 use crate::{
   pl_host::EmbedRoutineHost,
-  tier2::{SqlRoutine, definer_identity, type_pg_oid},
+  tier2::{SqlRoutine, check_execute, definer_identity, type_pg_oid},
 };
 
 /// Splits the argument list of one `CALL` / `SELECT fn(...)` call.
@@ -270,12 +270,6 @@ impl<B: KvClient> EmbedSqlSession<B> {
     routine: &SqlRoutine,
     budget: TimeoutBudget,
   ) -> PgResult<bool> {
-    // A `SECURITY DEFINER` body must run under its recorded owner identity:
-    // the synchronous `SqlUdfEval` path always evaluates as the caller, so it
-    // can never serve a definer routine.
-    if routine.security_definer {
-      return Ok(true);
-    }
     if routine.returns_set {
       return Ok(false);
     }
@@ -358,6 +352,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
         format!("function \"{name}\" does not exist"),
       ));
     };
+    // The caller's `EXECUTE` privilege is checked before the definer identity
+    // is resolved, so ownership never authorizes a strict NULL call either.
+    check_execute(&self.engine, &self.auth, &routine.sig_text())?;
     let value = if routine.strict && arg_li.iter().any(OwnedDatum::is_null) {
       OwnedDatum::Null
     } else {

@@ -11,7 +11,7 @@ use std::{io, rc::Rc};
 
 use anydb_base::{
   AuthCredential, DatabaseId, EngineKind, Error as BaseError, LeaseOwnerId, RoleId, RoleScope,
-  TenantId, TimeoutBudget,
+  TenantId, TimeoutBudget, TimeoutCeiling,
 };
 use anydb_catalog::{DatabaseMeta, Error as CatalogError};
 use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq, SessionIdentity};
@@ -25,8 +25,8 @@ use anydb_pg_proto::{AuthLookup, pg_error};
 use anydb_plan::resolve_role_member;
 use anydb_runtime::Error as RuntimeError;
 use anydb_tenant::{
-  AuthLookup as TenantAuthLookup, Error as TenantError, RoleMember, TenantMeta, TenantPlane,
-  TenantRole, TiKvTenantStore,
+  AuthLookup as TenantAuthLookup, Error as TenantError, RoleMember, TenantLoader, TenantMeta,
+  TenantPlane, TenantRole, TiKvTenantStore,
 };
 use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
@@ -477,6 +477,69 @@ pub fn resolve_auth_error(err: RuntimeError) -> BaseError {
   }
 }
 
+impl<B: KvClient> PgTenantAuth<B> {
+  /// Builds the verifier-less lookup that makes a missing role indistinguishable
+  /// from a wrong password on the wire.
+  ///
+  /// An existing `NOLOGIN` role keeps its precise `28000`: the tenant plane
+  /// authorizes it, and only an absent role collapses into `28P01`. The
+  /// placeholder identity never reaches session admission because the wire
+  /// layer rejects the missing verifier first.
+  async fn denied_password_lookup(
+    &self,
+    req: &EngineLoginReq<'_>,
+    timeout: TimeoutBudget,
+  ) -> Option<AuthLookup> {
+    if !self
+      .plane
+      .resolve_login(req)
+      .is_err_and(|err| matches!(err, TenantError::RoleNotAuthorized))
+    {
+      return None;
+    }
+    let resolved = req.resolve();
+    let name = resolved.tenant_name?;
+    let snapshot = self
+      .plane
+      .store()
+      .load_by_name(name, timeout)
+      .await
+      .ok()??;
+    let role_exists = snapshot.role_li.iter().any(|role| {
+      role.engine == EngineKind::Pg && role.name.as_str().eq_ignore_ascii_case(resolved.role_name)
+    });
+    if role_exists {
+      return None;
+    }
+    let meta = &snapshot.meta;
+    Some(AuthLookup {
+      identity: SessionIdentity {
+        engine: EngineKind::Pg,
+        tenant_id: meta.tenant_id,
+        tenant_name: meta.name.clone(),
+        db_id: DatabaseId::new(0),
+        db_name: LocalHipStr::from(req.database_name),
+        role_id: RoleId::new(0),
+        role_name: LocalHipStr::from(resolved.role_name),
+        scope: RoleScope::DatabaseScoped,
+        is_superuser: false,
+        can_replicate: false,
+        require_tls: meta.require_tls,
+        tenant_ceiling: meta.timeout_ceiling,
+        db_ceiling: TimeoutCeiling::default(),
+        role_ceiling: TimeoutCeiling::default(),
+      },
+      valid_until_us: None,
+      credential: AuthCredential::None,
+      bypass_rls: false,
+      tenant_cap: meta.max_conn,
+      engine_cap: 0,
+      db_cap: 0,
+      role_cap: None,
+    })
+  }
+}
+
 impl<B: KvClient> EngineAuthSpi for PgTenantAuth<B> {
   type Lookup = AuthLookup;
 
@@ -490,7 +553,20 @@ impl<B: KvClient> EngineAuthSpi for PgTenantAuth<B> {
       return Err(BaseError::Canceled);
     }
     let effective = self.effective_req(req);
-    let tenant_lookup = self.plane.resolve_auth(&effective, timeout, abort).await?;
+    let tenant_lookup = match self.plane.resolve_auth(&effective, timeout, abort).await {
+      Ok(lookup) => lookup,
+      Err(err) => {
+        // A role absent from the tenant keeps the password path's generic
+        // `28P01`: without a verifier the wire handshake fails exactly like a
+        // wrong password, so a client cannot enumerate role names.
+        if matches!(&err, BaseError::Auth)
+          && let Some(denied) = self.denied_password_lookup(&effective, timeout).await
+        {
+          return Ok(denied);
+        }
+        return Err(err);
+      }
+    };
     let tenant_id = tenant_lookup.identity.tenant_id;
     let snapshot = self
       .engine

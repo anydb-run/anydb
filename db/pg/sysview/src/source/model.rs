@@ -382,6 +382,11 @@ pub struct RoutineMeta {
   pub lang: u32,
   /// `pg_proc.prosrc`.
   pub src: String,
+  /// Roles holding `EXECUTE`; role `0` is `PUBLIC`.
+  ///
+  /// An empty vector means the routine has no recorded ACL and therefore
+  /// keeps PostgreSQL's implicit `PUBLIC` grant.
+  pub execute_grantee_li: Vec<RoleId>,
 }
 
 /// Installed extension row backing `pg_extension`.

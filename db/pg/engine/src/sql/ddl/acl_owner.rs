@@ -15,8 +15,12 @@ use super::{
   default_acl::{mark_db_acl_strict, parse_table_priv_bits},
   parse_util::node_name,
   prelude::*,
+  routine::parse_drop_func_sig,
 };
-use crate::engine::{PUBLIC_ROLE_ID, PgAclState, TableAclDelta, TableAclGrant, TableAclUpdate};
+use crate::{
+  engine::{PUBLIC_ROLE_ID, PgAclState, TableAclDelta, TableAclGrant, TableAclUpdate},
+  tier2::{PRIV_EXECUTE, apply_execute_delta, require_routine_owner},
+};
 
 /// Executes `GRANT` or `REVOKE` statements for role memberships, database
 /// `CONNECT` scope, schemas, tables, sequences, and routines.
@@ -161,6 +165,46 @@ pub(super) async fn exec_grant_stmt<B: KvClient>(
 
   let raw_stmt = grant.span.slice(sql).to_ascii_lowercase();
   let priv_li = collect_name_li(arena, grant.privilege_li);
+  let routine_sig_li = resolve_grant_target_routine_li(ctx, grant, &raw_stmt)?;
+  if !routine_sig_li.is_empty() {
+    let execute = !priv_li.is_empty()
+      && priv_li.iter().all(|token| {
+        token.eq_ignore_ascii_case("execute")
+          || token.eq_ignore_ascii_case("all")
+          || token.eq_ignore_ascii_case("all privileges")
+      });
+    if !execute {
+      return Err(pg_error(
+        SQLSTATE_SYNTAX_ERROR,
+        "invalid privilege type for function",
+      ));
+    }
+    for sig_text in &routine_sig_li {
+      let owner = engine
+        .tier2
+        .routine_owner_of(auth.tenant_id, auth.db_id, sig_text);
+      require_routine_owner(engine, auth, sig_text, owner, budget).await?;
+    }
+    let delta_li: Vec<TableAclDelta> = grantee_id_li
+      .iter()
+      .map(|&role_id| TableAclDelta {
+        role_id,
+        grant_bits: if grant.revoke { 0 } else { PRIV_EXECUTE },
+        revoke_bits: if grant.revoke { PRIV_EXECUTE } else { 0 },
+      })
+      .collect();
+    for sig_text in &routine_sig_li {
+      apply_execute_delta(
+        engine,
+        auth.tenant_id,
+        auth.db_id,
+        sig_text,
+        delta_li.clone(),
+        budget,
+      )
+      .await?;
+    }
+  }
   let target_table_li = resolve_grant_target_table_li(ctx, grant, &raw_stmt);
   if !target_table_li.is_empty() {
     let priv_bits = parse_table_priv_bits(&priv_li)?;
@@ -225,6 +269,70 @@ fn sync_table_acl(
       acl.revoke_table_priv(tenant_id, db_id, table_id, grant.role_id, stale);
     }
   }
+}
+
+/// Resolves the routine signatures named by `GRANT`/`REVOKE ... ON FUNCTION`.
+///
+/// An unqualified overload set that cannot be ranked is rejected with `42725`
+/// instead of granting an arbitrary candidate.
+fn resolve_grant_target_routine_li<B: KvClient>(
+  ctx: &DdlCtx<'_, '_, B>,
+  grant: &GrantStmt,
+  raw_lower: &str,
+) -> PgResult<Vec<String>> {
+  let DdlCtx {
+    engine,
+    auth,
+    arena,
+    sql,
+    search_li,
+    ..
+  } = *ctx;
+  if grant.object == Some(GrantObject::Generic) && raw_lower.contains("all functions in schema") {
+    let mut out = Vec::new();
+    for schema_name in collect_name_li(arena, grant.object_li) {
+      let schema_id = engine
+        .dir
+        .borrow()
+        .schema(auth.tenant_id, auth.db_id, &schema_name)
+        .map(|schema| schema.schema_id);
+      let Some(schema_id) = schema_id else {
+        continue;
+      };
+      out.extend(
+        engine
+          .tier2
+          .routine_meta_li_for_schema(auth.tenant_id, auth.db_id, schema_id)
+          .into_iter()
+          .map(|(sig_text, ..)| sig_text),
+      );
+    }
+    return Ok(out);
+  }
+  if grant.object != Some(GrantObject::Function) {
+    return Ok(Vec::new());
+  }
+  let mut out = Vec::new();
+  for &id in arena.list_slice(grant.object_li) {
+    let part_li = node_id_part_li(arena, id);
+    let name = part_li.last().map(String::as_str).unwrap_or_default();
+    let raw = match arena.node(id) {
+      Node::Name { span, .. } => span.slice(sql),
+      _ => name,
+    };
+    let arg_sig = parse_drop_func_sig(engine, auth, search_li, raw)?;
+    let schema = part_li
+      .len()
+      .checked_sub(2)
+      .map(|idx| part_li[idx].as_str());
+    out.extend(
+      engine
+        .tier2
+        .matching_function_sig_li(auth.tenant_id, auth.db_id, schema, name, arg_sig.as_deref())
+        .map_err(|err| pg_error("42725", err))?,
+    );
+  }
+  Ok(out)
 }
 
 fn resolve_grant_target_table_li<B: KvClient>(

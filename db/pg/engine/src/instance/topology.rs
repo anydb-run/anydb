@@ -633,7 +633,7 @@ where
         Ok(Some(batch)) => {
           coalesce_batch_invalidation_li(&batch.change_li, &mut coalesced_li);
           for &(key, commit_ts) in &coalesced_li {
-            engine.apply_cdc_invalidation(key, None, commit_ts);
+            engine.apply_cdc_invalidation(key, commit_ts);
             publish_invalidation(&mut watch, key, commit_ts)?;
           }
           cdc_checkpoint = cdc_checkpoint.max(batch.resolved_ts.get());

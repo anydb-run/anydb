@@ -10,6 +10,7 @@ mod invalidate;
 mod model;
 mod partition;
 mod policy;
+mod routine_acl;
 mod routine_auth;
 mod routine_call;
 mod search;
@@ -74,7 +75,13 @@ use itoa::Buffer as ItoaBuffer;
 pub use model::*;
 pub use partition::key_kind_li_for;
 pub(crate) use partition::*;
-pub(crate) use routine_auth::{definer_identity, require_routine_owner, role_inherits_owner};
+pub(crate) use routine_acl::{
+  PRIV_EXECUTE, apply_execute_delta, check_execute, copy_acl, drop_acl, ensure_default_acl,
+  execute_grantee_li,
+};
+pub(crate) use routine_auth::{
+  definer_identity, definer_identity_in, require_routine_owner, role_inherits_owner,
+};
 pub(crate) use search::RestoreHooks;
 pub use spill::*;
 pub(crate) use sql_routine::*;

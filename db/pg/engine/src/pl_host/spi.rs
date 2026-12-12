@@ -24,7 +24,6 @@ use ihash::HashMap;
 
 use crate::{
   engine::{EmbedCatalog, EngineCtx},
-  pl_host::static_sqlstate,
   sql::{
     exec_bridge::{check_plan_table_priv, handle_col, internal, store_diag},
     util::effective_search_path,
@@ -151,7 +150,7 @@ impl<B: KvClient> SpiCache<B> {
     )
     .map_err(|err| plugin_err(err.sqlstate(), err.to_string()))?;
     check_plan_table_priv(&self.engine, &self.auth, Some(&self.catalog), &plan)
-      .map_err(|diag| plugin_err(static_sqlstate(diag.sqlstate), diag.message))?;
+      .map_err(|diag| plugin_err(diag.sqlstate, diag.message))?;
     let plan_ref = PlanIr::as_ref(&plan);
     let mut missing = Vec::new();
     for node in plan_ref.node_li {
