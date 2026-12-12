@@ -135,6 +135,14 @@ fn advisory_lock_wait_retries_and_wakes_in_async_operators() -> TestResult {
   }
 
   impl SysViewHostSpi for MockAdvisoryHost {
+  fn encode_record(&self, _field_li: &[(SqlType, OwnedDatum)]) -> ExecResult<OwnedDatum> {
+    Err(ExecError::Invalid("composite rows are unsupported"))
+  }
+
+  fn render_record_text(&self, _payload: &[u8]) -> ExecResult<String> {
+    Err(ExecError::Invalid("composite rows are unsupported"))
+  }
+
     fn eval_builtin(&self, name: &str, _arg_li: &[OwnedDatum]) -> ExecResult<OwnedDatum> {
       if name == "pg_advisory_lock" {
         if self.locked.get() {
@@ -377,13 +385,24 @@ fn aggregate_local_order_by_sorts_collected_items() -> TestResult {
       Vec::new(),
       Vec::new(),
       vec![array, text],
-      vec![SqlType::Text, SqlType::Text],
+      vec![SqlType::TextArray, SqlType::Text],
     )));
     let mut ctx = ExecContext::new(TimeoutBudget::empty());
     assert_eq!(
       collect(&mut exec, &mut ctx).await?,
       vec![vec![
-        OwnedDatum::Text("{\"c\",\"b\",\"a\",\"d\"}".into()),
+        OwnedDatum::Array(
+          SqlArray::from_owned_slice(
+            SqlType::Text,
+            &[
+              OwnedDatum::Text("c".into()),
+              OwnedDatum::Text("b".into()),
+              OwnedDatum::Text("a".into()),
+              OwnedDatum::Text("d".into()),
+            ],
+          )
+          .expect("ordered array_agg")
+        ),
         OwnedDatum::Text("d|a|b|c".into()),
       ]]
     );

@@ -20,6 +20,12 @@ pub use node::*;
 pub use oracle::*;
 pub use slot::*;
 
+/// Canonical function name of the lowered composite row constructor.
+///
+/// The PostgreSQL binder encodes `ROW(...)` as a system function call so the
+/// session host can attach the dialect wire type OIDs.
+pub const ROW_CONSTRUCTOR_FUNC: &str = "pg_catalog.row_constructor";
+
 /// Owned flat plan produced by the binder.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PlanIr {

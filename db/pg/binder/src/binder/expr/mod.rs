@@ -14,6 +14,9 @@ use super::Binder;
 
 mod agg;
 mod agg_util;
+mod array_concat;
+mod catalog_help;
+mod enum_range;
 mod func;
 mod literal;
 mod operator;
@@ -232,6 +235,64 @@ impl<C: CatalogView> Binder<'_, C> {
       } => {
         let (to, type_mod) = self.type_name_of(arena, *type_name)?;
         let value = self.bind_expr(arena, *expr)?;
+        // A `reg*` cast on a bare parameter maps the client-supplied catalog
+        // name to its OID, so the parameter stays `text` and the session host
+        // resolves it at evaluation time.
+        if matches!(
+          to,
+          SqlType::Regclass
+            | SqlType::Regtype
+            | SqlType::Regproc
+            | SqlType::Regnamespace
+            | SqlType::Regrole
+        ) && let Some(index) = self.param_of(value)
+        {
+          self.constrain_param(index, SqlType::Text);
+          if let Some(ty) = self.plan.expr_ty_li.get_mut(value.index()) {
+            ty.sql_type = SqlType::Text;
+          }
+          let nullable = self.ty_of(value).nullable;
+          return self.make_expr(
+            ExprNode::Cast {
+              arg: value,
+              to,
+              type_mod,
+            },
+            ExprTy {
+              sql_type: to,
+              nullable,
+            },
+          );
+        }
+        // A `reg*[]` cast maps each client-supplied catalog name to its OID,
+        // so the parameter stays a `text[]` and the session host resolves the
+        // names at evaluation time.
+        if matches!(
+          to,
+          SqlType::RegclassArray
+            | SqlType::RegtypeArray
+            | SqlType::RegprocArray
+            | SqlType::RegnamespaceArray
+            | SqlType::RegroleArray
+        ) && let Some(index) = self.param_of(value)
+        {
+          self.constrain_param(index, SqlType::TextArray);
+          if let Some(ty) = self.plan.expr_ty_li.get_mut(value.index()) {
+            ty.sql_type = SqlType::TextArray;
+          }
+          let nullable = self.ty_of(value).nullable;
+          return self.make_expr(
+            ExprNode::Cast {
+              arg: value,
+              to,
+              type_mod,
+            },
+            ExprTy {
+              sql_type: to,
+              nullable,
+            },
+          );
+        }
         // An explicit array cast on a bare parameter fixes that parameter's
         // type so later occurrences such as `UNNEST($1)` see the element type.
         // Scalar casts stay open, matching PostgreSQL's inference, where a
@@ -360,7 +421,7 @@ impl<C: CatalogView> Binder<'_, C> {
         Some(query) => self.bind_array_subquery(arena, *query),
         None => self.bind_array_ctor(arena, *element_li),
       },
-      Expr::Row { .. } => Err(Error::Unsupported("row constructor")),
+      Expr::Row { element_li, .. } => self.bind_row(arena, *element_li),
     }
   }
 

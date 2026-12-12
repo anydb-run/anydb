@@ -238,7 +238,11 @@ pub(crate) fn call<'a>(
     | FuncId::ToJson
     | FuncId::ArrayToJson
     | FuncId::JsonbArrayElements
-    | FuncId::JsonbArrayElementsText => json::call(id, arg_li, ctx),
+    | FuncId::JsonbArrayElementsText
+    | FuncId::JsonArrayElements
+    | FuncId::JsonArrayElementsText
+    | FuncId::JsonObjectKeys
+    | FuncId::JsonbObjectKeys => json::call(id, arg_li, ctx),
     FuncId::GenerateSubscripts
     | FuncId::ArrayGet
     | FuncId::Int2VectorGet

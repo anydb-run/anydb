@@ -104,6 +104,8 @@ pub(crate) enum PgSysFunc {
   PgSizePretty,
   /// `has_table_privilege`
   HasTablePrivilege,
+  /// `has_any_column_privilege`
+  HasAnyColumnPrivilege,
   /// `has_database_privilege`
   HasDatabasePrivilege,
   /// `has_schema_privilege`
@@ -207,6 +209,7 @@ impl PgSysFunc {
       Self::PgTablespaceSize => "pg_tablespace_size",
       Self::PgSizePretty => "pg_size_pretty",
       Self::HasTablePrivilege => "has_table_privilege",
+      Self::HasAnyColumnPrivilege => "has_any_column_privilege",
       Self::HasDatabasePrivilege => "has_database_privilege",
       Self::HasSchemaPrivilege => "has_schema_privilege",
       Self::HasFunctionPrivilege => "has_function_privilege",
@@ -468,7 +471,7 @@ impl PgSysFunc {
         ret: SqlType::Text,
         variadic: false,
       },
-      Self::HasTablePrivilege => FuncSig {
+      Self::HasTablePrivilege | Self::HasAnyColumnPrivilege => FuncSig {
         arg_li: &[SqlType::AnyElement, SqlType::Text],
         ret: SqlType::Bool,
         variadic: true,
@@ -626,6 +629,7 @@ impl PgSysFunc {
       | Self::PgRelationSize => arg_cnt >= 1 && arg_cnt <= 2,
       Self::PgGetExpr | Self::PgGetIndexdef => arg_cnt >= 1 && arg_cnt <= 3,
       Self::HasTablePrivilege
+      | Self::HasAnyColumnPrivilege
       | Self::HasDatabasePrivilege
       | Self::HasSchemaPrivilege
       | Self::HasFunctionPrivilege
@@ -680,6 +684,7 @@ impl PgSysFunc {
       (Self::PgRelationSize, 1) => Some(SqlType::Text),
       (
         Self::HasTablePrivilege
+        | Self::HasAnyColumnPrivilege
         | Self::HasDatabasePrivilege
         | Self::HasSchemaPrivilege
         | Self::HasFunctionPrivilege

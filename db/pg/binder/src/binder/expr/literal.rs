@@ -216,6 +216,27 @@ impl<C: CatalogView> Binder<'_, C> {
         *expr = self.cast_expr(*expr, target, CastContext::Implicit)?;
       }
     }
+    // `format` renders every argument through its output text form, so a
+    // `reg*` value must be resolved to its catalog name before the call.
+    if func == PgSysFunc::Format {
+      for expr in &mut arg_id_li {
+        if matches!(
+          self.ty_of(*expr).sql_type,
+          SqlType::Regclass
+            | SqlType::Regtype
+            | SqlType::Regproc
+            | SqlType::Regnamespace
+            | SqlType::Regrole
+            | SqlType::RegclassArray
+            | SqlType::RegtypeArray
+            | SqlType::RegprocArray
+            | SqlType::RegnamespaceArray
+            | SqlType::RegroleArray
+        ) {
+          *expr = self.cast_expr(*expr, SqlType::Text, CastContext::Explicit)?;
+        }
+      }
+    }
     self.make_pg_sys_call(func, arg_id_li)
   }
 

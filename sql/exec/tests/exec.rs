@@ -10,7 +10,7 @@ use std::{
 
 use anydb_base::{
   ColId, DatabaseId, Datum, IndexId, JsonbDoc, LockStrength, LockWait, OwnedDatum, RoleId,
-  SchemaId, SqlDecimal, SqlType, TableId, TenantId, TierPolicy, TimeoutBudget,
+  SchemaId, SqlArray, SqlDecimal, SqlType, TableId, TenantId, TierPolicy, TimeoutBudget,
 };
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta,

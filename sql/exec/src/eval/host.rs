@@ -27,6 +27,15 @@ pub trait SysViewHostSpi: SysViewProviderSpi + 'static {
   /// Renders one OID as the catalog name of a `reg*` target type.
   fn render_reg_name(&self, target: SqlType, oid: u32) -> Result<String>;
 
+  /// Encodes one composite row in the dialect wire format.
+  ///
+  /// Every field carries its declared SQL type so the dialect can emit the
+  /// matching type OID and binary payload.
+  fn encode_record(&self, field_li: &[(SqlType, OwnedDatum)]) -> Result<OwnedDatum>;
+
+  /// Renders one encoded composite row as its PostgreSQL text form.
+  fn render_record_text(&self, payload: &[u8]) -> Result<String>;
+
   /// Reads one session or server setting.
   fn setting(&self, name: &str) -> Option<String>;
 
@@ -112,6 +121,18 @@ impl SysViewHostSpi for NoSysView {
 
   fn render_reg_name(&self, _target: SqlType, _oid: u32) -> Result<String> {
     Err(Error::Invalid("reg* name rendering is unavailable"))
+  }
+
+  fn encode_record(&self, _field_li: &[(SqlType, OwnedDatum)]) -> Result<OwnedDatum> {
+    Err(Error::Invalid(
+      "composite rows require a PostgreSQL session host",
+    ))
+  }
+
+  fn render_record_text(&self, _payload: &[u8]) -> Result<String> {
+    Err(Error::Invalid(
+      "composite rows require a PostgreSQL session host",
+    ))
   }
 
   async fn wait_advisory(&self) -> Result<()> {
@@ -293,6 +314,16 @@ impl<P: SysViewHostSpi> SysEvalHost<P> {
   /// Renders one OID as the name of a `reg*` target type.
   pub fn render_reg_name(&self, target: SqlType, oid: u32) -> Result<String> {
     self.provider.render_reg_name(target, oid)
+  }
+
+  /// Encodes one composite row in the dialect wire format.
+  pub fn encode_record(&self, field_li: &[(SqlType, OwnedDatum)]) -> Result<OwnedDatum> {
+    self.provider.encode_record(field_li)
+  }
+
+  /// Renders one encoded composite row as its PostgreSQL text form.
+  pub fn render_record_text(&self, payload: &[u8]) -> Result<String> {
+    self.provider.render_record_text(payload)
   }
 
   /// Renders the SQL type name of one runtime value.
@@ -535,6 +566,7 @@ fn slot_datum<'a>(
         slot
           .outer_li
           .get(depth)
+          .or_else(|| slot.outer_li.last())
           .and_then(|row| row.get(reference.col_slot as usize))
           .map_or(Datum::Null, OwnedDatum::as_datum),
       )
@@ -568,10 +600,11 @@ fn slot_owned(entry: &Slot, literal: Option<&OwnedDatum>, slot: &SlotValue) -> R
         && let Some(shared) = &slot.outer_shared
       {
         let depth = usize::from(reference.depth.saturating_sub(1));
+        let stack = shared.borrow();
         return Ok(
-          shared
-            .borrow()
+          stack
             .get(depth)
+            .or_else(|| stack.last())
             .and_then(|row| row.get(reference.col_slot as usize))
             .cloned()
             .unwrap_or(OwnedDatum::Null),

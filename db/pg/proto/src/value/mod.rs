@@ -30,6 +30,7 @@ use anydb_int::{
 pub use array::{
   decode_array_binary, decode_array_text, decode_pg_array_binary, decode_pg_array_binary_with,
   decode_pg_array_text, encode_array_binary, encode_array_text, write_pg_array_binary,
+  write_pg_array_binary_oid,
 };
 use ipnet::IpNet;
 use itoa::Buffer as ItoaBuffer;
@@ -59,7 +60,7 @@ use crate::{
   buf::{Reader, nullable_len},
   error::{ProtoError, Result},
   limit::MAX_ARRAY_LEN,
-  oid::FormatCode,
+  oid::{FormatCode, type_oid},
   repl::PgLsn,
 };
 
@@ -346,9 +347,13 @@ pub fn encode_datum_typed_tz(
   {
     return Err(ProtoError::BadValue("datum type"));
   }
+  // A text-like array such as `name[]` or `text[]` shares one storage layout,
+  // and a composite array keeps an opaque payload; the declared element OID is
+  // written by the array encoder, so equivalent payloads are accepted here.
   if let Datum::Array(arr) = datum
     && let Some(expected_elem) = sql_type.array_element()
     && arr.elem_type() != expected_elem
+    && !array_elem_compatible(expected_elem, arr.elem_type())
   {
     return Err(ProtoError::BadValue("array element type"));
   }
@@ -380,8 +385,37 @@ pub fn encode_datum_typed_tz(
       Ok(())
     }
     (SqlType::Inet, FormatCode::Text, Datum::Inet(net)) => write_inet(out, &net),
+    (_, FormatCode::Binary, Datum::Array(arr)) if sql_type.is_array() => {
+      let elem_oid = sql_type
+        .array_element()
+        .map_or_else(|| type_oid(arr.elem_type()), type_oid);
+      write_pg_array_binary_oid(arr, elem_oid.0, out)
+    }
     _ => encode_datum(datum, format, out),
   }
+}
+
+/// Whether a packed array element may stand in for a declared element type.
+fn array_elem_compatible(expected: SqlType, actual: SqlType) -> bool {
+  fn text_like(ty: SqlType) -> bool {
+    matches!(
+      ty,
+      SqlType::Text
+        | SqlType::Varchar
+        | SqlType::Bpchar
+        | SqlType::Char
+        | SqlType::Name
+        | SqlType::Cstring
+        | SqlType::Unknown
+    )
+  }
+  expected == actual
+    || (text_like(expected) && text_like(actual))
+    || (expected == SqlType::Record
+      && matches!(
+        actual,
+        SqlType::Bytea | SqlType::Text | SqlType::Unknown | SqlType::Record
+      ))
 }
 
 /// Renders a `timestamptz` as wall-clock text plus its numeric UTC offset.

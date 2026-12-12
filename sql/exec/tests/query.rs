@@ -7,7 +7,7 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{OwnedDatum, SchemaId, SqlType, TimeoutBudget};
+use anydb_base::{OwnedDatum, SchemaId, SqlArray, SqlType, TimeoutBudget};
 use anydb_exec::{
   AggSpec, AggregateExec, DataRow, DeltaExec, Error, ExecContext, FilterExec, FrameBound,
   FrameSpec, PartialAvg, PartialStateCol, PartialVar, PhysExec, Predicate, ProjectExec,

@@ -567,6 +567,10 @@ fn code_to_binary(code: i32) -> Result<(BinaryOp, bool)> {
     7 => (BinaryOp::LikeInsensitive, false),
     8 => (BinaryOp::Like, true),
     9 => (BinaryOp::LikeInsensitive, true),
+    10 => (BinaryOp::RegexMatch, false),
+    11 => (BinaryOp::RegexMatchInsensitive, false),
+    12 => (BinaryOp::RegexMatch, true),
+    13 => (BinaryOp::RegexMatchInsensitive, true),
     _ => return Err(Error::InvalidArgument("quantified operator")),
   })
 }

@@ -152,6 +152,10 @@ func_table! {
   JsonBuildArray => "json_build_array", [SqlType::AnyElement], SqlType::Json, true;
   JsonbArrayElements => "jsonb_array_elements", [SqlType::Jsonb], SqlType::JsonbArray, false;
   JsonbArrayElementsText => "jsonb_array_elements_text", [SqlType::Jsonb], SqlType::TextArray, false;
+  JsonArrayElements => "json_array_elements", [SqlType::Json], SqlType::JsonArray, false;
+  JsonArrayElementsText => "json_array_elements_text", [SqlType::Json], SqlType::TextArray, false;
+  JsonObjectKeys => "json_object_keys", [SqlType::Json], SqlType::TextArray, false;
+  JsonbObjectKeys => "jsonb_object_keys", [SqlType::Jsonb], SqlType::TextArray, false;
   ArrayToJson => "array_to_json", [SqlType::AnyArray], SqlType::Json, false;
   JsonbSet => "jsonb_set", [SqlType::Jsonb, SqlType::AnyElement, SqlType::Jsonb], SqlType::Jsonb, true;
   JsonbInsert => "jsonb_insert", [SqlType::Jsonb, SqlType::AnyElement, SqlType::Jsonb], SqlType::Jsonb, true;

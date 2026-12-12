@@ -29,7 +29,7 @@ fn hash_agg_single_key_int_text_composite_and_distinct_set() -> TestResult {
         SqlType::Int8,
         SqlType::Int8,
         SqlType::Int8,
-        SqlType::Text,
+        SqlType::Int8Array,
       ],
     )));
     let out = collect(&mut text_agg).await?;
@@ -41,7 +41,16 @@ fn hash_agg_single_key_int_text_composite_and_distinct_set() -> TestResult {
     assert_eq!(g1[1], OwnedDatum::Int8(4));
     assert_eq!(g1[2], OwnedDatum::Int8(1));
     assert_eq!(g1[3], OwnedDatum::Int8(20));
-    assert_eq!(g1[4], OwnedDatum::Text("{10,NULL}".into()));
+    assert_eq!(
+      g1[4],
+      OwnedDatum::Array(
+        SqlArray::from_owned_slice(
+          SqlType::Int8,
+          &[OwnedDatum::Int8(10), OwnedDatum::Null]
+        )
+        .expect("distinct array_agg")
+      )
+    );
 
     // 2. Single-key Int GROUP BY + Composite GROUP BY.
     let int_rows = vec![

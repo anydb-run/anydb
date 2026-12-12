@@ -51,6 +51,7 @@ pub(super) static SYS_FUNC_BY_NAME: Map<&'static str, PgSysFunc> = phf_map! {
   "pg_tablespace_size" => PgSysFunc::PgTablespaceSize,
   "pg_size_pretty" => PgSysFunc::PgSizePretty,
   "has_table_privilege" => PgSysFunc::HasTablePrivilege,
+  "has_any_column_privilege" => PgSysFunc::HasAnyColumnPrivilege,
   "has_database_privilege" => PgSysFunc::HasDatabasePrivilege,
   "has_schema_privilege" => PgSysFunc::HasSchemaPrivilege,
   "has_function_privilege" => PgSysFunc::HasFunctionPrivilege,

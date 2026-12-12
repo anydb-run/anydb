@@ -68,9 +68,15 @@ pub(crate) fn call<'a>(
   }
   if matches!(
     id,
-    FuncId::JsonbArrayElements | FuncId::JsonbArrayElementsText
+    FuncId::JsonbArrayElements
+      | FuncId::JsonbArrayElementsText
+      | FuncId::JsonArrayElements
+      | FuncId::JsonArrayElementsText
   ) {
     return array_element_li(id, arg(arg_li, 0, id)?, ctx);
+  }
+  if matches!(id, FuncId::JsonObjectKeys | FuncId::JsonbObjectKeys) {
+    return object_key_li(arg(arg_li, 0, id)?, ctx);
   }
   let lhs = arg(arg_li, 0, id)?;
   if let Datum::Jsonb(view) = lhs {
@@ -305,14 +311,32 @@ pub(super) fn parse(datum: Datum<'_>) -> Result<Value> {
 /// Expands a `jsonb` array into a SQL array of elements; the projection
 /// executor expands the returned array into one row per element.
 fn array_element_li<'a>(id: FuncId, value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
-  let Datum::Jsonb(reader) = value else {
-    return Ok(Datum::Null);
+  // The `json` variants arrive as their text document; parse them into the
+  // shared indexed representation before walking the array.
+  let parsed;
+  let reader = match value {
+    Datum::Jsonb(reader) => reader,
+    Datum::Text(text) => {
+      parsed = JsonbDoc::from_json_str(text).map_err(|_| Error::Json("malformed document"))?;
+      parsed.as_ref()
+    }
+    _ => return Ok(Datum::Null),
   };
   let count = reader
     .array_len()
     .ok_or(Error::Json("jsonb_array_elements expects a jsonb array"))?;
-  let text = id == FuncId::JsonbArrayElementsText;
-  let elem_ty = if text { SqlType::Text } else { SqlType::Jsonb };
+  let text = matches!(
+    id,
+    FuncId::JsonbArrayElementsText | FuncId::JsonArrayElementsText
+  );
+  let json = id == FuncId::JsonArrayElements;
+  let elem_ty = if text {
+    SqlType::Text
+  } else if json {
+    SqlType::Json
+  } else {
+    SqlType::Jsonb
+  };
   let mut builder = SqlArrayBuilder::with_capacity(elem_ty, count, true, 0)
     .map_err(|_| Error::InvalidArgument("cannot build jsonb element array"))?;
   let mut buf = Vec::new();
@@ -320,7 +344,7 @@ fn array_element_li<'a>(id: FuncId, value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> R
     let element = reader
       .get_index_usize(index)
       .ok_or(Error::Json("corrupt jsonb array"))?;
-    if text {
+    if text || json {
       buf.clear();
       if !element.write_text(&mut buf) {
         builder
@@ -346,6 +370,39 @@ fn array_element_li<'a>(id: FuncId, value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> R
   let stored = ctx
     .alloc_array(built.as_bytes())
     .ok_or(Error::InvalidArgument("corrupt jsonb element array"))?;
+  Ok(Datum::Array(stored))
+}
+
+/// Expands a JSON object's keys into a SQL text array.
+fn object_key_li<'a>(value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> Result<Datum<'a>> {
+  let parsed;
+  let reader = match value {
+    Datum::Jsonb(reader) => reader,
+    Datum::Text(text) => {
+      parsed = JsonbDoc::from_json_str(text).map_err(|_| Error::Json("malformed document"))?;
+      parsed.as_ref()
+    }
+    _ => return Ok(Datum::Null),
+  };
+  let count = reader
+    .object_len()
+    .ok_or(Error::Json("json_object_keys expects a jsonb object"))?;
+  let mut builder = SqlArrayBuilder::with_capacity(SqlType::Text, count, false, 0)
+    .map_err(|_| Error::InvalidArgument("cannot build object key array"))?;
+  for index in 0..count {
+    let (key, _) = reader
+      .object_pair(index)
+      .ok_or(Error::Json("corrupt jsonb object"))?;
+    builder
+      .push_datum(Datum::Text(key))
+      .map_err(|_| Error::InvalidArgument("cannot append object key"))?;
+  }
+  let built = builder
+    .finish()
+    .map_err(|_| Error::InvalidArgument("cannot finish object key array"))?;
+  let stored = ctx
+    .alloc_array(built.as_bytes())
+    .ok_or(Error::InvalidArgument("corrupt object key array"))?;
   Ok(Datum::Array(stored))
 }
 

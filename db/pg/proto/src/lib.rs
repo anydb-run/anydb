@@ -84,5 +84,5 @@ pub use value::{
   decode_pg_array_text, decode_record_array_binary, decode_record_binary, encode_array_binary,
   encode_array_text, encode_datum, encode_datum_binary, encode_datum_text, encode_datum_typed,
   encode_datum_typed_tz, encode_record_array_binary, encode_record_array_shaped,
-  encode_record_binary, write_pg_array_binary,
+  encode_record_binary, write_pg_array_binary, write_pg_array_binary_oid,
 };

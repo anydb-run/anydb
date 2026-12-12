@@ -161,6 +161,18 @@ impl SysViewHostSpi for PgSysViewProvider {
     eval.render_reg_name(target, oid).map_err(to_exec_error)
   }
 
+  fn encode_record(&self, _field_li: &[(SqlType, OwnedDatum)]) -> ExecResult<OwnedDatum> {
+    Err(ExecError::Invalid(
+      "composite rows require a PostgreSQL session host",
+    ))
+  }
+
+  fn render_record_text(&self, _payload: &[u8]) -> ExecResult<String> {
+    Err(ExecError::Invalid(
+      "composite rows require a PostgreSQL session host",
+    ))
+  }
+
   fn resolve_namespace_id(&self, text: &str) -> ExecResult<u32> {
     // Share the `regnamespace` resolver so numeric OIDs are validated and
     // quoted identifiers keep their case exactly like every other `reg*` cast.

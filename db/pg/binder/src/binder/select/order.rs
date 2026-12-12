@@ -170,6 +170,39 @@ impl<C: CatalogView> Binder<'_, C> {
     expr: ExprAstId,
     ctx: &mut TargetCtx<'_>,
   ) -> Result<(ExprId, ExprId)> {
+    // PostgreSQL resolves a bare `DISTINCT ON (name)` through the output
+    // aliases first, exactly like `ORDER BY name`.
+    if let Expr::ColumnRef { field_li, .. } = arena.expr(expr) {
+      let name_li = name_text(arena, *field_li);
+      if name_li.len() == 1
+        && let Some(name) = name_li.first()
+      {
+        let mut hit_li: Vec<usize> = ctx
+          .target_name_li
+          .iter()
+          .enumerate()
+          .filter_map(|(index, item)| (item == name).then_some(index))
+          .collect();
+        if hit_li.len() > 1 {
+          return Err(Error::AmbiguousColumn {
+            name: String::from(*name),
+          });
+        }
+        if let Some(index) = hit_li.pop() {
+          let col = ctx
+            .col_li
+            .get(index)
+            .copied()
+            .ok_or(Error::Internal("output column vanished"))?;
+          let bound = ctx
+            .target_expr_li
+            .get(index)
+            .copied()
+            .ok_or(Error::Internal("output expression vanished"))?;
+          return Ok((self.output_expr_at(index, col)?, bound));
+        }
+      }
+    }
     let bound = self.bind_expr(arena, expr)?;
     let output = if let Some(index) = self.output_index_by_expr(bound, ctx.target_expr_li) {
       let col = ctx
