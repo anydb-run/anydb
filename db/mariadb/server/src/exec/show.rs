@@ -129,6 +129,7 @@ pub(crate) fn run<B: KvClient>(session: &MariaDbSession<B>, show: &ShowStmt) -> 
   }
   Ok(Outcome {
     col_name_li: table.col_li,
+    col_type_li: Vec::new(),
     row_li: table
       .row_li
       .into_iter()

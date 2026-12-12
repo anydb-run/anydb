@@ -1,8 +1,12 @@
 //! Initial handshake packets of MySQL 4.1+ / MariaDB 13.
 
+use core::mem::size_of;
+
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, transmute};
+
 use crate::{
   PROTOCOL_VERSION,
-  buf::{Reader, read_lenenc_str, write_cstr, write_lenenc_str, write_u16_le, write_u32_le},
+  buf::{Reader, read_lenenc_str, write_cstr, write_lenenc_str, write_u32_le},
   capability::{
     CLIENT_CONNECT_ATTRS, CLIENT_CONNECT_WITH_DB, CLIENT_DEPRECATE_EOF, CLIENT_MULTI_RESULTS,
     CLIENT_MULTI_STATEMENTS, CLIENT_PLUGIN_AUTH, CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA,
@@ -35,6 +39,26 @@ const SCRAMBLE_HEAD_LEN: usize = 8;
 
 /// Minimum second scramble part size the protocol requires.
 const SCRAMBLE_TAIL_MIN_LEN: usize = 13;
+
+/// Fixed little-endian segment between the connection id and the plugin data.
+#[repr(C)]
+#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+struct HandshakeFixedWire {
+  scramble_head: [u8; SCRAMBLE_HEAD_LEN],
+  filler: u8,
+  capability_low: [u8; 2],
+  character_set: u8,
+  status: [u8; 2],
+  capability_high: [u8; 2],
+  auth_len: u8,
+  reserved: [u8; HANDSHAKE_RESERVED_LEN],
+  extended_capability: [u8; 4],
+}
+
+const _: () = assert!(
+  size_of::<HandshakeFixedWire>()
+    == SCRAMBLE_HEAD_LEN + 1 + 2 + 1 + 2 + 2 + 1 + HANDSHAKE_RESERVED_LEN + 4
+);
 
 /// Server initial handshake, protocol version 10.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,15 +164,18 @@ impl<'a> HandshakeV10<'a> {
 
     let mut head = [0_u8; SCRAMBLE_HEAD_LEN];
     head[..self.scramble_head.len()].copy_from_slice(self.scramble_head);
-    out.extend_from_slice(&head);
-    out.push(0);
-    write_u16_le(out, self.capability as u16);
-    out.push(self.character_set);
-    write_u16_le(out, self.status);
-    write_u16_le(out, (self.capability >> 16) as u16);
-    out.push((scramble_len + 1) as u8);
-    out.extend_from_slice(&[0_u8; HANDSHAKE_RESERVED_LEN]);
-    write_u32_le(out, self.extended_capability);
+    let fixed: [u8; size_of::<HandshakeFixedWire>()] = transmute!(HandshakeFixedWire {
+      scramble_head: head,
+      filler: 0,
+      capability_low: (self.capability as u16).to_le_bytes(),
+      character_set: self.character_set,
+      status: self.status.to_le_bytes(),
+      capability_high: ((self.capability >> 16) as u16).to_le_bytes(),
+      auth_len: (scramble_len + 1) as u8,
+      reserved: [0_u8; HANDSHAKE_RESERVED_LEN],
+      extended_capability: self.extended_capability.to_le_bytes(),
+    });
+    out.extend_from_slice(&fixed);
     out.extend_from_slice(self.scramble_tail);
     for _ in self.scramble_tail.len()..SCRAMBLE_TAIL_MIN_LEN - 1 {
       out.push(0);
@@ -174,16 +201,16 @@ impl<'a> HandshakeV10<'a> {
     }
     let server_version = r.cstr_str()?;
     let connection_id = r.u32_le()?;
-    let scramble_head = r.take(SCRAMBLE_HEAD_LEN)?;
-    r.skip(1)?;
-    let lower = u32::from(r.u16_le()?);
-    let character_set = r.u8()?;
-    let status = r.u16_le()?;
-    let upper = u32::from(r.u16_le()?);
+    let fixed = HandshakeFixedWire::ref_from_bytes(r.take(size_of::<HandshakeFixedWire>())?)
+      .map_err(|_| Error::BadValue("handshake fixed segment"))?;
+    let scramble_head = &fixed.scramble_head[..];
+    let lower = u32::from(u16::from_le_bytes(fixed.capability_low));
+    let character_set = fixed.character_set;
+    let status = u16::from_le_bytes(fixed.status);
+    let upper = u32::from(u16::from_le_bytes(fixed.capability_high));
     let capability = lower | (upper << 16);
-    let auth_len = usize::from(r.u8()?);
-    r.skip(HANDSHAKE_RESERVED_LEN)?;
-    let extended_capability = r.u32_le()?;
+    let auth_len = usize::from(fixed.auth_len);
+    let extended_capability = u32::from_le_bytes(fixed.extended_capability);
     let tail_len = if auth_len > SCRAMBLE_HEAD_LEN {
       (auth_len - SCRAMBLE_HEAD_LEN).max(SCRAMBLE_TAIL_MIN_LEN)
     } else {

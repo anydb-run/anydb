@@ -16,5 +16,8 @@ workspace = true
 [dependencies]
 anydb_base.workspace = true
 anydb_mariadb_err.workspace = true
+ed25519-dalek.workspace = true
+sha1.workspace = true
+sha2.workspace = true
 thiserror = "2.0.21"
 zerocopy.workspace = true

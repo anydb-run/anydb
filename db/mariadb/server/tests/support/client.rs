@@ -245,10 +245,11 @@ impl<S: AsyncReadRent + AsyncWriteRent> Client<S> {
 
   /// Sends `COM_INIT_DB`.
   pub async fn init_db(&mut self, name: &str) -> io::Result<Vec<u8>> {
-    let mut payload = Vec::with_capacity(name.len() + 2);
+    // COM_INIT_DB carries a `string<EOF>`, so the database name is not NUL
+    // terminated.
+    let mut payload = Vec::with_capacity(name.len() + 1);
     payload.push(COM_INIT_DB);
     payload.extend_from_slice(name.as_bytes());
-    payload.push(0);
     single(self.request(&payload).await?)
   }
 
@@ -293,16 +294,12 @@ impl<S: AsyncReadRent + AsyncWriteRent> Client<S> {
     let stmt_id = u32::from_le_bytes([body[1], body[2], body[3], body[4]]);
     let column_cnt = usize::from(u16::from_le_bytes([body[5], body[6]]));
     let param_cnt = usize::from(u16::from_le_bytes([body[7], body[8]]));
+    // CLIENT_DEPRECATE_EOF is always negotiated, so neither metadata block is
+    // terminated by an EOF packet.
     for _ in 0..param_cnt {
       let _ = self.read_packet().await?;
     }
-    if param_cnt > 0 {
-      let _ = self.read_packet().await?;
-    }
     for _ in 0..column_cnt {
-      let _ = self.read_packet().await?;
-    }
-    if column_cnt > 0 {
       let _ = self.read_packet().await?;
     }
     Ok(PrepareOk {
@@ -385,7 +382,8 @@ impl<S: AsyncReadRent + AsyncWriteRent> Client<S> {
     for _ in 0..column_cnt {
       frame_li.push(self.read_packet().await?.1);
     }
-    frame_li.push(self.read_packet().await?.1);
+    // CLIENT_DEPRECATE_EOF omits the EOF after the column definitions, so the
+    // rows follow immediately and the deprecate-EOF OK terminates the set.
     loop {
       let frame = self.read_packet().await?.1;
       let done = frame.first() == Some(&0xfe);
@@ -498,7 +496,7 @@ pub fn result_row(frame_li: Vec<Vec<u8>>, binary: bool) -> Vec<Vec<Option<Vec<u8
     .iter()
     .map(|frame| ColumnDefinition41::decode(frame).expect("column definition"))
     .collect::<Vec<_>>();
-  let row_start = column_cnt + 2;
+  let row_start = column_cnt + 1;
   let row_end = frame_li.len().saturating_sub(1);
   let mut row_li = Vec::new();
   for frame in &frame_li[row_start..row_end] {

@@ -1,8 +1,8 @@
 use anydb_mariadb_err::Error as MariaDbError;
 use anydb_mariadb_proto::{
-  EOF_HEADER, ER_UNKNOWN_ERROR, ERR_HEADER, EofPacket, ErrPacket, Error, OK_HEADER, OkPacket,
-  SERVER_STATUS_AUTOCOMMIT, SERVER_STATUS_MORE_RESULTS_EXISTS, SQLSTATE_GENERAL_ERROR,
-  is_eof_packet,
+  DEPRECATE_EOF_MIN_LEN, EOF_HEADER, ER_UNKNOWN_ERROR, ERR_HEADER, EofPacket, ErrPacket, Error,
+  OK_HEADER, OkPacket, SERVER_STATUS_AUTOCOMMIT, SERVER_STATUS_MORE_RESULTS_EXISTS,
+  SQLSTATE_GENERAL_ERROR, is_eof_packet,
 };
 
 #[test]
@@ -35,6 +35,17 @@ fn deprecated_eof_ok_packet_round_trips() {
   packet.encode(&mut wire);
   assert_eq!(wire.len(), 7);
   assert_eq!(OkPacket::decode(&wire).expect("EOF OK decodes"), packet);
+}
+
+#[test]
+fn deprecate_eof_terminator_reaches_the_minimum_length() {
+  let packet = OkPacket::deprecate_eof(SERVER_STATUS_AUTOCOMMIT);
+  assert_eq!(packet.header, EOF_HEADER);
+  let mut wire = Vec::new();
+  packet.encode(&mut wire);
+  assert!(wire.len() >= DEPRECATE_EOF_MIN_LEN);
+  assert!(!is_eof_packet(&wire));
+  assert_eq!(OkPacket::decode(&wire).expect("terminator decodes"), packet);
 }
 
 #[test]

@@ -2,35 +2,46 @@
 //!
 //! A scope owns the state that must outlive every listener of one event loop
 //! but must never outlive the loop itself: one TLS acceptor slot shared by all
-//! of the core's encrypted listeners and, for Valkey, one asynchronous
-//! single-flight initializer, the runtime it resolves and the billing producer
-//! the topology installs before the listeners start. Dropping the scope at the
-//! end of a run releases the acceptor reload watch and every gRPC connection,
-//! so a later run on the same thread starts from clean state.
+//! of the core's encrypted listeners and, for MariaDB and Valkey, one
+//! asynchronous single-flight initializer, the runtime it resolves and the
+//! billing producer the topology installs before the listeners start. Dropping
+//! the scope at the end of a run releases the acceptor reload watch and every
+//! gRPC connection, so a later run on the same thread starts from clean state.
 
-#[cfg(any(feature = "valkey", feature = "oracle"))]
+#[cfg(any(feature = "mariadb", feature = "valkey", feature = "oracle"))]
 use core::cell::RefCell;
-#[cfg(feature = "valkey")]
+#[cfg(any(feature = "mariadb", feature = "valkey"))]
 use std::rc::Rc;
 
-#[cfg(feature = "valkey")]
+#[cfg(any(feature = "mariadb", feature = "valkey"))]
 use anydb::CoreClusterRuntime;
 #[cfg(feature = "valkey")]
 use anydb_base::KeyspaceId;
-#[cfg(any(feature = "valkey", feature = "oracle"))]
+#[cfg(feature = "mariadb")]
+use anydb_mariadb_server::{MariaDbAuthPlane, engine::MariaDbEngine};
+#[cfg(any(feature = "mariadb", feature = "valkey", feature = "oracle"))]
 use anydb_net::TlsAcceptorSlot;
 #[cfg(feature = "valkey")]
 use anydb_usage::UsageSender;
 #[cfg(feature = "valkey")]
 use anydb_valkey_server::{ActiveSessionTable, TiKvClient, ValkeyAuth, ValkeyBackend};
-#[cfg(feature = "valkey")]
+#[cfg(any(feature = "mariadb", feature = "valkey"))]
 use hio::sync::Mutex;
 
 /// Lifecycle scope shared by the listeners of one event loop.
 pub struct ModuleScope {
   /// Certificate material loaded once and hot-reloaded once per scope.
-  #[cfg(any(feature = "valkey", feature = "oracle"))]
+  #[cfg(any(feature = "mariadb", feature = "valkey", feature = "oracle"))]
   pub(crate) tls_slot: RefCell<Option<TlsAcceptorSlot>>,
+  /// Single-flight guard over the MariaDB runtime initialization.
+  #[cfg(feature = "mariadb")]
+  pub(crate) mariadb_init: Mutex<()>,
+  /// Resolved MariaDB runtime, installed once under `mariadb_init`.
+  #[cfg(feature = "mariadb")]
+  pub(crate) mariadb_runtime: RefCell<Option<MariaDbRuntime>>,
+  /// Cluster connection kept alive while the MariaDB runtime is installed.
+  #[cfg(feature = "mariadb")]
+  pub(crate) mariadb_plane: RefCell<Option<Rc<CoreClusterRuntime>>>,
   /// Single-flight guard over the Valkey runtime initialization.
   #[cfg(feature = "valkey")]
   pub(crate) valkey_init: Mutex<()>,
@@ -55,8 +66,14 @@ impl ModuleScope {
   /// Creates an empty scope.
   pub const fn new() -> Self {
     Self {
-      #[cfg(any(feature = "valkey", feature = "oracle"))]
+      #[cfg(any(feature = "mariadb", feature = "valkey", feature = "oracle"))]
       tls_slot: RefCell::new(None),
+      #[cfg(feature = "mariadb")]
+      mariadb_init: Mutex::new(()),
+      #[cfg(feature = "mariadb")]
+      mariadb_runtime: RefCell::new(None),
+      #[cfg(feature = "mariadb")]
+      mariadb_plane: RefCell::new(None),
       #[cfg(feature = "valkey")]
       valkey_init: Mutex::new(()),
       #[cfg(feature = "valkey")]
@@ -73,6 +90,16 @@ impl ModuleScope {
   pub(crate) fn set_valkey_usage(&self, sender: UsageSender) {
     *self.valkey_usage.borrow_mut() = Some(sender);
   }
+}
+
+/// Shared login resolver and storage engine of one MariaDB core.
+#[cfg(feature = "mariadb")]
+#[derive(Clone)]
+pub(crate) struct MariaDbRuntime {
+  /// Shared login resolver and connection-slot accounting.
+  pub(crate) auth: Rc<MariaDbAuthPlane>,
+  /// Shared storage engine over the MariaDB data keyspace.
+  pub(crate) engine: Rc<MariaDbEngine>,
 }
 
 /// Data-plane client and resolved keyspace of one Valkey runtime.

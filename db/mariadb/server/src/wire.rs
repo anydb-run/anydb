@@ -6,8 +6,9 @@ use std::{io::Error as StdIoError, net::SocketAddr};
 use anydb_engine_spi::IdleTls;
 use anydb_mariadb_err::MariaDbDiag;
 use anydb_mariadb_proto::{
-  AuthPlugin, EOF_HEADER, ER_UNKNOWN_ERROR, EofPacket, ErrPacket, Error as ProtoError, HEADER_LEN,
-  MAX_PAYLOAD_LEN, OkPacket, PacketHeader, PacketSplitter,
+  AuthPlugin, DEPRECATE_EOF_MIN_LEN, EOF_HEADER, ER_UNKNOWN_ERROR, EofPacket, ErrPacket,
+  Error as ProtoError, HEADER_LEN, MAX_PAYLOAD_LEN, OkPacket, PacketHeader, PacketSplitter,
+  buf::write_lenenc_int,
 };
 use hio::{
   IoError as HioError,
@@ -371,16 +372,8 @@ pub fn result_terminator(status: u16, deprecate_eof: bool) -> Vec<u8> {
   if !deprecate_eof {
     return eof_payload(status);
   }
-  let packet = OkPacket {
-    header: EOF_HEADER,
-    affected_row: 0,
-    last_insert_id: 0,
-    status,
-    warning_count: 0,
-    info: &[0, 0],
-  };
-  let mut out = Vec::with_capacity(9);
-  packet.encode(&mut out);
+  let mut out = Vec::with_capacity(DEPRECATE_EOF_MIN_LEN);
+  OkPacket::deprecate_eof(status).encode(&mut out);
   out
 }
 
@@ -392,22 +385,6 @@ pub fn err_payload(diag: &MariaDbDiag) -> Vec<u8> {
   let mut out = Vec::with_capacity(diag.message.len() + 9);
   let _ = packet.encode(&mut out);
   out
-}
-
-/// Appends one length-encoded integer.
-pub fn write_lenenc_int(out: &mut Vec<u8>, value: u64) {
-  if value < 251 {
-    out.push(value as u8);
-  } else if let Ok(narrow) = u16::try_from(value) {
-    out.push(0xfc);
-    out.extend_from_slice(&narrow.to_le_bytes());
-  } else if let Ok(narrow) = u32::try_from(value) {
-    out.push(0xfd);
-    out.extend_from_slice(&narrow.to_le_bytes()[..3]);
-  } else {
-    out.push(0xfe);
-    out.extend_from_slice(&value.to_le_bytes());
-  }
 }
 
 /// Builds one result-set column count payload.

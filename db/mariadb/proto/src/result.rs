@@ -1,6 +1,9 @@
 //! `OK`, `ERR` and `EOF` result frames.
 
+use core::mem::size_of;
+
 use anydb_mariadb_err::Error as MariaDbError;
+use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, transmute};
 
 use crate::{
   buf::{Reader, read_lenenc_int, write_lenenc_int, write_u16_le},
@@ -23,6 +26,30 @@ pub const UNKNOWN_ERROR_MESSAGE: &[u8] = b"Unknown error";
 
 /// Shortest payload MySQL treats as an OK packet despite the `0xfe` header.
 pub const DEPRECATE_EOF_MIN_LEN: usize = 9;
+
+/// Trailing fields of a deprecate-EOF OK packet.
+///
+/// A deprecate-EOF OK starts with [`EOF_HEADER`], so a peer only accepts it as a
+/// terminator once its payload reaches [`DEPRECATE_EOF_MIN_LEN`] bytes. The
+/// minimum OK body is seven bytes, and `CLIENT_SESSION_TRACK` appends the
+/// length-encoded empty `info` and empty session-state fields, both encoded as
+/// a single zero length. These are real protocol fields, not padding.
+pub const DEPRECATE_EOF_INFO: &[u8] = &[0x00, 0x00];
+
+/// Wire length of the fixed EOF frame.
+const EOF_WIRE_LEN: usize = 5;
+
+/// Fixed little-endian wire layout of [`EofPacket`].
+#[repr(C)]
+#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
+struct EofWire {
+  header: u8,
+  warning_count: [u8; 2],
+  status: [u8; 2],
+}
+
+const _: () = assert!(size_of::<EofWire>() == EOF_WIRE_LEN);
+const _: () = assert!(1 + 1 + 1 + 2 + 2 + DEPRECATE_EOF_INFO.len() >= DEPRECATE_EOF_MIN_LEN);
 
 /// Whether `payload` is a legacy EOF packet rather than a deprecated-EOF OK.
 #[must_use]
@@ -62,6 +89,23 @@ impl<'a> OkPacket<'a> {
   }
 
   /// Builds the deprecate-EOF result terminator.
+  ///
+  /// The body carries the empty `info` and session-state fields so the packet
+  /// reaches [`DEPRECATE_EOF_MIN_LEN`] and a peer can tell it apart from a
+  /// legacy EOF frame.
+  #[must_use]
+  pub const fn deprecate_eof(status: u16) -> Self {
+    Self {
+      header: EOF_HEADER,
+      affected_row: 0,
+      last_insert_id: 0,
+      status,
+      warning_count: 0,
+      info: DEPRECATE_EOF_INFO,
+    }
+  }
+
+  /// Builds the plain `0xfe` OK frame without session-state fields.
   #[must_use]
   pub const fn eof(status: u16) -> Self {
     Self {
@@ -137,24 +181,30 @@ impl EofPacket {
   ///
   /// Returns an error for a wrong header or a payload that is not five bytes.
   pub fn decode(body: &[u8]) -> Result<Self> {
-    let mut r = Reader::new(body);
-    if r.u8()? != EOF_HEADER {
+    let (wire, rest) = EofWire::ref_from_prefix(body).map_err(|_| Error::Eof {
+      need: EOF_WIRE_LEN,
+      got: body.len(),
+    })?;
+    if !rest.is_empty() {
+      return Err(Error::Trailing(rest.len()));
+    }
+    if wire.header != EOF_HEADER {
       return Err(Error::BadValue("EOF packet header"));
     }
-    let warning_count = r.u16_le()?;
-    let status = r.u16_le()?;
-    r.finish()?;
     Ok(Self {
-      warning_count,
-      status,
+      warning_count: u16::from_le_bytes(wire.warning_count),
+      status: u16::from_le_bytes(wire.status),
     })
   }
 
   /// Encodes the packet body.
   pub fn encode(&self, out: &mut Vec<u8>) {
-    out.push(EOF_HEADER);
-    write_u16_le(out, self.warning_count);
-    write_u16_le(out, self.status);
+    let raw: [u8; EOF_WIRE_LEN] = transmute!(EofWire {
+      header: EOF_HEADER,
+      warning_count: self.warning_count.to_le_bytes(),
+      status: self.status.to_le_bytes(),
+    });
+    out.extend_from_slice(&raw);
   }
 }
 

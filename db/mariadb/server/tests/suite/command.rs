@@ -3,7 +3,9 @@
 use core::time::Duration;
 use std::time::Instant;
 
-use anydb_mariadb_proto::{AuthPlugin, BinaryValue, ErrPacket};
+use anydb_mariadb_proto::{
+  AuthPlugin, BinaryRow, BinaryValue, ColumnDefinition41, ErrPacket, MYSQL_TYPE_LONG,
+};
 
 use crate::support::{
   client::{Client, LoginOpt, result_row},
@@ -152,6 +154,49 @@ async fn prepared_statement_frames_round_trip() {
     .await
     .expect("execute after close");
   assert_eq!(errno(&frame_li[0]), 1243);
+  server.stop.trigger();
+}
+
+#[hio::test]
+async fn prepared_numeric_result_uses_the_binary_type() {
+  let identity = Identity::new(AuthPlugin::MysqlNativePassword);
+  let server = harness::spawn(harness::auth(&identity), harness::active_cfg()).expect("server");
+  let mut client = Client::dial(server.addr).await.expect("dial");
+  client.login(&identity, &opt()).await.expect("login");
+  let prepared = client.prepare("SELECT 1").await.expect("prepare");
+  assert_eq!(prepared.column_cnt, 1);
+  // The deprecate-EOF set is [column count, column definition, row, OK].
+  let frame_li = client
+    .execute(prepared.stmt_id, &[])
+    .await
+    .expect("execute");
+  assert_eq!(frame_li.len(), 4);
+  let column = ColumnDefinition41::decode(&frame_li[1]).expect("column definition");
+  assert_eq!(column.column_type, MYSQL_TYPE_LONG);
+  let column_li = [column];
+  let row = BinaryRow::decode(&frame_li[2], &column_li).expect("binary row");
+  let value_li = row
+    .value_iter()
+    .map(|value| value.expect("binary value"))
+    .collect::<Vec<_>>();
+  assert_eq!(value_li, [BinaryValue::Int(1)]);
+  server.stop.trigger();
+}
+
+#[hio::test]
+async fn prepared_string_parameter_keeps_escape_sequences() {
+  let identity = Identity::new(AuthPlugin::MysqlNativePassword);
+  let server = harness::spawn(harness::auth(&identity), harness::active_cfg()).expect("server");
+  let mut client = Client::dial(server.addr).await.expect("dial");
+  client.login(&identity, &opt()).await.expect("login");
+  let prepared = client.prepare("SELECT ?").await.expect("prepare");
+  let payload = b"line\nquote'back\\slash";
+  let frame_li = client
+    .execute(prepared.stmt_id, &[BinaryValue::Raw(payload)])
+    .await
+    .expect("execute");
+  let row_li = result_row(frame_li, true);
+  assert_eq!(row_li[0][0].as_deref(), Some(payload.as_slice()));
   server.stop.trigger();
 }
 

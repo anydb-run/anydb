@@ -183,7 +183,7 @@ impl Client {
     for _ in 0..column_cnt {
       frame_li.push(self.read_packet().await.1);
     }
-    frame_li.push(self.read_packet().await.1);
+    // CLIENT_DEPRECATE_EOF omits the EOF after the column definitions.
     loop {
       let (_, frame) = self.read_packet().await;
       let done = frame.first() == Some(&0xfe);
@@ -214,7 +214,7 @@ fn row_text_li(frame_li: &[Vec<u8>]) -> Vec<Vec<Option<String>>> {
     return Vec::new();
   }
   let column_cnt = usize::from(first[0]);
-  let start = column_cnt + 2;
+  let start = column_cnt + 1;
   let end = frame_li.len().saturating_sub(1);
   frame_li[start..end]
     .iter()

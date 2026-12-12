@@ -1,5 +1,7 @@
 //! Free helpers shared by the MariaDB engine and its executors.
 
+use anydb_base::IndexId;
+
 use super::*;
 
 pub(super) fn catalog_err(err: CatalogError) -> SqlErr {
@@ -62,18 +64,21 @@ pub(super) fn primary_key_col_li(
 }
 
 /// Builds the primary-key constraint row of one table definition.
-pub(super) fn primary_constraint<B: KvClient>(
+pub(super) fn primary_constraint(
   constraint_li: &[TableConstraint],
   by_name: &[(ColId, &str)],
-  engine: &MariaDbEngine<B>,
+  oid_iter: &mut impl Iterator<Item = NonZeroU32>,
 ) -> SqlResult<Vec<ConstraintMeta>> {
   let col_li = primary_key_col_li(constraint_li, by_name);
   if col_li.is_empty() {
     return Ok(Vec::new());
   }
+  let pg_oid = oid_iter
+    .next()
+    .ok_or_else(|| SqlErr::internal("primary key has no identifier"))?;
   Ok(vec![ConstraintMeta {
     name: LocalHipStr::from("PRIMARY"),
-    pg_oid: engine.alloc_constraint_oid()?,
+    pg_oid,
     kind: ConstraintKind::PrimaryKey,
     conenforced: true,
     conperiod: false,
@@ -83,11 +88,11 @@ pub(super) fn primary_constraint<B: KvClient>(
 }
 
 /// Builds one unique index per `UNIQUE` constraint.
-pub(super) fn unique_index_li<B: KvClient>(
+pub(super) fn unique_index_li(
   constraint_li: &[TableConstraint],
   by_name: &[(ColId, &str)],
-  engine: &MariaDbEngine<B>,
-) -> Vec<IndexMeta> {
+  oid_iter: &mut impl Iterator<Item = NonZeroU32>,
+) -> SqlResult<Vec<IndexMeta>> {
   let mut out = Vec::new();
   for (pos, constraint) in constraint_li.iter().enumerate() {
     let TableConstraint {
@@ -109,15 +114,23 @@ pub(super) fn unique_index_li<B: KvClient>(
     if key_col_li.is_empty() {
       continue;
     }
+    let oid = oid_iter
+      .next()
+      .ok_or_else(|| SqlErr::internal("unique index has no identifier"))?;
     let index_name = match name {
       Some(ident) => ident.as_str().to_owned(),
       None => format!("uniq_{pos}"),
     };
-    let mut index = IndexMeta::new(engine.next_index_id(), &index_name, 0, key_col_li);
+    let mut index = IndexMeta::new(
+      IndexId::new(u64::from(oid.get())),
+      &index_name,
+      0,
+      key_col_li,
+    );
     index.unique = true;
     out.push(index);
   }
-  out
+  Ok(out)
 }
 
 /// Resolves one object name to its unqualified relation name.
