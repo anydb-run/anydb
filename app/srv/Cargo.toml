@@ -91,7 +91,7 @@ anydb_tenant = { workspace = true, optional = true }
 anydb_plugin = { workspace = true, default-features = false, optional = true }
 anydb_plugin_spi = { workspace = true, optional = true }
 log_init = "0.1.40"
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_nt = "0.2.2"
 thiserror = "2.0.21"
 

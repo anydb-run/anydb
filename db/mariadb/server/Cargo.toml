@@ -35,7 +35,7 @@ anydb_sql_ir.workspace = true
 anydb_store.workspace = true
 anydb_tenant.workspace = true
 anydb_usage.workspace = true
-getrandom = "0.4.3"
+getrandom = "0.4.4"
 hio = { workspace = true, features = ["tcp", "tls", "sync"] }
 hipstr.workspace = true
 hio_sync.workspace = true
@@ -46,8 +46,8 @@ thiserror = "2.0.21"
 anydb_kv_mock.workspace = true
 anydb_runtime_mock.workspace = true
 hio = { workspace = true, features = ["mock", "net", "tls", "sync"] }
-rcgen = { version = "0.14.10", default-features = false, features = ["ring"] }
-rustls = { version = "0.23.48", default-features = false, features = [
+rcgen = { version = "0.14.12", default-features = false, features = ["ring"] }
+rustls = { version = "0.23.49", default-features = false, features = [
   "ring",
   "std",
   "tls12"
