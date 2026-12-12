@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use anydb_kv::KvClient;
 use anydb_valkey_store::{ZAddCfg, ZItem, zset_sortable_decode, zset_sortable_encode};
-use hio::RemoteWake;
+use hio::r#trait::RemoteWake;
 
 use crate::{
   block::deadline_of,

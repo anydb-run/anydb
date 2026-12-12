@@ -18,13 +18,7 @@ use anydb_kv_proto::{
   path::tikv::BATCH_COMMANDS,
   tikvpb::{BatchCommandsRequest, BatchCommandsResponse, BatchReq, BatchResp},
 };
-use hio::{
-  JoinHandle,
-  chan::oneshot,
-  sync::Notify,
-  time::timeout_at,
-  try_spawn_local_in,
-};
+use hio::{JoinHandle, chan::oneshot, sync::Notify, time::timeout_at, try_spawn_local_in};
 use hio_slab::{GenSlab, ReadyKey};
 use prost::Message;
 

@@ -137,14 +137,20 @@ fn compile_local_fixture(out_dir: &Path) {
     .map(|dir| dir.join("tests/c_ext_fixture.c"))
     .unwrap_or_else(|| PathBuf::from("tests/c_ext_fixture.c"));
   let mut cmd = compiler.to_command();
-  let status = cmd
+  cmd
     .arg("-shared")
     .arg("-fPIC")
     .arg("-std=c11")
     .arg(source)
     .arg("-o")
-    .arg(&so_path)
-    .status();
+    .arg(&so_path);
+  // The fixture resolves PostgreSQL server symbols from the host process at
+  // load time. ld64 rejects undefined symbols by default, unlike ELF, so ask
+  // it to resolve them dynamically.
+  if cfg!(target_os = "macos") {
+    cmd.arg("-undefined").arg("dynamic_lookup");
+  }
+  let status = cmd.status();
   if let Ok(st) = status
     && st.success()
   {

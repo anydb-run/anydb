@@ -8,7 +8,7 @@
 
 use anydb_kv::KvClient;
 use anydb_valkey_store::{ValkeyMeta, ValkeyType};
-use hio::RemoteWake;
+use hio::r#trait::RemoteWake;
 
 use crate::{
   cfg::{LIST_ENC_AUTOID, LIST_ENC_CHUNKED, LIST_ENC_INLINE, chunk_seq_of, chunk_start_of},

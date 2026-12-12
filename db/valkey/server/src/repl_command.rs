@@ -26,9 +26,10 @@ use anydb_valkey_repl::{
 };
 use anydb_valkey_store::{STRING_CHUNK_BYTES, ValkeyStore, View};
 use hio::{
-  Either, RemoteWake, select, spawn_local,
+  Either, select, spawn_local,
   sync::{AbortSource, AbortToken, Notify},
   time::{sleep, timeout},
+  r#trait::RemoteWake,
 };
 use hio_buf::LocalBufMut;
 use itoa::Buffer as ItoaBuffer;

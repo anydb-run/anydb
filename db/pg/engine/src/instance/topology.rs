@@ -22,9 +22,9 @@ use anydb_usage::{
   DAY_MS, DEFAULT_FLUSH_DRAIN_LIMIT, HOUR_MS, UsageReceiver, UsageSender, channel_pair,
 };
 use hio::{
-  CoreCtx, CoreState, Either,
+  CoreCtx, Either,
   chan::{MAsyncRx, MAsyncTx, TryRecvErr, mpmc},
-  rt::PlatWake,
+  rt::{PlatWake, tuning::CoreState},
   select, spawn_local,
   time::{sleep, timeout},
   topo::{Placement, Topology, pin_verify, probe},

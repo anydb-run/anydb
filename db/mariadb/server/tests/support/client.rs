@@ -95,7 +95,7 @@ impl Client<TcpStream> {
     cfg: ClientConfig,
   ) -> io::Result<Client<TlsStream<TcpStream>>> {
     let io = TcpStream::connect(current_net_core(), addr).await?;
-    let connector = TlsConnector::new(cfg.into());
+    let connector = TlsConnector::new(cfg.into(), current_net_core().shared_pool());
     let tls = connector
       .connect(host, io)
       .await
@@ -121,7 +121,7 @@ impl Client<TcpStream> {
     let seq = client.seq;
     client.seq = client.seq.wrapping_add(1);
     client.write_packet(&body, seq).await?;
-    let connector = TlsConnector::new(cfg.into());
+    let connector = TlsConnector::new(cfg.into(), current_net_core().shared_pool());
     let tls = connector
       .connect(host, client.io)
       .await

@@ -13,7 +13,7 @@ use anydb_kv_proto::{errorpb, metapb, pdpb};
 use hio::{
   IoError, IoResult, MockRuntime, Runtime,
   buf::{AsyncReadRent, AsyncWriteRent, IoBufMutExt, LocalBuf, LocalBufMut},
-  sync::oneshot,
+  chan::oneshot,
   tcp::listen,
   yield_now,
 };

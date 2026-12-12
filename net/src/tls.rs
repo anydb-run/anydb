@@ -18,11 +18,15 @@ use hio::{
 };
 use hipstr::HipStr;
 use rustls::{
-  ServerConfig,
+  ConfigBuilder, ServerConfig, WantsVerifier,
+  crypto::CryptoProvider,
   pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
 };
 
-use crate::error::{Error, Result};
+use crate::{
+  client_tls::ensure_crypto_provider,
+  error::{Error, Result},
+};
 
 /// Transport security policy a listener enforces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -278,13 +282,25 @@ fn build_acceptor(
   Ok(Rc::new(TlsAcceptor::new(cfg.into(), Rc::clone(pool))))
 }
 
+/// Starts a server configuration on the process TLS provider.
+pub fn server_config_builder() -> ConfigBuilder<ServerConfig, WantsVerifier> {
+  ensure_crypto_provider();
+  ServerConfig::builder_with_provider(
+    CryptoProvider::get_default()
+      .expect("TLS provider installed above")
+      .clone(),
+  )
+  .with_safe_default_protocol_versions()
+  .expect("the ring provider supports the safe default protocol versions")
+}
+
 /// Builds the rustls server configuration.
 fn server_cfg(
   cert_li: Vec<CertificateDer<'static>>,
   key: PrivateKeyDer<'static>,
   alpn_li: &[Vec<u8>],
 ) -> Result<ServerConfig> {
-  let mut cfg = ServerConfig::builder()
+  let mut cfg = server_config_builder()
     .with_no_client_auth()
     .with_single_cert(cert_li, key)
     .map_err(TlsError::Rustls)?;

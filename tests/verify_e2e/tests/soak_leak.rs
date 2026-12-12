@@ -366,7 +366,7 @@ async fn idle_set_returns_every_slot_and_reclaims_page() {
     client_li.push(client);
     let key = set
       .park_with(stream, u32::try_from(pid).expect("pid"))
-      .map_err(|(_, err)| err)
+      .map_err(|(_, _meta, err)| err)
       .expect("park");
     key_li.push(key);
   }

@@ -13,6 +13,7 @@ use std::{
 };
 
 use anydb_valkey_proto::{CmdArg, put_array_len, put_bulk, put_err_msg, put_integer, put_ok};
+use hio::r#trait::RemoteWake;
 use hio_buf::LocalBufMut;
 
 use crate::{
@@ -128,7 +129,7 @@ fn slow_entry(
   })
 }
 
-impl<B: anydb_kv::KvClient + 'static, W: hio::RemoteWake> ValkeyServer<B, W> {
+impl<B: anydb_kv::KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
   /// Records one command in the per-core slow-log ring.
   pub fn slowlog_record(&self, session: &ValkeySession, arg_li: &[CmdArg<'_>], duration_us: u64) {
     if duration_us < SLOWLOG_THRESHOLD_US {

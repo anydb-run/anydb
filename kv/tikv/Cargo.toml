@@ -18,7 +18,7 @@ default = []
 
 [dependencies]
 fastrand = "2.5.0"
-hio = { workspace = true, features = ["sync", "tcp", "dns"] }
+hio = { workspace = true, features = ["sync", "tcp", "dns", "chan"] }
 hio_req.workspace = true
 hipstr = "0.8.2"
 ihash = "0.2.5"
@@ -33,6 +33,6 @@ thiserror = "2.0.21"
 [dev-dependencies]
 anydb_copr.workspace = true
 anydb_expr.workspace = true
-hio = { workspace = true, features = ["mock", "tcp", "dns", "sync"] }
+hio = { workspace = true, features = ["mock", "tcp", "dns", "sync", "chan"] }
 hio_mock.workspace = true
 hio_trait = { workspace = true, features = ["std"] }

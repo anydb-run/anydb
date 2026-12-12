@@ -337,9 +337,9 @@ impl TiKvTransport {
     // Coalesce concurrent misses: only the leader opens a TCP socket and a
     // multiplexed stream, every follower shares its result.
     let key = store_id.to_le_bytes();
-    if let Some(receiver) = self.inner.store_flight.wait(&key) {
-      return match receiver.await {
-        Ok(Ok(conn)) => Ok(conn),
+    if let Some(mut receiver) = self.inner.store_flight.wait(&key) {
+      return match receiver.recv().await {
+        Some(Ok(conn)) => Ok(conn),
         _ => Err(KvError::RegionError("store connection failed")),
       };
     }

@@ -7,7 +7,7 @@
 use std::time::Duration;
 
 use anydb_kv::KvClient;
-use hio::RemoteWake;
+use hio::r#trait::RemoteWake;
 
 use crate::{
   block::deadline_of,

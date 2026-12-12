@@ -60,7 +60,7 @@ impl Material {
 fn client_cfg(material: &Material) -> ClientConfig {
   let mut root = RootCertStore::empty();
   root.add(material.cert.clone()).expect("trust anchor");
-  ClientConfig::builder()
+  anydb_net::client_config_builder()
     .with_root_certificates(root)
     .with_no_client_auth()
 }
@@ -98,7 +98,7 @@ async fn allow_mode_upgrades_ssl_request_and_routes_by_sni() {
     let mut raw = Client::dial(addr).await.expect("dial");
     assert!(raw.request_ssl().await.expect("ssl request"));
     let tcp = raw.into_inner();
-    let tls = TlsConnector::new(root.into())
+    let tls = TlsConnector::new(root.into(), current_net_core().shared_pool())
       .connect(HOST, tcp)
       .await
       .expect("tls handshake");
@@ -131,7 +131,7 @@ async fn direct_tls_client_hello_is_accepted() {
       .await
       .expect("connect");
     // PostgreSQL 17 direct TLS: no `SSLRequest` byte first.
-    let tls = TlsConnector::new(root.into())
+    let tls = TlsConnector::new(root.into(), current_net_core().shared_pool())
       .connect(HOST, tcp)
       .await
       .expect("direct tls handshake");
@@ -198,7 +198,7 @@ async fn listener_loop_routes_tls_sni_over_options_tenant() {
     let mut raw = Client::dial(addr).await.expect("dial");
     assert!(raw.request_ssl().await.expect("ssl request"));
     let tcp = raw.into_inner();
-    let tls = TlsConnector::new(root.into())
+    let tls = TlsConnector::new(root.into(), current_net_core().shared_pool())
       .connect(HOST, tcp)
       .await
       .expect("tls handshake");
@@ -251,7 +251,7 @@ async fn userspace_tls_idle_wake_preserves_the_frame_stream() {
     let mut raw = Client::dial(addr).await.expect("dial");
     assert!(raw.request_ssl().await.expect("ssl request"));
     let tcp = raw.into_inner();
-    let tls = TlsConnector::new(root.into())
+    let tls = TlsConnector::new(root.into(), current_net_core().shared_pool())
       .connect(HOST, tcp)
       .await
       .expect("tls handshake");

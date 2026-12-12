@@ -8,6 +8,7 @@ use anydb_tenant::{
   AclDoc, AclDocKind, Error as AnydbTenantError, TenantRole, acl_doc_key, acl_doc_prefix,
 };
 use anydb_valkey_proto::CmdArg;
+use hio::r#trait::RemoteWake;
 use ihash::{HashSet, HashSetExt};
 
 use crate::{
@@ -27,7 +28,7 @@ pub(crate) enum AclDelUserOutcome {
   ResidentRole(Box<str>),
 }
 
-impl<B: KvClient + 'static, W: hio::RemoteWake> ValkeyServer<B, W> {
+impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
   /// Reloads `tenant_name`'s runtime ACL documents when CDC marked them dirty.
   ///
   /// The dirty flag is set by [`ValkeyCdcHandle`](crate::pubsub_hub::ValkeyCdcHandle)

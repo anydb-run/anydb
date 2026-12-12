@@ -1,11 +1,16 @@
 //! Minimal HTTP/1.1 POST used by the PD API v2 keyspace call.
 
-use std::time::Instant;
+use std::{fmt::Write as _, time::Instant};
 
 use anydb_base::{TimeoutBudget, TimeoutKind};
 use anydb_grpc::GrpcError;
-use hio::{IoError, buf::LocalBuf, tcp::connect_host, time::timeout_at};
-use hio_req::{H1Conn, ReqError, request_head};
+use hio::{
+  IoError,
+  buf::{LocalBufMut, WriteRentExt},
+  tcp::connect_host,
+  time::timeout_at,
+};
+use hio_req::{H1Conn, ReqError};
 
 use crate::error::{KvError, KvResult};
 
@@ -39,22 +44,22 @@ async fn exchange(host: &str, port: u16, path: &str, body: &str) -> KvResult<u16
     .await
     .map_err(|error| KvError::Grpc(GrpcError::Io(error)))?;
   let mut conn = H1Conn::new(io);
-  let content_len = body.len().to_string();
-  let head = request_head(
-    "POST",
-    path,
-    &[
-      ("host", host),
-      ("content-type", "application/json"),
-      ("content-length", content_len.as_str()),
-      ("connection", "close"),
-    ],
+  let mut head = String::with_capacity(128 + host.len() + path.len());
+  write!(
+    head,
+    "POST {path} HTTP/1.1\r\nhost: {host}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+    body.len()
   )
-  .map_err(req_error)?;
+  .expect("writing to a String cannot fail");
+  let mut req = LocalBufMut::with_cap(head.len() + body.len());
+  req.put_slice(head.as_bytes());
+  req.put_slice(body.as_bytes());
   conn
-    .write_request(head, LocalBuf::copy_from_slice(body.as_bytes()))
+    .io()
+    .write_all(req.freeze())
     .await
-    .map_err(req_error)?;
+    .0
+    .map_err(|err| KvError::Grpc(GrpcError::Io(err)))?;
   // The status is all PD needs; the body is dropped with the connection.
   let resp = conn.read_final_head(false).await.map_err(req_error)?;
   Ok(resp.status())

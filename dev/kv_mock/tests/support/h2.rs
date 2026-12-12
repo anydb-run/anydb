@@ -12,8 +12,8 @@ use anydb_kv_proto::{
 use hio::{
   IoError, MockRuntime,
   buf::{
-    AsyncReadRent, AsyncWriteRent, BufResult, IoBuf, IoBufMut, IoBufMutExt, IoVecBuf, IoVecBufMut,
-    LocalBuf, LocalBufMut,
+    AsyncReadRent, AsyncReadRentVec, AsyncWriteRent, AsyncWriteRentVec, BufResult, IoBuf, IoBufMut,
+    IoBufMutExt, IoVecBuf, IoVecBufMut, LocalBuf, LocalBufMut,
   },
   net::Shutdown,
 };
@@ -49,7 +49,9 @@ impl AsyncReadRent for MockIo {
     let sock = Rc::clone(&self.sock);
     async move { drv.tcp_recv(&sock, buf).await }
   }
+}
 
+impl AsyncReadRentVec for MockIo {
   fn read_vec<'a, B: IoVecBufMut>(
     &'a mut self,
     buf: B,
@@ -70,15 +72,6 @@ impl AsyncWriteRent for MockIo {
     async move { drv.tcp_send(&sock, buf).await }
   }
 
-  fn write_vec<'a, B: IoVecBuf>(
-    &'a mut self,
-    buf: B,
-  ) -> impl Future<Output = BufResult<usize, B>> + use<'a, B> {
-    let drv = Rc::clone(&self.drv);
-    let sock = Rc::clone(&self.sock);
-    async move { drv.tcp_send_vec(&sock, buf).await }
-  }
-
   async fn flush(&mut self) -> IoResult<()> {
     Ok(())
   }
@@ -87,6 +80,17 @@ impl AsyncWriteRent for MockIo {
     let drv = Rc::clone(&self.drv);
     let sock = Rc::clone(&self.sock);
     drv.tcp_shutdown(&sock, Shutdown::Both).await
+  }
+}
+
+impl AsyncWriteRentVec for MockIo {
+  fn write_vec<'a, B: IoVecBuf>(
+    &'a mut self,
+    buf: B,
+  ) -> impl Future<Output = BufResult<usize, B>> + use<'a, B> {
+    let drv = Rc::clone(&self.drv);
+    let sock = Rc::clone(&self.sock);
+    async move { drv.tcp_send_vec(&sock, buf).await }
   }
 }
 

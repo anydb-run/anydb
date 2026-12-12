@@ -10,12 +10,13 @@
 use anydb_cdc::{CdcChange, WatchEvent, WatchKind};
 use anydb_valkey_store::parse_meta_key;
 use hio::{
-  IoError, IoResult, RemoteWake,
+  IoError, IoResult,
   chan::{
     MAsyncRx, MAsyncTx, TrySendErr, mpmc,
     oneshot::{OneshotRx, OneshotTx, channel},
   },
   rt::{PlatWake, tuning::CoreState},
+  r#trait::RemoteWake,
 };
 use hio_mesh::{CoreWakeGate, MpscInbox, MpscPush};
 

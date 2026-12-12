@@ -33,8 +33,7 @@ use anydb_pg_server::{Server, ServerCfg};
 use anydb_srv::config::{EngineCfg, ValkeyCfg};
 use anydb_verify_e2e::{VerifyError, message};
 use hio::{
-  Runtime, current_driver, join,
-  current_net_core,
+  Runtime, current_driver, current_net_core, join,
   proc::{ProcSignal, ProcSpawnDriver, SpawnOpt, SpawnedProc, StdioMode},
   spawn_blocking,
   time::timeout,

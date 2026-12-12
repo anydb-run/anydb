@@ -19,10 +19,10 @@ use anydb_net::{
 };
 use anydb_pg_net::{Conn, Error, Listener, NetCfg, PgStream, StreamCfg, connect_tcp, connect_uds};
 use hio::{
-  current_net_core,
-  buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
+  buf::{AsyncReadRent, AsyncWriteRentVec, WriteRentExt},
   chan::{MAsyncRx, MAsyncTx, mpmc},
-  net::{AsyncReadable},
+  current_net_core,
+  net::AsyncReadable,
   time::{sleep, timeout},
   tls::TlsConnector,
 };
@@ -159,7 +159,7 @@ fn startup_message() -> Vec<u8> {
 }
 
 /// Writes the whole buffer to the peer.
-async fn send<S: AsyncWriteRent>(io: &mut S, bytes: Vec<u8>) -> io::Result<()> {
+async fn send<S: AsyncWriteRentVec>(io: &mut S, bytes: Vec<u8>) -> io::Result<()> {
   io.write_all(bytes).await.0?;
   Ok(())
 }
@@ -170,7 +170,7 @@ fn client_cfg(cert_der: &[u8]) -> ClientConfig {
   root
     .add(CertificateDer::from(cert_der.to_vec()))
     .expect("trust anchor");
-  ClientConfig::builder()
+  anydb_net::client_config_builder()
     .with_root_certificates(root)
     .with_no_client_auth()
 }
@@ -185,12 +185,12 @@ async fn echo_one(mut conn: Conn) -> anydb_pg_net::Result<()> {
 }
 
 /// Writes a startup packet through a framed client channel.
-async fn startup<S: AsyncReadRent + AsyncWriteRent>(stream: &mut PgStream<S>) -> io::Result<()> {
+async fn startup<S: AsyncReadRent + AsyncWriteRentVec>(stream: &mut PgStream<S>) -> io::Result<()> {
   send(stream.io_mut(), startup_message()).await
 }
 
 /// Sends one query frame and checks the echo.
-async fn query<S: AsyncReadRent + AsyncWriteRent + AsyncReadable>(
+async fn query<S: AsyncReadRent + AsyncWriteRentVec + AsyncReadable>(
   stream: &mut PgStream<S>,
   body: &[u8],
 ) -> io::Result<()> {
@@ -214,9 +214,12 @@ async fn tls_dial(
   let IoStream::Tcp(tcp) = stream.into_inner() else {
     return Err(Error::NotTcp);
   };
-  let tls = TlsConnector::new(client_cfg(cert_der).into())
-    .connect(name, tcp)
-    .await?;
+  let tls = TlsConnector::new(
+    client_cfg(cert_der).into(),
+    current_net_core().shared_pool(),
+  )
+  .connect(name, tcp)
+  .await?;
   let pool = current_net_core().shared_pool();
   Ok(PgStream::with_pool(
     IoStream::Tls(tls),

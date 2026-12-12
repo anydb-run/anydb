@@ -12,9 +12,9 @@ use anydb_pg_proto::{
   PROTOCOL_VERSION_3, SSL_REQUEST_CODE,
 };
 use hio::{
-  current_net_core,
   Either,
   buf::{AsyncReadRent, AsyncWriteRent, BufPool, ReadRentExt, WriteRentExt},
+  current_net_core,
   net::{AsDriverSock, NetCore, NetExtDriver, ToSockAddr},
   select,
   tcp::TcpStream,

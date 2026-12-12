@@ -9,7 +9,7 @@ use std::{
 use anydb_base::Tso;
 use hio::{
   JoinHandle,
-  sync::{Notify, oneshot},
+  sync::{Notify, mpsc},
   try_spawn_local, yield_now,
 };
 
@@ -41,7 +41,7 @@ impl<T: TsoSource + ?Sized> TsoSource for Rc<T> {
 /// State shared by every clone of one [`TsoBatcher`].
 struct BatchState<S> {
   source: S,
-  pending: RefCell<Vec<oneshot::Sender<KvResult<u64>>>>,
+  pending: RefCell<Vec<mpsc::Sender<KvResult<u64>>>>,
   /// Wakes the resident drainer; the task owns its own handle so it never
   /// keeps the batch state alive across the wait.
   notify: Rc<Notify>,
@@ -70,13 +70,13 @@ impl<S: TsoSource> BatchState<S> {
   }
 
   /// Drains the pending waiters into one PD request.
-  async fn flush(&self, waiter_li: Vec<oneshot::Sender<KvResult<u64>>>) {
+  async fn flush(&self, waiter_li: Vec<mpsc::Sender<KvResult<u64>>>) {
     let count = u32::try_from(waiter_li.len()).unwrap_or(u32::MAX);
     match self.source.tso_batch(count).await {
       Ok(alloc) => {
         let Some(step) = 1u64.checked_shl(alloc.suffix_bit) else {
           for tx in waiter_li {
-            let _ = tx.send(Err(KvError::RegionError("pd tso suffix overflow")));
+            let _ = tx.try_send(Err(KvError::RegionError("pd tso suffix overflow")));
           }
           return;
         };
@@ -87,7 +87,7 @@ impl<S: TsoSource> BatchState<S> {
             .checked_mul(step)
             .and_then(|delta| alloc.logical_end.checked_sub(delta));
           let Some(logical) = logical_opt else {
-            let _ = tx.send(Err(KvError::RegionError("pd tso logical underflow")));
+            let _ = tx.try_send(Err(KvError::RegionError("pd tso logical underflow")));
             continue;
           };
           let ts = match Tso::compose(alloc.physical, logical) {
@@ -97,15 +97,15 @@ impl<S: TsoSource> BatchState<S> {
               raw
             }
             Ok(_) => {
-              let _ = tx.send(Err(KvError::RegionError("pd tso non-monotonic timestamp")));
+              let _ = tx.try_send(Err(KvError::RegionError("pd tso non-monotonic timestamp")));
               continue;
             }
             Err(_) => {
-              let _ = tx.send(Err(KvError::RegionError("pd tso overflow")));
+              let _ = tx.try_send(Err(KvError::RegionError("pd tso overflow")));
               continue;
             }
           };
-          let _ = tx.send(Ok(ts));
+          let _ = tx.try_send(Ok(ts));
         }
       }
       Err(error) => {
@@ -113,7 +113,7 @@ impl<S: TsoSource> BatchState<S> {
         // deadline, a gRPC category stays that category, and a base error keeps
         // its SQLSTATE instead of collapsing into a region error.
         for tx in waiter_li {
-          let _ = tx.send(Err(error.duplicate()));
+          let _ = tx.try_send(Err(error.duplicate()));
         }
       }
     }
@@ -178,7 +178,7 @@ impl<S: TsoSource + 'static> TsoBatcher<S> {
 
   /// Requests one timestamp, coalescing with every concurrent caller.
   pub async fn tso(&self) -> KvResult<u64> {
-    let (tx, rx) = oneshot::channel();
+    let (tx, mut rx) = mpsc::channel(1);
     self.state.pending.borrow_mut().push(tx);
     let mut resident = self.guard.started();
     if !resident {
@@ -207,9 +207,9 @@ impl<S: TsoSource + 'static> TsoBatcher<S> {
       // left waiting for a task that cannot run.
       self.state.drain_once().await;
     }
-    match rx.await {
-      Ok(result) => result,
-      Err(_) => Err(KvError::RegionError("tso batcher closed")),
+    match rx.recv().await {
+      Some(result) => result,
+      None => Err(KvError::RegionError("tso batcher closed")),
     }
   }
 

@@ -14,7 +14,7 @@ use anydb_valkey_lua::{
 };
 use anydb_valkey_proto::{CmdArg, MAX_DEPTH, RespVersion};
 use anydb_valkey_store::Error as StoreError;
-use hio::{RemoteWake, sync::AbortToken};
+use hio::{sync::AbortToken, r#trait::RemoteWake};
 
 use crate::{
   acl::{AclPolicy, command_has_sub},

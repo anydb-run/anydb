@@ -32,9 +32,7 @@ use anydb_pg_proto::{
   SqlSessionSpi, TIME_ZONE, TransactionStatus,
 };
 use hio::{
-  Either,
-  current_net_core,
-  select, spawn_local,
+  Either, current_net_core, select, spawn_local,
   sync::{AbortSource, AbortToken, Mutex},
   time::{sleep, timeout},
 };

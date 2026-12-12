@@ -17,9 +17,9 @@ use anydb_pg_net::{
   Conn, Error, Incoming, Listener, NetCfg, PgStream, StreamCfg, connect_tcp, connect_uds,
 };
 use hio::{
+  buf::{AsyncReadRent, AsyncWriteRent, AsyncWriteRentVec, ReadRentExt, WriteRentExt},
   current_net_core,
-  buf::{AsyncReadRent, AsyncWriteRent, ReadRentExt, WriteRentExt},
-  net::{AsyncReadable},
+  net::AsyncReadable,
   tcp::connect,
   time::{sleep, timeout},
   tls::TlsConnector,
@@ -130,7 +130,7 @@ fn client_cfg(material_li: &[&Material]) -> ClientConfig {
   for material in material_li {
     root.add(material.cert.clone()).expect("trust anchor");
   }
-  ClientConfig::builder()
+  anydb_net::client_config_builder()
     .with_root_certificates(root)
     .with_no_client_auth()
 }
@@ -146,12 +146,12 @@ async fn echo_one(mut conn: Conn) -> anydb_pg_net::Result<()> {
 }
 
 /// Writes a startup packet through a framed client channel.
-async fn startup<S: AsyncReadRent + AsyncWriteRent>(stream: &mut PgStream<S>) -> io::Result<()> {
+async fn startup<S: AsyncReadRent + AsyncWriteRentVec>(stream: &mut PgStream<S>) -> io::Result<()> {
   send(stream.io_mut(), startup_message()).await
 }
 
 /// Sends one query frame and checks the echo.
-async fn query<S: AsyncReadRent + AsyncWriteRent + AsyncReadable>(
+async fn query<S: AsyncReadRent + AsyncWriteRentVec + AsyncReadable>(
   stream: &mut PgStream<S>,
   body: &[u8],
 ) -> io::Result<()> {
@@ -175,7 +175,7 @@ async fn tls_dial(
   let IoStream::Tcp(tcp) = stream.into_inner() else {
     return Err(Error::NotTcp);
   };
-  let tls = TlsConnector::new(cfg.into())
+  let tls = TlsConnector::new(cfg.into(), current_net_core().shared_pool())
     .connect(&material.name, tcp)
     .await?;
   let pool = current_net_core().shared_pool();
@@ -212,9 +212,6 @@ async fn plain_startup_sticky_and_split_frames() -> io::Result<()> {
       assert_eq!(body, expected);
       conn.write_frame(b'Z', &body).await?;
     }
-    // Every buffered byte belonged to a frame and was consumed.
-    assert_eq!(conn.stream.buffered_in(), 0);
-
     // The next frame was split across two writes: the channel must join it.
     let partial = {
       let frame = conn.read_frame().await?.expect("frame");
@@ -224,6 +221,10 @@ async fn plain_startup_sticky_and_split_frames() -> io::Result<()> {
     assert_eq!(partial, b"partial".as_slice());
     conn.write_frame(b'Z', &partial).await?;
     conn.flush().await?;
+    // Every buffered byte belonged to a frame and was consumed. The first
+    // bytes of the split frame may already sit in the read-ahead block while
+    // the earlier frames are drained, so only the drained end state is exact.
+    assert_eq!(conn.stream.buffered_in(), 0);
     Ok::<(), io::Error>(())
   };
 

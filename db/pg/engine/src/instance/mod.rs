@@ -440,7 +440,9 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
       kind: WatchKind::SysMeta,
     };
     for core in 1..self.watch.core_cnt() {
-      match self.watch.try_push(0, core, event.clone()) {
+      // SAFETY: the Infra core owns the producer endpoint from core 0 to
+      // every worker core, and no other endpoint pushes on those pairs.
+      match unsafe { self.watch.try_push(0, core, event.clone()) } {
         Ok(()) => queued = queued.saturating_add(1),
         Err((_, MeshError::QueueFull { .. })) => {
           merge_dirty(&mut self.watch_dirty_li, core, commit_ts);
@@ -467,7 +469,9 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
         resolved_ts,
         kind: WatchKind::SysMeta,
       };
-      match self.watch.try_push(0, core, event) {
+      // SAFETY: the Infra core owns the producer endpoint from core 0 to
+      // every worker core, and no other endpoint pushes on those pairs.
+      match unsafe { self.watch.try_push(0, core, event) } {
         Ok(()) => {
           self.watch_dirty_li[core] = None;
           queued = queued.saturating_add(1);
@@ -504,7 +508,9 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
   /// Drains every watch event parked for one SQL worker.
   pub fn drain_watch(&self, core: usize) -> Vec<WatchEvent> {
     let mut out_li = Vec::new();
-    if let Err(err) = self.watch.drain_to(core, &mut out_li, usize::MAX) {
+    // SAFETY: the SQL worker that owns the consumer endpoint for `core` is
+    // the only caller draining that ring.
+    if let Err(err) = unsafe { self.watch.drain_to(core, &mut out_li, usize::MAX) } {
       log::warn!("anydb: invalidation drain for core {core} failed: {err}");
     }
     out_li

@@ -180,14 +180,18 @@ impl MeshLockWake {
   /// push never loses the edge.
   pub fn signal(&self) {
     self.generation.set(self.generation.get().saturating_add(1));
-    let _ = self.mesh.try_push(0, 0, ());
+    // SAFETY: this signal owns the single `(0, 0)` producer edge of its
+    // local one-slot mesh, and no other endpoint pushes to that edge.
+    let _ = unsafe { self.mesh.try_push(0, 0, ()) };
     self.notify.notify_waiter_li();
   }
 
   /// Consumes one durable wake token of the local edge.
   #[inline]
   fn take_token(&self) -> bool {
-    matches!(self.mesh.try_pop(0, 0), Ok(Some(())))
+    // SAFETY: this signal owns the single `(0, 0)` consumer edge of its local
+    // one-slot mesh, and no other endpoint pops from that edge.
+    matches!(unsafe { self.mesh.try_pop(0, 0) }, Ok(Some(())))
   }
 }
 

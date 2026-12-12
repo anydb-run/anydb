@@ -6,8 +6,8 @@ use anydb_engine_spi::IdleTls;
 use hio::{
   IoError, IoResult,
   buf::{
-    AsyncReadRent, AsyncReadRentVec, AsyncWriteRent, AsyncWriteRentVec, BufPool, BufResult,
-    IoBuf, IoBufMut, IoVecBuf, IoVecBufMut,
+    AsyncReadRent, AsyncReadRentVec, AsyncWriteRent, AsyncWriteRentVec, BufPool, BufResult, IoBuf,
+    IoBufMut, IoVecBuf, IoVecBufMut,
   },
   net::{AsDriverSock, AsyncReadable},
   tcp::TcpStream,
@@ -153,7 +153,6 @@ impl AsyncReadRent for IoStream {
       }
     }
   }
-
 }
 
 impl AsyncReadRentVec for IoStream {

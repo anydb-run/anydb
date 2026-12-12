@@ -13,9 +13,7 @@ use std::{
 };
 
 use anydb_kv_proto::metapb;
-use hio::{
-  ReclaimId, sync::oneshot, r#trait::ReclaimHook, try_register_reclaim, unregister_reclaim,
-};
+use hio::{ReclaimId, sync::mpsc, r#trait::ReclaimHook, try_register_reclaim, unregister_reclaim};
 use ihash::{HashMap, HashMapExt};
 
 mod recover;
@@ -32,7 +30,7 @@ type PairLi = Vec<(Vec<u8>, Vec<u8>)>;
 pub(crate) type RegionSplitLi = Vec<(Rc<RegionMeta>, Vec<u8>, Vec<u8>)>;
 
 /// One waiter list of an in-flight lookup.
-type WaiterLi<T> = Vec<oneshot::Sender<Result<T, &'static str>>>;
+type WaiterLi<T> = Vec<mpsc::Sender<Result<T, &'static str>>>;
 
 /// In-flight lookup indexed by requested key.
 type PendingMap<T> = HashMap<Vec<u8>, WaiterLi<T>>;
@@ -719,11 +717,11 @@ impl<T> SingleFlight<T> {
   }
 
   /// Registers a follower for `key`, or returns `None` when the caller leads.
-  pub fn wait(&self, key: &[u8]) -> Option<oneshot::Receiver<Result<T, &'static str>>> {
+  pub fn wait(&self, key: &[u8]) -> Option<mpsc::Receiver<Result<T, &'static str>>> {
     let mut pending = self.pending.borrow_mut();
     match pending.get_mut(key) {
       Some(waiter_li) => {
-        let (tx, rx) = oneshot::channel();
+        let (tx, rx) = mpsc::channel(1);
         waiter_li.push(tx);
         Some(rx)
       }
@@ -743,7 +741,7 @@ impl<T> SingleFlight<T> {
       return;
     };
     for tx in waiter_li {
-      let _ = tx.send(value.clone());
+      let _ = tx.try_send(value.clone());
     }
   }
 }

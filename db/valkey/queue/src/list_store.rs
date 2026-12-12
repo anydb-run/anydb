@@ -7,7 +7,7 @@
 
 use anydb_kv::KvClient;
 use anydb_valkey_store::{ValkeyMeta, ValkeyType, key_hash8};
-use hio::RemoteWake;
+use hio::r#trait::RemoteWake;
 
 use crate::{
   cfg::{

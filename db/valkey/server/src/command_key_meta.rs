@@ -13,6 +13,7 @@ use anydb_valkey_store::{
   Error as StoreError, FieldExpireCond, KeyValue, MEMORY_SAMPLE_DEFAULT, MEMORY_SAMPLE_MAX, SetCfg,
   ValkeyStore, ValkeyType, ZAddCfg, ZItem, ZRangeBy, ZRangeCfg,
 };
+use hio::r#trait::RemoteWake;
 use ihash::{HashMap, HashMapExt, hash64};
 
 use crate::{
@@ -71,7 +72,7 @@ impl KeyAccess {
   }
 }
 
-impl<B: KvClient + 'static, W: hio::RemoteWake> ValkeyServer<B, W> {
+impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
   /// Records the key arguments of one invocation on the access clock.
   pub(crate) fn touch_command_keys(
     &self,

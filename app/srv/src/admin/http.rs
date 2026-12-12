@@ -16,11 +16,11 @@ use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
   chan::{MAsyncRx, mpmc},
   current_net_core,
+  http::h1::{find_colon, find_lf},
   select, spawn_local,
   sync::Gate,
   time::timeout,
 };
-use hio_req::{find_colon, find_lf};
 
 use super::{AdminResponse, CoreStatReport, MetricsSnapshot, route_with_usage};
 use crate::{

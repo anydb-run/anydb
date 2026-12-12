@@ -1,6 +1,6 @@
 //! Router and worker endpoints of the cross-core watch subsystem.
 
-use core::mem;
+use core::{cell::RefCell, mem};
 
 use anydb_base::Tso;
 use hio::{
@@ -119,7 +119,7 @@ impl<W: RemoteWake> ChangeWatcher<W> {
         worker_li.push(WatchWorker {
           core,
           origin_core,
-          rx,
+          rx: RefCell::new(rx),
         });
       }
     }

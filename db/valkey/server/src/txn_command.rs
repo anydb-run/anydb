@@ -15,7 +15,7 @@ use anydb_valkey_proto::{
   put_err_code, put_err_msg, put_null, put_ok, put_queued, put_simple,
 };
 use anydb_valkey_store::DbMapEntry;
-use hio::RemoteWake;
+use hio::r#trait::RemoteWake;
 use hio_buf::LocalBufMut;
 use hio_sync::AbortToken;
 

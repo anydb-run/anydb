@@ -27,13 +27,13 @@ use flate2::{
 use hio::{
   IoError, MockRuntime,
   buf::{
-    AsyncReadRent, AsyncWriteRent, BufResult, IoBuf, IoBufMut, IoBufMutExt, IoVecBuf, IoVecBufMut,
-    LocalBuf, LocalBufMut,
+    AsyncReadRent, AsyncReadRentVec, AsyncWriteRent, AsyncWriteRentVec, BufResult, IoBuf, IoBufMut,
+    IoBufMutExt, IoVecBuf, IoVecBufMut, LocalBuf, LocalBufMut,
   },
-  sync::oneshot,
+  chan::oneshot,
+  http::h2::hpack::{HpackDecoder, HpackEncoder},
 };
 use hio_mock::{MockDriver, MockSock};
-use hio_req::{HpackDecoder, HpackEncoder};
 use hio_trait::{ErrorKind, IoResult, Shutdown, TcpDriver};
 use prost::Message;
 
@@ -66,7 +66,9 @@ impl AsyncReadRent for MockIo {
     let sock = Rc::clone(&self.sock);
     async move { drv.tcp_recv(&sock, buf).await }
   }
+}
 
+impl AsyncReadRentVec for MockIo {
   fn read_vec<'a, B: IoVecBufMut>(
     &'a mut self,
     buf: B,
@@ -87,15 +89,6 @@ impl AsyncWriteRent for MockIo {
     async move { drv.tcp_send(&sock, buf).await }
   }
 
-  fn write_vec<'a, B: IoVecBuf>(
-    &'a mut self,
-    buf: B,
-  ) -> impl Future<Output = BufResult<usize, B>> + use<'a, B> {
-    let drv = Rc::clone(&self.drv);
-    let sock = Rc::clone(&self.sock);
-    async move { drv.tcp_send_vec(&sock, buf).await }
-  }
-
   async fn flush(&mut self) -> IoResult<()> {
     Ok(())
   }
@@ -104,6 +97,17 @@ impl AsyncWriteRent for MockIo {
     let drv = Rc::clone(&self.drv);
     let sock = Rc::clone(&self.sock);
     drv.tcp_shutdown(&sock, Shutdown::Both).await
+  }
+}
+
+impl AsyncWriteRentVec for MockIo {
+  fn write_vec<'a, B: IoVecBuf>(
+    &'a mut self,
+    buf: B,
+  ) -> impl Future<Output = BufResult<usize, B>> + use<'a, B> {
+    let drv = Rc::clone(&self.drv);
+    let sock = Rc::clone(&self.sock);
+    async move { drv.tcp_send_vec(&sock, buf).await }
   }
 }
 
@@ -246,9 +250,10 @@ impl Server {
         FRAME_HEADERS => {
           let field_li = self
             .dec
-            .decode(&frame.payload, 64 * 1024)
+            .decode(&frame.payload, 64 * 1024, 128)
             .map_err(|_| IoError::new(ErrorKind::InvalidData))?;
           let field_li = field_li
+            .field_li
             .into_iter()
             .map(|field| {
               (

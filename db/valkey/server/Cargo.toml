@@ -37,6 +37,7 @@ hio_sync.workspace = true
 hipstr.workspace = true
 ihash.workspace = true
 itoa = "1.0.19"
+libc = "0.2"
 sha2 = "0.11.3"
 thiserror = "2.0.21"
 zerocopy.workspace = true

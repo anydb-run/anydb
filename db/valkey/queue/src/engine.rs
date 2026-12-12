@@ -20,7 +20,7 @@ use anydb_valkey_store::{
   DbMapEntry, Error as StoreError, PhysDb, SubTag, TxnHook, ValkeyKeyspace, ValkeyMeta,
   ValkeyStore, ValkeyType, counter_slot_key, hash_data_end, sub_key,
 };
-use hio::RemoteWake;
+use hio::r#trait::RemoteWake;
 use hio_sync::AbortToken;
 use ihash::{HashMap, HashMapExt, HashSet};
 

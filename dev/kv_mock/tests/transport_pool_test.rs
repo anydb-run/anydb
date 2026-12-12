@@ -26,7 +26,7 @@ use anydb_kv_proto::{
   },
 };
 use h2::{H2Server, TransportCfg, open_channel, test_transport};
-use hio::{Either, IoError, MockRuntime, sync::oneshot, time::timeout_at};
+use hio::{Either, IoError, MockRuntime, chan::oneshot, time::timeout_at};
 use hio_trait::ErrorKind;
 use hipstr::LocalHipStr;
 use prost::Message;

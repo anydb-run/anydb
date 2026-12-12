@@ -5,10 +5,10 @@ use std::io;
 
 use hio::{
   buf::{AsyncReadRent, WriteRentExt},
+  http::h1::{find_colon, find_lf},
   tcp::connect_host,
   time::timeout,
 };
-use hio_req::{find_colon, find_lf};
 use itoa::Buffer;
 
 use crate::{

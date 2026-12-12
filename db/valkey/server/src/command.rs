@@ -19,7 +19,7 @@ use anydb_valkey_proto::{
   put_bulk, put_err_msg, put_noauth, put_ok, put_pong, put_push_len, put_reply_frame,
 };
 use anydb_valkey_store::Error as StoreError;
-use hio::RemoteWake;
+use hio::r#trait::RemoteWake;
 use hio_buf::LocalBufMut;
 use hio_sync::AbortToken;
 use hipstr::LocalHipStr;

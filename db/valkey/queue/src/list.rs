@@ -9,7 +9,7 @@
 
 use anydb_kv::KvClient;
 use anydb_valkey_store::{ValkeyMeta, ValkeyType};
-use hio::RemoteWake;
+use hio::r#trait::RemoteWake;
 use zerocopy::{
   FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::big_endian::I64,
 };

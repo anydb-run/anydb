@@ -228,7 +228,7 @@ async fn idle_park_and_resume_are_allocation_bounded() {
   // First cycle pays the one-time slab growth.
   let key = match set.park_with(server, 1) {
     Ok(key) => key,
-    Err((_stream, err)) => panic!("warm park failed: {err:?}"),
+    Err((_stream, _meta, err)) => panic!("warm park failed: {err:?}"),
   };
   let (warm, _meta) = set.unpark_with(key).expect("warm unpark");
 
@@ -236,7 +236,7 @@ async fn idle_park_and_resume_are_allocation_bounded() {
   report("idle_park", park_cnt);
   let key = match parked {
     Ok(key) => key,
-    Err((_stream, err)) => panic!("measured park failed: {err:?}"),
+    Err((_stream, _meta, err)) => panic!("measured park failed: {err:?}"),
   };
   let (unparked, resume_cnt) = measure(|| set.unpark_with(key));
   report("idle_resume", resume_cnt);

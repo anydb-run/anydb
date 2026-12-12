@@ -22,8 +22,7 @@ use anydb_valkey_server::{ActiveSessionTable, ValkeyCdcHandle, core_cfg};
 use anydb_valkey_store::{PhysDb, meta_key};
 use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
-  current_net_core,
-  spawn_local,
+  current_net_core, spawn_local,
   tcp::TcpStream,
   time::sleep,
 };

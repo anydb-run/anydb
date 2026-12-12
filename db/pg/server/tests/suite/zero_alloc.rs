@@ -24,8 +24,7 @@ use anydb_pg_proto::{
 use anydb_pg_server::{ActiveSession, PrepTable, prep_upsert};
 use hio::{
   buf::{AsyncReadRent, WriteRentExt},
-  current_net_core,
-  select,
+  current_net_core, select,
   sync::{AbortSource, AbortToken},
   tcp::TcpStream,
   time::{sleep, timeout},

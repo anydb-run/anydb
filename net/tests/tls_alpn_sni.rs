@@ -10,15 +10,16 @@ use anydb_net::{
 };
 use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
+  chan::oneshot,
   current_net_core,
-  sync::{AbortSource, oneshot},
+  sync::AbortSource,
   tcp::TcpStream,
   time::timeout,
   tls::{TlsAcceptor, TlsConnector},
 };
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rustls::{
-  ClientConfig, RootCertStore, ServerConfig,
+  ClientConfig, RootCertStore,
   pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
 };
 
@@ -55,7 +56,7 @@ impl CertMaterial {
 fn client_cfg(material: &CertMaterial, alpn_li: Vec<Vec<u8>>) -> ClientConfig {
   let mut root = RootCertStore::empty();
   let _ = root.add(material.cert.clone());
-  let mut cfg = ClientConfig::builder()
+  let mut cfg = anydb_net::client_config_builder()
     .with_root_certificates(root)
     .with_no_client_auth();
   cfg.alpn_protocols = alpn_li;
@@ -212,7 +213,7 @@ async fn captures_alpn_sni_and_rehydrates_tls_transport() -> io::Result<()> {
   let host = mat.host.clone();
   let client = async move {
     let tcp = TcpStream::connect(current_net_core(), addr).await?;
-    let connector = TlsConnector::new(client_cfg.into());
+    let connector = TlsConnector::new(client_cfg.into(), current_net_core().shared_pool());
     let mut tls = connector
       .connect(&host, tcp)
       .await
@@ -249,7 +250,7 @@ async fn rejects_userspace_tls_dehydration_with_buffered_plaintext() -> io::Resu
 
   // Traffic-secret extraction is what lets kTLS take record protection over,
   // so a configuration without it keeps every platform on userspace TLS.
-  let mut server_cfg = ServerConfig::builder()
+  let mut server_cfg = anydb_net::server_config_builder()
     .with_no_client_auth()
     .with_single_cert(
       vec![CertificateDer::from(mat.cert_der.clone())],
@@ -257,7 +258,7 @@ async fn rejects_userspace_tls_dehydration_with_buffered_plaintext() -> io::Resu
     )
     .map_err(io::Error::other)?;
   server_cfg.alpn_protocols = vec![b"valkey".to_vec()];
-  let acceptor = TlsAcceptor::new(server_cfg.into()).with_pool(current_net_core().shared_pool());
+  let acceptor = TlsAcceptor::new(server_cfg.into(), current_net_core().shared_pool());
 
   let server = async move {
     // Buffered decrypted plaintext must block the transport-level dehydration.
@@ -298,7 +299,7 @@ async fn rejects_userspace_tls_dehydration_with_buffered_plaintext() -> io::Resu
   let client_cfg = client_cfg(&mat, vec![b"valkey".to_vec()]);
   let host = mat.host.clone();
   let client = async move {
-    let connector = TlsConnector::new(client_cfg.into());
+    let connector = TlsConnector::new(client_cfg.into(), current_net_core().shared_pool());
     for _ in 0..2 {
       let tcp = TcpStream::connect(current_net_core(), addr).await?;
       let mut tls = connector
@@ -355,7 +356,7 @@ async fn slot_reload_and_install_preserve_alpn() -> io::Result<()> {
   let host = mat_new.host.clone();
   let client = async move {
     let tcp = TcpStream::connect(current_net_core(), addr).await?;
-    let connector = TlsConnector::new(client_cfg.into());
+    let connector = TlsConnector::new(client_cfg.into(), current_net_core().shared_pool());
     let mut tls = connector
       .connect(&host, tcp)
       .await

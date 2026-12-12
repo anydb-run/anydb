@@ -5,9 +5,7 @@ use std::{io, net::Ipv4Addr, time::Duration};
 
 use anydb_net::{IoStream, TlsAcceptorSlot, TlsSource};
 use anydb_pg_net::{Incoming, Listener, NetCfg, PgStream, StreamCfg};
-use hio::{
-  buf::WriteRentExt, current_net_core, tcp::connect, time::timeout, tls::TlsConnector,
-};
+use hio::{buf::WriteRentExt, current_net_core, tcp::connect, time::timeout, tls::TlsConnector};
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer};
 
@@ -65,7 +63,7 @@ fn startup_message() -> io::Result<Vec<u8>> {
 fn client_cfg(material: &Material) -> ClientConfig {
   let mut root = RootCertStore::empty();
   let _ = root.add(material.cert.clone());
-  ClientConfig::builder()
+  anydb_net::client_config_builder()
     .with_root_certificates(root)
     .with_no_client_auth()
 }
@@ -118,7 +116,7 @@ async fn direct_tls_client_hello_upgrades_without_ssl_request() -> io::Result<()
 
   let client = async move {
     let tcp = connect(addr).await?;
-    let tls = TlsConnector::new(root.into())
+    let tls = TlsConnector::new(root.into(), current_net_core().shared_pool())
       .connect(&name, tcp)
       .await
       .map_err(io::Error::other)?;

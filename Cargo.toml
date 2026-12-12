@@ -420,23 +420,8 @@ version = "0.1.8"
 [workspace.dependencies.hio_trait]
 version = "0.1.8"
 
-[workspace.dependencies.hio_tcp]
-version = "0.1.5"
-
-[workspace.dependencies.hio_chan]
-version = "0.1.10"
-
-[workspace.dependencies.hio_uds]
-version = "0.1.5"
-
-[workspace.dependencies.hio_net]
-version = "0.1.7"
-
 [workspace.dependencies.hio_mesh]
 version = "0.1.7"
-
-[workspace.dependencies.hio_idle]
-version = "0.1.0"
 
 [workspace.dependencies.hipstr]
 version = "0.8.2"

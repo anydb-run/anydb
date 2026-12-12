@@ -1,7 +1,7 @@
 //! `XCLAIM` and `XAUTOCLAIM` pending-entry ownership transfer.
 
 use anydb_kv::KvClient;
-use hio::RemoteWake;
+use hio::r#trait::RemoteWake;
 use ihash::{HashMap, HashMapExt};
 
 use crate::{

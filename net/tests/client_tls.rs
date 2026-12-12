@@ -8,6 +8,7 @@ use std::{
   net::Ipv4Addr,
   path::{Path, PathBuf},
   process,
+  rc::Rc,
   time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -15,7 +16,7 @@ use anydb_net::{
   Error, ListenerCfg, NetListener, Result as NetResult, TlsAcceptorSlot, TlsClientMode, TlsSource,
   tls_connector,
 };
-use hio::{current_net_core, tcp::TcpStream, time::timeout};
+use hio::{buf::BufPool, current_net_core, tcp::TcpStream, time::timeout};
 use rcgen::{
   BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair,
   KeyUsagePurpose,
@@ -31,7 +32,8 @@ const OTHER_HOST: &str = "other.anydb.test";
 
 #[test]
 fn non_verifying_connector_builds() {
-  let connector = tls_connector(TlsClientMode::NoVerify).expect("non-verifying connector");
+  let connector = tls_connector(TlsClientMode::NoVerify, Rc::new(BufPool::new()))
+    .expect("non-verifying connector");
   drop(connector);
 }
 
@@ -187,7 +189,9 @@ async fn handshake(mode: TlsClientMode, leaf: Leaf, host: &'static str) -> NetRe
   };
   let client = async move {
     let tcp = TcpStream::connect(current_net_core(), addr).await?;
-    let _tls = tls_connector(mode)?.connect(host, tcp).await?;
+    let _tls = tls_connector(mode, current_net_core().shared_pool())?
+      .connect(host, tcp)
+      .await?;
     Ok::<(), Error>(())
   };
   let ((), result) = timeout(Duration::from_secs(10), hio::join(server, client))
@@ -199,7 +203,7 @@ async fn handshake(mode: TlsClientMode, leaf: Leaf, host: &'static str) -> NetRe
 /// Expects the trust store to reject every verifying connector.
 fn assert_trust_failure(label: &str) {
   for mode in [TlsClientMode::VerifyCa, TlsClientMode::VerifyFull] {
-    match tls_connector(mode) {
+    match tls_connector(mode, Rc::new(BufPool::new())) {
       Err(Error::TlsTrust(message)) => {
         assert!(!message.is_empty(), "{label}: empty trust failure message");
       }

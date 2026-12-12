@@ -8,7 +8,7 @@ use std::{rc::Rc, thread};
 use anydb_base::TenantId;
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_server::{MeshPub, PubSubInbox, ValkeyServer, ValkeySession};
-use hio::{IoResult, RemoteWake, rt::tuning::CoreState};
+use hio::{IoResult, rt::tuning::CoreState, r#trait::RemoteWake};
 use hio_buf::LocalBufMut;
 use hio_sync::AbortSource;
 use support::{block_on, snapshot};

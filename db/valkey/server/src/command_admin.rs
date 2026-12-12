@@ -1,7 +1,6 @@
 //! Administration and introspection commands: `ACL`, `CLIENT`, `COMMAND`, `INFO`.
 
-use core::str::from_utf8;
-use std::fs;
+use core::{mem::MaybeUninit, str::from_utf8};
 
 use anydb_base::{DatabaseId, now_ms};
 use anydb_kv::KvClient;
@@ -10,7 +9,7 @@ use anydb_valkey_proto::{
   RespFrame, SubArg, command_spec, encode, put_array_len, put_bulk, put_err_msg, put_integer,
   put_map_len, put_ok,
 };
-use hio::RemoteWake;
+use hio::r#trait::RemoteWake;
 use hio_buf::LocalBufMut;
 use hipstr::LocalHipStr;
 
@@ -313,16 +312,30 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
 
 /// Process CPU seconds split into system and user time.
 ///
-/// Linux exposes both counters in `/proc/self/stat` as clock ticks; the fixed
-/// `USER_HZ` of the kernel ABI converts them to seconds.
+/// `getrusage` reports the counters the kernel already accumulated for this
+/// process, so the value is identical on Linux and macOS without parsing a
+/// platform file.
+#[cfg(unix)]
 fn process_cpu_seconds() -> Option<(f64, f64)> {
-  const USER_HZ: f64 = 100.0;
-  let raw = fs::read_to_string("/proc/self/stat").ok()?;
-  let close = raw.rfind(')')?;
-  let field_li: Vec<&str> = raw.get(close + 1..)?.split_whitespace().collect();
-  let utime = field_li.get(11)?.parse::<f64>().ok()?;
-  let stime = field_li.get(12)?.parse::<f64>().ok()?;
-  Some((stime / USER_HZ, utime / USER_HZ))
+  let mut usage = MaybeUninit::<libc::rusage>::uninit();
+  // SAFETY: `getrusage` fills the structure on success; a failure leaves it
+  // untouched, and the `assume_init` below only runs after success.
+  if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
+    return None;
+  }
+  // SAFETY: the call above returned success, so every field is initialized.
+  let usage = unsafe { usage.assume_init() };
+  /// Seconds represented by one `timeval` in the kernel ABI.
+  fn seconds(t: libc::timeval) -> f64 {
+    t.tv_sec as f64 + t.tv_usec as f64 / 1_000_000.0
+  }
+  Some((seconds(usage.ru_stime), seconds(usage.ru_utime)))
+}
+
+/// Process CPU counters are unavailable on non-Unix hosts.
+#[cfg(not(unix))]
+fn process_cpu_seconds() -> Option<(f64, f64)> {
+  None
 }
 
 /// ACL group of one catalogue command, used by `COMMAND DOCS`.

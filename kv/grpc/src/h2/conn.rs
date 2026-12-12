@@ -9,10 +9,10 @@ use std::{
 use hio::{
   JoinHandle,
   buf::{AsyncReadRent, AsyncWriteRentVec, LocalBuf, LocalBufMut},
+  http::h2::hpack::HpackEncoder,
   tcp::connect_host,
   try_spawn_local_in,
 };
-use hio::http::h2::hpack::HpackEncoder;
 use ihash::{HashMap, HashMapExt};
 
 use super::{

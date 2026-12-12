@@ -10,19 +10,47 @@ use std::{env, fs, io, path::Path, rc::Rc};
 
 use hio::{buf::BufPool, tls::TlsConnector};
 use rustls::{
-  ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
+  ClientConfig, ConfigBuilder, DigitallySignedStruct, RootCertStore, SignatureScheme,
+  WantsVerifier,
   client::{
     danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     verify_server_cert_signed_by_trust_anchor,
   },
   crypto::{
-    CryptoProvider, WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature,
+    CryptoProvider, WebPkiSupportedAlgorithms, ring::default_provider, verify_tls12_signature,
+    verify_tls13_signature,
   },
   pki_types::{CertificateDer, ServerName, UnixTime},
   server::ParsedCertificate,
 };
 
 use crate::error::{Error, Result};
+
+/// Installs the ring TLS provider once for this process.
+///
+/// rustls 0.23.48 deprecated the direct ring constructor in favour of the
+/// post-quantum-capable aws-lc-rs backend, which this build does not compile.
+/// Installing the ring provider once keeps every configuration bound to the
+/// backend this crate enables.
+#[expect(
+  deprecated,
+  reason = "ring is the only TLS backend compiled into this build"
+)]
+pub(crate) fn ensure_crypto_provider() {
+  let _ = CryptoProvider::install_default(default_provider());
+}
+
+/// Starts a client configuration on the process TLS provider.
+pub fn client_config_builder() -> ConfigBuilder<ClientConfig, WantsVerifier> {
+  ensure_crypto_provider();
+  ClientConfig::builder_with_provider(
+    CryptoProvider::get_default()
+      .expect("TLS provider installed above")
+      .clone(),
+  )
+  .with_safe_default_protocol_versions()
+  .expect("the ring provider supports the safe default protocol versions")
+}
 
 /// Default TLS certificate bundles probed by the verifying modes.
 const DEFAULT_CA_FILE_LI: &[&str] = &[
@@ -53,19 +81,13 @@ pub enum TlsClientMode {
 /// Returns [`Error::TlsTrust`] when a verifying mode finds no usable trust
 /// anchor, or [`Error::Tls`] when rustls rejects the configuration.
 pub fn tls_connector(mode: TlsClientMode, pool: Rc<BufPool>) -> Result<TlsConnector> {
-  // Resolve the process-default provider once. `ClientConfig::builder()`
-  // installs the provider selected by the enabled rustls crate features, which
-  // replaces the deprecated ring-specific constructor.
-  let alg = CryptoProvider::get_default().map_or_else(
-    || {
-      ClientConfig::builder()
-        .crypto_provider()
-        .signature_verification_algorithms
-    },
-    |provider| provider.signature_verification_algorithms,
-  );
+  ensure_crypto_provider();
+  // Resolve the process provider installed at the top of this function.
+  let alg = CryptoProvider::get_default()
+    .expect("TLS provider installed by client_config_builder")
+    .signature_verification_algorithms;
   let config = match mode {
-    TlsClientMode::VerifyFull => ClientConfig::builder()
+    TlsClientMode::VerifyFull => client_config_builder()
       .with_root_certificates(load_root_store()?)
       .with_no_client_auth(),
     TlsClientMode::VerifyCa => {
@@ -73,12 +95,12 @@ pub fn tls_connector(mode: TlsClientMode, pool: Rc<BufPool>) -> Result<TlsConnec
         root: load_root_store()?,
         alg,
       };
-      ClientConfig::builder()
+      client_config_builder()
         .dangerous()
         .with_custom_certificate_verifier(verifier_box(verifier).into())
         .with_no_client_auth()
     }
-    TlsClientMode::NoVerify => ClientConfig::builder()
+    TlsClientMode::NoVerify => client_config_builder()
       .dangerous()
       .with_custom_certificate_verifier(verifier_box(NoVerify { alg }).into())
       .with_no_client_auth(),

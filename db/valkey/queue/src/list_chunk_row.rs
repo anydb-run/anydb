@@ -5,7 +5,7 @@
 
 use anydb_kv::{KvClient, MutationEntry};
 use anydb_valkey_store::ValkeyMeta;
-use hio::RemoteWake;
+use hio::r#trait::RemoteWake;
 
 use crate::{
   cfg::{chunk_seq_of, chunk_start_of, list_chunk_key},

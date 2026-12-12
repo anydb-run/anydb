@@ -16,7 +16,7 @@ use anydb_base::TenantId;
 use anydb_cdc::{CdcChange, WatchEvent, WatchKind};
 use anydb_kv::KvClient;
 use anydb_valkey_queue::{FnWake, NoopWake};
-use hio::{IoResult, RemoteWake, rt::tuning::CoreState, select};
+use hio::{IoResult, rt::tuning::CoreState, select, r#trait::RemoteWake};
 use hio_buf::LocalBufMut;
 use hio_mesh::{CoreWakeGate, MpscInbox, MpscPush};
 use hio_sync::Notify;

@@ -22,7 +22,7 @@
 //! stays full accumulates one merged [`InvalidationKey::All`] mark and receives
 //! it as soon as the ring recovers, so a slow core never drops an invalidation.
 
-use core::result::Result as CoreResult;
+use core::{cell::RefCell, result::Result as CoreResult};
 
 use anydb_base::{DatabaseId, SchemaId, TableId, TenantId, Tso};
 use hio::chan::{AsyncRx, RecvErr, spsc};
@@ -286,7 +286,7 @@ struct WatchSub {
 pub struct WatchWorker {
   core: usize,
   origin_core: usize,
-  rx: AsyncRx<spsc::Ring<WatchEvent>>,
+  rx: RefCell<AsyncRx<spsc::Ring<WatchEvent>>>,
 }
 
 impl WatchWorker {
@@ -308,19 +308,19 @@ impl WatchWorker {
   ///
   /// Returns [`RecvErr::Closed`] once the router dropped every sender.
   pub async fn recv(&self) -> CoreResult<WatchEvent, RecvErr> {
-    self.rx.recv().await
+    self.rx.borrow_mut().recv().await
   }
 
   /// Drains up to `max` events delivered to this core and returns how many
   /// events the local ring held.
   pub fn drain(&self, out_li: &mut Vec<WatchEvent>, max: usize) -> usize {
-    self.rx.try_recv_batch(out_li, max)
+    self.rx.borrow().try_recv_batch(out_li, max)
   }
 
   /// Whether this core has a queued event.
   #[inline]
   pub fn has_pending(&self) -> bool {
-    !self.rx.is_empty()
+    !self.rx.borrow().is_empty()
   }
 }
 

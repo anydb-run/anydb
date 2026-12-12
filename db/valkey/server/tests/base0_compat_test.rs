@@ -19,8 +19,7 @@ use anydb_valkey_server::{SessionControl, ValkeySession};
 use anydb_valkey_store::ValkeyKeyspace;
 use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
-  current_net_core,
-  spawn_local,
+  current_net_core, spawn_local,
   sync::AbortSource,
   tcp::TcpStream,
   time::{sleep, timeout},

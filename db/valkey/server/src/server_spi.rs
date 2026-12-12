@@ -13,9 +13,10 @@ use anydb_net::{CoreCfg, CoreHook};
 use anydb_usage::UsageSender;
 use anydb_valkey_proto::{CmdArgList, Request, RequestDecoder, put_pong};
 use hio::{
-  Either, RemoteWake, select,
+  Either, select,
   sync::{AbortSource, AbortToken},
   time::timeout,
+  r#trait::RemoteWake,
 };
 use hio_buf::LocalBufMut;
 use ihash::HashMap;

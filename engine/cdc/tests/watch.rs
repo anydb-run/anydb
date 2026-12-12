@@ -9,8 +9,9 @@ use anydb_cdc::{
   WatchWorker,
 };
 use hio::{
-  IoResult, RemoteWake,
+  IoResult,
   rt::tuning::{CORE_NOTIFIED, CORE_RUNNING, CORE_SLEEPING, CoreState},
+  r#trait::RemoteWake,
 };
 use hio_mesh::MeshError;
 use hio_trait::CoreId;

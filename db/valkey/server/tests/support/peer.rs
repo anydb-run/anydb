@@ -13,8 +13,7 @@ use anydb_valkey_proto::{Error as RespError, RespDecoder, RespFrame};
 use anydb_valkey_server::{ActiveSessionTable, ValkeyCdcHandle, core_cfg};
 use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
-  current_net_core,
-  spawn_local,
+  current_net_core, spawn_local,
   tcp::TcpStream,
 };
 

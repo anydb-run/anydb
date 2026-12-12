@@ -13,7 +13,7 @@ use anydb_kv::KvClient;
 use anydb_valkey_proto::{
   AuthArg, HelloArg, put_array_len, put_err_msg, put_integer, put_map_len, put_ok,
 };
-use hio::RemoteWake;
+use hio::r#trait::RemoteWake;
 use hio_buf::LocalBufMut;
 use hio_sync::AbortToken;
 use hipstr::LocalHipStr;

@@ -15,7 +15,7 @@ use anydb_kv_proto::metapb;
 use hio::{
   IoError, IoResult, Runtime,
   buf::{AsyncReadRent, AsyncWriteRent, IoBufMutExt, LocalBuf, LocalBufMut},
-  sync::oneshot,
+  chan::oneshot,
   tcp::{TcpListener, listen},
   time::{sleep, timeout_at},
 };

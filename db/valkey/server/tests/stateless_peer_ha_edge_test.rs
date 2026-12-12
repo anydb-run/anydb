@@ -28,8 +28,7 @@ use anydb_valkey_server::{
 };
 use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
-  current_net_core,
-  spawn_local,
+  current_net_core, spawn_local,
   tcp::TcpStream,
 };
 use hio_sync::AbortSource;

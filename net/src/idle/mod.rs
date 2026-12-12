@@ -22,10 +22,10 @@ use std::{rc::Rc, time::Instant};
 use anydb_engine_spi::{IdleParkReq, IdleSessionSpi, IdleTls, ResumedConn};
 use hio::{
   ReclaimId,
-  r#trait::ReclaimHook,
   idle::{IdleEvent, IdleKey, IdleTcpSet, idle_set_with},
   sync::{AbortToken, mpsc},
   time::{sleep, timeout_at},
+  r#trait::ReclaimHook,
   try_register_reclaim, unregister_reclaim,
 };
 use hio_trait::ErrorKind;

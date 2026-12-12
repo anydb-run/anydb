@@ -20,7 +20,7 @@ use std::rc::Rc;
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv::KvClient;
 use anydb_valkey_store::{DbMapEntry, PhysDb};
-use hio::RemoteWake;
+use hio::r#trait::RemoteWake;
 use ihash::{HashMap, HashMapExt};
 use zerocopy::{
   FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::big_endian::U64,

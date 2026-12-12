@@ -5,9 +5,9 @@ use std::{io, net::SocketAddr};
 
 use anydb_pg_proto::{BeMessage, ClientExchange, FeMessage, SaslInitialResponse, SaslResponse};
 use hio::{
-  current_net_core,
   buf::{AsyncReadRent, AsyncWriteRent, ReadRentExt, WriteRentExt},
-  net::{Shutdown as IoShutdown},
+  current_net_core,
+  net::Shutdown as IoShutdown,
   tcp::TcpStream,
 };
 

@@ -15,6 +15,7 @@ use std::{
 };
 
 use anydb_valkey_proto::{CmdArg, CmdFlags, command_spec, put_ok, put_simple};
+use hio::r#trait::RemoteWake;
 use hio_buf::LocalBufMut;
 use hio_sync::Notify;
 use itoa::Buffer;
@@ -142,7 +143,7 @@ impl MonitorHub {
   }
 }
 
-impl<B: anydb_kv::KvClient + 'static, W: hio::RemoteWake> ValkeyServer<B, W> {
+impl<B: anydb_kv::KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
   /// Serves `MONITOR`.
   pub(crate) fn cmd_monitor(
     &self,

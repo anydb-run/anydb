@@ -8,7 +8,7 @@
 
 use anydb_kv::{KvClient, MutationEntry};
 use anydb_valkey_store::{ByteRange, ValkeyMeta, ValkeyType};
-use hio::RemoteWake;
+use hio::r#trait::RemoteWake;
 
 use crate::{
   chunk::{decode_chunk, encode_chunk},

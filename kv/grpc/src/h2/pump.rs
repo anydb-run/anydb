@@ -2,10 +2,10 @@
 
 use std::{mem, rc::Rc};
 
-use hio::buf::{
-  AsyncReadRent, AsyncWriteRent, AsyncWriteRentVec, LocalBuf, LocalBufMut, WriteRentExt,
+use hio::{
+  buf::{AsyncReadRent, AsyncWriteRent, AsyncWriteRentVec, LocalBuf, LocalBufMut, WriteRentExt},
+  http::h2::hpack::HpackDecoder,
 };
-use hio::http::h2::hpack::HpackDecoder;
 use hio_trait::ErrorKind;
 
 use super::{

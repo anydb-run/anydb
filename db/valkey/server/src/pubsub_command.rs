@@ -12,7 +12,7 @@ use anydb_valkey_proto::{
   CmdArg, CmdArgList, Error as ProtoError, RespVersion, put_array_len, put_bulk, put_err_msg,
   put_integer, put_null, put_push_len,
 };
-use hio::RemoteWake;
+use hio::r#trait::RemoteWake;
 use hio_buf::LocalBufMut;
 
 use crate::{

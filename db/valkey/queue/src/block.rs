@@ -19,9 +19,9 @@ use std::{collections::VecDeque, rc::Rc, time::Instant};
 use anydb_kv::KvClient;
 use anydb_valkey_store::key_hash8;
 use hio::{
-  RemoteWake,
   chan::{RecvTimeoutErr, oneshot::OneshotRx},
   time::{Sleep, sleep_until},
+  r#trait::RemoteWake,
 };
 use ihash::{HashMap, HashMapExt};
 

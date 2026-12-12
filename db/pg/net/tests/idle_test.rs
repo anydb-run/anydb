@@ -6,8 +6,8 @@ use anydb_net::TlsMode;
 use anydb_pg_net::{Conn, Error, IdleState, Incoming, Listener, NetCfg, StreamCfg, connect_tcp};
 use hio::{
   buf::WriteRentExt,
-  idle::{IdleEvent, IdleKey, idle_set},
   current_net_core,
+  idle::{IdleEvent, IdleKey, idle_set},
   time::{sleep, timeout},
 };
 

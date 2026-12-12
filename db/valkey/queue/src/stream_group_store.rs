@@ -8,7 +8,7 @@
 //! group version and are skipped lazily once their consumer is gone.
 
 use anydb_kv::{KvClient, MutationEntry};
-use hio::RemoteWake;
+use hio::r#trait::RemoteWake;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use crate::{

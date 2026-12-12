@@ -24,8 +24,7 @@ path = "src/main.rs"
 [dependencies]
 # The CLI is an independent PG wire client: it deliberately does not depend on
 # `app/embed`, so it builds in parallel with the Wave B workers.
-hio = { workspace = true, features = ["tcp", "tls", "dns", "sync"] }
-hio_req.workspace = true
+hio = { workspace = true, features = ["tcp", "tls", "dns", "sync", "http1"] }
 clap_args = "0.1.9"
 itoa = "1.0.19"
 anydb_base.workspace = true

@@ -110,8 +110,7 @@ mod billing {
   use hio::{
     Runtime,
     buf::{AsyncWriteRent, WriteRentExt},
-    join,
-    current_net_core,
+    current_net_core, join,
     sync::AbortSource,
     tcp::TcpStream,
     time::sleep,

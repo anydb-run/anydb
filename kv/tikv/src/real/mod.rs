@@ -288,9 +288,9 @@ impl TiKvClient {
     if let Some(meta) = self.transport.cache().borrow().find(key) {
       return Ok(meta);
     }
-    if let Some(receiver) = self.transport.flight().wait(key) {
-      return match receiver.await {
-        Ok(Ok(meta)) => Ok(meta),
+    if let Some(mut receiver) = self.transport.flight().wait(key) {
+      return match receiver.recv().await {
+        Some(Ok(meta)) => Ok(meta),
         _ => Err(KvError::RegionError("region refresh failed")),
       };
     }

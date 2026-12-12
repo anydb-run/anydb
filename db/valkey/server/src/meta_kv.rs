@@ -11,7 +11,7 @@ use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode, ScanReq, TiKv
 use anydb_valkey_store::{
   Error as StoreError, PhysDb, Result as StoreResult, gc_queue_end, gc_tenant_range, parse_gc_key,
 };
-use hio::RemoteWake;
+use hio::r#trait::RemoteWake;
 use ihash::{HashSet, HashSetExt};
 
 use crate::{

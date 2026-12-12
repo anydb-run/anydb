@@ -8,7 +8,7 @@ use anydb_engine_spi::EngineLoginReq;
 use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode, TiKvTxn, TxnCfg, TxnMode};
 use anydb_valkey_lua::{Error as LuaError, FunctionRegistry, LuaVm, ScriptStore};
 use anydb_valkey_store::SHA1_LEN;
-use hio::{RemoteWake, sync::AbortToken};
+use hio::{sync::AbortToken, r#trait::RemoteWake};
 use ihash::{HashSet, HashSetExt};
 
 use crate::{

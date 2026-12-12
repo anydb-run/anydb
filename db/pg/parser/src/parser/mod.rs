@@ -66,7 +66,10 @@ impl Default for ParseOpt {
 /// call costs several times the frames of a parenthesized sub-select. The
 /// parser therefore also checks how far its stack pointer has moved and
 /// rejects the statement long before the 8 MiB worker-core stack is exhausted.
-const MAX_PARSE_STACK: usize = 1024 * 1024;
+/// The 2 MiB budget keeps roughly six mebibytes in reserve for the caller and
+/// leaves room for the larger debug-build frames used by recursive-descent
+/// tests, whose nesting the depth counter alone would allow.
+const MAX_PARSE_STACK: usize = 2 * 1024 * 1024;
 
 /// `OR` precedence.
 const BP_OR: u8 = 1;

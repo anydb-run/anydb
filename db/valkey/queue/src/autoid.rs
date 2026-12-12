@@ -11,7 +11,7 @@ use anydb_kv::KvClient;
 use anydb_valkey_store::{
   ADAPTIVE_COUNTER_SHARD_CNT, AdaptiveCounter, CounterDelta, ValkeyMeta, ValkeyType, key_hash8,
 };
-use hio::RemoteWake;
+use hio::r#trait::RemoteWake;
 
 use crate::{
   cfg::{LIST_ENC_AUTOID, LIST_LEN_MODE_SHARDED, decode_i64, queue_head_seq_key, queue_seq_key},

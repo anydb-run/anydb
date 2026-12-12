@@ -27,7 +27,7 @@ pub use cancel::{
   encode_pid, is_local_pid, is_valid_session_pid, pid_core, pid_is_broadcast, pid_node_id, pid_seq,
   serve_cancel,
 };
-pub use client_tls::{TlsClientMode, tls_connector};
+pub use client_tls::{TlsClientMode, client_config_builder, tls_connector};
 pub use dial::{Endpoint, connect_tcp, connect_uds, dial};
 pub use error::{Error, Result};
 pub use framed::{
@@ -43,4 +43,4 @@ pub use overlay::{OverlayReader, OverlayWriter};
 pub use server::{CoreCfg, CoreHook, CoreServer, CoreStat, IdleSweepWaker};
 pub use shutdown::Shutdown;
 pub use stream::{IdleTransport, IoStream, NetConn, is_ktls_close_notify};
-pub use tls::{TlsAcceptorSlot, TlsMode, TlsSource};
+pub use tls::{TlsAcceptorSlot, TlsMode, TlsSource, server_config_builder};

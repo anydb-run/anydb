@@ -18,7 +18,7 @@ use anydb_tuple::encode_memcmp;
 use hio::{
   IoError, IoResult, Runtime,
   buf::{AsyncReadRent, AsyncWriteRent, IoBufMutExt, LocalBuf, LocalBufMut},
-  sync::oneshot,
+  chan::oneshot,
   tcp::listen,
   time::{sleep, timeout_at},
 };

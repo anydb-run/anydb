@@ -321,7 +321,11 @@ fn hio_run_each_smoke() -> TestResult {
 #[test]
 fn broadcast_invalidation_wakes_every_worker_gate() -> TestResult {
   use anydb_base::Tso;
-  use hio::{CORE_NOTIFIED, CORE_SLEEPING, CoreState, run_each, topo::Placement};
+  use hio::{
+    rt::tuning::{CORE_NOTIFIED, CORE_SLEEPING, CoreState},
+    run_each,
+    topo::Placement,
+  };
 
   let wake_li = run_each(3, Placement::Auto, |ctx| async move { ctx.local_wake() })?;
   let state_li = [CoreState::new(), CoreState::new(), CoreState::new()];

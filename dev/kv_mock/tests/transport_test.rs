@@ -31,7 +31,7 @@ use h2::{H2Server, TransportCfg, open_channel, test_transport};
 use hio::{
   Either, IoError, MockRuntime, Runtime,
   buf::{AsyncReadRent, AsyncWriteRent},
-  sync::oneshot,
+  chan::oneshot,
   tcp::listen,
   time::{sleep, timeout_at},
 };

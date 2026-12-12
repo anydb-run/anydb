@@ -20,8 +20,9 @@ use anydb_valkey_repl::OutboundPlane;
 use anydb_valkey_store::{STRING_CHUNK_BYTES, ValkeyKeyspace};
 use getrandom::fill as fill_random;
 use hio::{
-  IoResult, RemoteWake,
+  IoResult,
   sync::{AbortToken, Notify},
+  r#trait::RemoteWake,
 };
 use hio_buf::LocalBufMut;
 use hipstr::LocalHipStr;

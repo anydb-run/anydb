@@ -18,7 +18,7 @@ use anydb_tuple::encode_memcmp;
 use hio::{
   Either, IoError, IoResult, Runtime,
   buf::{AsyncReadRent, AsyncWriteRent, IoBufMutExt, LocalBuf, LocalBufMut},
-  sync::oneshot,
+  chan::oneshot,
   tcp::listen,
   time::{sleep, timeout_at},
 };
@@ -360,7 +360,7 @@ async fn next_feed<Rx: AsyncReadRent, Tx: AsyncWriteRent>(
 async fn bootstrap_channel() -> Result<
   (
     GrpcChannel,
-    oneshot::Sender<()>,
+    oneshot::OneshotTx<()>,
     hio::JoinHandle<IoResult<()>>,
   ),
   KvError,
