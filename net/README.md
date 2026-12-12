@@ -26,7 +26,7 @@ use anydb_engine_spi::{DehydratedOverlay, IdleSessionSpi};
 use anydb_net::{
   IdleConnPool, IdleParkReq, IdleTls, ListenerCfg, NetListener, TlsAcceptorSlot, TlsSource,
 };
-use hio::{current_net_core, sync::AbortSource};
+use hio::{net::current_net_core, sync::AbortSource};
 
 // Define the protocol session state and implement the dehydration lifecycle
 struct DemoSession {
