@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Wait until every PD node reports healthy and every TiKV node answers its
-# status endpoint. Uses the loopback port mappings from docker-compose.yml.
+# status endpoint. PD and TiKV use host networking, so the loopback ports in
+# docker/.env are reachable from this process exactly as the nodes advertise
+# them.
 set -euo pipefail
 
 DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -57,6 +59,7 @@ until ready; do
   if [ "$SECONDS" -ge "$deadline" ]; then
     echo "wait_ready: cluster not ready after ${WAIT_TIMEOUT}s" >&2
     docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" ps >&2 || true
+    echo "wait_ready: inspect node logs with: docker compose --env-file $ENV_FILE -f $COMPOSE_FILE logs --tail=50" >&2
     exit 1
   fi
   sleep 1

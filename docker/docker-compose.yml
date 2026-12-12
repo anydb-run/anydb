@@ -1,38 +1,39 @@
-# Local TiKV 9 + PD 9 cluster with pgAdmin 4.
+# Local TiKV 9 + PD 9 development cluster with pgAdmin 4.
 #
 # Every ${VAR} below is defined in docker/.env; this file intentionally has no
 # inline defaults.
 #
 # Start it with:
 #
-#   docker compose -f docker/docker-compose.yml up -d
+#   docker compose --env-file docker/.env -f docker/docker-compose.yml up -d
 #   docker/wait_ready.sh
 #
-# Wipe it and start over with tool/env/reset_tikv.sh. The anydbd and
-# anydb-pg services run in their own compose projects; attach those
-# containers to the `anydb_net` network so pgAdmin can reach them by name.
+# PD and TiKV use host networking, so the endpoints they advertise are the
+# same loopback addresses published in docker/.env: every node and every host
+# process reaches the cluster through 127.0.0.1:<port>. pgAdmin keeps the
+# `anydb_net` bridge network so it can reach the anydb-pg containers from the
+# other compose project.
+#
+# Wipe it and start over with tool/env/reset_tikv.sh.
 
 name: anydb-tikv
 
 x-pd-common: &pd-common
   image: pingcap/pd:${PD_TAG}
   restart: unless-stopped
-  networks:
-    - anydb_net
-  volumes:
-    - ./pd.toml:/pd.toml:ro
+  network_mode: host
 
 x-tikv-common: &tikv-common
   image: pingcap/tikv:${TIKV_TAG}
   restart: unless-stopped
-  networks:
-    - anydb_net
-  volumes:
-    - ./tikv.toml:/tikv.toml:ro
+  network_mode: host
   depends_on:
-    - pd1
-    - pd2
-    - pd3
+    pd1:
+      condition: service_healthy
+    pd2:
+      condition: service_healthy
+    pd3:
+      condition: service_healthy
 
 services:
   pd1:
@@ -41,15 +42,18 @@ services:
     command:
       - --name=pd1
       - --data-dir=/pd-data
-      - --client-urls=http://0.0.0.0:2379
-      - --peer-urls=http://0.0.0.0:2380
-      - --advertise-client-urls=http://pd1:2379
-      - --advertise-peer-urls=http://pd1:2380
-      - --initial-cluster=pd1=http://pd1:2380,pd2=http://pd2:2380,pd3=http://pd3:2380
-      - --initial-cluster-state=new
+      - --client-urls=http://127.0.0.1:${PD1_PORT}
+      - --peer-urls=http://127.0.0.1:${PD1_PEER_PORT}
+      - --advertise-client-urls=http://127.0.0.1:${PD1_PORT}
+      - --advertise-peer-urls=http://127.0.0.1:${PD1_PEER_PORT}
+      - --initial-cluster=pd1=http://127.0.0.1:${PD1_PEER_PORT},pd2=http://127.0.0.1:${PD2_PEER_PORT},pd3=http://127.0.0.1:${PD3_PEER_PORT}
       - --config=/pd.toml
-    ports:
-      - '127.0.0.1:${PD1_PORT}:2379'
+    healthcheck:
+      test: ['CMD', 'curl', '-fsS', 'http://127.0.0.1:${PD1_PORT}/health']
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
     volumes:
       - ./pd.toml:/pd.toml:ro
       - pd1_data:/pd-data
@@ -60,15 +64,18 @@ services:
     command:
       - --name=pd2
       - --data-dir=/pd-data
-      - --client-urls=http://0.0.0.0:2379
-      - --peer-urls=http://0.0.0.0:2380
-      - --advertise-client-urls=http://pd2:2379
-      - --advertise-peer-urls=http://pd2:2380
-      - --initial-cluster=pd1=http://pd1:2380,pd2=http://pd2:2380,pd3=http://pd3:2380
-      - --initial-cluster-state=new
+      - --client-urls=http://127.0.0.1:${PD2_PORT}
+      - --peer-urls=http://127.0.0.1:${PD2_PEER_PORT}
+      - --advertise-client-urls=http://127.0.0.1:${PD2_PORT}
+      - --advertise-peer-urls=http://127.0.0.1:${PD2_PEER_PORT}
+      - --initial-cluster=pd1=http://127.0.0.1:${PD1_PEER_PORT},pd2=http://127.0.0.1:${PD2_PEER_PORT},pd3=http://127.0.0.1:${PD3_PEER_PORT}
       - --config=/pd.toml
-    ports:
-      - '127.0.0.1:${PD2_PORT}:2379'
+    healthcheck:
+      test: ['CMD', 'curl', '-fsS', 'http://127.0.0.1:${PD2_PORT}/health']
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
     volumes:
       - ./pd.toml:/pd.toml:ro
       - pd2_data:/pd-data
@@ -79,15 +86,18 @@ services:
     command:
       - --name=pd3
       - --data-dir=/pd-data
-      - --client-urls=http://0.0.0.0:2379
-      - --peer-urls=http://0.0.0.0:2380
-      - --advertise-client-urls=http://pd3:2379
-      - --advertise-peer-urls=http://pd3:2380
-      - --initial-cluster=pd1=http://pd1:2380,pd2=http://pd2:2380,pd3=http://pd3:2380
-      - --initial-cluster-state=new
+      - --client-urls=http://127.0.0.1:${PD3_PORT}
+      - --peer-urls=http://127.0.0.1:${PD3_PEER_PORT}
+      - --advertise-client-urls=http://127.0.0.1:${PD3_PORT}
+      - --advertise-peer-urls=http://127.0.0.1:${PD3_PEER_PORT}
+      - --initial-cluster=pd1=http://127.0.0.1:${PD1_PEER_PORT},pd2=http://127.0.0.1:${PD2_PEER_PORT},pd3=http://127.0.0.1:${PD3_PEER_PORT}
       - --config=/pd.toml
-    ports:
-      - '127.0.0.1:${PD3_PORT}:2379'
+    healthcheck:
+      test: ['CMD', 'curl', '-fsS', 'http://127.0.0.1:${PD3_PORT}/health']
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 10s
     volumes:
       - ./pd.toml:/pd.toml:ro
       - pd3_data:/pd-data
@@ -97,13 +107,18 @@ services:
     container_name: anydb-tikv1
     command:
       - --config=/tikv.toml
-      - --addr=0.0.0.0:20160
-      - --advertise-addr=tikv1:20160
-      - --status-addr=0.0.0.0:20180
-      - --pd-endpoints=pd1:2379,pd2:2379,pd3:2379
-    ports:
-      - '127.0.0.1:${TIKV1_PORT}:20160'
-      - '127.0.0.1:${TIKV1_STATUS_PORT}:20180'
+      - --data-dir=/tikv-data
+      - --addr=127.0.0.1:${TIKV1_PORT}
+      - --advertise-addr=127.0.0.1:${TIKV1_PORT}
+      - --status-addr=127.0.0.1:${TIKV1_STATUS_PORT}
+      - --advertise-status-addr=127.0.0.1:${TIKV1_STATUS_PORT}
+      - --pd-endpoints=127.0.0.1:${PD1_PORT},127.0.0.1:${PD2_PORT},127.0.0.1:${PD3_PORT}
+    healthcheck:
+      test: ['CMD', 'curl', '-fsS', 'http://127.0.0.1:${TIKV1_STATUS_PORT}/status']
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 15s
     volumes:
       - ./tikv.toml:/tikv.toml:ro
       - tikv1_data:/tikv-data
@@ -113,13 +128,18 @@ services:
     container_name: anydb-tikv2
     command:
       - --config=/tikv.toml
-      - --addr=0.0.0.0:20160
-      - --advertise-addr=tikv2:20160
-      - --status-addr=0.0.0.0:20180
-      - --pd-endpoints=pd1:2379,pd2:2379,pd3:2379
-    ports:
-      - '127.0.0.1:${TIKV2_PORT}:20160'
-      - '127.0.0.1:${TIKV2_STATUS_PORT}:20180'
+      - --data-dir=/tikv-data
+      - --addr=127.0.0.1:${TIKV2_PORT}
+      - --advertise-addr=127.0.0.1:${TIKV2_PORT}
+      - --status-addr=127.0.0.1:${TIKV2_STATUS_PORT}
+      - --advertise-status-addr=127.0.0.1:${TIKV2_STATUS_PORT}
+      - --pd-endpoints=127.0.0.1:${PD1_PORT},127.0.0.1:${PD2_PORT},127.0.0.1:${PD3_PORT}
+    healthcheck:
+      test: ['CMD', 'curl', '-fsS', 'http://127.0.0.1:${TIKV2_STATUS_PORT}/status']
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 15s
     volumes:
       - ./tikv.toml:/tikv.toml:ro
       - tikv2_data:/tikv-data
@@ -129,13 +149,18 @@ services:
     container_name: anydb-tikv3
     command:
       - --config=/tikv.toml
-      - --addr=0.0.0.0:20160
-      - --advertise-addr=tikv3:20160
-      - --status-addr=0.0.0.0:20180
-      - --pd-endpoints=pd1:2379,pd2:2379,pd3:2379
-    ports:
-      - '127.0.0.1:${TIKV3_PORT}:20160'
-      - '127.0.0.1:${TIKV3_STATUS_PORT}:20180'
+      - --data-dir=/tikv-data
+      - --addr=127.0.0.1:${TIKV3_PORT}
+      - --advertise-addr=127.0.0.1:${TIKV3_PORT}
+      - --status-addr=127.0.0.1:${TIKV3_STATUS_PORT}
+      - --advertise-status-addr=127.0.0.1:${TIKV3_STATUS_PORT}
+      - --pd-endpoints=127.0.0.1:${PD1_PORT},127.0.0.1:${PD2_PORT},127.0.0.1:${PD3_PORT}
+    healthcheck:
+      test: ['CMD', 'curl', '-fsS', 'http://127.0.0.1:${TIKV3_STATUS_PORT}/status']
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 15s
     volumes:
       - ./tikv.toml:/tikv.toml:ro
       - tikv3_data:/tikv-data
