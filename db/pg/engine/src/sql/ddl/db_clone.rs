@@ -51,15 +51,7 @@ pub(super) async fn clone_database_from_template<B: KvClient>(
     .await
     .map_err(engine_diag)?;
 
-  clone_schema_li(
-    engine,
-    tenant_id,
-    src_db_id,
-    dst_db_id,
-    dst_owner_role_id,
-    budget,
-  )
-  .await?;
+  clone_schema_li(engine, tenant_id, src_db_id, dst_db_id, budget).await?;
   let enum_map = clone_enum_li(engine, tenant_id, src_db_id, dst_db_id, budget).await?;
   let table_map = clone_table_li(
     engine,
@@ -67,7 +59,6 @@ pub(super) async fn clone_database_from_template<B: KvClient>(
       tenant_id,
       src_db_id,
       dst_db_id,
-      dst_owner_role_id,
     },
     &enum_map,
     budget,
@@ -160,7 +151,6 @@ async fn clone_schema_li<B: KvClient>(
   tenant_id: TenantId,
   src_db_id: DatabaseId,
   dst_db_id: DatabaseId,
-  dst_owner_role_id: RoleId,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
   let schema_li: Vec<SchemaMeta> = engine
@@ -170,8 +160,10 @@ async fn clone_schema_li<B: KvClient>(
     .cloned()
     .collect();
   for mut schema in schema_li {
+    // PostgreSQL cloning preserves the source owner and ACL; rewriting the
+    // owner to the cloning role would silently escalate or downgrade every
+    // object created under that schema.
     schema.db_id = dst_db_id;
-    schema.owner_role_id = dst_owner_role_id;
     catalog_store::persist_schema_row(&engine.catalog, tenant_id, &schema, budget)
       .await
       .map_err(engine_diag)?;
@@ -234,8 +226,7 @@ async fn clone_sequence_li<B: KvClient>(
   for mut entry in seq_li {
     // `nextval` advances the live cursor without updating the catalog row on
     // every tick; when this core has not observed any `nextval` yet (`!called`),
-    // reconcile both the persisted catalog row and the durable `AutoId` KV
-    // watermark so cold/peer clones never reset below an allocated batch.
+    // reconcile the persisted catalog row.
     if !entry.called
       && let Some(persisted) =
         persisted_sequence_entry(engine, tenant_id, src_db_id, &entry, budget).await?
@@ -243,23 +234,25 @@ async fn clone_sequence_li<B: KvClient>(
       entry.current_val = persisted.current_val;
       entry.called = persisted.called;
     }
-    if !entry.called {
-      let (src_key, _) = engine
-        .sequence_auto_key(
-          tenant_id,
-          src_db_id,
-          entry.meta.schema_id,
-          entry.meta.name.as_str(),
-          entry.meta.pg_oid,
-        )
-        .map_err(engine_diag)?;
-      if let Some(wm) = read_autoid_watermark(engine, src_key, budget).await?
-        && ((entry.increment_by >= 0 && wm >= entry.current_val)
-          || (entry.increment_by < 0 && wm <= entry.current_val))
-      {
-        entry.current_val = wm;
-        entry.called = true;
-      }
+    // Another core may have advanced the durable watermark beyond this core's
+    // `current_val`. The destination must start above every reserved value, so
+    // the source watermark always participates in the ceiling, including on a
+    // hot clone core that already ran `nextval`.
+    let (src_key, _) = engine
+      .sequence_auto_key(
+        tenant_id,
+        src_db_id,
+        entry.meta.schema_id,
+        entry.meta.name.as_str(),
+        entry.meta.pg_oid,
+      )
+      .map_err(engine_diag)?;
+    if let Some(wm) = read_autoid_watermark(engine, src_key, budget).await?
+      && ((entry.increment_by >= 0 && wm >= entry.current_val)
+        || (entry.increment_by < 0 && wm <= entry.current_val))
+    {
+      entry.current_val = wm;
+      entry.called = true;
     }
     let base_val = if entry.called {
       entry
@@ -390,7 +383,6 @@ struct CloneScope {
   tenant_id: TenantId,
   src_db_id: DatabaseId,
   dst_db_id: DatabaseId,
-  dst_owner_role_id: RoleId,
 }
 
 async fn clone_table_li<B: KvClient>(
@@ -403,7 +395,6 @@ async fn clone_table_li<B: KvClient>(
     tenant_id,
     src_db_id,
     dst_db_id,
-    dst_owner_role_id,
   } = scope;
   let table_li: Vec<(String, EmbedTable)> = engine
     .dir
@@ -443,7 +434,7 @@ async fn clone_table_li<B: KvClient>(
           column_li,
           constraint_li: embed.meta.constraint_li.clone(),
           index_li,
-          owner: dst_owner_role_id,
+          owner: embed.meta.owner,
           temporary: embed.meta.temporary,
           unlogged: embed.meta.unlogged,
         },

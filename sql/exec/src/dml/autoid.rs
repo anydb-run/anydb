@@ -54,7 +54,7 @@ impl<B: KvClient> AutoIdCache<B> {
     value.map_err(Error::AutoId)
   }
 
-  /// Rewrites the durable watermark exactly, including a downward reset.
+  /// Raises the durable watermark to at least `next_val` and never lowers it.
   pub async fn force_rebase_budget(
     &self,
     key: AutoIdKey,

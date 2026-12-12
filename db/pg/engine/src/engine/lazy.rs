@@ -15,6 +15,18 @@ const DB_TOMBSTONE_CAP: usize = 4_096;
 /// One retained drop tombstone: scope key and its drop timestamp.
 type DbTomb = ((TenantId, DatabaseId), Tso);
 
+/// One changed sequence whose local windows must be dropped after a reload.
+struct SequenceInvalidation {
+  /// Schema holding the sequence.
+  schema_id: SchemaId,
+  /// Sequence name as registered in the directory.
+  name: LocalHipStr<'static>,
+  /// Distributed allocation key of the sequence.
+  key: AutoIdKey,
+  /// Storage table component when the sequence owns a serial column.
+  table_key: Option<u64>,
+}
+
 impl<B: KvClient> EngineCtx<B> {
   /// Monotonic invalidation epoch of one `(tenant_id, db_id)`.
   #[inline]
@@ -297,6 +309,9 @@ impl<B: KvClient> EngineCtx<B> {
       .map(|table_id| table_id.get())
       .collect();
     let changed_seq_li = self.changed_sequence_li(tenant_id, db_id, &loaded);
+    // Resolve the affected sequence keys against the outgoing resident view:
+    // a removed or rebound sequence is no longer resolvable after the swap.
+    let seq_invalidation_li = self.sequence_invalidation_li(tenant_id, db_id, &changed_seq_li);
     {
       let mut dir = self.dir.borrow_mut();
       dir.apply_db_loaded(tenant_id, db_id, &loaded);
@@ -308,6 +323,10 @@ impl<B: KvClient> EngineCtx<B> {
         store.remove(&TableId::new(*table_id));
       }
     }
+    // Sequence invalidation runs immediately after the directory swap and
+    // before plugin restoration: a failed plugin restore must only leave the
+    // plugin scope stale, never keep an old AutoId window or local cursor.
+    self.invalidate_sequence_li(tenant_id, db_id, &seq_invalidation_li);
     self
       .acl
       .borrow_mut()
@@ -358,16 +377,6 @@ impl<B: KvClient> EngineCtx<B> {
         return Err(Error::Session(err.message.to_string()));
       }
     }
-    if !changed_seq_li.is_empty() {
-      // A changed or removed sequence must not serve a stale cached window or
-      // a stale local last value. Unchanged sequences keep both caches.
-      self.auto_id.0.invalidate_db(tenant_id.get(), db_id.get());
-      let _ = self.sys_id.invalidate_db(tenant_id.get(), db_id.get());
-      let mut sequence = self.sequence.borrow_mut();
-      for (schema_id, name) in &changed_seq_li {
-        sequence.invalidate_seq(tenant_id, db_id, *schema_id, name.as_str());
-      }
-    }
     self.advance_db_epoch(tenant_id, db_id, loaded.catalog_epoch);
     let mut state = self.db_state.borrow_mut();
     let entry = state.entry((tenant_id, db_id)).or_default();
@@ -416,6 +425,99 @@ impl<B: KvClient> EngineCtx<B> {
       .collect()
   }
 
+  /// Resolves the allocation key of every changed or removed sequence.
+  ///
+  /// The outgoing resident view is still in place, so a serial sequence still
+  /// resolves through its owning table and a removed sequence still exposes its
+  /// `pg_oid`. A sequence whose owning table already vanished falls back to its
+  /// independent `(0, pg_oid)` key and logs the mismatch instead of silently
+  /// skipping the invalidation.
+  fn sequence_invalidation_li(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    changed_seq_li: &[(SchemaId, LocalHipStr<'static>)],
+  ) -> Vec<SequenceInvalidation> {
+    if changed_seq_li.is_empty() {
+      return Vec::new();
+    }
+    let dir = self.dir.borrow();
+    let mut out = Vec::with_capacity(changed_seq_li.len());
+    for (schema_id, name) in changed_seq_li {
+      let Some(entry) = dir.sequence_in(tenant_id, db_id, *schema_id, name.as_str()) else {
+        continue;
+      };
+      let pg_oid = entry.meta.pg_oid.get();
+      let mut table_key = None;
+      let key = if entry.binds_column_auto_id
+        && let Some((table_id, col_id)) = entry.owned_by
+      {
+        match dir.table_by_id(tenant_id, db_id, table_id) {
+          Some(table) => match auto_id_key_for_column(&table.meta, col_id) {
+            Ok((key, _)) => {
+              table_key = Some(key.column_table_id());
+              Ok(key)
+            }
+            Err(err) => {
+              log::warn!(
+                "auto-id key of sequence {name} in table {} stayed unresolved: {err}",
+                table_id.get()
+              );
+              AutoIdKey::column(tenant_id.get(), db_id.get(), 0, pg_oid)
+            }
+          },
+          None => {
+            log::warn!(
+              "owning table {} of sequence {name} left the resident view",
+              table_id.get()
+            );
+            AutoIdKey::column(tenant_id.get(), db_id.get(), 0, pg_oid)
+          }
+        }
+      } else {
+        AutoIdKey::column(tenant_id.get(), db_id.get(), 0, pg_oid)
+      };
+      let Ok(key) = key else {
+        continue;
+      };
+      out.push(SequenceInvalidation {
+        schema_id: *schema_id,
+        name: name.clone(),
+        key,
+        table_key,
+      });
+    }
+    out
+  }
+
+  /// Drops the durable-cursor caches of the sequences a reload changed.
+  ///
+  /// Only the changed sequence windows and their owning tables are evicted;
+  /// every unchanged sequence keeps both its `AutoIdCache` window and its local
+  /// last value, so a single remote `ALTER SEQUENCE` never shakes the whole
+  /// database.
+  fn invalidate_sequence_li(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    item_li: &[SequenceInvalidation],
+  ) {
+    if item_li.is_empty() {
+      return;
+    }
+    let mut sequence = self.sequence.borrow_mut();
+    for item in item_li {
+      self.auto_id.0.invalidate(item.key);
+      if let Some(table_key) = item.table_key {
+        self
+          .auto_id
+          .0
+          .invalidate_table(tenant_id.get(), db_id.get(), table_key);
+      }
+      sequence.invalidate_seq(tenant_id, db_id, item.schema_id, item.name.as_str());
+    }
+  }
+
   /// Marks one database stale after a non-drop invalidation.
   ///
   /// The caller has already applied the matching scoped catalog invalidation
@@ -448,13 +550,30 @@ impl<B: KvClient> EngineCtx<B> {
     };
     self.sync_executor_epoch(tenant_id, db_id, epoch);
     if let Some(table_id) = drop_autoid {
+      // A removed or repartitioned embedded table keys its windows by physical
+      // id, so invalidate through the same component the allocator uses.
+      let table_key = match self.dir.borrow().table_by_id(tenant_id, db_id, table_id) {
+        Some(table) => {
+          match AutoIdKey::column_table_component(table_id.get(), table.meta.phys_table_id) {
+            Ok(key) => key,
+            Err(err) => {
+              log::warn!(
+                "auto-id table component of table {} stayed unresolved: {err}",
+                table_id.get()
+              );
+              table_id.get()
+            }
+          }
+        }
+        None => table_id.get(),
+      };
       self
         .auto_id
         .0
-        .invalidate_table(tenant_id.get(), db_id.get(), table_id.get());
+        .invalidate_table(tenant_id.get(), db_id.get(), table_key);
       let _ = self
         .sys_id
-        .invalidate_table(tenant_id.get(), db_id.get(), table_id.get());
+        .invalidate_table(tenant_id.get(), db_id.get(), table_key);
     }
     self.lock_wake.signal();
     epoch

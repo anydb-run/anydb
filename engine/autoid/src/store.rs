@@ -61,9 +61,10 @@ impl FetchReq {
 /// Durable source of inclusive auto-increment windows.
 ///
 /// `fetch_add` reserves `[start, end]` and advances the monotonic watermark to
-/// `end`. `rebase` only raises the watermark, so an explicit identifier inserted
-/// by the caller can never be handed out again. `force_rebase` rewrites it in
-/// either direction for `TRUNCATE ... RESTART IDENTITY` and `setval`.
+/// `end`. `rebase` and `force_rebase` only raise the watermark, so an explicit
+/// identifier inserted by the caller can never be handed out again. `reset`
+/// rewrites it in either direction for `TRUNCATE ... RESTART IDENTITY`,
+/// `setval` and `ALTER SEQUENCE ... RESTART`.
 pub trait AutoIdStore {
   /// Reserves identifiers under the caller statement budget and returns
   /// `(start, end, commit_ts)`.
@@ -86,8 +87,20 @@ pub trait AutoIdStore {
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<i64>> + '_;
 
-  /// Rewrites the watermark exactly, including a downward reset.
+  /// Raises the watermark to at least `next_val` and never lowers it.
+  ///
+  /// A caller that must not regress an already reserved range uses this
+  /// monotonic advance instead of [`Self::reset`].
   fn force_rebase(
+    &self,
+    key: AutoIdKey,
+    next_val: i64,
+    type_max: i64,
+    budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<i64>> + '_;
+
+  /// Rewrites the watermark exactly, including a downward reset.
+  fn reset(
     &self,
     key: AutoIdKey,
     next_val: i64,
@@ -321,6 +334,51 @@ impl<C: KvClient> AutoIdStore for TiKvAutoIdStore<C> {
   }
 
   async fn force_rebase(
+    &self,
+    key: AutoIdKey,
+    next_val: i64,
+    type_max: i64,
+    budget: TimeoutBudget,
+  ) -> Result<i64> {
+    if next_val > type_max {
+      return Err(AutoIdErr::Overflow { max: type_max });
+    }
+    let target = next_val.max(0);
+    let raw_key = autoid_key(key.tenant_id, key.db_id, key.seq_id);
+    for attempt in 0..MAX_CAS_ROUND {
+      check_budget(&budget)?;
+      let start_ts = self.client.tso().await?;
+      let seen = self.read(&raw_key, start_ts, budget).await?;
+      let current = seen.unwrap_or(0);
+      // Monotonic by contract: a reservation already ahead of the requested
+      // value is authoritative and the write is skipped entirely.
+      if current >= target {
+        return Ok(current);
+      }
+      let assertion = if seen.is_some() {
+        Assertion::Exist
+      } else {
+        Assertion::NotExist
+      };
+      let mutation = MutationEntry::put(&raw_key, &target.to_be_bytes()).with_assertion(assertion);
+      match self
+        .mutate(start_ts, vec![mutation], &raw_key, budget)
+        .await
+      {
+        Ok(_commit_ts) => return Ok(target),
+        Err(err) if is_auto_conflict(&err) && attempt + 1 < MAX_CAS_ROUND => {
+          backoff(attempt, budget).await?;
+        }
+        Err(err) if is_auto_conflict(&err) => {}
+        Err(err) => return Err(err),
+      }
+    }
+    Err(AutoIdErr::Conflict {
+      attempt: MAX_CAS_ROUND,
+    })
+  }
+
+  async fn reset(
     &self,
     key: AutoIdKey,
     next_val: i64,

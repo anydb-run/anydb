@@ -3,13 +3,16 @@
 use core::ops::RangeInclusive;
 
 use anydb_base::BoundedLru;
-use ihash::{HashMap, HashMapExt};
+use ihash::{HashMap, HashMapExt, HashSet};
 
 use super::AutoIdSlot;
 use crate::{
   error::{AutoIdErr, Result},
   model::{AutoIdCfg, AutoIdKey, AutoIdKind},
 };
+
+/// `(tenant, database, table component)` index key of resident column windows.
+type TableKey = (u64, u64, u64);
 
 /// Snapshot of a resident window that can serve an allocation right now.
 pub(super) struct LiveWindow {
@@ -73,6 +76,11 @@ pub(super) struct CacheState {
   /// Resident keys, used to invalidate by tenant or table without scanning the
   /// LRU internals.
   resident_map: HashMap<AutoIdKey, ()>,
+  /// Resident column keys grouped by their storage table component.
+  ///
+  /// One deleted table must not scan every resident tenant, so a table
+  /// invalidation walks only the windows that belong to that exact table.
+  table_map: HashMap<TableKey, HashSet<AutoIdKey>>,
   /// Keys whose in-flight refill must be discarded after a durable reset.
   ///
   /// Only a key that is being refilled when a reset happens needs a fence, so
@@ -102,6 +110,7 @@ impl CacheState {
       max_step_i32: cfg.max_step_i32,
       entry,
       resident_map: HashMap::new(),
+      table_map: HashMap::new(),
       leader_map: HashMap::new(),
       generation_map: HashMap::new(),
       generation_seq: 0,
@@ -252,6 +261,7 @@ impl CacheState {
       slot.has_batch = start <= slot.end;
     });
     if updated.is_some() {
+      self.index_key(key);
       return;
     }
     let slot = AutoIdSlot {
@@ -267,9 +277,47 @@ impl CacheState {
     };
     let old = self.entry.insert(key, slot);
     self.resident_map.insert(key, ());
+    self.index_key(key);
     if let Some((old_key, _)) = old {
       self.resident_map.remove(&old_key);
+      self.unindex_key(old_key);
     }
+  }
+
+  /// Storage table component of one resident column key.
+  fn table_key_of(key: AutoIdKey) -> Option<TableKey> {
+    key
+      .is_column()
+      .then(|| (key.tenant_id(), key.db_id(), key.column_table_id()))
+  }
+
+  /// Adds one resident key to its table bucket.
+  fn index_key(&mut self, key: AutoIdKey) {
+    if let Some(table_key) = Self::table_key_of(key) {
+      self.table_map.entry(table_key).or_default().insert(key);
+    }
+  }
+
+  /// Removes one resident key from its table bucket.
+  fn unindex_key(&mut self, key: AutoIdKey) {
+    let Some(table_key) = Self::table_key_of(key) else {
+      return;
+    };
+    let Some(bucket) = self.table_map.get_mut(&table_key) else {
+      return;
+    };
+    bucket.remove(&key);
+    if bucket.is_empty() {
+      self.table_map.remove(&table_key);
+    }
+  }
+
+  /// Resident keys of one exact table component.
+  pub(super) fn table_key_li(&self, tenant_id: u64, db_id: u64, table_key: u64) -> Vec<AutoIdKey> {
+    self
+      .table_map
+      .get(&(tenant_id, db_id, table_key))
+      .map_or_else(Vec::new, |bucket| bucket.iter().copied().collect())
   }
 
   /// Validates the resident window and reports whether it can serve now.
@@ -445,6 +493,7 @@ impl CacheState {
   /// an in-flight refill still needs it to discard its own stale reservation.
   pub(super) fn evict_key(&mut self, key: AutoIdKey) -> bool {
     self.resident_map.remove(&key);
+    self.unindex_key(key);
     self.clear_fence(key);
     self.entry.remove(&key).is_some()
   }
@@ -500,5 +549,6 @@ impl CacheState {
     }
     self.entry.reclaim();
     self.resident_map.clear();
+    self.table_map.clear();
   }
 }

@@ -153,6 +153,28 @@ impl AutoIdKey {
     }
   }
 
+  /// Resolves the storage table component of one column key.
+  ///
+  /// A logical table id that fits beside a 32-bit column id is used verbatim.
+  /// An embedded table carries a 56-bit seeded logical id that cannot share the
+  /// 31-bit field, so its unique physical table id becomes the component.
+  /// Invalidation and durable purge callers must pass this returned component,
+  /// never a raw logical id, or a window keyed by the physical id is missed.
+  pub fn column_table_component(logical_table_id: u64, phys_table_id: i64) -> Result<u64> {
+    if logical_table_id <= Self::MAX_COLUMN_TABLE_ID {
+      return Ok(logical_table_id);
+    }
+    let component = u64::try_from(phys_table_id).map_err(|_| AutoIdErr::Overflow {
+      max: Self::MAX_COLUMN_TABLE_ID as i64,
+    })?;
+    if component > Self::MAX_COLUMN_TABLE_ID {
+      return Err(AutoIdErr::Overflow {
+        max: Self::MAX_COLUMN_TABLE_ID as i64,
+      });
+    }
+    Ok(component)
+  }
+
   /// Builds the key of one user `(table, column)` identity sequence.
   ///
   /// The low 32 bits carry `col_id` and the upper 31 bits carry `table_id`, so

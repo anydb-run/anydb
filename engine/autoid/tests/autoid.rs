@@ -79,6 +79,16 @@ impl AutoIdStore for MockStore {
       .await
   }
 
+  async fn reset(
+    &self,
+    key: AutoIdKey,
+    next_val: i64,
+    type_max: i64,
+    budget: TimeoutBudget,
+  ) -> AutoResult<i64> {
+    self.inner.reset(key, next_val, type_max, budget).await
+  }
+
   async fn remove(&self, key: AutoIdKey, budget: TimeoutBudget) -> AutoResult<()> {
     self.inner.remove(key, budget).await
   }
@@ -689,7 +699,7 @@ fn reset_fence_discards_a_stale_in_flight_refill() -> TestResult {
 }
 
 #[test]
-fn force_rebase_rewrites_the_watermark_downward() -> TestResult {
+fn reset_rewrites_the_watermark_downward() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cache = cache()?;
@@ -699,11 +709,36 @@ fn force_rebase_rewrites_the_watermark_downward() -> TestResult {
     }
     assert!(cache.alloc_one(hot, AutoIdKind::Int8, 0).await? > 32);
     let watermark = cache
-      .force_rebase_budget(hot, AutoIdKind::Int8, 0, TimeoutBudget::empty())
+      .reset_budget(hot, AutoIdKind::Int8, 0, TimeoutBudget::empty())
       .await?;
     assert_eq!(watermark, 0);
     assert!(cache.slot_of(hot).is_none());
     assert_eq!(cache.alloc_one(hot, AutoIdKind::Int8, 0).await?, 1);
+    Ok::<(), AutoIdErr>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn force_rebase_never_lowers_a_reserved_watermark() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cache = cache()?;
+    let hot = key(22);
+    for _ in 0..32 {
+      cache.alloc_one(hot, AutoIdKind::Int8, 0).await?;
+    }
+    let reserved = cache.slot_of(hot).map_or(0, |slot| slot.end);
+    assert!(reserved >= 32);
+    let watermark = cache
+      .force_rebase_budget(hot, AutoIdKind::Int8, 1, TimeoutBudget::empty())
+      .await?;
+    assert_eq!(
+      watermark, reserved,
+      "a forward-only advance must keep the reserved watermark"
+    );
+    assert!(cache.slot_of(hot).is_none());
+    assert!(cache.alloc_one(hot, AutoIdKind::Int8, 0).await? > reserved);
     Ok::<(), AutoIdErr>(())
   })?;
   Ok(())

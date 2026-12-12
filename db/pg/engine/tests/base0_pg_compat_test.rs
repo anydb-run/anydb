@@ -535,6 +535,8 @@ fn pg_stateless_peer_ha_acl_seq_template_e2e() -> TestResult {
         v TEXT NOT NULL
       );
       ALTER SEQUENCE item_id_seq OWNED BY item.id;
+      ALTER TABLE item OWNER TO "site$5";
+      ALTER SEQUENCE item_id_seq OWNER TO "site$5";
       CREATE FUNCTION fn_sql(x BIGINT) RETURNS BIGINT LANGUAGE sql AS $$ SELECT x + 10; $$;
       CREATE FUNCTION fn_pl(x BIGINT) RETURNS BIGINT LANGUAGE plpgsql AS $$
       BEGIN

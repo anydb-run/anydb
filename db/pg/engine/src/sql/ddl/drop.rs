@@ -11,7 +11,7 @@ use super::{
   prelude::*,
   routine::exec_drop_function,
   schema_type::{drop_enum_type, drop_schema},
-  storage::{drop_one_table_in, stage_partition_detach},
+  storage::{drop_one_table_in, remove_sequence_watermark, stage_partition_detach},
 };
 
 /// Resolves the table named by one `DROP POLICY` / `DROP TRIGGER` statement.
@@ -406,6 +406,18 @@ pub(super) async fn exec_drop<B: KvClient>(
               format!("cannot drop sequence {seq_name} because other objects depend on it"),
             ));
           }
+          // Resolve the allocation key before the metadata disappears; the
+          // durable watermark must be dropped in the same operation or the
+          // `SYS_AUTOID` row leaks for the rest of the database lifetime.
+          let (seq_key, _) = engine
+            .sequence_auto_key(
+              auth.tenant_id,
+              auth.db_id,
+              schema_id,
+              &seq_name,
+              entry.meta.pg_oid,
+            )
+            .map_err(engine_diag)?;
           catalog_store::delete_sequence_row(
             &engine.catalog,
             auth.tenant_id,
@@ -428,6 +440,7 @@ pub(super) async fn exec_drop<B: KvClient>(
             schema_id,
             &seq_name,
           );
+          remove_sequence_watermark(engine, seq_key, budget).await?;
         }
       }
     }
