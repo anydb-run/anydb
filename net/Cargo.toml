@@ -34,10 +34,10 @@ ihash = "0.2.5"
 log = "0.4.35"
 ring = "0.17.14"
 rustls = { version = "0.23.49", default-features = false, features = [
-  "ring",
   "std",
   "tls12"
 ] }
+rustls-graviola-quic = "0.4.9"
 rustls-pemfile = "2.2.0"
 thiserror = "2.0.21"
 

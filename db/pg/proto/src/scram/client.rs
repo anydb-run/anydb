@@ -2,13 +2,13 @@
 
 use core::fmt;
 
+use anydb_base::crypto::{ct_eq, sha256};
 use sha2::Sha256;
 
 use super::{
   SCRAM_KEY_LEN, SCRAM_RAW_NONCE_LEN, ScramError, ScramResult, ServerFirstMessage, base64_decode,
-  base64_decode_array, base64_encode, base64_encode_into, ct_eq, message, random_nonce,
-  secret::{hmac_sha256, sha256},
-  valid_nonce,
+  base64_decode_array, base64_encode, base64_encode_into, message, random_nonce,
+  secret::hmac_sha256, valid_nonce,
 };
 
 /// Client side of one SCRAM-SHA-256 handshake.

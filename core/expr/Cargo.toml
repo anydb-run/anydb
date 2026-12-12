@@ -17,8 +17,7 @@ workspace = true
 default = []
 # Dialect-specific evaluator modules. Each consumer enables only the dialect
 # it evaluates, so a Valkey or control-plane build never compiles them.
-pg = []
-mariadb = ["dep:anydb_sql_dialect"]
+mariadb = []
 oracle = []
 
 [dependencies]
@@ -32,7 +31,6 @@ itoa = "1.0.19"
 jiff = "1.1.1"
 memchr = "2.8.4"
 anydb_base.workspace = true
-anydb_sql_dialect = { workspace = true, optional = true }
 anydb_fts_core.workspace = true
 anydb_int.workspace = true
 anydb_tuple.workspace = true

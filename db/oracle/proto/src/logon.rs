@@ -8,7 +8,7 @@
 use core::str::from_utf8;
 use std::{fs::File, io::Read};
 
-use anydb_base::AuthCredential;
+use anydb_base::{AuthCredential, crypto::ct_eq};
 
 use crate::{
   Error, Reader, Result,
@@ -113,18 +113,6 @@ impl OracleVerifier {
   pub fn matches_session(&self, response: &AuthResponse<'_>) -> bool {
     response.mode == self.mode && ct_eq(response.session_key, &self.session_key)
   }
-}
-
-/// Compares two byte strings without short-circuiting on the first mismatch.
-fn ct_eq(left: &[u8], right: &[u8]) -> bool {
-  if left.len() != right.len() {
-    return false;
-  }
-  let mut diff = 0_u8;
-  for (a, b) in left.iter().zip(right) {
-    diff |= a ^ b;
-  }
-  diff == 0
 }
 
 /// Challenge frame sent by the server.

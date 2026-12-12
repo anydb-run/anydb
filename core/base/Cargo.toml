@@ -26,6 +26,7 @@ ihash = "0.2.5"
 ipnet = "2.12.3"
 jiff = "1.1.1"
 anydb_int.workspace = true
+sha2.workspace = true
 sonic-rs = { version = "0.5.12", features = ["arbitrary_precision"] }
 thiserror = "2.0.21"
 itoa = "1.0.19"

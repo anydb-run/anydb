@@ -60,7 +60,7 @@ anydb_cdc.workspace = true
 anydb_ddl.workspace = true
 anydb_engine_spi = { workspace = true, features = ["server"] }
 anydb_exec.workspace = true
-anydb_expr = { workspace = true, features = ["pg"] }
+anydb_expr.workspace = true
 anydb_fts.workspace = true
 anydb_fts_core.workspace = true
 anydb_gen.workspace = true
@@ -92,7 +92,6 @@ anydb_tuple.workspace = true
 anydb_usage.workspace = true
 
 [dev-dependencies]
-anydb_kv.workspace = true
 anydb_kv_mock.workspace = true
 anydb_runtime_mock.workspace = true
 hio = { workspace = true, features = ["mock", "net", "tcp", "sync"] }

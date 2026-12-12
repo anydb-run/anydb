@@ -1,11 +1,16 @@
-//! Stack-only SHA-1, HMAC-SHA1 and operating-system randomness shared by the
-//! MariaDB and Valkey authentication paths.
+//! Stack-only SHA-1, HMAC, SHA-256 and operating-system randomness shared by
+//! every engine authentication path.
 //!
-//! The hasher keeps only the five state words, one 64-byte block and a byte
-//! counter, so hashing a password or a namespace plus name never copies the
-//! payload onto the heap.
+//! The SHA-1 hasher keeps only the five state words, one 64-byte block and a
+//! byte counter, so hashing a password or a namespace plus name never copies
+//! the payload onto the heap. SHA-256 and HMAC-SHA256 reuse the workspace
+//! `sha2` crate behind one-shot helpers, so no wire front end carries a second
+//! wrapper.
 
+use core::hint::black_box;
 use std::io;
+
+use sha2::{Digest as _, Sha256};
 
 use crate::error::{Error, Result};
 
@@ -13,6 +18,8 @@ use crate::error::{Error, Result};
 const BLOCK_LEN: usize = 64;
 /// SHA-1 digest width in bytes.
 const DIGEST_LEN: usize = 20;
+/// SHA-256 digest width in bytes.
+pub const SHA256_LEN: usize = 32;
 
 /// Streaming SHA-1 accumulator.
 #[derive(Clone)]
@@ -124,6 +131,58 @@ pub fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; DIGEST_LEN] {
   outer.update(&outer_pad);
   outer.update(&inner_digest);
   outer.finalize()
+}
+
+/// Constant-time byte comparison.
+///
+/// Lengths are public, so the unequal-length fast path only leaks the width an
+/// attacker already sees on the wire. Equal-length inputs fold every byte into
+/// one accumulator, and the `black_box` boundary stops the optimizer from
+/// proving the accumulator zero and short-circuiting the loop.
+#[inline]
+#[must_use]
+pub fn ct_eq(left: &[u8], right: &[u8]) -> bool {
+  if left.len() != right.len() {
+    return false;
+  }
+  let mut diff = 0_u8;
+  for (&lhs, &rhs) in left.iter().zip(right) {
+    diff |= black_box(lhs ^ rhs);
+  }
+  black_box(diff) == 0
+}
+
+/// One-shot SHA-256 digest.
+#[must_use]
+pub fn sha256(data: &[u8]) -> [u8; SHA256_LEN] {
+  Sha256::digest(data).into()
+}
+
+/// HMAC-SHA256 with the standard 64-byte block size.
+#[must_use]
+pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; SHA256_LEN] {
+  let mut padded_key = [0_u8; BLOCK_LEN];
+  if key.len() > BLOCK_LEN {
+    padded_key[..SHA256_LEN].copy_from_slice(&sha256(key));
+  } else {
+    padded_key[..key.len()].copy_from_slice(key);
+  }
+  let mut inner_pad = [0x36_u8; BLOCK_LEN];
+  let mut outer_pad = [0x5c_u8; BLOCK_LEN];
+  for idx in 0..BLOCK_LEN {
+    inner_pad[idx] ^= padded_key[idx];
+    outer_pad[idx] ^= padded_key[idx];
+  }
+
+  let mut inner = Sha256::new();
+  inner.update(inner_pad);
+  inner.update(data);
+  let inner_digest = inner.finalize();
+
+  let mut outer = Sha256::new();
+  outer.update(outer_pad);
+  outer.update(inner_digest);
+  outer.finalize().into()
 }
 
 /// Fills `buf` from the operating-system CSPRNG.

@@ -1,14 +1,17 @@
 //! Authentication helpers for the MariaDB native plugins.
 //!
-//! The crate relies on the audited `sha1`, `sha2` and `ed25519-dalek` crates for
-//! the primitives and only keeps the protocol-level scramble generation and
-//! challenge-response comparison here. A session can therefore verify a stored
-//! [`anydb_base::AuthCredential`] without a private cryptographic code base.
+//! The crate relies on the shared `anydb_base::crypto` primitives, the audited
+//! `sha2` and `ed25519-dalek` crates, and only keeps the protocol-level scramble
+//! generation and challenge-response comparison here. A session can therefore
+//! verify a stored [`anydb_base::AuthCredential`] without a private
+//! cryptographic code base.
 
-use anydb_base::AuthCredential;
+use anydb_base::{
+  AuthCredential,
+  crypto::{Sha1, ct_eq, sha1, sha256},
+};
 use ed25519_dalek::{Signature, VerifyingKey};
-use sha1::{Digest, Sha1};
-use sha2::{Sha256, Sha512};
+use sha2::{Digest, Sha256, Sha512};
 
 use crate::error::{Error, Result};
 
@@ -121,8 +124,8 @@ pub fn mysql_native_password(password: &[u8], scramble: &[u8]) -> [u8; NATIVE_SC
   let stage2 = sha1_digest(&stage1);
   let mut hasher = Sha1::new();
   hasher.update(scramble);
-  hasher.update(stage2);
-  let digest: [u8; SHA1_LEN] = hasher.finalize().into();
+  hasher.update(&stage2);
+  let digest = hasher.finalize();
   xor_fold::<NATIVE_SCRAMBLE_LEN>(&stage1, &digest)
 }
 
@@ -150,7 +153,7 @@ pub fn verify_native_password(stage2: &[u8; SHA1_LEN], scramble: &[u8], response
   let mut hasher = Sha1::new();
   hasher.update(scramble);
   hasher.update(stage2);
-  let digest: [u8; SHA1_LEN] = hasher.finalize().into();
+  let digest = hasher.finalize();
   let mut stage1 = [0_u8; SHA1_LEN];
   for ((dst, left), right) in stage1.iter_mut().zip(response.iter()).zip(digest.iter()) {
     *dst = left ^ right;
@@ -194,13 +197,13 @@ pub fn verify_client_ed25519(public: &[u8; 32], scramble: &[u8], response: &[u8]
 /// One-shot SHA-1 digest.
 #[must_use]
 pub fn sha1_digest(data: &[u8]) -> [u8; SHA1_LEN] {
-  Sha1::digest(data).into()
+  sha1(data)
 }
 
 /// One-shot SHA-256 digest.
 #[must_use]
 pub fn sha256_digest(data: &[u8]) -> [u8; SHA256_LEN] {
-  Sha256::digest(data).into()
+  sha256(data)
 }
 
 /// One-shot SHA-512 digest.
@@ -216,14 +219,4 @@ fn xor_fold<const N: usize>(left: &[u8], right: &[u8]) -> [u8; N] {
     *dst = left ^ right;
   }
   token
-}
-
-/// Constant-time equality of two byte strings.
-fn ct_eq(left: &[u8], right: &[u8]) -> bool {
-  left.len() == right.len()
-    && left
-      .iter()
-      .zip(right.iter())
-      .fold(0_u8, |acc, (a, b)| acc | (a ^ b))
-      == 0
 }

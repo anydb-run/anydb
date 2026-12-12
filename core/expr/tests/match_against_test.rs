@@ -1,10 +1,12 @@
 //! MariaDB `MATCH AGAINST` relevance through the shared full-text kernel.
 
 use anydb_base::{Datum, OwnedDatum};
-use anydb_expr::{
-  EvalCtx, ExprId, ExprIr, ExprNode, FuncId, Result, eval_row,
-  mariadb::fts::{MODE_BOOLEAN, MODE_EXPANSION, MODE_NATURAL},
-};
+use anydb_expr::{EvalCtx, ExprId, ExprIr, ExprNode, FuncId, Result, eval_row};
+
+/// Wire mode names the MariaDB parser passes to `MATCH ... AGAINST`.
+const MODE_NATURAL: &str = "natural";
+const MODE_BOOLEAN: &str = "boolean";
+const MODE_EXPANSION: &str = "natural_expansion";
 
 /// Evaluates one `match_against(document, query, mode)` call.
 fn score(document: &str, query: &str, mode: &str) -> Result<f64> {

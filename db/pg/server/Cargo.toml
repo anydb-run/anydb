@@ -25,7 +25,6 @@ anydb_base.workspace = true
 anydb_catalog.workspace = true
 anydb_cdc.workspace = true
 anydb_engine_spi = { workspace = true, features = ["server"] }
-anydb_kv.workspace = true
 anydb_net.workspace = true
 anydb_store.workspace = true
 anydb_tuple.workspace = true

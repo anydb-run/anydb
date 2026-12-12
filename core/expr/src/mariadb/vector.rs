@@ -1,12 +1,12 @@
 //! MariaDB 13 `VECTOR(N)` literal, dimension and text conversion helpers.
 
 use anydb_base::Datum;
-use anydb_sql_dialect::validate_vector_dim;
 use zmij::Buffer as ZmijBuffer;
 
 use crate::{
   error::{Error, Result},
   eval::EvalCtx,
+  mariadb::MAX_VECTOR_DIM,
 };
 
 /// Parses a `VEC_FromText` literal such as `[1, 2.5, -3]`.
@@ -51,7 +51,7 @@ pub fn validate_dim(value_li: &[f32], expected: Option<u32>) -> Result<()> {
   }
   let dim =
     u32::try_from(value_li.len()).map_err(|_| Error::NumericOutOfRange("vector dimension"))?;
-  if validate_vector_dim(dim).is_none() {
+  if !(1..=MAX_VECTOR_DIM).contains(&dim) {
     return Err(Error::NumericOutOfRange("vector dimension"));
   }
   Ok(())

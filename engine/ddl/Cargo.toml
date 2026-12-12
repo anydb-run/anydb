@@ -33,11 +33,6 @@ anydb_tuple.workspace = true
 log = "0.4.35"
 
 [dev-dependencies]
-anydb_store.workspace = true
-
-
-anydb_kv.workspace = true
 anydb_kv_mock.workspace = true
 anydb_fts_core.workspace = true
-
 hio = { workspace = true, features = ["mock"] }

@@ -2,13 +2,13 @@
 
 use core::fmt;
 
+use anydb_base::crypto::{ct_eq, sha256};
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use itoa::Buffer;
-use sha2::{Digest as _, Sha256};
+use sha2::Sha256;
 
 use super::{
   ScramError, ScramResult, base64_decode, base64_decode_array, base64_encode, base64_encode_into,
-  ct_eq,
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -139,9 +139,4 @@ pub(crate) fn hmac_sha256(
     mac.update(part);
   }
   Ok(mac.finalize().into_bytes().into())
-}
-
-/// SHA-256 digest.
-pub(crate) fn sha256(data: &[u8]) -> [u8; super::SCRAM_KEY_LEN] {
-  Sha256::digest(data).into()
 }

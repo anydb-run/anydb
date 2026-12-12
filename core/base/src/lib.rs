@@ -14,7 +14,7 @@ mod cancel;
 mod checksum;
 mod clock;
 mod credential;
-mod crypto;
+pub mod crypto;
 mod datum;
 mod diag;
 mod engine;
@@ -46,7 +46,7 @@ pub use cancel::{GuardedError, guarded, guarded_wait};
 pub use checksum::{Crc32, crc32};
 pub use clock::{now_ms, now_us, update_wall_clock};
 pub use credential::{AuthCredential, CredentialKind};
-pub use crypto::{Sha1, hmac_sha1, random_fill, sha1};
+pub use crypto::{SHA256_LEN, Sha1, ct_eq, hmac_sha1, hmac_sha256, random_fill, sha1, sha256};
 pub use datum::{
   Datum, MICRO_PER_DAY, OwnedDatum, SEC_PER_DAY, SqlInterval, write_date, write_hex_bytea,
   write_time, write_time_tz,

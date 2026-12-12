@@ -15,6 +15,10 @@ workspace = true
 
 [features]
 default = []
+# The shared expression kernel compiles a dialect module only when the engine
+# that executes it asks for that dialect.
+mariadb = ["anydb_expr/mariadb"]
+oracle = ["anydb_expr/oracle"]
 
 [dependencies]
 hio = { workspace = true, features = ["fs", "sync"] }
@@ -27,7 +31,7 @@ jiff = "1.1.1"
 anydb_autoid.workspace = true
 anydb_base.workspace = true
 anydb_catalog.workspace = true
-anydb_expr = { workspace = true, features = ["pg", "mariadb", "oracle"] }
+anydb_expr.workspace = true
 anydb_frame.workspace = true
 anydb_index.workspace = true
 anydb_copr.workspace = true
@@ -48,12 +52,45 @@ itoa = "1.0.19"
 zmij = "1.0.23"
 
 [dev-dependencies]
-anydb_store.workspace = true
-
-
-anydb_kv.workspace = true
 anydb_kv_mock.workspace = true
 
 ctor = "1.0.14"
 log_init = "0.1.40"
 hio = { workspace = true, features = ["mock", "sync", "fs"] }
+
+# Oracle built-ins only evaluate when the shared expression kernel compiles its
+# Oracle module, so these suites opt into the forwarded feature.
+[[test]]
+name = "oracle_builtins"
+path = "tests/oracle_builtins.rs"
+required-features = ["oracle"]
+
+[[test]]
+name = "oracle_hierarchy"
+path = "tests/oracle_hierarchy.rs"
+required-features = ["oracle"]
+
+[[test]]
+name = "oracle_insert_all"
+path = "tests/oracle_insert_all.rs"
+required-features = ["oracle"]
+
+[[test]]
+name = "oracle_merge"
+path = "tests/oracle_merge.rs"
+required-features = ["oracle"]
+
+[[test]]
+name = "oracle_rownum"
+path = "tests/oracle_rownum.rs"
+required-features = ["oracle"]
+
+[[test]]
+name = "oracle_semantics"
+path = "tests/oracle_semantics.rs"
+required-features = ["oracle"]
+
+[[test]]
+name = "oracle_sequence"
+path = "tests/oracle_sequence.rs"
+required-features = ["oracle"]

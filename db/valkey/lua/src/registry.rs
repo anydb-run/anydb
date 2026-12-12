@@ -3,13 +3,12 @@
 use core::str;
 use std::rc::Rc;
 
-use anydb_base::BoundedLru;
+use anydb_base::{BoundedLru, crypto::sha1};
 use hio_sync::AbortToken;
 
 use crate::{
   Error, LuaHost, LuaProto, LuaTable, LuaValue, LuaVm, Result, compile_source,
   rt::Value,
-  sha1,
   vm::{call_once, value_internal},
 };
 
@@ -62,7 +61,7 @@ impl ScriptStore {
   /// Renders the SHA-1 of one script body as lowercase hex.
   #[must_use]
   pub fn sha1hex(src: &[u8]) -> Box<[u8]> {
-    sha1::hex(src)
+    hex_encode(&sha1(src))
   }
 
   /// Decodes one hexadecimal SHA-1 digest.
@@ -76,7 +75,7 @@ impl ScriptStore {
   /// Persisting the digest first and installing the prototype only after the
   /// write commits keeps a failed load from leaving a dirty cache entry.
   pub fn compile(src: &[u8]) -> Result<CompiledScript> {
-    Ok((sha1::digest(src), compile_source(src)?))
+    Ok((sha1(src), compile_source(src)?))
   }
 
   /// Compiles and caches one script body.
@@ -88,7 +87,7 @@ impl ScriptStore {
 
   /// Caches one already compiled script.
   pub fn insert(&mut self, src: &[u8], proto: Rc<LuaProto>) -> [u8; 20] {
-    let digest = sha1::digest(src);
+    let digest = sha1(src);
     self.entry.insert(digest, proto);
     digest
   }
@@ -203,6 +202,17 @@ fn array_value(item_li: &[Vec<u8>]) -> LuaValue {
   LuaValue::Table(Box::new(LuaTable::from_array(
     item_li.iter().map(|raw| LuaValue::bytes(raw)),
   )))
+}
+
+/// Renders one digest as lowercase hexadecimal bytes.
+pub(crate) fn hex_encode(digest: &[u8]) -> Box<[u8]> {
+  const HEX: &[u8; 16] = b"0123456789abcdef";
+  let mut out = Vec::with_capacity(digest.len() * 2);
+  for byte in digest {
+    out.push(HEX[usize::from(byte >> 4)]);
+    out.push(HEX[usize::from(byte & 0x0f)]);
+  }
+  out.into_boxed_slice()
 }
 
 fn hex_digest(raw: &[u8]) -> Option<[u8; 20]> {

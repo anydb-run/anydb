@@ -12,6 +12,7 @@ use std::rc::Rc;
 use anydb_base::{
   AuthCredential, DatabaseId, EngineKind, Error as BaseError, LeaseOwnerId, RoleId, RoleScope,
   TenantId, TimeoutBudget, TimeoutCeiling,
+  crypto::{ct_eq, sha256 as crypto_sha256},
 };
 use anydb_engine_spi::{EngineLoginReq, SessionIdentity};
 use anydb_kv::{KvClient, TiKvClient};
@@ -21,7 +22,6 @@ use anydb_tenant::{
 };
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
-use sha2::{Digest, Sha256};
 
 mod clause;
 mod query;
@@ -36,20 +36,13 @@ use crate::{acl::AclPolicy, error::Error, login_reply::verify_credential};
 /// SHA-256 digest of one plaintext password.
 #[must_use]
 pub fn sha256(raw: &[u8]) -> [u8; 32] {
-  let digest = Sha256::digest(raw);
-  let mut out = [0_u8; 32];
-  out.copy_from_slice(&digest);
-  out
+  crypto_sha256(raw)
 }
 
 /// Constant-time equality of two SHA-256 verifiers.
 #[must_use]
 pub fn constant_time_eq(left: &[u8; 32], right: &[u8; 32]) -> bool {
-  left
-    .iter()
-    .zip(right)
-    .fold(0_u8, |acc, (a, b)| acc | (a ^ b))
-    == 0
+  ct_eq(left, right)
 }
 
 /// Resolved ACL user bound to one login attempt.
