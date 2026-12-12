@@ -15,7 +15,7 @@ use anydb_net::{
   Error, ListenerCfg, NetListener, Result as NetResult, TlsAcceptorSlot, TlsClientMode, TlsSource,
   tls_connector,
 };
-use hio::{net::current_net_core, tcp::TcpStream, time::timeout};
+use hio::{current_net_core, tcp::TcpStream, time::timeout};
 use rcgen::{
   BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair,
   KeyUsagePurpose,

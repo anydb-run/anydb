@@ -5,7 +5,7 @@ use std::{io, net::Ipv4Addr};
 use anydb_net::TlsMode;
 use anydb_pg_net::{Incoming, Listener, NetCfg};
 use anydb_pg_server::{CancelCfg, Server, ServerCfg};
-use hio::{net::current_net_core, sync::AbortSource};
+use hio::{current_net_core, sync::AbortSource};
 
 use super::{
   TENANT,

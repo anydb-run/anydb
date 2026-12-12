@@ -2,8 +2,10 @@
 
 use std::{mem, rc::Rc};
 
-use hio::buf::{AsyncReadRent, AsyncWriteRent, LocalBuf, LocalBufMut, WriteRentExt};
-use hio_req::HpackDecoder;
+use hio::buf::{
+  AsyncReadRent, AsyncWriteRent, AsyncWriteRentVec, LocalBuf, LocalBufMut, WriteRentExt,
+};
+use hio::http::h2::hpack::HpackDecoder;
 use hio_trait::ErrorKind;
 
 use super::{
@@ -57,7 +59,7 @@ async fn write_one_by_one<Tx: AsyncWriteRent>(
 }
 
 /// Writer task: preface, then batched vectored writes of queued frames.
-pub(super) async fn write_pump<Tx: AsyncWriteRent>(
+pub(super) async fn write_pump<Tx: AsyncWriteRentVec>(
   mut tx: Tx,
   shared: Rc<H2Shared>,
   cfg: super::H2Cfg,

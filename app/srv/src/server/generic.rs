@@ -23,7 +23,7 @@ use anydb_usage::UsageReceiver;
 #[cfg(feature = "valkey")]
 use anydb_valkey_server::{ValkeyWakeMesh, ValkeyWakePeer};
 #[cfg(feature = "oracle")]
-use hio::{Either, net::current_net_core, select};
+use hio::{Either, current_net_core, select};
 #[cfg(feature = "valkey")]
 use hio::{chan::MAsyncTx, topo::allowed_cpu_li};
 use hio::{

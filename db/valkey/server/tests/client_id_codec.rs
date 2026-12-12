@@ -16,7 +16,7 @@ use anydb_valkey_proto::RespFrame;
 use anydb_valkey_server::meta_codec::{
   CLIENT_SEQ_MASK, client_core_id, client_node_id, make_client_id,
 };
-use hio::{net::current_net_core, tcp::TcpStream};
+use hio::{current_net_core, tcp::TcpStream};
 use peer::{call_tcp, decode_one, spawn_peer_node};
 use support::cluster;
 

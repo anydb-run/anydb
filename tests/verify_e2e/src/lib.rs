@@ -16,7 +16,7 @@ use anydb_kv::KvClient;
 use anydb_pg_err::PgDiag;
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_tuple::encode_i64;
-use hio::{MockRuntime, net::current_net_core, sync::AbortSource, tcp::TcpStream};
+use hio::{MockRuntime, current_net_core, sync::AbortSource, tcp::TcpStream};
 
 /// Small deterministic xorshift64 generator used by the chaos and soak tests.
 ///

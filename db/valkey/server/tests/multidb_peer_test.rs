@@ -17,7 +17,7 @@ use anydb_engine_spi::{CdcOrigin, ChangeOp};
 use anydb_kv::{KvClient, ReadMode, ScanReq};
 use anydb_kv_mock::MockCluster;
 use anydb_valkey_server::meta_codec::db_map_range;
-use hio::{net::current_net_core, tcp::TcpStream};
+use hio::{current_net_core, tcp::TcpStream};
 use peer::{call_tcp, decode_one, spawn_peer_node};
 use support::cluster;
 

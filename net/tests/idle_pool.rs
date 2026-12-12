@@ -9,8 +9,9 @@ use anydb_net::{
   Error, IdleConnPool, IdleSlot, IdleTake, IdleWake, ListenerCfg, NetConn, NetListener,
 };
 use hio::{
+  current_net_core,
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt, page_byte},
-  net::{AsyncReadable, current_net_core},
+  net::{AsyncReadable},
   sync::AbortSource,
   tcp::TcpStream,
   time::{sleep, timeout},

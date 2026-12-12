@@ -20,7 +20,7 @@ use flate2::{
   write::GzEncoder,
 };
 use hio::{
-  buf::{AsyncReadRent, AsyncWriteRent, IoBufMut, LocalBuf, LocalBufMut},
+  buf::{AsyncReadRent, AsyncWriteRentVec, IoBufMut, LocalBuf, LocalBufMut},
   time::timeout_at,
 };
 use itoa::Buffer;
@@ -181,7 +181,7 @@ impl GrpcChannel {
   pub fn from_split<Rx, Tx>(host: &str, rx: Rx, tx: Tx, cfg: H2Cfg) -> Result<Self, GrpcError>
   where
     Rx: AsyncReadRent + 'static,
-    Tx: AsyncWriteRent + 'static,
+    Tx: AsyncWriteRentVec + 'static,
   {
     Ok(Self {
       conn: H2CoreConn::from_split(host, rx, tx, cfg)?,
@@ -628,7 +628,9 @@ unsafe impl BufMut for ProstBuf<'_> {
   fn chunk_mut(&mut self) -> &mut UninitSlice {
     let len = self.buf.len();
     let cap = self.buf.cap();
-    let uninit = IoBufMut::as_uninit(self.buf);
+    // SAFETY: the buffer is borrowed exclusively for the whole call and the
+    // returned slice is only inspected and written within this method.
+    let uninit = unsafe { IoBufMut::as_uninit(self.buf) };
     // SAFETY: the pointer starts at the first unwritten byte of the buffer and
     // covers exactly the writable tail, which `advance_mut` later marks
     // initialized.

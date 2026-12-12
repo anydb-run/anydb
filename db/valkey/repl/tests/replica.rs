@@ -10,7 +10,7 @@ use anydb_valkey_repl::{
 };
 use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, ReadRentExt, WriteRentExt},
-  net::current_net_core,
+  current_net_core,
   tcp::{TcpListener, TcpStream},
 };
 use hio_sync::AbortSource;

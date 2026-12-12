@@ -26,7 +26,7 @@ hio = { workspace = true, default-features = false, features = [
   "mesh",
   "tls",
   "ext",
-  "idle-poll"
+  "idle"
 ] }
 hio_trait.workspace = true
 hipstr = "0.8.2"
@@ -43,6 +43,6 @@ thiserror = "2.0.21"
 
 [dev-dependencies]
 ctor = "1.0.14"
-hio = { workspace = true, features = ["idle-poll"] }
+hio = { workspace = true, features = ["idle"] }
 log_init = "0.1.40"
 rcgen = { version = "0.14.12", default-features = false, features = ["ring"] }

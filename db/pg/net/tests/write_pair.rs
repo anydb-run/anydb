@@ -8,7 +8,7 @@ use std::{
 use anydb_pg_net::{PgStream, StreamCfg};
 use hio::{
   buf::{AsyncReadRent, ReadRentExt},
-  net::current_net_core,
+  current_net_core,
   tcp::{TcpListener, connect},
 };
 

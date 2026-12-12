@@ -22,7 +22,7 @@ use anydb_srv::admin::{MetricsSnapshot, route_with_health};
 use hio::{
   Either,
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
-  net::current_net_core,
+  current_net_core,
   select, spawn_local,
   tcp::TcpStream,
 };

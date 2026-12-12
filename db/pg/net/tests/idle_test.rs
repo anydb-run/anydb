@@ -7,7 +7,7 @@ use anydb_pg_net::{Conn, Error, IdleState, Incoming, Listener, NetCfg, StreamCfg
 use hio::{
   buf::WriteRentExt,
   idle::{IdleEvent, IdleKey, idle_set},
-  net::current_net_core,
+  current_net_core,
   time::{sleep, timeout},
 };
 

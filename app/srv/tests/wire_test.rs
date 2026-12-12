@@ -15,7 +15,7 @@ use anydb_net::{Shutdown, TlsMode};
 use anydb_pg_net::{Listener, NetCfg};
 use anydb_pg_proto::ServerSecret;
 use anydb_pg_server::ServerCfg;
-use hio::{Runtime, net::current_net_core, spawn_local, time::sleep};
+use hio::{Runtime, current_net_core, spawn_local, time::sleep};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 

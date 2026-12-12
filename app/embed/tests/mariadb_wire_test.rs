@@ -27,7 +27,7 @@ use anydb_tenant::{
 };
 use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
-  net::current_net_core,
+  current_net_core,
   spawn_local,
   tcp::TcpStream,
 };

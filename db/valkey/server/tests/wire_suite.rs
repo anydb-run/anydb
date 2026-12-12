@@ -14,7 +14,7 @@ use anydb_net::{CoreCfg, CoreServer, CoreStat, ListenerCfg, NetListener, Shutdow
 use anydb_valkey_proto::{Error as RespError, RespDecoder};
 use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
-  net::current_net_core,
+  current_net_core,
   spawn_local,
   tcp::TcpStream,
   time::sleep,

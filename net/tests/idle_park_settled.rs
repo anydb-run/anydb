@@ -11,7 +11,7 @@ use anydb_engine_spi::{DehydratedOverlay, IdleParkReq, IdleSessionSpi, IdleTls};
 use anydb_net::{Error, IdleConnPool, IdleTake, IdleWake, IoStream, ListenerCfg, NetListener};
 use hio::{
   buf::WriteRentExt,
-  net::current_net_core,
+  current_net_core,
   sync::AbortSource,
   tcp::TcpStream,
   time::{sleep, timeout},

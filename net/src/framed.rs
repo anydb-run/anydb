@@ -20,8 +20,9 @@ use std::rc::Rc;
 
 use anydb_engine_spi::IdleTls;
 use hio::{
-  buf::{AsyncReadRent, AsyncWriteRent, BufPool},
-  net::{AsyncReadable, current_net_core},
+  buf::{AsyncReadRent, AsyncWriteRentVec, BufPool},
+  current_net_core,
+  net::AsyncReadable,
   tcp::TcpStream,
   time::timeout,
 };
@@ -190,7 +191,7 @@ pub struct FramedStream<S, C: FrameCodec> {
   codec: PhantomData<C>,
 }
 
-impl<S: AsyncReadRent + AsyncWriteRent, C: FrameCodec> FramedStream<S, C> {
+impl<S: AsyncReadRent + AsyncWriteRentVec, C: FrameCodec> FramedStream<S, C> {
   /// Builds a channel over the current core's shared buffer pool.
   #[inline]
   pub fn new(io: S, cfg: FrameCfg) -> Self {
@@ -689,7 +690,7 @@ impl<C: FrameCodec> FramedStream<IoStream, C> {
   }
 }
 
-impl<S: AsyncReadRent + AsyncWriteRent, C: FrameCodec> fmt::Debug for FramedStream<S, C> {
+impl<S: AsyncReadRent + AsyncWriteRentVec, C: FrameCodec> fmt::Debug for FramedStream<S, C> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("FramedStream")
       .field("buffered_in", &self.buffered_in())

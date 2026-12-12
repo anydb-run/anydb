@@ -21,7 +21,7 @@ use anydb_pg_proto::{
   ClientExchange, FeMessage, FeStartupPacket, ProtoError, ProtocolVersion, ReplMsg, SCRAM_SHA_256,
   SaslInitialResponse, SaslResponse, StartupParamBuilder,
 };
-use hio::{net::current_net_core, tcp::connect_host, tls::TlsConnector};
+use hio::{current_net_core, tcp::connect_host, tls::TlsConnector};
 use hipstr::LocalHipStr;
 
 use crate::{Error, PgStream, Result, StreamCfg, cfg::FRAME_HEADER_LEN};

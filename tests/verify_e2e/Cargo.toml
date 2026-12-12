@@ -17,7 +17,7 @@ hio = { workspace = true, features = [
   "tls",
   "chan",
   "sync",
-  "idle-poll",
+  "idle",
   "proc",
   "mock"
 ] }

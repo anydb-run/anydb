@@ -1,6 +1,7 @@
 //! Client side of the PostgreSQL v3 protocol.
 
 use core::{fmt, str::from_utf8};
+use std::rc::Rc;
 
 use anydb_net::{IoStream, tls_connector};
 use anydb_pg_net::{Endpoint, Error as NetError, PgStream, StreamCfg, dial};
@@ -9,7 +10,7 @@ use anydb_pg_proto::{
   PasswordMessage, ProtoError, ProtocolVersion, SCRAM_SHA_256, SaslInitialResponse, SaslResponse,
   StartupParamBuilder, md5_password,
 };
-use hio::{buf::WriteRentExt, net::current_net_core};
+use hio::{buf::WriteRentExt, current_net_core};
 
 use crate::{
   cfg::{GlobalCfg, SslMode, Target},
@@ -510,9 +511,9 @@ async fn dial_stream(cfg: &ClientCfg, tls_attempt: TlsAttempt) -> Result<PgStrea
       "TLS upgrade requires a TCP transport",
     )));
   };
-  let connector = tls_connector(cfg.ssl.tls_client_mode())?;
-  let tls = connector.connect(cfg.host.as_str(), tcp).await?;
   let pool = current_net_core().shared_pool();
+  let connector = tls_connector(cfg.ssl.tls_client_mode(), Rc::clone(&pool))?;
+  let tls = connector.connect(cfg.host.as_str(), tcp).await?;
   Ok(PgStream::with_pool(
     IoStream::Tls(tls),
     StreamCfg::default(),

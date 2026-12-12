@@ -17,7 +17,7 @@ use anydb_srv::{
   server::{ListenerHandle, spawn_lease_renew_task, tls_acceptor},
 };
 use anydb_tenant::TiKvTenantStore;
-use hio::{net::current_net_core, spawn_local};
+use hio::{current_net_core, spawn_local};
 
 use crate::module::MockListenerCtx;
 

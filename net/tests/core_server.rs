@@ -17,8 +17,9 @@ use anydb_net::{
   CancelHub, CancelReq, CoreCfg, CoreHook, CoreServer, ListenerCfg, NetListener, Shutdown,
 };
 use hio::{
+  current_net_core,
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
-  net::{Shutdown as TcpShutdown, current_net_core},
+  net::{Shutdown as TcpShutdown},
   select, spawn_local,
   sync::AbortToken,
   tcp::TcpStream,

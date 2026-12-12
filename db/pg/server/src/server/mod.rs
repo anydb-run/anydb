@@ -33,7 +33,7 @@ use anydb_pg_proto::{
 };
 use hio::{
   Either,
-  net::current_net_core,
+  current_net_core,
   select, spawn_local,
   sync::{AbortSource, AbortToken, Mutex},
   time::{sleep, timeout},

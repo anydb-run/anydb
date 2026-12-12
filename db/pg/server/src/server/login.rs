@@ -5,7 +5,7 @@ use anydb_engine_spi::EngineLoginReq;
 use anydb_pg_net::StreamCfg;
 use anydb_pg_proto::ProtocolVersion;
 use anydb_sql_dialect::{PgDialect, SessionVarStore};
-use hio::net::current_net_core;
+use hio::current_net_core;
 use ihash::HashSet;
 
 use super::*;

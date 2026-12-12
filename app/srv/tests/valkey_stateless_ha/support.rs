@@ -32,7 +32,7 @@ use anydb_valkey_server::{
 use hio::{
   Either,
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
-  net::current_net_core,
+  current_net_core,
   select, spawn_local,
   tcp::TcpStream,
   time::sleep,

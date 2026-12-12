@@ -22,7 +22,7 @@ use anydb_valkey_server::{
   sha256,
 };
 use anydb_valkey_store::ValkeyKeyspace;
-use hio::{net::current_net_core, spawn_local};
+use hio::{current_net_core, spawn_local};
 
 use crate::module::MockListenerCtx;
 

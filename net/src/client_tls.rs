@@ -6,9 +6,9 @@
 //! rustls as trait objects, which is the shape its verifier API requires.
 
 use core::{fmt, result::Result as StdResult};
-use std::{env, fs, io, path::Path};
+use std::{env, fs, io, path::Path, rc::Rc};
 
-use hio::tls::TlsConnector;
+use hio::{buf::BufPool, tls::TlsConnector};
 use rustls::{
   ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
   client::{
@@ -52,7 +52,7 @@ pub enum TlsClientMode {
 ///
 /// Returns [`Error::TlsTrust`] when a verifying mode finds no usable trust
 /// anchor, or [`Error::Tls`] when rustls rejects the configuration.
-pub fn tls_connector(mode: TlsClientMode) -> Result<TlsConnector> {
+pub fn tls_connector(mode: TlsClientMode, pool: Rc<BufPool>) -> Result<TlsConnector> {
   // Resolve the process-default provider once. `ClientConfig::builder()`
   // installs the provider selected by the enabled rustls crate features, which
   // replaces the deprecated ring-specific constructor.
@@ -83,7 +83,7 @@ pub fn tls_connector(mode: TlsClientMode) -> Result<TlsConnector> {
       .with_custom_certificate_verifier(verifier_box(NoVerify { alg }).into())
       .with_no_client_auth(),
   };
-  Ok(TlsConnector::new(config.into()))
+  Ok(TlsConnector::new(config.into(), pool))
 }
 
 /// Hands one verifier to rustls, whose API stores verifiers as trait objects.

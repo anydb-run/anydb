@@ -5,7 +5,7 @@ use std::{io, net::Ipv4Addr, time::Duration};
 use anydb_net::{IoStream, TlsAcceptorSlot, TlsMode, TlsSource};
 use anydb_pg_net::{Error, Incoming, Listener, NetCfg, PgStream, StreamCfg, connect_tcp};
 use hio::{
-  buf::WriteRentExt, net::current_net_core, tcp::connect, time::timeout, tls::TlsConnector,
+  buf::WriteRentExt, current_net_core, tcp::connect, time::timeout, tls::TlsConnector,
 };
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer};

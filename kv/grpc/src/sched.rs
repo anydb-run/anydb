@@ -7,6 +7,8 @@
 //! foreground group a larger slice, so a bulk scan or a CDC catch-up cannot
 //! starve a statement that is waiting on a point lookup.
 
+use core::num::NonZeroU32;
+
 use hio::rt::tuning::{DEFAULT_SHARE, SchedGroup, try_group_share, try_set_group_share};
 
 /// Raw identifier of the foreground OLTP scheduling group.
@@ -27,9 +29,9 @@ pub const BACKGROUND_GROUP: SchedGroup = match SchedGroup::from_raw(BACKGROUND_G
 };
 
 /// Fair share installed for [`OLTP_GROUP`] on a fresh core.
-const OLTP_SHARE: u32 = 4_000;
+const OLTP_SHARE: NonZeroU32 = NonZeroU32::new(4_000).unwrap();
 /// Fair share installed for [`BACKGROUND_GROUP`] on a fresh core.
-const BACKGROUND_SHARE: u32 = 1_000;
+const BACKGROUND_SHARE: NonZeroU32 = NonZeroU32::new(1_000).unwrap();
 
 /// Weight class of one storage operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

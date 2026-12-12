@@ -111,7 +111,7 @@ mod billing {
     Runtime,
     buf::{AsyncWriteRent, WriteRentExt},
     join,
-    net::current_net_core,
+    current_net_core,
     sync::AbortSource,
     tcp::TcpStream,
     time::sleep,

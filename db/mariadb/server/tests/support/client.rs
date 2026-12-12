@@ -15,7 +15,7 @@ use anydb_mariadb_proto::{
 use hio::{
   IoError as HioError,
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
-  net::current_net_core,
+  current_net_core,
   tcp::TcpStream,
   tls::{TlsConnector, TlsStream},
 };

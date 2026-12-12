@@ -11,7 +11,7 @@ use anydb_pg_proto::{
   ServerSecret, SqlState, TransactionStatus, md5_password,
 };
 use clap_args::clap::{ArgMatches, Command};
-use hio::net::current_net_core;
+use hio::current_net_core;
 
 /// Authentication policy of the mock responder.
 #[derive(Clone, Copy)]

@@ -10,7 +10,7 @@ use anydb_engine_spi::{IdleTls, InlineOutcome, ProtocolServerSpi, RawConn, Resum
 use anydb_net::{ListenerCfg, NetListener};
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_server::{SessionControl, ValkeyIdle, ValkeySession};
-use hio::{net::current_net_core, tcp::TcpStream};
+use hio::{current_net_core, tcp::TcpStream};
 use hio_buf::LocalBufMut;
 use hio_sync::AbortSource;
 use support::{

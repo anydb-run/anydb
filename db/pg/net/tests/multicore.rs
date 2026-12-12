@@ -19,9 +19,10 @@ use anydb_net::{
 };
 use anydb_pg_net::{Conn, Error, Listener, NetCfg, PgStream, StreamCfg, connect_tcp, connect_uds};
 use hio::{
+  current_net_core,
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
   chan::{MAsyncRx, MAsyncTx, mpmc},
-  net::{AsyncReadable, current_net_core},
+  net::{AsyncReadable},
   time::{sleep, timeout},
   tls::TlsConnector,
 };

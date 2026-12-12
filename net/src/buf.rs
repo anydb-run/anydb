@@ -4,7 +4,10 @@ use std::io::ErrorKind;
 
 use hio::{
   IoError, IoResult,
-  buf::{AsyncReadRent, AsyncWriteRent, BufPool, IoBuf, IoPair, PooledBuf, Slice, WriteRentExt},
+  buf::{
+    AsyncReadRent, AsyncWriteRent, AsyncWriteRentVec, BufPool, IoBuf, IoPair, PooledBuf, Slice,
+    WriteRentExt,
+  },
 };
 
 /// Buffer that leases blocks from the core buffer pool with heap fallback.
@@ -29,7 +32,7 @@ async fn write_pair_vec<A, B, S>(first: A, second: B, io: &mut S) -> (IoResult<(
 where
   A: IoBuf,
   B: IoBuf,
-  S: AsyncWriteRent,
+  S: AsyncWriteRentVec,
 {
   let (res, _cnt, pair) = io.write_vec_all(IoPair::new(first, second)).await;
   let (first, second) = pair.into_inner();
@@ -163,7 +166,7 @@ impl RecvBuf {
   /// the sink accepts it whole, so a frame batch split over two segments
   /// normally costs one syscall. A sink without scatter/gather support, such as
   /// a Unix domain socket, falls back to two ordered writes.
-  pub async fn write_pair_all<S: AsyncWriteRent>(
+  pub async fn write_pair_all<S: AsyncWriteRentVec>(
     first: Self,
     second: Self,
     io: &mut S,

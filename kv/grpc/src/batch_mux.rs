@@ -20,7 +20,8 @@ use anydb_kv_proto::{
 };
 use hio::{
   JoinHandle,
-  sync::{Notify, oneshot},
+  chan::oneshot,
+  sync::Notify,
   time::timeout_at,
   try_spawn_local_in,
 };

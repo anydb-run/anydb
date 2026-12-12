@@ -18,7 +18,7 @@ use anydb_valkey_server::meta_codec::{
   client_node_id, db_map_range, decode_pubsub_value, pubsub_row_parts,
 };
 use anydb_valkey_store::{pubsub_end, pubsub_prefix};
-use hio::{net::current_net_core, tcp::TcpStream};
+use hio::{current_net_core, tcp::TcpStream};
 use peer::{call_tcp, decode_one, spawn_peer_node};
 use support::cluster;
 

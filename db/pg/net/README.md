@@ -38,7 +38,7 @@ A single-core runtime based on [hio](https://atomgit.com/net3/hio); hot paths sh
 ```rust
 use std::{io, net::Ipv4Addr};
 
-use hio::net::current_net_core;
+use hio::current_net_core;
 use anydb_pg_net::{Conn, Listener, NetCfg, Shutdown};
 
 // Echoes every protocol frame after the startup packet.

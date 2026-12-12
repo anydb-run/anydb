@@ -10,7 +10,7 @@ use anydb_net::{
 };
 use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
-  net::current_net_core,
+  current_net_core,
   sync::{AbortSource, oneshot},
   tcp::TcpStream,
   time::timeout,

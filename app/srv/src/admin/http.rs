@@ -15,7 +15,7 @@ use hio::{
   Either,
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
   chan::{MAsyncRx, mpmc},
-  net::current_net_core,
+  current_net_core,
   select, spawn_local,
   sync::Gate,
   time::timeout,

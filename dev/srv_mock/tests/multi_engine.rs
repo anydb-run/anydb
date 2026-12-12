@@ -16,7 +16,7 @@ use clap_args::clap::Command;
 use hio::{
   Runtime,
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
-  net::current_net_core,
+  current_net_core,
   spawn_local,
   tcp::TcpStream,
   time::{sleep, timeout},

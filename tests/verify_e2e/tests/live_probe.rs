@@ -34,7 +34,7 @@ use anydb_srv::config::{EngineCfg, ValkeyCfg};
 use anydb_verify_e2e::{VerifyError, message};
 use hio::{
   Runtime, current_driver, join,
-  net::current_net_core,
+  current_net_core,
   proc::{ProcSignal, ProcSpawnDriver, SpawnOpt, SpawnedProc, StdioMode},
   spawn_blocking,
   time::timeout,

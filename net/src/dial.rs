@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use hio::{net::current_net_core, tcp::connect_host, uds::UnixStream};
+use hio::{current_net_core, tcp::connect_host, uds::UnixStream};
 
 use crate::{
   error::Result,

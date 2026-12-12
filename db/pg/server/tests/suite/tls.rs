@@ -6,7 +6,7 @@ use anydb_net::{Shutdown, TlsAcceptorSlot, TlsMode, TlsSource};
 use anydb_pg_net::{Listener, NetCfg};
 use anydb_pg_proto::FeMessage;
 use anydb_pg_server::{Server, ServerCfg};
-use hio::{net::current_net_core, tcp::TcpStream, time::sleep};
+use hio::{current_net_core, tcp::TcpStream, time::sleep};
 use hio_tls::TlsConnector;
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer};

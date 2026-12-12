@@ -16,7 +16,7 @@ use anydb_net::{
   CoreCfg, CoreServer, CoreStat, ListenerCfg, NetListener, Shutdown, TlsAcceptorSlot, TlsSource,
 };
 use anydb_tenant::TiKvTenantStore;
-use hio::{net::current_net_core, spawn_local, time::sleep};
+use hio::{current_net_core, spawn_local, time::sleep};
 use rcgen::generate_simple_self_signed;
 
 use super::snapshot::{

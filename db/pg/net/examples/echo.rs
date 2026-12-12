@@ -13,7 +13,7 @@ use std::{
 
 use anydb_net::Shutdown;
 use anydb_pg_net::{Conn, Listener, NetCfg, uds_path};
-use hio::{CoreCtx, net::current_net_core, spawn_local};
+use hio::{CoreCtx, current_net_core, spawn_local};
 
 /// Success value of a two-core run.
 struct Pass;

@@ -35,7 +35,7 @@ use anydb_valkey_server::{
   consume_cdc_row_feed, core_cfg, meta_cdc_range,
   meta_codec::{db_map_cdc_range, decode_cancel_signal_tail},
 };
-use hio::{Either, net::current_net_core, select, spawn_local, time::sleep};
+use hio::{Either, current_net_core, select, spawn_local, time::sleep};
 
 use super::{ModuleCtx, lease_core_id, tls_acceptor};
 use crate::{

@@ -10,7 +10,7 @@ use anydb_pg_net::{Error, Incoming, Listener, NetCfg, PgReplClient, ReplCfg};
 use anydb_pg_proto::{
   PgOutputMsg, PgOutputVersion, ReplMsg, SCRAM_SHA_256, ServerExchange, ServerSecret,
 };
-use hio::{net::current_net_core, time::timeout};
+use hio::{current_net_core, time::timeout};
 
 /// User the client authenticates as.
 const USER: &str = "replicator";

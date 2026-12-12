@@ -17,7 +17,7 @@ use anydb_net::{Shutdown, TlsAcceptorSlot, TlsMode, TlsSource};
 use anydb_pg_net::{Listener, NetCfg};
 use anydb_pg_proto::ServerSecret;
 use anydb_pg_server::ServerCfg;
-use hio::{Runtime, net::current_net_core, spawn_local, time::sleep};
+use hio::{Runtime, current_net_core, spawn_local, time::sleep};
 use test_support::TestError;
 
 type TestResult = Result<(), TestError>;

@@ -27,8 +27,9 @@ use anydb_net::{IdleTransport, IoStream, NetConn, RecvBuf};
 use anydb_pg_proto::{MAX_STARTUP_PACKET_LEN, MAX_UNAUTH_FRAME_LEN, ProtoError, SSL_REQUEST_CODE};
 use grow::{grow_segment, initial_size, reserve_exact_recv, reserve_recv};
 use hio::{
+  current_net_core,
   buf::{AsyncReadRent, AsyncWriteRent, BufPool},
-  net::{AsyncReadable, current_net_core},
+  net::{AsyncReadable},
   tcp::TcpStream,
   time::timeout,
 };

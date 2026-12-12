@@ -23,7 +23,7 @@ use hio::{
   Runtime,
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
   chan::mpmc,
-  net::current_net_core,
+  current_net_core,
   spawn_local,
   sync::AbortSource,
   tcp::TcpStream,

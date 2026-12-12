@@ -8,7 +8,7 @@ use std::{
 
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_server::{SessionControl, ValkeySession};
-use hio::{buf::AsyncReadRent, net::current_net_core, spawn_local, tcp::TcpListener};
+use hio::{buf::AsyncReadRent, current_net_core, spawn_local, tcp::TcpListener};
 use hio_buf::LocalBufMut;
 use hio_sync::AbortSource;
 use support::{

@@ -8,11 +8,11 @@ use std::{
 
 use hio::{
   JoinHandle,
-  buf::{AsyncReadRent, AsyncWriteRent, LocalBuf, LocalBufMut},
+  buf::{AsyncReadRent, AsyncWriteRentVec, LocalBuf, LocalBufMut},
   tcp::connect_host,
   try_spawn_local_in,
 };
-use hio_req::HpackEncoder;
+use hio::http::h2::hpack::HpackEncoder;
 use ihash::{HashMap, HashMapExt};
 
 use super::{
@@ -511,7 +511,7 @@ impl H2CoreConn {
   ) -> Result<Self, GrpcError>
   where
     Rx: AsyncReadRent + 'static,
-    Tx: AsyncWriteRent + 'static,
+    Tx: AsyncWriteRentVec + 'static,
   {
     if cfg.initial_window > MAX_WINDOW_INC {
       return Err(GrpcError::Protocol(

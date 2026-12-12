@@ -20,7 +20,7 @@ use anydb_pg_server::{
 use hio::{
   Either,
   chan::{MAsyncRx, MAsyncTx, mpmc},
-  net::current_net_core,
+  current_net_core,
   select, spawn_local,
   time::sleep,
 };

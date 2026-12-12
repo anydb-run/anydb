@@ -10,7 +10,7 @@ use std::{
 use anydb_engine_spi::RawConn;
 use hio::{
   buf::BufPool,
-  net::{AsDriverSock, NetCore, NetExtDriver, SockKeepAlive, SockOpt, ToSockAddr},
+  net::{AsDriverSock, NetCore, NetExtDriver, SockCfg, SockKeepAlive, ToSockAddr},
   tcp::{DEFAULT_BACKLOG, TcpListener},
   uds::UnixListener,
 };
@@ -79,11 +79,11 @@ impl NetListener {
   /// Forwards the bind, listen or address resolution failure.
   pub fn bind_tcp(core: NetCore, addr: impl ToSockAddr, cfg: ListenerCfg) -> Result<Self> {
     let pool = core.shared_pool();
-    let mut opt = SockOpt::new()
+    let mut opt = SockCfg::new()
       .with_reuse_addr_port()
       .with_nodelay(cfg.nodelay);
     if let Some(secs) = cfg.tcp_defer_accept {
-      opt = opt.with_tcp_defer_accept(secs);
+      opt = opt.with_tcp_defer_accept(Some(secs));
     }
     let listener = TcpListener::bind_with_opt(core, addr, &opt, DEFAULT_BACKLOG)?;
     Ok(Self {

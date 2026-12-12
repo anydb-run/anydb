@@ -12,7 +12,7 @@ use anydb_cdc::CdcChange;
 use anydb_engine_spi::{CdcOrigin, ChangeOp};
 use anydb_tenant::{AclDocKind, acl_doc_key};
 use anydb_valkey_proto::RespFrame;
-use hio::{net::current_net_core, tcp::TcpStream, time::sleep};
+use hio::{current_net_core, tcp::TcpStream, time::sleep};
 use peer::{call_tcp, decode_one, spawn_peer_node};
 use support::cluster;
 

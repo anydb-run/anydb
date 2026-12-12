@@ -6,14 +6,15 @@ use anydb_engine_spi::IdleTls;
 use hio::{
   IoError, IoResult,
   buf::{
-    AsyncReadRent, AsyncWriteRent, BufPool, BufResult, IoBuf, IoBufMut, IoVecBuf, IoVecBufMut,
+    AsyncReadRent, AsyncReadRentVec, AsyncWriteRent, AsyncWriteRentVec, BufPool, BufResult,
+    IoBuf, IoBufMut, IoVecBuf, IoVecBufMut,
   },
   net::{AsDriverSock, AsyncReadable},
   tcp::TcpStream,
   tls::TlsStream,
   uds::UnixStream,
 };
-use hio_trait::TcpDriver;
+use hio_trait::{ErrorKind, TcpDriver};
 
 use crate::{
   error::{Error, Result},
@@ -23,6 +24,11 @@ use crate::{
 /// Linux `EIO` raised by a kTLS read that hit the peer's `close_notify`.
 #[cfg(target_os = "linux")]
 const KTLS_CLOSE_NOTIFY_EIO: i32 = 5;
+
+/// Error reported by a transport that has no scatter/gather call.
+fn vec_unsupported() -> IoError {
+  IoError::new(ErrorKind::Unsupported)
+}
 
 /// Whether a kernel-offloaded read failed because the peer sent `close_notify`.
 ///
@@ -148,10 +154,14 @@ impl AsyncReadRent for IoStream {
     }
   }
 
+}
+
+impl AsyncReadRentVec for IoStream {
   async fn read_vec<B: IoVecBufMut>(&mut self, buf: B) -> BufResult<usize, B> {
     match self {
       Self::Tcp(io) => io.read_vec(buf).await,
-      Self::Uds(io) => io.read_vec(buf).await,
+      // A local socket has no scatter/gather call in its contract.
+      Self::Uds(_) => (Err(vec_unsupported()), buf),
       Self::Ktls(io) => {
         let (res, buf) = io.read_vec(buf).await;
         let res = match res {
@@ -181,14 +191,6 @@ impl AsyncWriteRent for IoStream {
     }
   }
 
-  async fn write_vec<B: IoVecBuf>(&mut self, buf: B) -> BufResult<usize, B> {
-    match self {
-      Self::Tcp(io) | Self::Ktls(io) => io.write_vec(buf).await,
-      Self::Uds(io) => io.write_vec(buf).await,
-      Self::Tls(io) => io.write_vec(buf).await,
-    }
-  }
-
   async fn flush(&mut self) -> IoResult<()> {
     match self {
       Self::Tcp(io) | Self::Ktls(io) => io.flush().await,
@@ -202,6 +204,17 @@ impl AsyncWriteRent for IoStream {
       Self::Tcp(io) | Self::Ktls(io) => io.shutdown().await,
       Self::Uds(io) => io.shutdown().await,
       Self::Tls(io) => io.shutdown().await,
+    }
+  }
+}
+
+impl AsyncWriteRentVec for IoStream {
+  async fn write_vec<B: IoVecBuf>(&mut self, buf: B) -> BufResult<usize, B> {
+    match self {
+      Self::Tcp(io) | Self::Ktls(io) => io.write_vec(buf).await,
+      // A local socket has no scatter/gather call in its contract.
+      Self::Uds(_) => (Err(vec_unsupported()), buf),
+      Self::Tls(io) => io.write_vec(buf).await,
     }
   }
 }

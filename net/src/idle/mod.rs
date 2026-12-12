@@ -21,7 +21,8 @@ use std::{rc::Rc, time::Instant};
 
 use anydb_engine_spi::{IdleParkReq, IdleSessionSpi, IdleTls, ResumedConn};
 use hio::{
-  ReclaimHook, ReclaimId,
+  ReclaimId,
+  r#trait::ReclaimHook,
   idle::{IdleEvent, IdleKey, IdleTcpSet, idle_set_with},
   sync::{AbortToken, mpsc},
   time::{sleep, timeout_at},
@@ -240,7 +241,7 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
           self.mark_reclaim_dirty();
           return Ok(());
         }
-        Err((stream, err)) => {
+        Err((stream, _meta, err)) => {
           if err.kind() != ErrorKind::WouldBlock {
             return Err(Error::from(err));
           }
@@ -296,7 +297,7 @@ impl<S: IdleSessionSpi> IdleConnPool<S> {
     let key = self
       .set
       .park_with(req.io, Some(slot))
-      .map_err(|(_stream, err)| Error::from(err))?;
+      .map_err(|(_stream, _meta, err)| Error::from(err))?;
     self.key_li.push(key);
     self.mark_reclaim_dirty();
     Ok(key)

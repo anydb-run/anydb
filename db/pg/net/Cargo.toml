@@ -33,7 +33,7 @@ thiserror = "2.0.21"
 
 [dev-dependencies]
 ctor = "1.0.14"
-hio = { workspace = true, features = ["idle-poll", "macro"] }
+hio = { workspace = true, features = ["idle", "macro"] }
 log_init = "0.1.40"
 rcgen = { version = "0.14.12", default-features = false, features = ["ring"] }
 rustls = { version = "0.23.49", default-features = false, features = [

@@ -17,7 +17,7 @@ workspace = true
 flate2 = { version = "1.1.11", default-features = false, features = [
   "zlib-rs"
 ] }
-hio = { workspace = true, features = ["tcp", "sync", "dns"] }
+hio = { workspace = true, features = ["tcp", "sync", "dns", "chan", "http2"] }
 hio_req.workspace = true
 hio_slab.workspace = true
 hio_trait.workspace = true
@@ -29,6 +29,13 @@ prost = "0.14.6"
 thiserror = "2.0.21"
 
 [dev-dependencies]
-hio = { workspace = true, features = ["mock", "tcp", "sync", "dns"] }
+hio = { workspace = true, features = [
+  "mock",
+  "tcp",
+  "sync",
+  "dns",
+  "chan",
+  "http2"
+] }
 hio_mock.workspace = true
 hio_trait = { workspace = true, features = ["std"] }

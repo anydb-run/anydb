@@ -11,7 +11,7 @@ use std::{fs, io::BufReader, path::Path, rc::Rc};
 
 use hio::{
   buf::BufPool,
-  net::current_net_core,
+  current_net_core,
   signal::{SignalError, SignalWatch, watch_reload_with},
   tls::{TlsAcceptor, TlsError},
   try_current_driver,
@@ -275,9 +275,7 @@ fn build_acceptor(
   // rustls shares a server configuration through its own reference-counted
   // handle; `into` performs that conversion without naming the handle type, so
   // this crate keeps its ban on cross-thread shared state in its own code.
-  Ok(Rc::new(
-    TlsAcceptor::new(cfg.into()).with_pool(Rc::clone(pool)),
-  ))
+  Ok(Rc::new(TlsAcceptor::new(cfg.into(), Rc::clone(pool))))
 }
 
 /// Builds the rustls server configuration.

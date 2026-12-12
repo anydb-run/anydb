@@ -5,8 +5,9 @@ use std::io;
 
 use anydb_pg_net::{Incoming, Listener, NetCfg};
 use hio::{
+  current_net_core,
   buf::{ReadRentExt, WriteRentExt},
-  net::{SockKeepAlive, current_net_core},
+  net::{SockKeepAlive},
   tcp::connect,
 };
 
