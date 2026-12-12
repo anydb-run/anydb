@@ -1,6 +1,8 @@
 //! Canonical RESP write frames projected from ordered `anydb_cdc` batches.
 
 mod project;
+mod service;
+mod snapshot;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -12,6 +14,8 @@ use anydb_valkey_store::{
   SET_ENC_INLINE, STRING_ENC_INT64, SubTag, ValkeyMeta, ValkeyType, ZSET_ENC_INLINE, decode_meta,
   parse_meta_key, parse_version_key,
 };
+pub use service::OutboundPlane;
+pub use snapshot::{SNAPSHOT_PAGE_CNT, StoreSnapshotCursor};
 
 use crate::{
   error::{Error, Result},

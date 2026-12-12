@@ -170,7 +170,8 @@ fn diskless_marker_ends_the_snapshot_and_keeps_pipelined_commands() {
   let action_li = client.feed(&payload).unwrap();
   assert!(matches!(action_li[0], ReplicaAction::FullResync(_)));
   assert!(matches!(&action_li[1], ReplicaAction::Snapshot(entry) if entry.key == b"user:1"));
-  assert!(matches!(&action_li[2], ReplicaAction::Write(write) if write.arg_li[0] == b"DEL"));
+  assert_eq!(action_li[2], ReplicaAction::Streaming);
+  assert!(matches!(&action_li[3], ReplicaAction::Write(write) if write.arg_li[0] == b"DEL"));
   assert_eq!(client.state(), ReplicaState::Stream);
 }
 

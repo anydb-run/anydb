@@ -1,5 +1,7 @@
 //! Outbound CDC batch encoder for PSYNC2 subscribers.
 
+use core::result::Result as CoreResult;
+
 use anydb_base::{EngineKind, Error, TimeoutBudget, TimeoutKind, Tso};
 use anydb_engine_spi::{LogicalBatch, ReplSinkSpi};
 use anydb_valkey_proto::RespVersion;
@@ -62,6 +64,21 @@ impl ValkeyReplSink {
   pub const fn offset(&self) -> u64 {
     self.encoder.offset()
   }
+
+  /// Projects one ordered batch outside an asynchronous context.
+  ///
+  /// The outbound CDC tap runs inside the ordered apply loop, so it needs the
+  /// identical projection without allocating an extra future.
+  ///
+  /// # Errors
+  ///
+  /// Forwards every projection failure of [`ValkeyCdcEncoder`].
+  pub fn encode_row_batch(
+    &mut self,
+    batch: &LogicalBatch<'_>,
+  ) -> CoreResult<Option<RespFrameBytes>, ReplError> {
+    self.encoder.encode_batch(batch)
+  }
 }
 
 impl ReplSinkSpi for ValkeyReplSink {
@@ -77,7 +94,7 @@ impl ReplSinkSpi for ValkeyReplSink {
     abort.check().map_err(|_| Error::Canceled)?;
     // The projector already drops replica-origin mutations, so a tagged inbound
     // write can never echo back to the primary that produced it.
-    self.encoder.encode_batch(batch).map_err(sink_error)
+    self.encode_row_batch(batch).map_err(sink_error)
   }
 
   async fn ack_watermark(

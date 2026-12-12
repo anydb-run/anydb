@@ -50,6 +50,8 @@ pub enum SessionControl {
   Continue,
   /// Close the connection after the reply is written.
   Close,
+  /// Hand the connection to the outbound replication stream loop.
+  Replica,
 }
 
 /// One parsed command handed to the shared dispatch path.
@@ -308,6 +310,12 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       }
       return self.cmd_monitor(session, out);
     }
+    if name.eq_ignore_ascii_case(b"REPLCONF")
+      || name.eq_ignore_ascii_case(b"PSYNC")
+      || name.eq_ignore_ascii_case(b"SYNC")
+    {
+      return self.cmd_repl_outbound(session, name, list, out).await;
+    }
     // Record every key this invocation names before the store sees it, so
     // `OBJECT IDLETIME` observes the access clock of the current core.
     self.touch_command_keys(session, name, list);
@@ -320,7 +328,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       return Ok(SessionControl::Continue);
     }
     if name.eq_ignore_ascii_case(b"REPLICAOF") || name.eq_ignore_ascii_case(b"SLAVEOF") {
-      return self.cmd_replicaof(session, list, out);
+      return self.cmd_replicaof(session, list, out).await;
     }
     if name.eq_ignore_ascii_case(b"ROLE") {
       if list.len() != 1 {

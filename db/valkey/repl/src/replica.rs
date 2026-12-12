@@ -37,6 +37,24 @@ pub trait ReplicaApply {
   fn advance(&mut self, offset: u64);
 }
 
+/// Opens the TCP transport of one replica link.
+///
+/// The caller dials before it reports `REPLICAOF` success, so an unreachable
+/// primary surfaces as a command error instead of a silent background failure.
+///
+/// # Errors
+///
+/// Rejects an invalid configuration, a cancelled link and a failed connect.
+pub async fn replica_connect(cfg: &ReplicaCfg, abort: &AbortToken) -> Result<TcpStream> {
+  // Validate the address fields with the same rules the link loop applies.
+  let _ = ReplicaClient::new(cfg.clone())?;
+  abort.check().map_err(|_| Error::Canceled)?;
+  match select(connect_host(&cfg.host, cfg.port), abort.aborted()).await {
+    Either::Left(result) => result.map_err(|_| Error::Link("replica link connect failed")),
+    Either::Right(()) => Err(Error::Canceled),
+  }
+}
+
 /// Runs the whole `REPLICAOF` handshake and streaming loop until abort.
 ///
 /// Every `Send` action is written back to the primary; every other action is
@@ -45,21 +63,15 @@ pub trait ReplicaApply {
 ///
 /// # Errors
 ///
-/// Rejects an invalid configuration, a failed connect or socket operation, a
-/// rejected handshake, a rejected applied action and a corrupt upstream stream.
+/// Rejects an invalid configuration, a failed socket operation, a rejected
+/// handshake, a rejected applied action and a corrupt upstream stream.
 pub async fn replicaof_run<A: ReplicaApply>(
   cfg: ReplicaCfg,
+  mut stream: TcpStream,
   mut apply: A,
   abort: &AbortToken,
 ) -> Result<()> {
   let mut client = ReplicaClient::new(cfg.clone())?;
-  // Reject an already cancelled link before opening a socket, so a shutdown
-  // never performs a DNS lookup or a connect that it immediately abandons.
-  abort.check().map_err(|_| Error::Canceled)?;
-  let mut stream = match select(connect_host(&cfg.host, cfg.port), abort.aborted()).await {
-    Either::Left(result) => result.map_err(|_| Error::Link("replica link connect failed"))?,
-    Either::Right(()) => return Err(Error::Canceled),
-  };
   let hello = client.start()?;
   write_all(&mut stream, hello, abort).await?;
   // One read buffer is allocated for the whole loop and handed back by every

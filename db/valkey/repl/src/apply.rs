@@ -91,6 +91,10 @@ impl<S: InboundSink> ReplicaApply for S {
         self.resume_stream(repl_id);
         Ok(())
       }
+      ReplicaAction::Streaming => {
+        self.resume_stream(None);
+        Ok(())
+      }
     }
   }
 
