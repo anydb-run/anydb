@@ -66,10 +66,13 @@ const ACL_CATEGORY_LI = [
     ['copyDbIdArgs', [DB_ID_KEYWORD, 'DB', 3]],
   ]),
   PROTO_DIR = join(import.meta.dirname, '..'),
-  COMMAND_DIR = join(
-    PROTO_DIR,
-    '../../../../ref/protocol/valkey/src/commands'
-  ),
+  // `VALKEY_SOURCE` points at an upstream checkout supplied by the upgrade
+  // driver; the repository reference is the deterministic fallback.
+  VALKEY_SOURCE =
+    process.env.VALKEY_SOURCE ??
+    process.env.UPSTREAM_SOURCE ??
+    join(PROTO_DIR, '../../../../ref/protocol/valkey'),
+  COMMAND_DIR = join(VALKEY_SOURCE, 'src/commands'),
   OUT_DIR = join(PROTO_DIR, 'src/command_table/data'),
   fail = (msg) => {
     throw new Error(msg)
@@ -374,4 +377,6 @@ const ACL_CATEGORY_LI = [
     console.log('generated ' + spec_li.length + ' commands in ' + letter_li.length + ' chunks')
   }
 
-await main()
+export { COMMAND_DIR, commandLoad, specCheck }
+
+if (import.meta.main) await main()
