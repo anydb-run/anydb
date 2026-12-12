@@ -1,4 +1,4 @@
-use core::{cell::Cell, future::Future};
+use core::{cell::Cell, future::Future, slice};
 
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
@@ -51,6 +51,20 @@ fn store() -> (ValkeyStore<MockTiKvClient>, MockCluster, ValkeyKeyspace) {
   let store = ValkeyStore::new(client, keyspace.clone(), tenant(), db())
     .unwrap()
     .with_clock(now_ms);
+  (store, cluster, keyspace)
+}
+
+fn store_with_inline(
+  inline_max_byte: usize,
+) -> (ValkeyStore<MockTiKvClient>, MockCluster, ValkeyKeyspace) {
+  let cluster = MockCluster::new();
+  let codec = cluster.codec("anydb").unwrap();
+  let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
+  let client = MockTiKvClient::new(cluster.clone(), codec);
+  let store = ValkeyStore::new(client, keyspace.clone(), tenant(), db())
+    .unwrap()
+    .with_clock(now_ms)
+    .with_inline_max_byte(inline_max_byte);
   (store, cluster, keyspace)
 }
 
@@ -701,6 +715,55 @@ fn expire_relative_and_absolute_deadline() {
   assert!(block_on(store.pexpire(b"k", 0)).unwrap());
   assert_eq!(block_on(store.get(b"k")).unwrap(), None);
   assert!(!block_on(store.expire(b"k", 1)).unwrap());
+}
+
+#[test]
+fn small_inline_budget_round_trips_chunked_values() {
+  let (store, cluster, keyspace) = store_with_inline(1_024);
+  for len in [1_025_usize, 65_536, 65_537, 200_000] {
+    let key = format!("k{len}").into_bytes();
+    let value: Vec<u8> = (0..len).map(|idx| (idx % 251) as u8).collect();
+    block_on(store.set(&key, &value, SetCfg::default())).unwrap();
+    assert_eq!(block_on(store.get(&key)).unwrap(), Some(value.clone()));
+    assert_eq!(
+      block_on(store.mget(slice::from_ref(&key))).unwrap(),
+      vec![Some(value.clone())]
+    );
+    assert_eq!(block_on(store.get_range(&key, 0, -1)).unwrap(), value);
+    let meta = meta_of(&cluster, &keyspace, &key);
+    assert!(meta.owns_external_rows());
+    let chunk_cnt = len.div_ceil(STRING_CHUNK_BYTES);
+    let last = u32::try_from(chunk_cnt - 1).unwrap();
+    let past = u32::try_from(chunk_cnt).unwrap();
+    assert!(chunk_value(&cluster, &keyspace, meta.version, last).is_some());
+    assert!(chunk_value(&cluster, &keyspace, meta.version, past).is_none());
+
+    let mut grown = value.clone();
+    grown.extend_from_slice(b"0123456789");
+    assert_eq!(
+      block_on(store.append(&key, b"0123456789")).unwrap(),
+      grown.len()
+    );
+    assert_eq!(
+      block_on(store.mget(slice::from_ref(&key))).unwrap(),
+      vec![Some(grown.clone())]
+    );
+    let patch = b"XYZWVUT";
+    let offset = (grown.len() - patch.len()).min(STRING_CHUNK_BYTES - 3);
+    grown[offset..offset + patch.len()].copy_from_slice(patch);
+    assert_eq!(
+      block_on(store.set_range(&key, offset, patch)).unwrap(),
+      grown.len()
+    );
+    assert_eq!(block_on(store.get(&key)).unwrap(), Some(grown.clone()));
+    if grown.len() > STRING_CHUNK_BYTES {
+      let begin = STRING_CHUNK_BYTES - 2;
+      assert_eq!(
+        block_on(store.get_range(&key, begin as i64, (begin + 6) as i64)).unwrap(),
+        grown[begin..begin + 7].to_vec()
+      );
+    }
+  }
 }
 
 #[test]

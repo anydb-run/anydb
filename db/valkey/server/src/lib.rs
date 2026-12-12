@@ -61,6 +61,7 @@ mod session_registry;
 mod store_ctx;
 mod txn;
 mod txn_command;
+mod wake;
 mod wire;
 
 pub use acl::{ACL_FLAG_ALLOW, ACL_FLAG_DB, AclPolicy};
@@ -84,4 +85,5 @@ pub use server::ValkeyServer;
 pub use server_spi::{ValkeyHook, core_cfg};
 pub use session::ValkeySession;
 pub use session_registry::ActiveSessionTable;
+pub use wake::{ValkeyWakeMesh, ValkeyWakePeer};
 pub use wire::{MAX_INLINE_LINE, MAX_PACKET_LEN};

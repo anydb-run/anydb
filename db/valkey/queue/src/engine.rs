@@ -390,8 +390,22 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     for handle in &self.fanout {
       handle.wake(key, cnt)?;
     }
-    self.pump_wake();
+    // A core-level pump owns every shared inbox that carries a scheduler
+    // signal; draining it here would dispatch a peer-targeted message into
+    // this queue only. An owned inbox without a pump keeps the synchronous
+    // drain.
+    if !self.key_wake.get().has_pump_signal() {
+      self.pump_wake();
+    }
     Ok(())
+  }
+
+  /// Dispatches one already drained key notification to this queue's waiters.
+  ///
+  /// The core-level pump drains the shared inbox once and calls this entry for
+  /// every queue of the core, so a wake is never consumed by the wrong queue.
+  pub fn dispatch_wake(&self, hash: [u8; 8], wake_cnt: usize) -> usize {
+    self.block.borrow_mut().dispatch(hash, wake_cnt)
   }
 
   /// Wakes every waiter registered on one key.

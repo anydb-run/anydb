@@ -31,7 +31,8 @@ use anydb_usage::UsageSender;
 use anydb_valkey_server::{
   ActiveSessionTable, CdcBatch, CdcDrainOutcome, CdcRow, CdcRowFeed, DATA_CDC_RANGE_LI, PhysScope,
   ValkeyAuth, ValkeyAuthPlane, ValkeyBackend, ValkeyBootstrapReq, ValkeyCdcHandle, ValkeyServer,
-  ValkeyTenantStore, bootstrap_default_valkey, consume_cdc_row_feed, core_cfg, meta_cdc_range,
+  ValkeyTenantStore, ValkeyWakeMesh, bootstrap_default_valkey, consume_cdc_row_feed, core_cfg,
+  meta_cdc_range,
   meta_codec::{db_map_cdc_range, decode_cancel_signal_tail},
 };
 use hio::{Either, net::current_net_core, select, spawn_local, time::sleep};
@@ -85,6 +86,7 @@ async fn shared_valkey_runtime(
   cluster_node_id: u32,
   lease_slot: u32,
   stop: &Shutdown,
+  wake_mesh: Option<ValkeyWakeMesh>,
 ) -> Result<ValkeyRuntime> {
   let existing = scope.valkey_runtime.borrow().clone();
   if let Some(existing) = existing {
@@ -117,15 +119,43 @@ async fn shared_valkey_runtime(
   )
   .map_err(|err| Error::Server(err.to_string()))?
   .with_default_tenant(DEFAULT_VK_TENANT);
-  let backend = Rc::new(
-    ValkeyBackend::from_parts(
-      plane_set.data.client.clone(),
-      plane_set.data.keyspace_id,
-      &plane_set.data.prefix,
-      cfg.valkey.inline_value_max_byte,
-    )
-    .with_max_databases(cfg.valkey.max_databases),
-  );
+  // Each worker core owns one arena inbox driven by its real event-loop wake
+  // handle, so a producer on another core never leaves a blocked consumer
+  // waiting for the CDC resolved-timestamp cadence.
+  let backend = ValkeyBackend::from_parts(
+    plane_set.data.client.clone(),
+    plane_set.data.keyspace_id,
+    &plane_set.data.prefix,
+    cfg.valkey.inline_value_max_byte,
+  )
+  .with_max_databases(cfg.valkey.max_databases);
+  let (backend, pump_rx) = match wake_mesh {
+    Some(mesh) => {
+      let (backend, pump_rx) = mesh.into_parts(backend);
+      (backend, Some(pump_rx))
+    }
+    // A single-event-loop deployment has no sibling core to fan out to, so its
+    // queues keep their owned inbox and synchronous pump.
+    None => (backend, None),
+  };
+  let backend = Rc::new(backend);
+  // The pump owns every shared inbox read of this core, so a cross-core wake
+  // is dispatched to every queue instead of being consumed by one of them.
+  if let Some(pump_rx) = pump_rx {
+    let pump_backend = Rc::clone(&backend);
+    let pump_stop = stop.clone();
+    spawn_local(async move {
+      loop {
+        match select(pump_stop.wait(), pump_rx.recv()).await {
+          Either::Left(()) => return,
+          Either::Right(Ok(())) => {
+            pump_backend.pump_queue_wake();
+          }
+          Either::Right(Err(_)) => return,
+        }
+      }
+    });
+  }
   // The topology installs its core-level billing ring on the scope before the
   // runtime is built, so every session reports into the rollup the admin
   // endpoint serves instead of a private, unobservable ring.
@@ -195,6 +225,7 @@ pub(crate) async fn spawn_listener_li(ctx: ModuleCtx<'_>) -> Result<Vec<Listener
     core_id,
     stop,
     stat_li,
+    wake_mesh,
   } = ctx;
   // Reject missing TLS material before the runtime is built and before the GC
   // task is spawned, so a failed listener leaves no task behind.
@@ -208,7 +239,8 @@ pub(crate) async fn spawn_listener_li(ctx: ModuleCtx<'_>) -> Result<Vec<Listener
   let mut handle_li = Vec::new();
   let node_id = u64::from(cluster_node_id);
   let lease_slot = lease_core_id(core_id, EngineKind::Valkey)?;
-  let runtime = shared_valkey_runtime(scope, cfg, cluster_node_id, lease_slot, stop).await?;
+  let runtime =
+    shared_valkey_runtime(scope, cfg, cluster_node_id, lease_slot, stop, wake_mesh).await?;
   spawn_store_gc(&runtime, cfg.valkey.gc_batch_size, node_id, core_id, stop);
   let mut plain_server = build_server(&runtime, node_id, core_id);
   if cfg.engine.tls_mode == TlsMode::Require {

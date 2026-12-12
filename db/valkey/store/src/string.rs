@@ -1,6 +1,6 @@
 //! Valkey String commands over inline metadata and 64 KiB chunk rows.
 //!
-//! A value up to [`crate::STRING_CHUNK_BYTES`] lives inside
+//! A value up to the configured inline bound lives inside
 //! `ValkeyMeta::ext_header`, so `GET` costs one metadata `Get`. Canonical
 //! integers take the `STRING_ENC_INT64` fast path and stay 8 bytes wide in the
 //! metadata row. Larger values are written as ordered `SubTag::Data` chunk
@@ -318,7 +318,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       match meta.encoding_tag() {
         STRING_ENC_CHUNKED => {
           let len = usize::try_from(meta.exact_len).map_err(|_| Error::CorruptMeta)?;
-          if len <= STRING_CHUNK_BYTES {
+          // The chunk count is derived from `exact_len` only. A single-chunk
+          // value stays valid so a write made with a smaller inline budget is
+          // readable after the budget is raised.
+          if len == 0 {
             return Err(Error::CorruptMeta);
           }
           let total = len.div_ceil(STRING_CHUNK_BYTES);

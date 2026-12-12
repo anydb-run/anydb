@@ -228,6 +228,45 @@ fn copy_to_db_moves_inline_external_and_replaced_versions_atomically() {
 }
 
 #[test]
+fn write_paths_avoid_the_database_map_shared_lock() {
+  let cluster = MockCluster::new();
+  let codec = cluster.codec("anydb").unwrap();
+  let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
+  let store = store_in(&cluster, &keyspace, DatabaseId::new(0));
+  block_on(store.set(b"k", b"v", SetCfg::default())).unwrap();
+  // The map fence stages no mutation, so one inline SET keeps the one-phase
+  // commit fast path instead of a two-phase commit forced by a lock.
+  assert_eq!(cluster.commit_call_cnt(), 0);
+  assert_eq!(block_on(store.get(b"k")).unwrap(), Some(b"v".to_vec()));
+}
+
+#[test]
+fn stale_binding_write_is_rejected_after_rotation() {
+  let cluster = MockCluster::new();
+  let codec = cluster.codec("anydb").unwrap();
+  let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
+  let db_id = DatabaseId::new(5);
+  let live = store_in(&cluster, &keyspace, db_id);
+  block_on(live.set(b"k", b"v", SetCfg::default())).unwrap();
+  let stale_entry = block_on(live.resolve_db_map(db_id.get())).unwrap();
+  block_on(live.flush_db()).unwrap();
+
+  let stale = ValkeyStore::new(
+    MockTiKvClient::new(cluster.clone(), codec),
+    keyspace,
+    tenant(),
+    db_id,
+  )
+  .unwrap()
+  .with_clock(now_ms)
+  .with_db_map(stale_entry);
+  assert!(matches!(
+    block_on(stale.set(b"k2", b"v2", SetCfg::default())),
+    Err(Error::DbEpochMismatch)
+  ));
+}
+
+#[test]
 fn copy_to_db_pages_a_large_external_container_in_bounded_batches() {
   let cluster = MockCluster::new();
   let codec = cluster.codec("anydb").unwrap();

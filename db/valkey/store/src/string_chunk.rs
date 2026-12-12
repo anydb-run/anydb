@@ -2,9 +2,10 @@
 //!
 //! `APPEND`, `SETRANGE`, `SETBIT` and `BITFIELD` only touch the chunks their
 //! byte span overlaps, so extending a 512 MiB value never rewrites the whole
-//! value. A cold value that stays within one chunk is updated inline in its
-//! metadata row instead of being promoted to external rows. All-zero chunks are
-//! not stored; readers synthesise them, which keeps a far non-zero byte sparse.
+//! value. A cold value that fits the configured inline bound is updated inline
+//! in its metadata row instead of being promoted to external rows. All-zero
+//! chunks are not stored; readers synthesise them, which keeps a far non-zero
+//! byte sparse.
 
 use anydb_kv::{KvClient, MutationEntry};
 use ihash::{HashMap, HashMapExt};
@@ -69,7 +70,7 @@ pub(crate) async fn write_span<B: KvClient + 'static>(
     return Err(Error::TooLarge);
   }
   let new_len = old_len.max(end);
-  if new_len <= STRING_CHUNK_BYTES {
+  if store.inline_fit(new_len) {
     let mut bytes = match span.old {
       Some(meta) => store.read_value_view(view, meta).await?,
       None => Vec::new(),
@@ -79,6 +80,19 @@ pub(crate) async fn write_span<B: KvClient + 'static>(
       .get_mut(span.offset..end)
       .ok_or(Error::CorruptChunk)?
       .copy_from_slice(span.value);
+    // Moving a chunked value back into the metadata row leaves the old chunk
+    // rows unreachable. They share this value's version, so a later growth of
+    // the same version would read them as stale data; delete them here.
+    if span
+      .old
+      .is_some_and(|meta| meta.encoding_tag() == STRING_ENC_CHUNKED)
+    {
+      for idx in 0..old_len.div_ceil(STRING_CHUNK_BYTES) {
+        let idx_u32 = u32::try_from(idx).map_err(|_| Error::TooLarge)?;
+        let row_key = chunk_key(store.tenant_id, store.phys_db.get(), span.version, idx_u32);
+        mutation_li.push(MutationEntry::delete(&row_key));
+      }
+    }
     push_inline(
       store,
       span.key,

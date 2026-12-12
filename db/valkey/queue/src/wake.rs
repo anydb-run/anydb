@@ -10,9 +10,12 @@
 use anydb_cdc::{CdcChange, WatchEvent, WatchKind};
 use anydb_valkey_store::parse_meta_key;
 use hio::{
-  IoResult, RemoteWake,
-  chan::oneshot::{OneshotRx, OneshotTx, channel},
-  rt::tuning::CoreState,
+  IoError, IoResult, RemoteWake,
+  chan::{
+    MAsyncRx, MAsyncTx, TrySendErr, mpmc,
+    oneshot::{OneshotRx, OneshotTx, channel},
+  },
+  rt::{PlatWake, tuning::CoreState},
 };
 use hio_mesh::{CoreWakeGate, MpscInbox, MpscPush};
 
@@ -121,6 +124,20 @@ impl Default for Waiter {
 pub struct KeyWakeInbox<W: RemoteWake = NoopWake> {
   inbox: MpscInbox<KeyWakeMsg>,
   remote: Option<CoreWakeGate<W>>,
+  /// Sleep gate that drives the real worker executor of this core.
+  ///
+  /// A producer on another core notifies this gate, so the owner event loop is
+  /// woken from its park instead of waiting for a CDC batch. The gate shares
+  /// one [`CoreState`] with the blocking consumer's park step, so a producer
+  /// never issues a wake syscall for a core that is still running.
+  core_remote: Option<CoreWakeGate<PlatWake>>,
+  /// Scheduler signal of the owner core's wake pump.
+  ///
+  /// Pushing into the inbox alone never wakes the owner executor: the pump task
+  /// is the only reader that can dispatch the message to every queue of the
+  /// core. This channel schedules that task, so a cross-core wake is a task hop
+  /// instead of a CDC round trip.
+  signal: Option<&'static MAsyncTx<mpmc::Ring<()>>>,
 }
 
 impl KeyWakeInbox<NoopWake> {
@@ -131,6 +148,8 @@ impl KeyWakeInbox<NoopWake> {
     Self {
       inbox: MpscInbox::new(),
       remote: None,
+      core_remote: None,
+      signal: None,
     }
   }
 
@@ -159,6 +178,68 @@ impl KeyWakeInbox<NoopWake> {
     KeyWakeInbox {
       inbox: self.inbox,
       remote: Some(CoreWakeGate::new_with_state(FnWake::new(wake), core_state)),
+      core_remote: None,
+      signal: None,
+    }
+  }
+}
+
+impl<W: RemoteWake> KeyWakeInbox<W> {
+  /// Attaches the real event-loop wake handle of the owning worker core.
+  ///
+  /// A producer notifies this gate in addition to scheduling the pump signal,
+  /// so a park loop on the owner core shares one sleep edge with it. The
+  /// `PlatWake` comes from the core's hio driver.
+  #[must_use]
+  pub fn with_core_wake(self, wake: PlatWake) -> Self {
+    Self {
+      inbox: self.inbox,
+      remote: self.remote,
+      core_remote: Some(CoreWakeGate::new(wake)),
+      signal: None,
+    }
+  }
+
+  /// Builds the bounded scheduler signal of this inbox's wake pump.
+  ///
+  /// Returns the receiver that the owner core's pump task awaits. The sender is
+  /// leaked because every producer handle of this inbox keeps a `'static`
+  /// reference, exactly like the inbox itself. The capacity bounds the number
+  /// of queued scheduler signals; a full ring already has a wake in flight, so
+  /// a refused signal never loses one.
+  #[must_use]
+  pub fn with_pump_signal(self, cap: usize) -> (Self, MAsyncRx<mpmc::Ring<()>>) {
+    let (tx, rx) = mpmc::bounded_async::<()>(cap);
+    let signal: &'static MAsyncTx<mpmc::Ring<()>> = Box::leak(Box::new(tx));
+    (
+      Self {
+        inbox: self.inbox,
+        remote: self.remote,
+        core_remote: self.core_remote,
+        signal: Some(signal),
+      },
+      rx,
+    )
+  }
+
+  /// Whether this inbox schedules a pump task on the owner core.
+  #[inline]
+  #[must_use]
+  pub fn has_pump_signal(&self) -> bool {
+    self.signal.is_some()
+  }
+
+  /// Attaches the real event-loop wake handle over an explicit executor state.
+  ///
+  /// A caller that can obtain `executor.core_state()` passes it here so the
+  /// producer side and the executor park loop share one three-state machine.
+  #[must_use]
+  pub fn with_core_wake_state(self, wake: PlatWake, core_state: CoreState) -> Self {
+    Self {
+      inbox: self.inbox,
+      remote: self.remote,
+      core_remote: Some(CoreWakeGate::new_with_state(wake, core_state)),
+      signal: None,
     }
   }
 }
@@ -171,12 +252,24 @@ impl<W: RemoteWake> KeyWakeInbox<W> {
     KeyWakeHandle {
       push: self.inbox.producer(),
       remote: self.remote.as_ref(),
+      core_remote: self.core_remote.as_ref(),
+      signal: self.signal,
     }
   }
 
   /// Pops one pending notification.
   #[inline]
   pub(crate) fn try_pop(&self) -> Option<KeyWakeMsg> {
+    self.inbox.try_pop()
+  }
+
+  /// Pops one pending notification for a core-level wake pump.
+  ///
+  /// A shared inbox is drained by the owner core's pump task, which dispatches
+  /// each message to every queue of that core; the queue crate cannot know the
+  /// other queues, so the pop is exposed.
+  #[inline]
+  pub fn pop_wake(&self) -> Option<KeyWakeMsg> {
     self.inbox.try_pop()
   }
 
@@ -234,6 +327,9 @@ impl<W: RemoteWake> KeyWakeInbox<W> {
   /// Returns `true` when the core may park; the caller must then call
   /// [`Self::finish_sleep`] after the park returns.
   pub fn prepare_sleep(&self, has_pending: impl FnOnce() -> bool) -> bool {
+    if let Some(remote) = &self.core_remote {
+      return remote.prepare_sleep(has_pending);
+    }
     match &self.remote {
       Some(remote) => remote.prepare_sleep(has_pending),
       None => !has_pending(),
@@ -242,6 +338,9 @@ impl<W: RemoteWake> KeyWakeInbox<W> {
 
   /// Restores the running state after a parked core wakes up.
   pub fn finish_sleep(&self) {
+    if let Some(remote) = &self.core_remote {
+      remote.finish_sleep();
+    }
     if let Some(remote) = &self.remote {
       remote.finish_sleep();
     }
@@ -278,6 +377,8 @@ impl<W: RemoteWake> WakeSlot<W> {
 pub struct KeyWakeHandle<'a, W: RemoteWake = NoopWake> {
   push: MpscPush<'a, KeyWakeMsg>,
   remote: Option<&'a CoreWakeGate<W>>,
+  core_remote: Option<&'a CoreWakeGate<PlatWake>>,
+  signal: Option<&'static MAsyncTx<mpmc::Ring<()>>>,
 }
 
 impl<W: RemoteWake> KeyWakeHandle<'_, W> {
@@ -304,6 +405,15 @@ impl<W: RemoteWake> KeyWakeHandle<'_, W> {
     }
     let cnt = u32::try_from(cnt).unwrap_or(u32::MAX);
     self.push.push((hash, cnt));
+    if let Some(signal) = self.signal {
+      match signal.try_send(()) {
+        Ok(()) | Err(TrySendErr::Full(())) => {}
+        Err(TrySendErr::Closed(())) => return Err(IoError::closed()),
+      }
+    }
+    if let Some(remote) = self.core_remote {
+      return remote.notify();
+    }
     match self.remote {
       Some(remote) => remote.notify(),
       None => Ok(()),

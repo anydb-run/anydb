@@ -105,6 +105,21 @@ fn remote_sleep_gate_wakes_a_parked_inbox() {
 }
 
 #[test]
+fn pump_signal_schedules_the_owner_pump() {
+  let (inbox, pump_rx) = KeyWakeInbox::new().with_pump_signal(8);
+  assert!(inbox.has_pump_signal());
+  let inbox = Box::leak(Box::new(inbox));
+  // A producer on another core only has the handle; the signal it enqueues is
+  // what schedules the owner's pump task, which then drains the inbox.
+  inbox.handle().wake(b"q", 1).expect("publish wake");
+  assert!(pump_rx.try_recv().is_ok());
+  let (hash, cnt) = inbox.pop_wake().expect("queued key notification");
+  assert_eq!(hash, anydb_valkey_store::key_hash8(b"q"));
+  assert_eq!(cnt, 1);
+  assert!(inbox.pop_wake().is_none());
+}
+
+#[test]
 fn watch_event_routes_only_blocking_list_keys() {
   let inbox = KeyWakeInbox::new();
   assert!(

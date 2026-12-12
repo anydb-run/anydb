@@ -20,7 +20,7 @@ use crate::{
   meta::{STRING_ENC_CHUNKED, STRING_ENC_INLINE, STRING_ENC_INT64},
   number::parse_i64,
   phys_db::PhysDb,
-  store::WriteOpt,
+  store::{View, WriteOpt},
   system_key::{
     db_dir_decode, db_dir_encode, db_dir_key, db_map_decode, db_map_encode, db_map_key,
   },
@@ -133,7 +133,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         ext_header: number.to_be_bytes().to_vec(),
       }
     } else {
-      let inline = value.len() <= self.inline_max_byte();
+      let inline = self.inline_fit(value.len());
       ValkeyMeta {
         kind: ValkeyType::String,
         version: opt.version,
@@ -299,13 +299,20 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     self.commit_raw(txn, mutation_li).await
   }
 
-  /// Verifies every expected map row inside `txn`.
+  /// Verifies every expected map row against its current durable binding.
   ///
-  /// A matching row pins the transaction with a shared lock, so a concurrent
-  /// `FLUSHDB`/`SWAPDB` write of the same row conflicts at prewrite instead of
-  /// committing under a stale binding. A missing row is accepted only for the
-  /// identity mapping, and a first write to a non-zero database stages the
-  /// identity row in the same transaction so `FLUSHALL` can discover it.
+  /// The write transaction already read the row at its own snapshot, which
+  /// detects a stale engine binding. That snapshot cannot observe a rotation
+  /// committed after it, so the row is re-read at a fresh timestamp and its
+  /// `db_epoch` is asserted to equal the binding this write was built from.
+  /// A moved row aborts the write instead of letting it reach a physical range
+  /// that `FLUSHDB`/`SWAPDB` already retired.
+  ///
+  /// No shared lock is staged: concurrent writers of different user keys must
+  /// not serialize on the map row, and `pingcap/tikv:v9.0.0-beta.1` rejects
+  /// `Op::SharedLock`. A missing row is accepted only for the identity mapping,
+  /// and a first write to a non-zero database stages the identity row in the
+  /// same transaction so `FLUSHALL` can discover it.
   async fn fence_db_map(
     &self,
     txn: &TiKvTxn<B>,
@@ -321,14 +328,22 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       if current != fence.entry {
         return Err(Error::DbEpochMismatch);
       }
+      let ts = self.backend.tso().await?;
+      let latest_raw = self
+        .view_get_raw(&View::Snapshot(ts), vec![key.clone()])
+        .await?
+        .pop()
+        .flatten();
+      let latest = db_map_decode(fence.logical_db_id, latest_raw.as_deref())?;
+      if latest != fence.entry {
+        return Err(Error::DbEpochMismatch);
+      }
       if raw.is_none() && fence.logical_db_id != 0 {
         mutation_li.push(MutationEntry::put(&key, &db_map_encode(fence.entry)));
         // Registering a new non-zero database advances the tenant directory
         // epoch, so a concurrent `FLUSHALL` that scans the directory conflicts
         // instead of skipping the database that just became visible.
         self.bump_dir_epoch(txn, mutation_li).await?;
-      } else if !mutation_li.iter().any(|entry| entry.key == key) {
-        mutation_li.push(MutationEntry::shared_lock(&key));
       }
     }
     Ok(())
