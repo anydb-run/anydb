@@ -196,14 +196,25 @@ impl<B: KvClient> DdlExecutor<B> {
           }
           job.state = DdlJobState::Failed;
           if let Err(archive) = self.queue.archive(&job, &lease, budget).await {
-            log::warn!("failed DDL job could not be archived: {archive}");
+            log::warn!(
+              "failed DDL job {} on shard {shard} could not be archived: {archive}",
+              job.job_id
+            );
           }
           Err(err)
         }
       }
     }
     .await;
-    let _ = self.queue.release(&lease, budget).await;
-    outcome
+    match self.queue.release(&lease, budget).await {
+      Ok(()) => outcome,
+      Err(release) => match outcome {
+        Ok(_) => Err(release),
+        Err(err) => {
+          log::warn!("DDL lease release failed after a failed index build: {release}");
+          Err(err)
+        }
+      },
+    }
   }
 }

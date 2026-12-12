@@ -1,4 +1,4 @@
-//! Live environment probe and real `/usr/bin/psql` loopback smoke test.
+//! Live environment probe and real host psql loopback smoke test.
 //!
 //! The Docker Compose stack (`anydb-pgadmin`, `anydb-pd1`, `anydb-tikv1`,
 //! `anydb-pg`) is optional and is reported accurately when absent. The psql
@@ -10,13 +10,14 @@
 mod support;
 
 use std::{
+  env,
   fs::File,
   io::{self, ErrorKind, Read, Write},
   os::{
     fd::{FromRawFd, RawFd},
     unix::process::ExitStatusExt,
   },
-  path::Path,
+  path::{Path, PathBuf},
   process::ExitStatus,
   rc::Rc,
   time::Duration,
@@ -43,8 +44,6 @@ use hio::{
 const PASSWORD: &str = "verify-secret";
 /// Salt of the deterministic SCRAM verifier.
 const SALT: &[u8] = b"verify-salt-0123";
-/// Absolute path of the host PostgreSQL client.
-const PSQL: &str = "/usr/bin/psql";
 /// Containers of the optional live stack.
 const COMPOSE_NAME_LI: [&str; 4] = ["anydb-pgadmin", "anydb-pd1", "anydb-tikv1", "anydb-pg"];
 /// Deadline for one host client to close its output streams.
@@ -74,6 +73,34 @@ async fn probe_engine() -> Result<(Rc<support::MockEngine>, MockCluster), Verify
   Ok((engine, cluster))
 }
 
+/// Resolves the host PostgreSQL client from `ANYDB_PSQL_BIN` or `PATH`.
+fn psql_bin() -> Result<PathBuf, VerifyError> {
+  if let Some(raw) = env::var_os("ANYDB_PSQL_BIN") {
+    let path = PathBuf::from(raw);
+    if path.is_file() {
+      return Ok(path);
+    }
+    return Err(message(format!(
+      "ANYDB_PSQL_BIN={} is not a psql executable",
+      path.display()
+    )));
+  }
+  let search = env::var_os("PATH").ok_or_else(|| {
+    message(
+      "psql client not found: install the PostgreSQL 19 client or set ANYDB_PSQL_BIN=/path/to/psql",
+    )
+  })?;
+  for dir in env::split_paths(&search) {
+    let candidate = dir.join("psql");
+    if candidate.is_file() {
+      return Ok(candidate);
+    }
+  }
+  Err(message(
+    "psql client not found on PATH: install the PostgreSQL 19 client or set ANYDB_PSQL_BIN=/path/to/psql",
+  ))
+}
+
 /// One spawned host client and the pipes carrying its output.
 struct HostProc {
   /// Child process identifier.
@@ -101,7 +128,7 @@ fn capture_proc(spawned: SpawnedProc<RawFd>) -> HostProc {
 }
 
 /// Spawns the real psql client against the loopback listener.
-fn spawn_psql(port: u16, sql_li: &[&str]) -> Result<HostProc, VerifyError> {
+fn spawn_psql(psql: &Path, port: u16, sql_li: &[&str]) -> Result<HostProc, VerifyError> {
   let driver = current_driver();
   let port_text = port.to_string();
   let mut arg_owned: Vec<String> = [
@@ -146,7 +173,7 @@ fn spawn_psql(port: u16, sql_li: &[&str]) -> Result<HostProc, VerifyError> {
     .with_stdout(StdioMode::Pipe)
     .with_stderr(StdioMode::Pipe);
   let spawned = driver
-    .proc_spawn(Path::new(PSQL).into(), &opt, &[])
+    .proc_spawn(psql.into(), &opt, &[])
     .map_err(|err| message(err.to_string()))?;
   Ok(capture_proc(spawned))
 }
@@ -210,18 +237,22 @@ unsafe extern "C" {
 /// killed first, so a reused identifier is never signalled. The ON_ERROR_STOP
 /// setting reports every failed statement on stderr, which also marks a smoke
 /// run as failed.
-async fn run_psql(port: u16, sql_li: &[&str]) -> Result<(bool, String, String), VerifyError> {
+async fn run_psql(
+  psql: &Path,
+  port: u16,
+  sql_li: &[&str],
+) -> Result<(bool, String, String), VerifyError> {
   let HostProc {
     pid,
     stdout,
     stderr,
-  } = spawn_psql(port, sql_li)?;
+  } = spawn_psql(psql, port, sql_li)?;
   let read = join(read_pipe(stdout), read_pipe(stderr));
   let (stdout, stderr) = match timeout(HOST_PROC_TIMEOUT, read).await {
     Ok(completed) => completed,
     Err(_) => {
-      let _ = current_driver().proc_kill(pid, ProcSignal::Kill);
-      let _ = wait_exit(pid).await;
+      current_driver().proc_kill(pid, ProcSignal::Kill).ok();
+      wait_exit(pid).await.ok();
       return Err(message("psql did not finish within the probe window"));
     }
   };
@@ -256,8 +287,8 @@ async fn docker_name_li() -> Result<Option<String>, VerifyError> {
   let (stdout, stderr) = match timeout(HOST_PROC_TIMEOUT, read).await {
     Ok(completed) => completed,
     Err(_) => {
-      let _ = driver.proc_kill(pid, ProcSignal::Kill);
-      let _ = wait_exit(pid).await;
+      driver.proc_kill(pid, ProcSignal::Kill).ok();
+      wait_exit(pid).await.ok();
       return Err(message("docker ps did not finish within the probe window"));
     }
   };
@@ -307,7 +338,7 @@ fn probe_docker() -> String {
 /// Writes one probe line to standard output; the test binary owns stdout.
 fn emit(line: &str) {
   let mut out = io::stdout();
-  let _ = writeln!(out, "{line}");
+  writeln!(out, "{line}").ok();
 }
 
 #[test]
@@ -361,11 +392,9 @@ fn docker_compose_state_is_reported_accurately() {
 }
 
 #[test]
+#[ignore = "requires a host psql client via ANYDB_PSQL_BIN or PATH"]
 fn real_psql_runs_the_pg19_wire_smoke_over_loopback() -> Result<(), VerifyError> {
-  if !Path::new(PSQL).exists() {
-    emit("psql: /usr/bin/psql missing; loopback wire smoke skipped");
-    return Ok(());
-  }
+  let psql = psql_bin()?;
   let runtime = Runtime::new().map_err(|err| message(err.to_string()))?;
   runtime.block_on(async {
     let (engine, cluster) = probe_engine().await?;
@@ -400,6 +429,7 @@ fn real_psql_runs_the_pg19_wire_smoke_over_loopback() -> Result<(), VerifyError>
     let client_task = async move {
       let outcome = async {
         let (ok, stdout, stderr) = run_psql(
+          &psql,
           addr.port(),
           &[
             "SHOW server_version",
@@ -425,7 +455,7 @@ fn real_psql_runs_the_pg19_wire_smoke_over_loopback() -> Result<(), VerifyError>
         emit(&format!("psql: loopback wire smoke passed ({stdout:?})"));
 
         let (ok, _stdout, stderr) =
-          run_psql(addr.port(), &["SELECT * FROM definitely_missing"]).await?;
+          run_psql(&psql, addr.port(), &["SELECT * FROM definitely_missing"]).await?;
         assert!(!ok, "missing table unexpectedly succeeded");
         assert!(
           stderr.contains("42P01") || stderr.contains("does not exist"),

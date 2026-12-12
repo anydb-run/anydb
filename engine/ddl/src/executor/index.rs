@@ -122,15 +122,29 @@ impl<B: KvClient> DdlExecutor<B> {
           }
           job.state = DdlJobState::Failed;
           if let Err(archive) = self.queue.archive(job, &lease, budget).await {
-            log::warn!("failed DDL job could not be archived: {archive}");
+            log::warn!(
+              "failed DDL job {} on shard {shard} could not be archived: {archive}",
+              job.job_id
+            );
           }
           Err(err)
         }
       }
     }
     .await;
-    let _ = self.queue.release(&lease, budget).await;
-    outcome
+    match self.queue.release(&lease, budget).await {
+      Ok(()) => outcome,
+      Err(release) => match outcome {
+        Ok(_) => Err(release),
+        Err(err) => {
+          log::warn!(
+            "DDL lease release failed after job {} failed: {release}",
+            job.job_id
+          );
+          Err(err)
+        }
+      },
+    }
   }
 
   /// Drops one index through the reverse online states.
@@ -177,7 +191,12 @@ impl<B: KvClient> DdlExecutor<B> {
         Ok(result) => result,
         Err(err) => {
           job.state = DdlJobState::Failed;
-          let _ = self.queue.archive(&job, &lease, budget).await;
+          if let Err(archive) = self.queue.archive(&job, &lease, budget).await {
+            log::warn!(
+              "failed DDL job {} on shard {shard} could not be archived: {archive}",
+              job.job_id
+            );
+          }
           return Err(err);
         }
       };
@@ -193,8 +212,19 @@ impl<B: KvClient> DdlExecutor<B> {
       })
     }
     .await;
-    let _ = self.queue.release(&lease, budget).await;
-    outcome
+    match self.queue.release(&lease, budget).await {
+      Ok(()) => outcome,
+      Err(release) => match outcome {
+        Ok(_) => Err(release),
+        Err(err) => {
+          log::warn!(
+            "DDL shard {} lease release failed after a drop job failed: {release}",
+            lease.shard()
+          );
+          Err(err)
+        }
+      },
+    }
   }
 
   /// Runs the reverse index state machine and schedules the orphaned range.
