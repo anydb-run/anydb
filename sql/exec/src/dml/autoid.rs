@@ -266,6 +266,28 @@ pub(crate) fn compile_probe_li(
   Ok(out)
 }
 
+/// Whether a maintained unique index cannot be compiled into a conflict probe.
+///
+/// Such an index keeps raw SQL text for its predicate or expression, so a local
+/// duplicate can only be found through the dialect host's partial-unique scan.
+/// The plain insert fast path therefore requires a remote probe when this is
+/// true and defers to the full conflict path.
+pub(crate) fn has_uncompiled_unique(store: &TableStore) -> bool {
+  let magic = EXPR_MAGIC.to_le_bytes();
+  store.meta().index_li.iter().any(|index| {
+    index.unique
+      && index.state.maintains_write()
+      && (index
+        .pred_raw
+        .as_deref()
+        .is_some_and(|raw| !raw.starts_with(&magic))
+        || index
+          .expr_raw
+          .as_deref()
+          .is_some_and(|raw| !raw.starts_with(&magic)))
+  })
+}
+
 /// Finds an existing row that collides with `row` on any maintained unique
 /// index, returning the colliding index metadata alongside the row when found.
 pub(crate) struct ConflictProbe<'a> {

@@ -150,6 +150,111 @@ fn point_select_applies_the_full_predicate() -> TestResult {
 }
 
 #[test]
+fn point_select_in_list_limit_and_projection_fast_path() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
+    let mut session = instance.session()?;
+
+    sql(
+      session
+        .execute("CREATE TABLE multi_probe (id int4 PRIMARY KEY, v int4)")
+        .await,
+    )?;
+    sql(
+      session
+        .execute("INSERT INTO multi_probe VALUES (1, 10), (2, 20), (3, 30)")
+        .await,
+    )?;
+
+    // An `IN` list resolves to several points, `LIMIT 1` truncates the result
+    // and the arithmetic projection is evaluated against each decoded row.
+    let limited = sql(
+      session
+        .execute("SELECT id + v FROM multi_probe WHERE id IN (1, 2) LIMIT 1")
+        .await,
+    )?;
+    assert_eq!(limited.row_li.len(), 1);
+    assert_eq!(cell(&limited, 0, 0), "11");
+
+    let all = sql(
+      session
+        .execute("SELECT id + v FROM multi_probe WHERE id IN (1, 3)")
+        .await,
+    )?;
+    assert_eq!(all.row_li.len(), 2);
+    assert_eq!(cell(&all, 0, 0), "11");
+    assert_eq!(cell(&all, 1, 0), "33");
+    Ok(())
+  })
+}
+
+#[test]
+fn composite_primary_key_point_update_fast_path() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
+    let mut session = instance.session()?;
+
+    sql(
+      session
+        .execute("CREATE TABLE comp_probe (a int4, b int4, v text, PRIMARY KEY (a, b))")
+        .await,
+    )?;
+    sql(
+      session
+        .execute("INSERT INTO comp_probe VALUES (1, 1, 'alpha'), (2, 2, 'other')")
+        .await,
+    )?;
+
+    let updated = sql(
+      session
+        .execute("UPDATE comp_probe SET v = 'beta' WHERE a = 1 AND b = 1")
+        .await,
+    )?;
+    assert_eq!(updated.tag, "UPDATE 1");
+    let row = sql(
+      session
+        .execute("SELECT v FROM comp_probe WHERE a = 1 AND b = 1")
+        .await,
+    )?;
+    assert_eq!(cell(&row, 0, 0), "beta");
+    Ok(())
+  })
+}
+
+#[test]
+fn duplicate_insert_in_one_transaction_reports_unique_violation() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
+    let mut session = instance.session()?;
+
+    sql(
+      session
+        .execute("CREATE TABLE dupe_probe (id int4 PRIMARY KEY, v text)")
+        .await,
+    )?;
+    sql(session.execute("BEGIN").await)?;
+    sql(
+      session
+        .execute("INSERT INTO dupe_probe VALUES (1, 'alpha')")
+        .await,
+    )?;
+    // The second insert collides with this transaction's own overlay, so the
+    // fast path rejects it without a remote conflict probe.
+    let err = session
+      .execute("INSERT INTO dupe_probe VALUES (1, 'beta')")
+      .await
+      .err()
+      .ok_or_else(|| String::from("duplicate insert must fail"))?;
+    assert_eq!(err.sqlstate, "23505");
+    sql(session.execute("ROLLBACK").await)?;
+    Ok(())
+  })
+}
+
+#[test]
 fn point_update_autocommit_commits_with_one_pc() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {

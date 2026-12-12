@@ -69,6 +69,10 @@ pub struct PkLookupJoinExec<B: KvClient = TiKvClient> {
   inner_right_residual: Option<Predicate>,
   join_residual: Option<Predicate>,
   swap_output: bool,
+  /// Whether an outer row without an inner match is preserved with NULLs.
+  left_join: bool,
+  /// Width of the inner row appended to each output row.
+  inner_width: usize,
   out_ty: Vec<SqlType>,
   batch_size: usize,
   outer_buf: VecDeque<DataRow>,
@@ -89,6 +93,11 @@ pub struct PkLookupJoinCfg {
   pub join_residual: Option<Predicate>,
   /// When `true`, inner columns precede outer columns in output rows (`left` was inner).
   pub swap_output: bool,
+  /// When `true`, an outer row with no inner match is emitted with NULL inner
+  /// columns, as `LEFT JOIN` requires.
+  pub left_join: bool,
+  /// Width of the inner row appended to each output row.
+  pub inner_width: usize,
   /// Combined output column types.
   pub out_ty: Vec<SqlType>,
 }
@@ -111,6 +120,8 @@ impl<B: KvClient> PkLookupJoinExec<B> {
       inner_right_residual: cfg.inner_right_residual,
       join_residual: cfg.join_residual,
       swap_output: cfg.swap_output,
+      left_join: cfg.left_join,
+      inner_width: cfg.inner_width,
       out_ty: cfg.out_ty,
       batch_size: 256,
       outer_buf: VecDeque::new(),
@@ -139,6 +150,19 @@ impl<B: KvClient> PkLookupJoinExec<B> {
     self.outer_buf.clear();
     self.outer_done = false;
     Ok(())
+  }
+
+  /// Expands one unmatched outer row with NULL inner columns.
+  fn null_extended(&self, outer_row: DataRow) -> DataRow {
+    let mut out = Vec::with_capacity(outer_row.len() + self.inner_width);
+    if self.swap_output {
+      out.extend(repeat_n(OwnedDatum::Null, self.inner_width));
+      out.extend(outer_row);
+    } else {
+      out.extend(outer_row);
+      out.extend(repeat_n(OwnedDatum::Null, self.inner_width));
+    }
+    out
   }
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
@@ -239,12 +263,18 @@ impl<B: KvClient> PkLookupJoinExec<B> {
       }
       let mut out_row_li = Vec::with_capacity(outer_batch.len());
       for (outer_row, slot_opt) in outer_batch.into_iter().zip(row_slot_li) {
-        let Some(slot_idx) = slot_opt else {
+        let inner_row = slot_opt
+          .and_then(|slot_idx| resolved_li.get(slot_idx))
+          .and_then(Option::as_ref);
+        let Some(inner_row) = inner_row else {
+          if self.left_join {
+            out_row_li.push(self.null_extended(outer_row));
+          }
           continue;
         };
-        let Some(inner_row) = resolved_li.get(slot_idx).and_then(Option::as_ref) else {
-          continue;
-        };
+        // An inner join consumes the outer columns in place; a left join keeps
+        // a copy so a failed residual can still emit the NULL-extended row.
+        let kept = self.left_join.then(|| outer_row.clone());
         let mut combined = Vec::with_capacity(outer_row.len() + inner_row.len());
         if self.swap_output {
           combined.extend(inner_row.iter().cloned());
@@ -256,6 +286,9 @@ impl<B: KvClient> PkLookupJoinExec<B> {
         if let Some(pred) = &self.join_residual
           && !pred.matches_in(&combined, ctx)?
         {
+          if let Some(kept) = kept {
+            out_row_li.push(self.null_extended(kept));
+          }
           continue;
         }
         out_row_li.push(combined);

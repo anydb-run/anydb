@@ -27,8 +27,12 @@ pub(crate) struct PointSelectFastPlan {
   pub projection: Vec<ColId>,
   /// Scan slots of the final projection, in output order.
   pub project_slot_li: Vec<usize>,
+  /// Non-column projection expressions evaluated against the decoded row.
+  pub item_expr_li: Option<Vec<ExprId>>,
   /// Whether the final projection is the decoded row in scan order.
   pub is_identity_project: bool,
+  /// Constant `LIMIT`, applied after every matched row is projected.
+  pub limit: Option<usize>,
 }
 
 impl fmt::Debug for PointSelectFastPlan {
@@ -106,6 +110,22 @@ pub(super) fn slots_within(ir: &ExprIr<'_>, expr: ExprId, col_cnt: usize, depth:
   }
 }
 
+/// Evaluates a non-negative integer literal, or returns `None` for any other
+/// expression so a parameterized `LIMIT`/`OFFSET` keeps the generic path.
+fn literal_nonneg(plan: &PlanRef<'_>, expr: ExprId) -> Option<u64> {
+  match plan.expr.node(expr)? {
+    ExprNode::Int1(value) => u64::try_from(*value).ok(),
+    ExprNode::Uint1(value) => Some(u64::from(*value)),
+    ExprNode::Int2(value) => u64::try_from(*value).ok(),
+    ExprNode::Uint2(value) => Some(u64::from(*value)),
+    ExprNode::Int4(value) => u64::try_from(*value).ok(),
+    ExprNode::Uint4(value) => Some(u64::from(*value)),
+    ExprNode::Int8(value) => u64::try_from(*value).ok(),
+    ExprNode::Uint8(value) => Some(*value),
+    _ => None,
+  }
+}
+
 impl PointSelectFastPlan {
   /// Recognizes the single-table point-select shape and resolves its metadata.
   pub(crate) fn build<B: KvClient>(
@@ -120,15 +140,40 @@ impl PointSelectFastPlan {
       || !plan.recursive_cte_li.is_empty()
       || !plan.hierarchy_li.is_empty()
       || !plan.sequence_li.is_empty()
-      || plan.node_li.len() != 3
     {
       return None;
     }
     let plan_ref = PlanIr::as_ref(plan);
+    let root = plan.root();
+    // A constant `LIMIT`/`OFFSET` above the projection only truncates the
+    // matched rows; a parameterized or non-zero offset keeps the generic path.
+    let (project_id, limit) = match plan.node(root)? {
+      PlanNode::Limit {
+        input,
+        limit,
+        offset,
+      } => {
+        if let Some(offset) = offset
+          && literal_nonneg(&plan_ref, *offset) != Some(0)
+        {
+          return None;
+        }
+        let limit = match limit {
+          Some(expr) => Some(usize::try_from(literal_nonneg(&plan_ref, *expr)?).ok()?),
+          None => None,
+        };
+        (*input, limit)
+      }
+      _ => (root, None),
+    };
+    let expected_node_cnt = if project_id == root { 3 } else { 4 };
+    if plan.node_li.len() != expected_node_cnt {
+      return None;
+    }
     let PlanNode::Project {
       input: filter_id,
       item_li,
-    } = plan.node(plan.root())?
+    } = plan.node(project_id)?
     else {
       return None;
     };
@@ -154,21 +199,40 @@ impl PointSelectFastPlan {
     let item_li = plan
       .project_item_li
       .get(item_li.start as usize..item_li.end as usize)?;
-    let mut project_slot_li = Vec::with_capacity(item_li.len());
-    for item in item_li {
-      // Restrict the projection to plain columns so expression semantics stay
-      // with the generic compiler.
-      let Some(ExprNode::Column(slot)) = plan_ref.expr.node(item.expr) else {
-        return None;
-      };
-      let slot = *slot as usize;
-      if slot >= col_cnt {
-        return None;
-      }
-      project_slot_li.push(slot);
-    }
-    if project_slot_li.is_empty() {
+    if item_li.is_empty() {
       return None;
+    }
+    let mut project_slot_li = Vec::with_capacity(item_li.len());
+    let mut all_column = true;
+    for item in item_li {
+      match plan_ref.expr.node(item.expr) {
+        Some(ExprNode::Column(slot)) => {
+          let slot = *slot as usize;
+          if slot >= col_cnt {
+            return None;
+          }
+          project_slot_li.push(slot);
+        }
+        // A plain expression is evaluated against the decoded row, so a
+        // function call or a column outside the scan stays on the generic path.
+        Some(_)
+          if plain_pred(&plan_ref.expr, item.expr, 0)
+            && slots_within(&plan_ref.expr, item.expr, col_cnt, 0) =>
+        {
+          all_column = false;
+        }
+        _ => return None,
+      }
+    }
+    let item_expr_li = if all_column {
+      None
+    } else {
+      Some(item_li.iter().map(|item| item.expr).collect())
+    };
+    if all_column {
+      project_slot_li.shrink_to_fit();
+    } else {
+      project_slot_li.clear();
     }
     let mut pred_li = vec![*pred];
     if let Some(extra) = scan.filter {
@@ -210,7 +274,9 @@ impl PointSelectFastPlan {
       pred_li,
       projection,
       project_slot_li,
+      item_expr_li,
       is_identity_project,
+      limit,
     }))
   }
 }
@@ -219,10 +285,24 @@ impl PointSelectFastPlan {
 ///
 /// An identity projection moves the row through; distinct slots move each value
 /// out of the row; a repeated slot falls back to cloning because the earlier
-/// occurrence already consumed its value.
-fn project_row(fast: &PointSelectFastPlan, row: DataRow) -> DataRow {
+/// occurrence already consumed its value. A non-column item list is evaluated
+/// against the intact row.
+fn project_row(
+  fast: &PointSelectFastPlan,
+  plan: &PlanRef<'_>,
+  row: DataRow,
+  slot: &SlotValue,
+  env: EvalEnv<'_, NoSysView>,
+) -> PgResult<DataRow> {
+  if let Some(expr_li) = &fast.item_expr_li {
+    let mut out = Vec::with_capacity(expr_li.len());
+    for &expr in expr_li {
+      out.push(eval_expr_env(plan, expr, &row, slot, env).map_err(exec_diag)?);
+    }
+    return Ok(out);
+  }
   if fast.is_identity_project {
-    return row;
+    return Ok(row);
   }
   let mut seen = vec![false; row.len()];
   let mut distinct = true;
@@ -235,7 +315,7 @@ fn project_row(fast: &PointSelectFastPlan, row: DataRow) -> DataRow {
       }
     }
   }
-  if distinct {
+  Ok(if distinct {
     let mut value_li: Vec<Option<OwnedDatum>> = row.into_iter().map(Some).collect();
     fast
       .project_slot_li
@@ -253,11 +333,19 @@ fn project_row(fast: &PointSelectFastPlan, row: DataRow) -> DataRow {
       .iter()
       .map(|&slot| row.get(slot).cloned().unwrap_or(OwnedDatum::Null))
       .collect()
+  })
+}
+
+/// Applies the constant `LIMIT` of a fast plan.
+fn apply_limit(fast: &PointSelectFastPlan, mut row_li: Vec<DataRow>) -> Vec<DataRow> {
+  if let Some(limit) = fast.limit {
+    row_li.truncate(limit);
   }
+  row_li
 }
 
 /// Executes a cached point select, or returns `None` when its parameters do
-/// not resolve to exactly one primary key.
+/// not resolve to a primary-key point set.
 pub(crate) async fn execute_point_select_fast<B: KvClient>(
   ctx: &BridgeCtx<'_, B>,
   fast: &PointSelectFastPlan,
@@ -289,19 +377,17 @@ pub(crate) async fn execute_point_select_fast<B: KvClient>(
   ) else {
     return Ok(None);
   };
-  let [handle] = handle_li.as_slice() else {
-    return Ok(None);
-  };
-  let row = {
+  if handle_li.is_empty() {
+    return Ok(Some(Vec::new()));
+  }
+  // One batched fetch answers every key of an `IN` list in a single round trip.
+  let row_li = {
     let mut txn = ctx.txn.lock().await;
     fast
       .store
-      .get_projected_row(&mut txn, handle, &fast.projection)
+      .batch_get_projected_row_li(&mut txn, &handle_li, &fast.projection)
       .await
       .map_err(store_error_diag)?
-  };
-  let Some(row) = row else {
-    return Ok(Some(Vec::new()));
   };
   let env: EvalEnv<'_, NoSysView> = EvalEnv {
     host: None,
@@ -309,12 +395,20 @@ pub(crate) async fn execute_point_select_fast<B: KvClient>(
     now_micro: Some(ctx.stmt_now_micro),
     effect: Some(ctx.effect.as_ref()),
   };
-  for pred in &fast.pred_li {
-    if !predicate_holds_env(&plan_ref, *pred, &row, &slot, env).map_err(exec_diag)? {
-      return Ok(Some(Vec::new()));
+  let mut out_li = Vec::with_capacity(row_li.len());
+  for row in row_li.into_iter().flatten() {
+    let mut held = true;
+    for pred in &fast.pred_li {
+      if !predicate_holds_env(&plan_ref, *pred, &row, &slot, env).map_err(exec_diag)? {
+        held = false;
+        break;
+      }
+    }
+    if held {
+      out_li.push(project_row(fast, &plan_ref, row, &slot, env)?);
     }
   }
-  Ok(Some(vec![project_row(fast, row)]))
+  Ok(Some(apply_limit(fast, out_li)))
 }
 
 /// Session facts the autocommit fast path needs before the bridge exists.
@@ -360,17 +454,21 @@ pub(crate) async fn execute_point_select_autocommit<B: KvClient>(
   ) else {
     return Ok(None);
   };
-  let [handle] = handle_li.as_slice() else {
-    return Ok(None);
-  };
+  if handle_li.is_empty() {
+    return Ok(Some(Vec::new()));
+  }
   let backend = engine.kv_backend();
   let ts = backend
     .tso()
     .await
     .map_err(|err| store_error_diag(err.into()))?;
-  let raw = backend
+  // One snapshot round trip answers every key of an `IN` list.
+  let raw_li = backend
     .get(GetReq {
-      key_li: vec![fast.store.row_key(handle)],
+      key_li: handle_li
+        .iter()
+        .map(|handle| fast.store.row_key(handle))
+        .collect(),
       ts,
       mode: ReadMode::Leader,
       budget,
@@ -378,27 +476,29 @@ pub(crate) async fn execute_point_select_autocommit<B: KvClient>(
       request_source: None,
     })
     .await
-    .map_err(|err| store_error_diag(err.into()))?
-    .into_iter()
-    .next()
-    .flatten();
-  let Some(raw) = raw else {
-    return Ok(Some(Vec::new()));
-  };
-  let row = fast
-    .store
-    .decode_projected(&raw, &fast.projection)
-    .map_err(store_error_diag)?;
+    .map_err(|err| store_error_diag(err.into()))?;
   let env: EvalEnv<'_, NoSysView> = EvalEnv {
     host: None,
     policy: dialect_policy::<PgDialect>(),
     now_micro: Some(stmt_now_micro),
     effect: Some(&effect_cell),
   };
-  for pred in &fast.pred_li {
-    if !predicate_holds_env(&plan_ref, *pred, &row, &slot, env).map_err(exec_diag)? {
-      return Ok(Some(Vec::new()));
+  let mut out_li = Vec::with_capacity(raw_li.len());
+  for raw in raw_li.into_iter().flatten() {
+    let row = fast
+      .store
+      .decode_projected(&raw, &fast.projection)
+      .map_err(store_error_diag)?;
+    let mut held = true;
+    for pred in &fast.pred_li {
+      if !predicate_holds_env(&plan_ref, *pred, &row, &slot, env).map_err(exec_diag)? {
+        held = false;
+        break;
+      }
+    }
+    if held {
+      out_li.push(project_row(fast, &plan_ref, row, &slot, env)?);
     }
   }
-  Ok(Some(vec![project_row(fast, row)]))
+  Ok(Some(apply_limit(fast, out_li)))
 }

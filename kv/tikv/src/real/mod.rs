@@ -6,6 +6,7 @@
 
 mod copr;
 mod copr_retry;
+mod pessimistic;
 mod read;
 mod retry;
 mod retry_mode;

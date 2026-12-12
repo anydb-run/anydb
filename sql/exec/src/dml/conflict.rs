@@ -100,6 +100,9 @@ pub struct InsertExec<B: KvClient = TiKvClient> {
   auto_id: Option<Box<DeferredAutoId<B>>>,
   check: Option<Box<Predicate>>,
   probe_li: Vec<UniqueProbe>,
+  /// Whether a maintained unique index keeps raw SQL text and therefore needs
+  /// the dialect host's partial-unique scan instead of a compiled probe.
+  uncompiled_unique: bool,
   /// Handles already replaced by this statement's conflict action.
   touched: HashSet<Vec<u8>>,
   /// Handles this statement has already inserted; a later `DO UPDATE` that
@@ -141,12 +144,16 @@ impl<B: KvClient> InsertExec<B> {
   ///
   /// Locking before the probe closes the race between an optimistic probe and
   /// a concurrent committer: the lock either waits for that transaction or
-  /// returns its committed index entry.
+  /// returns its committed index entry. With `probe_remote == false` the rows
+  /// only inspect the local write overlay, so a plain single-row insert pays no
+  /// extra round trip and lets `Assertion::NotExist` reject a committed
+  /// duplicate as `23505`.
   async fn find_conflict<D: SqlDialect, P: SysViewHostSpi, H: DmlHostSpi<B>>(
     &self,
     host: &H,
     full_row: &DataRow,
     routed: Option<&PartitionTarget>,
+    probe_remote: bool,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<(Handle, FreshRow)>> {
     let (store, projection, pk_col_li): (&TableStore, &[ColId], Vec<ColId>) = match routed {
@@ -205,6 +212,24 @@ impl<B: KvClient> InsertExec<B> {
     // Pin the child descriptor version before any probe or write reaches it.
     if let Some(target) = routed {
       txn.set_schema_fence(target.fence);
+    }
+    if !probe_remote {
+      // A plain single-row insert only has to reject a duplicate this
+      // transaction already wrote; a committed duplicate is rejected by the
+      // `NotExist` prewrite assertion and surfaces as `23505`.
+      let local_hit = txn.overlay().is_some_and(|overlay| {
+        key_li.iter().any(|key| {
+          overlay
+            .get(key.as_slice())
+            .and_then(|stack| stack.last())
+            .is_some_and(|entry| entry.value.is_some())
+        })
+      });
+      return if local_hit {
+        Err(Error::DuplicateKey)
+      } else {
+        Ok(None)
+      };
     }
     // One batched lock-and-fetch closes the optimistic-probe race and returns
     // the committed payload of every candidate at once.

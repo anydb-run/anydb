@@ -677,6 +677,8 @@ struct PkLookupBuildReq<'a, B: KvClient = TiKvClient> {
   inner_only_li: &'a [ExprId],
   join_conjunct_li: &'a [ExprId],
   swap_output: bool,
+  /// Whether unmatched outer rows are preserved with NULL inner columns.
+  left_join: bool,
   out_ty: Vec<SqlType>,
 }
 

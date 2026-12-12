@@ -165,6 +165,42 @@ where
     let right = self.build(join.right)?;
     let mut out_ty = left.schema().to_vec();
     out_ty.extend_from_slice(right.schema());
+    // A `LEFT JOIN` whose inner side is a primary-key point lookup keeps every
+    // unmatched outer row with NULL inner columns. Only this orientation is
+    // valid: swapping sides would change which relation is preserved.
+    if join.kind == AstJoinKind::Left
+      && let Some(on) = join.on
+    {
+      let plan_ref = PlanIr::as_ref(&self.plan);
+      let mut conjunct_li = Vec::new();
+      let mut stack = vec![on];
+      while let Some(id) = stack.pop() {
+        match plan_ref.expr.node(id) {
+          Some(ExprNode::And(left, right)) => {
+            stack.push(*right);
+            stack.push(*left);
+          }
+          Some(_) => conjunct_li.push(id),
+          None => return Err(Error::Invalid("join predicate is out of range")),
+        }
+      }
+      let left_len = left.schema().len();
+      if !is_plain_unbounded_scan(&left)
+        && as_pk_lookup_target(&right).is_some()
+        && let Some(pk_join) = self.try_build_pk_lookup_join(PkLookupBuildReq {
+          inner: &right,
+          inner_offset: left_len,
+          outer_offset: 0,
+          inner_only_li: &[],
+          join_conjunct_li: &conjunct_li,
+          swap_output: false,
+          left_join: true,
+          out_ty: combined_out_ty(&left, &right),
+        })?
+      {
+        return finish_pk_lookup_join(left, right, pk_join);
+      }
+    }
     let kind = match join.kind {
       AstJoinKind::Inner => JoinKind::Inner,
       AstJoinKind::Left => JoinKind::Left,
@@ -285,6 +321,7 @@ where
         inner_only_li: &right_only_li,
         join_conjunct_li: &join_conjunct_li,
         swap_output: false,
+        left_join: false,
         out_ty: combined_out_ty(&left, &right),
       })?
     {
@@ -311,6 +348,7 @@ where
         inner_only_li: &[],
         join_conjunct_li: &join_conjunct_li,
         swap_output: true,
+        left_join: false,
         out_ty: combined_out_ty(&left, &right),
       })?
     {
@@ -506,6 +544,8 @@ where
       inner_right_residual,
       join_residual,
       swap_output: req.swap_output,
+      left_join: req.left_join,
+      inner_width,
       out_ty: req.out_ty,
     }))
   }
