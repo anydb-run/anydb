@@ -270,6 +270,7 @@ fn legacy_key_deny(selector: &AclSelector, name: &[u8], arg_li: &[CmdArg<'_>]) -
     || name.eq_ignore_ascii_case(b"RENAMENX")
     || name.eq_ignore_ascii_case(b"SMOVE")
     || name.eq_ignore_ascii_case(b"LMOVE")
+    || name.eq_ignore_ascii_case(b"RPOPLPUSH")
     || name.eq_ignore_ascii_case(b"BLMOVE")
     || name.eq_ignore_ascii_case(b"COPY")
     || name.eq_ignore_ascii_case(b"ZRANGESTORE")

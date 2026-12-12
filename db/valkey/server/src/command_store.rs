@@ -7,7 +7,7 @@
 use core::str::from_utf8;
 use std::{
   rc::Rc,
-  time::{Instant, SystemTime, UNIX_EPOCH},
+  time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anydb_base::{Error as BaseError, TimeoutBudget, TimeoutKind};
@@ -15,6 +15,7 @@ use anydb_kv::KvClient;
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_queue::Error as QueueError;
 use anydb_valkey_store::{Error as StoreError, KeyValue, ValkeyStore, ZLexBound, ZScoreBound};
+use hio::time::sleep;
 use hio_sync::AbortToken;
 use itoa::Buffer as ItoaBuffer;
 use zmij::Buffer as ZmijBuffer;
@@ -43,6 +44,47 @@ use crate::{
 const MAX_DATABASES_TEXT: &[u8] = b"4294967295";
 /// Reply of a database identifier outside the configured bound.
 pub(crate) const DB_INDEX_RANGE: &[u8] = b"ERR DB index is out of range";
+/// Bounded replays of one command whose optimistic transaction lost a race.
+///
+/// Every replay starts from a rolled-back reply sink and re-reads the same
+/// inputs, so a command that never committed is indistinguishable from one
+/// that ran alone. A real Valkey serializes commands on one thread; concurrent
+/// cores here reach the same effect by replaying the conflict.
+pub(crate) const CMD_CONFLICT_RETRY: u32 = 24;
+
+/// Whether a failed command may be replayed because its transaction lost.
+///
+/// A write conflict, lock or deadlock leaves no committed effect, so the whole
+/// command can run again. Region and transport classes are retried inside the
+/// storage client and surface here only when that retry budget is exhausted.
+pub(crate) fn conflict_retryable(err: &Error) -> bool {
+  match err {
+    Error::Store(store) => store_conflict(store),
+    Error::Base(base) => base_conflict(base),
+    _ => false,
+  }
+}
+
+/// Whether one engine failure is a transaction race that nothing committed.
+fn base_conflict(err: &BaseError) -> bool {
+  matches!(err, BaseError::Conflict | BaseError::Deadlock)
+}
+
+/// Whether one store failure is a transaction race or a stale database map.
+fn store_conflict(err: &StoreError) -> bool {
+  match err {
+    StoreError::Kv(kv) => kv.is_retryable(),
+    StoreError::Base(base) => base_conflict(base),
+    StoreError::DbEpochMismatch => true,
+    _ => false,
+  }
+}
+
+/// Delays one replay with bounded exponential backoff.
+pub(crate) async fn conflict_backoff(attempt: u32) {
+  let shift = attempt.min(6);
+  sleep(Duration::from_micros(100_u64 << shift)).await;
+}
 
 /// Writes a protocol-safe command arity error reply.
 pub(crate) fn arity_err(sink: &mut ReplySink<'_>, name: &[u8]) -> Result<bool> {
@@ -61,7 +103,9 @@ pub(crate) fn syntax_err(sink: &mut ReplySink<'_>) -> Result<bool> {
 /// A rotation conflict is propagated instead of rendered, so the caller can
 /// refresh its map cache and retry the whole command.
 pub(crate) fn store_err(sink: &mut ReplySink<'_>, err: StoreError) -> Result<bool> {
-  if matches!(err, StoreError::DbEpochMismatch) {
+  if store_conflict(&err) {
+    // A race leaves no committed effect, so the dispatcher replays the whole
+    // command instead of exposing an internal conflict on the wire.
     return Err(Error::Store(err));
   }
   sink.error_body(&store_err_body(err))?;
@@ -70,11 +114,15 @@ pub(crate) fn store_err(sink: &mut ReplySink<'_>, err: StoreError) -> Result<boo
 
 /// Maps one queue engine error onto the matching RESP error string.
 pub(crate) fn queue_err(sink: &mut ReplySink<'_>, err: QueueError) -> Result<bool> {
-  if matches!(&err, QueueError::Store(StoreError::DbEpochMismatch)) {
-    return Err(Error::Store(StoreError::DbEpochMismatch));
+  match err {
+    QueueError::Store(store) if store_conflict(&store) => Err(Error::Store(store)),
+    QueueError::Kv(kv) if kv.is_retryable() => Err(Error::Store(StoreError::Kv(kv))),
+    QueueError::Base(base) if base_conflict(&base) => Err(Error::Base(base)),
+    other => {
+      sink.error_body(&queue_err_body(other))?;
+      Ok(true)
+    }
   }
-  sink.error_body(&queue_err_body(err))?;
-  Ok(true)
 }
 
 /// Opens the secondary-index hook of the current command.

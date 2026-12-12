@@ -29,7 +29,9 @@ use crate::{
   acl::{AclCatFlags, Deny, DenyReason, command_category_li, command_has_sub},
   command_acl::{Access, access, put_deny_reply, put_parse_error},
   command_list::is_blocking_cmd,
-  command_store::{exec_data_cmd, is_read_only_cmd},
+  command_store::{
+    CMD_CONFLICT_RETRY, conflict_backoff, conflict_retryable, exec_data_cmd, is_read_only_cmd,
+  },
   error::{Error, Result},
   pubsub_command::{is_allowed_in_subscribed_mode, is_pubsub_command, put_subscribed_error},
   reply::ReplySink,
@@ -512,7 +514,8 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       &session.policy,
       &self.watch,
     );
-    let mut attempt = 0_u32;
+    let mut epoch_attempt = 0_u32;
+    let mut conflict_attempt = 0_u32;
     let handled = loop {
       let mut sink = ReplySink::wire(out, session.version);
       let mark = sink.mark();
@@ -528,7 +531,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
           break handled;
         }
         Err(GuardedError::Inner(Error::Store(StoreError::DbEpochMismatch)))
-          if attempt < DB_EPOCH_RETRY =>
+          if epoch_attempt < DB_EPOCH_RETRY =>
         {
           // A rotation won the race after this command resolved its map row.
           // The rejected write is all-or-nothing, so the reply is rolled back
@@ -539,13 +542,24 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
           // Refresh the source binding and any explicit destination database
           // so a cross-database command never retries against a stale target.
           ctx.refresh_epoch(is_write).await?;
-          attempt = attempt.saturating_add(1);
+          epoch_attempt = epoch_attempt.saturating_add(1);
         }
         Err(GuardedError::Inner(Error::Base(BaseError::Timeout(_)))) => {
           sink.rollback(mark);
           sink.error_body(b"ERR statement timeout")?;
           drop(sink);
           break true;
+        }
+        Err(GuardedError::Inner(err))
+          if conflict_retryable(&err) && conflict_attempt < CMD_CONFLICT_RETRY =>
+        {
+          // Nothing was committed, so the reply already staged is discarded
+          // and the whole command runs again with a fresh store snapshot.
+          sink.rollback(mark);
+          drop(sink);
+          ctx.take_logical();
+          conflict_attempt = conflict_attempt.saturating_add(1);
+          conflict_backoff(conflict_attempt).await;
         }
         Err(GuardedError::Inner(err)) => return Err(err),
         Err(GuardedError::Aborted) => return Err(Error::Base(BaseError::Canceled)),
