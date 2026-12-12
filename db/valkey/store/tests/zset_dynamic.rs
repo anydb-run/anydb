@@ -658,7 +658,7 @@ fn intercard_rangestore_and_zmpop_cover_the_remaining_commands() {
 }
 
 #[test]
-fn del_conflicts_with_a_held_shared_writer_lock() {
+fn external_row_write_takes_the_exclusive_metadata_lock() {
   let f = fixture();
   block_on(f.store.zadd(b"z", &score_li(0, 65), ZAddCfg::default())).unwrap();
   let version = f.meta(b"z").unwrap().version;
@@ -678,28 +678,60 @@ fn del_conflicts_with_a_held_shared_writer_lock() {
   .unwrap();
   guard.ensure_primary(&guard_key);
   block_on(guard.lock_shared(from_ref(&guard_key), false)).unwrap();
-  // A sharded external writer only takes a shared lock, so it coexists.
+  // A sharded external writer pins the metadata row with an exclusive lock, so
+  // even a shared holder makes both writers conflict instead of sharing it.
+  assert!(matches!(
+    block_on(f.store.zadd(
+      b"z",
+      &[ZItem::new(9_000.0, b"blocked".to_vec())],
+      ZAddCfg::default(),
+    )),
+    Err(Error::Kv(KvError::Conflict))
+  ));
+  assert!(matches!(
+    block_on(f.store.zrem(b"z", &[b"q00000".to_vec()])),
+    Err(Error::Kv(KvError::Conflict))
+  ));
+  // The exclusive metadata delete conflicts on the same row.
+  assert!(matches!(
+    block_on(f.store.del(&[b"z".to_vec()])),
+    Err(Error::Kv(KvError::Conflict))
+  ));
+  block_on(guard.rollback()).unwrap();
+  // Releasing the holder lets the same writes reach the metadata row.
   assert_eq!(
     block_on(f.store.zadd(
       b"z",
-      &[ZItem::new(9_000.0, b"coexist".to_vec())],
+      &[ZItem::new(9_000.0, b"blocked".to_vec())],
       ZAddCfg::default(),
     ))
     .unwrap()
     .added,
     1
   );
-  // An external removal also coexists: it only touches a counter shard and the
-  // versioned data rows, never the metadata row.
   assert_eq!(
     block_on(f.store.zrem(b"z", &[b"q00000".to_vec()])).unwrap(),
     1
   );
-  // An exclusive metadata delete cannot proceed while the shared lock is held.
-  assert!(matches!(
-    block_on(f.store.del(&[b"z".to_vec()])),
-    Err(Error::Kv(KvError::Conflict))
-  ));
-  block_on(guard.rollback()).unwrap();
   assert_eq!(block_on(f.store.del(&[b"z".to_vec()])).unwrap(), 1);
+}
+
+#[test]
+fn sharded_external_write_keeps_the_one_phase_commit_path() {
+  let f = fixture();
+  block_on(f.store.zadd(b"z", &score_li(0, 65), ZAddCfg::default())).unwrap();
+  f.promote_meta(b"z");
+  let before = f.cluster.commit_call_cnt();
+  let added = block_on(f.store.zadd(
+    b"z",
+    &[ZItem::new(100.0, b"one".to_vec())],
+    ZAddCfg::default(),
+  ))
+  .unwrap()
+  .added;
+  assert_eq!(added, 1);
+  // The exclusive metadata lock rides in the same prewrite, so a small
+  // external write still fuses prewrite and commit instead of paying for the
+  // two-phase commit a shared lock used to force.
+  assert_eq!(f.cluster.commit_call_cnt(), before);
 }
