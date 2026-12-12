@@ -3,6 +3,7 @@
 use anydb_base::Tso;
 use anydb_cdc::{WatchEvent, WatchKind, WatchPayload};
 use anydb_kv::KvClient;
+use anydb_valkey_proto::RespVersion;
 use anydb_valkey_store::{ZAddCfg, ZItem, ZRangeBy, ZRangeCfg};
 use ihash::{HashSet, HashSetExt};
 
@@ -712,23 +713,37 @@ async fn run_zrange<B: KvClient + 'static>(
   };
   match handle.zrange(key, by, cfg).await {
     Ok(item_li) => {
-      let cap = if cfg.with_score {
-        item_li.len().saturating_mul(2)
+      if cfg.with_score {
+        put_zset_pair_li(sink, item_li)
       } else {
-        item_li.len()
-      };
-      sink.array_len(cap)?;
-      for item in item_li {
-        sink.bulk(Some(&item.member))?;
-        if cfg.with_score {
-          sink.bulk(Some(format_f64(item.score).as_bytes()))?;
-        }
+        sink
+          .bulk_li(item_li.into_iter().map(|item| item.member).collect())
+          .map(|()| true)
       }
-      sink.end()?;
-      Ok(true)
     }
     Err(err) => store_err(sink, err),
   }
+}
+
+/// Writes one scored member list, nesting each `[member, score]` pair on RESP3.
+pub(crate) fn put_zset_pair_li(sink: &mut ReplySink<'_>, item_li: Vec<ZItem>) -> Result<bool> {
+  if sink.version() == RespVersion::Resp3 {
+    sink.array_len(item_li.len())?;
+    for item in item_li {
+      sink.array_len(2)?;
+      sink.bulk(Some(&item.member))?;
+      sink.bulk(Some(format_f64(item.score).as_bytes()))?;
+      sink.end()?;
+    }
+  } else {
+    sink.array_len(item_li.len().saturating_mul(2))?;
+    for item in item_li {
+      sink.bulk(Some(&item.member))?;
+      sink.bulk(Some(format_f64(item.score).as_bytes()))?;
+    }
+  }
+  sink.end()?;
+  Ok(true)
 }
 
 /// Validates the key type, then returns the empty reply of a negative `LIMIT`

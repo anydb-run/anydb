@@ -51,6 +51,44 @@ async fn run_ok(server: &MockServer, session: &mut ValkeySession, arg_li: &[&str
 }
 
 #[hio::test]
+async fn lua_null_results_use_the_session_resp3_null() {
+  let server = mock_server();
+  let mut resp3 = authed_session(&server, RespVersion::Resp3, 6).await;
+  assert_eq!(
+    run_ok(&server, &mut resp3, &["EVAL", "return nil", "0"]).await,
+    b"_\r\n"
+  );
+  assert_eq!(
+    run_ok(&server, &mut resp3, &["EVAL", "return {false, 1}", "0"]).await,
+    b"*2\r\n_\r\n:1\r\n"
+  );
+  let lib = concat!(
+    "#!lua name=nullmat\n",
+    "redis.register_function('nil_fn', function(keys, args)\n",
+    "  return nil\n",
+    "end)\n",
+  );
+  assert_eq!(
+    run_ok(&server, &mut resp3, &["FUNCTION", "LOAD", lib]).await,
+    b"$7\r\nnullmat\r\n"
+  );
+  assert_eq!(
+    run_ok(&server, &mut resp3, &["FCALL", "nil_fn", "0"]).await,
+    b"_\r\n"
+  );
+
+  let mut resp2 = authed_session(&server, RespVersion::Resp2, 7).await;
+  assert_eq!(
+    run_ok(&server, &mut resp2, &["EVAL", "return nil", "0"]).await,
+    b"$-1\r\n"
+  );
+  assert_eq!(
+    run_ok(&server, &mut resp2, &["EVAL", "return {false, 1}", "0"]).await,
+    b"*2\r\n$-1\r\n:1\r\n"
+  );
+}
+
+#[hio::test]
 async fn lua_eval_and_fcall_isolate_per_call_resp_version_for_resp2_and_resp3_clients() {
   let server = mock_server();
   let mut resp3 = authed_session(&server, RespVersion::Resp3, 1).await;
@@ -79,9 +117,10 @@ async fn lua_eval_and_fcall_isolate_per_call_resp_version_for_resp2_and_resp3_cl
     b"$3\r\nmat\r\n"
   );
 
-  // 1. Default script runs in RESP2 even on a RESP3 session: true->:1, false->$-1.
+  // 1. A default RESP2 script keeps its value semantics, while the null reply
+  // is still encoded with the RESP3 null the session negotiated.
   let out_def_on_r3 = run_ok(&server, &mut resp3, &["FCALL", "def_bool", "0"]).await;
-  assert_eq!(out_def_on_r3, b"*2\r\n:1\r\n$-1\r\n");
+  assert_eq!(out_def_on_r3, b"*2\r\n:1\r\n_\r\n");
 
   // 2. `server.setresp(3)` emits true/false/null/map natively on a RESP3 session.
   let out_r3_on_r3 = run_ok(&server, &mut resp3, &["FCALL_RO", "r3_row", "1", "h:1"]).await;
@@ -108,7 +147,7 @@ async fn lua_eval_and_fcall_isolate_per_call_resp_version_for_resp2_and_resp3_cl
     ],
   )
   .await;
-  assert_eq!(isolated, b"*2\r\n$-1\r\n:1\r\n");
+  assert_eq!(isolated, b"*2\r\n_\r\n:1\r\n");
 
   // 5. EVAL_RO rejects writes, allows reads with `redis.setresp(3)`.
   let ro_err = run_ok(
