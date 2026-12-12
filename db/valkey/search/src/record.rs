@@ -17,7 +17,7 @@ use crate::{
   vector::{VectorAlgo, decode_vector_raw, encode_vector},
 };
 
-const SCHEMA_VERSION: u8 = 4;
+const SCHEMA_VERSION: u8 = 5;
 const MAX_TS_CONFIG_CODE: u8 = 16;
 const MAX_ALIAS_CNT: usize = 1_024;
 /// Upper bound of the non-indexed fields kept on one stored document.
@@ -334,7 +334,10 @@ fn encode_schema(schema: &IndexSchema, out: &mut WireWriter) -> Result<()> {
       }
     }
     match &spec.source {
-      FieldSource::Whole => out.u8(0),
+      FieldSource::Key(key) => {
+        out.u8(0);
+        out.text(key)?;
+      }
       FieldSource::Json(step_li) => {
         if step_li.len() > MAX_JSON_STEP_CNT {
           return Err(Error::Schema(Box::from("JSON path is too deep")));
@@ -415,7 +418,7 @@ fn decode_schema(reader: &mut Reader<'_>) -> Result<IndexSchema> {
       _ => return Err(Error::Corrupt(Box::from("field kind"))),
     };
     let source = match reader.u8()? {
-      0 => FieldSource::Whole,
+      0 => FieldSource::Key(read_str(&mut *reader)?),
       1 => {
         let raw_cnt = reader.u32()?;
         let cnt = bounded_cnt(reader, raw_cnt, MAX_JSON_STEP_CNT, "json step count")?;

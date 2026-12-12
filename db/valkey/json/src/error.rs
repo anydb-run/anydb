@@ -14,43 +14,43 @@ pub enum Error {
   #[error(transparent)]
   Store(#[from] StoreError),
   /// The JSON text is malformed or cannot be serialized.
-  #[error("invalid json document: {0}")]
+  #[error("SYNTAXERR invalid json document: {0}")]
   Text(String),
   /// The JSONPath query is malformed or uses an unsupported form.
-  #[error("invalid json path: {0}")]
+  #[error("SYNTAXERR invalid json path: {0}")]
   Path(String),
   /// The path selected no value.
-  #[error("json path does not exist")]
+  #[error("NONEXISTENT json path does not exist")]
   PathNotFound,
   /// More than one value matched a single-value command.
-  #[error("json path must select exactly one value")]
+  #[error("WRONGTYPE json path must select exactly one value")]
   PathMulti,
   /// The selected value is not an integer.
-  #[error("json value is not an integer")]
+  #[error("WRONGTYPE json value is not an integer")]
   NotInteger,
   /// The selected value is not a number.
-  #[error("json value is not a number")]
+  #[error("WRONGTYPE json value is not a number")]
   NotNumber,
   /// The selected value is not a string.
-  #[error("json value is not a string")]
+  #[error("WRONGTYPE json value is not a string")]
   NotString,
   /// The selected value is not an array.
-  #[error("json value is not an array")]
+  #[error("WRONGTYPE json value is not an array")]
   NotArray,
   /// The selected value is not an object.
-  #[error("json value is not an object")]
+  #[error("WRONGTYPE json value is not an object")]
   NotObject,
   /// The selected value is not a boolean.
-  #[error("json value is not a boolean")]
+  #[error("WRONGTYPE json value is not a boolean")]
   NotBool,
   /// An array index leaves the valid range.
-  #[error("json array index is out of range")]
+  #[error("OUTOFBOUNDARIES json array index is out of range")]
   IndexRange,
   /// Arithmetic on JSON numbers overflowed its result type.
-  #[error("json number overflow")]
+  #[error("OVERFLOW json number overflow")]
   Overflow,
   /// A missing key can only be created through the root path.
-  #[error("json document must be created at the root path")]
+  #[error("NONEXISTENT json document must be created at the root path")]
   RootCreation,
 }
 
@@ -60,6 +60,12 @@ impl Error {
   #[inline]
   pub(crate) fn layout() -> Self {
     Self::Base(BaseError::InvalidText("jsonb layout is inconsistent"))
+  }
+
+  /// Wraps a parser error as a one-line RESP-safe document error.
+  #[inline]
+  pub(crate) fn text(err: impl core::fmt::Display) -> Self {
+    Self::Text(err.to_string().replace(['\r', '\n'], " "))
   }
 }
 

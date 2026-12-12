@@ -17,7 +17,7 @@ use crate::{
   query::{Bound, KnnClause, MAX_KNN_K, ParsedQuery, QueryExpr},
   rank::score_node_li,
   record::StoredDoc,
-  schema::FieldKind,
+  schema::{FieldKind, OnKind},
   store::batch_get_chunk,
 };
 
@@ -56,6 +56,8 @@ pub struct SearchReply {
   pub hit_li: Vec<SearchHit>,
   /// Cursor id when `WITHCURSOR` was requested.
   pub cursor: Option<u64>,
+  /// Representation of the source documents, deciding vector reply form.
+  pub on: OnKind,
 }
 
 /// Validates every field reference before a scan starts.
@@ -188,6 +190,7 @@ pub async fn search<B: KvClient + Clone + 'static>(
       total,
       hit_li,
       cursor: None,
+      on: index.schema().on,
     });
   }
   let hit_doc_map = load_hit_doc_map(index, txn, &scored).await?;
@@ -208,6 +211,7 @@ pub async fn search<B: KvClient + Clone + 'static>(
     total,
     hit_li,
     cursor: None,
+    on: index.schema().on,
   })
 }
 

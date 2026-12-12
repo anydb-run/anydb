@@ -34,7 +34,7 @@ pub(crate) fn json_document(
   let mut document = Document::new_raw(doc_id, key.to_vec());
   for spec in &index.schema().field_li {
     let value = match &spec.source {
-      FieldSource::Whole => doc.get_key(&spec.name),
+      FieldSource::Key(key) => doc.get_key(key),
       FieldSource::Json(step_li) => navigate(doc.as_value(), step_li),
     };
     if let Some(value) = value

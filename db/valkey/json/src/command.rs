@@ -80,8 +80,12 @@ impl<S: JsonBlobStore> JsonEngine<S> {
     };
     if parsed_path_li.len() == 1 {
       let found = eval_values(doc.as_ref(), &parsed_path_li[0]);
+      // A key that exists but a path that selects nothing is a missing path,
+      // not a null value: upstream clients distinguish the two.
+      if found.is_empty() {
+        return Err(Error::PathNotFound);
+      }
       return Ok(match found.len() {
-        0 => None,
         1 => Some(format_value(found[0], cfg)?),
         _ => {
           let mut writer = Writer::new(cfg);
@@ -111,8 +115,8 @@ impl<S: JsonBlobStore> JsonEngine<S> {
   }
 
   /// `JSON.MGET`: reads one path of several documents.
-  pub async fn mget(&self, key_li: &[Vec<u8>], path: &str) -> Result<Vec<Option<String>>> {
-    let path = parse_path(path)?;
+  pub async fn mget(&self, key_li: &[Vec<u8>], path_raw: &str) -> Result<Vec<Option<String>>> {
+    let path = parse_path(path_raw)?;
     let doc_li = self.store.json_load_many(key_li).await?;
     let mut out = Vec::with_capacity(doc_li.len());
     for doc in &doc_li {
@@ -121,14 +125,29 @@ impl<S: JsonBlobStore> JsonEngine<S> {
         continue;
       };
       let found = eval_values(doc.as_ref(), &path);
-      let text = match found.len() {
-        0 => None,
-        1 => Some(json_text(found[0])),
-        _ => {
-          let cfg = GetCfg::default();
-          let mut writer = Writer::new(&cfg);
-          writer.value_li(&found)?;
-          Some(writer.into_string())
+      // JSONPath queries report every match as one array, while a simple
+      // member path still returns its single value.
+      let array_reply = path_raw.starts_with('$')
+        && (path_raw.contains("..")
+          || path_raw.contains('[')
+          || path_raw.contains('*')
+          || path_raw.contains(',')
+          || path_raw.contains('?'));
+      let text = if array_reply {
+        let cfg = GetCfg::default();
+        let mut writer = Writer::new(&cfg);
+        writer.value_li(&found)?;
+        Some(writer.into_string())
+      } else {
+        match found.len() {
+          0 => None,
+          1 => Some(json_text(found[0])),
+          _ => {
+            let cfg = GetCfg::default();
+            let mut writer = Writer::new(&cfg);
+            writer.value_li(&found)?;
+            Some(writer.into_string())
+          }
         }
       };
       out.push(text);
@@ -273,31 +292,31 @@ impl<S: JsonBlobStore> JsonEngine<S> {
     let Some(doc) = self.doc(key).await? else {
       return Ok(vec![None; parsed_path_li.len()]);
     };
-    Ok(
-      parsed_path_li
-        .iter()
-        .map(|path| {
-          eval_values(doc.as_ref(), path)
-            .first()
-            .map(|value| type_name(*value).to_owned())
-        })
-        .collect(),
-    )
+    let mut out = Vec::new();
+    for path in &parsed_path_li {
+      let found = eval_values(doc.as_ref(), path);
+      if found.is_empty() {
+        out.push(None);
+        continue;
+      }
+      for value in found {
+        out.push(Some(type_name(value).to_owned()));
+      }
+    }
+    Ok(out)
   }
 
   /// `JSON.RESP`: projects each path into its RESP-shaped value.
   pub async fn resp_li(&self, key: &[u8], path_li: &[&str]) -> Result<Vec<Option<JsonResp>>> {
     let parsed_path_li = command_path_li(path_li)?;
     let Some(doc) = self.doc(key).await? else {
-      return Ok(vec![None; parsed_path_li.len()]);
+      return Ok(Vec::new());
     };
-    let mut out = Vec::with_capacity(parsed_path_li.len());
+    let mut out = Vec::new();
     for path in &parsed_path_li {
-      let resp = match eval_values(doc.as_ref(), path).first() {
-        Some(value) => Some(resp_of(*value)?),
-        None => None,
-      };
-      out.push(resp);
+      for value in eval_values(doc.as_ref(), path) {
+        out.push(Some(resp_of(value)?));
+      }
     }
     Ok(out)
   }
