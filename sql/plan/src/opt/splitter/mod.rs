@@ -4,8 +4,8 @@ use core::{marker::PhantomData, ops::Range};
 
 use anydb_base::{ColId, KeyRange, ScopeId, SqlType, StorageTier};
 use anydb_expr::{
-  BinaryOp, CollationHint, ColumnHint, EvalPolicy, ExprId, ExprNode, PushdownGuard, SchemaHint,
-  TiKvPushdownPolicy, UnaryOp, is_tikv_pushable,
+  BinaryOp, CollationHint, ColumnHint, EvalPolicy, ExprId, ExprNode, ParamValue, PushdownGuard,
+  SchemaHint, TiKvPushdownPolicy, UnaryOp, is_tikv_pushable,
 };
 use anydb_index::supports_tikv_index_pushdown_type_li;
 use anydb_sql_dialect::{DivByZeroMode, OverflowMode, PushdownFeature, SqlDialect};
@@ -22,6 +22,7 @@ use crate::{
   opt::{
     analyze::{REQ_TYPE_DAG, output_offset_li},
     keyrange::{intersect_list, literal_key_bytes, prune_scan, register_scope_col, scope_range},
+    param_schema_hint,
     read::ReadStrategy,
   },
 };
@@ -32,6 +33,13 @@ mod state;
 mod walk;
 
 pub use plan::*;
+
+/// Column hints, parameter hints and bound parameter values of one leaf.
+type SchemaHintLi<'a> = (
+  Vec<ColumnHint>,
+  Vec<ColumnHint>,
+  Vec<Option<ParamValue<'a>>>,
+);
 
 /// Walks a logical plan and splits it into a TiKV DAG and local operators.
 pub struct TiKvPushdownSplitter<'a, D: SqlDialect> {
@@ -433,20 +441,31 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
   }
 
   /// Whether every sort key is exactly ordered the way TiKV's top-N sorts.
+  ///
+  /// A `NOT NULL` key never produces a null, so its requested null placement is
+  /// irrelevant and any direction is exact. The hint is consulted only when no
+  /// projection renumbered the row slots, so a projected output can never be
+  /// mistaken for the scan column it replaced.
   fn sort_pushdown_safe(&self, state: &WalkState) -> bool {
-    let (col_hint_li, param_hint_li) = self.schema_hint();
-    let hint = SchemaHint::new(&col_hint_li, &param_hint_li);
+    let (col_hint_li, param_hint_li, param_value_li) = self.schema_hint();
+    let hint = SchemaHint::with_param_value(&col_hint_li, &param_hint_li, &param_value_li);
     state.sort_key_li.iter().all(|key| {
-      resolve_null_order::<D>(key.dir, key.null_order) == natural_scan_null(key.dir)
-        && self.pushable_expr(key.expr, &hint, state.rls)
+      let null_ok = resolve_null_order::<D>(key.dir, key.null_order) == natural_scan_null(key.dir)
+        || (state.project_cnt == 0
+          && matches!(
+            self.plan.expr.node(key.expr),
+            Some(ExprNode::Column(slot))
+              if hint.column(*slot).is_some_and(|col| col.not_null)
+          ));
+      null_ok && self.pushable_expr(key.expr, &hint, state.rls)
     })
   }
 
   /// Whether every grouping expression and aggregate argument is safe to
   /// evaluate inside TiKV, keeping row-security predicates leakproof.
   fn aggregate_pushdown_safe(&self, state: &WalkState, agg: &AggregateNode) -> bool {
-    let (col_hint_li, param_hint_li) = self.schema_hint();
-    let hint = SchemaHint::new(&col_hint_li, &param_hint_li);
+    let (col_hint_li, param_hint_li, param_value_li) = self.schema_hint();
+    let hint = SchemaHint::with_param_value(&col_hint_li, &param_hint_li, &param_value_li);
     if let Some(group_li) = self
       .plan
       .expr_ref_li
@@ -514,8 +533,8 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
 
   /// Whether every projection expression is safe to evaluate inside TiKV.
   fn projection_safe(&self, state: &WalkState) -> bool {
-    let (col_hint_li, param_hint_li) = self.schema_hint();
-    let hint = SchemaHint::new(&col_hint_li, &param_hint_li);
+    let (col_hint_li, param_hint_li, param_value_li) = self.schema_hint();
+    let hint = SchemaHint::with_param_value(&col_hint_li, &param_hint_li, &param_value_li);
     state.project_item_li.iter().all(|expr| {
       if state.rls && !is_leakproof(&self.plan, *expr) {
         return false;
@@ -583,8 +602,8 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     let mut local_cnt = state.above_filter_cnt;
     let mut local_pred_li = state.above_pred_li.clone();
     if !state.filter_li.is_empty() {
-      let (col_hint_li, param_hint_li) = self.schema_hint();
-      let hint = SchemaHint::new(&col_hint_li, &param_hint_li);
+      let (col_hint_li, param_hint_li, param_value_li) = self.schema_hint();
+      let hint = SchemaHint::with_param_value(&col_hint_li, &param_hint_li, &param_value_li);
       let mut push_li = Vec::new();
       // Evaluate RLS predicates ahead of user filters to preserve
       // security-barrier order.
@@ -621,7 +640,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     local_cnt
   }
 
-  fn schema_hint(&self) -> (Vec<ColumnHint>, Vec<ColumnHint>) {
+  fn schema_hint(&self) -> SchemaHintLi<'_> {
     let mut col_hint_li = self.ctx.col_hint_li.clone();
     let max_slot = self
       .plan
@@ -661,34 +680,10 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     }
     // `ExprNode::Param` indexes the runtime slot pool, not the parameter
     // table, so every hint must be built over `slot_li` and only then map
-    // through `Slot::Param`.
-    let param_hint_li = self
-      .plan
-      .slot_li
-      .iter()
-      .map(|slot| {
-        let kind = match slot {
-          Slot::Param(index) => self
-            .plan
-            .param_li
-            .get(*index as usize)
-            .map_or(SqlType::Unknown, |param| param.sql_type),
-          Slot::Literal(BoundValue::Text(_)) => SqlType::Text,
-          Slot::Literal(BoundValue::Bytea(_)) => SqlType::Bytea,
-          Slot::Literal(BoundValue::Numeric(_)) => SqlType::Numeric,
-          Slot::Literal(BoundValue::Temporal(_)) => SqlType::Timestamp,
-          Slot::Aggregate(_) | Slot::Window(_) | Slot::OuterRef(_) | Slot::Subquery(_) => {
-            SqlType::Unknown
-          }
-        };
-        ColumnHint::new(if kind == SqlType::Unknown {
-          SqlType::Text
-        } else {
-          kind
-        })
-      })
-      .collect();
-    (col_hint_li, param_hint_li)
+    // through `Slot::Param`. Bound literals carry the value the compiler
+    // inlines; runtime parameters stay value-less and local.
+    let (param_hint_li, param_value_li) = param_schema_hint(self.plan.slot_li, self.plan.param_li);
+    (col_hint_li, param_hint_li, param_value_li)
   }
 
   fn static_in_hint(&self, state: &WalkState) -> Option<RuntimeFilterHint> {

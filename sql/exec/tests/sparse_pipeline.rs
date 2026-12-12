@@ -470,3 +470,74 @@ fn bound_expression_read_borrowed_lane() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn aggregate_single_text_key_merges_equal_rows() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let input = values(
+      vec![SqlType::Text, SqlType::Int8],
+      vec![
+        vec![OwnedDatum::Text("alpha".into()), int(1)],
+        vec![OwnedDatum::Text("alpha".into()), int(2)],
+        vec![OwnedDatum::Text("beta".into()), int(3)],
+      ],
+    );
+    let agg = AggSpec::new(AggFunc::Sum, Some(ScalarExpr::Col(1)));
+    let mut exec = PhysExec::Aggregate(Box::new(AggregateExec::new(
+      input,
+      vec![0],
+      Vec::new(),
+      vec![agg],
+      vec![SqlType::Text, SqlType::Int8],
+    )));
+    let row_li = collect(&mut exec).await?;
+    assert_eq!(
+      row_li,
+      vec![
+        vec![OwnedDatum::Text("alpha".into()), int(3)],
+        vec![OwnedDatum::Text("beta".into()), int(3)],
+      ]
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn spilled_text_key_merges_with_its_seed_group() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let input = values(
+      vec![SqlType::Text, SqlType::Int8],
+      vec![
+        vec![OwnedDatum::Text("alpha".into()), int(100)],
+        vec![OwnedDatum::Text("alpha".into()), int(200)],
+        vec![OwnedDatum::Text("beta".into()), int(300)],
+      ],
+    );
+    let agg = AggSpec::new(AggFunc::Sum, Some(ScalarExpr::Col(1)));
+    let mut exec = PhysExec::Aggregate(Box::new(
+      AggregateExec::new(
+        input,
+        vec![0],
+        Vec::new(),
+        vec![agg],
+        vec![SqlType::Text, SqlType::Int8],
+      )
+      .with_work_mem(1)
+      .with_spill(SpillManager::new(
+        SpillBackend::Mem(MemSpillDevice::new()),
+        1,
+      )),
+    ));
+    let row_li = collect(&mut exec).await?;
+    // Partition order is independent of insertion order, so compare the group
+    // set rather than a fixed sequence.
+    assert_eq!(row_li.len(), 2);
+    assert!(row_li.contains(&vec![OwnedDatum::Text("alpha".into()), int(300)]));
+    assert!(row_li.contains(&vec![OwnedDatum::Text("beta".into()), int(300)]));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

@@ -54,8 +54,17 @@ impl<B: KvClient> AggregateExec<B> {
     }
     let mut group_map: HashMap<SmallVec<[u8; 32]>, usize> = HashMap::default();
     let mut group_li: GroupValueLi = Vec::with_capacity(seed_part_li.len());
+    let mut datum_li: Vec<Datum<'_>> = Vec::with_capacity(dense.len());
+    let mut raw_buf = SmallVec::<[u8; 64]>::new();
     for (value, state) in &seed_part_li {
+      // The partition hash must stay on the canonical row-key encoding so a
+      // seed group lands where its spilled rows were written.
       group_part_salted(value, &dense, out.salt, &mut key_buf)?;
+      // The group-table key, in contrast, must match what a folded spill row
+      // computes, or an equal row would form a duplicate group.
+      datum_li.clear();
+      datum_li.extend(value.iter().map(OwnedDatum::as_datum));
+      encode_group_key_into_small(&datum_li, &dense, &mut key_buf, &mut raw_buf)?;
       group_map.insert(key_buf.clone(), group_li.len());
       group_li.push((value.clone(), state.clone()));
     }
@@ -68,6 +77,7 @@ impl<B: KvClient> AggregateExec<B> {
       set: &out.set,
       key_buf: SmallVec::new(),
       distinct_buf: SmallVec::new(),
+      raw_buf: SmallVec::new(),
     };
     let mut overflow = false;
     for reader in &mut reader_li {

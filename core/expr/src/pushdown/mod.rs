@@ -42,6 +42,8 @@ pub struct ColumnHint {
   pub numeric_scale: Option<u16>,
   /// Text collation class.
   pub collation: CollationHint,
+  /// Whether the column rejects `NULL`.
+  pub not_null: bool,
 }
 
 impl ColumnHint {
@@ -53,6 +55,7 @@ impl ColumnHint {
       numeric_prec: None,
       numeric_scale: None,
       collation: CollationHint::C,
+      not_null: false,
     }
   }
 
@@ -64,7 +67,16 @@ impl ColumnHint {
       numeric_prec: Some(prec),
       numeric_scale: Some(scale),
       collation: CollationHint::C,
+      not_null: false,
     }
+  }
+
+  /// Marks a column that rejects `NULL`.
+  #[inline]
+  #[must_use]
+  pub const fn with_not_null(mut self) -> Self {
+    self.not_null = true;
+    self
   }
 
   /// Whether this slot can reach TiKV without exceeding its decimal domain.
@@ -79,6 +91,20 @@ impl ColumnHint {
   }
 }
 
+/// One literal value already bound into a parameter slot.
+///
+/// The coprocessor compiler can inline these values verbatim, so the pushdown
+/// classifier and the compiler agree on the exact bytes sent to TiKV.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParamValue<'a> {
+  /// A character string already bound to its parameter slot.
+  Text(&'a str),
+  /// A binary string already bound to its parameter slot.
+  Bytea(&'a [u8]),
+  /// A decimal literal in source notation.
+  Numeric(&'a str),
+}
+
 /// Schema facts for the expression's column and parameter slots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SchemaHint<'a> {
@@ -86,13 +112,36 @@ pub struct SchemaHint<'a> {
   col_li: &'a [ColumnHint],
   /// Parameter slot hints.
   param_li: &'a [ColumnHint],
+  /// Bound literal values of parameter slots, empty when none are known.
+  param_value_li: &'a [Option<ParamValue<'a>>],
 }
 
 impl<'a> SchemaHint<'a> {
-  /// Builds hints over column and parameter slots.
+  /// Builds hints over column and parameter slots with no bound values.
+  ///
+  /// A parameter without a bound value stays local, so callers that only know
+  /// types keep using this constructor.
   #[inline]
   pub const fn new(col_li: &'a [ColumnHint], param_li: &'a [ColumnHint]) -> Self {
-    Self { col_li, param_li }
+    Self {
+      col_li,
+      param_li,
+      param_value_li: &[],
+    }
+  }
+
+  /// Builds hints over column slots, parameter slots and their bound values.
+  #[inline]
+  pub const fn with_param_value(
+    col_li: &'a [ColumnHint],
+    param_li: &'a [ColumnHint],
+    param_value_li: &'a [Option<ParamValue<'a>>],
+  ) -> Self {
+    Self {
+      col_li,
+      param_li,
+      param_value_li,
+    }
   }
 
   /// Builds hints with empty slot tables.
@@ -101,6 +150,7 @@ impl<'a> SchemaHint<'a> {
     Self {
       col_li: &[],
       param_li: &[],
+      param_value_li: &[],
     }
   }
 
@@ -114,6 +164,12 @@ impl<'a> SchemaHint<'a> {
   #[inline]
   pub fn param(&self, slot: u32) -> Option<ColumnHint> {
     self.param_li.get(slot as usize).copied()
+  }
+
+  /// Bound literal value of parameter slot `slot`, if it is already known.
+  #[inline]
+  pub fn param_value(&self, slot: u32) -> Option<ParamValue<'a>> {
+    self.param_value_li.get(slot as usize).copied().flatten()
   }
 }
 

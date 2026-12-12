@@ -6,6 +6,7 @@ pub mod elide;
 pub mod index;
 pub mod join;
 pub mod keyrange;
+pub mod param_hint;
 pub mod pipeline;
 pub mod prune;
 pub mod read;
@@ -24,6 +25,7 @@ pub use keyrange::{
   intersect_list, literal_key_bytes, normalize, prune_scan, register_scope_col, scope_prefix,
   scope_range,
 };
+pub use param_hint::param_schema_hint;
 pub use pipeline::{
   DEFAULT_NDV, DEFAULT_POINT_SELECTIVITY, DEFAULT_ROW_CNT, JoinRel, OptimizerPipeline,
 };

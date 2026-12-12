@@ -4,11 +4,12 @@ use std::cell::RefCell;
 
 use anydb_base::SqlType;
 use anydb_expr::{
-  BinaryOp, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, SchemaHint, UnaryOp, is_tikv_pushable,
+  BinaryOp, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, ParamValue, SchemaHint, UnaryOp,
+  is_tikv_pushable,
 };
 use anydb_kv::{KvError, KvResult, wider_sql_type};
 use anydb_kv_proto::tipb::{self, ExprType, ScalarFuncSig};
-use anydb_tuple::encode_i64;
+use anydb_tuple::{encode_decimal, encode_i64};
 
 use crate::{
   Kind, KindMemo, column_ref, family_type, float_literal, infer_kind, int_literal, literal,
@@ -344,10 +345,28 @@ fn compile_node(
       };
       func_expr(*func, wire_kind(kind), kind, arg_expr_li)
     }
-    ExprNode::Int128(_) | ExprNode::Uint128(_) | ExprNode::Param(_) => {
+    ExprNode::Param(slot) => compile_param(schema.param_value(*slot)),
+    ExprNode::Int128(_) | ExprNode::Uint128(_) => {
       Err(KvError::Coprocessor("expression cannot be pushed to tikv"))
     }
   }
+}
+
+/// Inlines one bound parameter value as a typed TiPB literal.
+fn compile_param(value: Option<ParamValue<'_>>) -> KvResult<tipb::Expr> {
+  let value = value.ok_or(KvError::Coprocessor(
+    "parameter value is not available for pushdown",
+  ))?;
+  Ok(match value {
+    ParamValue::Text(text) => text_literal(text),
+    ParamValue::Bytea(raw) => literal(ExprType::Bytes, raw.to_vec(), SqlType::Bytea),
+    ParamValue::Numeric(text) => {
+      let mut raw = Vec::new();
+      encode_decimal(text.as_bytes(), &mut raw)
+        .map_err(|_| KvError::Coprocessor("decimal literal exceeds the TiKV domain"))?;
+      literal(ExprType::MysqlDecimal, raw, SqlType::Numeric)
+    }
+  })
 }
 
 /// Maps one binary operator to its typed TiPB scalar signature.
@@ -684,6 +703,42 @@ pub(super) fn func_expr(
     )),
     // `bit_length` counts raw bytes, matching the local UTF-8 byte semantics.
     FuncId::BitLength => Ok(scalar(ScalarFuncSig::BitLength, SqlType::Int4, arg_expr_li)),
+    // The byte-wise variants map ASCII only, matching PostgreSQL's C
+    // collation; locale-aware case folding stays local.
+    FuncId::Lower => Ok(scalar(ScalarFuncSig::Lower, SqlType::Text, arg_expr_li)),
+    FuncId::Upper => Ok(scalar(ScalarFuncSig::Upper, SqlType::Text, arg_expr_li)),
+    // `length` and its aliases count characters in PostgreSQL, so they use the
+    // UTF-8 variant instead of the byte-counting `Length`.
+    FuncId::Length | FuncId::CharLength | FuncId::CharacterLength => Ok(scalar(
+      ScalarFuncSig::CharLengthUtf8,
+      SqlType::Int4,
+      arg_expr_li,
+    )),
+    FuncId::OctetLength => Ok(scalar(ScalarFuncSig::Length, SqlType::Int4, arg_expr_li)),
+    FuncId::Substr | FuncId::Substring => {
+      let sig = if arg_expr_li.len() == 3 {
+        ScalarFuncSig::Substring3ArgsUtf8
+      } else {
+        ScalarFuncSig::Substring2ArgsUtf8
+      };
+      Ok(scalar(sig, SqlType::Text, arg_expr_li))
+    }
+    // `position(needle in haystack)` already carries the needle first, like
+    // TiKV's `locate(substr, str)`.
+    FuncId::Position => Ok(scalar(
+      ScalarFuncSig::Locate2ArgsUtf8,
+      SqlType::Int4,
+      arg_expr_li,
+    )),
+    FuncId::Strpos => {
+      // The function form puts the haystack first; `locate` wants the needle.
+      arg_expr_li.swap(0, 1);
+      Ok(scalar(
+        ScalarFuncSig::Locate2ArgsUtf8,
+        SqlType::Int4,
+        arg_expr_li,
+      ))
+    }
     _ => Err(KvError::Coprocessor("unsupported scalar function")),
   }
 }

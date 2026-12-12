@@ -572,3 +572,50 @@ fn vector_top_n_accepts_the_default_sort_direction() -> Result<(), Error> {
   assert!(detect_vector_top_n(&plan.as_ref(), &[key], Some(5)).is_some());
   Ok(())
 }
+
+#[test]
+fn top_n_accepts_any_null_placement_only_for_a_not_null_key() -> Result<(), Error> {
+  for not_null in [false, true] {
+    let mut plan = PlanIr::new();
+    let col = expr(&mut plan, ExprNode::Column(0), SqlType::Int8)?;
+    let scan = build_scan(&mut plan, 1, None)?;
+    // Ascending order naturally places NULLs first; the query asks for last.
+    let key = plan.push_sort_key(SortKey {
+      expr: col,
+      dir: SortDir::Asc,
+      null_order: NullOrder::Last,
+    })?;
+    let sort = plan.push_node(PlanNode::Sort {
+      input: scan,
+      key_li: key..key.saturating_add(1),
+    })?;
+    let limit = expr(&mut plan, ExprNode::Int8(3), SqlType::Int8)?;
+    let root = plan.push_node(PlanNode::Limit {
+      input: sort,
+      limit: Some(limit),
+      offset: None,
+    })?;
+    let plan = plan.with_root(root);
+    let hint = if not_null {
+      ColumnHint::new(SqlType::Int8).with_not_null()
+    } else {
+      ColumnHint::new(SqlType::Int8)
+    };
+    let ctx = SplitterCtx {
+      col_hint_li: vec![hint],
+      ..SplitterCtx::default()
+    };
+    let split = split_plan(&plan, ctx)?;
+    let has_topn = split
+      .exec_li
+      .iter()
+      .any(|exec| matches!(exec, TiKvExec::TopN { .. }));
+    assert_eq!(has_topn, not_null);
+    // A nullable key cannot ignore the requested placement, so it sorts locally.
+    assert_eq!(
+      split.has_local(|local| matches!(local, LocalExec::Sort)),
+      !not_null
+    );
+  }
+  Ok(())
+}

@@ -9,10 +9,10 @@ use std::error::Error;
 use anydb_base::SqlType;
 use anydb_copr::compile_expr_ir;
 use anydb_expr::{
-  BinaryOp, ColumnHint, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, SchemaHint,
+  BinaryOp, ColumnHint, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, ParamValue, SchemaHint,
   TiKvPushdownPolicy, UnaryOp, is_tikv_pushable,
 };
-use anydb_kv_proto::tipb::ScalarFuncSig;
+use anydb_kv_proto::tipb::{ExprType, ScalarFuncSig};
 
 /// Asserts the classifier accepts the expression and the compiler lowers it.
 fn assert_pushable(node_li: &[ExprNode], arg_li: &[ExprId], root: ExprId, col_li: &[ColumnHint]) {
@@ -621,4 +621,112 @@ fn released_builtins_lower_to_tipb() {
     },
   ];
   assert_pushable(&abs, &[ExprId(0)], ExprId(1), &numeric_hint);
+}
+
+#[test]
+fn bound_parameter_lowers_to_a_typed_literal() {
+  let text_hint = [ColumnHint::new(SqlType::Text)];
+  let text_value = [Some(ParamValue::Text("abc"))];
+  let ir = ExprIr::from_node_li(&[ExprNode::Param(0)]);
+  let hint = SchemaHint::with_param_value(&[], &text_hint, &text_value);
+  assert!(!is_tikv_pushable(&ir, ExprId(0), &hint, EvalPolicy::PG).is_local());
+  let expr = compile_expr_ir(&ir, ExprId(0), &hint, EvalPolicy::PG).expect("text parameter");
+  assert_eq!(expr.tp, ExprType::String as i32);
+  assert_eq!(expr.val, b"abc");
+
+  let numeric_hint = [ColumnHint::numeric(20, 4)];
+  let numeric_value = [Some(ParamValue::Numeric("123.4500"))];
+  let ir = ExprIr::from_node_li(&[ExprNode::Param(0)]);
+  let hint = SchemaHint::with_param_value(&[], &numeric_hint, &numeric_value);
+  let expr = compile_expr_ir(&ir, ExprId(0), &hint, EvalPolicy::PG).expect("decimal parameter");
+  assert_eq!(expr.tp, ExprType::MysqlDecimal as i32);
+  assert!(!expr.val.is_empty());
+
+  let bytea_hint = [ColumnHint::new(SqlType::Bytea)];
+  let bytea_value = [Some(ParamValue::Bytea(&[7, 8]))];
+  let ir = ExprIr::from_node_li(&[ExprNode::Param(0)]);
+  let hint = SchemaHint::with_param_value(&[], &bytea_hint, &bytea_value);
+  let expr = compile_expr_ir(&ir, ExprId(0), &hint, EvalPolicy::PG).expect("bytea parameter");
+  assert_eq!(expr.tp, ExprType::Bytes as i32);
+  assert_eq!(expr.val, [7, 8]);
+}
+
+#[test]
+fn text_builtin_lowers_to_utf8_signature() {
+  let text_hint = [ColumnHint::new(SqlType::Text)];
+  let one_arg = [ExprId(0)];
+  for (id, sig) in [
+    (FuncId::Lower, ScalarFuncSig::Lower),
+    (FuncId::Upper, ScalarFuncSig::Upper),
+    (FuncId::Length, ScalarFuncSig::CharLengthUtf8),
+    (FuncId::OctetLength, ScalarFuncSig::Length),
+  ] {
+    let node_li = [ExprNode::Column(0), ExprNode::FuncCall { id, arg_li: 0..1 }];
+    assert_signature(&node_li, &one_arg, ExprId(1), &text_hint, sig);
+  }
+
+  let two_hint = [
+    ColumnHint::new(SqlType::Text),
+    ColumnHint::new(SqlType::Text),
+  ];
+  let two_arg = [ExprId(0), ExprId(1)];
+  for id in [FuncId::Position, FuncId::Strpos] {
+    let node_li = [
+      ExprNode::Column(0),
+      ExprNode::Column(1),
+      ExprNode::FuncCall { id, arg_li: 0..2 },
+    ];
+    assert_signature(
+      &node_li,
+      &two_arg,
+      ExprId(2),
+      &two_hint,
+      ScalarFuncSig::Locate2ArgsUtf8,
+    );
+  }
+
+  let substring = [
+    ExprNode::Column(0),
+    ExprNode::Int4(2),
+    ExprNode::Int4(3),
+    ExprNode::FuncCall {
+      id: FuncId::Substring,
+      arg_li: 0..3,
+    },
+  ];
+  assert_signature(
+    &substring,
+    &[ExprId(0), ExprId(1), ExprId(2)],
+    ExprId(3),
+    &text_hint,
+    ScalarFuncSig::Substring3ArgsUtf8,
+  );
+}
+
+#[test]
+fn substring_with_a_negative_or_variable_start_stays_local() {
+  let text_hint = [ColumnHint::new(SqlType::Text)];
+  let negative = [
+    ExprNode::Column(0),
+    ExprNode::Int4(-1),
+    ExprNode::FuncCall {
+      id: FuncId::Substr,
+      arg_li: 0..2,
+    },
+  ];
+  assert_local(&negative, ExprId(2), &text_hint);
+
+  let variable_hint = [
+    ColumnHint::new(SqlType::Text),
+    ColumnHint::new(SqlType::Int4),
+  ];
+  let variable = [
+    ExprNode::Column(0),
+    ExprNode::Column(1),
+    ExprNode::FuncCall {
+      id: FuncId::Substring,
+      arg_li: 0..2,
+    },
+  ];
+  assert_local(&variable, ExprId(2), &variable_hint);
 }

@@ -9,7 +9,7 @@ use core::ops::Range;
 use anydb_base::SqlType;
 
 use super::{
-  CollationHint, ColumnHint, PushdownGuard, SchemaHint, TiKvPushdownPolicy,
+  CollationHint, ColumnHint, ParamValue, PushdownGuard, SchemaHint, TiKvPushdownPolicy,
   kind::{
     COMPARE_TEXT, column_supported, comparison_class, integer_fits_f64, is_float, is_integer,
     is_text, is_unsigned_integer, merge_bound, merge_collation, merge_kind, numeric_bound_safe,
@@ -114,13 +114,7 @@ pub(super) fn evaluate(
     // UUID values are encoded as opaque blobs, which TiKV compares exactly.
     ExprNode::Uuid(_) => NodeInfo::leaf(Some(SqlType::Uuid), TiKvPushdownPolicy::ExactPushable),
     ExprNode::Column(slot) => column_info(hint.column(*slot), eval_policy),
-    ExprNode::Param(slot) => {
-      let info = column_info(hint.param(*slot), eval_policy);
-      NodeInfo {
-        policy: TiKvPushdownPolicy::LocalOnly,
-        ..info
-      }
-    }
+    ExprNode::Param(slot) => param_info(hint.param(*slot), hint.param_value(*slot), eval_policy),
     ExprNode::Unary { op, arg } => unary_info(*op, child_info(memo, *arg), eval_policy),
     ExprNode::Binary { op, left, right } => binary_info(
       *op,
@@ -390,6 +384,50 @@ fn float_leaf(kind: SqlType, value: f64) -> NodeInfo {
     TiKvPushdownPolicy::ExactPushable
   };
   NodeInfo::leaf(Some(kind), policy)
+}
+
+/// Facts for a parameter slot.
+///
+/// A parameter whose declared type is complete and whose value is already
+/// bound is a constant the coprocessor can inline. A runtime parameter or one
+/// whose value family disagrees with its declared type stays local; no zero or
+/// placeholder value is ever fabricated.
+fn param_info(
+  hint: Option<ColumnHint>,
+  value: Option<ParamValue<'_>>,
+  eval_policy: EvalPolicy,
+) -> NodeInfo {
+  let Some(hint) = hint else {
+    return NodeInfo::LOCAL;
+  };
+  let base = column_info(Some(hint), eval_policy);
+  let Some(value) = value.filter(|value| param_value_matches(*value, hint, eval_policy)) else {
+    return NodeInfo {
+      policy: TiKvPushdownPolicy::LocalOnly,
+      ..base
+    };
+  };
+  NodeInfo {
+    policy: TiKvPushdownPolicy::ExactPushable,
+    tail_escape: match value {
+      ParamValue::Text(text) => has_tail_escape(text),
+      ParamValue::Bytea(_) | ParamValue::Numeric(_) => true,
+    },
+    ..base
+  }
+}
+
+/// Whether one bound value belongs to the declared parameter family.
+fn param_value_matches(value: ParamValue<'_>, hint: ColumnHint, eval_policy: EvalPolicy) -> bool {
+  match value {
+    // Oracle turns an empty string into `NULL`, so the value is not a plain
+    // constant there.
+    ParamValue::Text(text) => {
+      is_text(Some(hint.kind)) && !(eval_policy.empty_str_is_null && text.is_empty())
+    }
+    ParamValue::Bytea(_) => hint.kind == SqlType::Bytea,
+    ParamValue::Numeric(_) => hint.kind == SqlType::Numeric && hint.is_numeric_pushable(),
+  }
 }
 
 /// Facts for a column slot.
