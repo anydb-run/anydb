@@ -35,7 +35,7 @@ bigdecimal = "0.4.11"
 phf = { version = "0.14.0", features = ["macros"] }
 thiserror = "2.0.21"
 hio = { workspace = true, features = ["sync"] }
-jiff = "1.1.0"
+jiff = "1.1.1"
 
 [dev-dependencies]
 anydb_pg_binder.workspace = true

@@ -17,8 +17,7 @@ use rustls::{
     verify_server_cert_signed_by_trust_anchor,
   },
   crypto::{
-    CryptoProvider, WebPkiSupportedAlgorithms, ring::default_provider, verify_tls12_signature,
-    verify_tls13_signature,
+    CryptoProvider, WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature,
   },
   pki_types::{CertificateDer, ServerName, UnixTime},
   server::ParsedCertificate,
@@ -32,12 +31,12 @@ use crate::error::{Error, Result};
 /// post-quantum-capable aws-lc-rs backend, which this build does not compile.
 /// Installing the ring provider once keeps every configuration bound to the
 /// backend this crate enables.
-#[expect(
-  deprecated,
-  reason = "ring is the only TLS backend compiled into this build"
-)]
 pub(crate) fn ensure_crypto_provider() {
-  let _ = CryptoProvider::install_default(default_provider());
+  #[expect(
+    deprecated,
+    reason = "ring is the only TLS backend compiled into this build"
+  )]
+  let _ = CryptoProvider::install_default(rustls::crypto::ring::default_provider());
 }
 
 /// Starts a client configuration on the process TLS provider.

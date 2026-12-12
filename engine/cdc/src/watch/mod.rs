@@ -278,6 +278,8 @@ struct WatchSub {
   kind: WatchKind,
 }
 
+type WatchRx = AsyncRx<spsc::Ring<WatchEvent>>;
+
 /// Bounded receive endpoint of one worker core produced by [`ChangeWatcher::split`].
 ///
 /// The endpoint owns one single-producer ring, so a topology launcher can hand
@@ -286,7 +288,41 @@ struct WatchSub {
 pub struct WatchWorker {
   core: usize,
   origin_core: usize,
-  rx: RefCell<AsyncRx<spsc::Ring<WatchEvent>>>,
+  rx: RefCell<Option<WatchRx>>,
+}
+
+/// Temporarily moves the receiver out of its cell so `recv` can hold `&mut`
+/// across the await without keeping a `RefCell` borrow alive.
+///
+/// The receiver returns to the cell when this guard drops, including when the
+/// caller cancels the receive future.
+struct RxGuard<'a> {
+  slot: &'a RefCell<Option<WatchRx>>,
+  rx: Option<WatchRx>,
+}
+
+impl<'a> RxGuard<'a> {
+  /// Takes the receiver out of `slot`.
+  fn take(slot: &'a RefCell<Option<WatchRx>>) -> Self {
+    Self {
+      slot,
+      rx: slot.borrow_mut().take(),
+    }
+  }
+
+  /// Receives one event through the moved receiver.
+  async fn recv(&mut self) -> CoreResult<WatchEvent, RecvErr> {
+    match self.rx.as_mut() {
+      Some(rx) => rx.recv().await,
+      None => Err(RecvErr),
+    }
+  }
+}
+
+impl Drop for RxGuard<'_> {
+  fn drop(&mut self) {
+    *self.slot.borrow_mut() = self.rx.take();
+  }
 }
 
 impl WatchWorker {
@@ -308,19 +344,23 @@ impl WatchWorker {
   ///
   /// Returns [`RecvErr::Closed`] once the router dropped every sender.
   pub async fn recv(&self) -> CoreResult<WatchEvent, RecvErr> {
-    self.rx.borrow_mut().recv().await
+    let mut guard = RxGuard::take(&self.rx);
+    guard.recv().await
   }
 
   /// Drains up to `max` events delivered to this core and returns how many
   /// events the local ring held.
   pub fn drain(&self, out_li: &mut Vec<WatchEvent>, max: usize) -> usize {
-    self.rx.borrow().try_recv_batch(out_li, max)
+    match self.rx.borrow().as_ref() {
+      Some(rx) => rx.try_recv_batch(out_li, max),
+      None => 0,
+    }
   }
 
   /// Whether this core has a queued event.
   #[inline]
   pub fn has_pending(&self) -> bool {
-    !self.rx.borrow().is_empty()
+    self.rx.borrow().as_ref().is_some_and(|rx| !rx.is_empty())
   }
 }
 

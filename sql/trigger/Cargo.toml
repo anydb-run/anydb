@@ -22,6 +22,6 @@ anydb_catalog.workspace = true
 anydb_frame.workspace = true
 anydb_sql_dialect.workspace = true
 thiserror = "2.0.21"
-jiff = "1.1.0"
+jiff = "1.1.1"
 uuid = "1.29.3"
 

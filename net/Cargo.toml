@@ -33,7 +33,7 @@ hipstr = "0.8.2"
 ihash = "0.2.5"
 log = "0.4.35"
 ring = "0.17.14"
-rustls = { version = "0.23.48", default-features = false, features = [
+rustls = { version = "0.23.49", default-features = false, features = [
   "ring",
   "std",
   "tls12"
@@ -45,4 +45,4 @@ thiserror = "2.0.21"
 ctor = "1.0.14"
 hio = { workspace = true, features = ["idle"] }
 log_init = "0.1.40"
-rcgen = { version = "0.14.10", default-features = false, features = ["ring"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["ring"] }

@@ -119,7 +119,7 @@ impl<W: RemoteWake> ChangeWatcher<W> {
         worker_li.push(WatchWorker {
           core,
           origin_core,
-          rx: RefCell::new(rx),
+          rx: RefCell::new(Some(rx)),
         });
       }
     }

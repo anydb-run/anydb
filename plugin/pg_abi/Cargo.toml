@@ -28,4 +28,4 @@ uuid = { version = "1.29.3", default-features = false }
 hio_sync.workspace = true
 
 [build-dependencies]
-cc = "1.13.0"
+cc = "1.14.0"

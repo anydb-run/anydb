@@ -41,8 +41,8 @@ anydb_sql_dialect.workspace = true
 anydb_tenant.workspace = true
 hio = { workspace = true, features = ["mock"] }
 hio_tls.workspace = true
-rcgen = { version = "0.14.10", default-features = false, features = ["ring"] }
-rustls = { version = "0.23.48", default-features = false, features = [
+rcgen = { version = "0.14.12", default-features = false, features = ["ring"] }
+rustls = { version = "0.23.49", default-features = false, features = [
   "ring",
   "std",
   "tls12"
