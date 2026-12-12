@@ -977,7 +977,6 @@ dependencies = [
  "anydb_store",
  "anydb_tenant",
  "anydb_tuple",
- "fastrand",
  "hio",
  "hio_buf",
  "hio_mesh",

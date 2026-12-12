@@ -1,4 +1,4 @@
-//! End-to-end compatibility suite matching `base0_kv` / `site_db_kv` Valkey 9 needs.
+//! End-to-end compatibility suite for the base0 Valkey 9 client workloads.
 
 use hio_buf::LocalBufMut;
 mod support;
@@ -449,14 +449,11 @@ end)
 }
 
 #[hio::test]
-async fn real_base0_kv_gen_lua_smoke() {
-  let base0_lua = Path::new("/Users/z/rs/db/base0/base0_kv/src/kv_gen.lua");
-  let site_lua = Path::new("/Users/z/rs/db/base0/site_db_kv/src/kv_gen.lua");
-  if !base0_lua.exists() || !site_lua.exists() {
-    return;
-  }
-  let base0_src = read_file(base0_lua).expect("read base0 kv_gen.lua");
-  let site_src = read_file(site_lua).expect("read site_db kv_gen.lua");
+async fn real_base0_lua_workload_smoke() {
+  let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+  let base0_src = read_file(fixture_dir.join("base0.lua")).expect("read tests/fixtures/base0.lua");
+  let site_src =
+    read_file(fixture_dir.join("site_db.lua")).expect("read tests/fixtures/site_db.lua");
 
   let server = mock_server();
   let mut s = default_session(&server, RespVersion::Resp3, 1).await;

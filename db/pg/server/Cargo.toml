@@ -18,7 +18,6 @@ workspace = true
 # as `hio::time`, so the feature-complete `hio` dependency below covers it.
 hio = { workspace = true, default-features = false, features = ["tcp", "sync"] }
 hio_buf.workspace = true
-fastrand = "2.5.0"
 hipstr = "0.8.2"
 ihash = "0.2.5"
 log = { version = "0.4.35", features = ["kv"] }

@@ -1,3 +1,2 @@
-# Bind-mounted data: docker/pg/docker-compose.yml puts the PostgreSQL Unix
-# socket directory under docker/data/pg/socket.
-/data/
+# Named volumes hold the local cluster data, so this directory has no
+# generated files to ignore.
