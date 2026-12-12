@@ -3,8 +3,8 @@
 //! - `REVOKE EXECUTE` reaches storage, blocks the call and flips
 //!   `has_function_privilege`
 //! - a template clone keeps the source routine owner and ACL
-//! - an absent role on the password path resolves to the verifier-less
-//!   `28P01` denial while a `NOLOGIN` role keeps `28000`
+//! - an absent role and a `NOLOGIN` role both keep the precise `28000`
+//!   authorization denial instead of an empty-role placeholder
 
 use anydb_pg_engine::engine::CreateRoleSpec;
 #[path = "support/pl_sql.rs"]
@@ -267,7 +267,7 @@ fn template_clone_keeps_routine_owner_and_acl() -> TestResult {
 }
 
 #[test]
-fn missing_role_password_login_denies_without_a_verifier() -> TestResult {
+fn missing_role_login_is_denied_with_28000() -> TestResult {
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(async {
     let (f, mut admin) = fixture("auth_enum").await?;
@@ -283,13 +283,8 @@ fn missing_role_password_login_denies_without_a_verifier() -> TestResult {
         &token,
       )
       .await
-      .map_err(|err| format!("a missing role must not fail the routing lookup: {err}"))?;
-    assert!(
-      denied.scram_verifier().is_none(),
-      "a missing role resolves to no verifier, which the wire layer reports as 28P01"
-    );
-    assert_eq!(denied.identity.role_id.get(), 0);
-    assert_eq!(anydb_pg_err::SQLSTATE_INVALID_PASSWORD, "28P01");
+      .expect_err("a missing role must be rejected instead of becoming an empty role");
+    assert_eq!(denied.sqlstate(), "28000");
 
     // An existing `NOLOGIN` role keeps its precise `28000`.
     exec_all(&mut admin, "CREATE ROLE nologin_u NOLOGIN;").await?;

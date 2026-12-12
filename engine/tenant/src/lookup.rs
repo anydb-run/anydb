@@ -186,9 +186,12 @@ pub(crate) fn build_lookup(
       tenant_id: meta.tenant_id,
     });
   }
+  // A role is a single-tenant row: the name index is already scoped to this
+  // tenant, and the tenant id is rechecked so a snapshot mix-up can never
+  // authorize a foreign role.
   let role = entry
     .role(req.engine, role_name)
-    .filter(|role| role.can_login)
+    .filter(|role| role.tenant_id == meta.tenant_id && role.can_login)
     .ok_or(Error::RoleNotAuthorized)?;
   // A platform binding may widen the engine-local role scope, never narrow it:
   // `RoleScope` orders the cluster superuser first. The binding is keyed by the
