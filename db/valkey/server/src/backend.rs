@@ -93,14 +93,21 @@ where
 }
 
 /// Releases one pin under `key`, removing the slot once no holder remains.
-fn decrement_slot<K, B>(map: &mut HashMap<K, BlockedQueueSlot<B>>, key: K)
+///
+/// The pin belongs to the exact engine that took it: a rotation replaces the
+/// slot with a fresh engine under the same logical key, so a retired waiter
+/// must not decrement the new engine's pin.
+fn decrement_slot<K, B>(map: &mut HashMap<K, BlockedQueueSlot<B>>, key: K, queue: &QueueHandle<B>)
 where
   K: Hash + Eq,
   B: KvClient + 'static,
 {
-  let Some((_, cnt)) = map.get_mut(&key) else {
+  let Some((held, cnt)) = map.get_mut(&key) else {
     return;
   };
+  if !Rc::ptr_eq(held, queue) {
+    return;
+  }
   *cnt = cnt.saturating_sub(1);
   if *cnt == 0 {
     map.remove(&key);
@@ -481,8 +488,10 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
       .blocked_phys_map
       .borrow_mut()
       .remove(&(queue.tenant_id(), queue.phys_db()));
-    // The waiter rechecks after the wake; a fresh queue bound to the latest
-    // physical range is created on its next lookup.
+    // The waiter must reopen a fresh queue bound to the latest physical range
+    // instead of re-parking on the retired engine the wake pump can no longer
+    // reach, so mark the binding stale before resolving its wake.
+    queue.mark_binding_stale();
     let _ = queue.wake_all_blocked();
   }
 
@@ -605,9 +614,14 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
   ///
   /// Every blocked client holds its own pin, so one waiter leaving never
   /// removes the engine another waiter still depends on.
-  pub(crate) fn unpin_blocked_queue(&self, key: StoreKey, phys_key: PhysKey) {
-    decrement_slot(&mut self.blocked_queue_map.borrow_mut(), key);
-    decrement_slot(&mut self.blocked_phys_map.borrow_mut(), phys_key);
+  pub(crate) fn unpin_blocked_queue(
+    &self,
+    key: StoreKey,
+    phys_key: PhysKey,
+    queue: &QueueHandle<B>,
+  ) {
+    decrement_slot(&mut self.blocked_queue_map.borrow_mut(), key, queue);
+    decrement_slot(&mut self.blocked_phys_map.borrow_mut(), phys_key, queue);
   }
 
   /// Returns the long-lived [`JsonEngine`] of `(tenant_id, db_id)`.
@@ -677,6 +691,7 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
       backend: self,
       logical_key,
       phys_key,
+      queue: Rc::clone(queue),
     }
   }
 

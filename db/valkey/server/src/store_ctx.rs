@@ -1,11 +1,14 @@
 //! Command context binding one data command to its backend and session state.
 
-use core::cell::{Cell, RefCell};
-use std::rc::Rc;
+use core::{
+  cell::{Cell, RefCell},
+  time::Duration,
+};
+use std::{rc::Rc, time::Instant};
 
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv::KvClient;
-use anydb_valkey_queue::{Result as QueueResult, ValkeyQueue};
+use anydb_valkey_queue::{Error as QueueError, Result as QueueResult, ValkeyQueue};
 use anydb_valkey_store::{Result as StoreResult, ValkeyStore};
 
 use crate::{
@@ -117,6 +120,40 @@ impl<'a, B: KvClient + 'static> StoreCtx<'a, B> {
     self.backend.open_queue(self.tenant_id, self.db_id)
   }
 
+  /// Runs one blocking queue operation and rebinds it after a rotation.
+  ///
+  /// A rotation or flush drops the engine and unpins it from the backend while
+  /// the blocked command still holds the retired `Rc`, so the wake pump can no
+  /// longer reach its waiter. Reopening the engine and keeping the original
+  /// absolute deadline makes the command observe the new physical range
+  /// instead of parking until the client timeout.
+  pub(crate) async fn block_queue_run<T, F>(
+    &self,
+    timeout: Option<Duration>,
+    is_write: bool,
+    mut run: F,
+  ) -> QueueResult<T>
+  where
+    F: AsyncFnMut(QueueHandle<B>, Option<Duration>) -> QueueResult<T>,
+  {
+    let started = Instant::now();
+    loop {
+      let queue = self.open_queue()?;
+      let guard = self.block_guard_queue(&queue);
+      let left = remaining_timeout(timeout, started);
+      let result = run(queue, left).await;
+      drop(guard);
+      if matches!(result, Err(QueueError::StaleBinding)) {
+        self
+          .refresh_epoch(is_write)
+          .await
+          .map_err(QueueError::from)?;
+        continue;
+      }
+      return result;
+    }
+  }
+
   /// Accumulates one signed logical payload byte change.
   #[inline]
   pub(crate) fn add_logical(&self, delta: i64) {
@@ -188,6 +225,8 @@ pub(crate) struct BlockedGuard<'a, B: KvClient + 'static> {
   pub(crate) backend: &'a ValkeyBackend<B>,
   pub(crate) logical_key: StoreKey,
   pub(crate) phys_key: PhysKey,
+  /// Exact engine that took the pin, so a swapped-in engine keeps its own pin.
+  pub(crate) queue: QueueHandle<B>,
 }
 
 impl<B: KvClient + 'static> Drop for BlockedGuard<'_, B> {
@@ -198,6 +237,19 @@ impl<B: KvClient + 'static> Drop for BlockedGuard<'_, B> {
       .set(self.backend.blocked_client.get().saturating_sub(1));
     self
       .backend
-      .unpin_blocked_queue(self.logical_key, self.phys_key);
+      .unpin_blocked_queue(self.logical_key, self.phys_key, &self.queue);
   }
+}
+
+/// Remaining client budget of one rebinding attempt.
+///
+/// A finite client timeout must stay finite across rotations: a fully spent
+/// budget becomes the smallest positive duration so the engine observes an
+/// already-elapsed deadline instead of treating `Some(0)` as "block forever".
+fn remaining_timeout(timeout: Option<Duration>, started: Instant) -> Option<Duration> {
+  timeout.filter(|dur| !dur.is_zero()).map(|dur| {
+    dur
+      .saturating_sub(started.elapsed())
+      .max(Duration::from_nanos(1))
+  })
 }

@@ -1,20 +1,21 @@
 //! Valkey key-space and container command dispatch over [`ValkeyStore`].
 
 use core::result::Result as CoreResult;
+use std::str;
 
 use anydb_base::DatabaseId;
 use anydb_kv::KvClient;
 use anydb_valkey_queue::Error as QueueError;
 use anydb_valkey_store::{
-  Error as StoreError, KEY_HASH_LEN, MoveCfg, ScanCfg, ScanCursor, ValkeyStore, ValkeyType,
+  Error as StoreError, MoveCfg, ScanCfg, ScanCursor, ValkeyStore, ValkeyType,
 };
 use ihash::{HashSet, HashSetExt};
 
 use crate::{
   command_key_meta::{cmd_dump, cmd_memory, cmd_object, cmd_restore},
   command_store::{
-    DB_INDEX_RANGE, arity_err, cursor_decode, cursor_text, integer_reply, open, open_hook,
-    parse_i64, parse_positive_count, queue_err, store_err, syntax_err,
+    DB_INDEX_RANGE, arity_err, cursor_text, integer_reply, open, open_hook, parse_i64,
+    parse_positive_count, queue_err, store_err, syntax_err,
   },
   error::Result,
   reply::ReplySink,
@@ -375,10 +376,15 @@ async fn cmd_scan<B: KvClient + 'static>(
       Err(err) => return store_err(sink, err),
     },
   };
-  let next = if page.cursor.is_start() {
-    b"0".to_vec()
-  } else {
-    cursor_text(&[&page.cursor.hash8, &page.cursor.key])
+  let next = match page.cursor {
+    ScanCursor::Start | ScanCursor::BucketStart => b"0".to_vec(),
+    // Bucket-aligned scans expose one decimal 64-bit cursor, as every client
+    // driver parses the reply with an unsigned-integer decoder.
+    ScanCursor::AfterBucket { hash8 } => u64::from_be_bytes(hash8)
+      .wrapping_add(1)
+      .to_string()
+      .into_bytes(),
+    ScanCursor::AfterKey { hash8, key } => cursor_text(&[&hash8, &key]),
   };
   sink.array_len(2)?;
   sink.bulk(Some(&next))?;
@@ -497,15 +503,11 @@ async fn cmd_copy<B: KvClient + 'static>(
 
 /// Parses one opaque `SCAN` cursor bulk string.
 fn parse_scan_cursor(raw: &[u8]) -> Option<ScanCursor> {
-  if raw == b"0" {
-    return Some(ScanCursor::start());
+  let cursor: u64 = str::from_utf8(raw).ok()?.parse().ok()?;
+  if cursor == 0 {
+    return Some(ScanCursor::bucket_start());
   }
-  let part_li = cursor_decode(raw)?;
-  let hash = part_li.first()?;
-  if hash.len() != KEY_HASH_LEN {
-    return None;
-  }
-  let key = part_li.get(1).cloned().unwrap_or_default();
-  let hash8: [u8; KEY_HASH_LEN] = hash.as_slice().try_into().ok()?;
-  Some(ScanCursor { hash8, key })
+  Some(ScanCursor::AfterBucket {
+    hash8: (cursor - 1).to_be_bytes(),
+  })
 }

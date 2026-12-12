@@ -67,6 +67,12 @@ pub enum Error {
   /// A command carries more items than the configured ceiling.
   #[error("valkey command exceeds the item limit")]
   BadCount,
+  /// The engine was dropped from its database after a rotation or flush.
+  ///
+  /// A blocked caller must open a fresh engine bound to the new physical
+  /// range instead of parking on the retired one.
+  #[error("valkey queue binding was invalidated")]
+  StaleBinding,
 }
 
 impl From<StoreError> for Error {

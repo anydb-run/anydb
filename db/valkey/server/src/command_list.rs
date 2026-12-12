@@ -531,17 +531,15 @@ async fn cmd_bpop<B: KvClient + 'static>(
     return Ok(true);
   };
   let key_li = &arg_li[..arg_li.len() - 1];
-  let queue = match ctx.open_queue() {
-    Ok(queue) => queue,
-    Err(err) => return queue_err(sink, err),
-  };
-  let _guard = ctx.block_guard_queue(&queue);
-  let res = if name.eq_ignore_ascii_case(b"BLPOP") {
-    queue.blpop(key_li, timeout).await
-  } else {
-    queue.brpop(key_li, timeout).await
-  };
-  drop(_guard);
+  let res = ctx
+    .block_queue_run(timeout, true, async |queue, left| {
+      if name.eq_ignore_ascii_case(b"BLPOP") {
+        queue.blpop(key_li, left).await
+      } else {
+        queue.brpop(key_li, left).await
+      }
+    })
+    .await;
   match res {
     Ok(Some(pop)) => {
       let removed: usize = pop.item_li.iter().map(Vec::len).sum();
@@ -574,13 +572,11 @@ async fn cmd_blmove<B: KvClient + 'static>(
     sink.error_body(b"ERR timeout is not a float or out of range")?;
     return Ok(true);
   };
-  let queue = match ctx.open_queue() {
-    Ok(queue) => queue,
-    Err(err) => return queue_err(sink, err),
-  };
-  let _guard = ctx.block_guard_queue(&queue);
-  let res = queue.blmove(src, dst, from_left, to_left, timeout).await;
-  drop(_guard);
+  let res = ctx
+    .block_queue_run(timeout, true, async |queue, left| {
+      queue.blmove(src, dst, from_left, to_left, left).await
+    })
+    .await;
   match res {
     Ok(item) => {
       sink.bulk(item.as_deref())?;
@@ -607,13 +603,11 @@ async fn cmd_blmpop<B: KvClient + 'static>(
     return syntax_err(sink);
   };
   let count = count.map_or(1, |cnt| u64::try_from(cnt).unwrap_or(u64::MAX));
-  let queue = match ctx.open_queue() {
-    Ok(queue) => queue,
-    Err(err) => return queue_err(sink, err),
-  };
-  let _guard = ctx.block_guard_queue(&queue);
-  let res = queue.blmpop(&key_li, from_left, count, timeout).await;
-  drop(_guard);
+  let res = ctx
+    .block_queue_run(timeout, true, async |queue, left| {
+      queue.blmpop(&key_li, from_left, count, left).await
+    })
+    .await;
   match res {
     Ok(Some(pop)) => {
       let removed: usize = pop.item_li.iter().map(Vec::len).sum();
@@ -644,17 +638,15 @@ async fn cmd_bzpop<B: KvClient + 'static>(
     return Ok(true);
   };
   let key_li = &arg_li[..arg_li.len() - 1];
-  let queue = match ctx.open_queue() {
-    Ok(queue) => queue,
-    Err(err) => return queue_err(sink, err),
-  };
-  let _guard = ctx.block_guard_queue(&queue);
-  let res = if name.eq_ignore_ascii_case(b"BZPOPMIN") {
-    queue.bzpopmin(key_li, timeout).await
-  } else {
-    queue.bzpopmax(key_li, timeout).await
-  };
-  drop(_guard);
+  let res = ctx
+    .block_queue_run(timeout, true, async |queue, left| {
+      if name.eq_ignore_ascii_case(b"BZPOPMIN") {
+        queue.bzpopmin(key_li, left).await
+      } else {
+        queue.bzpopmax(key_li, left).await
+      }
+    })
+    .await;
   match res {
     Ok(Some(pop)) => {
       let removed: usize = pop
@@ -703,13 +695,11 @@ async fn cmd_bzmpop<B: KvClient + 'static>(
     return syntax_err(sink);
   };
   let count = count.map_or(1, |cnt| u64::try_from(cnt).unwrap_or(u64::MAX));
-  let queue = match ctx.open_queue() {
-    Ok(queue) => queue,
-    Err(err) => return queue_err(sink, err),
-  };
-  let _guard = ctx.block_guard_queue(&queue);
-  let res = queue.bzmpop(&key_li, min, count, timeout).await;
-  drop(_guard);
+  let res = ctx
+    .block_queue_run(timeout, true, async |queue, left| {
+      queue.bzmpop(&key_li, min, count, left).await
+    })
+    .await;
   match res {
     Ok(Some(pop)) => {
       let removed: usize = pop

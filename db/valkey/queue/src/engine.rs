@@ -93,6 +93,12 @@ pub struct ValkeyQueue<B: KvClient + 'static, W: RemoteWake = NoopWake> {
   pub(crate) autoid: BoundedAutoIdCache<TiKvAutoIdStore<B>>,
   /// Append observations used to promote a hot queue.
   pub(crate) append_cnt: RefCell<HashMap<[u8; 8], u64>>,
+  /// Whether the backend dropped this engine after a rotation or flush.
+  ///
+  /// A blocked command holds its engine `Rc` across the wait, so it must learn
+  /// that the engine is no longer the one reachable through the backend and
+  /// reopen a fresh binding instead of re-parking forever.
+  pub(crate) binding_stale: Cell<bool>,
 }
 
 impl<B: KvClient + 'static> ValkeyQueue<B, NoopWake> {
@@ -115,6 +121,7 @@ impl<B: KvClient + 'static> ValkeyQueue<B, NoopWake> {
       store,
       autoid,
       append_cnt: RefCell::new(HashMap::with_capacity(16)),
+      binding_stale: Cell::new(false),
     })
   }
 }
@@ -156,6 +163,19 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
   #[must_use]
   pub fn phys_db(&self) -> PhysDb {
     self.store.phys_db()
+  }
+
+  /// Marks this engine as dropped from its backend after a rotation or flush.
+  #[inline]
+  pub fn mark_binding_stale(&self) {
+    self.binding_stale.set(true);
+  }
+
+  /// Whether the backend already dropped this engine.
+  #[inline]
+  #[must_use]
+  pub fn binding_stale(&self) -> bool {
+    self.binding_stale.get()
   }
 
   /// Binds the resolved `SYS_VALKEY_DB_MAP` entry of the logical database.

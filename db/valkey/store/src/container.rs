@@ -34,29 +34,46 @@ const SCAN_MAX_COUNT: usize = 4_096;
 const SCAN_WORK_FACTOR: usize = 10;
 /// Opaque `SCAN` cursor built from the last examined physical row.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ScanCursor {
-  /// Hash prefix of the last examined meta row.
-  pub hash8: [u8; KEY_HASH_LEN],
-  /// User key bytes of the last examined meta row.
-  pub key: Vec<u8>,
+pub enum ScanCursor {
+  /// A fresh scan whose position is carried by one examined meta row.
+  #[default]
+  Start,
+  /// A fresh scan that returns whole hash buckets.
+  BucketStart,
+  /// Resume after one examined meta row.
+  AfterKey {
+    /// Hash prefix of the last examined meta row.
+    hash8: [u8; KEY_HASH_LEN],
+    /// User key bytes of the last examined meta row.
+    key: Vec<u8>,
+  },
+  /// Resume at the first bucket whose hash is greater than `hash8`.
+  AfterBucket {
+    /// Hash prefix of the last fully drained bucket.
+    hash8: [u8; KEY_HASH_LEN],
+  },
 }
 
 impl ScanCursor {
-  /// Cursor that starts a fresh scan.
+  /// Cursor that starts a fresh row-positioned scan.
   #[inline]
   #[must_use]
   pub const fn start() -> Self {
-    Self {
-      hash8: [0; KEY_HASH_LEN],
-      key: Vec::new(),
-    }
+    Self::Start
   }
 
-  /// Whether this cursor starts a fresh scan.
+  /// Cursor that starts a fresh bucket-aligned scan.
+  #[inline]
+  #[must_use]
+  pub const fn bucket_start() -> Self {
+    Self::BucketStart
+  }
+
+  /// Whether this cursor marks a finished scan.
   #[inline]
   #[must_use]
   pub fn is_start(&self) -> bool {
-    self.hash8 == [0; KEY_HASH_LEN] && self.key.is_empty()
+    matches!(self, Self::Start)
   }
 }
 
@@ -270,22 +287,44 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let count = cfg.page_size();
     let view = self.snapshot_view().await?;
     let now = self.now_ms(&view);
-    let mut begin = if cursor.is_start() {
-      meta_db_prefix(self.tenant_id, self.phys_db.get())
-    } else {
-      let mut key = self.meta_key_of_cursor(&cursor.hash8, &cursor.key);
-      key.push(0);
-      key
-    };
     let end = meta_db_end(self.tenant_id, self.phys_db.get());
+    let bucket_mode = matches!(
+      cursor,
+      ScanCursor::BucketStart | ScanCursor::AfterBucket { .. }
+    );
+    let mut begin = match cursor {
+      ScanCursor::Start | ScanCursor::BucketStart => {
+        meta_db_prefix(self.tenant_id, self.phys_db.get())
+      }
+      ScanCursor::AfterKey { hash8, key } => {
+        let mut next = self.meta_key_of_cursor(hash8, key);
+        next.push(0);
+        next
+      }
+      ScanCursor::AfterBucket { hash8 } => {
+        let mut next = meta_db_prefix(self.tenant_id, self.phys_db.get());
+        match u64::from_be_bytes(*hash8).checked_add(1) {
+          Some(hash) => next.extend_from_slice(&hash.to_be_bytes()),
+          None => next = end.clone(),
+        }
+        next
+      }
+    };
     let work_budget = count.saturating_mul(SCAN_WORK_FACTOR);
     let mut scanned = 0_usize;
-    let mut key_li = Vec::with_capacity(count);
+    let mut key_li = Vec::with_capacity(count.min(SCAN_MAX_COUNT));
     let mut last = ScanCursor::start();
     let mut exhausted = false;
     let mut expired_li = Vec::new();
-    while key_li.len() < count && scanned < work_budget {
-      let need = (count - key_li.len()).min(work_budget - scanned);
+    loop {
+      if !bucket_mode && (key_li.len() >= count || scanned >= work_budget) {
+        break;
+      }
+      let need = if bucket_mode {
+        count
+      } else {
+        (count - key_li.len()).min(work_budget - scanned)
+      };
       let need = u32::try_from(need).unwrap_or(u32::MAX);
       let pair_li = self.view_scan(&view, &begin, &end, need).await?;
       if pair_li.is_empty() {
@@ -293,13 +332,29 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         break;
       }
       let page_len = pair_li.len();
+      let mut boundary = false;
       for (meta_key, raw) in pair_li {
+        let (hash8, user_key) = self.split_meta_key(&meta_key)?;
+        // A bucket-aligned page never splits a hash bucket: once the page is
+        // full, a row from the next bucket ends the page before it is consumed
+        // and the next call resumes at that bucket.
+        if bucket_mode && key_li.len() >= count {
+          if !matches!(&last, ScanCursor::AfterBucket { hash8: held } if *held == hash8) {
+            boundary = true;
+            break;
+          }
+        } else if !bucket_mode && key_li.len() >= count {
+          break;
+        }
         begin = meta_key.clone();
         begin.push(0);
-        let (hash8, user_key) = self.split_meta_key(&meta_key)?;
-        last = ScanCursor {
-          hash8,
-          key: user_key.to_vec(),
+        last = if bucket_mode {
+          ScanCursor::AfterBucket { hash8 }
+        } else {
+          ScanCursor::AfterKey {
+            hash8,
+            key: user_key.to_vec(),
+          }
         };
         let meta = decode_meta(&raw)?;
         // A hash without a container-level TTL can still have every field
@@ -315,13 +370,16 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
           continue;
         }
         key_li.push(user_key.to_vec());
-        if key_li.len() >= count {
-          break;
-        }
       }
       scanned = scanned.saturating_add(page_len);
+      if boundary {
+        break;
+      }
       if page_len < need as usize {
         exhausted = true;
+        break;
+      }
+      if !bucket_mode && key_li.len() >= count {
         break;
       }
     }
@@ -388,7 +446,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     };
     // The local counter seeds the cursor without a TSO round trip.
     let salt = mix64(self.next_sample_seed());
-    let mut cursor = ScanCursor {
+    let mut cursor = ScanCursor::AfterKey {
       hash8: salt.to_be_bytes(),
       key: Vec::new(),
     };
