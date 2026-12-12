@@ -414,6 +414,25 @@ async fn info_memory_cpu_and_config_get_report_real_value() {
 }
 
 #[hio::test]
+async fn client_capa_acknowledges_declared_capability() {
+  let server = mock_server();
+  let mut session = default_session(&server, 19).await;
+  // Redisson sends CLIENT CAPA during its Netty handshake; Valkey answers OK
+  // for every non-empty list, including names it does not implement.
+  let (out, _) = run_cmd(&server, &mut session, &["CLIENT", "CAPA", "REDIRECT"]).await;
+  assert_eq!(out, b"+OK\r\n");
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &["CLIENT", "CAPA", "REDIRECT", "UNKNOWN"],
+  )
+  .await;
+  assert_eq!(out, b"+OK\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &["CLIENT", "CAPA"]).await;
+  assert!(text(&out).starts_with("-ERR wrong number of arguments"));
+}
+
+#[hio::test]
 async fn client_setname_accepts_full_valkey_limit() {
   let server = mock_server();
   let mut session = default_session(&server, 17).await;

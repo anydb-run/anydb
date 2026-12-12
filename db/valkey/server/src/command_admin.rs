@@ -64,6 +64,14 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       put_bulk(out, Some(line.as_bytes()))?;
     } else if arg.sub.eq_ignore_ascii_case(b"SETINFO") {
       set_client_info(session, arg.arg_li, out)?;
+    } else if arg.sub.eq_ignore_ascii_case(b"CAPA") {
+      // Valkey acknowledges every declared capability and ignores names it
+      // does not know, so the client handshake only needs a non-empty list.
+      if arg.arg_li.is_empty() {
+        put_err_msg(out, b"wrong number of arguments for 'client|capa' command")?;
+      } else {
+        put_ok(out)?;
+      }
     } else if arg.sub.eq_ignore_ascii_case(b"KILL") {
       match client_kill_target(arg.arg_li) {
         Some(KillTarget::Id(id)) => {
