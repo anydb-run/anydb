@@ -74,9 +74,6 @@ impl PointUpdateFastPlan {
     let filter = update.filter?;
     let meta = &catalog.table_by_id(update.table_id)?.meta;
     let pk_li = pk_col_li(meta)?;
-    let [pk_col] = pk_li else {
-      return None;
-    };
     // These shapes need extra writes or validation the fast path cannot model.
     if !meta.index_li.is_empty()
       || meta
@@ -109,8 +106,9 @@ impl PointUpdateFastPlan {
     let assignment_li = assignment_li(&plan_ref, update.assignment_li.clone()).ok()?;
     let mut assign_slot_li = Vec::with_capacity(assignment_li.len());
     for assignment in &assignment_li {
-      // A primary-key change needs the generic delete/insert path.
-      if assignment.col_id == *pk_col {
+      // A primary-key change needs the generic delete/insert path, and a
+      // composite key still supports point reads and updates.
+      if pk_li.contains(&assignment.col_id) {
         return None;
       }
       let slot = projection

@@ -76,25 +76,26 @@ impl<B: KvClient> PointGetExec<B> {
           sys_col_li: &self.sys_col_li,
           residual: self.residual.as_ref(),
         };
+        // One batched lock-and-fetch serves every key: `SKIP LOCKED` still
+        // yields `None` for a held key and the serializable read set only keeps
+        // the keys actually acquired.
+        let raw_li = ctx
+          .race(txn.batch_get_for_update(&key_li, strength, policy))
+          .await?
+          .map_err(Error::Store)?;
         let mut chunk = DataChunk::with_lane_capacity(self.out_ty.clone(), self.handle_li.len());
         let mut row_cnt = 0usize;
-        for (idx, key) in key_li.iter().enumerate() {
-          let Some(raw) = ctx
-            .race(txn.get_for_update(key, strength, policy))
-            .await?
-            .map_err(Error::Store)?
-          else {
+        for (idx, raw) in raw_li.into_iter().enumerate() {
+          let Some(raw) = raw else {
             continue;
           };
           // `ctid` is one-based on both the locked and unlocked paths.
-          if let Some(row) =
-            decode_and_filter_row(
-              &decode_spec,
-              &raw,
-              u64::try_from(idx.saturating_add(1)).unwrap_or(u64::MAX),
-              ctx,
-            )?
-          {
+          if let Some(row) = decode_and_filter_row(
+            &decode_spec,
+            &raw,
+            u64::try_from(idx.saturating_add(1)).unwrap_or(u64::MAX),
+            ctx,
+          )? {
             chunk.push_owned_li(&row)?;
             row_cnt = row_cnt.saturating_add(1);
           }

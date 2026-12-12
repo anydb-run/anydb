@@ -10,6 +10,7 @@ impl<B: KvClient> InsertExec<B> {
     cfg: InsertCfg,
   ) -> Result<Self> {
     let probe_li = compile_probe_li(&store, &store.full_projection())?;
+    let uncompiled_unique = has_uncompiled_unique(&store);
     Ok(Self {
       out_ty: cfg.out_ty.clone(),
       store: Rc::new(store),
@@ -23,6 +24,7 @@ impl<B: KvClient> InsertExec<B> {
       auto_id: None,
       check: None,
       probe_li,
+      uncompiled_unique,
       touched: HashSet::default(),
       written: HashSet::default(),
       correlated: None,
@@ -142,6 +144,9 @@ impl<B: KvClient> InsertExec<B> {
       ctx.work_mem,
     )?;
     let mut returning_row_li = Vec::new();
+    // A multi-row statement may repeat a constrained value within one command,
+    // so it keeps the batched remote probe that reports the first collision.
+    let multi_insert = input_row_li.len() > 1;
     for input_row in input_row_li {
       ctx.checkpoint().await?;
       let mut value_li = self.supplied_li(&input_row);
@@ -223,8 +228,14 @@ impl<B: KvClient> InsertExec<B> {
         // Routing precedes the probe so the arbiter is read from the child
         // partition the row is actually written to.
         routed = host.route_partition(DmlEvent::Insert, &full_row, view)?;
+        // A plain single-row insert skips the remote probe: the local overlay
+        // catches an in-transaction duplicate and `Assertion::NotExist` catches
+        // a committed one. A routed child keeps the probe because its own
+        // partial-unique descriptors may differ from the parent's.
+        let probe_remote =
+          multi_insert || routed.is_some() || self.conflict.is_some() || self.uncompiled_unique;
         conflict = self
-          .find_conflict(host, &full_row, routed.as_ref(), ctx)
+          .find_conflict(host, &full_row, routed.as_ref(), probe_remote, ctx)
           .await?;
       } else {
         // Every default that may not wait is evaluated before the first probe,
@@ -243,7 +254,7 @@ impl<B: KvClient> InsertExec<B> {
         // The arbiter probe runs before the identity and deferred defaults are
         // consumed, so a conflicting row never burns a sequence value.
         conflict = self
-          .find_conflict(host, &full_row, routed.as_ref(), ctx)
+          .find_conflict(host, &full_row, routed.as_ref(), true, ctx)
           .await?;
         if conflict.is_none() {
           if auto_defer {
@@ -274,7 +285,7 @@ impl<B: KvClient> InsertExec<B> {
           // final row before the insert.
           routed = host.route_partition(DmlEvent::Insert, &full_row, view)?;
           conflict = self
-            .find_conflict(host, &full_row, routed.as_ref(), ctx)
+            .find_conflict(host, &full_row, routed.as_ref(), true, ctx)
             .await?;
         }
       }
