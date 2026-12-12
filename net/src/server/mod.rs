@@ -48,6 +48,11 @@ use crate::{
 pub(super) const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Completion bursts served before the idle readiness future gets priority.
 const IDLE_FAIR_TURN: u32 = 8;
+/// Bounded pause after a transient accept or idle-wait failure.
+///
+/// A failed accept or readiness poll must not spin the core at 100% CPU; the
+/// pause is long enough to avoid a 100 Hz retry loop and still recovers quickly.
+const SERVER_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 /// Bounded accept/completion inbox of one core.
 ///
 /// A session task awaits a free slot instead of dropping its completion, and the
@@ -335,7 +340,7 @@ where
             drop(permit);
             // A bad peer must not take the listener down for the whole core.
             log::debug!("anydb_net: accept failed: {err:?}");
-            sleep(Duration::from_millis(10)).await;
+            sleep(SERVER_RETRY_BACKOFF).await;
           }
         }
       }
@@ -436,7 +441,7 @@ where
       Err(err) => {
         // A persistent driver failure must not spin the core at 100% CPU.
         log::debug!("anydb_net: idle wait failed: {err:?}");
-        sleep(Duration::from_millis(10)).await;
+        sleep(SERVER_RETRY_BACKOFF).await;
       }
     }
   }

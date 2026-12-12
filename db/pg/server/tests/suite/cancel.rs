@@ -12,7 +12,7 @@ use support::{
   client::Client,
   harness::{bind, cfg},
   hook::NoHook,
-  wire::{error_response, expect_command, expect_ready, expect_tag, expect_value, frame_timeout},
+  wire::{error_response, expect_command, expect_ready, expect_tag, expect_value},
 };
 
 use crate::support;
@@ -142,7 +142,7 @@ async fn protocol_3_2_uses_a_long_secret() {
 }
 
 #[hio::test]
-async fn cancel_wakes_a_parked_session() {
+async fn cancel_keeps_a_parked_session() {
   let (cancel, stop, listener) = cancel_cfg();
   let addr = listener.tcp_addr().expect("addr");
   let mut config = cfg(true);
@@ -174,10 +174,17 @@ async fn cancel_wakes_a_parked_session() {
     Client::cancel(addr, info.pid, &info.secret)
       .await
       .expect("cancel request");
-    let frame = frame_timeout(&mut client, Duration::from_secs(5))
+    // A parked session has no running statement, so the cancel neither closes
+    // the connection nor reports a statement error; the next request is served
+    // normally.
+    client
+      .query("SELECT 1")
       .await
-      .expect("cancel frame");
-    assert_eq!(error_response(&frame).sqlstate.as_str(), "57014");
+      .expect("select after parked cancel");
+    assert_eq!(expect_tag(&mut client, b'T').await.tag(), b'T');
+    assert_eq!(expect_value(&mut client).await, "1");
+    assert_eq!(expect_command(&mut client).await, "SELECT 1");
+    assert_eq!(expect_ready(&mut client).await, b'I');
     client_stop.trigger();
   };
   hio::join(server_task, client).await;

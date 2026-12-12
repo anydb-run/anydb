@@ -5,6 +5,8 @@
 //! injected simulator may poll synchronously. Both variants expose the same
 //! [`RuntimeCdcFeed::next`] seam, so callers never branch on the storage mode.
 
+use std::rc::Rc;
+
 use anydb_base::{DatabaseId, KeyspaceSlot, SchemaId, TableId, TenantId, Tso};
 use anydb_catalog::{
   CatalogInvalidation, MetaStream, SYS_AUTOID, SYS_META_DB, is_advisory_key, is_system_key,
@@ -59,6 +61,29 @@ pub trait CdcOpen<B: KvClient>: CdcFeedSpi + Sized {
   fn open(client: &B, keyspace: &KeyspaceCodec, cfg: PipelineCfg) -> Result<RuntimeCdcFeed<Self>>;
 }
 
+/// Reopens one terminal ordered feed from its last consumed checkpoint.
+///
+/// This is the single rebuild entry shared by the cluster listeners. It mirrors
+/// the catalog `recover_cdc` semantics: the failed feed is dropped and the
+/// pipeline is reopened exactly at `cfg.start_ts`, the last successfully
+/// consumed timestamp, so no committed change is skipped.
+///
+/// # Errors
+///
+/// Returns the feed construction failure of the selected static body.
+pub fn reopen_feed<B: KvClient, S: CdcOpen<B>>(
+  label: &str,
+  client: &B,
+  keyspace: &KeyspaceCodec,
+  cfg: PipelineCfg,
+) -> Result<RuntimeCdcFeed<S>> {
+  log::warn!(
+    "anydb: {label} CDC feed rebuilding from checkpoint {}",
+    cfg.start_ts.get()
+  );
+  S::open(client, keyspace, cfg)
+}
+
 /// Persistent ordered CDC feed consumed by one engine front end.
 pub struct RuntimeCdcFeed<S: CdcFeedSpi = GrpcFeed> {
   inner: S,
@@ -92,7 +117,7 @@ impl<S: CdcFeedSpi> RuntimeCdcFeed<S> {
 /// Background real-cluster poller and its ready-result ring.
 pub struct GrpcFeed {
   /// Cancellation source raced by the background poll loop.
-  abort: AbortSource,
+  abort: Rc<AbortSource>,
   /// Ready batches and terminal failures produced by the poller.
   rx: MAsyncRx<mpmc::Ring<CdcReady>>,
   /// Local task owning the pipeline, aborted on shutdown and drop.
@@ -177,8 +202,9 @@ impl CdcFeedSpi for GrpcFeed {
 /// the poller in `send`, which is raced against the abort token so cancellation
 /// is observed even under backpressure.
 fn spawn_feed<S: CdcSource + 'static>(pipeline: CdcPipeline<S>) -> GrpcFeed {
-  let abort = AbortSource::new();
+  let abort = Rc::new(AbortSource::new());
   let token = abort.token();
+  let task_abort = Rc::clone(&abort);
   let (tx, rx) = mpmc::bounded_async(CDC_READY_CAP);
   let task = spawn_local(async move {
     let mut pipeline = pipeline;
@@ -202,6 +228,10 @@ fn spawn_feed<S: CdcSource + 'static>(pipeline: CdcPipeline<S>) -> GrpcFeed {
         }
       }
       if terminal {
+        // A terminal failure must latch the abort flag as well: every later
+        // poll has to observe the dead stream instead of waiting on a ring
+        // whose producer already exited.
+        task_abort.abort();
         pipeline.abort();
         break;
       }

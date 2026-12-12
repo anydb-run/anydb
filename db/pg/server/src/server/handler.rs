@@ -14,10 +14,15 @@ use anydb_pg_proto::{AuthLookup, ReplHandlerSpi, SqlSessionSpi};
 use hio::{
   Either, select,
   sync::{AbortToken, Mutex},
+  time::{sleep, timeout},
 };
 
 use super::*;
 use crate::cancel::CancelMatch;
+
+/// Grace period a draining core still grants an in-flight startup packet so the
+/// peer receives a `57P03` diagnostic instead of a silent close.
+const SHUTDOWN_REJECT_GRACE: Duration = Duration::from_secs(1);
 
 /// Negotiated connection of one active PostgreSQL session.
 type PgConn<S, R> = SessionSeed<S, R>;
@@ -54,10 +59,26 @@ where
       RawConn::Tcp(_, peer) => Some(peer.ip()),
       RawConn::Uds(_) => None,
     };
-    let incoming = match select(abort.aborted(), negotiate(raw, &self.net)).await {
-      Either::Left(()) => return Err(BaseError::Protocol("handshake cancelled")),
-      Either::Right(res) => res.map_err(net_to_base)?,
+    // Poll the startup packet first and only then the drain latch, so a peer
+    // that already sent its startup still receives the `57P03` rejection. The
+    // grace period bounds a slow peer instead of letting it pin the drain.
+    let incoming = match select(
+      negotiate(raw, &self.net),
+      reject_after_grace(&abort, SHUTDOWN_REJECT_GRACE),
+    )
+    .await
+    {
+      Either::Left(res) => res.map_err(net_to_base)?,
+      Either::Right(()) => {
+        return Err(BaseError::Protocol("handshake cancelled during shutdown"));
+      }
     };
+    if abort.is_aborted() {
+      return match incoming {
+        Incoming::Conn(mut conn) => Err(reject_shutdown(&mut conn).await),
+        Incoming::Cancel(_) => Err(BaseError::Protocol("cancel frame during shutdown")),
+      };
+    }
     match incoming {
       Incoming::Cancel(req) => {
         if !self.server.route_cancel(&req)
@@ -184,6 +205,38 @@ where
     CancelReq::new(pid, secret)
       .is_some_and(|req| self.server.dispatch_cancel(&req) != CancelMatch::Miss)
   }
+}
+
+/// Completes only after `abort` fires and the grace period elapsed.
+///
+/// Racing the startup packet against this future gives an in-flight handshake a
+/// bounded window to finish and receive the shutdown diagnostic, while a peer
+/// that never sends its startup is still dropped on time.
+async fn reject_after_grace(abort: &AbortToken, grace: Duration) {
+  abort.aborted().await;
+  sleep(grace).await;
+}
+
+/// Sends the `57P03` shutdown diagnostic to one negotiated startup connection.
+async fn reject_shutdown(conn: &mut Conn) -> BaseError {
+  let diag = PgDiag::new(
+    SQLSTATE_CANNOT_CONNECT_NOW,
+    "the database system is shutting down",
+  );
+  let write = async {
+    encode::send_diag(conn, &diag, Severity::Fatal)?;
+    conn.flush().await?;
+    Ok::<(), Error>(())
+  };
+  match timeout(REJECT_TIMEOUT, write).await {
+    Ok(Ok(())) => {}
+    Ok(Err(err)) => return to_base(err),
+    Err(_) => return BaseError::Internal("startup rejection write timed out"),
+  }
+  if let Err(err) = conn.shutdown().await {
+    log::debug!("anydb_pg_server: shutdown rejection close failed: {err:?}");
+  }
+  BaseError::Protocol("startup rejected during shutdown")
 }
 
 /// Lifecycle hook that releases slots and terminates parked connections.

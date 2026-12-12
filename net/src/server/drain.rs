@@ -27,19 +27,20 @@ where
   /// Closes the accept gate, drains idle state and aborts stragglers.
   pub(super) async fn shutdown_drain(&mut self) {
     self.hook.shutdown_started();
-    // Closing the gate first stops new sessions from entering while parked
-    // connections still receive their shutdown diagnostic.
-    drop(self.gate.close());
+    // Stop accepting first. The gate stays open one more step so every queued
+    // startup transport can be handed to its protocol, which reports the
+    // shutdown diagnostic (`57P03`) before the core stops admitting work.
     if let Some(task) = self.accept_task.take() {
       let _ = task.await;
     }
     // Unauthenticated peers are not covered by the hot-session grace period:
     // a half-open startup cannot make shutdown wait for `shutdown_grace`.
     self.handshake_abort.abort();
-    // The accept task has stopped, so the inbox is stable: dropping every
-    // queued transport releases its handshake permit and socket immediately
-    // instead of pinning them until `shutdown_grace` elapses.
-    self.drop_pending_incoming().await;
+    // The accept task has stopped, so the inbox is stable: every queued
+    // transport is rejected through its protocol instead of being dropped
+    // silently.
+    self.reject_pending_incoming().await;
+    drop(self.gate.close());
     if let Some(task) = self.cancel_task.take() {
       let _ = task.await;
     }
@@ -99,11 +100,20 @@ where
     self.publish_stat();
   }
 
-  /// Drops every accepted transport still queued and applies queued completions.
-  async fn drop_pending_incoming(&mut self) {
+  /// Rejects every accepted transport still queued and applies queued completions.
+  ///
+  /// Each transport is spawned with the already-aborted handshake token, so the
+  /// protocol reports its shutdown diagnostic instead of the socket being
+  /// dropped without a reply.
+  async fn reject_pending_incoming(&mut self) {
     loop {
       match self.event_rx.try_recv() {
-        Ok(CoreEvent::Incoming(_)) => {}
+        Ok(CoreEvent::Incoming((raw, permit))) => {
+          let id = self.alloc_id();
+          let shutdown = self.shutdown_abort.token();
+          let handshake = self.handshake_abort.token();
+          self.spawn_raw(raw, permit, id, shutdown, handshake).await;
+        }
         Ok(CoreEvent::Done(end)) => self.handle_done(end).await,
         Err(_) => break,
       }

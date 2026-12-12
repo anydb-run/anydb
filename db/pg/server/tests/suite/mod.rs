@@ -4,6 +4,7 @@ mod cancel;
 mod cluster;
 mod copy;
 mod idle;
+mod issue07f3e4b_drain;
 mod listen;
 mod notify;
 mod query;

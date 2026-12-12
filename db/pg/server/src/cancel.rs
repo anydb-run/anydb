@@ -348,7 +348,10 @@ pub fn dispatch(req: &CancelReq, registry: &CancelRegistry, idle: &IdleCancelMap
     return CancelMatch::Miss;
   };
   if entry.secret.verify(req.secret_slice()) {
-    entry.source.abort();
+    // A parked session sits at `ReadyForQuery('I')` with no running statement,
+    // so a plain cancel has nothing to interrupt and must not close it.
+    // Termination travels through the trusted cluster path, which carries an
+    // explicit reason and aborts the parked source there.
     CancelMatch::Idle
   } else {
     CancelMatch::Miss

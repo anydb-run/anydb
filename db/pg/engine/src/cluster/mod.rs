@@ -37,9 +37,9 @@ use anydb_runtime::{
   runtime::{CdcFeedSpi, CdcOpen, GrpcFeed, RuntimeCdcFeed},
 };
 use anydb_sysview::{ActivityMeta, BackendSignal, BackendSignalKind, ReplicationMeta};
-pub use cancel::EmbedCancelListener;
 pub(crate) use cancel::SessionCancel;
-pub use db_session::{IdleDbAction, IdleDbHookFn, PeerDbHookFn, PeerDbReplyRx};
+pub use cancel::{EmbedCancelListener, EmbedNotifyListener};
+pub use db_session::{IdleDbAction, LocalAbortHook, PeerDbHook, PeerDbReplyRx, PeerDbReq};
 use hio_sync::AbortSource;
 
 use crate::engine::{CancelReg, EngineCtx, node_id_wire};
@@ -279,6 +279,13 @@ impl<B: KvClient> EngineCtx<B> {
           .map(|lease| node_activity(lease, TenantId::new(0), DatabaseId::new(0))),
       );
     }
+    // Parked wire sessions keep their pid, tenant and quota, so they must stay
+    // visible even though their executor was dehydrated.
+    for (pid, tenant_id, db_id) in self.parked_session_li() {
+      if scope.is_none_or(|(tenant, db)| tenant_id == tenant && db_id == db) {
+        row_li.push(parked_activity(pid, tenant_id, db_id));
+      }
+    }
     let reg = self.activity_map.borrow();
     for (pid, activity) in reg.iter() {
       let visible =
@@ -405,59 +412,55 @@ impl<B: KvClient> EngineCtx<B> {
     }
   }
 
-  /// Registers the wire server's cancel-registry wakeup callback on this core.
-  pub fn set_local_abort_hook(&self, hook: Rc<dyn Fn(u32)>) {
-    *self.local_abort_hook.borrow_mut() = Some(hook);
-  }
-
   /// Aborts one local backend, or every local backend for this node's pid.
   pub fn cancel_backend(&self, pid: u32) -> bool {
     self.cancel_backend_with(pid, CancelReason::Cancel)
   }
 
   /// Aborts every local backend of this node and returns the affected pids.
+  ///
+  /// The wire listeners of every worker core are aborted through their
+  /// registered hook even when this engine has no embedded backend registered:
+  /// a node-wide signal must reach parked network connections too, not only the
+  /// embedded sessions held in `cancel_map`.
   pub(crate) fn cancel_node_backend_li(&self, reason: CancelReason) -> Vec<u32> {
     let pid_li: Vec<u32> = self.cancel_map.borrow().keys().copied().collect();
-    if pid_li.is_empty() {
-      return pid_li;
-    }
-    let mut reason_map = self.cancel_reason_map.borrow_mut();
-    for &local_pid in &pid_li {
-      reason_map.insert(local_pid, reason);
-    }
-    drop(reason_map);
-    for reg in self.cancel_map.borrow().values() {
-      reg.source.abort();
-    }
-    if let Some(hook) = self.local_abort_hook.borrow().clone() {
+    if !pid_li.is_empty() {
+      let mut reason_map = self.cancel_reason_map.borrow_mut();
       for &local_pid in &pid_li {
-        hook(local_pid);
+        reason_map.insert(local_pid, reason);
+      }
+      drop(reason_map);
+      for reg in self.cancel_map.borrow().values() {
+        reg.source.abort();
       }
     }
+    self.abort_local_all(reason);
     pid_li
   }
 
   /// Aborts one local backend and records why the signal was delivered.
+  ///
+  /// A pid missing from `cancel_map` may still belong to a network session that
+  /// is parked in the wire listener, so the registered local hook is consulted
+  /// for every signal instead of returning early.
   pub(crate) fn cancel_backend_with(&self, pid: u32, reason: CancelReason) -> bool {
     if pid == self.node_pid_u32() {
       self.cancel_node_backend_li(reason);
       return true;
     }
-    let hook = self.local_abort_hook.borrow().clone();
-    let Some(source) = self
+    let mut hit = false;
+    let source = self
       .cancel_map
       .borrow()
       .get(&pid)
-      .map(|reg| Rc::clone(&reg.source))
-    else {
-      return false;
-    };
-    self.cancel_reason_map.borrow_mut().insert(pid, reason);
-    source.abort();
-    if let Some(hook) = hook {
-      hook(pid);
+      .map(|reg| Rc::clone(&reg.source));
+    if let Some(source) = source {
+      self.cancel_reason_map.borrow_mut().insert(pid, reason);
+      source.abort();
+      hit = true;
     }
-    true
+    self.abort_local_pid(pid, reason) || hit
   }
 
   /// Whether an administrator terminated the local backend `pid`.
@@ -512,6 +515,38 @@ fn node_activity(lease: &NodeLease, tenant: TenantId, db: DatabaseId) -> Activit
       lease.applied_schema_ver, lease.oldest_active_start_ts
     ),
     backend_type: String::from("compute node"),
+  }
+}
+
+/// One `pg_stat_activity` row for a dehydrated wire backend.
+fn parked_activity(pid: u32, tenant_id: TenantId, db_id: DatabaseId) -> ActivityMeta {
+  ActivityMeta {
+    tenant_id,
+    db_id,
+    // The OID view is a display field; saturating the raw identifier keeps the
+    // conversion exact for every representable `u32` without a lossy fallback.
+    datid: db_id.get().min(u64::from(u32::MAX)) as u32,
+    datname: String::new(),
+    pid: pid as i32,
+    leader_pid: None,
+    usesysid: 0,
+    usename: String::new(),
+    application_name: String::new(),
+    client_addr: None,
+    client_hostname: None,
+    client_port: None,
+    backend_start: 0,
+    xact_start: None,
+    query_start: None,
+    state_change: None,
+    wait_event_type: None,
+    wait_event: None,
+    state: String::from("idle"),
+    backend_xid: None,
+    backend_xmin: None,
+    query_id: None,
+    query: String::new(),
+    backend_type: String::from("client backend"),
   }
 }
 
@@ -587,88 +622,6 @@ fn parse_repl_slot_key(key: &[u8]) -> Option<(u64, u64, u64)> {
   let db = u64::from_be_bytes(tail.get(8..16)?.try_into().ok()?);
   let slot = u64::from_be_bytes(tail.get(16..24)?.try_into().ok()?);
   Some((tenant, db, slot))
-}
-
-/// One node-level notification listener fed by the `SYS_NOTIFY_LOG` CDC stream.
-pub struct EmbedNotifyListener<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFeed> {
-  engine: Rc<EngineCtx<B>>,
-  cdc: RuntimeCdcFeed<S>,
-}
-
-impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> EmbedNotifyListener<B, S> {
-  /// Builds one listener over the selected static feed body.
-  ///
-  /// The ordered pipeline is opened eagerly, so a construction failure is
-  /// reported to the server instead of silently leaving the node without a
-  /// notification stream.
-  ///
-  /// # Errors
-  ///
-  /// Returns the feed start timestamp or pipeline construction failure.
-  pub async fn with_feed(engine: Rc<EngineCtx<B>>) -> ServerResult<Self> {
-    let start = Tso::new(
-      engine
-        .tso
-        .tso()
-        .await
-        .map_err(|_| AnydbPgServerError::State("notify feed timestamp failed"))?,
-    );
-    let cdc = S::open(&engine.backend, &engine.keyspace, notify_cfg(start))
-      .map_err(|_| AnydbPgServerError::State("notify pipeline failed"))?;
-    Ok(Self { engine, cdc })
-  }
-}
-
-impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> NotifyListenerSpi for EmbedNotifyListener<B, S> {
-  async fn poll(&mut self) -> ServerResult<()> {
-    let Some(batch) = self.cdc.next().await? else {
-      return Ok(());
-    };
-    for change in &batch.change_li {
-      if change.op != ChangeOp::Put {
-        continue;
-      }
-      let Some(value) = change.value.as_deref() else {
-        continue;
-      };
-      let Some(parsed) = parse_notify_log_key(&change.key) else {
-        continue;
-      };
-      let Ok((sender_pid, sender, notification)) = decode_notification_tag(value) else {
-        continue;
-      };
-      // The publisher's own core fanned the notice out synchronously at
-      // commit. Full node and core ids are compared so neither a sibling core
-      // of the same node nor a node whose low pid bits collide can be mistaken
-      // for the publisher.
-      if sender.node_id == node_id_wire(self.engine.node_id)
-        && u32::try_from(self.engine.core_id.get()).ok() == Some(sender.core_id)
-      {
-        continue;
-      }
-      self.engine.tier2.deliver_from(
-        sender_pid,
-        parsed.tenant,
-        parsed.db,
-        from_ref(&notification),
-      );
-    }
-    Ok(())
-  }
-}
-
-/// Builds the `SYS_NOTIFY_LOG` subscription of one cluster listener.
-///
-/// The listener only projects `SYS_NOTIFY_LOG` rows. Narrowing the range stops
-/// every core from decoding user-row writes during a write burst.
-fn notify_cfg(start: Tso) -> PipelineCfg {
-  let mut cfg = PipelineCfg::new(EngineKind::Pg, start);
-  cfg.old_value = false;
-  cfg.filter_loop = false;
-  cfg.with_key_range(
-    table_boundary(SYS_NOTIFY_LOG),
-    table_boundary(SYS_NOTIFY_LOG.saturating_add(1)),
-  )
 }
 
 /// Node-level cluster hook assembled from the embedded engine.

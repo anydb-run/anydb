@@ -5,10 +5,10 @@ use std::{path::PathBuf, rc::Rc};
 
 use anydb::{
   CdcFeedSpi, CdcOpen, EngineCtx, PgTenantAuth,
-  cluster::{EmbedClusterHook, IdleDbAction},
+  cluster::{EmbedClusterHook, IdleDbAction, LocalAbortHook, PeerDbHook, PeerDbReq},
   instance::{DEFAULT_TENANT, InvalidationRx},
 };
-use anydb_base::{DatabaseId, EngineKind, TenantId};
+use anydb_base::EngineKind;
 use anydb_kv::{GcPd, KvClient};
 use anydb_net::{
   CancelRegistry, CoreStat as ServerStat, Shutdown, TlsAcceptorSlot, TlsMode, TlsSource,
@@ -39,14 +39,6 @@ use crate::{
 
 /// Direct TLS ALPN identifier mandated by PostgreSQL 17 and later.
 const POSTGRES_ALPN: &[u8] = b"postgresql";
-
-/// Cross-core database-session count or forced-termination request.
-pub(super) struct PeerDbReq {
-  pub(super) tenant_id: TenantId,
-  pub(super) db_id: DatabaseId,
-  pub(super) action: IdleDbAction,
-  pub(super) reply: MAsyncTx<mpmc::Ring<usize>>,
-}
 
 /// Multi-core sibling channel wiring for cross-core `DROP DATABASE` termination.
 pub(super) struct PeerDbBus {
@@ -132,53 +124,17 @@ where
   let mut handle_li = Vec::new();
   let idle_cancel = idle_cancel_map();
   let idle_sweep = IdleSweepSlot::default();
-  let hook_registry = registry.clone();
-  let hook_idle = Rc::clone(&idle_cancel);
-  let hook_sweep = idle_sweep.clone();
-  engine.set_local_abort_hook(Rc::new(move |pid| {
-    hook_registry.abort(pid);
-    if let Some(entry) = hook_idle.borrow().get(&pid) {
-      entry.source.abort();
-      hook_sweep.wake_all();
-    }
-  }));
-  let db_idle = Rc::clone(&idle_cancel);
-  let db_sweep = idle_sweep.clone();
-  engine.set_local_idle_db_hook(Rc::new(move |tenant_id, db_id, action| {
-    let map = db_idle.borrow();
-    let mut cnt = 0_usize;
-    for entry in map.values() {
-      if entry.tenant_id == tenant_id && entry.db_id == db_id {
-        cnt += 1;
-        if action == IdleDbAction::Terminate {
-          entry.source.abort();
-        }
-      }
-    }
-    drop(map);
-    if action == IdleDbAction::Terminate && cnt > 0 {
-      db_sweep.wake_all();
-    }
-    cnt
-  }));
+  engine.register_local_abort_hook(
+    worker_core_id as usize,
+    LocalAbortHook::new(
+      registry.clone(),
+      Rc::clone(&idle_cancel),
+      idle_sweep.clone(),
+    ),
+  );
   if let Some(PeerDbBus { peer_tx_li, my_rx }) = peer_db {
     if !peer_tx_li.is_empty() {
-      engine.set_peer_db_hook(Rc::new(move |tenant_id, db_id, action| {
-        let (reply_tx, reply_rx) = mpmc::bounded_async::<usize>(peer_tx_li.len());
-        let mut sent = 0_usize;
-        for tx in &peer_tx_li {
-          let req = PeerDbReq {
-            tenant_id,
-            db_id,
-            action,
-            reply: reply_tx.clone(),
-          };
-          if tx.try_send(req).is_ok() {
-            sent += 1;
-          }
-        }
-        (sent > 0).then_some((sent, reply_rx))
-      }));
+      engine.set_peer_db_hook(PeerDbHook::new(peer_tx_li));
     }
     let peer_engine = Rc::clone(&engine);
     let peer_stop = stop.clone();

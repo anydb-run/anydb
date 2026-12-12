@@ -21,8 +21,9 @@ use anydb_net::{
   is_local_pid, is_valid_session_pid, pid_node_id,
 };
 use anydb_pg_err::{
-  PgDiag, SQLSTATE_ADMIN_SHUTDOWN, SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
-  SQLSTATE_INVALID_CATALOG_NAME, SQLSTATE_TOO_MANY_CONNECTIONS,
+  PgDiag, SQLSTATE_ADMIN_SHUTDOWN, SQLSTATE_CANNOT_CONNECT_NOW,
+  SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION, SQLSTATE_INVALID_CATALOG_NAME,
+  SQLSTATE_TOO_MANY_CONNECTIONS,
 };
 use anydb_pg_net::{Conn, Error as AnydbPgNetError, IdleState, Listener, StreamCfg};
 use anydb_pg_proto::{
@@ -56,7 +57,6 @@ use crate::{
     seed::{ActiveCancel, RunEnd, SessionSeed},
   },
   startup::{ServerCfg, StartupReq},
-  timeout::cancel_diag,
 };
 
 mod handler;
@@ -144,6 +144,11 @@ const READY_IDLE: [u8; 6] = *b"Z\0\0\0\x05I";
 const MIN_FRAME_LEN: usize = 4;
 /// Bounded time allowed to write a rejection diagnostic to a slow peer.
 const REJECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bounded backoff after a cluster listener fails and marks itself invalid.
+///
+/// The listener rebuilds itself on its next poll, so the driver only waits out
+/// a failed rebuild instead of re-polling a dead stream in a tight loop.
+const LISTENER_BACKOFF: Duration = Duration::from_millis(500);
 
 /// Phantom marker binding the session and replication types.
 type PairMark<S, R> = PhantomData<fn() -> (S, R)>;
@@ -426,6 +431,11 @@ where
   /// Dispatches one cancel request against this core's tables.
   pub(super) fn dispatch_cancel(&self, req: &CancelReq) -> CancelMatch {
     let matched = cancel::dispatch(req, &self.registry, &self.idle_cancel);
+    if matched == CancelMatch::Idle {
+      // A parked match is only observed by the idle sweep, so request one now
+      // instead of waiting for the coarse one-hertz pass.
+      self.idle_sweep.wake_all();
+    }
     if matched == CancelMatch::Miss {
       log::debug!(
         "anydb_pg_server: rejected cancel request for pid {}",
@@ -529,10 +539,12 @@ where
       match select(poll, stop.wait()).await {
         Either::Left(Ok(())) => {}
         Either::Left(Err(err)) => {
-          // A listener that keeps failing must not spin the worker core at
-          // 100% CPU; the short pause matches the shared idle-wait backoff.
+          // The listener marked itself invalid and rebuilds on the next poll;
+          // a bounded backoff absorbs a failed rebuild without a poll timer.
           log::debug!("anydb_pg_server: notify listener poll failed: {err:?}");
-          sleep(Duration::from_millis(10)).await;
+          if let Either::Left(()) = select(stop.wait(), sleep(LISTENER_BACKOFF)).await {
+            break;
+          }
         }
         Either::Right(()) => break,
       }
@@ -580,7 +592,9 @@ fn spawn_cancel_listener<S, R, A, H, C>(
           if drain_cancel_batch(&mut listener, &server) {
             server.idle_sweep.wake_all();
           }
-          sleep(Duration::from_millis(10)).await;
+          if let Either::Left(()) = select(stop.wait(), sleep(LISTENER_BACKOFF)).await {
+            break;
+          }
         }
         Either::Right(()) => break,
       }
@@ -619,11 +633,10 @@ where
     }
   }
   for pid in listener.take_pid_li() {
+    // The engine already delivered the signal to the parked entry with its
+    // reason, so a plain cancel never closes a connection here; only an active
+    // wire registration still needs its abort broadcast.
     server.registry.abort(pid);
-    if let Some(entry) = server.idle_cancel.borrow().get(&pid) {
-      entry.source.abort();
-      woke_idle = true;
-    }
   }
   woke_idle
 }

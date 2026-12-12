@@ -593,7 +593,13 @@ where
   /// cancellation, so a shutdown storm of resumed connections cannot exhaust
   /// the tenant quota.
   async fn cancel_resume(&self, pid: u32, conn: &mut Conn) -> Error {
-    let _ = encode::send_error(conn, &cancel_diag());
+    // Only an administrator terminate or a shutdown aborts a parked source, so
+    // the connection reports the PostgreSQL admin-shutdown diagnostic instead
+    // of a query-cancel one before it closes.
+    let diag = PgDiag::new(SQLSTATE_ADMIN_SHUTDOWN, ADMIN_SHUTDOWN_MSG);
+    if let Err(err) = encode::send_error(conn, &diag) {
+      log::debug!("anydb_pg_server: cancelled resume diagnostic failed: {err:?}");
+    }
     let _ = conn.flush().await;
     let _ = conn.shutdown().await;
     self.release_pid(pid).await;

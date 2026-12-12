@@ -7,5 +7,6 @@
 mod cancel;
 mod drain;
 mod harness;
+mod issue07f3e4b_parked;
 mod lease;
 mod read_write;
