@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use anydb_base::{DatabaseId, TenantId, Tso};
 use anydb_cdc::{WatchEvent, WatchKind, WatchPayload};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_valkey_queue::{KeyWakeInbox, ListPop, QueueCfg, ValkeyQueue};
+use anydb_valkey_queue::{Error, KeyWakeInbox, ListPop, QueueCfg, ValkeyQueue};
 use anydb_valkey_store::ValkeyKeyspace;
 use hio_sync::AbortSource;
 
@@ -416,4 +416,19 @@ fn watch_event_wakes_a_blocked_consumer() {
     ..event
   };
   assert_eq!(queue.on_watch_event(&other).expect("ignored kind"), 0);
+}
+
+#[test]
+fn stale_binding_wakes_a_blocked_consumer() {
+  let (queue, ..) = setup();
+  let mut waiting = pin!(queue.blmove(b"src", b"dst", true, false, None));
+  assert!(poll_until_blocked(&mut waiting, &queue, 1));
+
+  // A rotation or flush drops the engine from the backend and wakes its
+  // waiters. The blocked command must observe the invalidated binding and
+  // reopen instead of re-parking where no wake can reach it.
+  queue.mark_binding_stale();
+  queue.wake_all_blocked();
+  assert!(matches!(block_on(waiting), Err(Error::StaleBinding)));
+  assert_eq!(queue.blocked_cnt(), 0);
 }

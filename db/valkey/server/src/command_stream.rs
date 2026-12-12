@@ -282,13 +282,20 @@ async fn cmd_xread<B: KvClient + 'static>(
     sink.error_body(b"ERR Invalid stream ID specified as stream command argument")?;
     return Ok(true);
   };
-  let queue = match ctx.open_queue() {
-    Ok(queue) => queue,
-    Err(err) => return queue_err(sink, err),
+  let res = match cfg.block {
+    Some(block) => {
+      ctx
+        .block_queue_run(Some(block), false, async |queue, left| {
+          let retry_cfg = XReadCfg { block: left, ..cfg };
+          queue.xread(&key_li, &id_li, &retry_cfg).await
+        })
+        .await
+    }
+    None => match ctx.open_queue() {
+      Ok(queue) => queue.xread(&key_li, &id_li, &cfg).await,
+      Err(err) => Err(err),
+    },
   };
-  let _guard = cfg.block.map(|_| ctx.block_guard_queue(&queue));
-  let res = queue.xread(&key_li, &id_li, &cfg).await;
-  drop(_guard);
   match res {
     Ok(Some(read_li)) => put_read_li(sink, read_li),
     Ok(None) => {

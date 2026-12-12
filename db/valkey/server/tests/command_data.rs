@@ -7,7 +7,7 @@ use std::time::Duration;
 use anydb_base::{AuthCredential, KeyspaceId, TenantId, TimeoutBudget};
 use anydb_kv::{KeyspaceCodec, TxnCfg, TxnMode};
 use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
-use anydb_valkey_proto::RespVersion;
+use anydb_valkey_proto::{RespDecoder, RespFrame, RespVersion};
 use anydb_valkey_server::{SessionControl, ValkeySession};
 use anydb_valkey_store::{PhysDb, ValkeyKeyspace, meta_key};
 use hio::time::sleep;
@@ -586,4 +586,60 @@ async fn command_replays_a_retryable_transaction_conflict() {
   assert_eq!(out, b"+OK\r\n");
   let (out, _) = run_cmd(&server, &mut session, &[b"GET", b"replay"]).await;
   assert_eq!(out, b"$5\r\nvalue\r\n");
+}
+
+/// Decodes one `SCAN` reply into its cursor and key page.
+fn scan_reply(raw: &[u8]) -> (String, Vec<String>) {
+  let mut decoder = RespDecoder::new(raw);
+  let RespFrame::Array(Some(frame_li)) = decoder
+    .next_frame()
+    .expect("valid resp frame")
+    .expect("complete resp frame")
+  else {
+    panic!("SCAN reply must be an array");
+  };
+  let RespFrame::Bulk(Some(cursor)) = &frame_li[0] else {
+    panic!("SCAN cursor must be a bulk string");
+  };
+  let RespFrame::Array(Some(key_frame_li)) = &frame_li[1] else {
+    panic!("SCAN keys must be an array");
+  };
+  let key_li = key_frame_li
+    .iter()
+    .map(|frame| match frame {
+      RespFrame::Bulk(Some(key)) => String::from_utf8_lossy(key).into_owned(),
+      _ => panic!("SCAN key must be a bulk string"),
+    })
+    .collect();
+  (String::from_utf8_lossy(cursor).into_owned(), key_li)
+}
+
+#[hio::test]
+async fn scan_cursor_is_decimal_and_pagination_is_complete() {
+  let server = mock_server();
+  let mut session = default_session(&server, 1).await;
+  for key in ["scan-a", "scan-b", "scan-c"] {
+    let (out, _) = run_cmd(&server, &mut session, &arg_li(&["SET", key, "v"])).await;
+    assert_eq!(out, b"+OK\r\n");
+  }
+  let mut cursor = String::from("0");
+  let mut seen = Vec::new();
+  for _ in 0..8 {
+    let (out, _) = run_cmd(
+      &server,
+      &mut session,
+      &arg_li(&["SCAN", &cursor, "MATCH", "scan-*", "COUNT", "1"]),
+    )
+    .await;
+    let (next, key_li) = scan_reply(&out);
+    // Every client driver decodes the cursor as an unsigned 64-bit integer.
+    next.parse::<u64>().expect("decimal SCAN cursor");
+    seen.extend(key_li);
+    if next == "0" {
+      break;
+    }
+    cursor = next;
+  }
+  seen.sort();
+  assert_eq!(seen, vec!["scan-a", "scan-b", "scan-c"]);
 }

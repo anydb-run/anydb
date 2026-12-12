@@ -25,7 +25,11 @@ use hio::{
 };
 use ihash::{HashMap, HashMapExt};
 
-use crate::{engine::ValkeyQueue, error::Result, wake::Waiter};
+use crate::{
+  engine::ValkeyQueue,
+  error::{Error, Result},
+  wake::Waiter,
+};
 
 /// One registered waiter.
 struct BlockEntry {
@@ -273,6 +277,13 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
   {
     let mut triggered: Option<BlockGuard> = None;
     loop {
+      // A rotation or flush drops the backend binding while this command still
+      // holds the engine `Rc`. Reporting the stale binding lets the caller
+      // reopen a fresh engine and keep the original absolute deadline instead
+      // of re-parking on an engine the wake pump can no longer reach.
+      if self.binding_stale() {
+        return Err(Error::StaleBinding);
+      }
       if let Some(value) = attempt().await? {
         if let Some(mut guard) = triggered.take() {
           guard.mark_handled();
