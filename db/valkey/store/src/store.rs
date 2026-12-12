@@ -10,7 +10,7 @@ use core::cell::{Cell, RefCell};
 use std::time::Instant;
 
 use anydb_base::{DatabaseId, TenantId, TimeoutBudget, cas_backoff_wait, tso_physical_ms};
-use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq, TiKvTxn, TxnCfg};
+use anydb_kv::{KvClient, MutationEntry, ReadMode, ScanReq, TiKvTxn, TxnCfg};
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
@@ -31,7 +31,6 @@ use crate::{
 const SAMPLE_SEED_STEP: u64 = 0x9e37_79b9_7f4a_7c15;
 /// Attempts of one database-map CAS swap before reporting a conflict.
 const DB_MAP_CAS_RETRY: u32 = 8;
-
 /// Engine bound to one tenant and database of a Valkey keyspace.
 pub struct ValkeyStore<B> {
   pub(crate) backend: B,
@@ -52,8 +51,9 @@ pub struct ValkeyStore<B> {
   /// Test-only wall-clock override; production derives time from the snapshot
   /// or transaction TSO so every core agrees on expiry without a local clock.
   clock: Option<fn() -> u64>,
-  /// Latest PD TSO observed by this engine, used to stamp GC enqueue times.
-  last_ts: Cell<u64>,
+  /// Latest PD TSO observed by this engine, used to stamp GC enqueue times
+  /// and as the cached snapshot of a checked point read.
+  pub(crate) last_ts: Cell<u64>,
   /// Monotonic local seed of the sampling commands.
   ///
   /// A per-engine counter keeps `RANDOMKEY` varied without spending a TSO round
@@ -89,8 +89,13 @@ pub(crate) struct WriteOpt {
 
 /// Read view shared by metadata and chunk row reads.
 pub enum View<'a, B: KvClient + 'static> {
-  /// Standalone snapshot timestamp.
-  Snapshot(u64),
+  /// Standalone snapshot timestamp and the routing mode of its reads.
+  Snapshot {
+    /// Snapshot timestamp shared by every row of the read.
+    ts: u64,
+    /// Routing mode applied to each point read of the snapshot.
+    mode: ReadMode,
+  },
   /// Transaction snapshot used by read-modify-write commands.
   Txn(&'a TiKvTxn<B>),
 }
@@ -100,7 +105,7 @@ impl<B: KvClient + 'static> View<'_, B> {
   #[inline]
   pub(crate) fn start_ts(&self) -> u64 {
     match self {
-      Self::Snapshot(ts) => *ts,
+      Self::Snapshot { ts, .. } => *ts,
       Self::Txn(txn) => txn.start_ts(),
     }
   }
@@ -280,6 +285,16 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   #[inline]
   pub(crate) fn last_ts(&self) -> u64 {
     self.last_ts.get()
+  }
+
+  /// Records the commit timestamp of a write that just succeeded.
+  ///
+  /// A later point read can start from this timestamp instead of allocating a
+  /// new one: the commit is already visible at its own commit timestamp, so
+  /// `RcCheckTs` accepts the read unless a still newer commit raced it.
+  #[inline]
+  pub(crate) fn observe_commit_ts(&self, commit_ts: u64) {
+    self.last_ts.set(commit_ts);
   }
 
   /// Refreshes the observed TSO without allocating a container version.
@@ -466,51 +481,6 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     Err(Error::DbEpochMismatch)
   }
 
-  /// Captures one standalone read snapshot.
-  pub async fn snapshot_view(&self) -> Result<View<'static, B>> {
-    let ts = self.backend.tso().await?;
-    self.last_ts.set(ts);
-    Ok(View::Snapshot(ts))
-  }
-
-  /// Reads one batch of logical user rows through `view`.
-  pub async fn view_get_li(
-    &self,
-    view: &View<'_, B>,
-    key_li: Vec<Vec<u8>>,
-  ) -> Result<Vec<Option<Vec<u8>>>> {
-    for key in &key_li {
-      self
-        .keyspace
-        .guard_user_key(self.tenant_id, self.phys_db.get(), key)?;
-    }
-    self.view_get_raw(view, key_li).await
-  }
-
-  /// Reads one batch of already validated rows through `view`.
-  pub(crate) async fn view_get_raw(
-    &self,
-    view: &View<'_, B>,
-    key_li: Vec<Vec<u8>>,
-  ) -> Result<Vec<Option<Vec<u8>>>> {
-    match view {
-      View::Snapshot(ts) => Ok(
-        self
-          .backend
-          .get(GetReq {
-            key_li,
-            ts: *ts,
-            mode: ReadMode::Leader,
-            budget: TimeoutBudget::empty(),
-            now: Instant::now(),
-            request_source: None,
-          })
-          .await?,
-      ),
-      View::Txn(txn) => Ok(txn.batch_get(&key_li).await?),
-    }
-  }
-
   /// Scans one logical user range through `view`.
   pub async fn view_scan(
     &self,
@@ -537,7 +507,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       .keyspace
       .guard_user_range(self.tenant_id, phys, begin, end)?;
     match view {
-      View::Snapshot(ts) => Ok(
+      View::Snapshot { ts, mode } => Ok(
         self
           .backend
           .scan(ScanReq {
@@ -545,7 +515,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
             end: end.to_vec(),
             limit,
             ts: *ts,
-            mode: ReadMode::Leader,
+            mode: *mode,
             busy_threshold_ms: 0,
             not_fill_cache: false,
             request_source: "internal_valkey".into(),
@@ -570,7 +540,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       .keyspace
       .guard_user_range(self.tenant_id, self.phys_db.get(), begin, end)?;
     match view {
-      View::Snapshot(ts) => Ok(
+      View::Snapshot { ts, mode } => Ok(
         self
           .backend
           .scan_reverse(ScanReq {
@@ -578,7 +548,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
             end: end.to_vec(),
             limit,
             ts: *ts,
-            mode: ReadMode::Leader,
+            mode: *mode,
             busy_threshold_ms: 0,
             not_fill_cache: false,
             request_source: "internal_valkey".into(),

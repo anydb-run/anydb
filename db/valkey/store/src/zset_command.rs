@@ -75,7 +75,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
 
   /// `ZSCORE`: score of one member.
   pub async fn zscore(&self, key: &[u8], member: &[u8]) -> Result<Option<f64>> {
-    let view = self.snapshot_view().await?;
+    let view = self.point_view().await?;
     let (meta, expired_li) = self.zset_load_read(&view, key).await?;
     let Some(meta) = meta else {
       self.defer_expired(expired_li);

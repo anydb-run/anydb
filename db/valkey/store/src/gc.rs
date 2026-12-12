@@ -43,6 +43,14 @@ const GC_QUEUE_SCAN_PAGE: u32 = 64;
 const PUBSUB_SWEEP_PAGE: u32 = 64;
 /// Upper bound of queue rows examined by one drain call.
 const GC_QUEUE_SCAN_MAX: usize = 4_096;
+/// Compile-time ceiling of the tasks one drain call may reclaim.
+///
+/// The caller supplies a runtime batch size, but a single background pass is
+/// bounded here so a misconfigured batch can never monopolise the core or grow
+/// the per-pass bookkeeping without limit.
+pub const GC_DRAIN_TASK_MAX: usize = 1_024;
+/// Compile-time ceiling of the pub/sub registry rows one drain call may sweep.
+const PUBSUB_DRAIN_TASK_MAX: usize = 1_024;
 
 /// Fixed queue value of one GC task.
 ///
@@ -137,6 +145,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   /// destroy, regardless of its row count. A version inside the window is
   /// skipped without consuming the budget of the versions behind it.
   pub async fn drain_gc(&self, max_task: usize) -> Result<GcDrain> {
+    let max_task = max_task.min(GC_DRAIN_TASK_MAX);
     let drain = self.drain_scope_gc(max_task).await?;
     if max_task == 0 {
       return Ok(drain);
@@ -154,6 +163,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   /// physical scopes, so it sweeps the registry once after the loops instead of
   /// repeating the same tenant-wide scan for every scope.
   pub async fn drain_scope_gc(&self, max_task: usize) -> Result<GcDrain> {
+    let max_task = max_task.min(GC_DRAIN_TASK_MAX);
     if max_task == 0 {
       return Ok(GcDrain::default());
     }
@@ -222,6 +232,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   /// concurrent publisher conflicts instead of being deleted. A row that does
   /// not carry the fixed registry layout is reported instead of being skipped.
   pub async fn drain_pubsub_gc(&self, max_task: usize) -> Result<usize> {
+    let max_task = max_task.min(PUBSUB_DRAIN_TASK_MAX);
     if max_task == 0 {
       return Ok(0);
     }
@@ -229,7 +240,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let end = pubsub_end(self.tenant_id);
     let mut done = 0_usize;
     loop {
-      let txn = self.begin_txn().await?;
+      let txn = self
+        .begin_txn()
+        .await?
+        .with_request_source("internal_valkey_gc");
       let now = self.now_ms(&View::Txn(&txn));
       let pair_li = txn.scan(&cursor, &end, PUBSUB_SWEEP_PAGE).await?;
       if pair_li.is_empty() {

@@ -392,7 +392,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
           // the replica resumes at the exact byte its stream continues from.
           let view = self.backend.open(tenant_id, db_id)?.snapshot_view().await?;
           let snapshot_ts = match view {
-            View::Snapshot(ts) => ts,
+            View::Snapshot { ts, .. } => ts,
             View::Txn(_) => {
               session.repl_link = Some(link);
               return Err(Error::Protocol(

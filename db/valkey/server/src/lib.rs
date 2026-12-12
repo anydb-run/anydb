@@ -61,6 +61,7 @@ mod server;
 mod server_spi;
 mod session;
 mod session_registry;
+mod squash;
 mod store_ctx;
 mod txn;
 mod txn_command;

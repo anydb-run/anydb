@@ -8,7 +8,7 @@
 
 use core::{result::Result as CoreResult, slice};
 
-use anydb_kv::{KvClient, MutationEntry, TiKvTxn};
+use anydb_kv::{KvClient, MutationEntry, ReadMode, TiKvTxn};
 
 use crate::{
   DbFence, Error, NoHook, Result, TxnHook, ValkeyMeta, ValkeyStore, ValkeyType, encode_meta,
@@ -262,7 +262,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       .record_mutation_li(mutation_li, &primary)
       .map_err(Error::from)?;
     let flush_li = hook.attach(&mut txn, key_li).await?;
-    txn.commit().await.map_err(Error::from)?;
+    let outcome = txn.commit().await.map_err(Error::from)?;
+    self.observe_commit_ts(outcome.commit_ts);
     Ok(flush_li)
   }
 
@@ -286,7 +287,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     txn
       .record_mutation_li(mutation_li, &primary)
       .map_err(Error::from)?;
-    txn.commit().await.map_err(Error::from)?;
+    let outcome = txn.commit().await.map_err(Error::from)?;
+    self.observe_commit_ts(outcome.commit_ts);
     Ok(())
   }
 
@@ -330,7 +332,13 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       }
       let ts = self.backend.tso().await?;
       let latest_raw = self
-        .view_get_raw(&View::Snapshot(ts), vec![key.clone()])
+        .view_get_raw(
+          &View::Snapshot {
+            ts,
+            mode: ReadMode::Leader,
+          },
+          vec![key.clone()],
+        )
         .await?
         .pop()
         .flatten();

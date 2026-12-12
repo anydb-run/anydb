@@ -26,6 +26,7 @@ use crate::{
   idle::{ValkeyConn, ValkeyIdle},
   server::{CANCEL_SECRET_BYTE, CancelMap, ValkeyServer},
   session_registry::await_either_abort,
+  squash::MultiCommandSquasher,
   wire::{MAX_INLINE_LINE, ValkeyWire, stream_from_idle},
 };
 
@@ -264,9 +265,15 @@ impl<B: KvClient + 'static, W: RemoteWake> ProtocolServerSpi for ValkeyServer<B,
       let mut control;
       let mut request_byte = 0_u64;
       let mut cpu_total = 0_u64;
-      // Execute every frame the pipeline already delivered into the same reply
-      // buffer, then flush them in one zero-copy write.
+      // One bounded batch shares a single monotonic reading. Every statement
+      // budget of the batch reuses it, and the batch flushes one reply buffer
+      // with one zero-copy write.
+      let mut squash = MultiCommandSquasher::new(Instant::now());
+      conn.session.begin_batch(squash.started());
       loop {
+        squash.begin_frame();
+        // The slow-log threshold is the one semantic use that still needs the
+        // duration of an individual command.
         let started = Instant::now();
         // `CLIENT KILL` and listener shutdown both interrupt an in-flight
         // command, so a long storage round trip or Lua script stops at once
@@ -302,6 +309,12 @@ impl<B: KvClient + 'static, W: RemoteWake> ProtocolServerSpi for ValkeyServer<B,
           }
         }
         if control != SessionControl::Continue || abort.is_aborted() || kill_tok.is_aborted() {
+          break;
+        }
+        // A peer that pipelines faster than it reads must not keep one batch
+        // alive forever; the remaining buffered frames are served by the next
+        // batch after this reply buffer has been flushed.
+        if !squash.has_room() {
           break;
         }
         match conn.wire.take_buffered_command() {

@@ -5,7 +5,7 @@ use std::time::Instant;
 use hipstr::LocalHipStr;
 use ihash::HashSet;
 
-use super::{MutOp, MutationEntry, ReadMode, TiKvTxn};
+use super::{MutOp, MutationEntry, TiKvTxn};
 use crate::{
   backend::{BufferGetReq, GetReq, KvClient, ScanReq},
   error::{KvError, KvResult},
@@ -42,24 +42,11 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
       now: Instant::now(),
       request_source: self.request_source.clone(),
     };
-    match self.client.get(req).await {
-      // A follower that is not ready falls back to the leader. Rebuilding the
-      // one-key request avoids cloning it on every read.
-      Err(KvError::DataNotReady) if self.state.read_mode != ReadMode::Leader => {
-        let leader = GetReq {
-          key_li: vec![key.to_vec()],
-          ts: self.state.start_ts,
-          mode: ReadMode::Leader,
-          budget: self.budget,
-          now: Instant::now(),
-          request_source: self.request_source.clone(),
-        };
-        let mut value_li = self.client.get(leader).await?;
-        Ok(value_li.pop().flatten())
-      }
-      Ok(mut value_li) => Ok(value_li.pop().flatten()),
-      Err(err) => Err(err),
-    }
+    // The caller selected the read mode; an unready replica or a failed
+    // `RcCheckTs` probe is reported unchanged instead of being retried on the
+    // leader behind the caller's back.
+    let mut value_li = self.client.get(req).await?;
+    Ok(value_li.pop().flatten())
   }
 
   /// Reads a batch of keys, layering the write buffer and flushed chunk.
@@ -82,9 +69,6 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
       }
     }
     if !fetch_li.is_empty() {
-      // Only a follower read needs the keys after the first attempt; the
-      // leader fast path moves them without a defensive copy.
-      let leader_fallback = (self.state.read_mode != ReadMode::Leader).then(|| fetch_li.clone());
       let req = GetReq {
         key_li: fetch_li,
         ts: self.state.start_ts,
@@ -93,22 +77,9 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
         now: Instant::now(),
         request_source: self.request_source.clone(),
       };
-      let value_li = match self.client.get(req).await {
-        Err(KvError::DataNotReady) if self.state.read_mode != ReadMode::Leader => {
-          self
-            .client
-            .get(GetReq {
-              key_li: leader_fallback.unwrap_or_default(),
-              ts: self.state.start_ts,
-              mode: ReadMode::Leader,
-              budget: self.budget,
-              now: Instant::now(),
-              request_source: self.request_source.clone(),
-            })
-            .await?
-        }
-        other => other?,
-      };
+      // An unready replica stays an error: retrying on the leader here would
+      // silently weaken the consistency level the caller asked for.
+      let value_li = self.client.get(req).await?;
       for (position, value) in fetch_pos_li.into_iter().zip(value_li) {
         if let Some(slot) = out.get_mut(position) {
           *slot = value;
@@ -178,7 +149,12 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
       ts: self.state.start_ts,
       mode: self.state.read_mode,
       busy_threshold_ms: 0,
-      not_fill_cache: false,
+      // A background GC sweep must not evict live user rows from the block
+      // cache; every foreground scan keeps filling it.
+      not_fill_cache: self
+        .request_source
+        .as_ref()
+        .is_some_and(|source| source.as_str() == "internal_valkey_gc"),
       request_source: self
         .request_source
         .clone()
@@ -186,26 +162,12 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
       budget: self.budget,
       now: Instant::now(),
     };
-    // Only a follower read needs a second copy for the leader fallback.
-    let fallback = (self.state.read_mode != ReadMode::Leader).then(|| req.clone());
-    let result = if reverse {
-      self.client.scan_reverse(req).await
+    // The scan keeps the requested routing mode: a replica that is not ready
+    // surfaces its error instead of being replaced by a leader scan.
+    let mut pair_li = if reverse {
+      self.client.scan_reverse(req).await?
     } else {
-      self.client.scan(req).await
-    };
-    let mut pair_li = match result {
-      Err(KvError::DataNotReady) if self.state.read_mode != ReadMode::Leader => {
-        let Some(mut leader) = fallback else {
-          return Err(KvError::DataNotReady);
-        };
-        leader.mode = ReadMode::Leader;
-        if reverse {
-          self.client.scan_reverse(leader).await?
-        } else {
-          self.client.scan(leader).await?
-        }
-      }
-      other => other?,
+      self.client.scan(req).await?
     };
     if overlay_li.is_empty() {
       return Ok(pair_li);

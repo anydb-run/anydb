@@ -11,7 +11,6 @@
 //! pub/sub and connection commands the dialect allows.
 
 use core::result::Result as CoreResult;
-use std::time::Instant;
 
 use anydb_base::{DatabaseId, Error as BaseError, GuardedError, TimeoutBudget, guarded, now_ms};
 use anydb_kv::KvClient;
@@ -499,7 +498,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       put_reply_frame(out, &reply.as_frame(), session.version)?;
       return Ok(SessionControl::Continue);
     }
-    let budget = session.statement_budget(Instant::now());
+    let budget = session.statement_budget(session.batch_now());
     // A blocking command owns its explicit timeout, so the statement budget
     // must not cancel it early; only the kill token can interrupt the wait.
     let run_budget = if is_blocking_cmd(name, arg_li) {

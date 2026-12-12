@@ -157,6 +157,13 @@ pub struct ValkeySession {
   pub(crate) acl_sync: AclSyncClock,
   /// Outbound replication handshake and attachment of this connection.
   pub(crate) repl_link: Option<ReplLink>,
+  /// Monotonic start of the pipeline batch currently being served.
+  ///
+  /// Every statement budget of the batch reuses this one reading instead of
+  /// sampling the clock once per command. The active loop refreshes it at each
+  /// batch boundary; a session used directly outside the loop keeps the reading
+  /// taken at construction.
+  batch_now: Instant,
 }
 
 impl ValkeySession {
@@ -206,7 +213,24 @@ impl ValkeySession {
       lease: None,
       acl_sync: AclSyncClock::default(),
       repl_link: None,
+      batch_now: Instant::now(),
     }
+  }
+
+  /// Starts one pipeline batch at `now`.
+  ///
+  /// The reading is shared by every command admitted to the batch, so a
+  /// pipelined burst does not sample the monotonic clock per command.
+  #[inline]
+  pub fn begin_batch(&mut self, now: Instant) {
+    self.batch_now = now;
+  }
+
+  /// Monotonic start of the current pipeline batch.
+  #[inline]
+  #[must_use]
+  pub const fn batch_now(&self) -> Instant {
+    self.batch_now
   }
 
   /// Whether the session completed a login.

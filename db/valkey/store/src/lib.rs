@@ -67,6 +67,7 @@ mod string_chunk;
 mod string_read;
 mod system_key;
 mod txn_read;
+mod view;
 mod zset;
 mod zset_algebra;
 mod zset_bct;
