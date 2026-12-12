@@ -149,6 +149,18 @@ fn numeric_text_cast_and_regex_replace() {
     ),
     "a-b-c"
   );
+
+  // `concat` accepts any argument type and renders its output text form.
+  let node_li = [
+    ExprNode::Int4(7),
+    ExprNode::Text(":"),
+    ExprNode::Float8(1.5),
+    call(FuncId::Concat, &[ExprId(0), ExprId(1), ExprId(2)]),
+  ];
+  assert_eq!(
+    text_of(&eval(&node_li, &[ExprId(0), ExprId(1), ExprId(2)], ExprId(3)).unwrap()),
+    "7:1.5"
+  );
 }
 
 #[test]

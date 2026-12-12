@@ -187,7 +187,7 @@ fn truncate<'a>(arg_li: &[Datum<'a>], id: FuncId, zone: TimeZone) -> Result<Datu
     TruncUnit::Millennium => first_year(zoned.year(), 1000, true, zone)?,
     TruncUnit::Century => first_year(zoned.year(), 100, true, zone)?,
     TruncUnit::Decade => first_year(zoned.year(), 10, false, zone)?,
-    TruncUnit::Year => zoned.first_of_year()?.timestamp(),
+    TruncUnit::Year => zoned.first_of_year()?.start_of_day()?.timestamp(),
     TruncUnit::Quarter => {
       let month = (zoned.month() - 1) / 3 * 3 + 1;
       Date::new(zoned.year(), month, 1)?
@@ -195,7 +195,7 @@ fn truncate<'a>(arg_li: &[Datum<'a>], id: FuncId, zone: TimeZone) -> Result<Datu
         .start_of_day()?
         .timestamp()
     }
-    TruncUnit::Month => zoned.first_of_month()?.timestamp(),
+    TruncUnit::Month => zoned.first_of_month()?.start_of_day()?.timestamp(),
     TruncUnit::Week => {
       let date = zoned.date();
       let back = i64::from(date.weekday().to_monday_zero_offset());

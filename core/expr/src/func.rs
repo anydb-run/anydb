@@ -82,8 +82,11 @@ func_table! {
   SplitPart => "split_part", [SqlType::Text, SqlType::Text, SqlType::Int4], SqlType::Text, false;
   Like => "like", [SqlType::Text, SqlType::Text], SqlType::Bool, true;
   LikeInsensitive => "ilike", [SqlType::Text, SqlType::Text], SqlType::Bool, true;
-  Concat => "concat", [SqlType::Text], SqlType::Text, true;
-  ConcatWs => "concat_ws", [SqlType::Text, SqlType::Text], SqlType::Text, true;
+  // PostgreSQL declares `concat(VARIADIC "any")`: every argument is rendered
+  // with its output text form, so integers, numerics and intervals concatenate
+  // without an explicit cast.
+  Concat => "concat", [SqlType::Any], SqlType::Text, true;
+  ConcatWs => "concat_ws", [SqlType::Text, SqlType::Any], SqlType::Text, true;
   Repeat => "repeat", [SqlType::Text, SqlType::Int4], SqlType::Text, false;
   Reverse => "reverse", [SqlType::Text], SqlType::Text, false;
   Left => "left", [SqlType::Text, SqlType::Int4], SqlType::Text, false;

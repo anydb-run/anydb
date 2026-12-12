@@ -66,6 +66,8 @@ fn extract_field(field: &'static str, source: Datum<'_>) -> Result<f64, Error> {
 fn date_trunc_units_follow_the_calendar() -> TestResult {
   let case_li = [
     ("week", "2024-01-03T12:34:56Z", "2024-01-01T00:00:00Z"),
+    ("months", "2024-01-03T12:34:56Z", "2024-01-01T00:00:00Z"),
+    ("years", "2024-01-03T12:34:56Z", "2024-01-01T00:00:00Z"),
     ("days", "2024-01-03T12:34:56Z", "2024-01-03T00:00:00Z"),
     ("hours", "2024-01-03T12:34:56Z", "2024-01-03T12:00:00Z"),
     ("decade", "2024-06-01T00:00:00Z", "2020-01-01T00:00:00Z"),
