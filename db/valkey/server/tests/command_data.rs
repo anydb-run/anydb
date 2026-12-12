@@ -643,3 +643,56 @@ async fn scan_cursor_is_decimal_and_pagination_is_complete() {
   seen.sort();
   assert_eq!(seen, vec!["scan-a", "scan-b", "scan-c"]);
 }
+
+#[hio::test]
+async fn sscan_pages_members_with_pattern_and_cursor() {
+  let server = mock_server();
+  let mut session = default_session(&server, 1).await;
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["SADD", "sset", "alpha", "beta", "gamma"]),
+  )
+  .await;
+  assert_eq!(out, b":3\r\n");
+  let mut cursor = String::from("0");
+  let mut seen = Vec::new();
+  for _ in 0..8 {
+    let (out, _) = run_cmd(
+      &server,
+      &mut session,
+      &arg_li(&["SSCAN", "sset", &cursor, "COUNT", "1"]),
+    )
+    .await;
+    let (next, member_li) = scan_reply(&out);
+    seen.extend(member_li);
+    if next == "0" {
+      break;
+    }
+    cursor = next;
+  }
+  seen.sort();
+  assert_eq!(seen, vec!["alpha", "beta", "gamma"]);
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["SSCAN", "sset", "0", "MATCH", "a*", "COUNT", "10"]),
+  )
+  .await;
+  let (next, member_li) = scan_reply(&out);
+  assert_eq!(next, "0");
+  assert_eq!(member_li, vec!["alpha"]);
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["SSCAN", "missing", "0"])).await;
+  let (next, member_li) = scan_reply(&out);
+  assert_eq!(next, "0");
+  assert!(member_li.is_empty());
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["SSCAN", "sset", "zz"])).await;
+  assert!(text(&out).contains("ERR invalid cursor"));
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["SSCAN", "sset", "0", "COUNT", "0"]),
+  )
+  .await;
+  assert!(text(&out).contains("COUNT must be > 0"));
+}
