@@ -8,7 +8,10 @@ use anydb_sysview::{AdvisoryRemote, PgSysViewProvider, SequenceState};
 use hio_sync::AbortToken;
 
 use super::{prelude::*, *};
-use crate::pl_host::{SpiCache, SqlUdfEval, SqlUdfReq, build_udf_def};
+use crate::{
+  pl_host::{SpiCache, SqlUdfEval, SqlUdfReq, build_udf_def},
+  tier2::execute_grantee_li,
+};
 
 impl<B: KvClient> BridgeCtx<'_, B> {
   pub fn sys_context(&self, now_ts: i64) -> SysContext {
@@ -292,6 +295,14 @@ pub(super) fn build_snapshot_source<B: KvClient>(
       all_arg_ty_li.clear();
       arg_mode_li.clear();
     }
+    let mut execute_li = execute_grantee_li(engine, auth.tenant_id, auth.db_id, &sig_text);
+    if let Some(owner) = engine
+      .tier2
+      .routine_owner_of(auth.tenant_id, auth.db_id, &sig_text)
+      && !execute_li.contains(&owner)
+    {
+      execute_li.push(owner);
+    }
     routine_li.push(RoutineMeta {
       oid: seed_oid(&format!("routine.sql.{sig_text}")),
       name: routine.name,
@@ -311,6 +322,7 @@ pub(super) fn build_snapshot_source<B: KvClient>(
       secdef: routine.security_definer,
       lang: 14,
       src: routine.body,
+      execute_grantee_li: execute_li,
     });
   }
   for (sig, func) in engine
@@ -340,6 +352,15 @@ pub(super) fn build_snapshot_source<B: KvClient>(
     };
     let retset = matches!(func.ret, RetKind::SetOfScalar | RetKind::Table);
     let rettype = pl_return_oid(&func.source, func.ret);
+    let sig_text = sig.sig_text();
+    let mut execute_li = execute_grantee_li(engine, auth.tenant_id, auth.db_id, &sig_text);
+    if let Some(owner) = engine
+      .tier2
+      .routine_owner_of(auth.tenant_id, auth.db_id, &sig_text)
+      && !execute_li.contains(&owner)
+    {
+      execute_li.push(owner);
+    }
     let mut all_arg_ty_li = Vec::with_capacity(func.param_li.len());
     let mut arg_mode_li = Vec::with_capacity(func.param_li.len());
     for param in &func.param_li {
@@ -382,6 +403,7 @@ pub(super) fn build_snapshot_source<B: KvClient>(
       secdef: func.security_definer,
       lang: 9_020,
       src: func.body_src,
+      execute_grantee_li: execute_li,
     });
   }
   for func in ext_func_li {
@@ -423,6 +445,8 @@ pub(super) fn build_snapshot_source<B: KvClient>(
       secdef: false,
       lang: 13,
       src: func.name.to_string(),
+      // Extension functions keep PostgreSQL's implicit `PUBLIC` grant.
+      execute_grantee_li: Vec::new(),
     });
   }
   // `pg_inherits` rows are the partition-tree edges the directory knows about.
@@ -489,7 +513,7 @@ pub(super) fn build_plugin_reg_for_query<B: KvClient>(
   engine: &EngineCtx<B>,
   tenant_id: TenantId,
   db_id: DatabaseId,
-  udf_eval: Option<&Rc<SqlUdfEval>>,
+  udf_eval: Option<&Rc<SqlUdfEval<B>>>,
   guc: &HashMap<String, String>,
 ) -> Rc<RefCell<PluginRegistry>> {
   let scope = PluginScope::new(tenant_id, db_id);
@@ -510,9 +534,9 @@ pub(super) fn build_plugin_reg_for_query<B: KvClient>(
   Rc::new(RefCell::new(merged))
 }
 
-pub(super) fn build_sql_udf_plugin_def(
+pub(super) fn build_sql_udf_plugin_def<B: KvClient>(
   routine: &SqlRoutine,
-  udf_eval: Option<Rc<SqlUdfEval>>,
+  udf_eval: Option<Rc<SqlUdfEval<B>>>,
 ) -> PluginFuncDef {
   match udf_eval {
     Some(eval) => build_udf_def(routine, eval),
@@ -549,7 +573,7 @@ pub(crate) struct PartSysHostReq<'a, B: KvClient> {
   pub(crate) guc: &'a HashMap<String, String>,
   pub(crate) backend_pid: i32,
   pub(crate) listening_channel_li: &'a [String],
-  pub(crate) udf_eval: Option<&'a Rc<SqlUdfEval>>,
+  pub(crate) udf_eval: Option<&'a Rc<SqlUdfEval<B>>>,
   /// Cancellation token of the statement owning this host, if any.
   pub(crate) abort: Option<AbortToken>,
 }

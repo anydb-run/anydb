@@ -7,7 +7,7 @@ pub(super) use super::tier2_lit::PlSelectDesc;
 use super::{prelude::*, tier2_lit::*, *};
 use crate::{
   pl_host::{EmbedRoutineHost, HostReq},
-  tier2::{HioSpill, StmtTriggerReq, definer_identity},
+  tier2::{HioSpill, StmtTriggerReq, check_execute, definer_identity},
 };
 
 /// Inputs to execute one Tier-2 PL/pgSQL, `DO` or live SQL-routine statement.
@@ -468,6 +468,10 @@ impl<B: KvClient> EmbedSqlSession<B> {
       }
       None => None,
     };
+    if let Some((sig_key, _)) = &resolved_routine {
+      // A `SECURITY DEFINER` call still requires `EXECUTE` for the caller.
+      check_execute(&self.engine, &self.auth, &sig_key.sig_text())?;
+    }
     let (routine_auth, routine_bypass) = match &resolved_routine {
       Some((sig_key, compiled)) if compiled.security_definer => {
         definer_identity(

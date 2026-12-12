@@ -5,6 +5,7 @@ use anydb_engine_spi::SessionIdentity;
 use anydb_kv::KvClient;
 use anydb_pg_err::{SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_UNDEFINED_OBJECT};
 use anydb_pg_proto::{PgResult, pg_error};
+use anydb_tenant::TenantRole;
 use hipstr::LocalHipStr;
 use ihash::HashMap;
 
@@ -92,22 +93,40 @@ pub(crate) async fn definer_identity<B: KvClient>(
   now_micro: i64,
   budget: TimeoutBudget,
 ) -> PgResult<(SessionIdentity, bool)> {
-  let Some(owner) = engine
+  let owner = engine
     .tier2
-    .routine_owner_of(auth.tenant_id, auth.db_id, sig_text)
-  else {
+    .routine_owner_of(auth.tenant_id, auth.db_id, sig_text);
+  let role = match owner {
+    Some(owner) => engine
+      .tenant_store()
+      .map_err(store_diag)?
+      .get_role(auth.tenant_id, EngineKind::Pg, owner, budget)
+      .await
+      .map_err(store_diag)?,
+    None => None,
+  };
+  definer_identity_in(auth, sig_text, owner, role.as_ref(), now_micro)
+}
+
+/// Materializes a definer identity from an already resolved owner role.
+///
+/// The synchronous SQL-routine evaluator resolves the owner from the resident
+/// tenant snapshot, so it shares the exact validation and diagnostics of the
+/// asynchronous path instead of duplicating the fail-closed rules.
+pub(crate) fn definer_identity_in(
+  auth: &SessionIdentity,
+  sig_text: &str,
+  owner: Option<RoleId>,
+  role: Option<&TenantRole>,
+  now_micro: i64,
+) -> PgResult<(SessionIdentity, bool)> {
+  let Some(owner) = owner else {
     return Err(pg_error(
       "55000",
       format!("SECURITY DEFINER function \"{sig_text}\" has no recorded owner role"),
     ));
   };
-  let Some(role) = engine
-    .tenant_store()
-    .map_err(store_diag)?
-    .get_role(auth.tenant_id, EngineKind::Pg, owner, budget)
-    .await
-    .map_err(store_diag)?
-  else {
+  let Some(role) = role else {
     return Err(pg_error(
       SQLSTATE_UNDEFINED_OBJECT,
       format!(

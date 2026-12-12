@@ -220,9 +220,16 @@ impl<B: KvClient> EmbedRoutineHost<B> {
   ///
   /// A `SECURITY DEFINER` trigger routine runs under this identity and the
   /// caller must restore the invoker afterwards, including on failure.
+  ///
+  /// Row-security predicates are frozen into the plan at bind time, so every
+  /// cached plan belongs to the identity that bound it. Keeping the cache
+  /// across an identity switch would let a later invoker statement reuse a
+  /// definer plan and silently bypass or over-filter rows.
   pub(crate) fn switch_identity(&mut self, auth: &SessionIdentity, bypass_rls: bool) {
     self.auth = auth.clone();
     self.bypass_rls = bypass_rls;
+    self.plan_cache.clear();
+    self.plan_li.clear();
     self.bind_ctx = bind_context(auth, &self.guc);
     self.role_ctx = RoleContext {
       role_id: auth.role_id,

@@ -13,6 +13,7 @@ mod row_expr;
 mod sp;
 mod spi;
 mod sql_udf;
+mod sql_udf_expr;
 mod util;
 
 pub(crate) use cursor::EmbedCursor;
@@ -20,4 +21,4 @@ pub(crate) use host::{EmbedRoutineHost, HostReq};
 pub(crate) use row_expr::{EmbedRowEval, RowEvalHost};
 pub(crate) use spi::SpiCache;
 pub(crate) use sql_udf::{SqlUdfEval, SqlUdfReq, build_udf_def};
-pub(crate) use util::{SqlOutcome, static_sqlstate};
+pub(crate) use util::{SqlOutcome, catalog_sqlstate};

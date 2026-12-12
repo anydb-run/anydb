@@ -10,6 +10,7 @@ use crate::scan::rewrite::view_base_table;
 /// One resolved ACL subject.
 struct PrivilegeSubject {
   role_id: u64,
+  name: String,
   superuser: bool,
 }
 
@@ -35,7 +36,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       match function {
         "has_database_privilege" => self.database_privilege(object_arg, &subject, &token_li),
         "has_schema_privilege" => self.schema_privilege(object_arg, &subject, &token_li),
-        "has_function_privilege" => self.function_privilege(object_arg, &token_li),
+        "has_function_privilege" => self.function_privilege(object_arg, &subject, &token_li),
         "has_sequence_privilege" => self.sequence_privilege(object_arg, &subject, &token_li),
         "has_parameter_privilege" => self.parameter_privilege(object_arg, &token_li),
         _ => false,
@@ -149,6 +150,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
   fn privilege_subject(&self, arg: Option<&OwnedDatum>) -> Result<PrivilegeSubject> {
     let session = PrivilegeSubject {
       role_id: self.ctx.session.role_id.get(),
+      name: self.ctx.session.user_name.clone(),
       superuser: self.ctx.session.is_superuser,
     };
     let Some(arg) = arg else {
@@ -164,6 +166,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
           .ok_or_else(|| Error::NotFound(String::from("role")))?;
         Ok(PrivilegeSubject {
           role_id: role.role_id.get(),
+          name: role.name.to_string(),
           superuser: role.scope == RoleScope::ClusterSuperuser,
         })
       }
@@ -176,6 +179,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
           .ok_or_else(|| Error::NotFound(String::from("role")))?;
         Ok(PrivilegeSubject {
           role_id: role.role_id.get(),
+          name: role.name.to_string(),
           superuser: role.scope == RoleScope::ClusterSuperuser,
         })
       }
@@ -247,20 +251,58 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     }
   }
 
-  fn function_privilege(&self, object: &OwnedDatum, token_li: &[String]) -> bool {
+  fn function_privilege(
+    &self,
+    object: &OwnedDatum,
+    subject: &PrivilegeSubject,
+    token_li: &[String],
+  ) -> bool {
+    if !token_li
+      .iter()
+      .any(|token| token == "execute" || token == "all")
+    {
+      return false;
+    }
     let Some(oid) = self.function_object(object) else {
       return false;
     };
-    self.function_exists(oid)
-      && token_li
-        .iter()
-        .any(|token| token == "execute" || token == "all")
+    // Built-in functions carry PostgreSQL's default `PUBLIC` execute grant.
+    if dict::proc_by_oid(oid).is_some() {
+      return true;
+    }
+    let Some(routine) = self.find_in_scope(|tenant, db| {
+      self
+        .source
+        .routine_li(tenant, db)
+        .into_iter()
+        .find(|routine| routine.oid == oid)
+    }) else {
+      return false;
+    };
+    if subject.superuser {
+      return true;
+    }
+    if routine.execute_grantee_li.is_empty() {
+      return true;
+    }
+    if routine
+      .execute_grantee_li
+      .iter()
+      .any(|role_id| role_id.get() == 0 || role_id.get() == subject.role_id)
+    {
+      return true;
+    }
+    let tenant = self.tenant();
+    let pair_li = self.source.role_member_li(tenant);
+    routine.execute_grantee_li.iter().any(|role_id| {
+      self
+        .source
+        .role_by_id(tenant, *role_id)
+        .is_some_and(|role| inherits_role(pair_li, subject.name.as_str(), role.name.as_str()))
+    })
   }
 
   /// Whether `pg_proc` exposes a function with `oid`.
-  ///
-  /// PostgreSQL grants `EXECUTE` to `PUBLIC` for every new function, so the
-  /// check reduces to the built-in dictionary plus the stored routine list.
   fn function_exists(&self, oid: u32) -> bool {
     dict::proc_by_oid(oid).is_some()
       || self
@@ -450,6 +492,30 @@ fn validate_privilege_li(function: &str, raw: &str) -> Result<Vec<String>> {
     return Err(invalid(function, "privilege list is empty"));
   }
   Ok(out)
+}
+
+/// Whether `user` inherits `target` through the role membership edges.
+fn inherits_role(pair_li: &[(String, String)], user: &str, target: &str) -> bool {
+  if user == target {
+    return true;
+  }
+  let mut visited = vec![user];
+  let mut frontier = vec![user];
+  while let Some(current) = frontier.pop() {
+    for (role, member) in pair_li {
+      if member != current {
+        continue;
+      }
+      if role == target {
+        return true;
+      }
+      if !visited.contains(&role.as_str()) {
+        visited.push(role.as_str());
+        frontier.push(role.as_str());
+      }
+    }
+  }
+  false
 }
 
 fn invalid(function: &str, reason: &'static str) -> Error {

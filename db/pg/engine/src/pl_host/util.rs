@@ -2,7 +2,7 @@
 
 use anydb_base::OwnedDatum;
 use anydb_engine_spi::SessionIdentity;
-use anydb_pg_err::OidMap;
+use anydb_pg_err::{OidMap, PG_ERR_TABLE, SQLSTATE_INTERNAL_ERROR};
 use anydb_plan::BindContext;
 use anydb_plpgsql::Error as PlError;
 use anydb_sql_dialect::PgDialect;
@@ -66,52 +66,16 @@ impl SqlOutcome {
   }
 }
 
-/// Maps a dynamic SQLSTATE string onto a static code trusted by the wire layer.
+/// Maps a dynamic SQLSTATE string onto the catalogue's static code.
 ///
-/// `HostFailure` only exposes `&'static str`, so the common codes a routine can
-/// raise are enumerated; anything else collapses to `XX000`.
-pub(crate) fn static_sqlstate(code: &str) -> &'static str {
-  match code {
-    "02000" => "02000",
-    "0A000" => "0A000",
-    "21000" => "21000",
-    "22000" => "22000",
-    "22012" => "22012",
-    "22023" => "22023",
-    "2202E" => "2202E",
-    "23502" => "23502",
-    "23503" => "23503",
-    "23505" => "23505",
-    "23514" => "23514",
-    "25000" => "25000",
-    "25001" => "25001",
-    "25P02" => "25P02",
-    "25P04" => "25P04",
-    "34000" => "34000",
-    "3D000" => "3D000",
-    "3F000" => "3F000",
-    "40001" => "40001",
-    "42501" => "42501",
-    "42601" => "42601",
-    "42701" => "42701",
-    "42703" => "42703",
-    "42704" => "42704",
-    "42804" => "42804",
-    "42883" => "42883",
-    "428C9" => "428C9",
-    "42P01" => "42P01",
-    "42P02" => "42P02",
-    "42P07" => "42P07",
-    "54000" => "54000",
-    "54001" => "54001",
-    "55P03" => "55P03",
-    "57014" => "57014",
-    "P0001" => "P0001",
-    "P0002" => "P0002",
-    "P0003" => "P0003",
-    "XX000" => "XX000",
-    "XXA01" => "XXA01",
-    _ => "XX000",
+/// Every SQLSTATE PostgreSQL defines is present in [`PG_ERR_TABLE`], so a
+/// routine-level failure keeps its exact code instead of collapsing to
+/// `XX000`. A code outside the catalogue has no static spelling and reports
+/// `XX000`, the same state PostgreSQL uses for an internal failure.
+pub(crate) fn catalog_sqlstate(code: &str) -> &'static str {
+  match PG_ERR_TABLE.binary_search_by(|def| def.sqlstate.cmp(code)) {
+    Ok(index) => PG_ERR_TABLE[index].sqlstate,
+    Err(_) => SQLSTATE_INTERNAL_ERROR,
   }
 }
 
