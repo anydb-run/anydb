@@ -218,11 +218,6 @@ fn cms_key(value: f64) -> [u8; 8] {
   (value + 0.0).to_be_bytes()
 }
 
-/// Largest decimal precision TiKV 9 `MyDecimal` represents.
-const MAX_TIKV_NUMERIC_PREC: u16 = 38;
-/// Largest decimal scale TiKV 9 `MyDecimal` represents.
-const MAX_TIKV_NUMERIC_SCALE: u16 = 30;
-
 /// Statistics of one column.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnStat {
@@ -306,16 +301,6 @@ impl ColumnStat {
     self.histogram.as_ref().map_or(0.33, |histogram| {
       histogram.selectivity_range(low, high) * non_null
     })
-  }
-
-  /// Whether `numeric` values stay inside the TiKV `MyDecimal` domain.
-  pub fn numeric_safe(&self) -> bool {
-    self.kind != SqlType::Numeric
-      || matches!(
-        (self.numeric_prec, self.numeric_scale),
-        (Some(prec), Some(scale))
-          if prec <= MAX_TIKV_NUMERIC_PREC && scale <= MAX_TIKV_NUMERIC_SCALE
-      )
   }
 }
 

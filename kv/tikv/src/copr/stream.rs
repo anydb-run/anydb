@@ -25,7 +25,8 @@ pub struct CoprStream<B> {
   /// Whether the plan disables paging above a top-N or limit.
   pub(super) disables_paging: bool,
   pub(super) opt: CoprOpt,
-  pub(super) dag_data: Vec<u8>,
+  /// Encoded plan shared by every page of this stream.
+  pub(super) dag_data: Rc<[u8]>,
   pub(super) out_field_li: Vec<FieldType>,
   pub(super) start_ts: u64,
   pub(super) range: coprocessor::KeyRange,
@@ -67,7 +68,7 @@ impl<B: KvClient + 'static> CoprStream<B> {
       self.ramp.size().max(1).min(window.paging_size() as u64)
     };
     let req = CoprReq {
-      dag_data: self.dag_data.clone(),
+      dag_data: Rc::clone(&self.dag_data),
       out_field_li: self.out_field_li.clone(),
       task_li: vec![task_from(&route)],
       desc,

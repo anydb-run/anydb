@@ -480,7 +480,7 @@ fn desc_paging_body() -> TestResult {
       _other => return Err(KvError::Coprocessor("not an index scan")),
     }
     let req = CoprReq {
-      dag_data: plan.to_dag_request().encode_to_vec(),
+      dag_data: Rc::from(plan.to_dag_request().encode_to_vec()),
       out_field_li: Vec::new(),
       task_li: vec![CoprTask {
         region_id: region.id,

@@ -421,8 +421,11 @@ pub struct CoprTask {
 /// One coprocessor dispatch built by [`crate::copr::CoprClient`].
 #[derive(Debug, Clone)]
 pub struct CoprReq {
-  /// Encoded `tipb::DagRequest`.
-  pub dag_data: Vec<u8>,
+  /// Encoded `tipb::DagRequest` shared by every region of one query.
+  ///
+  /// The scheduler encodes the plan once and clones this handle per region
+  /// round, so a dispatch never re-serialises the plan.
+  pub dag_data: Rc<[u8]>,
   /// Output column descriptors used to decode the response.
   pub out_field_li: Vec<FieldType>,
   /// Region tasks of this dispatch.
@@ -455,4 +458,22 @@ pub struct CoprReq {
   pub budget: TimeoutBudget,
   /// Monotonic reading of the budget.
   pub now: Instant,
+}
+
+impl CoprReq {
+  /// Shared encoded plan body of this dispatch.
+  #[inline]
+  pub fn dag_body(&self) -> &[u8] {
+    &self.dag_data
+  }
+
+  /// Owned plan body of one wire message.
+  ///
+  /// The protobuf `data` field owns its bytes, so each RPC needs one owned
+  /// buffer. Every layer above shares the single encode through `Rc` instead
+  /// of re-encoding or duplicating the plan per region.
+  #[inline]
+  pub fn wire_dag_body(&self) -> Vec<u8> {
+    self.dag_body().to_vec()
+  }
 }
