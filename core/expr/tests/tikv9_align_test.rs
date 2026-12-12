@@ -464,6 +464,16 @@ fn pushdown_rejects_tikv_incompatible_builtin() {
     let node_li = [ExprNode::Column(0), ExprNode::Float8(2.0), call(id, 2)];
     assert!(pushable(&node_li, &two_arg, &float_hint, EvalPolicy::PG).is_local());
   }
+  // TiKV 9 has no `date_trunc` signature, and its `extract` returns an integer
+  // for MySQL units while PostgreSQL returns `numeric`.
+  let time_hint = [
+    ColumnHint::new(SqlType::Text),
+    ColumnHint::new(SqlType::Timestamp),
+  ];
+  for id in [FuncId::DateTrunc, FuncId::Extract] {
+    let node_li = [ExprNode::Column(0), ExprNode::Column(1), call(id, 2)];
+    assert!(pushable(&node_li, &two_arg, &time_hint, EvalPolicy::PG).is_local());
+  }
   // `round` with a scale argument has a different TiKV signature.
   let rounded = [
     ExprNode::Column(0),
@@ -475,14 +485,18 @@ fn pushdown_rejects_tikv_incompatible_builtin() {
   let ceil = [ExprNode::Column(0), call(FuncId::Ceil, 1)];
   assert!(!pushable(&ceil, &one_arg, &float_hint, EvalPolicy::PG).is_local());
 
-  // `bit_length` and `crc32` operate on raw bytes; `octet_length` and `ascii`
-  // have no matching TiKV 9 signature or disagree on the first-byte rule.
-  for id in [FuncId::OctetLength, FuncId::Ascii, FuncId::Crc32] {
+  // `ascii` and `crc32` have no matching TiKV 9 signature or disagree on the
+  // first-byte and result-width rules.
+  for id in [FuncId::Ascii, FuncId::Crc32] {
     let node_li = [ExprNode::Column(0), call(id, 1)];
     assert!(pushable(&node_li, &one_arg, &text_hint, EvalPolicy::PG).is_local());
   }
-  let bit_length = [ExprNode::Column(0), call(FuncId::BitLength, 1)];
-  assert!(!pushable(&bit_length, &one_arg, &text_hint, EvalPolicy::PG).is_local());
+  // `octet_length` counts bytes exactly like TiKV's `length`, and `bit_length`
+  // multiplies that byte count by eight on both sides.
+  for id in [FuncId::OctetLength, FuncId::BitLength] {
+    let node_li = [ExprNode::Column(0), call(id, 1)];
+    assert!(!pushable(&node_li, &one_arg, &text_hint, EvalPolicy::PG).is_local());
+  }
 
   let uint_hint = [ColumnHint::new(SqlType::Uint8)];
   let negate = [ExprNode::Column(0), unary(UnaryOp::Neg, ExprId(0))];

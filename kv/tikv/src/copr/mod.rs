@@ -43,7 +43,12 @@ pub const DEFAULT_PAGING_SIZE: u64 = 64;
 pub const MAX_PAGING_SIZE: u64 = 1024;
 
 /// Maximum regions dispatched by one coprocessor round.
-const COPR_CHUNK_REGION_CNT: usize = 256;
+///
+/// The chunk bound also bounds in-flight region requests: a round groups its
+/// regions by store and issues at most one request per store, so 16 keeps the
+/// fan-out inside the 8-16 window that saturates a core without queuing more
+/// work than one RTT of progress.
+const COPR_CHUNK_REGION_CNT: usize = 16;
 
 /// `IN_SELECT_STMT` DAG flag.
 pub const FLAG_IN_SELECT_STMT: u64 = 1 << 5;

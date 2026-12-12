@@ -8,7 +8,7 @@ use anydb_kv::{DagPlan, ExecNode, REQ_TYPE_DAG, field_type};
 use anydb_kv_proto::tipb;
 use anydb_plan::{
   AggItem,
-  opt::{PushdownPlan, TiKvExec},
+  opt::{PushdownPlan, TiKvExec, param_schema_hint},
 };
 use anydb_sql_ir::SortDir;
 
@@ -90,7 +90,10 @@ fn compile_dag_expr<D: SqlDialect>(
   row_ty: &[SqlType],
 ) -> Result<tipb::Expr> {
   let col_hint_li = row_hint_li(row_ty);
-  let schema = SchemaHint::new(&col_hint_li, &[]);
+  // The splitter proved this expression pushable with the same bound
+  // parameter values, so the compiler must inline exactly those bytes.
+  let (param_hint_li, param_value_li) = param_schema_hint(&plan.slot_li, &plan.param_li);
+  let schema = SchemaHint::with_param_value(&col_hint_li, &param_hint_li, &param_value_li);
   compile_expr_ir(&plan.expr_ir(), expr, &schema, dialect_policy::<D>()).map_err(Error::Kv)
 }
 

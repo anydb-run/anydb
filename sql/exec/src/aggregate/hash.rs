@@ -67,6 +67,8 @@ struct GroupFoldCfg<'a> {
   set: &'a [usize],
   key_buf: SmallVec<[u8; 32]>,
   distinct_buf: SmallVec<[u8; 32]>,
+  /// Scratch for one multi-column key payload, reused across every row.
+  raw_buf: SmallVec<[u8; 64]>,
 }
 
 /// One selected row of a column batch.
@@ -111,7 +113,7 @@ fn fold_group_col_li<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   col_li: &[Datum<'_>],
   ctx: &ExecContext<D, P, B>,
 ) -> Result<()> {
-  encode_col_key_into_small(col_li, cfg.set, &mut cfg.key_buf)?;
+  encode_group_key_into_small(col_li, cfg.set, &mut cfg.key_buf, &mut cfg.raw_buf)?;
   let index = match group_map.get(cfg.key_buf.as_slice()) {
     Some(&index) => index,
     None => {
@@ -127,26 +129,87 @@ fn fold_group_col_li<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   Ok(())
 }
 
-/// Encodes the grouping key straight from borrowed column lanes.
+/// Encodes the group-table key straight from borrowed column lanes.
+///
+/// A single integer or text key is written directly into the shared key buffer,
+/// so the common hash-aggregate shape allocates nothing per row; every other
+/// shape keeps the length-prefixed canonical encoding.
+fn encode_group_key_into_small(
+  col_li: &[Datum<'_>],
+  key_col_li: &[usize],
+  out: &mut SmallVec<[u8; 32]>,
+  raw: &mut SmallVec<[u8; 64]>,
+) -> Result<()> {
+  out.clear();
+  if let [col] = key_col_li {
+    let value = col_li.get(*col).copied().ok_or(Error::RowWidth)?;
+    if encode_single_key(value, out) {
+      return Ok(());
+    }
+  }
+  encode_canonical_key_into(col_li, key_col_li, out, raw)
+}
+
+/// Encodes the spill-partition key, which must match the row-key form.
 fn encode_col_key_into_small(
   col_li: &[Datum<'_>],
   key_col_li: &[usize],
   out: &mut SmallVec<[u8; 32]>,
+  raw: &mut SmallVec<[u8; 64]>,
 ) -> Result<()> {
   out.clear();
-  let mut raw: SmallVec<[u8; 64]> = SmallVec::new();
+  encode_canonical_key_into(col_li, key_col_li, out, raw)
+}
+
+/// Appends every length-prefixed canonical key segment.
+fn encode_canonical_key_into(
+  col_li: &[Datum<'_>],
+  key_col_li: &[usize],
+  out: &mut SmallVec<[u8; 32]>,
+  raw: &mut SmallVec<[u8; 64]>,
+) -> Result<()> {
   for col in key_col_li {
     let value = col_li.get(*col).copied().ok_or(Error::RowWidth)?;
     raw.clear();
-    if canonical_encode_datum_into(value, SqlType::Unknown, &mut raw).is_none() {
+    if canonical_encode_datum_into(value, SqlType::Unknown, raw).is_none() {
       // SQL `NULL` contributes no payload; the trailing flag records it.
       raw.clear();
     }
     out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-    out.extend_from_slice(&raw);
+    out.extend_from_slice(raw);
     out.push(u8::from(value.is_null()));
   }
   Ok(())
+}
+
+/// Writes one single-column group key, returning `false` for unsupported types.
+fn encode_single_key(value: Datum<'_>, out: &mut SmallVec<[u8; 32]>) -> bool {
+  match value {
+    Datum::Null => out.push(0),
+    Datum::Int1(item) => integer_key(i64::from(item), out),
+    Datum::Int2(item) => integer_key(i64::from(item), out),
+    Datum::Int4(item) => integer_key(i64::from(item), out),
+    Datum::Int8(item) => integer_key(item, out),
+    Datum::Uint1(item) => integer_key(i64::from(item), out),
+    Datum::Uint2(item) => integer_key(i64::from(item), out),
+    Datum::Uint4(item) => integer_key(i64::from(item), out),
+    Datum::Uint8(item) => match i64::try_from(item) {
+      Ok(item) => integer_key(item, out),
+      Err(_) => return false,
+    },
+    Datum::Text(text) => {
+      out.push(2);
+      out.extend_from_slice(text.as_bytes());
+    }
+    _ => return false,
+  }
+  true
+}
+
+/// Writes a tagged little-endian integer key.
+fn integer_key(value: i64, out: &mut SmallVec<[u8; 32]>) {
+  out.push(1);
+  out.extend_from_slice(&value.to_le_bytes());
 }
 
 /// Copies the grouped key values out of their lanes.
@@ -447,6 +510,7 @@ impl<B: KvClient> AggregateExec<B> {
       set,
       key_buf: SmallVec::new(),
       distinct_buf: SmallVec::new(),
+      raw_buf: SmallVec::new(),
     };
     while let Some(mut chunk) = next_boxed(&mut self.input, ctx).await? {
       ctx.checkpoint().await?;
@@ -542,6 +606,7 @@ impl<B: KvClient> AggregateExec<B> {
       set: &set,
       key_buf: SmallVec::new(),
       distinct_buf: SmallVec::new(),
+      raw_buf: SmallVec::new(),
     };
     match input {
       InputRows::Memory(chunk_li) => {

@@ -15,7 +15,11 @@ use super::{
   },
   NodeInfo, child_info, neg_abs_policy,
 };
-use crate::{eval::EvalPolicy, func::FuncId, ir::ExprIr};
+use crate::{
+  eval::EvalPolicy,
+  func::FuncId,
+  ir::{ExprId, ExprIr, ExprNode},
+};
 
 /// Facts for a built-in function call.
 pub(super) fn func_info(
@@ -32,7 +36,7 @@ pub(super) fn func_info(
   let mut prec_seen = false;
   let mut scale_seen = false;
   let mut arg_info_li: SmallVec<[NodeInfo; 8]> = SmallVec::new();
-  if let Some(arg_li) = ir.arg_slice(arg_li) {
+  if let Some(arg_li) = ir.arg_slice(arg_li.clone()) {
     for expr_id in arg_li {
       let child = child_info(memo, *expr_id);
       arg_info_li.push(child);
@@ -47,7 +51,9 @@ pub(super) fn func_info(
       );
     }
   }
-  let (policy, kind) = func_class(id, &arg_info_li, base, collation, eval_policy);
+  let substring_ok = !matches!(id, FuncId::Substr | FuncId::Substring)
+    || substring_args_exact(&arg_info_li, eval_policy, ir, arg_li);
+  let (policy, kind) = func_class(id, &arg_info_li, base, collation, eval_policy, substring_ok);
   NodeInfo {
     policy,
     kind: Some(kind),
@@ -67,6 +73,7 @@ fn func_class(
   base: TiKvPushdownPolicy,
   collation: CollationHint,
   eval_policy: EvalPolicy,
+  substring_ok: bool,
 ) -> (TiKvPushdownPolicy, SqlType) {
   let local = TiKvPushdownPolicy::LocalOnly;
   if is_vector_func(id) {
@@ -124,10 +131,106 @@ fn func_class(
           .is_some_and(|info| is_text(info.kind) || info.kind == Some(SqlType::Bytea));
       (if safe { base } else { local }, SqlType::Int4)
     }
+    // The byte-wise TiKV variants fold ASCII only, which is exactly what the C
+    // collation does; any locale-aware folding must stay local.
+    FuncId::Lower | FuncId::Upper => {
+      let safe = arg_li.len() == 1
+        && arg_li.first().is_some_and(|info| is_text(info.kind))
+        && collation == CollationHint::C
+        && !eval_policy.empty_str_is_null;
+      (if safe { base } else { local }, SqlType::Text)
+    }
+    // `length` and its aliases count characters, matching TiKV's UTF-8
+    // `CharLengthUtf8`; an empty string cannot become `NULL`.
+    FuncId::Length | FuncId::CharLength | FuncId::CharacterLength => {
+      let safe = arg_li.len() == 1
+        && arg_li.first().is_some_and(|info| is_text(info.kind))
+        && !eval_policy.empty_str_is_null;
+      (if safe { base } else { local }, SqlType::Int4)
+    }
+    // `octet_length` counts bytes and accepts both text and binary strings.
+    FuncId::OctetLength => {
+      let safe = arg_li.len() == 1
+        && arg_li.first().is_some_and(|info| match info.kind {
+          Some(SqlType::Bytea) => true,
+          kind => is_text(kind) && !eval_policy.empty_str_is_null,
+        });
+      (if safe { base } else { local }, SqlType::Int4)
+    }
+    // PostgreSQL clamps a negative start differently from MySQL, so only a
+    // positive literal start with a non-negative literal length is exact.
+    FuncId::Substr | FuncId::Substring => (if substring_ok { base } else { local }, SqlType::Text),
+    // `position` and `strpos` locate a byte substring under the C collation.
+    FuncId::Position | FuncId::Strpos => {
+      let safe = arg_li.len() == 2
+        && arg_li.iter().all(|info| is_text(info.kind))
+        && collation == CollationHint::C
+        && !eval_policy.empty_str_is_null;
+      (if safe { base } else { local }, SqlType::Int4)
+    }
     // `crc32` hashes the same bytes, but TiKV returns a signed 64-bit value
     // while the local result is `int4`, so the signatures do not match.
     FuncId::Crc32 => (local, SqlType::Int4),
+    // TiKV 9 exposes no `date_trunc` scalar signature, and its `extract`
+    // returns an integer for MySQL units while PostgreSQL returns `numeric`
+    // with timezone-aware epochs and ISO fields, so both stay local.
+    FuncId::DateTrunc
+    | FuncId::DateTruncTs
+    | FuncId::DateTruncTz
+    | FuncId::DateTruncInterval
+    | FuncId::DatePart
+    | FuncId::DatePartTs
+    | FuncId::Extract
+    | FuncId::ExtractTs => (local, id.signature().ret),
     _ => (local, id.signature().ret),
+  }
+}
+
+/// Whether `substr`/`substring` arguments stay inside the PostgreSQL domain.
+///
+/// TiKV follows MySQL, where a negative start counts from the end and a
+/// negative length is accepted; PostgreSQL clamps the start and rejects a
+/// negative length. Only constant arguments inside the shared domain are exact.
+fn substring_args_exact(
+  arg_li: &[NodeInfo],
+  eval_policy: EvalPolicy,
+  ir: &ExprIr<'_>,
+  arg_range: Range<u32>,
+) -> bool {
+  if eval_policy.empty_str_is_null
+    || !matches!(arg_li.len(), 2 | 3)
+    || !arg_li.first().is_some_and(|info| is_text(info.kind))
+  {
+    return false;
+  }
+  let Some(arg_id_li) = ir.arg_slice(arg_range) else {
+    return false;
+  };
+  let Some(start) = arg_id_li.get(1).and_then(|id| int_literal_value(ir, *id)) else {
+    return false;
+  };
+  if start < 1 {
+    return false;
+  }
+  match arg_id_li.get(2) {
+    Some(len_id) => int_literal_value(ir, *len_id).is_some_and(|len| len >= 0),
+    None => true,
+  }
+}
+
+/// Integer value of a literal node, looking through a widening cast.
+fn int_literal_value(ir: &ExprIr<'_>, id: ExprId) -> Option<i64> {
+  match ir.node(id)? {
+    ExprNode::Int1(value) => Some(i64::from(*value)),
+    ExprNode::Int2(value) => Some(i64::from(*value)),
+    ExprNode::Int4(value) => Some(i64::from(*value)),
+    ExprNode::Int8(value) => Some(*value),
+    ExprNode::Uint1(value) => Some(i64::from(*value)),
+    ExprNode::Uint2(value) => Some(i64::from(*value)),
+    ExprNode::Uint4(value) => Some(i64::from(*value)),
+    ExprNode::Uint8(value) => i64::try_from(*value).ok(),
+    ExprNode::Cast { arg, .. } => int_literal_value(ir, *arg),
+    _ => None,
   }
 }
 
