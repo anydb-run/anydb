@@ -3,6 +3,20 @@
 set -e
 DIR=$(realpath $0) && DIR=${DIR%/*}
 cd $DIR
+# An hourly user-level cache cleaner removes target/{debug,release}/build
+# unit directories idle for an hour even while a build is running. Refresh
+# their mtimes so a long test run cannot lose artifacts that cargo still
+# considers fresh; only directory mtimes change, so cargo rebuilds the same
+# units as it would without this guard.
+for profile in debug release; do
+  find "target/$profile/build" -mindepth 2 -maxdepth 2 -type d \
+    -exec touch {} + 2>/dev/null || true
+done
+for path in target/debug/incremental* target/release/incremental*; do
+  if [ -d "$path" ]; then
+    touch "$path"
+  fi
+done
 set -x
 # `--all-features` keeps feature-gated suites (mariadb, valkey, cold_tier) in
 # the run instead of silently skipping `required-features` test targets.
