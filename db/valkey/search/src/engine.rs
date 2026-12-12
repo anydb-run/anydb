@@ -7,10 +7,10 @@
 //! and every definition transaction bumps it.
 
 use core::{slice, str};
-use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
+use std::{cell::RefCell, collections::BTreeSet, rc::Rc, time::Instant};
 
 use anydb_base::{TenantId, TimeoutBudget, WireWriter, tso_physical_ms};
-use anydb_kv::{KvClient, TiKvTxn, TxnCfg};
+use anydb_kv::{GetReq, KvClient, ReadMode, TiKvTxn, TxnCfg};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_valkey_store::{
   DbMapEntry, GcTask, PhysDb, ValkeyKeyspace, db_dir_decode, db_dir_encode, db_dir_key,
@@ -119,14 +119,39 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
 
   /// Revalidates the `SYS_VALKEY_DB_MAP` binding and pins it inside `txn`.
   ///
-  /// A matching row is shared-locked at prewrite, so a concurrent rotation of
-  /// the same logical database conflicts instead of committing rows into a
-  /// physical range the rotation is about to reclaim.
+  /// The transaction snapshot catches a rotation committed before it started.
+  /// That snapshot cannot observe a rotation committed afterwards, so the row is
+  /// read once more at a fresh timestamp and its `db_epoch` is asserted to equal
+  /// the binding this engine was created with. A moved row aborts the write with
+  /// [`Error::DbEpochMismatch`] instead of reaching a physical range that
+  /// `FLUSHDB`/`SWAPDB` already retired.
+  ///
+  /// No lock mutation is staged: `pingcap/tikv:v9.0.0-beta.1` rejects shared
+  /// locks, and a shared map lock would force every write into two-phase
+  /// commit. The extra point read is O(1), and writers of different keys never
+  /// serialize on the map row.
   pub(crate) async fn fence(&self, txn: &mut TiKvTxn<B>) -> Result<()> {
     let key = db_map_key(self.scope.tenant_id, self.logical_db_id);
     self.keyspace.guard_db_map_key(self.scope.tenant_id, &key)?;
     let raw = txn.batch_get(slice::from_ref(&key)).await?.pop().flatten();
     if db_map_decode(self.logical_db_id, raw.as_deref())? != self.map_entry {
+      return Err(Error::DbEpochMismatch);
+    }
+    let ts = self.backend.tso().await?;
+    let latest_raw = self
+      .backend
+      .get(GetReq {
+        key_li: vec![key.clone()],
+        ts,
+        mode: ReadMode::Leader,
+        budget: TimeoutBudget::empty(),
+        now: Instant::now(),
+        request_source: None,
+      })
+      .await?
+      .pop()
+      .flatten();
+    if db_map_decode(self.logical_db_id, latest_raw.as_deref())? != self.map_entry {
       return Err(Error::DbEpochMismatch);
     }
     if raw.is_none() && self.logical_db_id != 0 {
@@ -146,8 +171,6 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
         .flatten();
       let next_epoch = db_dir_decode(dir_raw.as_deref())?.saturating_add(1);
       txn.put(&dir_key, &db_dir_encode(next_epoch))?;
-    } else {
-      txn.shared_lock_key(&key)?;
     }
     Ok(())
   }
