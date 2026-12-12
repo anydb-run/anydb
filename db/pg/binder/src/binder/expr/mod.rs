@@ -22,6 +22,7 @@ mod scalar;
 mod subquery;
 mod time_func;
 
+pub(in crate::binder) use agg::agg_result_type;
 pub(crate) use scalar::order_named_arg;
 
 /// `BETWEEN` modifiers.

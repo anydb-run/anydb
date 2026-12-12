@@ -167,53 +167,7 @@ impl<C: CatalogView> Binder<'_, C> {
       sql_type: SqlType::Int8,
       nullable: false,
     });
-    let result = match func {
-      AggFunc::Count => SqlType::Int8,
-      AggFunc::Sum => sum_result_type(arg_ty.sql_type),
-      AggFunc::Avg | AggFunc::VarPop | AggFunc::VarSamp => match arg_ty.sql_type {
-        SqlType::Float4 | SqlType::Float8 => SqlType::Float8,
-        _ => SqlType::Numeric,
-      },
-      AggFunc::Min | AggFunc::Max => {
-        if arg_ty.sql_type == SqlType::Unknown {
-          SqlType::Text
-        } else {
-          arg_ty.sql_type
-        }
-      }
-      AggFunc::ArrayAgg => {
-        if arg_ty.sql_type == SqlType::Unknown {
-          SqlType::TextArray
-        } else {
-          arg_ty.sql_type.array_of()
-        }
-      }
-      AggFunc::BoolAnd | AggFunc::BoolOr | AggFunc::Every => SqlType::Bool,
-      AggFunc::BitAnd | AggFunc::BitOr => {
-        if arg_ty.sql_type == SqlType::Unknown {
-          SqlType::Int8
-        } else {
-          arg_ty.sql_type
-        }
-      }
-      AggFunc::StringAgg => SqlType::Text,
-      AggFunc::JsonbAgg | AggFunc::JsonbObjectAgg => SqlType::Jsonb,
-      AggFunc::JsonAgg | AggFunc::JsonObjectAgg => SqlType::Json,
-      AggFunc::PercentileCont => {
-        if arg_ty.sql_type == SqlType::Interval {
-          SqlType::Interval
-        } else {
-          SqlType::Float8
-        }
-      }
-      AggFunc::PercentileDisc => {
-        if arg_ty.sql_type == SqlType::Unknown {
-          SqlType::Text
-        } else {
-          arg_ty.sql_type
-        }
-      }
-    };
+    let result = agg_result_type(func, arg_ty.sql_type);
     let order_start = self.plan.mark_sort_key();
     // An ordered-set aggregate sorts the collected values itself, so its
     // `WITHIN GROUP` key is not a regular aggregate-local sort key.
@@ -687,6 +641,60 @@ pub(super) fn is_any(ty: SqlType) -> bool {
     ty,
     SqlType::Any | SqlType::AnyArray | SqlType::AnyElement | SqlType::AnyNonArray
   )
+}
+
+/// Result type of one aggregate over an argument of `arg_ty`.
+///
+/// The binder and the window-key projection both need the type of an
+/// aggregate result column, so the rule lives in one place.
+pub(in crate::binder) fn agg_result_type(func: AggFunc, arg_ty: SqlType) -> SqlType {
+  match func {
+    AggFunc::Count => SqlType::Int8,
+    AggFunc::Sum => sum_result_type(arg_ty),
+    AggFunc::Avg | AggFunc::VarPop | AggFunc::VarSamp => match arg_ty {
+      SqlType::Float4 | SqlType::Float8 => SqlType::Float8,
+      _ => SqlType::Numeric,
+    },
+    AggFunc::Min | AggFunc::Max => {
+      if arg_ty == SqlType::Unknown {
+        SqlType::Text
+      } else {
+        arg_ty
+      }
+    }
+    AggFunc::ArrayAgg => {
+      if arg_ty == SqlType::Unknown {
+        SqlType::TextArray
+      } else {
+        arg_ty.array_of()
+      }
+    }
+    AggFunc::BoolAnd | AggFunc::BoolOr | AggFunc::Every => SqlType::Bool,
+    AggFunc::BitAnd | AggFunc::BitOr => {
+      if arg_ty == SqlType::Unknown {
+        SqlType::Int8
+      } else {
+        arg_ty
+      }
+    }
+    AggFunc::StringAgg => SqlType::Text,
+    AggFunc::JsonbAgg | AggFunc::JsonbObjectAgg => SqlType::Jsonb,
+    AggFunc::JsonAgg | AggFunc::JsonObjectAgg => SqlType::Json,
+    AggFunc::PercentileCont => {
+      if arg_ty == SqlType::Interval {
+        SqlType::Interval
+      } else {
+        SqlType::Float8
+      }
+    }
+    AggFunc::PercentileDisc => {
+      if arg_ty == SqlType::Unknown {
+        SqlType::Text
+      } else {
+        arg_ty
+      }
+    }
+  }
 }
 
 pub(super) fn variadic_arg_count_valid(func_id: FuncId, arg_cnt: usize) -> bool {

@@ -1,17 +1,19 @@
 //! Post-aggregate expression rewriting.
 
 use anydb_expr::{ExprId, ExprNode};
-use anydb_plan::{Error, Result, catalog::CatalogView};
+use anydb_plan::{Error, Result, catalog::CatalogView, ir::Slot};
 
 use super::Binder;
 
 impl<C: CatalogView> Binder<'_, C> {
   /// Rewrites a post-`Aggregate` expression so grouping keys read from the
-  /// `[group_0, ..., group_{g-1}]` columns emitted by `AggregateExec`.
+  /// `[group_0, ..., group_{g-1}]` columns emitted by `AggregateExec` and every
+  /// aggregate result reads from the `[agg_0, ...]` columns that follow them.
   pub(crate) fn rewrite_post_agg_expr(
     &mut self,
     id: ExprId,
     group_expr_li: &[ExprId],
+    agg_index_li: &[u32],
   ) -> Result<ExprId> {
     if let Some(pos) = group_expr_li
       .iter()
@@ -25,22 +27,40 @@ impl<C: CatalogView> Binder<'_, C> {
     };
     let ty = self.ty_of(id);
     match node {
+      // An aggregate result is a plain column of the `Aggregate` output. A
+      // `Window` above it keeps that input region, so the same rewrite is valid
+      // for projections, window arguments and window keys.
+      ExprNode::Param(slot_idx) => {
+        let Some(Slot::Aggregate(index)) = self.plan.slot_li.get(slot_idx as usize).cloned() else {
+          return Ok(id);
+        };
+        let Some(pos) = agg_index_li.iter().position(|item| *item == index) else {
+          return Ok(id);
+        };
+        let group_len = u32::try_from(group_expr_li.len())
+          .map_err(|_| Error::Internal("group slot exceeds u32"))?;
+        let col = u32::try_from(pos)
+          .ok()
+          .and_then(|pos| group_len.checked_add(pos))
+          .ok_or_else(|| Error::Internal("aggregate slot exceeds u32"))?;
+        self.make_expr(ExprNode::Column(col), ty)
+      }
       ExprNode::Unary { op, arg } => {
-        let new_arg = self.rewrite_post_agg_expr(arg, group_expr_li)?;
+        let new_arg = self.rewrite_post_agg_expr(arg, group_expr_li, agg_index_li)?;
         if new_arg == arg {
           return Ok(id);
         }
         self.make_expr(ExprNode::Unary { op, arg: new_arg }, ty)
       }
       ExprNode::Not(arg) => {
-        let new_arg = self.rewrite_post_agg_expr(arg, group_expr_li)?;
+        let new_arg = self.rewrite_post_agg_expr(arg, group_expr_li, agg_index_li)?;
         if new_arg == arg {
           return Ok(id);
         }
         self.make_expr(ExprNode::Not(new_arg), ty)
       }
       ExprNode::Cast { arg, to, type_mod } => {
-        let new_arg = self.rewrite_post_agg_expr(arg, group_expr_li)?;
+        let new_arg = self.rewrite_post_agg_expr(arg, group_expr_li, agg_index_li)?;
         if new_arg == arg {
           return Ok(id);
         }
@@ -54,8 +74,8 @@ impl<C: CatalogView> Binder<'_, C> {
         )
       }
       ExprNode::Binary { op, left, right } => {
-        let new_left = self.rewrite_post_agg_expr(left, group_expr_li)?;
-        let new_right = self.rewrite_post_agg_expr(right, group_expr_li)?;
+        let new_left = self.rewrite_post_agg_expr(left, group_expr_li, agg_index_li)?;
+        let new_right = self.rewrite_post_agg_expr(right, group_expr_li, agg_index_li)?;
         if new_left == left && new_right == right {
           return Ok(id);
         }
@@ -69,16 +89,16 @@ impl<C: CatalogView> Binder<'_, C> {
         )
       }
       ExprNode::And(left, right) => {
-        let new_left = self.rewrite_post_agg_expr(left, group_expr_li)?;
-        let new_right = self.rewrite_post_agg_expr(right, group_expr_li)?;
+        let new_left = self.rewrite_post_agg_expr(left, group_expr_li, agg_index_li)?;
+        let new_right = self.rewrite_post_agg_expr(right, group_expr_li, agg_index_li)?;
         if new_left == left && new_right == right {
           return Ok(id);
         }
         self.make_expr(ExprNode::And(new_left, new_right), ty)
       }
       ExprNode::Or(left, right) => {
-        let new_left = self.rewrite_post_agg_expr(left, group_expr_li)?;
-        let new_right = self.rewrite_post_agg_expr(right, group_expr_li)?;
+        let new_left = self.rewrite_post_agg_expr(left, group_expr_li, agg_index_li)?;
+        let new_right = self.rewrite_post_agg_expr(right, group_expr_li, agg_index_li)?;
         if new_left == left && new_right == right {
           return Ok(id);
         }
@@ -89,8 +109,8 @@ impl<C: CatalogView> Binder<'_, C> {
         right,
         negated,
       } => {
-        let new_left = self.rewrite_post_agg_expr(left, group_expr_li)?;
-        let new_right = self.rewrite_post_agg_expr(right, group_expr_li)?;
+        let new_left = self.rewrite_post_agg_expr(left, group_expr_li, agg_index_li)?;
+        let new_right = self.rewrite_post_agg_expr(right, group_expr_li, agg_index_li)?;
         if new_left == left && new_right == right {
           return Ok(id);
         }
@@ -104,8 +124,8 @@ impl<C: CatalogView> Binder<'_, C> {
         )
       }
       ExprNode::NullIf(left, right) => {
-        let new_left = self.rewrite_post_agg_expr(left, group_expr_li)?;
-        let new_right = self.rewrite_post_agg_expr(right, group_expr_li)?;
+        let new_left = self.rewrite_post_agg_expr(left, group_expr_li, agg_index_li)?;
+        let new_right = self.rewrite_post_agg_expr(right, group_expr_li, agg_index_li)?;
         if new_left == left && new_right == right {
           return Ok(id);
         }
@@ -121,11 +141,11 @@ impl<C: CatalogView> Binder<'_, C> {
         let mut new_arg_li = Vec::with_capacity(arg_li.len());
         let mut changed = false;
         for arg in arg_li {
-          let rewritten = self.rewrite_post_agg_expr(arg, group_expr_li)?;
+          let rewritten = self.rewrite_post_agg_expr(arg, group_expr_li, agg_index_li)?;
           changed |= rewritten != arg;
           new_arg_li.push(rewritten);
         }
-        let new_default = self.rewrite_post_agg_expr(default, group_expr_li)?;
+        let new_default = self.rewrite_post_agg_expr(default, group_expr_li, agg_index_li)?;
         changed |= new_default != default;
         if !changed {
           return Ok(id);
@@ -151,7 +171,7 @@ impl<C: CatalogView> Binder<'_, C> {
         let mut new_arg_li = Vec::with_capacity(arg_li.len());
         let mut changed = false;
         for arg in arg_li {
-          let rewritten = self.rewrite_post_agg_expr(arg, group_expr_li)?;
+          let rewritten = self.rewrite_post_agg_expr(arg, group_expr_li, agg_index_li)?;
           changed |= rewritten != arg;
           new_arg_li.push(rewritten);
         }
@@ -176,7 +196,7 @@ impl<C: CatalogView> Binder<'_, C> {
         let mut new_arg_li = Vec::with_capacity(arg_slice.len());
         let mut changed = false;
         for arg in arg_slice {
-          let rewritten = self.rewrite_post_agg_expr(arg, group_expr_li)?;
+          let rewritten = self.rewrite_post_agg_expr(arg, group_expr_li, agg_index_li)?;
           changed |= rewritten != arg;
           new_arg_li.push(rewritten);
         }

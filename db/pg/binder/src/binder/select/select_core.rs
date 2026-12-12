@@ -36,7 +36,7 @@ impl<C: CatalogView> Binder<'_, C> {
     if let Some(expr) = core.where_clause {
       let pred = self.bind_expr(arena, expr)?;
       let pred = self.coerce_bool(pred)?;
-      plan = self.make_node(PlanNode::Filter { input: plan, pred })?;
+      plan = self.lateral_filter_build(plan, pred, from_col_len)?;
     }
     self.push_agg_scope();
     self.push_window_scope();
@@ -196,14 +196,14 @@ impl<C: CatalogView> Binder<'_, C> {
     }
     let qualify = if is_grouped {
       qualify
-        .map(|expr| self.rewrite_post_agg_expr(expr, &group_expr_li))
+        .map(|expr| self.rewrite_post_agg_expr(expr, &group_expr_li, &agg_index_li))
         .transpose()?
     } else {
       qualify
     };
     if is_grouped {
       let rewritten_having = having
-        .map(|expr| self.rewrite_post_agg_expr(expr, &group_expr_li))
+        .map(|expr| self.rewrite_post_agg_expr(expr, &group_expr_li, &agg_index_li))
         .transpose()?;
       let group_start = self.plan.mark_expr_ref();
       for expr in &group_expr_li {
@@ -211,7 +211,7 @@ impl<C: CatalogView> Binder<'_, C> {
       }
       let group_li = self.plan.range_tail(group_start)?;
       let agg_start = self.plan.mark_agg_ref();
-      for index in agg_index_li {
+      for &index in &agg_index_li {
         self.plan.push_agg_ref(index)?;
       }
       let agg_li = self.plan.agg_range_tail(agg_start)?;
@@ -223,10 +223,10 @@ impl<C: CatalogView> Binder<'_, C> {
         grouping_set_li,
       }))?;
       for item in &mut item_li {
-        item.expr = self.rewrite_post_agg_expr(item.expr, &group_expr_li)?;
+        item.expr = self.rewrite_post_agg_expr(item.expr, &group_expr_li, &agg_index_li)?;
       }
       for item in &mut hidden_item_li {
-        item.expr = self.rewrite_post_agg_expr(item.expr, &group_expr_li)?;
+        item.expr = self.rewrite_post_agg_expr(item.expr, &group_expr_li, &agg_index_li)?;
       }
     } else if let Some(having) = having {
       plan = self.make_node(PlanNode::Filter {
@@ -242,7 +242,7 @@ impl<C: CatalogView> Binder<'_, C> {
           };
           let new_arg = item
             .arg
-            .map(|expr| self.rewrite_post_agg_expr(expr, &group_expr_li))
+            .map(|expr| self.rewrite_post_agg_expr(expr, &group_expr_li, &agg_index_li))
             .transpose()?;
           let part_slice = self
             .plan
@@ -252,7 +252,7 @@ impl<C: CatalogView> Binder<'_, C> {
             .to_vec();
           let part_start = self.plan.mark_expr_ref();
           for expr in part_slice {
-            let rewritten = self.rewrite_post_agg_expr(expr, &group_expr_li)?;
+            let rewritten = self.rewrite_post_agg_expr(expr, &group_expr_li, &agg_index_li)?;
             self.plan.push_expr_ref(rewritten)?;
           }
           let new_part_li = self.plan.range_tail(part_start)?;
@@ -264,7 +264,7 @@ impl<C: CatalogView> Binder<'_, C> {
             .to_vec();
           let order_start = self.plan.mark_sort_key();
           for mut key in order_slice {
-            key.expr = self.rewrite_post_agg_expr(key.expr, &group_expr_li)?;
+            key.expr = self.rewrite_post_agg_expr(key.expr, &group_expr_li, &agg_index_li)?;
             self.plan.push_sort_key(key)?;
           }
           let new_order_li = self.plan.sort_range_tail(order_start)?;
@@ -275,18 +275,31 @@ impl<C: CatalogView> Binder<'_, C> {
           }
         }
       }
+      // An aggregate between `FROM` and the window replaces the row with its
+      // grouping columns followed by the aggregate results.
+      let base_ty_li = if is_grouped {
+        self.agg_window_input_ty(&group_expr_li, &agg_index_li)
+      } else {
+        let col_li = self
+          .scope_li
+          .last()
+          .map(|scope| scope.col_li.as_slice())
+          .unwrap_or(&[]);
+        self.window_input_ty_from(col_li)
+      };
+      let (window_plan, extra_cnt) = self.window_key_project(plan, base_ty_li, &window_index_li)?;
+      plan = window_plan;
       let window_start = self.plan.mark_window_ref();
-      for index in window_index_li {
+      for &index in &window_index_li {
         self.plan.push_window_ref(index)?;
       }
       let window_li = self.plan.window_range_tail(window_start)?;
-      // An aggregate between `FROM` and the window replaces the row with its
-      // grouping columns followed by the aggregate results.
       let window_input_col_len = if is_grouped {
         u32::try_from(group_expr_li.len().saturating_add(agg_col_cnt)).unwrap_or(u32::MAX)
       } else {
         from_col_len
-      };
+      }
+      .saturating_add(extra_cnt);
       plan = self.make_node(PlanNode::Window(WindowNode {
         input: plan,
         window_li,

@@ -19,11 +19,13 @@ pub(super) use super::{
 mod from;
 mod group;
 mod join;
+mod lateral_filter;
 mod order;
 mod query;
 mod select_core;
 mod table_func;
 mod target;
+mod window_key;
 
 pub(crate) use target::{star_qualifier, target_name};
 
