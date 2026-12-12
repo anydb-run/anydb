@@ -137,7 +137,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
 
   /// `HGET`: reads one field value.
   pub async fn hget(&self, key: &[u8], field: &[u8]) -> Result<Option<Vec<u8>>> {
-    let view = self.snapshot_view().await?;
+    let view = self.point_view().await?;
     let (meta, expired_li) = self.hash_load_read(&view, key).await?;
     let Some(meta) = meta else {
       self.defer_expired(expired_li);

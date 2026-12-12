@@ -10,7 +10,7 @@ use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use super::{
-  RegionKeyMap, TiKvClient, clamp_region_end,
+  BATCH_GET_REGION_CONCURRENCY, RegionKeyMap, TiKvClient, clamp_region_end,
   route::{
     KvRoute, pick_batch_get, pick_buffer_batch_get, pick_get, pick_scan, pick_txn_heartbeat,
     with_source,
@@ -48,43 +48,28 @@ struct BatchGetTask {
 }
 
 impl TiKvClient {
+  /// Reads one batch of keys in the caller-selected routing mode.
+  ///
+  /// A replica that is not ready surfaces [`KvError::DataNotReady`] to the
+  /// caller; the read never silently changes its mode to the leader, because
+  /// that would turn a configured follower or `RcCheckTs` read into an
+  /// unrelated consistency level.
   pub(super) async fn get(&self, req: GetReq) -> KvResult<ValueLi> {
-    match self.get_mode(&req, req.mode).await {
-      Err(KvError::DataNotReady) if req.mode != ReadMode::Leader => {
-        let leader = GetReq {
-          mode: ReadMode::Leader,
-          ..req
-        };
-        self.get_mode(&leader, ReadMode::Leader).await
-      }
-      other => other,
-    }
+    self.get_mode(&req, req.mode).await
   }
 
+  /// Scans one range in the caller-selected routing mode.
+  ///
+  /// An unready replica is propagated instead of being retried on the leader.
   pub(super) async fn scan(&self, req: ScanReq) -> KvResult<PairLi> {
-    match self.scan_mode(&req, req.mode).await {
-      Err(KvError::DataNotReady) if req.mode != ReadMode::Leader => {
-        let leader = ScanReq {
-          mode: ReadMode::Leader,
-          ..req
-        };
-        self.scan_mode(&leader, ReadMode::Leader).await
-      }
-      other => other,
-    }
+    self.scan_mode(&req, req.mode).await
   }
 
+  /// Scans one range in descending order in the caller-selected routing mode.
+  ///
+  /// An unready replica is propagated instead of being retried on the leader.
   pub(super) async fn scan_reverse(&self, req: ScanReq) -> KvResult<PairLi> {
-    match self.scan_mode_reverse(&req, req.mode).await {
-      Err(KvError::DataNotReady) if req.mode != ReadMode::Leader => {
-        let leader = ScanReq {
-          mode: ReadMode::Leader,
-          ..req
-        };
-        self.scan_mode_reverse(&leader, ReadMode::Leader).await
-      }
-      other => other,
-    }
+    self.scan_mode_reverse(&req, req.mode).await
   }
 
   /// Reads one region's key batch, resolving blocking locks.
@@ -262,7 +247,6 @@ impl TiKvClient {
           .1
           .push(key);
       }
-      let mut handle_li = JoinGuard::new();
       let mut task_li: Vec<Rc<BatchGetTask>> = Vec::with_capacity(region_map.len());
       for (_, (meta, key_li)) in region_map {
         task_li.push(Rc::new(BatchGetTask {
@@ -274,43 +258,57 @@ impl TiKvClient {
           request_source: req.request_source.clone(),
         }));
       }
-      let mut result_li: Vec<(usize, KvResult<RegionPairLi>)> = Vec::with_capacity(task_li.len());
-      for (position, task) in task_li.iter().enumerate() {
-        let client = self.clone();
-        let spawn_task = Rc::clone(task);
-        match try_spawn_local_in(OLTP_GROUP, async move {
-          (position, client.batch_get_region(&spawn_task).await)
-        }) {
-          Ok(handle) => handle_li.push(handle),
-          // No local executor: run this region on the calling task.
-          Err(_) => result_li.push((position, self.batch_get_region(task).await)),
-        }
-      }
-      // Every still-pending handle is aborted on an early return.
-      while let Some(joined) = handle_li.join_next().await {
-        match joined {
-          Ok(completed) => result_li.push(completed),
-          Err(_) => result_li.push((
-            usize::MAX,
-            Err(KvError::RegionError("batch get task failed")),
-          )),
-        }
-      }
       let mut region_err = None;
-      for (position, result) in result_li {
-        match result {
-          Ok(pair_li) => {
-            for (key, value) in pair_li {
-              value_by_key.insert(key, value);
-            }
-            if let Some(task) = task_li.get(position) {
-              done_set.extend(task.key_li.iter().cloned());
-            }
+      // Bound the number of regions in flight at once. A wide multi-key read
+      // over thousands of regions would otherwise spawn one local task per
+      // region and exhaust the executor's queue, so each window is drained
+      // before the next one is admitted.
+      'window: for (window_idx, window) in task_li.chunks(BATCH_GET_REGION_CONCURRENCY).enumerate()
+      {
+        let mut handle_li = JoinGuard::<(usize, KvResult<RegionPairLi>)>::new();
+        let mut result_li: Vec<(usize, KvResult<RegionPairLi>)> = Vec::with_capacity(window.len());
+        for (offset, task) in window.iter().enumerate() {
+          let position = window_idx
+            .saturating_mul(BATCH_GET_REGION_CONCURRENCY)
+            .saturating_add(offset);
+          let client = self.clone();
+          let spawn_task = Rc::clone(task);
+          match try_spawn_local_in(OLTP_GROUP, async move {
+            (position, client.batch_get_region(&spawn_task).await)
+          }) {
+            Ok(handle) => handle_li.push(handle),
+            // No local executor: run this region on the calling task.
+            Err(_) => result_li.push((position, self.batch_get_region(task).await)),
           }
-          Err(error @ KvError::RegionError(_)) if region_err.is_none() => {
-            region_err = Some(error);
+        }
+        // Every still-pending handle is aborted on an early return.
+        while let Some(joined) = handle_li.join_next().await {
+          match joined {
+            Ok(completed) => result_li.push(completed),
+            Err(_) => result_li.push((
+              usize::MAX,
+              Err(KvError::RegionError("batch get task failed")),
+            )),
           }
-          Err(error) => return Err(error),
+        }
+        for (position, result) in result_li {
+          match result {
+            Ok(pair_li) => {
+              for (key, value) in pair_li {
+                value_by_key.insert(key, value);
+              }
+              if let Some(task) = task_li.get(position) {
+                done_set.extend(task.key_li.iter().cloned());
+              }
+            }
+            Err(error @ KvError::RegionError(_)) if region_err.is_none() => {
+              // A split invalidates the region map of every later window, so
+              // regroup before admitting another one.
+              region_err = Some(error);
+              break 'window;
+            }
+            Err(error) => return Err(error),
+          }
         }
       }
       if let Some(error) = region_err {

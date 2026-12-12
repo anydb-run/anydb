@@ -60,6 +60,11 @@ pub(super) const REGION_WARM_MAX: u32 = 1024;
 
 /// Upper bound of regrouping rounds after a region split.
 pub(super) const REGION_REGROUP_MAX: u32 = 8;
+/// Largest number of regions one `BatchGet` keeps in flight at once.
+///
+/// The bound applies before any local task is spawned, so a multi-key read
+/// spread over a very wide range cannot grow the executor queue without limit.
+pub(super) const BATCH_GET_REGION_CONCURRENCY: usize = 8;
 
 /// Transaction protocol version advertised when a TiKV 9 feature needs it.
 ///

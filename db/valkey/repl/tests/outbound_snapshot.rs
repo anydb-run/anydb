@@ -228,7 +228,7 @@ fn cursor_pages_every_container_and_round_trips_through_rdb() {
   seed(&fixture);
   let ts = block_on(fixture.store.snapshot_view()).expect("snapshot");
   let ts = match ts {
-    View::Snapshot(ts) => ts,
+    View::Snapshot { ts, .. } => ts,
     View::Txn(_) => panic!("standalone view expected"),
   };
   let mut cursor =

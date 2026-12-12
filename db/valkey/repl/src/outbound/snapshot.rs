@@ -9,7 +9,7 @@ use core::str::from_utf8;
 use std::rc::Rc;
 
 use anydb_base::{DatabaseId, TenantId, tso_physical_ms};
-use anydb_kv::KvClient;
+use anydb_kv::{KvClient, ReadMode};
 use anydb_valkey_queue::{
   CONSUMER_INACTIVE_NONE, IdBound, PendingRangeCfg, StreamEntry, ValkeyQueue,
 };
@@ -97,7 +97,10 @@ impl<B: KvClient + 'static> StoreSnapshotCursor<B> {
       end: meta_db_end(tenant_id, phys_db),
       store,
       queue,
-      view: View::Snapshot(snapshot_ts),
+      view: View::Snapshot {
+        ts: snapshot_ts,
+        mode: ReadMode::Leader,
+      },
       tenant_id,
       db_id,
       phys_db,

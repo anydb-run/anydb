@@ -208,8 +208,9 @@ impl TiKvClient {
               if class == RetryClass::UndeterminedResult {
                 return Ok(resp);
               }
-              // A follower that is not ready must fall back to the leader via
-              // the caller's read-mode retry, not be retried on the same peer.
+              // A follower that is not ready keeps its requested routing mode
+              // and surfaces the failure; it is never retried on the same peer
+              // or silently downgraded to the leader.
               if class == RetryClass::DataIsNotReady {
                 return Err(RegionAttemptError::Fatal(KvError::DataNotReady));
               }

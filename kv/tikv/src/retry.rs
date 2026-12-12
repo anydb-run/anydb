@@ -32,7 +32,7 @@ pub enum RetryClass {
   MaxTimestampNotSynced,
   /// The read index is not ready yet on the routed peer.
   ReadIndexNotReady,
-  /// The follower has not applied enough data; fall back to the leader.
+  /// The follower has not applied enough data; surface the failure unchanged.
   DataIsNotReady,
   /// The target store is full; cleanup and rollback RPCs may still proceed.
   DiskFull {

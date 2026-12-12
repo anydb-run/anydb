@@ -195,9 +195,11 @@ impl KvError {
   /// Whether replaying the same operation may make progress.
   ///
   /// A conflict, lock, deadlock or transaction-status mismatch is resolved by
-  /// retrying the transaction; a stale region or an unapplied replica is
-  /// resolved by re-routing. A timeout needs a renewed budget and a codec or
-  /// scope failure is final.
+  /// retrying the transaction; a stale region is resolved by re-routing. An
+  /// unready replica is final here: the client never downgrades the read to the
+  /// leader, and replaying the same timestamp against the same replica cannot
+  /// make progress. A timeout needs a renewed budget and a codec or scope
+  /// failure is final.
   pub fn is_retryable(&self) -> bool {
     match self {
       Self::Conflict
@@ -207,8 +209,7 @@ impl KvError {
       | Self::TxnNotFound
       | Self::TxnLockNotFound
       | Self::PrimaryMismatch
-      | Self::RegionError(_)
-      | Self::DataNotReady => true,
+      | Self::RegionError(_) => true,
       Self::Flow(inner) => inner.is_retryable(),
       // An expired deadline needs a renewed budget; replaying it would only
       // consume the remaining budget without making progress.
@@ -224,6 +225,7 @@ impl KvError {
       ),
       Self::AlreadyExist
       | Self::Timeout(_)
+      | Self::DataNotReady
       | Self::Tuple(_)
       | Self::InvalidKeyspace(_)
       | Self::UnsafeDestroyRejected(_)

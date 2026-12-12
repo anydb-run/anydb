@@ -128,7 +128,7 @@ pub struct SetOutcome {
 impl<B: KvClient + 'static> ValkeyStore<B> {
   /// `GET`: reads one string value.
   pub async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-    let view = self.snapshot_view().await?;
+    let view = self.point_view().await?;
     let (mut meta_li, expired_li) = self.load_meta_view(&view, &[key.to_vec()]).await?;
     let Some(meta) = meta_li.pop().flatten() else {
       self.defer_expired(expired_li);

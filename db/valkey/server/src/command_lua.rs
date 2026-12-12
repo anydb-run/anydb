@@ -4,7 +4,7 @@ use core::{
   future::{Future, ready},
   result::Result as CoreResult,
 };
-use std::{rc::Rc, time::Instant};
+use std::rc::Rc;
 
 use anydb_base::{DatabaseId, Error as BaseError, GuardedError, TenantId, TimeoutBudget, guarded};
 use anydb_kv::KvClient;
@@ -404,7 +404,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
         [flag, code] if flag.eq_ignore_ascii_case(b"REPLACE") => (true, code.as_slice()),
         _ => return syntax_err_reply(),
       };
-      let budget = session.statement_budget(Instant::now());
+      let budget = session.statement_budget(session.batch_now());
       return match self
         .apply_function_load(tenant_id, code, replace, budget, abort)
         .await
@@ -451,7 +451,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       if rest.len() > 2 {
         return syntax_err_reply();
       }
-      let budget = session.statement_budget(Instant::now());
+      let budget = session.statement_budget(session.batch_now());
       return match self
         .apply_function_restore(tenant_id, serialized, mode, budget, abort)
         .await
@@ -538,7 +538,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       return ScriptReply::Error(format!("ERR {err}").into_bytes());
     }
     let registry = self.registry_rc(tenant_id);
-    let budget = session.statement_budget(Instant::now());
+    let budget = session.statement_budget(session.batch_now());
     let logical_byte = Cell::new(0_i64);
     let host = ServerLuaHost {
       server: self,
@@ -603,7 +603,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     {
       return ScriptReply::Error(format!("ERR {err}").into_bytes());
     }
-    let budget = session.statement_budget(Instant::now());
+    let budget = session.statement_budget(session.batch_now());
     let logical_byte = Cell::new(0_i64);
     let host = ServerLuaHost {
       server: self,
