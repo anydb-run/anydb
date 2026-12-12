@@ -29,6 +29,12 @@ pub trait ReplicaApply {
   /// A failure aborts the link before the next acknowledgement is sent, so a
   /// replica never tells the primary it applied an action it rejected.
   fn apply(&mut self, action: ReplicaAction) -> impl Future<Output = Result<()>>;
+
+  /// Advances the durable checkpoint after every action of one feed was applied.
+  ///
+  /// The offset is only recorded once the whole decoded batch succeeded, so a
+  /// reconnect never resumes past a write the local store rejected.
+  fn advance(&mut self, offset: u64);
 }
 
 /// Runs the whole `REPLICAOF` handshake and streaming loop until abort.
@@ -77,6 +83,10 @@ pub async fn replicaof_run<A: ReplicaApply>(
         other => apply.apply(other).await?,
       }
     }
+    // Every action of this feed was applied, so the durable position can move
+    // to the byte count the client has consumed. A failed action returns above
+    // and keeps the previous checkpoint, so a reconnect replays the batch.
+    apply.advance(client.offset());
   }
 }
 

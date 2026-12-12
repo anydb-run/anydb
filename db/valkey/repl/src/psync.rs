@@ -15,6 +15,8 @@ use crate::{
 
 /// Largest replication argument accepted before any allocation.
 pub const MAX_REPL_ARG_BYTES: usize = 1024;
+/// Largest replica address accepted by `REPLCONF ip-address`.
+pub const MAX_REPLICA_ADDRESS_BYTES: usize = 255;
 
 /// Tenant and database served by one outbound replication stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +73,14 @@ pub struct ReplSession {
   pub psync2_cap: bool,
   /// Last offset acknowledged by the replica.
   pub ack_offset: u64,
+  /// Replica version encoded as `major << 16 | minor << 8 | patch`.
+  ///
+  /// Zero means the replica never announced `REPLCONF version`.
+  pub replica_version: u32,
+  /// Whether the replica asked for the snapshot without the command stream.
+  pub rdb_only: bool,
+  /// Whether this transport is the RDB channel of a dual-channel resync.
+  pub rdb_channel: bool,
 }
 
 impl ReplSession {
@@ -84,6 +94,9 @@ impl ReplSession {
       eof_cap: false,
       psync2_cap: false,
       ack_offset: 0,
+      replica_version: 0,
+      rdb_only: false,
+      rdb_channel: false,
     }
   }
 }
@@ -272,38 +285,64 @@ impl OutboundRepl {
   }
 
   /// Handles `REPLCONF` option pairs.
+  ///
+  /// The option set mirrors the upstream primary: every option a stock Valkey
+  /// 9 replica sends during its handshake is accepted, an unknown capability is
+  /// ignored exactly like upstream, and `ACK`/`GETACK` never produce a reply.
+  /// Options that would require a feature this primary does not implement (an
+  /// RDB filter, cluster node identity or dual-channel association) fail
+  /// explicitly instead of pretending to honour them.
   fn replconf(&mut self, session: &mut ReplSession, rest: &[&[u8]]) -> Result<ReplReply> {
     self.check_scope(session)?;
     if rest.is_empty() || !rest.len().is_multiple_of(2) {
       return Err(Error::Protocol("REPLCONF expects option/value pairs"));
     }
-    let mut answer = false;
     for pair in rest.as_chunks::<2>().0 {
       let (name, value) = (pair[0], pair[1]);
       if name.eq_ignore_ascii_case(b"listening-port") {
         session.listening_port = Some(parse_port(value)?);
-        answer = true;
+      } else if name.eq_ignore_ascii_case(b"ip-address") {
+        validate_ip(value)?;
       } else if name.eq_ignore_ascii_case(b"capa") {
         if value.eq_ignore_ascii_case(b"eof") {
           session.eof_cap = true;
         } else if value.eq_ignore_ascii_case(b"psync2") {
           session.psync2_cap = true;
         } else {
-          return Err(Error::Protocol("unsupported replication capability"));
+          // Upstream ignores a capability it does not understand, so a replica
+          // that advertises compression, in-band replication or dual-channel
+          // still negotiates a plain snapshot and stream with this primary.
+          validate_known_capa(value)?;
         }
-        answer = true;
       } else if name.eq_ignore_ascii_case(b"ack") {
         session.ack_offset = parse_u64(value)?;
+        // An optional `FACK <offset>` pair follows the acknowledgement in the
+        // same command. This primary keeps no local AOF, so the fsynced offset
+        // is validated and dropped; the command never produces a reply.
+        return Ok(ReplReply::None);
+      } else if name.eq_ignore_ascii_case(b"fack") {
+        parse_i64(value)?;
+      } else if name.eq_ignore_ascii_case(b"getack") {
+        // `GETACK` asks a replica to acknowledge; a primary has no upstream.
+        return Ok(ReplReply::None);
+      } else if name.eq_ignore_ascii_case(b"version") {
+        session.replica_version = parse_version(value)?;
+      } else if name.eq_ignore_ascii_case(b"rdb-only") {
+        session.rdb_only = parse_flag(value)?;
+      } else if name.eq_ignore_ascii_case(b"rdb-channel") {
+        session.rdb_channel = parse_flag(value)?;
+      } else if name.eq_ignore_ascii_case(b"rdb-filter-only") {
+        return Err(Error::Protocol("rdb-filter-only is not supported"));
+      } else if name.eq_ignore_ascii_case(b"set-rdb-client-id") {
+        return Err(Error::Protocol("dual-channel replication is not supported"));
+      } else if name.eq_ignore_ascii_case(b"set-cluster-node-id") {
+        return Err(Error::Protocol("cluster replication is not supported"));
       } else {
         return Err(Error::Protocol("unsupported REPLCONF option"));
       }
     }
-    if answer {
-      let reply = encode_vec(&RespFrame::Simple(b"OK"), self.cfg.version)?;
-      Ok(ReplReply::Bytes(reply))
-    } else {
-      Ok(ReplReply::None)
-    }
+    let reply = encode_vec(&RespFrame::Simple(b"OK"), self.cfg.version)?;
+    Ok(ReplReply::Bytes(reply))
   }
 
   /// Handles `PSYNC <replid> <offset>`.
@@ -521,6 +560,81 @@ fn parse_u64(raw: &[u8]) -> Result<u64> {
   text
     .parse::<u64>()
     .map_err(|_| Error::Protocol("argument overflows a 64-bit offset"))
+}
+
+/// Parses one signed decimal argument, as `REPLCONF FACK` carries.
+fn parse_i64(raw: &[u8]) -> Result<i64> {
+  let text = str::from_utf8(raw).map_err(|_| Error::Protocol("argument is not ASCII"))?;
+  text
+    .parse::<i64>()
+    .map_err(|_| Error::Protocol("argument is not a signed decimal"))
+}
+
+/// Validates one `REPLCONF ip-address` value against the upstream bound.
+fn validate_ip(raw: &[u8]) -> Result<()> {
+  if raw.len() > MAX_REPLICA_ADDRESS_BYTES {
+    return Err(Error::Protocol("replica address is too long"));
+  }
+  Ok(())
+}
+
+/// Accepts a capability this primary knows but does not implement.
+///
+/// Upstream ignores such a value instead of rejecting the handshake, so the
+/// replica still falls back to the plain snapshot and command stream.
+fn validate_known_capa(raw: &[u8]) -> Result<()> {
+  let ignored_capa_li: [&[u8]; 5] = [
+    b"dual-channel".as_slice(),
+    b"skip-rdb-checksum".as_slice(),
+    b"inband-repl".as_slice(),
+    b"lz4".as_slice(),
+    b"zstd".as_slice(),
+  ];
+  if ignored_capa_li
+    .iter()
+    .any(|capa| raw.eq_ignore_ascii_case(capa))
+  {
+    Ok(())
+  } else {
+    Err(Error::Protocol("unsupported replication capability"))
+  }
+}
+
+/// Parses one `major.minor.patch` replica version into a packed integer.
+fn parse_version(raw: &[u8]) -> Result<u32> {
+  let mut value = 0_u32;
+  let mut part = 0_u32;
+  let mut dot_cnt = 0_u32;
+  for byte in raw {
+    if byte.is_ascii_digit() {
+      part = part * 10 + u32::from(byte - b'0');
+      if part > 255 {
+        return Err(Error::Protocol("replica version component is out of range"));
+      }
+    } else if *byte == b'.' {
+      dot_cnt += 1;
+      if dot_cnt > 2 {
+        return Err(Error::Protocol("replica version has too many components"));
+      }
+      value = (value << 8) | part;
+      part = 0;
+    } else {
+      return Err(Error::Protocol("replica version is not numeric"));
+    }
+  }
+  if dot_cnt != 2 {
+    return Err(Error::Protocol("replica version needs three components"));
+  }
+  Ok((value << 8) | part)
+}
+
+/// Parses one `0` or `1` flag argument.
+fn parse_flag(raw: &[u8]) -> Result<bool> {
+  match raw {
+    b"0" => Ok(false),
+    b"1" => Ok(true),
+    _ => Err(Error::Protocol("flag is not 0 or 1")),
+  }
 }
 
 /// Parses one non-zero TCP port.

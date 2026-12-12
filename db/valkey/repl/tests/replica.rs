@@ -1,11 +1,12 @@
 //! Loopback TCP regression of the asynchronous `REPLICAOF` link loop.
 
-use std::{io, net::Ipv4Addr, rc::Rc};
+use std::{cell::Cell, io, net::Ipv4Addr, rc::Rc};
 
 use anydb_engine_spi::CdcOrigin;
 use anydb_valkey_proto::{RespFrame, RespVersion, encode_vec};
 use anydb_valkey_repl::{
-  Error, ReplicaAction, ReplicaApply, ReplicaCfg, Result as ReplResult, replicaof_run, source_tag,
+  Error, ReplPos, ReplicaAction, ReplicaApply, ReplicaCfg, Result as ReplResult, replicaof_run,
+  source_tag,
 };
 use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, ReadRentExt, WriteRentExt},
@@ -41,6 +42,7 @@ async fn send_raw(stream: &mut TcpStream, raw: &[u8]) -> io::Result<()> {
 /// Applier that aborts the run as soon as the streamed write arrives.
 struct Collector {
   source: Rc<AbortSource>,
+  advanced: Rc<Cell<u64>>,
 }
 
 impl ReplicaApply for Collector {
@@ -54,6 +56,10 @@ impl ReplicaApply for Collector {
       self.source.abort();
     }
     Ok(())
+  }
+
+  fn advance(&mut self, offset: u64) {
+    self.advanced.set(offset);
   }
 }
 
@@ -88,7 +94,11 @@ async fn replicaof_run_negotiates_over_tcp_and_applies_a_streamed_write() -> io:
   };
 
   let token = source.token();
-  let collector = Collector { source };
+  let advanced = Rc::new(Cell::new(0_u64));
+  let collector = Collector {
+    source,
+    advanced: Rc::clone(&advanced),
+  };
   let cfg = ReplicaCfg::new(addr.ip().to_string(), addr.port(), 7000);
   let client = async move {
     let result = replicaof_run(cfg, collector, &token).await;
@@ -96,6 +106,9 @@ async fn replicaof_run_negotiates_over_tcp_and_applies_a_streamed_write() -> io:
     Ok::<(), io::Error>(())
   };
   let ((), ()) = hio::try_join(server, client).await?;
+  // The streamed SET frame is the only data byte the link consumed, so the
+  // checkpoint must advance to exactly its RESP length.
+  assert_eq!(advanced.get(), command(&[b"SET", b"k", b"v"]).len() as u64);
   Ok(())
 }
 
@@ -106,6 +119,63 @@ impl ReplicaApply for Noop {
   async fn apply(&mut self, _action: ReplicaAction) -> ReplResult<()> {
     Ok(())
   }
+
+  fn advance(&mut self, _offset: u64) {}
+}
+
+#[hio::test]
+async fn replicaof_run_resumes_from_the_checkpoint_offset_plus_one() -> io::Result<()> {
+  let listener = TcpListener::bind(current_net_core(), (Ipv4Addr::LOCALHOST, 0))?;
+  let addr = listener.local_addr().map_err(io::Error::other)?;
+  let source = Rc::new(AbortSource::new());
+  let server_source = Rc::clone(&source);
+  let repl_id = [b'a'; 40];
+  let server = async move {
+    let (mut stream, _) = listener.accept().await?;
+    recv_frame(&mut stream, &command(&[b"PING"])).await?;
+    send_raw(&mut stream, b"+PONG\r\n").await?;
+    recv_frame(
+      &mut stream,
+      &command(&[b"REPLCONF", b"listening-port", b"7000"]),
+    )
+    .await?;
+    send_raw(&mut stream, b"+OK\r\n").await?;
+    recv_frame(&mut stream, &command(&[b"REPLCONF", b"capa", b"eof"])).await?;
+    send_raw(&mut stream, b"+OK\r\n").await?;
+    recv_frame(&mut stream, &command(&[b"REPLCONF", b"capa", b"psync2"])).await?;
+    send_raw(&mut stream, b"+OK\r\n").await?;
+    // A durable checkpoint stores the last applied offset, so the replica asks
+    // for the next byte by adding one.
+    recv_frame(&mut stream, &command(&[b"PSYNC", &repl_id, b"42"])).await?;
+    send_raw(&mut stream, b"+CONTINUE\r\n").await?;
+    send_raw(&mut stream, &command(&[b"SET", b"k", b"v"])).await?;
+    let (result, _) = stream.read(vec![0_u8; 1]).await;
+    result?;
+    assert!(server_source.is_aborted());
+    Ok(())
+  };
+
+  let checkpoint = ReplPos::new(repl_id, 41);
+  let token = source.token();
+  let advanced = Rc::new(Cell::new(0_u64));
+  let collector = Collector {
+    source,
+    advanced: Rc::clone(&advanced),
+  };
+  let cfg = ReplicaCfg::new(addr.ip().to_string(), addr.port(), 7000).with_checkpoint(checkpoint);
+  let client = async move {
+    let result = replicaof_run(cfg, collector, &token).await;
+    assert!(matches!(result, Err(Error::Canceled)));
+    Ok::<(), io::Error>(())
+  };
+  let ((), ()) = hio::try_join(server, client).await?;
+  // The durable offset is the last processed position, so consuming the SET
+  // frame moves it from 41 to 41 plus the RESP length of that frame.
+  assert_eq!(
+    advanced.get(),
+    41 + command(&[b"SET", b"k", b"v"]).len() as u64
+  );
+  Ok(())
 }
 
 #[hio::test]

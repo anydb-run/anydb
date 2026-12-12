@@ -1,8 +1,8 @@
 use anydb_base::{DatabaseId, TenantId};
 use anydb_valkey_proto::{RespDecoder, RespFrame};
 use anydb_valkey_repl::{
-  Error, MAX_REPL_ARG_BYTES, OutboundRepl, ReplCfg, ReplIdentity, ReplReply, ReplScope,
-  ReplSession, is_repl_id,
+  Error, MAX_REPL_ARG_BYTES, MAX_REPLICA_ADDRESS_BYTES, OutboundRepl, ReplCfg, ReplIdentity,
+  ReplReply, ReplScope, ReplSession, is_repl_id,
 };
 
 fn scope() -> ReplScope {
@@ -84,6 +84,85 @@ fn replconf_negotiates_port_capabilities_and_acknowledgements() {
     repl.handle(&mut session, &[b"REPLCONF", b"listening-port"]),
     Err(Error::Protocol(_))
   ));
+}
+
+#[test]
+fn replconf_accepts_the_valkey92_replica_handshake_options() {
+  let mut repl = repl(64);
+  let mut session = session();
+  // A stock Valkey 9.2.1 replica always reports its version and address.
+  let ok = repl
+    .handle(&mut session, &[b"REPLCONF", b"version", b"9.2.1"])
+    .unwrap();
+  assert_eq!(ok, ReplReply::Bytes(b"+OK\r\n".to_vec()));
+  assert_eq!(session.replica_version, (9_u32 << 16) | (2 << 8) | 1);
+  let ok = repl
+    .handle(&mut session, &[b"REPLCONF", b"ip-address", b"127.0.0.1"])
+    .unwrap();
+  assert_eq!(ok, ReplReply::Bytes(b"+OK\r\n".to_vec()));
+
+  // Capabilities this primary does not implement are ignored like upstream.
+  for capa in [
+    b"dual-channel".as_slice(),
+    b"skip-rdb-checksum",
+    b"inband-repl",
+    b"lz4",
+    b"zstd",
+  ] {
+    let ok = repl
+      .handle(&mut session, &[b"REPLCONF", b"capa", capa])
+      .unwrap();
+    assert_eq!(ok, ReplReply::Bytes(b"+OK\r\n".to_vec()));
+  }
+
+  let ok = repl
+    .handle(&mut session, &[b"REPLCONF", b"rdb-only", b"1"])
+    .unwrap();
+  assert_eq!(ok, ReplReply::Bytes(b"+OK\r\n".to_vec()));
+  assert!(session.rdb_only);
+  let ok = repl
+    .handle(&mut session, &[b"REPLCONF", b"rdb-channel", b"0"])
+    .unwrap();
+  assert_eq!(ok, ReplReply::Bytes(b"+OK\r\n".to_vec()));
+  assert!(!session.rdb_channel);
+
+  // `ACK` carries an optional `FACK` pair and never replies.
+  let ack = repl
+    .handle(&mut session, &[b"REPLCONF", b"ack", b"42", b"fack", b"41"])
+    .unwrap();
+  assert_eq!(ack, ReplReply::None);
+  assert_eq!(session.ack_offset, 42);
+  // `GETACK` asks a replica to acknowledge, so a primary stays silent.
+  assert_eq!(
+    repl
+      .handle(&mut session, &[b"REPLCONF", b"getack", b"*"])
+      .unwrap(),
+    ReplReply::None
+  );
+}
+
+#[test]
+fn replconf_rejects_unimplemented_and_malformed_options() {
+  let mut repl = repl(64);
+  let mut session = session();
+  let long_ip = vec![b'x'; MAX_REPLICA_ADDRESS_BYTES + 1];
+  let case_li: Vec<Vec<&[u8]>> = vec![
+    vec![b"REPLCONF", b"rdb-filter-only", b"functions"],
+    vec![b"REPLCONF", b"set-cluster-node-id", b"node"],
+    vec![b"REPLCONF", b"set-rdb-client-id", b"1"],
+    vec![b"REPLCONF", b"version", b"9.2"],
+    vec![b"REPLCONF", b"version", b"9.2.256"],
+    vec![b"REPLCONF", b"version", b"nine.two.one"],
+    vec![b"REPLCONF", b"rdb-only", b"2"],
+    vec![b"REPLCONF", b"rdb-channel", b"yes"],
+    vec![b"REPLCONF", b"ip-address", long_ip.as_slice()],
+  ];
+  for arg_li in case_li {
+    assert!(
+      matches!(repl.handle(&mut session, &arg_li), Err(Error::Protocol(_))),
+      "{arg_li:?} must be rejected"
+    );
+  }
 }
 
 #[test]
