@@ -10,7 +10,7 @@
 
 use core::cell::OnceCell;
 
-use anydb_base::{ColId, IndexId, KeyRange, ScopeId, SqlType, TenantId};
+use anydb_base::{ColId, Datum, IndexId, KeyRange, ScopeId, SqlType, TenantId};
 use anydb_catalog::{IndexKeyAttr, IndexMeta, IndexState};
 use anydb_tuple::{INT_TAG, NON_UNIQUE_INDEX_VALUE, decode_i64};
 
@@ -286,6 +286,68 @@ impl IndexSpec {
     index_range(self.phys_table_id, self.index_id, self.scope_id)
   }
 
+  /// Number of comparable key columns stored by one entry.
+  #[inline]
+  pub fn key_column_cnt(&self) -> usize {
+    match &self.expr {
+      Some(_) => 1,
+      None => self.key_col_li.len(),
+    }
+  }
+
+  /// Encoded prefix for an equality probe on the leading key columns.
+  ///
+  /// Returns `None` when any probe value is `NULL`, because SQL equality never
+  /// matches `NULL`; the caller then returns no rows instead of scanning the
+  /// index. An empty probe or a probe wider than the key is rejected, so an
+  /// equality lookup can never degrade into a full index scan.
+  pub fn equality_prefix(&self, value_li: &[Datum<'_>]) -> Result<Option<Vec<u8>>> {
+    let mut out = IndexKeyBuf::new();
+    Ok(
+      self
+        .equality_prefix_into(value_li, &mut out)?
+        .then(|| out.into_vec()),
+    )
+  }
+
+  /// Writes one equality prefix into a reusable stack buffer.
+  ///
+  /// Returns whether the probe can match; `out` is empty when it cannot.
+  pub(crate) fn equality_prefix_into(
+    &self,
+    value_li: &[Datum<'_>],
+    out: &mut IndexKeyBuf,
+  ) -> Result<bool> {
+    out.clear();
+    if value_li.is_empty() {
+      return Err(Error::InvalidSpec(
+        "equality probe requires at least one key column",
+      ));
+    }
+    if value_li.len() > self.key_column_cnt() {
+      return Err(Error::InvalidSpec(
+        "equality probe exceeds the index key width",
+      ));
+    }
+    if value_li.iter().any(|value| value.is_null()) {
+      return Ok(false);
+    }
+    out.extend_from_slice(self.cached_prefix()?);
+    for value in value_li {
+      encode_key_col_into(*value, out)?;
+    }
+    Ok(true)
+  }
+
+  /// Half-open range covering exactly the entries of one equality probe.
+  pub fn equality_range(&self, value_li: &[Datum<'_>]) -> Result<Option<KeyRange>> {
+    Ok(
+      self
+        .equality_prefix(value_li)?
+        .map(|prefix| KeyRange::prefix_range(&prefix)),
+    )
+  }
+
   /// Whether the row passes the partial predicate.
   pub fn admits(&self, row: &impl RowView) -> Result<bool> {
     match &self.pred {
@@ -393,12 +455,7 @@ impl IndexSpec {
       .key
       .strip_prefix(self.cached_prefix()?)
       .ok_or(Error::CorruptEntry("entry is outside the index prefix"))?;
-    let key_n = if self.expr.is_some() {
-      1
-    } else {
-      self.key_col_li.len()
-    };
-    let (key_li, tail) = decode_key_datum_li(body, key_n)?;
+    let (key_li, tail) = decode_key_datum_li(body, self.key_column_cnt())?;
     let tail_handle = if tail.is_empty() {
       None
     } else {
