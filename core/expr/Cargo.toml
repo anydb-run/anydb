@@ -29,8 +29,8 @@ hio = { workspace = true, features = ["sync"] }
 ihash = "0.2.5"
 ipnet = "2.12.3"
 itoa = "1.0.19"
-jiff = "1.1.1"
-memchr = "2.8.4"
+jiff = "1.1.0"
+memchr = "2.8.3"
 anydb_base.workspace = true
 anydb_sql_dialect = { workspace = true, optional = true }
 anydb_fts_core.workspace = true

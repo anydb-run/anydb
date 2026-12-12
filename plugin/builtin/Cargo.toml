@@ -51,7 +51,7 @@ pwhash = ["dep:pwhash"]
 anydb_base.workspace = true
 anydb_plugin_spi.workspace = true
 anydb_tuple = { workspace = true, optional = true }
-getrandom = { version = "0.4.4", optional = true }
+getrandom = { version = "0.4.3", optional = true }
 hmac = { version = "0.13.0", optional = true }
 ihash = { version = "0.2.5", optional = true }
 md-5 = { version = "0.11.0", optional = true }

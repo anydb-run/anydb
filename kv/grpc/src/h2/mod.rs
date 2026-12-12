@@ -54,6 +54,9 @@ const MIN_READ: usize = 4096;
 /// Largest header block assembled across `CONTINUATION` frames.
 const MAX_HEADER_BLOCK: usize = 64 * 1024;
 
+/// Largest number of fields one decoded header block may carry.
+const MAX_HEADER_FIELD_CNT: usize = 128;
+
 /// Outbound frames per `write_vec_all` call.
 const WRITE_BATCH_CNT: usize = 64;
 

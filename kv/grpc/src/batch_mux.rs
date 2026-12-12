@@ -42,7 +42,7 @@ const BATCH_MAX_BYTE_CNT: usize = 4 * 1024 * 1024;
 
 /// One request waiting for its response slot.
 struct PendingCmd {
-  tx: oneshot::Sender<Result<BatchResp, GrpcError>>,
+  tx: oneshot::OneshotTx<Result<BatchResp, GrpcError>>,
 }
 
 /// Removes a `GenSlab` slot when the submit future is cancelled or dropped.

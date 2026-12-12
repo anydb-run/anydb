@@ -28,7 +28,7 @@ use anydb_pg_proto::{MAX_STARTUP_PACKET_LEN, MAX_UNAUTH_FRAME_LEN, ProtoError, S
 use grow::{grow_segment, initial_size, reserve_exact_recv, reserve_recv};
 use hio::{
   current_net_core,
-  buf::{AsyncReadRent, AsyncWriteRent, BufPool},
+  buf::{AsyncReadRent, AsyncWriteRentVec, BufPool},
   net::{AsyncReadable},
   tcp::TcpStream,
   time::timeout,
@@ -120,7 +120,7 @@ pub struct PgStream<S> {
   poisoned: Cell<bool>,
 }
 
-impl<S: AsyncReadRent + AsyncWriteRent> PgStream<S> {
+impl<S: AsyncReadRent + AsyncWriteRentVec> PgStream<S> {
   /// Builds a channel over the current core's shared pool.
   #[inline]
   pub fn new(io: S, cfg: StreamCfg) -> Self {
@@ -749,7 +749,7 @@ impl PgStream<IoStream> {
   }
 }
 
-impl<S: AsyncReadRent + AsyncWriteRent> fmt::Debug for PgStream<S> {
+impl<S: AsyncReadRent + AsyncWriteRentVec> fmt::Debug for PgStream<S> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("PgStream")
       .field("buffered_in", &self.buffered_in())

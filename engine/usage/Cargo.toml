@@ -3,75 +3,37 @@ name = "anydb_usage"
 description = "Real-time per-engine, per-tenant, per-database and per-role usage accounting"
 keywords = ["anydb", "billing", "usage", "multi-tenant", "thread-per-core"]
 categories = ["database"]
-
-[package.version]
-workspace = true
-
-[package.edition]
-workspace = true
-
-[package.rust-version]
-workspace = true
-
-[package.license]
-workspace = true
-
-[package.repository]
-workspace = true
-
-[package.homepage]
-workspace = true
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
 
 [lints]
 workspace = true
 
 [dependencies]
+anydb_base.workspace = true
+anydb_catalog.workspace = true
+anydb_engine_spi = { workspace = true, default-features = false }
+anydb_kv.workspace = true
+anydb_kv_proto.workspace = true
+anydb_tuple.workspace = true
+hio = { workspace = true, features = ["chan", "sync"] }
+hio_sync.workspace = true
 ihash = "0.2.5"
 itoa = "1.0.19"
 thiserror = "2.0.21"
+zerocopy.workspace = true
 
-[dependencies.anydb_base]
-workspace = true
+[dev-dependencies]
+anydb_store.workspace = true
 
-[dependencies.anydb_catalog]
-workspace = true
+anydb_kv.workspace = true
+anydb_kv_mock.workspace = true
 
-[dependencies.anydb_engine_spi]
-workspace = true
-default-features = false
-
-[dependencies.anydb_kv]
-workspace = true
-
-[dependencies.anydb_kv_proto]
-workspace = true
-
-[dependencies.anydb_tuple]
-workspace = true
-
-[dependencies.hio]
-workspace = true
-features = ["chan", "sync"]
-
-[dependencies.hio_sync]
-workspace = true
-
-[dependencies.zerocopy]
-workspace = true
-
-[dev-dependencies.anydb_store]
-workspace = true
-
-[dev-dependencies.anydb_kv]
-workspace = true
-
-[dev-dependencies.anydb_kv_mock]
-workspace = true
-
-[dev-dependencies.hio]
-workspace = true
-features = ["mock"]
+hio = { workspace = true, features = ["mock"] }
 
 [dev-dependencies.anydb_usage]
 path = "."
-version = "0.1.0"

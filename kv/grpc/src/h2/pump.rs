@@ -126,9 +126,12 @@ fn deliver_head(
   block: &LocalBuf,
   end_stream: bool,
 ) -> Result<(), u32> {
-  let field_li = decoder
-    .decode_buf(block, cfg.max_header_block)
+  let decoded = decoder
+    .decode_buf(block, cfg.max_header_block, super::MAX_HEADER_FIELD_CNT)
     .map_err(|_| CODE_COMPRESSION)?;
+  if decoded.oversize || decoded.field_cnt_over {
+    return Err(CODE_PROTOCOL);
+  }
   let ended = shared
     .state
     .borrow()
@@ -143,7 +146,7 @@ fn deliver_head(
     shared.push_event(id, H2Event::Reset(CODE_STREAM_CLOSED));
     return Ok(());
   }
-  finish_head(shared, id, field_li, end_stream)
+  finish_head(shared, id, decoded.field_li.into_vec(), end_stream)
 }
 
 /// Reader task: validates frames and routes them to their streams.

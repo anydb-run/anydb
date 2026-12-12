@@ -2,7 +2,7 @@
 
 use anydb_net::RecvBuf;
 use anydb_pg_proto::{BeMessage, WireBuf};
-use hio::buf::{AsyncReadRent, AsyncWriteRent, BufPool};
+use hio::buf::{AsyncReadRent, AsyncWriteRentVec, BufPool};
 
 use super::{AUTH_TAG, Error, LEN_FIELD_LEN, PgStream, Result, StreamCfg, grow::grow_segment};
 
@@ -59,7 +59,7 @@ fn truncate_recv(buf: &mut RecvBuf, len: usize) {
   }
 }
 
-impl<S: AsyncReadRent + AsyncWriteRent> PgStream<S> {
+impl<S: AsyncReadRent + AsyncWriteRentVec> PgStream<S> {
   /// Encodes one backend message directly into the pending write segment.
   ///
   /// The message writes its tag, a four-byte placeholder and its body into the
