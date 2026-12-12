@@ -276,6 +276,19 @@ pub fn decode_pg_array_binary_with(
 
 /// Encodes a packed [`SqlArrayRef`] in PostgreSQL wire binary format without intermediate `Vec<OwnedDatum>`.
 pub fn write_pg_array_binary(arr: SqlArrayRef<'_>, out: &mut Vec<u8>) -> Result<()> {
+  write_pg_array_binary_oid(arr, OidMap::oid(arr.elem_type()).0, out)
+}
+
+/// Encodes one packed array under an explicit element OID.
+///
+/// A declared array type may differ from the packed element tag inside the
+/// text-like family or for an opaque composite payload, so the caller supplies
+/// the wire OID its column declares.
+pub fn write_pg_array_binary_oid(
+  arr: SqlArrayRef<'_>,
+  elem_oid: u32,
+  out: &mut Vec<u8>,
+) -> Result<()> {
   let len = arr.len();
   if len > MAX_ARRAY_LEN {
     return Err(ProtoError::LengthLimit {
@@ -289,7 +302,7 @@ pub fn write_pg_array_binary(arr: SqlArrayRef<'_>, out: &mut Vec<u8>) -> Result<
   let head = ArrayHead::new(
     i32::try_from(ndim).map_err(|_| ProtoError::TooLarge)?,
     arr.has_null(),
-    OidMap::oid(arr.elem_type()).0,
+    elem_oid,
   );
   out.extend_from_slice(head.as_bytes());
   if ndim == 0 {
@@ -336,7 +349,12 @@ pub fn write_pg_array_binary(arr: SqlArrayRef<'_>, out: &mut Vec<u8>) -> Result<
         }
       }
     }
-    SqlType::Text | SqlType::Varchar | SqlType::Bpchar | SqlType::Name | SqlType::Char => {
+    SqlType::Text
+    | SqlType::Varchar
+    | SqlType::Bpchar
+    | SqlType::Name
+    | SqlType::Char
+    | SqlType::Record => {
       for idx in 0..len {
         match arr.raw_elem_slice(idx) {
           None => out.extend_from_slice(&(-1_i32).to_be_bytes()),

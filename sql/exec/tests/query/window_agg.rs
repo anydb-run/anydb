@@ -260,7 +260,7 @@ fn aggregate_count_string_and_array_semantics() -> TestResult {
         string_agg(1),
         AggSpec::new(AggFunc::ArrayAgg, Some(ScalarExpr::Col(0))),
       ],
-      vec![SqlType::Int8, SqlType::Int8, SqlType::Text, SqlType::Text],
+      vec![SqlType::Int8, SqlType::Int8, SqlType::Text, SqlType::Int8Array],
     );
     let mut exec = PhysExec::Aggregate(Box::new(exec));
     let mut ctx = ExecContext::new(TimeoutBudget::empty());
@@ -269,7 +269,16 @@ fn aggregate_count_string_and_array_semantics() -> TestResult {
     assert_eq!(row_li[0][0], OwnedDatum::Int8(2));
     assert_eq!(row_li[0][1], OwnedDatum::Int8(3));
     assert_eq!(row_li[0][2], OwnedDatum::Text("a,b".into()));
-    assert_eq!(row_li[0][3], OwnedDatum::Text("{1,NULL,2}".into()));
+    assert_eq!(
+      row_li[0][3],
+      OwnedDatum::Array(
+        SqlArray::from_owned_slice(
+          SqlType::Int8,
+          &[int(1), OwnedDatum::Null, int(2)]
+        )
+        .expect("array_agg array")
+      )
+    );
 
     let null_input = value_exec(vec![SqlType::Text], vec![vec![OwnedDatum::Null]]);
     let exec = AggregateExec::new(

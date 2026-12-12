@@ -60,6 +60,14 @@ impl SysViewProviderSpi for MockProvider {
 }
 
 impl SysViewHostSpi for MockProvider {
+  fn encode_record(&self, _field_li: &[(SqlType, OwnedDatum)]) -> ExecResult<OwnedDatum> {
+    Err(Error::Invalid("composite rows are unsupported"))
+  }
+
+  fn render_record_text(&self, _payload: &[u8]) -> ExecResult<String> {
+    Err(Error::Invalid("composite rows are unsupported"))
+  }
+
   fn eval_builtin(&self, name: &str, _arg_li: &[OwnedDatum]) -> ExecResult<OwnedDatum> {
     match name {
       "current_database" => Ok(OwnedDatum::Text("mockdb".into())),
@@ -313,6 +321,14 @@ impl SysViewProviderSpi for TrackingProvider {
 }
 
 impl SysViewHostSpi for TrackingProvider {
+  fn encode_record(&self, _field_li: &[(SqlType, OwnedDatum)]) -> ExecResult<OwnedDatum> {
+    Err(Error::Invalid("composite rows are unsupported"))
+  }
+
+  fn render_record_text(&self, _payload: &[u8]) -> ExecResult<String> {
+    Err(Error::Invalid("composite rows are unsupported"))
+  }
+
   fn eval_builtin(&self, _name: &str, _arg_li: &[OwnedDatum]) -> ExecResult<OwnedDatum> {
     Err(Error::Invalid("unsupported"))
   }

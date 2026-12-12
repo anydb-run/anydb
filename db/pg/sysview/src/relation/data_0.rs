@@ -256,7 +256,7 @@ pub(super) const RELATION_CHUNK_0: &[RelationSpec] = &[
       c!("rolpassword", Text, null),
       c!("rolvaliduntil", TimestampTz, null),
       c!("rolbypassrls", Bool),
-      c!("rolconfig", Text, null),
+      c!("rolconfig", TextArray, null),
     ]
   ),
   rel!(

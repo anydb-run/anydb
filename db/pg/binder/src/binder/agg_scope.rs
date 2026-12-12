@@ -201,6 +201,7 @@ impl<C: CatalogView> Binder<'_, C> {
       .as_ref()
       .copied()
       .or_else(|| resolve_type_text(&name_li.join(".")))
+      .or_else(|| self.enum_type_sql(&name_li))
     else {
       return Ok(None);
     };
@@ -211,6 +212,28 @@ impl<C: CatalogView> Binder<'_, C> {
     };
     let typmod = self.type_mod_of(arena, *typmod_li, base)?;
     Ok(Some((sql_type, typmod)))
+  }
+
+  /// Resolves a user-defined enum type name to its text wire type.
+  fn enum_type_sql(&self, name_li: &[&str]) -> Option<SqlType> {
+    let resolved = match name_li {
+      [type_name] => self.ctx.search_path.iter().find_map(|schema_name| {
+        let schema = self
+          .catalog
+          .schema_by_name(self.ctx.db_id, schema_name.as_str())?;
+        self
+          .catalog
+          .enum_by_name(schema.schema_id, type_name)
+          .map(|_| ())
+      }),
+      [schema_name, type_name] => self
+        .catalog
+        .schema_by_name(self.ctx.db_id, schema_name)
+        .and_then(|schema| self.catalog.enum_by_name(schema.schema_id, type_name))
+        .map(|_| ()),
+      _ => None,
+    };
+    resolved.map(|()| SqlType::Text)
   }
 }
 

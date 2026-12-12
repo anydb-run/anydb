@@ -8,11 +8,11 @@ use anydb_parser::{
 use anydb_plan::{
   Error, Result,
   catalog::CatalogView,
-  ir::{BoundValue, ExprTy, Slot, SubqueryKind, SubqueryRef},
+  ir::{BoundValue, ExprTy, ROW_CONSTRUCTOR_FUNC, Slot, SubqueryKind, SubqueryRef},
 };
 
 use super::Binder;
-use crate::binder::{name_text, select::common_type};
+use crate::binder::{BoundColumn, name_text, select::common_type};
 
 impl<C: CatalogView> Binder<'_, C> {
   /// Binds `expr AT TIME ZONE zone` and `AT LOCAL`.
@@ -181,6 +181,64 @@ impl<C: CatalogView> Binder<'_, C> {
     }
   }
 
+  /// Binds one whole-row relation reference into a composite value.
+  pub(super) fn bind_row_value(&mut self, col_li: Vec<BoundColumn>) -> Result<ExprId> {
+    let mut arg_id_li = Vec::with_capacity(col_li.len());
+    for col in col_li {
+      arg_id_li.push(self.make_expr(
+        ExprNode::Column(col.slot),
+        ExprTy {
+          sql_type: col.sql_type,
+          nullable: col.nullable,
+        },
+      )?);
+    }
+    let start = self.plan.expr_arg_li.len();
+    self.plan.expr_arg_li.extend(arg_id_li);
+    let arg_li = self.plan.range_to(start, self.plan.expr_arg_li.len())?;
+    let node = self.make_expr(
+      ExprNode::FuncCall {
+        id: FuncId::ExtFunc,
+        arg_li,
+      },
+      ExprTy {
+        sql_type: SqlType::Record,
+        nullable: false,
+      },
+    )?;
+    self.canonicalize(node, ROW_CONSTRUCTOR_FUNC)?;
+    Ok(node)
+  }
+
+  /// Binds `ROW(...)` into one composite value.
+  ///
+  /// PostgreSQL assigns the anonymous `record` type to a row constructor whose
+  /// fields keep their own types; the session host encodes the wire payload.
+  pub(super) fn bind_row(&mut self, arena: &AstArena<'_>, element_li: NodeList) -> Result<ExprId> {
+    let mut field_li = Vec::with_capacity(arena.list_slice(element_li).len());
+    for &item_id in arena.list_slice(element_li) {
+      let Node::Expr(_) = arena.node(item_id) else {
+        return Err(Error::Unsupported("non-expression row field"));
+      };
+      field_li.push(self.bind_expr(arena, ExprAstId(item_id.0))?);
+    }
+    let start = self.plan.expr_arg_li.len();
+    self.plan.expr_arg_li.extend(field_li);
+    let arg_li = self.plan.range_to(start, self.plan.expr_arg_li.len())?;
+    let node = self.make_expr(
+      ExprNode::FuncCall {
+        id: FuncId::ExtFunc,
+        arg_li,
+      },
+      ExprTy {
+        sql_type: SqlType::Record,
+        nullable: false,
+      },
+    )?;
+    self.canonicalize(node, ROW_CONSTRUCTOR_FUNC)?;
+    Ok(node)
+  }
+
   pub(super) fn bind_array_ctor(
     &mut self,
     arena: &AstArena<'_>,
@@ -304,6 +362,10 @@ impl<C: CatalogView> Binder<'_, C> {
       "~~*" => 7,
       "!~~" => 8,
       "!~~*" => 9,
+      "~" => 10,
+      "~*" => 11,
+      "!~" => 12,
+      "!~*" => 13,
       _ => return Err(Error::Unsupported("quantified comparison")),
     };
     let left = self.bind_expr(arena, expr)?;
@@ -311,7 +373,7 @@ impl<C: CatalogView> Binder<'_, C> {
       Expr::Subquery { query, .. } => self.bind_array_subquery(arena, *query)?,
       _ => self.bind_expr(arena, array)?,
     };
-    let (left, array) = if (6..=9).contains(&code) {
+    let (left, array) = if (6..=13).contains(&code) {
       let left = self.cast_expr(left, SqlType::Text, CastContext::Assignment)?;
       let array = self.cast_expr(array, SqlType::TextArray, CastContext::Assignment)?;
       (left, array)

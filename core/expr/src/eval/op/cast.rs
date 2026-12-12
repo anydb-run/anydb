@@ -251,9 +251,16 @@ pub(crate) fn cast_to_array<'a>(
     from: type_name(value),
     to: to.name(),
   })?;
+  // A composite array keeps its opaque record payload in byte-string elements;
+  // the wire encoder supplies the declared `record[]` element OID.
+  let storage_ty = if elem_ty == SqlType::Record {
+    SqlType::Bytea
+  } else {
+    elem_ty
+  };
   match value {
     Datum::Array(arr) => {
-      if arr.elem_type() == elem_ty {
+      if arr.elem_type() == storage_ty {
         return Ok(value);
       }
       let ndim = arr.ndim();
@@ -264,7 +271,7 @@ pub(crate) fn cast_to_array<'a>(
         lbound_li.push(arr.lbound(index).unwrap_or(1));
       }
       let mut builder =
-        SqlArrayBuilder::with_dim_li(elem_ty, &dim_li, &lbound_li, arr.has_null(), 0)?;
+        SqlArrayBuilder::with_dim_li(storage_ty, &dim_li, &lbound_li, arr.has_null(), 0)?;
       for index in 0..arr.len() {
         if arr.is_null(index) {
           builder.push_null()?;
@@ -274,7 +281,7 @@ pub(crate) fn cast_to_array<'a>(
           from: "anyarray",
           to: to.name(),
         })?;
-        let cast = cast_value(owned.as_datum(), elem_ty, ctx)?;
+        let cast = cast_value(owned.as_datum(), storage_ty, ctx)?;
         builder.push_datum(cast)?;
       }
       store_array(builder, ctx)
@@ -282,7 +289,7 @@ pub(crate) fn cast_to_array<'a>(
     Datum::Text(raw) => {
       // A zero-element catalog vector is empty text rather than `{}`.
       if raw.trim().is_empty() && matches!(elem_ty, SqlType::Int2 | SqlType::Oid) {
-        let builder = SqlArrayBuilder::with_dim_li(elem_ty, &[], &[], false, 0)?;
+        let builder = SqlArrayBuilder::with_dim_li(storage_ty, &[], &[], false, 0)?;
         return store_array(builder, ctx);
       }
       let parsed = if raw.trim_start().starts_with('{') {
@@ -301,12 +308,12 @@ pub(crate) fn cast_to_array<'a>(
       };
       let has_null = parsed.item_li.iter().any(Option::is_none);
       let mut builder =
-        SqlArrayBuilder::with_dim_li(elem_ty, &parsed.dim_li, &parsed.lbound_li, has_null, 0)?;
+        SqlArrayBuilder::with_dim_li(storage_ty, &parsed.dim_li, &parsed.lbound_li, has_null, 0)?;
       for item in parsed.item_li {
         match item {
           None => builder.push_null()?,
           Some(raw_elem) => {
-            let cast = cast_value(Datum::Text(raw_elem.as_str()), elem_ty, ctx)?;
+            let cast = cast_value(Datum::Text(raw_elem.as_str()), storage_ty, ctx)?;
             builder.push_datum(cast)?;
           }
         }

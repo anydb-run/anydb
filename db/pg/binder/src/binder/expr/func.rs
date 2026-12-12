@@ -50,6 +50,7 @@ impl<C: CatalogView> Binder<'_, C> {
     if let Some(schema) = &schema_name
       && !schema.eq_ignore_ascii_case("pg_catalog")
       && !schema.eq_ignore_ascii_case("public")
+      && !schema.eq_ignore_ascii_case("information_schema")
       && self
         .catalog
         .schema_by_name(self.ctx.db_id, schema)
@@ -60,6 +61,13 @@ impl<C: CatalogView> Binder<'_, C> {
         arg_li: self.arg_name_li(arena, arg_li),
       });
     }
+    if schema_name
+      .as_deref()
+      .is_some_and(|schema| schema.eq_ignore_ascii_case("information_schema"))
+      && let Some(result) = self.bind_information_schema_func(arena, &func_name, arg_li)
+    {
+      return result;
+    }
     let allow_builtin = schema_name
       .as_deref()
       .is_none_or(|s| s.eq_ignore_ascii_case("pg_catalog") || s.eq_ignore_ascii_case("public"));
@@ -68,6 +76,12 @@ impl<C: CatalogView> Binder<'_, C> {
     }
     if allow_builtin && func_name == "enum_range" {
       return self.bind_enum_range(arena, arg_li);
+    }
+    // PostgreSQL declares `format(VARIADIC "any")`; the PostgreSQL-specific
+    // implementation also supports positional specifiers and renders `reg*`
+    // arguments as catalog names.
+    if allow_builtin && func_name == "format" {
+      return self.bind_pg_sys_func(arena, PgSysFunc::Format, arg_li);
     }
     if allow_builtin && func_name == "coalesce" {
       return self.bind_coalesce(arena, arg_li);
@@ -360,11 +374,21 @@ impl<C: CatalogView> Binder<'_, C> {
             .find(|ty| *ty != SqlType::Unknown)
             .unwrap_or(SqlType::Text)
         }
-      } else if func == FuncId::JsonbArrayElements {
+      } else if matches!(func, FuncId::JsonbArrayElements | FuncId::JsonArrayElements) {
         // A set-returning call in a target list yields one element per row;
         // the projection executor expands the array the runtime returns.
-        SqlType::Jsonb
-      } else if func == FuncId::JsonbArrayElementsText {
+        if func == FuncId::JsonArrayElements {
+          SqlType::Json
+        } else {
+          SqlType::Jsonb
+        }
+      } else if matches!(
+        func,
+        FuncId::JsonbArrayElementsText
+          | FuncId::JsonArrayElementsText
+          | FuncId::JsonObjectKeys
+          | FuncId::JsonbObjectKeys
+      ) {
         SqlType::Text
       } else if numeric_math {
         SqlType::Numeric
@@ -501,72 +525,6 @@ impl<C: CatalogView> Binder<'_, C> {
       }
     }
     self.catalog.resolve_plugin_func(None, name, arg_ty_li)
-  }
-
-  /// Folds `enum_range(NULL::enum_type)` into the declared label array.
-  ///
-  /// The labels are catalog metadata available at bind time, so the call
-  /// becomes a text array literal instead of a runtime function.
-  pub(super) fn bind_enum_range(
-    &mut self,
-    arena: &AstArena<'_>,
-    arg_li: NodeList,
-  ) -> Result<ExprId> {
-    let node_li = arena.list_slice(arg_li);
-    let Some(&item_id) = node_li.first() else {
-      return Err(Error::UndefinedFunction {
-        name: String::from("enum_range"),
-        arg_li: String::new(),
-      });
-    };
-    let Node::Expr(expr) = arena.node(item_id) else {
-      return Err(Error::UndefinedFunction {
-        name: String::from("enum_range"),
-        arg_li: String::new(),
-      });
-    };
-    let Expr::Cast { type_name, .. } = expr else {
-      return Err(Error::UndefinedFunction {
-        name: String::from("enum_range"),
-        arg_li: self.arg_name_li(arena, arg_li),
-      });
-    };
-    let Node::Type(ty) = arena.node(*type_name) else {
-      return Err(Error::UndefinedFunction {
-        name: String::from("enum_range"),
-        arg_li: self.arg_name_li(arena, arg_li),
-      });
-    };
-    let part_li = name_text(arena, ty.name);
-    let label_li = self
-      .enum_label_li(&part_li)
-      .ok_or_else(|| Error::UndefinedFunction {
-        name: String::from("enum_range"),
-        arg_li: self.arg_name_li(arena, arg_li),
-      })?;
-    let start = self.plan.expr_arg_li.len();
-    for label in label_li {
-      let slot = self.make_slot(Slot::Literal(BoundValue::Text(label)))?;
-      let expr = self.make_expr(
-        ExprNode::Param(slot),
-        ExprTy {
-          sql_type: SqlType::Text,
-          nullable: false,
-        },
-      )?;
-      self.plan.expr_arg_li.push(expr);
-    }
-    let arg_li = self.plan.range_to(start, self.plan.expr_arg_li.len())?;
-    self.make_expr(
-      ExprNode::FuncCall {
-        id: FuncId::ArrayMake,
-        arg_li,
-      },
-      ExprTy {
-        sql_type: SqlType::TextArray,
-        nullable: false,
-      },
-    )
   }
 
   /// Flattens `row_to_json((SELECT r FROM (SELECT cols) r))` into a JSON

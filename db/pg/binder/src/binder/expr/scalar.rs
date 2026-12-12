@@ -43,6 +43,13 @@ impl<C: CatalogView> Binder<'_, C> {
       Ok(col) => col,
       Err(err @ Error::UndefinedColumn { .. }) => {
         let text_li = name_text(arena, field_li);
+        // A bare relation alias is a whole-row reference in PostgreSQL.
+        if text_li.len() == 1
+          && let Ok(col_li) = self.expand_star(Some(text_li[0]))
+          && !col_li.is_empty()
+        {
+          return self.bind_row_value(col_li);
+        }
         if text_li.len() == 1 {
           if let Some(func) = niladic_sys_func(text_li[0]) {
             let sig = func.signature();

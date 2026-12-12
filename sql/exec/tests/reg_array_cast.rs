@@ -50,6 +50,14 @@ impl SysViewProviderSpi for RegProvider {
 }
 
 impl SysViewHostSpi for RegProvider {
+  fn encode_record(&self, _field_li: &[(SqlType, OwnedDatum)]) -> ExecResult<OwnedDatum> {
+    Err(ExecError::Invalid("composite rows are unsupported"))
+  }
+
+  fn render_record_text(&self, _payload: &[u8]) -> ExecResult<String> {
+    Err(ExecError::Invalid("composite rows are unsupported"))
+  }
+
   fn eval_builtin(&self, _name: &str, _arg_li: &[OwnedDatum]) -> ExecResult<OwnedDatum> {
     Err(ExecError::Invalid("unsupported builtin"))
   }

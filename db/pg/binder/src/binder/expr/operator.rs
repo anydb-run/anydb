@@ -188,8 +188,11 @@ impl<C: CatalogView> Binder<'_, C> {
         };
         self.emit_json_func(FuncId::JsonbContains, left, right, SqlType::Bool, nullable)
       }
-      "@>" | "<@" | "&&" | "||" if left_sql_ty.is_array() || right_sql_ty.is_array() => {
+      "@>" | "<@" | "&&" if left_sql_ty.is_array() || right_sql_ty.is_array() => {
         self.bind_array_binary(lower.as_str(), left, right, left_sql_ty, right_sql_ty)
+      }
+      "||" if left_sql_ty.is_array() || right_sql_ty.is_array() => {
+        self.bind_array_concat(left, right, left_sql_ty, right_sql_ty)
       }
       "?&" | "?|" if left_sql_ty == SqlType::Jsonb => {
         let keys = self.cast_expr(right, SqlType::TextArray, CastContext::Assignment)?;
@@ -695,7 +698,7 @@ impl<C: CatalogView> Binder<'_, C> {
   }
 
   /// Binds the array containment, overlap and concatenation operators.
-  fn bind_array_binary(
+  pub(super) fn bind_array_binary(
     &mut self,
     op: &str,
     left: ExprId,

@@ -140,6 +140,10 @@ where
         // no rows because only an array datum can be unnested.
         FuncId::JsonbArrayElements
         | FuncId::JsonbArrayElementsText
+        | FuncId::JsonArrayElements
+        | FuncId::JsonArrayElementsText
+        | FuncId::JsonObjectKeys
+        | FuncId::JsonbObjectKeys
         | FuncId::GenerateSubscripts => Some(self.expr(expr)),
         _ => None,
       };

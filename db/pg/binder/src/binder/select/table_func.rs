@@ -83,8 +83,10 @@ impl<C: CatalogView> Binder<'_, C> {
       "jsonb_each" if builtin_tf => TableFunc::JsonbEach,
       "json_each" if builtin_tf => TableFunc::JsonEach,
       "jsonb_each_text" | "json_each_text" if builtin_tf => TableFunc::JsonbEachText,
-      "jsonb_array_elements" if builtin_tf => TableFunc::JsonbArrayElements,
-      "jsonb_array_elements_text" if builtin_tf => TableFunc::JsonbArrayElementsText,
+      "jsonb_array_elements" | "json_array_elements" if builtin_tf => TableFunc::JsonbArrayElements,
+      "jsonb_array_elements_text" | "json_array_elements_text" if builtin_tf => {
+        TableFunc::JsonbArrayElementsText
+      }
       "jsonb_object_keys" | "json_object_keys" if builtin_tf => TableFunc::JsonbObjectKeys,
       "json_to_record" if builtin_tf => TableFunc::JsonToRecord,
       "json_to_recordset" if builtin_tf => TableFunc::JsonToRecordset,
@@ -146,12 +148,14 @@ impl<C: CatalogView> Binder<'_, C> {
     }
     // A zero-based catalog vector satisfies an `anyarray` parameter through
     // an implicit array cast, so the executor expands real elements.
-    if matches!(func, TableFunc::Unnest | TableFunc::GenerateSubscripts)
-      && let Some(arg) = arg_id_li.first_mut()
-    {
-      let arg_ty = self.ty_of(*arg).sql_type;
-      if matches!(arg_ty, SqlType::Int2Vector | SqlType::OidVector) {
-        *arg = self.cast_expr(*arg, arg_ty.array_of(), CastContext::Implicit)?;
+    if matches!(func, TableFunc::Unnest | TableFunc::GenerateSubscripts) {
+      // A catalog vector is array-like; every argument needs the packed array
+      // form so a multi-argument `unnest` expands each one independently.
+      for arg in &mut arg_id_li {
+        let arg_ty = self.ty_of(*arg).sql_type;
+        if matches!(arg_ty, SqlType::Int2Vector | SqlType::OidVector) {
+          *arg = self.cast_expr(*arg, arg_ty.array_of(), CastContext::Implicit)?;
+        }
       }
     }
     let ext_def = if func == TableFunc::ExtSrf {
@@ -561,6 +565,8 @@ fn table_func_arg_name_li(name: &str) -> &'static [&'static str] {
     | "jsonb_object_keys"
     | "jsonb_array_elements"
     | "jsonb_array_elements_text"
+    | "json_array_elements"
+    | "json_array_elements_text"
     | "json_to_record"
     | "json_to_recordset"
     | "jsonb_to_record"

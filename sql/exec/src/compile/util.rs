@@ -21,7 +21,13 @@ fn agg_out_ty(func: AggFunc, arg: Option<SqlType>) -> SqlType {
       SqlType::Unknown => SqlType::Text,
       other => other,
     },
-    AggFunc::ArrayAgg => SqlType::AnyArray,
+    AggFunc::ArrayAgg => {
+      if arg == SqlType::Unknown {
+        SqlType::TextArray
+      } else {
+        arg.array_of()
+      }
+    }
     AggFunc::BoolAnd | AggFunc::BoolOr | AggFunc::Every => SqlType::Bool,
     AggFunc::BitAnd | AggFunc::BitOr => match arg {
       SqlType::Unknown => SqlType::Int8,

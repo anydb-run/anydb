@@ -170,6 +170,12 @@ fn node_is_sys(plan: &PlanRef<'_>, node: &ExprNode) -> bool {
 /// Whether a cast resolves or renders a `reg*` catalog name at runtime.
 fn cast_requires_sys(plan: &PlanRef<'_>, arg: ExprId, to: SqlType) -> bool {
   let source = plan.expr_ty(arg).sql_type;
+  // A composite row renders its field text only in the session host.
+  if source == SqlType::Record
+    && matches!(to, SqlType::Text | SqlType::Varchar | SqlType::Name)
+  {
+    return true;
+  }
   if reg_catalog_source(source).is_some()
     && matches!(
       to,

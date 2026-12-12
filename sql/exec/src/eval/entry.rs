@@ -1,4 +1,5 @@
 use anydb_expr::{row_cmp_equal, row_cmp_step};
+use anydb_plan::ir::ROW_CONSTRUCTOR_FUNC;
 
 fn eval_node_sys<'a, P: SysViewHostSpi>(
   plan: &'a PlanRef<'a>,
@@ -39,6 +40,15 @@ fn eval_node_sys<'a, P: SysViewHostSpi>(
         "session context is missing for system function",
       ))?;
       let fname = plan.func_name(expr).unwrap_or("");
+      // A lowered row constructor carries heterogeneous fields, so only the
+      // dialect host knows the type OIDs of its wire payload.
+      if fname == ROW_CONSTRUCTOR_FUNC {
+        let mut field_li = Vec::with_capacity(arg_id_li.len());
+        for (id, value) in arg_id_li.iter().zip(eval_arg_li) {
+          field_li.push((plan.expr_ty(*id).sql_type, value));
+        }
+        return host.encode_record(&field_li);
+      }
       // Type introspection is rendered by the dialect host: a bare `NULL`
       // carries no runtime type, so the declared argument type is passed as the
       // fallback instead of falling back to the untyped `unknown`.
@@ -118,6 +128,24 @@ fn eval_node_sys<'a, P: SysViewHostSpi>(
         .host
         .ok_or(Error::Invalid("session context is missing for reg* render"))?;
       render_reg_array(val, source, *to, host)
+    }
+    ExprNode::Cast {
+      arg,
+      to: SqlType::Text | SqlType::Varchar | SqlType::Name,
+      ..
+    } if plan.expr_ty(*arg).sql_type == SqlType::Record => {
+      let value = eval_node_sys(plan, *arg, col_li, lane, env, sys_flag_li)?;
+      let host = env
+        .host
+        .ok_or(Error::Invalid("session context is missing for record render"))?;
+      match value {
+        OwnedDatum::Null => Ok(OwnedDatum::Null),
+        OwnedDatum::Bytea(payload) => Ok(OwnedDatum::Text(
+          host.render_record_text(payload.as_slice())?.into(),
+        )),
+        OwnedDatum::Text(text) => Ok(OwnedDatum::Text(text)),
+        _ => Err(Error::Invalid("composite row is not a record payload")),
+      }
     }
     ExprNode::And(left, right) => {
       let left_val = datum_bool_opt(&eval_node_sys(plan, *left, col_li, lane, env, sys_flag_li)?)?;

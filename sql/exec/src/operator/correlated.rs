@@ -6,13 +6,6 @@ pub enum OuterKeyExpr {
   Expr(ScalarExpr),
 }
 
-impl OuterKeyExpr {
-  #[inline]
-  const fn uses_outer_cell(&self) -> bool {
-    matches!(self, Self::Expr(_))
-  }
-}
-
 /// Single-pass hash set state for a decorrelated `EXISTS` subquery.
 pub struct DecorrelatedExists<B: KvClient = TiKvClient> {
   /// Uncorrelated inner pipeline built once with local filters pushed down.
@@ -67,22 +60,6 @@ pub struct CorrelatedSubqueryPlan<B: KvClient = TiKvClient> {
   pub mode: CorrelatedExecMode<B>,
   /// Index into [`SlotValue::subquery_li`].
   pub index: usize,
-}
-
-impl<B: KvClient> CorrelatedSubqueryPlan<B> {
-  #[inline]
-  fn uses_outer_cell(&self) -> bool {
-    match &self.mode {
-      CorrelatedExecMode::PerRow(_) => true,
-      CorrelatedExecMode::HashExists(exists) => exists
-        .outer_key_li
-        .iter()
-        .any(OuterKeyExpr::uses_outer_cell),
-      CorrelatedExecMode::HashScalarAgg(agg) => {
-        agg.outer_key_li.iter().any(OuterKeyExpr::uses_outer_cell)
-      }
-    }
-  }
 }
 
 /// Action performed per outer row once correlated subquery slots are populated.
@@ -261,16 +238,16 @@ pub(crate) async fn eval_correlated_plan_li<D: SqlDialect, P: SysViewHostSpi, B:
   ctx: &mut ExecContext<D, P, B>,
 ) -> Result<()> {
   let mut key_buf = Vec::new();
-  let need_outer = plan_li.iter().any(CorrelatedSubqueryPlan::uses_outer_cell);
-  if need_outer {
-    let parent_len = parent_outer.map_or(0, |item| item.borrow().len());
-    let mut stack = Vec::with_capacity(1usize.saturating_add(parent_len));
-    stack.push(row.to_vec());
-    if let Some(parent) = parent_outer {
-      stack.extend(parent.borrow().iter().cloned());
-    }
-    *outer.borrow_mut() = stack;
+  // The stack is rebuilt for every correlated batch: a nested derived table
+  // can read an enclosing row through an operator that has no direct outer
+  // reference of its own, so an on-demand build would leave depth two empty.
+  let parent_len = parent_outer.map_or(0, |item| item.borrow().len());
+  let mut stack = Vec::with_capacity(1usize.saturating_add(parent_len));
+  stack.push(row.to_vec());
+  if let Some(parent) = parent_outer {
+    stack.extend(parent.borrow().iter().cloned());
   }
+  *outer.borrow_mut() = stack;
   for plan in plan_li.iter_mut() {
     ctx.checkpoint().await?;
     let value = match &mut plan.mode {

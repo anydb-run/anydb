@@ -1,11 +1,15 @@
 //! Static system-view provider carrying the plugin SPI sink of one statement.
 
-use core::{cell::RefCell, future::Future};
+use core::{cell::RefCell, future::Future, str};
 use std::rc::Rc;
 
 use anydb_base::{DatabaseId, OwnedDatum, SqlType, TenantId, TimeoutBudget};
 use anydb_exec::{DataRow, Error as ExecError, SysViewHostSpi};
 use anydb_kv::{KvClient, TiKvClient};
+use anydb_pg_proto::{
+  DecodeBuf, FormatCode, ProtoError, RecordField, RecordFieldValue, decode_record_binary,
+  encode_datum_text, encode_datum_typed, encode_record_binary, type_from_oid, type_oid,
+};
 use anydb_sql_dialect::SysViewProviderSpi;
 use anydb_sysview::{
   AdvisoryCall, AdvisoryOp, AdvisoryReply, Error as SysviewError, GucWrite, PgSysViewProvider,
@@ -199,6 +203,55 @@ impl<B: KvClient, A: AdvisoryCall + 'static, Q: SequenceRefill + 'static> SysVie
     self.inner.render_reg_name(target, oid)
   }
 
+  fn encode_record(&self, field_li: &[(SqlType, OwnedDatum)]) -> anydb_exec::Result<OwnedDatum> {
+    let mut value_li = Vec::with_capacity(field_li.len());
+    for (ty, value) in field_li {
+      let payload = if value.is_null() {
+        None
+      } else {
+        let mut buf = Vec::new();
+        encode_datum_typed(*ty, value.as_datum(), FormatCode::Binary, &mut buf)
+          .map_err(record_error)?;
+        Some(buf)
+      };
+      value_li.push(RecordFieldValue::new(type_oid(*ty), payload));
+    }
+    let field_li: Vec<RecordField<'_>> = value_li
+      .iter()
+      .map(|field| RecordField::new(field.oid, field.payload.as_deref()))
+      .collect();
+    let mut out = Vec::new();
+    encode_record_binary(&field_li, &mut out).map_err(record_error)?;
+    Ok(OwnedDatum::Bytea(out.into()))
+  }
+
+  fn render_record_text(&self, payload: &[u8]) -> anydb_exec::Result<String> {
+    let field_li = decode_record_binary(payload).map_err(record_error)?;
+    let mut decode_buf = DecodeBuf::new();
+    let mut out = String::from("(");
+    let mut cell = Vec::new();
+    for (index, field) in field_li.iter().enumerate() {
+      if index != 0 {
+        out.push(',');
+      }
+      let Some(raw) = field.payload.as_deref() else {
+        continue;
+      };
+      cell.clear();
+      match type_from_oid(field.oid) {
+        Some(ty) => {
+          let datum = decode_buf.decode_binary(ty, raw).map_err(record_error)?;
+          encode_datum_text(datum, &mut cell).map_err(record_error)?;
+        }
+        None => cell.extend_from_slice(raw),
+      }
+      let text = str::from_utf8(&cell).map_err(|_| ExecError::Invalid("record text"))?;
+      push_composite_field(&mut out, text);
+    }
+    out.push(')');
+    Ok(out)
+  }
+
   fn setting(&self, name: &str) -> Option<String> {
     self.inner.setting(name)
   }
@@ -276,6 +329,34 @@ impl<B: KvClient, A: AdvisoryCall + 'static, Q: SequenceRefill + 'static> SysVie
 
   fn finish_eval(&self) {
     self.inner.finish_eval();
+  }
+}
+
+/// Appends one composite text field, quoting when PostgreSQL would.
+fn push_composite_field(out: &mut String, text: &str) {
+  let needs_quote = text.is_empty()
+    || text
+      .chars()
+      .any(|ch| matches!(ch, ',' | '(' | ')' | '"' | '\\') || ch.is_whitespace());
+  if !needs_quote {
+    out.push_str(text);
+    return;
+  }
+  out.push('"');
+  for ch in text.chars() {
+    if matches!(ch, '"' | '\\') {
+      out.push(ch);
+    }
+    out.push(ch);
+  }
+  out.push('"');
+}
+
+/// Maps one wire codec failure of a composite row into an executor error.
+fn record_error(err: ProtoError) -> ExecError {
+  ExecError::SysView {
+    sqlstate: "XX000",
+    message: err.to_string(),
   }
 }
 

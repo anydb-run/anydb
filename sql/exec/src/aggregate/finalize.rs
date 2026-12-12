@@ -78,7 +78,6 @@ impl AggState {
       });
     }
     if func == AggFunc::ArrayAgg
-      && ty == SqlType::AnyArray
       && let Self::ArrayAgg { item_li } = self
     {
       if item_li.is_empty() {
@@ -89,12 +88,21 @@ impl AggState {
         .iter()
         .map(|(value, _)| (*value).clone())
         .collect();
-      let elem_ty = slice
-        .iter()
-        .find_map(OwnedDatum::sql_type)
+      // A concrete declared array type supplies its element type even when
+      // every value is NULL; `anyarray` falls back to the runtime element.
+      let elem_ty = ty
+        .array_element()
+        .or_else(|| slice.iter().find_map(OwnedDatum::sql_type))
         .unwrap_or(SqlType::Text);
+      // A composite element keeps its opaque record payload in a byte-string
+      // slot; the wire encoder emits the declared `record[]` element OID.
+      let build_ty = if elem_ty == SqlType::Record {
+        SqlType::Bytea
+      } else {
+        elem_ty
+      };
       return Ok(OwnedDatum::Array(SqlArray::from_owned_slice(
-        elem_ty, &slice,
+        build_ty, &slice,
       )?));
     }
     if ty == SqlType::Numeric {
@@ -217,11 +225,15 @@ impl AggState {
         if item_li.is_empty() {
           OwnedDatum::Null
         } else {
-          let value_li: Vec<OwnedDatum> = ordered_ref_li(item_li, order_li)
+          let slice: Vec<OwnedDatum> = ordered_ref_li(item_li, order_li)
             .iter()
             .map(|item| item.0.clone())
             .collect();
-          OwnedDatum::Text(array_text(&value_li).into())
+          let elem_ty = slice
+            .iter()
+            .find_map(OwnedDatum::sql_type)
+            .unwrap_or(SqlType::Text);
+          OwnedDatum::Array(SqlArray::from_owned_slice(elem_ty, &slice)?)
         }
       }
       Self::Avg {
@@ -669,28 +681,3 @@ fn sum_f64(int: i128, dec: Option<&BigDecimal>, float: f64, mode: SumMode) -> f6
   }
 }
 
-/// Renders one `array_agg` result as a PostgreSQL array literal.
-fn array_text(item_li: &[OwnedDatum]) -> String {
-  let mut out = String::from("{");
-  for (index, value) in item_li.iter().enumerate() {
-    if index != 0 {
-      out.push(',');
-    }
-    match value {
-      OwnedDatum::Null => out.push_str("NULL"),
-      OwnedDatum::Text(text) => {
-        out.push('"');
-        for ch in text.chars() {
-          if ch == '"' || ch == '\\' {
-            out.push('\\');
-          }
-          out.push(ch);
-        }
-        out.push('"');
-      }
-      other => out.push_str(&datum_text(other)),
-    }
-  }
-  out.push('}');
-  out
-}

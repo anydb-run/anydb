@@ -190,175 +190,130 @@ impl<C: CatalogView> Binder<'_, C> {
     Ok(())
   }
 
+  /// Validates the outer references of one subquery against its grouping.
+  ///
+  /// Only expressions that run once per subquery output row are checked. A CTE
+  /// owns its own scope, and an aggregate argument is evaluated per input row,
+  /// so neither may inherit the enclosing group's column set.
   pub(super) fn validate_subquery_group(&self, plan: PlanId, group_col_li: &[u32]) -> Result<()> {
-    let mut visited_li = Vec::new();
-    self.walk_group_plan(plan, group_col_li, &mut visited_li)
-  }
-
-  pub(super) fn walk_group_plan(
-    &self,
-    id: PlanId,
-    group_col_li: &[u32],
-    visited_li: &mut Vec<PlanId>,
-  ) -> Result<()> {
-    if visited_li.contains(&id) {
-      return Ok(());
-    }
-    visited_li.push(id);
-    let Some(node) = self.plan.node_li.get(id.index()) else {
-      return Ok(());
-    };
-    match node {
-      PlanNode::SingleRow | PlanNode::Ddl(_) => {}
-      PlanNode::Scan(scan) => {
-        if let Some(pred) = scan.filter {
-          self.walk_group_expr(pred, group_col_li)?;
-        }
-      }
-      PlanNode::IndexScan(scan) => {
-        if let Some(pred) = scan.filter {
-          self.walk_group_expr(pred, group_col_li)?;
-        }
-      }
-      PlanNode::ViewScan(view) => {
-        if let Some(pred) = view.filter {
-          self.walk_group_expr(pred, group_col_li)?;
-        }
-      }
-      PlanNode::SysViewScan(view) => {
-        if let Some(pred) = view.filter {
-          self.walk_group_expr(pred, group_col_li)?;
-        }
-      }
-      PlanNode::Values(value_node) => {
-        self.walk_group_range(
-          value_node.item_li.start,
-          value_node.item_li.end,
-          group_col_li,
-        )?;
-      }
-      PlanNode::TableFunc(func) => {
-        self.walk_group_range(func.arg_li.start, func.arg_li.end, group_col_li)?;
-      }
-      PlanNode::Filter { input, pred } => {
-        self.walk_group_expr(*pred, group_col_li)?;
-        self.walk_group_plan(*input, group_col_li, visited_li)?;
-      }
-      PlanNode::Project { input, item_li } => {
-        for index in item_li.start..item_li.end {
-          if let Some(item) = self.plan.project_item_li.get(index as usize) {
-            self.walk_group_expr(item.expr, group_col_li)?;
-          }
-        }
-        self.walk_group_plan(*input, group_col_li, visited_li)?;
-      }
-      PlanNode::Join(join) => {
-        if let Some(on) = join.on {
-          self.walk_group_expr(on, group_col_li)?;
-        }
-        self.walk_group_plan(join.left, group_col_li, visited_li)?;
-        self.walk_group_plan(join.right, group_col_li, visited_li)?;
-      }
-      PlanNode::Aggregate(agg) => {
-        self.walk_group_range(agg.group_li.start, agg.group_li.end, group_col_li)?;
-        for index in agg.agg_li.start..agg.agg_li.end {
-          if let Some(&agg_ref) = self.plan.agg_ref_li.get(index as usize)
-            && let Some(item) = self.plan.agg_item_li.get(agg_ref as usize)
-          {
-            if let Some(arg) = item.arg {
-              self.walk_group_expr(arg, group_col_li)?;
-            }
-            if let Some(delim) = item.delim {
-              self.walk_group_expr(delim, group_col_li)?;
+    let mut cur = plan;
+    loop {
+      let Some(node) = self.plan.node_li.get(cur.index()) else {
+        return Ok(());
+      };
+      match node {
+        PlanNode::Project { input, item_li } => {
+          for index in item_li.start..item_li.end {
+            if let Some(item) = self.plan.project_item_li.get(index as usize) {
+              self.walk_group_expr(item.expr, group_col_li)?;
             }
           }
+          cur = *input;
         }
-        if let Some(having) = agg.having {
-          self.walk_group_expr(having, group_col_li)?;
+        PlanNode::Filter { input, pred } => {
+          self.walk_group_expr(*pred, group_col_li)?;
+          cur = *input;
         }
-        self.walk_group_plan(agg.input, group_col_li, visited_li)?;
-      }
-      PlanNode::Window(window) => {
-        for index in window.window_li.start..window.window_li.end {
-          if let Some(&window_ref) = self.plan.window_ref_li.get(index as usize)
-            && let Some(item) = self.plan.window_item_li.get(window_ref as usize)
-          {
-            if let Some(arg) = item.arg {
-              self.walk_group_expr(arg, group_col_li)?;
+        PlanNode::Sort { input, key_li } => {
+          for index in key_li.start..key_li.end {
+            if let Some(key) = self.plan.sort_key_li.get(index as usize) {
+              self.walk_group_expr(key.expr, group_col_li)?;
             }
-            self.walk_group_range(item.partition_li.start, item.partition_li.end, group_col_li)?;
           }
+          cur = *input;
         }
-        if let Some(qualify) = window.qualify {
-          self.walk_group_expr(qualify, group_col_li)?;
-        }
-        self.walk_group_plan(window.input, group_col_li, visited_li)?;
-      }
-      PlanNode::Sort { input, key_li } => {
-        for index in key_li.start..key_li.end {
-          if let Some(key) = self.plan.sort_key_li.get(index as usize) {
-            self.walk_group_expr(key.expr, group_col_li)?;
+        PlanNode::Limit {
+          input,
+          limit,
+          offset,
+        } => {
+          if let Some(expr) = limit {
+            self.walk_group_expr(*expr, group_col_li)?;
           }
-        }
-        self.walk_group_plan(*input, group_col_li, visited_li)?;
-      }
-      PlanNode::Limit {
-        input,
-        limit,
-        offset,
-      } => {
-        if let Some(expr) = limit {
-          self.walk_group_expr(*expr, group_col_li)?;
-        }
-        if let Some(expr) = offset {
-          self.walk_group_expr(*expr, group_col_li)?;
-        }
-        self.walk_group_plan(*input, group_col_li, visited_li)?;
-      }
-      PlanNode::Distinct { input, on_li } => {
-        self.walk_group_range(on_li.start, on_li.end, group_col_li)?;
-        self.walk_group_plan(*input, group_col_li, visited_li)?;
-      }
-      PlanNode::SetOp { left, right, .. } => {
-        self.walk_group_plan(*left, group_col_li, visited_li)?;
-        self.walk_group_plan(*right, group_col_li, visited_li)?;
-      }
-      PlanNode::CteRef(inner) | PlanNode::Lateral { input: inner, .. } => {
-        self.walk_group_plan(*inner, group_col_li, visited_li)?;
-      }
-      PlanNode::Insert(insert) => {
-        if let Some(plan) = insert.source_plan {
-          self.walk_group_plan(plan, group_col_li, visited_li)?;
-        }
-      }
-      PlanNode::Update(update) => {
-        for index in update.from_plan_li.start..update.from_plan_li.end {
-          if let Some(plan) = self.plan.plan_ref_li.get(index as usize) {
-            self.walk_group_plan(*plan, group_col_li, visited_li)?;
+          if let Some(expr) = offset {
+            self.walk_group_expr(*expr, group_col_li)?;
           }
+          cur = *input;
         }
-      }
-      PlanNode::Delete(delete) => {
-        for index in delete.using_plan_li.start..delete.using_plan_li.end {
-          if let Some(plan) = self.plan.plan_ref_li.get(index as usize) {
-            self.walk_group_plan(*plan, group_col_li, visited_li)?;
+        PlanNode::Distinct { input, on_li } => {
+          self.walk_group_range(on_li.start, on_li.end, group_col_li)?;
+          cur = *input;
+        }
+        PlanNode::Window(window) => {
+          for index in window.window_li.start..window.window_li.end {
+            if let Some(&window_ref) = self.plan.window_ref_li.get(index as usize)
+              && let Some(item) = self.plan.window_item_li.get(window_ref as usize)
+            {
+              if let Some(arg) = item.arg {
+                self.walk_group_expr(arg, group_col_li)?;
+              }
+              self.walk_group_range(
+                item.partition_li.start,
+                item.partition_li.end,
+                group_col_li,
+              )?;
+            }
           }
+          if let Some(qualify) = window.qualify {
+            self.walk_group_expr(qualify, group_col_li)?;
+          }
+          cur = window.input;
         }
-      }
-      PlanNode::Merge(merge) => {
-        self.walk_group_expr(merge.on, group_col_li)?;
-        self.walk_group_plan(merge.source, group_col_li, visited_li)?;
-      }
-      PlanNode::Copy(copy) => {
-        if let Some(plan) = copy.query {
-          self.walk_group_plan(plan, group_col_li, visited_li)?;
+        PlanNode::SetOp { left, right, .. } => {
+          self.validate_subquery_group(*left, group_col_li)?;
+          self.validate_subquery_group(*right, group_col_li)?;
+          return Ok(());
         }
-      }
-      PlanNode::Explain(explain) => {
-        self.walk_group_plan(explain.input, group_col_li, visited_li)?;
+        PlanNode::Lateral { input, .. } => cur = *input,
+        PlanNode::Aggregate(agg) => {
+          self.walk_group_range(agg.group_li.start, agg.group_li.end, group_col_li)?;
+          return Ok(());
+        }
+        PlanNode::Scan(scan) => {
+          if let Some(pred) = scan.filter {
+            self.walk_group_expr(pred, group_col_li)?;
+          }
+          return Ok(());
+        }
+        PlanNode::IndexScan(scan) => {
+          if let Some(pred) = scan.filter {
+            self.walk_group_expr(pred, group_col_li)?;
+          }
+          return Ok(());
+        }
+        PlanNode::ViewScan(view) => {
+          if let Some(pred) = view.filter {
+            self.walk_group_expr(pred, group_col_li)?;
+          }
+          return Ok(());
+        }
+        PlanNode::SysViewScan(view) => {
+          if let Some(pred) = view.filter {
+            self.walk_group_expr(pred, group_col_li)?;
+          }
+          return Ok(());
+        }
+        PlanNode::Join(join) => {
+          if let Some(on) = join.on {
+            self.walk_group_expr(on, group_col_li)?;
+          }
+          return Ok(());
+        }
+        PlanNode::TableFunc(func) => {
+          self.walk_group_range(func.arg_li.start, func.arg_li.end, group_col_li)?;
+          return Ok(());
+        }
+        PlanNode::Values(value_node) => {
+          self.walk_group_range(
+            value_node.item_li.start,
+            value_node.item_li.end,
+            group_col_li,
+          )?;
+          return Ok(());
+        }
+        _ => return Ok(()),
       }
     }
-    Ok(())
   }
 
   pub(super) fn walk_group_range(&self, start: u32, end: u32, group_col_li: &[u32]) -> Result<()> {

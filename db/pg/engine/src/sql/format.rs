@@ -62,16 +62,22 @@ pub(super) fn encode_row_cell_into(
   } else {
     col_ty
   };
-  if encode_datum_typed_tz(effective_ty, val, fmt, buf, time_zone).is_ok() {
-    return Ok(());
-  }
+  let reason = match encode_datum_typed_tz(effective_ty, val, fmt, buf, time_zone) {
+    Ok(()) => return Ok(()),
+    Err(err) => err,
+  };
   buf.truncate(start);
   if fmt == FormatCode::Binary {
     // A binary result must never silently become text: the client would
     // decode the bytes with the wrong representation instead of failing.
     return Err(pg_error(
       SQLSTATE_INTERNAL_ERROR,
-      "cannot encode datum in binary format",
+      format!(
+        "cannot encode datum in binary format: declared {}, actual {}, reason {}",
+        effective_ty.name(),
+        val.sql_type().map_or("null", SqlType::name),
+        reason
+      ),
     ));
   }
   push_datum_text_into(buf, val);
