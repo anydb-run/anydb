@@ -273,6 +273,10 @@ name = "issue07f3d_review_test"
 path = "tests/issue07f3d_review_test.rs"
 
 [[test]]
+name = "issue07g2a_typmod_introspection"
+path = "tests/issue07g2a_typmod_introspection.rs"
+
+[[test]]
 name = "issue07f3e2_pl_host_test"
 path = "tests/issue07f3e2_pl_host_test.rs"
 

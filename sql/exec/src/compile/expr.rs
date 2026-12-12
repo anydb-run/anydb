@@ -123,7 +123,8 @@ where
   fn project_expr(&self, expr: ExprId) -> ScalarExpr {
     let plan_ref = PlanIr::as_ref(&self.plan);
     if let Some(ExprNode::FuncCall { id, arg_li }) = plan_ref.expr.node(expr)
-      && arg_li.end == arg_li.start.saturating_add(1)
+      && (arg_li.end == arg_li.start.saturating_add(1)
+        || *id == FuncId::GenerateSubscripts)
     {
       let inner = match id {
         // `unnest` maps a SQL array to one row per element, so its array
@@ -137,7 +138,9 @@ where
         // `jsonb_array_elements*` builds the SQL array at runtime, so the call
         // itself stays wrapped: expanding the raw JSONB argument would yield
         // no rows because only an array datum can be unnested.
-        FuncId::JsonbArrayElements | FuncId::JsonbArrayElementsText => Some(self.expr(expr)),
+        FuncId::JsonbArrayElements
+        | FuncId::JsonbArrayElementsText
+        | FuncId::GenerateSubscripts => Some(self.expr(expr)),
         _ => None,
       };
       if let Some(inner) = inner {

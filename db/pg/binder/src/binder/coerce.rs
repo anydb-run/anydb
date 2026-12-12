@@ -8,10 +8,28 @@ use anydb_plan::{
   ir::{BoundValue, ExprTy, Slot},
 };
 
-use super::{Binder, is_polymorphic, numeric_common};
+use super::{Binder, is_oid_like, is_polymorphic, numeric_common};
 
 impl<C: CatalogView> Binder<'_, C> {
   // --- type coercion ------------------------------------------------------
+
+  /// Whether `expr` is a non-negative integer literal.
+  ///
+  /// Only a literal may widen into an `oid`; a general signed integer can be
+  /// negative and must keep the pre-existing signed comparison instead of
+  /// failing the unsigned cast at execution time.
+  fn is_nonneg_integer_literal(&self, expr: ExprId) -> bool {
+    match self.plan.expr_node_li.get(expr.index()) {
+      Some(ExprNode::Int1(value)) => *value >= 0,
+      Some(ExprNode::Int2(value)) => *value >= 0,
+      Some(ExprNode::Int4(value)) => *value >= 0,
+      Some(ExprNode::Int8(value)) => *value >= 0,
+      Some(ExprNode::Uint1(_) | ExprNode::Uint2(_) | ExprNode::Uint4(_) | ExprNode::Uint8(_)) => {
+        true
+      }
+      _ => false,
+    }
+  }
 
   pub(super) fn is_float_literal(&self, expr: ExprId) -> bool {
     match self.plan.expr_node_li.get(expr.index()) {
@@ -200,6 +218,16 @@ impl<C: CatalogView> Binder<'_, C> {
       return Ok((left, right, left_ty.sql_type));
     }
     if matches!(right_ty.sql_type, SqlType::Xid | SqlType::Cid) && left_ty.sql_type.is_integer() {
+      let left = self.cast_expr(left, right_ty.sql_type, CastContext::Assignment)?;
+      return Ok((left, right, right_ty.sql_type));
+    }
+    // An object identifier is unsigned, so an integer literal adopts its type
+    // instead of narrowing the oid into a signed 32-bit integer.
+    if is_oid_like(left_ty.sql_type) && self.is_nonneg_integer_literal(right) {
+      let right = self.cast_expr(right, left_ty.sql_type, CastContext::Assignment)?;
+      return Ok((left, right, left_ty.sql_type));
+    }
+    if is_oid_like(right_ty.sql_type) && self.is_nonneg_integer_literal(left) {
       let left = self.cast_expr(left, right_ty.sql_type, CastContext::Assignment)?;
       return Ok((left, right, right_ty.sql_type));
     }

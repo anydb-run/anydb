@@ -321,7 +321,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       }
       "pg_typeof" => Ok(datum::text(match arg_li.first() {
         Some(value) => datum_type_name(value),
-        None => "unknown",
+        None => String::from("unknown"),
       })),
       "to_regclass" => {
         let Some(value) = arg_li.first() else {

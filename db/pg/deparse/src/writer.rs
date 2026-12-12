@@ -54,6 +54,12 @@ pub fn format_type(sql_type: SqlType, typmod: i32) -> String {
 /// Array types unwrap to their element type plus `[]`, and a time-zone
 /// qualifier follows the type modifier (`timestamp(6) with time zone`).
 pub(crate) fn write_format_type(out: &mut SqlWriter, sql_type: SqlType, typmod: i32) {
+  // Catalog vectors are array-like for casts, but PostgreSQL spells their
+  // type name as one word rather than an element type followed by `[]`.
+  if matches!(sql_type, SqlType::Int2Vector | SqlType::OidVector) {
+    out.push_str(sql_type.name());
+    return;
+  }
   if let Some(element) = sql_type.array_element() {
     write_format_type(out, element, typmod);
     out.push_str("[]");

@@ -134,6 +134,7 @@ pub(crate) fn call<'a>(
     FuncId::Encode => text::encode(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?, ctx),
     FuncId::ConvertTo => text::convert_to(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?, ctx),
     FuncId::ConvertFrom => text::convert_from(arg(arg_li, 0, id)?, arg(arg_li, 1, id)?, ctx),
+    FuncId::Md5 => text::md5(arg(arg_li, 0, id)?, ctx),
     FuncId::Sha224 => text::sha224(arg(arg_li, 0, id)?, ctx),
     FuncId::Sha256 => text::sha256(arg(arg_li, 0, id)?, ctx),
     FuncId::Sha384 => text::sha384(arg(arg_li, 0, id)?, ctx),
@@ -238,7 +239,8 @@ pub(crate) fn call<'a>(
     | FuncId::ArrayToJson
     | FuncId::JsonbArrayElements
     | FuncId::JsonbArrayElementsText => json::call(id, arg_li, ctx),
-    FuncId::ArrayGet
+    FuncId::GenerateSubscripts
+    | FuncId::ArrayGet
     | FuncId::Int2VectorGet
     | FuncId::OidVectorGet
     | FuncId::ArrayLength

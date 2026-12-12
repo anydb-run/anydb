@@ -219,6 +219,8 @@ impl<B: KvClient> EngineCtx<B> {
       usage_sink: RefCell::new(None),
       inv_tx: RefCell::new(None),
       inv_overflow: Cell::new(false),
+      last_node_lease_ms: Cell::new(0),
+      last_node_lease_ver: Cell::new(0),
       db_state: RefCell::new(HashMap::default()),
       tenant_cache: RefCell::new(HashMap::default()),
       gc_queue: RefCell::new(GcQueue::new()),

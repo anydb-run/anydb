@@ -10,8 +10,8 @@ use std::rc::Rc;
 use anydb_base::{EngineKind, OwnedDatum, RoleId, SqlType};
 use anydb_engine_spi::SessionIdentity;
 use anydb_exec::{
-  SlotValue, datum_element_li, generate_series, jsonb_array_element_li, jsonb_each_col_li,
-  jsonb_object_key_li,
+  SlotValue, datum_element_li, generate_series, generate_subscripts, jsonb_array_element_li,
+  jsonb_each_col_li, jsonb_object_key_li,
 };
 use anydb_expr::ExprId;
 use anydb_kv::{KvClient, TiKvClient};
@@ -432,6 +432,9 @@ impl<B: KvClient> SqlUdfEval<B> {
     let col_li: Vec<Vec<OwnedDatum>> = match func.func {
       TableFunc::GenerateSeries => {
         vec![generate_series(&arg_val_li).map_err(|err| plugin_err("XX000", err.to_string()))?]
+      }
+      TableFunc::GenerateSubscripts => {
+        vec![generate_subscripts(&arg_val_li).map_err(|err| plugin_err("XX000", err.to_string()))?]
       }
       TableFunc::Unnest | TableFunc::RowsFrom => arg_val_li.iter().map(datum_element_li).collect(),
       TableFunc::JsonbEach | TableFunc::JsonbEachText => {

@@ -138,6 +138,36 @@ impl<B: KvClient> EngineCtx<B> {
     node_id_wire(self.node_id)
   }
 
+  /// Publishes this node's lease when its applied catalog version advanced.
+  ///
+  /// Schema-convergence barriers poll `SYS_NODE_LEASE.applied_schema_ver`, so
+  /// deferring a new version to the next periodic heartbeat would stall every
+  /// local DDL for up to a third of the lease TTL.
+  ///
+  /// # Errors
+  ///
+  /// Returns the catalog lease-store failure.
+  pub(crate) async fn heartbeat_node_lease(
+    &self,
+    now_ms: u64,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    let applied_ver = self.max_db_epoch();
+    let last_ms = self.last_node_lease_ms.get();
+    if last_ms != 0
+      && applied_ver <= self.last_node_lease_ver.get()
+      && now_ms.saturating_sub(last_ms) < NODE_LEASE_TTL_MS / 3
+    {
+      return Ok(());
+    }
+    self.publish_node_lease(budget).await?;
+    // Record the observation only after a committed heartbeat, so a failed
+    // store call is retried on the next tick instead of waiting for the TTL.
+    self.last_node_lease_ms.set(now_ms);
+    self.last_node_lease_ver.set(applied_ver);
+    Ok(())
+  }
+
   /// Publishes or renews this compute node's `SYS_NODE_LEASE` heartbeat.
   ///
   /// # Errors

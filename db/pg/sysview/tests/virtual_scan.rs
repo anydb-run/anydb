@@ -540,7 +540,14 @@ fn pg_class_and_constraint_expose_views_indexes_sequences_and_fk_links() {
     )
     .expect("parent");
   assert_eq!(fk[confrelid].as_i64(), Some(i64::from(parent.meta.pg_oid)));
-  assert_eq!(fk[confkey].as_text(), Some("{1}"));
+  let OwnedDatum::Array(confkey_array) = &fk[confkey] else {
+    panic!("confkey must be a real int2[] datum");
+  };
+  assert_eq!(confkey_array.as_ref().len(), 1);
+  assert!(matches!(
+    confkey_array.as_ref().get_owned(0),
+    Some(OwnedDatum::Int2(1))
+  ));
 }
 
 #[test]

@@ -1,3 +1,5 @@
+use anydb_base::{OwnedDatum, SqlArray, SqlArrayBuilder, SqlType};
+
 use super::*;
 
 pub(super) fn spec_attribute_row_li(spec: &RelationSpec) -> Vec<Row> {
@@ -55,12 +57,10 @@ pub(crate) fn effective_index_li(
     .constraint_li
     .iter()
     .find(|constraint| constraint.kind == ConstraintKind::PrimaryKey);
-  let matches_pk = |idx: &IndexMeta| {
-    pk.is_some_and(|pk| {
-      idx.name.as_str() == pk.name.as_str()
-        || (idx.unique && !pk.col_li.is_empty() && idx.key_col_li == pk.col_li)
-    })
-  };
+  // The primary-key index shares the constraint name. A separate unique index
+  // over the same columns is a distinct relation in PostgreSQL and must not be
+  // mistaken for the primary key.
+  let matches_pk = |idx: &IndexMeta| pk.is_some_and(|pk| idx.name.as_str() == pk.name.as_str());
   let mut out: Vec<(IndexMeta, bool)> = table
     .meta
     .index_li
@@ -92,18 +92,32 @@ pub(super) fn index_row(
 ) -> Option<(Row, usize)> {
   let idx_li = effective_index_li(table, oid_map);
   let (index, is_primary) = idx_li.get(inner)?;
-  let mut key_text = String::new();
-  for (slot, col) in index
-    .key_col_li
-    .iter()
-    .chain(index.include_col_li.iter())
-    .enumerate()
-  {
-    if slot != 0 {
-      key_text.push(' ');
-    }
-    let _ = write!(key_text, "{}", col.get());
-  }
+  let key_cnt = index.key_col_li.len();
+  // `indkey`, `indcollation`, `indclass` and `indoption` are zero-based
+  // catalog vectors; emitting real array datums lets `unnest` and
+  // `generate_subscripts` observe PostgreSQL's subscripts.
+  let indkey = build_vector(
+    SqlType::Int2,
+    int2_item_li(
+      index
+        .key_col_li
+        .iter()
+        .chain(index.include_col_li.iter())
+        .map(|col| col.get()),
+    ),
+  );
+  let indcollation = build_vector(
+    SqlType::Oid,
+    (0..key_cnt).map(|_| OwnedDatum::Oid(0)).collect(),
+  );
+  let indclass = build_vector(
+    SqlType::Oid,
+    (0..key_cnt).map(|_| OwnedDatum::Oid(0)).collect(),
+  );
+  let indoption = build_vector(
+    SqlType::Int2,
+    (0..key_cnt).map(|_| OwnedDatum::Int2(0)).collect(),
+  );
   Some((
     vec![
       datum::oid(index.pg_oid),
@@ -121,10 +135,10 @@ pub(super) fn index_row(
       datum::boolean(true),
       datum::boolean(true),
       datum::boolean(false),
-      datum::text(key_text),
-      datum::text("0"),
-      datum::text("0"),
-      datum::text("0"),
+      indkey,
+      indcollation,
+      indclass,
+      indoption,
       OwnedDatum::Null,
       OwnedDatum::Null,
     ],
@@ -140,9 +154,9 @@ pub(super) fn constraint_row<S: MetaSource>(
   oid_map: &DerivedOidMap,
 ) -> Option<(Row, usize)> {
   let constraint = table.meta.constraint_li.get(inner)?;
-  // `conkey`/`confkey` are `int2[]`, whose text form is `{1,2}`; the previous
-  // space-separated form made every driver fail to parse the array.
-  let col_text = int2_array_text(&constraint.col_li);
+  // `conkey`/`confkey` are real `int2[]` datums so array functions and the
+  // wire encoder both observe the declared type.
+  let col_value = int2_array_datum(&constraint.col_li);
   let conindid = if matches!(
     constraint.kind,
     ConstraintKind::PrimaryKey | ConstraintKind::Unique
@@ -151,10 +165,7 @@ pub(super) fn constraint_row<S: MetaSource>(
       .meta
       .index_li
       .iter()
-      .find(|idx| {
-        idx.name.as_str() == constraint.name.as_str()
-          || (idx.unique && !constraint.col_li.is_empty() && idx.key_col_li == constraint.col_li)
-      })
+      .find(|idx| idx.name.as_str() == constraint.name.as_str())
       .map(|idx| idx.pg_oid)
       .or_else(|| {
         (constraint.kind == ConstraintKind::PrimaryKey)
@@ -165,10 +176,10 @@ pub(super) fn constraint_row<S: MetaSource>(
   } else {
     0
   };
-  let (confrelid, confkey_text) = if constraint.kind == ConstraintKind::ForeignKey {
+  let (confrelid, confkey_value) = if constraint.kind == ConstraintKind::ForeignKey {
     resolve_fk_target(source, scope, table, constraint)
   } else {
-    (0, String::new())
+    (0, OwnedDatum::Null)
   };
   let expr = constraint
     .expr_raw
@@ -199,13 +210,9 @@ pub(super) fn constraint_row<S: MetaSource>(
       if constraint.col_li.is_empty() {
         OwnedDatum::Null
       } else {
-        datum::text(col_text)
+        col_value
       },
-      if confkey_text.is_empty() {
-        OwnedDatum::Null
-      } else {
-        datum::text(confkey_text)
-      },
+      confkey_value,
       datum::text(""),
       datum::text(""),
       datum::text(""),
@@ -226,12 +233,12 @@ pub(super) fn resolve_fk_target<S: MetaSource>(
   scope: Scope,
   table: &TableSnapshot,
   constraint: &ConstraintMeta,
-) -> (u32, String) {
+) -> (u32, OwnedDatum) {
   let Some(fk) = table.fk_li.iter().find(|fk| {
     fk.name.as_str() == constraint.name.as_str()
       || (!constraint.col_li.is_empty() && fk.col_li == constraint.col_li)
   }) else {
-    return (0, String::new());
+    return (0, OwnedDatum::Null);
   };
   let ref_schema_id = match &fk.ref_schema {
     Some(name) => {
@@ -251,7 +258,7 @@ pub(super) fn resolve_fk_target<S: MetaSource>(
   let Some(ref_table) =
     source.table_by_name(scope.tenant, scope.db, ref_schema_id, fk.ref_table.as_str())
   else {
-    return (0, String::new());
+    return (0, OwnedDatum::Null);
   };
   let ref_col_li: Vec<ColId> = fk
     .ref_col_name_li
@@ -265,20 +272,39 @@ pub(super) fn resolve_fk_target<S: MetaSource>(
         .map(|col| col.col_id)
     })
     .collect();
-  (ref_table.meta.pg_oid, int2_array_text(&ref_col_li))
+  (ref_table.meta.pg_oid, int2_array_datum(&ref_col_li))
 }
 
-/// Renders column ids in the PostgreSQL `int2[]` text form `{1,2}`.
-fn int2_array_text(col_li: &[ColId]) -> String {
-  let mut out = String::from("{");
-  for (slot, col) in col_li.iter().enumerate() {
-    if slot != 0 {
-      out.push(',');
+/// Builds one `int2[]` datum from column ids.
+fn int2_array_datum(col_li: &[ColId]) -> OwnedDatum {
+  let item_li: Vec<OwnedDatum> = int2_item_li(col_li.iter().map(|col| col.get()));
+  SqlArray::from_owned_slice(SqlType::Int2, &item_li).map_or(OwnedDatum::Null, OwnedDatum::Array)
+}
+
+/// Converts raw column ids into `int2` array items.
+///
+/// A PostgreSQL relation cannot exceed 1600 columns, so every catalog column
+/// id is an `int2` attribute number.
+fn int2_item_li(value_li: impl Iterator<Item = u32>) -> Vec<OwnedDatum> {
+  value_li
+    .map(|value| OwnedDatum::Int2(value as i16))
+    .collect()
+}
+
+/// Builds one zero-based catalog vector, matching `int2vector`/`oidvector`.
+fn build_vector(elem_ty: SqlType, item_li: Vec<OwnedDatum>) -> OwnedDatum {
+  let Ok(len) = i32::try_from(item_li.len()) else {
+    return OwnedDatum::Null;
+  };
+  let Ok(mut builder) = SqlArrayBuilder::with_dim_li(elem_ty, &[len], &[0], false, 0) else {
+    return OwnedDatum::Null;
+  };
+  for item in item_li {
+    if builder.push_datum(item.as_datum()).is_err() {
+      return OwnedDatum::Null;
     }
-    let _ = write!(out, "{}", col.get());
   }
-  out.push('}');
-  out
+  builder.finish().map_or(OwnedDatum::Null, OwnedDatum::Array)
 }
 
 pub(super) fn attrdef_row(

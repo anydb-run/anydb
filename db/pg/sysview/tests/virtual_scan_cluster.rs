@@ -1,6 +1,6 @@
 //! Cluster catalog scan tests: triggers, replication and typed columns.
 
-use anydb_base::{DatabaseId, OwnedDatum, TenantId};
+use anydb_base::{DatabaseId, Datum, OwnedDatum, SqlType, TenantId};
 use anydb_pg_binder::SchemaSnapshotExt;
 use anydb_plan::SchemaSnapshot;
 use anydb_sysview::{
@@ -251,5 +251,11 @@ fn timestamp_date_bytea_and_oid_columns_are_schema_typed() {
   let conkey = relation("pg_constraint")
     .and_then(|spec| spec.column_index("conkey"))
     .expect("conkey");
-  assert!(matches!(con[0][conkey], OwnedDatum::Text(_)));
+  let OwnedDatum::Array(array) = &con[0][conkey] else {
+    panic!("conkey must be a real int2[] datum");
+  };
+  let view = array.as_ref();
+  assert_eq!(view.elem_type(), SqlType::Int2);
+  assert_eq!(view.lbound(0), Some(1));
+  assert!(matches!(view.get_datum(0), Some(Datum::Int2(1))));
 }

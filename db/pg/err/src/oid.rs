@@ -402,12 +402,16 @@ impl OidMap {
   }
 
   /// Reverse of [`OidMap::array_oid`].
+  ///
+  /// The catalog vector OIDs have their own scalar wire spelling and are not
+  /// produced by [`OidMap::array_oid`], so parameter decoding keeps their text
+  /// form instead of treating them as `{...}` arrays.
   #[inline]
   #[must_use]
   pub const fn element_type(array_oid: Oid) -> Option<SqlType> {
     match Self::from_oid(array_oid) {
-      Some(ty) => ty.array_element(),
-      None => None,
+      Some(ty) if !matches!(ty, SqlType::Int2Vector | SqlType::OidVector) => ty.array_element(),
+      _ => None,
     }
   }
 

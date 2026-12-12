@@ -110,7 +110,6 @@ pub struct TopologyRuntime<'a, Boot> {
 
 use crate::{
   auth::{PgTenantAuth, auth_diag, session_identity},
-  cluster::NODE_LEASE_TTL_MS,
   engine::{ADVISORY_LOCK_TTL_MS, EngineCtx, RuntimeInvalidation},
   sql::util::unix_now_ms,
 };
@@ -221,8 +220,6 @@ pub struct AnyDbInstance<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFeed, G: 
   gc_owner_id: LeaseOwnerId,
   /// Last timestamp (ms) when GC lease acquisition/drain ran.
   last_gc_ms: u64,
-  /// Last timestamp (ms) when the node lease heartbeat was published.
-  last_node_lease_ms: u64,
   shutdown: bool,
   _guard: SingletonGuard,
 }
@@ -366,7 +363,6 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
       gc_lease_epoch: 1,
       gc_owner_id: LeaseOwnerId::generate().map_err(|err| Error::Runtime(err.to_string()))?,
       last_gc_ms: 0,
-      last_node_lease_ms: 0,
       shutdown: false,
       _guard: guard,
     })
@@ -630,15 +626,10 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
     self.drain_worker_req();
     let keyspace_id = self.engine.keyspace.id().get();
     let now_ms = unix_now_ms();
-    if self.last_node_lease_ms == 0
-      || now_ms.saturating_sub(self.last_node_lease_ms) >= NODE_LEASE_TTL_MS / 3
-    {
-      self.last_node_lease_ms = now_ms;
-      self
-        .engine
-        .publish_node_lease(TimeoutBudget::empty())
-        .await?;
-    }
+    self
+      .engine
+      .heartbeat_node_lease(now_ms, TimeoutBudget::empty())
+      .await?;
     if self.last_gc_ms == 0 || now_ms.saturating_sub(self.last_gc_ms) >= GC_LEASE_RENEW_INTERVAL_MS
     {
       self.last_gc_ms = now_ms;

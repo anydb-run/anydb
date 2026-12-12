@@ -13,7 +13,7 @@ use super::{
     DETACH_POLL_BACKOFF, DETACH_POLL_ROUND_MAX, DdlCtx, node_list_part_li, resolve_object_schema,
   },
   database_role::require_table_owner,
-  parse_table::{bit_typmod, bit_typmod_from_str, ident_in_text},
+  parse_table::{column_typmod, column_typmod_from_str, ident_in_text},
   parse_util::{column_type, extract_add_col_type, node_list_name, resolve_declared_type},
   partition_spec::{parse_added_col_name, parse_part_bound_for, strip_partition_by},
   prelude::*,
@@ -221,12 +221,12 @@ pub(super) async fn exec_alter_table<B: KvClient>(
                 let (base, elem, _) = column_type(arena, tn, Some(&plugin_reg))?;
                 (base, elem)
               };
-              (base, elem, enum_type_oid, bit_typmod(arena, tn)?)
+              (base, elem, enum_type_oid, column_typmod(arena, tn, base)?)
             }
             _ => {
               let (base, elem, enum_type_oid) =
                 resolve_declared_type(engine, &resolve_enum, type_src)?;
-              let typmod = bit_typmod_from_str(base, type_src)?;
+              let typmod = column_typmod_from_str(elem.unwrap_or(base), type_src)?;
               (base, elem, enum_type_oid, typmod)
             }
           };
@@ -290,7 +290,7 @@ pub(super) async fn exec_alter_table<B: KvClient>(
                     let plugin_reg = engine.plugin_reg.borrow();
                     column_type(arena, tn, Some(&plugin_reg))?
                   };
-                  (base, elem, enum_type_oid, bit_typmod(arena, tn)?)
+                  (base, elem, enum_type_oid, column_typmod(arena, tn, base)?)
                 }
                 _ => (SqlType::Text, None, None, -1),
               }
@@ -298,7 +298,7 @@ pub(super) async fn exec_alter_table<B: KvClient>(
               let type_src = extract_add_col_type(&lower, &col_name);
               let (base, elem, enum_type_oid) =
                 resolve_declared_type(engine, &resolve_enum, type_src)?;
-              let typmod = bit_typmod_from_str(base, type_src)?;
+              let typmod = column_typmod_from_str(elem.unwrap_or(base), type_src)?;
               (base, elem, enum_type_oid, typmod)
             };
           let mut meta = ColumnMeta::new(next_col_id, &col_name, ty);
