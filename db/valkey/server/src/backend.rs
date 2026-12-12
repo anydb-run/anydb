@@ -13,7 +13,9 @@ pub use anydb_kv::TiKvClient;
 use anydb_kv::{GetReq, KvClient, ReadMode};
 use anydb_valkey_json::JsonEngine;
 use anydb_valkey_lua::{FunctionRegistry, ScriptStore};
-use anydb_valkey_queue::{QueueCfg, Result as QueueResult, ValkeyQueue};
+use anydb_valkey_queue::{
+  KeyWakeHandle, KeyWakeInbox, QueueCfg, Result as QueueResult, ValkeyQueue,
+};
 use anydb_valkey_search::{SEARCH_META_VERSION, SearchEngine};
 use anydb_valkey_store::{
   DbMapCache, DbMapEntry, Error as StoreError, JsonBlobStore, JsonEdit, PhysDb,
@@ -22,7 +24,7 @@ use anydb_valkey_store::{
 };
 use ihash::{HashMap, HashMapExt};
 
-use crate::{search_hook::SearchHook, store_ctx::BlockedGuard};
+use crate::{search_hook::SearchHook, store_ctx::BlockedGuard, wake::pump_queue_wake};
 
 /// Per-tenant Lua function registry and `EVAL` script cache.
 #[derive(Default)]
@@ -208,12 +210,21 @@ pub struct ValkeyBackend<B: KvClient + 'static> {
   /// it would orphan the waiter and hang the client forever. The count is
   /// explicit because several clients of one key may block and wake in any
   /// order, so a single waiter leaving must not unpin the others.
-  blocked_queue_map: RefCell<BlockedQueueMap<B>>,
+  pub(crate) blocked_queue_map: RefCell<BlockedQueueMap<B>>,
   /// Physical reverse index of the same pinned queues, used by CDC wakes.
   blocked_phys_map: RefCell<PhysQueueMap<B>>,
   json_map: BoundedLru<StoreKey, JsonHandle<B>>,
   search_map: BoundedLru<StoreKey, SearchHandle<B>>,
   inline_max_byte: usize,
+  /// Arena-owned key-wake inbox of this worker core.
+  ///
+  /// Every queue engine of the core binds it, so a producer on another core
+  /// reaches the blocked consumers through one explicit fan-out instead of the
+  /// CDC metadata feed. The inbox outlives the backend because peers keep its
+  /// producer handles.
+  pub(crate) wake_inbox: Option<&'static KeyWakeInbox>,
+  /// Producer handles of the other worker cores.
+  wake_fanout: Vec<KeyWakeHandle<'static>>,
   pub(crate) blocked_client: Cell<usize>,
 }
 
@@ -233,8 +244,33 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
       json_map: BoundedLru::with_const_cap::<JSON_CACHE_CAP>(),
       search_map: BoundedLru::with_const_cap::<SEARCH_CACHE_CAP>(),
       inline_max_byte,
+      wake_inbox: None,
+      wake_fanout: Vec::new(),
       blocked_client: Cell::new(0),
     }
+  }
+
+  /// Binds the arena-owned key-wake inbox of this worker core.
+  #[must_use]
+  pub fn with_wake_inbox(mut self, inbox: &'static KeyWakeInbox) -> Self {
+    self.wake_inbox = Some(inbox);
+    self
+  }
+
+  /// Dispatches every queued cross-core notification to every pinned queue.
+  pub fn pump_queue_wake(&self) -> usize {
+    pump_queue_wake(self)
+  }
+
+  /// Installs the producer handles of the other worker cores.
+  ///
+  /// A push from a queue of this core broadcasts one key notification to every
+  /// sibling core, so a waiter parked there is reached without the CDC feed's
+  /// resolved-timestamp cadence.
+  #[must_use]
+  pub fn with_wake_fanout(mut self, fanout: Vec<KeyWakeHandle<'static>>) -> Self {
+    self.wake_fanout = fanout;
+    self
   }
 
   /// Wraps one key-value client, keyspace id, prefix and inline value bound.
@@ -493,16 +529,21 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
       .db_map
       .get(tenant_id, db_id.get())
       .unwrap_or_else(|| DbMapEntry::identity(db_id.get()));
-    let queue = Rc::new(
-      ValkeyQueue::new(
-        self.client.clone(),
-        self.keyspace.clone(),
-        tenant_id,
-        db_id,
-        cfg,
-      )?
-      .with_db_map(entry),
-    );
+    let mut queue = ValkeyQueue::new(
+      self.client.clone(),
+      self.keyspace.clone(),
+      tenant_id,
+      db_id,
+      cfg,
+    )?
+    .with_db_map(entry);
+    if let Some(inbox) = self.wake_inbox {
+      queue = queue.with_wake_inbox(inbox);
+    }
+    if !self.wake_fanout.is_empty() {
+      queue = queue.with_wake_fanout(self.wake_fanout.clone());
+    }
+    let queue = Rc::new(queue);
     drop(self.queue_map.insert(key, Rc::clone(&queue)));
     Ok(queue)
   }

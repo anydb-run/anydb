@@ -20,7 +20,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     meta: &ValkeyMeta,
   ) -> Result<Vec<u8>> {
     let len = usize::try_from(meta.exact_len).map_err(|_| Error::CorruptMeta)?;
-    if len <= STRING_CHUNK_BYTES {
+    // A chunked value is legal for any non-empty length; the chunk count comes
+    // from `exact_len` alone, so a single-chunk value is valid even when it fits
+    // the inline budget of a differently configured engine.
+    if len == 0 {
       return Err(Error::CorruptMeta);
     }
     let total_chunk = len.div_ceil(STRING_CHUNK_BYTES);

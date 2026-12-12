@@ -20,13 +20,24 @@ use anydb_net::{ListenerCfg, NetListener};
 use anydb_net::{TlsAcceptorSlot, TlsSource};
 #[cfg(feature = "valkey")]
 use anydb_usage::UsageReceiver;
+#[cfg(feature = "valkey")]
+use anydb_valkey_server::{ValkeyWakeMesh, ValkeyWakePeer};
 #[cfg(feature = "oracle")]
 use hio::{Either, net::current_net_core, select};
+#[cfg(feature = "valkey")]
+use hio::{chan::MAsyncTx, topo::allowed_cpu_li};
 use hio::{
   chan::{MAsyncRx, mpmc},
   spawn_local,
   topo::Placement,
 };
+
+/// One wake-handle rendezvous ring: sender half and receiver half.
+#[cfg(feature = "valkey")]
+type WakePeerPair = (
+  MAsyncTx<mpmc::Ring<ValkeyWakePeer>>,
+  MAsyncRx<mpmc::Ring<ValkeyWakePeer>>,
+);
 
 #[cfg(any(feature = "mariadb", feature = "valkey"))]
 use crate::config::EngineCfg;
@@ -75,7 +86,17 @@ pub(crate) struct ModuleCtx<'a> {
   pub(crate) stop: &'a Shutdown,
   /// Per-listener connection counters.
   pub(crate) stat_li: &'a Rc<RefCell<Vec<ServerStat>>>,
+  /// Cross-core Valkey wake mesh resolved by the topology launcher.
+  #[cfg(feature = "valkey")]
+  pub(crate) wake_mesh: Option<ValkeyWakeMesh>,
 }
+
+/// Per-core wake input passed from the topology launcher to the listeners.
+#[cfg(feature = "valkey")]
+type WakeMeshSlot = Option<ValkeyWakeMesh>;
+/// Single-core assembly has no sibling cores to fan out to.
+#[cfg(not(feature = "valkey"))]
+type WakeMeshSlot = ();
 
 /// Borrowed core state shared by every module listener of one worker.
 pub struct ModuleCoreCtx<'a> {
@@ -116,14 +137,15 @@ impl ModuleListener for RealModuleListener {
     &'a self,
     ctx: ModuleCoreCtx<'a>,
   ) -> impl Future<Output = Result<Vec<ListenerHandle>>> + 'a {
-    spawn_module_listener_li(
-      ctx.cfg,
-      ctx.scope,
-      ctx.node_id,
-      ctx.core_id,
-      ctx.stop,
-      ctx.stat_li,
-    )
+    spawn_module_listener_li(ServeCoreCtx {
+      cfg: ctx.cfg,
+      scope: ctx.scope,
+      node_id: ctx.node_id,
+      core_id: ctx.core_id,
+      stop: ctx.stop,
+      stat_li: ctx.stat_li,
+      wake_mesh: WakeMeshSlot::default(),
+    })
   }
 }
 
@@ -274,14 +296,16 @@ pub fn tls_acceptor(cfg: &DaemonCfg, scope: &ModuleScope) -> Result<TlsAcceptorS
 
 /// Binds one listener per enabled engine module, skipping the PostgreSQL module
 /// because its wire server owns that port.
-pub(crate) async fn spawn_module_listener_li(
-  cfg: &DaemonCfg,
-  scope: &ModuleScope,
-  cluster_node_id: u32,
-  core_id: u32,
-  stop: &Shutdown,
-  stat_li: &Rc<RefCell<Vec<ServerStat>>>,
-) -> Result<Vec<ListenerHandle>> {
+pub(crate) async fn spawn_module_listener_li(ctx: ServeCoreCtx<'_>) -> Result<Vec<ListenerHandle>> {
+  let ServeCoreCtx {
+    cfg,
+    scope,
+    node_id: cluster_node_id,
+    core_id,
+    stop,
+    stat_li,
+    wake_mesh: _wake_mesh,
+  } = ctx;
   #[cfg(not(any(feature = "mariadb", feature = "valkey")))]
   {
     let _ = cluster_node_id;
@@ -297,6 +321,8 @@ pub(crate) async fn spawn_module_listener_li(
   let mut handle_li = Vec::new();
   #[cfg(not(any(feature = "mariadb", feature = "valkey", feature = "oracle")))]
   let handle_li = Vec::new();
+  #[cfg(feature = "valkey")]
+  let mut wake_mesh = _wake_mesh;
   for desc in module_li() {
     if desc.kind == EngineKind::Pg {
       continue;
@@ -320,6 +346,8 @@ pub(crate) async fn spawn_module_listener_li(
             core_id,
             stop,
             stat_li,
+            #[cfg(feature = "valkey")]
+            wake_mesh: None,
           };
           handle_li.extend(mariadb::spawn_listener_li(ctx)?);
           continue;
@@ -338,6 +366,7 @@ pub(crate) async fn spawn_module_listener_li(
             core_id,
             stop,
             stat_li,
+            wake_mesh: wake_mesh.take(),
           };
           handle_li.extend(valkey::spawn_listener_li(ctx).await?);
           continue;
@@ -363,24 +392,35 @@ pub(crate) async fn spawn_module_listener_li(
   Ok(handle_li)
 }
 
+/// Inputs of one worker core's listener assembly.
+pub(crate) struct ServeCoreCtx<'a> {
+  /// Daemon configuration.
+  cfg: &'a DaemonCfg,
+  /// Module scope of this event loop.
+  scope: &'a ModuleScope,
+  /// Cluster node identifier.
+  node_id: u32,
+  /// Zero-based worker core index.
+  core_id: u32,
+  /// Shutdown latch of this worker.
+  stop: &'a Shutdown,
+  /// Per-listener connection counters.
+  stat_li: &'a Rc<RefCell<Vec<ServerStat>>>,
+  /// Cross-core Valkey wake mesh, when the topology resolved one.
+  wake_mesh: WakeMeshSlot,
+}
+
 /// Binds one `SO_REUSEPORT` listener per enabled engine and serves them until
 /// `stop` becomes hit.
-async fn serve_core(
-  cfg: &DaemonCfg,
-  scope: &ModuleScope,
-  cluster_node_id: u32,
-  core_id: u32,
-  stop: &Shutdown,
-  stat_li: &Rc<RefCell<Vec<ServerStat>>>,
-) -> Result<()> {
-  let handle_li =
-    match spawn_module_listener_li(cfg, scope, cluster_node_id, core_id, stop, stat_li).await {
-      Ok(handle_li) => handle_li,
-      Err(err) => {
-        stop.trigger();
-        return Err(err);
-      }
-    };
+async fn serve_core(ctx: ServeCoreCtx<'_>) -> Result<()> {
+  let stop = ctx.stop;
+  let handle_li = match spawn_module_listener_li(ctx).await {
+    Ok(handle_li) => handle_li,
+    Err(err) => {
+      stop.trigger();
+      return Err(err);
+    }
+  };
   await_listener_li(stop, handle_li).await
 }
 
@@ -425,14 +465,15 @@ pub(crate) async fn serve(cfg: DaemonCfg, stop: Shutdown) -> Result<()> {
     let worker_scope = Rc::clone(&scope);
     let worker_stat = Rc::clone(&stat_li);
     handle_li.push(spawn_local(async move {
-      if let Err(err) = serve_core(
-        &worker_cfg,
-        &worker_scope,
+      if let Err(err) = serve_core(ServeCoreCtx {
+        cfg: &worker_cfg,
+        scope: &worker_scope,
         node_id,
-        u32::try_from(core_idx).unwrap_or(0),
-        &worker_stop,
-        &worker_stat,
-      )
+        core_id: u32::try_from(core_idx).unwrap_or(0),
+        stop: &worker_stop,
+        stat_li: &worker_stat,
+        wake_mesh: WakeMeshSlot::default(),
+      })
       .await
       {
         worker_stop.trigger();
@@ -476,6 +517,34 @@ pub(crate) fn topology_until(cfg: DaemonCfg, stop_rx: MAsyncRx<mpmc::Null>) -> R
   } else {
     Placement::PinList(cfg.engine.pin_cpu_li.clone())
   };
+  // `run_each` pins the CPU set it selects, which can be smaller than the
+  // configured worker count. Resolve the same set here so the wake rendezvous
+  // never waits for a worker that will not start.
+  #[cfg(feature = "valkey")]
+  let core_cnt = {
+    let allowed_li =
+      allowed_cpu_li().map_err(|err| Error::Server(format!("topology probe failed: {err}")))?;
+    if cfg.engine.pin_cpu_li.is_empty() {
+      allowed_li.len().min(worker_cnt)
+    } else {
+      cfg
+        .engine
+        .pin_cpu_li
+        .iter()
+        .filter(|cpu| allowed_li.iter().any(|info| info.id == **cpu))
+        .count()
+        .min(worker_cnt)
+    }
+  };
+  // One bounded rendezvous ring per worker core. Every core publishes its
+  // producer handle into the rings of its siblings and then collects one
+  // handle per sibling, so the Valkey listeners start with a complete fan-out.
+  #[cfg(feature = "valkey")]
+  let wake_pair_li: &'static Vec<WakePeerPair> = Box::leak(Box::new(
+    (0..core_cnt)
+      .map(|_| mpmc::bounded_async::<ValkeyWakePeer>(core_cnt.max(1)))
+      .collect(),
+  ));
   let outcome_li = hio::run_each(worker_cnt, place, move |ctx| {
     let worker_cfg = cfg.clone();
     let external_rx = stop_rx.clone();
@@ -493,6 +562,29 @@ pub(crate) fn topology_until(cfg: DaemonCfg, stop_rx: MAsyncRx<mpmc::Null>) -> R
       #[cfg(feature = "valkey")]
       scope.set_valkey_usage(core_usage_sender);
       let stop = boot.stop().clone();
+      #[cfg(feature = "valkey")]
+      let wake_mesh = {
+        let mesh = ValkeyWakeMesh::new(ctx.local_wake());
+        for (idx, (tx, _)) in wake_pair_li.iter().enumerate() {
+          if idx != ctx.core_idx {
+            tx.try_send(mesh.peer())
+              .map_err(|_| String::from("valkey wake peer ring is full"))?;
+          }
+        }
+        let mut peer_li = Vec::with_capacity(core_cnt.saturating_sub(1));
+        for _ in 0..core_cnt.saturating_sub(1) {
+          peer_li.push(
+            wake_pair_li[ctx.core_idx]
+              .1
+              .recv()
+              .await
+              .map_err(|_| String::from("valkey wake peer ring closed"))?,
+          );
+        }
+        mesh.with_peer_li(peer_li)
+      };
+      #[cfg(not(feature = "valkey"))]
+      let wake_mesh = ();
       if ctx.core_idx == 0 {
         spawn_signal_fanout(stop.clone(), signal_tx_li.clone());
         #[cfg(feature = "valkey")]
@@ -529,14 +621,15 @@ pub(crate) fn topology_until(cfg: DaemonCfg, stop_rx: MAsyncRx<mpmc::Null>) -> R
         stat_tx,
         boot.stop(),
       );
-      let result = serve_core(
-        &worker_cfg,
-        &scope,
+      let result = serve_core(ServeCoreCtx {
+        cfg: &worker_cfg,
+        scope: &scope,
         node_id,
-        u32::try_from(ctx.core_idx).unwrap_or(0),
-        &stop,
-        boot.stat_li(),
-      )
+        core_id: u32::try_from(ctx.core_idx).unwrap_or(0),
+        stop: &stop,
+        stat_li: boot.stat_li(),
+        wake_mesh: Some(wake_mesh),
+      })
       .await;
       finalize_core_outcome(&boot, result, &signal_tx_li).map_err(|err| err.to_string())
     }

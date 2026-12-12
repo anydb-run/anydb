@@ -59,7 +59,10 @@ pub struct ValkeyStore<B> {
   /// A per-engine counter keeps `RANDOMKEY` varied without spending a TSO round
   /// trip; it is atomic-free because the engine is not shared across threads.
   sample_seed: Cell<u64>,
-  /// Largest string or JSON document stored inline in its metadata row.
+  /// Largest string stored inline in its metadata row.
+  ///
+  /// This is the only inline bound of the engine: write paths never apply a
+  /// second implicit ceiling such as one physical chunk.
   inline_max_byte: usize,
   /// Transaction-source marker carried by every write of this engine.
   ///
@@ -142,12 +145,24 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
 
   /// Sets the largest value stored inline in its metadata row.
   ///
-  /// The physical chunk width is the hard upper bound, so a larger configured
-  /// value is clamped instead of producing an oversized metadata row.
+  /// The configured value is the single source of the inline bound; the store
+  /// never applies a second implicit ceiling. Configuration parsing rejects a
+  /// zero bound before an engine is built.
   #[must_use]
   pub fn with_inline_max_byte(mut self, inline_max_byte: usize) -> Self {
-    self.inline_max_byte = inline_max_byte.clamp(1, STRING_CHUNK_BYTES);
+    self.inline_max_byte = inline_max_byte;
     self
+  }
+
+  /// Whether one string value of `byte_len` bytes goes into the metadata row.
+  ///
+  /// `SET`, `APPEND`, `SETRANGE`, `SETBIT` and `BITFIELD` share this single
+  /// decision, so the same length always selects the same encoding on every
+  /// write path.
+  #[inline]
+  #[must_use]
+  pub(crate) fn inline_fit(&self, byte_len: usize) -> bool {
+    byte_len <= self.inline_max_byte
   }
 
   /// Stamps one transaction-source marker onto every write of this engine.
@@ -292,8 +307,11 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   /// External-row writers (`HSET`/`HDEL`/`SADD`/`SREM`/`SPOP`/`ZADD`/`ZREM`/
   /// `LSET`/AutoID) do not rewrite the metadata row, so without this lock a
   /// concurrent `DEL` or lazy expiry could delete the row and strand the rows
-  /// they commit. A shared lock lets independent writers coexist while an
-  /// exclusive metadata delete still conflicts.
+  /// they commit. Shared holders of one container coexist, while an exclusive
+  /// metadata delete still conflicts. The contention domain is one container,
+  /// never the database map: the write-transaction fence no longer stages a
+  /// shared lock on `SYS_VALKEY_DB_MAP`, so writers of different keys proceed
+  /// independently.
   pub fn share_meta(&self, key: &[u8], mutation_li: &mut Vec<MutationEntry>) {
     let meta_key = self.meta_key_of(key);
     if !mutation_li.iter().any(|entry| entry.key == meta_key) {
