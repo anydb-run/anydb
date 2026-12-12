@@ -1,7 +1,8 @@
 //! Live TiKV 9 `EventFeedV2` ordering and anti-loop check.
 //!
-//! The test is a no-op unless `ANYDB_TIKV_PD` points at a reachable PD
-//! endpoint, so the default `cargo test` run stays hermetic.
+//! The test is declared `#[ignore]` so the default `cargo test` run stays
+//! hermetic; an explicit run without `ANYDB_TIKV_PD` fails immediately instead
+//! of skipping.
 
 use std::{
   env, error, io,
@@ -18,10 +19,14 @@ use hio::{Runtime, time::timeout};
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 #[test]
+#[ignore = "requires a live TiKV 9 + PD 9 cluster via ANYDB_TIKV_PD"]
 fn live_tikv_order_and_suppress_replica() -> TestResult {
-  let Some(pd_addr) = env::var("ANYDB_TIKV_PD").ok() else {
-    return Ok(());
-  };
+  let pd_addr = env::var("ANYDB_TIKV_PD").map_err(|_| {
+    io::Error::new(
+      io::ErrorKind::NotFound,
+      "ANYDB_TIKV_PD must point at a reachable PD endpoint, for example ANYDB_TIKV_PD=http://127.0.0.1:2379",
+    )
+  })?;
   let rt = Runtime::new()?;
   rt.block_on(async {
     let pd = Rc::new(PdClient::connect(&pd_addr, H2Cfg::default()).await?);

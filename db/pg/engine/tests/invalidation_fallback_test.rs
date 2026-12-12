@@ -55,6 +55,90 @@ fn full_invalidation_ring_degrades_to_a_full_wipe() -> TestResult {
   }))
 }
 
+/// Fills the Infra-to-worker mesh rings so the next publication has to deliver
+/// the merged `All` mark first, then still delivers its targeted key.
+#[test]
+fn worker_mesh_overflow_degrades_to_all_on_every_core() -> TestResult {
+  // The mesh ring holds 2048 events, so the extra publications merge into one
+  // pending `All` mark per worker.
+  const RING_FILL_CNT: usize = 2_100;
+  const WORKER_CORE_CNT: usize = 2;
+  const RECOVERED_EVENT_PER_CORE: usize = 2;
+  const TARGET_TABLE_ID: u64 = 77;
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(Box::pin(async {
+    let cfg = AnyDbConfig {
+      worker_core_cnt: WORKER_CORE_CNT,
+      ..AnyDbConfig::default()
+    };
+    let mut instance = support::new_instance(cfg)
+      .await
+      .map_err(|err| err.to_string())?;
+    for idx in 0..RING_FILL_CNT {
+      let table_id = u64::try_from(idx)
+        .map_err(|err| err.to_string())?
+        .saturating_add(1);
+      instance.broadcast_invalidation(CatalogInvalidation::Table {
+        tenant_id: 1,
+        db_id: 1,
+        schema_id: 1,
+        table_id,
+        new_epoch: 0,
+      });
+    }
+    for core in 1..instance.core_cnt() {
+      let key_li = instance.drain_invalidation(core);
+      assert!(
+        !key_li.is_empty(),
+        "worker core {core} must have buffered the mesh flood"
+      );
+      assert!(
+        !key_li.contains(&InvalidationKey::All),
+        "the merged All mark must stay pending while core {core} is full"
+      );
+    }
+
+    let target = CatalogInvalidation::Table {
+      tenant_id: 1,
+      db_id: 1,
+      schema_id: 1,
+      table_id: TARGET_TABLE_ID,
+      new_epoch: 2,
+    };
+    let sent = instance.broadcast_invalidation(target);
+    assert_eq!(
+      sent,
+      RECOVERED_EVENT_PER_CORE * (instance.core_cnt() - 1),
+      "every worker must receive the merged All mark and the targeted key"
+    );
+    let expected = InvalidationKey::Table {
+      tenant_id: TenantId::new(1),
+      db_id: DatabaseId::new(1),
+      schema_id: SchemaId::new(1),
+      table_id: TableId::new(TARGET_TABLE_ID),
+      new_epoch: 2,
+    };
+    for core in 1..instance.core_cnt() {
+      let key_li = instance.drain_invalidation(core);
+      assert_eq!(
+        key_li.first(),
+        Some(&InvalidationKey::All),
+        "core {core} must receive the merged full invalidation first"
+      );
+      assert_eq!(
+        key_li.last(),
+        Some(&expected),
+        "core {core} must still receive the following targeted invalidation"
+      );
+    }
+    assert!(
+      instance.drain_invalidation(0).is_empty(),
+      "the Infra core owns no worker watch ring"
+    );
+    Ok(())
+  }))
+}
+
 #[test]
 fn inactive_drop_tombstones_stay_bounded() -> TestResult {
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
@@ -62,7 +146,7 @@ fn inactive_drop_tombstones_stay_bounded() -> TestResult {
     let engine = engine()?;
     let tenant_id = TenantId::new(9);
     for db_id in 1..=4_097_u64 {
-      let _ = engine.apply_invalidation(RuntimeInvalidation::from_key(
+      engine.apply_invalidation(RuntimeInvalidation::from_key(
         InvalidationKey::DatabaseDropped {
           tenant_id,
           db_id: DatabaseId::new(db_id),
@@ -136,7 +220,7 @@ fn tenant_invalidation_drives_the_schema_proof() -> TestResult {
     };
     engine.record_schema_fence_verified(&fence, Instant::now());
     assert!(engine.is_schema_fence_fresh(&fence, Instant::now()));
-    let _ = engine.apply_invalidation(RuntimeInvalidation::from_key(
+    engine.apply_invalidation(RuntimeInvalidation::from_key(
       InvalidationKey::Tenant {
         tenant_id: fence.tenant_id,
       },
@@ -171,7 +255,7 @@ fn recreated_database_survives_the_tombstone_cap() -> TestResult {
       .delete_database_ts(tenant_id, db_id, TimeoutBudget::empty())
       .await
       .map_err(|err| err.to_string())?;
-    let _ = engine.apply_invalidation(RuntimeInvalidation::from_key(
+    engine.apply_invalidation(RuntimeInvalidation::from_key(
       InvalidationKey::DatabaseDropped { tenant_id, db_id },
       drop_ts,
     ));
@@ -201,7 +285,7 @@ fn recreated_database_survives_the_tombstone_cap() -> TestResult {
     // recreated entry occupies one of the 4096 retained slots.
     for offset in 1..=4_096_u64 {
       let other = DatabaseId::new(100_000 + offset);
-      let _ = engine.apply_invalidation(RuntimeInvalidation::from_key(
+      engine.apply_invalidation(RuntimeInvalidation::from_key(
         InvalidationKey::DatabaseDropped {
           tenant_id,
           db_id: other,
@@ -225,7 +309,7 @@ fn recreated_database_survives_the_tombstone_cap() -> TestResult {
 
     // The stale drop of the previous generation stays causally older than the
     // recreation, so it must not evict the recreated database.
-    let _ = engine.apply_invalidation(RuntimeInvalidation::from_key(
+    engine.apply_invalidation(RuntimeInvalidation::from_key(
       InvalidationKey::DatabaseDropped { tenant_id, db_id },
       drop_ts,
     ));

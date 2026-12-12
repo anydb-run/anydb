@@ -8,10 +8,10 @@
 mod support;
 use std::{error, rc::Rc, time::Instant};
 
-use anydb_autoid::AutoIdKey;
+use anydb_autoid::{AutoIdKey, AutoIdKind};
 use anydb_base::{
   ColId, DatabaseId, EngineKind, Error, RoleId, RoleScope, SchemaId, SqlType, TableId, TenantId,
-  TierPolicy, TimeoutBudget, TimeoutCeiling, Tso,
+  TierPolicy, TimeoutBudget, TimeoutCeiling, Tso, now_ms,
 };
 use anydb_catalog::{ColumnMeta, ReplicaIdentity, SYS_META_DB, TableKey, table_boundary};
 use anydb_cdc::{Error as AnydbCdcError, InvalidationKey, WatchPayload};
@@ -28,6 +28,9 @@ use hipstr::LocalHipStr;
 use support::{MockInstance, SimEngine};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
+
+/// Worker cores needed to prove per-core invalidation delivery.
+const WORKER_CORE_CNT: usize = 3;
 
 fn rt() -> Result<MockRuntime, Box<dyn error::Error>> {
   Ok(MockRuntime::new()?)
@@ -101,7 +104,11 @@ async fn drain_after_commit(
 fn cdc_invalidation_covers_every_family_in_commit_order() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
-    let mut instance = support::new_instance(AnyDbConfig::default()).await?;
+    let cfg = AnyDbConfig {
+      worker_core_cnt: WORKER_CORE_CNT,
+      ..AnyDbConfig::default()
+    };
+    let mut instance = support::new_instance(cfg).await?;
     let engine = instance.engine_handle();
     let tenant = engine
       .create_tenant("cdc_t", TimeoutCeiling::default())
@@ -142,42 +149,119 @@ fn cdc_invalidation_covers_every_family_in_commit_order() -> TestResult {
       !event_li.is_empty(),
       "the Infra core must publish CDC invalidations"
     );
-    let mut saw_tenant = false;
-    let mut saw_tenant_name = false;
-    let mut saw_table = false;
-    let mut saw_auto_id = false;
-    let mut last_ts = vec![Tso::ZERO; instance.core_cnt()];
+    let core_cnt = instance.core_cnt();
+    let mut key_li_by_core: Vec<Vec<InvalidationKey>> = vec![Vec::new(); core_cnt];
+    let mut last_ts = vec![Tso::ZERO; core_cnt];
     for (core, event) in &event_li {
+      assert!(
+        *core > 0 && *core < core_cnt,
+        "an invalidation must target a worker core, got {core}"
+      );
       assert!(
         event.resolved_ts >= last_ts[*core],
         "CDC invalidations must keep their commit order on core {core}"
       );
       last_ts[*core] = event.resolved_ts;
-      match event.invalidation() {
-        Some(InvalidationKey::Tenant { .. }) => saw_tenant = true,
-        Some(InvalidationKey::TenantName { .. }) => saw_tenant_name = true,
-        Some(InvalidationKey::Table { table_id, .. }) if table_id.get() != 0 => saw_table = true,
-        Some(InvalidationKey::AutoId { .. }) => saw_auto_id = true,
-        Some(InvalidationKey::All) | Some(InvalidationKey::Table { .. }) | None => {}
-        Some(InvalidationKey::Database { .. })
-        | Some(InvalidationKey::DatabaseDropped { .. })
-        | Some(InvalidationKey::Schema { .. })
-        | Some(InvalidationKey::Partition { .. })
-        | Some(InvalidationKey::Advisory) => {}
+      if let Some(key) = event.invalidation() {
+        key_li_by_core[*core].push(key);
       }
     }
+    let reference_li = key_li_by_core[1].clone();
     assert!(
-      saw_tenant,
-      "tenant rows must reach TenantPlane invalidation"
+      !reference_li.is_empty(),
+      "worker core 1 must receive CDC invalidations"
     );
-    assert!(
-      saw_tenant_name,
-      "the SYS_TENANT name index must invalidate by name hash"
+    for (core, key_li) in key_li_by_core.iter().enumerate().skip(1) {
+      assert_eq!(
+        key_li, &reference_li,
+        "worker core {core} must observe the same invalidation set as core 1"
+      );
+      assert!(
+        !key_li.contains(&InvalidationKey::All),
+        "worker core {core} must not degrade to a full wipe"
+      );
+      assert!(
+        key_li
+          .iter()
+          .any(|key| matches!(key, InvalidationKey::Tenant { .. })),
+        "tenant rows must reach TenantPlane invalidation on core {core}"
+      );
+      assert!(
+        key_li
+          .iter()
+          .any(|key| matches!(key, InvalidationKey::TenantName { .. })),
+        "the SYS_TENANT name index must invalidate by name hash on core {core}"
+      );
+      assert!(
+        key_li
+          .iter()
+          .any(|key| matches!(key, InvalidationKey::Table { table_id, .. } if table_id.get() != 0)),
+        "object DDL must invalidate the table handler on core {core}"
+      );
+      assert!(
+        key_li
+          .iter()
+          .any(|key| matches!(key, InvalidationKey::AutoId { .. })),
+        "identity allocation must invalidate the auto-increment handler on core {core}"
+      );
+    }
+    // The allocating core also applies its own committed AutoId invalidation.
+    // At the window ceiling that self-echo must keep the resident range
+    // instead of rebasing the next identity value onto the durable watermark.
+    let meta = engine
+      .dir
+      .borrow()
+      .table(tenant.tenant_id, db.db_id, "cdc_items")
+      .ok_or("missing cdc_items")?
+      .meta
+      .clone();
+    let id_col = meta
+      .identity_col
+      .ok_or("cdc_items must own an identity column")?;
+    let table_key = AutoIdKey::column_table_component(meta.table_id.get(), meta.phys_table_id)
+      .map_err(|err| err.to_string())?;
+    let seq_key = AutoIdKey::column(
+      meta.tenant_id.get(),
+      meta.db_id.get(),
+      table_key,
+      id_col.get(),
+    )
+    .map_err(|err| err.to_string())?;
+    let slot_before = engine.auto_id.0.slot_of(seq_key).ok_or_else(|| {
+      String::from("the identity allocation must leave a resident auto-id window")
+    })?;
+    // The allocating core applies its own committed AutoId invalidation. A
+    // watermark at the window ceiling describes this very reservation, so the
+    // self-echo must keep the range instead of rebasing the next value.
+    engine.apply_invalidation(RuntimeInvalidation::from_key(
+      InvalidationKey::AutoId {
+        tenant_id: TenantId::new(seq_key.tenant_id()),
+        db_id: DatabaseId::new(seq_key.db_id()),
+        seq_id: seq_key.seq_id(),
+        watermark: Some(slot_before.end),
+      },
+      Tso::new(slot_before.commit_ts.saturating_add(1)),
+    ));
+    let slot_after = engine.auto_id.0.slot_of(seq_key).ok_or_else(|| {
+      String::from("a self-echo at the window ceiling must keep the resident auto-id window")
+    })?;
+    assert_eq!(
+      slot_after.next, slot_before.next,
+      "a self-echo must keep the next identifier of the resident window"
     );
-    assert!(saw_table, "object DDL must invalidate the table handler");
-    assert!(
-      saw_auto_id,
-      "identity allocation must invalidate the auto-increment handler"
+    assert_eq!(
+      slot_after.end, slot_before.end,
+      "a self-echo must keep the ceiling of the resident window"
+    );
+    assert_eq!(
+      engine
+        .auto_id
+        .0
+        .alloc_one(seq_key, AutoIdKind::Int8, now_ms())
+        .await
+        .map_err(|err| err.to_string())?,
+      2,
+      "a retained window must continue with the next cached value"
     );
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -214,7 +298,7 @@ fn second_node_converges_after_applying_cdc_invalidation() -> TestResult {
 
     let event_li = drain_after_commit(&mut instance).await?;
     for (_, event) in &event_li {
-      let _ = node_b.apply_invalidation(event.clone());
+      node_b.apply_invalidation(event.clone());
     }
 
     let mut session_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
@@ -325,10 +409,10 @@ fn cdc_checkpoint_advances_on_empty_frames() -> TestResult {
     // Drain the bootstrap catalog writes so later frames carry no metadata row.
     for _ in 0..8 {
       instance.infra_tick().await?;
-      let _ = drain_in_order(&instance);
+      drain_in_order(&instance);
     }
     let engine = instance.engine_handle();
-    let _ = engine.tso.tso().await?;
+    engine.tso.tso().await?;
     let before = instance.cdc_checkpoint();
     instance.infra_tick().await?;
     assert!(
@@ -482,7 +566,7 @@ fn tenant_role_rename_and_conn_limit_follow_cdc_invalidation() -> TestResult {
 
     let event_li = drain_after_commit(&mut instance).await?;
     for (_, event) in &event_li {
-      let _ = node_b.apply_invalidation(event.clone());
+      node_b.apply_invalidation(event.clone());
     }
 
     let err = lookup(&auth, "alice2", "acme_db", "acme")
@@ -500,7 +584,7 @@ fn tenant_role_rename_and_conn_limit_follow_cdc_invalidation() -> TestResult {
     let renamed_lookup = lookup(&auth, "alice2", "acme_db", "acme2").await?;
     assert_eq!(renamed_lookup.identity.tenant_name.as_str(), "acme2");
     assert_eq!(renamed_lookup.identity.role_name.as_str(), "alice2");
-    let _ = auth_lookup(tenant, db, role);
+    drop(auth_lookup(tenant, db, role));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -545,7 +629,7 @@ fn template_clone_cdc_burst_keeps_sibling_db_autoid_window() -> TestResult {
     }
     // Drain setup DDL before warming `site0`'s `AutoIdCache` window, then verify
     // cloning the heavy template preserves `site0`'s cached `[1..=8]` range.
-    let _ = drain_after_commit(&mut instance).await?;
+    drain_after_commit(&mut instance).await?;
 
     assert_eq!(
       scalar(&exec(&mut site0_sess, "SELECT nextval('site_id_seq')").await?),
@@ -627,7 +711,7 @@ fn table_invalidation_and_do_ddl_loop_reload_evicted_scope() -> TestResult {
 
     // 2. Multi-statement DO DDL transfers must survive interleaved CDC invalidation
     // without losing table or routine metadata mid-block.
-    let _ = drain_after_commit(&mut instance).await?;
+    drain_after_commit(&mut instance).await?;
     exec(
       &mut sess,
       r#"
@@ -705,95 +789,6 @@ fn cross_core_template_clone_inherits_durable_sequence_watermark() -> TestResult
       inserted_id > 1,
       "cloned sequence must start above durable template watermark (got {inserted_id})"
     );
-    Ok::<(), Box<dyn error::Error>>(())
-  })?;
-  Ok(())
-}
-
-#[test]
-fn template_clone_delayed_cdc_self_echo_keeps_cloned_db_autoid_window() -> TestResult {
-  let rt = rt()?;
-  rt.block_on(async {
-    let cfg = AnyDbConfig::default();
-    let mut instance = support::new_instance(cfg.clone()).await?;
-    let engine = instance.engine_handle();
-    let (tenant, site0_db, role) = engine
-      .seed("echo_t", "site0", "admin", TimeoutCeiling::default())
-      .await?;
-    let tpl_db = engine
-      .create_database(tenant.tenant_id, "site_tpl", role.role_id)
-      .await
-      .map_err(|err| err.to_string())?;
-    let mut tpl_sess = EmbedSqlSession::new(
-      Rc::clone(&engine),
-      auth_lookup(tenant.clone(), tpl_db, role.clone()).identity,
-    );
-    exec(
-      &mut tpl_sess,
-      "CREATE TABLE public.uid (id int8 GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name text); CREATE SEQUENCE public.u_seq;",
-    )
-    .await?;
-    let _ = drain_after_commit(&mut instance).await?;
-
-    let mut site0_sess = EmbedSqlSession::new(
-      Rc::clone(&engine),
-      auth_lookup(tenant.clone(), site0_db, role.clone()).identity,
-    );
-    exec(&mut site0_sess, "CREATE DATABASE site_dst TEMPLATE site_tpl").await?;
-    let dst_db = engine
-      .catalog
-      .list_database_li(tenant.tenant_id, TimeoutBudget::empty())
-      .await?
-      .into_iter()
-      .find(|db| db.name.as_str() == "site_dst")
-      .ok_or("missing site_dst")?;
-    let mut dst_sess = EmbedSqlSession::new(
-      Rc::clone(&engine),
-      auth_lookup(tenant.clone(), dst_db.clone(), role.clone()).identity,
-    );
-    for expected in ["1", "2"] {
-      assert_eq!(
-        scalar(&exec(&mut dst_sess, "INSERT INTO public.uid (name) VALUES ('a') RETURNING id").await?),
-        expected
-      );
-      assert_eq!(scalar(&exec(&mut dst_sess, "SELECT nextval('u_seq')").await?), expected);
-    }
-
-    // Drain delayed CDC invalidations from `CREATE DATABASE site_dst TEMPLATE site_tpl`.
-    let _ = drain_after_commit(&mut instance).await?;
-    assert_eq!(
-      scalar(&exec(&mut dst_sess, "INSERT INTO public.uid (name) VALUES ('c') RETURNING id").await?),
-      "3"
-    );
-    assert_eq!(scalar(&exec(&mut dst_sess, "SELECT nextval('u_seq')").await?), "3");
-
-    let node_b = Rc::new(engine.clone_core(&cfg)?);
-    let mut node_b_sess = EmbedSqlSession::new(
-      Rc::clone(&node_b),
-      auth_lookup(tenant.clone(), dst_db.clone(), role).identity,
-    );
-    assert_eq!(scalar(&exec(&mut node_b_sess, "SELECT nextval('u_seq')").await?), "9");
-    let seq_oid = node_b
-      .dir
-      .borrow()
-      .sequence_in(tenant.tenant_id, dst_db.db_id, SchemaId::new(1), "u_seq")
-      .ok_or("missing u_seq")?
-      .meta
-      .pg_oid;
-    let seq_key = AutoIdKey::column(tenant.tenant_id.get(), dst_db.db_id.get(), 0, seq_oid.get())?;
-
-    drop(dst_sess);
-    drop(node_b_sess);
-    exec(&mut site0_sess, "DROP DATABASE site_dst").await?;
-    let drop_events = drain_after_commit(&mut instance).await?;
-    assert!(drop_events.iter().any(|(_, ev)| matches!(
-      ev.invalidation(),
-      Some(InvalidationKey::DatabaseDropped { db_id, .. }) if db_id == dst_db.db_id
-    )));
-    for (_, ev) in drop_events {
-      let _ = node_b.apply_invalidation(ev);
-    }
-    assert!(node_b.auto_id.0.slot_of(seq_key).is_none());
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

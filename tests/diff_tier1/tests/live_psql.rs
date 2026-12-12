@@ -1,9 +1,15 @@
-//! Live PostgreSQL 19 wire compatibility with the host `/usr/bin/psql`.
+//! Live PostgreSQL 19 wire compatibility with the host psql client.
 
 use anydb_base::EngineKind;
 mod test_support;
 
-use std::{path::Path, process::Command, rc::Rc, time::Duration};
+use std::{
+  env,
+  path::{Path, PathBuf},
+  process::Command,
+  rc::Rc,
+  time::Duration,
+};
 
 use anydb::{AnyDbConfig, PgTenantAuth};
 use anydb_base::TimeoutBudget;
@@ -16,12 +22,32 @@ use test_support::TestError;
 
 type TestResult = Result<(), TestError>;
 
-/// Absolute path of the host PostgreSQL client.
-const PSQL: &str = "/usr/bin/psql";
-
-/// Whether the host client is available; the suite reports a skip otherwise.
-fn psql_missing() -> bool {
-  !Path::new(PSQL).exists()
+/// Resolves the host PostgreSQL client from `ANYDB_PSQL_BIN` or `PATH`.
+fn psql_bin() -> Result<PathBuf, TestError> {
+  if let Some(raw) = env::var_os("ANYDB_PSQL_BIN") {
+    let path = PathBuf::from(raw);
+    if path.is_file() {
+      return Ok(path);
+    }
+    return Err(TestError::Message(format!(
+      "ANYDB_PSQL_BIN={} is not a psql executable",
+      path.display()
+    )));
+  }
+  let search = env::var_os("PATH").ok_or_else(|| {
+    TestError::Message(String::from(
+      "psql client not found: install the PostgreSQL 19 client or set ANYDB_PSQL_BIN=/path/to/psql",
+    ))
+  })?;
+  for dir in env::split_paths(&search) {
+    let candidate = dir.join("psql");
+    if candidate.is_file() {
+      return Ok(candidate);
+    }
+  }
+  Err(TestError::Message(String::from(
+    "psql client not found on PATH: install the PostgreSQL 19 client or set ANYDB_PSQL_BIN=/path/to/psql",
+  )))
 }
 
 /// One captured `psql` invocation.
@@ -42,10 +68,10 @@ struct PsqlOut {
   clippy::disallowed_methods,
   reason = "integration test drives the host psql client"
 )]
-fn psql_script(port: u16, sslmode: &str, query_li: &[&'static str]) -> Vec<PsqlOut> {
+fn psql_script(psql: &Path, port: u16, sslmode: &str, query_li: &[&'static str]) -> Vec<PsqlOut> {
   let mut out_li = Vec::with_capacity(query_li.len());
   for sql in query_li {
-    let output = Command::new(PSQL)
+    let output = Command::new(psql)
       .arg("-X")
       .arg("-q")
       .arg("-A")
@@ -134,16 +160,15 @@ async fn start_server(
   .map_err(|err| err.to_string())?;
   let opener = test_support::opener(engine, cluster);
   spawn_local(async move {
-    let _ = server.run(listener, server_stop, opener).await;
+    server.run(listener, server_stop, opener).await.ok();
   });
   Ok((addr.port(), stop, instance))
 }
 
 #[test]
+#[ignore = "requires a host psql client via ANYDB_PSQL_BIN or PATH"]
 fn psql_runs_pg19_query_over_plaintext_tcp() -> TestResult {
-  if psql_missing() {
-    return Ok(());
-  }
+  let psql = psql_bin()?;
   let runtime = Runtime::new()?;
   runtime.block_on(async {
     let (port, stop, _instance) = start_server(TlsMode::Disabled).await?;
@@ -159,7 +184,7 @@ fn psql_runs_pg19_query_over_plaintext_tcp() -> TestResult {
       "INSERT INTO psql_t VALUES (2, 'c') ON CONFLICT (id) DO SELECT;",
     ];
     let out_li = runtime
-      .spawn_blocking(move || psql_script(port, "disable", &query_li))
+      .spawn_blocking(move || psql_script(&psql, port, "disable", &query_li))
       .await?;
     stop.trigger();
     sleep(Duration::from_millis(20)).await;
@@ -209,16 +234,15 @@ fn psql_runs_pg19_query_over_plaintext_tcp() -> TestResult {
 }
 
 #[test]
+#[ignore = "requires a host psql client via ANYDB_PSQL_BIN or PATH"]
 fn psql_talks_pg19_wire_over_required_tls() -> TestResult {
-  if psql_missing() {
-    return Ok(());
-  }
+  let psql = psql_bin()?;
   let runtime = Runtime::new()?;
   runtime.block_on(async {
     let (port, stop, _instance) = start_server(TlsMode::Require).await?;
     let query_li = ["SHOW server_version;", "SELECT 'tls' AS channel;"];
     let out_li = runtime
-      .spawn_blocking(move || psql_script(port, "require", &query_li))
+      .spawn_blocking(move || psql_script(&psql, port, "require", &query_li))
       .await?;
     stop.trigger();
     sleep(Duration::from_millis(20)).await;

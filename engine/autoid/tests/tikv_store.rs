@@ -310,7 +310,26 @@ fn delayed_older_commit_ts_watermark_does_not_evict_newer_window() -> TestResult
     assert!(slot.commit_ts > 0, "TiKV reservation must record commit_ts");
     assert!(!cache.invalidate_if_watermark_below_at(key, 0, slot.commit_ts - 1));
     assert!(!cache.invalidate_if_watermark_below_at(key, 0, slot.commit_ts));
-    assert_eq!(cache.alloc_one(key, AutoIdKind::Int8, now).await?, 2);
+    // A watermark at or above the window ceiling describes this very
+    // reservation, so the resident window must survive even when the event
+    // commits after the reservation.
+    assert!(
+      !cache.invalidate_if_watermark_below_at(key, slot.end, slot.commit_ts + 1),
+      "a watermark at the window ceiling must keep the cached range"
+    );
+    assert!(
+      !cache.invalidate_if_watermark_below_at(key, slot.end.saturating_add(1), slot.commit_ts + 1),
+      "a watermark above the window ceiling must keep the cached range"
+    );
+    assert!(
+      cache.slot_of(key).is_some(),
+      "a retained ceiling must not evict the resident window"
+    );
+    assert_eq!(
+      cache.alloc_one(key, AutoIdKind::Int8, now).await?,
+      2,
+      "a retained ceiling must not rebase the resident window"
+    );
     assert!(cache.invalidate_if_watermark_below_at(key, 0, slot.commit_ts + 1));
     assert!(cache.slot_of(key).is_none());
     Ok::<(), AutoIdErr>(())
