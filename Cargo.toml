@@ -116,7 +116,7 @@ version = "0.1.0"
 
 [workspace.dependencies.anydb_base]
 path = "core/base"
-version = "0.1.0"
+version = "0.1.1"
 
 [workspace.dependencies.anydb_fts_core]
 path = "core/fts"
@@ -160,11 +160,11 @@ version = "0.1.0"
 
 [workspace.dependencies.anydb_pg_proto]
 path = "db/pg/proto"
-version = "0.1.0"
+version = "0.1.1"
 
 [workspace.dependencies.anydb_pg_net]
 path = "db/pg/net"
-version = "0.1.0"
+version = "0.1.1"
 
 [workspace.dependencies.anydb_pg_engine]
 path = "db/pg/engine"
@@ -261,7 +261,7 @@ version = "0.1.0"
 
 [workspace.dependencies.anydb_net]
 path = "net"
-version = "0.1.0"
+version = "0.1.1"
 
 [workspace.dependencies.anydb_tenant]
 path = "engine/tenant"
