@@ -317,11 +317,19 @@ fn tenant_role_is_scoped_and_cross_tenant_login_is_denied() -> TestResult {
         budget,
         &token,
       )
-      .await;
-    match denied {
-      Err(err) => assert_eq!(err.sqlstate(), "28000"),
-      Ok(_) => return Err(message("cross-tenant login was accepted")),
-    }
+      .await
+      .expect("an absent role must resolve to the verifier-less denial");
+    // The role only exists in tenant B. Tenant A resolves the login to the
+    // verifier-less denial so the wire answers `28P01` exactly like a wrong
+    // password; the placeholder identity can never authenticate and never
+    // carries tenant B's role.
+    assert!(
+      denied.scram_verifier().is_none(),
+      "cross-tenant login must not receive a verifier"
+    );
+    assert_eq!(denied.identity.role_id.get(), 0);
+    assert_ne!(denied.identity.role_id, role_b.role_id);
+    assert_eq!(denied.identity.tenant_id, tenant_a.tenant_id);
     // The same role succeeds when routed to its own tenant through either the
     // startup `tenant` hint or the `role@tenant` compound form.
     let hinted = auth

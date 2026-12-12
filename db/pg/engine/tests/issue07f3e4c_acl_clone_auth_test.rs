@@ -6,6 +6,7 @@
 //! - an absent role on the password path resolves to the verifier-less
 //!   `28P01` denial while a `NOLOGIN` role keeps `28000`
 
+use anydb_pg_engine::engine::CreateRoleSpec;
 #[path = "support/pl_sql.rs"]
 mod pl_sql;
 mod support;
@@ -171,7 +172,7 @@ fn template_clone_keeps_routine_owner_and_acl() -> TestResult {
     // database keeps that same owner.
     f.engine
       .create_role_budget(
-        anydb_pg_engine::engine::CreateRoleSpec {
+        CreateRoleSpec {
           tenant_id: f.tenant_id,
           allowed_db_id: None,
           name: "low_u",
