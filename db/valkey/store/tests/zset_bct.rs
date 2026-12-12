@@ -5,8 +5,8 @@ use anydb_kv::{KvError, TiKvTxn, TxnCfg, TxnMode};
 use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
 use anydb_valkey_store::{
   Error, GcDrain, KeyValue, PhysDb, SubTag, ValkeyKeyspace, ValkeyMeta, ValkeyStore, ZAddCfg,
-  ZItem, ZRangeBy, ZRangeCfg, ZSET_BCT_LEAF_MAX, ZScoreBound, decode_meta, encode_meta, meta_key,
-  sub_key, version_end, zset_index_start,
+  ZItem, ZRangeBy, ZRangeCfg, ZSET_BCT_LEAF_MAX, ZSET_BCT_MIN_CARD, ZScoreBound, decode_meta,
+  encode_meta, meta_key, sub_key, version_end, zset_index_start,
 };
 use hio::MockRuntime;
 
@@ -534,6 +534,74 @@ fn hold_meta_lock(f: &Fixture) -> TiKvTxn<MockTiKvClient> {
   guard.ensure_primary(&guard_key);
   block_on(guard.lock(&[guard_key], false)).unwrap();
   guard
+}
+
+#[test]
+fn delayed_queue_zadd_keeps_tree_absent() {
+  let f = fixture();
+  let base = 1_700_000_000_000_f64;
+  let cnt = usize::try_from(ZSET_BCT_MIN_CARD).unwrap() + 64;
+  let item_li: Vec<ZItem> = (0..cnt)
+    .map(|idx| ZItem::new(base + idx as f64, format!("job{idx:05}").into_bytes()))
+    .collect();
+  block_on(f.store.zadd(b"delayed", &item_li, ZAddCfg::default())).unwrap();
+  let assert_absent = |stage: &str| {
+    let meta = f.meta(b"delayed").unwrap();
+    assert!(
+      !meta.bct_enabled(),
+      "delayed ZADD pattern materialized the BCT tree at {stage}"
+    );
+    assert!(
+      f.tag_pair_li(meta.version, SubTag::Bct).is_empty(),
+      "delayed ZADD pattern wrote BCT anchors at {stage}"
+    );
+  };
+  assert_absent("initial enqueue");
+
+  // BullMQ promotes due delayed jobs with a score range ending at the wall
+  // clock, which never needs a rank seek.
+  let due = block_on(f.store.zrange(
+    b"delayed",
+    &ZRangeBy::Score {
+      min: ZScoreBound::NegInf,
+      max: ZScoreBound::Incl(base + 99.0),
+    },
+    ZRangeCfg {
+      limit: Some((0, 100)),
+      ..ZRangeCfg::default()
+    },
+  ))
+  .unwrap();
+  assert_eq!(due.len(), 100);
+  assert_absent("promotion range");
+
+  // `changeDelay` re-adds an existing member with a later timestamp.
+  let outcome = block_on(f.store.zadd(
+    b"delayed",
+    &[ZItem::new(base + 9_000.0, b"job00000".to_vec())],
+    ZAddCfg::default(),
+  ))
+  .unwrap();
+  assert_eq!(outcome.added, 0);
+  assert_eq!(outcome.changed, 1);
+  assert_absent("delay change");
+
+  assert_eq!(
+    block_on(f.store.zremrangebyscore(
+      b"delayed",
+      ZScoreBound::NegInf,
+      ZScoreBound::Incl(base + 99.0),
+    ))
+    .unwrap(),
+    99
+  );
+  let popped = block_on(f.store.zpopmin(b"delayed", Some(1))).unwrap();
+  assert_eq!(popped[0].member, b"job00100");
+  assert_absent("remove and pop");
+  assert_eq!(
+    block_on(f.store.zcard(b"delayed")).unwrap(),
+    u64::try_from(cnt).unwrap() - 100
+  );
 }
 
 #[test]

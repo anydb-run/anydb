@@ -31,7 +31,11 @@ use crate::{
 /// `size_of::<ValkeyIdle>() <= OVERLAY_MAX_BYTE` at compile time.
 pub const OVERLAY_MAX_BYTE: usize = 112;
 /// Upper bound of one `CLIENT SETNAME` value.
-pub const CLIENT_NAME_MAX_BYTE: usize = 64;
+///
+/// Valkey accepts names up to 128 bytes. BullMQ derives a library name from the
+/// queue prefix, the base64 queue name and its role suffix, which already
+/// passes 64 bytes for ordinary queue names.
+pub const CLIENT_NAME_MAX_BYTE: usize = 128;
 /// Upper bound of one TLS SNI host name carried by an idle overlay.
 ///
 /// A DNS name is at most 253 bytes and its ASCII wire form fits the one-byte

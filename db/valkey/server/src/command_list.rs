@@ -253,6 +253,23 @@ pub(crate) async fn exec_list_cmd<B: KvClient + 'static>(
   if name.eq_ignore_ascii_case(b"LPOS") {
     return cmd_lpos(ctx, arg_li, sink).await;
   }
+  if name.eq_ignore_ascii_case(b"RPOPLPUSH") {
+    let [src, dst] = arg_li else {
+      return arity_err(sink, b"RPOPLPUSH");
+    };
+    let queue = match ctx.open_queue() {
+      Ok(queue) => queue,
+      Err(err) => return queue_err(sink, err),
+    };
+    // RPOPLPUSH is the fixed RIGHT -> LEFT form of LMOVE.
+    return match queue.lmove(src, dst, false, true).await {
+      Ok(item) => {
+        sink.bulk(item.as_deref())?;
+        Ok(true)
+      }
+      Err(err) => queue_err(sink, err),
+    };
+  }
   if name.eq_ignore_ascii_case(b"LMOVE") {
     let [src, dst, raw_from, raw_to] = arg_li else {
       return arity_err(sink, b"LMOVE");

@@ -19,7 +19,9 @@ use hio::{RemoteWake, sync::AbortToken};
 use crate::{
   acl::{AclPolicy, command_has_sub},
   command::{DB_EPOCH_RETRY, is_db_independent_cmd},
-  command_store::{exec_data_cmd, is_read_only_cmd},
+  command_store::{
+    CMD_CONFLICT_RETRY, conflict_backoff, conflict_retryable, exec_data_cmd, is_read_only_cmd,
+  },
   error::Error as SrvError,
   function_restore::FunctionRestoreMode,
   lua_reply::{
@@ -156,7 +158,8 @@ impl<B: KvClient + 'static, W: RemoteWake> ServerLuaHost<'_, B, W> {
     // A Lua write on a non-zero database has to register the identity map row
     // just like a wire command, so `FLUSHALL` and `INFO keyspace` never miss it.
     let is_write = !is_read_only_cmd(&cmd_upper, &raw_arg_li);
-    let mut attempt = 0_u32;
+    let mut epoch_attempt = 0_u32;
+    let mut conflict_attempt = 0_u32;
     loop {
       if !is_db_independent_cmd(&cmd_upper) && self.tenant_id.get() != 0 {
         self
@@ -174,6 +177,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ServerLuaHost<'_, B, W> {
         &self.server.watch,
       );
       let mut sink = ReplySink::lua(self.version);
+      let logical_before = self.logical_byte.get();
       let result = guarded(
         exec_data_cmd(
           &ctx,
@@ -197,7 +201,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ServerLuaHost<'_, B, W> {
         Err(GuardedError::Inner(SrvError::Store(
           StoreError::DbEpochMismatch
         )))
-      ) && attempt < DB_EPOCH_RETRY
+      ) && epoch_attempt < DB_EPOCH_RETRY
       {
         // A rotation won the race after this command resolved its map row. The
         // rejected write is all-or-nothing, so the whole command re-runs against
@@ -206,13 +210,24 @@ impl<B: KvClient + 'static, W: RemoteWake> ServerLuaHost<'_, B, W> {
           .refresh_epoch(is_write)
           .await
           .map_err(|err| LuaError::Base(BaseError::from(SrvError::from(err))))?;
-        attempt = attempt.saturating_add(1);
+        epoch_attempt = epoch_attempt.saturating_add(1);
         continue;
       }
       let handled = match result {
         Ok(handled) => handled,
         Err(GuardedError::Inner(SrvError::Base(BaseError::Timeout(_)))) => {
           return lua_cmd_err(is_pcall, b"ERR statement timeout");
+        }
+        Err(GuardedError::Inner(err))
+          if conflict_retryable(&err) && conflict_attempt < CMD_CONFLICT_RETRY =>
+        {
+          // The failed `redis.call` committed nothing, so replaying only that
+          // call keeps the script state and every earlier call intact. Its
+          // payload delta never reached the store either.
+          self.logical_byte.set(logical_before);
+          conflict_attempt = conflict_attempt.saturating_add(1);
+          conflict_backoff(conflict_attempt).await;
+          continue;
         }
         Err(GuardedError::Inner(err)) => return Err(LuaError::Base(err.into())),
         Err(GuardedError::Aborted) => return Err(LuaError::Base(BaseError::Canceled)),

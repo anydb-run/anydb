@@ -30,6 +30,15 @@ pub(crate) async fn exec_zset_cmd<B: KvClient + 'static>(
   if name.eq_ignore_ascii_case(b"ZREM") {
     return cmd_zrem(ctx, arg_li, sink).await;
   }
+  if name.eq_ignore_ascii_case(b"ZREMRANGEBYRANK") {
+    return cmd_zremrangebyrank(ctx, arg_li, sink).await;
+  }
+  if name.eq_ignore_ascii_case(b"ZREMRANGEBYSCORE") {
+    return cmd_zremrangebyscore(ctx, arg_li, sink).await;
+  }
+  if name.eq_ignore_ascii_case(b"ZREMRANGEBYLEX") {
+    return cmd_zremrangebylex(ctx, arg_li, sink).await;
+  }
   if name.eq_ignore_ascii_case(b"ZCARD") {
     return cmd_zcard(ctx, arg_li, sink).await;
   }
@@ -311,6 +320,81 @@ async fn cmd_zrem<B: KvClient + 'static>(
     }
     Err(err) => store_err(sink, err),
   }
+}
+
+/// Serves `ZREMRANGEBYRANK key start stop`.
+async fn cmd_zremrangebyrank<B: KvClient + 'static>(
+  ctx: &StoreCtx<'_, B>,
+  arg_li: &[Vec<u8>],
+  sink: &mut ReplySink<'_>,
+) -> Result<bool> {
+  let [key, raw_start, raw_stop] = arg_li else {
+    return arity_err(sink, b"ZREMRANGEBYRANK");
+  };
+  let (Some(start), Some(stop)) = (parse_i64(raw_start), parse_i64(raw_stop)) else {
+    sink.error_body(b"ERR value is not an integer or out of range")?;
+    return Ok(true);
+  };
+  let handle = match ctx.open() {
+    Ok(handle) => handle,
+    Err(err) => return store_err(sink, err),
+  };
+  match handle.zremrangebyrank(key, start, stop).await {
+    Ok(cnt) => integer_cnt(sink, cnt),
+    Err(err) => store_err(sink, err),
+  }
+}
+
+/// Serves `ZREMRANGEBYSCORE key min max`.
+async fn cmd_zremrangebyscore<B: KvClient + 'static>(
+  ctx: &StoreCtx<'_, B>,
+  arg_li: &[Vec<u8>],
+  sink: &mut ReplySink<'_>,
+) -> Result<bool> {
+  let [key, raw_min, raw_max] = arg_li else {
+    return arity_err(sink, b"ZREMRANGEBYSCORE");
+  };
+  let (Some(min), Some(max)) = (parse_score_bound(raw_min), parse_score_bound(raw_max)) else {
+    sink.error_body(b"ERR min or max is not a float")?;
+    return Ok(true);
+  };
+  let handle = match ctx.open() {
+    Ok(handle) => handle,
+    Err(err) => return store_err(sink, err),
+  };
+  match handle.zremrangebyscore(key, min, max).await {
+    Ok(cnt) => integer_cnt(sink, cnt),
+    Err(err) => store_err(sink, err),
+  }
+}
+
+/// Serves `ZREMRANGEBYLEX key min max`.
+async fn cmd_zremrangebylex<B: KvClient + 'static>(
+  ctx: &StoreCtx<'_, B>,
+  arg_li: &[Vec<u8>],
+  sink: &mut ReplySink<'_>,
+) -> Result<bool> {
+  let [key, raw_min, raw_max] = arg_li else {
+    return arity_err(sink, b"ZREMRANGEBYLEX");
+  };
+  let (Some(min), Some(max)) = (parse_lex_bound(raw_min), parse_lex_bound(raw_max)) else {
+    sink.error_body(b"ERR min or max not valid string range item")?;
+    return Ok(true);
+  };
+  let handle = match ctx.open() {
+    Ok(handle) => handle,
+    Err(err) => return store_err(sink, err),
+  };
+  match handle.zremrangebylex(key, &min, &max).await {
+    Ok(cnt) => integer_cnt(sink, cnt),
+    Err(err) => store_err(sink, err),
+  }
+}
+
+/// Writes one removed-element count as an integer reply.
+fn integer_cnt(sink: &mut ReplySink<'_>, cnt: u64) -> Result<bool> {
+  sink.integer(i64::try_from(cnt).unwrap_or(i64::MAX))?;
+  Ok(true)
 }
 
 async fn cmd_zcard<B: KvClient + 'static>(

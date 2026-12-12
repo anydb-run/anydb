@@ -126,6 +126,66 @@ async fn list_family_roundtrip() {
 }
 
 #[hio::test]
+async fn rpoplpush_moves_and_rotates() {
+  let server = mock_server();
+  let mut session = default_session(&server, 1).await;
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["RPUSH", "src", "a", "b", "c"]),
+  )
+  .await;
+  assert_eq!(out, b":3\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["RPOPLPUSH", "src", "dst"])).await;
+  assert_eq!(out, b"$1\r\nc\r\n");
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["LRANGE", "src", "0", "-1"]),
+  )
+  .await;
+  assert_eq!(out, b"*2\r\n$1\r\na\r\n$1\r\nb\r\n");
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["LRANGE", "dst", "0", "-1"]),
+  )
+  .await;
+  assert_eq!(out, b"*1\r\n$1\r\nc\r\n");
+  // A self-move rotates the list instead of duplicating the tail.
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["RPOPLPUSH", "src", "src"])).await;
+  assert_eq!(out, b"$1\r\nb\r\n");
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["LRANGE", "src", "0", "-1"]),
+  )
+  .await;
+  assert_eq!(out, b"*2\r\n$1\r\nb\r\n$1\r\na\r\n");
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["RPOPLPUSH", "none", "dst"]),
+  )
+  .await;
+  assert_eq!(out, b"$-1\r\n");
+  // BullMQ calls RPOPLPUSH from Lua, so the script host must dispatch it too.
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &[
+      b"EVAL",
+      b"return redis.call('RPOPLPUSH', KEYS[1], KEYS[2])",
+      b"2",
+      b"src",
+      b"dst",
+    ],
+  )
+  .await;
+  assert_eq!(out, b"$1\r\na\r\n");
+}
+
+#[hio::test]
 async fn blocking_pop_wakes_on_push() {
   let server = mock_server();
   let mut consumer = default_session(&server, 1).await;

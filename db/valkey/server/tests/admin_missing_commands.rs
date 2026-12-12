@@ -412,3 +412,22 @@ async fn info_memory_cpu_and_config_get_report_real_value() {
   .await;
   assert!(text(&out).contains("noeviction"));
 }
+
+#[hio::test]
+async fn client_setname_accepts_full_valkey_limit() {
+  let server = mock_server();
+  let mut session = default_session(&server, 17).await;
+  // BullMQ names its QueueEvents connection from the queue prefix, the base64
+  // queue name and a role suffix, which is longer than the old 64-byte bound.
+  let name = format!("bullmq-e2e-queue-roundtrip:{}:qe", "A".repeat(48));
+  let (out, _) = run_cmd(&server, &mut session, &["CLIENT", "SETNAME", &name]).await;
+  assert_eq!(out, b"+OK\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &["CLIENT", "GETNAME"]).await;
+  assert_eq!(bulk_of(&out), name.as_bytes());
+  let max_name = "n".repeat(128);
+  let (out, _) = run_cmd(&server, &mut session, &["CLIENT", "SETNAME", &max_name]).await;
+  assert_eq!(out, b"+OK\r\n");
+  let over_name = "n".repeat(129);
+  let (out, _) = run_cmd(&server, &mut session, &["CLIENT", "SETNAME", &over_name]).await;
+  assert!(text(&out).starts_with("-ERR"));
+}

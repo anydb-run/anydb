@@ -2,15 +2,18 @@
 //! HyperLogLog and geo command families.
 
 mod support;
-use anydb_base::{AuthCredential, KeyspaceId};
-use anydb_kv::KeyspaceCodec;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use std::time::Duration;
+
+use anydb_base::{AuthCredential, KeyspaceId, TenantId, TimeoutBudget};
+use anydb_kv::{KeyspaceCodec, TxnCfg, TxnMode};
+use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_server::{SessionControl, ValkeySession};
-use anydb_valkey_store::ValkeyKeyspace;
+use anydb_valkey_store::{PhysDb, ValkeyKeyspace, meta_key};
+use hio::time::sleep;
 use hio_buf::LocalBufMut;
 use hio_sync::AbortSource;
-use support::snapshot::{DEFAULT_USER, MockAuthPlane, MockServer, TENANT, snapshot};
+use support::snapshot::{DEFAULT_USER, MockAuthPlane, MockServer, TENANT, TENANT_ID, snapshot};
 
 fn mock_server() -> MockServer {
   let cluster = MockCluster::new();
@@ -420,6 +423,62 @@ async fn zset_family_ranges_stores_and_pops() {
 }
 
 #[hio::test]
+async fn zset_remrange_dispatch() {
+  let server = mock_server();
+  let mut session = default_session(&server, 1).await;
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["ZADD", "zr", "1", "a", "2", "b", "3", "c", "4", "d"]),
+  )
+  .await;
+  assert_eq!(out, b":4\r\n");
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["ZREMRANGEBYRANK", "zr", "0", "0"]),
+  )
+  .await;
+  assert_eq!(out, b":1\r\n");
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["ZREMRANGEBYSCORE", "zr", "3", "3"]),
+  )
+  .await;
+  assert_eq!(out, b":1\r\n");
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["ZREMRANGEBYLEX", "zr", "[b", "[b"]),
+  )
+  .await;
+  assert_eq!(out, b":1\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &arg_li(&["ZRANGE", "zr", "0", "-1"])).await;
+  assert_eq!(out, b"*1\r\n$1\r\nd\r\n");
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &arg_li(&["ZREMRANGEBYRANK", "zr", "5", "9"]),
+  )
+  .await;
+  assert_eq!(out, b":0\r\n");
+  // BullMQ invokes the same family from Lua, so the script host must dispatch it.
+  let (out, _) = run_cmd(
+    &server,
+    &mut session,
+    &[
+      b"EVAL",
+      b"return redis.call('ZREMRANGEBYSCORE', KEYS[1], 4, 4)",
+      b"1",
+      b"zr",
+    ],
+  )
+  .await;
+  assert_eq!(out, b":1\r\n");
+}
+
+#[hio::test]
 async fn zset_algebra_and_removal_accounting() {
   let server = mock_server();
   let mut session = default_session(&server, 1).await;
@@ -488,4 +547,43 @@ async fn zset_algebra_and_removal_accounting() {
     session.usage.logical_byte_delta < before,
     "ZREM must report removed payload bytes"
   );
+}
+
+#[hio::test]
+async fn command_replays_a_retryable_transaction_conflict() {
+  let cluster = MockCluster::new();
+  let keyspace_id = KeyspaceId::new(1).expect("ks");
+  let codec = KeyspaceCodec::new(keyspace_id, "valkey");
+  let client = MockTiKvClient::new(cluster.clone(), codec);
+  let keyspace = ValkeyKeyspace::new(keyspace_id, "valkey");
+  let server = support::snapshot::server_data(auth_default_nopass(), client, keyspace);
+  let mut session = default_session(&server, 21).await;
+
+  // Hold the container metadata row of `replay` so the first SET attempt loses
+  // the optimistic race, then release it while the server retries.
+  let meta = meta_key(TenantId::new(TENANT_ID), PhysDb::identity(0), b"replay");
+  let physical = ValkeyKeyspace::new(keyspace_id, "valkey").pack(&meta);
+  let mut guard = support::block_on(begin_mock(
+    cluster,
+    KeyspaceCodec::new(keyspace_id, "valkey"),
+    TxnCfg {
+      mode: TxnMode::Pessimistic,
+      ..TxnCfg::new()
+    },
+    TimeoutBudget::empty(),
+  ))
+  .unwrap();
+  guard.ensure_primary(&physical);
+  support::block_on(guard.lock(&[physical], false)).unwrap();
+  let release = async {
+    sleep(Duration::from_millis(5)).await;
+    guard.rollback().await.unwrap();
+  };
+  let ((out, _), ()) = support::block_on(support::join2(
+    run_cmd(&server, &mut session, &[b"SET", b"replay", b"value"]),
+    release,
+  ));
+  assert_eq!(out, b"+OK\r\n");
+  let (out, _) = run_cmd(&server, &mut session, &[b"GET", b"replay"]).await;
+  assert_eq!(out, b"$5\r\nvalue\r\n");
 }
