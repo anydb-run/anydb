@@ -21,6 +21,7 @@ use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_kv::{GcPd, KvError, MIN_PHYSICAL_TABLE_ID, TiKvTxn, TxnCfg, unsafe_destroy_range};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
+use anydb_pg_err::{SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION, SQLSTATE_INVALID_PASSWORD};
 use anydb_plan::{
   BindContext, Error as PlanError, PlanId, PlanIr, PlanNode, RoleContext, SchemaSnapshot,
   SysViewScanNode,
@@ -303,6 +304,8 @@ fn tenant_role_is_scoped_and_cross_tenant_login_is_denied() -> TestResult {
     );
 
     // A role that only exists in tenant B is invisible to a tenant A login.
+    // The denial is a hard `28000`, never an empty-role placeholder that a
+    // later admission step could accept.
     let denied = auth
       .resolve_auth(
         &EngineLoginReq {
@@ -318,18 +321,56 @@ fn tenant_role_is_scoped_and_cross_tenant_login_is_denied() -> TestResult {
         &token,
       )
       .await
-      .expect("an absent role must resolve to the verifier-less denial");
-    // The role only exists in tenant B. Tenant A resolves the login to the
-    // verifier-less denial so the wire answers `28P01` exactly like a wrong
-    // password; the placeholder identity can never authenticate and never
-    // carries tenant B's role.
-    assert!(
-      denied.scram_verifier().is_none(),
-      "cross-tenant login must not receive a verifier"
+      .expect_err("cross-tenant login must be rejected");
+    assert_eq!(
+      denied.sqlstate(),
+      SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION
     );
-    assert_eq!(denied.identity.role_id.get(), 0);
-    assert_ne!(denied.identity.role_id, role_b.role_id);
-    assert_eq!(denied.identity.tenant_id, tenant_a.tenant_id);
+    assert_ne!(denied.sqlstate(), SQLSTATE_INVALID_PASSWORD);
+    // An absent role in the resolved tenant keeps the same precise `28000`
+    // instead of collapsing into the wrong-password `28P01`.
+    let absent = auth
+      .resolve_auth(
+        &EngineLoginReq {
+          engine: EngineKind::Pg,
+          role_name: "ghost_a",
+          database_name: "",
+          tenant_hint: Some("tenant_a"),
+          sni_host: None,
+          is_tls: false,
+          default_tenant: Some("tenant_a"),
+        },
+        budget,
+        &token,
+      )
+      .await
+      .expect_err("an absent role must be rejected");
+    assert_eq!(
+      absent.sqlstate(),
+      SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION
+    );
+    // An explicit tenant hint must win over the deployment default tenant:
+    // tenant B's role can never be authorized by falling back to it.
+    let fallback = auth
+      .resolve_auth(
+        &EngineLoginReq {
+          engine: EngineKind::Pg,
+          role_name: "admin_b",
+          database_name: "",
+          tenant_hint: Some("tenant_a"),
+          sni_host: None,
+          is_tls: false,
+          default_tenant: Some("tenant_b"),
+        },
+        budget,
+        &token,
+      )
+      .await
+      .expect_err("the default tenant must not override the hint");
+    assert_eq!(
+      fallback.sqlstate(),
+      SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION
+    );
     // The same role succeeds when routed to its own tenant through either the
     // startup `tenant` hint or the `role@tenant` compound form.
     let hinted = auth
