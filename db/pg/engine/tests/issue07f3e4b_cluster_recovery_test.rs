@@ -9,7 +9,7 @@ use std::{error, rc::Rc, thread::Builder, time::Instant};
 
 use anydb_base::{LeaseOwnerId, TimeoutBudget, TimeoutCeiling, tso_physical_ms};
 use anydb_catalog::{CancelAuth, CancelReason, CancelSignal};
-use anydb_cdc::CdcChangeBatch;
+use anydb_cdc::{CdcChangeBatch, Error};
 use anydb_kv::KeyspaceCodec;
 use anydb_kv_mock::MockTiKvClient;
 use anydb_net::{encode_pid, pid_node_id};
@@ -56,7 +56,7 @@ impl CdcFeedSpi for FlakyFeed {
     let fail = FAIL_ONCE.with(Cell::get);
     if fail {
       FAIL_ONCE.with(|flag| flag.set(false));
-      return Err(anydb_cdc::Error::Aborted);
+      return Err(Error::Aborted);
     }
     self.inner.next().await
   }

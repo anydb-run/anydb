@@ -17,6 +17,7 @@ use std::{
 use anydb_valkey_proto::{CmdArg, CmdFlags, command_spec, put_ok, put_simple};
 use hio_buf::LocalBufMut;
 use hio_sync::Notify;
+use itoa::Buffer;
 
 use crate::{command::SessionControl, error::Result, server::ValkeyServer, session::ValkeySession};
 
@@ -196,10 +197,10 @@ fn monitor_line(session: &ValkeySession, arg_li: &[CmdArg<'_>]) -> Option<Vec<u8
   let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
   let mut line =
     Vec::with_capacity(64 + arg_li.iter().map(|arg| arg.as_bytes().len()).sum::<usize>());
-  let mut sec_buf = itoa::Buffer::new();
+  let mut sec_buf = Buffer::new();
   line.extend_from_slice(sec_buf.format(elapsed.as_secs()).as_bytes());
   line.push(b'.');
-  let mut usec_buf = itoa::Buffer::new();
+  let mut usec_buf = Buffer::new();
   let usec = usec_buf
     .format(u64::from(elapsed.subsec_micros()))
     .as_bytes();
@@ -207,7 +208,7 @@ fn monitor_line(session: &ValkeySession, arg_li: &[CmdArg<'_>]) -> Option<Vec<u8
   line.resize(line.len() + padding, b'0');
   line.extend_from_slice(usec);
   line.extend_from_slice(b" [");
-  let mut db_buf = itoa::Buffer::new();
+  let mut db_buf = Buffer::new();
   line.extend_from_slice(db_buf.format(session.db_id.get()).as_bytes());
   line.push(b' ');
   match session.peer {
