@@ -1,4 +1,4 @@
-use core::result::Result as CoreResult;
+use core::{fmt, result::Result as CoreResult};
 
 use anydb_base::Error as BaseError;
 use anydb_valkey_store::Error as StoreError;
@@ -64,7 +64,7 @@ impl Error {
 
   /// Wraps a parser error as a one-line RESP-safe document error.
   #[inline]
-  pub(crate) fn text(err: impl core::fmt::Display) -> Self {
+  pub(crate) fn text(err: impl fmt::Display) -> Self {
     Self::Text(err.to_string().replace(['\r', '\n'], " "))
   }
 }

@@ -1,5 +1,6 @@
 //! Outbound `REPLCONF`/`PSYNC`/`SYNC` routing and CDC tap wiring.
 
+use anydb_engine_spi::{CdcOrigin, ChangeOp};
 mod support;
 use anydb_base::{TenantId, Tso};
 use anydb_cdc::CdcChange;
@@ -132,13 +133,13 @@ fn cdc_tap_appends_projected_frame_to_the_attached_stream() {
   })
   .expect("metadata");
   let change_li = [CdcChange {
-    op: anydb_engine_spi::ChangeOp::Put,
+    op: ChangeOp::Put,
     key,
     value: Some(value),
     old_value: None,
     start_ts: Tso::ZERO,
     commit_ts: Tso::new(20),
-    origin: anydb_engine_spi::CdcOrigin::Local,
+    origin: CdcOrigin::Local,
   }];
   let tap = server.outbound_tap();
   assert_eq!(tap(&change_li, 20).expect("append"), 1);

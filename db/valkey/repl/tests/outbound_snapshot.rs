@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use anydb_base::{DatabaseId, EngineKind, TenantId, Tso};
 use anydb_cdc::CdcChange;
+use anydb_engine_spi::{CdcOrigin, ChangeOp};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_proto::{RespDecoder, RespFrame, RespVersion};
 use anydb_valkey_queue::{AddId, QueueCfg, ValkeyQueue, XAddCfg};
@@ -13,8 +14,8 @@ use anydb_valkey_repl::{
   SnapshotValue, StoreSnapshotCursor, ValkeyCdcEncoder, decode_snapshot, is_repl_id,
 };
 use anydb_valkey_store::{
-  PhysDb, SetCfg, ValkeyKeyspace, ValkeyMeta, ValkeyStore, ValkeyType, ZAddCfg, ZItem, encode_meta,
-  meta_key,
+  PhysDb, SetCfg, ValkeyKeyspace, ValkeyMeta, ValkeyStore, ValkeyType, View, ZAddCfg, ZItem,
+  encode_meta, meta_key,
 };
 use hio::MockRuntime;
 
@@ -57,13 +58,13 @@ fn plane_appends_projected_rows_and_tracks_the_snapshot_boundary() {
   let key = meta_key(TenantId::new(1), PhysDb::identity(2), b"user:1");
   let value = string_meta(5, b"value");
   let change_li = [CdcChange {
-    op: anydb_engine_spi::ChangeOp::Put,
+    op: ChangeOp::Put,
     key,
     value: Some(value),
     old_value: None,
     start_ts: Tso::ZERO,
     commit_ts: Tso::new(10),
-    origin: anydb_engine_spi::CdcOrigin::Local,
+    origin: CdcOrigin::Local,
   }];
   assert_eq!(plane.append_batch(10, &change_li).expect("append"), 1);
   let (offset, repl_id) = plane.identity(scope()).expect("identity");
@@ -91,13 +92,13 @@ fn plane_skips_a_resync_row_of_another_database() {
   let key = meta_key(TenantId::new(1), PhysDb::identity(3), b"user:1");
   let value = string_meta(5, b"value");
   let change_li = [CdcChange {
-    op: anydb_engine_spi::ChangeOp::Put,
+    op: ChangeOp::Put,
     key,
     value: Some(value),
     old_value: None,
     start_ts: Tso::ZERO,
     commit_ts: Tso::new(10),
-    origin: anydb_engine_spi::CdcOrigin::Local,
+    origin: CdcOrigin::Local,
   }];
   assert_eq!(plane.append_batch(10, &change_li).expect("append"), 0);
   assert_eq!(plane.identity(scope()).expect("identity").0, 0);
@@ -128,13 +129,13 @@ fn cdc_encoder_emits_nothing_for_a_foreign_scope() {
   let key = meta_key(TenantId::new(9), PhysDb::identity(2), b"user:1");
   let value = string_meta(5, b"value");
   let mutation_li = [anydb_engine_spi::LogicalMutation {
-    op: anydb_engine_spi::ChangeOp::Put,
+    op: ChangeOp::Put,
     key: &key,
     value: Some(&value),
     old_value: None,
     start_ts: Tso::ZERO,
     commit_ts: Tso::new(10),
-    origin: anydb_engine_spi::CdcOrigin::Local,
+    origin: CdcOrigin::Local,
   }];
   let batch = anydb_engine_spi::LogicalBatch {
     engine: EngineKind::Valkey,
@@ -227,8 +228,8 @@ fn cursor_pages_every_container_and_round_trips_through_rdb() {
   seed(&fixture);
   let ts = block_on(fixture.store.snapshot_view()).expect("snapshot");
   let ts = match ts {
-    anydb_valkey_store::View::Snapshot(ts) => ts,
-    anydb_valkey_store::View::Txn(_) => panic!("standalone view expected"),
+    View::Snapshot(ts) => ts,
+    View::Txn(_) => panic!("standalone view expected"),
   };
   let mut cursor =
     StoreSnapshotCursor::open_at(Rc::clone(&fixture.store), Rc::clone(&fixture.queue), 1, ts)

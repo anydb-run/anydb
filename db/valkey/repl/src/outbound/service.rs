@@ -11,7 +11,7 @@ use std::{
   rc::Rc,
 };
 
-use anydb_base::Tso;
+use anydb_base::{EngineKind, Tso};
 use anydb_cdc::CdcChange;
 use anydb_engine_spi::{LogicalBatch, LogicalMutation};
 use anydb_valkey_proto::RespVersion;
@@ -252,7 +252,7 @@ impl OutboundPlane {
         })
         .collect();
       let batch = LogicalBatch {
-        engine: anydb_base::EngineKind::Valkey,
+        engine: EngineKind::Valkey,
         resolved_ts: Tso::new(resolved_ts),
         mutation_li: &mutation_li,
       };
