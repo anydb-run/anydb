@@ -3,12 +3,15 @@
 use core::result::Result as CoreResult;
 
 use anydb_kv::KvClient;
-use anydb_valkey_store::{Error as StoreError, SRandMember, ValkeyStore, ValkeyType};
+use anydb_valkey_store::{
+  Error as StoreError, SRandMember, SScanCfg, SScanCursor, ValkeyStore, ValkeyType,
+};
 use ihash::{HashSet, HashSetExt};
 
 use crate::{
   command_store::{
-    arity_err, bool_reply, integer_reply, open_hook, parse_i64, store_err, syntax_err,
+    arity_err, bool_reply, cursor_decode, cursor_text, integer_reply, open_hook, parse_i64,
+    parse_positive_count, store_err, syntax_err,
   },
   error::Result,
   reply::ReplySink,
@@ -32,6 +35,9 @@ pub(crate) async fn exec_set_cmd<B: KvClient + 'static>(
     Ok(handle) => handle,
     Err(err) => return store_err(sink, err),
   };
+  if name.eq_ignore_ascii_case(b"SSCAN") {
+    return cmd_sscan(&handle, arg_li, sink).await;
+  }
   if name.eq_ignore_ascii_case(b"SADD") {
     let Some(key) = arg_li.first() else {
       return arity_err(sink, name);
@@ -252,9 +258,70 @@ fn is_set_cmd(name: &[u8]) -> bool {
     b"SINTERSTORE",
     b"SUNIONSTORE",
     b"SINTERCARD",
+    b"SSCAN",
   ]
   .iter()
   .any(|cmd| name.eq_ignore_ascii_case(cmd))
+}
+
+/// Serves `SSCAN key cursor [MATCH pattern] [COUNT count]`.
+async fn cmd_sscan<B: KvClient + 'static>(
+  handle: &ValkeyStore<B>,
+  arg_li: &[Vec<u8>],
+  sink: &mut ReplySink<'_>,
+) -> Result<bool> {
+  let (Some(key), Some(raw_cursor)) = (arg_li.first(), arg_li.get(1)) else {
+    return arity_err(sink, b"SSCAN");
+  };
+  let Some(cursor) = parse_sscan_cursor(raw_cursor) else {
+    sink.error_body(b"ERR invalid cursor")?;
+    return Ok(true);
+  };
+  let mut cfg = SScanCfg::default();
+  let mut idx = 2_usize;
+  while let Some(opt) = arg_li.get(idx) {
+    if opt.eq_ignore_ascii_case(b"MATCH") {
+      let Some(pattern) = arg_li.get(idx + 1) else {
+        return syntax_err(sink);
+      };
+      cfg.pattern = Some(pattern.clone());
+      idx += 2;
+    } else if opt.eq_ignore_ascii_case(b"COUNT") {
+      let Some(count) = parse_positive_count(arg_li.get(idx + 1), sink)? else {
+        return Ok(true);
+      };
+      cfg.count = count;
+      idx += 2;
+    } else {
+      return syntax_err(sink);
+    }
+  }
+  match handle.sscan(key, &cursor, &cfg).await {
+    Ok(page) => {
+      let next = match &page.cursor.member {
+        Some(member) => cursor_text(&[member]),
+        None => b"0".to_vec(),
+      };
+      sink.array_len(2)?;
+      sink.bulk(Some(&next))?;
+      sink.bulk_li(page.member_li)?;
+      sink.end()?;
+      Ok(true)
+    }
+    Err(err) => store_err(sink, err),
+  }
+}
+
+/// Parses one `SSCAN` cursor bulk string.
+fn parse_sscan_cursor(raw: &[u8]) -> Option<SScanCursor> {
+  if raw == b"0" {
+    return Some(SScanCursor::start());
+  }
+  let part_li = cursor_decode(raw)?;
+  let member = part_li.first()?.clone();
+  Some(SScanCursor {
+    member: Some(member),
+  })
 }
 
 /// Serves `SPOP` and `SRANDMEMBER` in their single and counted forms.
