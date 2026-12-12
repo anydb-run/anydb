@@ -330,6 +330,9 @@ async fn cmd_type<B: KvClient + 'static>(
   let Some(key) = arg_li.first() else {
     return arity_err(sink, b"JSON.TYPE");
   };
+  if arg_li.len() > 2 {
+    return arity_err(sink, b"JSON.TYPE");
+  }
   let Some(path_li) = str_li(arg_li.get(1..).unwrap_or(&[])) else {
     return syntax_err(sink);
   };
@@ -414,6 +417,16 @@ async fn cmd_num<B: KvClient + 'static>(
   sink: &mut ReplySink<'_>,
   multiply: bool,
 ) -> Result<bool> {
+  if arg_li.len() != 3 {
+    return arity_err(
+      sink,
+      if multiply {
+        b"JSON.NUMMULTBY"
+      } else {
+        b"JSON.NUMINCRBY"
+      },
+    );
+  }
   let (Some(key), Some(path_raw), Some(operand)) = (arg_li.first(), arg_li.get(1), arg_li.get(2))
   else {
     return arity_err(
@@ -581,6 +594,9 @@ async fn cmd_resp<B: KvClient + 'static>(
   let Some(key) = arg_li.first() else {
     return arity_err(sink, b"JSON.RESP");
   };
+  if arg_li.len() > 2 {
+    return arity_err(sink, b"JSON.RESP");
+  }
   let Some(path_li) = str_li(arg_li.get(1..).unwrap_or(&[])) else {
     return syntax_err(sink);
   };

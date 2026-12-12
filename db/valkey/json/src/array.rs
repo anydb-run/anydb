@@ -127,7 +127,7 @@ impl<S: JsonBlobStore> JsonEngine<S> {
         let pos = resolved.clamp(0, len - 1) as usize;
         let popped = array[pos].clone();
         array.remove(pos);
-        let text = sonic_rs::to_string(&popped).map_err(|err| Error::Text(err.to_string()))?;
+        let text = sonic_rs::to_string(&popped).map_err(|err| Error::text(err))?;
         Ok((Some(value_doc(&root)?), Some(text)))
       })
       .await

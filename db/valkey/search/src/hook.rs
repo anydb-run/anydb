@@ -22,7 +22,7 @@ use crate::{
   error::Result,
   index::SearchIndex,
   jsondoc::{json_doc_from_raw, json_document},
-  schema::{FieldKind, OnKind},
+  schema::{FieldKind, FieldSource, OnKind},
   schema_gen,
 };
 
@@ -247,14 +247,24 @@ fn raw_hash_field_map(
     let Ok(name) = str::from_utf8(field) else {
       continue;
     };
-    let Some((_, spec)) = schema.field(name) else {
-      if let Ok(text) = str::from_utf8(raw) {
-        map.insert(Box::from(name), FieldValue::Text(Box::from(text)));
+    let mut matched = false;
+    // Several attributes may read one source field under distinct aliases, so
+    // every declaration whose source name matches receives the typed value.
+    for spec in &schema.field_li {
+      let source_match = match &spec.source {
+        FieldSource::Key(key) => key.as_ref() == name,
+        FieldSource::Json(_) => false,
+      };
+      if !source_match {
+        continue;
       }
-      continue;
-    };
-    if let Some(value) = raw_field_value(&spec.kind, raw) {
-      map.insert(spec.name.clone(), value);
+      matched = true;
+      if let Some(value) = raw_field_value(&spec.kind, raw) {
+        map.insert(spec.name.clone(), value);
+      }
+    }
+    if !matched && let Ok(text) = str::from_utf8(raw) {
+      map.insert(Box::from(name), FieldValue::Text(Box::from(text)));
     }
   }
   map

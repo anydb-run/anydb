@@ -14,6 +14,8 @@
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+use anydb_index::VectorMetric;
+
 mod aggregate;
 mod arg;
 mod cfg;
@@ -72,3 +74,18 @@ pub use schema::{
 pub use search::{SCORE_FIELD, SearchHit, SearchReply};
 pub use value::AggValue;
 pub use vector::{VectorAlgo, distance as vector_distance, parse_vector_metric};
+
+impl FieldKind {
+  /// Distance metric name reported by `FT.INFO`.
+  #[must_use]
+  pub const fn vector_metric_name(&self) -> Option<&'static str> {
+    match self {
+      Self::Vector { metric, .. } => Some(match metric {
+        VectorMetric::Cosine => "COSINE",
+        VectorMetric::L2 => "L2",
+        VectorMetric::InnerProduct => "IP",
+      }),
+      _ => None,
+    }
+  }
+}

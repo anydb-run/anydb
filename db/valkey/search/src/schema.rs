@@ -68,11 +68,10 @@ pub enum JsonStep {
 }
 
 /// Where one schema field reads its value from.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FieldSource {
-  /// A hash field named exactly like the schema field.
-  #[default]
-  Whole,
+  /// A hash field or JSON member carrying the source name.
+  Key(Box<str>),
   /// One JSON path extracted from a JSON document.
   Json(Vec<JsonStep>),
 }
@@ -245,41 +244,23 @@ impl IndexSchema {
 
   /// Appends one text field.
   pub fn add_text(&mut self, name: &str, weight: f32) -> Result<()> {
-    self.push(FieldSpec {
-      name: Box::from(name),
-      kind: FieldKind::Text { weight },
-      source: FieldSource::Whole,
-      sortable: false,
-      no_index: false,
-      no_stem: false,
-    })
+    self.push_whole(name, FieldKind::Text { weight })
   }
 
   /// Appends one tag field.
   pub fn add_tag(&mut self, name: &str, separator: &str, case_sensitive: bool) -> Result<()> {
-    self.push(FieldSpec {
-      name: Box::from(name),
-      kind: FieldKind::Tag {
+    self.push_whole(
+      name,
+      FieldKind::Tag {
         separator: Box::from(separator),
         case_sensitive,
       },
-      source: FieldSource::Whole,
-      sortable: false,
-      no_index: false,
-      no_stem: false,
-    })
+    )
   }
 
   /// Appends one numeric field.
   pub fn add_numeric(&mut self, name: &str) -> Result<()> {
-    self.push(FieldSpec {
-      name: Box::from(name),
-      kind: FieldKind::Numeric,
-      source: FieldSource::Whole,
-      sortable: false,
-      no_index: false,
-      no_stem: false,
-    })
+    self.push_whole(name, FieldKind::Numeric)
   }
 
   /// Appends one vector field.
@@ -290,9 +271,9 @@ impl IndexSchema {
     dim: usize,
     metric: VectorMetric,
   ) -> Result<()> {
-    self.push(FieldSpec {
-      name: Box::from(name),
-      kind: FieldKind::Vector {
+    self.push_whole(
+      name,
+      FieldKind::Vector {
         algo,
         dim,
         metric,
@@ -300,7 +281,15 @@ impl IndexSchema {
         ef_construction: DEFAULT_HNSW_EF_CONSTRUCTION,
         ef_runtime: DEFAULT_HNSW_EF_RUNTIME,
       },
-      source: FieldSource::Whole,
+    )
+  }
+
+  /// Appends one whole-key field with default flags.
+  fn push_whole(&mut self, name: &str, kind: FieldKind) -> Result<()> {
+    self.push(FieldSpec {
+      name: Box::from(name),
+      kind,
+      source: FieldSource::Key(Box::from(name)),
       sortable: false,
       no_index: false,
       no_stem: false,
@@ -333,7 +322,10 @@ impl IndexSchema {
       return Err(Error::Schema(Box::from("too many schema fields")));
     }
     if self.field(&spec.name).is_some() {
-      return Err(Error::Schema(Box::from("duplicate schema field")));
+      return Err(Error::Schema(Box::from(format!(
+        "Duplicate field in schema - {}",
+        spec.name
+      ))));
     }
     self.field_li.push(spec);
     Ok(())
@@ -397,6 +389,8 @@ impl IndexSchema {
           TsConfig::from_name(raw).ok_or_else(|| Error::Schema(Box::from("unknown language")))?;
       } else if token.eq_ignore_ascii_case("SCHEMA") {
         break;
+      } else if token.eq_ignore_ascii_case("NOHL") {
+        // Highlighting is not implemented, so the RediSearch no-op is accepted.
       } else {
         return Err(Error::Schema(Box::from("unknown create option")));
       }
@@ -425,17 +419,18 @@ impl IndexSchema {
 /// Parses one field declaration.
 fn parse_field(reader: &mut ArgReader<'_>) -> Result<FieldSpec> {
   let first = reader.next("field name")?;
-  let (name, source) = if first.starts_with('$') {
-    let path = parse_json_path(first)?;
-    let name = if reader.peek_is("AS") {
-      reader.next("AS")?;
-      Box::from(reader.next("field alias")?)
-    } else {
-      Box::from(first)
-    };
-    (name, FieldSource::Json(path))
+  let source = if first.starts_with('$') {
+    FieldSource::Json(parse_json_path(first)?)
   } else {
-    (Box::from(first), FieldSource::Whole)
+    FieldSource::Key(Box::from(first))
+  };
+  // An alias names the query attribute independently of the source field, so
+  // one source field can be indexed as several typed attributes.
+  let name = if reader.peek_is("AS") {
+    reader.next("AS")?;
+    Box::from(reader.next("field alias")?)
+  } else {
+    Box::from(first)
   };
   let kind = reader.next("field type")?;
   if kind.eq_ignore_ascii_case("TEXT") {
@@ -443,7 +438,7 @@ fn parse_field(reader: &mut ArgReader<'_>) -> Result<FieldSpec> {
   } else if kind.eq_ignore_ascii_case("TAG") {
     parse_tag_field(reader, name, source)
   } else if kind.eq_ignore_ascii_case("NUMERIC") {
-    Ok(parse_numeric_field(reader, name, source))
+    parse_numeric_field(reader, name, source)
   } else if kind.eq_ignore_ascii_case("VECTOR") {
     parse_vector_field(reader, name, source)
   } else {
@@ -476,6 +471,11 @@ fn parse_text_field(
     } else if reader.peek_is("NOSTEM") {
       reader.next("NOSTEM")?;
       no_stem = true;
+    } else if reader.peek_is("UNF") {
+      reader.next("UNF")?;
+      if !sortable {
+        return Err(Error::Schema(Box::from("UNF requires SORTABLE")));
+      }
     } else {
       break;
     }
@@ -512,6 +512,11 @@ fn parse_tag_field(
     } else if reader.peek_is("NOINDEX") {
       reader.next("NOINDEX")?;
       no_index = true;
+    } else if reader.peek_is("UNF") {
+      reader.next("UNF")?;
+      if !sortable {
+        return Err(Error::Schema(Box::from("UNF requires SORTABLE")));
+      }
     } else {
       break;
     }
@@ -533,7 +538,7 @@ fn parse_numeric_field(
   reader: &mut ArgReader<'_>,
   name: Box<str>,
   source: FieldSource,
-) -> FieldSpec {
+) -> Result<FieldSpec> {
   let mut sortable = false;
   let mut no_index = false;
   while let Some(token) = reader.peek() {
@@ -543,18 +548,23 @@ fn parse_numeric_field(
     } else if token.eq_ignore_ascii_case("NOINDEX") {
       let _ = reader.next("NOINDEX");
       no_index = true;
+    } else if token.eq_ignore_ascii_case("UNF") {
+      let _ = reader.next("UNF");
+      if !sortable {
+        return Err(Error::Schema(Box::from("UNF requires SORTABLE")));
+      }
     } else {
       break;
     }
   }
-  FieldSpec {
+  Ok(FieldSpec {
     name,
     kind: FieldKind::Numeric,
     source,
     sortable,
     no_index,
     no_stem: false,
-  }
+  })
 }
 
 fn parse_vector_field(

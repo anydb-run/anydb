@@ -180,6 +180,7 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
           total: page_len,
           hit_li: reply.hit_li,
           cursor: (!exhausted).then_some(cursor_id),
+          on: index.schema().on,
         }))
       }
       CursorKind::Aggregate => {

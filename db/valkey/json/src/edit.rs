@@ -17,7 +17,7 @@ use crate::{
 
 /// Parses JSON text into a mutable document value.
 pub(crate) fn parse_text(raw: &[u8]) -> Result<Value> {
-  sonic_rs::from_slice(raw).map_err(|err| Error::Text(err.to_string()))
+  sonic_rs::from_slice(raw).map_err(|err| Error::text(err))
 }
 
 /// Converts a stored document into a mutable value by walking its typed
@@ -62,7 +62,7 @@ fn number_value(val: JsonbValRef<'_>, scratch: &mut Vec<u8>) -> Result<Value> {
   }
   scratch.clear();
   val.write_json(scratch);
-  sonic_rs::from_slice(scratch).map_err(|err| Error::Text(err.to_string()))
+  sonic_rs::from_slice(scratch).map_err(|err| Error::text(err))
 }
 
 /// Encodes a mutable value back into the stored binary form.
