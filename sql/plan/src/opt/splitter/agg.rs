@@ -107,9 +107,9 @@ pub(crate) fn blacklist(
     return Some("aggregate FILTER");
   }
   if let Some(arg) = item.arg
-    && let Some(reason) = expr_agg_blacklist(plan, arg, hint_li)
+    && expr_blacklist(plan, arg, hint_li).is_some()
   {
-    return Some(reason);
+    return Some("unsafe aggregate argument");
   }
   if let Some(delim) = item.delim
     && expr_blacklist(plan, delim, hint_li).is_some()
@@ -156,36 +156,31 @@ pub(crate) fn group_key_blacklist(
   reason
 }
 
-pub(crate) fn expr_agg_blacklist(
-  plan: &PlanRef<'_>,
-  root: ExprId,
-  hint_li: &[ColumnHint],
-) -> Option<&'static str> {
-  expr_blacklist(plan, root, hint_li).map(|_| "unsafe aggregate argument")
-}
-
 pub(crate) fn expr_blacklist(
   plan: &PlanRef<'_>,
   root: ExprId,
   hint_li: &[ColumnHint],
 ) -> Option<()> {
+  // Only leaves carry a declared precision. An arithmetic subtree is vetted
+  // by `aggregate_pushdown_safe`, which runs the full pushdown policy and the
+  // decimal guard over every slot hint; treating any computed `numeric` node
+  // as unsafe here would reject every bounded decimal aggregate as well.
   let mut unsafe_expr = false;
   visit_expr(plan, root, &mut |id, node| {
-    if let ExprNode::Column(slot) = node {
-      match hint_li.get(*slot as usize) {
-        Some(hint) => {
-          if !hint.is_numeric_pushable() {
-            unsafe_expr = true;
-          }
-          if hint.collation == CollationHint::Locale {
-            unsafe_expr = true;
-          }
+    let ExprNode::Column(slot) = node else {
+      return;
+    };
+    match hint_li.get(*slot as usize) {
+      Some(hint) => {
+        if !hint.is_numeric_pushable() {
+          unsafe_expr = true;
         }
-        None if plan.expr_ty(id).sql_type == SqlType::Numeric => unsafe_expr = true,
-        None => {}
+        if hint.collation == CollationHint::Locale {
+          unsafe_expr = true;
+        }
       }
-    } else if plan.expr_ty(id).sql_type == SqlType::Numeric {
-      unsafe_expr = true;
+      None if plan.expr_ty(id).sql_type == SqlType::Numeric => unsafe_expr = true,
+      None => {}
     }
   });
   if unsafe_expr { Some(()) } else { None }

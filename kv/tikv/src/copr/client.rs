@@ -27,7 +27,7 @@ use crate::{
 struct CoprDispatch<'a> {
   plan: &'a DagPlan,
   opt: CoprOpt,
-  dag_data: &'a [u8],
+  dag_data: Rc<[u8]>,
   out_field_li: &'a [FieldType],
   start_ts: u64,
   budget: TimeoutBudget,
@@ -40,7 +40,7 @@ impl CoprDispatch<'_> {
   /// Builds one backend request for the given tasks.
   fn request(&self, task_li: Vec<CoprTask>, paging_size: u64, single_region: bool) -> CoprReq {
     CoprReq {
-      dag_data: self.dag_data.to_vec(),
+      dag_data: Rc::clone(&self.dag_data),
       out_field_li: self.out_field_li.to_vec(),
       task_li,
       desc: self.desc,
@@ -110,8 +110,9 @@ impl<B: KvClient + 'static> CoprClient<B> {
     };
     let range = self.backend.keyspace().pack_range(run.begin, run.end);
     // Every backend decodes and executes the same protobuf plan, so a
-    // simulator can never diverge from the wire representation.
-    let dag_data = plan.to_dag_request().encode_to_vec();
+    // simulator can never diverge from the wire representation. The plan is
+    // encoded once per query and shared with every region round through `Rc`.
+    let dag_data: Rc<[u8]> = Rc::from(plan.to_dag_request().encode_to_vec());
     let mut out = CoprBatch {
       col_cnt: out_field_li.len(),
       raw_li: Vec::new(),
@@ -150,7 +151,7 @@ impl<B: KvClient + 'static> CoprClient<B> {
             &CoprDispatch {
               plan,
               opt,
-              dag_data: &dag_data,
+              dag_data: Rc::clone(&dag_data),
               out_field_li: &out_field_li,
               start_ts,
               budget,
@@ -186,7 +187,7 @@ impl<B: KvClient + 'static> CoprClient<B> {
           &CoprDispatch {
             plan,
             opt,
-            dag_data: &dag_data,
+            dag_data: Rc::clone(&dag_data),
             out_field_li: &out_field_li,
             start_ts,
             budget,
@@ -313,7 +314,8 @@ impl<B: KvClient + 'static> CoprClient<B> {
       run.out_field_li.clone()
     };
     let range = self.backend.keyspace().pack_range(run.begin, run.end);
-    let dag_data = plan.to_dag_request().encode_to_vec();
+    // Encode once; every page of the stream shares the same buffer.
+    let dag_data: Rc<[u8]> = Rc::from(plan.to_dag_request().encode_to_vec());
     let desc = plan.root.is_desc_index_scan();
     let disables_paging = plan.disables_paging();
     let size = if disables_paging || opt.paging_size == 0 {
@@ -345,6 +347,9 @@ impl<B: KvClient + 'static> CoprClient<B> {
   /// Dispatches a native `REQ_TYPE_ANALYZE` statistics request across matching regions.
   pub async fn execute_analyze(&self, run: AnalyzeRun<'_>) -> KvResult<CoprBatch> {
     let range = self.backend.keyspace().pack_range(run.begin, run.end);
+    // The statistics payload is encoded by the caller; share the same buffer
+    // across every region round instead of copying it per request.
+    let dag_data: Rc<[u8]> = Rc::from(run.analyze_data);
     let mut out: Option<CoprBatch> = None;
     let mut cursor = range.start.clone();
     while cursor < range.end {
@@ -365,7 +370,7 @@ impl<B: KvClient + 'static> CoprClient<B> {
       let single_region = route_li.len() == 1;
       let task_li: Vec<CoprTask> = route_li.iter().map(task_from).collect();
       let req = CoprReq {
-        dag_data: run.analyze_data.to_vec(),
+        dag_data: Rc::clone(&dag_data),
         out_field_li: Vec::new(),
         task_li,
         desc: false,

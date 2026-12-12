@@ -704,7 +704,7 @@ impl MockCluster {
     // simulator answers it with a native statistics payload of the addressed
     // table, matching the encoding TiKV returns.
     if req.req_type == REQ_TYPE_ANALYZE {
-      let analyze = tipb::AnalyzeReq::decode(req.dag_data.as_slice())
+      let analyze = tipb::AnalyzeReq::decode(req.dag_body())
         .map_err(|_| KvError::Coprocessor("malformed analyze request"))?;
       let empty: &[CoprRow] = &[];
       let row_li = analyze_table_id(req)
@@ -721,7 +721,7 @@ impl MockCluster {
       batch.raw_li.push(analyze_response(&analyze, row_li)?);
       return Ok(batch);
     }
-    let plan = DagPlan::from_dag_bytes(&req.dag_data)?;
+    let plan = DagPlan::from_dag_bytes(req.dag_body())?;
     let table_id = plan_table_id(&plan);
     let empty: &[CoprRow] = &[];
     let input_li = table_id

@@ -501,7 +501,7 @@ impl TiKvClient {
     let request = coprocessor::Request {
       context: Some(ctx),
       tp: req.req_type,
-      data: req.dag_data.clone(),
+      data: req.wire_dag_body(),
       range_li: copr_wire_range_li(head_range.start.clone(), head_range.end.clone()),
       is_cache_enabled: req.is_cache_enabled,
       cache_if_match_version: req.cache_if_match_version,

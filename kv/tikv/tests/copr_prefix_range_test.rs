@@ -356,7 +356,7 @@ fn spawn_capture_server(rt: &MockRuntime) -> TestResult<CaptureServer> {
 fn copr_req(task_li: Vec<CoprTask>, single_region: bool) -> CoprReq {
   let plan = DagPlan::table_scan(1024, Vec::new());
   CoprReq {
-    dag_data: plan.to_dag_request().encode_to_vec(),
+    dag_data: Rc::from(plan.to_dag_request().encode_to_vec()),
     out_field_li: Vec::new(),
     task_li,
     desc: false,

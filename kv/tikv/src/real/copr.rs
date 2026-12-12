@@ -224,7 +224,7 @@ impl TiKvClient {
       let call = coprocessor::Request {
         context: Some(coprocessor_hint(req)),
         tp: req.req_type,
-        data: req.dag_data.clone(),
+        data: req.wire_dag_body(),
         range_li: vec![coprocessor::KeyRange {
           start: if desc {
             region_lower.clone()
@@ -418,7 +418,7 @@ impl TiKvClient {
       let call = coprocessor::Request {
         context: Some(coprocessor_hint(req)),
         tp: req.req_type,
-        data: req.dag_data.clone(),
+        data: req.wire_dag_body(),
         range_li: vec![coprocessor::KeyRange {
           start: region_lower.clone(),
           end: region_end.clone(),

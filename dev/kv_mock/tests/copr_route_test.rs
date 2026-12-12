@@ -515,7 +515,7 @@ fn store_busy_body() -> TestResult {
     let mid = codec.pack_key(b"k020");
     let plan = DagPlan::table_scan(TABLE_ID, Vec::new());
     let req = CoprReq {
-      dag_data: plan.to_dag_request().encode_to_vec(),
+      dag_data: Rc::from(plan.to_dag_request().encode_to_vec()),
       out_field_li: Vec::new(),
       task_li: vec![
         CoprTask {

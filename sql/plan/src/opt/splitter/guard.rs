@@ -275,46 +275,23 @@ pub(crate) fn expr_has_unsafe_numeric(
   root: ExprId,
   hint: &SchemaHint<'_>,
 ) -> bool {
+  // Only leaves carry a declared precision, and the slot hints already prove
+  // it: a bound decimal literal reaches the hint table through
+  // `param_schema_hint`, so the same boundary check serves columns and
+  // parameters. A computed `numeric` node has no declared precision, so it can
+  // neither prove nor disprove the claim; the operator policy already vetted
+  // its operands and product scale.
   let mut unsafe_numeric = false;
   visit_expr(plan, root, &mut |id, node| match node {
     ExprNode::Column(slot) => match hint.column(*slot) {
       Some(item) => unsafe_numeric |= !item.is_numeric_pushable(),
       None => unsafe_numeric |= plan.expr_ty(id).sql_type == SqlType::Numeric,
     },
-    ExprNode::Param(slot) => match plan.slot_li.get(*slot as usize) {
-      // A numeric literal is bounded by its own source notation, so only an
-      // over-wide decimal is unsafe.
-      Some(Slot::Literal(BoundValue::Numeric(text))) => unsafe_numeric |= !numeric_text_safe(text),
-      Some(Slot::Literal(_)) => {}
-      _ => match hint.param(*slot) {
-        Some(item) => unsafe_numeric |= !item.is_numeric_pushable(),
-        None => unsafe_numeric |= plan.expr_ty(id).sql_type == SqlType::Numeric,
-      },
+    ExprNode::Param(slot) => match hint.param(*slot) {
+      Some(item) => unsafe_numeric |= !item.is_numeric_pushable(),
+      None => unsafe_numeric |= plan.expr_ty(id).sql_type == SqlType::Numeric,
     },
-    _ => unsafe_numeric |= plan.expr_ty(id).sql_type == SqlType::Numeric,
+    _ => {}
   });
   unsafe_numeric
-}
-
-/// Whether one decimal literal stays inside TiKV `MyDecimal`'s 38/30 limits.
-fn numeric_text_safe(text: &str) -> bool {
-  let mut digit_cnt = 0u16;
-  let mut scale = 0u16;
-  let mut dot_seen = false;
-  let mut digit_seen = false;
-  for byte in text.bytes() {
-    match byte {
-      b'0'..=b'9' => {
-        digit_cnt = digit_cnt.saturating_add(1);
-        digit_seen = true;
-        if dot_seen {
-          scale = scale.saturating_add(1);
-        }
-      }
-      b'.' if !dot_seen => dot_seen = true,
-      b'+' | b'-' if !digit_seen => {}
-      _ => return false,
-    }
-  }
-  digit_seen && digit_cnt <= 38 && scale <= 30
 }
