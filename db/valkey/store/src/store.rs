@@ -302,20 +302,23 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     meta_key(self.tenant_id, self.phys_db.get(), key)
   }
 
-  /// Pins the metadata row of one container with a shared lock.
+  /// Pins the metadata row of one container with an exclusive lock.
   ///
   /// External-row writers (`HSET`/`HDEL`/`SADD`/`SREM`/`SPOP`/`ZADD`/`ZREM`/
-  /// `LSET`/AutoID) do not rewrite the metadata row, so without this lock a
-  /// concurrent `DEL` or lazy expiry could delete the row and strand the rows
-  /// they commit. Shared holders of one container coexist, while an exclusive
-  /// metadata delete still conflicts. The contention domain is one container,
-  /// never the database map: the write-transaction fence no longer stages a
-  /// shared lock on `SYS_VALKEY_DB_MAP`, so writers of different keys proceed
-  /// independently.
+  /// `LSET`/AutoID) do not rewrite the metadata row of a sharded container, so
+  /// without this lock a concurrent `DEL` or lazy expiry could delete the row
+  /// and strand the rows they commit. The lock mutation makes the prewrite
+  /// reject the write on a newer metadata version or a competing lock, so the
+  /// conflict surfaces as a transaction conflict instead of a dropped version.
+  ///
+  /// The lock is exclusive on purpose: `pingcap/tikv:v9.0.0-beta.1` rejects
+  /// `Op::SharedLock`, and a shared lock would force every external write into
+  /// two-phase commit. The contention domain stays one container, never the
+  /// database map: writers of different keys take distinct metadata rows.
   pub fn share_meta(&self, key: &[u8], mutation_li: &mut Vec<MutationEntry>) {
     let meta_key = self.meta_key_of(key);
     if !mutation_li.iter().any(|entry| entry.key == meta_key) {
-      mutation_li.push(MutationEntry::shared_lock(&meta_key));
+      mutation_li.push(MutationEntry::lock(&meta_key));
     }
   }
 
