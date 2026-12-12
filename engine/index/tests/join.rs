@@ -5,8 +5,8 @@ use std::error;
 use anydb_base::{ColId, Datum, IndexId, KeyBound, OwnedDatum, TenantId, TimeoutBudget};
 use anydb_catalog::IndexState;
 use anydb_index::{
-  Handle, IndexEntry, IndexJoinRow, IndexNestedLoopJoin, IndexSpec, Maintainer, Row, ScalarValue,
-  write_reorg_batch,
+  Error, Handle, IndexEntry, IndexJoinRow, IndexNestedLoopJoin, IndexSpec, Maintainer, Row,
+  ScalarValue, write_reorg_batch,
 };
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use hio::MockRuntime;
@@ -184,7 +184,7 @@ fn equality_range_scans_only_matching_entries_in_kv() -> TestResult {
     ] {
       let mutation = maintainer
         .backfill(&composite_row(id, name), &Handle::Int(handle))?
-        .ok_or(anydb_index::Error::CorruptEntry("missing mutation"))?;
+        .ok_or(Error::CorruptEntry("missing mutation"))?;
       mutation_li.push(mutation);
     }
     let start_ts = cluster.tso_one();
@@ -192,13 +192,11 @@ fn equality_range_scans_only_matching_entries_in_kv() -> TestResult {
 
     let range = spec
       .equality_range(&[Datum::Int8(7)])?
-      .ok_or(anydb_index::Error::CorruptEntry("missing range"))?;
+      .ok_or(Error::CorruptEntry("missing range"))?;
     let (begin, end) = match (&range.begin, &range.end) {
       (KeyBound::Included(begin), KeyBound::Excluded(end)) => (begin.clone(), end.clone()),
       _ => {
-        return Err(anydb_index::Error::CorruptEntry(
-          "unexpected equality range",
-        ));
+        return Err(Error::CorruptEntry("unexpected equality range"));
       }
     };
     let packed = codec.pack_range(&begin, &end);
