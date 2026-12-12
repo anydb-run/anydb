@@ -12,7 +12,7 @@ use anydb_valkey_lua::{
   Error as LuaError, FcallArgs, FunctionRegistry, LuaHost, LuaValue, LuaVm, Result as LuaResult,
   ScriptReply, ScriptStore, bind_args, error_table,
 };
-use anydb_valkey_proto::{CmdArg, RespVersion};
+use anydb_valkey_proto::{CmdArg, MAX_DEPTH, RespVersion};
 use anydb_valkey_store::Error as StoreError;
 use hio::{RemoteWake, sync::AbortToken};
 
@@ -60,6 +60,45 @@ impl LuaHost for FunctionLoadHost {
   }
   fn log(&mut self, _level: i32, _msg: &[u8]) {}
 }
+/// Rewrites every RESP2 null shape into the single RESP3 null reply.
+///
+/// A default script keeps RESP2 value semantics, so a `false` result arrives as
+/// `NullBulk`; the wire dialect still has to emit `_` when the client negotiated
+/// RESP3, which removed both the null bulk and the null array frame.
+fn resp3_null_upgrade(reply: &mut ScriptReply, depth: usize) {
+  if depth > MAX_DEPTH {
+    return;
+  }
+  match reply {
+    ScriptReply::NullBulk | ScriptReply::NullArray => *reply = ScriptReply::Null,
+    ScriptReply::Array(item_li) | ScriptReply::Set(item_li) => {
+      for item in item_li {
+        resp3_null_upgrade(item, depth + 1);
+      }
+    }
+    ScriptReply::Map(pair_li) => {
+      for (key, value) in pair_li {
+        resp3_null_upgrade(key, depth + 1);
+        resp3_null_upgrade(value, depth + 1);
+      }
+    }
+    _ => {}
+  }
+}
+
+/// Projects one script result with the script dialect, then the session dialect.
+fn script_reply(
+  value: &LuaValue,
+  script_ver: RespVersion,
+  session_ver: RespVersion,
+) -> ScriptReply {
+  let mut reply = value.to_reply(script_ver);
+  if session_ver == RespVersion::Resp3 {
+    resp3_null_upgrade(&mut reply, 0);
+  }
+  reply
+}
+
 /// Async host bridge exposing [`ValkeyServer`]'s store to Lua scripts.
 struct ServerLuaHost<'a, B: KvClient + 'static, W: RemoteWake> {
   server: &'a ValkeyServer<B, W>,
@@ -518,7 +557,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     ))
     .await
     {
-      Ok(val) => val.to_reply(vm.resp_version()),
+      Ok(val) => script_reply(&val, vm.resp_version(), session.version),
       Err(err) => lua_err_reply(&err),
     };
     session.add_logical_byte(logical_byte.get());
@@ -632,7 +671,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       Err(err) => return lua_err_reply(&err),
     };
     let reply = match Box::pin(vm.execute(&proto, abort)).await {
-      Ok(val) => val.to_reply(vm.resp_version()),
+      Ok(val) => script_reply(&val, vm.resp_version(), session.version),
       Err(err) => lua_err_reply(&err),
     };
     session.add_logical_byte(logical_byte.get());

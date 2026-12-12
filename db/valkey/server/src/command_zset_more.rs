@@ -14,7 +14,7 @@ use crate::{
     parse_i64, parse_lex_bound, parse_mpop, parse_positive_count, parse_score_bound,
     parse_zset_side, store_err, syntax_err,
   },
-  command_zset::wake_pop_waiter,
+  command_zset::{put_zset_pair_li, wake_pop_waiter},
   error::Result,
   reply::ReplySink,
   store_ctx::StoreCtx,
@@ -205,7 +205,7 @@ async fn cmd_zpop<B: KvClient + 'static>(
   match res {
     Ok(item_li) => {
       subtract_item_li(ctx, &item_li);
-      put_item_score_li(sink, item_li)
+      put_zset_pair_li(sink, item_li)
     }
     Err(err) => store_err(sink, err),
   }
@@ -276,16 +276,11 @@ async fn cmd_zrandmember<B: KvClient + 'static>(
     }
     Ok(ZRandMember::ItemList(item_li)) => {
       if with_score {
-        let mut out = Vec::with_capacity(item_li.len().saturating_mul(2));
-        for item in item_li {
-          out.push(item.member);
-          out.push(format_f64(item.score).into_bytes());
-        }
-        sink.bulk_li(out)?;
+        put_zset_pair_li(sink, item_li)
       } else {
         sink.bulk_li(item_li.into_iter().map(|item| item.member).collect())?;
+        Ok(true)
       }
-      Ok(true)
     }
     Err(err) => store_err(sink, err),
   }
@@ -373,7 +368,7 @@ async fn cmd_algebra_read<B: KvClient + 'static>(
   match res {
     Ok(item_li) => {
       if with_score {
-        put_item_score_li(sink, item_li)
+        put_zset_pair_li(sink, item_li)
       } else {
         sink.bulk_li(item_li.into_iter().map(|item| item.member).collect())?;
         Ok(true)
