@@ -3,7 +3,7 @@
 use core::{cell::Cell, error, fmt::Debug, net::SocketAddr, str::from_utf8};
 use std::{rc::Rc, thread::Builder};
 
-use anydb::{AnyDbConfig, PgTenantAuth};
+use anydb::{AnyDbConfig, PgTenantAuth, cluster::LocalAbortHook};
 use anydb_base::{DatabaseId, NodeId, TenantId, TimeoutBudget, TimeoutCeiling};
 use anydb_cli::{
   cfg::SslMode,
@@ -11,13 +11,13 @@ use anydb_cli::{
 };
 use anydb_engine_spi::RawConn;
 use anydb_kv_mock::MockCluster;
-use anydb_net::{ListenerCfg, NetListener, Shutdown, TlsMode};
+use anydb_net::{CancelRegistry, ListenerCfg, NetListener, Shutdown, TlsMode};
 use anydb_pg_net::{Endpoint, Listener, NetCfg, PgStream, StreamCfg, dial};
 use anydb_pg_proto::{
   BeMessage, ClientExchange, FeMessage, FeStartupPacket, ProtocolVersion, SCRAM_SHA_256,
   SaslInitialResponse, SaslResponse, ServerSecret, StartupParamBuilder,
 };
-use anydb_pg_server::ServerCfg;
+use anydb_pg_server::{IdleSweepSlot, ServerCfg, idle_cancel_map};
 use anydb_srv::admin::{MetricsSnapshot, route_with_health};
 use hio::{
   Either,
@@ -126,6 +126,16 @@ pub(crate) async fn start_cluster_with(server_cfg: ServerCfg) -> Result<HaCluste
     .ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
     .await
     .map_err(err_str)?;
+  // Publish both node leases so a superuser can address a peer by its
+  // cluster-wide broadcast pid.
+  engine_a
+    .publish_node_lease(TimeoutBudget::empty())
+    .await
+    .map_err(err_str)?;
+  engine_b
+    .publish_node_lease(TimeoutBudget::empty())
+    .await
+    .map_err(err_str)?;
   let a = start_peer(
     Rc::clone(&engine_a),
     cluster.clone(),
@@ -155,8 +165,23 @@ async fn start_peer(
   let addr = listener.tcp_addr().map_err(err_str)?;
   let stop = Shutdown::new();
   let auth = PgTenantAuth::new(Rc::clone(&engine), 0, Some(TENANT)).map_err(err_str)?;
-  let server =
-    MockServer::new(server_cfg, auth, None, hook(Rc::clone(&engine))).map_err(err_str)?;
+  // Mirror the production worker wiring: the engine hook shares the wire
+  // registry, the parked-cancel table and the sweep waker with the server.
+  let registry = CancelRegistry::new().map_err(err_str)?;
+  let idle_cancel = idle_cancel_map();
+  let idle_sweep = IdleSweepSlot::default();
+  engine.register_local_abort_hook(
+    0,
+    LocalAbortHook::new(
+      registry.clone(),
+      Rc::clone(&idle_cancel),
+      idle_sweep.clone(),
+    ),
+  );
+  let server = MockServer::new(server_cfg, auth, None, hook(Rc::clone(&engine)))
+    .map_err(err_str)?
+    .with_cancel_registry(registry)
+    .with_idle_cancel(idle_cancel, idle_sweep);
   let opener = opener(Rc::clone(&engine), cluster);
   let server_stop = stop.clone();
   spawn_local(async move {

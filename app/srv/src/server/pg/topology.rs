@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use anydb::cluster::EmbedClusterHook;
+use anydb::cluster::{EmbedClusterHook, PeerDbReq};
 use anydb_base::EngineKind;
 use anydb_catalog::CatalogInvalidation;
 use anydb_net::{CancelHub, CancelPort, CancelRegistry, PID_CORE_CNT, Shutdown};
@@ -13,7 +13,7 @@ use hio::chan::{MAsyncRx, mpmc};
 
 use super::{
   opener::TikvOpener,
-  worker::{PeerDbBus, PeerDbReq, WorkerCtx, auth_of, net_cfg, serve_worker, tls_listener_cfg},
+  worker::{PeerDbBus, WorkerCtx, auth_of, net_cfg, serve_worker, tls_listener_cfg},
 };
 use crate::{
   admin::http::AdminState,

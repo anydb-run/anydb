@@ -18,12 +18,13 @@ use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_kv_mock::MockTiKvClient;
 use anydb_net::pid_node_id;
 use anydb_pg_engine::{
-  EmbedSqlSession, EngineCtx, PgTenantAuth, RuntimeInvalidation, cluster::IdleDbAction,
+  EmbedSqlSession, EngineCtx, PgTenantAuth, RuntimeInvalidation,
+  cluster::{IdleDbAction, PeerDbHook, PeerDbReq},
 };
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;
 use anydb_sysview::{Error, SetvalRequest};
-use hio::{MockRuntime, chan::mpmc, join, time::sleep};
+use hio::{MockRuntime, chan::mpmc, join, spawn_local, time::sleep};
 use hio_sync::AbortSource;
 use pl_sql::{cell_str, exec_all, exec_err};
 use support::SimEngine;
@@ -766,19 +767,23 @@ fn drop_database_force_invokes_peer_core_hook_and_non_force_blocks_on_peer_sessi
     let terminate_calls = Rc::new(Cell::new(0_usize));
     let hook_active = Rc::clone(&peer_active);
     let hook_calls = Rc::clone(&terminate_calls);
-    f.engine.set_peer_db_hook(Rc::new(move |_tid, _db, action| {
-      let (tx, rx) = mpmc::bounded_async::<usize>(1);
-      let reply = match action {
-        IdleDbAction::Count => usize::from(hook_active.get()),
-        IdleDbAction::Terminate => {
-          hook_calls.set(hook_calls.get() + 1);
-          hook_active.set(false);
-          0
+    let (peer_tx, peer_rx) = mpmc::bounded_async::<PeerDbReq>(4);
+    f.engine.set_peer_db_hook(PeerDbHook::new(vec![peer_tx]));
+    spawn_local(async move {
+      while let Ok(req) = peer_rx.recv().await {
+        let reply = match req.action {
+          IdleDbAction::Count => usize::from(hook_active.get()),
+          IdleDbAction::Terminate => {
+            hook_calls.set(hook_calls.get() + 1);
+            hook_active.set(false);
+            0
+          }
+        };
+        if req.reply.try_send(reply).is_err() {
+          log::debug!("peer database reply lost");
         }
-      };
-      let _ = tx.try_send(reply);
-      Some((1, rx))
-    }));
+      }
+    });
 
     assert_eq!(
       exec_err(&mut f.admin, "DROP DATABASE peer_db").await?,

@@ -78,7 +78,7 @@ pub(crate) use util::{overload_match_score, seed_oid};
 use crate::{
   auth::{EmbedTenantPlane, TenantSnapshot},
   catalog_store::{self, LoadedDb},
-  cluster::{ClusterViewState, IdleDbHookFn, PeerDbHookFn, SessionActivity},
+  cluster::{ClusterViewState, LocalAbortHook, PeerDbHook, SessionActivity},
   plugin_host::EmbedPluginHost,
   repl::EmbedReplBackend,
   sql::EmbedTable,
@@ -380,9 +380,6 @@ type InvalidationTx = MAsyncTx<mpmc::Ring<CatalogInvalidation>>;
 /// Lazy load state of every database a session touched.
 type DbStateMap = HashMap<(TenantId, DatabaseId), DbState>;
 type SubAbortMap = HashMap<(TenantId, DatabaseId, LocalHipStr<'static>), (u64, AbortSource)>;
-type LocalAbortHook = RefCell<Option<Rc<dyn Fn(u32)>>>;
-type LocalIdleDbHook = RefCell<Option<IdleDbHookFn>>;
-type PeerDbHook = RefCell<Option<PeerDbHookFn>>;
 
 /// Lazy load state and invalidation epochs of one `(tenant_id, db_id)`.
 #[derive(Debug, Clone, Copy, Default)]
@@ -507,12 +504,13 @@ pub struct EngineCtx<B: KvClient = TiKvClient> {
   pub(crate) cancel_map: RefCell<HashMap<u32, CancelReg>>,
   /// Reason of the latest cancel signal delivered to each local backend.
   pub(crate) cancel_reason_map: RefCell<HashMap<u32, CancelReason>>,
-  /// Wire-level abort callback notifying the host server's cancel registry.
-  pub(crate) local_abort_hook: LocalAbortHook,
-  /// Wire-level callback counting or terminating parked idle DB connections.
-  pub(crate) local_idle_db_hook: LocalIdleDbHook,
-  /// Multi-core callback counting or terminating sibling-core DB sessions.
-  pub(crate) peer_db_hook: PeerDbHook,
+  /// Wire-level abort state of every worker core bound to this engine.
+  ///
+  /// Entries are keyed by worker core, so a sibling worker registering its
+  /// listener state never replaces another worker's registration.
+  pub(crate) local_abort_hook: RefCell<HashMap<usize, LocalAbortHook>>,
+  /// Multi-core broadcast bus of this node.
+  pub(crate) peer_db_hook: RefCell<Option<PeerDbHook>>,
   /// Per-core replay buffer shared by every session of this core.
   ///
   /// Values are reserved from the cluster-global `SYS_AUTOID` allocator; the

@@ -12,7 +12,8 @@ mod keyspace;
 mod safepoint;
 
 pub use cdc::{
-  CdcFeedSpi, CdcOpen, GrpcFeed, RuntimeCdcFeed, coalesce_batch_invalidation_li, sys_meta_cfg,
+  CdcFeedSpi, CdcOpen, GrpcFeed, RuntimeCdcFeed, coalesce_batch_invalidation_li, reopen_feed,
+  sys_meta_cfg,
 };
 pub use cluster::{
   ClusterRuntimeOf, CoreClusterRuntime, CoreTenantPlane, KeyspaceSetOf, unique_node_id,
