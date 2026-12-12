@@ -29,7 +29,7 @@ anydb_valkey_queue.workspace = true
 anydb_valkey_repl.workspace = true
 anydb_valkey_search.workspace = true
 anydb_valkey_store.workspace = true
-getrandom = "0.4.4"
+getrandom = "0.4.3"
 hio = { workspace = true, features = ["tcp", "tls", "sync"] }
 hio_buf.workspace = true
 hio_mesh.workspace = true
