@@ -779,5 +779,11 @@ fn resync_actions_advance_the_checkpoint() {
       .expect("continue");
     assert_eq!(applier.checkpoint().repl_id, [b'b'; 40]);
     assert_eq!(applier.checkpoint().offset, 77);
+    // The stream loop records the consumed byte count after every applied
+    // batch, and a replayed older offset can never rewind the checkpoint.
+    applier.advance(99);
+    assert_eq!(applier.checkpoint().offset, 99);
+    applier.advance(50);
+    assert_eq!(applier.checkpoint().offset, 99);
   });
 }

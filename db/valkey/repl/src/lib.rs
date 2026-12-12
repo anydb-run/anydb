@@ -45,7 +45,8 @@ pub use inbound::{
 };
 pub use outbound::{OutboundCfg, ValkeyCdcEncoder};
 pub use psync::{
-  MAX_REPL_ARG_BYTES, OutboundRepl, ReplCfg, ReplReply, ReplScope, ReplSession, Replica, ResyncPlan,
+  MAX_REPL_ARG_BYTES, MAX_REPLICA_ADDRESS_BYTES, OutboundRepl, ReplCfg, ReplReply, ReplScope,
+  ReplSession, Replica, ResyncPlan,
 };
 pub use rdb::{
   Crc64, DEFAULT_RDB_BUFFER_BYTES, DEFAULT_RDB_CHUNK_BYTES, DEFAULT_RDB_ELEMENT_CNT,

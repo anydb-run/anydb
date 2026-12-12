@@ -72,6 +72,9 @@ pub trait InboundSink {
 
   /// Resumes the stream, optionally rotating the replication identifier.
   fn resume_stream(&mut self, repl_id: Option<[u8; REPL_ID_LEN]>);
+
+  /// Advances the durable checkpoint to the last applied upstream offset.
+  fn advance(&mut self, offset: u64);
 }
 
 impl<S: InboundSink> ReplicaApply for S {
@@ -89,6 +92,10 @@ impl<S: InboundSink> ReplicaApply for S {
         Ok(())
       }
     }
+  }
+
+  fn advance(&mut self, offset: u64) {
+    InboundSink::advance(self, offset);
   }
 }
 
@@ -664,6 +671,12 @@ impl<B: KvClient> InboundSink for ValkeyStoreApply<B> {
     if let Some(repl_id) = repl_id {
       self.checkpoint.repl_id = repl_id;
     }
+  }
+
+  fn advance(&mut self, offset: u64) {
+    // The checkpoint only moves forward, so a replayed older offset can never
+    // rewind the position a reconnect resumes from.
+    self.checkpoint.offset = self.checkpoint.offset.max(offset);
   }
 }
 
