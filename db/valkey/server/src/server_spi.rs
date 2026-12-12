@@ -222,11 +222,11 @@ impl<B: KvClient + 'static, W: RemoteWake> ProtocolServerSpi for ValkeyServer<B,
             Either::Right(result) => result,
           },
         }
-      } else if conn.session.subscribed {
-        // A subscribed connection is never a clean idle one, so a publish that
-        // targets it has to interrupt the read instead of waiting for the next
-        // command, otherwise the push would sit in the outbox forever.
-        let wake = self.await_push(&conn.session);
+      } else if conn.session.subscribed || conn.session.monitor.is_some() {
+        // A subscribed or monitoring connection is never a clean idle one, so
+        // a push has to interrupt the read instead of waiting for the next
+        // command, otherwise the frame would sit in the outbox forever.
+        let wake = self.await_outbound(&conn.session);
         match select(
           await_either_abort(&abort, &kill_tok),
           select(conn.wire.read_command(), wake),
@@ -292,7 +292,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ProtocolServerSpi for ValkeyServer<B,
         });
         let cpu_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         cpu_total = cpu_total.saturating_add(cpu_us);
-        self.record_command(cpu_us);
+        self.record_command(&conn.session, &arg_li, cpu_us);
         self.active.sync(&conn.session);
         if let Some(lease) = conn.session.lease.take() {
           if conn.id != 0 {

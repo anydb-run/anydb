@@ -486,11 +486,15 @@ async fn exec_server_cmd<B: KvClient + 'static>(
       sink.error_body(b"ERR unknown CONFIG subcommand")?;
       return Ok(true);
     }
-    let match_db = pat.eq_ignore_ascii_case(b"databases") || pat == b"*";
+    let all = pat == b"*";
+    let match_db = all || pat.eq_ignore_ascii_case(b"databases");
+    let match_memory = all || pat.eq_ignore_ascii_case(b"maxmemory");
+    let match_policy = all || pat.eq_ignore_ascii_case(b"maxmemory_policy");
+    let len = usize::from(match_db) + usize::from(match_memory) + usize::from(match_policy);
     if sink.version() == RespVersion::Resp3 {
-      sink.map_len(usize::from(match_db))?;
+      sink.map_len(len)?;
     } else {
-      sink.array_len(if match_db { 2 } else { 0 })?;
+      sink.array_len(len * 2)?;
     }
     if match_db {
       sink.bulk(Some(b"databases"))?;
@@ -501,6 +505,14 @@ async fn exec_server_cmd<B: KvClient + 'static>(
         let mut buf = ItoaBuffer::new();
         sink.bulk(Some(buf.format(max_databases).as_bytes()))?;
       }
+    }
+    if match_memory {
+      sink.bulk(Some(b"maxmemory"))?;
+      sink.bulk(Some(b"0"))?;
+    }
+    if match_policy {
+      sink.bulk(Some(b"maxmemory_policy"))?;
+      sink.bulk(Some(b"noeviction"))?;
     }
     sink.end()?;
     return Ok(true);

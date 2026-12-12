@@ -46,6 +46,7 @@ mod hash_ttl;
 mod hll;
 mod hll_command;
 mod hook;
+mod introspect;
 mod json;
 mod key;
 mod keyspace;
@@ -103,6 +104,7 @@ pub use hash_scan::{
 };
 pub use hll::{HLL_DENSE_BYTES, HLL_ENC_DENSE, HLL_ENC_SPARSE, HLL_REG_CNT, HLL_SPARSE_MAX_BYTES};
 pub use hook::{NoHook, TxnHook};
+pub use introspect::{MEMORY_SAMPLE_DEFAULT, MEMORY_SAMPLE_MAX, ObjectInfo};
 pub use json::{JSON_ENC_CHUNKED, JSON_ENC_INLINE, JSON_INLINE_MAX_BYTES, JsonBlobStore, JsonEdit};
 pub use key::{
   ByteRange, COUNTER_SHARD_CNT, INLINE_MAX_ITEMS, JSON_TYPE_NAME, KEY_HASH_LEN, KeyValue,

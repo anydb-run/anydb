@@ -24,7 +24,10 @@ use anydb_valkey_store::{
 };
 use ihash::{HashMap, HashMapExt};
 
-use crate::{search_hook::SearchHook, store_ctx::BlockedGuard, wake::pump_queue_wake};
+use crate::{
+  command_key_meta::KeyAccess, search_hook::SearchHook, store_ctx::BlockedGuard,
+  wake::pump_queue_wake,
+};
 
 /// Per-tenant Lua function registry and `EVAL` script cache.
 #[derive(Default)]
@@ -226,6 +229,8 @@ pub struct ValkeyBackend<B: KvClient + 'static> {
   /// Producer handles of the other worker cores.
   wake_fanout: Vec<KeyWakeHandle<'static>>,
   pub(crate) blocked_client: Cell<usize>,
+  /// Bounded last-access clock of the keys read by this core.
+  pub(crate) key_access: RefCell<KeyAccess>,
 }
 
 impl<B: KvClient + 'static> ValkeyBackend<B> {
@@ -247,6 +252,7 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
       wake_inbox: None,
       wake_fanout: Vec::new(),
       blocked_client: Cell::new(0),
+      key_access: RefCell::new(KeyAccess::new()),
     }
   }
 

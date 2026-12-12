@@ -13,7 +13,7 @@
 use core::result::Result as CoreResult;
 use std::time::Instant;
 
-use anydb_base::{DatabaseId, Error as BaseError, GuardedError, TimeoutBudget, guarded};
+use anydb_base::{DatabaseId, Error as BaseError, GuardedError, TimeoutBudget, guarded, now_ms};
 use anydb_kv::KvClient;
 use anydb_valkey_proto::{
   CmdArg, CmdArgList, CoreCmd, Error as ProtoError, RespVersion, SelectDb, command_spec_sub,
@@ -23,6 +23,7 @@ use anydb_valkey_store::Error as StoreError;
 use hio::RemoteWake;
 use hio_buf::LocalBufMut;
 use hio_sync::AbortToken;
+use hipstr::LocalHipStr;
 
 use crate::{
   acl::{AclCatFlags, Deny, DenyReason, command_category_li, command_has_sub},
@@ -128,6 +129,11 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     let Some(name) = list.name() else {
       return Ok(SessionControl::Continue);
     };
+    session.last_cmd_ms = now_ms();
+    session.current_cmd = current_command(name, &list);
+    if !session.in_multi {
+      self.monitor_feed(session, list.arg_li());
+    }
     if name.eq_ignore_ascii_case(b"QUIT") {
       put_ok(out)?;
       return Ok(SessionControl::Close);
@@ -226,6 +232,9 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     session.add_usage(0, read_op, write_op, 0);
     let version = session.version;
     session.pubsub.drain(version, out)?;
+    if let Some(monitor) = &session.monitor {
+      monitor.drain(out)?;
+    }
     Ok(control)
   }
 
@@ -289,6 +298,19 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     abort: &AbortToken,
   ) -> Result<SessionControl> {
     let Parsed { name, core, list } = parsed;
+    if name.eq_ignore_ascii_case(b"SLOWLOG") {
+      return self.cmd_slowlog(list.rest(), out);
+    }
+    if name.eq_ignore_ascii_case(b"MONITOR") {
+      if list.len() != 1 {
+        put_arity_error(out, name)?;
+        return Ok(SessionControl::Continue);
+      }
+      return self.cmd_monitor(session, out);
+    }
+    // Record every key this invocation names before the store sees it, so
+    // `OBJECT IDLETIME` observes the access clock of the current core.
+    self.touch_command_keys(session, name, list);
     if is_pubsub_command(name) {
       return self.cmd_pubsub(session, name, list, out).await;
     }
@@ -407,6 +429,9 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     let Some(name) = list.name() else {
       return Ok(SessionControl::Continue);
     };
+    session.last_cmd_ms = now_ms();
+    session.current_cmd = current_command(name, &list);
+    self.monitor_feed(session, list.arg_li());
     if name.eq_ignore_ascii_case(b"QUIT") {
       put_ok(out)?;
       return Ok(SessionControl::Close);
@@ -530,6 +555,18 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     }
     Ok(SessionControl::Continue)
   }
+}
+
+/// Lowercase command text shown by `CLIENT INFO`, including its subcommand.
+fn current_command(name: &[u8], list: &CmdArgList<'_>) -> Option<LocalHipStr<'static>> {
+  let mut text = String::from_utf8_lossy(name).to_ascii_lowercase();
+  if command_has_sub(name)
+    && let Some(sub) = list.rest().first()
+  {
+    text.push('|');
+    text.push_str(&String::from_utf8_lossy(sub.as_bytes()).to_ascii_lowercase());
+  }
+  Some(LocalHipStr::from(text))
 }
 
 /// Whether `name` does not read or mutate a tenant logical database.

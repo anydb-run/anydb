@@ -11,6 +11,7 @@ use anydb_valkey_store::{
 use ihash::{HashSet, HashSetExt};
 
 use crate::{
+  command_key_meta::{cmd_dump, cmd_memory, cmd_object, cmd_restore},
   command_store::{
     DB_INDEX_RANGE, arity_err, cursor_decode, cursor_text, integer_reply, open, open_hook,
     parse_i64, parse_positive_count, queue_err, store_err, syntax_err,
@@ -206,6 +207,18 @@ pub(crate) async fn exec_key_cmd<B: KvClient + 'static>(
   }
   if name.eq_ignore_ascii_case(b"MOVE") {
     return cmd_move(ctx, arg_li, sink).await;
+  }
+  if name.eq_ignore_ascii_case(b"OBJECT") {
+    return cmd_object(ctx, arg_li, sink).await;
+  }
+  if name.eq_ignore_ascii_case(b"MEMORY") {
+    return cmd_memory(ctx, arg_li, sink).await;
+  }
+  if name.eq_ignore_ascii_case(b"DUMP") {
+    return cmd_dump(ctx, arg_li, sink).await;
+  }
+  if name.eq_ignore_ascii_case(b"RESTORE") {
+    return cmd_restore(ctx, arg_li, sink).await;
   }
   Ok(false)
 }
