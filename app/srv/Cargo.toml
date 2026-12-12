@@ -20,10 +20,7 @@ pg = [
   "anydb/pg",
   "dep:anydb_catalog",
   "dep:anydb_kv",
-  "dep:anydb_engine_spi",
   "dep:anydb_pg_net",
-  "dep:anydb_pg_proto",
-  "dep:anydb_pg_repl",
   "dep:anydb_pg_server",
   "dep:anydb_plugin",
   "dep:anydb_plugin_spi",
@@ -78,21 +75,17 @@ hio = { workspace = true, features = [
   "ext",
   "http1"
 ] }
-hio_req.workspace = true
 clap_args = "0.1.9"
 log = "0.4.35"
 anydb = { workspace = true, default-features = false }
 anydb_base.workspace = true
 anydb_catalog = { workspace = true, optional = true }
-anydb_engine_spi = { workspace = true, optional = true }
 anydb_kv = { workspace = true, optional = true }
 anydb_mariadb_server = { workspace = true, optional = true, default-features = false }
 anydb_net.workspace = true
 anydb_valkey_server = { workspace = true, optional = true }
 anydb_usage.workspace = true
 anydb_pg_net = { workspace = true, optional = true }
-anydb_pg_proto = { workspace = true, optional = true }
-anydb_pg_repl = { workspace = true, optional = true }
 anydb_pg_server = { workspace = true, optional = true }
 anydb_tenant = { workspace = true, optional = true }
 anydb_plugin = { workspace = true, default-features = false, optional = true }
@@ -104,8 +97,11 @@ thiserror = "2.0.21"
 
 [dev-dependencies]
 anydb_cli.workspace = true
+anydb_engine_spi = { workspace = true, features = ["server"] }
 anydb_kv.workspace = true
 anydb_kv_mock.workspace = true
+anydb_pg_proto.workspace = true
+anydb_pg_repl.workspace = true
 anydb_runtime_mock.workspace = true
 hio = { workspace = true, features = ["mock"] }
 

@@ -57,6 +57,7 @@ fn client_cfg(material: &CertMaterial, alpn_li: Vec<Vec<u8>>) -> ClientConfig {
   let mut root = RootCertStore::empty();
   let _ = root.add(material.cert.clone());
   let mut cfg = anydb_net::client_config_builder()
+    .expect("client TLS configuration")
     .with_root_certificates(root)
     .with_no_client_auth();
   cfg.alpn_protocols = alpn_li;
@@ -251,6 +252,7 @@ async fn rejects_userspace_tls_dehydration_with_buffered_plaintext() -> io::Resu
   // Traffic-secret extraction is what lets kTLS take record protection over,
   // so a configuration without it keeps every platform on userspace TLS.
   let mut server_cfg = anydb_net::server_config_builder()
+    .expect("server TLS configuration")
     .with_no_client_auth()
     .with_single_cert(
       vec![CertificateDer::from(mat.cert_der.clone())],

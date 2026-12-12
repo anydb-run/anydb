@@ -171,6 +171,7 @@ fn client_cfg(cert_der: &[u8]) -> ClientConfig {
     .add(CertificateDer::from(cert_der.to_vec()))
     .expect("trust anchor");
   anydb_net::client_config_builder()
+    .expect("client TLS configuration")
     .with_root_certificates(root)
     .with_no_client_auth()
 }

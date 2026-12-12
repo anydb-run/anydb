@@ -19,6 +19,7 @@ fn client_cfg(cert: Vec<u8>) -> ClientConfig {
     .add(CertificateDer::from(cert))
     .expect("trusted certificate");
   anydb_net::client_config_builder()
+    .expect("client TLS configuration")
     .with_root_certificates(root)
     .with_no_client_auth()
 }

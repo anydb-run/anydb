@@ -2,6 +2,7 @@
 
 use std::rc::Rc;
 
+use anydb_base::crypto::sha1;
 use anydb_valkey_proto::RespVersion;
 
 use super::{arg, bytes_arg, number_arg};
@@ -9,9 +10,8 @@ use crate::{
   Error, Result,
   builtin::Native,
   host::LuaHost,
-  registry::Registration,
+  registry::{Registration, hex_encode},
   rt::{Key, TableRef, Thread, Value},
-  sha1,
   value::{LuaKey, LuaTable, LuaValue},
   vm::Ctx,
 };
@@ -79,7 +79,7 @@ pub(super) fn invoke<H: LuaHost>(
     }
     Native::RedisSha1Hex => {
       let raw = bytes_arg(arg_li, 0)?;
-      vec![Value::Str(Rc::from(sha1::hex(&raw)))]
+      vec![Value::Str(Rc::from(hex_encode(&sha1(&raw))))]
     }
     Native::RedisErrorReply => vec![reply_table(b"err", &bytes_arg(arg_li, 0)?)],
     Native::RedisStatusReply => vec![reply_table(b"ok", &bytes_arg(arg_li, 0)?)],

@@ -61,6 +61,7 @@ fn client_cfg(material: &Material) -> ClientConfig {
   let mut root = RootCertStore::empty();
   root.add(material.cert.clone()).expect("trust anchor");
   anydb_net::client_config_builder()
+    .expect("client TLS configuration")
     .with_root_certificates(root)
     .with_no_client_auth()
 }

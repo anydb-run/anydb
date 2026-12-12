@@ -16,7 +16,7 @@ workspace = true
 [dependencies]
 anydb_base.workspace = true
 anydb_catalog.workspace = true
-anydb_expr = { workspace = true, features = ["pg"] }
+anydb_expr.workspace = true
 anydb_index.workspace = true
 anydb_parser.workspace = true
 anydb_plan.workspace = true
@@ -27,9 +27,5 @@ anydb_sql_ir.workspace = true
 hipstr = "0.8.2"
 ihash = "0.2.5"
 phf = { version = "0.14.0", features = ["macros"] }
-thiserror = "2.0.21"
-anydb_pg_err = { version = "0.1.0", path = "../err" }
-
-[dev-dependencies]
-anydb_plan.workspace = true
+anydb_pg_err.workspace = true
 

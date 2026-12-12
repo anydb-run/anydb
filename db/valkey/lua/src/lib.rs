@@ -23,7 +23,6 @@ mod proto;
 mod registry;
 mod reply;
 mod rt;
-mod sha1;
 mod value;
 mod vm;
 

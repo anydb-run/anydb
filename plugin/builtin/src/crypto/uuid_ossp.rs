@@ -8,15 +8,13 @@
 use core::{cell::Cell, str::from_utf8};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anydb_base::{OwnedDatum, SQLSTATE_INVALID_PARAMETER_VALUE, SqlType};
+use anydb_base::{OwnedDatum, SQLSTATE_INVALID_PARAMETER_VALUE, SqlType, crypto::Sha1};
 use anydb_plugin_spi::{
   PgPlugin, PluginFuncDef, PluginHost, PluginManifest, PluginSpec, PluginVolatility, Result,
   arity_err, datum_str, plugin_err,
 };
 use md5::{Digest as _, Md5};
 use uuid::Uuid;
-
-use super::sha1;
 
 /// 100 ns intervals between the Gregorian epoch (1582-10-15) and the Unix epoch.
 const GREGORIAN_OFFSET: u64 = 0x01B2_1DD2_1381_4000;
@@ -235,7 +233,7 @@ fn fn_uuid_v5(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<Owned
   };
   let namespace = parse_namespace(namespace)?;
   let name = datum_str(name)?;
-  let mut hasher = sha1::Sha1::new();
+  let mut hasher = Sha1::new();
   hasher.update(namespace.as_bytes());
   hasher.update(name.as_bytes());
   let digest = hasher.finalize();

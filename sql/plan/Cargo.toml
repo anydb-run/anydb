@@ -13,13 +13,20 @@ homepage.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+# The shared expression kernel compiles a dialect module only when the engine
+# that binds it asks for that dialect.
+mariadb = ["anydb_expr/mariadb"]
+oracle = ["anydb_expr/oracle"]
+
 [dependencies]
 hashbrown = "0.17.2"
 hipstr = "0.8.2"
 ihash = "0.2.5"
 anydb_base.workspace = true
 anydb_catalog.workspace = true
-anydb_expr = { workspace = true, features = ["pg", "mariadb", "oracle"] }
+anydb_expr.workspace = true
 anydb_index.workspace = true
 anydb_plugin_spi.workspace = true
 anydb_sql_ir.workspace = true
@@ -33,6 +40,3 @@ xor_filter = "0.1.0"
 anydb_copr.workspace = true
 anydb_kv.workspace = true
 anydb_kv_proto.workspace = true
-
-[dev-dependencies.anydb_plan]
-path = "."

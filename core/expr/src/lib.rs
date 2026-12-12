@@ -14,7 +14,7 @@ mod eval;
 mod func;
 mod ir;
 #[cfg(feature = "mariadb")]
-pub mod mariadb;
+mod mariadb;
 mod pushdown;
 mod scratch;
 mod text;

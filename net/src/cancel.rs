@@ -15,9 +15,10 @@
 //! sequence. A receiver decodes `(node_id, core_id)` with plain shifts, so
 //! nodes with different core counts interoperate without any shared width.
 
-use core::{cell::RefCell, hint::black_box};
+use core::cell::RefCell;
 use std::rc::Rc;
 
+use anydb_base::crypto::ct_eq;
 use hio::{
   Either,
   chan::{MAsyncRx, MAsyncTx, mpmc},
@@ -190,22 +191,13 @@ fn truncate_mac(tag: hmac::Tag) -> CancelKey {
   CancelKey(out)
 }
 
-/// Constant-time byte comparison.
+/// Constant-time byte comparison shared with the protocol front ends.
 ///
-/// The pinned `ring` release deprecates its public slice comparison, so the
-/// branch-free accumulator below keeps the comparison constant-time without a
-/// lint exception. Protocol front ends reuse this helper so a wire secret is
-/// never compared with a data-dependent loop.
+/// The workspace primitive keeps the comparison branch-free, so a wire secret
+/// is never compared with a data-dependent loop.
 #[inline]
 pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-  if left.len() != right.len() {
-    return false;
-  }
-  let mut diff = 0_u8;
-  for (&lhs, &rhs) in left.iter().zip(right.iter()) {
-    diff |= black_box(lhs ^ rhs);
-  }
-  black_box(diff) == 0
+  ct_eq(left, right)
 }
 
 /// Process-local key every default registry uses.

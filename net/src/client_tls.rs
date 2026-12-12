@@ -5,15 +5,13 @@
 //! type is named elsewhere in the crate. The custom verifiers are handed to
 //! rustls as trait objects, which is the shape its verifier API requires.
 
-#![expect(
-  deprecated,
-  reason = "ring is the only TLS backend compiled into this build"
-)]
-
 use core::{fmt, result::Result as StdResult};
 use std::{env, fs, io, path::Path, rc::Rc};
 
-use hio::{buf::BufPool, tls::TlsConnector};
+use hio::{
+  buf::BufPool,
+  tls::{TlsConnector, TlsError},
+};
 use rustls::{
   ClientConfig, ConfigBuilder, DigitallySignedStruct, RootCertStore, SignatureScheme,
   WantsVerifier,
@@ -22,35 +20,32 @@ use rustls::{
     verify_server_cert_signed_by_trust_anchor,
   },
   crypto::{
-    CryptoProvider, WebPkiSupportedAlgorithms, ring::default_provider, verify_tls12_signature,
-    verify_tls13_signature,
+    CryptoProvider, WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature,
   },
   pki_types::{CertificateDer, ServerName, UnixTime},
   server::ParsedCertificate,
 };
+use rustls_graviola_quic::default_provider;
 
 use crate::error::{Error, Result};
 
-/// Installs the ring TLS provider once for this process.
+/// Starts a client configuration on the workspace TLS provider.
 ///
-/// rustls 0.23.48 deprecated the direct ring constructor in favour of the
-/// post-quantum-capable aws-lc-rs backend, which this build does not compile.
-/// Installing the ring provider once keeps every configuration bound to the
-/// backend this crate enables.
-pub(crate) fn ensure_crypto_provider() {
-  let _ = CryptoProvider::install_default(default_provider());
+/// # Errors
+///
+/// Returns [`Error::Tls`] when the provider cannot serve the safe default
+/// protocol versions.
+pub fn client_config_builder() -> Result<ConfigBuilder<ClientConfig, WantsVerifier>> {
+  client_config_builder_with(default_provider())
 }
 
-/// Starts a client configuration on the process TLS provider.
-pub fn client_config_builder() -> ConfigBuilder<ClientConfig, WantsVerifier> {
-  ensure_crypto_provider();
-  ClientConfig::builder_with_provider(
-    CryptoProvider::get_default()
-      .expect("TLS provider installed above")
-      .clone(),
-  )
-  .with_safe_default_protocol_versions()
-  .expect("the ring provider supports the safe default protocol versions")
+/// Builds one client configuration builder from an explicit provider value.
+fn client_config_builder_with(
+  provider: CryptoProvider,
+) -> Result<ConfigBuilder<ClientConfig, WantsVerifier>> {
+  ClientConfig::builder_with_provider(provider.into())
+    .with_safe_default_protocol_versions()
+    .map_err(|error| Error::Tls(TlsError::Rustls(error)))
 }
 
 /// Default TLS certificate bundles probed by the verifying modes.
@@ -82,13 +77,11 @@ pub enum TlsClientMode {
 /// Returns [`Error::TlsTrust`] when a verifying mode finds no usable trust
 /// anchor, or [`Error::Tls`] when rustls rejects the configuration.
 pub fn tls_connector(mode: TlsClientMode, pool: Rc<BufPool>) -> Result<TlsConnector> {
-  ensure_crypto_provider();
-  // Resolve the process provider installed at the top of this function.
-  let alg = CryptoProvider::get_default()
-    .expect("TLS provider installed by client_config_builder")
-    .signature_verification_algorithms;
+  let provider = default_provider();
+  let alg = provider.signature_verification_algorithms;
+  let builder = client_config_builder_with(provider)?;
   let config = match mode {
-    TlsClientMode::VerifyFull => client_config_builder()
+    TlsClientMode::VerifyFull => builder
       .with_root_certificates(load_root_store()?)
       .with_no_client_auth(),
     TlsClientMode::VerifyCa => {
@@ -96,12 +89,12 @@ pub fn tls_connector(mode: TlsClientMode, pool: Rc<BufPool>) -> Result<TlsConnec
         root: load_root_store()?,
         alg,
       };
-      client_config_builder()
+      builder
         .dangerous()
         .with_custom_certificate_verifier(verifier_box(verifier).into())
         .with_no_client_auth()
     }
-    TlsClientMode::NoVerify => client_config_builder()
+    TlsClientMode::NoVerify => builder
       .dangerous()
       .with_custom_certificate_verifier(verifier_box(NoVerify { alg }).into())
       .with_no_client_auth(),
