@@ -6,6 +6,7 @@
 //! [`anydb_valkey_proto::put_push_len`], which emits a RESP3 push frame and a
 //! RESP2 array from the same call.
 
+use anydb_base::TenantId;
 use anydb_kv::KvClient;
 use anydb_valkey_proto::{
   CmdArg, CmdArgList, Error as ProtoError, RespVersion, put_array_len, put_bulk, put_err_msg,
@@ -196,22 +197,38 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       put_arity(out, name)?;
       return Ok(SessionControl::Continue);
     };
-    let tenant_id = session.tenant_id();
+    let cnt = self
+      .publish(
+        session.tenant_id(),
+        is_shard,
+        channel.as_bytes(),
+        payload.as_bytes(),
+      )
+      .await?;
+    put_integer(out, clamp_i64(u64::try_from(cnt).unwrap_or(u64::MAX)))?;
+    Ok(SessionControl::Continue)
+  }
+
+  /// Publishes one payload for a tenant and returns the local subscriber count.
+  ///
+  /// Lua scripts reach the same path, so a script-issued `PUBLISH` registers
+  /// the shared feed row and fans out locally exactly like a wire command.
+  pub(crate) async fn publish(
+    &self,
+    tenant_id: TenantId,
+    is_shard: bool,
+    channel: &[u8],
+    payload: &[u8],
+  ) -> Result<usize> {
     // The shared registry row carries the publisher node and core so every
     // peer can deliver it through its CDC consumer, while this node fans out
     // locally and lets its whole node skip the row on the feed.
-    let value = encode_pubsub_value(
-      self.node_id(),
-      u64::from(self.core_id()),
-      payload.as_bytes(),
-    );
+    let value = encode_pubsub_value(self.node_id(), u64::from(self.core_id()), payload);
     self
       .backend
-      .publish_row(tenant_id, is_shard, channel.as_bytes(), &value)
+      .publish_row(tenant_id, is_shard, channel, &value)
       .await?;
-    let cnt = self.pubsub_publish(tenant_id, is_shard, channel.as_bytes(), payload.as_bytes())?;
-    put_integer(out, clamp_i64(u64::try_from(cnt).unwrap_or(u64::MAX)))?;
-    Ok(SessionControl::Continue)
+    self.pubsub_publish(tenant_id, is_shard, channel, payload)
   }
 
   /// Serves the `PUBSUB` introspection subcommands.

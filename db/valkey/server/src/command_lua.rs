@@ -194,6 +194,19 @@ impl<B: KvClient + 'static, W: RemoteWake> ServerLuaHost<'_, B, W> {
         b"NOPERM this user has no permissions to run this command or access this key",
       );
     }
+    if cmd_upper.eq_ignore_ascii_case(b"PUBLISH") || cmd_upper.eq_ignore_ascii_case(b"SPUBLISH") {
+      let [channel, payload] = raw_arg_li.as_slice() else {
+        return lua_cmd_err(is_pcall, b"ERR wrong number of arguments");
+      };
+      let is_shard = cmd_upper.eq_ignore_ascii_case(b"SPUBLISH");
+      let cnt = self
+        .server
+        .publish(self.tenant_id, is_shard, channel, payload)
+        .await
+        .map_err(|err| LuaError::Base(BaseError::from(err)))?;
+      let reply = ScriptReply::Integer(i64::try_from(cnt).unwrap_or(i64::MAX));
+      return Ok(LuaValue::from_reply(&reply, self.version));
+    }
     // A Lua write on a non-zero database has to register the identity map row
     // just like a wire command, so `FLUSHALL` and `INFO keyspace` never miss it.
     let is_write = !is_read_only_cmd(&cmd_upper, &raw_arg_li);
