@@ -11,9 +11,12 @@ use anydb_kv_proto::{
   keyspacepb::{KeyspaceMeta, KeyspaceState},
   kvrpcpb::{
     ApiVersion, Context, KeyError, LockInfo, LockUpgradeConflict, LockUpgradeConflictReason,
-    Mutation, Op, PessimisticLockRequest, SharedLockLost, TxnProtocolVersion,
+    Mutation, Op, PessimisticLockRequest, ScanLockRequest, ScanLockResponse, SharedLockLost,
+    TxnProtocolVersion,
   },
+  path::tikv::KV_SCAN_LOCK,
   pdpb::KeyspaceScope,
+  tikvpb::{BatchReq, BatchResp, batch_req, batch_resp},
   tipb::{
     AnalyzeColumnsReq, AnalyzeIndexReq, AnalyzeReq, AnalyzeType, ByItem, ColumnInfo, DagRequest,
     TopN,
@@ -467,5 +470,91 @@ fn shared_lock_key_errors_round_trip() -> Result<(), prost::DecodeError> {
   };
   let back = KeyError::decode(lost.encode_to_vec().as_slice())?;
   assert_eq!(back.shared_lock_lost.expect("lost lock").start_ts, 11);
+  Ok(())
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct ScanLockReqTag {
+  #[prost(message, optional, tag = "1")]
+  context: Option<Context>,
+  #[prost(uint64, tag = "2")]
+  max_version: u64,
+  #[prost(bytes = "vec", tag = "3")]
+  start_key: Vec<u8>,
+  #[prost(uint32, tag = "4")]
+  limit: u32,
+  #[prost(bytes = "vec", tag = "5")]
+  end_key: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct ScanLockRespTag {
+  #[prost(message, optional, boxed, tag = "1")]
+  region_error: Option<Box<errorpb::Error>>,
+  #[prost(message, optional, boxed, tag = "2")]
+  error: Option<Box<KeyError>>,
+  #[prost(message, repeated, tag = "3")]
+  lock_li: Vec<LockInfo>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct BatchReqScanLockTag {
+  #[prost(message, optional, tag = "9")]
+  scan_lock: Option<ScanLockRequest>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct BatchRespScanLockTag {
+  #[prost(message, optional, tag = "9")]
+  scan_lock: Option<ScanLockResponse>,
+}
+
+#[test]
+fn scan_lock_wire_tags_and_path_match_kvproto() -> Result<(), prost::DecodeError> {
+  assert_eq!(KV_SCAN_LOCK, "/tikvpb.Tikv/KvScanLock");
+  let req = ScanLockRequest {
+    context: Some(Context {
+      region_id: 17,
+      keyspace_id: 9,
+      ..Context::default()
+    }),
+    max_version: 149,
+    start_key: b"x\x00\x00\x09a".to_vec(),
+    limit: 64,
+    end_key: b"x\x00\x00\x09z".to_vec(),
+  };
+  let req_tag = ScanLockReqTag::decode(req.encode_to_vec().as_slice())?;
+  assert_eq!(req_tag.max_version, 149);
+  assert_eq!(req_tag.start_key, req.start_key);
+  assert_eq!(req_tag.limit, 64);
+  assert_eq!(req_tag.end_key, req.end_key);
+  assert_eq!(req_tag.context.as_ref().map(|ctx| ctx.keyspace_id), Some(9));
+
+  let resp = ScanLockResponse {
+    region_error: None,
+    error: None,
+    lock_li: vec![LockInfo {
+      key: b"x\x00\x00\x09b".to_vec(),
+      lock_version: 120,
+      primary_lock: b"x\x00\x00\x09a".to_vec(),
+      lock_ttl: 3_000,
+      ..LockInfo::default()
+    }],
+  };
+  let resp_tag = ScanLockRespTag::decode(resp.encode_to_vec().as_slice())?;
+  assert_eq!(resp_tag.lock_li.len(), 1);
+  assert_eq!(resp_tag.lock_li[0].lock_version, 120);
+
+  let batch_req = BatchReq {
+    cmd: Some(batch_req::Cmd::ScanLock(req.clone())),
+  };
+  let batch_req_tag = BatchReqScanLockTag::decode(batch_req.encode_to_vec().as_slice())?;
+  assert_eq!(batch_req_tag.scan_lock, Some(req));
+
+  let batch_resp = BatchResp {
+    cmd: Some(batch_resp::Cmd::ScanLock(resp.clone())),
+  };
+  let batch_resp_tag = BatchRespScanLockTag::decode(batch_resp.encode_to_vec().as_slice())?;
+  assert_eq!(batch_resp_tag.scan_lock, Some(resp));
   Ok(())
 }

@@ -191,6 +191,12 @@ impl GcCoordinator {
     }
   }
 
+  /// Keyspace codec bound to this coordinator.
+  #[inline]
+  pub const fn keyspace(&self) -> &KeyspaceCodec {
+    &self.keyspace
+  }
+
   /// Namespaced barrier identifier.
   #[inline]
   pub fn service_id(&self) -> &str {
@@ -214,18 +220,19 @@ impl GcCoordinator {
     ))
   }
 
-  /// Installs the barrier and advances the transaction safe point.
+  /// Installs the barrier and advances the transaction safe point, returning PD's
+  /// approved transition.
   ///
   /// A zero candidate is rejected: advancing to the zero timestamp would pin
   /// the GC safe point below every live version and unlock premature destroys.
-  pub async fn advance<P: GcPd>(
+  pub async fn advance_txn<P: GcPd>(
     &self,
     pd: &P,
     candidate: u64,
     ttl: i64,
     budget: TimeoutBudget,
     abort: Option<&AbortToken>,
-  ) -> KvResult<GcBound> {
+  ) -> KvResult<TxnSafePointAdvance> {
     if candidate == 0 {
       return Err(KvError::RegionError("gc candidate must be non-zero"));
     }
@@ -238,8 +245,27 @@ impl GcCoordinator {
     }
     pd.set_gc_barrier(ks, &self.barrier_id, candidate, ttl)
       .await?;
-    pd.advance_txn_safe_point(ks, candidate).await?;
-    Ok(GcBound::from_state(&pd.get_gc_state(ks).await?))
+    pd.advance_txn_safe_point(ks, candidate).await
+  }
+
+  /// Installs the barrier and advances the transaction safe point.
+  ///
+  /// A zero candidate is rejected: advancing to the zero timestamp would pin
+  /// the GC safe point below every live version and unlock premature destroys.
+  pub async fn advance<P: GcPd>(
+    &self,
+    pd: &P,
+    candidate: u64,
+    ttl: i64,
+    budget: TimeoutBudget,
+    abort: Option<&AbortToken>,
+  ) -> KvResult<GcBound> {
+    let adv = self.advance_txn(pd, candidate, ttl, budget, abort).await?;
+    let state = pd.get_gc_state(self.keyspace.id().get()).await?;
+    Ok(GcBound {
+      txn_safe_point: state.txn_safe_point.max(adv.new_txn_safe_point),
+      gc_safe_point: state.gc_safe_point,
+    })
   }
 
   /// Destroys the eligible ranges once both safe points passed `drop_ts`.

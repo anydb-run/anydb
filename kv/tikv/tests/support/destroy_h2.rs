@@ -19,7 +19,6 @@ use hio::{
   Either, IoError, IoResult, JoinHandle,
   buf::{AsyncReadRent, AsyncWriteRent, IoBufMutExt, LocalBuf, LocalBufMut},
   chan::oneshot,
-  http::h2::hpack::HpackDecoder,
   select,
   tcp::listen,
   time::sleep,
@@ -38,6 +37,270 @@ const FLAG_END_STREAM: u8 = 0x1;
 const FLAG_ACK: u8 = 0x1;
 const FLAG_END_HEADERS: u8 = 0x4;
 const HEAD_LEN: usize = 9;
+
+type HeaderRef<'a> = (&'a [u8], &'a [u8]);
+
+/// Minimal RFC 7541 HPACK decoder extracting header pairs for test routing.
+struct HpackDecoder {
+  dyn_table: Vec<DecodedField>,
+}
+
+struct DecodedField {
+  name: Vec<u8>,
+  val: Vec<u8>,
+}
+
+struct DecodedBlock {
+  field_li: Vec<DecodedField>,
+}
+
+impl HpackDecoder {
+  fn new() -> Self {
+    Self {
+      dyn_table: Vec::new(),
+    }
+  }
+
+  fn lookup(&self, idx: usize) -> Option<HeaderRef<'_>> {
+    if idx == 0 {
+      return None;
+    }
+    if idx <= 61 {
+      let (name, val) = match idx {
+        1 => (":authority", ""),
+        2 => (":method", "GET"),
+        3 => (":method", "POST"),
+        4 => (":path", "/"),
+        5 => (":path", "/index.html"),
+        6 => (":scheme", "http"),
+        7 => (":scheme", "https"),
+        8 => (":status", "200"),
+        9 => (":status", "204"),
+        10 => (":status", "206"),
+        11 => (":status", "304"),
+        12 => (":status", "400"),
+        13 => (":status", "404"),
+        14 => (":status", "500"),
+        16 => ("accept-encoding", "gzip, deflate"),
+        31 => ("content-type", ""),
+        58 => ("user-agent", ""),
+        _ => ("", ""),
+      };
+      return Some((name.as_bytes(), val.as_bytes()));
+    }
+    let rel = idx - 62;
+    self
+      .dyn_table
+      .get(rel)
+      .map(|entry| (entry.name.as_slice(), entry.val.as_slice()))
+  }
+
+  fn decode(&mut self, raw: &[u8], _max_list: usize, _max_cnt: usize) -> Result<DecodedBlock, ()> {
+    let mut pos = 0_usize;
+    let mut field_li = Vec::new();
+    while pos < raw.len() {
+      let first = raw[pos];
+      if first & 0x80 != 0 {
+        let idx = decode_hpack_int(raw, &mut pos, 7)?;
+        let (name, val) = self.lookup(idx).ok_or(())?;
+        field_li.push(DecodedField {
+          name: name.to_vec(),
+          val: val.to_vec(),
+        });
+      } else if first & 0x40 != 0 {
+        let name_idx = decode_hpack_int(raw, &mut pos, 6)?;
+        let name = if name_idx == 0 {
+          decode_hpack_str(raw, &mut pos)?
+        } else {
+          self.lookup(name_idx).ok_or(())?.0.to_vec()
+        };
+        let val = decode_hpack_str(raw, &mut pos)?;
+        self.dyn_table.insert(
+          0,
+          DecodedField {
+            name: name.clone(),
+            val: val.clone(),
+          },
+        );
+        field_li.push(DecodedField { name, val });
+      } else if first & 0x20 != 0 {
+        let _new_max = decode_hpack_int(raw, &mut pos, 5)?;
+      } else {
+        let name_idx = decode_hpack_int(raw, &mut pos, 4)?;
+        let name = if name_idx == 0 {
+          decode_hpack_str(raw, &mut pos)?
+        } else {
+          self.lookup(name_idx).ok_or(())?.0.to_vec()
+        };
+        let val = decode_hpack_str(raw, &mut pos)?;
+        field_li.push(DecodedField { name, val });
+      }
+    }
+    Ok(DecodedBlock { field_li })
+  }
+}
+
+fn decode_hpack_int(raw: &[u8], pos: &mut usize, prefix_bits: u8) -> Result<usize, ()> {
+  let first = *raw.get(*pos).ok_or(())?;
+  *pos += 1;
+  let mask = (1_u8 << prefix_bits) - 1;
+  let mut val = usize::from(first & mask);
+  if val < usize::from(mask) {
+    return Ok(val);
+  }
+  let mut shift = 0_u32;
+  loop {
+    let byte = *raw.get(*pos).ok_or(())?;
+    *pos += 1;
+    val = val
+      .checked_add(usize::from(byte & 0x7f).checked_shl(shift).ok_or(())?)
+      .ok_or(())?;
+    if byte & 0x80 == 0 {
+      return Ok(val);
+    }
+    shift += 7;
+  }
+}
+
+fn decode_hpack_str(raw: &[u8], pos: &mut usize) -> Result<Vec<u8>, ()> {
+  let first = *raw.get(*pos).ok_or(())?;
+  let huffman = first & 0x80 != 0;
+  let len = decode_hpack_int(raw, pos, 7)?;
+  let end = pos.checked_add(len).ok_or(())?;
+  let slice = raw.get(*pos..end).ok_or(())?;
+  *pos = end;
+  if !huffman {
+    return Ok(slice.to_vec());
+  }
+  decode_huffman_ascii(slice)
+}
+
+/// RFC 7541 Appendix B Huffman codes for ASCII symbols 32..=126 plus EOS.
+fn decode_huffman_ascii(src: &[u8]) -> Result<Vec<u8>, ()> {
+  const CODE_LI: [(u8, u8, u32); 95] = [
+    (32, 6, 0x14),
+    (33, 10, 0x3f8),
+    (34, 10, 0x3f9),
+    (35, 12, 0xffa),
+    (36, 13, 0x1ff9),
+    (37, 6, 0x15),
+    (38, 8, 0xf8),
+    (39, 11, 0x7fa),
+    (40, 10, 0x3fa),
+    (41, 10, 0x3fb),
+    (42, 8, 0xf9),
+    (43, 11, 0x7fb),
+    (44, 8, 0xfa),
+    (45, 6, 0x16),
+    (46, 6, 0x17),
+    (47, 6, 0x18),
+    (48, 5, 0x0),
+    (49, 5, 0x1),
+    (50, 5, 0x2),
+    (51, 6, 0x19),
+    (52, 6, 0x1a),
+    (53, 6, 0x1b),
+    (54, 6, 0x1c),
+    (55, 6, 0x1d),
+    (56, 6, 0x1e),
+    (57, 6, 0x1f),
+    (58, 7, 0x5c),
+    (59, 8, 0xfb),
+    (60, 15, 0x7ffc),
+    (61, 6, 0x20),
+    (62, 12, 0xffb),
+    (63, 10, 0x3fc),
+    (64, 13, 0x1ffa),
+    (65, 6, 0x21),
+    (66, 7, 0x5d),
+    (67, 7, 0x5e),
+    (68, 7, 0x5f),
+    (69, 7, 0x60),
+    (70, 7, 0x61),
+    (71, 7, 0x62),
+    (72, 7, 0x63),
+    (73, 7, 0x64),
+    (74, 7, 0x65),
+    (75, 7, 0x66),
+    (76, 7, 0x67),
+    (77, 7, 0x68),
+    (78, 7, 0x69),
+    (79, 7, 0x6a),
+    (80, 7, 0x6b),
+    (81, 7, 0x6c),
+    (82, 7, 0x6d),
+    (83, 7, 0x6e),
+    (84, 7, 0x6f),
+    (85, 7, 0x70),
+    (86, 7, 0x71),
+    (87, 7, 0x72),
+    (88, 8, 0xfc),
+    (89, 7, 0x73),
+    (90, 8, 0xfd),
+    (91, 13, 0x1ffb),
+    (92, 19, 0x7fff0),
+    (93, 13, 0x1ffc),
+    (94, 14, 0x3ffc),
+    (95, 6, 0x22),
+    (96, 15, 0x7ffd),
+    (97, 5, 0x3),
+    (98, 6, 0x23),
+    (99, 5, 0x4),
+    (100, 6, 0x24),
+    (101, 5, 0x5),
+    (102, 6, 0x25),
+    (103, 6, 0x26),
+    (104, 6, 0x27),
+    (105, 5, 0x6),
+    (106, 7, 0x74),
+    (107, 7, 0x75),
+    (108, 6, 0x28),
+    (109, 6, 0x29),
+    (110, 6, 0x2a),
+    (111, 5, 0x7),
+    (112, 6, 0x2b),
+    (113, 7, 0x76),
+    (114, 6, 0x2c),
+    (115, 5, 0x8),
+    (116, 5, 0x9),
+    (117, 6, 0x2d),
+    (118, 7, 0x77),
+    (119, 7, 0x78),
+    (120, 7, 0x79),
+    (121, 7, 0x7a),
+    (122, 7, 0x7b),
+    (123, 15, 0x7ffe),
+    (124, 11, 0x7fc),
+    (125, 14, 0x3ffd),
+    (126, 13, 0x1ffd),
+  ];
+  let mut out = Vec::new();
+  let mut acc = 0_u64;
+  let mut bits = 0_u8;
+  for &byte in src {
+    acc = (acc << 8) | u64::from(byte);
+    bits += 8;
+    loop {
+      let mut matched = None;
+      for &(sym, len, code) in &CODE_LI {
+        if bits >= len && ((acc >> (bits - len)) as u32) == code {
+          matched = Some((sym, len));
+          break;
+        }
+      }
+      let Some((sym, len)) = matched else {
+        break;
+      };
+      out.push(sym);
+      bits -= len;
+      acc &= (1_u64 << bits).saturating_sub(1);
+    }
+  }
+  if bits > 7 || (bits > 0 && acc != (1_u64 << bits) - 1) {
+    return Err(());
+  }
+  Ok(out)
+}
 
 /// Decoded inbound gRPC unary call with its HTTP/2 `:path`.
 struct InboundCall {

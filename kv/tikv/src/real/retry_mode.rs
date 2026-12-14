@@ -131,6 +131,7 @@ impl_region_error_view!(
   kvrpcpb::GetResponse,
   kvrpcpb::BatchGetResponse,
   kvrpcpb::ScanResponse,
+  kvrpcpb::ScanLockResponse,
   kvrpcpb::PrewriteResponse,
   kvrpcpb::CommitResponse,
   kvrpcpb::BatchRollbackResponse,

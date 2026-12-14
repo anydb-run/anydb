@@ -219,7 +219,11 @@ fn gc_coordinator_isolates_service_and_gates_destroy() -> TestResult {
     let safe_point = coordinator
       .advance(&cluster, 100, 60, TimeoutBudget::empty(), None)
       .await?;
-    assert_eq!(safe_point.min(), 100);
+    assert_eq!(safe_point.txn_safe_point, 100);
+    assert_eq!(
+      safe_point.gc_safe_point, 0,
+      "advancing txn_safe_point must leave physical gc_safe_point untouched"
+    );
 
     let blocked = GcBound {
       gc_safe_point: 100,
@@ -240,9 +244,11 @@ fn gc_coordinator_isolates_service_and_gates_destroy() -> TestResult {
       .await?;
     assert_eq!(done, 0);
 
+    let gc_advanced = cluster.advance_gc_safe_point(alpha.id().get(), 200)?;
+    assert_eq!(gc_advanced, 100);
     let eligible = GcBound {
-      gc_safe_point: 200,
-      txn_safe_point: 200,
+      gc_safe_point: gc_advanced,
+      txn_safe_point: safe_point.txn_safe_point,
     };
     let done = coordinator
       .drain_destroy(

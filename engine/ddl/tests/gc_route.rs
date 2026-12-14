@@ -102,6 +102,7 @@ fn routed_drain_follows_the_persisted_keyspace() -> TestResult {
     cluster
       .advance_txn_safe_point(pg_codec.id().get(), ts)
       .await?;
+    cluster.advance_gc_safe_point(pg_codec.id().get(), ts)?;
     let coordinator = GcCoordinator::new(&sys_codec, 0);
     let bound = GcBound {
       txn_safe_point: ts,
@@ -171,6 +172,7 @@ fn routed_drain_gates_each_task_on_its_own_keyspace_safe_point() -> TestResult {
     cluster
       .advance_txn_safe_point(pg_codec.id().get(), ts.saturating_sub(1))
       .await?;
+    cluster.advance_gc_safe_point(pg_codec.id().get(), ts.saturating_sub(1))?;
     let target_li = vec![
       GcTarget::new(KeyspaceSlot::Sys, &sys_kv),
       GcTarget::new(KeyspaceSlot::Engine(EngineKind::Pg), &pg_kv),
@@ -206,6 +208,7 @@ fn routed_drain_gates_each_task_on_its_own_keyspace_safe_point() -> TestResult {
     cluster
       .advance_txn_safe_point(pg_codec.id().get(), ts)
       .await?;
+    cluster.advance_gc_safe_point(pg_codec.id().get(), ts)?;
     let done = queue
       .drain_routed(
         GcRoute {

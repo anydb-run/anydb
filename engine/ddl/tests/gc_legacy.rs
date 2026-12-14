@@ -160,6 +160,11 @@ fn legacy_gc_task_row_is_migrated_and_then_retired() -> TestResult {
     let late = coordinator
       .advance(&cluster, 10_000, 600, budget, Some(&abort))
       .await?;
+    let gc_sp = cluster.advance_gc_safe_point(codec.id().get(), late.txn_safe_point)?;
+    let late = anydb_kv::GcBound {
+      gc_safe_point: gc_sp,
+      txn_safe_point: late.txn_safe_point,
+    };
     assert_eq!(
       queue
         .drain_routed(

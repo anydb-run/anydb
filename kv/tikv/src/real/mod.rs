@@ -13,6 +13,7 @@ mod read;
 mod retry;
 mod retry_mode;
 mod route;
+mod scan_lock;
 mod store_batch;
 mod support;
 mod txn_rpc;
@@ -39,8 +40,8 @@ use self::{
 };
 use crate::{
   backend::{
-    CheckTxnStatusResp, CoprReq, DestroyReq, GetReq, KvClient, KvIdentity, PairLi, Route, ScanReq,
-    ValueLi,
+    CheckTxnStatusResp, CoprReq, DestroyReq, GetReq, KvClient, KvIdentity, PairLi, Route,
+    ScanLockReq, ScanLockResp, ScanReq, ValueLi,
   },
   cdc::GrpcCdcSource,
   copr::CoprBatch,
@@ -618,6 +619,10 @@ impl KvClient for TiKvClient {
 
   async fn scan_reverse(&self, req: ScanReq) -> KvResult<PairLi> {
     TiKvClient::scan_reverse(self, req).await
+  }
+
+  async fn scan_lock(&self, req: ScanLockReq) -> KvResult<ScanLockResp> {
+    self.scan_lock_impl(req).await
   }
 
   async fn get_store_safe_ts(

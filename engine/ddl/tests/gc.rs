@@ -137,6 +137,11 @@ fn mode_b_truncate_and_drop_wait_for_the_safe_point() -> TestResult {
         Some(&abort),
       )
       .await?;
+    let gc_sp = cluster.advance_gc_safe_point(codec.id().get(), late.txn_safe_point)?;
+    let late = anydb_kv::GcBound {
+      gc_safe_point: gc_sp,
+      txn_safe_point: late.txn_safe_point,
+    };
     let destroyed = drained(gc, &coordinator, &cluster, &kv, late, &abort).await?;
     assert!(destroyed > 0);
     assert!(
@@ -226,6 +231,11 @@ fn mode_a_truncate_advances_scope_and_queues_index_range() -> TestResult {
         Some(&abort),
       )
       .await?;
+    let gc_sp = cluster.advance_gc_safe_point(codec.id().get(), safe_point.txn_safe_point)?;
+    let safe_point = anydb_kv::GcBound {
+      gc_safe_point: gc_sp,
+      txn_safe_point: safe_point.txn_safe_point,
+    };
     let destroyed = drained(gc, &coordinator, &cluster, &kv, safe_point, &abort).await?;
     assert_eq!(destroyed, 2);
     assert!(cluster.get_value(&old_physical, u64::MAX).is_none());
@@ -323,6 +333,11 @@ fn gc_queue_keeps_task_until_the_safe_point_moves() -> TestResult {
     let late = coordinator
       .advance(&cluster, 1_000, 600, TimeoutBudget::empty(), Some(&abort))
       .await?;
+    let gc_sp = cluster.advance_gc_safe_point(codec.id().get(), late.txn_safe_point)?;
+    let late = anydb_kv::GcBound {
+      gc_safe_point: gc_sp,
+      txn_safe_point: late.txn_safe_point,
+    };
     assert_eq!(
       drained(&mut queue, &coordinator, &cluster, &kv, late, &abort).await?,
       1
@@ -368,6 +383,11 @@ fn poison_task_is_quarantined_without_blocking_later_tasks() -> TestResult {
     let safe = coordinator
       .advance(&cluster, 1_000, 600, budget, Some(&abort))
       .await?;
+    let gc_sp = cluster.advance_gc_safe_point(codec.id().get(), safe.txn_safe_point)?;
+    let safe = anydb_kv::GcBound {
+      gc_safe_point: gc_sp,
+      txn_safe_point: safe.txn_safe_point,
+    };
     assert_eq!(
       drained(&mut queue, &coordinator, &cluster, &kv, safe, &abort).await?,
       1,
@@ -402,6 +422,11 @@ fn gc_drain_requires_the_lease() -> TestResult {
     let safe = coordinator
       .advance(&cluster, 1_000, 600, TimeoutBudget::empty(), Some(&abort))
       .await?;
+    let gc_sp = cluster.advance_gc_safe_point(codec.id().get(), safe.txn_safe_point)?;
+    let safe = anydb_kv::GcBound {
+      gc_safe_point: gc_sp,
+      txn_safe_point: safe.txn_safe_point,
+    };
     // Without the lease the drain must be a no-op, so this path bypasses the
     // holder-only helper and drives `drain_routed` directly.
     assert_eq!(
@@ -453,6 +478,11 @@ fn gc_finalise_never_resurrects_a_destroyed_task() -> TestResult {
     let safe = coordinator
       .advance(&cluster, 1_000, 600, TimeoutBudget::empty(), Some(&abort))
       .await?;
+    let gc_sp = cluster.advance_gc_safe_point(codec.id().get(), safe.txn_safe_point)?;
+    let safe = anydb_kv::GcBound {
+      gc_safe_point: gc_sp,
+      txn_safe_point: safe.txn_safe_point,
+    };
     assert_eq!(
       drained(&mut queue, &coordinator, &cluster, &kv, safe, &abort).await?,
       1
@@ -563,6 +593,11 @@ fn gc_drain_quarantines_a_corrupted_finalised_row() -> TestResult {
     let safe = coordinator
       .advance(&cluster, 1_000, 600, budget, Some(&abort))
       .await?;
+    let gc_sp = cluster.advance_gc_safe_point(codec.id().get(), safe.txn_safe_point)?;
+    let safe = anydb_kv::GcBound {
+      gc_safe_point: gc_sp,
+      txn_safe_point: safe.txn_safe_point,
+    };
     assert_eq!(
       drained(&mut queue, &coordinator, &cluster, &kv, safe, &abort).await?,
       1
@@ -636,9 +671,10 @@ fn gc_zero_idle_nodes_do_not_pin_the_safe_point() -> TestResult {
       .await?;
     let now_ms = tso_physical_ms(cluster.tso_one());
     assert_eq!(
-      tso_physical_ms(queue.last_safe_point()),
+      tso_physical_ms(queue.last_txn_safe_point()),
       now_ms.saturating_sub(GC_LIFE_TIME_MS)
     );
+    assert_eq!(queue.last_safe_point(), 0);
     Ok(())
   })
 }
@@ -673,7 +709,8 @@ fn gc_oldest_active_ignores_idle_nodes() -> TestResult {
     queue
       .advance_and_drain(&coordinator, &cluster, &kv, run)
       .await?;
-    assert_eq!(queue.last_safe_point(), 12_345);
+    assert_eq!(queue.last_txn_safe_point(), 12_345);
+    assert_eq!(queue.last_safe_point(), 0);
     Ok(())
   })
 }

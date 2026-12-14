@@ -25,8 +25,9 @@ mod txn;
 mod usage;
 
 pub use backend::{
-  ClusterBackend, CoprReq, CoprTask, DestroyReq, GetReq, KvClient, KvIdentity, Route, ScanReq,
-  TikvCluster,
+  ClusterBackend, CoprReq, CoprTask, DestroyReq, GetReq, KvClient, KvIdentity, Route, ScanLockPage,
+  ScanLockReq, ScanLockResp, ScanReq, TikvCluster, filter_lock_max_version, locked_key_byte,
+  locked_key_entry_cnt,
 };
 pub use cdc::{
   CdcBatch, CdcClient, CdcEvent, CdcOp, CdcPollReq, CdcPollResp, CdcSource, GrpcCdcSource,
@@ -48,8 +49,12 @@ pub use lock::{
   TxnStatusCache,
 };
 pub use pd::{
-  DestroyRangePair, GcBarrier, GcBound, GcCoordinator, GcDestroyTask, GcPd, GcState, PdClient,
-  TsoAlloc, TsoBatcher, TsoSource, TxnSafePointAdvance,
+  ConfirmedEnd, DEFAULT_LOCK_BATCH_BYTE_LIMIT, DEFAULT_LOCK_REGION_CONCURRENCY,
+  DEFAULT_LOCK_RESOLVE_CONCURRENCY, DEFAULT_SCAN_LOCK_LIMIT, DestroyRangePair, GcBarrier, GcBound,
+  GcCoordinator, GcDestroyTask, GcLeaseGuard, GcLeaseStamp, GcLockCfg, GcLockMetric,
+  GcLockProgress, GcLockProof, GcLockStore, GcPd, GcResolveReq, GcState, GcTxnResolveReport,
+  MemoryGcLockStore, NoGcLockStore, NoLeaseGuard, PdClient, TsoAlloc, TsoBatcher, TsoSource,
+  TxnSafePointAdvance,
 };
 pub use real::TiKvClient;
 pub use region::{
