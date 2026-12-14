@@ -1,0 +1,120 @@
+//! Lazy per-database catalog eviction and restore.
+
+use super::*;
+
+impl TenantCatalog {
+  /// Replaces every object of one database from a fresh lazy load.
+  ///
+  /// Rows of sibling databases are never touched, so a scoped reload of
+  /// `(tenant_id, db_id)` leaves every other resident database byte-identical.
+  pub(crate) fn apply_db_loaded(&mut self, tenant_id: TenantId, db_id: DatabaseId, img: &LoadedDb) {
+    self.remove_db_rows(tenant_id, db_id);
+    self.insert_database_meta(tenant_id, img.db.clone());
+    for schema in &img.schema_li {
+      self.insert_schema(tenant_id, schema.clone());
+    }
+    for (name, table) in &img.table_li {
+      self.insert_table(tenant_id, db_id, name.clone(), table.clone());
+    }
+    for entry in &img.view_li {
+      self.insert_view(tenant_id, db_id, entry.clone());
+    }
+    for entry in &img.sequence_li {
+      self.insert_sequence(tenant_id, db_id, entry.clone());
+    }
+    for item in &img.enum_li {
+      self.insert_enum(tenant_id, db_id, item.clone());
+    }
+    for entry in &img.pub_li {
+      self.insert_publication(tenant_id, db_id, entry.clone());
+    }
+    for entry in &img.sub_li {
+      self.insert_subscription(tenant_id, db_id, entry.clone());
+    }
+  }
+
+  /// Drops every object row of one database, keeping its name and descriptor.
+  fn remove_db_rows(&mut self, tenant_id: TenantId, db_id: DatabaseId) {
+    self
+      .schema_map
+      .retain(|(tenant, db, _), _| *tenant != tenant_id || *db != db_id);
+    self
+      .schema_by_name
+      .retain(|(tenant, db, _), _| *tenant != tenant_id || *db != db_id);
+    self
+      .table_by_name
+      .retain(|(tenant, db, ..), _| *tenant != tenant_id || *db != db_id);
+    self
+      .table_id_index
+      .retain(|(tenant, db, _), _| *tenant != tenant_id || *db != db_id);
+    self
+      .table_phys_index
+      .retain(|(tenant, db, ..), _| *tenant != tenant_id || *db != db_id);
+    self
+      .view_map
+      .retain(|(tenant, db, ..), _| *tenant != tenant_id || *db != db_id);
+    self
+      .sequence_map
+      .retain(|(tenant, db, ..), _| *tenant != tenant_id || *db != db_id);
+    self
+      .enum_map
+      .retain(|(tenant, db, ..), _| *tenant != tenant_id || *db != db_id);
+    self
+      .publication_map
+      .retain(|(tenant, db, _), _| *tenant != tenant_id || *db != db_id);
+    self
+      .subscription_map
+      .retain(|(tenant, db, _), _| *tenant != tenant_id || *db != db_id);
+  }
+
+  /// Evicts one database and every object row it owns.
+  pub(crate) fn evict_db(&mut self, tenant_id: TenantId, db_id: DatabaseId) {
+    self.remove_db_rows(tenant_id, db_id);
+    self.db_meta.remove(&(tenant_id, db_id));
+    if let Some(name) = self.db_name.remove(&(tenant_id, db_id)) {
+      self.db_by_name.remove(&(tenant_id, name));
+    }
+  }
+
+  /// Clears cached database names and descriptors of one tenant without
+  /// disturbing loaded per-database objects.
+  fn clear_tenant_db_index(&mut self, tenant_id: TenantId) {
+    self.db_name.retain(|(tenant, _), _| *tenant != tenant_id);
+    self.db_meta.retain(|(tenant, _), _| *tenant != tenant_id);
+    self
+      .db_by_name
+      .retain(|(tenant, _), _| *tenant != tenant_id);
+  }
+
+  /// Replaces the tenant's cached database list from an authoritative scan
+  /// while keeping loaded per-database object rows resident.
+  pub(crate) fn apply_tenant_dbs(&mut self, tenant_id: TenantId, db_li: Vec<DatabaseMeta>) {
+    self.clear_tenant_db_index(tenant_id);
+    for db in db_li {
+      self.insert_database_meta(tenant_id, db);
+    }
+    self.mark_tenant_dbs_loaded(tenant_id);
+  }
+
+  /// Drops the tenant name mapping and the database-list residency mark.
+  ///
+  /// Resident database descriptors and object rows stay untouched: a tenant
+  /// control-plane change does not rewrite the objects of its databases, and
+  /// the next reload or `apply_tenant_dbs` replaces the descriptors atomically.
+  pub(crate) fn evict_tenant(&mut self, tenant_id: TenantId) {
+    self.tenant_dbs_loaded.remove(&tenant_id);
+    self.tenant_name.remove(&tenant_id);
+    self.tenant_by_name.retain(|_, id| *id != tenant_id);
+  }
+
+  /// Stable identifiers of every table resident in one database.
+  pub fn table_id_li(&self, tenant_id: TenantId, db_id: DatabaseId) -> Vec<TableId> {
+    self
+      .table_by_name
+      .iter()
+      .filter_map(|((tenant, db, ..), table)| {
+        (*tenant == tenant_id && *db == db_id).then_some(table.meta.table_id)
+      })
+      .collect()
+  }
+}

@@ -1,0 +1,39 @@
+[package]
+name = "anydb_cli"
+description = "anydb interactive shell and multi-tenant operations CLI"
+keywords = ["database", "postgresql", "cli", "operations"]
+categories = ["database", "command-line-utilities"]
+version = "0.1.1"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "anydb_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "anydb"
+path = "src/main.rs"
+
+[dependencies]
+# The CLI is an independent PG wire client: it deliberately does not depend on
+# `app/embed`, so it builds in parallel with the Wave B workers.
+hio = { workspace = true, features = ["tcp", "tls", "dns", "sync", "http1"] }
+clap_args = "0.1.9"
+itoa = "1.0.19"
+anydb_base.workspace = true
+anydb_pg_net.workspace = true
+anydb_pg_proto.workspace = true
+serde = { version = "1.0.230", features = ["derive"] }
+serde_nt = "0.2.3"
+sonic-rs = "0.5.12"
+thiserror = "2.0.21"
+ihash = "0.2.5"
+anydb_net.workspace = true
+hio_req.workspace = true

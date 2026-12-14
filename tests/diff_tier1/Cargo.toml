@@ -1,0 +1,44 @@
+[package]
+name = "anydb_diff_tier1"
+description = "PostgreSQL 19.0 Differential Oracle Tier-1 and Self-Diff Verification Suite"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hio = { workspace = true, features = ["tcp", "tls", "chan", "sync", "mock"] }
+anydb.workspace = true
+anydb_base.workspace = true
+anydb_catalog.workspace = true
+anydb_tenant.workspace = true
+anydb_exec.workspace = true
+anydb_parser.workspace = true
+anydb_pg_err = { workspace = true, features = ["errmsg-lookup"] }
+anydb_pg_proto.workspace = true
+anydb_engine_spi.workspace = true
+anydb_kv.workspace = true
+anydb_net.workspace = true
+
+[dev-dependencies]
+anydb_store.workspace = true
+
+
+anydb_kv_mock.workspace = true
+anydb_runtime_mock.workspace = true
+
+anydb_autoid.workspace = true
+anydb_srv.workspace = true
+anydb_copr.workspace = true
+anydb_pg_net.workspace = true
+anydb_pg_repl.workspace = true
+anydb_pg_server.workspace = true
+anydb_plan.workspace = true
+anydb_sql_dialect.workspace = true
+anydb_pg_binder.workspace = true
+anydb_sql_ir.workspace = true

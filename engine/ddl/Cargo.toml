@@ -1,0 +1,38 @@
+[package]
+name = "anydb_ddl"
+description = "Sharded online DDL, multi-engine GC, materialized-view refresh and flashback on TiKV 9"
+keywords = ["database", "tikv", "ddl", "gc", "flashback"]
+categories = ["database", "data-structures"]
+version = "0.1.1"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hio.workspace = true
+hio_sync.workspace = true
+hipstr = "0.8.2"
+ihash = "0.2.5"
+thiserror = "2.0.21"
+anydb_base.workspace = true
+anydb_autoid.workspace = true
+anydb_catalog.workspace = true
+anydb_cdc.workspace = true
+anydb_engine_spi = { workspace = true, default-features = false }
+anydb_fts.workspace = true
+anydb_index.workspace = true
+anydb_kv.workspace = true
+anydb_kv_proto.workspace = true
+anydb_store.workspace = true
+anydb_tuple.workspace = true
+log = "0.4.35"
+
+[dev-dependencies]
+anydb_kv_mock.workspace = true
+anydb_fts_core.workspace = true
+hio = { workspace = true, features = ["mock"] }

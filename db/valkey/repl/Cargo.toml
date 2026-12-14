@@ -1,0 +1,36 @@
+[package]
+name = "anydb_valkey_repl"
+description = "Valkey 9 PSYNC2 and AOF replication over TiKV CDC"
+keywords = ["valkey", "replication", "psync", "aof", "cdc"]
+categories = ["database", "network-programming"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_base.workspace = true
+anydb_cdc.workspace = true
+anydb_engine_spi.workspace = true
+anydb_kv.workspace = true
+anydb_valkey_proto.workspace = true
+anydb_valkey_queue.workspace = true
+anydb_valkey_store.workspace = true
+getrandom = "0.4.4"
+hio = { workspace = true, features = ["tcp", "dns"] }
+hio_sync.workspace = true
+ihash.workspace = true
+itoa = "1.0.19"
+thiserror = "2.0.21"
+zerocopy.workspace = true
+zmij = "1.0.23"
+
+[dev-dependencies]
+anydb_frame.workspace = true
+anydb_kv_mock.workspace = true
+hio = { workspace = true, features = ["mock"] }

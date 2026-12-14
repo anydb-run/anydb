@@ -1,0 +1,191 @@
+//! Plugin transaction scope, savepoints and undo.
+
+use anydb_kv::KvClient;
+
+use super::*;
+use crate::plugin_txn::{revert_plugin_undo, revert_plugin_undo_mem};
+
+impl<B: KvClient> EmbedSqlSession<B> {
+  /// Database scope owned by this authenticated session.
+  pub(super) fn plugin_scope(&self) -> PluginScope {
+    PluginScope::new(self.identity.auth.tenant_id, self.identity.auth.db_id)
+  }
+
+  /// Selects this session's database view for scope-less registry lookups.
+  pub(super) fn sync_plugin_scope(&self) {
+    self
+      .engine
+      .plugin
+      .reg
+      .borrow_mut()
+      .set_scope(self.plugin_scope());
+  }
+
+  /// Ensures an explicit transaction owns a plugin undo log.
+  pub(super) fn ensure_plugin_txn(&mut self) {
+    let scope = self.plugin_scope();
+    if self.txn.plugin_txn.is_none() {
+      self.txn.plugin_txn = Some(Rc::new(RefCell::new(PluginTxnState::new(scope))));
+    }
+    self.sync_plugin_scope();
+  }
+
+  /// Applies every plugin undo operation after `mark`.
+  pub(super) async fn rollback_plugin_to(
+    &mut self,
+    mark: usize,
+    budget: TimeoutBudget,
+  ) -> PgResult<()> {
+    let Some(state_rc) = self.txn.plugin_txn.as_ref().map(Rc::clone) else {
+      return Ok(());
+    };
+    let (scope, undo_li) = {
+      let mut state = state_rc.borrow_mut();
+      (state.scope(), state.rollback_to(mark))
+    };
+    revert_plugin_undo(&self.engine, scope, undo_li, budget).await
+  }
+
+  /// Reverts the whole plugin transaction without awaiting catalog cleanup.
+  pub(super) fn rollback_plugin_in_memory(&mut self) {
+    let Some(state_rc) = self.txn.plugin_txn.as_ref().map(Rc::clone) else {
+      return;
+    };
+    let mut state = state_rc.borrow_mut();
+    let scope = state.scope();
+    let undo_li = state.take_all();
+    revert_plugin_undo_mem(&self.engine, scope, undo_li);
+  }
+
+  /// Commits the plugin transaction, dropping its undo log.
+  pub(super) fn commit_plugin_txn(&mut self) {
+    self.txn.plugin_txn = None;
+    self.txn.plugin_savepoint_li.clear();
+  }
+
+  /// Rolls back the plugin transaction and clears its state unconditionally.
+  ///
+  /// The undo result is captured before the state is dropped so a failed
+  /// rollback can never leak an undo log or savepoint list into the next
+  /// transaction.
+  pub(super) async fn rollback_plugin_txn(&mut self, budget: TimeoutBudget) -> PgResult<()> {
+    let result = self.rollback_plugin_to(0, budget).await;
+    self.txn.plugin_txn = None;
+    self.txn.plugin_savepoint_li.clear();
+    result
+  }
+}
+/// Restores `SYS_META_EXT` rows touched by `undone_li` to their previous state.
+pub(crate) async fn reconcile_plugin_undo<B: KvClient>(
+  engine: &EngineCtx<B>,
+  undone_li: &[DbUndoOp],
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  for op in undone_li {
+    match op {
+      DbUndoOp::Registry(_) => {}
+      DbUndoOp::Ext {
+        scope,
+        name: _,
+        prev,
+        next,
+      } => match prev {
+        Some((schema_id, object_id, record)) => {
+          let obj = extension_object(scope.tenant_id, scope.db_id, *schema_id, *object_id, record);
+          engine
+            .catalog
+            .kv
+            .put_extension(&obj, budget)
+            .await
+            .map_err(store_diag)?;
+          if let Some((next_schema, next_object)) = next
+            && (*next_schema, *next_object) != (*schema_id, *object_id)
+          {
+            delete_ext_row(
+              &engine.catalog.kv,
+              scope.tenant_id,
+              scope.db_id,
+              *next_schema,
+              *next_object,
+              budget,
+            )
+            .await
+            .map_err(store_diag)?;
+          }
+        }
+        None => {
+          if let Some((schema_id, object_id)) = next {
+            delete_ext_row(
+              &engine.catalog.kv,
+              scope.tenant_id,
+              scope.db_id,
+              *schema_id,
+              *object_id,
+              budget,
+            )
+            .await
+            .map_err(store_diag)?;
+          }
+        }
+      },
+      DbUndoOp::CFuncMeta {
+        scope,
+        name,
+        prev,
+        next,
+      } => match prev {
+        // A dropped function must reappear in `SYS_META_EXT`: the restored
+        // in-memory record is re-encoded at its original locator so a later
+        // catalog reload keeps the function alive.
+        Some((schema_id, object_id)) => {
+          if let Some(record) =
+            engine
+              .plugin
+              .host
+              .c_func_record_of(scope.tenant_id, scope.db_id, name)
+          {
+            let key = MetaKey {
+              tenant_id: scope.tenant_id,
+              db_id: scope.db_id,
+              schema_id: *schema_id,
+              object_id: *object_id,
+            };
+            persist_c_func_row(&engine.catalog.kv, key, &record, budget)
+              .await
+              .map_err(store_diag)?;
+          }
+          if let Some((next_schema, next_object)) = next
+            && (*next_schema, *next_object) != (*schema_id, *object_id)
+          {
+            delete_ext_row(
+              &engine.catalog.kv,
+              scope.tenant_id,
+              scope.db_id,
+              *next_schema,
+              *next_object,
+              budget,
+            )
+            .await
+            .map_err(store_diag)?;
+          }
+        }
+        None => {
+          if let Some((schema_id, object_id)) = next {
+            delete_ext_row(
+              &engine.catalog.kv,
+              scope.tenant_id,
+              scope.db_id,
+              *schema_id,
+              *object_id,
+              budget,
+            )
+            .await
+            .map_err(store_diag)?;
+          }
+        }
+      },
+      DbUndoOp::CFuncLoaded { .. } => {}
+    }
+  }
+  Ok(())
+}

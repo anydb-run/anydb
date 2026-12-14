@@ -1,0 +1,354 @@
+//! Tenant, database and schema-version API.
+
+use anydb_base::Tso;
+
+use super::*;
+
+/// Maximum number of dependent rows deleted by one bounded transaction.
+const DELETE_CHUNK: usize = 512;
+
+impl<B: KvClient> Catalog<B> {
+  /// Lists every database descriptor belonging to `tenant_id`.
+  pub async fn list_database_li(
+    &self,
+    tenant_id: TenantId,
+    budget: TimeoutBudget,
+  ) -> Result<Vec<DatabaseMeta>> {
+    let begin = db_tenant_prefix(tenant_id.get());
+    let end = strinc(&begin).ok_or(Error::CorruptKey)?;
+    let pair_li = self.scan_raw(begin, end, budget).await?;
+    let mut db_li = Vec::with_capacity(pair_li.len());
+    for (_, raw) in pair_li {
+      db_li.push(DatabaseMeta::decode(&raw)?);
+    }
+    Ok(db_li)
+  }
+
+  /// Seeds one per-database schema version fence outside the cluster epoch.
+  ///
+  /// Production schema changes must never call this: `schema_publish_li`
+  /// advances the per-database version, the cluster epoch row and the diff
+  /// journal in one CAS-arbitrated transaction, while a raw fence write would
+  /// let two unrelated changes share one epoch. Only cross-crate test fixtures
+  /// that install arbitrary historical versions may use this seed.
+  pub async fn put_schema_ver(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    ver: SchemaVer,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    self
+      .put_raw(
+        &schema_ver_key(tenant_id.get(), db_id.get()),
+        &ver.encode(),
+        budget,
+      )
+      .await
+  }
+
+  /// Loads one per-database schema version fence.
+  pub async fn get_schema_ver(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    budget: TimeoutBudget,
+  ) -> Result<Option<SchemaVer>> {
+    let raw = self
+      .get_raw(&schema_ver_key(tenant_id.get(), db_id.get()), budget)
+      .await?;
+    raw.map(|raw| SchemaVer::decode(&raw)).transpose()
+  }
+
+  /// Lists every schema diff record in global version order.
+  pub async fn list_schema_diff_li(&self, budget: TimeoutBudget) -> Result<Vec<SchemaDiff>> {
+    let begin = schema_diff_prefix();
+    let end = strinc(&begin).ok_or(Error::CorruptKey)?;
+    let pair_li = self.scan_raw(begin, end, budget).await?;
+    let mut diff_li = Vec::with_capacity(pair_li.len());
+    for (_, raw) in pair_li {
+      diff_li.push(SchemaDiff::decode(&raw)?);
+    }
+    Ok(diff_li)
+  }
+  /// Publishes one database descriptor.
+  ///
+  /// `DatabaseId(0)` is rejected because the tenant row lives in the same
+  /// system table with its own marker and must never be overwritten.
+  pub async fn register_database(
+    &self,
+    tenant_id: TenantId,
+    meta: &DatabaseMeta,
+    tenant_policy: Option<TenantPolicy>,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    self
+      .register_database_ts(tenant_id, meta, tenant_policy, budget)
+      .await
+      .map(|_| ())
+  }
+
+  /// Publishes one database descriptor and returns its commit timestamp.
+  pub async fn register_database_ts(
+    &self,
+    tenant_id: TenantId,
+    meta: &DatabaseMeta,
+    tenant_policy: Option<TenantPolicy>,
+    budget: TimeoutBudget,
+  ) -> Result<Tso> {
+    reject_reserved_db(meta.db_id)?;
+    let (tenant_ceiling, tenant_max_conn) = tenant_policy
+      .map_or((TimeoutCeiling::default(), 0), |policy| {
+        (policy.timeout_ceiling, policy.max_conn)
+      });
+    check_ceiling(meta.timeout_ceiling, tenant_ceiling)?;
+    check_conn_limit(meta.max_conn, tenant_max_conn)?;
+    let db_row_key = db_key(tenant_id.get(), meta.db_id.get());
+    let mutation_li =
+      vec![MutationEntry::put(&db_row_key, &meta.encode()?).with_assertion(Assertion::NotExist)];
+    self
+      .mutate(mutation_li, &db_row_key, budget)
+      .await
+      .map(Tso::new)
+  }
+
+  /// Loads one database descriptor.
+  pub async fn get_database(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    budget: TimeoutBudget,
+  ) -> Result<Option<DatabaseMeta>> {
+    Ok(self.get_database_with_ts(tenant_id, db_id, budget).await?.0)
+  }
+
+  /// Loads one database descriptor together with the storage snapshot timestamp.
+  pub async fn get_database_with_ts(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    budget: TimeoutBudget,
+  ) -> Result<(Option<DatabaseMeta>, Tso)> {
+    reject_reserved_db(db_id)?;
+    let ts = self.backend.tso().await?;
+    let raw = self
+      .get_at(&db_key(tenant_id.get(), db_id.get()), ts, budget)
+      .await?;
+    let meta = raw.map(|raw| DatabaseMeta::decode(&raw)).transpose()?;
+    Ok((meta, Tso::new(ts)))
+  }
+
+  /// Deletes one database descriptor plus every schema, object, reverse-OID,
+  /// object-level catalog, replication slot and snapshot row that belongs to it.
+  ///
+  /// Every dependent prefix is swept in bounded transactions, so a database
+  /// with millions of objects never builds one oversized mutation list or one
+  /// giant snapshot read.
+  pub async fn delete_database(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    self
+      .delete_database_ts(tenant_id, db_id, budget)
+      .await
+      .map(|_| ())
+  }
+
+  /// Deletes one database descriptor and its owned namespace rows, returning
+  /// the commit timestamp of the descriptor deletion.
+  ///
+  /// The deterministic `DatabaseId` becomes reusable the instant the database
+  /// row disappears, so the row is the generation fence: it is kept alive
+  /// while the old child prefixes are swept (a concurrent `register_database_ts`
+  /// then fails its `NotExist` assertion), and every remaining sweep round is
+  /// committed with an explicit row-absence assertion. A same-name database
+  /// recreated in the meantime therefore keeps its own `"public"` schema and
+  /// objects instead of being erased by the tail of the previous deletion.
+  pub async fn delete_database_ts(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    budget: TimeoutBudget,
+  ) -> Result<Tso> {
+    reject_reserved_db(db_id)?;
+    let db_row_key = db_key(tenant_id.get(), db_id.get());
+    let ver_key = schema_ver_key(tenant_id.get(), db_id.get());
+    let start_ts = self.backend.tso().await?;
+    let mut present = self.get_at(&db_row_key, start_ts, budget).await?.is_some();
+    let prefix_li = db_child_prefix_li(tenant_id, db_id);
+    let mut drop_start_ts = start_ts;
+    if present {
+      // The descriptor still exists, so it fences the whole sweep. Every round
+      // writes that row, which conflicts with a concurrent drop or recreation.
+      for begin in &prefix_li {
+        self
+          .delete_prefix_chunked_fenced(begin.clone(), &db_row_key, true, budget)
+          .await?;
+      }
+      // Each pre-clean round committed a lock record on `db_row_key` at a
+      // timestamp newer than `start_ts`. Committing the descriptor delete at
+      // the initial `start_ts` would therefore conflict with this call's own
+      // write on real TiKV, so the descriptor transaction takes a fresh
+      // snapshot and re-checks the row it is about to remove.
+      drop_start_ts = self.backend.tso().await?;
+      present = self
+        .get_at(&db_row_key, drop_start_ts, budget)
+        .await?
+        .is_some();
+    }
+    // The descriptor and its version fence are removed atomically. A database
+    // that vanished while the children were swept was dropped concurrently, so
+    // only its absence is re-asserted and a row committed by a concurrent
+    // recreation survives.
+    let mutation_li = if present {
+      vec![
+        MutationEntry::delete(&db_row_key).with_assertion(Assertion::Exist),
+        MutationEntry::delete(&ver_key),
+      ]
+    } else {
+      vec![
+        MutationEntry::lock(&db_row_key).with_assertion(Assertion::NotExist),
+        MutationEntry::delete(&ver_key),
+      ]
+    };
+    let drop_ts = match self
+      .mutate_at(drop_start_ts, mutation_li, &db_row_key, budget)
+      .await
+    {
+      Ok(ts) => Tso::new(ts),
+      // A row that was already gone can only have reappeared through a
+      // concurrent recreation: the current row belongs to a newer generation,
+      // so the absence fence below stops before touching it.
+      Err(Error::Kv(err)) if is_cas_conflict(&err) && !present => Tso::new(drop_start_ts),
+      // The row was observed present but changed before the commit. Reporting
+      // the conflict keeps this call from silently claiming a drop it never
+      // committed, and from deleting a newer generation.
+      Err(err) => return Err(err),
+    };
+    for begin in prefix_li {
+      self
+        .delete_prefix_chunked_fenced(begin, &db_row_key, false, budget)
+        .await?;
+    }
+    self.cache.remove_db(tenant_id.get(), db_id.get());
+    Ok(drop_ts)
+  }
+
+  /// Deletes every row below `begin` in bounded transactions while
+  /// `fence_key` keeps the expected presence.
+  ///
+  /// Each round scans at one snapshot and commits the deletes at that same
+  /// timestamp with a write on `fence_key`: a recreation (absent fence) or a
+  /// drop (present fence) committed in between makes the transaction conflict
+  /// and the sweep stops before touching the new generation.
+  async fn delete_prefix_chunked_fenced(
+    &self,
+    begin: Vec<u8>,
+    fence_key: &[u8],
+    expect_present: bool,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    let end = strinc(&begin).ok_or(Error::CorruptKey)?;
+    let mut attempt = 0_u32;
+    loop {
+      let ts = self.backend.tso().await?;
+      let present = self.get_at(fence_key, ts, budget).await?.is_some();
+      if present != expect_present {
+        break;
+      }
+      let pair_li = self
+        .backend
+        .scan(ScanReq {
+          begin: begin.clone(),
+          end: end.clone(),
+          limit: DELETE_CHUNK as u32,
+          ts,
+          mode: ReadMode::Leader,
+          busy_threshold_ms: 0,
+          not_fill_cache: true,
+          request_source: REQUEST_SOURCE.into(),
+          budget,
+          now: Instant::now(),
+        })
+        .await?;
+      let cnt = pair_li.len();
+      if cnt == 0 {
+        break;
+      }
+      let mut mutation_li: Vec<MutationEntry> = pair_li
+        .into_iter()
+        .map(|(key, _)| MutationEntry::delete(&key))
+        .collect();
+      let fence = MutationEntry::lock(fence_key);
+      mutation_li.push(if expect_present {
+        fence
+      } else {
+        fence.with_assertion(Assertion::NotExist)
+      });
+      match self.mutate_at(ts, mutation_li, fence_key, budget).await {
+        Ok(_) => attempt = 0,
+        Err(Error::Kv(err)) if is_cas_conflict(&err) => {
+          if attempt >= UPDATE_CONFLICT_RETRY_MAX {
+            return Err(Error::Kv(err));
+          }
+          attempt = attempt.saturating_add(1);
+          hio::maybe_yield().await;
+          let now_ts = self.backend.tso().await?;
+          if self.get_at(fence_key, now_ts, budget).await?.is_some() != expect_present {
+            break;
+          }
+          continue;
+        }
+        Err(err) => return Err(err),
+      }
+      if cnt < DELETE_CHUNK {
+        break;
+      }
+    }
+    Ok(())
+  }
+
+  /// Publishes one database descriptor after checking it against its tenant
+  /// policy.
+  pub async fn update_database(
+    &self,
+    tenant_id: TenantId,
+    meta: &DatabaseMeta,
+    tenant_policy: Option<TenantPolicy>,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    reject_reserved_db(meta.db_id)?;
+    let (tenant_ceiling, tenant_max_conn) = tenant_policy
+      .map_or((TimeoutCeiling::default(), 0), |policy| {
+        (policy.timeout_ceiling, policy.max_conn)
+      });
+    check_ceiling(meta.timeout_ceiling, tenant_ceiling)?;
+    check_conn_limit(meta.max_conn, tenant_max_conn)?;
+    let db_row_key = db_key(tenant_id.get(), meta.db_id.get());
+    let mutation_li =
+      vec![MutationEntry::put(&db_row_key, &meta.encode()?).with_assertion(Assertion::Exist)];
+    self
+      .mutate(mutation_li, &db_row_key, budget)
+      .await
+      .map(|_| ())
+  }
+}
+
+/// Every child key range owned by one database generation.
+fn db_child_prefix_li(tenant_id: TenantId, db_id: DatabaseId) -> Vec<Vec<u8>> {
+  let mut prefix_li = vec![
+    schema_db_prefix(tenant_id.get(), db_id.get()),
+    obj_db_prefix(tenant_id.get(), db_id.get()),
+    oid_db_prefix(tenant_id.get(), db_id.get()),
+    repl_slot_prefix(tenant_id.get(), db_id.get()),
+    repl_snapshot_prefix(tenant_id.get(), db_id.get()),
+    schema_diff_db_prefix(tenant_id.get(), db_id.get()),
+  ];
+  prefix_li.extend(
+    (SYS_META_VIEW..META_OBJECT_TABLE_END)
+      .map(|table_id| meta_object_db_prefix(table_id, tenant_id.get(), db_id.get())),
+  );
+  prefix_li
+}

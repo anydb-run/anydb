@@ -1,0 +1,27 @@
+[package]
+name = "anydb_trigger"
+description = "Row and statement trigger engine with transition tables and replication semantics"
+keywords = ["database", "sql", "trigger", "tikv"]
+categories = ["database"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hipstr = "0.8.2"
+log = "0.4.35"
+hio = { workspace = true, features = ["sync"] }
+anydb_base.workspace = true
+anydb_catalog.workspace = true
+anydb_frame.workspace = true
+anydb_sql_dialect.workspace = true
+thiserror = "2.0.21"
+jiff = "1.1.1"
+uuid = "1.29.3"
+

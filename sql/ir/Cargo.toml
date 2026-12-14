@@ -1,0 +1,19 @@
+[package]
+name = "anydb_sql_ir"
+description = "Engine-neutral SQL intermediate representation shared by the PostgreSQL, MariaDB and Oracle front ends"
+keywords = ["database", "sql", "sql-ir", "parser", "postgresql"]
+categories = ["database", "compilers"]
+version = "0.1.1"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_base.workspace = true
+hipstr = "0.8.2"
+thiserror = "2.0.21"

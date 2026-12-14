@@ -1,0 +1,146 @@
+//! Lazy page stream over one logical coprocessor range.
+
+use std::{rc::Rc, time::Instant};
+
+use anydb_base::TimeoutBudget;
+use anydb_kv_proto::{coprocessor, tipb::FieldType};
+use hipstr::LocalHipStr;
+
+use super::{CoprBatch, CoprOpt, PagingRamp, route_chunk_forward, route_chunk_reverse, task_from};
+use crate::{
+  backend::{CoprReq, KvClient},
+  error::{KvError, KvResult},
+};
+
+/// Lazy page stream over one logical coprocessor range.
+///
+/// Each [`Self::next_page`] dispatches at most one backend page and advances
+/// the cursor by the covered range reported by the backend, so a caller that
+/// stops early never materialises the whole table. The page size grows
+/// geometrically through [`PagingRamp`] while the plan allows paging.
+pub struct CoprStream<B> {
+  pub(super) backend: Rc<B>,
+  /// Whether the plan scans an index in descending order.
+  pub(super) desc: bool,
+  /// Whether the plan disables paging above a top-N or limit.
+  pub(super) disables_paging: bool,
+  pub(super) opt: CoprOpt,
+  /// Encoded plan shared by every page of this stream.
+  pub(super) dag_data: Rc<[u8]>,
+  pub(super) out_field_li: Vec<FieldType>,
+  pub(super) start_ts: u64,
+  pub(super) range: coprocessor::KeyRange,
+  pub(super) cursor: Vec<u8>,
+  pub(super) ramp: PagingRamp,
+  pub(super) done: bool,
+}
+
+impl<B: KvClient + 'static> CoprStream<B> {
+  /// Pulls the next page, or `None` once the whole range was consumed.
+  pub async fn next_page(
+    &mut self,
+    budget: TimeoutBudget,
+    now: Instant,
+  ) -> KvResult<Option<CoprBatch>> {
+    let desc = self.desc;
+    let exhausted = if desc {
+      self.cursor.as_slice() <= self.range.start.as_slice()
+    } else {
+      self.cursor.as_slice() >= self.range.end.as_slice()
+    };
+    if self.done || exhausted {
+      return Ok(None);
+    }
+    let route_li = if desc {
+      route_chunk_reverse(self.backend.as_ref(), &self.cursor, &self.range.start, 1).await?
+    } else {
+      route_chunk_forward(self.backend.as_ref(), &self.cursor, &self.range.end, 1).await?
+    };
+    let Some(route) = route_li.first().cloned() else {
+      return Err(KvError::Coprocessor("no region covers the request range"));
+    };
+    let route_start = route.start.clone();
+    let route_end = route.end.clone();
+    let window = self.backend.window(route.store_id);
+    let paging_size = if self.disables_paging || self.opt.paging_size == 0 {
+      0
+    } else {
+      self.ramp.size().max(1).min(window.paging_size() as u64)
+    };
+    let req = CoprReq {
+      dag_data: Rc::clone(&self.dag_data),
+      out_field_li: self.out_field_li.clone(),
+      task_li: vec![task_from(&route)],
+      desc,
+      start_ts: self.start_ts,
+      paging_size,
+      is_cache_enabled: self.opt.is_cache_enabled,
+      cache_if_match_version: self.opt.cache_if_match_version,
+      req_type: self.opt.req_type,
+      single_region: true,
+      single_page: true,
+      read_mode: self.opt.read_mode,
+      busy_threshold_ms: self.opt.busy_threshold_ms,
+      not_fill_cache: self.opt.not_fill_cache,
+      request_source: LocalHipStr::from(self.opt.request_source),
+      budget,
+      now,
+    };
+    let batch = self.backend.coprocessor(req).await?;
+    if desc {
+      // A descending backend reports the remaining upper bound through
+      // `next_range.start`; an equal bound means a split must be re-routed
+      // before the cursor can move below the region.
+      let covered_start = batch
+        .next_range
+        .as_ref()
+        .map(|next| next.start.clone())
+        .filter(|start| {
+          start.as_slice() <= self.cursor.as_slice()
+            && start.as_slice() >= self.range.start.as_slice()
+        });
+      match covered_start {
+        Some(start) => {
+          self.cursor = start;
+          if paging_size != 0 {
+            let _ = self.ramp.grow();
+          }
+        }
+        None if route_start.as_slice() > self.range.start.as_slice() => self.cursor = route_start,
+        None => {
+          self.done = true;
+          self.cursor = self.range.start.clone();
+        }
+      }
+      if self.cursor.as_slice() <= self.range.start.as_slice() {
+        self.done = true;
+      }
+      return Ok(Some(batch));
+    }
+    let covered_end = batch
+      .next_range
+      .as_ref()
+      .map(|next| next.end.clone())
+      .filter(|end| {
+        end.as_slice() > self.cursor.as_slice()
+          && (route_end.is_empty() || end.as_slice() < route_end.as_slice())
+      });
+    match covered_end {
+      Some(end) => {
+        self.cursor = end;
+        if paging_size != 0 {
+          let _ = self.ramp.grow();
+        }
+      }
+      None if route_end.as_slice() > self.cursor.as_slice() => self.cursor = route_end,
+      None => {
+        self.done = true;
+        self.cursor = self.range.end.clone();
+      }
+    }
+    if self.cursor.as_slice() >= self.range.end.as_slice() {
+      self.done = true;
+    }
+    Ok(Some(batch))
+  }
+}

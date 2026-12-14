@@ -1,0 +1,54 @@
+[package]
+name = "anydb_net"
+description = "Protocol-agnostic per-core TCP/UDS listeners, TLS/ALPN/SNI and million-connection idle dehydration pool over hio"
+keywords = ["network", "tls", "alpn", "thread-per-core", "hio"]
+categories = ["network-programming", "asynchronous", "database"]
+version = "0.1.3"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Opt-in Linux kernel-TLS offload for short-lived connections. It stays out of
+# the default build: an offloaded socket neither answers a TLS 1.3 `KeyUpdate`
+# nor tracks the cipher-suite confidentiality limit, so a long-lived session
+# must keep userspace TLS.
+ktls = ["hio/ktls"]
+
+[dependencies]
+anydb_base.workspace = true
+anydb_engine_spi = { workspace = true, features = ["server"] }
+hio = { workspace = true, default-features = false, features = [
+  "tcp",
+  "uds",
+  "dns",
+  "signal",
+  "chan",
+  "sync",
+  "mesh",
+  "tls",
+  "cert",
+  "ext",
+  "idle"
+] }
+hipstr.workspace = true
+ihash.workspace = true
+log.workspace = true
+rustls = { version = "0.23.49", default-features = false, features = [
+  "std",
+  "tls12"
+] }
+rustls-graviola-quic = "0.4.9"
+rustls-pemfile = "2.2.0"
+thiserror.workspace = true
+
+[dev-dependencies]
+ctor = "1.0.14"
+hio = { workspace = true, features = ["idle"] }
+log_init = "0.1.40"
+rcgen = { version = "0.14.12", default-features = false, features = ["ring"] }

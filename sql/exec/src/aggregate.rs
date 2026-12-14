@@ -1,0 +1,51 @@
+//! Hash and streamed aggregation, two-stage finalization and grouping sets.
+
+use core::{
+  cmp::Ordering,
+  future::Future,
+  mem::{replace, size_of, take},
+  pin::Pin,
+  slice::from_ref,
+};
+use std::collections::VecDeque;
+
+use anydb_base::{
+  Datum, OwnedDatum, SqlArray, SqlDecimal, SqlInterval, SqlType, jsonb_build_array,
+  jsonb_build_object,
+};
+use anydb_kv::{KvClient, TiKvClient};
+use anydb_plan::AggFunc;
+use anydb_sql_dialect::SqlDialect;
+use anydb_sql_ir::{NullOrder, SortDir};
+use bigdecimal::{BigDecimal, RoundingMode, ToPrimitive};
+use hipstr::LocalHipStr;
+use ihash::{HashMap, HashSet};
+use smallvec::SmallVec;
+use zmij::Buffer as ZmijBuffer;
+
+use crate::{
+  chunk::{DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow, ensure_work_mem},
+  context::ExecContext,
+  error::{Error, Result},
+  eval::SysViewHostSpi,
+  expr::{Predicate, ScalarExpr, as_bool, cmp_datum, datum_text},
+  operator::{ExecutorMeta, PhysExec, encode_row_key_into_small, next_boxed},
+  runtime_filter::exact_encode_datum_into,
+  spill::{HioSpillDevice, RunFilterKind, SpillBackend, SpillManager},
+};
+
+include!("aggregate/state.rs");
+
+include!("aggregate/table.rs");
+
+include!("aggregate/finalize.rs");
+
+include!("aggregate/distinct.rs");
+
+include!("aggregate/partial.rs");
+
+include!("aggregate/hash.rs");
+
+include!("aggregate/spill_output.rs");
+
+include!("aggregate/spill.rs");

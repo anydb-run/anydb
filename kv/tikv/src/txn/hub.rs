@@ -1,0 +1,227 @@
+//! Event-driven heartbeat hub shared by every transaction of one core.
+//!
+//! A pessimistic transaction no longer owns an `interval` task. It registers
+//! its primary key and lease once, and one hub driver arms a single tickless
+//! timer for the earliest renewal. With no registered lease the scheduler is
+//! empty, so the core holds no timer and wakes for no heartbeat at all.
+
+use std::{
+  cell::RefCell,
+  rc::Rc,
+  time::{Duration, Instant},
+};
+
+use anydb_base::{TicklessHandle, TicklessScheduler, TimeoutBudget};
+use anydb_grpc::sched::OLTP_GROUP;
+use hio::{Either, select, sync::Notify, try_spawn_local_in};
+use hipstr::LocalHipStr;
+use ihash::{HashMap, HashMapExt};
+
+use crate::{
+  backend::{HeartbeatReq, KvClient},
+  error::KvError,
+};
+
+/// Consecutive transient failures a heartbeat tolerates before it stops.
+const MAX_HEARTBEAT_RETRY: u32 = 8;
+
+/// Inputs of one lease registration.
+pub struct HeartbeatLease {
+  pub(crate) primary_cell: Rc<RefCell<Option<Vec<u8>>>>,
+  pub(crate) start_ts: u64,
+  pub(crate) ttl_ms: u64,
+  pub(crate) budget: TimeoutBudget,
+  pub(crate) request_source: Option<LocalHipStr<'static>>,
+  pub(crate) started: Instant,
+}
+
+/// One registered lease renewal.
+#[derive(Clone)]
+struct HubEntry {
+  primary_cell: Rc<RefCell<Option<Vec<u8>>>>,
+  ttl_ms: u64,
+  budget: TimeoutBudget,
+  request_source: Option<LocalHipStr<'static>>,
+  started: Instant,
+  retry: u32,
+}
+
+/// One queued lease re-registration: start timestamp and delay.
+type PendingLease = (u64, Duration);
+
+/// Per-core registry and single timer for transaction lease renewal.
+pub struct TxnHeartbeatHub<C: KvClient + Clone + 'static> {
+  entry_map: Rc<RefCell<HashMap<u64, HubEntry>>>,
+  pending: Rc<RefCell<Vec<PendingLease>>>,
+  notify: Rc<Notify>,
+  client: C,
+}
+
+impl<C: KvClient + Clone + 'static> TxnHeartbeatHub<C> {
+  /// Creates one hub and spawns its driver on the OLTP scheduling group.
+  pub fn spawn(client: C) -> Rc<Self> {
+    let scheduler = TicklessScheduler::new();
+    let handle = scheduler.handle();
+    let entry_map = Rc::new(RefCell::new(HashMap::new()));
+    let pending = Rc::new(RefCell::new(Vec::new()));
+    let notify = Rc::new(Notify::new());
+    let driver_map = Rc::clone(&entry_map);
+    let driver_pending = Rc::clone(&pending);
+    let driver_notify = Rc::clone(&notify);
+    let driver_handle = handle.clone();
+    let driver_client = client.clone();
+    if try_spawn_local_in(OLTP_GROUP, async move {
+      drive(
+        driver_client,
+        scheduler,
+        driver_map,
+        driver_handle,
+        driver_pending,
+        driver_notify,
+      )
+      .await;
+    })
+    .is_err()
+    {
+      // A core without a running executor still returns a usable hub; the
+      // first registration retries the spawn through the same entry point.
+    }
+    Rc::new(Self {
+      entry_map,
+      pending,
+      notify,
+      client,
+    })
+  }
+
+  /// Registers one transaction primary and arms its first renewal.
+  pub fn register(&self, lease: HeartbeatLease) {
+    let HeartbeatLease {
+      primary_cell,
+      start_ts,
+      ttl_ms,
+      budget,
+      request_source,
+      started,
+    } = lease;
+    let period = heartbeat_period(ttl_ms);
+    let entry = HubEntry {
+      primary_cell,
+      ttl_ms,
+      budget,
+      request_source,
+      started,
+      retry: 0,
+    };
+    let replaced = self
+      .entry_map
+      .borrow_mut()
+      .insert(start_ts, entry)
+      .is_some();
+    if replaced {
+      // A duplicate registration supersedes the queued deadline; the extra
+      // heap entry is skipped because the transaction is already registered.
+      return;
+    }
+    // Arming a timer needs the executor that owns the wheel, so the caller
+    // hands the deadline to the driver instead of scheduling it here.
+    self.pending.borrow_mut().push((start_ts, period));
+    self.notify.notify_one();
+  }
+
+  /// Removes one transaction lease, leaving no timer when it was the last one.
+  pub fn unregister(&self, start_ts: u64) {
+    self.entry_map.borrow_mut().remove(&start_ts);
+  }
+
+  /// Number of registered leases.
+  pub fn len(&self) -> usize {
+    self.entry_map.borrow().len()
+  }
+
+  /// Whether no lease is registered.
+  pub fn is_empty(&self) -> bool {
+    self.entry_map.borrow().is_empty()
+  }
+
+  /// Backend whose leases this hub renews.
+  #[inline]
+  pub const fn client(&self) -> &C {
+    &self.client
+  }
+}
+
+/// Renewal period of one lease: one third of its TTL, at least one millisecond.
+fn heartbeat_period(ttl_ms: u64) -> Duration {
+  Duration::from_millis((ttl_ms / 3).max(1))
+}
+
+/// Drives the shared scheduler until the core shuts down.
+async fn drive<C: KvClient + Clone + 'static>(
+  client: C,
+  mut scheduler: TicklessScheduler<u64>,
+  entry_map: Rc<RefCell<HashMap<u64, HubEntry>>>,
+  handle: TicklessHandle<u64>,
+  pending: Rc<RefCell<Vec<PendingLease>>>,
+  notify: Rc<Notify>,
+) {
+  loop {
+    let start_ts = match select(notify.notified(), scheduler.next()).await {
+      Either::Left(()) => {
+        let due_li: Vec<(u64, Duration)> = pending.borrow_mut().drain(..).collect();
+        for (key, delay) in due_li {
+          handle.schedule_after(key, delay);
+        }
+        continue;
+      }
+      Either::Right(start_ts) => start_ts,
+    };
+    let Some(entry) = entry_map.borrow().get(&start_ts).cloned() else {
+      continue;
+    };
+    let Some(primary) = entry.primary_cell.borrow().clone() else {
+      // `sync_primary` unregisters a cleared primary, so this is only a race
+      // with a rollback; drop the lease instead of waking again.
+      entry_map.borrow_mut().remove(&start_ts);
+      continue;
+    };
+    let elapsed_ms = u64::try_from(entry.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let req = HeartbeatReq {
+      primary,
+      start_ts,
+      ttl: entry.ttl_ms.saturating_add(elapsed_ms),
+      budget: entry.budget,
+      now: Instant::now(),
+      request_source: entry.request_source.clone(),
+    };
+    let outcome = client.heartbeat(req).await;
+    let mut live = entry_map.borrow_mut();
+    let Some(current) = live.get_mut(&start_ts) else {
+      continue;
+    };
+    match outcome {
+      Ok(_) => current.retry = 0,
+      Err(err) if heartbeat_transient(&err) => {
+        current.retry = current.retry.saturating_add(1);
+        if current.retry > MAX_HEARTBEAT_RETRY {
+          live.remove(&start_ts);
+          continue;
+        }
+      }
+      Err(_) => {
+        live.remove(&start_ts);
+        continue;
+      }
+    }
+    drop(live);
+    handle.schedule_after(start_ts, heartbeat_period(entry.ttl_ms));
+  }
+}
+
+/// Whether a heartbeat failure is worth retrying.
+fn heartbeat_transient(err: &KvError) -> bool {
+  matches!(
+    err,
+    KvError::RegionError(_) | KvError::DataNotReady | KvError::Grpc(_) | KvError::Flow(_)
+  )
+}

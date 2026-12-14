@@ -1,0 +1,350 @@
+use crate::runtime_filter::{canonical_encode_datum_into_exact, canonical_encode_into_exact};
+
+impl<B: KvClient> HashJoinExec<B> {
+  /// Uses a caller-provided device for Grace build partitions.
+  pub fn with_spill(mut self, spill: SpillManager<SpillBackend>) -> Self {
+    self.spill = Some(spill);
+    self
+  }
+
+  /// Uses a caller-provided device for Grace probe partitions.
+  pub fn with_probe_spill(mut self, probe_spill: SpillManager<SpillBackend>) -> Self {
+    self.probe_spill = Some(probe_spill);
+    self
+  }
+
+  /// Attaches the non-equi `ON` conjuncts, evaluated on `probe || build`.
+  pub fn with_residual(mut self, residual: Predicate) -> Self {
+    self.residual = Some(Box::new(residual));
+    self
+  }
+
+  /// Marks the join key collation as non-binary, disabling the runtime filter.
+  pub const fn with_collation_is_binary(mut self, collation_is_binary: bool) -> Self {
+    self.collation_is_binary = collation_is_binary;
+    self
+  }
+
+  /// Replaces the build-side memory budget.
+  pub const fn with_work_mem(mut self, work_mem: usize) -> Self {
+    self.work_mem = work_mem;
+    self
+  }
+
+  async fn initialize<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P, B>,
+  ) -> Result<()> {
+    let work_mem = self.work_mem.min(ctx.work_mem).max(1);
+    self.work_mem = work_mem;
+    let mut build_byte = 0usize;
+    let mut grace_build: Option<SpillManager<SpillBackend>> = None;
+    while let Some(chunk) = next_boxed(&mut self.build, ctx).await? {
+      ctx.checkpoint().await?;
+      let incoming_byte = estimate_chunk_byte(&chunk);
+      if grace_build.is_none() {
+        if build_byte.saturating_add(incoming_byte) <= work_mem {
+          build_byte = build_byte.saturating_add(incoming_byte);
+          self.absorb_build(chunk, ctx).await?;
+          continue;
+        }
+        let mut manager = match self.spill.take() {
+          Some(manager) => manager,
+          None => context_spill(ctx)?,
+        };
+        manager = manager.with_collation_is_binary(self.collation_is_binary);
+        let accumulated_li = take(&mut self.build_chunk_li);
+        // Drop the partial in-memory bucket map before Grace partitioning.
+        self.bucket.clear();
+        self.null_build_idx_li.clear();
+        self.build_handle_li.clear();
+        for accumulated in &accumulated_li {
+          self.partition_build(&mut manager, accumulated, ctx).await?;
+        }
+        self.partition_build(&mut manager, &chunk, ctx).await?;
+        grace_build = Some(manager);
+        continue;
+      }
+      let manager = grace_build.as_mut().ok_or(Error::WorkMemExceeded)?;
+      self.partition_build(manager, &chunk, ctx).await?;
+    }
+    if let Some(build_spill) = grace_build {
+      self.grace_state.grace = true;
+      self.grace_state.grace_build = Some(build_spill);
+      self.partition_probe(ctx).await?;
+      self.initialized = true;
+      return Ok(());
+    }
+    let key_ty = self.key_ty_li.first().copied().unwrap_or(SqlType::Unknown);
+    // A plain column key streams straight from its lane into the filter; only
+    // an expression key needs an owning value to evaluate per build row.
+    let filter = match self.build_key_li.first() {
+      Some(ScalarExpr::Col(col)) => {
+        let col = *col;
+        let key_li = self.build_handle_li.iter().filter_map(|handle| {
+          self
+            .build_chunk_li
+            .get(handle.chunk as usize)
+            .and_then(|chunk| chunk.datum(handle.row as usize, col))
+        });
+        let key_li = key_li.filter(|value| !value.is_null());
+        if self.exact_int_hash {
+          RuntimeFilter::build_with_null_datum_exact(key_li, key_ty, self.build_has_null)?
+        } else {
+          RuntimeFilter::build_with_null_datum(
+            key_li,
+            key_ty,
+            self.collation_is_binary,
+            self.build_has_null,
+          )?
+        }
+      }
+      Some(key) => {
+        let mut key_li = Vec::with_capacity(self.build_handle_li.len());
+        for handle in &self.build_handle_li {
+          let chunk = self
+            .build_chunk_li
+            .get(handle.chunk as usize)
+            .ok_or(Error::RowWidth)?;
+          let row = owned_row(chunk, handle.row as usize)?;
+          let value = eval_row_async(ctx, |ctx| key.eval_in(&row, ctx)).await?;
+          if !value.is_null() {
+            key_li.push(value);
+          }
+        }
+        // Expression keys share the probe's exact-integer hash domain mode.
+        if self.exact_int_hash {
+          RuntimeFilter::build_with_null_datum_exact(
+            key_li.iter().map(OwnedDatum::as_datum),
+            key_ty,
+            self.build_has_null,
+          )?
+        } else {
+          RuntimeFilter::build_with_null(
+            &key_li,
+            key_ty,
+            self.collation_is_binary,
+            self.build_has_null,
+          )?
+        }
+      }
+      None => {
+        RuntimeFilter::build_with_null(&[], key_ty, self.collation_is_binary, self.build_has_null)?
+      }
+    };
+    self.filter = Some(Box::new(filter));
+    self.matched = vec![false; self.build_handle_li.len()];
+    self.initialized = true;
+    Ok(())
+  }
+
+  /// Absorbs one build batch into the exact in-memory bucket map.
+  async fn absorb_build<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    chunk: DataChunk,
+    ctx: &mut ExecContext<D, P, B>,
+  ) -> Result<()> {
+    let chunk_idx = u32::try_from(self.build_chunk_li.len()).map_err(|_| Error::WorkMemExceeded)?;
+    for row in 0..chunk.row_len() {
+      let idx = u32::try_from(self.build_handle_li.len()).map_err(|_| Error::WorkMemExceeded)?;
+      let hash = self
+        .hash_of_chunk(&chunk, row, &self.build_key_li, ctx)
+        .await?;
+      match hash {
+        Some(hash) => {
+          self.bucket.push(Some(hash));
+        }
+        None => {
+          self.build_has_null = true;
+          self.null_build_idx_li.push(idx);
+          self.bucket.push(None);
+        }
+      }
+      self.build_handle_li.push(RowHandle {
+        chunk: chunk_idx,
+        row: u32::try_from(row).map_err(|_| Error::WorkMemExceeded)?,
+      });
+    }
+    self.build_chunk_li.push(chunk);
+    Ok(())
+  }
+
+  /// Writes one build batch into its Grace partitions.
+  async fn partition_build<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    manager: &mut SpillManager<SpillBackend>,
+    chunk: &DataChunk,
+    ctx: &mut ExecContext<D, P, B>,
+  ) -> Result<()> {
+    let mut part_li: Vec<Vec<usize>> = vec![Vec::new(); usize::from(GRACE_PART_CNT) + 1];
+    for index in 0..chunk.row_len() {
+      let part = match self
+        .hash_of_chunk(chunk, index, &self.build_key_li, ctx)
+        .await?
+      {
+        Some(hash) => (hash % u64::from(GRACE_PART_CNT)) as u16,
+        None => {
+          self.build_has_null = true;
+          GRACE_NULL_PART
+        }
+      };
+      if let Some(slot) = part_li.get_mut(usize::from(part)) {
+        slot.push(index);
+      }
+    }
+    for (part, row_li) in part_li.iter().enumerate() {
+      if row_li.is_empty() {
+        continue;
+      }
+      let Ok(part) = u16::try_from(part) else {
+        continue;
+      };
+      let part_chunk = chunk.select(row_li)?;
+      manager
+        .write_run(part, &part_chunk, RunFilterKind::None, ctx)
+        .await?;
+    }
+    Ok(())
+  }
+
+  /// Partitions the probe side once; partitions are joined lazily by pull.
+  async fn partition_probe<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    ctx: &mut ExecContext<D, P, B>,
+  ) -> Result<()> {
+    let mut probe_spill = match self.probe_spill.take() {
+      Some(manager) => manager,
+      None => context_spill(ctx)?,
+    };
+    while let Some(chunk) = next_boxed(&mut self.probe, ctx).await? {
+      ctx.checkpoint().await?;
+      let mut part_li: Vec<Vec<usize>> = vec![Vec::new(); usize::from(GRACE_PART_CNT) + 1];
+      for index in 0..chunk.row_len() {
+        let part = match self
+          .hash_of_chunk(&chunk, index, &self.probe_key_li, ctx)
+          .await?
+        {
+          Some(hash) => (hash % u64::from(GRACE_PART_CNT)) as u16,
+          None => GRACE_NULL_PART,
+        };
+        if let Some(slot) = part_li.get_mut(usize::from(part)) {
+          slot.push(index);
+        }
+      }
+      for (part, row_li) in part_li.iter().enumerate() {
+        if row_li.is_empty() {
+          continue;
+        }
+        let Ok(part) = u16::try_from(part) else {
+          continue;
+        };
+        let part_chunk = chunk.select(row_li)?;
+        probe_spill
+          .write_run(part, &part_chunk, RunFilterKind::None, ctx)
+          .await?;
+      }
+    }
+    self.grace_state.grace_probe_spill = Some(probe_spill);
+    Ok(())
+  }
+
+  /// Evaluates the join key of one selected row directly from its lanes.
+  async fn hash_of_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &self,
+    chunk: &DataChunk,
+    row: usize,
+    key_li: &[ScalarExpr],
+    ctx: &mut ExecContext<D, P, B>,
+  ) -> Result<Option<u64>> {
+    let mut out: SmallVec<[u8; 64]> = SmallVec::new();
+    if !self
+      .encode_key_chunk(chunk, row, key_li, ctx, &mut out)
+      .await?
+    {
+      return Ok(None);
+    }
+    Ok(Some(hash_key_bytes(&out)))
+  }
+
+  /// Encodes one join key from the column lanes into `out`.
+  async fn encode_key_chunk<D: SqlDialect, P: SysViewHostSpi>(
+    &self,
+    chunk: &DataChunk,
+    row: usize,
+    key_li: &[ScalarExpr],
+    ctx: &mut ExecContext<D, P, B>,
+    out: &mut SmallVec<[u8; 64]>,
+  ) -> Result<bool> {
+    let mut raw: SmallVec<[u8; 64]> = SmallVec::new();
+    let mut row_buf: Option<DataRow> = None;
+    for (idx, key) in key_li.iter().enumerate() {
+      let key_ty = self.key_ty_li.get(idx).copied().unwrap_or(SqlType::Unknown);
+      raw.clear();
+      match key {
+        ScalarExpr::Col(col) => {
+          let value = chunk.datum(row, *col).ok_or(Error::RowWidth)?;
+          let encoded = if self.exact_int_hash {
+            canonical_encode_datum_into_exact(value, key_ty, &mut raw)
+          } else {
+            canonical_encode_datum_into(value, key_ty, &mut raw)
+          };
+          if encoded.is_none() {
+            return Ok(false);
+          }
+        }
+        _ => {
+          if row_buf.is_none() {
+            row_buf = Some(owned_row(chunk, row)?);
+          }
+          let row = row_buf.as_ref().ok_or(Error::RowWidth)?;
+          let value = eval_row_async(ctx, |ctx| key.eval_in(row, ctx)).await?;
+          let encoded = if self.exact_int_hash {
+            canonical_encode_into_exact(&value, key_ty, &mut raw)
+          } else {
+            canonical_encode_into(&value, key_ty, &mut raw)
+          };
+          if encoded.is_none() {
+            return Ok(false);
+          }
+        }
+      }
+      if key_li.len() > 1 {
+        out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+      }
+      out.extend_from_slice(&raw);
+    }
+    Ok(true)
+  }
+
+  /// Hashes the join key of one materialized row.
+  async fn hash_of<D: SqlDialect, P: SysViewHostSpi>(
+    &self,
+    row: &[OwnedDatum],
+    key_li: &[ScalarExpr],
+    ctx: &mut ExecContext<D, P, B>,
+  ) -> Result<Option<u64>> {
+    let mut out: SmallVec<[u8; 64]> = SmallVec::new();
+    let mut raw: SmallVec<[u8; 64]> = SmallVec::new();
+    for (idx, key) in key_li.iter().enumerate() {
+      let value = eval_row_async(ctx, |ctx| key.eval_in(row, ctx)).await?;
+      if value.is_null() {
+        return Ok(None);
+      }
+      let key_ty = self.key_ty_li.get(idx).copied().unwrap_or(SqlType::Unknown);
+      raw.clear();
+      let encoded = if self.exact_int_hash {
+        canonical_encode_into_exact(&value, key_ty, &mut raw)
+      } else {
+        canonical_encode_into(&value, key_ty, &mut raw)
+      };
+      if encoded.is_none() {
+        return Ok(None);
+      }
+      if key_li.len() > 1 {
+        out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+      }
+      out.extend_from_slice(&raw);
+    }
+    Ok(Some(hash_key_bytes(&out)))
+  }
+}

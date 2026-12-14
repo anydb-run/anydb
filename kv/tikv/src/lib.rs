@@ -1,0 +1,67 @@
+//! TiKV 9 client for anydb.
+//!
+//! The crate is the single layer that injects and strips the API v2
+//! `x{keyspace}` prefix. It runs entirely on one `hio` core: region routing,
+//! TSO batching, Percolator transactions, unary coprocessor scheduling and CDC
+//! all stay `!Send` and allocation-light.
+
+mod backend;
+mod cdc;
+mod cfg;
+mod copr;
+mod error;
+mod http;
+mod join;
+mod keyspace;
+mod lock;
+mod pd;
+mod real;
+mod region;
+mod retry;
+pub mod rpc;
+mod sched;
+mod transport;
+mod txn;
+mod usage;
+
+pub use backend::{
+  ClusterBackend, CoprReq, CoprTask, DestroyReq, GetReq, KvClient, KvIdentity, Route, ScanReq,
+  TikvCluster,
+};
+pub use cdc::{
+  CdcBatch, CdcClient, CdcEvent, CdcOp, CdcPollReq, CdcPollResp, CdcSource, GrpcCdcSource,
+  OldValueCache, ResolvedWatermark,
+};
+pub use cfg::connect_transport;
+pub use copr::{
+  AnalyzeRun, CoprBatch, CoprClient, CoprOpt, CoprRow, CoprRowRef, CoprRun, CoprStream, CoprValue,
+  DagPlan, ExecNode, PagingRamp, REQ_TYPE_ANALYZE, REQ_TYPE_DAG, decode_select, field_tp,
+  field_type, field_type_of_column, storage_field_type, wider_sql_type,
+};
+pub use error::{IncompatibleInfo, KvError, KvResult, LockedKey};
+pub use keyspace::{
+  ContextCfg, KeyspaceCodec, KeyspaceSource, MIN_PHYSICAL_TABLE_ID, resolve_keyspace,
+  resolve_keyspace_layout, table_key, unsafe_destroy_range,
+};
+pub use lock::{
+  LockResolver, RESOLVED_LOCK_CACHE_CAP, ResolveOutcome, ResolvedLockCache, TXN_STATUS_CACHE_CAP,
+  TxnStatusCache,
+};
+pub use pd::{
+  DestroyRangePair, GcBarrier, GcBound, GcCoordinator, GcDestroyTask, GcPd, GcState, PdClient,
+  TsoAlloc, TsoBatcher, TsoSource, TxnSafePointAdvance,
+};
+pub use real::TiKvClient;
+pub use region::{
+  BucketMeta, DEFAULT_REGION_CAPACITY, LocalRegionCache, RegionMeta, RegionRecovery,
+  recover_region_error,
+};
+pub use retry::{RetryCfg, RetryClass, RetryFailure, retry_delay, run_with_retry};
+pub use transport::TiKvTransport;
+pub use txn::{
+  ASYNC_COMMIT_MAX_MUTATION_CNT, ASYNC_COMMIT_MAX_SECONDARY_KEY_BYTE, ASYNC_COMMIT_OFFSET_MS,
+  ApproxNow, CommitKind, CommitOutcome, CommitPlan, DEFAULT_LOCK_TTL_MS, FLUSH_CONCURRENCY,
+  LockEntry, MutOp, MutationEntry, ONE_PC_MAX_MUTATION_BYTE, ONE_PC_MAX_MUTATION_CNT, ReadMode,
+  TiKvTxn, TxnCfg, TxnHeartbeatHub, TxnMode, TxnState,
+};
+pub use usage::{RpcUsage, is_internal};

@@ -1,0 +1,395 @@
+//! Local mutation overlay, prerequisite assertions and savepoint undo logs.
+//!
+//! The overlay stacks the writes of one logical key by savepoint depth, so a
+//! `ROLLBACK TO` drops exactly the depth it reverses while the enclosing writes
+//! survive. Two bookkeeping sets live beside the values: the assertion the first
+//! mutation of a key depended on, and the keys whose last pipelined flush was a
+//! delete. Both keep a prewrite honest when the latest buffered value alone
+//! would lose the original prerequisite.
+
+use std::mem::take;
+
+use anydb_index::{Handle, IndexEntry, IndexSpec};
+use anydb_kv::{KvClient, TxnMode};
+use anydb_kv_proto::kvrpcpb::Assertion;
+use anydb_tuple::KeyBuf;
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
+
+use super::{
+  SqlTxn,
+  types::{HeldLockMode, MutationOverlay, OverlayEntry, Savepoint, TxnStateTag},
+};
+use crate::error::{Error, Result};
+
+/// Local secondary-index entries returned by
+/// [`SqlTxn::local_index_delta_li`], ordered by index key.
+pub type LocalIndexDeltaLi = Vec<(Vec<u8>, Option<Handle>)>;
+
+/// Lazily allocated write overlay, lock bookkeeping and serializable read set.
+pub(super) struct TxnWriteState {
+  pub(super) overlay: MutationOverlay,
+  /// Assertion the first mutation of a key depended on, tagged with the depth
+  /// that produced it.
+  ///
+  /// A later write of the same key must not drop the assertion: an insert that
+  /// asserted `NotExist` and is then updated or deleted still requires the key
+  /// to be absent from committed storage, or the prewrite would silently
+  /// overwrite a row another transaction committed concurrently.
+  pub(super) base_assertion: HashMap<KeyBuf, (u16, Option<Assertion>)>,
+  /// Keys whose last flushed mutation was a delete.
+  ///
+  /// A pipelined flush hands the mutations to TiKV, so the local overlay no
+  /// longer knows the key was deleted. A re-insert of such a key must not carry
+  /// `NotExist`: the pending delete is not committed state yet.
+  pub(super) flushed_delete_li: HashSet<KeyBuf>,
+  pub(super) lock_mode: HashMap<KeyBuf, HeldLockMode>,
+  pub(super) first_locked_depth: HashMap<KeyBuf, u16>,
+  pub(super) read_key_li: HashSet<KeyBuf>,
+  pub(super) epoch_read_li: HashMap<KeyBuf, u64>,
+  /// Table scopes whose complete epoch bucket set is already in the read set.
+  ///
+  /// The pair is `(phys_table_id, scope_id)`, where an absent scope denotes the
+  /// unscoped bucket set. The marker is a short circuit only: the read set
+  /// still holds every bucket key, so validation and commit locking are
+  /// unchanged.
+  pub(super) epoch_exact_li: HashSet<(i64, Option<u64>)>,
+  pub(super) epoch_write_li: HashMap<KeyBuf, u16>,
+}
+
+impl TxnWriteState {
+  pub(super) fn new() -> Self {
+    Self {
+      overlay: MutationOverlay::new(),
+      base_assertion: HashMap::new(),
+      flushed_delete_li: HashSet::new(),
+      lock_mode: HashMap::new(),
+      first_locked_depth: HashMap::new(),
+      read_key_li: HashSet::new(),
+      epoch_read_li: HashMap::new(),
+      epoch_exact_li: HashSet::new(),
+      epoch_write_li: HashMap::new(),
+    }
+  }
+
+  /// Assertion a key's next prewrite must carry.
+  ///
+  /// The first mutation wins while it asserted something; otherwise the latest
+  /// mutation's own assertion applies.
+  fn assertion_of(&self, key: &KeyBuf, last: &OverlayEntry) -> Option<Assertion> {
+    self
+      .base_assertion
+      .get(key)
+      .and_then(|(_, assertion)| *assertion)
+      .or(last.assertion)
+  }
+}
+
+/// Lazily allocated savepoint stack and its per-depth undo logs.
+pub(super) struct SavepointLog {
+  pub(super) savepoint_li: Vec<Savepoint>,
+  pub(super) overlay_log: Vec<HashSet<KeyBuf>>,
+  pub(super) lock_mode_log: Vec<HashMap<KeyBuf, HeldLockMode>>,
+}
+
+impl SavepointLog {
+  pub(super) fn new() -> Self {
+    Self {
+      savepoint_li: Vec::new(),
+      overlay_log: vec![HashSet::new()],
+      lock_mode_log: vec![HashMap::new()],
+    }
+  }
+}
+
+impl<B: KvClient> SqlTxn<B> {
+  /// Lazily allocates the write state of the first write or SSI read.
+  pub(super) fn write(&mut self) -> &mut TxnWriteState {
+    self
+      .write
+      .get_or_insert_with(|| Box::new(TxnWriteState::new()))
+  }
+
+  /// Read-only view of the write state, absent until the first write.
+  pub(super) fn write_ref(&self) -> Option<&TxnWriteState> {
+    self.write.as_deref()
+  }
+
+  /// Lazily allocates the savepoint stack of the first savepoint.
+  pub(super) fn savepoint_log(&mut self) -> &mut SavepointLog {
+    self
+      .savepoint_log
+      .get_or_insert_with(|| Box::new(SavepointLog::new()))
+  }
+
+  /// Buffered local writes, absent until the first write.
+  #[inline]
+  pub fn overlay(&self) -> Option<&MutationOverlay> {
+    self.write_ref().map(|state| &state.overlay)
+  }
+
+  /// Local secondary-index entries of one index in key order.
+  ///
+  /// Each pair is a full index key and `Some(handle)` for a live local entry
+  /// or `None` for a deletion. Savepoint rollback has already collapsed the
+  /// per-key stacks, so the latest surviving entry is the statement's view.
+  pub fn local_index_delta_li(&self, spec: &IndexSpec) -> Result<LocalIndexDeltaLi> {
+    let Some(overlay) = self.overlay() else {
+      return Ok(Vec::new());
+    };
+    let prefix = spec.prefix()?;
+    let (start, stop) = spec.range()?.to_kv_bounds();
+    let mut out = Vec::new();
+    for (key, stack) in overlay {
+      let bytes = key.as_slice();
+      if !bytes.starts_with(&prefix)
+        || bytes < start.as_slice()
+        || (!stop.is_empty() && bytes >= stop.as_slice())
+      {
+        continue;
+      }
+      let Some(last) = stack.last() else {
+        continue;
+      };
+      match &last.value {
+        Some(value) => {
+          let entry = IndexEntry {
+            key: bytes.to_vec(),
+            value: value.clone(),
+          };
+          out.push((bytes.to_vec(), Some(spec.decode(&entry)?.handle)));
+        }
+        None => out.push((bytes.to_vec(), None)),
+      }
+    }
+    Ok(out)
+  }
+
+  /// Whether the latest local or flushed mutation of `key` is a delete.
+  ///
+  /// A pipelined flush hands deletions to TiKV without committing them, so the
+  /// overlay no longer records them and the flushed-delete tracking answers.
+  #[inline]
+  pub(crate) fn is_deleted(&self, key: &[u8]) -> bool {
+    if let Some(stack) = self.write_ref().and_then(|state| state.overlay.get(key)) {
+      return stack.last().is_some_and(|entry| entry.value.is_none());
+    }
+    self
+      .write_ref()
+      .is_some_and(|state| state.flushed_delete_li.contains(key))
+  }
+
+  /// Depth that owns the first-change assertion of `key`, if any.
+  ///
+  /// A rolled-back depth drops its assertions, so the absence of a depth is
+  /// what proves a `ROLLBACK TO` trimmed the prerequisite of a subtransaction.
+  #[inline]
+  pub fn base_assertion_depth(&self, key: &[u8]) -> Option<u16> {
+    self
+      .write_ref()
+      .and_then(|state| state.base_assertion.get(key))
+      .map(|(depth, _)| *depth)
+  }
+
+  /// Buffers one put at the current savepoint depth.
+  pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+    self.guard()?;
+    self.push_overlay(key, Some(value.to_vec()), None);
+    Ok(())
+  }
+
+  /// Buffers one put with a prewrite assertion.
+  pub fn put_with_assertion(
+    &mut self,
+    key: &[u8],
+    value: &[u8],
+    assertion: Assertion,
+  ) -> Result<()> {
+    self.guard()?;
+    self.push_overlay(key, Some(value.to_vec()), Some(assertion));
+    Ok(())
+  }
+
+  /// Buffers one delete at the current savepoint depth.
+  pub fn delete(&mut self, key: &[u8]) -> Result<()> {
+    self.guard()?;
+    self.push_overlay(key, None, None);
+    Ok(())
+  }
+
+  /// Buffers one delete with a prewrite assertion.
+  pub fn delete_with_assertion(&mut self, key: &[u8], assertion: Assertion) -> Result<()> {
+    self.guard()?;
+    self.push_overlay(key, None, Some(assertion));
+    Ok(())
+  }
+
+  /// Whether a pipelined flush is legal in the current state.
+  pub fn can_pipeline(&self) -> bool {
+    self.state == TxnStateTag::Active
+      && self.depth == 0
+      && self.txn.state().mode == TxnMode::Optimistic
+      && self.txn.state().lock_key_li().is_empty()
+  }
+
+  /// Persists one optimistic chunk and keeps read-your-own-writes.
+  pub async fn flush_chunk(&mut self) -> Result<usize> {
+    self.guard()?;
+    if !self.can_pipeline() {
+      return Err(Error::Unsupported(
+        "pipelined flush requires an optimistic transaction without locks or a savepoint",
+      ));
+    }
+    let overlay = self.take_overlay();
+    self.clear_log();
+    for (key, stack) in &overlay {
+      let Some(last) = stack.last() else {
+        continue;
+      };
+      let assertion = self
+        .write_ref()
+        .map_or(last.assertion, |state| state.assertion_of(key, last));
+      let deleted = last.value.is_none();
+      let result = match &last.value {
+        Some(value) => self
+          .txn
+          .put_with_assertion(key.as_slice(), value, assertion),
+        None => self.txn.delete_with_assertion(key.as_slice(), assertion),
+      };
+      if let Err(err) = result {
+        self.state = TxnStateTag::Failed;
+        return Err(err.into());
+      }
+      // Remember the flushed delete: re-inserting the key in a later chunk
+      // must not assert `NotExist` against a row whose delete is still
+      // uncommitted.
+      let state = self.write();
+      if deleted {
+        state.flushed_delete_li.insert(key.clone());
+      } else {
+        state.flushed_delete_li.remove(key.as_slice());
+      }
+    }
+    // The chunk already carries every first-change assertion.
+    if let Some(state) = self.write.as_deref_mut() {
+      state.base_assertion.clear();
+    }
+    match self.txn.flush_chunk().await {
+      Ok(cnt) => Ok(cnt),
+      Err(err) => {
+        self.state = TxnStateTag::Failed;
+        Err(err.into())
+      }
+    }
+  }
+
+  /// Moves the overlay into the TiKV write buffer.
+  pub(super) fn stage_overlay(&mut self) -> Result<usize> {
+    let overlay = self.take_overlay();
+    self.clear_log();
+    let mut cnt = 0;
+    for (key, stack) in &overlay {
+      let Some(last) = stack.last() else {
+        continue;
+      };
+      let assertion = self
+        .write_ref()
+        .map_or(last.assertion, |state| state.assertion_of(key, last));
+      match &last.value {
+        Some(value) => self
+          .txn
+          .put_with_assertion(key.as_slice(), value, assertion)?,
+        None => self.txn.delete_with_assertion(key.as_slice(), assertion)?,
+      }
+      cnt += 1;
+    }
+    Ok(cnt)
+  }
+
+  /// Takes the buffered overlay out of the write state.
+  fn take_overlay(&mut self) -> MutationOverlay {
+    self
+      .write
+      .as_mut()
+      .map(|state| take(&mut state.overlay))
+      .unwrap_or_default()
+  }
+
+  /// Pushes one write onto the current depth.
+  fn push_overlay(&mut self, key: &[u8], value: Option<Vec<u8>>, assertion: Option<Assertion>) {
+    let buf = KeyBuf::from_slice(key);
+    self.log_overlay(&buf);
+    let depth = self.depth;
+    let state = self.write();
+    // Keep the prerequisite of the first mutation: a later put or delete of
+    // the same key rewrites the value but must not weaken the assertion.
+    state
+      .base_assertion
+      .entry(buf.clone())
+      .or_insert((depth, assertion));
+    match state.overlay.get_mut(&buf) {
+      Some(stack) => {
+        if let Some(last) = stack.last_mut()
+          && last.depth == depth
+        {
+          last.value = value;
+          last.assertion = assertion;
+        } else {
+          stack.push(OverlayEntry {
+            depth,
+            value,
+            assertion,
+          });
+        }
+      }
+      None => {
+        state.overlay.insert(
+          buf,
+          vec![OverlayEntry {
+            depth,
+            value,
+            assertion,
+          }],
+        );
+      }
+    }
+  }
+
+  /// Records `key` in the undo log of the current depth.
+  ///
+  /// Depth zero has no enclosing savepoint to roll back to, so it keeps no
+  /// undo log and a base-transaction write never clones its key.
+  fn log_overlay(&mut self, key: &KeyBuf) {
+    if self.depth == 0 {
+      return;
+    }
+    if let Some(log) = self
+      .savepoint_log
+      .as_deref_mut()
+      .and_then(|state| state.overlay_log.get_mut(self.depth as usize))
+    {
+      log.insert(key.clone());
+    }
+  }
+
+  /// Grows the per-depth undo logs so `depth` exists.
+  pub(super) fn ensure_depth_log(&mut self, depth: u16) {
+    let need = usize::from(depth).saturating_add(1);
+    let state = self.savepoint_log();
+    while state.overlay_log.len() < need {
+      state.overlay_log.push(HashSet::new());
+    }
+    while state.lock_mode_log.len() < need {
+      state.lock_mode_log.push(HashMap::new());
+    }
+  }
+
+  /// Drops every undo-log entry.
+  fn clear_log(&mut self) {
+    if let Some(state) = self.savepoint_log.as_deref_mut() {
+      state.overlay_log.clear();
+      state.overlay_log.push(HashSet::new());
+      state.lock_mode_log.clear();
+      state.lock_mode_log.push(HashMap::new());
+    }
+  }
+}

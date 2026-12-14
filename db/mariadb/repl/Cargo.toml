@@ -1,0 +1,24 @@
+[package]
+name = "anydb_mariadb_repl"
+description = "MariaDB 13 binlog v4 and GTID replication over TiKV CDC"
+keywords = ["mariadb", "replication", "binlog", "gtid", "cdc"]
+categories = ["database", "network-programming"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_base.workspace = true
+anydb_cdc.workspace = true
+anydb_engine_spi.workspace = true
+anydb_mariadb_err.workspace = true
+anydb_mariadb_proto.workspace = true
+anydb_net.workspace = true
+hio_sync.workspace = true
+thiserror = "2.0.21"

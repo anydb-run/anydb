@@ -1,0 +1,28 @@
+[package]
+name = "anydb_gen"
+description = "Dialect-aware SQL writer and PostgreSQL-compatible EXPLAIN (TIKV) renderer"
+keywords = ["sql", "dialect", "writer", "explain", "tikv"]
+categories = ["database", "parser-implementations"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ihash = "0.2.5"
+anydb_base.workspace = true
+anydb_plan.workspace = true
+anydb_sql_dialect.workspace = true
+anydb_sql_ir.workspace = true
+thiserror = "2.0.21"
+itoa = "1.0.19"
+zmij = "1.0.23"
+
+[dev-dependencies]
+anydb_expr.workspace = true
+sonic-rs = "0.5.12"

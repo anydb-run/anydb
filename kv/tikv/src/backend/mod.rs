@@ -1,0 +1,230 @@
+//! Backend abstraction shared by every KV client implementation.
+
+mod req;
+
+use core::{future::Future, pin::Pin};
+use std::{rc::Rc, time::Instant};
+
+use anydb_base::{AdaptiveWindow, TimeoutBudget};
+pub use req::*;
+
+use crate::{
+  cdc::{CdcSource, GrpcCdcSource},
+  copr::CoprBatch,
+  error::KvResult,
+  keyspace::{KeyspaceCodec, KeyspaceSource},
+  pd::{GcPd, PdClient},
+  real::TiKvClient,
+  region::RegionMeta,
+  txn::TxnHeartbeatHub,
+};
+
+/// Encoded key/value pair list.
+pub type PairLi = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// Optional value list aligned with a key list.
+pub type ValueLi = Vec<Option<Vec<u8>>>;
+
+/// Appends the routes of one region piece, split at its bucket boundaries.
+///
+/// Large regions are split at their bucket boundaries so each coprocessor task
+/// stays small and can be scheduled independently.
+pub(crate) fn push_route_li(out: &mut Vec<Route>, meta: &RegionMeta, begin: Vec<u8>, end: Vec<u8>) {
+  match meta.bucket.as_ref() {
+    Some(bucket) if !bucket.key_li.is_empty() => {
+      for (start, end) in bucket.sub_range_li(&begin, &end) {
+        out.push(Route {
+          start,
+          end,
+          region_id: meta.id,
+          store_id: meta.store_id,
+        });
+      }
+    }
+    _ => out.push(Route {
+      start: begin,
+      end,
+      region_id: meta.id,
+      store_id: meta.store_id,
+    }),
+  }
+}
+
+/// Builds and boxes one client future on a transient helper frame.
+///
+/// A concrete client can return a generator hundreds of kilobytes deep. When
+/// an async body constructs such a future inline, the debug layout reserves
+/// that slot in the caller's poll frame and keeps it live across the await.
+/// Routing the construction through this non-inlined helper moves the large
+/// temporary onto a frame that is popped once the future is boxed, so the
+/// transaction state machines only retain an eight-byte pointer.
+#[inline(never)]
+pub(crate) fn boxed_fut<F, Fut>(make: F) -> Pin<Box<Fut>>
+where
+  F: FnOnce() -> Fut,
+  Fut: Future,
+{
+  Box::pin(make())
+}
+
+/// Identity and routing facts shared by every backend.
+pub trait KvIdentity {
+  /// Configured API v2 keyspace.
+  fn keyspace(&self) -> &KeyspaceCodec;
+  /// Cluster identifier reported by PD.
+  fn cluster_id(&self) -> u64;
+}
+
+/// Raw two-phase-commit RPCs driven only by the transaction kernel.
+///
+/// Keeping the Percolator surface out of [`KvClient`] means the coprocessor,
+/// CDC and executor layers that never own a transaction cannot accidentally
+/// reach it. A client is a cheap single-core handle: transactions clone it to
+/// drive background heartbeats and phase-two requests, so every implementation
+/// is `Clone` and owns no borrowed state.
+pub trait KvTxnRpc: KvIdentity + Clone + 'static {
+  /// Prewrites every buffered mutation.
+  fn prewrite(&self, req: PrewriteReq) -> impl Future<Output = KvResult<PrewriteResp>>;
+
+  /// Commits one batch of keys.
+  fn commit(&self, req: CommitReq) -> impl Future<Output = KvResult<CommitResp>>;
+
+  /// Rolls back one batch of keys.
+  fn rollback(&self, req: RollbackReq) -> impl Future<Output = KvResult<()>>;
+
+  /// Acquires pessimistic locks.
+  fn pessimistic_lock(
+    &self,
+    req: PessimisticReq,
+  ) -> impl Future<Output = KvResult<PessimisticResp>>;
+
+  /// Rolls back pessimistic locks.
+  fn pessimistic_rollback(&self, req: RollbackReq) -> impl Future<Output = KvResult<()>>;
+
+  /// Probes the secondary locks of an async-commit transaction.
+  fn check_secondary_lock(
+    &self,
+    req: CheckSecondaryReq,
+  ) -> impl Future<Output = KvResult<CheckSecondaryResp>>;
+
+  /// Reads the status of one transaction through its primary key.
+  fn check_txn_status(
+    &self,
+    req: CheckTxnStatusReq,
+  ) -> impl Future<Output = KvResult<CheckTxnStatusResp>>;
+
+  /// Resolves the locks of one transaction.
+  fn resolve_lock(&self, req: ResolveLockReq) -> impl Future<Output = KvResult<()>>;
+
+  /// Renews a transaction lease.
+  fn heartbeat(&self, req: HeartbeatReq) -> impl Future<Output = KvResult<u64>>;
+
+  /// Persists one pipelined DML chunk.
+  fn flush(&self, req: FlushReq) -> impl Future<Output = KvResult<()>>;
+
+  /// Reads values already flushed by the transaction.
+  fn buffer_get(&self, req: BufferGetReq) -> impl Future<Output = KvResult<ValueLi>>;
+}
+
+/// Every non-transactional operation the coprocessor and CDC layers need.
+pub trait KvClient: KvIdentity + KvTxnRpc {
+  /// Allocates one timestamp.
+  fn tso(&self) -> impl Future<Output = KvResult<u64>>;
+
+  /// Reads one batch of keys.
+  fn get(&self, req: GetReq) -> impl Future<Output = KvResult<ValueLi>>;
+
+  /// Scans one range.
+  fn scan(&self, req: ScanReq) -> impl Future<Output = KvResult<PairLi>>;
+
+  /// Scans one range in descending key order.
+  fn scan_reverse(&self, req: ScanReq) -> impl Future<Output = KvResult<PairLi>>;
+
+  /// Queries the minimal resolved safe timestamp of one store over `[start, end)`.
+  fn get_store_safe_ts(
+    &self,
+    store_id: u64,
+    start: &[u8],
+    end: &[u8],
+    budget: TimeoutBudget,
+    now: Instant,
+  ) -> impl Future<Output = KvResult<u64>>;
+
+  /// Runs one coprocessor request.
+  fn coprocessor(&self, req: CoprReq) -> impl Future<Output = KvResult<CoprBatch>>;
+
+  /// Destroys one guarded physical range.
+  fn destroy_range(&self, req: DestroyReq) -> impl Future<Output = KvResult<()>>;
+
+  /// Splits one physical range across the region cache.
+  fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route>;
+
+  /// Adaptive concurrency window of one store.
+  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow>;
+
+  /// Routes the contiguous covered prefix of `[start, end)`.
+  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route>;
+
+  /// Routes the contiguous covered suffix of `[lower, upper)` in descending
+  /// region order.
+  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route>;
+
+  /// Warms routing metadata for the covered prefix of `[start, end)`.
+  fn warm_prefix(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    max_region: usize,
+  ) -> impl Future<Output = KvResult<()>>;
+
+  /// Warms routing metadata for the covered suffix of `[lower, upper)`.
+  fn warm_suffix(
+    &self,
+    lower: &[u8],
+    upper: &[u8],
+    max_region: usize,
+  ) -> impl Future<Output = KvResult<()>>;
+
+  /// Number of distinct regions covering the routing probe, or `None` when
+  /// routing is unknown and the caller must warm it through PD first.
+  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize>;
+
+  /// Warms routing metadata for the probe and reports the region count.
+  fn warm_region_cnt(&self, key_li: &[&[u8]]) -> impl Future<Output = KvResult<usize>>;
+
+  /// Per-core heartbeat hub of this backend, when it renews leases.
+  fn heartbeat_hub(&self) -> Option<Rc<TxnHeartbeatHub<Self>>>
+  where
+    Self: Sized + Clone + 'static,
+  {
+    None
+  }
+}
+
+/// Zero-overhead static description of one cluster backend.
+///
+/// The associated types name the concrete client, keyspace source, GC control
+/// plane and CDC source of one deployment. Every consumer binds them as static
+/// generics, so the engine keeps monomorphised calls and never allocates a
+/// `dyn` vtable.
+pub trait ClusterBackend: Clone + 'static {
+  /// Transaction and coprocessor client.
+  type Kv: KvClient;
+  /// PD keyspace resolution source.
+  type Keyspace: KeyspaceSource;
+  /// PD GC control plane.
+  type Gc: GcPd;
+  /// Change-data-capture source.
+  type Cdc: CdcSource;
+}
+
+/// Production cluster backend: TiKV 9, PD 9 and the gRPC CDC stream.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TikvCluster;
+
+impl ClusterBackend for TikvCluster {
+  type Kv = TiKvClient;
+  type Keyspace = PdClient;
+  type Gc = PdClient;
+  type Cdc = GrpcCdcSource;
+}

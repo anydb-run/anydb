@@ -1,0 +1,122 @@
+use anydb_base::{
+  HandleKind, PhysExtent, TenantId, VALKEY_DB_HEAD_LEN, VALKEY_PREFIX, VALKEY_VERSION_END_TAG,
+  VALKEY_VERSION_START_LEN, VALKEY_VERSION_TAG, biject64, is_valkey_db_bounds,
+  is_valkey_tenant_bounds, is_valkey_version_bounds, unbiject64, valkey_db_bounds, valkey_db_head,
+  valkey_tenant_bounds, valkey_version_bounds,
+};
+
+#[test]
+fn handle_kind_tags_round_trip_and_reject_unknown() {
+  assert_eq!(HandleKind::default(), HandleKind::IntHandle);
+  for kind in [HandleKind::IntHandle, HandleKind::CommonHandle] {
+    assert_eq!(HandleKind::from_u8(kind.to_u8()), Some(kind));
+  }
+  assert_eq!(HandleKind::IntHandle.to_u8(), 0);
+  assert_eq!(HandleKind::CommonHandle.to_u8(), 1);
+  assert_eq!(HandleKind::from_u8(2), None);
+}
+
+#[test]
+fn phys_extent_rejects_inverted_interval() {
+  assert!(PhysExtent::new(10, 20).is_ok());
+  assert!(PhysExtent::new(20, 20).is_ok());
+  assert!(PhysExtent::new(21, 20).is_err());
+}
+
+#[test]
+fn phys_extent_is_half_open_and_merges_adjacent_ranges() {
+  let extent = PhysExtent::new(10, 20).unwrap();
+  assert_eq!(extent.len(), 10);
+  assert!(!extent.is_empty());
+  assert!(extent.contains(10));
+  assert!(extent.contains(19));
+  assert!(!extent.contains(20));
+
+  let next = PhysExtent::new(20, 30).unwrap();
+  assert!(!extent.overlaps(next));
+  assert_eq!(extent.merge(next), Some(PhysExtent::new(10, 30).unwrap()));
+
+  let gap = PhysExtent::new(21, 30).unwrap();
+  assert_eq!(extent.merge(gap), None);
+
+  let inner = PhysExtent::new(12, 15).unwrap();
+  assert!(extent.overlaps(inner));
+  assert_eq!(extent.merge(inner), Some(extent));
+}
+
+#[test]
+fn valkey_db_head_layout_matches_the_store() {
+  let head = valkey_db_head(TenantId::new(7), 1, 42);
+  assert_eq!(head.len(), VALKEY_DB_HEAD_LEN);
+  assert_eq!(head[0], VALKEY_PREFIX);
+  assert_eq!(&head[1..9], &7_u64.to_be_bytes());
+  assert_eq!(head[9], 1);
+  assert_eq!(&head[10..18], &42_u64.to_be_bytes());
+}
+
+#[test]
+fn valkey_version_bounds_encode_the_shared_biject_key() {
+  let tenant = TenantId::new(9);
+  for version in [0_u64, 1, 11, u64::MAX] {
+    let (start, end) = valkey_version_bounds(tenant, 0, 5, version);
+    let key = biject64(version);
+    assert_eq!(start.len(), VALKEY_VERSION_START_LEN);
+    assert_eq!(start[VALKEY_DB_HEAD_LEN], VALKEY_VERSION_TAG);
+    assert_eq!(&start[VALKEY_DB_HEAD_LEN + 1..], &key.to_be_bytes());
+    assert_eq!(&end[..VALKEY_DB_HEAD_LEN], &start[..VALKEY_DB_HEAD_LEN]);
+    assert!(start < end);
+    assert!(is_valkey_version_bounds(&start, &end));
+    if key == u64::MAX {
+      assert_eq!(end.len(), VALKEY_DB_HEAD_LEN + 1);
+      assert_eq!(end[VALKEY_DB_HEAD_LEN], VALKEY_VERSION_END_TAG);
+    } else {
+      assert_eq!(end[VALKEY_DB_HEAD_LEN], VALKEY_VERSION_TAG);
+      assert_eq!(&end[VALKEY_DB_HEAD_LEN + 1..], &(key + 1).to_be_bytes());
+    }
+  }
+}
+
+#[test]
+fn valkey_version_bounds_handle_the_biject_maximum() {
+  let version = unbiject64(u64::MAX);
+  let (start, end) = valkey_version_bounds(TenantId::new(1), 0, 0, version);
+  assert_eq!(&start[VALKEY_DB_HEAD_LEN + 1..], &u64::MAX.to_be_bytes());
+  assert_eq!(end.len(), VALKEY_DB_HEAD_LEN + 1);
+  assert_eq!(end[VALKEY_DB_HEAD_LEN], VALKEY_VERSION_END_TAG);
+  assert!(is_valkey_version_bounds(&start, &end));
+  assert!(!is_valkey_version_bounds(&start, &start));
+}
+
+#[test]
+fn valkey_version_validation_rejects_cross_package_drift() {
+  let (start, end) = valkey_version_bounds(TenantId::new(3), 0, 1, 4);
+  let mut wrong_end = end.clone();
+  let last = wrong_end.len() - 1;
+  wrong_end[last] ^= 1;
+  assert!(!is_valkey_version_bounds(&start, &wrong_end));
+
+  let mut wrong_tag = start.clone();
+  wrong_tag[VALKEY_DB_HEAD_LEN] = b'M';
+  assert!(!is_valkey_version_bounds(&wrong_tag, &end));
+  assert!(!is_valkey_version_bounds(&start[..start.len() - 1], &end));
+}
+
+#[test]
+fn tenant_and_database_bounds_are_contiguous() {
+  let tenant = TenantId::new(5);
+  let (tstart, tend) = valkey_tenant_bounds(tenant);
+  assert_eq!(tstart.len(), 9);
+  assert!(is_valkey_tenant_bounds(&tstart, &tend));
+  let (next_tstart, _) = valkey_tenant_bounds(TenantId::new(6));
+  assert_eq!(tend, next_tstart);
+
+  let (db_start, db_end) = valkey_db_bounds(tenant, 0, u64::MAX);
+  assert_eq!(db_start.len(), VALKEY_DB_HEAD_LEN);
+  assert_eq!(db_end, valkey_db_head(tenant, 1, 0));
+  assert!(is_valkey_db_bounds(&db_start, &db_end));
+
+  let (last_db_start, last_db_end) = valkey_db_bounds(tenant, u8::MAX, u64::MAX);
+  assert_eq!(last_db_end, tend);
+  assert!(is_valkey_db_bounds(&last_db_start, &last_db_end));
+  assert!(!is_valkey_db_bounds(&db_start, &db_end[..db_end.len() - 1]));
+}

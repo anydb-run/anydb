@@ -1,0 +1,176 @@
+//! Idle-pool reclamation: lazy reclaim arming and timing-wheel storage release.
+
+use std::{io, net::Ipv4Addr, time::Duration};
+
+use anydb_base::Error as BaseError;
+use anydb_engine_spi::{DehydratedOverlay, IdleParkReq, IdleSessionSpi};
+use anydb_net::{IdleConnPool, ListenerCfg, NetListener};
+use hio::{
+  current_net_core,
+  sync::AbortSource,
+  tcp::TcpStream,
+  time::{sleep, timeout},
+};
+
+#[ctor::ctor(unsafe)]
+fn init() {
+  log_init::init();
+}
+
+struct MockSession {
+  idle_timeout_ms: u64,
+  overlay: Option<DehydratedOverlay>,
+}
+
+impl MockSession {
+  fn with_overlay(idle_timeout_ms: u64, payload: Vec<u8>) -> Self {
+    Self {
+      idle_timeout_ms,
+      overlay: Some(DehydratedOverlay {
+        payload: payload.into_boxed_slice(),
+      }),
+    }
+  }
+}
+
+impl IdleSessionSpi for MockSession {
+  fn idle_timeout_ms(&self) -> u64 {
+    self.idle_timeout_ms
+  }
+
+  fn dehydrate_overlay(&mut self) -> Option<DehydratedOverlay> {
+    self.overlay.take()
+  }
+
+  fn rehydrate_overlay(&mut self, _payload: &[u8]) -> Result<(), BaseError> {
+    Ok(())
+  }
+}
+
+#[hio::test]
+async fn reclaim_tick_arms_only_after_a_slot_is_released() -> io::Result<()> {
+  let listener = NetListener::bind_tcp(
+    current_net_core(),
+    (Ipv4Addr::LOCALHOST, 0),
+    ListenerCfg::default(),
+  )
+  .map_err(io::Error::other)?;
+  let addr = listener.tcp_addr().map_err(io::Error::other)?;
+
+  let server = async move {
+    let mut idle_pool: IdleConnPool<MockSession> =
+      IdleConnPool::new(Duration::from_millis(50), 16).map_err(io::Error::other)?;
+    // An empty pool arms no 1 Hz hook, so a clean idle core never wakes.
+    assert!(!idle_pool.reclaim_pending());
+    assert!(!idle_pool.reclaim_tick());
+    let conn = listener.accept_plain().await.map_err(io::Error::other)?;
+    let transport = conn.into_idle_transport().map_err(io::Error::other)?;
+    let abort = AbortSource::new();
+    idle_pool
+      .park_keyed(
+        1,
+        IdleParkReq {
+          io: transport.io,
+          tls: transport.tls,
+          abort: abort.token(),
+          session: MockSession::with_overlay(1, b"tick".to_vec()),
+          deep_delay_ms: 0,
+        },
+      )
+      .map_err(io::Error::other)?;
+    // Every slab page is still live, so the park must not arm the hook.
+    assert!(!idle_pool.reclaim_pending());
+    // Releasing the only slot leaves an empty slab page behind, which is what
+    // the executor tick exists to reclaim.
+    sleep(Duration::from_millis(2)).await;
+    let outcome = idle_pool.sweep();
+    assert_eq!(outcome.expired_li.len(), 1);
+    assert!(idle_pool.is_empty());
+    assert!(
+      idle_pool.reclaim_pending(),
+      "an emptied slab page must arm the reclaim hook"
+    );
+    sleep(Duration::from_millis(1_100)).await;
+    assert!(idle_pool.reclaim_tick(), "the armed 1 Hz hook must fire");
+    assert!(!idle_pool.reclaim_tick());
+    Ok(())
+  };
+  let client = async move {
+    let stream = TcpStream::connect(current_net_core(), addr).await?;
+    sleep(Duration::from_millis(1_400)).await;
+    drop(stream);
+    Ok(())
+  };
+
+  timeout(Duration::from_secs(10), async {
+    hio::try_join(server, client).await
+  })
+  .await
+  .map_err(|_| io::Error::other("timeout"))?
+  .map(|_| ())
+}
+
+#[hio::test]
+async fn drained_wheel_releases_its_node_storage() -> io::Result<()> {
+  // Connections parked at once, enough to grow the wheel node storage.
+  const PARK_CNT: u64 = 8;
+
+  let listener = NetListener::bind_tcp(
+    current_net_core(),
+    (Ipv4Addr::LOCALHOST, 0),
+    ListenerCfg::default(),
+  )
+  .map_err(io::Error::other)?;
+  let addr = listener.tcp_addr().map_err(io::Error::other)?;
+
+  let server = async move {
+    let mut idle_pool: IdleConnPool<MockSession> =
+      IdleConnPool::new(Duration::from_millis(50), 16).map_err(io::Error::other)?;
+    for id in 0..PARK_CNT {
+      let conn = listener.accept_plain().await.map_err(io::Error::other)?;
+      let transport = conn.into_idle_transport().map_err(io::Error::other)?;
+      let abort = AbortSource::new();
+      idle_pool
+        .park_keyed(
+          id,
+          IdleParkReq {
+            io: transport.io,
+            tls: transport.tls,
+            abort: abort.token(),
+            // One millisecond of idle time keeps every slot on the wheel long
+            // enough to observe the armed high-water mark.
+            session: MockSession::with_overlay(1, Vec::new()),
+            deep_delay_ms: 0,
+          },
+        )
+        .map_err(io::Error::other)?;
+    }
+    let (armed, cap) = idle_pool.wheel_node_stat();
+    assert_eq!(armed, PARK_CNT as usize);
+    assert!(cap >= PARK_CNT as usize);
+    sleep(Duration::from_millis(5)).await;
+    let outcome = idle_pool.sweep();
+    assert_eq!(outcome.expired_li.len(), PARK_CNT as usize);
+    assert_eq!(
+      idle_pool.wheel_node_stat(),
+      (0, 0),
+      "a drained wheel must release its node storage"
+    );
+    Ok(())
+  };
+  let client = async move {
+    let mut stream_li = Vec::new();
+    for _ in 0..PARK_CNT {
+      stream_li.push(TcpStream::connect(current_net_core(), addr).await?);
+    }
+    sleep(Duration::from_millis(100)).await;
+    Ok(())
+  };
+
+  timeout(Duration::from_secs(10), async {
+    hio::try_join(server, client).await
+  })
+  .await
+  .map_err(|_| io::Error::other("timeout"))?
+  .map(|_| ())
+}

@@ -1,0 +1,324 @@
+//! Calendar arithmetic, LIKE ESCAPE and variadic string/math built-ins.
+
+use anydb_base::{Datum, OwnedDatum, SqlInterval, SqlType};
+use anydb_expr::{BinaryOp, Error, EvalCtx, ExprId, ExprIr, ExprNode, FuncId, eval_row};
+
+fn eval(node_li: &[ExprNode], arg_li: &[ExprId], root: ExprId) -> Result<OwnedDatum, Error> {
+  let ir = ExprIr::new(node_li, arg_li);
+  let ctx = EvalCtx::new(&[], &[]);
+  eval_row(&ir, root, &ctx).map(Datum::into_owned)
+}
+
+fn cast(index: u32, to: SqlType) -> ExprNode {
+  ExprNode::Cast {
+    arg: ExprId(index),
+    to,
+    type_mod: -1,
+  }
+}
+
+fn binary(op: BinaryOp, left: u32, right: u32) -> ExprNode {
+  ExprNode::Binary {
+    op,
+    left: ExprId(left),
+    right: ExprId(right),
+  }
+}
+
+fn text_of(datum: &OwnedDatum) -> &str {
+  datum.as_datum().as_text().expect("text result")
+}
+
+/// Evaluates `nodes[root]` and casts the result to text for comparison.
+fn eval_text(node_li: &mut Vec<ExprNode>, root: u32) -> Result<String, Error> {
+  node_li.push(cast(root, SqlType::Text));
+  let value = eval(node_li, &[], ExprId(root + 1))?;
+  Ok(String::from(text_of(&value)))
+}
+
+#[test]
+fn date_and_timestamp_arithmetic_follow_postgresql_type() -> Result<(), Error> {
+  let node_li = [
+    ExprNode::Text("2020-01-02"),
+    cast(0, SqlType::Date),
+    ExprNode::Int4(1),
+    binary(BinaryOp::Add, 1, 2),
+    ExprNode::Text("2020-01-01"),
+    cast(4, SqlType::Date),
+    binary(BinaryOp::Sub, 1, 5),
+  ];
+  let day = eval(&node_li, &[], ExprId(3))?;
+  assert!(matches!(day.as_datum(), Datum::Date(_)));
+  let diff = eval(&node_li, &[], ExprId(6))?;
+  assert_eq!(diff.as_datum(), Datum::Int4(1));
+  Ok(())
+}
+
+#[test]
+fn timestamp_plus_interval_applies_calendar_month() -> Result<(), Error> {
+  let node_li = [
+    ExprNode::Text("2020-03-01 00:00:00"),
+    cast(0, SqlType::Timestamp),
+    ExprNode::Text("1 month"),
+    cast(2, SqlType::Interval),
+    binary(BinaryOp::Add, 1, 3),
+    ExprNode::Text("2020-04-01 00:00:00"),
+    cast(5, SqlType::Timestamp),
+  ];
+  let actual = eval(&node_li, &[], ExprId(4))?;
+  let expected = eval(&node_li, &[], ExprId(6))?;
+  assert_eq!(actual.as_datum(), expected.as_datum());
+  Ok(())
+}
+
+#[test]
+fn interval_addition_normalizes_the_time_part() -> Result<(), Error> {
+  let mut node_li = vec![
+    ExprNode::Text("1 day"),
+    cast(0, SqlType::Interval),
+    ExprNode::Text("2 hours"),
+    cast(2, SqlType::Interval),
+    binary(BinaryOp::Sub, 1, 3),
+  ];
+  assert_eq!(eval_text(&mut node_li, 4)?, "22:00:00".to_string());
+  Ok(())
+}
+
+#[test]
+fn two_part_clock_parses_as_hour_minute() -> Result<(), Error> {
+  let case_li = [
+    ("01:30", 5_400_000_000_i64),
+    ("-01:30", -5_400_000_000_i64),
+    // A dotted second part flips the reading to `MM:SS.fff`.
+    ("01:30.5", 90_500_000_i64),
+  ];
+  for (text, micro) in case_li {
+    let node_li = [ExprNode::Text(text), cast(0, SqlType::Interval)];
+    assert_eq!(
+      eval(&node_li, &[], ExprId(1))?.as_datum(),
+      Datum::Interval(SqlInterval {
+        month: 0,
+        day: 0,
+        micro,
+      }),
+      "{text}"
+    );
+  }
+  Ok(())
+}
+
+#[test]
+fn time_plus_interval_wraps_within_one_day() -> Result<(), Error> {
+  let mut node_li = vec![
+    ExprNode::Text("23:00:00"),
+    cast(0, SqlType::Time),
+    ExprNode::Text("2 hours"),
+    cast(2, SqlType::Interval),
+    binary(BinaryOp::Add, 1, 3),
+  ];
+  assert_eq!(eval_text(&mut node_li, 4)?, "01:00:00".to_string());
+  Ok(())
+}
+
+#[test]
+fn interval_addition_accepts_date_and_time_as_the_left_operand() -> Result<(), Error> {
+  let node_li = [
+    ExprNode::Text("1 day"),
+    cast(0, SqlType::Interval),
+    ExprNode::Text("2020-01-02"),
+    cast(2, SqlType::Date),
+    binary(BinaryOp::Add, 1, 3),
+    ExprNode::Text("2020-01-03 00:00:00"),
+    cast(5, SqlType::Timestamp),
+  ];
+  assert_eq!(
+    eval(&node_li, &[], ExprId(4))?.as_datum(),
+    eval(&node_li, &[], ExprId(6))?.as_datum()
+  );
+
+  let mut time_li = vec![
+    ExprNode::Text("2 hours"),
+    cast(0, SqlType::Interval),
+    ExprNode::Text("23:00:00"),
+    cast(2, SqlType::Time),
+    binary(BinaryOp::Add, 1, 3),
+  ];
+  assert_eq!(eval_text(&mut time_li, 4)?, "01:00:00".to_string());
+  Ok(())
+}
+
+#[test]
+fn greatest_and_least_ignore_null_argument() -> Result<(), Error> {
+  let greatest = [
+    ExprNode::Null,
+    ExprNode::Int4(5),
+    ExprNode::Int4(3),
+    ExprNode::FuncCall {
+      id: FuncId::Greatest,
+      arg_li: 0..3,
+    },
+  ];
+  let arg_li = [ExprId(0), ExprId(1), ExprId(2)];
+  assert_eq!(
+    eval(&greatest, &arg_li, ExprId(3))?.as_datum(),
+    Datum::Int4(5)
+  );
+
+  let least = [
+    ExprNode::Null,
+    ExprNode::Int4(5),
+    ExprNode::Int4(3),
+    ExprNode::FuncCall {
+      id: FuncId::Least,
+      arg_li: 0..3,
+    },
+  ];
+  assert_eq!(eval(&least, &arg_li, ExprId(3))?.as_datum(), Datum::Int4(3));
+
+  let all_null = [
+    ExprNode::Null,
+    ExprNode::Null,
+    ExprNode::FuncCall {
+      id: FuncId::Greatest,
+      arg_li: 0..2,
+    },
+  ];
+  let null_arg_li = [ExprId(0), ExprId(1)];
+  assert!(
+    eval(&all_null, &null_arg_li, ExprId(2))?
+      .as_datum()
+      .is_null()
+  );
+  Ok(())
+}
+
+#[test]
+fn string_overload_evaluate_optional_argument() -> Result<(), Error> {
+  let substr = [
+    ExprNode::Text("abcdef"),
+    ExprNode::Int4(2),
+    ExprNode::Int4(3),
+    ExprNode::FuncCall {
+      id: FuncId::Substr,
+      arg_li: 0..3,
+    },
+  ];
+  let arg_li = [ExprId(0), ExprId(1), ExprId(2)];
+  assert_eq!(text_of(&eval(&substr, &arg_li, ExprId(3))?), "bcd");
+
+  // A two-argument `substr` with a start at or below the first character
+  // returns the whole string, including the `i64` lower bound.
+  let two_arg = [ExprId(0), ExprId(1)];
+  for start in [i64::MIN, i64::MIN + 1, -3, 0] {
+    let node_li = [
+      ExprNode::Text("abcdef"),
+      ExprNode::Int8(start),
+      ExprNode::FuncCall {
+        id: FuncId::Substr,
+        arg_li: 0..2,
+      },
+    ];
+    assert_eq!(
+      text_of(&eval(&node_li, &two_arg, ExprId(2))?),
+      "abcdef",
+      "{start}"
+    );
+  }
+  // A start below the first character consumes the three-argument length.
+  let underflow = [
+    ExprNode::Text("abcdef"),
+    ExprNode::Int8(i64::MIN),
+    ExprNode::Int8(3),
+    ExprNode::FuncCall {
+      id: FuncId::Substr,
+      arg_li: 0..3,
+    },
+  ];
+  assert_eq!(text_of(&eval(&underflow, &arg_li, ExprId(3))?), "");
+
+  let lpad = [
+    ExprNode::Text("7"),
+    ExprNode::Int4(3),
+    ExprNode::Text("0"),
+    ExprNode::FuncCall {
+      id: FuncId::Lpad,
+      arg_li: 0..3,
+    },
+  ];
+  assert_eq!(text_of(&eval(&lpad, &arg_li, ExprId(3))?), "007");
+  Ok(())
+}
+
+#[test]
+fn non_positive_year_text_is_rejected() {
+  let text_li = [
+    "0000-01-01",
+    "{0000-01-01}",
+    "0000-01-01 00:00:00",
+    "{0000-01-01 00:00:00}",
+    "+000000-01-01",
+    "-0001-01-01",
+  ];
+  let type_li = [
+    SqlType::Date,
+    SqlType::Timestamp,
+    SqlType::DateArray,
+    SqlType::TimestampArray,
+  ];
+  for text in text_li {
+    for to in type_li {
+      let node_li = [ExprNode::Text(text), cast(0, to)];
+      assert!(
+        eval(&node_li, &[], ExprId(1)).is_err(),
+        "{text} must not cast to {to:?}"
+      );
+    }
+  }
+
+  // A positive input year stays valid even when the UTC offset moves the
+  // instant into the previous calendar year.
+  let ok_li = [
+    ("0001-01-01T00:00:00+02:00", SqlType::Timestamp),
+    ("{0001-01-01T00:00:00+02:00}", SqlType::TimestampArray),
+  ];
+  for (text, to) in ok_li {
+    let node_li = [ExprNode::Text(text), cast(0, to)];
+    assert!(
+      eval(&node_li, &[], ExprId(1)).is_ok(),
+      "{text} must cast to {to:?}"
+    );
+  }
+}
+
+#[test]
+fn like_escape_uses_the_explicit_character() -> Result<(), Error> {
+  let node_li = [
+    ExprNode::Text("a%c"),
+    ExprNode::Text(r"a\%c"),
+    ExprNode::Text("\\"),
+    ExprNode::FuncCall {
+      id: FuncId::Like,
+      arg_li: 0..3,
+    },
+  ];
+  let arg_li = [ExprId(0), ExprId(1), ExprId(2)];
+  assert_eq!(
+    eval(&node_li, &arg_li, ExprId(3))?.as_datum(),
+    Datum::Bool(true)
+  );
+
+  let custom = [
+    ExprNode::Text("a%c"),
+    ExprNode::Text("a#%c"),
+    ExprNode::Text("#"),
+    ExprNode::FuncCall {
+      id: FuncId::Like,
+      arg_li: 0..3,
+    },
+  ];
+  assert_eq!(
+    eval(&custom, &arg_li, ExprId(3))?.as_datum(),
+    Datum::Bool(true)
+  );
+  Ok(())
+}

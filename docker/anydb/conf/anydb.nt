@@ -1,0 +1,28 @@
+# AnyDB daemon configuration for Docker Compose demo.
+# Connects to the PD service in the `anydb-net` bridge network and binds all
+# public listeners on 0.0.0.0 so host port mappings work across macOS/Linux/Win.
+
+keyspace_prefix: anydb
+auto_create_keyspace: true
+node_id: 1
+worker_core_cnt: 2
+admin_listen: 0.0.0.0:9187
+
+pg:
+  enabled: true
+  plain_listen: 0.0.0.0:5432
+
+mariadb:
+  enabled: false
+  plain_listen: 0.0.0.0:3306
+
+oracle:
+  enabled: false
+
+valkey:
+  enabled: true
+  plain_listen: 0.0.0.0:6379
+  inline_value_max_byte: 1024
+
+tikv:
+  pd_endpoint_li: pd:2379

@@ -1,0 +1,7 @@
+# Exclude runtime data, host docs, compose manifests and build scripts from the
+# BuildKit context so only `.dist/<platform>/` binaries and `conf/` are sent.
+*
+!.dist/
+!.dist/**
+!conf/
+!conf/**

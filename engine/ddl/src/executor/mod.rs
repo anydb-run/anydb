@@ -1,0 +1,194 @@
+//! Online DDL executor.
+//!
+//! `TRUNCATE` and `DROP` swap or detach catalog state in one catalog
+//! transaction and only enqueue the orphaned ranges, so their cost is `O(1)`
+//! in table size. Every catalog mutation also advances `SYS_SCHEMA_VER` and
+//! appends a `SYS_SCHEMA_DIFF`, then waits until every live `SYS_NODE_LEASE`
+//! reports the new version (or the lease expires), which is the F1 online DDL
+//! convergence barrier. A user statement fences its commit through the
+//! zero-RPC [`anydb_catalog::SchemaValidator`].
+
+use core::cell::RefCell;
+use std::collections::BTreeMap;
+
+use anydb_autoid::{AutoIdCfg, SysIdAllocator, TiKvAutoIdStore};
+use anydb_base::{BoundedLru, DatabaseId, LeaseOwnerId, TenantId, TimeoutBudget};
+use anydb_catalog::NodeLeaseWatch;
+use anydb_kv::KvClient;
+use hio::sync::{WatchTx, watch};
+
+use crate::{
+  error::Result,
+  gc::{GcQueue, GcTask},
+  job::{DEFAULT_DDL_LEASE_MS, DdlQueue},
+};
+
+mod backfill;
+mod column;
+mod family;
+mod flashback;
+mod gin;
+mod hnsw;
+mod index;
+mod index_build;
+mod index_online;
+mod index_stage;
+mod recovery;
+mod safepoint;
+mod schema;
+mod table;
+mod types;
+
+pub use recovery::RECOVERY_MAX_JOBS;
+
+pub use family::{GinBackfillHost, GinPage, GinRow, NoGinHost};
+pub use types::*;
+
+/// Catalog epoch of every database whose descriptors this executor publishes.
+type CatalogEpochLi = BoundedLru<(TenantId, DatabaseId), u64>;
+
+/// Resident catalog epochs before the least recently used database is evicted.
+///
+/// A node serves a small working set of databases; an unbounded map would keep
+/// one entry per observed database and eventually exhaust memory on a cluster
+/// with hundreds of millions of them.
+const CATALOG_EPOCH_CAP: usize = 1 << 16;
+
+/// Tenant floors cached while the tenant-global epoch row is still missing.
+///
+/// An upgraded cluster seeds one row per tenant on its first DDL; caching the
+/// derived floor keeps CAS retries and follow-up calls from rescanning every
+/// database. Entries are dropped as soon as the epoch row is observed.
+const EPOCH_SEED_CAP: usize = 1 << 12;
+
+/// DDL executor bound to one TiKV backend and one shard configuration.
+pub struct DdlExecutor<B: KvClient> {
+  backend: B,
+  alloc: SysIdAllocator<TiKvAutoIdStore<B>>,
+  /// Catalog epoch stamped on every descriptor this executor publishes, keyed
+  /// by owning database.
+  ///
+  /// Tracking the epoch per `(tenant_id, db_id)` keeps one database's
+  /// invalidation sequence from raising another's. A database that has not
+  /// been observed yet falls back to the seed handed over at construction,
+  /// which the owner derives from its resident databases.
+  catalog_epoch_li: CatalogEpochLi,
+  /// Epoch floor applied until a database is observed through a load, an
+  /// invalidation or a descriptor read.
+  epoch_floor: u64,
+  /// Derived tenant floors cached until the global epoch row is observed.
+  epoch_seed_li: BoundedLru<u64, u64>,
+  shard_cnt: u16,
+  gc: GcQueue,
+  queue: DdlQueue<B>,
+  /// Process-local aggregate wake for every watched `SYS_NODE_LEASE` change.
+  ///
+  /// A barrier waiting on several lagging nodes subscribes to this single
+  /// channel instead of selecting one receiver per node, so any node's lease
+  /// commit wakes every waiter exactly once.
+  node_wake: WatchTx<u64>,
+  /// Event-driven followers of the `SYS_NODE_LEASE` rows seen by the barrier.
+  node_watch_li: RefCell<BTreeMap<u64, NodeLeaseWatch>>,
+}
+
+impl<B: KvClient> DdlExecutor<B> {
+  /// Creates an executor with its own process-unique DDL lease owner.
+  ///
+  /// `catalog_epoch` is the epoch floor used until a database is observed
+  /// through a load, an invalidation or a descriptor read.
+  pub fn new(backend: B, shard_cnt: u16, catalog_epoch: u64) -> Result<Self> {
+    let queue = DdlQueue::new(
+      backend.clone(),
+      shard_cnt,
+      LeaseOwnerId::generate()?,
+      DEFAULT_DDL_LEASE_MS,
+    )?;
+    let (node_wake, _initial_rx) = watch::channel(0_u64);
+    Ok(Self {
+      alloc: SysIdAllocator::new(TiKvAutoIdStore::new(backend.clone()), AutoIdCfg::default())?,
+      backend,
+      catalog_epoch_li: CatalogEpochLi::new(CATALOG_EPOCH_CAP)?,
+      epoch_floor: catalog_epoch,
+      epoch_seed_li: BoundedLru::new(EPOCH_SEED_CAP)?,
+      shard_cnt,
+      gc: GcQueue::new(),
+      queue,
+      node_wake,
+      node_watch_li: RefCell::new(BTreeMap::new()),
+    })
+  }
+
+  /// Raises the catalog epoch this executor publishes for one database.
+  ///
+  /// A restart load or a peer invalidation hands the surviving epoch over, so
+  /// the next descriptor rewrite continues from it instead of regressing.
+  #[inline]
+  pub fn observe_catalog_epoch(&self, tenant_id: TenantId, db_id: DatabaseId, epoch: u64) {
+    // An observed database starts from its own epoch, never from another
+    // database's floor, so one tenant can never raise a peer's sequence.
+    let key = (tenant_id, db_id);
+    let next = self
+      .catalog_epoch_li
+      .get(&key)
+      .map_or(epoch, |current| current.max(epoch));
+    self.catalog_epoch_li.insert(key, next);
+  }
+
+  /// Highest catalog epoch this executor has observed for one database.
+  ///
+  /// Zero means the database has never been observed, so the owner keeps its
+  /// own resident epoch instead of adopting a guess.
+  #[inline]
+  pub fn observed_catalog_epoch(&self, tenant_id: TenantId, db_id: DatabaseId) -> u64 {
+    self.catalog_epoch_li.get(&(tenant_id, db_id)).unwrap_or(0)
+  }
+
+  /// Catalog epoch the next descriptor write of one database carries.
+  ///
+  /// A descriptor is never published under epoch zero: the invalidation stream
+  /// reserves zero for a deleted table, so a cold or not-yet-loaded database
+  /// starts at one.
+  #[inline]
+  pub fn catalog_epoch(&self, tenant_id: TenantId, db_id: DatabaseId) -> u64 {
+    self
+      .catalog_epoch_li
+      .get(&(tenant_id, db_id))
+      .unwrap_or(self.epoch_floor)
+      .max(1)
+  }
+
+  /// Borrows the storage backend.
+  #[inline]
+  pub fn backend(&self) -> &B {
+    &self.backend
+  }
+
+  /// Shared DDL shard count.
+  #[inline]
+  pub const fn shard_cnt(&self) -> u16 {
+    self.shard_cnt
+  }
+
+  /// Borrows the sharded job queue used by every DDL job.
+  #[inline]
+  pub fn queue(&self) -> &DdlQueue<B> {
+    &self.queue
+  }
+
+  /// Borrows the GC queue.
+  #[inline]
+  pub fn gc(&self) -> &GcQueue {
+    &self.gc
+  }
+
+  /// Mutably borrows the GC queue.
+  #[inline]
+  pub fn gc_mut(&mut self) -> &mut GcQueue {
+    &mut self.gc
+  }
+
+  /// Durable pending GC tasks visible to every node.
+  pub async fn gc_pending_li(&self, budget: TimeoutBudget) -> Result<Vec<GcTask>> {
+    self.gc.pending_li(&self.backend, budget).await
+  }
+}

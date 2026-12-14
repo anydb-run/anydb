@@ -1,0 +1,41 @@
+[package]
+name = "anydb_plan"
+description = "Dialect-generic SQL binder, four-level namespace and TiKV 9 cost-based optimizer"
+keywords = ["database", "sql", "binder", "query-plan", "tikv"]
+categories = ["database", "compilers"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# The shared expression kernel compiles a dialect module only when the engine
+# that binds it asks for that dialect.
+mariadb = ["anydb_expr/mariadb"]
+oracle = ["anydb_expr/oracle"]
+
+[dependencies]
+hipstr.workspace = true
+ihash.workspace = true
+anydb_base.workspace = true
+anydb_catalog.workspace = true
+anydb_expr.workspace = true
+anydb_index.workspace = true
+anydb_plugin_spi.workspace = true
+anydb_sql_ir.workspace = true
+anydb_sql_dialect.workspace = true
+anydb_tuple.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+xor_filter = "0.1.0"
+
+[dev-dependencies]
+anydb_copr.workspace = true
+anydb_kv.workspace = true
+anydb_kv_proto.workspace = true

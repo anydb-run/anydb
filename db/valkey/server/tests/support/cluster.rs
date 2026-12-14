@@ -1,0 +1,65 @@
+//! Shared mock cluster helpers for the multi-peer Valkey suites.
+
+use std::rc::Rc;
+
+use anydb_base::KeyspaceId;
+use anydb_kv::KeyspaceCodec;
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_tenant::TiKvTenantStore;
+use anydb_valkey_server::{ValkeyAuthPlane, ValkeyServer, ValkeyTenantStore};
+use anydb_valkey_store::ValkeyKeyspace;
+
+/// Keyspace name every shared fixture adds to its fresh cluster.
+const KEYSPACE_NAME: &str = "valkey";
+
+/// Builds a fresh in-memory cluster holding the shared Valkey keyspace.
+#[must_use]
+pub fn new_cluster() -> MockCluster {
+  let cluster = MockCluster::new();
+  cluster.add_keyspace(KEYSPACE_NAME);
+  cluster
+}
+
+/// Identifier of the shared Valkey keyspace.
+#[must_use]
+fn keyspace_id(cluster: &MockCluster) -> KeyspaceId {
+  cluster
+    .codec(KEYSPACE_NAME)
+    .expect("shared valkey keyspace")
+    .id()
+}
+
+/// Builds one data client over `cluster`.
+#[must_use]
+pub fn data_client(cluster: &MockCluster, prefix: &str) -> MockTiKvClient {
+  MockTiKvClient::new(
+    cluster.clone(),
+    KeyspaceCodec::new(keyspace_id(cluster), prefix),
+  )
+}
+
+/// Builds the tenant control-plane store over `cluster`.
+#[must_use]
+pub fn tenant_store(cluster: &MockCluster, prefix: &str) -> ValkeyTenantStore<MockTiKvClient> {
+  TiKvTenantStore::new(MockTiKvClient::new(
+    cluster.clone(),
+    KeyspaceCodec::new(keyspace_id(cluster), prefix),
+  ))
+}
+
+/// Builds a server over `auth` bound to the shared data keyspace.
+#[must_use]
+pub fn attach(
+  cluster: &MockCluster,
+  auth: Rc<ValkeyAuthPlane<MockTiKvClient>>,
+  prefix: &str,
+) -> ValkeyServer<MockTiKvClient> {
+  ValkeyServer::new(
+    auth,
+    MockTiKvClient::new(
+      cluster.clone(),
+      KeyspaceCodec::new(keyspace_id(cluster), prefix),
+    ),
+    ValkeyKeyspace::new(keyspace_id(cluster), prefix),
+  )
+}

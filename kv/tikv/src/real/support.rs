@@ -1,0 +1,80 @@
+//! Small helpers shared by the real client submodules.
+
+use anydb_base::strinc;
+use anydb_kv_proto::coprocessor;
+use anydb_tuple::decode_memcmp;
+
+use crate::{
+  backend::CoprReq,
+  copr::CoprBatch,
+  error::{KvError, KvResult},
+  usage::RpcUsage,
+};
+
+/// Builds the empty accumulator of one coprocessor dispatch.
+pub(crate) fn empty_copr_batch(req: &CoprReq) -> CoprBatch {
+  CoprBatch {
+    col_cnt: req.out_field_li.len(),
+    raw_li: Vec::new(),
+    region_cnt: req.task_li.len(),
+    is_cache_hit: false,
+    cache_last_version: 0,
+    paging_size: req.paging_size,
+    slow_score: 1,
+    rtt_us: 0,
+    usage: RpcUsage::default(),
+    next_range: None,
+    ..CoprBatch::default()
+  }
+}
+
+/// Splits a `[start, end)` prefix range where `end == strinc(start)` into two
+/// non-point sub-ranges so TiKV's coprocessor executes a range scan instead of a
+/// single-key `PointRange` lookup.
+///
+/// TiKV's `tidb_query_common::RangesScanner` classifies a range as a point
+/// get whenever `is_point(range)` holds: `range.end == prefix_next(range.start)`.
+/// In `TiKV`, `prefix_next(k)` strips trailing `0xFF` bytes and increments the
+/// last non-`0xFF` byte, or appends `0x00` if none exist — identical to
+/// `strinc(start)`. Every full-table scan `[t<tid>_r, t<tid>_s)` and Mode A
+/// scope scan satisfies `end == strinc(start)`, so TiKV treats the whole table
+/// range as a point get on the bare prefix key `t<tid>_r`, misses every row key
+/// `t<tid>_r || handle`, and returns 0 rows.
+///
+/// Splitting `[start, end)` at `mid = start || 0x00` yields
+/// `[start, start || 0x00) U [start || 0x00, end)`. Neither sub-range satisfies
+/// `prefix_next(sub.start) == sub.end` (since `prefix_next(start || 0x00)` is
+/// `start || 0x01`, and `prefix_next(start)` is `end != start || 0x00`), while
+/// their union covers the exact same bytes (including the exact key `start`).
+pub(crate) fn copr_wire_range_li(start: Vec<u8>, end: Vec<u8>) -> Vec<coprocessor::KeyRange> {
+  if !start.is_empty() && !end.is_empty() && strinc(&start).as_deref() == Some(end.as_slice()) {
+    let mut mid = Vec::with_capacity(start.len() + 1);
+    mid.extend_from_slice(&start);
+    mid.push(0x00);
+    return vec![
+      coprocessor::KeyRange {
+        start,
+        end: mid.clone(),
+      },
+      coprocessor::KeyRange { start: mid, end },
+    ];
+  }
+  vec![coprocessor::KeyRange { start, end }]
+}
+
+/// Decodes one PD region bound, requiring a whole memcmp-encoded key.
+///
+/// An empty bound is the unbounded end of the last region. Anything else must
+/// be one complete memcmp group: a partial or plain key would silently shift
+/// the routing cache onto the wrong interval.
+pub(crate) fn decode_region_bound(raw: &[u8]) -> KvResult<Vec<u8>> {
+  if raw.is_empty() {
+    return Ok(Vec::new());
+  }
+  let (decoded, consumed) =
+    decode_memcmp(raw).map_err(|_| KvError::RegionError("malformed region bound key"))?;
+  if consumed != raw.len() {
+    return Err(KvError::RegionError("trailing bytes in region bound key"));
+  }
+  Ok(decoded)
+}
