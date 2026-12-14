@@ -1,14 +1,19 @@
-//! `(TenantId, DatabaseId)` scope isolation for the C ABI thread state.
+//! `(TenantId, DatabaseId, db_gen)` scope isolation for the C ABI thread state.
 //!
 //! PostgreSQL extensions observe process-global C symbols plus `_Thread_local`
 //! trampoline state. [`AbiScope`] mirrors the active Rust scope into that C
 //! thread-local slot, so a jump stack, error buffer or memory arena can never
-//! serve a call from another database on the same worker thread.
+//! serve a call from another database or generation on the same worker thread.
 
-use core::ffi::c_int;
+use core::{cell::Cell, ffi::c_int};
 
 use anydb_base::{DatabaseId, TenantId};
 use anydb_plugin_spi::PluginScope;
+
+use crate::{
+  error_shim::reset_pending_error_for_scope,
+  memctx::{isolate_scope_context, leave_scope_context},
+};
 
 unsafe extern "C" {
   fn anydb_abi_scope_set(tenant_id: u64, db_id: u64);
@@ -16,7 +21,11 @@ unsafe extern "C" {
   fn anydb_abi_scope_current(tenant_id: *mut u64, db_id: *mut u64) -> c_int;
 }
 
-/// Active `(tenant, database)` scope of one C ABI call chain.
+thread_local! {
+  static ACTIVE_ABI_SCOPE: Cell<Option<AbiScope>> = const { Cell::new(None) };
+}
+
+/// Active `(tenant, database, generation)` scope of one C ABI call chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AbiScope {
   /// Shared plugin scope key.
@@ -32,9 +41,26 @@ impl AbiScope {
     }
   }
 
-  /// Reads the scope currently installed in the C thread-local slot.
+  /// Builds a scope from its tenant, database identifier, and lifecycle generation.
+  #[inline]
+  pub const fn with_gen(tenant_id: TenantId, db_id: DatabaseId, db_gen: u64) -> Self {
+    Self {
+      plugin: PluginScope::with_gen(tenant_id, db_id, db_gen),
+    }
+  }
+
+  /// Wraps a [`PluginScope`] into an [`AbiScope`].
+  #[inline]
+  pub const fn from_plugin(plugin: PluginScope) -> Self {
+    Self { plugin }
+  }
+
+  /// Reads the scope currently installed in the thread-local slot.
   #[must_use]
   pub fn current() -> Option<Self> {
+    if let Some(scope) = ACTIVE_ABI_SCOPE.with(Cell::get) {
+      return Some(scope);
+    }
     let mut tenant_id = 0_u64;
     let mut db_id = 0_u64;
     // SAFETY: Both pointers reference live stack locals for the duration of the call.
@@ -42,30 +68,47 @@ impl AbiScope {
     (active != 0).then(|| Self::new(TenantId::new(tenant_id), DatabaseId::new(db_id)))
   }
 
-  /// Installs this scope in the C thread-local slot until the guard drops.
+  /// Installs this scope in the thread-local slot and C mirror until the guard drops.
   ///
   /// A nested call saves and restores the previous scope, so panic-free unwinds
   /// and `siglongjmp`-driven C error paths both leave the slot consistent.
   pub fn enter(self) -> AbiScopeGuard {
     let prev = Self::current();
+    ACTIVE_ABI_SCOPE.with(|slot| slot.set(Some(self)));
     // SAFETY: The C entry point only writes two `_Thread_local` integers.
-    unsafe { anydb_abi_scope_set(self.plugin.tenant_id.get(), self.plugin.db_id.get()) };
-    AbiScopeGuard { prev }
+    unsafe {
+      anydb_abi_scope_set(self.plugin.tenant_id.get(), self.plugin.db_id.get());
+    }
+    if prev.map(|scope| scope.plugin) != Some(self.plugin) {
+      isolate_scope_context(self.plugin);
+    }
+    AbiScopeGuard {
+      prev,
+      current: self.plugin,
+    }
   }
 }
 
-/// Restores the previous C thread-local scope when dropped.
+/// Restores the previous thread-local scope when dropped.
 #[must_use = "the guard restores the previous ABI scope only while alive"]
 pub struct AbiScopeGuard {
   prev: Option<AbiScope>,
+  current: PluginScope,
 }
 
 impl Drop for AbiScopeGuard {
   fn drop(&mut self) {
+    if self.prev.map(|scope| scope.plugin) != Some(self.current) {
+      reset_pending_error_for_scope(self.current);
+      leave_scope_context(self.current);
+    }
+    ACTIVE_ABI_SCOPE.with(|slot| slot.set(self.prev));
     match self.prev {
       Some(scope) => {
         // SAFETY: The C entry point only writes two `_Thread_local` integers.
-        unsafe { anydb_abi_scope_set(scope.plugin.tenant_id.get(), scope.plugin.db_id.get()) };
+        unsafe {
+          anydb_abi_scope_set(scope.plugin.tenant_id.get(), scope.plugin.db_id.get());
+        }
       }
       None => {
         // SAFETY: The C entry point only clears two `_Thread_local` integers.

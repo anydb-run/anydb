@@ -504,6 +504,7 @@ impl PluginRegistry {
     let mut out = Self::new();
     out.builtin = self.builtin.clone();
     out.next_oid = self.next_oid;
+    out.max_scope_cnt = self.max_scope_cnt;
     out.preinstalled = self.preinstalled.clone();
     if let Some(source) = self.state_in(scope) {
       out.db_map.insert(scope, source.clone());

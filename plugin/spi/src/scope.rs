@@ -20,26 +20,66 @@ use crate::{
   set::{PluginHook, PluginSpec},
 };
 
-/// Strict `(tenant, database)` isolation key for every plugin runtime view.
+/// Strict `(tenant, database, generation)` isolation key for every plugin runtime view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct PluginScope {
   /// Owning tenant.
   pub tenant_id: TenantId,
   /// Owning database inside the tenant.
   pub db_id: DatabaseId,
+  /// Database lifecycle generation distinguishing a recreated database from a stale handle.
+  pub db_gen: u64,
 }
 
 impl PluginScope {
-  /// Builds one scope key.
+  /// Builds one scope key with default generation `0`.
   #[inline]
   pub const fn new(tenant_id: TenantId, db_id: DatabaseId) -> Self {
-    Self { tenant_id, db_id }
+    Self {
+      tenant_id,
+      db_id,
+      db_gen: 0,
+    }
+  }
+
+  /// Builds one scope key carrying an explicit database generation.
+  #[inline]
+  pub const fn with_gen(tenant_id: TenantId, db_id: DatabaseId, db_gen: u64) -> Self {
+    Self {
+      tenant_id,
+      db_id,
+      db_gen,
+    }
+  }
+
+  /// Returns a copy of this scope bound to `db_gen`.
+  #[must_use]
+  #[inline]
+  pub const fn with_db_gen(mut self, db_gen: u64) -> Self {
+    self.db_gen = db_gen;
+    self
+  }
+
+  /// Database lifecycle generation recorded on this scope.
+  #[inline]
+  pub const fn db_gen(self) -> u64 {
+    self.db_gen
+  }
+
+  /// Whether `self` and `other` address the same `(tenant, database)` regardless of generation.
+  #[inline]
+  pub const fn same_db(self, other: Self) -> bool {
+    self.tenant_id.get() == other.tenant_id.get() && self.db_id.get() == other.db_id.get()
   }
 }
 
 impl fmt::Display for PluginScope {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    write!(f, "{}/{}", self.tenant_id, self.db_id)
+    if self.db_gen == 0 {
+      write!(f, "{}/{}", self.tenant_id, self.db_id)
+    } else {
+      write!(f, "{}/{}#{}", self.tenant_id, self.db_id, self.db_gen)
+    }
   }
 }
 
@@ -172,6 +212,8 @@ impl<T> PluginDelta<T> {
 #[derive(Debug, Clone, Default)]
 pub struct DbPluginState {
   scope: PluginScope,
+  /// Monotonic touch sequence used for LRU eviction of inactive scopes.
+  pub(crate) access_seq: u64,
   /// Installed extension records keyed by normalized name.
   pub(crate) installed_map: HashMap<ExtName, InstalledExtension>,
   /// Lower-case function name -> candidate overloads.
@@ -250,6 +292,18 @@ impl DbPluginState {
   #[inline]
   pub fn is_empty(&self) -> bool {
     self.installed_map.is_empty()
+  }
+
+  /// Whether this scope holds no installed extensions, functions, operators, types, GUCs or index AMs.
+  #[inline]
+  pub fn is_empty_view(&self) -> bool {
+    self.installed_map.is_empty()
+      && self.func_map.is_empty()
+      && self.op_map.is_empty()
+      && self.type_map.is_empty()
+      && self.guc_map.is_empty()
+      && self.guc_def_map.is_empty()
+      && self.index_am_map.is_empty()
   }
 
   /// Removes every object contributed by one extension record.

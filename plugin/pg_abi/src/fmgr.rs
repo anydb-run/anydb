@@ -1,15 +1,19 @@
 //! PostgreSQL `fmgr` call trampoline (`sigsetjmp` protected V1 execution + `DirectFunctionCall*Coll`).
 
 use core::{
-  cell::{Cell, RefCell},
+  cell::RefCell,
   ffi::{c_int, c_void},
   ptr::null_mut,
   slice,
 };
-use std::path::{Path, PathBuf};
+use std::{
+  collections::VecDeque,
+  path::{Path, PathBuf},
+};
 
-use anydb_base::{OwnedDatum, SqlType};
+use anydb_base::{DatabaseId, OwnedDatum, SqlType, TenantId};
 use anydb_pg_err::SQLSTATE_UNDEFINED_FUNCTION;
+use anydb_plugin_spi::PluginScope;
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
@@ -20,6 +24,7 @@ use crate::{
   error_shim::{raise_pg_error, reset_pending_error, take_pending_error},
   ffi::ffi_guard,
   memctx::CallArenaGuard,
+  scope::AbiScope,
   varlena::{owned_to_pg_datum, pg_datum_to_owned},
 };
 
@@ -33,55 +38,162 @@ unsafe extern "C" {
 
 /// Default PostgreSQL `DEFAULT_COLLATION_OID`.
 pub const DEFAULT_COLLATION_OID: PgOid = 100;
+const FIRST_FN_OID: PgOid = 50_000;
 
-thread_local! {
-  static OID_FN_MAP: RefCell<HashMap<PgOid, PgV1Fn>> = RefCell::new(HashMap::new());
-
-  /// OID -> owning library path, so entries can be evicted before the module is pinned away.
-  static OID_LIB_MAP: RefCell<HashMap<PgOid, PathBuf>> = RefCell::new(HashMap::new());
-  /// Process-thread-wide synthetic OID counter shared by every `PgAbiHost` on this core.
-  static NEXT_FN_OID: Cell<PgOid> = const { Cell::new(50_000) };
+struct FnSlot {
+  func: PgV1Fn,
+  lib_path: PathBuf,
+  scope: PluginScope,
 }
 
-/// Allocates the next synthetic function OID from the thread-local counter.
-///
-/// Keeping it here instead of per-`PgAbiHost` prevents two hosts on the same core from handing
-/// out colliding OIDs that overwrite each other's `OID_FN_MAP` entry.
-pub fn alloc_fn_oid() -> PgOid {
-  NEXT_FN_OID.with(|cell| {
-    let oid = cell.get();
-    cell.set(oid.saturating_add(1));
+struct FmgrTable {
+  oid_map: HashMap<PgOid, FnSlot>,
+  free_oid_li: VecDeque<PgOid>,
+  next_oid: PgOid,
+}
+
+impl FmgrTable {
+  fn new() -> Self {
+    Self {
+      oid_map: HashMap::new(),
+      free_oid_li: VecDeque::new(),
+      next_oid: FIRST_FN_OID,
+    }
+  }
+
+  fn alloc_oid(&mut self) -> PgOid {
+    if let Some(reused) = self.free_oid_li.pop_front() {
+      return reused;
+    }
+    let oid = self.next_oid;
+    self.next_oid = oid.saturating_add(1);
     oid
+  }
+
+  fn remove_matching(&mut self, mut pred: impl FnMut(&FnSlot) -> bool) -> usize {
+    let key_li: Vec<PgOid> = self
+      .oid_map
+      .iter()
+      .filter(|(_, slot)| pred(slot))
+      .map(|(oid, _)| *oid)
+      .collect();
+    let cnt = key_li.len();
+    for oid in key_li {
+      if self.oid_map.remove(&oid).is_some() {
+        self.free_oid_li.push_back(oid);
+      }
+    }
+    cnt
+  }
+}
+
+thread_local! {
+  static FMGR_TABLE: RefCell<FmgrTable> = RefCell::new(FmgrTable::new());
+}
+
+/// RAII guard reclaiming a synthetic function OID slot when its last `PluginFuncDef` drops.
+pub(crate) struct FnOidGuard {
+  pub(crate) oid: PgOid,
+}
+
+impl Drop for FnOidGuard {
+  fn drop(&mut self) {
+    deregister_fn_oid(self.oid);
+  }
+}
+
+/// Allocates the next synthetic function OID, recycling freed slots before advancing the counter.
+pub fn alloc_fn_oid() -> PgOid {
+  FMGR_TABLE.with(|table| table.borrow_mut().alloc_oid())
+}
+
+/// Registers a resolved V1 function together with its owning library path and scope.
+pub fn register_oid_v1_fn_for_scope(oid: PgOid, func: PgV1Fn, lib_path: &Path, scope: PluginScope) {
+  FMGR_TABLE.with(|table| {
+    let mut table = table.borrow_mut();
+    if let Some(pos) = table.free_oid_li.iter().position(|&item| item == oid) {
+      table.free_oid_li.remove(pos);
+    }
+    table.oid_map.insert(
+      oid,
+      FnSlot {
+        func,
+        lib_path: lib_path.to_path_buf(),
+        scope,
+      },
+    );
+  });
+}
+
+/// Reclaims one synthetic function OID slot back to the free-list.
+pub fn deregister_fn_oid(oid: PgOid) -> bool {
+  FMGR_TABLE.with(|table| {
+    let mut table = table.borrow_mut();
+    if table.oid_map.remove(&oid).is_some() {
+      table.free_oid_li.push_back(oid);
+      true
+    } else {
+      false
+    }
   })
 }
 
-/// Registers a resolved V1 function together with its owning library path.
-pub fn register_oid_v1_fn_for_lib(oid: PgOid, func: PgV1Fn, lib_path: &Path) {
-  OID_FN_MAP.with(|m| m.borrow_mut().insert(oid, func));
-  OID_LIB_MAP.with(|m| m.borrow_mut().insert(oid, lib_path.to_path_buf()));
+/// Reclaims every synthetic OID owned by `scope`.
+pub fn deregister_scope_fn_li(scope: PluginScope) -> usize {
+  FMGR_TABLE.with(|table| {
+    table
+      .borrow_mut()
+      .remove_matching(|slot| slot.scope == scope)
+  })
+}
+
+/// Reclaims every synthetic OID owned by any generation of `(tenant_id, db_id)`.
+pub fn deregister_db_fn_li(tenant_id: TenantId, db_id: DatabaseId) -> usize {
+  let target = PluginScope::new(tenant_id, db_id);
+  FMGR_TABLE.with(|table| {
+    table
+      .borrow_mut()
+      .remove_matching(|slot| slot.scope.same_db(target))
+  })
 }
 
 /// Evicts every synthetic OID registered by `lib_path` before its code pages can disappear.
-pub fn deregister_library_fn_li(lib_path: &Path) {
-  let key_li: Vec<PgOid> = OID_LIB_MAP.with(|m| {
-    m.borrow()
-      .iter()
-      .filter(|(_, path)| path.as_path() == lib_path)
-      .map(|(oid, _)| *oid)
-      .collect()
-  });
-  OID_LIB_MAP.with(|m| {
-    let mut map = m.borrow_mut();
-    for oid in &key_li {
-      map.remove(oid);
+pub fn deregister_library_fn_li(lib_path: &Path) -> usize {
+  FMGR_TABLE.with(|table| {
+    table
+      .borrow_mut()
+      .remove_matching(|slot| slot.lib_path.as_path() == lib_path)
+  })
+}
+
+/// Number of active synthetic function OIDs currently registered on this worker thread.
+#[must_use]
+pub fn fn_oid_cnt() -> usize {
+  FMGR_TABLE.with(|table| table.borrow().oid_map.len())
+}
+
+/// Number of recycled function OIDs waiting in the free-list.
+#[must_use]
+pub fn free_oid_cnt() -> usize {
+  FMGR_TABLE.with(|table| table.borrow().free_oid_li.len())
+}
+
+/// Current monotonic high-water OID counter (before slot reuse).
+#[must_use]
+pub fn next_fn_oid() -> PgOid {
+  FMGR_TABLE.with(|table| table.borrow().next_oid)
+}
+
+fn lookup_oid_fn(function_id: PgOid) -> Option<PgV1Fn> {
+  let active = AbiScope::current().map(|scope| scope.plugin);
+  FMGR_TABLE.with(|table| {
+    let table = table.borrow();
+    let slot = table.oid_map.get(&function_id)?;
+    match active {
+      Some(cur) if slot.scope != cur => None,
+      _ => Some(slot.func),
     }
-  });
-  OID_FN_MAP.with(|m| {
-    let mut map = m.borrow_mut();
-    for oid in key_li {
-      map.remove(&oid);
-    }
-  });
+  })
 }
 
 /// Resolves the declared SQL type of one positional argument.
@@ -107,7 +219,7 @@ pub fn invoke_v1_scalar(
   if strict && arg_li.iter().any(OwnedDatum::is_null) {
     return Ok(OwnedDatum::Null);
   }
-  let _arena = CallArenaGuard::try_push()?;
+  let mut arena = CallArenaGuard::try_push()?;
   reset_pending_error();
 
   let mut flinfo = FmgrInfo {
@@ -135,8 +247,10 @@ pub fn invoke_v1_scalar(
   if jumped != 0 {
     return Err(take_pending_error());
   }
-  // SAFETY: Return datum resides in temporary `_arena` which outlives `pg_datum_to_owned`.
-  unsafe { pg_datum_to_owned(raw_res, frame.base.isnull, ret_ty) }
+  // SAFETY: Return datum resides in temporary `arena` which outlives `pg_datum_to_owned`.
+  let out = unsafe { pg_datum_to_owned(raw_res, frame.base.isnull, ret_ty) }?;
+  arena.commit();
+  Ok(out)
 }
 
 /// Helper invoked by `DirectFunctionCall*Coll`.
@@ -207,7 +321,7 @@ pub unsafe extern "C" fn fmgr_info(function_id: PgOid, finfo: *mut FmgrInfo) {
     if finfo.is_null() {
       return;
     }
-    let Some(addr) = OID_FN_MAP.with(|m| m.borrow().get(&function_id).copied()) else {
+    let Some(addr) = lookup_oid_fn(function_id) else {
       // SAFETY: Raised inside the enclosing C trampoline frame.
       unsafe { raise_pg_error(SQLSTATE_UNDEFINED_FUNCTION, "unrecognized function OID") };
     };
@@ -485,7 +599,7 @@ pub unsafe extern "C" fn oid_function_call_1_coll(
   arg1: PgDatum,
 ) -> PgDatum {
   ffi_guard(0, || {
-    let Some(func) = OID_FN_MAP.with(|m| m.borrow().get(&function_id).copied()) else {
+    let Some(func) = lookup_oid_fn(function_id) else {
       // SAFETY: Raised inside the enclosing C trampoline frame.
       unsafe { raise_pg_error(SQLSTATE_UNDEFINED_FUNCTION, "unrecognized function OID") };
     };
@@ -506,7 +620,7 @@ pub unsafe extern "C" fn oid_function_call_2_coll(
   arg2: PgDatum,
 ) -> PgDatum {
   ffi_guard(0, || {
-    let Some(func) = OID_FN_MAP.with(|m| m.borrow().get(&function_id).copied()) else {
+    let Some(func) = lookup_oid_fn(function_id) else {
       // SAFETY: Raised inside the enclosing C trampoline frame.
       unsafe { raise_pg_error(SQLSTATE_UNDEFINED_FUNCTION, "unrecognized function OID") };
     };

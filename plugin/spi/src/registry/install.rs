@@ -337,6 +337,7 @@ impl PluginRegistry {
     for drop_key in order_li {
       self.drop_one_in(scope, &drop_key, &mut host)?;
     }
+    self.prune_if_empty(scope);
     Ok(true)
   }
 
@@ -558,6 +559,7 @@ impl PluginRegistry {
         }
       }
     }
+    self.prune_if_empty(scope);
     Ok(true)
   }
 }

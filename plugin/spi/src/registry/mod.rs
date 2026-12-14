@@ -19,7 +19,7 @@ mod undo;
 
 use core::fmt;
 
-use anydb_base::{SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SqlType};
+use anydb_base::{DatabaseId, SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SqlType, TenantId};
 use ihash::{HashMap, HashMapExt};
 pub use resolve::{AvailableExtension, FuncSig, InstalledExtension};
 use undo::{
@@ -65,8 +65,12 @@ pub struct PluginRegistry {
   preinstalled: DbPluginState,
   /// Database view selected by scope-less lookups.
   active_scope: PluginScope,
-  /// Per-`(tenant, database)` explicit install views.
+  /// Per-`(tenant, database, generation)` explicit install views.
   db_map: HashMap<PluginScope, DbPluginState>,
+  /// Monotonic access counter for LRU eviction of inactive scopes.
+  access_tick: u64,
+  /// Maximum number of explicit database views retained in `db_map`.
+  max_scope_cnt: usize,
 }
 
 impl Default for PluginRegistry {
@@ -91,6 +95,8 @@ impl fmt::Debug for PluginRegistry {
 impl PluginRegistry {
   /// First synthetic `pg_extension.oid` assigned to installed extensions.
   const FIRST_EXT_OID: u32 = 16_384;
+  /// Default cap on active per-database views retained in `db_map`.
+  pub const DEFAULT_MAX_SCOPE_CNT: usize = 512;
 
   /// Creates an empty registry bound to the default database view.
   pub fn new() -> Self {
@@ -101,6 +107,8 @@ impl PluginRegistry {
       preinstalled: DbPluginState::new(scope),
       active_scope: scope,
       db_map: HashMap::new(),
+      access_tick: 0,
+      max_scope_cnt: Self::DEFAULT_MAX_SCOPE_CNT,
     }
   }
 
@@ -114,6 +122,137 @@ impl PluginRegistry {
   #[inline]
   pub fn set_scope(&mut self, scope: PluginScope) {
     self.active_scope = scope;
+    self.touch_scope(scope);
+  }
+
+  /// Configured active-scope capacity bound for `db_map`.
+  #[inline]
+  pub const fn max_scope_cnt(&self) -> usize {
+    self.max_scope_cnt
+  }
+
+  /// Configures the maximum number of explicit scopes kept in `db_map`.
+  #[must_use]
+  pub fn with_max_scope_cnt(mut self, cap: usize) -> Self {
+    self.set_max_scope_cnt(cap);
+    self
+  }
+
+  /// Updates the active-scope capacity bound and evicts excess inactive scopes immediately.
+  pub fn set_max_scope_cnt(&mut self, cap: usize) {
+    self.max_scope_cnt = cap.max(1);
+    self.evict_excess_scope_li(self.active_scope);
+  }
+
+  /// Number of explicit scopes currently resident in `db_map`.
+  #[must_use]
+  #[inline]
+  pub fn scope_cnt(&self) -> usize {
+    self.db_map.len()
+  }
+
+  /// Whether `scope` currently has a resident explicit view in `db_map`.
+  #[must_use]
+  #[inline]
+  pub fn has_scope(&self, scope: PluginScope) -> bool {
+    self.db_map.contains_key(&scope)
+  }
+
+  /// Removes `scope` from `db_map` on database drop, uninstall, or cache eviction.
+  pub fn remove_scope(&mut self, scope: PluginScope) -> Option<DbPluginState> {
+    self.db_map.remove(&scope)
+  }
+
+  /// Removes every generation of `(tenant_id, db_id)` from `db_map`, returning removed count.
+  pub fn remove_db_scope_li(&mut self, tenant_id: TenantId, db_id: DatabaseId) -> usize {
+    let target = PluginScope::new(tenant_id, db_id);
+    let drop_li: Vec<PluginScope> = self
+      .db_map
+      .keys()
+      .copied()
+      .filter(|scope| scope.same_db(target))
+      .collect();
+    let cnt = drop_li.len();
+    for scope in drop_li {
+      self.db_map.remove(&scope);
+    }
+    cnt
+  }
+
+  /// Prunes empty explicit views left behind after uninstall or rollback.
+  pub fn prune_empty_scope_li(&mut self) -> usize {
+    let empty_li: Vec<PluginScope> = self
+      .db_map
+      .iter()
+      .filter(|(_, state)| state.is_empty_view())
+      .map(|(scope, _)| *scope)
+      .collect();
+    let cnt = empty_li.len();
+    for scope in empty_li {
+      self.db_map.remove(&scope);
+    }
+    cnt
+  }
+
+  fn next_access_seq(&mut self) -> u64 {
+    self.access_tick = self.access_tick.saturating_add(1);
+    self.access_tick
+  }
+
+  fn touch_scope(&mut self, scope: PluginScope) {
+    if self.db_map.contains_key(&scope) {
+      let seq = self.next_access_seq();
+      if let Some(state) = self.db_map.get_mut(&scope) {
+        state.access_seq = seq;
+      }
+    }
+  }
+
+  pub(super) fn prune_if_empty(&mut self, scope: PluginScope) {
+    if self
+      .db_map
+      .get(&scope)
+      .is_some_and(DbPluginState::is_empty_view)
+    {
+      self.db_map.remove(&scope);
+    }
+  }
+
+  fn evict_excess_scope_li(&mut self, keep_scope: PluginScope) {
+    if self.db_map.len() <= self.max_scope_cnt {
+      return;
+    }
+    let empty_li: Vec<PluginScope> = self
+      .db_map
+      .iter()
+      .filter(|(scope, state)| **scope != keep_scope && state.is_empty_view())
+      .map(|(scope, _)| *scope)
+      .collect();
+    for scope in empty_li {
+      self.db_map.remove(&scope);
+    }
+    if self.db_map.len() <= self.max_scope_cnt {
+      return;
+    }
+    let excess = self.db_map.len().saturating_sub(self.max_scope_cnt);
+    let mut cand_li: Vec<(u64, PluginScope)> = self
+      .db_map
+      .iter()
+      .filter(|(scope, _)| **scope != keep_scope && **scope != self.active_scope)
+      .map(|(scope, state)| (state.access_seq, *scope))
+      .collect();
+    if cand_li.len() < excess {
+      cand_li = self
+        .db_map
+        .iter()
+        .filter(|(scope, _)| **scope != keep_scope)
+        .map(|(scope, state)| (state.access_seq, *scope))
+        .collect();
+    }
+    cand_li.sort_by_key(|(seq, _)| *seq);
+    for (_, scope) in cand_li.into_iter().take(excess) {
+      self.db_map.remove(&scope);
+    }
   }
 
   /// Current next candidate extension OID (catalog-assigned OIDs should be seeded here).
@@ -145,18 +284,27 @@ impl PluginRegistry {
   }
 
   fn state_mut(&mut self) -> &mut DbPluginState {
-    let scope = self.active_scope;
-    self
-      .db_map
-      .entry(scope)
-      .or_insert_with(|| DbPluginState::new(scope))
+    self.state_in_mut(self.active_scope)
   }
 
   fn state_in(&self, scope: PluginScope) -> Option<&DbPluginState> {
     self.db_map.get(&scope)
   }
 
+  fn ensure_scope_entry(&mut self, scope: PluginScope) {
+    let seq = self.next_access_seq();
+    if let Some(state) = self.db_map.get_mut(&scope) {
+      state.access_seq = seq;
+      return;
+    }
+    let mut fresh = DbPluginState::new(scope);
+    fresh.access_seq = seq;
+    self.db_map.insert(scope, fresh);
+    self.evict_excess_scope_li(scope);
+  }
+
   fn state_in_mut(&mut self, scope: PluginScope) -> &mut DbPluginState {
+    self.ensure_scope_entry(scope);
     self
       .db_map
       .entry(scope)
@@ -168,6 +316,17 @@ impl PluginRegistry {
     match target {
       PluginTarget::Preinstalled => Some(&self.preinstalled),
       PluginTarget::Scope(scope) => self.state_in(scope),
+    }
+  }
+
+  /// Mutable runtime view selected by an install or undo target, without inserting an empty scope.
+  pub(super) fn target_state_exists_mut(
+    &mut self,
+    target: PluginTarget,
+  ) -> Option<&mut DbPluginState> {
+    match target {
+      PluginTarget::Preinstalled => Some(&mut self.preinstalled),
+      PluginTarget::Scope(scope) => self.db_map.get_mut(&scope),
     }
   }
 
@@ -266,6 +425,7 @@ impl PluginRegistry {
     if let Some(state) = self.db_map.get_mut(&scope) {
       state.remove_func_sig(name, arg_ty_li, variadic);
     }
+    self.prune_if_empty(scope);
   }
 
   /// Registers an operator backed by a plugin function in the active database.
@@ -333,6 +493,7 @@ impl PluginRegistry {
   /// extension settings.
   pub fn guc_map_mut(&mut self) -> &mut HashMap<ExtName, String> {
     let scope = self.active_scope;
+    self.ensure_scope_entry(scope);
     let preinstalled = &self.preinstalled.guc_map;
     let state = self
       .db_map

@@ -1,10 +1,9 @@
 //! Process-wide ABI serialization and per-call memory context guards.
 
-use core::ffi::c_void;
+use core::{ffi::c_void, ptr::null_mut};
 
-use super::{
-  MEM_RUNTIME, MemErr, current_memory_context, memory_context_delete, memory_context_switch_to,
-};
+use super::{MEM_RUNTIME, MemErr, active_scope};
+use crate::error_shim::reset_pending_error;
 
 unsafe extern "C" {
   fn anydb_abi_exclusive_enter();
@@ -37,33 +36,75 @@ impl Drop for AbiExclusiveGuard {
 
 /// RAII temporary call memory context protecting per-function C allocations (freed even after `siglongjmp`).
 pub struct CallArenaGuard {
-  call_ctx: *mut c_void,
+  call_ctx_id: u64,
   prev_ctx: *mut c_void,
+  call_seq: u64,
+  prev_call_seq: Option<u64>,
+  committed: bool,
 }
 
 impl CallArenaGuard {
   /// Pushes a temporary child memory context for one C function invocation.
   pub fn try_push() -> Result<Self, MemErr> {
-    let prev_ctx = current_memory_context();
-    let created = MEM_RUNTIME.with(|rt| {
+    MEM_RUNTIME.with(|rt| {
       let mut rt = rt.borrow_mut();
       let cur_id = rt.current_or_top_id();
+      let prev_ctx = rt.ctx_map.get(&cur_id).map_or(null_mut(), |arena| {
+        (&raw const *arena.handle).cast_mut().cast::<c_void>()
+      });
       rt.current_id = cur_id;
-      let ctx = rt.create_context(cur_id)?;
-      rt.current_id = rt.ctx_id_of_handle(ctx).unwrap_or(cur_id);
+      rt.call_seq_tick = rt.call_seq_tick.saturating_add(1).max(1);
+      let call_seq = rt.call_seq_tick;
+      let prev_call_seq = rt.active_call_seq.replace(call_seq);
+      let ctx = match rt.create_context(cur_id) {
+        Ok(ctx) => ctx,
+        Err(err) => {
+          rt.active_call_seq = prev_call_seq;
+          return Err(err);
+        }
+      };
+      let call_ctx_id = rt
+        .handle_map
+        .get(&(ctx as usize))
+        .copied()
+        .unwrap_or(cur_id);
+      rt.current_id = call_ctx_id;
       rt.sync_c_globals();
-      Ok::<*mut c_void, MemErr>(ctx)
-    });
-    created.map(|call_ctx| Self { call_ctx, prev_ctx })
+      Ok(Self {
+        call_ctx_id,
+        prev_ctx,
+        call_seq,
+        prev_call_seq,
+        committed: false,
+      })
+    })
+  }
+
+  /// Marks this invocation as completed normally so post-call cleanup only drops `call_ctx`.
+  #[inline]
+  pub(crate) fn commit(&mut self) {
+    self.committed = true;
   }
 }
 
 impl Drop for CallArenaGuard {
   fn drop(&mut self) {
-    // SAFETY: Restores previous MemoryContext and deletes temporary call context.
-    unsafe {
-      memory_context_switch_to(self.prev_ctx);
-      memory_context_delete(self.call_ctx);
-    }
+    MEM_RUNTIME.with(|rt| {
+      let mut rt = rt.borrow_mut();
+      rt.active_call_seq = self.prev_call_seq;
+      let active = active_scope();
+      let restore_id = rt.ctx_id_of_handle(self.prev_ctx).unwrap_or(rt.top_id);
+      rt.current_id = if rt.ctx_accessible(restore_id, active) {
+        restore_id
+      } else {
+        rt.top_id
+      };
+      rt.delete_context_unchecked(self.call_ctx_id);
+      if !self.committed {
+        rt.reclaim_call_seq(self.call_seq);
+      }
+      rt.sync_c_globals();
+    });
+    reset_pending_error();
   }
 }

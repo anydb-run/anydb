@@ -11,6 +11,7 @@
 //! requirement; until then callers must not share one extension `.so` across cores.
 
 use core::{
+  cell::RefCell,
   ffi::{CStr, c_char, c_int, c_void},
   hint::black_box,
   mem::{MaybeUninit, offset_of, transmute},
@@ -21,6 +22,7 @@ use std::{
   path::{Path, PathBuf},
 };
 
+use ihash::{HashMap, HashMapExt};
 use libc::{RTLD_GLOBAL, RTLD_NOW, dlopen, dlsym};
 
 use crate::{
@@ -263,6 +265,11 @@ pub fn ensure_abi_symbol_link() {
   let _ = black_box(addr_li);
 }
 
+thread_local! {
+  /// Number of live `PgSharedLib` handles referencing each `.so` path on this core thread.
+  static LIB_REF_MAP: RefCell<HashMap<PathBuf, usize>> = RefCell::new(HashMap::new());
+}
+
 /// Loaded PostgreSQL C/`.so` dynamic library validated via `Pg_magic_func`.
 pub struct PgSharedLib {
   path: PathBuf,
@@ -293,18 +300,33 @@ impl PgSharedLib {
       pg_major: PG_VERSION_NUM / 100,
     };
 
-    lib.pg_major = lib.verify_magic()?;
-    if let Some(init_fn) = lib.lookup_opt_init("_PG_init") {
+    lib.pg_major = match lib.verify_magic() {
+      Ok(major) => major,
+      Err(err) => {
+        lib.handle = null_mut();
+        return Err(err);
+      }
+    };
+    let already_open =
+      LIB_REF_MAP.with(|map| map.borrow().get(&lib.path).copied().unwrap_or(0) > 0);
+    if !already_open && let Some(init_fn) = lib.lookup_opt_init("_PG_init") {
       guc::set_current_library(&lib.path);
       // SAFETY: `_PG_init` runs inside a C sigsetjmp trampoline so an `ereport(ERROR)` unwinds
       // cleanly before any Rust frame is skipped.
       let jumped = unsafe { anydb_abi_call_init(init_fn) };
       guc::clear_current_library();
       if jumped != 0 {
+        lib.handle = null_mut();
         return Err(error_shim::take_pending_error());
       }
+      error_shim::reset_pending_error();
     }
 
+    LIB_REF_MAP.with(|map| {
+      let mut map = map.borrow_mut();
+      let cnt = map.entry(lib.path.clone()).or_insert(0);
+      *cnt = cnt.saturating_add(1);
+    });
     Ok(lib)
   }
 
@@ -455,12 +477,32 @@ impl PgSharedLib {
 
 impl Drop for PgSharedLib {
   fn drop(&mut self) {
+    if self.handle.is_null() {
+      return;
+    }
+    let last_ref = LIB_REF_MAP.with(|map| {
+      let mut map = map.borrow_mut();
+      match map.get_mut(&self.path) {
+        Some(cnt) if *cnt > 1 => {
+          *cnt -= 1;
+          false
+        }
+        Some(_) => {
+          map.remove(&self.path);
+          true
+        }
+        None => true,
+      }
+    });
     // Libraries are pinned for the process lifetime: PostgreSQL itself never unloads extension
     // modules, and `dlclose` here would invalidate GUC target pointers and V1 code addresses that
-    // other cores or retained `FmgrInfo` handles may still use.  GUC/OID registrations are also
-    // deregistered so a future reload cannot observe stale entries.
-    guc::deregister_library(&self.path);
-    fmgr::deregister_library_fn_li(&self.path);
+    // other cores or retained `FmgrInfo` handles may still use.  GUC/OID registrations are
+    // deregistered once the last `PgSharedLib` handle on this thread drops so a future reload
+    // cannot observe stale entries.
+    if last_ref {
+      guc::deregister_library(&self.path);
+      fmgr::deregister_library_fn_li(&self.path);
+    }
     self.handle = null_mut();
   }
 }

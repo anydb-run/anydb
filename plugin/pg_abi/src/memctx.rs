@@ -6,22 +6,30 @@
 
 use core::{
   cell::RefCell,
-  cmp::min,
   ffi::{c_char, c_int, c_void},
-  mem::take,
   ptr::{copy_nonoverlapping, null_mut, write_bytes},
   slice,
 };
 use std::alloc::{Layout, alloc, alloc_zeroed, dealloc};
 
 use anydb_pg_err::{SQLSTATE_OUT_OF_MEMORY, SQLSTATE_PROGRAM_LIMIT_EXCEEDED};
+use anydb_plugin_spi::PluginScope;
 use ihash::{HashMap, HashMapExt};
 
-use crate::{array::MAX_ALLOC_SIZE, error::AbiError, error_shim::raise_now, ffi::ffi_guard};
+use crate::{
+  array::MAX_ALLOC_SIZE, error::AbiError, error_shim::raise_now, ffi::ffi_guard, scope::AbiScope,
+};
 
 mod guard;
+mod scope_rt;
 
 pub(crate) use guard::{AbiExclusiveGuard, CallArenaGuard};
+pub use scope_rt::{MemStat, clear_db_mem, clear_scope_mem, mem_stat};
+pub(crate) use scope_rt::{isolate_scope_context, leave_scope_context};
+
+fn active_scope() -> Option<PluginScope> {
+  AbiScope::current().map(|scope| scope.plugin)
+}
 
 const ALLOC_ALIGN: usize = 16;
 const MCXT_ALLOC_HUGE: c_int = 0x01;
@@ -79,15 +87,25 @@ struct MemoryContextHandle {
   ctx_id: u64,
 }
 
+#[derive(Clone, Copy)]
+struct ChunkOwner {
+  scope: Option<PluginScope>,
+  call_seq: u64,
+}
+
 struct ChunkEntry {
   base_ptr: *mut u8,
   layout: Layout,
   user_size: usize,
+  scope: Option<PluginScope>,
+  call_seq: u64,
 }
 
 struct ContextArena {
   handle: Box<MemoryContextHandle>,
   parent_id: u64,
+  scope: Option<PluginScope>,
+  call_seq: u64,
   child_li: Vec<u64>,
   chunk_map: HashMap<usize, ChunkEntry>,
 }
@@ -96,6 +114,9 @@ struct MemRuntime {
   next_ctx_id: u64,
   top_id: u64,
   current_id: u64,
+  call_seq_tick: u64,
+  active_call_seq: Option<u64>,
+  resident_byte_cnt: usize,
   ctx_map: HashMap<u64, ContextArena>,
   /// Handle address to arena id, so C-supplied `MemoryContext` pointers resolve in O(1).
   handle_map: HashMap<usize, u64>,
@@ -118,6 +139,8 @@ impl MemRuntime {
       ContextArena {
         handle: top_handle,
         parent_id: 0,
+        scope: None,
+        call_seq: 0,
         child_li: Vec::new(),
         chunk_map: HashMap::new(),
       },
@@ -128,6 +151,9 @@ impl MemRuntime {
       next_ctx_id: 2,
       top_id: 1,
       current_id: 1,
+      call_seq_tick: 0,
+      active_call_seq: None,
+      resident_byte_cnt: 0,
       ctx_map,
       handle_map,
       owner_map: HashMap::new(),
@@ -147,22 +173,50 @@ impl MemRuntime {
     }
   }
 
-  /// Resolves the live id currently selected by C's `CurrentMemoryContext`, if it is ours.
-  fn c_active_id(&self) -> Option<u64> {
+  /// Raw id currently stored in C's `CurrentMemoryContext`, if it matches any live handle.
+  fn raw_c_active_id(&self) -> Option<u64> {
     // SAFETY: Reads exported C pointer global.
     let c_cur = unsafe { anydb_abi_get_current_mcxt() };
-    self.ctx_id_of_handle(c_cur)
+    if c_cur.is_null() {
+      return None;
+    }
+    self.handle_map.get(&(c_cur as usize)).copied()
+  }
+
+  /// Whether `ctx_id` is visible to `active` (`None` scope means host/unscoped).
+  fn ctx_accessible(&self, ctx_id: u64, active: Option<PluginScope>) -> bool {
+    let Some(arena) = self.ctx_map.get(&ctx_id) else {
+      return false;
+    };
+    match (arena.scope, active) {
+      (None, _) => true,
+      (Some(owner), Some(cur)) => owner == cur,
+      (Some(_), None) => false,
+    }
+  }
+
+  /// Resolves the live id currently selected by C's `CurrentMemoryContext` if accessible to active scope.
+  fn c_active_id(&self) -> Option<u64> {
+    let active = active_scope();
+    self
+      .raw_c_active_id()
+      .filter(|&ctx_id| self.ctx_accessible(ctx_id, active))
   }
 
   /// Maps a `MemoryContext` handle back to its arena id without dereferencing it.
   ///
   /// The registry is the sole authority: a pointer that does not match a live
-  /// `MemoryContextHandle` address is never treated as a context.
+  /// `MemoryContextHandle` address owned by the active scope is never treated as a context.
   fn ctx_id_of_handle(&self, ptr: *mut c_void) -> Option<u64> {
     if ptr.is_null() {
       return None;
     }
-    self.handle_map.get(&(ptr as usize)).copied()
+    let active = active_scope();
+    self
+      .handle_map
+      .get(&(ptr as usize))
+      .copied()
+      .filter(|&ctx_id| self.ctx_accessible(ctx_id, active))
   }
 
   /// Finds a tracked allocation by user pointer without reading its header first.
@@ -170,20 +224,30 @@ impl MemRuntime {
     if user_ptr.is_null() {
       return None;
     }
+    let active = active_scope();
     let key = user_ptr as usize;
     let ctx_id = *self.owner_map.get(&key)?;
+    if !self.ctx_accessible(ctx_id, active) {
+      return None;
+    }
     let entry = self.ctx_map.get(&ctx_id)?.chunk_map.get(&key)?;
+    if ctx_id == self.top_id
+      && let Some(owner) = entry.scope
+      && active != Some(owner)
+    {
+      return None;
+    }
     Some((ctx_id, entry.user_size))
   }
 
   /// Context selected by C, falling back to the last Rust selection and then the top context.
   fn current_or_top_id(&self) -> u64 {
+    let active = active_scope();
     self
       .c_active_id()
       .or_else(|| {
         self
-          .ctx_map
-          .contains_key(&self.current_id)
+          .ctx_accessible(self.current_id, active)
           .then_some(self.current_id)
       })
       .unwrap_or(self.top_id)
@@ -219,6 +283,8 @@ impl MemRuntime {
       ContextArena {
         handle,
         parent_id,
+        scope: active_scope(),
+        call_seq: self.active_call_seq.unwrap_or(0),
         child_li: Vec::new(),
         chunk_map: HashMap::new(),
       },
@@ -233,6 +299,21 @@ impl MemRuntime {
     size: usize,
     zeroed: bool,
     no_oom: bool,
+  ) -> Result<*mut c_void, MemErr> {
+    let owner = ChunkOwner {
+      scope: active_scope(),
+      call_seq: self.active_call_seq.unwrap_or(0),
+    };
+    self.alloc_in_owner(ctx_id, size, zeroed, no_oom, owner)
+  }
+
+  fn alloc_in_owner(
+    &mut self,
+    ctx_id: u64,
+    size: usize,
+    zeroed: bool,
+    no_oom: bool,
+    owner: ChunkOwner,
   ) -> Result<*mut c_void, MemErr> {
     if !self.ctx_map.contains_key(&ctx_id) {
       return Err(MemErr::ProgramLimit(
@@ -267,6 +348,7 @@ impl MemRuntime {
       }
       return Err(MemErr::OutOfMemory);
     }
+    self.resident_byte_cnt = self.resident_byte_cnt.saturating_add(layout.size());
     if let Some(arena) = self.ctx_map.get_mut(&arena_id) {
       arena.chunk_map.insert(
         base_ptr as usize,
@@ -274,6 +356,8 @@ impl MemRuntime {
           base_ptr,
           layout,
           user_size: size,
+          scope: owner.scope,
+          call_seq: owner.call_seq,
         },
       );
     }
@@ -290,75 +374,9 @@ impl MemRuntime {
       && let Some(entry) = arena.chunk_map.remove(&key)
     {
       self.owner_map.remove(&key);
+      self.resident_byte_cnt = self.resident_byte_cnt.saturating_sub(entry.layout.size());
       // SAFETY: Matches the exact `Layout` returned from `alloc` / `alloc_zeroed`.
       unsafe { dealloc(entry.base_ptr, entry.layout) };
-    }
-  }
-
-  fn realloc_ptr(&mut self, user_ptr: *mut c_void, new_size: usize) -> Result<*mut c_void, MemErr> {
-    if user_ptr.is_null() {
-      let ctx_id = self.current_or_top_id();
-      return self.alloc_in(ctx_id, new_size, false, false);
-    }
-    let Some((ctx_id, user_size)) = self.chunk_lookup(user_ptr) else {
-      return Err(MemErr::ProgramLimit(
-        "repalloc pointer is not owned by this ABI host",
-      ));
-    };
-    let dst = self.alloc_in(ctx_id, new_size, false, false)?;
-    let copy_len = min(user_size, new_size);
-    if copy_len > 0 {
-      // SAFETY: Source and freshly allocated destination do not overlap and fit `copy_len`.
-      unsafe {
-        copy_nonoverlapping(user_ptr.cast::<u8>(), dst.cast::<u8>(), copy_len);
-      }
-    }
-    self.free_ptr(user_ptr);
-    Ok(dst)
-  }
-
-  fn reset_context(&mut self, ctx_id: u64) {
-    let child_li = self
-      .ctx_map
-      .get_mut(&ctx_id)
-      .map(|a| take(&mut a.child_li))
-      .unwrap_or_default();
-    for child in child_li {
-      self.delete_context(child);
-    }
-    let chunk_li: Vec<ChunkEntry> = self
-      .ctx_map
-      .get_mut(&ctx_id)
-      .map(|arena| arena.chunk_map.drain().map(|(_, entry)| entry).collect())
-      .unwrap_or_default();
-    for entry in chunk_li {
-      self.owner_map.remove(&(entry.base_ptr as usize));
-      // SAFETY: Deallocates each chunk tracked by this arena with its original layout.
-      unsafe { dealloc(entry.base_ptr, entry.layout) };
-    }
-  }
-
-  fn delete_context(&mut self, ctx_id: u64) {
-    if ctx_id == self.top_id {
-      self.reset_context(ctx_id);
-      return;
-    }
-    self.reset_context(ctx_id);
-    if let Some(removed) = self.ctx_map.remove(&ctx_id) {
-      self
-        .handle_map
-        .remove(&((&raw const *removed.handle).cast::<c_void>() as usize));
-      let was_active = self.current_id == ctx_id || self.c_active_id() == Some(ctx_id);
-      if self.current_id == ctx_id {
-        self.current_id = removed.parent_id.max(self.top_id);
-      }
-      if let Some(parent) = self.ctx_map.get_mut(&removed.parent_id) {
-        parent.child_li.retain(|&id| id != ctx_id);
-      }
-      // Never clobber a C-selected context unless the deleted one was itself active.
-      if was_active {
-        self.sync_c_globals();
-      }
     }
   }
 }
@@ -385,17 +403,6 @@ pub fn current_memory_context() -> *mut c_void {
   })
 }
 
-/// Returns this thread's `TopMemoryContext` handle, independent of the process-global slot.
-#[must_use]
-pub(crate) fn top_memory_context() -> *mut c_void {
-  MEM_RUNTIME.with(|rt| {
-    let rt = rt.borrow();
-    rt.ctx_map.get(&rt.top_id).map_or(null_mut(), |a| {
-      (&raw const *a.handle).cast_mut().cast::<c_void>()
-    })
-  })
-}
-
 /// Fallible `palloc` for callers that drop heap locals before [`MemErr::raise`].
 pub(crate) fn try_palloc(size: usize) -> Result<*mut c_void, MemErr> {
   MEM_RUNTIME.with(|rt| {
@@ -405,15 +412,16 @@ pub(crate) fn try_palloc(size: usize) -> Result<*mut c_void, MemErr> {
   })
 }
 
-/// Fallible `MemoryContextAlloc` that returns the error instead of raising.
-pub(crate) fn try_memory_context_alloc(
-  context: *mut c_void,
-  size: usize,
-) -> Result<*mut c_void, MemErr> {
+/// Host-owned allocation in `TopMemoryContext` that survives per-scope and per-call cleanup.
+pub(crate) fn try_top_host_alloc(size: usize) -> Result<*mut c_void, MemErr> {
   MEM_RUNTIME.with(|rt| {
     let mut rt = rt.borrow_mut();
-    let cid = rt.alloc_target_id(context)?;
-    rt.alloc_in(cid, size, false, false)
+    let top_id = rt.top_id;
+    let owner = ChunkOwner {
+      scope: None,
+      call_seq: 0,
+    };
+    rt.alloc_in_owner(top_id, size, false, false, owner)
   })
 }
 
@@ -684,7 +692,7 @@ pub unsafe extern "C" fn memory_context_delete(context: *mut c_void) {
       let mut rt = rt.borrow_mut();
       // Null, already deleted, and foreign handles are strict no-ops.
       if let Some(cid) = rt.ctx_id_of_handle(context) {
-        rt.delete_context(cid);
+        rt.delete_context_unchecked(cid);
       }
     });
   });

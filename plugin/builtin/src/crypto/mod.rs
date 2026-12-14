@@ -21,4 +21,7 @@ mod uuid_ossp;
 #[cfg(feature = "pgcrypto")]
 pub use pgcrypto::PgCryptoPlugin;
 #[cfg(feature = "uuid_ossp")]
-pub use uuid_ossp::UuidOsspPlugin;
+pub use uuid_ossp::{
+  UuidOsspPlugin, clear_uuid_v1_db, clear_uuid_v1_scope, set_uuid_v1_max_scope_cnt,
+  uuid_v1_scope_cnt,
+};
