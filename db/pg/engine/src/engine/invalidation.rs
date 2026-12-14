@@ -144,17 +144,14 @@ impl<B: KvClient> EngineCtx<B> {
     if let InvalidationKey::AutoId {
       tenant_id,
       db_id,
-      seq_id,
+      kind,
+      object_id,
+      sub_id,
       watermark: Some(watermark),
     } = key
     {
-      self.invalidate_auto_id_seq_if_below(
-        tenant_id.get(),
-        db_id.get(),
-        seq_id,
-        watermark,
-        commit_ts,
-      );
+      let auto_key = AutoIdKey::from_raw(tenant_id.get(), db_id.get(), kind, object_id, sub_id);
+      self.invalidate_auto_id_seq_if_below(auto_key, watermark, commit_ts);
       return;
     }
     self.apply_runtime_invalidation(RuntimeInvalidation::from_key(key, commit_ts));
@@ -259,14 +256,17 @@ impl<B: KvClient> EngineCtx<B> {
       InvalidationKey::AutoId {
         tenant_id,
         db_id,
-        seq_id,
+        kind,
+        object_id,
+        sub_id,
         watermark,
       } => {
+        let auto_key = AutoIdKey::from_raw(tenant_id.get(), db_id.get(), kind, object_id, sub_id);
         match watermark {
           Some(wm) => {
-            self.invalidate_auto_id_seq_if_below(tenant_id.get(), db_id.get(), seq_id, wm, ts);
+            self.invalidate_auto_id_seq_if_below(auto_key, wm, ts);
           }
-          None => self.invalidate_auto_id_seq(tenant_id.get(), db_id.get(), seq_id),
+          None => self.invalidate_auto_id_seq(auto_key),
         }
         self.db_epoch(tenant_id, db_id)
       }
@@ -329,8 +329,7 @@ impl<B: KvClient> EngineCtx<B> {
   }
 
   /// Drops one exact auto-increment window decoded from `SYS_AUTOID`.
-  fn invalidate_auto_id_seq(&self, tenant_id: u64, db_id: u64, seq_id: u64) {
-    let key = AutoIdKey::from_raw(tenant_id, db_id, seq_id);
+  fn invalidate_auto_id_seq(&self, key: AutoIdKey) {
     let cache = &self.catalog.auto_id.0;
     cache.invalidate(key);
     let dropped = self.catalog.sys_id.invalidate(key);
@@ -339,15 +338,7 @@ impl<B: KvClient> EngineCtx<B> {
 
   /// Drops one `SYS_AUTOID` window only if the committed watermark fell below it
   /// in a commit newer than the reservation that installed this window.
-  fn invalidate_auto_id_seq_if_below(
-    &self,
-    tenant_id: u64,
-    db_id: u64,
-    seq_id: u64,
-    watermark: i64,
-    commit_ts: Tso,
-  ) {
-    let key = AutoIdKey::from_raw(tenant_id, db_id, seq_id);
+  fn invalidate_auto_id_seq_if_below(&self, key: AutoIdKey, watermark: i64, commit_ts: Tso) {
     let cache = &self.catalog.auto_id.0;
     cache.invalidate_if_watermark_below_at(key, watermark, commit_ts.get());
     let dropped =

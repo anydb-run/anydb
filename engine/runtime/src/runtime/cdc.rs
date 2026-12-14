@@ -271,16 +271,18 @@ pub(crate) fn push_change_invalidation_li(change: &CdcChange, out_li: &mut Vec<I
     out_li.push(tenant_key(msg));
     return;
   }
-  if let Some((tenant_id, db_id, seq_id)) = parse_autoid_key(key) {
+  if let Some(parsed) = parse_autoid_key(key) {
     let watermark = change
       .value
       .as_deref()
       .and_then(|raw| <[u8; 8]>::try_from(raw).ok())
       .map(i64::from_be_bytes);
     out_li.push(InvalidationKey::AutoId {
-      tenant_id: TenantId::new(tenant_id),
-      db_id: DatabaseId::new(db_id),
-      seq_id,
+      tenant_id: TenantId::new(parsed.tenant_id),
+      db_id: DatabaseId::new(parsed.db_id),
+      kind: parsed.kind,
+      object_id: parsed.object_id,
+      sub_id: parsed.sub_id,
       watermark,
     });
     return;

@@ -1,7 +1,7 @@
 //! Stateless global identifier allocation across independent compute nodes.
 use std::error;
 
-use anydb_autoid::{AutoIdCfg, AutoIdKind, SYS_DOMAIN_FLAG, SysIdAllocator, TiKvAutoIdStore};
+use anydb_autoid::{AutoIdCfg, AutoIdKind, SysIdAllocator, TiKvAutoIdStore};
 use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
 use anydb_catalog::{FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, autoid_key, is_user_oid};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
@@ -137,7 +137,9 @@ fn oid_headroom_fails_without_burning_the_last_value() -> TestResult {
     let physical = codec.pack_key(&autoid_key(
       tenant.get(),
       db.get(),
-      SYS_DOMAIN_FLAG | u64::from(AutoIdKind::Oid.tag()),
+      AutoIdKind::Oid.tag(),
+      0,
+      0,
     ));
     let start_ts = cluster.tso_one();
     cluster.commit_write(

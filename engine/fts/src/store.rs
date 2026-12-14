@@ -7,9 +7,9 @@
 use core::future::Future;
 use std::time::Instant;
 
-use anydb_autoid::{AutoIdKey, AutoIdKind, AutoIdStore, BoundedAutoIdCache, SYS_DOMAIN_FLAG};
+use anydb_autoid::{AutoIdKey, AutoIdKind, AutoIdStore, BoundedAutoIdCache};
 use anydb_base::{
-  DatabaseId, Error as AnydbBaseError, IndexId, TenantId, TimeoutBudget, TimeoutKind, biject64,
+  DatabaseId, Error as AnydbBaseError, IndexId, TenantId, TimeoutBudget, TimeoutKind,
 };
 use anydb_kv::{KvClient, TiKvClient};
 use anydb_store::SqlTxn;
@@ -87,23 +87,22 @@ impl GinDocKey {
 
   /// Durable `SYS_AUTOID` key of this sequence.
   ///
-  /// A scoped sequence mixes `(phys_table_id, index_id)` into the 48-bit
-  /// sequence discriminator; a collision only makes two indices share one dense
-  /// watermark, which is harmless, so no persistent index map is needed.
+  /// A scoped sequence places `(phys_table_id, index_id)` directly into the
+  /// [`AutoIdKind::GinDoc`] domain so two indices never collide or share a
+  /// watermark, while an unscoped sequence stays at `(0, 0)`.
   #[inline]
   pub(crate) const fn auto_id_key(self) -> AutoIdKey {
-    let tag = AutoIdKind::GinDoc.tag() as u64;
-    let seq_id = if self.scoped {
-      let mixed = biject64(
-        (self.phys_table_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-          ^ self.index_id.get().wrapping_mul(0xC2B2_AE3D_27D4_EB4F),
-      );
-      let disc = (mixed & ((1_u64 << 47) - 1)) | 1;
-      SYS_DOMAIN_FLAG | (disc << 8) | tag
+    if self.scoped {
+      AutoIdKey::domain(
+        AutoIdKind::GinDoc,
+        self.tenant_id.get(),
+        self.db_id.get(),
+        self.phys_table_id as u64,
+        self.index_id.get(),
+      )
     } else {
-      SYS_DOMAIN_FLAG | tag
-    };
-    AutoIdKey::from_raw(self.tenant_id.get(), self.db_id.get(), seq_id)
+      AutoIdKey::system(AutoIdKind::GinDoc, self.tenant_id.get(), self.db_id.get())
+    }
   }
 }
 

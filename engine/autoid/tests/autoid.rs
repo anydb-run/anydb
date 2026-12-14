@@ -13,38 +13,37 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 #[test]
 fn system_and_column_key_use_disjoint_namespace() -> TestResult {
   let system = AutoIdKey::system(AutoIdKind::Int8, 1, 1);
-  assert_eq!(system.seq_id(), anydb_autoid::SYS_DOMAIN_FLAG | 2);
+  assert_eq!(system.kind(), AutoIdKind::Int8.tag());
+  assert!(!system.is_column());
   // Even a tiny column id stays out of the system domain.
-  let column = AutoIdKey::column(1, 1, 0, 0).expect("column key");
-  assert_eq!(column.seq_id(), 0);
-  assert_eq!(column.seq_id() & anydb_autoid::SYS_DOMAIN_FLAG, 0);
-  let serial = AutoIdKey::column(1, 1, 42, 1_000).expect("column key");
-  assert_eq!(serial.seq_id(), 42_u64 << 32 | 1_000);
-  assert_eq!(serial.seq_id() & anydb_autoid::SYS_DOMAIN_FLAG, 0);
+  let column = AutoIdKey::column(1, 1, 0, 0);
+  assert!(column.is_column());
+  assert_ne!(column.kind(), AutoIdKind::Int2.tag());
+  assert_ne!(column.kind(), system.kind());
+  assert_ne!(column, system);
+  let serial = AutoIdKey::column(1, 1, 42, 1_000);
+  assert!(serial.is_column());
+  assert_eq!(serial.column_table_id(), 42);
+  assert_eq!(serial.sub_id(), 1_000);
   // Distinct table/column pairs never share a sequence.
-  assert_ne!(
-    serial,
-    AutoIdKey::column(1, 1, 42, 1_001).expect("column key")
-  );
-  assert_ne!(
-    serial,
-    AutoIdKey::column(1, 1, 43, 1_000).expect("column key")
-  );
+  assert_ne!(serial, AutoIdKey::column(1, 1, 42, 1_001));
+  assert_ne!(serial, AutoIdKey::column(1, 1, 43, 1_000));
   Ok(())
 }
 
 #[test]
-fn column_key_rejects_a_table_id_above_the_injective_range() -> TestResult {
-  let table_id = AutoIdKey::MAX_COLUMN_TABLE_ID + 1;
-  assert!(matches!(
-    AutoIdKey::column(1, 1, table_id, 1),
-    Err(AutoIdErr::Overflow { max }) if max == AutoIdKey::MAX_COLUMN_TABLE_ID as i64
-  ));
-  let edge =
-    AutoIdKey::column(1, 1, AutoIdKey::MAX_COLUMN_TABLE_ID, u32::MAX).expect("edge column key");
-  assert_eq!(edge.seq_id() >> 32, AutoIdKey::MAX_COLUMN_TABLE_ID);
-  assert_eq!(edge.seq_id() & u32::MAX as u64, u32::MAX as u64);
-  assert_eq!(edge.seq_id() & anydb_autoid::SYS_DOMAIN_FLAG, 0);
+fn column_key_supports_full_64bit_table_id() -> TestResult {
+  let small = AutoIdKey::column(1, 1, 7, 1);
+  let max_31 = AutoIdKey::column(1, 1, (1_u64 << 31) - 1, 1);
+  let high_32 = AutoIdKey::column(1, 1, (1_u64 << 32) + 7, 1);
+  let edge = AutoIdKey::column(1, 1, u64::MAX, u32::MAX);
+  assert_ne!(small, high_32);
+  assert_ne!(max_31, high_32);
+  assert_ne!(high_32, edge);
+  assert_eq!(high_32.column_table_id(), (1_u64 << 32) + 7);
+  assert_eq!(edge.column_table_id(), u64::MAX);
+  assert_eq!(edge.sub_id(), u64::from(u32::MAX));
+  assert!(edge.is_column());
   Ok(())
 }
 

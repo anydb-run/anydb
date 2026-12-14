@@ -1,8 +1,9 @@
 use core::{cell::Cell, future::Future};
 
+use anydb_autoid::{AutoIdKey, AutoIdKind};
 use anydb_base::{DatabaseId, TenantId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_valkey_queue::{QueueCfg, ValkeyQueue, chunk_key, queue_seq_key};
+use anydb_valkey_queue::{QueueCfg, ValkeyQueue, chunk_key, queue_head_seq_key, queue_seq_key};
 use anydb_valkey_store::{
   CONTAINER_INLINE_MAX_BYTES, LIST_ENC_CHUNKED, LIST_ENC_INLINE, PhysDb, STRING_CHUNK_BYTES,
   ValkeyKeyspace, ValkeyMeta, ValkeyStore, decode_meta, meta_key,
@@ -143,9 +144,20 @@ fn persisted_chunk_width_survives_a_config_change() {
 fn autoid_sequence_key_carries_the_physical_space() {
   let identity = queue_seq_key(tenant(), PhysDb::identity(9), 7);
   let rotation = queue_seq_key(tenant(), PhysDb::rotation(9), 7);
+  let head = queue_head_seq_key(tenant(), PhysDb::identity(9), 7);
+  let col = AutoIdKey::column(tenant().get(), 9, 7, 0);
+  let bit63 = queue_seq_key(tenant(), PhysDb::identity(9), 7 ^ (1_u64 << 63));
   assert_ne!(identity, rotation);
   assert_eq!(identity.db_id(), 9);
   assert_eq!(rotation.db_id(), 9 | (1_u64 << 63));
+  assert_eq!(identity.kind(), AutoIdKind::Queue.tag());
+  assert_eq!(head.kind(), AutoIdKind::Queue.tag());
+  assert_eq!(identity.object_id(), 7);
+  assert_eq!(identity.sub_id(), 0);
+  assert_eq!(head.sub_id(), 1);
+  assert_ne!(identity, head);
+  assert_ne!(identity, col);
+  assert_ne!(head, bit63);
 }
 
 #[test]

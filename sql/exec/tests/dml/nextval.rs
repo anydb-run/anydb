@@ -20,12 +20,7 @@ fn default_nextval_waits_for_the_conflict_probe() -> TestResult {
       ],
     )?;
     let txn = Rc::new(Mutex::new(txn));
-    let projection = vec![
-      ColId::new(1),
-      ColId::new(2),
-      ColId::new(3),
-      ColId::new(4),
-    ];
+    let projection = vec![ColId::new(1), ColId::new(2), ColId::new(3), ColId::new(4)];
     let cfg = InsertCfg {
       col_li: vec![ColId::new(1), ColId::new(2)],
       table_col_li: projection.clone(),
@@ -35,7 +30,8 @@ fn default_nextval_waits_for_the_conflict_probe() -> TestResult {
     };
     let seq = Rc::new(Cell::new(0));
     let host_store = TableStore::new(meta.clone(), ColId::new(1))?;
-    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
 
     let conflict = ConflictSpec {
       action: ConflictActionSpec::Update {
@@ -53,7 +49,7 @@ fn default_nextval_waits_for_the_conflict_probe() -> TestResult {
     )));
     let auto = deferred_auto_id(
       auto_id_cache(&cluster)?,
-      AutoIdKey::column(1, 2, 0, 3).expect("column key"),
+      AutoIdKey::column(1, 2, 0, 3),
       AutoIdKind::Int8,
       2,
       true,
@@ -64,9 +60,9 @@ fn default_nextval_waits_for_the_conflict_probe() -> TestResult {
       first_input,
       cfg.clone(),
     )?
-      .with_conflict(conflict)
-      .with_conflict_target(vec![ColId::new(2)])
-      .with_auto_id(auto);
+    .with_conflict(conflict)
+    .with_conflict_target(vec![ColId::new(2)])
+    .with_auto_id(auto);
     let mut host = RecordHost {
       inner: BaseHost::new(host_store.meta().clone()),
       log: Rc::new(RefCell::new(Vec::new())),
@@ -83,7 +79,7 @@ fn default_nextval_waits_for_the_conflict_probe() -> TestResult {
     )));
     let auto = deferred_auto_id(
       auto_id_cache(&cluster)?,
-      AutoIdKey::column(1, 2, 0, 3).expect("column key"),
+      AutoIdKey::column(1, 2, 0, 3),
       AutoIdKind::Int8,
       2,
       true,
@@ -94,8 +90,8 @@ fn default_nextval_waits_for_the_conflict_probe() -> TestResult {
       second_input,
       cfg,
     )?
-      .with_conflict_target(vec![ColId::new(2)])
-      .with_auto_id(auto);
+    .with_conflict_target(vec![ColId::new(2)])
+    .with_auto_id(auto);
     second.next_chunk_with_host(&mut ctx, &mut host).await?;
     assert_eq!(seq.get(), 1, "an inserted row consumes exactly one nextval");
 

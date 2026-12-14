@@ -279,7 +279,6 @@ pub fn column(tenant_id: u64, db_id: u64, seq_id: u64) -> AutoIdKey {
     0,
     u32::try_from(seq_id).expect("sequence id must fit a column id"),
   )
-  .expect("column key")
 }
 
 /// Builds one column key inside tenant 1, database 1.

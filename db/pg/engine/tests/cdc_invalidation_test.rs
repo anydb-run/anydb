@@ -248,15 +248,12 @@ fn cdc_invalidation_covers_every_family_in_commit_order() -> TestResult {
     let id_col = meta
       .identity_col
       .ok_or("cdc_items must own an identity column")?;
-    let table_key = AutoIdKey::column_table_component(meta.table_id.get(), meta.phys_table_id)
-      .map_err(|err| err.to_string())?;
     let seq_key = AutoIdKey::column(
       meta.tenant_id.get(),
       meta.db_id.get(),
-      table_key,
+      meta.table_id.get(),
       id_col.get(),
-    )
-    .map_err(|err| err.to_string())?;
+    );
     let slot_before = engine.probe().auto_id.0.slot_of(seq_key).ok_or_else(|| {
       String::from("the identity allocation must leave a resident auto-id window")
     })?;
@@ -267,7 +264,9 @@ fn cdc_invalidation_covers_every_family_in_commit_order() -> TestResult {
       InvalidationKey::AutoId {
         tenant_id: TenantId::new(seq_key.tenant_id()),
         db_id: DatabaseId::new(seq_key.db_id()),
-        seq_id: seq_key.seq_id(),
+        kind: seq_key.kind(),
+        object_id: seq_key.object_id(),
+        sub_id: seq_key.sub_id(),
         watermark: Some(slot_before.end),
       },
       Tso::new(slot_before.commit_ts.saturating_add(1)),

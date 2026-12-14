@@ -72,7 +72,9 @@ impl DmlHostSpi<MockTiKvClient> for RecordHost {
       }
       let value = seq.get().saturating_add(1);
       seq.set(value);
-      Ok(Some(OwnedDatum::Int8(i64::try_from(value).unwrap_or(i64::MAX))))
+      Ok(Some(OwnedDatum::Int8(
+        i64::try_from(value).unwrap_or(i64::MAX),
+      )))
     }
   }
 
@@ -86,8 +88,8 @@ impl DmlHostSpi<MockTiKvClient> for RecordHost {
     _event: DmlEvent,
     _row: &mut DataRow,
     _old_row: Option<&[OwnedDatum]>,
-  _view: (&TableStore, &[ColId]),
-) -> impl Future<Output = ExecResult<BeforeOutcome>> {
+    _view: (&TableStore, &[ColId]),
+  ) -> impl Future<Output = ExecResult<BeforeOutcome>> {
     self.push("before_row");
     async { Ok(BeforeOutcome::Keep) }
   }
@@ -97,7 +99,7 @@ impl DmlHostSpi<MockTiKvClient> for RecordHost {
     _event: DmlEvent,
     _row: &mut DataRow,
     _view: (&TableStore, &[ColId]),
-) -> impl Future<Output = ExecResult<()>> {
+  ) -> impl Future<Output = ExecResult<()>> {
     self.push("generated");
     async { Ok(()) }
   }
@@ -107,7 +109,7 @@ impl DmlHostSpi<MockTiKvClient> for RecordHost {
     _event: DmlEvent,
     _row: &[OwnedDatum],
     _view: (&TableStore, &[ColId]),
-) -> impl Future<Output = ExecResult<bool>> {
+  ) -> impl Future<Output = ExecResult<bool>> {
     self.push("check");
     async { Ok(true) }
   }
@@ -118,7 +120,7 @@ impl DmlHostSpi<MockTiKvClient> for RecordHost {
     _old_row: Option<&[OwnedDatum]>,
     _new_row: &[OwnedDatum],
     _view: (&TableStore, &[ColId]),
-) -> impl Future<Output = ExecResult<()>> {
+  ) -> impl Future<Output = ExecResult<()>> {
     self.push("fk");
     async { Ok(()) }
   }
@@ -140,7 +142,7 @@ impl DmlHostSpi<MockTiKvClient> for RecordHost {
     _store: &TableStore,
     _old_row: Option<&[OwnedDatum]>,
     _new_row: &[OwnedDatum],
-) -> impl Future<Output = ExecResult<()>> {
+  ) -> impl Future<Output = ExecResult<()>> {
     self.push("index");
     async { Ok(()) }
   }
@@ -164,7 +166,7 @@ impl DmlHostSpi<MockTiKvClient> for RecordHost {
     _old_row: Option<&[OwnedDatum]>,
     _new_row: &[OwnedDatum],
     _view: (&TableStore, &[ColId]),
-) -> impl Future<Output = ExecResult<()>> {
+  ) -> impl Future<Output = ExecResult<()>> {
     self.push("after_row");
     async { Ok(()) }
   }
@@ -224,7 +226,8 @@ fn insert_runs_the_host_lifecycle_in_order() -> TestResult {
       partition_key: false,
       default_seq: Rc::new(Cell::new(0)),
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     assert_eq!(log.borrow().as_slice(), INSERT_HOST_ORDER);
     Ok::<(), Box<dyn error::Error>>(())
@@ -232,7 +235,11 @@ fn insert_runs_the_host_lifecycle_in_order() -> TestResult {
   Ok(())
 }
 
-async fn seed(cluster: &MockCluster, txn: &Rc<Mutex<SqlTxn<MockTiKvClient>>>, store: &TableStore) -> TestResult {
+async fn seed(
+  cluster: &MockCluster,
+  txn: &Rc<Mutex<SqlTxn<MockTiKvClient>>>,
+  store: &TableStore,
+) -> TestResult {
   let input = Box::new(PhysExec::Values(ValuesExec::new(
     vec![SqlType::Int8, SqlType::Text],
     vec![vec![int(1), text("a")]],
@@ -280,7 +287,8 @@ fn update_runs_the_host_lifecycle_in_order() -> TestResult {
       partition_key: false,
       default_seq: Rc::new(Cell::new(0)),
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     assert_eq!(log.borrow().as_slice(), ROUTED_HOST_ORDER);
     Ok::<(), Box<dyn error::Error>>(())
@@ -317,7 +325,8 @@ fn delete_runs_the_host_lifecycle_in_order() -> TestResult {
       partition_key: false,
       default_seq: Rc::new(Cell::new(0)),
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     assert_eq!(log.borrow().as_slice(), ROUTED_HOST_ORDER);
     Ok::<(), Box<dyn error::Error>>(())
@@ -349,18 +358,19 @@ fn merge_runs_the_host_lifecycle_in_order() -> TestResult {
       where_pred: None,
     };
     let store = TableStore::new(table_meta(), ColId::new(1))?;
-    let mut exec = MergeExec::new(store, Rc::clone(&txn), target, source, on, cfg).with_when_li(vec![
-      MergeWhen {
-        matched: MergeMatch::Matched,
-        condition: None,
-        using_filter: None,
-        check: None,
-        delete_where: None,
-        action: MergeActionSpec::Update {
-          set_li: vec![(1, ScalarExpr::Col(4))],
+    let mut exec =
+      MergeExec::new(store, Rc::clone(&txn), target, source, on, cfg).with_when_li(vec![
+        MergeWhen {
+          matched: MergeMatch::Matched,
+          condition: None,
+          using_filter: None,
+          check: None,
+          delete_where: None,
+          action: MergeActionSpec::Update {
+            set_li: vec![(1, ScalarExpr::Col(4))],
+          },
         },
-      },
-    ]);
+      ]);
     let host_store = TableStore::new(table_meta(), ColId::new(1))?;
     let log = Rc::new(RefCell::new(Vec::new()));
     let mut host = RecordHost {
@@ -370,7 +380,8 @@ fn merge_runs_the_host_lifecycle_in_order() -> TestResult {
       partition_key: false,
       default_seq: Rc::new(Cell::new(0)),
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     // `MERGE` resolves the physical source leaf before locking, then routes
     // the rewritten target row again, matching `UPDATE` / `DELETE`.
@@ -386,7 +397,7 @@ fn wrapper_host_overrides_block_deferred_autoid() -> TestResult {
   let store = TableStore::new(table_meta(), ColId::new(1))?;
   let auto = deferred_auto_id(
     auto_id_cache(&cluster)?,
-    AutoIdKey::column(1, 2, 0, 3).expect("column key"),
+    AutoIdKey::column(1, 2, 0, 3),
     AutoIdKind::Int8,
     2,
     true,
@@ -411,18 +422,36 @@ fn wrapper_host_overrides_block_deferred_autoid() -> TestResult {
     default_seq: Rc::new(Cell::new(0)),
   };
   assert!(
-    host.defer_auto_id(&auto, Some(&free), Some(&arbiter), &projection, &[ColId::new(1)]),
+    host.defer_auto_id(
+      &auto,
+      Some(&free),
+      Some(&arbiter),
+      &projection,
+      &[ColId::new(1)]
+    ),
     "the default delegation must allow a safe deferral"
   );
   host.before_trigger = true;
   assert!(
-    !host.defer_auto_id(&auto, Some(&free), Some(&arbiter), &projection, &[ColId::new(1)]),
+    !host.defer_auto_id(
+      &auto,
+      Some(&free),
+      Some(&arbiter),
+      &projection,
+      &[ColId::new(1)]
+    ),
     "an outer BEFORE INSERT trigger must block the inner host's deferral"
   );
   host.before_trigger = false;
   host.partition_key = true;
   assert!(
-    !host.defer_auto_id(&auto, Some(&free), Some(&arbiter), &projection, &[ColId::new(1)]),
+    !host.defer_auto_id(
+      &auto,
+      Some(&free),
+      Some(&arbiter),
+      &projection,
+      &[ColId::new(1)]
+    ),
     "an outer partition key must block the inner host's deferral"
   );
   Ok(())
@@ -490,8 +519,14 @@ fn rejected_storage_write_does_not_maintain_custom_index() -> TestResult {
       log: Rc::clone(&log),
       target,
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
-    assert!(exec.next_chunk_with_host(&mut ctx, &mut host).await.is_err());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    assert!(
+      exec
+        .next_chunk_with_host(&mut ctx, &mut host)
+        .await
+        .is_err()
+    );
     assert!(
       !log.borrow().contains(&"index"),
       "a rejected storage write must not touch the custom index"
@@ -536,7 +571,8 @@ fn cross_partition_update_deletes_the_old_row_and_inserts_the_new_one() -> TestR
       log: Rc::new(RefCell::new(Vec::new())),
       target: target_meta,
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     exec.next_chunk_with_host(&mut ctx, &mut host).await?;
     let mut guard = txn.lock().await;
     assert!(
@@ -590,8 +626,14 @@ fn failed_delete_does_not_maintain_custom_index() -> TestResult {
       log: Rc::clone(&log),
       target,
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
-    assert!(exec.next_chunk_with_host(&mut ctx, &mut host).await.is_err());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    assert!(
+      exec
+        .next_chunk_with_host(&mut ctx, &mut host)
+        .await
+        .is_err()
+    );
     assert!(
       !log.borrow().contains(&"index"),
       "a failed delete must not touch the custom index"
@@ -648,7 +690,8 @@ fn cross_partition_update_checks_the_target_secondary_unique_index() -> TestResu
       log: Rc::new(RefCell::new(Vec::new())),
       target: target_meta,
     };
-    let mut ctx = ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
     let error = exec
       .next_chunk_with_host(&mut ctx, &mut host)
       .await

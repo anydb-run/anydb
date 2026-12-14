@@ -129,64 +129,115 @@ pub fn ivm_lease_key(tenant_id: u64, db_id: u64, view_id: u64) -> Vec<u8> {
   out
 }
 
-/// Key of one auto-increment window: `SYS_AUTOID(tenant, db, seq)`.
+/// Domain byte reserved for user table column and SQL sequence rows in `SYS_AUTOID`.
+pub const AUTOID_KIND_COLUMN: u8 = 0;
+
+/// Key of one auto-increment window:
+/// `SYS_AUTOID(tenant, db, kind, object_id, sub_id)`.
 ///
-/// The three identifiers are fixed-width big-endian, so a tenant scan and a
-/// `(tenant, database)` scan are plain prefix ranges.
-pub fn autoid_key(tenant_id: u64, db_id: u64, seq_id: u64) -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_AUTOID, 3 * ID_LEN);
+/// The five components are fixed-width big-endian, so tenant, database, domain
+/// kind and object prefix scans stay exact with full 64-bit object identifiers.
+pub fn autoid_key(tenant_id: u64, db_id: u64, kind: u8, object_id: u64, sub_id: u64) -> Vec<u8> {
+  let mut out = table_prefix_with(SYS_AUTOID, 4 * ID_LEN + 1);
   push_u64(&mut out, tenant_id);
   push_u64(&mut out, db_id);
-  push_u64(&mut out, seq_id);
+  out.push(kind);
+  push_u64(&mut out, object_id);
+  push_u64(&mut out, sub_id);
   out
 }
 
-/// Number of low sequence bits that carry a column identifier.
-const AUTOID_COL_SHIFT: u32 = 32;
-/// Largest logical table id that fits beside a 32-bit column id.
-const AUTOID_MAX_TABLE_ID: u64 = (1_u64 << 31) - 1;
+/// Prefix covering every sub-sequence of `(tenant, db, kind, object_id)`.
+pub fn autoid_object_prefix(tenant_id: u64, db_id: u64, kind: u8, object_id: u64) -> Vec<u8> {
+  let mut out = table_prefix_with(SYS_AUTOID, 3 * ID_LEN + 1);
+  push_u64(&mut out, tenant_id);
+  push_u64(&mut out, db_id);
+  out.push(kind);
+  push_u64(&mut out, object_id);
+  out
+}
+
+/// Strict exclusive successor of `(tenant, db, kind, object_id)` in `SYS_AUTOID`.
+///
+/// When `object_id == u64::MAX`, it advances `kind` inside the same database,
+/// never crossing into another domain, database or tenant.
+pub fn autoid_object_end(tenant_id: u64, db_id: u64, kind: u8, object_id: u64) -> Vec<u8> {
+  if let Some(next_obj) = object_id.checked_add(1) {
+    return autoid_object_prefix(tenant_id, db_id, kind, next_obj);
+  }
+  if let Some(next_kind) = kind.checked_add(1) {
+    let mut out = table_prefix_with(SYS_AUTOID, 2 * ID_LEN + 1);
+    push_u64(&mut out, tenant_id);
+    push_u64(&mut out, db_id);
+    out.push(next_kind);
+    return out;
+  }
+  autoid_db_end(tenant_id, db_id)
+}
 
 /// First `SYS_AUTOID` key of one logical table's column sequences.
 pub fn autoid_table_prefix(tenant_id: u64, db_id: u64, table_id: u64) -> Vec<u8> {
-  autoid_key(tenant_id, db_id, table_id << AUTOID_COL_SHIFT)
+  autoid_object_prefix(tenant_id, db_id, AUTOID_KIND_COLUMN, table_id)
 }
 
 /// Exclusive end of one logical table's column sequences.
 ///
-/// The last logical table falls back to the end of the database, and the last
-/// database to the end of the tenant, so the range never spills into the
-/// system domain (whose flag is the high sequence bit).
+/// Uses the strict successor of `(tenant_id, db_id, AUTOID_KIND_COLUMN, table_id)`,
+/// so even `table_id == u64::MAX` stops before any non-column domain and never
+/// spills into system sequences or adjacent databases.
 pub fn autoid_table_end(tenant_id: u64, db_id: u64, table_id: u64) -> Vec<u8> {
-  if let Some(next) = table_id.checked_add(1)
-    && next <= AUTOID_MAX_TABLE_ID
-  {
-    return autoid_key(tenant_id, db_id, next << AUTOID_COL_SHIFT);
-  }
+  autoid_object_end(tenant_id, db_id, AUTOID_KIND_COLUMN, table_id)
+}
+
+/// Prefix covering every auto-increment window of one `(tenant, database)` pair.
+pub fn autoid_db_prefix(tenant_id: u64, db_id: u64) -> Vec<u8> {
+  let mut out = table_prefix_with(SYS_AUTOID, 2 * ID_LEN);
+  push_u64(&mut out, tenant_id);
+  push_u64(&mut out, db_id);
+  out
+}
+
+/// Exclusive end of one `(tenant, database)` pair in `SYS_AUTOID`.
+pub fn autoid_db_end(tenant_id: u64, db_id: u64) -> Vec<u8> {
   match db_id.checked_add(1) {
-    Some(next) => {
-      let mut out = table_prefix_with(SYS_AUTOID, ID_LEN * 2);
-      push_u64(&mut out, tenant_id);
-      push_u64(&mut out, next);
-      out
-    }
+    Some(next) => autoid_db_prefix(tenant_id, next),
     None => autoid_tenant_end(tenant_id),
   }
 }
 
-/// Splits one `SYS_AUTOID` row key into `(tenant, database, sequence)`.
-pub fn parse_autoid_key(key: &[u8]) -> Option<(u64, u64, u64)> {
+/// Decoded five-tuple identity of one `SYS_AUTOID` watermark row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoIdRowKey {
+  /// Tenant owning the sequence.
+  pub tenant_id: u64,
+  /// Database owning the sequence.
+  pub db_id: u64,
+  /// Auto-id domain tag.
+  pub kind: u8,
+  /// Primary 64-bit object identifier inside the domain.
+  pub object_id: u64,
+  /// Sub-object identifier inside the object.
+  pub sub_id: u64,
+}
+
+/// Splits one `SYS_AUTOID` row key into its five-tuple components.
+pub fn parse_autoid_key(key: &[u8]) -> Option<AutoIdRowKey> {
   let tail = strip_table_prefix(key, SYS_AUTOID)?;
-  if tail.len() != 3 * ID_LEN {
+  if tail.len() != 4 * ID_LEN + 1 {
     return None;
   }
   let (tenant, rest) = tail.split_first_chunk::<ID_LEN>()?;
   let (db, rest) = rest.split_first_chunk::<ID_LEN>()?;
-  let (seq, _) = rest.split_first_chunk::<ID_LEN>()?;
-  Some((
-    u64::from_be_bytes(*tenant),
-    u64::from_be_bytes(*db),
-    u64::from_be_bytes(*seq),
-  ))
+  let (&kind, rest) = rest.split_first()?;
+  let (object_id, rest) = rest.split_first_chunk::<ID_LEN>()?;
+  let (sub_id, _) = rest.split_first_chunk::<ID_LEN>()?;
+  Some(AutoIdRowKey {
+    tenant_id: u64::from_be_bytes(*tenant),
+    db_id: u64::from_be_bytes(*db),
+    kind,
+    object_id: u64::from_be_bytes(*object_id),
+    sub_id: u64::from_be_bytes(*sub_id),
+  })
 }
 
 /// Prefix covering every auto-increment window of one tenant.
