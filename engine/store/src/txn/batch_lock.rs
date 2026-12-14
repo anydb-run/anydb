@@ -14,7 +14,7 @@ use ihash::{HashMap, HashMapExt, HashSet};
 use super::{
   SqlTxn,
   lock_util::{LockBudgetGuard, PrimaryGuard, is_shared, lock_error},
-  types::TxnStateTag,
+  types::TxnLifecycle,
 };
 use crate::error::Result;
 
@@ -111,7 +111,7 @@ impl<B: KvClient> SqlTxn<B> {
             drop(primary);
             self.txn.refresh_primary();
             self.note_lock_failure(&fetch_key_li, true);
-            self.state = TxnStateTag::Failed;
+            self.lifecycle = TxnLifecycle::Failed;
             return Err(err);
           }
         };
@@ -143,7 +143,7 @@ impl<B: KvClient> SqlTxn<B> {
             drop(primary);
             self.txn.refresh_primary();
             self.note_lock_failure(&fetch_key_li, false);
-            self.state = TxnStateTag::Failed;
+            self.lifecycle = TxnLifecycle::Failed;
             return Err(err);
           }
         };
@@ -203,7 +203,7 @@ impl<B: KvClient> SqlTxn<B> {
               drop(primary);
               self.txn.refresh_primary();
               self.note_lock_failure(slice, false);
-              self.state = TxnStateTag::Failed;
+              self.lifecycle = TxnLifecycle::Failed;
               return Err(lock_error(err));
             }
           }
