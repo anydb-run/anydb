@@ -1,12 +1,13 @@
-//! Cross-core Valkey wake mesh rendezvous shared by both topology launchers.
+//! Cross-core Valkey wake and server-progress mesh rendezvous shared by both topology launchers.
 //!
 //! One bounded ring per worker core is created before the cores start. Every
-//! core publishes its producer handle into the rings of its siblings and then
-//! collects one handle per sibling, so every Valkey listener starts with a
-//! complete fan-out regardless of which launcher assembled the topology. The
-//! PostgreSQL pinned topology and the standalone module topology call the same
-//! helpers here, which is what keeps `RealModuleListener` from silently
-//! dropping the mesh when PostgreSQL owns the launch.
+//! core publishes its producer handles (queue wake + server progress/pub-sub)
+//! into the rings of its siblings and then collects one handle per sibling, so
+//! every Valkey listener starts with a complete fan-out regardless of which
+//! launcher assembled the topology. The PostgreSQL pinned topology and the
+//! standalone module topology call the same helpers here, which is what keeps
+//! `RealModuleListener` from silently dropping the mesh when PostgreSQL owns
+//! the launch.
 
 use core::time::Duration;
 

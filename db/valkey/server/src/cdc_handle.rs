@@ -1,11 +1,14 @@
 //! Shared CDC control handle and its ordered change application.
 
-use core::{cell::RefCell, str::from_utf8};
+use core::{
+  cell::{Cell, RefCell},
+  str::from_utf8,
+};
 use std::rc::Rc;
 
 use anydb_base::{DatabaseId, EngineKind, TenantId, tso_physical_ms};
 use anydb_catalog::{CancelAuth, CancelReason, CancelSignal, cancel_signal_prefix};
-use anydb_cdc::{CdcChange, WatchEvent, WatchKind, WatchPayload};
+use anydb_cdc::{CdcChange, WatchEvent, WatchKind};
 use anydb_kv::KvClient;
 use anydb_tenant::AclDocKind;
 use anydb_valkey_lua::{FunctionRegistry, ScriptStore};
@@ -45,6 +48,8 @@ pub struct ValkeyCdcHandle<B: KvClient + 'static = TiKvClient> {
   pub(crate) acl_sync: Rc<RefCell<AclSyncState>>,
   /// Authoritative ACL cache used to revalidate role members.
   pub(crate) auth: Rc<ValkeyAuthPlane<B>>,
+  /// Whether this core receives intra-node publications through a mesh peer.
+  pub(crate) cross_core_mesh: Rc<Cell<bool>>,
   pub(crate) node_id: u64,
   pub(crate) core_id: u32,
 }
@@ -146,12 +151,13 @@ impl<B: KvClient + 'static> ValkeyCdcHandle<B> {
     if queue.blocked_cnt() == 0 {
       return Ok(0);
     }
-    let translated = WatchEvent {
-      payload: WatchPayload::Key(logical.to_vec()),
-      resolved_ts: event.resolved_ts,
-      kind: event.kind,
+    let wake_cnt = match event.kind {
+      WatchKind::BlockingList => 1,
+      WatchKind::StreamRead => usize::MAX,
+      WatchKind::SysMeta | WatchKind::Generic => return Ok(0),
     };
-    Ok(queue.on_watch_event(&translated)?)
+    let _ = queue.dispatch_local(logical, wake_cnt);
+    Ok(1)
   }
 
   /// Applies one ordered CDC change to pub/sub, Lua and blocked consumers.
@@ -280,11 +286,13 @@ impl<B: KvClient + 'static> ValkeyCdcHandle<B> {
       let Ok((origin_node, origin_core, payload)) = decode_pubsub_value(value) else {
         return Ok(0);
       };
-      // Only the publishing core already fanned the row out locally. Sibling
-      // cores of the same node have no shared subscriber registry, so they
-      // still need this row; skipping the whole node would drop every
-      // cross-core publication that never travelled through a mesh wake.
-      if origin_node == self.node_id && origin_core == u64::from(self.core_id) {
+      // When cross-core mesh is wired on this node, every sibling core already
+      // receives local publications over the mesh, so the whole origin node
+      // skips the CDC row and prevents duplicate delivery. Without a wired
+      // mesh, only the publishing core skips its own echo.
+      if origin_node == self.node_id
+        && (self.cross_core_mesh.get() || origin_core == u64::from(self.core_id))
+      {
         return Ok(0);
       }
       return Ok(
@@ -361,10 +369,12 @@ impl<B: KvClient + 'static> ValkeyCdcHandle<B> {
     if queue.blocked_cnt() == 0 {
       return Ok(0);
     }
-    Ok(queue.on_watch_event(&WatchEvent {
-      payload: WatchPayload::Key(meta.key.to_vec()),
-      resolved_ts: change.commit_ts,
-      kind,
-    })?)
+    let wake_cnt = match kind {
+      WatchKind::BlockingList => 1,
+      WatchKind::StreamRead => usize::MAX,
+      WatchKind::SysMeta | WatchKind::Generic => return Ok(0),
+    };
+    let _ = queue.dispatch_local(meta.key, wake_cnt);
+    Ok(1)
   }
 }

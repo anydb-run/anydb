@@ -62,7 +62,7 @@ fn wake_cnt() -> u32 {
 #[test]
 fn mesh_handle_delivers_from_another_thread() {
   let (runtime, state) = runtime_with_state();
-  let mut inbox = PubSubInbox::new().with_remote_state(remote_wake, state);
+  let inbox = PubSubInbox::new().with_remote_state(remote_wake, state);
   let handle = inbox.sender();
   let sent = message();
   thread::scope(|scope| {
@@ -138,7 +138,7 @@ fn remote_peer_wakes_sleeping_core() {
 
 #[test]
 fn idle_inbox_reports_an_empty_queue() {
-  let mut inbox = PubSubInbox::new();
+  let inbox = PubSubInbox::new();
   assert!(!inbox.has_pending());
   assert_eq!(inbox.try_pop(), None);
 }

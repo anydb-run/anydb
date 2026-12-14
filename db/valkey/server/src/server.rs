@@ -38,12 +38,14 @@ use crate::{
   error::{Error, Result},
   idle::{ValkeyConn, ValkeyIdle, shared_idle_policy},
   meta_codec::make_client_id,
-  pubsub_hub::{MeshFanout, PubSubHub, PubSubInbox, ReplProg},
+  pubsub_hub::{MeshFanout, PubSubHub, ReplProg},
+  pubsub_inbox::PubSubInbox,
   repl_command::ReplPlane,
   server_spi::ValkeyHook,
   session::{OVERLAY_MAX_BYTE, ValkeySession},
   session_registry::ActiveSessionTable,
   txn::WatchStore,
+  wake::{ValkeyMeshTarget, ValkeyServerMesh},
   wire::{StackIpText, ValkeyWire},
 };
 const _: () = assert!(size_of::<ValkeyIdle>() <= OVERLAY_MAX_BYTE);
@@ -58,7 +60,7 @@ const DEFAULT_INLINE_VALUE_MAX_BYTE: usize = STRING_CHUNK_BYTES;
 /// Cancel secret of every live driver connection.
 pub(crate) type CancelMap = HashMap<u64, [u8; CANCEL_SECRET_BYTE]>;
 /// Replica progress summaries keyed by `(tenant, database, sending core)`.
-pub(crate) type PeerReplMap = RefCell<HashMap<(u64, u64, u64), ReplProg>>;
+pub(crate) type PeerReplMap = HashMap<(u64, u64, u64), ReplProg>;
 /// Per-core Valkey protocol server.
 ///
 /// The key-value backend is a static generic with a production default, so the
@@ -96,7 +98,11 @@ pub struct ValkeyServer<B: KvClient + 'static = TiKvClient, W: RemoteWake = Noop
   ///
   /// A remote acknowledgement broadcast feeds this map, so a `WAIT` issued on
   /// this core counts the replicas parked on every sibling.
-  pub(crate) peer_repl: PeerReplMap,
+  pub(crate) peer_repl: Rc<RefCell<PeerReplMap>>,
+  /// Core-level cross-core server mesh when wired by the multi-core launcher.
+  pub(crate) core_mesh: Option<Rc<ValkeyServerMesh>>,
+  /// Whether this core receives intra-node publications through a mesh peer.
+  pub(crate) cross_core_mesh: Rc<Cell<bool>>,
   /// Watched-key snapshot stamps.
   pub(crate) watch: Rc<RefCell<WatchStore>>,
   /// Per-tenant inbound replication links.
@@ -271,6 +277,24 @@ impl<B: KvClient + 'static> ValkeyServer<B, NoopWake> {
   pub fn with_backend(auth: Rc<ValkeyAuthPlane<B>>, backend: Rc<ValkeyBackend<B>>) -> Self {
     Self::assemble(auth, backend, RespVersion::Resp2)
   }
+  /// Binds the core-level cross-core server mesh for `WAIT` and pub/sub.
+  ///
+  /// Callers should invoke [`Self::with_core_id`] before calling this method so
+  /// the registered mesh target filters self-core replication echoes accurately.
+  #[must_use]
+  pub fn with_core_mesh(mut self, mesh: Rc<ValkeyServerMesh>) -> Self {
+    for peer in mesh.fanout() {
+      self.add_remote_peer(peer.clone());
+    }
+    mesh.attach(ValkeyMeshTarget::new(
+      self.core_id,
+      &self.pubsub,
+      &self.peer_repl,
+      &self.mesh_notify,
+    ));
+    self.core_mesh = Some(mesh);
+    self
+  }
   /// Assembles one server over a resolved backend.
   fn assemble(
     auth: Rc<ValkeyAuthPlane<B>>,
@@ -303,7 +327,9 @@ impl<B: KvClient + 'static> ValkeyServer<B, NoopWake> {
       script_epoch: Rc::new(RefCell::new(HashMap::new())),
       mesh_in: Rc::new(RefCell::new(mesh_in)),
       mesh_notify: Rc::new(Notify::new()),
-      peer_repl: RefCell::new(HashMap::new()),
+      peer_repl: Rc::new(RefCell::new(HashMap::new())),
+      core_mesh: None,
+      cross_core_mesh: Rc::new(Cell::new(false)),
       watch: Rc::new(RefCell::new(WatchStore::new())),
       repl: RefCell::new(ReplPlane::new()),
       outbound: Rc::new(RefCell::new(OutboundPlane::new())),
@@ -411,6 +437,16 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
   #[must_use]
   pub fn with_tls(mut self, slot: TlsAcceptorSlot) -> Self {
     self.tls = Some(slot);
+    self
+  }
+  /// Shares the outbound replication plane with another listener of this core.
+  ///
+  /// Plaintext and TLS listeners of one worker core share one replication
+  /// backlog and one replica attachment list so `WAIT` and `from_core`
+  /// summaries stay unified.
+  #[must_use]
+  pub fn with_shared_outbound_from(mut self, other: &Self) -> Self {
+    self.outbound = Rc::clone(&other.outbound);
     self
   }
   /// Builds the driver hook that releases parked connection slots.

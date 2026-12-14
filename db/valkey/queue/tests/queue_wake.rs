@@ -11,10 +11,13 @@ use anydb_cdc::{WatchEvent, WatchKind, WatchPayload};
 use anydb_frame::Frame;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_queue::{
-  AddId, GroupReadId, GroupStart, KeyWakeInbox, QueueCfg, StreamId, ValkeyQueue, Waiter, XAddCfg,
-  XReadGroupCfg, chunk_key, decode_chunk, decode_i64, encode_chunk, encode_i64, queue_seq_key,
+  AddId, GroupReadId, GroupStart, KeyWakeInbox, KeyWakeMsg, QueueCfg, StreamId, ValkeyQueue,
+  Waiter, XAddCfg, XReadGroupCfg, chunk_key, decode_chunk, decode_i64, encode_chunk, encode_i64,
+  queue_seq_key,
 };
-use anydb_valkey_store::{PhysDb, SubTag, ValkeyKeyspace, sub_key};
+use anydb_valkey_store::{
+  DbMapEntry, PhysDb, SubTag, ValkeyKeyspace, key_hash8, meta_key, sub_key,
+};
 use hio::IoResult;
 
 thread_local! {
@@ -98,7 +101,10 @@ fn remote_sleep_gate_wakes_a_parked_inbox() {
   REMOTE_WAKE_CNT.with(|cnt| cnt.set(0));
   let inbox = KeyWakeInbox::new().with_remote(remote_wake);
   assert!(inbox.prepare_sleep(|| false));
-  inbox.handle().wake(b"q", 1).expect("remote wake");
+  inbox
+    .handle()
+    .wake(TenantId::new(1), PhysDb::identity(2), b"q", 1)
+    .expect("remote wake");
   assert_eq!(REMOTE_WAKE_CNT.with(Cell::get), 1);
   inbox.finish_sleep();
   assert!(inbox.has_pending());
@@ -121,20 +127,24 @@ fn a_parked_pump_is_woken_by_the_next_push() {
   assert!(matches!(recv.as_mut().poll(&mut cx), Poll::Pending));
   // A producer on another core only has the handle; the push both queues the
   // notification and wakes the parked pump in place.
-  inbox.handle().wake(b"q", 1).expect("publish wake");
+  inbox
+    .handle()
+    .wake(TenantId::new(1), PhysDb::identity(2), b"q", 1)
+    .expect("publish wake");
   // The rescheduled poll consumes the notification itself.
-  let Poll::Ready((hash, cnt)) = recv.as_mut().poll(&mut cx) else {
+  let Poll::Ready(msg) = recv.as_mut().poll(&mut cx) else {
     panic!("the armed waker must reschedule the pump");
   };
-  assert_eq!(hash, anydb_valkey_store::key_hash8(b"q"));
-  assert_eq!(cnt, 1);
+  assert_eq!(msg.tenant_id, TenantId::new(1));
+  assert_eq!(msg.phys_db, PhysDb::identity(2));
+  assert_eq!(msg.key_hash, key_hash8(b"q"));
+  assert_eq!(msg.wake_cnt, 1);
   // The core pump peeks by popping and immediately re-pushing, so the await
   // never consumes a wake that the synchronous dispatch still owes to the
   // other queues of the core.
-  inbox.push_wake((hash, cnt));
-  let (hash_back, cnt_back) = inbox.pop_wake().expect("re-queued notification");
-  assert_eq!(hash_back, hash);
-  assert_eq!(cnt_back, cnt);
+  inbox.push_wake(msg);
+  let msg_back = inbox.pop_wake().expect("re-queued notification");
+  assert_eq!(msg_back, msg);
 }
 
 #[test]
@@ -149,8 +159,12 @@ fn a_completed_park_round_returns_the_leased_receiver() {
   let mut recv = pin!(inbox.recv_wake());
   assert!(matches!(recv.as_mut().poll(&mut cx), Poll::Pending));
   let handle = inbox.handle();
-  handle.wake(b"q", 1).expect("first wake");
-  handle.wake(b"z", 2).expect("second wake");
+  handle
+    .wake(TenantId::new(1), PhysDb::identity(2), b"q", 1)
+    .expect("first wake");
+  handle
+    .wake(TenantId::new(1), PhysDb::identity(2), b"z", 2)
+    .expect("second wake");
   assert!(matches!(recv.as_mut().poll(&mut cx), Poll::Ready(_)));
   // The park round leased the channel receiver and must hand it back on
   // completion, so the notification that arrived behind the first one stays
@@ -367,4 +381,86 @@ fn broadcast_empty_group_read_reparks_every_loser() {
   // onward.
   assert!(poll_until_blocked(&mut third, &queue, 1));
   assert_eq!(queue.blocked_cnt(), 1);
+}
+
+#[test]
+fn dispatch_wake_rejects_mismatched_tenant_phys_db_and_epoch() {
+  let cluster = MockCluster::new();
+  let codec = cluster.codec("anydb").unwrap();
+  let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
+  let queue = ValkeyQueue::new(
+    MockTiKvClient::new(cluster, codec),
+    keyspace,
+    TenantId::new(1),
+    DatabaseId::new(2),
+    QueueCfg::default(),
+  )
+  .unwrap()
+  .with_db_map(DbMapEntry {
+    phys: PhysDb::rotation(77),
+    db_epoch: 3,
+  })
+  .with_clock(wake_now_ms);
+  let key_li = [b"shared".to_vec()];
+  let mut waiter = pin!(queue.blpop(&key_li, None));
+  assert!(poll_until_blocked(&mut waiter, &queue, 1));
+  let hash = key_hash8(b"shared");
+
+  // Wrong tenant must not wake.
+  assert_eq!(
+    queue.dispatch_wake(KeyWakeMsg::new(
+      TenantId::new(2),
+      PhysDb::rotation(77),
+      hash,
+      1
+    )),
+    0
+  );
+  // Wrong physical database generation (cross-DB or retired FLUSHDB) must not wake.
+  assert_eq!(
+    queue.dispatch_wake(KeyWakeMsg::new(
+      TenantId::new(1),
+      PhysDb::identity(2),
+      hash,
+      1
+    )),
+    0
+  );
+  // Stale/mismatched map epoch must not wake.
+  assert_eq!(
+    queue.dispatch_wake(
+      KeyWakeMsg::new(TenantId::new(1), PhysDb::rotation(77), hash, 1).with_db_epoch(2)
+    ),
+    0
+  );
+  assert_eq!(queue.blocked_cnt(), 1);
+
+  // Exact scope wakes the waiter.
+  assert_eq!(
+    queue.dispatch_wake(
+      KeyWakeMsg::new(TenantId::new(1), PhysDb::rotation(77), hash, 1).with_db_epoch(3)
+    ),
+    1
+  );
+  assert_eq!(queue.blocked_cnt(), 0);
+}
+
+#[test]
+fn cdc_change_preserves_tenant_and_phys_db_scope() {
+  use anydb_cdc::CdcChange;
+
+  let inbox = KeyWakeInbox::new();
+  let change = CdcChange::put(
+    meta_key(TenantId::new(9), PhysDb::rotation(42), b"q"),
+    b"meta".to_vec(),
+    Tso::ZERO,
+    Tso::ZERO,
+  );
+  assert!(inbox.apply_cdc_change(&change).expect("cdc change"));
+  let msg = inbox.pop_wake().expect("queued cdc wake");
+  assert_eq!(msg.tenant_id, TenantId::new(9));
+  assert_eq!(msg.phys_db, PhysDb::rotation(42));
+  assert_eq!(msg.db_epoch, None);
+  assert_eq!(msg.key_hash, key_hash8(b"q"));
+  assert_eq!(msg.wake_cnt, u32::MAX);
 }

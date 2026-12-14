@@ -11,8 +11,9 @@
 
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
+use anydb_base::TenantId;
 use anydb_cdc::{CdcChange, WatchEvent, WatchKind};
-use anydb_valkey_store::parse_meta_key;
+use anydb_valkey_store::{PhysDb, key_hash8, parse_meta_key};
 use hio::{
   IoResult,
   chan::oneshot::{OneshotRx, OneshotTx, channel},
@@ -22,8 +23,47 @@ use hio::{
 };
 use hio_mesh::{CoreWakeGate, InboxRx, InboxTx, inbox_channel};
 
-/// One cross-core notification: key hash and the number of elements pushed.
-pub type KeyWakeMsg = ([u8; 8], u32);
+/// One cross-core notification scoped by tenant, physical database and key hash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyWakeMsg {
+  /// Tenant owning the modified key.
+  pub tenant_id: TenantId,
+  /// Physical database generation owning the modified key.
+  pub phys_db: PhysDb,
+  /// Database map epoch of the writer, when known.
+  ///
+  /// A cross-core queue write stamps its bound epoch so a `SWAPDB` race never
+  /// wakes a stale binding on another logical database. A physical-row CDC
+  /// wake carries no map epoch and passes `None`.
+  pub db_epoch: Option<u64>,
+  /// Deterministic 8-byte hash of the logical key.
+  pub key_hash: [u8; 8],
+  /// Number of blocked waiters to wake.
+  pub wake_cnt: u32,
+}
+
+impl KeyWakeMsg {
+  /// Builds one scoped key wake notification without a map epoch constraint.
+  #[inline]
+  #[must_use]
+  pub const fn new(tenant_id: TenantId, phys_db: PhysDb, key_hash: [u8; 8], wake_cnt: u32) -> Self {
+    Self {
+      tenant_id,
+      phys_db,
+      db_epoch: None,
+      key_hash,
+      wake_cnt,
+    }
+  }
+
+  /// Attaches the writer's bound database map epoch.
+  #[inline]
+  #[must_use]
+  pub const fn with_db_epoch(mut self, db_epoch: u64) -> Self {
+    self.db_epoch = Some(db_epoch);
+    self
+  }
+}
 
 /// Remote-wake body that does nothing.
 ///
@@ -63,16 +103,6 @@ where
   fn wake(&self) -> IoResult<()> {
     (self.0)()
   }
-}
-
-/// Extracts the logical key hash embedded in one physical Valkey metadata key.
-///
-/// A CDC event names `v{tid}{did}M{hash(k)}{k}`, so hashing the whole physical
-/// key would never match the logical-key registration. The exported physical
-/// key parser decodes the fixed head instead of repeating its byte offsets.
-#[must_use]
-pub fn cdc_key_hash(key: &[u8]) -> Option<[u8; 8]> {
-  parse_meta_key(key).map(|view| view.hash)
 }
 
 /// One-shot wake handle held by a parked consumer.
@@ -323,8 +353,8 @@ impl<W: RemoteWake> KeyWakeInbox<W> {
   ///
   /// Forwards the remote wake failure instead of silently dropping it.
   #[inline]
-  pub fn wake(&self, key: &[u8], cnt: usize) -> IoResult<()> {
-    self.wake_hash(anydb_valkey_store::key_hash8(key), cnt)
+  pub fn wake(&self, tenant_id: TenantId, phys_db: PhysDb, key: &[u8], cnt: usize) -> IoResult<()> {
+    self.wake_hash(tenant_id, phys_db, key_hash8(key), cnt)
   }
 
   /// Publishes one already computed logical-key hash into this own inbox.
@@ -334,14 +364,45 @@ impl<W: RemoteWake> KeyWakeInbox<W> {
   /// Forwards the remote wake failure; a core that cannot be woken would leave
   /// its blocked consumer parked forever.
   #[inline]
-  pub fn wake_hash(&self, hash: [u8; 8], cnt: usize) -> IoResult<()> {
+  pub fn wake_hash(
+    &self,
+    tenant_id: TenantId,
+    phys_db: PhysDb,
+    hash: [u8; 8],
+    cnt: usize,
+  ) -> IoResult<()> {
+    self.wake_scoped(tenant_id, phys_db, None, hash, cnt)
+  }
+
+  /// Publishes one scoped key notification with an optional database map epoch.
+  ///
+  /// # Errors
+  ///
+  /// Forwards the remote wake failure; a core that cannot be woken would leave
+  /// its blocked consumer parked forever.
+  #[inline]
+  pub fn wake_scoped(
+    &self,
+    tenant_id: TenantId,
+    phys_db: PhysDb,
+    db_epoch: Option<u64>,
+    hash: [u8; 8],
+    cnt: usize,
+  ) -> IoResult<()> {
     if cnt == 0 {
       return Ok(());
     }
-    let cnt = u32::try_from(cnt).unwrap_or(u32::MAX);
+    let wake_cnt = u32::try_from(cnt).unwrap_or(u32::MAX);
+    let msg = KeyWakeMsg {
+      tenant_id,
+      phys_db,
+      db_epoch,
+      key_hash: hash,
+      wake_cnt,
+    };
     // A closed receiver means the owning core is already gone, so no waiter can
     // be stranded there; gate failures are still reported below.
-    let _ = self.tx.send((hash, cnt));
+    let _ = self.tx.send(msg);
     if let Some(gate) = self.core_gate() {
       return gate.notify();
     }
@@ -420,10 +481,15 @@ impl<W: RemoteWake> KeyWakeInbox<W> {
     };
     // A watch event may already name a logical key (a local foreground write),
     // while a CDC change always names the physical metadata row.
-    let hash = cdc_key_hash(key).unwrap_or_else(|| anydb_valkey_store::key_hash8(key));
+    let (tenant_id, phys_db, hash) = match parse_meta_key(key) {
+      Some(view) => (view.tenant_id, view.phys_db, view.hash),
+      None => (TenantId::new(0), PhysDb::identity(0), key_hash8(key)),
+    };
     match event.kind {
-      WatchKind::BlockingList => self.wake_hash(hash, 1).map(|()| true),
-      WatchKind::StreamRead => self.wake_hash(hash, usize::MAX).map(|()| true),
+      WatchKind::BlockingList => self.wake_hash(tenant_id, phys_db, hash, 1).map(|()| true),
+      WatchKind::StreamRead => self
+        .wake_hash(tenant_id, phys_db, hash, usize::MAX)
+        .map(|()| true),
       WatchKind::SysMeta | WatchKind::Generic => Ok(false),
     }
   }
@@ -441,10 +507,12 @@ impl<W: RemoteWake> KeyWakeInbox<W> {
     if change.value.is_none() {
       return Ok(false);
     }
-    let Some(hash) = cdc_key_hash(&change.key) else {
+    let Some(view) = parse_meta_key(&change.key) else {
       return Ok(false);
     };
-    self.wake_hash(hash, usize::MAX).map(|()| true)
+    self
+      .wake_hash(view.tenant_id, view.phys_db, view.hash, usize::MAX)
+      .map(|()| true)
   }
 
   /// Arms the owner core for sleep and rechecks the inbox under a full barrier.
@@ -559,11 +627,28 @@ impl<W: RemoteWake> KeyWakeHandle<W> {
   ///
   /// Forwards the remote wake failure instead of silently dropping it.
   #[inline]
-  pub fn wake(&self, key: &[u8], cnt: usize) -> IoResult<()> {
-    self.wake_hash(anydb_valkey_store::key_hash8(key), cnt)
+  pub fn wake(&self, tenant_id: TenantId, phys_db: PhysDb, key: &[u8], cnt: usize) -> IoResult<()> {
+    self.wake_hash(tenant_id, phys_db, key_hash8(key), cnt)
   }
 
   /// Publishes one already computed logical-key hash.
+  ///
+  /// # Errors
+  ///
+  /// Forwards the remote wake failure; a core that cannot be woken would leave
+  /// its blocked consumer parked forever.
+  #[inline]
+  pub fn wake_hash(
+    &self,
+    tenant_id: TenantId,
+    phys_db: PhysDb,
+    hash: [u8; 8],
+    cnt: usize,
+  ) -> IoResult<()> {
+    self.wake_scoped(tenant_id, phys_db, None, hash, cnt)
+  }
+
+  /// Publishes one scoped key notification with an optional database map epoch.
   ///
   /// The push arms the inbox receiver's waker, so a pump parked in
   /// [`KeyWakeInbox::recv_wake`] is rescheduled by this push alone; the gate
@@ -574,14 +659,28 @@ impl<W: RemoteWake> KeyWakeHandle<W> {
   /// Forwards the remote wake failure; a core that cannot be woken would leave
   /// its blocked consumer parked forever.
   #[inline]
-  pub fn wake_hash(&self, hash: [u8; 8], cnt: usize) -> IoResult<()> {
+  pub fn wake_scoped(
+    &self,
+    tenant_id: TenantId,
+    phys_db: PhysDb,
+    db_epoch: Option<u64>,
+    hash: [u8; 8],
+    cnt: usize,
+  ) -> IoResult<()> {
     if cnt == 0 {
       return Ok(());
     }
-    let cnt = u32::try_from(cnt).unwrap_or(u32::MAX);
+    let wake_cnt = u32::try_from(cnt).unwrap_or(u32::MAX);
+    let msg = KeyWakeMsg {
+      tenant_id,
+      phys_db,
+      db_epoch,
+      key_hash: hash,
+      wake_cnt,
+    };
     // A closed receiver means the owning core is already gone, so no waiter can
     // be stranded there; gate failures are still reported below.
-    let _ = self.tx.send((hash, cnt));
+    let _ = self.tx.send(msg);
     if let Some((wake, state)) = &self.core_remote {
       return CoreWakeGate::new_with_state(wake.clone(), state.clone()).notify();
     }
