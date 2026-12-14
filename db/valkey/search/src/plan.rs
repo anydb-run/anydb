@@ -10,7 +10,7 @@ use core::{future::Future, str::from_utf8};
 use anydb_base::{TimeoutBudget, strinc};
 use anydb_fts::DocSet;
 use anydb_fts_core::{TsConfig, TsQuery, phraseto_tsquery, plainto_tsquery, to_tsvector};
-use anydb_index::{KvHnsw, VECTOR_TAG};
+use anydb_index::KvHnsw;
 use anydb_kv::{KvClient, TiKvTxn};
 use anydb_valkey_store::zset_sortable_encode;
 
@@ -249,31 +249,14 @@ impl QueryCtx<'_> {
           // stored vectors is exact and independent of the document count,
           // unlike a `k`-bounded graph search whose `ef` would grow with the
           // whole index.
-          let mut prefix = index.vector_prefix(field_id);
-          prefix.push(VECTOR_TAG);
-          let end = strinc(&prefix).ok_or_else(prefix_fail)?;
-          let mut cursor = prefix;
           let mut out = DocSet::new();
-          loop {
-            let page = txn.scan(&cursor, &end, SCAN_PAGE).await?;
-            let Some((last, _)) = page.last() else {
-              break;
-            };
-            let short = page.len() < SCAN_PAGE as usize;
-            cursor = after_key(last);
-            for (key, raw) in page {
-              // HNSW vector rows store `scatter(node)`, unlike the document
-              // keys read by `all_doc_set`.
-              let node_id = KvHnsw::unscatter(node_of_posting_key(&key)?);
-              let vector = anydb_index::decode_vector(&raw)?;
-              if vector.len() == dim && distance(metric, &value, &vector)? <= *radius {
-                out.insert(node_id);
-              }
+          scan_vector_field(index, &mut *txn, field_id, dim, |node_id, vector| {
+            if distance(metric, &value, vector)? <= *radius {
+              out.insert(node_id);
             }
-            if short {
-              break;
-            }
-          }
+            Ok(())
+          })
+          .await?;
           Ok(out)
         }
         QueryExpr::And(item_li) => {
@@ -529,6 +512,42 @@ async fn scan_posting_page<B: KvClient + Clone + 'static>(
     cursor = after_key(last);
     for (key, _) in page {
       out.insert(node_of_posting_key(&key)?);
+    }
+    if short {
+      break;
+    }
+  }
+  Ok(())
+}
+
+/// Streams every persisted vector row of one field through `visit`.
+pub(crate) async fn scan_vector_field<B: KvClient + Clone + 'static, F>(
+  index: &SearchIndex,
+  txn: &mut TiKvTxn<B>,
+  field_id: u32,
+  dim: usize,
+  mut visit: F,
+) -> Result<()>
+where
+  F: FnMut(u64, &[f32]) -> Result<()>,
+{
+  let prefix = index.vector_tag_prefix(field_id);
+  let end = strinc(&prefix).ok_or_else(prefix_fail)?;
+  let mut cursor = prefix;
+  loop {
+    let page = txn.scan(&cursor, &end, SCAN_PAGE).await?;
+    let Some((last, _)) = page.last() else {
+      break;
+    };
+    let short = page.len() < SCAN_PAGE as usize;
+    cursor = after_key(last);
+    for (key, raw) in page {
+      // Persisted vector rows store `scatter(node)`, unlike `all_doc_set`.
+      let node_id = KvHnsw::unscatter(node_of_posting_key(&key)?);
+      let vector = anydb_index::decode_vector(&raw)?;
+      if vector.len() == dim {
+        visit(node_id, &vector)?;
+      }
     }
     if short {
       break;
