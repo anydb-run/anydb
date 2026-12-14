@@ -6,11 +6,11 @@ use std::{
   time::Instant,
 };
 
-use anydb_base::{AdaptiveWindow, TimeoutBudget, WindowCfg};
+use anydb_base::{AdaptiveWindow, TSO_LOGICAL_BIT, TimeoutBudget, WindowCfg};
 use anydb_kv::{
   CoprBatch, CoprReq, DEFAULT_REGION_CAPACITY, DestroyReq, GetReq, KeyspaceCodec, KvClient,
   KvError, KvIdentity, KvResult, LocalRegionCache, LockedKey, MIN_PHYSICAL_TABLE_ID, ReadMode,
-  Route, ScanReq, TxnHeartbeatHub,
+  Route, ScanLockReq, ScanLockResp, ScanReq, TxnHeartbeatHub,
   rpc::{ForceLockResult, PessimisticReq, PessimisticResp},
 };
 use anydb_kv_proto::{coprocessor, kvrpcpb};
@@ -66,6 +66,24 @@ impl MockTiKvClient {
       capacity,
       window_map: RefCell::new(HashMap::new()),
     }
+  }
+
+  /// Seeds a lock directly in this client's keyspace for testing `ScanLock`.
+  pub fn seed_lock(
+    &self,
+    key: &[u8],
+    primary: &[u8],
+    start_ts: u64,
+    ttl_ms: u64,
+    lock_type: kvrpcpb::Op,
+  ) {
+    self.cluster.seed_lock(
+      &self.keyspace.pack_key(key),
+      &self.keyspace.pack_key(primary),
+      start_ts,
+      ttl_ms,
+      lock_type,
+    );
   }
 
   /// Drops stale cached region entries when the mock cluster topology changed.
@@ -237,6 +255,10 @@ impl KvClient for MockTiKvClient {
       }
       other => other,
     }
+  }
+
+  async fn scan_lock(&self, req: ScanLockReq) -> KvResult<ScanLockResp> {
+    self.scan_lock_impl(req).await
   }
 
   async fn get_store_safe_ts(
@@ -636,7 +658,12 @@ impl MockCluster {
       .lock
       .get(primary)
       .and_then(|holder_li| holder_li.iter().find(|lock| lock.start_ts == start_ts));
-    let expired = holder.is_some_and(|lock| lock.ttl_ms == 0);
+    let expired = holder.is_some_and(|lock| {
+      let start_physical = lock.start_ts >> TSO_LOGICAL_BIT;
+      let ttl_elapsed = start_physical >= 1_000_000
+        && start_physical.saturating_add(lock.ttl_ms) <= state.physical_ms;
+      lock.ttl_ms == 0 || ttl_elapsed
+    });
     if expired {
       // Keep the locks: an async-commit transaction is only resolvable after
       // its secondaries were probed.

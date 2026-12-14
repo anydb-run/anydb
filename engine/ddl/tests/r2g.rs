@@ -210,6 +210,11 @@ fn large_sql_range_still_uses_range_destruction() -> TestResult {
     let safe = coordinator
       .advance(&cluster, 1_000, 600, budget, Some(&abort))
       .await?;
+    let gc_sp = cluster.advance_gc_safe_point(codec.id().get(), safe.txn_safe_point)?;
+    let safe = anydb_kv::GcBound {
+      gc_safe_point: gc_sp,
+      txn_safe_point: safe.txn_safe_point,
+    };
     assert_eq!(
       queue
         .drain_routed(
@@ -257,6 +262,11 @@ fn gc_drain_stops_at_the_first_task_above_the_safe_point() -> TestResult {
     let safe = coordinator
       .advance(&cluster, 1_500, 600, budget, Some(&abort))
       .await?;
+    let gc_sp = cluster.advance_gc_safe_point(codec.id().get(), safe.txn_safe_point)?;
+    let safe = anydb_kv::GcBound {
+      gc_safe_point: gc_sp,
+      txn_safe_point: safe.txn_safe_point,
+    };
     assert_eq!(
       queue
         .drain_routed(

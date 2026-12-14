@@ -30,7 +30,7 @@ pub struct BatchReq {
   /// Command payload.
   #[prost(
     oneof = "batch_req::Cmd",
-    tags = "1, 2, 3, 4, 7, 8, 10, 22, 23, 24, 25, 26, 33, 37, 38, 255"
+    tags = "1, 2, 3, 4, 7, 8, 9, 10, 22, 23, 24, 25, 26, 33, 37, 38, 255"
   )]
   pub cmd: Option<batch_req::Cmd>,
 }
@@ -62,6 +62,9 @@ pub mod batch_req {
     /// Batch rollback.
     #[prost(message, tag = "8")]
     BatchRollback(kvrpcpb::BatchRollbackRequest),
+    /// Lock scan.
+    #[prost(message, tag = "9")]
+    ScanLock(kvrpcpb::ScanLockRequest),
     /// Lock resolution.
     #[prost(message, tag = "10")]
     ResolveLock(kvrpcpb::ResolveLockRequest),
@@ -112,7 +115,7 @@ pub struct BatchResp {
   /// Response payload.
   #[prost(
     oneof = "batch_resp::Cmd",
-    tags = "1, 2, 3, 4, 7, 8, 10, 22, 23, 24, 25, 26, 33, 37, 38, 255"
+    tags = "1, 2, 3, 4, 7, 8, 9, 10, 22, 23, 24, 25, 26, 33, 37, 38, 255"
   )]
   pub cmd: Option<batch_resp::Cmd>,
 }
@@ -144,6 +147,9 @@ pub mod batch_resp {
     /// Batch rollback.
     #[prost(message, tag = "8")]
     BatchRollback(kvrpcpb::BatchRollbackResponse),
+    /// Lock scan.
+    #[prost(message, tag = "9")]
+    ScanLock(kvrpcpb::ScanLockResponse),
     /// Lock resolution.
     #[prost(message, tag = "10")]
     ResolveLock(kvrpcpb::ResolveLockResponse),

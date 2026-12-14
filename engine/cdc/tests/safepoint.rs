@@ -5,10 +5,14 @@ use std::{
   error,
 };
 
-use anydb_base::{EngineKind, KeyspaceSlot, Tso};
+use anydb_base::{EngineKind, KeyspaceSlot, TimeoutBudget, Tso};
 use anydb_cdc::{Error, SAFE_POINT_TTL_S, SafePointRegistration, service_id_wide};
-use anydb_kv::{GcBarrier, GcCoordinator, GcPd, GcState, KvError, KvResult, TxnSafePointAdvance};
-use anydb_kv_mock::MockCluster;
+use anydb_kv::{
+  GcBarrier, GcCoordinator, GcLeaseStamp, GcLockCfg, GcPd, GcResolveReq, GcState, KvError,
+  KvResult, NoGcLockStore, NoLeaseGuard, TxnSafePointAdvance,
+};
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_proto::kvrpcpb;
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -296,6 +300,59 @@ fn mock_gc_pd_keeps_lease_per_keyspace() -> TestResult {
     );
     assert_eq!(a.release(&cluster).await?, Tso::new(0));
     assert_eq!(b.release(&cluster).await?, Tso::new(0));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn cdc_barrier_clamps_txn_safe_point_and_lock_resolution_max_version() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let keyspace = cluster.codec("anydb")?;
+    let kv = MockTiKvClient::new(cluster.clone(), keyspace.clone());
+    let reg = SafePointRegistration::new(&keyspace, KeyspaceSlot::Engine(EngineKind::Pg), 0, 1);
+    reg.arm_default(&cluster, Tso::new(150)).await?;
+
+    kv.seed_lock(b"k149", b"k149", 149, 0, kvrpcpb::Op::Put);
+    kv.seed_lock(b"k150", b"k150", 150, 0, kvrpcpb::Op::Put);
+    kv.seed_lock(b"k151", b"k151", 151, 0, kvrpcpb::Op::Put);
+
+    let coord = GcCoordinator::new(&keyspace, 9);
+    let report = coord
+      .advance_and_resolve_locks(
+        &cluster,
+        &kv,
+        200,
+        60,
+        GcResolveReq {
+          actual_txn_safe_point: 0,
+          stamp: GcLeaseStamp {
+            keyspace_id: keyspace.id().get(),
+            owner_id: [0_u8; 16],
+            lease_epoch: 0,
+          },
+          guard: &NoLeaseGuard,
+          store: &NoGcLockStore,
+          range_start: Vec::new(),
+          range_end: Vec::new(),
+          cfg: GcLockCfg::default(),
+          budget: TimeoutBudget::empty(),
+          abort: None,
+        },
+      )
+      .await?;
+
+    assert_eq!(report.advance.new_txn_safe_point, 150);
+    assert_eq!(cluster.gc_safe_point(keyspace.id().get()), 0);
+    let proof = report.proof.ok_or("expected completion proof")?;
+    assert_eq!(proof.max_version, 149);
+    let kept = cluster.lock_ts_li(keyspace.prefix());
+    assert_eq!(kept.len(), 2);
+    assert!(kept.iter().all(|(_, ts)| *ts >= 150));
+
+    let _ = reg.release(&cluster).await?;
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

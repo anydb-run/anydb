@@ -11,7 +11,7 @@ pub use req::*;
 use crate::{
   cdc::{CdcSource, GrpcCdcSource},
   copr::CoprBatch,
-  error::KvResult,
+  error::{KvError, KvResult},
   keyspace::{KeyspaceCodec, KeyspaceSource},
   pd::{GcPd, PdClient},
   real::TiKvClient,
@@ -139,6 +139,12 @@ pub trait KvClient: KvIdentity + KvTxnRpc {
 
   /// Scans one range in descending key order.
   fn scan_reverse(&self, req: ScanReq) -> impl Future<Output = KvResult<PairLi>>;
+
+  /// Scans one page of unresolved locks within one region of this keyspace.
+  fn scan_lock(&self, req: ScanLockReq) -> impl Future<Output = KvResult<ScanLockResp>> {
+    let _ = req;
+    async { Err(KvError::RegionError("scan_lock is not supported")) }
+  }
 
   /// Queries the minimal resolved safe timestamp of one store over `[start, end)`.
   fn get_store_safe_ts(

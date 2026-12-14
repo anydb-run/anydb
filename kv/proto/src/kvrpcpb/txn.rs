@@ -546,6 +546,40 @@ pub struct BatchRollbackResponse {
   pub exec_detail_v2: Option<Box<ExecDetailsV2>>,
 }
 
+/// Scan unresolved locks in a key range up to `max_version`.
+#[derive(Clone, PartialEq, Message)]
+pub struct ScanLockRequest {
+  /// Routing context.
+  #[prost(message, optional, tag = "1")]
+  pub context: Option<Context>,
+  /// Inclusive maximum transaction start timestamp.
+  #[prost(uint64, tag = "2")]
+  pub max_version: u64,
+  /// Inclusive physical start key.
+  #[prost(bytes = "vec", tag = "3")]
+  pub start_key: Vec<u8>,
+  /// Maximum number of locks returned in one response.
+  #[prost(uint32, tag = "4")]
+  pub limit: u32,
+  /// Exclusive physical end key; empty means unbounded.
+  #[prost(bytes = "vec", tag = "5")]
+  pub end_key: Vec<u8>,
+}
+
+/// Result of [`ScanLockRequest`].
+#[derive(Clone, PartialEq, Message)]
+pub struct ScanLockResponse {
+  /// Region error.
+  #[prost(message, optional, boxed, tag = "1")]
+  pub region_error: Option<Box<errorpb::Error>>,
+  /// Key level error, such as an in-memory pessimistic lock.
+  #[prost(message, optional, boxed, tag = "2")]
+  pub error: Option<Box<KeyError>>,
+  /// Unresolved locks matching the scan filter.
+  #[prost(message, repeated, tag = "3")]
+  pub lock_li: Vec<LockInfo>,
+}
+
 /// Resolve all locks of one or more transactions.
 #[derive(Clone, PartialEq, Message)]
 pub struct ResolveLockRequest {

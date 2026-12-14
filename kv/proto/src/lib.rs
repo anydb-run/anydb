@@ -46,6 +46,8 @@ pub mod path {
     pub const KV_BATCH_GET: &str = "/tikvpb.Tikv/KvBatchGet";
     /// Batch rollback.
     pub const KV_BATCH_ROLLBACK: &str = "/tikvpb.Tikv/KvBatchRollback";
+    /// Lock scan.
+    pub const KV_SCAN_LOCK: &str = "/tikvpb.Tikv/KvScanLock";
     /// Lock resolution.
     pub const KV_RESOLVE_LOCK: &str = "/tikvpb.Tikv/KvResolveLock";
     /// Pipelined flush.

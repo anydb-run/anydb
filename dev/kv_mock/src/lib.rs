@@ -10,21 +10,27 @@ mod client;
 mod cluster;
 mod copr;
 mod eval;
+mod gc;
 mod route;
 mod route_util;
 mod txn_rpc;
 
-use std::{cell::RefCell, collections::BTreeMap, ops::Bound, rc::Rc};
+use std::{
+  cell::RefCell,
+  collections::{BTreeMap, VecDeque},
+  ops::Bound,
+  rc::Rc,
+};
 
-use anydb_base::{KeyspaceId, Tso};
+use anydb_base::Tso;
 use anydb_kv::{
-  CdcPollReq, CdcPollResp, CdcSource, ClusterBackend, CoprRow, GcBarrier, GcCoordinator, GcPd,
-  GcState, KeyspaceCodec, KeyspaceSource, KvError, KvResult, LockedKey, MutOp, MutationEntry,
-  TsoAlloc, TsoSource, TxnSafePointAdvance,
+  CdcPollReq, CdcPollResp, CdcSource, ClusterBackend, CoprRow, KeyspaceCodec, KeyspaceSource,
+  KvError, KvResult, LockedKey, MemoryGcLockStore, MutOp, MutationEntry, TsoAlloc, TsoSource,
 };
 use anydb_kv_proto::{cdcpb, keyspacepb::KeyspaceMeta, kvrpcpb};
 use anydb_tuple::decode_memcmp;
 pub use client::MockTiKvClient;
+pub use gc::{MockScanLockCall, MockScanLockFault, MockScanLockFaultKind};
 use ihash::HashMap;
 use smallvec::SmallVec;
 
@@ -112,7 +118,10 @@ impl VersionLi {
 type TxnWriteMap = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
 
 /// GC barriers keyed by keyspace and identifier.
-type BarrierMap = BTreeMap<(u32, String), (u64, i64)>;
+type BarrierMap = BTreeMap<(u32, String), gc::MockBarrier>;
+
+/// Global cluster-wide GC barriers keyed by identifier.
+type GlobalBarrierMap = BTreeMap<String, gc::MockBarrier>;
 
 /// Holders of one physical key; more than one only for shared locks.
 type LockHolderLi = Vec<MockLock>;
@@ -320,6 +329,7 @@ struct ClusterState {
   gc_safe_point: BTreeMap<u32, u64>,
   txn_safe_point: BTreeMap<u32, u64>,
   barrier_map: BarrierMap,
+  global_barrier_map: GlobalBarrierMap,
   copr_call_li: Vec<MockCoprCall>,
   table_li: BTreeMap<i64, Vec<CoprRow>>,
   destroy_li: PairLi,
@@ -331,12 +341,16 @@ struct ClusterState {
   prewrite_call_cnt: u64,
   commit_call_cnt: u64,
   scan_call_cnt: u64,
+  scan_lock_call_cnt: u64,
+  scan_lock_log_li: Vec<MockScanLockCall>,
+  scan_lock_fault_li: VecDeque<MockScanLockFault>,
   internal_ddl_scan_cnt: u64,
   scan_limit_li: Vec<u32>,
   one_pc_enabled: bool,
   conflict_once: bool,
   /// Retryable failures consumed by the next prewrite calls.
   prewrite_error_li: Vec<KvError>,
+  gc_lock_store: MemoryGcLockStore,
 }
 
 /// Shared deterministic cluster.
@@ -365,94 +379,6 @@ impl KeyspaceSource for MockCluster {
 impl TsoSource for MockCluster {
   async fn tso_batch(&self, count: u32) -> KvResult<TsoAlloc> {
     Ok(self.tso_count(count))
-  }
-}
-
-impl GcPd for MockCluster {
-  async fn get_gc_state(&self, keyspace_id: u32) -> KvResult<GcState> {
-    KeyspaceId::new(keyspace_id)?;
-    let state = self.state.borrow();
-    let barrier_li = state
-      .barrier_map
-      .range((keyspace_id, String::new())..)
-      .take_while(|((ks, _), _)| *ks == keyspace_id)
-      .map(|((_, id), (ts, ttl))| GcBarrier {
-        barrier_id: id.clone(),
-        barrier_ts: *ts,
-        ttl_second: *ttl,
-      })
-      .collect();
-    Ok(GcState {
-      is_keyspace_level_gc: true,
-      txn_safe_point: state.txn_safe_point.get(&keyspace_id).copied().unwrap_or(0),
-      gc_safe_point: state.gc_safe_point.get(&keyspace_id).copied().unwrap_or(0),
-      barrier_li,
-    })
-  }
-
-  async fn advance_txn_safe_point(
-    &self,
-    keyspace_id: u32,
-    target: u64,
-  ) -> KvResult<TxnSafePointAdvance> {
-    KeyspaceId::new(keyspace_id)?;
-    let mut state = self.state.borrow_mut();
-    let old = state.txn_safe_point.get(&keyspace_id).copied().unwrap_or(0);
-    let floor = state
-      .barrier_map
-      .range((keyspace_id, String::new())..)
-      .take_while(|((ks, _), _)| *ks == keyspace_id)
-      .map(|(_, (ts, _))| *ts)
-      .min()
-      .unwrap_or(target);
-    let next = target.min(floor);
-    let new = old.max(next);
-    state.txn_safe_point.insert(keyspace_id, new);
-    // The simulated GC safe point follows the transaction safe point, as PD 9
-    // derives it from `gc_life_time` once no barrier pins it back.
-    let gc = state.gc_safe_point.entry(keyspace_id).or_insert(0);
-    *gc = (*gc).max(new);
-    Ok(TxnSafePointAdvance {
-      old_txn_safe_point: old,
-      new_txn_safe_point: new,
-      blocker_description: if new < target {
-        String::from("gc barrier blocks the transaction safe point")
-      } else {
-        String::new()
-      },
-    })
-  }
-
-  async fn set_gc_barrier(
-    &self,
-    keyspace_id: u32,
-    barrier_id: &str,
-    barrier_ts: u64,
-    ttl_second: i64,
-  ) -> KvResult<GcBarrier> {
-    KeyspaceId::new(keyspace_id)?;
-    GcCoordinator::validate_service_id(keyspace_id, barrier_id)?;
-    let mut state = self.state.borrow_mut();
-    state.barrier_map.insert(
-      (keyspace_id, barrier_id.to_owned()),
-      (barrier_ts, ttl_second),
-    );
-    Ok(GcBarrier {
-      barrier_id: barrier_id.to_owned(),
-      barrier_ts,
-      ttl_second,
-    })
-  }
-
-  async fn delete_gc_barrier(&self, keyspace_id: u32, barrier_id: &str) -> KvResult<()> {
-    KeyspaceId::new(keyspace_id)?;
-    GcCoordinator::validate_service_id(keyspace_id, barrier_id)?;
-    self
-      .state
-      .borrow_mut()
-      .barrier_map
-      .remove(&(keyspace_id, barrier_id.to_owned()));
-    Ok(())
   }
 }
 

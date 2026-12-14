@@ -196,6 +196,7 @@ impl TiKvClient {
             tikvpb::batch_req::Cmd::Get(_)
               | tikvpb::batch_req::Cmd::BatchGet(_)
               | tikvpb::batch_req::Cmd::Scan(_)
+              | tikvpb::batch_req::Cmd::ScanLock(_)
               | tikvpb::batch_req::Cmd::BufferBatchGet(_)
           );
           let resp = match self.kv_call(target_store_id, cmd, pick_ref, budget).await {
@@ -392,6 +393,14 @@ pub(super) fn pick_scan(cmd: tikvpb::batch_resp::Cmd) -> KvResult<kvrpcpb::ScanR
   match cmd {
     tikvpb::batch_resp::Cmd::Scan(resp) => Ok(resp),
     _ => wrong_cmd("scan"),
+  }
+}
+
+/// Extracts a `ScanLock` response.
+pub(super) fn pick_scan_lock(cmd: tikvpb::batch_resp::Cmd) -> KvResult<kvrpcpb::ScanLockResponse> {
+  match cmd {
+    tikvpb::batch_resp::Cmd::ScanLock(resp) => Ok(resp),
+    _ => wrong_cmd("scan lock"),
   }
 }
 

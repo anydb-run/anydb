@@ -2,12 +2,13 @@
 
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::TimeoutBudget;
+use anydb_base::{TimeoutBudget, next_key};
 use anydb_kv_proto::{coprocessor::KeyRange, tipb::FieldType};
 use hipstr::LocalHipStr;
 
 use crate::{
   error::{KvError, KvResult, LockedKey},
+  keyspace::KeyspaceCodec,
   txn::{MutationEntry, ReadMode},
 };
 
@@ -51,6 +52,168 @@ pub struct ScanReq {
   pub budget: TimeoutBudget,
   /// Monotonic reading of the budget.
   pub now: Instant,
+}
+
+/// Scan unresolved locks in one logical keyspace range up to `max_version`.
+#[derive(Debug, Clone)]
+pub struct ScanLockReq {
+  /// Inclusive logical start key; empty starts at the keyspace prefix.
+  pub start: Vec<u8>,
+  /// Exclusive logical end key; empty means the keyspace upper bound.
+  pub end: Vec<u8>,
+  /// Inclusive maximum transaction start timestamp (`start_ts <= max_version`).
+  pub max_version: u64,
+  /// Maximum number of lock entries returned in one page.
+  pub limit: u32,
+  /// Soft byte cap for one response page; zero disables the extra byte cap.
+  pub max_byte: usize,
+  /// Remaining statement or GC budget.
+  pub budget: TimeoutBudget,
+  /// Monotonic reading of the budget.
+  pub now: Instant,
+  /// Metrics label of the request source.
+  pub request_source: Option<LocalHipStr<'static>>,
+}
+
+/// One paginated lock-scan response covering a single region slice.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScanLockResp {
+  /// Unresolved locks found inside the scanned slice.
+  pub lock_li: Vec<LockedKey>,
+  /// Logical exclusive end of the scanned region slice; empty means keyspace end.
+  pub region_end: Vec<u8>,
+  /// Next logical inclusive start key when the page was truncated, or `None`.
+  pub next_start: Option<Vec<u8>>,
+  /// Region identifier that served this page.
+  pub region_id: u64,
+  /// Approximate payload bytes held by `lock_li`.
+  pub byte_len: usize,
+}
+
+/// Approximate in-memory byte footprint of one [`LockedKey`].
+#[inline]
+pub fn locked_key_byte(lock: &LockedKey) -> usize {
+  let secondary: usize = lock.secondary_li.iter().map(Vec::len).sum();
+  let shared: usize = lock.shared_lock_li.iter().map(locked_key_byte).sum();
+  size_of::<LockedKey>()
+    .saturating_add(lock.key.len())
+    .saturating_add(lock.primary.len())
+    .saturating_add(secondary)
+    .saturating_add(shared)
+}
+
+/// Number of lock holders represented by one [`LockedKey`].
+#[inline]
+pub fn locked_key_entry_cnt(lock: &LockedKey) -> usize {
+  lock.shared_lock_li.len().max(1)
+}
+
+/// Retains only lock holders whose start timestamp is at or below `max_version`.
+pub fn filter_lock_max_version(mut lock: LockedKey, max_version: u64) -> Option<LockedKey> {
+  if !lock.shared_lock_li.is_empty() {
+    lock
+      .shared_lock_li
+      .retain(|holder| holder.lock_ts <= max_version);
+    if lock.shared_lock_li.is_empty() {
+      return None;
+    }
+    return Some(lock);
+  }
+  (lock.lock_ts <= max_version).then_some(lock)
+}
+
+/// Inputs for assembling one validated [`ScanLockResp`] page.
+pub struct ScanLockPage<'a> {
+  /// Keyspace codec that owns the scanned range.
+  pub keyspace: &'a KeyspaceCodec,
+  /// Raw locks returned by the region server.
+  pub raw_li: Vec<LockedKey>,
+  /// Inclusive physical start key of the slice.
+  pub physical_start: &'a [u8],
+  /// Exclusive physical end key of the slice.
+  pub physical_end: &'a [u8],
+  /// Region identifier that served this page.
+  pub region_id: u64,
+  /// Whether the server may have stopped at its `limit`.
+  pub hit_server_limit: bool,
+}
+
+impl ScanLockReq {
+  /// Builds one validated, bounded lock-scan page from raw server entries.
+  pub fn build_page(&self, page: ScanLockPage<'_>) -> KvResult<ScanLockResp> {
+    let ScanLockPage {
+      keyspace,
+      raw_li,
+      physical_start,
+      physical_end,
+      region_id,
+      hit_server_limit,
+    } = page;
+    let region_end = if physical_end >= keyspace.end_key() {
+      Vec::new()
+    } else {
+      keyspace.strip_key(physical_end)?.to_vec()
+    };
+    let mut out_li = Vec::with_capacity(raw_li.len());
+    let mut entry_cnt = 0_usize;
+    let mut byte_len = 0_usize;
+    let mut stopped_early = false;
+    let mut last_raw_logical: Option<Vec<u8>> = None;
+    let limit_usize = usize::try_from(self.limit).unwrap_or(usize::MAX);
+
+    for raw in raw_li {
+      let logical = keyspace.strip_key(&raw.key)?;
+      if raw.key.as_slice() < physical_start || raw.key.as_slice() >= physical_end {
+        return Err(KvError::InvalidKeyspace(
+          "scan_lock returned key outside requested range",
+        ));
+      }
+      last_raw_logical = Some(logical.to_vec());
+      let Some(lock) = filter_lock_max_version(raw, self.max_version) else {
+        continue;
+      };
+      let add_entries = locked_key_entry_cnt(&lock);
+      let add_bytes = locked_key_byte(&lock);
+      if !out_li.is_empty()
+        && ((limit_usize > 0 && entry_cnt.saturating_add(add_entries) > limit_usize)
+          || (self.max_byte > 0 && byte_len.saturating_add(add_bytes) > self.max_byte))
+      {
+        stopped_early = true;
+        break;
+      }
+      entry_cnt = entry_cnt.saturating_add(add_entries);
+      byte_len = byte_len.saturating_add(add_bytes);
+      out_li.push(lock);
+    }
+
+    let truncated = stopped_early || hit_server_limit;
+    let next_start = if truncated {
+      if let Some(last) = out_li.last() {
+        let last_logical = keyspace.strip_key(&last.key)?;
+        if !last.shared_lock_li.is_empty() {
+          Some(last_logical.to_vec())
+        } else {
+          let next = next_key(last_logical);
+          (region_end.is_empty() || next.as_slice() < region_end.as_slice()).then_some(next)
+        }
+      } else if let Some(last_logical) = last_raw_logical {
+        let next = next_key(&last_logical);
+        (region_end.is_empty() || next.as_slice() < region_end.as_slice()).then_some(next)
+      } else {
+        None
+      }
+    } else {
+      None
+    };
+
+    Ok(ScanLockResp {
+      lock_li: out_li,
+      region_end,
+      next_start,
+      region_id,
+      byte_len,
+    })
+  }
 }
 
 /// Prewrite every buffered mutation.

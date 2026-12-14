@@ -23,9 +23,9 @@ pub use txn::{
   CommitResponse, FlushRequest, FlushResponse, ForUpdateTsConstraint, GetRequest, GetResponse,
   HealthFeedback, KvPair, Mutation, PessimisticLockKeyResult, PessimisticLockRequest,
   PessimisticLockResponse, PessimisticRollbackRequest, PessimisticRollbackResponse,
-  PrewriteRequest, PrewriteResponse, ResolveLockRequest, ResolveLockResponse, ScanRequest,
-  ScanResponse, TxnHeartBeatRequest, TxnHeartBeatResponse, TxnInfo, UnsafeDestroyRangeRequest,
-  UnsafeDestroyRangeResponse,
+  PrewriteRequest, PrewriteResponse, ResolveLockRequest, ResolveLockResponse, ScanLockRequest,
+  ScanLockResponse, ScanRequest, ScanResponse, TxnHeartBeatRequest, TxnHeartBeatResponse, TxnInfo,
+  UnsafeDestroyRangeRequest, UnsafeDestroyRangeResponse,
 };
 
 use crate::metapb;

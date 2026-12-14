@@ -1,10 +1,16 @@
 //! Deterministic cluster state: keyspaces, regions, MVCC data and commits.
 
-use std::{cell::RefCell, collections::BTreeMap, ops::Bound, rc::Rc};
+use std::{
+  cell::RefCell,
+  collections::{BTreeMap, VecDeque},
+  ops::Bound,
+  rc::Rc,
+};
 
 use anydb_base::{KeyspaceId, KeyspaceLayout, KeyspaceSlot, TSO_LOGICAL_BIT};
 use anydb_kv::{
-  CoprRow, KeyspaceCodec, KvError, KvResult, LockedKey, TsoAlloc, resolve_keyspace_layout,
+  CoprRow, KeyspaceCodec, KvError, KvResult, LockedKey, MemoryGcLockStore, TsoAlloc,
+  resolve_keyspace_layout,
 };
 use anydb_kv_proto::{
   keyspacepb::{KeyspaceMeta, KeyspaceState},
@@ -64,6 +70,7 @@ impl MockCluster {
         gc_safe_point: BTreeMap::new(),
         txn_safe_point: BTreeMap::new(),
         barrier_map: BTreeMap::new(),
+        global_barrier_map: BTreeMap::new(),
         copr_call_li: Vec::new(),
         table_li: BTreeMap::new(),
         destroy_li: Vec::new(),
@@ -75,11 +82,15 @@ impl MockCluster {
         prewrite_call_cnt: 0,
         commit_call_cnt: 0,
         scan_call_cnt: 0,
+        scan_lock_call_cnt: 0,
+        scan_lock_log_li: Vec::new(),
+        scan_lock_fault_li: VecDeque::new(),
         internal_ddl_scan_cnt: 0,
         scan_limit_li: Vec::new(),
         one_pc_enabled: true,
         conflict_once: false,
         prewrite_error_li: Vec::new(),
+        gc_lock_store: MemoryGcLockStore::new(),
       })),
     }
   }

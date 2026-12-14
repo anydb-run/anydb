@@ -19,8 +19,8 @@ use anydb_catalog::{
   commit_mutation_li_at, gc_task_key, gc_task_prefix, is_cas_conflict, node_lease_prefix,
 };
 use anydb_kv::{
-  GcBarrier, GcCoordinator, GcPd, GcState, GetReq, KvClient, KvError, MutationEntry, ReadMode,
-  ScanReq, TxnSafePointAdvance,
+  GcBarrier, GcCoordinator, GcLockProof, GcPd, GcState, GetReq, KvClient, KvError, MutationEntry,
+  ReadMode, ScanReq, TxnSafePointAdvance,
 };
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_store::{index_scope_range, row_scope_range};
@@ -31,6 +31,7 @@ use log::warn;
 use crate::error::{Error, Result};
 
 mod drain;
+mod lock;
 mod task;
 pub use task::{GcPrefix, GcTask, ValkeyGcTarget};
 
@@ -232,6 +233,8 @@ fn validate_task(task: &GcTask) -> Result<()> {
 #[derive(Debug, Default)]
 pub struct GcQueue {
   last_safe_point: u64,
+  last_txn_safe_point: u64,
+  last_lock_proof: Option<GcLockProof>,
 }
 
 impl GcQueue {
@@ -244,6 +247,19 @@ impl GcQueue {
   #[inline]
   pub const fn last_safe_point(&self) -> u64 {
     self.last_safe_point
+  }
+
+  /// Latest approved transaction safe point observed during `advance_and_drain`
+  /// or `advance_and_resolve_with_lease`.
+  #[inline]
+  pub const fn last_txn_safe_point(&self) -> u64 {
+    self.last_txn_safe_point
+  }
+
+  /// Latest verified lock-resolution completion proof produced by this queue.
+  #[inline]
+  pub fn last_lock_proof(&self) -> Option<&GcLockProof> {
+    self.last_lock_proof.as_ref()
   }
 
   /// Reads every durable task, repairing open tasks left by a crashed writer.
@@ -558,9 +574,15 @@ impl GcQueue {
     if candidate == 0 {
       return Ok(0);
     }
-    let safe_point = coordinator
-      .advance(pd, candidate, policy.ttl, budget, Some(abort))
+    let adv = coordinator
+      .advance_txn(pd, candidate, policy.ttl, budget, Some(abort))
       .await?;
+    self.last_txn_safe_point = self.last_txn_safe_point.max(adv.new_txn_safe_point);
+    self
+      .resolve_after_advance(coordinator, backend, adv.new_txn_safe_point, budget, abort)
+      .await?;
+    let state = pd.get_gc_state(coordinator.keyspace().id().get()).await?;
+    let safe_point = anydb_kv::GcBound::from_state(&state);
     self
       .drain_routed(
         GcRoute { target_li, pd },
