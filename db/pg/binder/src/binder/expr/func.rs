@@ -507,7 +507,11 @@ impl<C: CatalogView> Binder<'_, C> {
         *expr = self.cast_expr(*expr, target, CastContext::Implicit)?;
       }
     }
-    let ret = if is_any(plugin_fn.ret_ty) {
+    let ret = if plugin_fn.out_col_li.len() > 1 {
+      SqlType::Record
+    } else if plugin_fn.out_col_li.len() == 1 && plugin_fn.ret_ty != SqlType::Record {
+      plugin_fn.out_col_li[0].1
+    } else if is_any(plugin_fn.ret_ty) {
       arg_id_li
         .first()
         .map(|expr| self.ty_of(*expr).sql_type)
