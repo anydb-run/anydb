@@ -1,7 +1,8 @@
 use anydb_base::TenantId;
 use anydb_valkey_store::{
-  KEY_HASH_LEN, PhysDb, SubTag, set_data_end, set_data_key, set_data_start, set_index_end,
-  set_index_key, set_index_seek_key, set_index_start, version_key_byte,
+  COUNTER_SHARD_CNT, PhysDb, SubTag, index_end, set_data_end, set_data_key, set_data_start,
+  set_index_end, set_index_key, set_index_member_end, set_index_start, set_slot_len_key,
+  version_key_byte, zset_index_end,
 };
 
 fn tenant() -> TenantId {
@@ -30,52 +31,32 @@ fn set_membership_key_places_version_and_member() {
 }
 
 #[test]
-fn set_index_key_carries_rank_member_hash_and_member() {
-  let rank = 0x1112_1314_1516_1718_u64.to_be_bytes();
-  let hash8 = [9_u8; KEY_HASH_LEN];
-  let key = set_index_key(tenant(), db(), version(), &rank, &hash8, b"member");
+fn set_index_key_carries_slot_and_dense_position() {
+  let slot = 17_u8;
+  let pos = 0x1112_1314_1516_1718_u64;
+  let key = set_index_key(tenant(), db(), version(), slot, pos);
   assert_eq!(key[27], SubTag::Index.tag());
-  assert_eq!(&key[28..36], &rank);
-  assert_eq!(&key[36..44], &hash8);
-  assert_eq!(&key[44..], b"member");
-  assert_eq!(key.len(), 28 + 16 + b"member".len());
+  assert_eq!(key[28], slot);
+  assert_eq!(&key[29..37], &pos.to_be_bytes());
+  assert_eq!(key.len(), 28 + 9);
 }
 
 #[test]
-fn set_index_key_separates_members_with_equal_rank_and_hash() {
-  let rank = 0x3031_3233_3435_3637_u64.to_be_bytes();
-  let hash8 = [7_u8; KEY_HASH_LEN];
-  let first = set_index_key(tenant(), db(), version(), &rank, &hash8, b"alpha");
-  let second = set_index_key(tenant(), db(), version(), &rank, &hash8, b"beta");
-  assert_ne!(first, second);
-  assert!(first < second);
-  let seek = set_index_seek_key(tenant(), db(), version(), &rank);
-  assert!(seek < first);
-  assert_eq!(&first[..seek.len()], seek.as_slice());
-  assert_eq!(
-    &first[seek.len()..seek.len() + KEY_HASH_LEN],
-    hash8.as_slice()
-  );
-  assert_eq!(&first[seek.len() + KEY_HASH_LEN..], b"alpha");
-  assert_eq!(&second[seek.len() + KEY_HASH_LEN..], b"beta");
-}
+fn set_index_key_orders_by_slot_then_position() {
+  let s0_p0 = set_index_key(tenant(), db(), version(), 0, 0);
+  let s0_p1 = set_index_key(tenant(), db(), version(), 0, 1);
+  let s1_p0 = set_index_key(tenant(), db(), version(), 1, 0);
+  let s63_last = set_index_key(tenant(), db(), version(), COUNTER_SHARD_CNT - 1, u64::MAX);
+  let member_end = set_index_member_end(tenant(), db(), version());
+  let len_0 = set_slot_len_key(tenant(), db(), version(), 0);
+  let len_63 = set_slot_len_key(tenant(), db(), version(), COUNTER_SHARD_CNT - 1);
 
-#[test]
-fn set_index_seek_point_precedes_its_index_key() {
-  let rank = 0x2223_2425_2627_2829_u64.to_be_bytes();
-  let seek = set_index_seek_key(tenant(), db(), version(), &rank);
-  let key = set_index_key(
-    tenant(),
-    db(),
-    version(),
-    &rank,
-    &[1_u8; KEY_HASH_LEN],
-    b"member",
-  );
-  let start = set_index_start(tenant(), db(), version());
-  assert!(start < seek);
-  assert!(seek < key);
-  assert_eq!(&key[..seek.len()], seek.as_slice());
+  assert!(s0_p0 < s0_p1);
+  assert!(s0_p1 < s1_p0);
+  assert!(s1_p0 < s63_last);
+  assert!(s63_last < member_end);
+  assert!(member_end < len_0);
+  assert!(len_0 < len_63);
 }
 
 #[test]
@@ -83,9 +64,18 @@ fn set_ranges_bracket_the_rows() {
   let data_start = set_data_start(tenant(), db(), version());
   let data_end = set_data_end(tenant(), db(), version());
   let index_start = set_index_start(tenant(), db(), version());
-  let index_end = set_index_end(tenant(), db(), version());
+  let member_end = set_index_member_end(tenant(), db(), version());
+  let len_63 = set_slot_len_key(tenant(), db(), version(), COUNTER_SHARD_CNT - 1);
+  let index_end_set = set_index_end(tenant(), db(), version());
+  let index_end_shared = index_end(tenant(), db(), version());
+  let index_end_zset = zset_index_end(tenant(), db(), version());
+
   assert!(data_start < data_end);
   assert!(data_end < index_start);
-  assert!(index_start < index_end);
-  assert_eq!(*index_end.last().unwrap_or(&0), b'J');
+  assert!(index_start < member_end);
+  assert!(member_end < len_63);
+  assert!(len_63 < index_end_set);
+  assert_eq!(index_end_set, index_end_shared);
+  assert_eq!(index_end_zset, index_end_shared);
+  assert_eq!(*index_end_set.last().unwrap_or(&0), b'J');
 }

@@ -115,11 +115,11 @@ pub use key::{
   SYS_VALKEY_GC_END, SYS_VALKEY_PREFIX_LI, SYS_VALKEY_PUBSUB, SYS_VALKEY_PUBSUB_END,
   SYS_VALKEY_SCRIPT, SYS_VALKEY_SCRIPT_END, SubTag, ValkeyType, chunk_key, counter_shard_key,
   counter_shard_of, counter_slot_key, db_end, db_prefix, gc_key, gc_queue_prefix, hash_data_end,
-  hash_data_start, hash_field_key, hash_index_key, hash_index_start, key_hash8, meta_db_end,
-  meta_db_prefix, meta_key, parse_gc_key, parse_meta_key, parse_phys_db_from_user_key,
+  hash_data_start, hash_field_key, hash_index_key, hash_index_start, index_end, key_hash8,
+  meta_db_end, meta_db_prefix, meta_key, parse_gc_key, parse_meta_key, parse_phys_db_from_user_key,
   parse_user_key_scope, parse_version_key, set_data_end, set_data_key, set_data_start,
-  set_index_end, set_index_key, set_index_seek_key, set_index_start, sub_key, tenant_end,
-  tenant_prefix, version_end, version_key_byte, version_start,
+  set_index_end, set_index_key, set_index_member_end, set_index_start, set_slot_len_key, sub_key,
+  tenant_end, tenant_prefix, version_end, version_key_byte, version_start,
 };
 pub use keyspace::ValkeyKeyspace;
 pub use meta::{
@@ -128,7 +128,9 @@ pub use meta::{
   STRING_ENC_INT64, STRING_INT64_BYTES, ValkeyMeta, decode_meta, encode_meta,
 };
 pub use phys_db::{DbSpace, PhysDb};
-pub use set::{SET_ENC_EXTERNAL, SET_ENC_INLINE, set_inline_decode};
+pub use set::{
+  SET_ENC_EXTERNAL, SET_ENC_INLINE, set_inline_decode, set_pos_decode, set_pos_encode,
+};
 pub use set_algebra::SET_BATCH_MAX;
 pub use set_scan::{
   SRandMember, SSCAN_DEFAULT_COUNT, SSCAN_MAX_COUNT, SScanCfg, SScanCursor, SScanPage,

@@ -2,26 +2,25 @@
 //!
 //! A small set keeps every member inside [`ValkeyMeta::ext_header`], so a full
 //! read costs one metadata `Get`. A larger set promotes once to one
-//! `SubTag::Data` membership row per member plus one `SubTag::Index` sampling
-//! row per member, salted by the container version and ordered by a uniformly
-//! mixed 64-bit rank. Each index row also carries its member bytes, so two
-//! members with the same rank and hash never share a row. A random `Seek` on
-//! that index reaches one member in O(1) regardless of the set size, which is
-//! what `SRANDMEMBER` and `SPOP` rely on. The cardinality stays inline in
-//! `ValkeyMeta::exact_len` until a writer conflict or the split threshold
-//! lazily promotes it to 64 `SubTag::Counter` shards.
+//! `SubTag::Data` membership row per member (storing the dense 8-byte position
+//! inside its hash slot), one `SubTag::Index` reverse row mapping
+//! `(slot, pos) -> member`, and per-slot exact cardinality rows at `I\xFF{slot}`.
+//! Sampling reads the 64 exact slot lengths in one batch, assigns uniform global
+//! sequence numbers across non-empty slots, and batch-fetches the reverse rows.
+//! The total cardinality stays inline in `ValkeyMeta::exact_len` until a writer
+//! conflict or the split threshold lazily promotes it to 64 `SubTag::Counter`
+//! shards.
 
 use anydb_base::WireReader;
 use anydb_kv::{KvClient, MutationEntry, TiKvTxn};
-use ihash::{HashSet, hash64};
+use ihash::HashSet;
 
 use crate::{
   Error, Result, ValkeyMeta, ValkeyStore, ValkeyType,
   key::{
-    INLINE_MAX_ITEMS, SubTag, key_hash8, parse_version_key, set_data_end, set_data_key,
-    set_data_start, set_index_end, set_index_key, set_index_seek_key, set_index_start,
+    COUNTER_SHARD_CNT, INLINE_MAX_ITEMS, counter_shard_of, set_data_end, set_data_key,
+    set_data_start, set_index_key, set_slot_len_key,
   },
-  rand::mix64,
   store::View,
   store_ctx::{ExpiredLi, MetaDst},
 };
@@ -32,11 +31,6 @@ pub const SET_ENC_INLINE: u8 = 0;
 pub const SET_ENC_EXTERNAL: u8 = 1;
 /// Rows read by one page of a full set sweep.
 pub(crate) const SET_SWEEP_PAGE: u32 = 1_024;
-/// Bytes of a sampling-index payload before the member: rank and hash.
-const SET_INDEX_MEMBER_OFF: usize = 16;
-
-/// Per-version salt derived from the globally unique container version.
-const SET_SALT_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
 
 /// Serialized byte count of the inline member sequence carried in `ext_header`.
 ///
@@ -94,16 +88,18 @@ pub fn set_inline_decode(raw: &[u8]) -> Result<Vec<Vec<u8>>> {
   Ok(out)
 }
 
-/// Deterministic sampling rank of one member inside one set version.
-///
-/// The per-version salt keeps the rank independent from the member bytes, so a
-/// rank does not expose the member or the ranks of related members. The value is
-/// recomputed on `SREM` and `SPOP`, which keeps the forward and reverse index
-/// mapping exact without a second stored copy.
+/// Encodes a slot-local position or slot cardinality in big-endian bytes.
 #[inline]
-pub(crate) fn set_member_rank(version: u64, member: &[u8]) -> [u8; 8] {
-  let salt = mix64(version ^ SET_SALT_SEED);
-  mix64(hash64(member) ^ salt).to_be_bytes()
+#[must_use]
+pub fn set_pos_encode(pos: u64) -> [u8; 8] {
+  pos.to_be_bytes()
+}
+
+/// Decodes a slot-local position or slot cardinality from big-endian bytes.
+#[inline]
+pub fn set_pos_decode(raw: &[u8]) -> Result<u64> {
+  let arr: [u8; 8] = raw.try_into().map_err(|_| Error::CorruptSet)?;
+  Ok(u64::from_be_bytes(arr))
 }
 
 /// Whether one metadata row is an inline set.
@@ -199,34 +195,14 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     set_data_key(self.tenant_id, self.phys_db.get(), version, member)
   }
 
-  /// Builds one set sampling-index row key from a member.
-  pub(crate) fn set_index_key_of_member(&self, version: u64, member: &[u8]) -> Vec<u8> {
-    let rank = set_member_rank(version, member);
-    let hash8 = key_hash8(member);
-    set_index_key(
-      self.tenant_id,
-      self.phys_db.get(),
-      version,
-      &rank,
-      &hash8,
-      member,
-    )
+  /// Builds one set reverse slot-position index row key.
+  pub(crate) fn set_index_key_of(&self, version: u64, slot: u8, pos: u64) -> Vec<u8> {
+    set_index_key(self.tenant_id, self.phys_db.get(), version, slot, pos)
   }
 
-  /// Recovers the member bytes carried by one sampling-index row key.
-  ///
-  /// The member lives only in the row key; the value is empty, so a set never
-  /// stores the same member twice.
-  pub(crate) fn set_index_member(row_key: &[u8]) -> Result<Vec<u8>> {
-    let parsed = parse_version_key(row_key).ok_or(Error::CorruptSet)?;
-    if parsed.sub_tag != SubTag::Index {
-      return Err(Error::CorruptSet);
-    }
-    parsed
-      .payload
-      .get(SET_INDEX_MEMBER_OFF..)
-      .map(<[u8]>::to_vec)
-      .ok_or(Error::CorruptSet)
+  /// Builds one set per-slot cardinality row key.
+  pub(crate) fn set_slot_len_key_of(&self, version: u64, slot: u8) -> Vec<u8> {
+    set_slot_len_key(self.tenant_id, self.phys_db.get(), version, slot)
   }
 
   /// Loads the metadata of an `*STORE` destination without a type check.
@@ -247,27 +223,69 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     Ok(meta_li.pop().flatten())
   }
 
-  /// Builds a random `Seek` point of one set sampling index.
-  pub(crate) fn set_index_seek_of(&self, version: u64, rank_be: &[u8; 8]) -> Vec<u8> {
-    set_index_seek_key(self.tenant_id, self.phys_db.get(), version, rank_be)
-  }
-
-  /// Builds the inclusive start of one set sampling index.
-  pub(crate) fn set_index_start_of(&self, version: u64) -> Vec<u8> {
-    set_index_start(self.tenant_id, self.phys_db.get(), version)
-  }
-
-  /// Builds the exclusive end of one set sampling index.
-  pub(crate) fn set_index_end_of(&self, version: u64) -> Vec<u8> {
-    set_index_end(self.tenant_id, self.phys_db.get(), version)
-  }
-
   /// Builds the half-open membership range of one set version.
   pub(crate) fn set_data_range(&self, version: u64) -> (Vec<u8>, Vec<u8>) {
     (
       set_data_start(self.tenant_id, self.phys_db.get(), version),
       set_data_end(self.tenant_id, self.phys_db.get(), version),
     )
+  }
+
+  /// Reads the slot-local positions of a batch of members.
+  pub(crate) async fn set_data_pos_li(
+    &self,
+    view: &View<'_, B>,
+    version: u64,
+    member_li: &[Vec<u8>],
+  ) -> Result<Vec<Option<u64>>> {
+    let key_li: Vec<Vec<u8>> = member_li
+      .iter()
+      .map(|member| self.set_data_key_of(version, member))
+      .collect();
+    let value_li = self.view_get_li(view, key_li).await?;
+    value_li
+      .into_iter()
+      .map(|raw| raw.map(|val| set_pos_decode(&val)).transpose())
+      .collect()
+  }
+
+  /// Reads the exact cardinalities of the requested set slots.
+  pub(crate) async fn set_slot_len_of_li(
+    &self,
+    view: &View<'_, B>,
+    version: u64,
+    slot_li: &[u8],
+  ) -> Result<Vec<u64>> {
+    if slot_li.is_empty() {
+      return Ok(Vec::new());
+    }
+    let key_li: Vec<Vec<u8>> = slot_li
+      .iter()
+      .map(|&slot| self.set_slot_len_key_of(version, slot))
+      .collect();
+    let value_li = self.view_get_li(view, key_li).await?;
+    value_li
+      .into_iter()
+      .map(|raw| match raw {
+        Some(val) => set_pos_decode(&val),
+        None => Ok(0),
+      })
+      .collect()
+  }
+
+  /// Reads all 64 exact slot cardinalities of one external set in one snapshot.
+  pub(crate) async fn set_all_slot_len(
+    &self,
+    view: &View<'_, B>,
+    version: u64,
+  ) -> Result<[u64; COUNTER_SHARD_CNT as usize]> {
+    let slot_li: Vec<u8> = (0..COUNTER_SHARD_CNT).collect();
+    let len_li = self.set_slot_len_of_li(view, version, &slot_li).await?;
+    let mut out = [0_u64; COUNTER_SHARD_CNT as usize];
+    for (dst, len) in out.iter_mut().zip(len_li) {
+      *dst = len;
+    }
+    Ok(out)
   }
 
   /// Reads the membership rows of a batch of members.
@@ -427,11 +445,23 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<()> {
     let version = self.next_version(txn, dst.old).await?;
+    let mut slot_len_li = [0_u64; COUNTER_SHARD_CNT as usize];
     for member in member_li {
+      let slot = counter_shard_of(member);
+      let slot_idx = usize::from(slot);
+      let pos = slot_len_li[slot_idx];
+      slot_len_li[slot_idx] = pos.checked_add(1).ok_or(Error::TooLarge)?;
       let data_key = self.set_data_key_of(version, member);
-      mutation_li.push(MutationEntry::put(&data_key, &[]));
-      let index_key = self.set_index_key_of_member(version, member);
-      mutation_li.push(MutationEntry::put(&index_key, &[]));
+      mutation_li.push(MutationEntry::put(&data_key, &set_pos_encode(pos)));
+      let index_key = self.set_index_key_of(version, slot, pos);
+      mutation_li.push(MutationEntry::put(&index_key, member));
+    }
+    for (slot_idx, &slot_len) in slot_len_li.iter().enumerate() {
+      if slot_len > 0 {
+        let slot = u8::try_from(slot_idx).map_err(|_| Error::TooLarge)?;
+        let len_key = self.set_slot_len_key_of(version, slot);
+        mutation_li.push(MutationEntry::put(&len_key, &set_pos_encode(slot_len)));
+      }
     }
     let meta = ValkeyMeta {
       kind: ValkeyType::Set,

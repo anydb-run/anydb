@@ -19,7 +19,7 @@ use crate::{
   AdaptiveCounter, CounterDelta, Error, Result, ValkeyMeta, ValkeyStore, ValkeyType, decode_meta,
   encode_meta,
   hash::{HashField, hash_inline_decode, hash_is_external},
-  key::{COUNTER_SHARD_CNT, counter_slot_key, hash_index_key, hash_index_start, set_index_end},
+  key::{COUNTER_SHARD_CNT, counter_slot_key, hash_index_key, hash_index_start, index_end},
   store::View,
 };
 
@@ -284,7 +284,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         .iter()
         .any(|deadline| *deadline == current.max_exptime.get());
       let start = hash_index_start(self.tenant_id, self.phys_db.get(), base.version);
-      let end = set_index_end(self.tenant_id, self.phys_db.get(), base.version);
+      let end = index_end(self.tenant_id, self.phys_db.get(), base.version);
       if touch_min {
         min = self
           .hash_bound_scan(view, &start, &end, &drop_set, false)

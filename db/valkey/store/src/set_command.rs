@@ -7,12 +7,13 @@
 //! a delete.
 
 use anydb_kv::{KvClient, MutationEntry};
-use ihash::{HashMap, HashSet, HashSetExt};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use crate::{
   Error, Result, ValkeyMeta, ValkeyStore,
-  key::counter_shard_of,
-  set::{set_inline_decode, set_is_inline, unique_member_li},
+  key::{COUNTER_SHARD_CNT, counter_shard_of},
+  set::{set_inline_decode, set_is_inline, set_pos_encode, unique_member_li},
+  set_algebra::SET_BATCH_MAX,
   store::View,
   store_ctx::{MetaDst, TxnCtx},
 };
@@ -212,24 +213,57 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         let row_li = self
           .set_member_row_li(ctx.view, meta.version, member_li)
           .await?;
-        let mut delta_by_slot: HashMap<u8, i64> = HashMap::default();
-        let mut cnt = 0_u64;
+        let mut new_member_li: Vec<&[u8]> = Vec::new();
+        let mut seen: HashSet<&[u8]> = HashSet::default();
         for (member, exists) in member_li.iter().zip(row_li) {
-          if exists {
-            continue;
+          if !exists && seen.insert(member.as_slice()) {
+            new_member_li.push(member.as_slice());
+          }
+        }
+        if new_member_li.is_empty() {
+          return Ok(0);
+        }
+        let mut slot_li: Vec<u8> = new_member_li
+          .iter()
+          .map(|member| counter_shard_of(member))
+          .collect();
+        slot_li.sort_unstable();
+        slot_li.dedup();
+        let cur_len_li = self
+          .set_slot_len_of_li(ctx.view, meta.version, &slot_li)
+          .await?;
+        let mut slot_len_li = [0_u64; COUNTER_SHARD_CNT as usize];
+        for (&slot, len) in slot_li.iter().zip(cur_len_li) {
+          let idx = usize::from(slot);
+          if let Some(cell) = slot_len_li.get_mut(idx) {
+            *cell = len;
+          }
+        }
+        let mut delta_by_slot: HashMap<u8, i64> = HashMap::with_capacity(slot_li.len());
+        let mut cnt = 0_u64;
+        for member in new_member_li {
+          let slot = counter_shard_of(member);
+          let idx = usize::from(slot);
+          let pos = slot_len_li.get(idx).copied().unwrap_or(0);
+          let next_pos = pos.checked_add(1).ok_or(Error::TooLarge)?;
+          if let Some(cell) = slot_len_li.get_mut(idx) {
+            *cell = next_pos;
           }
           let data_key = self.set_data_key_of(meta.version, member);
-          mutation_li.push(MutationEntry::put(&data_key, &[]));
-          let index_key = self.set_index_key_of_member(meta.version, member);
-          mutation_li.push(MutationEntry::put(&index_key, &[]));
-          *delta_by_slot.entry(counter_shard_of(member)).or_insert(0) += 1;
+          mutation_li.push(MutationEntry::put(&data_key, &set_pos_encode(pos)));
+          let index_key = self.set_index_key_of(meta.version, slot, pos);
+          mutation_li.push(MutationEntry::put(&index_key, member));
+          *delta_by_slot.entry(slot).or_insert(0) += 1;
           cnt += 1;
         }
-        if !delta_by_slot.is_empty() {
-          self
-            .counter_apply(ctx.view, key, meta, &delta_by_slot, mutation_li)
-            .await?;
+        for slot in slot_li {
+          let len = slot_len_li.get(usize::from(slot)).copied().unwrap_or(0);
+          let len_key = self.set_slot_len_key_of(meta.version, slot);
+          mutation_li.push(MutationEntry::put(&len_key, &set_pos_encode(len)));
         }
+        self
+          .counter_apply(ctx.view, key, meta, &delta_by_slot, mutation_li)
+          .await?;
         Ok(cnt)
       }
     }
@@ -272,27 +306,146 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       }
       return Ok(removed);
     }
-    let row_li = self
-      .set_member_row_li(ctx.view, meta.version, member_li)
+    let pos_li = self
+      .set_data_pos_li(ctx.view, meta.version, member_li)
       .await?;
-    let mut delta_by_slot: HashMap<u8, i64> = HashMap::default();
+    let mut by_slot: SlotRemMap<'_> = HashMap::default();
+    let mut seen: HashSet<&[u8]> = HashSet::default();
     let mut cnt = 0_u64;
-    for (member, exists) in member_li.iter().zip(row_li) {
-      if !exists {
+    for (member, pos) in member_li.iter().zip(pos_li) {
+      let Some(pos) = pos else {
+        continue;
+      };
+      if !seen.insert(member.as_slice()) {
         continue;
       }
-      let data_key = self.set_data_key_of(meta.version, member);
-      mutation_li.push(MutationEntry::delete(&data_key));
-      let index_key = self.set_index_key_of_member(meta.version, member);
-      mutation_li.push(MutationEntry::delete(&index_key));
-      *delta_by_slot.entry(counter_shard_of(member)).or_insert(0) -= 1;
+      by_slot
+        .entry(counter_shard_of(member))
+        .or_default()
+        .push((member.as_slice(), pos));
       cnt += 1;
     }
-    if !delta_by_slot.is_empty() {
-      self
-        .counter_apply(ctx.view, key, meta, &delta_by_slot, mutation_li)
-        .await?;
+    if by_slot.is_empty() {
+      return Ok(0);
     }
+    let mut slot_li: Vec<u8> = by_slot.keys().copied().collect();
+    slot_li.sort_unstable();
+    let cur_len_li = self
+      .set_slot_len_of_li(ctx.view, meta.version, &slot_li)
+      .await?;
+    let mut plan_li: Vec<SlotRemovePlan<'_>> = Vec::with_capacity(slot_li.len());
+    let mut tail_fetch_li: Vec<(u8, u64)> = Vec::new();
+    for (slot, cur_len) in slot_li.into_iter().zip(cur_len_li) {
+      let rem_li = by_slot.remove(&slot).unwrap_or_default();
+      let plan = build_slot_remove_plan(slot, cur_len, rem_li)?;
+      for &tail_pos in &plan.tail_keep_pos_li {
+        tail_fetch_li.push((slot, tail_pos));
+      }
+      plan_li.push(plan);
+    }
+    let mut tail_member_li: Vec<Vec<u8>> = Vec::with_capacity(tail_fetch_li.len());
+    for chunk in tail_fetch_li.chunks(SET_BATCH_MAX) {
+      let key_li: Vec<Vec<u8>> = chunk
+        .iter()
+        .map(|&(slot, pos)| self.set_index_key_of(meta.version, slot, pos))
+        .collect();
+      let raw_li = self.view_get_li(ctx.view, key_li).await?;
+      for raw in raw_li {
+        tail_member_li.push(raw.ok_or(Error::CorruptSet)?);
+      }
+    }
+    let mut tail_iter = tail_member_li.into_iter();
+    let mut delta_by_slot: HashMap<u8, i64> = HashMap::with_capacity(plan_li.len());
+    for plan in plan_li {
+      let rem_cnt = i64::try_from(plan.rem_li.len()).map_err(|_| Error::TooLarge)?;
+      for (member, _) in plan.rem_li {
+        let data_key = self.set_data_key_of(meta.version, member);
+        mutation_li.push(MutationEntry::delete(&data_key));
+      }
+      for pos in plan.tail_rem_li {
+        let index_key = self.set_index_key_of(meta.version, plan.slot, pos);
+        mutation_li.push(MutationEntry::delete(&index_key));
+      }
+      for (hole, tail_pos) in plan.hole_li.into_iter().zip(plan.tail_keep_pos_li) {
+        let tail_member = tail_iter.next().ok_or(Error::CorruptSet)?;
+        let tail_data_key = self.set_data_key_of(meta.version, &tail_member);
+        mutation_li.push(MutationEntry::put(&tail_data_key, &set_pos_encode(hole)));
+        let hole_index_key = self.set_index_key_of(meta.version, plan.slot, hole);
+        mutation_li.push(MutationEntry::put(&hole_index_key, &tail_member));
+        let tail_index_key = self.set_index_key_of(meta.version, plan.slot, tail_pos);
+        mutation_li.push(MutationEntry::delete(&tail_index_key));
+      }
+      let len_key = self.set_slot_len_key_of(meta.version, plan.slot);
+      if plan.new_len == 0 {
+        mutation_li.push(MutationEntry::delete(&len_key));
+      } else {
+        mutation_li.push(MutationEntry::put(&len_key, &set_pos_encode(plan.new_len)));
+      }
+      delta_by_slot.insert(plan.slot, -rem_cnt);
+    }
+    self
+      .counter_apply(ctx.view, key, meta, &delta_by_slot, mutation_li)
+      .await?;
     Ok(cnt)
   }
+}
+
+/// Member bytes and slot-local position of one pending removal.
+type SlotRemEntry<'a> = (&'a [u8], u64);
+/// Pending removals grouped by hash slot.
+type SlotRemMap<'a> = HashMap<u8, Vec<SlotRemEntry<'a>>>;
+
+/// Swap-with-tail removal plan for one external set slot.
+struct SlotRemovePlan<'a> {
+  slot: u8,
+  new_len: u64,
+  rem_li: Vec<SlotRemEntry<'a>>,
+  hole_li: Vec<u64>,
+  tail_rem_li: Vec<u64>,
+  tail_keep_pos_li: Vec<u64>,
+}
+
+/// Computes the swap-with-tail plan for one slot, validating all positions.
+fn build_slot_remove_plan<'a>(
+  slot: u8,
+  cur_len: u64,
+  rem_li: Vec<SlotRemEntry<'a>>,
+) -> Result<SlotRemovePlan<'a>> {
+  let rem_cnt = u64::try_from(rem_li.len()).map_err(|_| Error::TooLarge)?;
+  if rem_cnt > cur_len {
+    return Err(Error::CorruptSet);
+  }
+  let new_len = cur_len - rem_cnt;
+  let mut hole_li = Vec::new();
+  let mut tail_rem_li = Vec::new();
+  let mut tail_rem_set: HashSet<u64> = HashSet::default();
+  for &(_, pos) in &rem_li {
+    if pos >= cur_len {
+      return Err(Error::CorruptSet);
+    }
+    if pos < new_len {
+      hole_li.push(pos);
+    } else {
+      tail_rem_li.push(pos);
+      tail_rem_set.insert(pos);
+    }
+  }
+  hole_li.sort_unstable();
+  let mut tail_keep_pos_li = Vec::with_capacity(hole_li.len());
+  for pos in new_len..cur_len {
+    if !tail_rem_set.contains(&pos) {
+      tail_keep_pos_li.push(pos);
+    }
+  }
+  if tail_keep_pos_li.len() != hole_li.len() {
+    return Err(Error::CorruptSet);
+  }
+  Ok(SlotRemovePlan {
+    slot,
+    new_len,
+    rem_li,
+    hole_li,
+    tail_rem_li,
+    tail_keep_pos_li,
+  })
 }

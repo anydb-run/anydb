@@ -21,7 +21,7 @@ use zerocopy::{
 
 use crate::{
   Error, Result, ValkeyMeta,
-  key::{ByteRange, INLINE_MAX_ITEMS, SubTag, chunk_end, set_index_end, sub_key},
+  key::{ByteRange, INLINE_MAX_ITEMS, SubTag, chunk_end, index_end, sub_key},
   phys_db::PhysDb,
 };
 
@@ -452,7 +452,7 @@ pub fn zset_index_start(tenant_id: TenantId, phys: PhysDb, version: u64) -> Vec<
 /// Builds the exclusive end of the score-order index of one version.
 #[must_use]
 pub fn zset_index_end(tenant_id: TenantId, phys: PhysDb, version: u64) -> Vec<u8> {
-  set_index_end(tenant_id, phys, version)
+  index_end(tenant_id, phys, version)
 }
 
 /// Builds the inclusive start of the primary rows of one version.
