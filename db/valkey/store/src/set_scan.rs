@@ -165,9 +165,6 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       self.finish_txn(txn, mutation_li).await?;
       return Ok(empty_rand(count));
     };
-    if meta.owns_external_rows() && meta.len_mode != 0 {
-      self.share_meta(key, &mut mutation_li);
-    }
     let mut state = self.set_sample_seed(&view, &meta);
     let ctx = TxnCtx {
       txn: &txn,

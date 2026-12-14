@@ -376,9 +376,6 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         }
       }
     }
-    if (added > 0 || changed > 0) && meta.len_mode != 0 {
-      self.share_meta(key, mutation_li);
-    }
     let remain = if added > 0 || changed > 0 {
       self
         .counter_apply(view, key, meta, &delta_by_slot, mutation_li)
@@ -484,9 +481,6 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     }
     let mut rebalance = false;
     if removed > 0 {
-      if meta.len_mode != 0 {
-        self.share_meta(key, mutation_li);
-      }
       let remain = self
         .counter_apply(view, key, meta, &delta_by_slot, mutation_li)
         .await?;

@@ -8,15 +8,16 @@
 
 use core::{result::Result as CoreResult, slice};
 
-use anydb_kv::{KvClient, MutationEntry, ReadMode, TiKvTxn};
+use anydb_kv::{KvClient, MutOp, MutationEntry, ReadMode, TiKvTxn};
 
 use crate::{
   DbFence, DbMapLease, Error, NoHook, Result, TxnHook, ValkeyMeta, ValkeyStore, ValkeyType,
+  counter::is_sharded_counter_container,
   encode_meta,
   gc::GcTask,
   key::{
-    STRING_CHUNK_BYTES, STRING_MAX_BYTES, SYS_VALKEY_GC, SYS_VALKEY_PREFIX_LI, chunk_key, meta_key,
-    parse_gc_key, parse_user_key_scope,
+    COUNTER_SHARD_CNT, STRING_CHUNK_BYTES, STRING_MAX_BYTES, SYS_VALKEY_GC, SYS_VALKEY_PREFIX_LI,
+    chunk_key, counter_slot_key, meta_key, parse_gc_key, parse_user_key_scope,
   },
   meta::{STRING_ENC_CHUNKED, STRING_ENC_INLINE, STRING_ENC_INT64},
   number::parse_i64,
@@ -89,7 +90,17 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<()> {
     let meta_key = meta_key(self.tenant_id, phys, key);
-    mutation_li.push(MutationEntry::delete(&meta_key));
+    match mutation_li
+      .iter_mut()
+      .rev()
+      .find(|entry| entry.key == meta_key)
+    {
+      Some(entry) => {
+        entry.op = MutOp::Delete;
+        entry.value.clear();
+      }
+      None => mutation_li.push(MutationEntry::delete(&meta_key)),
+    }
     self.push_gc_db(phys, meta, mutation_li).await
   }
 
@@ -116,6 +127,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     if !meta.owns_external_rows() {
       return Ok(());
     }
+    self.push_counter_retire(phys, meta, mutation_li);
     if meta.kind == ValkeyType::Stream {
       let view = self.snapshot_view().await?;
       self
@@ -123,6 +135,29 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         .await?;
     }
     self.push_gc_task_db(phys, meta.version, self.gc_enqueue_ts(), mutation_li)
+  }
+
+  /// Deletes every counter shard of a retiring sharded container so concurrent
+  /// slot writers cannot strand rows under a deleted or replaced version.
+  fn push_counter_retire(
+    &self,
+    phys: PhysDb,
+    meta: &ValkeyMeta,
+    mutation_li: &mut Vec<MutationEntry>,
+  ) {
+    if !is_sharded_counter_container(meta) {
+      return;
+    }
+    for slot in 0..COUNTER_SHARD_CNT {
+      let slot_key = counter_slot_key(self.tenant_id, phys, meta.version, slot);
+      match mutation_li.iter_mut().find(|entry| entry.key == slot_key) {
+        Some(entry) => {
+          entry.op = MutOp::Delete;
+          entry.value.clear();
+        }
+        None => mutation_li.push(MutationEntry::delete(&slot_key)),
+      }
+    }
   }
 
   /// Appends the GC task of one explicit container version.

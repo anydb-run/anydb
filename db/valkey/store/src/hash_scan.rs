@@ -161,12 +161,6 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       return Ok(empty_rand(cfg));
     };
     let now = self.now_ms(&view);
-    // Sampling prunes expired rows and counter credit without rewriting the
-    // sharded metadata row, so pin it under a shared lock to conflict with a
-    // concurrent container delete.
-    if meta.owns_external_rows() && meta.len_mode != 0 {
-      self.share_meta(key, &mut mutation_li);
-    }
     let ctx = HashViewCtx {
       txn: &txn,
       view: &view,
@@ -670,9 +664,6 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       }
     }
     if !delta_by_slot.is_empty() {
-      if ctx.meta.len_mode != 0 {
-        self.share_meta(ctx.key, mutation_li);
-      }
       self
         .counter_apply(ctx.view, ctx.key, ctx.meta, &delta_by_slot, mutation_li)
         .await?;

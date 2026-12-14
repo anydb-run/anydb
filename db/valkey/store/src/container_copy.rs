@@ -95,6 +95,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     // copied page by page in bounded transactions; the target metadata row is
     // written last, so no reader ever observes a half-copied container.
     if src_meta.owns_external_rows() {
+      let src_slots_before = self.sharded_counter_snapshot(&view, &src_meta).await?;
       let stream_plan = if src_meta.kind == ValkeyType::Stream {
         Some(
           self
@@ -151,9 +152,15 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       let check_dst = check_li.pop().flatten();
       let check_src = check_li.pop().flatten();
       // The copied rows belong to the exact source metadata read above; any
-      // change to its version, length, TTL or inline header makes the copy a
-      // stale snapshot and must be rejected.
-      let source_changed = check_src.as_ref() != Some(&src_meta);
+      // change to its version, length, TTL, sharded counter slots or inline
+      // header makes the copy a stale snapshot and must be rejected.
+      let mut source_changed = check_src.as_ref() != Some(&src_meta);
+      if !source_changed && src_slots_before.is_some() {
+        let src_slots_after = self
+          .sharded_counter_snapshot(&commit_view, &src_meta)
+          .await?;
+        source_changed = src_slots_after != src_slots_before;
+      }
       if check_dst.is_some() && !replace {
         self
           .reclaim_relocated(self.phys_db.get(), version, stream_plan.as_ref())
@@ -342,6 +349,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let mut copied = src_meta.clone();
     copied.version = version;
     if src_meta.owns_external_rows() {
+      let src_slots_before = self.sharded_counter_snapshot(&view, &src_meta).await?;
       let stream_plan = if src_meta.kind == ValkeyType::Stream {
         Some(
           self
@@ -404,7 +412,13 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
           .push_drop_db(dst_phys, dst, meta, &mut mutation_li)
           .await?;
       }
-      let source_changed = check_src.as_ref() != Some(&src_meta);
+      let mut source_changed = check_src.as_ref() != Some(&src_meta);
+      if !source_changed && src_slots_before.is_some() {
+        let src_slots_after = self
+          .sharded_counter_snapshot(&commit_view, &src_meta)
+          .await?;
+        source_changed = src_slots_after != src_slots_before;
+      }
       if check_dst.is_some() && !replace {
         self
           .reclaim_relocated(dst_phys, version, stream_plan.as_ref())

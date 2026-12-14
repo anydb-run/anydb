@@ -261,9 +261,6 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       return Ok(vec![-2; field_li.len()]);
     };
     let now = self.now_ms(&view);
-    if meta.owns_external_rows() && meta.len_mode != 0 {
-      self.share_meta(key, &mut mutation_li);
-    }
     let ctx = HashViewCtx {
       txn: &txn,
       view: &view,
@@ -312,9 +309,6 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         .await?;
       return Ok(vec![-2; field_li.len()]);
     };
-    if meta.owns_external_rows() && meta.len_mode != 0 {
-      self.share_meta(key, &mut mutation_li);
-    }
     let ctx = HashViewCtx {
       txn: &txn,
       view: &view,

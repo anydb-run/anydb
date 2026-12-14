@@ -18,7 +18,7 @@ use crate::{
     HashField, HashViewCtx, field_position, field_position_map, hash_inline_decode,
     hash_inline_live, hash_is_inline, hash_live, hash_row_expire, unique_field_li,
   },
-  hash_meta::{hash_has_deadline, hash_meta_decode},
+  hash_meta::{HASH_FLAG_TTL, hash_has_deadline, hash_meta_decode},
   key::KeyValue,
   number::{format_float, normalize_zero, parse_f64, parse_i64},
   store::{View, pair_last_index_li},
@@ -47,12 +47,6 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let view = View::Txn(&txn);
     let mut mutation_li = Vec::new();
     let meta = self.hash_load_view(&view, key, &mut mutation_li).await?;
-    if meta
-      .as_ref()
-      .is_some_and(|meta| meta.owns_external_rows() && meta.len_mode != 0)
-    {
-      self.share_meta(key, &mut mutation_li);
-    }
     let now = self.now_ms(&view);
     let new_cnt = match &meta {
       None => {
@@ -254,12 +248,6 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let view = View::Txn(&txn);
     let mut mutation_li = Vec::new();
     let meta = self.hash_load_view(&view, key, &mut mutation_li).await?;
-    if meta
-      .as_ref()
-      .is_some_and(|meta| meta.owns_external_rows() && meta.len_mode != 0)
-    {
-      self.share_meta(key, &mut mutation_li);
-    }
     let now = self.now_ms(&view);
     let applied = match &meta {
       None => {
@@ -367,9 +355,6 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         .map(|()| 0)
         .map_err(E::from);
     };
-    if meta.owns_external_rows() && meta.len_mode != 0 {
-      self.share_meta(key, &mut mutation_li);
-    }
     let now = self.now_ms(&view);
     let mut requested: HashSet<&[u8]> = HashSet::default();
     for field in field_li {
@@ -417,12 +402,6 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let view = View::Txn(&txn);
     let mut mutation_li = Vec::new();
     let meta = self.hash_load_view(&view, key, &mut mutation_li).await?;
-    if meta
-      .as_ref()
-      .is_some_and(|meta| meta.owns_external_rows() && meta.len_mode != 0)
-    {
-      self.share_meta(key, &mut mutation_li);
-    }
     let now = self.now_ms(&view);
     let next = match &meta {
       None => {
@@ -524,12 +503,6 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let view = View::Txn(&txn);
     let mut mutation_li = Vec::new();
     let meta = self.hash_load_view(&view, key, &mut mutation_li).await?;
-    if meta
-      .as_ref()
-      .is_some_and(|meta| meta.owns_external_rows() && meta.len_mode != 0)
-    {
-      self.share_meta(key, &mut mutation_li);
-    }
     let now = self.now_ms(&view);
     let next = match &meta {
       None => {
@@ -648,9 +621,13 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     } else {
       let record = hash_meta_decode(&meta)?;
       let total = self.counter_total(&view, &meta).await?;
-      // A persistent count that covers every stored row, or a smallest deadline
-      // still in the future, proves that no field expired: the answer is O(1).
-      if record.persist_cnt.get() >= total || record.min_exptime.get() > now {
+      // A sharded hash without TTL flags, a persistent count that covers every
+      // stored row, or a smallest deadline still in the future proves that no
+      // field expired: the answer is O(1).
+      if (meta.len_mode != 0 && record.flag & HASH_FLAG_TTL == 0)
+        || record.persist_cnt.get() >= total
+        || record.min_exptime.get() > now
+      {
         total
       } else {
         let expired = self.hash_expired_cnt(&view, meta.version, now).await?;
@@ -717,9 +694,6 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       }
       live
     } else {
-      if meta.len_mode != 0 {
-        self.share_meta(key, &mut mutation_li);
-      }
       let scan = self
         .hash_live_scan(&view, &meta, now, &mut mutation_li)
         .await?;
