@@ -34,6 +34,51 @@ pub fn parse_db_key(key: &[u8]) -> Option<(u64, u64)> {
   ))
 }
 
+/// Key of one unique database-name index row:
+/// `SYS_META_DB('N', tenant, normalized_name)`.
+///
+/// Encodes the full dialect-normalized byte string without hashing so two
+/// distinct database names can never collide on a hash digest.
+pub fn db_name_key(tenant_id: u64, normalized_name: &str) -> Vec<u8> {
+  let mut out = table_prefix_with(SYS_META_DB, 1 + ID_LEN + normalized_name.len());
+  out.push(DB_NAME_TAG);
+  push_u64(&mut out, tenant_id);
+  out.extend_from_slice(normalized_name.as_bytes());
+  out
+}
+
+/// Prefix covering every database-name index row of one tenant.
+pub fn db_name_tenant_prefix(tenant_id: u64) -> Vec<u8> {
+  let mut out = table_prefix_with(SYS_META_DB, 1 + ID_LEN);
+  out.push(DB_NAME_TAG);
+  push_u64(&mut out, tenant_id);
+  out
+}
+
+/// Parses one database-name index key into `(tenant_id, normalized_name)`.
+pub fn parse_db_name_key(key: &[u8]) -> Option<(u64, &str)> {
+  let raw = strip_table_prefix(key, SYS_META_DB)?;
+  if raw.len() < 1 + ID_LEN || raw.first() != Some(&DB_NAME_TAG) {
+    return None;
+  }
+  let tenant_id = read_u64(raw.get(1..1 + ID_LEN)?)?;
+  let name = str::from_utf8(raw.get(1 + ID_LEN..)?).ok()?;
+  Some((tenant_id, name))
+}
+
+/// Key of one reverse normalized-name row: `SYS_META_DB('M', tenant, db)`.
+///
+/// Written only when a dialect stores a display name that differs from its
+/// normalized uniqueness key, allowing `delete_database_ts` and
+/// `rename_database` to locate the exact `db_name_key` from `(tenant, db)`.
+pub fn db_norm_key(tenant_id: u64, db_id: u64) -> Vec<u8> {
+  let mut out = table_prefix_with(SYS_META_DB, 1 + ID_LEN * 2);
+  out.push(DB_NORM_TAG);
+  push_u64(&mut out, tenant_id);
+  push_u64(&mut out, db_id);
+  out
+}
+
 /// Key of one schema row: `SYS_META_SCHEMA(tenant, db, schema)`.
 pub fn schema_key(tenant_id: u64, db_id: u64, schema_id: u64) -> Vec<u8> {
   let mut out = table_prefix_with(SYS_META_SCHEMA, ID_LEN * 3);

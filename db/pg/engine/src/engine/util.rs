@@ -31,6 +31,29 @@ pub(crate) fn overload_match_score(actual_li: &[SqlType], target_li: &[SqlType])
   Some(score)
 }
 
+/// Maximum byte length of one PostgreSQL identifier (`NAMEDATALEN - 1`).
+pub const PG_MAX_IDENT_LEN: usize = 63;
+
+/// Normalizes one PostgreSQL database name to its canonical storage slice.
+///
+/// Unquoted SQL identifiers are already lowercased by `anydb_pg_parser`, while
+/// quoted identifiers keep their declared case. Engine-level normalization
+/// therefore preserves case and truncates to `NAMEDATALEN - 1` bytes on a
+/// valid UTF-8 boundary.
+#[inline]
+#[must_use]
+pub fn normalize_db_name(name: &str) -> &str {
+  let raw = name.as_bytes();
+  if raw.len() <= PG_MAX_IDENT_LEN {
+    return name;
+  }
+  let mut end = PG_MAX_IDENT_LEN;
+  while end > 0 && !name.is_char_boundary(end) {
+    end -= 1;
+  }
+  &name[..end]
+}
+
 /// Derives a stable non-zero identifier from a namespace and a name.
 #[inline]
 pub fn seed_id(namespace: &str, name: &str) -> u64 {

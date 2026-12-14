@@ -67,6 +67,11 @@ impl TenantCatalog {
       .retain(|(tenant, db, _), _| *tenant != tenant_id || *db != db_id);
   }
 
+  /// Updates one resident database descriptor after a catalog rename.
+  pub fn rename_database(&mut self, tenant_id: TenantId, meta: DatabaseMeta) {
+    self.insert_database_meta(tenant_id, meta);
+  }
+
   /// Evicts one database and every object row it owns.
   pub(crate) fn evict_db(&mut self, tenant_id: TenantId, db_id: DatabaseId) {
     self.remove_db_rows(tenant_id, db_id);

@@ -3,6 +3,7 @@
 mod acl;
 mod acl_types;
 mod catalog_view;
+mod database;
 mod directory;
 mod directory_db;
 mod id;
@@ -43,8 +44,9 @@ use anydb_base::{
 };
 use anydb_catalog::{
   AdvisoryLockManager, CancelReason, Catalog, CatalogInvalidation, ColumnMeta, ConstraintMeta,
-  DatabaseMeta, EnumTypeMeta, FIRST_USER_OID, IndexMeta, MeshLockWake, MetaKind, ReplicaIdentity,
-  SchemaFence, SchemaValidator, TableExtList, TableMeta, TenantPolicy,
+  DatabaseMeta, EnumTypeMeta, Error as CatalogError, FIRST_USER_OID, IndexMeta, MeshLockWake,
+  MetaKind, RenameDatabaseReq, ReplicaIdentity, SchemaFence, SchemaValidator, TableExtList,
+  TableMeta, TenantPolicy, is_cas_conflict,
 };
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, GcQueue, GcTask};
 use anydb_exec::AutoIdCache;
@@ -78,7 +80,7 @@ use hio_sync::{AbortSource, AbortToken, Notify};
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashSet, hash64};
 pub use invalidation::RuntimeInvalidation;
-pub use util::seed_id;
+pub use util::{normalize_db_name, seed_id};
 pub(crate) use util::{overload_match_score, seed_oid};
 
 use crate::{

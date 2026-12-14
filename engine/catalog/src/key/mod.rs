@@ -14,6 +14,8 @@
 mod coord;
 mod meta;
 
+use core::str;
+
 use anydb_base::{KeyBound, KeyRange};
 use anydb_tuple::{ID_LEN, PREFIX_LEN, TABLE_PREFIX, decode_i64, encode_i64, push_record_prefix};
 pub use coord::*;
@@ -227,6 +229,10 @@ pub const FIRST_USER_OID: u32 = 16_384;
 
 /// Marker byte of one database row inside `SYS_META_DB`.
 const DB_ROW_TAG: u8 = b'D';
+/// Marker byte of one unique database-name index row inside `SYS_META_DB`.
+const DB_NAME_TAG: u8 = b'N';
+/// Marker byte of one reverse normalized-name row inside `SYS_META_DB`.
+const DB_NORM_TAG: u8 = b'M';
 /// Marker byte of one `SYS_GC_LEASE` row.
 const GC_LEASE_ROW_TAG: u8 = b'l';
 /// Marker byte of one `SYS_DDL_LEASE` shard row.

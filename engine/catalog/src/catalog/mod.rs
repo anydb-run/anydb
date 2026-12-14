@@ -15,6 +15,7 @@ use anydb_base::{
 };
 use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
+use hipstr::LocalHipStr;
 
 use crate::{
   cache::{CachedTable, CatalogCache, CatalogInvalidation},
@@ -22,12 +23,13 @@ use crate::{
   key::{
     FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, META_OBJECT_TABLE_END, SYS_META_VIEW,
     advisory_lock_key, advisory_lock_prefix, advisory_lock_table_prefix, cancel_signal_key,
-    cancel_signal_prefix, db_key, db_tenant_prefix, ddl_shard_lease_key, gc_lease_key, is_user_oid,
-    meta_object_db_prefix, meta_object_key, meta_object_schema_prefix, node_lease_key,
-    node_lease_prefix, obj_db_prefix, obj_key, oid_db_prefix, oid_key, oid_value,
-    parse_advisory_lock_key, parse_cancel_signal_key, parse_meta_object_key, parse_schema_key,
-    repl_slot_prefix, repl_snapshot_prefix, schema_db_prefix, schema_diff_db_prefix,
-    schema_diff_prefix, schema_key, schema_ver_key, sub_lease_key,
+    cancel_signal_prefix, db_key, db_name_key, db_norm_key, db_tenant_prefix,
+    ddl_shard_lease_key, gc_lease_key, is_user_oid, meta_object_db_prefix, meta_object_key,
+    meta_object_schema_prefix, node_lease_key, node_lease_prefix, obj_db_prefix, obj_key,
+    oid_db_prefix, oid_key, oid_value, parse_advisory_lock_key, parse_cancel_signal_key,
+    parse_meta_object_key, parse_schema_key, repl_slot_prefix, repl_snapshot_prefix,
+    schema_db_prefix, schema_diff_db_prefix, schema_diff_prefix, schema_key, schema_ver_key,
+    sub_lease_key,
   },
   lease::{AdvisoryLock, AdvisoryLockId, CancelSignal, DdlLease, GcLease, NodeLease, SubLease},
   model::{
@@ -53,6 +55,7 @@ pub struct Catalog<B: KvClient> {
   cache: CatalogCache,
 }
 
+pub use database::RenameDatabaseReq;
 mod cancel;
 mod coordination;
 mod database;
@@ -93,18 +96,31 @@ impl<B: KvClient> Catalog<B> {
 
   /// Reads one logical key at an existing snapshot.
   async fn get_at(&self, key: &[u8], ts: u64, budget: TimeoutBudget) -> Result<Option<Vec<u8>>> {
-    let got = self
-      .backend
-      .get(GetReq {
-        key_li: vec![key.to_vec()],
-        ts,
-        mode: ReadMode::Leader,
-        budget,
-        now: Instant::now(),
-        request_source: Some(REQUEST_SOURCE.into()),
-      })
-      .await?;
+    let got = self.get_li_at(&[key], ts, budget).await?;
     Ok(got.into_iter().next().flatten())
+  }
+
+  /// Batch-reads a slice of logical keys at one existing snapshot.
+  async fn get_li_at(
+    &self,
+    key_li: &[&[u8]],
+    ts: u64,
+    budget: TimeoutBudget,
+  ) -> Result<Vec<Option<Vec<u8>>>> {
+    let raw_key_li = key_li.iter().map(|key| (*key).to_vec()).collect();
+    Ok(
+      self
+        .backend
+        .get(GetReq {
+          key_li: raw_key_li,
+          ts,
+          mode: ReadMode::Leader,
+          budget,
+          now: Instant::now(),
+          request_source: Some(REQUEST_SOURCE.into()),
+        })
+        .await?,
+    )
   }
 
   /// Writes one logical key through a one-key TiKV transaction.

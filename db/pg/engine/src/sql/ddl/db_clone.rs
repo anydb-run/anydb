@@ -16,7 +16,7 @@ use super::{
   routine::persist_routine_obj,
 };
 use crate::{
-  engine::{SequenceEntry, auto_id_key_for_column},
+  engine::{SequenceEntry, auto_id_key_for_column, normalize_db_name},
   sql::{dml_host::scan::scan_table_all, exec_bridge::row_handle_for_insert},
   tier2::copy_acl,
 };
@@ -692,21 +692,33 @@ async fn clone_routine_li<B: KvClient>(
   Ok(())
 }
 
-/// Resolves one database by name, populating the tenant database index when cold.
+/// Resolves one database by name via at most two catalog point lookups.
 pub(super) async fn resolve_database_id<B: KvClient>(
   engine: &EngineCtx<B>,
   tenant_id: TenantId,
   name: &str,
   budget: TimeoutBudget,
 ) -> PgResult<Option<DatabaseId>> {
-  // A `Database`/`Tenant`/`All` invalidation keeps the resident name index
-  // readable but drops the residency mark. Refresh the whole tenant list first,
-  // so a renamed or removed database never resolves through a stale entry.
-  engine
-    .ensure_tenant_dbs_loaded(tenant_id, budget)
+  let normalized = normalize_db_name(name);
+  if let Some(meta) = engine
+    .catalog
+    .kv
+    .get_database_by_name(tenant_id, normalized, budget)
     .await
-    .map_err(engine_diag)?;
-  Ok(engine.catalog.dir.borrow().database(tenant_id, name))
+    .map_err(|err| engine_diag(err.into()))?
+  {
+    engine
+      .catalog
+      .dir
+      .borrow_mut()
+      .insert_database_meta(tenant_id, meta.clone());
+    return Ok(Some(meta.db_id));
+  }
+  let mut dir = engine.catalog.dir.borrow_mut();
+  if let Some(stale_id) = dir.database(tenant_id, normalized) {
+    dir.evict_db(tenant_id, stale_id);
+  }
+  Ok(None)
 }
 
 /// Ensures `tenant_store` has a role record using the engine kind constant.

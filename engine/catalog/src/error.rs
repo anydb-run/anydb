@@ -9,6 +9,8 @@ use anydb_base::{
 };
 use thiserror::Error;
 
+const SQLSTATE_DUPLICATE_DATABASE: &str = "42P04";
+
 /// Result alias carrying [`Error`].
 pub type Result<T> = result::Result<T, Error>;
 
@@ -75,6 +77,15 @@ pub enum Error {
     tenant_max: u32,
   },
 
+  /// A database name is already taken inside the same tenant namespace.
+  #[error("database \"{name}\" already exists in tenant {tenant_id}")]
+  DatabaseExists {
+    /// Tenant owning the namespace.
+    tenant_id: TenantId,
+    /// Requested database name.
+    name: String,
+  },
+
   /// A table or object targets a database row that does not exist.
   #[error("database {db_id} does not exist in tenant {tenant_id}")]
   DatabaseNotFound {
@@ -137,6 +148,7 @@ impl Error {
         SQLSTATE_INVALID_PARAMETER_VALUE
       }
       Self::DatabaseNotFound { .. } | Self::SchemaNotFound { .. } => SQLSTATE_UNDEFINED_OBJECT,
+      Self::DatabaseExists { .. } => SQLSTATE_DUPLICATE_DATABASE,
       Self::FenceTableMissing(_) => SQLSTATE_UNDEFINED_TABLE,
       Self::SchemaFence { .. } | Self::SchemaLeaseExpired { .. } => SQLSTATE_SERIALIZATION_FAILURE,
       Self::Kv(err) => err.sqlstate(),
@@ -184,6 +196,7 @@ impl From<Error> for anydb_base::Error {
         Self::LimitExceeded("connection limit exceeds tenant limit")
       }
       Error::DatabaseNotFound { .. } => Self::UndefinedTable("database"),
+      Error::DatabaseExists { .. } => Self::Catalog("database already exists"),
       Error::SchemaNotFound { .. } => Self::Catalog("schema not found"),
       Error::SchemaFence { .. } | Error::SchemaLeaseExpired { .. } => Self::Conflict,
       Error::FenceTableMissing(_) => Self::UndefinedTable("table"),

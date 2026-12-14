@@ -1,8 +1,34 @@
 //! Free helpers shared by the MariaDB engine and its executors.
 
+use std::borrow::Cow;
+
 use anydb_base::IndexId;
 
 use super::*;
+
+/// Engine-wide `lower_case_table_names` default (`0` preserves case).
+pub const MARIADB_LOWER_CASE_TABLE_NAMES: u8 = 0;
+
+/// Normalizes a MariaDB database name using the engine default policy.
+#[inline]
+#[must_use]
+pub fn normalize_db_name(name: &str) -> Cow<'_, str> {
+  normalize_db_name_with_mode(name, MARIADB_LOWER_CASE_TABLE_NAMES)
+}
+
+/// Normalizes a MariaDB database name under an explicit `lower_case_table_names` mode.
+///
+/// Mode `0` preserves declared byte case; modes `1` and `2` fold ASCII
+/// uppercase letters to lowercase for case-insensitive lookup and uniqueness.
+#[inline]
+#[must_use]
+pub fn normalize_db_name_with_mode(name: &str, lower_case_table_names: u8) -> Cow<'_, str> {
+  if lower_case_table_names == 0 {
+    Cow::Borrowed(name)
+  } else {
+    Cow::Owned(name.to_ascii_lowercase())
+  }
+}
 
 pub(super) fn catalog_err(err: CatalogError) -> SqlErr {
   SqlErr::internal(format!("catalog failure: {err}"))

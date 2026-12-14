@@ -26,7 +26,7 @@ pub mod wire;
 
 pub use advisory::{AdvisoryLockManager, LockMode, LockReq, LockWake, MeshLockWake};
 pub use cache::{CachedTable, CatalogCache, CatalogInvalidation};
-pub use catalog::{Catalog, DEFAULT_CACHE_CAP, RawPair};
+pub use catalog::{Catalog, DEFAULT_CACHE_CAP, RawPair, RenameDatabaseReq};
 pub use epoch::{
   SchemaPublish, SchemaPublishReq, SchemaVerState, schema_epoch_floor, schema_publish_li,
 };
@@ -44,20 +44,20 @@ pub use key::{
   ZONE_RUNTIME_BEGIN, ZONE_RUNTIME_END, ZONE_USAGE_BEGIN, ZONE_USAGE_END, advisory_lock_key,
   advisory_lock_prefix, autoid_db_end, autoid_db_prefix, autoid_key, autoid_object_end,
   autoid_object_prefix, autoid_table_end, autoid_table_prefix, autoid_tenant_end,
-  autoid_tenant_prefix, cancel_signal_key, cancel_signal_prefix, db_key, db_tenant_prefix,
-  ddl_shard_lease_key, enum_key, enum_prefix, ext_key, ext_prefix, gc_lease_key, gc_task_key,
-  gc_task_prefix, gc_task_tenant_prefix, hnsw_intent_db_prefix, hnsw_intent_key, in_zone,
-  is_advisory_key, is_meta_key, is_meta_table, is_system_key, is_user_oid, ivm_lease_key,
-  meta_object_db_prefix, meta_object_key, meta_object_schema_prefix, meta_stream_range,
-  node_lease_key, node_lease_prefix, obj_db_prefix, obj_key, obj_schema_prefix, oid_db_prefix,
-  oid_key, oid_value, parse_autoid_key, parse_cancel_signal_key, parse_db_key,
-  parse_meta_object_key, parse_obj_key, parse_oid_db_key, parse_schema_key, parse_schema_ver_key,
-  policy_key, policy_prefix, pub_key, pub_prefix, repl_slot_key, repl_slot_prefix,
-  repl_snapshot_key, repl_snapshot_prefix, schema_db_prefix, schema_diff_db_prefix,
-  schema_diff_key, schema_diff_prefix, schema_epoch_key, schema_key, schema_ver_db_prefix,
-  schema_ver_key, schema_ver_prefix, schema_ver_table_prefix, seq_key, seq_prefix, sub_key,
-  sub_lease_key, sub_prefix, system_zone, table_boundary, table_id_of, table_prefix_with,
-  table_range, trigger_key, trigger_prefix, view_key, view_prefix,
+  autoid_tenant_prefix, cancel_signal_key, cancel_signal_prefix, db_key, db_name_key,
+  db_name_tenant_prefix, db_norm_key, db_tenant_prefix, ddl_shard_lease_key, enum_key, enum_prefix,
+  ext_key, ext_prefix, gc_lease_key, gc_task_key, gc_task_prefix, gc_task_tenant_prefix,
+  hnsw_intent_db_prefix, hnsw_intent_key, in_zone, is_advisory_key, is_meta_key, is_meta_table,
+  is_system_key, is_user_oid, ivm_lease_key, meta_object_db_prefix, meta_object_key,
+  meta_object_schema_prefix, meta_stream_range, node_lease_key, node_lease_prefix, obj_db_prefix,
+  obj_key, obj_schema_prefix, oid_db_prefix, oid_key, oid_value, parse_autoid_key,
+  parse_cancel_signal_key, parse_db_key, parse_db_name_key, parse_meta_object_key, parse_obj_key,
+  parse_oid_db_key, parse_schema_key, parse_schema_ver_key, policy_key, policy_prefix, pub_key,
+  pub_prefix, repl_slot_key, repl_slot_prefix, repl_snapshot_key, repl_snapshot_prefix,
+  schema_db_prefix, schema_diff_db_prefix, schema_diff_key, schema_diff_prefix, schema_epoch_key,
+  schema_key, schema_ver_db_prefix, schema_ver_key, schema_ver_prefix, schema_ver_table_prefix,
+  seq_key, seq_prefix, sub_key, sub_lease_key, sub_prefix, system_zone, table_boundary, table_id_of,
+  table_prefix_with, table_range, trigger_key, trigger_prefix, view_key, view_prefix,
 };
 pub use lease::{
   ADVISORY_LOCK_LEN, AdvisoryKind, AdvisoryLock, AdvisoryLockId, CANCEL_SIGNAL_LEN, CancelAuth,

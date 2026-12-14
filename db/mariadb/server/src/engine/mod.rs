@@ -20,8 +20,8 @@ use anydb_base::{
 };
 use anydb_catalog::{
   Catalog, ColumnMeta, ConstraintKind, ConstraintMeta, DatabaseMeta, EnumTypeMeta,
-  Error as CatalogError, IndexMeta, MariaDbTableExt, MetaObject, ReplicaIdentity, SchemaState,
-  TableExt, TableExtList, TableKey, TableMeta, TenantPolicy,
+  Error as CatalogError, IndexMeta, MariaDbTableExt, MetaObject, RenameDatabaseReq,
+  ReplicaIdentity, SchemaState, TableExt, TableExtList, TableKey, TableMeta, TenantPolicy,
 };
 use anydb_exec::AutoIdCache;
 use anydb_kv::{KvClient, TiKvClient};
@@ -115,6 +115,7 @@ pub struct MariaDbEngine<B: KvClient = TiKvClient> {
   dir: RefCell<Directory>,
   process: RefCell<ProcessRegistry>,
   status: ServerStatus,
+  lower_case_table_names: u8,
 }
 
 impl<B: KvClient> MariaDbEngine<B> {
@@ -146,7 +147,16 @@ impl<B: KvClient> MariaDbEngine<B> {
       dir: RefCell::new(Directory::default()),
       process: RefCell::new(ProcessRegistry::default()),
       status: ServerStatus::new(),
+      lower_case_table_names: MARIADB_LOWER_CASE_TABLE_NAMES,
     })
+  }
+
+  /// Overrides the engine-wide `lower_case_table_names` normalization mode.
+  #[must_use]
+  pub fn with_lower_case_table_names(mut self, mode: u8) -> Self {
+    self.lower_case_table_names = mode;
+    self.dir.borrow_mut().set_lower_case_table_names(mode);
+    self
   }
 
   /// Server-wide runtime counters exposed via `SHOW STATUS`.
@@ -213,11 +223,6 @@ impl<B: KvClient> MariaDbEngine<B> {
   #[must_use]
   pub(crate) fn acl_mut(&self) -> RefMut<'_, AclStore> {
     self.acl.borrow_mut()
-  }
-
-  /// Looks up one database of `tenant_id` by name.
-  pub fn database(&self, tenant_id: TenantId, name: &str) -> Option<DatabaseMeta> {
-    self.dir.borrow().database(tenant_id, name).cloned()
   }
 
   /// Loads the database list of one tenant from the catalog on first touch.
@@ -406,159 +411,13 @@ impl<B: KvClient> MariaDbEngine<B> {
     Ok(())
   }
 
-  /// Looks up one table of `db` by unqualified name.
+  /// Loads the database list of one tenant from the catalog on first touch.
   pub fn table(&self, db: &DatabaseMeta, name: &str) -> Option<TableMeta> {
     self
       .dir
       .borrow()
       .table(SchemaId::new(db.db_id.get()), name)
       .map(|table| table.meta.clone())
-  }
-
-  /// Ensures `name` exists for `tenant_id`, creating it on first use.
-  ///
-  /// # Errors
-  ///
-  /// Returns the catalog failure when the database row cannot be created.
-  pub async fn ensure_database(
-    &self,
-    tenant_id: TenantId,
-    name: &str,
-    budget: TimeoutBudget,
-  ) -> SqlResult<DatabaseMeta> {
-    if let Some(existing) = self.database(tenant_id, name) {
-      return Ok(existing);
-    }
-    self.ensure_tenant(tenant_id, budget).await?;
-    if let Some(existing) = self.database(tenant_id, name) {
-      return Ok(existing);
-    }
-    self.create_database(tenant_id, name, true, budget).await?;
-    self
-      .database(tenant_id, name)
-      .ok_or_else(|| SqlErr::internal("database vanished after creation"))
-  }
-
-  /// Creates one database unless it already exists.
-  ///
-  /// # Errors
-  ///
-  /// Returns `1007` when the database exists and `if_not_exists` is unset.
-  pub async fn create_database(
-    &self,
-    tenant_id: TenantId,
-    name: &str,
-    if_not_exists: bool,
-    budget: TimeoutBudget,
-  ) -> SqlResult<()> {
-    self.ensure_tenant(tenant_id, budget).await?;
-    if self.database(tenant_id, name).is_some() {
-      if if_not_exists {
-        return Ok(());
-      }
-      return Err(SqlErr::new(
-        1007,
-        "HY000",
-        format!("Can't create database '{name}'; database exists"),
-      ));
-    }
-    let db_id = self
-      .sys_id
-      .next_database_id(now_ms(), budget)
-      .await
-      .map_err(auto_err)?;
-    let owner_role_id = self
-      .sys_id
-      .next_role_id(tenant_id, EngineKind::MariaDb, now_ms(), budget)
-      .await
-      .map_err(auto_err)?;
-    let schema_id = SchemaId::new(db_id.get());
-    let meta = DatabaseMeta {
-      pg_oid: 0,
-      db_id,
-      owner_role_id,
-      name: LocalHipStr::from(name),
-      datlocale: LocalHipStr::from("en_US"),
-      datlocprovider: 'i',
-      encoding: 33,
-      collate: LocalHipStr::from("utf8mb4_general_ci"),
-      ctype: LocalHipStr::from("utf8mb4_general_ci"),
-      timeout_ceiling: TimeoutCeiling::default(),
-      max_conn: 0,
-      is_template: false,
-      allow_connections: true,
-    };
-    let tenant = self
-      .tenant_store
-      .get_tenant(tenant_id, budget)
-      .await
-      .map_err(|err| SqlErr::internal(format!("tenant failure: {err}")))?;
-    let tenant_policy =
-      tenant.map(|tenant| TenantPolicy::new(tenant.timeout_ceiling, tenant.max_conn));
-    self
-      .catalog
-      .register_database(tenant_id, &meta, tenant_policy, budget)
-      .await
-      .map_err(catalog_err)?;
-    let schema = MetaObject {
-      tenant_id,
-      db_id,
-      schema_id,
-      object_id: schema_id.get(),
-      name: LocalHipStr::from(name),
-      pg_oid: 0,
-      version: 1,
-      payload: Vec::new(),
-    };
-    self
-      .catalog
-      .register_schema(&schema, budget)
-      .await
-      .map_err(catalog_err)?;
-    let schema_meta = SchemaMeta {
-      schema_id,
-      db_id,
-      name: LocalHipStr::from(name),
-      owner_role_id,
-    };
-    let mut dir = self.dir.borrow_mut();
-    dir.db_li_mut().push((tenant_id, meta));
-    dir.schema_li_mut().push(schema_meta);
-    Ok(())
-  }
-
-  /// Drops one database and every table it owns.
-  ///
-  /// # Errors
-  ///
-  /// Returns `1008` when the database is missing and `if_exists` is unset.
-  pub async fn drop_database(
-    &self,
-    tenant_id: TenantId,
-    name: &str,
-    if_exists: bool,
-    budget: TimeoutBudget,
-  ) -> SqlResult<()> {
-    self.ensure_tenant(tenant_id, budget).await?;
-    let Some(meta) = self.database(tenant_id, name) else {
-      if if_exists {
-        return Ok(());
-      }
-      return Err(SqlErr::new(
-        1008,
-        "HY000",
-        format!("Can't drop database '{name}'; database doesn't exist"),
-      ));
-    };
-    self
-      .catalog
-      .delete_database(tenant_id, meta.db_id, budget)
-      .await
-      .map_err(catalog_err)?;
-    let mut dir = self.dir.borrow_mut();
-    dir.db_li_mut().retain(|(_, item)| item.db_id != meta.db_id);
-    dir.remove_db(meta.db_id);
-    Ok(())
   }
 
   /// Creates one table inside `db`.
@@ -772,6 +631,7 @@ fn auto_err(err: AutoIdErr) -> SqlErr {
   SqlErr::internal(format!("identifier allocation failed: {err}"))
 }
 
+mod db;
 mod dir;
 mod process;
 mod status;
@@ -780,5 +640,6 @@ mod util;
 pub use dir::{Directory, RESIDENT_TENANT_CAP, TenantCatalog};
 pub(crate) use process::{COMMAND_QUERY, COMMAND_SLEEP, ProcessRegistry, ProcessRow};
 pub use status::ServerStatus;
+pub use util::{MARIADB_LOWER_CASE_TABLE_NAMES, normalize_db_name, normalize_db_name_with_mode};
 pub(crate) use util::object_name_tail;
 use util::*;

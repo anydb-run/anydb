@@ -4,10 +4,11 @@ mod rollback;
 mod tenant_drop;
 
 use anydb_base::{DatabaseId, EngineKind, TenantId};
-use anydb_catalog::TenantPolicy;
+use anydb_catalog::{Error as CatalogError, TenantPolicy};
 use anydb_kv::KvClient;
 use anydb_net::pid_is_broadcast;
 use anydb_pg_proto::{ServerSecret, random_salt};
+use anydb_runtime::Error as EmbedError;
 use anydb_sysview::{BackendSignal, BackendSignalKind};
 use hio::{Either, select};
 use rollback::rollback_created_database;
@@ -15,7 +16,7 @@ pub(super) use tenant_drop::{drop_database_by_id, exec_drop_tenant};
 
 use super::{
   acl_owner::{parse_owner_to_role, resolve_owner_target},
-  context::node_id_part_li,
+  context::{DdlCtx, node_id_part_li},
   db_clone::{clone_database_from_template, resolve_database_id, resolve_role_by_name},
   default_acl::{RoleDefaultSyncReq, sync_role_default_guc},
   parse_util::{node_list_name, node_name},
@@ -25,6 +26,7 @@ use super::{
     parse_role_in_database, parse_role_set_guc, sql_has_with_force,
   },
 };
+use crate::engine::normalize_db_name;
 
 const ROLE_PASSWORD_ITER: u32 = 4_096;
 /// Upper bound of the wait for terminated local sessions to unregister.
@@ -79,7 +81,8 @@ pub(super) async fn exec_create_database<B: KvClient>(
   sql: &str,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  let name = node_list_name(arena, def.name)?;
+  let raw_name = node_list_name(arena, def.name)?;
+  let name = normalize_db_name(&raw_name).to_owned();
   if resolve_database_id(engine, auth.tenant_id, &name, budget)
     .await?
     .is_some()
@@ -120,7 +123,7 @@ pub(super) async fn exec_create_database<B: KvClient>(
   let created =
     pinned(|| engine.create_database_budget(auth.tenant_id, &name, owner_role_id, budget))
       .await
-      .map_err(engine_diag)?;
+      .map_err(|err| map_database_err(err, &name))?;
   let prior_allowed_db_id = owner_role.as_ref().and_then(|role| role.allowed_db_id);
   if let Some(ref mut role) = owner_role
     && role.scope != RoleScope::ClusterSuperuser
@@ -156,19 +159,50 @@ pub(super) async fn exec_create_database<B: KvClient>(
 }
 
 pub(super) async fn exec_alter_database<B: KvClient>(
-  engine: &EngineCtx<B>,
-  auth: &SessionIdentity,
-  name: &str,
-  sql: &str,
-  budget: TimeoutBudget,
+  ctx: &DdlCtx<'_, '_, B>,
+  def: &anydb_parser::DatabaseDef,
+  raw_name: &str,
 ) -> PgResult<()> {
+  let DdlCtx {
+    engine,
+    auth,
+    arena,
+    sql,
+    budget,
+    ..
+  } = *ctx;
   require_tenant_admin(auth, "alter database")?;
+  let name = normalize_db_name(raw_name);
   let Some(db_id) = resolve_database_id(engine, auth.tenant_id, name, budget).await? else {
     return Err(pg_error(
       SQLSTATE_UNDEFINED_DATABASE,
       format!("database \"{name}\" does not exist"),
     ));
   };
+  if let Some(raw_target) = parse_alter_db_rename(arena, def.option_li) {
+    let target = normalize_db_name(&raw_target);
+    if db_id == auth.db_id {
+      return Err(pg_error(
+        SQLSTATE_OBJECT_IN_USE,
+        "cannot rename the currently open database",
+      ));
+    }
+    if target != name
+      && resolve_database_id(engine, auth.tenant_id, target, budget)
+        .await?
+        .is_some()
+    {
+      return Err(pg_error(
+        SQLSTATE_DUPLICATE_DATABASE,
+        format!("database \"{target}\" already exists"),
+      ));
+    }
+    engine
+      .rename_database_budget(auth.tenant_id, db_id, target, budget)
+      .await
+      .map_err(|err| map_database_err(err, target))?;
+    return Ok(());
+  }
   let Some(mut db_meta) = engine
     .catalog
     .kv
@@ -442,10 +476,11 @@ pub(super) async fn exec_drop_database<B: KvClient>(
   let force = drop.force || sql_has_with_force(sql);
   for &node_id in arena.list_slice(drop.name_li) {
     let parts = node_id_part_li(arena, node_id);
-    let Some(name) = parts.last().cloned() else {
+    let Some(raw_name) = parts.last().cloned() else {
       continue;
     };
-    let db_id = resolve_database_id(engine, auth.tenant_id, &name, budget)
+    let name = normalize_db_name(&raw_name);
+    let db_id = resolve_database_id(engine, auth.tenant_id, name, budget)
       .await?
       .ok_or_else(|| {
         PgDiag::new(
@@ -695,6 +730,40 @@ fn parse_create_db_opt(sql: &str) -> (Option<String>, Option<String>) {
     parse_db_ident_opt(sql, "template"),
     parse_db_ident_opt(sql, "owner"),
   )
+}
+
+/// Extracts `new_name` from `ALTER DATABASE name RENAME TO new_name`.
+fn parse_alter_db_rename(arena: &AstArena<'_>, option_li: NodeList) -> Option<String> {
+  let id_li = arena.list_slice(option_li);
+  if id_li.len() >= 3
+    && node_name(arena, id_li[0]).is_some_and(|w| w.eq_ignore_ascii_case("rename"))
+    && node_name(arena, id_li[1]).is_some_and(|w| w.eq_ignore_ascii_case("to"))
+  {
+    return node_name(arena, id_li[2]);
+  }
+  None
+}
+
+/// Maps database-level catalog conflicts onto native PostgreSQL SQLSTATEs.
+fn map_database_err(err: EmbedError, name: &str) -> Box<PgDiag> {
+  if let EmbedError::Catalog(ref cat) = err {
+    match cat.as_ref() {
+      CatalogError::DatabaseExists { .. } => {
+        return pg_error(
+          SQLSTATE_DUPLICATE_DATABASE,
+          format!("database \"{name}\" already exists"),
+        );
+      }
+      CatalogError::DatabaseNotFound { .. } => {
+        return pg_error(
+          SQLSTATE_UNDEFINED_DATABASE,
+          format!("database \"{name}\" does not exist"),
+        );
+      }
+      _ => {}
+    }
+  }
+  engine_diag(err)
 }
 
 /// Derives the SCRAM verifier of one role password with a fresh random salt.
