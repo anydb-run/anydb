@@ -7,6 +7,7 @@
 mod batch_route;
 mod copr;
 mod copr_retry;
+mod destroy;
 mod pessimistic;
 mod read;
 mod retry;
@@ -26,7 +27,7 @@ use std::{
 
 use anydb_base::{AdaptiveWindow, KeyspaceId, KeyspaceSlot, TimeoutBudget};
 use anydb_grpc::{GrpcChannel, H2Cfg};
-use anydb_kv_proto::{errorpb, kvrpcpb, metapb, path};
+use anydb_kv_proto::{errorpb, kvrpcpb};
 use anydb_tuple::encode_memcmp;
 use hio::sync::{AbortSource, AbortToken};
 use ihash::{HashMap, HashSet, HashSetExt};
@@ -44,14 +45,14 @@ use crate::{
   cdc::GrpcCdcSource,
   copr::CoprBatch,
   error::{KvError, KvResult, LockedKey},
-  keyspace::{ContextCfg, KeyspaceCodec, MIN_PHYSICAL_TABLE_ID},
+  keyspace::{ContextCfg, KeyspaceCodec},
   lock::{ResolveCtx, ResolveOutcome, ResolvedLockCache, TxnStatusCache, resolve_with_cache},
   region::{
     LocalRegionCache, PREFETCH_REGION_CNT, RegionMeta, RegionRecovery, recover_region_error,
   },
   retry::{RetryCfg, RetryClass},
-  transport::{TiKvTransport, is_conn_gone},
-  txn::{ReadMode, TiKvTxn, TxnCfg},
+  transport::TiKvTransport,
+  txn::{TiKvTxn, TxnCfg},
   usage::RpcUsage,
 };
 
@@ -635,63 +636,7 @@ impl KvClient for TiKvClient {
   }
 
   async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
-    self
-      .keyspace
-      .validate_unsafe_destroy_range(req.start(), req.end(), MIN_PHYSICAL_TABLE_ID)?;
-    let store_li = self.transport.pd().get_all_store().await?;
-    if store_li.is_empty() {
-      return Err(KvError::RegionError("no live store addresses for destroy"));
-    }
-    let cluster_id = self.transport.cluster_id();
-    for store in store_li {
-      if store.state != metapb::StoreState::Up as i32 {
-        continue;
-      }
-      let conn = self
-        .transport
-        .store_conn_within(store.id, req.budget())
-        .await?;
-      let channel = conn.channel.as_ref();
-      let ctx = self.keyspace.build_context(ContextCfg {
-        cluster_id,
-        budget: req.budget(),
-        now: req.now(),
-        read_mode: ReadMode::Leader,
-        txn_source: 0,
-        resource_group: "default",
-        not_fill_cache: true,
-        ..ContextCfg::default()
-      })?;
-      let call = kvrpcpb::UnsafeDestroyRangeRequest {
-        context: Some(ctx),
-        start_key: req.start().to_vec(),
-        end_key: req.end().to_vec(),
-      };
-      let resp: kvrpcpb::UnsafeDestroyRangeResponse = match channel
-        .unary(
-          path::tikv::UNSAFE_DESTROY_RANGE,
-          &call,
-          req.budget(),
-          req.now(),
-        )
-        .await
-      {
-        Ok(resp) => resp,
-        Err(error) => {
-          if is_conn_gone(&error) {
-            self.transport.evict_store(store.id);
-          }
-          return Err(error.into());
-        }
-      };
-      if resp.region_error.is_some() {
-        return Err(KvError::RegionError("destroy range region error"));
-      }
-      if !resp.error.is_empty() {
-        return Err(KvError::RegionError("destroy range rejected by store"));
-      }
-    }
-    Ok(())
+    self.destroy_range_impl(req).await
   }
 
   fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
