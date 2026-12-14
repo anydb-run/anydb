@@ -23,7 +23,10 @@ use anydb_plugin_spi::PluginSet;
 #[cfg(feature = "pgcrypto")]
 pub use crypto::PgCryptoPlugin;
 #[cfg(feature = "uuid_ossp")]
-pub use crypto::UuidOsspPlugin;
+pub use crypto::{
+  UuidOsspPlugin, clear_uuid_v1_db, clear_uuid_v1_scope, set_uuid_v1_max_scope_cnt,
+  uuid_v1_scope_cnt,
+};
 #[cfg(feature = "hstore")]
 pub use hstore::HstorePlugin;
 #[cfg(feature = "citext")]

@@ -654,3 +654,68 @@ fn tenant_install_never_mutates_preinstalled_view() {
       .is_some()
   );
 }
+
+#[test]
+fn scope_generation_isolates_recreated_same_id_database() {
+  let tenant_id = TenantId::new(42);
+  let db_id = DatabaseId::new(7);
+  let gen1 = PluginScope::with_gen(tenant_id, db_id, 1);
+  let gen2 = PluginScope::with_gen(tenant_id, db_id, 2);
+  assert_ne!(gen1, gen2);
+  assert!(gen1.same_db(gen2));
+  assert_eq!(gen1.db_gen(), 1);
+  assert_eq!(gen2.db_gen(), 2);
+
+  let mut registry = registry_with("gen_ext");
+  registry
+    .install_builtin_in(gen1, "gen_ext", opt(), None)
+    .expect("install gen1");
+  registry.set_guc_in(gen1, "gen_ext.mode", "legacy");
+
+  assert!(registry.is_installed_in(gen1, "gen_ext"));
+  assert!(!registry.is_installed_in(gen2, "gen_ext"));
+  assert!(
+    registry
+      .resolve_func_in(gen2, "gen_ext_identity", 1)
+      .is_none()
+  );
+  assert_eq!(registry.get_guc_in(gen2, "gen_ext.mode"), None);
+
+  assert_eq!(registry.remove_db_scope_li(tenant_id, db_id), 1);
+  assert!(!registry.has_scope(gen1));
+  assert_eq!(registry.scope_cnt(), 0);
+}
+
+#[test]
+fn drop_and_remove_scope_prune_db_map_and_cap_bounds_churn() {
+  let mut registry = registry_with("churn_ext").with_max_scope_cnt(16);
+  assert_eq!(registry.max_scope_cnt(), 16);
+
+  // Drop removes empty scope view automatically so db_map stays clean.
+  let ephemeral = PluginScope::with_gen(TenantId::new(1), DatabaseId::new(1), 1);
+  registry
+    .install_builtin_in(ephemeral, "churn_ext", opt(), None)
+    .expect("install ephemeral");
+  assert_eq!(registry.scope_cnt(), 1);
+  registry
+    .drop_extension_in(ephemeral, "churn_ext", false)
+    .expect("drop ephemeral");
+  assert!(!registry.has_scope(ephemeral));
+  assert_eq!(registry.scope_cnt(), 0);
+
+  // High-frequency switching across 1,000 scopes stays strictly bounded at max_scope_cnt.
+  for idx in 1_u64..=1_000 {
+    let scope = PluginScope::with_gen(TenantId::new(idx % 4 + 1), DatabaseId::new(idx), idx);
+    registry.set_scope(scope);
+    registry
+      .install_builtin_in(scope, "churn_ext", opt(), None)
+      .expect("install churn scope");
+    assert!(registry.scope_cnt() <= 16);
+  }
+  assert_eq!(registry.scope_cnt(), 16);
+
+  let active = registry.active_scope();
+  assert!(registry.has_scope(active));
+  assert!(registry.remove_scope(active).is_some());
+  assert_eq!(registry.scope_cnt(), 15);
+}

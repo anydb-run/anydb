@@ -146,7 +146,7 @@ pub fn invoke_v1_srf(
   if strict && arg_li.iter().any(OwnedDatum::is_null) {
     return Ok(Vec::new());
   }
-  let _arena = CallArenaGuard::try_push()?;
+  let mut arena = CallArenaGuard::try_push()?;
   reset_pending_error();
 
   let mut flinfo = FmgrInfo {
@@ -226,6 +226,7 @@ pub fn invoke_v1_srf(
     }
   }
 
+  arena.commit();
   Ok(row_li)
 }
 

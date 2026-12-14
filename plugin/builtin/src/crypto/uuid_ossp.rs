@@ -1,20 +1,22 @@
 //! PostgreSQL `uuid-ossp` built-in extension.
 //!
 //! RFC 4122 v1 generation is stateless across cores: each worker thread owns a
-//! `Cell` holding the last 100 ns timestamp, the 14-bit clock sequence and a
-//! random 48-bit node, so no lock or cross-core coordination is needed. The
+//! `RefCell` map keyed by [`PluginScope`] holding per-tenant/database/generation
+//! 100 ns timestamps, 14-bit clock sequences and random 48-bit nodes, so
+//! concurrent tenants never share or observe each other's clock state. The
 //! v1mc variant additionally sets the multicast and local-admin node bits.
 
-use core::{cell::Cell, str::from_utf8};
+use core::{cell::RefCell, str::from_utf8};
+use std::collections::BTreeMap;
 
 use anydb_base::{
-  OwnedDatum, SQLSTATE_INVALID_PARAMETER_VALUE, SqlType,
+  DatabaseId, OwnedDatum, SQLSTATE_INVALID_PARAMETER_VALUE, SqlType, TenantId,
   crypto::{Md5, Sha1},
   now_us,
 };
 use anydb_plugin_spi::{
-  PgPlugin, PluginFuncDef, PluginHost, PluginManifest, PluginSpec, PluginVolatility, Result,
-  arity_err, datum_str, plugin_err,
+  PgPlugin, PluginFuncDef, PluginHost, PluginManifest, PluginScope, PluginSpec, PluginVolatility,
+  Result, arity_err, datum_str, plugin_err,
 };
 use uuid::Uuid;
 
@@ -24,16 +26,102 @@ const GREGORIAN_OFFSET: u64 = 0x01B2_1DD2_1381_4000;
 const NODE_MULTICAST: u8 = 0x01;
 /// Node local-admin bit (second least significant bit of the first octet).
 const NODE_LOCAL_ADMIN: u8 = 0x02;
+/// Default cap on per-scope RFC 4122 v1 generator slots retained on one worker thread.
+const DEFAULT_MAX_V1_SCOPE_CNT: usize = 512;
 
 #[derive(Clone, Copy)]
 struct V1State {
   last_ts: u64,
   clock_seq: u16,
   node: [u8; 6],
+  last_used: u64,
+}
+
+struct V1StateStore {
+  map: BTreeMap<PluginScope, V1State>,
+  tick: u64,
+  max_scope_cnt: usize,
+}
+
+impl V1StateStore {
+  const fn new() -> Self {
+    Self {
+      map: BTreeMap::new(),
+      tick: 0,
+      max_scope_cnt: DEFAULT_MAX_V1_SCOPE_CNT,
+    }
+  }
+
+  fn next_tick(&mut self) -> u64 {
+    self.tick = self.tick.saturating_add(1);
+    self.tick
+  }
+
+  fn evict_excess(&mut self, keep_scope: PluginScope) {
+    if self.map.len() <= self.max_scope_cnt {
+      return;
+    }
+    let excess = self.map.len().saturating_sub(self.max_scope_cnt);
+    let mut cand_li: Vec<(u64, PluginScope)> = self
+      .map
+      .iter()
+      .filter(|(scope, _)| **scope != keep_scope)
+      .map(|(scope, state)| (state.last_used, *scope))
+      .collect();
+    cand_li.sort_by_key(|(seq, _)| *seq);
+    for (_, scope) in cand_li.into_iter().take(excess) {
+      self.map.remove(&scope);
+    }
+  }
 }
 
 thread_local! {
-  static V1_STATE: Cell<Option<V1State>> = const { Cell::new(None) };
+  static V1_STATE: RefCell<V1StateStore> = const { RefCell::new(V1StateStore::new()) };
+}
+
+/// Clears the cached RFC 4122 v1 clock state owned by `scope`.
+pub fn clear_uuid_v1_scope(scope: PluginScope) {
+  V1_STATE.with(|store| {
+    store.borrow_mut().map.remove(&scope);
+  });
+}
+
+/// Clears all cached RFC 4122 v1 clock states belonging to `(tenant_id, db_id)`.
+pub fn clear_uuid_v1_db(tenant_id: TenantId, db_id: DatabaseId) {
+  let target = PluginScope::new(tenant_id, db_id);
+  V1_STATE.with(|store| {
+    let mut store = store.borrow_mut();
+    let drop_li: Vec<PluginScope> = store
+      .map
+      .keys()
+      .copied()
+      .filter(|scope| scope.same_db(target))
+      .collect();
+    for scope in drop_li {
+      store.map.remove(&scope);
+    }
+  });
+}
+
+/// Number of scopes currently retaining RFC 4122 v1 clock state on this worker thread.
+#[must_use]
+pub fn uuid_v1_scope_cnt() -> usize {
+  V1_STATE.with(|store| store.borrow().map.len())
+}
+
+/// Configures the maximum number of scopes retained in `V1_STATE` on this worker thread.
+pub fn set_uuid_v1_max_scope_cnt(cap: usize) {
+  V1_STATE.with(|store| {
+    let mut store = store.borrow_mut();
+    store.max_scope_cnt = cap.max(1);
+    let keep = store.map.keys().next().copied().unwrap_or_default();
+    store.evict_excess(keep);
+  });
+}
+
+fn drop_uuid_v1_scope(host: &mut dyn PluginHost) -> Result<()> {
+  clear_uuid_v1_scope(host.scope());
+  Ok(())
 }
 
 /// Built-in PostgreSQL `uuid-ossp` extension provider.
@@ -53,34 +141,36 @@ impl PgPlugin for UuidOsspPlugin {
       module_pathname: None,
       feature_name: Some("uuid_ossp"),
     };
-    PluginSpec::new(manifest).with_func_li({
-      const LI: &[PluginFuncDef] = &[
-        PluginFuncDef::static_scalar("uuid_generate_v1", &[], SqlType::Uuid, fn_uuid_v1)
-          .with_volatility(PluginVolatility::Volatile),
-        PluginFuncDef::static_scalar("uuid_generate_v1mc", &[], SqlType::Uuid, fn_uuid_v1mc)
-          .with_volatility(PluginVolatility::Volatile),
-        PluginFuncDef::static_scalar(
-          "uuid_generate_v3",
-          &[SqlType::AnyNonArray, SqlType::Text],
-          SqlType::Uuid,
-          fn_uuid_v3,
-        ),
-        PluginFuncDef::static_scalar("uuid_generate_v4", &[], SqlType::Uuid, fn_uuid_v4)
-          .with_volatility(PluginVolatility::Volatile),
-        PluginFuncDef::static_scalar(
-          "uuid_generate_v5",
-          &[SqlType::AnyNonArray, SqlType::Text],
-          SqlType::Uuid,
-          fn_uuid_v5,
-        ),
-        PluginFuncDef::static_scalar("uuid_nil", &[], SqlType::Uuid, fn_uuid_nil),
-        PluginFuncDef::static_scalar("uuid_ns_dns", &[], SqlType::Uuid, fn_uuid_ns_dns),
-        PluginFuncDef::static_scalar("uuid_ns_url", &[], SqlType::Uuid, fn_uuid_ns_url),
-        PluginFuncDef::static_scalar("uuid_ns_oid", &[], SqlType::Uuid, fn_uuid_ns_oid),
-        PluginFuncDef::static_scalar("uuid_ns_x500", &[], SqlType::Uuid, fn_uuid_ns_x500),
-      ];
-      LI.to_vec()
-    })
+    PluginSpec::new(manifest)
+      .with_drop_hook(drop_uuid_v1_scope)
+      .with_func_li({
+        const LI: &[PluginFuncDef] = &[
+          PluginFuncDef::static_scalar("uuid_generate_v1", &[], SqlType::Uuid, fn_uuid_v1)
+            .with_volatility(PluginVolatility::Volatile),
+          PluginFuncDef::static_scalar("uuid_generate_v1mc", &[], SqlType::Uuid, fn_uuid_v1mc)
+            .with_volatility(PluginVolatility::Volatile),
+          PluginFuncDef::static_scalar(
+            "uuid_generate_v3",
+            &[SqlType::AnyNonArray, SqlType::Text],
+            SqlType::Uuid,
+            fn_uuid_v3,
+          ),
+          PluginFuncDef::static_scalar("uuid_generate_v4", &[], SqlType::Uuid, fn_uuid_v4)
+            .with_volatility(PluginVolatility::Volatile),
+          PluginFuncDef::static_scalar(
+            "uuid_generate_v5",
+            &[SqlType::AnyNonArray, SqlType::Text],
+            SqlType::Uuid,
+            fn_uuid_v5,
+          ),
+          PluginFuncDef::static_scalar("uuid_nil", &[], SqlType::Uuid, fn_uuid_nil),
+          PluginFuncDef::static_scalar("uuid_ns_dns", &[], SqlType::Uuid, fn_uuid_ns_dns),
+          PluginFuncDef::static_scalar("uuid_ns_url", &[], SqlType::Uuid, fn_uuid_ns_url),
+          PluginFuncDef::static_scalar("uuid_ns_oid", &[], SqlType::Uuid, fn_uuid_ns_oid),
+          PluginFuncDef::static_scalar("uuid_ns_x500", &[], SqlType::Uuid, fn_uuid_ns_x500),
+        ];
+        LI.to_vec()
+      })
   }
 }
 
@@ -91,9 +181,11 @@ fn fill_random<const N: usize>() -> Result<[u8; N]> {
   Ok(buf)
 }
 
-fn next_v1_state() -> Result<V1State> {
-  V1_STATE.with(|slot| {
-    let mut state = match slot.get() {
+fn next_v1_state(scope: PluginScope) -> Result<V1State> {
+  V1_STATE.with(|store| {
+    let mut store = store.borrow_mut();
+    let tick = store.next_tick();
+    let mut state = match store.map.get(&scope).copied() {
       Some(state) => state,
       None => {
         let mut node: [u8; 6] = fill_random()?;
@@ -103,6 +195,7 @@ fn next_v1_state() -> Result<V1State> {
           last_ts: 0,
           clock_seq: u16::from_le_bytes(seq) & 0x3fff,
           node,
+          last_used: tick,
         }
       }
     };
@@ -113,7 +206,9 @@ fn next_v1_state() -> Result<V1State> {
       state.last_ts = state.last_ts.wrapping_add(1);
       state.clock_seq = state.clock_seq.wrapping_add(1) & 0x3fff;
     }
-    slot.set(Some(state));
+    state.last_used = tick;
+    store.map.insert(scope, state);
+    store.evict_excess(scope);
     Ok(state)
   })
 }
@@ -146,18 +241,24 @@ fn uuid_from_v1(state: V1State, multicast: bool) -> Uuid {
   Uuid::from_bytes(byte_buf)
 }
 
-fn fn_uuid_v1(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_uuid_v1(arg_li: &[OwnedDatum], host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [] = arg_li else {
     return Err(arity_err("uuid_generate_v1", arg_li.len()));
   };
-  Ok(OwnedDatum::Uuid(uuid_from_v1(next_v1_state()?, false)))
+  Ok(OwnedDatum::Uuid(uuid_from_v1(
+    next_v1_state(host.scope())?,
+    false,
+  )))
 }
 
-fn fn_uuid_v1mc(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {
+fn fn_uuid_v1mc(arg_li: &[OwnedDatum], host: &mut dyn PluginHost) -> Result<OwnedDatum> {
   let [] = arg_li else {
     return Err(arity_err("uuid_generate_v1mc", arg_li.len()));
   };
-  Ok(OwnedDatum::Uuid(uuid_from_v1(next_v1_state()?, true)))
+  Ok(OwnedDatum::Uuid(uuid_from_v1(
+    next_v1_state(host.scope())?,
+    true,
+  )))
 }
 
 fn fn_uuid_v4(arg_li: &[OwnedDatum], _host: &mut dyn PluginHost) -> Result<OwnedDatum> {

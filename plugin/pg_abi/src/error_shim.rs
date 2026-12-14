@@ -12,8 +12,9 @@ use anydb_pg_err::{
   PG_ERR_TABLE, PgDiag, SQLSTATE_DATA_EXCEPTION, SQLSTATE_FEATURE_NOT_SUPPORTED,
   SQLSTATE_INTERNAL_ERROR, SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
 };
+use anydb_plugin_spi::PluginScope;
 
-use crate::{error::AbiError, ffi::ffi_guard};
+use crate::{error::AbiError, ffi::ffi_guard, scope::AbiScope};
 
 /// PostgreSQL `ERROR` severity level (`elog.h`).
 pub const PG_ERROR_LEVEL: c_int = 21;
@@ -24,6 +25,7 @@ unsafe extern "C" {
 
 #[derive(Default)]
 struct PendingError {
+  owner_scope: Option<PluginScope>,
   elevel: c_int,
   sqlstate: [u8; 5],
   has_sqlstate: bool,
@@ -33,8 +35,35 @@ struct PendingError {
   committed: Option<PgDiag>,
 }
 
+impl PendingError {
+  fn is_dirty(&self) -> bool {
+    self.owner_scope.is_some()
+      || self.elevel != 0
+      || self.has_sqlstate
+      || !self.message.is_empty()
+      || self.detail.is_some()
+      || self.hint.is_some()
+      || self.committed.is_some()
+  }
+
+  fn align_scope(&mut self, active: Option<PluginScope>) {
+    if let (Some(owner), Some(cur)) = (self.owner_scope, active)
+      && owner != cur
+    {
+      *self = Self::default();
+    }
+    if active.is_some() {
+      self.owner_scope = active;
+    }
+  }
+}
+
 thread_local! {
   static ERR_STATE: RefCell<PendingError> = RefCell::new(PendingError::default());
+}
+
+fn active_scope() -> Option<PluginScope> {
+  AbiScope::current().map(|scope| scope.plugin)
 }
 
 /// Clears any stale pending error state before invoking a C entry point.
@@ -42,11 +71,37 @@ pub fn reset_pending_error() {
   ERR_STATE.with(|st| *st.borrow_mut() = PendingError::default());
 }
 
+/// Clears pending error state only when it was recorded by `scope`.
+pub fn reset_pending_error_for_scope(scope: PluginScope) {
+  ERR_STATE.with(|st| {
+    let mut st = st.borrow_mut();
+    if st.owner_scope == Some(scope) {
+      *st = PendingError::default();
+    }
+  });
+}
+
+/// Whether thread-local error state currently retains an unconsumed diagnostic or buffer.
+#[must_use]
+pub fn has_pending_error() -> bool {
+  ERR_STATE.with(|st| st.borrow().is_dirty())
+}
+
 /// Consumes the captured `PgDiag` after `anydb_abi_call_v1` reports an unwind (`jumped != 0`).
 #[must_use]
 pub fn take_pending_error() -> AbiError {
+  let active = active_scope();
   ERR_STATE.with(|st| {
     let mut st = st.borrow_mut();
+    if let (Some(owner), Some(cur)) = (st.owner_scope, active)
+      && owner != cur
+    {
+      *st = PendingError::default();
+      return AbiError::PgError(Box::new(PgDiag::new(
+        SQLSTATE_INTERNAL_ERROR,
+        "cross-scope PostgreSQL error state cleared",
+      )));
+    }
     if let Some(diag) = st.committed.take() {
       *st = PendingError::default();
       return AbiError::PgError(Box::new(diag));
@@ -155,8 +210,10 @@ pub unsafe fn raise_pg_error_owned(sqlstate: &'static str, message: String) -> !
     .find(|entry| entry.sqlstate == sqlstate)
     .map_or(SQLSTATE_INTERNAL_ERROR, |entry| entry.sqlstate);
   let diag = PgDiag::new(code, message);
+  let active = active_scope();
   ERR_STATE.with(|st| {
     *st.borrow_mut() = PendingError {
+      owner_scope: active,
       elevel: PG_ERROR_LEVEL,
       committed: Some(diag),
       ..PendingError::default()
@@ -193,8 +250,10 @@ pub unsafe fn raise_error(sqlstate: &[u8; 5], message: &str) -> ! {
 pub unsafe extern "C" fn errstart(elevel: c_int, _domain: *const c_char) -> bool {
   ffi_guard(false, || {
     if elevel >= PG_ERROR_LEVEL {
+      let active = active_scope();
       ERR_STATE.with(|st| {
         *st.borrow_mut() = PendingError {
+          owner_scope: active,
           elevel,
           ..PendingError::default()
         };
@@ -226,8 +285,10 @@ pub unsafe extern "C" fn errstart_cold(elevel: c_int, domain: *const c_char) -> 
 #[unsafe(export_name = "errcode")]
 pub unsafe extern "C" fn errcode(sqlerrcode: c_int) -> c_int {
   ffi_guard(0, || {
+    let active = active_scope();
     ERR_STATE.with(|st| {
       let mut st = st.borrow_mut();
+      st.align_scope(active);
       st.sqlstate = unpack_sqlstate(sqlerrcode);
       st.has_sqlstate = true;
     });
@@ -320,7 +381,12 @@ pub unsafe extern "C" fn anydb_abi_set_errmsg(msg: *const c_char) -> c_int {
   ffi_guard(0, || {
     // SAFETY: `cstr_to_string` checks null before calling `CStr::from_ptr`.
     let text = unsafe { cstr_to_string(msg) };
-    ERR_STATE.with(|st| st.borrow_mut().message = text);
+    let active = active_scope();
+    ERR_STATE.with(|st| {
+      let mut st = st.borrow_mut();
+      st.align_scope(active);
+      st.message = text;
+    });
     0
   })
 }
@@ -334,7 +400,12 @@ pub unsafe extern "C" fn anydb_abi_set_errdetail(msg: *const c_char) -> c_int {
   ffi_guard(0, || {
     // SAFETY: `cstr_to_string` checks null before calling `CStr::from_ptr`.
     let text = unsafe { cstr_to_string(msg) };
-    ERR_STATE.with(|st| st.borrow_mut().detail = Some(text));
+    let active = active_scope();
+    ERR_STATE.with(|st| {
+      let mut st = st.borrow_mut();
+      st.align_scope(active);
+      st.detail = Some(text);
+    });
     0
   })
 }
@@ -348,7 +419,12 @@ pub unsafe extern "C" fn anydb_abi_set_errhint(msg: *const c_char) -> c_int {
   ffi_guard(0, || {
     // SAFETY: `cstr_to_string` checks null before calling `CStr::from_ptr`.
     let text = unsafe { cstr_to_string(msg) };
-    ERR_STATE.with(|st| st.borrow_mut().hint = Some(text));
+    let active = active_scope();
+    ERR_STATE.with(|st| {
+      let mut st = st.borrow_mut();
+      st.align_scope(active);
+      st.hint = Some(text);
+    });
     0
   })
 }
@@ -362,8 +438,10 @@ pub unsafe extern "C" fn anydb_abi_elog_finish(elevel: c_int, msg: *const c_char
   ffi_guard((), || {
     // SAFETY: `cstr_to_string` checks null before calling `CStr::from_ptr`.
     let text = unsafe { cstr_to_string(msg) };
+    let active = active_scope();
     ERR_STATE.with(|st| {
       let mut st = st.borrow_mut();
+      st.align_scope(active);
       st.elevel = elevel;
       st.message = text;
     });

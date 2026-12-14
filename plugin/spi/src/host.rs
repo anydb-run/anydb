@@ -7,13 +7,14 @@
 use core::result::Result as StdResult;
 use std::borrow::Cow;
 
-use anydb_base::{SQLSTATE_FEATURE_NOT_SUPPORTED, SqlDiag};
+use anydb_base::{DatabaseId, SQLSTATE_FEATURE_NOT_SUPPORTED, SqlDiag, TenantId};
 use hio_sync::AbortToken;
 use ihash::HashMap;
 
 use crate::{
   def::PluginSqlResult,
   name::{ExtName, NameFold},
+  scope::PluginScope,
 };
 
 /// Boxed error payload keeping plugin `Result` values pointer-sized on hot paths.
@@ -50,6 +51,11 @@ pub trait PluginHost {
   /// Native extension polling loops call it through `ProcessInterrupts`, and a
   /// `true` result becomes `query_canceled`.
   fn is_aborted(&self) -> bool;
+
+  /// Active `(tenant, database, generation)` scope of the calling session.
+  fn scope(&self) -> PluginScope {
+    PluginScope::default()
+  }
 }
 
 /// Default lightweight [`PluginHost`] backed by an in-memory GUC map when no SQL host is active.
@@ -60,6 +66,7 @@ pub trait PluginHost {
 pub struct LocalPluginCallCtx<'a> {
   guc_map: Option<&'a mut HashMap<ExtName, String>>,
   abort: Option<&'a AbortToken>,
+  scope: PluginScope,
 }
 
 impl<'a> LocalPluginCallCtx<'a> {
@@ -68,7 +75,18 @@ impl<'a> LocalPluginCallCtx<'a> {
     guc_map: Option<&'a mut HashMap<ExtName, String>>,
     abort: Option<&'a AbortToken>,
   ) -> Self {
-    Self { guc_map, abort }
+    Self {
+      guc_map,
+      abort,
+      scope: PluginScope::new(TenantId::new(0), DatabaseId::new(0)),
+    }
+  }
+
+  /// Binds an explicit [`PluginScope`] to this call context.
+  #[must_use]
+  pub const fn with_scope(mut self, scope: PluginScope) -> Self {
+    self.scope = scope;
+    self
   }
 }
 
@@ -101,5 +119,9 @@ impl PluginHost for LocalPluginCallCtx<'_> {
 
   fn is_aborted(&self) -> bool {
     self.abort.is_some_and(AbortToken::is_aborted)
+  }
+
+  fn scope(&self) -> PluginScope {
+    self.scope
   }
 }

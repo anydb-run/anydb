@@ -1,103 +1,30 @@
 //! PostgreSQL extension custom GUC (`DefineCustom*Variable`, `GetConfigOptionByName`, `set_config_option`).
 
-use core::{
-  cell::RefCell,
-  ffi::{CStr, c_char, c_int, c_void},
-  ptr::{copy_nonoverlapping, null, null_mut},
-};
-use std::path::{Path, PathBuf};
+mod store;
 
-use anydb_plugin_spi::{PluginGucDef, PluginHost, PluginRegistry};
-use ihash::{HashMap, HashMapExt};
+use core::{
+  ffi::{CStr, c_char, c_int, c_void},
+  ptr::{null, null_mut},
+};
+use std::path::Path;
+
+use anydb_plugin_spi::{PluginGucDef, PluginHost, PluginRegistry, PluginScope};
+use store::{
+  CURRENT_LIB, GUC_STORE, GucDefEntry, GucTarget, active_scope, try_cstr_in_top_host,
+  try_palloc_cstr,
+};
+pub use store::{
+  clear_current_library, clear_db_guc, clear_scope_guc, deregister_library, guc_scope_cnt,
+  set_current_library, set_guc_max_scope_cnt,
+};
 
 use crate::{
   error::AbiError,
   error_shim::raise_pg_error_owned,
   ffi::ffi_guard,
-  memctx::{MemErr, pfree, top_memory_context, try_memory_context_alloc},
+  memctx::{MemErr, pfree},
   spi_shim::notify_host_guc,
 };
-
-enum GucTarget {
-  Str(*mut *mut c_char),
-  Int(*mut c_int),
-  Real(*mut f64),
-  Bool(*mut bool),
-  Enum(*mut c_int),
-}
-
-struct RegisteredGuc {
-  def: PluginGucDef,
-  val: String,
-  target: GucTarget,
-  int_min: i64,
-  int_max: i64,
-  real_min: f64,
-  real_max: f64,
-  /// Top-context string buffer installed by this host (never a `.so`-static pointer).
-  owned_str: *mut c_char,
-  /// Library that registered this GUC, so it can be evicted before `dlclose`.
-  owner: Option<PathBuf>,
-}
-
-thread_local! {
-  static GUC_STORE: RefCell<HashMap<String, RegisteredGuc>> = RefCell::new(HashMap::new());
-  static CURRENT_LIB: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
-}
-
-/// Fallible allocation of a NUL-terminated C string in `TopMemoryContext`.
-///
-/// Callers drop every heap local before turning the error into [`MemErr::raise`].
-///
-/// # Safety
-/// Must be called from an initialized host thread.
-unsafe fn try_cstr_in_top(value: &str) -> Result<*mut c_char, MemErr> {
-  let Some(size) = value.len().checked_add(1) else {
-    return Err(MemErr::ProgramLimit("configuration string size overflow"));
-  };
-  {
-    let top = top_memory_context();
-    let buf = try_memory_context_alloc(top, size)?.cast::<u8>();
-    // SAFETY: `buf` owns `size` writable bytes, one more than `value.len()`.
-    unsafe {
-      copy_nonoverlapping(value.as_ptr(), buf, value.len());
-      *buf.add(value.len()) = 0;
-    }
-    Ok(buf.cast::<c_char>())
-  }
-}
-
-/// Records which library's `_PG_init` is currently defining GUCs.
-pub fn set_current_library(path: &Path) {
-  CURRENT_LIB.with(|slot| *slot.borrow_mut() = Some(path.to_path_buf()));
-}
-
-/// Clears the active library owner after `_PG_init` returns.
-pub fn clear_current_library() {
-  CURRENT_LIB.with(|slot| *slot.borrow_mut() = None);
-}
-
-/// Evicts every GUC registered by `path` before its `.so` is unmapped by `dlclose`.
-pub fn deregister_library(path: &Path) {
-  GUC_STORE.with(|store| {
-    let mut map = store.borrow_mut();
-    let key_li: Vec<String> = map
-      .iter()
-      .filter(|(_, entry)| entry.owner.as_deref() == Some(path))
-      .map(|(key, _)| key.clone())
-      .collect();
-    for key in key_li {
-      if let Some(entry) = map.remove(&key) {
-        // SAFETY: `owned_str` always points into `TopMemoryContext`, not into the library.
-        unsafe {
-          if !entry.owned_str.is_null() {
-            pfree(entry.owned_str.cast::<c_void>());
-          }
-        }
-      }
-    }
-  });
-}
 
 unsafe fn cstr_opt(ptr: *const c_char) -> Option<String> {
   if ptr.is_null() {
@@ -128,15 +55,19 @@ pub fn sync_opened_library_guc_to_registry(owner: &Path, registry: &mut PluginRe
 
 fn sync_library_guc(owner: &Path, registry: &mut PluginRegistry, keep_current: bool) {
   let scope = registry.active_scope();
+  let active = active_scope();
   GUC_STORE.with(|store| {
-    for entry in store.borrow().values() {
+    let store = store.borrow();
+    for entry in store.def_map.values() {
       if entry.owner.as_deref() != Some(owner)
         || registry.guc_def_in(scope, &entry.def.name).is_some()
       {
         continue;
       }
       let value = if keep_current {
-        entry.val.as_str()
+        store
+          .current_val(active, entry.def.name.as_ref())
+          .unwrap_or(entry.def.default_val.as_ref())
       } else {
         entry.def.default_val.as_ref()
       };
@@ -149,22 +80,36 @@ fn sync_library_guc(owner: &Path, registry: &mut PluginRegistry, keep_current: b
 /// Restores every registered GUC's session value into its C variable.
 ///
 /// A single `.so` is shared by every tenant on a worker core, so the C global
-/// must be re-seeded from the calling session before each native invocation.
-/// Hosts with no session GUC context leave the current C value untouched.
+/// must be re-seeded from the calling session (or that scope's default) before
+/// each native invocation.
 pub fn apply_host_guc(host: &dyn PluginHost) -> Result<(), AbiError> {
-  let value_li: Vec<(String, String)> = GUC_STORE.with(|store| {
+  let scope = active_scope();
+  let value_li: Vec<(String, String, bool)> = GUC_STORE.with(|store| {
+    let store = store.borrow();
     store
-      .borrow()
+      .def_map
       .values()
-      .filter_map(|entry| {
-        host
-          .get_guc(&entry.def.name)
-          .map(|value| (entry.def.name.to_string(), value.into_owned()))
+      .map(|entry| {
+        let name = entry.def.name.to_string();
+        if let Some(value) = host.get_guc(&name) {
+          (name, value.into_owned(), true)
+        } else {
+          let fallback = store
+            .current_val(scope, &name)
+            .unwrap_or(entry.def.default_val.as_ref())
+            .to_owned();
+          (name, fallback, false)
+        }
       })
       .collect()
   });
-  for (name, value) in value_li {
-    match set_abi_guc(&name, &value) {
+  for (name, value, from_host) in value_li {
+    let res = if from_host {
+      set_abi_guc_for(scope, &name, &value)
+    } else {
+      sync_c_guc_only(&name, &value)
+    };
+    match res {
       Ok(true) => {}
       Ok(false) => {
         return Err(AbiError::Guc(format!(
@@ -177,25 +122,41 @@ pub fn apply_host_guc(host: &dyn PluginHost) -> Result<(), AbiError> {
   Ok(())
 }
 
-/// Updates both `GUC_STORE` and the C extension's underlying variable pointer when set via SQL `SET`.
-///
-/// Returns `Ok(false)` for an unknown GUC or a value that fails type/range validation without
-/// mutating the extension's C variable. A failed string allocation returns `Err` only after the
-/// store borrow is released, so the caller can raise without leaving `GUC_STORE` borrowed.
+/// Updates both the current scope's `GUC_STORE` slot and the C extension's underlying variable.
 pub(crate) fn set_abi_guc(name: &str, value: &str) -> Result<bool, MemErr> {
+  set_abi_guc_for(active_scope(), name, value)
+}
+
+/// Updates both `scope`'s `GUC_STORE` slot and the C extension's underlying variable.
+pub(crate) fn set_abi_guc_in(scope: PluginScope, name: &str, value: &str) -> Result<bool, MemErr> {
+  set_abi_guc_for(Some(scope), name, value)
+}
+
+fn set_abi_guc_for(scope: Option<PluginScope>, name: &str, value: &str) -> Result<bool, MemErr> {
   // SAFETY: Called from an initialized host thread.
-  set_abi_guc_with(name, value, |text| unsafe { try_cstr_in_top(text) })
+  set_abi_guc_with(scope, name, value, true, |text| unsafe {
+    try_cstr_in_top_host(text)
+  })
+}
+
+fn sync_c_guc_only(name: &str, value: &str) -> Result<bool, MemErr> {
+  // SAFETY: Called from an initialized host thread.
+  set_abi_guc_with(None, name, value, false, |text| unsafe {
+    try_cstr_in_top_host(text)
+  })
 }
 
 fn set_abi_guc_with(
+  scope: Option<PluginScope>,
   name: &str,
   value: &str,
+  persist_scope: bool,
   allocate: impl FnOnce(&str) -> Result<*mut c_char, MemErr>,
 ) -> Result<bool, MemErr> {
   let key = name.to_ascii_lowercase();
   GUC_STORE.with(|store| {
-    let mut map = store.borrow_mut();
-    let Some(entry) = map.get_mut(&key) else {
+    let mut store = store.borrow_mut();
+    let Some(entry) = store.def_map.get_mut(&key) else {
       return Ok(false);
     };
     match entry.target {
@@ -204,7 +165,7 @@ fn set_abi_guc_with(
           Ok(buf) => buf,
           Err(err) => {
             // `err.raise` longjmps and would skip both drops.
-            drop(map);
+            drop(store);
             drop(key);
             return Err(err);
           }
@@ -257,16 +218,65 @@ fn set_abi_guc_with(
       }
       _ => return Ok(false),
     }
-    entry.val = value.to_owned();
+    if persist_scope {
+      store.set_scoped_val(scope, &key, value.to_owned());
+    }
     Ok(true)
   })
 }
 
-/// Reads an extension GUC registered via `DefineCustom*Variable`.
+/// Reads an extension GUC registered via `DefineCustom*Variable` in the active scope.
 #[must_use]
 pub fn get_abi_guc(name: &str) -> Option<String> {
+  get_abi_guc_for(active_scope(), name)
+}
+
+/// Reads an extension GUC registered via `DefineCustom*Variable` for `scope`.
+#[must_use]
+pub fn get_abi_guc_in(scope: PluginScope, name: &str) -> Option<String> {
+  get_abi_guc_for(Some(scope), name)
+}
+
+fn get_abi_guc_for(scope: Option<PluginScope>, name: &str) -> Option<String> {
   let key = name.to_ascii_lowercase();
-  GUC_STORE.with(|store| store.borrow().get(&key).map(|e| e.val.clone()))
+  GUC_STORE.with(|store| store.borrow().current_val(scope, &key).map(str::to_owned))
+}
+
+fn get_scoped_override(scope: Option<PluginScope>, name: &str) -> Option<String> {
+  let key = name.to_ascii_lowercase();
+  GUC_STORE.with(|store| {
+    let store = store.borrow();
+    match scope {
+      Some(sc) => store
+        .scope_map
+        .get(&sc)
+        .and_then(|entry| entry.val_map.get(&key))
+        .cloned(),
+      None => store.unscoped_map.get(&key).cloned(),
+    }
+  })
+}
+
+fn restore_scoped_override(scope: Option<PluginScope>, name: &str, prev: Option<&str>) {
+  let key = name.to_ascii_lowercase();
+  let default_val = GUC_STORE.with(|store| {
+    let mut store = store.borrow_mut();
+    match prev {
+      Some(val) => {
+        store.set_scoped_val(scope, &key, val.to_owned());
+      }
+      None => {
+        store.clear_scoped_val(scope, &key);
+      }
+    }
+    store
+      .def_map
+      .get(&key)
+      .map(|entry| entry.def.default_val.to_string())
+  });
+  if let Some(target_val) = prev.or(default_val.as_deref()) {
+    let _ = sync_c_guc_only(name, target_val);
+  }
 }
 
 fn parse_bool(value: &str) -> Option<bool> {
@@ -303,15 +313,15 @@ fn register_entry(
   let key = name_str.to_ascii_lowercase();
   let owner = CURRENT_LIB.with(|slot| slot.borrow().clone());
   GUC_STORE.with(|store| {
-    store.borrow_mut().insert(
+    let mut store = store.borrow_mut();
+    if let Some(prev) = store.def_map.insert(
       key.clone(),
-      RegisteredGuc {
+      GucDefEntry {
         def: PluginGucDef {
           name: key.into(),
-          default_val: default_val.clone().into(),
+          default_val: default_val.into(),
           short_desc: desc_str.into(),
         },
-        val: default_val,
         target,
         int_min: limit.int_min,
         int_max: limit.int_max,
@@ -320,7 +330,12 @@ fn register_entry(
         owned_str,
         owner,
       },
-    );
+    ) && !prev.owned_str.is_null()
+      && prev.owned_str != owned_str
+    {
+      // SAFETY: Frees superseded host-owned GUC string on re-registration.
+      unsafe { pfree(prev.owned_str.cast::<c_void>()) };
+    }
   });
 }
 
@@ -412,8 +427,8 @@ pub unsafe extern "C" fn anydb_abi_define_custom_guc(req: *const DefineCustomGuc
         let ptr = r.value_addr.cast::<*mut c_char>();
         // SAFETY: `cstr_opt` guards null.
         let boot = unsafe { cstr_opt(r.str_boot) }.unwrap_or_default();
-        // SAFETY: Allocates the boot string in TopMemoryContext so it outlives the call arena.
-        let owned = match unsafe { try_cstr_in_top(&boot) } {
+        // SAFETY: Allocates the boot string in host TopMemoryContext so it outlives the call arena.
+        let owned = match unsafe { try_cstr_in_top_host(&boot) } {
           Ok(owned) => owned,
           Err(err) => {
             drop(boot);
@@ -479,8 +494,8 @@ pub unsafe extern "C" fn get_config_option_by_name(
     };
     if !varname_out.is_null() {
       let canonical = name_str.to_ascii_lowercase();
-      // SAFETY: Canonical lower-case name allocated in TopMemoryContext so it outlives the call.
-      let ptr = match unsafe { try_cstr_in_top(&canonical) } {
+      // SAFETY: Canonical lower-case name allocated in active call arena (or top context).
+      let ptr = match unsafe { try_palloc_cstr(&canonical) } {
         Ok(ptr) => ptr,
         Err(err) => {
           drop(canonical);
@@ -493,8 +508,8 @@ pub unsafe extern "C" fn get_config_option_by_name(
       unsafe { *varname_out = ptr };
     }
     drop(name_str);
-    // SAFETY: Allocates NUL-terminated copy in TopMemoryContext.
-    match unsafe { try_cstr_in_top(&val) } {
+    // SAFETY: Allocates NUL-terminated copy in active call arena (or top context).
+    match unsafe { try_palloc_cstr(&val) } {
       Ok(ptr) => ptr,
       Err(err) => {
         drop(val);
@@ -526,9 +541,13 @@ pub unsafe extern "C" fn set_config_option(
     };
     // SAFETY: `cstr_opt` checks non-null.
     let val_str = unsafe { cstr_opt(value) }.unwrap_or_default();
+    let scope = active_scope();
+    let prev = get_scoped_override(scope, &name_str);
     match set_abi_guc(&name_str, &val_str) {
       Ok(updated) => {
         if updated && let Err(err) = notify_host_guc(&name_str, &val_str) {
+          restore_scoped_override(scope, &name_str, prev.as_deref());
+          drop(prev);
           drop(name_str);
           drop(val_str);
           let diag = *err;
@@ -541,7 +560,8 @@ pub unsafe extern "C" fn set_config_option(
         c_int::from(updated)
       }
       Err(err) => {
-        // `err.raise` longjmps and would skip both drops.
+        // `err.raise` longjmps and would skip all heap locals.
+        drop(prev);
         drop(name_str);
         drop(val_str);
         err.raise()

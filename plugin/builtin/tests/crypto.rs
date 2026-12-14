@@ -2,13 +2,20 @@
 
 #![cfg(any(feature = "pgcrypto", feature = "uuid_ossp"))]
 
+#[cfg(feature = "uuid_ossp")]
+use anydb_base::{DatabaseId, TenantId};
 use anydb_base::{OwnedDatum, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE};
 #[cfg(feature = "pgcrypto")]
 use anydb_plugin::PgCryptoPlugin;
 #[cfg(feature = "uuid_ossp")]
-use anydb_plugin::UuidOsspPlugin;
+use anydb_plugin::{
+  UuidOsspPlugin, clear_uuid_v1_db, clear_uuid_v1_scope, set_uuid_v1_max_scope_cnt,
+  uuid_v1_scope_cnt,
+};
 #[cfg(feature = "pgcrypto")]
 use anydb_plugin_spi::PluginFuncHandler;
+#[cfg(feature = "uuid_ossp")]
+use anydb_plugin_spi::PluginScope;
 use anydb_plugin_spi::{LocalPluginCallCtx, PgPlugin, PluginRegistry, Result};
 #[cfg(feature = "uuid_ossp")]
 use uuid::Uuid;
@@ -561,4 +568,108 @@ fn uuid_and_pgcrypto_plugin_are_usable_together() {
   let _host = LocalPluginCallCtx::default();
   assert!(registry.resolve_func("digest", 2).is_some());
   assert!(registry.resolve_func("uuid_generate_v5", 2).is_some());
+}
+
+#[cfg(feature = "uuid_ossp")]
+#[test]
+fn uuid_v1_clock_state_is_isolated_per_scope_and_bounded() {
+  let mut registry = PluginRegistry::new();
+  registry.register_builtin(&UuidOsspPlugin);
+  let scope_a = PluginScope::with_gen(TenantId::new(101), DatabaseId::new(1), 1);
+  let scope_b = PluginScope::with_gen(TenantId::new(102), DatabaseId::new(1), 1);
+  let scope_a_rebuilt = PluginScope::with_gen(TenantId::new(101), DatabaseId::new(1), 2);
+  clear_uuid_v1_db(TenantId::new(101), DatabaseId::new(1));
+  clear_uuid_v1_scope(scope_b);
+
+  for scope in [scope_a, scope_b, scope_a_rebuilt] {
+    registry
+      .install_builtin_in(scope, "uuid-ossp", Default::default(), None)
+      .expect("install uuid-ossp");
+  }
+
+  let mut host_a = LocalPluginCallCtx::default().with_scope(scope_a);
+  let mut host_b = LocalPluginCallCtx::default().with_scope(scope_b);
+  let mut host_rebuilt = LocalPluginCallCtx::default().with_scope(scope_a_rebuilt);
+
+  let extract = |res: OwnedDatum| -> (u16, [u8; 6]) {
+    let OwnedDatum::Uuid(id) = res else {
+      panic!("expected uuid");
+    };
+    let bytes = id.as_bytes();
+    let seq = (u16::from(bytes[8] & 0x3f) << 8) | u16::from(bytes[9]);
+    let mut node = [0_u8; 6];
+    node.copy_from_slice(&bytes[10..16]);
+    (seq, node)
+  };
+
+  let (seq_a0, node_a0) = extract(
+    registry
+      .resolve_func_in(scope_a, "uuid_generate_v1", 0)
+      .unwrap()
+      .eval_scalar(&[], &mut host_a)
+      .unwrap(),
+  );
+  let (seq_b0, node_b0) = extract(
+    registry
+      .resolve_func_in(scope_b, "uuid_generate_v1", 0)
+      .unwrap()
+      .eval_scalar(&[], &mut host_b)
+      .unwrap(),
+  );
+  let (_seq_r0, node_r0) = extract(
+    registry
+      .resolve_func_in(scope_a_rebuilt, "uuid_generate_v1", 0)
+      .unwrap()
+      .eval_scalar(&[], &mut host_rebuilt)
+      .unwrap(),
+  );
+
+  // Distinct random nodes across tenants and database generations.
+  assert_ne!(node_a0, node_b0);
+  assert_ne!(node_a0, node_r0);
+
+  // Hammer tenant A in a tight loop: tenant B's node and clock sequence must stay untouched.
+  for _ in 0..200 {
+    let (_seq, node) = extract(
+      registry
+        .resolve_func_in(scope_a, "uuid_generate_v1", 0)
+        .unwrap()
+        .eval_scalar(&[], &mut host_a)
+        .unwrap(),
+    );
+    assert_eq!(node, node_a0);
+  }
+  let (seq_b1, node_b1) = extract(
+    registry
+      .resolve_func_in(scope_b, "uuid_generate_v1", 0)
+      .unwrap()
+      .eval_scalar(&[], &mut host_b)
+      .unwrap(),
+  );
+  assert_eq!(node_b1, node_b0);
+  assert!(
+    seq_b1 == seq_b0 || seq_b1 == ((seq_b0.wrapping_add(1)) & 0x3fff),
+    "tenant A churn must not advance tenant B clock_seq (seq_a0={seq_a0}, seq_b0={seq_b0}, seq_b1={seq_b1})"
+  );
+
+  // Drop extension with host clears scope V1_STATE.
+  let before_drop = uuid_v1_scope_cnt();
+  registry
+    .drop_extension_cascade_in(scope_b, "uuid-ossp", false, Some(&mut host_b), false)
+    .expect("drop uuid-ossp");
+  assert!(uuid_v1_scope_cnt() < before_drop);
+
+  // High-frequency switching across 200 scopes respects cap.
+  set_uuid_v1_max_scope_cnt(16);
+  let v1_fn = registry
+    .resolve_func_in(scope_a, "uuid_generate_v1", 0)
+    .expect("uuid_generate_v1 registered");
+  for idx in 1_u64..=200 {
+    let sc = PluginScope::with_gen(TenantId::new(200 + idx), DatabaseId::new(1), idx);
+    let mut host = LocalPluginCallCtx::default().with_scope(sc);
+    let _ = v1_fn.eval_scalar(&[], &mut host).unwrap();
+    assert!(uuid_v1_scope_cnt() <= 16);
+  }
+  set_uuid_v1_max_scope_cnt(512);
+  clear_uuid_v1_db(TenantId::new(101), DatabaseId::new(1));
 }

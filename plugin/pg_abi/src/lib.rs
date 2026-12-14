@@ -12,6 +12,7 @@ pub(crate) mod fmgr;
 pub(crate) mod guc;
 pub(crate) mod hash;
 mod install_diff;
+mod lib_cache;
 pub(crate) mod loader;
 pub(crate) mod memctx;
 pub(crate) mod misc;
@@ -32,13 +33,13 @@ use std::{
   rc::Rc,
 };
 
-use anydb_base::SqlType;
+use anydb_base::{DatabaseId, SqlType, TenantId};
 use anydb_plugin_spi::{
   InstallExtOpt, InstalledExtension, PluginErr, PluginFuncDef, PluginFuncHandler, PluginHost,
-  PluginRegistry, PluginTypeDef, PluginVolatility, Result as SpiResult, ascii_lower,
+  PluginRegistry, PluginScope, PluginTypeDef, PluginVolatility, Result as SpiResult, ascii_lower,
   normalize_ext_name,
 };
-use ihash::{HashMap, HashMapExt};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 #[doc(hidden)]
 pub use crate::abi_type::{FunctionCallInfoBaseData, NullableDatum};
@@ -52,10 +53,12 @@ pub use crate::install_diff::{
 pub use crate::loader::PgSharedLib;
 use crate::{
   control::PgControl,
-  fmgr::{alloc_fn_oid, invoke_v1_scalar, register_oid_v1_fn_for_lib},
+  fmgr::{FnOidGuard, alloc_fn_oid, invoke_v1_scalar, register_oid_v1_fn_for_scope},
   guc::{
-    apply_host_guc, set_abi_guc, sync_library_guc_to_registry, sync_opened_library_guc_to_registry,
+    apply_host_guc, set_abi_guc, set_abi_guc_in, sync_library_guc_to_registry,
+    sync_opened_library_guc_to_registry,
   },
+  lib_cache::{DEFAULT_MAX_LIB_CNT, LibCacheEntry},
   loader::PgSharedLib as SharedLib,
   memctx::AbiExclusiveGuard,
   script::{find_upgrade_chain, load_install_script, prepare_script_stmt_li},
@@ -65,11 +68,35 @@ use crate::{
 };
 pub use crate::{
   error::{AbiError, Result},
-  fmgr::fmgr_arg_type,
+  error_shim::{has_pending_error, reset_pending_error, reset_pending_error_for_scope},
+  fmgr::{
+    deregister_db_fn_li, deregister_scope_fn_li, fmgr_arg_type, fn_oid_cnt, free_oid_cnt,
+    next_fn_oid,
+  },
+  guc::{
+    clear_db_guc, clear_scope_guc, get_abi_guc, get_abi_guc_in, guc_scope_cnt,
+    set_guc_max_scope_cnt,
+  },
   loader::ensure_abi_symbol_link,
+  memctx::{MemStat, clear_db_mem, clear_scope_mem, mem_stat},
   scope::{AbiScope, AbiScopeGuard},
   spi_shim::spi_col_type,
 };
+
+/// Clears all thread-local C-ABI state (GUCs, fmgr OIDs, memory contexts, pending errors) for `scope`.
+pub fn clear_scope_runtime(scope: PluginScope) {
+  clear_scope_guc(scope);
+  let _ = deregister_scope_fn_li(scope);
+  clear_scope_mem(scope);
+  reset_pending_error_for_scope(scope);
+}
+
+/// Clears all thread-local C-ABI state for every generation of `(tenant_id, db_id)`.
+pub fn clear_db_runtime(tenant_id: TenantId, db_id: DatabaseId) {
+  clear_db_guc(tenant_id, db_id);
+  let _ = deregister_db_fn_li(tenant_id, db_id);
+  clear_db_mem(tenant_id, db_id);
+}
 
 /// Parsed `.control` metadata and SQL installation statements ready for async execution.
 #[derive(Debug, Clone)]
@@ -150,7 +177,9 @@ pub const UPSTREAM_EXT_NAME_LI: &[&str] = &[
 pub struct PgAbiHost {
   control_dir_li: Vec<PathBuf>,
   lib_dir_li: Vec<PathBuf>,
-  lib_map: HashMap<PathBuf, Rc<SharedLib>>,
+  pub(crate) lib_map: HashMap<PathBuf, LibCacheEntry>,
+  pub(crate) access_tick: u64,
+  pub(crate) max_lib_cnt: usize,
 }
 
 impl Default for PgAbiHost {
@@ -219,6 +248,8 @@ impl PgAbiHost {
       control_dir_li,
       lib_dir_li,
       lib_map: HashMap::new(),
+      access_tick: 0,
+      max_lib_cnt: DEFAULT_MAX_LIB_CNT,
     }
   }
 
@@ -250,9 +281,14 @@ impl PgAbiHost {
   /// Updates the C variable behind an ABI-managed GUC when it exists.
   ///
   /// Session-visible state lives in the caller's scoped registry; this only
-  /// mirrors the value into the extension's own storage.
+  /// mirrors the value into the extension's own storage for the active scope.
   pub fn update_guc(&self, name: &str, value: &str) -> Result<bool> {
     set_abi_guc(name, value).map_err(AbiError::from)
+  }
+
+  /// Updates an ABI-managed GUC inside an explicit `scope` and syncs the C variable.
+  pub fn update_guc_in(&self, scope: PluginScope, name: &str, value: &str) -> Result<bool> {
+    set_abi_guc_in(scope, name, value).map_err(AbiError::from)
   }
 
   /// Resolves an extension shared library path (`$libdir/foo`, relative name, or explicit `.so`).
@@ -274,14 +310,28 @@ impl PgAbiHost {
     registry: &mut PluginRegistry,
   ) -> Result<Rc<SharedLib>> {
     let path = self.resolve_so_path(mod_spec)?;
-    if let Some(cached) = self.lib_map.get(&path) {
-      let cached = Rc::clone(cached);
+    let scope = registry.active_scope();
+    let seq = self.next_lib_seq();
+    if let Some(entry) = self.lib_map.get_mut(&path) {
+      entry.last_used = seq;
+      entry.scope_set.insert(scope);
+      let cached = Rc::clone(&entry.lib);
       sync_library_guc_to_registry(&path, registry);
       return Ok(cached);
     }
+    self.evict_excess_lib_li(self.max_lib_cnt.saturating_sub(1));
     let lib = Rc::new(SharedLib::open(&path)?);
     sync_opened_library_guc_to_registry(&path, registry);
-    self.lib_map.insert(path, Rc::clone(&lib));
+    let mut scope_set = HashSet::new();
+    scope_set.insert(scope);
+    self.lib_map.insert(
+      path,
+      LibCacheEntry {
+        lib: Rc::clone(&lib),
+        scope_set,
+        last_used: seq,
+      },
+    );
     Ok(lib)
   }
 
@@ -292,20 +342,25 @@ impl PgAbiHost {
     registry: &mut PluginRegistry,
   ) -> Result<PluginFuncDef> {
     let lib = self.open_library(spec.mod_spec, registry)?;
+    if let Some(entry) = self.lib_map.get_mut(lib.path()) {
+      entry.scope_set.insert(spec.scope.plugin);
+    }
     let fn_ptr = lib.resolve_v1_fn(spec.link_symbol)?;
     let fn_oid = alloc_fn_oid();
-    register_oid_v1_fn_for_lib(fn_oid, fn_ptr, lib.path());
+    register_oid_v1_fn_for_scope(fn_oid, fn_ptr, lib.path(), spec.scope.plugin);
 
     let arg_ty_for_call = spec.arg_ty_li.clone();
     let ret_ty = spec.ret_ty;
     let strict = spec.strict;
     let scope = spec.scope;
     let lib_keepalive = Rc::clone(&lib);
+    let oid_guard = FnOidGuard { oid: fn_oid };
 
     let handler = if spec.returns_set {
       let out_ty_li = vec![ret_ty];
       PluginFuncHandler::SetReturning(Rc::new(move |arg_li, host| {
         let _keepalive = &lib_keepalive;
+        let _oid_guard = &oid_guard;
         // One scope guard and one process-wide exclusive guard cover the whole
         // invocation; the invoke helpers no longer re-enter either.
         let _scope = scope.enter();
@@ -319,6 +374,7 @@ impl PgAbiHost {
     } else {
       PluginFuncHandler::Scalar(Rc::new(move |arg_li, host| {
         let _keepalive = &lib_keepalive;
+        let _oid_guard = &oid_guard;
         let _scope = scope.enter();
         let _exclusive = AbiExclusiveGuard::enter();
         apply_host_guc(host)?;

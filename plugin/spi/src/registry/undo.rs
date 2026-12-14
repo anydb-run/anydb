@@ -26,40 +26,53 @@ impl PluginRegistry {
     for op in op_li {
       match op {
         PluginUndoOp::RemoveFunc(func) => {
-          self
-            .target_state_mut(target)
-            .remove_func_sig(&func.name, &func.arg_ty_li, func.variadic);
+          if let Some(state) = self.target_state_exists_mut(target) {
+            state.remove_func_sig(&func.name, &func.arg_ty_li, func.variadic);
+          }
         }
         PluginUndoOp::RestoreFunc(func) => register_func_into(self.target_state_mut(target), func),
-        PluginUndoOp::RemoveOp(op) => self.target_state_mut(target).remove_op(&op),
+        PluginUndoOp::RemoveOp(op) => {
+          if let Some(state) = self.target_state_exists_mut(target) {
+            state.remove_op(&op);
+          }
+        }
         PluginUndoOp::RestoreOp(op) => register_op_into(self.target_state_mut(target), op),
         PluginUndoOp::RemoveType(name) => {
-          self
-            .target_state_mut(target)
-            .type_map
-            .remove(NameFold::plain(&name).as_str());
+          if let Some(state) = self.target_state_exists_mut(target) {
+            state.type_map.remove(NameFold::plain(&name).as_str());
+          }
         }
         PluginUndoOp::RestoreType(ty) => register_type_into(self.target_state_mut(target), ty),
         PluginUndoOp::RemoveGuc(name) => {
           let key = NameFold::plain(&name);
-          let state = self.target_state_mut(target);
-          state.guc_map.remove(key.as_str());
-          state.guc_def_map.remove(key.as_str());
+          if let Some(state) = self.target_state_exists_mut(target) {
+            state.guc_map.remove(key.as_str());
+            state.guc_def_map.remove(key.as_str());
+          }
         }
         PluginUndoOp::RestoreGuc(guc) => register_guc_into(self.target_state_mut(target), guc),
-        PluginUndoOp::RemoveIndexAm(am) => self.target_state_mut(target).remove_index_am(&am),
+        PluginUndoOp::RemoveIndexAm(am) => {
+          if let Some(state) = self.target_state_exists_mut(target) {
+            state.remove_index_am(&am);
+          }
+        }
         PluginUndoOp::RestoreIndexAm(am) => {
           merge_index_am_into(self.target_state_mut(target), &am);
         }
         PluginUndoOp::RemoveInstalled(name) => {
-          if let Some(ext) = self.target_state_mut(target).remove(&name) {
-            self.target_state_mut(target).remove_owned(&ext);
+          if let Some(state) = self.target_state_exists_mut(target)
+            && let Some(ext) = state.remove(&name)
+          {
+            state.remove_owned(&ext);
           }
         }
         PluginUndoOp::RestoreInstalled(snapshot) => {
           restore_snapshot_into(self, target, *snapshot);
         }
       }
+    }
+    if let PluginTarget::Scope(scope) = target {
+      self.prune_if_empty(scope);
     }
   }
 }

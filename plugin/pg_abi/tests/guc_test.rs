@@ -40,7 +40,13 @@ unsafe extern "C" fn write_large_guc(fcinfo: *mut c_void) -> usize {
   // SAFETY: Zero-filled anonymous pages are valid UTF-8, and the string is never read.
   let text = unsafe { str::from_utf8_unchecked(raw_slice) };
   // SAFETY: `req.abi` stays alive and unborrowed for the whole protected call.
-  match unsafe { (*req.abi).update_guc("c_ext_fixture.label", text) } {
+  match unsafe {
+    (*req.abi).update_guc_in(
+      AbiScope::new(TenantId::new(1), DatabaseId::new(1)).plugin,
+      "c_ext_fixture.label",
+      text,
+    )
+  } {
     Ok(true) => 1,
     Ok(false) => 0,
     Err(_) => 2,
@@ -101,7 +107,12 @@ fn failed_string_allocation_releases_the_store_borrow() {
   );
   let read_probe = load_probe(&mut abi, &path, "guc_label_len", Vec::new());
 
-  assert!(abi.update_guc("c_ext_fixture.label", "ok").unwrap());
+  let scope = AbiScope::new(TenantId::new(1), DatabaseId::new(1)).plugin;
+  assert!(
+    abi
+      .update_guc_in(scope, "c_ext_fixture.label", "ok")
+      .unwrap()
+  );
   assert_eq!(label_len(&read_probe), 2);
 
   // Map just past `MAX_ALLOC_SIZE` without touching any page. The GUC copy must
@@ -139,7 +150,11 @@ fn failed_string_allocation_releases_the_store_borrow() {
   assert_eq!(code, 2, "over-limit GUC allocation must return an error");
 
   // The failed write must have released the store borrow before jumping.
-  assert!(abi.update_guc("c_ext_fixture.label", "after").unwrap());
+  assert!(
+    abi
+      .update_guc_in(scope, "c_ext_fixture.label", "after")
+      .unwrap()
+  );
   assert_eq!(label_len(&read_probe), 5);
 }
 
