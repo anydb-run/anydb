@@ -26,6 +26,21 @@ pub(crate) fn rand_next(state: &mut u64) -> u64 {
   value
 }
 
+/// Returns a uniformly distributed value below `bound` without modulo bias.
+#[inline]
+pub(crate) fn rand_below_u64(state: &mut u64, bound: u64) -> u64 {
+  if bound <= 1 {
+    return 0;
+  }
+  let limit = u64::MAX - (u64::MAX % bound);
+  loop {
+    let val = rand_next(state);
+    if val < limit {
+      return val % bound;
+    }
+  }
+}
+
 /// Returns a uniformly distributed value below `bound`.
 #[inline]
 pub(crate) fn rand_below(state: &mut u64, bound: usize) -> usize {
@@ -33,15 +48,26 @@ pub(crate) fn rand_below(state: &mut u64, bound: usize) -> usize {
     return 0;
   }
   let bound = u64::try_from(bound).unwrap_or(u64::MAX);
-  usize::try_from(rand_next(state) % bound).unwrap_or(0)
+  usize::try_from(rand_below_u64(state, bound)).unwrap_or(0)
+}
+
+/// Partially shuffles `item_li` in place using `draw(rem)` for each step.
+#[inline]
+pub(crate) fn partial_shuffle_with<T>(
+  item_li: &mut [T],
+  take: usize,
+  mut draw: impl FnMut(u64) -> u64,
+) {
+  let take = take.min(item_li.len());
+  for idx in 0..take {
+    let rem = u64::try_from(item_li.len() - idx).unwrap_or(u64::MAX);
+    let offset = usize::try_from(draw(rem) % rem).unwrap_or(0);
+    item_li.swap(idx, idx + offset);
+  }
 }
 
 /// Partially shuffles `item_li` in place, keeping the first `take` positions.
 #[inline]
 pub(crate) fn partial_shuffle<T>(item_li: &mut [T], take: usize, state: &mut u64) {
-  let take = take.min(item_li.len());
-  for idx in 0..take {
-    let swap = idx + rand_below(state, item_li.len() - idx);
-    item_li.swap(idx, swap);
-  }
+  partial_shuffle_with(item_li, take, |rem| rand_below_u64(state, rem));
 }

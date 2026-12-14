@@ -4,8 +4,10 @@ use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
 use anydb_kv::{KvError, TiKvTxn, TxnCfg, TxnMode};
 use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
 use anydb_valkey_store::{
-  Error, GcDrain, KeyValue, PhysDb, SRandMember, SetCfg, ValkeyKeyspace, ValkeyMeta, ValkeyStore,
-  decode_meta, encode_meta, meta_key, set_data_key, set_index_end, set_index_start,
+  COUNTER_SHARD_CNT, Error, GcDrain, KeyValue, PhysDb, SRandMember, SetCfg, ValkeyKeyspace,
+  ValkeyMeta, ValkeyStore, counter_shard_of, decode_meta, encode_meta, meta_key, set_data_end,
+  set_data_key, set_data_start, set_index_end, set_index_key, set_index_member_end,
+  set_index_start, set_pos_decode, set_slot_len_key,
 };
 use hio::MockRuntime;
 
@@ -93,6 +95,68 @@ impl Fixture {
       .into_iter()
       .map(|(key, value)| (self.keyspace.strip(&key).unwrap().to_vec(), value))
       .collect()
+  }
+
+  fn member_index_pair_li(&self, version: u64) -> Vec<KeyValue> {
+    let begin = self
+      .keyspace
+      .pack(&set_index_start(tenant(), phys(), version));
+    let end = self
+      .keyspace
+      .pack(&set_index_member_end(tenant(), phys(), version));
+    self
+      .cluster
+      .scan_range(&begin, &end, self.cluster.tso_one(), 4_096)
+      .into_iter()
+      .map(|(key, value)| (self.keyspace.strip(&key).unwrap().to_vec(), value))
+      .collect()
+  }
+
+  fn data_pair_li(&self, version: u64) -> Vec<KeyValue> {
+    let begin = self
+      .keyspace
+      .pack(&set_data_start(tenant(), phys(), version));
+    let end = self.keyspace.pack(&set_data_end(tenant(), phys(), version));
+    self
+      .cluster
+      .scan_range(&begin, &end, self.cluster.tso_one(), 4_096)
+      .into_iter()
+      .map(|(key, value)| (self.keyspace.strip(&key).unwrap().to_vec(), value))
+      .collect()
+  }
+
+  fn assert_bidirectional_slot_map(&self, key: &[u8]) {
+    let meta = self.meta(key).unwrap();
+    let version = meta.version;
+    let data_li = self.data_pair_li(version);
+    let data_prefix = set_data_start(tenant(), phys(), version);
+    let mut slot_len_li = [0_u64; COUNTER_SHARD_CNT as usize];
+    for slot in 0..COUNTER_SHARD_CNT {
+      let physical = self
+        .keyspace
+        .pack(&set_slot_len_key(tenant(), phys(), version, slot));
+      slot_len_li[usize::from(slot)] = self
+        .cluster
+        .get_value(&physical, self.cluster.tso_one())
+        .map(|raw| set_pos_decode(&raw).unwrap())
+        .unwrap_or(0);
+    }
+    let total_slot_len: u64 = slot_len_li.iter().sum();
+    assert_eq!(total_slot_len, u64::try_from(data_li.len()).unwrap());
+    let index_li = self.member_index_pair_li(version);
+    assert_eq!(index_li.len(), data_li.len());
+    for (data_key, raw_pos) in &data_li {
+      let member = data_key.strip_prefix(data_prefix.as_slice()).unwrap();
+      let pos = set_pos_decode(raw_pos).unwrap();
+      let slot = counter_shard_of(member);
+      assert!(pos < slot_len_li[usize::from(slot)]);
+      let expected_index_key = set_index_key(tenant(), phys(), version, slot, pos);
+      let found = index_li
+        .iter()
+        .find(|(idx_key, _)| idx_key == &expected_index_key)
+        .expect("reverse slot-pos index row must exist");
+      assert_eq!(found.1.as_slice(), member);
+    }
   }
 
   /// Rewrites the metadata row into the sharded counter representation.
@@ -206,14 +270,17 @@ fn inline_set_promotes_past_the_byte_threshold() {
   // The external set keeps its cardinality inline until the split threshold.
   assert_eq!(meta.exact_len, 43);
   assert_eq!(block_on(f.store.scard(b"s")).unwrap(), 43);
-  assert!(f.row(meta.version, &extra).is_some());
-  let index_li = f.index_pair_li(meta.version);
+  let extra_pos = set_pos_decode(&f.row(meta.version, &extra).unwrap()).unwrap();
+  let extra_slot = counter_shard_of(&extra);
+  let extra_index_key = set_index_key(tenant(), phys(), meta.version, extra_slot, extra_pos);
+  let index_li = f.member_index_pair_li(meta.version);
   assert_eq!(index_li.len(), 43);
   assert!(
     index_li
       .iter()
-      .any(|(key, value)| key.ends_with(&extra) && value.is_empty())
+      .any(|(key, value)| key == &extra_index_key && value == &extra)
   );
+  f.assert_bidirectional_slot_map(b"s");
   assert_eq!(
     block_on(
       f.store
@@ -239,14 +306,17 @@ fn oversized_member_promotes_without_a_u16_cast_error() {
   assert_eq!(block_on(f.store.scard(b"big")).unwrap(), 2);
   assert!(block_on(f.store.sismember(b"big", &big)).unwrap());
   assert!(block_on(f.store.sismember(b"big", b"small")).unwrap());
-  assert_eq!(f.row(meta.version, &big), Some(Vec::new()));
-  let index_li = f.index_pair_li(meta.version);
+  let big_pos = set_pos_decode(&f.row(meta.version, &big).unwrap()).unwrap();
+  let big_slot = counter_shard_of(&big);
+  let big_index_key = set_index_key(tenant(), phys(), meta.version, big_slot, big_pos);
+  let index_li = f.member_index_pair_li(meta.version);
   assert_eq!(index_li.len(), 2);
   assert!(
     index_li
       .iter()
-      .any(|(key, value)| key.ends_with(&big) && value.is_empty())
+      .any(|(key, value)| key == &big_index_key && value == &big)
   );
+  f.assert_bidirectional_slot_map(b"big");
 
   let mut got = block_on(f.store.smembers(b"big")).unwrap();
   got.sort();
@@ -392,30 +462,28 @@ fn smove_promotes_the_destination_when_needed() {
 }
 
 #[test]
-fn index_rows_are_keyed_by_member_across_sampling_commands() {
+fn bidirectional_slot_mapping_survives_sadd_srem_spop_and_srandmember() {
   let f = fixture();
   let seed_li = member_li("m", 100);
   block_on(f.store.sadd(b"s", &seed_li)).unwrap();
   let meta = f.meta(b"s").unwrap();
   assert_eq!(meta.encoding_tag(), 1);
 
+  f.assert_bidirectional_slot_map(b"s");
   let first = seed_li[0].clone();
   let second = seed_li[1].clone();
-  let index_li = f.index_pair_li(meta.version);
+  let first_slot = counter_shard_of(&first);
+  let second_slot = counter_shard_of(&second);
+  let first_pos = set_pos_decode(&f.row(meta.version, &first).unwrap()).unwrap();
+  let second_pos = set_pos_decode(&f.row(meta.version, &second).unwrap()).unwrap();
+  let index_li = f.member_index_pair_li(meta.version);
   assert_eq!(index_li.len(), seed_li.len());
-  let first_key = index_li
-    .iter()
-    .find(|(key, value)| key.ends_with(&first) && value.is_empty())
-    .map(|(key, _)| key.clone())
-    .expect("first member index row");
-  let second_key = index_li
-    .iter()
-    .find(|(key, value)| key.ends_with(&second) && value.is_empty())
-    .map(|(key, _)| key.clone())
-    .expect("second member index row");
-  assert!(first_key.ends_with(&first));
-  assert!(second_key.ends_with(&second));
-  assert_ne!(first_key, second_key);
+  assert!(index_li.iter().any(|(key, value)| key
+    == &set_index_key(tenant(), phys(), meta.version, first_slot, first_pos)
+    && value == &first));
+  assert!(index_li.iter().any(|(key, value)| key
+    == &set_index_key(tenant(), phys(), meta.version, second_slot, second_pos)
+    && value == &second));
 
   let sampled = match block_on(f.store.srandmember(b"s", Some(200))).unwrap() {
     SRandMember::MemberList(member_li) => member_li,
@@ -424,39 +492,25 @@ fn index_rows_are_keyed_by_member_across_sampling_commands() {
   assert_eq!(sampled.len(), seed_li.len());
 
   assert_eq!(block_on(f.store.srem(b"s", from_ref(&first))).unwrap(), 1);
-  let index_li = f.index_pair_li(meta.version);
+  f.assert_bidirectional_slot_map(b"s");
+  let index_li = f.member_index_pair_li(meta.version);
   assert_eq!(index_li.len(), seed_li.len() - 1);
-  assert!(
-    !index_li
-      .iter()
-      .any(|(key, value)| key.ends_with(&first) && value.is_empty())
-  );
-  assert!(
-    index_li
-      .iter()
-      .any(|(key, value)| key.ends_with(&second) && value.is_empty())
-  );
+  assert!(!index_li.iter().any(|(_, value)| value == &first));
+  assert!(index_li.iter().any(|(_, value)| value == &second));
   assert!(block_on(f.store.sismember(b"s", &second)).unwrap());
   assert!(!block_on(f.store.sismember(b"s", &first)).unwrap());
 
   assert_eq!(block_on(f.store.sadd(b"s", from_ref(&first))).unwrap(), 1);
+  f.assert_bidirectional_slot_map(b"s");
   let popped = match block_on(f.store.spop(b"s", Some(1))).unwrap() {
     SRandMember::MemberList(member_li) => member_li,
     SRandMember::Member(_) => Vec::new(),
   };
   assert_eq!(popped.len(), 1);
-  let index_li = f.index_pair_li(meta.version);
+  f.assert_bidirectional_slot_map(b"s");
+  let index_li = f.member_index_pair_li(meta.version);
   assert_eq!(index_li.len(), seed_li.len() - 1);
-  assert!(
-    index_li
-      .iter()
-      .any(|(key, value)| value.is_empty() && (key.ends_with(&first) || key.ends_with(&second)))
-  );
-  assert!(
-    !index_li
-      .iter()
-      .any(|(key, value)| key.ends_with(&popped[0]) && value.is_empty())
-  );
+  assert!(!index_li.iter().any(|(_, value)| value == &popped[0]));
 }
 
 #[test]

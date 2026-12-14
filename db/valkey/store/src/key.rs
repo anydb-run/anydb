@@ -650,39 +650,41 @@ pub fn set_data_end(tenant_id: TenantId, phys: PhysDb, version: u64) -> Vec<u8> 
   chunk_end(tenant_id, phys, version)
 }
 
-/// Builds one `I` sampling-index row from its random rank, member hash and
-/// member bytes.
+/// Exclusive upper bound of the member reverse-index rows before slot counts.
 ///
-/// The random rank prefixes the member hash so every index row of a version is
-/// uniformly spread over the 64-bit rank space for O(1) random `Seek` sampling.
-/// The member bytes terminate the payload, so two distinct members that share a
-/// rank and a 64-bit hash still occupy two distinct rows instead of overwriting
-/// each other.
+/// Member reverse-index rows start with `slot in 0..COUNTER_SHARD_CNT`, while
+/// per-slot cardinality rows use this tag (`0xFF`) so all 64 slot counts stay
+/// contiguous at the end of `SubTag::Index`.
+pub(crate) const SET_SLOT_LEN_TAG: u8 = 0xFF;
+
+/// Builds one `I` reverse slot-position index row mapping `(slot, pos)` to a member.
+///
+/// Each shard slot keeps dense positions `0..slot_len`, so uniform global-index
+/// sampling maps directly onto `(slot, pos)` without scanning sparse gaps.
 #[must_use]
 pub fn set_index_key(
   tenant_id: TenantId,
   phys: PhysDb,
   version: u64,
-  rank_be: &[u8; 8],
-  hash8: &[u8; KEY_HASH_LEN],
-  member: &[u8],
+  slot: u8,
+  pos: u64,
 ) -> Vec<u8> {
-  let mut payload = Vec::with_capacity(16 + member.len());
-  payload.extend_from_slice(rank_be);
-  payload.extend_from_slice(hash8);
-  payload.extend_from_slice(member);
+  let mut payload = [0_u8; 9];
+  payload[0] = slot;
+  payload[1..9].copy_from_slice(&pos.to_be_bytes());
   sub_key(tenant_id, phys, version, SubTag::Index, &payload)
 }
 
-/// Builds the seek point of one random rank inside a set sampling index.
+/// Builds the exact per-slot cardinality row of one external set slot.
 #[must_use]
-pub fn set_index_seek_key(
-  tenant_id: TenantId,
-  phys: PhysDb,
-  version: u64,
-  rank_be: &[u8; 8],
-) -> Vec<u8> {
-  sub_key(tenant_id, phys, version, SubTag::Index, rank_be)
+pub fn set_slot_len_key(tenant_id: TenantId, phys: PhysDb, version: u64, slot: u8) -> Vec<u8> {
+  sub_key(
+    tenant_id,
+    phys,
+    version,
+    SubTag::Index,
+    &[SET_SLOT_LEN_TAG, slot],
+  )
 }
 
 /// Builds the inclusive start of the set sampling index of one version.
@@ -691,14 +693,32 @@ pub fn set_index_start(tenant_id: TenantId, phys: PhysDb, version: u64) -> Vec<u
   sub_key(tenant_id, phys, version, SubTag::Index, b"")
 }
 
-/// Builds the exclusive end of the set sampling index of one version.
+/// Builds the exclusive end of the member reverse-index rows of one external set.
 #[must_use]
-pub fn set_index_end(tenant_id: TenantId, phys: PhysDb, version: u64) -> Vec<u8> {
+pub fn set_index_member_end(tenant_id: TenantId, phys: PhysDb, version: u64) -> Vec<u8> {
+  sub_key(
+    tenant_id,
+    phys,
+    version,
+    SubTag::Index,
+    &[COUNTER_SHARD_CNT],
+  )
+}
+
+/// Builds the exclusive end of the `I` secondary index family of one version.
+#[must_use]
+pub fn index_end(tenant_id: TenantId, phys: PhysDb, version: u64) -> Vec<u8> {
   let mut out = db_prefix(tenant_id, phys);
   out.push(VERSION_TAG);
   out.extend_from_slice(&version_key_byte(version).to_be_bytes());
   out.push(INDEX_END_TAG);
   out
+}
+
+/// Builds the exclusive end of the set sampling index of one version.
+#[must_use]
+pub fn set_index_end(tenant_id: TenantId, phys: PhysDb, version: u64) -> Vec<u8> {
+  index_end(tenant_id, phys, version)
 }
 
 /// Builds the GC queue prefix of one tenant and physical database.
