@@ -5,8 +5,8 @@ use anydb_kv::{KvError, TxnCfg, TxnMode};
 use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
 use anydb_valkey_store::{
   Error, PhysDb, SubTag, ValkeyKeyspace, ValkeyMeta, ValkeyStore, ZAddCfg, ZItem, ZRangeBy,
-  ZRangeCfg, ZScoreBound, counter_slot_key, decode_meta, encode_meta, meta_key, version_end,
-  zset_sortable_decode, zset_sortable_encode,
+  ZRangeCfg, ZScoreBound, counter_shard_of, counter_slot_key, decode_meta, encode_meta, meta_key,
+  version_end, zset_sortable_decode, zset_sortable_encode,
 };
 use hio::MockRuntime;
 use ihash::HashMap;
@@ -660,12 +660,13 @@ fn intercard_rangestore_and_zmpop_cover_the_remaining_commands() {
 }
 
 #[test]
-fn external_row_write_takes_the_exclusive_metadata_lock() {
+fn external_row_write_avoids_the_exclusive_metadata_lock() {
   let f = fixture();
   block_on(f.store.zadd(b"z", &score_li(0, 65), ZAddCfg::default())).unwrap();
   let version = f.meta(b"z").unwrap().version;
   f.promote_meta(b"z");
-  f.seed_shard(version, 0, 100);
+  let q0_slot = counter_shard_of(b"q00000");
+  f.seed_shard(version, q0_slot, 100);
   let codec = f.cluster.codec("anydb").unwrap();
   let guard_key = meta_key(tenant(), phys(), b"z");
   let mut guard = block_on(begin_mock(
@@ -680,31 +681,12 @@ fn external_row_write_takes_the_exclusive_metadata_lock() {
   .unwrap();
   guard.ensure_primary(&guard_key);
   block_on(guard.lock_shared(from_ref(&guard_key), false)).unwrap();
-  // A sharded external writer pins the metadata row with an exclusive lock, so
-  // even a shared holder makes both writers conflict instead of sharing it.
-  assert!(matches!(
-    block_on(f.store.zadd(
-      b"z",
-      &[ZItem::new(9_000.0, b"blocked".to_vec())],
-      ZAddCfg::default(),
-    )),
-    Err(Error::Kv(KvError::Conflict))
-  ));
-  assert!(matches!(
-    block_on(f.store.zrem(b"z", &[b"q00000".to_vec()])),
-    Err(Error::Kv(KvError::Conflict))
-  ));
-  // The exclusive metadata delete conflicts on the same row.
-  assert!(matches!(
-    block_on(f.store.del(&[b"z".to_vec()])),
-    Err(Error::Kv(KvError::Conflict))
-  ));
-  block_on(guard.rollback()).unwrap();
-  // Releasing the holder lets the same writes reach the metadata row.
+  // Sharded additions and non-zero-crossing removals write only their touched
+  // counter shards and do not contend on the container metadata lock.
   assert_eq!(
     block_on(f.store.zadd(
       b"z",
-      &[ZItem::new(9_000.0, b"blocked".to_vec())],
+      &[ZItem::new(9_000.0, b"unblocked".to_vec())],
       ZAddCfg::default(),
     ))
     .unwrap()
@@ -715,6 +697,21 @@ fn external_row_write_takes_the_exclusive_metadata_lock() {
     block_on(f.store.zrem(b"z", &[b"q00000".to_vec()])).unwrap(),
     1
   );
+  // A pure score update (`delta_by_slot.is_empty()`) and container delete
+  // still conflict on the metadata row.
+  assert!(matches!(
+    block_on(f.store.zadd(
+      b"z",
+      &[ZItem::new(9_001.0, b"unblocked".to_vec())],
+      ZAddCfg::default(),
+    )),
+    Err(Error::Kv(KvError::Conflict))
+  ));
+  assert!(matches!(
+    block_on(f.store.del(&[b"z".to_vec()])),
+    Err(Error::Kv(KvError::Conflict))
+  ));
+  block_on(guard.rollback()).unwrap();
   assert_eq!(block_on(f.store.del(&[b"z".to_vec()])).unwrap(), 1);
 }
 

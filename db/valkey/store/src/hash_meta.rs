@@ -16,9 +16,10 @@ use zerocopy::{
 };
 
 use crate::{
-  Error, Result, ValkeyMeta, ValkeyStore, ValkeyType, decode_meta, encode_meta,
+  AdaptiveCounter, CounterDelta, Error, Result, ValkeyMeta, ValkeyStore, ValkeyType, decode_meta,
+  encode_meta,
   hash::{HashField, hash_inline_decode, hash_is_external},
-  key::{hash_index_key, hash_index_start, set_index_end},
+  key::{COUNTER_SHARD_CNT, counter_slot_key, hash_index_key, hash_index_start, set_index_end},
   store::View,
 };
 
@@ -240,8 +241,34 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       None => fallback.clone(),
     };
     let current = hash_meta_decode(&base)?;
+    // Sharded hashes without field deadlines treat every row as persistent and
+    // skip updating `persist_cnt` on `meta_key` so slot additions stay lock-free.
+    if base.len_mode != 0
+      && current.flag & HASH_FLAG_TTL == 0
+      && delta.add_deadline_li.is_empty()
+      && delta.drop_row_li.is_empty()
+    {
+      return Ok(());
+    }
+    let enabling_ttl =
+      base.len_mode != 0 && current.flag & HASH_FLAG_TTL == 0 && !delta.add_deadline_li.is_empty();
     let mut next = current;
-    let persist = i128::from(current.persist_cnt.get()) + i128::from(delta.persist_delta);
+    let persist_base = if enabling_ttl {
+      let shard_li = self.counter_value_li(view, base.version).await?;
+      let total = AdaptiveCounter::total(&shard_li);
+      // Fence every counter shard so concurrent slot additions/deletions that
+      // assumed no field TTLs existed conflict and retry with `HASH_FLAG_TTL`.
+      for (slot, val) in (0..COUNTER_SHARD_CNT).zip(shard_li) {
+        let slot_key = counter_slot_key(self.tenant_id, self.phys_db.get(), base.version, slot);
+        if !mutation_li.iter().any(|entry| entry.key == slot_key) {
+          mutation_li.push(MutationEntry::put(&slot_key, &CounterDelta::encode(val)));
+        }
+      }
+      total
+    } else {
+      current.persist_cnt.get()
+    };
+    let persist = i128::from(persist_base) + i128::from(delta.persist_delta);
     next.persist_cnt = U64::new(u64::try_from(persist).map_err(|_| Error::Overflow)?);
     let drop_set: HashSet<&[u8]> = delta.drop_row_li.iter().map(Vec::as_slice).collect();
     let (mut min, mut max) = (current.min_exptime.get(), current.max_exptime.get());

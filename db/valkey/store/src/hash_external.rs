@@ -20,6 +20,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     idx_li: &[usize],
     mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<u64> {
+    if idx_li.is_empty() {
+      return Ok(0);
+    }
     let field_li: Vec<Vec<u8>> = idx_li.iter().map(|idx| pair_li[*idx].0.clone()).collect();
     let row_li = self
       .hash_field_row_li(ctx.view, ctx.meta.version, &field_li)
@@ -163,6 +166,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       if hash_live(expire, ctx.now) {
         cnt += 1;
       }
+    }
+    if delta_by_slot.is_empty() && meta_delta.is_empty() {
+      return Ok(0);
     }
     self
       .counter_apply(ctx.view, ctx.key, ctx.meta, &delta_by_slot, mutation_li)
