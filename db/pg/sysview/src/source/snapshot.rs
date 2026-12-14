@@ -35,6 +35,14 @@ type InheritEdge = (u32, u32, i32, bool);
 type InheritMap = HashMap<ScopeKey, Vec<InheritEdge>>;
 /// `(tenant, database, table id) -> explicit ACL entries`.
 type TableAclMap = HashMap<(u64, u64, u64), Vec<TableAclEntry>>;
+/// `(tenant, database, table id) -> explicit ACL entries with grant_option and grantor`.
+type TableAclGrantMap = HashMap<(u64, u64, u64), Vec<TableAclGrantEntry>>;
+/// `(tenant, database, kind, object id) -> explicit non-table ACL entries`.
+type ObjAclGrantMap = HashMap<(u64, u64, u8, u64), Vec<TableAclGrantEntry>>;
+/// `(tenant, database, kind, object id)` explicit-ACL marker set.
+type ObjAclExplicitSet = HashSet<(u64, u64, u8, u64)>;
+/// `(tenant, database, kind, object id) -> owner role`.
+type ObjOwnerMap = HashMap<(u64, u64, u8, u64), RoleId>;
 
 /// Hash of a relation name used by the name index.
 pub(super) fn name_hash(name: &str) -> u64 {
@@ -83,6 +91,10 @@ pub struct SnapshotSource {
   pub(super) subscription_map: HashMap<ScopeKey, Vec<SubscriptionMeta>>,
   pub(super) replication_slot_map: HashMap<ScopeKey, Vec<ReplicationSlotMeta>>,
   pub(super) table_acl: TableAclMap,
+  pub(super) table_acl_grant: TableAclGrantMap,
+  pub(super) obj_acl_grant: ObjAclGrantMap,
+  pub(super) obj_acl_explicit: ObjAclExplicitSet,
+  pub(super) obj_owner_map: ObjOwnerMap,
   pub(super) catalog_epoch: u64,
   pub(super) activity_li: Vec<ActivityMeta>,
   pub(super) replication_li: Vec<ReplicationMeta>,
@@ -153,6 +165,10 @@ impl SnapshotSource {
       subscription_map: HashMap::new(),
       replication_slot_map: HashMap::new(),
       table_acl: HashMap::new(),
+      table_acl_grant: HashMap::new(),
+      obj_acl_grant: HashMap::new(),
+      obj_acl_explicit: HashSet::new(),
+      obj_owner_map: HashMap::new(),
       catalog_epoch: 0,
       activity_li: Vec::new(),
       replication_li: Vec::new(),
@@ -184,12 +200,72 @@ impl SnapshotSource {
     role_id: RoleId,
     bits: u16,
   ) {
+    self.push_table_acl_grant(db_id, table_id, (role_id, bits, 0, RoleId::new(0)));
+  }
+
+  /// Records one explicit grant `(role_id, bits, grant_option_bits, grantor)` on `table_id`.
+  pub fn push_table_acl_grant(
+    &mut self,
+    db_id: DatabaseId,
+    table_id: TableId,
+    entry: TableAclGrantEntry,
+  ) {
+    let (role_id, bits, grant_option_bits, grantor) = entry;
     let key = (self.tenant_id.get(), db_id.get(), table_id.get());
     let entry_li = self.table_acl.entry(key).or_default();
     match entry_li.iter_mut().find(|(grantee, _)| *grantee == role_id) {
       Some((_, granted)) => *granted |= bits,
       None => entry_li.push((role_id, bits)),
     }
+    let grant_li = self.table_acl_grant.entry(key).or_default();
+    match grant_li
+      .iter_mut()
+      .find(|(grantee, _, _, cur_grantor)| *grantee == role_id && *cur_grantor == grantor)
+    {
+      Some((_, granted, grant_opt, _)) => {
+        *granted |= bits;
+        *grant_opt |= grant_option_bits & bits;
+      }
+      None => grant_li.push((role_id, bits, grant_option_bits & bits, grantor)),
+    }
+  }
+
+  /// Records one explicit non-table object grant `(kind, obj_id)` with `grantor`.
+  pub fn push_obj_acl_grant(
+    &mut self,
+    db_id: DatabaseId,
+    kind: u8,
+    obj_id: u64,
+    entry: TableAclGrantEntry,
+  ) {
+    let (role_id, bits, grant_option_bits, grantor) = entry;
+    let key = (self.tenant_id.get(), db_id.get(), kind, obj_id);
+    self.obj_acl_explicit.insert(key);
+    let grant_li = self.obj_acl_grant.entry(key).or_default();
+    match grant_li
+      .iter_mut()
+      .find(|(grantee, _, _, cur_grantor)| *grantee == role_id && *cur_grantor == grantor)
+    {
+      Some((_, granted, grant_opt, _)) => {
+        *granted |= bits;
+        *grant_opt |= grant_option_bits & bits;
+      }
+      None => grant_li.push((role_id, bits, grant_option_bits & bits, grantor)),
+    }
+  }
+
+  /// Marks `(kind, obj_id)` as having an explicit (possibly empty) ACL record.
+  pub fn mark_obj_acl_explicit(&mut self, db_id: DatabaseId, kind: u8, obj_id: u64) {
+    self
+      .obj_acl_explicit
+      .insert((self.tenant_id.get(), db_id.get(), kind, obj_id));
+  }
+
+  /// Records the explicit owner role of one non-table object `(kind, obj_id)`.
+  pub fn set_obj_owner(&mut self, db_id: DatabaseId, kind: u8, obj_id: u64, owner: RoleId) {
+    self
+      .obj_owner_map
+      .insert((self.tenant_id.get(), db_id.get(), kind, obj_id), owner);
   }
 
   /// Attaches display names for tenants outside the modeled one.

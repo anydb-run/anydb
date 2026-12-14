@@ -4,6 +4,8 @@ use anydb_kv::KvClient;
 use anydb_pg_err::SQLSTATE_PROGRAM_LIMIT_EXCEEDED;
 
 use super::{
+  acl_object::{require_schema_create_acl, require_type_usage_acl},
+  acl_owner_to::persist_non_table_owner,
   context::{DdlCtx, enum_oid_of, node_list_part_li, resolve_create_schema},
   parse_table::{ParsedConstraint, like_source_name, parse_table_def, replace_ident},
   partition_spec::{
@@ -11,7 +13,9 @@ use super::{
   },
   prelude::*,
 };
-use crate::engine::{TableAclGrant, TableAclUpdate, temp_schema_id, temp_schema_name};
+use crate::engine::{
+  ObjAclKind, ObjAclTarget, TableAclGrant, TableAclUpdate, temp_schema_id, temp_schema_name,
+};
 
 pub(super) async fn exec_create_table<B: KvClient>(
   ctx: &DdlCtx<'_, '_, B>,
@@ -67,7 +71,9 @@ pub(super) async fn exec_create_table<B: KvClient>(
       .ok_or_else(|| pg_error(SQLSTATE_SYNTAX_ERROR, "missing table name"))?;
     (schema_id, name)
   } else {
-    resolve_create_schema(engine, auth, &part_li, search_li)?
+    let resolved = resolve_create_schema(engine, auth, &part_li, search_li)?;
+    require_schema_create_acl(engine, auth, resolved.0, budget).await?;
+    resolved
   };
   // Strip trailing `PARTITION BY ...` clause if present so table column parsing succeeds.
   let part_clause = parse_partition_by(raw_slice);
@@ -77,6 +83,11 @@ pub(super) async fn exec_create_table<B: KvClient>(
       enum_oid_of(engine, auth, part_li, search_li)
     })?
   };
+  for col in &parsed.column_li {
+    if let Some(enum_oid) = col.enum_type_oid {
+      require_type_usage_acl(engine, auth, enum_oid, budget).await?;
+    }
+  }
   // `CREATE TABLE child (LIKE parent)` is parsed as an empty element list, so
   // materialize the parent columns and NOT NULL constraints here. Like
   // PostgreSQL's default, indexes and unique constraints are not copied.
@@ -259,6 +270,53 @@ pub(super) async fn exec_create_table<B: KvClient>(
     )
     .await
     .map_err(engine_diag)?;
+    persist_non_table_owner(
+      engine,
+      auth,
+      ObjAclKind::Sequence,
+      u64::from(pg_oid.get()),
+      auth.role_id,
+      budget,
+    )
+    .await?;
+    let def_seq_li = engine.catalog.acl.borrow().matching_default_grantee_li(
+      auth.tenant_id,
+      auth.db_id,
+      auth.role_id,
+      schema_id,
+      1,
+    );
+    if !def_seq_li.is_empty() {
+      let grant_li: Vec<TableAclGrant> = def_seq_li
+        .into_iter()
+        .map(|(role_id, bits)| TableAclGrant {
+          role_id,
+          bits,
+          grant_option_bits: 0,
+          grantor: auth.role_id,
+        })
+        .collect();
+      let target = ObjAclTarget {
+        tenant_id: auth.tenant_id,
+        db_id: auth.db_id,
+        kind: ObjAclKind::Sequence,
+        obj_id: u64::from(pg_oid.get()),
+      };
+      let merged_li = catalog_store::persist_obj_acl(
+        &engine.catalog.kv,
+        target,
+        TableAclUpdate::Full(grant_li),
+        false,
+        budget,
+      )
+      .await
+      .map_err(engine_diag)?;
+      engine
+        .catalog
+        .acl
+        .borrow_mut()
+        .set_obj_acl(target, &merged_li, !merged_li.is_empty());
+    }
     engine
       .catalog
       .dir
@@ -595,11 +653,13 @@ async fn apply_default_table_acl<B: KvClient>(
   // One table ACL record carries every default grantee, so a CREATE TABLE with
   // many matching defaults still commits one table ACL row. A fresh table has
   // no previous record, so the defaults replace the whole one.
-  let grant_li = default_li
+  let grant_li: Vec<TableAclGrant> = default_li
     .iter()
     .map(|&(grantee_id, bits)| TableAclGrant {
       role_id: grantee_id,
       bits,
+      grant_option_bits: 0,
+      grantor: meta.owner,
     })
     .collect();
   catalog_store::persist_table_acl(
@@ -607,14 +667,16 @@ async fn apply_default_table_acl<B: KvClient>(
     auth.tenant_id,
     auth.db_id,
     meta.table_id,
-    TableAclUpdate::Full(grant_li),
+    TableAclUpdate::Full(grant_li.clone()),
     budget,
   )
   .await
   .map_err(engine_diag)?;
-  let mut acl = engine.catalog.acl.borrow_mut();
-  for (grantee_id, bits) in default_li {
-    acl.grant_table_priv(auth.tenant_id, auth.db_id, meta.table_id, grantee_id, bits);
-  }
+  engine.catalog.acl.borrow_mut().set_table_acl(
+    auth.tenant_id,
+    auth.db_id,
+    meta.table_id,
+    &grant_li,
+  );
   Ok(())
 }

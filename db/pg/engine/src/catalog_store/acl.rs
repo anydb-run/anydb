@@ -1,8 +1,9 @@
-//! Persistence helpers for PG object ACLs, default privileges, and startup role defaults.
+//! Persistence helpers for PG object ACLs, object owners, default privileges,
+//! and startup role defaults.
 //!
 //! Every database-scoped ACL row lives in the reserved schema zero, which no
 //! user schema drop can touch. Table ACLs are stored one record per table, so a
-//! `DROP TABLE` removes the whole record with a single key instead of scanning
+//! `DROP TABLE` removes the whole record with one key instead of scanning
 //! the extension table.
 
 use anydb_base::{DatabaseId, RoleId, SchemaId, TableId, TenantId, TimeoutBudget, Tso};
@@ -14,12 +15,14 @@ use super::{
   MetaKey,
   codec::{
     DecodedExtPayload, decode_ext_payload, encode_db_acl_strict_payload,
-    encode_default_acl_payload, encode_role_default_payload, encode_table_acl_payload,
+    encode_default_acl_payload, encode_obj_acl_payload, encode_obj_owner_payload,
+    encode_role_default_payload, encode_table_acl_payload,
   },
   meta_obj,
 };
 use crate::engine::{
-  DefaultAclPayload, RoleDefaultPayload, TableAclGrant, TableAclPayload, TableAclUpdate, seed_id,
+  DefaultAclPayload, ObjAclKind, ObjAclPayload, ObjAclTarget, ObjOwnerPayload, RoleDefaultPayload,
+  TableAclDelta, TableAclGrant, TableAclPayload, TableAclUpdate, seed_id,
 };
 
 /// Reserved schema identifier of the database-scoped ACL namespace.
@@ -64,6 +67,60 @@ fn table_acl_name(table_id: TableId) -> String {
   format!("acl:t:{}", table_id.get())
 }
 
+fn obj_acl_identity(db_id: DatabaseId, kind: ObjAclKind, obj_id: u64) -> (DatabaseId, String, u64) {
+  let scope_db = if kind == ObjAclKind::Database {
+    TENANT_ACL_DB_ID
+  } else {
+    db_id
+  };
+  let name = format!("acl:o:{}:{obj_id}", kind.tag());
+  let key_id = acl_object_id("acl:obj", &name);
+  (scope_db, name, key_id)
+}
+
+fn obj_owner_identity(kind: ObjAclKind, obj_id: u64) -> (String, u64) {
+  let name = format!("own:o:{}:{obj_id}", kind.tag());
+  let key_id = acl_object_id("acl:owner", &name);
+  (name, key_id)
+}
+
+/// Applies incremental `GRANT`/`REVOKE` deltas onto a committed grant list.
+fn apply_grant_delta_li(grant_li: &mut Vec<TableAclGrant>, delta_li: &[TableAclDelta]) {
+  for delta in delta_li {
+    if delta.revoke_bits != 0 || delta.revoke_grant_option_bits != 0 {
+      for stored in grant_li.iter_mut() {
+        if stored.role_id == delta.role_id
+          && (delta.match_any_grantor || stored.grantor == delta.grantor)
+        {
+          stored.bits &= !delta.revoke_bits;
+          stored.grant_option_bits =
+            (stored.grant_option_bits & !delta.revoke_grant_option_bits) & stored.bits;
+        }
+      }
+    }
+    if delta.grant_bits != 0 {
+      match grant_li
+        .iter_mut()
+        .find(|stored| stored.role_id == delta.role_id && stored.grantor == delta.grantor)
+      {
+        Some(stored) => {
+          stored.bits |= delta.grant_bits;
+          stored.grant_option_bits |= delta.grant_option_bits & delta.grant_bits;
+        }
+        None => {
+          grant_li.push(TableAclGrant {
+            role_id: delta.role_id,
+            bits: delta.grant_bits,
+            grant_option_bits: delta.grant_option_bits & delta.grant_bits,
+            grantor: delta.grantor,
+          });
+        }
+      }
+    }
+  }
+  grant_li.retain(|grant| grant.bits != 0);
+}
+
 /// Marks `(tenant_id, db_id)` as ACL-strict in the reserved namespace.
 pub(crate) async fn persist_db_acl_strict<B: KvClient>(
   catalog: &Catalog<B>,
@@ -88,15 +145,6 @@ pub(crate) async fn persist_db_acl_strict<B: KvClient>(
 }
 
 /// Applies one table-level ACL update to the table's single grant record.
-///
-/// A [`TableAclUpdate::Full`] write replaces the whole grantee list and serves
-/// table creation and database cloning. A [`TableAclUpdate::DeltaList`] write
-/// merges per-role grant/revoke bits onto the latest committed bitmap, so
-/// concurrent `GRANT`/`REVOKE` statements from other sessions or nodes compose
-/// instead of overwriting each other. A zero bitmap removes that grantee and
-/// an empty record removes the whole key, so `DROP TABLE` only needs the table
-/// identifier to delete the complete record. The merged record is returned so
-/// the caller can mirror the committed state in its local ACL cache.
 pub(crate) async fn persist_table_acl<B: KvClient>(
   catalog: &Catalog<B>,
   tenant_id: TenantId,
@@ -119,26 +167,12 @@ pub(crate) async fn persist_table_acl<B: KvClient>(
       };
       match &update {
         TableAclUpdate::Full(replace_li) => grant_li.clone_from(replace_li),
-        TableAclUpdate::DeltaList(delta_li) => {
-          for delta in delta_li {
-            match grant_li
-              .iter_mut()
-              .find(|stored| stored.role_id == delta.role_id)
-            {
-              Some(stored) => {
-                stored.bits = (stored.bits | delta.grant_bits) & !delta.revoke_bits;
-              }
-              None => {
-                let bits = delta.grant_bits & !delta.revoke_bits;
-                if bits != 0 {
-                  grant_li.push(TableAclGrant {
-                    role_id: delta.role_id,
-                    bits,
-                  });
-                }
-              }
-            }
+        TableAclUpdate::DeltaList(delta_li) => apply_grant_delta_li(&mut grant_li, delta_li),
+        TableAclUpdate::SeedAndDelta { seed_li, delta_li } => {
+          if current.is_none() {
+            grant_li.clone_from(seed_li);
           }
+          apply_grant_delta_li(&mut grant_li, delta_li);
         }
       }
       grant_li.retain(|grant| grant.bits != 0);
@@ -163,6 +197,70 @@ pub(crate) async fn persist_table_acl<B: KvClient>(
   Ok(merged_li)
 }
 
+/// Applies one non-table object ACL update with CAS merge.
+pub(crate) async fn persist_obj_acl<B: KvClient>(
+  catalog: &Catalog<B>,
+  target: ObjAclTarget,
+  update: TableAclUpdate,
+  keep_empty: bool,
+  budget: TimeoutBudget,
+) -> Result<Vec<TableAclGrant>> {
+  let ObjAclTarget {
+    tenant_id,
+    db_id,
+    kind,
+    obj_id,
+  } = target;
+  let (scope_db, name, key_id) = obj_acl_identity(db_id, kind, obj_id);
+  let key = acl_raw_key(tenant_id, scope_db, ACL_SCHEMA_ID, key_id);
+  let mut merged_li: Vec<TableAclGrant> = Vec::new();
+  catalog
+    .update_raw_with_retry(&key, budget, |current| {
+      let mut grant_li = match current {
+        Some(raw) => match decode_ext_payload(&MetaObject::decode(raw)?)? {
+          DecodedExtPayload::ObjAcl(stored) if stored.kind == kind && stored.obj_id == obj_id => {
+            stored.grant_li
+          }
+          _ => return Err(Error::Catalog(Box::new(CatalogError::CorruptValue))),
+        },
+        None => Vec::new(),
+      };
+      match &update {
+        TableAclUpdate::Full(replace_li) => grant_li.clone_from(replace_li),
+        TableAclUpdate::DeltaList(delta_li) => apply_grant_delta_li(&mut grant_li, delta_li),
+        TableAclUpdate::SeedAndDelta { seed_li, delta_li } => {
+          if current.is_none() {
+            grant_li.clone_from(seed_li);
+          }
+          apply_grant_delta_li(&mut grant_li, delta_li);
+        }
+      }
+      grant_li.retain(|grant| grant.bits != 0);
+      merged_li.clone_from(&grant_li);
+      if grant_li.is_empty() && !keep_empty {
+        return Ok(None);
+      }
+      let obj = meta_obj(
+        MetaKey {
+          tenant_id,
+          db_id: scope_db,
+          schema_id: ACL_SCHEMA_ID,
+          object_id: key_id,
+        },
+        &name,
+        0,
+        encode_obj_acl_payload(&ObjAclPayload {
+          kind,
+          obj_id,
+          grant_li,
+        }),
+      );
+      Ok(Some(obj.encode()?))
+    })
+    .await?;
+  Ok(merged_li)
+}
+
 /// Deletes the single ACL record owned by `table_id`.
 pub(crate) async fn delete_table_acl_li<B: KvClient>(
   catalog: &Catalog<B>,
@@ -172,6 +270,61 @@ pub(crate) async fn delete_table_acl_li<B: KvClient>(
   budget: TimeoutBudget,
 ) -> Result<()> {
   let key = table_acl_raw_key(tenant_id, db_id, table_id);
+  catalog.delete_raw_li(&[key], budget).await?;
+  Ok(())
+}
+
+/// Deletes the ACL record of one non-table object.
+pub(crate) async fn delete_obj_acl<B: KvClient>(
+  catalog: &Catalog<B>,
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+  kind: ObjAclKind,
+  obj_id: u64,
+  budget: TimeoutBudget,
+) -> Result<()> {
+  let (scope_db, _, key_id) = obj_acl_identity(db_id, kind, obj_id);
+  let key = acl_raw_key(tenant_id, scope_db, ACL_SCHEMA_ID, key_id);
+  catalog.delete_raw_li(&[key], budget).await?;
+  Ok(())
+}
+
+/// Persists the owner role of one non-table object `(kind, obj_id)`.
+pub(crate) async fn persist_obj_owner<B: KvClient>(
+  catalog: &Catalog<B>,
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+  entry: &ObjOwnerPayload,
+  budget: TimeoutBudget,
+) -> Result<()> {
+  let (name, key_id) = obj_owner_identity(entry.kind, entry.obj_id);
+  let key = acl_raw_key(tenant_id, db_id, ACL_SCHEMA_ID, key_id);
+  let obj = meta_obj(
+    MetaKey {
+      tenant_id,
+      db_id,
+      schema_id: ACL_SCHEMA_ID,
+      object_id: key_id,
+    },
+    &name,
+    0,
+    encode_obj_owner_payload(entry),
+  );
+  catalog.put_raw(&key, &obj.encode()?, budget).await?;
+  Ok(())
+}
+
+/// Deletes the persisted owner record of one non-table object `(kind, obj_id)`.
+pub(crate) async fn delete_obj_owner<B: KvClient>(
+  catalog: &Catalog<B>,
+  tenant_id: TenantId,
+  db_id: DatabaseId,
+  kind: ObjAclKind,
+  obj_id: u64,
+  budget: TimeoutBudget,
+) -> Result<()> {
+  let (_, key_id) = obj_owner_identity(kind, obj_id);
+  let key = acl_raw_key(tenant_id, db_id, ACL_SCHEMA_ID, key_id);
   catalog.delete_raw_li(&[key], budget).await?;
   Ok(())
 }
@@ -249,15 +402,16 @@ pub(crate) async fn persist_role_default_role<B: KvClient>(
   Ok(())
 }
 
-/// Loads every tenant-level startup `SET role` entry stored outside user
-/// databases at an existing snapshot.
-pub(crate) async fn load_tenant_role_default_li_at<B: KvClient>(
+/// Loads every tenant-level startup `SET role` and database ACL entry stored
+/// under `(tenant_id, 0, 0)` at an existing snapshot.
+pub(crate) async fn load_tenant_acl_li_at<B: KvClient>(
   catalog: &Catalog<B>,
   tenant_id: TenantId,
   ts: Tso,
   budget: TimeoutBudget,
-) -> Result<Vec<RoleDefaultPayload>> {
-  let mut out = Vec::new();
+) -> Result<(Vec<RoleDefaultPayload>, Vec<ObjAclPayload>)> {
+  let mut role_default_li = Vec::new();
+  let mut db_acl_li = Vec::new();
   for obj in catalog
     .list_meta_object_li_at(
       MetaKind::Extension,
@@ -267,9 +421,13 @@ pub(crate) async fn load_tenant_role_default_li_at<B: KvClient>(
     )
     .await?
   {
-    if let DecodedExtPayload::RoleDefaultRole(entry) = decode_ext_payload(&obj)? {
-      out.push(entry);
+    match decode_ext_payload(&obj)? {
+      DecodedExtPayload::RoleDefaultRole(entry) => role_default_li.push(entry),
+      DecodedExtPayload::ObjAcl(entry) if entry.kind == ObjAclKind::Database => {
+        db_acl_li.push(entry);
+      }
+      _ => {}
     }
   }
-  Ok(out)
+  Ok((role_default_li, db_acl_li))
 }

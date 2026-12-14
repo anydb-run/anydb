@@ -1,80 +1,30 @@
-//! In-memory PostgreSQL object ACLs, default privileges, and startup role defaults.
+//! In-memory PostgreSQL object ACLs, object owners, default privileges, and startup role defaults.
 
 use anydb_base::{DatabaseId, RoleId, SchemaId, TableId, TenantId};
 use anydb_kv::KvClient;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashSet};
 
-use super::EngineCtx;
+use super::{EngineCtx, acl_types::*};
 
-/// Sentinel grantee identifier representing the built-in `PUBLIC` pseudo-role.
-pub(crate) const PUBLIC_ROLE_ID: RoleId = RoleId::new(0);
-
-/// Table/relation privilege bits.
-pub(crate) const PRIV_SELECT: u16 = 1 << 0;
-pub(crate) const PRIV_INSERT: u16 = 1 << 1;
-pub(crate) const PRIV_UPDATE: u16 = 1 << 2;
-pub(crate) const PRIV_DELETE: u16 = 1 << 3;
-pub(crate) const PRIV_TRUNCATE: u16 = 1 << 4;
-pub(crate) const PRIV_REFERENCES: u16 = 1 << 5;
-pub(crate) const PRIV_TRIGGER: u16 = 1 << 6;
-pub(crate) const PRIV_ALL_TABLE: u16 = 0x7F;
-
-/// One grantee privilege bitmap of a persisted table ACL record.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct TableAclGrant {
-  pub role_id: RoleId,
-  pub bits: u16,
-}
-
-/// Persisted table ACL record loaded from `SYS_META_EXT`.
-///
-/// Every grantee of one table lives in a single record addressed by the table
-/// identifier, so dropping the table removes its whole ACL with one key.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct TableAclPayload {
-  pub table_id: TableId,
-  pub grant_li: Vec<TableAclGrant>,
-}
-
-/// Persisted `ALTER DEFAULT PRIVILEGES` record loaded from `SYS_META_EXT`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DefaultAclPayload {
-  pub owner_id: RoleId,
-  pub schema_id: SchemaId,
-  pub obj_kind: u8,
-  pub grantee_id: RoleId,
-  pub bits: u16,
-}
-
-/// Persisted `ALTER ROLE <role> SET role = <target>` record loaded from `SYS_META_EXT`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RoleDefaultPayload {
-  pub role_id: RoleId,
-  pub db_id: Option<DatabaseId>,
-  pub target_role_id: RoleId,
-  pub target_name: String,
-}
-
-/// Decoded ACL snapshot entries assembled during catalog reload.
-#[derive(Debug, Default)]
-pub(crate) struct LoadedAclState {
-  pub strict_db_li: Vec<(TenantId, DatabaseId)>,
-  pub table_acl_li: Vec<(TenantId, DatabaseId, TableAclPayload)>,
-  pub default_acl_li: Vec<(TenantId, DatabaseId, DefaultAclPayload)>,
-  pub role_default_li: Vec<(TenantId, RoleDefaultPayload)>,
-}
-
-type TableAclMap = HashMap<(TenantId, DatabaseId, TableId, RoleId), u16>;
+/// `(tenant, db, table, grantee, grantor) -> (bits, grant_option_bits)`.
+type TableAclMap = HashMap<(TenantId, DatabaseId, TableId, RoleId, RoleId), (u16, u16)>;
+/// `(tenant, db, kind, obj_id, grantee, grantor) -> (bits, grant_option_bits)`.
+type ObjAclMap = HashMap<(TenantId, DatabaseId, ObjAclKind, u64, RoleId, RoleId), (u16, u16)>;
+type ObjAclExplicitSet = HashSet<(TenantId, DatabaseId, ObjAclKind, u64)>;
+type ObjOwnerMap = HashMap<(TenantId, DatabaseId, ObjAclKind, u64), RoleId>;
 type DefaultAclMap = HashMap<(TenantId, DatabaseId, RoleId, SchemaId, u8, RoleId), u16>;
 type RoleDefaultMap =
   HashMap<(TenantId, RoleId, Option<DatabaseId>), (RoleId, LocalHipStr<'static>)>;
 
-/// Per-core ACL, default-privilege, and default-role table.
+/// Per-core ACL, object-owner, default-privilege, and default-role table.
 #[derive(Debug, Default)]
 pub struct PgAclState {
   strict_db_set: HashSet<(TenantId, DatabaseId)>,
   table_acl: TableAclMap,
+  obj_acl: ObjAclMap,
+  obj_acl_explicit: ObjAclExplicitSet,
+  obj_owner: ObjOwnerMap,
   default_acl: DefaultAclMap,
   role_default_role: RoleDefaultMap,
 }
@@ -90,42 +40,23 @@ impl PgAclState {
     self.strict_db_set.insert((tenant_id, db_id));
   }
 
-  /// Grants `bits` on `table_id` to `role_id` and returns the updated bitmask.
-  pub(crate) fn grant_table_priv(
+  /// Replaces the full grant list for `table_id`.
+  pub(crate) fn set_table_acl(
     &mut self,
     tenant_id: TenantId,
     db_id: DatabaseId,
     table_id: TableId,
-    role_id: RoleId,
-    bits: u16,
-  ) -> u16 {
-    let entry = self
-      .table_acl
-      .entry((tenant_id, db_id, table_id, role_id))
-      .or_insert(0);
-    *entry |= bits;
-    *entry
-  }
-
-  /// Revokes `bits` on `table_id` from `role_id` and returns the remaining bitmask.
-  pub(crate) fn revoke_table_priv(
-    &mut self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    table_id: TableId,
-    role_id: RoleId,
-    bits: u16,
-  ) -> u16 {
-    let key = (tenant_id, db_id, table_id, role_id);
-    let Some(entry) = self.table_acl.get_mut(&key) else {
-      return 0;
-    };
-    *entry &= !bits;
-    let remaining = *entry;
-    if remaining == 0 {
-      self.table_acl.remove(&key);
+    grant_li: &[TableAclGrant],
+  ) {
+    self.drop_table_acl(tenant_id, db_id, table_id);
+    for grant in grant_li {
+      if grant.bits != 0 {
+        self.table_acl.insert(
+          (tenant_id, db_id, table_id, grant.role_id, grant.grantor),
+          (grant.bits, grant.grant_option_bits & grant.bits),
+        );
+      }
     }
-    remaining
   }
 
   /// Returns all privilege bits granted on `table_id` to `role_id`.
@@ -138,23 +69,70 @@ impl PgAclState {
   ) -> u16 {
     self
       .table_acl
-      .get(&(tenant_id, db_id, table_id, role_id))
-      .copied()
-      .unwrap_or(0)
+      .iter()
+      .filter(|((tid, db, tbl, grantee, _), _)| {
+        *tid == tenant_id && *db == db_id && *tbl == table_id && *grantee == role_id
+      })
+      .fold(0_u16, |acc, (_, (bits, _))| acc | *bits)
   }
 
-  /// Returns all `(role_id, bits)` entries for `table_id` inside one database.
+  /// Returns all grant-option bits granted on `table_id` to `role_id`.
+  pub(crate) fn table_grant_option_bits(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    table_id: TableId,
+    role_id: RoleId,
+  ) -> u16 {
+    self
+      .table_acl
+      .iter()
+      .filter(|((tid, db, tbl, grantee, _), _)| {
+        *tid == tenant_id && *db == db_id && *tbl == table_id && *grantee == role_id
+      })
+      .fold(0_u16, |acc, (_, (_, opt))| acc | *opt)
+  }
+
+  /// Returns aggregated `(role_id, bits)` entries for `table_id` inside one database.
   pub(crate) fn table_acl_entry_li(
     &self,
     tenant_id: TenantId,
     db_id: DatabaseId,
     table_id: TableId,
   ) -> Vec<(RoleId, u16)> {
+    let mut out: Vec<(RoleId, u16)> = Vec::new();
+    for ((tid, db, tbl, role_id, _), (bits, _)) in &self.table_acl {
+      if *tid == tenant_id && *db == db_id && *tbl == table_id && *bits != 0 {
+        match out.iter_mut().find(|(id, _)| *id == *role_id) {
+          Some((_, cur)) => *cur |= *bits,
+          None => out.push((*role_id, *bits)),
+        }
+      }
+    }
+    out
+  }
+
+  /// Returns every full `(grantee, bits, grant_option_bits, grantor)` grant of `table_id`.
+  pub(crate) fn table_acl_grant_li(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    table_id: TableId,
+  ) -> Vec<TableAclGrant> {
     self
       .table_acl
       .iter()
-      .filter(|((tid, db, tbl, _), _)| *tid == tenant_id && *db == db_id && *tbl == table_id)
-      .map(|((_, _, _, role_id), &bits)| (*role_id, bits))
+      .filter(|((tid, db, tbl, ..), (bits, _))| {
+        *tid == tenant_id && *db == db_id && *tbl == table_id && *bits != 0
+      })
+      .map(
+        |((_, _, _, role_id, grantor), &(bits, grant_option_bits))| TableAclGrant {
+          role_id: *role_id,
+          bits,
+          grant_option_bits,
+          grantor: *grantor,
+        },
+      )
       .collect()
   }
 
@@ -167,7 +145,214 @@ impl PgAclState {
   ) {
     self
       .table_acl
-      .retain(|(tid, db, tbl, _), _| !(*tid == tenant_id && *db == db_id && *tbl == table_id));
+      .retain(|(tid, db, tbl, ..), _| !(*tid == tenant_id && *db == db_id && *tbl == table_id));
+  }
+
+  /// Replaces the full grant list for non-table object `target`.
+  pub(crate) fn set_obj_acl(
+    &mut self,
+    target: ObjAclTarget,
+    grant_li: &[TableAclGrant],
+    explicit: bool,
+  ) {
+    let ObjAclTarget {
+      tenant_id,
+      db_id,
+      kind,
+      obj_id,
+    } = target;
+    self.drop_obj_acl(tenant_id, db_id, kind, obj_id);
+    if explicit || !grant_li.is_empty() {
+      self
+        .obj_acl_explicit
+        .insert((tenant_id, db_id, kind, obj_id));
+    }
+    for grant in grant_li {
+      if grant.bits != 0 {
+        self.obj_acl.insert(
+          (tenant_id, db_id, kind, obj_id, grant.role_id, grant.grantor),
+          (grant.bits, grant.grant_option_bits & grant.bits),
+        );
+      }
+    }
+  }
+
+  /// Drops all ACL entries and explicit markers of `(kind, obj_id)`.
+  pub(crate) fn drop_obj_acl(
+    &mut self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    kind: ObjAclKind,
+    obj_id: u64,
+  ) {
+    self
+      .obj_acl_explicit
+      .remove(&(tenant_id, db_id, kind, obj_id));
+    self.obj_acl.retain(|(tid, db, k, oid, ..), _| {
+      !(*tid == tenant_id && *db == db_id && *k == kind && *oid == obj_id)
+    });
+  }
+
+  /// Whether an explicit ACL record exists for `(kind, obj_id)`.
+  pub(crate) fn has_obj_acl(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    kind: ObjAclKind,
+    obj_id: u64,
+  ) -> bool {
+    self
+      .obj_acl_explicit
+      .contains(&(tenant_id, db_id, kind, obj_id))
+  }
+
+  /// Returns granted bits for `role_id` on non-table object `(kind, obj_id)`.
+  pub(crate) fn obj_priv_bits(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    kind: ObjAclKind,
+    obj_id: u64,
+    role_id: RoleId,
+  ) -> u16 {
+    self
+      .obj_acl
+      .iter()
+      .filter(|((tid, db, k, oid, grantee, _), _)| {
+        *tid == tenant_id && *db == db_id && *k == kind && *oid == obj_id && *grantee == role_id
+      })
+      .fold(0_u16, |acc, (_, (bits, _))| acc | *bits)
+  }
+
+  /// Returns grant-option bits for `role_id` on non-table object `(kind, obj_id)`.
+  pub(crate) fn obj_grant_option_bits(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    kind: ObjAclKind,
+    obj_id: u64,
+    role_id: RoleId,
+  ) -> u16 {
+    self
+      .obj_acl
+      .iter()
+      .filter(|((tid, db, k, oid, grantee, _), _)| {
+        *tid == tenant_id && *db == db_id && *k == kind && *oid == obj_id && *grantee == role_id
+      })
+      .fold(0_u16, |acc, (_, (_, opt))| acc | *opt)
+  }
+
+  /// Returns every full grant of non-table object `(kind, obj_id)`.
+  pub(crate) fn obj_acl_grant_li(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    kind: ObjAclKind,
+    obj_id: u64,
+  ) -> Vec<TableAclGrant> {
+    self
+      .obj_acl
+      .iter()
+      .filter(|((tid, db, k, oid, ..), (bits, _))| {
+        *tid == tenant_id && *db == db_id && *k == kind && *oid == obj_id && *bits != 0
+      })
+      .map(
+        |((_, _, _, _, role_id, grantor), &(bits, grant_option_bits))| TableAclGrant {
+          role_id: *role_id,
+          bits,
+          grant_option_bits,
+          grantor: *grantor,
+        },
+      )
+      .collect()
+  }
+
+  /// Returns every non-table object ACL payload of one database (excluding `Database` entries).
+  pub(crate) fn db_obj_acl_li(&self, tenant_id: TenantId, db_id: DatabaseId) -> Vec<ObjAclPayload> {
+    let mut grouped: HashMap<(ObjAclKind, u64), Vec<TableAclGrant>> = HashMap::default();
+    for &(tid, db, kind, obj_id) in &self.obj_acl_explicit {
+      if tid == tenant_id && db == db_id && kind != ObjAclKind::Database {
+        grouped.entry((kind, obj_id)).or_default();
+      }
+    }
+    for ((tid, db, kind, obj_id, role_id, grantor), &(bits, grant_option_bits)) in &self.obj_acl {
+      if *tid == tenant_id && *db == db_id && *kind != ObjAclKind::Database && bits != 0 {
+        grouped
+          .entry((*kind, *obj_id))
+          .or_default()
+          .push(TableAclGrant {
+            role_id: *role_id,
+            bits,
+            grant_option_bits,
+            grantor: *grantor,
+          });
+      }
+    }
+    grouped
+      .into_iter()
+      .map(|((kind, obj_id), grant_li)| ObjAclPayload {
+        kind,
+        obj_id,
+        grant_li,
+      })
+      .collect()
+  }
+
+  /// Records the owner of non-table object `(kind, obj_id)`.
+  pub(crate) fn set_obj_owner(
+    &mut self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    kind: ObjAclKind,
+    obj_id: u64,
+    owner: RoleId,
+  ) {
+    self
+      .obj_owner
+      .insert((tenant_id, db_id, kind, obj_id), owner);
+  }
+
+  /// Drops the explicit owner of non-table object `(kind, obj_id)`.
+  pub(crate) fn drop_obj_owner(
+    &mut self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    kind: ObjAclKind,
+    obj_id: u64,
+  ) {
+    self.obj_owner.remove(&(tenant_id, db_id, kind, obj_id));
+  }
+
+  /// Returns the explicit owner of non-table object `(kind, obj_id)`, if recorded.
+  pub(crate) fn obj_owner(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    kind: ObjAclKind,
+    obj_id: u64,
+  ) -> Option<RoleId> {
+    self
+      .obj_owner
+      .get(&(tenant_id, db_id, kind, obj_id))
+      .copied()
+  }
+
+  /// Returns every explicit object owner recorded in `db_id`.
+  pub(crate) fn db_obj_owner_li(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+  ) -> Vec<ObjOwnerPayload> {
+    self
+      .obj_owner
+      .iter()
+      .filter(|((tid, db, ..), _)| *tid == tenant_id && *db == db_id)
+      .map(|((_, _, kind, obj_id), &owner_role_id)| ObjOwnerPayload {
+        kind: *kind,
+        obj_id: *obj_id,
+        owner_role_id,
+      })
+      .collect()
   }
 
   /// Returns stored default privilege bits for `(owner_id, schema_id, obj_kind, grantee_id)`.
@@ -222,13 +407,14 @@ impl PgAclState {
     remaining
   }
 
-  /// Returns matching default table `(grantee_id, bits)` entries for newly created tables.
-  pub(crate) fn matching_default_table_grantee_li(
+  /// Returns matching default `(grantee_id, bits)` entries for `obj_kind` (`0` = table, `1` = seq).
+  pub(crate) fn matching_default_grantee_li(
     &self,
     tenant_id: TenantId,
     db_id: DatabaseId,
     owner_id: RoleId,
     schema_id: SchemaId,
+    obj_kind: u8,
   ) -> Vec<(RoleId, u16)> {
     self
       .default_acl
@@ -238,11 +424,22 @@ impl PgAclState {
           && *db == db_id
           && *owner == owner_id
           && *schema == schema_id
-          && *kind == 0
+          && *kind == obj_kind
           && **bits != 0
       })
       .map(|((_, _, _, _, _, grantee), bits)| (*grantee, *bits))
       .collect()
+  }
+
+  /// Returns matching default table `(grantee_id, bits)` entries for newly created tables.
+  pub(crate) fn matching_default_table_grantee_li(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    owner_id: RoleId,
+    schema_id: SchemaId,
+  ) -> Vec<(RoleId, u16)> {
+    self.matching_default_grantee_li(tenant_id, db_id, owner_id, schema_id, 0)
   }
 
   /// Returns every default ACL entry configured inside `db_id`.
@@ -313,6 +510,15 @@ impl PgAclState {
       .table_acl
       .retain(|(tid, db, ..), _| !(*tid == tenant_id && *db == db_id));
     self
+      .obj_acl
+      .retain(|(tid, db, ..), _| !(*tid == tenant_id && *db == db_id));
+    self
+      .obj_acl_explicit
+      .retain(|(tid, db, ..)| !(*tid == tenant_id && *db == db_id));
+    self
+      .obj_owner
+      .retain(|(tid, db, ..), _| !(*tid == tenant_id && *db == db_id));
+    self
       .default_acl
       .retain(|(tid, db, ..), _| !(*tid == tenant_id && *db == db_id));
     self
@@ -321,12 +527,6 @@ impl PgAclState {
   }
 
   /// Replaces one database's ACL state from a scoped lazy load.
-  ///
-  /// Every startup role default of the tenant is stored under
-  /// `(tenant_id, 0, 0)` and `load_database` reads that namespace as the
-  /// complete authoritative set. A reload therefore drops every previous
-  /// entry of the tenant before inserting the loaded set, so a removed
-  /// `ALTER ROLE ... RESET role` cannot survive a cold or peer-node reload.
   pub(crate) fn apply_db_loaded(
     &mut self,
     tenant_id: TenantId,
@@ -337,6 +537,15 @@ impl PgAclState {
     self
       .table_acl
       .retain(|(tid, db, ..), _| !(*tid == tenant_id && *db == db_id));
+    self.obj_acl.retain(|(tid, db, kind, ..), _| {
+      !(*tid == tenant_id && *db == db_id && *kind != ObjAclKind::Database)
+    });
+    self.obj_acl_explicit.retain(|(tid, db, kind, _)| {
+      !(*tid == tenant_id && *db == db_id && *kind != ObjAclKind::Database)
+    });
+    self
+      .obj_owner
+      .retain(|(tid, db, ..), _| !(*tid == tenant_id && *db == db_id));
     self
       .default_acl
       .retain(|(tid, db, ..), _| !(*tid == tenant_id && *db == db_id));
@@ -345,13 +554,43 @@ impl PgAclState {
     }
     for (tid, db, item) in &loaded.table_acl_li {
       if *tid == tenant_id && *db == db_id {
-        for grant in &item.grant_li {
-          if grant.bits != 0 {
-            self
-              .table_acl
-              .insert((*tid, *db, item.table_id, grant.role_id), grant.bits);
-          }
-        }
+        self.set_table_acl(*tid, *db, item.table_id, &item.grant_li);
+      }
+    }
+    let has_tenant_db_acl = loaded
+      .obj_acl_li
+      .iter()
+      .any(|(_, _, item)| item.kind == ObjAclKind::Database);
+    if has_tenant_db_acl {
+      self
+        .obj_acl
+        .retain(|(tid, _, kind, ..), _| !(*tid == tenant_id && *kind == ObjAclKind::Database));
+      self
+        .obj_acl_explicit
+        .retain(|(tid, _, kind, _)| !(*tid == tenant_id && *kind == ObjAclKind::Database));
+    }
+    for (tid, db, item) in &loaded.obj_acl_li {
+      if *tid == tenant_id && (item.kind == ObjAclKind::Database || *db == db_id) {
+        let scope_db = if item.kind == ObjAclKind::Database {
+          DatabaseId::new(item.obj_id)
+        } else {
+          *db
+        };
+        self.set_obj_acl(
+          ObjAclTarget {
+            tenant_id: *tid,
+            db_id: scope_db,
+            kind: item.kind,
+            obj_id: item.obj_id,
+          },
+          &item.grant_li,
+          true,
+        );
+      }
+    }
+    for (tid, db, item) in &loaded.obj_owner_li {
+      if *tid == tenant_id && *db == db_id {
+        self.set_obj_owner(*tid, *db, item.kind, item.obj_id, item.owner_role_id);
       }
     }
     for (tid, db, item) in &loaded.default_acl_li {
@@ -369,9 +608,6 @@ impl PgAclState {
         );
       }
     }
-    // `loaded.role_default_li` already carries the complete tenant-wide set
-    // read from `(tenant_id, 0, 0)`, so replacing every entry of this tenant
-    // keeps a reset role from lingering on a cold or peer-node reload.
     self
       .role_default_role
       .retain(|(tid, ..), _| *tid != tenant_id);
@@ -410,15 +646,4 @@ impl<B: KvClient> EngineCtx<B> {
       .role_default_role(tenant_id, role_id, db_id)
       .map(|(id, name)| (id, name.to_string()))
   }
-}
-
-/// Key identifying one `ALTER DEFAULT PRIVILEGES` entry.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct DefaultAclKey {
-  pub tenant_id: TenantId,
-  pub db_id: DatabaseId,
-  pub owner_id: RoleId,
-  pub schema_id: SchemaId,
-  pub obj_kind: u8,
-  pub grantee_id: RoleId,
 }

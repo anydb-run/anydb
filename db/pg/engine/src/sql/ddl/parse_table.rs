@@ -673,45 +673,6 @@ fn column_typmod_value(ty: SqlType, value_li: &[i32]) -> PgResult<i32> {
   }
 }
 
-/// Resolves the type modifier of a rendered type name such as `varchar(50)`.
-pub(super) fn column_typmod_from_str(ty: SqlType, type_src: &str) -> PgResult<i32> {
-  if !matches!(
-    ty,
-    SqlType::Bit
-      | SqlType::VarBit
-      | SqlType::Varchar
-      | SqlType::Bpchar
-      | SqlType::Numeric
-      | SqlType::Timestamp
-      | SqlType::TimestampTz
-      | SqlType::Time
-      | SqlType::TimeTz
-  ) {
-    return Ok(-1);
-  }
-  let value_li = match type_src.find('(') {
-    Some(open) => {
-      let rest = type_src
-        .get(open + 1..)
-        .ok_or_else(|| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, "invalid type modifier"))?;
-      let close = rest
-        .find(')')
-        .ok_or_else(|| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, "invalid type modifier"))?;
-      rest[..close]
-        .split(',')
-        .map(|item| {
-          item
-            .trim()
-            .parse::<i32>()
-            .map_err(|_| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, "invalid type modifier"))
-        })
-        .collect::<PgResult<Vec<_>>>()?
-    }
-    None => Vec::new(),
-  };
-  column_typmod_value(ty, &value_li)
-}
-
 /// Reads every integer literal of a type modifier list.
 fn typmod_value_li(arena: &AstArena<'_>, type_name: &TypeName) -> PgResult<Vec<i32>> {
   arena

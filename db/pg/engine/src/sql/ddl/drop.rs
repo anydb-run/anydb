@@ -4,7 +4,8 @@ use anydb_kv::KvClient;
 
 pub(super) use super::storage::exec_truncate;
 use super::{
-  acl_owner::require_schema_id_owner,
+  acl_object::effective_obj_owner,
+  acl_owner_to::require_object_owner,
   context::{DdlCtx, PluginDdl, node_id_part_li, resolve_object_schema},
   database_role::{exec_drop_tenant, require_table_owner, require_tenant_admin},
   extension_drop::drop_extension_scope,
@@ -13,6 +14,7 @@ use super::{
   schema_type::{drop_enum_type, drop_schema},
   storage::{drop_one_table_in, remove_sequence_watermark, stage_partition_detach},
 };
+use crate::engine::ObjAclKind;
 
 /// Resolves the table named by one `DROP POLICY` / `DROP TRIGGER` statement.
 ///
@@ -331,7 +333,21 @@ pub(super) async fn exec_drop<B: KvClient>(
           .cloned();
         match entry {
           Some(entry) => {
-            require_schema_id_owner(engine, auth, schema_id, &view_name)?;
+            let view_owner = effective_obj_owner(
+              engine,
+              auth.tenant_id,
+              auth.db_id,
+              ObjAclKind::View,
+              u64::from(entry.meta.view_id),
+              schema_id,
+            )
+            .ok_or_else(|| {
+              PgDiag::new(
+                "3F000",
+                format!("schema of object \"{view_name}\" does not exist"),
+              )
+            })?;
+            require_object_owner(auth, view_owner, &view_name)?;
             if let Some(backing_id) = entry.backing_table {
               let backing_owner = engine
                 .catalog
@@ -360,6 +376,30 @@ pub(super) async fn exec_drop<B: KvClient>(
               schema_id,
               &view_name,
             );
+            let obj_id = u64::from(entry.meta.view_id);
+            let _ = catalog_store::delete_obj_acl(
+              &engine.catalog.kv,
+              auth.tenant_id,
+              auth.db_id,
+              ObjAclKind::View,
+              obj_id,
+              budget,
+            )
+            .await;
+            let _ = catalog_store::delete_obj_owner(
+              &engine.catalog.kv,
+              auth.tenant_id,
+              auth.db_id,
+              ObjAclKind::View,
+              obj_id,
+              budget,
+            )
+            .await;
+            {
+              let mut acl = engine.catalog.acl.borrow_mut();
+              acl.drop_obj_acl(auth.tenant_id, auth.db_id, ObjAclKind::View, obj_id);
+              acl.drop_obj_owner(auth.tenant_id, auth.db_id, ObjAclKind::View, obj_id);
+            }
             if let Some(backing_id) = entry.backing_table {
               let backing = engine
                 .catalog
@@ -409,7 +449,22 @@ pub(super) async fn exec_drop<B: KvClient>(
           .sequence_in(auth.tenant_id, auth.db_id, schema_id, &seq_name)
           .cloned();
         if let Some(entry) = entry {
-          require_schema_id_owner(engine, auth, schema_id, &seq_name)?;
+          let seq_oid = u64::from(entry.meta.pg_oid.get());
+          let seq_owner = effective_obj_owner(
+            engine,
+            auth.tenant_id,
+            auth.db_id,
+            ObjAclKind::Sequence,
+            seq_oid,
+            schema_id,
+          )
+          .ok_or_else(|| {
+            PgDiag::new(
+              "3F000",
+              format!("schema of object \"{seq_name}\" does not exist"),
+            )
+          })?;
+          require_object_owner(auth, seq_owner, &seq_name)?;
           // An owned sequence backs a column default or identity. Dropping it
           // without `CASCADE` would leave a dangling dependency, so PostgreSQL
           // rejects the statement with `2BP01`.
@@ -454,6 +509,29 @@ pub(super) async fn exec_drop<B: KvClient>(
             &seq_name,
           );
           remove_sequence_watermark(engine, seq_key, budget).await?;
+          let _ = catalog_store::delete_obj_acl(
+            &engine.catalog.kv,
+            auth.tenant_id,
+            auth.db_id,
+            ObjAclKind::Sequence,
+            seq_oid,
+            budget,
+          )
+          .await;
+          let _ = catalog_store::delete_obj_owner(
+            &engine.catalog.kv,
+            auth.tenant_id,
+            auth.db_id,
+            ObjAclKind::Sequence,
+            seq_oid,
+            budget,
+          )
+          .await;
+          {
+            let mut acl = engine.catalog.acl.borrow_mut();
+            acl.drop_obj_acl(auth.tenant_id, auth.db_id, ObjAclKind::Sequence, seq_oid);
+            acl.drop_obj_owner(auth.tenant_id, auth.db_id, ObjAclKind::Sequence, seq_oid);
+          }
           engine.bump_catalog_epoch(auth.tenant_id, auth.db_id, None);
         }
       }

@@ -4,7 +4,7 @@ use core::{cell::RefCell, future::Future, str};
 use std::rc::Rc;
 
 use anydb_base::{DatabaseId, OwnedDatum, SqlType, TenantId, TimeoutBudget};
-use anydb_exec::{DataRow, Error as ExecError, SysViewHostSpi};
+use anydb_exec::{DataRow, Error as ExecError, SysViewError, SysViewHostSpi};
 use anydb_kv::{KvClient, TiKvClient};
 use anydb_pg_proto::{
   DecodeBuf, FormatCode, ProtoError, RecordField, RecordFieldValue, decode_record_binary,
@@ -15,6 +15,7 @@ use anydb_sysview::{
   AdvisoryCall, AdvisoryOp, AdvisoryReply, Error as SysviewError, GucWrite, PgSysViewProvider,
   SequenceRefill, SequenceState,
 };
+use hipstr::LocalHipStr;
 
 use super::GucUpdateLi;
 use crate::{engine::EngineCtx, pl_host::SpiCache};
@@ -84,6 +85,7 @@ pub(crate) struct PgExecProvider<B: KvClient, A, Q> {
   spi_cache: Option<Rc<RefCell<SpiCache<B>>>>,
   advisory_call: A,
   sequence_refill: Q,
+  acl_strict: bool,
 }
 
 /// Query-scoped provider with the engine's real distributed hooks.
@@ -108,6 +110,7 @@ impl<B: KvClient, A, Q> PgExecProvider<B, A, Q> {
       spi_cache,
       advisory_call,
       sequence_refill,
+      acl_strict: false,
     }
   }
 
@@ -119,7 +122,14 @@ impl<B: KvClient, A, Q> PgExecProvider<B, A, Q> {
       spi_cache: None,
       advisory_call,
       sequence_refill,
+      acl_strict: false,
     }
+  }
+
+  /// Marks whether database strict ACL checks apply to builtin sequence calls.
+  pub(crate) fn with_acl_strict(mut self, acl_strict: bool) -> Self {
+    self.acl_strict = acl_strict;
+    self
   }
 }
 
@@ -177,6 +187,37 @@ impl<B: KvClient, A: AdvisoryCall + 'static, Q: SequenceRefill + 'static> SysVie
   for PgExecProvider<B, A, Q>
 {
   fn eval_builtin(&self, name: &str, arg_li: &[OwnedDatum]) -> anydb_exec::Result<OwnedDatum> {
+    if self.acl_strict && matches!(name, "nextval" | "currval" | "setval") {
+      let req_priv = match name {
+        "currval" => "USAGE,SELECT",
+        "setval" => "UPDATE",
+        _ => "USAGE,UPDATE",
+      };
+      if let Some(arg) = arg_li.first().filter(|d| !matches!(d, OwnedDatum::Null)) {
+        let priv_arg = OwnedDatum::Text(LocalHipStr::from(req_priv));
+        if let Ok(OwnedDatum::Bool(false)) = self
+          .inner
+          .eval_builtin("has_sequence_privilege", &[arg.clone(), priv_arg])
+        {
+          let exists = match arg {
+            OwnedDatum::Text(s) => self.inner.resolve_relation_id(s.as_str()).is_ok(),
+            OwnedDatum::Oid(v) | OwnedDatum::Uint4(v) => {
+              self.inner.resolve_relation_id(&v.to_string()).is_ok()
+            }
+            OwnedDatum::Uint8(v) => self.inner.resolve_relation_id(&v.to_string()).is_ok(),
+            OwnedDatum::Int4(v) => *v > 0 && self.inner.resolve_relation_id(&v.to_string()).is_ok(),
+            OwnedDatum::Int8(v) => *v > 0 && self.inner.resolve_relation_id(&v.to_string()).is_ok(),
+            _ => false,
+          };
+          if exists {
+            return Err(ExecError::SysView(Box::new(SysViewError {
+              sqlstate: "42501",
+              message: "permission denied for sequence".into(),
+            })));
+          }
+        }
+      }
+    }
     self.inner.eval_builtin(name, arg_li)
   }
 
@@ -346,7 +387,7 @@ fn push_composite_field(out: &mut String, text: &str) {
 
 /// Maps one wire codec failure of a composite row into an executor error.
 fn record_error(err: ProtoError) -> ExecError {
-  ExecError::SysView(Box::new(anydb_exec::SysViewError {
+  ExecError::SysView(Box::new(SysViewError {
     sqlstate: "XX000",
     message: err.to_string().into(),
   }))
@@ -357,7 +398,7 @@ fn to_exec_error(err: SysviewError) -> ExecError {
   match err {
     SysviewError::LockNotAvailable(_) => ExecError::AdvisoryLockWait,
     SysviewError::SequenceRefill => ExecError::SequenceRefill,
-    _ => ExecError::SysView(Box::new(anydb_exec::SysViewError {
+    _ => ExecError::SysView(Box::new(SysViewError {
       sqlstate: err.sqlstate(),
       message: err.to_string().into(),
     })),

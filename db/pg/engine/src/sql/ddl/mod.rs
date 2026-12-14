@@ -1,15 +1,19 @@
 //! Embedded DDL executor over `anydb_parser` AST, `EngineCtx` catalog, `Tier2State`, and `GcQueue`.
 
+mod acl_check;
+mod acl_object;
 mod acl_owned;
 mod acl_owner;
 mod acl_owner_to;
 mod alter_col;
 mod alter_object;
+mod alter_seq;
 mod alter_table;
 mod alter_table_util;
 mod context;
 mod database_role;
 mod db_clone;
+mod db_clone_acl;
 mod default_acl;
 mod dispatch;
 mod drop;

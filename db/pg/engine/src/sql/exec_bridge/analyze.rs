@@ -1,5 +1,6 @@
 //! `ANALYZE` execution over table stores.
 
+use anydb_base::{RoleId, SchemaId};
 use anydb_kv::{CoprClient, KvClient};
 
 use super::{prelude::*, *};
@@ -69,9 +70,12 @@ pub(crate) async fn execute_analyze<B: KvClient>(
   Ok(())
 }
 
-use anydb_plan::ConflictAction;
+use anydb_plan::{ConflictAction, resolve_role_member};
 
-use crate::engine::{PRIV_DELETE, PRIV_INSERT, PRIV_SELECT, PRIV_UPDATE, PUBLIC_ROLE_ID};
+use crate::engine::{
+  ObjAclKind, PRIV_DELETE, PRIV_INSERT, PRIV_SCHEMA_USAGE, PRIV_SELECT, PRIV_UPDATE,
+  PUBLIC_ROLE_ID, temp_schema_id,
+};
 
 /// Enforces AST/plan-based executor privilege guard for billing views.
 pub(super) fn check_billing_privilege(plan: &PlanIr, auth: &SessionIdentity) -> PgResult<()> {
@@ -142,18 +146,7 @@ pub(crate) fn check_plan_table_priv_with_transition<B: KvClient>(
         )?;
       }
       PlanNode::ViewScan(view) => {
-        // A materialized view reads its backing relation directly; a regular
-        // view is checked again once its definition is bound into a subplan.
-        let backing = {
-          let dir = engine.catalog.dir.borrow();
-          dir
-            .view_li(auth.tenant_id, auth.db_id)
-            .find(|entry| entry.meta.view_id == view.view_id)
-            .and_then(|entry| entry.backing_table)
-        };
-        if let Some(backing) = backing {
-          check_table_id_priv(engine, auth, catalog, backing, PRIV_SELECT, transition)?;
-        }
+        check_view_select_priv(engine, auth, catalog, view.view_id)?;
       }
       PlanNode::Insert(insert) => {
         let mut req = PRIV_INSERT;
@@ -252,7 +245,6 @@ pub(crate) fn check_one_table_priv<B: KvClient>(
 ) -> PgResult<()> {
   if auth.is_superuser
     || required == 0
-    || table.owner == auth.role_id
     || !engine
       .catalog
       .acl
@@ -261,25 +253,11 @@ pub(crate) fn check_one_table_priv<B: KvClient>(
   {
     return Ok(());
   }
-  let mut role_id_li = Vec::with_capacity(4);
-  role_id_li.push(auth.role_id);
-  if let Some(cat) = catalog {
-    for role in &cat.role_li {
-      if role.role_id != auth.role_id
-        && anydb_plan::resolve_role_member(
-          &cat.role_member_li,
-          auth.role_name.as_str(),
-          role.name.as_str(),
-        )
-      {
-        if role.role_id == table.owner {
-          return Ok(());
-        }
-        role_id_li.push(role.role_id);
-      }
-    }
+  let role_id_li = caller_role_li_with_public(auth, catalog);
+  if role_id_li.contains(&table.owner) {
+    return Ok(());
   }
-  role_id_li.push(PUBLIC_ROLE_ID);
+  check_schema_usage_priv(engine, auth, table.schema_id, &role_id_li)?;
   let acl = engine.catalog.acl.borrow();
   let mut granted = 0_u16;
   for role_id in role_id_li {
@@ -292,4 +270,192 @@ pub(crate) fn check_one_table_priv<B: KvClient>(
     SQLSTATE_INSUFFICIENT_PRIVILEGE,
     format!("permission denied for table {}", table.name.as_str()),
   ))
+}
+
+struct ObjPrivReq<'a> {
+  kind: ObjAclKind,
+  obj_id: u64,
+  schema_id: SchemaId,
+  required: u16,
+  name: &'a str,
+  kind_label: &'a str,
+}
+
+/// Checks `SELECT` privilege on a view or materialized view (falling back to
+/// `backing_table` if an internal table ACL was granted directly).
+pub(crate) fn check_view_select_priv<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  catalog: Option<&EmbedCatalog>,
+  view_id: u32,
+) -> PgResult<()> {
+  let entry = {
+    let dir = engine.catalog.dir.borrow();
+    dir
+      .view_li(auth.tenant_id, auth.db_id)
+      .find(|entry| entry.meta.view_id == view_id)
+      .map(|entry| {
+        (
+          entry.meta.schema_id,
+          entry.meta.name.to_string(),
+          entry.materialized,
+          entry.backing_table,
+        )
+      })
+  };
+  let Some((schema_id, view_name, is_mat, backing_table)) = entry else {
+    return Ok(());
+  };
+  let kind_label = if is_mat { "materialized view" } else { "view" };
+  let res = check_obj_priv(
+    engine,
+    auth,
+    catalog,
+    &ObjPrivReq {
+      kind: ObjAclKind::View,
+      obj_id: u64::from(view_id),
+      schema_id,
+      required: PRIV_SELECT,
+      name: &view_name,
+      kind_label,
+    },
+  );
+  if res.is_err()
+    && let Some(backing_id) = backing_table
+  {
+    let backing_meta = engine
+      .catalog
+      .dir
+      .borrow()
+      .table_by_id(auth.tenant_id, auth.db_id, backing_id)
+      .map(|t| t.meta.clone());
+    if let Some(meta) = backing_meta
+      && check_one_table_priv(engine, auth, catalog, &meta, PRIV_SELECT).is_ok()
+    {
+      return Ok(());
+    }
+  }
+  res
+}
+
+fn check_obj_priv<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  catalog: Option<&EmbedCatalog>,
+  req: &ObjPrivReq<'_>,
+) -> PgResult<()> {
+  if auth.is_superuser
+    || req.required == 0
+    || !engine
+      .catalog
+      .acl
+      .borrow()
+      .is_db_acl_strict(auth.tenant_id, auth.db_id)
+  {
+    return Ok(());
+  }
+  let role_id_li = caller_role_li_with_public(auth, catalog);
+  let schema_owner = engine
+    .catalog
+    .dir
+    .borrow()
+    .schema_by_id(auth.tenant_id, auth.db_id, req.schema_id)
+    .map(|schema| schema.owner_role_id);
+  let acl = engine.catalog.acl.borrow();
+  let owner = acl
+    .obj_owner(auth.tenant_id, auth.db_id, req.kind, req.obj_id)
+    .or(schema_owner);
+  if owner.is_some_and(|id| role_id_li.contains(&id)) {
+    return Ok(());
+  }
+  drop(acl);
+  check_schema_usage_priv(engine, auth, req.schema_id, &role_id_li)?;
+  let acl = engine.catalog.acl.borrow();
+  let mut granted = 0_u16;
+  for role_id in role_id_li {
+    granted |= acl.obj_priv_bits(auth.tenant_id, auth.db_id, req.kind, req.obj_id, role_id);
+  }
+  if (granted & req.required) == req.required {
+    return Ok(());
+  }
+  Err(pg_error(
+    SQLSTATE_INSUFFICIENT_PRIVILEGE,
+    format!("permission denied for {} {}", req.kind_label, req.name),
+  ))
+}
+
+fn check_schema_usage_priv<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  schema_id: SchemaId,
+  role_id_li: &[RoleId],
+) -> PgResult<()> {
+  if schema_id.get() == 0 || schema_id.get() == u64::MAX {
+    return Ok(());
+  }
+  let schema = engine
+    .catalog
+    .dir
+    .borrow()
+    .schema_by_id(auth.tenant_id, auth.db_id, schema_id)
+    .cloned();
+  let Some(schema) = schema else {
+    return Ok(());
+  };
+  let is_temp = temp_schema_id(auth.role_id.get().try_into().unwrap_or(0)) == schema_id
+    || schema.name.as_str().starts_with("pg_temp_");
+  if is_temp || role_id_li.contains(&schema.owner_role_id) {
+    return Ok(());
+  }
+  let acl = engine.catalog.acl.borrow();
+  if schema.name.as_str() == "public"
+    && !acl.has_obj_acl(
+      auth.tenant_id,
+      auth.db_id,
+      ObjAclKind::Schema,
+      schema_id.get(),
+    )
+  {
+    return Ok(());
+  }
+  let mut granted = 0_u16;
+  for &role_id in role_id_li {
+    granted |= acl.obj_priv_bits(
+      auth.tenant_id,
+      auth.db_id,
+      ObjAclKind::Schema,
+      schema_id.get(),
+      role_id,
+    );
+  }
+  if granted & PRIV_SCHEMA_USAGE != 0 {
+    return Ok(());
+  }
+  Err(pg_error(
+    SQLSTATE_INSUFFICIENT_PRIVILEGE,
+    format!("permission denied for schema {}", schema.name),
+  ))
+}
+
+fn caller_role_li_with_public(
+  auth: &SessionIdentity,
+  catalog: Option<&EmbedCatalog>,
+) -> Vec<RoleId> {
+  let mut role_id_li = Vec::with_capacity(4);
+  role_id_li.push(auth.role_id);
+  if let Some(cat) = catalog {
+    for role in &cat.role_li {
+      if role.role_id != auth.role_id
+        && resolve_role_member(
+          &cat.role_member_li,
+          auth.role_name.as_str(),
+          role.name.as_str(),
+        )
+      {
+        role_id_li.push(role.role_id);
+      }
+    }
+  }
+  role_id_li.push(PUBLIC_ROLE_ID);
+  role_id_li
 }

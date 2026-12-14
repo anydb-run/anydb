@@ -7,7 +7,7 @@ use anydb_runtime::Result;
 
 use super::{
   DecodedPolicy, DecodedTrigger, LoadedAclState, LoadedDb, LoadedPolicy, LoadedTrigger,
-  acl::load_tenant_role_default_li_at,
+  acl::load_tenant_acl_li_at,
   codec::{
     DecodedExtPayload, DecodedTableExt, decode_enum_meta, decode_ext_payload, decode_policy,
     decode_publication_entry, decode_schema_meta, decode_seq_entry, decode_subscription_entry,
@@ -178,6 +178,12 @@ pub(crate) async fn load_database<B: KvClient>(
       DecodedExtPayload::TableAcl(entry) => {
         loaded.acl.table_acl_li.push((tenant_id, db_id, entry));
       }
+      DecodedExtPayload::ObjAcl(entry) => {
+        loaded.acl.obj_acl_li.push((tenant_id, db_id, entry));
+      }
+      DecodedExtPayload::ObjOwner(entry) => {
+        loaded.acl.obj_owner_li.push((tenant_id, db_id, entry));
+      }
       DecodedExtPayload::DefaultAcl(entry) => {
         loaded.acl.default_acl_li.push((tenant_id, db_id, entry));
       }
@@ -189,8 +195,16 @@ pub(crate) async fn load_database<B: KvClient>(
       }
     }
   }
-  for entry in load_tenant_role_default_li_at(catalog, tenant_id, read_ts, budget).await? {
+  let (role_default_li, db_acl_li) =
+    load_tenant_acl_li_at(catalog, tenant_id, read_ts, budget).await?;
+  for entry in role_default_li {
     loaded.acl.role_default_li.push((tenant_id, entry));
+  }
+  for entry in db_acl_li {
+    loaded
+      .acl
+      .obj_acl_li
+      .push((tenant_id, DatabaseId::new(entry.obj_id), entry));
   }
   Ok((Some(loaded), read_ts))
 }

@@ -6,7 +6,7 @@ use anydb_kv::KvClient;
 use anydb_tenant::TenantRole;
 
 use super::{
-  acl_owner::{find_kw_pos, first_ident_token, resolve_owner_target},
+  acl_owner::{find_kw_pos, first_ident_token, parse_seq_priv_bits, resolve_owner_target},
   db_clone::resolve_role_by_name,
   prelude::*,
 };
@@ -76,10 +76,10 @@ pub(super) async fn exec_alter_default_priv<B: KvClient>(
     }
   }
   mark_db_acl_strict(engine, auth.tenant_id, auth.db_id, budget).await?;
-  let bits = if parsed.obj_kind == 0 {
-    parse_table_priv_bits(&parsed.priv_li)?
-  } else {
-    PRIV_ALL_TABLE
+  let bits = match parsed.obj_kind {
+    0 => parse_table_priv_bits(&parsed.priv_li)?,
+    1 => parse_seq_priv_bits(&parsed.priv_li)?,
+    _ => PRIV_ALL_TABLE,
   };
   for grantee_id in grantee_id_li {
     let key = DefaultAclKey {

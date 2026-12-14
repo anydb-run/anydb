@@ -4,9 +4,11 @@ use anydb_base::EngineKind;
 use anydb_kv::KvClient;
 
 use super::{
+  acl_object::require_schema_create_acl,
   acl_owner::{exec_drop_owned, exec_grant_stmt, exec_reassign_owned},
-  acl_owner_to::{exec_alter_schema_owner, exec_owner_to_validated},
-  alter_object::{exec_alter_sequence, exec_alter_view, parse_alter_i64},
+  acl_owner_to::{exec_alter_routine_owner, exec_alter_schema_owner, persist_non_table_owner},
+  alter_object::exec_alter_view,
+  alter_seq::exec_alter_sequence,
   alter_table::exec_alter_table,
   context::{
     DdlCtx, PluginDdl, check_schema_name, node_list_part_li, resolve_create_schema,
@@ -33,6 +35,7 @@ use super::{
   table::exec_create_table,
   view::{CreateViewReq, RefreshMatViewReq, exec_create_view, exec_refresh_matview},
 };
+use crate::engine::{ObjAclKind, ObjAclTarget, TableAclGrant, TableAclUpdate};
 
 /// Attempts to execute a DDL statement directly from its parsed AST.
 ///
@@ -186,6 +189,7 @@ pub(crate) async fn try_exec_ddl<B: KvClient>(
         CreateObject::Sequence(def) => {
           let parts = node_list_part_li(arena, def.name);
           let (schema_id, name) = resolve_create_schema(engine, auth, &parts, &search_li)?;
+          pinned(|| require_schema_create_acl(engine, auth, schema_id, budget)).await?;
           let exists_in_dir = engine
             .catalog
             .dir
@@ -212,26 +216,37 @@ pub(crate) async fn try_exec_ddl<B: KvClient>(
               format!("relation \"{name}\" already exists"),
             ));
           }
-          let option_text = def.span.slice(sql);
-          let lower_options = option_text.to_ascii_lowercase();
-          let increment_by = parse_alter_i64(option_text, "increment").unwrap_or(1);
+          let spec = &def.spec;
+          let increment_by = int_of(arena, spec.increment).unwrap_or(1);
           if increment_by == 0 {
             return Err(pg_error(
               SQLSTATE_INVALID_PARAMETER_VALUE,
               "INCREMENT must not be zero",
             ));
           }
-          let start_val = parse_alter_i64(option_text, "start").unwrap_or(1);
-          let min_value = if lower_options.contains("no minvalue") {
+          let min_value = if spec.no_min_value {
             i64::MIN
           } else {
-            parse_alter_i64(option_text, "minvalue").unwrap_or(1)
+            int_of(arena, spec.min_value).unwrap_or(1)
           };
-          let max_value = if lower_options.contains("no maxvalue") {
+          let max_value = if spec.no_max_value {
             i64::MAX
           } else {
-            parse_alter_i64(option_text, "maxvalue").unwrap_or(i64::MAX)
+            int_of(arena, spec.max_value).unwrap_or(i64::MAX)
           };
+          let start_val = int_of(arena, spec.start).unwrap_or_else(|| {
+            if increment_by < 0 {
+              if spec.max_value.is_some() && !spec.no_max_value {
+                max_value
+              } else {
+                -1
+              }
+            } else if spec.min_value.is_some() && !spec.no_min_value {
+              min_value
+            } else {
+              1
+            }
+          });
           let pg_oid = pinned(|| engine.alloc_nonzero_oid(auth.tenant_id, auth.db_id, budget))
             .await
             .map_err(store_diag)?;
@@ -244,7 +259,7 @@ pub(crate) async fn try_exec_ddl<B: KvClient>(
               increment: increment_by,
               min_value,
               max_value,
-              cycle: lower_options.contains("cycle"),
+              cycle: spec.cycle.unwrap_or(false),
             },
             owned_by: None,
             binds_column_auto_id: false,
@@ -265,6 +280,57 @@ pub(crate) async fn try_exec_ddl<B: KvClient>(
           })
           .await
           .map_err(store_diag)?;
+          pinned(|| {
+            persist_non_table_owner(
+              engine,
+              auth,
+              ObjAclKind::Sequence,
+              u64::from(pg_oid.get()),
+              auth.role_id,
+              budget,
+            )
+          })
+          .await?;
+          let def_seq_li = engine.catalog.acl.borrow().matching_default_grantee_li(
+            auth.tenant_id,
+            auth.db_id,
+            auth.role_id,
+            schema_id,
+            1,
+          );
+          if !def_seq_li.is_empty() {
+            let grant_li: Vec<TableAclGrant> = def_seq_li
+              .into_iter()
+              .map(|(role_id, bits)| TableAclGrant {
+                role_id,
+                bits,
+                grant_option_bits: 0,
+                grantor: auth.role_id,
+              })
+              .collect();
+            let target = ObjAclTarget {
+              tenant_id: auth.tenant_id,
+              db_id: auth.db_id,
+              kind: ObjAclKind::Sequence,
+              obj_id: u64::from(pg_oid.get()),
+            };
+            let merged_li = pinned(|| {
+              catalog_store::persist_obj_acl(
+                &engine.catalog.kv,
+                target,
+                TableAclUpdate::Full(grant_li),
+                false,
+                budget,
+              )
+            })
+            .await
+            .map_err(store_diag)?;
+            engine
+              .catalog
+              .acl
+              .borrow_mut()
+              .set_obj_acl(target, &merged_li, !merged_li.is_empty());
+          }
           if start_val != 1 || increment_by != 1 {
             let (key, kind) = engine
               .sequence_auto_key(auth.tenant_id, auth.db_id, schema_id, &name, pg_oid)
@@ -414,7 +480,7 @@ pub(crate) async fn try_exec_ddl<B: KvClient>(
           ));
         }
         AlterObject::Function(_) => {
-          pinned(|| exec_owner_to_validated(engine, auth, sql, &search_li, None, budget)).await?;
+          pinned(|| exec_alter_routine_owner(engine, auth, sql, &search_li, budget)).await?;
           let tag = if has_kw_prefix(sql, &["ALTER", "PROCEDURE"]) {
             "ALTER PROCEDURE"
           } else {
@@ -434,7 +500,7 @@ pub(crate) async fn try_exec_ddl<B: KvClient>(
             .first()
             .is_some_and(|w| w.eq_ignore_ascii_case("aggregate"))
           {
-            pinned(|| exec_owner_to_validated(engine, auth, sql, &search_li, None, budget)).await?;
+            pinned(|| exec_alter_routine_owner(engine, auth, sql, &search_li, budget)).await?;
             Some(String::from("ALTER AGGREGATE"))
           } else {
             None
@@ -569,4 +635,30 @@ pub(crate) async fn try_exec_ddl<B: KvClient>(
     Ok(tag)
   })
   .await
+}
+
+fn int_of(arena: &AstArena<'_>, expr: Option<ExprAstId>) -> Option<i64> {
+  let id = expr?;
+  let (sign, text) = match arena.expr(id) {
+    Expr::Literal {
+      lit: Literal::Number { text, .. },
+      ..
+    } => (1_i64, *text),
+    Expr::Unary {
+      op: UnaryOp::Minus,
+      expr,
+      ..
+    } => {
+      let Expr::Literal {
+        lit: Literal::Number { text, .. },
+        ..
+      } = arena.expr(*expr)
+      else {
+        return None;
+      };
+      (-1_i64, *text)
+    }
+    _ => return None,
+  };
+  sign.checked_mul(text.parse::<i64>().ok()?)
 }

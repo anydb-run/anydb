@@ -9,13 +9,14 @@ use anydb_kv::{GetReq, KvClient, ReadMode};
 use ihash::{HashMap, HashMapExt};
 
 use super::{
-  context::PluginDdl, extension::install_builtin_scope, prelude::*, routine::persist_routine_obj,
+  context::PluginDdl,
+  db_clone_acl::{CloneIdMap, clone_acl_state},
+  extension::install_builtin_scope,
+  prelude::*,
+  routine::persist_routine_obj,
 };
 use crate::{
-  engine::{
-    DefaultAclKey, DefaultAclPayload, SequenceEntry, TableAclGrant, TableAclUpdate,
-    auto_id_key_for_column,
-  },
+  engine::{SequenceEntry, auto_id_key_for_column},
   sql::{dml_host::scan::scan_table_all, exec_bridge::row_handle_for_insert},
   tier2::copy_acl,
 };
@@ -64,97 +65,27 @@ pub(super) async fn clone_database_from_template<B: KvClient>(
   .await?;
   // Sequences are cloned after tables so their persisted ownership can be
   // remapped onto the cloned table identifiers.
-  clone_sequence_li(engine, tenant_id, src_db_id, dst_db_id, &table_map, budget).await?;
-  clone_view_li(engine, tenant_id, src_db_id, dst_db_id, &table_map, budget).await?;
+  let seq_map =
+    clone_sequence_li(engine, tenant_id, src_db_id, dst_db_id, &table_map, budget).await?;
+  let view_map = clone_view_li(engine, tenant_id, src_db_id, dst_db_id, &table_map, budget).await?;
   clone_extension_li(engine, &dst_auth, tenant_id, src_db_id, budget).await?;
   clone_routine_li(engine, &dst_auth, tenant_id, src_db_id, dst_db_id, budget).await?;
-  clone_acl_state(engine, tenant_id, src_db_id, dst_db_id, &table_map, budget).await?;
+  clone_acl_state(
+    engine,
+    tenant_id,
+    src_db_id,
+    dst_db_id,
+    CloneIdMap {
+      table: &table_map,
+      enum_oid: &enum_map,
+      seq_oid: &seq_map,
+      view_id: &view_map,
+    },
+    budget,
+  )
+  .await?;
   engine.bump_catalog_epoch(tenant_id, dst_db_id, None);
   engine.invalidate_tenant_cache(tenant_id);
-  Ok(())
-}
-
-async fn clone_acl_state<B: KvClient>(
-  engine: &EngineCtx<B>,
-  tenant_id: TenantId,
-  src_db_id: DatabaseId,
-  dst_db_id: DatabaseId,
-  table_map: &HashMap<TableId, TableId>,
-  budget: TimeoutBudget,
-) -> PgResult<()> {
-  let is_strict = engine
-    .catalog
-    .acl
-    .borrow()
-    .is_db_acl_strict(tenant_id, src_db_id);
-  if is_strict {
-    catalog_store::persist_db_acl_strict(&engine.catalog.kv, tenant_id, dst_db_id, budget)
-      .await
-      .map_err(engine_diag)?;
-    engine
-      .catalog
-      .acl
-      .borrow_mut()
-      .mark_db_strict(tenant_id, dst_db_id);
-  }
-  for (&old_id, &new_id) in table_map {
-    let entry_li = engine
-      .catalog
-      .acl
-      .borrow()
-      .table_acl_entry_li(tenant_id, src_db_id, old_id);
-    if entry_li.is_empty() {
-      continue;
-    }
-    // The cloned table owns one fresh ACL record, so every copied grantee
-    // commits through a single replacing write instead of one CAS per role.
-    let grant_li = entry_li
-      .iter()
-      .map(|&(role_id, bits)| TableAclGrant { role_id, bits })
-      .collect();
-    catalog_store::persist_table_acl(
-      &engine.catalog.kv,
-      tenant_id,
-      dst_db_id,
-      new_id,
-      TableAclUpdate::Full(grant_li),
-      budget,
-    )
-    .await
-    .map_err(engine_diag)?;
-    let mut acl = engine.catalog.acl.borrow_mut();
-    for (role_id, bits) in entry_li {
-      acl.grant_table_priv(tenant_id, dst_db_id, new_id, role_id, bits);
-    }
-  }
-  let def_entry_li = engine
-    .catalog
-    .acl
-    .borrow()
-    .default_acl_entry_li(tenant_id, src_db_id);
-  for entry in def_entry_li {
-    let key = DefaultAclKey {
-      tenant_id,
-      db_id: dst_db_id,
-      owner_id: entry.owner_id,
-      schema_id: entry.schema_id,
-      obj_kind: entry.obj_kind,
-      grantee_id: entry.grantee_id,
-    };
-    let prev = engine.catalog.acl.borrow().default_priv_bits(key);
-    let payload = DefaultAclPayload {
-      bits: prev | entry.bits,
-      ..entry
-    };
-    catalog_store::persist_default_acl(&engine.catalog.kv, tenant_id, dst_db_id, &payload, budget)
-      .await
-      .map_err(engine_diag)?;
-    engine
-      .catalog
-      .acl
-      .borrow_mut()
-      .grant_default_priv(key, entry.bits);
-  }
   Ok(())
 }
 
@@ -235,7 +166,7 @@ async fn clone_sequence_li<B: KvClient>(
   dst_db_id: DatabaseId,
   table_map: &HashMap<TableId, TableId>,
   budget: TimeoutBudget,
-) -> PgResult<()> {
+) -> PgResult<HashMap<u32, u32>> {
   let seq_li: Vec<SequenceEntry> = engine
     .catalog
     .dir
@@ -243,7 +174,9 @@ async fn clone_sequence_li<B: KvClient>(
     .sequence_li(tenant_id, src_db_id)
     .cloned()
     .collect();
+  let mut seq_map = HashMap::with_capacity(seq_li.len());
   for mut entry in seq_li {
+    let src_oid = entry.meta.pg_oid.get();
     // `nextval` advances the live cursor without updating the catalog row on
     // every tick; when this core has not observed any `nextval` yet (`!called`),
     // reconcile the persisted catalog row.
@@ -297,6 +230,7 @@ async fn clone_sequence_li<B: KvClient>(
       .alloc_nonzero_oid(tenant_id, dst_db_id, budget)
       .await
       .map_err(engine_diag)?;
+    seq_map.insert(src_oid, entry.meta.pg_oid.get());
     catalog_store::persist_sequence_row(&engine.catalog.kv, tenant_id, dst_db_id, &entry, budget)
       .await
       .map_err(engine_diag)?;
@@ -313,7 +247,7 @@ async fn clone_sequence_li<B: KvClient>(
       .borrow_mut()
       .insert_sequence(tenant_id, dst_db_id, entry);
   }
-  Ok(())
+  Ok(seq_map)
 }
 
 /// Resolves the distributed key of one cloned sequence from its stored owner.
@@ -611,7 +545,7 @@ async fn clone_view_li<B: KvClient>(
   dst_db_id: DatabaseId,
   table_map: &HashMap<TableId, TableId>,
   budget: TimeoutBudget,
-) -> PgResult<()> {
+) -> PgResult<HashMap<u32, u32>> {
   let view_li: Vec<ViewEntry> = engine
     .catalog
     .dir
@@ -619,11 +553,14 @@ async fn clone_view_li<B: KvClient>(
     .view_li(tenant_id, src_db_id)
     .cloned()
     .collect();
+  let mut view_map = HashMap::with_capacity(view_li.len());
   for mut entry in view_li {
+    let src_view_id = entry.meta.view_id;
     entry.meta.view_id = engine
       .alloc_view_id(tenant_id, dst_db_id, budget)
       .await
       .map_err(engine_diag)?;
+    view_map.insert(src_view_id, entry.meta.view_id);
     entry.backing_table = entry
       .backing_table
       .and_then(|old_id| table_map.get(&old_id).copied());
@@ -637,7 +574,7 @@ async fn clone_view_li<B: KvClient>(
       .borrow_mut()
       .insert_view(tenant_id, dst_db_id, entry);
   }
-  Ok(())
+  Ok(view_map)
 }
 
 async fn clone_extension_li<B: KvClient>(

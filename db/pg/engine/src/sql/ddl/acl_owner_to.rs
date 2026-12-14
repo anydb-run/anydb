@@ -3,16 +3,19 @@
 
 use core::mem::take;
 
-use anydb_base::TableId;
+use anydb_base::{SchemaId, TableId};
 use anydb_kv::KvClient;
 
 use super::{
+  acl_object::effective_obj_owner,
   acl_owner::{find_kw_pos, parse_owner_to_role, resolve_owner_target},
-  context::resolve_object_schema,
   prelude::*,
   routine::{parse_drop_func_sig, persist_routine_obj},
 };
-use crate::tier2::require_routine_owner;
+use crate::{
+  engine::{ObjAclKind, ObjOwnerPayload},
+  tier2::require_routine_owner,
+};
 
 /// Transfers schema ownership on `ALTER SCHEMA <name> OWNER TO <role>`.
 pub(super) async fn exec_alter_schema_owner<B: KvClient>(
@@ -110,139 +113,185 @@ pub(super) async fn exec_alter_table_owner<B: KvClient>(
   Ok(true)
 }
 
-/// Validates and accepts `OWNER TO <role>` on views, materialized views, sequences,
-/// functions, procedures, and aggregates (also updating materialized view backing tables).
-pub(super) async fn exec_owner_to_validated<B: KvClient>(
+/// Non-table object descriptor for `ALTER ... OWNER TO ...`.
+pub(super) struct AlterObjOwnerTarget<'a> {
+  pub kind: ObjAclKind,
+  pub obj_id: u64,
+  pub schema_id: SchemaId,
+  pub name: &'a str,
+  pub backing_table: Option<TableId>,
+}
+
+/// Transfers ownership of one view, sequence, or enum type and persists its
+/// `ObjOwnerPayload` (plus backing table when `backing_table` is present).
+pub(super) async fn exec_alter_obj_owner<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  target: AlterObjOwnerTarget<'_>,
+  action_sql: &str,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  let Some(new_owner_name) = parse_owner_to_role(action_sql) else {
+    return Ok(());
+  };
+  let new_owner = resolve_owner_target(engine, auth, &new_owner_name, budget).await?;
+  if let Some(table_id) = target.backing_table {
+    transfer_backing_table_owner(engine, auth, table_id, new_owner, budget).await?;
+  } else {
+    let current_owner = effective_obj_owner(
+      engine,
+      auth.tenant_id,
+      auth.db_id,
+      target.kind,
+      target.obj_id,
+      target.schema_id,
+    )
+    .ok_or_else(|| {
+      PgDiag::new(
+        "3F000",
+        format!("schema of object \"{}\" does not exist", target.name),
+      )
+    })?;
+    require_object_owner(auth, current_owner, target.name)?;
+  }
+  persist_non_table_owner(engine, auth, target.kind, target.obj_id, new_owner, budget).await
+}
+
+pub(super) async fn persist_non_table_owner<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  kind: ObjAclKind,
+  obj_id: u64,
+  new_owner: RoleId,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  let payload = ObjOwnerPayload {
+    kind,
+    obj_id,
+    owner_role_id: new_owner,
+  };
+  catalog_store::persist_obj_owner(
+    &engine.catalog.kv,
+    auth.tenant_id,
+    auth.db_id,
+    &payload,
+    budget,
+  )
+  .await
+  .map_err(store_diag)?;
+  engine.catalog.acl.borrow_mut().set_obj_owner(
+    auth.tenant_id,
+    auth.db_id,
+    kind,
+    obj_id,
+    new_owner,
+  );
+  engine.bump_catalog_epoch(auth.tenant_id, auth.db_id, None);
+  Ok(())
+}
+
+/// Removes persisted and cached ACL and owner rows for one dropped non-table object.
+pub(super) async fn purge_obj_acl_and_owner<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  kind: ObjAclKind,
+  obj_id: u64,
+  budget: TimeoutBudget,
+) {
+  let _ = catalog_store::delete_obj_acl(
+    &engine.catalog.kv,
+    auth.tenant_id,
+    auth.db_id,
+    kind,
+    obj_id,
+    budget,
+  )
+  .await;
+  let _ = catalog_store::delete_obj_owner(
+    &engine.catalog.kv,
+    auth.tenant_id,
+    auth.db_id,
+    kind,
+    obj_id,
+    budget,
+  )
+  .await;
+  let mut acl = engine.catalog.acl.borrow_mut();
+  acl.drop_obj_acl(auth.tenant_id, auth.db_id, kind, obj_id);
+  acl.drop_obj_owner(auth.tenant_id, auth.db_id, kind, obj_id);
+}
+
+async fn transfer_backing_table_owner<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  table_id: TableId,
+  new_owner: RoleId,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  let target = engine
+    .catalog
+    .dir
+    .borrow()
+    .table_by_id(auth.tenant_id, auth.db_id, table_id)
+    .map(|entry| {
+      (
+        entry.meta.schema_id,
+        entry.meta.name.as_str().to_owned(),
+        entry.meta.owner,
+      )
+    })
+    .ok_or_else(|| {
+      PgDiag::new(
+        SQLSTATE_UNDEFINED_OBJECT,
+        "backing relation of the materialized view does not exist",
+      )
+    })?;
+  let (schema_id, table_name, current_owner) = target;
+  require_object_owner(auth, current_owner, &table_name)?;
+  let mut embed = engine
+    .catalog
+    .dir
+    .borrow()
+    .table_in(auth.tenant_id, auth.db_id, schema_id, &table_name)
+    .cloned()
+    .ok_or_else(|| {
+      PgDiag::new(
+        SQLSTATE_UNDEFINED_OBJECT,
+        format!("relation \"{table_name}\" does not exist"),
+      )
+    })?;
+  embed.meta.owner = new_owner;
+  engine
+    .persist_table_meta_with_part(auth.tenant_id, auth.db_id, &embed.meta, None, budget)
+    .await
+    .map_err(store_diag)?;
+  if let Some(slot) =
+    engine
+      .catalog
+      .dir
+      .borrow_mut()
+      .table_mut_in(auth.tenant_id, auth.db_id, schema_id, &table_name)
+  {
+    slot.meta = embed.meta;
+  }
+  Ok(())
+}
+
+/// Transfers ownership of one routine (`ALTER FUNCTION/PROCEDURE/AGGREGATE ... OWNER TO`).
+pub(super) async fn exec_alter_routine_owner<B: KvClient>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   sql: &str,
   search_li: &[String],
-  backing_table: Option<TableId>,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
   let Some(new_owner_name) = parse_owner_to_role(sql) else {
     return Ok(());
   };
   let new_owner = resolve_owner_target(engine, auth, &new_owner_name, budget).await?;
-  if let Some(table_id) = backing_table {
-    let target = engine
-      .catalog
-      .dir
-      .borrow()
-      .table_by_id(auth.tenant_id, auth.db_id, table_id)
-      .map(|entry| {
-        (
-          entry.meta.schema_id,
-          entry.meta.name.as_str().to_owned(),
-          entry.meta.owner,
-        )
-      })
-      .ok_or_else(|| {
-        PgDiag::new(
-          SQLSTATE_UNDEFINED_OBJECT,
-          "backing relation of the materialized view does not exist",
-        )
-      })?;
-    let (schema_id, table_name, current_owner) = target;
-    require_object_owner(auth, current_owner, &table_name)?;
-    let mut embed = engine
-      .catalog
-      .dir
-      .borrow()
-      .table_in(auth.tenant_id, auth.db_id, schema_id, &table_name)
-      .cloned()
-      .ok_or_else(|| {
-        PgDiag::new(
-          SQLSTATE_UNDEFINED_OBJECT,
-          format!("relation \"{table_name}\" does not exist"),
-        )
-      })?;
-    embed.meta.owner = new_owner;
-    engine
-      .persist_table_meta_with_part(auth.tenant_id, auth.db_id, &embed.meta, None, budget)
-      .await
-      .map_err(store_diag)?;
-    if let Some(slot) = engine.catalog.dir.borrow_mut().table_mut_in(
-      auth.tenant_id,
-      auth.db_id,
-      schema_id,
-      &table_name,
-    ) {
-      slot.meta = embed.meta;
-    }
-    return Ok(());
-  }
-  // Routines carry their own persisted creator, so their transfer checks that
-  // owner directly. Views and sequences have no owner column in this catalog;
-  // their schema owner is the durable privilege boundary.
-  let target = parse_owner_object(sql)
+  let target = parse_routine_owner_target(sql)
     .ok_or_else(|| PgDiag::new(SQLSTATE_SYNTAX_ERROR, "OWNER TO target is malformed"))?;
-  if matches!(target.kind, OwnerObject::Routine) {
-    return exec_routine_owner(engine, auth, new_owner, &target, search_li, budget).await;
-  }
-  let object_name = target.name.as_str();
-  let object_parts = {
-    let mut parts = Vec::with_capacity(2);
-    if let Some(schema) = &target.qualifier {
-      parts.push(schema.clone());
-    }
-    parts.push(target.name.clone());
-    parts
-  };
-  let schema_id = if matches!(target.kind, OwnerObject::View) {
-    resolve_object_schema(engine, auth, &object_parts, search_li, |sid, name| {
-      engine
-        .catalog
-        .dir
-        .borrow()
-        .view_in(auth.tenant_id, auth.db_id, sid, name)
-        .is_some()
-    })
-    .map(|(schema_id, _)| schema_id)
-  } else {
-    resolve_object_schema(engine, auth, &object_parts, search_li, |sid, name| {
-      engine
-        .catalog
-        .dir
-        .borrow()
-        .sequence_in(auth.tenant_id, auth.db_id, sid, name)
-        .is_some()
-    })
-    .map(|(schema_id, _)| schema_id)
-  };
-  let Some(schema_id) = schema_id else {
-    return Err(pg_error(
-      SQLSTATE_UNDEFINED_OBJECT,
-      format!("object \"{object_name}\" does not exist"),
-    ));
-  };
-  if let Some(qualifier) = &target.qualifier {
-    let matches = {
-      let dir = engine.catalog.dir.borrow();
-      dir
-        .schema_by_id(auth.tenant_id, auth.db_id, schema_id)
-        .is_some_and(|schema| schema.name.as_str().eq_ignore_ascii_case(qualifier))
-    };
-    if !matches {
-      return Err(pg_error(
-        SQLSTATE_UNDEFINED_OBJECT,
-        format!("object \"{qualifier}.{object_name}\" does not exist"),
-      ));
-    }
-  }
-  let owner = engine
-    .catalog
-    .dir
-    .borrow()
-    .schema_by_id(auth.tenant_id, auth.db_id, schema_id)
-    .map(|schema| schema.owner_role_id)
-    .ok_or_else(|| {
-      PgDiag::new(
-        "3F000",
-        format!("schema of object \"{object_name}\" does not exist"),
-      )
-    })?;
-  require_object_owner(auth, owner, object_name)
+  exec_routine_owner(engine, auth, new_owner, &target, search_li, budget).await
 }
 
 /// Transfers ownership of exactly one routine overload.
@@ -370,11 +419,14 @@ fn matching_routine_sig<B: KvClient>(
   Ok(sig_text)
 }
 
-/// Object kinds whose ownership is represented by their schema.
-enum OwnerObject {
-  View,
-  Sequence,
-  Routine,
+/// Parsed `ALTER FUNCTION/PROCEDURE/AGGREGATE ... OWNER TO` target.
+struct OwnerTarget {
+  /// Optional schema qualifier.
+  qualifier: Option<String>,
+  /// Unqualified routine name.
+  name: String,
+  /// Raw `(...)` argument list kept for routines.
+  arg_text: Option<String>,
 }
 
 /// Rejects an ownership transfer by a caller that is neither superuser nor the
@@ -394,21 +446,9 @@ pub(super) fn require_object_owner(
   }
 }
 
-/// Parsed `ALTER ... OWNER TO` target.
-struct OwnerTarget {
-  /// Object kind that owns the durability boundary.
-  kind: OwnerObject,
-  /// Optional schema qualifier.
-  qualifier: Option<String>,
-  /// Unqualified object name.
-  name: String,
-  /// Raw `(...)` argument list kept for routines.
-  arg_text: Option<String>,
-}
-
-/// Extracts the object kind, optional schema qualifier, name and raw argument
-/// list of an `ALTER ... OWNER TO`.
-fn parse_owner_object(sql: &str) -> Option<OwnerTarget> {
+/// Extracts the optional schema qualifier, name and raw argument list of a
+/// routine `ALTER ... OWNER TO`.
+fn parse_routine_owner_target(sql: &str) -> Option<OwnerTarget> {
   let masked = super::role_sql::mask_sql_literals(sql);
   let upper = masked.to_ascii_uppercase();
   let owner_pos = find_kw_pos(&upper, "OWNER TO")?;
@@ -416,25 +456,12 @@ fn parse_owner_object(sql: &str) -> Option<OwnerTarget> {
   let head_lower = masked.get(..owner_pos)?.trim().to_ascii_lowercase();
   let rest = head_lower.strip_prefix("alter")?.trim_start();
   let alter_prefix_len = head_lower.len() - rest.len();
-  let (kind, kind_len) = if let Some(tail) = rest.strip_prefix("materialized") {
-    let trimmed = tail.trim_start();
-    if !trimmed.starts_with("view") {
-      return None;
-    }
-    (
-      OwnerObject::View,
-      "materialized".len() + (tail.len() - trimmed.len()) + "view".len(),
-    )
-  } else if rest.starts_with("view") {
-    (OwnerObject::View, "view".len())
-  } else if rest.starts_with("sequence") {
-    (OwnerObject::Sequence, "sequence".len())
-  } else if rest.starts_with("function") {
-    (OwnerObject::Routine, "function".len())
+  let kind_len = if rest.starts_with("function") {
+    "function".len()
   } else if rest.starts_with("procedure") {
-    (OwnerObject::Routine, "procedure".len())
+    "procedure".len()
   } else if rest.starts_with("aggregate") {
-    (OwnerObject::Routine, "aggregate".len())
+    "aggregate".len()
   } else {
     return None;
   };
@@ -452,7 +479,6 @@ fn parse_owner_object(sql: &str) -> Option<OwnerTarget> {
     (!tail.is_empty()).then(|| tail.to_owned())
   };
   Some(OwnerTarget {
-    kind,
     qualifier,
     name,
     arg_text,
@@ -478,35 +504,4 @@ fn split_qualified_ident(raw: &str) -> (Option<String>, String) {
     .map(|part| part.trim().to_owned())
     .filter(|part| !part.is_empty());
   (qualifier, name)
-}
-
-/// Transfers ownership of one view or sequence whose schema is already known.
-///
-/// These objects have no owner column, so their schema owner is the durable
-/// privilege boundary the caller must hold.
-pub(super) async fn exec_owner_to_schema_owned<B: KvClient>(
-  engine: &EngineCtx<B>,
-  auth: &SessionIdentity,
-  sql: &str,
-  schema_id: SchemaId,
-  object_name: &str,
-  budget: TimeoutBudget,
-) -> PgResult<()> {
-  let Some(new_owner_name) = parse_owner_to_role(sql) else {
-    return Ok(());
-  };
-  let _new_owner = resolve_owner_target(engine, auth, &new_owner_name, budget).await?;
-  let owner = engine
-    .catalog
-    .dir
-    .borrow()
-    .schema_by_id(auth.tenant_id, auth.db_id, schema_id)
-    .map(|schema| schema.owner_role_id)
-    .ok_or_else(|| {
-      PgDiag::new(
-        "3F000",
-        format!("schema of object \"{object_name}\" does not exist"),
-      )
-    })?;
-  require_object_owner(auth, owner, object_name)
 }
