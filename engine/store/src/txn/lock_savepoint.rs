@@ -18,7 +18,7 @@ use super::{
   SqlTxn,
   lock_util::{LockBudgetGuard, PrimaryGuard, is_shared, lock_error},
   overlay::{SavepointLog, TxnWriteState},
-  types::{HeldLockMode, RollbackReport, Savepoint, TxnStateTag},
+  types::{HeldLockMode, RollbackReport, Savepoint, TxnLifecycle, UNDETERMINED_COMMIT_MSG},
 };
 use crate::error::{Error, Result};
 
@@ -55,7 +55,7 @@ impl<B: KvClient> SqlTxn<B> {
           drop(primary);
           self.txn.refresh_primary();
           self.note_lock_failure(key_li, true);
-          self.state = TxnStateTag::Failed;
+          self.lifecycle = TxnLifecycle::Failed;
           return Err(err);
         }
         primary.disarm();
@@ -76,7 +76,7 @@ impl<B: KvClient> SqlTxn<B> {
           drop(primary);
           self.txn.refresh_primary();
           self.note_lock_failure(key_li, false);
-          self.state = TxnStateTag::Failed;
+          self.lifecycle = TxnLifecycle::Failed;
           return Err(err);
         }
         primary.disarm();
@@ -130,7 +130,7 @@ impl<B: KvClient> SqlTxn<B> {
               drop(primary);
               self.txn.refresh_primary();
               self.note_lock_failure(slice, false);
-              self.state = TxnStateTag::Failed;
+              self.lifecycle = TxnLifecycle::Failed;
               return Err(lock_error(err));
             }
           }
@@ -200,7 +200,7 @@ impl<B: KvClient> SqlTxn<B> {
             drop(primary);
             self.txn.refresh_primary();
             self.note_lock_failure(single, true);
-            self.state = TxnStateTag::Failed;
+            self.lifecycle = TxnLifecycle::Failed;
             return Err(err);
           }
         }
@@ -216,7 +216,7 @@ impl<B: KvClient> SqlTxn<B> {
             drop(primary);
             self.txn.refresh_primary();
             self.note_lock_failure(single, false);
-            self.state = TxnStateTag::Failed;
+            self.lifecycle = TxnLifecycle::Failed;
             return Err(lock_error(err));
           }
         }
@@ -238,7 +238,7 @@ impl<B: KvClient> SqlTxn<B> {
             drop(primary);
             self.txn.refresh_primary();
             self.note_lock_failure(single, false);
-            self.state = TxnStateTag::Failed;
+            self.lifecycle = TxnLifecycle::Failed;
             return Err(lock_error(err));
           }
         }
@@ -257,7 +257,7 @@ impl<B: KvClient> SqlTxn<B> {
   pub fn savepoint(&mut self, name: &str) -> Result<u16> {
     self.guard()?;
     if self.depth == u16::MAX {
-      self.state = TxnStateTag::Failed;
+      self.lifecycle = TxnLifecycle::Failed;
       return Err(Error::Unsupported("savepoint depth limit"));
     }
     // Depth zero keeps no per-depth lock log. The first savepoint snapshots
@@ -293,7 +293,7 @@ impl<B: KvClient> SqlTxn<B> {
     let depth = match self.find_savepoint(name) {
       Ok(depth) => depth,
       Err(err) => {
-        self.state = TxnStateTag::Failed;
+        self.lifecycle = TxnLifecycle::Failed;
         return Err(err);
       }
     };
@@ -383,11 +383,21 @@ impl<B: KvClient> SqlTxn<B> {
   /// restore `Active`, including a rollback of the innermost savepoint, so the
   /// caller cannot keep writing without its outer locks.
   pub async fn rollback_to_savepoint(&mut self, name: &str) -> Result<RollbackReport> {
-    if self.state == TxnStateTag::Idle {
-      return Err(Error::NotActive);
+    self.sync_undetermined();
+    match self.lifecycle {
+      TxnLifecycle::Idle => return Err(Error::NotActive),
+      TxnLifecycle::Staged { .. } => {
+        return Err(Error::Unsupported(
+          "ROLLBACK TO SAVEPOINT after commit staging",
+        ));
+      }
+      TxnLifecycle::Undetermined => {
+        return Err(Error::Kv(KvError::RegionError(UNDETERMINED_COMMIT_MSG)));
+      }
+      TxnLifecycle::Active | TxnLifecycle::Failed => {}
     }
     if self.txn.state().is_flushed() {
-      self.state = TxnStateTag::Failed;
+      self.lifecycle = TxnLifecycle::Failed;
       return Err(Error::Unsupported(
         "ROLLBACK TO SAVEPOINT after a pipelined flush",
       ));
@@ -395,7 +405,7 @@ impl<B: KvClient> SqlTxn<B> {
     let depth = match self.find_savepoint(name) {
       Ok(depth) => depth,
       Err(err) => {
-        self.state = TxnStateTag::Failed;
+        self.lifecycle = TxnLifecycle::Failed;
         return Err(err);
       }
     };
@@ -406,7 +416,7 @@ impl<B: KvClient> SqlTxn<B> {
         .any(|locked| *locked < depth)
     });
     if self.outer_lock_lost && has_outer_lock {
-      self.state = TxnStateTag::Failed;
+      self.lifecycle = TxnLifecycle::Failed;
       return Err(Error::Serialization(
         "outer pessimistic lock was released by a failed subtransaction",
       ));
@@ -449,7 +459,7 @@ impl<B: KvClient> SqlTxn<B> {
     if !release_li.is_empty()
       && let Err(err) = self.txn.pessimistic_rollback(&release_li).await
     {
-      self.state = TxnStateTag::Failed;
+      self.lifecycle = TxnLifecycle::Failed;
       return Err(err.into());
     }
     // An exclusive upgrade of an outer shared lock is downgraded, not dropped:
@@ -472,7 +482,7 @@ impl<B: KvClient> SqlTxn<B> {
         // failing to restore its shared strength loses the outer lock.
         self.note_lock_failure(&relock_shared_li, true);
         self.outer_lock_lost = true;
-        self.state = TxnStateTag::Failed;
+        self.lifecycle = TxnLifecycle::Failed;
         return Err(err);
       }
       primary.disarm();
@@ -488,7 +498,7 @@ impl<B: KvClient> SqlTxn<B> {
       }
     }
     let (removed_write_n, removed_notice_n) = self.settle_rollback_local(depth, &affected_li);
-    self.state = TxnStateTag::Active;
+    self.lifecycle = TxnLifecycle::Active;
     Ok(RollbackReport {
       released_lock_n: release_li.len(),
       removed_write_n,
@@ -680,7 +690,7 @@ impl<B: KvClient> SqlTxn<B> {
   /// Aborts when a force-lock observed a commit newer than the attempt start.
   pub(super) fn reject_force_conflict(&mut self, before: u64) -> Result<()> {
     if self.isolation.rejects_write_conflict() && self.txn.state().for_update_ts > before {
-      self.state = TxnStateTag::Failed;
+      self.lifecycle = TxnLifecycle::Failed;
       return Err(Error::Serialization(
         "pessimistic lock observed a newer commit",
       ));

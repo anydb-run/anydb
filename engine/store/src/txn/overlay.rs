@@ -17,7 +17,7 @@ use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use super::{
   SqlTxn,
-  types::{HeldLockMode, MutationOverlay, OverlayEntry, Savepoint, TxnStateTag},
+  types::{HeldLockMode, MutationOverlay, OverlayEntry, Savepoint, TxnLifecycle},
 };
 use crate::error::{Error, Result};
 
@@ -225,7 +225,7 @@ impl<B: KvClient> SqlTxn<B> {
 
   /// Whether a pipelined flush is legal in the current state.
   pub fn can_pipeline(&self) -> bool {
-    self.state == TxnStateTag::Active
+    self.lifecycle == TxnLifecycle::Active
       && self.depth == 0
       && self.txn.state().mode == TxnMode::Optimistic
       && self.txn.state().lock_key_li().is_empty()
@@ -256,7 +256,7 @@ impl<B: KvClient> SqlTxn<B> {
         None => self.txn.delete_with_assertion(key.as_slice(), assertion),
       };
       if let Err(err) = result {
-        self.state = TxnStateTag::Failed;
+        self.lifecycle = TxnLifecycle::Failed;
         return Err(err.into());
       }
       // Remember the flushed delete: re-inserting the key in a later chunk
@@ -276,7 +276,7 @@ impl<B: KvClient> SqlTxn<B> {
     match self.txn.flush_chunk().await {
       Ok(cnt) => Ok(cnt),
       Err(err) => {
-        self.state = TxnStateTag::Failed;
+        self.lifecycle = TxnLifecycle::Failed;
         Err(err.into())
       }
     }
@@ -284,6 +284,7 @@ impl<B: KvClient> SqlTxn<B> {
 
   /// Moves the overlay into the TiKV write buffer.
   pub(super) fn stage_overlay(&mut self) -> Result<usize> {
+    self.txn.state().ensure_active()?;
     let overlay = self.take_overlay();
     self.clear_log();
     let mut cnt = 0;

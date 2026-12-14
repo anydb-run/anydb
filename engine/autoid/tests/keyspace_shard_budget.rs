@@ -71,12 +71,13 @@ fn drop_database_keeps_every_engine_role_watermark() -> TestResult {
         "DROP DATABASE rewound the {engine:?} role watermark to {after}"
       );
     }
-    let mut seq_seen = Vec::new();
+    let mut obj_seen = Vec::new();
     for engine in engine_li {
       let key = AutoIdKey::role(tenant.get(), engine);
       assert_eq!(key.db_id(), 0);
-      assert!(!seq_seen.contains(&key.seq_id()));
-      seq_seen.push(key.seq_id());
+      assert_eq!(key.kind(), AutoIdKind::Role.tag());
+      assert!(!obj_seen.contains(&key.object_id()));
+      obj_seen.push(key.object_id());
     }
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -117,8 +118,8 @@ fn global_meta_domains_use_disjoint_shards() -> TestResult {
         assert!(!schema_seen.contains(&schema));
         schema_seen.push(schema);
         let table = node.next_table_id(0, budget).await?.get();
-        assert!(table <= AutoIdKey::MAX_COLUMN_TABLE_ID);
-        AutoIdKey::column(1, 1, table, 1)?;
+        let col_key = AutoIdKey::column(1, 1, table, 1);
+        assert_eq!(col_key.column_table_id(), table);
         assert!(!table_seen.contains(&table));
         table_seen.push(table);
         let scope = node.next_scope_id(0, budget).await?.get();
@@ -136,15 +137,9 @@ fn bounded_physical_ids_are_injective_in_the_high_band() -> TestResult {
   let mut id_set = HashSet::new();
   for seq in FIRST_USER_PHYS_TABLE_ID as u64..FIRST_USER_PHYS_TABLE_ID as u64 + 256 {
     for shard in [0, 1, GLOBAL_SHARD_CNT - 1] {
-      let id = bounded_sharded_id(
-        seq,
-        shard,
-        PHYS_TABLE_BAND_BASE as u64,
-        AutoIdKey::MAX_COLUMN_TABLE_ID,
-      )
-      .ok_or("bounded id overflow")?;
+      let id = bounded_sharded_id(seq, shard, PHYS_TABLE_BAND_BASE as u64, i64::MAX as u64)
+        .ok_or("bounded id overflow")?;
       assert!(id >= PHYS_TABLE_BAND_BASE);
-      assert!(id <= AutoIdKey::MAX_COLUMN_TABLE_ID as i64);
       assert!(id_set.insert(id), "bounded id repeated: {id}");
     }
   }
@@ -174,10 +169,10 @@ fn physical_extents_stay_below_sharded_table_ids() -> TestResult {
       next_start = extent.end_phys_id;
       let phys = alloc.next_phys_table_id(0, budget).await?;
       assert!(phys >= PHYS_TABLE_BAND_BASE);
-      assert!(phys <= AutoIdKey::MAX_COLUMN_TABLE_ID as i64);
       assert!(!extent.contains(phys));
-      // An embedded table stores the physical id beside a 32-bit column.
-      AutoIdKey::column(1, 1, phys as u64, 1)?;
+      // An embedded table stores the physical or logical id directly without 31-bit truncation.
+      let col_key = AutoIdKey::column(1, 1, phys as u64, 1);
+      assert_eq!(col_key.column_table_id(), phys as u64);
     }
     Ok::<(), Box<dyn error::Error>>(())
   })?;

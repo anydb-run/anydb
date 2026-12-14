@@ -28,8 +28,8 @@ use hipstr::LocalHipStr;
 use ihash::{HashSet, HashSetExt};
 use overlay::{SavepointLog, TxnWriteState};
 use types::{
-  IsolationLevel, Notice, SqlTxnCfg, TsoClock, TxnDdlPolicy, TxnOutcome, TxnStateTag, TxnUsageBuf,
-  UsageDelta,
+  IsolationLevel, Notice, STAGED_WRITE_FORBIDDEN, SqlTxnCfg, TsoClock, TxnDdlPolicy, TxnLifecycle,
+  TxnOutcome, TxnStateTag, TxnUsageBuf, UNDETERMINED_COMMIT_MSG, UsageDelta,
 };
 
 use crate::error::{Error, Result};
@@ -44,7 +44,7 @@ pub struct SqlTxn<B: KvClient = TiKvClient> {
   kv_cfg: TxnCfg,
   snapshot_ts: Option<u64>,
   isolation: IsolationLevel,
-  state: TxnStateTag,
+  lifecycle: TxnLifecycle,
   budget: TimeoutBudget,
   idle_deadline: Option<Instant>,
   lock_wait_ms: u64,
@@ -96,7 +96,7 @@ impl<B: KvClient> SqlTxn<B> {
       kv_cfg: cfg.kv,
       snapshot_ts: cfg.snapshot_ts,
       isolation: cfg.isolation,
-      state: TxnStateTag::Active,
+      lifecycle: TxnLifecycle::Active,
       budget: cfg.budget,
       idle_deadline: cfg.idle_deadline,
       lock_wait_ms: cfg.lock_wait_ms,
@@ -118,7 +118,7 @@ impl<B: KvClient> SqlTxn<B> {
   /// Current PostgreSQL status marker.
   #[inline]
   pub const fn state_tag(&self) -> TxnStateTag {
-    self.state
+    self.lifecycle.tag()
   }
 
   /// Selected isolation level.
@@ -245,8 +245,8 @@ impl<B: KvClient> SqlTxn<B> {
   /// Marks the transaction aborted after a statement failure.
   #[inline]
   pub fn mark_failed(&mut self) {
-    if self.state == TxnStateTag::Active {
-      self.state = TxnStateTag::Failed;
+    if self.lifecycle == TxnLifecycle::Active {
+      self.lifecycle = TxnLifecycle::Failed;
     }
   }
 
@@ -271,13 +271,17 @@ impl<B: KvClient> SqlTxn<B> {
     if !policy.implicit_commit() {
       return Ok(None);
     }
-    match self.state {
-      TxnStateTag::Failed => return Err(Error::InFailedTransaction),
-      TxnStateTag::Idle => {
+    self.sync_undetermined();
+    match self.lifecycle {
+      TxnLifecycle::Failed => return Err(Error::InFailedTransaction),
+      TxnLifecycle::Undetermined => {
+        return Err(Error::Kv(KvError::RegionError(UNDETERMINED_COMMIT_MSG)));
+      }
+      TxnLifecycle::Idle => {
         self.restart().await?;
         return Ok(None);
       }
-      TxnStateTag::Active => {}
+      TxnLifecycle::Active | TxnLifecycle::Staged { .. } => {}
     }
     let outcome = self.commit().await?;
     self.restart().await?;
@@ -294,35 +298,36 @@ impl<B: KvClient> SqlTxn<B> {
     if !policy.implicit_commit() {
       return Ok(None);
     }
-    match self.state {
-      TxnStateTag::Failed => Err(Error::InFailedTransaction),
-      TxnStateTag::Idle => Ok(None),
-      TxnStateTag::Active => self.commit().await.map(Some),
+    self.sync_undetermined();
+    match self.lifecycle {
+      TxnLifecycle::Failed => Err(Error::InFailedTransaction),
+      TxnLifecycle::Undetermined => Err(Error::Kv(KvError::RegionError(UNDETERMINED_COMMIT_MSG))),
+      TxnLifecycle::Idle => Ok(None),
+      TxnLifecycle::Active | TxnLifecycle::Staged { .. } => self.commit().await.map(Some),
     }
   }
 
   /// Commits the transaction, validating the serializable read set first.
   pub async fn commit(&mut self) -> Result<TxnOutcome> {
-    if let Some(outcome) = self.stage_before_commit().await? {
-      return Ok(outcome);
-    }
-    match cold_stack(self.txn.commit_in_place()).await {
-      Ok(outcome) => {
-        let notice_li = take(&mut self.notice_li);
-        let usage = self.usage.commit();
-        self.clear_local();
-        self.state = TxnStateTag::Idle;
-        Ok(TxnOutcome {
-          commit_ts: outcome.commit_ts,
-          notice_li,
-          usage,
-        })
+    self.sync_undetermined();
+    match self.lifecycle {
+      TxnLifecycle::Idle => return Err(Error::NotActive),
+      TxnLifecycle::Failed => return Err(Error::InFailedTransaction),
+      TxnLifecycle::Undetermined => {
+        return Err(Error::Kv(KvError::RegionError(UNDETERMINED_COMMIT_MSG)));
       }
-      Err(err) => {
-        self.state = TxnStateTag::Failed;
-        Err(commit_error(err))
+      TxnLifecycle::Active => {
+        if let Some(outcome) = self.stage_before_commit().await? {
+          return Ok(outcome);
+        }
+      }
+      TxnLifecycle::Staged { ssi_done } => {
+        if let Some(outcome) = self.resume_staged_before_commit(ssi_done).await? {
+          return Ok(outcome);
+        }
       }
     }
+    self.commit_staged().await
   }
 
   /// Validates the read set and stages every local write.
@@ -330,12 +335,66 @@ impl<B: KvClient> SqlTxn<B> {
   /// Returns a finished outcome for a read-only transaction, or `None` when the
   /// caller must still commit the staged mutations.
   async fn stage_before_commit(&mut self) -> Result<Option<TxnOutcome>> {
-    match self.state {
-      TxnStateTag::Failed => return Err(Error::InFailedTransaction),
-      TxnStateTag::Idle => return Err(Error::NotActive),
-      TxnStateTag::Active => {}
+    self.check_deadline()?;
+    self.validate_schema_fence_li().await?;
+    let start_ts = self.start_ts();
+    if self.isolation.is_serializable()
+      && self.has_read_set()
+      && let Err(err) = self.validate_ssi(start_ts).await
+    {
+      self.lifecycle = TxnLifecycle::Failed;
+      return Err(err);
     }
-    self.guard()?;
+    let written_li = self.collect_staged_written_li();
+    let write_n = match self.stage_overlay() {
+      Ok(cnt) => cnt,
+      Err(err) => {
+        self.lifecycle = TxnLifecycle::Failed;
+        return Err(err);
+      }
+    };
+    let has_flushed = self.txn.state().is_flushed();
+    let has_kv_write = !self.txn.state().mutation_li().is_empty();
+    if write_n == 0 && !has_flushed && !has_kv_write {
+      return Ok(Some(self.finish_read_only(start_ts).await?));
+    }
+    // Handoff succeeded: keep the transaction out of `Active` and never fall
+    // back to `finish_read_only` even if a later await is cancelled.
+    self.lifecycle = TxnLifecycle::Staged {
+      ssi_done: !self.isolation.is_serializable(),
+    };
+    self.finish_ssi_staging(&written_li).await?;
+    Ok(None)
+  }
+
+  /// Resumes a commit whose overlay writes were already staged into KV.
+  async fn resume_staged_before_commit(&mut self, ssi_done: bool) -> Result<Option<TxnOutcome>> {
+    if let Some(commit_ts) = self.txn.state().commit_ts() {
+      return Ok(Some(self.finish_committed(commit_ts)));
+    }
+    if !self.txn.state().is_active() {
+      self.lifecycle = TxnLifecycle::Undetermined;
+      return Err(Error::Kv(KvError::RegionError(UNDETERMINED_COMMIT_MSG)));
+    }
+    self.check_deadline()?;
+    self.validate_schema_fence_li().await?;
+    if !ssi_done {
+      let start_ts = self.start_ts();
+      if self.isolation.is_serializable()
+        && self.has_read_set()
+        && let Err(err) = self.validate_ssi(start_ts).await
+      {
+        self.lifecycle = TxnLifecycle::Failed;
+        return Err(err);
+      }
+      let written_li = self.collect_staged_written_li();
+      self.finish_ssi_staging(&written_li).await?;
+    }
+    Ok(None)
+  }
+
+  /// Validates every pinned descriptor fence at the current TSO projection.
+  async fn validate_schema_fence_li(&mut self) -> Result<()> {
     // Lease liveness must be judged at commit time, never at the transaction
     // start: a long transaction can outlive the lease it started under, and a
     // descriptor proof taken then would let this commit bypass the fence the
@@ -354,93 +413,123 @@ impl<B: KvClient> SqlTxn<B> {
         continue;
       }
       let result = check_schema_fence(&self.backend, &fence, self.budget).await;
-      self.settle(result.map_err(Error::from))?;
-    }
-    let start_ts = self.start_ts();
-    let has_read_set = self
-      .write_ref()
-      .is_some_and(|state| !state.read_key_li.is_empty() || !state.epoch_read_li.is_empty());
-    if self.isolation.is_serializable()
-      && has_read_set
-      && let Err(err) = self.validate_ssi(start_ts).await
-    {
-      self.state = TxnStateTag::Failed;
-      return Err(err);
-    }
-    let written_li: HashSet<KeyBuf> = if self.isolation.is_serializable() {
-      let mut out: HashSet<KeyBuf> = self
-        .write_ref()
-        .map(|state| state.overlay.keys().cloned().collect())
-        .unwrap_or_default();
-      out.extend(
-        self
-          .txn
-          .state()
-          .flushed_key_li()
-          .iter()
-          .map(|key| KeyBuf::from_slice(key)),
-      );
-      out
-    } else {
-      HashSet::new()
-    };
-    let write_n = match self.stage_overlay() {
-      Ok(cnt) => cnt,
-      Err(err) => {
-        self.state = TxnStateTag::Failed;
-        return Err(err);
+      if let Err(err) = result {
+        self.lifecycle = TxnLifecycle::Failed;
+        return Err(Error::from(err));
       }
-    };
-    let has_flushed = self.txn.state().is_flushed();
-    let ssi_read_only = self.isolation.is_serializable()
-      && write_n == 0
-      && !has_flushed
-      && self
-        .write_ref()
-        .is_some_and(|state| !state.read_key_li.is_empty() || !state.epoch_read_li.is_empty());
-    if write_n == 0 && !has_flushed && !ssi_read_only {
-      return Ok(Some(self.finish_read_only(start_ts).await?));
     }
-    // A read-only serializable transaction has no writes to protect; the
-    // validated read set is enough.
-    if ssi_read_only {
-      return Ok(Some(self.finish_read_only(start_ts).await?));
+    Ok(())
+  }
+
+  /// Returns whether any serializable point or predicate read was recorded.
+  #[inline]
+  fn has_read_set(&self) -> bool {
+    self
+      .write_ref()
+      .is_some_and(|state| !state.read_key_li.is_empty() || !state.epoch_read_li.is_empty())
+  }
+
+  /// Collects every written or flushed key that must stay out of read-set locks.
+  fn collect_staged_written_li(&self) -> HashSet<KeyBuf> {
+    if !self.isolation.is_serializable() {
+      return HashSet::new();
     }
+    let mut out: HashSet<KeyBuf> = self
+      .write_ref()
+      .map(|state| state.overlay.keys().cloned().collect())
+      .unwrap_or_default();
+    out.extend(
+      self
+        .txn
+        .state()
+        .mutation_li()
+        .iter()
+        .map(|entry| KeyBuf::from_slice(&entry.key)),
+    );
+    out.extend(
+      self
+        .txn
+        .state()
+        .flushed_key_li()
+        .iter()
+        .map(|key| KeyBuf::from_slice(key)),
+    );
+    out
+  }
+
+  /// Stages serializable epoch bumps and read-set locks after overlay handoff.
+  async fn finish_ssi_staging(&mut self, written_li: &HashSet<KeyBuf>) -> Result<()> {
     if self.isolation.is_serializable() {
       if let Err(err) = self.stage_ssi_write().await {
-        self.state = TxnStateTag::Failed;
+        self.lifecycle = TxnLifecycle::Failed;
         return Err(err);
       }
-      if let Err(err) = self.lock_read_set(&written_li) {
-        self.state = TxnStateTag::Failed;
+      if let Err(err) = self.lock_read_set(written_li) {
+        self.lifecycle = TxnLifecycle::Failed;
         return Err(err);
       }
     }
-    Ok(None)
+    self.lifecycle = TxnLifecycle::Staged { ssi_done: true };
+    Ok(())
+  }
+
+  /// Drives `commit_in_place` while guarding against cancelled commit attempts.
+  async fn commit_staged(&mut self) -> Result<TxnOutcome> {
+    let mut guard = CommitAttemptGuard::arm(&mut self.txn, &mut self.lifecycle);
+    let result = cold_stack(guard.txn.commit_in_place()).await;
+    guard.disarm();
+    drop(guard);
+    match result {
+      Ok(outcome) => Ok(self.finish_committed(outcome.commit_ts)),
+      Err(err) => {
+        if !self.txn.state().is_active()
+          && self.txn.state().commit_ts().is_none()
+          && !matches!(err, KvError::TxnNotFound | KvError::TxnLockNotFound)
+        {
+          self.lifecycle = TxnLifecycle::Undetermined;
+        } else {
+          self.lifecycle = TxnLifecycle::Failed;
+        }
+        Err(commit_error(err))
+      }
+    }
   }
 
   /// Finishes a transaction that wrote nothing.
   async fn finish_read_only(&mut self, start_ts: u64) -> Result<TxnOutcome> {
     if let Err(err) = self.txn.rollback_in_place().await {
-      self.state = TxnStateTag::Failed;
+      self.lifecycle = TxnLifecycle::Failed;
       return Err(err.into());
     }
+    Ok(self.finish_committed(start_ts))
+  }
+
+  /// Drains notices and usage and returns the session to idle.
+  fn finish_committed(&mut self, commit_ts: u64) -> TxnOutcome {
     let notice_li = take(&mut self.notice_li);
     let usage = self.usage.commit();
     self.clear_local();
-    self.state = TxnStateTag::Idle;
-    Ok(TxnOutcome {
-      commit_ts: start_ts,
+    self.lifecycle = TxnLifecycle::Idle;
+    TxnOutcome {
+      commit_ts,
       notice_li,
       usage,
-    })
+    }
   }
 
   /// Rolls the transaction back and releases every held lock immediately.
   pub async fn rollback(&mut self) -> Result<()> {
-    let result = self.txn.rollback_in_place().await;
+    if self.lifecycle == TxnLifecycle::Idle {
+      self.clear_local();
+      return Ok(());
+    }
+    let result = if self.txn.state().commit_ts().is_some() {
+      Err(KvError::RegionError("transaction is already committed"))
+    } else {
+      self.txn.rollback_in_place().await
+    };
     self.clear_local();
-    self.state = TxnStateTag::Idle;
+    self.lifecycle = TxnLifecycle::Idle;
     Ok(result?)
   }
 
@@ -455,30 +544,50 @@ impl<B: KvClient> SqlTxn<B> {
     let clock = TsoClock::new(txn.start_ts(), Instant::now());
     self.txn = txn;
     self.clock = clock;
-    self.state = TxnStateTag::Active;
+    self.lifecycle = TxnLifecycle::Active;
     self.stmt_ts = None;
     self.depth = 0;
     self.clear_local();
     Ok(())
   }
 
-  /// Rejects statements once the transaction failed or a deadline expired.
-  fn guard(&mut self) -> Result<()> {
-    match self.state {
-      TxnStateTag::Failed => return Err(Error::InFailedTransaction),
-      TxnStateTag::Idle => return Err(Error::NotActive),
-      TxnStateTag::Active => {}
+  /// Syncs a staged transaction whose KV commit attempt already ran.
+  pub(super) fn sync_undetermined(&mut self) {
+    if matches!(self.lifecycle, TxnLifecycle::Staged { .. })
+      && !self.txn.state().is_active()
+      && self.txn.state().commit_ts().is_none()
+    {
+      self.lifecycle = TxnLifecycle::Undetermined;
     }
+  }
+
+  /// Rejects statements once the transaction failed, staged, or a deadline expired.
+  fn guard(&mut self) -> Result<()> {
+    self.sync_undetermined();
+    match self.lifecycle {
+      TxnLifecycle::Failed => return Err(Error::InFailedTransaction),
+      TxnLifecycle::Idle => return Err(Error::NotActive),
+      TxnLifecycle::Staged { .. } => return Err(Error::Unsupported(STAGED_WRITE_FORBIDDEN)),
+      TxnLifecycle::Undetermined => {
+        return Err(Error::Kv(KvError::RegionError(UNDETERMINED_COMMIT_MSG)));
+      }
+      TxnLifecycle::Active => {}
+    }
+    self.check_deadline()
+  }
+
+  /// Checks idle and statement/transaction deadlines, marking failed on expiry.
+  fn check_deadline(&mut self) -> Result<()> {
     if self.idle_deadline.is_none() && self.budget.effective_deadline().is_none() {
       return Ok(());
     }
     let now = Instant::now();
     if self.idle_deadline.is_some_and(|deadline| deadline <= now) {
-      self.state = TxnStateTag::Failed;
+      self.lifecycle = TxnLifecycle::Failed;
       return Err(Error::Timeout(TimeoutKind::IdleInTransaction));
     }
     if let Some(kind) = self.budget.expired_kind(now) {
-      self.state = TxnStateTag::Failed;
+      self.lifecycle = TxnLifecycle::Failed;
       return Err(Error::Timeout(kind));
     }
     Ok(())
@@ -486,8 +595,8 @@ impl<B: KvClient> SqlTxn<B> {
 
   /// Marks the transaction failed when an operation returns an error.
   fn settle<T>(&mut self, result: Result<T>) -> Result<T> {
-    if result.is_err() && self.state == TxnStateTag::Active {
-      self.state = TxnStateTag::Failed;
+    if result.is_err() && self.lifecycle == TxnLifecycle::Active {
+      self.lifecycle = TxnLifecycle::Failed;
     }
     result
   }
@@ -505,6 +614,41 @@ impl<B: KvClient> SqlTxn<B> {
     self.depth = 0;
     self.outer_lock_lost = false;
     self.stmt_ts = None;
+  }
+}
+
+/// Marks an in-flight commit as undetermined if dropped after `TiKvTxn` left
+/// `Active` without reaching a commit timestamp.
+struct CommitAttemptGuard<'a, B: KvClient> {
+  txn: &'a mut TiKvTxn<B>,
+  lifecycle: &'a mut TxnLifecycle,
+  armed: bool,
+}
+
+impl<'a, B: KvClient> CommitAttemptGuard<'a, B> {
+  /// Arms cancellation detection around `commit_in_place`.
+  fn arm(txn: &'a mut TiKvTxn<B>, lifecycle: &'a mut TxnLifecycle) -> Self {
+    Self {
+      txn,
+      lifecycle,
+      armed: true,
+    }
+  }
+
+  /// Disarms the guard once `commit_in_place` returned a result.
+  fn disarm(&mut self) {
+    self.armed = false;
+  }
+}
+
+impl<B: KvClient> Drop for CommitAttemptGuard<'_, B> {
+  fn drop(&mut self) {
+    if !self.armed {
+      return;
+    }
+    if !self.txn.state().is_active() && self.txn.state().commit_ts().is_none() {
+      *self.lifecycle = TxnLifecycle::Undetermined;
+    }
   }
 }
 

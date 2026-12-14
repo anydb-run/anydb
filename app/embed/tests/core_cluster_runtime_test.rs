@@ -343,7 +343,9 @@ fn project_invalidation_li_routes_metadata_and_drops_user_rows() {
   let mut autoid_handle = Vec::new();
   autoid_handle.extend_from_slice(&7_u64.to_be_bytes());
   autoid_handle.extend_from_slice(&8_u64.to_be_bytes());
-  autoid_handle.extend_from_slice(&9_u64.to_be_bytes());
+  autoid_handle.push(0_u8);
+  autoid_handle.extend_from_slice(&((1_u64 << 32) + 9).to_be_bytes());
+  autoid_handle.extend_from_slice(&u64::MAX.to_be_bytes());
   let autoid_key = row_key(SYS_AUTOID, &autoid_handle);
   let user_key = row_key(2048, b"row");
   let change_li = vec![
@@ -368,7 +370,9 @@ fn project_invalidation_li_routes_metadata_and_drops_user_rows() {
       InvalidationKey::AutoId {
         tenant_id: TenantId::new(7),
         db_id: DatabaseId::new(8),
-        seq_id: 9,
+        kind: 0,
+        object_id: (1_u64 << 32) + 9,
+        sub_id: u64::MAX,
         watermark: Some(123),
       },
       Tso::new(12),

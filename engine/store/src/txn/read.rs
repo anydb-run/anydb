@@ -16,7 +16,7 @@ use hipstr::LocalHipStr;
 use super::{
   SqlTxn,
   merge::{self, MergeOut, PairLi},
-  types::{RC_RETRY_MAX, SCAN_PAGE_MAX, TxnStateTag},
+  types::{RC_RETRY_MAX, SCAN_PAGE_MAX, TxnLifecycle},
 };
 use crate::error::{Error, Result};
 
@@ -91,7 +91,7 @@ impl<B: KvClient> SqlTxn<B> {
   /// Serializable reads are excluded because their read set still has to be
   /// validated before the transaction can end.
   pub fn is_autocommit_read_pristine(&self) -> bool {
-    self.state == TxnStateTag::Active
+    self.lifecycle == TxnLifecycle::Active
       && self.isolation.is_read_committed()
       && self
         .write_ref()

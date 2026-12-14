@@ -329,8 +329,7 @@ fn cloned_sequence_key<B: KvClient>(
   entry: &SequenceEntry,
 ) -> PgResult<(AutoIdKey, AutoIdKind)> {
   let Some((table_id, col_id)) = entry.owned_by.filter(|_| entry.binds_column_auto_id) else {
-    let key = AutoIdKey::column(tenant_id.get(), db_id.get(), 0, entry.meta.pg_oid.get())
-      .map_err(|err| engine_diag(err.into()))?;
+    let key = AutoIdKey::column(tenant_id.get(), db_id.get(), 0, entry.meta.pg_oid.get());
     return Ok((key, AutoIdKind::Int8));
   };
   let dir = engine.catalog.dir.borrow();
@@ -357,7 +356,13 @@ async fn read_autoid_watermark<B: KvClient>(
     .tso()
     .await
     .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-  let raw_key = autoid_key(key.tenant_id(), key.db_id(), key.seq_id());
+  let raw_key = autoid_key(
+    key.tenant_id(),
+    key.db_id(),
+    key.kind(),
+    key.object_id(),
+    key.sub_id(),
+  );
   let val_li = kv
     .get(GetReq {
       key_li: vec![raw_key],

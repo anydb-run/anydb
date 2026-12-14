@@ -35,37 +35,15 @@ impl<B: KvClient> EngineCtx<B> {
     };
     self.sync_executor_epoch(tenant_id, db_id, epoch);
     if let Some(table_id) = drop_autoid {
-      // A removed or repartitioned embedded table keys its windows by physical
-      // id, so invalidate through the same component the allocator uses.
-      let table_key = match self
-        .catalog
-        .dir
-        .borrow()
-        .table_by_id(tenant_id, db_id, table_id)
-      {
-        Some(table) => {
-          match AutoIdKey::column_table_component(table_id.get(), table.meta.phys_table_id) {
-            Ok(key) => key,
-            Err(err) => {
-              log::warn!(
-                "auto-id table component of table {} stayed unresolved: {err}",
-                table_id.get()
-              );
-              table_id.get()
-            }
-          }
-        }
-        None => table_id.get(),
-      };
       self
         .catalog
         .auto_id
         .0
-        .invalidate_table(tenant_id.get(), db_id.get(), table_key);
+        .invalidate_table(tenant_id.get(), db_id.get(), table_id.get());
       let _ = self
         .catalog
         .sys_id
-        .invalidate_table(tenant_id.get(), db_id.get(), table_key);
+        .invalidate_table(tenant_id.get(), db_id.get(), table_id.get());
     }
     self.cluster.lock_wake.signal();
     epoch

@@ -115,7 +115,7 @@ impl AutoIdStore for GatedStore {
 }
 
 fn key(seq_id: u64) -> AutoIdKey {
-  AutoIdKey::column(1, 1, 0, u32::try_from(seq_id).expect("sequence id")).expect("column key")
+  AutoIdKey::column(1, 1, 0, u32::try_from(seq_id).expect("sequence id"))
 }
 
 #[test]

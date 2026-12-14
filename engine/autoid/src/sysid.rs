@@ -90,14 +90,13 @@ impl<S: AutoIdStore> SysIdAllocator<S> {
   ///
   /// The id lands in the high physical band above
   /// [`crate::PHYS_EXTENT_BAND_END`], so a contiguous
-  /// [`Self::next_phys_extent`] segment can never cover it, while the 31-bit
-  /// field keeps the id usable beside a 32-bit column id.
+  /// [`Self::next_phys_extent`] segment can never cover it.
   pub async fn next_phys_table_id(&self, now_ms: u64, budget: TimeoutBudget) -> Result<i64> {
     let raw = self
       .alloc_global_bounded(
         AutoIdKind::PhysTable,
         PHYS_TABLE_BAND_BASE as u64,
-        AutoIdKey::MAX_COLUMN_TABLE_ID,
+        i64::MAX as u64,
         now_ms,
         budget,
       )
@@ -142,19 +141,10 @@ impl<S: AutoIdStore> SysIdAllocator<S> {
   }
 
   /// Allocates one logical table identifier across 64 sharded rows.
-  ///
-  /// The id stays inside the 31-bit field that
-  /// [`AutoIdKey::column`] reserves for a logical table.
   pub async fn next_table_id(&self, now_ms: u64, budget: TimeoutBudget) -> Result<TableId> {
     Ok(TableId::new(
       self
-        .alloc_global_bounded(
-          AutoIdKind::Table,
-          0,
-          AutoIdKey::MAX_COLUMN_TABLE_ID,
-          now_ms,
-          budget,
-        )
+        .alloc_global_sharded(AutoIdKind::Table, now_ms, budget)
         .await? as u64,
     ))
   }

@@ -32,9 +32,12 @@ fn merge_when_enforces_per_branch_using_and_check_rls() -> TestResult {
     let mut exec = PhysExec::Merge(Box::new(
       MergeExec::new(store, txn, target, source, on, merge_cfg()).with_when_li(when),
     ));
-    let err = pull(&mut exec, &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
-      .await
-      .expect_err("per-branch USING failure must return PolicyViolation");
+    let err = pull(
+      &mut exec,
+      &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()),
+    )
+    .await
+    .expect_err("per-branch USING failure must return PolicyViolation");
     assert_eq!(err.sqlstate(), "42501");
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -49,11 +52,7 @@ fn analyze_builds_internal_request_and_publishes_sys_stats() -> TestResult {
     let codec = cluster.codec("anydb")?;
     let backend = AnalyzeBackend {
       inner: MockTiKvClient::new(cluster.clone(), codec),
-      raw_li: vec![analyze_columns_raw(
-        3,
-        1,
-        &[("alpha", 2), ("beta", 1)],
-      )],
+      raw_li: vec![analyze_columns_raw(3, 1, &[("alpha", 2), ("beta", 1)])],
     };
     let mut txn = SqlTxn::begin(backend.clone(), SqlTxnCfg::new()).await?;
     let store = TableStore::new(table_meta(), ColId::new(1))?;
@@ -69,10 +68,17 @@ fn analyze_builds_internal_request_and_publishes_sys_stats() -> TestResult {
       vec![SqlType::Text],
     );
     let copr = CoprClient::new(backend);
-    let mut exec =
-      PhysExec::Analyze(Box::new(AnalyzeExec::new(store, Rc::clone(&txn), copr, plan)));
-    let chunk = pull(&mut exec, &mut ExecContext::<PgDialect, NoSysView, AnalyzeBackend>::new_in(TimeoutBudget::empty()))
-      .await?;
+    let mut exec = PhysExec::Analyze(Box::new(AnalyzeExec::new(
+      store,
+      Rc::clone(&txn),
+      copr,
+      plan,
+    )));
+    let chunk = pull(
+      &mut exec,
+      &mut ExecContext::<PgDialect, NoSysView, AnalyzeBackend>::new_in(TimeoutBudget::empty()),
+    )
+    .await?;
     assert!(chunk.is_none());
 
     let PhysExec::Analyze(analyze) = &exec else {
@@ -185,9 +191,12 @@ fn insert_detects_secondary_unique_conflict() -> TestResult {
       }),
     ));
     assert!(
-      pull(&mut exec, &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
-        .await?
-        .is_none()
+      pull(
+        &mut exec,
+        &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty())
+      )
+      .await?
+      .is_none()
     );
 
     let input = Box::new(PhysExec::Values(ValuesExec::new(
@@ -200,9 +209,12 @@ fn insert_detects_secondary_unique_conflict() -> TestResult {
       input,
       insert_cfg(Vec::new()),
     )?));
-    let error = pull(&mut exec, &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
-      .await
-      .expect_err("unique conflict");
+    let error = pull(
+      &mut exec,
+      &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()),
+    )
+    .await
+    .expect_err("unique conflict");
     assert_eq!(error.sqlstate(), "23505");
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -254,8 +266,11 @@ fn read_committed_insert_detects_a_late_unique_commit() -> TestResult {
         allow_repeat_update: false,
       }),
     ));
-    let chunk = pull(&mut exec, &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
-      .await?;
+    let chunk = pull(
+      &mut exec,
+      &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()),
+    )
+    .await?;
     assert!(chunk.is_none(), "the late commit must be absorbed");
     // Absorbing the conflict leaves no buffered insert; a missed conflict
     // would stage a second `x` entry and fail the commit's unique assertion.
@@ -368,7 +383,7 @@ fn deferred_autoid_rebase_uses_the_explicit_identifier() -> TestResult {
     let cache = auto_id_cache(&cluster)?;
     let auto_id = deferred_auto_id(
       cache,
-      AutoIdKey::column(1, 2, 0, 4).expect("column key"),
+      AutoIdKey::column(1, 2, 0, 4),
       AutoIdKind::Int4,
       2,
       false,
@@ -387,10 +402,14 @@ fn deferred_autoid_rebase_uses_the_explicit_identifier() -> TestResult {
       where_pred: None,
       out_ty: Vec::new(),
     };
-    let mut exec =
-      PhysExec::Insert(Box::new(InsertExec::new(store, Rc::clone(&txn), input, cfg)?.with_auto_id(auto_id)));
-    pull(&mut exec, &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
-      .await?;
+    let mut exec = PhysExec::Insert(Box::new(
+      InsertExec::new(store, Rc::clone(&txn), input, cfg)?.with_auto_id(auto_id),
+    ));
+    pull(
+      &mut exec,
+      &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()),
+    )
+    .await?;
     let mut txn_guard = txn.lock().await;
     let row = TableStore::new(table_meta(), ColId::new(1))?
       .get(&mut txn_guard, &Handle::Int(2), &[ColId::new(3)])
@@ -419,7 +438,7 @@ fn explicit_int4_maximum_does_not_overflow_the_watermark() -> TestResult {
     let cache = auto_id_cache(&cluster)?;
     let auto_id = deferred_auto_id(
       cache,
-      AutoIdKey::column(1, 2, 0, 4).expect("column key"),
+      AutoIdKey::column(1, 2, 0, 4),
       AutoIdKind::Int4,
       2,
       false,
@@ -431,8 +450,11 @@ fn explicit_int4_maximum_does_not_overflow_the_watermark() -> TestResult {
     let mut exec = PhysExec::Insert(Box::new(
       InsertExec::new(store, txn, input, insert_cfg(Vec::new()))?.with_auto_id(auto_id),
     ));
-    pull(&mut exec, &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
-      .await?;
+    pull(
+      &mut exec,
+      &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()),
+    )
+    .await?;
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -513,9 +535,12 @@ fn update_detects_secondary_unique_conflict() -> TestResult {
       )?
       .with_assignment_li(vec![(1, ScalarExpr::Const(text("y")))]),
     ));
-    let error = pull(&mut exec, &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
-      .await
-      .expect_err("secondary unique conflict");
+    let error = pull(
+      &mut exec,
+      &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()),
+    )
+    .await
+    .expect_err("secondary unique conflict");
     assert_eq!(error.sqlstate(), "23505");
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -548,9 +573,12 @@ fn on_conflict_do_update_enforces_with_check() -> TestResult {
         allow_repeat_update: false,
       }),
     ));
-    let error = pull(&mut exec, &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()))
-      .await
-      .expect_err("WITH CHECK rejects the new row");
+    let error = pull(
+      &mut exec,
+      &mut ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty()),
+    )
+    .await
+    .expect_err("WITH CHECK rejects the new row");
     assert_eq!(error.sqlstate(), "42501");
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -590,8 +618,11 @@ fn analyze_index_samples_the_index_prefix() -> TestResult {
       copr,
       plan,
     )));
-    pull(&mut exec, &mut ExecContext::<PgDialect, NoSysView, AnalyzeBackend>::new_in(TimeoutBudget::empty()))
-      .await?;
+    pull(
+      &mut exec,
+      &mut ExecContext::<PgDialect, NoSysView, AnalyzeBackend>::new_in(TimeoutBudget::empty()),
+    )
+    .await?;
     let PhysExec::Analyze(analyze) = &exec else {
       return Err("wrong operator".into());
     };
@@ -614,7 +645,7 @@ fn deferred_autoid_stays_safe_outside_probe_keys() -> TestResult {
   let cluster = MockCluster::new();
   let auto = deferred_auto_id(
     auto_id_cache(&cluster)?,
-    AutoIdKey::column(1, 2, 0, 3).expect("column key"),
+    AutoIdKey::column(1, 2, 0, 3),
     AutoIdKind::Int8,
     2,
     true,
@@ -641,11 +672,23 @@ fn deferred_autoid_stays_safe_outside_probe_keys() -> TestResult {
     "deferral needs a non-empty arbiter"
   );
   assert!(
-    host.defer_auto_id(&auto, Some(&free), Some(&arbiter), &projection, &[ColId::new(1)]),
+    host.defer_auto_id(
+      &auto,
+      Some(&free),
+      Some(&arbiter),
+      &projection,
+      &[ColId::new(1)]
+    ),
     "an unrelated update may wait for the probe"
   );
   assert!(
-    !host.defer_auto_id(&auto, Some(&free), Some(&arbiter), &projection, &[ColId::new(3)]),
+    !host.defer_auto_id(
+      &auto,
+      Some(&free),
+      Some(&arbiter),
+      &projection,
+      &[ColId::new(3)]
+    ),
     "a primary-key identity value is needed before the probe"
   );
   assert!(
@@ -666,15 +709,18 @@ fn deferred_autoid_stays_safe_outside_probe_keys() -> TestResult {
     ..free.clone()
   };
   assert!(
-    !host.defer_auto_id(&auto, Some(&writes_auto), Some(&arbiter), &projection, &[ColId::new(1)]),
+    !host.defer_auto_id(
+      &auto,
+      Some(&writes_auto),
+      Some(&arbiter),
+      &projection,
+      &[ColId::new(1)]
+    ),
     "EXCLUDED.<id> must exist before the conflict probe"
   );
   let filters_auto = ConflictSpec {
     action: ConflictActionSpec::Nothing,
-    using_filter: Some(Predicate::Eq(
-      ScalarExpr::Col(5),
-      ScalarExpr::Const(int(1)),
-    )),
+    using_filter: Some(Predicate::Eq(ScalarExpr::Col(5), ScalarExpr::Const(int(1)))),
     check: None,
     skip_unchanged_update: false,
     allow_repeat_update: false,
@@ -690,14 +736,17 @@ fn deferred_autoid_stays_safe_outside_probe_keys() -> TestResult {
     "an EXCLUDED read in the conflict filter must allocate first"
   );
   let checks_auto = ConflictSpec {
-    check: Some(Predicate::Ge(
-      ScalarExpr::Col(5),
-      ScalarExpr::Const(int(0)),
-    )),
+    check: Some(Predicate::Ge(ScalarExpr::Col(5), ScalarExpr::Const(int(0)))),
     ..free.clone()
   };
   assert!(
-    !host.defer_auto_id(&auto, Some(&checks_auto), Some(&arbiter), &projection, &[ColId::new(1)]),
+    !host.defer_auto_id(
+      &auto,
+      Some(&checks_auto),
+      Some(&arbiter),
+      &projection,
+      &[ColId::new(1)]
+    ),
     "a conflict WITH CHECK observes the identity value"
   );
   let mut checked = table_meta();
@@ -739,4 +788,3 @@ fn deferred_autoid_stays_safe_outside_probe_keys() -> TestResult {
 }
 
 include!("conflict/default_nextval.rs");
-

@@ -137,6 +137,12 @@ impl IsolationLevel {
   }
 }
 
+/// Error text when a transaction's writes were already handed off to KV.
+pub(super) const STAGED_WRITE_FORBIDDEN: &str = "transaction writes are already staged for commit";
+
+/// Error text when a transaction's commit outcome is undetermined.
+pub(super) const UNDETERMINED_COMMIT_MSG: &str = "transaction commit is undetermined";
+
 /// PostgreSQL transaction status marker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TxnStateTag {
@@ -157,6 +163,44 @@ impl TxnStateTag {
       Self::Idle => 'I',
       Self::Active => 'T',
       Self::Failed => 'E',
+    }
+  }
+}
+
+/// Authoritative lifecycle of one [`super::SqlTxn`].
+///
+/// Once local writes are handed off to the underlying KV buffer, the lifecycle
+/// leaves [`Self::Active`] so a cancelled commit can never fall back to the
+/// read-only finish path or accept new writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum TxnLifecycle {
+  /// No transaction is running on the session.
+  #[default]
+  Idle,
+  /// Accepts statements, reads, writes and savepoints.
+  Active,
+  /// Local writes were moved into the KV buffer and commit may resume while
+  /// the underlying KV transaction stays active.
+  Staged {
+    /// Whether serializable epoch writes and read-set locks are already staged.
+    ssi_done: bool,
+  },
+  /// Commit was issued or failed with unknown finality; commit retry and new
+  /// writes are forbidden.
+  Undetermined,
+  /// A statement or deterministic commit failed; only rollback or savepoint
+  /// rollback is permitted.
+  Failed,
+}
+
+impl TxnLifecycle {
+  /// Maps the internal lifecycle onto the three-state PostgreSQL status tag.
+  #[inline]
+  pub(super) const fn tag(self) -> TxnStateTag {
+    match self {
+      Self::Idle => TxnStateTag::Idle,
+      Self::Active | Self::Staged { .. } => TxnStateTag::Active,
+      Self::Undetermined | Self::Failed => TxnStateTag::Failed,
     }
   }
 }
@@ -430,6 +474,13 @@ impl SqlTxnCfg {
   #[inline]
   pub const fn with_forbid_one_pc(mut self, forbid: bool) -> Self {
     self.kv.forbid_one_pc = forbid;
+    self
+  }
+
+  /// Forbids the async-commit fast path so multi-region writes use classic 2PC.
+  #[inline]
+  pub const fn with_forbid_async_commit(mut self, forbid: bool) -> Self {
+    self.kv.forbid_async_commit = forbid;
     self
   }
 

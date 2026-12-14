@@ -125,13 +125,13 @@ where
     // A binder-marked set-returning call yields an array datum that the
     // projection executor spreads into one row per element. This covers
     // extension and catalog functions whose set semantics the IR cannot infer
-    // from the node kind alone.
-    if plan_ref.is_set_returning(expr) {
+    // from the node kind alone, while keeping hidden `ORDER BY` expressions on
+    // the scalar path so they still reject with `0A000`.
+    if plan_ref.is_set_returning(expr) && !self.is_hidden_order_expr(&plan_ref, expr) {
       return ScalarExpr::Unnest(Box::new(self.expr(expr)));
     }
     if let Some(ExprNode::FuncCall { id, arg_li }) = plan_ref.expr.node(expr)
-      && (arg_li.end == arg_li.start.saturating_add(1)
-        || *id == FuncId::GenerateSubscripts)
+      && (arg_li.end == arg_li.start.saturating_add(1) || *id == FuncId::GenerateSubscripts)
     {
       let inner = match id {
         // `unnest` maps a SQL array to one row per element, so its array
@@ -159,6 +159,63 @@ where
       }
     }
     self.expr(expr)
+  }
+
+  /// Whether `expr` only appears as a hidden `ORDER BY` projection slot below
+  /// a `Sort` node rather than in the query's visible target list.
+  fn is_hidden_order_expr(&self, plan_ref: &PlanRef<'_>, expr: ExprId) -> bool {
+    let visible_cnt = self.plan.output_li.len();
+    if visible_cnt == 0 {
+      return false;
+    }
+    let sort_id = match plan_ref.node(plan_ref.root) {
+      Some(PlanNode::Sort { .. }) => plan_ref.root,
+      Some(PlanNode::Limit { input, .. })
+        if matches!(plan_ref.node(*input), Some(PlanNode::Sort { .. })) =>
+      {
+        *input
+      }
+      _ => return false,
+    };
+    let Some(PlanNode::Sort { input, key_li }) = plan_ref.node(sort_id) else {
+      return false;
+    };
+    let proj_id = match plan_ref.node(*input) {
+      Some(PlanNode::Distinct { input, .. }) => *input,
+      _ => *input,
+    };
+    let Some(PlanNode::Project { item_li, .. }) = plan_ref.node(proj_id) else {
+      return false;
+    };
+    let Some(item_slice) = plan_ref
+      .project_item_li
+      .get(item_li.start as usize..item_li.end as usize)
+    else {
+      return false;
+    };
+    if item_slice.len() <= visible_cnt
+      || item_slice[..visible_cnt]
+        .iter()
+        .any(|item| item.expr == expr)
+    {
+      return false;
+    }
+    let Some(key_slice) = plan_ref
+      .sort_key_li
+      .get(key_li.start as usize..key_li.end as usize)
+    else {
+      return false;
+    };
+    item_slice[visible_cnt..]
+      .iter()
+      .enumerate()
+      .any(|(offset, item)| {
+        let slot = visible_cnt.saturating_add(offset);
+        item.expr == expr
+          && key_slice
+            .iter()
+            .any(|key| column_of(plan_ref, key.expr) == Some(slot))
+      })
   }
 
   /// Wraps a predicate so its aggregate or window slots are read from the
@@ -266,10 +323,7 @@ where
   /// The subquery references are collected from `id` and its clauses and the
   /// result is attached through `with_correlated` on the DML executor. A
   /// statement without a correlated DML subquery returns `None`.
-  pub fn build_dml_correlated(
-    &mut self,
-    id: PlanId,
-  ) -> Result<Option<DmlCorrelatedSubquery<B>>> {
+  pub fn build_dml_correlated(&mut self, id: PlanId) -> Result<Option<DmlCorrelatedSubquery<B>>> {
     let corr_li = {
       let plan_ref = PlanIr::as_ref(&self.plan);
       dml_correlated_subquery_li(&plan_ref, id)
@@ -589,7 +643,6 @@ where
       },
     ))))
   }
-
 }
 
 /// Children of one plan node, restricted to the operators a CTE can nest in.
@@ -676,12 +729,9 @@ fn finish_pk_lookup_join<B: KvClient>(
   };
   cfg.projection = projection;
   cfg.inner_scan_residual = inner_scan_residual;
-  Ok(PhysExec::<B>::PkLookupJoin(Box::new(PkLookupJoinExec::new(
-    Box::new(outer),
-    store,
-    txn,
-    cfg,
-  ))))
+  Ok(PhysExec::<B>::PkLookupJoin(Box::new(
+    PkLookupJoinExec::new(Box::new(outer), store, txn, cfg),
+  )))
 }
 
 struct PkLookupBuildReq<'a, B: KvClient = TiKvClient> {

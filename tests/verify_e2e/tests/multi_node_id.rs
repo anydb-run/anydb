@@ -78,7 +78,7 @@ fn auto_id_column_sequence_never_collides_across_nodes() -> TestResult {
     rt.block_on(Box::pin(async {
       let set = NodeSet::new(3).await?;
       let budget = TimeoutBudget::empty();
-      let key = AutoIdKey::column(set.auth.tenant_id.get(), set.auth.db_id.get(), 1, 1)?;
+      let key = AutoIdKey::column(set.auth.tenant_id.get(), set.auth.db_id.get(), 1, 1);
       let mut seen = BTreeSet::new();
       for node in &set.node_li {
         for _ in 0..12 {

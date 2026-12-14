@@ -8,18 +8,29 @@
 //! shard and accumulates onto the value read in the same snapshot.
 
 use anydb_base::TenantId;
-use anydb_kv::{KvClient, MutationEntry};
+use anydb_kv::{KvClient, MutOp, MutationEntry};
 use ihash::{HashMap, hash64};
 use zerocopy::{
   FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::big_endian::I64,
 };
 
 use crate::{
-  Error, Result, ValkeyMeta, ValkeyStore,
+  Error, Result, ValkeyMeta, ValkeyStore, ValkeyType,
   key::{COUNTER_SHARD_CNT, counter_slot_key},
   phys_db::PhysDb,
   store::View,
 };
+
+/// Whether `meta` is an external Set, Hash or ZSet using sharded counters.
+#[inline]
+pub(crate) fn is_sharded_counter_container(meta: &ValkeyMeta) -> bool {
+  meta.len_mode != 0
+    && meta.owns_external_rows()
+    && matches!(
+      meta.kind,
+      ValkeyType::Set | ValkeyType::Hash | ValkeyType::ZSet
+    )
+}
 
 /// Number of counter shards after promotion.
 pub const ADAPTIVE_COUNTER_SHARD_CNT: u8 = COUNTER_SHARD_CNT;
@@ -254,17 +265,22 @@ impl AdaptiveCounter {
 }
 
 impl<B: KvClient + 'static> ValkeyStore<B> {
-  /// Reads all 64 counter shards of one container version.
-  pub(crate) async fn counter_value_li(
+  /// Reads the requested counter shards of one container version.
+  pub(crate) async fn counter_slot_value_li(
     &self,
     view: &View<'_, B>,
     version: u64,
+    slot_li: &[u8],
   ) -> Result<Vec<i64>> {
-    let key_li: Vec<Vec<u8>> = (0..SHARD_CNT)
-      .map(|slot| counter_slot_key(self.tenant_id, self.phys_db.get(), version, slot as u8))
+    if slot_li.is_empty() {
+      return Ok(Vec::new());
+    }
+    let key_li: Vec<Vec<u8>> = slot_li
+      .iter()
+      .map(|&slot| counter_slot_key(self.tenant_id, self.phys_db.get(), version, slot))
       .collect();
     let value_li = self.view_get_li(view, key_li).await?;
-    let mut out = Vec::with_capacity(SHARD_CNT);
+    let mut out = Vec::with_capacity(value_li.len());
     for raw in value_li {
       out.push(match raw {
         Some(raw) => CounterDelta::decode(&raw)?,
@@ -272,6 +288,30 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       });
     }
     Ok(out)
+  }
+
+  /// Reads all 64 counter shards of one container version.
+  pub(crate) async fn counter_value_li(
+    &self,
+    view: &View<'_, B>,
+    version: u64,
+  ) -> Result<Vec<i64>> {
+    let slot_li: Vec<u8> = (0..COUNTER_SHARD_CNT).collect();
+    self.counter_slot_value_li(view, version, &slot_li).await
+  }
+
+  /// Captures the 64 counter shards when `meta` uses sharded Set/Hash/ZSet
+  /// counters so multi-transaction relocations detect concurrent slot writes.
+  pub(crate) async fn sharded_counter_snapshot(
+    &self,
+    view: &View<'_, B>,
+    meta: &ValkeyMeta,
+  ) -> Result<Option<Vec<i64>>> {
+    if is_sharded_counter_container(meta) {
+      Ok(Some(self.counter_value_li(view, meta.version).await?))
+    } else {
+      Ok(None)
+    }
   }
 
   /// Total cardinality of one container, inline or sharded.
@@ -283,12 +323,21 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     Ok(AdaptiveCounter::total(&shard_li))
   }
 
-  /// Applies one delta-by-shard change set and returns the next total.
+  /// Applies one delta-by-shard change set and returns a non-zero marker while
+  /// the container remains live (or the exact inline total), or `0` when the
+  /// container was dropped.
+  ///
+  /// A pure non-cardinality-changing mutation (`delta_by_slot.is_empty()`)
+  /// still commits the metadata row unchanged so concurrent retirement paths
+  /// (`DEL`/`EXPIRE`/`MOVE`/`RENAME`) conflict on that row, while skipping any
+  /// 64-shard read when already sharded.
   ///
   /// A cold counter stays inline in the metadata row; crossing the split
   /// threshold lazily writes the inline total into shard zero and then touches
-  /// only the shards named by `delta_by_slot`. A sharded counter reads all 64
-  /// shard rows once and accumulates each touched shard onto its stored value.
+  /// only the shards named by `delta_by_slot`. A sharded pure addition reads
+  /// and updates only the touched shards without touching the metadata row; a
+  /// sharded deletion reads all 64 shards to detect emptiness and fences
+  /// zero-crossing or negative-going updates against concurrent deletions.
   pub(crate) async fn counter_apply(
     &self,
     view: &View<'_, B>,
@@ -297,42 +346,40 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     delta_by_slot: &HashMap<u8, i64>,
     mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<u64> {
-    if delta_by_slot.is_empty() {
+    if delta_by_slot.is_empty() || delta_by_slot.values().all(|&delta| delta == 0) {
       // A write that does not change the cardinality still commits the metadata
       // row unchanged, so the write leaves a conflict-checked version behind:
-      // a concurrent `DEL`/`EXPIRE`/`MOVE` of the same container conflicts on
-      // this row instead of silently discarding the subkey writes this command
-      // staged, whichever transaction commits first.
-      self.push_meta(key, meta, mutation_li)?;
-      return self.counter_total(view, meta).await;
+      // a concurrent `DEL`/`EXPIRE`/`MOVE`/`RENAME` of the same container
+      // conflicts on this row instead of silently discarding the subkey writes
+      // this command staged, whichever transaction commits first.
+      self.push_meta_put(key, meta, mutation_li)?;
+      if meta.len_mode == 0 {
+        return u64::try_from(meta.exact_len).map_err(|_| Error::CorruptMeta);
+      }
+      return Ok(1);
     }
     let delta_sum = delta_by_slot
       .values()
       .fold(0_i128, |sum, delta| sum.saturating_add(i128::from(*delta)));
-    let inline = meta.len_mode == 0;
-    let (total, mut shard_li) = if inline {
+    let scope = (self.tenant_id, self.phys_db.get(), meta.version);
+    if meta.len_mode == 0 {
       let total = u64::try_from(meta.exact_len).map_err(|_| Error::CorruptMeta)?;
-      (total, vec![0_i64; SHARD_CNT])
-    } else {
-      let shard_li = self.counter_value_li(view, meta.version).await?;
-      (AdaptiveCounter::total(&shard_li), shard_li)
-    };
-    let next = i128::from(total).saturating_add(delta_sum);
-    if next <= 0 {
-      self.push_drop(key, meta, mutation_li).await?;
-      return Ok(0);
-    }
-    let mut counter = AdaptiveCounter::from_meta(meta);
-    for (slot, delta) in delta_by_slot {
-      let plan = counter.apply_slot(*slot, *delta)?;
-      counter.push_mutation_li(
-        (self.tenant_id, self.phys_db.get(), meta.version),
-        plan,
-        &mut shard_li,
-        mutation_li,
-      );
-    }
-    if inline {
+      let next = i128::from(total).saturating_add(delta_sum);
+      if next <= 0 {
+        self.push_drop(key, meta, mutation_li).await?;
+        return Ok(0);
+      }
+      let mut shard_li = vec![0_i64; SHARD_CNT];
+      let mut counter = AdaptiveCounter::from_meta(meta);
+      let mut pair_li: Vec<(u8, i64)> = delta_by_slot
+        .iter()
+        .map(|(&slot, &delta)| (slot, delta))
+        .collect();
+      pair_li.sort_unstable_by_key(|(slot, _)| *slot);
+      for (slot, delta) in pair_li {
+        let plan = counter.apply_slot(slot, delta)?;
+        counter.push_mutation_li(scope, plan, &mut shard_li, mutation_li);
+      }
       let mut next_meta = meta.clone();
       if counter.sharded() {
         next_meta.len_mode = 1;
@@ -341,9 +388,100 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         next_meta.len_mode = 0;
         next_meta.exact_len = counter.len();
       }
-      self.push_meta(key, &next_meta, mutation_li)?;
+      self.push_meta_put(key, &next_meta, mutation_li)?;
+      return u64::try_from(next).map_err(|_| Error::Overflow);
+    }
+
+    // Sharded pure additions never empty a live container, so they read and
+    // write only the touched counter shards without pinning the metadata row.
+    if delta_by_slot.values().all(|&delta| delta >= 0) {
+      let mut slot_li: Vec<u8> = delta_by_slot
+        .iter()
+        .filter_map(|(&slot, &delta)| (delta != 0).then_some(slot))
+        .collect();
+      slot_li.sort_unstable();
+      let cur_li = self
+        .counter_slot_value_li(view, meta.version, &slot_li)
+        .await?;
+      for (slot, cur) in slot_li.into_iter().zip(cur_li) {
+        let delta = delta_by_slot.get(&slot).copied().unwrap_or(0);
+        if delta == 0 {
+          continue;
+        }
+        push_slot(scope, slot, cur.saturating_add(delta), mutation_li);
+      }
+      return Ok(u64::try_from(delta_sum).unwrap_or(1).max(1));
+    }
+
+    // Sharded deletions must know whether the container reaches zero.
+    let mut shard_li = self.counter_value_li(view, meta.version).await?;
+    let total = AdaptiveCounter::total(&shard_li);
+    let next = i128::from(total).saturating_add(delta_sum);
+    if next <= 0 {
+      self.push_drop(key, meta, mutation_li).await?;
+      return Ok(0);
+    }
+    let had_negative = shard_li.iter().any(|&val| val < 0);
+    let mut pair_li: Vec<(u8, i64)> = delta_by_slot
+      .iter()
+      .map(|(&slot, &delta)| (slot, delta))
+      .collect();
+    pair_li.sort_unstable_by_key(|(slot, _)| *slot);
+    let mut counter = AdaptiveCounter::from_meta(meta);
+    let mut crossed_zero = false;
+    let mut went_negative = false;
+    for (slot, delta) in pair_li {
+      let plan = counter.apply_slot(slot, delta)?;
+      counter.push_mutation_li(scope, plan, &mut shard_li, mutation_li);
+      if delta < 0 {
+        let after = shard_li.get(usize::from(slot)).copied().unwrap_or(0);
+        if after <= 0 {
+          crossed_zero = true;
+        }
+        if after < 0 {
+          went_negative = true;
+        }
+      }
+    }
+    // A deletion that drives a non-zero slot negative consumes credit seeded
+    // into another slot (such as slot zero on promotion), so it must conflict
+    // with any concurrent deletion on those positive slots.
+    if went_negative {
+      for (idx, &val) in shard_li.iter().enumerate() {
+        if val > 0 {
+          push_slot_if_absent(scope, idx as u8, val, mutation_li);
+        }
+      }
+    }
+    // Serialize zero-crossing and negative-balance deletions on the metadata
+    // row so concurrent last deletions in distinct slots cannot both miss zero.
+    if crossed_zero || had_negative || went_negative {
+      self.push_meta_put(key, meta, mutation_li)?;
     }
     u64::try_from(next).map_err(|_| Error::Overflow)
+  }
+
+  /// Appends or replaces a metadata `Put` entry for `key`.
+  pub(crate) fn push_meta_put(
+    &self,
+    key: &[u8],
+    meta: &ValkeyMeta,
+    mutation_li: &mut Vec<MutationEntry>,
+  ) -> Result<()> {
+    let meta_key = self.meta_key_of(key);
+    let encoded = crate::encode_meta(meta)?;
+    match mutation_li
+      .iter_mut()
+      .rev()
+      .find(|entry| entry.key == meta_key)
+    {
+      Some(entry) => {
+        entry.op = MutOp::Put;
+        entry.value = encoded;
+      }
+      None => mutation_li.push(MutationEntry::put(&meta_key, &encoded)),
+    }
+    Ok(())
   }
 }
 
@@ -387,5 +525,19 @@ fn push_slot(
   match mutation_li.iter_mut().find(|entry| entry.key == key) {
     Some(entry) => entry.value = encoded.to_vec(),
     None => mutation_li.push(MutationEntry::put(&key, &encoded)),
+  }
+}
+
+/// Appends one shard write only when the batch has not already staged that row.
+fn push_slot_if_absent(
+  scope: (TenantId, PhysDb, u64),
+  slot: u8,
+  value: i64,
+  mutation_li: &mut Vec<MutationEntry>,
+) {
+  let (tenant_id, phys, version) = scope;
+  let key = counter_slot_key(tenant_id, phys, version, slot);
+  if !mutation_li.iter().any(|entry| entry.key == key) {
+    mutation_li.push(MutationEntry::put(&key, &CounterDelta::encode(value)));
   }
 }

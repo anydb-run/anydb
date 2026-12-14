@@ -89,7 +89,8 @@ fn chunk_key_targets_valkey_keyspace() {
   );
   assert_eq!(key, keyspace.pack(&logical));
   let seq = queue_seq_key(TenantId::new(1), PhysDb::identity(2), 9);
-  assert_eq!(seq.seq_id(), 9);
+  assert_eq!(seq.object_id(), 9);
+  assert_eq!(seq.sub_id(), 0);
 }
 
 #[test]

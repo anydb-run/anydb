@@ -121,7 +121,7 @@ fn deferred_autoid_consumes_no_identifier_on_conflict() -> TestResult {
     let cache = auto_id_cache(&cluster)?;
     let auto_id = deferred_auto_id(
       cache,
-      AutoIdKey::column(1, 2, 0, 4).expect("column key"),
+      AutoIdKey::column(1, 2, 0, 4),
       AutoIdKind::Int8,
       2,
       true,
@@ -689,8 +689,13 @@ fn insert_returning_into(
     row_li,
   )));
   Ok(PhysExec::Insert(Box::new(
-    InsertExec::new(store, txn, input, insert_cfg(vec![SqlType::Int8, SqlType::Text]))?
-      .with_returning(returning),
+    InsertExec::new(
+      store,
+      txn,
+      input,
+      insert_cfg(vec![SqlType::Int8, SqlType::Text]),
+    )?
+    .with_returning(returning),
   )))
 }
 
@@ -710,15 +715,12 @@ fn returning_into_captures_values_in_bind_order() -> TestResult {
       ],
       sys_col_li: Vec::new(),
     };
-    let mut exec = insert_returning_into(
-      store,
-      txn,
-      vec![vec![int(1), text("a")]],
-      returning,
-    )?;
+    let mut exec = insert_returning_into(store, txn, vec![vec![int(1), text("a")]], returning)?;
     let mut ctx =
       ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
-    let chunk = pull(&mut exec, &mut ctx).await?.ok_or("missing returning")?;
+    let chunk = pull(&mut exec, &mut ctx)
+      .await?
+      .ok_or("missing returning")?;
     assert_eq!(chunk.row_iter().next(), Some(vec![int(1), int(42)]));
     assert_eq!(ctx.take_returning_into(), Some(vec![int(1), int(42)]));
     Ok::<(), Box<dyn error::Error>>(())
@@ -742,17 +744,10 @@ fn returning_into_count_mismatch_is_rejected() -> TestResult {
       ],
       sys_col_li: Vec::new(),
     };
-    let mut exec = insert_returning_into(
-      store,
-      txn,
-      vec![vec![int(1), text("a")]],
-      returning,
-    )?;
+    let mut exec = insert_returning_into(store, txn, vec![vec![int(1), text("a")]], returning)?;
     let mut ctx =
       ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
-    let error = pull(&mut exec, &mut ctx)
-      .await
-      .expect_err("count mismatch");
+    let error = pull(&mut exec, &mut ctx).await.expect_err("count mismatch");
     assert_eq!(error.sqlstate(), "21000");
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -780,9 +775,7 @@ fn returning_into_rejects_more_than_one_row() -> TestResult {
     )?;
     let mut ctx =
       ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
-    let error = pull(&mut exec, &mut ctx)
-      .await
-      .expect_err("multiple rows");
+    let error = pull(&mut exec, &mut ctx).await.expect_err("multiple rows");
     assert_eq!(error.sqlstate(), "21000");
     Ok::<(), Box<dyn error::Error>>(())
   })?;

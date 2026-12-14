@@ -294,6 +294,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     if src_meta.owns_external_rows() {
       // Pre-commit the relocated rows page by page so a large container never
       // builds one unbounded write set, then publish the metadata atomically.
+      let src_slots_before = self.sharded_counter_snapshot(&view, &src_meta).await?;
       let stream_plan = if src_meta.kind == ValkeyType::Stream {
         Some(
           self
@@ -367,9 +368,16 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         move_hook.touch_dst(dst);
       }
       // The copied rows belong to the exact source metadata read above; any
-      // change to its version, length, TTL or inline header turns the move
-      // into a stale snapshot instead of silently dropping the update.
-      let source_changed = check_src.as_ref() != Some(&src_meta);
+      // change to its version, length, TTL, sharded counter slots or inline
+      // header turns the move into a stale snapshot instead of silently
+      // dropping the update.
+      let mut source_changed = check_src.as_ref() != Some(&src_meta);
+      if !source_changed && src_slots_before.is_some() {
+        let src_slots_after = self
+          .sharded_counter_snapshot(&commit_view, &src_meta)
+          .await?;
+        source_changed = src_slots_after != src_slots_before;
+      }
       if check_dst.is_some() && !replace {
         self
           .reclaim_relocated(dst_phys, version, stream_plan.as_ref())

@@ -14,9 +14,11 @@ use anydb_kv::{KvClient, MutationEntry};
 use ihash::HashSet;
 
 use crate::{
-  Error, NoHook, Result, TxnHook, ValkeyMeta, ValkeyStore, ValkeyType, decode_meta, encode_meta,
+  CounterDelta, Error, NoHook, Result, TxnHook, ValkeyMeta, ValkeyStore, ValkeyType,
+  counter::is_sharded_counter_container,
+  decode_meta, encode_meta,
   hash_meta::hash_all_expired,
-  key::{KEY_HASH_LEN, meta_db_end, meta_db_prefix},
+  key::{COUNTER_SHARD_CNT, KEY_HASH_LEN, counter_slot_key, meta_db_end, meta_db_prefix},
   rand::mix64,
   store::{View, is_expired},
 };
@@ -565,6 +567,16 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     }
     if let Some(meta) = &dst_meta {
       self.push_drop(dst, meta, &mut mutation_li).await?;
+    }
+    if is_sharded_counter_container(&src_meta) {
+      // `RENAME` preserves the physical version under `dst`, so rewrite every
+      // counter shard unchanged to conflict with concurrent sharded writers on
+      // `src` without changing the summed cardinality.
+      let shard_li = self.counter_value_li(&view, src_meta.version).await?;
+      for (slot, val) in (0..COUNTER_SHARD_CNT).zip(shard_li) {
+        let slot_key = counter_slot_key(self.tenant_id, self.phys_db.get(), src_meta.version, slot);
+        mutation_li.push(MutationEntry::put(&slot_key, &CounterDelta::encode(val)));
+      }
     }
     self.push_meta(dst, &src_meta, &mut mutation_li)?;
     // The version rows keep their physical version, so the source metadata

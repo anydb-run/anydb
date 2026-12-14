@@ -509,12 +509,7 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
     state.evict_where(|slot| slot.key.tenant_id == tenant_id && slot.key.db_id == db_id)
   }
 
-  /// Drops every resident user-column window of one auto-id table component.
-  ///
-  /// `table_key` must be the component stored inside the column key, that is
-  /// [`AutoIdKey::column_table_component`] of the owning table: the logical id
-  /// when it fits the 31-bit field and the physical id for an embedded table.
-  /// Passing a raw 56-bit logical id would silently miss those windows.
+  /// Drops every resident user-column window of one logical table.
   ///
   /// A remote `ALTER TABLE ... RESTART IDENTITY` or column rewrite changes the
   /// table descriptor, so every window derived from that table must refill

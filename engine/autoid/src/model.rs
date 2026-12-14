@@ -1,6 +1,7 @@
 //! Configuration, cache key and identifier domains of the auto-increment layer.
 
 use anydb_base::{EngineKind, biject64};
+use anydb_catalog::AUTOID_KIND_COLUMN;
 
 use crate::error::{AutoIdErr, Result};
 
@@ -14,21 +15,6 @@ const DEFAULT_MIN_STEP: u64 = 8;
 const DEFAULT_MAX_STEP: u64 = 32_768;
 /// Default largest step of a 32-bit sequence.
 const DEFAULT_MAX_STEP_I32: u64 = 4_096;
-
-/// Bit reserved for the cluster-wide system identifier domains.
-///
-/// A user column sequence clears this bit, so its key can never alias the
-/// system domain namespace even when a caller passes a small sequence number.
-pub const SYS_DOMAIN_FLAG: u64 = 1_u64 << 63;
-
-/// Position of the user column identifier inside a column sequence key.
-const COL_SEQ_SHIFT: u32 = 32;
-
-/// Position of the engine discriminant inside a role sequence key.
-///
-/// The low byte stays the [`AutoIdKind`] tag, so a role key never aliases any
-/// other system domain.
-const ROLE_ENGINE_SHIFT: u32 = 8;
 
 /// Tuning of one [`crate::BoundedAutoIdCache`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,14 +82,15 @@ pub struct AutoIdKey {
   pub(crate) tenant_id: u64,
   /// Database owning the sequence.
   pub(crate) db_id: u64,
-  /// Sequence identifier, such as the identifier domain tag.
-  pub(crate) seq_id: u64,
+  /// Domain tag (`AUTOID_KIND_COLUMN` or `AutoIdKind::tag()`).
+  pub(crate) kind: u8,
+  /// Primary object identifier inside the domain (full 64-bit).
+  pub(crate) object_id: u64,
+  /// Sub-object identifier inside the object.
+  pub(crate) sub_id: u64,
 }
 
 impl AutoIdKey {
-  /// Largest logical table id that fits beside a 32-bit column id.
-  pub const MAX_COLUMN_TABLE_ID: u64 = (1_u64 << 31) - 1;
-
   /// Tenant owning the sequence.
   #[inline]
   pub const fn tenant_id(self) -> u64 {
@@ -116,120 +103,107 @@ impl AutoIdKey {
     self.db_id
   }
 
-  /// Sequence identifier, such as the identifier domain tag.
+  /// Domain tag of the sequence.
   #[inline]
-  pub const fn seq_id(self) -> u64 {
-    self.seq_id
+  pub const fn kind(self) -> u8 {
+    self.kind
   }
 
-  /// Rebuilds one key from the raw `(tenant, database, sequence)` triple.
-  ///
-  /// The sequence identifier already carries the domain flag and column
-  /// layout, so a key decoded from `SYS_AUTOID` invalidates exactly the window
-  /// that the committed row changed.
+  /// Primary 64-bit object identifier inside the domain.
   #[inline]
-  pub const fn from_raw(tenant_id: u64, db_id: u64, seq_id: u64) -> Self {
+  pub const fn object_id(self) -> u64 {
+    self.object_id
+  }
+
+  /// Sub-object identifier inside the object.
+  #[inline]
+  pub const fn sub_id(self) -> u64 {
+    self.sub_id
+  }
+
+  /// Rebuilds one key from the raw `(tenant, db, kind, object_id, sub_id)` 5-tuple.
+  ///
+  /// Used by CDC invalidation to reconstruct the exact resident key from a
+  /// decoded `SYS_AUTOID` row key.
+  #[inline]
+  pub const fn from_raw(tenant_id: u64, db_id: u64, kind: u8, object_id: u64, sub_id: u64) -> Self {
     Self {
       tenant_id,
       db_id,
-      seq_id,
+      kind,
+      object_id,
+      sub_id,
     }
   }
 
-  /// Whether this key belongs to a user column sequence rather than a system domain.
+  /// Whether this key belongs to a user column or SQL sequence domain.
   #[inline]
   pub const fn is_column(self) -> bool {
-    self.seq_id & SYS_DOMAIN_FLAG == 0
+    self.kind == AUTOID_KIND_COLUMN
   }
 
   /// Logical table id of a user column sequence.
   #[inline]
   pub const fn column_table_id(self) -> u64 {
-    self.seq_id >> COL_SEQ_SHIFT
+    self.object_id
   }
 
-  /// Builds the key of one cluster-wide system identifier domain.
-  ///
-  /// The high bit marks the system namespace, so the domain tags can never
-  /// collide with a user column sequence. A role key additionally places its
-  /// engine discriminant above the tag byte.
+  /// Builds the key of one scoped domain sequence `(tenant, db, kind, object_id, sub_id)`.
   #[inline]
-  pub const fn system(kind: AutoIdKind, tenant_id: u64, db_id: u64) -> Self {
+  pub const fn domain(
+    kind: AutoIdKind,
+    tenant_id: u64,
+    db_id: u64,
+    object_id: u64,
+    sub_id: u64,
+  ) -> Self {
     Self {
       tenant_id,
       db_id,
-      seq_id: SYS_DOMAIN_FLAG | kind.tag() as u64,
+      kind: kind.tag(),
+      object_id,
+      sub_id,
     }
   }
 
-  /// Resolves the storage table component of one column key.
-  ///
-  /// A logical table id that fits beside a 32-bit column id is used verbatim.
-  /// An embedded table carries a 56-bit seeded logical id that cannot share the
-  /// 31-bit field, so its unique physical table id becomes the component.
-  /// Invalidation and durable purge callers must pass this returned component,
-  /// never a raw logical id, or a window keyed by the physical id is missed.
-  pub fn column_table_component(logical_table_id: u64, phys_table_id: i64) -> Result<u64> {
-    if logical_table_id <= Self::MAX_COLUMN_TABLE_ID {
-      return Ok(logical_table_id);
-    }
-    let component = u64::try_from(phys_table_id).map_err(|_| AutoIdErr::Overflow {
-      max: Self::MAX_COLUMN_TABLE_ID as i64,
-    })?;
-    if component > Self::MAX_COLUMN_TABLE_ID {
-      return Err(AutoIdErr::Overflow {
-        max: Self::MAX_COLUMN_TABLE_ID as i64,
-      });
-    }
-    Ok(component)
+  /// Builds the key of one cluster-wide system identifier domain.
+  #[inline]
+  pub const fn system(kind: AutoIdKind, tenant_id: u64, db_id: u64) -> Self {
+    Self::domain(kind, tenant_id, db_id, 0, 0)
   }
 
   /// Builds the key of one role sequence scoped to `(tenant, engine)`.
   ///
   /// Roles never share a watermark across engines: PostgreSQL, MariaDB,
   /// Oracle and Valkey keep independent role namespaces inside one tenant.
-  /// The engine discriminant lives above the domain tag byte of `seq_id`,
-  /// while `db_id` stays zero. A role key therefore never lands in the
-  /// `DatabaseId(1..)` range that `DROP DATABASE` purges, so dropping a user
-  /// database cannot erase a role watermark.
+  /// `db_id` stays zero, so `DROP DATABASE` over `DatabaseId(1..)` cannot
+  /// erase a role watermark.
   #[inline]
   pub const fn role(tenant_id: u64, engine: EngineKind) -> Self {
-    Self {
-      tenant_id,
-      db_id: 0,
-      seq_id: SYS_DOMAIN_FLAG
-        | ((engine as u64) << ROLE_ENGINE_SHIFT)
-        | AutoIdKind::Role.tag() as u64,
-    }
+    Self::domain(AutoIdKind::Role, tenant_id, 0, engine as u64, 0)
   }
 
   /// Builds the key of one user `(table, column)` identity sequence.
   ///
-  /// The low 32 bits carry `col_id` and the upper 31 bits carry `table_id`, so
-  /// the pair is injective inside the user column domain and the system flag
-  /// always stays clear. A serial column with `col_id >= 1000`, or a
-  /// database-level sequence with `table_id == 0`, therefore never aliases a
-  /// system domain or another column.
+  /// Supports the full 64-bit `table_id` without truncation and isolates the
+  /// user column domain (`AUTOID_KIND_COLUMN`) from every system and subsystem
+  /// domain.
   #[inline]
-  pub const fn column(tenant_id: u64, db_id: u64, table_id: u64, col_id: u32) -> Result<Self> {
-    if table_id > Self::MAX_COLUMN_TABLE_ID {
-      return Err(AutoIdErr::Overflow {
-        max: Self::MAX_COLUMN_TABLE_ID as i64,
-      });
-    }
-    Ok(Self {
+  pub const fn column(tenant_id: u64, db_id: u64, table_id: u64, col_id: u32) -> Self {
+    Self {
       tenant_id,
       db_id,
-      seq_id: table_id << COL_SEQ_SHIFT | col_id as u64,
-    })
+      kind: AUTOID_KIND_COLUMN,
+      object_id: table_id,
+      sub_id: col_id as u64,
+    }
   }
 }
 
 /// Value domain of one auto-increment sequence.
 ///
 /// The first three variants are SQL `SERIAL` domains; the remaining variants
-/// are the cluster-global identifier domains that were previously served by the
-/// deleted legacy sharded allocator.
+/// are the cluster-global and subsystem identifier domains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AutoIdKind {
   /// `SMALLSERIAL` / `INT2` sequence.
@@ -271,31 +245,38 @@ pub enum AutoIdKind {
   /// Extents keep their own durable watermark so their contiguous segments
   /// never share the 64-shard single-id [`Self::PhysTable`] domain.
   PhysExtent,
+  /// Valkey queue sequence domain.
+  Queue,
+  /// Hashed SQL named sequence domain.
+  NamedSeq,
 }
 
 impl AutoIdKind {
-  /// Stable key component; every domain owns an independent watermark row.
+  /// Stable non-zero key component; every domain owns an independent namespace
+  /// disjoint from `AUTOID_KIND_COLUMN` (`0`).
   #[inline]
   pub const fn tag(self) -> u8 {
     match self {
-      Self::Int2 => 0,
-      Self::Int4 => 1,
-      Self::Int8 => 2,
-      Self::Oid => 3,
-      Self::PhysTable => 4,
-      Self::Tenant => 5,
-      Self::Database => 6,
-      Self::Schema => 7,
-      Self::Table => 8,
-      Self::Scope => 9,
-      Self::View => 10,
-      Self::Sequence => 11,
-      Self::RowId => 12,
-      Self::GinDoc => 13,
-      Self::GcTask => 14,
-      Self::DdlJob => 15,
-      Self::Role => 16,
-      Self::PhysExtent => 17,
+      Self::Int2 => 1,
+      Self::Int4 => 2,
+      Self::Int8 => 3,
+      Self::Oid => 4,
+      Self::PhysTable => 5,
+      Self::Tenant => 6,
+      Self::Database => 7,
+      Self::Schema => 8,
+      Self::Table => 9,
+      Self::Scope => 10,
+      Self::View => 11,
+      Self::Sequence => 12,
+      Self::RowId => 13,
+      Self::GinDoc => 14,
+      Self::GcTask => 15,
+      Self::DdlJob => 16,
+      Self::Role => 17,
+      Self::PhysExtent => 18,
+      Self::Queue => 19,
+      Self::NamedSeq => 20,
     }
   }
 
@@ -320,6 +301,7 @@ impl AutoIdKind {
       | Self::Tenant
       | Self::Database
       | Self::Schema
+      | Self::Table
       | Self::Scope
       | Self::View
       | Self::Sequence
@@ -327,12 +309,11 @@ impl AutoIdKind {
       | Self::GinDoc
       | Self::GcTask
       | Self::DdlJob
-      | Self::Role => i64::MAX,
-      // Sharded table domains store the per-shard sequence, so the watermark
-      // ceiling is the largest sequence the 31-bit identifier field can hold.
-      Self::Table => (AutoIdKey::MAX_COLUMN_TABLE_ID / GLOBAL_SHARD_CNT) as i64,
+      | Self::Role
+      | Self::Queue
+      | Self::NamedSeq => i64::MAX,
       Self::PhysTable => {
-        ((AutoIdKey::MAX_COLUMN_TABLE_ID - PHYS_TABLE_BAND_BASE as u64) / GLOBAL_SHARD_CNT) as i64
+        ((i64::MAX as u64 - PHYS_TABLE_BAND_BASE as u64) / GLOBAL_SHARD_CNT) as i64
       }
       Self::PhysExtent => PHYS_EXTENT_BAND_END - 1,
     }

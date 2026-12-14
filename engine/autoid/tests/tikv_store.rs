@@ -7,7 +7,7 @@ use anydb_autoid::{
   TiKvAutoIdStore,
 };
 use anydb_base::{TimeoutBudget, TimeoutKind, now_ms};
-use anydb_catalog::autoid_key;
+use anydb_catalog::{AUTOID_KIND_COLUMN, autoid_key};
 use anydb_kv::KvError;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use hio::MockRuntime;
@@ -22,7 +22,6 @@ fn auto_key(tenant_id: u64, db_id: u64, seq_id: u64) -> AutoIdKey {
     0,
     u32::try_from(seq_id).expect("sequence id must fit a column id"),
   )
-  .expect("column key")
 }
 
 #[test]
@@ -213,7 +212,9 @@ fn cas_retry_stops_after_the_bounded_round_count() -> TestResult {
     // A version committed above every timestamp the store can observe makes
     // each optimistic prewrite conflict, so the bounded retry loop is
     // guaranteed to exhaust instead of eventually succeeding.
-    let physical = cluster.codec("anydb")?.pack_key(&autoid_key(1, 1, 4));
+    let physical = cluster
+      .codec("anydb")?
+      .pack_key(&autoid_key(1, 1, AUTOID_KIND_COLUMN, 0, 4));
     cluster.commit_write(vec![(physical, Some(Vec::new()))], 0, u64::MAX, 0);
     let result = store
       .fetch_add(
@@ -260,9 +261,9 @@ fn remove_table_drops_only_that_table_columns() -> TestResult {
     let client = MockTiKvClient::new(cluster, codec);
     let store = TiKvAutoIdStore::new(client);
     let budget = TimeoutBudget::empty();
-    let col_a = AutoIdKey::column(1, 1, 7, 1)?;
-    let col_b = AutoIdKey::column(1, 1, 7, 2)?;
-    let sibling = AutoIdKey::column(1, 1, 8, 1)?;
+    let col_a = AutoIdKey::column(1, 1, 7, 1);
+    let col_b = AutoIdKey::column(1, 1, 7, 2);
+    let sibling = AutoIdKey::column(1, 1, 8, 1);
     for key in [col_a, col_b, sibling] {
       store
         .fetch_add(FetchReq::new(key, 8, 1, 1, i64::MAX), budget)
@@ -332,6 +333,126 @@ fn delayed_older_commit_ts_watermark_does_not_evict_newer_window() -> TestResult
     );
     assert!(cache.invalidate_if_watermark_below_at(key, 0, slot.commit_ts + 1));
     assert!(cache.slot_of(key).is_none());
+    Ok::<(), AutoIdErr>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn remove_table_boundary_never_swallows_system_oid_or_adjacent_db() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let store = TiKvAutoIdStore::new(MockTiKvClient::new(cluster.clone(), codec.clone()));
+    let cache = BoundedAutoIdCache::new(
+      TiKvAutoIdStore::new(MockTiKvClient::new(cluster.clone(), codec)),
+      AutoIdCfg::default(),
+    )?;
+    let budget = TimeoutBudget::empty();
+    let table_id_li = [7_u64, (1_u64 << 31) - 1, (1_u64 << 32) + 7, u64::MAX];
+    let col_li: Vec<AutoIdKey> = table_id_li
+      .iter()
+      .map(|&tid| AutoIdKey::column(1, 1, tid, u32::MAX))
+      .collect();
+    let sys_oid = AutoIdKey::system(AutoIdKind::Oid, 1, 1);
+    let gin_doc = AutoIdKey::domain(AutoIdKind::GinDoc, 1, 1, 7, 1);
+    let queue = AutoIdKey::domain(AutoIdKind::Queue, 1, 1, 7, 0);
+    let named_seq = AutoIdKey::domain(AutoIdKind::NamedSeq, 1, 1, 7, 0);
+    let next_db_col = AutoIdKey::column(1, 2, 1, 1);
+
+    for &key in &col_li {
+      assert_eq!(cache.alloc_one(key, AutoIdKind::Int8, 0).await?, 1);
+    }
+    assert_eq!(
+      cache.alloc_one(sys_oid, AutoIdKind::Oid, 0).await?,
+      anydb_catalog::FIRST_USER_OID as i64
+    );
+    assert_eq!(cache.alloc_one(gin_doc, AutoIdKind::GinDoc, 0).await?, 1);
+    assert_eq!(cache.alloc_one(queue, AutoIdKind::Queue, 0).await?, 1);
+    assert_eq!(
+      cache.alloc_one(named_seq, AutoIdKind::NamedSeq, 0).await?,
+      1
+    );
+    assert_eq!(cache.alloc_one(next_db_col, AutoIdKind::Int8, 0).await?, 1);
+
+    for (pos, &tid) in table_id_li.iter().enumerate() {
+      if tid == u64::MAX {
+        cluster.inject_prewrite_conflict();
+      }
+      cache.remove_table_budget(1, 1, tid, budget).await?;
+      assert!(cache.slot_of(col_li[pos]).is_none());
+
+      // Surviving tables and non-column domains must keep both durable watermarks and resident leases.
+      for (other_pos, &other_key) in col_li.iter().enumerate() {
+        if other_pos > pos {
+          assert!(
+            cache.slot_of(other_key).is_some(),
+            "dropping table {tid} evicted surviving table {}",
+            table_id_li[other_pos]
+          );
+          assert_eq!(
+            cache.alloc_one(other_key, AutoIdKind::Int8, 0).await?,
+            2 + pos as i64
+          );
+        }
+      }
+      assert!(cache.slot_of(sys_oid).is_some());
+      assert!(cache.slot_of(gin_doc).is_some());
+      assert!(cache.slot_of(queue).is_some());
+      assert!(cache.slot_of(named_seq).is_some());
+      assert!(cache.slot_of(next_db_col).is_some());
+    }
+
+    // Re-allocating after clearing the cache proves the durable rows survived on TiKV.
+    cache.clear();
+    assert_eq!(
+      store
+        .fetch_add(
+          FetchReq::new(
+            sys_oid,
+            4,
+            1,
+            anydb_catalog::FIRST_USER_OID as i64,
+            i64::MAX
+          ),
+          budget,
+        )
+        .await
+        .map(|(start, end, _)| (start, end))?,
+      (
+        anydb_catalog::FIRST_USER_OID as i64 + 8,
+        anydb_catalog::FIRST_USER_OID as i64 + 11
+      )
+    );
+    assert_eq!(cache.alloc_one(gin_doc, AutoIdKind::GinDoc, 0).await?, 9);
+    assert_eq!(cache.alloc_one(queue, AutoIdKind::Queue, 0).await?, 9);
+    assert_eq!(
+      cache.alloc_one(named_seq, AutoIdKind::NamedSeq, 0).await?,
+      9
+    );
+    assert_eq!(cache.alloc_one(next_db_col, AutoIdKind::Int8, 0).await?, 9);
+
+    // All-0xFF tenant/db/table/col boundary also isolates from same-db system OID.
+    let edge_col = AutoIdKey::column(u64::MAX, u64::MAX, u64::MAX, u32::MAX);
+    let edge_oid = AutoIdKey::system(AutoIdKind::Oid, u64::MAX, u64::MAX);
+    assert_eq!(cache.alloc_one(edge_col, AutoIdKind::Int8, 0).await?, 1);
+    assert_eq!(
+      cache.alloc_one(edge_oid, AutoIdKind::Oid, 0).await?,
+      anydb_catalog::FIRST_USER_OID as i64
+    );
+    cluster.inject_prewrite_conflict();
+    cache
+      .remove_table_budget(u64::MAX, u64::MAX, u64::MAX, budget)
+      .await?;
+    assert!(cache.slot_of(edge_col).is_none());
+    assert!(cache.slot_of(edge_oid).is_some());
+    cache.clear();
+    assert_eq!(cache.alloc_one(edge_col, AutoIdKind::Int8, 0).await?, 1);
+    assert_eq!(
+      cache.alloc_one(edge_oid, AutoIdKind::Oid, 0).await?,
+      anydb_catalog::FIRST_USER_OID as i64 + 8
+    );
     Ok::<(), AutoIdErr>(())
   })?;
   Ok(())

@@ -631,13 +631,23 @@ fn sharded_ttl_query_reads_past_a_held_metadata_lock() {
   // exclusive metadata lock nor conflicts with a writer that holds it, so a
   // hot sharded hash never serializes sub-row writes behind a TTL read.
   assert_eq!(block_on(f.store.httl(b"h", &field)).unwrap(), vec![-1]);
-  // Sampling still pins the metadata row through its lazy cleanup write.
+  // Sampling without expired rows also avoids writing the metadata row.
+  assert!(block_on(f.store.hrandfield(b"h", &HRandFieldCfg::default())).is_ok());
+  // A pure value overwrite (`delta_by_slot.is_empty()`) and container delete
+  // still conflict on the metadata row.
   assert!(matches!(
-    block_on(f.store.hrandfield(b"h", &HRandFieldCfg::default())),
+    block_on(f.store.hset(b"h", &[pair(b"f00", b"updated")])),
+    Err(Error::Kv(KvError::Conflict))
+  ));
+  assert!(matches!(
+    block_on(f.store.del(&[b"h".to_vec()])),
     Err(Error::Kv(KvError::Conflict))
   ));
   block_on(guard.rollback()).unwrap();
-  assert!(block_on(f.store.hrandfield(b"h", &HRandFieldCfg::default())).is_ok());
+  assert_eq!(
+    block_on(f.store.hset(b"h", &[pair(b"f00", b"updated")])).unwrap(),
+    0
+  );
 }
 
 #[test]

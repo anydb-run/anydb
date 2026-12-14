@@ -184,8 +184,7 @@ fn template_clone_clears_the_reserved_sequence_watermark() -> TestResult {
       .sequence_in(f.tenant_id, tpl_db, SchemaId::new(1), "seq")
       .map(|entry| entry.meta.pg_oid.get())
       .ok_or("template sequence is not resident")?;
-    let key =
-      AutoIdKey::column(f.tenant_id.get(), tpl_db.get(), 0, pg_oid).map_err(|e| e.to_string())?;
+    let key = AutoIdKey::column(f.tenant_id.get(), tpl_db.get(), 0, pg_oid);
     let reserved = f
       .engine
       .probe()
