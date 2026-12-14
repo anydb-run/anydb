@@ -1,3 +1,4 @@
+use anydb_index::Row;
 use anydb_kv::ExecNode;
 
 /// Maximum handles remembered by the streamed index dedupe window.
@@ -166,7 +167,7 @@ impl<B: KvClient> IndexSide<B> {
   /// The merge only runs for indexes without expression or partial predicates,
   /// so every key column is present in the DAG output.
   fn row_index_key(&self, row: &CoprRowRef, handle: &Handle) -> Result<Vec<u8>> {
-    let mut key_row = anydb_index::Row::new();
+    let mut key_row = Row::new();
     for (pos, col_id) in self.meta.key_col_li.iter().enumerate() {
       let Some(value) = row.col_li.get(pos) else {
         return Err(Error::Invalid("DAG index row is missing a key column"));
@@ -377,14 +378,8 @@ impl<B: KvClient> IndexLookUpExec<B> {
     // not by this compiled-index scan. Passing `None` to `IndexSpec::from_meta`
     // would silently drop it and surface an opaque `InvalidSpec`; reject the
     // access path explicitly instead.
-    if index
-      .pred_raw
-      .as_deref()
-      .is_some_and(|raw| !is_binary(raw))
-      || index
-        .expr_raw
-        .as_deref()
-        .is_some_and(|raw| !is_binary(raw))
+    if index.pred_raw.as_deref().is_some_and(|raw| !is_binary(raw))
+      || index.expr_raw.as_deref().is_some_and(|raw| !is_binary(raw))
     {
       return Err(Error::Unsupported(
         "SQL-text index expression or predicate is not supported by IndexLookupExec",

@@ -20,8 +20,8 @@ pub use error::{Error, Result};
 pub use executor::{
   AddColumnReport, BackfillJob, CreateIndexReport, DdlCall, DdlExecutor, DropColumnReport,
   DropIndexReport, FlashbackOutcome, FlashbackTarget, GinBackfillHost, GinPage, GinRow,
-  HnswBuildCall, HnswBuildTarget, IndexBuildReq, NoGinHost, ResetTableByte, SafePointReq,
-  RECOVERY_MAX_JOBS, SchemaEpoch, handle_col, load_table,
+  HnswBuildCall, HnswBuildTarget, IndexBuildReq, NoGinHost, RECOVERY_MAX_JOBS, ResetTableByte,
+  SafePointReq, SchemaEpoch, handle_col, load_table,
 };
 pub use gc::{
   GC_LIFE_TIME_MS, GcAdvance, GcDrain, GcPrefix, GcQueue, GcRange, GcRoute, GcRun, GcTarget,

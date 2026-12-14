@@ -75,10 +75,6 @@ pub enum Error {
   #[error("channel still has buffered bytes")]
   IdleWouldBlock,
 
-  /// A TLS certificate or key is missing or empty.
-  #[error("TLS certificate or key is missing")]
-  TlsMaterial,
-
   /// The listener is bound to a local socket, not a TCP address.
   #[error("listener is not bound to a TCP address")]
   NotTcp,
@@ -123,7 +119,6 @@ impl Error {
       | Self::UnsupportedProtocol(_)
       | Self::StartupTooShort(_)
       | Self::NegotiationLimit
-      | Self::TlsMaterial
       | Self::TlsUnavailable
       | Self::TlsRequired
       | Self::TlsDeclined
@@ -164,7 +159,6 @@ impl Error {
       Self::IdleTimeout => "idle timeout",
       Self::Cancelled => "cancelled",
       Self::IdleWouldBlock => "idle buffer",
-      Self::TlsMaterial => "tls material",
       Self::NotTcp => "not tcp",
       Self::TlsUnavailable => "tls unavailable",
       Self::TlsRequired => "tls required",
@@ -183,7 +177,6 @@ impl From<NetError> for Error {
       NetError::Tls(err) => Self::Tls(err),
       NetError::Signal(err) => Self::Signal(err),
       NetError::IdleWouldBlock => Self::IdleWouldBlock,
-      NetError::TlsMaterial => Self::TlsMaterial,
       NetError::NotTcp => Self::NotTcp,
       NetError::State(label) => Self::State(label),
       other => Self::Io(other.into()),

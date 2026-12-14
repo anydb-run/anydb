@@ -3,7 +3,7 @@
 use core::{fmt, str::from_utf8};
 use std::rc::Rc;
 
-use anydb_net::{IoStream, tls_connector};
+use anydb_net::IoStream;
 use anydb_pg_net::{Endpoint, Error as NetError, PgStream, StreamCfg, dial};
 use anydb_pg_proto::{
   BeMessage, ClientExchange, ErrorResponse, FeMessage, FeStartupPacket, FieldDescription,
@@ -11,6 +11,7 @@ use anydb_pg_proto::{
   StartupParamBuilder, md5_password,
 };
 use hio::{buf::WriteRentExt, current_net_core};
+use hio_cert::client::tls_connector;
 
 use crate::{
   cfg::{GlobalCfg, SslMode, Target},

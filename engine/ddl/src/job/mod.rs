@@ -431,7 +431,8 @@ impl<B: KvClient> DdlQueue<B> {
     if current.state == DdlJobState::Pending {
       current.state = DdlJobState::Running;
       let mut mutation_li = lease.fence_mutation_li(ts, true, budget).await?;
-      mutation_li.push(MutationEntry::put(&key, &current.encode()?).with_assertion(Assertion::Exist));
+      mutation_li
+        .push(MutationEntry::put(&key, &current.encode()?).with_assertion(Assertion::Exist));
       match commit_mutation_li_at(&self.backend, mutation_li, ts, budget).await {
         Ok(_) => {}
         Err(Error::Kv(err)) if is_cas_conflict(&err) => return Ok(None),
@@ -471,7 +472,6 @@ impl<B: KvClient> DdlQueue<B> {
       Err(err) => Err(err),
     }
   }
-
 
   /// Re-reads the durable lease at a fresh timestamp and checks its owner.
   ///

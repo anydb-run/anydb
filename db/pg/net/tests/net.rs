@@ -24,6 +24,7 @@ use hio::{
   time::{sleep, timeout},
   tls::TlsConnector,
 };
+use hio_cert::client::client_config_builder;
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer};
 
@@ -130,7 +131,7 @@ fn client_cfg(material_li: &[&Material]) -> ClientConfig {
   for material in material_li {
     root.add(material.cert.clone()).expect("trust anchor");
   }
-  anydb_net::client_config_builder()
+  client_config_builder()
     .expect("client TLS configuration")
     .with_root_certificates(root)
     .with_no_client_auth()

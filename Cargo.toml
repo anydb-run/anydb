@@ -394,31 +394,31 @@ path = "app/cli"
 version = "0.1.1"
 
 [workspace.dependencies.hio]
-version = "0.1.8"
+version = "0.1.10"
 
 [workspace.dependencies.hio_buf]
-version = "0.1.10"
+version = "0.1.12"
 
 [workspace.dependencies.hio_mock]
-version = "0.1.7"
+version = "0.1.8"
 
 [workspace.dependencies.hio_req]
-version = "0.1.11"
+version = "0.1.12"
 
 [workspace.dependencies.hio_slab]
-version = "0.1.10"
+version = "0.1.12"
 
 [workspace.dependencies.hio_sync]
-version = "0.1.8"
+version = "0.1.10"
 
 [workspace.dependencies.hio_tls]
-version = "0.1.9"
+version = "0.1.10"
 
 [workspace.dependencies.hio_trait]
-version = "0.1.9"
+version = "0.1.11"
 
 [workspace.dependencies.hio_mesh]
-version = "0.1.8"
+version = "0.1.9"
 
 [workspace.dependencies.thiserror]
 version = "2.0.21"

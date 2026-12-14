@@ -3,10 +3,10 @@
 use core::{fmt, result};
 use std::io;
 
-use anydb_net::Error as TransportError;
 use anydb_pg_net::Error as NetError;
 use anydb_pg_proto::{ProtoError, ScramError};
 use hio::tls::TlsError;
+use hio_cert::CertError;
 use serde_nt::Error as NtError;
 
 /// Result alias shared by the whole command-line tool.
@@ -22,15 +22,15 @@ pub enum Error {
   /// Transport, framing or TLS failure.
   #[error(transparent)]
   Net(#[from] NetError),
-  /// TLS connector or trust-store failure from the shared network layer.
-  #[error(transparent)]
-  TlsSetup(#[from] TransportError),
   /// The initial TCP or DNS connection could not be established.
   #[error("connect failed: {0}")]
   Connect(String),
   /// TLS handshake or record failure from the client connector.
   #[error(transparent)]
   Tls(#[from] TlsError),
+  /// Client TLS configuration or trust-store failure.
+  #[error(transparent)]
+  Cert(#[from] CertError),
   /// PostgreSQL wire protocol failure.
   #[error(transparent)]
   Proto(#[from] ProtoError),

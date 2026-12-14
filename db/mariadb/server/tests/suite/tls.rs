@@ -1,6 +1,7 @@
 //! TLS upgrade and SNI tenant routing tests.
 
 use anydb_mariadb_proto::AuthPlugin;
+use hio_cert::client::client_config_builder;
 use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer};
 
 use crate::support::{
@@ -18,7 +19,7 @@ fn client_cfg(cert: Vec<u8>) -> ClientConfig {
   root
     .add(CertificateDer::from(cert))
     .expect("trusted certificate");
-  anydb_net::client_config_builder()
+  client_config_builder()
     .expect("client TLS configuration")
     .with_root_certificates(root)
     .with_no_client_auth()

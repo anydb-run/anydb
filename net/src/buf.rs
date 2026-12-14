@@ -1,12 +1,9 @@
 //! Pool-backed receive and write buffer shared across protocol transports.
 
-use std::io::ErrorKind;
-
 use hio::{
   IoError, IoResult,
   buf::{
-    AsyncReadRent, AsyncWriteRent, AsyncWriteRentVec, BufPool, IoBuf, IoPair, PooledBuf, Slice,
-    WriteRentExt,
+    AsyncReadRent, AsyncWriteRent, AsyncWriteRentVec, BufPool, PooledBuf, Slice, WriteRentExt,
   },
 };
 
@@ -20,33 +17,6 @@ pub enum RecvBuf {
   Pooled(PooledBuf),
   /// Heap fallback for payloads larger than every pool class.
   Heap(Vec<u8>),
-}
-
-/// Writes two buffers as one vectored submission, falling back to two ordered
-/// writes when the transport rejects scatter/gather.
-///
-/// A Unix domain socket rejects `writev` with [`ErrorKind::Unsupported`]; the
-/// fallback keeps such a connection usable instead of poisoning it for the
-/// whole response batch. The two buffers are returned untouched in that case.
-async fn write_pair_vec<A, B, S>(first: A, second: B, io: &mut S) -> (IoResult<()>, A, B)
-where
-  A: IoBuf,
-  B: IoBuf,
-  S: AsyncWriteRentVec,
-{
-  let (res, _cnt, pair) = io.write_vec_all(IoPair::new(first, second)).await;
-  let (first, second) = pair.into_inner();
-  match res {
-    Err(err) if err.kind() == ErrorKind::Unsupported => {
-      let (res, first) = io.write_all(first).await;
-      if res.is_err() {
-        return (res, first, second);
-      }
-      let (res, second) = io.write_all(second).await;
-      (res, first, second)
-    }
-    res => (res, first, second),
-  }
 }
 
 impl RecvBuf {
@@ -173,19 +143,19 @@ impl RecvBuf {
   ) -> (IoResult<()>, Self, Self) {
     match (first, second) {
       (Self::Pooled(a), Self::Pooled(b)) => {
-        let (res, a, b) = write_pair_vec(a, b, io).await;
+        let (res, a, b) = io.write_pair_all(a, b).await;
         (res, Self::Pooled(a), Self::Pooled(b))
       }
       (Self::Heap(a), Self::Heap(b)) => {
-        let (res, a, b) = write_pair_vec(a, b, io).await;
+        let (res, a, b) = io.write_pair_all(a, b).await;
         (res, Self::Heap(a), Self::Heap(b))
       }
       (Self::Pooled(a), Self::Heap(b)) => {
-        let (res, a, b) = write_pair_vec(a, b, io).await;
+        let (res, a, b) = io.write_pair_all(a, b).await;
         (res, Self::Pooled(a), Self::Heap(b))
       }
       (Self::Heap(a), Self::Pooled(b)) => {
-        let (res, a, b) = write_pair_vec(a, b, io).await;
+        let (res, a, b) = io.write_pair_all(a, b).await;
         (res, Self::Heap(a), Self::Pooled(b))
       }
     }

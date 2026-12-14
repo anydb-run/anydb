@@ -7,22 +7,17 @@
 //! configuration asks for it, with a per-frame fallback to identity encoding
 //! when compression would not shrink the payload.
 
-use std::{
-  future::Future,
-  io::{Read, Write},
-  str::from_utf8_unchecked,
-  time::Instant,
-};
+use std::{future::Future, str::from_utf8_unchecked, time::Instant};
 
 use anydb_base::TimeoutBudget;
-use flate2::{
-  Compression,
-  read::{GzDecoder, ZlibDecoder},
-  write::GzEncoder,
-};
 use hio::{
   buf::{AsyncReadRent, AsyncWriteRentVec, IoBufMut, LocalBuf, LocalBufMut},
   time::timeout_at,
+};
+use hio_compress::{
+  CompressError, DecodeLimit, OneShotEncoder, StreamDecoder,
+  deflate::DeflateDecoder,
+  gzip::{GzipCfg, GzipDecoder, GzipOneShot, HTTP_GZIP_MAX_LEVEL},
 };
 use itoa::Buffer;
 use prost::{
@@ -47,11 +42,11 @@ const FLAG_COMPRESSED: u8 = 0x01;
 /// Default cap of one decompressed response frame: 64 MiB.
 const DEFAULT_MAX_DECODE_BYTE_CNT: usize = 64 * 1024 * 1024;
 
-/// Lowest gzip level accepted by `flate2`.
+/// Lowest gzip level accepted by `hio_compress`.
 const MIN_GZIP_LEVEL: u8 = 1;
 
-/// Highest gzip level accepted by `flate2`.
-const MAX_GZIP_LEVEL: u8 = 9;
+/// Highest gzip level accepted by `hio_compress`.
+const MAX_GZIP_LEVEL: u8 = HTTP_GZIP_MAX_LEVEL as u8;
 
 /// Largest value expressible in the eight-digit `grpc-timeout` field.
 const MAX_TIMEOUT_VALUE: u128 = 99_999_999;
@@ -456,14 +451,13 @@ pub(crate) fn encode_msg_with<M: Message>(
   }
   let (raw, body_len) = encode_prefixed(msg)?;
   let level = level.clamp(MIN_GZIP_LEVEL, MAX_GZIP_LEVEL);
-  let mut compressed = Vec::with_capacity(PREFIX_LEN + body_len / 2);
-  compressed.resize(PREFIX_LEN, 0);
-  let mut enc = GzEncoder::new(compressed, Compression::new(u32::from(level)));
-  enc
-    .write_all(&raw.as_slice()[PREFIX_LEN..])
+  let cfg = GzipCfg::new()
+    .with_level(u32::from(level))
     .map_err(|_| GrpcError::Protocol("gzip compression failed"))?;
-  let mut compressed = enc
-    .finish()
+  let mut compressed = Vec::with_capacity(PREFIX_LEN + (body_len / 2).max(256));
+  compressed.resize(PREFIX_LEN, 0);
+  GzipOneShot::new(cfg)
+    .compress_into(&raw.as_slice()[PREFIX_LEN..], &mut compressed)
     .map_err(|_| GrpcError::Protocol("gzip compression failed"))?;
   let compressed_len = compressed.len() - PREFIX_LEN;
   if compressed_len >= body_len {
@@ -497,7 +491,7 @@ pub(crate) fn decode_payload<M: Message + Default>(
       Ok(M::decode(payload)?)
     }
     FLAG_COMPRESSED => {
-      let limit = (max_decode_byte_cnt as u64).saturating_add(1);
+      let limit = DecodeLimit::new().with_max_output_byte(max_decode_byte_cnt);
       scratch.clear();
       match wire {
         WireEncoding::Identity => {
@@ -509,27 +503,44 @@ pub(crate) fn decode_payload<M: Message + Default>(
           return Err(GrpcError::Protocol("unsupported grpc-encoding"));
         }
         WireEncoding::Gzip => {
-          GzDecoder::new(payload)
-            .take(limit)
-            .read_to_end(scratch)
-            .map_err(|_| GrpcError::Protocol("gzip decompression failed"))?;
+          inflate_payload(
+            GzipDecoder::new(limit),
+            payload,
+            scratch,
+            "gzip decompression failed",
+          )?;
         }
         WireEncoding::Deflate => {
-          ZlibDecoder::new(payload)
-            .take(limit)
-            .read_to_end(scratch)
-            .map_err(|_| GrpcError::Protocol("deflate decompression failed"))?;
+          inflate_payload(
+            DeflateDecoder::new(limit),
+            payload,
+            scratch,
+            "deflate decompression failed",
+          )?;
         }
-      }
-      if scratch.len() > max_decode_byte_cnt {
-        return Err(GrpcError::Protocol(
-          "decompressed response exceeds max_decode_byte_cnt",
-        ));
       }
       Ok(M::decode(scratch.as_slice())?)
     }
     _ => Err(GrpcError::Protocol("unknown gRPC frame flag")),
   }
+}
+
+/// Decompresses `payload` into `scratch`, mapping output overflow separately.
+fn inflate_payload<D: StreamDecoder>(
+  mut decoder: D,
+  payload: &[u8],
+  scratch: &mut Vec<u8>,
+  fail_msg: &'static str,
+) -> Result<(), GrpcError> {
+  let map_err = |err| match err {
+    CompressError::OutputLimitExceeded => {
+      GrpcError::Protocol("decompressed response exceeds max_decode_byte_cnt")
+    }
+    _ => GrpcError::Protocol(fail_msg),
+  };
+  decoder.push(payload, scratch).map_err(map_err)?;
+  decoder.finish(scratch).map_err(map_err)?;
+  Ok(())
 }
 
 impl GrpcReceiver {

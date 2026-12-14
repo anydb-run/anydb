@@ -308,7 +308,7 @@ async fn verifying_ssl_modes_enforce_certificates() -> io::Result<()> {
   ));
   for ssl in [SslMode::VerifyCa, SslMode::VerifyFull] {
     let error = connect_rejected(ssl, server_cert, server_key).await;
-    assert!(matches!(error, CliError::TlsSetup(_)), "{ssl}: {error}");
+    assert!(matches!(error, CliError::Cert(_)), "{ssl}: {error}");
   }
   Ok(())
 }

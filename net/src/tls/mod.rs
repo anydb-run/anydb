@@ -1,10 +1,9 @@
 //! Per-core TLS acceptor with ALPN negotiation, shared buffer pool and SIGHUP reload.
 //!
-//! rustls owns its configuration behind an `Arc`, so this module is the one
-//! narrow boundary where that primitive appears. Every server-side value after
-//! construction is an `Rc` on the owning core: a slot keeps the current
-//! [`TlsAcceptor`] behind a `RefCell`, and a reload swaps it without touching
-//! an in-flight handshake.
+//! Server-side configuration construction lives in `hio_cert`; every runtime
+//! handle after construction is an `Rc` on the owning core: a slot keeps the
+//! current [`TlsAcceptor`] behind a `RefCell`, and a reload swaps it without
+//! touching an in-flight handshake.
 //!
 //! A slot either serves one certificate for every connection or resolves a
 //! per-SNI configuration through a [`CertStore`]. The single-certificate path
@@ -19,25 +18,21 @@ use core::{
   future::{Future, ready},
   result::Result as CoreResult,
 };
-use std::{fs, io::BufReader, path::Path, rc::Rc};
+use std::{fs, rc::Rc};
 
 use hio::{
   buf::BufPool,
-  cert::{CertBundle, CertLoader, CertScope, CertStore, CertStoreCfg, EvictPolicy, ExpiredCert},
+  cert::{CertBundle, CertLoader, CertScope, CertStore, CertStoreCfg, ExpiredCert},
   current_net_core,
   signal::{SignalError, SignalWatch, watch_reload_with},
   sync::mpsc,
-  tls::{TlsAcceptor, TlsError},
+  tls::TlsAcceptor,
   try_current_driver,
 };
+use hio_cert::{ExecClock, bundle::build_ktls_server_cfg};
 use hipstr::HipStr;
 use ihash::HashMap;
-use rustls::{
-  ConfigBuilder, ServerConfig, WantsVerifier,
-  pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
-};
-use rustls_graviola_quic::default_provider;
-use sweep::{NetClock, SweepTask};
+use sweep::SweepTask;
 
 use crate::error::{Error, Result};
 
@@ -286,7 +281,7 @@ enum SniState {
 }
 
 /// Concrete store type of an SNI slot.
-type SniStore = CertStore<TlsSourceTable, NetClock>;
+type SniStore = CertStore<TlsSourceTable, ExecClock>;
 
 impl SlotInner {
   /// Re-reads the material and installs a fresh acceptor.
@@ -621,7 +616,7 @@ struct StoreBuild {
 
 /// Builds a store, its acceptor and a lazy sweep when a runtime exists.
 fn build_store(table: &TlsSourceTable, cfg: &CertStoreCfg, pool: &Rc<BufPool>) -> StoreBuild {
-  let store = CertStore::new(table.clone(), NetClock, cfg.clone());
+  let store = CertStore::new(table.clone(), ExecClock, cfg.clone());
   let acceptor = Rc::new(TlsAcceptor::with_resolver(store.clone(), Rc::clone(pool)));
   // A constructor may run before the core driver exists; the store still
   // expires entries lazily on access, so the sweep is an optimisation.
@@ -641,79 +636,7 @@ fn build_acceptor(
   pool: &Rc<BufPool>,
   alpn_li: &[Vec<u8>],
 ) -> Result<Rc<TlsAcceptor>> {
-  let (cert_li, key) = load_material(source)?;
-  let cfg = server_cfg(cert_li, key, alpn_li)?;
-  // rustls shares a server configuration through its own reference-counted
-  // handle; `into` performs that conversion without naming the handle type, so
-  // this crate keeps its ban on cross-thread shared state in its own code.
-  Ok(Rc::new(TlsAcceptor::new(cfg.into(), Rc::clone(pool))))
+  let bundle = to_bundle(source, None)?;
+  let cfg = build_ktls_server_cfg(bundle, alpn_li.to_vec())?;
+  Ok(Rc::new(TlsAcceptor::new(cfg, Rc::clone(pool))))
 }
-
-/// Starts a server configuration on the workspace TLS provider.
-///
-/// # Errors
-///
-/// Returns [`Error::Tls`] when the provider cannot serve the safe default
-/// protocol versions.
-pub fn server_config_builder() -> Result<ConfigBuilder<ServerConfig, WantsVerifier>> {
-  ServerConfig::builder_with_provider(default_provider().into())
-    .with_safe_default_protocol_versions()
-    .map_err(|error| Error::Tls(TlsError::Rustls(error)))
-}
-
-/// Builds the rustls server configuration.
-fn server_cfg(
-  cert_li: Vec<CertificateDer<'static>>,
-  key: PrivateKeyDer<'static>,
-  alpn_li: &[Vec<u8>],
-) -> Result<ServerConfig> {
-  let mut cfg = server_config_builder()?
-    .with_no_client_auth()
-    .with_single_cert(cert_li, key)
-    .map_err(TlsError::Rustls)?;
-  // kTLS needs the traffic secrets, and a TLS 1.3 ticket is a post-handshake
-  // record the kernel cannot hand back to userspace once it owns the socket.
-  cfg.enable_secret_extraction = true;
-  cfg.send_tls13_tickets = 0;
-  cfg.alpn_protocols = alpn_li.to_vec();
-  Ok(cfg)
-}
-
-/// Loads a certificate chain and private key from the configured source.
-fn load_material(
-  source: &TlsSource,
-) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
-  match source {
-    TlsSource::Der { cert, key } => {
-      let cert_li = vec![CertificateDer::from(cert.clone())];
-      let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.clone()));
-      Ok((cert_li, key))
-    }
-    TlsSource::Pem { cert, key } => {
-      let cert_li = read_cert_li(Path::new(cert.as_str()))?;
-      let key = read_key(Path::new(key.as_str()))?;
-      Ok((cert_li, key))
-    }
-  }
-}
-
-/// Reads every certificate of a PEM chain.
-fn read_cert_li(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
-  let mut reader = BufReader::new(fs::File::open(path)?);
-  let cert_li = rustls_pemfile::certs(&mut reader).collect::<CoreResult<Vec<_>, _>>()?;
-  if cert_li.is_empty() {
-    return Err(Error::TlsMaterial);
-  }
-  Ok(cert_li)
-}
-
-/// Reads the first private key of a PEM file.
-fn read_key(path: &Path) -> Result<PrivateKeyDer<'static>> {
-  let mut reader = BufReader::new(fs::File::open(path)?);
-  rustls_pemfile::private_key(&mut reader)?.ok_or(Error::TlsMaterial)
-}
-
-/// Default eviction policy used by [`TlsSourceTable`] slots.
-///
-/// Exposed so callers can name the policy without importing the hio crate.
-pub const DEFAULT_EVICT: EvictPolicy = EvictPolicy::S3Fifo;

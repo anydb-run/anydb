@@ -39,6 +39,7 @@ anydb_sql_dialect.workspace = true
 [dev-dependencies]
 anydb_tenant.workspace = true
 hio = { workspace = true, features = ["mock"] }
+hio_cert = "0.1.2"
 hio_tls.workspace = true
 rcgen = { version = "0.14.12", default-features = false, features = ["ring"] }
 rustls = { version = "0.23.49", default-features = false, features = [

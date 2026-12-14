@@ -5,11 +5,10 @@
 //! non-critical trailer items; an older reader stops at its known core prefix
 //! and skips the rest, so a rolling upgrade never has to rewrite a job row.
 
-use anydb_base::{
-  ColId, EnvelopeReader, EnvelopeWriter, IndexId, WireReader, WireWriter,
-};
-use anydb_catalog::{IndexKeyAttr, IndexKind, IndexMeta, IndexState};
 use core::str;
+
+use anydb_base::{ColId, EnvelopeReader, EnvelopeWriter, IndexId, WireReader, WireWriter};
+use anydb_catalog::{IndexKeyAttr, IndexKind, IndexMeta, IndexState};
 
 use crate::error::{Error, Result};
 

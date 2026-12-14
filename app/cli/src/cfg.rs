@@ -2,7 +2,7 @@
 
 use core::{fmt, str::FromStr};
 
-use anydb_net::TlsClientMode;
+use hio_cert::client::ClientVerifyMode;
 use itoa::Buffer;
 use serde::Deserialize;
 
@@ -65,11 +65,11 @@ impl SslMode {
   }
 
   /// Certificate policy the outbound TLS connector applies.
-  pub const fn tls_client_mode(self) -> TlsClientMode {
+  pub const fn tls_client_mode(self) -> ClientVerifyMode {
     match self {
-      Self::VerifyCa => TlsClientMode::VerifyCa,
-      Self::VerifyFull => TlsClientMode::VerifyFull,
-      Self::Disable | Self::Allow | Self::Prefer | Self::Require => TlsClientMode::NoVerify,
+      Self::VerifyCa => ClientVerifyMode::VerifyCa,
+      Self::VerifyFull => ClientVerifyMode::VerifyFull,
+      Self::Disable | Self::Allow | Self::Prefer | Self::Require => ClientVerifyMode::NoVerify,
     }
   }
 }

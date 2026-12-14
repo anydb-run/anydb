@@ -5,7 +5,6 @@
 
 mod buf;
 mod cancel;
-mod client_tls;
 mod dial;
 mod error;
 mod framed;
@@ -28,7 +27,6 @@ pub use cancel::{
   encode_pid, is_local_pid, is_valid_session_pid, pid_core, pid_is_broadcast, pid_node_id,
   serve_cancel,
 };
-pub use client_tls::{TlsClientMode, client_config_builder, tls_connector};
 pub use dial::{Endpoint, connect_tcp, connect_uds, dial};
 pub use error::{Error, Result};
 pub use framed::{
@@ -47,6 +45,4 @@ pub use server::{
 };
 pub use shutdown::Shutdown;
 pub use stream::{IdleTransport, IoStream, NetConn};
-pub use tls::{
-  DEFAULT_EVICT, TlsAcceptorSlot, TlsMode, TlsSource, TlsSourceTable, server_config_builder,
-};
+pub use tls::{TlsAcceptorSlot, TlsMode, TlsSource, TlsSourceTable};

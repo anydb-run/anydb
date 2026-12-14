@@ -1,5 +1,6 @@
 //! Secondary-index pushdown must merge a transaction's own uncommitted writes.
 
+use anydb_pg_proto::ExecOutput;
 mod support;
 
 use std::{error, rc::Rc};
@@ -38,7 +39,7 @@ async fn text_li(
   let Some(last) = out_li.into_iter().last() else {
     return Ok(Vec::new());
   };
-  let anydb_pg_proto::ExecOutput::RowSet(batch) = last else {
+  let ExecOutput::RowSet(batch) = last else {
     return Ok(Vec::new());
   };
   Ok(

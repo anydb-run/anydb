@@ -12,9 +12,7 @@ use anydb_kv::KvClient;
 use hio_sync::AbortToken;
 
 use super::{
-  DdlCall, DdlExecutor, IndexBuildReq, NoGinHost, handle_col,
-  index::ResumeIndexCall,
-  load_table,
+  DdlCall, DdlExecutor, IndexBuildReq, NoGinHost, handle_col, index::ResumeIndexCall, load_table,
 };
 use crate::{
   error::{Error, Result},

@@ -1,7 +1,8 @@
 //! Single-core gRPC over h2c for TiKV, PD and TiCDC.
 //!
 //! Every connection is one `hio` reader task and one writer task on the
-//! current core. HPACK, buffers and channels come from `hio_req`, `hio_buf`
+//! current core. HTTP/2 multiplexing, HTTP field grammar, compression, buffers
+//! and channels come from `hio_h2`, `hio_http_base`, `hio_compress`, `hio_buf`
 //! and `hio::sync`; no `tokio`, `tonic`, `hyper` or `ring` is involved.
 
 mod batch_mux;

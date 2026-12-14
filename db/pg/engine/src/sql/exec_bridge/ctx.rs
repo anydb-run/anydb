@@ -7,11 +7,11 @@ use anydb_kv::{KvClient, TiKvClient};
 use anydb_sysview::{GucWrite, SequenceState};
 
 use super::{
+  ctx_key::{index_key_suffix, range_key_suffix, table_has_int_handle},
   prelude::*,
   sql_srf::{SqlSrfMap, eval_sql_srf_map},
   *,
 };
-use super::ctx_key::{index_key_suffix, range_key_suffix, table_has_int_handle};
 use crate::{
   engine::{EmbedCatalog, SequenceEvalGuard},
   pl_host::{EmbedRoutineHost, HostReq, SpiCache},

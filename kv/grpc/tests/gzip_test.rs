@@ -1,11 +1,6 @@
 //! HTTP/2 and gRPC behaviour against an in-memory mock transport.
 
-use std::{
-  collections::VecDeque,
-  error,
-  io::{Read, Write},
-  time::Instant,
-};
+use std::{collections::VecDeque, error, time::Instant};
 
 use anydb_base::TimeoutBudget;
 use anydb_grpc::{GrpcChannel, GrpcCompression, GrpcCompressionCfg, H2Cfg};
@@ -13,12 +8,15 @@ use anydb_kv_proto::{
   kvrpcpb::{GetRequest, GetResponse},
   path,
 };
-use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use hio::{
   IoError, MockRuntime,
   buf::{AsyncReadRent, AsyncWriteRent, IoBufMutExt, LocalBuf, LocalBufMut},
   chan::oneshot,
   http::h2::hpack::{HpackDecoder, HpackEncoder},
+};
+use hio_compress::{
+  DecodeLimit, OneShotEncoder, StreamDecoder,
+  gzip::{GzipCfg, GzipDecoder, GzipOneShot},
 };
 use hio_trait::{ErrorKind, IoResult};
 use prost::Message;
@@ -262,20 +260,25 @@ fn grpc_frame(flag: u8, body: &[u8]) -> Vec<u8> {
 
 /// Compresses one payload as RFC 1952 gzip.
 fn gzip_encode(raw: &[u8], level: u32) -> Result<Vec<u8>, hio::IoError> {
-  let mut enc = GzEncoder::new(Vec::new(), Compression::new(level));
-  enc
-    .write_all(raw)
+  let cfg = GzipCfg::new()
+    .with_level(level)
     .map_err(|_| IoError::new(ErrorKind::InvalidData))?;
-  enc
-    .finish()
-    .map_err(|_| IoError::new(ErrorKind::InvalidData))
+  let mut out = Vec::new();
+  GzipOneShot::new(cfg)
+    .compress_into(raw, &mut out)
+    .map_err(|_| IoError::new(ErrorKind::InvalidData))?;
+  Ok(out)
 }
 
 /// Inflates one gzip payload.
 fn gzip_decode(raw: &[u8]) -> Result<Vec<u8>, hio::IoError> {
   let mut out = Vec::new();
-  GzDecoder::new(raw)
-    .read_to_end(&mut out)
+  let mut dec = GzipDecoder::new(DecodeLimit::new());
+  dec
+    .push(raw, &mut out)
+    .map_err(|_| IoError::new(ErrorKind::InvalidData))?;
+  dec
+    .finish(&mut out)
     .map_err(|_| IoError::new(ErrorKind::InvalidData))?;
   Ok(out)
 }

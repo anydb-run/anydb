@@ -5,6 +5,7 @@ use std::{io, net::Ipv4Addr, time::Duration};
 use anydb_net::{IoStream, TlsAcceptorSlot, TlsMode, TlsSource};
 use anydb_pg_net::{Error, Incoming, Listener, NetCfg, PgStream, StreamCfg, connect_tcp};
 use hio::{buf::WriteRentExt, current_net_core, tcp::connect, time::timeout, tls::TlsConnector};
+use hio_cert::client::client_config_builder;
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer};
 
@@ -39,7 +40,7 @@ impl Material {
 fn client_cfg(material: &Material) -> ClientConfig {
   let mut root = RootCertStore::empty();
   let _ = root.add(material.cert.clone());
-  anydb_net::client_config_builder()
+  client_config_builder()
     .expect("client TLS configuration")
     .with_root_certificates(root)
     .with_no_client_auth()

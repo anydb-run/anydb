@@ -1,8 +1,7 @@
-//! Connection facade, shared connection state and outbound flow control.
+//! Connection facade and shared `hio_h2::mux` state.
 
 use std::{
-  cell::{Cell, RefCell},
-  collections::VecDeque,
+  cell::RefCell,
   rc::Rc,
   time::{Duration, Instant},
 };
@@ -10,33 +9,46 @@ use std::{
 use hio::{
   JoinHandle,
   buf::{AsyncReadRent, AsyncWriteRentVec, LocalBuf, LocalBufMut},
-  http::h2::{
-    frame::{data_head, frame_buf, goaway_payload, head_buf},
-    hpack::HpackEncoder,
-  },
-  sync::Watch,
   tcp::connect_host,
   time::timeout_at,
   try_spawn_local_in,
 };
-use ihash::{HashMap, HashMapExt};
+use hio_h2::{
+  frame::{
+    CODE_INTERNAL, CODE_NO_ERROR, FRAME_RST_STREAM, Frame, INITIAL_WINDOW, MAX_HEADER_BLOCK,
+    MAX_WINDOW, PREFACE, SETTING_ENABLE_PUSH, SETTING_HEADER_TABLE, SETTING_INITIAL_WINDOW,
+    setting_frame,
+  },
+  gate::Gate,
+  mux::{
+    conn::{Conn, Fail, Slot},
+    pump::write_pump,
+  },
+};
 
 use super::{
-  CODE_FLOW, CODE_PROTOCOL, DEFAULT_WINDOW, FLAG_END_HEADER, FLAG_END_STREAM, FRAME_CONTINUATION,
-  FRAME_GOAWAY, FRAME_HEADER, FRAME_RST_STREAM, H2Event, MAX_FRAME_SIZE, MAX_HEADER_BLOCK,
-  MAX_INFO_CNT, MAX_STREAM_ID, MAX_WINDOW, MAX_WINDOW_INC, conn_initial_win, gate_bump, gate_wait,
-  pump::{read_pump, write_pump},
-  stream::{GrpcStream, StreamSlot},
-  window_frame,
+  DEFAULT_WINDOW, H2Event, conn_initial_win,
+  proto::GrpcRole,
+  pump::read_pump,
+  stream::{GrpcStream, StreamExtra},
 };
 use crate::{
   error::GrpcError,
-  grpc::{GrpcCompression, GrpcCompressionCfg, WireEncoding},
+  grpc::{GrpcCompression, GrpcCompressionCfg},
   sched::OLTP_GROUP,
 };
 
 /// Bound on how long a closing connection waits for its writer to drain.
 const WRITER_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Local connection close without a peer `GOAWAY`.
+const TXT_LINK_CLOSED: &str = "connection closed";
+
+/// Shared stream slot stored inside `Conn::stream_map`.
+pub(super) type StreamSlot = Slot<StreamExtra>;
+
+/// Multiplexer state shared by the reader, writer and stream handles.
+pub(super) type State = Conn<StreamExtra, ()>;
 
 /// Configuration of a fresh HTTP/2 connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,68 +71,71 @@ impl Default for H2Cfg {
   }
 }
 
-/// Connection-wide mutable state owned by the single core.
-pub(super) struct H2State {
-  pub(super) next_id: u32,
-  pub(super) stream_map: HashMap<u32, StreamSlot>,
-  pub(super) goaway: bool,
-  pub(super) closed: bool,
-  pub(super) peer_max_stream: u32,
-  pub(super) peer_initial_win: u32,
-  pub(super) peer_max_frame: usize,
-  pub(super) conn_send_win: i64,
-  pub(super) conn_recv_win: i64,
-  pub(super) conn_recv_credit: usize,
-  pub(super) initial_win: u32,
-}
-
-/// State shared by the connection facade, the reader and the callers.
+/// State shared by the connection facade, the tasks and every stream handle.
 pub(super) struct H2Shared {
-  pub(super) state: RefCell<H2State>,
-  pub(super) enc: RefCell<HpackEncoder>,
-  pub(super) out: RefCell<VecDeque<LocalBuf>>,
-  pub(super) write_gate: Watch<u64>,
-  pub(super) send_gate: Watch<u64>,
+  pub(super) state: RefCell<State>,
+  pub(super) write_gate: Gate,
+  pub(super) send_gate: Gate,
   pub(super) host: String,
-  pub(super) live: Cell<bool>,
   pub(super) cfg: H2Cfg,
 }
 
 impl H2Shared {
-  /// Queues one already encoded chunk for the writer.
-  pub(super) fn push_chunk(&self, chunk: LocalBuf) {
-    self.out.borrow_mut().push_back(chunk);
-    gate_bump(&self.write_gate);
+  /// Builds the endpoint role binding gates and window configuration.
+  #[inline]
+  pub(super) fn role(&self) -> GrpcRole<'_> {
+    GrpcRole {
+      initial_window: self.cfg.initial_window,
+      send: &self.send_gate,
+      write: &self.write_gate,
+    }
   }
 
-  /// Queues one complete frame.
-  pub(super) fn push_frame(&self, frame: LocalBuf) {
-    self.push_chunk(frame);
+  /// Dispatches one decoded wire frame and reports whether the reader stays live.
+  pub(super) fn handle_frame(&self, frame: Frame) -> bool {
+    let mut role = self.role();
+    self.state.borrow_mut().handle_frame(frame, &mut role)
   }
 
-  /// Encodes a request head, splitting it into `HEADERS` and `CONTINUATION`
-  /// frames when it exceeds the peer's maximum frame size.
-  ///
-  /// The block is frozen once and every fragment is queued as a zero-copy
-  /// slice of it, so a large head costs no second copy per frame.
-  fn encode_head(
+  /// Fails the connection with `GOAWAY`, waking all active streams and tasks.
+  pub(super) fn fail_conn(&self, code: u32, detail: &'static str) {
+    let mut role = self.role();
+    self.state.borrow_mut().fail_conn(&mut role, code, detail);
+  }
+
+  /// Fails every stream without sending `GOAWAY`.
+  pub(super) fn fail_link(&self, fail: Fail) {
+    let mut role = self.role();
+    self.state.borrow_mut().fail_link(&mut role, fail);
+  }
+
+  /// Opens a stream slot and queues its initial gRPC request headers.
+  fn open_stream(
     &self,
-    id: u32,
     path: &str,
     extra_li: &[(&str, &str)],
-    end_stream: bool,
-  ) -> Vec<LocalBuf> {
+  ) -> Result<Rc<StreamSlot>, GrpcError> {
     let mut block = LocalBufMut::with_shared_cap(256 + path.len());
-    {
-      let mut enc = self.enc.borrow_mut();
-      enc.encode_header(&mut block, ":method", "POST");
-      enc.encode_header(&mut block, ":scheme", "http");
-      enc.encode_header(&mut block, ":path", path);
-      enc.encode_header(&mut block, ":authority", &self.host);
-      enc.encode_header(&mut block, "content-type", "application/grpc");
-      enc.encode_header(&mut block, "te", "trailers");
-      enc.encode_header(&mut block, "user-agent", "anydb/0.1");
-      enc.encode_header(
+    let slot = {
+      let mut st = self.state.borrow_mut();
+      if st.closed || st.goaway {
+        return Err(GrpcError::Closed);
+      }
+      if st.stream_map.len() >= st.peer_max_stream as usize {
+        return Err(GrpcError::Unavailable);
+      }
+      let id = st.ids.alloc().ok_or(GrpcError::Closed)?;
+      st.encoder.encode_header(&mut block, ":method", "POST");
+      st.encoder.encode_header(&mut block, ":scheme", "http");
+      st.encoder.encode_header(&mut block, ":path", path);
+      st.encoder
+        .encode_header(&mut block, ":authority", &self.host);
+      st.encoder
+        .encode_header(&mut block, "content-type", "application/grpc");
+      st.encoder.encode_header(&mut block, "te", "trailers");
+      st.encoder
+        .encode_header(&mut block, "user-agent", "anydb/0.1");
+      st.encoder.encode_header(
         &mut block,
         "grpc-accept-encoding",
         if self.cfg.compression.accept_encoding {
@@ -130,362 +145,72 @@ impl H2Shared {
         },
       );
       if matches!(self.cfg.compression.outbound, GrpcCompression::Gzip { .. }) {
-        enc.encode_header(&mut block, "grpc-encoding", "gzip");
+        st.encoder
+          .encode_header(&mut block, "grpc-encoding", "gzip");
       }
       for &(name, val) in extra_li {
-        enc.encode_header(&mut block, name, val);
+        st.encoder.encode_header(&mut block, name, val);
       }
-    }
-    let block = block.freeze();
-    let raw_len = block.len();
-    let end_flag = if end_stream { FLAG_END_STREAM } else { 0 };
-    if raw_len == 0 {
-      return vec![head_buf(0, FRAME_HEADER, FLAG_END_HEADER | end_flag, id)];
-    }
-    let peer_max_frame = self.state.borrow().peer_max_frame.max(1);
-    let mut chunk_li = Vec::with_capacity((raw_len / peer_max_frame + 1) * 2);
-    let mut off = 0usize;
-    while off < raw_len {
-      let end = (off + peer_max_frame).min(raw_len);
-      let last = end == raw_len;
-      let (kind, flag) = if off == 0 {
-        let mut flag = end_flag;
-        if last {
-          flag |= FLAG_END_HEADER;
-        }
-        (FRAME_HEADER, flag)
-      } else {
-        (FRAME_CONTINUATION, if last { FLAG_END_HEADER } else { 0 })
-      };
-      chunk_li.push(head_buf(end - off, kind, flag, id));
-      chunk_li.push(block.slice(off..end));
-      off = end;
-    }
-    chunk_li
+      let peer_max_frame = st.peer_max_frame.max(1);
+      let slot = Rc::new(Slot::with_recv_win(
+        id,
+        st.peer_win,
+        i64::from(self.cfg.initial_window),
+        StreamExtra::new(),
+      ));
+      st.stream_map.insert(id, Rc::clone(&slot));
+      st.out.push_head(id, &block.freeze(), false, peer_max_frame);
+      slot
+    };
+    self.write_gate.bump();
+    Ok(slot)
   }
 
-  /// Sends `body` as `DATA` frames, splitting by frame size and both windows.
-  pub(super) async fn send_data(
-    &self,
-    id: u32,
-    body: LocalBuf,
-    end_stream: bool,
-    sent: &Cell<usize>,
-  ) -> Result<(), GrpcError> {
-    let total = body.len();
-    if total == 0 {
-      if end_stream {
-        let open = {
-          let st = self.state.borrow();
-          !st.closed && st.stream_map.get(&id).is_some_and(|slot| !slot.ended)
-        };
-        if !open {
-          return Err(GrpcError::Closed);
-        }
-        self.push_frame(data_head(0, FLAG_END_STREAM, id));
-      }
-      return Ok(());
-    }
-    let mut off = 0usize;
+  /// Waits for the next event of `slot`, returning per-stream credit on data.
+  pub(super) async fn next_event(&self, slot: &Rc<StreamSlot>) -> Result<H2Event, GrpcError> {
     loop {
-      let (allowed, last) = {
-        let mut st = self.state.borrow_mut();
-        if st.closed {
-          return Err(GrpcError::Closed);
-        }
-        let (conn_win, frame_max) = (st.conn_send_win, st.peer_max_frame);
-        let Some(slot) = st.stream_map.get(&id) else {
-          return Err(GrpcError::Closed);
-        };
-        if slot.ended {
-          return Err(GrpcError::Closed);
-        }
-        let win = conn_win.min(slot.send_win).max(0) as usize;
-        let allowed = win.min(frame_max).min(total - off);
-        if allowed > 0 {
-          st.conn_send_win -= allowed as i64;
-          if let Some(slot) = st.stream_map.get_mut(&id) {
-            slot.send_win -= allowed as i64;
-          }
-        }
-        (allowed, off + allowed == total)
-      };
-      if allowed == 0 {
-        gate_wait(&self.send_gate).await;
-        continue;
-      }
-      let flag = if end_stream && last {
-        FLAG_END_STREAM
-      } else {
-        0
-      };
-      self.push_frame(data_head(allowed, flag, id));
-      if off == 0 && allowed == total {
-        // A single-block body is queued as-is, without slicing or copying.
-        self.push_chunk(body);
-        sent.set(total);
-        return Ok(());
-      }
-      self.push_chunk(body.slice(off..off + allowed));
-      off += allowed;
-      sent.set(off);
-      if last {
-        return Ok(());
-      }
-    }
-  }
-
-  /// Queues `RST_STREAM` for `id`.
-  pub(super) fn cancel(&self, id: u32, code: u32) {
-    if self.live.get() {
-      self.push_frame(frame_buf(FRAME_RST_STREAM, 0, id, &code.to_be_bytes()));
-    }
-  }
-
-  /// Allocates a stream identifier and its event queue.
-  fn open(&self) -> Result<u32, GrpcError> {
-    let mut st = self.state.borrow_mut();
-    if st.closed || st.goaway {
-      return Err(GrpcError::Closed);
-    }
-    let id = st.next_id;
-    if id > MAX_STREAM_ID {
-      return Err(GrpcError::Closed);
-    }
-    if st.stream_map.len() >= st.peer_max_stream as usize {
-      return Err(GrpcError::Unavailable);
-    }
-    st.next_id = id + 2;
-    let send_win = i64::from(st.peer_initial_win);
-    let recv_win = i64::from(st.initial_win);
-    st.stream_map
-      .insert(id, StreamSlot::new(send_win, recv_win));
-    Ok(id)
-  }
-
-  /// Records the response stream's declared `grpc-encoding`.
-  pub(super) fn set_wire(&self, id: u32, wire: WireEncoding) {
-    let mut st = self.state.borrow_mut();
-    if let Some(slot) = st.stream_map.get_mut(&id) {
-      slot.wire = wire;
-    }
-  }
-
-  /// Declared `grpc-encoding` of one stream.
-  pub(super) fn wire_encoding(&self, id: u32) -> WireEncoding {
-    self
-      .state
-      .borrow()
-      .stream_map
-      .get(&id)
-      .map_or(WireEncoding::Identity, |slot| slot.wire)
-  }
-
-  /// Pushes one event and wakes the stream reader.
-  pub(super) fn push_event(&self, id: u32, event: H2Event) {
-    let terminal = matches!(
-      &event,
-      H2Event::End(_) | H2Event::Reset(_) | H2Event::Closed
-    );
-    {
-      let mut st = self.state.borrow_mut();
-      if let Some(slot) = st.stream_map.get_mut(&id) {
-        slot.event_li.push_back(event);
-        if terminal {
-          slot.ended = true;
-        }
-        gate_bump(&slot.gate);
-      }
-    }
-    if terminal {
-      // A sender suspended on a zero flow-control window must observe that the
-      // stream reached a terminal state instead of waiting forever.
-      gate_bump(&self.send_gate);
-    }
-  }
-
-  /// Whether the response head of `id` was already delivered.
-  pub(super) fn head_seen(&self, id: u32) -> bool {
-    self
-      .state
-      .borrow()
-      .stream_map
-      .get(&id)
-      .is_some_and(|slot| slot.head_seen)
-  }
-
-  /// Marks the response head of `id` as delivered.
-  pub(super) fn mark_head(&self, id: u32) {
-    let mut st = self.state.borrow_mut();
-    if let Some(slot) = st.stream_map.get_mut(&id) {
-      slot.head_seen = true;
-    }
-  }
-
-  /// Counts one informational `1xx` response, rejecting an excess.
-  pub(super) fn bump_info(&self, id: u32) -> bool {
-    let mut st = self.state.borrow_mut();
-    match st.stream_map.get_mut(&id) {
-      Some(slot) => {
-        slot.info_cnt = slot.info_cnt.saturating_add(1);
-        slot.info_cnt <= MAX_INFO_CNT
-      }
-      None => false,
-    }
-  }
-
-  /// Waits for the next event of `id`, refunding flow-control credit on data.
-  pub(super) async fn next_event(&self, id: u32) -> Result<H2Event, GrpcError> {
-    loop {
-      let (event, gate) = {
-        let mut st = self.state.borrow_mut();
-        match st.stream_map.get_mut(&id) {
-          Some(slot) => (slot.event_li.pop_front(), Some(Rc::clone(&slot.gate))),
-          None => (None, None),
-        }
-      };
-      if let Some(event) = event {
+      let seen = slot.gate.ver();
+      if let Some(event) = slot.extra.pop_event() {
         if let H2Event::Data(_, wire) = &event {
-          self.credit(id, *wire);
+          let mut role = self.role();
+          let mut st = self.state.borrow_mut();
+          if !st.closed && !slot.removed.get() && !slot.extra.is_ended() {
+            st.credit_stream(&mut role, slot, *wire);
+          }
         }
         return Ok(event);
       }
-      let Some(gate) = gate else {
+      if slot.removed.get() || self.state.borrow().closed {
         return Err(GrpcError::Closed);
-      };
-      gate_wait(&gate).await;
+      }
+      slot.gate.wait(seen).await;
     }
   }
 
-  /// Refunds consumed DATA bytes to one stream.
-  ///
-  /// Connection-level credit is granted as soon as a frame arrives in the read
-  /// pump, so a slow consumer cannot stall every other stream multiplexed on
-  /// the same connection.
-  fn credit(&self, id: u32, wire: usize) {
-    if wire == 0 {
-      return;
-    }
-    let mut stream_inc = None;
+  /// Queues `RST_STREAM` for an open stream and removes its slot.
+  pub(super) fn cancel_slot(&self, slot: &Rc<StreamSlot>, code: u32) {
     {
       let mut st = self.state.borrow_mut();
-      let half = ((st.initial_win / 2) as usize).max(1);
-      if let Some(slot) = st.stream_map.get_mut(&id)
-        && !slot.ended
-      {
-        slot.recv_credit += wire;
-        if slot.recv_credit >= half {
-          let inc = slot.recv_credit;
-          slot.recv_credit = 0;
-          slot.recv_win += inc as i64;
-          stream_inc = Some(inc);
-        }
+      let send_reset = !st.closed && !slot.removed.get() && !slot.extra.is_ended();
+      let mut role = self.role();
+      if send_reset {
+        st.push_frame(&mut role, FRAME_RST_STREAM, 0, slot.id, &code.to_be_bytes());
       }
+      slot.extra.push_event(H2Event::Reset(code));
+      st.remove_slot(slot);
     }
-    if let Some(inc) = stream_inc {
-      self.push_frame(window_frame(id, inc));
-    }
+    slot.gate.bump();
+    self.send_gate.bump();
   }
 
-  /// Removes a stream slot and wakes both halves of the stream.
-  ///
-  /// Returns whether a slot existed. The wake happens after the state borrow
-  /// is released, so a parked `GrpcReceiver` re-checks the map and observes
-  /// `GrpcError::Closed` instead of waiting forever, and a sender suspended on
-  /// the flow-control window observes the missing slot on its next probe.
-  pub(super) fn remove(&self, id: u32) -> bool {
-    let slot = self.state.borrow_mut().stream_map.remove(&id);
-    if let Some(slot) = &slot {
-      gate_bump(&slot.gate);
+  /// Removes `slot` from the active stream table and wakes blocked waiters.
+  pub(super) fn remove_slot(&self, slot: &Rc<StreamSlot>) -> bool {
+    let removed = self.state.borrow_mut().remove_slot(slot);
+    if removed {
+      slot.gate.bump();
+      self.send_gate.bump();
     }
-    gate_bump(&self.send_gate);
-    slot.is_some()
-  }
-
-  /// Flushes accumulated connection credit once it is non-zero.
-  ///
-  /// The window is restored only when the matching `WINDOW_UPDATE` is actually
-  /// queued, so the bookkeeping always reflects credit the peer really holds.
-  pub(super) fn flush_conn_credit(&self) {
-    let inc = {
-      let mut st = self.state.borrow_mut();
-      let inc = st.conn_recv_credit;
-      st.conn_recv_credit = 0;
-      if inc > 0 {
-        st.conn_recv_win += inc as i64;
-      }
-      inc
-    };
-    if inc > 0 {
-      self.push_frame(window_frame(0, inc));
-    }
-  }
-
-  /// Reports every live stream as closed and stops the writer.
-  pub(super) fn fail_all(&self) {
-    self.live.set(false);
-    {
-      let mut st = self.state.borrow_mut();
-      st.closed = true;
-      for slot in st.stream_map.values_mut() {
-        slot.ended = true;
-        slot.event_li.push_back(H2Event::Closed);
-        gate_bump(&slot.gate);
-      }
-    }
-    gate_bump(&self.write_gate);
-    gate_bump(&self.send_gate);
-  }
-
-  /// Fails the connection with `code` and queues a `GOAWAY`.
-  pub(super) fn fail_with(&self, code: u32) {
-    if self.state.borrow().closed {
-      return;
-    }
-    self.state.borrow_mut().goaway = true;
-    self.push_frame(frame_buf(FRAME_GOAWAY, 0, 0, &goaway_payload(0, code)));
-    self.fail_all();
-  }
-
-  /// Applies one `WINDOW_UPDATE` increment to `id`.
-  pub(super) fn on_window(&self, id: u32, inc: u32) -> Result<(), u32> {
-    if inc == 0 {
-      return Err(CODE_PROTOCOL);
-    }
-    let mut st = self.state.borrow_mut();
-    if id == 0 {
-      let next = st.conn_send_win + i64::from(inc);
-      if next > MAX_WINDOW {
-        return Err(CODE_FLOW);
-      }
-      st.conn_send_win = next;
-    } else if let Some(slot) = st.stream_map.get_mut(&id) {
-      let next = slot.send_win + i64::from(inc);
-      if next > MAX_WINDOW {
-        return Err(CODE_FLOW);
-      }
-      slot.send_win = next;
-    }
-    drop(st);
-    gate_bump(&self.send_gate);
-    Ok(())
-  }
-
-  /// Applies a peer `SETTINGS_INITIAL_WINDOW_SIZE` to every open stream.
-  pub(super) fn on_initial_window(&self, val: u32) -> Result<(), u32> {
-    let mut st = self.state.borrow_mut();
-    let delta = i64::from(val) - i64::from(st.peer_initial_win);
-    st.peer_initial_win = val;
-    for slot in st.stream_map.values_mut() {
-      let next = slot.send_win + delta;
-      if next > MAX_WINDOW {
-        return Err(CODE_FLOW);
-      }
-      slot.send_win = next;
-    }
-    drop(st);
-    gate_bump(&self.send_gate);
-    Ok(())
+    removed
   }
 }
 
@@ -520,41 +245,40 @@ impl H2CoreConn {
     Rx: AsyncReadRent + 'static,
     Tx: AsyncWriteRentVec + 'static,
   {
-    if cfg.initial_window > MAX_WINDOW_INC {
+    if i64::from(cfg.initial_window) > MAX_WINDOW {
       return Err(GrpcError::Protocol(
         "initial_window exceeds the HTTP/2 maximum",
       ));
     }
+    let conn = Conn::with_cfg((), i64::from(conn_initial_win(cfg)), cfg.max_header_block);
     let shared = Rc::new(H2Shared {
-      state: RefCell::new(H2State {
-        next_id: 1,
-        stream_map: HashMap::new(),
-        goaway: false,
-        closed: false,
-        peer_max_stream: u32::MAX,
-        peer_initial_win: 65_535,
-        peer_max_frame: MAX_FRAME_SIZE,
-        conn_send_win: 65_535,
-        conn_recv_win: i64::from(conn_initial_win(cfg)),
-        conn_recv_credit: 0,
-        initial_win: cfg.initial_window,
-      }),
-      enc: RefCell::new(HpackEncoder::new()),
-      out: RefCell::new(VecDeque::new()),
-      write_gate: Watch::new(0),
-      send_gate: Watch::new(0),
-      host: String::from(host),
-      live: Cell::new(true),
+      state: RefCell::new(conn),
+      write_gate: Gate::new(),
+      send_gate: Gate::new(),
+      host: host.to_owned(),
       cfg,
     });
+    {
+      let mut st = shared.state.borrow_mut();
+      st.out.push(LocalBuf::from_static(PREFACE));
+      st.out.push(setting_frame(&[
+        (SETTING_HEADER_TABLE, 0),
+        (SETTING_ENABLE_PUSH, 0),
+        (SETTING_INITIAL_WINDOW, cfg.initial_window),
+      ]));
+      let inc = conn_initial_win(cfg).saturating_sub(INITIAL_WINDOW as u32) as usize;
+      if inc > 0 {
+        st.out.push_window(0, inc);
+      }
+    }
     let reader = {
       let shared = Rc::clone(&shared);
-      try_spawn_local_in(OLTP_GROUP, async move { read_pump(rx, shared, cfg).await })
+      try_spawn_local_in(OLTP_GROUP, async move { read_pump(rx, shared).await })
         .map_err(|_| GrpcError::Protocol("no hio executor on this thread"))?
     };
     let writer = {
       let shared = Rc::clone(&shared);
-      match try_spawn_local_in(OLTP_GROUP, async move { write_pump(tx, shared, cfg).await }) {
+      match try_spawn_local_in(OLTP_GROUP, async move { write_pump(tx, shared).await }) {
         Ok(writer) => writer,
         Err(_) => {
           // The reader already owns the other half, so cancel it instead of
@@ -577,18 +301,15 @@ impl H2CoreConn {
     path: &str,
     extra_li: &[(&str, &str)],
   ) -> Result<GrpcStream, GrpcError> {
-    let id = self.shared.open()?;
-    for chunk in self.shared.encode_head(id, path, extra_li, false) {
-      self.shared.push_chunk(chunk);
-    }
-    Ok(GrpcStream::new(Rc::clone(&self.shared), id))
+    let slot = self.shared.open_stream(path, extra_li)?;
+    Ok(GrpcStream::new(Rc::clone(&self.shared), slot))
   }
 
   /// Whether the connection may still carry new streams.
   #[inline]
   pub(crate) fn is_usable(&self) -> bool {
     let st = self.shared.state.borrow();
-    self.shared.live.get() && !st.goaway && !st.closed
+    !st.goaway && !st.closed
   }
 
   /// Configuration this connection was opened with.
@@ -606,7 +327,11 @@ impl H2CoreConn {
   /// Stops the reader and gives the writer a bounded chance to drain queued
   /// `GOAWAY`/`RST_STREAM` frames before it shuts the transport down.
   fn close(&self) {
-    self.shared.fail_all();
+    self.shared.fail_link(Fail {
+      code: CODE_NO_ERROR,
+      detail: TXT_LINK_CLOSED,
+      link_eof: false,
+    });
     if let Some(reader) = self.reader.borrow_mut().take() {
       reader.abort();
     }
@@ -643,5 +368,13 @@ impl H2CoreConn {
 impl Drop for H2CoreConn {
   fn drop(&mut self) {
     self.close();
+  }
+}
+
+pub(super) const fn internal_eof_fail() -> Fail {
+  Fail {
+    code: CODE_INTERNAL,
+    detail: TXT_LINK_CLOSED,
+    link_eof: true,
   }
 }

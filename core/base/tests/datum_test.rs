@@ -1,4 +1,4 @@
-use core::mem::size_of;
+use core::{cmp::Ordering, mem::size_of};
 
 use anydb_base::{
   Datum, JsonbDoc, MICRO_PER_DAY, OwnedDatum, SqlInterval, SqlType, inet_cmp, write_date,
@@ -53,31 +53,31 @@ fn inet_order_matches_postgres_network_comparison() {
   let net = |text: &str| -> IpNet { text.parse().unwrap() };
   assert_eq!(
     inet_cmp(&net("10.0.0.1/8"), &net("10.0.0.0/32")),
-    core::cmp::Ordering::Less
+    Ordering::Less
   );
   assert_eq!(
     inet_cmp(&net("10.0.0.2/24"), &net("10.0.0.1/24")),
-    core::cmp::Ordering::Greater
+    Ordering::Greater
   );
   assert_eq!(
     inet_cmp(&net("10.0.0.0/8"), &net("10.0.0.0/16")),
-    core::cmp::Ordering::Less
+    Ordering::Less
   );
   assert_eq!(
     inet_cmp(&net("10.0.0.0/22"), &net("10.0.0.128/25")),
-    core::cmp::Ordering::Less
+    Ordering::Less
   );
   assert_eq!(
     inet_cmp(&net("255.255.255.255/32"), &net("::/0")),
-    core::cmp::Ordering::Less
+    Ordering::Less
   );
   assert_eq!(
     inet_cmp(&net("fd00::1/16"), &net("fd00::/16")),
-    core::cmp::Ordering::Greater
+    Ordering::Greater
   );
   assert_eq!(
     inet_cmp(&net("192.168.1.0/24"), &net("192.168.1.0/24")),
-    core::cmp::Ordering::Equal
+    Ordering::Equal
   );
 }
 

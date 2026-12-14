@@ -1,35 +1,43 @@
-//! HPACK header-block validation and gRPC status extraction.
+//! HTTP/2 role adapter, HPACK validation and gRPC trailer status extraction.
 
-use std::str;
+use core::{ops::Range, str};
+use std::rc::Rc;
 
-use hio_req::HpackField;
+use hio::buf::LocalBuf;
+use hio_h2::{
+  frame::{
+    CODE_CANCEL, CODE_COMPRESSION, CODE_FLOW, CODE_NO_ERROR, CODE_PROTOCOL, CODE_REFUSED,
+    CODE_STREAM_CLOSED, FLAG_END_STREAM, FRAME_RST_STREAM, Frame,
+  },
+  gate::Gate,
+  hpack::HpackField,
+  mux::conn::{Fail, Role, TXT_WINDOW_OVER},
+};
+use hio_http_base::grammar::{is_hop_field, parse_status_code};
 
-use super::{CODE_CANCEL, CODE_NO_ERROR, CODE_PROTOCOL, CODE_REFUSED, EndStatus, H2Event};
+use super::{
+  EndStatus, H2Event, MAX_HEADER_FIELD_CNT,
+  conn::{State, StreamSlot},
+};
 use crate::{
   error::{GrpcError, GrpcStatus, STATUS_CANCELLED},
   grpc::WireEncoding,
-  h2::conn::H2Shared,
 };
 
-/// Header names that HTTP/2 forbids on the wire.
-fn is_forbidden_header(name: &[u8]) -> bool {
-  matches!(
-    name,
-    b"connection" | b"keep-alive" | b"proxy-connection" | b"transfer-encoding" | b"upgrade"
-  )
-}
-
-/// Parses a three-digit `:status` value.
-fn parse_status(val: &[u8]) -> Option<u16> {
-  if val.len() != 3 || !val.iter().all(u8::is_ascii_digit) {
-    return None;
-  }
-  let mut out = 0u16;
-  for digit in val {
-    out = out * 10 + u16::from(*digit - b'0');
-  }
-  Some(out)
-}
+/// Peer closed the connection via `GOAWAY` with a non-zero error code.
+const TXT_GOAWAY: &str = "peer sent GOAWAY";
+/// `DATA` arrived after the stream already ended.
+const TXT_DATA_CLOSED: &str = "DATA on a half-closed stream";
+/// `DATA` arrived before the initial response head.
+const TXT_DATA_NO_HEAD: &str = "DATA before response HEADERS";
+/// `HEADERS` arrived after the stream already ended.
+const TXT_HEAD_CLOSED: &str = "HEADERS on an ended stream";
+/// HPACK decompression failed on a response block.
+const TXT_HEAD_COMP: &str = "HPACK decompression failed";
+/// Decoded header block exceeded the configured size or field limit.
+const TXT_HEAD_LIST: &str = "header block exceeds limits";
+/// Response header block violated HTTP/2 or gRPC header rules.
+const TXT_BAD_HEAD: &str = "malformed gRPC response headers";
 
 /// Parse state of the `grpc-status` field.
 enum StatusCode {
@@ -66,18 +74,173 @@ fn end_status(code: StatusCode, message: Option<String>) -> EndStatus {
   }
 }
 
-/// Decodes one complete header block and routes it to its stream.
-///
-/// `field_li` is already decoded so the connection-scoped HPACK table stays in
-/// sync even for a block that belongs to a removed stream. Only the payload
-/// values that matter (`grpc-message`) allocate.
-pub(super) fn finish_head(
-  shared: &H2Shared,
-  id: u32,
-  field_li: Vec<HpackField>,
+/// Client role driving `hio_h2::mux::Conn` for gRPC streams.
+pub(super) struct GrpcRole<'a> {
+  /// Configured per-stream receive window used to pace connection credit.
+  pub(super) initial_window: u32,
+  /// Wakes senders suspended on flow-control windows or stream termination.
+  pub(super) send: &'a Gate,
+  /// Wakes the writer task after outbound frames are queued.
+  pub(super) write: &'a Gate,
+}
+
+impl GrpcRole<'_> {
+  /// Flushes connection receive credit once it reaches half of `initial_window`.
+  fn maybe_flush_conn_credit(&mut self, conn: &mut State) {
+    let half = ((self.initial_window / 2) as usize).max(1);
+    if conn.flow.credit >= half {
+      conn.flush_credit(self);
+    }
+  }
+
+  /// Pushes one event to `slot`, waking senders when it ends the stream.
+  fn deliver_event(&self, slot: &Rc<StreamSlot>, event: H2Event) {
+    let terminal = slot.extra.push_event(event);
+    slot.gate.bump();
+    if terminal {
+      self.send.bump();
+    }
+  }
+}
+
+impl Role<super::stream::StreamExtra, ()> for GrpcRole<'_> {
+  const HEAD_OPENS_STREAM: bool = false;
+
+  fn on_data(&mut self, conn: &mut State, frame: Frame, full: i64, range: Range<usize>) -> bool {
+    let wire = frame.payload.len();
+    let data = frame.payload.slice(range);
+    let Some(slot) = conn.stream_map.get(&frame.id).cloned() else {
+      self.maybe_flush_conn_credit(conn);
+      return true;
+    };
+    if slot.extra.is_ended() {
+      self.reset(conn, &slot, CODE_STREAM_CLOSED, TXT_DATA_CLOSED);
+      self.maybe_flush_conn_credit(conn);
+      return true;
+    }
+    if !slot.extra.head_seen() {
+      self.reset(conn, &slot, CODE_PROTOCOL, TXT_DATA_NO_HEAD);
+      self.maybe_flush_conn_credit(conn);
+      return true;
+    }
+    if !slot.flow.spend(full) {
+      self.reset(conn, &slot, CODE_FLOW, TXT_WINDOW_OVER);
+      self.maybe_flush_conn_credit(conn);
+      return true;
+    }
+    let end = frame.flag & FLAG_END_STREAM != 0;
+    slot.extra.push_data_and_maybe_end(data, wire, end);
+    slot.gate.bump();
+    if end {
+      self.send.bump();
+    }
+    self.maybe_flush_conn_credit(conn);
+    true
+  }
+
+  fn on_head(&mut self, conn: &mut State, id: u32, block: LocalBuf, end_stream: bool) -> bool {
+    // Always decode the block first so the connection-scoped HPACK dynamic
+    // table stays synchronized even when the target stream already ended.
+    let decoded = match conn
+      .decoder
+      .decode_buf(&block, conn.max_header_block, MAX_HEADER_FIELD_CNT)
+    {
+      Ok(decoded) => decoded,
+      Err(_) => return conn.fail_conn(self, CODE_COMPRESSION, TXT_HEAD_COMP),
+    };
+    if decoded.oversize || decoded.field_cnt_over {
+      return conn.fail_conn(self, CODE_PROTOCOL, TXT_HEAD_LIST);
+    }
+    let Some(slot) = conn.stream_map.get(&id).cloned() else {
+      conn.push_frame(
+        self,
+        FRAME_RST_STREAM,
+        0,
+        id,
+        &CODE_STREAM_CLOSED.to_be_bytes(),
+      );
+      return true;
+    };
+    if slot.extra.is_ended() {
+      self.reset(conn, &slot, CODE_STREAM_CLOSED, TXT_HEAD_CLOSED);
+      return true;
+    }
+    if let Err(code) = finish_head(&slot, &decoded.field_li, end_stream) {
+      return conn.fail_conn(self, code, TXT_BAD_HEAD);
+    }
+    slot.gate.bump();
+    if slot.extra.is_ended() {
+      self.send.bump();
+    }
+    true
+  }
+
+  fn reset(&mut self, conn: &mut State, slot: &Rc<StreamSlot>, code: u32, _detail: &'static str) {
+    self.deliver_event(slot, H2Event::Reset(code));
+    conn.push_frame(self, FRAME_RST_STREAM, 0, slot.id, &code.to_be_bytes());
+  }
+
+  fn abort(&mut self, _conn: &mut State, slot: &Rc<StreamSlot>, code: u32) {
+    self.deliver_event(slot, H2Event::Reset(code));
+  }
+
+  fn fail_all(&mut self, conn: &mut State, _fail: Fail) {
+    let mut woke = false;
+    for slot in conn.stream_map.values() {
+      if !slot.extra.is_ended() {
+        slot.extra.push_event(H2Event::Closed);
+        slot.gate.bump();
+        woke = true;
+      }
+    }
+    if woke {
+      self.send.bump();
+    }
+  }
+
+  fn accept_push(&mut self, _conn: &mut State, val: u32) -> bool {
+    val == 0
+  }
+
+  fn peer_goaway(&mut self, conn: &mut State, last: u32, code: u32) -> bool {
+    conn.goaway = true;
+    for (&id, slot) in &conn.stream_map {
+      if id > last {
+        slot.extra.push_event(H2Event::Reset(code));
+        slot.gate.bump();
+      }
+    }
+    self.send.bump();
+    if code != CODE_NO_ERROR {
+      conn.fail_link(
+        self,
+        Fail {
+          code,
+          detail: TXT_GOAWAY,
+          link_eof: false,
+        },
+      );
+      return false;
+    }
+    true
+  }
+
+  fn wake_send(&self) {
+    self.send.bump();
+  }
+
+  fn wake_write(&self) {
+    self.write.bump();
+  }
+}
+
+/// Validates one decoded header block and queues events on `slot`.
+fn finish_head(
+  slot: &Rc<StreamSlot>,
+  field_li: &[HpackField],
   end_stream: bool,
 ) -> Result<(), u32> {
-  let trailing = shared.head_seen(id);
+  let trailing = slot.extra.head_seen();
   let mut grpc_status = StatusCode::Absent;
   let mut grpc_message: Option<String> = None;
   let mut status_code: Option<u16> = None;
@@ -85,7 +248,7 @@ pub(super) fn finish_head(
   let mut regular_seen = false;
   for field in field_li {
     let name = field.name.as_slice();
-    if name.is_empty() || is_forbidden_header(name) {
+    if name.is_empty() || is_hop_field(name) {
       return Err(CODE_PROTOCOL);
     }
     if name.starts_with(b":") {
@@ -94,7 +257,7 @@ pub(super) fn finish_head(
       if trailing || regular_seen || name != b":status" || status_code.is_some() {
         return Err(CODE_PROTOCOL);
       }
-      status_code = parse_status(field.val.as_slice());
+      status_code = parse_status_code(field.val.as_slice());
       continue;
     }
     regular_seen = true;
@@ -113,26 +276,23 @@ pub(super) fn finish_head(
     if !end_stream {
       return Err(CODE_PROTOCOL);
     }
-    shared.push_event(id, H2Event::End(end_status(grpc_status, grpc_message)));
+    slot
+      .extra
+      .push_event(H2Event::End(end_status(grpc_status, grpc_message)));
     return Ok(());
   }
   let http_status = status_code.ok_or(CODE_PROTOCOL)?;
-  if !(100..=599).contains(&http_status) {
-    return Err(CODE_PROTOCOL);
-  }
   if (100..200).contains(&http_status) {
-    if end_stream || !shared.bump_info(id) {
+    if end_stream || !slot.extra.bump_info() {
       return Err(CODE_PROTOCOL);
     }
     return Ok(());
   }
-  shared.set_wire(id, wire);
-  shared.mark_head(id);
+  slot.extra.accept_head(wire, http_status);
   if end_stream {
-    shared.push_event(id, H2Event::Head(http_status));
-    shared.push_event(id, H2Event::End(end_status(grpc_status, grpc_message)));
-  } else {
-    shared.push_event(id, H2Event::Head(http_status));
+    slot
+      .extra
+      .push_event(H2Event::End(end_status(grpc_status, grpc_message)));
   }
   Ok(())
 }

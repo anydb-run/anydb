@@ -12,11 +12,12 @@ use std::{
   time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use anydb_net::{
-  Error, ListenerCfg, NetListener, Result as NetResult, TlsAcceptorSlot, TlsClientMode, TlsSource,
-  tls_connector,
-};
+use anydb_net::{Error, ListenerCfg, NetListener, Result as NetResult, TlsAcceptorSlot, TlsSource};
 use hio::{buf::BufPool, current_net_core, tcp::TcpStream, time::timeout};
+use hio_cert::{
+  CertError,
+  client::{ClientVerifyMode, tls_connector},
+};
 use rcgen::{
   BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair,
   KeyUsagePurpose,
@@ -32,7 +33,7 @@ const OTHER_HOST: &str = "other.anydb.test";
 
 #[test]
 fn non_verifying_connector_builds() {
-  let connector = tls_connector(TlsClientMode::NoVerify, Rc::new(BufPool::new()))
+  let connector = tls_connector(ClientVerifyMode::NoVerify, Rc::new(BufPool::new()))
     .expect("non-verifying connector");
   drop(connector);
 }
@@ -174,7 +175,7 @@ fn pem_encode(der: &[u8]) -> String {
 }
 
 /// Runs one handshake against a loopback server presenting `leaf`.
-async fn handshake(mode: TlsClientMode, leaf: Leaf, host: &'static str) -> NetResult<()> {
+async fn handshake(mode: ClientVerifyMode, leaf: Leaf, host: &'static str) -> NetResult<()> {
   let slot = TlsAcceptorSlot::with_alpn(TlsSource::der(leaf.0, leaf.1), Vec::new())?;
   let listener = NetListener::bind_tcp(
     current_net_core(),
@@ -202,9 +203,9 @@ async fn handshake(mode: TlsClientMode, leaf: Leaf, host: &'static str) -> NetRe
 
 /// Expects the trust store to reject every verifying connector.
 fn assert_trust_failure(label: &str) {
-  for mode in [TlsClientMode::VerifyCa, TlsClientMode::VerifyFull] {
+  for mode in [ClientVerifyMode::VerifyCa, ClientVerifyMode::VerifyFull] {
     match tls_connector(mode, Rc::new(BufPool::new())) {
-      Err(Error::TlsTrust(message)) => {
+      Err(CertError::TrustStore(message)) => {
         assert!(!message.is_empty(), "{label}: empty trust failure message");
       }
       Err(error) => panic!("{label}: unexpected error for {mode:?}: {error}"),
@@ -234,24 +235,24 @@ async fn verifying_modes_enforce_chain_and_host_name() -> io::Result<()> {
   fs::write(other_dir.join("other.pem"), pem_encode(other_ca.der()))?;
 
   guard.set_file(&ca_path);
-  handshake(TlsClientMode::VerifyCa, matching.clone(), HOST)
+  handshake(ClientVerifyMode::VerifyCa, matching.clone(), HOST)
     .await
     .expect("VerifyCa accepts a trusted chain");
   // The chain is valid although the host name is not, and `VerifyCa` ignores
   // the host name by definition.
-  handshake(TlsClientMode::VerifyCa, matching.clone(), OTHER_HOST)
+  handshake(ClientVerifyMode::VerifyCa, matching.clone(), OTHER_HOST)
     .await
     .expect("VerifyCa ignores the host name");
-  handshake(TlsClientMode::VerifyFull, matching.clone(), HOST)
+  handshake(ClientVerifyMode::VerifyFull, matching.clone(), HOST)
     .await
     .expect("VerifyFull accepts a trusted chain and matching host");
-  let error = handshake(TlsClientMode::VerifyFull, mismatching, HOST)
+  let error = handshake(ClientVerifyMode::VerifyFull, mismatching, HOST)
     .await
     .expect_err("VerifyFull rejects a host name mismatch");
   assert!(matches!(error, Error::Tls(_)), "{error}");
 
   guard.set_file(&other_path);
-  for mode in [TlsClientMode::VerifyCa, TlsClientMode::VerifyFull] {
+  for mode in [ClientVerifyMode::VerifyCa, ClientVerifyMode::VerifyFull] {
     let error = handshake(mode, matching.clone(), HOST)
       .await
       .expect_err("an untrusted CA must be rejected");
@@ -261,11 +262,11 @@ async fn verifying_modes_enforce_chain_and_host_name() -> io::Result<()> {
   // Every directory of the list contributes to one trust store: the unrelated
   // first entry must not shadow the entry holding the server CA.
   guard.set_dir(&format!("{}:{}", other_dir.display(), ca_dir.display()));
-  handshake(TlsClientMode::VerifyFull, matching.clone(), HOST)
+  handshake(ClientVerifyMode::VerifyFull, matching.clone(), HOST)
     .await
     .expect("SSL_CERT_DIR merges every directory");
   guard.set_dir(&format!("{}:{}", missing.display(), ca_dir.display()));
-  handshake(TlsClientMode::VerifyCa, matching, HOST)
+  handshake(ClientVerifyMode::VerifyCa, matching, HOST)
     .await
     .expect("an unusable SSL_CERT_DIR entry is skipped");
 

@@ -1,36 +1,10 @@
 //! Lazy expiry sweep of one SNI certificate store.
 
 use core::time::Duration;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-use hio::{
-  Either, JoinHandle,
-  cert::Clock,
-  select, spawn_local,
-  sync::mpsc,
-  time::{timeout, try_wall_clock_ms},
-  try_current_driver,
-};
+use hio::{Either, JoinHandle, select, spawn_local, sync::mpsc, time::timeout, try_current_driver};
 
 use super::{SniStore, TlsSourceTable};
-
-/// Wall clock backed by the runtime's cached epoch milliseconds.
-///
-/// The cache refreshes at most once per second and after a blocking reactor
-/// park, so a handshake or a sweep decides expiry without a syscall of its own.
-/// Outside a driver context no cache exists and the host clock is the only
-/// source, so the adapter falls back to it instead of panicking.
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct NetClock;
-
-impl Clock for NetClock {
-  fn now(&self) -> SystemTime {
-    try_wall_clock_ms().map_or_else(
-      |_| SystemTime::now(),
-      |ms| UNIX_EPOCH + Duration::from_millis(ms),
-    )
-  }
-}
 
 /// Interval between sweep passes while an SNI store holds cached answers.
 ///

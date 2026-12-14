@@ -7,7 +7,7 @@ use std::{
   time::Duration,
 };
 
-use anydb_grpc::{GrpcChannel, H2Cfg};
+use anydb_grpc::{GrpcChannel, GrpcError, H2Cfg};
 use anydb_kv::{KvError, PdClient};
 use anydb_kv_proto::{cdcpb, errorpb, metapb, pdpb};
 use anydb_tuple::encode_memcmp;
@@ -540,7 +540,7 @@ pub async fn finish_http(
     handle
       .await
       .map_err(|_| KvError::RegionError("peer join failed"))?
-      .map_err(|err| KvError::Grpc(anydb_grpc::GrpcError::Io(err)))?;
+      .map_err(|err| KvError::Grpc(GrpcError::Io(err)))?;
   }
   Ok(())
 }

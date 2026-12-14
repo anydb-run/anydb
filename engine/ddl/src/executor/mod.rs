@@ -39,9 +39,8 @@ mod schema;
 mod table;
 mod types;
 
-pub use recovery::RECOVERY_MAX_JOBS;
-
 pub use family::{GinBackfillHost, GinPage, GinRow, NoGinHost};
+pub use recovery::RECOVERY_MAX_JOBS;
 pub use types::*;
 
 /// Catalog epoch of every database whose descriptors this executor publishes.

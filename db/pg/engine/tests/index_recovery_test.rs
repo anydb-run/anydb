@@ -4,21 +4,26 @@
 //! expires the crashed table lease, then boots a second instance and waits for
 //! its recovery task to publish exactly one terminal job.
 
+use anydb_kv::MutationEntry;
 mod support;
 
-use std::{error, rc::Rc, time::{Duration, Instant}};
+use std::{
+  error,
+  rc::Rc,
+  time::{Duration, Instant},
+};
 
 use anydb_base::{DatabaseId, TenantId, TimeoutBudget, Tso};
 use anydb_catalog::{IndexState, commit_mutation_li};
 use anydb_ddl::{
   DEFAULT_DDL_SHARD_CNT, DdlExecutor, DdlJobState, DdlKind, load_table, table_lock_key,
 };
+use anydb_engine_spi::SessionIdentity;
 use anydb_kv::{GetReq, KvClient, ReadMode, ScanReq};
 use anydb_kv_mock::MockTiKvClient;
 use anydb_pg_engine::{
   AnyDbInstance, EmbedSqlSession, EngineCtx, QueryOutcome, auth::auth_lookup, own_output,
 };
-use anydb_engine_spi::SessionIdentity;
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;
 use anydb_store::index_scope_range;
@@ -58,11 +63,18 @@ async fn run(
     .execute_simple(text, TimeoutBudget::empty(), &abort.token())
     .await
     .map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))?;
-  Ok(out.into_iter().next().map_or_else(QueryOutcome::default, own_output))
+  Ok(
+    out
+      .into_iter()
+      .next()
+      .map_or_else(QueryOutcome::default, own_output),
+  )
 }
 
 async fn setup() -> Result<Ctx, Box<dyn error::Error>> {
-  let engine = Rc::new(support::mock_engine(&AnyDbConfig::default()).map_err(|err| format!("mock engine: {err}"))?);
+  let engine = Rc::new(
+    support::mock_engine(&AnyDbConfig::default()).map_err(|err| format!("mock engine: {err}"))?,
+  );
   let (tenant, database, role) = engine
     .seed("acme", "recovery_db", "alice", Default::default())
     .await
@@ -122,9 +134,7 @@ async fn table_id_of(
     .ok_or_else(|| format!("table {name} is missing").into())
 }
 
-async fn index_meta(
-  ctx: &Ctx,
-) -> Result<Option<anydb_catalog::IndexMeta>, Box<dyn error::Error>> {
+async fn index_meta(ctx: &Ctx) -> Result<Option<anydb_catalog::IndexMeta>, Box<dyn error::Error>> {
   Ok(
     load_table(
       &ctx.engine.backend,
@@ -227,7 +237,7 @@ async fn expire_table_lease(ctx: &Ctx) -> Result<(), Box<dyn error::Error>> {
   }
   commit_mutation_li(
     &ctx.engine.backend,
-    vec![anydb_kv::MutationEntry::put(&key, &expired)],
+    vec![MutationEntry::put(&key, &expired)],
     &key,
     TimeoutBudget::empty(),
     "index_recovery_test",
@@ -254,10 +264,7 @@ async fn wait_phase(
     let observed = match phase {
       Phase::JobSubmitted => job.is_some() && index.is_none(),
       Phase::FirstDescriptor => {
-        index
-          .as_ref()
-          .is_some_and(|i| !i.state.is_public())
-          && index_entry_cnt(ctx).await? == 0
+        index.as_ref().is_some_and(|i| !i.state.is_public()) && index_entry_cnt(ctx).await? == 0
       }
       Phase::BackfillCommitted => {
         index
@@ -266,7 +273,10 @@ async fn wait_phase(
           && index_entry_cnt(ctx).await? > 0
       }
       Phase::Published => {
-        job.is_some() && index.as_ref().is_some_and(|i| i.state == IndexState::Public)
+        job.is_some()
+          && index
+            .as_ref()
+            .is_some_and(|i| i.state == IndexState::Public)
       }
     };
     if observed {
@@ -281,7 +291,9 @@ async fn wait_recovered(ctx: &Ctx) -> TestResult {
   loop {
     let index = index_meta(ctx).await?;
     if active_job(ctx).await?.is_none()
-      && index.as_ref().is_some_and(|i| i.state == IndexState::Public)
+      && index
+        .as_ref()
+        .is_some_and(|i| i.state == IndexState::Public)
       && index_entry_cnt(ctx).await? == 20
     {
       return Ok(());
@@ -329,7 +341,10 @@ async fn run_phase(phase: Phase) -> TestResult {
   wait_recovered(&ctx).await?;
   let executor = DdlExecutor::new(ctx.engine.backend.clone(), DEFAULT_DDL_SHARD_CNT, 1)?;
   let shard = executor.queue().shard_of(ctx.tenant.get());
-  let history = executor.queue().history(shard, TimeoutBudget::empty()).await?;
+  let history = executor
+    .queue()
+    .history(shard, TimeoutBudget::empty())
+    .await?;
   assert_eq!(
     history
       .iter()

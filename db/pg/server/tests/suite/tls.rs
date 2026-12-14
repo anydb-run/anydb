@@ -7,6 +7,7 @@ use anydb_pg_net::{Listener, NetCfg};
 use anydb_pg_proto::FeMessage;
 use anydb_pg_server::{Server, ServerCfg};
 use hio::{current_net_core, tcp::TcpStream, time::sleep};
+use hio_cert::client::client_config_builder;
 use hio_tls::TlsConnector;
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer};
@@ -60,7 +61,7 @@ impl Material {
 fn client_cfg(material: &Material) -> ClientConfig {
   let mut root = RootCertStore::empty();
   root.add(material.cert.clone()).expect("trust anchor");
-  anydb_net::client_config_builder()
+  client_config_builder()
     .expect("client TLS configuration")
     .with_root_certificates(root)
     .with_no_client_auth()

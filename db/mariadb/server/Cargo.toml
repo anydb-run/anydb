@@ -47,6 +47,7 @@ thiserror = "2.0.21"
 anydb_kv_mock.workspace = true
 anydb_runtime_mock.workspace = true
 hio = { workspace = true, features = ["mock", "net", "tls", "sync"] }
+hio_cert = "0.1.2"
 rcgen = { version = "0.14.12", default-features = false, features = ["ring"] }
 rustls = { version = "0.23.49", default-features = false, features = [
   "ring",

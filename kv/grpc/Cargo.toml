@@ -14,17 +14,18 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
-flate2 = { version = "1.1.11", default-features = false, features = [
-  "zlib-rs"
-] }
-hio = { workspace = true, features = ["tcp", "sync", "dns", "chan", "http2"] }
-hio_req.workspace = true
-ihash.workspace = true
+hio = { workspace = true, features = ["tcp", "sync", "dns", "chan"] }
 itoa.workspace = true
 anydb_base.workspace = true
 anydb_kv_proto.workspace = true
 prost = "0.14.6"
 thiserror.workspace = true
+hio_h2 = "0.1.1"
+hio_http_base = { version = "0.1.1", default-features = false }
+hio_compress = { version = "0.1.0", default-features = false, features = [
+  "gzip",
+  "deflate"
+] }
 
 [dev-dependencies]
 hio = { workspace = true, features = [
