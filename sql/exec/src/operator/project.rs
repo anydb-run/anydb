@@ -1,4 +1,11 @@
-use anydb_expr::{Error as ExprError, ExprNode};
+use anydb_expr::{Error as ExprError, ExprId, ExprNode};
+use anydb_plan::PlanRef;
+use anydb_plugin_spi::{PluginCatalogView, PluginFuncDef};
+
+use crate::eval::{
+  EvalEnv, EvalInput, SysEvalHost, eval_expr_offset_env, eval_expr_with_col_li_env,
+  eval_expr_with_offset_env, eval_plugin_srf,
+};
 
 /// One materialized projection column.
 enum ProjectColumn {
@@ -6,6 +13,193 @@ enum ProjectColumn {
   Scalar(OwnedDatum),
   /// Elements of a set-returning expression.
   Spread(Vec<OwnedDatum>),
+}
+
+/// Evaluates one projection `Unnest` target, dispatching registered plugin SRFs
+/// through `eval_plugin_srf` while leaving builtin/array targets on scalar eval.
+fn eval_unnest_target<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  target: &ScalarExpr,
+  needs_row: bool,
+  value_li: &[OwnedDatum],
+  datum_li: &[Datum<'_>],
+  ctx: &ExecContext<D, P, B>,
+) -> Result<OwnedDatum> {
+  if let ScalarExpr::Bound(bound) = target
+    && let Some(array_datum) = eval_bound_plugin_srf(bound, (value_li, datum_li, needs_row), ctx)?
+  {
+    return Ok(array_datum);
+  }
+  if needs_row {
+    target.eval_in(value_li, ctx)
+  } else {
+    target.eval_with_col_li_in(&[], datum_li, ctx)
+  }
+}
+
+/// Evaluates a top-level projection `BoundScalar` when it invokes a registered
+/// set-returning plugin function, returning `Ok(None)` for every other node.
+fn eval_bound_plugin_srf<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  bound: &'a BoundScalar,
+  row_input: (&'a [OwnedDatum], &'a [Datum<'a>], bool),
+  ctx: &'a ExecContext<D, P, B>,
+) -> Result<Option<OwnedDatum>> {
+  let plan_ref = PlanIr::as_ref(&bound.plan);
+  let Some(ExprNode::FuncCall { id, arg_li }) = plan_ref.expr.node(bound.expr) else {
+    return Ok(None);
+  };
+  if !id.is_sys_func() {
+    return Ok(None);
+  }
+  let Some(host) = ctx.sys_host.as_deref() else {
+    return Ok(None);
+  };
+  let fname = plan_ref.func_name(bound.expr).unwrap_or("");
+  let arg_id_li = plan_ref
+    .expr
+    .arg_slice(arg_li.clone())
+    .ok_or(Error::Invalid("function argument range out of bounds"))?;
+  let is_plugin_srf = host.plugin_reg.as_ref().is_some_and(|reg| {
+    let reg = reg.borrow();
+    PluginCatalogView::new(&reg)
+      .resolve_func(fname, arg_id_li.len())
+      .is_some_and(PluginFuncDef::returns_set)
+  });
+  if !is_plugin_srf {
+    return Ok(None);
+  }
+  let env = EvalEnv {
+    host: Some(host),
+    policy: ctx.policy(),
+    now_micro: Some(ctx.now_micro),
+    effect: ctx.effect().or_else(|| host.effect()),
+  };
+  let mut eval_arg_li = Vec::with_capacity(arg_id_li.len());
+  for &child in arg_id_li {
+    eval_arg_li.push(eval_bound_srf_arg(
+      &plan_ref,
+      child,
+      row_input,
+      &bound.slot,
+      env,
+    )?);
+  }
+  let (func_def, row_li) = eval_plugin_srf(host, fname, &eval_arg_li)?;
+  encode_plugin_srf_array(host, &func_def, row_li).map(Some)
+}
+
+/// Evaluates one child argument of a projection plugin SRF in scalar context.
+fn eval_bound_srf_arg<'a, P: SysViewHostSpi>(
+  plan: &'a PlanRef<'a>,
+  expr: ExprId,
+  row_input: (&'a [OwnedDatum], &'a [Datum<'a>], bool),
+  slot: &'a SlotValue,
+  env: EvalEnv<'a, P>,
+) -> Result<OwnedDatum> {
+  let (row, col_li, needs_row) = row_input;
+  if !needs_row && let Some(scratch) = &slot.scratch {
+    let mut scratch = scratch.borrow_mut();
+    return eval_expr_with_col_li_env(
+      plan,
+      expr,
+      row,
+      col_li,
+      &mut scratch,
+      EvalInput::new(slot, env),
+    );
+  }
+  match &slot.scratch {
+    Some(scratch) => {
+      let mut scratch = scratch.borrow_mut();
+      eval_expr_with_offset_env(plan, expr, row, 0, &mut scratch, EvalInput::new(slot, env))
+    }
+    None => eval_expr_offset_env(plan, expr, row, 0, slot, env),
+  }
+}
+
+/// Packs raw extension set-returning rows into a scalar or `record` array.
+fn encode_plugin_srf_array<P: SysViewHostSpi>(
+  host: &SysEvalHost<P>,
+  func_def: &PluginFuncDef,
+  row_li: Vec<Vec<OwnedDatum>>,
+) -> Result<OwnedDatum> {
+  let is_record = func_def.out_col_li.len() > 1
+    || func_def.ret_ty == SqlType::Record
+    || row_li.iter().any(|row| row.len() > 1);
+  if is_record {
+    let mut record_li = Vec::with_capacity(row_li.len());
+    for row in row_li {
+      record_li.push(encode_srf_record_row(host, func_def, row)?);
+    }
+    return Ok(OwnedDatum::Array(SqlArray::from_owned_slice(
+      SqlType::Bytea,
+      &record_li,
+    )?));
+  }
+  let declared_ty = func_def
+    .out_col_li
+    .first()
+    .map_or(func_def.ret_ty, |(_, ty)| *ty);
+  let elem_li: Vec<OwnedDatum> = row_li
+    .into_iter()
+    .map(|mut row| {
+      if row.is_empty() {
+        OwnedDatum::Null
+      } else {
+        row.swap_remove(0)
+      }
+    })
+    .collect();
+  let elem_ty = srf_scalar_array_elem_ty(declared_ty, &elem_li);
+  Ok(OwnedDatum::Array(SqlArray::from_owned_slice(
+    elem_ty, &elem_li,
+  )?))
+}
+
+/// Encodes one multi-column or `record` SRF row using `host.encode_record`.
+fn encode_srf_record_row<P: SysViewHostSpi>(
+  host: &SysEvalHost<P>,
+  func_def: &PluginFuncDef,
+  row: Vec<OwnedDatum>,
+) -> Result<OwnedDatum> {
+  if !func_def.out_col_li.is_empty() {
+    let field_li: Vec<(SqlType, OwnedDatum)> = func_def
+      .out_col_li
+      .iter()
+      .enumerate()
+      .map(|(idx, (_, ty))| (*ty, row.get(idx).cloned().unwrap_or(OwnedDatum::Null)))
+      .collect();
+    return host.encode_record(&field_li);
+  }
+  if row.len() == 1 && matches!(row.first(), Some(OwnedDatum::Bytea(_) | OwnedDatum::Null)) {
+    return Ok(row.into_iter().next().unwrap_or(OwnedDatum::Null));
+  }
+  let field_li: Vec<(SqlType, OwnedDatum)> = row
+    .into_iter()
+    .map(|val| (val.sql_type().unwrap_or(SqlType::Text), val))
+    .collect();
+  host.encode_record(&field_li)
+}
+
+/// Chooses the packed `SqlArray` element type for a single-column plugin SRF.
+fn srf_scalar_array_elem_ty(declared: SqlType, item_li: &[OwnedDatum]) -> SqlType {
+  if !matches!(
+    declared,
+    SqlType::Any
+      | SqlType::AnyArray
+      | SqlType::AnyElement
+      | SqlType::AnyNonArray
+      | SqlType::Unknown
+      | SqlType::Void
+      | SqlType::Trigger
+  ) && !declared.is_array()
+  {
+    return declared;
+  }
+  item_li
+    .iter()
+    .find_map(OwnedDatum::sql_type)
+    .filter(|ty| !ty.is_array() && *ty != SqlType::Record)
+    .unwrap_or(SqlType::Text)
 }
 
 /// Decomposes one unnested array datum into its elements.
@@ -314,17 +508,17 @@ impl<B: KvClient> ProjectExec<B> {
       let mut column_li = Vec::with_capacity(self.item_li.len());
       let mut spread_cnt = 0usize;
       for item in &self.item_li {
-        let target = item.unnest_arg().unwrap_or(item);
-        let value = if needs_row {
-          target.eval_in(&value_li, ctx)?
-        } else {
-          target.eval_with_col_li_in(&[], &datum_li, ctx)?
-        };
-        if item.unnest_arg().is_some() {
+        if let Some(target) = item.unnest_arg() {
+          let value = eval_unnest_target(target, needs_row, &value_li, &datum_li, ctx)?;
           let item_li = unnest_item_li(value);
           spread_cnt = spread_cnt.max(item_li.len());
           column_li.push(ProjectColumn::Spread(item_li));
         } else {
+          let value = if needs_row {
+            item.eval_in(&value_li, ctx)?
+          } else {
+            item.eval_with_col_li_in(&[], &datum_li, ctx)?
+          };
           column_li.push(ProjectColumn::Scalar(value));
         }
       }
