@@ -39,10 +39,14 @@ fn default_grant_li() -> Vec<TableAclGrant> {
     TableAclGrant {
       role_id: PUBLIC_ROLE_ID,
       bits: PRIV_EXECUTE,
+      grant_option_bits: 0,
+      grantor: PUBLIC_ROLE_ID,
     },
     TableAclGrant {
       role_id: EMPTY_ACL_MARKER,
       bits: PRIV_EXECUTE,
+      grant_option_bits: 0,
+      grantor: PUBLIC_ROLE_ID,
     },
   ]
 }
@@ -70,23 +74,11 @@ fn sync_local<B: KvClient>(
   acl_id: TableId,
   merged_li: &[TableAclGrant],
 ) {
-  let mut acl = engine.catalog.acl.borrow_mut();
-  for (role_id, _) in acl.table_acl_entry_li(tenant_id, db_id, acl_id) {
-    if merged_li.iter().all(|grant| grant.role_id != role_id) {
-      acl.revoke_table_priv(tenant_id, db_id, acl_id, role_id, u16::MAX);
-    }
-  }
-  for grant in merged_li {
-    let local = acl.table_priv_bits(tenant_id, db_id, acl_id, grant.role_id);
-    let missing = grant.bits & !local;
-    let stale = local & !grant.bits;
-    if missing != 0 {
-      acl.grant_table_priv(tenant_id, db_id, acl_id, grant.role_id, missing);
-    }
-    if stale != 0 {
-      acl.revoke_table_priv(tenant_id, db_id, acl_id, grant.role_id, stale);
-    }
-  }
+  engine
+    .catalog
+    .acl
+    .borrow_mut()
+    .set_table_acl(tenant_id, db_id, acl_id, merged_li);
 }
 
 /// Persists the default `PUBLIC` grant of a newly created routine.
@@ -142,11 +134,18 @@ pub(crate) async fn copy_acl<B: KvClient>(
     let mut grant_li: Vec<TableAclGrant> = src_entry_li
       .into_iter()
       .filter(|(role_id, bits)| *role_id != EMPTY_ACL_MARKER && bits & PRIV_EXECUTE != 0)
-      .map(|(role_id, bits)| TableAclGrant { role_id, bits })
+      .map(|(role_id, bits)| TableAclGrant {
+        role_id,
+        bits,
+        grant_option_bits: 0,
+        grantor: PUBLIC_ROLE_ID,
+      })
       .collect();
     grant_li.push(TableAclGrant {
       role_id: EMPTY_ACL_MARKER,
       bits: PRIV_EXECUTE,
+      grant_option_bits: 0,
+      grantor: PUBLIC_ROLE_ID,
     });
     grant_li
   };

@@ -81,9 +81,7 @@ pub(crate) use routine_acl::{
   PRIV_EXECUTE, apply_execute_delta, check_execute, copy_acl, drop_acl, ensure_default_acl,
   execute_grantee_li,
 };
-pub(crate) use routine_auth::{
-  definer_identity, definer_identity_in, require_routine_owner, role_inherits_owner,
-};
+pub(crate) use routine_auth::{definer_identity, definer_identity_in, require_routine_owner};
 pub(crate) use search::RestoreHooks;
 pub use spill::*;
 pub(crate) use sql_routine::*;

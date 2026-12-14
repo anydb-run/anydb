@@ -106,6 +106,60 @@ impl MetaSource for SnapshotSource {
       .map_or(&[], Vec::as_slice)
   }
 
+  fn table_acl_grant_li(
+    &self,
+    tenant: TenantId,
+    db: DatabaseId,
+    table_id: TableId,
+  ) -> &[TableAclGrantEntry] {
+    if tenant != self.tenant_id {
+      return &[];
+    }
+    self
+      .table_acl_grant
+      .get(&(tenant.get(), db.get(), table_id.get()))
+      .map_or(&[], Vec::as_slice)
+  }
+
+  fn obj_acl_grant_li(
+    &self,
+    tenant: TenantId,
+    db: DatabaseId,
+    kind: u8,
+    obj_id: u64,
+  ) -> &[TableAclGrantEntry] {
+    if tenant != self.tenant_id {
+      return &[];
+    }
+    self
+      .obj_acl_grant
+      .get(&(tenant.get(), db.get(), kind, obj_id))
+      .map_or(&[], Vec::as_slice)
+  }
+
+  fn has_obj_acl_record(&self, tenant: TenantId, db: DatabaseId, kind: u8, obj_id: u64) -> bool {
+    tenant == self.tenant_id
+      && self
+        .obj_acl_explicit
+        .contains(&(tenant.get(), db.get(), kind, obj_id))
+  }
+
+  fn obj_owner_id(
+    &self,
+    tenant: TenantId,
+    db: DatabaseId,
+    kind: u8,
+    obj_id: u64,
+  ) -> Option<RoleId> {
+    if tenant != self.tenant_id {
+      return None;
+    }
+    self
+      .obj_owner_map
+      .get(&(tenant.get(), db.get(), kind, obj_id))
+      .copied()
+  }
+
   fn catalog_epoch(&self, tenant: TenantId, _db: DatabaseId) -> u64 {
     if tenant != self.tenant_id {
       return 0;

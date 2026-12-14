@@ -4,7 +4,10 @@ use anydb_base::DatabaseId;
 use anydb_kv::KvClient;
 
 use super::{drain_db_session_li, require_superuser, terminate_db_session_li};
-use crate::sql::ddl::{context::node_id_part_li, prelude::*, storage::drop_one_table_in};
+use crate::{
+  engine::ObjAclKind,
+  sql::ddl::{context::node_id_part_li, prelude::*, storage::drop_one_table_in},
+};
 
 /// Drops one tenant and every database it owns.
 ///
@@ -160,6 +163,21 @@ pub(crate) async fn drop_database_by_id<B: KvClient>(
       .detach_partition_child_parent(auth.tenant_id, db_id, table_name);
   }
 
+  let _ = catalog_store::delete_obj_acl(
+    &engine.catalog.kv,
+    auth.tenant_id,
+    db_id,
+    ObjAclKind::Database,
+    db_id.get(),
+    budget,
+  )
+  .await;
+  engine.catalog.acl.borrow_mut().drop_obj_acl(
+    auth.tenant_id,
+    db_id,
+    ObjAclKind::Database,
+    db_id.get(),
+  );
   let drop_ts = engine
     .catalog
     .kv
@@ -169,5 +187,6 @@ pub(crate) async fn drop_database_by_id<B: KvClient>(
   // A concurrent recreate may have advanced the existence fence across the
   // delete await; its local objects must not be evicted by this older drop.
   super::rollback::evict_dropped_db(engine, auth.tenant_id, db_id, drop_ts);
+  engine.invalidate_tenant_cache(auth.tenant_id);
   Ok(())
 }

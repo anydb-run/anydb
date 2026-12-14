@@ -1,8 +1,14 @@
 //! Schema and enum type DDL.
 
 use anydb_kv::KvClient;
+use anydb_parser::AlterActionDetail;
 
 use super::{
+  acl_object::{effective_obj_owner, require_db_create, require_schema_create_acl},
+  acl_owner_to::{
+    AlterObjOwnerTarget, exec_alter_obj_owner, persist_non_table_owner, purge_obj_acl_and_owner,
+    require_object_owner,
+  },
   context::{
     DdlCtx, check_schema_name, node_list_part_li, resolve_create_schema, resolve_object_schema,
   },
@@ -11,6 +17,7 @@ use super::{
   prelude::*,
   storage::{drop_one_table_in, stage_partition_detach},
 };
+use crate::engine::ObjAclKind;
 
 #[inline(never)]
 pub(super) async fn exec_create_schema<B: KvClient>(
@@ -25,6 +32,7 @@ pub(super) async fn exec_create_schema<B: KvClient>(
     Err(_) => node_list_name(arena, def.authorization)?,
   };
   check_schema_name(&name)?;
+  require_db_create(engine, auth, budget).await?;
   let exists_in_dir = engine
     .catalog
     .dir
@@ -91,6 +99,7 @@ pub(super) async fn exec_create_enum<B: KvClient>(
 ) -> PgResult<()> {
   let parts = node_list_part_li(arena, def.name);
   let (schema_id, name) = resolve_create_schema(engine, auth, &parts, search_li)?;
+  require_schema_create_acl(engine, auth, schema_id, budget).await?;
   let exists_in_dir = engine
     .catalog
     .dir
@@ -165,6 +174,15 @@ pub(super) async fn exec_create_enum<B: KvClient>(
     .dir
     .borrow_mut()
     .insert_enum(auth.tenant_id, auth.db_id, item);
+  persist_non_table_owner(
+    engine,
+    auth,
+    ObjAclKind::Type,
+    u64::from(pg_oid),
+    auth.role_id,
+    budget,
+  )
+  .await?;
   Ok(())
 }
 
@@ -210,6 +228,21 @@ pub(super) async fn exec_alter_type<B: KvClient>(
   else {
     return Ok(());
   };
+  let type_owner = effective_obj_owner(
+    engine,
+    auth.tenant_id,
+    auth.db_id,
+    ObjAclKind::Type,
+    u64::from(item.pg_oid),
+    schema_id,
+  )
+  .ok_or_else(|| {
+    PgDiag::new(
+      "3F000",
+      format!("schema of object \"{type_name}\" does not exist"),
+    )
+  })?;
+  require_object_owner(auth, type_owner, &type_name)?;
   let mut active_name = type_name.clone();
   let mut renamed_to = None;
   let mut changed = false;
@@ -217,75 +250,117 @@ pub(super) async fn exec_alter_type<B: KvClient>(
     let Node::AlterAction(action) = arena.node(action_id) else {
       continue;
     };
-    let text = action.span.slice(sql).trim();
-    let lower = text.to_ascii_lowercase();
-    if lower.starts_with("add value") {
-      let Some(label) = quoted_text_li(text).first().cloned() else {
-        continue;
-      };
-      let if_not_exists = lower.contains("if not exists");
-      let position = value_anchor(text);
-      if item.has_label(&label) {
-        if if_not_exists {
+    match &action.detail {
+      AlterActionDetail::AddEnumValue {
+        if_not_exists,
+        label,
+        anchor,
+      } => {
+        let Some(label_text) = label.and_then(|id| enum_label_text(arena, id.node())) else {
           continue;
-        }
-        return Err(pg_error(
-          "42710",
-          format!("enum label \"{label}\" already exists"),
-        ));
-      }
-      let label_oid = engine
-        .alloc_oid(auth.tenant_id, auth.db_id, budget)
-        .await
-        .map_err(store_diag)?;
-      item.push_label(&label, label_oid);
-      if let Some((anchor, after)) = position {
-        let Some(slot) = item
-          .label_li
-          .iter()
-          .position(|entry| entry.name.as_str() == anchor)
-        else {
-          return Err(pg_error(
-            "22023",
-            format!("enum label \"{anchor}\" does not exist"),
-          ));
         };
-        let moved = item
-          .label_li
-          .pop()
-          .ok_or_else(|| internal("enum label insertion lost its label"))?;
-        let at = if after { slot + 1 } else { slot };
-        item.label_li.insert(at, moved);
-        item.renumber();
+        if item.has_label(&label_text) {
+          if *if_not_exists {
+            continue;
+          }
+          return Err(pg_error(
+            "42710",
+            format!("enum label \"{label_text}\" already exists"),
+          ));
+        }
+        let label_oid = engine
+          .alloc_oid(auth.tenant_id, auth.db_id, budget)
+          .await
+          .map_err(store_diag)?;
+        item.push_label(&label_text, label_oid);
+        if let Some(pos_anchor) = anchor {
+          let anchor_text = pos_anchor
+            .label
+            .and_then(|id| enum_label_text(arena, id.node()))
+            .unwrap_or_default();
+          let Some(slot) = item
+            .label_li
+            .iter()
+            .position(|entry| entry.name.as_str() == anchor_text)
+          else {
+            return Err(pg_error(
+              "22023",
+              format!("enum label \"{anchor_text}\" does not exist"),
+            ));
+          };
+          let moved = item
+            .label_li
+            .pop()
+            .ok_or_else(|| internal("enum label insertion lost its label"))?;
+          let at = if pos_anchor.after { slot + 1 } else { slot };
+          item.label_li.insert(at, moved);
+          item.renumber();
+        }
+        changed = true;
       }
-      changed = true;
-    } else if lower.starts_with("rename value") {
-      let quote_li = quoted_text_li(text);
-      let (Some(old), Some(new)) = (quote_li.first(), quote_li.get(1)) else {
-        continue;
-      };
-      if !item.has_label(old) {
-        return Err(pg_error(
-          "42704",
-          format!("enum label \"{old}\" does not exist"),
-        ));
+      AlterActionDetail::RenameEnumValue { old, new } => {
+        let Some(old_text) = old.and_then(|id| enum_label_text(arena, id.node())) else {
+          continue;
+        };
+        let Some(new_text) = new.and_then(|id| enum_label_text(arena, id.node())) else {
+          continue;
+        };
+        if !item.has_label(&old_text) {
+          return Err(pg_error(
+            "42704",
+            format!("enum label \"{old_text}\" does not exist"),
+          ));
+        }
+        if item.has_label(&new_text) {
+          return Err(pg_error(
+            "42710",
+            format!("enum label \"{new_text}\" already exists"),
+          ));
+        }
+        for label in &mut item.label_li {
+          if label.name.as_str() == old_text {
+            label.name = LocalHipStr::from(new_text.as_str());
+          }
+        }
+        changed = true;
       }
-      if item.has_label(new) {
-        return Err(pg_error(
-          "42710",
-          format!("enum label \"{new}\" already exists"),
-        ));
+      AlterActionDetail::None if action.kind == AlterActionKind::Owner => {
+        exec_alter_obj_owner(
+          engine,
+          auth,
+          AlterObjOwnerTarget {
+            kind: ObjAclKind::Type,
+            obj_id: u64::from(item.pg_oid),
+            schema_id,
+            name: &active_name,
+            backing_table: None,
+          },
+          action.span.slice(sql),
+          budget,
+        )
+        .await?;
       }
-      for label in &mut item.label_li {
-        if label.name.as_str() == old {
-          label.name = LocalHipStr::from(new.as_str());
+      AlterActionDetail::None if action.kind == AlterActionKind::Rename => {
+        let tail = action.tail.trim();
+        let after_to = tail
+          .get(..2)
+          .filter(|kw| kw.eq_ignore_ascii_case("to"))
+          .and_then(|_| tail.get(2..))
+          .map(str::trim)
+          .unwrap_or(tail);
+        let new_name = if let Some(inner) = after_to
+          .strip_prefix('\'')
+          .and_then(|rest| rest.strip_suffix('\''))
+        {
+          inner.replace("''", "'")
+        } else {
+          clean_ident(after_to)
+        };
+        if !new_name.is_empty() {
+          renamed_to = Some(new_name);
         }
       }
-      changed = true;
-    } else if lower.starts_with("rename to")
-      && let Some(new_name) = quoted_text_li(text).first()
-    {
-      renamed_to = Some(new_name.clone());
+      _ => {}
     }
   }
   if let Some(new_name) = renamed_to {
@@ -347,12 +422,9 @@ pub(super) async fn drop_schema<B: KvClient>(
       "cannot drop schema public because it is required by the database system",
     ));
   }
-  let (schema_id, table_name_li, view_name_li, sequence_name_li, enum_name_li) = {
+  let (schema_id, schema_owner, table_name_li, view_li, sequence_li, enum_li) = {
     let dir = engine.catalog.dir.borrow();
-    let Some(schema_id) = dir
-      .schema(auth.tenant_id, auth.db_id, name)
-      .map(|schema| schema.schema_id)
-    else {
+    let Some(schema) = dir.schema(auth.tenant_id, auth.db_id, name).cloned() else {
       if stmt.if_exists {
         return Ok(());
       }
@@ -361,6 +433,7 @@ pub(super) async fn drop_schema<B: KvClient>(
         format!("schema \"{name}\" does not exist"),
       ));
     };
+    let schema_id = schema.schema_id;
     if schema_id == DEFAULT_SCHEMA_ID {
       return Err(pg_error(
         SQLSTATE_INSUFFICIENT_PRIVILEGE,
@@ -372,29 +445,36 @@ pub(super) async fn drop_schema<B: KvClient>(
       .filter(|(_, table)| table.meta.schema_id == schema_id)
       .map(|(table_name, _)| table_name.to_owned())
       .collect();
-    let view_name_li: Vec<String> = dir
+    let view_li: Vec<(String, u64)> = dir
       .view_li(auth.tenant_id, auth.db_id)
       .filter(|entry| entry.meta.schema_id == schema_id)
-      .map(|entry| entry.meta.name.as_str().to_owned())
+      .map(|entry| (entry.meta.name.to_string(), u64::from(entry.meta.view_id)))
       .collect();
-    let sequence_name_li: Vec<String> = dir
+    let sequence_li: Vec<(String, u64)> = dir
       .sequence_li(auth.tenant_id, auth.db_id)
       .filter(|entry| entry.meta.schema_id == schema_id)
-      .map(|entry| entry.meta.name.as_str().to_owned())
+      .map(|entry| {
+        (
+          entry.meta.name.to_string(),
+          u64::from(entry.meta.pg_oid.get()),
+        )
+      })
       .collect();
-    let enum_name_li: Vec<String> = dir
+    let enum_li: Vec<(String, u64)> = dir
       .enum_li(auth.tenant_id, auth.db_id)
       .filter(|item| item.schema_id == schema_id)
-      .map(|item| item.name.as_str().to_owned())
+      .map(|item| (item.name.to_string(), u64::from(item.pg_oid)))
       .collect();
     (
       schema_id,
+      schema.owner_role_id,
       table_name_li,
-      view_name_li,
-      sequence_name_li,
-      enum_name_li,
+      view_li,
+      sequence_li,
+      enum_li,
     )
   };
+  require_object_owner(auth, schema_owner, name)?;
   let routine_meta_li =
     engine
       .tier2
@@ -408,9 +488,9 @@ pub(super) async fn drop_schema<B: KvClient>(
     .host
     .c_func_li_in_schema(auth.tenant_id, auth.db_id, schema_id);
   let non_empty = !table_name_li.is_empty()
-    || !view_name_li.is_empty()
-    || !sequence_name_li.is_empty()
-    || !enum_name_li.is_empty()
+    || !view_li.is_empty()
+    || !sequence_li.is_empty()
+    || !enum_li.is_empty()
     || !routine_meta_li.is_empty()
     || !ext_li.is_empty()
     || !c_func_li.is_empty();
@@ -491,15 +571,25 @@ pub(super) async fn drop_schema<B: KvClient>(
       .host
       .take_c_func_meta(auth.tenant_id, auth.db_id, &func_name);
   }
+  for (_, obj_id) in &view_li {
+    purge_obj_acl_and_owner(engine, auth, ObjAclKind::View, *obj_id, budget).await;
+  }
+  for (_, obj_id) in &sequence_li {
+    purge_obj_acl_and_owner(engine, auth, ObjAclKind::Sequence, *obj_id, budget).await;
+  }
+  for (_, obj_id) in &enum_li {
+    purge_obj_acl_and_owner(engine, auth, ObjAclKind::Type, *obj_id, budget).await;
+  }
+  purge_obj_acl_and_owner(engine, auth, ObjAclKind::Schema, schema_id.get(), budget).await;
   {
     let mut dir = engine.catalog.dir.borrow_mut();
-    for view_name in &view_name_li {
+    for (view_name, _) in &view_li {
       dir.drop_view_in(auth.tenant_id, auth.db_id, schema_id, view_name);
     }
-    for sequence_name in &sequence_name_li {
+    for (sequence_name, _) in &sequence_li {
       dir.drop_sequence_in(auth.tenant_id, auth.db_id, schema_id, sequence_name);
     }
-    for enum_name in &enum_name_li {
+    for (enum_name, _) in &enum_li {
       dir.drop_enum_in(auth.tenant_id, auth.db_id, schema_id, enum_name);
     }
     dir.drop_schema(auth.tenant_id, auth.db_id, name);
@@ -543,6 +633,21 @@ pub(super) async fn drop_enum_type<B: KvClient>(
     else {
       return Ok(());
     };
+    let type_owner = effective_obj_owner(
+      engine,
+      auth.tenant_id,
+      auth.db_id,
+      ObjAclKind::Type,
+      u64::from(item.pg_oid),
+      schema_id,
+    )
+    .ok_or_else(|| {
+      PgDiag::new(
+        "3F000",
+        format!("schema of object \"{type_name}\" does not exist"),
+      )
+    })?;
+    require_object_owner(auth, type_owner, &type_name)?;
     let dependent_li: Vec<(SchemaId, String)> = dir
       .table_li(auth.tenant_id, auth.db_id)
       .filter(|(_, table)| {
@@ -621,53 +726,13 @@ pub(super) async fn drop_enum_type<B: KvClient>(
     }
     dir.drop_enum_in(auth.tenant_id, auth.db_id, schema_id, &type_name);
   }
+  purge_obj_acl_and_owner(
+    engine,
+    auth,
+    ObjAclKind::Type,
+    u64::from(item_pg_oid),
+    budget,
+  )
+  .await;
   Ok(())
-}
-
-/// Every single-quoted literal in `text`, in source order.
-#[inline(never)]
-pub(super) fn quoted_text_li(text: &str) -> Vec<String> {
-  let byte_li = text.as_bytes();
-  let mut out = Vec::new();
-  let mut idx = 0;
-  while idx < byte_li.len() {
-    if byte_li[idx] != b'\'' {
-      idx += 1;
-      continue;
-    }
-    idx += 1;
-    let mut value = String::new();
-    while idx < byte_li.len() {
-      if byte_li[idx] == b'\'' {
-        if byte_li.get(idx + 1) == Some(&b'\'') {
-          value.push('\'');
-          idx += 2;
-          continue;
-        }
-        idx += 1;
-        break;
-      }
-      let ch = text[idx..].chars().next().unwrap_or('\0');
-      value.push(ch);
-      idx += ch.len_utf8();
-    }
-    out.push(value);
-  }
-  out
-}
-
-/// Anchor and direction of `ADD VALUE ... BEFORE|AFTER anchor`.
-#[inline(never)]
-pub(super) fn value_anchor(text: &str) -> Option<(String, bool)> {
-  let lower = text.to_ascii_lowercase();
-  let (offset, after) = if let Some(pos) = lower.find(" before ") {
-    (pos + 8, false)
-  } else {
-    let pos = lower.find(" after ")?;
-    (pos + 7, true)
-  };
-  quoted_text_li(text.get(offset..)?)
-    .into_iter()
-    .next()
-    .map(|anchor| (anchor, after))
 }

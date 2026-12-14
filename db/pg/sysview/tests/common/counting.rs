@@ -2,7 +2,7 @@
 
 use core::cell::Cell;
 
-use anydb_base::{DatabaseId, SchemaId, TenantId};
+use anydb_base::{DatabaseId, RoleId, SchemaId, TableId, TenantId};
 use anydb_sysview::{MetaSource, SnapshotSource};
 
 pub struct CountingSource {
@@ -101,9 +101,42 @@ impl MetaSource for CountingSource {
     &self,
     tenant: TenantId,
     db: DatabaseId,
-    table_id: anydb_base::TableId,
+    table_id: TableId,
   ) -> &[anydb_sysview::TableAclEntry] {
     self.inner.table_acl_li(tenant, db, table_id)
+  }
+
+  fn table_acl_grant_li(
+    &self,
+    tenant: TenantId,
+    db: DatabaseId,
+    table_id: TableId,
+  ) -> &[(RoleId, u16, u16, RoleId)] {
+    self.inner.table_acl_grant_li(tenant, db, table_id)
+  }
+
+  fn obj_acl_grant_li(
+    &self,
+    tenant: TenantId,
+    db: DatabaseId,
+    kind: u8,
+    obj_id: u64,
+  ) -> &[(RoleId, u16, u16, RoleId)] {
+    self.inner.obj_acl_grant_li(tenant, db, kind, obj_id)
+  }
+
+  fn has_obj_acl_record(&self, tenant: TenantId, db: DatabaseId, kind: u8, obj_id: u64) -> bool {
+    self.inner.has_obj_acl_record(tenant, db, kind, obj_id)
+  }
+
+  fn obj_owner_id(
+    &self,
+    tenant: TenantId,
+    db: DatabaseId,
+    kind: u8,
+    obj_id: u64,
+  ) -> Option<RoleId> {
+    self.inner.obj_owner_id(tenant, db, kind, obj_id)
   }
 
   fn catalog_epoch(&self, tenant: TenantId, db: DatabaseId) -> u64 {

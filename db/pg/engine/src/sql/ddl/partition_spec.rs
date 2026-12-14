@@ -211,17 +211,3 @@ pub(super) fn parse_bound_value_for(tok: &str, kind: Option<ValueKind>) -> PgRes
   }
   Ok(BoundValue::Value(parse_part_value_for(t, kind)?))
 }
-
-pub(super) fn parse_added_col_name(lower: &str) -> String {
-  let cleaned = lower
-    .trim_start_matches("add column")
-    .trim_start_matches("add")
-    .trim_start()
-    .trim_start_matches("if not exists")
-    .trim();
-  cleaned
-    .split_whitespace()
-    .next()
-    .map(clean_ident)
-    .unwrap_or_default()
-}

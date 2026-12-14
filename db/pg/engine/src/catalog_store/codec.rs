@@ -18,6 +18,10 @@ use anydb_runtime::Result;
 use anydb_trigger::TriggerMeta;
 
 use super::{
+  acl_codec::{
+    decode_obj_acl, decode_obj_owner, decode_table_acl_v2, encode_grant_li, encode_obj_acl_body,
+    encode_obj_owner_body,
+  },
   tier2_codec::{
     decode_fk, decode_part_snapshot, decode_policy_meta, decode_rls_policy, decode_trigger_meta,
     encode_fk, encode_part_snapshot, encode_policy_meta, encode_rls_policy, encode_trigger_meta,
@@ -30,8 +34,8 @@ use super::{
 };
 use crate::{
   engine::{
-    DefaultAclPayload, PublicationEntry, RoleDefaultPayload, SequenceEntry, SubscriptionEntry,
-    TableAclGrant, TableAclPayload, ViewEntry,
+    DefaultAclPayload, ObjAclPayload, ObjOwnerPayload, PublicationEntry, RoleDefaultPayload,
+    SequenceEntry, SubscriptionEntry, TableAclGrant, TableAclPayload, ViewEntry,
   },
   plugin_host::{PersistedCFunc, PersistedExtension},
   tier2::{GinEntrySnapshot, HnswEntrySnapshot, PartEntrySnapshot},
@@ -112,6 +116,9 @@ pub(crate) const EXT_TAG_TABLE_ACL: u8 = 4;
 pub(crate) const EXT_TAG_DEFAULT_ACL: u8 = 5;
 pub(crate) const EXT_TAG_ROLE_DEFAULT_ROLE: u8 = 6;
 pub(crate) const EXT_TAG_DB_ACL_STRICT: u8 = 7;
+pub(crate) const EXT_TAG_TABLE_ACL_V2: u8 = 8;
+pub(crate) const EXT_TAG_OBJ_ACL: u8 = 9;
+pub(crate) const EXT_TAG_OBJ_OWNER: u8 = 10;
 
 /// Embedded per-table extension facts stored in `TableExt::Pg`.
 #[derive(Default)]
@@ -146,6 +153,8 @@ pub(crate) enum DecodedExtPayload {
     owner_role_id: Option<RoleId>,
   },
   TableAcl(TableAclPayload),
+  ObjAcl(ObjAclPayload),
+  ObjOwner(ObjOwnerPayload),
   DefaultAcl(DefaultAclPayload),
   RoleDefaultRole(RoleDefaultPayload),
   DbAclStrict,
@@ -613,15 +622,27 @@ pub(crate) fn encode_routine_payload(src: &str, owner_role_id: Option<RoleId>) -
 }
 
 pub(crate) fn encode_table_acl_payload(acl: &TableAclPayload) -> Vec<u8> {
-  let mut w = Vec::with_capacity(10 + acl.grant_li.len() * 12);
+  let mut w = Vec::with_capacity(14 + acl.grant_li.len() * 24);
   w.push(PAYLOAD_VER);
-  w.push(EXT_TAG_TABLE_ACL);
+  w.push(EXT_TAG_TABLE_ACL_V2);
   put_u64(&mut w, acl.table_id.get());
-  put_len(&mut w, acl.grant_li.len());
-  for grant in &acl.grant_li {
-    put_u64(&mut w, grant.role_id.get());
-    put_u32(&mut w, u32::from(grant.bits));
-  }
+  encode_grant_li(&mut w, &acl.grant_li);
+  w
+}
+
+pub(crate) fn encode_obj_acl_payload(acl: &ObjAclPayload) -> Vec<u8> {
+  let mut w = Vec::with_capacity(15 + acl.grant_li.len() * 24);
+  w.push(PAYLOAD_VER);
+  w.push(EXT_TAG_OBJ_ACL);
+  encode_obj_acl_body(&mut w, acl);
+  w
+}
+
+pub(crate) fn encode_obj_owner_payload(owner: &ObjOwnerPayload) -> Vec<u8> {
+  let mut w = Vec::with_capacity(19);
+  w.push(PAYLOAD_VER);
+  w.push(EXT_TAG_OBJ_OWNER);
+  encode_obj_owner_body(&mut w, owner);
   w
 }
 
@@ -703,10 +724,15 @@ pub(crate) fn decode_ext_payload(obj: &MetaObject) -> Result<DecodedExtPayload> 
         grant_li.push(TableAclGrant {
           role_id: RoleId::new(r.u64()?),
           bits: u16::try_from(r.u32()?).map_err(|_| corrupt("invalid table acl bits"))?,
+          grant_option_bits: 0,
+          grantor: RoleId::new(0),
         });
       }
       DecodedExtPayload::TableAcl(TableAclPayload { table_id, grant_li })
     }
+    EXT_TAG_TABLE_ACL_V2 => DecodedExtPayload::TableAcl(decode_table_acl_v2(&mut r)?),
+    EXT_TAG_OBJ_ACL => DecodedExtPayload::ObjAcl(decode_obj_acl(&mut r)?),
+    EXT_TAG_OBJ_OWNER => DecodedExtPayload::ObjOwner(decode_obj_owner(&mut r)?),
     EXT_TAG_DEFAULT_ACL => {
       let owner_id = RoleId::new(r.u64()?);
       let schema_id = SchemaId::new(r.u64()?);

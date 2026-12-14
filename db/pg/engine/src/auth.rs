@@ -11,7 +11,7 @@ use std::{io, rc::Rc};
 
 use anydb_base::{
   AuthCredential, DatabaseId, EngineKind, Error as BaseError, LeaseOwnerId, RoleId, RoleScope,
-  TenantId, TimeoutBudget,
+  TenantId, TimeoutBudget, Tso,
 };
 use anydb_catalog::{DatabaseMeta, Error as CatalogError};
 use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq, SessionIdentity};
@@ -32,7 +32,11 @@ use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashSet, HashSetExt};
 
-use crate::{engine::EngineCtx, sql::exec_bridge::engine_diag};
+use crate::{
+  catalog_store,
+  engine::{EngineCtx, ObjAclKind, ObjAclTarget, PRIV_DB_CONNECT, PUBLIC_ROLE_ID},
+  sql::exec_bridge::engine_diag,
+};
 
 /// Tenant snapshots one worker core keeps resident.
 const DEFAULT_TENANT_CACHE_CAP: usize = 1_024;
@@ -209,6 +213,25 @@ impl<B: KvClient> EngineCtx<B> {
     let role_li = store.list_role_li(tenant_id, budget).await?;
     let role_member_li = store.list_role_member_li(tenant_id, budget).await?;
     let database_li = self.catalog.kv.list_database_li(tenant_id, budget).await?;
+    let tso = self.kv_backend().tso().await?;
+    let (_, db_acl_li) =
+      catalog_store::load_tenant_acl_li_at(&self.catalog.kv, tenant_id, Tso(tso), budget).await?;
+    {
+      let mut acl = self.catalog.acl.borrow_mut();
+      for entry in &db_acl_li {
+        let db_id = DatabaseId::new(entry.obj_id);
+        acl.set_obj_acl(
+          ObjAclTarget {
+            tenant_id,
+            db_id,
+            kind: ObjAclKind::Database,
+            obj_id: entry.obj_id,
+          },
+          &entry.grant_li,
+          true,
+        );
+      }
+    }
     let db_by_name = database_li
       .iter()
       .enumerate()
@@ -260,6 +283,15 @@ impl<B: KvClient> EngineCtx<B> {
           .entry(db_id)
           .or_default()
           .insert(role.role_id);
+      }
+    }
+    for entry in &db_acl_li {
+      let db_id = DatabaseId::new(entry.obj_id);
+      let set = pg_db_grant_map.entry(db_id).or_default();
+      for grant in &entry.grant_li {
+        if grant.bits & PRIV_DB_CONNECT != 0 {
+          set.insert(grant.role_id);
+        }
       }
     }
     let snapshot = Rc::new(TenantSnapshot {
@@ -436,6 +468,9 @@ fn role_can_access_db(
     .pg_db_grant_map
     .get(&database.db_id)
     .unwrap_or(&empty);
+  if granted.contains(&role.role_id) || granted.contains(&PUBLIC_ROLE_ID) {
+    return true;
+  }
   let mut visited: HashSet<RoleId> = HashSet::new();
   let mut queue = vec![role.role_id];
   visited.insert(role.role_id);

@@ -1,7 +1,5 @@
 //! AST name, option and column-type parsing helpers.
 
-use anydb_kv::KvClient;
-
 use super::{super::sql_type::strip_array_suffix, context::node_list_part_li, prelude::*};
 
 /// Resolves one plugin type and enforces its schema qualifier rules.
@@ -167,53 +165,8 @@ pub(super) fn collect_pub_table_name_li(arena: &AstArena<'_>, list: NodeList) ->
   out
 }
 
-pub(super) fn extract_add_col_type<'a>(lower: &'a str, col_name: &str) -> &'a str {
-  let mut rest = lower.trim_start();
-  if let Some(after_add) = rest.strip_prefix("add")
-    && after_add.starts_with(char::is_whitespace)
-  {
-    rest = after_add.trim_start();
-  }
-  if let Some(after_col) = rest.strip_prefix("column")
-    && after_col.starts_with(char::is_whitespace)
-  {
-    rest = after_col.trim_start();
-  }
-  let col_lower = col_name.to_ascii_lowercase();
-  if let Some(after_name) = rest.strip_prefix(&col_lower)
-    && after_name.starts_with(char::is_whitespace)
-  {
-    rest = after_name.trim_start();
-  } else if let Some(after_quoted) = rest
-    .strip_prefix(&format!("\"{col_lower}\""))
-    .filter(|tail| tail.starts_with(char::is_whitespace))
-  {
-    rest = after_quoted.trim_start();
-  }
-  let mut end = rest.len();
-  for kw in [
-    " not ",
-    " null",
-    " default ",
-    " primary ",
-    " unique",
-    " check",
-    " references ",
-    " generated ",
-    " constraint ",
-  ] {
-    if let Some(idx) = rest.find(kw) {
-      end = end.min(idx);
-    }
-  }
-  rest[..end].trim()
-}
-
 /// Resolved column type: base type, array element type and serial flag.
 pub(super) type ColumnType = (SqlType, Option<SqlType>, bool);
-
-/// Resolved declared type: base type, array element type and catalog enum OID.
-pub(super) type DeclaredType = (SqlType, Option<SqlType>, Option<u32>);
 
 pub(super) fn column_type(
   arena: &AstArena<'_>,
@@ -294,36 +247,4 @@ pub(super) fn parse_catalog_type_part(raw: &str) -> Option<(Vec<&str>, bool)> {
     .map(|part| part.trim().trim_matches('"'))
     .collect();
   Some((part_li, is_array))
-}
-
-/// Resolves one raw declared type through catalog enums and plugin types.
-///
-/// Only a whitespace-free type body may match a catalog enum or a plugin type;
-/// everything else falls through to the static built-in map. An array marker
-/// keeps a catalog enum as `anyarray` of text and a plugin type as `anyarray`
-/// of its base type.
-pub(super) fn resolve_declared_type<B: KvClient>(
-  engine: &EngineCtx<B>,
-  resolve_enum: &impl Fn(&[&str]) -> Option<u32>,
-  type_src: &str,
-) -> PgResult<DeclaredType> {
-  let raw = type_src.trim();
-  if let Some((part_li, is_array)) = parse_catalog_type_part(raw) {
-    if let Some(oid) = resolve_enum(&part_li) {
-      return Ok(if is_array {
-        (SqlType::AnyArray, Some(SqlType::Text), Some(oid))
-      } else {
-        (SqlType::Text, None, Some(oid))
-      });
-    }
-    if let Some(base_ty) = plugin_base_type(&engine.plugin.reg.borrow(), &part_li) {
-      return Ok(if is_array {
-        (SqlType::AnyArray, Some(base_ty), None)
-      } else {
-        (base_ty, None, None)
-      });
-    }
-  }
-  let (ty, elem) = resolve_type_and_elem(raw)?;
-  Ok((ty, elem, None))
 }

@@ -1,6 +1,7 @@
 //! Object-level persistence and per-database lazy loading over `anydb_catalog`.
 
 mod acl;
+mod acl_codec;
 mod codec;
 mod load;
 mod matview;
@@ -24,8 +25,9 @@ use self::codec::{
 };
 pub(crate) use self::{
   acl::{
-    delete_table_acl_li, persist_db_acl_strict, persist_default_acl, persist_role_default_role,
-    persist_table_acl,
+    delete_obj_acl, delete_obj_owner, delete_table_acl_li, load_tenant_acl_li_at,
+    persist_db_acl_strict, persist_default_acl, persist_obj_acl, persist_obj_owner,
+    persist_role_default_role, persist_table_acl,
   },
   codec::{
     decode_gin_kind_raw, decode_hnsw_kind_raw, encode_gin_kind_raw, encode_hnsw_kind_raw,

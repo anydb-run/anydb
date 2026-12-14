@@ -9,6 +9,7 @@ use hio_sync::AbortToken;
 
 use super::{prelude::*, *};
 use crate::{
+  engine::{EngineCtx, ObjAclKind},
   pl_host::{SpiCache, SqlUdfEval, SqlUdfReq, UdfHook, build_udf_def},
   tier2::{execute_grantee_li, pl_ret_oid_cached},
 };
@@ -498,15 +499,63 @@ pub(super) fn build_snapshot_source<B: KvClient>(
         .or_insert_with(|| name.to_string());
     }
   }
-  // `has_table_privilege` reads explicit grants from the source, so every
-  // resident ACL entry of the session database must be mirrored into it.
+  // `has_*_privilege` reads explicit grants and object owners from the source,
+  // so every resident ACL and owner entry of the session database must be
+  // mirrored into it.
   {
     let acl = engine.catalog.acl.borrow();
     for table in &catalog.table_li {
-      let entries = acl.table_acl_entry_li(auth.tenant_id, auth.db_id, table.meta.table_id);
-      for (role_id, bits) in entries {
-        source.push_table_acl(auth.db_id, table.meta.table_id, role_id, bits);
+      for grant in acl.table_acl_grant_li(auth.tenant_id, auth.db_id, table.meta.table_id) {
+        source.push_table_acl_grant(
+          auth.db_id,
+          table.meta.table_id,
+          (
+            grant.role_id,
+            grant.bits,
+            grant.grant_option_bits,
+            grant.grantor,
+          ),
+        );
       }
+    }
+    for db in &catalog.db_li {
+      for grant in acl.obj_acl_grant_li(
+        auth.tenant_id,
+        db.db_id,
+        ObjAclKind::Database,
+        db.db_id.get(),
+      ) {
+        source.push_obj_acl_grant(
+          db.db_id,
+          ObjAclKind::Database.tag(),
+          db.db_id.get(),
+          (
+            grant.role_id,
+            grant.bits,
+            grant.grant_option_bits,
+            grant.grantor,
+          ),
+        );
+      }
+    }
+    for item in acl.db_obj_acl_li(auth.tenant_id, auth.db_id) {
+      source.mark_obj_acl_explicit(auth.db_id, item.kind.tag(), item.obj_id);
+      for grant in item.grant_li {
+        source.push_obj_acl_grant(
+          auth.db_id,
+          item.kind.tag(),
+          item.obj_id,
+          (
+            grant.role_id,
+            grant.bits,
+            grant.grant_option_bits,
+            grant.grantor,
+          ),
+        );
+      }
+    }
+    for item in acl.db_obj_owner_li(auth.tenant_id, auth.db_id) {
+      source.set_obj_owner(auth.db_id, item.kind.tag(), item.obj_id, item.owner_role_id);
     }
   }
   source
@@ -644,7 +693,8 @@ pub(crate) fn build_sys_host_for_part<B: KvClient>(req: PartSysHostReq<'_, B>) -
     PgSysViewProvider::new(sys_ctx, source),
     UnavailableAdvisory,
     UnavailableRefill,
-  );
+  )
+  .with_acl_strict(engine.db_acl_strict(auth.tenant_id, auth.db_id));
   // Plugin `set_config` calls inside a synchronous routine body stage through
   // the owning session exactly like executor-hosted calls.
   provider.guc_update_li = guc_update_li.clone();
@@ -690,7 +740,8 @@ pub(super) fn build_sys_host_with_pl<B: KvClient>(
     spi_cache,
     advisory_call,
     sequence_refill,
-  );
+  )
+  .with_acl_strict(ctx.engine.db_acl_strict(ctx.auth.tenant_id, ctx.auth.db_id));
   let host = SysEvalHost::new(provider)
     .with_plugin_reg(plugin_reg)
     .with_abort(ctx.abort.clone())

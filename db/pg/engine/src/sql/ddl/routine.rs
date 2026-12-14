@@ -13,7 +13,7 @@ use super::{
 };
 #[cfg(feature = "pg_abi")]
 use crate::plugin_txn::revert_plugin_undo;
-use crate::tier2::{drop_acl, ensure_default_acl, require_routine_owner, role_inherits_owner};
+use crate::tier2::{drop_acl, ensure_default_acl, require_routine_owner};
 
 mod resolve;
 
@@ -124,35 +124,15 @@ fn resolve_catalog_type_text<B: KvClient>(
   })
 }
 
-/// Requires the caller to hold schema creation privileges (`owner` or superuser).
+/// Requires the caller to hold schema creation privileges (`owner`, `CREATE`, or superuser).
 pub(crate) async fn require_schema_create<B: KvClient>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   schema_id: SchemaId,
-  schema_name: &str,
+  _schema_name: &str,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  if auth.is_superuser {
-    return Ok(());
-  }
-  let owner_id = engine
-    .catalog
-    .dir
-    .borrow()
-    .schema_by_id(auth.tenant_id, auth.db_id, schema_id)
-    .map(|schema| schema.owner_role_id);
-  if owner_id == Some(auth.role_id) {
-    return Ok(());
-  }
-  if let Some(owner_id) = owner_id
-    && role_inherits_owner(engine, auth, owner_id, budget).await?
-  {
-    return Ok(());
-  }
-  Err(pg_error(
-    SQLSTATE_INSUFFICIENT_PRIVILEGE,
-    format!("permission denied for schema {schema_name}"),
-  ))
+  super::acl_object::require_schema_create_strict(engine, auth, schema_id, budget).await
 }
 
 /// Requires caller ownership before `CREATE OR REPLACE` overwrites an existing routine.
@@ -239,13 +219,14 @@ async fn require_schema_owner<B: KvClient>(
   schema_id: SchemaId,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  let schema_name = engine
+  let exists = engine
     .catalog
     .dir
     .borrow()
     .schema_by_id(auth.tenant_id, auth.db_id, schema_id)
-    .map(|schema| schema.name.to_string())
-    .ok_or_else(|| {
+    .is_some();
+  if !exists {
+    return Err(
       PgDiag::new(
         SQLSTATE_OBJECT_NOT_IN_PREREQUISITE_STATE,
         format!(
@@ -253,8 +234,10 @@ async fn require_schema_owner<B: KvClient>(
           schema_id.get()
         ),
       )
-    })?;
-  require_schema_create(engine, auth, schema_id, &schema_name, budget).await
+      .into(),
+    );
+  }
+  super::acl_object::require_schema_owner_strict(engine, auth, schema_id, budget).await
 }
 
 pub(super) async fn exec_drop_function<B: KvClient>(

@@ -10,12 +10,15 @@ use anydb_fts_core::{TsVector, parse_or_tokenize_vector};
 use anydb_kv::KvClient;
 
 use super::{
+  acl_object::{effective_obj_owner, require_schema_create_acl},
+  acl_owner_to::{persist_non_table_owner, require_object_owner},
   context::{node_list_part_li, resolve_create_schema},
   matview_host::EmbedMatViewHost,
   parse_util::collect_ident_list,
   prelude::*,
   storage::{drop_one_table_in, rebind_ext_after_truncate},
 };
+use crate::engine::ObjAclKind;
 
 pub(super) struct CreateViewReq<'a, B: KvClient> {
   pub(super) engine: &'a EngineCtx<B>,
@@ -52,6 +55,22 @@ pub(super) async fn exec_create_view<B: KvClient>(args: CreateViewReq<'_, B>) ->
     .borrow()
     .view_in(auth.tenant_id, auth.db_id, schema_id, &name)
     .cloned();
+  if let Some(prev) = &existing
+    && replace
+  {
+    let owner = effective_obj_owner(
+      engine,
+      auth.tenant_id,
+      auth.db_id,
+      ObjAclKind::View,
+      u64::from(prev.meta.view_id),
+      schema_id,
+    )
+    .unwrap_or(RoleId::new(0));
+    require_object_owner(auth, owner, &name)?;
+  } else {
+    require_schema_create_acl(engine, auth, schema_id, budget).await?;
+  }
   // Check live catalog rows as well, so two nodes creating the same view
   // without a reload first still detect the conflict.
   let live_view_li = engine
@@ -253,6 +272,17 @@ pub(super) async fn exec_create_view<B: KvClient>(args: CreateViewReq<'_, B>) ->
     .dir
     .borrow_mut()
     .insert_view(auth.tenant_id, auth.db_id, entry);
+  if existing.is_none() {
+    persist_non_table_owner(
+      engine,
+      auth,
+      ObjAclKind::View,
+      u64::from(view_id),
+      auth.role_id,
+      budget,
+    )
+    .await?;
+  }
 
   if def.materialized && with_data && !query_sql.is_empty() {
     exec_refresh_matview(RefreshMatViewReq {

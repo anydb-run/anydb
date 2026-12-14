@@ -1,6 +1,7 @@
 //! Per-core engine wiring: catalog, auto-increment cache and executor state.
 
 mod acl;
+mod acl_types;
 mod catalog_view;
 mod directory;
 mod directory_db;
@@ -23,10 +24,14 @@ use std::{
   time::Instant,
 };
 
-pub(crate) use acl::{
-  DefaultAclKey, DefaultAclPayload, LoadedAclState, PRIV_ALL_TABLE, PRIV_DELETE, PRIV_INSERT,
-  PRIV_REFERENCES, PRIV_SELECT, PRIV_TRIGGER, PRIV_TRUNCATE, PRIV_UPDATE, PUBLIC_ROLE_ID,
-  PgAclState, RoleDefaultPayload, TableAclGrant, TableAclPayload,
+pub(crate) use acl::PgAclState;
+pub(crate) use acl_types::{
+  DefaultAclKey, DefaultAclPayload, LoadedAclState, ObjAclKind, ObjAclPayload, ObjAclTarget,
+  ObjOwnerPayload, PRIV_ALL_TABLE, PRIV_DB_ALL, PRIV_DB_CONNECT, PRIV_DB_CREATE, PRIV_DB_TEMP,
+  PRIV_DELETE, PRIV_INSERT, PRIV_REFERENCES, PRIV_SCHEMA_ALL, PRIV_SCHEMA_CREATE,
+  PRIV_SCHEMA_USAGE, PRIV_SELECT, PRIV_SEQ_ALL, PRIV_SEQ_SELECT, PRIV_SEQ_UPDATE, PRIV_SEQ_USAGE,
+  PRIV_TRIGGER, PRIV_TRUNCATE, PRIV_TYPE_ALL, PRIV_TYPE_USAGE, PRIV_UPDATE, PUBLIC_ROLE_ID,
+  RoleDefaultPayload, TableAclGrant, TableAclPayload,
 };
 use anydb_autoid::{
   AutoIdErr, AutoIdKey, AutoIdKind, BoundedAutoIdCache, SysIdAllocator, TiKvAutoIdStore,
@@ -163,7 +168,7 @@ pub struct SequenceEntry {
   pub called: bool,
 }
 
-/// One incremental privilege update of a single role on one table.
+/// One incremental privilege update of a single role on one object.
 ///
 /// The catalog applies it to the latest committed bitmap, so concurrent
 /// `GRANT`/`REVOKE` statements compose instead of overwriting each other.
@@ -171,10 +176,18 @@ pub struct SequenceEntry {
 pub(crate) struct TableAclDelta {
   /// Updated grantee.
   pub role_id: RoleId,
+  /// Role that issued this grant or revocation.
+  pub grantor: RoleId,
   /// Privilege bits to add.
   pub grant_bits: u16,
+  /// Grant-option bits to add.
+  pub grant_option_bits: u16,
   /// Privilege bits to remove.
   pub revoke_bits: u16,
+  /// Grant-option bits to remove without revoking the base privilege.
+  pub revoke_grant_option_bits: u16,
+  /// Whether a revocation by owner/superuser applies across all grantors.
+  pub match_any_grantor: bool,
 }
 
 /// One write of a table's single ACL record.
@@ -184,6 +197,11 @@ pub(crate) enum TableAclUpdate {
   Full(Vec<TableAclGrant>),
   /// Per-role bit merges applied against the latest stored bitmap.
   DeltaList(Vec<TableAclDelta>),
+  /// Seeds `seed_li` when no record exists yet, then applies `delta_li`.
+  SeedAndDelta {
+    seed_li: Vec<TableAclGrant>,
+    delta_li: Vec<TableAclDelta>,
+  },
 }
 
 /// Logical replication publication registered in one database.

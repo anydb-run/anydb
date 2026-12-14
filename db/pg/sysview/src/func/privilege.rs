@@ -1,16 +1,18 @@
 //! Object privilege, updatability and comment introspection functions.
 
-use anydb_base::{RoleId, RoleScope};
+use anydb_base::{RoleId, RoleScope, TenantId};
 use anydb_catalog::DatabaseMeta;
-use anydb_plan::SchemaMeta;
-use anydb_tenant::TenantRole;
+use anydb_plan::{SchemaMeta, TableSnapshot, ViewMeta};
 
 use super::*;
 use crate::{
   scan::rewrite::view_base_table,
   source::{
-    PRIV_ALL, PRIV_COLUMN_ALL, PRIV_DELETE, PRIV_INSERT, PRIV_REFERENCES, PRIV_SELECT,
-    PRIV_TRIGGER, PRIV_TRUNCATE, PRIV_UPDATE,
+    OBJ_ACL_DB, OBJ_ACL_SCHEMA, OBJ_ACL_SEQUENCE, OBJ_ACL_VIEW, PRIV_ALL, PRIV_COLUMN_ALL,
+    PRIV_DB_ALL, PRIV_DB_CONNECT, PRIV_DB_CREATE, PRIV_DB_TEMP, PRIV_DELETE, PRIV_INSERT,
+    PRIV_REFERENCES, PRIV_SCHEMA_ALL, PRIV_SCHEMA_CREATE, PRIV_SCHEMA_USAGE, PRIV_SELECT,
+    PRIV_SEQ_ALL, PRIV_SEQ_SELECT, PRIV_SEQ_UPDATE, PRIV_SEQ_USAGE, PRIV_TRIGGER, PRIV_TRUNCATE,
+    PRIV_UPDATE, TableAclGrantEntry,
   },
 };
 
@@ -50,7 +52,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         "has_database_privilege" => self.database_privilege(object_arg, &subject, &token_li),
         "has_schema_privilege" => self.schema_privilege(object_arg, &subject, &token_li),
         "has_function_privilege" => self.function_privilege(object_arg, &subject, &token_li),
-        "has_sequence_privilege" => self.sequence_privilege(object_arg, &subject),
+        "has_sequence_privilege" => self.sequence_privilege(object_arg, &subject, &token_li),
         "has_parameter_privilege" => self.parameter_privilege(object_arg, &token_li),
         _ => false,
       }
@@ -110,31 +112,28 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     function: &str,
     arg_li: &[OwnedDatum],
   ) -> Result<OwnedDatum> {
-    let oid = match arg_li.first() {
-      Some(OwnedDatum::Text(text)) => text.as_str().trim().parse::<u32>().ok(),
-      Some(other) => datum::as_i64(other).and_then(|raw| u32::try_from(raw).ok()),
-      None => None,
-    };
-    let Some(oid) = oid.filter(|oid| *oid != 0) else {
+    let Some(oid) = arg_li
+      .first()
+      .and_then(|v| match v {
+        OwnedDatum::Text(text) => text.as_str().trim().parse::<u32>().ok(),
+        other => as_oid(other),
+      })
+      .filter(|oid| *oid != 0)
+    else {
       return Ok(OwnedDatum::Null);
     };
-    match function {
-      // Column, schema, routine and shared-object comments have no persisted
-      // storage in the catalog model; only installed extensions carry a
-      // manifest comment, which `obj_description` serves.
-      "col_description" | "shobj_description" => Ok(OwnedDatum::Null),
-      _ => {
-        let catalog = arg_li.get(1).and_then(datum::as_text);
-        if catalog.is_some_and(|name| !name.eq_ignore_ascii_case("pg_extension")) {
-          return Ok(OwnedDatum::Null);
-        }
-        Ok(
-          self
-            .extension_comment(oid)
-            .map_or(OwnedDatum::Null, datum::text),
-        )
-      }
+    if matches!(function, "col_description" | "shobj_description") {
+      return Ok(OwnedDatum::Null);
     }
+    let catalog = arg_li.get(1).and_then(datum::as_text);
+    if catalog.is_some_and(|name| !name.eq_ignore_ascii_case("pg_extension")) {
+      return Ok(OwnedDatum::Null);
+    }
+    Ok(
+      self
+        .extension_comment(oid)
+        .map_or(OwnedDatum::Null, datum::text),
+    )
   }
 
   /// Comment recorded by the manifest of the installed extension `oid`.
@@ -161,42 +160,33 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
 
   /// Resolves the ACL subject, defaulting to the session role.
   pub(super) fn privilege_subject(&self, arg: Option<&OwnedDatum>) -> Result<PrivilegeSubject> {
-    let session = PrivilegeSubject {
-      role_id: self.ctx.session.role_id.get(),
-      name: self.ctx.session.user_name.clone(),
-      superuser: self.ctx.session.is_superuser,
-    };
     let Some(arg) = arg else {
-      return Ok(session);
+      return Ok(PrivilegeSubject {
+        role_id: self.ctx.session.role_id.get(),
+        name: self.ctx.session.user_name.clone(),
+        superuser: self.ctx.session.is_superuser,
+      });
     };
-    match arg {
-      OwnedDatum::Text(name) => {
-        let role = self
-          .source
-          .role_li(self.tenant())
-          .iter()
-          .find(|role| role.name.as_str().eq_ignore_ascii_case(name.as_str()))
-          .ok_or_else(|| Error::NotFound(String::from("role")))?;
-        Ok(PrivilegeSubject {
-          role_id: role.role_id.get(),
-          name: role.name.to_string(),
-          superuser: role.scope == RoleScope::ClusterSuperuser,
-        })
-      }
+    let role = match arg {
+      OwnedDatum::Text(name) => self
+        .source
+        .role_li(self.tenant())
+        .iter()
+        .find(|role| role.name.as_str().eq_ignore_ascii_case(name.as_str()))
+        .cloned(),
       other => {
         let oid = datum::as_i64(other)
           .and_then(|raw| u32::try_from(raw).ok())
           .ok_or_else(|| invalid("has_privilege", "role is not an OID or name"))?;
-        let role = self
-          .find_in_scope(|tenant, _| self.source.role_by_oid(tenant, oid))
-          .ok_or_else(|| Error::NotFound(String::from("role")))?;
-        Ok(PrivilegeSubject {
-          role_id: role.role_id.get(),
-          name: role.name.to_string(),
-          superuser: role.scope == RoleScope::ClusterSuperuser,
-        })
+        self.find_in_scope(|tenant, _| self.source.role_by_oid(tenant, oid))
       }
     }
+    .ok_or_else(|| Error::NotFound(String::from("role")))?;
+    Ok(PrivilegeSubject {
+      role_id: role.role_id.get(),
+      name: role.name.to_string(),
+      superuser: role.scope == RoleScope::ClusterSuperuser,
+    })
   }
 
   fn database_privilege(
@@ -209,42 +199,70 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       return false;
     };
     let owner = meta.owner_role_id.get() == subject.role_id;
+    if owner {
+      return true;
+    }
+    let tenant = self.tenant();
+    let acl = self
+      .source
+      .obj_acl_grant_li(tenant, meta.db_id, OBJ_ACL_DB, meta.db_id.get());
     token_li.iter().any(|token| match token.as_str() {
-      // The connect matrix mirrors the login check: `datallowconn` gates
-      // every role, and a non-owner needs a tenant-wide scope, the database
-      // boundary grant, or inheritance of a role that holds either or is
-      // the database owner.
-      "connect" | "temporary" | "temp" => {
-        meta.allow_connections && (owner || self.connect_role_reaches(&meta, subject))
+      "connect" => meta.allow_connections && self.connect_role_reaches(&meta, subject),
+      "temporary" | "temp" => {
+        meta.allow_connections
+          && (self.connect_role_reaches(&meta, subject)
+            || self.acl_grants_bit(tenant, subject, acl, PRIV_DB_TEMP))
       }
-      _ => owner,
+      "create" => self.acl_grants_bit(tenant, subject, acl, PRIV_DB_CREATE),
+      "all" => {
+        (meta.allow_connections && self.connect_role_reaches(&meta, subject))
+          || self.acl_grants_bit(tenant, subject, acl, PRIV_DB_ALL)
+      }
+      _ => false,
     })
   }
 
-  /// Whether the subject reaches `meta` through a role boundary, a scope or
-  /// ownership on its inheritance chain.
+  /// Whether the subject reaches `meta` through a direct tenant-wide scope,
+  /// a home-database boundary, an explicit database `CONNECT` grant, or
+  /// ownership, or through a role on its inheritance chain that holds a
+  /// boundary grant, an explicit `CONNECT` grant, or database ownership.
   ///
-  /// This mirrors the engine login check: the chain may stop at the database
-  /// owner role just like at a boundary grant or a tenant-wide scope.
+  /// This mirrors the engine login check: tenant-wide `TenantAdmin` and
+  /// `ClusterSuperuser` scopes apply only to the direct subject, whereas the
+  /// inheritance chain recognizes only `{boundary grant, CONNECT grant, db owner}`.
   fn connect_role_reaches(&self, meta: &DatabaseMeta, subject: &PrivilegeSubject) -> bool {
     let tenant = self.tenant();
-    let reaches = |role: &TenantRole| {
-      matches!(
-        role.scope,
-        RoleScope::TenantAdmin | RoleScope::ClusterSuperuser
-      ) || role.allowed_db_id == Some(meta.db_id)
-        || role.role_id == meta.owner_role_id
+    let db_acl = self
+      .source
+      .obj_acl_grant_li(tenant, meta.db_id, OBJ_ACL_DB, meta.db_id.get());
+    let has_db_connect = |role_id: RoleId| {
+      db_acl
+        .iter()
+        .any(|(grantee, bits, ..)| *grantee == role_id && bits & PRIV_DB_CONNECT != 0)
     };
+    if has_db_connect(RoleId::new(PUBLIC_ROLE_ID)) {
+      return true;
+    }
     if self
       .source
       .role_by_id(tenant, RoleId::new(subject.role_id))
-      .is_some_and(|role| reaches(&role))
+      .is_some_and(|role| {
+        matches!(
+          role.scope,
+          RoleScope::TenantAdmin | RoleScope::ClusterSuperuser
+        ) || role.allowed_db_id == Some(meta.db_id)
+          || role.role_id == meta.owner_role_id
+          || has_db_connect(role.role_id)
+      })
     {
       return true;
     }
     let pair_li = self.source.role_member_li(tenant);
     self.source.role_li(tenant).iter().any(|role| {
-      reaches(role) && inherits_role(pair_li, subject.name.as_str(), role.name.as_str())
+      (role.allowed_db_id == Some(meta.db_id)
+        || role.role_id == meta.owner_role_id
+        || has_db_connect(role.role_id))
+        && inherits_role(pair_li, subject.name.as_str(), role.name.as_str())
     })
   }
 
@@ -260,16 +278,33 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     let Some(meta) = self.schema_meta(schema_id) else {
       return false;
     };
-    if meta.owner_role_id.get() == subject.role_id {
+    let tenant = self.tenant();
+    let db = self.db();
+    let pair_li = self.source.role_member_li(tenant);
+    if self.role_matches_owner(tenant, subject, meta.owner_role_id, pair_li) {
       return true;
     }
-    let public_usage = matches!(
-      meta.name.as_str(),
-      "public" | PG_CATALOG | INFORMATION_SCHEMA
-    );
-    token_li
-      .iter()
-      .any(|token| token == "usage" && public_usage)
+    let acl = self
+      .source
+      .obj_acl_grant_li(tenant, db, OBJ_ACL_SCHEMA, schema_id.get());
+    let explicit = self
+      .source
+      .has_obj_acl_record(tenant, db, OBJ_ACL_SCHEMA, schema_id.get());
+    let default_public_usage = !explicit
+      && matches!(
+        meta.name.as_str(),
+        "public" | PG_CATALOG | INFORMATION_SCHEMA
+      );
+    token_li.iter().any(|token| {
+      let bit = match token.as_str() {
+        "usage" => PRIV_SCHEMA_USAGE,
+        "create" => PRIV_SCHEMA_CREATE,
+        "all" => PRIV_SCHEMA_ALL,
+        _ => 0,
+      };
+      (bit & PRIV_SCHEMA_USAGE != 0 && default_public_usage)
+        || (bit != 0 && self.acl_grants_bit(tenant, subject, acl, bit))
+    })
   }
 
   /// Directory schema row, including the synthetic catalog schemas.
@@ -325,25 +360,13 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     }) else {
       return false;
     };
-    // An empty grantee list is the fully revoked ACL: no entry grants
-    // anything. `PUBLIC` must be recorded as an explicit grantee instead.
     if routine.execute_grantee_li.is_empty() {
       return false;
-    }
-    if routine
-      .execute_grantee_li
-      .iter()
-      .any(|role_id| role_id.get() == PUBLIC_ROLE_ID || role_id.get() == subject.role_id)
-    {
-      return true;
     }
     let tenant = self.tenant();
     let pair_li = self.source.role_member_li(tenant);
     routine.execute_grantee_li.iter().any(|role_id| {
-      self
-        .source
-        .role_by_id(tenant, *role_id)
-        .is_some_and(|role| inherits_role(pair_li, subject.name.as_str(), role.name.as_str()))
+      role_id.get() == PUBLIC_ROLE_ID || self.role_matches_owner(tenant, subject, *role_id, pair_li)
     })
   }
 
@@ -361,33 +384,52 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         .is_some()
   }
 
-  /// Checks one sequence privilege against the sequence's own ACL domain.
-  ///
-  /// The catalog records no per-sequence grants, so the only holders are the
-  /// roles on the sequence's ownership chain: its schema owner, falling back
-  /// to the database owner, reached directly or through inheritance.
-  fn sequence_privilege(&self, object: &OwnedDatum, subject: &PrivilegeSubject) -> bool {
-    let Some((schema_id, _)) = self.sequence_object(object) else {
+  /// Checks one sequence privilege against the sequence owner and explicit ACL.
+  fn sequence_privilege(
+    &self,
+    object: &OwnedDatum,
+    subject: &PrivilegeSubject,
+    token_li: &[String],
+  ) -> bool {
+    let Some((schema_id, name)) = self.sequence_object(object) else {
       return false;
     };
     let scope = Scope {
       tenant: self.tenant(),
       db: self.db(),
     };
-    let Some(owner_id) = schema_owner_id(self.source, scope, schema_id) else {
-      return false;
-    };
-    if owner_id.get() == subject.role_id {
+    let seq_oid = self.sequence_pg_oid(scope, schema_id, &name);
+    let owner_id = seq_oid
+      .and_then(|oid| {
+        self
+          .source
+          .obj_owner_id(scope.tenant, scope.db, OBJ_ACL_SEQUENCE, oid)
+      })
+      .or_else(|| schema_owner_id(self.source, scope, schema_id));
+    let pair_li = self.source.role_member_li(scope.tenant);
+    if owner_id.is_some_and(|owner| self.role_matches_owner(scope.tenant, subject, owner, pair_li))
+    {
       return true;
     }
-    let pair_li = self.source.role_member_li(scope.tenant);
-    self
+    let Some(oid) = seq_oid else {
+      return false;
+    };
+    let acl = self
       .source
-      .role_by_id(scope.tenant, owner_id)
-      .is_some_and(|role| inherits_role(pair_li, subject.name.as_str(), role.name.as_str()))
+      .obj_acl_grant_li(scope.tenant, scope.db, OBJ_ACL_SEQUENCE, oid);
+    token_li.iter().any(|token| {
+      let bit = match token.as_str() {
+        "usage" => PRIV_SEQ_USAGE,
+        "select" => PRIV_SEQ_SELECT,
+        "update" => PRIV_SEQ_UPDATE,
+        "all" => PRIV_SEQ_ALL,
+        _ => 0,
+      };
+      bit != 0 && self.acl_grants_bit(scope.tenant, subject, acl, bit)
+    })
   }
 
-  /// Evaluates one table or column privilege against the stored ACL.
+  /// Evaluates one table, view, or column privilege against the stored ACL.
   pub(super) fn table_privilege(
     &self,
     function: &str,
@@ -395,29 +437,100 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     subject: &PrivilegeSubject,
     token_li: &[String],
   ) -> bool {
-    let Some((scope, table)) = self.table_object(object) else {
+    let column_level = function != "has_table_privilege";
+    let (scope, owner_id, acl) = if let Some((scope, table)) = self.table_object(object) {
+      let acl = self
+        .source
+        .table_acl_grant_li(scope.tenant, scope.db, table.meta.table_id);
+      (scope, Some(table.meta.owner), acl)
+    } else if let Some((scope, view)) = self.view_object(object) {
+      let owner_id = self
+        .source
+        .obj_owner_id(
+          scope.tenant,
+          scope.db,
+          OBJ_ACL_VIEW,
+          u64::from(view.view_id),
+        )
+        .or_else(|| schema_owner_id(self.source, scope, view.schema_id));
+      let acl = self.source.obj_acl_grant_li(
+        scope.tenant,
+        scope.db,
+        OBJ_ACL_VIEW,
+        u64::from(view.view_id),
+      );
+      (scope, owner_id, acl)
+    } else {
       return false;
     };
-    if subject.superuser || table.meta.owner.get() == subject.role_id {
+    let pair_li = self.source.role_member_li(scope.tenant);
+    if subject.superuser
+      || owner_id
+        .is_some_and(|owner| self.role_matches_owner(scope.tenant, subject, owner, pair_li))
+    {
       return true;
     }
-    let tenant = scope.tenant;
-    let acl = self
-      .source
-      .table_acl_li(tenant, scope.db, table.meta.table_id);
-    let pair_li = self.source.role_member_li(tenant);
-    let column_level = function != "has_table_privilege";
     token_li.iter().any(|token| {
       let bit = table_privilege_bit(token, column_level);
-      bit != 0
-        && acl.iter().any(|(grantee, bits)| {
-          bits & bit != 0 && self.grant_applies(tenant, subject, *grantee, pair_li)
-        })
+      bit != 0 && self.acl_grants_bit(scope.tenant, subject, acl, bit)
     })
   }
 
+  fn acl_grants_bit(
+    &self,
+    tenant: TenantId,
+    subject: &PrivilegeSubject,
+    acl: &[TableAclGrantEntry],
+    bit: u16,
+  ) -> bool {
+    let pair_li = self.source.role_member_li(tenant);
+    acl.iter().any(|(grantee, bits, ..)| {
+      bits & bit != 0
+        && (grantee.get() == PUBLIC_ROLE_ID
+          || self.role_matches_owner(tenant, subject, *grantee, pair_li))
+    })
+  }
+
+  fn role_matches_owner(
+    &self,
+    tenant: TenantId,
+    subject: &PrivilegeSubject,
+    owner: RoleId,
+    pair_li: &[(String, String)],
+  ) -> bool {
+    owner.get() == subject.role_id
+      || self
+        .source
+        .role_by_id(tenant, owner)
+        .is_some_and(|role| inherits_role(pair_li, subject.name.as_str(), role.name.as_str()))
+  }
+
+  fn view_object(&self, object: &OwnedDatum) -> Option<(Scope, ViewMeta)> {
+    let oid = self.relation_oid_arg(Some(object));
+    if oid == 0 {
+      return None;
+    }
+    self.find_in_scope(|tenant, db| {
+      self
+        .source
+        .view_by_oid(tenant, db, oid)
+        .map(|view| (Scope { tenant, db }, view))
+    })
+  }
+
+  fn sequence_pg_oid(&self, scope: Scope, schema_id: SchemaId, name: &str) -> Option<u64> {
+    let mut index = 0;
+    while let Some(seq) = self.source.sequence_at(scope.tenant, scope.db, index) {
+      if seq.schema_id == schema_id && seq.name.as_str() == name {
+        return Some(u64::from(seq.pg_oid.get()));
+      }
+      index += 1;
+    }
+    None
+  }
+
   /// Resolves a relation name or OID to one table snapshot.
-  fn table_object(&self, object: &OwnedDatum) -> Option<(Scope, anydb_plan::TableSnapshot)> {
+  fn table_object(&self, object: &OwnedDatum) -> Option<(Scope, TableSnapshot)> {
     let oid = self.relation_oid_arg(Some(object));
     if oid == 0 {
       return None;
@@ -428,23 +541,6 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         .table_by_oid(tenant, db, oid)
         .map(|table| (Scope { tenant, db }, table))
     })
-  }
-
-  /// Whether one ACL grantee covers `subject`, directly or by inheritance.
-  fn grant_applies(
-    &self,
-    tenant: anydb_base::TenantId,
-    subject: &PrivilegeSubject,
-    grantee: RoleId,
-    pair_li: &[(String, String)],
-  ) -> bool {
-    if grantee.get() == PUBLIC_ROLE_ID || grantee.get() == subject.role_id {
-      return true;
-    }
-    self
-      .source
-      .role_by_id(tenant, grantee)
-      .is_some_and(|role| inherits_role(pair_li, subject.name.as_str(), role.name.as_str()))
   }
 
   fn parameter_privilege(&self, object: &OwnedDatum, token_li: &[String]) -> bool {
@@ -469,10 +565,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
   fn database_object(&self, object: &OwnedDatum) -> Option<DatabaseMeta> {
     let (oid, name) = match object {
       OwnedDatum::Text(name) => (None, Some(name.as_str())),
-      other => (
-        datum::as_i64(other).and_then(|raw| u32::try_from(raw).ok()),
-        None,
-      ),
+      other => (as_oid(other), None),
     };
     let tenant = self.tenant();
     let mut index = 0;
@@ -492,36 +585,27 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
 
   fn schema_object(&self, object: &OwnedDatum) -> Option<SchemaId> {
     match object {
-      OwnedDatum::Text(text) => {
-        let part_li = ident_part_li(text, 1)?;
-        self.schema_id_matching(part_li.first()?)
-      }
-      other => {
-        let oid = datum::as_i64(other).and_then(|raw| u32::try_from(raw).ok())?;
-        self.schema_by_pg_oid(oid)
-      }
+      OwnedDatum::Text(text) => self.schema_id_matching(ident_part_li(text, 1)?.first()?),
+      other => self.schema_by_pg_oid(as_oid(other)?),
     }
   }
 
   fn function_object(&self, object: &OwnedDatum) -> Option<u32> {
     match object {
       OwnedDatum::Text(text) => self.resolve_reg_id(SqlType::Regproc, text).ok(),
-      other => datum::as_i64(other).and_then(|raw| u32::try_from(raw).ok()),
+      other => as_oid(other),
     }
   }
 
   fn sequence_object(&self, object: &OwnedDatum) -> Option<(SchemaId, String)> {
     match object {
       OwnedDatum::Text(text) => self.sequence_by_name(text),
-      other => {
-        let oid = datum::as_i64(other).and_then(|raw| u32::try_from(raw).ok())?;
-        self.sequence_by_oid(oid)
-      }
+      other => self.sequence_by_oid(as_oid(other)?),
     }
   }
 
   /// Bits granted by `INSTEAD OF` triggers of one view.
-  fn instead_of_trigger_bits(&self, view: &anydb_plan::ViewMeta) -> i32 {
+  fn instead_of_trigger_bits(&self, view: &ViewMeta) -> i32 {
     let schema_name = self
       .source
       .schema_by_id(self.tenant(), self.db(), view.schema_id)
@@ -548,7 +632,10 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
   }
 }
 
-/// `INSERT | UPDATE | DELETE` bitmask reported by `pg_relation_is_updatable`.
+fn as_oid(datum: &OwnedDatum) -> Option<u32> {
+  datum::as_i64(datum).and_then(|raw| u32::try_from(raw).ok())
+}
+
 const UPDATABLE_INSERT: i32 = 8;
 const UPDATABLE_UPDATE: i32 = 4;
 const UPDATABLE_DELETE: i32 = 16;
@@ -564,49 +651,54 @@ fn privilege_args<'b>(function: &str, arg_li: &'b [OwnedDatum]) -> Result<Privil
   }
 }
 
-/// Validates a comma-separated privilege list for the target object class.
-fn validate_privilege_li(function: &str, raw: &str) -> Result<Vec<String>> {
+fn parse_privilege_token_li(
+  function: &str,
+  raw: &str,
+  allow: impl Fn(&str) -> bool,
+) -> Result<Vec<String>> {
   let mut out = Vec::new();
   for part in raw.split(',') {
     let token = part.trim().to_ascii_lowercase();
     if token.is_empty() {
       continue;
     }
-    let allowed = match function {
-      "has_database_privilege" => matches!(
-        token.as_str(),
-        "connect" | "create" | "temporary" | "temp" | "all" | "all privileges"
-      ),
-      "has_schema_privilege" => {
-        matches!(
-          token.as_str(),
-          "create" | "usage" | "all" | "all privileges"
-        )
-      }
-      "has_function_privilege" => matches!(token.as_str(), "execute" | "all" | "all privileges"),
-      "has_sequence_privilege" => matches!(
-        token.as_str(),
-        "usage" | "select" | "update" | "all" | "all privileges"
-      ),
-      "has_parameter_privilege" => matches!(
-        token.as_str(),
-        "set" | "alter system" | "all" | "all privileges"
-      ),
-      _ => false,
-    };
-    if !allowed {
+    if !allow(&token) {
       return Err(invalid(function, "invalid privilege type"));
     }
-    if token == "all privileges" {
-      out.push(String::from("all"));
+    out.push(if token == "all privileges" {
+      String::from("all")
     } else {
-      out.push(token);
-    }
+      token
+    });
   }
   if out.is_empty() {
     return Err(invalid(function, "privilege list is empty"));
   }
   Ok(out)
+}
+
+fn validate_privilege_li(function: &str, raw: &str) -> Result<Vec<String>> {
+  parse_privilege_token_li(function, raw, |token| {
+    matches!(
+      (function, token),
+      (
+        "has_database_privilege",
+        "connect" | "create" | "temporary" | "temp" | "all" | "all privileges"
+      ) | (
+        "has_schema_privilege",
+        "create" | "usage" | "all" | "all privileges"
+      ) | (
+        "has_function_privilege",
+        "execute" | "all" | "all privileges"
+      ) | (
+        "has_sequence_privilege",
+        "usage" | "select" | "update" | "all" | "all privileges"
+      ) | (
+        "has_parameter_privilege",
+        "set" | "alter system" | "all" | "all privileges"
+      )
+    )
+  })
 }
 
 /// Resolved `(role, object, privilege)` of one table-privilege call.
@@ -619,13 +711,11 @@ pub(super) fn table_privilege_args<'b>(
 ) -> Result<TablePrivilegeArgLi<'b>> {
   match arg_li {
     [object, privilege] => Ok((None, object, privilege)),
-    [object, _column, privilege] if function == "has_column_privilege" => {
-      Ok((None, object, privilege))
-    }
-    [role, object, privilege] => Ok((Some(role), object, privilege)),
+    [object, _, privilege] if function == "has_column_privilege" => Ok((None, object, privilege)),
     [role, object, _, privilege] if function == "has_column_privilege" => {
       Ok((Some(role), object, privilege))
     }
+    [role, object, privilege] => Ok((Some(role), object, privilege)),
     _ => Err(invalid(function, "expected two to four arguments")),
   }
 }
@@ -633,48 +723,22 @@ pub(super) fn table_privilege_args<'b>(
 /// Validates a table or column privilege list.
 pub(super) fn validate_table_privilege_li(function: &str, raw: &str) -> Result<Vec<String>> {
   let column_level = function != "has_table_privilege";
-  let mut out = Vec::new();
-  for part in raw.split(',') {
-    let token = part.trim().to_ascii_lowercase();
-    if token.is_empty() {
-      continue;
-    }
-    if table_privilege_bit(&token, column_level) == 0 {
-      return Err(invalid(function, "invalid privilege type"));
-    }
-    if token == "all privileges" {
-      out.push(String::from("all"));
-    } else {
-      out.push(token);
-    }
-  }
-  if out.is_empty() {
-    return Err(invalid(function, "privilege list is empty"));
-  }
-  Ok(out)
+  parse_privilege_token_li(function, raw, |token| {
+    table_privilege_bit(token, column_level) != 0
+  })
 }
 
-/// Bit of one table privilege token, or zero when the token is invalid.
 fn table_privilege_bit(token: &str, column_level: bool) -> u16 {
-  if column_level {
-    return match token {
-      "select" => PRIV_SELECT,
-      "insert" => PRIV_INSERT,
-      "update" => PRIV_UPDATE,
-      "references" => PRIV_REFERENCES,
-      "all" | "all privileges" => PRIV_COLUMN_ALL,
-      _ => 0,
-    };
-  }
-  match token {
-    "select" => PRIV_SELECT,
-    "insert" => PRIV_INSERT,
-    "update" => PRIV_UPDATE,
-    "delete" => PRIV_DELETE,
-    "truncate" => PRIV_TRUNCATE,
-    "references" => PRIV_REFERENCES,
-    "trigger" => PRIV_TRIGGER,
-    "all" | "all privileges" => PRIV_ALL,
+  match (column_level, token) {
+    (_, "select") => PRIV_SELECT,
+    (_, "insert") => PRIV_INSERT,
+    (_, "update") => PRIV_UPDATE,
+    (_, "references") => PRIV_REFERENCES,
+    (true, "all" | "all privileges") => PRIV_COLUMN_ALL,
+    (false, "delete") => PRIV_DELETE,
+    (false, "truncate") => PRIV_TRUNCATE,
+    (false, "trigger") => PRIV_TRIGGER,
+    (false, "all" | "all privileges") => PRIV_ALL,
     _ => 0,
   }
 }

@@ -1,6 +1,7 @@
 //! ALTER TABLE column, constraint and partition actions.
 
 use anydb_kv::KvClient;
+use anydb_parser::{AlterAction, AlterActionDetail, RlsToggle, parse};
 
 use super::{
   acl_owner_to::exec_alter_table_owner,
@@ -11,12 +12,12 @@ use super::{
     alter_table_rename, alter_table_set_schema, parse_attach_partition, remap_constraint_for_child,
     remap_index_for_child, rename_column_target, rename_to_target,
   },
-  alter_table_util::{apply_column_constraint_li, find_kw_ci},
+  alter_table_util::apply_column_constraint_li,
   context::{DdlCtx, node_list_part_li, resolve_object_schema},
   database_role::require_table_owner,
-  parse_table::{column_typmod, column_typmod_from_str, ident_in_text},
-  parse_util::{column_type, extract_add_col_type, node_list_name, resolve_declared_type},
-  partition_spec::{parse_added_col_name, parse_part_bound_for, strip_partition_by},
+  parse_table::{column_typmod, ident_in_text},
+  parse_util::{column_type, node_list_name},
+  partition_spec::{parse_part_bound_for, strip_partition_by},
   prelude::*,
   storage::drop_owned_sequence_li,
 };
@@ -70,8 +71,7 @@ pub(super) async fn exec_alter_table<B: KvClient>(
     }
     if action.kind == AlterActionKind::Rename {
       let text = action.span.slice(sql);
-      if !text.to_ascii_lowercase().contains("rename column")
-        && arena.list_slice(tbl.action_li).len() == 1
+      if arena.list_slice(tbl.action_li).len() == 1
         && let Some(new_name) = rename_to_target(text)
       {
         return alter_table_rename(engine, auth, schema_id, &table_name, &new_name, budget).await;
@@ -155,14 +155,14 @@ pub(super) async fn exec_alter_table<B: KvClient>(
           &table_name,
           "change row level security",
         )?;
-        if lower.contains("disable") {
-          embed.meta.rls = false;
-        } else if lower.contains("no force") {
-          embed.meta.force_rls = false;
-        } else if lower.contains("force") {
-          embed.meta.force_rls = true;
-        } else if lower.contains("enable") {
-          embed.meta.rls = true;
+        match action.detail {
+          AlterActionDetail::RowLevelSecurity(RlsToggle::Disable) => embed.meta.rls = false,
+          AlterActionDetail::RowLevelSecurity(RlsToggle::NoForce) => {
+            embed.meta.force_rls = false;
+          }
+          AlterActionDetail::RowLevelSecurity(RlsToggle::Force) => embed.meta.force_rls = true,
+          AlterActionDetail::RowLevelSecurity(RlsToggle::Enable) => embed.meta.rls = true,
+          _ => {}
         }
         dirty = true;
       }
@@ -186,74 +186,56 @@ pub(super) async fn exec_alter_table<B: KvClient>(
           ));
         };
         let old_col = col.clone();
-        if let Some(pos) = lower.find("set default") {
-          let default_sql = text
-            .get(pos + "set default".len()..)
-            .unwrap_or_default()
-            .trim();
-          col.default_val = Some(OwnedDatum::Text(LocalHipStr::from(default_sql)));
-        } else if lower.contains("drop default") {
-          col.default_val = None;
-        }
-        let set_not_null = lower.contains("set not null") && !old_col.not_null;
-        if set_not_null {
-          col.not_null = true;
-        } else if lower.contains("drop not null") {
-          col.not_null = false;
-        }
-        // `SET DATA TYPE` / `TYPE` changes the declared type of the column.
-        // Both keywords and their `USING` suffix are matched on ASCII
-        // boundaries, so newlines, tabs and a directly adjacent `(` all work.
-        let type_start = find_kw_ci(&lower, "set data type", false)
-          .map(|pos| pos + "set data type".len())
-          .or_else(|| find_kw_ci(&lower, "type", false).map(|pos| pos + "type".len()));
-        if let Some(start) = type_start {
-          let rest = text.get(start..).unwrap_or_default().trim();
-          let type_src = find_kw_ci(rest, "using", true)
-            .and_then(|pos| rest.get(..pos))
-            .unwrap_or(rest)
-            .trim();
-          let (ty, elem, enum_type_oid, typmod) = match action.definition.map(|id| arena.node(id)) {
-            Some(Node::Type(tn)) => {
-              let enum_type_oid = if tn.builtin.is_none() {
-                let part_li = node_list_part_li(arena, tn.name);
-                let ref_li: Vec<&str> = part_li.iter().map(String::as_str).collect();
-                resolve_enum(&ref_li)
-              } else {
-                None
-              };
-              let (base, elem) = if enum_type_oid.is_some() {
-                if tn.array_dim > 0 {
-                  (SqlType::AnyArray, Some(SqlType::Text))
-                } else {
-                  (SqlType::Text, None)
-                }
-              } else {
-                let plugin_reg = engine.plugin.reg.borrow();
-                let (base, elem, _) = column_type(arena, tn, Some(&plugin_reg))?;
-                (base, elem)
-              };
-              (base, elem, enum_type_oid, column_typmod(arena, tn, base)?)
+        let mut set_not_null = false;
+        let mut type_changed = false;
+        match &action.detail {
+          AlterActionDetail::SetDefault(expr) => {
+            let default_sql = arena.expr(*expr).span().slice(sql);
+            col.default_val = Some(OwnedDatum::Text(LocalHipStr::from(default_sql)));
+          }
+          AlterActionDetail::DropDefault => col.default_val = None,
+          AlterActionDetail::SetNotNull => {
+            if !old_col.not_null {
+              col.not_null = true;
+              set_not_null = true;
             }
-            _ => {
-              let (base, elem, enum_type_oid) =
-                resolve_declared_type(engine, &resolve_enum, type_src)?;
-              let typmod = column_typmod_from_str(elem.unwrap_or(base), type_src)?;
-              (base, elem, enum_type_oid, typmod)
+          }
+          AlterActionDetail::DropNotNull => col.not_null = false,
+          AlterActionDetail::None => {
+            if let Some(Node::Type(tn)) = action.definition.map(|id| arena.node(id)) {
+              let (ty, elem, enum_type_oid, typmod) =
+                resolve_column_type_node(engine, tn, arena, &resolve_enum)?;
+              col.pg_type = ty;
+              col.elem_type = elem;
+              col.enum_type_oid = enum_type_oid;
+              col.typmod = typmod;
+              type_changed = col.pg_type != old_col.pg_type
+                || col.elem_type != old_col.elem_type
+                || col.enum_type_oid != old_col.enum_type_oid;
+            } else if let Some(rest) = strip_kw_prefix(&action.tail, &["set", "data", "type"]) {
+              let synth = format!("ALTER TABLE _t ALTER COLUMN _c TYPE {rest}");
+              if let Ok(parsed_ty) = parse(&synth)
+                && let Some(&stmt_id) = parsed_ty.stmt_li.first()
+                && let Stmt::Alter(sub_alter) = parsed_ty.stmt(stmt_id)
+                && let AlterObject::Table(sub_tbl) = &sub_alter.object
+                && let Some(&sub_act_id) = parsed_ty.arena.list_slice(sub_tbl.action_li).first()
+                && let Node::AlterAction(sub_act) = parsed_ty.arena.node(sub_act_id)
+                && let Some(Node::Type(tn)) = sub_act.definition.map(|id| parsed_ty.arena.node(id))
+              {
+                let (ty, elem, enum_type_oid, typmod) =
+                  resolve_column_type_node(engine, tn, &parsed_ty.arena, &resolve_enum)?;
+                col.pg_type = ty;
+                col.elem_type = elem;
+                col.enum_type_oid = enum_type_oid;
+                col.typmod = typmod;
+                type_changed = col.pg_type != old_col.pg_type
+                  || col.elem_type != old_col.elem_type
+                  || col.enum_type_oid != old_col.enum_type_oid;
+              }
             }
-          };
-          col.pg_type = ty;
-          col.elem_type = elem;
-          col.enum_type_oid = enum_type_oid;
-          // A `bit(n)` width lives in the type modifier, so it must move with
-          // the type or later coercions fall back to a single bit.
-          col.typmod = typmod;
+          }
+          _ => {}
         }
-        // A typmod-only change keeps the stored representation compatible, so
-        // widening `bit(8)` to `bit(16)` must not reject the existing rows.
-        let type_changed = col.pg_type != old_col.pg_type
-          || col.elem_type != old_col.elem_type
-          || col.enum_type_oid != old_col.enum_type_oid;
         let new_col = col.clone();
         if set_not_null || type_changed {
           let mut scan_meta = embed.meta.clone();
@@ -278,6 +260,9 @@ pub(super) async fn exec_alter_table<B: KvClient>(
         dirty = true;
       }
       AlterActionKind::AddColumn => {
+        let Some(Node::Column(col_def)) = action.definition.map(|id| arena.node(id)) else {
+          continue;
+        };
         let next_col_id = ColId::new(
           embed
             .meta
@@ -288,16 +273,17 @@ pub(super) async fn exec_alter_table<B: KvClient>(
             .unwrap_or(0)
             .saturating_add(1),
         );
-        let col_name = node_list_name(arena, action.name)
-          .ok()
-          .unwrap_or_else(|| parse_added_col_name(&lower));
+        let col_name = col_def.name.as_str();
+        let header = sql
+          .get(action.span.start() as usize..col_def.span.start() as usize)
+          .unwrap_or_default();
         // `ADD COLUMN IF NOT EXISTS` is a no-op when a live column already exists.
-        if lower.contains("if not exists")
+        if has_word_seq(header, &["if", "not", "exists"])
           && embed
             .meta
             .column_li
             .iter()
-            .any(|col| !col.dropped && col.name.as_str().eq_ignore_ascii_case(&col_name))
+            .any(|col| !col.dropped && col.name.as_str().eq_ignore_ascii_case(col_name))
         {
           continue;
         }
@@ -306,40 +292,11 @@ pub(super) async fn exec_alter_table<B: KvClient>(
             flush_alter_table_ext(engine, auth, &mut embed, budget).await?;
             dirty = false;
           }
-          let (ty, elem_type, enum_type_oid, typmod) =
-            if let Some(Node::Column(col_def)) = action.definition.map(|id| arena.node(id)) {
-              match arena.node(col_def.type_name) {
-                Node::Type(tn) => {
-                  let enum_type_oid = if tn.builtin.is_none() {
-                    let part_li = node_list_part_li(arena, tn.name);
-                    let ref_li: Vec<&str> = part_li.iter().map(String::as_str).collect();
-                    resolve_enum(&ref_li)
-                  } else {
-                    None
-                  };
-                  // Catalog enums store their labels as text.
-                  let (base, elem, _) = if enum_type_oid.is_some() {
-                    if tn.array_dim > 0 {
-                      (SqlType::AnyArray, Some(SqlType::Text), false)
-                    } else {
-                      (SqlType::Text, None, false)
-                    }
-                  } else {
-                    let plugin_reg = engine.plugin.reg.borrow();
-                    column_type(arena, tn, Some(&plugin_reg))?
-                  };
-                  (base, elem, enum_type_oid, column_typmod(arena, tn, base)?)
-                }
-                _ => (SqlType::Text, None, None, -1),
-              }
-            } else {
-              let type_src = extract_add_col_type(&lower, &col_name);
-              let (base, elem, enum_type_oid) =
-                resolve_declared_type(engine, &resolve_enum, type_src)?;
-              let typmod = column_typmod_from_str(elem.unwrap_or(base), type_src)?;
-              (base, elem, enum_type_oid, typmod)
-            };
-          let mut meta = ColumnMeta::new(next_col_id, &col_name, ty);
+          let (ty, elem_type, enum_type_oid, typmod) = match arena.node(col_def.type_name) {
+            Node::Type(tn) => resolve_column_type_node(engine, tn, arena, &resolve_enum)?,
+            _ => (SqlType::Text, None, None, -1),
+          };
+          let mut meta = ColumnMeta::new(next_col_id, col_name, ty);
           // Preserve the declared `bit(n)` / `varbit(n)` width so inserts and
           // index predicate evaluation keep the full bit string.
           meta.typmod = typmod;
@@ -347,12 +304,9 @@ pub(super) async fn exec_alter_table<B: KvClient>(
             meta = meta.with_elem_type(elem);
           }
           meta.enum_type_oid = enum_type_oid;
-          meta.not_null = lower.contains("not null");
           // Column constraints of the new definition carry the default and
           // nullability that later inserts depend on.
-          if let Some(Node::Column(col_def)) = action.definition.map(|id| arena.node(id)) {
-            apply_column_constraint_li(arena, col_def.constraint_li, sql, &mut meta);
-          }
+          apply_column_constraint_li(arena, col_def.constraint_li, sql, &mut meta);
           exec_add_column_online(engine, auth, bridge, &mut embed, meta, budget).await?;
         }
       }
@@ -466,7 +420,7 @@ pub(super) async fn exec_alter_table<B: KvClient>(
           // A `SERIAL`/identity sequence owned by the dropped column is a
           // dependent object, so it must disappear with the column.
           drop_owned_sequence_li(engine, auth, embed.meta.table_id, col_id, budget).await?;
-        } else if !lower.contains("if exists") {
+        } else if !has_word_seq(action_name_prefix(arena, sql, action), &["if", "exists"]) {
           return Err(pg_error(
             SQLSTATE_UNDEFINED_COLUMN,
             format!("column \"{col_name}\" of relation \"{table_name}\" does not exist"),
@@ -480,7 +434,9 @@ pub(super) async fn exec_alter_table<B: KvClient>(
           .meta
           .constraint_li
           .retain(|c| !c.name.as_str().eq_ignore_ascii_case(&cname));
-        if embed.meta.constraint_li.len() == before && !lower.contains("if exists") {
+        if embed.meta.constraint_li.len() == before
+          && !has_word_seq(action_name_prefix(arena, sql, action), &["if", "exists"])
+        {
           return Err(pg_error(
             SQLSTATE_UNDEFINED_OBJECT,
             format!("constraint \"{cname}\" of relation \"{table_name}\" does not exist"),
@@ -765,4 +721,67 @@ pub(super) async fn exec_alter_table<B: KvClient>(
     slot.identity_col = identity_col;
   }
   Ok(())
+}
+
+type ResolvedColumnType = (SqlType, Option<SqlType>, Option<u32>, i32);
+
+fn resolve_column_type_node<B: KvClient>(
+  engine: &EngineCtx<B>,
+  tn: &TypeName,
+  arena: &AstArena<'_>,
+  resolve_enum: &impl Fn(&[&str]) -> Option<u32>,
+) -> PgResult<ResolvedColumnType> {
+  let enum_type_oid = if tn.builtin.is_none() {
+    let part_li = node_list_part_li(arena, tn.name);
+    let ref_li: Vec<&str> = part_li.iter().map(String::as_str).collect();
+    resolve_enum(&ref_li)
+  } else {
+    None
+  };
+  let (base, elem) = if enum_type_oid.is_some() {
+    if tn.array_dim > 0 {
+      (SqlType::AnyArray, Some(SqlType::Text))
+    } else {
+      (SqlType::Text, None)
+    }
+  } else {
+    let plugin_reg = engine.plugin.reg.borrow();
+    let (base, elem, _) = column_type(arena, tn, Some(&plugin_reg))?;
+    (base, elem)
+  };
+  Ok((base, elem, enum_type_oid, column_typmod(arena, tn, base)?))
+}
+
+fn action_name_prefix<'a>(arena: &AstArena<'_>, sql: &'a str, action: &AlterAction) -> &'a str {
+  let Some(&name_id) = arena.list_slice(action.name).first() else {
+    return "";
+  };
+  let start = action.span.start() as usize;
+  let end = arena.node(name_id).span().start() as usize;
+  sql.get(start..end).unwrap_or_default()
+}
+
+fn has_word_seq(text: &str, expected: &[&str]) -> bool {
+  let words: Vec<&str> = text.split_whitespace().collect();
+  words.windows(expected.len()).any(|window| {
+    window
+      .iter()
+      .zip(expected)
+      .all(|(word, want)| word.eq_ignore_ascii_case(want))
+  })
+}
+
+fn strip_kw_prefix<'a>(text: &'a str, kw_li: &[&str]) -> Option<&'a str> {
+  let mut rest = text.trim_start();
+  for kw in kw_li {
+    if rest.len() < kw.len() || !rest[..kw.len()].eq_ignore_ascii_case(kw) {
+      return None;
+    }
+    let after = &rest[kw.len()..];
+    if !after.is_empty() && !after.as_bytes()[0].is_ascii_whitespace() {
+      return None;
+    }
+    rest = after.trim_start();
+  }
+  (!rest.is_empty()).then_some(rest)
 }

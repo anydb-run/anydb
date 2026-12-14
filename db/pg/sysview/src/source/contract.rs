@@ -47,6 +47,26 @@ pub trait MetaSource {
   /// An empty slice means no explicit grant was recorded, so only the owner
   /// and superusers hold privileges.
   fn table_acl_li(&self, tenant: TenantId, db: DatabaseId, table_id: TableId) -> &[TableAclEntry];
+  /// Explicit ACL entries of one table with `grant_option_bits` and `grantor`.
+  fn table_acl_grant_li(
+    &self,
+    tenant: TenantId,
+    db: DatabaseId,
+    table_id: TableId,
+  ) -> &[TableAclGrantEntry];
+  /// Explicit ACL entries of one non-table object `(kind, obj_id)`.
+  fn obj_acl_grant_li(
+    &self,
+    tenant: TenantId,
+    db: DatabaseId,
+    kind: u8,
+    obj_id: u64,
+  ) -> &[TableAclGrantEntry];
+  /// Whether an explicit ACL record (even if empty) was persisted for `(kind, obj_id)`.
+  fn has_obj_acl_record(&self, tenant: TenantId, db: DatabaseId, kind: u8, obj_id: u64) -> bool;
+  /// Persisted explicit owner of one non-table object `(kind, obj_id)`, if set.
+  fn obj_owner_id(&self, tenant: TenantId, db: DatabaseId, kind: u8, obj_id: u64)
+  -> Option<RoleId>;
   /// Catalog mutation epoch of one database.
   ///
   /// A derived-OID cache is valid while the epoch is unchanged.
@@ -230,6 +250,22 @@ pub trait CatalogSource {
     name: &str,
   ) -> Option<TableSnapshot>;
   fn table_acl_li(&self, tenant: TenantId, db: DatabaseId, table_id: TableId) -> &[TableAclEntry];
+  fn table_acl_grant_li(
+    &self,
+    tenant: TenantId,
+    db: DatabaseId,
+    table_id: TableId,
+  ) -> &[TableAclGrantEntry];
+  fn obj_acl_grant_li(
+    &self,
+    tenant: TenantId,
+    db: DatabaseId,
+    kind: u8,
+    obj_id: u64,
+  ) -> &[TableAclGrantEntry];
+  fn has_obj_acl_record(&self, tenant: TenantId, db: DatabaseId, kind: u8, obj_id: u64) -> bool;
+  fn obj_owner_id(&self, tenant: TenantId, db: DatabaseId, kind: u8, obj_id: u64)
+  -> Option<RoleId>;
   fn catalog_epoch(&self, tenant: TenantId, db: DatabaseId) -> u64;
   fn view_at(&self, tenant: TenantId, db: DatabaseId, index: usize) -> Option<ViewMeta>;
   fn view_by_oid(&self, tenant: TenantId, db: DatabaseId, oid: u32) -> Option<ViewMeta>;
@@ -356,6 +392,35 @@ impl<T: MetaSource + ?Sized> CatalogSource for T {
   }
   fn table_acl_li(&self, tenant: TenantId, db: DatabaseId, table_id: TableId) -> &[TableAclEntry] {
     MetaSource::table_acl_li(self, tenant, db, table_id)
+  }
+  fn table_acl_grant_li(
+    &self,
+    tenant: TenantId,
+    db: DatabaseId,
+    table_id: TableId,
+  ) -> &[TableAclGrantEntry] {
+    MetaSource::table_acl_grant_li(self, tenant, db, table_id)
+  }
+  fn obj_acl_grant_li(
+    &self,
+    tenant: TenantId,
+    db: DatabaseId,
+    kind: u8,
+    obj_id: u64,
+  ) -> &[TableAclGrantEntry] {
+    MetaSource::obj_acl_grant_li(self, tenant, db, kind, obj_id)
+  }
+  fn has_obj_acl_record(&self, tenant: TenantId, db: DatabaseId, kind: u8, obj_id: u64) -> bool {
+    MetaSource::has_obj_acl_record(self, tenant, db, kind, obj_id)
+  }
+  fn obj_owner_id(
+    &self,
+    tenant: TenantId,
+    db: DatabaseId,
+    kind: u8,
+    obj_id: u64,
+  ) -> Option<RoleId> {
+    MetaSource::obj_owner_id(self, tenant, db, kind, obj_id)
   }
   fn catalog_epoch(&self, tenant: TenantId, db: DatabaseId) -> u64 {
     MetaSource::catalog_epoch(self, tenant, db)

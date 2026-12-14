@@ -95,7 +95,7 @@ mod stream;
 pub(crate) use self::{
   analyze::{
     AnalyzeTarget, check_one_table_priv, check_plan_table_priv,
-    check_plan_table_priv_with_transition, execute_analyze,
+    check_plan_table_priv_with_transition, check_view_select_priv, execute_analyze,
   },
   ctx::{
     BridgeCtx, GucUpdateLi, PgHost, PgQueryHost, TransitionTableMap, execute_query_plan,

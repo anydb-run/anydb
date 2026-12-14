@@ -222,3 +222,104 @@ fn sequence_privilege_reads_its_own_ownership_chain() {
     "a missing sequence reports false instead of erroring"
   );
 }
+
+#[test]
+fn connect_role_reaches_excludes_inherited_tenant_admin_and_honors_db_acl() {
+  let snapshot = SchemaSnapshot::from_ddl(DDL).expect("snapshot");
+  let mut ta = role(30, "tenant_adm", None);
+  ta.scope = RoleScope::TenantAdmin;
+  let member_db_scoped = role(31, "scoped_member", None);
+  let other_scoped = role(32, "direct_grantee", None);
+
+  // Direct TenantAdmin holds CONNECT without a boundary or DB ACL row.
+  let source = SnapshotSource::from_snapshot(&snapshot).with_role_li(vec![
+    role(1, "postgres", None),
+    ta.clone(),
+    member_db_scoped.clone(),
+    other_scoped.clone(),
+  ]);
+  let ta_session = SessionAuth::database_scoped(
+    TenantId::new(1),
+    DatabaseId::new(1),
+    RoleId::new(30),
+    "anydb",
+    "tenant_a",
+    "tenant_adm",
+  );
+  let ta_ctx = SysContext::new(ta_session, 1_700_000_000, 4242);
+  let mut eval = SysFuncEval::new(&ta_ctx, &source);
+  assert_eq!(
+    call(&mut eval, "has_database_privilege", "anydb", "connect"),
+    OwnedDatum::Bool(true),
+    "direct TenantAdmin subject reaches CONNECT on databases in its tenant"
+  );
+
+  // Inheriting TenantAdmin must NOT grant CONNECT to a DatabaseScoped member.
+  let source = source.with_role_member_li(vec![
+    (String::from("tenant_adm"), String::from("scoped_member")),
+    (
+      String::from("direct_grantee"),
+      String::from("scoped_member"),
+    ),
+  ]);
+  let (_, scoped_ctx) = eval_as(31, "scoped_member");
+  let mut eval = SysFuncEval::new(&scoped_ctx, &source);
+  assert_eq!(
+    call(&mut eval, "has_database_privilege", "anydb", "connect"),
+    OwnedDatum::Bool(false),
+    "inherited TenantAdmin scope must not bypass database isolation"
+  );
+
+  // Explicit OBJ_ACL_DB PRIV_DB_CONNECT grant reaches CONNECT directly and via inheritance.
+  let mut source = source;
+  source.push_obj_acl_grant(
+    DatabaseId::new(1),
+    1, // OBJ_ACL_DB
+    1,
+    (
+      RoleId::new(32),
+      4, // PRIV_DB_CONNECT
+      0,
+      RoleId::new(1),
+    ),
+  );
+  let mut eval = SysFuncEval::new(&scoped_ctx, &source);
+  assert_eq!(
+    call(&mut eval, "has_database_privilege", "anydb", "connect"),
+    OwnedDatum::Bool(true),
+    "explicit OBJ_ACL_DB CONNECT grant reaches through role inheritance"
+  );
+}
+
+#[test]
+fn snapshot_source_exposes_grant_option_grantor_and_obj_acls() {
+  use anydb_base::TableId;
+  use anydb_sysview::{MetaSource, PRIV_SELECT};
+
+  let snapshot = SchemaSnapshot::from_ddl(DDL).expect("snapshot");
+  let mut source = SnapshotSource::from_snapshot(&snapshot);
+  source.push_table_acl_grant(
+    DatabaseId::new(1),
+    TableId::new(42),
+    (RoleId::new(20), PRIV_SELECT, PRIV_SELECT, RoleId::new(10)),
+  );
+  let grants = source.table_acl_grant_li(TenantId::new(1), DatabaseId::new(1), TableId::new(42));
+  assert_eq!(
+    grants,
+    &[(RoleId::new(20), PRIV_SELECT, PRIV_SELECT, RoleId::new(10))]
+  );
+  assert_eq!(
+    source.table_acl_li(TenantId::new(1), DatabaseId::new(1), TableId::new(42)),
+    &[(RoleId::new(20), PRIV_SELECT)]
+  );
+  source.set_obj_owner(DatabaseId::new(2), 4, 777, RoleId::new(20));
+  assert_eq!(
+    source.obj_owner_id(TenantId::new(1), DatabaseId::new(1), 4, 777),
+    None
+  );
+  source.set_obj_owner(DatabaseId::new(1), 4, 777, RoleId::new(20));
+  assert_eq!(
+    source.obj_owner_id(TenantId::new(1), DatabaseId::new(1), 4, 777),
+    Some(RoleId::new(20))
+  );
+}
