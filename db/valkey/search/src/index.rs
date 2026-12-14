@@ -8,7 +8,9 @@
 use anydb_base::{IndexId, TimeoutBudget};
 use anydb_fts::{GinDocKey, GinWriteKey, ShardedGin};
 use anydb_fts_core::to_tsvector;
-use anydb_index::{Handle, KvHnsw, KvHnswIndex, META_TAG};
+use anydb_index::{
+  Handle, KvHnsw, KvHnswIndex, META_TAG, VECTOR_TAG, encode_vector as encode_hnsw_vector,
+};
 use anydb_kv::{KvClient, TiKvTxn};
 use anydb_valkey_store::zset_sortable_encode;
 
@@ -21,7 +23,7 @@ use crate::{
   record::{FieldStat, IndexRecord, StoredDoc, decode_stat, encode_stat},
   schema::{FieldKind, FieldSpec, IndexSchema, OnKind},
   store::{FixedDocAlloc, TxnGinStore, batch_get_chunk},
-  vector::validate_vector,
+  vector::{VectorAlgo, validate_vector},
 };
 
 /// One index definition bound to its versioned key space.
@@ -100,6 +102,22 @@ impl SearchIndex {
   pub fn graph_meta_key(&self, field_id: u32) -> Vec<u8> {
     let mut key = self.vector_prefix(field_id);
     key.push(META_TAG);
+    key
+  }
+
+  /// Prefix covering every persisted vector payload row of one field.
+  #[must_use]
+  pub fn vector_tag_prefix(&self, field_id: u32) -> Vec<u8> {
+    let mut prefix = self.vector_prefix(field_id);
+    prefix.push(VECTOR_TAG);
+    prefix
+  }
+
+  /// Persisted vector payload row of one document node.
+  #[must_use]
+  pub fn vector_key(&self, field_id: u32, node_id: u64) -> Vec<u8> {
+    let mut key = self.vector_tag_prefix(field_id);
+    key.extend_from_slice(&KvHnsw::scatter(node_id).to_be_bytes());
     key
   }
 
@@ -463,13 +481,23 @@ impl SearchIndex {
             txn.put(&key, &[])?;
           }
         }
-        (FieldKind::Vector { dim, .. }, FieldValue::Vector(value)) => {
+        (FieldKind::Vector { algo, dim, .. }, FieldValue::Vector(value)) => {
           validate_vector(value, *dim)?;
-          let mut hnsw = self.hnsw(field_id, spec, txn.client().clone(), 256)?;
-          hnsw
-            .put_node_in_txn(txn, node_id, value, &[], budget)
-            .await?;
-          hnsw.enqueue_in_txn(txn, node_id)?;
+          match algo {
+            VectorAlgo::Flat => {
+              txn.put(
+                &self.vector_key(field_id, node_id),
+                &encode_hnsw_vector(value)?,
+              )?;
+            }
+            VectorAlgo::Hnsw => {
+              let mut hnsw = self.hnsw(field_id, spec, txn.client().clone(), 256)?;
+              hnsw
+                .put_node_in_txn(txn, node_id, value, &[], budget)
+                .await?;
+              hnsw.enqueue_in_txn(txn, node_id)?;
+            }
+          }
         }
         (kind, _) => {
           return Err(Error::FieldType {
@@ -540,19 +568,26 @@ impl SearchIndex {
             }
           }
         }
-        FieldKind::Vector { .. } => {
+        FieldKind::Vector { algo, .. } => {
           if !doc.field_map.contains_key(&spec.name) {
             continue;
           }
-          let mut hnsw = self.hnsw(field_id, spec, txn.client().clone(), 64)?;
-          hnsw.mark_tombstone_in_txn(txn, node_id)?;
+          match algo {
+            VectorAlgo::Flat => {
+              txn.delete(&self.vector_key(field_id, node_id))?;
+            }
+            VectorAlgo::Hnsw => {
+              let mut hnsw = self.hnsw(field_id, spec, txn.client().clone(), 64)?;
+              hnsw.mark_tombstone_in_txn(txn, node_id)?;
+            }
+          }
         }
       }
     }
     Ok(())
   }
 
-  /// Applies one statistics delta for the text fields of `old_li` and `new_doc`.
+  /// Applies one statistics delta for the text and vector fields of `old_li` and `new_doc`.
   async fn bump_stat<B: KvClient + Clone + 'static>(
     &self,
     txn: &mut TiKvTxn<B>,
@@ -566,30 +601,55 @@ impl SearchIndex {
     let remove_cnt = old_li.len() as u64;
     doc_cnt = doc_cnt.saturating_add(add_cnt).saturating_sub(remove_cnt);
     txn.put(&global_key, &encode_stat(doc_cnt, 0))?;
-    for (field_id, spec) in self.record.schema.text_field_li() {
-      if spec.no_index {
-        continue;
-      }
-      let stat_key = self.data_key.field_stat_key(self.record.index_id, field_id);
-      let mut field_stat = read_field_stat(txn, &stat_key).await?;
-      for old in old_li {
-        if let Some(FieldValue::Text(text)) = old.field_map.get(&spec.name) {
-          let len = field_len(text, spec.tokenizer(self.record.schema.tokenizer));
-          field_stat.doc_cnt = field_stat.doc_cnt.saturating_sub(1);
-          field_stat.total_len = field_stat.total_len.saturating_sub(len);
+    for (field_id, spec) in self.record.schema.field_li.iter().enumerate() {
+      let field_id =
+        u32::try_from(field_id).map_err(|_| Error::Schema(Box::from("field id overflow")))?;
+      match &spec.kind {
+        FieldKind::Text { .. } => {
+          if spec.no_index {
+            continue;
+          }
+          let stat_key = self.data_key.field_stat_key(self.record.index_id, field_id);
+          let mut field_stat = read_field_stat(txn, &stat_key).await?;
+          for old in old_li {
+            if let Some(FieldValue::Text(text)) = old.field_map.get(&spec.name) {
+              let len = field_len(text, spec.tokenizer(self.record.schema.tokenizer));
+              field_stat.doc_cnt = field_stat.doc_cnt.saturating_sub(1);
+              field_stat.total_len = field_stat.total_len.saturating_sub(len);
+            }
+          }
+          if let Some(doc) = new_doc
+            && let Some(FieldValue::Text(text)) = doc.field_map.get(&spec.name)
+          {
+            let len = field_len(text, spec.tokenizer(self.record.schema.tokenizer));
+            field_stat.doc_cnt = field_stat.doc_cnt.saturating_add(1);
+            field_stat.total_len = field_stat.total_len.saturating_add(len);
+          }
+          txn.put(
+            &stat_key,
+            &encode_stat(field_stat.doc_cnt, field_stat.total_len),
+          )?;
         }
+        FieldKind::Vector { .. } => {
+          let stat_key = self.data_key.field_stat_key(self.record.index_id, field_id);
+          let mut field_stat = read_field_stat(txn, &stat_key).await?;
+          for old in old_li {
+            if matches!(old.field_map.get(&spec.name), Some(FieldValue::Vector(_))) {
+              field_stat.doc_cnt = field_stat.doc_cnt.saturating_sub(1);
+            }
+          }
+          if let Some(doc) = new_doc
+            && matches!(doc.field_map.get(&spec.name), Some(FieldValue::Vector(_)))
+          {
+            field_stat.doc_cnt = field_stat.doc_cnt.saturating_add(1);
+          }
+          txn.put(
+            &stat_key,
+            &encode_stat(field_stat.doc_cnt, field_stat.total_len),
+          )?;
+        }
+        FieldKind::Tag { .. } | FieldKind::Numeric => {}
       }
-      if let Some(doc) = new_doc
-        && let Some(FieldValue::Text(text)) = doc.field_map.get(&spec.name)
-      {
-        let len = field_len(text, spec.tokenizer(self.record.schema.tokenizer));
-        field_stat.doc_cnt = field_stat.doc_cnt.saturating_add(1);
-        field_stat.total_len = field_stat.total_len.saturating_add(len);
-      }
-      txn.put(
-        &stat_key,
-        &encode_stat(field_stat.doc_cnt, field_stat.total_len),
-      )?;
     }
     Ok(())
   }
