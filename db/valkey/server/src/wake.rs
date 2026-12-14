@@ -1,57 +1,69 @@
-//! Cross-core key-wake mesh of one Valkey worker core.
+//! Cross-core key-wake and server progress/pub-sub mesh of one Valkey worker core.
 //!
-//! A producer on any core sends one key notification into the shared inbox of
-//! every sibling; the push arms the receiver waker and the owner gate, so the
-//! owner core's pump loop parked in [`WakePumpRx::recv`] is rescheduled in place
-//! and drains the inbox once, dispatching each key hash to every queue with a
-//! parked consumer. A blocked `BLPOP` is therefore reached by one task hop
-//! instead of the CDC metadata feed's resolved-timestamp cadence, and no
-//! second scheduler channel sits between a producer and the pump.
+//! A producer on any core sends one scoped key notification into the shared
+//! inbox of every sibling; the owner core's pump loop parked in
+//! [`WakePumpRx::recv`] is rescheduled in place, drains the inbox once, and
+//! routes each [`anydb_valkey_queue::KeyWakeMsg`] directly to the matching
+//! `(tenant_id, phys_db)` queue so cross-tenant and cross-generation waiters
+//! never cross-wake.
 //!
-//! The inbox is owned rather than anchored: the mesh, the backend and the pump
-//! task share one reference-counted inbox, and every producer handle owns its
-//! own sending half. The whole mesh is released when the last participant goes
-//! away, so no leaked anchor and no process-lifetime borrow is involved.
+//! The same rendezvous also wires [`ValkeyServerMesh`] so sibling cores of one
+//! node exchange [`MeshEvent::Repl`] summaries for cross-core `WAIT` and
+//! [`MeshEvent::Pub`] messages without polling or duplicate CDC delivery.
 
-use std::rc::Rc;
+use core::cell::RefCell;
+use std::rc::{Rc, Weak};
 
 use anydb_kv::KvClient;
+use anydb_net::Shutdown;
 use anydb_valkey_queue::{KeyWakeHandle, KeyWakeInbox};
-use hio::{IoResult, rt::PlatWake};
+use hio::{Either, IoResult, rt::PlatWake, select, spawn_local};
+use hio_sync::Notify;
 
-use crate::backend::{QueueHandle, ValkeyBackend};
+use crate::{
+  backend::ValkeyBackend,
+  pubsub_hub::{PubSubHub, apply_mesh_event_li},
+  pubsub_inbox::{PubSubInbox, PubSubPushHandle},
+  server::PeerReplMap,
+};
 
-/// Producer handle of one worker core's key-wake inbox.
+/// Producer handles of one worker core's key-wake and server-mesh inboxes.
 ///
-/// The handle owns its sending half and the sleep gates derived from the
-/// owner's executor state, so a topology launcher can move one copy to every
-/// sibling core before the core starts serving without borrowing an anchor.
+/// Both halves own their thread-safe channel senders, so a topology launcher
+/// can move one copy to every sibling core before the core starts serving.
 #[derive(Clone)]
-pub struct ValkeyWakePeer(KeyWakeHandle);
+pub struct ValkeyWakePeer {
+  queue: KeyWakeHandle,
+  server: PubSubPushHandle,
+}
 
-/// Per-core key-wake inbox, its producer handle and its pump receiver.
+/// Per-core key-wake and server-mesh inboxes, producer handle and sibling fan-out.
 ///
 /// One mesh is built on each worker core from that core's event-loop wake
 /// handle, the peers of every sibling core are filled in after the startup
-/// rendezvous, and the whole mesh is then bound to the core's backend.
+/// rendezvous, and the whole mesh is then bound to the core's backend and
+/// server listeners.
 pub struct ValkeyWakeMesh {
   inbox: Rc<KeyWakeInbox>,
+  server_inbox: Rc<PubSubInbox>,
   peer: ValkeyWakePeer,
   fanout: Vec<ValkeyWakePeer>,
 }
 
 impl ValkeyWakeMesh {
-  /// Builds the inbox of one core from its event-loop wake handle.
-  ///
-  /// The inbox is shared with the backend and the pump task through a
-  /// reference count instead of being anchored at a stable address: the
-  /// cross-core producer handles are owned, so nothing has to outlive them.
+  /// Builds the inboxes of one core from its event-loop wake handle.
   #[must_use]
   pub fn new(wake: PlatWake) -> Self {
     let inbox = Rc::new(KeyWakeInbox::new().with_core_wake(wake).with_core_pump());
+    let server_inbox = Rc::new(PubSubInbox::new());
+    let peer = ValkeyWakePeer {
+      queue: inbox.handle(),
+      server: server_inbox.sender(),
+    };
     Self {
-      peer: ValkeyWakePeer(inbox.handle()),
       inbox,
+      server_inbox,
+      peer,
       fanout: Vec::new(),
     }
   }
@@ -70,39 +82,76 @@ impl ValkeyWakeMesh {
     self
   }
 
-  /// Binds this mesh to one backend and returns its wake-pump receiver.
+  /// Binds this mesh to one backend and returns the queue pump and server mesh.
   pub fn into_parts<B: KvClient + 'static>(
     self,
     backend: ValkeyBackend<B>,
-  ) -> (ValkeyBackend<B>, WakePumpRx) {
-    let fanout: Vec<KeyWakeHandle> = self.fanout.into_iter().map(|peer| peer.0).collect();
+  ) -> (ValkeyBackend<B>, WakePumpRx, Rc<ValkeyServerMesh>) {
+    let mut queue_fanout = Vec::with_capacity(self.fanout.len());
+    let mut server_fanout = Vec::with_capacity(self.fanout.len());
+    for peer in self.fanout {
+      queue_fanout.push(peer.queue);
+      server_fanout.push(peer.server);
+    }
     let backend = backend
       .with_wake_inbox(Rc::clone(&self.inbox))
-      .with_wake_fanout(fanout);
-    (backend, WakePumpRx { inbox: self.inbox })
+      .with_wake_fanout(queue_fanout);
+    let server_mesh = Rc::new(ValkeyServerMesh {
+      inbox: self.server_inbox,
+      fanout: server_fanout,
+      target_li: RefCell::new(Vec::new()),
+    });
+    (backend, WakePumpRx { inbox: self.inbox }, server_mesh)
+  }
+
+  /// Binds this mesh to `backend` and spawns both per-core mesh pump tasks.
+  ///
+  /// Both pump tasks park on channel receivers with zero timers and zero
+  /// polling, and exit cleanly when `stop` fires.
+  pub fn bind_runtime<B: KvClient + 'static>(
+    self,
+    backend: ValkeyBackend<B>,
+    stop: &Shutdown,
+  ) -> (Rc<ValkeyBackend<B>>, Rc<ValkeyServerMesh>) {
+    let (backend, wake_pump, server_mesh) = self.into_parts(backend);
+    let backend = Rc::new(backend);
+    let pump_backend = Rc::clone(&backend);
+    let wake_stop = stop.clone();
+    spawn_local(async move {
+      loop {
+        match select(wake_stop.wait(), wake_pump.recv()).await {
+          Either::Left(()) => return,
+          Either::Right(Ok(())) => {
+            pump_backend.pump_queue_wake();
+          }
+          Either::Right(Err(_)) => return,
+        }
+      }
+    });
+    let pump_server = Rc::clone(&server_mesh);
+    let server_stop = stop.clone();
+    spawn_local(async move {
+      loop {
+        match select(server_stop.wait(), pump_server.recv_ready()).await {
+          Either::Left(()) => return,
+          Either::Right(Ok(())) => {
+            pump_server.pump();
+          }
+          Either::Right(Err(_)) => return,
+        }
+      }
+    });
+    (backend, server_mesh)
   }
 }
 
 /// Wake-pump receiver of one core's key-wake inbox.
-///
-/// The pump loop parks in [`Self::recv`], which awaits the mesh inbox directly:
-/// the inbox arms its receiver waker on every producer push and the producer
-/// gate interrupts a parked event loop, so a cross-core wake reaches the pump
-/// without an intermediate scheduler ring. The inbox keeps its own sending
-/// half, so `recv` only returns an error when the core is already going away.
 pub struct WakePumpRx {
   inbox: Rc<KeyWakeInbox>,
 }
 
 impl WakePumpRx {
-  /// Awaits the next cross-core notification of this core's inbox.
-  ///
-  /// The await pops the notification, so it is pushed straight back: the pump
-  /// loop wakes into [`pump_queue_wake`], which drains the whole inbox in the
-  /// same round and offers every queued hash to every queue with a parked
-  /// consumer. The tail position a re-push lands at only shifts the dispatch
-  /// order, which is harmless for per-hash idempotent dispatch; dropping the
-  /// popped entry instead would lose one wake per pump round.
+  /// Awaits the next cross-core key notification of this core's inbox.
   pub async fn recv(&self) -> IoResult<()> {
     let msg = self.inbox.recv_wake().await;
     self.inbox.push_wake(msg);
@@ -110,11 +159,93 @@ impl WakePumpRx {
   }
 }
 
-/// Dispatches every queued cross-core notification to every pinned queue.
+/// Weak registration of one local listener receiving cross-core server events.
 ///
-/// The shared inbox carries only key hashes, so each message is offered to
-/// every queue with a parked consumer; a queue without that hash re-parks
-/// without side effects. Returns the number of key hashes drained.
+/// Using weak handles ensures a closed or dropped listener is pruned on the
+/// next drain instead of keeping server state alive past shutdown.
+pub(crate) struct ValkeyMeshTarget {
+  core_id: u32,
+  pubsub: Weak<RefCell<PubSubHub>>,
+  peer_repl: Weak<RefCell<PeerReplMap>>,
+  mesh_notify: Weak<Notify>,
+}
+
+impl ValkeyMeshTarget {
+  /// Captures weak references to one listener's mesh state.
+  pub(crate) fn new(
+    core_id: u32,
+    pubsub: &Rc<RefCell<PubSubHub>>,
+    peer_repl: &Rc<RefCell<PeerReplMap>>,
+    mesh_notify: &Rc<Notify>,
+  ) -> Self {
+    Self {
+      core_id,
+      pubsub: Rc::downgrade(pubsub),
+      peer_repl: Rc::downgrade(peer_repl),
+      mesh_notify: Rc::downgrade(mesh_notify),
+    }
+  }
+}
+
+/// Core-level cross-core mesh shared by every listener of one worker core.
+pub struct ValkeyServerMesh {
+  inbox: Rc<PubSubInbox>,
+  fanout: Vec<PubSubPushHandle>,
+  target_li: RefCell<Vec<ValkeyMeshTarget>>,
+}
+
+impl ValkeyServerMesh {
+  /// Sibling core push handles this core broadcasts `WAIT` and pub/sub to.
+  #[inline]
+  #[must_use]
+  pub fn fanout(&self) -> &[PubSubPushHandle] {
+    &self.fanout
+  }
+
+  /// Registers one listener target to receive events drained from this core's inbox.
+  pub(crate) fn attach(&self, target: ValkeyMeshTarget) {
+    self.target_li.borrow_mut().push(target);
+  }
+
+  /// Whether any cross-core server event is queued in the shared inbox.
+  #[inline]
+  #[must_use]
+  pub fn has_pending(&self) -> bool {
+    self.inbox.has_pending()
+  }
+
+  /// Parks until a sibling core pushes an event into this core's server inbox.
+  pub async fn recv_ready(&self) -> IoResult<()> {
+    self.inbox.wait_ready().await
+  }
+
+  /// Drains queued cross-core server events and applies them to every live listener.
+  pub fn pump(&self) -> usize {
+    let event_li = self.inbox.drain();
+    if event_li.is_empty() {
+      return 0;
+    }
+    let mut target_li = self.target_li.borrow_mut();
+    target_li.retain(|target| {
+      let (Some(pubsub), Some(peer_repl), Some(mesh_notify)) = (
+        target.pubsub.upgrade(),
+        target.peer_repl.upgrade(),
+        target.mesh_notify.upgrade(),
+      ) else {
+        return false;
+      };
+      apply_mesh_event_li(&pubsub, &peer_repl, &mesh_notify, target.core_id, &event_li);
+      true
+    });
+    event_li.len()
+  }
+}
+
+/// Dispatches every queued cross-core notification to its exact scoped queue.
+///
+/// Each notification carries `(tenant_id, phys_db)` so it routes directly to
+/// the matching pinned queue instead of broadcasting across unrelated tenants
+/// or database generations. Returns the number of notifications drained.
 pub(crate) fn pump_queue_wake<B: KvClient + 'static>(backend: &ValkeyBackend<B>) -> usize {
   let Some(inbox) = &backend.wake_inbox else {
     return 0;
@@ -126,22 +257,10 @@ pub(crate) fn pump_queue_wake<B: KvClient + 'static>(backend: &ValkeyBackend<B>)
   if msg_li.is_empty() {
     return 0;
   }
-  // A queue without a parked consumer has no waiter to dispatch, so the pinned
-  // blocked set is the complete dispatch target.
-  let mut queue_li: Vec<QueueHandle<B>> = Vec::new();
-  {
-    let blocked = backend.blocked_queue_map.borrow();
-    for (queue, _) in blocked.values() {
-      if !queue_li.iter().any(|held| Rc::ptr_eq(held, queue)) {
-        queue_li.push(Rc::clone(queue));
-      }
-    }
-  }
   let mut drained = 0;
-  for (hash, wake_cnt) in msg_li {
-    let wake_cnt = usize::try_from(wake_cnt).unwrap_or(usize::MAX);
-    for queue in &queue_li {
-      queue.dispatch_wake(hash, wake_cnt);
+  for msg in msg_li {
+    if let Some(queue) = backend.get_cached_queue_phys(msg.tenant_id, msg.phys_db) {
+      queue.dispatch_wake(msg);
     }
     drained += 1;
   }

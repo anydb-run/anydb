@@ -13,10 +13,9 @@ use anydb_base::EngineKind;
 use anydb_net::Shutdown;
 use anydb_tenant::DEFAULT_TENANT;
 use anydb_valkey_server::{
-  ActiveSessionTable, ValkeyAuth, ValkeyBackend, ValkeyBootstrapReq, ValkeyTenantStore,
-  ValkeyWakeMesh, bootstrap_default_valkey,
+  ActiveSessionTable, ValkeyAuth, ValkeyBackend, ValkeyBootstrapReq, ValkeyServerMesh,
+  ValkeyTenantStore, ValkeyWakeMesh, bootstrap_default_valkey,
 };
-use hio::{Either, select, spawn_local};
 
 use super::{
   super::credential::{VALKEY_ALLOW_NO_PASSWORD_ENV, VALKEY_PASSWORD_ENV, required_env_password},
@@ -54,15 +53,15 @@ pub(super) async fn shared_valkey_runtime(
   lease_slot: u32,
   stop: &Shutdown,
   wake_mesh: Option<ValkeyWakeMesh>,
-) -> Result<ValkeyRuntime> {
+) -> Result<(ValkeyRuntime, Option<Rc<ValkeyServerMesh>>)> {
   let existing = scope.valkey_runtime.borrow().clone();
   if let Some(existing) = existing {
-    return Ok(existing);
+    return Ok((existing, None));
   }
   let _guard = scope.valkey_init.lock().await;
   let existing = scope.valkey_runtime.borrow().clone();
   if let Some(existing) = existing {
-    return Ok(existing);
+    return Ok((existing, None));
   }
   let plane_set = valkey_plane(cfg).await?;
   let passwd = required_env_password(VALKEY_PASSWORD_ENV, VALKEY_ALLOW_NO_PASSWORD_ENV)?;
@@ -86,9 +85,10 @@ pub(super) async fn shared_valkey_runtime(
   )
   .map_err(|err| Error::Server(err.to_string()))?
   .with_default_tenant(DEFAULT_TENANT);
-  // Each worker core owns one arena inbox driven by its real event-loop wake
-  // handle, so a producer on another core never leaves a blocked consumer
-  // waiting for the CDC resolved-timestamp cadence.
+  // Each worker core owns one scoped queue inbox and one cross-core server
+  // mesh driven by its real event-loop wake handle, so producers on sibling
+  // cores reach blocked waiters, `WAIT` barriers and subscribers without
+  // polling or waiting on the CDC resolved-timestamp cadence.
   let backend = ValkeyBackend::from_parts(
     plane_set.data.client.clone(),
     plane_set.data.keyspace_id,
@@ -96,33 +96,15 @@ pub(super) async fn shared_valkey_runtime(
     cfg.valkey.inline_value_max_byte,
   )
   .with_max_databases(cfg.valkey.max_databases);
-  let (backend, pump_rx) = match wake_mesh {
+  let (backend, server_mesh) = match wake_mesh {
     Some(mesh) => {
-      let (backend, pump_rx) = mesh.into_parts(backend);
-      (backend, Some(pump_rx))
+      let (backend, server_mesh) = mesh.bind_runtime(backend, stop);
+      (backend, Some(server_mesh))
     }
     // A single-event-loop deployment has no sibling core to fan out to, so its
     // queues keep their owned inbox and synchronous pump.
-    None => (backend, None),
+    None => (Rc::new(backend), None),
   };
-  let backend = Rc::new(backend);
-  // The pump owns every shared inbox read of this core, so a cross-core wake
-  // is dispatched to every queue instead of being consumed by one of them.
-  if let Some(pump_rx) = pump_rx {
-    let pump_backend = Rc::clone(&backend);
-    let pump_stop = stop.clone();
-    spawn_local(async move {
-      loop {
-        match select(pump_stop.wait(), pump_rx.recv()).await {
-          Either::Left(()) => return,
-          Either::Right(Ok(())) => {
-            pump_backend.pump_queue_wake();
-          }
-          Either::Right(Err(_)) => return,
-        }
-      }
-    });
-  }
   // The topology installs its core-level billing ring on the scope before the
   // runtime is built, so every session reports into the rollup the admin
   // endpoint serves instead of a private, unobservable ring.
@@ -142,7 +124,7 @@ pub(super) async fn shared_valkey_runtime(
   };
   spawn_lease_renew_task(Rc::clone(&runtime.auth), "valkey", stop);
   *scope.valkey_runtime.borrow_mut() = Some(runtime.clone());
-  Ok(runtime)
+  Ok((runtime, server_mesh))
 }
 
 /// Resolves the control-plane store and data plane once per scope.

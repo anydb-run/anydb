@@ -18,7 +18,7 @@ use anydb_kv::{KvClient, MutationEntry, TiKvTxn};
 pub(crate) use anydb_valkey_store::View;
 use anydb_valkey_store::{
   DbMapEntry, Error as StoreError, PhysDb, SubTag, TxnHook, ValkeyKeyspace, ValkeyMeta,
-  ValkeyStore, counter_slot_key, hash_data_end, sub_key,
+  ValkeyStore, counter_slot_key, hash_data_end, key_hash8, sub_key,
 };
 use hio::r#trait::RemoteWake;
 use hio_sync::AbortToken;
@@ -28,7 +28,7 @@ use crate::{
   block::{BlockGuard, BlockState},
   cfg::QueueCfg,
   error::{Error, Result},
-  wake::{KeyWakeHandle, KeyWakeInbox, NoopWake, WakeSlot},
+  wake::{KeyWakeHandle, KeyWakeInbox, KeyWakeMsg, NoopWake, WakeSlot},
 };
 
 /// One open transaction together with its pending mutation batch.
@@ -163,6 +163,13 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
   #[must_use]
   pub fn phys_db(&self) -> PhysDb {
     self.store.phys_db()
+  }
+
+  /// Database map epoch bound to this engine.
+  #[inline]
+  #[must_use]
+  pub fn db_epoch(&self) -> u64 {
+    self.store.db_epoch()
   }
 
   /// Marks this engine as dropped from its backend after a rotation or flush.
@@ -374,11 +381,10 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
       if abort.is_some_and(|abort| abort.check().is_err()) {
         break;
       }
-      let Some((hash, wake_cnt)) = self.key_wake.get().try_pop() else {
+      let Some(msg) = self.key_wake.get().try_pop() else {
         break;
       };
-      let wake_cnt = usize::try_from(wake_cnt).unwrap_or(usize::MAX);
-      self.block.borrow_mut().dispatch(hash, wake_cnt);
+      self.dispatch_wake(msg);
       cnt += 1;
     }
     cnt
@@ -394,9 +400,16 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     if cnt == 0 {
       return Ok(());
     }
-    self.key_wake.get().wake(key, cnt)?;
+    let tenant_id = self.tenant_id();
+    let phys_db = self.phys_db();
+    let db_epoch = self.db_epoch();
+    let hash = key_hash8(key);
+    self
+      .key_wake
+      .get()
+      .wake_scoped(tenant_id, phys_db, Some(db_epoch), hash, cnt)?;
     for handle in &self.fanout {
-      handle.wake(key, cnt)?;
+      handle.wake_scoped(tenant_id, phys_db, Some(db_epoch), hash, cnt)?;
     }
     // A core-level pump owns every shared inbox that carries a scheduler
     // signal; draining it here would dispatch a peer-targeted message into
@@ -408,12 +421,27 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     Ok(())
   }
 
-  /// Dispatches one already drained key notification to this queue's waiters.
+  /// Dispatches one already drained scoped key notification to this queue's waiters.
   ///
-  /// The core-level pump drains the shared inbox once and calls this entry for
-  /// every queue of the core, so a wake is never consumed by the wrong queue.
-  pub fn dispatch_wake(&self, hash: [u8; 8], wake_cnt: usize) -> usize {
-    self.block.borrow_mut().dispatch(hash, wake_cnt)
+  /// Notifications targeting another tenant, physical database or map epoch
+  /// are ignored so a shared inbox can never cross-wake an unrelated waiter.
+  pub fn dispatch_wake(&self, msg: KeyWakeMsg) -> usize {
+    if msg.tenant_id != self.tenant_id()
+      || msg.phys_db != self.phys_db()
+      || msg.db_epoch.is_some_and(|epoch| epoch != self.db_epoch())
+    {
+      return 0;
+    }
+    let wake_cnt = usize::try_from(msg.wake_cnt).unwrap_or(usize::MAX);
+    self.block.borrow_mut().dispatch(msg.key_hash, wake_cnt)
+  }
+
+  /// Wakes local waiters of one key without broadcasting across cores.
+  pub fn dispatch_local(&self, key: &[u8], wake_cnt: usize) -> usize {
+    if wake_cnt == 0 {
+      return 0;
+    }
+    self.block.borrow_mut().dispatch(key_hash8(key), wake_cnt)
   }
 
   /// Wakes every waiter registered on one key.

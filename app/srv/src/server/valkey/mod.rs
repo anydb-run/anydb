@@ -11,13 +11,16 @@
 //! in-band TLS upgrade frame, so a listener is either plain or encrypted for
 //! its lifetime.
 //!
-//! Fan-out has one track. The plaintext and TLS listeners of one core share a
-//! registry and are linked through [`ValkeyServer::link_mesh`], so a local
-//! publication reaches both without a storage round trip. Every sibling core
-//! of the same node, and every remote node, receives publications only through
-//! the committed `SYS_VALKEY_PUBSUB` CDC rows; the daemon never calls
-//! `add_remote_peer` or attaches a `CoreWakeGate`, so the same message cannot
-//! be delivered twice and no wake path stays half-wired.
+//! Fan-out and replication alignment follow two explicit boundaries:
+//! - Intra-node cross-core: the plaintext and TLS listeners of one core share
+//!   one [`OutboundPlane`] and link via [`ValkeyServer::link_mesh`], while
+//!   sibling cores of a multi-core topology wire [`ValkeyServerMesh`] through
+//!   [`ValkeyWakeMesh`] so cross-core `WAIT`, `KeyWakeMsg` and local
+//!   publications deliver with zero polling and no manual `add_remote_peer`.
+//! - Cross-node CDC: remote nodes consume committed rows via
+//!   [`spawn_cdc_consumer`]. When cross-core mesh is wired on a multi-core node,
+//!   all cores of the origin node skip their own `SYS_VALKEY_PUBSUB` CDC echo so
+//!   no publication is ever delivered twice.
 //!
 //! The assembly is split by responsibility: [`runtime`] resolves the shared
 //! planes, [`cdc`] consumes the committed change feeds and [`gc`] drains the
@@ -32,7 +35,7 @@ use anydb_net::{CoreServer, CoreStat as ServerStat, NetListener, Shutdown, TlsMo
 use anydb_usage::UsageSender;
 use anydb_valkey_server::{
   ActiveSessionTable, TiKvClient, ValkeyAuthPlane, ValkeyBackend, ValkeyCdcHandle, ValkeyServer,
-  core_cfg,
+  ValkeyServerMesh, core_cfg,
 };
 use hio::{Either, current_net_core, select, spawn_local, time::sleep};
 
@@ -79,20 +82,20 @@ pub(crate) async fn spawn_listener_li(ctx: ModuleCtx<'_>) -> Result<Vec<Listener
   let mut handle_li = Vec::new();
   let node_id = u64::from(cluster_node_id);
   let lease_slot = lease_core_id(core_id, EngineKind::Valkey)?;
-  let runtime =
+  let (runtime, server_mesh) =
     shared_valkey_runtime(scope, cfg, cluster_node_id, lease_slot, stop, wake_mesh).await?;
   spawn_store_gc(&runtime, cfg.valkey.gc_batch_size, node_id, core_id, stop);
-  let mut plain_server = build_server(&runtime, node_id, core_id);
+  let mut plain_server = build_listener_server(&runtime, node_id, core_id, server_mesh.as_ref());
   if cfg.engine.tls_mode == TlsMode::Require {
     plain_server = plain_server.with_tls(tls_acceptor(cfg, scope)?);
   }
   let mut listen_li = vec![(engine_cfg.plain_listen, plain_server)];
   if let Some(addr) = engine_cfg.tls_listen {
     let slot = tls_acceptor(cfg, scope)?;
-    listen_li.push((
-      addr,
-      build_server(&runtime, node_id, core_id).with_tls(slot),
-    ));
+    let tls_server = build_listener_server(&runtime, node_id, core_id, server_mesh.as_ref())
+      .with_tls(slot)
+      .with_shared_outbound_from(&listen_li[0].1);
+    listen_li.push((addr, tls_server));
   }
   // Every listener of this core shares one CDC consumer, so the plaintext and
   // TLS servers never open two full keyspace streams. Same-thread listeners are
@@ -107,11 +110,10 @@ pub(crate) async fn spawn_listener_li(ctx: ModuleCtx<'_>) -> Result<Vec<Listener
     .map(|(_, server)| server.cdc_handle())
     .collect();
   spawn_cdc_consumer(scope, cdc_li, node_id, stop);
-  if let Some(cluster) = scope.valkey_plane.borrow().clone() {
-    let outbound_tap_li: Vec<_> = listen_li
-      .iter()
-      .map(|(_, server)| server.outbound_tap())
-      .collect();
+  if let Some(cluster) = scope.valkey_plane.borrow().clone()
+    && let Some((_, primary)) = listen_li.first()
+  {
+    let outbound_tap = primary.outbound_tap();
     let worker_stop = stop.clone();
     spawn_local(async move {
       let Some(mut resume_ts) = cdc::current_tso(&cluster, &worker_stop).await.map(Tso::new) else {
@@ -136,18 +138,10 @@ pub(crate) async fn spawn_listener_li(ctx: ModuleCtx<'_>) -> Result<Vec<Listener
               return;
             }
             Either::Right(Ok(Some(batch))) => {
-              // A batch is only complete when every exported scope projected it.
-              // Reopening from the unchanged resume timestamp retries the same
-              // change list, and each stream skips groups it already published.
-              let mut failed = false;
-              for tap in &outbound_tap_li {
-                if let Err(err) = tap(batch.change_li.as_slice(), batch.resolved_ts.get()) {
-                  log::warn!("valkey outbound replication tap failed: {err}");
-                  failed = true;
-                  break;
-                }
-              }
-              if failed {
+              // Plaintext and TLS listeners on this core share one `OutboundPlane`,
+              // so projecting once covers both without duplicating the backlog.
+              if let Err(err) = outbound_tap(batch.change_li.as_slice(), batch.resolved_ts.get()) {
+                log::warn!("valkey outbound replication tap failed: {err}");
                 feed.abort();
                 break;
               }
@@ -180,6 +174,20 @@ pub(crate) async fn spawn_listener_li(ctx: ModuleCtx<'_>) -> Result<Vec<Listener
     handle_li.push(spawn_listener(addr, server, stop, stat_li)?);
   }
   Ok(handle_li)
+}
+
+/// Builds one listener server bound to the optional cross-core server mesh.
+fn build_listener_server(
+  runtime: &ValkeyRuntime,
+  node_id: u64,
+  core_id: u32,
+  server_mesh: Option<&Rc<ValkeyServerMesh>>,
+) -> ValkeyServer {
+  let server = build_server(runtime, node_id, core_id);
+  match server_mesh {
+    Some(mesh) => server.with_core_mesh(Rc::clone(mesh)),
+    None => server,
+  }
 }
 
 /// Builds one server sharing the scope-local auth, backend and active-session registry.

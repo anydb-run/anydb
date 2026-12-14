@@ -406,7 +406,7 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
       || self
         .queue_map
         .peek(&key)
-        .is_some_and(|queue| queue.phys_db() != phys)
+        .is_some_and(|queue| queue.phys_db() != phys || queue.db_epoch() != entry.db_epoch)
       || self
         .search_map
         .peek(&key)

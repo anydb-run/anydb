@@ -20,11 +20,9 @@ use std::{cell::RefCell, rc::Rc};
 use anydb_base::{TenantId, glob_match};
 use anydb_cdc::{CdcChange, WatchEvent, WatchKind};
 use anydb_kv::KvClient;
-use anydb_net::CoreInbox;
-use anydb_valkey_queue::{FnWake, NoopWake};
-use hio::{IoResult, rt::tuning::CoreState, select, r#trait::RemoteWake};
+use anydb_valkey_queue::NoopWake;
+use hio::{select, r#trait::RemoteWake};
 use hio_buf::LocalBufMut;
-use hio_mesh::{CoreWakeGate, InboxTx};
 use hio_sync::Notify;
 use ihash::{HashMap, HashMapExt};
 
@@ -32,7 +30,8 @@ use crate::{
   cdc_handle::ValkeyCdcHandle,
   error::Result,
   pubsub::{PubSubPush, PubSubSub, SubKind},
-  server::ValkeyServer,
+  pubsub_inbox::{PubSubInbox, PubSubPushHandle},
+  server::{PeerReplMap, ValkeyServer},
   session::ValkeySession,
 };
 
@@ -79,170 +78,6 @@ impl From<MeshPub> for MeshEvent {
   #[inline]
   fn from(pub_msg: MeshPub) -> Self {
     Self::Pub(pub_msg)
-  }
-}
-
-/// Receive side of one worker core's mesh inbox.
-///
-/// The inbox stays on its owner core; a producer on any thread holds an owned
-/// [`PubSubPushHandle`] built from [`Self::sender`]. The sleep gate drives the
-/// executor's own [`CoreState`], so a cross-core push only issues a wake while
-/// the owner core is parked; a running core reads the message through the
-/// shared queue's waker instead. The local wake signal lives on the owning
-/// server, so the inbox itself carries no shared notification state.
-pub struct PubSubInbox<W: RemoteWake = NoopWake> {
-  inbox: CoreInbox<MeshEvent>,
-  /// Sleep-gate ingredients: the remote wake and the executor state it drives.
-  remote: Option<(W, CoreState)>,
-  /// Event popped during the sleep-edge recheck, kept for the next read.
-  backlog: Option<MeshEvent>,
-}
-
-impl PubSubInbox<NoopWake> {
-  /// Builds an empty inbox that owns no cross-core sleep gate.
-  #[must_use]
-  pub fn new() -> Self {
-    Self {
-      inbox: CoreInbox::new(),
-      remote: None,
-      backlog: None,
-    }
-  }
-
-  /// Attaches a sleep gate that drives the executor [`CoreState`].
-  ///
-  /// The gate and the executor must share one state; a private second state
-  /// never observes `CORE_SLEEPING`, so a parked core would miss every remote
-  /// wake. The isolated `CoreState::new()` form is gone: every caller passes
-  /// the state its executor actually parks on.
-  #[must_use]
-  pub fn with_remote_state<F>(self, wake: F, core_state: CoreState) -> PubSubInbox<FnWake<F>>
-  where
-    F: Fn() -> IoResult<()> + Send + Sync + Clone + 'static,
-  {
-    PubSubInbox {
-      inbox: self.inbox,
-      remote: Some((FnWake::new(wake), core_state)),
-      backlog: self.backlog,
-    }
-  }
-}
-
-impl<W: RemoteWake> PubSubInbox<W> {
-  /// Whether the inbox holds a queued event.
-  #[inline]
-  #[must_use]
-  pub fn has_pending(&mut self) -> bool {
-    if self.backlog.is_none() {
-      self.backlog = self.inbox.try_pop();
-    }
-    self.backlog.is_some()
-  }
-
-  /// Arms the owning core for sleep and rechecks the inbox under a full barrier.
-  ///
-  /// Returns `true` when the core may park; the caller must then call
-  /// [`Self::finish_sleep`] after the park returns. An event that raced the arm
-  /// parks in the backlog and the caller keeps running.
-  pub fn prepare_sleep(&mut self) -> bool {
-    match &self.remote {
-      Some((wake, state)) => {
-        // A temporary gate shares the executor state, so the sleep edge stays
-        // the one the executor parks on.
-        CoreWakeGate::new_with_state(wake.clone(), state.clone())
-          .prepare_sleep(|| self.has_pending())
-      }
-      None => !self.has_pending(),
-    }
-  }
-
-  /// Restores the running state after a parked core wakes up.
-  #[inline]
-  pub fn finish_sleep(&self) {
-    if let Some((wake, state)) = &self.remote {
-      CoreWakeGate::new_with_state(wake.clone(), state.clone()).finish_sleep();
-    }
-  }
-
-  /// Pops one queued event, including one parked during the sleep recheck.
-  #[inline]
-  pub fn try_pop(&mut self) -> Option<MeshEvent> {
-    if let Some(event) = self.backlog.take() {
-      return Some(event);
-    }
-    self.inbox.try_pop()
-  }
-
-  /// Waits until one event is queued, so a parked loop wakes on any push.
-  ///
-  /// A remote-core publish signals the executor gate only while the core is
-  /// parked; a running core picks the event through the shared queue's own
-  /// waker, which is what keeps a parked subscribed session responsive without
-  /// any polling.
-  #[inline]
-  pub async fn recv(&mut self) -> Option<MeshEvent> {
-    self.inbox.recv().await
-  }
-
-  /// Drains every queued event.
-  fn drain(&mut self) -> Vec<MeshEvent> {
-    let mut out_li = Vec::new();
-    if let Some(event) = self.backlog.take() {
-      out_li.push(event);
-    }
-    while let Some(event) = self.inbox.try_pop() {
-      out_li.push(event);
-    }
-    out_li
-  }
-}
-
-impl<W: RemoteWake + Clone> PubSubInbox<W> {
-  /// Creates a thread-safe producer handle for this inbox.
-  ///
-  /// The handle owns its queue sender plus a clone of the sleep-gate pair, so
-  /// any pinned worker thread can push through it without the inbox staying
-  /// borrowed and without leaking the inbox itself.
-  #[inline]
-  #[must_use]
-  pub fn sender(&self) -> PubSubPushHandle<W> {
-    PubSubPushHandle {
-      tx: self.inbox.sender(),
-      remote: self.remote.clone(),
-    }
-  }
-}
-
-impl Default for PubSubInbox<NoopWake> {
-  #[inline]
-  fn default() -> Self {
-    Self::new()
-  }
-}
-
-/// Thread-safe producer half of one [`PubSubInbox`].
-pub struct PubSubPushHandle<W: RemoteWake = NoopWake> {
-  tx: InboxTx<MeshEvent>,
-  /// Sleep-gate pair of the owner core, cloned at handle time.
-  remote: Option<(W, CoreState)>,
-}
-
-impl<W: RemoteWake> PubSubPushHandle<W> {
-  /// Delivers one event and wakes the owner core while it is parked.
-  ///
-  /// # Errors
-  ///
-  /// Forwards the remote wake failure; a silently dropped wake would leave a
-  /// parked subscriber without the message until an unrelated event arrives.
-  #[inline]
-  pub fn push(&self, event: MeshEvent) -> IoResult<()> {
-    // A closed receiver drops the event; the owner core is gone, so nothing
-    // can consume it.
-    let _ = self.tx.send(event);
-    match &self.remote {
-      Some((wake, state)) => CoreWakeGate::new_with_state(wake.clone(), state.clone()).notify(),
-      None => Ok(()),
-    }
   }
 }
 
@@ -486,12 +321,12 @@ impl<W: RemoteWake> MeshFanout<W> {
   /// Returns the first cross-core wake failure instead of folding it away.
   pub(crate) fn publish(&self, event: &MeshEvent) -> Result<()> {
     for (peer, wake) in &self.peer_li {
-      peer.borrow_mut().sender().push(event.clone())?;
+      peer.borrow().sender().push(event.clone())?;
       // A subscribed connection may be parked on its read side, so the mesh
       // arrival itself has to wake the peer core before any command reaches
       // it. The connection that drains the inbox resolves every local
       // subscriber and wakes its own session signal.
-      wake.notify_one();
+      wake.notify_waiter_li();
     }
     for peer in &self.remote_peer_li {
       peer.push(event.clone())?;
@@ -552,6 +387,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
   /// lifetime, so a publisher on this core copies each event into the remote
   /// inbox and wakes the parked target through its sleep gate.
   pub fn add_remote_peer(&self, peer: PubSubPushHandle<W>) {
+    self.cross_core_mesh.set(true);
     self.mesh_peer.borrow_mut().add_remote_peer(peer);
   }
 
@@ -559,6 +395,10 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
   pub fn link_mesh(&self, other: &Self) {
     if Rc::ptr_eq(&self.mesh_in, &other.mesh_in) {
       return;
+    }
+    if self.core_id() != other.core_id() {
+      self.cross_core_mesh.set(true);
+      other.cross_core_mesh.set(true);
     }
     self
       .mesh_peer
@@ -572,33 +412,18 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
 
   /// Drains the cross-core inbox into the local subscriber registry.
   pub(crate) fn pump_mesh(&self) {
-    let event_li = self.mesh_in.borrow_mut().drain();
-    if event_li.is_empty() {
-      return;
+    let event_li = self.mesh_in.borrow().drain();
+    if !event_li.is_empty() {
+      apply_mesh_event_li(
+        &self.pubsub,
+        &self.peer_repl,
+        &self.mesh_notify,
+        self.core_id(),
+        &event_li,
+      );
     }
-    // Every drained event releases the parked readers of this core once, so a
-    // push that raced a running command boundary is never left sleeping.
-    self.mesh_notify.notify_one();
-    for event in &event_li {
-      match event {
-        MeshEvent::Pub(message) => {
-          self.pubsub.borrow_mut().deliver_local(
-            message.tenant_id,
-            message.is_shard,
-            &message.channel,
-            &message.payload,
-          );
-        }
-        // A peer core's replica progress feeds the `WAIT` summary of this core,
-        // and any parked waiter rechecks the projection gate.
-        MeshEvent::Repl(prog) => {
-          self.peer_repl.borrow_mut().insert(
-            (prog.scope.0, prog.scope.1, u64::from(prog.from_core)),
-            prog.clone(),
-          );
-          self.mesh_notify.notify_one();
-        }
-      }
+    if let Some(core_mesh) = &self.core_mesh {
+      core_mesh.pump();
     }
   }
 
@@ -697,7 +522,12 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     // the core runs reaches the next command boundary's drain, and a push
     // that lands while the core parks fires the executor sleep gate, which
     // re-polled this future exactly to recheck the queue.
-    if self.mesh_in.borrow_mut().has_pending() {
+    if self.mesh_in.borrow().has_pending()
+      || self
+        .core_mesh
+        .as_ref()
+        .is_some_and(|mesh| mesh.has_pending())
+    {
       return;
     }
     select(session_wake.notified(), self.mesh_notify.notified()).await;
@@ -747,6 +577,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       lua: Rc::clone(&self.lua),
       acl_sync: Rc::clone(&self.acl_sync),
       auth: Rc::clone(&self.auth),
+      cross_core_mesh: Rc::clone(&self.cross_core_mesh),
       node_id: self.node_id(),
       core_id: self.core_id(),
     }
@@ -760,5 +591,46 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
   /// Applies one ordered CDC change to pub/sub, Lua and blocked consumers.
   pub fn apply_cdc_change(&self, change: &CdcChange) -> Result<usize> {
     self.cdc_handle().apply_cdc_change(change)
+  }
+}
+
+/// Applies one batch of drained mesh events to a single server's local state.
+pub(crate) fn apply_mesh_event_li(
+  pubsub: &RefCell<PubSubHub>,
+  peer_repl: &RefCell<PeerReplMap>,
+  mesh_notify: &Notify,
+  core_id: u32,
+  event_li: &[MeshEvent],
+) {
+  // Every drained event releases the parked readers of this core once, so a
+  // push that raced a running command boundary is never left sleeping.
+  mesh_notify.notify_waiter_li();
+  for event in event_li {
+    match event {
+      MeshEvent::Pub(message) => {
+        pubsub.borrow_mut().deliver_local(
+          message.tenant_id,
+          message.is_shard,
+          &message.channel,
+          &message.payload,
+        );
+      }
+      // A peer core's replica progress feeds the `WAIT` summary of this core,
+      // and any parked waiter rechecks the projection gate. Summaries from this
+      // same core (for example a same-core TLS sibling sharing `OutboundPlane`)
+      // never enter `peer_repl`, avoiding double-counting while still waking
+      // local waiters. Empty replica lists remove the peer slot on disconnect.
+      MeshEvent::Repl(prog) => {
+        if prog.from_core != core_id {
+          let key = (prog.scope.0, prog.scope.1, u64::from(prog.from_core));
+          if prog.ack_offset_li.is_empty() {
+            peer_repl.borrow_mut().remove(&key);
+          } else {
+            peer_repl.borrow_mut().insert(key, prog.clone());
+          }
+        }
+        mesh_notify.notify_waiter_li();
+      }
+    }
   }
 }
