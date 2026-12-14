@@ -147,7 +147,7 @@ fn role_ids_are_isolated_by_tenant_and_engine() -> TestResult {
     let valkey_key = AutoIdKey::role(3, EngineKind::Valkey);
     assert_eq!(pg_key.db_id(), 0);
     assert_eq!(valkey_key.db_id(), 0);
-    assert_ne!(pg_key.seq_id(), valkey_key.seq_id());
+    assert_ne!(pg_key.object_id(), valkey_key.object_id());
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

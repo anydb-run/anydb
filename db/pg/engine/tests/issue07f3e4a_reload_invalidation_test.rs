@@ -73,7 +73,7 @@ fn independent_key(
     .meta
     .pg_oid
     .get();
-  AutoIdKey::column(tenant_id.get(), db_id.get(), 0, pg_oid).map_err(|e| e.to_string())
+  Ok(AutoIdKey::column(tenant_id.get(), db_id.get(), 0, pg_oid))
 }
 
 #[test]

@@ -10,7 +10,7 @@
 use core::{cell::RefCell, fmt, iter::repeat_n};
 use std::rc::Rc;
 
-use anydb_autoid::{AutoIdKey, AutoIdKind, SYS_DOMAIN_FLAG};
+use anydb_autoid::{AutoIdKey, AutoIdKind};
 use anydb_base::{DatabaseId, OwnedDatum, SqlType, TenantId};
 use anydb_kv::{KvClient, TiKvClient};
 use anydb_plan::{SequenceCall, SequenceCallKind};
@@ -350,7 +350,7 @@ impl<B: KvClient> SequenceExec<B> {
       u64::try_from(demand).map_err(|_| Error::SequenceExhausted(call.name.as_str().into()))?;
     let budget = ctx.budget;
     let range = ctx
-      .race(cache.alloc_batch_budget(key, AutoIdKind::Int8, count, now_ms, budget))
+      .race(cache.alloc_batch_budget(key, AutoIdKind::NamedSeq, count, now_ms, budget))
       .await??;
     slot.tick_li.reserve(demand);
     for tick in range {
@@ -411,15 +411,17 @@ impl<B: KvClient> SequenceExec<B> {
                     .and_then(TickCache::take)
                     .ok_or(Error::Invalid("sequence tick batch is drained"))?;
                   let value = map_distributed_tick(tick, &call.name, meta)?;
-                  state.borrow_mut().store(key.seq_id(), value);
+                  state.borrow_mut().store(key.object_id(), value);
                   value
                 }
-                None => state.borrow_mut().nextval(key.seq_id(), &call.name, meta)?,
+                None => state
+                  .borrow_mut()
+                  .nextval(key.object_id(), &call.name, meta)?,
               }
             }
             SequenceCallKind::CurrVal => {
               let key = sequence_key(ctx.tenant_id, ctx.db_id, &call.name);
-              state.borrow().currval(key.seq_id(), &call.name)?
+              state.borrow().currval(key.object_id(), &call.name)?
             }
           };
           row.push(OwnedDatum::Int8(value));
@@ -454,24 +456,21 @@ impl<B: KvClient> SequenceExec<B> {
 }
 
 /// Domain salt of the hashed sequence namespace.
-///
-/// User column watermarks are keyed by `(table_id << 32) | col_id`, and the
-/// salted digest still clears `SYS_DOMAIN_FLAG`, so it lands in that same user
-/// domain. The dedicated tag only moves the digest away from the low-entropy
-/// bare-name space: aliasing a real identity watermark then requires a random
-/// hash collision of roughly `2^-63` per sequence, not an impossibility.
 const SEQ_NAME_TAG: &[u8] = b"anydb/sequence\x1f";
 
 /// Stable auto-increment key of one schema-qualified folded sequence name.
 fn sequence_key(tenant_id: TenantId, db_id: DatabaseId, name: &str) -> AutoIdKey {
-  // Salting keeps the digest out of the bare-name space, but the folded value
-  // shares the structured `(table, column)` domain: an alias is a ~2^-63
-  // random collision, not something the salt can rule out.
   let mut mixed = SmallVec::<[u8; 96]>::new();
   mixed.extend_from_slice(SEQ_NAME_TAG);
   mixed.extend_from_slice(name.as_bytes());
-  let seq_id = ihash::hash64(&mixed) & !SYS_DOMAIN_FLAG;
-  AutoIdKey::from_raw(tenant_id.get(), db_id.get(), seq_id)
+  let name_hash = ihash::hash64(&mixed);
+  AutoIdKey::domain(
+    AutoIdKind::NamedSeq,
+    tenant_id.get(),
+    db_id.get(),
+    name_hash,
+    0,
+  )
 }
 
 impl<B: KvClient> ExecutorMeta for SequenceExec<B> {

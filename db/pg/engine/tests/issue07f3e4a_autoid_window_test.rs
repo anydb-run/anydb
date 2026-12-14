@@ -5,8 +5,10 @@ mod support;
 use std::rc::Rc;
 
 use anydb_autoid::{AutoIdCfg, AutoIdKey, AutoIdKind, BoundedAutoIdCache, TiKvAutoIdStore};
-use anydb_base::TimeoutBudget;
+use anydb_base::{DatabaseId, TenantId, TimeoutBudget, Tso};
+use anydb_cdc::InvalidationKey;
 use anydb_kv_mock::MockTiKvClient;
+use anydb_pg_engine::RuntimeInvalidation;
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 
@@ -26,7 +28,7 @@ fn force_rebase_never_lowers_a_reserved_watermark() -> TestResult {
   let rt = MockRuntime::new().map_err(|e| e.to_string())?;
   rt.block_on(async {
     let cache = cache()?;
-    let key = AutoIdKey::column(1, 1, 0, 41).map_err(|e| e.to_string())?;
+    let key = AutoIdKey::column(1, 1, 0, 41);
     for _ in 0..32 {
       cache
         .alloc_one(key, AutoIdKind::Int8, 0)
@@ -58,26 +60,110 @@ fn table_component_invalidates_embedded_table_window() -> TestResult {
   let rt = MockRuntime::new().map_err(|e| e.to_string())?;
   rt.block_on(async {
     let cache = cache()?;
-    let logical = AutoIdKey::MAX_COLUMN_TABLE_ID + 1;
-    let component =
-      AutoIdKey::column_table_component(logical, 12_345).map_err(|e| e.to_string())?;
-    assert_eq!(component, 12_345);
-    let key = AutoIdKey::column(1, 1, component, 3).map_err(|e| e.to_string())?;
-    assert_eq!(key.column_table_id(), component);
+    for table_id in [(1_u64 << 31), (1_u64 << 32) + 7, u64::MAX] {
+      let key = AutoIdKey::column(1, 1, table_id, 3);
+      assert_eq!(key.column_table_id(), table_id);
 
-    for _ in 0..2 {
-      cache
-        .alloc_one(key, AutoIdKind::Int8, 0)
-        .await
-        .map_err(|e| e.to_string())?;
+      for _ in 0..2 {
+        cache
+          .alloc_one(key, AutoIdKind::Int8, 0)
+          .await
+          .map_err(|e| e.to_string())?;
+      }
+      assert!(cache.slot_of(key).is_some());
+      assert_eq!(
+        cache.invalidate_table(1, 1, table_id),
+        1,
+        "the exact 64-bit table id must find the embedded table window"
+      );
+      assert!(cache.slot_of(key).is_none());
     }
-    assert!(cache.slot_of(key).is_some());
+    Ok(())
+  })
+}
+
+#[test]
+fn cdc_invalidation_isolates_64bit_column_and_system_oid_windows() -> TestResult {
+  let rt = MockRuntime::new().map_err(|e| e.to_string())?;
+  rt.block_on(async {
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default()).map_err(|e| e.to_string())?);
+    let col_edge = AutoIdKey::column(1, 1, u64::MAX, u32::MAX);
+    let col_high = AutoIdKey::column(1, 1, (1_u64 << 32) + 7, 1);
+    let sys_oid = AutoIdKey::system(AutoIdKind::Oid, 1, 1);
+
+    let cache = &engine.probe().auto_id.0;
     assert_eq!(
-      cache.invalidate_table(1, 1, component),
-      1,
-      "the exact table component must find the embedded table window"
+      cache
+        .alloc_one(col_edge, AutoIdKind::Int8, 0)
+        .await
+        .map_err(|e| e.to_string())?,
+      1
     );
-    assert!(cache.slot_of(key).is_none());
+    assert_eq!(
+      cache
+        .alloc_one(col_high, AutoIdKind::Int8, 0)
+        .await
+        .map_err(|e| e.to_string())?,
+      1
+    );
+    let oid_first = cache
+      .alloc_one(sys_oid, AutoIdKind::Oid, 0)
+      .await
+      .map_err(|e| e.to_string())?;
+    assert_eq!(oid_first, i64::from(anydb_catalog::FIRST_USER_OID));
+
+    let slot_edge = cache
+      .slot_of(col_edge)
+      .ok_or_else(|| String::from("missing edge slot"))?;
+    // A newer downward watermark on col_edge drops only col_edge and keeps col_high and sys_oid.
+    engine.apply_invalidation(RuntimeInvalidation::from_key(
+      InvalidationKey::AutoId {
+        tenant_id: TenantId::new(1),
+        db_id: DatabaseId::new(1),
+        kind: col_edge.kind(),
+        object_id: col_edge.object_id(),
+        sub_id: col_edge.sub_id(),
+        watermark: Some(0),
+      },
+      Tso::new(slot_edge.commit_ts.saturating_add(1)),
+    ));
+    assert!(cache.slot_of(col_edge).is_none());
+    assert!(cache.slot_of(col_high).is_some());
+    assert!(cache.slot_of(sys_oid).is_some());
+    assert_eq!(
+      cache
+        .alloc_one(col_high, AutoIdKind::Int8, 0)
+        .await
+        .map_err(|e| e.to_string())?,
+      2
+    );
+    let oid_second = cache
+      .alloc_one(sys_oid, AutoIdKind::Oid, 0)
+      .await
+      .map_err(|e| e.to_string())?;
+    assert_eq!(oid_second, oid_first + 1);
+
+    // Invalidating system OID via CDC drops only the OID window, keeping col_high.
+    engine.apply_invalidation(RuntimeInvalidation::from_key(
+      InvalidationKey::AutoId {
+        tenant_id: TenantId::new(1),
+        db_id: DatabaseId::new(1),
+        kind: sys_oid.kind(),
+        object_id: sys_oid.object_id(),
+        sub_id: sys_oid.sub_id(),
+        watermark: None,
+      },
+      Tso::new(slot_edge.commit_ts.saturating_add(2)),
+    ));
+    assert!(cache.slot_of(sys_oid).is_none());
+    assert!(cache.slot_of(col_high).is_some());
+    assert_eq!(
+      cache
+        .alloc_one(sys_oid, AutoIdKind::Oid, 0)
+        .await
+        .map_err(|e| e.to_string())?,
+      oid_first + 8
+    );
     Ok(())
   })
 }

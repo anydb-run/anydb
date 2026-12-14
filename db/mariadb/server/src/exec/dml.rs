@@ -145,8 +145,7 @@ fn deferred_of<B: KvClient>(
     meta.db_id.get(),
     meta.table_id.get(),
     auto_col.get(),
-  )
-  .map_err(|err| Error::from(SqlErr::internal(format!("auto id key failed: {err}"))))?;
+  );
   Ok(Some(
     deferred_auto_id(
       ctx.engine.auto_id(),

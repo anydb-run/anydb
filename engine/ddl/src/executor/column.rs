@@ -344,19 +344,18 @@ impl<B: KvClient> DdlExecutor<B> {
     if let Some(fence) = fence {
       self.wait_schema_convergence(fence, budget, abort).await?;
     }
-    if let Ok(key) = AutoIdKey::column(
+    let key = AutoIdKey::column(
       next.tenant_id.get(),
       next.db_id.get(),
       next.table_id.get(),
       col_id.get(),
-    ) {
-      self.alloc.invalidate(key);
-      if let Err(err) = self.alloc.remove(key, budget).await {
-        log::warn!(
-          "auto-id watermark of dropped column {} stayed: {err}",
-          col_id.get()
-        );
-      }
+    );
+    self.alloc.invalidate(key);
+    if let Err(err) = self.alloc.remove(key, budget).await {
+      log::warn!(
+        "auto-id watermark of dropped column {} stayed: {err}",
+        col_id.get()
+      );
     }
     Ok(DropColumnReport {
       meta: next,

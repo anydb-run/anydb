@@ -122,8 +122,12 @@ pub enum InvalidationKey {
     tenant_id: TenantId,
     /// Owning database.
     db_id: DatabaseId,
-    /// Changed sequence identifier.
-    seq_id: u64,
+    /// Auto-id domain tag.
+    kind: u8,
+    /// Primary object identifier inside the domain (64-bit).
+    object_id: u64,
+    /// Sub-object identifier inside the object.
+    sub_id: u64,
     /// Committed durable watermark (`SYS_AUTOID` 8-byte big-endian value), when present.
     watermark: Option<i64>,
   },

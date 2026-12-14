@@ -10,8 +10,8 @@ use std::time::Instant;
 
 use anydb_base::{TimeoutBudget, cas_backoff_wait};
 use anydb_catalog::{
-  autoid_key, autoid_table_end, autoid_table_prefix, autoid_tenant_end, autoid_tenant_prefix,
-  commit_mutation_li_at, is_cas_conflict,
+  autoid_db_end, autoid_db_prefix, autoid_key, autoid_table_end, autoid_table_prefix,
+  autoid_tenant_end, autoid_tenant_prefix, commit_mutation_li_at, is_cas_conflict,
 };
 use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
@@ -250,7 +250,13 @@ impl<C: KvClient> AutoIdStore for TiKvAutoIdStore<C> {
     let min_count = i64::try_from(req.min_count).map_err(|_| AutoIdErr::BadCount {
       count: req.min_count,
     })?;
-    let raw_key = autoid_key(req.key.tenant_id, req.key.db_id, req.key.seq_id);
+    let raw_key = autoid_key(
+      req.key.tenant_id,
+      req.key.db_id,
+      req.key.kind,
+      req.key.object_id,
+      req.key.sub_id,
+    );
     let floor = req.first.saturating_sub(1);
     for attempt in 0..MAX_CAS_ROUND {
       check_budget(&budget)?;
@@ -300,7 +306,13 @@ impl<C: KvClient> AutoIdStore for TiKvAutoIdStore<C> {
     if min_next_val > type_max {
       return Err(AutoIdErr::Overflow { max: type_max });
     }
-    let raw_key = autoid_key(key.tenant_id, key.db_id, key.seq_id);
+    let raw_key = autoid_key(
+      key.tenant_id,
+      key.db_id,
+      key.kind,
+      key.object_id,
+      key.sub_id,
+    );
     for attempt in 0..MAX_CAS_ROUND {
       check_budget(&budget)?;
       let start_ts = self.client.tso().await?;
@@ -356,7 +368,13 @@ impl<C: KvClient> AutoIdStore for TiKvAutoIdStore<C> {
       return Err(AutoIdErr::Overflow { max: type_max });
     }
     let next = next_val.max(0);
-    let raw_key = autoid_key(key.tenant_id, key.db_id, key.seq_id);
+    let raw_key = autoid_key(
+      key.tenant_id,
+      key.db_id,
+      key.kind,
+      key.object_id,
+      key.sub_id,
+    );
     for attempt in 0..MAX_CAS_ROUND {
       check_budget(&budget)?;
       let start_ts = self.client.tso().await?;
@@ -385,7 +403,13 @@ impl<C: KvClient> AutoIdStore for TiKvAutoIdStore<C> {
   }
 
   async fn remove(&self, key: AutoIdKey, budget: TimeoutBudget) -> Result<()> {
-    let raw_key = autoid_key(key.tenant_id, key.db_id, key.seq_id);
+    let raw_key = autoid_key(
+      key.tenant_id,
+      key.db_id,
+      key.kind,
+      key.object_id,
+      key.sub_id,
+    );
     for attempt in 0..MAX_CAS_ROUND {
       check_budget(&budget)?;
       let start_ts = self.client.tso().await?;
@@ -438,17 +462,13 @@ impl<C: KvClient> AutoIdStore for TiKvAutoIdStore<C> {
   }
 
   async fn remove_db(&self, tenant_id: u64, db_id: u64, budget: TimeoutBudget) -> Result<()> {
-    let mut begin = autoid_tenant_prefix(tenant_id);
-    begin.extend_from_slice(&db_id.to_be_bytes());
-    let end = match db_id.checked_add(1) {
-      Some(next) => {
-        let mut end = autoid_tenant_prefix(tenant_id);
-        end.extend_from_slice(&next.to_be_bytes());
-        end
-      }
-      None => autoid_tenant_end(tenant_id),
-    };
-    self.purge_range(begin, end, budget).await
+    self
+      .purge_range(
+        autoid_db_prefix(tenant_id, db_id),
+        autoid_db_end(tenant_id, db_id),
+        budget,
+      )
+      .await
   }
 }
 

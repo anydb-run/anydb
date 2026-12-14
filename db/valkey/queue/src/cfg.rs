@@ -1,6 +1,6 @@
 //! Per-core queue configuration and physical key projection.
 
-use anydb_autoid::{AutoIdCfg, AutoIdKey};
+use anydb_autoid::{AutoIdCfg, AutoIdKey, AutoIdKind};
 use anydb_base::TenantId;
 use anydb_valkey_store::{
   CONTAINER_INLINE_MAX_BYTES, PhysDb, STRING_CHUNK_BYTES, SubTag, ValkeyKeyspace, sub_key,
@@ -69,24 +69,32 @@ impl QueueCfg {
 
 /// Identity of the auto-increment sequence backing one queue.
 ///
-/// Bit 63 of the AutoID database field carries the physical space, so the
-/// identity and rotation namespaces of one physical identifier never share a
-/// sequence. Physical rotation identifiers are PD TSO values and identity
-/// identifiers are logical database selectors, both below that bit.
+/// Uses the dedicated [`AutoIdKind::Queue`] domain so queue sequence keys never
+/// collide with user columns or system identifier domains. Bit 63 of the
+/// AutoID database field carries the physical space, keeping the identity and
+/// rotation namespaces separate.
 #[inline]
 #[must_use]
 pub fn queue_seq_key(tenant_id: TenantId, phys: PhysDb, queue_seq: u64) -> AutoIdKey {
-  AutoIdKey::from_raw(tenant_id.get(), autoid_db_id(phys), queue_seq)
+  AutoIdKey::domain(
+    AutoIdKind::Queue,
+    tenant_id.get(),
+    autoid_db_id(phys),
+    queue_seq,
+    0,
+  )
 }
 
 /// Identity of the AutoID sequence feeding the left side of one queue.
 #[inline]
 #[must_use]
 pub fn queue_head_seq_key(tenant_id: TenantId, phys: PhysDb, queue_seq: u64) -> AutoIdKey {
-  AutoIdKey::from_raw(
+  AutoIdKey::domain(
+    AutoIdKind::Queue,
     tenant_id.get(),
     autoid_db_id(phys),
-    queue_seq ^ (1_u64 << 63),
+    queue_seq,
+    1,
   )
 }
 

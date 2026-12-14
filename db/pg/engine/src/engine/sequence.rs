@@ -108,7 +108,7 @@ impl<B: KvClient> SequenceRuntime<B> {
       .and_then(|entry| entry.owned_by);
     let Some((table_id, col_id)) = owned_by else {
       return Ok((
-        AutoIdKey::column(tenant_id.get(), db_id.get(), 0, pg_oid.get())?,
+        AutoIdKey::column(tenant_id.get(), db_id.get(), 0, pg_oid.get()),
         AutoIdKind::Int8,
       ));
     };

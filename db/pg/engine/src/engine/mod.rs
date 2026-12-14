@@ -361,10 +361,6 @@ pub struct CreateRoleSpec<'a> {
 }
 
 /// Builds the shared distributed identity of one serial column.
-///
-/// Embedded tables carry 56-bit seeded logical ids, which cannot share the
-/// 31-bit table domain of a column key. Their physical table id is unique per
-/// storage table, so it is the stable key component in that case.
 pub(crate) fn auto_id_key_for_column(
   table: &TableMeta,
   col: ColId,
@@ -375,19 +371,12 @@ pub(crate) fn auto_id_key_for_column(
       SqlType::Int4 => AutoIdKind::Int4,
       _ => AutoIdKind::Int8,
     });
-  let logical_id = table.table_id.get();
-  let table_key = if logical_id <= AutoIdKey::MAX_COLUMN_TABLE_ID {
-    logical_id
-  } else {
-    u64::try_from(table.phys_table_id)
-      .map_err(|_| Error::Session(Box::new(String::from("physical table id must be positive"))))?
-  };
   let key = AutoIdKey::column(
     table.tenant_id.get(),
     table.db_id.get(),
-    table_key,
+    table.table_id.get(),
     col.get(),
-  )?;
+  );
   Ok((key, kind))
 }
 

@@ -442,7 +442,7 @@ impl<B: KvClient> DdlExecutor<B> {
         SqlType::Int4 => AutoIdKind::Int4,
         _ => AutoIdKind::Int8,
       };
-      let key = AutoIdKey::column(tenant_id, db_id, table_id, col.col_id.get())?;
+      let key = AutoIdKey::column(tenant_id, db_id, table_id, col.col_id.get());
       self.alloc.reset(key, kind, 0, budget).await?;
     }
     Ok(())

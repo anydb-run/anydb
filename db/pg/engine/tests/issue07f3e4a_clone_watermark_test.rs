@@ -30,7 +30,13 @@ async fn watermark(engine: &EngineCtx<MockTiKvClient>, key: AutoIdKey) -> Result
   let ts = kv.tso().await.map_err(|e| e.to_string())?;
   let value_li = kv
     .get(GetReq {
-      key_li: vec![autoid_key(key.tenant_id(), key.db_id(), key.seq_id())],
+      key_li: vec![autoid_key(
+        key.tenant_id(),
+        key.db_id(),
+        key.kind(),
+        key.object_id(),
+        key.sub_id(),
+      )],
       ts,
       mode: ReadMode::Leader,
       budget: TimeoutBudget::empty(),
@@ -61,7 +67,7 @@ fn independent_key(
     .meta
     .pg_oid
     .get();
-  AutoIdKey::column(tenant.get(), db.get(), 0, pg_oid).map_err(|e| e.to_string())
+  Ok(AutoIdKey::column(tenant.get(), db.get(), 0, pg_oid))
 }
 
 #[test]
@@ -201,16 +207,12 @@ fn hot_core_serial_clone_keeps_the_identity_watermark() -> TestResult {
         .ok_or("owning table of hot_ser_id_seq is not resident")?;
       (table, col_id)
     };
-    let component =
-      AutoIdKey::column_table_component(table.meta.table_id.get(), table.meta.phys_table_id)
-        .map_err(|e| e.to_string())?;
     let column_key = AutoIdKey::column(
       tenant.tenant_id.get(),
       tpl_id.get(),
-      component,
+      table.meta.table_id.get(),
       col_id.get(),
-    )
-    .map_err(|e| e.to_string())?;
+    );
     let source_wm = watermark(&node_a, column_key).await?;
 
     let mut a_sess = EmbedSqlSession::new(

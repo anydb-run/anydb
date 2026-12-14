@@ -561,33 +561,10 @@ impl<B: KvClient> EngineCtx<B> {
       let key = if entry.binds_column_auto_id
         && let Some((table_id, col_id)) = entry.owned_by
       {
-        match dir.table_by_id(tenant_id, db_id, table_id) {
-          Some(table) => match auto_id_key_for_column(&table.meta, col_id) {
-            Ok((key, _)) => {
-              table_key = Some(key.column_table_id());
-              Ok(key)
-            }
-            Err(err) => {
-              log::warn!(
-                "auto-id key of sequence {name} in table {} stayed unresolved: {err}",
-                table_id.get()
-              );
-              AutoIdKey::column(tenant_id.get(), db_id.get(), 0, pg_oid)
-            }
-          },
-          None => {
-            log::warn!(
-              "owning table {} of sequence {name} left the resident view",
-              table_id.get()
-            );
-            AutoIdKey::column(tenant_id.get(), db_id.get(), 0, pg_oid)
-          }
-        }
+        table_key = Some(table_id.get());
+        AutoIdKey::column(tenant_id.get(), db_id.get(), table_id.get(), col_id.get())
       } else {
         AutoIdKey::column(tenant_id.get(), db_id.get(), 0, pg_oid)
-      };
-      let Ok(key) = key else {
-        continue;
       };
       out.push(SequenceInvalidation {
         schema_id: *schema_id,
