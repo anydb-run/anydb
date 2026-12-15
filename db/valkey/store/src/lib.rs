@@ -131,7 +131,8 @@ pub use key::{
   meta_db_end, meta_db_prefix, meta_key, parse_gc_key, parse_meta_key, parse_phys_db_from_user_key,
   parse_user_key_scope, parse_version_key, set_data_end, set_data_key, set_data_start,
   set_index_end, set_index_key, set_index_member_end, set_index_start, set_slot_len_key, sub_key,
-  tenant_end, tenant_prefix, version_end, version_key_byte, version_start,
+  tenant_end, tenant_gen_end, tenant_gen_prefix, tenant_prefix, version_end, version_key_byte,
+  version_start,
 };
 pub use keyspace::ValkeyKeyspace;
 pub use meta::{

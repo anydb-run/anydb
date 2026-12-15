@@ -1,0 +1,58 @@
+use anydb_base::{DatabaseId, TenantId, Tso};
+use anydb_cdc::CdcChange;
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_valkey_queue::{KeyWakeInbox, QueueCfg, ValkeyQueue};
+use anydb_valkey_store::{PhysDb, ValkeyKeyspace, key_hash8, meta_key};
+use hio::MockRuntime;
+
+#[test]
+fn queue_and_cdc_wake_isolate_tenant_generations() {
+  let rt = MockRuntime::new().expect("mock runtime");
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb").expect("codec");
+    let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
+    let tid = TenantId::new(11);
+    let db = DatabaseId::new(0);
+
+    let q_gen0 = ValkeyQueue::new(
+      MockTiKvClient::new(cluster.clone(), codec.clone()),
+      keyspace.clone(),
+      tid,
+      db,
+      QueueCfg::default(),
+    )
+    .expect("q_gen0")
+    .with_tenant_gen(0);
+    let q_gen1 = ValkeyQueue::new(
+      MockTiKvClient::new(cluster, codec),
+      keyspace,
+      tid,
+      db,
+      QueueCfg::default(),
+    )
+    .expect("q_gen1")
+    .with_tenant_gen(1);
+
+    assert_eq!(q_gen0.rpush(b"jobs", &[b"old-job".to_vec()]).await.expect("rpush g0"), 1);
+    assert_eq!(q_gen1.rpush(b"jobs", &[b"new-job".to_vec()]).await.expect("rpush g1"), 1);
+    assert_eq!(q_gen0.lpop(b"jobs", 1).await.expect("lpop g0"), vec![b"old-job".to_vec()]);
+    assert_eq!(q_gen1.lpop(b"jobs", 1).await.expect("lpop g1"), vec![b"new-job".to_vec()]);
+
+    let inbox = KeyWakeInbox::new();
+    let gen0_phys = PhysDb::identity(0).with_gen(0);
+    let gen1_phys = PhysDb::identity(0).with_gen(1);
+    let change = CdcChange::put(
+      meta_key(tid, gen1_phys, b"jobs"),
+      b"meta".to_vec(),
+      Tso::ZERO,
+      Tso::ZERO,
+    );
+    assert!(inbox.apply_cdc_change(&change).expect("cdc wake"));
+    let msg = inbox.pop_wake().expect("queued wake");
+    assert_eq!(msg.tenant_id, tid);
+    assert_eq!(msg.phys_db, gen1_phys);
+    assert_ne!(msg.phys_db, gen0_phys);
+    assert_eq!(msg.key_hash, key_hash8(b"jobs"));
+  });
+}

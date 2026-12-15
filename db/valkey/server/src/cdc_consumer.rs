@@ -12,7 +12,7 @@ use anydb_cdc::CdcChange;
 use anydb_engine_spi::{CdcOrigin, ChangeOp};
 use anydb_kv::{GcPd, KvClient};
 use anydb_net::Shutdown;
-use anydb_valkey_store::{DbSpace, PhysDb};
+use anydb_valkey_store::PhysDb;
 use hio::{Either, select};
 
 use crate::cdc_handle::ValkeyCdcHandle;
@@ -42,13 +42,12 @@ pub const DATA_CDC_RANGE_LI: [CdcRange; 3] = [
 
 /// Physical database scope of one blocked consumer.
 ///
-/// The scope keeps the identity or rotation namespace of the database, so a
-/// consumer of a rotated database subscribes to the range its rows live in
-/// without the caller having to name the storage type.
+/// The scope preserves the tenant generation and physical namespace of the
+/// database so blocked-consumer CDC subscriptions never alias across rotations
+/// or tenant generations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PhysScope {
-  space: DbSpace,
-  db_id: u64,
+  phys_db: PhysDb,
 }
 
 impl PhysScope {
@@ -56,20 +55,14 @@ impl PhysScope {
   #[inline]
   #[must_use]
   pub const fn new(phys_db: PhysDb) -> Self {
-    Self {
-      space: phys_db.space(),
-      db_id: phys_db.id(),
-    }
+    Self { phys_db }
   }
 
   /// Resolves the wrapped physical database.
   #[inline]
   #[must_use]
   pub const fn phys_db(self) -> PhysDb {
-    match self.space {
-      DbSpace::Identity => PhysDb::identity(self.db_id),
-      DbSpace::Rotation => PhysDb::rotation(self.db_id),
-    }
+    self.phys_db
   }
 }
 

@@ -142,17 +142,19 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       // transaction start right before staging, so each whole-database task
       // shares one lease window and `SYNC` callers can delete them by name.
       let enqueued_ts = self.gc_enqueue_ts();
+      let tenant_gen = self.phys_db.get().tenant_gen();
       for (logical_db_id, entry) in &row_li {
-        let new_phys = self.fresh_rotation_phys(entry.phys).await?;
+        let old_phys = entry.phys.with_gen(tenant_gen);
+        let new_phys = self.fresh_rotation_phys(old_phys).await?.with_gen(tenant_gen);
         let next = DbMapEntry {
           phys: new_phys,
           db_epoch: entry.db_epoch.saturating_add(1),
         };
         let map_key = db_map_key(self.tenant_id, *logical_db_id);
         mutation_li.push(MutationEntry::put(&map_key, &db_map_encode(next)));
-        self.push_gc_task_db(entry.phys, 0, enqueued_ts, &mut mutation_li)?;
+        self.push_gc_task_db(old_phys, 0, enqueued_ts, &mut mutation_li)?;
         rotation_li.push(DbRotation {
-          old: entry.phys,
+          old: old_phys,
           new: new_phys,
           enqueued_ts,
         });
@@ -298,8 +300,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         .await?
         .pop()
         .flatten();
+      let tenant_gen = self.phys_db.get().tenant_gen();
       let entry = db_map_decode(logical_db_id, raw.as_deref())?;
-      let new_phys = self.fresh_rotation_phys(entry.phys).await?;
+      let old_phys = entry.phys.with_gen(tenant_gen);
+      let new_phys = self.fresh_rotation_phys(old_phys).await?.with_gen(tenant_gen);
       let next = DbMapEntry {
         phys: new_phys,
         db_epoch: entry.db_epoch.saturating_add(1),
@@ -307,13 +311,13 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       let mut mutation_li = Vec::with_capacity(2);
       mutation_li.push(MutationEntry::put(&map_key, &db_map_encode(next)));
       let enqueued_ts = self.gc_enqueue_ts();
-      self.push_gc_task_db(entry.phys, 0, enqueued_ts, &mut mutation_li)?;
+      self.push_gc_task_db(old_phys, 0, enqueued_ts, &mut mutation_li)?;
       match self.commit_rotation(txn, mutation_li, &[self.db_id]).await {
         RotationCommit::Done(final_ts) => {
           self.phys_db.set(new_phys);
           self.db_epoch.set(next.db_epoch);
           return Ok(DbRotation {
-            old: entry.phys,
+            old: old_phys,
             new: new_phys,
             enqueued_ts: final_ts.unwrap_or(enqueued_ts),
           });
@@ -407,9 +411,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
 
   /// Refreshes the bound engine after a successful `FLUSHALL`.
   fn apply_rotation(&self, row_li: &[(u64, DbMapEntry)], rotation_li: &[DbRotation]) {
+    let tenant_gen = self.phys_db.get().tenant_gen();
     for ((logical_db_id, entry), rotation) in row_li.iter().zip(rotation_li) {
       if *logical_db_id == self.db_id.get() {
-        self.phys_db.set(rotation.new);
+        self.phys_db.set(rotation.new.with_gen(tenant_gen));
         self.db_epoch.set(entry.db_epoch.saturating_add(1));
       }
     }

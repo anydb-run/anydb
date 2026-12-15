@@ -283,7 +283,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     }
     let txn = self.begin_txn().await?;
     let view = View::Txn(&txn);
-    let dst_entry = self.db_entry_in_view(&view, dst_db.get()).await?;
+    let mut dst_entry = self.db_entry_in_view(&view, dst_db.get()).await?;
+    dst_entry.phys = dst_entry.phys.with_gen(self.phys_db.get().tenant_gen());
     let dst_fence = DbFence {
       logical_db_id: dst_db.get(),
       entry: dst_entry,

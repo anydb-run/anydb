@@ -72,7 +72,7 @@ fn destroy_rejects_a_tenant_interval_that_widens() {
 fn destroy_keeps_db_and_version_intervals_valid() {
   let codec = codec();
   let tenant = TenantId::new(3);
-  let (start, end) = valkey_db_bounds(tenant, 0, 5);
+  let (start, end) = valkey_db_bounds(tenant, 0, 0, 5);
   let (start, end) = physical_range(&codec, &start, &end);
   codec
     .validate_unsafe_destroy_range(&start, &end, MIN_PHYSICAL_TABLE_ID)
@@ -80,7 +80,7 @@ fn destroy_keeps_db_and_version_intervals_valid() {
 
   // `biject64` spreads the logical version over the whole key space, so the
   // exclusive end tag is reached by the version that maps to `u64::MAX`.
-  let (start, end) = valkey_version_bounds(tenant, 1, 2, unbiject64(u64::MAX));
+  let (start, end) = valkey_version_bounds(tenant, 0, 1, 2, unbiject64(u64::MAX));
   let (start, end) = physical_range(&codec, &start, &end);
   codec
     .validate_unsafe_destroy_range(&start, &end, MIN_PHYSICAL_TABLE_ID)

@@ -9,7 +9,7 @@
 use core::{slice, str};
 use std::{cell::RefCell, collections::BTreeSet, rc::Rc, time::Instant};
 
-use anydb_base::{TenantId, TimeoutBudget, WireWriter};
+use anydb_base::{TenantId, TimeoutBudget, VALKEY_DEFAULT_TENANT_GEN, WireWriter};
 use anydb_kv::{GetReq, KvClient, ReadMode, TiKvTxn, TxnCfg};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_valkey_store::{
@@ -93,10 +93,15 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
     map_entry: DbMapEntry,
     version: u64,
   ) -> Self {
+    let phys_db = map_entry.phys;
+    let map_entry = DbMapEntry {
+      phys: phys_db.with_gen(VALKEY_DEFAULT_TENANT_GEN),
+      db_epoch: map_entry.db_epoch,
+    };
     Self {
       backend,
       keyspace,
-      scope: RowScope::new(tenant_id, map_entry.phys, version),
+      scope: RowScope::new(tenant_id, phys_db, version),
       logical_db_id,
       map_entry,
       cache: RefCell::new(None),

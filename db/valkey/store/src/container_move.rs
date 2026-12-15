@@ -223,7 +223,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let view = View::Txn(&txn);
     // Reading the map row through the same transaction makes the move conflict
     // with a concurrent `SWAPDB`/`FLUSHDB` instead of writing the old range.
-    let dst_entry = self.db_entry_in_view(&view, dst_db.get()).await?;
+    let mut dst_entry = self.db_entry_in_view(&view, dst_db.get()).await?;
+    dst_entry.phys = dst_entry.phys.with_gen(self.phys_db.get().tenant_gen());
     let dst_fence = DbFence {
       logical_db_id: dst_db.get(),
       entry: dst_entry,

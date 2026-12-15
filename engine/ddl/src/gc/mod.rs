@@ -65,9 +65,8 @@ impl<'a, B: KvClient> GcTarget<'a, B> {
 
   /// Whether a task stamped with a routing identity belongs to this target.
   ///
-  /// A legacy task with no keyspace identity never matches, so a drain pass
-  /// still falls back to the scanning backend for rows written before
-  /// version 6.
+  /// An unstamped task (`keyspace_id == 0`) never matches, keeping routing
+  /// explicit per keyspace and slot.
   fn matches(&self, task: &GcTask) -> bool {
     task.keyspace_id != 0
       && self.backend.keyspace().id().get() == task.keyspace_id
@@ -201,7 +200,11 @@ pub(super) const GC_TASK_PAGE: u32 = 256;
 fn validate_task(task: &GcTask) -> Result<()> {
   // A zero tenant owns no Valkey keyspace, so such a task would hand the
   // storage layer a reserved prefix it always rejects.
-  if matches!(task.prefix, GcPrefix::Valkey { .. }) && task.tenant_id == 0 {
+  if matches!(
+    task.prefix,
+    GcPrefix::Valkey { .. } | GcPrefix::ValkeyGen { .. }
+  ) && task.tenant_id == 0
+  {
     return Err(Error::UnsafeRange(
       "valkey GC task uses the reserved tenant",
     ));
@@ -221,7 +224,7 @@ fn validate_task(task: &GcTask) -> Result<()> {
     }
     match task.prefix {
       GcPrefix::Sql(_) => validate_range(start, end, FIRST_USER_PHYS_TABLE_ID)?,
-      GcPrefix::Valkey { .. } => {
+      GcPrefix::Valkey { .. } | GcPrefix::ValkeyGen { .. } => {
         if start != &prefix_start || end != &prefix_end {
           return Err(Error::UnsafeRange(
             "valkey task must destroy its exact version interval",
@@ -607,13 +610,25 @@ impl GcQueue {
 }
 
 /// Half-open range of one Valkey container version in one physical space.
-pub fn valkey_version_range(tenant_id: u64, space: u8, db_id: u64, version: u64) -> GcRange {
+pub fn valkey_version_range(
+  tenant_id: u64,
+  tenant_gen: u64,
+  space: u8,
+  db_id: u64,
+  version: u64,
+) -> GcRange {
   GcPrefix::Valkey {
+    tenant_gen,
     space,
     db_id,
     version,
   }
   .bounds(tenant_id)
+}
+
+/// Half-open range of one whole Valkey tenant generation.
+pub fn valkey_gen_range(tenant_id: u64, tenant_gen: u64) -> GcRange {
+  GcPrefix::ValkeyGen { tenant_gen }.bounds(tenant_id)
 }
 
 /// Default `gc_life_time` in milliseconds: history is kept for ten minutes.

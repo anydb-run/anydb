@@ -85,7 +85,7 @@ impl Fixture {
       )
       .into_iter()
       .map(|(key, value)| (self.keyspace.strip(&key).unwrap().to_vec(), value))
-      .filter(|(key, _)| key.get(27) == Some(&tag.tag()))
+      .filter(|(key, _)| key.get(35) == Some(&tag.tag()))
       .collect()
   }
 }
@@ -171,14 +171,14 @@ fn rank_queries_materialize_dynamic_leaf_anchors() {
   // 8_199 elements split into buckets of at most 4_096 rows: two full leaves
   // plus the seven remaining elements, grouped under one root anchor. Every
   // bucket spreads its count over shard delta rows keyed by element score.
-  let leaf_li: Vec<_> = tree_li.iter().filter(|(key, _)| key[28] == 0).collect();
+  let leaf_li: Vec<_> = tree_li.iter().filter(|(key, _)| key[36] == 0).collect();
   let root_li: Vec<_> = tree_li
     .iter()
-    .filter(|(key, _)| key[28] == ZSET_BCT_LEVEL_ROOT)
+    .filter(|(key, _)| key[36] == ZSET_BCT_LEVEL_ROOT)
     .collect();
   let start_li: ihash::HashSet<u64> = leaf_li
     .iter()
-    .map(|(key, _)| u64::from_be_bytes(key[29..37].try_into().unwrap()))
+    .map(|(key, _)| u64::from_be_bytes(key[37..45].try_into().unwrap()))
     .collect();
   assert_eq!(start_li.len(), 3);
   assert!(leaf_li.len() >= start_li.len());
@@ -481,7 +481,7 @@ fn rebalance_keeps_splitting_an_oversized_left_half() {
   let tree_li = f.tag_pair_li(meta.version, SubTag::Bct);
   let mut count_sum = 0_u64;
   for (key, raw) in &tree_li {
-    if key[28] != 0 {
+    if key[36] != 0 {
       continue;
     }
     let count = u64::from_be_bytes(raw[8..16].try_into().unwrap());
@@ -514,12 +514,12 @@ fn rebalance_merges_a_small_tail_into_its_left_neighbour() {
 
   let meta = f.meta(b"z").unwrap();
   let tree_li = f.tag_pair_li(meta.version, SubTag::Bct);
-  let leaf_li: Vec<_> = tree_li.iter().filter(|(key, _)| key[28] == 0).collect();
+  let leaf_li: Vec<_> = tree_li.iter().filter(|(key, _)| key[36] == 0).collect();
   // The merge folds every surviving element into one bucket whose count is
   // spread over at most one shard row per shard.
   let start_li: ihash::HashSet<u64> = leaf_li
     .iter()
-    .map(|(key, _)| u64::from_be_bytes(key[29..37].try_into().unwrap()))
+    .map(|(key, _)| u64::from_be_bytes(key[37..45].try_into().unwrap()))
     .collect();
   assert_eq!(start_li.len(), 1);
   let count: u64 = leaf_li

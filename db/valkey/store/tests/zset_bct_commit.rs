@@ -117,7 +117,7 @@ impl Fixture {
       )
       .into_iter()
       .map(|(key, value)| (self.keyspace.strip(&key).unwrap().to_vec(), value))
-      .filter(|(key, _)| key.get(27) == Some(&tag.tag()))
+      .filter(|(key, _)| key.get(35) == Some(&tag.tag()))
       .collect()
   }
 }

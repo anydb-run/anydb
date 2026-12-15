@@ -91,10 +91,10 @@ impl Fixture {
       1_000_000,
     ) {
       let key = self.keyspace.strip(&key).unwrap();
-      if key.get(27) != Some(&SubTag::Bct.tag()) || key.get(28) != Some(&level) {
+      if key.get(35) != Some(&SubTag::Bct.tag()) || key.get(36) != Some(&level) {
         continue;
       }
-      let start = u64::from_be_bytes(key[29..37].try_into().unwrap());
+      let start = u64::from_be_bytes(key[37..45].try_into().unwrap());
       let count = u64::from_be_bytes(raw[8..16].try_into().unwrap());
       match out.last_mut() {
         Some(last) if last.0 == start => last.1 += count,

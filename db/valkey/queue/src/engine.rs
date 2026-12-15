@@ -185,6 +185,13 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     self.binding_stale.get()
   }
 
+  /// Binds the tenant generation without changing the physical database space or id.
+  #[must_use]
+  pub fn with_tenant_gen(mut self, tenant_gen: u64) -> Self {
+    self.store = self.store.with_tenant_gen(tenant_gen);
+    self
+  }
+
   /// Binds the resolved `SYS_VALKEY_DB_MAP` entry of the logical database.
   #[must_use]
   pub fn with_db_map(mut self, entry: DbMapEntry) -> Self {

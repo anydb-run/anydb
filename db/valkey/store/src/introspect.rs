@@ -13,8 +13,8 @@ use anydb_kv::KvClient;
 use crate::{
   Error, Result, ValkeyMeta, ValkeyStore, ValkeyType,
   key::{
-    KEY_HASH_LEN, hash_data_end, hash_data_start, set_data_end, set_data_start,
-    set_index_member_end, set_index_start,
+    KEY_HASH_LEN, KEYSPACE_HEAD_LEN, hash_data_end, hash_data_start, set_data_end,
+    set_data_start, set_index_member_end, set_index_start,
   },
   meta::{STRING_ENC_CHUNKED, STRING_ENC_INLINE, STRING_ENC_INT64},
   set_inline_decode,
@@ -22,8 +22,8 @@ use crate::{
   zset_data_end, zset_data_start, zset_index_end, zset_index_start,
 };
 
-/// Fixed `v{tid}{space}{did}` head shared by every physical user key.
-const KEY_HEAD_BYTE: usize = 1 + 8 + 1 + 8;
+/// Fixed `v{tid}{gen}{space}{did}` head shared by every physical user key.
+const KEY_HEAD_BYTE: usize = KEYSPACE_HEAD_LEN;
 /// Fixed bytes of one physical metadata key before the user key.
 const META_KEY_FIXED: usize = KEY_HEAD_BYTE + 1 + KEY_HASH_LEN;
 /// Estimated adaptive-frame and fixed-header bytes of one metadata value.

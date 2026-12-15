@@ -16,11 +16,11 @@ use crate::{
   Error, Result,
   gc_stamp::{SYS_VALKEY_DROP_TS, SYS_VALKEY_DROP_TS_END},
   key::{
-    ByteRange, KEYSPACE_HEAD_LEN, KeyspaceHead, SYS_VALKEY_DB_DIR, SYS_VALKEY_DB_DIR_END,
-    SYS_VALKEY_DB_MAP, SYS_VALKEY_DB_MAP_END, SYS_VALKEY_FUNC, SYS_VALKEY_FUNC_END, SYS_VALKEY_GC,
-    SYS_VALKEY_GC_END, SYS_VALKEY_PREFIX_LI, SYS_VALKEY_PUBSUB, SYS_VALKEY_PUBSUB_END,
-    SYS_VALKEY_SCRIPT, SYS_VALKEY_SCRIPT_END, TenantDbHead, db_end, gc_queue_end, gc_queue_prefix,
-    version_end, version_start,
+    ByteRange, KEYSPACE_HEAD_LEN, SYS_VALKEY_DB_DIR, SYS_VALKEY_DB_DIR_END, SYS_VALKEY_DB_MAP,
+    SYS_VALKEY_DB_MAP_END, SYS_VALKEY_FUNC, SYS_VALKEY_FUNC_END, SYS_VALKEY_GC, SYS_VALKEY_GC_END,
+    SYS_VALKEY_PREFIX_LI, SYS_VALKEY_PUBSUB, SYS_VALKEY_PUBSUB_END, SYS_VALKEY_SCRIPT,
+    SYS_VALKEY_SCRIPT_END, TenantDbHead, db_end, gc_queue_end, gc_queue_prefix, version_end,
+    version_start,
   },
   phys_db::PhysDb,
   system_key::{DbMapKey, FuncKeyHead, PubSubKeyHead, ScriptKeyHead, TenantKeyHead},
@@ -96,13 +96,11 @@ impl ValkeyKeyspace {
     Ok(())
   }
 
-  /// Stack-resident `v{tid}{space}{did}` prefix of one database namespace.
+  /// Stack-resident `v{tid}{gen}{space}{did}` prefix of one database namespace.
   #[inline]
   #[must_use]
   pub fn keyspace_head(tenant_id: TenantId, phys: PhysDb) -> [u8; KEYSPACE_HEAD_LEN] {
-    let mut out = [0_u8; KEYSPACE_HEAD_LEN];
-    out.copy_from_slice(KeyspaceHead::new(tenant_id, phys).as_bytes());
-    out
+    phys.to_head(tenant_id).encode()
   }
 
   /// Accepts only a key of one `v{tid}{space}{did}` database namespace.
