@@ -8,7 +8,7 @@ license = "MulanPSL-2.0"
 repository = "https://atomgit.com/anydb/anydb"
 
 [dependencies]
-anydb_admin = { version = "0.1.0", path = "../api" }
+anydb_admin = { version = "0.1.1", path = "../api" }
 clap_args = { version = "0.1.9", features = ["macro"] }
 hio = { version = "0.2.0", features = ["macro", "tls"] }
 hivk = "0.1.6"

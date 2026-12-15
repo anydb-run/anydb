@@ -1,14 +1,23 @@
 [package]
 name = "anydb_admin"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Manage AnyDB organization CPU groups and read usage snapshots through Valkey"
 keywords = ["anydb", "valkey", "org", "metering"]
 license = "MulanPSL-2.0"
 repository = "https://atomgit.com/anydb/anydb"
 
+[package.metadata.docs.rs]
+no-default-features = true
+features = ["hio/uring"]
+rustc-args = ["-C", "target-feature=+aes"]
+
+[features]
+default = ["hio/uring"]
+
 [dependencies]
 hex = "0.4.3"
+hio = { version = "0.2.0", default-features = false }
 hivk = { version = "0.1.6", features = ["acl", "script", "tls"] }
 itoa = "1.0.19"
 jiff = { version = "1.1.1", default-features = false }
@@ -16,7 +25,6 @@ serde = { version = "1.0.230", features = ["derive"] }
 sha2 = "0.11.3"
 sonic-rs = "0.5.12"
 thiserror = "2.0.21"
-
 
 [dev-dependencies]
 hio = { version = "0.2.0", features = ["macro", "proc"] }
