@@ -30,64 +30,93 @@ struct CharCursor {
   cnt: u32,
 }
 
-/// Splits `sql` on top-level semicolons.
+/// Incremental splitter of one simple-query string.
 ///
-/// # Errors
-///
-/// Returns the lexer diagnostic when a quote, dollar delimiter or comment is not
-/// terminated, so the client sees PostgreSQL's `42601` instead of a truncated
-/// batch.
-pub fn split_simple<'a>(sql: &'a str) -> Result<Vec<Fragment<'a>>, Box<PgDiag>> {
-  let mut lexer = Lexer::new(sql);
-  let mut frag_li = Vec::new();
-  let mut start = 0usize;
-  // Comments and whitespace are trivia, so a fragment only exists when at
-  // least one real token appeared between two semicolons.
-  let mut has_token = false;
-  let mut cursor = CharCursor::default();
-  loop {
-    let token = lexer.next_token().map_err(|err| {
-      Box::new(PgDiag::new(err.sqlstate(), err.message.clone()).with_position(err.char_pos.max(1)))
-    })?;
-    match token.tag() {
-      Tag::Semicolon => {
-        push_fragment(
-          sql,
-          start,
-          token.span.start() as usize,
-          has_token,
-          &mut frag_li,
-          &mut cursor,
-        );
-        has_token = false;
-        start = token.span.end() as usize;
-      }
-      Tag::Eof => {
-        push_fragment(sql, start, sql.len(), has_token, &mut frag_li, &mut cursor);
-        break;
-      }
-      _ => has_token = true,
-    }
-  }
-  Ok(frag_li)
+/// The protocol layer drives this one fragment at a time so a long batch never
+/// pays a full upfront lex before the first statement receives its execution
+/// budget. The lexer state is preserved between calls, so each byte of the
+/// query is scanned once in increasing order.
+pub struct SimpleSplitter<'a> {
+  sql: &'a str,
+  lexer: Lexer<'a>,
+  start: usize,
+  has_token: bool,
+  cursor: CharCursor,
+  done: bool,
 }
 
-/// Appends one non-empty fragment to the batch.
-fn push_fragment<'a>(
+impl<'a> SimpleSplitter<'a> {
+  /// Starts splitting `sql` at the first top-level statement.
+  #[must_use]
+  pub fn new(sql: &'a str) -> Self {
+    Self {
+      sql,
+      lexer: Lexer::new(sql),
+      start: 0,
+      has_token: false,
+      cursor: CharCursor::default(),
+      done: false,
+    }
+  }
+
+  /// Returns the next non-empty statement fragment.
+  ///
+  /// # Errors
+  ///
+  /// Returns the lexer diagnostic when a quote, dollar delimiter or comment is
+  /// not terminated, so the client sees PostgreSQL's `42601` instead of a
+  /// truncated batch.
+  pub fn next_fragment(&mut self) -> Result<Option<Fragment<'a>>, Box<PgDiag>> {
+    if self.done {
+      return Ok(None);
+    }
+    loop {
+      let token = self.lexer.next_token().map_err(|err| {
+        Box::new(
+          PgDiag::new(err.sqlstate(), err.message.clone()).with_position(err.char_pos.max(1)),
+        )
+      })?;
+      match token.tag() {
+        Tag::Semicolon => {
+          let end = token.span.start() as usize;
+          let frag = make_fragment(self.sql, self.start, end, self.has_token, &mut self.cursor);
+          self.has_token = false;
+          self.start = token.span.end() as usize;
+          if frag.is_some() {
+            return Ok(frag);
+          }
+        }
+        Tag::Eof => {
+          self.done = true;
+          return Ok(make_fragment(
+            self.sql,
+            self.start,
+            self.sql.len(),
+            self.has_token,
+            &mut self.cursor,
+          ));
+        }
+        _ => self.has_token = true,
+      }
+    }
+  }
+}
+
+/// Builds one trimmed fragment and advances the character cursor.
+fn make_fragment<'a>(
   sql: &'a str,
   start: usize,
   end: usize,
   has_token: bool,
-  out: &mut Vec<Fragment<'a>>,
   cursor: &mut CharCursor,
-) {
+) -> Option<Fragment<'a>> {
   if !has_token {
-    return;
+    return None;
   }
   let raw = &sql[start..end];
   let trimmed = raw.trim();
   if trimmed.is_empty() {
-    return;
+    return None;
   }
   let lead = raw.len() - raw.trim_start().len();
   let frag_start = start + lead;
@@ -97,10 +126,10 @@ fn push_fragment<'a>(
     .cnt
     .saturating_add(u32::try_from(sql[cursor.off..frag_start].chars().count()).unwrap_or(u32::MAX));
   cursor.off = frag_start;
-  out.push(Fragment {
+  Some(Fragment {
     text: trimmed,
     char_base: cursor.cnt,
-  });
+  })
 }
 
 /// One prepared statement remembered by the wire front end.

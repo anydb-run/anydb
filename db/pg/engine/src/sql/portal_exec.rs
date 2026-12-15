@@ -17,6 +17,12 @@ struct StreamOutMeta<'a> {
   tag: String,
 }
 
+/// Statement CPU meter and usage baseline carried through one portal execution.
+struct PortalRunMeter {
+  meter: CpuMeter,
+  before: u64,
+}
+
 impl<B: KvClient> EmbedSqlSession<B> {
   async fn abort_if_in_txn<T>(&mut self, res: PgResult<T>) -> PgResult<T> {
     if res.is_err() && self.txn.state == TransactionStatus::InTransaction {
@@ -97,18 +103,15 @@ impl<B: KvClient> EmbedSqlSession<B> {
   }
 
   /// Runs or resumes one portal after [`Self::begin_execution`] marked it active.
-  pub(super) async fn execute_portal_inner<'s>(
+  async fn execute_portal_inner<'s>(
     &'s mut self,
     portal: &str,
     max_row: u32,
     timeout: TimeoutBudget,
     abort: &AbortToken,
+    run: PortalRunMeter,
   ) -> PgResult<ExecOutput<'s>> {
-    let mut meter = match self.plan.portal.get_mut(portal).and_then(|p| p.cpu.take()) {
-      Some(meter) => meter,
-      None => self.cpu_meter().await?,
-    };
-    let before = meter.used_ns();
+    let PortalRunMeter { mut meter, before } = run;
     let result = meter
       .track(self.run_portal(portal, max_row, timeout, abort))
       .await;
@@ -125,8 +128,24 @@ impl<B: KvClient> EmbedSqlSession<B> {
       }
       return result.and(Err(diag::cpu_diag(err)));
     }
-    let (offset, end, suspended) = result?;
-    if suspended && let Some(bound) = self.plan.portal.get_mut(portal) {
+    let (offset, end, suspended) = match result {
+      Ok(range) => range,
+      Err(diag) => {
+        self.plan.active_portal.replace(None);
+        return Err(diag);
+      }
+    };
+    let copy_pending = self
+      .plan
+      .portal
+      .get(portal)
+      .and_then(|p| p.cache.as_ref())
+      .is_some_and(|cache| cache.copy_out.is_some() || cache.copy_in.is_some());
+    if copy_pending {
+      // COPY continues through later CopyData/CopyOut frames under the same
+      // statement budget instead of starting a fresh cursor budget.
+      self.store_copy_meter(meter);
+    } else if suspended && let Some(bound) = self.plan.portal.get_mut(portal) {
       bound.cpu = Some(meter);
     }
     let cache = self
@@ -217,6 +236,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
           },
         );
         let built = self.abort_if_in_txn(cache_res).await?;
+        cpu::checkpoint().map_err(diag::cpu_diag)?;
         if let Some(bound) = self.plan.portal.get_mut(portal) {
           bound.row_off = 0;
           bound.stream = kept_stream;
@@ -444,6 +464,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
               },
             );
             let built = self.abort_if_in_txn(cache_res).await?;
+            cpu::checkpoint().map_err(diag::cpu_diag)?;
             if let Some(bound) = self.plan.portal.get_mut(portal) {
               bound.row_off = 0;
               bound.stream = kept_stream;
@@ -628,6 +649,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       if let Some(bound) = self.plan.portal.get_mut(portal) {
         bound.row_off = end;
       }
+      cpu::checkpoint().map_err(diag::cpu_diag)?;
       Ok((offset.min(total), end, suspended))
     })
     .await
@@ -649,5 +671,86 @@ impl<B: KvClient> EmbedSqlSession<B> {
     };
     let text = strip_comment(sql);
     is_txn_control(text.trim().trim_end_matches(';').trim())
+  }
+}
+impl<B: KvClient> EmbedSqlSession<B> {
+  /// Runs one extended-protocol portal under the statement CPU budget.
+  pub(super) async fn execute_portal_metered<'s>(
+    &'s mut self,
+    portal: &str,
+    max_row: u32,
+    timeout: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<ExecOutput<'s>> {
+    Box::pin(async move {
+      self.env.stmt_now_micro = now_us();
+      self.drop_copy_meter();
+      // A suspended portal keeps the CPU meter of the execution that started
+      // it; a new Execute on a completed portal receives a fresh budget.
+      let saved_meter = self.plan.portal.get_mut(portal).and_then(|p| p.cpu.take());
+      let resumed = saved_meter.is_some();
+      let mut meter = match saved_meter {
+        Some(meter) => meter,
+        None => self.cpu_meter().await?,
+      };
+      let before = meter.used_ns();
+      let metric = Rc::clone(&self.env.metric);
+      let _active = metric.enter_active();
+      let engine = Rc::clone(&self.engine);
+      let session_pid = u32::try_from(self.advisory_session()).unwrap_or(0);
+      let prep = meter
+        .track(async {
+          // An abandoned `COPY TO STDOUT` cursor must not outlive the statement
+          // that started it; its scan and autocommit transaction end first.
+          self.reap_copy_out(timeout).await;
+          let sql_text = self.portal_sql_text(portal);
+          let needs_cluster_view = self.portal_needs_cluster_view(portal);
+          self
+            .begin_execution(session_pid, sql_text.as_ref(), needs_cluster_view, timeout)
+            .await
+        })
+        .await;
+      let prep = match prep {
+        Ok(inner) => inner,
+        Err(err) => Err(diag::cpu_diag(err)),
+      };
+      if let Err(diag) = prep {
+        let _ = pinned(|| self.abort_statement()).await;
+        Self::finish_execution(&engine, session_pid, timeout).await;
+        let outcome = self.finish_cpu(&meter, before, Ok(Err(diag)));
+        if meter.check().is_err() {
+          let _ = self.close_portal(portal).await;
+        } else if resumed && let Some(bound) = self.plan.portal.get_mut(portal) {
+          // A retry of the same suspended cursor keeps its original budget.
+          bound.cpu = Some(meter);
+        }
+        return outcome;
+      }
+      if abort.is_aborted() {
+        let _ = pinned(|| self.abort_statement()).await;
+        Self::finish_execution(&engine, session_pid, timeout).await;
+        let outcome = self.finish_cpu(&meter, before, Ok(Err(self.remote_cancel_diag())));
+        if resumed
+          && meter.check().is_ok()
+          && let Some(bound) = self.plan.portal.get_mut(portal)
+        {
+          bound.cpu = Some(meter);
+        }
+        return outcome;
+      }
+      // Publish the executing portal so a `COMMIT`/`ROLLBACK` issued through it
+      // never closes its own result set.
+      let result = Box::pin(self.execute_portal_inner(
+        portal,
+        max_row,
+        timeout,
+        abort,
+        PortalRunMeter { meter, before },
+      ))
+      .await;
+      Self::finish_execution(&engine, session_pid, timeout).await;
+      result
+    })
+    .await
   }
 }

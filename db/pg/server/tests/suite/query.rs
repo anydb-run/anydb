@@ -100,6 +100,37 @@ async fn multi_statement_stops_on_error_and_encodes_field_li() {
 }
 
 #[hio::test]
+async fn later_lexer_error_stops_the_batch_before_earlier_statements() {
+  let config = cfg(false);
+  let listener = bind(&config, None).expect("bind");
+  let addr = listener.tcp_addr().expect("addr");
+  let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
+  let server = async move { serve_one(&listener, server, None).await };
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    client
+      .login(USER, PASSWORD, 0x0003_0000)
+      .await
+      .expect("login");
+    client
+      .query("SELECT 1; SELECT 'unterminated")
+      .await
+      .expect("query");
+    let error = expect_tag(&mut client, b'E').await;
+    assert_eq!(error_response(&error).sqlstate.as_str(), "42601");
+    assert_eq!(expect_ready(&mut client).await, b'I');
+
+    client.query("SELECT 1").await.expect("query");
+    assert_eq!(expect_tag(&mut client, b'T').await.tag(), b'T');
+    assert_eq!(expect_value(&mut client).await, "1");
+    assert_eq!(expect_command(&mut client).await, "SELECT 1");
+    assert_eq!(expect_ready(&mut client).await, b'I');
+    client.send(&FeMessage::Terminate).await.expect("terminate");
+  };
+  hio::join(server, client).await;
+}
+
+#[hio::test]
 async fn extended_pipeline_completes_in_order() {
   let config = cfg(false);
   let listener = bind(&config, None).expect("bind");

@@ -262,7 +262,10 @@ impl<B: KvClient> EmbedSqlSession<B> {
         None => pull_portal_fut(&mut stream.exec, &mut stream.exec_ctx).await,
       };
       match chunk_res {
-        Ok(Some(chunk)) => chunk_li.push(chunk),
+        Ok(Some(chunk)) => {
+          cpu::checkpoint().map_err(diag::cpu_diag)?;
+          chunk_li.push(chunk);
+        }
         Ok(None) => break,
         Err(err) => {
           if let Error::Store(ref store_err) = err
@@ -382,5 +385,99 @@ impl<B: KvClient> EmbedSqlSession<B> {
     self.txn.read_only = false;
     self.txn.start = None;
     self.txn.state = TransactionStatus::Idle;
+  }
+}
+
+impl<B: KvClient> EmbedSqlSession<B> {
+  pub(super) async fn bind_inner(&mut self, req: BindReq<'_>) -> PgResult<()> {
+    let BindReq {
+      portal,
+      stmt,
+      param_format_li,
+      param_val_li,
+      result_format_li,
+    } = req;
+    self.sync_plugin_scope();
+    if !self.plan.prepared.contains_key(stmt) {
+      return Err(pg_error(
+        SQLSTATE_INVALID_PARAMETER_VALUE,
+        "unknown statement",
+      ));
+    }
+    if !self.plan.portal.contains_key(portal) && self.plan.portal.len() >= PORTAL_CAP {
+      return Err(pg_error("54000", "too many open portals in this session"));
+    }
+    let col_cnt = self
+      .plan
+      .prepared
+      .get(stmt)
+      .map_or(0, |p| p.col_ty_li.len());
+    // Rebinding the unnamed portal is the extended-protocol hot path, so the
+    // existing entry keeps its string and vector capacity.
+    if !self.plan.portal.contains_key(portal) {
+      self
+        .plan
+        .portal
+        .insert(portal.to_owned(), Portal::default());
+    }
+    let bound = self
+      .plan
+      .portal
+      .get_mut(portal)
+      .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?;
+    bound.stmt.clear();
+    bound.stmt.push_str(stmt);
+    expand_format_code_li_into(
+      param_format_li,
+      param_val_li.len(),
+      &mut bound.param_format_li,
+    )?;
+    expand_format_code_li_into(result_format_li, col_cnt, &mut bound.result_format_li)?;
+    bound.param_buf.clear();
+    let total_byte: usize = param_val_li
+      .iter()
+      .map(|val| val.map_or(0, <[u8]>::len))
+      .sum();
+    bound.param_buf.reserve(total_byte);
+    bound.param_span_li.clear();
+    bound.param_span_li.reserve(param_val_li.len());
+    for value in param_val_li {
+      match value {
+        Some(raw) => {
+          let start = u32::try_from(bound.param_buf.len()).map_err(|_| {
+            pg_error(
+              SQLSTATE_INVALID_PARAMETER_VALUE,
+              "bind parameters exceed 4 GiB",
+            )
+          })?;
+          bound.param_buf.extend_from_slice(raw);
+          let end = u32::try_from(bound.param_buf.len()).map_err(|_| {
+            pg_error(
+              SQLSTATE_INVALID_PARAMETER_VALUE,
+              "bind parameters exceed 4 GiB",
+            )
+          })?;
+          bound.param_span_li.push(Some((start, end)));
+        }
+        None => bound.param_span_li.push(None),
+      }
+    }
+    if let Err(err) = cpu::checkpoint() {
+      self.close_portal(portal).await?;
+      return Err(diag::cpu_diag(err));
+    }
+    bound.row_off = 0;
+    bound.cpu = None;
+    let prev_stream = bound.stream.take();
+    bound.cache = None;
+    if let Some(stream) = prev_stream {
+      let explicit = stream.explicit;
+      let budget = stream.budget;
+      drop(stream);
+      if !explicit && !self.txn.explicit && self.txn.state == TransactionStatus::Idle {
+        self.discard_idle_txn(budget).await;
+      }
+    }
+    Ok(())
   }
 }
