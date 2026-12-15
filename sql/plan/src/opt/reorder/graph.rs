@@ -1,0 +1,686 @@
+//! Join-component flattening, edge extraction and `JoinPlan` materialization.
+
+use anydb_base::{ColId, SqlType, TableId};
+use anydb_expr::{BinaryOp, ExprId, ExprNode};
+use anydb_sql_ir::JoinKind;
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
+
+use super::{
+  ReorderContext, SubtreeOut,
+  cost::{
+    ColSource, EdgeEstimate, col_source_li, estimate_subtree_row_cnt, unwrap_col_slot,
+  },
+  node_width, optimize_expr_subquery_li, optimize_subtree,
+  remap::{ExprRemapper, and_conjunct_li},
+};
+use crate::{
+  catalog::StatsCatalogSpi,
+  ir::{JoinNode, PlanId, PlanIr, PlanNode, PlanRef, Slot},
+  opt::{
+    join::{JoinEdge, JoinKindPlan, JoinPlan, RelStat, reorder},
+    pipeline::DEFAULT_POINT_SELECTIVITY,
+    splitter::conjunct_li,
+  },
+};
+
+struct LeafInfo {
+  root: PlanId,
+  width: usize,
+  orig_off: usize,
+  slot_map: Vec<u32>,
+}
+
+struct PredEntry {
+  expr: ExprId,
+  leaf_set: Vec<usize>,
+  placed: bool,
+}
+
+struct MaterializedNode {
+  plan_id: PlanId,
+  leaf_li: Vec<usize>,
+  width: usize,
+  offset_li: Vec<(usize, usize)>,
+}
+
+/// Whether `id` starts a `Filter`-chain over an `Inner`/`Cross` join tree.
+pub(super) fn is_component_entry(
+  plan: &PlanIr,
+  mut id: PlanId,
+  ctx: &ReorderContext<'_>,
+) -> bool {
+  let mut saw_join = false;
+  loop {
+    if ctx.parent_cnt.get(id.index()).copied().unwrap_or(0) > 1
+      || ctx.dml_cte_set.contains(&id)
+      || plan.sequence_of(id).is_some()
+      || plan.hierarchy_of(id).is_some()
+    {
+      return false;
+    }
+    match plan.node(id) {
+      Some(PlanNode::Filter { input, .. }) => {
+        id = *input;
+      }
+      Some(PlanNode::Join(join)) if is_flattenable_join(plan, join, ctx) => {
+        saw_join = true;
+        break;
+      }
+      _ => break,
+    }
+  }
+  saw_join
+}
+
+fn is_flattenable_join(plan: &PlanIr, join: &JoinNode, ctx: &ReorderContext<'_>) -> bool {
+  if !matches!(join.kind, JoinKind::Inner | JoinKind::Cross) {
+    return false;
+  }
+  if matches!(plan.node(join.left), Some(PlanNode::Lateral { .. }))
+    || matches!(plan.node(join.right), Some(PlanNode::Lateral { .. }))
+  {
+    return false;
+  }
+  if ctx.dml_cte_set.contains(&join.left) || ctx.dml_cte_set.contains(&join.right) {
+    return false;
+  }
+  true
+}
+
+/// Flattens an inner/cross join component (plus enclosing non-correlated filters),
+/// reorders it via `opt::reorder`, and remaps all component predicates.
+pub(super) fn reorder_component(
+  plan: &mut PlanIr,
+  entry_id: PlanId,
+  ctx: &mut ReorderContext<'_>,
+) -> Option<SubtreeOut> {
+  let mut raw_pred_li: Vec<ExprId> = Vec::new();
+  let mut stay_pred_li: Vec<ExprId> = Vec::new();
+
+  let mut cur = entry_id;
+  while let Some(PlanNode::Filter { input, pred }) = plan.node(cur).cloned() {
+    split_filter_pred(plan, pred, &mut raw_pred_li, &mut stay_pred_li);
+    cur = input;
+  }
+
+  let mut leaf_id_li: Vec<PlanId> = Vec::new();
+  flatten_join_tree(
+    plan,
+    cur,
+    ctx,
+    &mut leaf_id_li,
+    &mut raw_pred_li,
+    &mut stay_pred_li,
+  );
+  if leaf_id_li.len() < 2 {
+    return None;
+  }
+  // Bail out if any leaf width cannot be determined statically.
+  if leaf_id_li
+    .iter()
+    .any(|&lid| node_width(&plan.as_ref(), lid).is_none())
+  {
+    return None;
+  }
+
+  // Optimize any subqueries inside `raw_pred_li` and `stay_pred_li`.
+  for &expr in raw_pred_li.iter().chain(stay_pred_li.iter()) {
+    optimize_expr_subquery_li(plan, expr, ctx);
+  }
+
+  let mut leaf_li: Vec<LeafInfo> = Vec::with_capacity(leaf_id_li.len());
+  let mut orig_total_width = 0usize;
+  let mut any_leaf_remapped = false;
+  for leaf_id in leaf_id_li {
+    let out = optimize_subtree(plan, leaf_id, true, ctx);
+    let width = out.width?;
+    if !out.slot_map.is_empty() {
+      any_leaf_remapped = true;
+    }
+    leaf_li.push(LeafInfo {
+      root: out.root,
+      width,
+      orig_off: orig_total_width,
+      slot_map: out.slot_map,
+    });
+    orig_total_width += width;
+  }
+
+  // If any opaque leaf (e.g. an outer join whose inner child reordered)
+  // shifted its internal columns, normalize `raw_pred_li` to that layout
+  // before partitioning predicates across leaves.
+  if any_leaf_remapped {
+    let leaf_combined = build_leaf_combined_map(&leaf_li, orig_total_width);
+    let mut remapper = ExprRemapper::default();
+    let mut remapped_outer = HashSet::new();
+    for expr in &mut raw_pred_li {
+      *expr = remapper.remap(
+        plan,
+        *expr,
+        &leaf_combined,
+        &ctx.sub_root_map,
+        &mut remapped_outer,
+      )?;
+    }
+  }
+
+  let mut leaf_filter_li: Vec<Vec<ExprId>> = vec![Vec::new(); leaf_li.len()];
+  let mut const_pred_li: Vec<ExprId> = Vec::new();
+  let mut join_pred_li: Vec<PredEntry> = Vec::new();
+
+  {
+    let plan_ref = plan.as_ref();
+    for &expr in &raw_pred_li {
+      let leaf_set = expr_leaf_set(&plan_ref, expr, &leaf_li);
+      match leaf_set.as_slice() {
+        [] => const_pred_li.push(expr),
+        [single] => leaf_filter_li[*single].push(expr),
+        _ => join_pred_li.push(PredEntry {
+          expr,
+          leaf_set,
+          placed: false,
+        }),
+      }
+    }
+  }
+
+  // Push single-leaf predicates onto each leaf before estimating leaf rows.
+  let mut materialized_leaf_li: Vec<PlanId> = Vec::with_capacity(leaf_li.len());
+  for (idx, leaf) in leaf_li.iter().enumerate() {
+    let pred_li = &leaf_filter_li[idx];
+    if pred_li.is_empty() {
+      materialized_leaf_li.push(leaf.root);
+      continue;
+    }
+    let mut local_map: Vec<u32> = vec![0; orig_total_width];
+    for slot in 0..leaf.width {
+      if let Some(target) = local_map.get_mut(leaf.orig_off + slot) {
+        *target = u32::try_from(slot).ok()?;
+      }
+    }
+    let mut remapped_li = Vec::with_capacity(pred_li.len());
+    let mut remapper = ExprRemapper::default();
+    let mut remapped_outer = HashSet::new();
+    for &expr in pred_li {
+      remapped_li.push(remapper.remap(
+        plan,
+        expr,
+        &local_map,
+        &ctx.sub_root_map,
+        &mut remapped_outer,
+      )?);
+    }
+    let pred = and_conjunct_li(plan, &remapped_li)?;
+    let filter_id = plan
+      .push_node(PlanNode::Filter {
+        input: leaf.root,
+        pred,
+      })
+      .ok()?;
+    materialized_leaf_li.push(filter_id);
+  }
+
+  // Compute source provenance and cardinalities for each materialized leaf.
+  let mut rel_li: Vec<RelStat> = Vec::with_capacity(leaf_li.len());
+  let mut leaf_src_li: Vec<Vec<ColSource>> = Vec::with_capacity(leaf_li.len());
+  {
+    let plan_ref = plan.as_ref();
+    let mut src_memo = HashMap::new();
+    for &leaf_root in &materialized_leaf_li {
+      let row_cnt = estimate_subtree_row_cnt(&plan_ref, leaf_root, ctx.stats);
+      rel_li.push(RelStat::new(row_cnt, row_cnt.max(1.0) as u64, false));
+      leaf_src_li.push(col_source_li(&plan_ref, leaf_root, &mut src_memo));
+    }
+  }
+
+  // Extract `JoinEdge`s for all 2-leaf predicates.
+  let mut edge_li: Vec<JoinEdge> = Vec::new();
+  {
+    let plan_ref = plan.as_ref();
+    for entry in &join_pred_li {
+      if entry.leaf_set.len() != 2 {
+        continue;
+      }
+      let a = entry.leaf_set[0];
+      let b = entry.leaf_set[1];
+      let left_off = leaf_li[a].orig_off;
+      let left_w = leaf_li[a].width;
+      let right_off = leaf_li[b].orig_off;
+      let right_w = leaf_li[b].width;
+      let mut pair_map: Vec<u32> = vec![0; orig_total_width];
+      for slot in 0..left_w {
+        pair_map[left_off + slot] = u32::try_from(slot).ok()?;
+      }
+      for slot in 0..right_w {
+        pair_map[right_off + slot] = u32::try_from(left_w + slot).ok()?;
+      }
+      let est = evaluate_edge_with_map(
+        &plan_ref,
+        entry.expr,
+        &pair_map,
+        &leaf_src_li[a],
+        &leaf_src_li[b],
+        ctx.stats,
+      );
+      let mut edge = JoinEdge::new_typed(a, b, est.selectivity, est.equi, est.key_type);
+      edge.key_nullable = est.key_nullable;
+      edge_li.push(edge);
+    }
+  }
+
+  let join_plan = reorder(&rel_li, &edge_li)?;
+  let mut mat = MaterializeCtx {
+    materialized_leaf_li: &materialized_leaf_li,
+    leaf_li: &leaf_li,
+    orig_total_width,
+    join_pred_li: &mut join_pred_li,
+  };
+  let root_mat = materialize_join_plan(plan, &join_plan, &mut mat, ctx)?;
+
+  // Construct final component permutation `orig_slot -> new_slot`.
+  let mut comp_map: Vec<u32> = vec![0; orig_total_width];
+  for (leaf_idx, new_off) in &root_mat.offset_li {
+    let leaf = &leaf_li[*leaf_idx];
+    for slot in 0..leaf.width {
+      let inner_new = if leaf.slot_map.is_empty() {
+        slot
+      } else {
+        leaf.slot_map[slot] as usize
+      };
+      if let Some(dst) = comp_map.get_mut(leaf.orig_off + slot) {
+        *dst = u32::try_from(new_off + inner_new).ok()?;
+      }
+    }
+  }
+
+  let mut cur_root = root_mat.plan_id;
+  if !const_pred_li.is_empty() {
+    let pred = and_conjunct_li(plan, &const_pred_li)?;
+    cur_root = plan
+      .push_node(PlanNode::Filter {
+        input: cur_root,
+        pred,
+      })
+      .ok()?;
+  }
+  if !stay_pred_li.is_empty() {
+    let mut remapped_stay = Vec::with_capacity(stay_pred_li.len());
+    let mut remapper = ExprRemapper::default();
+    let mut remapped_outer = HashSet::new();
+    for expr in stay_pred_li {
+      remapped_stay.push(remapper.remap(
+        plan,
+        expr,
+        &comp_map,
+        &ctx.sub_root_map,
+        &mut remapped_outer,
+      )?);
+    }
+    let pred = and_conjunct_li(plan, &remapped_stay)?;
+    cur_root = plan
+      .push_node(PlanNode::Filter {
+        input: cur_root,
+        pred,
+      })
+      .ok()?;
+  }
+
+  ctx.changed = true;
+  Some(SubtreeOut {
+    root: cur_root,
+    width: Some(orig_total_width),
+    slot_map: comp_map,
+  })
+}
+
+fn flatten_join_tree(
+  plan: &PlanIr,
+  id: PlanId,
+  ctx: &ReorderContext<'_>,
+  leaf_id_li: &mut Vec<PlanId>,
+  raw_pred_li: &mut Vec<ExprId>,
+  stay_pred_li: &mut Vec<ExprId>,
+) {
+  if ctx.parent_cnt.get(id.index()).copied().unwrap_or(0) <= 1
+    && !ctx.dml_cte_set.contains(&id)
+    && plan.sequence_of(id).is_none()
+    && plan.hierarchy_of(id).is_none()
+    && let Some(PlanNode::Join(join)) = plan.node(id)
+    && is_flattenable_join(plan, join, ctx)
+  {
+    let left = join.left;
+    let right = join.right;
+    if let Some(on) = join.on {
+      split_filter_pred(plan, on, raw_pred_li, stay_pred_li);
+    }
+    flatten_join_tree(plan, left, ctx, leaf_id_li, raw_pred_li, stay_pred_li);
+    flatten_join_tree(plan, right, ctx, leaf_id_li, raw_pred_li, stay_pred_li);
+    return;
+  }
+  leaf_id_li.push(id);
+}
+
+fn split_filter_pred(
+  plan: &PlanIr,
+  pred: ExprId,
+  raw_pred_li: &mut Vec<ExprId>,
+  stay_pred_li: &mut Vec<ExprId>,
+) {
+  let plan_ref = plan.as_ref();
+  for conj in conjunct_li(&plan_ref, pred) {
+    if expr_must_stay_above(&plan_ref, conj) {
+      stay_pred_li.push(conj);
+    } else {
+      raw_pred_li.push(conj);
+    }
+  }
+}
+
+fn expr_must_stay_above(plan: &PlanRef<'_>, root: ExprId) -> bool {
+  let mut stack = vec![root];
+  while let Some(id) = stack.pop() {
+    let Some(node) = plan.expr.node(id) else {
+      continue;
+    };
+    match node {
+      ExprNode::Param(slot) => {
+        if matches!(
+          plan.slot_li.get(*slot as usize),
+          Some(Slot::Subquery(_) | Slot::OuterRef(_))
+        ) {
+          return true;
+        }
+      }
+      ExprNode::FuncCall { id: func_id, arg_li } => {
+        if func_id.is_volatile() {
+          return true;
+        }
+        if let Some(slice) = plan.expr.arg_slice(arg_li.clone()) {
+          stack.extend_from_slice(slice);
+        }
+      }
+      ExprNode::Unary { arg, .. } | ExprNode::Not(arg) | ExprNode::Cast { arg, .. } => {
+        stack.push(*arg);
+      }
+      ExprNode::Binary { left, right, .. }
+      | ExprNode::And(left, right)
+      | ExprNode::Or(left, right)
+      | ExprNode::IsDistinct { left, right, .. }
+      | ExprNode::NullIf(left, right) => {
+        stack.push(*left);
+        stack.push(*right);
+      }
+      ExprNode::Case { when_li, default } => {
+        stack.push(*default);
+        if let Some(slice) = plan.expr.arg_slice(when_li.clone()) {
+          stack.extend_from_slice(slice);
+        }
+      }
+      ExprNode::Coalesce(range) => {
+        if let Some(slice) = plan.expr.arg_slice(range.clone()) {
+          stack.extend_from_slice(slice);
+        }
+      }
+      _ => {}
+    }
+  }
+  false
+}
+
+fn build_leaf_combined_map(leaf_li: &[LeafInfo], total_width: usize) -> Vec<u32> {
+  let mut out: Vec<u32> = (0..total_width)
+    .map(|s| u32::try_from(s).unwrap_or(u32::MAX))
+    .collect();
+  for leaf in leaf_li {
+    if leaf.slot_map.is_empty() {
+      continue;
+    }
+    for slot in 0..leaf.width {
+      if let (Some(&mapped), Some(dst)) =
+        (leaf.slot_map.get(slot), out.get_mut(leaf.orig_off + slot))
+      {
+        *dst = u32::try_from(leaf.orig_off).unwrap_or(u32::MAX) + mapped;
+      }
+    }
+  }
+  out
+}
+
+fn expr_leaf_set(plan: &PlanRef<'_>, root: ExprId, leaf_li: &[LeafInfo]) -> Vec<usize> {
+  let mut set: Vec<usize> = Vec::new();
+  let mut stack = vec![root];
+  while let Some(id) = stack.pop() {
+    let Some(node) = plan.expr.node(id) else {
+      continue;
+    };
+    match node {
+      ExprNode::Column(slot) => {
+        let pos = *slot as usize;
+        if let Some(leaf_idx) = leaf_li
+          .iter()
+          .position(|l| pos >= l.orig_off && pos < l.orig_off + l.width)
+          && !set.contains(&leaf_idx)
+        {
+          set.push(leaf_idx);
+        }
+      }
+      ExprNode::Unary { arg, .. } | ExprNode::Not(arg) | ExprNode::Cast { arg, .. } => {
+        stack.push(*arg);
+      }
+      ExprNode::Binary { left, right, .. }
+      | ExprNode::And(left, right)
+      | ExprNode::Or(left, right)
+      | ExprNode::IsDistinct { left, right, .. }
+      | ExprNode::NullIf(left, right) => {
+        stack.push(*left);
+        stack.push(*right);
+      }
+      ExprNode::Case { when_li, default } => {
+        stack.push(*default);
+        if let Some(slice) = plan.expr.arg_slice(when_li.clone()) {
+          stack.extend_from_slice(slice);
+        }
+      }
+      ExprNode::Coalesce(range) | ExprNode::FuncCall { arg_li: range, .. } => {
+        if let Some(slice) = plan.expr.arg_slice(range.clone()) {
+          stack.extend_from_slice(slice);
+        }
+      }
+      _ => {}
+    }
+  }
+  set.sort_unstable();
+  set
+}
+
+fn evaluate_edge_with_map(
+  plan: &PlanRef<'_>,
+  expr: ExprId,
+  pair_map: &[u32],
+  left_src_li: &[ColSource],
+  right_src_li: &[ColSource],
+  stats: &dyn StatsCatalogSpi,
+) -> EdgeEstimate {
+  let left_width = left_src_li.len();
+  let Some(ExprNode::Binary {
+    op: BinaryOp::Eq,
+    left,
+    right,
+  }) = plan.expr.node(expr)
+  else {
+    return EdgeEstimate {
+      equi: false,
+      selectivity: 0.33,
+      key_type: SqlType::Int8,
+      key_nullable: false,
+    };
+  };
+  let (Some((old_l, l_ty)), Some((old_r, r_ty))) = (
+    unwrap_col_slot(plan, *left),
+    unwrap_col_slot(plan, *right),
+  ) else {
+    return EdgeEstimate {
+      equi: false,
+      selectivity: 0.33,
+      key_type: SqlType::Int8,
+      key_nullable: false,
+    };
+  };
+  let Some(&l_slot) = pair_map.get(old_l) else {
+    return EdgeEstimate {
+      equi: false,
+      selectivity: 0.33,
+      key_type: SqlType::Int8,
+      key_nullable: false,
+    };
+  };
+  let Some(&r_slot) = pair_map.get(old_r) else {
+    return EdgeEstimate {
+      equi: false,
+      selectivity: 0.33,
+      key_type: SqlType::Int8,
+      key_nullable: false,
+    };
+  };
+  let l_slot = l_slot as usize;
+  let r_slot = r_slot as usize;
+  let (l_src, r_src) = match (l_slot < left_width, r_slot < left_width) {
+    (true, false) => (
+      left_src_li.get(l_slot).copied().flatten(),
+      right_src_li.get(r_slot - left_width).copied().flatten(),
+    ),
+    (false, true) => (
+      left_src_li.get(r_slot).copied().flatten(),
+      right_src_li.get(l_slot - left_width).copied().flatten(),
+    ),
+    _ => (None, None),
+  };
+  let ndv = |src: Option<(TableId, ColId)>| -> Option<u64> {
+    let (tid, cid) = src?;
+    let col = stats.col_stat(tid, cid)?;
+    let cap = stats.table_stat(tid).map_or(u64::MAX, |t| t.row_cnt.max(1));
+    Some(col.ndv.max(1).min(cap))
+  };
+  let sel = match (ndv(l_src), ndv(r_src)) {
+    (Some(a), Some(b)) => (1.0 / a.max(b).max(1) as f64).clamp(1e-9, 1.0),
+    (Some(n), None) | (None, Some(n)) => (1.0 / n.max(1) as f64).clamp(1e-9, 1.0),
+    (None, None) => DEFAULT_POINT_SELECTIVITY,
+  };
+  let key_nullable = plan.expr_ty(*left).nullable || plan.expr_ty(*right).nullable;
+  let key_type = if l_ty == SqlType::Unknown { r_ty } else { l_ty };
+  EdgeEstimate {
+    equi: true,
+    selectivity: sel,
+    key_type,
+    key_nullable,
+  }
+}
+
+struct MaterializeCtx<'a> {
+  materialized_leaf_li: &'a [PlanId],
+  leaf_li: &'a [LeafInfo],
+  orig_total_width: usize,
+  join_pred_li: &'a mut [PredEntry],
+}
+
+fn materialize_join_plan(
+  plan: &mut PlanIr,
+  jp: &JoinPlan,
+  mat: &mut MaterializeCtx<'_>,
+  ctx: &mut ReorderContext<'_>,
+) -> Option<MaterializedNode> {
+  if let Some(leaf_idx) = jp.rel {
+    let plan_id = *mat.materialized_leaf_li.get(leaf_idx)?;
+    let width = mat.leaf_li.get(leaf_idx)?.width;
+    return Some(MaterializedNode {
+      plan_id,
+      leaf_li: vec![leaf_idx],
+      width,
+      offset_li: vec![(leaf_idx, 0)],
+    });
+  }
+  let (Some(build_jp), Some(probe_jp)) = (&jp.left, &jp.right) else {
+    return None;
+  };
+  // `JoinPlan` puts the smaller build input on `left` and probe on `right`,
+  // while `HashJoinExec` builds on `JoinNode.right` and probes from `left`.
+  let probe = materialize_join_plan(plan, probe_jp, mat, ctx)?;
+  let build = materialize_join_plan(plan, build_jp, mat, ctx)?;
+
+  let mut combined_leaf_li = Vec::with_capacity(probe.leaf_li.len() + build.leaf_li.len());
+  combined_leaf_li.extend_from_slice(&probe.leaf_li);
+  combined_leaf_li.extend_from_slice(&build.leaf_li);
+
+  let mut offset_li = Vec::with_capacity(probe.offset_li.len() + build.offset_li.len());
+  offset_li.extend_from_slice(&probe.offset_li);
+  for &(leaf_idx, off) in &build.offset_li {
+    offset_li.push((leaf_idx, probe.width + off));
+  }
+
+  let mut local_map: Vec<u32> = vec![0; mat.orig_total_width];
+  for &(leaf_idx, new_off) in &offset_li {
+    let leaf = &mat.leaf_li[leaf_idx];
+    for slot in 0..leaf.width {
+      if let Some(dst) = local_map.get_mut(leaf.orig_off + slot) {
+        *dst = u32::try_from(new_off + slot).ok()?;
+      }
+    }
+  }
+
+  let mut on_li: Vec<ExprId> = Vec::new();
+  let mut remapper = ExprRemapper::default();
+  let mut remapped_outer = HashSet::new();
+  for entry in mat.join_pred_li.iter_mut() {
+    if entry.placed {
+      continue;
+    }
+    if entry
+      .leaf_set
+      .iter()
+      .all(|leaf_idx| combined_leaf_li.contains(leaf_idx))
+    {
+      entry.placed = true;
+      on_li.push(remapper.remap(
+        plan,
+        entry.expr,
+        &local_map,
+        &ctx.sub_root_map,
+        &mut remapped_outer,
+      )?);
+    }
+  }
+
+  let on = if on_li.is_empty() {
+    None
+  } else {
+    Some(and_conjunct_li(plan, &on_li)?)
+  };
+  let kind = if on.is_some() {
+    JoinKind::Inner
+  } else {
+    JoinKind::Cross
+  };
+  let join_id = plan
+    .push_node(PlanNode::Join(JoinNode {
+      kind,
+      left: probe.plan_id,
+      right: build.plan_id,
+      on,
+    }))
+    .ok()?;
+  let phys_kind = if on.is_some() && jp.kind != JoinKindPlan::NestedLoopJoin {
+    jp.kind
+  } else if on.is_some() {
+    JoinKindPlan::HashJoin
+  } else {
+    JoinKindPlan::NestedLoopJoin
+  };
+  ctx.join_kind_li.insert(join_id, phys_kind);
+
+  Some(MaterializedNode {
+    plan_id: join_id,
+    leaf_li: combined_leaf_li,
+    width: probe.width + build.width,
+    offset_li,
+  })
+}

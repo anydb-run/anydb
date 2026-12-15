@@ -10,6 +10,7 @@ pub mod param_hint;
 pub mod pipeline;
 pub mod prune;
 pub mod read;
+pub mod reorder;
 pub mod splitter;
 pub mod stat;
 
@@ -30,6 +31,7 @@ pub use param_hint::param_schema_hint;
 pub use pipeline::{DEFAULT_POINT_SELECTIVITY, DEFAULT_ROW_CNT, OptimizerPipeline};
 pub use prune::prune_columns;
 pub use read::{CoprDispatch, ReadStrategy, ReplicaRead, StaleRead};
+pub use reorder::{ReorderReport, estimate_plan_cost, reorder_join};
 pub use splitter::{
   AggAnalysis, DagRuntimeStat, LeafPushdown, LocalExec, PartialAggKind, PartialColumn,
   PartitionTopN, PlanCost, PushdownPlan, RuntimeFilterHint, RuntimeFilterKind, SplitterCtx,

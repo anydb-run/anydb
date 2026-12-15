@@ -9,13 +9,18 @@
 use anydb_base::{ColId, ScopeId};
 use anydb_catalog::TableMeta;
 use anydb_expr::ExprId;
+use ihash::HashMap;
 
 use crate::{
   Result,
-  ir::PlanRef,
+  catalog::StatsCatalogSpi,
+  ir::{PlanId, PlanIr, PlanRef},
   opt::{
     index::{IndexChoice, IndexPredicate, IndexProbe, pk_point_col_li, select_index},
+    join::JoinKindPlan,
     keyrange::{PruneResult, prune_scan},
+    reorder::{ReorderReport, estimate_plan_cost, reorder_join},
+    splitter::PlanCost,
   },
 };
 
@@ -60,5 +65,20 @@ impl OptimizerPipeline {
   /// Chooses the cheapest usable secondary index for one scan.
   pub fn select_index<'m>(meta: &'m TableMeta, probe: &IndexProbe<'_>) -> Option<IndexChoice<'m>> {
     select_index(meta, probe)
+  }
+
+  /// Reorders inner/cross join components in `plan` using `SYS_STATS` statistics.
+  pub fn reorder_join(plan: &mut PlanIr, stats: &dyn StatsCatalogSpi) -> ReorderReport {
+    reorder_join(plan, stats)
+  }
+
+  /// Estimates cost and row counts for every plan node using `stats`.
+  pub fn estimate_cost(
+    plan: &PlanRef<'_>,
+    root: PlanId,
+    stats: &dyn StatsCatalogSpi,
+    join_kind_map: Option<&HashMap<PlanId, JoinKindPlan>>,
+  ) -> HashMap<PlanId, PlanCost> {
+    estimate_plan_cost(plan, root, stats, join_kind_map)
   }
 }
