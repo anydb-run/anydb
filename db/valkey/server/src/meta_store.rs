@@ -3,7 +3,7 @@
 use core::{result::Result as CoreResult, slice::from_ref};
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{Error as BaseError, OrgId, TimeoutBudget, cas_backoff_wait, now_ms};
+use anydb_base::{Error as BaseError, OrgId, TimeoutBudget, cas_backoff_wait, cpu, now_ms};
 use anydb_engine_spi::EngineLoginReq;
 use anydb_kv::{
   GcPd, GetReq, KvClient, KvError, MutationEntry, ReadMode, TiKvTxn, TxnCfg, TxnMode,
@@ -96,6 +96,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     let mut vm = LuaVm::with_shared_env(&self.lua_env, FunctionLoadHost);
     let mut seen_lib = HashSet::with_capacity(raw_li.len());
     for (raw_key, code) in raw_li {
+      cpu::checkpoint()?;
       if abort.is_aborted() {
         return Err(Error::Base(BaseError::Canceled));
       }
@@ -141,6 +142,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
   ) -> CoreResult<Vec<u8>, LuaError> {
     let backend = &self.backend;
     for attempt in 0..META_CAS_MAX_RETRY {
+      cpu::checkpoint()?;
       if let Err(err) = self.sync_func_if_stale(org_id, abort, true).await {
         return Err(server_err_to_lua(err));
       }
@@ -185,6 +187,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
   ) -> CoreResult<(), LuaError> {
     let backend = &self.backend;
     for attempt in 0..META_CAS_MAX_RETRY {
+      cpu::checkpoint()?;
       if let Err(err) = self.sync_func_if_stale(org_id, abort, true).await {
         return Err(server_err_to_lua(err));
       }
@@ -284,6 +287,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     let src_li = decode_function_restore(serialized)?;
     let backend = &self.backend;
     for attempt in 0..META_CAS_MAX_RETRY {
+      cpu::checkpoint()?;
       if let Err(err) = self.sync_func_if_stale(org_id, abort, true).await {
         return Err(server_err_to_lua(err));
       }
@@ -309,6 +313,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       let mut vm = LuaVm::with_shared_env(&self.lua_env, FunctionLoadHost);
       vm.set_timeout(budget);
       for src in &src_li {
+        cpu::checkpoint()?;
         let name = vm
           .function_load_opt(&mut candidate, src, replace, abort)
           .await?;

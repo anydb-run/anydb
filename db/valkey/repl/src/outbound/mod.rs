@@ -6,7 +6,7 @@ mod snapshot;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use anydb_base::{DatabaseId, EngineKind, OrgId};
+use anydb_base::{DatabaseId, EngineKind, OrgId, cpu};
 use anydb_engine_spi::{ChangeOp, LogicalBatch, LogicalMutation};
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_store::{
@@ -161,6 +161,7 @@ impl ValkeyCdcEncoder {
   /// Rejects a malformed row key, a corrupt metadata frame, a corrupt inline or
   /// chunked container, and a sub-row whose container version was never seen.
   pub fn encode_batch(&mut self, batch: &LogicalBatch<'_>) -> Result<Option<RespFrameBytes>> {
+    cpu::checkpoint()?;
     if batch.engine != EngineKind::Valkey {
       return Ok(None);
     }
@@ -173,11 +174,13 @@ impl ValkeyCdcEncoder {
     // Container resets go first so a sub-row of the same transaction can never
     // be deleted by a metadata row that happens to sort after it.
     for mutation in batch.mutation_li {
+      cpu::checkpoint()?;
       if self.user_meta_key(mutation.key).is_some() {
         mutation_cnt += self.project(mutation, &json_body, &mut frame_li, &mut expire_li)?;
       }
     }
     for mutation in batch.mutation_li {
+      cpu::checkpoint()?;
       if self.user_meta_key(mutation.key).is_none() {
         mutation_cnt += self.project(mutation, &json_body, &mut frame_li, &mut expire_li)?;
       }
@@ -199,6 +202,7 @@ impl ValkeyCdcEncoder {
     let byte_cnt = select_li.iter().chain(frame_li.iter()).map(Vec::len).sum();
     let mut bytes = Vec::with_capacity(byte_cnt);
     for frame in select_li.into_iter().chain(frame_li) {
+      cpu::checkpoint()?;
       bytes.extend_from_slice(&frame);
     }
     let offset = self
@@ -220,6 +224,7 @@ impl ValkeyCdcEncoder {
   /// container that a later local sub-row could resolve through.
   fn collect_container(&mut self, batch: &LogicalBatch<'_>) -> Result<()> {
     for mutation in batch.mutation_li {
+      cpu::checkpoint()?;
       if mutation.op() != ChangeOp::Put || mutation.origin.is_replica() {
         continue;
       }

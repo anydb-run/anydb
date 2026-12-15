@@ -2,7 +2,7 @@
 
 use core::result::Result as CoreResult;
 
-use anydb_base::WireReader;
+use anydb_base::{WireReader, cpu};
 use anydb_valkey_lua::Error as LuaError;
 
 /// Mode of one `FUNCTION RESTORE` invocation.
@@ -25,6 +25,7 @@ pub(crate) fn decode_function_restore(raw: &[u8]) -> CoreResult<Vec<Vec<u8>>, Lu
   let mut reader = WireReader::new(raw);
   let mut src_li = Vec::new();
   while !reader.is_empty() {
+    cpu::checkpoint()?;
     let width = reader
       .u32()
       .map_err(|_| LuaError::Runtime("invalid FUNCTION RESTORE payload"))?;

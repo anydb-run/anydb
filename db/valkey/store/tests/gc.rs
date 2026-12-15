@@ -168,6 +168,47 @@ fn flush_db_rotates_onto_a_fresh_physical_database() {
 }
 
 #[test]
+fn flush_db_commit_honors_the_cpu_budget() {
+  use core::cell::Cell;
+  use std::num::NonZeroU32;
+
+  use anydb_base::{
+    Error as BaseError,
+    cpu::{CpuClock, CpuMeter},
+  };
+
+  struct StepClock;
+
+  thread_local! {
+    static TICK: Cell<u64> = const { Cell::new(0) };
+  }
+
+  impl CpuClock for StepClock {
+    fn thread_ns() -> anydb_base::Result<u64> {
+      TICK.with(|tick| {
+        let next = tick.get().saturating_add(1_000_000);
+        tick.set(next);
+        Ok(next)
+      })
+    }
+  }
+
+  let (store, ..) = store();
+  block_on(store.set(b"k", b"v", SetCfg::default())).unwrap();
+  let mut meter = CpuMeter::with_clock::<StepClock>(NonZeroU32::new(1));
+  let err = block_on(async { meter.track(store.flush_db()).await })
+    .unwrap()
+    .unwrap_err();
+  assert!(matches!(err, Error::Base(BaseError::CpuLimit)), "{err:?}");
+  assert!(meter.used_ns() >= 1_000_000);
+  assert_eq!(
+    block_on(store.get(b"k")).unwrap(),
+    Some(b"v".to_vec()),
+    "a rejected rotation commit must keep the old database visible"
+  );
+}
+
+#[test]
 fn lazy_expiry_of_a_chunked_string_queues_gc() {
   let (store, cluster, keyspace) = store();
   let base = now_ms();

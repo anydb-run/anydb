@@ -5,7 +5,7 @@
 //! average field length is read from an O(1) statistics row, so a query never
 //! recomputes the vocabulary-wide average per hit.
 
-use anydb_base::TimeoutBudget;
+use anydb_base::{TimeoutBudget, cpu};
 use anydb_fts::codec::decode_vector;
 use anydb_fts_core::TsVector;
 use anydb_kv::{KvClient, TiKvTxn};
@@ -80,12 +80,14 @@ pub(crate) async fn score_node_li<B: KvClient + Clone + 'static>(
   let field_id_li = used_field_li(leaf_li);
   let mut field_stat_map: HashMap<u32, FieldStat> = HashMap::new();
   for field_id in &field_id_li {
+    cpu::checkpoint()?;
     field_stat_map.insert(*field_id, index.field_stat(txn, *field_id).await?);
   }
   let doc_vector_map = load_doc_vector_map(index, txn, &field_id_li, node_li).await?;
   let df_map = document_freq_map(index, txn, leaf_li, budget).await?;
   let mut out = HashMap::with_capacity(node_li.len());
   for &node_id in node_li {
+    cpu::checkpoint()?;
     let mut total = 0.0_f64;
     for leaf in leaf_li {
       for (field_id, weight) in leaf.field_id_li.iter().zip(&leaf.weight_li) {
@@ -129,6 +131,7 @@ async fn load_doc_vector_map<B: KvClient + Clone + 'static>(
 ) -> Result<HashMap<(u32, u64), TsVector>> {
   let mut out = HashMap::with_capacity(node_li.len());
   for field_id in field_id_li {
+    cpu::checkpoint()?;
     let spec = index
       .schema()
       .field_li
@@ -142,6 +145,7 @@ async fn load_doc_vector_map<B: KvClient + Clone + 'static>(
       .collect();
     let raw_li = batch_get_chunk(txn, &key_li).await?;
     for (node_id, raw) in node_li.iter().zip(raw_li) {
+      cpu::checkpoint()?;
       let Some(raw) = raw else {
         continue;
       };
@@ -159,7 +163,9 @@ async fn document_freq_map<B: KvClient + Clone + 'static>(
 ) -> Result<DfMap> {
   let mut out = HashMap::new();
   for leaf in leaf_li {
+    cpu::checkpoint()?;
     for field_id in &leaf.field_id_li {
+      cpu::checkpoint()?;
       let spec = index
         .schema()
         .field_li
@@ -178,6 +184,7 @@ async fn document_freq_map<B: KvClient + Clone + 'static>(
         out.insert((*field_id, prefix.clone()), df);
       }
       for term in &leaf.term_li {
+        cpu::checkpoint()?;
         if out.contains_key(&(*field_id, term.clone())) {
           continue;
         }

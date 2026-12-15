@@ -3,7 +3,7 @@
 use core::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use anydb_base::TimeoutBudget;
+use anydb_base::{TimeoutBudget, cpu};
 use anydb_kv::{KvClient, TiKvTxn};
 use ihash::{HashSet, HashSetExt};
 
@@ -313,8 +313,10 @@ pub(crate) async fn aggregate_page<B: KvClient + Clone + 'static>(
   let doc_li = load_doc_li(index, txn, &node_li).await?;
   let mut row_li = Vec::with_capacity(doc_li.len());
   for doc in doc_li {
+    cpu::checkpoint()?;
     let mut value_map = BTreeMap::new();
     for (name, value) in &doc.field_map {
+      cpu::checkpoint()?;
       let value = match value {
         FieldValue::Text(text) | FieldValue::Tag(text) => AggValue::Text(text.clone()),
         FieldValue::Number(number) => AggValue::Number(*number),
@@ -325,6 +327,7 @@ pub(crate) async fn aggregate_page<B: KvClient + Clone + 'static>(
     row_li.push(AggRow { value_map });
   }
   for stage in &pipeline.stage_li {
+    cpu::checkpoint()?;
     row_li = apply_stage(row_li, stage)?;
   }
   let total = row_li.len();
@@ -351,6 +354,7 @@ async fn load_doc_li<B: KvClient + Clone + 'static>(
   let raw_li = batch_get_chunk(txn, &key_li).await?;
   let mut out = Vec::with_capacity(raw_li.len());
   for (node_id, raw) in node_li.iter().zip(raw_li) {
+    cpu::checkpoint()?;
     let raw = raw.ok_or_else(|| {
       Error::Corrupt(Box::from(format!(
         "aggregate node {node_id} has no document row"
@@ -363,17 +367,19 @@ async fn load_doc_li<B: KvClient + Clone + 'static>(
 
 fn apply_stage(mut row_li: Vec<AggRow>, stage: &AggStage) -> Result<Vec<AggRow>> {
   match stage {
-    AggStage::Group(group) => Ok(group_row_li(&row_li, &group.field_li, &group.reduce_li)),
+    AggStage::Group(group) => group_row_li(&row_li, &group.field_li, &group.reduce_li),
     AggStage::ReduceAll(reduce_li) => {
       let mut value_map = BTreeMap::new();
       for spec in reduce_li {
-        value_map.insert(spec.alias.clone(), reduce_value(spec, &row_li));
+        cpu::checkpoint()?;
+        value_map.insert(spec.alias.clone(), reduce_value(spec, &row_li)?);
       }
       Ok(vec![AggRow { value_map }])
     }
     AggStage::Apply(apply) => {
       let (alias, expr) = (&apply.alias, &apply.expr);
       for row in &mut row_li {
+        cpu::checkpoint()?;
         let value = expr.eval(&row.value_map);
         row.value_map.insert(alias.clone(), value);
       }
@@ -398,39 +404,46 @@ fn apply_stage(mut row_li: Vec<AggRow>, stage: &AggStage) -> Result<Vec<AggRow>>
   }
 }
 
-fn group_row_li(row_li: &[AggRow], field_li: &[Box<str>], reduce_li: &[ReduceSpec]) -> Vec<AggRow> {
+fn group_row_li(
+  row_li: &[AggRow],
+  field_li: &[Box<str>],
+  reduce_li: &[ReduceSpec],
+) -> Result<Vec<AggRow>> {
   let mut group_map: BTreeMap<Vec<AggValue>, Vec<AggRow>> = BTreeMap::new();
   for row in row_li {
+    cpu::checkpoint()?;
     let key: Vec<AggValue> = field_li
       .iter()
       .map(|field| row.value_map.get(field).cloned().unwrap_or(AggValue::Null))
       .collect();
     group_map.entry(key).or_default().push(row.clone());
   }
-  group_map
-    .into_iter()
-    .map(|(key, group_li)| {
-      let mut value_map = BTreeMap::new();
-      for (field, value) in field_li.iter().zip(key) {
-        value_map.insert(field.clone(), value);
-      }
-      for spec in reduce_li {
-        value_map.insert(spec.alias.clone(), reduce_value(spec, &group_li));
-      }
-      AggRow { value_map }
-    })
-    .collect()
+  let mut out = Vec::with_capacity(group_map.len());
+  for (key, group_li) in group_map {
+    cpu::checkpoint()?;
+    let mut value_map = BTreeMap::new();
+    for (field, value) in field_li.iter().zip(key) {
+      value_map.insert(field.clone(), value);
+    }
+    for spec in reduce_li {
+      cpu::checkpoint()?;
+      value_map.insert(spec.alias.clone(), reduce_value(spec, &group_li)?);
+    }
+    out.push(AggRow { value_map });
+  }
+  Ok(out)
 }
 
-fn reduce_value(spec: &ReduceSpec, row_li: &[AggRow]) -> AggValue {
-  match spec.func {
+fn reduce_value(spec: &ReduceSpec, row_li: &[AggRow]) -> Result<AggValue> {
+  Ok(match spec.func {
     ReduceFunc::Count => AggValue::Number(row_li.len() as f64),
     ReduceFunc::CountDistinct => {
       let Some(field) = &spec.field else {
-        return AggValue::Null;
+        return Ok(AggValue::Null);
       };
       let mut seen = HashSet::new();
       for row in row_li {
+        cpu::checkpoint()?;
         if let Some(value) = row.value_map.get(field)
           && !matches!(value, AggValue::Null)
         {
@@ -446,13 +459,14 @@ fn reduce_value(spec: &ReduceSpec, row_li: &[AggRow]) -> AggValue {
     | ReduceFunc::StdDev
     | ReduceFunc::Var => {
       let Some(field) = &spec.field else {
-        return AggValue::Null;
+        return Ok(AggValue::Null);
       };
       let mut total = 0.0_f64;
       let mut square = 0.0_f64;
       let mut cnt = 0_usize;
       let mut extreme: Option<f64> = None;
       for row in row_li {
+        cpu::checkpoint()?;
         let Some(value) = row.value_map.get(field).and_then(AggValue::as_number) else {
           continue;
         };
@@ -481,7 +495,7 @@ fn reduce_value(spec: &ReduceSpec, row_li: &[AggRow]) -> AggValue {
         _ => AggValue::Null,
       }
     }
-  }
+  })
 }
 
 fn compare_row(left: &AggRow, right: &AggRow, sort_li: &[SortSpec]) -> Ordering {

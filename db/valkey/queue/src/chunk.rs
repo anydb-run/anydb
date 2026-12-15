@@ -9,6 +9,7 @@
 use core::mem::size_of;
 use std::collections::VecDeque;
 
+use anydb_base::cpu;
 use anydb_frame::{Frame, FrameBody};
 use zerocopy::{
   FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::big_endian::U32,
@@ -107,6 +108,7 @@ fn encode_item_body<'a>(
   let cnt = u32::try_from(item_li.len()).map_err(|_| Error::ChunkLimit)?;
   out.extend_from_slice(ItemCount { cnt: U32::new(cnt) }.as_bytes());
   for item in item_li {
+    cpu::checkpoint()?;
     let len = u32::try_from(item.len()).map_err(|_| Error::ChunkLimit)?;
     out.extend_from_slice(ItemLen { len: U32::new(len) }.as_bytes());
     out.extend_from_slice(item);
@@ -124,6 +126,7 @@ fn decode_item_body(raw: &[u8]) -> Result<Vec<Vec<u8>>> {
   }
   let mut item_li = Vec::with_capacity(cnt);
   for _ in 0..cnt {
+    cpu::checkpoint()?;
     let len = reader.read_u32()? as usize;
     item_li.push(reader.read_bytes(len)?.to_vec());
   }

@@ -6,6 +6,7 @@
 
 use core::future::Future;
 
+use anydb_base::cpu;
 use hio::{
   Either,
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
@@ -78,6 +79,7 @@ pub async fn replicaof_run<A: ReplicaApply>(
   // `read`, so a long-lived link never reallocates per packet.
   let mut buf = vec![0_u8; READ_BUF_BYTES];
   loop {
+    cpu::checkpoint()?;
     abort.check().map_err(|_| Error::Canceled)?;
     let (result, returned) = match select(stream.read(buf), abort.aborted()).await {
       Either::Left((result, buf)) => (result, buf),
@@ -90,6 +92,7 @@ pub async fn replicaof_run<A: ReplicaApply>(
       return Err(Error::Link("replica link closed by the primary"));
     }
     for action in client.feed(&buf[..cnt])? {
+      cpu::checkpoint()?;
       match action {
         ReplicaAction::Send(bytes) => write_all(&mut stream, bytes, abort).await?,
         other => apply.apply(other).await?,

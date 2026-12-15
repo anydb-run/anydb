@@ -8,6 +8,8 @@ mod stmt;
 
 use std::rc::Rc;
 
+use anydb_base::cpu;
+
 use crate::{
   Error, Result,
   ast::{BinOp, Block, Expr, Field, FuncBody, UnOp},
@@ -334,12 +336,14 @@ impl Compiler {
 
   fn stmt_li(&mut self, f: usize, body: &Block) -> Result<()> {
     for stmt in body {
+      cpu::checkpoint()?;
       self.stmt(f, stmt)?;
     }
     Ok(())
   }
 
   fn expr_to(&mut self, f: usize, expr: &Expr, dst: u32) -> Result<()> {
+    cpu::checkpoint()?;
     match expr {
       Expr::Nil => {
         self.emit(f, Instr::LoadNil(dst));
@@ -499,6 +503,7 @@ impl Compiler {
     let mut tail = None;
     let n = field_li.len();
     for (idx, field) in field_li.iter().enumerate() {
+      cpu::checkpoint()?;
       match field {
         Field::Pos(expr) if idx + 1 == n && can_multi(expr) => {
           if batch_cnt > 0 {

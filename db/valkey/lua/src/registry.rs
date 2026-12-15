@@ -3,7 +3,7 @@
 use core::str;
 use std::rc::Rc;
 
-use anydb_base::{BoundedLru, crypto::sha1};
+use anydb_base::{BoundedLru, cpu, crypto::sha1};
 use hio_sync::AbortToken;
 
 use crate::{
@@ -298,6 +298,7 @@ impl FunctionRegistry {
     }
     let mut func_li = Vec::with_capacity(reg_li.len());
     for reg in reg_li {
+      cpu::checkpoint()?;
       let dup_other = self
         .lib_li
         .iter()
@@ -411,6 +412,7 @@ impl<H: LuaHost> LuaVm<H> {
   }
 
   async fn load_library(&mut self, src: &[u8], abort: &AbortToken) -> Result<LibraryLoad> {
+    cpu::checkpoint()?;
     let (name, body) = split_shebang(src)?;
     let _value = self.eval(body, abort).await?;
     let reg_li = self.take_registration();

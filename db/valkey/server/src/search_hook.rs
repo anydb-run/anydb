@@ -10,6 +10,7 @@
 use core::result::Result as CoreResult;
 use std::rc::Rc;
 
+use anydb_base::Error as BaseError;
 use anydb_kv::{KvClient, TiKvTxn};
 use anydb_valkey_search::{Error as SearchError, OnKind};
 use anydb_valkey_store::{Error as StoreError, TxnHook, ValkeyStore, ValkeyType};
@@ -120,5 +121,11 @@ impl<B: KvClient + 'static> TxnHook<B> for SearchHook<B> {
 
 /// Wraps one search failure as a store-level index error.
 fn index_err(err: SearchError) -> StoreError {
-  StoreError::Index(err.to_string().into_boxed_str())
+  match err {
+    SearchError::Base(BaseError::CpuLimit)
+    | SearchError::Store(StoreError::Base(BaseError::CpuLimit)) => {
+      StoreError::Base(BaseError::CpuLimit)
+    }
+    other => StoreError::Index(other.to_string().into_boxed_str()),
+  }
 }

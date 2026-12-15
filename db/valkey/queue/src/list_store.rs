@@ -5,6 +5,7 @@
 //! a head or tail mutation touches exactly one chunk row. Interior chunks stay
 //! full at the configured width and never carry a hole.
 
+use anydb_base::cpu;
 use anydb_kv::KvClient;
 use anydb_valkey_store::{ValkeyMeta, ValkeyType, key_hash8};
 use hio::r#trait::RemoteWake;
@@ -488,6 +489,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     count: u64,
   ) -> Result<Option<ListPop>> {
     for key in key_li {
+      cpu::checkpoint()?;
       let item_li = self.list_pop(key, side, count).await?;
       if !item_li.is_empty() {
         return Ok(Some(ListPop {

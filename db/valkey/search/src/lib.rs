@@ -42,6 +42,7 @@ mod scan;
 mod schema;
 mod schema_gen;
 mod search;
+mod search_knn;
 mod store;
 mod value;
 mod vector;

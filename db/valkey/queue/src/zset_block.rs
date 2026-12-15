@@ -8,6 +8,7 @@
 
 use std::time::Duration;
 
+use anydb_base::cpu;
 use anydb_kv::KvClient;
 use anydb_valkey_store::{ZAddCfg, ZItem, zset_sortable_decode, zset_sortable_encode};
 use hio::r#trait::RemoteWake;
@@ -128,6 +129,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     count: u64,
   ) -> Result<Option<ZSetPop>> {
     for key in key_li {
+      cpu::checkpoint()?;
       let pair_li = self.zset_pop(key, count, min).await?;
       if !pair_li.is_empty() {
         return Ok(Some(ZSetPop {

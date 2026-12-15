@@ -7,6 +7,8 @@
 
 use core::mem::take;
 
+use anydb_base::cpu;
+
 use crate::{
   error::{Error, Result},
   lex::{Token, lex},
@@ -263,6 +265,7 @@ impl Parser {
     let first = self.parse_and()?;
     let mut item_li = vec![first];
     loop {
+      cpu::checkpoint()?;
       if matches!(self.peek(), Some(Token::Pipe)) || self.word_is("or") {
         self.bump();
         item_li.push(self.parse_and()?);
@@ -285,6 +288,7 @@ impl Parser {
     let first = self.parse_unary()?;
     let mut item_li = vec![first];
     loop {
+      cpu::checkpoint()?;
       if self.word_is("and") {
         self.bump();
         item_li.push(self.parse_unary()?);
@@ -546,6 +550,7 @@ impl Parser {
     // Punctuation glues the next tag word to the current label.
     let mut glue = false;
     loop {
+      cpu::checkpoint()?;
       match self.bump() {
         Some(Token::RBrace) => {
           if !current.is_empty() {

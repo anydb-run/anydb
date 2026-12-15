@@ -12,7 +12,7 @@ use core::{
 use std::rc::Rc;
 
 use anydb_autoid::{BoundedAutoIdCache, TiKvAutoIdStore};
-use anydb_base::{DatabaseId, OrgId, tso_physical_ms};
+use anydb_base::{DatabaseId, OrgId, cpu, tso_physical_ms};
 use anydb_cdc::{WatchEvent, WatchKind};
 use anydb_kv::{KvClient, MutationEntry, TiKvTxn};
 pub(crate) use anydb_valkey_store::View;
@@ -329,6 +329,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     expired_li: &[(Vec<u8>, ValkeyMeta)],
   ) -> Result<()> {
     for (key, meta) in expired_li {
+      cpu::checkpoint()?;
       self.drop_container(ctx, key, meta).await?;
     }
     Ok(())
@@ -543,6 +544,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     self.drop_expired(&mut ctx, &expired_li).await?;
     let mut cnt = 0_u64;
     for (key, meta) in unique_key_li.iter().zip(meta_li) {
+      cpu::checkpoint().map_err(Error::from)?;
       let Some(meta) = meta else {
         continue;
       };

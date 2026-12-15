@@ -2,7 +2,7 @@
 
 use core::result::Result as CoreResult;
 
-use anydb_base::{EngineKind, Error, TimeoutBudget, TimeoutKind, Tso};
+use anydb_base::{EngineKind, Error, TimeoutBudget, TimeoutKind, Tso, cpu};
 use anydb_engine_spi::{LogicalBatch, ReplSinkSpi};
 use anydb_valkey_proto::RespVersion;
 use hio_sync::AbortToken;
@@ -91,6 +91,7 @@ impl ReplSinkSpi for ValkeyReplSink {
     _timeout: TimeoutBudget,
     abort: &'b AbortToken,
   ) -> Result<Option<Self::Frame<'a>>, Error> {
+    cpu::checkpoint()?;
     abort.check().map_err(|_| Error::Canceled)?;
     // The projector already drops replica-origin mutations, so a tagged inbound
     // write can never echo back to the primary that produced it.

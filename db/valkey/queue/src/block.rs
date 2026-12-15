@@ -16,6 +16,7 @@ use core::{
 };
 use std::{collections::VecDeque, rc::Rc, time::Instant};
 
+use anydb_base::cpu;
 use anydb_kv::KvClient;
 use anydb_valkey_store::key_hash8;
 use hio::{
@@ -275,6 +276,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     // One reusable timer slot covers every park of this command's wait loop.
     let mut timer = DeadlineWait::new();
     loop {
+      cpu::checkpoint()?;
       // A rotation or flush drops the backend binding while this command still
       // holds the engine `Rc`. Reporting the stale binding lets the caller
       // reopen a fresh engine and keep the original absolute deadline instead

@@ -137,6 +137,10 @@ pub(crate) fn store_err(sink: &mut ReplySink<'_>, err: StoreError) -> Result<boo
 /// Maps one queue engine error onto the matching RESP error string.
 pub(crate) fn queue_err(sink: &mut ReplySink<'_>, err: QueueError) -> Result<bool> {
   match err {
+    QueueError::Base(BaseError::CpuLimit)
+    | QueueError::Store(StoreError::Base(BaseError::CpuLimit)) => {
+      Err(Error::Base(BaseError::CpuLimit))
+    }
     QueueError::Store(store) if store_conflict(&store) => Err(Error::Store(store)),
     QueueError::Kv(kv) if kv_conflict(&kv) => Err(Error::Store(StoreError::Kv(kv))),
     QueueError::Base(base) if base_conflict(&base) => Err(Error::Base(base)),

@@ -147,3 +147,99 @@ fn exec_stops_after_script_timeout_and_select_keeps_old_cpu_owner() {
   });
   assert!(old_us >= before);
 }
+
+fn large_script_source() -> String {
+  let mut src = String::from("local a = 0\n");
+  for _ in 0..40_000 {
+    src.push_str("a = a + 1\n");
+  }
+  src.push_str("return a\n");
+  src
+}
+
+#[test]
+fn script_compile_and_function_load_honor_the_cpu_budget() {
+  let server = support::snapshot::server_from(auth(&["+@all", "~*"]));
+  server.cpu_policy().set_default(NonZeroU32::new(1).unwrap());
+  let mut session = session();
+  let run = |session: &mut ValkeySession, raw: &[&[u8]]| command(&server, session, raw);
+  assert_eq!(
+    run(&mut session, &[b"AUTH", b"alice@acme", b"secret"]),
+    "+OK\r\n"
+  );
+  let src = large_script_source();
+  for raw in [
+    vec![b"EVAL".as_slice(), src.as_bytes(), b"0".as_slice()],
+    vec![b"SCRIPT".as_slice(), b"LOAD".as_slice(), src.as_bytes()],
+  ] {
+    let reply = run(&mut session, &raw);
+    assert!(reply.contains("CPU time limit exceeded"), "{reply}");
+    assert!(session.usage.sql_cpu_us >= 1000);
+    assert_eq!(run(&mut session, &[b"PING"]), "+PONG\r\n");
+  }
+  let lib = format!("#!lua name=lib\n{src}");
+  let reply = run(&mut session, &[b"FUNCTION", b"LOAD", lib.as_bytes()]);
+  assert!(reply.contains("CPU time limit exceeded"), "{reply}");
+  assert!(session.usage.sql_cpu_us >= 1000);
+  assert_eq!(run(&mut session, &[b"PING"]), "+PONG\r\n");
+  // The failed load must not leave a partial library behind.
+  let reply = run(&mut session, &[b"FUNCTION", b"LIST"]);
+  assert!(reply.starts_with("*0\r\n"), "{reply}");
+}
+
+#[test]
+fn exec_replays_queued_script_compiles_under_one_budget() {
+  let server = support::snapshot::server_from(auth(&["+@all", "~*"]));
+  server.cpu_policy().set_default(NonZeroU32::new(1).unwrap());
+  let mut session = session();
+  let run = |session: &mut ValkeySession, raw: &[&[u8]]| command(&server, session, raw);
+  assert_eq!(
+    run(&mut session, &[b"AUTH", b"alice@acme", b"secret"]),
+    "+OK\r\n"
+  );
+  let src = large_script_source();
+  assert_eq!(run(&mut session, &[b"MULTI"]), "+OK\r\n");
+  assert_eq!(
+    run(&mut session, &[b"EVAL", src.as_bytes(), b"0"]),
+    "+QUEUED\r\n"
+  );
+  assert_eq!(run(&mut session, &[b"PING"]), "+QUEUED\r\n");
+  let reply = run(&mut session, &[b"EXEC"]);
+  assert!(reply.starts_with("*2\r\n"), "{reply}");
+  assert!(
+    reply.matches("CPU time limit exceeded").count() >= 1,
+    "{reply}"
+  );
+  // The connection remains usable with a fresh per-command budget.
+  assert_eq!(run(&mut session, &[b"PING"]), "+PONG\r\n");
+}
+
+#[test]
+fn cpu_group_policy_is_scoped_to_one_org() {
+  let server = support::snapshot::server_from(support::snapshot::auth_two_org());
+  let group = Rc::new(Cell::new(NonZeroU32::new(1).unwrap()));
+  server
+    .cpu_policy()
+    .bind(OrgId::new(7), RoleId::new(11), Some(group));
+  let mut alice = session();
+  let mut bob = session();
+  let run = |session: &mut ValkeySession, raw: &[&[u8]]| command(&server, session, raw);
+  assert_eq!(
+    run(&mut alice, &[b"AUTH", b"alice@acme", b"secret"]),
+    "+OK\r\n"
+  );
+  assert_eq!(
+    run(&mut bob, &[b"AUTH", b"bob@globex", b"secret"]),
+    "+OK\r\n"
+  );
+  let src = large_script_source();
+  let limited = run(&mut alice, &[b"EVAL", src.as_bytes(), b"0"]);
+  assert!(limited.contains("CPU time limit exceeded"), "{limited}");
+  let ok_src = "local a = 0 for i = 1, 100 do a = a + i end return a";
+  assert_eq!(
+    run(&mut bob, &[b"EVAL", ok_src.as_bytes(), b"0"]),
+    ":5050\r\n"
+  );
+  assert_eq!(run(&mut alice, &[b"PING"]), "+PONG\r\n");
+  assert_eq!(run(&mut bob, &[b"PING"]), "+PONG\r\n");
+}

@@ -9,7 +9,7 @@
 use core::{slice, str};
 use std::{cell::RefCell, collections::BTreeSet, rc::Rc, time::Instant};
 
-use anydb_base::{OrgId, TimeoutBudget, VALKEY_DEFAULT_ORG_GEN, WireWriter};
+use anydb_base::{OrgId, TimeoutBudget, VALKEY_DEFAULT_ORG_GEN, WireWriter, cpu};
 use anydb_kv::{GetReq, KvClient, ReadMode, TiKvTxn, TxnCfg};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_valkey_store::{
@@ -200,6 +200,7 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
   /// reported as [`Error::DbEpochMismatch`] instead of acknowledged, so the
   /// caller re-resolves against the new binding and restages.
   async fn commit_fenced(&self, txn: TiKvTxn<B>, lease: DbMapLease) -> Result<()> {
+    cpu::checkpoint()?;
     let outcome = txn.commit().await?;
     if !lease.covers(self.logical_db_id, self.map_entry, outcome.commit_ts) {
       return Err(Error::DbEpochMismatch);
