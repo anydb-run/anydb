@@ -5,7 +5,7 @@ use std::io::Error as IoError;
 
 use anydb_base::{KeyspaceSlot, LeaseOwnerId, TimeoutBudget};
 use anydb_catalog::Catalog;
-use anydb_ddl::{GcAdvance, GcDrain, GcQueue, GcRun, GcTarget, table_range};
+use anydb_ddl::{Error as DdlError, GcAdvance, GcDrain, GcQueue, GcRun, GcTarget, table_range};
 use anydb_kv::{ConfirmedEnd, GcCoordinator, GcLockCfg, KvError};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_kv_proto::kvrpcpb;
@@ -201,6 +201,61 @@ fn ddl_gc_lease_fences_stale_epoch_and_persists_progress_and_proof() -> TestResu
     let remaining = cluster.lock_ts_li(codec.prefix());
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].1, 150);
+
+    // Phase 2 (r5k5): stale epoch 1 cannot advance physical gc_safe_point, while
+    // active epoch 2 survives commit-ack-lost timeout and re-enters idempotently.
+    assert!(
+      queue_a
+        .advance_gc_with_lease(
+          &target,
+          &cluster,
+          lease_a,
+          &proof,
+          GcDrain {
+            lease_held: true,
+            budget,
+            abort: &abort,
+          },
+        )
+        .await
+        .is_err(),
+      "stale lease_a must not advance physical gc_safe_point"
+    );
+    assert_eq!(cluster.gc_safe_point(ks), 0);
+
+    cluster.inject_gc_advance_ack_lost(Some(ks));
+    let ack_err = queue_b
+      .advance_gc_with_lease(
+        &target,
+        &cluster,
+        lease_b,
+        &proof,
+        GcDrain {
+          lease_held: true,
+          budget,
+          abort: &abort,
+        },
+      )
+      .await
+      .expect_err("lost commit ack must surface as timeout");
+    assert!(matches!(ack_err, DdlError::Kv(err) if err.timeout_kind().is_some()));
+    assert_eq!(cluster.gc_safe_point(ks), 150);
+
+    let bound_b = queue_b
+      .advance_gc_with_lease(
+        &target,
+        &cluster,
+        lease_b,
+        &proof,
+        GcDrain {
+          lease_held: true,
+          budget,
+          abort: &abort,
+        },
+      )
+      .await?;
+    assert_eq!(bound_b.gc_safe_point, 150);
+    assert_eq!(queue_b.last_safe_point(), 150);
     Ok::<(), TestError>(())
   })?;
   Ok(())

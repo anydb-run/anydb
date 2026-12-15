@@ -163,6 +163,16 @@ impl GcLockProof {
       && self.range_start.is_empty()
       && self.range_end.is_empty()
   }
+
+  /// Whether this proof authorizes advancing physical `gc_safe_point` to `target`
+  /// under the matching `SYS_GC_LEASE` `stamp` over the full keyspace.
+  #[inline]
+  pub fn authorizes_gc_advance(&self, stamp: GcLeaseStamp, target: u64) -> bool {
+    target > 0
+      && target <= self.txn_safe_point
+      && self.authorizes(stamp.keyspace_id, stamp.lease_epoch, self.txn_safe_point)
+      && self.owner_id == stamp.owner_id
+  }
 }
 
 /// Lease identity fencing one GC lock-resolution pass against `SYS_GC_LEASE`.
@@ -339,6 +349,24 @@ pub struct GcResolveReq<'a, G: GcLeaseGuard, S: GcLockStore> {
   pub range_end: Vec<u8>,
   /// Batch/concurrency limits.
   pub cfg: GcLockCfg,
+  /// Shared timeout budget.
+  pub budget: TimeoutBudget,
+  /// Optional cooperative cancellation token.
+  pub abort: Option<&'a AbortToken>,
+}
+
+/// Parameters for advancing physical `gc_safe_point` under an epoch-fenced lock proof.
+pub struct GcAdvanceReq<'a, G: GcLeaseGuard, S: GcLockStore> {
+  /// Target physical GC safe point (must be positive and `<= proof.txn_safe_point`).
+  pub target: u64,
+  /// `SYS_GC_LEASE` stamp fencing this worker.
+  pub stamp: GcLeaseStamp,
+  /// Authoritative `SYS_GC_LEASE` verifier.
+  pub guard: &'a G,
+  /// Progress and completion-proof store checked before advancing.
+  pub store: &'a S,
+  /// Full-keyspace lock-resolution completion proof covering `target`.
+  pub proof: &'a GcLockProof,
   /// Shared timeout budget.
   pub budget: TimeoutBudget,
   /// Optional cooperative cancellation token.

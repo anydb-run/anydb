@@ -88,6 +88,8 @@ pub mod path {
     pub const DELETE_GC_BARRIER: &str = "/pdpb.PD/DeleteGCBarrier";
     /// Advance the transaction safe point of a keyspace.
     pub const ADVANCE_TXN_SAFE_POINT: &str = "/pdpb.PD/AdvanceTxnSafePoint";
+    /// Advance the physical GC safe point of a keyspace.
+    pub const ADVANCE_GC_SAFE_POINT: &str = "/pdpb.PD/AdvanceGCSafePoint";
   }
 
   /// Methods of the independent `keyspacepb.Keyspace` service.

@@ -6,6 +6,7 @@
 //! advancement and range destruction.
 
 mod client;
+mod client_util;
 mod gc;
 mod lock_resolve;
 mod lock_state;
@@ -14,13 +15,13 @@ mod tso;
 pub use self::{
   client::PdClient,
   gc::{
-    DestroyRangePair, GcBarrier, GcBound, GcCoordinator, GcDestroyTask, GcPd, GcState,
-    TxnSafePointAdvance,
+    DestroyRangePair, GcBarrier, GcBound, GcCoordinator, GcDestroyTask, GcDestroyVerifiedReq, GcPd,
+    GcSafePointAdvance, GcState, TxnSafePointAdvance,
   },
   lock_state::{
     ConfirmedEnd, DEFAULT_LOCK_BATCH_BYTE_LIMIT, DEFAULT_LOCK_REGION_CONCURRENCY,
-    DEFAULT_LOCK_RESOLVE_CONCURRENCY, DEFAULT_SCAN_LOCK_LIMIT, GcLeaseGuard, GcLeaseStamp,
-    GcLockCfg, GcLockMetric, GcLockProgress, GcLockProof, GcLockStore, GcResolveReq,
+    DEFAULT_LOCK_RESOLVE_CONCURRENCY, DEFAULT_SCAN_LOCK_LIMIT, GcAdvanceReq, GcLeaseGuard,
+    GcLeaseStamp, GcLockCfg, GcLockMetric, GcLockProgress, GcLockProof, GcLockStore, GcResolveReq,
     GcTxnResolveReport, MemoryGcLockStore, NoGcLockStore, NoLeaseGuard,
   },
   tso::{TsoAlloc, TsoBatcher, TsoSource},

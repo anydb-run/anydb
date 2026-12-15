@@ -4,9 +4,8 @@ use std::ops::Bound;
 
 use anydb_base::KeyspaceId;
 use anydb_kv::{
-  GcBarrier, GcCoordinator, GcLockProgress, GcLockProof, GcLockStore, GcPd, GcState, KvError,
-  KvResult, LockedKey, ScanLockPage, ScanLockReq, ScanLockResp, TxnSafePointAdvance,
-  locked_key_byte,
+  GcBarrier, GcLockProgress, GcLockProof, GcLockStore, KvError, KvResult, LockedKey, ScanLockPage,
+  ScanLockReq, ScanLockResp, locked_key_byte,
 };
 use anydb_kv_proto::kvrpcpb;
 
@@ -70,7 +69,7 @@ pub struct MockScanLockFault {
 }
 
 impl MockBarrier {
-  fn new(physical_ms: u64, barrier_ts: u64, ttl_second: i64) -> KvResult<Self> {
+  pub(super) fn new(physical_ms: u64, barrier_ts: u64, ttl_second: i64) -> KvResult<Self> {
     if ttl_second <= 0 {
       return Err(KvError::RegionError(
         "gc barrier ttl_second must be positive",
@@ -95,7 +94,7 @@ impl MockBarrier {
     physical_ms >= self.expire_at_ms
   }
 
-  fn remaining_ttl_second(&self, physical_ms: u64) -> i64 {
+  pub(super) fn remaining_ttl_second(&self, physical_ms: u64) -> i64 {
     if self.expire_at_ms == u64::MAX {
       return i64::MAX;
     }
@@ -105,7 +104,7 @@ impl MockBarrier {
   }
 }
 
-fn prune_expired_barriers(state: &mut ClusterState) {
+pub(super) fn prune_expired_barriers(state: &mut ClusterState) {
   let now_ms = state.physical_ms;
   state
     .barrier_map
@@ -370,107 +369,6 @@ impl GcLockStore for MockCluster {
   async fn load_proof(&self, keyspace_id: u32) -> KvResult<Option<GcLockProof>> {
     let store = self.state.borrow().gc_lock_store.clone();
     store.load_proof(keyspace_id).await
-  }
-}
-
-impl GcPd for MockCluster {
-  async fn get_gc_state(&self, keyspace_id: u32) -> KvResult<GcState> {
-    KeyspaceId::new(keyspace_id)?;
-    let mut state = self.state.borrow_mut();
-    prune_expired_barriers(&mut state);
-    let now_ms = state.physical_ms;
-    let barrier_li = state
-      .barrier_map
-      .range((keyspace_id, String::new())..)
-      .take_while(|((ks, _), _)| *ks == keyspace_id)
-      .map(|((_, id), entry)| GcBarrier {
-        barrier_id: id.clone(),
-        barrier_ts: entry.barrier_ts,
-        ttl_second: entry.remaining_ttl_second(now_ms),
-      })
-      .collect();
-    Ok(GcState {
-      is_keyspace_level_gc: true,
-      txn_safe_point: state.txn_safe_point.get(&keyspace_id).copied().unwrap_or(0),
-      gc_safe_point: state.gc_safe_point.get(&keyspace_id).copied().unwrap_or(0),
-      barrier_li,
-    })
-  }
-
-  async fn advance_txn_safe_point(
-    &self,
-    keyspace_id: u32,
-    target: u64,
-  ) -> KvResult<TxnSafePointAdvance> {
-    KeyspaceId::new(keyspace_id)?;
-    let mut state = self.state.borrow_mut();
-    prune_expired_barriers(&mut state);
-    let old = state.txn_safe_point.get(&keyspace_id).copied().unwrap_or(0);
-    let keyspace_floor = state
-      .barrier_map
-      .range((keyspace_id, String::new())..)
-      .take_while(|((ks, _), _)| *ks == keyspace_id)
-      .map(|(_, entry)| entry.barrier_ts)
-      .min();
-    let global_floor = state
-      .global_barrier_map
-      .values()
-      .map(|entry| entry.barrier_ts)
-      .min();
-    let floor = match (keyspace_floor, global_floor) {
-      (Some(a), Some(b)) => a.min(b),
-      (Some(a), None) => a,
-      (None, Some(b)) => b,
-      (None, None) => target,
-    };
-    let next = target.min(floor);
-    let new = old.max(next);
-    state.txn_safe_point.insert(keyspace_id, new);
-    // Do NOT advance physical `gc_safe_point` here: in PD 9, advancing
-    // `txn_safe_point` and lock-resolution completion (`r5k2`) are separate
-    // from advancing physical `gc_safe_point` (`r5k5`).
-    Ok(TxnSafePointAdvance {
-      old_txn_safe_point: old,
-      new_txn_safe_point: new,
-      blocker_description: if new < target {
-        String::from("gc barrier blocks the transaction safe point")
-      } else {
-        String::new()
-      },
-    })
-  }
-
-  async fn set_gc_barrier(
-    &self,
-    keyspace_id: u32,
-    barrier_id: &str,
-    barrier_ts: u64,
-    ttl_second: i64,
-  ) -> KvResult<GcBarrier> {
-    KeyspaceId::new(keyspace_id)?;
-    GcCoordinator::validate_service_id(keyspace_id, barrier_id)?;
-    let mut state = self.state.borrow_mut();
-    prune_expired_barriers(&mut state);
-    let entry = MockBarrier::new(state.physical_ms, barrier_ts, ttl_second)?;
-    state
-      .barrier_map
-      .insert((keyspace_id, barrier_id.to_owned()), entry);
-    Ok(GcBarrier {
-      barrier_id: barrier_id.to_owned(),
-      barrier_ts,
-      ttl_second,
-    })
-  }
-
-  async fn delete_gc_barrier(&self, keyspace_id: u32, barrier_id: &str) -> KvResult<()> {
-    KeyspaceId::new(keyspace_id)?;
-    GcCoordinator::validate_service_id(keyspace_id, barrier_id)?;
-    self
-      .state
-      .borrow_mut()
-      .barrier_map
-      .remove(&(keyspace_id, barrier_id.to_owned()));
-    Ok(())
   }
 }
 
