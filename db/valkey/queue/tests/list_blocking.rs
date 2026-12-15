@@ -398,3 +398,57 @@ fn stale_binding_wakes_a_blocked_consumer() {
   assert!(matches!(block_on(waiting), Err(Error::StaleBinding)));
   assert_eq!(queue.blocked_cnt(), 0);
 }
+
+#[test]
+fn blocked_wake_reuses_the_same_cpu_budget() {
+  use std::num::NonZeroU32;
+
+  use anydb_base::{
+    Error as BaseError,
+    cpu::{CpuClock, CpuMeter},
+  };
+
+  struct StepClock;
+
+  thread_local! {
+    static TICK: Cell<u64> = const { Cell::new(0) };
+  }
+
+  impl CpuClock for StepClock {
+    fn thread_ns() -> anydb_base::Result<u64> {
+      TICK.with(|tick| {
+        let next = tick.get().saturating_add(100_000);
+        tick.set(next);
+        Ok(next)
+      })
+    }
+  }
+
+  let (queue, ..) = setup();
+  let many_keys: Vec<Vec<u8>> = (0..2_000_u32)
+    .map(|idx| format!("missing:{idx}").into_bytes())
+    .collect();
+  let mut meter = CpuMeter::with_clock::<StepClock>(NonZeroU32::new(1));
+  let consumer = async {
+    meter
+      .track(async {
+        let gate = [v("gate")];
+        queue.blpop(&gate, None).await?;
+        queue.blpop(&many_keys, None).await
+      })
+      .await
+  };
+  let producer = async {
+    yield_once().await;
+    queue.rpush(b"gate", &[v("a")]).await.unwrap();
+  };
+  let (result, ()) = join2(consumer, producer);
+  let err = match result {
+    Ok(Ok(_)) => panic!("post-wake heavy attempt must exhaust the shared budget"),
+    Ok(Err(err)) => err,
+    Err(err) => panic!("meter unexpectedly failed before the queue checkpoint: {err:?}"),
+  };
+  assert!(matches!(err, Error::Base(BaseError::CpuLimit)), "{err:?}");
+  assert!(meter.used_ns() >= 1_000_000);
+  assert_eq!(queue.blocked_cnt(), 0);
+}

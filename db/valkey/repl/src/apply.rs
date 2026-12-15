@@ -9,7 +9,7 @@
 
 use core::{future::Future, slice::from_ref, str::from_utf8};
 
-use anydb_base::JsonbDoc;
+use anydb_base::{JsonbDoc, cpu};
 use anydb_engine_spi::CdcOrigin;
 use anydb_kv::{KvClient, TiKvClient};
 use anydb_valkey_queue::{AddId, GroupStart, StreamId as QueueStreamId, ValkeyQueue, XAddCfg};
@@ -266,7 +266,9 @@ impl<B: KvClient> ValkeyStoreApply<B> {
     self.store.del(&[key.to_vec()]).await?;
     let mut live_cnt = 0_u64;
     for listpack in &record.listpack_li {
+      cpu::checkpoint()?;
       for entry in decode_stream_listpack(&listpack.id, &listpack.body)? {
+        cpu::checkpoint()?;
         let added = self
           .queue
           .xadd(
@@ -312,6 +314,7 @@ impl<B: KvClient> ValkeyStoreApply<B> {
       )
       .await?;
     for (index, group) in record.group_li.iter().enumerate() {
+      cpu::checkpoint()?;
       if !(first_group_mkstream && index == 0) {
         self
           .queue
@@ -325,6 +328,7 @@ impl<B: KvClient> ValkeyStoreApply<B> {
           .await?;
       }
       for consumer in &group.consumer_li {
+        cpu::checkpoint()?;
         self
           .queue
           .xgroup_createconsumer(key, &group.name, &consumer.name)
@@ -346,6 +350,7 @@ impl<B: KvClient> ValkeyStoreApply<B> {
 
   /// Applies one decoded online write command.
   async fn apply_command(&self, write: &ReplicaWrite) -> Result<()> {
+    cpu::checkpoint()?;
     if write.origin != CdcOrigin::Replica(source_tag()) {
       return Err(Error::Scope);
     }
@@ -533,6 +538,7 @@ impl<B: KvClient> ValkeyStoreApply<B> {
     }
     let mut pair_li = Vec::with_capacity(rest.len() / 2);
     for pair in rest.as_chunks::<2>().0 {
+      cpu::checkpoint()?;
       pair_li.push((pair[0].clone(), pair[1].clone()));
     }
     self.store.hset(key, &pair_li).await?;
@@ -572,6 +578,7 @@ impl<B: KvClient> ValkeyStoreApply<B> {
     }
     let mut item_li = Vec::with_capacity(rest.len() / 2);
     for pair in rest.as_chunks::<2>().0 {
+      cpu::checkpoint()?;
       let score = parse_score(&pair[0])?;
       item_li.push(ZItem::new(score, pair[1].clone()));
     }
@@ -606,6 +613,7 @@ impl<B: KvClient> ValkeyStoreApply<B> {
     }
     let mut id_li = Vec::with_capacity(rest.len());
     for raw in rest {
+      cpu::checkpoint()?;
       id_li.push(QueueStreamId::parse(raw)?);
     }
     self.queue.xdel(key, &id_li).await?;

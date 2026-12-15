@@ -477,6 +477,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     txn
       .record_mutation_li(mutation_li, &primary)
       .map_err(Error::from)?;
+    cpu::checkpoint().map_err(Error::from)?;
     let outcome = txn.commit().await.map_err(Error::from)?;
     self.observe_commit_ts(outcome.commit_ts);
     let _ = self

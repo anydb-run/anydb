@@ -7,6 +7,8 @@
 
 use core::str::from_utf8;
 
+use anydb_base::cpu;
+
 use crate::error::{Error, Result};
 
 /// Maximum nesting of one filter expression.
@@ -165,6 +167,7 @@ impl<'a> Parser<'a> {
     self.pos = 1;
     let mut seg_li = Vec::new();
     while self.pos < self.bytes.len() {
+      cpu::checkpoint()?;
       match self.bytes[self.pos] {
         b'.' => {
           self.pos += 1;
@@ -224,6 +227,7 @@ impl<'a> Parser<'a> {
     }
     let mut out = Vec::new();
     loop {
+      cpu::checkpoint()?;
       self.skip_ws();
       out.push(self.parse_selector()?);
       self.skip_ws();
@@ -473,6 +477,7 @@ impl<'a> Parser<'a> {
     self.pos += 1;
     let mut out = Vec::new();
     while let Some(byte) = self.bytes.get(self.pos).copied() {
+      cpu::checkpoint()?;
       self.pos += 1;
       match byte {
         b'\\' => {

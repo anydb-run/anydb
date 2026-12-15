@@ -8,6 +8,7 @@
 
 use core::str::from_utf8;
 
+use anydb_base::{Error as BaseError, cpu};
 use anydb_kv::KvClient;
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_search::{
@@ -423,6 +424,7 @@ fn put_search(sink: &mut ReplySink<'_>, reply: &SearchReply, opt: &SearchOption)
   sink.array_len(len)?;
   sink.integer(i64::try_from(reply.total).unwrap_or(i64::MAX))?;
   for hit in &reply.hit_li {
+    cpu::checkpoint()?;
     sink.bulk(Some(&hit.key))?;
     if opt.with_score {
       sink.bulk(Some(format_f64(hit.score).as_bytes()))?;
@@ -446,6 +448,7 @@ fn put_cursor_search(sink: &mut ReplySink<'_>, reply: &SearchReply) -> Result<bo
   sink.array_len(len)?;
   sink.integer(i64::try_from(reply.total).unwrap_or(i64::MAX))?;
   for hit in &reply.hit_li {
+    cpu::checkpoint()?;
     sink.bulk(Some(&hit.key))?;
     put_field_li(sink, &hit.field_li, reply.on)?;
   }
@@ -462,6 +465,7 @@ fn put_field_li(
 ) -> Result<()> {
   sink.array_len(field_li.len().saturating_mul(2))?;
   for (name, value) in field_li {
+    cpu::checkpoint()?;
     sink.bulk(Some(name.as_bytes()))?;
     match value {
       FieldValue::Text(text) | FieldValue::Tag(text) => sink.bulk(Some(text.as_bytes()))?,
@@ -642,6 +646,13 @@ fn ok(sink: &mut ReplySink<'_>) -> Result<bool> {
 /// as the store's `DbEpochMismatch` lets the command retry against the
 /// refreshed map instead of reporting a spurious failure.
 pub(crate) fn search_err(sink: &mut ReplySink<'_>, err: SearchError) -> Result<bool> {
+  if matches!(
+    err,
+    SearchError::Base(BaseError::CpuLimit)
+      | SearchError::Store(StoreError::Base(BaseError::CpuLimit))
+  ) {
+    return Err(Error::Base(BaseError::CpuLimit));
+  }
   if matches!(
     err,
     SearchError::DbEpochMismatch | SearchError::Store(StoreError::DbEpochMismatch)

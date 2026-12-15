@@ -12,7 +12,7 @@
 use core::mem::size_of;
 use std::time::Instant;
 
-use anydb_base::{OrgId, TimeoutBudget};
+use anydb_base::{OrgId, TimeoutBudget, cpu};
 use anydb_kv::{GetReq, KvClient, MutOp, MutationEntry, ReadMode};
 use ihash::{HashMap, HashMapExt};
 use zerocopy::{
@@ -271,6 +271,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     };
     let mut mutation_li = Vec::with_capacity(staged_li.len() * 3);
     for (idx, task) in staged_li.iter().enumerate() {
+      if cpu::checkpoint().is_err() {
+        return false;
+      }
       let stamp_key = &key_li[idx * 2];
       let old_gc_key = &key_li[idx * 2 + 1];
       let Some(stamp_raw) = raw_li.get(idx * 2).and_then(Option::as_deref) else {
@@ -304,6 +307,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       return false;
     };
     if txn.record_mutation_li(mutation_li, &primary).is_err() {
+      return false;
+    }
+    if cpu::checkpoint().is_err() {
       return false;
     }
     match txn.commit().await {
@@ -435,6 +441,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       .map(|entry| entry.key.clone())
       .ok_or(Error::CorruptMeta)?;
     txn.record_mutation_li(mutation_li, &primary)?;
+    cpu::checkpoint()?;
     match txn.commit().await {
       Ok(outcome) => {
         self.observe_commit_ts(outcome.commit_ts);

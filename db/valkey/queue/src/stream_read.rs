@@ -5,6 +5,7 @@
 //! its absolute deadline. Producers wake the owner core through the shared key
 //! inbox, so an idle stream never polls.
 
+use anydb_base::cpu;
 use anydb_kv::KvClient;
 use anydb_valkey_store::ValkeyMeta;
 use hio::r#trait::RemoteWake;
@@ -491,6 +492,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     let mut cursor = after;
     let mut entry_li = Vec::new();
     loop {
+      cpu::checkpoint()?;
       if entry_li.len() >= count {
         break;
       }
@@ -516,6 +518,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
       let pending_li = self.pel_li(ctx, group_meta.version, group, &id_li).await?;
       let mut owned_id_li = Vec::with_capacity(id_li.len());
       for (id, pending) in id_li.iter().zip(pending_li) {
+        cpu::checkpoint()?;
         if pending.is_some_and(|pending| {
           pending.consumer.as_slice() == consumer
             && !slot.created

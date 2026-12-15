@@ -6,7 +6,7 @@ use core::{
 };
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{DatabaseId, OrgId};
+use anydb_base::{DatabaseId, OrgId, cpu};
 use anydb_kv::KvClient;
 use anydb_valkey_queue::{Error as QueueError, Result as QueueResult, ValkeyQueue};
 use anydb_valkey_store::{Result as StoreResult, ValkeyStore};
@@ -138,6 +138,7 @@ impl<'a, B: KvClient + 'static> StoreCtx<'a, B> {
   {
     let started = Instant::now();
     loop {
+      cpu::checkpoint()?;
       let queue = self.open_queue()?;
       let guard = self.block_guard_queue(&queue);
       let left = remaining_timeout(timeout, started);

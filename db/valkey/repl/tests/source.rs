@@ -151,3 +151,67 @@ fn untagged_batch_is_rejected_without_writing() {
     assert_eq!(source.checkpoint().offset, 0);
   });
 }
+
+#[test]
+fn cpu_limit_stops_replication_batch_replay() {
+  use core::cell::Cell;
+  use std::num::NonZeroU32;
+
+  use anydb_base::{
+    Error as BaseError,
+    cpu::{CpuClock, CpuMeter},
+  };
+
+  struct StepClock;
+
+  thread_local! {
+    static TICK: Cell<u64> = const { Cell::new(0) };
+  }
+
+  impl CpuClock for StepClock {
+    fn thread_ns() -> anydb_base::Result<u64> {
+      TICK.with(|tick| {
+        let next = tick.get().saturating_add(1_000_000);
+        tick.set(next);
+        Ok(next)
+      })
+    }
+  }
+
+  let runtime = MockRuntime::new().expect("mock runtime");
+  runtime.block_on(async {
+    let cluster = MockCluster::new();
+    let mut source = ValkeyReplSource::new(store(&cluster), ReplPos::default());
+    let key_li: Vec<Vec<u8>> = (0..16_u64)
+      .map(|idx| meta_key(org(), phys(), format!("user:{idx}").as_bytes()))
+      .collect();
+    let value_li: Vec<Vec<u8>> = (0..16_u64).map(|idx| string_meta(idx + 1, b"v")).collect();
+    let mutation_li: Vec<LogicalMutation<'_>> = key_li
+      .iter()
+      .zip(&value_li)
+      .map(|(key, value)| LogicalMutation {
+        key,
+        change: MutationChange::Put(value),
+        old_value: None,
+        start_ts: Tso::new(1),
+        commit_ts: Tso::new(2),
+        origin: CdcOrigin::Replica(source_tag()),
+      })
+      .collect();
+    let batch = LogicalBatch {
+      engine: EngineKind::Valkey,
+      resolved_ts: Tso::new(9),
+      mutation_li: &mutation_li,
+    };
+    let source_token = AbortSource::new();
+    let mut meter = CpuMeter::with_clock::<StepClock>(NonZeroU32::new(1));
+    let err = meter
+      .track(async { source.apply_batch(&batch, &source_token.token()).await })
+      .await
+      .unwrap()
+      .unwrap_err();
+    assert!(matches!(err, BaseError::CpuLimit), "{err:?}");
+    assert!(meter.used_ns() >= 1_000_000);
+    assert_eq!(source.checkpoint().offset, 0);
+  });
+}

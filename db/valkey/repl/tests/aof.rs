@@ -408,3 +408,62 @@ fn command(arg_li: &[&[u8]]) -> Vec<u8> {
     .collect();
   encode_vec(&RespFrame::Array(Some(element_li)), RespVersion::Resp2).unwrap()
 }
+
+#[test]
+fn cpu_limit_interrupts_aof_replay() {
+  use core::cell::Cell;
+  use std::num::NonZeroU32;
+
+  use anydb_base::{
+    Error as BaseError,
+    cpu::{CpuClock, CpuMeter},
+  };
+
+  struct StepClock;
+
+  thread_local! {
+    static TICK: Cell<u64> = const { Cell::new(0) };
+  }
+
+  impl CpuClock for StepClock {
+    fn thread_ns() -> anydb_base::Result<u64> {
+      TICK.with(|tick| {
+        let next = tick.get().saturating_add(1_000_000);
+        tick.set(next);
+        Ok(next)
+      })
+    }
+  }
+
+  let source = AbortSource::new();
+  let mut writer = AofWriter::new();
+  for idx in 0..32_u32 {
+    writer
+      .write(
+        &AofEntry::Delete {
+          db_id: 0,
+          key: format!("k{idx}").into_bytes(),
+        },
+        TimeoutBudget::empty(),
+        &source.token(),
+      )
+      .unwrap();
+  }
+  let raw = writer.take();
+  let runtime = hio::MockRuntime::new().expect("mock runtime");
+  let mut meter = CpuMeter::with_clock::<StepClock>(NonZeroU32::new(1));
+  let err = runtime
+    .block_on(meter.track(async {
+      let mut reader = AofReader::new(&raw);
+      loop {
+        match reader.next_entry(TimeoutBudget::empty(), &source.token())? {
+          Some(_) => {}
+          None => return Ok::<(), Error>(()),
+        }
+      }
+    }))
+    .unwrap()
+    .unwrap_err();
+  assert!(matches!(err, Error::Base(BaseError::CpuLimit)), "{err:?}");
+  assert!(meter.used_ns() >= 1_000_000);
+}

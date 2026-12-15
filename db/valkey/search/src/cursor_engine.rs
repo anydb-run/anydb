@@ -5,7 +5,7 @@
 //! at most one page, advances the offset and refreshes the idle deadline; the
 //! remaining results are never serialized or rewritten.
 
-use anydb_base::{TimeoutBudget, tso_physical_ms};
+use anydb_base::{TimeoutBudget, cpu, tso_physical_ms};
 use anydb_kv::{KvClient, TiKvTxn};
 
 use crate::{
@@ -66,6 +66,7 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
       });
       reply.cursor = Some(self.store_cursor(&mut txn, &index, &state).await?);
       self.fence(&mut txn).await?;
+      cpu::checkpoint()?;
       txn.commit().await?;
     }
     Ok(reply)
@@ -113,6 +114,7 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
       });
       cursor = Some(self.store_cursor(&mut txn, &index, &state).await?);
       self.fence(&mut txn).await?;
+      cpu::checkpoint()?;
       txn.commit().await?;
     }
     Ok(AggregateReply { row_li, cursor })
@@ -139,6 +141,7 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
     if state.expired(now) {
       txn.delete(&key)?;
       self.fence(&mut txn).await?;
+      cpu::checkpoint()?;
       txn.commit().await?;
       return Err(Error::CursorMissing(Box::from(cursor_id.to_string())));
     }
@@ -175,6 +178,7 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
           txn.put(&key, &state.encode()?)?;
         }
         self.fence(&mut txn).await?;
+        cpu::checkpoint()?;
         txn.commit().await?;
         Ok(CursorReply::Search(SearchReply {
           total: page_len,
@@ -204,6 +208,7 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
           txn.put(&key, &state.encode()?)?;
         }
         self.fence(&mut txn).await?;
+        cpu::checkpoint()?;
         txn.commit().await?;
         Ok(CursorReply::Aggregate(AggregateReply {
           row_li,
@@ -221,6 +226,7 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
     let existed = txn.get(&key).await?.is_some();
     txn.delete(&key)?;
     self.fence(&mut txn).await?;
+    cpu::checkpoint()?;
     txn.commit().await?;
     Ok(existed)
   }

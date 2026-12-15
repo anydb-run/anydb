@@ -7,6 +7,7 @@
 
 use core::str::from_utf8;
 
+use anydb_base::Error as BaseError;
 use anydb_kv::KvClient;
 use anydb_valkey_json::{Error as JsonError, GetCfg, JsonEngine, JsonResp, MSetItem, SetCfg};
 
@@ -14,7 +15,7 @@ use crate::{
   backend::{JsonHandle, JsonStore},
   command_json_array::exec_json_array_cmd,
   command_store::{arity_err, parse_i64, store_err, syntax_err},
-  error::Result,
+  error::{Error, Result},
   reply::ReplySink,
   store_ctx::StoreCtx,
 };
@@ -742,6 +743,7 @@ pub(crate) fn str_li(arg_li: &[Vec<u8>]) -> Option<Vec<&str>> {
 /// Writes one JSON engine error as a RESP error reply.
 pub(crate) fn json_err(sink: &mut ReplySink<'_>, err: JsonError) -> Result<bool> {
   match err {
+    JsonError::Base(BaseError::CpuLimit) => Err(Error::Base(BaseError::CpuLimit)),
     JsonError::Store(err) => store_err(sink, err),
     other => {
       let body = format!("ERR {other}").into_bytes();

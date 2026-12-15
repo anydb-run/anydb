@@ -20,6 +20,7 @@ mod list;
 mod list_block;
 mod list_chunk_row;
 mod list_ext;
+mod list_lpos;
 mod list_store;
 mod list_trim;
 mod stream;

@@ -10,7 +10,7 @@ mod writer;
 use core::str;
 use std::time::Instant;
 
-use anydb_base::TimeoutBudget;
+use anydb_base::{TimeoutBudget, cpu};
 use anydb_valkey_proto::RespFrame;
 use hio_sync::AbortToken;
 pub use reader::AofReader;
@@ -101,6 +101,7 @@ impl AofEntry {
 
 /// Rejects a cancelled or timed-out streaming step.
 pub(super) fn checkpoint(budget: TimeoutBudget, abort: &AbortToken) -> Result<()> {
+  cpu::checkpoint()?;
   abort.check().map_err(|_| Error::Canceled)?;
   if budget.expired_kind(Instant::now()).is_some() {
     return Err(Error::Timeout);

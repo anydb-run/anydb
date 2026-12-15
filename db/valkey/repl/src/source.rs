@@ -7,7 +7,7 @@
 
 use core::result::Result as CoreResult;
 
-use anydb_base::{EngineKind, Error, OrgId, Tso};
+use anydb_base::{EngineKind, Error, OrgId, Tso, cpu};
 use anydb_cdc::PipelineCfg;
 use anydb_engine_spi::{
   CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, ReplSourceSpi, ReplicaTag,
@@ -112,6 +112,7 @@ impl<B: KvClient> ReplSourceSpi for ValkeyReplSource<B> {
     batch: &'b Self::Batch<'b>,
     abort: &'b AbortToken,
   ) -> CoreResult<Self::Checkpoint, Error> {
+    cpu::checkpoint()?;
     abort.check().map_err(|_| Error::Canceled)?;
     if batch.engine != EngineKind::Valkey {
       return Err(Error::Scope("inbound batch belongs to another engine"));
@@ -153,6 +154,7 @@ impl<B: KvClient> ReplSourceSpi for ValkeyReplSource<B> {
 fn physical_mutation_li(mutation_li: &[LogicalMutation<'_>]) -> Result<Vec<MutationEntry>> {
   let mut out = Vec::with_capacity(mutation_li.len());
   for mutation in mutation_li {
+    cpu::checkpoint()?;
     match mutation.op() {
       ChangeOp::Put => {
         let value = mutation.value().ok_or(ReplError::Corrupt)?;

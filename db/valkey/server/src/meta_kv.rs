@@ -4,7 +4,8 @@ use core::str::from_utf8;
 use std::time::Instant;
 
 use anydb_base::{
-  Error as BaseError, LeaseOwnerId, OrgId, TimeoutBudget, cas_backoff_wait, strinc, tso_physical_ms,
+  Error as BaseError, LeaseOwnerId, OrgId, TimeoutBudget, cas_backoff_wait, cpu, strinc,
+  tso_physical_ms,
 };
 use anydb_catalog::{CancelAuth, CancelReason, CancelSignal, cancel_signal_prefix};
 use anydb_kv::{
@@ -75,6 +76,7 @@ async fn kv_scan_at_ts<B: KvClient + 'static>(
   let mut cursor = begin;
   let mut out = Vec::new();
   while cursor.as_slice() < end {
+    cpu::checkpoint()?;
     let page = client
       .scan(ScanReq {
         begin: cursor.clone(),
@@ -147,6 +149,7 @@ async fn run_cas_epoch_txn<B: KvClient + 'static>(
   op: CasOp<'_>,
 ) -> Result<CasOutcome> {
   for attempt in 0..META_CAS_MAX_RETRY {
+    cpu::checkpoint()?;
     let mut txn = TiKvTxn::begin(client.clone(), TxnCfg::optimistic(), TimeoutBudget::empty())
       .await
       .map_err(|err| map_kv_err("valkey metadata txn begin failed", err))?;
@@ -178,6 +181,7 @@ async fn run_cas_epoch_txn<B: KvClient + 'static>(
     txn
       .record_mutation_li(mutation_li, epoch_k)
       .map_err(|err| map_kv_err("valkey metadata record failed", err))?;
+    cpu::checkpoint()?;
     match txn.commit_in_place().await {
       Ok(_) => {
         return Ok(CasOutcome::Committed { next_epoch });
@@ -199,6 +203,7 @@ async fn txn_scan_prefix<B: KvClient + 'static>(
   let mut cursor = begin.to_vec();
   let mut out = Vec::new();
   while cursor.as_slice() < end {
+    cpu::checkpoint()?;
     let page = txn
       .scan(&cursor, end, META_SCAN_PAGE)
       .await
@@ -295,6 +300,7 @@ impl<B: KvClient + 'static> ValkeyCoreBackend<B> {
     // retention clock never drifts with local wall time.
     let key = anydb_valkey_store::pubsub_key(org_id, is_shard, channel, ts);
     for attempt in 0..META_CAS_MAX_RETRY {
+      cpu::checkpoint()?;
       let mut txn = TiKvTxn::begin(
         self.client().clone(),
         TxnCfg::optimistic(),
@@ -305,6 +311,7 @@ impl<B: KvClient + 'static> ValkeyCoreBackend<B> {
       txn
         .record_mutation_li(vec![MutationEntry::put(&key, value)], &key)
         .map_err(|err| map_kv_err("valkey pubsub record failed", err))?;
+      cpu::checkpoint()?;
       match txn.commit_in_place().await {
         Ok(_) => return Ok((key, ts)),
         Err(err) if err.is_retryable() && attempt + 1 < META_CAS_MAX_RETRY => {
@@ -342,6 +349,7 @@ impl<B: KvClient + 'static> ValkeyCoreBackend<B> {
     let value = signal.encode();
     let key = cancel_signal_row_key(target_node_id, org_id, client_id);
     for attempt in 0..META_CAS_MAX_RETRY {
+      cpu::checkpoint()?;
       let mut txn = TiKvTxn::begin(
         control.clone(),
         TxnCfg::optimistic(),
@@ -352,6 +360,7 @@ impl<B: KvClient + 'static> ValkeyCoreBackend<B> {
       txn
         .record_mutation_li(vec![MutationEntry::put(&key, &value)], &key)
         .map_err(|err| map_kv_err("valkey cancel record failed", err))?;
+      cpu::checkpoint()?;
       match txn.commit_in_place().await {
         Ok(_) => return Ok(()),
         Err(err) if err.is_retryable() && attempt + 1 < META_CAS_MAX_RETRY => {
@@ -391,6 +400,7 @@ impl<B: KvClient + 'static> ValkeyCoreBackend<B> {
     let value = signal.encode();
     let key = user_kill_signal_row_key(org_id, skip_client_id, user);
     for attempt in 0..META_CAS_MAX_RETRY {
+      cpu::checkpoint()?;
       let mut txn = TiKvTxn::begin(
         control.clone(),
         TxnCfg::optimistic(),
@@ -401,6 +411,7 @@ impl<B: KvClient + 'static> ValkeyCoreBackend<B> {
       txn
         .record_mutation_li(vec![MutationEntry::put(&key, &value)], &key)
         .map_err(|err| map_kv_err("valkey user kill record failed", err))?;
+      cpu::checkpoint()?;
       match txn.commit_in_place().await {
         Ok(_) => return Ok(()),
         Err(err) if err.is_retryable() && attempt + 1 < META_CAS_MAX_RETRY => {
@@ -427,6 +438,7 @@ impl<B: KvClient + 'static> ValkeyCoreBackend<B> {
     let mut db_id_li = Vec::with_capacity(pair_li.len() + 1);
     db_id_li.push(0_u64);
     for (raw_key, _) in pair_li {
+      cpu::checkpoint()?;
       db_id_li.push(db_map_logical_id(&raw_key).map_err(|_| StoreError::CorruptMeta)?);
     }
     db_id_li.sort_unstable();
@@ -448,6 +460,7 @@ impl<B: KvClient + 'static> ValkeyCoreBackend<B> {
     let mut seen = HashSet::new();
     let mut scope_li = Vec::new();
     while cursor.as_slice() < end.as_slice() {
+      cpu::checkpoint()?;
       let page = self
         .client()
         .scan(ScanReq {
@@ -525,6 +538,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     let mut primary = None;
     let mut delete_li = Vec::with_capacity(pair_li.len());
     for (key, value) in pair_li {
+      cpu::checkpoint()?;
       let Ok((org_id, client_id)) = decode_cancel_signal_tail(self.node_id(), &key) else {
         // A malformed row inside this node's prefix can never name a session;
         // reclaim it so it does not starve the bounded scan window.
@@ -562,6 +576,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       delete_li.push(MutationEntry::delete(&key));
     }
     if let Some(primary) = primary {
+      cpu::checkpoint()?;
       let mut txn = TiKvTxn::begin(client.clone(), TxnCfg::optimistic(), TimeoutBudget::empty())
         .await
         .map_err(|err| Error::Base(BaseError::from(err)))?;
@@ -609,6 +624,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     let mut killed = 0_usize;
     let mut delete_li = Vec::new();
     for (key, value) in pair_li {
+      cpu::checkpoint()?;
       let Ok(signal) = CancelSignal::decode(&value) else {
         delete_li.push(MutationEntry::delete(&key));
         continue;
@@ -640,6 +656,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       ));
     }
     if let Some(primary) = delete_li.first().map(|entry| entry.key.clone()) {
+      cpu::checkpoint()?;
       let mut txn = TiKvTxn::begin(client.clone(), TxnCfg::optimistic(), TimeoutBudget::empty())
         .await
         .map_err(|err| Error::Base(BaseError::from(err)))?;

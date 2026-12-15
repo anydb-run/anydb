@@ -12,7 +12,7 @@
 use core::{cell::Cell, slice};
 use std::time::Instant;
 
-use anydb_base::{BoundedLru, Error as BaseError, OrgId, TimeoutBudget, cas_backoff_wait};
+use anydb_base::{BoundedLru, Error as BaseError, OrgId, TimeoutBudget, cas_backoff_wait, cpu};
 use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, TiKvTxn, TxnCfg};
 
 use crate::{
@@ -210,6 +210,7 @@ impl DbMapCache {
     let dir_key = db_dir_key(org_id);
     let key_li = [key.to_vec()];
     for attempt in 0..DB_MAP_RECORD_RETRY {
+      cpu::checkpoint()?;
       let mut txn =
         TiKvTxn::begin(client.clone(), TxnCfg::optimistic(), TimeoutBudget::empty()).await?;
       let raw = txn.batch_get(&key_li).await?.pop().flatten();
@@ -236,6 +237,7 @@ impl DbMapCache {
           key,
         )
         .map_err(Error::from)?;
+      cpu::checkpoint()?;
       match txn.commit().await {
         Ok(_) => return Ok(identity),
         Err(err) if err.is_retryable() && attempt + 1 < DB_MAP_RECORD_RETRY => {

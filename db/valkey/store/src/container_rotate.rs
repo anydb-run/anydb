@@ -2,7 +2,7 @@
 
 use core::slice;
 
-use anydb_base::{DatabaseId, TimeoutBudget, cas_backoff_wait};
+use anydb_base::{DatabaseId, TimeoutBudget, cas_backoff_wait, cpu};
 use anydb_kv::{GcPd, KvClient, KvError, MutationEntry, TiKvTxn};
 
 use crate::{
@@ -350,6 +350,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let mut cursor = begin.to_vec();
     let mut out = Vec::new();
     loop {
+      cpu::checkpoint()?;
       let pair_li = txn.scan(&cursor, &end, DB_MAP_SCAN_PAGE).await?;
       if pair_li.is_empty() {
         break;
@@ -390,6 +391,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     };
     if let Err(err) = txn.record_mutation_li(mutation_li, &primary) {
       return rotation_kv_commit(err);
+    }
+    if let Err(err) = cpu::checkpoint() {
+      return RotationCommit::Fatal(Error::from(err));
     }
     match txn.commit().await {
       Ok(outcome) => {

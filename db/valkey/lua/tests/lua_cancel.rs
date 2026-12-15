@@ -158,6 +158,56 @@ fn cpu_limit_escapes_pcall_and_coroutine() {
 }
 
 #[test]
+fn cpu_limit_interrupts_compilation_and_function_load() {
+  use core::cell::Cell;
+  use std::num::NonZeroU32;
+
+  use anydb_base::cpu::{CpuClock, CpuMeter};
+
+  struct StepClock;
+
+  thread_local! {
+    static TICK: Cell<u64> = const { Cell::new(0) };
+  }
+
+  impl CpuClock for StepClock {
+    fn thread_ns() -> anydb_base::Result<u64> {
+      TICK.with(|tick| {
+        let next = tick.get().saturating_add(1_000_000);
+        tick.set(next);
+        Ok(next)
+      })
+    }
+  }
+
+  let source = AbortSource::new();
+  let abort = source.token();
+  let mut src = String::from("local a = 1\n");
+  for _ in 0..64 {
+    src.push_str("a = a + 1\n");
+  }
+  let mut meter = CpuMeter::with_clock::<StepClock>(NonZeroU32::new(1));
+  let err = block_on(meter.track(async { anydb_valkey_lua::compile_source(src.as_bytes()) }))
+    .unwrap()
+    .unwrap_err();
+  assert!(matches!(err, Error::Base(BaseError::CpuLimit)), "{err:?}");
+  assert!(meter.used_ns() >= 1_000_000);
+
+  let lib = format!("#!lua name=lib\n{src}");
+  let mut meter = CpuMeter::with_clock::<StepClock>(NonZeroU32::new(1));
+  let mut vm = LuaVm::with_host_budget(NullHost, u32::MAX);
+  let mut registry = anydb_valkey_lua::FunctionRegistry::new();
+  let err = block_on(meter.track(async {
+    vm.function_load_opt(&mut registry, lib.as_bytes(), false, &abort)
+      .await
+  }))
+  .unwrap()
+  .unwrap_err();
+  assert!(matches!(err, Error::Base(BaseError::CpuLimit)), "{err:?}");
+  assert!(meter.used_ns() >= 1_000_000);
+}
+
+#[test]
 fn deep_pattern_stops_before_exhausting_the_worker_stack() {
   let source = AbortSource::new();
   let mut vm = new_vm();

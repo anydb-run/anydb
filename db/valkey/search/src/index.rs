@@ -5,9 +5,8 @@
 //! statistics rows are adjusted by the same delta. No document map, posting
 //! map or vector map is ever resident, so any node can serve the next query.
 
-use anydb_base::{IndexId, TimeoutBudget};
+use anydb_base::{IndexId, TimeoutBudget, cpu};
 use anydb_fts::{GinDocKey, GinWriteKey, ShardedGin};
-use anydb_fts_core::to_tsvector;
 use anydb_index::{
   Handle, KvHnsw, KvHnswIndex, META_TAG, VECTOR_TAG, encode_vector as encode_hnsw_vector,
 };
@@ -19,8 +18,9 @@ use crate::{
   codec::norm_float,
   document::{Document, FieldValue},
   error::{Error, Result},
+  index_stat::{field_len, node_of, normalize_tag, read_field_stat, read_stat},
   key::ValkeySearchKey,
-  record::{FieldStat, IndexRecord, StoredDoc, decode_stat, encode_stat},
+  record::{FieldStat, IndexRecord, StoredDoc, encode_stat},
   schema::{FieldKind, FieldSpec, IndexSchema, OnKind},
   store::{FixedDocAlloc, TxnGinStore, batch_get_chunk},
   vector::{VectorAlgo, validate_vector},
@@ -273,6 +273,7 @@ impl SearchIndex {
     }
     let mut doc_id = txn.start_ts();
     while let Some(node_id) = self.node_of_id(txn, doc_id).await? {
+      cpu::checkpoint()?;
       self
         .read_doc(txn, node_id)
         .await?
@@ -432,6 +433,7 @@ impl SearchIndex {
       budget,
     );
     for (field_id, spec) in self.record.schema.field_li.iter().enumerate() {
+      cpu::checkpoint()?;
       let field_id =
         u32::try_from(field_id).map_err(|_| Error::Schema(Box::from("field id overflow")))?;
       let Some(value) = doc.field_map.get(&spec.name) else {
@@ -470,6 +472,7 @@ impl SearchIndex {
             .tag_cfg()
             .ok_or_else(|| Error::Schema(Box::from("missing tag configuration")))?;
           for tag in raw.split(separator) {
+            cpu::checkpoint()?;
             let tag = normalize_tag(tag, case_sensitive);
             if tag.is_empty() {
               continue;
@@ -523,6 +526,7 @@ impl SearchIndex {
   ) -> Result<()> {
     let handle = Handle::Common(doc.key.to_vec());
     for (field_id, spec) in self.record.schema.field_li.iter().enumerate() {
+      cpu::checkpoint()?;
       let field_id =
         u32::try_from(field_id).map_err(|_| Error::Schema(Box::from("field id overflow")))?;
       match &spec.kind {
@@ -556,6 +560,7 @@ impl SearchIndex {
           }
           if let Some((separator, case_sensitive)) = spec.kind.tag_cfg() {
             for tag in raw.split(separator) {
+              cpu::checkpoint()?;
               let tag = normalize_tag(tag, case_sensitive);
               if tag.is_empty() {
                 continue;
@@ -602,6 +607,7 @@ impl SearchIndex {
     doc_cnt = doc_cnt.saturating_add(add_cnt).saturating_sub(remove_cnt);
     txn.put(&global_key, &encode_stat(doc_cnt, 0))?;
     for (field_id, spec) in self.record.schema.field_li.iter().enumerate() {
+      cpu::checkpoint()?;
       let field_id =
         u32::try_from(field_id).map_err(|_| Error::Schema(Box::from("field id overflow")))?;
       match &spec.kind {
@@ -612,6 +618,7 @@ impl SearchIndex {
           let stat_key = self.data_key.field_stat_key(self.record.index_id, field_id);
           let mut field_stat = read_field_stat(txn, &stat_key).await?;
           for old in old_li {
+            cpu::checkpoint()?;
             if let Some(FieldValue::Text(text)) = old.field_map.get(&spec.name) {
               let len = field_len(text, spec.tokenizer(self.record.schema.tokenizer));
               field_stat.doc_cnt = field_stat.doc_cnt.saturating_sub(1);
@@ -634,6 +641,7 @@ impl SearchIndex {
           let stat_key = self.data_key.field_stat_key(self.record.index_id, field_id);
           let mut field_stat = read_field_stat(txn, &stat_key).await?;
           for old in old_li {
+            cpu::checkpoint()?;
             if matches!(old.field_map.get(&spec.name), Some(FieldValue::Vector(_))) {
               field_stat.doc_cnt = field_stat.doc_cnt.saturating_sub(1);
             }
@@ -674,49 +682,4 @@ impl SearchIndex {
     )
     .await
   }
-}
-
-/// Normalizes one tag according to case sensitivity.
-pub(crate) fn normalize_tag(raw: &str, case_sensitive: bool) -> Box<str> {
-  let tag = raw.trim();
-  if case_sensitive {
-    Box::from(tag)
-  } else {
-    Box::from(tag.to_lowercase())
-  }
-}
-
-/// Decodes one internal node identifier.
-fn node_of(raw: &[u8]) -> Result<u64> {
-  let bytes: [u8; 8] = raw
-    .try_into()
-    .map_err(|_| Error::Corrupt(Box::from("node mapping width")))?;
-  Ok(u64::from_be_bytes(bytes))
-}
-
-/// Token count of one text field.
-fn field_len(text: &str, cfg: anydb_fts_core::TsConfig) -> u64 {
-  to_tsvector(text, cfg)
-    .lexeme_li()
-    .iter()
-    .map(|lexeme| (lexeme.position_cnt() as u64).max(1))
-    .sum()
-}
-
-async fn read_stat<B: KvClient + Clone + 'static>(
-  txn: &TiKvTxn<B>,
-  key: &[u8],
-) -> Result<(u64, u64)> {
-  match txn.get(key).await? {
-    Some(raw) => decode_stat(&raw),
-    None => Ok((0, 0)),
-  }
-}
-
-async fn read_field_stat<B: KvClient + Clone + 'static>(
-  txn: &TiKvTxn<B>,
-  key: &[u8],
-) -> Result<FieldStat> {
-  let (doc_cnt, total_len) = read_stat(txn, key).await?;
-  Ok(FieldStat { doc_cnt, total_len })
 }

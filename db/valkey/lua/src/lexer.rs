@@ -6,6 +6,8 @@
 
 use core::str;
 
+use anydb_base::cpu;
+
 use crate::{Error, Result};
 
 /// One lexical token.
@@ -205,6 +207,7 @@ impl<'a> Lexer<'a> {
 
   /// Reads the next token.
   pub fn next_tok(&mut self) -> Result<Tok> {
+    cpu::checkpoint()?;
     self.skip_space()?;
     let line = self.line;
     let Some(&byte) = self.src.get(self.pos) else {

@@ -14,7 +14,7 @@ mod plane;
 use core::cell::Cell;
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, Error as BaseError, OrgId};
+use anydb_base::{DatabaseId, Error as BaseError, OrgId, cpu};
 use anydb_kv::{GcPd, KvClient};
 use anydb_valkey_proto::{
   CmdArgLi, DEFAULT_PORT, put_array_len, put_bulk, put_err_msg, put_integer, put_ok,
@@ -478,6 +478,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       };
     }
     loop {
+      cpu::checkpoint()?;
       let chunk = self
         .outbound
         .borrow()
@@ -524,6 +525,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     kill: &AbortToken,
   ) -> Result<()> {
     loop {
+      cpu::checkpoint()?;
       let (resolved, wake) = {
         let plane = self.outbound.borrow();
         (plane.resolved_ts(scope), plane.wake(scope, client_id))
@@ -667,6 +669,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     let mut total = 0_u64;
     let mut selected_db = None;
     loop {
+      cpu::checkpoint()?;
       if abort.is_aborted() || kill.is_aborted() {
         return Err(Error::Base(BaseError::Canceled));
       }

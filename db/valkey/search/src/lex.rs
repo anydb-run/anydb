@@ -1,5 +1,7 @@
 //! Bounded lexer for the `FT.SEARCH` query grammar.
 
+use anydb_base::cpu;
+
 use crate::{
   error::{Error, Result},
   query::MAX_QUERY_TOKEN,
@@ -31,6 +33,7 @@ pub(crate) fn lex(raw: &str) -> Result<Vec<Token>> {
   let mut token_li = Vec::new();
   let mut pos = 0_usize;
   while pos < char_li.len() {
+    cpu::checkpoint()?;
     let ch = char_li[pos];
     if ch.is_whitespace() {
       pos += 1;

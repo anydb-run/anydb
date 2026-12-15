@@ -7,7 +7,7 @@
 
 use core::{future::Future, str::from_utf8};
 
-use anydb_base::{TimeoutBudget, strinc};
+use anydb_base::{TimeoutBudget, cpu, strinc};
 use anydb_fts::DocSet;
 use anydb_fts_core::{TsConfig, TsQuery, phraseto_tsquery, plainto_tsquery, to_tsvector};
 use anydb_index::KvHnsw;
@@ -17,7 +17,8 @@ use anydb_valkey_store::zset_sortable_encode;
 use crate::{
   codec::{SCAN_PAGE, norm_float, prefix_fail},
   error::{Error, Result},
-  index::{SearchIndex, normalize_tag},
+  index::SearchIndex,
+  index_stat::normalize_tag,
   key::tag_of_posting_key,
   param::{ParamBag, ParamValue},
   query::{Bound, QueryExpr, TagAtom, TextKind},
@@ -196,6 +197,7 @@ impl QueryCtx<'_> {
     expr: &'a QueryExpr,
   ) -> impl Future<Output = Result<DocSet>> + 'a {
     Box::pin(async move {
+      cpu::checkpoint()?;
       let index = self.index;
       let budget = self.budget;
       match expr {
@@ -265,6 +267,7 @@ impl QueryCtx<'_> {
           }
           let mut out = self.eval(&mut *txn, &item_li[0]).await?;
           for item in &item_li[1..] {
+            cpu::checkpoint()?;
             if out.is_empty() {
               break;
             }
@@ -276,6 +279,7 @@ impl QueryCtx<'_> {
         QueryExpr::Or(item_li) => {
           let mut out = DocSet::new();
           for item in item_li {
+            cpu::checkpoint()?;
             let other = self.eval(&mut *txn, item).await?;
             out.or_assign(&other);
           }
@@ -346,6 +350,7 @@ pub(crate) async fn all_doc_set<B: KvClient + Clone + 'static>(
   let mut cursor = prefix;
   let mut out = DocSet::new();
   loop {
+    cpu::checkpoint()?;
     let page = txn.scan(&cursor, &end, SCAN_PAGE).await?;
     let Some((last, _)) = page.last() else {
       break;
@@ -353,6 +358,7 @@ pub(crate) async fn all_doc_set<B: KvClient + Clone + 'static>(
     let short = page.len() < SCAN_PAGE as usize;
     cursor = after_key(last);
     for (key, _) in page {
+      cpu::checkpoint()?;
       out.insert(node_of_posting_key(&key)?);
     }
     if short {
@@ -392,6 +398,7 @@ async fn numeric_set<B: KvClient + Clone + 'static>(
   let mut cursor = begin;
   let mut out = DocSet::new();
   loop {
+    cpu::checkpoint()?;
     let page = txn.scan(&cursor, &end, SCAN_PAGE).await?;
     let Some((last, _)) = page.last() else {
       break;
@@ -399,6 +406,7 @@ async fn numeric_set<B: KvClient + Clone + 'static>(
     let short = page.len() < SCAN_PAGE as usize;
     cursor = after_key(last);
     for (key, _) in page {
+      cpu::checkpoint()?;
       out.insert(node_of_posting_key(&key)?);
     }
     if short {
@@ -443,6 +451,7 @@ async fn tag_set<B: KvClient + Clone + 'static>(
   };
   let mut out = DocSet::new();
   for atom in atom_li {
+    cpu::checkpoint()?;
     let value = normalize_tag(&atom.value, case_sensitive);
     if atom.prefix {
       scan_tag_prefix(index, txn, field_id, value.as_bytes(), &mut out).await?;
@@ -476,6 +485,7 @@ async fn scan_tag_prefix<B: KvClient + Clone + 'static>(
   let end = strinc(&base).ok_or_else(prefix_fail)?;
   let mut cursor = base.clone();
   loop {
+    cpu::checkpoint()?;
     let page = txn.scan(&cursor, &end, SCAN_PAGE).await?;
     let Some((last, _)) = page.last() else {
       break;
@@ -483,6 +493,7 @@ async fn scan_tag_prefix<B: KvClient + Clone + 'static>(
     let short = page.len() < SCAN_PAGE as usize;
     cursor = after_key(last);
     for (key, _) in page {
+      cpu::checkpoint()?;
       let node_id = node_of_posting_key(&key)?;
       let tag = tag_of_posting_key(&key, &base)?;
       if tag.starts_with(value_prefix) {
@@ -504,6 +515,7 @@ async fn scan_posting_page<B: KvClient + Clone + 'static>(
   let end = strinc(prefix).ok_or_else(prefix_fail)?;
   let mut cursor = prefix.to_vec();
   loop {
+    cpu::checkpoint()?;
     let page = txn.scan(&cursor, &end, SCAN_PAGE).await?;
     let Some((last, _)) = page.last() else {
       break;
@@ -511,6 +523,7 @@ async fn scan_posting_page<B: KvClient + Clone + 'static>(
     let short = page.len() < SCAN_PAGE as usize;
     cursor = after_key(last);
     for (key, _) in page {
+      cpu::checkpoint()?;
       out.insert(node_of_posting_key(&key)?);
     }
     if short {
@@ -535,6 +548,7 @@ where
   let end = strinc(&prefix).ok_or_else(prefix_fail)?;
   let mut cursor = prefix;
   loop {
+    cpu::checkpoint()?;
     let page = txn.scan(&cursor, &end, SCAN_PAGE).await?;
     let Some((last, _)) = page.last() else {
       break;
@@ -542,6 +556,7 @@ where
     let short = page.len() < SCAN_PAGE as usize;
     cursor = after_key(last);
     for (key, raw) in page {
+      cpu::checkpoint()?;
       // Persisted vector rows store `scatter(node)`, unlike `all_doc_set`.
       let node_id = KvHnsw::unscatter(node_of_posting_key(&key)?);
       let vector = anydb_index::decode_vector(&raw)?;

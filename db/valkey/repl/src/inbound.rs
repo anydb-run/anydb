@@ -8,6 +8,7 @@
 
 use core::str::from_utf8;
 
+use anydb_base::cpu;
 use anydb_engine_spi::CdcOrigin;
 use anydb_valkey_proto::{Error as ProtoError, RespDecoder, RespFrame, RespVersion, encode_vec};
 use itoa::Buffer;
@@ -271,6 +272,7 @@ impl ReplicaClient {
     self.input.extend_from_slice(bytes);
     let mut action_li = Vec::new();
     loop {
+      cpu::checkpoint()?;
       match self.state {
         ReplicaState::Psync => {
           // A primary may keep the link warm with bare newlines while the
@@ -485,6 +487,7 @@ impl ReplicaClient {
   fn feed_rdb(&mut self, chunk: &[u8], action_li: &mut Vec<ReplicaAction>) -> Result<()> {
     self.decoder.feed(chunk);
     while let Some(entry) = self.decoder.next_entry()? {
+      cpu::checkpoint()?;
       match entry {
         RdbEntry::Entry(entry) => action_li.push(ReplicaAction::Snapshot(entry)),
         // RDB 81 may interleave replicated writes with the snapshot; they are
@@ -519,6 +522,7 @@ impl ReplicaClient {
     let mut progressed = false;
     let mut pos = 0_usize;
     while pos < self.input.len() {
+      cpu::checkpoint()?;
       // A primary keeps the link warm with bare newline heartbeats. They are
       // out-of-band bytes and never advance the replication offset; an in-line
       // RESP `PING` below does, because it is a real command frame.
