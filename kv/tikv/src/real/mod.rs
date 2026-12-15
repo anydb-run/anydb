@@ -8,6 +8,7 @@ mod batch_route;
 mod copr;
 mod copr_retry;
 mod destroy;
+mod fanout;
 mod pessimistic;
 mod read;
 mod retry;
@@ -27,7 +28,7 @@ use std::{
 };
 
 use anydb_base::{AdaptiveWindow, KeyspaceId, KeyspaceSlot, TimeoutBudget};
-use anydb_grpc::{GrpcChannel, H2Cfg};
+use anydb_grpc::{GrpcChannel, H2Cfg, sched::OLTP_GROUP};
 use anydb_kv_proto::{errorpb, kvrpcpb};
 use anydb_tuple::encode_memcmp;
 use hio::sync::{AbortSource, AbortToken};
@@ -46,6 +47,7 @@ use crate::{
   cdc::GrpcCdcSource,
   copr::CoprBatch,
   error::{KvError, KvResult, LockedKey},
+  join::{FanoutCfg, FanoutCtx},
   keyspace::{ContextCfg, KeyspaceCodec},
   lock::{ResolveCtx, ResolveOutcome, ResolvedLockCache, TxnStatusCache, resolve_with_cache},
   region::{
@@ -77,8 +79,14 @@ pub(super) const BATCH_GET_REGION_CONCURRENCY: usize = 8;
 /// Physical keys grouped by region.
 pub(super) type RegionKeyMap = HashMap<u64, (Rc<RegionMeta>, Vec<Vec<u8>>)>;
 
-/// Mutations grouped by region.
-pub(super) type RegionMutationMap = HashMap<u64, (Rc<RegionMeta>, Vec<kvrpcpb::Mutation>)>;
+/// Items grouped by region in input appearance order.
+pub(super) type RegionGroupLi<T> = Vec<(Rc<RegionMeta>, Vec<T>)>;
+
+/// Physical keys grouped by region in input appearance order.
+pub(super) type RegionKeyLi = RegionGroupLi<Vec<u8>>;
+
+/// Mutations grouped by region in input appearance order.
+pub(super) type RegionMutationLi = RegionGroupLi<kvrpcpb::Mutation>;
 
 /// Maps a region split/epoch retry error up to [`REGION_REGROUP_MAX`] rounds.
 pub(super) fn step_regroup(error: KvError, regrouped: &mut u32) -> KvResult<()> {
@@ -114,9 +122,16 @@ pub struct TiKvClient {
   abort: AbortToken,
   /// Retry policy forwarded to every store batch, region retry and coprocessor.
   retry_cfg: RetryCfg,
+  /// Concurrency and in-flight byte budget for write/cleanup region fan-out.
+  fanout_cfg: FanoutCfg,
 }
 
 impl TiKvClient {
+  /// Default maximum concurrent region tasks per write or cleanup fan-out.
+  pub const WRITE_REGION_CONCURRENCY: usize = 8;
+  /// Default maximum in-flight key/value payload bytes per write or cleanup fan-out.
+  pub const WRITE_INFLIGHT_BYTE_LIMIT: usize = 4 * 1024 * 1024;
+
   /// Wraps a shared [`TiKvTransport`] for one API v2 `keyspace`.
   pub fn from_transport(transport: TiKvTransport, keyspace: KeyspaceCodec) -> Self {
     Self {
@@ -127,6 +142,35 @@ impl TiKvClient {
       status_cache: Rc::new(RefCell::new(TxnStatusCache::new())),
       abort: AbortSource::new().token(),
       retry_cfg: RetryCfg::default(),
+      fanout_cfg: FanoutCfg::new(
+        Self::WRITE_REGION_CONCURRENCY,
+        Self::WRITE_INFLIGHT_BYTE_LIMIT,
+      ),
+    }
+  }
+
+  /// Configures the concurrency and in-flight byte bounds of write and cleanup fan-out.
+  #[must_use]
+  pub fn with_write_fanout(mut self, max_inflight: usize, max_inflight_byte: usize) -> Self {
+    self.fanout_cfg = FanoutCfg::new(max_inflight, max_inflight_byte);
+    self
+  }
+
+  /// Caps spawned tasks per fan-out round (for exercising spawn failure paths).
+  #[doc(hidden)]
+  #[must_use]
+  pub fn with_write_spawn_cap(mut self, max_spawn: usize) -> Self {
+    self.fanout_cfg = self.fanout_cfg.with_max_spawn(max_spawn);
+    self
+  }
+
+  /// Builds the bounded fan-out context for foreground write/cleanup operations.
+  #[inline]
+  pub(super) fn fanout_ctx(&self) -> FanoutCtx<'_> {
+    FanoutCtx {
+      cfg: self.fanout_cfg,
+      group: OLTP_GROUP,
+      abort: Some(&self.abort),
     }
   }
 
