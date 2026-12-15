@@ -17,7 +17,7 @@ use std::{
 use hio::sync::{WatchRx, WatchTx, mpsc, watch};
 use ihash::HashMap;
 
-use crate::{BoundedLru, Error, Result, RoleId, TenantId, UserId};
+use crate::{BoundedLru, Error, OrgId, Result, RoleId, UserId};
 
 /// No wall-clock fallback: failed samples are not a valid billable duration.
 pub trait CpuClock {
@@ -165,7 +165,7 @@ impl CpuMeter {
   }
 }
 
-type BindingMap = HashMap<(TenantId, RoleId), Rc<Cell<NonZeroU32>>>;
+type BindingMap = HashMap<(OrgId, RoleId), Rc<Cell<NonZeroU32>>>;
 
 /// Worker-local policy, keyed only by trusted login identities. Role IDs are engine-local.
 #[derive(Default)]
@@ -183,20 +183,20 @@ impl GroupPolicy {
 
   /// The control plane resolves membership and grants before binding the winning group.
   /// A shared handle allows a group-wide update without rewriting user entries.
-  pub fn bind(&self, tenant: TenantId, login: RoleId, group: Option<Rc<Cell<NonZeroU32>>>) {
+  pub fn bind(&self, org: OrgId, login: RoleId, group: Option<Rc<Cell<NonZeroU32>>>) {
     let mut granted = self.granted.borrow_mut();
     if let Some(group) = group {
-      granted.insert((tenant, login), group);
+      granted.insert((org, login), group);
     } else {
-      granted.remove(&(tenant, login));
+      granted.remove(&(org, login));
     }
   }
 
-  pub fn limit(&self, tenant: TenantId, login: RoleId) -> Option<NonZeroU32> {
+  pub fn limit(&self, org: OrgId, login: RoleId) -> Option<NonZeroU32> {
     self
       .granted
       .borrow()
-      .get(&(tenant, login))
+      .get(&(org, login))
       .map(|group| group.get())
       .or(self.fallback.get())
   }
@@ -210,26 +210,26 @@ impl GroupPolicy {
   /// A configured source is authoritative, including for unbound legacy logins.
   pub async fn resolve(
     &self,
-    tenant: TenantId,
+    org: OrgId,
     login: RoleId,
     user: Option<UserId>,
   ) -> Result<Option<NonZeroU32>> {
     let cache = self.source.borrow().clone();
     if let Some(cache) = cache {
-      return cache.resolve(user.map(|id| (tenant, id))).await.map(Some);
+      return cache.resolve(user.map(|id| (org, id))).await.map(Some);
     }
-    Ok(self.limit(tenant, login))
+    Ok(self.limit(org, login))
   }
 
   /// Enable the default group at service startup without overriding a configured policy.
   pub fn enable(&self) {
     if self.fallback.get().is_none() {
-      self.fallback.set(NonZeroU32::new(10));
+      self.fallback.set(NonZeroU32::new(100));
     }
   }
 }
 
-type Owner = Option<(TenantId, UserId)>;
+type Owner = Option<(OrgId, UserId)>;
 type CachedLimit = (Instant, NonZeroU32);
 
 #[derive(Clone, Copy)]

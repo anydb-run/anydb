@@ -342,12 +342,12 @@ pub struct CopyNode {
 /// DDL family validated by the binder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DdlKind {
-  /// `CREATE TENANT`.
-  CreateTenant,
-  /// `ALTER TENANT`.
-  AlterTenant,
-  /// `DROP TENANT`.
-  DropTenant,
+  /// `CREATE ORG`.
+  CreateOrg,
+  /// `ALTER ORG`.
+  AlterOrg,
+  /// `DROP ORG`.
+  DropOrg,
   /// `CREATE PUBLICATION`.
   CreatePublication,
   /// `ALTER PUBLICATION`.

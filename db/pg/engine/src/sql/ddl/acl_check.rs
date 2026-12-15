@@ -1,6 +1,6 @@
 //! DDL privilege checks for database/schema `CREATE`, schema ownership, and type `USAGE`.
 
-use anydb_base::{DatabaseId, EngineKind, RoleId, TenantId};
+use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId};
 use anydb_kv::KvClient;
 use anydb_plan::resolve_role_member;
 
@@ -14,7 +14,7 @@ use crate::{
 /// to the owning schema when no explicit object owner record exists.
 pub(super) fn effective_obj_owner<B: KvClient>(
   engine: &EngineCtx<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   kind: ObjAclKind,
   obj_id: u64,
@@ -24,7 +24,7 @@ pub(super) fn effective_obj_owner<B: KvClient>(
     .catalog
     .acl
     .borrow()
-    .obj_owner(tenant_id, db_id, kind, obj_id)
+    .obj_owner(org_id, db_id, kind, obj_id)
   {
     return Some(owner);
   }
@@ -32,11 +32,11 @@ pub(super) fn effective_obj_owner<B: KvClient>(
     .catalog
     .dir
     .borrow()
-    .schema_by_id(tenant_id, db_id, schema_id)
+    .schema_by_id(org_id, db_id, schema_id)
     .map(|schema| schema.owner_role_id)
 }
 
-/// Collects `auth.role_id` plus every role it transitively inherits in the tenant.
+/// Collects `auth.role_id` plus every role it transitively inherits in the org.
 pub(super) async fn caller_effective_role_id_li<B: KvClient>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
@@ -46,7 +46,7 @@ pub(super) async fn caller_effective_role_id_li<B: KvClient>(
   if auth.is_superuser {
     return out;
   }
-  if let Ok(snapshot) = engine.tenant_snapshot(auth.tenant_id, budget).await {
+  if let Ok(snapshot) = engine.org_snapshot(auth.org_id, budget).await {
     let pair_li = role_member_pair_li(&snapshot);
     for role in &snapshot.role_li {
       if role.engine == EngineKind::Pg
@@ -68,7 +68,7 @@ pub(super) async fn require_db_create<B: KvClient>(
 ) -> PgResult<()> {
   if auth.is_superuser
     || auth.scope != RoleScope::DatabaseScoped
-    || !engine.db_acl_strict(auth.tenant_id, auth.db_id)
+    || !engine.db_acl_strict(auth.org_id, auth.db_id)
   {
     return Ok(());
   }
@@ -77,14 +77,14 @@ pub(super) async fn require_db_create<B: KvClient>(
     .catalog
     .dir
     .borrow()
-    .database_meta(auth.tenant_id, auth.db_id)
+    .database_meta(auth.org_id, auth.db_id)
     .map_or(RoleId::new(0), |meta| meta.owner_role_id);
   if caller_li.contains(&db_owner) {
     return Ok(());
   }
   let acl = engine.catalog.acl.borrow();
   let mut bits = acl.obj_priv_bits(
-    auth.tenant_id,
+    auth.org_id,
     auth.db_id,
     ObjAclKind::Database,
     auth.db_id.get(),
@@ -92,7 +92,7 @@ pub(super) async fn require_db_create<B: KvClient>(
   );
   for rid in caller_li {
     bits |= acl.obj_priv_bits(
-      auth.tenant_id,
+      auth.org_id,
       auth.db_id,
       ObjAclKind::Database,
       auth.db_id.get(),
@@ -115,7 +115,7 @@ pub(super) async fn require_schema_create_acl<B: KvClient>(
   schema_id: SchemaId,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  if auth.is_superuser || !engine.db_acl_strict(auth.tenant_id, auth.db_id) {
+  if auth.is_superuser || !engine.db_acl_strict(auth.org_id, auth.db_id) {
     return Ok(());
   }
   require_schema_create_inner(engine, auth, schema_id, true, budget).await
@@ -148,7 +148,7 @@ pub(super) async fn require_schema_owner_strict<B: KvClient>(
     .catalog
     .dir
     .borrow()
-    .schema_by_id(auth.tenant_id, auth.db_id, schema_id)
+    .schema_by_id(auth.org_id, auth.db_id, schema_id)
     .cloned();
   let Some(schema) = schema else {
     return Ok(());
@@ -174,7 +174,7 @@ async fn require_schema_create_inner<B: KvClient>(
     .catalog
     .dir
     .borrow()
-    .schema_by_id(auth.tenant_id, auth.db_id, schema_id)
+    .schema_by_id(auth.org_id, auth.db_id, schema_id)
     .cloned();
   let Some(schema) = schema else {
     return Ok(());
@@ -187,23 +187,18 @@ async fn require_schema_create_inner<B: KvClient>(
     .catalog
     .dir
     .borrow()
-    .database_meta(auth.tenant_id, auth.db_id)
+    .database_meta(auth.org_id, auth.db_id)
     .map_or(RoleId::new(0), |meta| meta.owner_role_id);
   let acl = engine.catalog.acl.borrow();
   if allow_public_db_owner
     && schema.name.as_str() == "public"
-    && !acl.has_obj_acl(
-      auth.tenant_id,
-      auth.db_id,
-      ObjAclKind::Schema,
-      schema_id.get(),
-    )
+    && !acl.has_obj_acl(auth.org_id, auth.db_id, ObjAclKind::Schema, schema_id.get())
     && caller_li.contains(&db_owner)
   {
     return Ok(());
   }
   let mut bits = acl.obj_priv_bits(
-    auth.tenant_id,
+    auth.org_id,
     auth.db_id,
     ObjAclKind::Schema,
     schema_id.get(),
@@ -211,7 +206,7 @@ async fn require_schema_create_inner<B: KvClient>(
   );
   for rid in caller_li {
     bits |= acl.obj_priv_bits(
-      auth.tenant_id,
+      auth.org_id,
       auth.db_id,
       ObjAclKind::Schema,
       schema_id.get(),
@@ -234,14 +229,14 @@ pub(super) async fn require_type_usage_acl<B: KvClient>(
   enum_oid: u32,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  if auth.is_superuser || !engine.db_acl_strict(auth.tenant_id, auth.db_id) {
+  if auth.is_superuser || !engine.db_acl_strict(auth.org_id, auth.db_id) {
     return Ok(());
   }
   let meta = engine
     .catalog
     .dir
     .borrow()
-    .enum_li(auth.tenant_id, auth.db_id)
+    .enum_li(auth.org_id, auth.db_id)
     .find(|item| item.pg_oid == enum_oid)
     .cloned();
   let Some(meta) = meta else {
@@ -251,7 +246,7 @@ pub(super) async fn require_type_usage_acl<B: KvClient>(
   let caller_li = caller_effective_role_id_li(engine, auth, budget).await;
   if effective_obj_owner(
     engine,
-    auth.tenant_id,
+    auth.org_id,
     auth.db_id,
     ObjAclKind::Type,
     obj_id,
@@ -262,18 +257,18 @@ pub(super) async fn require_type_usage_acl<B: KvClient>(
     return Ok(());
   }
   let acl = engine.catalog.acl.borrow();
-  if !acl.has_obj_acl(auth.tenant_id, auth.db_id, ObjAclKind::Type, obj_id) {
+  if !acl.has_obj_acl(auth.org_id, auth.db_id, ObjAclKind::Type, obj_id) {
     return Ok(());
   }
   let mut bits = acl.obj_priv_bits(
-    auth.tenant_id,
+    auth.org_id,
     auth.db_id,
     ObjAclKind::Type,
     obj_id,
     PUBLIC_ROLE_ID,
   );
   for rid in caller_li {
-    bits |= acl.obj_priv_bits(auth.tenant_id, auth.db_id, ObjAclKind::Type, obj_id, rid);
+    bits |= acl.obj_priv_bits(auth.org_id, auth.db_id, ObjAclKind::Type, obj_id, rid);
   }
   if bits & PRIV_TYPE_USAGE != 0 {
     return Ok(());

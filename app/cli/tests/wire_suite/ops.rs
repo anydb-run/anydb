@@ -9,7 +9,7 @@ use super::mock::{Auth, accept_one, base_arg_li, listener, parse, to_io};
 #[hio::test]
 async fn billing_current_round_trip_over_scram() -> io::Result<()> {
   let (listener, port) = listener()?;
-  let expected = "SELECT * FROM pg_billing_current ORDER BY tenant_id, db_id LIMIT 100";
+  let expected = "SELECT * FROM pg_billing_current ORDER BY org_id, db_id LIMIT 100";
   let server = accept_one(listener, Auth::Scram, Some(expected), None, None);
   let client = async move {
     let arg_li = base_arg_li(port, &["--format", "json", "billing", "current"]);
@@ -21,10 +21,7 @@ async fn billing_current_round_trip_over_scram() -> io::Result<()> {
   let (_, out) = hio::try_join(server, client).await?;
   let text =
     String::from_utf8(out).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-  assert!(
-    text.contains("\"tenant_id\":1"),
-    "unexpected output: {text}"
-  );
+  assert!(text.contains("\"org_id\":1"), "unexpected output: {text}");
   assert!(
     text.contains("\"storage_gb_month\":0.5"),
     "unexpected output: {text}"
@@ -33,9 +30,9 @@ async fn billing_current_round_trip_over_scram() -> io::Result<()> {
 }
 
 #[hio::test]
-async fn tenant_create_generates_expected_ddl() -> io::Result<()> {
+async fn org_create_generates_expected_ddl() -> io::Result<()> {
   let (listener, port) = listener()?;
-  let expected = "CREATE TENANT \"acme\" WITH (statement_timeout = 5000)";
+  let expected = "CREATE ORG \"acme\" WITH (statement_timeout = 5000)";
   let server = accept_one(listener, Auth::Cleartext, Some(expected), None, None);
   let client = async move {
     let arg_li = base_arg_li(
@@ -43,7 +40,7 @@ async fn tenant_create_generates_expected_ddl() -> io::Result<()> {
       &[
         "--format",
         "table",
-        "tenant",
+        "org",
         "create",
         "acme",
         "--statement-timeout",
@@ -58,7 +55,7 @@ async fn tenant_create_generates_expected_ddl() -> io::Result<()> {
   let (_, out) = hio::try_join(server, client).await?;
   let text =
     String::from_utf8(out).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-  assert!(text.contains("CREATE TENANT"), "unexpected output: {text}");
+  assert!(text.contains("CREATE ORG"), "unexpected output: {text}");
   Ok(())
 }
 

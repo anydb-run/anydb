@@ -10,7 +10,7 @@ use std::{
 };
 
 use anydb::{mariadb_server, module_desc};
-use anydb_base::{AuthCredential, EngineKind, RoleId, RoleScope, TenantId, TimeoutCeiling, Tso};
+use anydb_base::{AuthCredential, EngineKind, OrgId, RoleId, RoleScope, TimeoutCeiling, Tso};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_mariadb_proto::{
   AuthPlugin, CLIENT_CONNECT_ATTRS, CLIENT_CONNECT_WITH_DB, CLIENT_DEPRECATE_EOF,
@@ -19,11 +19,10 @@ use anydb_mariadb_proto::{
   MAX_SCRAMBLE_LEN, OkPacket, PacketHeader, PacketSplitter, TextRow, mysql_native_password,
   sha1_digest,
 };
-use anydb_mariadb_server::{MariaDbAuthPlane, MariaDbTenantStore, core_cfg, engine::MariaDbEngine};
+use anydb_mariadb_server::{MariaDbAuthPlane, MariaDbOrgStore, core_cfg, engine::MariaDbEngine};
 use anydb_net::{CoreServer, ListenerCfg, NetListener, Shutdown};
-use anydb_tenant::{
-  AclRecord, EnabledEngineSet, EngineAllocation, TenantMeta, TenantRole, TenantSnapshot,
-  TiKvTenantStore,
+use anydb_org::{
+  AclRecord, EnabledEngineSet, EngineAllocation, OrgMeta, OrgRole, OrgSnapshot, TiKvOrgStore,
 };
 use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
@@ -31,14 +30,14 @@ use hio::{
   tcp::TcpStream,
 };
 
-/// Tenant routed by every test connection.
-const TENANT: &str = "acme";
+/// Org routed by every test connection.
+const ORG: &str = "acme";
 /// Login account.
 const USER: &str = "alice";
 /// Plain password of the account.
 const PASSWORD: &str = "secret";
-/// Tenant identifier of the snapshot.
-const TENANT_ID: u64 = 1;
+/// Org identifier of the snapshot.
+const ORG_ID: u64 = 1;
 /// Role identifier of the account.
 const ROLE_ID: u64 = 7;
 /// Maximum packet size advertised by the test client.
@@ -47,27 +46,27 @@ const MAX_PACKET: u32 = 0x0100_0000;
 const CHARSET: u8 = 0x2d;
 
 /// Builds the account snapshot served by the listener.
-fn snapshot() -> TenantSnapshot {
+fn snapshot() -> OrgSnapshot {
   let stage1 = sha1_digest(PASSWORD.as_bytes());
   let stage2 = sha1_digest(&stage1);
-  let tenant_id = TenantId::new(TENANT_ID);
+  let org_id = OrgId::new(ORG_ID);
   let role_id = RoleId::new(ROLE_ID);
   let mut enabled = EnabledEngineSet::NONE;
   enabled.insert(EngineKind::MariaDb);
-  TenantSnapshot {
-    meta: TenantMeta {
-      tenant_id,
-      name: TENANT.into(),
+  OrgSnapshot {
+    meta: OrgMeta {
+      org_id,
+      name: ORG.into(),
       timeout_ceiling: TimeoutCeiling::default(),
       max_conn: 0,
       require_tls: false,
       enabled_engine_set: enabled,
     },
     commit_ts: Tso::ZERO,
-    allocation_li: vec![EngineAllocation::new(tenant_id, EngineKind::MariaDb, 7, 0)],
-    role_li: vec![TenantRole {
+    allocation_li: vec![EngineAllocation::new(org_id, EngineKind::MariaDb, 7, 0)],
+    role_li: vec![OrgRole {
       user_id: None,
-      tenant_id,
+      org_id,
       role_id,
       engine: EngineKind::MariaDb,
       pg_oid: 0,
@@ -121,7 +120,7 @@ impl Client {
       | CLIENT_CONNECT_WITH_DB
       | CLIENT_CONNECT_ATTRS
       | CLIENT_DEPRECATE_EOF;
-    let attr = connect_attr(TENANT);
+    let attr = connect_attr(ORG);
     let mut response = HandshakeResponse41::new(capability, MAX_PACKET, CHARSET, USER, &token);
     response.database = Some("appdb");
     response.auth_plugin_name = Some(AuthPlugin::MysqlNativePassword.name());
@@ -196,13 +195,14 @@ impl Client {
   }
 }
 
-/// Builds the connection attributes routing the login to `tenant`.
-fn connect_attr(tenant: &str) -> Vec<u8> {
-  let mut out = Vec::new();
-  out.push(7);
-  out.extend_from_slice(b"_tenant");
-  out.push(tenant.len() as u8);
-  out.extend_from_slice(tenant.as_bytes());
+/// Builds the connection attributes routing the login to `org`.
+fn connect_attr(org: &str) -> Vec<u8> {
+  const KEY: &[u8] = b"_org";
+  let mut out = Vec::with_capacity(2 + KEY.len() + org.len());
+  out.push(KEY.len() as u8);
+  out.extend_from_slice(KEY);
+  out.push(org.len() as u8);
+  out.extend_from_slice(org.as_bytes());
   out
 }
 
@@ -238,12 +238,12 @@ fn ok(frame: &[u8]) -> OkPacket<'_> {
   OkPacket::decode(frame).expect("ok packet")
 }
 
-/// Builds an auth plane over a fresh mock tenant store.
+/// Builds an auth plane over a fresh mock org store.
 fn auth_plane() -> MariaDbAuthPlane<MockTiKvClient> {
   let cluster = MockCluster::new();
   let codec = cluster.codec("anydb").expect("keyspace");
-  let store: MariaDbTenantStore<MockTiKvClient> =
-    TiKvTenantStore::new(MockTiKvClient::new(cluster, codec));
+  let store: MariaDbOrgStore<MockTiKvClient> =
+    TiKvOrgStore::new(MockTiKvClient::new(cluster, codec));
   MariaDbAuthPlane::<MockTiKvClient>::with_tikv_node(8, store, 1, 0).expect("auth plane")
 }
 
@@ -259,7 +259,7 @@ async fn embedded_mariadb_module_executes_sql_over_the_wire() {
   // run in a build that does not enable the server crate's `mock` factory.
   let cluster = MockCluster::new();
   let codec = cluster.codec("anydb").expect("keyspace");
-  let sys_store = TiKvTenantStore::new(MockTiKvClient::new(cluster.clone(), codec.clone()));
+  let sys_store = TiKvOrgStore::new(MockTiKvClient::new(cluster.clone(), codec.clone()));
   let engine: MariaDbEngine<MockTiKvClient> = MariaDbEngine::try_from_backend(
     MockTiKvClient::new(cluster.clone(), codec.clone()),
     MockTiKvClient::new(cluster, codec),

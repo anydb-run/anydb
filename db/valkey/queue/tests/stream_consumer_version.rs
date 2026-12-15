@@ -5,7 +5,7 @@ use core::{
   task::{Context, Poll, Waker},
 };
 
-use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget};
 use anydb_kv::{KvError, TiKvTxn, TxnCfg};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_queue::{
@@ -32,8 +32,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   }
 }
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn db() -> DatabaseId {
@@ -54,15 +54,9 @@ fn setup() -> Fixture {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster.clone(), codec);
-  let queue = ValkeyQueue::new(
-    client,
-    keyspace.clone(),
-    tenant(),
-    db(),
-    QueueCfg::default(),
-  )
-  .unwrap()
-  .with_clock(now_ms);
+  let queue = ValkeyQueue::new(client, keyspace.clone(), org(), db(), QueueCfg::default())
+    .unwrap()
+    .with_clock(now_ms);
   Fixture { queue, cluster }
 }
 
@@ -386,7 +380,7 @@ fn pending_tombstone_cleanup_conflicts_with_an_in_flight_del() {
   // be recognized as tombstones by the summary and by its cleanup mutation.
   assert!(block_on(queue.xgroup_createconsumer(b"s", b"g", b"c1")).unwrap());
 
-  let meta = meta_key(tenant(), phys(), b"s");
+  let meta = meta_key(org(), phys(), b"s");
   let mut del_txn = optimistic_txn(&fixture);
   del_txn.ensure_primary(&meta);
   block_on(del_txn.lock(&[meta], true)).unwrap();

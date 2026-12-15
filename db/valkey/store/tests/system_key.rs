@@ -1,6 +1,6 @@
 use core::future::Future;
 
-use anydb_base::{DatabaseId, KeyspaceId, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, KeyspaceId, OrgId, TimeoutBudget};
 use anydb_kv::TxnCfg;
 use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
 use anydb_valkey_store::{
@@ -8,7 +8,7 @@ use anydb_valkey_store::{
   SHA1_LEN, SYS_VALKEY_DB_MAP, SYS_VALKEY_DB_MAP_END, SYS_VALKEY_FUNC, SYS_VALKEY_FUNC_END,
   SYS_VALKEY_GC, SYS_VALKEY_GC_END, SYS_VALKEY_PUBSUB, SYS_VALKEY_PUBSUB_END, SYS_VALKEY_SCRIPT,
   SYS_VALKEY_SCRIPT_END, ValkeyKeyspace, ValkeyStore, db_map_decode, db_map_encode, db_map_key,
-  db_map_tenant_range, func_key, gc_queue_end, gc_tenant_range, parse_db_map_key, parse_pubsub_key,
+  db_map_org_range, func_key, gc_org_range, gc_queue_end, parse_db_map_key, parse_pubsub_key,
   pubsub_expired, pubsub_key, pubsub_key_ts, script_key,
 };
 use hio::MockRuntime;
@@ -23,8 +23,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   })
 }
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn db() -> DatabaseId {
@@ -40,14 +40,14 @@ fn fixture() -> (ValkeyStore<MockTiKvClient>, MockCluster, ValkeyKeyspace) {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster.clone(), codec);
-  let store = ValkeyStore::new(client, keyspace.clone(), tenant(), db()).unwrap();
+  let store = ValkeyStore::new(client, keyspace.clone(), org(), db()).unwrap();
   (store, cluster, keyspace)
 }
 
 #[test]
 fn system_keys_use_fixed_zerocopy_layouts() {
   let sha1 = [7_u8; SHA1_LEN];
-  let script = script_key(tenant(), &sha1, 9);
+  let script = script_key(org(), &sha1, 9);
   assert!(script.starts_with(SYS_VALKEY_SCRIPT));
   assert_eq!(script.len(), SYS_VALKEY_SCRIPT.len() + 8 + SHA1_LEN + 8);
   assert_eq!(
@@ -56,29 +56,29 @@ fn system_keys_use_fixed_zerocopy_layouts() {
   );
   assert_eq!(&script[SYS_VALKEY_SCRIPT.len() + 8..][..SHA1_LEN], &sha1);
 
-  let func = func_key(tenant(), b"lib");
+  let func = func_key(org(), b"lib");
   assert!(func.starts_with(SYS_VALKEY_FUNC));
   assert!(func.ends_with(b"lib"));
   assert_eq!(func.len(), SYS_VALKEY_FUNC.len() + 8 + 3);
 
-  let pubsub = pubsub_key(tenant(), true, b"news", 42);
+  let pubsub = pubsub_key(org(), true, b"news", 42);
   assert!(pubsub.starts_with(SYS_VALKEY_PUBSUB));
   assert!(pubsub.ends_with(&42_u64.to_be_bytes()));
   assert_eq!(pubsub[SYS_VALKEY_PUBSUB.len() + 8], 1);
   assert_eq!(
     parse_pubsub_key(&pubsub),
-    Some((tenant(), true, b"news".as_slice(), 42))
+    Some((org(), true, b"news".as_slice(), 42))
   );
-  // A key shorter than the fixed head and tail must not read the tenant bytes
+  // A key shorter than the fixed head and tail must not read the org bytes
   // as a timestamp.
-  let short = [SYS_VALKEY_PUBSUB, &tenant().get().to_be_bytes()[..]].concat();
+  let short = [SYS_VALKEY_PUBSUB, &org().get().to_be_bytes()[..]].concat();
   assert_eq!(pubsub_key_ts(&short), None);
 
-  let map = db_map_key(tenant(), 5);
+  let map = db_map_key(org(), 5);
   assert!(map.starts_with(SYS_VALKEY_DB_MAP));
   assert_eq!(map.len(), SYS_VALKEY_DB_MAP.len() + 16);
   assert_eq!(db_map_encode(DbMapEntry::identity(5)).len(), 19);
-  assert_eq!(parse_db_map_key(&map), Some((tenant(), 5)));
+  assert_eq!(parse_db_map_key(&map), Some((org(), 5)));
   let value = db_map_encode(DbMapEntry {
     phys: PhysDb::identity(11),
     db_epoch: 33,
@@ -123,83 +123,83 @@ fn system_prefixes_are_disjoint_from_user_keys() {
   for pair in end_li.windows(2) {
     assert!(pair[0].1 <= pair[1].0);
   }
-  let map = db_map_key(tenant(), 1);
-  assert!(keyspace.guard_user_key(tenant(), phys(), &map).is_err());
-  assert!(keyspace.guard_system_key(tenant(), &map).is_ok());
-  // A tenant range must stay inside `prefix || tenant_id`; the whole reserved
-  // end would also cover every other tenant's rows.
-  let range_end = db_map_key(tenant(), 2);
+  let map = db_map_key(org(), 1);
+  assert!(keyspace.guard_user_key(org(), phys(), &map).is_err());
+  assert!(keyspace.guard_system_key(org(), &map).is_ok());
+  // An org range must stay inside `prefix || org_id`; the whole reserved
+  // end would also cover every other org's rows.
+  let range_end = db_map_key(org(), 2);
   assert!(
     keyspace
-      .guard_system_range(tenant(), SYS_VALKEY_DB_MAP, &map, &range_end)
+      .guard_system_range(org(), SYS_VALKEY_DB_MAP, &map, &range_end)
       .is_ok()
   );
   assert!(
     keyspace
-      .guard_system_range(tenant(), SYS_VALKEY_FUNC, &map, &range_end)
+      .guard_system_range(org(), SYS_VALKEY_FUNC, &map, &range_end)
       .is_err()
   );
-  let foreign_map = db_map_key(TenantId::new(2), 1);
+  let foreign_map = db_map_key(OrgId::new(2), 1);
   assert!(
     keyspace
       .guard_system_range(
-        tenant(),
+        org(),
         SYS_VALKEY_DB_MAP,
         &foreign_map,
-        &db_map_key(TenantId::new(2), 2)
+        &db_map_key(OrgId::new(2), 2)
       )
       .is_err()
   );
   assert!(
     keyspace
-      .guard_system_range(tenant(), SYS_VALKEY_DB_MAP, &map, SYS_VALKEY_DB_MAP_END)
+      .guard_system_range(org(), SYS_VALKEY_DB_MAP, &map, SYS_VALKEY_DB_MAP_END)
       .is_err()
   );
 }
 
 #[test]
-fn tenant_guards_reject_foreign_system_keys() {
+fn org_guards_reject_foreign_system_keys() {
   let keyspace = ValkeyKeyspace::new(KeyspaceId::new(9).unwrap(), "valkey");
-  let foreign = TenantId::new(8);
+  let foreign = OrgId::new(8);
   let sha1 = [1_u8; SHA1_LEN];
   assert!(
     keyspace
-      .guard_script_key(tenant(), &script_key(tenant(), &sha1, 1))
+      .guard_script_key(org(), &script_key(org(), &sha1, 1))
       .is_ok()
   );
   assert!(
     keyspace
-      .guard_script_key(tenant(), &script_key(foreign, &sha1, 1))
+      .guard_script_key(org(), &script_key(foreign, &sha1, 1))
       .is_err()
   );
   assert!(
     keyspace
-      .guard_func_key(tenant(), &func_key(tenant(), b"lib"))
+      .guard_func_key(org(), &func_key(org(), b"lib"))
       .is_ok()
   );
   assert!(
     keyspace
-      .guard_func_key(tenant(), &func_key(foreign, b"lib"))
+      .guard_func_key(org(), &func_key(foreign, b"lib"))
       .is_err()
   );
   assert!(
     keyspace
-      .guard_pubsub_key(tenant(), &pubsub_key(tenant(), false, b"c", 1))
+      .guard_pubsub_key(org(), &pubsub_key(org(), false, b"c", 1))
       .is_ok()
   );
   assert!(
     keyspace
-      .guard_pubsub_key(tenant(), &pubsub_key(foreign, false, b"c", 1))
+      .guard_pubsub_key(org(), &pubsub_key(foreign, false, b"c", 1))
       .is_err()
   );
   assert!(
     keyspace
-      .guard_db_map_key(tenant(), &db_map_key(tenant(), 3))
+      .guard_db_map_key(org(), &db_map_key(org(), 3))
       .is_ok()
   );
   assert!(
     keyspace
-      .guard_db_map_key(tenant(), &db_map_key(foreign, 3))
+      .guard_db_map_key(org(), &db_map_key(foreign, 3))
       .is_err()
   );
 }
@@ -219,7 +219,7 @@ fn db_map_falls_back_to_identity_and_reads_the_persisted_row() {
     TimeoutBudget::empty(),
   ))
   .unwrap();
-  let key = db_map_key(tenant(), 4);
+  let key = db_map_key(org(), 4);
   let value = db_map_encode(DbMapEntry {
     phys: PhysDb::identity(40),
     db_epoch: 2,
@@ -240,7 +240,7 @@ fn db_map_falls_back_to_identity_and_reads_the_persisted_row() {
 #[test]
 fn corrupt_db_map_row_is_reported_instead_of_mapping_to_identity() {
   let (store, cluster, keyspace) = fixture();
-  let key = db_map_key(tenant(), 4);
+  let key = db_map_key(org(), 4);
   let mut txn = block_on(begin_mock(
     cluster.clone(),
     cluster.codec("anydb").unwrap(),
@@ -268,14 +268,14 @@ fn pubsub_registry_rows_expire_by_retention() {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster.clone(), codec);
-  let store = ValkeyStore::new(client, keyspace.clone(), tenant(), db())
+  let store = ValkeyStore::new(client, keyspace.clone(), org(), db())
     .unwrap()
     .with_clock(fixed_now);
-  let old = pubsub_key(tenant(), false, b"old", 0);
+  let old = pubsub_key(org(), false, b"old", 0);
   // A real registry key carries the raw PD TSO, whose physical half is the
   // retention clock; the deterministic test clock yields the same milliseconds.
   let fresh_ts = fixed_now() << 18;
-  let fresh = pubsub_key(tenant(), false, b"new", fresh_ts);
+  let fresh = pubsub_key(org(), false, b"new", fresh_ts);
   assert_eq!(pubsub_key_ts(&fresh), Some(fresh_ts));
   let mut txn = block_on(begin_mock(
     cluster.clone(),
@@ -307,12 +307,12 @@ fn corrupt_pubsub_row_is_reported_instead_of_skipped() {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster.clone(), codec);
-  let store = ValkeyStore::new(client, keyspace, tenant(), db())
+  let store = ValkeyStore::new(client, keyspace, org(), db())
     .unwrap()
     .with_clock(fixed_now);
   // The fixed head without a timestamp tail is not a registry row.
   let mut corrupt = SYS_VALKEY_PUBSUB.to_vec();
-  corrupt.extend_from_slice(&tenant().get().to_be_bytes());
+  corrupt.extend_from_slice(&org().get().to_be_bytes());
   corrupt.push(0);
   let mut txn = block_on(begin_mock(
     cluster.clone(),
@@ -332,33 +332,33 @@ fn corrupt_pubsub_row_is_reported_instead_of_skipped() {
 }
 
 #[test]
-fn tenant_ranges_use_the_fixed_heads() {
-  let tenant_id = tenant();
-  let (map_begin, map_end) = db_map_tenant_range(tenant_id);
+fn org_ranges_use_the_fixed_heads() {
+  let org_id = org();
+  let (map_begin, map_end) = db_map_org_range(org_id);
   assert!(map_begin.starts_with(SYS_VALKEY_DB_MAP));
   assert_eq!(
     &map_begin[SYS_VALKEY_DB_MAP.len()..],
-    &tenant_id.get().to_be_bytes()
+    &org_id.get().to_be_bytes()
   );
   assert_eq!(
     &map_end[SYS_VALKEY_DB_MAP.len()..],
-    &(tenant_id.get() + 1).to_be_bytes()
+    &(org_id.get() + 1).to_be_bytes()
   );
-  let (gc_begin, gc_end) = gc_tenant_range(tenant_id);
+  let (gc_begin, gc_end) = gc_org_range(org_id);
   assert!(gc_begin.starts_with(SYS_VALKEY_GC));
   assert_eq!(
     &gc_begin[SYS_VALKEY_GC.len()..],
-    &tenant_id.get().to_be_bytes()
+    &org_id.get().to_be_bytes()
   );
   assert_eq!(
     &gc_end[SYS_VALKEY_GC.len()..],
-    &(tenant_id.get() + 1).to_be_bytes()
+    &(org_id.get() + 1).to_be_bytes()
   );
-  let max = TenantId::new(u64::MAX);
-  assert_eq!(db_map_tenant_range(max).1, SYS_VALKEY_DB_MAP_END.to_vec());
-  assert_eq!(gc_tenant_range(max).1, SYS_VALKEY_GC_END.to_vec());
+  let max = OrgId::new(u64::MAX);
+  assert_eq!(db_map_org_range(max).1, SYS_VALKEY_DB_MAP_END.to_vec());
+  assert_eq!(gc_org_range(max).1, SYS_VALKEY_GC_END.to_vec());
   // The queue end carries the one-byte physical space marker.
-  let end = gc_queue_end(tenant_id, PhysDb::rotation(9));
+  let end = gc_queue_end(org_id, PhysDb::rotation(9));
   assert_eq!(end[..SYS_VALKEY_GC.len()], *SYS_VALKEY_GC);
   assert_eq!(end[SYS_VALKEY_GC.len() + 8], 1);
 }

@@ -406,13 +406,13 @@ impl<B: KvClient> Catalog<B> {
   /// Loads one advisory lock lease.
   pub async fn get_advisory_lock(
     &self,
-    tenant_id: u64,
+    org_id: u64,
     db_id: u64,
     id: AdvisoryLockId,
     budget: TimeoutBudget,
   ) -> Result<Option<AdvisoryLock>> {
     let raw = self
-      .get_raw(&advisory_lock_key(tenant_id, db_id, id), budget)
+      .get_raw(&advisory_lock_key(org_id, db_id, id), budget)
       .await?;
     raw.map(|raw| AdvisoryLock::decode(&raw)).transpose()
   }
@@ -420,11 +420,11 @@ impl<B: KvClient> Catalog<B> {
   /// Lists every advisory lock of one database.
   pub async fn list_advisory_lock_li(
     &self,
-    tenant_id: u64,
+    org_id: u64,
     db_id: u64,
     budget: TimeoutBudget,
   ) -> Result<Vec<AdvisoryLock>> {
-    let begin = advisory_lock_prefix(tenant_id, db_id);
+    let begin = advisory_lock_prefix(org_id, db_id);
     let end = strinc(&begin).ok_or(Error::CorruptKey)?;
     let pair_li = self.scan_raw(begin, end, budget).await?;
     let mut lock_li = Vec::with_capacity(pair_li.len());
@@ -437,7 +437,7 @@ impl<B: KvClient> Catalog<B> {
   /// Acquires or takes over one advisory lock lease.
   pub async fn acquire_advisory_lock(
     &self,
-    tenant_id: u64,
+    org_id: u64,
     db_id: u64,
     template: AdvisoryLock,
     ttl_ms: u64,
@@ -448,7 +448,7 @@ impl<B: KvClient> Catalog<B> {
     let owner_id = template.owner_id;
     let start_ts = self.backend.tso().await?;
     let now_ms = tso_physical_ms(start_ts);
-    let key = advisory_lock_key(tenant_id, db_id, id);
+    let key = advisory_lock_key(org_id, db_id, id);
     let current_raw = self.get_at(&key, start_ts, budget).await?;
     let current = current_raw
       .as_deref()
@@ -484,7 +484,7 @@ impl<B: KvClient> Catalog<B> {
   /// Renews one advisory lock lease owned by `owner_id`.
   pub async fn renew_advisory_lock(
     &self,
-    tenant_id: u64,
+    org_id: u64,
     db_id: u64,
     template: AdvisoryLock,
     ttl_ms: u64,
@@ -495,7 +495,7 @@ impl<B: KvClient> Catalog<B> {
     let owner_id = template.owner_id;
     let start_ts = self.backend.tso().await?;
     let now_ms = tso_physical_ms(start_ts);
-    let key = advisory_lock_key(tenant_id, db_id, id);
+    let key = advisory_lock_key(org_id, db_id, id);
     let current_raw = self.get_at(&key, start_ts, budget).await?;
     let Some(current) = current_raw
       .as_deref()
@@ -529,14 +529,14 @@ impl<B: KvClient> Catalog<B> {
   /// Releases one advisory lock lease owned by `owner_id`.
   pub async fn release_advisory_lock(
     &self,
-    tenant_id: u64,
+    org_id: u64,
     db_id: u64,
     id: AdvisoryLockId,
     owner_id: LeaseOwnerId,
     budget: TimeoutBudget,
   ) -> Result<bool> {
     let start_ts = self.backend.tso().await?;
-    let key = advisory_lock_key(tenant_id, db_id, id);
+    let key = advisory_lock_key(org_id, db_id, id);
     let current_raw = self.get_at(&key, start_ts, budget).await?;
     let Some(current) = current_raw
       .as_deref()
@@ -573,8 +573,8 @@ impl<B: KvClient> Catalog<B> {
     let done = pair_li.len() < limit as usize;
     let mut lock_li = Vec::with_capacity(pair_li.len());
     for (key, raw) in &pair_li {
-      let (tenant_id, db_id, id) = parse_advisory_lock_key(key).ok_or(Error::CorruptKey)?;
-      lock_li.push((tenant_id, db_id, id, AdvisoryLock::decode(raw)?));
+      let (org_id, db_id, id) = parse_advisory_lock_key(key).ok_or(Error::CorruptKey)?;
+      lock_li.push((org_id, db_id, id, AdvisoryLock::decode(raw)?));
     }
     let next = if done {
       None
@@ -592,14 +592,14 @@ impl<B: KvClient> Catalog<B> {
   /// erasing a live lease.
   pub async fn delete_advisory_lock_if_owner(
     &self,
-    tenant_id: u64,
+    org_id: u64,
     db_id: u64,
     id: AdvisoryLockId,
     owner_id: LeaseOwnerId,
     budget: TimeoutBudget,
   ) -> Result<bool> {
     let start_ts = self.backend.tso().await?;
-    let key = advisory_lock_key(tenant_id, db_id, id);
+    let key = advisory_lock_key(org_id, db_id, id);
     let current_raw = self.get_at(&key, start_ts, budget).await?;
     let Some(current) = current_raw
       .as_deref()
@@ -621,26 +621,26 @@ impl<B: KvClient> Catalog<B> {
   /// erased.
   pub async fn delete_advisory_lock(
     &self,
-    tenant_id: u64,
+    org_id: u64,
     db_id: u64,
     id: AdvisoryLockId,
     budget: TimeoutBudget,
   ) -> Result<()> {
     self
-      .delete_raw_li(&[advisory_lock_key(tenant_id, db_id, id)], budget)
+      .delete_raw_li(&[advisory_lock_key(org_id, db_id, id)], budget)
       .await
   }
 
   /// Loads one inbound subscription lease.
   pub async fn get_sub_lease(
     &self,
-    tenant_id: u64,
+    org_id: u64,
     db_id: u64,
     slot_id: u64,
     budget: TimeoutBudget,
   ) -> Result<Option<SubLease>> {
     let raw = self
-      .get_raw(&sub_lease_key(tenant_id, db_id, slot_id), budget)
+      .get_raw(&sub_lease_key(org_id, db_id, slot_id), budget)
       .await?;
     raw.map(|raw| SubLease::decode(&raw)).transpose()
   }
@@ -648,7 +648,7 @@ impl<B: KvClient> Catalog<B> {
   /// Acquires or takes over one inbound subscription lease.
   pub async fn acquire_sub_lease(
     &self,
-    tenant_id: u64,
+    org_id: u64,
     db_id: u64,
     template: SubLease,
     ttl_ms: u64,
@@ -659,7 +659,7 @@ impl<B: KvClient> Catalog<B> {
     let owner_id = template.owner_id;
     let start_ts = self.backend.tso().await?;
     let now_ms = tso_physical_ms(start_ts);
-    let key = sub_lease_key(tenant_id, db_id, slot_id);
+    let key = sub_lease_key(org_id, db_id, slot_id);
     let current_raw = self.get_at(&key, start_ts, budget).await?;
     let current = current_raw.as_deref().map(SubLease::decode).transpose()?;
     if let Some(lease) = current
@@ -691,7 +691,7 @@ impl<B: KvClient> Catalog<B> {
   /// Renews one inbound subscription lease owned by `owner_id`.
   pub async fn renew_sub_lease(
     &self,
-    tenant_id: u64,
+    org_id: u64,
     db_id: u64,
     template: SubLease,
     ttl_ms: u64,
@@ -702,7 +702,7 @@ impl<B: KvClient> Catalog<B> {
     let owner_id = template.owner_id;
     let start_ts = self.backend.tso().await?;
     let now_ms = tso_physical_ms(start_ts);
-    let key = sub_lease_key(tenant_id, db_id, slot_id);
+    let key = sub_lease_key(org_id, db_id, slot_id);
     let current_raw = self.get_at(&key, start_ts, budget).await?;
     let Some(current) = current_raw.as_deref().map(SubLease::decode).transpose()? else {
       return Ok(None);
@@ -732,14 +732,14 @@ impl<B: KvClient> Catalog<B> {
   /// Releases one inbound subscription lease owned by `owner_id`.
   pub async fn release_sub_lease(
     &self,
-    tenant_id: u64,
+    org_id: u64,
     db_id: u64,
     slot_id: u64,
     owner_id: LeaseOwnerId,
     budget: TimeoutBudget,
   ) -> Result<bool> {
     let start_ts = self.backend.tso().await?;
-    let key = sub_lease_key(tenant_id, db_id, slot_id);
+    let key = sub_lease_key(org_id, db_id, slot_id);
     let current_raw = self.get_at(&key, start_ts, budget).await?;
     let Some(current) = current_raw.as_deref().map(SubLease::decode).transpose()? else {
       return Ok(false);

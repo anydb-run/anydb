@@ -4,8 +4,8 @@ use core::num::NonZeroU32;
 use std::{error, time::Instant};
 
 use anydb_base::{
-  BoundedLru, ColId, DatabaseId, EngineKind, IndexId, KeyBound, LeaseOwnerId, OwnedDatum, RoleId,
-  SchemaId, ScopeId, SqlType, TableId, TenantId, TierPolicy, TimeoutBudget, TimeoutCeiling,
+  BoundedLru, ColId, DatabaseId, EngineKind, IndexId, KeyBound, LeaseOwnerId, OrgId, OwnedDatum,
+  RoleId, SchemaId, ScopeId, SqlType, TableId, TierPolicy, TimeoutBudget, TimeoutCeiling,
 };
 use anydb_catalog::{
   Catalog, CatalogCache, CatalogInvalidation, ColumnMeta, ConstraintMeta, DatabaseMeta, Error,
@@ -21,7 +21,7 @@ use hio::MockRuntime;
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 fn table_meta(
-  tenant: u64,
+  org: u64,
   db: u64,
   schema: u64,
   table: u64,
@@ -29,7 +29,7 @@ fn table_meta(
   scope: Option<u64>,
 ) -> TableMeta {
   TableMeta {
-    tenant_id: TenantId::new(tenant),
+    org_id: OrgId::new(org),
     db_id: DatabaseId::new(db),
     schema_id: SchemaId::new(schema),
     table_id: TableId::new(table),
@@ -137,12 +137,12 @@ fn oid_and_object_key_keep_the_bootstrap_reservation() -> TestResult {
   let obj = obj_key(5, 6, 7, 8);
   assert_eq!(parse_obj_key(&obj), Some((5, 6, 7, 8)));
   assert!(obj_key(5, 6, 7, 9) != obj);
-  assert!(is_meta_key(&anydb_tenant::tenant_role_key(
-    TenantId::new(1),
+  assert!(is_meta_key(&anydb_org::org_role_key(
+    OrgId::new(1),
     EngineKind::Pg,
     RoleId::new(1),
   )));
-  assert!(is_meta_key(&anydb_tenant::tenant_key(TenantId::new(1))));
+  assert!(is_meta_key(&anydb_org::org_key(OrgId::new(1))));
   assert!(!is_meta_key(&row_key(FIRST_USER_PHYS_TABLE_ID, None, b"x")));
   Ok(())
 }
@@ -340,7 +340,7 @@ fn invalidation_evicts_only_the_target_table() -> TestResult {
   assert!(
     cache
       .get(TableKey::new(
-        TenantId::new(1),
+        OrgId::new(1),
         DatabaseId::new(2),
         SchemaId::new(3),
         TableId::new(4)
@@ -349,7 +349,7 @@ fn invalidation_evicts_only_the_target_table() -> TestResult {
   );
 
   let msg = CatalogInvalidation::Table {
-    tenant_id: 1,
+    org_id: 1,
     db_id: 2,
     schema_id: 3,
     table_id: 4,
@@ -360,7 +360,7 @@ fn invalidation_evicts_only_the_target_table() -> TestResult {
   assert!(
     cache
       .get(TableKey::new(
-        TenantId::new(1),
+        OrgId::new(1),
         DatabaseId::new(2),
         SchemaId::new(3),
         TableId::new(4)
@@ -370,7 +370,7 @@ fn invalidation_evicts_only_the_target_table() -> TestResult {
   assert!(
     cache
       .get(TableKey::new(
-        TenantId::new(1),
+        OrgId::new(1),
         DatabaseId::new(2),
         SchemaId::new(3),
         TableId::new(5)
@@ -400,7 +400,7 @@ fn cdc_meta_stream_project_table_event_into_invalidation() -> TestResult {
   assert_eq!(
     msg,
     CatalogInvalidation::Table {
-      tenant_id: 7,
+      org_id: 7,
       db_id: 9,
       schema_id: 3,
       table_id: 11,
@@ -433,7 +433,7 @@ fn catalog_roundtrip_full_table_and_typed_meta() -> TestResult {
     let kv = MockTiKvClient::new(cluster.clone(), codec);
     let catalog = Catalog::new(kv)?;
 
-    let tenant = TenantId::new(7);
+    let org = OrgId::new(7);
     let db_meta = DatabaseMeta {
       pg_oid: 20_000,
       db_id: DatabaseId::new(9),
@@ -450,11 +450,11 @@ fn catalog_roundtrip_full_table_and_typed_meta() -> TestResult {
       allow_connections: true,
     };
     catalog
-      .register_database(tenant, &db_meta, None, TimeoutBudget::empty())
+      .register_database(org, &db_meta, None, TimeoutBudget::empty())
       .await?;
     assert_eq!(
       catalog
-        .get_database(tenant, DatabaseId::new(9), TimeoutBudget::empty())
+        .get_database(org, DatabaseId::new(9), TimeoutBudget::empty())
         .await?,
       Some(db_meta)
     );
@@ -462,7 +462,7 @@ fn catalog_roundtrip_full_table_and_typed_meta() -> TestResult {
     catalog
       .register_schema(
         &MetaObject {
-          tenant_id: tenant,
+          org_id: org,
           db_id: DatabaseId::new(9),
           schema_id: SchemaId::new(3),
           object_id: 3,
@@ -540,7 +540,7 @@ fn catalog_roundtrip_full_table_and_typed_meta() -> TestResult {
       .await?;
     let loaded = catalog
       .get_table_rc(
-        tenant,
+        org,
         DatabaseId::new(9),
         SchemaId::new(3),
         TableId::new(11),
@@ -553,7 +553,7 @@ fn catalog_roundtrip_full_table_and_typed_meta() -> TestResult {
     catalog.cache().clear();
     let loaded = catalog
       .get_table_rc(
-        tenant,
+        org,
         DatabaseId::new(9),
         SchemaId::new(3),
         TableId::new(11),

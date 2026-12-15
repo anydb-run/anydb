@@ -95,11 +95,11 @@ pub enum Error {
   /// An inbound DDL group carried an empty statement.
   #[error("inbound cdc ddl group carries an empty statement")]
   InboundEmptyDdl,
-  /// An inbound DDL statement belongs to another tenant database.
-  #[error("inbound cdc ddl belongs to tenant {tenant_id} database {db_id}")]
+  /// An inbound DDL statement belongs to another org database.
+  #[error("inbound cdc ddl belongs to org {org_id} database {db_id}")]
   InboundDdlScopeMismatch {
-    /// Tenant declared by the statement.
-    tenant_id: u64,
+    /// Org declared by the statement.
+    org_id: u64,
     /// Database declared by the statement.
     db_id: u64,
   },

@@ -2,7 +2,7 @@
 
 use anydb_engine_spi::{CdcOrigin, ChangeOp};
 mod support;
-use anydb_base::{TenantId, Tso};
+use anydb_base::{OrgId, Tso};
 use anydb_cdc::CdcChange;
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_server::{SessionControl, ValkeySession};
@@ -118,7 +118,7 @@ fn cdc_tap_appends_projected_frame_to_the_attached_stream() {
   let (repl_id, offset) = info_repl(&info);
 
   let key = meta_key(
-    TenantId::new(support::snapshot::TENANT_ID),
+    OrgId::new(support::snapshot::ORG_ID),
     PhysDb::identity(0),
     b"tap:k",
   );

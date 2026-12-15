@@ -7,7 +7,7 @@ use core::{
 };
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{BoundedLru, DatabaseId, TenantId, TimeoutBudget};
+use anydb_base::{BoundedLru, DatabaseId, OrgId, TimeoutBudget};
 use anydb_kv::{GetReq, KvClient, ReadMode};
 use anydb_valkey_json::JsonEngine;
 use anydb_valkey_queue::{
@@ -25,11 +25,11 @@ use crate::{
   wake::pump_queue_wake,
 };
 
-/// Key of one cached store: tenant and logical database.
-pub(crate) type StoreKey = (TenantId, DatabaseId);
+/// Key of one cached store: org and logical database.
+pub(crate) type StoreKey = (OrgId, DatabaseId);
 
-/// Physical scope of one blocked queue: tenant and resolved physical database.
-pub(crate) type PhysKey = (TenantId, PhysDb);
+/// Physical scope of one blocked queue: org and resolved physical database.
+pub(crate) type PhysKey = (OrgId, PhysDb);
 
 /// Shared handle of one cached store.
 type StoreHandle<B> = Rc<ValkeyStore<B>>;
@@ -58,7 +58,7 @@ type BlockedQueueMap<B> = HashMap<StoreKey, BlockedQueueSlot<B>>;
 
 /// Reverse index of the pinned queues keyed by their physical scope.
 ///
-/// A CDC metadata row only names the tenant and physical database, never the
+/// A CDC metadata row only names the org and physical database, never the
 /// logical one, so the reverse index is what lets a cross-node wake reach the
 /// queue serving a rotated database.
 type PhysQueueMap<B> = HashMap<PhysKey, BlockedQueueSlot<B>>;
@@ -188,14 +188,14 @@ impl<B: KvClient + 'static> ValkeyCoreBackend<B> {
   /// Builds an engine bound directly to one physical database.
   pub(crate) fn physical_store(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     phys_db: PhysDb,
   ) -> StoreResult<StoreHandle<B>> {
     Ok(Rc::new(
       ValkeyStore::new(
         self.client.clone(),
         self.keyspace.clone(),
-        tenant_id,
+        org_id,
         phys_db.database(),
       )?
       .with_db_map(DbMapEntry {
@@ -224,16 +224,16 @@ impl<B: KvClient + 'static> ValkeyCoreBackend<B> {
   /// Resolves the physical database of one logical database and refreshes the cache.
   pub(crate) async fn ensure_db(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     record: bool,
   ) -> StoreResult<DbMapEntry> {
     let entry = self
       .db_map
-      .resolve(&self.client, &self.keyspace, tenant_id, db_id.get(), record)
+      .resolve(&self.client, &self.keyspace, org_id, db_id.get(), record)
       .await?;
     let phys = entry.phys;
-    let key = (tenant_id, db_id);
+    let key = (org_id, db_id);
     let stale = self
       .store_map
       .peek(&key)
@@ -248,7 +248,7 @@ impl<B: KvClient + 'static> ValkeyCoreBackend<B> {
         .is_some_and(|engine| engine.phys_db() != phys || engine.db_epoch() != entry.db_epoch);
     if stale {
       self.release_blocked_key(key);
-      self.evict_db(tenant_id, db_id);
+      self.evict_db(org_id, db_id);
     }
     Ok(entry)
   }
@@ -257,11 +257,11 @@ impl<B: KvClient + 'static> ValkeyCoreBackend<B> {
   /// from TiKV, bypassing the per-core cache.
   pub(crate) async fn load_db_entry(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
   ) -> StoreResult<DbMapEntry> {
-    let key = db_map_key(tenant_id, db_id.get());
-    self.keyspace.guard_db_map_key(tenant_id, &key)?;
+    let key = db_map_key(org_id, db_id.get());
+    self.keyspace.guard_db_map_key(org_id, &key)?;
     let ts = self.client.tso().await?;
     let raw = self
       .client
@@ -280,26 +280,26 @@ impl<B: KvClient + 'static> ValkeyCoreBackend<B> {
   }
 
   /// Drops every cached engine and the map entry of one logical database.
-  pub(crate) fn invalidate_db(&self, tenant_id: TenantId, db_id: DatabaseId) {
-    self.db_map.remove(tenant_id, db_id.get());
-    self.release_blocked_key((tenant_id, db_id));
-    self.evict_db(tenant_id, db_id);
+  pub(crate) fn invalidate_db(&self, org_id: OrgId, db_id: DatabaseId) {
+    self.db_map.remove(org_id, db_id.get());
+    self.release_blocked_key((org_id, db_id));
+    self.evict_db(org_id, db_id);
   }
 
-  /// Drops every cached engine and map entry of one tenant after `FLUSHALL`.
-  pub(crate) fn invalidate_tenant(&self, tenant_id: TenantId) {
-    self.db_map.remove_tenant(tenant_id);
+  /// Drops every cached engine and map entry of one org after `FLUSHALL`.
+  pub(crate) fn invalidate_org(&self, org_id: OrgId) {
+    self.db_map.remove_org(org_id);
     let key_li: Vec<StoreKey> = self
       .blocked_queue_map
       .borrow()
       .keys()
-      .filter(|(tenant, _)| *tenant == tenant_id)
+      .filter(|(org, _)| *org == org_id)
       .copied()
       .collect();
     for key in key_li {
       self.release_blocked_key(key);
     }
-    self.evict_tenant(tenant_id);
+    self.evict_org(org_id);
   }
 
   /// Drops every cached map entry and engine after a CDC feed reconnect.
@@ -332,37 +332,37 @@ impl<B: KvClient + 'static> ValkeyCoreBackend<B> {
     self
       .blocked_phys_map
       .borrow_mut()
-      .remove(&(queue.tenant_id(), queue.phys_db()));
+      .remove(&(queue.org_id(), queue.phys_db()));
     queue.mark_binding_stale();
     let _ = queue.wake_all_blocked();
   }
 
-  /// Returns the long-lived [`ValkeyStore`] of `(tenant_id, db_id)`.
-  pub(crate) fn open(&self, tenant_id: TenantId, db_id: DatabaseId) -> StoreResult<StoreHandle<B>> {
-    if let Some(store) = self.store_map.get(&(tenant_id, db_id)) {
+  /// Returns the long-lived [`ValkeyStore`] of `(org_id, db_id)`.
+  pub(crate) fn open(&self, org_id: OrgId, db_id: DatabaseId) -> StoreResult<StoreHandle<B>> {
+    if let Some(store) = self.store_map.get(&(org_id, db_id)) {
       return Ok(store);
     }
     let entry = self
       .db_map
-      .get(tenant_id, db_id.get())
+      .get(org_id, db_id.get())
       .unwrap_or_else(|| DbMapEntry::identity(db_id.get()));
     let store = Rc::new(
-      ValkeyStore::new(self.client.clone(), self.keyspace.clone(), tenant_id, db_id)?
+      ValkeyStore::new(self.client.clone(), self.keyspace.clone(), org_id, db_id)?
         .with_db_map(entry)
         .with_inline_max_byte(self.inline_max_byte)
         .with_active_read(Rc::clone(&self.active_read)),
     );
-    drop(self.store_map.insert((tenant_id, db_id), Rc::clone(&store)));
+    drop(self.store_map.insert((org_id, db_id), Rc::clone(&store)));
     Ok(store)
   }
 
-  /// Returns the long-lived [`ValkeyQueue`] of `(tenant_id, db_id)`.
+  /// Returns the long-lived [`ValkeyQueue`] of `(org_id, db_id)`.
   pub(crate) fn open_queue(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
   ) -> QueueResult<Rc<ValkeyQueue<B>>> {
-    let key = (tenant_id, db_id);
+    let key = (org_id, db_id);
     if let Some((queue, _)) = self.blocked_queue_map.borrow().get(&key) {
       return Ok(Rc::clone(queue));
     }
@@ -375,12 +375,12 @@ impl<B: KvClient + 'static> ValkeyCoreBackend<B> {
     };
     let entry = self
       .db_map
-      .get(tenant_id, db_id.get())
+      .get(org_id, db_id.get())
       .unwrap_or_else(|| DbMapEntry::identity(db_id.get()));
     let mut queue = ValkeyQueue::new(
       self.client.clone(),
       self.keyspace.clone(),
-      tenant_id,
+      org_id,
       db_id,
       cfg,
     )?
@@ -396,14 +396,10 @@ impl<B: KvClient + 'static> ValkeyCoreBackend<B> {
     Ok(queue)
   }
 
-  /// Returns the cached queue of `(tenant_id, db_id)` without creating or evicting anything.
+  /// Returns the cached queue of `(org_id, db_id)` without creating or evicting anything.
   #[must_use]
-  pub fn get_cached_queue(
-    &self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-  ) -> Option<Rc<ValkeyQueue<B>>> {
-    let key = (tenant_id, db_id);
+  pub fn get_cached_queue(&self, org_id: OrgId, db_id: DatabaseId) -> Option<Rc<ValkeyQueue<B>>> {
+    let key = (org_id, db_id);
     if let Some((queue, _)) = self.blocked_queue_map.borrow().get(&key) {
       return Some(Rc::clone(queue));
     }
@@ -414,19 +410,19 @@ impl<B: KvClient + 'static> ValkeyCoreBackend<B> {
   #[must_use]
   pub fn get_cached_queue_phys(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     phys_db: PhysDb,
   ) -> Option<Rc<ValkeyQueue<B>>> {
     self
       .blocked_phys_map
       .borrow()
-      .get(&(tenant_id, phys_db))
+      .get(&(org_id, phys_db))
       .map(|(queue, _)| Rc::clone(queue))
   }
 
   /// Pins one queue while a consumer blocks on it.
   pub(crate) fn pin_blocked_queue(&self, key: StoreKey, queue: &QueueHandle<B>) {
-    let phys_key = (queue.tenant_id(), queue.phys_db());
+    let phys_key = (queue.org_id(), queue.phys_db());
     increment_slot(&mut self.blocked_queue_map.borrow_mut(), key, queue);
     increment_slot(&mut self.blocked_phys_map.borrow_mut(), phys_key, queue);
   }
@@ -442,53 +438,45 @@ impl<B: KvClient + 'static> ValkeyCoreBackend<B> {
     decrement_slot(&mut self.blocked_phys_map.borrow_mut(), phys_key, queue);
   }
 
-  /// Returns the long-lived [`JsonEngine`] of `(tenant_id, db_id)`.
-  pub(crate) fn open_json(
-    &self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-  ) -> StoreResult<JsonHandle<B>> {
-    if let Some(engine) = self.json_map.get(&(tenant_id, db_id)) {
+  /// Returns the long-lived [`JsonEngine`] of `(org_id, db_id)`.
+  pub(crate) fn open_json(&self, org_id: OrgId, db_id: DatabaseId) -> StoreResult<JsonHandle<B>> {
+    if let Some(engine) = self.json_map.get(&(org_id, db_id)) {
       return Ok(engine);
     }
-    let search = self.open_search(tenant_id, db_id);
+    let search = self.open_search(org_id, db_id);
     let engine = Rc::new(JsonEngine::new(JsonStore::new(
-      self.open(tenant_id, db_id)?,
+      self.open(org_id, db_id)?,
       search,
     )));
-    drop(self.json_map.insert((tenant_id, db_id), Rc::clone(&engine)));
+    drop(self.json_map.insert((org_id, db_id), Rc::clone(&engine)));
     Ok(engine)
   }
 
-  /// Returns the long-lived [`SearchEngine`] of `(tenant_id, db_id)`.
-  pub(crate) fn open_search(&self, tenant_id: TenantId, db_id: DatabaseId) -> SearchHandle<B> {
-    if let Some(engine) = self.search_map.get(&(tenant_id, db_id)) {
+  /// Returns the long-lived [`SearchEngine`] of `(org_id, db_id)`.
+  pub(crate) fn open_search(&self, org_id: OrgId, db_id: DatabaseId) -> SearchHandle<B> {
+    if let Some(engine) = self.search_map.get(&(org_id, db_id)) {
       return engine;
     }
     let entry = self
       .db_map
-      .get(tenant_id, db_id.get())
+      .get(org_id, db_id.get())
       .unwrap_or_else(|| DbMapEntry::identity(db_id.get()));
     let engine = Rc::new(SearchEngine::with_scope(
       self.client.clone(),
       self.keyspace.clone(),
-      tenant_id,
+      org_id,
       db_id.get(),
       entry,
       SEARCH_META_VERSION,
     ));
-    drop(
-      self
-        .search_map
-        .insert((tenant_id, db_id), Rc::clone(&engine)),
-    );
+    drop(self.search_map.insert((org_id, db_id), Rc::clone(&engine)));
     engine
   }
 
   /// Marks one client as blocked and pins its queue until the guard drops.
   pub(crate) fn block_guard_queue(&self, queue: &QueueHandle<B>) -> BlockedGuard<'_, B> {
-    let logical_key = (queue.tenant_id(), queue.db_id());
-    let phys_key = (queue.tenant_id(), queue.phys_db());
+    let logical_key = (queue.org_id(), queue.db_id());
+    let phys_key = (queue.org_id(), queue.phys_db());
     self.pin_blocked_queue(logical_key, queue);
     self
       .blocked_client
@@ -509,41 +497,33 @@ impl<B: KvClient + 'static> ValkeyCoreBackend<B> {
 
   /// Physical scopes holding at least one blocked consumer.
   #[must_use]
-  pub fn blocked_scope_li(&self) -> Vec<(TenantId, PhysDb)> {
+  pub fn blocked_scope_li(&self) -> Vec<(OrgId, PhysDb)> {
     self
       .blocked_phys_map
       .borrow()
       .keys()
-      .map(|(tenant, phys)| (*tenant, *phys))
+      .map(|(org, phys)| (*org, *phys))
       .collect()
   }
 
-  /// Drops every cached engine of one `(tenant_id, db_id)` after `FLUSHDB`.
-  pub(crate) fn evict_db(&self, tenant_id: TenantId, db_id: DatabaseId) {
-    let key = (tenant_id, db_id);
+  /// Drops every cached engine of one `(org_id, db_id)` after `FLUSHDB`.
+  pub(crate) fn evict_db(&self, org_id: OrgId, db_id: DatabaseId) {
+    let key = (org_id, db_id);
     drop(self.store_map.remove(&key));
     drop(self.queue_map.remove(&key));
     drop(self.json_map.remove(&key));
     drop(self.search_map.remove(&key));
   }
 
-  /// Drops every cached store and queue of `tenant_id` after `FLUSHALL`.
-  pub(crate) fn evict_tenant(&self, tenant_id: TenantId) {
-    let evicted = self
-      .store_map
-      .remove_where(|(tenant, _), _| *tenant == tenant_id);
+  /// Drops every cached store and queue of `org_id` after `FLUSHALL`.
+  pub(crate) fn evict_org(&self, org_id: OrgId) {
+    let evicted = self.store_map.remove_where(|(org, _), _| *org == org_id);
     drop(evicted);
-    let queue_li = self
-      .queue_map
-      .remove_where(|(tenant, _), _| *tenant == tenant_id);
+    let queue_li = self.queue_map.remove_where(|(org, _), _| *org == org_id);
     drop(queue_li);
-    let json_li = self
-      .json_map
-      .remove_where(|(tenant, _), _| *tenant == tenant_id);
+    let json_li = self.json_map.remove_where(|(org, _), _| *org == org_id);
     drop(json_li);
-    let search_li = self
-      .search_map
-      .remove_where(|(tenant, _), _| *tenant == tenant_id);
+    let search_li = self.search_map.remove_where(|(org, _), _| *org == org_id);
     drop(search_li);
   }
 }

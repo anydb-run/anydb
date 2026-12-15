@@ -107,10 +107,10 @@ fn multi_call_advisory_expression_holds_every_key() -> TestResult {
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
       let engine = Rc::new(support::mock_engine(&cfg)?);
-      let (tenant, db, role) = engine
+      let (org, db, role) = engine
         .seed("multi_t", "multi_db", "multi_u", TimeoutCeiling::default())
         .await?;
-      let auth = auth_lookup(tenant, db, role).identity;
+      let auth = auth_lookup(org, db, role).identity;
       let mut sess = session_for(&engine, auth);
 
       exec(&mut sess, "SELECT pg_advisory_lock(1), pg_advisory_lock(2)").await?;
@@ -135,10 +135,10 @@ fn big_and_pair_key_spaces_do_not_collide_end_to_end() -> TestResult {
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
       let engine = Rc::new(support::mock_engine(&cfg)?);
-      let (tenant, db, role) = engine
+      let (org, db, role) = engine
         .seed("space_t", "space_db", "space_u", TimeoutCeiling::default())
         .await?;
-      let auth = auth_lookup(tenant, db, role).identity;
+      let auth = auth_lookup(org, db, role).identity;
       let mut holder = session_for(&engine, auth.clone());
       let mut probe = session_for(&engine, auth);
 
@@ -195,10 +195,10 @@ fn xact_lock_survives_until_commit_is_durable() -> TestResult {
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
       let engine = Rc::new(support::mock_engine(&cfg)?);
-      let (tenant, db, role) = engine
+      let (org, db, role) = engine
         .seed("xact_t", "xact_db", "xact_u", TimeoutCeiling::default())
         .await?;
-      let auth = auth_lookup(tenant, db, role).identity;
+      let auth = auth_lookup(org, db, role).identity;
       let mut writer = session_for(&engine, auth.clone());
       let mut waiter = session_for(&engine, auth);
 
@@ -243,10 +243,10 @@ fn xact_lock_is_released_after_rollback() -> TestResult {
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
       let engine = Rc::new(support::mock_engine(&cfg)?);
-      let (tenant, db, role) = engine
+      let (org, db, role) = engine
         .seed("rb_t", "rb_db", "rb_u", TimeoutCeiling::default())
         .await?;
-      let auth = auth_lookup(tenant, db, role).identity;
+      let auth = auth_lookup(org, db, role).identity;
       let mut writer = session_for(&engine, auth.clone());
       let mut waiter = session_for(&engine, auth);
 
@@ -292,11 +292,11 @@ fn blocking_advisory_lock_waits_for_a_remote_node() -> TestResult {
       let cfg = AnyDbConfig::default();
       let node_a = Rc::new(support::mock_engine(&cfg)?);
       let node_b = Rc::new(node_a.clone_core(&cfg)?);
-      let (tenant, db, role) = node_a
+      let (org, db, role) = node_a
         .seed("block_t", "block_db", "block_u", TimeoutCeiling::default())
         .await?;
 
-      let auth = auth_lookup(tenant, db, role).identity;
+      let auth = auth_lookup(org, db, role).identity;
       let mut holder = session_for(&node_a, auth.clone());
       let mut waiter = session_for(&node_b, auth);
 
@@ -334,10 +334,10 @@ fn disconnecting_a_session_releases_its_advisory_locks() -> TestResult {
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
       let engine = Rc::new(support::mock_engine(&cfg)?);
-      let (tenant, db, role) = engine
+      let (org, db, role) = engine
         .seed("drop_t", "drop_db", "drop_u", TimeoutCeiling::default())
         .await?;
-      let auth = auth_lookup(tenant, db, role).identity;
+      let auth = auth_lookup(org, db, role).identity;
       let mut holder = session_for(&engine, auth.clone());
       exec(&mut holder, "SELECT pg_advisory_lock(21)").await?;
       drop(holder);
@@ -357,24 +357,24 @@ fn disconnecting_a_session_releases_its_advisory_locks() -> TestResult {
 }
 
 #[test]
-fn notify_isolated_between_tenant_and_database() -> TestResult {
+fn notify_isolated_between_org_and_database() -> TestResult {
   on_test_stack(|| {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
       let engine = Rc::new(support::mock_engine(&cfg)?);
-      let (tenant_a, db_a, role_a) = engine
+      let (org_a, db_a, role_a) = engine
         .seed("iso_ta", "iso_da", "iso_ua", TimeoutCeiling::default())
         .await?;
-      let (tenant_b, db_b, role_b) = engine
+      let (org_b, db_b, role_b) = engine
         .seed("iso_tb", "iso_db", "iso_ub", TimeoutCeiling::default())
         .await?;
       let db_a2 = engine
-        .ensure_database(tenant_a.tenant_id, "iso_da2", role_a.role_id)
+        .ensure_database(org_a.org_id, "iso_da2", role_a.role_id)
         .await?;
-      let auth_a = auth_lookup(tenant_a.clone(), db_a, role_a.clone()).identity;
-      let auth_a2 = auth_lookup(tenant_a, db_a2, role_a).identity;
-      let auth_b = auth_lookup(tenant_b, db_b, role_b).identity;
+      let auth_a = auth_lookup(org_a.clone(), db_a, role_a.clone()).identity;
+      let auth_a2 = auth_lookup(org_a, db_a2, role_a).identity;
+      let auth_b = auth_lookup(org_b, db_b, role_b).identity;
       let mut listener_a = session_for(&engine, auth_a.clone());
       let mut listener_a2 = session_for(&engine, auth_a2);
       let mut listener_b = session_for(&engine, auth_b);
@@ -402,10 +402,10 @@ fn disconnected_sender_still_suppresses_local_echo() -> TestResult {
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
       let engine = Rc::new(support::mock_engine(&cfg)?);
-      let (tenant, db, role) = engine
+      let (org, db, role) = engine
         .seed("echo_t", "echo_db", "echo_u", TimeoutCeiling::default())
         .await?;
-      let auth = auth_lookup(tenant, db, role).identity;
+      let auth = auth_lookup(org, db, role).identity;
       let mut listener_sess = session_for(&engine, auth.clone());
       exec(&mut listener_sess, "LISTEN echo_chan").await?;
       let mut listener =
@@ -438,7 +438,7 @@ fn remote_cancel_aborts_an_in_flight_query() -> TestResult {
       let cfg = AnyDbConfig::default();
       let node_a = Rc::new(support::mock_engine(&cfg)?);
       let node_b = Rc::new(node_a.clone_core(&cfg)?);
-      let (tenant, db, role) = node_a
+      let (org, db, role) = node_a
         .seed(
           "flight_t",
           "flight_db",
@@ -447,9 +447,9 @@ fn remote_cancel_aborts_an_in_flight_query() -> TestResult {
         )
         .await?;
 
-      let _tid = tenant.tenant_id;
+      let _tid = org.org_id;
       let _did = db.db_id;
-      let auth = auth_lookup(tenant, db, role).identity;
+      let auth = auth_lookup(org, db, role).identity;
       let mut sess = session_for(&node_b, auth);
       sess.set_backend_pid(4242);
 
@@ -504,13 +504,13 @@ fn remote_terminate_marks_the_session_permanently() -> TestResult {
       let cfg = AnyDbConfig::default();
       let node_a = Rc::new(support::mock_engine(&cfg)?);
       let node_b = Rc::new(node_a.clone_core(&cfg)?);
-      let (tenant, db, role) = node_a
+      let (org, db, role) = node_a
         .seed("term2_t", "term2_db", "term2_u", TimeoutCeiling::default())
         .await?;
 
-      let _tid = tenant.tenant_id;
+      let _tid = org.org_id;
       let _did = db.db_id;
-      let auth = auth_lookup(tenant, db, role).identity;
+      let auth = auth_lookup(org, db, role).identity;
       let mut sess = session_for(&node_b, auth);
       sess.set_backend_pid(4343);
 
@@ -568,7 +568,7 @@ fn extended_query_runs_the_cluster_hooks_and_restores_idle() -> TestResult {
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
       let engine = Rc::new(support::mock_engine(&cfg)?);
-      let (tenant, db, mut role) = engine
+      let (org, db, mut role) = engine
         .seed(
           "portal_t",
           "portal_db",
@@ -577,9 +577,9 @@ fn extended_query_runs_the_cluster_hooks_and_restores_idle() -> TestResult {
         )
         .await?;
       role.bypass_rls = true;
-      let tid = tenant.tenant_id;
+      let tid = org.org_id;
       let did = db.db_id;
-      let mut auth = auth_lookup(tenant, db, role).identity;
+      let mut auth = auth_lookup(org, db, role).identity;
       auth.is_superuser = true;
       let mut sess = session_for(&engine, auth);
       sess.set_backend_pid(9101);
@@ -698,10 +698,10 @@ fn pre_aborted_extended_portal_trips_query_canceled() -> TestResult {
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
       let engine = Rc::new(support::mock_engine(&cfg)?);
-      let (tenant, db, role) = engine
+      let (org, db, role) = engine
         .seed("pre_t", "pre_db", "pre_u", TimeoutCeiling::default())
         .await?;
-      let auth = auth_lookup(tenant, db, role).identity;
+      let auth = auth_lookup(org, db, role).identity;
       let mut sess = session_for(&engine, auth);
       sess.set_backend_pid(9202);
       let budget = TimeoutBudget::empty();

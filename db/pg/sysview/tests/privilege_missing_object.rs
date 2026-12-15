@@ -1,6 +1,6 @@
 //! `07h1c`: `has_*_privilege` validates object existence for superusers.
 
-use anydb_base::{DatabaseId, OwnedDatum, RoleId, TenantId};
+use anydb_base::{DatabaseId, OrgId, OwnedDatum, RoleId};
 use anydb_pg_binder::SchemaSnapshotExt;
 use anydb_plan::SchemaSnapshot;
 use anydb_sysview::{SessionAuth, SnapshotSource, SysContext, SysFuncEval};
@@ -14,11 +14,11 @@ fn eval_for(superuser: bool) -> (SnapshotSource, SysContext) {
   let snapshot = SchemaSnapshot::from_ddl(DDL).expect("snapshot");
   let source = SnapshotSource::from_snapshot(&snapshot);
   let mut session = SessionAuth::database_scoped(
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(1),
     RoleId::new(10),
     "anydb",
-    "tenant_a",
+    "org_a",
     "alice",
   );
   session.is_superuser = superuser;

@@ -3,8 +3,8 @@
 use std::error::Error;
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, RoleId, SchemaId, ScopeId, SqlType, StorageEpoch, StorageTier,
-  TableId, TenantId, TierPolicy, TierWritePolicy, TimeoutCeiling, Tso,
+  ColId, DatabaseId, IndexId, OrgId, RoleId, SchemaId, ScopeId, SqlType, StorageEpoch, StorageTier,
+  TableId, TierPolicy, TierWritePolicy, TimeoutCeiling, Tso,
 };
 use anydb_catalog::{
   ColumnMeta, DatabaseMeta, FIRST_USER_OID, IndexKeyAttr, IndexMeta, OBJ_HEADER_LEN,
@@ -21,7 +21,7 @@ fn table_key(table_id: i64) -> Vec<u8> {
 
 fn table_meta(policy: TierPolicy) -> TableMeta {
   TableMeta {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(2),
     schema_id: SchemaId::new(3),
     table_id: TableId::new(4),
@@ -121,7 +121,7 @@ fn database_round_trip_canonical_value() -> Result<(), Box<dyn Error>> {
     encoding: 6,
     collate: "C".into(),
     ctype: "C".into(),
-    timeout_ceiling: TimeoutCeiling::strict_multi_tenant(),
+    timeout_ceiling: TimeoutCeiling::strict_multi_org(),
     max_conn: 40,
     is_template: false,
     allow_connections: true,

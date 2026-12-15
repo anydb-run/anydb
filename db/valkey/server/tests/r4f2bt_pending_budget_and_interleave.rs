@@ -34,9 +34,9 @@ use anydb_kv::{
 };
 use anydb_kv_mock::{MockCluster, MockTiKvClient, PairLi, ValueLi};
 use anydb_net::{CoreCfg, CoreServer, ListenerCfg, NetListener, Shutdown};
-use anydb_tenant::TiKvTenantStore;
+use anydb_org::TiKvOrgStore;
 use anydb_valkey_proto::{Error as RespError, RespDecoder};
-use anydb_valkey_server::{ValkeyAuth, ValkeyAuthPlane, ValkeyServer, ValkeyTenantStore};
+use anydb_valkey_server::{ValkeyAuth, ValkeyAuthPlane, ValkeyOrgStore, ValkeyServer};
 use anydb_valkey_store::ValkeyKeyspace;
 use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
@@ -44,7 +44,7 @@ use hio::{
   tcp::TcpStream,
   time::timeout,
 };
-use support::snapshot::{DEFAULT_USER, TENANT, snapshot};
+use support::snapshot::{DEFAULT_USER, ORG, snapshot};
 
 /// Reply deadline of one frame read, so a broken reply stream fails the test
 /// instead of parking it forever.
@@ -235,9 +235,9 @@ struct ServerHandle {
 
 /// Builds the fixture login plane over a transparent fault client.
 fn auth_default_nopass() -> ValkeyAuthPlane<FaultClient> {
-  let auth = ValkeyAuth::with_tikv_node(8, fault_tenant_store(), FIXTURE_NODE_ID, FIXTURE_CORE_ID)
+  let auth = ValkeyAuth::with_tikv_node(8, fault_org_store(), FIXTURE_NODE_ID, FIXTURE_CORE_ID)
     .expect("auth plane")
-    .with_default_tenant(TENANT);
+    .with_default_org(ORG);
   let mut snap = snapshot(&[]);
   if let Some(role) = snap
     .role_li
@@ -251,11 +251,11 @@ fn auth_default_nopass() -> ValkeyAuthPlane<FaultClient> {
 }
 
 /// Builds one control-plane store over a transparent fault client.
-fn fault_tenant_store() -> ValkeyTenantStore<FaultClient> {
+fn fault_org_store() -> ValkeyOrgStore<FaultClient> {
   let cluster = MockCluster::new();
   let raw = cluster.add_keyspace("valkey").id.unwrap_or(1).max(1);
   let keyspace_id = KeyspaceId::new(raw.min(0x00FF_FFFF)).unwrap_or_default();
-  TiKvTenantStore::new(FaultClient::new(MockTiKvClient::new(
+  TiKvOrgStore::new(FaultClient::new(MockTiKvClient::new(
     cluster,
     KeyspaceCodec::new(keyspace_id, "valkey"),
   )))

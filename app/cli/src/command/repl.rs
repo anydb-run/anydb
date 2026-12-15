@@ -7,7 +7,7 @@ use clap_args::clap::ArgMatches;
 
 use super::{connect, number, query_and_write, subcommand, text, text_li, write_set};
 use crate::{
-  cfg::{DEFAULT_CHUNK, GlobalCfg, Target, split_user_tenant},
+  cfg::{DEFAULT_CHUNK, GlobalCfg, Target, split_user_org},
   error::{Error, Result},
   format::ResultSet,
   sql::{quote_ident, quote_literal, quote_qualified},
@@ -196,12 +196,12 @@ fn target_cfg(matches: &ArgMatches, cfg: &GlobalCfg, target: &Target) -> Result<
       .parse::<u16>()
       .map_err(|_| Error::Invalid(format!("invalid target port `{value}`")))?;
   }
-  let target_tenant = text(matches, "target-tenant");
+  let target_org = text(matches, "target-org");
   if let Some(value) = text(matches, "target-user") {
-    // A compound target role carries its own tenant, so an inherited --tenant
+    // A compound target role carries its own org, so an inherited --org
     // must not override it.
-    if target_tenant.is_none() && split_user_tenant(&value).1.is_some() {
-      client_cfg.tenant = None;
+    if target_org.is_none() && split_user_org(&value).1.is_some() {
+      client_cfg.org = None;
     }
     client_cfg.user = value;
   }
@@ -211,8 +211,8 @@ fn target_cfg(matches: &ArgMatches, cfg: &GlobalCfg, target: &Target) -> Result<
   if let Some(value) = text(matches, "target-database") {
     client_cfg.database = Some(value);
   }
-  if let Some(value) = target_tenant {
-    client_cfg.tenant = Some(value);
+  if let Some(value) = target_org {
+    client_cfg.org = Some(value);
   }
   Ok(client_cfg)
 }

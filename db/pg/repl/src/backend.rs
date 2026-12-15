@@ -7,7 +7,7 @@
 
 use core::future::Future;
 
-use anydb_base::TenantId;
+use anydb_base::OrgId;
 use anydb_catalog::TableMeta;
 use anydb_kv::CdcEvent;
 use anydb_tuple::{TABLE_PREFIX, decode_i64};
@@ -249,8 +249,8 @@ pub trait ReplBackend: Clone {
 /// Engine tuning shared by every replication stream of one session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplConfig {
-  /// Tenant owning the session.
-  pub tenant_id: TenantId,
+  /// Org owning the session.
+  pub org_id: OrgId,
   /// Database owning the session.
   pub db_id: anydb_base::DatabaseId,
   /// Database name reported by `IDENTIFY_SYSTEM`.
@@ -279,9 +279,9 @@ impl ReplConfig {
   /// compute nodes, or two concurrent sessions on one worker core, can never
   /// share a lease identity.
   #[must_use]
-  pub fn new(tenant_id: TenantId, db_id: anydb_base::DatabaseId, db_name: &str) -> Self {
+  pub fn new(org_id: OrgId, db_id: anydb_base::DatabaseId, db_name: &str) -> Self {
     Self {
-      tenant_id,
+      org_id,
       db_id,
       db_name: db_name.to_owned(),
       owner_id: fresh_owner_id(),
@@ -307,6 +307,6 @@ pub fn fresh_owner_id() -> u64 {
 
 /// Whether a table descriptor belongs to the configured session scope.
 #[inline]
-pub fn in_scope(meta: &TableMeta, tenant_id: TenantId, db_id: anydb_base::DatabaseId) -> bool {
-  meta.tenant_id == tenant_id && meta.db_id == db_id
+pub fn in_scope(meta: &TableMeta, org_id: OrgId, db_id: anydb_base::DatabaseId) -> bool {
+  meta.org_id == org_id && meta.db_id == db_id
 }

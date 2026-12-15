@@ -6,7 +6,7 @@
 //! `DROP TABLE` removes the whole record with one key instead of scanning
 //! the extension table.
 
-use anydb_base::{DatabaseId, RoleId, SchemaId, TableId, TenantId, TimeoutBudget, Tso};
+use anydb_base::{DatabaseId, OrgId, RoleId, SchemaId, TableId, TimeoutBudget, Tso};
 use anydb_catalog::{Catalog, Error as CatalogError, MetaKind, MetaObject, meta_object_key};
 use anydb_kv::KvClient;
 use anydb_runtime::{Error, Result};
@@ -27,8 +27,8 @@ use crate::engine::{
 
 /// Reserved schema identifier of the database-scoped ACL namespace.
 const ACL_SCHEMA_ID: SchemaId = SchemaId::new(0);
-/// Reserved database identifier of the tenant-wide ACL namespace.
-const TENANT_ACL_DB_ID: DatabaseId = DatabaseId::new(0);
+/// Reserved database identifier of the org-wide ACL namespace.
+const ORG_ACL_DB_ID: DatabaseId = DatabaseId::new(0);
 /// Object identifier of the per-database strict ACL marker.
 const ACL_STRICT_OBJECT_ID: u64 = u64::MAX;
 
@@ -42,15 +42,10 @@ fn acl_object_id(namespace: &str, name: &str) -> u64 {
 }
 
 /// Raw key of one ACL row in the reserved namespace.
-fn acl_raw_key(
-  tenant_id: TenantId,
-  db_id: DatabaseId,
-  schema_id: SchemaId,
-  object_id: u64,
-) -> Vec<u8> {
+fn acl_raw_key(org_id: OrgId, db_id: DatabaseId, schema_id: SchemaId, object_id: u64) -> Vec<u8> {
   meta_object_key(
     MetaKind::Extension.table_id(),
-    tenant_id.get(),
+    org_id.get(),
     db_id.get(),
     schema_id.get(),
     object_id,
@@ -58,8 +53,8 @@ fn acl_raw_key(
 }
 
 /// Raw key of the single ACL record owned by `table_id`.
-fn table_acl_raw_key(tenant_id: TenantId, db_id: DatabaseId, table_id: TableId) -> Vec<u8> {
-  acl_raw_key(tenant_id, db_id, ACL_SCHEMA_ID, table_id.get())
+fn table_acl_raw_key(org_id: OrgId, db_id: DatabaseId, table_id: TableId) -> Vec<u8> {
+  acl_raw_key(org_id, db_id, ACL_SCHEMA_ID, table_id.get())
 }
 
 /// Catalog name of the single ACL record owned by `table_id`.
@@ -69,7 +64,7 @@ fn table_acl_name(table_id: TableId) -> String {
 
 fn obj_acl_identity(db_id: DatabaseId, kind: ObjAclKind, obj_id: u64) -> (DatabaseId, String, u64) {
   let scope_db = if kind == ObjAclKind::Database {
-    TENANT_ACL_DB_ID
+    ORG_ACL_DB_ID
   } else {
     db_id
   };
@@ -121,17 +116,17 @@ fn apply_grant_delta_li(grant_li: &mut Vec<TableAclGrant>, delta_li: &[TableAclD
   grant_li.retain(|grant| grant.bits != 0);
 }
 
-/// Marks `(tenant_id, db_id)` as ACL-strict in the reserved namespace.
+/// Marks `(org_id, db_id)` as ACL-strict in the reserved namespace.
 pub(crate) async fn persist_db_acl_strict<B: KvClient>(
   catalog: &Catalog<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   budget: TimeoutBudget,
 ) -> Result<()> {
-  let key = acl_raw_key(tenant_id, db_id, ACL_SCHEMA_ID, ACL_STRICT_OBJECT_ID);
+  let key = acl_raw_key(org_id, db_id, ACL_SCHEMA_ID, ACL_STRICT_OBJECT_ID);
   let obj = meta_obj(
     MetaKey {
-      tenant_id,
+      org_id,
       db_id,
       schema_id: ACL_SCHEMA_ID,
       object_id: ACL_STRICT_OBJECT_ID,
@@ -147,13 +142,13 @@ pub(crate) async fn persist_db_acl_strict<B: KvClient>(
 /// Applies one table-level ACL update to the table's single grant record.
 pub(crate) async fn persist_table_acl<B: KvClient>(
   catalog: &Catalog<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   table_id: TableId,
   update: TableAclUpdate,
   budget: TimeoutBudget,
 ) -> Result<Vec<TableAclGrant>> {
-  let key = table_acl_raw_key(tenant_id, db_id, table_id);
+  let key = table_acl_raw_key(org_id, db_id, table_id);
   let name = table_acl_name(table_id);
   let mut merged_li: Vec<TableAclGrant> = Vec::new();
   catalog
@@ -182,7 +177,7 @@ pub(crate) async fn persist_table_acl<B: KvClient>(
       }
       let obj = meta_obj(
         MetaKey {
-          tenant_id,
+          org_id,
           db_id,
           schema_id: ACL_SCHEMA_ID,
           object_id: table_id.get(),
@@ -206,13 +201,13 @@ pub(crate) async fn persist_obj_acl<B: KvClient>(
   budget: TimeoutBudget,
 ) -> Result<Vec<TableAclGrant>> {
   let ObjAclTarget {
-    tenant_id,
+    org_id,
     db_id,
     kind,
     obj_id,
   } = target;
   let (scope_db, name, key_id) = obj_acl_identity(db_id, kind, obj_id);
-  let key = acl_raw_key(tenant_id, scope_db, ACL_SCHEMA_ID, key_id);
+  let key = acl_raw_key(org_id, scope_db, ACL_SCHEMA_ID, key_id);
   let mut merged_li: Vec<TableAclGrant> = Vec::new();
   catalog
     .update_raw_with_retry(&key, budget, |current| {
@@ -242,7 +237,7 @@ pub(crate) async fn persist_obj_acl<B: KvClient>(
       }
       let obj = meta_obj(
         MetaKey {
-          tenant_id,
+          org_id,
           db_id: scope_db,
           schema_id: ACL_SCHEMA_ID,
           object_id: key_id,
@@ -264,12 +259,12 @@ pub(crate) async fn persist_obj_acl<B: KvClient>(
 /// Deletes the single ACL record owned by `table_id`.
 pub(crate) async fn delete_table_acl_li<B: KvClient>(
   catalog: &Catalog<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   table_id: TableId,
   budget: TimeoutBudget,
 ) -> Result<()> {
-  let key = table_acl_raw_key(tenant_id, db_id, table_id);
+  let key = table_acl_raw_key(org_id, db_id, table_id);
   catalog.delete_raw_li(&[key], budget).await?;
   Ok(())
 }
@@ -277,14 +272,14 @@ pub(crate) async fn delete_table_acl_li<B: KvClient>(
 /// Deletes the ACL record of one non-table object.
 pub(crate) async fn delete_obj_acl<B: KvClient>(
   catalog: &Catalog<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   kind: ObjAclKind,
   obj_id: u64,
   budget: TimeoutBudget,
 ) -> Result<()> {
   let (scope_db, _, key_id) = obj_acl_identity(db_id, kind, obj_id);
-  let key = acl_raw_key(tenant_id, scope_db, ACL_SCHEMA_ID, key_id);
+  let key = acl_raw_key(org_id, scope_db, ACL_SCHEMA_ID, key_id);
   catalog.delete_raw_li(&[key], budget).await?;
   Ok(())
 }
@@ -292,16 +287,16 @@ pub(crate) async fn delete_obj_acl<B: KvClient>(
 /// Persists the owner role of one non-table object `(kind, obj_id)`.
 pub(crate) async fn persist_obj_owner<B: KvClient>(
   catalog: &Catalog<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   entry: &ObjOwnerPayload,
   budget: TimeoutBudget,
 ) -> Result<()> {
   let (name, key_id) = obj_owner_identity(entry.kind, entry.obj_id);
-  let key = acl_raw_key(tenant_id, db_id, ACL_SCHEMA_ID, key_id);
+  let key = acl_raw_key(org_id, db_id, ACL_SCHEMA_ID, key_id);
   let obj = meta_obj(
     MetaKey {
-      tenant_id,
+      org_id,
       db_id,
       schema_id: ACL_SCHEMA_ID,
       object_id: key_id,
@@ -317,14 +312,14 @@ pub(crate) async fn persist_obj_owner<B: KvClient>(
 /// Deletes the persisted owner record of one non-table object `(kind, obj_id)`.
 pub(crate) async fn delete_obj_owner<B: KvClient>(
   catalog: &Catalog<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   kind: ObjAclKind,
   obj_id: u64,
   budget: TimeoutBudget,
 ) -> Result<()> {
   let (_, key_id) = obj_owner_identity(kind, obj_id);
-  let key = acl_raw_key(tenant_id, db_id, ACL_SCHEMA_ID, key_id);
+  let key = acl_raw_key(org_id, db_id, ACL_SCHEMA_ID, key_id);
   catalog.delete_raw_li(&[key], budget).await?;
   Ok(())
 }
@@ -332,7 +327,7 @@ pub(crate) async fn delete_obj_owner<B: KvClient>(
 /// Persists or deletes one `ALTER DEFAULT PRIVILEGES` entry in the reserved namespace.
 pub(crate) async fn persist_default_acl<B: KvClient>(
   catalog: &Catalog<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   entry: &DefaultAclPayload,
   budget: TimeoutBudget,
@@ -345,14 +340,14 @@ pub(crate) async fn persist_default_acl<B: KvClient>(
     entry.grantee_id.get()
   );
   let object_id = acl_object_id("acl:default", &name);
-  let key = acl_raw_key(tenant_id, db_id, ACL_SCHEMA_ID, object_id);
+  let key = acl_raw_key(org_id, db_id, ACL_SCHEMA_ID, object_id);
   if entry.bits == 0 {
     catalog.delete_raw_li(&[key], budget).await?;
     return Ok(());
   }
   let obj = meta_obj(
     MetaKey {
-      tenant_id,
+      org_id,
       db_id,
       schema_id: ACL_SCHEMA_ID,
       object_id,
@@ -365,12 +360,12 @@ pub(crate) async fn persist_default_acl<B: KvClient>(
   Ok(())
 }
 
-/// Persists or deletes a role's startup `SET role` target under the tenant-level
+/// Persists or deletes a role's startup `SET role` target under the org-level
 /// ACL namespace (`db_id = 0, schema_id = 0`) so dropping user databases never
-/// discards tenant-wide defaults.
+/// discards org-wide defaults.
 pub(crate) async fn persist_role_default_role<B: KvClient>(
   catalog: &Catalog<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   role_id: RoleId,
   db_id: Option<DatabaseId>,
   entry: Option<&RoleDefaultPayload>,
@@ -382,15 +377,15 @@ pub(crate) async fn persist_role_default_role<B: KvClient>(
     db_id.map_or(0, DatabaseId::get)
   );
   let object_id = acl_object_id("acl:role_default", &name);
-  let key = acl_raw_key(tenant_id, TENANT_ACL_DB_ID, ACL_SCHEMA_ID, object_id);
+  let key = acl_raw_key(org_id, ORG_ACL_DB_ID, ACL_SCHEMA_ID, object_id);
   let Some(payload) = entry else {
     catalog.delete_raw_li(&[key], budget).await?;
     return Ok(());
   };
   let obj = meta_obj(
     MetaKey {
-      tenant_id,
-      db_id: TENANT_ACL_DB_ID,
+      org_id,
+      db_id: ORG_ACL_DB_ID,
       schema_id: ACL_SCHEMA_ID,
       object_id,
     },
@@ -402,11 +397,11 @@ pub(crate) async fn persist_role_default_role<B: KvClient>(
   Ok(())
 }
 
-/// Loads every tenant-level startup `SET role` and database ACL entry stored
-/// under `(tenant_id, 0, 0)` at an existing snapshot.
-pub(crate) async fn load_tenant_acl_li_at<B: KvClient>(
+/// Loads every org-level startup `SET role` and database ACL entry stored
+/// under `(org_id, 0, 0)` at an existing snapshot.
+pub(crate) async fn load_org_acl_li_at<B: KvClient>(
   catalog: &Catalog<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   ts: Tso,
   budget: TimeoutBudget,
 ) -> Result<(Vec<RoleDefaultPayload>, Vec<ObjAclPayload>)> {
@@ -415,7 +410,7 @@ pub(crate) async fn load_tenant_acl_li_at<B: KvClient>(
   for obj in catalog
     .list_meta_object_li_at(
       MetaKind::Extension,
-      (tenant_id, TENANT_ACL_DB_ID, ACL_SCHEMA_ID),
+      (org_id, ORG_ACL_DB_ID, ACL_SCHEMA_ID),
       ts,
       budget,
     )

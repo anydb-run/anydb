@@ -18,8 +18,8 @@ type NodeTotal = (NodeKey, UsageCounter);
 /// Optional filters parsed from a `/v1/usage` query string.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UsageFilter {
-  /// Tenant identifier.
-  pub tenant_id: Option<u64>,
+  /// Org identifier.
+  pub org_id: Option<u64>,
   /// Engine that emitted the usage.
   pub engine: Option<EngineKind>,
   /// Database identifier.
@@ -35,8 +35,8 @@ impl UsageFilter {
   #[inline]
   #[must_use]
   pub fn matches(&self, key: &UsageKey) -> bool {
-    if let Some(tenant_id) = self.tenant_id
-      && key.tenant_id != tenant_id
+    if let Some(org_id) = self.org_id
+      && key.org_id != org_id
     {
       return false;
     }
@@ -58,7 +58,7 @@ impl UsageFilter {
     true
   }
 
-  /// Parses a query string such as `tenant_id=7&engine=pg&db_id=3`.
+  /// Parses a query string such as `org_id=7&engine=pg&db_id=3`.
   ///
   /// Parameters are matched by name before their value is validated, so an
   /// unknown parameter is ignored whether or not it carries `=`. A known
@@ -79,7 +79,7 @@ impl UsageFilter {
         None => (pair, None),
       };
       match name {
-        "tenant_id" => filter.tenant_id = Some(parse_int_param("tenant_id", value)?),
+        "org_id" => filter.org_id = Some(parse_int_param("org_id", value)?),
         "db_id" => filter.db_id = Some(parse_int_param("db_id", value)?),
         "role_id" => filter.role_id = Some(parse_int_param("role_id", value)?),
         "engine" => {
@@ -143,7 +143,7 @@ impl UsageRollup {
   /// labels, and never appear in the billable family.
   ///
   /// Billable samples are aggregated to `(engine, node_id)` before rendering:
-  /// an unbounded `tenant_id` / `db_id` / `role_id` label set would create
+  /// an unbounded `org_id` / `db_id` / `role_id` label set would create
   /// hundreds of thousands of high-cardinality series. Detailed bills stay in
   /// the `/v1/usage` JSON query instead.
   #[must_use]
@@ -203,42 +203,42 @@ impl MetricKind {
 static METRIC_LI: [MetricDef; 8] = [
   MetricDef {
     name: "anydb_usage_sql_cpu_us_total",
-    help: "SQL CPU microseconds per tenant database role.",
+    help: "SQL CPU microseconds per org database role.",
     kind: MetricKind::Counter(|counter| counter.sql_cpu_us),
   },
   MetricDef {
     name: "anydb_usage_tikv_cpu_us_total",
-    help: "TiKV CPU microseconds per tenant database role.",
+    help: "TiKV CPU microseconds per org database role.",
     kind: MetricKind::Counter(|counter| counter.tikv_cpu_us),
   },
   MetricDef {
     name: "anydb_usage_read_op_total",
-    help: "Logical read operations per tenant database role.",
+    help: "Logical read operations per org database role.",
     kind: MetricKind::Counter(|counter| counter.read_op_cnt),
   },
   MetricDef {
     name: "anydb_usage_write_op_total",
-    help: "Logical write operations per tenant database role.",
+    help: "Logical write operations per org database role.",
     kind: MetricKind::Counter(|counter| counter.write_op_cnt),
   },
   MetricDef {
     name: "anydb_usage_processed_byte_total",
-    help: "Bytes scanned or read per tenant database role.",
+    help: "Bytes scanned or read per org database role.",
     kind: MetricKind::Counter(|counter| counter.processed_byte_cnt),
   },
   MetricDef {
     name: "anydb_usage_write_byte_total",
-    help: "Bytes written per tenant database role.",
+    help: "Bytes written per org database role.",
     kind: MetricKind::Counter(|counter| counter.write_byte_cnt),
   },
   MetricDef {
     name: "anydb_usage_net_byte_total",
-    help: "Wire bytes exchanged per tenant database role.",
+    help: "Wire bytes exchanged per org database role.",
     kind: MetricKind::Counter(|counter| counter.net_byte_cnt),
   },
   MetricDef {
     name: "anydb_usage_logical_byte_delta",
-    help: "Net logical storage byte change per tenant database role.",
+    help: "Net logical storage byte change per org database role.",
     kind: MetricKind::Gauge(|counter| counter.logical_byte_delta),
   },
 ];
@@ -392,8 +392,8 @@ fn write_slice_json(
   out.push_str(key.engine.as_str());
   out.push_str("\",\"node_id\":");
   push_u64(out, key.node_id);
-  out.push_str(",\"tenant_id\":");
-  push_u64(out, key.tenant_id);
+  out.push_str(",\"org_id\":");
+  push_u64(out, key.org_id);
   out.push_str(",\"db_id\":");
   push_u64(out, key.db_id);
   out.push_str(",\"role_id\":");

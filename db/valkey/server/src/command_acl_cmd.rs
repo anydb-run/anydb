@@ -2,7 +2,7 @@
 
 use core::str::from_utf8;
 
-use anydb_base::{AuthCredential, TenantId};
+use anydb_base::{AuthCredential, OrgId};
 use anydb_kv::{GcPd, KvClient};
 use anydb_valkey_proto::{
   CmdArg, RespFrame, RespVersion, SubArg, command_spec, command_spec_sub, encode, put_array_len,
@@ -41,8 +41,8 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       put_noauth(out)?;
       return Ok(SessionControl::Continue);
     };
-    let tenant_id = identity.tenant_id;
-    let tenant_name = identity.tenant_name.clone();
+    let org_id = identity.org_id;
+    let org_name = identity.org_name.clone();
     let sub = arg.sub;
     if !acl_arity_ok(sub, arg.arg_li.len()) {
       put_subcommand_syntax_error(out, sub)?;
@@ -52,20 +52,20 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       put_bulk(out, Some(identity.role_name.as_str().as_bytes()))?;
     } else if sub.eq_ignore_ascii_case(b"LIST") {
       if !self
-        .sync_acl_or_reply(tenant_id, tenant_name.as_str(), out)
+        .sync_acl_or_reply(org_id, org_name.as_str(), out)
         .await?
       {
         return Ok(SessionControl::Continue);
       }
-      self.acl_list(tenant_name.as_str(), out)?;
+      self.acl_list(org_name.as_str(), out)?;
     } else if sub.eq_ignore_ascii_case(b"USERS") {
       if !self
-        .sync_acl_or_reply(tenant_id, tenant_name.as_str(), out)
+        .sync_acl_or_reply(org_id, org_name.as_str(), out)
         .await?
       {
         return Ok(SessionControl::Continue);
       }
-      let user_li = self.acl_user_li(tenant_name.as_str(), out)?;
+      let user_li = self.acl_user_li(org_name.as_str(), out)?;
       let Some(user_li) = user_li else {
         return Ok(SessionControl::Continue);
       };
@@ -75,62 +75,60 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       }
     } else if sub.eq_ignore_ascii_case(b"GETUSER") {
       if !self
-        .sync_acl_or_reply(tenant_id, tenant_name.as_str(), out)
+        .sync_acl_or_reply(org_id, org_name.as_str(), out)
         .await?
       {
         return Ok(SessionControl::Continue);
       }
-      self.acl_get_user(tenant_name.as_str(), arg, session, out)?;
+      self.acl_get_user(org_name.as_str(), arg, session, out)?;
     } else if sub.eq_ignore_ascii_case(b"CAT") {
       acl_cat(arg, out)?;
     } else if sub.eq_ignore_ascii_case(b"SETUSER") {
       return self
-        .acl_set_user(tenant_id, tenant_name.as_str(), arg, session, out)
+        .acl_set_user(org_id, org_name.as_str(), arg, session, out)
         .await;
     } else if sub.eq_ignore_ascii_case(b"DELUSER") {
       self
-        .acl_del_user(tenant_id, tenant_name.as_str(), arg, session, out)
+        .acl_del_user(org_id, org_name.as_str(), arg, session, out)
         .await?;
     } else if sub.eq_ignore_ascii_case(b"GENPASS") {
       acl_genpass(arg, out)?;
     } else if sub.eq_ignore_ascii_case(b"DRYRUN") {
       if !self
-        .sync_acl_or_reply(tenant_id, tenant_name.as_str(), out)
+        .sync_acl_or_reply(org_id, org_name.as_str(), out)
         .await?
       {
         return Ok(SessionControl::Continue);
       }
-      self.acl_dryrun(tenant_name.as_str(), arg, session, out)?;
+      self.acl_dryrun(org_name.as_str(), arg, session, out)?;
     } else if sub.eq_ignore_ascii_case(b"DIGEST") {
-      self
-        .acl_digest(tenant_id, tenant_name.as_str(), out)
-        .await?;
+      self.acl_digest(org_id, org_name.as_str(), out).await?;
     } else if sub.eq_ignore_ascii_case(b"LOG") {
-      self.acl_log(arg, tenant_id, session.version, out)?;
+      self.acl_log(arg, org_id, session.version, out)?;
     } else if sub.eq_ignore_ascii_case(b"SETROLE") {
       self
-        .acl_set_role(tenant_id, tenant_name.as_str(), arg, out)
+        .acl_set_role(org_id, org_name.as_str(), arg, out)
         .await?;
     } else if sub.eq_ignore_ascii_case(b"DELROLE") {
       self
-        .acl_del_role(tenant_id, tenant_name.as_str(), arg, out)
+        .acl_del_role(org_id, org_name.as_str(), arg, out)
         .await?;
     } else if sub.eq_ignore_ascii_case(b"GETROLE") {
       if !self
-        .sync_acl_or_reply(tenant_id, tenant_name.as_str(), out)
+        .sync_acl_or_reply(org_id, org_name.as_str(), out)
         .await?
       {
         return Ok(SessionControl::Continue);
       }
-      self.acl_get_role(tenant_name.as_str(), arg, session.version, out)?;
+      self.acl_get_role(org_name.as_str(), arg, session.version, out)?;
     } else if sub.eq_ignore_ascii_case(b"ROLES") {
       if !self
-        .sync_acl_or_reply(tenant_id, tenant_name.as_str(), out)
+        .sync_acl_or_reply(org_id, org_name.as_str(), out)
         .await?
       {
         return Ok(SessionControl::Continue);
       }
-      let role_li = self.auth().role_li(tenant_name.as_str());
+      let role_li = self.auth().role_li(org_name.as_str());
       put_array_len(out, Some(role_li.len()))?;
       for role in role_li {
         put_bulk(out, Some(role.name.as_str().as_bytes()))?;
@@ -151,11 +149,11 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
   /// Synchronizes dirty ACL documents, returning `false` after writing an error.
   async fn sync_acl_or_reply(
     &self,
-    tenant_id: TenantId,
-    tenant_name: &str,
+    org_id: OrgId,
+    org_name: &str,
     out: &mut LocalBufMut,
   ) -> Result<bool> {
-    match self.sync_acl_if_dirty(tenant_id, tenant_name, false).await {
+    match self.sync_acl_if_dirty(org_id, org_name, false).await {
       Ok(_) => Ok(true),
       Err(err) => {
         put_err_msg(out, err.to_string().as_bytes())?;
@@ -164,13 +162,13 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     }
   }
 
-  /// Loads the ACL users of one tenant, writing an error and returning `None`.
+  /// Loads the ACL users of one org, writing an error and returning `None`.
   fn acl_user_li(
     &self,
-    tenant_name: &str,
+    org_name: &str,
     out: &mut LocalBufMut,
   ) -> Result<Option<Vec<AclUserRecord>>> {
-    match self.auth().user_li(tenant_name) {
+    match self.auth().user_li(org_name) {
       Ok(user_li) => Ok(Some(user_li)),
       Err(err) => {
         put_err_msg(out, err.to_string().as_bytes())?;
@@ -179,9 +177,9 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     }
   }
 
-  fn acl_list(&self, tenant_name: &str, out: &mut LocalBufMut) -> Result<()> {
-    let role_li = self.auth().role_li(tenant_name);
-    let Some(user_li) = self.acl_user_li(tenant_name, out)? else {
+  fn acl_list(&self, org_name: &str, out: &mut LocalBufMut) -> Result<()> {
+    let role_li = self.auth().role_li(org_name);
+    let Some(user_li) = self.acl_user_li(org_name, out)? else {
       return Ok(());
     };
     put_array_len(out, Some(role_li.len().saturating_add(user_li.len())))?;
@@ -206,7 +204,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
 
   fn acl_get_user(
     &self,
-    tenant_name: &str,
+    org_name: &str,
     arg: SubArg<'_>,
     session: &ValkeySession,
     out: &mut LocalBufMut,
@@ -219,7 +217,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       put_err_msg(out, b"invalid user name")?;
       return Ok(());
     };
-    let record = match self.auth().get_user(tenant_name, name) {
+    let record = match self.auth().get_user(org_name, name) {
       Ok(record) => record,
       Err(err) => {
         put_err_msg(out, err.to_string().as_bytes())?;
@@ -292,8 +290,8 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
 
   async fn acl_set_user(
     &self,
-    tenant_id: TenantId,
-    tenant_name: &str,
+    org_id: OrgId,
+    org_name: &str,
     arg: SubArg<'_>,
     session: &mut ValkeySession,
     out: &mut LocalBufMut,
@@ -313,7 +311,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       .map(|clause| clause.as_bytes().to_vec())
       .collect();
     let commit_tso = match self
-      .apply_acl_set_user(tenant_id, tenant_name, name, &clause_li)
+      .apply_acl_set_user(org_id, org_name, name, &clause_li)
       .await
     {
       Ok(commit_tso) => commit_tso,
@@ -327,13 +325,13 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       .as_ref()
       .is_some_and(|identity| identity.role_name.as_str() == name);
     let mut close = false;
-    if is_self && let Some(record) = self.auth().user(tenant_name, name) {
-      session.policy = self.auth().effective_policy(tenant_name, &record);
+    if is_self && let Some(record) = self.auth().user(org_name, name) {
+      session.policy = self.auth().effective_policy(org_name, &record);
       // The local writer already carries this commit, so the watermark moves
       // forward before the CDC event of the same change can arrive. Publishing
       // it keeps the active table from treating the administrator as stale.
-      session.acl_sync.watermark = Some((tenant_id, commit_tso));
-      session.acl_sync.stamp = Some((tenant_id, anydb_base::now_ms()));
+      session.acl_sync.watermark = Some((org_id, commit_tso));
+      session.acl_sync.stamp = Some((org_id, anydb_base::now_ms()));
       self.active.sync(session);
       // A self-disable of a runtime-only user closes the connection because
       // its authoritative role row is now disabled. A resident role keeps its
@@ -346,7 +344,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     let _killed =
       self
         .active
-        .kill_stale_user_in_tenant(tenant_id, name, commit_tso, Some(session.client_id));
+        .kill_stale_user_in_org(org_id, name, commit_tso, Some(session.client_id));
     put_ok(out)?;
     Ok(if close {
       SessionControl::Close
@@ -357,8 +355,8 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
 
   async fn acl_del_user(
     &self,
-    tenant_id: TenantId,
-    tenant_name: &str,
+    org_id: OrgId,
+    org_name: &str,
     arg: SubArg<'_>,
     session: &ValkeySession,
     out: &mut LocalBufMut,
@@ -367,11 +365,11 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       put_err_msg(out, b"The 'default' user cannot be removed")?;
       return Ok(());
     }
-    // The delete transaction acquires the tenant guard and locks the target
+    // The delete transaction acquires the org guard and locks the target
     // rows before it reads them, so the resident/runtime split and the deleted
     // set come from one serialized snapshot of the persisted documents.
     match self
-      .apply_acl_del_user_li(tenant_id, tenant_name, arg.arg_li)
+      .apply_acl_del_user_li(org_id, org_name, arg.arg_li)
       .await
     {
       Ok(AclDelUserOutcome::Removed {
@@ -380,12 +378,10 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       }) => {
         for name in arg.arg_li {
           if let Ok(name) = from_utf8(name.as_bytes()) {
-            let _killed = self.active.kill_stale_user_in_tenant(
-              tenant_id,
-              name,
-              commit_tso,
-              Some(session.client_id),
-            );
+            let _killed =
+              self
+                .active
+                .kill_stale_user_in_org(org_id, name, commit_tso, Some(session.client_id));
           }
         }
         put_integer(out, clamp_i64(removed))?;
@@ -404,7 +400,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
 
   fn acl_dryrun(
     &self,
-    tenant_name: &str,
+    org_name: &str,
     arg: SubArg<'_>,
     session: &ValkeySession,
     out: &mut LocalBufMut,
@@ -417,7 +413,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       put_err_msg(out, b"invalid user name")?;
       return Ok(());
     };
-    let Some(record) = self.auth().get_user(tenant_name, user)? else {
+    let Some(record) = self.auth().get_user(org_name, user)? else {
       let mut msg = Vec::new();
       msg.extend_from_slice(b"User '");
       msg.extend_from_slice(user.as_bytes());
@@ -460,7 +456,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     } else {
       session.db_id
     };
-    let policy = self.auth().effective_policy(tenant_name, &record);
+    let policy = self.auth().effective_policy(org_name, &record);
     let sub = command_has_sub(name)
       .then(|| invocation.get(1).map(CmdArg::as_bytes))
       .flatten();
@@ -476,17 +472,12 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     Ok(())
   }
 
-  async fn acl_digest(
-    &self,
-    tenant_id: TenantId,
-    tenant_name: &str,
-    out: &mut LocalBufMut,
-  ) -> Result<()> {
-    if !self.sync_acl_or_reply(tenant_id, tenant_name, out).await? {
+  async fn acl_digest(&self, org_id: OrgId, org_name: &str, out: &mut LocalBufMut) -> Result<()> {
+    if !self.sync_acl_or_reply(org_id, org_name, out).await? {
       return Ok(());
     }
-    let role_li = self.auth().role_li(tenant_name);
-    let Some(user_li) = self.acl_user_li(tenant_name, out)? else {
+    let role_li = self.auth().role_li(org_name);
+    let Some(user_li) = self.acl_user_li(org_name, out)? else {
       return Ok(());
     };
     let mut digest = [0_u8; 32];
@@ -518,13 +509,13 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
   fn acl_log(
     &self,
     arg: SubArg<'_>,
-    tenant_id: TenantId,
+    org_id: OrgId,
     version: RespVersion,
     out: &mut LocalBufMut,
   ) -> Result<()> {
     let count = match arg.arg_li.first() {
       Some(limit) if limit.as_bytes().eq_ignore_ascii_case(b"reset") => {
-        self.acl_log.borrow_mut().reset(tenant_id);
+        self.acl_log.borrow_mut().reset(org_id);
         put_ok(out)?;
         return Ok(());
       }
@@ -541,7 +532,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     };
     let now = anydb_base::now_ms();
     let log = self.acl_log.borrow();
-    let entry_li: Vec<_> = log.entry_li(count, tenant_id).collect();
+    let entry_li: Vec<_> = log.entry_li(count, org_id).collect();
     put_array_len(out, Some(entry_li.len()))?;
     for entry in entry_li {
       put_map_len(out, version, Some(10))?;
@@ -575,8 +566,8 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
 
   async fn acl_set_role(
     &self,
-    tenant_id: TenantId,
-    tenant_name: &str,
+    org_id: OrgId,
+    org_name: &str,
     arg: SubArg<'_>,
     out: &mut LocalBufMut,
   ) -> Result<()> {
@@ -595,7 +586,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       .map(|clause| clause.as_bytes().to_vec())
       .collect();
     let commit_tso = match self
-      .apply_acl_set_role(tenant_id, tenant_name, name, &clause_li)
+      .apply_acl_set_role(org_id, org_name, name, &clause_li)
       .await
     {
       Ok(commit_tso) => commit_tso,
@@ -604,10 +595,10 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
         return Ok(());
       }
     };
-    for user in self.auth().user_name_li_with_role(tenant_name, name) {
+    for user in self.auth().user_name_li_with_role(org_name, name) {
       let _killed = self
         .active
-        .kill_stale_user_in_tenant(tenant_id, &user, commit_tso, None);
+        .kill_stale_user_in_org(org_id, &user, commit_tso, None);
     }
     put_ok(out)?;
     Ok(())
@@ -615,13 +606,13 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
 
   async fn acl_del_role(
     &self,
-    tenant_id: TenantId,
-    tenant_name: &str,
+    org_id: OrgId,
+    org_name: &str,
     arg: SubArg<'_>,
     out: &mut LocalBufMut,
   ) -> Result<()> {
     match self
-      .apply_acl_del_role_li(tenant_id, tenant_name, arg.arg_li)
+      .apply_acl_del_role_li(org_id, org_name, arg.arg_li)
       .await
     {
       Ok((removed, commit_tso)) => {
@@ -631,10 +622,10 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
         // the kill is a cheap safety net for a racing grant.
         for raw in arg.arg_li {
           if let Ok(name) = from_utf8(raw.as_bytes()) {
-            for user in self.auth().user_name_li_with_role(tenant_name, name) {
+            for user in self.auth().user_name_li_with_role(org_name, name) {
               let _killed = self
                 .active
-                .kill_stale_user_in_tenant(tenant_id, &user, commit_tso, None);
+                .kill_stale_user_in_org(org_id, &user, commit_tso, None);
             }
           }
         }
@@ -647,7 +638,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
 
   fn acl_get_role(
     &self,
-    tenant_name: &str,
+    org_name: &str,
     arg: SubArg<'_>,
     version: RespVersion,
     out: &mut LocalBufMut,
@@ -660,11 +651,11 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       put_err_msg(out, b"invalid role name")?;
       return Ok(());
     };
-    let Some(role) = self.auth().role(tenant_name, name) else {
+    let Some(role) = self.auth().role(org_name, name) else {
       encode(&RespFrame::Null, version, out)?;
       return Ok(());
     };
-    let mut user_li = self.auth().user_name_li_with_role(tenant_name, name);
+    let mut user_li = self.auth().user_name_li_with_role(org_name, name);
     // Hash-map iteration is unordered, so sort the members for a deterministic
     // reply that mirrors the upstream rax order.
     user_li.sort();

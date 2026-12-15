@@ -10,7 +10,7 @@ use std::{collections::BTreeMap, error, rc::Rc};
 
 use anydb_autoid::{AutoIdCfg, BoundedAutoIdCache, TiKvAutoIdStore};
 use anydb_base::{
-  ColId, DatabaseId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TenantId, TierPolicy,
+  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
   TimeoutBudget,
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
@@ -57,7 +57,7 @@ fn meta_with(mut extra_li: Vec<ColumnMeta>) -> TableMeta {
   ];
   column_li.append(&mut extra_li);
   TableMeta {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(2),
     schema_id: SchemaId::new(3),
     table_id: TableId::new(4),

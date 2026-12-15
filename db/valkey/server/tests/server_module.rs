@@ -1,4 +1,4 @@
-//! Module registration, multi-tenant login resolution and idle dehydration.
+//! Module registration, multi-org login resolution and idle dehydration.
 
 use anydb_base::Error;
 mod support;
@@ -6,7 +6,7 @@ mod support;
 use core::mem::size_of;
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, EngineKind, RoleId, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, TimeoutBudget};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, EngineModuleSpi, IdleSessionSpi};
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_server::{LISTEN_PORT, ValkeyIdle, ValkeyModule, ValkeySession};
@@ -14,7 +14,7 @@ use hio_sync::AbortSource;
 use hipstr::LocalHipStr;
 use support::{
   block_on,
-  snapshot::{ROLE_ID, TENANT_ID, USER, auth, server},
+  snapshot::{ORG_ID, ROLE_ID, USER, auth, server},
 };
 
 fn login_req<'a>(role_name: &'a str, database_name: &'a str) -> EngineLoginReq<'a> {
@@ -22,10 +22,10 @@ fn login_req<'a>(role_name: &'a str, database_name: &'a str) -> EngineLoginReq<'
     engine: EngineKind::Valkey,
     role_name,
     database_name,
-    tenant_hint: None,
+    org_hint: None,
     sni_host: None,
     is_tls: false,
-    default_tenant: None,
+    default_org: None,
   }
 }
 
@@ -49,7 +49,7 @@ fn server_defaults_to_resp2() {
 }
 
 #[test]
-fn resolve_user_at_tenant_and_select_u64_database() {
+fn resolve_user_at_org_and_select_u64_database() {
   let auth = auth(&[]);
   let source = AbortSource::new();
   let req = login_req("alice@acme", "4294967296");
@@ -60,7 +60,7 @@ fn resolve_user_at_tenant_and_select_u64_database() {
     &source.token(),
   ))
   .expect("login");
-  assert_eq!(lookup.tenant_id(), TenantId::new(TENANT_ID));
+  assert_eq!(lookup.org_id(), OrgId::new(ORG_ID));
   assert_eq!(lookup.role_id(), RoleId::new(ROLE_ID));
   assert_eq!(lookup.db_id(), DatabaseId::new(4_294_967_296));
 }
@@ -73,10 +73,10 @@ fn sni_routes_before_every_other_hint() {
     engine: EngineKind::Valkey,
     role_name: USER,
     database_name: "0",
-    tenant_hint: Some("wrong"),
+    org_hint: Some("wrong"),
     sni_host: Some("acme.example.com"),
     is_tls: true,
-    default_tenant: Some("also-wrong"),
+    default_org: Some("also-wrong"),
   };
   let lookup = block_on(EngineAuthSpi::resolve_auth(
     &auth,
@@ -85,7 +85,7 @@ fn sni_routes_before_every_other_hint() {
     &source.token(),
   ))
   .expect("sni login");
-  assert_eq!(lookup.tenant_id(), TenantId::new(TENANT_ID));
+  assert_eq!(lookup.org_id(), OrgId::new(ORG_ID));
 }
 
 #[test]
@@ -137,7 +137,7 @@ fn connection_lease_round_trips() {
   ))
   .expect("lease");
   assert_eq!(lease.engine(), EngineKind::Valkey);
-  assert_eq!(lease.tenant_id(), TenantId::new(TENANT_ID));
+  assert_eq!(lease.org_id(), OrgId::new(ORG_ID));
   block_on(EngineAuthSpi::release_conn_lease(&auth, lease)).expect("release");
 }
 
@@ -180,8 +180,8 @@ fn long_sni_survives_the_idle_overlay() {
 }
 
 #[test]
-fn gc_drains_the_default_tenant_before_the_first_login() {
-  let auth = support::snapshot::auth_plane(8).with_default_tenant(support::snapshot::TENANT);
+fn gc_drains_the_default_org_before_the_first_login() {
+  let auth = support::snapshot::auth_plane(8).with_default_org(support::snapshot::ORG);
   let server = support::snapshot::server_from(auth);
   assert_eq!(block_on(server.drain_all_gc(16)), 0);
 }

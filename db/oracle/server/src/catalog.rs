@@ -5,7 +5,7 @@
 //! sees both sides: a successfully encoded [`LogicalBatch`] is published into
 //! the per-core [`DictCatalog`], and every dictionary read reuses the
 //! [`DictSession`] clamp of the synthesized system views instead of copying the
-//! tenant and DBA trimming rules.
+//! org and DBA trimming rules.
 //!
 //! The catalog is owned per worker core. No cross-thread primitive is involved:
 //! the handle is an `Rc<RefCell<..>>` shared by the producer and the scanner on
@@ -14,7 +14,7 @@
 use core::cell::RefCell;
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, EngineKind, Error, SchemaId, TenantId, TimeoutBudget, Tso};
+use anydb_base::{DatabaseId, EngineKind, Error, OrgId, SchemaId, TimeoutBudget, Tso};
 use anydb_engine_spi::{LogicalBatch, LogicalMutation, MutationChange, ReplSinkSpi};
 use anydb_oracle_repl::{OracleReplSink, TnsFrame};
 use anydb_oracle_sysview::{DictCatalog, DictLogmnrRow, DictSession};
@@ -47,20 +47,20 @@ pub const UPDATE_OPERATION_CODE: i64 = 3;
 /// future DDL-carrying batch keeps the Oracle numbering in one place.
 pub const DDL_OPERATION_CODE: i64 = 5;
 
-/// Tenant database whose outbound stream feeds one catalog handle.
+/// Org database whose outbound stream feeds one catalog handle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CatalogScope {
-  /// Tenant owning the stream.
-  pub tenant_id: TenantId,
+  /// Org owning the stream.
+  pub org_id: OrgId,
   /// Database owning the stream.
   pub db_id: DatabaseId,
 }
 
 impl CatalogScope {
-  /// Binds one outbound stream to its tenant database.
+  /// Binds one outbound stream to its org database.
   #[must_use]
-  pub const fn new(tenant_id: TenantId, db_id: DatabaseId) -> Self {
-    Self { tenant_id, db_id }
+  pub const fn new(org_id: OrgId, db_id: DatabaseId) -> Self {
+    Self { org_id, db_id }
   }
 }
 
@@ -92,7 +92,7 @@ impl OracleCatalog {
   ///
   /// This is the read entry for the synthesized system-view scan path: the
   /// caller receives the shared [`DictCatalog`] and renders a `DictScan` under
-  /// its own [`DictSession`], so tenant and DBA clamping stays in the sysview
+  /// its own [`DictSession`], so org and DBA clamping stays in the sysview
   /// crate.
   ///
   /// # Errors
@@ -156,7 +156,7 @@ impl OracleCatalog {
       let mutation = &batch.mutation_li[index];
       let (operation, operation_code) = operation_of(mutation);
       let mut row = DictLogmnrRow::new(
-        scope.tenant_id,
+        scope.org_id,
         scope.db_id,
         mutation.commit_ts.get(),
         batch.resolved_ts.get(),
@@ -185,14 +185,14 @@ impl OracleCatalog {
     Ok(row_cnt)
   }
 
-  /// Resolves the changed tables of one tenant database to owner and name.
+  /// Resolves the changed tables of one org database to owner and name.
   ///
   /// The lookup goes through `DBA_OBJECTS`, so it reuses the same visible-row
   /// rules as every other dictionary read. A table the snapshot does not know
   /// stays unresolved and its change row renders the table cells as `NULL`
   /// instead of a fabricated name.
   fn object_li(&self, scope: CatalogScope) -> Result<Vec<TableObject>, Error> {
-    let session = DictSession::new(scope.tenant_id, scope.db_id, SchemaId::new(0), "").with_dba();
+    let session = DictSession::new(scope.org_id, scope.db_id, SchemaId::new(0), "").with_dba();
     let row_li = self.with_catalog(|catalog| catalog.view_row_li("DBA_OBJECTS", &session))?;
     let row_li = row_li.map_err(|_| Error::Protocol("oracle dictionary object scan failed"))?;
     let mut object_li = Vec::new();
@@ -261,7 +261,7 @@ impl OracleCatalogSink {
     &self.catalog
   }
 
-  /// Tenant database this sink publishes into.
+  /// Org database this sink publishes into.
   #[must_use]
   pub const fn scope(&self) -> CatalogScope {
     self.scope

@@ -1,6 +1,6 @@
 //! Point lookup over a virtual catalog relation.
 
-use anydb_base::{DatabaseId, RoleId, TenantId};
+use anydb_base::{DatabaseId, OrgId, RoleId};
 use anydb_pg_binder::SchemaSnapshotExt;
 use anydb_plan::SchemaSnapshot;
 use anydb_sysview::{
@@ -12,16 +12,16 @@ fn main() -> Result<(), String> {
     .map_err(|err| err.to_string())?;
   let source = SnapshotSource::from_snapshot(&snapshot);
   let oid = source
-    .table_at(TenantId::new(1), DatabaseId::new(1), 0)
+    .table_at(OrgId::new(1), DatabaseId::new(1), 0)
     .ok_or("no table")?
     .meta
     .pg_oid;
   let session = SessionAuth::database_scoped(
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(1),
     RoleId::new(10),
     "anydb",
-    "tenant_a",
+    "org_a",
     "alice",
   );
   let ctx = SysContext::new(session, 1_700_000_000, 4242);

@@ -103,7 +103,7 @@ pub struct PartitionRoute {
 /// Registered declarative partition scheme and its child partitions.
 pub(crate) struct PartitionEntry {
   pub(crate) dir: PartitionDirectory,
-  pub(crate) tenant_id: u64,
+  pub(crate) org_id: u64,
   pub(crate) db_id: u64,
   pub(crate) root_table_id: u64,
   pub(crate) root_phys_table_id: i64,
@@ -333,21 +333,21 @@ impl SqlRoutine {
 
 pub(crate) type GinKey = (u64, u64);
 
-/// `(tenant, database, object name)` key of one Tier-2 object.
-pub(crate) type ScopeKey = (TenantId, DatabaseId, String);
+/// `(org, database, object name)` key of one Tier-2 object.
+pub(crate) type ScopeKey = (OrgId, DatabaseId, String);
 /// Compiled PL/pgSQL routines keyed by canonical signature.
-pub(crate) type FuncMap = HashMap<(TenantId, DatabaseId, FuncSigKey), CompiledFunction>;
+pub(crate) type FuncMap = HashMap<(OrgId, DatabaseId, FuncSigKey), CompiledFunction>;
 /// Raw routine definitions keyed by canonical signature.
 pub(crate) type FuncSrcMap = HashMap<ScopeKey, String>;
-/// SQL-language routines keyed by `(tenant, database, signature)`.
-pub(crate) type SqlFuncMap = HashMap<(TenantId, DatabaseId, FuncSigKey), SqlRoutine>;
-/// Routine signature keys of one `(tenant, database)` pair.
-pub(crate) type FuncSigIndexMap = HashMap<(TenantId, DatabaseId), Vec<FuncSigKey>>;
+/// SQL-language routines keyed by `(org, database, signature)`.
+pub(crate) type SqlFuncMap = HashMap<(OrgId, DatabaseId, FuncSigKey), SqlRoutine>;
+/// Routine signature keys of one `(org, database)` pair.
+pub(crate) type FuncSigIndexMap = HashMap<(OrgId, DatabaseId), Vec<FuncSigKey>>;
 /// Memoized `pg_proc.prorettype` entries keyed by `(body digest, return shape)`.
 pub(crate) type RetOidMap = HashMap<(u64, u8), RetOidEntry>;
 /// Persisted `(schema, object)` locators keyed by routine signature.
 pub(crate) type RoutineMetaMap = HashMap<ScopeKey, (SchemaId, u64)>;
-/// Persisted creator role identifiers keyed by `(tenant, database, sig_text)`.
+/// Persisted creator role identifiers keyed by `(org, database, sig_text)`.
 pub(crate) type RoutineOwnerMap = HashMap<ScopeKey, RoleId>;
 /// Catalog object identifiers keyed by `(table_id, lower_name)`.
 pub(crate) type ObjectIdMap = HashMap<(u64, String), u64>;
@@ -414,8 +414,8 @@ pub(crate) struct StatementFire<'a, B: KvClient> {
 /// Root relation of one declarative partition scheme.
 #[derive(Clone, Copy)]
 pub struct PartitionRoot<'a> {
-  /// Owning tenant.
-  pub tenant_id: TenantId,
+  /// Owning org.
+  pub org_id: OrgId,
   /// Owning database.
   pub db_id: DatabaseId,
   /// Parent relation name.

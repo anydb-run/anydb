@@ -1,6 +1,6 @@
 //! Object privilege, updatability and comment introspection functions.
 
-use anydb_base::{RoleId, RoleScope, TenantId};
+use anydb_base::{OrgId, RoleId, RoleScope};
 use anydb_catalog::DatabaseMeta;
 use anydb_plan::{SchemaMeta, TableSnapshot, ViewMeta};
 
@@ -85,15 +85,15 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     if oid == 0 {
       return Ok(OwnedDatum::Int4(0));
     }
-    let tenant = self.tenant();
+    let org = self.org();
     let db = self.db();
-    if self.source.table_by_oid(tenant, db, oid).is_some() {
+    if self.source.table_by_oid(org, db, oid).is_some() {
       return Ok(OwnedDatum::Int4(UPDATABLE_ALL));
     }
-    let Some(view) = self.source.view_by_oid(tenant, db, oid) else {
+    let Some(view) = self.source.view_by_oid(org, db, oid) else {
       return Ok(OwnedDatum::Int4(0));
     };
-    let scope = Scope { tenant, db };
+    let scope = Scope { org, db };
     let definition = self.view_definition(view.view_id).unwrap_or_default();
     let mut bits = if view_base_table(self.source, scope, &definition).is_some() {
       UPDATABLE_ALL
@@ -138,10 +138,10 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
 
   /// Comment recorded by the manifest of the installed extension `oid`.
   fn extension_comment(&self, oid: u32) -> Option<String> {
-    for (tenant, db) in self.ctx.scope_li(self.source) {
+    for (org, db) in self.ctx.scope_li(self.source) {
       let Some(extension) = self
         .source
-        .extension_li(tenant, db)
+        .extension_li(org, db)
         .into_iter()
         .find(|extension| extension.oid == oid)
       else {
@@ -149,7 +149,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       };
       return self
         .source
-        .available_extension_li(tenant, db)
+        .available_extension_li(org, db)
         .into_iter()
         .find(|item| item.name == extension.name)
         .map(|item| item.comment)
@@ -170,7 +170,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     let role = match arg {
       OwnedDatum::Text(name) => self
         .source
-        .role_li(self.tenant())
+        .role_li(self.org())
         .iter()
         .find(|role| role.name.as_str().eq_ignore_ascii_case(name.as_str()))
         .cloned(),
@@ -178,7 +178,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         let oid = datum::as_i64(other)
           .and_then(|raw| u32::try_from(raw).ok())
           .ok_or_else(|| invalid("has_privilege", "role is not an OID or name"))?;
-        self.find_in_scope(|tenant, _| self.source.role_by_oid(tenant, oid))
+        self.find_in_scope(|org, _| self.source.role_by_oid(org, oid))
       }
     }
     .ok_or_else(|| Error::NotFound(String::from("role")))?;
@@ -202,39 +202,39 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     if owner {
       return true;
     }
-    let tenant = self.tenant();
+    let org = self.org();
     let acl = self
       .source
-      .obj_acl_grant_li(tenant, meta.db_id, OBJ_ACL_DB, meta.db_id.get());
+      .obj_acl_grant_li(org, meta.db_id, OBJ_ACL_DB, meta.db_id.get());
     token_li.iter().any(|token| match token.as_str() {
       "connect" => meta.allow_connections && self.connect_role_reaches(&meta, subject),
       "temporary" | "temp" => {
         meta.allow_connections
           && (self.connect_role_reaches(&meta, subject)
-            || self.acl_grants_bit(tenant, subject, acl, PRIV_DB_TEMP))
+            || self.acl_grants_bit(org, subject, acl, PRIV_DB_TEMP))
       }
-      "create" => self.acl_grants_bit(tenant, subject, acl, PRIV_DB_CREATE),
+      "create" => self.acl_grants_bit(org, subject, acl, PRIV_DB_CREATE),
       "all" => {
         (meta.allow_connections && self.connect_role_reaches(&meta, subject))
-          || self.acl_grants_bit(tenant, subject, acl, PRIV_DB_ALL)
+          || self.acl_grants_bit(org, subject, acl, PRIV_DB_ALL)
       }
       _ => false,
     })
   }
 
-  /// Whether the subject reaches `meta` through a direct tenant-wide scope,
+  /// Whether the subject reaches `meta` through a direct org-wide scope,
   /// a home-database boundary, an explicit database `CONNECT` grant, or
   /// ownership, or through a role on its inheritance chain that holds a
   /// boundary grant, an explicit `CONNECT` grant, or database ownership.
   ///
-  /// This mirrors the engine login check: tenant-wide `TenantAdmin` and
+  /// This mirrors the engine login check: org-wide `OrgAdmin` and
   /// `ClusterSuperuser` scopes apply only to the direct subject, whereas the
   /// inheritance chain recognizes only `{boundary grant, CONNECT grant, db owner}`.
   fn connect_role_reaches(&self, meta: &DatabaseMeta, subject: &PrivilegeSubject) -> bool {
-    let tenant = self.tenant();
+    let org = self.org();
     let db_acl = self
       .source
-      .obj_acl_grant_li(tenant, meta.db_id, OBJ_ACL_DB, meta.db_id.get());
+      .obj_acl_grant_li(org, meta.db_id, OBJ_ACL_DB, meta.db_id.get());
     let has_db_connect = |role_id: RoleId| {
       db_acl
         .iter()
@@ -245,11 +245,11 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     }
     if self
       .source
-      .role_by_id(tenant, RoleId::new(subject.role_id))
+      .role_by_id(org, RoleId::new(subject.role_id))
       .is_some_and(|role| {
         matches!(
           role.scope,
-          RoleScope::TenantAdmin | RoleScope::ClusterSuperuser
+          RoleScope::OrgAdmin | RoleScope::ClusterSuperuser
         ) || role.allowed_db_id == Some(meta.db_id)
           || role.role_id == meta.owner_role_id
           || has_db_connect(role.role_id)
@@ -257,8 +257,8 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     {
       return true;
     }
-    let pair_li = self.source.role_member_li(tenant);
-    self.source.role_li(tenant).iter().any(|role| {
+    let pair_li = self.source.role_member_li(org);
+    self.source.role_li(org).iter().any(|role| {
       (role.allowed_db_id == Some(meta.db_id)
         || role.role_id == meta.owner_role_id
         || has_db_connect(role.role_id))
@@ -278,18 +278,18 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     let Some(meta) = self.schema_meta(schema_id) else {
       return false;
     };
-    let tenant = self.tenant();
+    let org = self.org();
     let db = self.db();
-    let pair_li = self.source.role_member_li(tenant);
-    if self.role_matches_owner(tenant, subject, meta.owner_role_id, pair_li) {
+    let pair_li = self.source.role_member_li(org);
+    if self.role_matches_owner(org, subject, meta.owner_role_id, pair_li) {
       return true;
     }
     let acl = self
       .source
-      .obj_acl_grant_li(tenant, db, OBJ_ACL_SCHEMA, schema_id.get());
+      .obj_acl_grant_li(org, db, OBJ_ACL_SCHEMA, schema_id.get());
     let explicit = self
       .source
-      .has_obj_acl_record(tenant, db, OBJ_ACL_SCHEMA, schema_id.get());
+      .has_obj_acl_record(org, db, OBJ_ACL_SCHEMA, schema_id.get());
     let default_public_usage = !explicit
       && matches!(
         meta.name.as_str(),
@@ -303,7 +303,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         _ => 0,
       };
       (bit & PRIV_SCHEMA_USAGE != 0 && default_public_usage)
-        || (bit != 0 && self.acl_grants_bit(tenant, subject, acl, bit))
+        || (bit != 0 && self.acl_grants_bit(org, subject, acl, bit))
     })
   }
 
@@ -311,7 +311,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
   fn schema_meta(&self, schema_id: SchemaId) -> Option<SchemaMeta> {
     self
       .source
-      .schema_by_id(self.tenant(), self.db(), schema_id)
+      .schema_by_id(self.org(), self.db(), schema_id)
       .or_else(|| {
         (schema_id == SchemaId::new(0) || schema_id == SchemaId::new(u64::MAX))
           .then(|| self.synthetic_schema(schema_id))
@@ -351,10 +351,10 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     if dict::proc_by_oid(oid).is_some() {
       return true;
     }
-    let Some(routine) = self.find_in_scope(|tenant, db| {
+    let Some(routine) = self.find_in_scope(|org, db| {
       self
         .source
-        .routine_li(tenant, db)
+        .routine_li(org, db)
         .into_iter()
         .find(|routine| routine.oid == oid)
     }) else {
@@ -363,10 +363,10 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     if routine.execute_grantee_li.is_empty() {
       return false;
     }
-    let tenant = self.tenant();
-    let pair_li = self.source.role_member_li(tenant);
+    let org = self.org();
+    let pair_li = self.source.role_member_li(org);
     routine.execute_grantee_li.iter().any(|role_id| {
-      role_id.get() == PUBLIC_ROLE_ID || self.role_matches_owner(tenant, subject, *role_id, pair_li)
+      role_id.get() == PUBLIC_ROLE_ID || self.role_matches_owner(org, subject, *role_id, pair_li)
     })
   }
 
@@ -374,10 +374,10 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
   fn function_exists(&self, oid: u32) -> bool {
     dict::proc_by_oid(oid).is_some()
       || self
-        .find_in_scope(|tenant, db| {
+        .find_in_scope(|org, db| {
           self
             .source
-            .routine_li(tenant, db)
+            .routine_li(org, db)
             .into_iter()
             .find(|routine| routine.oid == oid)
         })
@@ -395,7 +395,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       return false;
     };
     let scope = Scope {
-      tenant: self.tenant(),
+      org: self.org(),
       db: self.db(),
     };
     let seq_oid = self.sequence_pg_oid(scope, schema_id, &name);
@@ -403,12 +403,11 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       .and_then(|oid| {
         self
           .source
-          .obj_owner_id(scope.tenant, scope.db, OBJ_ACL_SEQUENCE, oid)
+          .obj_owner_id(scope.org, scope.db, OBJ_ACL_SEQUENCE, oid)
       })
       .or_else(|| schema_owner_id(self.source, scope, schema_id));
-    let pair_li = self.source.role_member_li(scope.tenant);
-    if owner_id.is_some_and(|owner| self.role_matches_owner(scope.tenant, subject, owner, pair_li))
-    {
+    let pair_li = self.source.role_member_li(scope.org);
+    if owner_id.is_some_and(|owner| self.role_matches_owner(scope.org, subject, owner, pair_li)) {
       return true;
     }
     let Some(oid) = seq_oid else {
@@ -416,7 +415,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     };
     let acl = self
       .source
-      .obj_acl_grant_li(scope.tenant, scope.db, OBJ_ACL_SEQUENCE, oid);
+      .obj_acl_grant_li(scope.org, scope.db, OBJ_ACL_SEQUENCE, oid);
     token_li.iter().any(|token| {
       let bit = match token.as_str() {
         "usage" => PRIV_SEQ_USAGE,
@@ -425,7 +424,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         "all" => PRIV_SEQ_ALL,
         _ => 0,
       };
-      bit != 0 && self.acl_grants_bit(scope.tenant, subject, acl, bit)
+      bit != 0 && self.acl_grants_bit(scope.org, subject, acl, bit)
     })
   }
 
@@ -441,59 +440,51 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     let (scope, owner_id, acl) = if let Some((scope, table)) = self.table_object(object) {
       let acl = self
         .source
-        .table_acl_grant_li(scope.tenant, scope.db, table.meta.table_id);
+        .table_acl_grant_li(scope.org, scope.db, table.meta.table_id);
       (scope, Some(table.meta.owner), acl)
     } else if let Some((scope, view)) = self.view_object(object) {
       let owner_id = self
         .source
-        .obj_owner_id(
-          scope.tenant,
-          scope.db,
-          OBJ_ACL_VIEW,
-          u64::from(view.view_id),
-        )
+        .obj_owner_id(scope.org, scope.db, OBJ_ACL_VIEW, u64::from(view.view_id))
         .or_else(|| schema_owner_id(self.source, scope, view.schema_id));
-      let acl = self.source.obj_acl_grant_li(
-        scope.tenant,
-        scope.db,
-        OBJ_ACL_VIEW,
-        u64::from(view.view_id),
-      );
+      let acl =
+        self
+          .source
+          .obj_acl_grant_li(scope.org, scope.db, OBJ_ACL_VIEW, u64::from(view.view_id));
       (scope, owner_id, acl)
     } else {
       return false;
     };
-    let pair_li = self.source.role_member_li(scope.tenant);
+    let pair_li = self.source.role_member_li(scope.org);
     if subject.superuser
-      || owner_id
-        .is_some_and(|owner| self.role_matches_owner(scope.tenant, subject, owner, pair_li))
+      || owner_id.is_some_and(|owner| self.role_matches_owner(scope.org, subject, owner, pair_li))
     {
       return true;
     }
     token_li.iter().any(|token| {
       let bit = table_privilege_bit(token, column_level);
-      bit != 0 && self.acl_grants_bit(scope.tenant, subject, acl, bit)
+      bit != 0 && self.acl_grants_bit(scope.org, subject, acl, bit)
     })
   }
 
   fn acl_grants_bit(
     &self,
-    tenant: TenantId,
+    org: OrgId,
     subject: &PrivilegeSubject,
     acl: &[TableAclGrantEntry],
     bit: u16,
   ) -> bool {
-    let pair_li = self.source.role_member_li(tenant);
+    let pair_li = self.source.role_member_li(org);
     acl.iter().any(|(grantee, bits, ..)| {
       bits & bit != 0
         && (grantee.get() == PUBLIC_ROLE_ID
-          || self.role_matches_owner(tenant, subject, *grantee, pair_li))
+          || self.role_matches_owner(org, subject, *grantee, pair_li))
     })
   }
 
   fn role_matches_owner(
     &self,
-    tenant: TenantId,
+    org: OrgId,
     subject: &PrivilegeSubject,
     owner: RoleId,
     pair_li: &[(String, String)],
@@ -501,7 +492,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     owner.get() == subject.role_id
       || self
         .source
-        .role_by_id(tenant, owner)
+        .role_by_id(org, owner)
         .is_some_and(|role| inherits_role(pair_li, subject.name.as_str(), role.name.as_str()))
   }
 
@@ -510,17 +501,17 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     if oid == 0 {
       return None;
     }
-    self.find_in_scope(|tenant, db| {
+    self.find_in_scope(|org, db| {
       self
         .source
-        .view_by_oid(tenant, db, oid)
-        .map(|view| (Scope { tenant, db }, view))
+        .view_by_oid(org, db, oid)
+        .map(|view| (Scope { org, db }, view))
     })
   }
 
   fn sequence_pg_oid(&self, scope: Scope, schema_id: SchemaId, name: &str) -> Option<u64> {
     let mut index = 0;
-    while let Some(seq) = self.source.sequence_at(scope.tenant, scope.db, index) {
+    while let Some(seq) = self.source.sequence_at(scope.org, scope.db, index) {
       if seq.schema_id == schema_id && seq.name.as_str() == name {
         return Some(u64::from(seq.pg_oid.get()));
       }
@@ -535,11 +526,11 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     if oid == 0 {
       return None;
     }
-    self.find_in_scope(|tenant, db| {
+    self.find_in_scope(|org, db| {
       self
         .source
-        .table_by_oid(tenant, db, oid)
-        .map(|table| (Scope { tenant, db }, table))
+        .table_by_oid(org, db, oid)
+        .map(|table| (Scope { org, db }, table))
     })
   }
 
@@ -567,9 +558,9 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       OwnedDatum::Text(name) => (None, Some(name.as_str())),
       other => (as_oid(other), None),
     };
-    let tenant = self.tenant();
+    let org = self.org();
     let mut index = 0;
-    while let Some(meta) = self.source.database_at(tenant, index) {
+    while let Some(meta) = self.source.database_at(org, index) {
       let matched = match (oid, name) {
         (Some(oid), _) => meta.pg_oid == oid,
         (_, Some(name)) => meta.name.as_str() == name,
@@ -608,10 +599,10 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
   fn instead_of_trigger_bits(&self, view: &ViewMeta) -> i32 {
     let schema_name = self
       .source
-      .schema_by_id(self.tenant(), self.db(), view.schema_id)
+      .schema_by_id(self.org(), self.db(), view.schema_id)
       .map_or_else(|| String::from("public"), |schema| schema.name.to_string());
     let mut bits = 0;
-    for trigger in self.source.trigger_li(self.tenant(), self.db()) {
+    for trigger in self.source.trigger_li(self.org(), self.db()) {
       if trigger.timing != 'I'
         || trigger.table != view.name.as_str()
         || trigger.schema != schema_name
@@ -782,11 +773,11 @@ pub(super) fn schema_owner_id<S: MetaSource>(
   schema_id: SchemaId,
 ) -> Option<RoleId> {
   source
-    .schema_by_id(scope.tenant, scope.db, schema_id)
+    .schema_by_id(scope.org, scope.db, schema_id)
     .map(|schema| schema.owner_role_id)
     .or_else(|| {
       source
-        .database_by_id(scope.tenant, scope.db)
+        .database_by_id(scope.org, scope.db)
         .map(|database| database.owner_role_id)
     })
 }

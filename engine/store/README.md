@@ -8,7 +8,7 @@ Row storage and transaction routing for anydb.
 
 Row data is encoded in TiKV Row Format v2 with a CRC32 checksum; `values` carries tagless v2 payloads (integers in minimal-width little-endian, floats in an 8-byte comparable encoding, text and vectors as raw bytes), aligned with TiKV's `write_v2_as_datum`. Checksum bytes are computed per the `i64_le`, `u64_le`, `u32_le(len) || raw` convention in `encode_for_checksum`. Checksums are recomputed directly on raw payload slices, so partial-column projections do not decode or copy unrequested columns. On reads, projection is applied via a column mask; missing columns automatically take `ColumnMeta::default_val`, so `ADD COLUMN DEFAULT <constant>` does not require rewriting existing rows.
 
-Every read and write key in Mode A shared tables carries a `_scope_id`; scan ranges are clamped to `[0x04 || scope, 0x04 || (scope + 1))`, so tenants cannot cross-read each other.
+Every read and write key in Mode A shared tables carries a `_scope_id`; scan ranges are clamped to `[0x04 || scope, 0x04 || (scope + 1))`, so orgs cannot cross-read each other.
 
 The transaction layer uniformly drives three modes: pessimistic, optimistic, and pipeline. Single-key point locks use `WakeUpModeForceLock`; multi-key batch locks use `WakeUpModeNormal`. `FOR SHARE` / `FOR KEY SHARE` map to TiKV 9 shared locks, and `FOR UPDATE` / `FOR NO KEY UPDATE` map to exclusive locks. Both support `NOWAIT` and `SKIP LOCKED`.
 

@@ -35,14 +35,14 @@ pub enum InboundChange<'a> {
   Ddl(DdlStatement<'a>),
 }
 
-/// One inbound commit group sharing a tenant, database and watermark.
+/// One inbound commit group sharing an org, database and watermark.
 ///
 /// A DDL statement is transactional in the source engine, so it must occupy a
 /// commit group of its own: no row mutation may share its commit position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InboundGroup<'a> {
-  /// Tenant owning the target keyspace.
-  pub tenant_id: u64,
+  /// Org owning the target keyspace.
+  pub org_id: u64,
   /// Database owning the target keyspace.
   pub db_id: u64,
   /// Watermark up to which every committed transaction is present.
@@ -53,7 +53,7 @@ pub struct InboundGroup<'a> {
 
 /// Rejects a group whose DDL violates the shared inbound invariants.
 ///
-/// A DDL statement must carry non-empty text, stay inside the group's tenant
+/// A DDL statement must carry non-empty text, stay inside the group's org
 /// and database, commit at or below the watermark, and never share its commit
 /// position with a row mutation. The check stays engine-agnostic: it never
 /// parses or executes the statement text.
@@ -70,9 +70,9 @@ pub fn validate_inbound_group(group: &InboundGroup<'_>) -> Result<()> {
     if ddl.sql.trim().is_empty() {
       return Err(Error::InboundEmptyDdl);
     }
-    if ddl.tenant_id != group.tenant_id || ddl.db_id != group.db_id {
+    if ddl.org_id != group.org_id || ddl.db_id != group.db_id {
       return Err(Error::InboundDdlScopeMismatch {
-        tenant_id: ddl.tenant_id,
+        org_id: ddl.org_id,
         db_id: ddl.db_id,
       });
     }

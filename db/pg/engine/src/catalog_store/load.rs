@@ -1,13 +1,13 @@
 //! One-database lazy load over a single consistent catalog snapshot.
 
-use anydb_base::{DatabaseId, TenantId, TimeoutBudget, Tso};
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget, Tso};
 use anydb_catalog::{Catalog, MetaKind};
 use anydb_kv::KvClient;
 use anydb_runtime::Result;
 
 use super::{
   DecodedPolicy, DecodedTrigger, LoadedAclState, LoadedDb, LoadedPolicy, LoadedTrigger,
-  acl::load_tenant_acl_li_at,
+  acl::load_org_acl_li_at,
   codec::{
     DecodedExtPayload, DecodedTableExt, decode_enum_meta, decode_ext_payload, decode_policy,
     decode_publication_entry, decode_schema_meta, decode_seq_entry, decode_subscription_entry,
@@ -18,19 +18,17 @@ use crate::sql::EmbedTable;
 
 /// Loads exactly one database and every object it owns.
 ///
-/// The scan is bounded by `(tenant_id, db_id)`, so a cold database costs one
+/// The scan is bounded by `(org_id, db_id)`, so a cold database costs one
 /// metadata pass over its own rows and never enumerates the cluster. Every
 /// sub-scan reuses the database row's `read_ts`, so a concurrent DDL can never
 /// tear the snapshot across two TSOs.
 pub(crate) async fn load_database<B: KvClient>(
   catalog: &Catalog<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   budget: TimeoutBudget,
 ) -> Result<(Option<LoadedDb>, Tso)> {
-  let (db, read_ts) = catalog
-    .get_database_with_ts(tenant_id, db_id, budget)
-    .await?;
+  let (db, read_ts) = catalog.get_database_with_ts(org_id, db_id, budget).await?;
   let Some(db) = db else {
     return Ok((None, read_ts));
   };
@@ -57,14 +55,14 @@ pub(crate) async fn load_database<B: KvClient>(
   };
 
   for obj in catalog
-    .list_schema_li_at(tenant_id, db_id, read_ts, budget)
+    .list_schema_li_at(org_id, db_id, read_ts, budget)
     .await?
   {
     loaded.schema_li.push(decode_schema_meta(&obj)?);
   }
   let table_start = loaded.table_li.len();
   for (meta, ext_li, catalog_epoch) in catalog
-    .list_table_with_ext_li_at(tenant_id, db_id, read_ts, budget)
+    .list_table_with_ext_li_at(org_id, db_id, read_ts, budget)
     .await?
   {
     loaded.catalog_epoch = loaded.catalog_epoch.max(catalog_epoch);
@@ -94,25 +92,25 @@ pub(crate) async fn load_database<B: KvClient>(
     ));
   }
   for obj in catalog
-    .list_meta_object_db_li_at(MetaKind::View, tenant_id, db_id, read_ts, budget)
+    .list_meta_object_db_li_at(MetaKind::View, org_id, db_id, read_ts, budget)
     .await?
   {
     loaded.view_li.push(decode_view_entry(&obj)?);
   }
   for obj in catalog
-    .list_meta_object_db_li_at(MetaKind::Sequence, tenant_id, db_id, read_ts, budget)
+    .list_meta_object_db_li_at(MetaKind::Sequence, org_id, db_id, read_ts, budget)
     .await?
   {
     loaded.sequence_li.push(decode_seq_entry(&obj)?);
   }
   for obj in catalog
-    .list_meta_object_db_li_at(MetaKind::Enum, tenant_id, db_id, read_ts, budget)
+    .list_meta_object_db_li_at(MetaKind::Enum, org_id, db_id, read_ts, budget)
     .await?
   {
     loaded.enum_li.push(decode_enum_meta(&obj)?);
   }
   for obj in catalog
-    .list_meta_object_db_li_at(MetaKind::Policy, tenant_id, db_id, read_ts, budget)
+    .list_meta_object_db_li_at(MetaKind::Policy, org_id, db_id, read_ts, budget)
     .await?
   {
     let DecodedPolicy {
@@ -135,7 +133,7 @@ pub(crate) async fn load_database<B: KvClient>(
     });
   }
   for obj in catalog
-    .list_meta_object_db_li_at(MetaKind::Trigger, tenant_id, db_id, read_ts, budget)
+    .list_meta_object_db_li_at(MetaKind::Trigger, org_id, db_id, read_ts, budget)
     .await?
   {
     let DecodedTrigger { table_id, meta } = decode_trigger(&obj)?;
@@ -146,19 +144,19 @@ pub(crate) async fn load_database<B: KvClient>(
     });
   }
   for obj in catalog
-    .list_meta_object_db_li_at(MetaKind::Publication, tenant_id, db_id, read_ts, budget)
+    .list_meta_object_db_li_at(MetaKind::Publication, org_id, db_id, read_ts, budget)
     .await?
   {
     loaded.pub_li.push(decode_publication_entry(&obj)?);
   }
   for obj in catalog
-    .list_meta_object_db_li_at(MetaKind::Subscription, tenant_id, db_id, read_ts, budget)
+    .list_meta_object_db_li_at(MetaKind::Subscription, org_id, db_id, read_ts, budget)
     .await?
   {
     loaded.sub_li.push(decode_subscription_entry(&obj)?);
   }
   for obj in catalog
-    .list_meta_object_db_li_at(MetaKind::Extension, tenant_id, db_id, read_ts, budget)
+    .list_meta_object_db_li_at(MetaKind::Extension, org_id, db_id, read_ts, budget)
     .await?
   {
     match decode_ext_payload(&obj)? {
@@ -176,35 +174,34 @@ pub(crate) async fn load_database<B: KvClient>(
           .push((obj.schema_id, obj.object_id, src, owner_role_id));
       }
       DecodedExtPayload::TableAcl(entry) => {
-        loaded.acl.table_acl_li.push((tenant_id, db_id, entry));
+        loaded.acl.table_acl_li.push((org_id, db_id, entry));
       }
       DecodedExtPayload::ObjAcl(entry) => {
-        loaded.acl.obj_acl_li.push((tenant_id, db_id, entry));
+        loaded.acl.obj_acl_li.push((org_id, db_id, entry));
       }
       DecodedExtPayload::ObjOwner(entry) => {
-        loaded.acl.obj_owner_li.push((tenant_id, db_id, entry));
+        loaded.acl.obj_owner_li.push((org_id, db_id, entry));
       }
       DecodedExtPayload::DefaultAcl(entry) => {
-        loaded.acl.default_acl_li.push((tenant_id, db_id, entry));
+        loaded.acl.default_acl_li.push((org_id, db_id, entry));
       }
       DecodedExtPayload::RoleDefaultRole(entry) => {
-        loaded.acl.role_default_li.push((tenant_id, entry));
+        loaded.acl.role_default_li.push((org_id, entry));
       }
       DecodedExtPayload::DbAclStrict => {
-        loaded.acl.strict_db_li.push((tenant_id, db_id));
+        loaded.acl.strict_db_li.push((org_id, db_id));
       }
     }
   }
-  let (role_default_li, db_acl_li) =
-    load_tenant_acl_li_at(catalog, tenant_id, read_ts, budget).await?;
+  let (role_default_li, db_acl_li) = load_org_acl_li_at(catalog, org_id, read_ts, budget).await?;
   for entry in role_default_li {
-    loaded.acl.role_default_li.push((tenant_id, entry));
+    loaded.acl.role_default_li.push((org_id, entry));
   }
   for entry in db_acl_li {
     loaded
       .acl
       .obj_acl_li
-      .push((tenant_id, DatabaseId::new(entry.obj_id), entry));
+      .push((org_id, DatabaseId::new(entry.obj_id), entry));
   }
   Ok((Some(loaded), read_ts))
 }

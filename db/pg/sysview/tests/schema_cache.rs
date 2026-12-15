@@ -1,6 +1,6 @@
 //! Schema-cache catalog coverage: time zones, row types, rules and arguments.
 
-use anydb_base::{DatabaseId, OwnedDatum, RoleId, SqlType, TenantId};
+use anydb_base::{DatabaseId, OrgId, OwnedDatum, RoleId, SqlType};
 use anydb_pg_binder::SchemaSnapshotExt;
 use anydb_pg_err::OidMap;
 use anydb_plan::SchemaSnapshot;
@@ -32,15 +32,15 @@ fn setup() -> (SnapshotSource, SysContext) {
   let mut source = SnapshotSource::from_snapshot(&snapshot);
   // A real catalog always records the defining SQL of a view; the offline
   // snapshot builder does not, so attach it for updatability and `ev_action`.
-  if let Some(view) = source.view_at(TenantId::new(1), DatabaseId::new(1), 0) {
+  if let Some(view) = source.view_at(OrgId::new(1), DatabaseId::new(1), 0) {
     source = source.with_view_definition(view.view_id, "SELECT id, name FROM public.orders");
   }
   let session = SessionAuth::database_scoped(
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(1),
     RoleId::new(10),
     "anydb",
-    "tenant_a",
+    "org_a",
     "alice",
   );
   (source, SysContext::new(session, 1_700_000_000, 4242))

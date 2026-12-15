@@ -17,11 +17,11 @@ use crate::{
 impl<B: KvClient> BridgeCtx<'_, B> {
   pub fn sys_context(&self, now_ts: i64) -> SysContext {
     let sys_auth = AnyDbSysviewSessionIdentity::database_scoped(
-      self.auth.tenant_id,
+      self.auth.org_id,
       self.auth.db_id,
       self.auth.role_id,
       self.auth.db_name.as_str(),
-      self.auth.tenant_name.as_str(),
+      self.auth.org_name.as_str(),
       self.auth.role_name.as_str(),
     )
     .with_scope(self.auth.scope)
@@ -51,7 +51,7 @@ impl<B: KvClient> BridgeCtx<'_, B> {
       .get_or_init(|| {
         build_usage_snapshot(
           self.engine,
-          self.auth.tenant_id,
+          self.auth.org_id,
           self.auth.db_id,
           self.pending_sql_cpu_us,
         )
@@ -79,7 +79,7 @@ impl<B: KvClient> BridgeCtx<'_, B> {
   /// Builds the lease-store callback of the current statement.
   pub(crate) fn advisory_call(&self) -> <EngineCtx<B> as EngineHooks>::Advisory {
     self.engine.advisory_call(
-      self.auth.tenant_id,
+      self.auth.org_id,
       self.auth.db_id,
       advisory_session_of(self.backend_pid),
       self.advisory_budget(),
@@ -236,7 +236,7 @@ pub(super) fn build_snapshot_source<B: KvClient>(
     .map(|table| (table.meta.table_id.get(), table.meta.pg_oid))
     .collect();
   let source = SnapshotSource::new(
-    auth.tenant_id,
+    auth.org_id,
     catalog.db_li.clone(),
     catalog.schema_li.clone(),
     catalog.table_li.clone(),
@@ -249,7 +249,7 @@ pub(super) fn build_snapshot_source<B: KvClient>(
     .map(|(grant, member)| (grant.to_string(), member.to_string()))
     .collect();
   let mut source = source.with_role_member_li(role_member_li);
-  for view in dir.view_li(auth.tenant_id, auth.db_id) {
+  for view in dir.view_li(auth.org_id, auth.db_id) {
     source = source.with_view_definition(view.meta.view_id, view.query_sql.clone());
   }
   let (ext_meta_li, avail_meta_li, ext_func_li, ext_installed_li) = {
@@ -257,7 +257,7 @@ pub(super) fn build_snapshot_source<B: KvClient>(
     let installed_li = engine
       .plugin
       .host
-      .installed_extension_li(&reg, auth.tenant_id, auth.db_id);
+      .installed_extension_li(&reg, auth.org_id, auth.db_id);
     let owner_oid = u32::try_from(auth.role_id.get()).unwrap_or(10);
     let ext_meta_li: Vec<ExtensionMeta> = installed_li
       .iter()
@@ -293,7 +293,7 @@ pub(super) fn build_snapshot_source<B: KvClient>(
   // settings, so those columns stay empty; PL/pgSQL parameters keep
   // `has_default`, which is enough for the `pronargdefaults` count.
   let mut routine_li: Vec<RoutineMeta> = Vec::new();
-  for routine in engine.tier2.sql_function_li(auth.tenant_id, auth.db_id) {
+  for routine in engine.tier2.sql_function_li(auth.org_id, auth.db_id) {
     let sig_text = routine.sig_text();
     let namespace_oid = schema_oid(&routine.schema);
     let arg_ty_li = routine.pg_arg_oid_li();
@@ -310,10 +310,10 @@ pub(super) fn build_snapshot_source<B: KvClient>(
       all_arg_ty_li.clear();
       arg_mode_li.clear();
     }
-    let mut execute_li = execute_grantee_li(engine, auth.tenant_id, auth.db_id, &sig_text);
+    let mut execute_li = execute_grantee_li(engine, auth.org_id, auth.db_id, &sig_text);
     if let Some(owner) = engine
       .tier2
-      .routine_owner_of(auth.tenant_id, auth.db_id, &sig_text)
+      .routine_owner_of(auth.org_id, auth.db_id, &sig_text)
       && !execute_li.contains(&owner)
     {
       execute_li.push(owner);
@@ -340,10 +340,7 @@ pub(super) fn build_snapshot_source<B: KvClient>(
       execute_grantee_li: execute_li,
     });
   }
-  for (sig, func) in engine
-    .tier2
-    .pl_function_entry_li(auth.tenant_id, auth.db_id)
-  {
+  for (sig, func) in engine.tier2.pl_function_entry_li(auth.org_id, auth.db_id) {
     let namespace_oid = schema_oid(&sig.schema);
     let arg_ty_li = sig
       .arg_ty_li
@@ -368,10 +365,10 @@ pub(super) fn build_snapshot_source<B: KvClient>(
     let retset = matches!(func.ret, RetKind::SetOfScalar | RetKind::Table);
     let rettype = pl_ret_oid_cached(&engine.tier2, &func.source, func.ret);
     let sig_text = sig.sig_text();
-    let mut execute_li = execute_grantee_li(engine, auth.tenant_id, auth.db_id, &sig_text);
+    let mut execute_li = execute_grantee_li(engine, auth.org_id, auth.db_id, &sig_text);
     if let Some(owner) = engine
       .tier2
-      .routine_owner_of(auth.tenant_id, auth.db_id, &sig_text)
+      .routine_owner_of(auth.org_id, auth.db_id, &sig_text)
       && !execute_li.contains(&owner)
     {
       execute_li.push(owner);
@@ -470,7 +467,7 @@ pub(super) fn build_snapshot_source<B: KvClient>(
   for table in &catalog.table_li {
     for (slot, route) in engine
       .tier2
-      .partition_child_li(auth.tenant_id, auth.db_id, table.meta.name.as_str())
+      .partition_child_li(auth.org_id, auth.db_id, table.meta.name.as_str())
       .iter()
       .enumerate()
     {
@@ -486,16 +483,16 @@ pub(super) fn build_snapshot_source<B: KvClient>(
   }
   let activity_li = engine.cluster_activity_all_li();
   let replication_li = engine.cluster_replication_li();
-  let mut tenant_name_map: HashMap<u64, String> = HashMap::new();
-  tenant_name_map.insert(auth.tenant_id.get(), auth.tenant_name.to_string());
-  for tenant_id in activity_li
+  let mut org_name_map: HashMap<u64, String> = HashMap::new();
+  org_name_map.insert(auth.org_id.get(), auth.org_name.to_string());
+  for org_id in activity_li
     .iter()
-    .map(|row| row.tenant_id)
-    .chain(replication_li.iter().map(|row| row.tenant_id))
+    .map(|row| row.org_id)
+    .chain(replication_li.iter().map(|row| row.org_id))
   {
-    if let Some(name) = dir.tenant_name(tenant_id) {
-      tenant_name_map
-        .entry(tenant_id.get())
+    if let Some(name) = dir.org_name(org_id) {
+      org_name_map
+        .entry(org_id.get())
         .or_insert_with(|| name.to_string());
     }
   }
@@ -505,7 +502,7 @@ pub(super) fn build_snapshot_source<B: KvClient>(
   {
     let acl = engine.catalog.acl.borrow();
     for table in &catalog.table_li {
-      for grant in acl.table_acl_grant_li(auth.tenant_id, auth.db_id, table.meta.table_id) {
+      for grant in acl.table_acl_grant_li(auth.org_id, auth.db_id, table.meta.table_id) {
         source.push_table_acl_grant(
           auth.db_id,
           table.meta.table_id,
@@ -519,12 +516,8 @@ pub(super) fn build_snapshot_source<B: KvClient>(
       }
     }
     for db in &catalog.db_li {
-      for grant in acl.obj_acl_grant_li(
-        auth.tenant_id,
-        db.db_id,
-        ObjAclKind::Database,
-        db.db_id.get(),
-      ) {
+      for grant in acl.obj_acl_grant_li(auth.org_id, db.db_id, ObjAclKind::Database, db.db_id.get())
+      {
         source.push_obj_acl_grant(
           db.db_id,
           ObjAclKind::Database.tag(),
@@ -538,7 +531,7 @@ pub(super) fn build_snapshot_source<B: KvClient>(
         );
       }
     }
-    for item in acl.db_obj_acl_li(auth.tenant_id, auth.db_id) {
+    for item in acl.db_obj_acl_li(auth.org_id, auth.db_id) {
       source.mark_obj_acl_explicit(auth.db_id, item.kind.tag(), item.obj_id);
       for grant in item.grant_li {
         source.push_obj_acl_grant(
@@ -554,10 +547,10 @@ pub(super) fn build_snapshot_source<B: KvClient>(
         );
       }
     }
-    for item in acl.db_obj_owner_li(auth.tenant_id, auth.db_id) {
+    for item in acl.db_obj_owner_li(auth.org_id, auth.db_id) {
       source.set_obj_owner(auth.db_id, item.kind.tag(), item.obj_id, item.owner_role_id);
     }
-    for item in acl.default_acl_entry_li(auth.tenant_id, auth.db_id) {
+    for item in acl.default_acl_entry_li(auth.org_id, auth.db_id) {
       source.push_default_acl(
         auth.db_id,
         DefaultAclMeta {
@@ -583,7 +576,7 @@ pub(super) fn build_snapshot_source<B: KvClient>(
     .with_routine_li(routine_li)
     .with_activity_li(activity_li)
     .with_replication_li(replication_li)
-    .with_tenant_name_map(tenant_name_map)
+    .with_org_name_map(org_name_map)
     .with_signal_li(Rc::clone(&engine.cluster.signal_li))
 }
 
@@ -594,13 +587,13 @@ pub(super) fn advisory_session_of(backend_pid: i32) -> u64 {
 
 pub(super) fn build_plugin_reg_for_query<B: KvClient>(
   engine: &EngineCtx<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   udf_eval: UdfHook<'_, B>,
   guc: &HashMap<String, String>,
 ) -> Rc<RefCell<PluginRegistry>> {
-  let scope = PluginScope::new(tenant_id, db_id);
-  let sql_li = engine.tier2.sql_function_li(tenant_id, db_id);
+  let scope = PluginScope::new(org_id, db_id);
+  let sql_li = engine.tier2.sql_function_li(org_id, db_id);
   // Always hand the query an isolated view: `set_limit` and `SetConfigOption`
   // mutate the registry of the call context, and a clone of the shared core
   // registry would let one session's GUC escape into sibling sessions.
@@ -609,7 +602,7 @@ pub(super) fn build_plugin_reg_for_query<B: KvClient>(
     merged.register_func(build_sql_udf_plugin_def(&routine, &udf_eval));
   }
   // Overlay this session's GUC values on the per-query copy. Plugins resolve
-  // GUCs through the registry, so a per-query copy keeps one tenant's values
+  // GUCs through the registry, so a per-query copy keeps one org's values
   // from escaping into the core-shared registry.
   for (key, value) in guc {
     merged.set_guc(key, value.clone());
@@ -667,11 +660,11 @@ pub(crate) fn build_sys_host_for_part<B: KvClient>(req: PartSysHostReq<'_, B>) -
   } = req;
   let source = build_snapshot_source(engine, auth, catalog);
   let sys_auth = AnyDbSysviewSessionIdentity::database_scoped(
-    auth.tenant_id,
+    auth.org_id,
     auth.db_id,
     auth.role_id,
     auth.db_name.as_str(),
-    auth.tenant_name.as_str(),
+    auth.org_name.as_str(),
     auth.role_name.as_str(),
   )
   .with_scope(auth.scope)
@@ -700,13 +693,13 @@ pub(crate) fn build_sys_host_for_part<B: KvClient>(req: PartSysHostReq<'_, B>) -
     Some(sink) => sys_ctx.with_guc_sink(Rc::clone(sink)),
     None => sys_ctx,
   };
-  let plugin_reg = build_plugin_reg_for_query(engine, auth.tenant_id, auth.db_id, udf_eval, guc);
+  let plugin_reg = build_plugin_reg_for_query(engine, auth.org_id, auth.db_id, udf_eval, guc);
   let mut provider = PgExecProvider::<TiKvClient, UnavailableAdvisory, UnavailableRefill>::base(
     PgSysViewProvider::new(sys_ctx, source),
     UnavailableAdvisory,
     UnavailableRefill,
   )
-  .with_acl_strict(engine.db_acl_strict(auth.tenant_id, auth.db_id));
+  .with_acl_strict(engine.db_acl_strict(auth.org_id, auth.db_id));
   // Plugin `set_config` calls inside a synchronous routine body stage through
   // the owning session exactly like executor-hosted calls.
   provider.guc_update_li = guc_update_li.clone();
@@ -738,7 +731,7 @@ pub(super) fn build_sys_host_with_pl<B: KvClient>(
   });
   let plugin_reg = build_plugin_reg_for_query(
     ctx.engine,
-    ctx.auth.tenant_id,
+    ctx.auth.org_id,
     ctx.auth.db_id,
     UdfHook::Strong(&udf_eval),
     ctx.guc,
@@ -753,7 +746,7 @@ pub(super) fn build_sys_host_with_pl<B: KvClient>(
     advisory_call,
     sequence_refill,
   )
-  .with_acl_strict(ctx.engine.db_acl_strict(ctx.auth.tenant_id, ctx.auth.db_id));
+  .with_acl_strict(ctx.engine.db_acl_strict(ctx.auth.org_id, ctx.auth.db_id));
   let host = SysEvalHost::new(provider)
     .with_plugin_reg(plugin_reg)
     .with_abort(ctx.abort.clone())

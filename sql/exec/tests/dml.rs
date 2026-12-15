@@ -10,8 +10,8 @@ use std::{
 
 use anydb_autoid::{AutoIdCfg, AutoIdKey, AutoIdKind, BoundedAutoIdCache, TiKvAutoIdStore};
 use anydb_base::{
-  AdaptiveWindow, ColId, DatabaseId, IndexId, LockStrength, OwnedDatum, RoleId, SchemaId, SqlType,
-  StorageTier, TableId, TenantId, TierPolicy, TierWritePolicy, TimeoutBudget,
+  AdaptiveWindow, ColId, DatabaseId, IndexId, LockStrength, OrgId, OwnedDatum, RoleId, SchemaId,
+  SqlType, StorageTier, TableId, TierPolicy, TierWritePolicy, TimeoutBudget,
 };
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_USER_OID, GeneratedKind, IndexMeta,
@@ -258,7 +258,7 @@ fn analyze_index_raw(count: i64, mask: u64, mcv: &[(&str, u64)]) -> Vec<u8> {
 
 fn table_meta() -> TableMeta {
   TableMeta {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(2),
     schema_id: SchemaId::new(3),
     table_id: TableId::new(4),

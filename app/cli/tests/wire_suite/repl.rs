@@ -7,7 +7,7 @@ use anydb_pg_net::Incoming;
 use super::mock::{Auth, StartupExpect, base_arg_li, listener, parse, serve, to_io};
 
 #[hio::test]
-async fn target_compound_user_drops_the_inherited_tenant() -> io::Result<()> {
+async fn target_compound_user_drops_the_inherited_org() -> io::Result<()> {
   let (listener, port) = listener()?;
   let server = async move {
     let Incoming::Conn(source) = listener.accept().await? else {
@@ -15,7 +15,7 @@ async fn target_compound_user_drops_the_inherited_tenant() -> io::Result<()> {
     };
     let source_expect = StartupExpect {
       user: "alice@acme",
-      tenant: Some("acme"),
+      org: Some("acme"),
       keyspace: None,
     };
     let source_task = hio::spawn_local(serve(
@@ -30,7 +30,7 @@ async fn target_compound_user_drops_the_inherited_tenant() -> io::Result<()> {
     };
     let target_expect = StartupExpect {
       user: "bob@other",
-      tenant: None,
+      org: None,
       keyspace: None,
     };
     serve(*target, Auth::Cleartext, None, None, Some(target_expect)).await?;
@@ -45,7 +45,7 @@ async fn target_compound_user_drops_the_inherited_tenant() -> io::Result<()> {
       port.to_string(),
       String::from("--user"),
       String::from("alice@acme"),
-      String::from("--tenant"),
+      String::from("--org"),
       String::from("acme"),
       String::from("--password"),
       String::from("secret"),

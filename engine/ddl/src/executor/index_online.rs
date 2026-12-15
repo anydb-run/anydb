@@ -358,7 +358,7 @@ impl<B: KvClient> DdlExecutor<B> {
     let lease = self
       .queue
       .try_table_lease(
-        meta.tenant_id.get(),
+        meta.org_id.get(),
         meta.db_id.get(),
         meta.table_id.get(),
         budget,
@@ -370,12 +370,12 @@ impl<B: KvClient> DdlExecutor<B> {
       let start_ts = self.backend().tso().await?;
       let raw_id = self
         .alloc
-        .next_ddl_job_id(meta.tenant_id, tso_physical_ms(start_ts), budget)
+        .next_ddl_job_id(meta.org_id, tso_physical_ms(start_ts), budget)
         .await?;
       let job_id = u64::try_from(raw_id).map_err(|_| Error::InvalidTable("DDL job id overflow"))?;
       let mut job = DdlJob::new(
         job_id,
-        meta.tenant_id.get(),
+        meta.org_id.get(),
         meta.db_id.get(),
         meta.schema_id.get(),
         meta.table_id.get(),

@@ -1,6 +1,6 @@
 use core::{cell::Cell, future::Future};
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
   Error, FieldExpireCond, HRandField, HRandFieldCfg, HScanCfg, HScanCursor, KeyValue, PhysDb,
@@ -30,8 +30,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   })
 }
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn db() -> DatabaseId {
@@ -53,7 +53,7 @@ fn fixture() -> Fixture {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster.clone(), codec);
-  let store = ValkeyStore::new(client, keyspace.clone(), tenant(), db())
+  let store = ValkeyStore::new(client, keyspace.clone(), org(), db())
     .unwrap()
     .with_clock(now_ms);
   Fixture {
@@ -65,7 +65,7 @@ fn fixture() -> Fixture {
 
 impl Fixture {
   fn version(&self, key: &[u8]) -> u64 {
-    let physical = self.keyspace.pack(&meta_key(tenant(), phys(), key));
+    let physical = self.keyspace.pack(&meta_key(org(), phys(), key));
     let raw = self
       .cluster
       .get_value(&physical, self.cluster.tso_one())
@@ -76,7 +76,7 @@ impl Fixture {
   fn row(&self, version: u64, field: &[u8]) -> Option<Vec<u8>> {
     let physical = self
       .keyspace
-      .pack(&hash_field_key(tenant(), phys(), version, field));
+      .pack(&hash_field_key(org(), phys(), version, field));
     self.cluster.get_value(&physical, self.cluster.tso_one())
   }
 }
@@ -632,7 +632,7 @@ fn hscan_region_split_and_stale_retry_keep_cursor_and_hlen() {
   let version = f.version(b"h");
   let split_key = f
     .keyspace
-    .pack(&hash_field_key(tenant(), phys(), version, b"f50"));
+    .pack(&hash_field_key(org(), phys(), version, b"f50"));
   assert!(f.cluster.split_region(&split_key).is_some());
   block_on(f.store.hpexpire(
     b"h",

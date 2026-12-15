@@ -1,4 +1,4 @@
-//! TLS upgrade and SNI tenant routing tests.
+//! TLS upgrade and SNI org routing tests.
 
 use anydb_mariadb_proto::AuthPlugin;
 use hio_cert::client::client_config_builder;
@@ -10,7 +10,7 @@ use crate::support::{
   snapshot::{DATABASE, Identity, PASSWORD, USER},
 };
 
-/// SNI host that routes to the test tenant.
+/// SNI host that routes to the test org.
 const HOST: &str = "acme.db.local";
 
 /// Builds one client configuration trusting `cert`.
@@ -33,7 +33,7 @@ fn opt() -> LoginOpt<'static> {
     password: PASSWORD,
     claim: None,
     claim_name: None,
-    tenant_attr: None,
+    org_attr: None,
     is_tls: true,
   }
 }

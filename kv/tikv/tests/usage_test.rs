@@ -46,7 +46,7 @@ fn internal_source_is_excluded() {
     assert!(is_internal(Some(source)));
     let mut usage = RpcUsage::default();
     usage.accumulate(Some(source), Some(&exec_detail()));
-    assert!(usage.is_zero(), "{source} must not reach a tenant bill");
+    assert!(usage.is_zero(), "{source} must not reach an org bill");
   }
   assert!(!is_internal(Some("external")));
   assert!(!is_internal(None));

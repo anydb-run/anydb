@@ -9,7 +9,7 @@ mod tier2_codec;
 mod txn;
 mod wire;
 
-use anydb_base::{DatabaseId, RoleId, SchemaId, TenantId, TimeoutBudget, Tso};
+use anydb_base::{DatabaseId, OrgId, RoleId, SchemaId, TimeoutBudget, Tso};
 use anydb_catalog::{Catalog, DatabaseMeta, EnumTypeMeta, MetaKind, MetaObject};
 use anydb_kv::KvClient;
 use anydb_plan::{PolicyMeta, SchemaMeta, rls::RlsPolicy};
@@ -25,7 +25,7 @@ use self::codec::{
 };
 pub(crate) use self::{
   acl::{
-    delete_obj_acl, delete_obj_owner, delete_table_acl_li, load_tenant_acl_li_at,
+    delete_obj_acl, delete_obj_owner, delete_table_acl_li, load_org_acl_li_at,
     persist_db_acl_strict, persist_default_acl, persist_obj_acl, persist_obj_owner,
     persist_role_default_role, persist_table_acl,
   },
@@ -53,7 +53,7 @@ use crate::{
 /// Address of one object-level catalog row.
 #[derive(Clone, Copy)]
 pub(crate) struct MetaKey {
-  pub tenant_id: TenantId,
+  pub org_id: OrgId,
   pub db_id: DatabaseId,
   pub schema_id: SchemaId,
   pub object_id: u64,
@@ -77,11 +77,11 @@ pub(crate) struct LoadedPolicy {
 /// Persisted stored routine `(schema_id, object_id, source, owner_role_id)`.
 pub(crate) type LoadedRoutine = (SchemaId, u64, String, Option<RoleId>);
 
-/// Decoded contents of exactly one `(tenant_id, db_id)` database.
+/// Decoded contents of exactly one `(org_id, db_id)` database.
 ///
 /// Loading is lazy and database-scoped: a core never enumerates the cluster to
 /// build this value, so one cold database cannot touch the caches of a peer
-/// tenant or database.
+/// org or database.
 pub(crate) struct LoadedDb {
   /// Database descriptor of the loaded scope.
   pub db: DatabaseMeta,
@@ -116,7 +116,7 @@ pub(crate) struct LoadedDb {
 
 pub(crate) fn meta_obj(key: MetaKey, name: &str, pg_oid: u32, payload: Vec<u8>) -> MetaObject {
   MetaObject {
-    tenant_id: key.tenant_id,
+    org_id: key.org_id,
     db_id: key.db_id,
     schema_id: key.schema_id,
     object_id: key.object_id,
@@ -129,13 +129,13 @@ pub(crate) fn meta_obj(key: MetaKey, name: &str, pg_oid: u32, payload: Vec<u8>) 
 
 pub(crate) async fn persist_schema_row<B: KvClient>(
   catalog: &Catalog<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   schema: &SchemaMeta,
   budget: TimeoutBudget,
 ) -> Result<()> {
   let obj = meta_obj(
     MetaKey {
-      tenant_id,
+      org_id,
       db_id: schema.db_id,
       schema_id: schema.schema_id,
       object_id: schema.schema_id.get(),
@@ -150,14 +150,14 @@ pub(crate) async fn persist_schema_row<B: KvClient>(
 
 pub(crate) async fn persist_view_row<B: KvClient>(
   catalog: &Catalog<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   entry: &ViewEntry,
   budget: TimeoutBudget,
 ) -> Result<()> {
   let obj = meta_obj(
     MetaKey {
-      tenant_id,
+      org_id,
       db_id,
       schema_id: entry.meta.schema_id,
       object_id: u64::from(entry.meta.view_id),
@@ -172,28 +172,28 @@ pub(crate) async fn persist_view_row<B: KvClient>(
 
 pub(crate) async fn delete_view_row<B: KvClient>(
   catalog: &Catalog<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   schema_id: SchemaId,
   view_id: u32,
   budget: TimeoutBudget,
 ) -> Result<()> {
   catalog
-    .delete_view(tenant_id, db_id, schema_id, u64::from(view_id), budget)
+    .delete_view(org_id, db_id, schema_id, u64::from(view_id), budget)
     .await?;
   Ok(())
 }
 
 pub(crate) async fn persist_sequence_row<B: KvClient>(
   catalog: &Catalog<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   entry: &SequenceEntry,
   budget: TimeoutBudget,
 ) -> Result<()> {
   let obj = meta_obj(
     MetaKey {
-      tenant_id,
+      org_id,
       db_id,
       schema_id: entry.meta.schema_id,
       object_id: u64::from(entry.meta.pg_oid.get()),
@@ -213,28 +213,28 @@ pub(crate) fn decode_sequence_entry(obj: &MetaObject) -> Result<SequenceEntry> {
 
 pub(crate) async fn delete_sequence_row<B: KvClient>(
   catalog: &Catalog<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   schema_id: SchemaId,
   pg_oid: u32,
   budget: TimeoutBudget,
 ) -> Result<()> {
   catalog
-    .delete_seq(tenant_id, db_id, schema_id, u64::from(pg_oid), budget)
+    .delete_seq(org_id, db_id, schema_id, u64::from(pg_oid), budget)
     .await?;
   Ok(())
 }
 
 pub(crate) async fn persist_enum_row<B: KvClient>(
   catalog: &Catalog<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   item: &EnumTypeMeta,
   budget: TimeoutBudget,
 ) -> Result<()> {
   let obj = meta_obj(
     MetaKey {
-      tenant_id,
+      org_id,
       db_id,
       schema_id: item.schema_id,
       object_id: u64::from(item.pg_oid),
@@ -249,14 +249,14 @@ pub(crate) async fn persist_enum_row<B: KvClient>(
 
 pub(crate) async fn delete_enum_row<B: KvClient>(
   catalog: &Catalog<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   schema_id: SchemaId,
   pg_oid: u32,
   budget: TimeoutBudget,
 ) -> Result<()> {
   catalog
-    .delete_enum(tenant_id, db_id, schema_id, u64::from(pg_oid), budget)
+    .delete_enum(org_id, db_id, schema_id, u64::from(pg_oid), budget)
     .await?;
   Ok(())
 }
@@ -280,14 +280,14 @@ pub(crate) async fn persist_policy_row<B: KvClient>(
 
 pub(crate) async fn delete_policy_row<B: KvClient>(
   catalog: &Catalog<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   schema_id: SchemaId,
   policy_id: u64,
   budget: TimeoutBudget,
 ) -> Result<()> {
   catalog
-    .delete_policy(tenant_id, db_id, schema_id, policy_id, budget)
+    .delete_policy(org_id, db_id, schema_id, policy_id, budget)
     .await?;
   Ok(())
 }
@@ -311,28 +311,28 @@ pub(crate) async fn persist_trigger_row<B: KvClient>(
 
 pub(crate) async fn delete_trigger_row<B: KvClient>(
   catalog: &Catalog<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   schema_id: SchemaId,
   trigger_id: u64,
   budget: TimeoutBudget,
 ) -> Result<()> {
   catalog
-    .delete_trigger(tenant_id, db_id, schema_id, trigger_id, budget)
+    .delete_trigger(org_id, db_id, schema_id, trigger_id, budget)
     .await?;
   Ok(())
 }
 
 pub(crate) async fn persist_publication_row<B: KvClient>(
   catalog: &Catalog<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   entry: &PublicationEntry,
   budget: TimeoutBudget,
 ) -> Result<()> {
   let obj = meta_obj(
     MetaKey {
-      tenant_id,
+      org_id,
       db_id,
       schema_id: DEFAULT_SCHEMA_ID,
       object_id: u64::from(entry.pg_oid),
@@ -347,33 +347,27 @@ pub(crate) async fn persist_publication_row<B: KvClient>(
 
 pub(crate) async fn delete_publication_row<B: KvClient>(
   catalog: &Catalog<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   pg_oid: u32,
   budget: TimeoutBudget,
 ) -> Result<()> {
   catalog
-    .delete_publication(
-      tenant_id,
-      db_id,
-      DEFAULT_SCHEMA_ID,
-      u64::from(pg_oid),
-      budget,
-    )
+    .delete_publication(org_id, db_id, DEFAULT_SCHEMA_ID, u64::from(pg_oid), budget)
     .await?;
   Ok(())
 }
 
 pub(crate) async fn persist_subscription_row<B: KvClient>(
   catalog: &Catalog<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   entry: &SubscriptionEntry,
   budget: TimeoutBudget,
 ) -> Result<()> {
   let obj = meta_obj(
     MetaKey {
-      tenant_id,
+      org_id,
       db_id,
       schema_id: DEFAULT_SCHEMA_ID,
       object_id: u64::from(entry.pg_oid),
@@ -388,19 +382,13 @@ pub(crate) async fn persist_subscription_row<B: KvClient>(
 
 pub(crate) async fn delete_subscription_row<B: KvClient>(
   catalog: &Catalog<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   pg_oid: u32,
   budget: TimeoutBudget,
 ) -> Result<()> {
   catalog
-    .delete_subscription(
-      tenant_id,
-      db_id,
-      DEFAULT_SCHEMA_ID,
-      u64::from(pg_oid),
-      budget,
-    )
+    .delete_subscription(org_id, db_id, DEFAULT_SCHEMA_ID, u64::from(pg_oid), budget)
     .await?;
   Ok(())
 }
@@ -408,14 +396,14 @@ pub(crate) async fn delete_subscription_row<B: KvClient>(
 /// Lists `(table_id, name, object_id)` of policies stored in one schema.
 pub(crate) async fn live_policy_li<B: KvClient>(
   catalog: &Catalog<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   schema_id: SchemaId,
   budget: TimeoutBudget,
 ) -> Result<Vec<(u64, String, u64)>> {
   let mut out = Vec::new();
   for obj in catalog
-    .list_policy_li(tenant_id, db_id, schema_id, budget)
+    .list_policy_li(org_id, db_id, schema_id, budget)
     .await?
   {
     let DecodedPolicy { policy_meta, .. } = decode_policy(&obj)?;
@@ -431,14 +419,14 @@ pub(crate) async fn live_policy_li<B: KvClient>(
 /// Lists `(table_id, name, object_id)` of triggers stored in one schema.
 pub(crate) async fn live_trigger_li<B: KvClient>(
   catalog: &Catalog<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   schema_id: SchemaId,
   budget: TimeoutBudget,
 ) -> Result<Vec<(u64, String, u64)>> {
   let mut out = Vec::new();
   for obj in catalog
-    .list_trigger_li(tenant_id, db_id, schema_id, budget)
+    .list_trigger_li(org_id, db_id, schema_id, budget)
     .await?
   {
     let DecodedTrigger { table_id, meta } = decode_trigger(&obj)?;
@@ -450,14 +438,14 @@ pub(crate) async fn live_trigger_li<B: KvClient>(
 /// Lists the names of extensions installed in one schema by any live node.
 pub(crate) async fn live_extension_name_li<B: KvClient>(
   catalog: &Catalog<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   schema_id: SchemaId,
   budget: TimeoutBudget,
 ) -> Result<Vec<String>> {
   let mut out = Vec::new();
   for obj in catalog
-    .list_extension_li(tenant_id, db_id, schema_id, budget)
+    .list_extension_li(org_id, db_id, schema_id, budget)
     .await?
   {
     if let DecodedExtPayload::Extension(ext) = decode_ext_payload(&obj)? {
@@ -474,13 +462,13 @@ pub(crate) async fn live_extension_name_li<B: KvClient>(
 /// target one.
 pub(crate) async fn live_extension_name_db_li<B: KvClient>(
   catalog: &Catalog<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   budget: TimeoutBudget,
 ) -> Result<Vec<String>> {
   let mut out = Vec::new();
   for obj in catalog
-    .list_meta_object_db_li(MetaKind::Extension, tenant_id, db_id, budget)
+    .list_meta_object_db_li(MetaKind::Extension, org_id, db_id, budget)
     .await?
   {
     if let DecodedExtPayload::Extension(ext) = decode_ext_payload(&obj)? {
@@ -493,13 +481,13 @@ pub(crate) async fn live_extension_name_db_li<B: KvClient>(
 /// Lists `(schema_id, object_id, record)` of extensions in one database.
 pub(crate) async fn live_extension_record_db_li<B: KvClient>(
   catalog: &Catalog<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   budget: TimeoutBudget,
 ) -> Result<Vec<(SchemaId, u64, PersistedExtension)>> {
   let mut out = Vec::new();
   for obj in catalog
-    .list_meta_object_db_li(MetaKind::Extension, tenant_id, db_id, budget)
+    .list_meta_object_db_li(MetaKind::Extension, org_id, db_id, budget)
     .await?
   {
     if let DecodedExtPayload::Extension(ext) = decode_ext_payload(&obj)? {
@@ -512,14 +500,14 @@ pub(crate) async fn live_extension_record_db_li<B: KvClient>(
 /// Lists `(name, object_id)` of C functions installed in one schema.
 pub(crate) async fn live_c_func_name_li<B: KvClient>(
   catalog: &Catalog<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   schema_id: SchemaId,
   budget: TimeoutBudget,
 ) -> Result<Vec<(String, u64)>> {
   let mut out = Vec::new();
   for obj in catalog
-    .list_extension_li(tenant_id, db_id, schema_id, budget)
+    .list_extension_li(org_id, db_id, schema_id, budget)
     .await?
   {
     if let DecodedExtPayload::CFunc(cf) = decode_ext_payload(&obj)? {
@@ -532,14 +520,14 @@ pub(crate) async fn live_c_func_name_li<B: KvClient>(
 /// Lists `(signature, object_id, owner_role_id)` of routines stored in one schema.
 pub(crate) async fn live_routine_sig_li<B: KvClient>(
   catalog: &Catalog<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   schema_id: SchemaId,
   budget: TimeoutBudget,
 ) -> Result<Vec<(String, u64, Option<RoleId>)>> {
   let mut out = Vec::new();
   for obj in catalog
-    .list_extension_li(tenant_id, db_id, schema_id, budget)
+    .list_extension_li(org_id, db_id, schema_id, budget)
     .await?
   {
     if let DecodedExtPayload::Routine { owner_role_id, .. } = decode_ext_payload(&obj)? {
@@ -551,7 +539,7 @@ pub(crate) async fn live_routine_sig_li<B: KvClient>(
 
 /// Builds the `SYS_META_EXT` row of one installed extension.
 pub(crate) fn extension_object(
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   schema_id: SchemaId,
   object_id: u64,
@@ -559,7 +547,7 @@ pub(crate) fn extension_object(
 ) -> MetaObject {
   meta_obj(
     MetaKey {
-      tenant_id,
+      org_id,
       db_id,
       schema_id,
       object_id,
@@ -603,14 +591,14 @@ pub(crate) fn routine_object(
 
 pub(crate) async fn delete_ext_row<B: KvClient>(
   catalog: &Catalog<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   schema_id: SchemaId,
   object_id: u64,
   budget: TimeoutBudget,
 ) -> Result<()> {
   catalog
-    .delete_extension(tenant_id, db_id, schema_id, object_id, budget)
+    .delete_extension(org_id, db_id, schema_id, object_id, budget)
     .await?;
   Ok(())
 }

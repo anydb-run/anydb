@@ -219,7 +219,7 @@ pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 ///
 /// The key comes from the operating-system CSPRNG: a clock- or pid-derived
 /// seed is predictable across concurrently started cores and would let one
-/// tenant forge another tenant's cancel secret.
+/// org forge another org's cancel secret.
 fn default_core_key() -> Result<[u8; CANCEL_KEY_LEN]> {
   let mut key = [0_u8; CANCEL_KEY_LEN];
   random_fill(&mut key)
@@ -432,8 +432,8 @@ impl CancelRegistry {
   /// # Errors
   ///
   /// Returns a state failure when the operating-system CSPRNG cannot produce
-  /// the per-process key; a zero key would let one tenant forge another
-  /// tenant's cancel secret, so the registry never falls back to one.
+  /// the per-process key; a zero key would let one org forge another
+  /// org's cancel secret, so the registry never falls back to one.
   pub fn new() -> Result<Self> {
     Ok(Self::with_key(default_core_key()?))
   }

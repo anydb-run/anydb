@@ -12,7 +12,7 @@ use anydb_base::{EngineKind, SchemaId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{MetaKind, MetaObject, meta_object_key};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_kv_mock::MockTiKvClient;
-use anydb_pg_engine::{EmbedSqlSession, PgTenantAuth};
+use anydb_pg_engine::{EmbedSqlSession, PgOrgAuth};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -22,8 +22,8 @@ use support::{SimEngine, mock_engine};
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 async fn login(
-  auth: &PgTenantAuth<MockTiKvClient>,
-  tenant: &str,
+  auth: &PgOrgAuth<MockTiKvClient>,
+  org: &str,
   role: &str,
   db: &str,
 ) -> Result<SessionIdentity, String> {
@@ -32,10 +32,10 @@ async fn login(
     engine: EngineKind::Pg,
     role_name: role,
     database_name: db,
-    tenant_hint: Some(tenant),
+    org_hint: Some(org),
     sni_host: None,
     is_tls: false,
-    default_tenant: Some(tenant),
+    default_org: Some(org),
   };
   auth
     .resolve_auth(&req, TimeoutBudget::empty(), &abort.token())
@@ -44,21 +44,16 @@ async fn login(
     .map_err(|err| format!("{err:?}"))
 }
 
-async fn login_err(
-  auth: &PgTenantAuth<MockTiKvClient>,
-  tenant: &str,
-  role: &str,
-  db: &str,
-) -> bool {
+async fn login_err(auth: &PgOrgAuth<MockTiKvClient>, org: &str, role: &str, db: &str) -> bool {
   let abort = AbortSource::new();
   let req = EngineLoginReq {
     engine: EngineKind::Pg,
     role_name: role,
     database_name: db,
-    tenant_hint: Some(tenant),
+    org_hint: Some(org),
     sni_host: None,
     is_tls: false,
-    default_tenant: Some(tenant),
+    default_org: Some(org),
   };
   auth
     .resolve_auth(&req, TimeoutBudget::empty(), &abort.token())
@@ -83,14 +78,14 @@ fn grant_option_delegation_revoke_grant_option_and_legacy_codec() -> TestResult 
   rt.block_on(async {
     let cfg = AnyDbConfig::default();
     let engine = Rc::new(mock_engine(&cfg)?);
-    let tenant_name = "t_grant_opt";
-    let (tenant, db, _) = engine
-      .seed(tenant_name, "main_db", "admin", TimeoutCeiling::default())
+    let org_name = "t_grant_opt";
+    let (org, db, _) = engine
+      .seed(org_name, "main_db", "admin", TimeoutCeiling::default())
       .await?;
-    let auth = PgTenantAuth::new(Rc::clone(&engine), 0, Some(tenant_name))?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(org_name))?;
     let mut admin = EmbedSqlSession::new(
       Rc::clone(&engine),
-      login(&auth, tenant_name, "admin", "main_db").await?,
+      login(&auth, org_name, "admin", "main_db").await?,
     );
     exec_all(
       &mut admin,
@@ -108,7 +103,7 @@ fn grant_option_delegation_revoke_grant_option_and_legacy_codec() -> TestResult 
 
     let mut alice = EmbedSqlSession::new(
       Rc::clone(&engine),
-      login(&auth, tenant_name, "alice", "main_db").await?,
+      login(&auth, org_name, "alice", "main_db").await?,
     );
     exec_all(
       &mut alice,
@@ -124,7 +119,7 @@ fn grant_option_delegation_revoke_grant_option_and_legacy_codec() -> TestResult 
 
     let mut bob = EmbedSqlSession::new(
       Rc::clone(&engine),
-      login(&auth, tenant_name, "bob", "main_db").await?,
+      login(&auth, org_name, "bob", "main_db").await?,
     );
     exec_all(&mut bob, "GRANT SELECT ON TABLE public.docs TO carol;").await?;
     assert_eq!(
@@ -133,7 +128,7 @@ fn grant_option_delegation_revoke_grant_option_and_legacy_codec() -> TestResult 
     );
     let mut carol = EmbedSqlSession::new(
       Rc::clone(&engine),
-      login(&auth, tenant_name, "carol", "main_db").await?,
+      login(&auth, org_name, "carol", "main_db").await?,
     );
     assert_eq!(
       cell_str(&mut carol, "SELECT body FROM public.docs WHERE id = 1;")
@@ -144,19 +139,19 @@ fn grant_option_delegation_revoke_grant_option_and_legacy_codec() -> TestResult 
 
     // Reload on a second core and verify grant_option survived persistence.
     let node_b = Rc::new(engine.clone_core(&cfg)?);
-    node_b.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
+    node_b.mark_db_stale(org.org_id, db.db_id, 0, None);
     node_b
-      .ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
       .await?;
-    let auth_b = PgTenantAuth::new(Rc::clone(&node_b), 1, Some(tenant_name))?;
+    let auth_b = PgOrgAuth::new(Rc::clone(&node_b), 1, Some(org_name))?;
     let mut bob_b = EmbedSqlSession::new(
       Rc::clone(&node_b),
-      login(&auth_b, tenant_name, "bob", "main_db").await?,
+      login(&auth_b, org_name, "bob", "main_db").await?,
     );
     exec_all(&mut bob_b, "GRANT SELECT ON TABLE public.docs TO dave;").await?;
     let mut dave_b = EmbedSqlSession::new(
       Rc::clone(&node_b),
-      login(&auth_b, tenant_name, "dave", "main_db").await?,
+      login(&auth_b, org_name, "dave", "main_db").await?,
     );
     assert_eq!(
       cell_str(&mut dave_b, "SELECT body FROM public.docs WHERE id = 1;")
@@ -193,20 +188,20 @@ fn grant_option_delegation_revoke_grant_option_and_legacy_codec() -> TestResult 
       .probe()
       .dir
       .borrow()
-      .table(tenant.tenant_id, db.db_id, "legacy_t")
+      .table(org.org_id, db.db_id, "legacy_t")
       .ok_or("missing legacy_t")?
       .meta
       .table_id;
-    let dave_id = login(&auth, tenant_name, "dave", "main_db").await?.role_id;
+    let dave_id = login(&auth, org_name, "dave", "main_db").await?.role_id;
     let raw_key = meta_object_key(
       MetaKind::Extension.table_id(),
-      tenant.tenant_id.get(),
+      org.org_id.get(),
       db.db_id.get(),
       0,
       legacy_tid.get(),
     );
     let obj = MetaObject {
-      tenant_id: tenant.tenant_id,
+      org_id: org.org_id,
       db_id: db.db_id,
       schema_id: SchemaId::new(0),
       object_id: legacy_tid.get(),
@@ -222,14 +217,14 @@ fn grant_option_delegation_revoke_grant_option_and_legacy_codec() -> TestResult 
       .await?;
 
     let node_c = Rc::new(engine.clone_core(&cfg)?);
-    node_c.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
+    node_c.mark_db_stale(org.org_id, db.db_id, 0, None);
     node_c
-      .ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
       .await?;
-    let auth_c = PgTenantAuth::new(Rc::clone(&node_c), 2, Some(tenant_name))?;
+    let auth_c = PgOrgAuth::new(Rc::clone(&node_c), 2, Some(org_name))?;
     let mut dave_c = EmbedSqlSession::new(
       Rc::clone(&node_c),
-      login(&auth_c, tenant_name, "dave", "main_db").await?,
+      login(&auth_c, org_name, "dave", "main_db").await?,
     );
     assert_eq!(
       cell_str(
@@ -251,14 +246,14 @@ fn multi_database_acl_and_create_schema() -> TestResult {
   rt.block_on(async {
     let cfg = AnyDbConfig::default();
     let engine = Rc::new(mock_engine(&cfg)?);
-    let tenant_name = "t_multidb";
-    let (tenant, ..) = engine
-      .seed(tenant_name, "db_a", "admin", TimeoutCeiling::default())
+    let org_name = "t_multidb";
+    let (org, ..) = engine
+      .seed(org_name, "db_a", "admin", TimeoutCeiling::default())
       .await?;
-    let auth = PgTenantAuth::new(Rc::clone(&engine), 0, Some(tenant_name))?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(org_name))?;
     let mut admin = EmbedSqlSession::new(
       Rc::clone(&engine),
-      login(&auth, tenant_name, "admin", "db_a").await?,
+      login(&auth, org_name, "admin", "db_a").await?,
     );
     exec_all(
       &mut admin,
@@ -272,11 +267,11 @@ fn multi_database_acl_and_create_schema() -> TestResult {
     .await?;
     let mut scoped_a = EmbedSqlSession::new(
       Rc::clone(&engine),
-      login(&auth, tenant_name, "scoped", "db_a").await?,
+      login(&auth, org_name, "scoped", "db_a").await?,
     );
     let mut scoped_b = EmbedSqlSession::new(
       Rc::clone(&engine),
-      login(&auth, tenant_name, "scoped", "db_b").await?,
+      login(&auth, org_name, "scoped", "db_b").await?,
     );
     assert_eq!(
       exec_err(&mut scoped_a, "CREATE SCHEMA denied_s;").await?,
@@ -285,15 +280,15 @@ fn multi_database_acl_and_create_schema() -> TestResult {
     exec_all(&mut scoped_b, "CREATE SCHEMA allowed_s;").await?;
 
     exec_all(&mut admin, "REVOKE CONNECT ON DATABASE db_a FROM scoped;").await?;
-    assert!(login_err(&auth, tenant_name, "scoped", "db_a").await);
-    let _ = login(&auth, tenant_name, "scoped", "db_b").await?;
+    assert!(login_err(&auth, org_name, "scoped", "db_a").await);
+    let _ = login(&auth, org_name, "scoped", "db_b").await?;
 
     // Verify multi-DB grants survive a fresh core reload.
     let node_b = Rc::new(engine.clone_core(&cfg)?);
-    let auth_b = PgTenantAuth::new(Rc::clone(&node_b), 1, Some(tenant_name))?;
-    assert!(login_err(&auth_b, tenant_name, "scoped", "db_a").await);
-    let _ = login(&auth_b, tenant_name, "scoped", "db_b").await?;
-    let _ = tenant;
+    let auth_b = PgOrgAuth::new(Rc::clone(&node_b), 1, Some(org_name))?;
+    assert!(login_err(&auth_b, org_name, "scoped", "db_a").await);
+    let _ = login(&auth_b, org_name, "scoped", "db_b").await?;
+    let _ = org;
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -305,14 +300,14 @@ fn view_matview_sequence_schema_type_acl_and_owner_to_persistence() -> TestResul
   rt.block_on(async {
     let cfg = AnyDbConfig::default();
     let engine = Rc::new(mock_engine(&cfg)?);
-    let tenant_name = "t_multi_obj";
-    let (tenant, db, _) = engine
-      .seed(tenant_name, "main_db", "admin", TimeoutCeiling::default())
+    let org_name = "t_multi_obj";
+    let (org, db, _) = engine
+      .seed(org_name, "main_db", "admin", TimeoutCeiling::default())
       .await?;
-    let auth = PgTenantAuth::new(Rc::clone(&engine), 0, Some(tenant_name))?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(org_name))?;
     let mut admin = EmbedSqlSession::new(
       Rc::clone(&engine),
-      login(&auth, tenant_name, "admin", "main_db").await?,
+      login(&auth, org_name, "admin", "main_db").await?,
     );
     exec_all(
       &mut admin,
@@ -328,7 +323,7 @@ fn view_matview_sequence_schema_type_acl_and_owner_to_persistence() -> TestResul
 
     let mut alice = EmbedSqlSession::new(
       Rc::clone(&engine),
-      login(&auth, tenant_name, "alice", "main_db").await?,
+      login(&auth, org_name, "alice", "main_db").await?,
     );
     exec_all(
       &mut alice,
@@ -347,7 +342,7 @@ fn view_matview_sequence_schema_type_acl_and_owner_to_persistence() -> TestResul
 
     let mut bob = EmbedSqlSession::new(
       Rc::clone(&engine),
-      login(&auth, tenant_name, "bob", "main_db").await?,
+      login(&auth, org_name, "bob", "main_db").await?,
     );
     // Schema `USAGE`, view `SELECT`, matview `SELECT`, and sequence `USAGE` all block `bob`.
     for denied in [
@@ -405,7 +400,7 @@ fn view_matview_sequence_schema_type_acl_and_owner_to_persistence() -> TestResul
     .await?;
     let mut carol = EmbedSqlSession::new(
       Rc::clone(&engine),
-      login(&auth, tenant_name, "carol", "main_db").await?,
+      login(&auth, org_name, "carol", "main_db").await?,
     );
     assert_eq!(
       cell_str(&mut carol, "SELECT label FROM app_s.v_items WHERE id = 1;")
@@ -435,14 +430,14 @@ fn view_matview_sequence_schema_type_acl_and_owner_to_persistence() -> TestResul
     .await?;
 
     let node_b = Rc::new(engine.clone_core(&cfg)?);
-    node_b.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
+    node_b.mark_db_stale(org.org_id, db.db_id, 0, None);
     node_b
-      .ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
       .await?;
-    let auth_b = PgTenantAuth::new(Rc::clone(&node_b), 1, Some(tenant_name))?;
+    let auth_b = PgOrgAuth::new(Rc::clone(&node_b), 1, Some(org_name))?;
     let mut bob_b = EmbedSqlSession::new(
       Rc::clone(&node_b),
-      login(&auth_b, tenant_name, "bob", "main_db").await?,
+      login(&auth_b, org_name, "bob", "main_db").await?,
     );
     exec_all(
       &mut bob_b,
@@ -464,7 +459,7 @@ fn view_matview_sequence_schema_type_acl_and_owner_to_persistence() -> TestResul
     // `REASSIGN OWNED BY bob TO carol` moves object owners cleanly; `bob` loses DDL rights.
     let mut admin_b = EmbedSqlSession::new(
       Rc::clone(&node_b),
-      login(&auth_b, tenant_name, "admin", "main_db").await?,
+      login(&auth_b, org_name, "admin", "main_db").await?,
     );
     exec_all(&mut admin_b, "REASSIGN OWNED BY bob TO carol;").await?;
     assert_eq!(
@@ -473,7 +468,7 @@ fn view_matview_sequence_schema_type_acl_and_owner_to_persistence() -> TestResul
     );
     let mut carol_b = EmbedSqlSession::new(
       Rc::clone(&node_b),
-      login(&auth_b, tenant_name, "carol", "main_db").await?,
+      login(&auth_b, org_name, "carol", "main_db").await?,
     );
     exec_all(&mut carol_b, "ALTER TYPE app_s.color ADD VALUE 'gold';").await?;
     Ok::<(), Box<dyn error::Error>>(())

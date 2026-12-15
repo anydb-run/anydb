@@ -1,6 +1,6 @@
 use core::{cell::Cell, future::Future, slice::from_ref};
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
   Error, GEO_LAT_MAX, GEO_LAT_MIN, GEO_LON_MAX, GEO_LON_MIN, GeoAddCfg, GeoItem, GeoUnit, SetCfg,
@@ -26,8 +26,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   })
 }
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn db() -> DatabaseId {
@@ -39,7 +39,7 @@ fn store() -> ValkeyStore<MockTiKvClient> {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster, codec);
-  ValkeyStore::new(client, keyspace, tenant(), db())
+  ValkeyStore::new(client, keyspace, org(), db())
     .unwrap()
     .with_clock(now_ms)
 }

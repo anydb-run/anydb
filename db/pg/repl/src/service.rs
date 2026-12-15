@@ -60,12 +60,12 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
 
   /// Deletes one slot row and its snapshot without the liveness check.
   async fn delete_slot_row(&mut self, name: &str) -> Result<()> {
-    let key = slot_key(self.cfg.tenant_id.get(), self.cfg.db_id.get(), name);
+    let key = slot_key(self.cfg.org_id.get(), self.cfg.db_id.get(), name);
     let Some(raw) = self.backend.get(&key).await? else {
       return Ok(());
     };
     let state = SlotState::decode(&raw)?;
-    let snapshot = snapshot_key(self.cfg.tenant_id.get(), self.cfg.db_id.get(), name);
+    let snapshot = snapshot_key(self.cfg.org_id.get(), self.cfg.db_id.get(), name);
     let write_li = [
       ReplWrite::Delete { key: key.clone() },
       ReplWrite::Delete { key: snapshot },
@@ -105,7 +105,7 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
   /// Callers that delete the slot guard their CAS on this raw value, so the
   /// liveness decision and the commit compare the same version.
   async fn load_slot_raw(&mut self, name: &str) -> Result<(SlotState, Vec<u8>)> {
-    let key = slot_key(self.cfg.tenant_id.get(), self.cfg.db_id.get(), name);
+    let key = slot_key(self.cfg.org_id.get(), self.cfg.db_id.get(), name);
     let Some(raw) = self.backend.get(&key).await? else {
       return Err(Error::SlotMissing(name.to_owned()));
     };
@@ -159,7 +159,7 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
       SnapshotAction::Nothing => 0,
       SnapshotAction::Use | SnapshotAction::Export => tso,
     };
-    let key = slot_key(self.cfg.tenant_id.get(), self.cfg.db_id.get(), name);
+    let key = slot_key(self.cfg.org_id.get(), self.cfg.db_id.get(), name);
     let mut state = SlotState::new(name, req.plugin.as_ref(), LsnTsoCodec::end_lsn(tso));
     state.acquire(self.cfg.owner_id, now_ms, self.cfg.lease_ttl_ms)?;
     // Creation only assigns the first epoch; the lease stays free so another
@@ -186,7 +186,7 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
     }];
     if let Some(record) = &snapshot {
       write_li.push(ReplWrite::Put {
-        key: snapshot_key(self.cfg.tenant_id.get(), self.cfg.db_id.get(), name),
+        key: snapshot_key(self.cfg.org_id.get(), self.cfg.db_id.get(), name),
         value: record.encode(),
       });
     }
@@ -215,10 +215,10 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
         // failed guard install cannot orphan them.
         let rollback_li = [
           ReplWrite::Delete {
-            key: slot_key(self.cfg.tenant_id.get(), self.cfg.db_id.get(), name),
+            key: slot_key(self.cfg.org_id.get(), self.cfg.db_id.get(), name),
           },
           ReplWrite::Delete {
-            key: snapshot_key(self.cfg.tenant_id.get(), self.cfg.db_id.get(), name),
+            key: snapshot_key(self.cfg.org_id.get(), self.cfg.db_id.get(), name),
           },
         ];
         let _ = self.backend.write_atomic(&[], &rollback_li).await;
@@ -260,8 +260,8 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
     if state.is_live(tso_physical_ms(tso)) {
       return Err(Error::SlotInUse(state.name.clone()));
     }
-    let key = slot_key(self.cfg.tenant_id.get(), self.cfg.db_id.get(), name);
-    let snapshot = snapshot_key(self.cfg.tenant_id.get(), self.cfg.db_id.get(), name);
+    let key = slot_key(self.cfg.org_id.get(), self.cfg.db_id.get(), name);
+    let snapshot = snapshot_key(self.cfg.org_id.get(), self.cfg.db_id.get(), name);
     let write_li = [
       ReplWrite::Delete { key: key.clone() },
       ReplWrite::Delete {
@@ -319,7 +319,7 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
     } else {
       LsnTsoCodec::lsn_to_commit_ts(req.start_lsn)?
     };
-    let key = slot_key(self.cfg.tenant_id.get(), self.cfg.db_id.get(), name);
+    let key = slot_key(self.cfg.org_id.get(), self.cfg.db_id.get(), name);
     let mut acquired = None;
     for _ in 0..LEASE_ATTEMPT_CNT {
       let mut state = self.load_slot(name).await?;
@@ -416,7 +416,7 @@ impl<B: ReplBackend + 'static> ReplHandlerSpi for PgReplService<B> {
     if !session.can_replicate && !session.is_superuser {
       return Err(Box::new(PgDiag::from(Error::PermissionDenied)));
     }
-    if session.tenant_id != self.cfg.tenant_id || session.db_id != self.cfg.db_id {
+    if session.org_id != self.cfg.org_id || session.db_id != self.cfg.db_id {
       return Err(Box::new(PgDiag::from(Error::PermissionDenied)));
     }
     match parse(cmd).map_err(|err| Box::new(PgDiag::from(err)))? {

@@ -1,6 +1,6 @@
 //! Regression tests for the ACL command catalogue and password resets.
 
-use anydb_base::{AuthCredential, RoleId, TenantId};
+use anydb_base::{AuthCredential, OrgId, RoleId};
 mod support;
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_server::{AclPolicy, SessionControl, ValkeySession};
@@ -146,7 +146,7 @@ fn resetpass_on_a_resident_role_disables_password_login() {
     text(&out)
   );
 
-  // Before the fix this login inherited the resident `SYS_TENANT_ROLE`
+  // Before the fix this login inherited the resident `SYS_ORG_ROLE`
   // verifier and succeeded with the old password.
   let mut old_login = session(2);
   let (out, _) = run(&server, &mut old_login, &["AUTH", "alice@acme", "secret"]);
@@ -203,10 +203,10 @@ fn acl_channel_clauses_and_getuser_render_match_valkey() {
   let all_again = policy(&[b"resetchannels", b"allchannels"]);
   assert!(all_again.allows_channel(b"anything"));
 
-  let tenant = TenantId::new(1);
+  let org = OrgId::new(1);
   let role = RoleId::new(2);
   let cred = AuthCredential::None;
-  let rec_li = restricted.record_li(tenant, role, &cred);
+  let rec_li = restricted.record_li(org, role, &cred);
   let decoded = AclPolicy::try_from_record_li(&rec_li).expect("roundtrip channel ACL");
   assert_eq!(decoded, restricted);
 

@@ -192,17 +192,17 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
 
   /// Builds one set membership row key.
   pub(crate) fn set_data_key_of(&self, version: u64, member: &[u8]) -> Vec<u8> {
-    set_data_key(self.tenant_id, self.phys_db.get(), version, member)
+    set_data_key(self.org_id, self.phys_db.get(), version, member)
   }
 
   /// Builds one set reverse slot-position index row key.
   pub(crate) fn set_index_key_of(&self, version: u64, slot: u8, pos: u64) -> Vec<u8> {
-    set_index_key(self.tenant_id, self.phys_db.get(), version, slot, pos)
+    set_index_key(self.org_id, self.phys_db.get(), version, slot, pos)
   }
 
   /// Builds one set per-slot cardinality row key.
   pub(crate) fn set_slot_len_key_of(&self, version: u64, slot: u8) -> Vec<u8> {
-    set_slot_len_key(self.tenant_id, self.phys_db.get(), version, slot)
+    set_slot_len_key(self.org_id, self.phys_db.get(), version, slot)
   }
 
   /// Loads the metadata of an `*STORE` destination without a type check.
@@ -226,8 +226,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   /// Builds the half-open membership range of one set version.
   pub(crate) fn set_data_range(&self, version: u64) -> (Vec<u8>, Vec<u8>) {
     (
-      set_data_start(self.tenant_id, self.phys_db.get(), version),
-      set_data_end(self.tenant_id, self.phys_db.get(), version),
+      set_data_start(self.org_id, self.phys_db.get(), version),
+      set_data_end(self.org_id, self.phys_db.get(), version),
     )
   }
 

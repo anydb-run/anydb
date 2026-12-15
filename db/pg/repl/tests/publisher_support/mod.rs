@@ -4,7 +4,7 @@ use core::{cell::RefCell, num::NonZeroU32};
 use std::{collections::VecDeque, rc::Rc};
 
 use anydb_base::{
-  ColId, DatabaseId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId, TierPolicy,
+  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, ConstraintKind, ConstraintMeta, ReplicaIdentity, TableMeta};
 use anydb_kv::{CdcEvent, CdcOp};
@@ -173,7 +173,7 @@ impl ReplBackend for MockBackend {
 pub fn table_meta(scope_id: Option<u64>) -> TableMeta {
   let id = ColId::new(1);
   TableMeta {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(1),
     schema_id: SchemaId::new(1),
     table_id: TableId::new(1),
@@ -245,7 +245,7 @@ pub fn row_value(value_li: &[(ColId, OwnedDatum)]) -> Vec<u8> {
 }
 
 pub fn config() -> ReplConfig {
-  ReplConfig::new(TenantId::new(1), DatabaseId::new(1), "app")
+  ReplConfig::new(OrgId::new(1), DatabaseId::new(1), "app")
 }
 
 pub fn cdc_event(

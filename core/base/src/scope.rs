@@ -2,7 +2,7 @@
 //!
 //! TiKV API v2 reserves the leading `b'x'` byte plus a 24-bit big-endian
 //! `keyspace_id` (`0..=0x00FF_FFFF`, 4 bytes total) for cluster-level isolation.
-//! Unlimited `u64` tenants, databases and schemas live *inside* that root scope
+//! Unlimited `u64` orgs, databases and schemas live *inside* that root scope
 //! via physical table IDs (Mode B) or comparable `_scope_id` handles (Mode A).
 
 use core::ops::Deref;
@@ -13,7 +13,7 @@ use crate::{
   engine::{DEFAULT_KEYSPACE_PREFIX, MAX_KEYSPACE_NAME_LEN},
   error::{Error, Result},
   hash::{biject64, unbiject64},
-  id::TenantId,
+  id::OrgId,
 };
 
 /// API v2 keyspace marker byte defined by TiKV (`components/api_version`).
@@ -199,51 +199,51 @@ pub const VALKEY_VERSION_TAG: u8 = b'V';
 /// Exclusive end tag used when a version cannot increment.
 pub const VALKEY_VERSION_END_TAG: u8 = b'W';
 
-/// Encoded width of the `v{tenant}{space}{database}` head.
+/// Encoded width of the `v{org}{space}{database}` head.
 pub const VALKEY_DB_HEAD_LEN: usize = 1 + 8 + 1 + 8;
 
-/// Encoded width of the `v{tenant}` prefix.
-pub const VALKEY_TENANT_PREFIX_LEN: usize = 1 + 8;
+/// Encoded width of the `v{org}` prefix.
+pub const VALKEY_ORG_PREFIX_LEN: usize = 1 + 8;
 
-/// Encoded width of `v{tenant}{space}{database}V{version}`.
+/// Encoded width of `v{org}{space}{database}V{version}`.
 pub const VALKEY_VERSION_START_LEN: usize = VALKEY_DB_HEAD_LEN + 1 + 8;
 
-/// Builds the `v{tenant}{space}{database}` head shared by every row of one
+/// Builds the `v{org}{space}{database}` head shared by every row of one
 /// physical database.
-pub fn valkey_db_head(tenant_id: TenantId, space: u8, db_id: u64) -> Vec<u8> {
+pub fn valkey_db_head(org_id: OrgId, space: u8, db_id: u64) -> Vec<u8> {
   let mut out = Vec::with_capacity(VALKEY_DB_HEAD_LEN);
   out.push(VALKEY_PREFIX);
-  out.extend_from_slice(&tenant_id.get().to_be_bytes());
+  out.extend_from_slice(&org_id.get().to_be_bytes());
   out.push(space);
   out.extend_from_slice(&db_id.to_be_bytes());
   out
 }
 
-/// Builds the half-open `[v{tenant}, v{tenant + 1})` tenant namespace.
-pub fn valkey_tenant_bounds(tenant_id: TenantId) -> (Vec<u8>, Vec<u8>) {
-  let mut start = Vec::with_capacity(VALKEY_TENANT_PREFIX_LEN);
+/// Builds the half-open `[v{org}, v{org + 1})` org namespace.
+pub fn valkey_org_bounds(org_id: OrgId) -> (Vec<u8>, Vec<u8>) {
+  let mut start = Vec::with_capacity(VALKEY_ORG_PREFIX_LEN);
   start.push(VALKEY_PREFIX);
-  start.extend_from_slice(&tenant_id.get().to_be_bytes());
-  let end = if tenant_id.get() == u64::MAX {
+  start.extend_from_slice(&org_id.get().to_be_bytes());
+  let end = if org_id.get() == u64::MAX {
     vec![VALKEY_PREFIX + 1]
   } else {
-    let mut end = Vec::with_capacity(VALKEY_TENANT_PREFIX_LEN);
+    let mut end = Vec::with_capacity(VALKEY_ORG_PREFIX_LEN);
     end.push(VALKEY_PREFIX);
-    end.extend_from_slice(&(tenant_id.get() + 1).to_be_bytes());
+    end.extend_from_slice(&(org_id.get() + 1).to_be_bytes());
     end
   };
   (start, end)
 }
 
 /// Builds the half-open interval covering one physical database.
-pub fn valkey_db_bounds(tenant_id: TenantId, space: u8, db_id: u64) -> (Vec<u8>, Vec<u8>) {
-  let start = valkey_db_head(tenant_id, space, db_id);
+pub fn valkey_db_bounds(org_id: OrgId, space: u8, db_id: u64) -> (Vec<u8>, Vec<u8>) {
+  let start = valkey_db_head(org_id, space, db_id);
   let end = if db_id < u64::MAX {
-    valkey_db_head(tenant_id, space, db_id + 1)
+    valkey_db_head(org_id, space, db_id + 1)
   } else if space < u8::MAX {
-    valkey_db_head(tenant_id, space + 1, 0)
+    valkey_db_head(org_id, space + 1, 0)
   } else {
-    valkey_tenant_bounds(tenant_id).1
+    valkey_org_bounds(org_id).1
   };
   (start, end)
 }
@@ -255,7 +255,7 @@ pub fn valkey_db_bounds(tenant_id: TenantId, space: u8, db_id: u64) -> (Vec<u8>,
 /// the offset themselves. The version is encoded through [`biject64`] exactly
 /// like `db/valkey/store`, so the physical interval always matches the rows.
 pub fn valkey_version_bounds(
-  tenant_id: TenantId,
+  org_id: OrgId,
   space: u8,
   db_id: u64,
   version: u64,
@@ -265,11 +265,11 @@ pub fn valkey_version_bounds(
   // same key, otherwise a GC range would miss the rows it owns.
   let key = biject64(version);
 
-  let mut start = valkey_db_head(tenant_id, space, db_id);
+  let mut start = valkey_db_head(org_id, space, db_id);
   start.push(VALKEY_VERSION_TAG);
   start.extend_from_slice(&key.to_be_bytes());
 
-  let mut end = valkey_db_head(tenant_id, space, db_id);
+  let mut end = valkey_db_head(org_id, space, db_id);
   if key == u64::MAX {
     end.push(VALKEY_VERSION_END_TAG);
   } else {
@@ -279,16 +279,16 @@ pub fn valkey_version_bounds(
   (start, end)
 }
 
-/// Whether `[start, end)` is exactly one tenant namespace.
-pub fn is_valkey_tenant_bounds(start: &[u8], end: &[u8]) -> bool {
-  if start.len() != VALKEY_TENANT_PREFIX_LEN || start[0] != VALKEY_PREFIX {
+/// Whether `[start, end)` is exactly one org namespace.
+pub fn is_valkey_org_bounds(start: &[u8], end: &[u8]) -> bool {
+  if start.len() != VALKEY_ORG_PREFIX_LEN || start[0] != VALKEY_PREFIX {
     return false;
   }
-  let tenant = be_u64(&start[1..VALKEY_TENANT_PREFIX_LEN]);
-  if tenant == 0 {
+  let org = be_u64(&start[1..VALKEY_ORG_PREFIX_LEN]);
+  if org == 0 {
     return false;
   }
-  let want = valkey_tenant_bounds(TenantId::new(tenant));
+  let want = valkey_org_bounds(OrgId::new(org));
   want.0 == start && want.1 == end
 }
 
@@ -297,14 +297,14 @@ pub fn is_valkey_db_bounds(start: &[u8], end: &[u8]) -> bool {
   if start.len() != VALKEY_DB_HEAD_LEN || start[0] != VALKEY_PREFIX {
     return false;
   }
-  let tenant = be_u64(&start[1..VALKEY_TENANT_PREFIX_LEN]);
-  if tenant == 0 {
+  let org = be_u64(&start[1..VALKEY_ORG_PREFIX_LEN]);
+  if org == 0 {
     return false;
   }
   let want = valkey_db_bounds(
-    TenantId::new(tenant),
-    start[VALKEY_TENANT_PREFIX_LEN],
-    be_u64(&start[VALKEY_TENANT_PREFIX_LEN + 1..VALKEY_DB_HEAD_LEN]),
+    OrgId::new(org),
+    start[VALKEY_ORG_PREFIX_LEN],
+    be_u64(&start[VALKEY_ORG_PREFIX_LEN + 1..VALKEY_DB_HEAD_LEN]),
   );
   want.0 == start && want.1 == end
 }
@@ -317,14 +317,14 @@ pub fn is_valkey_version_bounds(start: &[u8], end: &[u8]) -> bool {
   {
     return false;
   }
-  let tenant = be_u64(&start[1..VALKEY_TENANT_PREFIX_LEN]);
-  if tenant == 0 {
+  let org = be_u64(&start[1..VALKEY_ORG_PREFIX_LEN]);
+  if org == 0 {
     return false;
   }
   let want = valkey_version_bounds(
-    TenantId::new(tenant),
-    start[VALKEY_TENANT_PREFIX_LEN],
-    be_u64(&start[VALKEY_TENANT_PREFIX_LEN + 1..VALKEY_DB_HEAD_LEN]),
+    OrgId::new(org),
+    start[VALKEY_ORG_PREFIX_LEN],
+    be_u64(&start[VALKEY_ORG_PREFIX_LEN + 1..VALKEY_DB_HEAD_LEN]),
     unbiject64(be_u64(&start[VALKEY_DB_HEAD_LEN + 1..])),
   );
   want.0 == start && want.1 == end

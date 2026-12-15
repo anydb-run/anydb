@@ -11,7 +11,7 @@ use std::{
   time::Instant,
 };
 
-use anydb_base::{AdaptiveWindow, DatabaseId, TenantId, TimeoutBudget};
+use anydb_base::{AdaptiveWindow, DatabaseId, OrgId, TimeoutBudget};
 use anydb_kv::{
   CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvIdentity, KvResult, Route,
   ScanReq, TxnHeartbeatHub,
@@ -46,8 +46,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   })
 }
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn db() -> DatabaseId {
@@ -295,7 +295,7 @@ impl Fixture {
   fn external_store(&self) -> (ValkeyStore<TracingClient>, TracingClient) {
     let inner = MockTiKvClient::new(self.cluster.clone(), self.keyspace.codec().clone());
     let client = TracingClient::new(inner, self.cluster.clone());
-    let store = ValkeyStore::new(client.clone(), self.keyspace.clone(), tenant(), db())
+    let store = ValkeyStore::new(client.clone(), self.keyspace.clone(), org(), db())
       .unwrap()
       .with_clock(now_ms)
       .with_inline_max_byte(1);
@@ -303,7 +303,7 @@ impl Fixture {
   }
 
   fn meta(&self, key: &[u8]) -> Option<ValkeyMeta> {
-    let physical = self.keyspace.pack(&meta_key(tenant(), phys(), key));
+    let physical = self.keyspace.pack(&meta_key(org(), phys(), key));
     self
       .cluster
       .get_value(&physical, self.cluster.tso_one())
@@ -316,14 +316,14 @@ impl Fixture {
     meta.len_mode = 1;
     meta.exact_len = -1;
     let mut write_li = vec![(
-      self.keyspace.pack(&meta_key(tenant(), phys(), key)),
+      self.keyspace.pack(&meta_key(org(), phys(), key)),
       Some(encode_meta(&meta).unwrap()),
     )];
     for &(slot, value) in slot_li {
       write_li.push((
         self
           .keyspace
-          .pack(&counter_slot_key(tenant(), phys(), meta.version, slot)),
+          .pack(&counter_slot_key(org(), phys(), meta.version, slot)),
         Some(CounterDelta::encode(value).to_vec()),
       ));
     }
@@ -548,7 +548,7 @@ fn million_member_scale_and_byte_budget_record_batches_regions_and_bytes() {
   let mut txn = block_on(store.begin_txn()).unwrap();
   txn
     .put(
-      &meta_key(tenant(), phys(), b"big_set"),
+      &meta_key(org(), phys(), b"big_set"),
       &encode_meta(&meta).unwrap(),
     )
     .unwrap();
@@ -556,13 +556,13 @@ fn million_member_scale_and_byte_budget_record_batches_regions_and_bytes() {
     let slot_u8 = u8::try_from(slot).unwrap();
     txn
       .put(
-        &set_slot_len_key(tenant(), phys(), meta.version, slot_u8),
+        &set_slot_len_key(org(), phys(), meta.version, slot_u8),
         &set_pos_encode(len),
       )
       .unwrap();
     txn
       .put(
-        &counter_slot_key(tenant(), phys(), meta.version, slot_u8),
+        &counter_slot_key(org(), phys(), meta.version, slot_u8),
         &CounterDelta::encode(i64::try_from(len).unwrap()),
       )
       .unwrap();
@@ -576,7 +576,7 @@ fn million_member_scale_and_byte_budget_record_batches_regions_and_bytes() {
     txn
       .put(
         &set_index_key(
-          tenant(),
+          org(),
           phys(),
           meta.version,
           u8::try_from(slot).unwrap(),
@@ -591,13 +591,9 @@ fn million_member_scale_and_byte_budget_record_batches_regions_and_bytes() {
   block_on(txn.commit()).unwrap();
 
   for split_slot in [8_u8, 24, 40, 56] {
-    let packed = fx.keyspace.pack(&set_index_key(
-      tenant(),
-      phys(),
-      meta.version,
-      split_slot,
-      0,
-    ));
+    let packed = fx
+      .keyspace
+      .pack(&set_index_key(org(), phys(), meta.version, split_slot, 0));
     fx.cluster.split_region(&packed);
   }
 

@@ -3,7 +3,7 @@
 use core::cell::Cell;
 use std::{rc::Rc, time::Duration};
 
-use anydb_base::{DatabaseId, EngineKind, RoleId, RoleScope, TenantId, TimeoutCeiling};
+use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, RoleScope, TimeoutCeiling};
 use anydb_engine_spi::{IdleSessionSpi, SessionIdentity};
 use anydb_net::Shutdown;
 use anydb_pg_net::Incoming;
@@ -92,8 +92,8 @@ fn idle_auth() -> SessionIdentity {
   SessionIdentity {
     user_id: None,
     engine: EngineKind::Pg,
-    tenant_id: TenantId::new(1),
-    tenant_name: LocalHipStr::from("tenant-a"),
+    org_id: OrgId::new(1),
+    org_name: LocalHipStr::from("org-a"),
     db_id: DatabaseId::new(1),
     db_name: LocalHipStr::from("db-a"),
     role_id: RoleId::new(1),
@@ -102,7 +102,7 @@ fn idle_auth() -> SessionIdentity {
     is_superuser: false,
     can_replicate: false,
     require_tls: false,
-    tenant_ceiling: TimeoutCeiling::default(),
+    org_ceiling: TimeoutCeiling::default(),
     db_ceiling: TimeoutCeiling::default(),
     role_ceiling: TimeoutCeiling::default(),
   }

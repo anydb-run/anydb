@@ -5,7 +5,7 @@ mod support;
 
 use std::{error, rc::Rc, thread::Builder};
 
-use anydb::{AnyDbConfig, PgTenantAuth};
+use anydb::{AnyDbConfig, PgOrgAuth};
 use anydb_base::{EngineKind, RoleScope, TimeoutBudget};
 use anydb_cli::{
   cfg::SslMode,
@@ -42,16 +42,16 @@ fn wire_session_runs_sql_and_billing_guard() -> TestResult {
       .block_on(async {
         let (instance, cluster) = support::new_instance(AnyDbConfig::default()).await?;
         let engine = instance.engine_handle();
-        let tenant_id = engine
+        let org_id = engine
           .probe()
           .dir
           .borrow()
-          .tenant("anydb")
-          .ok_or("default tenant missing")?;
+          .org("anydb")
+          .ok_or("default org missing")?;
         let mut role = engine
-          .tenant_store()
+          .org_store()
           .map_err(|err| err.to_string())?
-          .get_role_by_name(tenant_id, EngineKind::Pg, "anydb", TimeoutBudget::empty())
+          .get_role_by_name(org_id, EngineKind::Pg, "anydb", TimeoutBudget::empty())
           .await?
           .ok_or("default role missing")?;
         let secret = ServerSecret::from_password(b"secret", b"anydb-salt", 4096)?;
@@ -61,11 +61,11 @@ fn wire_session_runs_sql_and_billing_guard() -> TestResult {
           .probe()
           .dir
           .borrow()
-          .database(tenant_id, "anydb")
+          .database(org_id, "anydb")
           .ok_or("default database missing")?;
         engine
           .create_role(
-            tenant_id,
+            org_id,
             db_id,
             "reader",
             RoleScope::DatabaseScoped,
@@ -84,7 +84,7 @@ fn wire_session_runs_sql_and_billing_guard() -> TestResult {
         let stop = Shutdown::new();
         let server_stop = stop.clone();
         let auth =
-          PgTenantAuth::new(Rc::clone(&engine), 0, Some("anydb")).map_err(|err| err.to_string())?;
+          PgOrgAuth::new(Rc::clone(&engine), 0, Some("anydb")).map_err(|err| err.to_string())?;
         let server =
           support::MockServer::new(server_cfg, auth, None, support::hook(Rc::clone(&engine)))
             .map_err(|err| err.to_string())?;
@@ -99,7 +99,7 @@ fn wire_session_runs_sql_and_billing_guard() -> TestResult {
           user: String::from("anydb"),
           password: String::from("secret"),
           database: Some(String::from("anydb")),
-          tenant: None,
+          org: None,
           keyspace: None,
           application_name: String::from("anydbd-wire-test"),
           ssl: SslMode::Disable,
@@ -122,14 +122,14 @@ fn wire_session_runs_sql_and_billing_guard() -> TestResult {
           user: String::from("reader"),
           password: String::from("secret"),
           database: Some(String::from("anydb")),
-          tenant: None,
+          org: None,
           keyspace: None,
           application_name: String::from("anydbd-wire-test"),
           ssl: SslMode::Disable,
         })
         .await?;
         let err = reader
-          .query("SELECT * FROM pg_stat_tenant_usage")
+          .query("SELECT * FROM pg_stat_org_usage")
           .await
           .expect_err("billing views are protected");
         assert!(

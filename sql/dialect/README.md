@@ -18,7 +18,7 @@ A zero-cost, compile-time SQL dialect strategy trait foundation for PostgreSQL, 
 
 ## Session Variables
 
-`SessionVarStore<D>` resolves variables across four layers—transaction-local, session, tenant/database, and server—with variable names uniformly folded to lowercase.
+`SessionVarStore<D>` resolves variables across four layers—transaction-local, session, org/database, and server—with variable names uniformly folded to lowercase.
 
 `SET LOCAL` writes only to the transaction layer and is discarded on commit or rollback; a regular `SET` within a transaction is undone on rollback and supports reverting to the state at a savepoint. `SET LOCAL ... TO DEFAULT` uses a tombstone to mask the local and session layers, preventing pre-transaction session values from leaking into the transaction.
 

@@ -91,19 +91,19 @@ mod billing {
   };
 
   use anydb_base::{
-    AuthCredential, EngineKind, KeyspaceId, RoleId, RoleScope, TenantId, TimeoutCeiling, Tso,
+    AuthCredential, EngineKind, KeyspaceId, OrgId, RoleId, RoleScope, TimeoutCeiling, Tso,
   };
   use anydb_engine_spi::{HandshakeOutcome, ProtocolServerSpi, RunOutcome};
   use anydb_kv::KeyspaceCodec;
   use anydb_kv_mock::{MockCluster, MockTiKvClient};
   use anydb_net::{ListenerCfg, NetListener, Shutdown};
+  use anydb_org::{
+    EnabledEngineSet, EngineAllocation, OrgMeta, OrgRole, OrgSnapshot, TiKvOrgStore,
+  };
   use anydb_srv::{
     admin::{MetricsSnapshot, route_with_usage},
     config,
     server::{ModuleScope, usage::open_module_usage_ring, valkey_server},
-  };
-  use anydb_tenant::{
-    EnabledEngineSet, EngineAllocation, TenantMeta, TenantRole, TenantSnapshot, TiKvTenantStore,
   };
   use anydb_usage::channel_pair;
   use anydb_valkey_server::{ActiveSessionTable, ValkeyAuth, ValkeyAuthPlane, ValkeyBackend};
@@ -116,25 +116,25 @@ mod billing {
     time::sleep,
   };
 
-  /// Builds one auth plane with a loginable deployment default tenant.
+  /// Builds one auth plane with a loginable deployment default org.
   fn seeded_auth(
     cluster: &MockCluster,
     keyspace_id: KeyspaceId,
   ) -> Rc<ValkeyAuthPlane<MockTiKvClient>> {
-    let store = TiKvTenantStore::new(MockTiKvClient::new(
+    let store = TiKvOrgStore::new(MockTiKvClient::new(
       cluster.clone(),
       KeyspaceCodec::new(keyspace_id, "valkey"),
     ));
     let auth = ValkeyAuth::with_tikv_node(8, store, 1, 0)
       .expect("valkey auth plane")
-      .with_default_tenant("anydb");
-    let tenant_id = TenantId::new(1);
+      .with_default_org("anydb");
+    let org_id = OrgId::new(1);
     let mut enabled = EnabledEngineSet::NONE;
     enabled.insert(EngineKind::Valkey);
     auth
-      .install_snapshot(TenantSnapshot {
-        meta: TenantMeta {
-          tenant_id,
+      .install_snapshot(OrgSnapshot {
+        meta: OrgMeta {
+          org_id,
           name: "anydb".into(),
           timeout_ceiling: TimeoutCeiling::default(),
           max_conn: 0,
@@ -142,15 +142,15 @@ mod billing {
           enabled_engine_set: enabled,
         },
         commit_ts: Tso::ZERO,
-        allocation_li: vec![EngineAllocation::new(tenant_id, EngineKind::Valkey, 1, 0)],
-        role_li: vec![TenantRole {
+        allocation_li: vec![EngineAllocation::new(org_id, EngineKind::Valkey, 1, 0)],
+        role_li: vec![OrgRole {
           user_id: None,
-          tenant_id,
+          org_id,
           engine: EngineKind::Valkey,
           role_id: RoleId::new(1),
           pg_oid: 10,
           name: "default".into(),
-          scope: RoleScope::TenantAdmin,
+          scope: RoleScope::OrgAdmin,
           allowed_db_id: None,
           can_create_db: false,
           can_create_role: false,
@@ -165,7 +165,7 @@ mod billing {
         acl_li: Vec::new(),
         binding_li: Vec::new(),
       })
-      .expect("tenant snapshot");
+      .expect("org snapshot");
     Rc::new(auth)
   }
 

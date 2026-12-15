@@ -13,8 +13,8 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     self.ctx.guc.borrow_mut().rollback_local();
   }
 
-  pub(super) fn tenant(&self) -> TenantId {
-    self.ctx.session.tenant_id
+  pub(super) fn org(&self) -> OrgId {
+    self.ctx.session.org_id
   }
 
   pub(super) fn db(&self) -> DatabaseId {
@@ -22,22 +22,22 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
   }
 
   pub(super) fn view_definition(&self, oid: u32) -> Option<String> {
-    self.source.view_definition(self.tenant(), self.db(), oid)
+    self.source.view_definition(self.org(), self.db(), oid)
   }
 
   pub(super) fn relation_exists(&self, oid: u32) -> bool {
     if relation_by_oid(oid).is_some() {
       return true;
     }
-    let tenant = self.tenant();
+    let org = self.org();
     let db = self.db();
-    if self.source.table_by_oid(tenant, db, oid).is_some()
-      || self.source.view_by_oid(tenant, db, oid).is_some()
+    if self.source.table_by_oid(org, db, oid).is_some()
+      || self.source.view_by_oid(org, db, oid).is_some()
     {
       return true;
     }
     let mut index = 0;
-    while let Some(sequence) = self.source.sequence_at(tenant, db, index) {
+    while let Some(sequence) = self.source.sequence_at(org, db, index) {
       if sequence.pg_oid.get() == oid {
         return true;
       }
@@ -50,7 +50,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     if oid == 0 {
       return String::from("-");
     }
-    if let Some(item) = self.source.enum_by_oid(self.tenant(), self.db(), oid) {
+    if let Some(item) = self.source.enum_by_oid(self.org(), self.db(), oid) {
       return item.name.to_string();
     }
     match OidMap::from_oid(Oid(oid)) {
@@ -62,10 +62,10 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
   /// Finds an index by its PostgreSQL OID across every visible scope.
   pub(super) fn find_in_scope<T>(
     &self,
-    mut find: impl FnMut(TenantId, anydb_base::DatabaseId) -> Option<T>,
+    mut find: impl FnMut(OrgId, anydb_base::DatabaseId) -> Option<T>,
   ) -> Option<T> {
-    for (tenant, db) in self.ctx.scope_li(self.source) {
-      if let Some(value) = find(tenant, db) {
+    for (org, db) in self.ctx.scope_li(self.source) {
+      if let Some(value) = find(org, db) {
         return Some(value);
       }
     }
@@ -79,9 +79,9 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     if namespace_oid == 0 || namespace_oid == 2_200 {
       return String::from("public");
     }
-    for (tenant, db) in self.ctx.scope_li(self.source) {
+    for (org, db) in self.ctx.scope_li(self.source) {
       let mut index = 0;
-      while let Some(schema) = self.source.schema_at(tenant, db, index) {
+      while let Some(schema) = self.source.schema_at(org, db, index) {
         if schema_pg_oid(schema.schema_id) == namespace_oid {
           return schema.name.to_string();
         }
@@ -93,9 +93,9 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
 
   /// Resolves a table by OID and returns its storage size.
   pub(super) fn relation_byte(&self, oid: u32, total: bool) -> u64 {
-    let tenant = self.tenant();
+    let org = self.org();
     let db = self.db();
-    let Some(table) = self.source.table_by_oid(tenant, db, oid) else {
+    let Some(table) = self.source.table_by_oid(org, db, oid) else {
       return 0;
     };
     let heap_byte = self
@@ -103,9 +103,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       .usage
       .table_li
       .iter()
-      .filter(|row| {
-        row.tenant_id == tenant && row.db_id == db && row.table_id == table.meta.table_id
-      })
+      .filter(|row| row.org_id == org && row.db_id == db && row.table_id == table.meta.table_id)
       .map(|row| row.storage_byte)
       .fold(0_u64, u64::saturating_add);
     if !total {
@@ -117,9 +115,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         .usage
         .table_li
         .iter()
-        .filter(|row| {
-          row.tenant_id == tenant && row.db_id == db && row.table_id == table.meta.table_id
-        })
+        .filter(|row| row.org_id == org && row.db_id == db && row.table_id == table.meta.table_id)
         .map(|row| row.index_byte)
         .fold(0_u64, u64::saturating_add),
     )
@@ -154,7 +150,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
   /// Resolves a sequence by its possibly qualified name.
   pub(super) fn sequence_by_name(&self, text: &str) -> Option<(SchemaId, String)> {
     let (schema_name, seq_name) = split_qualified(text)?;
-    let tenant = self.tenant();
+    let org = self.org();
     let db = self.db();
     let schema_li: Vec<SchemaId> = match schema_name {
       Some(schema) => vec![self.schema_id(&schema)?],
@@ -166,7 +162,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     };
     for schema_id in schema_li {
       let mut index = 0;
-      while let Some(meta) = self.source.sequence_at(tenant, db, index) {
+      while let Some(meta) = self.source.sequence_at(org, db, index) {
         index += 1;
         if meta.schema_id == schema_id && meta.name.as_str() == seq_name {
           return Some((schema_id, seq_name));
@@ -178,10 +174,10 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
 
   /// Resolves a sequence by its PostgreSQL OID.
   pub(super) fn sequence_by_oid(&self, oid: u32) -> Option<(SchemaId, String)> {
-    let tenant = self.tenant();
+    let org = self.org();
     let db = self.db();
     let mut index = 0;
-    while let Some(meta) = self.source.sequence_at(tenant, db, index) {
+    while let Some(meta) = self.source.sequence_at(org, db, index) {
       index += 1;
       if meta.pg_oid.get() == oid {
         return Some((meta.schema_id, meta.name.as_str().to_owned()));
@@ -226,13 +222,13 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
   }
 
   pub(super) fn relation_oid_in_schema(&self, schema_id: SchemaId, rel_name: &str) -> Option<u32> {
-    let tenant = self.tenant();
+    let org = self.org();
     let db = self.db();
-    if let Some(table) = self.source.table_by_name(tenant, db, schema_id, rel_name) {
+    if let Some(table) = self.source.table_by_name(org, db, schema_id, rel_name) {
       return Some(table.meta.pg_oid);
     }
     let mut view_idx = 0;
-    while let Some(view) = self.source.view_at(tenant, db, view_idx) {
+    while let Some(view) = self.source.view_at(org, db, view_idx) {
       if view.schema_id == schema_id && view.name.as_str() == rel_name {
         return Some(view.view_id);
       }
@@ -240,14 +236,14 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     }
     let oid_map = cached_oid_map(self.ctx, self.source);
     let mut seq_idx = 0;
-    while let Some(sequence) = self.source.sequence_at(tenant, db, seq_idx) {
+    while let Some(sequence) = self.source.sequence_at(org, db, seq_idx) {
       if sequence.schema_id == schema_id && sequence.name.as_str() == rel_name {
         return Some(sequence.pg_oid.get());
       }
       seq_idx += 1;
     }
     let mut table_idx = 0;
-    while let Some(table) = self.source.table_at(tenant, db, table_idx) {
+    while let Some(table) = self.source.table_at(org, db, table_idx) {
       if table.meta.schema_id == schema_id
         && let Some((idx, _)) = effective_index_li(&table, &oid_map)
           .into_iter()
@@ -303,10 +299,10 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     if name.eq_ignore_ascii_case(INFORMATION_SCHEMA) {
       return Some(SchemaId::new(u64::MAX));
     }
-    let tenant = self.tenant();
+    let org = self.org();
     let db = self.db();
     let mut index = 0;
-    while let Some(schema) = self.source.schema_at(tenant, db, index) {
+    while let Some(schema) = self.source.schema_at(org, db, index) {
       if schema.name.as_str().eq_ignore_ascii_case(name) {
         return Some(schema.schema_id);
       }
@@ -346,18 +342,18 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         reason: "argument is not a database OID or name",
       });
     };
-    for tenant in self.visible_tenant_li() {
+    for org in self.visible_org_li() {
       let mut index = 0;
-      while let Some(meta) = self.source.database_at(tenant, index) {
+      while let Some(meta) = self.source.database_at(org, index) {
         let matched = match (&oid, &name) {
           (Some(oid), _) => meta.pg_oid == *oid,
           (_, Some(name)) => meta.name.as_str() == name.as_str(),
           _ => false,
         };
-        if matched && self.ctx.session.admits(tenant, meta.db_id) {
+        if matched && self.ctx.session.admits(org, meta.db_id) {
           return Ok(OwnedDatum::Int8(self.ctx.usage.database_byte(
             &self.ctx.session,
-            tenant,
+            org,
             meta.db_id,
             self.ctx.now_ts,
           ) as i64));
@@ -371,28 +367,28 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     }
   }
 
-  /// Tenants the session may enumerate.
-  pub(super) fn visible_tenant_li(&self) -> Vec<TenantId> {
+  /// Orgs the session may enumerate.
+  pub(super) fn visible_org_li(&self) -> Vec<OrgId> {
     if !matches!(self.ctx.session.scope, RoleScope::ClusterSuperuser) {
-      return vec![self.ctx.session.tenant_id];
+      return vec![self.ctx.session.org_id];
     }
-    let mut tenant_li = Vec::new();
+    let mut org_li = Vec::new();
     let mut index = 0;
-    while let Some(tenant) = self.source.tenant_at(index) {
-      tenant_li.push(tenant);
+    while let Some(org) = self.source.org_at(index) {
+      org_li.push(org);
       index += 1;
     }
-    if tenant_li.is_empty() {
-      tenant_li.push(self.ctx.session.tenant_id);
+    if org_li.is_empty() {
+      org_li.push(self.ctx.session.org_id);
     }
-    tenant_li
+    org_li
   }
 
   /// Looks up a table descriptor by OID under the session clamp.
   pub fn table_by_oid(&self, oid: u32) -> Option<TableMeta> {
     self
       .source
-      .table_by_oid(self.tenant(), self.db(), oid)
+      .table_by_oid(self.org(), self.db(), oid)
       .map(|table| table.meta)
   }
 
@@ -446,7 +442,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
   }
 
   pub(super) fn advisory_scope(&self) -> AdvisoryScope {
-    AdvisoryScope::new(self.ctx.session.tenant_id, self.ctx.session.db_id)
+    AdvisoryScope::new(self.ctx.session.org_id, self.ctx.session.db_id)
   }
 
   pub(super) fn advisory_session(&self) -> u64 {

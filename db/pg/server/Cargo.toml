@@ -37,7 +37,7 @@ thiserror = "2.0.21"
 anydb_sql_dialect.workspace = true
 
 [dev-dependencies]
-anydb_tenant.workspace = true
+anydb_org.workspace = true
 hio = { workspace = true, features = ["mock"] }
 hio_cert = "0.2.0"
 hio_tls.workspace = true

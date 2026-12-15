@@ -5,7 +5,7 @@
 //! of the database, keyed by the routine signature, so a revoke survives a
 //! core restart and a database clone can copy it like any other object ACL.
 
-use anydb_base::{DatabaseId, RoleId, TableId, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, OrgId, RoleId, TableId, TimeoutBudget};
 use anydb_engine_spi::SessionIdentity;
 use anydb_kv::KvClient;
 use anydb_pg_err::SQLSTATE_INSUFFICIENT_PRIVILEGE;
@@ -54,7 +54,7 @@ fn default_grant_li() -> Vec<TableAclGrant> {
 /// Whether an ACL record already exists for `sig_text`.
 fn acl_record_exists<B: KvClient>(
   engine: &EngineCtx<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   sig_text: &str,
 ) -> bool {
@@ -62,14 +62,14 @@ fn acl_record_exists<B: KvClient>(
     .catalog
     .acl
     .borrow()
-    .table_acl_entry_li(tenant_id, db_id, acl_table_id(sig_text))
+    .table_acl_entry_li(org_id, db_id, acl_table_id(sig_text))
     .is_empty()
 }
 
 /// Mirrors one persisted routine ACL record into the local ACL cache.
 fn sync_local<B: KvClient>(
   engine: &EngineCtx<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   acl_id: TableId,
   merged_li: &[TableAclGrant],
@@ -78,7 +78,7 @@ fn sync_local<B: KvClient>(
     .catalog
     .acl
     .borrow_mut()
-    .set_table_acl(tenant_id, db_id, acl_id, merged_li);
+    .set_table_acl(org_id, db_id, acl_id, merged_li);
 }
 
 /// Persists the default `PUBLIC` grant of a newly created routine.
@@ -89,19 +89,19 @@ fn sync_local<B: KvClient>(
 /// from another node keep the stored grants.
 pub(crate) async fn ensure_default_acl<B: KvClient>(
   engine: &EngineCtx<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   sig_text: &str,
   fresh: bool,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  if !fresh && acl_record_exists(engine, tenant_id, db_id, sig_text) {
+  if !fresh && acl_record_exists(engine, org_id, db_id, sig_text) {
     return Ok(());
   }
   let acl_id = acl_table_id(sig_text);
   let merged_li = catalog_store::persist_table_acl(
     &engine.catalog.kv,
-    tenant_id,
+    org_id,
     db_id,
     acl_id,
     TableAclUpdate::Full(default_grant_li()),
@@ -109,14 +109,14 @@ pub(crate) async fn ensure_default_acl<B: KvClient>(
   )
   .await
   .map_err(store_diag)?;
-  sync_local(engine, tenant_id, db_id, acl_id, &merged_li);
+  sync_local(engine, org_id, db_id, acl_id, &merged_li);
   Ok(())
 }
 
 /// Copies the ACL of one routine signature into another database.
 pub(crate) async fn copy_acl<B: KvClient>(
   engine: &EngineCtx<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   src_db_id: DatabaseId,
   dst_db_id: DatabaseId,
   sig_text: &str,
@@ -127,7 +127,7 @@ pub(crate) async fn copy_acl<B: KvClient>(
     .catalog
     .acl
     .borrow()
-    .table_acl_entry_li(tenant_id, src_db_id, acl_id);
+    .table_acl_entry_li(org_id, src_db_id, acl_id);
   let grant_li = if src_entry_li.is_empty() {
     default_grant_li()
   } else {
@@ -151,7 +151,7 @@ pub(crate) async fn copy_acl<B: KvClient>(
   };
   let merged_li = catalog_store::persist_table_acl(
     &engine.catalog.kv,
-    tenant_id,
+    org_id,
     dst_db_id,
     acl_id,
     TableAclUpdate::Full(grant_li),
@@ -159,24 +159,24 @@ pub(crate) async fn copy_acl<B: KvClient>(
   )
   .await
   .map_err(store_diag)?;
-  sync_local(engine, tenant_id, dst_db_id, acl_id, &merged_li);
+  sync_local(engine, org_id, dst_db_id, acl_id, &merged_li);
   Ok(())
 }
 
 /// Applies one `GRANT`/`REVOKE EXECUTE` delta to a routine ACL record.
 pub(crate) async fn apply_execute_delta<B: KvClient>(
   engine: &EngineCtx<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   sig_text: &str,
   delta_li: Vec<TableAclDelta>,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  ensure_default_acl(engine, tenant_id, db_id, sig_text, false, budget).await?;
+  ensure_default_acl(engine, org_id, db_id, sig_text, false, budget).await?;
   let acl_id = acl_table_id(sig_text);
   let merged_li = catalog_store::persist_table_acl(
     &engine.catalog.kv,
-    tenant_id,
+    org_id,
     db_id,
     acl_id,
     TableAclUpdate::DeltaList(delta_li),
@@ -184,27 +184,27 @@ pub(crate) async fn apply_execute_delta<B: KvClient>(
   )
   .await
   .map_err(store_diag)?;
-  sync_local(engine, tenant_id, db_id, acl_id, &merged_li);
+  sync_local(engine, org_id, db_id, acl_id, &merged_li);
   Ok(())
 }
 
 /// Removes the ACL record of one dropped routine.
 pub(crate) async fn drop_acl<B: KvClient>(
   engine: &EngineCtx<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   sig_text: &str,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
   let acl_id = acl_table_id(sig_text);
-  catalog_store::delete_table_acl_li(&engine.catalog.kv, tenant_id, db_id, acl_id, budget)
+  catalog_store::delete_table_acl_li(&engine.catalog.kv, org_id, db_id, acl_id, budget)
     .await
     .map_err(store_diag)?;
   engine
     .catalog
     .acl
     .borrow_mut()
-    .drop_table_acl(tenant_id, db_id, acl_id);
+    .drop_table_acl(org_id, db_id, acl_id);
   Ok(())
 }
 
@@ -214,7 +214,7 @@ pub(crate) async fn drop_acl<B: KvClient>(
 /// only the empty marker grants nothing.
 pub(crate) fn execute_grantee_li<B: KvClient>(
   engine: &EngineCtx<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   sig_text: &str,
 ) -> Vec<RoleId> {
@@ -223,7 +223,7 @@ pub(crate) fn execute_grantee_li<B: KvClient>(
       .catalog
       .acl
       .borrow()
-      .table_acl_entry_li(tenant_id, db_id, acl_table_id(sig_text));
+      .table_acl_entry_li(org_id, db_id, acl_table_id(sig_text));
   if entry_li.is_empty() {
     return vec![PUBLIC_ROLE_ID];
   }
@@ -243,10 +243,10 @@ pub(crate) fn caller_has_execute<B: KvClient>(
   if auth.is_superuser {
     return true;
   }
-  let mut granted_li = execute_grantee_li(engine, auth.tenant_id, auth.db_id, sig_text);
+  let mut granted_li = execute_grantee_li(engine, auth.org_id, auth.db_id, sig_text);
   if let Some(owner) = engine
     .tier2
-    .routine_owner_of(auth.tenant_id, auth.db_id, sig_text)
+    .routine_owner_of(auth.org_id, auth.db_id, sig_text)
     && !granted_li.contains(&owner)
   {
     granted_li.push(owner);
@@ -257,7 +257,7 @@ pub(crate) fn caller_has_execute<B: KvClient>(
   {
     return true;
   }
-  let Some(snapshot) = engine.cached_tenant_snapshot(auth.tenant_id) else {
+  let Some(snapshot) = engine.cached_org_snapshot(auth.org_id) else {
     return false;
   };
   let pair_li = role_member_pair_li(&snapshot);

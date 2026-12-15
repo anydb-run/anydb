@@ -4,7 +4,7 @@
 //! inbox of every sibling; the owner core's pump loop parked in
 //! [`WakePumpRx::recv`] is rescheduled in place, drains the inbox once, and
 //! routes each [`anydb_valkey_queue::KeyWakeMsg`] directly to the matching
-//! `(tenant_id, phys_db)` queue so cross-tenant and cross-generation waiters
+//! `(org_id, phys_db)` queue so cross-org and cross-generation waiters
 //! never cross-wake.
 //!
 //! The same rendezvous also wires [`ValkeyServerMesh`] so sibling cores of one
@@ -249,8 +249,8 @@ impl ValkeyServerMesh {
 
 /// Dispatches every queued cross-core notification to its exact scoped queue.
 ///
-/// Each notification carries `(tenant_id, phys_db)` so it routes directly to
-/// the matching pinned queue instead of broadcasting across unrelated tenants
+/// Each notification carries `(org_id, phys_db)` so it routes directly to
+/// the matching pinned queue instead of broadcasting across unrelated orgs
 /// or database generations. Returns the number of notifications drained.
 pub(crate) fn pump_queue_wake<B: KvClient + 'static>(backend: &ValkeyCoreBackend<B>) -> usize {
   let Some(inbox) = &backend.wake_inbox else {
@@ -265,7 +265,7 @@ pub(crate) fn pump_queue_wake<B: KvClient + 'static>(backend: &ValkeyCoreBackend
   }
   let mut drained = 0;
   for msg in msg_li {
-    if let Some(queue) = backend.get_cached_queue_phys(msg.tenant_id, msg.phys_db) {
+    if let Some(queue) = backend.get_cached_queue_phys(msg.org_id, msg.phys_db) {
       queue.dispatch_wake(msg);
     }
     drained += 1;

@@ -1,8 +1,8 @@
 //! On-demand rendering of the MariaDB virtual dictionaries.
 //!
-//! One shared snapshot describes every tenant. A render clamps rows to the
-//! caller's `(tenant_id, user, host, privileges)` and returns them without
-//! storing a per-tenant copy of the catalog.
+//! One shared snapshot describes every org. A render clamps rows to the
+//! caller's `(org_id, user, host, privileges)` and returns them without
+//! storing a per-org copy of the catalog.
 
 mod info;
 mod mysql;
@@ -13,7 +13,7 @@ mod table;
 
 use core::cell::RefCell;
 
-use anydb_base::{DatabaseId, PrivFlag, RoleId, TenantId};
+use anydb_base::{DatabaseId, OrgId, PrivFlag, RoleId};
 use anydb_catalog::{DatabaseMeta, TableMeta};
 use anydb_usage::UsageCounter;
 
@@ -43,8 +43,8 @@ pub type DictRow = Vec<DictValue>;
 /// One database visible to the renderer.
 #[derive(Debug, Clone, Copy)]
 pub struct DictDatabase<'a> {
-  /// Tenant owning the database.
-  pub tenant_id: TenantId,
+  /// Org owning the database.
+  pub org_id: OrgId,
   /// Database descriptor.
   pub meta: &'a DatabaseMeta,
 }
@@ -52,16 +52,16 @@ pub struct DictDatabase<'a> {
 impl<'a> DictDatabase<'a> {
   /// Builds one database binding.
   #[must_use]
-  pub const fn new(tenant_id: TenantId, meta: &'a DatabaseMeta) -> Self {
-    Self { tenant_id, meta }
+  pub const fn new(org_id: OrgId, meta: &'a DatabaseMeta) -> Self {
+    Self { org_id, meta }
   }
 }
 
-/// One account of the caller's tenant.
+/// One account of the caller's org.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DictUser {
-  /// Tenant owning the account.
-  pub tenant_id: TenantId,
+  /// Org owning the account.
+  pub org_id: OrgId,
   /// Account name.
   pub name: String,
   /// Account host pattern.
@@ -83,7 +83,7 @@ pub struct DictUser {
 /// Object scope of one stored grant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DictScope {
-  /// Every database of the tenant.
+  /// Every database of the org.
   Global,
   /// One database.
   Database(String),
@@ -94,8 +94,8 @@ pub enum DictScope {
 /// One stored privilege grant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DictGrant {
-  /// Tenant owning the grant.
-  pub tenant_id: TenantId,
+  /// Org owning the grant.
+  pub org_id: OrgId,
   /// Grantee name.
   pub user: String,
   /// Grantee host pattern.
@@ -111,8 +111,8 @@ pub struct DictGrant {
 /// One billing usage row exposed by the `ANYDB_*_USAGE` views.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DictUsage {
-  /// Tenant owning the counters.
-  pub tenant_id: TenantId,
+  /// Org owning the counters.
+  pub org_id: OrgId,
   /// Database owning the counters.
   pub db_id: DatabaseId,
   /// Database name.
@@ -137,8 +137,8 @@ pub struct DictVar {
 /// Authenticated caller of one virtual scan.
 #[derive(Debug, Clone)]
 pub struct DictSession<'a> {
-  /// Tenant owning the session.
-  pub tenant_id: TenantId,
+  /// Org owning the session.
+  pub org_id: OrgId,
   /// Current database identifier.
   pub db_id: DatabaseId,
   /// Current database name.
@@ -151,7 +151,7 @@ pub struct DictSession<'a> {
   pub role_id: RoleId,
   /// Implicit privileges of the account on its own database.
   pub priv_flag: PrivFlag,
-  /// Whether the caller may inspect every database of the tenant.
+  /// Whether the caller may inspect every database of the org.
   pub is_admin: bool,
   /// Connection identifier.
   pub connection_id: u64,
@@ -234,17 +234,17 @@ pub fn program_row_li() -> Vec<DictProgram> {
 /// One shared catalog snapshot backing every virtual scan.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DictCatalog<'a> {
-  /// Databases of every tenant served by this listener.
+  /// Databases of every org served by this listener.
   pub database_li: &'a [DictDatabase<'a>],
   /// Tables of every database.
   pub table_li: &'a [TableMeta],
-  /// Accounts of every tenant.
+  /// Accounts of every org.
   pub user_li: &'a [DictUser],
-  /// Privilege grants of every tenant.
+  /// Privilege grants of every org.
   pub grant_li: &'a [DictGrant],
   /// Billing counters.
   pub usage_li: &'a [DictUsage],
-  /// Stored routines and triggers of every tenant.
+  /// Stored routines and triggers of every org.
   pub program_li: &'a [program::DictProgram],
 }
 
@@ -310,12 +310,12 @@ impl<'a> DictCatalog<'a> {
     }
   }
 
-  /// Looks up one database name inside the caller's tenant.
-  pub(crate) fn database_name(&self, tenant_id: TenantId, db_id: DatabaseId) -> &str {
+  /// Looks up one database name inside the caller's org.
+  pub(crate) fn database_name(&self, org_id: OrgId, db_id: DatabaseId) -> &str {
     self
       .database_li
       .iter()
-      .find(|database| database.tenant_id == tenant_id && database.meta.db_id == db_id)
+      .find(|database| database.org_id == org_id && database.meta.db_id == db_id)
       .map_or("", |database| database.meta.name.as_str())
   }
 
@@ -326,10 +326,10 @@ impl<'a> DictCatalog<'a> {
 
   /// Whether one table is visible to the caller.
   pub(crate) fn table_visible(&self, table: &TableMeta, session: &DictSession<'_>) -> bool {
-    table.tenant_id == session.tenant_id && self.db_visible(table.db_id, session)
+    table.org_id == session.org_id && self.db_visible(table.db_id, session)
   }
 
-  /// Visible databases of the caller's tenant.
+  /// Visible databases of the caller's org.
   pub(crate) fn database_iter(
     &self,
     session: &DictSession<'_>,
@@ -337,12 +337,12 @@ impl<'a> DictCatalog<'a> {
     self
       .database_li
       .iter()
-      .filter(|database| database.tenant_id == session.tenant_id)
+      .filter(|database| database.org_id == session.org_id)
       .filter(|database| self.db_visible(database.meta.db_id, session))
       .map(|database| database.meta)
   }
 
-  /// Visible tables of the caller's tenant.
+  /// Visible tables of the caller's org.
   pub(crate) fn table_iter(&self, session: &DictSession<'_>) -> impl Iterator<Item = &TableMeta> {
     self
       .table_li
@@ -356,14 +356,14 @@ impl<'a> DictCatalog<'a> {
   /// spelling the account was created with: `'user'@'%'` and a CIDR pattern
   /// both match the real peer address, mirroring login resolution.
   pub(crate) fn user_visible(&self, user: &DictUser, session: &DictSession<'_>) -> bool {
-    user.tenant_id == session.tenant_id
+    user.org_id == session.org_id
       && (session.is_admin || (user.name == session.user && host_match(&user.host, session.host)))
   }
 
-  /// Visible grants of the caller's tenant.
+  /// Visible grants of the caller's org.
   pub(crate) fn grant_iter(&self, session: &DictSession<'_>) -> impl Iterator<Item = &DictGrant> {
     self.grant_li.iter().filter(move |grant| {
-      grant.tenant_id == session.tenant_id
+      grant.org_id == session.org_id
         && (session.is_admin
           || (grant.user == session.user && host_match(&grant.host, session.host)))
     })

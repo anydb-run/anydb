@@ -2,7 +2,7 @@
 
 use core::num::NonZeroU32;
 
-use anydb_base::{ColId, DatabaseId, RoleId, SchemaId, SqlType, TableId, TenantId, TierPolicy};
+use anydb_base::{ColId, DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy};
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, Error, FIRST_USER_OID, OBJ_HEADER_LEN,
   ReplicaIdentity, Result, TableMeta,
@@ -16,7 +16,7 @@ const CONSTRAINT_OID: u32 = 0x6A5B_3C1D;
 
 fn meta() -> TableMeta {
   TableMeta {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(2),
     schema_id: SchemaId::new(3),
     table_id: TableId::new(4),

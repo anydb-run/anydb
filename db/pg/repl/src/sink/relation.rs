@@ -52,7 +52,7 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
         let Some(relation) = self.relation(*phys_table_id, target_scope).await? else {
           return Ok(());
         };
-        if !in_scope(&relation.meta, self.cfg.tenant_id, self.cfg.db_id)
+        if !in_scope(&relation.meta, self.cfg.org_id, self.cfg.db_id)
           || !self.is_published(relation.meta.pg_oid)
         {
           return Ok(());

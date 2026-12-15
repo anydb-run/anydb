@@ -20,7 +20,7 @@ anydb_cdc.workspace = true
 anydb_engine_spi = { workspace = true, features = ["server"] }
 anydb_kv.workspace = true
 anydb_net.workspace = true
-anydb_tenant.workspace = true
+anydb_org.workspace = true
 anydb_usage.workspace = true
 anydb_valkey_json.workspace = true
 anydb_valkey_lua.workspace = true

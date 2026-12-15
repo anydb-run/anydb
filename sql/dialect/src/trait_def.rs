@@ -50,7 +50,7 @@ pub trait SqlDialect: 'static {
   const ASC_DEFAULT_NULL: DefaultNullOrder;
   /// Default `NULL` placement for `ORDER BY col DESC`.
   const DESC_DEFAULT_NULL: DefaultNullOrder;
-  /// Namespace resolution hierarchy below tenant.
+  /// Namespace resolution hierarchy below org.
   const NAMESPACE_MODEL: NamespaceModel;
   /// Whether DDL commands auto-commit the active transaction.
   const TXN_DDL_MODE: TxnDdlMode;

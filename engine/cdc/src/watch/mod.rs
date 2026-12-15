@@ -28,7 +28,7 @@
 
 use core::{cell::Cell, marker::PhantomData, result::Result as CoreResult};
 
-use anydb_base::{DatabaseId, SchemaId, TableId, TenantId, Tso};
+use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, Tso};
 use hio::chan::{MAsyncRx, MAsyncTx, RecvErr, mpmc};
 
 mod deliver;
@@ -72,8 +72,8 @@ pub enum InvalidationKey {
   All,
   /// One table descriptor changed.
   Table {
-    /// Owning tenant.
-    tenant_id: TenantId,
+    /// Owning org.
+    org_id: OrgId,
     /// Owning database.
     db_id: DatabaseId,
     /// Owning schema.
@@ -85,41 +85,41 @@ pub enum InvalidationKey {
   },
   /// One database and every object below it changed.
   Database {
-    /// Owning tenant.
-    tenant_id: TenantId,
+    /// Owning org.
+    org_id: OrgId,
     /// Changed database.
     db_id: DatabaseId,
   },
   /// One database row was deleted (`DROP DATABASE`), so its cached auto-id windows must drop too.
   DatabaseDropped {
-    /// Owning tenant.
-    tenant_id: TenantId,
+    /// Owning org.
+    org_id: OrgId,
     /// Dropped database.
     db_id: DatabaseId,
   },
   /// One schema and every object below it changed.
   Schema {
-    /// Owning tenant.
-    tenant_id: TenantId,
+    /// Owning org.
+    org_id: OrgId,
     /// Owning database.
     db_id: DatabaseId,
     /// Changed schema.
     schema_id: SchemaId,
   },
-  /// Every object of one tenant changed.
-  Tenant {
-    /// Changed tenant.
-    tenant_id: TenantId,
+  /// Every object of one org changed.
+  Org {
+    /// Changed org.
+    org_id: OrgId,
   },
-  /// One routing-name index row of the tenant control plane changed.
-  TenantName {
+  /// One routing-name index row of the org control plane changed.
+  OrgName {
     /// Stable hash of the changed routing name.
     name_hash: u64,
   },
   /// One auto-increment sequence watermark changed.
   AutoId {
-    /// Owning tenant.
-    tenant_id: TenantId,
+    /// Owning org.
+    org_id: OrgId,
     /// Owning database.
     db_id: DatabaseId,
     /// Auto-id domain tag.
@@ -133,8 +133,8 @@ pub enum InvalidationKey {
   },
   /// One partition descriptor changed.
   Partition {
-    /// Owning tenant.
-    tenant_id: TenantId,
+    /// Owning org.
+    org_id: OrgId,
     /// Owning database.
     db_id: DatabaseId,
     /// Changed table.
@@ -148,29 +148,21 @@ pub enum InvalidationKey {
 }
 
 impl InvalidationKey {
-  /// Tenant and database that own this invalidation, when it has one.
+  /// Org and database that own this invalidation, when it has one.
   ///
-  /// Only database-scoped keys report a bucket. A tenant, name, advisory or
+  /// Only database-scoped keys report a bucket. An org, name, advisory or
   /// global fence has no database below it, so a bounded retry mark cannot
   /// coalesce it any finer than [`Self::All`].
   #[inline]
-  pub(crate) const fn db_bucket(self) -> Option<(TenantId, DatabaseId)> {
+  pub(crate) const fn db_bucket(self) -> Option<(OrgId, DatabaseId)> {
     match self {
-      Self::Table {
-        tenant_id, db_id, ..
-      }
-      | Self::Database { tenant_id, db_id }
-      | Self::DatabaseDropped { tenant_id, db_id }
-      | Self::Schema {
-        tenant_id, db_id, ..
-      }
-      | Self::AutoId {
-        tenant_id, db_id, ..
-      }
-      | Self::Partition {
-        tenant_id, db_id, ..
-      } => Some((tenant_id, db_id)),
-      Self::All | Self::Tenant { .. } | Self::TenantName { .. } | Self::Advisory => None,
+      Self::Table { org_id, db_id, .. }
+      | Self::Database { org_id, db_id }
+      | Self::DatabaseDropped { org_id, db_id }
+      | Self::Schema { org_id, db_id, .. }
+      | Self::AutoId { org_id, db_id, .. }
+      | Self::Partition { org_id, db_id, .. } => Some((org_id, db_id)),
+      Self::All | Self::Org { .. } | Self::OrgName { .. } | Self::Advisory => None,
     }
   }
 }

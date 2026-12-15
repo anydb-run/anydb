@@ -7,7 +7,7 @@
 //!
 //! A slot either serves one certificate for every connection or resolves a
 //! per-SNI configuration through a [`CertStore`]. The single-certificate path
-//! stays the no-SNI fallback, while the store adds multi-tenant host matching,
+//! stays the no-SNI fallback, while the store adds multi-org host matching,
 //! wildcard bundles and negative-answer eviction. Its expiry sweep lives in a
 //! submodule, which arms a timer only after the store cached a certificate.
 

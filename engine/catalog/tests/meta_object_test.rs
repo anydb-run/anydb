@@ -1,7 +1,7 @@
 //! Object-level catalog tables and schema CRUD.
 use std::error;
 
-use anydb_base::{DatabaseId, RoleId, SchemaId, TenantId, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{DatabaseId, OrgId, RoleId, SchemaId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{Catalog, DatabaseMeta, Error, FIRST_USER_OID, MetaKind, MetaObject};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use hio::MockRuntime;
@@ -28,7 +28,7 @@ fn database() -> DatabaseMeta {
 
 fn view(id: u64, name: &str) -> MetaObject {
   MetaObject {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(2),
     schema_id: SchemaId::new(3),
     object_id: id,
@@ -48,7 +48,7 @@ fn meta_object_round_trip_and_delete() -> TestResult {
     let catalog = Catalog::new(MockTiKvClient::new(cluster, codec))?;
     let budget = TimeoutBudget::empty();
     catalog
-      .register_database(TenantId::new(1), &database(), None, budget)
+      .register_database(OrgId::new(1), &database(), None, budget)
       .await?;
     let mut schema = view(3, "public");
     schema.object_id = 3;
@@ -58,7 +58,7 @@ fn meta_object_round_trip_and_delete() -> TestResult {
     assert_eq!(
       catalog
         .get_view(
-          TenantId::new(1),
+          OrgId::new(1),
           DatabaseId::new(2),
           SchemaId::new(3),
           7,
@@ -69,19 +69,14 @@ fn meta_object_round_trip_and_delete() -> TestResult {
     );
     assert_eq!(
       catalog
-        .list_view_li(
-          TenantId::new(1),
-          DatabaseId::new(2),
-          SchemaId::new(3),
-          budget
-        )
+        .list_view_li(OrgId::new(1), DatabaseId::new(2), SchemaId::new(3), budget)
         .await?
         .len(),
       2
     );
     catalog
       .delete_view(
-        TenantId::new(1),
+        OrgId::new(1),
         DatabaseId::new(2),
         SchemaId::new(3),
         7,
@@ -91,7 +86,7 @@ fn meta_object_round_trip_and_delete() -> TestResult {
     assert!(
       catalog
         .get_view(
-          TenantId::new(1),
+          OrgId::new(1),
           DatabaseId::new(2),
           SchemaId::new(3),
           7,
@@ -105,18 +100,13 @@ fn meta_object_round_trip_and_delete() -> TestResult {
     schema.object_id = 3;
     assert_eq!(
       catalog
-        .get_schema(
-          TenantId::new(1),
-          DatabaseId::new(2),
-          SchemaId::new(3),
-          budget
-        )
+        .get_schema(OrgId::new(1), DatabaseId::new(2), SchemaId::new(3), budget)
         .await?,
       Some(schema.clone())
     );
     assert_eq!(
       catalog
-        .list_schema_li(TenantId::new(1), DatabaseId::new(2), budget)
+        .list_schema_li(OrgId::new(1), DatabaseId::new(2), budget)
         .await?,
       vec![schema]
     );
@@ -154,7 +144,7 @@ fn object_write_needs_parent_database_and_schema() -> TestResult {
     ));
 
     catalog
-      .register_database(TenantId::new(1), &database(), None, budget)
+      .register_database(OrgId::new(1), &database(), None, budget)
       .await?;
     // The database exists now, but the parent schema row was never created.
     assert!(matches!(
@@ -173,12 +163,7 @@ fn object_write_needs_parent_database_and_schema() -> TestResult {
 
     // Deleting the schema invalidates every later object write.
     catalog
-      .delete_schema(
-        TenantId::new(1),
-        DatabaseId::new(2),
-        SchemaId::new(3),
-        budget,
-      )
+      .delete_schema(OrgId::new(1), DatabaseId::new(2), SchemaId::new(3), budget)
       .await?;
     assert!(matches!(
       catalog.put_view(&view(7, "v1"), budget).await,
@@ -198,7 +183,7 @@ fn delete_schema_removes_every_object_of_the_schema() -> TestResult {
     let catalog = Catalog::new(MockTiKvClient::new(cluster, codec))?;
     let budget = TimeoutBudget::empty();
     catalog
-      .register_database(TenantId::new(1), &database(), None, budget)
+      .register_database(OrgId::new(1), &database(), None, budget)
       .await?;
     let mut schema = view(3, "public");
     schema.object_id = 3;
@@ -215,40 +200,25 @@ fn delete_schema_removes_every_object_of_the_schema() -> TestResult {
     catalog.put_view(&other, budget).await?;
 
     catalog
-      .delete_schema(
-        TenantId::new(1),
-        DatabaseId::new(2),
-        SchemaId::new(3),
-        budget,
-      )
+      .delete_schema(OrgId::new(1), DatabaseId::new(2), SchemaId::new(3), budget)
       .await?;
 
     assert!(
       catalog
-        .get_schema(
-          TenantId::new(1),
-          DatabaseId::new(2),
-          SchemaId::new(3),
-          budget
-        )
+        .get_schema(OrgId::new(1), DatabaseId::new(2), SchemaId::new(3), budget)
         .await?
         .is_none()
     );
     assert!(
       catalog
-        .list_view_li(
-          TenantId::new(1),
-          DatabaseId::new(2),
-          SchemaId::new(3),
-          budget
-        )
+        .list_view_li(OrgId::new(1), DatabaseId::new(2), SchemaId::new(3), budget)
         .await?
         .is_empty()
     );
     assert!(
       catalog
         .get_seq(
-          TenantId::new(1),
+          OrgId::new(1),
           DatabaseId::new(2),
           SchemaId::new(3),
           8,
@@ -260,7 +230,7 @@ fn delete_schema_removes_every_object_of_the_schema() -> TestResult {
     assert!(
       catalog
         .get_extension(
-          TenantId::new(1),
+          OrgId::new(1),
           DatabaseId::new(2),
           SchemaId::new(3),
           11,
@@ -271,12 +241,7 @@ fn delete_schema_removes_every_object_of_the_schema() -> TestResult {
     );
     assert_eq!(
       catalog
-        .list_view_li(
-          TenantId::new(1),
-          DatabaseId::new(2),
-          SchemaId::new(4),
-          budget
-        )
+        .list_view_li(OrgId::new(1), DatabaseId::new(2), SchemaId::new(4), budget)
         .await?
         .len(),
       1

@@ -3,7 +3,7 @@
 use core::{mem::size_of, num::NonZeroU32};
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, EngineKind, RoleId, SchemaId, TenantId};
+use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, SchemaId};
 use anydb_expr::ExprId;
 use anydb_plan::{
   AggregateNode, BoundValue, DdlKind, DdlNode, DmlSequencePlan, ExplainNode, HierarchyPath,
@@ -17,7 +17,7 @@ fn key(text: &str) -> PlanKey {
     PlanScope::new(
       EngineKind::Pg,
       1,
-      TenantId::new(1),
+      OrgId::new(1),
       DatabaseId::new(2),
       RoleId::new(3),
       false,

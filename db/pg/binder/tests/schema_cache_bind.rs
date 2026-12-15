@@ -1,6 +1,6 @@
 //! Binder coverage for `SchemaCache` alias columns and JSON table functions.
 
-use anydb_base::{DatabaseId, RoleId, SqlType, TenantId};
+use anydb_base::{DatabaseId, OrgId, RoleId, SqlType};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{
   BindContext, Error, OFFLINE_DB_NAME, PlanIr, PlanNode, RoleContext, SchemaSnapshot,
@@ -8,12 +8,8 @@ use anydb_plan::{
 use anydb_sql_dialect::PgDialect;
 
 fn bind(schema: &SchemaSnapshot, sql: &str) -> Result<PlanIr, Error> {
-  let ctx = BindContext::<PgDialect>::new(
-    TenantId::new(1),
-    DatabaseId::new(1),
-    OFFLINE_DB_NAME,
-    "alice",
-  );
+  let ctx =
+    BindContext::<PgDialect>::new(OrgId::new(1), DatabaseId::new(1), OFFLINE_DB_NAME, "alice");
   bind_sql(schema, ctx, RoleContext::role(RoleId::new(1)), sql)
 }
 

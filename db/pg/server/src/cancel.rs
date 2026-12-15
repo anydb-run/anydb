@@ -21,7 +21,7 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_net::{
   CancelHub, CancelKey, CancelPort, CancelRegistry, CancelReq, IdleSweepWaker,
   MAX_CANCEL_SECRET_LEN, PID_CORE_MAX, PID_NODE_MASK, PID_SEQ_MASK, constant_time_eq, encode_pid,
@@ -80,8 +80,8 @@ pub struct IdleCancel {
   pub source: AbortSource,
   /// Secret a request must reproduce.
   pub secret: CancelSecret,
-  /// Tenant owning the parked database session.
-  pub tenant_id: TenantId,
+  /// Org owning the parked database session.
+  pub org_id: OrgId,
   /// Database attached to the parked session.
   pub db_id: DatabaseId,
 }

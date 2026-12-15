@@ -50,7 +50,7 @@ pub enum Error {
   /// The connect descriptor is not well formed.
   #[error("malformed TNS connect descriptor: {0}")]
   BadDescriptor(&'static str),
-  /// A login name is not a valid `user@tenant` form.
+  /// A login name is not a valid `user@org` form.
   #[error("malformed Oracle login name: {0}")]
   BadLogin(&'static str),
   /// The requested SDU cannot carry a packet header and payload.

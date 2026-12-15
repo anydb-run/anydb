@@ -11,7 +11,7 @@ mod support;
 
 use std::time::Instant;
 
-use anydb_base::{TenantId, TimeoutBudget, Tso};
+use anydb_base::{OrgId, TimeoutBudget, Tso};
 use anydb_cdc::CdcChange;
 use anydb_engine_spi::{CdcOrigin, ChangeOp};
 use anydb_kv::{KvClient, ReadMode, ScanReq};
@@ -36,7 +36,7 @@ fn put_change(key: Vec<u8>, value: Vec<u8>) -> CdcChange {
 async fn scan_db_map(cluster: &MockCluster) -> Vec<(Vec<u8>, Vec<u8>)> {
   let client = cluster::data_client(cluster, "valkey");
   let ts = client.tso().await.expect("db map tso");
-  let (begin, end) = db_map_range(TenantId::new(1));
+  let (begin, end) = db_map_range(OrgId::new(1));
   let mut cursor = begin;
   let mut out = Vec::new();
   loop {

@@ -1,9 +1,9 @@
-//! Sharded per-tenant DDL queue with a table-scoped scheduler lock.
+//! Sharded per-org DDL queue with a table-scoped scheduler lock.
 //!
 //! One `SYS_DDL_JOB` shard keeps only active jobs under `b'j'`; a finished or
 //! failed job moves to the `b'a'` archive prefix, so a terminal row can never
 //! block the head of the active queue. The scheduler lock itself is keyed by
-//! `(tenant, database, table)`: two different tables never exclude each other,
+//! `(org, database, table)`: two different tables never exclude each other,
 //! even when they hash onto the same queue shard, and the same table is served
 //! in queue order.
 //!
@@ -30,7 +30,7 @@ pub use lock::TableLease;
 
 use crate::error::{Error, Result};
 
-/// Default number of independent tenant shards.
+/// Default number of independent org shards.
 pub const DEFAULT_DDL_SHARD_CNT: u16 = 64;
 /// Largest supported shard count.
 pub const MAX_DDL_SHARD_CNT: u16 = 1_024;
@@ -79,18 +79,18 @@ pub trait JobFence<B: KvClient> {
   ) -> impl Future<Output = Result<Vec<MutationEntry>>>;
 }
 
-/// Deterministic shard of one tenant.
-pub fn shard_of(tenant_id: u64, shard_cnt: u16) -> u16 {
+/// Deterministic shard of one org.
+pub fn shard_of(org_id: u64, shard_cnt: u16) -> u16 {
   let shard_cnt = u64::from(shard_cnt.max(1));
-  (hash64(&tenant_id.to_be_bytes()) % shard_cnt) as u16
+  (hash64(&org_id.to_be_bytes()) % shard_cnt) as u16
 }
 
-/// Key of one active job row ordered by `(shard, job_id, tenant_id)`.
-pub(crate) fn active_key(shard: u16, job_id: u64, tenant_id: u64) -> Vec<u8> {
+/// Key of one active job row ordered by `(shard, job_id, org_id)`.
+pub(crate) fn active_key(shard: u16, job_id: u64, org_id: u64) -> Vec<u8> {
   let mut out = shard_prefix(ACTIVE_TAG, shard);
   out.reserve(16);
   out.extend_from_slice(&job_id.to_be_bytes());
-  out.extend_from_slice(&tenant_id.to_be_bytes());
+  out.extend_from_slice(&org_id.to_be_bytes());
   out
 }
 
@@ -98,10 +98,10 @@ pub(crate) fn active_key(shard: u16, job_id: u64, tenant_id: u64) -> Vec<u8> {
 ///
 /// Exposed so health checks and regression tests can assert that a finished
 /// DDL call removed its lock row instead of leaving it to expire.
-pub fn table_lock_key(tenant_id: u64, db_id: u64, table_id: u64) -> Vec<u8> {
+pub fn table_lock_key(org_id: u64, db_id: u64, table_id: u64) -> Vec<u8> {
   let mut out = record_prefix(TABLE_LOCK_TAG);
   out.reserve(24);
-  out.extend_from_slice(&tenant_id.to_be_bytes());
+  out.extend_from_slice(&org_id.to_be_bytes());
   out.extend_from_slice(&db_id.to_be_bytes());
   out.extend_from_slice(&table_id.to_be_bytes());
   out
@@ -260,13 +260,13 @@ impl<B: KvClient> DdlQueue<B> {
     self.shard_cnt
   }
 
-  /// Shard serving one tenant.
+  /// Shard serving one org.
   #[inline]
-  pub fn shard_of(&self, tenant_id: u64) -> u16 {
-    shard_of(tenant_id, self.shard_cnt)
+  pub fn shard_of(&self, org_id: u64) -> u16 {
+    shard_of(org_id, self.shard_cnt)
   }
 
-  /// Persists one new job in its tenant shard under a held scheduler lease.
+  /// Persists one new job in its org shard under a held scheduler lease.
   ///
   /// The lease check, its optional renewal and the job row share one TSO and
   /// one transaction, so a takeover committed between the check and the write
@@ -277,13 +277,13 @@ impl<B: KvClient> DdlQueue<B> {
     lease: &L,
     budget: TimeoutBudget,
   ) -> Result<u16> {
-    let shard = self.shard_of(job.tenant_id);
+    let shard = self.shard_of(job.org_id);
     if shard != lease.shard() {
       return Err(Error::LeaseLost);
     }
     let ts = self.backend.tso().await?;
     let mut mutation_li = lease.fence_mutation_li(ts, true, budget).await?;
-    let key = active_key(shard, job.job_id, job.tenant_id);
+    let key = active_key(shard, job.job_id, job.org_id);
     mutation_li.push(MutationEntry::put(&key, &job.encode()?).with_assertion(Assertion::NotExist));
     match commit_mutation_li_at(&self.backend, mutation_li, ts, budget).await {
       Ok(_) => Ok(shard),
@@ -401,12 +401,12 @@ impl<B: KvClient> DdlQueue<B> {
     lease: &L,
     budget: TimeoutBudget,
   ) -> Result<Option<DdlJob>> {
-    let shard = self.shard_of(job.tenant_id);
+    let shard = self.shard_of(job.org_id);
     if shard != lease.shard() {
       return Err(Error::LeaseLost);
     }
     let ts = self.backend.tso().await?;
-    let key = active_key(shard, job.job_id, job.tenant_id);
+    let key = active_key(shard, job.job_id, job.org_id);
     let raw = self
       .backend
       .get(GetReq {
@@ -459,12 +459,12 @@ impl<B: KvClient> DdlQueue<B> {
     lease: &L,
     budget: TimeoutBudget,
   ) -> Result<()> {
-    if self.shard_of(job.tenant_id) != lease.shard() {
+    if self.shard_of(job.org_id) != lease.shard() {
       return Err(Error::LeaseLost);
     }
     let ts = self.backend.tso().await?;
     let mut mutation_li = lease.fence_mutation_li(ts, true, budget).await?;
-    let key = active_key(lease.shard(), job.job_id, job.tenant_id);
+    let key = active_key(lease.shard(), job.job_id, job.org_id);
     mutation_li.push(MutationEntry::put(&key, &job.encode()?).with_assertion(Assertion::Exist));
     match commit_mutation_li_at(&self.backend, mutation_li, ts, budget).await {
       Ok(_) => Ok(()),

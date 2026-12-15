@@ -15,17 +15,17 @@ use core::{
 use std::rc::Rc;
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, OwnedDatum, RoleId, RoleScope, SchemaId, SqlArray, SqlType, TenantId,
+  ColId, DatabaseId, IndexId, OrgId, OwnedDatum, RoleId, RoleScope, SchemaId, SqlArray, SqlType,
   TimeoutCeiling,
 };
 use anydb_catalog::{
   ConstraintKind, ConstraintMeta, EnumTypeMeta, FkAction, FkMatch, GeneratedKind, IndexKind,
   IndexMeta, TableMeta, oid_key,
 };
+use anydb_org::OrgRole;
 use anydb_pg_err::OidMap;
 use anydb_plan::{SchemaMeta, SequenceMeta, TableSnapshot, ViewMeta};
 use anydb_sql_ir::PolicyCommand;
-use anydb_tenant::TenantRole;
 use hio::sync::Notify;
 use ihash::{HashMap, HashSet};
 
@@ -98,7 +98,7 @@ pub struct SysContext {
   pub advisory_wait: Rc<RefCell<Option<Rc<Notify>>>>,
   /// Staged `set_config` writes forwarded to the owning session.
   pub(crate) guc_write_li: Option<Rc<RefCell<Vec<GucWrite>>>>,
-  /// Role membership pairs `(granted role, member role)` of the tenant.
+  /// Role membership pairs `(granted role, member role)` of the org.
   pub(crate) role_member_li: Vec<(String, String)>,
   /// Channels this session is currently `LISTEN`ing on.
   pub listening_channel_li: Vec<String>,
@@ -167,7 +167,7 @@ impl SysContext {
     self
   }
 
-  /// Attaches the tenant role membership pairs used to validate `SET ROLE`.
+  /// Attaches the org role membership pairs used to validate `SET ROLE`.
   #[must_use]
   pub fn with_role_member_li(mut self, role_member_li: Vec<(String, String)>) -> Self {
     self.role_member_li = role_member_li;
@@ -215,35 +215,35 @@ impl SysContext {
     self
   }
 
-  /// One visible `(tenant, database)` pair.
-  pub(crate) fn scope_li<S: MetaSource>(&self, source: &S) -> Vec<(TenantId, DatabaseId)> {
+  /// One visible `(org, database)` pair.
+  pub(crate) fn scope_li<S: MetaSource>(&self, source: &S) -> Vec<(OrgId, DatabaseId)> {
     let clamp = self.session.clamp();
     let mut scope_li = Vec::new();
     match self.session.scope {
       RoleScope::ClusterSuperuser => {
-        let mut tenant_index = 0;
-        while let Some(tenant) = source.tenant_at(tenant_index) {
+        let mut org_index = 0;
+        while let Some(org) = source.org_at(org_index) {
           let mut db_index = 0;
-          while let Some(db) = source.database_at(tenant, db_index) {
-            scope_li.push((tenant, db.db_id));
+          while let Some(db) = source.database_at(org, db_index) {
+            scope_li.push((org, db.db_id));
             db_index += 1;
           }
-          tenant_index += 1;
+          org_index += 1;
         }
       }
-      RoleScope::TenantAdmin => {
+      RoleScope::OrgAdmin => {
         let mut db_index = 0;
-        while let Some(db) = source.database_at(self.session.tenant_id, db_index) {
-          scope_li.push((self.session.tenant_id, db.db_id));
+        while let Some(db) = source.database_at(self.session.org_id, db_index) {
+          scope_li.push((self.session.org_id, db.db_id));
           db_index += 1;
         }
         if scope_li.is_empty() {
-          scope_li.push((self.session.tenant_id, self.session.db_id));
+          scope_li.push((self.session.org_id, self.session.db_id));
         }
       }
       RoleScope::DatabaseScoped => {
-        if clamp.admits(self.session.tenant_id, self.session.db_id) {
-          scope_li.push((self.session.tenant_id, self.session.db_id));
+        if clamp.admits(self.session.org_id, self.session.db_id) {
+          scope_li.push((self.session.org_id, self.session.db_id));
         }
       }
     }
@@ -307,11 +307,11 @@ impl Lookup {
   }
 
   /// Physical `SYS_META_OID` key that the point lookup must read.
-  pub fn sys_meta_oid_key(&self, tenant: TenantId, db: DatabaseId) -> Option<Vec<u8>> {
+  pub fn sys_meta_oid_key(&self, org: OrgId, db: DatabaseId) -> Option<Vec<u8>> {
     self
       .oid
       .or(self.attrelid)
-      .map(|oid| oid_key(tenant.get(), db.get(), oid))
+      .map(|oid| oid_key(org.get(), db.get(), oid))
   }
 }
 
@@ -358,10 +358,10 @@ impl SysPredicate {
   }
 }
 
-/// One resolved `(tenant, database)` scope.
+/// One resolved `(org, database)` scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Scope {
-  pub(crate) tenant: TenantId,
+  pub(crate) org: OrgId,
   pub(crate) db: DatabaseId,
 }
 
@@ -398,10 +398,7 @@ enum State {
   /// Static dictionary slice.
   Dict { row_li: DictRowList, index: usize },
   /// `pg_database`.
-  Database {
-    tenant_index: usize,
-    db_index: usize,
-  },
+  Database { org_index: usize, db_index: usize },
   /// Schema enumeration.
   Schema { scope: usize, index: usize },
   /// Table enumeration with an inner row index.

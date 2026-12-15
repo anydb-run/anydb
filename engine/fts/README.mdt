@@ -45,7 +45,7 @@ use anydb_fts::{GinConfig, GinDocKey, GinWriteKey, ShardedGin, TiKvGinStore};
 
 let gin = ShardedGin::new(GinConfig::new(1024, IndexId::new(7), None)).unwrap();
 let mut store = TiKvGinStore::new(&mut txn);
-let write = GinWriteKey::new(GinDocKey::new(tenant_id, db_id), now_ms);
+let write = GinWriteKey::new(GinDocKey::new(org_id, db_id), now_ms);
 let doc_id = gin
   .insert_text(&mut store, &allocator, write, &handle, "quick brown fox")
   .await?;

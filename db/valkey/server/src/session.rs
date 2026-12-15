@@ -4,7 +4,7 @@ use core::{net::SocketAddr, time::Duration};
 use std::time::Instant;
 
 use anydb_base::{
-  DatabaseId, EffectiveTimeout, EngineKind, RoleId, TenantId, TimeoutBudget, TimeoutCfg, Tso,
+  DatabaseId, EffectiveTimeout, EngineKind, OrgId, RoleId, TimeoutBudget, TimeoutCfg, Tso,
   UsageSlice, now_ms,
 };
 use anydb_engine_spi::{ConnLease, SessionIdentity, UsageSinkSpi};
@@ -78,11 +78,11 @@ pub(crate) struct ReplLink {
 /// Per-session bookkeeping of the ACL scans that fed the current policy.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct AclSyncClock {
-  /// `(TenantId, timestamp_ms)` of the last handshake scan, used for dedup.
-  pub(crate) stamp: Option<(TenantId, u64)>,
-  /// `(TenantId, snapshot TSO)` of the scan behind the current policy, so an
+  /// `(OrgId, timestamp_ms)` of the last handshake scan, used for dedup.
+  pub(crate) stamp: Option<(OrgId, u64)>,
+  /// `(OrgId, snapshot TSO)` of the scan behind the current policy, so an
   /// older CDC ACL commit never disconnects this session.
-  pub(crate) watermark: Option<(TenantId, Tso)>,
+  pub(crate) watermark: Option<(OrgId, Tso)>,
 }
 
 /// Active Valkey session state independent of the transport.
@@ -159,8 +159,8 @@ pub struct ValkeySession {
   pub(crate) acl_sync: AclSyncClock,
   /// Outbound replication handshake and attachment of this connection.
   pub(crate) repl_link: Option<ReplLink>,
-  /// Highest committed write timestamp per `(tenant, database)` on this session.
-  write_ts_map: HashMap<(TenantId, DatabaseId), u64>,
+  /// Highest committed write timestamp per `(org, database)` on this session.
+  write_ts_map: HashMap<(OrgId, DatabaseId), u64>,
   /// Monotonic start of the pipeline batch currently being served.
   ///
   /// Every statement budget of the batch reuses this one reading instead of
@@ -177,7 +177,7 @@ impl ValkeySession {
     let mut usage = UsageSlice::new(
       EngineKind::Valkey,
       node_id,
-      TenantId::new(0),
+      OrgId::new(0),
       DatabaseId::new(0),
       RoleId::new(0),
     );
@@ -239,32 +239,32 @@ impl ValkeySession {
     self.batch_now
   }
 
-  /// Records one committed write timestamp for `(tenant_id, db_id)`.
+  /// Records one committed write timestamp for `(org_id, db_id)`.
   #[inline]
-  pub(crate) fn record_write_ts(&mut self, tenant_id: TenantId, db_id: DatabaseId, commit_ts: u64) {
+  pub(crate) fn record_write_ts(&mut self, org_id: OrgId, db_id: DatabaseId, commit_ts: u64) {
     if commit_ts == 0 {
       return;
     }
-    let slot = self.write_ts_map.entry((tenant_id, db_id)).or_insert(0);
+    let slot = self.write_ts_map.entry((org_id, db_id)).or_insert(0);
     if commit_ts > *slot {
       *slot = commit_ts;
     }
   }
 
-  /// Records every `(tenant_id, db_id, commit_ts)` write observed during one command.
-  pub(crate) fn record_write_li(&mut self, entry_li: &[(TenantId, DatabaseId, u64)]) {
-    for &(tenant_id, db_id, commit_ts) in entry_li {
-      self.record_write_ts(tenant_id, db_id, commit_ts);
+  /// Records every `(org_id, db_id, commit_ts)` write observed during one command.
+  pub(crate) fn record_write_li(&mut self, entry_li: &[(OrgId, DatabaseId, u64)]) {
+    for &(org_id, db_id, commit_ts) in entry_li {
+      self.record_write_ts(org_id, db_id, commit_ts);
     }
   }
 
-  /// Highest committed write timestamp recorded by this session for `(tenant_id, db_id)`.
+  /// Highest committed write timestamp recorded by this session for `(org_id, db_id)`.
   #[inline]
   #[must_use]
-  pub(crate) fn last_write_ts(&self, tenant_id: TenantId, db_id: DatabaseId) -> u64 {
+  pub(crate) fn last_write_ts(&self, org_id: OrgId, db_id: DatabaseId) -> u64 {
     self
       .write_ts_map
-      .get(&(tenant_id, db_id))
+      .get(&(org_id, db_id))
       .copied()
       .unwrap_or(0)
   }
@@ -276,14 +276,14 @@ impl ValkeySession {
     self.identity.is_some()
   }
 
-  /// Tenant owning the current identity, or the system tenant before login.
+  /// Org owning the current identity, or the system org before login.
   #[inline]
   #[must_use]
-  pub fn tenant_id(&self) -> TenantId {
+  pub fn org_id(&self) -> OrgId {
     self
       .identity
       .as_ref()
-      .map_or(TenantId::new(0), |identity| identity.tenant_id)
+      .map_or(OrgId::new(0), |identity| identity.org_id)
   }
 
   /// Relative `idle_session_timeout`, or `0` when unlimited.
@@ -324,12 +324,12 @@ impl ValkeySession {
     self.db_name = identity.db_name.clone();
     self.effective = EffectiveTimeout::resolve(
       TimeoutCfg::default(),
-      identity.tenant_ceiling,
+      identity.org_ceiling,
       identity.db_ceiling,
       identity.role_ceiling,
     );
     self.cpu_remainder_ns = 0;
-    self.reset_usage(identity.tenant_id, identity.db_id, identity.role_id);
+    self.reset_usage(identity.org_id, identity.db_id, identity.role_id);
     self.identity = Some(identity);
     self.policy = lookup.policy;
     self.auth_required = false;
@@ -356,7 +356,7 @@ impl ValkeySession {
   /// Capture the owner before a command can switch logins or logical databases.
   pub(crate) fn cpu_owner(&self) -> (u64, u64, u64, u64) {
     (
-      self.usage.tenant_id,
+      self.usage.org_id,
       self.usage.db_id,
       self.usage.role_id,
       self.usage.window_start_ms,
@@ -364,11 +364,11 @@ impl ValkeySession {
   }
 
   pub(crate) fn record_cpu(&mut self, owner: (u64, u64, u64, u64), ns: u64) {
-    let (tenant, db, role, window) = owner;
-    if tenant == 0 {
+    let (org, db, role, window) = owner;
+    if org == 0 {
       return;
     }
-    if (tenant, db, role) == (self.usage.tenant_id, self.usage.db_id, self.usage.role_id) {
+    if (org, db, role) == (self.usage.org_id, self.usage.db_id, self.usage.role_id) {
       let ns = ns.saturating_add(u64::from(self.cpu_remainder_ns));
       self.cpu_remainder_ns = (ns % 1000) as u16;
       self.add_usage(0, 0, 0, ns / 1000);
@@ -378,7 +378,7 @@ impl ValkeySession {
       let mut slice = UsageSlice::new(
         EngineKind::Valkey,
         self.node_id,
-        TenantId::new(tenant),
+        OrgId::new(org),
         DatabaseId::new(db),
         RoleId::new(role),
       );
@@ -410,8 +410,8 @@ impl ValkeySession {
     if let Some(sink) = &self.usage_sink {
       let _ = sink.record_slice(self.usage);
     }
-    let (tenant_id, db_id, role_id) = self.usage_id_li();
-    self.reset_usage(tenant_id, db_id, role_id);
+    let (org_id, db_id, role_id) = self.usage_id_li();
+    self.reset_usage(org_id, db_id, role_id);
   }
 
   /// Takes the accumulated slice and clears the counters.
@@ -423,8 +423,8 @@ impl ValkeySession {
     }
     let mut slice = self.usage;
     slice.window_start_ms = window_start_ms;
-    let (tenant_id, db_id, role_id) = self.usage_id_li();
-    self.reset_usage(tenant_id, db_id, role_id);
+    let (org_id, db_id, role_id) = self.usage_id_li();
+    self.reset_usage(org_id, db_id, role_id);
     Some(slice)
   }
 
@@ -494,13 +494,13 @@ impl ValkeySession {
       out.extend_from_slice(&ms.to_le_bytes());
     }
     out.extend_from_slice(&self.token);
-    if let Some((tenant_id, stamp)) = self.acl_sync.stamp {
-      out.extend_from_slice(&tenant_id.get().to_le_bytes());
+    if let Some((org_id, stamp)) = self.acl_sync.stamp {
+      out.extend_from_slice(&org_id.get().to_le_bytes());
       out.extend_from_slice(&stamp.to_le_bytes());
     }
     out.push(u8::from(self.acl_sync.watermark.is_some()));
-    if let Some((tenant_id, tso)) = self.acl_sync.watermark {
-      out.extend_from_slice(&tenant_id.get().to_le_bytes());
+    if let Some((org_id, tso)) = self.acl_sync.watermark {
+      out.extend_from_slice(&org_id.get().to_le_bytes());
       out.extend_from_slice(&tso.get().to_le_bytes());
     }
     out.push(sni_len as u8);
@@ -527,8 +527,8 @@ impl ValkeySession {
     }
     let write_cnt = u32::try_from(self.write_ts_map.len()).unwrap_or(u32::MAX);
     out.extend_from_slice(&write_cnt.to_le_bytes());
-    for (&(tenant_id, db_id), &ts) in self.write_ts_map.iter().take(write_cnt as usize) {
-      out.extend_from_slice(&tenant_id.get().to_le_bytes());
+    for (&(org_id, db_id), &ts) in self.write_ts_map.iter().take(write_cnt as usize) {
+      out.extend_from_slice(&org_id.get().to_le_bytes());
       out.extend_from_slice(&db_id.get().to_le_bytes());
       out.extend_from_slice(&ts.to_le_bytes());
     }
@@ -547,7 +547,7 @@ impl ValkeySession {
   ) -> Self {
     let mut session = Self::new(state.version, client_id, state.token, state.node_id);
     if let Some(identity) = &identity {
-      session.usage.tenant_id = identity.tenant_id.get();
+      session.usage.org_id = identity.org_id.get();
       session.usage.role_id = identity.role_id.get();
     }
     session.identity = identity;
@@ -568,23 +568,23 @@ impl ValkeySession {
     session.effective = state.effective;
     session.usage.db_id = state.db_id.get();
     session.acl_sync = state.acl_sync;
-    for (tenant_id, db_id, ts) in state.write_ts_li {
-      session.record_write_ts(tenant_id, db_id, ts);
+    for (org_id, db_id, ts) in state.write_ts_li {
+      session.record_write_ts(org_id, db_id, ts);
     }
     session.sync_identity_db();
     session
   }
 
-  /// Tenant, database and role of the accumulated usage window.
-  fn usage_id_li(&self) -> (TenantId, DatabaseId, RoleId) {
+  /// Org, database and role of the accumulated usage window.
+  fn usage_id_li(&self) -> (OrgId, DatabaseId, RoleId) {
     match &self.identity {
       Some(identity) => (
-        identity.tenant_id,
+        identity.org_id,
         DatabaseId::new(self.usage.db_id),
         identity.role_id,
       ),
       None => (
-        TenantId::new(self.usage.tenant_id),
+        OrgId::new(self.usage.org_id),
         DatabaseId::new(self.usage.db_id),
         RoleId::new(self.usage.role_id),
       ),
@@ -600,8 +600,8 @@ impl ValkeySession {
   }
 
   /// Replaces the accumulated slice with a zeroed window.
-  fn reset_usage(&mut self, tenant_id: TenantId, db_id: DatabaseId, role_id: RoleId) {
-    let mut usage = UsageSlice::new(EngineKind::Valkey, self.node_id, tenant_id, db_id, role_id);
+  fn reset_usage(&mut self, org_id: OrgId, db_id: DatabaseId, role_id: RoleId) {
+    let mut usage = UsageSlice::new(EngineKind::Valkey, self.node_id, org_id, db_id, role_id);
     usage.window_start_ms = now_ms();
     self.usage = usage;
   }
@@ -638,8 +638,8 @@ pub(crate) struct IdleOverlay {
   pub is_tls: bool,
   /// Handshake dedup stamp and policy scan watermark.
   pub acl_sync: AclSyncClock,
-  /// Committed write timestamps per `(tenant, database)` preserved across idle parking.
-  pub write_ts_li: Vec<(TenantId, DatabaseId, u64)>,
+  /// Committed write timestamps per `(org, database)` preserved across idle parking.
+  pub write_ts_li: Vec<(OrgId, DatabaseId, u64)>,
 }
 
 /// Decodes one idle overlay produced by [`ValkeySession::encode_idle_overlay`].
@@ -675,10 +675,10 @@ pub(crate) fn decode_idle_overlay(payload: &[u8]) -> Result<IdleOverlay> {
     .map_err(|_| Error::Protocol("truncated session overlay token"))?;
   let mut pos = IDLE_OVERLAY_FIXED_BYTE;
   let stamp = if stamp_present != 0 {
-    let tenant_id = read_u64(payload, pos)?;
+    let org_id = read_u64(payload, pos)?;
     let stamp = read_u64(payload, pos + 8)?;
     pos += 16;
-    Some((TenantId::new(tenant_id), stamp))
+    Some((OrgId::new(org_id), stamp))
   } else {
     None
   };
@@ -687,10 +687,10 @@ pub(crate) fn decode_idle_overlay(payload: &[u8]) -> Result<IdleOverlay> {
     .ok_or(Error::Protocol("truncated session overlay watermark"))?;
   pos += 1;
   let watermark = if watermark_present != 0 {
-    let tenant_id = read_u64(payload, pos)?;
+    let org_id = read_u64(payload, pos)?;
     let tso = read_u64(payload, pos + 8)?;
     pos += 16;
-    Some((TenantId::new(tenant_id), Tso::new(tso)))
+    Some((OrgId::new(org_id), Tso::new(tso)))
   } else {
     None
   };
@@ -709,11 +709,11 @@ pub(crate) fn decode_idle_overlay(payload: &[u8]) -> Result<IdleOverlay> {
   pos += 4;
   let mut write_ts_li = Vec::with_capacity(write_cnt.min(64));
   for _ in 0..write_cnt {
-    let tenant_id = TenantId::new(read_u64(payload, pos)?);
+    let org_id = OrgId::new(read_u64(payload, pos)?);
     let db_id = DatabaseId::new(read_u64(payload, pos + 8)?);
     let ts = read_u64(payload, pos + 16)?;
     pos += 24;
-    write_ts_li.push((tenant_id, db_id, ts));
+    write_ts_li.push((org_id, db_id, ts));
   }
   if pos != payload.len() {
     return Err(Error::Protocol("trailing session overlay bytes"));

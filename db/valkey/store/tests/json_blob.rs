@@ -1,6 +1,6 @@
 use core::{cell::Cell, future::Future};
 
-use anydb_base::{DatabaseId, JsonbDoc, TenantId};
+use anydb_base::{DatabaseId, JsonbDoc, OrgId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
   Error, GcTask, JSON_ENC_CHUNKED, JSON_ENC_INLINE, JSON_INLINE_MAX_BYTES, JSON_TYPE_NAME,
@@ -31,8 +31,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   })
 }
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn db() -> DatabaseId {
@@ -48,7 +48,7 @@ fn store() -> (ValkeyStore<MockTiKvClient>, MockCluster, ValkeyKeyspace) {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster.clone(), codec);
-  let store = ValkeyStore::new(client, keyspace.clone(), tenant(), db())
+  let store = ValkeyStore::new(client, keyspace.clone(), org(), db())
     .unwrap()
     .with_clock(now_ms);
   (store, cluster, keyspace)
@@ -79,7 +79,7 @@ fn remove(store: &ValkeyStore<MockTiKvClient>, key: &[u8]) {
 }
 
 fn meta_of(cluster: &MockCluster, keyspace: &ValkeyKeyspace, key: &[u8]) -> Option<ValkeyMeta> {
-  let physical = keyspace.pack(&meta_key(tenant(), phys(), key));
+  let physical = keyspace.pack(&meta_key(org(), phys(), key));
   cluster
     .get_value(&physical, cluster.tso_one())
     .map(|raw| decode_meta(&raw).unwrap())
@@ -91,15 +91,15 @@ fn chunk_value(
   version: u64,
   idx: u32,
 ) -> Option<Vec<u8>> {
-  let physical = keyspace.pack(&chunk_key(tenant(), phys(), version, idx));
+  let physical = keyspace.pack(&chunk_key(org(), phys(), version, idx));
   cluster.get_value(&physical, cluster.tso_one())
 }
 
 fn gc_queued(cluster: &MockCluster, keyspace: &ValkeyKeyspace, version: u64) -> bool {
   // The queue key is time-ordered, so the task is found by scanning the
-  // tenant/database queue and matching the version the value carries.
-  let physical_prefix = keyspace.pack(&gc_queue_prefix(tenant(), phys()));
-  let physical_end = keyspace.pack(&gc_queue_end(tenant(), phys()));
+  // org/database queue and matching the version the value carries.
+  let physical_prefix = keyspace.pack(&gc_queue_prefix(org(), phys()));
+  let physical_end = keyspace.pack(&gc_queue_end(org(), phys()));
   cluster
     .scan_range(&physical_prefix, &physical_end, cluster.tso_one(), 512)
     .iter()
@@ -194,7 +194,7 @@ fn ttl_is_preserved_and_expired_documents_disappear() {
     exact_len: i64::try_from(value.as_bytes().len()).unwrap(),
     ext_header: value.as_bytes().to_vec(),
   };
-  let physical = keyspace.pack(&meta_key(tenant(), phys(), b"ttl"));
+  let physical = keyspace.pack(&meta_key(org(), phys(), b"ttl"));
   let start_ts = cluster.tso_one();
   let commit_ts = cluster.tso_one();
   cluster.commit_write(
@@ -251,7 +251,7 @@ fn edit_many_writes_every_key() {
 fn wrong_type_keys_are_rejected() {
   let (store, cluster, keyspace) = store();
   let meta = ValkeyMeta::new(ValkeyType::String, 3);
-  let physical = keyspace.pack(&meta_key(tenant(), phys(), b"s"));
+  let physical = keyspace.pack(&meta_key(org(), phys(), b"s"));
   let start_ts = cluster.tso_one();
   let commit_ts = cluster.tso_one();
   cluster.commit_write(

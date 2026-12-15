@@ -1,7 +1,7 @@
 [package]
 name = "anydb_autoid"
 description = "Adaptive zero-waste auto-increment windows and bounded per-core caches"
-keywords = ["database", "auto-increment", "tikv", "postgresql", "multi-tenant"]
+keywords = ["database", "auto-increment", "tikv", "postgresql", "multi-org"]
 categories = ["database", "data-structures"]
 version = "0.1.2"
 edition.workspace = true

@@ -1,6 +1,6 @@
 //! Billing arithmetic helpers.
 
-use anydb_base::{DatabaseId, RoleId, TenantId};
+use anydb_base::{DatabaseId, OrgId, RoleId};
 use anydb_sysview::{SessionAuth, UsageCounter, UsageSnapshot, carried_byte_sec, pg_size_pretty};
 
 #[test]
@@ -17,11 +17,11 @@ fn size_pretty_unit_li() {
 
 fn session() -> SessionAuth {
   SessionAuth::database_scoped(
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(1),
     RoleId::new(10),
     "anydb",
-    "tenant_a",
+    "org_a",
     "alice",
   )
 }
@@ -32,14 +32,14 @@ fn heterogeneous_rollup_timestamps_carry_each_node_independently() {
   let snapshot = UsageSnapshot {
     current_li: vec![
       UsageCounter {
-        tenant_id: TenantId::new(1),
+        org_id: OrgId::new(1),
         db_id: DatabaseId::new(1),
         storage_byte: 1_000,
         last_rollup_ts: now - 10,
         ..UsageCounter::default()
       },
       UsageCounter {
-        tenant_id: TenantId::new(1),
+        org_id: OrgId::new(1),
         db_id: DatabaseId::new(1),
         storage_byte: 2_000,
         last_rollup_ts: now - 5,
@@ -48,7 +48,7 @@ fn heterogeneous_rollup_timestamps_carry_each_node_independently() {
     ],
     ..UsageSnapshot::default()
   };
-  let total = snapshot.current_for(&session(), TenantId::new(1), DatabaseId::new(1), now);
+  let total = snapshot.current_for(&session(), OrgId::new(1), DatabaseId::new(1), now);
   assert_eq!(total.storage_byte, 3_000);
   assert_eq!(
     total.storage_byte_sec, 20_000,
@@ -61,7 +61,7 @@ fn never_rolled_counter_does_not_bill_its_whole_lifetime() {
   let now = 1_700_000_000;
   let snapshot = UsageSnapshot {
     current_li: vec![UsageCounter {
-      tenant_id: TenantId::new(1),
+      org_id: OrgId::new(1),
       db_id: DatabaseId::new(1),
       storage_byte: 1_000,
       storage_byte_sec: 500,
@@ -70,6 +70,6 @@ fn never_rolled_counter_does_not_bill_its_whole_lifetime() {
     }],
     ..UsageSnapshot::default()
   };
-  let total = snapshot.current_for(&session(), TenantId::new(1), DatabaseId::new(1), now);
+  let total = snapshot.current_for(&session(), OrgId::new(1), DatabaseId::new(1), now);
   assert_eq!(total.storage_byte_sec, 500);
 }

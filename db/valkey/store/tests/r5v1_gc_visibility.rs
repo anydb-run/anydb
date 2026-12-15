@@ -3,7 +3,7 @@
 use core::{cell::Cell, future::Future};
 use std::{cell::RefCell, rc::Rc, time::Instant};
 
-use anydb_base::{AdaptiveWindow, DatabaseId, TenantId, TimeoutBudget};
+use anydb_base::{AdaptiveWindow, DatabaseId, OrgId, TimeoutBudget};
 use anydb_kv::{
   ConfirmedEnd, CoprBatch, CoprReq, DestroyReq, GcLockMetric, GcLockProof, GcPd, GetReq,
   KeyspaceCodec, KvClient, KvIdentity, KvResult, Route, ScanLockReq, ScanLockResp, ScanReq,
@@ -31,8 +31,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   })
 }
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn db() -> DatabaseId {
@@ -53,7 +53,7 @@ fn timed_store() -> (
   let codec = cluster.codec("anydb").expect("anydb keyspace");
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster.clone(), codec.clone());
-  let store = ValkeyStore::new(client, keyspace.clone(), tenant(), db()).expect("store");
+  let store = ValkeyStore::new(client, keyspace.clone(), org(), db()).expect("store");
   (store, cluster, keyspace, codec)
 }
 
@@ -62,7 +62,7 @@ fn large_val(byte: u8) -> Vec<u8> {
 }
 
 fn meta_version(cluster: &MockCluster, keyspace: &ValkeyKeyspace, key: &[u8]) -> u64 {
-  let physical = keyspace.pack(&meta_key(tenant(), phys(), key));
+  let physical = keyspace.pack(&meta_key(org(), phys(), key));
   let raw = cluster
     .get_value(&physical, cluster.tso_one())
     .expect("meta exists");
@@ -75,7 +75,7 @@ fn chunk_val(
   version: u64,
   idx: u32,
 ) -> Option<Vec<u8>> {
-  let physical = keyspace.pack(&chunk_key(tenant(), phys(), version, idx));
+  let physical = keyspace.pack(&chunk_key(org(), phys(), version, idx));
   cluster.get_value(&physical, cluster.tso_one())
 }
 
@@ -85,7 +85,7 @@ fn load_stamp(
   phys_db: PhysDb,
   version: u64,
 ) -> Option<GcCommitStamp> {
-  let physical = keyspace.pack(&gc_commit_stamp_key(tenant(), phys_db, version));
+  let physical = keyspace.pack(&gc_commit_stamp_key(org(), phys_db, version));
   cluster
     .get_value(&physical, cluster.tso_one())
     .map(|raw| GcCommitStamp::decode(&raw).expect("valid commit stamp"))
@@ -285,7 +285,7 @@ fn post_commit_crash_before_finalise_recovers_with_conservative_tso() {
     let crashed = ValkeyStore::new(
       MockTiKvClient::new(cluster.clone(), codec),
       keyspace.clone(),
-      tenant(),
+      org(),
       db(),
     )
     .expect("crashed store")
@@ -433,7 +433,7 @@ fn multi_region_checks_every_region_on_same_store() {
     lag_start: Rc::clone(&lag_start),
     lag_safe_ts: Rc::clone(&lag_safe_ts),
   };
-  let store = ValkeyStore::new(wrapper, keyspace.clone(), tenant(), db()).expect("store");
+  let store = ValkeyStore::new(wrapper, keyspace.clone(), org(), db()).expect("store");
 
   block_on(async {
     store
@@ -443,7 +443,7 @@ fn multi_region_checks_every_region_on_same_store() {
     let old_ver = meta_version(&cluster, &keyspace, b"rkey");
     // Split `[version_start(old_ver), version_end(old_ver))` across TWO regions
     // on the same store by splitting right at chunk 1.
-    let split_physical = keyspace.pack(&chunk_key(tenant(), phys(), old_ver, 1));
+    let split_physical = keyspace.pack(&chunk_key(org(), phys(), old_ver, 1));
     cluster
       .split_region(&split_physical)
       .expect("split version range across two regions on same store");
@@ -507,7 +507,7 @@ fn sync_flush_and_drain_respect_local_and_remote_read_floor() {
   let old_scope_store = ValkeyStore::new(
     MockTiKvClient::new(cluster.clone(), codec),
     keyspace.clone(),
-    tenant(),
+    org(),
     db(),
   )
   .expect("old scope store")
@@ -557,7 +557,10 @@ fn sync_flush_and_drain_respect_local_and_remote_read_floor() {
       .await
       .expect("drain local");
     assert_eq!(rep_local.task_cnt, 0);
-    assert_eq!(rep_local.deny_reason_li, vec![GcDenyReason::LocalReadActive]);
+    assert_eq!(
+      rep_local.deny_reason_li,
+      vec![GcDenyReason::LocalReadActive]
+    );
 
     // Release local guard, but simulate an active remote read older than drop_ts.
     drop(guard);
@@ -572,7 +575,10 @@ fn sync_flush_and_drain_respect_local_and_remote_read_floor() {
       .await
       .expect("drain remote");
     assert_eq!(rep_remote.task_cnt, 0);
-    assert_eq!(rep_remote.deny_reason_li, vec![GcDenyReason::RemoteReadActive]);
+    assert_eq!(
+      rep_remote.deny_reason_li,
+      vec![GcDenyReason::RemoteReadActive]
+    );
 
     // Once both local and remote floors clear and safe point exceeds rotation,
     // destruction executes.
@@ -591,7 +597,7 @@ fn flush_db_crash_before_finalise_blocks_sync_destroy_until_repaired() {
   let old_scope_store = ValkeyStore::new(
     MockTiKvClient::new(cluster.clone(), codec.clone()),
     keyspace.clone(),
-    tenant(),
+    org(),
     db(),
   )
   .expect("old scope store");
@@ -604,7 +610,7 @@ fn flush_db_crash_before_finalise_blocks_sync_destroy_until_repaired() {
     let crashed = ValkeyStore::new(
       MockTiKvClient::new(cluster.clone(), codec),
       keyspace.clone(),
-      tenant(),
+      org(),
       db(),
     )
     .expect("crashed store")

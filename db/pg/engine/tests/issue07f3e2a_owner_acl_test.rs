@@ -14,10 +14,10 @@ mod support;
 
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, EngineKind, TenantId, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{DatabaseId, EngineKind, OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_kv_mock::MockTiKvClient;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgTenantAuth};
+use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgOrgAuth};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -27,8 +27,8 @@ use support::SimEngine;
 type TestResult = Result<(), String>;
 
 async fn login(
-  auth: &PgTenantAuth<MockTiKvClient>,
-  tenant: &str,
+  auth: &PgOrgAuth<MockTiKvClient>,
+  org: &str,
   role: &str,
   db: &str,
 ) -> Result<SessionIdentity, String> {
@@ -37,10 +37,10 @@ async fn login(
     engine: EngineKind::Pg,
     role_name: role,
     database_name: db,
-    tenant_hint: Some(tenant),
+    org_hint: Some(org),
     sni_host: None,
     is_tls: false,
-    default_tenant: Some(tenant),
+    default_org: Some(org),
   };
   auth
     .resolve_auth(&req, TimeoutBudget::empty(), &abort.token())
@@ -51,38 +51,37 @@ async fn login(
 
 struct Fixture {
   engine: Rc<EngineCtx<MockTiKvClient>>,
-  auth: PgTenantAuth<MockTiKvClient>,
+  auth: PgOrgAuth<MockTiKvClient>,
   admin: EmbedSqlSession<MockTiKvClient>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
 }
 
-async fn build(tenant: &str) -> Result<Fixture, String> {
+async fn build(org: &str) -> Result<Fixture, String> {
   let engine =
     Rc::new(support::mock_engine(&AnyDbConfig::default()).map_err(|err| err.to_string())?);
-  let (tenant_meta, db_meta, _) = engine
-    .seed(tenant, "main_db", "admin", TimeoutCeiling::default())
+  let (org_meta, db_meta, _) = engine
+    .seed(org, "main_db", "admin", TimeoutCeiling::default())
     .await
     .map_err(|err| err.to_string())?;
-  let auth =
-    PgTenantAuth::new(Rc::clone(&engine), 0, Some(tenant)).map_err(|err| err.to_string())?;
-  let admin_id = login(&auth, tenant, "admin", "main_db").await?;
+  let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(org)).map_err(|err| err.to_string())?;
+  let admin_id = login(&auth, org, "admin", "main_db").await?;
   Ok(Fixture {
     admin: EmbedSqlSession::new(Rc::clone(&engine), admin_id),
     engine,
     auth,
-    tenant_id: tenant_meta.tenant_id,
+    org_id: org_meta.org_id,
     db_id: db_meta.db_id,
   })
 }
 
 async fn session(
   engine: &Rc<EngineCtx<MockTiKvClient>>,
-  auth: &PgTenantAuth<MockTiKvClient>,
-  tenant: &str,
+  auth: &PgOrgAuth<MockTiKvClient>,
+  org: &str,
   role: &str,
 ) -> Result<EmbedSqlSession<MockTiKvClient>, String> {
-  let id = login(auth, tenant, role, "main_db").await?;
+  let id = login(auth, org, role, "main_db").await?;
   Ok(EmbedSqlSession::new(Rc::clone(engine), id))
 }
 
@@ -98,8 +97,8 @@ GRANT USAGE ON SCHEMA public TO alice, bob, carol;
 fn cross_node_replace_checks_and_preserves_routine_owner() -> TestResult {
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(async {
-    let tenant = "rev07f3e2a_replace";
-    let f = build(tenant).await?;
+    let org = "rev07f3e2a_replace";
+    let f = build(org).await?;
     let mut admin = f.admin;
     exec_all(
       &mut admin,
@@ -114,7 +113,7 @@ fn cross_node_replace_checks_and_preserves_routine_owner() -> TestResult {
       ),
     )
     .await?;
-    let mut alice = session(&f.engine, &f.auth, tenant, "alice").await?;
+    let mut alice = session(&f.engine, &f.auth, org, "alice").await?;
     exec_all(
       &mut alice,
       r#"
@@ -139,10 +138,10 @@ fn cross_node_replace_checks_and_preserves_routine_owner() -> TestResult {
         .map_err(|err| err.to_string())?,
     );
     let peer_auth =
-      PgTenantAuth::new(Rc::clone(&peer), 0, Some(tenant)).map_err(|err| err.to_string())?;
-    let peer_admin_id = login(&peer_auth, tenant, "admin", "main_db").await?;
+      PgOrgAuth::new(Rc::clone(&peer), 0, Some(org)).map_err(|err| err.to_string())?;
+    let peer_admin_id = login(&peer_auth, org, "admin", "main_db").await?;
     let mut peer_admin = EmbedSqlSession::new(Rc::clone(&peer), peer_admin_id);
-    let peer_bob_id = login(&peer_auth, tenant, "bob", "main_db").await?;
+    let peer_bob_id = login(&peer_auth, org, "bob", "main_db").await?;
     let mut peer_bob = EmbedSqlSession::new(Rc::clone(&peer), peer_bob_id);
 
     // Bob owns the schema, so only the persisted creator can stop his replace.
@@ -187,8 +186,8 @@ fn cross_node_replace_checks_and_preserves_routine_owner() -> TestResult {
 fn drop_function_requires_owner_and_honours_search_path() -> TestResult {
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(async {
-    let tenant = "rev07f3e2a_drop";
-    let f = build(tenant).await?;
+    let org = "rev07f3e2a_drop";
+    let f = build(org).await?;
     let mut admin = f.admin;
     exec_all(
       &mut admin,
@@ -202,8 +201,8 @@ fn drop_function_requires_owner_and_honours_search_path() -> TestResult {
       ),
     )
     .await?;
-    let mut bob = session(&f.engine, &f.auth, tenant, "bob").await?;
-    let mut carol = session(&f.engine, &f.auth, tenant, "carol").await?;
+    let mut bob = session(&f.engine, &f.auth, org, "bob").await?;
+    let mut carol = session(&f.engine, &f.auth, org, "carol").await?;
     exec_all(
       &mut bob,
       r#"
@@ -235,8 +234,8 @@ fn drop_function_requires_owner_and_honours_search_path() -> TestResult {
 fn alter_function_owner_checks_creator_and_persists() -> TestResult {
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(async {
-    let tenant = "rev07f3e2a_alter";
-    let f = build(tenant).await?;
+    let org = "rev07f3e2a_alter";
+    let f = build(org).await?;
     let mut admin = f.admin;
     exec_all(
       &mut admin,
@@ -253,7 +252,7 @@ fn alter_function_owner_checks_creator_and_persists() -> TestResult {
       ),
     )
     .await?;
-    let mut alice = session(&f.engine, &f.auth, tenant, "alice").await?;
+    let mut alice = session(&f.engine, &f.auth, org, "alice").await?;
     exec_all(
       &mut alice,
       r#"
@@ -271,7 +270,7 @@ fn alter_function_owner_checks_creator_and_persists() -> TestResult {
     // The schema owner is not the routine owner, so the transfer must be
     // rejected on the routine's real creator.
     exec_all(&mut admin, "ALTER SCHEMA alter_s OWNER TO carol;").await?;
-    let mut carol = session(&f.engine, &f.auth, tenant, "carol").await?;
+    let mut carol = session(&f.engine, &f.auth, org, "carol").await?;
     assert_eq!(
       exec_err(&mut carol, "ALTER FUNCTION alter_s.f() OWNER TO carol;").await?,
       "42501"
@@ -290,14 +289,14 @@ fn alter_function_owner_checks_creator_and_persists() -> TestResult {
         .clone_core(&AnyDbConfig::default())
         .map_err(|err| err.to_string())?,
     );
-    peer.mark_db_stale(f.tenant_id, f.db_id, 0, None);
+    peer.mark_db_stale(f.org_id, f.db_id, 0, None);
     peer
-      .ensure_db_loaded(f.tenant_id, f.db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(f.org_id, f.db_id, TimeoutBudget::empty())
       .await
       .map_err(|err| err.to_string())?;
     let peer_auth =
-      PgTenantAuth::new(Rc::clone(&peer), 0, Some(tenant)).map_err(|err| err.to_string())?;
-    let peer_carol_id = login(&peer_auth, tenant, "carol", "main_db").await?;
+      PgOrgAuth::new(Rc::clone(&peer), 0, Some(org)).map_err(|err| err.to_string())?;
+    let peer_carol_id = login(&peer_auth, org, "carol", "main_db").await?;
     let mut peer_carol = EmbedSqlSession::new(Rc::clone(&peer), peer_carol_id);
     assert_eq!(
       cell_str(&mut peer_carol, "SELECT alter_s.f();")
@@ -314,8 +313,8 @@ fn alter_function_owner_checks_creator_and_persists() -> TestResult {
 fn index_and_view_scan_enforce_base_table_acl() -> TestResult {
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(async {
-    let tenant = "rev07f3e2a_view";
-    let f = build(tenant).await?;
+    let org = "rev07f3e2a_view";
+    let f = build(org).await?;
     let mut admin = f.admin;
     exec_all(
       &mut admin,
@@ -330,7 +329,7 @@ fn index_and_view_scan_enforce_base_table_acl() -> TestResult {
       ),
     )
     .await?;
-    let mut bob = session(&f.engine, &f.auth, tenant, "bob").await?;
+    let mut bob = session(&f.engine, &f.auth, org, "bob").await?;
     // The view definition reads `base_t`, which Bob may not select.
     assert_eq!(
       exec_err(&mut bob, "SELECT * FROM public.base_v;").await?,
@@ -356,8 +355,8 @@ fn index_and_view_scan_enforce_base_table_acl() -> TestResult {
 fn explain_analyze_rejects_modifying_cte_before_write() -> TestResult {
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(async {
-    let tenant = "rev07f3e2a_explain";
-    let f = build(tenant).await?;
+    let org = "rev07f3e2a_explain";
+    let f = build(org).await?;
     let mut admin = f.admin;
     exec_all(
       &mut admin,
@@ -378,7 +377,7 @@ fn explain_analyze_rejects_modifying_cte_before_write() -> TestResult {
         .as_deref(),
       Some("1")
     );
-    let mut carol = session(&f.engine, &f.auth, tenant, "carol").await?;
+    let mut carol = session(&f.engine, &f.auth, org, "carol").await?;
     assert_eq!(
       exec_err(
         &mut carol,
@@ -403,8 +402,8 @@ fn explain_analyze_rejects_modifying_cte_before_write() -> TestResult {
 fn sql_routine_security_definer_runs_as_owner_and_reports_prosecdef() -> TestResult {
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(async {
-    let tenant = "rev07f3e2a_sql_definer";
-    let f = build(tenant).await?;
+    let org = "rev07f3e2a_sql_definer";
+    let f = build(org).await?;
     let mut admin = f.admin;
     exec_all(
       &mut admin,
@@ -420,7 +419,7 @@ fn sql_routine_security_definer_runs_as_owner_and_reports_prosecdef() -> TestRes
       ),
     )
     .await?;
-    let mut alice = session(&f.engine, &f.auth, tenant, "alice").await?;
+    let mut alice = session(&f.engine, &f.auth, org, "alice").await?;
     exec_all(
       &mut alice,
       r#"
@@ -430,7 +429,7 @@ fn sql_routine_security_definer_runs_as_owner_and_reports_prosecdef() -> TestRes
       "#,
     )
     .await?;
-    let mut bob = session(&f.engine, &f.auth, tenant, "bob").await?;
+    let mut bob = session(&f.engine, &f.auth, org, "bob").await?;
     assert_eq!(
       cell_str(&mut bob, "SELECT alice_s.sql_probe();")
         .await?
@@ -455,8 +454,8 @@ fn sql_routine_security_definer_runs_as_owner_and_reports_prosecdef() -> TestRes
 fn definer_trigger_runs_as_owner() -> TestResult {
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(async {
-    let tenant = "rev07f3e2a_trigger";
-    let f = build(tenant).await?;
+    let org = "rev07f3e2a_trigger";
+    let f = build(org).await?;
     let mut admin = f.admin;
     exec_all(
       &mut admin,
@@ -472,7 +471,7 @@ fn definer_trigger_runs_as_owner() -> TestResult {
       ),
     )
     .await?;
-    let mut alice = session(&f.engine, &f.auth, tenant, "alice").await?;
+    let mut alice = session(&f.engine, &f.auth, org, "alice").await?;
     exec_all(
       &mut alice,
       r#"
@@ -490,7 +489,7 @@ fn definer_trigger_runs_as_owner() -> TestResult {
       "CREATE TRIGGER main_log AFTER INSERT ON public.main_t FOR EACH ROW EXECUTE FUNCTION alice_s.log_trg();",
     )
     .await?;
-    let mut bob = session(&f.engine, &f.auth, tenant, "bob").await?;
+    let mut bob = session(&f.engine, &f.auth, org, "bob").await?;
     exec_all(&mut bob, "INSERT INTO public.main_t VALUES (1);").await?;
     assert_eq!(
       cell_str(&mut admin, "SELECT count(*) FROM public.audit_t;")
@@ -542,8 +541,8 @@ fn merge_rejects_generated_always_target() -> TestResult {
 fn mixed_pl_and_sql_overload_and_missing_default_schema() -> TestResult {
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(async {
-    let tenant = "rev07f3e2a_overload";
-    let f = build(tenant).await?;
+    let org = "rev07f3e2a_overload";
+    let f = build(org).await?;
     let mut admin = f.admin;
     exec_all(
       &mut admin,
@@ -585,8 +584,8 @@ fn mixed_pl_and_sql_overload_and_missing_default_schema() -> TestResult {
 fn definer_owner_out_of_database_and_expired_are_rejected() -> TestResult {
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(async {
-    let tenant = "rev07f3e2a_owner_scope";
-    let f = build(tenant).await?;
+    let org = "rev07f3e2a_owner_scope";
+    let f = build(org).await?;
     let mut admin = f.admin;
     exec_all(
       &mut admin,
@@ -609,10 +608,10 @@ fn definer_owner_out_of_database_and_expired_are_rejected() -> TestResult {
       ),
     )
     .await?;
-    let store = f.engine.tenant_store().map_err(|err| err.to_string())?;
+    let store = f.engine.org_store().map_err(|err| err.to_string())?;
     let budget = TimeoutBudget::empty();
     let mut cross = store
-      .get_role_by_name(f.tenant_id, EngineKind::Pg, "cross_u", budget)
+      .get_role_by_name(f.org_id, EngineKind::Pg, "cross_u", budget)
       .await
       .map_err(|err| err.to_string())?
       .ok_or("cross_u missing")?;
@@ -622,7 +621,7 @@ fn definer_owner_out_of_database_and_expired_are_rejected() -> TestResult {
       .await
       .map_err(|err| err.to_string())?;
     let mut expired = store
-      .get_role_by_name(f.tenant_id, EngineKind::Pg, "expired_u", budget)
+      .get_role_by_name(f.org_id, EngineKind::Pg, "expired_u", budget)
       .await
       .map_err(|err| err.to_string())?
       .ok_or("expired_u missing")?;
@@ -631,7 +630,7 @@ fn definer_owner_out_of_database_and_expired_are_rejected() -> TestResult {
       .alter_role_budget(&expired, budget)
       .await
       .map_err(|err| err.to_string())?;
-    let mut carol = session(&f.engine, &f.auth, tenant, "carol").await?;
+    let mut carol = session(&f.engine, &f.auth, org, "carol").await?;
     exec_all(
       &mut admin,
       "ALTER FUNCTION public.scoped() OWNER TO cross_u;",

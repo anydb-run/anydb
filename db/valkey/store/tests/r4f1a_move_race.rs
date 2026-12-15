@@ -2,7 +2,7 @@
 
 use core::{cell::Cell, future::Future};
 
-use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget};
 use anydb_kv::{TiKvTxn, TxnCfg};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
@@ -29,8 +29,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   })
 }
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn db() -> DatabaseId {
@@ -59,7 +59,7 @@ impl Fixture {
   }
 
   fn store(&self, db_id: DatabaseId) -> ValkeyStore<MockTiKvClient> {
-    ValkeyStore::new(self.client(), self.keyspace.clone(), tenant(), db_id)
+    ValkeyStore::new(self.client(), self.keyspace.clone(), org(), db_id)
       .expect("store")
       .with_clock(now_ms)
   }
@@ -74,7 +74,7 @@ fn stage_db_map_rows(fx: &Fixture, db_raw_li: &[u64]) {
       .await
       .expect("begin");
     for db_raw in db_raw_li {
-      let key = db_map_key(tenant(), *db_raw);
+      let key = db_map_key(org(), *db_raw);
       txn
         .put(&key, &db_map_encode(DbMapEntry::identity(*db_raw)))
         .unwrap();
@@ -100,17 +100,14 @@ fn stage_sharded_external_hash(fx: &Fixture, key: &[u8], pair_li: &[(&str, &str)
       .await
       .expect("begin");
     txn
-      .put(
-        &meta_key(tenant(), phys(), key),
-        &encode_meta(&meta).unwrap(),
-      )
+      .put(&meta_key(org(), phys(), key), &encode_meta(&meta).unwrap())
       .unwrap();
     for (field, value) in pair_li {
       let mut raw = vec![0_u8; 8];
       raw.extend_from_slice(value.as_bytes());
       txn
         .put(
-          &hash_field_key(tenant(), phys(), version, field.as_bytes()),
+          &hash_field_key(org(), phys(), version, field.as_bytes()),
           &raw,
         )
         .unwrap();

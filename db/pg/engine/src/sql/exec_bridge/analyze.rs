@@ -119,7 +119,7 @@ pub(crate) fn check_plan_table_priv_with_transition<B: KvClient>(
       .catalog
       .acl
       .borrow()
-      .is_db_acl_strict(auth.tenant_id, auth.db_id)
+      .is_db_acl_strict(auth.org_id, auth.db_id)
   {
     return Ok(());
   }
@@ -218,7 +218,7 @@ fn check_table_id_priv<B: KvClient>(
   let meta = {
     let dir = engine.catalog.dir.borrow();
     dir
-      .table_by_id(auth.tenant_id, auth.db_id, table_id)
+      .table_by_id(auth.org_id, auth.db_id, table_id)
       .map(|entry| entry.meta.clone())
   };
   let Some(meta) = meta else {
@@ -249,7 +249,7 @@ pub(crate) fn check_one_table_priv<B: KvClient>(
       .catalog
       .acl
       .borrow()
-      .is_db_acl_strict(auth.tenant_id, auth.db_id)
+      .is_db_acl_strict(auth.org_id, auth.db_id)
   {
     return Ok(());
   }
@@ -261,7 +261,7 @@ pub(crate) fn check_one_table_priv<B: KvClient>(
   let acl = engine.catalog.acl.borrow();
   let mut granted = 0_u16;
   for role_id in role_id_li {
-    granted |= acl.table_priv_bits(auth.tenant_id, auth.db_id, table.table_id, role_id);
+    granted |= acl.table_priv_bits(auth.org_id, auth.db_id, table.table_id, role_id);
   }
   if (granted & required) == required {
     return Ok(());
@@ -292,7 +292,7 @@ pub(crate) fn check_view_select_priv<B: KvClient>(
   let entry = {
     let dir = engine.catalog.dir.borrow();
     dir
-      .view_li(auth.tenant_id, auth.db_id)
+      .view_li(auth.org_id, auth.db_id)
       .find(|entry| entry.meta.view_id == view_id)
       .map(|entry| {
         (
@@ -327,7 +327,7 @@ pub(crate) fn check_view_select_priv<B: KvClient>(
       .catalog
       .dir
       .borrow()
-      .table_by_id(auth.tenant_id, auth.db_id, backing_id)
+      .table_by_id(auth.org_id, auth.db_id, backing_id)
       .map(|t| t.meta.clone());
     if let Some(meta) = backing_meta
       && check_one_table_priv(engine, auth, catalog, &meta, PRIV_SELECT).is_ok()
@@ -350,7 +350,7 @@ fn check_obj_priv<B: KvClient>(
       .catalog
       .acl
       .borrow()
-      .is_db_acl_strict(auth.tenant_id, auth.db_id)
+      .is_db_acl_strict(auth.org_id, auth.db_id)
   {
     return Ok(());
   }
@@ -359,11 +359,11 @@ fn check_obj_priv<B: KvClient>(
     .catalog
     .dir
     .borrow()
-    .schema_by_id(auth.tenant_id, auth.db_id, req.schema_id)
+    .schema_by_id(auth.org_id, auth.db_id, req.schema_id)
     .map(|schema| schema.owner_role_id);
   let acl = engine.catalog.acl.borrow();
   let owner = acl
-    .obj_owner(auth.tenant_id, auth.db_id, req.kind, req.obj_id)
+    .obj_owner(auth.org_id, auth.db_id, req.kind, req.obj_id)
     .or(schema_owner);
   if owner.is_some_and(|id| role_id_li.contains(&id)) {
     return Ok(());
@@ -373,7 +373,7 @@ fn check_obj_priv<B: KvClient>(
   let acl = engine.catalog.acl.borrow();
   let mut granted = 0_u16;
   for role_id in role_id_li {
-    granted |= acl.obj_priv_bits(auth.tenant_id, auth.db_id, req.kind, req.obj_id, role_id);
+    granted |= acl.obj_priv_bits(auth.org_id, auth.db_id, req.kind, req.obj_id, role_id);
   }
   if (granted & req.required) == req.required {
     return Ok(());
@@ -397,7 +397,7 @@ fn check_schema_usage_priv<B: KvClient>(
     .catalog
     .dir
     .borrow()
-    .schema_by_id(auth.tenant_id, auth.db_id, schema_id)
+    .schema_by_id(auth.org_id, auth.db_id, schema_id)
     .cloned();
   let Some(schema) = schema else {
     return Ok(());
@@ -409,19 +409,14 @@ fn check_schema_usage_priv<B: KvClient>(
   }
   let acl = engine.catalog.acl.borrow();
   if schema.name.as_str() == "public"
-    && !acl.has_obj_acl(
-      auth.tenant_id,
-      auth.db_id,
-      ObjAclKind::Schema,
-      schema_id.get(),
-    )
+    && !acl.has_obj_acl(auth.org_id, auth.db_id, ObjAclKind::Schema, schema_id.get())
   {
     return Ok(());
   }
   let mut granted = 0_u16;
   for &role_id in role_id_li {
     granted |= acl.obj_priv_bits(
-      auth.tenant_id,
+      auth.org_id,
       auth.db_id,
       ObjAclKind::Schema,
       schema_id.get(),

@@ -1,7 +1,7 @@
 //! MariaDB `SHOW` introspection.
 //!
 //! Every handler renders its result locally from the listener directory and the
-//! tenant account store; no statement reaches the storage layer.
+//! org account store; no statement reaches the storage layer.
 
 use anydb_base::{ColId, PrivFlag, SchemaId};
 use anydb_catalog::{IndexState, TableMeta};
@@ -218,15 +218,15 @@ fn show_database_list<B: KvClient>(
   let host = session.peer_host.as_deref().unwrap_or("%");
   let engine = session.engine()?;
   let acl = engine.acl();
-  for (tenant_id, database) in dir.database_li() {
-    if *tenant_id != session.identity.tenant_id
+  for (org_id, database) in dir.database_li() {
+    if *org_id != session.identity.org_id
       || MariaDbSysView::is_system_schema(database.name.as_str())
     {
       continue;
     }
     if admin
       || acl.has_priv(
-        session.identity.tenant_id,
+        session.identity.org_id,
         session.identity.role_name.as_str(),
         host,
         PrivTarget {
@@ -269,7 +269,7 @@ fn show_table_list<B: KvClient>(
     row_li: Vec::new(),
   };
   for snapshot in dir.table_snapshot_li() {
-    if snapshot.meta.tenant_id != session.identity.tenant_id || snapshot.meta.db_id != db.db_id {
+    if snapshot.meta.org_id != session.identity.org_id || snapshot.meta.db_id != db.db_id {
       continue;
     }
     let mut row = vec![Some(snapshot.meta.name.as_str().to_owned())];
@@ -582,7 +582,7 @@ fn show_table_status<B: KvClient>(
   };
   ensure_db_visible(session, &db)?;
   for snapshot in dir.table_snapshot_li() {
-    if snapshot.meta.tenant_id != session.identity.tenant_id || snapshot.meta.db_id != db.db_id {
+    if snapshot.meta.org_id != session.identity.org_id || snapshot.meta.db_id != db.db_id {
       continue;
     }
     push_table_status_row(&mut table, snapshot.meta.name.as_str(), "InnoDB");
@@ -765,10 +765,10 @@ fn show_grant_list<B: KvClient>(
   // account keeps exact identifier lookup so `'user'@'other-host'` still
   // reports `1141`.
   let account_host = if user.is_none() || !admin {
-    acl.matched_host(session.identity.tenant_id, &name, self_host)
+    acl.matched_host(session.identity.org_id, &name, self_host)
   } else {
     acl
-      .has_account(session.identity.tenant_id, &name, &host)
+      .has_account(session.identity.org_id, &name, &host)
       .then(|| host.clone())
   };
   let Some(account_host) = account_host else {
@@ -778,7 +778,7 @@ fn show_grant_list<B: KvClient>(
       format!("There is no such grant defined for user '{name}' on host '{host}'"),
     )));
   };
-  let sql_li = acl.grant_sql_li(session.identity.tenant_id, &name, &account_host);
+  let sql_li = acl.grant_sql_li(session.identity.org_id, &name, &account_host);
   drop(acl);
   let column = format!("Grants for {name}@{host}");
   let mut table = ShowTable::new(&[column.as_str()]);

@@ -10,10 +10,10 @@ use std::{
 };
 
 use anydb::{
-  AnyDbConfig, PgTenantAuth,
-  instance::{DEFAULT_DATABASE, DEFAULT_ROLE, DEFAULT_TENANT},
+  AnyDbConfig, PgOrgAuth,
+  instance::{DEFAULT_DATABASE, DEFAULT_ORG, DEFAULT_ROLE},
 };
-use anydb_base::{DatabaseId, EngineKind, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, EngineKind, OrgId, TimeoutBudget};
 use anydb_catalog::CatalogInvalidation;
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_net::Shutdown;
@@ -222,21 +222,21 @@ fn distributed_lease_enforces_the_global_connection_cap() -> TestResult {
   runtime.block_on(async {
     let cfg = AnyDbConfig::default();
     let engine = Rc::new(support::mock_engine(&cfg)?);
-    let (mut tenant, ..) = engine
+    let (mut org, ..) = engine
       .seed(
-        DEFAULT_TENANT,
+        DEFAULT_ORG,
         DEFAULT_DATABASE,
         DEFAULT_ROLE,
-        cfg.default_tenant_timeout,
+        cfg.default_org_timeout,
       )
       .await?;
-    tenant.max_conn = 2;
-    engine.update_tenant(&tenant).await?;
+    org.max_conn = 2;
+    engine.update_org(&org).await?;
 
-    let auth_a = PgTenantAuth::new(Rc::clone(&engine), 0, Some(DEFAULT_TENANT))
-      .map_err(|err| err.to_string())?;
-    let auth_b = PgTenantAuth::new(Rc::clone(&engine), 1, Some(DEFAULT_TENANT))
-      .map_err(|err| err.to_string())?;
+    let auth_a =
+      PgOrgAuth::new(Rc::clone(&engine), 0, Some(DEFAULT_ORG)).map_err(|err| err.to_string())?;
+    let auth_b =
+      PgOrgAuth::new(Rc::clone(&engine), 1, Some(DEFAULT_ORG)).map_err(|err| err.to_string())?;
     // Zero grace makes the peer handover deterministic without waiting 5s.
     auth_a.plane().set_disconnect_grace_ms(0);
     auth_b.plane().set_disconnect_grace_ms(0);
@@ -245,10 +245,10 @@ fn distributed_lease_enforces_the_global_connection_cap() -> TestResult {
       engine: EngineKind::Pg,
       role_name: DEFAULT_ROLE,
       database_name: DEFAULT_DATABASE,
-      tenant_hint: None,
+      org_hint: None,
       sni_host: None,
       is_tls: false,
-      default_tenant: Some(DEFAULT_TENANT),
+      default_org: Some(DEFAULT_ORG),
     };
     let abort = AbortSource::new();
     let token = abort.token();
@@ -293,13 +293,13 @@ fn cross_core_invalidation_updates_epoch_without_echoing() -> TestResult {
   let engine = support::mock_engine(&AnyDbConfig::default())?;
   let (tx, rx) = mpmc::bounded_async::<CatalogInvalidation>(8);
   engine.set_invalidation_tx(tx);
-  let tenant = TenantId::new(1);
+  let org = OrgId::new(1);
   let db = DatabaseId::new(1);
-  let epoch1 = engine.bump_catalog_epoch(tenant, db, None);
+  let epoch1 = engine.bump_catalog_epoch(org, db, None);
   let sent = rx.try_recv()?;
-  assert_eq!(sent, CatalogInvalidation::database(tenant.get(), db.get()));
+  assert_eq!(sent, CatalogInvalidation::database(org.get(), db.get()));
 
-  let applied = engine.apply_invalidation(CatalogInvalidation::database(tenant.get(), db.get()));
+  let applied = engine.apply_invalidation(CatalogInvalidation::database(org.get(), db.get()));
   assert_eq!(applied, epoch1 + 1);
   assert!(
     rx.try_recv().is_err(),

@@ -2,7 +2,7 @@
 //!
 //! [`IrBinder<D>`] lowers [`anydb_sql_ir::IrStmt`] into the flat plan IR and
 //! resolves names through the four-level namespace
-//! (`TenantId -> DatabaseId -> SchemaId -> TableId`), applying `D::fold_ident`,
+//! (`OrgId -> DatabaseId -> SchemaId -> TableId`), applying `D::fold_ident`,
 //! the dialect namespace model and its default null ordering. The PostgreSQL
 //! AST binder lives in `anydb_pg_binder`. The optimizer prunes key ranges,
 //! clamps them inside the Mode A scope, and splits a logical pipeline into a
@@ -19,7 +19,7 @@ pub mod rls;
 
 pub use catalog::{
   CatalogSnapshotView, CatalogView, DefaultValue, ForeignKey, NoStatsCatalog, OFFLINE_DB_ID,
-  OFFLINE_DB_NAME, OFFLINE_TENANT_ID, PUBLIC_SCHEMA, PolicyMeta, SchemaMeta, SchemaSnapshot,
+  OFFLINE_DB_NAME, OFFLINE_ORG_ID, PUBLIC_SCHEMA, PolicyMeta, SchemaMeta, SchemaSnapshot,
   SchemaSnapshotContent, SequenceMeta, StatsCatalog, StatsCatalogSpi, SysCatalogProvider,
   TableSnapshot, ViewColumn, ViewMeta, resolve_role_member,
 };

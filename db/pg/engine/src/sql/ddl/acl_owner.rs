@@ -3,14 +3,14 @@
 
 use anydb_base::EngineKind;
 use anydb_kv::KvClient;
+use anydb_org::RoleMember;
 use anydb_parser::{GrantFamily, GrantObject, GrantStmt};
-use anydb_tenant::RoleMember;
 
 pub(super) use super::acl_owned::{exec_drop_owned, exec_reassign_owned};
 use super::{
   acl_object::{caller_effective_role_id_li, exec_non_routine_object_grant},
   context::{DdlCtx, node_id_part_li},
-  database_role::require_tenant_admin,
+  database_role::require_org_admin,
   db_clone::{resolve_database_id, resolve_role_by_name},
   default_acl::mark_db_acl_strict,
   parse_util::node_name,
@@ -48,7 +48,7 @@ pub(super) async fn exec_grant_stmt<B: KvClient>(
   let role_li = collect_name_li(arena, grant.role_li);
 
   if grant.object.is_none() {
-    require_tenant_admin(
+    require_org_admin(
       auth,
       if grant.revoke {
         "revoke role"
@@ -61,9 +61,9 @@ pub(super) async fn exec_grant_stmt<B: KvClient>(
       if granted_name.eq_ignore_ascii_case("public") {
         continue;
       }
-      let target = resolve_role_by_name(engine, auth.tenant_id, granted_name, budget).await?;
+      let target = resolve_role_by_name(engine, auth.org_id, granted_name, budget).await?;
       // Membership in a cluster superuser role is itself a cluster privilege,
-      // so a tenant administrator may never hand it out.
+      // so an org administrator may never hand it out.
       if target.scope == RoleScope::ClusterSuperuser && !auth.is_superuser {
         return Err(pg_error(
           SQLSTATE_INSUFFICIENT_PRIVILEGE,
@@ -74,15 +74,15 @@ pub(super) async fn exec_grant_stmt<B: KvClient>(
         if member_name.eq_ignore_ascii_case("public") {
           continue;
         }
-        let mut member = resolve_role_by_name(engine, auth.tenant_id, member_name, budget).await?;
+        let mut member = resolve_role_by_name(engine, auth.org_id, member_name, budget).await?;
         if grant.revoke {
           engine
-            .revoke_role_member(auth.tenant_id, target.role_id, member.role_id, budget)
+            .revoke_role_member(auth.org_id, target.role_id, member.role_id, budget)
             .await
             .map_err(engine_diag)?;
         } else {
           let edge = RoleMember {
-            tenant_id: auth.tenant_id,
+            org_id: auth.org_id,
             engine: EngineKind::Pg,
             role_id: target.role_id,
             member_id: member.role_id,
@@ -134,18 +134,18 @@ pub(super) async fn exec_grant_stmt<B: KvClient>(
         "invalid privilege type for function",
       ));
     }
-    mark_db_acl_strict(engine, auth.tenant_id, auth.db_id, budget).await?;
+    mark_db_acl_strict(engine, auth.org_id, auth.db_id, budget).await?;
     for sig_text in &routine_sig_li {
       let owner = engine
         .tier2
-        .routine_owner_of(auth.tenant_id, auth.db_id, sig_text);
+        .routine_owner_of(auth.org_id, auth.db_id, sig_text);
       require_routine_owner(engine, auth, sig_text, owner, budget).await?;
     }
     let delta_li = build_acl_delta_li(&grantee_id_li, auth.role_id, PRIV_EXECUTE, grant, true);
     for sig_text in &routine_sig_li {
       apply_execute_delta(
         engine,
-        auth.tenant_id,
+        auth.org_id,
         auth.db_id,
         sig_text,
         delta_li.clone(),
@@ -155,7 +155,7 @@ pub(super) async fn exec_grant_stmt<B: KvClient>(
     }
   }
   exec_non_routine_object_grant(ctx, grant, &grantee_id_li, &priv_li).await?;
-  engine.bump_catalog_epoch(auth.tenant_id, auth.db_id, None);
+  engine.bump_catalog_epoch(auth.org_id, auth.db_id, None);
   Ok(tag)
 }
 
@@ -187,7 +187,7 @@ fn resolve_grant_target_routine_li<B: KvClient>(
         .catalog
         .dir
         .borrow()
-        .schema(auth.tenant_id, auth.db_id, &schema_name)
+        .schema(auth.org_id, auth.db_id, &schema_name)
         .map(|schema| schema.schema_id);
       let Some(schema_id) = schema_id else {
         continue;
@@ -195,7 +195,7 @@ fn resolve_grant_target_routine_li<B: KvClient>(
       out.extend(
         engine
           .tier2
-          .routine_meta_li_for_schema(auth.tenant_id, auth.db_id, schema_id)
+          .routine_meta_li_for_schema(auth.org_id, auth.db_id, schema_id)
           .into_iter()
           .map(|(sig_text, ..)| sig_text),
       );
@@ -221,7 +221,7 @@ fn resolve_grant_target_routine_li<B: KvClient>(
     out.extend(
       engine
         .tier2
-        .matching_function_sig_li(auth.tenant_id, auth.db_id, schema, name, arg_sig.as_deref())
+        .matching_function_sig_li(auth.org_id, auth.db_id, schema, name, arg_sig.as_deref())
         .map_err(|err| pg_error("42725", err))?,
     );
   }
@@ -240,7 +240,7 @@ pub(super) async fn resolve_grant_target_li_roles<B: KvClient>(
     if grantee.eq_ignore_ascii_case("public") {
       grantee_id_li.push(PUBLIC_ROLE_ID);
     } else {
-      let role = resolve_role_by_name(engine, auth.tenant_id, grantee, budget).await?;
+      let role = resolve_role_by_name(engine, auth.org_id, grantee, budget).await?;
       grantee_id_li.push(role.role_id);
     }
   }
@@ -323,7 +323,7 @@ async fn exec_database_grant<B: KvClient>(
   let caller_role_li = caller_effective_role_id_li(engine, auth, budget).await;
 
   for db_name in &obj_li {
-    let db_id = resolve_database_id(engine, auth.tenant_id, db_name, budget)
+    let db_id = resolve_database_id(engine, auth.org_id, db_name, budget)
       .await?
       .ok_or_else(|| {
         PgDiag::new(
@@ -335,7 +335,7 @@ async fn exec_database_grant<B: KvClient>(
       .catalog
       .dir
       .borrow()
-      .database_meta(auth.tenant_id, db_id)
+      .database_meta(auth.org_id, db_id)
       .map_or(RoleId::new(0), |meta| meta.owner_role_id);
     let is_admin_or_owner = auth.is_superuser
       || auth.scope != RoleScope::DatabaseScoped
@@ -343,18 +343,11 @@ async fn exec_database_grant<B: KvClient>(
     if !is_admin_or_owner {
       let acl = engine.catalog.acl.borrow();
       let grant_opt = caller_role_li.iter().fold(0_u16, |acc, &rid| {
-        acc
-          | acl.obj_grant_option_bits(
-            auth.tenant_id,
-            db_id,
-            ObjAclKind::Database,
-            db_id.get(),
-            rid,
-          )
+        acc | acl.obj_grant_option_bits(auth.org_id, db_id, ObjAclKind::Database, db_id.get(), rid)
       });
       let granted_any = grant.revoke
         && acl
-          .obj_acl_grant_li(auth.tenant_id, db_id, ObjAclKind::Database, db_id.get())
+          .obj_acl_grant_li(auth.org_id, db_id, ObjAclKind::Database, db_id.get())
           .iter()
           .any(|item| caller_role_li.contains(&item.grantor) && (item.bits & priv_bits) != 0);
       let ok = if grant.revoke {
@@ -369,7 +362,7 @@ async fn exec_database_grant<B: KvClient>(
         ));
       }
     }
-    mark_db_acl_strict(engine, auth.tenant_id, db_id, budget).await?;
+    mark_db_acl_strict(engine, auth.org_id, db_id, budget).await?;
     if priv_bits != 0 && !grantee_id_li.is_empty() {
       let delta_li = build_acl_delta_li(
         &grantee_id_li,
@@ -379,7 +372,7 @@ async fn exec_database_grant<B: KvClient>(
         is_admin_or_owner,
       );
       let target = ObjAclTarget {
-        tenant_id: auth.tenant_id,
+        org_id: auth.org_id,
         db_id,
         kind: ObjAclKind::Database,
         obj_id: db_id.get(),
@@ -404,7 +397,7 @@ async fn exec_database_grant<B: KvClient>(
         if grantee.eq_ignore_ascii_case("public") {
           continue;
         }
-        let mut role = resolve_role_by_name(engine, auth.tenant_id, grantee, budget).await?;
+        let mut role = resolve_role_by_name(engine, auth.org_id, grantee, budget).await?;
         if role.scope == RoleScope::ClusterSuperuser {
           continue;
         }
@@ -428,9 +421,9 @@ async fn exec_database_grant<B: KvClient>(
         }
       }
     }
-    engine.bump_catalog_epoch(auth.tenant_id, db_id, None);
+    engine.bump_catalog_epoch(auth.org_id, db_id, None);
   }
-  engine.invalidate_tenant_cache(auth.tenant_id);
+  engine.invalidate_org_cache(auth.org_id);
   Ok(())
 }
 
@@ -506,7 +499,7 @@ pub(super) async fn resolve_role_by_name_or_session<B: KvClient>(
   {
     return Ok(auth.role_id);
   }
-  resolve_role_by_name(engine, auth.tenant_id, target, budget)
+  resolve_role_by_name(engine, auth.org_id, target, budget)
     .await
     .map(|role| role.role_id)
 }

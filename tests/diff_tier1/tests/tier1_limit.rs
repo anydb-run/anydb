@@ -1,12 +1,12 @@
-//! Tenant, database, role and session limits plus the billing-view guards.
+//! Org, database, role and session limits plus the billing-view guards.
 //!
 //! The four-level timeout policy resolves from the session overlay through the
-//! role, database and tenant ceilings. Billing views are read-only and scoped
-//! to the owning tenant; a database-scoped role may not read the tenant-wide
+//! role, database and org ceilings. Billing views are read-only and scoped
+//! to the owning org; a database-scoped role may not read the org-wide
 //! metering view.
 
 use anydb_base::EngineKind;
-use anydb_catalog::TenantPolicy;
+use anydb_catalog::OrgPolicy;
 mod test_support;
 
 use std::{
@@ -20,21 +20,21 @@ use anydb_base::{
 };
 use anydb_catalog::DatabaseMeta;
 use anydb_diff_tier1::{execute, fail, text_row_li, value};
+use anydb_org::{OrgMeta, OrgRole};
 use anydb_pg_proto::SqlSessionSpi;
-use anydb_tenant::{TenantMeta, TenantRole};
 use hio::{MockRuntime, sync::AbortSource};
 use test_support::TestError;
 
 type TestResult = Result<(), TestError>;
 
-/// Opens one session for an already seeded tenant, database and role.
+/// Opens one session for an already seeded org, database and role.
 fn session_for(
   engine: &Rc<test_support::MockEngine>,
-  tenant: TenantMeta,
+  org: OrgMeta,
   database: DatabaseMeta,
-  role: TenantRole,
+  role: OrgRole,
 ) -> test_support::MockSession {
-  let auth = auth_lookup(tenant, database, role).identity.clone();
+  let auth = auth_lookup(org, database, role).identity.clone();
   test_support::MockSession::new(Rc::clone(engine), auth)
 }
 
@@ -67,11 +67,11 @@ fn timeout_ceiling_enforces_42501_and_reset_inheritance() -> TestResult {
       lock_ttl_cap_ms: 6_000,
     };
     let engine = Rc::new(test_support::mock_engine(&AnyDbConfig::default())?);
-    let (tenant, database, role) = engine.seed("acme", "acme_db", "alice", ceiling).await?;
-    let tenant_id = tenant.tenant_id;
+    let (org, database, role) = engine.seed("acme", "acme_db", "alice", ceiling).await?;
+    let org_id = org.org_id;
     let db_id = database.db_id;
     let role_id = role.role_id;
-    let mut session = session_for(&engine, tenant, database, role);
+    let mut session = session_for(&engine, org, database, role);
 
     assert_eq!(show(&mut session, "statement_timeout").await?, "1000");
     assert_eq!(
@@ -90,7 +90,7 @@ fn timeout_ceiling_enforces_42501_and_reset_inheritance() -> TestResult {
     ] {
       let diag = fail(execute(&mut session, sql).await)?;
       assert_eq!(diag.sqlstate, "42501", "{sql}");
-      assert_eq!(diag.message, "timeout exceeds tenant limit", "{sql}");
+      assert_eq!(diag.message, "timeout exceeds org limit", "{sql}");
     }
 
     assert_eq!(
@@ -115,7 +115,7 @@ fn timeout_ceiling_enforces_42501_and_reset_inheritance() -> TestResult {
     assert_eq!(show(&mut session, "idle_session_timeout").await?, "5000");
 
     assert_eq!(tag(&mut session, "RESET statement_timeout").await?, "RESET");
-    // `RESET` drops the session overlay, so the tenant ceiling applies again.
+    // `RESET` drops the session overlay, so the org ceiling applies again.
     assert_eq!(show(&mut session, "statement_timeout").await?, "1000");
     assert_eq!(tag(&mut session, "RESET ALL").await?, "RESET");
     assert_eq!(show(&mut session, "transaction_timeout").await?, "2000");
@@ -156,44 +156,39 @@ fn timeout_ceiling_enforces_42501_and_reset_inheritance() -> TestResult {
       assert_eq!(diag.message, message);
     }
 
-    // A child ceiling may only tighten its tenant; a wider database or role
+    // A child ceiling may only tighten its org; a wider database or role
     // ceiling is rejected with `42501`.
     let mut database_meta = engine
       .probe()
       .kv
-      .get_database(tenant_id, db_id, TimeoutBudget::empty())
+      .get_database(org_id, db_id, TimeoutBudget::empty())
       .await?
       .ok_or("seeded database missing")?;
     database_meta.timeout_ceiling = TimeoutCeiling {
       statement_ms: ceiling.statement_ms + 1,
       ..ceiling
     };
-    let tenant_policy = engine
-      .tenant_store()
+    let org_policy = engine
+      .org_store()
       .map_err(|err| err.to_string())?
-      .get_tenant(tenant_id, TimeoutBudget::empty())
+      .get_org(org_id, TimeoutBudget::empty())
       .await?
-      .map(|tenant| TenantPolicy::new(tenant.timeout_ceiling, tenant.max_conn));
+      .map(|org| OrgPolicy::new(org.timeout_ceiling, org.max_conn));
     let err = engine
       .probe()
       .kv
-      .update_database(
-        tenant_id,
-        &database_meta,
-        tenant_policy,
-        TimeoutBudget::empty(),
-      )
+      .update_database(org_id, &database_meta, org_policy, TimeoutBudget::empty())
       .await
       .err()
       .ok_or("a wider database ceiling was accepted")?;
     assert_eq!(err.sqlstate(), "42501");
-    let tenant_store = engine.tenant_store().map_err(|err| err.to_string())?;
-    let mut role_meta = tenant_store
-      .get_role(tenant_id, EngineKind::Pg, role_id, TimeoutBudget::empty())
+    let org_store = engine.org_store().map_err(|err| err.to_string())?;
+    let mut role_meta = org_store
+      .get_role(org_id, EngineKind::Pg, role_id, TimeoutBudget::empty())
       .await?
       .ok_or("seeded role missing")?;
     role_meta.timeout_ceiling.lock_ms = ceiling.lock_ms + 1;
-    let err = tenant_store
+    let err = org_store
       .alter_role(&role_meta, TimeoutBudget::empty())
       .await
       .err()
@@ -220,7 +215,7 @@ fn timeout_ceiling_enforces_42501_and_reset_inheritance() -> TestResult {
 }
 
 #[test]
-fn billing_view_is_read_only_and_tenant_scoped() -> TestResult {
+fn billing_view_is_read_only_and_org_scoped() -> TestResult {
   let runtime = MockRuntime::new()?;
   runtime.block_on(async {
     let engine = Rc::new(test_support::mock_engine(&AnyDbConfig::default())?);
@@ -236,10 +231,10 @@ fn billing_view_is_read_only_and_tenant_scoped() -> TestResult {
 
     // The scope-derived views describe every visible database, while the
     // hourly and daily views only report committed rollup buckets. A freshly
-    // seeded tenant has no historical bucket, so those two views must stay
+    // seeded org has no historical bucket, so those two views must stay
     // empty instead of fabricating a row from the current counters.
     for (view, has_row) in [
-      ("pg_catalog.pg_stat_tenant_usage", true),
+      ("pg_catalog.pg_stat_org_usage", true),
       ("pg_catalog.pg_stat_database_usage", true),
       ("pg_catalog.pg_billing_current", true),
       ("pg_catalog.pg_billing_usage_hourly", false),
@@ -255,25 +250,19 @@ fn billing_view_is_read_only_and_tenant_scoped() -> TestResult {
       );
     }
 
-    // Historical billing views must not leak another tenant's buckets either.
+    // Historical billing views must not leak another org's buckets either.
     for view in [
       "pg_catalog.pg_billing_usage_hourly",
       "pg_catalog.pg_billing_usage_daily",
     ] {
       let out = value(execute(&mut beta_session, &format!("SELECT * FROM {view}")).await)?;
       assert!(!out.col_li.is_empty(), "{view} has no columns");
-      assert!(out.row_li.is_empty(), "{view} leaked a row across tenants");
+      assert!(out.row_li.is_empty(), "{view} leaked a row across orgs");
     }
 
-    // A committed usage slice becomes visible in its own tenant's current view
-    // and never in a sibling tenant's.
-    let mut slice = UsageSlice::new(
-      EngineKind::Pg,
-      0,
-      acme.tenant_id,
-      acme_db.db_id,
-      alice_role_id,
-    );
+    // A committed usage slice becomes visible in its own org's current view
+    // and never in a sibling org's.
+    let mut slice = UsageSlice::new(EngineKind::Pg, 0, acme.org_id, acme_db.db_id, alice_role_id);
     slice.read_op_cnt = 11;
     slice.write_op_cnt = 7;
     engine.record_usage_compaction(slice);
@@ -301,26 +290,26 @@ fn billing_view_is_read_only_and_tenant_scoped() -> TestResult {
       assert_eq!(
         row.first().map(String::as_str),
         Some("0"),
-        "a sibling tenant saw the committed slice"
+        "a sibling org saw the committed slice"
       );
     }
 
     let out = value(
       execute(
         &mut acme_session,
-        "SELECT tenant_id, db_id FROM pg_catalog.pg_billing_current",
+        "SELECT org_id, db_id FROM pg_catalog.pg_billing_current",
       )
       .await,
     )?;
     let row_li = text_row_li(&out);
     assert!(!row_li.is_empty());
     for row in &row_li {
-      let tenant_id = row
+      let org_id = row
         .first()
-        .ok_or("missing tenant_id")?
+        .ok_or("missing org_id")?
         .parse::<i64>()
         .map(|value| value as u64)?;
-      assert_eq!(tenant_id, acme.tenant_id.get());
+      assert_eq!(org_id, acme.org_id.get());
       let db_id = row
         .get(1)
         .ok_or("missing db_id")?
@@ -332,25 +321,25 @@ fn billing_view_is_read_only_and_tenant_scoped() -> TestResult {
     let out = value(
       execute(
         &mut beta_session,
-        "SELECT tenant_id FROM pg_catalog.pg_billing_current",
+        "SELECT org_id FROM pg_catalog.pg_billing_current",
       )
       .await,
     )?;
     for row in text_row_li(&out) {
-      let tenant_id = row
+      let org_id = row
         .first()
-        .ok_or("missing tenant_id")?
+        .ok_or("missing org_id")?
         .parse::<i64>()
         .map(|value| value as u64)?;
-      assert_eq!(tenant_id, beta.tenant_id.get());
-      assert_ne!(tenant_id, acme.tenant_id.get());
+      assert_eq!(org_id, beta.org_id.get());
+      assert_ne!(org_id, acme.org_id.get());
     }
 
-    // A database-scoped role cannot read the tenant-wide metering view and
+    // A database-scoped role cannot read the org-wide metering view and
     // cannot reach a billing view through the executor guard.
     let reader = engine
       .create_role(
-        acme.tenant_id,
+        acme.org_id,
         acme_db.db_id,
         "reader",
         RoleScope::DatabaseScoped,
@@ -361,13 +350,13 @@ fn billing_view_is_read_only_and_tenant_scoped() -> TestResult {
     let diag = fail(
       execute(
         &mut reader_session,
-        "SELECT * FROM pg_catalog.pg_stat_tenant_usage",
+        "SELECT * FROM pg_catalog.pg_stat_org_usage",
       )
       .await,
     )?;
     assert_eq!(diag.sqlstate, "42501");
     assert!(
-      diag.message.contains("tenant-wide metering"),
+      diag.message.contains("org-wide metering"),
       "{}",
       diag.message
     );

@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use anydb_base::{DatabaseId, OwnedDatum, SqlType, TenantId};
+use anydb_base::{DatabaseId, OrgId, OwnedDatum, SqlType};
 use anydb_pg_abi::{AbiScope, CFuncSpec, PgAbiHost};
 use anydb_plugin_spi::{
   PluginHost, PluginRegistry, PluginSqlResult, PluginSqlRow, PluginVolatility, Result as SpiResult,
@@ -51,7 +51,7 @@ fn fixture_status() -> anydb_plugin_spi::PluginFuncDef {
   let so_path = PgAbiHost::fixture_so_path().expect("compiled C fixture must be available");
   let mut abi = PgAbiHost::new();
   abi.add_search_dir(so_path.parent().expect("fixture parent directory"));
-  let scope = AbiScope::new(TenantId::new(1), DatabaseId::new(1));
+  let scope = AbiScope::new(OrgId::new(1), DatabaseId::new(1));
   let mut registry = PluginRegistry::new();
   abi
     .load_c_func(

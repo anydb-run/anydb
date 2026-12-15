@@ -1,4 +1,4 @@
-use anydb_base::{DatabaseId, PrivFlag, RoleId, SchemaId, TenantId};
+use anydb_base::{DatabaseId, OrgId, PrivFlag, RoleId, SchemaId};
 use anydb_mariadb_sysview::{
   BILLING_VIEW_BEGIN, BILLING_VIEW_END, CHARSET_SPEC_LI, COLLATION_SPEC_LI, DictCatalog,
   DictProgram, DictProgramKind, DictSession, DictValue, ENGINE_SPEC_LI, Error, MariaDbSysView,
@@ -50,16 +50,16 @@ fn database_usage_view_belongs_to_the_database_scope_range() {
   let view = relation_by_id(0x8800).expect("database usage view");
   assert_eq!(view.name, "anydb_database_usage");
   assert!(MariaDbSysView::is_billing_view(0x8800));
-  assert!(!MariaDbSysView::is_tenant_scope_view(0x8800));
-  assert!(MariaDbSysView::is_tenant_scope_view(BILLING_VIEW_BEGIN));
+  assert!(!MariaDbSysView::is_org_scope_view(0x8800));
+  assert!(MariaDbSysView::is_org_scope_view(BILLING_VIEW_BEGIN));
 }
 
 #[test]
 fn billing_and_readonly_ranges_do_not_overlap() {
   assert!(MariaDbSysView::is_billing_view(BILLING_VIEW_BEGIN));
   assert!(!MariaDbSysView::is_billing_view(BILLING_VIEW_END + 1));
-  assert!(MariaDbSysView::is_tenant_scope_view(BILLING_VIEW_BEGIN));
-  assert!(!MariaDbSysView::is_tenant_scope_view(BILLING_VIEW_END));
+  assert!(MariaDbSysView::is_org_scope_view(BILLING_VIEW_BEGIN));
+  assert!(!MariaDbSysView::is_org_scope_view(BILLING_VIEW_END));
   assert!(MariaDbSysView::is_readonly_system_id(1));
   assert!(!MariaDbSysView::is_readonly_system_id(0));
   assert!(!MariaDbSysView::is_typeof_fn("typeof"));
@@ -126,7 +126,7 @@ fn charset_and_collation_registries_stay_consistent() {
 /// Builds one routine entry for the render probes below.
 fn program(kind: DictProgramKind, db: &str, name: &str, raw: &str) -> DictProgram {
   DictProgram {
-    tenant: 1,
+    org: 1,
     kind,
     db: db.to_owned(),
     name: name.to_owned(),
@@ -140,7 +140,7 @@ fn program(kind: DictProgramKind, db: &str, name: &str, raw: &str) -> DictProgra
 /// Builds one trigger entry for the render probes below.
 fn trigger(db: &str, name: &str, raw: &str, table: &str) -> DictProgram {
   DictProgram {
-    tenant: 1,
+    org: 1,
     kind: DictProgramKind::Trigger,
     db: db.to_owned(),
     name: name.to_owned(),
@@ -154,7 +154,7 @@ fn trigger(db: &str, name: &str, raw: &str, table: &str) -> DictProgram {
 /// Builds one administrative session over the `appdb` database.
 fn session() -> DictSession<'static> {
   DictSession {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(1),
     db_name: "appdb",
     user: "alice",

@@ -1,6 +1,6 @@
 use core::{cell::Cell, future::Future};
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
   Error, ExpireCond, KeyValue, PhysDb, STRING_CHUNK_BYTES, SetCfg, ValkeyKeyspace, ValkeyStore,
@@ -25,8 +25,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   })
 }
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn db() -> DatabaseId {
@@ -38,7 +38,7 @@ fn store() -> ValkeyStore<MockTiKvClient> {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster, codec);
-  ValkeyStore::new(client, keyspace, tenant(), db())
+  ValkeyStore::new(client, keyspace, org(), db())
     .unwrap()
     .with_clock(now_ms)
 }
@@ -148,7 +148,7 @@ fn store_in(
   db_id: DatabaseId,
 ) -> ValkeyStore<MockTiKvClient> {
   let client = MockTiKvClient::new(cluster.clone(), keyspace.codec().clone());
-  ValkeyStore::new(client, keyspace.clone(), tenant(), db_id)
+  ValkeyStore::new(client, keyspace.clone(), org(), db_id)
     .unwrap()
     .with_clock(now_ms)
 }
@@ -196,7 +196,7 @@ fn copy_to_db_moves_inline_external_and_replaced_versions_atomically() {
     &raw_value(
       &cluster,
       &keyspace,
-      &meta_key(tenant(), PhysDb::identity(dst_db.get()), b"big"),
+      &meta_key(org(), PhysDb::identity(dst_db.get()), b"big"),
     )
     .unwrap(),
   )
@@ -208,8 +208,8 @@ fn copy_to_db_moves_inline_external_and_replaced_versions_atomically() {
   // The task is found by its version inside the time-ordered destination
   // queue, whose key carries the enqueue stamp the copy recorded.
   let dst_phys = PhysDb::identity(dst_db.get());
-  let queue_prefix = keyspace.pack(&gc_queue_prefix(tenant(), dst_phys));
-  let queue_end = keyspace.pack(&gc_queue_end(tenant(), dst_phys));
+  let queue_prefix = keyspace.pack(&gc_queue_prefix(org(), dst_phys));
+  let queue_end = keyspace.pack(&gc_queue_end(org(), dst_phys));
   assert!(
     cluster
       .scan_range(&queue_prefix, &queue_end, cluster.tso_one(), 64)
@@ -263,7 +263,7 @@ fn stale_binding_write_is_rejected_after_rotation() {
   let stale = ValkeyStore::new(
     MockTiKvClient::new(cluster.clone(), codec),
     keyspace,
-    tenant(),
+    org(),
     db_id,
   )
   .unwrap()

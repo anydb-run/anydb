@@ -52,9 +52,9 @@ impl MetaStream {
       SYS_META_OBJ => {
         // A delete carries no value; epoch zero still forces the entry out.
         let new_epoch = ObjHeader::decode(value).map_or(0, |header| header.catalog_epoch);
-        let (tenant_id, db_id, schema_id, logical_table) = parse_obj_key(key)?;
+        let (org_id, db_id, schema_id, logical_table) = parse_obj_key(key)?;
         Some(CatalogInvalidation::Table {
-          tenant_id,
+          org_id,
           db_id,
           schema_id,
           table_id: logical_table,
@@ -62,25 +62,25 @@ impl MetaStream {
         })
       }
       SYS_META_DB => {
-        let (tenant_id, db_id) = parse_db_key(key)?;
-        Some(CatalogInvalidation::database(tenant_id, db_id))
+        let (org_id, db_id) = parse_db_key(key)?;
+        Some(CatalogInvalidation::database(org_id, db_id))
       }
       SYS_META_SCHEMA => {
-        let (tenant_id, db_id, schema_id) = parse_schema_key(key)?;
-        Some(CatalogInvalidation::schema(tenant_id, db_id, schema_id))
+        let (org_id, db_id, schema_id) = parse_schema_key(key)?;
+        Some(CatalogInvalidation::schema(org_id, db_id, schema_id))
       }
       SYS_META_OID => {
-        let (tenant_id, db_id) = parse_oid_db_key(key)?;
-        Some(CatalogInvalidation::database(tenant_id, db_id))
+        let (org_id, db_id) = parse_oid_db_key(key)?;
+        Some(CatalogInvalidation::database(org_id, db_id))
       }
       SYS_SCHEMA_VER => {
-        let (tenant_id, db_id) = parse_schema_ver_key(key)?;
-        Some(CatalogInvalidation::database(tenant_id, db_id))
+        let (org_id, db_id) = parse_schema_ver_key(key)?;
+        Some(CatalogInvalidation::database(org_id, db_id))
       }
       SYS_SCHEMA_DIFF => {
         let diff = SchemaDiff::decode(value).ok()?;
         Some(CatalogInvalidation::Table {
-          tenant_id: diff.tenant_id.get(),
+          org_id: diff.org_id.get(),
           db_id: diff.db_id.get(),
           schema_id: diff.schema_id.get(),
           table_id: diff.table_id.get(),
@@ -88,10 +88,10 @@ impl MetaStream {
         })
       }
       SYS_META_VIEW..META_OBJECT_TABLE_END => {
-        let (tenant_id, db_id, schema_id, _) = parse_meta_object_key(table_id, key)?;
-        Some(CatalogInvalidation::schema(tenant_id, db_id, schema_id))
+        let (org_id, db_id, schema_id, _) = parse_meta_object_key(table_id, key)?;
+        Some(CatalogInvalidation::schema(org_id, db_id, schema_id))
       }
-      // Tenant and role identity rows live in the tenant control plane and do
+      // Org and role identity rows live in the org control plane and do
       // not address the table cache.
       _ => None,
     }

@@ -18,7 +18,7 @@ pub(crate) mod util;
 
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{DatabaseId, PrivFlag, RoleId, SqlType, TenantId, TimeoutBudget, UsageSlice};
+use anydb_base::{DatabaseId, OrgId, PrivFlag, RoleId, SqlType, TimeoutBudget, UsageSlice};
 use anydb_catalog::DatabaseMeta;
 use anydb_exec::ddl_implicit_commit;
 use anydb_kv::KvClient;
@@ -64,8 +64,8 @@ pub(crate) struct QueryCtx<'a, B: KvClient> {
   pub engine: &'a MariaDbEngine<B>,
   /// Catalog snapshot of this listener.
   pub dir: &'a Directory,
-  /// Tenant owning the session.
-  pub tenant_id: TenantId,
+  /// Org owning the session.
+  pub org_id: OrgId,
   /// Current database.
   pub db: &'a DatabaseMeta,
   /// Authenticated user name.
@@ -124,7 +124,7 @@ pub(crate) async fn run<B: KvClient>(
         let ctx = QueryCtx::<B> {
           engine: &engine,
           dir: &dir,
-          tenant_id: session.identity.tenant_id,
+          org_id: session.identity.org_id,
           db: &db,
           user: session.identity.role_name.as_str(),
           role_id: session.identity.role_id,
@@ -163,7 +163,7 @@ pub(crate) async fn run<B: KvClient>(
         let ctx = QueryCtx::<B> {
           engine: &engine,
           dir: &dir,
-          tenant_id: session.identity.tenant_id,
+          org_id: session.identity.org_id,
           db: &db,
           user: session.identity.role_name.as_str(),
           role_id: session.identity.role_id,
@@ -195,7 +195,7 @@ pub(crate) async fn run<B: KvClient>(
         let ctx = QueryCtx::<B> {
           engine: &engine,
           dir: &dir,
-          tenant_id: session.identity.tenant_id,
+          org_id: session.identity.org_id,
           db: &db,
           user: session.identity.role_name.as_str(),
           role_id: session.identity.role_id,
@@ -226,7 +226,7 @@ pub(crate) async fn run<B: KvClient>(
         let ctx = QueryCtx::<B> {
           engine: &engine,
           dir: &dir,
-          tenant_id: session.identity.tenant_id,
+          org_id: session.identity.org_id,
           db: &db,
           user: session.identity.role_name.as_str(),
           role_id: session.identity.role_id,
@@ -322,9 +322,7 @@ pub(crate) async fn use_database<B: KvClient>(
 ) -> Result<()> {
   let engine = session.engine()?.clone();
   let budget = session.statement_budget(Instant::now());
-  engine
-    .ensure_tenant(session.identity.tenant_id, budget)
-    .await?;
+  engine.ensure_org(session.identity.org_id, budget).await?;
   if MariaDbSysView::is_system_schema(name) {
     let sys_id =
       MariaDbSysView::system_schema_of(name).unwrap_or_else(MariaDbSysView::system_schema_id);
@@ -333,7 +331,7 @@ pub(crate) async fn use_database<B: KvClient>(
     session.set_database(canonical);
     return Ok(());
   }
-  let Some(db) = engine.database(session.identity.tenant_id, name) else {
+  let Some(db) = engine.database(session.identity.org_id, name) else {
     return Err(Error::from(SqlErr::new(
       1049,
       "42000",
@@ -376,9 +374,7 @@ async fn prepare_select<B: KvClient>(
   }
   let engine = session.engine()?.clone();
   let budget = session.statement_budget(Instant::now());
-  engine
-    .ensure_tenant(session.identity.tenant_id, budget)
-    .await?;
+  engine.ensure_org(session.identity.org_id, budget).await?;
   Ok((
     engine,
     synthetic_system_db(MariaDbSysView::system_schema_name()),
@@ -550,18 +546,16 @@ async fn prepare<B: KvClient>(
     return Err(no_database_err());
   }
   if MariaDbSysView::is_system_schema(&name) {
-    engine
-      .ensure_tenant(session.identity.tenant_id, budget)
-      .await?;
+    engine.ensure_org(session.identity.org_id, budget).await?;
     let db = synthetic_system_db(&name);
     session.identity.db_id = db.db_id;
     return Ok((engine, db, budget));
   }
   let db = engine
-    .ensure_database(session.identity.tenant_id, &name, budget)
+    .ensure_database(session.identity.org_id, &name, budget)
     .await?;
   engine
-    .ensure_namespace(session.identity.tenant_id, &db, budget)
+    .ensure_namespace(session.identity.org_id, &db, budget)
     .await?;
   session.identity.db_id = db.db_id;
   Ok((engine, db, budget))

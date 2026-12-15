@@ -1,7 +1,7 @@
 //! Issue 07 binding: string overloads, niladic date functions, calendar
 //! arithmetic, LIKE ESCAPE, greatest/least and window aggregate types.
 
-use anydb_base::{DatabaseId, RoleId, SqlType, TenantId};
+use anydb_base::{DatabaseId, OrgId, RoleId, SqlType};
 use anydb_expr::{ExprNode, FuncId};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{BindContext, Error, PlanIr, RoleContext, SchemaSnapshot};
@@ -14,7 +14,7 @@ fn bind(sql: &str) -> Result<PlanIr, Error> {
   )?;
   bind_sql(
     &schema,
-    BindContext::<PgDialect>::new(TenantId::new(1), DatabaseId::new(1), "anydb", "alice"),
+    BindContext::<PgDialect>::new(OrgId::new(1), DatabaseId::new(1), "anydb", "alice"),
     RoleContext::role(RoleId::new(1)),
     sql,
   )

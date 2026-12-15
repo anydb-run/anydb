@@ -1,4 +1,4 @@
-//! Reserved tenant-level system keys and their fixed zerocopy layouts.
+//! Reserved org-level system keys and their fixed zerocopy layouts.
 //!
 //! These keys live beside `SYS_VALKEY_GC`, never under a user `v{tid}` prefix.
 //! Each layout is a `#[repr(C)]` `Unaligned` struct, so encoding and decoding use
@@ -6,7 +6,7 @@
 
 use core::mem::size_of;
 
-use anydb_base::{TenantId, tso_physical_ms};
+use anydb_base::{OrgId, tso_physical_ms};
 use zerocopy::{
   FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::big_endian::U64,
 };
@@ -29,11 +29,11 @@ pub const SHA1_LEN: usize = 20;
 /// discarded container versions, so a disconnected channel does not leak.
 pub const PUBSUB_RETENTION_MS: u64 = 60_000;
 
-/// Fixed head of one tenant script cache key.
+/// Fixed head of one org script cache key.
 #[repr(C)]
 #[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
 pub(crate) struct ScriptKeyHead {
-  pub(crate) tenant_id: U64,
+  pub(crate) org_id: U64,
   pub(crate) sha1: [u8; SHA1_LEN],
   pub(crate) flush_epoch: U64,
 }
@@ -42,14 +42,14 @@ pub(crate) struct ScriptKeyHead {
 #[repr(C)]
 #[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
 pub(crate) struct FuncKeyHead {
-  pub(crate) tenant_id: U64,
+  pub(crate) org_id: U64,
 }
 
 /// Fixed head of one pub/sub registry key.
 #[repr(C)]
 #[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
 pub(crate) struct PubSubKeyHead {
-  pub(crate) tenant_id: U64,
+  pub(crate) org_id: U64,
   pub(crate) is_shard: u8,
 }
 
@@ -64,7 +64,7 @@ pub(crate) struct PubSubKeyTail {
 #[repr(C)]
 #[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
 pub(crate) struct DbMapKey {
-  pub(crate) tenant_id: U64,
+  pub(crate) org_id: U64,
   pub(crate) logical_db_id: U64,
 }
 
@@ -88,15 +88,15 @@ pub const DB_MAP_FORMAT_VER_V1: u8 = 1;
 /// The bound physical range may own rows outside the metadata interval.
 pub const DB_MAP_FLAG_HAS_EXTERNAL: u8 = 0x01;
 
-/// Fixed tenant head shared by the zero-copy system ranges.
+/// Fixed org head shared by the zero-copy system ranges.
 #[repr(C)]
 #[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
-pub struct TenantKeyHead {
-  /// Owning tenant.
-  pub tenant_id: U64,
+pub struct OrgKeyHead {
+  /// Owning org.
+  pub org_id: U64,
 }
 
-/// Resolved physical database of one tenant.
+/// Resolved physical database of one org.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DbMapEntry {
   /// Physical database backing the logical one.
@@ -119,9 +119,9 @@ impl DbMapEntry {
 
 /// Builds the `SYS_VALKEY_DB_MAP` key of one logical database.
 #[must_use]
-pub fn db_map_key(tenant_id: TenantId, logical_db_id: u64) -> Vec<u8> {
+pub fn db_map_key(org_id: OrgId, logical_db_id: u64) -> Vec<u8> {
   let head = DbMapKey {
-    tenant_id: U64::new(tenant_id.get()),
+    org_id: U64::new(org_id.get()),
     logical_db_id: U64::new(logical_db_id),
   };
   let mut out = Vec::with_capacity(SYS_VALKEY_DB_MAP.len() + size_of::<DbMapKey>());
@@ -130,7 +130,7 @@ pub fn db_map_key(tenant_id: TenantId, logical_db_id: u64) -> Vec<u8> {
   out
 }
 
-/// Builds the tenant directory epoch key of the logical database map.
+/// Builds the org directory epoch key of the logical database map.
 ///
 /// The key lives beside the `SYS_VALKEY_DB_MAP` rows under its own reserved
 /// prefix, so every raw map scan keeps decoding only fixed logical map keys.
@@ -139,20 +139,20 @@ pub fn db_map_key(tenant_id: TenantId, logical_db_id: u64) -> Vec<u8> {
 /// with a concurrent first registration instead of letting the new database
 /// escape the flush.
 #[must_use]
-pub fn db_dir_key(tenant_id: TenantId) -> Vec<u8> {
-  let head = TenantKeyHead {
-    tenant_id: U64::new(tenant_id.get()),
+pub fn db_dir_key(org_id: OrgId) -> Vec<u8> {
+  let head = OrgKeyHead {
+    org_id: U64::new(org_id.get()),
   };
-  let mut out = Vec::with_capacity(SYS_VALKEY_DB_DIR.len() + size_of::<TenantKeyHead>());
+  let mut out = Vec::with_capacity(SYS_VALKEY_DB_DIR.len() + size_of::<OrgKeyHead>());
   out.extend_from_slice(SYS_VALKEY_DB_DIR);
   out.extend_from_slice(head.as_bytes());
   out
 }
 
-/// Encoded width of one tenant directory epoch value.
+/// Encoded width of one org directory epoch value.
 pub const DB_DIR_VALUE_LEN: usize = size_of::<U64>();
 
-/// Encodes one tenant directory epoch.
+/// Encodes one org directory epoch.
 #[must_use]
 pub fn db_dir_encode(epoch: u64) -> [u8; DB_DIR_VALUE_LEN] {
   let value = U64::new(epoch);
@@ -161,7 +161,7 @@ pub fn db_dir_encode(epoch: u64) -> [u8; DB_DIR_VALUE_LEN] {
   out
 }
 
-/// Decodes one tenant directory epoch; a missing row is epoch zero.
+/// Decodes one org directory epoch; a missing row is epoch zero.
 pub fn db_dir_decode(raw: Option<&[u8]>) -> Result<u64> {
   let Some(raw) = raw else {
     return Ok(0);
@@ -194,7 +194,7 @@ pub fn db_map_encode(entry: DbMapEntry) -> [u8; DB_MAP_VALUE_LEN] {
 
 /// Decodes one `SYS_VALKEY_DB_MAP` value.
 ///
-/// A missing row means the tenant never moved the database, so the identity
+/// A missing row means the org never moved the database, so the identity
 /// mapping applies. A present row that is not exactly one fixed record is
 /// corrupt and must fail instead of silently reverting to identity.
 pub fn db_map_decode(logical_db_id: u64, raw: Option<&[u8]>) -> Result<DbMapEntry> {
@@ -220,39 +220,39 @@ pub fn db_map_decode(logical_db_id: u64, raw: Option<&[u8]>) -> Result<DbMapEntr
 }
 
 /// Inclusive prefix and exclusive end of every `SYS_VALKEY_DB_MAP` row of one
-/// tenant.
+/// org.
 #[must_use]
-pub fn db_map_tenant_range(tenant_id: TenantId) -> ByteRange {
-  system_tenant_range(SYS_VALKEY_DB_MAP, SYS_VALKEY_DB_MAP_END, tenant_id)
+pub fn db_map_org_range(org_id: OrgId) -> ByteRange {
+  system_org_range(SYS_VALKEY_DB_MAP, SYS_VALKEY_DB_MAP_END, org_id)
 }
 
-/// Inclusive prefix and exclusive end of every GC queue row of one tenant.
+/// Inclusive prefix and exclusive end of every GC queue row of one org.
 #[must_use]
-pub fn gc_tenant_range(tenant_id: TenantId) -> ByteRange {
-  system_tenant_range(SYS_VALKEY_GC, SYS_VALKEY_GC_END, tenant_id)
+pub fn gc_org_range(org_id: OrgId) -> ByteRange {
+  system_org_range(SYS_VALKEY_GC, SYS_VALKEY_GC_END, org_id)
 }
 
-/// Builds the exclusive end of one tenant/database GC queue.
+/// Builds the exclusive end of one org/database GC queue.
 #[must_use]
-pub fn gc_queue_end(tenant_id: TenantId, phys: PhysDb) -> Vec<u8> {
-  key_gc_queue_end(tenant_id, phys)
+pub fn gc_queue_end(org_id: OrgId, phys: PhysDb) -> Vec<u8> {
+  key_gc_queue_end(org_id, phys)
 }
 
-/// Builds one tenant-scoped system range without manual byte concatenation.
-fn system_tenant_range(prefix: &[u8], end: &[u8], tenant_id: TenantId) -> ByteRange {
-  let head = TenantKeyHead {
-    tenant_id: U64::new(tenant_id.get()),
+/// Builds one org-scoped system range without manual byte concatenation.
+fn system_org_range(prefix: &[u8], end: &[u8], org_id: OrgId) -> ByteRange {
+  let head = OrgKeyHead {
+    org_id: U64::new(org_id.get()),
   };
-  let mut begin = Vec::with_capacity(prefix.len() + size_of::<TenantKeyHead>());
+  let mut begin = Vec::with_capacity(prefix.len() + size_of::<OrgKeyHead>());
   begin.extend_from_slice(prefix);
   begin.extend_from_slice(head.as_bytes());
-  let end = if tenant_id.get() == u64::MAX {
+  let end = if org_id.get() == u64::MAX {
     end.to_vec()
   } else {
-    let head = TenantKeyHead {
-      tenant_id: U64::new(tenant_id.get() + 1),
+    let head = OrgKeyHead {
+      org_id: U64::new(org_id.get() + 1),
     };
-    let mut out = Vec::with_capacity(prefix.len() + size_of::<TenantKeyHead>());
+    let mut out = Vec::with_capacity(prefix.len() + size_of::<OrgKeyHead>());
     out.extend_from_slice(prefix);
     out.extend_from_slice(head.as_bytes());
     out
@@ -260,11 +260,11 @@ fn system_tenant_range(prefix: &[u8], end: &[u8], tenant_id: TenantId) -> ByteRa
   (begin, end)
 }
 
-/// Builds the key of one tenant script cache entry.
+/// Builds the key of one org script cache entry.
 #[must_use]
-pub fn script_key(tenant_id: TenantId, sha1: &[u8; SHA1_LEN], flush_epoch: u64) -> Vec<u8> {
+pub fn script_key(org_id: OrgId, sha1: &[u8; SHA1_LEN], flush_epoch: u64) -> Vec<u8> {
   let head = ScriptKeyHead {
-    tenant_id: U64::new(tenant_id.get()),
+    org_id: U64::new(org_id.get()),
     sha1: *sha1,
     flush_epoch: U64::new(flush_epoch),
   };
@@ -274,11 +274,11 @@ pub fn script_key(tenant_id: TenantId, sha1: &[u8; SHA1_LEN], flush_epoch: u64) 
   out
 }
 
-/// Builds the key of one tenant function library.
+/// Builds the key of one org function library.
 #[must_use]
-pub fn func_key(tenant_id: TenantId, lib_name: &[u8]) -> Vec<u8> {
+pub fn func_key(org_id: OrgId, lib_name: &[u8]) -> Vec<u8> {
   let head = FuncKeyHead {
-    tenant_id: U64::new(tenant_id.get()),
+    org_id: U64::new(org_id.get()),
   };
   let mut out =
     Vec::with_capacity(SYS_VALKEY_FUNC.len() + size_of::<FuncKeyHead>() + lib_name.len());
@@ -288,17 +288,17 @@ pub fn func_key(tenant_id: TenantId, lib_name: &[u8]) -> Vec<u8> {
   out
 }
 
-/// Builds the inclusive prefix of one tenant function library.
+/// Builds the inclusive prefix of one org function library.
 #[must_use]
-pub fn func_prefix(tenant_id: TenantId) -> Vec<u8> {
-  func_key(tenant_id, b"")
+pub fn func_prefix(org_id: OrgId) -> Vec<u8> {
+  func_key(org_id, b"")
 }
 
 /// Builds one pub/sub registry key ordered by channel and timestamp.
 #[must_use]
-pub fn pubsub_key(tenant_id: TenantId, is_shard: bool, channel: &[u8], ts_seq: u64) -> Vec<u8> {
+pub fn pubsub_key(org_id: OrgId, is_shard: bool, channel: &[u8], ts_seq: u64) -> Vec<u8> {
   let head = PubSubKeyHead {
-    tenant_id: U64::new(tenant_id.get()),
+    org_id: U64::new(org_id.get()),
     is_shard: u8::from(is_shard),
   };
   let tail = PubSubKeyTail {
@@ -329,29 +329,29 @@ pub fn pubsub_expired(ts_seq: u64, now_ms: u64) -> bool {
   now_ms.saturating_sub(tso_physical_ms(ts_seq)) >= PUBSUB_RETENTION_MS
 }
 
-/// Inclusive prefix of every pub/sub row of one tenant.
+/// Inclusive prefix of every pub/sub row of one org.
 #[must_use]
-pub fn pubsub_prefix(tenant_id: TenantId) -> Vec<u8> {
-  let head = TenantKeyHead {
-    tenant_id: U64::new(tenant_id.get()),
+pub fn pubsub_prefix(org_id: OrgId) -> Vec<u8> {
+  let head = OrgKeyHead {
+    org_id: U64::new(org_id.get()),
   };
-  let mut out = Vec::with_capacity(SYS_VALKEY_PUBSUB.len() + size_of::<TenantKeyHead>());
+  let mut out = Vec::with_capacity(SYS_VALKEY_PUBSUB.len() + size_of::<OrgKeyHead>());
   out.extend_from_slice(SYS_VALKEY_PUBSUB);
   out.extend_from_slice(head.as_bytes());
   out
 }
 
-/// Exclusive end of every pub/sub row of one tenant.
+/// Exclusive end of every pub/sub row of one org.
 #[must_use]
-pub fn pubsub_end(tenant_id: TenantId) -> Vec<u8> {
-  if tenant_id.get() == u64::MAX {
+pub fn pubsub_end(org_id: OrgId) -> Vec<u8> {
+  if org_id.get() == u64::MAX {
     return SYS_VALKEY_PUBSUB_END.to_vec();
   }
-  pubsub_prefix(TenantId::new(tenant_id.get() + 1))
+  pubsub_prefix(OrgId::new(org_id.get() + 1))
 }
 
-/// Decoded `(tenant, is_shard, channel, timestamp)` of one pub/sub key.
-pub type PubSubKeyParts<'a> = (TenantId, bool, &'a [u8], u64);
+/// Decoded `(org, is_shard, channel, timestamp)` of one pub/sub key.
+pub type PubSubKeyParts<'a> = (OrgId, bool, &'a [u8], u64);
 
 /// Decodes one pub/sub key.
 ///
@@ -374,34 +374,31 @@ pub fn parse_pubsub_key(key: &[u8]) -> Option<PubSubKeyParts<'_>> {
   let (channel, tail_raw) = rest.split_at(channel_end);
   let tail = PubSubKeyTail::ref_from_bytes(tail_raw).ok()?;
   Some((
-    TenantId::new(head.tenant_id.get()),
+    OrgId::new(head.org_id.get()),
     head.is_shard == 1,
     channel,
     tail.ts_seq.get(),
   ))
 }
 
-/// Decoded `(tenant, logical database)` of one `SYS_VALKEY_DB_MAP` key.
+/// Decoded `(org, logical database)` of one `SYS_VALKEY_DB_MAP` key.
 #[must_use]
-pub fn parse_db_map_key(key: &[u8]) -> Option<(TenantId, u64)> {
+pub fn parse_db_map_key(key: &[u8]) -> Option<(OrgId, u64)> {
   let raw = key.strip_prefix(SYS_VALKEY_DB_MAP)?;
   let head = DbMapKey::ref_from_bytes(raw).ok()?;
-  Some((
-    TenantId::new(head.tenant_id.get()),
-    head.logical_db_id.get(),
-  ))
+  Some((OrgId::new(head.org_id.get()), head.logical_db_id.get()))
 }
 
-/// Tenant carried by one fixed-prefix system key.
+/// Org carried by one fixed-prefix system key.
 ///
 /// Every `SYS_VALKEY_{FUNC,SCRIPT,...}` key starts with the prefix followed by
-/// an eight-byte big-endian tenant id, so a CDC consumer can scope an
+/// an eight-byte big-endian org id, so a CDC consumer can scope an
 /// invalidation without repeating the offset.
 #[must_use]
-pub fn system_key_tenant(prefix: &[u8], key: &[u8]) -> Option<TenantId> {
+pub fn system_key_org(prefix: &[u8], key: &[u8]) -> Option<OrgId> {
   let raw = key.strip_prefix(prefix)?;
   let (head, _) = U64::ref_from_prefix(raw).ok()?;
-  Some(TenantId::new(head.get()))
+  Some(OrgId::new(head.get()))
 }
 
 /// Timestamp or sequence carried by one pub/sub registry key.

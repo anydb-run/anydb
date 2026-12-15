@@ -62,7 +62,7 @@ fn drain_run(lease_held: bool, abort: &AbortToken) -> GcDrain<'_> {
 }
 
 #[test]
-fn valkey_task_with_a_zero_tenant_is_rejected_on_persist() -> TestResult {
+fn valkey_task_with_a_zero_org_is_rejected_on_persist() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -77,7 +77,7 @@ fn valkey_task_with_a_zero_tenant_is_rejected_on_persist() -> TestResult {
     let err = queue
       .persist(&kv, &task, TimeoutBudget::empty())
       .await
-      .expect_err("the reserved tenant must be rejected before it is durable");
+      .expect_err("the reserved org must be rejected before it is durable");
     assert!(matches!(err, DdlError::UnsafeRange(_)));
     assert!(
       queue
@@ -150,7 +150,7 @@ fn gc_queue_accepts_a_valkey_version_prefix() -> TestResult {
 fn valkey_task_carries_its_physical_space() {
   let identity = valkey_version_range(1, 0, 2, 7);
   let rotation = valkey_version_range(1, 1, 2, 7);
-  // The space marker follows `v{tenant}` and keeps the two namespaces apart.
+  // The space marker follows `v{org}` and keeps the two namespaces apart.
   assert_eq!(identity.0[1 + 8], 0);
   assert_eq!(rotation.0[1 + 8], 1);
   assert_ne!(identity, rotation);

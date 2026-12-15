@@ -16,8 +16,8 @@ pub const SYSTEM_ID_END: u32 = 0x3fff;
 pub const BILLING_VIEW_BEGIN: u32 = 0x8000;
 /// Last metering/billing view identifier.
 pub const BILLING_VIEW_END: u32 = 0x8fff;
-/// Last tenant-scope metering view identifier.
-pub const TENANT_VIEW_END: u32 = 0x87ff;
+/// Last org-scope metering view identifier.
+pub const ORG_VIEW_END: u32 = 0x87ff;
 
 /// Whether `id` names a metering/billing view.
 #[inline]
@@ -26,11 +26,11 @@ pub const fn is_billing_view_id(id: u32) -> bool {
   id >= BILLING_VIEW_BEGIN && id <= BILLING_VIEW_END
 }
 
-/// Whether `id` names a tenant-wide metering view.
+/// Whether `id` names an org-wide metering view.
 #[inline]
 #[must_use]
-pub const fn is_tenant_scope_view_id(id: u32) -> bool {
-  id >= BILLING_VIEW_BEGIN && id <= TENANT_VIEW_END
+pub const fn is_org_scope_view_id(id: u32) -> bool {
+  id >= BILLING_VIEW_BEGIN && id <= ORG_VIEW_END
 }
 
 /// Whether `id` belongs to the read-only system object range.
@@ -79,8 +79,8 @@ pub trait SysViewProviderSpi: 'static {
   /// Whether `view_id` names a metering/billing view the session may read.
   fn is_billing_view(view_id: u32) -> bool;
 
-  /// Whether `view_id` names a tenant-wide metering view.
-  fn is_tenant_scope_view(view_id: u32) -> bool;
+  /// Whether `view_id` names an org-wide metering view.
+  fn is_org_scope_view(view_id: u32) -> bool;
 
   /// Whether `id` belongs to the read-only system object range.
   fn is_readonly_system_id(id: u32) -> bool;
@@ -130,7 +130,7 @@ impl SysViewProviderSpi for NoSysView {
     false
   }
 
-  fn is_tenant_scope_view(_view_id: u32) -> bool {
+  fn is_org_scope_view(_view_id: u32) -> bool {
     false
   }
 

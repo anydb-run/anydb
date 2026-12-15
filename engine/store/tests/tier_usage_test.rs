@@ -2,8 +2,8 @@
 use std::error;
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, OwnedDatum, RoleId, SchemaId, SqlType, StorageTier, TableId,
-  TenantId, TierPolicy, TierWritePolicy,
+  ColId, DatabaseId, IndexId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, StorageTier, TableId,
+  TierPolicy, TierWritePolicy,
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta};
 use anydb_index::{Handle, IndexSpec, Row};
@@ -15,7 +15,7 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 
 fn table_meta(policy: TierPolicy) -> TableMeta {
   TableMeta {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(2),
     schema_id: SchemaId::new(3),
     table_id: TableId::new(4),
@@ -206,7 +206,7 @@ fn update_include_value_charges_only_the_difference() -> TestResult {
 fn index_entry_len(meta: &TableMeta, name: &str) -> Result<i64, Box<dyn error::Error>> {
   let index = meta.index_li.first().ok_or("index is missing")?;
   let spec = IndexSpec::from_meta(
-    meta.tenant_id,
+    meta.org_id,
     meta.phys_table_id,
     meta.scope_id,
     index,

@@ -3,7 +3,7 @@
 use std::{env, fs, path::PathBuf, process};
 
 use anydb_cli::{
-  cfg::{CliFileCfg, OutputFormat, SslMode, Target, parse_duration_ms, split_user_tenant},
+  cfg::{CliFileCfg, OutputFormat, SslMode, Target, parse_duration_ms, split_user_org},
   cli::{build_cfg, configure_cmd, load_file_cfg},
 };
 use clap_args::clap::{ArgMatches, Command};
@@ -47,7 +47,7 @@ fn nested_text_file_is_parsed() {
   fs::write(
     &path,
     "host: file-host\nport: 6000\nuser: bob\npassword: s3cret\n\
-     sslmode: require\nformat: json\ndefault_tenant_timeout: 7s\n",
+     sslmode: require\nformat: json\ndefault_org_timeout: 7s\n",
   )
   .expect("write config");
   let file = load_file_cfg(Some(&path)).expect("load config");
@@ -56,7 +56,7 @@ fn nested_text_file_is_parsed() {
   assert_eq!(file.port, Some(6000));
   assert_eq!(file.sslmode, Some(SslMode::Require));
   assert_eq!(file.format, Some(OutputFormat::Json));
-  assert_eq!(file.default_tenant_timeout.as_deref(), Some("7s"));
+  assert_eq!(file.default_org_timeout.as_deref(), Some("7s"));
 }
 
 #[test]
@@ -123,17 +123,17 @@ fn file_defaults_fill_missing_values() {
   let file = CliFileCfg {
     sslmode: Some(SslMode::Allow),
     format: Some(OutputFormat::Json),
-    default_tenant_timeout: Some(String::from("250ms")),
+    default_org_timeout: Some(String::from("250ms")),
     ..CliFileCfg::default()
   };
   let cfg = build_cfg(&parsed, file).expect("resolve config");
   assert_eq!(cfg.sslmode, SslMode::Allow);
   assert_eq!(cfg.format, OutputFormat::Json);
-  assert_eq!(cfg.default_tenant_timeout, Some(250));
+  assert_eq!(cfg.default_org_timeout, Some(250));
 }
 
 #[test]
-fn target_label_uses_compound_role_and_tenant() {
+fn target_label_uses_compound_role_and_org() {
   let parsed = parse_match(&[
     "--user",
     "alice@acme",
@@ -146,19 +146,19 @@ fn target_label_uses_compound_role_and_tenant() {
     "shell",
   ]);
   let cfg = build_cfg(&parsed, CliFileCfg::default()).expect("resolve config");
-  assert_eq!(cfg.effective_tenant().as_deref(), Some("acme"));
+  assert_eq!(cfg.effective_org().as_deref(), Some("acme"));
   let target = Target::from_cfg(&cfg);
-  assert_eq!(target.display_tenant().as_deref(), Some("acme"));
+  assert_eq!(target.display_org().as_deref(), Some("acme"));
   assert_eq!(target.label(), "alice@acme@db.internal:5433/app");
 }
 
 #[test]
 fn splits_compound_login_names() {
   assert_eq!(
-    split_user_tenant("bob@tenant"),
-    (String::from("bob"), Some(String::from("tenant")))
+    split_user_org("bob@org"),
+    (String::from("bob"), Some(String::from("org")))
   );
-  assert_eq!(split_user_tenant("bob"), (String::from("bob"), None));
+  assert_eq!(split_user_org("bob"), (String::from("bob"), None));
 }
 
 #[test]
@@ -177,11 +177,11 @@ fn keyspace_prefix_selection_and_defaults() {
   assert!(cfg.keyspace_prefix_explicit);
 
   let file = CliFileCfg {
-    keyspace_prefix: Some(String::from("tenant_a")),
+    keyspace_prefix: Some(String::from("org_a")),
     ..CliFileCfg::default()
   };
   let cfg = build_cfg(&parse_match(&["shell"]), file).expect("file prefix");
-  assert_eq!(cfg.keyspace_prefix, "tenant_a");
+  assert_eq!(cfg.keyspace_prefix, "org_a");
   assert!(cfg.keyspace_prefix_explicit);
 
   let cfg = build_cfg(&parse_match(&["shell"]), CliFileCfg::default()).expect("default prefix");
@@ -236,11 +236,11 @@ fn invalid_sslmode_is_rejected() {
 #[test]
 fn splits_compound_login_names_with_edge_cases() {
   assert_eq!(
-    split_user_tenant("alice@acme"),
+    split_user_org("alice@acme"),
     (String::from("alice"), Some(String::from("acme")))
   );
-  assert_eq!(split_user_tenant("alice"), (String::from("alice"), None));
-  assert_eq!(split_user_tenant("@acme"), (String::from("@acme"), None));
+  assert_eq!(split_user_org("alice"), (String::from("alice"), None));
+  assert_eq!(split_user_org("@acme"), (String::from("@acme"), None));
 }
 
 #[test]

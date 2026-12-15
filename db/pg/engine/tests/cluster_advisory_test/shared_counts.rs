@@ -6,7 +6,7 @@ fn same_core_sessions_hold_shared_locks_independently() -> TestResult {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
       let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-      let (tenant, db, role) = engine
+      let (org, db, role) = engine
         .seed(
           "shared_t",
           "shared_db",
@@ -14,7 +14,7 @@ fn same_core_sessions_hold_shared_locks_independently() -> TestResult {
           TimeoutCeiling::default(),
         )
         .await?;
-      let auth = auth_lookup(tenant, db, role).identity;
+      let auth = auth_lookup(org, db, role).identity;
       let mut first = session_for(&engine, auth.clone());
       let mut second = session_for(&engine, auth.clone());
       let mut probe = session_for(&engine, auth);
@@ -50,7 +50,7 @@ fn same_core_concurrent_exclusive_requests_grant_exactly_one() -> TestResult {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
       let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-      let (tenant, db, role) = engine
+      let (org, db, role) = engine
         .seed(
           "race_x_t",
           "race_x_db",
@@ -58,7 +58,7 @@ fn same_core_concurrent_exclusive_requests_grant_exactly_one() -> TestResult {
           TimeoutCeiling::default(),
         )
         .await?;
-      let auth = auth_lookup(tenant, db, role).identity;
+      let auth = auth_lookup(org, db, role).identity;
       let mut first = session_for(&engine, auth.clone());
       let mut second = session_for(&engine, auth);
       let left = async { query_text(&mut first, "SELECT pg_try_advisory_lock(51)").await };
@@ -95,7 +95,7 @@ fn same_core_concurrent_shared_and_exclusive_requests_exclude() -> TestResult {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
       let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-      let (tenant, db, role) = engine
+      let (org, db, role) = engine
         .seed(
           "race_s_t",
           "race_s_db",
@@ -103,7 +103,7 @@ fn same_core_concurrent_shared_and_exclusive_requests_exclude() -> TestResult {
           TimeoutCeiling::default(),
         )
         .await?;
-      let auth = auth_lookup(tenant, db, role).identity;
+      let auth = auth_lookup(org, db, role).identity;
       let mut shared_sess = session_for(&engine, auth.clone());
       let mut excl_sess = session_for(&engine, auth);
       let shared =
@@ -144,10 +144,10 @@ fn one_session_mixes_exclusive_and_shared_counts() -> TestResult {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
       let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-      let (tenant, db, role) = engine
+      let (org, db, role) = engine
         .seed("mixed_t", "mixed_db", "mixed_u", TimeoutCeiling::default())
         .await?;
-      let auth = auth_lookup(tenant, db, role).identity;
+      let auth = auth_lookup(org, db, role).identity;
       let mut holder = session_for(&engine, auth.clone());
       let mut probe = session_for(&engine, auth);
       exec(&mut holder, "SELECT pg_advisory_lock(41)").await?;

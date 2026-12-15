@@ -3,8 +3,8 @@
 use core::{cell::Cell, error, fmt::Debug, net::SocketAddr, str::from_utf8};
 use std::{rc::Rc, thread::Builder};
 
-use anydb::{AnyDbConfig, PgTenantAuth, cluster::LocalAbortHook};
-use anydb_base::{DatabaseId, NodeId, TenantId, TimeoutBudget, TimeoutCeiling};
+use anydb::{AnyDbConfig, PgOrgAuth, cluster::LocalAbortHook};
+use anydb_base::{DatabaseId, NodeId, OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_cli::{
   cfg::SslMode,
   wire::{ClientCfg, PgClient},
@@ -31,8 +31,8 @@ use crate::support::{MockEngine, MockServer, clone_node, engine_parts, hook, ope
 /// Result alias of every scenario in this suite.
 pub(crate) type TestResult = Result<(), Box<dyn error::Error>>;
 
-/// Tenant seeded on both compute nodes.
-pub(crate) const TENANT: &str = "ha_tenant";
+/// Org seeded on both compute nodes.
+pub(crate) const ORG: &str = "ha_org";
 /// Database seeded on both compute nodes.
 pub(crate) const DATABASE: &str = "ha_db";
 /// Login role seeded on both compute nodes.
@@ -86,8 +86,8 @@ pub(crate) struct HaCluster {
   pub(crate) a: Peer,
   /// Second node.
   pub(crate) b: Peer,
-  /// Tenant shared by both nodes.
-  pub(crate) tenant_id: TenantId,
+  /// Org shared by both nodes.
+  pub(crate) org_id: OrgId,
   /// Database shared by both nodes.
   pub(crate) db_id: DatabaseId,
 }
@@ -109,8 +109,8 @@ pub(crate) async fn start_cluster_with(server_cfg: ServerCfg) -> Result<HaCluste
     NodeId::new(u64::from(NODE_A)).ok_or_else(|| String::from("node id must be non-zero"))?;
   node_a.set_core_id(0).map_err(err_str)?;
   let engine_a = Rc::new(node_a);
-  let (tenant, db, mut role) = engine_a
-    .seed(TENANT, DATABASE, ROLE, TimeoutCeiling::default())
+  let (org, db, mut role) = engine_a
+    .seed(ORG, DATABASE, ROLE, TimeoutCeiling::default())
     .await
     .map_err(err_str)?;
   let verifier = ServerSecret::from_password(PASSWORD.as_bytes(), b"ha-salt", 4096)
@@ -120,9 +120,9 @@ pub(crate) async fn start_cluster_with(server_cfg: ServerCfg) -> Result<HaCluste
   role.set_scram_verifier(Some(verifier));
   engine_a.alter_role(&role).await.map_err(err_str)?;
   let engine_b = Rc::new(clone_node(&engine_a, &cfg, NODE_B).map_err(err_str)?);
-  engine_b.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
+  engine_b.mark_db_stale(org.org_id, db.db_id, 0, None);
   engine_b
-    .ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+    .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
     .await
     .map_err(err_str)?;
   // Publish both node leases so a superuser can address a peer by its
@@ -146,7 +146,7 @@ pub(crate) async fn start_cluster_with(server_cfg: ServerCfg) -> Result<HaCluste
   Ok(HaCluster {
     a,
     b,
-    tenant_id: tenant.tenant_id,
+    org_id: org.org_id,
     db_id: db.db_id,
   })
 }
@@ -163,7 +163,7 @@ async fn start_peer(
   let listener = Listener::bind_tcp(current_net_core(), "127.0.0.1:0", net_cfg).map_err(err_str)?;
   let addr = listener.tcp_addr().map_err(err_str)?;
   let stop = Shutdown::new();
-  let auth = PgTenantAuth::new(Rc::clone(&engine), 0, Some(TENANT)).map_err(err_str)?;
+  let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(ORG)).map_err(err_str)?;
   // Mirror the production worker wiring: the engine hook shares the wire
   // registry, the parked-cancel table and the sweep waker with the server.
   let registry = CancelRegistry::new().map_err(err_str)?;
@@ -292,7 +292,7 @@ pub(crate) async fn connect(peer: &Peer) -> Result<PgClient, String> {
     user: String::from(ROLE),
     password: String::from(PASSWORD),
     database: Some(String::from(DATABASE)),
-    tenant: Some(String::from(TENANT)),
+    org: Some(String::from(ORG)),
     keyspace: None,
     application_name: String::from("ha-peer"),
     ssl: SslMode::Disable,
@@ -344,7 +344,7 @@ impl Wire {
     let mut builder = StartupParamBuilder::new();
     builder.insert("user", ROLE).map_err(err_str)?;
     builder.insert("database", DATABASE).map_err(err_str)?;
-    builder.insert("tenant", TENANT).map_err(err_str)?;
+    builder.insert("org", ORG).map_err(err_str)?;
     builder
       .insert("application_name", "ha-wire")
       .map_err(err_str)?;

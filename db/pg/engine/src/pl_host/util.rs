@@ -87,7 +87,7 @@ pub(super) fn bind_context(
   let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
   let tz = guc.get("timezone").map_or("UTC", String::as_str);
   BindContext::new(
-    auth.tenant_id,
+    auth.org_id,
     auth.db_id,
     auth.db_name.as_str(),
     auth.role_name.as_str(),

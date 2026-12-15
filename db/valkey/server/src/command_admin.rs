@@ -81,14 +81,14 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
           let target_node = client_node_id(id);
           let target_core = client_core_id(id);
           let killed = if target_node == self.node_id() && target_core == self.core_id() {
-            self.kill_session_by_id(session.tenant_id(), id)
+            self.kill_session_by_id(session.org_id(), id)
           } else {
             // The target lives on another worker core or node, so the trusted
             // catalog cancel signal is consumed by the owning core's CDC
-            // consumer, which validates the same tenant before aborting.
+            // consumer, which validates the same org before aborting.
             self
               .backend
-              .write_cancel_signal(self.control_client(), target_node, session.tenant_id(), id)
+              .write_cancel_signal(self.control_client(), target_node, session.org_id(), id)
               .await?;
             1
           };
@@ -99,10 +99,10 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
             put_integer(out, 0)?;
             return Ok(SessionControl::Continue);
           };
-          let tenant_name = session
+          let org_name = session
             .identity
             .as_ref()
-            .map_or("", |identity| identity.tenant_name.as_str());
+            .map_or("", |identity| identity.org_name.as_str());
           let skip_id = if skip_me {
             Some(session.client_id)
           } else {
@@ -111,14 +111,14 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
           // With `SKIPME NO` the active table already holds this session, so
           // `kill_session_by_user` aborts, removes and counts it exactly once.
           // Adding it again would report `2` for a self-kill.
-          let killed = self.kill_session_by_user(tenant_name, user_name, skip_id);
+          let killed = self.kill_session_by_user(org_name, user_name, skip_id);
           // Every sibling core and every peer node observes the broadcast row
           // through its own CDC feed, so the kill is not limited to this core.
           self
             .backend
             .write_user_kill_signal(
               self.control_client(),
-              session.tenant_id(),
+              session.org_id(),
               skip_id.unwrap_or(0),
               user_name.as_bytes(),
             )
@@ -259,11 +259,11 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       text.push_str(&self.replication_info(session));
     }
     if want(b"memory") {
-      let tenant_id = session.tenant_id();
-      let used_memory = if tenant_id.get() == 0 {
+      let org_id = session.org_id();
+      let used_memory = if org_id.get() == 0 {
         0
       } else {
-        let mut db_id_li = self.backend.db_logical_li(tenant_id).await?;
+        let mut db_id_li = self.backend.db_logical_li(org_id).await?;
         if !db_id_li.contains(&session.db_id.get()) {
           db_id_li.push(session.db_id.get());
         }
@@ -272,8 +272,8 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
         let mut sum = 0_u64;
         for db_raw in db_id_li {
           let db_id = DatabaseId::new(db_raw);
-          self.backend.ensure_db(tenant_id, db_id, false).await?;
-          let store = self.backend.open(tenant_id, db_id)?;
+          self.backend.ensure_db(org_id, db_id, false).await?;
+          let store = self.backend.open(org_id, db_id)?;
           sum = sum.saturating_add(store.db_key_stat().await?.used_memory);
         }
         sum
@@ -293,9 +293,9 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     if want(b"users") {
       text.push_str(&format!("# Users\r\nuser:{name}\r\n"));
     }
-    if want(b"keyspace") && session.tenant_id().get() != 0 {
-      let tenant_id = session.tenant_id();
-      let mut db_id_li = self.backend.db_logical_li(tenant_id).await?;
+    if want(b"keyspace") && session.org_id().get() != 0 {
+      let org_id = session.org_id();
+      let mut db_id_li = self.backend.db_logical_li(org_id).await?;
       if !db_id_li.contains(&session.db_id.get()) {
         db_id_li.push(session.db_id.get());
       }
@@ -305,8 +305,8 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       for db_raw in db_id_li {
         let db_id = DatabaseId::new(db_raw);
         // Resolve first so a peer rotation is observed before the stat scan.
-        self.backend.ensure_db(tenant_id, db_id, false).await?;
-        let store = self.backend.open(tenant_id, db_id)?;
+        self.backend.ensure_db(org_id, db_id, false).await?;
+        let store = self.backend.open(org_id, db_id)?;
         let stat = store.db_key_stat().await?;
         if stat.key_cnt > 0 {
           text.push_str(&format!(

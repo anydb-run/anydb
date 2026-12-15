@@ -2,7 +2,7 @@
 
 use std::error;
 
-use anydb_base::{ColId, Datum, IndexId, KeyBound, OwnedDatum, TenantId, TimeoutBudget};
+use anydb_base::{ColId, Datum, IndexId, KeyBound, OrgId, OwnedDatum, TimeoutBudget};
 use anydb_catalog::IndexState;
 use anydb_index::{
   Error, Handle, IndexEntry, IndexJoinRow, IndexNestedLoopJoin, IndexSpec, Maintainer, Row,
@@ -20,7 +20,7 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 /// Two-column non-unique index used by the join tests.
 fn composite_spec() -> IndexSpec {
   IndexSpec::new(
-    TenantId::new(1),
+    OrgId::new(1),
     2048,
     None,
     IndexId::new(9),

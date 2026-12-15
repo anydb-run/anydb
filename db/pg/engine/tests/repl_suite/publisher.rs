@@ -8,10 +8,10 @@ fn publisher_discovery_snapshot_pin_merge_and_sub_ddl_regressions() -> TestResul
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-    let (tenant, database, role) = engine
+    let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(tenant.clone(), database.clone(), role).identity.clone();
+    let auth = auth_lookup(org.clone(), database.clone(), role).identity.clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
 
     run_sql(
@@ -81,7 +81,7 @@ fn publisher_discovery_snapshot_pin_merge_and_sub_ddl_regressions() -> TestResul
     // 4) `SET TRANSACTION SNAPSHOT` pins read timestamp to exported snapshot_ts.
     let snap_ts = engine.sim_cluster().expect("mock engine").tso_one();
     let backend = engine.repl_backend_with::<MockCdcFeed, _>(
-      tenant.tenant_id.get(),
+      org.org_id.get(),
       database.db_id.get(),
       Rc::new(engine.sim_cluster().expect("mock engine")),
     );
@@ -95,7 +95,7 @@ fn publisher_discovery_snapshot_pin_merge_and_sub_ddl_regressions() -> TestResul
     );
     backend
       .put(
-        &snapshot_key(tenant.tenant_id.get(), database.db_id.get(), "slot_snap"),
+        &snapshot_key(org.org_id.get(), database.db_id.get(), "slot_snap"),
         &snap_rec.encode(),
       )
       .await?;
@@ -111,7 +111,7 @@ fn publisher_discovery_snapshot_pin_merge_and_sub_ddl_regressions() -> TestResul
     backend
       .put(
         &snapshot_key(
-          tenant.tenant_id.get(),
+          org.org_id.get(),
           database.db_id.get(),
           "slot_expired",
         ),

@@ -1,16 +1,16 @@
 //! PostgreSQL `uuid-ossp` built-in extension.
 //!
 //! RFC 4122 v1 generation is stateless across cores: each worker thread owns a
-//! `RefCell` map keyed by [`PluginScope`] holding per-tenant/database/generation
+//! `RefCell` map keyed by [`PluginScope`] holding per-org/database/generation
 //! 100 ns timestamps, 14-bit clock sequences and random 48-bit nodes, so
-//! concurrent tenants never share or observe each other's clock state. The
+//! concurrent orgs never share or observe each other's clock state. The
 //! v1mc variant additionally sets the multicast and local-admin node bits.
 
 use core::{cell::RefCell, str::from_utf8};
 use std::collections::BTreeMap;
 
 use anydb_base::{
-  DatabaseId, OwnedDatum, SQLSTATE_INVALID_PARAMETER_VALUE, SqlType, TenantId,
+  DatabaseId, OrgId, OwnedDatum, SQLSTATE_INVALID_PARAMETER_VALUE, SqlType,
   crypto::{Md5, Sha1},
   now_us,
 };
@@ -86,9 +86,9 @@ pub fn clear_uuid_v1_scope(scope: PluginScope) {
   });
 }
 
-/// Clears all cached RFC 4122 v1 clock states belonging to `(tenant_id, db_id)`.
-pub fn clear_uuid_v1_db(tenant_id: TenantId, db_id: DatabaseId) {
-  let target = PluginScope::new(tenant_id, db_id);
+/// Clears all cached RFC 4122 v1 clock states belonging to `(org_id, db_id)`.
+pub fn clear_uuid_v1_db(org_id: OrgId, db_id: DatabaseId) {
+  let target = PluginScope::new(org_id, db_id);
   V1_STATE.with(|store| {
     let mut store = store.borrow_mut();
     let drop_li: Vec<PluginScope> = store

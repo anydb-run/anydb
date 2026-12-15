@@ -72,7 +72,7 @@ pub(super) fn validate_enum_not_null<B: KvClient>(
     };
     if has_enum
       && let Some(oid) = column.enum_type_oid
-      && let Some(item) = dir.enum_by_oid(bridge.auth.tenant_id, bridge.auth.db_id, oid)
+      && let Some(item) = dir.enum_by_oid(bridge.auth.org_id, bridge.auth.db_id, oid)
     {
       check_enum_label(item, value)?;
     }
@@ -195,11 +195,7 @@ pub(super) async fn validate_fk_li<B: KvClient>(
       .catalog
       .dir
       .borrow()
-      .table(
-        bridge.auth.tenant_id,
-        bridge.auth.db_id,
-        fk.ref_table.as_str(),
-      )
+      .table(bridge.auth.org_id, bridge.auth.db_id, fk.ref_table.as_str())
       .map(|embed| embed.meta.clone())
       .ok_or_else(|| {
         pg_error(
@@ -285,7 +281,7 @@ async fn ref_match<B: KvClient>(
   }
   if let Some(index) = fk_index_of(child_meta, &child_col_li) {
     let spec = IndexSpec::from_meta(
-      child_meta.tenant_id,
+      child_meta.org_id,
       child_meta.phys_table_id,
       child_meta.scope_id,
       index,

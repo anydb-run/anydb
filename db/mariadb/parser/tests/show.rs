@@ -51,9 +51,9 @@ fn show_database_and_schema_lists_carry_a_like_filter() {
   assert_eq!(database.target, ShowTarget::DatabaseList);
   assert_eq!(database.filter.as_deref(), Some("app%"));
 
-  let schema = show("SHOW SCHEMAS LIKE 'tenant_%'");
+  let schema = show("SHOW SCHEMAS LIKE 'org_%'");
   assert_eq!(schema.target, ShowTarget::SchemaList);
-  assert_eq!(schema.filter.as_deref(), Some("tenant_%"));
+  assert_eq!(schema.filter.as_deref(), Some("org_%"));
 }
 
 #[test]

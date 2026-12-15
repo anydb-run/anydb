@@ -29,7 +29,7 @@ const FLAG_KNOWN: u8 = FLAG_DELETE | FLAG_REPLICA;
 ///
 /// Rejects a truncated packet, a wrong magic prefix, a record count mismatch,
 /// a truncated field and trailing bytes after the last record.
-pub fn decode_batch(tenant_id: u64, db_id: u64, wire: &[u8]) -> Result<OracleChangeBatch> {
+pub fn decode_batch(org_id: u64, db_id: u64, wire: &[u8]) -> Result<OracleChangeBatch> {
   let payload = reassemble(wire)?;
   let mut cursor = Cursor::new(&payload);
   if cursor.bytes(8)? != BATCH_MAGIC {
@@ -37,7 +37,7 @@ pub fn decode_batch(tenant_id: u64, db_id: u64, wire: &[u8]) -> Result<OracleCha
   }
   let scn = OracleScn::new(cursor.u64()?);
   let count = cursor.u32()?;
-  let mut batch = OracleChangeBatch::new(tenant_id, db_id, scn);
+  let mut batch = OracleChangeBatch::new(org_id, db_id, scn);
   for _ in 0..count {
     if let Some(change) = decode_change(&mut cursor, scn)? {
       batch.push(change);

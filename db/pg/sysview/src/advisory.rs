@@ -1,6 +1,6 @@
 //! PostgreSQL advisory lock coordination.
 //!
-//! Advisory locks are keyed by `(tenant, database, key)` so unrelated tenants
+//! Advisory locks are keyed by `(org, database, key)` so unrelated orgs
 //! and databases never share a lock namespace. Sessions are identified by a
 //! host-provided globally unique id instead of a per-core backend pid.
 //!
@@ -16,7 +16,7 @@ use core::{
 };
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use hio::sync::Notify;
 use ihash::{HashMap, HashSet};
 
@@ -31,19 +31,19 @@ pub enum AdvisoryKey {
   Pair(i32, i32),
 }
 
-/// `(tenant, database)` namespace of one advisory lock.
+/// `(org, database)` namespace of one advisory lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AdvisoryScope {
-  /// Tenant owning the lock.
-  pub tenant_id: TenantId,
+  /// Org owning the lock.
+  pub org_id: OrgId,
   /// Database owning the lock.
   pub db_id: DatabaseId,
 }
 
 impl AdvisoryScope {
   /// Builds one lock namespace.
-  pub const fn new(tenant_id: TenantId, db_id: DatabaseId) -> Self {
-    Self { tenant_id, db_id }
+  pub const fn new(org_id: OrgId, db_id: DatabaseId) -> Self {
+    Self { org_id, db_id }
   }
 }
 

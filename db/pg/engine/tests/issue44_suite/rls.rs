@@ -4,17 +4,17 @@ use super::*;
 fn rls_permissive_restrictive_and_force_owner_vs_non_owner() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
-    let (engine, alice_lookup, alice_tenant, alice_database, _role) = new_seeded_engine().await?;
+    let (engine, alice_lookup, alice_org, alice_database, _role) = new_seeded_engine().await?;
     let owner_role = engine
       .create_role(
-        alice_tenant.tenant_id,
+        alice_org.org_id,
         alice_database.db_id,
         "doc_owner",
         RoleScope::DatabaseScoped,
         None,
       )
       .await?;
-    let owner_lookup = auth_lookup(alice_tenant.clone(), alice_database.clone(), owner_role);
+    let owner_lookup = auth_lookup(alice_org.clone(), alice_database.clone(), owner_role);
     let mut owner_session = EmbedSqlSession::new(Rc::clone(&engine), owner_lookup.identity);
     exec_ok(
       &mut owner_session,
@@ -49,14 +49,14 @@ fn rls_permissive_restrictive_and_force_owner_vs_non_owner() -> TestResult {
     // Non-owner session is subject to permissive & restrictive policies immediately.
     let bob_role = engine
       .create_role(
-        alice_tenant.tenant_id,
+        alice_org.org_id,
         alice_database.db_id,
         "bob",
         RoleScope::DatabaseScoped,
         None,
       )
       .await?;
-    let bob_lookup = auth_lookup(alice_tenant.clone(), alice_database.clone(), bob_role);
+    let bob_lookup = auth_lookup(alice_org.clone(), alice_database.clone(), bob_role);
     let mut bob_session = EmbedSqlSession::new(Rc::clone(&engine), bob_lookup.identity.clone());
     let bob_rows = run_rows(&mut bob_session, "SELECT id FROM docs ORDER BY id").await?;
     assert_eq!(bob_rows, vec![vec![Some(b"1".to_vec())]]);

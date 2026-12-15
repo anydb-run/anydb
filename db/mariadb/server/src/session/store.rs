@@ -7,7 +7,7 @@
 
 use std::env::consts::{ARCH, OS};
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_mariadb_proto::SERVER_VERSION;
 use anydb_mariadb_sysview::{
   CHARSET_SPEC_LI, COLLATION_SPEC_LI, canonical_charset, canonical_collation,
@@ -74,11 +74,8 @@ pub const VAR_NAME_LI: [&str; 46] = [
 ];
 
 /// Builds a store seeded with the MariaDB session defaults.
-pub(crate) fn default_store(
-  tenant_id: TenantId,
-  db_id: DatabaseId,
-) -> SessionVarStore<MariaDbDialect> {
-  let mut store = SessionVarStore::new(tenant_id, db_id);
+pub(crate) fn default_store(org_id: OrgId, db_id: DatabaseId) -> SessionVarStore<MariaDbDialect> {
+  let mut store = SessionVarStore::new(org_id, db_id);
   store.set_global("max_execution_time", 0_i64);
   store.set_global("autocommit", true);
   store.set_global(SQL_MODE_VAR, VarValue::SqlMode(MariaDbSqlMode::DEFAULT));

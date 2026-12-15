@@ -7,15 +7,15 @@ use super::{prelude::*, *};
 /// Builds a snapshot [`UsageSnapshot`] merging committed usage with pending table sizes.
 pub(crate) fn build_usage_snapshot<B: KvClient>(
   engine: &EngineCtx<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   pending_cpu_us: u64,
 ) -> UsageSnapshot {
-  let committed = engine.committed_usage(tenant_id, db_id);
+  let committed = engine.committed_usage(org_id, db_id);
   let cpu_us = committed.sql_cpu_us.saturating_add(pending_cpu_us);
   UsageSnapshot {
     current_li: vec![UsageCounter {
-      tenant_id,
+      org_id,
       db_id,
       node_id: engine.node_id_wire(),
       // Storage growth and row counts are not measured at the RPC boundary;
@@ -40,7 +40,7 @@ pub(crate) fn build_usage_snapshot<B: KvClient>(
   }
 }
 
-/// Resolves `table_id` inside the authenticated session's tenant & database.
+/// Resolves `table_id` inside the authenticated session's org & database.
 pub(crate) fn table_meta_for<B: KvClient>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
@@ -50,7 +50,7 @@ pub(crate) fn table_meta_for<B: KvClient>(
     .catalog
     .dir
     .borrow()
-    .table_by_id(auth.tenant_id, auth.db_id, table_id)
+    .table_by_id(auth.org_id, auth.db_id, table_id)
     .map(|table| table.meta.clone())
     .ok_or_else(|| {
       pg_error(
@@ -165,7 +165,7 @@ pub(crate) async fn row_handle_for_insert<B: KvClient>(
     Some(handle) => Ok(handle),
     None => Ok(Handle::Int(
       engine
-        .alloc_row_id(meta.tenant_id, meta.db_id, budget)
+        .alloc_row_id(meta.org_id, meta.db_id, budget)
         .await
         .map_err(store_diag)?,
     )),

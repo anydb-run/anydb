@@ -6,7 +6,7 @@
 
 The online DDL and materialized-view refresh layer of anydb.
 
-`DdlJob` entries are sharded across multiple partitions of `SYS_DDL_JOB` by `hash64(tenant_id)`; `CREATE`, `ALTER`, and `DROP` from different tenants each use their own keys, with no global locks and no hot rows.
+`DdlJob` entries are sharded across multiple partitions of `SYS_DDL_JOB` by `hash64(org_id)`; `CREATE`, `ALTER`, and `DROP` from different orgs each use their own keys, with no global locks and no hot rows.
 
 `TRUNCATE` and `DROP TABLE` swap the physical table ID or scope and detach the table descriptor within a single catalog transaction, then enqueue the old row ranges and all index ranges into the GC queue. Range destruction is driven by the per-Keyspace `GcCoordinator`: `unsafe_destroy_range` is invoked only after both the PD API v2 GC safe point and the service safe point have passed `drop_ts`, so foreground latency is independent of table size.
 
@@ -42,8 +42,8 @@ async fn demo(
   meta: &TableMeta,
 ) -> Result<(), Error> {
   let mut executor = DdlExecutor::new(cluster, 1, 1)?;
-  let shard = queue.shard_of(meta.tenant_id.get());
-  // DDL for the same tenant is serialized; other shards are unaffected.
+  let shard = queue.shard_of(meta.org_id.get());
+  // DDL for the same org is serialized; other shards are unaffected.
   if let Some(_lease) = queue.try_lease(shard) {
     executor.truncate_table(meta).await?;
   }
@@ -55,7 +55,7 @@ async fn demo(
 
 ### Sharded Queue
 
-- `DdlQueue::new`, `shard_of`: Hash a tenant to a fixed shard.
+- `DdlQueue::new`, `shard_of`: Hash an org to a fixed shard.
 - `DdlQueue::submit`, `next`, `pending`, `complete`: Write, read, and remove tasks within a shard.
 - `DdlQueue::try_lease`: Lease a single shard; different shards can be leased concurrently.
 
@@ -87,6 +87,6 @@ async fn demo(
 - `refresh_concurrently`: Reads new and old snapshots in pages keyed by unique keys and commits the minimal diff within a bounded transaction; `begin_refresh` first acquires a per-view refresh fence, a second concurrent refresh immediately receives `RefreshEpochChanged`, and on mid-way failure the fence is released and the view is marked for a full reload, preventing the visible table from lingering in an unmarked half-refreshed state.
 - `MatViewHost`: The host responsible for table swapping, shared read timestamps, paged snapshot scanning, single-transaction diff application, and refresh-fence acquisition and failure release; diff application must validate `expected_phys_table_id` and `expected_refresh_epoch`.
 - `ViewShape`, `action_for`: Determines whether a query is incrementally maintainable; single-table filter-projection, bounded primary-foreign-key inner joins, and `COUNT`/`SUM`/`AVG` produce a `Delta`; all other cases fall back to a full refresh.
-- `ivm_lease_key`: The incremental-maintenance lease resides in `SYS_IVM_LEASE`, with the key composed of tenant, database, and view.
+- `ivm_lease_key`: The incremental-maintenance lease resides in `SYS_IVM_LEASE`, with the key composed of org, database, and view.
 - `acquire`, `renew`, `mark_applied`, `release`: Maintains the lease via compare-and-write; `acquire` rejects a zero-owner sentinel (returns `22023`), an expired lease is taken over at a higher epoch, and the old writer is fenced on its next write.
 

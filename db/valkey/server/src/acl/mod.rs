@@ -1,7 +1,7 @@
 //! Valkey ACL clauses, selectors, RBAC roles and whole-invocation evaluation.
 //!
-//! Every permission lives in an [`anydb_tenant::AclRecord`] of the
-//! `<prefix>_sys` control plane or in one `SYS_TENANT_ACL_DOC` document. A
+//! Every permission lives in an [`anydb_org::AclRecord`] of the
+//! `<prefix>_sys` control plane or in one `SYS_ORG_ACL_DOC` document. A
 //! compiled [`AclPolicy`] answers the hot questions of a session: may the user
 //! touch this key, run this command, mention this channel and reach this
 //! database.
@@ -17,7 +17,7 @@ mod selector;
 
 use core::str::from_utf8;
 
-use anydb_base::TenantId;
+use anydb_base::OrgId;
 pub(crate) use anydb_valkey_proto::AclCatFlags;
 pub(crate) use category::{
   category_command_li, category_flag, category_name_li, command_category_li, command_has_sub,
@@ -132,31 +132,31 @@ pub(crate) fn role_name_validate(raw: &[u8]) -> Result<&str> {
   from_utf8(raw).map_err(|_| Error::Protocol("invalid ACL role name"))
 }
 
-/// Latest ACL commit TSO of one `(tenant, user)` pair.
+/// Latest ACL commit TSO of one `(org, user)` pair.
 ///
 /// Local ACL writes and CDC `User`/`Role` rows advance the entry of every
 /// affected user, so a parked session can tell whether its credentials may
 /// have been revoked even when the compiled command policy did not change.
-pub(crate) type AclUserChangeMap = HashMap<(TenantId, Box<str>), u64>;
+pub(crate) type AclUserChangeMap = HashMap<(OrgId, Box<str>), u64>;
 
 /// Consolidated ACL invalidation state of one server core.
 ///
-/// The dirty set, the reconnect generation, the per-tenant scan baselines and
+/// The dirty set, the reconnect generation, the per-org scan baselines and
 /// the per-user commit watermarks all describe the same cache. Keeping them in
 /// one cell makes an update observable as a single borrow and removes the six
 /// independent `Rc` fragments the listener and CDC handle used to clone.
 #[derive(Default)]
 pub(crate) struct AclSyncState {
-  /// Tenants whose runtime ACL documents changed and need a reload.
-  pub(crate) dirty: HashSet<TenantId>,
+  /// Orgs whose runtime ACL documents changed and need a reload.
+  pub(crate) dirty: HashSet<OrgId>,
   /// Generation bumped by every feed reconnect.
   pub(crate) resync_gen: u64,
-  /// Last global ACL generation each tenant loaded from the control plane.
-  pub(crate) synced_gen: HashMap<TenantId, u64>,
-  /// Monotonic ACL snapshot TSO of the last post-reconnect reload per tenant.
-  pub(crate) resync_tso: HashMap<TenantId, u64>,
-  /// Latest ACL commit TSO of each tenant.
-  pub(crate) change_tso: HashMap<TenantId, u64>,
+  /// Last global ACL generation each org loaded from the control plane.
+  pub(crate) synced_gen: HashMap<OrgId, u64>,
+  /// Monotonic ACL snapshot TSO of the last post-reconnect reload per org.
+  pub(crate) resync_tso: HashMap<OrgId, u64>,
+  /// Latest ACL commit TSO of each org.
+  pub(crate) change_tso: HashMap<OrgId, u64>,
   /// Latest ACL commit TSO of each authenticated user.
   pub(crate) user_change_tso: AclUserChangeMap,
 }
@@ -166,10 +166,10 @@ pub(crate) struct AclSyncState {
 /// their update rule identical.
 pub(crate) fn advance_acl_user_change_tso(
   map: &mut AclUserChangeMap,
-  tenant_id: TenantId,
+  org_id: OrgId,
   user_name: &str,
   tso: u64,
 ) {
-  let slot = map.entry((tenant_id, Box::from(user_name))).or_insert(0);
+  let slot = map.entry((org_id, Box::from(user_name))).or_insert(0);
   *slot = (*slot).max(tso);
 }

@@ -9,7 +9,7 @@ use std::{
 };
 
 use anydb_base::{
-  Error, Result, RoleId, TenantId,
+  Error, OrgId, Result, RoleId,
   cpu::{CpuClock, CpuMeter, GroupPolicy, ThreadClock, checkpoint},
 };
 
@@ -98,11 +98,11 @@ fn cancellation_leaves_only_the_polled_work() {
 fn group_refresh_affects_only_new_requests() {
   let policy = GroupPolicy::default();
   policy.enable();
-  let tenant = TenantId::new(1);
+  let org = OrgId::new(1);
   let login = RoleId::new(2);
   let group = Rc::new(Cell::new(NonZeroU32::new(30_000).unwrap()));
-  policy.bind(tenant, login, Some(Rc::clone(&group)));
-  let mut meter = CpuMeter::with_clock::<Clock>(policy.limit(tenant, login));
+  policy.bind(org, login, Some(Rc::clone(&group)));
+  let mut meter = CpuMeter::with_clock::<Clock>(policy.limit(org, login));
   group.set(NonZeroU32::new(1).unwrap());
   NOW.set(0);
   ready(meter.run(async {
@@ -110,10 +110,10 @@ fn group_refresh_affects_only_new_requests() {
     checkpoint().unwrap()
   }))
   .unwrap();
-  assert_eq!(policy.limit(tenant, login), NonZeroU32::new(1));
-  assert_eq!(policy.limit(TenantId::new(2), login), NonZeroU32::new(10));
-  policy.bind(tenant, login, None);
-  assert_eq!(policy.limit(tenant, login), NonZeroU32::new(10));
+  assert_eq!(policy.limit(org, login), NonZeroU32::new(1));
+  assert_eq!(policy.limit(OrgId::new(2), login), NonZeroU32::new(100));
+  policy.bind(org, login, None);
+  assert_eq!(policy.limit(org, login), NonZeroU32::new(100));
 }
 
 #[test]
@@ -177,25 +177,25 @@ fn policy_cache_coalesces_requests_and_keeps_legacy_logins_separate() {
   let valkey = GroupPolicy::default();
   pg.attach(Rc::clone(&cache));
   valkey.attach(cache);
-  let tenant = TenantId::new(42);
+  let org = OrgId::new(42);
   let user = UserId::new(7);
   let role = RoleId::new(7);
   let mut cx = Context::from_waker(Waker::noop());
-  let mut a = pin!(pg.resolve(tenant, role, Some(user)));
-  let mut b = pin!(valkey.resolve(tenant, RoleId::new(3), Some(user)));
+  let mut a = pin!(pg.resolve(org, role, Some(user)));
+  let mut b = pin!(valkey.resolve(org, RoleId::new(3), Some(user)));
   assert!(a.as_mut().poll(&mut cx).is_pending());
   assert!(b.as_mut().poll(&mut cx).is_pending());
   let lookup = queue.try_recv().unwrap();
-  assert_eq!(lookup.owner, Some((tenant, user)));
+  assert_eq!(lookup.owner, Some((org, user)));
   assert!(queue.try_recv().is_err());
   let ms = NonZeroU32::new(75);
   lookup.complete(ms);
   assert_eq!(ready(a).unwrap(), ms);
   assert_eq!(ready(b).unwrap(), ms);
-  assert_eq!(ready(pg.resolve(tenant, role, Some(user))).unwrap(), ms);
+  assert_eq!(ready(pg.resolve(org, role, Some(user))).unwrap(), ms);
   assert!(queue.try_recv().is_err());
 
-  for (id, owner) in [(tenant, None), (TenantId::new(43), Some(user))] {
+  for (id, owner) in [(org, None), (OrgId::new(43), Some(user))] {
     let mut task = pin!(valkey.resolve(id, role, owner));
     assert!(task.as_mut().poll(&mut cx).is_pending());
     let lookup = queue.try_recv().unwrap();
@@ -203,7 +203,7 @@ fn policy_cache_coalesces_requests_and_keeps_legacy_logins_separate() {
     lookup.complete(None);
     assert!(ready(task).is_err());
   }
-  assert_eq!(ready(pg.resolve(tenant, role, Some(user))).unwrap(), ms);
+  assert_eq!(ready(pg.resolve(org, role, Some(user))).unwrap(), ms);
 }
 
 #[test]
@@ -216,7 +216,7 @@ fn active_group_refreshes_once_and_never_reuses_expired_permissions() {
   let policy = GroupPolicy::default();
   policy.attach(cache);
   let mut cx = Context::from_waker(Waker::noop());
-  let resolve = || policy.resolve(TenantId::new(1), RoleId::new(2), Some(UserId::new(3)));
+  let resolve = || policy.resolve(OrgId::new(1), RoleId::new(2), Some(UserId::new(3)));
   let mut first = pin!(resolve());
   assert!(first.as_mut().poll(&mut cx).is_pending());
   let paid = NonZeroU32::new(30_000);
@@ -242,7 +242,7 @@ fn active_group_refreshes_once_and_never_reuses_expired_permissions() {
   assert!(ready(task).is_err());
   let mut retry = pin!(resolve());
   assert!(retry.as_mut().poll(&mut cx).is_pending());
-  let free = NonZeroU32::new(10);
+  let free = NonZeroU32::new(100);
   queue.try_recv().unwrap().complete(free);
   assert_eq!(ready(retry).unwrap(), free);
 }

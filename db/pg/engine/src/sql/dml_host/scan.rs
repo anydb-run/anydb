@@ -342,7 +342,7 @@ async fn load_dml_target_row_li_pushdown<B: KvClient>(
       .map_err(store_error_diag)?;
   }
   let spec = IndexSpec::from_meta(
-    src_meta.tenant_id,
+    src_meta.org_id,
     src_meta.phys_table_id,
     src_meta.scope_id,
     &idx_pick.index,

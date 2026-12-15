@@ -2,7 +2,7 @@ use anydb_oracle_proto::{
   ACCEPT_HEADER_LEN, ACCEPT_TRAILER_LEN, AcceptPacket, CONNECT_DATA_OFFSET, CONNECT_HEADER_LEN,
   ConnectData, ConnectDescriptor, ConnectHeader, ConnectPacket, Error, MAX_TNS_CONNECT_DATA,
   RedirectPacket, RefusePacket, TNS_HEADER_LEN, TNS_VERSION_DESIRED, TNS_VERSION_MIN_OOB_CHECK,
-  TnsKind, decode_redirect, decode_refuse, encode_redirect, encode_refuse, parse_user_at_tenant,
+  TnsKind, decode_redirect, decode_refuse, encode_redirect, encode_refuse, parse_user_at_org,
   split_packet, split_packet_kind, split_service_name,
 };
 
@@ -149,11 +149,11 @@ fn descriptor_grammar_is_unchanged() {
       service_name: Some("acme/pdb1"),
       sid: None,
       server: Some("DEDICATED"),
-      tenant: Some("acme"),
+      org: Some("acme"),
       pdb: Some("pdb1"),
     })
   );
-  assert_eq!(descriptor.tenant(), Some("acme"));
+  assert_eq!(descriptor.org(), Some("acme"));
 }
 
 #[test]
@@ -179,11 +179,11 @@ fn descriptor_rejects_malformed_input() {
 fn login_and_service_name_helpers_round_trip() {
   assert_eq!(split_service_name("acme/pdb1"), ("acme", Some("pdb1")));
   assert_eq!(split_service_name("acme"), ("acme", None));
-  let login = parse_user_at_tenant("scott@acme").expect("login");
+  let login = parse_user_at_org("scott@acme").expect("login");
   assert_eq!(login.user, "scott");
-  assert_eq!(login.tenant, Some("acme"));
+  assert_eq!(login.org, Some("acme"));
   assert!(matches!(
-    parse_user_at_tenant(""),
+    parse_user_at_org(""),
     Err(Error::BadLogin("empty login name"))
   ));
 }

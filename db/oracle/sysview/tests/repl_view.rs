@@ -3,7 +3,7 @@ mod support;
 use anydb_base::Tso;
 use anydb_oracle_sysview::{DictLogmnrRow, Error};
 use support::{
-  DB, OTHER_TENANT, TENANT, catalog, session_app, session_app_dba, session_hr, session_secret,
+  DB, ORG, OTHER_ORG, catalog, session_app, session_app_dba, session_hr, session_secret,
 };
 
 /// Columns declared by the `V$LOGMNR_CONTENTS` contract.
@@ -13,7 +13,7 @@ const LOGMNR_COL_CNT: usize = 49;
 const DATABASE_COL_CNT: usize = 26;
 
 fn insert_row(scn: u64, rs_id: i64) -> DictLogmnrRow {
-  DictLogmnrRow::new(TENANT, DB, scn, scn + 3, "INSERT", 1)
+  DictLogmnrRow::new(ORG, DB, scn, scn + 3, "INSERT", 1)
     .with_table("APP", "EMP")
     .with_username("APP")
     .with_xid("1.2.3")
@@ -64,11 +64,11 @@ fn logmnr_rows_require_the_dba_privilege() {
 }
 
 #[test]
-fn logmnr_rows_never_cross_the_tenant_boundary() {
+fn logmnr_rows_never_cross_the_org_boundary() {
   let mut cat = catalog();
   cat.push_logmnr_row(insert_row(21, 7));
   cat.push_logmnr_row(
-    DictLogmnrRow::new(OTHER_TENANT, DB, 22, 25, "DELETE", 2).with_table("SECRET", "HIDDEN"),
+    DictLogmnrRow::new(OTHER_ORG, DB, 22, 25, "DELETE", 2).with_table("SECRET", "HIDDEN"),
   );
 
   let row_li = cat

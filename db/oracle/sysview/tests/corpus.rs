@@ -11,7 +11,7 @@ fn find_row<'a>(row_li: &'a [DictRow], key: &str, value: &str) -> &'a DictRow {
 }
 
 #[test]
-fn tenant_isolation_holds_for_each_session() {
+fn org_isolation_holds_for_each_session() {
   let cat = catalog();
   let hr_li = cat
     .view_row_li("ALL_TABLES", &session_hr())
@@ -312,7 +312,7 @@ fn dbeaver_probe_resolves() {
     .view_row_li("DBA_ANYDB_USAGE", &dba)
     .expect("DBA_ANYDB_USAGE");
   let usage = &usage_li[0];
-  assert_eq!(usage.int_value("TENANT_ID"), Some(7));
+  assert_eq!(usage.int_value("ORG_ID"), Some(7));
   assert_eq!(usage.int_value("DB_ID"), Some(1));
   assert_eq!(usage.int_value("ROLE_ID"), Some(10));
   assert_eq!(usage.uint_value("READ_OP_CNT"), Some(3));

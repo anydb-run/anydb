@@ -9,7 +9,7 @@
 use core::{slice, str};
 use std::{cell::RefCell, collections::BTreeSet, rc::Rc, time::Instant};
 
-use anydb_base::{TenantId, TimeoutBudget, WireWriter};
+use anydb_base::{OrgId, TimeoutBudget, WireWriter};
 use anydb_kv::{GetReq, KvClient, ReadMode, TiKvTxn, TxnCfg};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_valkey_store::{
@@ -77,7 +77,7 @@ pub struct SearchEngine<B: KvClient + Clone + 'static> {
 }
 
 impl<B: KvClient + Clone + 'static> SearchEngine<B> {
-  /// Binds the engine to an explicit tenant, logical database, map entry and
+  /// Binds the engine to an explicit org, logical database, map entry and
   /// search version.
   ///
   /// The map entry carries the physical database the rows live in and the
@@ -88,7 +88,7 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
   pub fn with_scope(
     backend: B,
     keyspace: ValkeyKeyspace,
-    tenant_id: TenantId,
+    org_id: OrgId,
     logical_db_id: u64,
     map_entry: DbMapEntry,
     version: u64,
@@ -96,7 +96,7 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
     Self {
       backend,
       keyspace,
-      scope: RowScope::new(tenant_id, map_entry.phys, version),
+      scope: RowScope::new(org_id, map_entry.phys, version),
       logical_db_id,
       map_entry,
       cache: RefCell::new(None),
@@ -138,8 +138,8 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
   /// commit. The extra point read is O(1), and writers of different keys never
   /// serialize on the map row.
   pub(crate) async fn fence(&self, txn: &mut TiKvTxn<B>) -> Result<DbMapLease> {
-    let key = db_map_key(self.scope.tenant_id, self.logical_db_id);
-    self.keyspace.guard_db_map_key(self.scope.tenant_id, &key)?;
+    let key = db_map_key(self.scope.org_id, self.logical_db_id);
+    self.keyspace.guard_db_map_key(self.scope.org_id, &key)?;
     let raw = txn.batch_get(slice::from_ref(&key)).await?.pop().flatten();
     if db_map_decode(self.logical_db_id, raw.as_deref())? != self.map_entry {
       return Err(Error::DbEpochMismatch);
@@ -167,10 +167,10 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
       // instead of missing it. The directory epoch advances with it, so the
       // flush scan and this registration conflict at prewrite.
       txn.put(&key, &db_map_encode(self.map_entry))?;
-      let dir_key = db_dir_key(self.scope.tenant_id);
+      let dir_key = db_dir_key(self.scope.org_id);
       self
         .keyspace
-        .guard_system_key(self.scope.tenant_id, &dir_key)?;
+        .guard_system_key(self.scope.org_id, &dir_key)?;
       let dir_raw = txn
         .batch_get(slice::from_ref(&dir_key))
         .await?
@@ -294,7 +294,7 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
     // lease window from here instead of a truncated millisecond count.
     let lease = self.fence(&mut txn).await?;
     let task = GcTask::new(
-      self.scope.tenant_id,
+      self.scope.org_id,
       self.scope.phys_db,
       version,
       lease.acquired_ts,
@@ -328,7 +328,7 @@ impl<B: KvClient + Clone + 'static> SearchEngine<B> {
     for (record_key, raw) in record_li {
       let record = IndexRecord::decode(&raw)?;
       let task = GcTask::new(
-        self.scope.tenant_id,
+        self.scope.org_id,
         self.scope.phys_db,
         record.index_version,
         lease.acquired_ts,

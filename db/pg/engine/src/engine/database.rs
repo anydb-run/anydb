@@ -10,7 +10,7 @@ impl<B: KvClient> EngineCtx<B> {
   /// Returns the catalog read or write failure.
   pub async fn ensure_database(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     name: &str,
     owner_role_id: RoleId,
   ) -> Result<DatabaseMeta> {
@@ -18,15 +18,13 @@ impl<B: KvClient> EngineCtx<B> {
     let (meta_opt, read_ts) = self
       .catalog
       .kv
-      .get_database_by_name_with_ts(tenant_id, normalized, TimeoutBudget::empty())
+      .get_database_by_name_with_ts(org_id, normalized, TimeoutBudget::empty())
       .await?;
     if let Some(meta) = meta_opt {
-      return self
-        .restore_existing_database(tenant_id, meta, read_ts)
-        .await;
+      return self.restore_existing_database(org_id, meta, read_ts).await;
     }
     match self
-      .create_database(tenant_id, normalized, owner_role_id)
+      .create_database(org_id, normalized, owner_role_id)
       .await
     {
       Ok(meta) => Ok(meta),
@@ -34,14 +32,12 @@ impl<B: KvClient> EngineCtx<B> {
         let (meta_opt, read_ts) = self
           .catalog
           .kv
-          .get_database_by_name_with_ts(tenant_id, normalized, TimeoutBudget::empty())
+          .get_database_by_name_with_ts(org_id, normalized, TimeoutBudget::empty())
           .await?;
         let Some(meta) = meta_opt else {
           return Err(Error::Catalog(cat));
         };
-        self
-          .restore_existing_database(tenant_id, meta, read_ts)
-          .await
+        self.restore_existing_database(org_id, meta, read_ts).await
       }
       Err(err) => Err(err),
     }
@@ -51,7 +47,7 @@ impl<B: KvClient> EngineCtx<B> {
   /// existing database observed at `read_ts`.
   async fn restore_existing_database(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     meta: DatabaseMeta,
     read_ts: Tso,
   ) -> Result<DatabaseMeta> {
@@ -60,8 +56,8 @@ impl<B: KvClient> EngineCtx<B> {
     // flight) must be evicted before this metadata is restored. Recording the
     // existence TSO before the schema probe awaits keeps the fence ahead of
     // that delayed drop for the whole restore.
-    self.evict_stale_db_gen(tenant_id, meta.db_id);
-    self.record_db_created(tenant_id, meta.db_id, read_ts);
+    self.evict_stale_db_gen(org_id, meta.db_id);
+    self.record_db_created(org_id, meta.db_id, read_ts);
     let public_schema = SchemaMeta {
       schema_id: DEFAULT_SCHEMA_ID,
       db_id: meta.db_id,
@@ -72,7 +68,7 @@ impl<B: KvClient> EngineCtx<B> {
       .catalog
       .kv
       .get_schema(
-        tenant_id,
+        org_id,
         meta.db_id,
         DEFAULT_SCHEMA_ID,
         TimeoutBudget::empty(),
@@ -82,7 +78,7 @@ impl<B: KvClient> EngineCtx<B> {
     {
       catalog_store::persist_schema_row(
         &self.catalog.kv,
-        tenant_id,
+        org_id,
         &public_schema,
         TimeoutBudget::empty(),
       )
@@ -93,42 +89,38 @@ impl<B: KvClient> EngineCtx<B> {
       .catalog
       .dir
       .borrow_mut()
-      .insert_database_meta(tenant_id, meta.clone());
-    self.invalidate_pg_db_cache(tenant_id, db_id);
-    self
-      .catalog
-      .dir
-      .borrow_mut()
-      .clear_tenant_dbs_loaded(tenant_id);
+      .insert_database_meta(org_id, meta.clone());
+    self.invalidate_pg_db_cache(org_id, db_id);
+    self.catalog.dir.borrow_mut().clear_org_dbs_loaded(org_id);
     Ok(meta)
   }
 
-  /// Creates one database under an existing tenant.
+  /// Creates one database under an existing org.
   ///
   /// # Errors
   ///
   /// Returns the catalog write failure.
   pub async fn create_database(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     name: &str,
     owner_role_id: RoleId,
   ) -> Result<DatabaseMeta> {
     self
-      .create_database_budget(tenant_id, name, owner_role_id, TimeoutBudget::empty())
+      .create_database_budget(org_id, name, owner_role_id, TimeoutBudget::empty())
       .await
   }
 
   /// Creates one database under an explicit statement budget.
   pub async fn create_database_budget(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     name: &str,
     owner_role_id: RoleId,
     budget: TimeoutBudget,
   ) -> Result<DatabaseMeta> {
     let normalized = normalize_db_name(name);
-    let mut db_id = DatabaseId::new(seed_id(&format!("{}.db", tenant_id.get()), normalized));
+    let mut db_id = DatabaseId::new(seed_id(&format!("{}.db", org_id.get()), normalized));
     let mut meta = DatabaseMeta {
       pg_oid: seed_oid(normalized),
       db_id,
@@ -144,15 +136,15 @@ impl<B: KvClient> EngineCtx<B> {
       is_template: false,
       allow_connections: true,
     };
-    let tenant = self
-      .tenant_store()?
-      .get_tenant(tenant_id, budget)
+    let org = self
+      .org_store()?
+      .get_org(org_id, budget)
       .await?
-      .map(|tenant| TenantPolicy::new(tenant.timeout_ceiling, tenant.max_conn));
+      .map(|org| OrgPolicy::new(org.timeout_ceiling, org.max_conn));
     let create_ts = match self
       .catalog
       .kv
-      .register_database_named_ts(tenant_id, &meta, normalized, tenant, budget)
+      .register_database_named_ts(org_id, &meta, normalized, org, budget)
       .await
     {
       Ok(ts) => ts,
@@ -162,7 +154,7 @@ impl<B: KvClient> EngineCtx<B> {
         if self
           .catalog
           .kv
-          .get_database(tenant_id, db_id, budget)
+          .get_database(org_id, db_id, budget)
           .await?
           .is_some()
         {
@@ -175,7 +167,7 @@ impl<B: KvClient> EngineCtx<B> {
           self
             .catalog
             .kv
-            .register_database_named_ts(tenant_id, &meta, normalized, tenant, budget)
+            .register_database_named_ts(org_id, &meta, normalized, org, budget)
             .await?
         } else {
           return Err(CatalogError::Kv(err).into());
@@ -185,11 +177,11 @@ impl<B: KvClient> EngineCtx<B> {
     };
     // The deterministic id was reusable as soon as the previous row vanished,
     // so a remote drop not yet delivered by CDC can still be resident here.
-    self.evict_stale_db_gen(tenant_id, db_id);
+    self.evict_stale_db_gen(org_id, db_id);
     // Record the existence TSO before the public-schema write awaits. A
     // `DatabaseDropped` delivered across that await must observe the new
     // generation as newer instead of briefly evicting the fresh database.
-    self.record_db_created(tenant_id, db_id, create_ts);
+    self.record_db_created(org_id, db_id, create_ts);
     let public_schema = SchemaMeta {
       schema_id: DEFAULT_SCHEMA_ID,
       db_id,
@@ -197,26 +189,26 @@ impl<B: KvClient> EngineCtx<B> {
       owner_role_id,
     };
     if let Err(err) =
-      catalog_store::persist_schema_row(&self.catalog.kv, tenant_id, &public_schema, budget).await
+      catalog_store::persist_schema_row(&self.catalog.kv, org_id, &public_schema, budget).await
     {
       // Roll back the descriptor and unique name key so a failed creation
       // never blocks a retry with the same database name.
       let _ = self
         .catalog
         .kv
-        .delete_database_ts(tenant_id, db_id, budget)
+        .delete_database_ts(org_id, db_id, budget)
         .await;
-      self.evict_stale_db_gen(tenant_id, db_id);
+      self.evict_stale_db_gen(org_id, db_id);
       return Err(err);
     }
     {
       let mut dir = self.catalog.dir.borrow_mut();
-      dir.insert_database_meta(tenant_id, meta.clone());
-      dir.insert_schema(tenant_id, public_schema);
-      dir.clear_tenant_dbs_loaded(tenant_id);
+      dir.insert_database_meta(org_id, meta.clone());
+      dir.insert_schema(org_id, public_schema);
+      dir.clear_org_dbs_loaded(org_id);
     }
-    self.invalidate_pg_db_cache(tenant_id, db_id);
-    let _ = self.bump_catalog_epoch(tenant_id, db_id, None);
+    self.invalidate_pg_db_cache(org_id, db_id);
+    let _ = self.bump_catalog_epoch(org_id, db_id, None);
     Ok(meta)
   }
 
@@ -227,38 +219,38 @@ impl<B: KvClient> EngineCtx<B> {
   /// Returns the catalog conflict or storage failure.
   pub async fn rename_database_budget(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     new_name: &str,
     budget: TimeoutBudget,
   ) -> Result<DatabaseMeta> {
     let normalized = normalize_db_name(new_name);
-    let tenant = self
-      .tenant_store()?
-      .get_tenant(tenant_id, budget)
+    let org = self
+      .org_store()?
+      .get_org(org_id, budget)
       .await?
-      .map(|tenant| TenantPolicy::new(tenant.timeout_ceiling, tenant.max_conn));
+      .map(|org| OrgPolicy::new(org.timeout_ceiling, org.max_conn));
     let (updated, _) = self
       .catalog
       .kv
       .rename_database_ts(
         RenameDatabaseReq {
-          tenant_id,
+          org_id,
           db_id,
           new_name: normalized,
           new_normalized_name: normalized,
-          tenant_policy: tenant,
+          org_policy: org,
         },
         budget,
       )
       .await?;
     {
       let mut dir = self.catalog.dir.borrow_mut();
-      dir.rename_database(tenant_id, updated.clone());
-      dir.clear_tenant_dbs_loaded(tenant_id);
+      dir.rename_database(org_id, updated.clone());
+      dir.clear_org_dbs_loaded(org_id);
     }
-    self.invalidate_pg_db_cache(tenant_id, db_id);
-    let _ = self.bump_catalog_epoch(tenant_id, db_id, None);
+    self.invalidate_pg_db_cache(org_id, db_id);
+    let _ = self.bump_catalog_epoch(org_id, db_id, None);
     Ok(updated)
   }
 }

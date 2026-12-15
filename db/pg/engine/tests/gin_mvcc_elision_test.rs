@@ -4,17 +4,17 @@
 mod support;
 use std::{error, rc::Rc, thread::Builder, time::Instant};
 
-use anydb_base::{DatabaseId, RoleId, RoleScope, TenantId, TimeoutCeiling};
+use anydb_base::{DatabaseId, OrgId, RoleId, RoleScope, TimeoutCeiling};
 use anydb_catalog::DatabaseMeta;
 use anydb_expr::ExprNode;
 use anydb_kv_mock::MockTiKvClient;
+use anydb_org::{OrgMeta, OrgRole};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, QueryOutcome, auth::auth_lookup, own_output};
 use anydb_pg_err::PgDiag;
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_plan::{BindContext, OFFLINE_DB_NAME, PlanId, PlanNode, RoleContext, SchemaSnapshot};
 use anydb_runtime::AnyDbConfig;
-use anydb_tenant::{TenantMeta, TenantRole};
 use hio::{MockRuntime, join};
 use hio_sync::AbortSource;
 
@@ -40,41 +40,34 @@ where
 async fn new_engine() -> Result<
   (
     Rc<EngineCtx<MockTiKvClient>>,
-    TenantMeta,
+    OrgMeta,
     DatabaseMeta,
-    TenantRole,
+    OrgRole,
   ),
   Box<dyn error::Error>,
 > {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-  let (tenant, db, role) = engine
-    .seed(
-      "gin_tenant",
-      "gin_db",
-      "gin_user",
-      TimeoutCeiling::default(),
-    )
+  let (org, db, role) = engine
+    .seed("gin_org", "gin_db", "gin_user", TimeoutCeiling::default())
     .await?;
-  Ok((engine, tenant, db, role))
+  Ok((engine, org, db, role))
 }
 
 async fn new_pair() -> Result<
   (
     Rc<EngineCtx<MockTiKvClient>>,
-    TenantMeta,
+    OrgMeta,
     DatabaseMeta,
     EmbedSqlSession<MockTiKvClient>,
     EmbedSqlSession<MockTiKvClient>,
   ),
   Box<dyn error::Error>,
 > {
-  let (engine, tenant, db, role) = new_engine().await?;
-  let auth = auth_lookup(tenant.clone(), db.clone(), role)
-    .identity
-    .clone();
+  let (engine, org, db, role) = new_engine().await?;
+  let auth = auth_lookup(org.clone(), db.clone(), role).identity.clone();
   let s1 = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
   let s2 = EmbedSqlSession::new(Rc::clone(&engine), auth);
-  Ok((engine, tenant, db, s1, s2))
+  Ok((engine, org, db, s1, s2))
 }
 
 async fn try_exec(
@@ -296,7 +289,7 @@ fn jsonb_gin_index_is_not_registered_as_expression_gin() -> TestResult {
     (|| -> TestResult {
       let rt = MockRuntime::new()?;
       rt.block_on(Box::pin(async {
-        let (engine, tenant, db, mut session, _) = new_pair().await?;
+        let (engine, org, db, mut session, _) = new_pair().await?;
         exec(
           &mut session,
           "CREATE TABLE payload_docs (id int8 PRIMARY KEY, payload jsonb)",
@@ -316,7 +309,7 @@ fn jsonb_gin_index_is_not_registered_as_expression_gin() -> TestResult {
         let table_id = {
           let dir = engine.probe().dir.borrow();
           dir
-            .table(tenant.tenant_id, db.db_id, "payload_docs")
+            .table(org.org_id, db.db_id, "payload_docs")
             .ok_or("missing payload_docs")?
             .meta
             .table_id
@@ -369,7 +362,7 @@ fn rls_filter_over_scan_keeps_gin_elision_guard() -> TestResult {
     (|| -> TestResult {
       let rt = MockRuntime::new()?;
       rt.block_on(Box::pin(async {
-        let (engine, tenant, db, mut owner, _) = new_pair().await?;
+        let (engine, org, db, mut owner, _) = new_pair().await?;
         for stmt in [
           "CREATE TABLE rls_docs (id int8 PRIMARY KEY, owner text, body text)",
           "INSERT INTO rls_docs VALUES (1, 'alice', 'alpha'), (2, 'bob', 'alpha'), (3, 'bob', 'beta')",
@@ -382,7 +375,7 @@ fn rls_filter_over_scan_keeps_gin_elision_guard() -> TestResult {
 
         let bob_role = engine
           .create_role(
-            tenant.tenant_id,
+            org.org_id,
             db.db_id,
             "bob",
             RoleScope::DatabaseScoped,
@@ -391,7 +384,7 @@ fn rls_filter_over_scan_keeps_gin_elision_guard() -> TestResult {
           .await?;
         let mut bob = EmbedSqlSession::new(
           Rc::clone(&engine),
-          auth_lookup(tenant, db, bob_role).identity.clone(),
+          auth_lookup(org, db, bob_role).identity.clone(),
         );
 
         // The WHERE predicate becomes a `Filter` above the RLS `Scan`; the
@@ -421,7 +414,7 @@ fn rls_guard_checks_scan_id_not_outer_filter_owner() -> TestResult {
      CREATE POLICY p_bob ON sec_docs USING (owner = 'bob');\
      ALTER TABLE sec_docs ENABLE ROW LEVEL SECURITY;",
       )?;
-      let ctx = BindContext::new(TenantId::new(1), DatabaseId::new(1), OFFLINE_DB_NAME, "bob");
+      let ctx = BindContext::new(OrgId::new(1), DatabaseId::new(1), OFFLINE_DB_NAME, "bob");
       let plan = bind_sql(
         &schema,
         ctx,
@@ -468,7 +461,7 @@ fn rls_guard_checks_scan_id_not_outer_filter_owner() -> TestResult {
         SchemaSnapshot::from_ddl("CREATE TABLE plain_docs (id int8 NOT NULL, body text);")?;
       let plain_plan = bind_sql(
         &plain,
-        BindContext::new(TenantId::new(1), DatabaseId::new(1), OFFLINE_DB_NAME, "bob"),
+        BindContext::new(OrgId::new(1), DatabaseId::new(1), OFFLINE_DB_NAME, "bob"),
         RoleContext::role(RoleId::new(2)),
         "SELECT id FROM plain_docs \
      WHERE to_tsvector('simple', body) @@ to_tsquery('simple', 'alpha')",

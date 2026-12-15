@@ -11,16 +11,16 @@ use core::{
   task::{Context, Poll, Waker},
 };
 
-use anydb_base::{DatabaseId, EngineKind, SchemaId, TableId, TenantId, TimeoutBudget, Tso};
+use anydb_base::{DatabaseId, EngineKind, OrgId, SchemaId, TableId, TimeoutBudget, Tso};
 use anydb_engine_spi::{CdcOrigin, LogicalBatch, LogicalMutation, MutationChange, ReplSinkSpi};
 use anydb_oracle_server::{CatalogScope, OracleCatalog, OracleCatalogSink};
 use anydb_oracle_sysview::{DictCatalog, DictDatabase, DictSession, DictTable, DictUser};
 use hio_sync::AbortSource;
 
-/// Tenant owning the outbound stream.
-const TENANT: TenantId = TenantId::new(7);
-/// Second tenant used to prove cross-tenant isolation.
-const OTHER_TENANT: TenantId = TenantId::new(9);
+/// Org owning the outbound stream.
+const ORG: OrgId = OrgId::new(7);
+/// Second org used to prove cross-org isolation.
+const OTHER_ORG: OrgId = OrgId::new(9);
 /// Database owning the outbound stream.
 const DB: DatabaseId = DatabaseId::new(1);
 /// Owning schema of the changed table.
@@ -43,22 +43,22 @@ fn block_on<F: Future>(fut: F) -> F::Output {
 /// Builds a catalog seeded with a database, an owner and one table.
 fn catalog() -> OracleCatalog {
   let mut cat = DictCatalog::new();
-  cat.push_database(DictDatabase::new(TENANT, DB, "PDB1"));
-  cat.push_user(DictUser::new(TENANT, Some(DB), APP, "APP"));
-  cat.push_table(DictTable::new(TENANT, DB, APP, TableId::new(1001), "EMP"));
+  cat.push_database(DictDatabase::new(ORG, DB, "PDB1"));
+  cat.push_user(DictUser::new(ORG, Some(DB), APP, "APP"));
+  cat.push_table(DictTable::new(ORG, DB, APP, TableId::new(1001), "EMP"));
   OracleCatalog::from_catalog(cat)
 }
 
 fn scope() -> CatalogScope {
-  CatalogScope::new(TENANT, DB)
+  CatalogScope::new(ORG, DB)
 }
 
 fn dba_session() -> DictSession {
-  DictSession::new(TENANT, DB, APP, "APP").with_dba()
+  DictSession::new(ORG, DB, APP, "APP").with_dba()
 }
 
-fn other_tenant_session() -> DictSession {
-  DictSession::new(OTHER_TENANT, DB, SchemaId::new(20), "SECRET").with_dba()
+fn other_org_session() -> DictSession {
+  DictSession::new(OTHER_ORG, DB, SchemaId::new(20), "SECRET").with_dba()
 }
 
 /// Builds a TiKV record key for the seeded table plus one row handle byte.
@@ -258,7 +258,7 @@ fn update_and_delete_project_their_logmnr_codes_in_commit_order() {
 }
 
 #[test]
-fn published_rows_stay_inside_the_owning_tenant_and_require_dba() {
+fn published_rows_stay_inside_the_owning_org_and_require_dba() {
   let catalog = catalog();
   let mut sink = OracleCatalogSink::new(catalog.clone(), scope());
   let key = record_key(6);
@@ -270,9 +270,9 @@ fn published_rows_stay_inside_the_owning_tenant_and_require_dba() {
   };
   encode(&mut sink, &batch).expect("encode");
 
-  assert!(view_rows(&catalog, "V$LOGMNR_CONTENTS", &other_tenant_session()).is_empty());
+  assert!(view_rows(&catalog, "V$LOGMNR_CONTENTS", &other_org_session()).is_empty());
 
-  let plain = DictSession::new(TENANT, DB, APP, "APP");
+  let plain = DictSession::new(ORG, DB, APP, "APP");
   let denied = catalog
     .with_catalog(|cat| cat.view_row_li("V$LOGMNR_CONTENTS", &plain))
     .expect("catalog borrow");

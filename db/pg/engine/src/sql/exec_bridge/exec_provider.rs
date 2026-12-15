@@ -3,7 +3,7 @@
 use core::{cell::RefCell, future::Future, str};
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, Oid, OwnedDatum, SqlArray, SqlType, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, Oid, OrgId, OwnedDatum, SqlArray, SqlType, TimeoutBudget};
 use anydb_exec::{DataRow, Error as ExecError, SysViewError, SysViewHostSpi};
 use anydb_kv::{KvClient, TiKvClient};
 use anydb_pg_proto::{
@@ -33,7 +33,7 @@ pub(crate) trait EngineHooks {
   /// Builds the lease-store callback of one session.
   fn advisory_call(
     &self,
-    tenant: TenantId,
+    org: OrgId,
     db: DatabaseId,
     session: u64,
     budget: TimeoutBudget,
@@ -170,8 +170,8 @@ impl<B: KvClient, A: 'static, Q: 'static> SysViewProviderSpi for PgExecProvider<
     <PgSysViewProvider as SysViewProviderSpi>::is_billing_view(view_id)
   }
 
-  fn is_tenant_scope_view(view_id: u32) -> bool {
-    <PgSysViewProvider as SysViewProviderSpi>::is_tenant_scope_view(view_id)
+  fn is_org_scope_view(view_id: u32) -> bool {
+    <PgSysViewProvider as SysViewProviderSpi>::is_org_scope_view(view_id)
   }
 
   fn is_readonly_system_id(id: u32) -> bool {

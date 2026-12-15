@@ -86,7 +86,7 @@ fn hnsw_definition_and_vector_rows_converge_across_nodes() -> TestResult {
         .probe()
         .dir
         .borrow()
-        .table(set.auth.tenant_id, set.auth.db_id, "vec_docs")
+        .table(set.auth.org_id, set.auth.db_id, "vec_docs")
         .map(|table| table.meta.table_id.get())
         .ok_or_else(|| message("vec_docs descriptor missing"))?;
       for index in 0..set.node_li.len() {

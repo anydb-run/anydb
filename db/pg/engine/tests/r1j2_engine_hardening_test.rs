@@ -11,7 +11,7 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget};
 use anydb_kv_mock::MockTiKvClient;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, QueryOutcome, auth::auth_lookup, own_output};
 use anydb_pg_err::PgDiag;
@@ -26,20 +26,20 @@ async fn new_session() -> Result<
   (
     Rc<EngineCtx<MockTiKvClient>>,
     EmbedSqlSession<MockTiKvClient>,
-    TenantId,
+    OrgId,
     DatabaseId,
   ),
   Box<dyn error::Error>,
 > {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-  let (tenant, database, role) = engine
+  let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", Default::default())
     .await?;
-  let tenant_id = tenant.tenant_id;
+  let org_id = org.org_id;
   let db_id = database.db_id;
-  let auth = auth_lookup(tenant, database, role).identity.clone();
+  let auth = auth_lookup(org, database, role).identity.clone();
   let session = EmbedSqlSession::new(Rc::clone(&engine), auth);
-  Ok((engine, session, tenant_id, db_id))
+  Ok((engine, session, org_id, db_id))
 }
 
 async fn run(
@@ -100,7 +100,7 @@ async fn scalar(
 fn parent_delete_and_update_reject_referencing_rows() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (_engine, mut session, _tenant, _db) = new_session().await?;
+    let (_engine, mut session, _org, _db) = new_session().await?;
     for sql_text in [
       "CREATE TABLE fk_parent (id int8 PRIMARY KEY, code text)",
       "CREATE TABLE fk_child (id int8 PRIMARY KEY, pid int8 REFERENCES fk_parent(id))",
@@ -134,7 +134,7 @@ fn parent_delete_and_update_reject_referencing_rows() -> TestResult {
 fn alter_table_missing_objects_and_unknown_clauses_fail() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (_engine, mut session, _tenant, _db) = new_session().await?;
+    let (_engine, mut session, _org, _db) = new_session().await?;
     run(
       &mut session,
       "CREATE TABLE strict_alter (id int8 PRIMARY KEY, v int8)",
@@ -186,7 +186,7 @@ fn alter_table_missing_objects_and_unknown_clauses_fail() -> TestResult {
     assert_eq!(
       run_err(
         &mut session,
-        "ALTER TENANT acme SET (statement_timeout = '1s')"
+        "ALTER ORG acme SET (statement_timeout = '1s')"
       )
       .await?
       .sqlstate,
@@ -201,7 +201,7 @@ fn alter_table_missing_objects_and_unknown_clauses_fail() -> TestResult {
 fn set_not_null_checks_existing_rows() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (_engine, mut session, _tenant, _db) = new_session().await?;
+    let (_engine, mut session, _org, _db) = new_session().await?;
     for sql_text in [
       "CREATE TABLE nn_probe (id int8 PRIMARY KEY, v int8)",
       "INSERT INTO nn_probe VALUES (1, NULL)",
@@ -238,7 +238,7 @@ fn set_not_null_checks_existing_rows() -> TestResult {
 fn alter_column_type_validates_stored_values() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (_engine, mut session, _tenant, _db) = new_session().await?;
+    let (_engine, mut session, _org, _db) = new_session().await?;
     for sql_text in [
       "CREATE TABLE type_probe (id int8 PRIMARY KEY, v text)",
       "INSERT INTO type_probe VALUES (1, 'abc')",
@@ -264,7 +264,7 @@ fn alter_column_type_validates_stored_values() -> TestResult {
 fn pl_timeout_is_not_swallowed_by_when_others() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (_engine, mut session, _tenant, _db) = new_session().await?;
+    let (_engine, mut session, _org, _db) = new_session().await?;
     run(
       &mut session,
       "CREATE FUNCTION pl_spin() RETURNS int LANGUAGE plpgsql AS $$ \
@@ -293,7 +293,7 @@ fn pl_timeout_is_not_swallowed_by_when_others() -> TestResult {
 fn paged_dml_reads_cover_more_than_one_page() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (_engine, mut session, _tenant, _db) = new_session().await?;
+    let (_engine, mut session, _org, _db) = new_session().await?;
     run(
       &mut session,
       "CREATE TABLE paged_dml (id int8 PRIMARY KEY, v int8)",

@@ -4,7 +4,7 @@ use core::num::NonZeroU32;
 use std::error;
 
 use anydb_base::{
-  ColId, DatabaseId, HandleKind, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId,
+  ColId, DatabaseId, HandleKind, OrgId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TableId,
   TierPolicy,
 };
 use anydb_catalog::{
@@ -18,7 +18,7 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 
 fn base_meta(column_li: Vec<ColumnMeta>) -> TableMeta {
   TableMeta {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(2),
     schema_id: SchemaId::new(3),
     table_id: TableId::new(4),

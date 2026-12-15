@@ -10,7 +10,7 @@ use anydb_autoid::{
   GLOBAL_SHARD_CNT, MAX_SHARD_BITS, ShardIdCfg, SysIdAllocator, global_id, global_split,
   pool_channel, scatter_seq,
 };
-use anydb_base::{EngineKind, TenantId, TimeoutBudget};
+use anydb_base::{EngineKind, OrgId, TimeoutBudget};
 use anydb_catalog::FIRST_USER_PHYS_TABLE_ID;
 use hio::MockRuntime;
 use support::MemAutoIdStore;
@@ -78,7 +78,7 @@ fn global_scatter_is_injective_inside_the_supported_range() -> TestResult {
 }
 
 #[test]
-fn tenant_domain_spreads_over_sixty_four_shards() -> TestResult {
+fn org_domain_spreads_over_sixty_four_shards() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let alloc = allocator()?;
@@ -86,12 +86,12 @@ fn tenant_domain_spreads_over_sixty_four_shards() -> TestResult {
     let mut seen = Vec::new();
     let mut shard_seen = [false; GLOBAL_SHARD_CNT as usize];
     for _ in 0..128 {
-      let tenant = alloc.next_tenant_id(0, budget).await?;
-      let id = tenant.get();
+      let org = alloc.next_org_id(0, budget).await?;
+      let id = org.get();
       assert!(id > 0);
-      assert!(!seen.contains(&id), "tenant id repeated: {id}");
+      assert!(!seen.contains(&id), "org id repeated: {id}");
       seen.push(id);
-      let (_, shard) = global_split(id as i64).ok_or("negative tenant id")?;
+      let (_, shard) = global_split(id as i64).ok_or("negative org id")?;
       shard_seen[shard as usize] = true;
     }
     assert!(shard_seen.iter().filter(|hit| **hit).count() >= 4);
@@ -119,28 +119,24 @@ fn gc_task_domain_spreads_over_sixty_four_shards() -> TestResult {
 }
 
 #[test]
-fn role_ids_are_isolated_by_tenant_and_engine() -> TestResult {
+fn role_ids_are_isolated_by_org_and_engine() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let alloc = allocator()?;
     let budget = TimeoutBudget::empty();
-    let tenant = TenantId::new(3);
-    let pg = alloc
-      .next_role_id(tenant, EngineKind::Pg, 0, budget)
-      .await?;
-    let pg2 = alloc
-      .next_role_id(tenant, EngineKind::Pg, 0, budget)
-      .await?;
+    let org = OrgId::new(3);
+    let pg = alloc.next_role_id(org, EngineKind::Pg, 0, budget).await?;
+    let pg2 = alloc.next_role_id(org, EngineKind::Pg, 0, budget).await?;
     let maria = alloc
-      .next_role_id(tenant, EngineKind::MariaDb, 0, budget)
+      .next_role_id(org, EngineKind::MariaDb, 0, budget)
       .await?;
-    let other_tenant = alloc
-      .next_role_id(TenantId::new(4), EngineKind::Pg, 0, budget)
+    let other_org = alloc
+      .next_role_id(OrgId::new(4), EngineKind::Pg, 0, budget)
       .await?;
     assert_eq!(pg.get(), 1);
     assert_eq!(pg2.get(), 2);
     assert_eq!(maria.get(), 1);
-    assert_eq!(other_tenant.get(), 1);
+    assert_eq!(other_org.get(), 1);
     // A role key stays in the reserved system database slot for every engine,
     // while the engine discriminant keeps the watermarks independent.
     let pg_key = AutoIdKey::role(3, EngineKind::Pg);

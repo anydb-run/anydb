@@ -14,7 +14,7 @@ use super::*;
 /// a client still distinguishes a retryable conflict from a permanent fault.
 pub(crate) fn engine_diag(err: EmbedError) -> Box<PgDiag> {
   match err {
-    EmbedError::Tenant(tenant_err) => pg_error(tenant_err.sqlstate(), tenant_err.to_string()),
+    EmbedError::Org(org_err) => pg_error(org_err.sqlstate(), org_err.to_string()),
     EmbedError::Kv(kv) => pg_error(kv.sqlstate(), kv.to_string()),
     EmbedError::Catalog(cat) => match cat.as_ref() {
       CatalogError::Kv(kv) => pg_error(kv.sqlstate(), kv.to_string()),

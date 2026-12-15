@@ -7,15 +7,15 @@ use anydb_valkey_search::{Document, IndexSchema, ParamBag, VectorAlgo};
 use anydb_valkey_store::{
   GcTask, ValkeyStore, gc_queue_end, gc_queue_prefix, version_end, version_start,
 };
-use common::{Fixture, begin, block_on, db, phys, tenant};
+use common::{Fixture, begin, block_on, db, org, phys};
 
 /// Locates the queued task of one dropped version and reports its stamp.
 ///
 /// The engine names the task with the complete TSO its fence observed, so the
 /// test reads the row back from the queue instead of predicting the stamp.
 fn queued_task(fixture: &Fixture, version: u64) -> Option<(Vec<u8>, GcTask)> {
-  let begin = fixture.physical(&gc_queue_prefix(tenant(), phys()));
-  let end = fixture.physical(&gc_queue_end(tenant(), phys()));
+  let begin = fixture.physical(&gc_queue_prefix(org(), phys()));
+  let end = fixture.physical(&gc_queue_end(org(), phys()));
   fixture
     .cluster
     .scan_range(&begin, &end, fixture.cluster.tso_one(), 64)
@@ -74,10 +74,10 @@ fn drop_index_enqueues_one_version_task_and_drain_reclaims_it() {
     let record_key = fixture.physical(&engine.key().record_key("idx").unwrap());
     let keep_record = fixture.physical(&engine.key().record_key("keep").unwrap());
     let schema_gen = fixture.physical(&engine.key().schema_gen_key());
-    let drop_begin = fixture.physical(&version_start(tenant(), phys(), version));
-    let drop_end = fixture.physical(&version_end(tenant(), phys(), version));
-    let keep_begin = fixture.physical(&version_start(tenant(), phys(), keep.index_version()));
-    let keep_end = fixture.physical(&version_end(tenant(), phys(), keep.index_version()));
+    let drop_begin = fixture.physical(&version_start(org(), phys(), version));
+    let drop_end = fixture.physical(&version_end(org(), phys(), version));
+    let keep_begin = fixture.physical(&version_start(org(), phys(), keep.index_version()));
+    let keep_end = fixture.physical(&version_end(org(), phys(), keep.index_version()));
     assert!(range_cnt(&fixture, &drop_begin, &drop_end) > 0);
     assert!(range_cnt(&fixture, &keep_begin, &keep_end) > 0);
 
@@ -103,7 +103,7 @@ fn drop_index_enqueues_one_version_task_and_drain_reclaims_it() {
     let task_key = fixture.physical(&task.key().unwrap());
     assert!(value(&fixture, &task_key).is_some());
 
-    let store = ValkeyStore::new(fixture.client(), fixture.keyspace.clone(), tenant(), db())
+    let store = ValkeyStore::new(fixture.client(), fixture.keyspace.clone(), org(), db())
       .unwrap()
       .with_clock(|| 0);
     let drain = block_on(store.drain_gc(8)).unwrap();
@@ -162,8 +162,7 @@ fn gc_grace_window_protects_then_reclaims_alias_and_cursor() {
     // Cursor rows live under the index version and wait for the GC drain.
     assert!(value(&fixture, &cursor_key).is_some());
 
-    let store =
-      ValkeyStore::new(fixture.client(), fixture.keyspace.clone(), tenant(), db()).unwrap();
+    let store = ValkeyStore::new(fixture.client(), fixture.keyspace.clone(), org(), db()).unwrap();
     let (_, task) = queued_task(&fixture, version).expect("drop enqueues one task");
     let task_key = fixture.physical(&task.key().unwrap());
     // Inside the real lease window the complete-TSO stamp keeps the version
@@ -176,7 +175,7 @@ fn gc_grace_window_protects_then_reclaims_alias_and_cursor() {
     // Age the task past the lease window; the next drain reclaims the version.
     // The aged task moves to the key its own stamp names, so the queue key and
     // the task value keep naming the same stamp.
-    let aged = GcTask::new(tenant(), db(), version, 1);
+    let aged = GcTask::new(org(), db(), version, 1);
     let mut txn = begin(&fixture);
     txn.delete(&task.key().unwrap()).unwrap();
     txn.put(&aged.key().unwrap(), &aged.encode()).unwrap();
@@ -204,8 +203,8 @@ fn flush_db_removes_every_search_row_and_invalidates_the_cache() {
     }
     let index = engine.index("idx").await.unwrap();
     let version = index.index_version();
-    let data_begin = fixture.physical(&version_start(tenant(), phys(), version));
-    let data_end = fixture.physical(&version_end(tenant(), phys(), version));
+    let data_begin = fixture.physical(&version_start(org(), phys(), version));
+    let data_end = fixture.physical(&version_end(org(), phys(), version));
     assert!(range_cnt(&fixture, &data_begin, &data_end) > 0);
     let record_key = fixture.physical(&engine.key().record_key("idx").unwrap());
     let alias_key = fixture.physical(&engine.key().alias_key("alias").unwrap());
@@ -231,7 +230,7 @@ fn flush_db_removes_every_search_row_and_invalidates_the_cache() {
     drop(txn);
 
     // The queued index version is reclaimed by the shared GC drain.
-    let store = ValkeyStore::new(fixture.client(), fixture.keyspace.clone(), tenant(), db())
+    let store = ValkeyStore::new(fixture.client(), fixture.keyspace.clone(), org(), db())
       .unwrap()
       .with_clock(|| 0);
     let drain = block_on(store.drain_gc(16)).unwrap();
@@ -250,7 +249,7 @@ fn user_container_gc_never_touches_the_search_registry() {
   block_on(async {
     engine.create_index(keep_schema()).await.unwrap();
     let record_key = engine.key().record_key("keep").unwrap();
-    let mut meta_prefix = db_prefix(tenant(), phys());
+    let mut meta_prefix = db_prefix(org(), phys());
     meta_prefix.push(SEARCH_META_ROOT_TAG);
     assert!(record_key.starts_with(&meta_prefix));
     let physical_record = fixture.physical(&record_key);
@@ -263,10 +262,10 @@ fn user_container_gc_never_touches_the_search_registry() {
     // Destroy the whole version-1 interval, the timestamp a low-TSO test
     // cluster hands to its first user container.
     let mut txn = begin(&fixture);
-    let task = GcTask::new(tenant(), db(), 1, 0);
+    let task = GcTask::new(org(), db(), 1, 0);
     txn.put(&task.key().unwrap(), &task.encode()).unwrap();
     txn.commit().await.unwrap();
-    let store = ValkeyStore::new(fixture.client(), fixture.keyspace.clone(), tenant(), db())
+    let store = ValkeyStore::new(fixture.client(), fixture.keyspace.clone(), org(), db())
       .unwrap()
       .with_clock(|| 0);
     let drain = block_on(store.drain_gc(8)).unwrap();

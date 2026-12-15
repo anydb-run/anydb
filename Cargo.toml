@@ -45,7 +45,7 @@ members = [
   "app/srv",
   "app/cli",
   "net",
-  "engine/tenant",
+  "engine/org",
   "engine/usage",
   "engine/cdc",
   "engine/runtime",
@@ -261,8 +261,8 @@ version = "0.1.2"
 path = "net"
 version = "0.1.4"
 
-[workspace.dependencies.anydb_tenant]
-path = "engine/tenant"
+[workspace.dependencies.anydb_org]
+path = "engine/org"
 version = "0.1.2"
 
 [workspace.dependencies.anydb_usage]

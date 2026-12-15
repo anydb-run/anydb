@@ -5,7 +5,7 @@ mod role_fixture;
 
 use core::slice;
 
-use anydb_base::{DatabaseId, OwnedDatum, RoleId, SchemaId, SqlArray, SqlType, TenantId};
+use anydb_base::{DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlArray, SqlType};
 use anydb_pg_binder::SchemaSnapshotExt;
 use anydb_pg_err::OidMap;
 use anydb_plan::SchemaSnapshot;
@@ -18,11 +18,11 @@ use role_fixture::role;
 
 fn sys_ctx() -> SysContext {
   let session = SessionAuth::database_scoped(
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(1),
     RoleId::new(10),
     "main_db",
-    "tenant_a",
+    "org_a",
     "admin",
   );
   SysContext::new(session, 1_700_000_000, 1001)
@@ -93,7 +93,7 @@ fn relacl_and_aclexplode_handle_grant_option_public_and_quoting() {
     role(30, 16_501, "bad role\"q"),
   ]);
   let table = source
-    .table_at(TenantId::new(1), DatabaseId::new(1), 0)
+    .table_at(OrgId::new(1), DatabaseId::new(1), 0)
     .expect("table");
   source.push_table_acl_grant(
     DatabaseId::new(1),

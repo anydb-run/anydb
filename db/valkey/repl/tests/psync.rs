@@ -1,4 +1,4 @@
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_valkey_proto::{RespDecoder, RespFrame};
 use anydb_valkey_repl::{
   Error, MAX_REPL_ARG_BYTES, MAX_REPLICA_ADDRESS_BYTES, OutboundRepl, ReplCfg, ReplIdentity,
@@ -6,7 +6,7 @@ use anydb_valkey_repl::{
 };
 
 fn scope() -> ReplScope {
-  ReplScope::new(TenantId::new(1), DatabaseId::new(2))
+  ReplScope::new(OrgId::new(1), DatabaseId::new(2))
 }
 
 fn session() -> ReplSession {
@@ -379,7 +379,7 @@ fn requests_reject_oversized_control_and_foreign_scope_input() {
     Err(Error::Protocol(_))
   ));
 
-  let foreign = ReplScope::new(TenantId::new(9), DatabaseId::new(2));
+  let foreign = ReplScope::new(OrgId::new(9), DatabaseId::new(2));
   let mut foreign_session = ReplSession::new(foreign);
   assert!(matches!(
     repl.handle(&mut foreign_session, &[b"SYNC"]),

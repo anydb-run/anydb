@@ -7,7 +7,7 @@ use std::{
 
 use clap_args::clap::ArgMatches;
 
-use super::{connect, number, query_and_write, subcommand, tenant_filter, text};
+use super::{connect, number, org_filter, query_and_write, subcommand, text};
 use crate::{
   cfg::{GlobalCfg, OutputFormat, Target},
   error::{Error, Result},
@@ -111,7 +111,7 @@ async fn export<W: Write>(
 }
 
 fn view_sql(view: &str, order: &str, matches: &ArgMatches) -> Result<String> {
-  let filter = tenant_filter(matches)?;
+  let filter = org_filter(matches)?;
   let limit = number(matches, "limit")?.unwrap_or(DEFAULT_LIMIT);
   Ok(format!(
     "SELECT * FROM {view}{filter} ORDER BY {order} LIMIT {limit}"
@@ -119,7 +119,7 @@ fn view_sql(view: &str, order: &str, matches: &ArgMatches) -> Result<String> {
 }
 
 fn order_current() -> &'static str {
-  "tenant_id, db_id"
+  "org_id, db_id"
 }
 
 fn order_bucket(column: &str) -> String {

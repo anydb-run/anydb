@@ -10,13 +10,11 @@ fn concurrent_serial_inserts_produce_disjoint_ids() -> TestResult {
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
       let node_a = Rc::new(support::mock_engine(&cfg)?);
-      let (tenant, db, role) = node_a
+      let (org, db, role) = node_a
         .seed("ser_t", "ser_db", "ser_u", TimeoutCeiling::default())
         .await?;
       let node_b = Rc::new(node_a.clone_core(&cfg)?);
-      let auth = auth_lookup(tenant.clone(), db.clone(), role)
-        .identity
-        .clone();
+      let auth = auth_lookup(org.clone(), db.clone(), role).identity.clone();
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
       exec(
@@ -25,9 +23,9 @@ fn concurrent_serial_inserts_produce_disjoint_ids() -> TestResult {
       )
       .await?;
 
-      node_b.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
+      node_b.mark_db_stale(org.org_id, db.db_id, 0, None);
       node_b
-        .ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
         .await?;
       for _ in 0..5 {
         exec(&mut sess_a, "INSERT INTO serial_t (node) VALUES ('a')").await?;
@@ -54,13 +52,11 @@ fn distributed_nextval_sequence_round_trip() -> TestResult {
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
       let node_a = Rc::new(support::mock_engine(&cfg)?);
-      let (tenant, db, role) = node_a
+      let (org, db, role) = node_a
         .seed("seq_t", "seq_db", "seq_u", TimeoutCeiling::default())
         .await?;
       let node_b = Rc::new(node_a.clone_core(&cfg)?);
-      let auth = auth_lookup(tenant.clone(), db.clone(), role)
-        .identity
-        .clone();
+      let auth = auth_lookup(org.clone(), db.clone(), role).identity.clone();
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
 
@@ -75,9 +71,9 @@ fn distributed_nextval_sequence_round_trip() -> TestResult {
         "4"
       );
 
-      node_b.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
+      node_b.mark_db_stale(org.org_id, db.db_id, 0, None);
       node_b
-        .ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
         .await?;
       // The second node reserves its own disjoint window, so the exact
       // successor may skip values; it must still advance past the first node.
@@ -99,9 +95,9 @@ fn distributed_nextval_sequence_round_trip() -> TestResult {
         "50"
       );
 
-      node_b.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
+      node_b.mark_db_stale(org.org_id, db.db_id, 0, None);
       node_b
-        .ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
         .await?;
       // Node A already reserved its own window past 50, so the next node
       // continues above it without ever reusing a value.
@@ -120,9 +116,9 @@ fn distributed_nextval_sequence_round_trip() -> TestResult {
       .await?;
       exec(&mut sess_a, "INSERT INTO seq_rows (v) VALUES ('a')").await?;
 
-      node_b.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
+      node_b.mark_db_stale(org.org_id, db.db_id, 0, None);
       node_b
-        .ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
         .await?;
       exec(&mut sess_b, "INSERT INTO seq_rows (v) VALUES ('b')").await?;
       exec(&mut sess_a, "INSERT INTO seq_rows (v) VALUES ('c')").await?;
@@ -144,9 +140,9 @@ fn distributed_nextval_sequence_round_trip() -> TestResult {
       )
       .await?;
 
-      node_b.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
+      node_b.mark_db_stale(org.org_id, db.db_id, 0, None);
       node_b
-        .ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
         .await?;
       assert_eq!(
         scalar(&exec(&mut sess_b, "SELECT nextval('seq_rows_id_seq'::regclass)").await?),
@@ -170,10 +166,10 @@ fn repeated_nextval_in_one_expression_advances_each_call() -> TestResult {
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
       let node = Rc::new(support::mock_engine(&cfg)?);
-      let (tenant, db, role) = node
+      let (org, db, role) = node
         .seed("rep_t", "rep_db", "rep_u", TimeoutCeiling::default())
         .await?;
-      let auth = auth_lookup(tenant.clone(), db.clone(), role).identity;
+      let auth = auth_lookup(org.clone(), db.clone(), role).identity;
       let mut sess = EmbedSqlSession::new(Rc::clone(&node), auth);
 
       exec(&mut sess, "CREATE SEQUENCE pair_seq").await?;
@@ -221,13 +217,11 @@ fn plpgsql_nextval_function_refills_across_nodes() -> TestResult {
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
       let node_a = Rc::new(support::mock_engine(&cfg)?);
-      let (tenant, db, role) = node_a
+      let (org, db, role) = node_a
         .seed("plseq_t", "plseq_db", "plseq_u", TimeoutCeiling::default())
         .await?;
       let node_b = Rc::new(node_a.clone_core(&cfg)?);
-      let auth = auth_lookup(tenant.clone(), db.clone(), role)
-        .identity
-        .clone();
+      let auth = auth_lookup(org.clone(), db.clone(), role).identity.clone();
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
 
@@ -243,9 +237,9 @@ fn plpgsql_nextval_function_refills_across_nodes() -> TestResult {
       assert_eq!(scalar(&exec(&mut sess_a, "SELECT next_fn()").await?), "1");
       assert_eq!(scalar(&exec(&mut sess_a, "SELECT next_fn()").await?), "2");
 
-      node_b.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
+      node_b.mark_db_stale(org.org_id, db.db_id, 0, None);
       node_b
-        .ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
         .await?;
       let from_b = scalar(&exec(&mut sess_b, "SELECT next_fn()").await?);
       let from_b_value = from_b.parse::<i64>()?;
@@ -281,7 +275,7 @@ fn trigger_nextval_refills_without_duplicating_writes() -> TestResult {
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
       let node = Rc::new(support::mock_engine(&cfg)?);
-      let (tenant, db, role) = node
+      let (org, db, role) = node
         .seed(
           "trgseq_t",
           "trgseq_db",
@@ -289,7 +283,7 @@ fn trigger_nextval_refills_without_duplicating_writes() -> TestResult {
           TimeoutCeiling::default(),
         )
         .await?;
-      let auth = auth_lookup(tenant.clone(), db.clone(), role).identity;
+      let auth = auth_lookup(org.clone(), db.clone(), role).identity;
       let mut sess = EmbedSqlSession::new(Rc::clone(&node), auth);
 
       exec(&mut sess, "CREATE SEQUENCE trig_seq").await?;

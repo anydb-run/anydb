@@ -36,8 +36,8 @@ pub use connect::{
   RefusePacket, TNS_ACCEPT_FLAG_CHECK_OOB, TNS_ACCEPT_FLAG_FAST_AUTH,
   TNS_ACCEPT_FLAG_HAS_END_OF_RESPONSE, TNS_CONNECT_FLAGS_CHECK_OOB, TNS_CONNECT_FLAGS_EZTLS_TCP,
   TNS_CONNECT_FLAGS_EZTLS_TCPS, TNS_GSO_CAN_RECV_ATTENTION, TNS_GSO_DONT_CARE, TNS_NSI_NA_DISABLED,
-  TNS_NSI_NA_REQUIRED, TNS_NSI_SUPPORT_SECURITY_RENEG, UserAtTenant, decode_redirect,
-  decode_refuse, encode_redirect, encode_refuse, parse_user_at_tenant, split_service_name,
+  TNS_NSI_NA_REQUIRED, TNS_NSI_SUPPORT_SECURITY_RENEG, UserAtOrg, decode_redirect, decode_refuse,
+  encode_redirect, encode_refuse, parse_user_at_org, split_service_name,
 };
 pub use crypto::AesKey;
 pub use error::{Error, Result};

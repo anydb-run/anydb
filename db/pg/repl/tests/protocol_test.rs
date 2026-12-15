@@ -3,7 +3,7 @@
 use core::num::NonZeroU32;
 
 use anydb_base::{
-  ColId, DatabaseId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId, TierPolicy,
+  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, ReplicaIdentity, TableKey, TableMeta,
@@ -23,7 +23,7 @@ fn table_meta(scope_id: Option<u64>) -> TableMeta {
   let id = ColId::new(1);
   let payload = ColId::new(2);
   TableMeta {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(2),
     schema_id: SchemaId::new(3),
     table_id: TableId::new(4),
@@ -507,7 +507,7 @@ fn inbound_value_marker_is_distinct() {
   );
   let _ = InboundValue::Null;
   let _ = TableKey::new(
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(2),
     SchemaId::new(3),
     TableId::new(4),
@@ -598,16 +598,14 @@ fn begin_prepare_and_logical_message_are_consumed() {
 
 #[test]
 fn extension_types_and_arrays_round_trip_with_oid_collision() {
-  use anydb_base::{
-    ColId, DatabaseId, OwnedDatum, SchemaId, SqlArray, TableId, TenantId, TierPolicy,
-  };
+  use anydb_base::{ColId, DatabaseId, OrgId, OwnedDatum, SchemaId, SqlArray, TableId, TierPolicy};
   use anydb_catalog::{ColumnMeta, ReplicaIdentity, TableMeta};
   use anydb_pg_err::OidMap;
   use anydb_pg_proto::DynamicOidMap;
   use anydb_pg_repl::{decode_inbound_row, encode_row_cell_li, tuple_data_mixed};
 
   let mut table = TableMeta {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(1),
     schema_id: SchemaId::new(1),
     table_id: TableId::new(9),

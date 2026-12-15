@@ -1,6 +1,6 @@
 //! Object-level catalog entries.
 
-use anydb_base::{DatabaseId, SchemaId, TenantId};
+use anydb_base::{DatabaseId, OrgId, SchemaId};
 use hipstr::LocalHipStr;
 
 use crate::{
@@ -72,8 +72,8 @@ impl MetaKind {
 pub struct MetaObjectKey {
   /// Object kind and its physical table.
   pub kind: MetaKind,
-  /// Tenant owning the object.
-  pub tenant_id: TenantId,
+  /// Org owning the object.
+  pub org_id: OrgId,
   /// Database owning the object.
   pub db_id: DatabaseId,
   /// Schema owning the object.
@@ -87,14 +87,14 @@ impl MetaObjectKey {
   #[inline]
   pub const fn new(
     kind: MetaKind,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     schema_id: SchemaId,
     object_id: u64,
   ) -> Self {
     Self {
       kind,
-      tenant_id,
+      org_id,
       db_id,
       schema_id,
       object_id,
@@ -109,8 +109,8 @@ impl MetaObjectKey {
 /// interprets it. There is exactly one canonical value layout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetaObject {
-  /// Tenant owning the object.
-  pub tenant_id: TenantId,
+  /// Org owning the object.
+  pub org_id: OrgId,
   /// Database owning the object.
   pub db_id: DatabaseId,
   /// Schema owning the object.
@@ -142,7 +142,7 @@ impl MetaObject {
   #[inline]
   pub fn table_key(&self) -> TableKey {
     TableKey {
-      tenant_id: self.tenant_id.get(),
+      org_id: self.org_id.get(),
       db_id: self.db_id.get(),
       schema_id: self.schema_id.get(),
       table_id: self.object_id,

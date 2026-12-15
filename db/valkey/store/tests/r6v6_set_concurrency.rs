@@ -10,7 +10,7 @@ use core::{
 };
 use std::{collections::BTreeMap, rc::Rc, time::Instant};
 
-use anydb_base::{AdaptiveWindow, DatabaseId, TenantId, TimeoutBudget};
+use anydb_base::{AdaptiveWindow, DatabaseId, OrgId, TimeoutBudget};
 use anydb_kv::{
   CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, KvResult,
   Route, ScanReq, TxnHeartbeatHub,
@@ -47,8 +47,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   })
 }
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn db() -> DatabaseId {
@@ -298,7 +298,7 @@ impl Fixture {
   fn pausing_store(&self, db_id: DatabaseId) -> (ValkeyStore<PausingClient>, PausingClient) {
     let inner = MockTiKvClient::new(self.cluster.clone(), self.keyspace.codec().clone());
     let client = PausingClient::new(inner);
-    let store = ValkeyStore::new(client.clone(), self.keyspace.clone(), tenant(), db_id)
+    let store = ValkeyStore::new(client.clone(), self.keyspace.clone(), org(), db_id)
       .unwrap()
       .with_clock(now_ms)
       .with_inline_max_byte(1);
@@ -307,7 +307,7 @@ impl Fixture {
 
   fn plain_store(&self, db_id: DatabaseId) -> ValkeyStore<MockTiKvClient> {
     let inner = MockTiKvClient::new(self.cluster.clone(), self.keyspace.codec().clone());
-    ValkeyStore::new(inner, self.keyspace.clone(), tenant(), db_id)
+    ValkeyStore::new(inner, self.keyspace.clone(), org(), db_id)
       .unwrap()
       .with_clock(now_ms)
       .with_inline_max_byte(1)
@@ -315,7 +315,7 @@ impl Fixture {
 
   fn meta(&self, db_id: DatabaseId, key: &[u8]) -> Option<ValkeyMeta> {
     let phys = PhysDb::identity(db_id.get());
-    let physical = self.keyspace.pack(&meta_key(tenant(), phys, key));
+    let physical = self.keyspace.pack(&meta_key(org(), phys, key));
     self
       .cluster
       .get_value(&physical, self.cluster.tso_one())
@@ -323,7 +323,7 @@ impl Fixture {
   }
 
   fn seed_db_map(&self, db_id: u64) {
-    let key = self.keyspace.pack(&db_map_key(tenant(), db_id));
+    let key = self.keyspace.pack(&db_map_key(org(), db_id));
     let val = db_map_encode(DbMapEntry::identity(db_id));
     let start_ts = self.cluster.tso_one();
     let commit_ts = self.cluster.tso_one();
@@ -338,14 +338,14 @@ impl Fixture {
     meta.len_mode = 1;
     meta.exact_len = -1;
     let mut write_li = vec![(
-      self.keyspace.pack(&meta_key(tenant(), phys(), key)),
+      self.keyspace.pack(&meta_key(org(), phys(), key)),
       Some(encode_meta(&meta).unwrap()),
     )];
     for &(slot, value) in slot_li {
       write_li.push((
         self
           .keyspace
-          .pack(&counter_slot_key(tenant(), phys(), meta.version, slot)),
+          .pack(&counter_slot_key(org(), phys(), meta.version, slot)),
         Some(CounterDelta::encode(value).to_vec()),
       ));
     }
@@ -361,11 +361,9 @@ impl Fixture {
     let ts = self.cluster.tso_one();
     let data_begin = self
       .keyspace
-      .pack(&set_data_start(tenant(), phys, meta.version));
-    let data_end = self
-      .keyspace
-      .pack(&set_data_end(tenant(), phys, meta.version));
-    let data_prefix = set_data_start(tenant(), phys, meta.version);
+      .pack(&set_data_start(org(), phys, meta.version));
+    let data_end = self.keyspace.pack(&set_data_end(org(), phys, meta.version));
+    let data_prefix = set_data_start(org(), phys, meta.version);
     let data_li: Vec<KeyValue> = self
       .cluster
       .scan_range(&data_begin, &data_end, ts, 10_000)
@@ -375,10 +373,10 @@ impl Fixture {
 
     let idx_begin = self
       .keyspace
-      .pack(&set_index_start(tenant(), phys, meta.version));
+      .pack(&set_index_start(org(), phys, meta.version));
     let idx_end = self
       .keyspace
-      .pack(&set_index_member_end(tenant(), phys, meta.version));
+      .pack(&set_index_member_end(org(), phys, meta.version));
     let idx_li: Vec<KeyValue> = self
       .cluster
       .scan_range(&idx_begin, &idx_end, ts, 10_000)
@@ -390,7 +388,7 @@ impl Fixture {
     for slot in 0..COUNTER_SHARD_CNT {
       let packed = self
         .keyspace
-        .pack(&set_slot_len_key(tenant(), phys, meta.version, slot));
+        .pack(&set_slot_len_key(org(), phys, meta.version, slot));
       slot_len_li[usize::from(slot)] = self
         .cluster
         .get_value(&packed, ts)
@@ -415,7 +413,7 @@ impl Fixture {
       let pos = set_pos_decode(&raw_pos).unwrap();
       let slot = counter_shard_of(&member);
       assert!(pos < slot_len_li[usize::from(slot)]);
-      let expected_idx_key = set_index_key(tenant(), phys, meta.version, slot, pos);
+      let expected_idx_key = set_index_key(org(), phys, meta.version, slot, pos);
       let reverse_member = idx_map
         .get(&expected_idx_key)
         .expect("reverse index row must match data row");

@@ -4,7 +4,7 @@ use core::fmt;
 use std::io::Error as IoError;
 
 use anydb_base::{
-  ColId, DatabaseId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId, TierPolicy,
+  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TableId, TierPolicy,
   TimeoutBudget,
 };
 use anydb_catalog::{
@@ -90,9 +90,9 @@ pub fn abort_token() -> AbortToken {
 }
 
 /// Descriptor shared by most fixtures.
-pub fn table_meta(tenant: u64, table_id: u64, phys: i64, scope: Option<u64>) -> TableMeta {
+pub fn table_meta(org: u64, table_id: u64, phys: i64, scope: Option<u64>) -> TableMeta {
   TableMeta {
-    tenant_id: TenantId::new(tenant),
+    org_id: OrgId::new(org),
     db_id: DatabaseId::new(DB_ID),
     schema_id: SchemaId::new(SCHEMA_ID),
     table_id: TableId::new(table_id),
@@ -156,18 +156,16 @@ pub fn backend(cluster: &MockCluster) -> Result<MockTiKvClient, TestError> {
   ))
 }
 
-/// Publishes the parent database and schema rows of one tenant.
+/// Publishes the parent database and schema rows of one org.
 ///
 /// The executor locks both rows when it creates a table, so every fixture must
 /// make them visible first.
-pub async fn seed_parent(cluster: &MockCluster, tenant: u64) -> TestResult {
+pub async fn seed_parent(cluster: &MockCluster, org: u64) -> TestResult {
   let catalog = Catalog::new(backend(cluster)?)?;
   let budget = TimeoutBudget::empty();
+  catalog.put_raw(&db_key(org, DB_ID), b"db", budget).await?;
   catalog
-    .put_raw(&db_key(tenant, DB_ID), b"db", budget)
-    .await?;
-  catalog
-    .put_raw(&schema_key(tenant, DB_ID, SCHEMA_ID), b"schema", budget)
+    .put_raw(&schema_key(org, DB_ID, SCHEMA_ID), b"schema", budget)
     .await?;
   Ok(())
 }

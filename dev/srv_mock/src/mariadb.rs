@@ -2,24 +2,24 @@
 
 use std::{cell::RefCell, env::var, net::SocketAddr, rc::Rc};
 
-use anydb_base::{EngineKind, RoleScope, TenantId, TimeoutCeiling};
+use anydb_base::{EngineKind, OrgId, RoleScope, TimeoutCeiling};
 use anydb_kv_mock::MockTiKvClient;
 use anydb_mariadb_server::{
   DEFAULT_MARIADB_ROLE, MariaDbAuth, MariaDbAuthPlane, MariaDbServer, core_cfg,
   engine::MariaDbEngine, mysql_native_credential,
 };
 use anydb_net::{CoreServer, CoreStat as ServerStat, Shutdown, TlsAcceptorSlot, TlsMode};
+use anydb_org::{DEFAULT_ORG, DEFAULT_ROLE_OID, EngineBootstrapReq, TiKvOrgStore};
 use anydb_srv::{
   error::{Error, Result},
   net_tune::server_first_listener_cfg,
   server::{ListenerHandle, spawn_lease_renew_task, tls_acceptor},
 };
-use anydb_tenant::{DEFAULT_ROLE_OID, DEFAULT_TENANT, EngineBootstrapReq, TiKvTenantStore};
 
 use crate::module::{MockListenerCtx, bind_core_listener, mock_keyspace_codec, serve_core_li};
 
-/// Resident tenants one worker core keeps for MariaDB logins.
-const AUTH_TENANT_CAP: usize = 64;
+/// Resident orgs one worker core keeps for MariaDB logins.
+const AUTH_ORG_CAP: usize = 64;
 /// Keyspace seeded for a standalone deterministic listener.
 const DEFAULT_KEYSPACE: &str = "anydb";
 
@@ -43,13 +43,13 @@ pub(crate) fn spawn_listener_li(ctx: MockListenerCtx<'_>) -> Result<Vec<Listener
   let codec = mock_keyspace_codec(cluster, prefix, cfg.engine.keyspace_id)?;
   let keyspace_id = codec.id();
   let client = || MockTiKvClient::new(cluster.clone(), codec.clone());
-  let store = TiKvTenantStore::new(client());
+  let store = TiKvOrgStore::new(client());
   let engine = Rc::new(
     MariaDbEngine::try_from_backend(client(), client(), store.clone())
       .ok_or_else(|| Error::Invalid(String::from("MariaDB storage engine is unavailable")))?,
   );
   let auth: Rc<MariaDbAuthPlane<MockTiKvClient>> = Rc::new(
-    MariaDbAuth::with_tikv_node(AUTH_TENANT_CAP, store, cluster_node_id, lease_slot)
+    MariaDbAuth::with_tikv_node(AUTH_ORG_CAP, store, cluster_node_id, lease_slot)
       .map_err(|err| Error::Server(err.to_string()))?,
   );
   let passwd = var("ANYDB_MARIADB_PASSWORD")
@@ -58,17 +58,17 @@ pub(crate) fn spawn_listener_li(ctx: MockListenerCtx<'_>) -> Result<Vec<Listener
     .unwrap_or_else(|| String::from("secret"));
   let req = EngineBootstrapReq {
     engine: EngineKind::MariaDb,
-    tenant_name: DEFAULT_TENANT,
+    org_name: DEFAULT_ORG,
     keyspace_id,
     role_name: DEFAULT_MARIADB_ROLE,
     role_oid: DEFAULT_ROLE_OID,
-    role_scope: RoleScope::TenantAdmin,
+    role_scope: RoleScope::OrgAdmin,
     credential: mysql_native_credential(&passwd),
     can_create_db: true,
     can_create_role: true,
     timeout_ceiling: TimeoutCeiling::default(),
   };
-  auth.install_snapshot(req.into_snapshot(TenantId::new(1)));
+  auth.install_snapshot(req.into_snapshot(OrgId::new(1)));
   spawn_lease_renew_task(Rc::clone(&auth), "mariadb", stop);
   let node_id = u64::from(cluster_node_id);
   let plain = if cfg.engine.tls_mode != TlsMode::Disabled
@@ -108,7 +108,7 @@ fn build_server(
 ) -> MariaDbServer<MockTiKvClient> {
   let server = MariaDbServer::from_shared(Rc::clone(auth))
     .with_engine(Rc::clone(engine))
-    .with_default_tenant(DEFAULT_TENANT)
+    .with_default_org(DEFAULT_ORG)
     .with_node_id(node_id);
   match tls {
     Some((slot, immediate)) => server.with_tls(slot, immediate),

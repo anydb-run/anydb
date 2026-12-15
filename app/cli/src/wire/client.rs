@@ -37,8 +37,8 @@ pub struct ClientCfg {
   pub password: String,
   /// Requested database.
   pub database: Option<String>,
-  /// Explicit tenant hint.
-  pub tenant: Option<String>,
+  /// Explicit org hint.
+  pub org: Option<String>,
   /// Explicit API v2 keyspace hint.
   pub keyspace: Option<String>,
   /// Reported application name.
@@ -56,7 +56,7 @@ impl ClientCfg {
       user: target.user.clone(),
       password: cfg.password.clone(),
       database: target.database.clone(),
-      tenant: target.tenant.clone(),
+      org: target.org.clone(),
       keyspace: cfg
         .keyspace_prefix_explicit
         .then(|| cfg.keyspace_prefix.clone()),
@@ -631,11 +631,11 @@ fn startup_packet(cfg: &ClientCfg) -> Result<Vec<u8>> {
   }
   builder.insert("application_name", &cfg.application_name)?;
   builder.insert("client_encoding", "UTF8")?;
-  if let Some(tenant) = &cfg.tenant
-    && !tenant.is_empty()
+  if let Some(org) = &cfg.org
+    && !org.is_empty()
   {
-    builder.insert("tenant", tenant)?;
-    builder.insert("options", &format!("-c tenant={tenant}"))?;
+    builder.insert("org", org)?;
+    builder.insert("options", &format!("-c org={org}"))?;
   }
   if let Some(keyspace) = &cfg.keyspace
     && !keyspace.is_empty()

@@ -250,7 +250,7 @@ pub(crate) fn compile_probe_li(
     };
     let meta = store.meta();
     let spec = IndexSpec::from_meta(
-      meta.tenant_id,
+      meta.org_id,
       meta.phys_table_id,
       meta.scope_id,
       index,
@@ -452,11 +452,7 @@ async fn unique_conflict_detail<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
       continue;
     }
     if let Some(fresh) = fresh_row(store, txn, &decoded.handle, projection, ctx).await? {
-      return Ok(Some((
-        decoded.handle,
-        fresh,
-        probe.meta.key_col_li.clone(),
-      )));
+      return Ok(Some((decoded.handle, fresh, probe.meta.key_col_li.clone())));
     }
   }
   Ok(None)

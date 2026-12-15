@@ -1,6 +1,6 @@
 //! Unique assertion decisions over encoded index values.
 
-use anydb_base::{ColId, IndexId, TenantId};
+use anydb_base::{ColId, IndexId, OrgId};
 use anydb_index::{IndexSpec, encode_global_index_value};
 use anydb_store::unique_value_is_strict;
 use anydb_tuple::NON_UNIQUE_INDEX_VALUE;
@@ -8,7 +8,7 @@ use anydb_tuple::NON_UNIQUE_INDEX_VALUE;
 /// Unique index without `INCLUDE` columns.
 fn unique_spec() -> IndexSpec {
   IndexSpec::new(
-    TenantId::new(1),
+    OrgId::new(1),
     1024,
     None,
     IndexId::new(7),

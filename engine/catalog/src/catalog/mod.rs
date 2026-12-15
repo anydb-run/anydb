@@ -10,7 +10,7 @@ use core::result::Result as CoreResult;
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{
-  DatabaseId, Error as AnydbBaseError, LeaseOwnerId, SchemaId, ScopeId, TableId, TenantId,
+  DatabaseId, Error as AnydbBaseError, LeaseOwnerId, OrgId, SchemaId, ScopeId, TableId,
   TimeoutBudget, TimeoutCeiling, Tso, cold_stack, next_key, strinc, tso_physical_ms,
 };
 use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode, ScanReq};
@@ -23,7 +23,7 @@ use crate::{
   key::{
     FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, META_OBJECT_TABLE_END, SYS_META_VIEW,
     advisory_lock_key, advisory_lock_prefix, advisory_lock_table_prefix, cancel_signal_key,
-    cancel_signal_prefix, db_key, db_name_key, db_norm_key, db_tenant_prefix, ddl_shard_lease_key,
+    cancel_signal_prefix, db_key, db_name_key, db_norm_key, db_org_prefix, ddl_shard_lease_key,
     gc_lease_key, is_user_oid, meta_object_db_prefix, meta_object_key, meta_object_schema_prefix,
     node_lease_key, node_lease_prefix, obj_db_prefix, obj_key, oid_db_prefix, oid_key, oid_value,
     parse_advisory_lock_key, parse_cancel_signal_key, parse_meta_object_key, parse_schema_key,
@@ -32,8 +32,8 @@ use crate::{
   },
   lease::{AdvisoryLock, AdvisoryLockId, CancelSignal, DdlLease, GcLease, NodeLease, SubLease},
   model::{
-    DatabaseMeta, MetaKind, MetaObject, MetaObjectKey, ObjHeader, SchemaDiff, SchemaVer,
-    TableExtList, TableKey, TableMeta, TenantPolicy,
+    DatabaseMeta, MetaKind, MetaObject, MetaObjectKey, ObjHeader, OrgPolicy, SchemaDiff, SchemaVer,
+    TableExtList, TableKey, TableMeta,
   },
   txn::{REQUEST_SOURCE, commit_mutation_li, commit_mutation_li_at, is_cas_conflict},
 };
@@ -325,25 +325,25 @@ impl<B: KvClient> Catalog<B> {
   /// schema.
   async fn require_parent_schema(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     schema_id: SchemaId,
     start_ts: u64,
     budget: TimeoutBudget,
   ) -> Result<()> {
-    let schema_row = schema_key(tenant_id.get(), db_id.get(), schema_id.get());
+    let schema_row = schema_key(org_id.get(), db_id.get(), schema_id.get());
     if self.get_at(&schema_row, start_ts, budget).await?.is_some() {
       return Ok(());
     }
     if self
-      .get_at(&db_key(tenant_id.get(), db_id.get()), start_ts, budget)
+      .get_at(&db_key(org_id.get(), db_id.get()), start_ts, budget)
       .await?
       .is_none()
     {
-      return Err(Error::DatabaseNotFound { tenant_id, db_id });
+      return Err(Error::DatabaseNotFound { org_id, db_id });
     }
     Err(Error::SchemaNotFound {
-      tenant_id,
+      org_id,
       db_id,
       schema_id,
     })
@@ -360,7 +360,7 @@ fn check_ttl(ttl_ms: u64) -> Result<()> {
   }
 }
 
-/// Rejects the reserved `DatabaseId(0)` tenant-row slot.
+/// Rejects the reserved `DatabaseId(0)` org-row slot.
 #[inline]
 fn reject_reserved_db(db_id: DatabaseId) -> Result<()> {
   if db_id.get() == 0 {
@@ -370,25 +370,22 @@ fn reject_reserved_db(db_id: DatabaseId) -> Result<()> {
   }
 }
 
-/// Rejects a child timeout ceiling wider than its tenant ceiling.
-fn check_ceiling(child: TimeoutCeiling, tenant: TimeoutCeiling) -> Result<()> {
+/// Rejects a child timeout ceiling wider than its org ceiling.
+fn check_ceiling(child: TimeoutCeiling, org: TimeoutCeiling) -> Result<()> {
   child
-    .validate_child(tenant)
-    .map_err(|kind| Error::LimitExceedsTenant {
+    .validate_child(org)
+    .map_err(|kind| Error::LimitExceedsOrg {
       kind,
       requested_ms: child.limit(kind),
-      tenant_max_ms: tenant.limit(kind),
+      org_max_ms: org.limit(kind),
     })
 }
 
-/// Rejects a child connection cap wider than its tenant cap.
+/// Rejects a child connection cap wider than its org cap.
 #[inline]
-fn check_conn_limit(requested: u32, tenant_max: u32) -> Result<()> {
-  if tenant_max > 0 && requested > tenant_max {
-    Err(Error::ConnLimitExceedsTenant {
-      requested,
-      tenant_max,
-    })
+fn check_conn_limit(requested: u32, org_max: u32) -> Result<()> {
+  if org_max > 0 && requested > org_max {
+    Err(Error::ConnLimitExceedsOrg { requested, org_max })
   } else {
     Ok(())
   }

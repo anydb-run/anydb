@@ -33,9 +33,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     version: u64,
     level: u8,
   ) -> Result<Vec<ZBctAnchor>> {
-    let prefix = zset_bct_row_prefix(self.tenant_id, self.phys_db.get(), version);
-    let begin = zset_bct_prefix(self.tenant_id, self.phys_db.get(), version, level, 0);
-    let end = zset_bct_level_end(self.tenant_id, self.phys_db.get(), version, level);
+    let prefix = zset_bct_row_prefix(self.org_id, self.phys_db.get(), version);
+    let begin = zset_bct_prefix(self.org_id, self.phys_db.get(), version, level, 0);
+    let end = zset_bct_level_end(self.org_id, self.phys_db.get(), version, level);
     self.zset_bct_level_range(view, &prefix, begin, end).await
   }
 
@@ -61,9 +61,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     begin: u64,
     end: u64,
   ) -> Result<Vec<ZBctAnchor>> {
-    let prefix = zset_bct_row_prefix(self.tenant_id, self.phys_db.get(), version);
+    let prefix = zset_bct_row_prefix(self.org_id, self.phys_db.get(), version);
     let start = zset_bct_prefix(
-      self.tenant_id,
+      self.org_id,
       self.phys_db.get(),
       version,
       ZSET_BCT_LEVEL_LEAF,
@@ -71,14 +71,14 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     );
     let end = if end == u64::MAX {
       zset_bct_level_end(
-        self.tenant_id,
+        self.org_id,
         self.phys_db.get(),
         version,
         ZSET_BCT_LEVEL_LEAF,
       )
     } else {
       zset_bct_prefix(
-        self.tenant_id,
+        self.org_id,
         self.phys_db.get(),
         version,
         ZSET_BCT_LEVEL_LEAF,
@@ -182,7 +182,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       return;
     }
     let key = zset_bct_key(
-      self.tenant_id,
+      self.org_id,
       self.phys_db.get(),
       version,
       level,
@@ -199,7 +199,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     start: u64,
     mutation_li: &mut Vec<MutationEntry>,
   ) {
-    let key = zset_bct_key(self.tenant_id, self.phys_db.get(), version, level, start);
+    let key = zset_bct_key(self.org_id, self.phys_db.get(), version, level, start);
     mutation_li.push(MutationEntry::delete(&key));
   }
 }

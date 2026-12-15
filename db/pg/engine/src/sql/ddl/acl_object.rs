@@ -94,7 +94,7 @@ pub(super) async fn exec_non_routine_object_grant<B: KvClient>(
     return Ok(());
   }
 
-  mark_db_acl_strict(engine, auth.tenant_id, auth.db_id, budget).await?;
+  mark_db_acl_strict(engine, auth.org_id, auth.db_id, budget).await?;
   if grantee_id_li.is_empty() {
     return Ok(());
   }
@@ -136,18 +136,18 @@ fn resolve_targets<B: KvClient>(
         .catalog
         .dir
         .borrow()
-        .schema(auth.tenant_id, auth.db_id, &schema_name)
+        .schema(auth.org_id, auth.db_id, &schema_name)
         .cloned()
         .ok_or_else(|| PgDiag::new("3F000", format!("schema \"{schema_name}\" does not exist")))?;
       require_object_owner(auth, schema.owner_role_id, &schema_name)?;
       let dir = engine.catalog.dir.borrow();
       if is_seq {
-        for seq in dir.sequence_li(auth.tenant_id, auth.db_id) {
+        for seq in dir.sequence_li(auth.org_id, auth.db_id) {
           if seq.meta.schema_id == schema.schema_id {
             let oid = u64::from(seq.meta.pg_oid.get());
             let owner = effective_obj_owner(
               engine,
-              auth.tenant_id,
+              auth.org_id,
               auth.db_id,
               ObjAclKind::Sequence,
               oid,
@@ -166,7 +166,7 @@ fn resolve_targets<B: KvClient>(
           }
         }
       } else {
-        for (_, embed) in dir.table_li(auth.tenant_id, auth.db_id) {
+        for (_, embed) in dir.table_li(auth.org_id, auth.db_id) {
           if embed.meta.schema_id == schema.schema_id {
             target_li.push(GrantTarget::Table {
               table_id: embed.meta.table_id,
@@ -174,12 +174,12 @@ fn resolve_targets<B: KvClient>(
             });
           }
         }
-        for view in dir.view_li(auth.tenant_id, auth.db_id) {
+        for view in dir.view_li(auth.org_id, auth.db_id) {
           if view.meta.schema_id == schema.schema_id {
             let view_id = u64::from(view.meta.view_id);
             let owner = effective_obj_owner(
               engine,
-              auth.tenant_id,
+              auth.org_id,
               auth.db_id,
               ObjAclKind::View,
               view_id,
@@ -212,7 +212,7 @@ fn resolve_targets<B: KvClient>(
           .catalog
           .dir
           .borrow()
-          .schema(auth.tenant_id, auth.db_id, name)
+          .schema(auth.org_id, auth.db_id, name)
           .cloned()
           .ok_or_else(|| PgDiag::new("3F000", format!("schema \"{name}\" does not exist")))?;
         let match_any = authorize_grant(
@@ -249,7 +249,7 @@ fn resolve_targets<B: KvClient>(
             .catalog
             .dir
             .borrow()
-            .sequence_in(auth.tenant_id, auth.db_id, sid, sname)
+            .sequence_in(auth.org_id, auth.db_id, sid, sname)
             .is_some()
         })
         .and_then(|(sid, sname)| {
@@ -257,7 +257,7 @@ fn resolve_targets<B: KvClient>(
             .catalog
             .dir
             .borrow()
-            .sequence_in(auth.tenant_id, auth.db_id, sid, &sname)
+            .sequence_in(auth.org_id, auth.db_id, sid, &sname)
             .cloned()
         })
         .ok_or_else(|| {
@@ -269,7 +269,7 @@ fn resolve_targets<B: KvClient>(
         let oid = u64::from(seq.meta.pg_oid.get());
         let owner = effective_obj_owner(
           engine,
-          auth.tenant_id,
+          auth.org_id,
           auth.db_id,
           ObjAclKind::Sequence,
           oid,
@@ -306,7 +306,7 @@ fn resolve_targets<B: KvClient>(
             .catalog
             .dir
             .borrow()
-            .enum_in(auth.tenant_id, auth.db_id, sid, ename)
+            .enum_in(auth.org_id, auth.db_id, sid, ename)
             .is_some()
         })
         .and_then(|(sid, ename)| {
@@ -314,7 +314,7 @@ fn resolve_targets<B: KvClient>(
             .catalog
             .dir
             .borrow()
-            .enum_in(auth.tenant_id, auth.db_id, sid, &ename)
+            .enum_in(auth.org_id, auth.db_id, sid, &ename)
             .cloned()
         })
         .ok_or_else(|| {
@@ -326,7 +326,7 @@ fn resolve_targets<B: KvClient>(
         let oid = u64::from(enum_meta.pg_oid);
         let owner = effective_obj_owner(
           engine,
-          auth.tenant_id,
+          auth.org_id,
           auth.db_id,
           ObjAclKind::Type,
           oid,
@@ -397,15 +397,14 @@ fn resolve_relation_target<B: KvClient>(req: &RelationLookup<'_, B>) -> PgResult
         .catalog
         .dir
         .borrow()
-        .table_in(auth.tenant_id, auth.db_id, sid, rel)
+        .table_in(auth.org_id, auth.db_id, sid, rel)
         .is_some()
     })
-    && let Some(embed) =
-      engine
-        .catalog
-        .dir
-        .borrow()
-        .table_in(auth.tenant_id, auth.db_id, sid, &tname)
+    && let Some(embed) = engine
+      .catalog
+      .dir
+      .borrow()
+      .table_in(auth.org_id, auth.db_id, sid, &tname)
   {
     let priv_bits = parse_table_priv_bits(req.priv_li)?;
     let match_any = authorize_grant(
@@ -432,21 +431,21 @@ fn resolve_relation_target<B: KvClient>(req: &RelationLookup<'_, B>) -> PgResult
         .catalog
         .dir
         .borrow()
-        .view_in(auth.tenant_id, auth.db_id, sid, rel)
+        .view_in(auth.org_id, auth.db_id, sid, rel)
         .is_some()
     })
     && let Some(view) = engine
       .catalog
       .dir
       .borrow()
-      .view_in(auth.tenant_id, auth.db_id, sid, &vname)
+      .view_in(auth.org_id, auth.db_id, sid, &vname)
       .cloned()
   {
     let priv_bits = parse_table_priv_bits(req.priv_li)?;
     let view_id = u64::from(view.meta.view_id);
     let owner = effective_obj_owner(
       engine,
-      auth.tenant_id,
+      auth.org_id,
       auth.db_id,
       ObjAclKind::View,
       view_id,
@@ -483,21 +482,21 @@ fn resolve_relation_target<B: KvClient>(req: &RelationLookup<'_, B>) -> PgResult
           .catalog
           .dir
           .borrow()
-          .sequence_in(auth.tenant_id, auth.db_id, sid, rel)
+          .sequence_in(auth.org_id, auth.db_id, sid, rel)
           .is_some()
       })
     && let Some(seq) = engine
       .catalog
       .dir
       .borrow()
-      .sequence_in(auth.tenant_id, auth.db_id, sid, &sname)
+      .sequence_in(auth.org_id, auth.db_id, sid, &sname)
       .cloned()
   {
     let priv_bits = parse_seq_priv_bits(req.priv_li)?;
     let oid = u64::from(seq.meta.pg_oid.get());
     let owner = effective_obj_owner(
       engine,
-      auth.tenant_id,
+      auth.org_id,
       auth.db_id,
       ObjAclKind::Sequence,
       oid,
@@ -564,7 +563,7 @@ async fn apply_target_grant<B: KvClient>(
       );
       let merged_li = catalog_store::persist_table_acl(
         &engine.catalog.kv,
-        auth.tenant_id,
+        auth.org_id,
         auth.db_id,
         table_id,
         TableAclUpdate::DeltaList(delta_li),
@@ -572,12 +571,11 @@ async fn apply_target_grant<B: KvClient>(
       )
       .await
       .map_err(engine_diag)?;
-      engine.catalog.acl.borrow_mut().set_table_acl(
-        auth.tenant_id,
-        auth.db_id,
-        table_id,
-        &merged_li,
-      );
+      engine
+        .catalog
+        .acl
+        .borrow_mut()
+        .set_table_acl(auth.org_id, auth.db_id, table_id, &merged_li);
     }
     GrantTarget::Obj {
       kind,
@@ -612,7 +610,7 @@ async fn apply_target_grant<B: KvClient>(
         TableAclUpdate::DeltaList(delta_li)
       };
       let target = ObjAclTarget {
-        tenant_id: auth.tenant_id,
+        org_id: auth.org_id,
         db_id: auth.db_id,
         kind,
         obj_id,
@@ -644,22 +642,22 @@ fn authorize_grant<B: KvClient>(
   let (grant_opt, granted_any) = match check.target {
     AclAuthTarget::Table(table_id) => {
       let opt = caller_role_li.iter().fold(0_u16, |acc, &rid| {
-        acc | acl.table_grant_option_bits(auth.tenant_id, auth.db_id, table_id, rid)
+        acc | acl.table_grant_option_bits(auth.org_id, auth.db_id, table_id, rid)
       });
       let granted = check.is_revoke
         && acl
-          .table_acl_grant_li(auth.tenant_id, auth.db_id, table_id)
+          .table_acl_grant_li(auth.org_id, auth.db_id, table_id)
           .iter()
           .any(|item| caller_role_li.contains(&item.grantor) && (item.bits & check.priv_bits) != 0);
       (opt, granted)
     }
     AclAuthTarget::Obj(kind, obj_id) => {
       let opt = caller_role_li.iter().fold(0_u16, |acc, &rid| {
-        acc | acl.obj_grant_option_bits(auth.tenant_id, auth.db_id, kind, obj_id, rid)
+        acc | acl.obj_grant_option_bits(auth.org_id, auth.db_id, kind, obj_id, rid)
       });
       let granted = check.is_revoke
         && acl
-          .obj_acl_grant_li(auth.tenant_id, auth.db_id, kind, obj_id)
+          .obj_acl_grant_li(auth.org_id, auth.db_id, kind, obj_id)
           .iter()
           .any(|item| caller_role_li.contains(&item.grantor) && (item.bits & check.priv_bits) != 0);
       (opt, granted)

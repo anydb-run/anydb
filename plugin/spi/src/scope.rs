@@ -1,4 +1,4 @@
-//! `(TenantId, DatabaseId)` plugin scope, transactional deltas and the
+//! `(OrgId, DatabaseId)` plugin scope, transactional deltas and the
 //! immutable built-in catalog.
 //!
 //! The shared [`BuiltinCatalog`] captures compiled-in manifests once per
@@ -9,7 +9,7 @@
 
 use core::fmt;
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
@@ -20,12 +20,12 @@ use crate::{
   set::{PluginHook, PluginSpec},
 };
 
-/// Strict `(tenant, database, generation)` isolation key for every plugin runtime view.
+/// Strict `(org, database, generation)` isolation key for every plugin runtime view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct PluginScope {
-  /// Owning tenant.
-  pub tenant_id: TenantId,
-  /// Owning database inside the tenant.
+  /// Owning org.
+  pub org_id: OrgId,
+  /// Owning database inside the org.
   pub db_id: DatabaseId,
   /// Database lifecycle generation distinguishing a recreated database from a stale handle.
   pub db_gen: u64,
@@ -34,9 +34,9 @@ pub struct PluginScope {
 impl PluginScope {
   /// Builds one scope key with default generation `0`.
   #[inline]
-  pub const fn new(tenant_id: TenantId, db_id: DatabaseId) -> Self {
+  pub const fn new(org_id: OrgId, db_id: DatabaseId) -> Self {
     Self {
-      tenant_id,
+      org_id,
       db_id,
       db_gen: 0,
     }
@@ -44,9 +44,9 @@ impl PluginScope {
 
   /// Builds one scope key carrying an explicit database generation.
   #[inline]
-  pub const fn with_gen(tenant_id: TenantId, db_id: DatabaseId, db_gen: u64) -> Self {
+  pub const fn with_gen(org_id: OrgId, db_id: DatabaseId, db_gen: u64) -> Self {
     Self {
-      tenant_id,
+      org_id,
       db_id,
       db_gen,
     }
@@ -66,19 +66,19 @@ impl PluginScope {
     self.db_gen
   }
 
-  /// Whether `self` and `other` address the same `(tenant, database)` regardless of generation.
+  /// Whether `self` and `other` address the same `(org, database)` regardless of generation.
   #[inline]
   pub const fn same_db(self, other: Self) -> bool {
-    self.tenant_id.get() == other.tenant_id.get() && self.db_id.get() == other.db_id.get()
+    self.org_id.get() == other.org_id.get() && self.db_id.get() == other.db_id.get()
   }
 }
 
 impl fmt::Display for PluginScope {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     if self.db_gen == 0 {
-      write!(f, "{}/{}", self.tenant_id, self.db_id)
+      write!(f, "{}/{}", self.org_id, self.db_id)
     } else {
-      write!(f, "{}/{}#{}", self.tenant_id, self.db_id, self.db_gen)
+      write!(f, "{}/{}#{}", self.org_id, self.db_id, self.db_gen)
     }
   }
 }
@@ -208,7 +208,7 @@ impl<T> PluginDelta<T> {
 ///
 /// It is intentionally separate from [`BuiltinCatalog`]: the catalog is shared
 /// by every database and never mutates after boot, while this state is created,
-/// mutated and discarded per `(tenant, database)`.
+/// mutated and discarded per `(org, database)`.
 #[derive(Debug, Clone, Default)]
 pub struct DbPluginState {
   scope: PluginScope,

@@ -7,7 +7,7 @@
 
 use core::future::Future;
 
-use anydb_base::{DatabaseId, TSO_LOGICAL_BIT, TenantId};
+use anydb_base::{DatabaseId, OrgId, TSO_LOGICAL_BIT};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
   DbMapEntry, DbSpace, GC_GRACE_MS, GcDrain, GcTask, PhysDb, STRING_CHUNK_BYTES, SetCfg,
@@ -25,8 +25,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   })
 }
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn db() -> DatabaseId {
@@ -48,7 +48,7 @@ fn timed_store() -> (ValkeyStore<MockTiKvClient>, MockCluster, ValkeyKeyspace) {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster.clone(), codec);
-  let store = ValkeyStore::new(client, keyspace.clone(), tenant(), db()).unwrap();
+  let store = ValkeyStore::new(client, keyspace.clone(), org(), db()).unwrap();
   (store, cluster, keyspace)
 }
 
@@ -58,7 +58,7 @@ fn large(byte: u8) -> Vec<u8> {
 }
 
 fn version_of(cluster: &MockCluster, keyspace: &ValkeyKeyspace, key: &[u8]) -> u64 {
-  let physical = keyspace.pack(&meta_key(tenant(), phys(), key));
+  let physical = keyspace.pack(&meta_key(org(), phys(), key));
   let raw = cluster.get_value(&physical, cluster.tso_one()).unwrap();
   decode_meta(&raw).unwrap().version
 }
@@ -69,7 +69,7 @@ fn chunk_of(
   version: u64,
   idx: u32,
 ) -> Option<Vec<u8>> {
-  let physical = keyspace.pack(&chunk_key(tenant(), phys(), version, idx));
+  let physical = keyspace.pack(&chunk_key(org(), phys(), version, idx));
   cluster.get_value(&physical, cluster.tso_one())
 }
 
@@ -96,12 +96,7 @@ fn lease_expired_version_is_reclaimed() {
   let version = version_of(&cluster, &keyspace, b"k");
   // Enqueue two full lease windows ago in complete-TSO terms.
   let now = cluster.tso_one();
-  let task = GcTask::new(
-    tenant(),
-    phys(),
-    version,
-    now.saturating_sub(lease_tso() * 2),
-  );
+  let task = GcTask::new(org(), phys(), version, now.saturating_sub(lease_tso() * 2));
   seed_tasks(&cluster, &keyspace, &[task]);
 
   let drain = block_on(store.drain_gc(8)).unwrap();
@@ -118,7 +113,7 @@ fn active_lease_window_blocks_the_destroy() {
   let (store, cluster, keyspace) = timed_store();
   block_on(store.set(b"k", &large(b'a'), SetCfg::default())).unwrap();
   let version = version_of(&cluster, &keyspace, b"k");
-  let task = GcTask::new(tenant(), phys(), version, cluster.tso_one());
+  let task = GcTask::new(org(), phys(), version, cluster.tso_one());
   seed_tasks(&cluster, &keyspace, &[task]);
 
   let drain = block_on(store.drain_gc(8)).unwrap();
@@ -146,7 +141,7 @@ fn ready_task_leads_the_time_ordered_queue() {
     } else {
       cluster.tso_one()
     };
-    task_li.push(GcTask::new(tenant(), phys(), version, enqueued));
+    task_li.push(GcTask::new(org(), phys(), version, enqueued));
   }
   seed_tasks(&cluster, &keyspace, &task_li);
 

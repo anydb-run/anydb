@@ -265,10 +265,10 @@ async fn new_session() -> Result<
   let keyspace = support::resolve_keyspace(&cluster, &cfg)?;
   let client = ProbeCountClient::new(MockTiKvClient::new(cluster.clone(), keyspace));
   let engine = Rc::new(EngineCtx::from_backend(client.clone(), &cfg)?);
-  let (tenant, database, role) = engine
+  let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
-  let auth = auth_lookup(tenant, database, role).identity.clone();
+  let auth = auth_lookup(org, database, role).identity.clone();
   Ok((EmbedSqlSession::new(engine, auth), client, cluster))
 }
 

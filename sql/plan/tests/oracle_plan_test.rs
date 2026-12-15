@@ -5,8 +5,8 @@ use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_expr::{ExprNode, FuncId};
 use anydb_plan::{
   AggFunc, BindContext, BoundValue, CatalogSnapshotView, Error as PlanError, IrBinder,
-  MergeActionPlan, OFFLINE_DB_ID, OFFLINE_DB_NAME, OFFLINE_TENANT_ID, PlanIr, PlanNode,
-  RoleContext, SchemaMeta, Slot, StmtKind, TableSnapshot,
+  MergeActionPlan, OFFLINE_DB_ID, OFFLINE_DB_NAME, OFFLINE_ORG_ID, PlanIr, PlanNode, RoleContext,
+  SchemaMeta, Slot, StmtKind, TableSnapshot,
   opt::{LocalExec, SplitterCtx, TiKvExec, TiKvPushdownSplitter},
 };
 use anydb_sql_dialect::OracleDialect;
@@ -33,7 +33,7 @@ fn table(name: &str, table_id: u64, col_li: &[(&str, SqlType)]) -> TableSnapshot
     })
     .collect();
   let meta = TableMeta {
-    tenant_id: OFFLINE_TENANT_ID,
+    org_id: OFFLINE_ORG_ID,
     db_id: OFFLINE_DB_ID,
     schema_id: SCHEMA_ID,
     table_id: TableId::new(table_id),
@@ -145,7 +145,7 @@ fn try_bind_stmt(table_li: &[TableSnapshot], stmt: &IrStmt) -> Result<PlanIr, Pl
   let schema_li = [schema()];
   let view = CatalogSnapshotView::new(&[], &schema_li, table_li, &[], &[]);
   let ctx =
-    BindContext::<OracleDialect>::new(OFFLINE_TENANT_ID, OFFLINE_DB_ID, OFFLINE_DB_NAME, "ALICE");
+    BindContext::<OracleDialect>::new(OFFLINE_ORG_ID, OFFLINE_DB_ID, OFFLINE_DB_NAME, "ALICE");
   IrBinder::<_, OracleDialect>::new(&view, ctx, RoleContext::role(RoleId::new(1))).bind(stmt)
 }
 
@@ -238,7 +238,7 @@ fn lowered_insert_all_arms_bind_independently() {
     arm("SMALL", "B", "Y", negative),
   ] {
     let ctx =
-      BindContext::<OracleDialect>::new(OFFLINE_TENANT_ID, OFFLINE_DB_ID, OFFLINE_DB_NAME, "ALICE");
+      BindContext::<OracleDialect>::new(OFFLINE_ORG_ID, OFFLINE_DB_ID, OFFLINE_DB_NAME, "ALICE");
     let plan = IrBinder::<_, OracleDialect>::new(&view, ctx, RoleContext::role(RoleId::new(1)))
       .bind(&stmt)
       .expect("bind insert arm");
@@ -297,7 +297,7 @@ fn merge_insert_values_read_the_source_row_only() {
   };
   let stmt = IrStmt::Merge(Box::new(merge));
   let ctx =
-    BindContext::<OracleDialect>::new(OFFLINE_TENANT_ID, OFFLINE_DB_ID, OFFLINE_DB_NAME, "ALICE");
+    BindContext::<OracleDialect>::new(OFFLINE_ORG_ID, OFFLINE_DB_ID, OFFLINE_DB_NAME, "ALICE");
   let plan = IrBinder::<_, OracleDialect>::new(&view, ctx, RoleContext::role(RoleId::new(1)))
     .bind(&stmt)
     .expect("bind merge");
@@ -345,7 +345,7 @@ fn dual_select_uses_the_single_row_source() {
     locking_li: Vec::new(),
   }));
   let ctx =
-    BindContext::<OracleDialect>::new(OFFLINE_TENANT_ID, OFFLINE_DB_ID, OFFLINE_DB_NAME, "ALICE");
+    BindContext::<OracleDialect>::new(OFFLINE_ORG_ID, OFFLINE_DB_ID, OFFLINE_DB_NAME, "ALICE");
   let plan = IrBinder::<_, OracleDialect>::new(&view, ctx, RoleContext::role(RoleId::new(1)))
     .bind(&stmt)
     .expect("bind DUAL select");

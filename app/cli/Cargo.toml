@@ -1,6 +1,6 @@
 [package]
 name = "anydb_cli"
-description = "anydb interactive shell and multi-tenant operations CLI"
+description = "anydb interactive shell and multi-org operations CLI"
 keywords = ["database", "postgresql", "cli", "operations"]
 categories = ["database", "command-line-utilities"]
 version = "0.1.2"

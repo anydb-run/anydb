@@ -1,11 +1,11 @@
-//! Per-core tenant-plane login routing and connection admission.
+//! Per-core org-plane login routing and connection admission.
 //!
-//! [`PgTenantAuth`] binds one [`TenantPlane`] to the PostgreSQL database
-//! namespace of one worker core. The plane owns tenant routing, negative
+//! [`PgOrgAuth`] binds one [`OrgPlane`] to the PostgreSQL database
+//! namespace of one worker core. The plane owns org routing, negative
 //! caching, TLS policy, engine allocation, login privilege, credential
 //! verification and the durable `SYS_CONN_LEASE` quotas; this module resolves
 //! the targeted PostgreSQL database row, its `CONNECT` ACL, and the `_sys` role
-//! membership graph without enumerating every database of the tenant.
+//! membership graph without enumerating every database of the org.
 
 use std::{io, rc::Rc};
 
@@ -15,6 +15,9 @@ use anydb_base::{
 use anydb_catalog::{DatabaseMeta, Error as CatalogError};
 use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_kv::{KvClient, TiKvClient};
+use anydb_org::{
+  AuthLookup as OrgAuthLookup, Error as OrgError, OrgMeta, OrgPlane, OrgRole, TiKvOrgStore,
+};
 use anydb_pg_err::{
   PgDiag, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
   SQLSTATE_INVALID_CATALOG_NAME, SQLSTATE_OBJECT_NOT_IN_PREREQUISITE_STATE,
@@ -22,10 +25,6 @@ use anydb_pg_err::{
 };
 use anydb_pg_proto::{AuthLookup, pg_error};
 use anydb_runtime::Error as RuntimeError;
-use anydb_tenant::{
-  AuthLookup as TenantAuthLookup, Error as TenantError, TenantMeta, TenantPlane, TenantRole,
-  TiKvTenantStore,
-};
 use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
 use ihash::HashSet;
@@ -40,53 +39,53 @@ use crate::{
   sql::exec_bridge::engine_diag,
 };
 
-/// Tenant snapshots one worker core keeps resident in the tenant plane.
-const DEFAULT_TENANT_CACHE_CAP: usize = 1_024;
+/// Org snapshots one worker core keeps resident in the org plane.
+const DEFAULT_ORG_CACHE_CAP: usize = 1_024;
 
-/// Per-core tenant plane over the shared TiKV-backed `<prefix>_sys` store.
-pub type EmbedTenantPlane<B = TiKvClient> = TenantPlane<TiKvTenantStore<B>, TiKvTenantStore<B>>;
+/// Per-core org plane over the shared TiKV-backed `<prefix>_sys` store.
+pub type EmbedOrgPlane<B = TiKvClient> = OrgPlane<TiKvOrgStore<B>, TiKvOrgStore<B>>;
 
-/// PostgreSQL authentication adapter over one worker core's tenant plane.
+/// PostgreSQL authentication adapter over one worker core's org plane.
 #[derive(Clone)]
-pub struct PgTenantAuth<B: KvClient = TiKvClient> {
-  plane: Rc<EmbedTenantPlane<B>>,
+pub struct PgOrgAuth<B: KvClient = TiKvClient> {
+  plane: Rc<EmbedOrgPlane<B>>,
   engine: Rc<EngineCtx<B>>,
-  default_tenant: Option<LocalHipStr<'static>>,
+  default_org: Option<LocalHipStr<'static>>,
 }
 
-impl<B: KvClient> PgTenantAuth<B> {
-  /// Builds one worker core's tenant plane and registers it for invalidation.
+impl<B: KvClient> PgOrgAuth<B> {
+  /// Builds one worker core's org plane and registers it for invalidation.
   ///
   /// Every worker core must pass its own `core_id`; two cores sharing an
   /// identity would overwrite each other's `SYS_CONN_LEASE` slice.
   ///
   /// # Errors
   ///
-  /// Returns a worker identity or tenant cache construction failure.
+  /// Returns a worker identity or org cache construction failure.
   pub fn new(
     engine: Rc<EngineCtx<B>>,
     core_id: u32,
-    default_tenant: Option<&str>,
+    default_org: Option<&str>,
   ) -> anydb_runtime::Result<Self> {
-    let plane = Rc::new(TenantPlane::with_node(
-      DEFAULT_TENANT_CACHE_CAP,
-      engine.tenant_store()?,
-      engine.tenant_store()?,
+    let plane = Rc::new(OrgPlane::with_node(
+      DEFAULT_ORG_CACHE_CAP,
+      engine.org_store()?,
+      engine.org_store()?,
       engine.node_id_wire(),
       core_id,
       LeaseOwnerId::generate().map_err(|err| RuntimeError::Runtime(Box::new(err.to_string())))?,
     )?);
-    engine.register_tenant_plane(&plane);
+    engine.register_org_plane(&plane);
     Ok(Self {
       plane,
       engine,
-      default_tenant: default_tenant.map(LocalHipStr::from),
+      default_org: default_org.map(LocalHipStr::from),
     })
   }
 
-  /// Tenant plane owned by this worker core.
+  /// Org plane owned by this worker core.
   #[inline]
-  pub fn plane(&self) -> &EmbedTenantPlane<B> {
+  pub fn plane(&self) -> &EmbedOrgPlane<B> {
     self.plane.as_ref()
   }
 
@@ -105,7 +104,7 @@ impl<B: KvClient> PgTenantAuth<B> {
     &self,
     budget: TimeoutBudget,
     abort: &AbortToken,
-  ) -> anydb_tenant::Result<usize> {
+  ) -> anydb_org::Result<usize> {
     self.plane.renew_active_lease_li(budget, abort).await
   }
 
@@ -118,15 +117,15 @@ impl<B: KvClient> PgTenantAuth<B> {
     &self,
     budget: TimeoutBudget,
     abort: &AbortToken,
-  ) -> anydb_tenant::Result<usize> {
+  ) -> anydb_org::Result<usize> {
     self.plane.flush_disconnect_grace(budget, abort).await
   }
 
-  /// Fills the deployment default tenant into the routing request.
+  /// Fills the deployment default org into the routing request.
   #[inline]
   fn effective_req<'a>(&'a self, req: &'a EngineLoginReq<'a>) -> EngineLoginReq<'a> {
     EngineLoginReq {
-      default_tenant: req.default_tenant.or(self.default_tenant.as_deref()),
+      default_org: req.default_org.or(self.default_org.as_deref()),
       ..*req
     }
   }
@@ -145,17 +144,17 @@ impl<B: KvClient> EngineCtx<B> {
     require_repl: bool,
     budget: TimeoutBudget,
   ) -> anydb_pg_proto::PgResult<()> {
-    // Keep the `catalog_store` re-export used without scanning all tenant DB ACLs.
-    let _ = catalog_store::load_tenant_acl_li_at::<B>;
+    // Keep the `catalog_store` re-export used without scanning all org DB ACLs.
+    let _ = catalog_store::load_org_acl_li_at::<B>;
     self
-      .ensure_db_loaded(auth.tenant_id, auth.db_id, budget)
+      .ensure_db_loaded(auth.org_id, auth.db_id, budget)
       .await
       .map_err(engine_diag)?;
     let database = self
       .catalog
       .dir
       .borrow()
-      .database_meta(auth.tenant_id, auth.db_id)
+      .database_meta(auth.org_id, auth.db_id)
       .cloned()
       .ok_or_else(|| {
         pg_error(
@@ -164,12 +163,12 @@ impl<B: KvClient> EngineCtx<B> {
         )
       })?;
     let snapshot = self
-      .tenant_snapshot(auth.tenant_id, budget)
+      .org_snapshot(auth.org_id, budget)
       .await
       .map_err(engine_diag)?;
     let role = snapshot
       .pg_role_of(auth.role_id)
-      .filter(|r| r.tenant_id == auth.tenant_id)
+      .filter(|r| r.org_id == auth.org_id)
       .ok_or_else(|| {
         pg_error(
           SQLSTATE_UNDEFINED_OBJECT,
@@ -192,7 +191,7 @@ impl<B: KvClient> EngineCtx<B> {
       ));
     }
     let grant_li = self.catalog.acl.borrow().obj_acl_grant_li(
-      auth.tenant_id,
+      auth.org_id,
       auth.db_id,
       ObjAclKind::Database,
       auth.db_id.get(),
@@ -216,7 +215,7 @@ impl<B: KvClient> EngineCtx<B> {
       ));
     }
     let startup_role = self
-      .resolve_pg_role_default(auth.tenant_id, auth.role_id, auth.db_id, budget)
+      .resolve_pg_role_default(auth.org_id, auth.role_id, auth.db_id, budget)
       .await
       .map_err(engine_diag)?;
     validate_startup_role(
@@ -233,16 +232,16 @@ impl<B: KvClient> EngineCtx<B> {
 /// Maps one control-plane read failure onto the authentication error contract.
 ///
 /// A failover window must never be reported as a bad password. Only a missing
-/// tenant, role or database maps onto [`BaseError::Auth`]; cancellation,
+/// org, role or database maps onto [`BaseError::Auth`]; cancellation,
 /// deadlines and storage failures keep their own category so the connection
 /// pool reconnects or retries instead of answering `28000`.
 pub fn resolve_auth_error(err: RuntimeError) -> BaseError {
   match err {
-    RuntimeError::Tenant(err) => match *err {
-      TenantError::UnknownTenant
-      | TenantError::EngineDisabled { .. }
-      | TenantError::TlsRequired { .. }
-      | TenantError::RoleNotAuthorized => BaseError::Auth,
+    RuntimeError::Org(err) => match *err {
+      OrgError::UnknownOrg
+      | OrgError::EngineDisabled { .. }
+      | OrgError::TlsRequired { .. }
+      | OrgError::RoleNotAuthorized => BaseError::Auth,
       other => other.to_base(),
     },
     RuntimeError::Catalog(err) => match *err {
@@ -254,14 +253,14 @@ pub fn resolve_auth_error(err: RuntimeError) -> BaseError {
   }
 }
 
-impl<B: KvClient> EngineAuthSpi for PgTenantAuth<B> {
+impl<B: KvClient> EngineAuthSpi for PgOrgAuth<B> {
   type Lookup = AuthLookup;
 
-  /// Resolves one login inside the tenant named by the request.
+  /// Resolves one login inside the org named by the request.
   ///
-  /// A role is authoritative only inside its own tenant: the tenant plane
+  /// A role is authoritative only inside its own org: the org plane
   /// answers an absent or foreign role with [`BaseError::Auth`], which renders
-  /// `28000` and never falls back to the deployment default tenant or an empty
+  /// `28000` and never falls back to the deployment default org or an empty
   /// placeholder role. The password path stays separate: a present role with a
   /// verifier proceeds to SCRAM, whose mismatch renders `28P01`.
   async fn resolve_auth(
@@ -274,18 +273,18 @@ impl<B: KvClient> EngineAuthSpi for PgTenantAuth<B> {
       return Err(BaseError::Canceled);
     }
     let effective = self.effective_req(req);
-    let tenant_lookup = self.plane.resolve_auth(&effective, timeout, abort).await?;
-    let tenant_id = tenant_lookup.identity.tenant_id;
+    let org_lookup = self.plane.resolve_auth(&effective, timeout, abort).await?;
+    let org_id = org_lookup.identity.org_id;
     let snapshot = self
       .engine
-      .tenant_snapshot(tenant_id, timeout)
+      .org_snapshot(org_id, timeout)
       .await
       .map_err(resolve_auth_error)?;
-    // The role row must belong to the resolved tenant; an identifier owned by
-    // another tenant never authorizes this session.
+    // The role row must belong to the resolved org; an identifier owned by
+    // another org never authorizes this session.
     let role = snapshot
-      .pg_role_of(tenant_lookup.identity.role_id)
-      .filter(|role| role.tenant_id == tenant_id)
+      .pg_role_of(org_lookup.identity.role_id)
+      .filter(|role| role.org_id == org_id)
       .ok_or(BaseError::Auth)?;
     if !role.can_login {
       return Err(BaseError::Auth);
@@ -294,14 +293,14 @@ impl<B: KvClient> EngineAuthSpi for PgTenantAuth<B> {
       let db_id = role.allowed_db_id.ok_or(BaseError::Auth)?;
       self
         .engine
-        .resolve_pg_db_auth(tenant_id, DbLookupKey::Id(db_id), timeout)
+        .resolve_pg_db_auth(org_id, DbLookupKey::Id(db_id), timeout)
         .await
         .map_err(resolve_auth_error)?
     } else {
       let norm = normalize_db_name(req.database_name);
       self
         .engine
-        .resolve_pg_db_auth(tenant_id, DbLookupKey::Name(norm), timeout)
+        .resolve_pg_db_auth(org_id, DbLookupKey::Name(norm), timeout)
         .await
         .map_err(resolve_auth_error)?
     }
@@ -315,8 +314,8 @@ impl<B: KvClient> EngineAuthSpi for PgTenantAuth<B> {
     }
     {
       let mut dir = self.engine.catalog.dir.borrow_mut();
-      if dir.database_meta(tenant_id, database.db_id) != Some(database) {
-        dir.insert_database_meta(tenant_id, database.clone());
+      if dir.database_meta(org_id, database.db_id) != Some(database) {
+        dir.insert_database_meta(org_id, database.clone());
       }
     }
     // The database scope is loaded after SCRAM succeeds, inside
@@ -324,7 +323,7 @@ impl<B: KvClient> EngineAuthSpi for PgTenantAuth<B> {
     // catalog reads.
     let startup_role = self
       .engine
-      .resolve_pg_role_default(tenant_id, role.role_id, database.db_id, timeout)
+      .resolve_pg_role_default(org_id, role.role_id, database.db_id, timeout)
       .await
       .map_err(resolve_auth_error)?;
     validate_startup_role(
@@ -339,20 +338,20 @@ impl<B: KvClient> EngineAuthSpi for PgTenantAuth<B> {
         BaseError::InvalidParameter("configured startup role is bound to another database")
       }
     })?;
-    let role_cap = tenant_lookup.role_cap();
+    let role_cap = org_lookup.role_cap();
     let identity = SessionIdentity {
       db_id: database.db_id,
       db_name: database.name.clone(),
       db_ceiling: database.timeout_ceiling,
-      ..tenant_lookup.identity
+      ..org_lookup.identity
     };
     Ok(AuthLookup {
       identity,
-      valid_until_us: tenant_lookup.valid_until_us,
-      credential: tenant_lookup.credential,
-      bypass_rls: tenant_lookup.bypass_rls,
-      tenant_cap: tenant_lookup.tenant_cap,
-      engine_cap: tenant_lookup.engine_cap,
+      valid_until_us: org_lookup.valid_until_us,
+      credential: org_lookup.credential,
+      bypass_rls: org_lookup.bypass_rls,
+      org_cap: org_lookup.org_cap,
+      engine_cap: org_lookup.engine_cap,
       db_cap: database.max_conn,
       role_cap,
     })
@@ -366,12 +365,12 @@ impl<B: KvClient> EngineAuthSpi for PgTenantAuth<B> {
   ) -> Result<ConnLease, BaseError> {
     // The shared plane recomputes every layer from its resident snapshot, so
     // the mapped payload only has to carry the identity and database cap.
-    let tenant_lookup = TenantAuthLookup {
+    let org_lookup = OrgAuthLookup {
       identity: lookup.identity.clone(),
       valid_until_us: lookup.valid_until_us,
       credential: lookup.credential.clone(),
       bypass_rls: lookup.bypass_rls,
-      tenant_cap: lookup.tenant_cap,
+      org_cap: lookup.org_cap,
       engine_cap: lookup.engine_cap,
       db_cap: lookup.db_cap,
       role_conn_limit: role_conn_limit(lookup.role_cap),
@@ -381,7 +380,7 @@ impl<B: KvClient> EngineAuthSpi for PgTenantAuth<B> {
     };
     self
       .plane
-      .acquire_conn_lease(&tenant_lookup, timeout, abort)
+      .acquire_conn_lease(&org_lookup, timeout, abort)
       .await
   }
 
@@ -420,16 +419,12 @@ fn role_cap_from_conn_limit(conn_limit: i32) -> Option<u32> {
 /// The embedded tests and the seeded instance share this conversion so the
 /// identity fields never drift from the catalog descriptors.
 #[must_use]
-pub fn session_identity(
-  tenant: &TenantMeta,
-  database: &DatabaseMeta,
-  role: &TenantRole,
-) -> SessionIdentity {
+pub fn session_identity(org: &OrgMeta, database: &DatabaseMeta, role: &OrgRole) -> SessionIdentity {
   SessionIdentity {
     user_id: role.user_id,
     engine: EngineKind::Pg,
-    tenant_id: tenant.tenant_id,
-    tenant_name: tenant.name.clone(),
+    org_id: org.org_id,
+    org_name: org.name.clone(),
     db_id: database.db_id,
     db_name: database.name.clone(),
     role_id: role.role_id,
@@ -437,8 +432,8 @@ pub fn session_identity(
     scope: role.scope,
     is_superuser: role.scope == RoleScope::ClusterSuperuser,
     can_replicate: role.can_replicate,
-    require_tls: tenant.require_tls,
-    tenant_ceiling: tenant.timeout_ceiling,
+    require_tls: org.require_tls,
+    org_ceiling: org.timeout_ceiling,
     db_ceiling: database.timeout_ceiling,
     role_ceiling: role.timeout_ceiling,
   }
@@ -446,8 +441,8 @@ pub fn session_identity(
 
 /// Builds one resolved login from catalog descriptors.
 #[must_use]
-pub fn auth_lookup(tenant: TenantMeta, database: DatabaseMeta, role: TenantRole) -> AuthLookup {
-  let identity = session_identity(&tenant, &database, &role);
+pub fn auth_lookup(org: OrgMeta, database: DatabaseMeta, role: OrgRole) -> AuthLookup {
+  let identity = session_identity(&org, &database, &role);
   let credential = role.scram_verifier().map_or(AuthCredential::None, |raw| {
     AuthCredential::ScramSha256(raw.to_vec())
   });
@@ -456,7 +451,7 @@ pub fn auth_lookup(tenant: TenantMeta, database: DatabaseMeta, role: TenantRole)
     valid_until_us: role.valid_until_us,
     credential,
     bypass_rls: role.bypass_rls,
-    tenant_cap: tenant.max_conn,
+    org_cap: org.max_conn,
     engine_cap: 0,
     db_cap: database.max_conn,
     role_cap: role_cap_from_conn_limit(role.conn_limit),

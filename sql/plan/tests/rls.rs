@@ -286,7 +286,7 @@ fn leakproof_barrier_keeps_unsafe_predicates_local() {
     1,
     PolicyCmd::Select,
     Some(RlsExpr::and_li(vec![
-      RlsExpr::pred("tenant_ok", true),
+      RlsExpr::pred("org_ok", true),
       RlsExpr::pred("secret", false),
     ])),
   )];

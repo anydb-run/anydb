@@ -5,7 +5,7 @@
 //! inside [`AutoIdCfg::ttl_ms`] and shrinks after an idle period, keeping burst
 //! writes at O(log step) storage round trips without wasting identifier space.
 //! Every core keeps a hard-bounded LRU of windows, so a node serving 100M+
-//! tenants never grows its heap with the tenant count.
+//! orgs never grows its heap with the org count.
 //!
 //! [`BoundedAutoIdCache::try_rollback_last`] reclaims an unconsumed last value,
 //! [`BoundedAutoIdCache::rebase`] advances the durable watermark after an

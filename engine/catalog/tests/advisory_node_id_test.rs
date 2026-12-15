@@ -24,7 +24,7 @@ fn a_node_above_u32_max_keeps_its_advisory_lease_while_its_heartbeat_is_live() -
     let holder_catalog = catalog(&cluster)?;
     let big_node = NodeId::new(u64::MAX).ok_or(Error::CorruptValue)?;
     let big_owner = advisory_owner_raw(big_node, 0);
-    let tenant_id = 1_u64;
+    let org_id = 1_u64;
     let db_id = 2_u64;
     let id = AdvisoryLockId::new(AdvisoryKind::Big, 0xFFFF_FFFF_0000_0001);
     let budget = TimeoutBudget::empty();
@@ -49,7 +49,7 @@ fn a_node_above_u32_max_keeps_its_advisory_lease_while_its_heartbeat_is_live() -
     assert!(
       holder
         .try_acquire(
-          LockReq::new(tenant_id, db_id, id, LockMode::Session, 1),
+          LockReq::new(org_id, db_id, id, LockMode::Session, 1),
           budget
         )
         .await?
@@ -69,7 +69,7 @@ fn a_node_above_u32_max_keeps_its_advisory_lease_while_its_heartbeat_is_live() -
     );
     assert!(
       holder_catalog
-        .get_advisory_lock(tenant_id, db_id, id, budget)
+        .get_advisory_lock(org_id, db_id, id, budget)
         .await?
         .is_some()
     );
@@ -84,7 +84,7 @@ fn a_node_above_u32_max_keeps_its_advisory_lease_while_its_heartbeat_is_live() -
     );
     assert!(
       holder_catalog
-        .get_advisory_lock(tenant_id, db_id, id, budget)
+        .get_advisory_lock(org_id, db_id, id, budget)
         .await?
         .is_none()
     );

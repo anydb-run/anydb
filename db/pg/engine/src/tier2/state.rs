@@ -21,15 +21,15 @@ type HnswMap<B> = Rc<RefCell<HashMap<GinKey, HnswEntry<B>>>>;
 pub struct Tier2Catalog<B: KvClient = TiKvClient> {
   /// Listener sets and pending deliveries, keyed by session identifier.
   pub(crate) session_map: RefCell<HashMap<u64, SessionTier2>>,
-  /// Compiled PL/pgSQL routines, keyed by `(tenant, database, FuncSigKey)`.
+  /// Compiled PL/pgSQL routines, keyed by `(org, database, FuncSigKey)`.
   pub(crate) func_map: RefCell<FuncMap>,
   /// Raw SQL definitions of compiled routines, keyed by
-  /// `(tenant, database, canonical signature string)`.
+  /// `(org, database, canonical signature string)`.
   pub(crate) func_src_map: RefCell<FuncSrcMap>,
   /// Registered `LANGUAGE sql` routines, keyed by
-  /// `(tenant, database, schema, name, arg_ty_li)`.
+  /// `(org, database, schema, name, arg_ty_li)`.
   pub(crate) sql_func_map: RefCell<SqlFuncMap>,
-  /// Routine signature keys of one `(tenant, database)`, maintained on register
+  /// Routine signature keys of one `(org, database)`, maintained on register
   /// and drop so name and list lookups never scan the whole registry.
   pub(crate) func_sig_index: RefCell<FuncSigIndexMap>,
   /// Memoized `pg_proc.prorettype` of PL function bodies, keyed by
@@ -44,13 +44,13 @@ pub struct Tier2Catalog<B: KvClient = TiKvClient> {
   /// Object identifiers of persisted policies, keyed by `(table_id, lower_name)`.
   pub(crate) policy_id_map: RefCell<ObjectIdMap>,
   /// Persisted `(schema_id, object_id)` of registered routines, keyed by
-  /// `(tenant_id, db_id, sig_text)`.
+  /// `(org_id, db_id, sig_text)`.
   pub(crate) routine_meta_map: RefCell<RoutineMetaMap>,
   /// Creator `role_id` of registered routines, keyed by
-  /// `(tenant_id, db_id, sig_text)`.
+  /// `(org_id, db_id, sig_text)`.
   pub(crate) routine_owner_map: RefCell<RoutineOwnerMap>,
   /// Declarative partition schemes keyed by
-  /// `(tenant_id, db_id, lower-case parent table name)`.
+  /// `(org_id, db_id, lower-case parent table name)`.
   pub(crate) part_map: Rc<RefCell<PartMap>>,
   /// Sharded GIN indexes keyed by `(table_id, index_id)`.
   pub(crate) gin_map: Rc<RefCell<HashMap<GinKey, GinEntry>>>,
@@ -120,8 +120,8 @@ impl<B: KvClient> DerefMut for Tier2State<B> {
   }
 }
 
-/// One `(tenant, database, channel)` listener key.
-pub(crate) type ListenKey = (TenantId, DatabaseId, Box<str>);
+/// One `(org, database, channel)` listener key.
+pub(crate) type ListenKey = (OrgId, DatabaseId, Box<str>);
 /// Registration-ordered listener list of one session.
 pub(crate) type ListenSet = Vec<ListenKey>;
 
@@ -254,8 +254,8 @@ impl GinPending {
 /// Document-number context of one GIN write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct GinWriteCtx {
-  /// Tenant owning the document sequence.
-  pub tenant_id: TenantId,
+  /// Org owning the document sequence.
+  pub org_id: OrgId,
   /// Database owning the document sequence.
   pub db_id: DatabaseId,
   /// Coarse wall-clock refill hint for the adaptive allocator.
@@ -358,7 +358,7 @@ impl<B: KvClient> Tier2State<B> {
 
 /// Notification state of one session.
 pub(crate) struct SessionTier2 {
-  /// Channels this session listens on, scoped by `(tenant, database)`.
+  /// Channels this session listens on, scoped by `(org, database)`.
   pub(crate) listen: ListenSet,
   /// Notifications delivered but not yet consumed: `(pid, channel, payload)`.
   pub(crate) pending: Vec<(u32, LocalHipStr<'static>, LocalHipStr<'static>)>,
