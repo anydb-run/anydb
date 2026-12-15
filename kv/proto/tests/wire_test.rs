@@ -14,8 +14,11 @@ use anydb_kv_proto::{
     Mutation, Op, PessimisticLockRequest, ScanLockRequest, ScanLockResponse, SharedLockLost,
     TxnProtocolVersion,
   },
-  path::tikv::KV_SCAN_LOCK,
-  pdpb::KeyspaceScope,
+  path::{pd::ADVANCE_GC_SAFE_POINT, tikv::KV_SCAN_LOCK},
+  pdpb::{
+    AdvanceGcSafePointRequest, AdvanceGcSafePointResponse, KeyspaceScope, RequestHeader,
+    ResponseHeader,
+  },
   tikvpb::{BatchReq, BatchResp, batch_req, batch_resp},
   tipb::{
     AnalyzeColumnsReq, AnalyzeIndexReq, AnalyzeReq, AnalyzeType, ByItem, ColumnInfo, DagRequest,
@@ -556,5 +559,63 @@ fn scan_lock_wire_tags_and_path_match_kvproto() -> Result<(), prost::DecodeError
   };
   let batch_resp_tag = BatchRespScanLockTag::decode(batch_resp.encode_to_vec().as_slice())?;
   assert_eq!(batch_resp_tag.scan_lock, Some(resp));
+  Ok(())
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct AdvanceGcReqTag {
+  #[prost(message, optional, tag = "1")]
+  header: Option<RequestHeader>,
+  #[prost(message, optional, tag = "2")]
+  keyspace_scope: Option<KeyspaceScope>,
+  #[prost(uint64, tag = "3")]
+  target: u64,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct AdvanceGcRespTag {
+  #[prost(message, optional, tag = "1")]
+  header: Option<ResponseHeader>,
+  #[prost(uint64, tag = "2")]
+  old_gc_safe_point: u64,
+  #[prost(uint64, tag = "3")]
+  new_gc_safe_point: u64,
+}
+
+#[test]
+fn advance_gc_safe_point_wire_tags_and_path_match_kvproto() -> Result<(), prost::DecodeError> {
+  assert_eq!(ADVANCE_GC_SAFE_POINT, "/pdpb.PD/AdvanceGCSafePoint");
+  let req = AdvanceGcSafePointRequest {
+    header: Some(RequestHeader {
+      cluster_id: 9,
+      sender_id: 1,
+      caller_id: "anydb".to_owned(),
+      caller_component: String::new(),
+    }),
+    keyspace_scope: Some(KeyspaceScope {
+      keyspace_id: Some(7),
+    }),
+    target: 512,
+  };
+  let req_tag = AdvanceGcReqTag::decode(req.encode_to_vec().as_slice())?;
+  assert_eq!(req_tag.header.as_ref().map(|h| h.cluster_id), Some(9));
+  assert_eq!(
+    req_tag.keyspace_scope.as_ref().and_then(|s| s.keyspace_id),
+    Some(7)
+  );
+  assert_eq!(req_tag.target, 512);
+
+  let resp = AdvanceGcSafePointResponse {
+    header: Some(ResponseHeader {
+      cluster_id: 9,
+      error: None,
+    }),
+    old_gc_safe_point: 256,
+    new_gc_safe_point: 512,
+  };
+  let resp_tag = AdvanceGcRespTag::decode(resp.encode_to_vec().as_slice())?;
+  assert_eq!(resp_tag.header.as_ref().map(|h| h.cluster_id), Some(9));
+  assert_eq!(resp_tag.old_gc_safe_point, 256);
+  assert_eq!(resp_tag.new_gc_safe_point, 512);
   Ok(())
 }

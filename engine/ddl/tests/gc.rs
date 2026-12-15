@@ -674,7 +674,10 @@ fn gc_zero_idle_nodes_do_not_pin_the_safe_point() -> TestResult {
       tso_physical_ms(queue.last_txn_safe_point()),
       now_ms.saturating_sub(GC_LIFE_TIME_MS)
     );
-    assert_eq!(queue.last_safe_point(), 0);
+    assert_eq!(
+      tso_physical_ms(queue.last_safe_point()),
+      now_ms.saturating_sub(GC_LIFE_TIME_MS)
+    );
     Ok(())
   })
 }
@@ -710,7 +713,7 @@ fn gc_oldest_active_ignores_idle_nodes() -> TestResult {
       .advance_and_drain(&coordinator, &cluster, &kv, run)
       .await?;
     assert_eq!(queue.last_txn_safe_point(), 12_345);
-    assert_eq!(queue.last_safe_point(), 0);
+    assert_eq!(queue.last_safe_point(), 12_345);
     Ok(())
   })
 }

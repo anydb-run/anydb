@@ -7,12 +7,11 @@ use anydb_catalog::{
   GcLease, SYS_GC_LEASE, commit_mutation_li_at, gc_lease_key, table_prefix_with,
 };
 use anydb_kv::{
-  ConfirmedEnd, GcCoordinator, GcLeaseGuard, GcLeaseStamp, GcLockCfg, GcLockMetric, GcLockProgress,
-  GcLockProof, GcLockStore, GcPd, GcResolveReq, GcTxnResolveReport, GetReq, KvClient, KvError,
-  KvResult, MutationEntry, ReadMode,
+  ConfirmedEnd, GcAdvanceReq, GcBound, GcCoordinator, GcLeaseGuard, GcLeaseStamp, GcLockCfg,
+  GcLockMetric, GcLockProgress, GcLockProof, GcLockStore, GcPd, GcResolveReq, GcTxnResolveReport,
+  GetReq, KvClient, KvError, KvResult, MutationEntry, ReadMode,
 };
 use anydb_kv_proto::kvrpcpb::Assertion;
-use hio_sync::AbortToken;
 
 use super::{GcDrain, GcQueue, GcRange, GcRun, GcTarget};
 use crate::{
@@ -384,6 +383,46 @@ impl GcQueue {
     Ok(proof)
   }
 
+  /// Advances PD physical `gc_safe_point` up to `proof.txn_safe_point` fenced by `lease`.
+  pub async fn advance_gc_with_lease<P: GcPd, B: KvClient>(
+    &mut self,
+    target_gc: &GcTarget<'_, B>,
+    pd: &P,
+    lease: GcLease,
+    proof: &GcLockProof,
+    run: GcDrain<'_>,
+  ) -> Result<GcBound> {
+    if !run.lease_held || lease.lease_epoch == 0 {
+      return Err(Error::InvalidJob(
+        "gc lease epoch must be positive and held",
+      ));
+    }
+    let guard = CatalogGcLeaseGuard::new(target_gc.backend);
+    let store = CatalogGcLockStore::new(target_gc.backend, run.budget);
+    let stamp = GcLeaseStamp {
+      keyspace_id: target_gc.coordinator.keyspace().id().get(),
+      owner_id: lease.owner_id.get(),
+      lease_epoch: lease.lease_epoch,
+    };
+    let bound = target_gc
+      .coordinator
+      .advance_gc_safe_point(
+        pd,
+        GcAdvanceReq {
+          target: proof.txn_safe_point,
+          stamp,
+          guard: &guard,
+          store: &store,
+          proof,
+          budget: run.budget,
+          abort: Some(run.abort),
+        },
+      )
+      .await?;
+    self.last_safe_point = self.last_safe_point.max(bound.gc_safe_point);
+    Ok(bound)
+  }
+
   /// Reads the durable lock-resolution progress checkpoint from `SYS_GC_LEASE`.
   pub async fn load_lock_progress<B: KvClient>(
     backend: &B,
@@ -410,19 +449,19 @@ impl GcQueue {
     )
   }
 
-  pub(super) async fn resolve_after_advance<B: KvClient>(
+  pub(super) async fn resolve_and_advance_gc<P: GcPd, B: KvClient>(
     &mut self,
     coordinator: &GcCoordinator,
+    pd: &P,
     backend: &B,
     actual_txn_safe_point: u64,
-    budget: TimeoutBudget,
-    abort: &AbortToken,
-  ) -> Result<Option<GcLockProof>> {
+    run: GcDrain<'_>,
+  ) -> Result<GcBound> {
+    let ks = coordinator.keyspace().id().get();
     if actual_txn_safe_point == 0 {
       self.last_lock_proof = None;
-      return Ok(None);
+      return Ok(GcBound::from_state(&pd.get_gc_state(ks).await?));
     }
-    let ks = coordinator.keyspace().id().get();
     let ts = backend.tso().await?;
     let now_ms = tso_physical_ms(ts);
     let lease_raw = backend
@@ -430,7 +469,7 @@ impl GcQueue {
         key_li: vec![gc_lease_key(ks)],
         ts,
         mode: ReadMode::Leader,
-        budget,
+        budget: run.budget,
         now: Instant::now(),
         request_source: Some(INTERNAL_DDL_SOURCE),
       })
@@ -452,7 +491,7 @@ impl GcQueue {
             lease_epoch: lease.lease_epoch,
           },
           CatalogGcLeaseGuard::new(backend),
-          CatalogGcLockStore::new(backend, budget),
+          CatalogGcLockStore::new(backend, run.budget),
         )
       }
       None => (
@@ -462,7 +501,7 @@ impl GcQueue {
           lease_epoch: 0,
         },
         CatalogGcLeaseGuard::permissive_unleased(backend),
-        CatalogGcLockStore::permissive_unleased(backend, budget),
+        CatalogGcLockStore::permissive_unleased(backend, run.budget),
       ),
     };
     let proof = coordinator
@@ -476,13 +515,31 @@ impl GcQueue {
           range_start: Vec::new(),
           range_end: Vec::new(),
           cfg: GcLockCfg::default(),
-          budget,
-          abort: Some(abort),
+          budget: run.budget,
+          abort: Some(run.abort),
         },
       )
       .await?;
     self.last_lock_proof = proof.clone();
-    Ok(proof)
+    let Some(proof) = proof else {
+      return Ok(GcBound::from_state(&pd.get_gc_state(ks).await?));
+    };
+    let bound = coordinator
+      .advance_gc_safe_point(
+        pd,
+        GcAdvanceReq {
+          target: proof.txn_safe_point,
+          stamp,
+          guard: &guard,
+          store: &store,
+          proof: &proof,
+          budget: run.budget,
+          abort: Some(run.abort),
+        },
+      )
+      .await?;
+    self.last_safe_point = self.last_safe_point.max(bound.gc_safe_point);
+    Ok(bound)
   }
 }
 

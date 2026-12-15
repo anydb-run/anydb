@@ -1,11 +1,13 @@
 //! GC safe points, keyspace-scoped barriers and range destruction.
 
+use core::future::ready;
 use std::{string::String, time::Instant};
 
 use anydb_base::{Error as BaseError, TimeoutBudget};
 use anydb_kv_proto::pdpb;
 use hio::sync::AbortToken;
 
+use super::lock_state::{GcAdvanceReq, GcLeaseGuard, GcLockStore};
 use crate::{
   backend::KvClient,
   error::{KvError, KvResult},
@@ -24,6 +26,19 @@ pub struct GcDestroyTask<'a> {
   pub drop_ts: u64,
   /// Logical ranges to destroy.
   pub range_li: &'a [DestroyRangePair],
+}
+
+/// Parameters for [`GcCoordinator::drain_destroy_verified`].
+#[derive(Debug, Clone, Copy)]
+pub struct GcDestroyVerifiedReq<'a> {
+  /// Commit timestamp at which the ranges became unreachable.
+  pub drop_ts: u64,
+  /// Logical ranges to destroy.
+  pub range_li: &'a [DestroyRangePair],
+  /// Shared timeout budget.
+  pub budget: TimeoutBudget,
+  /// Optional cooperative cancellation token.
+  pub abort: Option<&'a AbortToken>,
 }
 
 /// One GC barrier installed on a keyspace.
@@ -106,6 +121,15 @@ pub struct TxnSafePointAdvance {
   pub blocker_description: String,
 }
 
+/// Result of one physical GC safe-point advancement.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GcSafePointAdvance {
+  /// Physical GC safe point before the update.
+  pub old_gc_safe_point: u64,
+  /// Physical GC safe point after the update.
+  pub new_gc_safe_point: u64,
+}
+
 /// Earliest timestamp still needed by every GC participant of one keyspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct GcBound {
@@ -153,6 +177,17 @@ pub trait GcPd {
     keyspace_id: u32,
     target: u64,
   ) -> impl Future<Output = KvResult<TxnSafePointAdvance>>;
+
+  /// Advances the physical GC safe point of one keyspace.
+  fn advance_gc_safe_point(
+    &self,
+    _keyspace_id: u32,
+    _target: u64,
+  ) -> impl Future<Output = KvResult<GcSafePointAdvance>> {
+    ready(Err(KvError::RegionError(
+      "pd advance_gc_safe_point is not implemented",
+    )))
+  }
 
   /// Installs or replaces one GC barrier.
   fn set_gc_barrier(
@@ -268,6 +303,112 @@ impl GcCoordinator {
     })
   }
 
+  /// Advances the physical `gc_safe_point` of this keyspace after verifying
+  /// lease ownership, a complete full-keyspace lock proof, and the re-read
+  /// keyspace-scoped PD GC state.
+  pub async fn advance_gc_safe_point<P: GcPd, G: GcLeaseGuard, S: GcLockStore>(
+    &self,
+    pd: &P,
+    req: GcAdvanceReq<'_, G, S>,
+  ) -> KvResult<GcBound> {
+    let ks = self.keyspace.id().get();
+    if req.stamp.keyspace_id != ks || req.proof.keyspace_id != ks {
+      return Err(KvError::InvalidKeyspace("gc safe point keyspace mismatch"));
+    }
+    if req.abort.is_some_and(AbortToken::is_aborted) {
+      return Err(KvError::Base(BaseError::Canceled));
+    }
+    if let Some(kind) = req.budget.expired_kind(Instant::now()) {
+      return Err(KvError::Timeout(kind));
+    }
+    if req.target == 0 {
+      return Err(KvError::RegionError("gc target must be non-zero"));
+    }
+    if !req.proof.authorizes_gc_advance(req.stamp, req.target) {
+      return Err(KvError::RegionError(
+        "gc lock proof does not authorize physical safe point advance",
+      ));
+    }
+    verify_advance_authority(ks, &req).await?;
+
+    let pre_state = pd.get_gc_state(ks).await?;
+    if req.target > pre_state.txn_safe_point {
+      return Err(KvError::RegionError(
+        "gc target exceeds keyspace txn safe point",
+      ));
+    }
+    if req.target < pre_state.gc_safe_point {
+      return Err(KvError::RegionError(
+        "gc safe point target regresses below current keyspace safe point",
+      ));
+    }
+
+    let adv = match pd.advance_gc_safe_point(ks, req.target).await {
+      Ok(adv) => adv,
+      Err(err) => {
+        // Re-verify lease and re-query keyspace GC state after a failed/timed-out
+        // advance so lease takeover is surfaced immediately.
+        if let Err(auth_err) = verify_advance_authority(ks, &req).await
+          && auth_err.timeout_kind().is_none()
+        {
+          return Err(auth_err);
+        }
+        let _ = pd.get_gc_state(ks).await;
+        return Err(err);
+      }
+    };
+
+    if adv.new_gc_safe_point < adv.old_gc_safe_point
+      || adv.new_gc_safe_point < pre_state.gc_safe_point
+    {
+      return Err(KvError::RegionError("pd regressed physical gc safe point"));
+    }
+    if adv.new_gc_safe_point > req.proof.txn_safe_point {
+      return Err(KvError::RegionError(
+        "pd advanced gc safe point past lock proof upper bound",
+      ));
+    }
+
+    verify_advance_authority(ks, &req).await?;
+    let post_state = pd.get_gc_state(ks).await?;
+    if post_state.gc_safe_point < adv.new_gc_safe_point {
+      return Err(KvError::RegionError("pd reread gc safe point regressed"));
+    }
+    if post_state.gc_safe_point > post_state.txn_safe_point {
+      return Err(KvError::RegionError(
+        "pd gc safe point exceeds txn safe point",
+      ));
+    }
+    if post_state.gc_safe_point > req.proof.txn_safe_point {
+      return Err(KvError::RegionError(
+        "pd gc safe point exceeded lock proof upper bound",
+      ));
+    }
+    Ok(GcBound::from_state(&post_state))
+  }
+
+  /// Re-reads the keyspace's own PD GC state before authorizing range destruction.
+  pub async fn drain_destroy_verified<P: GcPd, B: KvClient>(
+    &self,
+    pd: &P,
+    backend: &B,
+    req: GcDestroyVerifiedReq<'_>,
+  ) -> KvResult<usize> {
+    let safe_point = self.current_bound(pd).await?;
+    self
+      .drain_destroy(
+        backend,
+        GcDestroyTask {
+          safe_point,
+          drop_ts: req.drop_ts,
+          range_li: req.range_li,
+        },
+        req.budget,
+        req.abort,
+      )
+      .await
+  }
+
   /// Destroys the eligible ranges once both safe points passed `drop_ts`.
   ///
   /// Every range is guarded by the keyspace choke point and sent to every live
@@ -312,4 +453,28 @@ impl GcCoordinator {
       &pd.get_gc_state(self.keyspace.id().get()).await?,
     ))
   }
+}
+
+/// Checks live `SYS_GC_LEASE` ownership and durable proof epoch consistency.
+async fn verify_advance_authority<G: GcLeaseGuard, S: GcLockStore>(
+  ks: u32,
+  req: &GcAdvanceReq<'_, G, S>,
+) -> KvResult<()> {
+  if !req.guard.verify_lease(req.stamp, req.budget).await? {
+    return Err(KvError::RegionError("gc lease lost or epoch superseded"));
+  }
+  if let Some(stored) = req.store.load_proof(ks).await? {
+    if stored.lease_epoch > req.stamp.lease_epoch {
+      return Err(KvError::RegionError("stale gc lease epoch"));
+    }
+    if stored.lease_epoch == req.stamp.lease_epoch
+      && (!stored.authorizes_gc_advance(req.stamp, req.target)
+        || stored.txn_safe_point != req.proof.txn_safe_point)
+    {
+      return Err(KvError::RegionError(
+        "stored gc lock proof does not match active proof",
+      ));
+    }
+  }
+  Ok(())
 }

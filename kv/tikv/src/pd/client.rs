@@ -1,14 +1,8 @@
 //! PD 9 member discovery, keyspace/store/region RPCs and GC barrier calls.
 
-use core::fmt::Write as _;
-use std::{
-  cell::RefCell,
-  rc::Rc,
-  string::String,
-  time::{Duration, Instant},
-};
+use std::{cell::RefCell, rc::Rc, string::String, time::Instant};
 
-use anydb_base::{KeyspaceId, TimeoutBudget, TimeoutKind};
+use anydb_base::{TimeoutBudget, TimeoutKind};
 use anydb_grpc::{GrpcChannel, GrpcReceiver, GrpcSender, H2Cfg};
 use anydb_kv_proto::{
   keyspacepb::{self, KeyspaceMeta},
@@ -19,29 +13,22 @@ use hio::time::timeout_at;
 use prost::Message;
 
 use super::{
-  gc::{GcBarrier, GcCoordinator, GcPd, GcState, TxnSafePointAdvance},
+  client_util::{
+    PD_RPC_TIMEOUT, canonical_addr, check_header, connect_channel, escape_json_str,
+    is_leader_error, is_missing_keyspace, keyspace_create_error, keyspace_scope, leader_address,
+    leader_url, request_header, rpc_budget, ts_alloc,
+  },
+  gc::{GcBarrier, GcCoordinator, GcPd, GcSafePointAdvance, GcState, TxnSafePointAdvance},
   tso::{TsoAlloc, TsoSource},
 };
 use crate::{
-  error::{
-    KEYSPACE_ALREADY_EXISTS_CODE, KEYSPACE_BODY_TOO_LARGE_CODE, KEYSPACE_BODY_TRUNCATED_CODE,
-    KEYSPACE_GC_MISMATCH_CODE, KEYSPACE_REJECTED_CODE, KvError, KvResult,
-  },
-  http::{BodyState, HttpResponse, post_json},
+  error::{KvError, KvResult},
+  http::post_json,
   keyspace::KeyspaceSource,
-  transport::parse_addr,
 };
-
-/// Deadline applied to one PD RPC or member connection attempt.
-const PD_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Number of attempts of one PD RPC before its error is returned.
 const PD_RPC_ATTEMPT_CNT: u32 = 2;
-
-/// gRPC error text PD returns when a keyspace does not exist.
-const TXT_KEYSPACE_MISSING: &str = "ErrKeyspaceNotFound";
-/// REST error text PD returns when a keyspace does not exist.
-const TXT_KEYSPACE_MISSING_HTTP: &str = "keyspace does not exist";
 
 /// One persistent TSO stream of the PD client.
 struct TsoStream {
@@ -541,6 +528,24 @@ impl GcPd for PdClient {
     })
   }
 
+  async fn advance_gc_safe_point(
+    &self,
+    keyspace_id: u32,
+    target: u64,
+  ) -> KvResult<GcSafePointAdvance> {
+    let req = pdpb::AdvanceGcSafePointRequest {
+      header: Some(request_header(self.cluster_id, &self.caller_id)),
+      keyspace_scope: Some(keyspace_scope(keyspace_id)?),
+      target,
+    };
+    let resp: pdpb::AdvanceGcSafePointResponse =
+      self.call(path::pd::ADVANCE_GC_SAFE_POINT, &req).await?;
+    Ok(GcSafePointAdvance {
+      old_gc_safe_point: resp.old_gc_safe_point,
+      new_gc_safe_point: resp.new_gc_safe_point,
+    })
+  }
+
   async fn set_gc_barrier(
     &self,
     keyspace_id: u32,
@@ -608,192 +613,7 @@ impl_pd_resp!(
   pdpb::GetAllStoresResponse,
   pdpb::GetGcStateResponse,
   pdpb::AdvanceTxnSafePointResponse,
+  pdpb::AdvanceGcSafePointResponse,
   pdpb::SetGcBarrierResponse,
   pdpb::DeleteGcBarrierResponse,
 );
-
-/// Reject out-of-range IDs before PD redirects them to the global GC state.
-fn keyspace_scope(keyspace_id: u32) -> KvResult<pdpb::KeyspaceScope> {
-  let id = KeyspaceId::new(keyspace_id)
-    .map_err(|_| KvError::InvalidKeyspace("gc keyspace id exceeds 24 bits"))?;
-  Ok(pdpb::KeyspaceScope {
-    keyspace_id: Some(id.get()),
-  })
-}
-
-/// Converts one wire timestamp into a TSO allocation.
-fn ts_alloc(ts: &pdpb::Timestamp) -> KvResult<TsoAlloc> {
-  let physical = u64::try_from(ts.physical)
-    .map_err(|_| KvError::RegionError("pd tso returned negative physical timestamp"))?;
-  let logical_end = u64::try_from(ts.logical)
-    .map_err(|_| KvError::RegionError("pd tso returned negative logical timestamp"))?;
-  Ok(TsoAlloc {
-    physical,
-    logical_end,
-    suffix_bit: ts.suffix_bit,
-  })
-}
-
-/// Classifies one non-2xx keyspace creation response. Only a stable PD code is
-/// retained, and a cut or oversized body is distinguished from a rejection.
-fn keyspace_create_error(response: HttpResponse) -> KvError {
-  let code = match response.body_state {
-    BodyState::TooLarge => KEYSPACE_BODY_TOO_LARGE_CODE,
-    BodyState::Truncated => KEYSPACE_BODY_TRUNCATED_CODE,
-    BodyState::Complete => keyspace_create_code(&response.body),
-  };
-  KvError::KeyspaceCreateRejected {
-    status: response.status,
-    code: code.into(),
-  }
-}
-
-/// Returns the stable code of one complete keyspace creation error body.
-fn keyspace_create_code(body: &str) -> &'static str {
-  if body.contains(KEYSPACE_GC_MISMATCH_CODE) {
-    return KEYSPACE_GC_MISMATCH_CODE;
-  }
-  if body.contains(KEYSPACE_ALREADY_EXISTS_CODE) || body.contains("already exists") {
-    return KEYSPACE_ALREADY_EXISTS_CODE;
-  }
-  KEYSPACE_REJECTED_CODE
-}
-
-/// Whether one PD response reports a keyspace that does not exist.
-///
-/// PD 9 answers a missing keyspace either with `EntryNotFound` or with a typed
-/// error whose text names the gRPC/REST missing-keyspace condition. Only those
-/// exact shapes map to `None`; every other rejection stays an error.
-fn is_missing_keyspace(header: Option<&pdpb::ResponseHeader>) -> bool {
-  let Some(error) = header.and_then(|header| header.error.as_ref()) else {
-    return false;
-  };
-  error.r#type == pdpb::ErrorType::EntryNotFound as i32
-    || error.message.contains(TXT_KEYSPACE_MISSING)
-    || error.message.contains(TXT_KEYSPACE_MISSING_HTTP)
-}
-
-/// Rejects a PD response that carries a non-`Ok` status.
-///
-/// PD returns business rejections in the response header, including plain
-/// `Unknown` ones. A follower redirect is a gRPC status instead, so a header
-/// error must keep its original type and message and must never trigger leader
-/// rediscovery.
-fn check_header(header: Option<&pdpb::ResponseHeader>) -> KvResult<()> {
-  let Some(error) = header.and_then(|header| header.error.as_ref()) else {
-    return Ok(());
-  };
-  if error.r#type == pdpb::ErrorType::Ok as i32 {
-    return Ok(());
-  }
-  Err(KvError::PdError {
-    error_type: error.r#type,
-    message: error.message.clone().into_boxed_str(),
-  })
-}
-
-/// Whether a failure means the current channel is no longer the PD leader.
-fn is_leader_error(error: &KvError) -> bool {
-  match error {
-    // Connection loss, `UNAVAILABLE` and a closed stream all mean the member
-    // this channel talks to can no longer serve the request.
-    KvError::Grpc(inner) => inner.is_retryable(),
-    _ => false,
-  }
-}
-
-/// Request header shared by every PD call.
-fn request_header(cluster_id: u64, caller_id: &str) -> pdpb::RequestHeader {
-  pdpb::RequestHeader {
-    cluster_id,
-    sender_id: 0,
-    caller_id: caller_id.to_owned(),
-    caller_component: String::new(),
-  }
-}
-
-/// Deadline of one PD RPC issued without a caller budget.
-fn rpc_budget() -> TimeoutBudget {
-  TimeoutBudget::new(Some(Instant::now() + PD_RPC_TIMEOUT), None, None)
-}
-
-/// Client URL of the leader carried by one `GET_MEMBERS` response.
-fn leader_address(resp: &pdpb::GetMembersResponse) -> Option<String> {
-  resp
-    .leader
-    .as_ref()
-    .and_then(|leader| leader.client_url_li.first())
-    .cloned()
-}
-
-/// Strips the scheme of one plain HTTP client URL.
-///
-/// PD reports client URLs with a scheme. TLS is not supported by this client,
-/// so an `https://` or any other explicit scheme is rejected instead of being
-/// silently downgraded to a plaintext TCP connection. A configured bare
-/// `host:port` stays valid because it names no scheme at all.
-fn leader_url(url: &str) -> KvResult<String> {
-  // A configured endpoint may be a bare `host:port`, but an explicit scheme
-  // other than plain `http` (notably `https`) must be rejected instead of
-  // being downgraded to an unencrypted TCP connection.
-  let rest = match url.split_once("://") {
-    Some(("http", rest)) => rest,
-    Some((..)) => {
-      return Err(KvError::RegionError(
-        "pd endpoint scheme must be plain http",
-      ));
-    }
-    None => url,
-  };
-  Ok(rest.trim_end_matches('/').to_owned())
-}
-
-/// Canonical `host:port` form of one endpoint.
-fn canonical_addr(addr: &str) -> KvResult<String> {
-  leader_url(addr)
-}
-
-/// Connects to one `host:port`, tolerating a client URL with a scheme.
-///
-/// Only plain HTTP is accepted: an `https://` or any other explicit scheme is
-/// rejected instead of being silently downgraded to unencrypted TCP.
-async fn connect_channel(addr: &str, cfg: H2Cfg) -> KvResult<GrpcChannel> {
-  if addr
-    .split_once("://")
-    .is_some_and(|(scheme, _)| scheme != "http")
-  {
-    return Err(KvError::RegionError(
-      "pd endpoint scheme must be plain http",
-    ));
-  }
-  let auth = parse_addr(addr)?;
-  let fut = GrpcChannel::connect(auth.host(), auth.port(), cfg);
-  match timeout_at(Instant::now() + PD_RPC_TIMEOUT, fut).await {
-    Ok(result) => result.map_err(Into::into),
-    Err(_) => Err(KvError::Timeout(TimeoutKind::Statement)),
-  }
-}
-
-/// Escapes one UTF-8 string as a JSON string literal.
-///
-/// PD API v2 only needs the name field of the keyspace creation request, so a
-/// local escaper removes the last dependency on a JSON serializer.
-fn escape_json_str(raw: &str) -> String {
-  let mut out = String::with_capacity(raw.len() + 2);
-  out.push('"');
-  for chr in raw.chars() {
-    match chr {
-      '"' => out.push_str("\\\""),
-      '\\' => out.push_str("\\\\"),
-      '\n' => out.push_str("\\n"),
-      '\r' => out.push_str("\\r"),
-      '\t' => out.push_str("\\t"),
-      chr if chr < ' ' => {
-        let _ = write!(out, "\\u{:04x}", u32::from(chr));
-      }
-      chr => out.push(chr),
-    }
-  }
-  out.push('"');
-  out
-}

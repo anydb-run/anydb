@@ -3,11 +3,11 @@
 mod support;
 use std::{error, mem, rc::Rc};
 
-use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, KeyspaceSlot, LeaseOwnerId, TenantId, TimeoutBudget};
 use anydb_catalog::{TableExtList, commit_mutation_li_at, gc_task_key, obj_key};
-use anydb_ddl::{GcDrain, GcQueue, GcTask, physical_range_li};
+use anydb_ddl::{GcAdvance, GcDrain, GcQueue, GcRun, GcTarget, GcTask, physical_range_li};
 use anydb_index::index_prefix;
-use anydb_kv::{GcCoordinator, KvClient, MutationEntry};
+use anydb_kv::{GcLockCfg, KvClient, MutationEntry};
 use anydb_kv_mock::MockTiKvClient;
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
@@ -357,24 +357,58 @@ fn open_gc_task_is_repaired_and_drained() -> TestResult {
       repaired.is_finalised(),
       "an open task must be repaired from its durable row"
     );
+    let cluster = engine.sim_cluster().expect("mock engine");
     let codec = engine.probe().keyspace.clone();
-    let coordinator = GcCoordinator::new(&codec, 0);
+    let owner = LeaseOwnerId::new([1_u8; 16]);
+    let lease = GcQueue::acquire_lease(
+      engine.probe().kv,
+      codec.id().get(),
+      owner,
+      0,
+      60_000,
+      TimeoutBudget::empty(),
+    )
+    .await?
+    .ok_or("gc lease must succeed")?;
+    let target = GcTarget::new(KeyspaceSlot::Sys, &backend);
     let abort_source = AbortSource::new();
     let abort = abort_source.token();
-    let bound = coordinator
-      .advance(
-        &engine.sim_cluster().expect("mock engine"),
-        repaired.drop_ts,
-        600,
-        TimeoutBudget::empty(),
-        Some(&abort),
-      )
-      .await?;
     // Move the queue out so no `RefMut` is held across the drain round trip.
     let mut queue = mem::take(&mut *engine.gc_queue().borrow_mut());
+    let report = queue
+      .advance_and_resolve_with_lease(
+        &target,
+        &cluster,
+        lease,
+        GcLockCfg::default(),
+        GcRun {
+          policy: GcAdvance {
+            lease_held: true,
+            candidate: repaired.drop_ts,
+            ttl: 600,
+          },
+          budget: TimeoutBudget::empty(),
+          abort: &abort,
+        },
+      )
+      .await?;
+    let proof = report.proof.ok_or("lock proof missing")?;
+    let bound = queue
+      .advance_gc_with_lease(
+        &target,
+        &cluster,
+        lease,
+        &proof,
+        GcDrain {
+          lease_held: true,
+          budget: TimeoutBudget::empty(),
+          abort: &abort,
+        },
+      )
+      .await?;
     let destroyed = queue
       .drain(
-        &coordinator,
+        &target.coordinator,
         &backend,
         bound,
         GcDrain {

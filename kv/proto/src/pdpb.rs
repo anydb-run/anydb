@@ -487,3 +487,31 @@ pub struct AdvanceTxnSafePointResponse {
   #[prost(string, tag = "4")]
   pub blocker_description: String,
 }
+
+/// Advance the physical GC safe point of a keyspace.
+#[derive(Clone, PartialEq, Message)]
+pub struct AdvanceGcSafePointRequest {
+  /// Request header.
+  #[prost(message, optional, tag = "1")]
+  pub header: Option<RequestHeader>,
+  /// Keyspace scope.
+  #[prost(message, optional, tag = "2")]
+  pub keyspace_scope: Option<KeyspaceScope>,
+  /// Requested physical GC safe point.
+  #[prost(uint64, tag = "3")]
+  pub target: u64,
+}
+
+/// Result of [`AdvanceGcSafePointRequest`].
+#[derive(Clone, PartialEq, Message)]
+pub struct AdvanceGcSafePointResponse {
+  /// Response header.
+  #[prost(message, optional, tag = "1")]
+  pub header: Option<ResponseHeader>,
+  /// Physical GC safe point before the update.
+  #[prost(uint64, tag = "2")]
+  pub old_gc_safe_point: u64,
+  /// Physical GC safe point after the update.
+  #[prost(uint64, tag = "3")]
+  pub new_gc_safe_point: u64,
+}

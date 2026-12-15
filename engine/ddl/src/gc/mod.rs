@@ -19,8 +19,8 @@ use anydb_catalog::{
   commit_mutation_li_at, gc_task_key, gc_task_prefix, is_cas_conflict, node_lease_prefix,
 };
 use anydb_kv::{
-  GcBarrier, GcCoordinator, GcLockProof, GcPd, GcState, GetReq, KvClient, KvError, MutationEntry,
-  ReadMode, ScanReq, TxnSafePointAdvance,
+  GcBarrier, GcCoordinator, GcLockProof, GcPd, GcSafePointAdvance, GcState, GetReq, KvClient,
+  KvError, MutationEntry, ReadMode, ScanReq, TxnSafePointAdvance,
 };
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_store::{index_scope_range, row_scope_range};
@@ -93,6 +93,14 @@ impl GcPd for NoGcPd {
     _keyspace_id: u32,
     _target: u64,
   ) -> anydb_kv::KvResult<TxnSafePointAdvance> {
+    Err(no_routed_pd())
+  }
+
+  async fn advance_gc_safe_point(
+    &self,
+    _keyspace_id: u32,
+    _target: u64,
+  ) -> anydb_kv::KvResult<GcSafePointAdvance> {
     Err(no_routed_pd())
   }
 
@@ -578,22 +586,21 @@ impl GcQueue {
       .advance_txn(pd, candidate, policy.ttl, budget, Some(abort))
       .await?;
     self.last_txn_safe_point = self.last_txn_safe_point.max(adv.new_txn_safe_point);
-    self
-      .resolve_after_advance(coordinator, backend, adv.new_txn_safe_point, budget, abort)
+    let drain_run = GcDrain {
+      lease_held: true,
+      budget,
+      abort,
+    };
+    let safe_point = self
+      .resolve_and_advance_gc(coordinator, pd, backend, adv.new_txn_safe_point, drain_run)
       .await?;
-    let state = pd.get_gc_state(coordinator.keyspace().id().get()).await?;
-    let safe_point = anydb_kv::GcBound::from_state(&state);
     self
       .drain_routed(
         GcRoute { target_li, pd },
         coordinator,
         backend,
         safe_point,
-        GcDrain {
-          lease_held: true,
-          budget,
-          abort,
-        },
+        drain_run,
       )
       .await
   }

@@ -544,11 +544,16 @@ fn dual_keyspace_data_gc_and_destroy_range_stay_isolated() -> TestResult {
     assert_eq!(alpha_reader.get(&key).await?, Some(b"alpha".to_vec()));
     assert_eq!(beta_reader.get(&key).await?, Some(b"beta".to_vec()));
 
-    // GC safe points are per keyspace: advancing alpha must not move beta.
+    // GC safe points are per keyspace: advancing alpha must not move beta,
+    // and txn_safe_point advancement alone leaves physical gc_safe_point at 0.
     let alpha_id = alpha.id().get();
     let beta_id = beta.id().get();
     cluster.advance_txn_safe_point(alpha_id, 500).await?;
+    assert_eq!(cluster.get_gc_state(alpha_id).await?.txn_safe_point, 500);
+    assert_eq!(cluster.get_gc_state(alpha_id).await?.gc_safe_point, 0);
+    GcPd::advance_gc_safe_point(&cluster, alpha_id, 500).await?;
     assert_eq!(cluster.get_gc_state(alpha_id).await?.gc_safe_point, 500);
+    assert_eq!(cluster.get_gc_state(beta_id).await?.txn_safe_point, 0);
     assert_eq!(cluster.get_gc_state(beta_id).await?.gc_safe_point, 0);
     assert_ne!(alpha_id, beta_id);
 

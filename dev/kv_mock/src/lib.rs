@@ -11,6 +11,7 @@ mod cluster;
 mod copr;
 mod eval;
 mod gc;
+mod gc_fault;
 mod route;
 mod route_util;
 mod txn_rpc;
@@ -31,6 +32,10 @@ use anydb_kv_proto::{cdcpb, keyspacepb::KeyspaceMeta, kvrpcpb};
 use anydb_tuple::decode_memcmp;
 pub use client::MockTiKvClient;
 pub use gc::{MockScanLockCall, MockScanLockFault, MockScanLockFaultKind};
+pub use gc_fault::{
+  MockGcAdvanceCall, MockGcAdvanceFault, MockGcAdvanceFaultKind, MockGcStateFault,
+  MockGcStateFaultKind,
+};
 use ihash::HashMap;
 use smallvec::SmallVec;
 
@@ -344,6 +349,10 @@ struct ClusterState {
   scan_lock_call_cnt: u64,
   scan_lock_log_li: Vec<MockScanLockCall>,
   scan_lock_fault_li: VecDeque<MockScanLockFault>,
+  gc_advance_call_cnt: u64,
+  gc_advance_log_li: Vec<MockGcAdvanceCall>,
+  gc_advance_fault_li: VecDeque<MockGcAdvanceFault>,
+  gc_state_fault_li: VecDeque<MockGcStateFault>,
   internal_ddl_scan_cnt: u64,
   scan_limit_li: Vec<u32>,
   one_pc_enabled: bool,
