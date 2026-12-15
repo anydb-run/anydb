@@ -2,11 +2,11 @@
 //!
 //! Every catalog mutation of the cluster is stamped with one cluster-global
 //! monotonic schema epoch published through [`anydb_catalog::schema_publish_li`].
-//! The epoch row carries no tenant or database dimension, so one sequence
+//! The epoch row carries no org or database dimension, so one sequence
 //! orders every descriptor change of the cluster and two writers can never
 //! publish the same number. A convergence wait compares the epoch of the change
 //! it published with the scalar a node reports, which makes the comparison
-//! exact: a high-version tenant can no longer mask a lagging one.
+//! exact: a high-version org can no longer mask a lagging one.
 
 use core::{
   future::Future,
@@ -44,7 +44,7 @@ impl<B: KvClient> DdlExecutor<B> {
   /// The per-database version, the cluster epoch and the diff advance in the
   /// same transaction through the catalog's single publish entry, and the
   /// epoch row is the CAS arbitration point: two schema mutations of different
-  /// databases or tenants conflict there and retry instead of publishing
+  /// databases or orgs conflict there and retry instead of publishing
   /// overlapping epochs.
   pub(super) async fn schema_mutation_li(
     &self,
@@ -57,7 +57,7 @@ impl<B: KvClient> DdlExecutor<B> {
       .backend
       .get(GetReq {
         key_li: vec![
-          schema_ver_key(meta.tenant_id.get(), meta.db_id.get()),
+          schema_ver_key(meta.org_id.get(), meta.db_id.get()),
           schema_epoch_key(),
         ],
         ts: start_ts,
@@ -72,7 +72,7 @@ impl<B: KvClient> DdlExecutor<B> {
     let epoch_raw = raw_iter.next().flatten();
     let state = SchemaVerState::decode(db_raw.as_deref(), epoch_raw.as_deref())?;
     let publish = schema_publish_li(SchemaPublishReq {
-      tenant_id: meta.tenant_id,
+      org_id: meta.org_id,
       db_id: meta.db_id,
       schema_id: meta.schema_id,
       table_id: meta.table_id,
@@ -81,7 +81,7 @@ impl<B: KvClient> DdlExecutor<B> {
       state,
     })?;
     let fence = SchemaEpoch {
-      tenant_id: meta.tenant_id,
+      org_id: meta.org_id,
       db_id: meta.db_id,
       epoch: publish.version,
     };

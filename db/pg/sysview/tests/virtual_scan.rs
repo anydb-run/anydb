@@ -1,10 +1,9 @@
-//! Virtual catalog scans: exact PG 19 columns, point lookup and tenant clamp.
+//! Virtual catalog scans: exact PG 19 columns, point lookup and org clamp.
 
 use core::num::NonZeroU32;
 
 use anydb_base::{
-  ColId, DatabaseId, OwnedDatum, RoleId, RoleScope, SchemaId, SqlType, TableId, TenantId,
-  TierPolicy,
+  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, RoleScope, SchemaId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, ConstraintMeta, ReplicaIdentity, TableMeta};
 use anydb_pg_binder::SchemaSnapshotExt;
@@ -130,7 +129,7 @@ fn pg_constraint_supports_pg17_not_null_row() {
   let mut id = ColumnMeta::new(ColId::new(1), "id", SqlType::Int8);
   id.not_null = true;
   let meta = TableMeta {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(1),
     schema_id: SchemaId::new(1),
     table_id: TableId::new(1),
@@ -158,7 +157,7 @@ fn pg_constraint_supports_pg17_not_null_row() {
     owner: RoleId::new(1),
   };
   let source = SnapshotSource::new(
-    TenantId::new(1),
+    OrgId::new(1),
     Vec::new(),
     Vec::new(),
     vec![TableSnapshot::from_meta(meta)],
@@ -167,7 +166,7 @@ fn pg_constraint_supports_pg17_not_null_row() {
   );
   let ctx = SysContext::new(session(), 1_700_000_000, 4242);
   let constraint_oid = source
-    .table_at(TenantId::new(1), DatabaseId::new(1), 0)
+    .table_at(OrgId::new(1), DatabaseId::new(1), 0)
     .expect("table")
     .meta
     .constraint_li
@@ -196,7 +195,7 @@ fn pg_constraint_supports_pg17_not_null_row() {
 fn oid_point_lookup_reads_one_object_and_never_enumerates() {
   let (source, ctx) = setup();
   let table = source
-    .table_at(TenantId::new(1), DatabaseId::new(1), 0)
+    .table_at(OrgId::new(1), DatabaseId::new(1), 0)
     .expect("first table");
   let counting = CountingSource::new(source);
   let spec = relation("pg_class").expect("pg_class");
@@ -228,7 +227,7 @@ fn name_lookup_resolves_one_table_without_enumeration() {
 fn attrelid_point_lookup_streams_only_that_table_column() {
   let (source, ctx) = setup();
   let table = source
-    .table_at(TenantId::new(1), DatabaseId::new(1), 0)
+    .table_at(OrgId::new(1), DatabaseId::new(1), 0)
     .expect("table");
   let counting = CountingSource::new(source);
   let spec = relation("pg_attribute").expect("pg_attribute");
@@ -260,7 +259,7 @@ fn predicate_extraction_keeps_only_conjunct() {
   assert_eq!(lookup.relname.as_deref(), Some("orders"));
   assert!(lookup.is_point());
   let key = lookup
-    .sys_meta_oid_key(TenantId::new(1), DatabaseId::new(1))
+    .sys_meta_oid_key(OrgId::new(1), DatabaseId::new(1))
     .expect("oid key");
   assert_eq!(key, anydb_catalog::oid_key(1, 1, 16_400));
 }
@@ -320,7 +319,7 @@ fn billing_view_applies_lazy_carry_forward() {
   ctx.now_ts = now;
   ctx.usage = UsageSnapshot {
     current_li: vec![UsageCounter {
-      tenant_id: TenantId::new(1),
+      org_id: OrgId::new(1),
       db_id: DatabaseId::new(1),
       node_id: 1,
       storage_byte: 1_000_000,
@@ -367,13 +366,13 @@ fn billing_view_applies_lazy_carry_forward() {
 #[test]
 fn session_clamp_is_unbypassable() {
   let scoped = session();
-  assert!(!scoped.admits(TenantId::new(2), DatabaseId::new(1)));
-  assert!(scoped.admits(TenantId::new(1), DatabaseId::new(1)));
-  let admin = scoped.clone().with_scope(RoleScope::TenantAdmin);
-  assert!(admin.admits(TenantId::new(1), DatabaseId::new(2)));
-  assert!(!admin.admits(TenantId::new(2), DatabaseId::new(2)));
+  assert!(!scoped.admits(OrgId::new(2), DatabaseId::new(1)));
+  assert!(scoped.admits(OrgId::new(1), DatabaseId::new(1)));
+  let admin = scoped.clone().with_scope(RoleScope::OrgAdmin);
+  assert!(admin.admits(OrgId::new(1), DatabaseId::new(2)));
+  assert!(!admin.admits(OrgId::new(2), DatabaseId::new(2)));
   let superuser = admin.clone().with_scope(RoleScope::ClusterSuperuser);
-  assert!(superuser.admits(TenantId::new(9), DatabaseId::new(9)));
+  assert!(superuser.admits(OrgId::new(9), DatabaseId::new(9)));
   assert!(scoped.reject_write("pg_class").is_err());
 }
 
@@ -533,7 +532,7 @@ fn pg_class_and_constraint_expose_views_indexes_sequences_and_fk_links() {
     .expect("fk constraint");
   let parent = source
     .table_by_name(
-      TenantId::new(1),
+      OrgId::new(1),
       DatabaseId::new(1),
       SchemaId::new(1),
       "parent",

@@ -8,7 +8,7 @@
 use core::{cell::RefCell, mem::take};
 use std::rc::Rc;
 
-use anydb_base::TenantId;
+use anydb_base::OrgId;
 use anydb_valkey_proto::{RespVersion, put_bulk, put_push_len};
 use hio_buf::LocalBufMut;
 use hio_sync::Notify;
@@ -113,8 +113,8 @@ pub struct PubSubState {
   hub: Option<Rc<RefCell<PubSubHub>>>,
   /// Client identifier used as the subscriber key of the hub.
   client_id: u64,
-  /// Tenant owning every held subscription.
-  tenant_id: TenantId,
+  /// Org owning every held subscription.
+  org_id: OrgId,
 }
 
 impl PubSubState {
@@ -129,7 +129,7 @@ impl PubSubState {
       wake: Rc::new(Notify::new()),
       hub: None,
       client_id: 0,
-      tenant_id: TenantId::new(0),
+      org_id: OrgId::new(0),
     }
   }
 
@@ -139,28 +139,21 @@ impl PubSubState {
     &self.wake
   }
 
-  /// Binds this session to its core hub under the current tenant.
+  /// Binds this session to its core hub under the current org.
   ///
-  /// Re-attaching to the same hub, client and tenant is a no-op. Any other
-  /// change deregisters the old client key first; a tenant change additionally
+  /// Re-attaching to the same hub, client and org is a no-op. Any other
+  /// change deregisters the old client key first; an org change additionally
   /// drops the held names and queued messages, so a re-authenticated session
   /// can never observe a subscription of its previous identity.
-  pub(crate) fn attach(
-    &mut self,
-    hub: &Rc<RefCell<PubSubHub>>,
-    client_id: u64,
-    tenant_id: TenantId,
-  ) {
+  pub(crate) fn attach(&mut self, hub: &Rc<RefCell<PubSubHub>>, client_id: u64, org_id: OrgId) {
     let same_hub = self.hub.as_ref().is_some_and(|old| Rc::ptr_eq(old, hub));
-    if same_hub && self.client_id == client_id && self.tenant_id == tenant_id {
+    if same_hub && self.client_id == client_id && self.org_id == org_id {
       return;
     }
     if let Some(old) = &self.hub {
-      old
-        .borrow_mut()
-        .remove_client(self.tenant_id, self.client_id);
+      old.borrow_mut().remove_client(self.org_id, self.client_id);
     }
-    if self.tenant_id != tenant_id {
+    if self.org_id != org_id {
       self.chan_li.clear();
       self.pat_li.clear();
       self.shard_li.clear();
@@ -168,7 +161,7 @@ impl PubSubState {
     }
     self.hub = Some(Rc::clone(hub));
     self.client_id = client_id;
-    self.tenant_id = tenant_id;
+    self.org_id = org_id;
     let mut hub = hub.borrow_mut();
     let sub = PubSubSub {
       client_id,
@@ -176,13 +169,13 @@ impl PubSubState {
       wake: Rc::clone(&self.wake),
     };
     for name in &self.chan_li {
-      hub.subscribe(SubKind::Chan, tenant_id, name, sub.clone());
+      hub.subscribe(SubKind::Chan, org_id, name, sub.clone());
     }
     for name in &self.pat_li {
-      hub.subscribe(SubKind::Pattern, tenant_id, name, sub.clone());
+      hub.subscribe(SubKind::Pattern, org_id, name, sub.clone());
     }
     for name in &self.shard_li {
-      hub.subscribe(SubKind::Shard, tenant_id, name, sub.clone());
+      hub.subscribe(SubKind::Shard, org_id, name, sub.clone());
     }
   }
 
@@ -222,7 +215,7 @@ impl PubSubState {
         outbox: Rc::clone(&self.outbox),
         wake: Rc::clone(&self.wake),
       };
-      hub.borrow_mut().subscribe(kind, self.tenant_id, name, sub);
+      hub.borrow_mut().subscribe(kind, self.org_id, name, sub);
     }
   }
 
@@ -237,7 +230,7 @@ impl PubSubState {
     if let Some(hub) = &self.hub {
       hub
         .borrow_mut()
-        .unsubscribe(kind, self.tenant_id, self.client_id, name);
+        .unsubscribe(kind, self.org_id, self.client_id, name);
     }
   }
 
@@ -251,7 +244,7 @@ impl PubSubState {
     if let Some(hub) = &self.hub {
       let mut hub = hub.borrow_mut();
       for name in &name_li {
-        hub.unsubscribe(kind, self.tenant_id, self.client_id, name);
+        hub.unsubscribe(kind, self.org_id, self.client_id, name);
       }
     }
     name_li
@@ -264,9 +257,7 @@ impl PubSubState {
     self.shard_li.clear();
     self.outbox.borrow_mut().clear();
     if let Some(hub) = &self.hub {
-      hub
-        .borrow_mut()
-        .remove_client(self.tenant_id, self.client_id);
+      hub.borrow_mut().remove_client(self.org_id, self.client_id);
     }
   }
 
@@ -292,7 +283,7 @@ impl Drop for PubSubState {
     if let Some(hub) = self.hub.take()
       && let Ok(mut hub) = hub.try_borrow_mut()
     {
-      hub.remove_client(self.tenant_id, self.client_id);
+      hub.remove_client(self.org_id, self.client_id);
     }
   }
 }

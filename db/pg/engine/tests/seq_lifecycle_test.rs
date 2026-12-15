@@ -7,11 +7,11 @@ mod support;
 
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, EngineKind, SchemaId, TenantId, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{DatabaseId, EngineKind, OrgId, SchemaId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::MetaKind;
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_kv_mock::MockTiKvClient;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgTenantAuth};
+use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgOrgAuth};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -23,25 +23,25 @@ const _: () = {
   let _ = pl_sql::sql::<()>;
 };
 
-const TENANT: &str = "rev07f3e3_seq_life";
+const ORG: &str = "rev07f3e3_seq_life";
 
 struct Fixture {
   engine: Rc<EngineCtx<MockTiKvClient>>,
   admin: EmbedSqlSession<MockTiKvClient>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
 }
 
-async fn login(auth: &PgTenantAuth<MockTiKvClient>, role: &str) -> Result<SessionIdentity, String> {
+async fn login(auth: &PgOrgAuth<MockTiKvClient>, role: &str) -> Result<SessionIdentity, String> {
   let abort = AbortSource::new();
   let req = EngineLoginReq {
     engine: EngineKind::Pg,
     role_name: role,
     database_name: "main_db",
-    tenant_hint: Some(TENANT),
+    org_hint: Some(ORG),
     sni_host: None,
     is_tls: false,
-    default_tenant: Some(TENANT),
+    default_org: Some(ORG),
   };
   auth
     .resolve_auth(&req, TimeoutBudget::empty(), &abort.token())
@@ -52,16 +52,16 @@ async fn login(auth: &PgTenantAuth<MockTiKvClient>, role: &str) -> Result<Sessio
 
 async fn build() -> Result<Fixture, String> {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default()).map_err(|e| e.to_string())?);
-  let (tenant, db, ..) = engine
-    .seed(TENANT, "main_db", "admin", TimeoutCeiling::default())
+  let (org, db, ..) = engine
+    .seed(ORG, "main_db", "admin", TimeoutCeiling::default())
     .await
     .map_err(|e| e.to_string())?;
-  let auth = PgTenantAuth::new(Rc::clone(&engine), 0, Some(TENANT)).map_err(|e| e.to_string())?;
+  let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(ORG)).map_err(|e| e.to_string())?;
   let admin_id = login(&auth, "admin").await?;
   Ok(Fixture {
     admin: EmbedSqlSession::new(Rc::clone(&engine), admin_id),
     engine,
-    tenant_id: tenant.tenant_id,
+    org_id: org.org_id,
     db_id: db.db_id,
   })
 }
@@ -83,12 +83,12 @@ fn drop_column_cascades_the_owned_serial_sequence() -> TestResult {
       let dir = f.engine.probe().dir.borrow();
       assert!(
         dir
-          .sequence_in(f.tenant_id, f.db_id, schema_id, "dc_t_id_seq")
+          .sequence_in(f.org_id, f.db_id, schema_id, "dc_t_id_seq")
           .is_none(),
         "DROP COLUMN must remove the sequence owned by the dropped column"
       );
       let table = dir
-        .table_in(f.tenant_id, f.db_id, schema_id, "dc_t")
+        .table_in(f.org_id, f.db_id, schema_id, "dc_t")
         .ok_or("dc_t disappeared")?;
       assert!(
         table.identity_col.is_none(),
@@ -101,7 +101,7 @@ fn drop_column_cascades_the_owned_serial_sequence() -> TestResult {
       .kv
       .list_meta_object_db_li(
         MetaKind::Sequence,
-        f.tenant_id,
+        f.org_id,
         f.db_id,
         TimeoutBudget::empty(),
       )
@@ -158,21 +158,21 @@ fn create_table_suffixes_an_existing_same_named_sequence() -> TestResult {
       .probe()
       .dir
       .borrow()
-      .table_in(f.tenant_id, f.db_id, schema_id, "iso_t")
+      .table_in(f.org_id, f.db_id, schema_id, "iso_t")
       .ok_or("iso_t missing")?
       .meta
       .table_id;
     {
       let dir = f.engine.probe().dir.borrow();
       let independent = dir
-        .sequence_in(f.tenant_id, f.db_id, schema_id, "iso_t_id_seq")
+        .sequence_in(f.org_id, f.db_id, schema_id, "iso_t_id_seq")
         .ok_or("independent sequence missing")?;
       assert!(
         independent.owned_by.is_none(),
         "the same-named independent sequence must stay independent"
       );
       let owned = dir
-        .sequence_in(f.tenant_id, f.db_id, schema_id, "iso_t_id_seq1")
+        .sequence_in(f.org_id, f.db_id, schema_id, "iso_t_id_seq1")
         .ok_or("the identity sequence must receive a numeric suffix")?;
       assert_eq!(owned.owned_by.map(|(tid, _)| tid), Some(table_id));
     }
@@ -205,7 +205,7 @@ fn alter_sequence_owned_by_validates_and_drop_requires_cascade() -> TestResult {
       .probe()
       .dir
       .borrow()
-      .table_in(f.tenant_id, f.db_id, schema_id, "ds_t")
+      .table_in(f.org_id, f.db_id, schema_id, "ds_t")
       .ok_or("ds_t missing")?
       .meta
       .table_id;
@@ -214,7 +214,7 @@ fn alter_sequence_owned_by_validates_and_drop_requires_cascade() -> TestResult {
       .probe()
       .dir
       .borrow()
-      .sequence_in(f.tenant_id, f.db_id, schema_id, "free_seq")
+      .sequence_in(f.org_id, f.db_id, schema_id, "free_seq")
       .and_then(|entry| entry.owned_by);
     assert_eq!(owned.map(|(tid, _)| tid), Some(table_id));
 
@@ -237,7 +237,7 @@ fn alter_sequence_owned_by_validates_and_drop_requires_cascade() -> TestResult {
         .probe()
         .dir
         .borrow()
-        .sequence_in(f.tenant_id, f.db_id, schema_id, "free_seq")
+        .sequence_in(f.org_id, f.db_id, schema_id, "free_seq")
         .is_some_and(|entry| entry.owned_by.is_none()),
       "OWNED BY NONE must clear the owner"
     );
@@ -255,7 +255,7 @@ fn alter_sequence_owned_by_validates_and_drop_requires_cascade() -> TestResult {
         .probe()
         .dir
         .borrow()
-        .sequence_in(f.tenant_id, f.db_id, schema_id, "free_seq")
+        .sequence_in(f.org_id, f.db_id, schema_id, "free_seq")
         .is_none(),
       "CASCADE must drop an owned sequence"
     );
@@ -279,18 +279,18 @@ fn identity_sequence_name_avoids_relations_of_the_same_name() -> TestResult {
     let dir = f.engine.probe().dir.borrow();
     assert!(
       dir
-        .sequence_in(f.tenant_id, f.db_id, schema_id, "vt_id_seq")
+        .sequence_in(f.org_id, f.db_id, schema_id, "vt_id_seq")
         .is_none(),
       "a table holding the base name must force a numeric suffix"
     );
     assert!(
       dir
-        .sequence_in(f.tenant_id, f.db_id, schema_id, "vt_id_seq1")
+        .sequence_in(f.org_id, f.db_id, schema_id, "vt_id_seq1")
         .is_none(),
       "a view holding the first suffix must force the next one"
     );
     let entry = dir
-      .sequence_in(f.tenant_id, f.db_id, schema_id, "vt_id_seq2")
+      .sequence_in(f.org_id, f.db_id, schema_id, "vt_id_seq2")
       .ok_or("the identity sequence must land on the first free name")?;
     assert!(
       entry.binds_column_auto_id,

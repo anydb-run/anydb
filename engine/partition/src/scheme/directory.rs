@@ -348,7 +348,7 @@ impl PartitionDirectory {
     if candidate.bound.is_default() {
       return self.create_default(host, parent, candidate, budget).await;
     }
-    let (default, epoch, epoch_before, tenant_id, db_id, root_table_id) = {
+    let (default, epoch, epoch_before, org_id, db_id, root_table_id) = {
       let scheme = self.scheme(parent).ok_or(Error::InvalidPartitionPath)?;
       scheme.validate_candidate(&candidate)?;
       (
@@ -357,7 +357,7 @@ impl PartitionDirectory {
           .map(|part| (part.meta.phys_table_id, part.meta.name.clone())),
         scheme.schema_epoch.saturating_add(1),
         scheme.schema_epoch,
-        scheme.tenant_id,
+        scheme.org_id,
         scheme.db_id,
         scheme.root_table_id,
       )
@@ -382,7 +382,7 @@ impl PartitionDirectory {
         PartitionCatalogReq {
           path: &path,
           state: PartitionState::Attached,
-          tenant_id,
+          org_id,
           db_id,
           root_table_id,
           schema_epoch: epoch,
@@ -415,7 +415,7 @@ impl PartitionDirectory {
         "default partition requires a default bound",
       ));
     }
-    let (bound_li, first_name, epoch, epoch_before, next_idx, tenant_id, db_id, root_table_id) = {
+    let (bound_li, first_name, epoch, epoch_before, next_idx, org_id, db_id, root_table_id) = {
       let scheme = self.scheme(parent).ok_or(Error::InvalidPartitionPath)?;
       if matches!(scheme.strategy, PartitionStrategy::Hash { .. }) {
         return Err(Error::InvalidBound("hash scheme has no default partition"));
@@ -439,7 +439,7 @@ impl PartitionDirectory {
         scheme.schema_epoch.saturating_add(1),
         scheme.schema_epoch,
         scheme.part_li.len(),
-        scheme.tenant_id,
+        scheme.org_id,
         scheme.db_id,
         scheme.root_table_id,
       )
@@ -462,7 +462,7 @@ impl PartitionDirectory {
         PartitionCatalogReq {
           path: &path,
           state: PartitionState::Attached,
-          tenant_id,
+          org_id,
           db_id,
           root_table_id,
           schema_epoch: epoch,

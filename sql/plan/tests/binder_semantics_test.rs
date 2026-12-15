@@ -3,12 +3,12 @@
 mod support;
 
 use anydb_base::{
-  DatabaseId, EngineKind, Error as BaseError, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId,
+  DatabaseId, EngineKind, Error as BaseError, OrgId, RoleId, SchemaId, ScopeId, SqlType, TableId,
 };
 use anydb_expr::{BinaryOp as PlanBinaryOp, ExprId, ExprNode};
 use anydb_plan::{
   BindContext, CatalogSnapshotView, Error, IrBinder, OFFLINE_DB_ID, OFFLINE_DB_NAME,
-  OFFLINE_TENANT_ID, PlanIr, PlanNode, RoleContext, SchemaMeta, SysCatalogProvider, TableSnapshot,
+  OFFLINE_ORG_ID, PlanIr, PlanNode, RoleContext, SchemaMeta, SysCatalogProvider, TableSnapshot,
   opt::{LocalExec, SplitterCtx, TiKvPushdownSplitter, scope_range},
 };
 use anydb_sql_dialect::{
@@ -43,7 +43,7 @@ fn table(
   col_li: &[(&str, SqlType)],
 ) -> TableSnapshot {
   shared_table(SharedTableSpec {
-    tenant_id: OFFLINE_TENANT_ID,
+    org_id: OFFLINE_ORG_ID,
     db_id: OFFLINE_DB_ID,
     schema_id,
     table_id,
@@ -130,7 +130,7 @@ fn item(expr: IrExpr) -> SelectItem {
 }
 
 fn bind<D: SqlDialect>(fixture: &Fixture, db_name: &str, stmt: &IrStmt) -> Result<PlanIr, Error> {
-  let ctx = BindContext::<D>::new(TenantId::new(1), DatabaseId::new(1), db_name, "alice");
+  let ctx = BindContext::<D>::new(OrgId::new(1), DatabaseId::new(1), db_name, "alice");
   IrBinder::<_, D>::new(&fixture.view(), ctx, RoleContext::role(RoleId::new(1))).bind(stmt)
 }
 
@@ -349,7 +349,7 @@ impl SysViewProviderSpi for TestSys {
     false
   }
 
-  fn is_tenant_scope_view(view_id: u32) -> bool {
+  fn is_org_scope_view(view_id: u32) -> bool {
     view_id == 42
   }
 
@@ -379,7 +379,7 @@ fn non_postgres_system_schema_routes_to_the_provider() {
   let fixture = Fixture::new();
   let stmt = query(vec![item(column("user"))], "user", None, Vec::new(), None);
   let ctx =
-    BindContext::<MariaDbDialect>::new(TenantId::new(1), DatabaseId::new(1), "public", "alice");
+    BindContext::<MariaDbDialect>::new(OrgId::new(1), DatabaseId::new(1), "public", "alice");
   let plan = IrBinder::<_, MariaDbDialect, TestSys>::new(
     &fixture.view(),
     ctx,
@@ -396,7 +396,7 @@ fn non_postgres_system_schema_routes_to_the_provider() {
     })
     .expect("system view scan");
   assert_eq!(scan.view_id, 42);
-  assert_eq!(scan.db_filter, None, "tenant-wide views span databases");
+  assert_eq!(scan.db_filter, None, "org-wide views span databases");
 }
 
 /// MariaDB policy with case-insensitive relation names.

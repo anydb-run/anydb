@@ -1,7 +1,7 @@
 //! Streaming information_schema cursors, epoch-cached OID maps and ACL checks.
 
 use anydb_base::{
-  ColId, DatabaseId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TenantId, TierPolicy,
+  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, DatabaseMeta, ReplicaIdentity, TableMeta};
 use anydb_plan::{SchemaMeta, TableSnapshot};
@@ -51,7 +51,7 @@ fn schema_meta(db: u64, id: u64) -> SchemaMeta {
 
 fn table_meta(db: u64, table_id: u64, name: &str, column_li: Vec<ColumnMeta>) -> TableSnapshot {
   TableSnapshot::from_meta(TableMeta {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(db),
     schema_id: SchemaId::new(db),
     table_id: TableId::new(table_id),
@@ -78,11 +78,11 @@ fn table_meta(db: u64, table_id: u64, name: &str, column_li: Vec<ColumnMeta>) ->
 
 fn session() -> SessionAuth {
   SessionAuth::database_scoped(
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(1),
     RoleId::new(10),
     "anydb",
-    "tenant_a",
+    "org_a",
     "alice",
   )
 }
@@ -99,7 +99,7 @@ fn acl_source(table_cnt: u64) -> SnapshotSource {
     })
     .collect();
   SnapshotSource::new(
-    TenantId::new(1),
+    OrgId::new(1),
     vec![db_meta(1, "anydb", 1)],
     vec![schema_meta(1, 1)],
     table_li,
@@ -121,7 +121,7 @@ fn table_privilege_needs_an_explicit_grant() {
   let mut source = acl_source(1);
   let ctx = SysContext::new(session(), 1_700_000_000, 4242);
   let table_id = source
-    .table_at(TenantId::new(1), DatabaseId::new(1), 0)
+    .table_at(OrgId::new(1), DatabaseId::new(1), 0)
     .expect("table")
     .meta
     .table_id;
@@ -152,7 +152,7 @@ fn column_privilege_uses_table_acl() {
   let mut source = acl_source(1);
   let ctx = SysContext::new(session(), 1_700_000_000, 4242);
   let table_id = source
-    .table_at(TenantId::new(1), DatabaseId::new(1), 0)
+    .table_at(OrgId::new(1), DatabaseId::new(1), 0)
     .expect("table")
     .meta
     .table_id;
@@ -181,7 +181,7 @@ fn column_privilege_uses_table_acl() {
 fn role_membership_inherits_table_grants() {
   let mut source = acl_source(1);
   let table_id = source
-    .table_at(TenantId::new(1), DatabaseId::new(1), 0)
+    .table_at(OrgId::new(1), DatabaseId::new(1), 0)
     .expect("table")
     .meta
     .table_id;

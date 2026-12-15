@@ -16,14 +16,14 @@ use std::{
 
 use anydb::{AnyDbConfig, CoreClusterRuntime, RuntimeCdcFeed};
 use anydb_base::{
-  AuthCredential, EngineKind, Error as BaseError, Result as BaseResult, RoleId, RoleScope,
-  TenantId, TimeoutCeiling, Tso,
+  AuthCredential, EngineKind, Error as BaseError, OrgId, Result as BaseResult, RoleId, RoleScope,
+  TimeoutCeiling, Tso,
 };
 use anydb_kv::KvClient;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_net::{CoreServer, ListenerCfg, NetListener, Shutdown};
+use anydb_org::{EnabledEngineSet, EngineAllocation, OrgMeta, OrgRole, OrgSnapshot};
 use anydb_runtime_mock::{MockCdcFeed, mock_cluster_runtime_with};
-use anydb_tenant::{EnabledEngineSet, EngineAllocation, TenantMeta, TenantRole, TenantSnapshot};
 use anydb_valkey_server::{
   ActiveSessionTable, CdcBatch, CdcRow, CdcRowFeed, DATA_CDC_RANGE_LI, NoopWake, PhysScope,
   ValkeyAuth, ValkeyBackend, ValkeyCdcHandle, ValkeyServer, consume_cdc_row_feed, core_cfg,
@@ -191,17 +191,17 @@ pub async fn dial(addr: SocketAddr) -> TestResult<TcpStream> {
     .await
     .map_err(io_error)
 }
-/// Builds one tenant snapshot with the given id, name and optional password.
-pub fn tenant_snapshot(tenant_id: TenantId, name: &str, password: Option<&str>) -> TenantSnapshot {
+/// Builds one org snapshot with the given id, name and optional password.
+pub fn org_snapshot(org_id: OrgId, name: &str, password: Option<&str>) -> OrgSnapshot {
   let mut enabled = EnabledEngineSet::NONE;
   enabled.insert(EngineKind::Valkey);
   let credential = match password {
     Some(pw) => AuthCredential::ValkeySha256(anydb_valkey_server::sha256(pw.as_bytes())),
     None => AuthCredential::None,
   };
-  TenantSnapshot {
-    meta: TenantMeta {
-      tenant_id,
+  OrgSnapshot {
+    meta: OrgMeta {
+      org_id,
       name: name.into(),
       timeout_ceiling: TimeoutCeiling::default(),
       max_conn: 0,
@@ -209,15 +209,15 @@ pub fn tenant_snapshot(tenant_id: TenantId, name: &str, password: Option<&str>) 
       enabled_engine_set: enabled,
     },
     commit_ts: Tso::ZERO,
-    allocation_li: vec![EngineAllocation::new(tenant_id, EngineKind::Valkey, 1, 0)],
-    role_li: vec![TenantRole {
+    allocation_li: vec![EngineAllocation::new(org_id, EngineKind::Valkey, 1, 0)],
+    role_li: vec![OrgRole {
       user_id: None,
-      tenant_id,
+      org_id,
       engine: EngineKind::Valkey,
       role_id: RoleId::new(1),
       pg_oid: 10,
       name: "default".into(),
-      scope: RoleScope::TenantAdmin,
+      scope: RoleScope::OrgAdmin,
       allowed_db_id: None,
       can_create_db: false,
       can_create_role: false,
@@ -236,8 +236,7 @@ pub fn tenant_snapshot(tenant_id: TenantId, name: &str, password: Option<&str>) 
 /// Control-plane filter of the daemon's system feed.
 pub fn is_control_change(node_id: u64, key: &[u8]) -> bool {
   decode_cancel_signal_tail(node_id, key).is_ok()
-    || anydb_tenant::parse_acl_doc_key(key)
-      .is_some_and(|(_, engine, ..)| engine == EngineKind::Valkey)
+    || anydb_org::parse_acl_doc_key(key).is_some_and(|(_, engine, ..)| engine == EngineKind::Valkey)
 }
 /// Adapter from one mock runtime feed to the shared consumer contract.
 struct TestFeed {
@@ -280,10 +279,7 @@ enum Scope {
   Pubsub,
   Script,
   Func,
-  Meta {
-    tenant_id: TenantId,
-    scope: PhysScope,
-  },
+  Meta { org_id: OrgId, scope: PhysScope },
 }
 fn open_feed(
   runtime: &SimRuntime,
@@ -310,8 +306,8 @@ fn open_feed(
       DATA_CDC_RANGE_LI[2].0.to_vec(),
       DATA_CDC_RANGE_LI[2].1.to_vec(),
     ),
-    Scope::Meta { tenant_id, scope } => {
-      let (begin, end) = meta_cdc_range(tenant_id, scope);
+    Scope::Meta { org_id, scope } => {
+      let (begin, end) = meta_cdc_range(org_id, scope);
       runtime.open_key_range_cdc(EngineKind::Valkey, Tso::new(start_ts), begin, end)
     }
   }
@@ -373,17 +369,17 @@ fn spawn_consumer(
     start_ts,
   );
   spawn_local(async move {
-    let mut opened_li: Vec<(TenantId, PhysScope)> = Vec::new();
+    let mut opened_li: Vec<(OrgId, PhysScope)> = Vec::new();
     loop {
-      for (tenant_id, scope) in cdc.blocked_scope_li() {
+      for (org_id, scope) in cdc.blocked_scope_li() {
         if !opened_li
           .iter()
-          .any(|(held_tid, held_scope)| *held_tid == tenant_id && *held_scope == scope)
+          .any(|(held_tid, held_scope)| *held_tid == org_id && *held_scope == scope)
         {
-          opened_li.push((tenant_id, scope));
+          opened_li.push((org_id, scope));
           spawn_feed(
             Rc::clone(&runtime),
-            Scope::Meta { tenant_id, scope },
+            Scope::Meta { org_id, scope },
             cdc.clone(),
             stop.clone(),
             start_ts,
@@ -415,7 +411,7 @@ pub async fn build_peer(
       .await
       .map_err(|err| BaseError::Io(io::Error::other(err.to_string())))?,
   );
-  let store = runtime.sys_tenant_store().map_err(io_error)?;
+  let store = runtime.sys_org_store().map_err(io_error)?;
   let client = runtime
     .keyspace()
     .engine(EngineKind::Valkey)
@@ -428,14 +424,14 @@ pub async fn build_peer(
     .clone();
   let auth = ValkeyAuth::with_tikv_node(16, store, u32::try_from(node_id).unwrap_or(1), core_id)
     .map_err(BaseError::from)?
-    .with_default_tenant("anydb");
+    .with_default_org("anydb");
   auth
-    .install_snapshot(tenant_snapshot(TenantId::new(1), "anydb", None))
+    .install_snapshot(org_snapshot(OrgId::new(1), "anydb", None))
     .map_err(BaseError::from)?;
   auth
-    .install_snapshot(tenant_snapshot(TenantId::new(2), "other", None))
+    .install_snapshot(org_snapshot(OrgId::new(2), "other", None))
     .map_err(BaseError::from)?;
-  // The second tenant only exists to prove a cross-tenant kill is rejected.
+  // The second org only exists to prove a cross-org kill is rejected.
   let backend = Rc::new(ValkeyBackend::from_parts_with_pd(
     client,
     codec.id(),

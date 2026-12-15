@@ -1,6 +1,6 @@
 //! Shared catalog fixture for the dictionary corpus tests.
 
-use anydb_base::{ColId, DatabaseId, RoleId, SchemaId, SqlType, TableId, TenantId};
+use anydb_base::{ColId, DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId};
 use anydb_catalog::ConstraintKind;
 use anydb_oracle_sysview::{
   DictCatalog, DictColumn, DictConstraint, DictDatabase, DictIndex, DictObject, DictObjectKind,
@@ -8,11 +8,11 @@ use anydb_oracle_sysview::{
 };
 use anydb_usage::UsageCounter;
 
-/// Tenant owning the application schemas.
-pub const TENANT: TenantId = TenantId::new(7);
-/// Second tenant used to prove cross-tenant isolation.
-pub const OTHER_TENANT: TenantId = TenantId::new(9);
-/// Pluggable database shared by both tenants.
+/// Org owning the application schemas.
+pub const ORG: OrgId = OrgId::new(7);
+/// Second org used to prove cross-org isolation.
+pub const OTHER_ORG: OrgId = OrgId::new(9);
+/// Pluggable database shared by both orgs.
 pub const DB: DatabaseId = DatabaseId::new(1);
 /// Application schema.
 pub const APP: SchemaId = SchemaId::new(10);
@@ -20,12 +20,12 @@ pub const APP: SchemaId = SchemaId::new(10);
 pub const HR: SchemaId = SchemaId::new(11);
 /// Reporting schema not granted to the application session.
 pub const REPORT: SchemaId = SchemaId::new(12);
-/// Schema of the second tenant.
+/// Schema of the second org.
 pub const SECRET: SchemaId = SchemaId::new(20);
 
 /// Session of the application schema with an explicit grant on `HR`.
 pub fn session_app() -> DictSession {
-  DictSession::new(TENANT, DB, APP, "APP").grant_schema(HR)
+  DictSession::new(ORG, DB, APP, "APP").grant_schema(HR)
 }
 
 /// Session of the application schema holding the DBA privilege.
@@ -35,12 +35,12 @@ pub fn session_app_dba() -> DictSession {
 
 /// Session of the human resources schema without extra grants.
 pub fn session_hr() -> DictSession {
-  DictSession::new(TENANT, DB, HR, "HR")
+  DictSession::new(ORG, DB, HR, "HR")
 }
 
-/// DBA session of the second tenant.
+/// DBA session of the second org.
 pub fn session_secret() -> DictSession {
-  DictSession::new(OTHER_TENANT, DB, SECRET, "SECRET").with_dba()
+  DictSession::new(OTHER_ORG, DB, SECRET, "SECRET").with_dba()
 }
 
 /// PostgreSQL numeric type modifier for one precision and scale.
@@ -49,7 +49,7 @@ fn numeric_typmod(precision: i32, scale: i32) -> i32 {
 }
 
 fn emp_table() -> DictTable {
-  DictTable::new(TENANT, DB, APP, TableId::new(1001), "EMP")
+  DictTable::new(ORG, DB, APP, TableId::new(1001), "EMP")
     .with_column(
       DictColumn::new(1, "EMPNO", SqlType::Numeric)
         .with_typmod(numeric_typmod(4, 0))
@@ -83,7 +83,7 @@ fn emp_table() -> DictTable {
 }
 
 fn dept_table() -> DictTable {
-  DictTable::new(TENANT, DB, APP, TableId::new(1002), "DEPT")
+  DictTable::new(ORG, DB, APP, TableId::new(1002), "DEPT")
     .with_column(DictColumn::new(1, "DEPTNO", SqlType::Numeric).with_typmod(numeric_typmod(4, 0)))
     .with_column(DictColumn::new(2, "DNAME", SqlType::Varchar).with_typmod(14 + 4))
     .with_constraint(
@@ -98,18 +98,18 @@ fn dept_table() -> DictTable {
 }
 
 fn job_history_table() -> DictTable {
-  DictTable::new(TENANT, DB, HR, TableId::new(1003), "JOB_HISTORY")
+  DictTable::new(ORG, DB, HR, TableId::new(1003), "JOB_HISTORY")
     .with_column(DictColumn::new(1, "EMPNO", SqlType::Numeric).with_typmod(numeric_typmod(4, 0)))
     .with_column(DictColumn::new(2, "START_DATE", SqlType::Date))
 }
 
 fn hidden_table() -> DictTable {
-  DictTable::new(OTHER_TENANT, DB, SECRET, TableId::new(2001), "HIDDEN")
+  DictTable::new(OTHER_ORG, DB, SECRET, TableId::new(2001), "HIDDEN")
     .with_column(DictColumn::new(1, "ID", SqlType::Numeric).with_typmod(numeric_typmod(4, 0)))
 }
 
 fn v_emp_view() -> DictObject {
-  DictObject::new(TENANT, DB, APP, 3001, "V_EMP", DictObjectKind::View)
+  DictObject::new(ORG, DB, APP, 3001, "V_EMP", DictObjectKind::View)
     .with_column(DictColumn::new(1, "EMPNO", SqlType::Numeric).with_typmod(numeric_typmod(4, 0)))
     .with_column(DictColumn::new(2, "ENAME", SqlType::Varchar).with_typmod(20 + 4))
     .with_source_line(1, "SELECT EMPNO, ENAME")
@@ -118,18 +118,18 @@ fn v_emp_view() -> DictObject {
 }
 
 fn v_secret_view() -> DictObject {
-  DictObject::new(TENANT, DB, REPORT, 3002, "V_SECRET", DictObjectKind::View)
+  DictObject::new(ORG, DB, REPORT, 3002, "V_SECRET", DictObjectKind::View)
     .with_column(DictColumn::new(1, "COL1", SqlType::Numeric).with_typmod(numeric_typmod(4, 0)))
     .with_source_line(1, "SELECT 1 FROM DUAL")
 }
 
 fn seq_emp() -> DictObject {
-  DictObject::new(TENANT, DB, APP, 3003, "SEQ_EMP", DictObjectKind::Sequence)
+  DictObject::new(ORG, DB, APP, 3003, "SEQ_EMP", DictObjectKind::Sequence)
     .with_sequence(DictSequence::new(1, 1_000_000, 1, 20, 42))
 }
 
 fn trg_emp() -> DictObject {
-  DictObject::new(TENANT, DB, APP, 3004, "TRG_EMP", DictObjectKind::Trigger)
+  DictObject::new(ORG, DB, APP, 3004, "TRG_EMP", DictObjectKind::Trigger)
     .with_trigger(DictTrigger {
       trigger_type: "BEFORE EACH ROW".to_owned(),
       triggering_event: "INSERT OR UPDATE".to_owned(),
@@ -158,14 +158,14 @@ pub fn usage_counter() -> UsageCounter {
   }
 }
 
-/// Builds the full two-tenant snapshot.
+/// Builds the full two-org snapshot.
 pub fn catalog() -> DictCatalog {
   let mut cat = DictCatalog::new();
   for user in [
-    DictUser::new(TENANT, Some(DB), APP, "APP"),
-    DictUser::new(TENANT, Some(DB), HR, "HR"),
-    DictUser::new(TENANT, Some(DB), REPORT, "REPORT"),
-    DictUser::new(OTHER_TENANT, Some(DB), SECRET, "SECRET"),
+    DictUser::new(ORG, Some(DB), APP, "APP"),
+    DictUser::new(ORG, Some(DB), HR, "HR"),
+    DictUser::new(ORG, Some(DB), REPORT, "REPORT"),
+    DictUser::new(OTHER_ORG, Some(DB), SECRET, "SECRET"),
   ] {
     cat.push_user(user);
   }
@@ -180,12 +180,12 @@ pub fn catalog() -> DictCatalog {
   for object in [v_emp_view(), v_secret_view(), seq_emp(), trg_emp()] {
     cat.push_object(object);
   }
-  cat.push_synonym(DictSynonym::new(TENANT, DB, APP, "EMP_SYN", "APP", "EMP").with_object_id(4001));
-  cat.push_database(DictDatabase::new(TENANT, DB, "ORCL"));
-  cat.push_database(DictDatabase::new(OTHER_TENANT, DB, "TENANT9"));
-  cat.push_usage(DictUsage::new(TENANT, DB, RoleId::new(10), usage_counter()));
+  cat.push_synonym(DictSynonym::new(ORG, DB, APP, "EMP_SYN", "APP", "EMP").with_object_id(4001));
+  cat.push_database(DictDatabase::new(ORG, DB, "ORCL"));
+  cat.push_database(DictDatabase::new(OTHER_ORG, DB, "ORG9"));
+  cat.push_usage(DictUsage::new(ORG, DB, RoleId::new(10), usage_counter()));
   cat.push_usage(DictUsage::new(
-    OTHER_TENANT,
+    OTHER_ORG,
     DB,
     RoleId::new(20),
     usage_counter(),

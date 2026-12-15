@@ -1,4 +1,4 @@
-//! Online DDL: a sharded tenant queue, `O(1)` truncate/drop, zero-rewrite
+//! Online DDL: a sharded org queue, `O(1)` truncate/drop, zero-rewrite
 //! `ADD COLUMN DEFAULT`, tiered flashback, safe-point gated range GC, and
 //! materialized-view refresh with its CDC incremental-maintenance lease.
 //!

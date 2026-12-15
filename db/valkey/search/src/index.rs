@@ -427,7 +427,7 @@ impl SearchIndex {
     let handle = Handle::Common(doc.key.to_vec());
     let scope = self.data_key.scope();
     let write = GinWriteKey::new(
-      GinDocKey::new(scope.tenant_id, scope.phys_db.database()),
+      GinDocKey::new(scope.org_id, scope.phys_db.database()),
       0,
       budget,
     );

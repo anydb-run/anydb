@@ -66,7 +66,7 @@ pub struct ForeignKeyMeta {
   pub name: LocalHipStr<'static>,
   /// PostgreSQL constraint OID (`0` when the caller has not allocated one).
   pub pg_oid: u32,
-  /// Referenced schema; the tenant and database are the owning table's.
+  /// Referenced schema; the org and database are the owning table's.
   pub ref_schema_id: SchemaId,
   /// Referenced logical table.
   pub ref_table_id: TableId,

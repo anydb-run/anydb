@@ -5,7 +5,7 @@
 
 use std::collections::BTreeSet;
 
-use anydb_base::{DatabaseId, RoleId, SchemaId, TenantId};
+use anydb_base::{DatabaseId, OrgId, RoleId, SchemaId};
 use anydb_catalog::{DatabaseMeta, MetaKind, MetaObject};
 use anydb_usage::UsageCounter;
 
@@ -159,8 +159,8 @@ impl DictObjectKind {
 /// One object-level descriptor shared by views, sequences and triggers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DictObject {
-  /// Tenant owning the object.
-  pub tenant_id: TenantId,
+  /// Org owning the object.
+  pub org_id: OrgId,
   /// Database owning the object.
   pub db_id: DatabaseId,
   /// Schema owning the object.
@@ -189,7 +189,7 @@ impl DictObject {
   /// Builds one object descriptor.
   #[must_use]
   pub fn new(
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     schema_id: SchemaId,
     object_id: u64,
@@ -197,7 +197,7 @@ impl DictObject {
     kind: DictObjectKind,
   ) -> Self {
     Self {
-      tenant_id,
+      org_id,
       db_id,
       schema_id,
       object_id,
@@ -254,7 +254,7 @@ impl DictObject {
   pub fn from_meta(object: &MetaObject, kind: MetaKind) -> Option<Self> {
     let kind = DictObjectKind::from_meta_kind(kind)?;
     Some(Self::new(
-      object.tenant_id,
+      object.org_id,
       object.db_id,
       object.schema_id,
       object.object_id,
@@ -267,8 +267,8 @@ impl DictObject {
 /// One synonym descriptor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DictSynonym {
-  /// Tenant owning the synonym.
-  pub tenant_id: TenantId,
+  /// Org owning the synonym.
+  pub org_id: OrgId,
   /// Database owning the synonym.
   pub db_id: DatabaseId,
   /// Schema owning the synonym.
@@ -289,7 +289,7 @@ impl DictSynonym {
   /// Builds one synonym descriptor.
   #[must_use]
   pub fn new(
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     schema_id: SchemaId,
     name: impl Into<String>,
@@ -297,7 +297,7 @@ impl DictSynonym {
     table_name: impl Into<String>,
   ) -> Self {
     Self {
-      tenant_id,
+      org_id,
       db_id,
       schema_id,
       object_id: 0,
@@ -326,8 +326,8 @@ impl DictSynonym {
 /// One pluggable database descriptor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DictDatabase {
-  /// Tenant owning the database.
-  pub tenant_id: TenantId,
+  /// Org owning the database.
+  pub org_id: OrgId,
   /// Database identifier.
   pub db_id: DatabaseId,
   /// Canonical database name.
@@ -339,9 +339,9 @@ pub struct DictDatabase {
 impl DictDatabase {
   /// Builds one database descriptor.
   #[must_use]
-  pub fn new(tenant_id: TenantId, db_id: DatabaseId, name: impl Into<String>) -> Self {
+  pub fn new(org_id: OrgId, db_id: DatabaseId, name: impl Into<String>) -> Self {
     Self {
-      tenant_id,
+      org_id,
       db_id,
       name: name.into(),
       open_mode: "READ WRITE",
@@ -350,16 +350,16 @@ impl DictDatabase {
 
   /// Builds a descriptor from engine database metadata.
   #[must_use]
-  pub fn from_meta(tenant_id: TenantId, meta: &DatabaseMeta) -> Self {
-    Self::new(tenant_id, meta.db_id, meta.name.to_string())
+  pub fn from_meta(org_id: OrgId, meta: &DatabaseMeta) -> Self {
+    Self::new(org_id, meta.db_id, meta.name.to_string())
   }
 }
 
 /// One metering row exposed by `DBA_ANYDB_USAGE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DictUsage {
-  /// Tenant owning the counters.
-  pub tenant_id: TenantId,
+  /// Org owning the counters.
+  pub org_id: OrgId,
   /// Database owning the counters.
   pub db_id: DatabaseId,
   /// Role or user that emitted the counters.
@@ -371,14 +371,9 @@ pub struct DictUsage {
 impl DictUsage {
   /// Builds one metering row.
   #[must_use]
-  pub fn new(
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    role_id: RoleId,
-    counter: UsageCounter,
-  ) -> Self {
+  pub fn new(org_id: OrgId, db_id: DatabaseId, role_id: RoleId, counter: UsageCounter) -> Self {
     Self {
-      tenant_id,
+      org_id,
       db_id,
       role_id,
       counter,
@@ -389,8 +384,8 @@ impl DictUsage {
 /// Authenticated caller of one dictionary scan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DictSession {
-  /// Tenant of the caller.
-  pub tenant_id: TenantId,
+  /// Org of the caller.
+  pub org_id: OrgId,
   /// Current pluggable database.
   pub db_id: DatabaseId,
   /// Caller schema, which is also the Oracle user.
@@ -407,7 +402,7 @@ impl DictSession {
   /// Builds one session identity without extra schema grants.
   #[must_use]
   pub fn new(
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     schema_id: SchemaId,
     user_name: impl Into<String>,
@@ -415,7 +410,7 @@ impl DictSession {
     let mut accessible_schema_li = BTreeSet::new();
     accessible_schema_li.insert(schema_id);
     Self {
-      tenant_id,
+      org_id,
       db_id,
       schema_id,
       user_name: user_name.into(),

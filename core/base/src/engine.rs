@@ -114,7 +114,7 @@ impl fmt::Display for EngineKind {
 /// Logical slot inside one TiKV cluster for an anydb deployment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum KeyspaceSlot {
-  /// Cluster control plane (`<prefix>_sys`): tenants, timeouts, quotas, billing rollup.
+  /// Cluster control plane (`<prefix>_sys`): orgs, timeouts, quotas, billing rollup.
   Sys,
   /// Dedicated engine data plane (`<prefix>_{pg,mariadb,oracle,valkey}`).
   Engine(EngineKind),

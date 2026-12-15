@@ -22,7 +22,7 @@ fn defaults_match_the_documented_contract() {
   assert!(cfg.on_conflict_defer_autoid);
   assert_eq!(cfg.tls_mode, TlsMode::Disabled);
   assert_eq!(cfg.autoid, AutoIdCfg::default());
-  assert_eq!(cfg.default_tenant_timeout.statement_ms, 0);
+  assert_eq!(cfg.default_org_timeout.statement_ms, 0);
 }
 
 #[test]

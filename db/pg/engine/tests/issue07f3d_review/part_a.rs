@@ -5,7 +5,7 @@ use std::{rc::Rc, str::from_utf8};
 use anydb_base::{EngineKind, RoleScope, TimeoutBudget, TimeoutCeiling};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_kv_mock::MockTiKvClient;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgTenantAuth};
+use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgOrgAuth};
 use anydb_pg_proto::{ExecOutput, PgResult, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -74,8 +74,8 @@ async fn cell_str(
 }
 
 async fn login(
-  auth: &PgTenantAuth<MockTiKvClient>,
-  tenant: &str,
+  auth: &PgOrgAuth<MockTiKvClient>,
+  org: &str,
   role: &str,
   db: &str,
 ) -> Result<anydb_engine_spi::SessionIdentity, String> {
@@ -84,10 +84,10 @@ async fn login(
     engine: EngineKind::Pg,
     role_name: role,
     database_name: db,
-    tenant_hint: Some(tenant),
+    org_hint: Some(org),
     sni_host: None,
     is_tls: false,
-    default_tenant: Some(tenant),
+    default_org: Some(org),
   };
   auth
     .resolve_auth(&req, TimeoutBudget::empty(), &abort.token())
@@ -98,24 +98,24 @@ async fn login(
 
 struct Fixture {
   engine: Rc<EngineCtx<MockTiKvClient>>,
-  auth: PgTenantAuth<MockTiKvClient>,
+  auth: PgOrgAuth<MockTiKvClient>,
   admin: EmbedSqlSession<MockTiKvClient>,
-  tenant_id: anydb_base::TenantId,
+  org_id: anydb_base::OrgId,
 }
 
 async fn build() -> Result<Fixture, String> {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default()).map_err(|e| e.to_string())?);
-  let (tenant, ..) = engine
+  let (org, ..) = engine
     .seed("review", "main_db", "admin", TimeoutCeiling::default())
     .await
     .map_err(|e| e.to_string())?;
-  let auth = PgTenantAuth::new(Rc::clone(&engine), 0, Some("review")).map_err(|e| e.to_string())?;
+  let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some("review")).map_err(|e| e.to_string())?;
   let admin_id = login(&auth, "review", "admin", "main_db").await?;
   Ok(Fixture {
     engine: Rc::clone(&engine),
     auth,
     admin: EmbedSqlSession::new(engine, admin_id),
-    tenant_id: tenant.tenant_id,
+    org_id: org.org_id,
   })
 }
 
@@ -134,14 +134,9 @@ fn password_literals_never_flip_role_attributes() -> TestResult {
       "ALTER ROLE victim PASSWORD 'superuser bypassrls login';",
     )
     .await?;
-    let store = f.engine.tenant_store().map_err(|e| e.to_string())?;
+    let store = f.engine.org_store().map_err(|e| e.to_string())?;
     let role = store
-      .get_role_by_name(
-        f.tenant_id,
-        EngineKind::Pg,
-        "victim",
-        TimeoutBudget::empty(),
-      )
+      .get_role_by_name(f.org_id, EngineKind::Pg, "victim", TimeoutBudget::empty())
       .await
       .map_err(|e| e.to_string())?
       .ok_or_else(|| String::from("victim role missing"))?;
@@ -154,7 +149,7 @@ fn password_literals_never_flip_role_attributes() -> TestResult {
 }
 
 #[test]
-fn database_grant_requires_owner_or_tenant_admin() -> TestResult {
+fn database_grant_requires_owner_or_org_admin() -> TestResult {
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(async {
     let mut f = build().await?;
@@ -302,7 +297,7 @@ fn template_clone_remaps_enum_and_policy_state() -> TestResult {
       .probe()
       .dir
       .borrow()
-      .table(tpl.tenant_id, tpl.db_id, "mood_log")
+      .table(tpl.org_id, tpl.db_id, "mood_log")
       .cloned()
       .ok_or_else(|| String::from("source table missing"))?;
     exec_all(&mut f.admin, "CREATE DATABASE clone_db TEMPLATE tpl_db;").await?;
@@ -319,7 +314,7 @@ fn template_clone_remaps_enum_and_policy_state() -> TestResult {
       .probe()
       .dir
       .borrow()
-      .table(clone.tenant_id, clone.db_id, "mood_log")
+      .table(clone.org_id, clone.db_id, "mood_log")
       .cloned()
       .ok_or_else(|| String::from("cloned table missing"))?;
     assert_ne!(clone_meta.meta.table_id, src_meta.meta.table_id);
@@ -335,7 +330,7 @@ fn template_clone_remaps_enum_and_policy_state() -> TestResult {
       .probe()
       .dir
       .borrow()
-      .enum_by_oid(clone.tenant_id, clone.db_id, enum_oid)
+      .enum_by_oid(clone.org_id, clone.db_id, enum_oid)
       .map(|item| item.pg_oid);
     assert_eq!(cloned_enum, Some(enum_oid));
     // Row-security policies are persisted and registered in Tier-2, with the
@@ -345,7 +340,7 @@ fn template_clone_remaps_enum_and_policy_state() -> TestResult {
       .probe()
       .dir
       .borrow()
-      .table(clone.tenant_id, clone.db_id, "policy_tbl")
+      .table(clone.org_id, clone.db_id, "policy_tbl")
       .cloned()
       .ok_or_else(|| String::from("cloned policy table missing"))?;
     assert_eq!(policy_tbl.policy_li.len(), 1);
@@ -355,7 +350,7 @@ fn template_clone_remaps_enum_and_policy_state() -> TestResult {
       .probe()
       .kv
       .list_policy_li(
-        clone.tenant_id,
+        clone.org_id,
         clone.db_id,
         policy_tbl.meta.schema_id,
         TimeoutBudget::empty(),

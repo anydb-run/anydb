@@ -1,6 +1,6 @@
 //! `r4e3c` binder tests for `aclexplode`, composite field splits, and `FROM`/`LATERAL` SRF.
 
-use anydb_base::{DatabaseId, RoleId, SqlType, TenantId};
+use anydb_base::{DatabaseId, OrgId, RoleId, SqlType};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{
   BindContext, Error, OFFLINE_DB_NAME, PlanIr, PlanNode, RoleContext, SchemaSnapshot,
@@ -10,12 +10,8 @@ use anydb_sql_dialect::PgDialect;
 
 fn bind_plain(sql: &str) -> Result<PlanIr, Error> {
   let snapshot = SchemaSnapshot::from_ddl("CREATE TABLE public.t (id int4 PRIMARY KEY);")?;
-  let ctx = BindContext::<PgDialect>::new(
-    TenantId::new(1),
-    DatabaseId::new(1),
-    OFFLINE_DB_NAME,
-    "admin",
-  );
+  let ctx =
+    BindContext::<PgDialect>::new(OrgId::new(1), DatabaseId::new(1), OFFLINE_DB_NAME, "admin");
   let role = RoleContext::role(RoleId::new(10));
   bind_sql(&snapshot, ctx, role, sql)
 }

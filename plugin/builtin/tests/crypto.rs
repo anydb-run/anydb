@@ -3,7 +3,7 @@
 #![cfg(any(feature = "pgcrypto", feature = "uuid_ossp"))]
 
 #[cfg(feature = "uuid_ossp")]
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_base::{OwnedDatum, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE};
 #[cfg(feature = "pgcrypto")]
 use anydb_plugin::PgCryptoPlugin;
@@ -575,10 +575,10 @@ fn uuid_and_pgcrypto_plugin_are_usable_together() {
 fn uuid_v1_clock_state_is_isolated_per_scope_and_bounded() {
   let mut registry = PluginRegistry::new();
   registry.register_builtin(&UuidOsspPlugin);
-  let scope_a = PluginScope::with_gen(TenantId::new(101), DatabaseId::new(1), 1);
-  let scope_b = PluginScope::with_gen(TenantId::new(102), DatabaseId::new(1), 1);
-  let scope_a_rebuilt = PluginScope::with_gen(TenantId::new(101), DatabaseId::new(1), 2);
-  clear_uuid_v1_db(TenantId::new(101), DatabaseId::new(1));
+  let scope_a = PluginScope::with_gen(OrgId::new(101), DatabaseId::new(1), 1);
+  let scope_b = PluginScope::with_gen(OrgId::new(102), DatabaseId::new(1), 1);
+  let scope_a_rebuilt = PluginScope::with_gen(OrgId::new(101), DatabaseId::new(1), 2);
+  clear_uuid_v1_db(OrgId::new(101), DatabaseId::new(1));
   clear_uuid_v1_scope(scope_b);
 
   for scope in [scope_a, scope_b, scope_a_rebuilt] {
@@ -624,11 +624,11 @@ fn uuid_v1_clock_state_is_isolated_per_scope_and_bounded() {
       .unwrap(),
   );
 
-  // Distinct random nodes across tenants and database generations.
+  // Distinct random nodes across orgs and database generations.
   assert_ne!(node_a0, node_b0);
   assert_ne!(node_a0, node_r0);
 
-  // Hammer tenant A in a tight loop: tenant B's node and clock sequence must stay untouched.
+  // Hammer org A in a tight loop: org B's node and clock sequence must stay untouched.
   for _ in 0..200 {
     let (_seq, node) = extract(
       registry
@@ -649,7 +649,7 @@ fn uuid_v1_clock_state_is_isolated_per_scope_and_bounded() {
   assert_eq!(node_b1, node_b0);
   assert!(
     seq_b1 == seq_b0 || seq_b1 == ((seq_b0.wrapping_add(1)) & 0x3fff),
-    "tenant A churn must not advance tenant B clock_seq (seq_a0={seq_a0}, seq_b0={seq_b0}, seq_b1={seq_b1})"
+    "org A churn must not advance org B clock_seq (seq_a0={seq_a0}, seq_b0={seq_b0}, seq_b1={seq_b1})"
   );
 
   // Drop extension with host clears scope V1_STATE.
@@ -665,11 +665,11 @@ fn uuid_v1_clock_state_is_isolated_per_scope_and_bounded() {
     .resolve_func_in(scope_a, "uuid_generate_v1", 0)
     .expect("uuid_generate_v1 registered");
   for idx in 1_u64..=200 {
-    let sc = PluginScope::with_gen(TenantId::new(200 + idx), DatabaseId::new(1), idx);
+    let sc = PluginScope::with_gen(OrgId::new(200 + idx), DatabaseId::new(1), idx);
     let mut host = LocalPluginCallCtx::default().with_scope(sc);
     let _ = v1_fn.eval_scalar(&[], &mut host).unwrap();
     assert!(uuid_v1_scope_cnt() <= 16);
   }
   set_uuid_v1_max_scope_cnt(512);
-  clear_uuid_v1_db(TenantId::new(101), DatabaseId::new(1));
+  clear_uuid_v1_db(OrgId::new(101), DatabaseId::new(1));
 }

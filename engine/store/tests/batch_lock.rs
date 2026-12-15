@@ -3,8 +3,8 @@
 use core::slice::from_ref;
 
 use anydb_base::{
-  ColId, DatabaseId, LockStrength, LockWait, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType,
-  TableId, TenantId, TierPolicy, TimeoutKind,
+  ColId, DatabaseId, LockStrength, LockWait, OrgId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType,
+  TableId, TierPolicy, TimeoutKind,
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_index::Handle;
@@ -16,7 +16,7 @@ type TestResult = Result<(), Error>;
 
 fn table_meta(scope: Option<u64>) -> TableMeta {
   TableMeta {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(2),
     schema_id: SchemaId::new(3),
     table_id: TableId::new(4),

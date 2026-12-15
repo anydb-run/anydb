@@ -15,7 +15,7 @@ use std::{
   rc::Rc,
 };
 
-use anydb_base::{BoundedLru, DatabaseId, TableId, TenantId};
+use anydb_base::{BoundedLru, DatabaseId, OrgId, TableId};
 use hipstr::LocalHipStr;
 use ihash::HashMap;
 
@@ -59,8 +59,8 @@ pub enum CatalogInvalidation {
   },
   /// One table descriptor changed.
   Table {
-    /// Tenant identifier.
-    tenant_id: u64,
+    /// Org identifier.
+    org_id: u64,
     /// Database identifier.
     db_id: u64,
     /// Schema identifier.
@@ -72,8 +72,8 @@ pub enum CatalogInvalidation {
   },
   /// One schema and every object below it changed.
   Schema {
-    /// Tenant identifier.
-    tenant_id: u64,
+    /// Org identifier.
+    org_id: u64,
     /// Database identifier.
     db_id: u64,
     /// Schema identifier.
@@ -81,19 +81,19 @@ pub enum CatalogInvalidation {
   },
   /// One database and every object below it changed.
   Database {
-    /// Tenant identifier.
-    tenant_id: u64,
+    /// Org identifier.
+    org_id: u64,
     /// Database identifier.
     db_id: u64,
   },
-  /// Tenant control-plane identity changed.
+  /// Org control-plane identity changed.
   ///
   /// A role, membership or database row change is visible to every SQL worker
-  /// core, so a sibling core that already cached this tenant must drop its
+  /// core, so a sibling core that already cached this org must drop its
   /// descriptors even though the issuing core never touches it directly.
-  Tenant {
-    /// Tenant identifier.
-    tenant_id: u64,
+  Org {
+    /// Org identifier.
+    org_id: u64,
   },
 }
 
@@ -103,18 +103,18 @@ impl CatalogInvalidation {
   pub fn table_key(self) -> Option<TableKey> {
     match self {
       Self::Table {
-        tenant_id,
+        org_id,
         db_id,
         schema_id,
         table_id,
         ..
       } => Some(TableKey {
-        tenant_id,
+        org_id,
         db_id,
         schema_id,
         table_id,
       }),
-      Self::All { .. } | Self::Schema { .. } | Self::Database { .. } | Self::Tenant { .. } => None,
+      Self::All { .. } | Self::Schema { .. } | Self::Database { .. } | Self::Org { .. } => None,
     }
   }
 
@@ -122,7 +122,7 @@ impl CatalogInvalidation {
   #[inline]
   pub fn from_table(key: TableKey, new_epoch: u64) -> Self {
     Self::Table {
-      tenant_id: key.tenant_id,
+      org_id: key.org_id,
       db_id: key.db_id,
       schema_id: key.schema_id,
       table_id: key.table_id,
@@ -132,9 +132,9 @@ impl CatalogInvalidation {
 
   /// Builds a message for one schema.
   #[inline]
-  pub fn schema(tenant_id: u64, db_id: u64, schema_id: u64) -> Self {
+  pub fn schema(org_id: u64, db_id: u64, schema_id: u64) -> Self {
     Self::Schema {
-      tenant_id,
+      org_id,
       db_id,
       schema_id,
     }
@@ -142,14 +142,14 @@ impl CatalogInvalidation {
 
   /// Builds a message for one database.
   #[inline]
-  pub fn database(tenant_id: u64, db_id: u64) -> Self {
-    Self::Database { tenant_id, db_id }
+  pub fn database(org_id: u64, db_id: u64) -> Self {
+    Self::Database { org_id, db_id }
   }
 
-  /// Builds a message for one tenant control-plane change.
+  /// Builds a message for one org control-plane change.
   #[inline]
-  pub fn tenant(tenant_id: u64) -> Self {
-    Self::Tenant { tenant_id }
+  pub fn org(org_id: u64) -> Self {
+    Self::Org { org_id }
   }
 
   /// Whether this message clears the whole cache.
@@ -176,10 +176,10 @@ type NameMap = HashMap<NameScope, NameSlot>;
 ///
 /// A drop must fence a cold load that started before it even when the cache
 /// held no entry for that scope, so the floor is tracked per scope instead of
-/// raising one global floor that would evict unrelated tenants.
+/// raising one global floor that would evict unrelated orgs.
 #[derive(Default)]
 struct ScopeFloor {
-  tenant: HashMap<u64, u64>,
+  org: HashMap<u64, u64>,
   db: HashMap<(u64, u64), u64>,
   schema: HashMap<NameScope, u64>,
   table: HashMap<(u64, u64, u64), u64>,
@@ -188,17 +188,17 @@ struct ScopeFloor {
 impl ScopeFloor {
   #[inline]
   fn is_empty(&self) -> bool {
-    self.tenant.is_empty() && self.db.is_empty() && self.schema.is_empty() && self.table.is_empty()
+    self.org.is_empty() && self.db.is_empty() && self.schema.is_empty() && self.table.is_empty()
   }
 
   #[inline]
   fn len(&self) -> usize {
-    self.tenant.len() + self.db.len() + self.schema.len() + self.table.len()
+    self.org.len() + self.db.len() + self.schema.len() + self.table.len()
   }
 
   #[inline]
   fn clear(&mut self) {
-    self.tenant.clear();
+    self.org.clear();
     self.db.clear();
     self.schema.clear();
     self.table.clear();
@@ -206,29 +206,25 @@ impl ScopeFloor {
 
   /// Highest floor of every scope that contains `key`.
   fn floor(&self, key: TableKey) -> u64 {
-    let tenant = self.tenant.get(&key.tenant_id).copied().unwrap_or(0);
-    let db = self
-      .db
-      .get(&(key.tenant_id, key.db_id))
-      .copied()
-      .unwrap_or(0);
+    let org = self.org.get(&key.org_id).copied().unwrap_or(0);
+    let db = self.db.get(&(key.org_id, key.db_id)).copied().unwrap_or(0);
     let schema = self
       .schema
-      .get(&(key.tenant_id, key.db_id, key.schema_id))
+      .get(&(key.org_id, key.db_id, key.schema_id))
       .copied()
       .unwrap_or(0);
     let table = self
       .table
-      .get(&(key.tenant_id, key.db_id, key.table_id))
+      .get(&(key.org_id, key.db_id, key.table_id))
       .copied()
       .unwrap_or(0);
-    tenant.max(db).max(schema).max(table)
+    org.max(db).max(schema).max(table)
   }
 }
 
 /// One dropped scope whose cold loads must be fenced.
 enum FenceScope {
-  Tenant(u64),
+  Org(u64),
   Db(u64, u64),
   Schema(u64, u64, u64),
   Table(u64, u64, u64),
@@ -293,13 +289,13 @@ impl CatalogCache {
     self.entry.get(&key)
   }
 
-  /// Reads one `(tenant, db, schema, name)` hint.
+  /// Reads one `(org, db, schema, name)` hint.
   ///
   /// `None` means the name was never resolved, `Some(None)` is a negative
   /// cache hit and `Some(Some(id))` is a resolved table identifier.
   pub fn name_lookup(
     &self,
-    tenant_id: u64,
+    org_id: u64,
     db_id: u64,
     schema_id: u64,
     name: &str,
@@ -307,20 +303,20 @@ impl CatalogCache {
     self
       .name_map
       .borrow()
-      .get(&(tenant_id, db_id, schema_id))
+      .get(&(org_id, db_id, schema_id))
       .and_then(|slot| slot.get(name).copied())
   }
 
   /// Remembers one resolved table name.
   pub fn name_remember(
     &self,
-    tenant_id: u64,
+    org_id: u64,
     db_id: u64,
     schema_id: u64,
     name: &str,
     table_id: TableId,
   ) {
-    self.insert_name(tenant_id, db_id, schema_id, name, Some(table_id));
+    self.insert_name(org_id, db_id, schema_id, name, Some(table_id));
   }
 
   /// Remembers one resolved table name only when no invalidation intervened.
@@ -342,8 +338,8 @@ impl CatalogCache {
   }
 
   /// Remembers that one table name does not exist.
-  pub fn name_remember_absent(&self, tenant_id: u64, db_id: u64, schema_id: u64, name: &str) {
-    self.insert_name(tenant_id, db_id, schema_id, name, None);
+  pub fn name_remember_absent(&self, org_id: u64, db_id: u64, schema_id: u64, name: &str) {
+    self.insert_name(org_id, db_id, schema_id, name, None);
   }
 
   /// Remembers one absent table name only when no invalidation intervened.
@@ -369,11 +365,11 @@ impl CatalogCache {
   }
 
   /// Drops the name hints of one schema.
-  fn forget_name_schema(&self, tenant_id: u64, db_id: u64, schema_id: u64) {
+  fn forget_name_schema(&self, org_id: u64, db_id: u64, schema_id: u64) {
     let removed = self
       .name_map
       .borrow_mut()
-      .remove(&(tenant_id, db_id, schema_id))
+      .remove(&(org_id, db_id, schema_id))
       .map_or(0, |slot| slot.len());
     self
       .name_cnt
@@ -382,11 +378,11 @@ impl CatalogCache {
   }
 
   /// Drops the name hints of one database.
-  fn forget_name_db(&self, tenant_id: u64, db_id: u64) {
+  fn forget_name_db(&self, org_id: u64, db_id: u64) {
     let mut map = self.name_map.borrow_mut();
     let mut dropped = 0_usize;
-    map.retain(|(tenant, db, _), slot| {
-      if *tenant == tenant_id && *db == db_id {
+    map.retain(|(org, db, _), slot| {
+      if *org == org_id && *db == db_id {
         dropped = dropped.saturating_add(slot.len());
         return false;
       }
@@ -404,16 +400,16 @@ impl CatalogCache {
   /// drop is observed, and every negative hint is dropped because a renamed
   /// table may claim a name that was previously absent. Hints of sibling
   /// tables stay resident.
-  fn forget_name_table(&self, tenant_id: u64, db_id: u64, schema_id: u64, table_id: u64) {
+  fn forget_name_table(&self, org_id: u64, db_id: u64, schema_id: u64, table_id: u64) {
     let mut map = self.name_map.borrow_mut();
-    let Some(slot) = map.get_mut(&(tenant_id, db_id, schema_id)) else {
+    let Some(slot) = map.get_mut(&(org_id, db_id, schema_id)) else {
       return;
     };
     let before = slot.len();
     slot.retain(|_, hint| hint.is_some_and(|id| id.get() != table_id));
     let dropped = before.saturating_sub(slot.len());
     if slot.is_empty() {
-      map.remove(&(tenant_id, db_id, schema_id));
+      map.remove(&(org_id, db_id, schema_id));
     }
     self
       .name_cnt
@@ -424,21 +420,21 @@ impl CatalogCache {
   /// Bounded lazy insert of one name hint.
   fn insert_name(
     &self,
-    tenant_id: u64,
+    org_id: u64,
     db_id: u64,
     schema_id: u64,
     name: &str,
     table_id: Option<TableId>,
   ) {
     let mut map = self.name_map.borrow_mut();
-    let slot = map.entry((tenant_id, db_id, schema_id)).or_default();
+    let slot = map.entry((org_id, db_id, schema_id)).or_default();
     let fresh = !slot.contains_key(name);
     if fresh && self.name_cnt.get() >= self.name_cap {
       map.clear();
       self.name_cnt.set(0);
       self.name_gen.set(self.name_gen.get().saturating_add(1));
     }
-    let slot = map.entry((tenant_id, db_id, schema_id)).or_default();
+    let slot = map.entry((org_id, db_id, schema_id)).or_default();
     let previous = slot.insert(LocalHipStr::from(name), table_id);
     if previous.is_none() {
       self.name_cnt.set(self.name_cnt.get().saturating_add(1));
@@ -450,10 +446,10 @@ impl CatalogCache {
   /// A committed DDL write makes both a positive and a negative hint stale;
   /// advancing the generation also rejects a hint remembered by an in-flight
   /// scan that started before the write.
-  pub fn name_forget(&self, tenant_id: u64, db_id: u64, schema_id: u64, name: &str) -> bool {
+  pub fn name_forget(&self, org_id: u64, db_id: u64, schema_id: u64, name: &str) -> bool {
     let mut map = self.name_map.borrow_mut();
     let removed = map
-      .get_mut(&(tenant_id, db_id, schema_id))
+      .get_mut(&(org_id, db_id, schema_id))
       .and_then(|slot| slot.remove(name))
       .is_some();
     if removed {
@@ -497,7 +493,7 @@ impl CatalogCache {
     meta: TableMeta,
     ext_li: TableExtList,
   ) -> Option<(TableKey, Rc<CachedTable>)> {
-    let key = TableKey::new(meta.tenant_id, meta.db_id, meta.schema_id, meta.table_id);
+    let key = TableKey::new(meta.org_id, meta.db_id, meta.schema_id, meta.table_id);
     self
       .entry
       .insert(key, Rc::new(CachedTable::new(meta, ext_li)))
@@ -515,7 +511,7 @@ impl CatalogCache {
     ext_li: TableExtList,
     observed: u64,
   ) -> bool {
-    let key = TableKey::new(meta.tenant_id, meta.db_id, meta.schema_id, meta.table_id);
+    let key = TableKey::new(meta.org_id, meta.db_id, meta.schema_id, meta.table_id);
     if self.observed_epoch(key) != observed {
       return false;
     }
@@ -531,7 +527,7 @@ impl CatalogCache {
   /// entry and one descriptor clone instead of two of each.
   pub fn put_rc_if_fresh(&self, cached: Rc<CachedTable>, observed: u64) -> bool {
     let key = TableKey::new(
-      cached.meta.tenant_id,
+      cached.meta.org_id,
       cached.meta.db_id,
       cached.meta.schema_id,
       cached.meta.table_id,
@@ -555,7 +551,7 @@ impl CatalogCache {
     // Advance even on a miss so an in-flight cache load that observed the old
     // watermark cannot write stale metadata back after the removal.
     self.advance_key(key);
-    self.forget_name_table(key.tenant_id, key.db_id, key.schema_id, key.table_id);
+    self.forget_name_table(key.org_id, key.db_id, key.schema_id, key.table_id);
     removed
   }
 
@@ -592,50 +588,50 @@ impl CatalogCache {
         None
       }
       CatalogInvalidation::Table {
-        tenant_id,
+        org_id,
         db_id,
         schema_id,
         table_id,
         ..
       } => {
         let key = TableKey {
-          tenant_id,
+          org_id,
           db_id,
           schema_id,
           table_id,
         };
         let removed = self.entry.remove(&key);
         self.advance_key_to(key);
-        self.forget_name_table(tenant_id, db_id, schema_id, table_id);
+        self.forget_name_table(org_id, db_id, schema_id, table_id);
         removed
       }
       CatalogInvalidation::Schema {
-        tenant_id,
+        org_id,
         db_id,
         schema_id,
       } => {
-        self.remove_schema(tenant_id, db_id, schema_id);
+        self.remove_schema(org_id, db_id, schema_id);
         None
       }
-      CatalogInvalidation::Database { tenant_id, db_id } => {
-        self.remove_db(tenant_id, db_id);
+      CatalogInvalidation::Database { org_id, db_id } => {
+        self.remove_db(org_id, db_id);
         None
       }
-      CatalogInvalidation::Tenant { tenant_id } => {
-        let _ = self.remove_tenant(tenant_id);
+      CatalogInvalidation::Org { org_id } => {
+        let _ = self.remove_org(org_id);
         None
       }
     }
   }
 
   /// Drops every table of one schema and returns the evicted count.
-  pub fn remove_schema(&self, tenant_id: u64, db_id: u64, schema_id: u64) -> usize {
-    self.fence_scope(FenceScope::Schema(tenant_id, db_id, schema_id));
-    self.forget_name_schema(tenant_id, db_id, schema_id);
+  pub fn remove_schema(&self, org_id: u64, db_id: u64, schema_id: u64) -> usize {
+    self.fence_scope(FenceScope::Schema(org_id, db_id, schema_id));
+    self.forget_name_schema(org_id, db_id, schema_id);
     self
       .entry
       .remove_where(|key, _| {
-        key.tenant_id == tenant_id && key.db_id == db_id && key.schema_id == schema_id
+        key.org_id == org_id && key.db_id == db_id && key.schema_id == schema_id
       })
       .len()
   }
@@ -645,27 +641,24 @@ impl CatalogCache {
   /// The database floor advances before any entry is removed, so a cold load
   /// that read the database before the delete can never write the stale table
   /// back while sibling databases keep their cache and name hints.
-  pub fn remove_db(&self, tenant_id: u64, db_id: u64) -> usize {
-    self.fence_scope(FenceScope::Db(tenant_id, db_id));
-    self.forget_name_db(tenant_id, db_id);
+  pub fn remove_db(&self, org_id: u64, db_id: u64) -> usize {
+    self.fence_scope(FenceScope::Db(org_id, db_id));
+    self.forget_name_db(org_id, db_id);
     self
       .entry
-      .remove_where(|key, _| key.tenant_id == tenant_id && key.db_id == db_id)
+      .remove_where(|key, _| key.org_id == org_id && key.db_id == db_id)
       .len()
   }
 
-  /// Drops every cached table and name hint of one tenant.
+  /// Drops every cached table and name hint of one org.
   ///
-  /// A tenant control-plane change must not clear sibling tenants: the cache is
-  /// partitioned by tenant id, so only that tenant's entries and hints are
-  /// removed while that tenant's floor still rejects a concurrent stale load.
-  pub fn remove_tenant(&self, tenant_id: u64) -> usize {
-    self.fence_scope(FenceScope::Tenant(tenant_id));
-    self.forget_name_db_tenant(tenant_id);
-    self
-      .entry
-      .remove_where(|key, _| key.tenant_id == tenant_id)
-      .len()
+  /// An org control-plane change must not clear sibling orgs: the cache is
+  /// partitioned by org id, so only that org's entries and hints are
+  /// removed while that org's floor still rejects a concurrent stale load.
+  pub fn remove_org(&self, org_id: u64) -> usize {
+    self.fence_scope(FenceScope::Org(org_id));
+    self.forget_name_db_org(org_id);
+    self.entry.remove_where(|key, _| key.org_id == org_id).len()
   }
 
   /// Drops every cached schema entry of one table and returns the evicted count.
@@ -673,34 +666,23 @@ impl CatalogCache {
   /// A partition change addresses the table without naming its schema, so every
   /// schema entry is swept while one table floor advances. A cold load that read
   /// the table before the delete therefore cannot write it back.
-  pub fn remove_table_id(
-    &self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    table_id: TableId,
-  ) -> usize {
-    self.fence_scope(FenceScope::Table(
-      tenant_id.get(),
-      db_id.get(),
-      table_id.get(),
-    ));
-    self.forget_name_all_of_table(tenant_id.get(), db_id.get(), table_id.get());
+  pub fn remove_table_id(&self, org_id: OrgId, db_id: DatabaseId, table_id: TableId) -> usize {
+    self.fence_scope(FenceScope::Table(org_id.get(), db_id.get(), table_id.get()));
+    self.forget_name_all_of_table(org_id.get(), db_id.get(), table_id.get());
     self
       .entry
       .remove_where(|key, _| {
-        key.tenant_id == tenant_id.get()
-          && key.db_id == db_id.get()
-          && key.table_id == table_id.get()
+        key.org_id == org_id.get() && key.db_id == db_id.get() && key.table_id == table_id.get()
       })
       .len()
   }
 
-  /// Drops every name hint of one tenant.
-  fn forget_name_db_tenant(&self, tenant_id: u64) {
+  /// Drops every name hint of one org.
+  fn forget_name_db_org(&self, org_id: u64) {
     let mut map = self.name_map.borrow_mut();
     let mut dropped = 0_usize;
-    map.retain(|(tenant, ..), slot| {
-      if *tenant == tenant_id {
+    map.retain(|(org, ..), slot| {
+      if *org == org_id {
         dropped = dropped.saturating_add(slot.len());
         return false;
       }
@@ -713,11 +695,11 @@ impl CatalogCache {
   }
 
   /// Drops every name hint pointing at one table across schemas.
-  fn forget_name_all_of_table(&self, tenant_id: u64, db_id: u64, table_id: u64) {
+  fn forget_name_all_of_table(&self, org_id: u64, db_id: u64, table_id: u64) {
     let mut map = self.name_map.borrow_mut();
     let mut dropped = 0_usize;
-    map.retain(|(tenant, db, _), slot| {
-      if *tenant != tenant_id || *db != db_id {
+    map.retain(|(org, db, _), slot| {
+      if *org != org_id || *db != db_id {
         return true;
       }
       let before = slot.len();
@@ -735,7 +717,7 @@ impl CatalogCache {
   ///
   /// Scope floors are bounded like the per-key watermarks: once the map grows
   /// past the tracking bound the global floor advances once and the scope map
-  /// is dropped, so the floor memory never grows with the tenant count.
+  /// is dropped, so the floor memory never grows with the org count.
   fn fence_scope(&self, scope: FenceScope) {
     let tick = self.epoch_tick.get().saturating_add(1);
     self.epoch_tick.set(tick);
@@ -748,17 +730,17 @@ impl CatalogCache {
       return;
     }
     match scope {
-      FenceScope::Tenant(tenant_id) => {
-        floors.tenant.insert(tenant_id, tick);
+      FenceScope::Org(org_id) => {
+        floors.org.insert(org_id, tick);
       }
-      FenceScope::Db(tenant_id, db_id) => {
-        floors.db.insert((tenant_id, db_id), tick);
+      FenceScope::Db(org_id, db_id) => {
+        floors.db.insert((org_id, db_id), tick);
       }
-      FenceScope::Schema(tenant_id, db_id, schema_id) => {
-        floors.schema.insert((tenant_id, db_id, schema_id), tick);
+      FenceScope::Schema(org_id, db_id, schema_id) => {
+        floors.schema.insert((org_id, db_id, schema_id), tick);
       }
-      FenceScope::Table(tenant_id, db_id, table_id) => {
-        floors.table.insert((tenant_id, db_id, table_id), tick);
+      FenceScope::Table(org_id, db_id, table_id) => {
+        floors.table.insert((org_id, db_id, table_id), tick);
       }
     }
   }

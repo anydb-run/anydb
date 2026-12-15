@@ -95,13 +95,13 @@ fn cluster_views_aggregate_node_leases_and_slots() -> TestResult {
       let cfg = AnyDbConfig::default();
       let node_a = Rc::new(support::mock_engine(&cfg)?);
       let node_b = Rc::new(node_a.clone_core(&cfg)?);
-      let (tenant, db, role) = node_a
+      let (org, db, role) = node_a
         .seed("clu_t", "clu_db", "clu_u", TimeoutCeiling::default())
         .await?;
 
-      let tid = tenant.tenant_id;
+      let tid = org.org_id;
       let did = db.db_id;
-      let mut auth = auth_lookup(tenant, db, role).identity.clone();
+      let mut auth = auth_lookup(org, db, role).identity.clone();
       // Compute-node rows carry the reserved system scope, so only a cluster
       // superuser sees them in `pg_stat_activity`.
       auth.is_superuser = true;
@@ -152,13 +152,13 @@ fn advisory_leases_are_visible_across_nodes() -> TestResult {
       let cfg = AnyDbConfig::default();
       let node_a = Rc::new(support::mock_engine(&cfg)?);
       let node_b = Rc::new(node_a.clone_core(&cfg)?);
-      let (tenant, db, role) = node_a
+      let (org, db, role) = node_a
         .seed("adv_t", "adv_db", "adv_u", TimeoutCeiling::default())
         .await?;
 
-      let tid = tenant.tenant_id;
+      let tid = org.org_id;
       let did = db.db_id;
-      let auth = auth_lookup(tenant, db, role).identity.clone();
+      let auth = auth_lookup(org, db, role).identity.clone();
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
 
@@ -200,11 +200,11 @@ fn cross_node_cancel_signal_aborts_target_backend() -> TestResult {
       let cfg = AnyDbConfig::default();
       let node_a = Rc::new(support::mock_engine(&cfg)?);
       let node_b = Rc::new(node_a.clone_core(&cfg)?);
-      let (tenant, db, role) = node_a
+      let (org, db, role) = node_a
         .seed("can_t", "can_db", "can_u", TimeoutCeiling::default())
         .await?;
 
-      let mut auth = auth_lookup(tenant, db, role).identity.clone();
+      let mut auth = auth_lookup(org, db, role).identity.clone();
       auth.is_superuser = true;
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
@@ -254,13 +254,13 @@ fn cross_node_terminate_marks_the_target_session() -> TestResult {
       let cfg = AnyDbConfig::default();
       let node_a = Rc::new(support::mock_engine(&cfg)?);
       let node_b = Rc::new(node_a.clone_core(&cfg)?);
-      let (tenant, db, role) = node_a
+      let (org, db, role) = node_a
         .seed("term_t", "term_db", "term_u", TimeoutCeiling::default())
         .await?;
 
-      let _tid = tenant.tenant_id;
+      let _tid = org.org_id;
       let _did = db.db_id;
-      let auth = auth_lookup(tenant, db, role).identity.clone();
+      let auth = auth_lookup(org, db, role).identity.clone();
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
 
       // Pin the wire backend pid so the cross-node signal targets this
@@ -305,13 +305,13 @@ fn notify_cdc_listener_delivers_across_nodes() -> TestResult {
       let cfg = AnyDbConfig::default();
       let node_a = Rc::new(support::mock_engine(&cfg)?);
       let node_b = Rc::new(node_a.clone_core(&cfg)?);
-      let (tenant, db, role) = node_a
+      let (org, db, role) = node_a
         .seed("ntf_t", "ntf_db", "ntf_u", TimeoutCeiling::default())
         .await?;
 
-      let tid = tenant.tenant_id;
+      let tid = org.org_id;
       let did = db.db_id;
-      let auth = auth_lookup(tenant, db, role).identity.clone();
+      let auth = auth_lookup(org, db, role).identity.clone();
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
 
@@ -387,11 +387,11 @@ fn notify_delivers_across_cores_of_one_node() -> TestResult {
       core_b.node_id = node_id(0x0000_002a);
       core_b.set_core_id(1)?;
       let core_b = Rc::new(core_b);
-      let (tenant, db, role) = core_a
+      let (org, db, role) = core_a
         .seed("core_t", "core_db", "core_u", TimeoutCeiling::default())
         .await?;
 
-      let auth = auth_lookup(tenant, db, role).identity;
+      let auth = auth_lookup(org, db, role).identity;
       let mut listener_sess = EmbedSqlSession::new(Rc::clone(&core_b), auth.clone());
       let mut sender = EmbedSqlSession::new(Rc::clone(&core_a), auth);
 
@@ -426,11 +426,11 @@ fn notify_ignores_low_pid_bit_collisions_between_full_node_ids() -> TestResult {
       // Both ids end in 0x001, the low twelve bits the wire pid can carry.
       node_b.node_id = node_id(0x0002_0001);
       let node_b = Rc::new(node_b);
-      let (tenant, db, role) = node_a
+      let (org, db, role) = node_a
         .seed("coll_t", "coll_db", "coll_u", TimeoutCeiling::default())
         .await?;
 
-      let auth = auth_lookup(tenant, db, role).identity;
+      let auth = auth_lookup(org, db, role).identity;
       let mut listener_sess = EmbedSqlSession::new(Rc::clone(&node_b), auth.clone());
       let mut sender = EmbedSqlSession::new(Rc::clone(&node_a), auth);
 
@@ -460,11 +460,11 @@ fn sibling_hook_shares_one_notify_pipeline_and_wakes_shared_registry() -> TestRe
       let cfg = AnyDbConfig::default();
       let node_a = Rc::new(support::mock_engine(&cfg)?);
       let node_b = Rc::new(node_a.clone_core(&cfg)?);
-      let (tenant, db, role) = node_a
+      let (org, db, role) = node_a
         .seed("sib_t", "sib_db", "sib_u", TimeoutCeiling::default())
         .await?;
 
-      let auth = auth_lookup(tenant, db, role).identity;
+      let auth = auth_lookup(org, db, role).identity;
       let mut listener_sess = EmbedSqlSession::new(Rc::clone(&node_b), auth.clone());
       let mut sender = EmbedSqlSession::new(Rc::clone(&node_a), auth);
 
@@ -571,7 +571,7 @@ fn heterogeneous_core_width_claims_only_the_target_core() -> TestResult {
       engine_b.set_core_id(6)?;
       let node_b = Rc::new(engine_b);
       let node_b_id = node_b.node_id_wire();
-      let (tenant, db, role) = node_a
+      let (org, db, role) = node_a
         .seed(
           "hetero_t",
           "hetero_db",
@@ -581,7 +581,7 @@ fn heterogeneous_core_width_claims_only_the_target_core() -> TestResult {
         .await?;
 
       let pid = encode_pid(node_b_id, 6, 1);
-      let mut auth = auth_lookup(tenant, db, role).identity.clone();
+      let mut auth = auth_lookup(org, db, role).identity.clone();
       auth.is_superuser = true;
       let mut sess = EmbedSqlSession::new(Rc::clone(&node_b), auth);
       sess.set_backend_pid(pid);
@@ -641,13 +641,13 @@ fn repeated_cancel_rearms_the_abort_source() -> TestResult {
       let cfg = AnyDbConfig::default();
       let node_a = Rc::new(support::mock_engine(&cfg)?);
       let node_b = Rc::new(node_a.clone_node(&cfg)?);
-      let (tenant, db, role) = node_a
+      let (org, db, role) = node_a
         .seed("rearm_t", "rearm_db", "rearm_u", TimeoutCeiling::default())
         .await?;
 
-      let tenant_id = tenant.tenant_id;
+      let org_id = org.org_id;
       let db_id = db.db_id;
-      let auth = auth_lookup(tenant, db, role).identity.clone();
+      let auth = auth_lookup(org, db, role).identity.clone();
       // The signal prefix is derived from the pid's node field, so the test
       // session must carry node B's id.
       let pid = encode_pid(node_b.node_id_wire(), 0, 4243);
@@ -664,7 +664,7 @@ fn repeated_cancel_rearms_the_abort_source() -> TestResult {
           .expect_err("every cancel must abort the next statement");
         assert_eq!(err.sqlstate, "57014", "cancel round {round}");
         // The rearm keeps the activity row, so the session is still visible.
-        let rows = node_b.cluster_activity_li(tenant_id, db_id);
+        let rows = node_b.cluster_activity_li(org_id, db_id);
         assert!(
           rows.iter().any(|row| row.pid == pid as i32),
           "the activity row must survive the rearm in round {round}"

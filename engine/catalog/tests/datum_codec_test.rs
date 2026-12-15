@@ -3,7 +3,7 @@
 use std::error;
 
 use anydb_base::{
-  ColId, DatabaseId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TenantId, TierPolicy,
+  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, ReplicaIdentity, TableMeta};
 
@@ -13,7 +13,7 @@ fn table_with(value: OwnedDatum) -> TableMeta {
   let mut column = ColumnMeta::new(ColId::new(1), "v", SqlType::Uint8);
   column.default_val = Some(value);
   TableMeta {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(1),
     schema_id: SchemaId::new(1),
     table_id: TableId::new(1),

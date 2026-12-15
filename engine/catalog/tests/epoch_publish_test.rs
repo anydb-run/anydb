@@ -1,11 +1,11 @@
 //! Cluster-global schema epoch publish: first-write initialization race,
 //! rollback isolation, missing-epoch rejection without prefix scan, and
-//! monotonic progression across tenants.
+//! monotonic progression across orgs.
 
 use core::fmt;
 use std::io::Error as IoError;
 
-use anydb_base::{DatabaseId, SchemaId, TableId, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, TimeoutBudget};
 use anydb_catalog::{
   Catalog, Error as CatalogError, SchemaDiffKind, SchemaPublishReq, SchemaVer, SchemaVerState,
   commit_mutation_li_at, is_cas_conflict, schema_diff_key, schema_epoch_key, schema_publish_li,
@@ -15,13 +15,13 @@ use anydb_kv::{KvClient, KvError};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use hio::MockRuntime;
 
-/// Tenant of the first fixture writer.
-const TENANT_A: u64 = 1;
-/// Tenant of the second fixture writer.
-const TENANT_B: u64 = 2;
-/// Database of tenant A's fixture writer.
+/// Org of the first fixture writer.
+const ORG_A: u64 = 1;
+/// Org of the second fixture writer.
+const ORG_B: u64 = 2;
+/// Database of org A's fixture writer.
 const DB_A: u64 = 11;
-/// Database of tenant B's fixture writer.
+/// Database of org B's fixture writer.
 const DB_B: u64 = 22;
 /// Fixed schema and table identity of every fixture change.
 const SCHEMA: u64 = 3;
@@ -70,10 +70,10 @@ fn backend(cluster: &MockCluster) -> Result<MockTiKvClient, TestError> {
   ))
 }
 
-/// Builds one publish request for `(tenant, db)` at the given snapshot.
-fn publish_req(tenant: u64, db: u64, start_ts: u64, state: SchemaVerState) -> SchemaPublishReq {
+/// Builds one publish request for `(org, db)` at the given snapshot.
+fn publish_req(org: u64, db: u64, start_ts: u64, state: SchemaVerState) -> SchemaPublishReq {
   SchemaPublishReq {
-    tenant_id: TenantId::new(tenant),
+    org_id: OrgId::new(org),
     db_id: DatabaseId::new(db),
     schema_id: SchemaId::new(SCHEMA),
     table_id: TableId::new(TABLE),
@@ -116,14 +116,14 @@ async fn ver_row(
   Ok(SchemaVer::decode(&raw)?)
 }
 
-/// Reads the `(db_ver, epoch)` snapshot state of `(tenant, db)`.
+/// Reads the `(db_ver, epoch)` snapshot state of `(org, db)`.
 async fn read_ver_state(
   catalog: &Catalog<MockTiKvClient>,
-  tenant: u64,
+  org: u64,
   db: u64,
   budget: TimeoutBudget,
 ) -> Result<SchemaVerState, TestError> {
-  let db_raw = catalog.get_raw(&schema_ver_key(tenant, db), budget).await?;
+  let db_raw = catalog.get_raw(&schema_ver_key(org, db), budget).await?;
   let epoch_raw = catalog.get_raw(&schema_epoch_key(), budget).await?;
   Ok(SchemaVerState::decode(
     db_raw.as_deref(),
@@ -142,20 +142,13 @@ fn schema_publish_li_rejects_same_epoch_write() -> TestResult {
 
     let ts = backend.tso().await?;
     let stale = SchemaVerState::decode(None, None)?;
-    let first = schema_publish_li(publish_req(TENANT_A, DB_A, ts, stale))?;
+    let first = schema_publish_li(publish_req(ORG_A, DB_A, ts, stale))?;
     assert_eq!(first.version, 1);
-    commit_publish(
-      &backend,
-      ts,
-      &first,
-      &schema_ver_key(TENANT_A, DB_A),
-      budget,
-    )
-    .await?;
+    commit_publish(&backend, ts, &first, &schema_ver_key(ORG_A, DB_A), budget).await?;
 
     // Replaying the stale snapshot plans epoch 1 again, which loses the
     // `NotExist` CAS instead of republishing the change.
-    let replay = schema_publish_li(publish_req(TENANT_A, DB_A, ts, stale))?;
+    let replay = schema_publish_li(publish_req(ORG_A, DB_A, ts, stale))?;
     assert_eq!(
       replay.version, first.version,
       "the same snapshot must plan the same epoch"
@@ -164,7 +157,7 @@ fn schema_publish_li_rejects_same_epoch_write() -> TestResult {
       &backend,
       ts,
       &replay,
-      &schema_ver_key(TENANT_A, DB_A),
+      &schema_ver_key(ORG_A, DB_A),
       budget,
     )
     .await;
@@ -178,17 +171,10 @@ fn schema_publish_li_rejects_same_epoch_write() -> TestResult {
 
     // Observing the committed rows continues monotonically without any scan.
     let ts = backend.tso().await?;
-    let state = read_ver_state(&catalog, TENANT_A, DB_A, budget).await?;
-    let second = schema_publish_li(publish_req(TENANT_A, DB_A, ts, state))?;
+    let state = read_ver_state(&catalog, ORG_A, DB_A, budget).await?;
+    let second = schema_publish_li(publish_req(ORG_A, DB_A, ts, state))?;
     assert_eq!(second.version, 2);
-    commit_publish(
-      &backend,
-      ts,
-      &second,
-      &schema_ver_key(TENANT_A, DB_A),
-      budget,
-    )
-    .await?;
+    commit_publish(&backend, ts, &second, &schema_ver_key(ORG_A, DB_A), budget).await?;
     assert_eq!(
       ver_row(&catalog, &schema_epoch_key(), budget)
         .await?
@@ -201,7 +187,7 @@ fn schema_publish_li_rejects_same_epoch_write() -> TestResult {
 }
 
 #[test]
-fn first_publish_race_between_tenants_allows_one_winner_with_zero_scans() -> TestResult {
+fn first_publish_race_between_orgs_allows_one_winner_with_zero_scans() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -213,36 +199,24 @@ fn first_publish_race_between_tenants_allows_one_winner_with_zero_scans() -> Tes
     let ts_a = backend_a.tso().await?;
     let ts_b = backend_b.tso().await?;
     let empty = SchemaVerState::decode(None, None)?;
-    let pub_a = schema_publish_li(publish_req(TENANT_A, DB_A, ts_a, empty))?;
-    let pub_b = schema_publish_li(publish_req(TENANT_B, DB_B, ts_b, empty))?;
+    let pub_a = schema_publish_li(publish_req(ORG_A, DB_A, ts_a, empty))?;
+    let pub_b = schema_publish_li(publish_req(ORG_B, DB_B, ts_b, empty))?;
     assert_eq!(pub_a.version, 1);
     assert_eq!(pub_b.version, 1);
 
     // Both initializers race on `schema_epoch_key()` with `NotExist`; only one
     // may commit epoch 1 and the loser must lose its CAS cleanly.
     let (res_a, res_b) = hio::join(
-      commit_publish(
-        &backend_a,
-        ts_a,
-        &pub_a,
-        &schema_ver_key(TENANT_A, DB_A),
-        budget,
-      ),
-      commit_publish(
-        &backend_b,
-        ts_b,
-        &pub_b,
-        &schema_ver_key(TENANT_B, DB_B),
-        budget,
-      ),
+      commit_publish(&backend_a, ts_a, &pub_a, &schema_ver_key(ORG_A, DB_A), budget),
+      commit_publish(&backend_b, ts_b, &pub_b, &schema_ver_key(ORG_B, DB_B), budget),
     )
     .await;
     let ok_cnt = usize::from(res_a.is_ok()) + usize::from(res_b.is_ok());
     assert_eq!(ok_cnt, 1, "only one racing first-writer may win");
 
-    let (loser_tenant, loser_db, winner_tenant, winner_db, err) = match (res_a, res_b) {
-      (Ok(()), Err(err)) => (TENANT_B, DB_B, TENANT_A, DB_A, err),
-      (Err(err), Ok(())) => (TENANT_A, DB_A, TENANT_B, DB_B, err),
+    let (loser_org, loser_db, winner_org, winner_db, err) = match (res_a, res_b) {
+      (Ok(()), Err(err)) => (ORG_B, DB_B, ORG_A, DB_A, err),
+      (Err(err), Ok(())) => (ORG_A, DB_A, ORG_B, DB_B, err),
       _ => return Err("expected one winner and one CAS loser".into()),
     };
     assert!(
@@ -251,7 +225,7 @@ fn first_publish_race_between_tenants_allows_one_winner_with_zero_scans() -> Tes
     );
     assert!(
       catalog
-        .get_raw(&schema_ver_key(loser_tenant, loser_db), budget)
+        .get_raw(&schema_ver_key(loser_org, loser_db), budget)
         .await?
         .is_none(),
       "the CAS loser must not persist its per-database row"
@@ -263,7 +237,7 @@ fn first_publish_race_between_tenants_allows_one_winner_with_zero_scans() -> Tes
       1
     );
     assert_eq!(
-      ver_row(&catalog, &schema_ver_key(winner_tenant, winner_db), budget)
+      ver_row(&catalog, &schema_ver_key(winner_org, winner_db), budget)
         .await?
         .version,
       1
@@ -271,16 +245,16 @@ fn first_publish_race_between_tenants_allows_one_winner_with_zero_scans() -> Tes
 
     // The retry reads the committed epoch row and advances monotonically to 2.
     let retry_ts = backend_b.tso().await?;
-    let retry_state = read_ver_state(&catalog, loser_tenant, loser_db, budget).await?;
+    let retry_state = read_ver_state(&catalog, loser_org, loser_db, budget).await?;
     assert!(retry_state.db_ver.is_none());
     assert_eq!(retry_state.epoch.map(|ver| ver.version), Some(1));
-    let retry_pub = schema_publish_li(publish_req(loser_tenant, loser_db, retry_ts, retry_state))?;
+    let retry_pub = schema_publish_li(publish_req(loser_org, loser_db, retry_ts, retry_state))?;
     assert_eq!(retry_pub.version, 2);
     commit_publish(
       &backend_b,
       retry_ts,
       &retry_pub,
-      &schema_ver_key(loser_tenant, loser_db),
+      &schema_ver_key(loser_org, loser_db),
       budget,
     )
     .await?;
@@ -292,7 +266,7 @@ fn first_publish_race_between_tenants_allows_one_winner_with_zero_scans() -> Tes
       2
     );
     assert_eq!(
-      ver_row(&catalog, &schema_ver_key(loser_tenant, loser_db), budget)
+      ver_row(&catalog, &schema_ver_key(loser_org, loser_db), budget)
         .await?
         .version,
       2
@@ -313,17 +287,10 @@ fn failed_first_publish_leaves_epoch_absent_and_retries_cleanly() -> TestResult 
 
     let ts = backend.tso().await?;
     let empty = SchemaVerState::decode(None, None)?;
-    let first = schema_publish_li(publish_req(TENANT_A, DB_A, ts, empty))?;
+    let first = schema_publish_li(publish_req(ORG_A, DB_A, ts, empty))?;
     assert_eq!(first.version, 1);
     cluster.inject_prewrite_error(KvError::RegionError("injected prewrite failure"));
-    let failed = commit_publish(
-      &backend,
-      ts,
-      &first,
-      &schema_ver_key(TENANT_A, DB_A),
-      budget,
-    )
-    .await;
+    let failed = commit_publish(&backend, ts, &first, &schema_ver_key(ORG_A, DB_A), budget).await;
     assert!(
       failed.is_err(),
       "injected prewrite failure must abort first publish"
@@ -338,30 +305,23 @@ fn failed_first_publish_leaves_epoch_absent_and_retries_cleanly() -> TestResult 
     );
     assert!(
       catalog
-        .get_raw(&schema_ver_key(TENANT_A, DB_A), budget)
+        .get_raw(&schema_ver_key(ORG_A, DB_A), budget)
         .await?
         .is_none()
     );
     assert!(
       catalog
-        .get_raw(&schema_diff_key(TENANT_A, DB_A, 1), budget)
+        .get_raw(&schema_diff_key(ORG_A, DB_A, 1), budget)
         .await?
         .is_none()
     );
 
     // A fresh attempt after commit failure still initializes epoch 1 with zero scans.
     let retry_ts = backend.tso().await?;
-    let retry_state = read_ver_state(&catalog, TENANT_A, DB_A, budget).await?;
-    let retry = schema_publish_li(publish_req(TENANT_A, DB_A, retry_ts, retry_state))?;
+    let retry_state = read_ver_state(&catalog, ORG_A, DB_A, budget).await?;
+    let retry = schema_publish_li(publish_req(ORG_A, DB_A, retry_ts, retry_state))?;
     assert_eq!(retry.version, 1);
-    commit_publish(
-      &backend,
-      retry_ts,
-      &retry,
-      &schema_ver_key(TENANT_A, DB_A),
-      budget,
-    )
-    .await?;
+    commit_publish(&backend, retry_ts, &retry, &schema_ver_key(ORG_A, DB_A), budget).await?;
     assert_eq!(
       ver_row(&catalog, &schema_epoch_key(), budget)
         .await?
@@ -384,10 +344,10 @@ fn missing_epoch_row_with_existing_db_version_fails_without_scan() -> TestResult
 
     // Seed historical per-database `SYS_SCHEMA_VER` rows while keeping the
     // cluster epoch row missing.
-    for (tenant, db, version) in [(TENANT_A, DB_A, 5_u64), (TENANT_B, DB_B, 9_u64)] {
+    for (org, db, version) in [(ORG_A, DB_A, 5_u64), (ORG_B, DB_B, 9_u64)] {
       catalog
         .put_schema_ver(
-          TenantId::new(tenant),
+          OrgId::new(org),
           DatabaseId::new(db),
           SchemaVer {
             version,
@@ -399,21 +359,21 @@ fn missing_epoch_row_with_existing_db_version_fails_without_scan() -> TestResult
     }
 
     let ts = backend.tso().await?;
-    let state = read_ver_state(&catalog, TENANT_A, DB_A, budget).await?;
+    let state = read_ver_state(&catalog, ORG_A, DB_A, budget).await?;
     assert!(state.epoch.is_none());
     assert_eq!(state.db_ver.map(|ver| ver.version), Some(5));
 
-    let err = schema_publish_li(publish_req(TENANT_A, DB_A, ts, state))
+    let err = schema_publish_li(publish_req(ORG_A, DB_A, ts, state))
       .err()
       .ok_or("existing per-database version without epoch row must fail")?;
     assert!(
       matches!(
         err,
         CatalogError::MissingSchemaEpoch {
-          tenant_id,
+          org_id,
           db_id,
           db_version: 5,
-        } if tenant_id == TenantId::new(TENANT_A) && db_id == DatabaseId::new(DB_A)
+        } if org_id == OrgId::new(ORG_A) && db_id == DatabaseId::new(DB_A)
       ),
       "expected MissingSchemaEpoch error, got {err}"
     );
@@ -427,7 +387,7 @@ fn missing_epoch_row_with_existing_db_version_fails_without_scan() -> TestResult
 }
 
 #[test]
-fn one_sequence_orders_every_tenant_monotonically_without_scan() -> TestResult {
+fn one_sequence_orders_every_org_monotonically_without_scan() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -437,57 +397,36 @@ fn one_sequence_orders_every_tenant_monotonically_without_scan() -> TestResult {
 
     let ts1 = backend.tso().await?;
     let first = schema_publish_li(publish_req(
-      TENANT_A,
+      ORG_A,
       DB_A,
       ts1,
       SchemaVerState::decode(None, None)?,
     ))?;
     assert_eq!(first.version, 1);
-    commit_publish(
-      &backend,
-      ts1,
-      &first,
-      &schema_ver_key(TENANT_A, DB_A),
-      budget,
-    )
-    .await?;
+    commit_publish(&backend, ts1, &first, &schema_ver_key(ORG_A, DB_A), budget).await?;
 
-    // Tenant B has no per-database row yet; it must advance the shared sequence to 2.
+    // Org B has no per-database row yet; it must advance the shared sequence to 2.
     let ts2 = backend.tso().await?;
-    let state_b = read_ver_state(&catalog, TENANT_B, DB_B, budget).await?;
-    let second = schema_publish_li(publish_req(TENANT_B, DB_B, ts2, state_b))?;
+    let state_b = read_ver_state(&catalog, ORG_B, DB_B, budget).await?;
+    let second = schema_publish_li(publish_req(ORG_B, DB_B, ts2, state_b))?;
     assert_eq!(second.version, 2);
-    commit_publish(
-      &backend,
-      ts2,
-      &second,
-      &schema_ver_key(TENANT_B, DB_B),
-      budget,
-    )
-    .await?;
+    commit_publish(&backend, ts2, &second, &schema_ver_key(ORG_B, DB_B), budget).await?;
 
-    // A follow-up publish on tenant A advances monotonically to 3 with zero scans.
+    // A follow-up publish on org A advances monotonically to 3 with zero scans.
     let ts3 = backend.tso().await?;
-    let state_a2 = read_ver_state(&catalog, TENANT_A, DB_A, budget).await?;
-    let third = schema_publish_li(publish_req(TENANT_A, DB_A, ts3, state_a2))?;
+    let state_a2 = read_ver_state(&catalog, ORG_A, DB_A, budget).await?;
+    let third = schema_publish_li(publish_req(ORG_A, DB_A, ts3, state_a2))?;
     assert_eq!(third.version, 3);
-    commit_publish(
-      &backend,
-      ts3,
-      &third,
-      &schema_ver_key(TENANT_A, DB_A),
-      budget,
-    )
-    .await?;
+    commit_publish(&backend, ts3, &third, &schema_ver_key(ORG_A, DB_A), budget).await?;
 
     assert_eq!(
-      ver_row(&catalog, &schema_ver_key(TENANT_A, DB_A), budget)
+      ver_row(&catalog, &schema_ver_key(ORG_A, DB_A), budget)
         .await?
         .version,
       3
     );
     assert_eq!(
-      ver_row(&catalog, &schema_ver_key(TENANT_B, DB_B), budget)
+      ver_row(&catalog, &schema_ver_key(ORG_B, DB_B), budget)
         .await?
         .version,
       2

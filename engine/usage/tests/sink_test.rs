@@ -4,7 +4,7 @@ pub mod support;
 use core::cell::{Cell, RefCell};
 
 use anydb_base::{
-  DatabaseId, EngineKind, Error as BaseError, KeyRange, RoleId, TenantId, TimeoutBudget, UsageSlice,
+  DatabaseId, EngineKind, Error as BaseError, KeyRange, OrgId, RoleId, TimeoutBudget, UsageSlice,
 };
 use anydb_engine_spi::UsageSinkSpi;
 use anydb_usage::{
@@ -19,13 +19,7 @@ fn slice(cpu_us: u64, window_start_ms: u64) -> UsageSlice {
 }
 
 fn engine_slice(engine: EngineKind, cpu_us: u64, window_start_ms: u64) -> UsageSlice {
-  let mut slice = UsageSlice::new(
-    engine,
-    1,
-    TenantId::new(5),
-    DatabaseId::new(6),
-    RoleId::new(7),
-  );
+  let mut slice = UsageSlice::new(engine, 1, OrgId::new(5), DatabaseId::new(6), RoleId::new(7));
   slice.sql_cpu_us = cpu_us;
   slice.window_start_ms = window_start_ms;
   slice
@@ -45,14 +39,14 @@ fn engine_hourly_cpu(store: &MemoryUsageStore, engine: EngineKind, bucket: u64) 
   })
 }
 
-fn tenant_hourly_cpu(store: &MemoryUsageStore, tenant_id: u64, bucket: u64) -> Option<u64> {
+fn org_hourly_cpu(store: &MemoryUsageStore, org_id: u64, bucket: u64) -> Option<u64> {
   store.row_li().into_iter().find_map(|row| {
     if row.target != UsageTarget::Sys {
       return None;
     }
-    let part = anydb_usage::decode_tenant_key(&row.key)?;
-    if part.table_id != anydb_usage::SYS_USAGE_TENANT_HOURLY
-      || part.tenant_id != tenant_id
+    let part = anydb_usage::decode_org_key(&row.key)?;
+    if part.table_id != anydb_usage::SYS_USAGE_ORG_HOURLY
+      || part.org_id != org_id
       || part.bucket != bucket
     {
       return None;
@@ -83,7 +77,7 @@ fn sink_forward_slice_and_collector_aggregate() {
   let key = UsageKey::new(
     EngineKind::Pg,
     1,
-    TenantId::new(5),
+    OrgId::new(5),
     DatabaseId::new(6),
     RoleId::new(7),
   );
@@ -166,7 +160,7 @@ fn repeated_flush_merge_into_the_same_bucket() {
     let engine_key = UsageKey::new(
       EngineKind::Pg,
       1,
-      TenantId::new(5),
+      OrgId::new(5),
       DatabaseId::new(6),
       RoleId::new(7),
     );
@@ -237,7 +231,7 @@ fn channel_pair_mirrors_every_slice_during_flush() {
     let sink = sender.sink();
     assert!(sink.record_slice(slice(10, 1_000)));
     let mut internal = slice(30, 1_000).with_internal(true);
-    internal.tenant_id = 0;
+    internal.org_id = 0;
     assert!(sink.record_slice(internal));
     let mut collector = receiver.into_collector(9, 7);
     let store = MemoryUsageStore::new();
@@ -245,7 +239,7 @@ fn channel_pair_mirrors_every_slice_during_flush() {
     let seen = RefCell::new(Vec::new());
     let cnt = collector
       .flush_with(&store, budget, &token, |slice| {
-        seen.borrow_mut().push((slice.tenant_id, slice.sql_cpu_us));
+        seen.borrow_mut().push((slice.org_id, slice.sql_cpu_us));
       })
       .await
       .expect("flush");
@@ -262,7 +256,7 @@ fn channel_pair_mirrors_every_slice_during_flush() {
         .sql_cpu_us,
       30
     );
-    assert!(collector.rollup().tenant_total(0).is_none());
+    assert!(collector.rollup().org_total(0).is_none());
   });
 }
 
@@ -405,7 +399,7 @@ fn drain_limit_counts_non_billable_slices() {
   let (sink, mut collector) = channel(8);
   for idx in 1..=6_u64 {
     let mut internal = slice(idx, 1_000).with_internal(true);
-    internal.tenant_id = 0;
+    internal.org_id = 0;
     assert!(sink.record_slice(internal));
   }
   // Two internal messages consume the quota even though neither is billable.
@@ -675,7 +669,7 @@ fn failed_target_does_not_block_healthy_export() {
         engine_hourly_cpu(&store.inner, EngineKind::MariaDb, 0),
         Some(60)
       );
-      assert_eq!(tenant_hourly_cpu(&store.inner, 5, 0), Some(100));
+      assert_eq!(org_hourly_cpu(&store.inner, 5, 0), Some(100));
       assert_eq!(engine_hourly_cpu(&store.inner, EngineKind::Pg, 0), None);
 
       store.fail(None);
@@ -689,7 +683,7 @@ fn failed_target_does_not_block_healthy_export() {
         engine_hourly_cpu(&store.inner, EngineKind::MariaDb, 0),
         Some(60)
       );
-      assert_eq!(tenant_hourly_cpu(&store.inner, 5, 0), Some(100));
+      assert_eq!(org_hourly_cpu(&store.inner, 5, 0), Some(100));
       assert!(collector.rollup().is_empty());
     })
     .await;

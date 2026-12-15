@@ -3,7 +3,7 @@ use core::{cell::Cell, future::Future, result::Result as CoreResult};
 use std::rc::Rc;
 
 use anydb_base::{
-  DatabaseId, Error as BaseError, GuardedError, TenantId, TimeoutBudget, cpu, guarded, guarded_wait,
+  DatabaseId, Error as BaseError, GuardedError, OrgId, TimeoutBudget, cpu, guarded, guarded_wait,
 };
 use anydb_kv::{GcPd, KvClient};
 use anydb_valkey_lua::{
@@ -36,7 +36,7 @@ use crate::{
 /// Async host bridge exposing [`ValkeyServer`]'s store to Lua scripts.
 struct ServerLuaHost<'a, B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> {
   server: &'a ValkeyServer<B, W, P>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   policy: &'a AclPolicy,
   version: RespVersion,
@@ -52,9 +52,7 @@ struct ServerLuaHost<'a, B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone +
   /// Committed write timestamps collected across script write commands.
   write_log: Option<Rc<WriteCommitLog>>,
 }
-impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static>
-  ServerLuaHost<'_, B, W, P>
-{
+impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ServerLuaHost<'_, B, W, P> {
   async fn run_cmd(
     &mut self,
     cmd_upper: Vec<u8>,
@@ -88,7 +86,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static>
           .get(deny.arg_idx)
           .map_or(b"SELECT".as_slice(), CmdArg::as_bytes);
         self.server.acl_log_entry(AclDeny {
-          tenant_id: self.tenant_id,
+          org_id: self.org_id,
           reason: deny.reason,
           context: "lua",
           object,
@@ -100,7 +98,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static>
       self
         .server
         .backend
-        .ensure_db(self.tenant_id, DatabaseId::new(db_raw), false)
+        .ensure_db(self.org_id, DatabaseId::new(db_raw), false)
         .await
         .map_err(|err| LuaError::Base(BaseError::from(SrvError::from(err))))?;
       let ok = ScriptReply::Simple(b"OK".to_vec());
@@ -131,7 +129,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static>
         .get(deny.arg_idx)
         .map_or(cmd_upper.as_slice(), CmdArg::as_bytes);
       self.server.acl_log_entry(AclDeny {
-        tenant_id: self.tenant_id,
+        org_id: self.org_id,
         reason: deny.reason,
         context: "lua",
         object,
@@ -150,7 +148,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static>
       let is_shard = cmd_upper.eq_ignore_ascii_case(b"SPUBLISH");
       let cnt = self
         .server
-        .publish(self.tenant_id, is_shard, channel, payload)
+        .publish(self.org_id, is_shard, channel, payload)
         .await
         .map_err(|err| LuaError::Base(BaseError::from(err)))?;
       let reply = ScriptReply::Integer(i64::try_from(cnt).unwrap_or(i64::MAX));
@@ -166,17 +164,17 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static>
       if let Some(log) = &attempt_log {
         log.clear();
       }
-      if !is_db_independent_cmd(&cmd_upper) && self.tenant_id.get() != 0 {
+      if !is_db_independent_cmd(&cmd_upper) && self.org_id.get() != 0 {
         self
           .server
           .backend
-          .ensure_db(self.tenant_id, self.db_id, is_write)
+          .ensure_db(self.org_id, self.db_id, is_write)
           .await
           .map_err(|err| LuaError::Base(BaseError::from(SrvError::from(err))))?;
       }
       let ctx = StoreCtx::new(
         &self.server.backend.core,
-        self.tenant_id,
+        self.org_id,
         self.db_id,
         self.policy,
         &self.server.watch,
@@ -268,8 +266,8 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static>
         return lua_cmd_err(is_pcall, b"Unknown Redis command called from script");
       }
       if let (Some(attempt), Some(target)) = (&attempt_log, &self.write_log) {
-        for (tenant_id, db_id, commit_ts) in attempt.take() {
-          target.record(tenant_id, db_id, commit_ts);
+        for (org_id, db_id, commit_ts) in attempt.take() {
+          target.record(org_id, db_id, commit_ts);
         }
       }
       cpu::checkpoint().map_err(LuaError::Base)?;
@@ -353,21 +351,21 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     }
     None
   }
-  pub(crate) fn registry_rc(&self, tenant_id: TenantId) -> Rc<FunctionRegistry> {
+  pub(crate) fn registry_rc(&self, org_id: OrgId) -> Rc<FunctionRegistry> {
     let mut map = self.lua.borrow_mut();
-    Rc::clone(&map.entry(tenant_id).or_default().registry)
+    Rc::clone(&map.entry(org_id).or_default().registry)
   }
-  fn script_store_rc(&self, tenant_id: TenantId) -> Rc<ScriptStore> {
+  fn script_store_rc(&self, org_id: OrgId) -> Rc<ScriptStore> {
     let mut map = self.lua.borrow_mut();
-    Rc::clone(&map.entry(tenant_id).or_default().script_store)
+    Rc::clone(&map.entry(org_id).or_default().script_store)
   }
-  pub(crate) fn with_tenant_lua_mut<R>(
+  pub(crate) fn with_org_lua_mut<R>(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     f: impl FnOnce(&mut FunctionRegistry, &mut ScriptStore) -> R,
   ) -> R {
     let mut map = self.lua.borrow_mut();
-    let state = map.entry(tenant_id).or_default();
+    let state = map.entry(org_id).or_default();
     let registry = Rc::make_mut(&mut state.registry);
     let script_store = Rc::make_mut(&mut state.script_store);
     f(registry, script_store)
@@ -382,7 +380,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       return arity_err_reply(b"FUNCTION");
     };
     let rest = arg_li.get(1..).unwrap_or(&[]);
-    let tenant_id = session.tenant_id();
+    let org_id = session.org_id();
     if sub.eq_ignore_ascii_case(b"LOAD") {
       let (replace, code) = match rest {
         [code] => (false, code.as_slice()),
@@ -391,7 +389,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       };
       let budget = session.statement_budget(session.batch_now());
       return match self
-        .apply_function_load(tenant_id, code, replace, budget, abort)
+        .apply_function_load(org_id, code, replace, budget, abort)
         .await
       {
         Ok(lib_name) => ScriptReply::Bulk(lib_name),
@@ -402,7 +400,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       let [lib_name] = rest else {
         return arity_err_reply(b"FUNCTION");
       };
-      return match self.apply_function_delete(tenant_id, lib_name, abort).await {
+      return match self.apply_function_delete(org_id, lib_name, abort).await {
         Ok(()) => ScriptReply::status(b"OK"),
         Err(err) => lua_err_reply(&err),
       };
@@ -417,7 +415,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       {
         return syntax_err_reply();
       }
-      return match self.apply_function_flush(tenant_id).await {
+      return match self.apply_function_flush(org_id).await {
         Ok(()) => ScriptReply::status(b"OK"),
         Err(err) => ScriptReply::Error(format!("ERR {err}").into_bytes()),
       };
@@ -438,7 +436,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       }
       let budget = session.statement_budget(session.batch_now());
       return match self
-        .apply_function_restore(tenant_id, serialized, mode, budget, abort)
+        .apply_function_restore(org_id, serialized, mode, budget, abort)
         .await
       {
         Ok(()) => ScriptReply::status(b"OK"),
@@ -446,10 +444,10 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       };
     }
     if sub.eq_ignore_ascii_case(b"LIST") {
-      if let Err(err) = self.sync_func_if_stale(tenant_id, abort, false).await {
+      if let Err(err) = self.sync_func_if_stale(org_id, abort, false).await {
         return ScriptReply::Error(format!("ERR {err}").into_bytes());
       }
-      let registry = self.registry_rc(tenant_id);
+      let registry = self.registry_rc(org_id);
       let info_li = registry.list();
       return format_function_list(&info_li, session.version);
     }
@@ -464,14 +462,14 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
   /// belongs to the live generation.
   async fn cache_persisted_script(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     sha1: &[u8; 20],
     src: &[u8],
     proto: Rc<anydb_valkey_lua::LuaProto>,
   ) -> CoreResult<(), String> {
     for _ in 0..META_CAS_MAX_RETRY {
       let epoch = self
-        .persist_script_live(tenant_id, sha1, src)
+        .persist_script_live(org_id, sha1, src)
         .await
         .map_err(|err| err.to_string())?;
       // Read the local epoch after the store round trip: a `SCRIPT FLUSH` may
@@ -480,19 +478,19 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       let cur = self
         .script_epoch
         .borrow()
-        .get(&tenant_id)
+        .get(&org_id)
         .copied()
         .unwrap_or(0);
       if epoch < cur {
         continue;
       }
       if epoch > cur {
-        self.with_tenant_lua_mut(tenant_id, |_, store| store.flush());
+        self.with_org_lua_mut(org_id, |_, store| store.flush());
       }
-      self.with_tenant_lua_mut(tenant_id, |_, store| {
+      self.with_org_lua_mut(org_id, |_, store| {
         store.insert_digest(sha1, Rc::clone(&proto));
       });
-      self.record_script_epoch(tenant_id, epoch);
+      self.record_script_epoch(org_id, epoch);
       return Ok(());
     }
     Err(String::from(
@@ -509,7 +507,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
   ) -> ServerLuaHost<'a, B, W, P> {
     ServerLuaHost {
       server: self,
-      tenant_id: session.tenant_id(),
+      org_id: session.org_id(),
       db_id: session.db_id,
       policy: &session.policy,
       version: RespVersion::Resp2,
@@ -544,11 +542,11 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     let Some((key_li, call_arg_li)) = split_key_arg_li(raw_num_key, rest) else {
       return ScriptReply::error(b"ERR invalid number of keys");
     };
-    let tenant_id = session.tenant_id();
-    if let Err(err) = self.sync_func_if_stale(tenant_id, abort, false).await {
+    let org_id = session.org_id();
+    if let Err(err) = self.sync_func_if_stale(org_id, abort, false).await {
       return ScriptReply::Error(format!("ERR {err}").into_bytes());
     }
-    let registry = self.registry_rc(tenant_id);
+    let registry = self.registry_rc(org_id);
     let budget = session.statement_budget(session.batch_now());
     let logical_byte = Cell::new(0_i64);
     let write_log = (!read_only).then(WriteCommitLog::new);
@@ -597,9 +595,9 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     let Some((key_li, arg_li)) = split_key_arg_li(raw_num_key, rest) else {
       return ScriptReply::error(b"ERR invalid number of keys");
     };
-    let tenant_id = session.tenant_id();
-    if !self.script_epoch.borrow().contains_key(&tenant_id)
-      && let Err(err) = self.sync_script_epoch(tenant_id).await
+    let org_id = session.org_id();
+    if !self.script_epoch.borrow().contains_key(&org_id)
+      && let Err(err) = self.sync_script_epoch(org_id).await
     {
       return ScriptReply::Error(format!("ERR {err}").into_bytes());
     }
@@ -614,13 +612,13 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     // or clears the cache after this call, and the epoch comparison below keeps
     // a flushed prototype from being reinserted.
     let prepared = if is_sha {
-      let store = self.script_store_rc(tenant_id);
+      let store = self.script_store_rc(org_id);
       match store.prepare_evalsha(&mut vm, src_or_sha, key_li, arg_li) {
         Err(LuaError::NoScript) => {
           let Some(sha1) = ScriptStore::digest_from_hex(src_or_sha) else {
             return lua_err_reply(&LuaError::NoScript);
           };
-          let (remote_epoch, src_opt) = match self.load_script_source(tenant_id, &sha1).await {
+          let (remote_epoch, src_opt) = match self.load_script_source(org_id, &sha1).await {
             Ok(pair) => pair,
             Err(err) => return ScriptReply::Error(format!("ERR {err}").into_bytes()),
           };
@@ -634,7 +632,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
           let local_epoch = self
             .script_epoch
             .borrow()
-            .get(&tenant_id)
+            .get(&org_id)
             .copied()
             .unwrap_or(0);
           // A delayed snapshot may report an older epoch; only a strictly
@@ -642,10 +640,10 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
           if remote_epoch > local_epoch {
             // A peer flushed the cache between the local miss and this read, so
             // every older cached prototype is stale before the source lands.
-            self.with_tenant_lua_mut(tenant_id, |_, store| store.flush());
-            self.record_script_epoch(tenant_id, remote_epoch);
+            self.with_org_lua_mut(org_id, |_, store| store.flush());
+            self.record_script_epoch(org_id, remote_epoch);
           }
-          self.with_tenant_lua_mut(tenant_id, |_, store| {
+          self.with_org_lua_mut(org_id, |_, store| {
             store.insert_digest(&sha1, Rc::clone(&proto));
           });
           bind_args(&mut vm, key_li, arg_li);
@@ -659,7 +657,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
         Err(err) => return lua_err_reply(&err),
       };
       if let Err(msg) = self
-        .cache_persisted_script(tenant_id, &sha1, src_or_sha, Rc::clone(&proto))
+        .cache_persisted_script(org_id, &sha1, src_or_sha, Rc::clone(&proto))
         .await
       {
         return ScriptReply::Error(format!("ERR {msg}").into_bytes());
@@ -686,9 +684,9 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       return arity_err_reply(b"SCRIPT");
     };
     let rest = arg_li.get(1..).unwrap_or(&[]);
-    let tenant_id = session.tenant_id();
-    if !self.script_epoch.borrow().contains_key(&tenant_id)
-      && let Err(err) = self.sync_script_epoch(tenant_id).await
+    let org_id = session.org_id();
+    if !self.script_epoch.borrow().contains_key(&org_id)
+      && let Err(err) = self.sync_script_epoch(org_id).await
     {
       return ScriptReply::Error(format!("ERR {err}").into_bytes());
     }
@@ -700,10 +698,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
         Ok(compiled) => compiled,
         Err(err) => return lua_err_reply(&err),
       };
-      if let Err(msg) = self
-        .cache_persisted_script(tenant_id, &sha1, src, proto)
-        .await
-      {
+      if let Err(msg) = self.cache_persisted_script(org_id, &sha1, src, proto).await {
         return ScriptReply::Error(format!("ERR {msg}").into_bytes());
       }
       return ScriptReply::Bulk(hex_sha1(&sha1));
@@ -721,22 +716,21 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
         }
       }
       if !sha_li.is_empty() {
-        let (remote_epoch, source_li) = match self.load_script_source_many(tenant_id, &sha_li).await
-        {
+        let (remote_epoch, source_li) = match self.load_script_source_many(org_id, &sha_li).await {
           Ok(pair) => pair,
           Err(err) => return ScriptReply::Error(format!("ERR {err}").into_bytes()),
         };
         let local_epoch = self
           .script_epoch
           .borrow()
-          .get(&tenant_id)
+          .get(&org_id)
           .copied()
           .unwrap_or(0);
         if remote_epoch > local_epoch {
-          self.with_tenant_lua_mut(tenant_id, |_, store| store.flush());
-          self.record_script_epoch(tenant_id, remote_epoch);
+          self.with_org_lua_mut(org_id, |_, store| store.flush());
+          self.record_script_epoch(org_id, remote_epoch);
         }
-        let store = self.script_store_rc(tenant_id);
+        let store = self.script_store_rc(org_id);
         for ((sha1, source), idx) in sha_li.iter().zip(source_li).zip(pos_li) {
           if let Some(slot) = exists_li.get_mut(idx) {
             *slot = i64::from(store.contains_digest(sha1) || source.is_some());
@@ -746,10 +740,10 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       return ScriptReply::Array(exists_li.into_iter().map(ScriptReply::Integer).collect());
     }
     if sub.eq_ignore_ascii_case(b"FLUSH") {
-      return match self.flush_script(tenant_id).await {
+      return match self.flush_script(org_id).await {
         Ok(epoch) => {
-          self.with_tenant_lua_mut(tenant_id, |_, script_store| script_store.flush());
-          self.record_script_epoch(tenant_id, epoch);
+          self.with_org_lua_mut(org_id, |_, script_store| script_store.flush());
+          self.record_script_epoch(org_id, epoch);
           ScriptReply::status(b"OK")
         }
         Err(err) => ScriptReply::Error(format!("ERR {err}").into_bytes()),

@@ -43,23 +43,23 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       SqlType::Regtype => {
         dict::type_by_oid(oid).is_some()
           || self
-            .find_in_scope(|tenant, db| self.source.enum_by_oid(tenant, db, oid))
+            .find_in_scope(|org, db| self.source.enum_by_oid(org, db, oid))
             .is_some()
       }
       SqlType::Regproc | SqlType::Regprocedure => {
         dict::proc_by_oid(oid).is_some()
           || self
-            .find_in_scope(|tenant, db| {
+            .find_in_scope(|org, db| {
               self
                 .source
-                .routine_li(tenant, db)
+                .routine_li(org, db)
                 .into_iter()
                 .find(|routine| routine.oid == oid)
             })
             .is_some()
       }
       SqlType::Regrole => self
-        .find_in_scope(|tenant, _| self.source.role_by_oid(tenant, oid))
+        .find_in_scope(|org, _| self.source.role_by_oid(org, oid))
         .is_some(),
       SqlType::Regnamespace => self.schema_by_pg_oid(oid).is_some(),
       SqlType::Regclass => self.relation_exists(oid),
@@ -76,7 +76,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       if schema_id == SchemaId::new(0) {
         return self.builtin_type_oid(name);
       }
-      return self.find_in_scope(|tenant, db| self.enum_oid_matching(tenant, db, schema_id, name));
+      return self.find_in_scope(|org, db| self.enum_oid_matching(org, db, schema_id, name));
     }
     if let Some(oid) = self.builtin_type_oid(name) {
       return Some(oid);
@@ -85,8 +85,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       let Some(schema_id) = self.schema_id(&schema) else {
         continue;
       };
-      let found =
-        self.find_in_scope(|tenant, db| self.enum_oid_matching(tenant, db, schema_id, name));
+      let found = self.find_in_scope(|org, db| self.enum_oid_matching(org, db, schema_id, name));
       if found.is_some() {
         return found;
       }
@@ -158,8 +157,8 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         return Some(row.oid);
       }
     }
-    for (tenant, db) in self.ctx.scope_li(self.source) {
-      for routine in self.source.routine_li(tenant, db) {
+    for (org, db) in self.ctx.scope_li(self.source) {
+      for routine in self.source.routine_li(org, db) {
         if !name.matches(routine.name.as_str()) || !schema_ok(routine.namespace_oid) {
           continue;
         }
@@ -180,7 +179,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     let name = part_li.first()?;
     self
       .source
-      .role_li(self.tenant())
+      .role_li(self.org())
       .iter()
       .find(|role| name.matches(role.name.as_str()))
       .map(|role| role.pg_oid)
@@ -202,7 +201,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       return Some(SchemaId::new(u64::MAX));
     }
     let mut index = 0;
-    while let Some(schema) = self.source.schema_at(self.tenant(), self.db(), index) {
+    while let Some(schema) = self.source.schema_at(self.org(), self.db(), index) {
       if name.matches(schema.name.as_str()) {
         return Some(schema.schema_id);
       }
@@ -220,7 +219,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       return Some(SchemaId::new(u64::MAX));
     }
     let mut index = 0;
-    while let Some(schema) = self.source.schema_at(self.tenant(), self.db(), index) {
+    while let Some(schema) = self.source.schema_at(self.org(), self.db(), index) {
       if schema_pg_oid(schema.schema_id) == oid {
         return Some(schema.schema_id);
       }
@@ -238,13 +237,13 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
 
   fn enum_oid_matching(
     &self,
-    tenant: TenantId,
+    org: OrgId,
     db: DatabaseId,
     schema_id: SchemaId,
     name: &IdentPart,
   ) -> Option<u32> {
     let mut index = 0;
-    while let Some(item) = self.source.enum_at(tenant, db, index) {
+    while let Some(item) = self.source.enum_at(org, db, index) {
       if item.schema_id == schema_id && name.matches(item.name.as_str()) {
         return Some(item.pg_oid);
       }

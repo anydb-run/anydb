@@ -111,24 +111,24 @@ fn empty_result_is_a_tag_object_in_json() {
   let set = ResultSet {
     column_li: Vec::new(),
     row_li: Vec::new(),
-    tag: Some(String::from("CREATE TENANT")),
+    tag: Some(String::from("CREATE ORG")),
     empty_query: false,
     notice_li: Vec::new(),
   };
   let text = render(&set, OutputFormat::Json);
-  assert_eq!(text, "{\"tag\":\"CREATE TENANT\"}\n");
+  assert_eq!(text, "{\"tag\":\"CREATE ORG\"}\n");
 }
 
 #[test]
 fn completion_tag_is_rendered_in_every_format() {
   let set = ResultSet {
-    tag: Some(String::from("CREATE TENANT")),
+    tag: Some(String::from("CREATE ORG")),
     ..ResultSet::default()
   };
   for (format, expected) in [
-    (OutputFormat::Table, "CREATE TENANT\n"),
-    (OutputFormat::Csv, "tag\nCREATE TENANT\n"),
-    (OutputFormat::Json, "{\"tag\":\"CREATE TENANT\"}\n"),
+    (OutputFormat::Table, "CREATE ORG\n"),
+    (OutputFormat::Csv, "tag\nCREATE ORG\n"),
+    (OutputFormat::Json, "{\"tag\":\"CREATE ORG\"}\n"),
   ] {
     assert_eq!(render(&set, format), expected);
   }

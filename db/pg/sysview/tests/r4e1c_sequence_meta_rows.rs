@@ -2,7 +2,7 @@
 //! ownership metadata instead of hardcoded placeholders.
 
 use anydb_base::{
-  AuthCredential, DatabaseId, EngineKind, OwnedDatum, RoleId, RoleScope, TenantId, TimeoutCeiling,
+  AuthCredential, DatabaseId, EngineKind, OrgId, OwnedDatum, RoleId, RoleScope, TimeoutCeiling,
 };
 use anydb_pg_binder::SchemaSnapshotExt;
 use anydb_plan::SchemaSnapshot;
@@ -19,9 +19,9 @@ const DDL: &str = "
 fn setup() -> (SnapshotSource, SysContext) {
   let snapshot = SchemaSnapshot::from_ddl(DDL).expect("snapshot");
   let source = SnapshotSource::from_snapshot(&snapshot).with_role_li(vec![
-    anydb_tenant::TenantRole {
+    anydb_org::OrgRole {
       user_id: None,
-      tenant_id: TenantId::new(1),
+      org_id: OrgId::new(1),
       role_id: RoleId::new(1),
       pg_oid: 1_001,
       name: "postgres".into(),
@@ -38,9 +38,9 @@ fn setup() -> (SnapshotSource, SysContext) {
       credential: AuthCredential::None,
       timeout_ceiling: TimeoutCeiling::default(),
     },
-    anydb_tenant::TenantRole {
+    anydb_org::OrgRole {
       user_id: None,
-      tenant_id: TenantId::new(1),
+      org_id: OrgId::new(1),
       role_id: RoleId::new(10),
       pg_oid: 1_010,
       name: "alice".into(),
@@ -59,11 +59,11 @@ fn setup() -> (SnapshotSource, SysContext) {
     },
   ]);
   let session = SessionAuth::database_scoped(
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(1),
     RoleId::new(10),
     "anydb",
-    "tenant_a",
+    "org_a",
     "alice",
   );
   (source, SysContext::new(session, 1_700_000_000, 4242))

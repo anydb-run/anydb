@@ -13,7 +13,7 @@ pub(crate) struct CatalogPlane<B: KvClient> {
   /// Catalog bound to this core's TiKV client.
   pub(crate) kv: Rc<Catalog<B>>,
   /// Lazily loaded per-database catalog view of this core.
-  pub(crate) dir: Rc<RefCell<TenantCatalog>>,
+  pub(crate) dir: Rc<RefCell<OrgCatalog>>,
   /// Per-core PostgreSQL table ACL, default-privilege, and default-role table.
   pub(crate) acl: RefCell<PgAclState>,
   /// Per-core auto-increment windows.
@@ -36,7 +36,7 @@ pub(crate) struct CatalogPlane<B: KvClient> {
 pub(crate) struct StorePlane<B: KvClient> {
   /// Control-plane backend bound to the `<prefix>_sys` keyspace.
   ///
-  /// Tenants, roles, the catalog, auto-increment watermarks and coordination
+  /// Orgs, roles, the catalog, auto-increment watermarks and coordination
   /// leases live here instead of competing with the user data plane.
   pub(crate) sys_backend: B,
   /// Shared per-core transport behind every real TiKV client.
@@ -90,7 +90,7 @@ pub(crate) struct ClusterPlane<B: KvClient> {
   pub(crate) local_abort_hook: RefCell<HashMap<usize, LocalAbortHook>>,
   /// Multi-core broadcast bus of this node.
   pub(crate) peer_db_hook: RefCell<Option<PeerDbHook>>,
-  /// Active background inbound subscription abort handles keyed by `(tenant, db, name)`.
+  /// Active background inbound subscription abort handles keyed by `(org, db, name)`.
   pub(crate) sub_abort: Rc<RefCell<SubAbortMap>>,
 }
 
@@ -98,8 +98,8 @@ pub(crate) struct ClusterPlane<B: KvClient> {
 pub(crate) struct RuntimePlane {
   /// Per-operator memory budget in bytes.
   pub(crate) work_mem: usize,
-  /// Creation-time template for `CREATE TENANT`.
-  pub(crate) default_tenant_timeout: TimeoutCeiling,
+  /// Creation-time template for `CREATE ORG`.
+  pub(crate) default_org_timeout: TimeoutCeiling,
   /// Allocate a conflict identity only after the arbiter probe.
   pub(crate) on_conflict_defer_autoid: bool,
   /// Whether READ COMMITTED checks the commit timestamp of each read.
@@ -107,7 +107,7 @@ pub(crate) struct RuntimePlane {
   pub(crate) cpu_policy: GroupPolicy,
   /// Worker sink forwarding usage slices to the Infra core.
   pub(crate) usage_sink: RefCell<Option<UsageSink>>,
-  /// Compacted usage totals indexed by `(tenant_id, db_id)`.
+  /// Compacted usage totals indexed by `(org_id, db_id)`.
   pub(crate) usage_committed: RefCell<UsageBucketMap>,
   /// Pending dropped table ranges queued for GC safe-point drain.
   pub(crate) gc_queue: RefCell<GcQueue>,
@@ -140,7 +140,7 @@ pub(crate) struct LeasePlane {
   pub(crate) active_txn_ts: RefCell<HashMap<u32, u64>>,
 }
 
-/// Catalog invalidation and tenant snapshot plumbing of one core.
+/// Catalog invalidation and org snapshot plumbing of one core.
 pub(crate) struct InvalPlane<B: KvClient> {
   /// Local DDL invalidations forwarded to the Infra core for cross-worker fan-out.
   pub(crate) inv_tx: RefCell<Option<InvalidationTx>>,
@@ -152,9 +152,9 @@ pub(crate) struct InvalPlane<B: KvClient> {
   /// Per-database lazy load state and invalidation epochs.
   pub(crate) db_state: RefCell<DbStateMap>,
   /// Bounded dual-limit cache for `_sys` role graphs and `_pg` single-database auth entries.
-  pub(crate) tenant_cache: RefCell<tenant_cache::TenantAuthCache>,
-  /// Weak handles of every tenant plane registered on this core.
-  pub(crate) tenant_plane_li: RefCell<Vec<Weak<EmbedTenantPlane<B>>>>,
+  pub(crate) org_cache: RefCell<org_cache::OrgAuthCache>,
+  /// Weak handles of every org plane registered on this core.
+  pub(crate) org_plane_li: RefCell<Vec<Weak<EmbedOrgPlane<B>>>>,
   /// Monotonic id generator for inbound subscription worker registrations.
   pub(crate) next_sub_id: Cell<u64>,
 }

@@ -8,7 +8,7 @@ use std::{
 };
 
 use anydb_admin::{
-  Admin, Tenant,
+  Admin, Org,
   usage::{Database, Publisher, Reader, Scope},
 };
 use clap_args::{
@@ -23,20 +23,20 @@ use webpki_roots::TLS_SERVER_ROOTS;
 
 use crate::error::{Error, Result};
 
-const TENANT_PASS: &str = "ANYDB_TENANT_PASSWORD";
+const ORG_PASS: &str = "ANYDB_ORG_PASSWORD";
 const PUBLISHER_PASS: &str = "ANYDB_PUBLISHER_PASSWORD";
 const READER_PASS: &str = "ANYDB_READER_PASSWORD";
 const POLICY_PASS: &str = "ANYDB_POLICY_PASSWORD";
 const ADMIN_PASS: &str = "ANYDB_ADMIN_PASSWORD";
 
 fn command(cmd: Command) -> Command {
-  let tenant = arg!(<tenant> "Tenant ID").value_parser(value_parser!(u64));
-  let user = arg!(<user> "Tenant user ID").value_parser(value_parser!(u64));
+  let org = arg!(<org> "Organization ID").value_parser(value_parser!(u64));
+  let user = arg!(<user> "Database user ID").value_parser(value_parser!(u64));
   let group = arg!(<group> "CPU group");
   let month = arg!(<month> "UTC YYYYMM").value_parser(value_parser!(u32));
   let db = arg!(<db> "Stable database ID").value_parser(value_parser!(u64));
   cmd.about("Manage CPU groups and read usage from a metadata Valkey")
-    .after_help("Set ANYDB_ADMIN_PASSWORD for platform commands, ANYDB_TENANT_PASSWORD for group membership, ANYDB_READER_PASSWORD for reports or ANYDB_PUBLISHER_PASSWORD for trusted projection updates. Password rotation needs both platform and target passwords. Use ANYDB_POLICY_PASSWORD for the read-only daemon account.")
+    .after_help("Set ANYDB_ADMIN_PASSWORD for platform commands, ANYDB_ORG_PASSWORD for group membership, ANYDB_READER_PASSWORD for reports or ANYDB_PUBLISHER_PASSWORD for trusted projection updates. Password rotation needs both platform and target passwords. Use ANYDB_POLICY_PASSWORD for the read-only daemon account.")
     .subcommand_required(true)
     .arg(arg!(--host <HOST>).default_value("127.0.0.1"))
     .arg(arg!(--port <PORT>).value_parser(value_parser!(u16)).default_value("6379"))
@@ -46,21 +46,21 @@ fn command(cmd: Command) -> Command {
     .subcommand(Command::new("init").about("Seed missing free and paid CPU groups"))
     .subcommand(Command::new("set-group").about("Set CPU time per query").arg(group.clone())
       .arg(arg!(<ms>).value_parser(value_parser!(u32).range(1..))))
-    .subcommand(Command::new("grant").about("Enable a group for a tenant").arg(tenant.clone()).arg(group.clone()))
-    .subcommand(Command::new("revoke").about("Suspend a group for a tenant").arg(tenant.clone()).arg(group.clone()))
+    .subcommand(Command::new("grant").about("Enable a group for an organization").arg(org.clone()).arg(group.clone()))
+    .subcommand(Command::new("revoke").about("Suspend a group for an organization").arg(org.clone()).arg(group.clone()))
     .subcommand(Command::new("policy-password").about("Create or rotate the read-only daemon account"))
-    .subcommand(Command::new("tenant-password").about("Create or rotate the tenant group account").arg(tenant.clone()))
-    .subcommand(Command::new("reader-password").about("Create or rotate the read-only billing account").arg(tenant.clone()))
-    .subcommand(Command::new("groups").about("List tenant grants or effective user groups").arg(tenant.clone()).arg(user.clone().required(false)))
-    .subcommand(Command::new("add").about("Assign a group to a user").arg(tenant.clone()).arg(user.clone()).arg(group.clone()))
-    .subcommand(Command::new("remove").about("Remove a group from a user").arg(tenant.clone()).arg(user.clone()).arg(group))
-    .subcommand(Command::new("cpu").about("Resolve the user CPU budget in milliseconds").arg(tenant.clone()).arg(user))
+    .subcommand(Command::new("org-password").about("Create or rotate the org group account").arg(org.clone()))
+    .subcommand(Command::new("reader-password").about("Create or rotate the read-only billing account").arg(org.clone()))
+    .subcommand(Command::new("groups").about("List org grants or effective user groups").arg(org.clone()).arg(user.clone().required(false)))
+    .subcommand(Command::new("add").about("Assign a group to a user").arg(org.clone()).arg(user.clone()).arg(group.clone()))
+    .subcommand(Command::new("remove").about("Remove a group from a user").arg(org.clone()).arg(user.clone()).arg(group))
+    .subcommand(Command::new("cpu").about("Resolve the user CPU budget in milliseconds").arg(org.clone()).arg(user))
     .subcommand(Command::new("publish").about("Publish one cumulative database snapshot from a trusted ledger (JSON)")
-      .arg(tenant.clone()).arg(month.clone()).arg(arg!(<engine>)).arg(db).arg(arg!(<file>))
+      .arg(org.clone()).arg(month.clone()).arg(arg!(<engine>)).arg(db).arg(arg!(<file>))
       .arg(arg!(--user <ID>).value_parser(value_parser!(u64))))
     .subcommand(Command::new("usage").about("Read monthly usage by database")
-      .arg(tenant).arg(month)
-      .arg(arg!(--user <ID> "Filter by tenant user").value_parser(value_parser!(u64)))
+      .arg(org).arg(month)
+      .arg(arg!(--user <ID> "Filter by database user").value_parser(value_parser!(u64)))
       .arg(arg!(--engine <NAME>).requires("db"))
       .arg(arg!(--db <ID>).requires("engine").value_parser(value_parser!(u64))))
     .mut_subcommands(|cmd| cmd.arg(arg!(-h --help "Print help").action(ArgAction::Help)))
@@ -131,7 +131,7 @@ async fn run(root: ArgMatches) -> Result<()> {
     }
   }
   let (op, m) = root.subcommand().ok_or(Error::Argument)?;
-  let id = || get::<u64>(m, "tenant").copied();
+  let id = || get::<u64>(m, "org").copied();
   let user = || get::<u64>(m, "user").copied();
   let group = || get::<String>(m, "group").map(String::as_str);
   match op {
@@ -141,23 +141,19 @@ async fn run(root: ArgMatches) -> Result<()> {
       return usage(reader, m).await;
     }
     "add" | "remove" | "groups" | "cpu" => {
-      let tenant = Tenant::connect(conf, id()?, password(TENANT_PASS)?.as_bytes()).await?;
+      let org = Org::connect(conf, id()?, password(ORG_PASS)?.as_bytes()).await?;
       match op {
-        "add" => writeln!(
-          stdout(),
-          "{}",
-          tenant.add_user_group(user()?, group()?).await?
-        )?,
+        "add" => writeln!(stdout(), "{}", org.add_user_group(user()?, group()?).await?)?,
         "remove" => writeln!(
           stdout(),
           "{}",
-          tenant.remove_user_group(user()?, group()?).await?
+          org.remove_user_group(user()?, group()?).await?
         )?,
-        "cpu" => writeln!(stdout(), "{}", tenant.user_cpu_ms(user()?).await?)?,
+        "cpu" => writeln!(stdout(), "{}", org.user_cpu_ms(user()?).await?)?,
         _ => {
           let mut group_li = match m.get_one::<u64>("user") {
-            Some(&user) => tenant.user_group_li(user).await?,
-            None => tenant.group_li().await?,
+            Some(&user) => org.user_group_li(user).await?,
+            None => org.group_li().await?,
           };
           group_li.sort_unstable();
           writeln!(stdout(), "{}", sonic_rs::to_string(&group_li)?)?;
@@ -181,9 +177,9 @@ async fn run(root: ArgMatches) -> Result<()> {
         "set-group" => admin.set_group(group()?, *get(m, "ms")?).await?,
         "grant" => writeln!(stdout(), "{}", admin.grant_group(id()?, group()?).await?)?,
         "revoke" => writeln!(stdout(), "{}", admin.revoke_group(id()?, group()?).await?)?,
-        "tenant-password" => {
+        "org-password" => {
           admin
-            .set_tenant_password(id()?, password(TENANT_PASS)?.as_bytes())
+            .set_org_password(id()?, password(ORG_PASS)?.as_bytes())
             .await?
         }
         "reader-password" => {

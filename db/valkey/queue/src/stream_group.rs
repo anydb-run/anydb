@@ -468,7 +468,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
       return Ok(Vec::new());
     }
     let (begin, end) = consumer_pel_range(
-      self.tenant_id(),
+      self.org_id(),
       self.phys_db(),
       consumer_meta.version,
       group,
@@ -480,7 +480,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     }
     let now = self.store.now_ms(&ctx.view());
     let key_probe = consumer_pel_key(
-      self.tenant_id(),
+      self.org_id(),
       self.phys_db(),
       consumer_meta.version,
       group,
@@ -612,7 +612,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     cfg: &PendingRangeCfg,
   ) -> Result<Vec<PendingEntry>> {
     let (begin, end) = pel_bound_range(
-      self.tenant_id(),
+      self.org_id(),
       self.phys_db(),
       group_meta.version,
       group,

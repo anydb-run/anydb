@@ -3,7 +3,7 @@
 use core::time::Duration;
 use std::time::Instant;
 
-use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget};
 use anydb_catalog::CancelReason;
 use anydb_kv::KvClient;
 use anydb_net::CancelRegistry;
@@ -20,8 +20,8 @@ pub type PeerDbReplyRx = MAsyncRx<mpmc::Ring<usize>>;
 
 /// One cross-core database-session request addressed to a sibling worker core.
 pub struct PeerDbReq {
-  /// Tenant whose database sessions are counted or terminated.
-  pub tenant_id: TenantId,
+  /// Org whose database sessions are counted or terminated.
+  pub org_id: OrgId,
   /// Database whose sessions are counted or terminated.
   pub db_id: DatabaseId,
   /// Count or terminate request.
@@ -33,9 +33,9 @@ pub struct PeerDbReq {
 /// Action requested against active and parked connections of one database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdleDbAction {
-  /// Count active and parked idle sessions attached to `(tenant_id, db_id)`.
+  /// Count active and parked idle sessions attached to `(org_id, db_id)`.
   Count,
-  /// Abort and wake active and parked idle sessions attached to `(tenant_id, db_id)`.
+  /// Abort and wake active and parked idle sessions attached to `(org_id, db_id)`.
   Terminate,
 }
 
@@ -107,19 +107,19 @@ impl LocalAbortHook {
     }
   }
 
-  /// Appends the `(pid, tenant, database)` of every parked session.
-  fn parked_session_li(&self, out: &mut Vec<(u32, TenantId, DatabaseId)>) {
+  /// Appends the `(pid, org, database)` of every parked session.
+  fn parked_session_li(&self, out: &mut Vec<(u32, OrgId, DatabaseId)>) {
     for (pid, entry) in self.idle_cancel.borrow().iter() {
-      out.push((*pid, entry.tenant_id, entry.db_id));
+      out.push((*pid, entry.org_id, entry.db_id));
     }
   }
 
   /// Counts or terminates the parked sessions attached to one database.
-  fn idle_db_session(&self, tenant_id: TenantId, db_id: DatabaseId, action: IdleDbAction) -> usize {
+  fn idle_db_session(&self, org_id: OrgId, db_id: DatabaseId, action: IdleDbAction) -> usize {
     let map = self.idle_cancel.borrow();
     let mut cnt = 0_usize;
     for entry in map.values() {
-      if entry.tenant_id != tenant_id || entry.db_id != db_id {
+      if entry.org_id != org_id || entry.db_id != db_id {
         continue;
       }
       cnt += 1;
@@ -156,7 +156,7 @@ impl PeerDbHook {
   /// Broadcasts one request, returning the expected reply count and receiver.
   fn request(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     action: IdleDbAction,
   ) -> Option<(usize, PeerDbReplyRx)> {
@@ -167,7 +167,7 @@ impl PeerDbHook {
     let mut sent = 0_usize;
     for tx in &self.tx_li {
       let req = PeerDbReq {
-        tenant_id,
+        org_id,
         db_id,
         action,
         reply: reply_tx.clone(),
@@ -214,12 +214,12 @@ impl<B: KvClient> EngineCtx<B> {
     }
   }
 
-  /// Collects the `(pid, tenant, database)` of every parked session.
+  /// Collects the `(pid, org, database)` of every parked session.
   ///
-  /// A dehydrated wire backend still owns a connection slot and a tenant
+  /// A dehydrated wire backend still owns a connection slot and an org
   /// quota, so it must stay visible to `pg_stat_activity` and to the
   /// superuser-only cancel/terminate path that validates the target there.
-  pub(crate) fn parked_session_li(&self) -> Vec<(u32, TenantId, DatabaseId)> {
+  pub(crate) fn parked_session_li(&self) -> Vec<(u32, OrgId, DatabaseId)> {
     let mut out = Vec::new();
     for hook in self.cluster.local_abort_hook.borrow().values() {
       hook.parked_session_li(&mut out);
@@ -227,52 +227,48 @@ impl<B: KvClient> EngineCtx<B> {
     out
   }
 
-  /// Counts parked idle sessions attached to `(tenant_id, db_id)` on this core.
-  pub(crate) fn local_idle_db_session_cnt(&self, tenant_id: TenantId, db_id: DatabaseId) -> usize {
+  /// Counts parked idle sessions attached to `(org_id, db_id)` on this core.
+  pub(crate) fn local_idle_db_session_cnt(&self, org_id: OrgId, db_id: DatabaseId) -> usize {
     self
       .cluster
       .local_abort_hook
       .borrow()
       .values()
-      .map(|hook| hook.idle_db_session(tenant_id, db_id, IdleDbAction::Count))
+      .map(|hook| hook.idle_db_session(org_id, db_id, IdleDbAction::Count))
       .sum()
   }
 
-  /// Terminates parked idle sessions attached to `(tenant_id, db_id)` on this core.
-  pub(crate) fn terminate_local_idle_db_sessions(
-    &self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-  ) -> usize {
+  /// Terminates parked idle sessions attached to `(org_id, db_id)` on this core.
+  pub(crate) fn terminate_local_idle_db_sessions(&self, org_id: OrgId, db_id: DatabaseId) -> usize {
     self
       .cluster
       .local_abort_hook
       .borrow()
       .values()
-      .map(|hook| hook.idle_db_session(tenant_id, db_id, IdleDbAction::Terminate))
+      .map(|hook| hook.idle_db_session(org_id, db_id, IdleDbAction::Terminate))
       .sum()
   }
 
-  /// Counts both active and parked local sessions attached to `(tenant_id, db_id)`.
-  pub fn local_db_session_cnt(&self, tenant_id: TenantId, db_id: DatabaseId) -> usize {
+  /// Counts both active and parked local sessions attached to `(org_id, db_id)`.
+  pub fn local_db_session_cnt(&self, org_id: OrgId, db_id: DatabaseId) -> usize {
     let active = self
       .cluster
       .activity_map
       .borrow()
       .values()
-      .filter(|activity| activity.tenant_id == tenant_id && activity.db_id == db_id)
+      .filter(|activity| activity.org_id == org_id && activity.db_id == db_id)
       .count();
-    active + self.local_idle_db_session_cnt(tenant_id, db_id)
+    active + self.local_idle_db_session_cnt(org_id, db_id)
   }
 
-  /// Terminates every active and parked local session attached to `(tenant_id, db_id)`.
-  pub fn terminate_local_db_sessions(&self, tenant_id: TenantId, db_id: DatabaseId) -> usize {
+  /// Terminates every active and parked local session attached to `(org_id, db_id)`.
+  pub fn terminate_local_db_sessions(&self, org_id: OrgId, db_id: DatabaseId) -> usize {
     let local_pid_li: Vec<u32> = self
       .cluster
       .activity_map
       .borrow()
       .iter()
-      .filter(|(_, activity)| activity.tenant_id == tenant_id && activity.db_id == db_id)
+      .filter(|(_, activity)| activity.org_id == org_id && activity.db_id == db_id)
       .map(|(pid, _)| *pid)
       .collect();
     let mut signaled = 0_usize;
@@ -281,17 +277,17 @@ impl<B: KvClient> EngineCtx<B> {
         signaled += 1;
       }
     }
-    signaled + self.terminate_local_idle_db_sessions(tenant_id, db_id)
+    signaled + self.terminate_local_idle_db_sessions(org_id, db_id)
   }
 
   /// Sums active and parked sessions on sibling worker cores of this node.
   pub(crate) async fn peer_db_session_cnt(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     budget: TimeoutBudget,
   ) -> usize {
-    let Some((expected, rx)) = self.invoke_peer_db(tenant_id, db_id, IdleDbAction::Count) else {
+    let Some((expected, rx)) = self.invoke_peer_db(org_id, db_id, IdleDbAction::Count) else {
       return 0;
     };
     let mut total = 0_usize;
@@ -311,12 +307,11 @@ impl<B: KvClient> EngineCtx<B> {
   /// Terminates and briefly drains database sessions across sibling worker cores of this node.
   pub(crate) async fn terminate_peer_db_sessions(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     budget: TimeoutBudget,
   ) {
-    let Some((expected, rx)) = self.invoke_peer_db(tenant_id, db_id, IdleDbAction::Terminate)
-    else {
+    let Some((expected, rx)) = self.invoke_peer_db(org_id, db_id, IdleDbAction::Terminate) else {
       return;
     };
     let deadline = peer_wait_deadline(budget, Duration::from_millis(150));
@@ -333,14 +328,14 @@ impl<B: KvClient> EngineCtx<B> {
 
   fn invoke_peer_db(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     action: IdleDbAction,
   ) -> Option<(usize, PeerDbReplyRx)> {
     let hook = self.cluster.peer_db_hook.borrow();
     hook
       .as_ref()
-      .and_then(|hook| hook.request(tenant_id, db_id, action))
+      .and_then(|hook| hook.request(org_id, db_id, action))
   }
 }
 

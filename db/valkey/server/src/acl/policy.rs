@@ -2,8 +2,8 @@
 
 use core::str::from_utf8;
 
-use anydb_base::{AuthCredential, EngineKind, RoleId, TenantId};
-use anydb_tenant::AclRecord;
+use anydb_base::{AuthCredential, EngineKind, OrgId, RoleId};
+use anydb_org::AclRecord;
 use hipstr::LocalHipStr;
 
 use super::{
@@ -456,7 +456,7 @@ impl AclPolicy {
   #[must_use]
   pub fn record_li(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     role_id: RoleId,
     credential: &AuthCredential,
   ) -> Vec<AclRecord> {
@@ -465,11 +465,11 @@ impl AclPolicy {
       if idx == 0 {
         for clause in selector.record_clause_li() {
           let flag = flag_for_clause(&clause) | ACL_FLAG_ALLOW;
-          record_li.push(acl_record(tenant_id, role_id, clause, flag, credential));
+          record_li.push(acl_record(org_id, role_id, clause, flag, credential));
         }
       } else {
         record_li.push(acl_record(
-          tenant_id,
+          org_id,
           role_id,
           format!("({})", selector.record_clause_li().join(" ")),
           ACL_FLAG_ALLOW,
@@ -481,7 +481,7 @@ impl AclPolicy {
       let mut pattern = String::from(if rule.allow { "host:" } else { "!host:" });
       pattern.push_str(rule.pattern.as_str());
       record_li.push(acl_record(
-        tenant_id,
+        org_id,
         role_id,
         pattern,
         ACL_FLAG_HOST | flag_allow(rule.allow),
@@ -513,14 +513,14 @@ impl AclPolicy {
 
 /// Builds one persisted ACL row.
 fn acl_record(
-  tenant_id: TenantId,
+  org_id: OrgId,
   role_id: RoleId,
   pattern: String,
   flag: u64,
   credential: &AuthCredential,
 ) -> AclRecord {
   AclRecord {
-    tenant_id,
+    org_id,
     engine: EngineKind::Valkey,
     role_id,
     pattern: LocalHipStr::from(pattern),

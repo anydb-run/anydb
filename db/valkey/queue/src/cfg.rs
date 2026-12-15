@@ -1,7 +1,7 @@
 //! Per-core queue configuration and physical key projection.
 
 use anydb_autoid::{AutoIdCfg, AutoIdKey, AutoIdKind};
-use anydb_base::TenantId;
+use anydb_base::OrgId;
 use anydb_valkey_store::{
   CONTAINER_INLINE_MAX_BYTES, PhysDb, STRING_CHUNK_BYTES, SubTag, ValkeyKeyspace, sub_key,
 };
@@ -75,10 +75,10 @@ impl QueueCfg {
 /// rotation namespaces separate.
 #[inline]
 #[must_use]
-pub fn queue_seq_key(tenant_id: TenantId, phys: PhysDb, queue_seq: u64) -> AutoIdKey {
+pub fn queue_seq_key(org_id: OrgId, phys: PhysDb, queue_seq: u64) -> AutoIdKey {
   AutoIdKey::domain(
     AutoIdKind::Queue,
-    tenant_id.get(),
+    org_id.get(),
     autoid_db_id(phys),
     queue_seq,
     0,
@@ -88,10 +88,10 @@ pub fn queue_seq_key(tenant_id: TenantId, phys: PhysDb, queue_seq: u64) -> AutoI
 /// Identity of the AutoID sequence feeding the left side of one queue.
 #[inline]
 #[must_use]
-pub fn queue_head_seq_key(tenant_id: TenantId, phys: PhysDb, queue_seq: u64) -> AutoIdKey {
+pub fn queue_head_seq_key(org_id: OrgId, phys: PhysDb, queue_seq: u64) -> AutoIdKey {
   AutoIdKey::domain(
     AutoIdKind::Queue,
-    tenant_id.get(),
+    org_id.get(),
     autoid_db_id(phys),
     queue_seq,
     1,
@@ -108,30 +108,19 @@ fn autoid_db_id(phys: PhysDb) -> u64 {
 #[must_use]
 pub fn chunk_key(
   keyspace: &ValkeyKeyspace,
-  tenant_id: TenantId,
+  org_id: OrgId,
   phys: PhysDb,
   version: u64,
   chunk_seq: i64,
 ) -> Vec<u8> {
-  keyspace.pack(&list_chunk_key(tenant_id, phys, version, chunk_seq))
+  keyspace.pack(&list_chunk_key(org_id, phys, version, chunk_seq))
 }
 
 /// Logical chunk key `v{tid}{did}V{ver}D{encode_i64(chunk_seq)}`.
 #[inline]
 #[must_use]
-pub(crate) fn list_chunk_key(
-  tenant_id: TenantId,
-  phys: PhysDb,
-  version: u64,
-  chunk_seq: i64,
-) -> Vec<u8> {
-  sub_key(
-    tenant_id,
-    phys,
-    version,
-    SubTag::Data,
-    &encode_i64(chunk_seq),
-  )
+pub(crate) fn list_chunk_key(org_id: OrgId, phys: PhysDb, version: u64, chunk_seq: i64) -> Vec<u8> {
+  sub_key(org_id, phys, version, SubTag::Data, &encode_i64(chunk_seq))
 }
 
 /// Order-preserving big-endian encoding of a signed 64-bit value.

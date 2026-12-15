@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use anydb_base::{ColId, DatabaseId, KeyRange, ScopeId, TableId, TenantId, TimeoutBudget};
+use anydb_base::{ColId, DatabaseId, KeyRange, OrgId, ScopeId, TableId, TimeoutBudget};
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, IndexMeta, IndexState,
   SchemaState, TableExtList, TableMeta, obj_key, oid_key, oid_value,
@@ -95,8 +95,8 @@ pub(crate) type BackfillRange = (Vec<u8>, Vec<u8>);
 /// Logical byte counters a DDL commit must reset immediately.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResetTableByte {
-  /// Owning tenant.
-  pub tenant_id: TenantId,
+  /// Owning org.
+  pub org_id: OrgId,
   /// Owning database.
   pub db_id: DatabaseId,
   /// Table whose logical bytes go to zero.
@@ -108,7 +108,7 @@ impl ResetTableByte {
   #[inline]
   pub const fn for_table(meta: &TableMeta) -> Self {
     Self {
-      tenant_id: meta.tenant_id,
+      org_id: meta.org_id,
       db_id: meta.db_id,
       table_id: meta.table_id,
     }
@@ -221,13 +221,13 @@ pub struct FlashbackOutcome {
 /// The epoch is drawn from the cluster-global monotonic schema sequence, so it
 /// uniquely identifies one published descriptor change of the whole cluster. A
 /// node that reports a lower `applied_schema_ver` has not applied this exact
-/// change, and no change of another tenant can ever present the same number.
-/// `tenant_id` and `db_id` name the published change for diagnostics only and
+/// change, and no change of another org can ever present the same number.
+/// `org_id` and `db_id` name the published change for diagnostics only and
 /// never take part in the barrier comparison.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SchemaEpoch {
-  /// Tenant whose descriptor was published (diagnostic only).
-  pub tenant_id: TenantId,
+  /// Org whose descriptor was published (diagnostic only).
+  pub org_id: OrgId,
   /// Database whose descriptor was published (diagnostic only).
   pub db_id: DatabaseId,
   /// Cluster-global epoch every live node must have applied.
@@ -331,7 +331,7 @@ pub(crate) fn same_index_definition(left: &IndexMeta, right: &IndexMeta) -> bool
 /// Loads one table descriptor through a fresh point read.
 pub async fn load_table<B: KvClient>(
   backend: &B,
-  tenant_id: u64,
+  org_id: u64,
   db_id: u64,
   schema_id: u64,
   table_id: u64,
@@ -339,7 +339,7 @@ pub async fn load_table<B: KvClient>(
 ) -> Result<Option<TableMeta>> {
   let ts = backend.tso().await?;
   Ok(
-    read_table_at(backend, (tenant_id, db_id, schema_id, table_id), ts, budget)
+    read_table_at(backend, (org_id, db_id, schema_id, table_id), ts, budget)
       .await?
       .map(|(meta, ..)| meta),
   )
@@ -353,8 +353,8 @@ pub(crate) async fn read_table_at<B: KvClient>(
   ts: u64,
   budget: TimeoutBudget,
 ) -> Result<Option<(TableMeta, TableExtList, u64)>> {
-  let (tenant_id, db_id, schema_id, table_id) = id;
-  let key = obj_key(tenant_id, db_id, schema_id, table_id);
+  let (org_id, db_id, schema_id, table_id) = id;
+  let key = obj_key(org_id, db_id, schema_id, table_id);
   let value_li = backend
     .get(GetReq {
       key_li: vec![key],
@@ -390,8 +390,8 @@ impl<B: KvClient> DdlExecutor<B> {
     let Some((meta, ext_li, epoch)) = read_table_at(&self.backend, id, ts, budget).await? else {
       return Ok(None);
     };
-    let (tenant_id, db_id) = (TenantId::new(id.0), DatabaseId::new(id.1));
-    self.observe_catalog_epoch(tenant_id, db_id, epoch);
+    let (org_id, db_id) = (OrgId::new(id.0), DatabaseId::new(id.1));
+    self.observe_catalog_epoch(org_id, db_id, epoch);
     Ok(Some((meta, ext_li)))
   }
 
@@ -405,7 +405,7 @@ impl<B: KvClient> DdlExecutor<B> {
     self
       .read_table(
         (
-          meta.tenant_id.get(),
+          meta.org_id.get(),
           meta.db_id.get(),
           meta.schema_id.get(),
           meta.table_id.get(),
@@ -435,7 +435,7 @@ pub(crate) fn table_pair_li(
   ext_li: &TableExtList,
 ) -> Result<Vec<MutationEntry>> {
   let obj = obj_key(
-    meta.tenant_id.get(),
+    meta.org_id.get(),
     meta.db_id.get(),
     meta.schema_id.get(),
     meta.table_id.get(),
@@ -443,9 +443,9 @@ pub(crate) fn table_pair_li(
   let value = meta.encode_with_ext(catalog_epoch, ext_li)?;
   let mut out = vec![MutationEntry::put(&obj, &value)];
   if meta.pg_oid >= FIRST_USER_OID {
-    let oid = oid_key(meta.tenant_id.get(), meta.db_id.get(), meta.pg_oid);
+    let oid = oid_key(meta.org_id.get(), meta.db_id.get(), meta.pg_oid);
     let oid_body = oid_value(
-      meta.tenant_id.get(),
+      meta.org_id.get(),
       meta.db_id.get(),
       meta.schema_id.get(),
       meta.table_id.get(),

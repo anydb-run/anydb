@@ -15,7 +15,7 @@ use std::{
 
 use anydb::{
   AnyDbBuilder, AnyDbConfig, AnyDbInstance, EmbedReplBackend, EmbedSqlSession, EngineCtx,
-  PgTenantAuth, TikvOpener, cluster::EmbedClusterHook,
+  PgOrgAuth, TikvOpener, cluster::EmbedClusterHook,
 };
 use anydb_base::{KeyspaceId, Tso};
 use anydb_kv::KeyspaceCodec;
@@ -39,8 +39,8 @@ pub enum TestError {
   Kv(anydb_kv::KvError),
   /// Catalog failure.
   Catalog(anydb_catalog::Error),
-  /// Tenant control-plane failure.
-  Tenant(anydb_tenant::Error),
+  /// Org control-plane failure.
+  Org(anydb_org::Error),
   /// Auto-id allocator failure.
   AutoId(anydb_autoid::AutoIdErr),
   /// PostgreSQL protocol failure.
@@ -71,7 +71,7 @@ impl Display for TestError {
       Self::Exec(err) => write!(f, "{err}"),
       Self::Kv(err) => write!(f, "{err}"),
       Self::Catalog(err) => write!(f, "{err}"),
-      Self::Tenant(err) => write!(f, "{err}"),
+      Self::Org(err) => write!(f, "{err}"),
       Self::AutoId(err) => write!(f, "{err}"),
       Self::Proto(err) => write!(f, "{err}"),
       Self::Scram(err) => write!(f, "{err}"),
@@ -118,9 +118,9 @@ impl From<anydb_catalog::Error> for TestError {
   }
 }
 
-impl From<anydb_tenant::Error> for TestError {
-  fn from(err: anydb_tenant::Error) -> Self {
-    Self::Tenant(err)
+impl From<anydb_org::Error> for TestError {
+  fn from(err: anydb_org::Error) -> Self {
+    Self::Org(err)
   }
 }
 
@@ -208,7 +208,7 @@ pub type MockHook = EmbedClusterHook<MockTiKvClient, MockCdcFeed>;
 pub type MockServer = Server<
   EmbedSqlSession<MockTiKvClient>,
   PgReplService<EmbedReplBackend<MockTiKvClient, MockCdcFeed, MockCluster>>,
-  PgTenantAuth<MockTiKvClient>,
+  PgOrgAuth<MockTiKvClient>,
   MockHook,
 >;
 
@@ -293,8 +293,8 @@ const _: () = {
 /// Description of a Mode A table built by [`shared_table`].
 #[derive(Debug, Clone, Copy)]
 pub struct SharedTableSpec<'a> {
-  /// Owning tenant.
-  pub tenant_id: anydb_base::TenantId,
+  /// Owning org.
+  pub org_id: anydb_base::OrgId,
   /// Owning database.
   pub db_id: anydb_base::DatabaseId,
   /// Owning schema.
@@ -316,7 +316,7 @@ pub fn shared_table(spec: SharedTableSpec<'_>) -> anydb_plan::TableSnapshot {
   use anydb_base::{ColId, RoleId, TierPolicy};
   use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
   let SharedTableSpec {
-    tenant_id,
+    org_id,
     db_id,
     schema_id,
     table_id,
@@ -333,7 +333,7 @@ pub fn shared_table(spec: SharedTableSpec<'_>) -> anydb_plan::TableSnapshot {
     column_li.push(ColumnMeta::new(ColId::new(col_id), col_name, *ty));
   }
   let meta = TableMeta {
-    tenant_id,
+    org_id,
     db_id,
     schema_id,
     table_id,

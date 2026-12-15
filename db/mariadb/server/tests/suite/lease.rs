@@ -24,7 +24,7 @@ fn opt() -> LoginOpt<'static> {
     password: PASSWORD,
     claim: None,
     claim_name: None,
-    tenant_attr: Some("acme"),
+    org_attr: Some("acme"),
     is_tls: false,
   }
 }
@@ -48,10 +48,10 @@ async fn shutdown_drain_releases_the_connection_slot() {
     engine: EngineKind::MariaDb,
     role_name: USER,
     database_name: DATABASE,
-    tenant_hint: Some("acme"),
+    org_hint: Some("acme"),
     sni_host: None,
     is_tls: false,
-    default_tenant: None,
+    default_org: None,
   };
   let lookup = auth
     .resolve_auth(&req, TimeoutBudget::empty(), &source.token())

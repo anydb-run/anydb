@@ -1,8 +1,8 @@
 //! The zero-RPC proof path under the cluster-global epoch semantics: the epoch
-//! watermark never proves or evicts another table's proof, and one tenant's
-//! invalidation never validates or rejects another tenant's fence.
+//! watermark never proves or evicts another table's proof, and one org's
+//! invalidation never validates or rejects another org's fence.
 
-use anydb_base::{DatabaseId, LeaseOwnerId, NodeId, SchemaId, TableId, TenantId};
+use anydb_base::{DatabaseId, LeaseOwnerId, NodeId, OrgId, SchemaId, TableId};
 use anydb_catalog::{CatalogInvalidation, Error, NodeLease, Result, SchemaFence, SchemaValidator};
 
 /// Capacity of the per-table proof cache.
@@ -12,9 +12,9 @@ fn owner(byte: u8) -> LeaseOwnerId {
   LeaseOwnerId::new([byte; 16])
 }
 
-fn fence_of(tenant: u64, db: u64, schema: u64, table: u64, version: u64) -> SchemaFence {
+fn fence_of(org: u64, db: u64, schema: u64, table: u64, version: u64) -> SchemaFence {
   SchemaFence {
-    tenant_id: TenantId::new(tenant),
+    org_id: OrgId::new(org),
     db_id: DatabaseId::new(db),
     schema_id: SchemaId::new(schema),
     table_id: TableId::new(table),
@@ -39,16 +39,16 @@ fn live_validator(applied_schema_ver: u64) -> Result<SchemaValidator> {
 }
 
 #[test]
-fn one_tenant_epoch_advance_never_proves_or_evicts_another_tenants_proof() -> Result<()> {
+fn one_org_epoch_advance_never_proves_or_evicts_another_orgs_proof() -> Result<()> {
   let validator = live_validator(9)?;
   let me = owner(1);
   let proof_a = fence_of(1, 2, 3, 10, 3);
   assert!(validator.record_table_verified(me, &proof_a, 10, 1_000));
 
-  // Tenant 7 publishes its change as epoch 11; the targeted invalidation
-  // carries that cluster epoch but names only tenant 7's table.
+  // Org 7 publishes its change as epoch 11; the targeted invalidation
+  // carries that cluster epoch but names only org 7's table.
   validator.apply_invalidation(CatalogInvalidation::Table {
-    tenant_id: 7,
+    org_id: 7,
     db_id: 8,
     schema_id: 3,
     table_id: 11,
@@ -57,7 +57,7 @@ fn one_tenant_epoch_advance_never_proves_or_evicts_another_tenants_proof() -> Re
   assert_eq!(validator.epoch_floor(), 11);
   assert!(
     validator.check(&proof_a, 10).is_ok(),
-    "a foreign epoch advance must not evict another tenant's proof"
+    "a foreign epoch advance must not evict another org's proof"
   );
 
   // No proof exists for the invalidated table itself, and the epoch scalar is
@@ -76,7 +76,7 @@ fn one_tenant_epoch_advance_never_proves_or_evicts_another_tenants_proof() -> Re
     ),
     "the cluster epoch watermark must never prove a table version"
   );
-  // A sibling fence of the same tenant plans another version: its miss echoes
+  // A sibling fence of the same org plans another version: its miss echoes
   // that planned version against the same watermark, so the epoch floor is
   // never repurposed as one shared table proof.
   let sibling = fence_of(7, 8, 3, 12, 4);
@@ -195,8 +195,8 @@ fn a_full_epoch_invalidation_expires_the_local_proof_window() -> Result<()> {
     ),
     "a fresh heartbeat restores the window but not the cleared proof"
   );
-  // Another tenant's fence misses against the same fresh watermark with its
-  // own planned version, so the full wipe favours no tenant.
+  // Another org's fence misses against the same fresh watermark with its
+  // own planned version, so the full wipe favours no org.
   let foreign = fence_of(7, 8, 3, 11, 5);
   assert!(
     matches!(
@@ -207,7 +207,7 @@ fn a_full_epoch_invalidation_expires_the_local_proof_window() -> Result<()> {
         actual: 12,
       }) if table_id == TableId::new(11)
     ),
-    "another tenant's miss must carry its own planned version"
+    "another org's miss must carry its own planned version"
   );
   Ok(())
 }
@@ -216,7 +216,7 @@ fn a_full_epoch_invalidation_expires_the_local_proof_window() -> Result<()> {
 fn the_proof_cache_keeps_one_entry_per_table() -> Result<()> {
   let validator = live_validator(9)?;
   let me = owner(1);
-  // Two tenants whose tables carry the same descriptor version: a proof of
+  // Two orgs whose tables carry the same descriptor version: a proof of
   // one table never validates a sibling table that holds no proof of its own.
   assert!(validator.record_table_verified(me, &fence_of(1, 2, 3, 10, 3), 10, 1_000));
   assert!(validator.record_table_verified(me, &fence_of(7, 8, 3, 11, 3), 10, 1_000));

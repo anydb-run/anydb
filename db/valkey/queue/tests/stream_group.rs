@@ -5,7 +5,7 @@ use core::{
   task::{Context, Poll, Waker},
 };
 
-use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget};
 use anydb_kv::{KvError, TiKvTxn, TxnCfg};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_queue::{
@@ -36,8 +36,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   }
 }
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn db() -> DatabaseId {
@@ -59,15 +59,9 @@ fn setup_fixture() -> Fixture {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster.clone(), codec);
-  let queue = ValkeyQueue::new(
-    client,
-    keyspace.clone(),
-    tenant(),
-    db(),
-    QueueCfg::default(),
-  )
-  .unwrap()
-  .with_clock(now_ms);
+  let queue = ValkeyQueue::new(client, keyspace.clone(), org(), db(), QueueCfg::default())
+    .unwrap()
+    .with_clock(now_ms);
   Fixture {
     queue,
     cluster,
@@ -668,7 +662,7 @@ fn del_conflicts_with_in_flight_group_writes() {
   block_on(queue.xgroup_create(b"s", b"g", GroupStart::Id(StreamId::ZERO), false, None)).unwrap();
   assert_eq!(read_new(queue, b"s", "g", "c1").len(), 1);
   add(queue, b"s", 2);
-  let meta = meta_key(tenant(), phys(), b"s");
+  let meta = meta_key(org(), phys(), b"s");
 
   // An in-flight DEL already locked the metadata row but has not committed.
   let mut del_txn = optimistic_txn(&fixture);
@@ -719,8 +713,8 @@ fn group_destroy_is_o1_and_enqueues_gc_reclaim() {
   // Destroying a group only deletes its metadata row and enqueues one version;
   // it never sweeps the pending list, so no scan is issued.
   assert_eq!(fixture.cluster.scan_call_cnt(), before);
-  let begin = fixture.keyspace.pack(&gc_queue_prefix(tenant(), phys()));
-  let end = fixture.keyspace.pack(&gc_queue_end(tenant(), phys()));
+  let begin = fixture.keyspace.pack(&gc_queue_prefix(org(), phys()));
+  let end = fixture.keyspace.pack(&gc_queue_end(org(), phys()));
   let gc_li = fixture
     .cluster
     .scan_range(&begin, &end, fixture.cluster.tso_one(), 16);

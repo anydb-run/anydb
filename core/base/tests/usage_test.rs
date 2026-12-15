@@ -2,14 +2,14 @@
 
 use core::mem::size_of;
 
-use anydb_base::{DatabaseId, EngineKind, RoleId, TenantId, UsageSlice};
+use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, UsageSlice};
 
 #[test]
 fn internal_flag_round_trips_without_changing_the_width() {
   let slice = UsageSlice::new(
     EngineKind::Pg,
     1,
-    TenantId::new(2),
+    OrgId::new(2),
     DatabaseId::new(3),
     RoleId::new(4),
   );

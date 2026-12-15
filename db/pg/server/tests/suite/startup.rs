@@ -11,7 +11,7 @@ use hio::{
   time::{sleep, timeout},
 };
 use support::{
-  PASSWORD, TENANT, USER,
+  ORG, PASSWORD, USER,
   auth::{AuthProbe, MockAuth},
   client::Client,
   harness::{bind, cfg, serve_one},
@@ -88,7 +88,7 @@ async fn plain_login_and_parameter_burst() {
 }
 
 #[hio::test]
-async fn option_and_compound_role_select_the_tenant() {
+async fn option_and_compound_role_select_the_org() {
   let config = cfg(false);
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
@@ -101,7 +101,7 @@ async fn option_and_compound_role_select_the_tenant() {
         &[
           ("user", USER),
           ("database", "appdb"),
-          ("options", "-c tenant=acme"),
+          ("options", "-c org=acme"),
         ],
         PASSWORD,
         0x0003_0000,
@@ -130,7 +130,7 @@ async fn option_and_compound_role_select_the_tenant() {
 }
 
 #[hio::test]
-async fn sni_selects_the_tenant() {
+async fn sni_selects_the_org() {
   let config = cfg(false);
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
@@ -171,7 +171,7 @@ async fn require_mode_rejects_plaintext_with_28000() {
 }
 
 #[hio::test]
-async fn tenant_tls_requirement_rejects_plaintext() {
+async fn org_tls_requirement_rejects_plaintext() {
   let config = cfg(false);
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
@@ -252,7 +252,7 @@ async fn password_failure_is_28p01() {
 }
 
 #[hio::test]
-async fn unknown_tenant_is_rejected() {
+async fn unknown_org_is_rejected() {
   let config = cfg(false);
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
@@ -261,10 +261,7 @@ async fn unknown_tenant_is_rejected() {
   let client = async move {
     let mut client = Client::dial(addr).await.expect("dial");
     client
-      .startup(
-        &[("user", "alice@other"), ("database", TENANT)],
-        0x0003_0000,
-      )
+      .startup(&[("user", "alice@other"), ("database", ORG)], 0x0003_0000)
       .await
       .expect("startup");
     let frame = client.frame().await.expect("error");

@@ -2,7 +2,7 @@
 
 use core::{cell::Cell, slice};
 
-use anydb_base::{DatabaseId, EngineKind, RoleId, TenantId, TimeoutBudget, UsageSlice};
+use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, TimeoutBudget, UsageSlice};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_tuple::KeyBuf;
 use anydb_usage::{
@@ -10,7 +10,7 @@ use anydb_usage::{
   SYS_USAGE_ENGINE_HOURLY, SYS_USAGE_FLUSH_SEQ, TiKvUsageStore, UsageKey, UsageRollup,
   UsageRollupCfg, UsageRow, UsageStore, UsageTarget, active_bucket_key, active_shard,
   active_shard_range, decode_active_key, decode_engine_key, encode_value, engine_daily_key,
-  flush_seq_key, flush_shard, table_range, tenant_retention_range,
+  flush_seq_key, flush_shard, org_retention_range, table_range,
 };
 use hio::MockRuntime;
 use hio_sync::{AbortSource, AbortToken};
@@ -41,11 +41,11 @@ fn token(seq: u64) -> FlushToken {
   }
 }
 
-fn slice(tenant_id: u64, bucket: u64, cpu_us: u64) -> UsageSlice {
+fn slice(org_id: u64, bucket: u64, cpu_us: u64) -> UsageSlice {
   let mut slice = UsageSlice::new(
     EngineKind::Pg,
     9,
-    TenantId::new(tenant_id),
+    OrgId::new(org_id),
     DatabaseId::new(6),
     RoleId::new(7),
   );
@@ -54,30 +54,30 @@ fn slice(tenant_id: u64, bucket: u64, cpu_us: u64) -> UsageSlice {
   slice
 }
 
-fn engine_row(tenant_id: u64, bucket: u64, cpu_us: u64) -> UsageRow {
+fn engine_row(org_id: u64, bucket: u64, cpu_us: u64) -> UsageRow {
   let key = UsageKey::new(
     EngineKind::Pg,
     9,
-    TenantId::new(tenant_id),
+    OrgId::new(org_id),
     DatabaseId::new(6),
     RoleId::new(7),
   );
   UsageRow {
     target: UsageTarget::Engine(EngineKind::Pg),
     key: anydb_usage::engine_hourly_key(&key, bucket),
-    value: KeyBuf::from_vec(encode_value(&slice(tenant_id, bucket, cpu_us)).expect("value")),
+    value: KeyBuf::from_vec(encode_value(&slice(org_id, bucket, cpu_us)).expect("value")),
   }
 }
 
-fn daily_row(tenant_id: u64, day: u64, cpu_us: u64) -> UsageRow {
+fn daily_row(org_id: u64, day: u64, cpu_us: u64) -> UsageRow {
   let key = UsageKey::new(
     EngineKind::Pg,
     9,
-    TenantId::new(tenant_id),
+    OrgId::new(org_id),
     DatabaseId::new(6),
     RoleId::new(7),
   );
-  let mut value = slice(tenant_id, 0, cpu_us);
+  let mut value = slice(org_id, 0, cpu_us);
   value.window_start_ms = day.saturating_mul(DAY_MS);
   UsageRow {
     target: UsageTarget::Engine(EngineKind::Pg),
@@ -89,12 +89,12 @@ fn daily_row(tenant_id: u64, day: u64, cpu_us: u64) -> UsageRow {
 #[test]
 fn activity_directory_spreads_sixteen_shards_and_decodes_every_key() {
   let mut seen = [false; ACTIVE_SHARD_CNT];
-  for tenant_id in 0..4_096_u64 {
-    let shard = active_shard(tenant_id);
+  for org_id in 0..4_096_u64 {
+    let shard = active_shard(org_id);
     assert!(usize::from(shard) < ACTIVE_SHARD_CNT);
     seen[usize::from(shard)] = true;
-    let key = active_bucket_key(tenant_id, 11);
-    assert_eq!(decode_active_key(&key), Some((tenant_id, 11)));
+    let key = active_bucket_key(org_id, 11);
+    assert_eq!(decode_active_key(&key), Some((org_id, 11)));
     assert_eq!(
       &key[anydb_tuple::PREFIX_LEN..anydb_tuple::PREFIX_LEN + 1],
       &[shard]
@@ -235,7 +235,7 @@ fn activity_marker_replay_is_an_idempotent_put() {
       key: active_bucket_key(5, 1),
       value: KeyBuf::new(),
     };
-    // A second process may announce the same tenant-hour with a new token; the
+    // A second process may announce the same org-hour with a new token; the
     // empty presence value must be overwritten, never decoded as a bill.
     store
       .merge_target(
@@ -272,12 +272,12 @@ fn activity_marker_replay_is_an_idempotent_put() {
 }
 
 #[test]
-fn expired_sweep_visits_only_tenants_in_the_activity_window() {
+fn expired_sweep_visits_only_orgs_in_the_activity_window() {
   let runtime = MockRuntime::new().expect("runtime");
   runtime.block_on(async {
     let store = tikv_store();
     let (budget, abort) = budget_and_abort();
-    // Tenant 5 is active at bucket 1; tenant 6 has an expired bill but no
+    // Org 5 is active at bucket 1; org 6 has an expired bill but no
     // activity marker, so the sweep must never reach it.
     store
       .merge_target(
@@ -322,16 +322,16 @@ fn expired_sweep_visits_only_tenants_in_the_activity_window() {
     assert!(
       left_li.iter().any(|row| {
         anydb_usage::decode_engine_key(&row.key)
-          .is_some_and(|(_, key, bucket)| key.tenant_id == 5 && bucket == 100)
+          .is_some_and(|(_, key, bucket)| key.org_id == 5 && bucket == 100)
       }),
-      "the future bucket of an active tenant must survive"
+      "the future bucket of an active org must survive"
     );
     assert!(
       left_li.iter().any(|row| {
         anydb_usage::decode_engine_key(&row.key)
-          .is_some_and(|(_, key, bucket)| key.tenant_id == 6 && bucket == 1)
+          .is_some_and(|(_, key, bucket)| key.org_id == 6 && bucket == 1)
       }),
-      "an inactive tenant is never scanned"
+      "an inactive org is never scanned"
     );
     let active_li = store
       .scan_range(
@@ -362,18 +362,18 @@ fn expired_sweep_visits_only_tenants_in_the_activity_window() {
     assert!(
       decode_engine_key(&daily_li[0].key)
         .is_some_and(|(table, key, day)| table == SYS_USAGE_ENGINE_DAILY
-          && key.tenant_id == 5
+          && key.org_id == 5
           && day == 0)
     );
-    // The retention range helper is the exact per-tenant delete window.
-    let retention = tenant_retention_range(SYS_USAGE_ENGINE_HOURLY, 5, 10);
+    // The retention range helper is the exact per-org delete window.
+    let retention = org_retention_range(SYS_USAGE_ENGINE_HOURLY, 5, 10);
     assert!(retention.contains(engine_row(5, 9, 1).key.as_slice()));
     assert!(!retention.contains(engine_row(5, 10, 1).key.as_slice()));
   });
 }
 
 #[test]
-fn high_water_marks_and_detail_degradation_keep_the_tenant_bill() -> anydb_usage::Result<()> {
+fn high_water_marks_and_detail_degradation_keep_the_org_bill() -> anydb_usage::Result<()> {
   let high = UsageRollupCfg {
     realtime_cap: 1_024,
     recent_cap: 1_024,
@@ -382,8 +382,8 @@ fn high_water_marks_and_detail_degradation_keep_the_tenant_bill() -> anydb_usage
   };
   let mut rollup = UsageRollup::with_cfg(high)?;
   assert!(!rollup.pending_high_water());
-  for tenant_id in 1..=49 {
-    rollup.ingest(slice(tenant_id, 0, 1));
+  for org_id in 1..=49 {
+    rollup.ingest(slice(org_id, 0, 1));
   }
   assert!(!rollup.pending_high_water());
   rollup.ingest(slice(50, 0, 1));
@@ -401,9 +401,9 @@ fn high_water_marks_and_detail_degradation_keep_the_tenant_bill() -> anydb_usage
   rollup.ingest(slice(3, 0, 30));
   assert_eq!(rollup.hourly_cnt(), 2, "detail is bounded");
   assert!(rollup.dropped_pending_cnt() > 0);
-  // The saturated detail map must not drop the tenant-level total.
-  assert_eq!(rollup.tenant_total(3).expect("tenant total").sql_cpu_us, 30);
-  assert_eq!(rollup.tenant_total(1).expect("tenant total").sql_cpu_us, 10);
+  // The saturated detail map must not drop the org-level total.
+  assert_eq!(rollup.org_total(3).expect("org total").sql_cpu_us, 30);
+  assert_eq!(rollup.org_total(1).expect("org total").sql_cpu_us, 10);
   assert_eq!(rollup.active_cnt(), 3);
   Ok(())
 }

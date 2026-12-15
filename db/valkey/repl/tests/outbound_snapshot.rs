@@ -3,7 +3,7 @@
 use core::future::Future;
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, EngineKind, TenantId, Tso};
+use anydb_base::{DatabaseId, EngineKind, OrgId, Tso};
 use anydb_cdc::CdcChange;
 use anydb_engine_spi::{CdcOrigin, ChangeOp, MutationChange};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
@@ -28,7 +28,7 @@ fn block_on<F: Future>(fut: F) -> F::Output {
 }
 
 fn scope() -> ReplScope {
-  ReplScope::new(TenantId::new(1), DatabaseId::new(2))
+  ReplScope::new(OrgId::new(1), DatabaseId::new(2))
 }
 
 fn plane() -> OutboundPlane {
@@ -55,7 +55,7 @@ fn string_meta(version: u64, value: &[u8]) -> Vec<u8> {
 #[test]
 fn plane_appends_projected_rows_and_tracks_the_snapshot_boundary() {
   let mut plane = plane();
-  let key = meta_key(TenantId::new(1), PhysDb::identity(2), b"user:1");
+  let key = meta_key(OrgId::new(1), PhysDb::identity(2), b"user:1");
   let value = string_meta(5, b"value");
   let change_li = [CdcChange {
     op: ChangeOp::Put,
@@ -89,7 +89,7 @@ fn plane_appends_projected_rows_and_tracks_the_snapshot_boundary() {
 #[test]
 fn plane_skips_a_resync_row_of_another_database() {
   let mut plane = plane();
-  let key = meta_key(TenantId::new(1), PhysDb::identity(3), b"user:1");
+  let key = meta_key(OrgId::new(1), PhysDb::identity(3), b"user:1");
   let value = string_meta(5, b"value");
   let change_li = [CdcChange {
     op: ChangeOp::Put,
@@ -121,12 +121,12 @@ fn plane_registers_replica_links_and_acknowledgements() {
 #[test]
 fn cdc_encoder_emits_nothing_for_a_foreign_scope() {
   let mut encoder = ValkeyCdcEncoder::new(OutboundCfg::new(
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(2),
     PhysDb::identity(2),
     RespVersion::Resp2,
   ));
-  let key = meta_key(TenantId::new(9), PhysDb::identity(2), b"user:1");
+  let key = meta_key(OrgId::new(9), PhysDb::identity(2), b"user:1");
   let value = string_meta(5, b"value");
   let mutation_li = [anydb_engine_spi::LogicalMutation {
     key: &key,
@@ -157,14 +157,14 @@ fn fixture() -> Fixture {
   let store = ValkeyStore::new(
     client.clone(),
     keyspace.clone(),
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(2),
   )
   .expect("mock store");
   let queue = ValkeyQueue::new(
     client,
     keyspace,
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(2),
     QueueCfg::default(),
   )
@@ -272,7 +272,7 @@ fn cursor_pages_every_container_and_round_trips_through_rdb() {
 #[test]
 fn failed_projection_batch_publishes_nothing_and_retry_does_not_duplicate() {
   let mut plane = plane();
-  let good_key = meta_key(TenantId::new(1), PhysDb::identity(2), b"user:1");
+  let good_key = meta_key(OrgId::new(1), PhysDb::identity(2), b"user:1");
   let good = CdcChange {
     op: ChangeOp::Put,
     key: good_key,
@@ -282,7 +282,7 @@ fn failed_projection_batch_publishes_nothing_and_retry_does_not_duplicate() {
     commit_ts: Tso::new(10),
     origin: CdcOrigin::Local,
   };
-  let bad_key = meta_key(TenantId::new(1), PhysDb::identity(2), b"bad");
+  let bad_key = meta_key(OrgId::new(1), PhysDb::identity(2), b"bad");
   let corrupt = CdcChange {
     op: ChangeOp::Put,
     key: bad_key,
@@ -305,7 +305,7 @@ fn failed_projection_batch_publishes_nothing_and_retry_does_not_duplicate() {
 
   let fixed = CdcChange {
     op: ChangeOp::Put,
-    key: meta_key(TenantId::new(1), PhysDb::identity(2), b"bad"),
+    key: meta_key(OrgId::new(1), PhysDb::identity(2), b"bad"),
     value: Some(string_meta(6, b"fixed")),
     old_value: None,
     start_ts: Tso::ZERO,
@@ -326,8 +326,8 @@ fn failed_projection_batch_publishes_nothing_and_retry_does_not_duplicate() {
 
 #[test]
 fn failed_scope_keeps_sibling_progress_and_retry_skips_it() {
-  let scope_a = ReplScope::new(TenantId::new(1), DatabaseId::new(2));
-  let scope_b = ReplScope::new(TenantId::new(3), DatabaseId::new(4));
+  let scope_a = ReplScope::new(OrgId::new(1), DatabaseId::new(2));
+  let scope_b = ReplScope::new(OrgId::new(3), DatabaseId::new(4));
   let mut plane = OutboundPlane::new();
   plane
     .ensure(scope_a, PhysDb::identity(2), RespVersion::Resp2)
@@ -338,7 +338,7 @@ fn failed_scope_keeps_sibling_progress_and_retry_skips_it() {
 
   let row_a = CdcChange {
     op: ChangeOp::Put,
-    key: meta_key(TenantId::new(1), PhysDb::identity(2), b"a"),
+    key: meta_key(OrgId::new(1), PhysDb::identity(2), b"a"),
     value: Some(string_meta(5, b"a")),
     old_value: None,
     start_ts: Tso::ZERO,
@@ -347,7 +347,7 @@ fn failed_scope_keeps_sibling_progress_and_retry_skips_it() {
   };
   let bad_b = CdcChange {
     op: ChangeOp::Put,
-    key: meta_key(TenantId::new(3), PhysDb::identity(4), b"b"),
+    key: meta_key(OrgId::new(3), PhysDb::identity(4), b"b"),
     value: Some(vec![0xff]),
     old_value: None,
     start_ts: Tso::ZERO,
@@ -360,7 +360,7 @@ fn failed_scope_keeps_sibling_progress_and_retry_skips_it() {
 
   let fixed_b = CdcChange {
     op: ChangeOp::Put,
-    key: meta_key(TenantId::new(3), PhysDb::identity(4), b"b"),
+    key: meta_key(OrgId::new(3), PhysDb::identity(4), b"b"),
     value: Some(string_meta(6, b"b")),
     old_value: None,
     start_ts: Tso::ZERO,

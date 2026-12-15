@@ -3,7 +3,7 @@
 mod support;
 use std::{error, mem, rc::Rc};
 
-use anydb_base::{DatabaseId, KeyspaceSlot, LeaseOwnerId, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, KeyspaceSlot, LeaseOwnerId, OrgId, TimeoutBudget};
 use anydb_catalog::{TableExtList, commit_mutation_li_at, gc_task_key, obj_key};
 use anydb_ddl::{GcAdvance, GcDrain, GcQueue, GcRun, GcTarget, GcTask, physical_range_li};
 use anydb_index::index_prefix;
@@ -23,20 +23,20 @@ async fn new_session() -> Result<
   (
     Rc<EngineCtx<MockTiKvClient>>,
     EmbedSqlSession<MockTiKvClient>,
-    TenantId,
+    OrgId,
     DatabaseId,
   ),
   Box<dyn error::Error>,
 > {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-  let (tenant, database, role) = engine
+  let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", Default::default())
     .await?;
-  let tenant_id = tenant.tenant_id;
+  let org_id = org.org_id;
   let db_id = database.db_id;
-  let auth = auth_lookup(tenant, database, role).identity.clone();
+  let auth = auth_lookup(org, database, role).identity.clone();
   let session = EmbedSqlSession::new(Rc::clone(&engine), auth);
-  Ok((engine, session, tenant_id, db_id))
+  Ok((engine, session, org_id, db_id))
 }
 
 async fn run(
@@ -55,13 +55,13 @@ async fn run(
 fn stale_plan_commit_is_rejected_by_the_schema_fence() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (engine, mut session, tenant, db) = new_session().await?;
+    let (engine, mut session, org, db) = new_session().await?;
     run(&mut session, "CREATE TABLE t (id int8)").await?;
     let mut meta = engine
       .probe()
       .dir
       .borrow()
-      .table(tenant, db, "t")
+      .table(org, db, "t")
       .ok_or("table missing")?
       .meta
       .clone();
@@ -73,7 +73,7 @@ fn stale_plan_commit_is_rejected_by_the_schema_fence() -> TestResult {
       .kv
       .put_table_with_ext(
         &meta,
-        engine.db_epoch(tenant, db),
+        engine.db_epoch(org, db),
         &TableExtList::default(),
         TimeoutBudget::empty(),
       )
@@ -98,7 +98,7 @@ fn stale_plan_commit_is_rejected_by_the_schema_fence() -> TestResult {
 fn dropped_index_and_table_ranges_reach_the_gc_queue() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (engine, mut session, tenant, db) = new_session().await?;
+    let (engine, mut session, org, db) = new_session().await?;
     run(&mut session, "CREATE TABLE t (id int8, v int8)").await?;
     run(&mut session, "CREATE INDEX t_v ON t (v)").await?;
     run(&mut session, "INSERT INTO t (id, v) VALUES (1, 10)").await?;
@@ -107,7 +107,7 @@ fn dropped_index_and_table_ranges_reach_the_gc_queue() -> TestResult {
       .probe()
       .dir
       .borrow()
-      .table(tenant, db, "t")
+      .table(org, db, "t")
       .ok_or("table missing")?
       .meta
       .clone();
@@ -145,7 +145,7 @@ fn dropped_index_and_table_ranges_reach_the_gc_queue() -> TestResult {
 fn drop_column_queues_dependent_index_range() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (engine, mut session, tenant, db) = new_session().await?;
+    let (engine, mut session, org, db) = new_session().await?;
     run(&mut session, "CREATE TABLE t (id int8, v int8)").await?;
     run(&mut session, "CREATE INDEX t_v ON t (v)").await?;
     run(&mut session, "INSERT INTO t (id, v) VALUES (1, 10)").await?;
@@ -153,7 +153,7 @@ fn drop_column_queues_dependent_index_range() -> TestResult {
       .probe()
       .dir
       .borrow()
-      .table(tenant, db, "t")
+      .table(org, db, "t")
       .ok_or("table missing")?
       .meta
       .clone();
@@ -187,7 +187,7 @@ fn drop_column_queues_dependent_index_range() -> TestResult {
 fn multi_action_drop_column_queues_dependent_index_range() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (engine, mut session, tenant, db) = new_session().await?;
+    let (engine, mut session, org, db) = new_session().await?;
     run(&mut session, "CREATE TABLE t (id int8, a int8, b int8)").await?;
     run(&mut session, "CREATE INDEX t_a ON t (a)").await?;
     run(&mut session, "CREATE INDEX t_b ON t (b)").await?;
@@ -195,7 +195,7 @@ fn multi_action_drop_column_queues_dependent_index_range() -> TestResult {
       .probe()
       .dir
       .borrow()
-      .table(tenant, db, "t")
+      .table(org, db, "t")
       .ok_or("table missing")?
       .meta
       .clone();
@@ -229,7 +229,7 @@ fn multi_action_drop_column_queues_dependent_index_range() -> TestResult {
 fn same_transaction_column_ddl_refreshes_the_planned_fence() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (engine, mut session, _tenant, _db) = new_session().await?;
+    let (engine, mut session, _org, _db) = new_session().await?;
     run(&mut session, "CREATE TABLE t (id int8)").await?;
     run(&mut session, "BEGIN").await?;
     run(&mut session, "INSERT INTO t (id) VALUES (1)").await?;
@@ -237,12 +237,7 @@ fn same_transaction_column_ddl_refreshes_the_planned_fence() -> TestResult {
     // bumps it, so the same transaction must refresh its fence before commit.
     run(&mut session, "ALTER TABLE t ADD COLUMN v int8").await?;
     run(&mut session, "COMMIT").await?;
-    let missing = engine
-      .probe()
-      .dir
-      .borrow()
-      .table(_tenant, _db, "t")
-      .is_none();
+    let missing = engine.probe().dir.borrow().table(_org, _db, "t").is_none();
     assert!(!missing, "table disappeared after the DDL");
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -253,7 +248,7 @@ fn same_transaction_column_ddl_refreshes_the_planned_fence() -> TestResult {
 fn child_partition_target_is_fenced_at_commit() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (engine, mut session, tenant, db) = new_session().await?;
+    let (engine, mut session, org, db) = new_session().await?;
     run(
       &mut session,
       "CREATE TABLE p (k int8, v int8) PARTITION BY RANGE (k)",
@@ -272,7 +267,7 @@ fn child_partition_target_is_fenced_at_commit() -> TestResult {
       .probe()
       .dir
       .borrow()
-      .table(tenant, db, "p1")
+      .table(org, db, "p1")
       .ok_or("child partition missing")?
       .meta
       .clone();
@@ -282,7 +277,7 @@ fn child_partition_target_is_fenced_at_commit() -> TestResult {
       .kv
       .put_table_with_ext(
         &child,
-        engine.db_epoch(tenant, db),
+        engine.db_epoch(org, db),
         &TableExtList::default(),
         TimeoutBudget::empty(),
       )
@@ -303,19 +298,19 @@ fn child_partition_target_is_fenced_at_commit() -> TestResult {
 fn open_gc_task_is_repaired_and_drained() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (engine, mut session, tenant, db) = new_session().await?;
+    let (engine, mut session, org, db) = new_session().await?;
     run(&mut session, "CREATE TABLE t (id int8)").await?;
     let table = engine
       .probe()
       .dir
       .borrow()
-      .table(tenant, db, "t")
+      .table(org, db, "t")
       .ok_or("table missing")?
       .meta
       .clone();
     let backend = engine.kv_backend();
     let obj = obj_key(
-      tenant.get(),
+      org.get(),
       db.get(),
       table.schema_id.get(),
       table.table_id.get(),
@@ -326,13 +321,13 @@ fn open_gc_task_is_repaired_and_drained() -> TestResult {
     let task_id = backend.tso().await?;
     let task = GcTask::new(
       task_id,
-      tenant.get(),
+      org.get(),
       start_ts,
       table.phys_table_id,
       None,
       physical_range_li(table.phys_table_id),
     );
-    let gc_key = gc_task_key(tenant.get(), task_id);
+    let gc_key = gc_task_key(org.get(), task_id);
     commit_mutation_li_at(
       &backend,
       start_ts,
@@ -436,7 +431,7 @@ fn open_gc_task_is_repaired_and_drained() -> TestResult {
 fn detach_partition_keeps_the_child_table() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (_engine, mut session, _tenant, _db) = new_session().await?;
+    let (_engine, mut session, _org, _db) = new_session().await?;
     run(
       &mut session,
       "CREATE TABLE p (k int8, v int8) PARTITION BY RANGE (k)",
@@ -473,13 +468,13 @@ fn detach_partition_keeps_the_child_table() -> TestResult {
 fn autocommit_stale_plan_retries_after_catalog_refresh() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (engine, mut session, tenant, db) = new_session().await?;
+    let (engine, mut session, org, db) = new_session().await?;
     run(&mut session, "CREATE TABLE t (id int8)").await?;
     let mut meta = engine
       .probe()
       .dir
       .borrow()
-      .table(tenant, db, "t")
+      .table(org, db, "t")
       .ok_or("table missing")?
       .meta
       .clone();
@@ -489,7 +484,7 @@ fn autocommit_stale_plan_retries_after_catalog_refresh() -> TestResult {
       .kv
       .put_table_with_ext(
         &meta,
-        engine.db_epoch(tenant, db),
+        engine.db_epoch(org, db),
         &TableExtList::default(),
         TimeoutBudget::empty(),
       )

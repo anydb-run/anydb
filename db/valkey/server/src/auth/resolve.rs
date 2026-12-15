@@ -3,16 +3,15 @@
 use core::result::Result as CoreResult;
 
 use anydb_base::{
-  AuthCredential, EngineKind, Error as BaseError, RoleScope, TenantId, TimeoutBudget,
-  TimeoutCeiling,
+  AuthCredential, EngineKind, Error as BaseError, OrgId, RoleScope, TimeoutBudget, TimeoutCeiling,
 };
 use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq};
-use anydb_tenant::{ConnLeaseStore, TenantLoader, TenantRole, TenantSnapshot};
+use anydb_org::{ConnLeaseStore, OrgLoader, OrgRole, OrgSnapshot};
 use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
 
 use super::{
-  AclUserRecord, TenantMetaInfo, ValkeyAclUser, ValkeyAuth, resident_verifier_li, runtime_lookup,
+  AclUserRecord, OrgMetaInfo, ValkeyAclUser, ValkeyAuth, resident_verifier_li, runtime_lookup,
   runtime_verifier_li,
 };
 use crate::{
@@ -20,21 +19,21 @@ use crate::{
   error::Error,
 };
 
-impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
-  /// Resolves the target `(TenantId, tenant_name)` directly from `<prefix>_sys`.
+impl<L: OrgLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
+  /// Resolves the target `(OrgId, org_name)` directly from `<prefix>_sys`.
   ///
-  /// The tenant snapshot is loaded by routing name through the authoritative
-  /// loader; no role of the target tenant is borrowed to discover its identity.
+  /// The org snapshot is loaded by routing name through the authoritative
+  /// loader; no role of the target org is borrowed to discover its identity.
   ///
   /// # Errors
   ///
   /// Returns [`Error::ForeignEngine`], [`Error::Base`], or [`Error::Auth`].
-  pub(crate) async fn resolve_tenant(
+  pub(crate) async fn resolve_org(
     &self,
     req: &EngineLoginReq<'_>,
     timeout: TimeoutBudget,
     abort: &AbortToken,
-  ) -> CoreResult<(TenantId, LocalHipStr<'static>), Error> {
+  ) -> CoreResult<(OrgId, LocalHipStr<'static>), Error> {
     if req.engine != EngineKind::Valkey {
       return Err(Error::ForeignEngine);
     }
@@ -43,21 +42,21 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
     }
     let effective = self.effective_req(req);
     let resolved = effective.resolve();
-    let Some(tenant_name) = resolved.tenant_name else {
+    let Some(org_name) = resolved.org_name else {
       return Err(Error::Auth);
     };
-    if let Some(tid) = self.tenant_map.borrow().get(tenant_name) {
-      return Ok((tid, LocalHipStr::from(tenant_name.to_owned())));
+    if let Some(tid) = self.org_map.borrow().get(org_name) {
+      return Ok((tid, LocalHipStr::from(org_name.to_owned())));
     }
-    let meta = self.tenant_meta_info(tenant_name, timeout).await?;
-    Ok((meta.meta.tenant_id, meta.meta.name))
+    let meta = self.org_meta_info(org_name, timeout).await?;
+    Ok((meta.meta.org_id, meta.meta.name))
   }
 
   /// Resolves one login together with its peer-host restriction.
   ///
   /// A resident role is resolved by [`EngineAuthSpi::resolve_auth`]. A user that
   /// exists only as an `ACL SETUSER` document is resolved from the authoritative
-  /// tenant snapshot and that document, never from a borrowed `default` role.
+  /// org snapshot and that document, never from a borrowed `default` role.
   ///
   /// # Errors
   ///
@@ -78,11 +77,11 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
     }
     let effective = self.effective_req(req);
     let resolved = effective.resolve();
-    let Some(tenant_name) = resolved.tenant_name else {
+    let Some(org_name) = resolved.org_name else {
       return Err(Error::Auth);
     };
     let role_name = resolved.role_name;
-    let runtime = self.user(tenant_name, role_name);
+    let runtime = self.user(org_name, role_name);
     let auth_res = Box::pin(EngineAuthSpi::resolve_auth(
       &self.plane,
       &effective,
@@ -101,7 +100,7 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
           // an override of a resident role does.
           let inherit = !record.is_runtime_role;
           let (nopass, verifier_li) = runtime_verifier_li(&record, &auth, inherit)?;
-          let policy = self.effective_policy(tenant_name, &record);
+          let policy = self.effective_policy(org_name, &record);
           (auth, policy, nopass, verifier_li)
         }
         None => {
@@ -114,9 +113,9 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
       Err(err) => {
         // Only a missing resident role may fall back to a runtime ACL
         // document. A timeout, a storage fault, a cancellation, a disabled
-        // tenant or a disabled role must reach the caller unchanged.
+        // org or a disabled role must reach the caller unchanged.
         if !matches!(err, Error::Base(BaseError::Auth))
-          || !self.runtime_role_missing(&effective, tenant_name, role_name)
+          || !self.runtime_role_missing(&effective, org_name, role_name)
         {
           return Err(err);
         }
@@ -126,10 +125,10 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
         if !record.enabled || (!record.nopass && record.verifier_li.is_empty()) {
           return Err(Error::Auth);
         }
-        let meta = self.tenant_meta_info(tenant_name, timeout).await?;
+        let meta = self.org_meta_info(org_name, timeout).await?;
         let auth = runtime_lookup(&meta, &effective, &record);
         let (nopass, verifier_li) = runtime_verifier_li(&record, &auth, false)?;
-        let policy = self.effective_policy(tenant_name, &record);
+        let policy = self.effective_policy(org_name, &record);
         (auth, policy, nopass, verifier_li)
       }
     };
@@ -147,15 +146,15 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
 
   /// Whether the login failure is an explicit missing resident role.
   ///
-  /// The tenant must already be resident and loggable, and the requested role
+  /// The org must already be resident and loggable, and the requested role
   /// must be absent from its snapshot; anything else is a real failure.
   fn runtime_role_missing(
     &self,
     req: &EngineLoginReq<'_>,
-    tenant_name: &str,
+    org_name: &str,
     role_name: &str,
   ) -> bool {
-    let Some(meta) = self.tenant_meta_map.borrow().get(tenant_name) else {
+    let Some(meta) = self.org_meta_map.borrow().get(org_name) else {
       return false;
     };
     if !meta.meta.enabled_engine_set.contains(EngineKind::Valkey)
@@ -164,34 +163,34 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
       return false;
     }
     let role_key = (
-      LocalHipStr::from(tenant_name.to_owned()),
+      LocalHipStr::from(org_name.to_owned()),
       LocalHipStr::from(role_name.to_owned()),
     );
     !self.role_id_map.borrow().contains_key(&role_key)
   }
 
-  /// Loads and caches the authoritative metadata of one tenant.
-  async fn tenant_meta_info(
+  /// Loads and caches the authoritative metadata of one org.
+  async fn org_meta_info(
     &self,
-    tenant_name: &str,
+    org_name: &str,
     timeout: TimeoutBudget,
-  ) -> CoreResult<TenantMetaInfo, Error> {
-    if let Some(meta) = self.tenant_meta_map.borrow().get(tenant_name) {
+  ) -> CoreResult<OrgMetaInfo, Error> {
+    if let Some(meta) = self.org_meta_map.borrow().get(org_name) {
       return Ok(meta);
     }
     let snapshot = self
       .loader
-      .load_by_name(tenant_name, timeout)
+      .load_by_name(org_name, timeout)
       .await
       .map_err(|err| Error::Base(err.to_base()))?
       .ok_or(Error::Auth)?;
-    let meta = TenantMetaInfo::from_snapshot(&snapshot);
+    let meta = OrgMetaInfo::from_snapshot(&snapshot);
     self.install_snapshot(snapshot)?;
     Ok(meta)
   }
 }
 
-impl<L: TenantLoader, S: ConnLeaseStore> EngineAuthSpi for ValkeyAuth<L, S> {
+impl<L: OrgLoader, S: ConnLeaseStore> EngineAuthSpi for ValkeyAuth<L, S> {
   type Lookup = ValkeyAclUser;
 
   async fn resolve_auth(
@@ -228,11 +227,11 @@ impl<L: TenantLoader, S: ConnLeaseStore> EngineAuthSpi for ValkeyAuth<L, S> {
 }
 
 /// Builds the login role row of one runtime-only ACL user.
-pub(super) fn runtime_tenant_role(
+pub(super) fn runtime_org_role(
   record: &AclUserRecord,
-  tenant_id: TenantId,
-  existing: Option<&TenantRole>,
-) -> TenantRole {
+  org_id: OrgId,
+  existing: Option<&OrgRole>,
+) -> OrgRole {
   let credential = record
     .verifier_li
     .first()
@@ -278,9 +277,9 @@ pub(super) fn runtime_tenant_role(
       )
     },
   );
-  TenantRole {
+  OrgRole {
     user_id: existing.and_then(|role| role.user_id),
-    tenant_id,
+    org_id,
     role_id: record.role_id,
     engine: EngineKind::Valkey,
     pg_oid,
@@ -300,7 +299,7 @@ pub(super) fn runtime_tenant_role(
 }
 
 /// Inserts or replaces one role row inside a snapshot.
-pub(super) fn upsert_snapshot_role(snapshot: &mut TenantSnapshot, role: TenantRole) {
+pub(super) fn upsert_snapshot_role(snapshot: &mut OrgSnapshot, role: OrgRole) {
   snapshot.role_li.retain(|current| {
     current.engine != role.engine || (current.role_id != role.role_id && current.name != role.name)
   });

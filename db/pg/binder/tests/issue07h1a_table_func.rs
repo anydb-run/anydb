@@ -1,6 +1,6 @@
 //! `07h1a`: `json[b]_to_record[set]`, independent `json_each` and named arguments.
 
-use anydb_base::{DatabaseId, RoleId, SqlType, TenantId};
+use anydb_base::{DatabaseId, OrgId, RoleId, SqlType};
 use anydb_expr::ExprNode;
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{BindContext, Error, PlanIr, PlanNode, RoleContext, SchemaSnapshot, TableFunc};
@@ -11,7 +11,7 @@ fn bind(sql: &str) -> Result<PlanIr, Error> {
     SchemaSnapshot::from_ddl("CREATE TABLE doc (id int4 PRIMARY KEY, jdoc json, jb jsonb);")?;
   bind_sql(
     &schema,
-    BindContext::<PgDialect>::new(TenantId::new(1), DatabaseId::new(1), "anydb", "alice"),
+    BindContext::<PgDialect>::new(OrgId::new(1), DatabaseId::new(1), "anydb", "alice"),
     RoleContext::role(RoleId::new(1)),
     sql,
   )

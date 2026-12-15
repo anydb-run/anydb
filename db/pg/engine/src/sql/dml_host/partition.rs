@@ -15,30 +15,29 @@ pub(super) fn collect_target_store_li<B: KvClient>(
   if bridge
     .engine
     .tier2
-    .is_partitioned(table.tenant_id, table.db_id, table.name.as_str())
+    .is_partitioned(table.org_id, table.db_id, table.name.as_str())
   {
     let mut out = Vec::new();
     let mut stack =
       bridge
         .engine
         .tier2
-        .partition_child_li(table.tenant_id, table.db_id, table.name.as_str());
+        .partition_child_li(table.org_id, table.db_id, table.name.as_str());
     let dir = bridge.engine.catalog.dir.borrow();
     while let Some(route) = stack.pop() {
       if bridge
         .engine
         .tier2
-        .is_partitioned(table.tenant_id, table.db_id, &route.child_name)
+        .is_partitioned(table.org_id, table.db_id, &route.child_name)
       {
         stack.extend(bridge.engine.tier2.partition_child_li(
-          table.tenant_id,
+          table.org_id,
           table.db_id,
           &route.child_name,
         ));
         continue;
       }
-      if let Some(child_embed) =
-        dir.table(bridge.auth.tenant_id, bridge.auth.db_id, &route.child_name)
+      if let Some(child_embed) = dir.table(bridge.auth.org_id, bridge.auth.db_id, &route.child_name)
       {
         let store = TableStore::new(child_embed.meta.clone(), handle_col(&child_embed.meta))
           .map_err(store_error_diag)?;
@@ -66,7 +65,7 @@ pub(super) fn resolve_target_partition<B: KvClient>(
       .engine
       .tier2
       .partition_key_col_li(
-        current_meta.tenant_id,
+        current_meta.org_id,
         current_meta.db_id,
         current_meta.name.as_str(),
       )
@@ -108,7 +107,7 @@ pub(super) fn resolve_target_partition<B: KvClient>(
       .engine
       .tier2
       .route_partition_row(
-        current_meta.tenant_id,
+        current_meta.org_id,
         current_meta.db_id,
         current_meta.name.as_str(),
         &[tuple],
@@ -128,7 +127,7 @@ pub(super) fn resolve_target_partition<B: KvClient>(
       .catalog
       .dir
       .borrow()
-      .table(bridge.auth.tenant_id, bridge.auth.db_id, &route.child_name)
+      .table(bridge.auth.org_id, bridge.auth.db_id, &route.child_name)
       .map(|embed| embed.meta.clone())
       .ok_or_else(|| {
         PgDiag::new(
@@ -137,7 +136,7 @@ pub(super) fn resolve_target_partition<B: KvClient>(
         )
       })?;
     if bridge.engine.tier2.is_partitioned(
-      child_meta.tenant_id,
+      child_meta.org_id,
       child_meta.db_id,
       child_meta.name.as_str(),
     ) {

@@ -35,7 +35,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         return Ok(OwnedDatum::Bool(false));
       }
       let request = BackendSignal {
-        tenant_id: target.tenant_id,
+        org_id: target.org_id,
         db_id: target.db_id,
         pid,
         kind,
@@ -48,7 +48,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     // A self-signal still goes through the cluster hook so a wired source can
     // observe the request. Only an offline catalog may answer it locally.
     let request = BackendSignal {
-      tenant_id: self.ctx.session.tenant_id,
+      org_id: self.ctx.session.org_id,
       db_id: self.ctx.session.db_id,
       pid,
       kind,
@@ -64,7 +64,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     if self.ctx.session.is_superuser {
       return true;
     }
-    if !self.ctx.session.admits(target.tenant_id, target.db_id) {
+    if !self.ctx.session.admits(target.org_id, target.db_id) {
       return false;
     }
     target.usename == self.ctx.session.user_name

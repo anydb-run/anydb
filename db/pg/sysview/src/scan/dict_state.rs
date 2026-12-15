@@ -37,7 +37,7 @@ pub(super) fn dict_state<S: MetaSource>(
       for scope in scope_li {
         row_li.extend(
           source
-            .routine_li(scope.tenant, scope.db)
+            .routine_li(scope.org, scope.db)
             .iter()
             .filter(|routine| target.is_none_or(|oid| oid == routine.oid))
             .map(routine_row),
@@ -78,7 +78,7 @@ fn enum_type_row_li_matching<S: MetaSource>(
   let mut row_li = Vec::new();
   for scope in scope_li {
     let mut index = 0;
-    while let Some(item) = source.enum_at(scope.tenant, scope.db, index) {
+    while let Some(item) = source.enum_at(scope.org, scope.db, index) {
       if target.is_some_and(|oid| oid == item.pg_oid) {
         row_li.push(enum_type_row(&item, false));
       }

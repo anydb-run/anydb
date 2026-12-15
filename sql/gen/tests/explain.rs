@@ -151,7 +151,7 @@ fn tikv_dag_is_attached_and_rendered() {
     );
   dag
     .operator_li
-    .push(TiKvOperator::new("TypeTopN").with_detail("partition_by", "tenant_id"));
+    .push(TiKvOperator::new("TypeTopN").with_detail("partition_by", "org_id"));
   dag.region_cnt = 3;
   dag.bucket_cnt = 12;
   dag.bucket_ver = 9;

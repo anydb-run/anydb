@@ -6,7 +6,7 @@ use core::{
 };
 use std::{rc::Rc, time::Duration};
 
-use anydb_base::{DatabaseId, TenantId, Tso};
+use anydb_base::{DatabaseId, OrgId, Tso};
 use anydb_cdc::{WatchEvent, WatchKind, WatchPayload};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_queue::{Error, KeyWakeInbox, ListPop, QueueCfg, ValkeyQueue};
@@ -53,8 +53,8 @@ async fn yield_once() {
   YieldOnce(false).await;
 }
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn db() -> DatabaseId {
@@ -66,15 +66,9 @@ fn setup() -> (ValkeyQueue<MockTiKvClient>, MockCluster, ValkeyKeyspace) {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster.clone(), codec);
-  let queue = ValkeyQueue::new(
-    client,
-    keyspace.clone(),
-    tenant(),
-    db(),
-    QueueCfg::default(),
-  )
-  .unwrap()
-  .with_clock(now_ms);
+  let queue = ValkeyQueue::new(client, keyspace.clone(), org(), db(), QueueCfg::default())
+    .unwrap()
+    .with_clock(now_ms);
   (queue, cluster, keyspace)
 }
 
@@ -94,7 +88,7 @@ fn setup_pair() -> (
   let first = ValkeyQueue::new(
     MockTiKvClient::new(cluster.clone(), codec.clone()),
     keyspace.clone(),
-    tenant(),
+    org(),
     db(),
     QueueCfg::default(),
   )
@@ -105,7 +99,7 @@ fn setup_pair() -> (
   let second = ValkeyQueue::new(
     MockTiKvClient::new(cluster.clone(), codec),
     keyspace.clone(),
-    tenant(),
+    org(),
     db(),
     QueueCfg::default(),
   )

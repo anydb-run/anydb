@@ -1,9 +1,9 @@
 //! Resolution and enforcement of the five PostgreSQL session timeouts.
 //!
 //! Every value is the smallest non-zero one among the session request, the
-//! tenant ceiling, the database ceiling and the role ceiling. There is no
+//! org ceiling, the database ceiling and the role ceiling. There is no
 //! process-wide runtime cap, and `0` never disables a configured upper bound.
-//! The server recomputes the effective values after every `SET` so a tenant
+//! The server recomputes the effective values after every `SET` so an org
 //! administrator lowering a ceiling takes effect on the next statement.
 
 use core::{future::Future, time::Duration};
@@ -49,12 +49,12 @@ impl TimeoutState {
   #[inline]
   pub fn resolve(
     session: TimeoutCfg,
-    tenant: TimeoutCeiling,
+    org: TimeoutCeiling,
     database: TimeoutCeiling,
     role: TimeoutCeiling,
   ) -> Self {
     Self {
-      effective: EffectiveTimeout::resolve(session, tenant, database, role),
+      effective: EffectiveTimeout::resolve(session, org, database, role),
       txn_start: None,
     }
   }
@@ -64,11 +64,11 @@ impl TimeoutState {
   pub fn refresh(
     &mut self,
     session: TimeoutCfg,
-    tenant: TimeoutCeiling,
+    org: TimeoutCeiling,
     database: TimeoutCeiling,
     role: TimeoutCeiling,
   ) {
-    self.effective = EffectiveTimeout::resolve(session, tenant, database, role);
+    self.effective = EffectiveTimeout::resolve(session, org, database, role);
   }
 
   /// Starts the transaction deadline when a transaction block opens.

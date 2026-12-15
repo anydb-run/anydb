@@ -14,32 +14,27 @@
 use core::{fmt, mem::take};
 use std::collections::VecDeque;
 
-use anydb_base::{DatabaseId, SchemaId, TenantId};
+use anydb_base::{DatabaseId, OrgId, SchemaId};
 use ihash::{HashMap, HashMapExt, HashSet};
 
 use crate::{Error, Result};
 
-/// One `(tenant, database, schema, hashed sequence name)` counter key.
+/// One `(org, database, schema, hashed sequence name)` counter key.
 ///
 /// The name participates as its 64-bit hash so the hot `nextval` replay and
 /// pop paths never allocate an owned key just to probe the maps.
-type SequenceKey = (TenantId, DatabaseId, SchemaId, u64);
+type SequenceKey = (OrgId, DatabaseId, SchemaId, u64);
 
 /// Builds the counter key of one sequence name.
-fn sequence_key(
-  tenant_id: TenantId,
-  db_id: DatabaseId,
-  schema_id: SchemaId,
-  name: &str,
-) -> SequenceKey {
-  (tenant_id, db_id, schema_id, ihash::hash64(name.as_bytes()))
+fn sequence_key(org_id: OrgId, db_id: DatabaseId, schema_id: SchemaId, name: &str) -> SequenceKey {
+  (org_id, db_id, schema_id, ihash::hash64(name.as_bytes()))
 }
 
 /// One queued distributed reservation request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SequenceRequest {
-  /// Tenant owning the sequence.
-  pub tenant_id: TenantId,
+  /// Org owning the sequence.
+  pub org_id: OrgId,
   /// Database owning the sequence.
   pub db_id: DatabaseId,
   /// Schema containing the sequence.
@@ -51,8 +46,8 @@ pub struct SequenceRequest {
 /// One queued distributed `setval` reset request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetvalRequest {
-  /// Tenant owning the sequence.
-  pub tenant_id: TenantId,
+  /// Org owning the sequence.
+  pub org_id: OrgId,
   /// Database owning the sequence.
   pub db_id: DatabaseId,
   /// Schema containing the sequence.
@@ -125,12 +120,12 @@ impl SequenceState {
   /// through the distributed allocator before retrying.
   pub fn nextval(
     &mut self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     schema_id: SchemaId,
     name: &str,
   ) -> Result<i64> {
-    let key = sequence_key(tenant_id, db_id, schema_id, name);
+    let key = sequence_key(org_id, db_id, schema_id, name);
     // The first call for a sequence in one frame pins the cursor the frame
     // started from, so a later refill rewinds to this frame's baseline instead
     // of stealing values replayed by an enclosing or sibling frame.
@@ -231,7 +226,7 @@ impl SequenceState {
         .get(&key)
         .map_or_else(String::new, |entry| entry.name.clone());
       out.push(SequenceRequest {
-        tenant_id: key.0,
+        org_id: key.0,
         db_id: key.1,
         schema_id: key.2,
         name,
@@ -243,13 +238,13 @@ impl SequenceState {
   /// Queues one distributed value for the next `nextval` call.
   pub fn push_allocated(
     &mut self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     schema_id: SchemaId,
     name: &str,
     value: i64,
   ) {
-    let key = sequence_key(tenant_id, db_id, schema_id, name);
+    let key = sequence_key(org_id, db_id, schema_id, name);
     self.request_set.remove(&key);
     let entry = self.value_map.entry(key).or_default();
     if entry.name.is_empty() {
@@ -260,7 +255,7 @@ impl SequenceState {
 
   /// Requests one synchronous `setval` or replays its completed result after refill.
   pub fn request_setval(&mut self, req: SetvalRequest) -> Result<i64> {
-    let key = sequence_key(req.tenant_id, req.db_id, req.schema_id, req.name.as_str());
+    let key = sequence_key(req.org_id, req.db_id, req.schema_id, req.name.as_str());
     if let Some((done_key, done_val, done_called)) = self.setval_reply_li.get(self.setval_cursor)
       && *done_key == key
       && *done_val == req.value
@@ -280,7 +275,7 @@ impl SequenceState {
 
   /// Records one completed distributed `setval`, discarding stale queued allocations.
   pub fn push_setval_done(&mut self, req: SetvalRequest) {
-    let key = sequence_key(req.tenant_id, req.db_id, req.schema_id, req.name.as_str());
+    let key = sequence_key(req.org_id, req.db_id, req.schema_id, req.name.as_str());
     self.request_set.remove(&key);
     let entry = self.value_map.entry(key).or_default();
     if entry.name.is_empty() {
@@ -301,13 +296,13 @@ impl SequenceState {
   /// multi-call default expression must not discard earlier reservations.
   pub fn setval_local(
     &mut self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     schema_id: SchemaId,
     name: &str,
     value: i64,
   ) {
-    let key = sequence_key(tenant_id, db_id, schema_id, name);
+    let key = sequence_key(org_id, db_id, schema_id, name);
     self.request_set.remove(&key);
     self.value_map.entry(key).or_default().value = value;
   }
@@ -315,14 +310,14 @@ impl SequenceState {
   /// Returns the last value handed to the caller, if any.
   pub fn last_val(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     schema_id: SchemaId,
     name: &str,
   ) -> Option<i64> {
     self
       .value_map
-      .get(&sequence_key(tenant_id, db_id, schema_id, name))
+      .get(&sequence_key(org_id, db_id, schema_id, name))
       .map(|entry| entry.value)
   }
 
@@ -339,27 +334,27 @@ impl SequenceState {
     self.setval_base_li.clear();
   }
 
-  /// Drops every counter and request owned by one `(tenant, database)` pair.
-  pub fn clear_db(&mut self, tenant_id: TenantId, db_id: DatabaseId) {
-    let owned = |(tid, db, ..): &SequenceKey| *tid == tenant_id && *db == db_id;
+  /// Drops every counter and request owned by one `(org, database)` pair.
+  pub fn clear_db(&mut self, org_id: OrgId, db_id: DatabaseId) {
+    let owned = |(tid, db, ..): &SequenceKey| *tid == org_id && *db == db_id;
     self.value_map.retain(|key, _| !owned(key));
     self.request_set.retain(|key| !owned(key));
     self.replay_map.retain(|key, _| !owned(key));
     self
       .setval_request_li
-      .retain(|req| !(req.tenant_id == tenant_id && req.db_id == db_id));
+      .retain(|req| !(req.org_id == org_id && req.db_id == db_id));
     self.setval_reply_li.retain(|(key, ..)| !owned(key));
   }
 
   /// Drops one local counter and any queued request.
   pub fn invalidate_seq(
     &mut self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     schema_id: SchemaId,
     name: &str,
   ) {
-    let key = sequence_key(tenant_id, db_id, schema_id, name);
+    let key = sequence_key(org_id, db_id, schema_id, name);
     self.value_map.remove(&key);
     self.request_set.remove(&key);
     self.replay_map.remove(&key);

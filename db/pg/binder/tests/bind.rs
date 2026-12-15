@@ -295,7 +295,7 @@ fn sqlstates_are_reported() -> Result<(), Error> {
 #[test]
 fn row_security_is_applied_unless_bypassed() -> Result<(), Error> {
   let schema = SchemaSnapshot::from_ddl(
-    "CREATE TABLE docs (id int8 NOT NULL, tenant text NOT NULL);\
+    "CREATE TABLE docs (id int8 NOT NULL, org text NOT NULL);\
      CREATE POLICY docs_read ON docs USING (id > 0);\
      ALTER TABLE docs ENABLE ROW LEVEL SECURITY;",
   )?;
@@ -319,7 +319,7 @@ fn row_security_is_applied_unless_bypassed() -> Result<(), Error> {
   assert!(owner_scan.filter.is_none());
 
   let forced = SchemaSnapshot::from_ddl(
-    "CREATE TABLE docs (id int8 NOT NULL, tenant text NOT NULL);\
+    "CREATE TABLE docs (id int8 NOT NULL, org text NOT NULL);\
      CREATE POLICY docs_read ON docs USING (id > 0);\
      ALTER TABLE docs ENABLE ROW LEVEL SECURITY;\
      ALTER TABLE docs FORCE ROW LEVEL SECURITY;",

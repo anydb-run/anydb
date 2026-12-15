@@ -2,7 +2,7 @@
 
 use core::num::NonZeroU32;
 
-use anydb_base::{ColId, OwnedDatum, ScopeId, SqlType, TenantId};
+use anydb_base::{ColId, OrgId, OwnedDatum, ScopeId, SqlType};
 use anydb_catalog::{ColumnMeta, ConstraintKind, ConstraintMeta};
 use anydb_sysview::{
   INT4_ARRAY, Lookup, SnapshotSource, VirtualSysTableScan, proc_by_name, proc_by_oid, relation,
@@ -16,8 +16,8 @@ mod scope_base;
 
 use role_fixture::role;
 use scope_base::{
-  DatumExt, column, db_meta, hip, multi_db_source, row_li_for, schema_meta, table_meta,
-  tenant_admin_ctx,
+  DatumExt, column, db_meta, hip, multi_db_source, org_admin_ctx, row_li_for, schema_meta,
+  table_meta,
 };
 
 fn constraint(name: &str, kind: ConstraintKind, col_li: Vec<ColId>) -> ConstraintMeta {
@@ -33,9 +33,9 @@ fn constraint(name: &str, kind: ConstraintKind, col_li: Vec<ColId>) -> Constrain
 }
 
 #[test]
-fn tenant_admin_enumerates_every_visible_database() {
+fn org_admin_enumerates_every_visible_database() {
   let source = multi_db_source();
-  let ctx = tenant_admin_ctx();
+  let ctx = org_admin_ctx();
   let view_li = row_li_for("pg_catalog", "pg_views", &source, &ctx);
   assert_eq!(view_li.len(), 2);
   let name = column("pg_catalog", "pg_views", "viewname");
@@ -46,7 +46,7 @@ fn tenant_admin_enumerates_every_visible_database() {
 #[test]
 fn information_schema_is_clamped_to_the_session_database() {
   let source = multi_db_source();
-  let ctx = tenant_admin_ctx();
+  let ctx = org_admin_ctx();
   let table_li = row_li_for("information_schema", "tables", &source, &ctx);
   assert_eq!(
     table_li.len(),
@@ -75,14 +75,14 @@ fn check_and_key_column_usage_skip_non_matching_constraint() {
     ],
   );
   let source = SnapshotSource::new(
-    TenantId::new(1),
+    OrgId::new(1),
     vec![db_meta(1, "alpha", 7)],
     vec![schema_meta(1, 1)],
     vec![table],
     Vec::new(),
     Vec::new(),
   );
-  let ctx = tenant_admin_ctx();
+  let ctx = org_admin_ctx();
   let check_li = row_li_for("information_schema", "check_constraints", &source, &ctx);
   assert_eq!(
     check_li.len(),
@@ -103,14 +103,14 @@ fn check_and_key_column_usage_skip_non_matching_constraint() {
     ],
   );
   let source = SnapshotSource::new(
-    TenantId::new(1),
+    OrgId::new(1),
     vec![db_meta(1, "alpha", 7)],
     vec![schema_meta(1, 1)],
     vec![table],
     Vec::new(),
     Vec::new(),
   );
-  let ctx = tenant_admin_ctx();
+  let ctx = org_admin_ctx();
   let usage_li = row_li_for("information_schema", "key_column_usage", &source, &ctx);
   assert_eq!(
     usage_li.len(),
@@ -130,14 +130,14 @@ fn pg_class_user_relation_is_not_shared() {
   );
   table.meta.scope_id = Some(ScopeId::new(3));
   let source = SnapshotSource::new(
-    TenantId::new(1),
+    OrgId::new(1),
     vec![db_meta(1, "alpha", 7)],
     vec![schema_meta(1, 1)],
     vec![table],
     Vec::new(),
     Vec::new(),
   );
-  let ctx = tenant_admin_ctx();
+  let ctx = org_admin_ctx();
   let row_li = row_li_for("pg_catalog", "pg_class", &source, &ctx);
   let shared = column("pg_catalog", "pg_class", "relisshared");
   assert_eq!(row_li[0][shared], OwnedDatum::Bool(false));
@@ -149,14 +149,14 @@ fn attribute_and_attrdef_row_align_attnum_and_adbin() {
   name_col.default_val = Some(OwnedDatum::Int4(1));
   let table = table_meta(1, 12, "t", vec![name_col], Vec::new());
   let source = SnapshotSource::new(
-    TenantId::new(1),
+    OrgId::new(1),
     vec![db_meta(1, "alpha", 7)],
     vec![schema_meta(1, 1)],
     vec![table],
     Vec::new(),
     Vec::new(),
   );
-  let ctx = tenant_admin_ctx();
+  let ctx = org_admin_ctx();
   let attr = row_li_for("pg_catalog", "pg_attribute", &source, &ctx);
   assert_eq!(
     attr[0][column("pg_catalog", "pg_attribute", "attlen")],
@@ -186,14 +186,14 @@ fn information_schema_columns_dtd_identifier_is_one_based() {
     Vec::new(),
   );
   let source = SnapshotSource::new(
-    TenantId::new(1),
+    OrgId::new(1),
     vec![db_meta(1, "alpha", 7)],
     vec![schema_meta(1, 1)],
     vec![table],
     Vec::new(),
     Vec::new(),
   );
-  let ctx = tenant_admin_ctx();
+  let ctx = org_admin_ctx();
   let row_li = row_li_for("information_schema", "columns", &source, &ctx);
   let dtd = column("information_schema", "columns", "dtd_identifier");
   assert_eq!(row_li[0][dtd].as_text(), Some("1"));
@@ -203,7 +203,7 @@ fn information_schema_columns_dtd_identifier_is_one_based() {
 #[test]
 fn database_row_uses_catalog_owner() {
   let source = multi_db_source().with_role_li(vec![role(7, 7, "owner7"), role(8, 8, "owner8")]);
-  let ctx = tenant_admin_ctx();
+  let ctx = org_admin_ctx();
   let row_li = row_li_for("pg_catalog", "pg_database", &source, &ctx);
   let datdba = column("pg_catalog", "pg_database", "datdba");
   assert_eq!(row_li[0][datdba], OwnedDatum::Oid(7));
@@ -243,14 +243,14 @@ fn pg_constraint_convalidated_and_conenforced_are_independent() {
     vec![check],
   );
   let source = SnapshotSource::new(
-    TenantId::new(1),
+    OrgId::new(1),
     vec![db_meta(1, "alpha", 7)],
     vec![schema_meta(1, 1)],
     vec![table],
     Vec::new(),
     Vec::new(),
   );
-  let ctx = tenant_admin_ctx();
+  let ctx = org_admin_ctx();
   let row_li = row_li_for("pg_catalog", "pg_constraint", &source, &ctx);
   assert_eq!(
     row_li[0][column("pg_catalog", "pg_constraint", "convalidated")],
@@ -265,7 +265,7 @@ fn pg_constraint_convalidated_and_conenforced_are_independent() {
 #[test]
 fn pg_proc_exposes_set_returning_and_array_return_type() {
   let source = multi_db_source();
-  let ctx = tenant_admin_ctx();
+  let ctx = org_admin_ctx();
   let spec = relation("pg_proc").expect("pg_proc");
 
   // `pg_blocking_pids` returns `int4[]` but is not set-returning.

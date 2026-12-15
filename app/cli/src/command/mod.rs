@@ -28,7 +28,7 @@ pub async fn dispatch<W: Write>(matches: &ArgMatches, cfg: &GlobalCfg, out: &mut
   match name {
     "shell" => shell::run(sub, cfg, &target, out).await,
     "keyspace" => keyspace::run(sub, cfg, out).await,
-    "tenant" => admin::run_tenant(sub, cfg, &target, out).await,
+    "org" => admin::run_org(sub, cfg, &target, out).await,
     "database" => admin::run_database(sub, cfg, &target, out).await,
     "role" => admin::run_role(sub, cfg, &target, out).await,
     "repl" => repl::run(sub, cfg, &target, out).await,
@@ -150,10 +150,10 @@ pub(crate) fn flag(matches: &ArgMatches, id: &str) -> bool {
   matches.get_flag(id)
 }
 
-/// Builds the shared `WHERE tenant_id = ...` filter used by billing and usage.
-pub(crate) fn tenant_filter(matches: &ArgMatches) -> Result<String> {
-  match number(matches, "tenant-id")? {
-    Some(value) => Ok(format!(" WHERE tenant_id = {value}")),
+/// Builds the shared `WHERE org_id = ...` filter used by billing and usage.
+pub(crate) fn org_filter(matches: &ArgMatches) -> Result<String> {
+  match number(matches, "org-id")? {
+    Some(value) => Ok(format!(" WHERE org_id = {value}")),
     None => Ok(String::new()),
   }
 }

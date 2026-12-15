@@ -43,11 +43,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     } = req;
     self
       .engine
-      .ensure_db_loaded(
-        self.identity.auth.tenant_id,
-        self.identity.auth.db_id,
-        budget,
-      )
+      .ensure_db_loaded(self.identity.auth.org_id, self.identity.auth.db_id, budget)
       .await
       .map_err(store_diag)?;
     if starts_with_kw(text, "DO") || starts_with_ci(text, "DO$") {
@@ -105,7 +101,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       let pending_exists = pending_owner.is_some();
       let local_exists = pending_exists
         || self.engine.tier2.routine_sig_exists(
-          self.identity.auth.tenant_id,
+          self.identity.auth.org_id,
           self.identity.auth.db_id,
           &sig,
         );
@@ -116,7 +112,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       } else {
         live_routine_sig_li(
           &self.engine.catalog.kv,
-          self.identity.auth.tenant_id,
+          self.identity.auth.org_id,
           self.identity.auth.db_id,
           routine_schema_id,
           budget,
@@ -136,7 +132,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
           .engine
           .tier2
           .routine_owner_of(
-            self.identity.auth.tenant_id,
+            self.identity.auth.org_id,
             self.identity.auth.db_id,
             &sig_text,
           )
@@ -206,14 +202,14 @@ impl<B: KvClient> EmbedSqlSession<B> {
         ));
       }
       if !self.engine.tier2.has_function_in(
-        self.identity.auth.tenant_id,
+        self.identity.auth.org_id,
         self.identity.auth.db_id,
         &name,
         &search_path,
       ) {
         self.refresh_stale_catalog_if_idle(budget).await?;
         if !self.engine.tier2.has_function_in(
-          self.identity.auth.tenant_id,
+          self.identity.auth.org_id,
           self.identity.auth.db_id,
           &name,
           &search_path,
@@ -240,14 +236,14 @@ impl<B: KvClient> EmbedSqlSession<B> {
       // other. Different arities already disambiguate; equal arities are
       // resolved against the evaluated argument values below.
       let pl_cand_li = self.engine.tier2.pl_call_candidate_li(
-        self.identity.auth.tenant_id,
+        self.identity.auth.org_id,
         self.identity.auth.db_id,
         &name,
         &search_path,
         arity,
       );
       let sql_cand_li = self.engine.tier2.sql_call_candidate_li(
-        self.identity.auth.tenant_id,
+        self.identity.auth.org_id,
         self.identity.auth.db_id,
         &name,
         &search_path,
@@ -260,11 +256,11 @@ impl<B: KvClient> EmbedSqlSession<B> {
         && search_path.is_empty()
         && !name.contains('.')
         && (self.engine.tier2.has_sql_function(
-          self.identity.auth.tenant_id,
+          self.identity.auth.org_id,
           self.identity.auth.db_id,
           &name,
         ) || self.engine.tier2.pl_name_exists(
-          self.identity.auth.tenant_id,
+          self.identity.auth.org_id,
           self.identity.auth.db_id,
           &name,
         ))
@@ -287,7 +283,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
           .engine
           .tier2
           .resolve_pl_call(
-            self.identity.auth.tenant_id,
+            self.identity.auth.org_id,
             self.identity.auth.db_id,
             &name,
             &search_path,
@@ -359,7 +355,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
         .tier2
         .listen(
           self.env.tier2_id,
-          self.identity.auth.tenant_id,
+          self.identity.auth.org_id,
           self.identity.auth.db_id,
           &channel,
         )
@@ -375,7 +371,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
         .tier2
         .unlisten(
           self.env.tier2_id,
-          self.identity.auth.tenant_id,
+          self.identity.auth.org_id,
           self.identity.auth.db_id,
           channel,
         )
@@ -409,7 +405,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
         let committed = self.txn.notify_buf.commit();
         self.engine.tier2.deliver_from(
           u32::try_from(self.backend_pid()).unwrap_or(0),
-          self.identity.auth.tenant_id,
+          self.identity.auth.org_id,
           self.identity.auth.db_id,
           &committed,
         );
@@ -472,7 +468,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       Some(name) => {
         let search_path = self.expanded_search_path();
         let found = self.engine.tier2.resolve_pl_call(
-          self.identity.auth.tenant_id,
+          self.identity.auth.org_id,
           self.identity.auth.db_id,
           name,
           &search_path,
@@ -561,7 +557,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
         Err(err) => {
           if host.ddl_changed {
             self.engine.bump_catalog_epoch(
-              self.identity.auth.tenant_id,
+              self.identity.auth.org_id,
               self.identity.auth.db_id,
               None,
             );
@@ -599,7 +595,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
         let committed = self.txn.notify_buf.commit();
         self.engine.tier2.deliver_from(
           u32::try_from(self.backend_pid()).unwrap_or(0),
-          self.identity.auth.tenant_id,
+          self.identity.auth.org_id,
           self.identity.auth.db_id,
           &committed,
         );
@@ -704,7 +700,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       },
       listening_channel_li: self.engine.tier2.listening_channel_li(
         self.env.tier2_id,
-        self.identity.auth.tenant_id,
+        self.identity.auth.org_id,
         self.identity.auth.db_id,
       ),
       backend_pid: self.backend_pid(),

@@ -4,7 +4,7 @@ mod support;
 
 use std::rc::Rc;
 
-use anydb_base::{AuthCredential, EngineKind, RoleId, TenantId, TimeoutBudget};
+use anydb_base::{AuthCredential, EngineKind, OrgId, RoleId, TimeoutBudget};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, InlineOutcome, ProtocolServerSpi};
 use anydb_usage::channel;
 use anydb_valkey_proto::RespVersion;
@@ -13,7 +13,7 @@ use hio_buf::LocalBufMut;
 use hio_sync::AbortSource;
 use support::{
   block_on,
-  snapshot::{MockServer, TENANT, USER, auth, auth_with_limit, snapshot},
+  snapshot::{MockServer, ORG, USER, auth, auth_with_limit, snapshot},
 };
 
 fn open_session() -> ValkeySession {
@@ -249,10 +249,10 @@ fn resolve_with_host_accepts_a_mapped_ipv4_peer() {
     engine: EngineKind::Valkey,
     role_name: USER,
     database_name: "0",
-    tenant_hint: Some(TENANT),
+    org_hint: Some(ORG),
     sni_host: None,
     is_tls: false,
-    default_tenant: None,
+    default_org: None,
   };
   assert!(
     block_on(auth.resolve_with_host(
@@ -384,7 +384,7 @@ fn acl_records_round_trip_ordered_command_and_host_rules() {
     b"-acl|setuser",
     b"host:10.0.0.0/8",
   ]);
-  let record_li = policy.record_li(TenantId::new(7), RoleId::new(11), &AuthCredential::None);
+  let record_li = policy.record_li(OrgId::new(7), RoleId::new(11), &AuthCredential::None);
   let restored = AclPolicy::try_from_record_li(&record_li).expect("record roundtrip");
   assert!(!restored.allows_command(b"GET"));
   assert!(!restored.allows_command_sub(b"ACL", Some(b"SETUSER")));
@@ -395,27 +395,22 @@ fn acl_records_round_trip_ordered_command_and_host_rules() {
 
 #[test]
 fn invalid_persisted_acl_clause_rejects_the_snapshot() {
-  let auth = support::snapshot::auth_plane(8).with_default_tenant(TENANT);
+  let auth = support::snapshot::auth_plane(8).with_default_org(ORG);
   let err = auth
     .install_snapshot(snapshot(&["~allowed:*", "bogus-clause"]))
     .expect_err("an unknown persisted ACL clause must be rejected");
   assert!(matches!(err, Error::Protocol(_)), "{err}");
-  assert!(
-    auth
-      .get_user(TENANT, USER)
-      .expect("resident lookup")
-      .is_none()
-  );
+  assert!(auth.get_user(ORG, USER).expect("resident lookup").is_none());
 }
 
 #[test]
 fn rejected_reload_keeps_the_previous_binding_and_runtime_override() {
-  let auth = support::snapshot::auth_plane(8).with_default_tenant(TENANT);
+  let auth = support::snapshot::auth_plane(8).with_default_org(ORG);
   auth
     .install_snapshot(snapshot(&["~allowed:*"]))
     .expect("valid ACL snapshot");
   auth
-    .set_user(TENANT, "bob", &[b"~runtime:*".to_vec(), b"+@read".to_vec()])
+    .set_user(ORG, "bob", &[b"~runtime:*".to_vec(), b"+@read".to_vec()])
     .expect("runtime override");
   let err = auth
     .install_snapshot(snapshot(&["~other:*", "bogus-clause"]))
@@ -423,13 +418,13 @@ fn rejected_reload_keeps_the_previous_binding_and_runtime_override() {
   assert!(matches!(err, Error::Protocol(_)), "{err}");
   // The failed reload must leave the resident binding untouched.
   let binding = auth
-    .get_user(TENANT, USER)
+    .get_user(ORG, USER)
     .expect("resident lookup")
     .expect("resident binding");
   assert!(binding.policy.allows_key(b"allowed:1"));
   assert!(!binding.policy.allows_key(b"other:1"));
   // The failed reload must leave every runtime override untouched.
-  let runtime = auth.user(TENANT, "bob").expect("runtime override");
+  let runtime = auth.user(ORG, "bob").expect("runtime override");
   assert!(runtime.policy.allows_key(b"runtime:1"));
   assert!(!runtime.policy.allows_key(b"other:1"));
   assert!(runtime.policy.allows_command(b"GET"));
@@ -455,7 +450,7 @@ fn set_user_starts_from_the_resident_binding_policy() {
 fn select_flushes_pending_usage_before_the_database_change() {
   let (sink, mut collector) = channel(8);
   let mut session = open_session();
-  session.usage.tenant_id = 7;
+  session.usage.org_id = 7;
   session.usage.role_id = 11;
   session.usage_sink = Some(sink);
   session.add_usage(5, 1, 1, 1);
@@ -465,7 +460,7 @@ fn select_flushes_pending_usage_before_the_database_change() {
     collector.drain_limit_with(8, |slice| captured.push(slice)),
     1
   );
-  assert_eq!(captured[0].tenant_id, 7);
+  assert_eq!(captured[0].org_id, 7);
   assert_eq!(captured[0].db_id, 0);
   assert!(session.take_usage_slice(0).is_none());
   assert_eq!(session.usage.db_id, 9);
@@ -483,10 +478,10 @@ fn reauthentication_flushes_usage_before_the_identity_swap() {
     engine: EngineKind::Valkey,
     role_name: "alice@acme",
     database_name: "0",
-    tenant_hint: None,
+    org_hint: None,
     sni_host: None,
     is_tls: false,
-    default_tenant: None,
+    default_org: None,
   };
   let lookup =
     block_on(auth.resolve_with_host(&req, None, TimeoutBudget::empty(), &source.token()))
@@ -495,8 +490,8 @@ fn reauthentication_flushes_usage_before_the_identity_swap() {
   let mut captured = Vec::new();
   collector.drain_limit_with(8, |slice| captured.push(slice));
   assert_eq!(captured.len(), 1);
-  assert_eq!(captured[0].tenant_id, 0);
-  assert_eq!(session.usage.tenant_id, 7);
+  assert_eq!(captured[0].org_id, 0);
+  assert_eq!(session.usage.org_id, 7);
   assert_eq!(session.usage.db_id, 0);
   assert_eq!(session.usage.role_id, 11);
   assert!(session.take_usage_slice(0).is_none());

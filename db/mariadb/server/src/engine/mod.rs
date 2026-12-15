@@ -15,16 +15,17 @@ use std::rc::Rc;
 
 use anydb_autoid::{AutoIdCfg, AutoIdErr, BoundedAutoIdCache, SysIdAllocator, TiKvAutoIdStore};
 use anydb_base::{
-  ColId, DatabaseId, EngineKind, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TenantId,
-  TierPolicy, TimeoutBudget, TimeoutCeiling, now_ms,
+  ColId, DatabaseId, EngineKind, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
+  TimeoutBudget, TimeoutCeiling, now_ms,
 };
 use anydb_catalog::{
   Catalog, ColumnMeta, ConstraintKind, ConstraintMeta, DatabaseMeta, EnumTypeMeta,
-  Error as CatalogError, IndexMeta, MariaDbTableExt, MetaObject, RenameDatabaseReq,
-  ReplicaIdentity, SchemaState, TableExt, TableExtList, TableKey, TableMeta, TenantPolicy,
+  Error as CatalogError, IndexMeta, MariaDbTableExt, MetaObject, OrgPolicy, RenameDatabaseReq,
+  ReplicaIdentity, SchemaState, TableExt, TableExtList, TableKey, TableMeta,
 };
 use anydb_exec::AutoIdCache;
 use anydb_kv::{KvClient, TiKvClient};
+use anydb_org::{EnabledEngineSet, OrgMeta, TiKvOrgStore};
 use anydb_plan::{
   BindContext, CatalogView, IrBinder, RoleContext, SchemaMeta, SequenceMeta, TableSnapshot,
   ViewColumn, ViewMeta,
@@ -36,7 +37,6 @@ use anydb_sql_ir::{
   TableDef, TypeMod,
 };
 use anydb_store::{SqlTxn, SqlTxnCfg};
-use anydb_tenant::{EnabledEngineSet, TenantMeta, TiKvTenantStore};
 use hipstr::LocalHipStr;
 
 use crate::{
@@ -85,8 +85,8 @@ pub type SqlResult<T> = CoreResult<T, SqlErr>;
 /// One `CREATE TABLE` request.
 #[derive(Clone, Copy)]
 pub struct CreateTableReq<'a> {
-  /// Tenant owning the table.
-  pub tenant_id: TenantId,
+  /// Org owning the table.
+  pub org_id: OrgId,
   /// Target database.
   pub db: &'a DatabaseMeta,
   /// Relation name.
@@ -107,8 +107,8 @@ pub struct CreateTableReq<'a> {
 pub struct MariaDbEngine<B: KvClient = TiKvClient> {
   acl: RefCell<AclStore>,
   catalog: Catalog<B>,
-  /// Tenant control plane of `<prefix>_sys`, never the data keyspace.
-  tenant_store: TiKvTenantStore<B>,
+  /// Org control plane of `<prefix>_sys`, never the data keyspace.
+  org_store: TiKvOrgStore<B>,
   auto_id: Rc<AutoIdCache<B>>,
   /// Cluster-global identifier allocator over `SYS_AUTOID`.
   sys_id: Rc<SysIdAllocator<TiKvAutoIdStore<B>>>,
@@ -123,11 +123,7 @@ impl<B: KvClient> MariaDbEngine<B> {
   ///
   /// Returns `None` only when the catalog or the auto-id cache rejects its
   /// configuration.
-  pub fn try_from_backend(
-    backend: B,
-    auto_client: B,
-    tenant_store: TiKvTenantStore<B>,
-  ) -> Option<Self>
+  pub fn try_from_backend(backend: B, auto_client: B, org_store: TiKvOrgStore<B>) -> Option<Self>
   where
     B: Clone,
   {
@@ -141,7 +137,7 @@ impl<B: KvClient> MariaDbEngine<B> {
     Some(Self {
       acl: RefCell::new(AclStore::new()),
       catalog,
-      tenant_store,
+      org_store,
       auto_id,
       sys_id,
       dir: RefCell::new(Directory::default()),
@@ -225,47 +221,47 @@ impl<B: KvClient> MariaDbEngine<B> {
     self.acl.borrow_mut()
   }
 
-  /// Loads the database list of one tenant from the catalog on first touch.
+  /// Loads the database list of one org from the catalog on first touch.
   ///
-  /// The load is a single point range scan over the tenant's database rows, so
+  /// The load is a single point range scan over the org's database rows, so
   /// a cold core observes the databases a peer already created.
   ///
   /// # Errors
   ///
   /// Returns the catalog failure of the database scan.
-  pub async fn ensure_tenant(&self, tenant_id: TenantId, budget: TimeoutBudget) -> SqlResult<()> {
-    let tenant = self
-      .tenant_store
-      .get_tenant(tenant_id, budget)
+  pub async fn ensure_org(&self, org_id: OrgId, budget: TimeoutBudget) -> SqlResult<()> {
+    let org = self
+      .org_store
+      .get_org(org_id, budget)
       .await
-      .map_err(|err| SqlErr::internal(format!("tenant failure: {err}")))?;
-    if tenant.is_none() {
-      // A tenant without a control-plane row is registered in `<prefix>_sys`
-      // so the data keyspace never carries a fabricated tenant row.
-      let tenant = TenantMeta {
-        tenant_id,
-        name: LocalHipStr::from(tenant_id.get().to_string()),
+      .map_err(|err| SqlErr::internal(format!("org failure: {err}")))?;
+    if org.is_none() {
+      // An org without a control-plane row is registered in `<prefix>_sys`
+      // so the data keyspace never carries a fabricated org row.
+      let org = OrgMeta {
+        org_id,
+        name: LocalHipStr::from(org_id.get().to_string()),
         enabled_engine_set: EnabledEngineSet::ALL,
-        ..TenantMeta::default()
+        ..OrgMeta::default()
       };
       self
-        .tenant_store
-        .upsert_tenant(&tenant, budget)
+        .org_store
+        .upsert_org(&org, budget)
         .await
-        .map_err(|err| SqlErr::internal(format!("tenant failure: {err}")))?;
+        .map_err(|err| SqlErr::internal(format!("org failure: {err}")))?;
     }
     let db_li = self
       .catalog
-      .list_database_li(tenant_id, budget)
+      .list_database_li(org_id, budget)
       .await
       .map_err(catalog_err)?;
     let live_li: Vec<DatabaseId> = db_li.iter().map(|meta| meta.db_id).collect();
     let mut dir = self.dir.borrow_mut();
-    dir.touch_tenant(tenant_id);
+    dir.touch_org(org_id);
     let dropped_li: Vec<DatabaseId> = dir
       .db_li
       .iter()
-      .filter(|(tenant, meta)| *tenant == tenant_id && !live_li.contains(&meta.db_id))
+      .filter(|(org, meta)| *org == org_id && !live_li.contains(&meta.db_id))
       .map(|(_, meta)| meta.db_id)
       .collect();
     for db_id in dropped_li {
@@ -273,9 +269,9 @@ impl<B: KvClient> MariaDbEngine<B> {
     }
     dir
       .db_li_mut()
-      .retain(|(tenant, meta)| *tenant != tenant_id || live_li.contains(&meta.db_id));
+      .retain(|(org, meta)| *org != org_id || live_li.contains(&meta.db_id));
     for meta in db_li {
-      dir.ingest_database(tenant_id, meta);
+      dir.ingest_database(org_id, meta);
     }
     Ok(())
   }
@@ -290,13 +286,13 @@ impl<B: KvClient> MariaDbEngine<B> {
   /// Returns the catalog failure of the table scan.
   pub async fn ensure_namespace(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db: &DatabaseMeta,
     budget: TimeoutBudget,
   ) -> SqlResult<()> {
     let pair_li = self
       .catalog
-      .list_table_with_ext_li(tenant_id, db.db_id, budget)
+      .list_table_with_ext_li(org_id, db.db_id, budget)
       .await
       .map_err(catalog_err)?;
     let live_li: Vec<TableId> = pair_li.iter().map(|(meta, _)| meta.table_id).collect();
@@ -314,12 +310,12 @@ impl<B: KvClient> MariaDbEngine<B> {
       dir
         .auto_li_mut()
         .retain(|(table_id, _)| !dropped_li.contains(table_id));
-      dir.ingest_database(tenant_id, db.clone());
+      dir.ingest_database(org_id, db.clone());
       for (meta, _ext) in pair_li {
         dir.ingest_table(meta);
       }
     }
-    self.load_view_li(tenant_id, db, budget).await
+    self.load_view_li(org_id, db, budget).await
   }
 
   /// Loads and binds every view of one database into the name table.
@@ -329,18 +325,18 @@ impl<B: KvClient> MariaDbEngine<B> {
   /// behaves like a missing relation until the definition is supported.
   async fn load_view_li(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db: &DatabaseMeta,
     budget: TimeoutBudget,
   ) -> SqlResult<()> {
     let schema_id = SchemaId::new(db.db_id.get());
     let meta_li = self
       .catalog
-      .list_view_li(tenant_id, db.db_id, schema_id, budget)
+      .list_view_li(org_id, db.db_id, schema_id, budget)
       .await
       .map_err(catalog_err)?;
     let snapshot = self.dir.borrow().clone();
-    let catalog_view = TenantCatalog::new(&snapshot, tenant_id);
+    let catalog_view = OrgCatalog::new(&snapshot, org_id);
     let mut loaded_li = Vec::new();
     for meta in meta_li {
       let Ok(Some(program)) = Program::decode(&meta.payload) else {
@@ -358,7 +354,7 @@ impl<B: KvClient> MariaDbEngine<B> {
       let DdlAction::CreateView { def, .. } = ddl.action else {
         continue;
       };
-      let bind_ctx = BindContext::<MariaDbDialect>::new(tenant_id, db.db_id, db.name.as_str(), "");
+      let bind_ctx = BindContext::<MariaDbDialect>::new(org_id, db.db_id, db.name.as_str(), "");
       let Ok(plan) = IrBinder::<_, MariaDbDialect, MariaDbSysCatalog>::new(
         &catalog_view,
         bind_ctx,
@@ -411,7 +407,7 @@ impl<B: KvClient> MariaDbEngine<B> {
     Ok(())
   }
 
-  /// Loads the database list of one tenant from the catalog on first touch.
+  /// Loads the database list of one org from the catalog on first touch.
   pub fn table(&self, db: &DatabaseMeta, name: &str) -> Option<TableMeta> {
     self
       .dir
@@ -432,7 +428,7 @@ impl<B: KvClient> MariaDbEngine<B> {
     budget: TimeoutBudget,
   ) -> SqlResult<TableMeta> {
     let CreateTableReq {
-      tenant_id,
+      org_id,
       db,
       name,
       def,
@@ -442,7 +438,7 @@ impl<B: KvClient> MariaDbEngine<B> {
       owner,
     } = *req;
     let schema_id = SchemaId::new(db.db_id.get());
-    self.ensure_namespace(tenant_id, db, budget).await?;
+    self.ensure_namespace(org_id, db, budget).await?;
     if let Some(existing) = self.table(db, name) {
       if if_not_exists {
         return Ok(existing);
@@ -484,7 +480,7 @@ impl<B: KvClient> MariaDbEngine<B> {
     // next slot.
     let mut oid_li = Vec::with_capacity(def.constraint_li.len().saturating_add(2));
     for _ in 0..def.constraint_li.len().saturating_add(2) {
-      oid_li.push(self.alloc_oid(tenant_id, db.db_id, budget).await?);
+      oid_li.push(self.alloc_oid(org_id, db.db_id, budget).await?);
     }
     let mut oid_iter = oid_li.into_iter();
     let mut pk_col_li = primary_key_col_li(&def.constraint_li, &by_name);
@@ -522,7 +518,7 @@ impl<B: KvClient> MariaDbEngine<B> {
       });
     }
     let meta = TableMeta {
-      tenant_id,
+      org_id,
       db_id: db.db_id,
       schema_id,
       table_id,
@@ -575,13 +571,13 @@ impl<B: KvClient> MariaDbEngine<B> {
   /// Returns `1146` when the table is missing and `if_exists` is unset.
   pub async fn drop_table(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db: &DatabaseMeta,
     name: &str,
     if_exists: bool,
     budget: TimeoutBudget,
   ) -> SqlResult<()> {
-    self.ensure_namespace(tenant_id, db, budget).await?;
+    self.ensure_namespace(org_id, db, budget).await?;
     let Some(meta) = self.table(db, name) else {
       if if_exists {
         return Ok(());
@@ -592,7 +588,7 @@ impl<B: KvClient> MariaDbEngine<B> {
         format!("Table '{}.{name}' doesn't exist", db.name.as_str()),
       ));
     };
-    let key = TableKey::new(meta.tenant_id, meta.db_id, meta.schema_id, meta.table_id);
+    let key = TableKey::new(meta.org_id, meta.db_id, meta.schema_id, meta.table_id);
     self
       .catalog
       .delete_table(key, 0, budget)
@@ -610,16 +606,16 @@ impl<B: KvClient> MariaDbEngine<B> {
     Ok(())
   }
 
-  /// Allocates one cluster-global user OID inside `(tenant_id, db_id)`.
+  /// Allocates one cluster-global user OID inside `(org_id, db_id)`.
   async fn alloc_oid(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     budget: TimeoutBudget,
   ) -> SqlResult<NonZeroU32> {
     let oid = self
       .sys_id
-      .next_oid(tenant_id, db_id, now_ms(), budget)
+      .next_oid(org_id, db_id, now_ms(), budget)
       .await
       .map_err(auto_err)?;
     NonZeroU32::new(oid).ok_or_else(|| SqlErr::internal("allocated OID is zero"))
@@ -637,7 +633,7 @@ mod process;
 mod status;
 mod util;
 
-pub use dir::{Directory, RESIDENT_TENANT_CAP, TenantCatalog};
+pub use dir::{Directory, OrgCatalog, RESIDENT_ORG_CAP};
 pub(crate) use process::{COMMAND_QUERY, COMMAND_SLEEP, ProcessRegistry, ProcessRow};
 pub use status::ServerStatus;
 pub(crate) use util::object_name_tail;

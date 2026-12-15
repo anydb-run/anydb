@@ -347,7 +347,7 @@ impl SysViewProviderSpi for LocalProvider {
     view_id == 9_001
   }
 
-  fn is_tenant_scope_view(view_id: u32) -> bool {
+  fn is_org_scope_view(view_id: u32) -> bool {
     view_id == 9_001
   }
 
@@ -385,8 +385,8 @@ fn dialect_strategy_constants_select_engine_specific_rules() {
 #[test]
 fn shared_system_view_ranges_classify_identifiers() {
   use anydb_sql_dialect::{
-    BILLING_VIEW_BEGIN, BILLING_VIEW_END, SYSTEM_ID_BEGIN, SYSTEM_ID_END, TENANT_VIEW_END,
-    is_billing_view_id, is_readonly_system_id, is_tenant_scope_view_id,
+    BILLING_VIEW_BEGIN, BILLING_VIEW_END, ORG_VIEW_END, SYSTEM_ID_BEGIN, SYSTEM_ID_END,
+    is_billing_view_id, is_org_scope_view_id, is_readonly_system_id,
   };
   assert!(is_readonly_system_id(SYSTEM_ID_BEGIN));
   assert!(is_readonly_system_id(SYSTEM_ID_END));
@@ -394,7 +394,7 @@ fn shared_system_view_ranges_classify_identifiers() {
   assert!(is_billing_view_id(BILLING_VIEW_BEGIN));
   assert!(is_billing_view_id(BILLING_VIEW_END));
   assert!(!is_billing_view_id(BILLING_VIEW_END + 1));
-  assert!(is_tenant_scope_view_id(TENANT_VIEW_END));
-  assert!(!is_tenant_scope_view_id(TENANT_VIEW_END + 1));
-  assert!(!is_tenant_scope_view_id(BILLING_VIEW_BEGIN - 1));
+  assert!(is_org_scope_view_id(ORG_VIEW_END));
+  assert!(!is_org_scope_view_id(ORG_VIEW_END + 1));
+  assert!(!is_org_scope_view_id(BILLING_VIEW_BEGIN - 1));
 }

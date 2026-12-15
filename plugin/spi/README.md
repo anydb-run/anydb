@@ -15,7 +15,7 @@ A dependency-free extension plugin interface layer, defining `PgPlugin`, `Plugin
 - `PluginCatalogView`: a read-only catalog view for `sql/plan` and `sql/exec` to resolve functions, types, GUCs, and installed extensions; the planning and execution layers cannot touch install, uninstall, or undo state.
 - `PluginSet`: a plugin recipe passed across cores, instantiating plugins per work core; stateless plugins register directly, while plugins holding in-core state are rebuilt via factory closures.
 - `PluginRegistry`: a per-core registry responsible for `CREATE EXTENSION`/`DROP EXTENSION`, function and operator resolution, and GUC read/write; core-level preinstalled extensions and per-database explicitly installed extensions are stored in separate fields, so lookups no longer depend on sentinel scopes.
-- `PluginDelta<T>`: the single checkpoint container, maintaining one inverse-operation log scoped by `(tenant, database)`; `app/embed` reuses the same implementation with `DbUndoOp` as `T`, so registry and database-view undo no longer each maintain their own stack.
+- `PluginDelta<T>`: the single checkpoint container, maintaining one inverse-operation log scoped by `(org, database)`; `app/embed` reuses the same implementation with `DbUndoOp` as `T`, so registry and database-view undo no longer each maintain their own stack.
 - `PluginHost`: a unified SQL and GUC host interface for both the install and execution phases.
 
 Built-in extensions are aggregated by feature in `anydb_plugin`; custom plugins are typically layered on via `ServerApp` in `main.rs`.

@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, error::Error as StdError, ops::Bound};
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_pg_server::{
   Error,
   notify::{
@@ -14,7 +14,7 @@ use anydb_pg_server::{
 };
 use hio::MockRuntime;
 
-const TENANT: TenantId = TenantId(1);
+const ORG: OrgId = OrgId(1);
 const DB: DatabaseId = DatabaseId(2);
 
 /// TSO value of one physical millisecond count.
@@ -173,13 +173,13 @@ fn rollback_writes_nothing_and_commit_writes_atomically() {
   assert_eq!(buffer.rollback_to_savepoint("sp").expect("rollback"), 1);
   buffer.rollback();
   let committed =
-    commit_buffer(&mut buffer, &mut log, TENANT, DB, start_ts, sender(42)).expect("commit");
+    commit_buffer(&mut buffer, &mut log, ORG, DB, start_ts, sender(42)).expect("commit");
   assert_eq!(committed.cnt, 0);
   assert!(log.is_empty());
 
   buffer.notify("chan", "kept").expect("stage");
   let committed =
-    commit_buffer(&mut buffer, &mut log, TENANT, DB, start_ts, sender(42)).expect("commit");
+    commit_buffer(&mut buffer, &mut log, ORG, DB, start_ts, sender(42)).expect("commit");
   assert_eq!(committed.cnt, 1);
   assert_eq!(log.len(), 1);
 
@@ -187,15 +187,15 @@ fn rollback_writes_nothing_and_commit_writes_atomically() {
   let parsed = parse_notify_log_key(key).expect("parse key");
   assert_eq!(
     (
-      parsed.tenant,
+      parsed.org,
       parsed.db,
       parsed.bucket,
       parsed.start_ts,
       parsed.seq
     ),
-    (TENANT, DB, 0, start_ts, 0)
+    (ORG, DB, 0, start_ts, 0)
   );
-  assert_eq!(key, &notify_log_key(TENANT, DB, start_ts, 0));
+  assert_eq!(key, &notify_log_key(ORG, DB, start_ts, 0));
   let (sender_pid, decoded_sender, notification) =
     decode_notification_tag(&log.map[key]).expect("decode");
   assert_eq!(
@@ -217,7 +217,7 @@ fn commit_buffer_keeps_notifications_when_the_writer_fails() {
   let mut buffer = NotifyBuffer::new();
   buffer.notify("chan", "must survive").expect("stage");
   let mut log = FailingLog;
-  assert!(commit_buffer(&mut buffer, &mut log, TENANT, DB, tso(1_000), sender(1)).is_err());
+  assert!(commit_buffer(&mut buffer, &mut log, ORG, DB, tso(1_000), sender(1)).is_err());
   assert_eq!(
     buffer.pending_cnt(),
     1,
@@ -226,7 +226,7 @@ fn commit_buffer_keeps_notifications_when_the_writer_fails() {
 }
 
 #[test]
-fn durable_log_is_isolated_by_tenant_and_database() -> Result<(), Box<dyn StdError>> {
+fn durable_log_is_isolated_by_org_and_database() -> Result<(), Box<dyn StdError>> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let mut log = MemLog::new();
@@ -234,29 +234,25 @@ fn durable_log_is_isolated_by_tenant_and_database() -> Result<(), Box<dyn StdErr
     let start_ts = tso(4_000);
     let mut buffer = NotifyBuffer::new();
     buffer.notify("chan", "db2").expect("db2");
-    commit_buffer(&mut buffer, &mut log, TENANT, DB, start_ts, sender(1)).expect("commit db2");
+    commit_buffer(&mut buffer, &mut log, ORG, DB, start_ts, sender(1)).expect("commit db2");
     buffer.notify("chan", "db3").expect("db3");
-    commit_buffer(&mut buffer, &mut log, TENANT, other_db, start_ts, sender(2))
-      .expect("commit db3");
+    commit_buffer(&mut buffer, &mut log, ORG, other_db, start_ts, sender(2)).expect("commit db3");
 
-    let (begin, end) = notify_scan_bound(TENANT, DB, 0);
+    let (begin, end) = notify_scan_bound(ORG, DB, 0);
     let row_li = log.scan(&begin, &end, 32).await.expect("scan");
     assert_eq!(row_li.len(), 1);
     let parsed = parse_notify_log_key(&row_li[0].0).expect("parse");
-    assert_eq!((parsed.tenant, parsed.db), (TENANT, DB));
+    assert_eq!((parsed.org, parsed.db), (ORG, DB));
     let (_, _, notification) = decode_notification_tag(&row_li[0].1).expect("decode");
     assert_eq!(notification.payload(), "db2");
 
     let first_bucket = tso(60_000);
     let second_bucket = tso(120_000);
     buffer.notify("chan", "old").expect("old");
-    commit_buffer(&mut buffer, &mut log, TENANT, DB, first_bucket, sender(1)).expect("old");
+    commit_buffer(&mut buffer, &mut log, ORG, DB, first_bucket, sender(1)).expect("old");
     buffer.notify("chan", "new").expect("new");
-    commit_buffer(&mut buffer, &mut log, TENANT, DB, second_bucket, sender(1)).expect("new");
-    assert_eq!(
-      gc_before_bucket(&mut log, TENANT, DB, 2).await.expect("gc"),
-      2
-    );
+    commit_buffer(&mut buffer, &mut log, ORG, DB, second_bucket, sender(1)).expect("new");
+    assert_eq!(gc_before_bucket(&mut log, ORG, DB, 2).await.expect("gc"), 2);
 
     let row_li = log.scan(&begin, &end, 32).await.expect("scan after gc");
     assert_eq!(row_li.len(), 1);

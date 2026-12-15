@@ -13,7 +13,7 @@ use std::{
   rc::Rc,
 };
 
-use anydb_base::{TenantId, Tso};
+use anydb_base::{OrgId, Tso};
 use anydb_cdc::{WatchEvent, WatchKind, WatchPayload};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_net::{CoreServer, ListenerCfg, NetListener, Shutdown};
@@ -88,7 +88,7 @@ fn spawn_peer(
   let stop = Shutdown::new();
   let auth = support::snapshot::seeded_auth(
     16,
-    cluster::tenant_store(cluster, "valkey"),
+    cluster::org_store(cluster, "valkey"),
     "default",
     None,
     u32::try_from(node_id).unwrap_or(1),
@@ -136,7 +136,7 @@ async fn cdc_event_wakes_cross_peer_blpop() {
       sleep(Duration::from_millis(20)).await;
       let push = call_tcp(&mut pusher, &mut buf_push, &[b"RPUSH", b"q", b"v"]).await;
       let event = WatchEvent {
-        payload: WatchPayload::Key(meta_key(TenantId::new(1), PhysDb::identity(5), b"q")),
+        payload: WatchPayload::Key(meta_key(OrgId::new(1), PhysDb::identity(5), b"q")),
         resolved_ts: Tso::ZERO,
         kind: WatchKind::BlockingList,
       };

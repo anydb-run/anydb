@@ -17,7 +17,7 @@ fn client_cfg(port: u16) -> ClientCfg {
     user: String::from("alice"),
     password: String::from("secret"),
     database: None,
-    tenant: None,
+    org: None,
     keyspace: None,
     application_name: String::from("anydb_test"),
     ssl: SslMode::Disable,

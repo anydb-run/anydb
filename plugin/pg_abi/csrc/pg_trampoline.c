@@ -49,31 +49,31 @@ void anydb_abi_exclusive_leave(void) {
     }
   }
 }
-/* Rust `AbiScope` mirrors `(tenant, database)` into these thread-local slots,
+/* Rust `AbiScope` mirrors `(org, database)` into these thread-local slots,
  * so every C-side jump frame, error buffer and memory arena stays scoped to the
  * database that entered the call chain. */
-static _Thread_local uint64_t anydb_tls_scope_tenant = 0;
+static _Thread_local uint64_t anydb_tls_scope_org = 0;
 static _Thread_local uint64_t anydb_tls_scope_db = 0;
 static _Thread_local int anydb_tls_scope_active = 0;
 volatile int InterruptPending = 0;
 
-void anydb_abi_scope_set(uint64_t tenant_id, uint64_t db_id) {
-  anydb_tls_scope_tenant = tenant_id;
+void anydb_abi_scope_set(uint64_t org_id, uint64_t db_id) {
+  anydb_tls_scope_org = org_id;
   anydb_tls_scope_db = db_id;
   anydb_tls_scope_active = 1;
 }
 
 void anydb_abi_scope_clear(void) {
-  anydb_tls_scope_tenant = 0;
+  anydb_tls_scope_org = 0;
   anydb_tls_scope_db = 0;
   anydb_tls_scope_active = 0;
 }
 
-int anydb_abi_scope_current(uint64_t *tenant_id, uint64_t *db_id) {
-  if (tenant_id == NULL || db_id == NULL) {
+int anydb_abi_scope_current(uint64_t *org_id, uint64_t *db_id) {
+  if (org_id == NULL || db_id == NULL) {
     return 0;
   }
-  *tenant_id = anydb_tls_scope_tenant;
+  *org_id = anydb_tls_scope_org;
   *db_id = anydb_tls_scope_db;
   return anydb_tls_scope_active;
 }

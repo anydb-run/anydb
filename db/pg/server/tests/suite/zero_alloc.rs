@@ -98,7 +98,7 @@ fn disarm(base: usize) -> usize {
 const LONG_STMT: &str = "prepared_statement_name_longer_than_23";
 
 /// Long SQL text so the prepared entry always owns a heap string.
-const LONG_SQL: &str = "SELECT id, name, payload FROM catalog_items WHERE tenant = $1";
+const LONG_SQL: &str = "SELECT id, name, payload FROM catalog_items WHERE org = $1";
 
 #[test]
 fn steady_state_dispatch_and_encoding_do_not_allocate() {
@@ -429,10 +429,10 @@ async fn active_session_extended_query_is_zero_alloc() -> io::Result<()> {
         engine: EngineKind::Pg,
         role_name: support::USER,
         database_name: support::DATABASE,
-        tenant_hint: Some(support::TENANT),
+        org_hint: Some(support::ORG),
         sni_host: None,
         is_tls: false,
-        default_tenant: None,
+        default_org: None,
       },
       TimeoutBudget::empty(),
       &token,

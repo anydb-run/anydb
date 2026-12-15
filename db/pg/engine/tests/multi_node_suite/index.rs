@@ -10,13 +10,11 @@ fn hnsw_index_survives_catalog_reload() -> TestResult {
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
       let node_a = Rc::new(support::mock_engine(&cfg)?);
-      let (tenant, db, role) = node_a
+      let (org, db, role) = node_a
         .seed("vec_t", "vec_db", "vec_u", TimeoutCeiling::default())
         .await?;
       let node_b = Rc::new(node_a.clone_core(&cfg)?);
-      let auth = auth_lookup(tenant.clone(), db.clone(), role)
-        .identity
-        .clone();
+      let auth = auth_lookup(org.clone(), db.clone(), role).identity.clone();
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth.clone());
 
@@ -35,14 +33,14 @@ fn hnsw_index_survives_catalog_reload() -> TestResult {
         .probe()
         .dir
         .borrow()
-        .table(auth.tenant_id, auth.db_id, "vec_docs")
+        .table(auth.org_id, auth.db_id, "vec_docs")
         .map(|embed| embed.meta.table_id.get())
         .ok_or("missing vec_docs")?;
       assert!(node_a.tier2.has_hnsw(table_id));
 
-      node_b.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
+      node_b.mark_db_stale(org.org_id, db.db_id, 0, None);
       node_b
-        .ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
         .await?;
       assert!(
         node_b.tier2.has_hnsw(table_id),
@@ -50,9 +48,9 @@ fn hnsw_index_survives_catalog_reload() -> TestResult {
       );
       exec(&mut sess_a, "DROP INDEX vec_docs_hnsw").await?;
 
-      node_b.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
+      node_b.mark_db_stale(org.org_id, db.db_id, 0, None);
       node_b
-        .ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
         .await?;
       assert!(
         !node_b.tier2.has_hnsw(table_id),

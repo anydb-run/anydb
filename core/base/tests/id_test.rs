@@ -1,9 +1,9 @@
-use anydb_base::{DatabaseId, PrivFlag, SchemaId, ScopeId, StorageEpoch, TableId, TenantId};
+use anydb_base::{DatabaseId, OrgId, PrivFlag, SchemaId, ScopeId, StorageEpoch, TableId};
 
 #[test]
-fn tenant_zero_is_the_system_catalog_slot() {
-  assert_eq!(TenantId::new(0).get(), 0);
-  assert_eq!(TenantId::new(7).get(), 7);
+fn org_zero_is_the_system_catalog_slot() {
+  assert_eq!(OrgId::new(0).get(), 0);
+  assert_eq!(OrgId::new(7).get(), 7);
 
   let db = DatabaseId::new(11);
   let schema = SchemaId::new(22);

@@ -139,7 +139,7 @@ impl<B: KvClient> DdlExecutor<B> {
           let (latest, _) = self
             .read_table(
               (
-                job.table.tenant_id.get(),
+                job.table.org_id.get(),
                 job.table.db_id.get(),
                 job.table.schema_id.get(),
                 job.table.table_id.get(),

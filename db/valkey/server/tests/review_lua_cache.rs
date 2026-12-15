@@ -12,7 +12,7 @@ use hio_buf::LocalBufMut;
 use hio_sync::AbortSource;
 use support::{
   join2,
-  snapshot::{DEFAULT_USER, MockAuthPlane, MockServer, TENANT, snapshot},
+  snapshot::{DEFAULT_USER, MockAuthPlane, MockServer, ORG, snapshot},
 };
 
 fn mock_server() -> MockServer {
@@ -24,7 +24,7 @@ fn mock_server() -> MockServer {
 }
 
 fn auth_default_nopass() -> MockAuthPlane {
-  let auth = support::snapshot::auth_plane(8).with_default_tenant(TENANT);
+  let auth = support::snapshot::auth_plane(8).with_default_org(ORG);
   let mut snap = snapshot(&[]);
   if let Some(role) = snap
     .role_li

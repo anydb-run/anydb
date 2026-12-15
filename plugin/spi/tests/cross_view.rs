@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 
-use anydb_base::{DatabaseId, OwnedDatum, SqlType, TenantId};
+use anydb_base::{DatabaseId, OrgId, OwnedDatum, SqlType};
 use anydb_plugin_spi::{
   ExtName, InstallExtOpt, PgPlugin, PluginFuncDef, PluginGucDef, PluginHost, PluginIndexAmDef,
   PluginManifest, PluginOpDef, PluginRegistry, PluginScope, PluginSpec, Result as PluginResult,
@@ -66,7 +66,7 @@ fn opt() -> InstallExtOpt<'static> {
 }
 
 fn scope() -> PluginScope {
-  PluginScope::new(TenantId::new(41), DatabaseId::new(3))
+  PluginScope::new(OrgId::new(41), DatabaseId::new(3))
 }
 
 #[test]

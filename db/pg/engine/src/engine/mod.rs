@@ -10,14 +10,14 @@ mod directory_db;
 mod id;
 mod invalidation;
 mod lazy;
+mod org;
+mod org_cache;
 mod persist;
 mod plane;
 mod runtime;
 mod sequence;
 mod subscription;
 mod table;
-mod tenant;
-mod tenant_cache;
 mod util;
 
 use core::cell::{Cell, RefCell};
@@ -41,14 +41,14 @@ use anydb_autoid::{
 };
 use anydb_base::{
   AuthCredential, ColId, DatabaseId, EngineKind, IndexId, KeyspaceSlot, LeaseOwnerId, NodeId,
-  RoleId, RoleScope, RootScope, SchemaId, SqlType, TableId, TenantId, TierPolicy, TimeoutBudget,
+  OrgId, RoleId, RoleScope, RootScope, SchemaId, SqlType, TableId, TierPolicy, TimeoutBudget,
   TimeoutCeiling, Tso, UsageSlice, cpu::GroupPolicy, now_ms,
 };
 use anydb_catalog::{
   AdvisoryLockManager, CancelReason, Catalog, CatalogInvalidation, ColumnMeta, ConstraintMeta,
   DatabaseMeta, EnumTypeMeta, Error as CatalogError, FIRST_USER_OID, IndexMeta, MeshLockWake,
-  MetaKind, RenameDatabaseReq, ReplicaIdentity, SchemaFence, SchemaValidator, TableExtList,
-  TableMeta, TenantPolicy, is_cas_conflict,
+  MetaKind, OrgPolicy, RenameDatabaseReq, ReplicaIdentity, SchemaFence, SchemaValidator,
+  TableExtList, TableMeta, is_cas_conflict,
 };
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, GcQueue, GcTask};
 use anydb_exec::AutoIdCache;
@@ -59,6 +59,9 @@ use anydb_kv::{
   connect_transport, resolve_keyspace,
 };
 use anydb_net::{PID_CORE_MAX, pid_core};
+use anydb_org::{
+  EnabledEngineSet, EngineAllocation, OrgInvalidation, OrgMeta, OrgRole, RoleMember, TiKvOrgStore,
+};
 use anydb_plan::{
   CatalogView, ForeignKey, SchemaMeta, SequenceMeta, TableSnapshot, ViewMeta, resolve_role_member,
 };
@@ -70,29 +73,25 @@ use anydb_sysview::{
   BackendSignal, PublicationMeta, PublicationTableMeta, ReplicationSlotMeta, SequenceState,
   SetvalRequest, SubscriptionMeta, TriggerMeta,
 };
-use anydb_tenant::{
-  EnabledEngineSet, EngineAllocation, RoleMember, TenantInvalidation, TenantMeta, TenantRole,
-  TiKvTenantStore,
-};
 use anydb_trigger::{Event, Level, Timing};
 use anydb_usage::{TiKvUsageStore, UsageSink};
+pub(crate) use auth_lookup::{
+  DbLookupKey, OrgSnapshot, StartupRoleReject, role_can_access_db, role_member_pair_li,
+  startup_role_diag, validate_startup_role,
+};
 pub(crate) use catalog_view::EmbedCatalog;
 use hio::chan::{MAsyncTx, mpmc};
 use hio_sync::{AbortSource, AbortToken, Notify};
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashSet, hash64};
-pub(crate) use auth_lookup::{
-  DbLookupKey, StartupRoleReject, TenantSnapshot, role_can_access_db, role_member_pair_li,
-  startup_role_diag, validate_startup_role,
-};
 pub use invalidation::RuntimeInvalidation;
-pub use tenant_cache::TenantCacheStat;
-pub(crate) use tenant_cache::{PgDbAuth, PgRoleDefault};
+pub use org_cache::OrgCacheStat;
+pub(crate) use org_cache::{PgDbAuth, PgRoleDefault};
 pub use util::{normalize_db_name, seed_id};
 pub(crate) use util::{overload_match_score, seed_oid};
 
 use crate::{
-  auth::EmbedTenantPlane,
+  auth::EmbedOrgPlane,
   catalog_store::{self, LoadedDb},
   cluster::{ClusterViewState, LocalAbortHook, PeerDbHook, SessionActivity},
   plugin_host::EmbedPluginHost,
@@ -251,11 +250,11 @@ pub struct SubscriptionEntry {
 }
 
 /// Four-level key of one schema-qualified directory object.
-type SchemaObjectKey = (TenantId, DatabaseId, SchemaId, LocalHipStr<'static>);
+type SchemaObjectKey = (OrgId, DatabaseId, SchemaId, LocalHipStr<'static>);
 /// Three-level key indexing one table identifier.
-type TableIdKey = (TenantId, DatabaseId, TableId);
+type TableIdKey = (OrgId, DatabaseId, TableId);
 /// Physical table identity plus schema scope, used by replication lookups.
-type PhysTableKey = (TenantId, DatabaseId, i64, Option<u64>);
+type PhysTableKey = (OrgId, DatabaseId, i64, Option<u64>);
 /// Schema plus unqualified name of one table.
 type TableName = (SchemaId, LocalHipStr<'static>);
 
@@ -289,20 +288,20 @@ impl SequenceSpecSig {
 
 /// Lazily populated per-database catalog view of one core.
 ///
-/// The catalog keys tenants and databases by id, while a login names them. This
+/// The catalog keys orgs and databases by id, while a login names them. This
 /// view holds only the databases a session actually touched; every entry is
 /// loaded on demand from [`catalog_store::load_database`]. A scope-local
 /// invalidation only marks the scope stale, so the resident rows stay readable
 /// until the next entry point replaces them atomically.
 #[derive(Debug, Default)]
-pub struct TenantCatalog {
-  tenant_by_name: HashMap<LocalHipStr<'static>, TenantId>,
-  tenant_name: HashMap<TenantId, LocalHipStr<'static>>,
-  db_by_name: HashMap<(TenantId, LocalHipStr<'static>), DatabaseId>,
-  db_name: HashMap<(TenantId, DatabaseId), LocalHipStr<'static>>,
-  db_meta: HashMap<(TenantId, DatabaseId), DatabaseMeta>,
-  schema_map: HashMap<(TenantId, DatabaseId, SchemaId), SchemaMeta>,
-  schema_by_name: HashMap<(TenantId, DatabaseId, LocalHipStr<'static>), SchemaId>,
+pub struct OrgCatalog {
+  org_by_name: HashMap<LocalHipStr<'static>, OrgId>,
+  org_name: HashMap<OrgId, LocalHipStr<'static>>,
+  db_by_name: HashMap<(OrgId, LocalHipStr<'static>), DatabaseId>,
+  db_name: HashMap<(OrgId, DatabaseId), LocalHipStr<'static>>,
+  db_meta: HashMap<(OrgId, DatabaseId), DatabaseMeta>,
+  schema_map: HashMap<(OrgId, DatabaseId, SchemaId), SchemaMeta>,
+  schema_by_name: HashMap<(OrgId, DatabaseId, LocalHipStr<'static>), SchemaId>,
   table_by_name: HashMap<SchemaObjectKey, EmbedTable>,
   table_id_index: HashMap<TableIdKey, TableName>,
   /// Physical table identity to logical table identifier, so replication can
@@ -311,14 +310,14 @@ pub struct TenantCatalog {
   view_map: HashMap<SchemaObjectKey, ViewEntry>,
   sequence_map: HashMap<SchemaObjectKey, SequenceEntry>,
   enum_map: HashMap<SchemaObjectKey, EnumTypeMeta>,
-  publication_map: HashMap<(TenantId, DatabaseId, LocalHipStr<'static>), PublicationEntry>,
-  subscription_map: HashMap<(TenantId, DatabaseId, LocalHipStr<'static>), SubscriptionEntry>,
-  /// Tenants whose complete database list has been loaded into this view.
+  publication_map: HashMap<(OrgId, DatabaseId, LocalHipStr<'static>), PublicationEntry>,
+  subscription_map: HashMap<(OrgId, DatabaseId, LocalHipStr<'static>), SubscriptionEntry>,
+  /// Orgs whose complete database list has been loaded into this view.
   ///
   /// A single lazy `ensure_db_loaded` inserts one database row without proving
-  /// that the tenant's whole list is resident, so the marker is the only sound
-  /// signal for [`EngineCtx::ensure_tenant_dbs_loaded`].
-  tenant_dbs_loaded: HashSet<TenantId>,
+  /// that the org's whole list is resident, so the marker is the only sound
+  /// signal for [`EngineCtx::ensure_org_dbs_loaded`].
+  org_dbs_loaded: HashSet<OrgId>,
 }
 
 /// Catalog descriptor of one embedded `CREATE TABLE`.
@@ -341,11 +340,11 @@ pub struct CreateTableSpec {
   pub unlogged: bool,
 }
 
-/// Fully-qualified name of one relation inside a tenant database.
+/// Fully-qualified name of one relation inside an org database.
 #[derive(Clone, Copy)]
 pub(crate) struct TableRef<'a> {
-  /// Owning tenant.
-  pub tenant_id: TenantId,
+  /// Owning org.
+  pub org_id: OrgId,
   /// Owning database.
   pub db_id: DatabaseId,
   /// Owning schema.
@@ -366,8 +365,8 @@ pub struct TableExt<'a> {
 
 /// Login role fields of one `CREATE ROLE`.
 pub struct CreateRoleSpec<'a> {
-  /// Owning tenant.
-  pub tenant_id: TenantId,
+  /// Owning org.
+  pub org_id: OrgId,
   /// Database the role may connect to, when the catalog grants one up front.
   pub allowed_db_id: Option<DatabaseId>,
   /// Role name.
@@ -400,7 +399,7 @@ pub(crate) fn auto_id_key_for_column(
       _ => AutoIdKind::Int8,
     });
   let key = AutoIdKey::column(
-    table.tenant_id.get(),
+    table.org_id.get(),
     table.db_id.get(),
     table.table_id.get(),
     col.get(),
@@ -418,10 +417,10 @@ type UsageBucketMap = BTreeMap<(u64, u64), UsageSlice>;
 /// Local DDL invalidation producer forwarded to the Infra core.
 type InvalidationTx = MAsyncTx<mpmc::Ring<CatalogInvalidation>>;
 /// Lazy load state of every database a session touched.
-type DbStateMap = HashMap<(TenantId, DatabaseId), DbState>;
-type SubAbortMap = HashMap<(TenantId, DatabaseId, LocalHipStr<'static>), (u64, AbortSource)>;
+type DbStateMap = HashMap<(OrgId, DatabaseId), DbState>;
+type SubAbortMap = HashMap<(OrgId, DatabaseId, LocalHipStr<'static>), (u64, AbortSource)>;
 
-/// Lazy load state and invalidation epochs of one `(tenant_id, db_id)`.
+/// Lazy load state and invalidation epochs of one `(org_id, db_id)`.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct DbState {
   /// Monotonic epoch bumped by every scoped invalidation.
@@ -475,7 +474,7 @@ pub struct EngineCtx<B: KvClient = TiKvClient> {
   pub(crate) runtime: RuntimePlane,
   /// Node lease, schema proofs and transaction snapshot pins of this core.
   pub(crate) lease: LeasePlane,
-  /// Catalog invalidation and tenant snapshot plumbing of this core.
+  /// Catalog invalidation and org snapshot plumbing of this core.
   pub(crate) inval: InvalPlane<B>,
   /// Plugin registry and native host of this core.
   pub(crate) plugin: PluginPlane,
@@ -578,7 +577,7 @@ pub struct EngineProbe<'a, B: KvClient> {
   /// Resident catalog bound to this core.
   pub kv: &'a Rc<Catalog<B>>,
   /// Lazily loaded per-database catalog view of this core.
-  pub dir: &'a Rc<RefCell<TenantCatalog>>,
+  pub dir: &'a Rc<RefCell<OrgCatalog>>,
   /// Per-core auto-increment windows.
   pub auto_id: &'a Rc<AutoIdCache<B>>,
   /// Shared coprocessor client when targeting real TiKV.

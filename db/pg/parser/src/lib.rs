@@ -27,15 +27,15 @@ pub use ast::{
   AstArena, ExprAstId, Ident, NamedArg, Node, NodeId, NodeList, Parsed, StmtId,
   alter::{
     AlterAction, AlterActionDetail, AlterActionKind, AlterExtensionAction, AlterExtensionDef,
-    AlterObject, AlterPublication, AlterStmt, AlterSubscription, AlterTable, AlterTenant,
-    DropBehavior, DropKind, DropStmt, EnumAnchor, PublicationAction, RlsToggle, SubscriptionAction,
-    TenantAction,
+    AlterObject, AlterOrg, AlterPublication, AlterStmt, AlterSubscription, AlterTable,
+    DropBehavior, DropKind, DropStmt, EnumAnchor, OrgAction, PublicationAction, RlsToggle,
+    SubscriptionAction,
   },
   ddl::{
     ColumnDef, Constraint, CreateExtensionDef, CreateObject, CreateStmt, DatabaseDef, FunctionArg,
-    FunctionDef, IndexDef, IndexElem, PolicyDef, PublicationDef, PublicationTable, RefMatch,
-    RoleDef, SchemaDef, SequenceDef, SequenceOwner, SequenceSpec, SubscriptionDef, TableConstraint,
-    TableDef, TenantDef, TriggerDef, TriggerTiming, TypeDef, TypeDefKind, ViewDef,
+    FunctionDef, IndexDef, IndexElem, OrgDef, PolicyDef, PublicationDef, PublicationTable,
+    RefMatch, RoleDef, SchemaDef, SequenceDef, SequenceOwner, SequenceSpec, SubscriptionDef,
+    TableConstraint, TableDef, TriggerDef, TriggerTiming, TypeDef, TypeDefKind, ViewDef,
   },
   dml::{
     Assign, ConflictAction, ConflictTarget, CopyDirection, CopyOption, CopyStmt, CopyTarget,
@@ -53,7 +53,7 @@ pub use ast::{
     ExecuteStmt, ExplainOption, ExplainStmt, GenericDef, GenericStmt, GrantFamily, GrantObject,
     GrantStmt, ListenStmt, NotifyStmt, PrepareStmt, Privilege, PrivilegeSet, RefreshMatViewStmt,
     ResetStmt, SetStmt, ShowStmt, Stmt, StmtOption, StmtOptionValue, TransactionKind,
-    TransactionStmt, TruncateStmt, UnlistenStmt, UseTenantStmt, VacuumStmt,
+    TransactionStmt, TruncateStmt, UnlistenStmt, UseOrgStmt, VacuumStmt,
   },
 };
 pub use comment::strip_sql_comments;

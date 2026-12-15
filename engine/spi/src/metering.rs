@@ -4,7 +4,7 @@ use core::future::Future;
 
 use anydb_base::{Error, UsageSlice};
 
-/// Consumes fixed-size per-tenant, per-database, per-role billing deltas.
+/// Consumes fixed-size per-org, per-database, per-role billing deltas.
 ///
 /// The sink is a single-core shared service: many active sessions reference one
 /// `Rc<UsageSink>`, so both methods take `&self`. `record_slice` reports whether

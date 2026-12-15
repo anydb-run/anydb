@@ -1,6 +1,6 @@
 //! Fixed-width usage value round-trips and rejects corrupt input.
 
-use anydb_base::{DatabaseId, EngineKind, RoleId, TenantId, UsageSlice};
+use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, UsageSlice};
 use anydb_usage::{
   USAGE_ENVELOPE_VERSION, USAGE_VALUE_LEN, UsageTotal, decode_total_value, decode_value,
   encode_total_value, encode_value,
@@ -10,7 +10,7 @@ fn slice() -> UsageSlice {
   let mut slice = UsageSlice::new(
     EngineKind::MariaDb,
     9,
-    TenantId::new(7),
+    OrgId::new(7),
     DatabaseId::new(3),
     RoleId::new(11),
   );
@@ -28,7 +28,7 @@ fn slice() -> UsageSlice {
 
 fn total() -> UsageTotal {
   UsageTotal {
-    tenant_id: 7,
+    org_id: 7,
     node_id: 9,
     window_start_ms: 9_000,
     sql_cpu_us: 1_000,
@@ -59,9 +59,9 @@ fn value_round_trip_carries_every_counter() {
 fn total_value_round_trip_uses_the_reserved_tag() {
   let original = total();
   let raw = encode_total_value(&original);
-  assert_eq!(raw[4], anydb_usage::ENGINE_TAG_TENANT);
+  assert_eq!(raw[4], anydb_usage::ENGINE_TAG_ORG);
   assert_eq!(decode_total_value(&raw).expect("valid total"), original);
-  // Engine decoding rejects the reserved tenant tag.
+  // Engine decoding rejects the reserved org tag.
   assert!(decode_value(&raw).is_err());
 }
 
@@ -87,10 +87,10 @@ fn malformed_value_is_rejected() {
   reserved[6] = 1;
   assert!(decode_value(&reserved).is_err());
 
-  // A tenant total must leave bytes 24..40 zero.
-  let mut tenant_reserved = encode_total_value(&total());
-  tenant_reserved[28] = 1;
-  assert!(decode_total_value(&tenant_reserved).is_err());
+  // An org total must leave bytes 24..40 zero.
+  let mut org_reserved = encode_total_value(&total());
+  org_reserved[28] = 1;
+  assert!(decode_total_value(&org_reserved).is_err());
 }
 
 #[test]

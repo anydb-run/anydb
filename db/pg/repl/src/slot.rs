@@ -1,7 +1,7 @@
 //! Cluster-wide outbound replication slot state and lease fencing.
 //!
 //! A slot row lives in `SYS_REPL_SLOT` under
-//! `repl_slot_key(tenant, database, slot_id)`. Every `StandbyStatusUpdate`
+//! `repl_slot_key(org, database, slot_id)`. Every `StandbyStatusUpdate`
 //! rewrites `(confirmed_flush_lsn, confirmed_commit_ts, lease epoch)`, and a new
 //! worker may only publish after it bumps the epoch. An older worker whose
 //! socket survived a `SO_REUSEPORT` rebalance therefore fails the fence instead
@@ -238,8 +238,8 @@ pub fn slot_id(name: &str) -> u64 {
 
 /// Catalog key of one slot.
 #[inline]
-pub fn slot_key(tenant_id: u64, db_id: u64, name: &str) -> Vec<u8> {
-  repl_slot_key(tenant_id, db_id, slot_id(name))
+pub fn slot_key(org_id: u64, db_id: u64, name: &str) -> Vec<u8> {
+  repl_slot_key(org_id, db_id, slot_id(name))
 }
 
 /// Namespaced PD GC barrier identifier of one slot.

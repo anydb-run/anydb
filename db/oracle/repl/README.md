@@ -4,34 +4,3 @@
 
 # anydb_oracle_repl
 
-
-## Inbound logical replication
-
-The inbound applier never reuses the outbound TiKV-shaped `LogicalBatch`.
-`decode_batch` reassembles the `ORLCDC01` record stream from TNS DATA packets
-and produces a native `OracleChangeBatch` carrying the commit SCN, the table
-identity and the before- and after-images of every `INSERT`, `UPDATE` and
-`DELETE`.
-
-`OracleReplSource::apply_batch` validates the batch through the shared
-`anydb_cdc` entry points, checks every before-image against the committed row,
-and applies the whole batch in one storage transaction tagged with the Oracle
-anti-loop `txn_source` value 3. A duplicate SCN is a no-op, while an
-out-of-order record or a mismatching before-image fails loudly and rolls the
-transaction back.
-
-The durable checkpoint lives in `SYS_REPL_SLOT` under
-`repl_slot_key(tenant, database, slot)`. The applier locks the slot row before
-writing any data change and commits the row changes together with the new
-checkpoint in one transaction, so a crash cannot leave committed data behind a
-stale watermark. A restarted applier resumes at the persisted SCN, and a stale
-applier sees the newer SCN, rolls back and never regresses the watermark.
-
-Records tagged with the Oracle replica tag are dropped during decoding. They are
-writes that already passed through another Oracle instance and returned over a
-two-way link, so dropping them keeps the round trip free of echo.
-
-DDL text is carried by the native batch and its table identity is preserved, but
-the shared `ReplSourceSpi` has no DDL execution hook. A batch that carries DDL
-text is rejected explicitly instead of being applied as a row change or being
-silently skipped.

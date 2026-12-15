@@ -4,13 +4,13 @@ use super::*;
 
 impl<B: KvClient> Tier2State<B> {
   /// Whether any PL/pgSQL overload of `name` is registered in the database.
-  pub(crate) fn pl_name_exists(&self, tenant_id: TenantId, db_id: DatabaseId, name: &str) -> bool {
+  pub(crate) fn pl_name_exists(&self, org_id: OrgId, db_id: DatabaseId, name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     let map = self.func_map.borrow();
     self
-      .func_sig_candidate_li(tenant_id, db_id, &lower)
+      .func_sig_candidate_li(org_id, db_id, &lower)
       .iter()
-      .any(|sig| map.contains_key(&(tenant_id, db_id, sig.clone())))
+      .any(|sig| map.contains_key(&(org_id, db_id, sig.clone())))
   }
 
   /// Lists every PL/pgSQL overload of `name` whose arity admits `arity` calls.
@@ -20,7 +20,7 @@ impl<B: KvClient> Tier2State<B> {
   /// shadowing an earlier one.
   pub(crate) fn pl_call_candidate_li(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     name: &str,
     search_path: &[String],
@@ -32,14 +32,14 @@ impl<B: KvClient> Tier2State<B> {
       None => (None, lower.as_str()),
     };
     let map = self.func_map.borrow();
-    let sig_li = self.func_sig_candidate_li(tenant_id, db_id, routine);
+    let sig_li = self.func_sig_candidate_li(org_id, db_id, routine);
     let collect = |schema: &str| -> Vec<(FuncSigKey, CompiledFunction)> {
       sig_li
         .iter()
         .filter(|key| key.schema == schema)
         .filter_map(|key| {
           map
-            .get(&(tenant_id, db_id, key.clone()))
+            .get(&(org_id, db_id, key.clone()))
             .filter(|func| func.required_cnt() <= arity && arity <= func.input_cnt())
             .map(|func| (key.clone(), func.clone()))
         })
@@ -62,7 +62,7 @@ impl<B: KvClient> Tier2State<B> {
   /// Lists every `LANGUAGE sql` overload of `name` admitting `arity` arguments.
   pub(crate) fn sql_call_candidate_li(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     name: &str,
     search_path: &[String],
@@ -74,12 +74,12 @@ impl<B: KvClient> Tier2State<B> {
       None => (None, lower.as_str()),
     };
     let map = self.sql_func_map.borrow();
-    let sig_li = self.func_sig_candidate_li(tenant_id, db_id, routine);
+    let sig_li = self.func_sig_candidate_li(org_id, db_id, routine);
     let collect = |schema: &str| -> Vec<SqlRoutine> {
       sig_li
         .iter()
         .filter(|key| key.schema == schema)
-        .filter_map(|key| map.get(&(tenant_id, db_id, key.clone())))
+        .filter_map(|key| map.get(&(org_id, db_id, key.clone())))
         .filter(|candidate| !candidate.returns_set && candidate.arg_ty_li.len() == arity)
         .cloned()
         .collect()

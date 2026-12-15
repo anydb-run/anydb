@@ -18,7 +18,7 @@ use anydb_mariadb_server::{
   bootstrap_default_mariadb, core_cfg, engine::MariaDbEngine, ensure_default_database,
 };
 use anydb_net::{CoreServer, CoreStat as ServerStat, NetListener, Shutdown, TlsMode};
-use anydb_tenant::DEFAULT_TENANT;
+use anydb_org::DEFAULT_ORG;
 use hio::{current_net_core, spawn_local};
 
 use super::{
@@ -37,8 +37,8 @@ use crate::{
   },
 };
 
-/// Resident tenants one worker core keeps for MariaDB logins.
-const AUTH_TENANT_CAP: usize = 64;
+/// Resident orgs one worker core keeps for MariaDB logins.
+const AUTH_ORG_CAP: usize = 64;
 
 /// Returns the core-local shared auth plane and storage engine.
 ///
@@ -62,28 +62,27 @@ async fn shared_mariadb_runtime(
     return Ok(existing);
   }
   let cluster = mariadb_plane(cfg).await?;
-  let store = cluster.sys_tenant_store().map_err(Error::Engine)?;
+  let store = cluster.sys_org_store().map_err(Error::Engine)?;
   let codec = cluster
     .keyspace()
     .engine_codec(EngineKind::MariaDb)
     .ok_or_else(|| Error::Server(String::from("the MariaDB keyspace codec is missing")))?;
   let passwd = env_password_or_default(MARIADB_PASSWORD_ENV, DEFAULT_BOOTSTRAP_PASSWORD)?;
-  let tenant_id = bootstrap_default_mariadb(
+  let org_id = bootstrap_default_mariadb(
     &store,
     &MariaDbBootstrapReq {
-      tenant_name: DEFAULT_TENANT,
+      org_name: DEFAULT_ORG,
       keyspace_id: codec.id(),
       role_name: DEFAULT_MARIADB_ROLE,
       password: &passwd,
-      timeout_ceiling: cfg.engine.default_tenant_timeout,
+      timeout_ceiling: cfg.engine.default_org_timeout,
     },
     stop,
   )
   .await
   .map_err(|err| Error::Server(err.to_string()))?;
-  let auth =
-    MariaDbAuth::with_tikv_node(AUTH_TENANT_CAP, store.clone(), cluster_node_id, lease_slot)
-      .map_err(|err| Error::Server(err.to_string()))?;
+  let auth = MariaDbAuth::with_tikv_node(AUTH_ORG_CAP, store.clone(), cluster_node_id, lease_slot)
+    .map_err(|err| Error::Server(err.to_string()))?;
   let client = cluster
     .keyspace()
     .engine(EngineKind::MariaDb)
@@ -91,7 +90,7 @@ async fn shared_mariadb_runtime(
     .clone();
   let engine = MariaDbEngine::try_from_backend(client.clone(), client, store.clone())
     .ok_or_else(|| Error::Server(String::from("the MariaDB storage engine was not created")))?;
-  ensure_default_database(&engine, tenant_id, DEFAULT_MARIADB_DATABASE, stop)
+  ensure_default_database(&engine, org_id, DEFAULT_MARIADB_DATABASE, stop)
     .await
     .map_err(|err| Error::Server(err.to_string()))?;
   let runtime = MariaDbRuntime {
@@ -168,7 +167,7 @@ pub(crate) async fn spawn_listener_li(ctx: ModuleCtx<'_>) -> Result<Vec<Listener
 fn build_server(runtime: &MariaDbRuntime, node_id: u32) -> MariaDbServer {
   MariaDbServer::from_shared(Rc::clone(&runtime.auth))
     .with_engine(Rc::clone(&runtime.engine))
-    .with_default_tenant(DEFAULT_TENANT)
+    .with_default_org(DEFAULT_ORG)
     .with_node_id(u64::from(node_id))
 }
 

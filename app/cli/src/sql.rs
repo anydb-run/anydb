@@ -4,7 +4,7 @@ use itoa::Buffer;
 
 use crate::error::{Error, Result};
 
-/// One tenant or database timeout cap in milliseconds.
+/// One org or database timeout cap in milliseconds.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TimeoutSet {
   /// `statement_timeout`.
@@ -332,14 +332,14 @@ pub fn quote_qualified(name: &str) -> String {
     .join(".")
 }
 
-/// Builds `CREATE TENANT`.
-pub fn create_tenant(
+/// Builds `CREATE ORG`.
+pub fn create_org(
   name: &str,
   timeout: &TimeoutSet,
   extra_li: &[String],
   if_not_exists: bool,
 ) -> String {
-  let mut out = String::from("CREATE TENANT ");
+  let mut out = String::from("CREATE ORG ");
   if if_not_exists {
     out.push_str("IF NOT EXISTS ");
   }
@@ -354,21 +354,21 @@ pub fn create_tenant(
   out
 }
 
-/// Builds `ALTER TENANT ... SET (...)`.
-pub fn alter_tenant_set(name: &str, option_li: &[String]) -> Result<String> {
+/// Builds `ALTER ORG ... SET (...)`.
+pub fn alter_org_set(name: &str, option_li: &[String]) -> Result<String> {
   if option_li.is_empty() {
-    return Err(Error::Invalid(String::from("tenant update has no options")));
+    return Err(Error::Invalid(String::from("org update has no options")));
   }
   Ok(format!(
-    "ALTER TENANT {} SET ({})",
+    "ALTER ORG {} SET ({})",
     quote_ident(name),
     option_li.join(", ")
   ))
 }
 
-/// Builds `DROP TENANT`.
-pub fn drop_tenant(name: &str, cascade: bool) -> String {
-  let mut out = format!("DROP TENANT {}", quote_ident(name));
+/// Builds `DROP ORG`.
+pub fn drop_org(name: &str, cascade: bool) -> String {
+  let mut out = format!("DROP ORG {}", quote_ident(name));
   if cascade {
     out.push_str(" CASCADE");
   }

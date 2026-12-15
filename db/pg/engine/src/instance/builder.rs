@@ -4,8 +4,8 @@ use std::{env, time::Duration};
 
 use anydb_catalog::Error as CatalogError;
 use anydb_kv::{KvClient, KvError};
+use anydb_org::Error as OrgError;
 use anydb_pg_proto::ServerSecret;
-use anydb_tenant::Error as TenantError;
 use hio::time::sleep;
 
 use super::*;
@@ -154,7 +154,7 @@ impl AnyDbBuilder {
   }
 }
 
-/// Seeds the default tenant, database, login role and verifier on one core.
+/// Seeds the default org, database, login role and verifier on one core.
 ///
 /// Sibling cores bootstrap concurrently against the same cluster, so a
 /// retryable lock or fence conflict is backed off until the winning commit
@@ -186,11 +186,11 @@ fn is_bootstrap_conflict(err: &Error) -> bool {
       CatalogError::Kv(err) => err.is_retryable() || matches!(err, KvError::AlreadyExist),
       other => other.is_retryable(),
     },
-    Error::Tenant(err) => {
+    Error::Org(err) => {
       err.is_retryable()
         || matches!(
           err.as_ref(),
-          TenantError::TenantNameTaken { .. } | TenantError::RoleExists { .. }
+          OrgError::OrgNameTaken { .. } | OrgError::RoleExists { .. }
         )
     }
     _ => false,
@@ -199,20 +199,20 @@ fn is_bootstrap_conflict(err: &Error) -> bool {
 
 /// Performs one idempotent default catalog bootstrap pass.
 async fn seed_default_catalog<B: KvClient>(engine: &EngineCtx<B>) -> Result<()> {
-  let (tenant, _, mut role) = engine
+  let (org, _, mut role) = engine
     .seed(
-      DEFAULT_TENANT,
+      DEFAULT_ORG,
       DEFAULT_DATABASE,
       DEFAULT_ROLE,
-      engine.runtime.default_tenant_timeout,
+      engine.runtime.default_org_timeout,
     )
     .await?;
   // Seed standard `/postgres` and `/test` databases alongside `DEFAULT_DATABASE`.
   engine
-    .ensure_database(tenant.tenant_id, DEFAULT_PG_DATABASE, role.role_id)
+    .ensure_database(org.org_id, DEFAULT_PG_DATABASE, role.role_id)
     .await?;
   engine
-    .ensure_database(tenant.tenant_id, DEFAULT_TEST_DATABASE, role.role_id)
+    .ensure_database(org.org_id, DEFAULT_TEST_DATABASE, role.role_id)
     .await?;
   if role.scram_verifier().is_none() {
     let pass = env::var("ANYDB_POSTGRESQL_PASSWORD").unwrap_or_else(|_| String::from("secret"));
@@ -229,11 +229,11 @@ async fn seed_default_catalog<B: KvClient>(engine: &EngineCtx<B>) -> Result<()> 
 }
 
 pub(crate) fn session_auth(
-  tenant: &TenantMeta,
+  org: &OrgMeta,
   database: &DatabaseMeta,
-  role: &TenantRole,
+  role: &OrgRole,
 ) -> SessionIdentity {
-  session_identity(tenant, database, role)
+  session_identity(org, database, role)
 }
 
 /// Selects `worker_core_cnt + 1` CPUs for the instance.

@@ -2,10 +2,10 @@
 
 use std::{cell::Cell, error, rc::Rc, time::Instant};
 
-use anydb_base::{DatabaseId, RoleId, TenantId, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{DatabaseId, OrgId, RoleId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{
   Catalog, DatabaseMeta, Error, FIRST_USER_OID, RenameDatabaseReq, db_key, db_name_key,
-  db_norm_key, db_tenant_prefix, parse_db_key, parse_db_name_key,
+  db_norm_key, db_org_prefix, parse_db_key, parse_db_name_key,
 };
 use anydb_kv::{
   CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, KvResult,
@@ -208,7 +208,7 @@ fn db_name_key_encodes_full_normalized_bytes_without_hash_truncation() {
   assert_eq!(parse_db_name_key(&key_a), Some((7, name_a.as_str())));
   assert_eq!(parse_db_name_key(&key_b), Some((7, name_b.as_str())));
   assert!(parse_db_key(&key_a).is_none());
-  assert!(!key_a.starts_with(&db_tenant_prefix(7)));
+  assert!(!key_a.starts_with(&db_org_prefix(7)));
   assert_ne!(db_name_key(7, "app"), db_name_key(8, "app"));
 }
 
@@ -220,14 +220,14 @@ fn concurrent_register_same_name_allows_only_one_winner() -> TestResult {
     let codec = cluster.codec("anydb")?;
     let cat_a = Catalog::new(MockTiKvClient::new(cluster.clone(), codec.clone()))?;
     let cat_b = Catalog::new(MockTiKvClient::new(cluster, codec))?;
-    let tenant = TenantId::new(11);
+    let org = OrgId::new(11);
     let budget = TimeoutBudget::empty();
 
     let meta_a = db_meta(101, "orders");
     let meta_b = db_meta(202, "orders");
     let (res_a, res_b) = hio::join(
-      cat_a.register_database_named_ts(tenant, &meta_a, "orders", None, budget),
-      cat_b.register_database_named_ts(tenant, &meta_b, "orders", None, budget),
+      cat_a.register_database_named_ts(org, &meta_a, "orders", None, budget),
+      cat_b.register_database_named_ts(org, &meta_b, "orders", None, budget),
     )
     .await;
 
@@ -239,13 +239,13 @@ fn concurrent_register_same_name_allows_only_one_winner() -> TestResult {
       .ok_or("expected loser")?;
     assert!(matches!(err, Error::DatabaseExists { .. }));
 
-    // A second tenant can still create the exact same name concurrently.
-    let other_tenant = TenantId::new(12);
+    // A second org can still create the exact same name concurrently.
+    let other_org = OrgId::new(12);
     cat_b
-      .register_database_named_ts(other_tenant, &meta_b, "orders", None, budget)
+      .register_database_named_ts(other_org, &meta_b, "orders", None, budget)
       .await?;
-    assert_eq!(cat_a.list_database_li(tenant, budget).await?.len(), 1);
-    assert_eq!(cat_a.list_database_li(other_tenant, budget).await?.len(), 1);
+    assert_eq!(cat_a.list_database_li(org, budget).await?.len(), 1);
+    assert_eq!(cat_a.list_database_li(other_org, budget).await?.len(), 1);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -261,16 +261,16 @@ fn get_database_by_name_uses_at_most_two_point_lookups() -> TestResult {
       cluster.codec("anydb")?,
     ));
     let catalog = Catalog::new(probe.clone())?;
-    let tenant = TenantId::new(5);
+    let org = OrgId::new(5);
     let budget = TimeoutBudget::empty();
 
     catalog
-      .register_database_named_ts(tenant, &db_meta(42, "MixedApp"), "mixedapp", None, budget)
+      .register_database_named_ts(org, &db_meta(42, "MixedApp"), "mixedapp", None, budget)
       .await?;
 
     probe.reset_cnt();
     let (missing, _) = catalog
-      .get_database_by_name_with_ts(tenant, "ghost", budget)
+      .get_database_by_name_with_ts(org, "ghost", budget)
       .await?;
     assert!(missing.is_none());
     assert_eq!(probe.scan_cnt.get(), 0);
@@ -278,7 +278,7 @@ fn get_database_by_name_uses_at_most_two_point_lookups() -> TestResult {
 
     probe.reset_cnt();
     let (found, _) = catalog
-      .get_database_by_name_with_ts(tenant, "mixedapp", budget)
+      .get_database_by_name_with_ts(org, "mixedapp", budget)
       .await?;
     assert_eq!(found.map(|m| m.db_id), Some(DatabaseId::new(42)));
     assert_eq!(probe.scan_cnt.get(), 0);
@@ -298,25 +298,25 @@ fn rename_drop_recreate_and_commit_rollback_keep_name_key_consistent() -> TestRe
       cluster.codec("anydb")?,
     ));
     let catalog = Catalog::new(probe.clone())?;
-    let tenant = TenantId::new(9);
+    let org = OrgId::new(9);
     let budget = TimeoutBudget::empty();
 
     catalog
-      .register_database_named_ts(tenant, &db_meta(10, "DbOne"), "dbone", None, budget)
+      .register_database_named_ts(org, &db_meta(10, "DbOne"), "dbone", None, budget)
       .await?;
     catalog
-      .register_database_named_ts(tenant, &db_meta(20, "DbTwo"), "dbtwo", None, budget)
+      .register_database_named_ts(org, &db_meta(20, "DbTwo"), "dbtwo", None, budget)
       .await?;
 
     // Renaming onto an existing normalized name must fail without mutating either row.
     let conflict = catalog
       .rename_database(
         RenameDatabaseReq {
-          tenant_id: tenant,
+          org_id: org,
           db_id: DatabaseId::new(10),
           new_name: "DBTWO",
           new_normalized_name: "dbtwo",
-          tenant_policy: None,
+          org_policy: None,
         },
         budget,
       )
@@ -325,7 +325,7 @@ fn rename_drop_recreate_and_commit_rollback_keep_name_key_consistent() -> TestRe
     assert!(matches!(conflict, Error::DatabaseExists { .. }));
     assert!(
       catalog
-        .get_database_by_name(tenant, "dbone", budget)
+        .get_database_by_name(org, "dbone", budget)
         .await?
         .is_some()
     );
@@ -334,11 +334,11 @@ fn rename_drop_recreate_and_commit_rollback_keep_name_key_consistent() -> TestRe
     let renamed = catalog
       .rename_database(
         RenameDatabaseReq {
-          tenant_id: tenant,
+          org_id: org,
           db_id: DatabaseId::new(10),
           new_name: "DbThree",
           new_normalized_name: "dbthree",
-          tenant_policy: None,
+          org_policy: None,
         },
         budget,
       )
@@ -346,13 +346,13 @@ fn rename_drop_recreate_and_commit_rollback_keep_name_key_consistent() -> TestRe
     assert_eq!(renamed.name.as_str(), "DbThree");
     assert!(
       catalog
-        .get_database_by_name(tenant, "dbone", budget)
+        .get_database_by_name(org, "dbone", budget)
         .await?
         .is_none()
     );
     assert_eq!(
       catalog
-        .get_database_by_name(tenant, "dbthree", budget)
+        .get_database_by_name(org, "dbthree", budget)
         .await?
         .map(|m| m.db_id),
       Some(DatabaseId::new(10))
@@ -360,28 +360,28 @@ fn rename_drop_recreate_and_commit_rollback_keep_name_key_consistent() -> TestRe
 
     // The released old name can be claimed immediately by a new database.
     catalog
-      .register_database_named_ts(tenant, &db_meta(30, "DbOne"), "dbone", None, budget)
+      .register_database_named_ts(org, &db_meta(30, "DbOne"), "dbone", None, budget)
       .await?;
 
     // Deleting a database removes `db_key`, `db_name_key` and `db_norm_key` atomically.
     catalog
-      .delete_database_ts(tenant, DatabaseId::new(10), budget)
+      .delete_database_ts(org, DatabaseId::new(10), budget)
       .await?;
     assert!(
       catalog
-        .get_raw(&db_key(tenant.get(), 10), budget)
+        .get_raw(&db_key(org.get(), 10), budget)
         .await?
         .is_none()
     );
     assert!(
       catalog
-        .get_raw(&db_name_key(tenant.get(), "dbthree"), budget)
+        .get_raw(&db_name_key(org.get(), "dbthree"), budget)
         .await?
         .is_none()
     );
     assert!(
       catalog
-        .get_raw(&db_norm_key(tenant.get(), 10), budget)
+        .get_raw(&db_norm_key(org.get(), 10), budget)
         .await?
         .is_none()
     );
@@ -389,29 +389,29 @@ fn rename_drop_recreate_and_commit_rollback_keep_name_key_consistent() -> TestRe
     // A failed commit leaves neither descriptor nor unique name key behind.
     probe.fail_next_prewrite.set(true);
     let aborted = catalog
-      .register_database_named_ts(tenant, &db_meta(40, "DbThree"), "dbthree", None, budget)
+      .register_database_named_ts(org, &db_meta(40, "DbThree"), "dbthree", None, budget)
       .await;
     assert!(aborted.is_err());
     assert!(
       catalog
-        .get_raw(&db_key(tenant.get(), 40), budget)
+        .get_raw(&db_key(org.get(), 40), budget)
         .await?
         .is_none()
     );
     assert!(
       catalog
-        .get_raw(&db_name_key(tenant.get(), "dbthree"), budget)
+        .get_raw(&db_name_key(org.get(), "dbthree"), budget)
         .await?
         .is_none()
     );
 
     // Retrying after rollback succeeds.
     catalog
-      .register_database_named_ts(tenant, &db_meta(41, "DbThree"), "dbthree", None, budget)
+      .register_database_named_ts(org, &db_meta(41, "DbThree"), "dbthree", None, budget)
       .await?;
     assert_eq!(
       catalog
-        .get_database_by_name(tenant, "dbthree", budget)
+        .get_database_by_name(org, "dbthree", budget)
         .await?
         .map(|m| m.db_id),
       Some(DatabaseId::new(41))

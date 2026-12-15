@@ -1,13 +1,13 @@
 //! Four-layer session variables and `SET LOCAL` transaction semantics.
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_sql_dialect::{
   DivByZeroMode, MariaDbDialect, MariaDbSqlMode, SQL_MODE_VAR, SessionVarStore, TxnIsolation,
   TxnSetting, VarValue,
 };
 
 fn store() -> SessionVarStore<MariaDbDialect> {
-  SessionVarStore::new(TenantId::new(1), DatabaseId::new(2))
+  SessionVarStore::new(OrgId::new(1), DatabaseId::new(2))
 }
 
 #[test]
@@ -27,10 +27,10 @@ fn resolution_prefers_the_most_specific_layer() {
   vars.reset_session("work_mem");
   assert_eq!(vars.get("work_mem").and_then(VarValue::as_i64), Some(8));
 
-  // Rebinding the database drops the previous tenant/database layer.
-  vars.bind_scope(TenantId::new(1), DatabaseId::new(3));
+  // Rebinding the database drops the previous org/database layer.
+  vars.bind_scope(OrgId::new(1), DatabaseId::new(3));
   assert_eq!(vars.get("work_mem").and_then(VarValue::as_i64), Some(4));
-  assert_eq!(vars.tenant_id(), TenantId::new(1));
+  assert_eq!(vars.org_id(), OrgId::new(1));
   assert_eq!(vars.db_id(), DatabaseId::new(3));
 }
 

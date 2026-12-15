@@ -2,7 +2,7 @@
 
 use core::fmt::Write as _;
 
-use anydb_base::{OwnedDatum, RoleId, SqlArray, SqlType, TenantId};
+use anydb_base::{OrgId, OwnedDatum, RoleId, SqlArray, SqlType};
 
 use crate::{
   error::{Error, Result},
@@ -164,13 +164,13 @@ pub(crate) fn put_acl_ident(name: &str, out: &mut String) {
   }
 }
 
-fn format_role_label<S: MetaSource>(source: &S, tenant: TenantId, role_id: RoleId) -> String {
-  if let Some(role) = source.role_by_id(tenant, role_id) {
+fn format_role_label<S: MetaSource>(source: &S, org: OrgId, role_id: RoleId) -> String {
+  if let Some(role) = source.role_by_id(org, role_id) {
     return role.name.to_string();
   }
   if let Some(role) = u32::try_from(role_id.get())
     .ok()
-    .and_then(|oid| source.role_by_oid(tenant, oid))
+    .and_then(|oid| source.role_by_oid(org, oid))
   {
     return role.name.to_string();
   }
@@ -183,7 +183,7 @@ fn format_role_label<S: MetaSource>(source: &S, tenant: TenantId, role_id: RoleI
 /// `null_when_empty` is `false`.
 pub(crate) fn format_acl_array_datum<S: MetaSource>(
   source: &S,
-  tenant: TenantId,
+  org: OrgId,
   fallback_owner: RoleId,
   kind: AclBitKind,
   grant_li: &[TableAclGrantEntry],
@@ -198,7 +198,7 @@ pub(crate) fn format_acl_array_datum<S: MetaSource>(
         0
       } else {
         source
-          .role_by_id(tenant, entry.0)
+          .role_by_id(org, entry.0)
           .map_or_else(|| u32::try_from(entry.0.get()).unwrap_or(0), |r| r.pg_oid)
       };
       let eff_grantor = if entry.3.get() == 0 {
@@ -209,7 +209,7 @@ pub(crate) fn format_acl_array_datum<S: MetaSource>(
       let grantor_oid = if eff_grantor.get() == 0 {
         BOOTSTRAP_SUPERUSER_OID
       } else {
-        source.role_by_id(tenant, eff_grantor).map_or_else(
+        source.role_by_id(org, eff_grantor).map_or_else(
           || {
             u32::try_from(eff_grantor.get())
               .ok()
@@ -241,7 +241,7 @@ pub(crate) fn format_acl_array_datum<S: MetaSource>(
     let grant_mask = to_pg_acl_mask(kind, grant_opt_bits & bits);
     let mut item = String::new();
     if grantee.get() != 0 {
-      let grantee_name = format_role_label(source, tenant, grantee);
+      let grantee_name = format_role_label(source, org, grantee);
       put_acl_ident(&grantee_name, &mut item);
     }
     item.push('=');
@@ -261,13 +261,9 @@ pub(crate) fn format_acl_array_datum<S: MetaSource>(
       grantor
     };
     let grantor_name = if eff_grantor.get() == 0 {
-      format_role_label(
-        source,
-        tenant,
-        RoleId::new(u64::from(BOOTSTRAP_SUPERUSER_OID)),
-      )
+      format_role_label(source, org, RoleId::new(u64::from(BOOTSTRAP_SUPERUSER_OID)))
     } else {
-      format_role_label(source, tenant, eff_grantor)
+      format_role_label(source, org, eff_grantor)
     };
     put_acl_ident(&grantor_name, &mut item);
     item_li.push(item);
@@ -503,7 +499,7 @@ fn get_acl_ident(input: &str) -> Result<(String, &str)> {
 
 fn resolve_acl_role_oid<S: MetaSource>(ctx: &SysContext, source: &S, name: &str) -> Result<u32> {
   if let Some(role) = source
-    .role_li(ctx.session.tenant_id)
+    .role_li(ctx.session.org_id)
     .iter()
     .find(|role| role.name.as_str() == name)
   {

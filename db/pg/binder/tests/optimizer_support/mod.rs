@@ -1,6 +1,6 @@
 //! Shared fixtures for the optimizer integration tests.
 
-use anydb_base::{DatabaseId, RoleId, TenantId};
+use anydb_base::{DatabaseId, OrgId, RoleId};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{
   BindContext, Error, OFFLINE_DB_NAME, PlanId, PlanIr, PlanNode, RoleContext, SchemaSnapshot,
@@ -8,12 +8,7 @@ use anydb_plan::{
 use anydb_sql_dialect::PgDialect;
 
 pub fn ctx() -> BindContext<PgDialect> {
-  BindContext::<PgDialect>::new(
-    TenantId::new(1),
-    DatabaseId::new(1),
-    OFFLINE_DB_NAME,
-    "alice",
-  )
+  BindContext::<PgDialect>::new(OrgId::new(1), DatabaseId::new(1), OFFLINE_DB_NAME, "alice")
 }
 
 pub fn role() -> RoleContext {

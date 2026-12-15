@@ -34,20 +34,20 @@ async fn new_seeded_engine() -> Result<
   (
     Rc<EngineCtx<MockTiKvClient>>,
     AuthLookup,
-    anydb_tenant::TenantMeta,
+    anydb_org::OrgMeta,
     anydb_catalog::DatabaseMeta,
-    anydb_tenant::TenantRole,
+    anydb_org::OrgRole,
   ),
   Box<dyn error::Error>,
 > {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-  let (tenant, database, role) = engine
+  let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
   Ok((
     engine,
-    auth_lookup(tenant.clone(), database.clone(), role.clone()),
-    tenant,
+    auth_lookup(org.clone(), database.clone(), role.clone()),
+    org,
     database,
     role,
   ))

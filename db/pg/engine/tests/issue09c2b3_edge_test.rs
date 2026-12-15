@@ -73,10 +73,10 @@ fn diag(error: Box<anydb_pg_err::PgDiag>) -> Box<dyn error::Error> {
 
 async fn new_spi_session() -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error::Error>> {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-  let (tenant, database, role) = engine
+  let (org, database, role) = engine
     .seed("edge", "edge_db", "edge_user", TimeoutCeiling::default())
     .await?;
-  let auth = auth_lookup(tenant, database, role).identity.clone();
+  let auth = auth_lookup(org, database, role).identity.clone();
   Ok(EmbedSqlSession::new(engine, auth))
 }
 

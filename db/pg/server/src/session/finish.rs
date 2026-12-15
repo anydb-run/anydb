@@ -73,14 +73,14 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     let prep = (!prep.is_empty()).then(|| Box::new(prep));
     let source = AbortSource::new();
     let abort = source.token();
-    let tenant_id = auth.tenant_id;
+    let org_id = auth.org_id;
     let db_id = auth.db_id;
     idle_cancel.borrow_mut().insert(
       pid,
       IdleCancel {
         source,
         secret,
-        tenant_id,
+        org_id,
         db_id,
       },
     );

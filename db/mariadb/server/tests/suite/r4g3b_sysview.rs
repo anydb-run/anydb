@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use anydb_base::{RoleScope, SchemaId, TenantId, TimeoutBudget};
+use anydb_base::{OrgId, RoleScope, SchemaId, TimeoutBudget};
 use anydb_catalog::{Catalog, MetaObject, wire as cat_wire};
 use anydb_mariadb_proto::{AuthPlugin, ErrPacket};
 use anydb_mariadb_server::MariaDbServer;
@@ -12,7 +12,7 @@ use hipstr::LocalHipStr;
 use crate::support::{
   client::{Client, LoginOpt, result_row},
   harness,
-  snapshot::{DATABASE, Identity, PASSWORD, TENANT_ID, USER, snapshot_for},
+  snapshot::{DATABASE, Identity, ORG_ID, PASSWORD, USER, snapshot_for},
 };
 
 /// Builds one admin login option over the default database.
@@ -23,20 +23,20 @@ fn opt() -> LoginOpt<'static> {
     password: PASSWORD,
     claim: None,
     claim_name: None,
-    tenant_attr: Some("acme"),
+    org_attr: Some("acme"),
     is_tls: false,
   }
 }
 
-/// Builds one login option for an explicit tenant account.
-fn opt_for(user: &'static str, tenant: &'static str, db: &'static str) -> LoginOpt<'static> {
+/// Builds one login option for an explicit org account.
+fn opt_for(user: &'static str, org: &'static str, db: &'static str) -> LoginOpt<'static> {
   LoginOpt {
     user,
     db,
     password: PASSWORD,
     claim: None,
     claim_name: None,
-    tenant_attr: Some(tenant),
+    org_attr: Some(org),
     is_tls: false,
   }
 }
@@ -405,7 +405,7 @@ async fn legacy_routine_payload_still_lists_and_calls() {
   // Materialize the test database, then seed one legacy `PRG1` payload.
   client.query("SELECT 1").await.expect("select");
   let db = eng
-    .database(TenantId::new(TENANT_ID), DATABASE)
+    .database(OrgId::new(ORG_ID), DATABASE)
     .expect("test database");
   let raw = String::from("CREATE PROCEDURE legacy_proc() BEGIN SELECT 41; END");
   let mut w = cat_wire::Writer::new(b"PRG1");
@@ -415,7 +415,7 @@ async fn legacy_routine_payload_still_lists_and_calls() {
     .and_then(|()| w.text(""))
     .expect("encode legacy definition");
   let meta = MetaObject {
-    tenant_id: TenantId::new(TENANT_ID),
+    org_id: OrgId::new(ORG_ID),
     db_id: db.db_id,
     schema_id: SchemaId::new(db.db_id.get()),
     object_id: 9_001,
@@ -499,7 +499,7 @@ async fn legacy_routine_payload_still_lists_and_calls() {
 }
 
 #[hio::test]
-async fn two_tenant_directories_coexist_in_the_snapshot() {
+async fn two_org_directories_coexist_in_the_snapshot() {
   let identity_a = Identity::new(AuthPlugin::MysqlNativePassword);
   let identity_b = Identity::new(AuthPlugin::MysqlNativePassword);
   let auth = harness::auth_plane();
@@ -509,7 +509,7 @@ async fn two_tenant_directories_coexist_in_the_snapshot() {
     "acme",
     "alice",
     7,
-    RoleScope::TenantAdmin,
+    RoleScope::OrgAdmin,
   ));
   auth.install_snapshot(snapshot_for(
     &identity_b,
@@ -517,7 +517,7 @@ async fn two_tenant_directories_coexist_in_the_snapshot() {
     "beta",
     "bob",
     8,
-    RoleScope::TenantAdmin,
+    RoleScope::OrgAdmin,
   ));
   let server = MariaDbServer::from_shared(Rc::new(auth)).with_engine(harness::engine());
   let handle = harness::spawn_server(server, harness::active_cfg()).expect("server");
@@ -542,7 +542,7 @@ async fn two_tenant_directories_coexist_in_the_snapshot() {
     .await
     .expect("create procedure beta");
 
-  // The publish triggered by tenant `beta` lists every served tenant, so the
+  // The publish triggered by org `beta` lists every served org, so the
   // `acme` row survives instead of being wiped by the whole-snapshot replace.
   let name_a = client_a
     .query("SELECT ROUTINE_NAME FROM information_schema.routines")
@@ -555,7 +555,7 @@ async fn two_tenant_directories_coexist_in_the_snapshot() {
     .expect("routines beta");
   assert_eq!(col(&name_b, 0), vec![String::from("beta_proc")]);
 
-  // The `SHOW` surface keeps the same per-tenant clamp.
+  // The `SHOW` surface keeps the same per-org clamp.
   let show_a = client_a
     .query("SHOW PROCEDURE STATUS")
     .await
@@ -575,7 +575,7 @@ async fn two_tenant_directories_coexist_in_the_snapshot() {
     .query("DROP PROCEDURE alpha_proc")
     .await
     .expect("drop acme");
-  // The drop publish keeps the other tenant's row visible.
+  // The drop publish keeps the other org's row visible.
   let name_b = client_b
     .query("SELECT ROUTINE_NAME FROM information_schema.routines")
     .await

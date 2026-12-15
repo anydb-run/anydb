@@ -3,7 +3,7 @@
 mod support;
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, KeyBound, KeyRange, SchemaId, ScopeId, SqlType, TableId, TenantId,
+  ColId, DatabaseId, IndexId, KeyBound, KeyRange, OrgId, SchemaId, ScopeId, SqlType, TableId,
   TierPolicy,
 };
 use anydb_catalog::IndexMeta;
@@ -28,7 +28,7 @@ use optimizer_support::{bind, filter_pred, first_node, plain_schema};
 fn mode_a_schema() -> Result<SchemaSnapshot, Error> {
   let mut snapshot = SchemaSnapshot::from_ddl("")?;
   snapshot.with_table(shared_table(SharedTableSpec {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(1),
     schema_id: SchemaId::new(1),
     table_id: TableId::new(100),

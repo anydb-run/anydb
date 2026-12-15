@@ -39,7 +39,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     PlanScope::new(
       EngineKind::Pg,
       epoch,
-      self.identity.auth.tenant_id,
+      self.identity.auth.org_id,
       self.identity.auth.db_id,
       self.identity.auth.role_id,
       self.identity.bypass_rls,
@@ -128,7 +128,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
     let tz = self.effective_time_zone();
     let ctx = BindContext::new(
-      self.identity.auth.tenant_id,
+      self.identity.auth.org_id,
       self.identity.auth.db_id,
       self.identity.auth.db_name.as_str(),
       self.identity.auth.role_name.as_str(),

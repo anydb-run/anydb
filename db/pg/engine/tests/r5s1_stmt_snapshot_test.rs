@@ -214,16 +214,16 @@ impl Fixture {
       log: Rc::clone(&log),
     })));
     let engine = Rc::new(engine);
-    let (tenant, database, role) = engine
+    let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
     let session_a = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(tenant.clone(), database.clone(), role.clone()).identity,
+      auth_lookup(org.clone(), database.clone(), role.clone()).identity,
     );
     let session_b = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(tenant, database, role).identity,
+      auth_lookup(org, database, role).identity,
     );
     Ok(Self {
       log,

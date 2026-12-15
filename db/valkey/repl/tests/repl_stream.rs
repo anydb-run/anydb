@@ -1,6 +1,6 @@
 use core::future::Future;
 
-use anydb_base::{DatabaseId, EngineKind, KeyspaceId, TenantId, TimeoutBudget, Tso};
+use anydb_base::{DatabaseId, EngineKind, KeyspaceId, OrgId, TimeoutBudget, Tso};
 use anydb_engine_spi::{
   CdcOrigin, LogicalBatch, LogicalMutation, MutationChange, ReplSinkSpi, ReplSourceSpi, ReplicaTag,
 };
@@ -31,7 +31,7 @@ fn applier() -> ValkeyReplSource<MockTiKvClient> {
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster, codec);
   let store =
-    ValkeyStore::new(client, keyspace, TenantId::new(1), DatabaseId::new(2)).expect("mock store");
+    ValkeyStore::new(client, keyspace, OrgId::new(1), DatabaseId::new(2)).expect("mock store");
   ValkeyReplSource::new(store, ReplPos::default())
 }
 
@@ -56,7 +56,7 @@ fn source_advances_checkpoint_from_resolved_ts() {
 
 fn sink() -> ValkeyReplSink {
   ValkeyReplSink::new(OutboundCfg::new(
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(2),
     PhysDb::identity(2),
     RespVersion::Resp2,
@@ -80,7 +80,7 @@ fn string_meta(version: u64, value: &[u8]) -> Vec<u8> {
 fn sink_projects_metadata_rows_through_the_cdc_encoder() {
   let source = AbortSource::new();
   let abort = source.token();
-  let key = meta_key(TenantId::new(1), PhysDb::identity(2), b"user:1");
+  let key = meta_key(OrgId::new(1), PhysDb::identity(2), b"user:1");
   let value = string_meta(5, b"value");
   let mutation_li = [LogicalMutation {
     key: &key,
@@ -161,7 +161,7 @@ fn tagged_meta<'a>(key: &'a [u8], value: &'a [u8], tag: ReplicaTag) -> LogicalMu
 #[test]
 fn source_rejects_an_untagged_local_batch() {
   let source = AbortSource::new();
-  let key = meta_key(TenantId::new(1), PhysDb::identity(2), b"user:1");
+  let key = meta_key(OrgId::new(1), PhysDb::identity(2), b"user:1");
   let value = string_meta(5, b"value");
   let mutation_li = [LogicalMutation {
     origin: CdcOrigin::Local,
@@ -177,7 +177,7 @@ fn source_rejects_an_untagged_local_batch() {
 #[test]
 fn source_rejects_a_foreign_replica_tag_and_accepts_its_own() {
   let source = AbortSource::new();
-  let key = meta_key(TenantId::new(1), PhysDb::identity(2), b"user:1");
+  let key = meta_key(OrgId::new(1), PhysDb::identity(2), b"user:1");
   let value = string_meta(5, b"value");
   let foreign = ReplicaTag::new(source_tag().get() % 15 + 1).unwrap();
   let mutation_li = [tagged_meta(&key, &value, foreign)];
@@ -193,9 +193,9 @@ fn source_rejects_a_foreign_replica_tag_and_accepts_its_own() {
 fn sink_drops_replica_origin_mutations() {
   let source = AbortSource::new();
   let abort = source.token();
-  let local_key = meta_key(TenantId::new(1), PhysDb::identity(2), b"local:1");
+  let local_key = meta_key(OrgId::new(1), PhysDb::identity(2), b"local:1");
   let local_value = string_meta(5, b"v");
-  let replica_key = meta_key(TenantId::new(1), PhysDb::identity(2), b"replica:1");
+  let replica_key = meta_key(OrgId::new(1), PhysDb::identity(2), b"replica:1");
   let replica_value = string_meta(6, b"v");
   let replica_row = LogicalMutation {
     origin: CdcOrigin::Replica(source_tag()),
@@ -233,12 +233,12 @@ fn sink_drops_replica_origin_mutations() {
 fn replay_keys_and_cdc_config_are_valkey_scoped() {
   let keyspace = ValkeyKeyspace::new(KeyspaceId::new(6).unwrap(), "valkey");
   let pos = ReplPos::new([b'a'; 40], 12);
-  let key = replay_key(&keyspace, TenantId::new(1), PhysDb::identity(2), pos);
+  let key = replay_key(&keyspace, OrgId::new(1), PhysDb::identity(2), pos);
   let mut payload = Vec::new();
   payload.extend_from_slice(&[b'a'; 40]);
   payload.extend_from_slice(&12_u64.to_be_bytes());
   let logical = sub_key(
-    TenantId::new(1),
+    OrgId::new(1),
     PhysDb::identity(2),
     0,
     SubTag::Group,

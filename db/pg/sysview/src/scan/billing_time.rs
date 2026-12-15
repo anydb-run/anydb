@@ -4,7 +4,7 @@ use super::*;
 
 pub(super) fn daily_row(bucket: &UsageBucket) -> Row {
   vec![
-    datum::int(bucket.tenant_id.get() as i64),
+    datum::int(bucket.org_id.get() as i64),
     datum::int(bucket.db_id.get() as i64),
     datum::int(sec_day(bucket.bucket_start)),
     datum::numeric_u128(bucket.storage_byte_sec),
@@ -34,24 +34,20 @@ pub(super) fn accumulate_bucket(acc: &mut UsageBucket, bucket: &UsageBucket) {
 
 pub(super) fn database_name<S: MetaSource>(source: &S, scope: Scope) -> String {
   source
-    .database_by_id(scope.tenant, scope.db)
+    .database_by_id(scope.org, scope.db)
     .map_or_else(String::new, |db| db.name.to_string())
 }
 
 pub(super) fn database_oid<S: MetaSource>(source: &S, scope: Scope) -> u32 {
   source
-    .database_by_id(scope.tenant, scope.db)
+    .database_by_id(scope.org, scope.db)
     .map_or(0, |db| db.pg_oid)
 }
 
-pub(super) fn tenant_name<S: MetaSource>(
-  source: &S,
-  session: &SessionAuth,
-  tenant: TenantId,
-) -> String {
-  source.tenant_name(tenant).unwrap_or_else(|| {
-    if tenant == session.tenant_id {
-      session.tenant_name.clone()
+pub(super) fn org_name<S: MetaSource>(source: &S, session: &SessionAuth, org: OrgId) -> String {
+  source.org_name(org).unwrap_or_else(|| {
+    if org == session.org_id {
+      session.org_name.clone()
     } else {
       String::new()
     }

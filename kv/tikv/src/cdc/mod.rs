@@ -1,7 +1,7 @@
 //! TiCDC `EventFeedV2` subscription over one API v2 keyspace.
 //!
 //! Every row is validated against the keyspace prefix before it is emitted, so
-//! another tenant can never leak into this instance. Committed transactions
+//! another org can never leak into this instance. Committed transactions
 //! are released in strict `(commit_ts, start_ts)` order once the region
 //! resolved watermark passes them.
 

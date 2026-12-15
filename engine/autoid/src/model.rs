@@ -78,8 +78,8 @@ impl AutoIdCfg {
 /// Identity of one independent auto-increment sequence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AutoIdKey {
-  /// Tenant owning the sequence.
-  pub(crate) tenant_id: u64,
+  /// Org owning the sequence.
+  pub(crate) org_id: u64,
   /// Database owning the sequence.
   pub(crate) db_id: u64,
   /// Domain tag (`AUTOID_KIND_COLUMN` or `AutoIdKind::tag()`).
@@ -91,10 +91,10 @@ pub struct AutoIdKey {
 }
 
 impl AutoIdKey {
-  /// Tenant owning the sequence.
+  /// Org owning the sequence.
   #[inline]
-  pub const fn tenant_id(self) -> u64 {
-    self.tenant_id
+  pub const fn org_id(self) -> u64 {
+    self.org_id
   }
 
   /// Database owning the sequence.
@@ -121,14 +121,14 @@ impl AutoIdKey {
     self.sub_id
   }
 
-  /// Rebuilds one key from the raw `(tenant, db, kind, object_id, sub_id)` 5-tuple.
+  /// Rebuilds one key from the raw `(org, db, kind, object_id, sub_id)` 5-tuple.
   ///
   /// Used by CDC invalidation to reconstruct the exact resident key from a
   /// decoded `SYS_AUTOID` row key.
   #[inline]
-  pub const fn from_raw(tenant_id: u64, db_id: u64, kind: u8, object_id: u64, sub_id: u64) -> Self {
+  pub const fn from_raw(org_id: u64, db_id: u64, kind: u8, object_id: u64, sub_id: u64) -> Self {
     Self {
-      tenant_id,
+      org_id,
       db_id,
       kind,
       object_id,
@@ -148,17 +148,17 @@ impl AutoIdKey {
     self.object_id
   }
 
-  /// Builds the key of one scoped domain sequence `(tenant, db, kind, object_id, sub_id)`.
+  /// Builds the key of one scoped domain sequence `(org, db, kind, object_id, sub_id)`.
   #[inline]
   pub const fn domain(
     kind: AutoIdKind,
-    tenant_id: u64,
+    org_id: u64,
     db_id: u64,
     object_id: u64,
     sub_id: u64,
   ) -> Self {
     Self {
-      tenant_id,
+      org_id,
       db_id,
       kind: kind.tag(),
       object_id,
@@ -168,19 +168,19 @@ impl AutoIdKey {
 
   /// Builds the key of one cluster-wide system identifier domain.
   #[inline]
-  pub const fn system(kind: AutoIdKind, tenant_id: u64, db_id: u64) -> Self {
-    Self::domain(kind, tenant_id, db_id, 0, 0)
+  pub const fn system(kind: AutoIdKind, org_id: u64, db_id: u64) -> Self {
+    Self::domain(kind, org_id, db_id, 0, 0)
   }
 
-  /// Builds the key of one role sequence scoped to `(tenant, engine)`.
+  /// Builds the key of one role sequence scoped to `(org, engine)`.
   ///
   /// Roles never share a watermark across engines: PostgreSQL, MariaDB,
-  /// Oracle and Valkey keep independent role namespaces inside one tenant.
+  /// Oracle and Valkey keep independent role namespaces inside one org.
   /// `db_id` stays zero, so `DROP DATABASE` over `DatabaseId(1..)` cannot
   /// erase a role watermark.
   #[inline]
-  pub const fn role(tenant_id: u64, engine: EngineKind) -> Self {
-    Self::domain(AutoIdKind::Role, tenant_id, 0, engine as u64, 0)
+  pub const fn role(org_id: u64, engine: EngineKind) -> Self {
+    Self::domain(AutoIdKind::Role, org_id, 0, engine as u64, 0)
   }
 
   /// Builds the key of one user `(table, column)` identity sequence.
@@ -189,9 +189,9 @@ impl AutoIdKey {
   /// user column domain (`AUTOID_KIND_COLUMN`) from every system and subsystem
   /// domain.
   #[inline]
-  pub const fn column(tenant_id: u64, db_id: u64, table_id: u64, col_id: u32) -> Self {
+  pub const fn column(org_id: u64, db_id: u64, table_id: u64, col_id: u32) -> Self {
     Self {
-      tenant_id,
+      org_id,
       db_id,
       kind: AUTOID_KIND_COLUMN,
       object_id: table_id,
@@ -216,8 +216,8 @@ pub enum AutoIdKind {
   Oid,
   /// Dedicated physical table id.
   PhysTable,
-  /// Tenant id.
-  Tenant,
+  /// Org id.
+  Org,
   /// Database id.
   Database,
   /// Schema id.
@@ -238,7 +238,7 @@ pub enum AutoIdKind {
   GcTask,
   /// DDL job id.
   DdlJob,
-  /// Role id scoped to one `(tenant, engine)` pair.
+  /// Role id scoped to one `(org, engine)` pair.
   Role,
   /// Contiguous physical table extent.
   ///
@@ -262,7 +262,7 @@ impl AutoIdKind {
       Self::Int8 => 3,
       Self::Oid => 4,
       Self::PhysTable => 5,
-      Self::Tenant => 6,
+      Self::Org => 6,
       Self::Database => 7,
       Self::Schema => 8,
       Self::Table => 9,
@@ -298,7 +298,7 @@ impl AutoIdKind {
       Self::Int4 => i32::MAX as i64,
       Self::Oid => u32::MAX as i64,
       Self::Int8
-      | Self::Tenant
+      | Self::Org
       | Self::Database
       | Self::Schema
       | Self::Table
@@ -432,7 +432,7 @@ impl ShardIdCfg {
 
 /// Shard width of the cluster-global identifier domains.
 ///
-/// Tenant, physical extent and GC task identifiers are cluster-wide, so they
+/// Org, physical extent and GC task identifiers are cluster-wide, so they
 /// keep one watermark row per shard instead of one global hot row.
 pub const GLOBAL_SHARD_BITS: u8 = 6;
 /// Number of shards of a cluster-global identifier domain.

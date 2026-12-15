@@ -9,15 +9,14 @@ use std::{
 };
 
 use anydb_base::{
-  DatabaseId, EngineKind, RoleScope, SchemaId, TableId, TenantId, TimeoutBudget, TimeoutCeiling,
-  Tso,
+  DatabaseId, EngineKind, OrgId, RoleScope, SchemaId, TableId, TimeoutBudget, TimeoutCeiling, Tso,
 };
 use anydb_catalog::DatabaseMeta;
 use anydb_cdc::{InvalidationKey, WatchEvent};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_kv_mock::MockTiKvClient;
 use anydb_pg_engine::{
-  EmbedSqlSession, EngineCtx, PgTenantAuth, QueryOutcome, RuntimeInvalidation, auth::auth_lookup,
+  EmbedSqlSession, EngineCtx, PgOrgAuth, QueryOutcome, RuntimeInvalidation, auth::auth_lookup,
 };
 use anydb_pg_err::PgDiag;
 use anydb_pg_proto::SqlSessionSpi;
@@ -113,10 +112,10 @@ async fn drain_after_commit(
 }
 
 async fn lookup(
-  auth: &PgTenantAuth<MockTiKvClient>,
+  auth: &PgOrgAuth<MockTiKvClient>,
   role: &str,
   database: &str,
-  tenant: &str,
+  org: &str,
 ) -> Result<anydb_pg_proto::AuthLookup, anydb_base::Error> {
   let abort = AbortSource::new();
   let token = abort.token();
@@ -126,10 +125,10 @@ async fn lookup(
         engine: EngineKind::Pg,
         role_name: role,
         database_name: database,
-        tenant_hint: Some(tenant),
+        org_hint: Some(org),
         sni_host: None,
         is_tls: false,
-        default_tenant: Some(tenant),
+        default_org: Some(org),
       },
       TimeoutBudget::empty(),
       &token,
@@ -138,32 +137,32 @@ async fn lookup(
 }
 
 #[test]
-fn tenant_ddl_leaves_a_peer_tenant_caches_untouched() -> TestResult {
+fn org_ddl_leaves_a_peer_org_caches_untouched() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-    let (tenant_a, db_a, role_a) = engine
+    let (org_a, db_a, role_a) = engine
       .seed("iso_a", "iso_a_db", "iso_a_u", TimeoutCeiling::default())
       .await?;
-    let (tenant_b, db_b, role_b) = engine
+    let (org_b, db_b, role_b) = engine
       .seed("iso_b", "iso_b_db", "iso_b_u", TimeoutCeiling::default())
       .await?;
-    let mut sess_a = session_for(&engine, &auth_lookup(tenant_a, db_a, role_a).identity);
+    let mut sess_a = session_for(&engine, &auth_lookup(org_a, db_a, role_a).identity);
     let mut sess_b = session_for(
       &engine,
-      &auth_lookup(tenant_b.clone(), db_b.clone(), role_b).identity,
+      &auth_lookup(org_b.clone(), db_b.clone(), role_b).identity,
     );
 
     exec(&mut sess_b, "CREATE TABLE b_probe (id int8)").await?;
     exec(&mut sess_b, "INSERT INTO b_probe VALUES (1)").await?;
     exec(&mut sess_a, "CREATE TABLE a_probe (id int8)").await?;
 
-    let epoch_b = engine.db_epoch(tenant_b.tenant_id, db_b.db_id);
+    let epoch_b = engine.db_epoch(org_b.org_id, db_b.db_id);
     let table_b_li = engine
       .probe()
       .dir
       .borrow()
-      .table_id_li(tenant_b.tenant_id, db_b.db_id);
+      .table_id_li(org_b.org_id, db_b.db_id);
     let store_b_li: Vec<_> = engine
       .probe()
       .table_store
@@ -171,24 +170,24 @@ fn tenant_ddl_leaves_a_peer_tenant_caches_untouched() -> TestResult {
       .keys()
       .copied()
       .collect();
-    assert!(engine.db_loaded(tenant_b.tenant_id, db_b.db_id));
+    assert!(engine.db_loaded(org_b.org_id, db_b.db_id));
 
-    // A single-table DDL of tenant A must not advance tenant B's epoch, evict
+    // A single-table DDL of org A must not advance org B's epoch, evict
     // its resident tables, or close its table stores.
     exec(&mut sess_a, "CREATE TABLE a_probe_2 (id int8)").await?;
     assert_eq!(
-      engine.db_epoch(tenant_b.tenant_id, db_b.db_id),
+      engine.db_epoch(org_b.org_id, db_b.db_id),
       epoch_b,
-      "tenant A must not advance tenant B's database epoch"
+      "org A must not advance org B's database epoch"
     );
     assert_eq!(
       engine
         .probe()
         .dir
         .borrow()
-        .table_id_li(tenant_b.tenant_id, db_b.db_id),
+        .table_id_li(org_b.org_id, db_b.db_id),
       table_b_li,
-      "tenant B's resident tables must survive tenant A's DDL"
+      "org B's resident tables must survive org A's DDL"
     );
     let after_store_li: Vec<_> = engine
       .probe()
@@ -199,19 +198,19 @@ fn tenant_ddl_leaves_a_peer_tenant_caches_untouched() -> TestResult {
       .collect();
     assert_eq!(
       after_store_li, store_b_li,
-      "tenant A's DDL must not evict tenant B's open table stores"
+      "org A's DDL must not evict org B's open table stores"
     );
     assert!(
-      engine.db_loaded(tenant_b.tenant_id, db_b.db_id),
-      "tenant B must stay loaded"
+      engine.db_loaded(org_b.org_id, db_b.db_id),
+      "org B must stay loaded"
     );
 
-    // The cached plan and rows of tenant B keep working without a reload.
+    // The cached plan and rows of org B keep working without a reload.
     assert_eq!(
       query_text(&mut sess_b, "SELECT count(*) FROM b_probe").await?,
       "1"
     );
-    assert_eq!(engine.db_epoch(tenant_b.tenant_id, db_b.db_id), epoch_b);
+    assert_eq!(engine.db_epoch(org_b.org_id, db_b.db_id), epoch_b);
     Ok::<(), Box<dyn error::Error>>(())
   }))?;
   Ok(())
@@ -222,7 +221,7 @@ fn scoped_reload_preserves_role_defaults_and_extensions() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-    let (tenant, db, role) = engine
+    let (org, db, role) = engine
       .seed(
         "preserve_t",
         "preserve_db",
@@ -232,14 +231,14 @@ fn scoped_reload_preserves_role_defaults_and_extensions() -> TestResult {
       .await?;
     let target = engine
       .create_role(
-        tenant.tenant_id,
+        org.org_id,
         db.db_id,
         "preserve_target",
         RoleScope::DatabaseScoped,
         None,
       )
       .await?;
-    let auth = auth_lookup(tenant.clone(), db.clone(), role).identity;
+    let auth = auth_lookup(org.clone(), db.clone(), role).identity;
     let mut session = session_for(&engine, &auth);
 
     exec(
@@ -261,10 +260,10 @@ fn scoped_reload_preserves_role_defaults_and_extensions() -> TestResult {
     );
 
     // A scoped CDC-style reload of exactly this database must preserve the
-    // tenant-wide startup role default and the installed extension.
-    engine.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
+    // org-wide startup role default and the installed extension.
+    engine.mark_db_stale(org.org_id, db.db_id, 0, None);
     engine
-      .ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
       .await?;
 
     let mut reloaded = session_for(&engine, &auth);
@@ -292,10 +291,10 @@ fn blocking_shared_advisory_acquire_wakes_without_polling() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-    let (tenant, db, role) = engine
+    let (org, db, role) = engine
       .seed("wake_t", "wake_db", "wake_u", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(tenant, db, role).identity;
+    let auth = auth_lookup(org, db, role).identity;
     let mut holder = session_for(&engine, &auth);
     let mut waiter = session_for(&engine, &auth);
 
@@ -333,10 +332,10 @@ fn peer_node_advisory_release_wakes_a_separate_process() -> TestResult {
     let node_a = instance.engine_handle();
     // A separate process shares the cluster but owns its own release signal.
     let node_b = Rc::new(node_a.clone_node(&cfg)?);
-    let (tenant, db, role) = node_a
+    let (org, db, role) = node_a
       .seed("peer_t", "peer_db", "peer_u", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(tenant, db, role).identity;
+    let auth = auth_lookup(org, db, role).identity;
     let mut holder = session_for(&node_a, &auth);
     let mut waiter = session_for(&node_b, &auth);
 
@@ -397,19 +396,19 @@ fn database_allow_connections_false_reaches_peer_login() -> TestResult {
     let cfg = AnyDbConfig::default();
     let mut instance = support::new_instance(cfg.clone()).await?;
     let node_a = instance.engine_handle();
-    let (tenant, db, role) = node_a
+    let (org, db, role) = node_a
       .seed("conn_t", "conn_db", "conn_u", TimeoutCeiling::default())
       .await?;
     let node_b = Rc::new(node_a.clone_core(&cfg)?);
-    let auth = PgTenantAuth::new(Rc::clone(&node_b), 1, Some("conn_t"))?;
+    let auth = PgOrgAuth::new(Rc::clone(&node_b), 1, Some("conn_t"))?;
     // Consume the bootstrap stream first, so only the ALTER below can invalidate
     // the peer snapshot primed by the next login.
     let _ = drain_after_commit(&mut instance).await?;
 
-    // A successful login primes B's tenant snapshot.
+    // A successful login primes B's org snapshot.
     let _ = lookup(&auth, "conn_u", "conn_db", "conn_t").await?;
 
-    let mut session_a = session_for(&node_a, &auth_lookup(tenant, db, role).identity);
+    let mut session_a = session_for(&node_a, &auth_lookup(org, db, role).identity);
     exec(
       &mut session_a,
       "ALTER DATABASE \"conn_db\" ALLOW_CONNECTIONS = false",
@@ -434,23 +433,21 @@ fn sibling_database_survives_one_database_lazy_load() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-    let (tenant, db_a, role) = engine
+    let (org, db_a, role) = engine
       .seed("sib_t", "sib_a", "sib_u", TimeoutCeiling::default())
       .await?;
     let _db_b = engine
-      .ensure_database(tenant.tenant_id, "sib_b", role.role_id)
+      .ensure_database(org.org_id, "sib_b", role.role_id)
       .await?;
 
-    // Drop the tenant view without touching the per-database load state, so the
-    // next statement loads exactly one database before listing the tenant.
+    // Drop the org view without touching the per-database load state, so the
+    // next statement loads exactly one database before listing the org.
     engine.apply_invalidation(RuntimeInvalidation::from_key(
-      InvalidationKey::Tenant {
-        tenant_id: tenant.tenant_id,
-      },
+      InvalidationKey::Org { org_id: org.org_id },
       Tso::new(1),
     ));
 
-    let mut session = session_for(&engine, &auth_lookup(tenant, db_a, role).identity);
+    let mut session = session_for(&engine, &auth_lookup(org, db_a, role).identity);
     let out = try_exec(
       &mut session,
       "SELECT datname FROM pg_database ORDER BY datname",
@@ -484,7 +481,7 @@ fn local_catalog_bump_advances_the_schema_proof() -> TestResult {
     let engine = support::mock_engine(&AnyDbConfig::default())?;
     engine.publish_node_lease(TimeoutBudget::empty()).await?;
     let fence = anydb_catalog::SchemaFence {
-      tenant_id: TenantId::new(1),
+      org_id: OrgId::new(1),
       db_id: DatabaseId::new(1),
       schema_id: SchemaId::new(1),
       table_id: TableId::new(7),
@@ -495,7 +492,7 @@ fn local_catalog_bump_advances_the_schema_proof() -> TestResult {
 
     // The issuing core applies its own invalidation, so a stale retry inside
     // the lease window can no longer pass the local proof.
-    engine.bump_catalog_epoch(fence.tenant_id, fence.db_id, None);
+    engine.bump_catalog_epoch(fence.org_id, fence.db_id, None);
     assert!(
       !engine.is_schema_fence_fresh(&fence, Instant::now()),
       "a local catalog bump must raise the local schema floor"
@@ -506,14 +503,14 @@ fn local_catalog_bump_advances_the_schema_proof() -> TestResult {
 }
 
 #[test]
-fn tenant_invalidation_keeps_resident_objects_until_reload() -> TestResult {
+fn org_invalidation_keeps_resident_objects_until_reload() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-    let (tenant, db, role) = engine
+    let (org, db, role) = engine
       .seed("tinv_t", "tinv_db", "tinv_u", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(tenant.clone(), db.clone(), role).identity;
+    let auth = auth_lookup(org.clone(), db.clone(), role).identity;
     let mut session = session_for(&engine, &auth);
 
     exec(&mut session, "CREATE TABLE keep_tbl (id int8)").await?;
@@ -522,39 +519,37 @@ fn tenant_invalidation_keeps_resident_objects_until_reload() -> TestResult {
       .probe()
       .dir
       .borrow()
-      .table_id_li(tenant.tenant_id, db.db_id);
+      .table_id_li(org.org_id, db.db_id);
 
     engine.apply_runtime_invalidation(RuntimeInvalidation::from_key(
-      InvalidationKey::Tenant {
-        tenant_id: tenant.tenant_id,
-      },
+      InvalidationKey::Org { org_id: org.org_id },
       Tso::ZERO,
     ));
     assert!(
-      !engine.db_loaded(tenant.tenant_id, db.db_id),
-      "a tenant invalidation must mark the resident databases stale"
+      !engine.db_loaded(org.org_id, db.db_id),
+      "an org invalidation must mark the resident databases stale"
     );
     assert!(
       engine
         .probe()
         .dir
         .borrow()
-        .database_meta(tenant.tenant_id, db.db_id)
+        .database_meta(org.org_id, db.db_id)
         .is_some(),
-      "a tenant invalidation must keep the resident database descriptor"
+      "an org invalidation must keep the resident database descriptor"
     );
     assert_eq!(
       engine
         .probe()
         .dir
         .borrow()
-        .table_id_li(tenant.tenant_id, db.db_id),
+        .table_id_li(org.org_id, db.db_id),
       table_id_li,
-      "a tenant invalidation must keep resident object rows readable"
+      "an org invalidation must keep resident object rows readable"
     );
 
     let reloaded = engine
-      .ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
       .await?;
     assert!(reloaded, "a stale database must reload on the next entry");
     assert_eq!(
@@ -562,7 +557,7 @@ fn tenant_invalidation_keeps_resident_objects_until_reload() -> TestResult {
         .probe()
         .dir
         .borrow()
-        .database_name(tenant.tenant_id, db.db_id),
+        .database_name(org.org_id, db.db_id),
       Some("tinv_db")
     );
     assert_eq!(
@@ -570,7 +565,7 @@ fn tenant_invalidation_keeps_resident_objects_until_reload() -> TestResult {
         .probe()
         .dir
         .borrow()
-        .table_id_li(tenant.tenant_id, db.db_id),
+        .table_id_li(org.org_id, db.db_id),
       table_id_li
     );
     assert_eq!(
@@ -587,10 +582,10 @@ fn ensure_db_loaded_does_not_mask_sibling_pg_database() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-    let (tenant, db, role) = engine
+    let (org, db, role) = engine
       .seed("dbs_t", "dbs_primary", "dbs_u", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(tenant, db.clone(), role.clone()).identity;
+    let auth = auth_lookup(org, db.clone(), role.clone()).identity;
 
     let sibling = DatabaseMeta {
       pg_oid: 77_001,
@@ -610,14 +605,14 @@ fn ensure_db_loaded_does_not_mask_sibling_pg_database() -> TestResult {
     engine
       .probe()
       .kv
-      .register_database(auth.tenant_id, &sibling, None, TimeoutBudget::empty())
+      .register_database(auth.org_id, &sibling, None, TimeoutBudget::empty())
       .await?;
 
     // Load only the primary database before querying `pg_database`, mirroring a
     // cold core right after login.
-    engine.mark_db_stale(auth.tenant_id, db.db_id, 0, None);
+    engine.mark_db_stale(auth.org_id, db.db_id, 0, None);
     engine
-      .ensure_db_loaded(auth.tenant_id, db.db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(auth.org_id, db.db_id, TimeoutBudget::empty())
       .await?;
     let mut session = session_for(&engine, &auth);
     assert_eq!(
@@ -640,11 +635,11 @@ fn ensure_db_loaded_does_not_mask_sibling_pg_database() -> TestResult {
     engine
       .probe()
       .kv
-      .register_database(auth.tenant_id, &sibling_v2, None, TimeoutBudget::empty())
+      .register_database(auth.org_id, &sibling_v2, None, TimeoutBudget::empty())
       .await?;
     engine.apply_runtime_invalidation(RuntimeInvalidation::from_key(
       InvalidationKey::Database {
-        tenant_id: auth.tenant_id,
+        org_id: auth.org_id,
         db_id: sibling_v2.db_id,
       },
       Tso::ZERO,
@@ -656,7 +651,7 @@ fn ensure_db_loaded_does_not_mask_sibling_pg_database() -> TestResult {
       )
       .await?,
       "1",
-      "Database invalidation must refresh the tenant database list"
+      "Database invalidation must refresh the org database list"
     );
     Ok::<(), Box<dyn error::Error>>(())
   }))?;

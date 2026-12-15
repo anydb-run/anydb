@@ -139,7 +139,7 @@ pub(super) fn table_fk_li<B: KvClient>(
     .catalog
     .dir
     .borrow()
-    .table_by_id(auth.tenant_id, auth.db_id, table_id)
+    .table_by_id(auth.org_id, auth.db_id, table_id)
     .map(|table| table.fk_li.clone())
     .unwrap_or_default()
 }
@@ -162,10 +162,10 @@ pub(super) fn referencing_fk_li<B: KvClient>(
 ) -> Vec<IncomingFk> {
   let dir = engine.catalog.dir.borrow();
   let parent_schema = dir
-    .schema_by_id(auth.tenant_id, auth.db_id, parent.schema_id)
+    .schema_by_id(auth.org_id, auth.db_id, parent.schema_id)
     .map(|schema| schema.name.as_str());
   let mut out = Vec::new();
-  for (_, child) in dir.table_li(auth.tenant_id, auth.db_id) {
+  for (_, child) in dir.table_li(auth.org_id, auth.db_id) {
     if child.meta.table_id == parent.table_id {
       continue;
     }

@@ -5,16 +5,16 @@ use core::slice;
 use std::time::{Duration, Instant};
 
 use anydb_base::{
-  DatabaseId, EngineKind, KeyBound, KeyRange, RoleId, TenantId, TimeoutBudget, UsageSlice,
+  DatabaseId, EngineKind, KeyBound, KeyRange, OrgId, RoleId, TimeoutBudget, UsageSlice,
 };
 use anydb_engine_spi::UsageSinkSpi;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_tuple::KeyBuf;
 use anydb_usage::{
-  Error, FlushToken, SYS_USAGE_ENGINE_HOURLY, SYS_USAGE_TENANT_HOURLY, TiKvUsageStore,
-  UsageCounter, UsageFilter, UsageKey, UsageRollup, UsageRow, UsageStore, UsageTarget, UsageTotal,
-  channel, channel_with_id, decode_total_value, decode_value, encode_total_value, encode_value,
-  engine_hourly_key, table_range, tenant_hourly_key,
+  Error, FlushToken, SYS_USAGE_ENGINE_HOURLY, SYS_USAGE_ORG_HOURLY, TiKvUsageStore, UsageCounter,
+  UsageFilter, UsageKey, UsageRollup, UsageRow, UsageStore, UsageTarget, UsageTotal, channel,
+  channel_with_id, decode_total_value, decode_value, encode_total_value, encode_value,
+  engine_hourly_key, org_hourly_key, table_range,
 };
 use hio::MockRuntime;
 use hio_sync::{AbortSource, AbortToken};
@@ -42,7 +42,7 @@ fn slice(cpu_us: u64, window_start_ms: u64) -> UsageSlice {
   let mut slice = UsageSlice::new(
     EngineKind::Pg,
     9,
-    TenantId::new(5),
+    OrgId::new(5),
     DatabaseId::new(6),
     RoleId::new(7),
   );
@@ -55,7 +55,7 @@ fn engine_row(bucket: u64, cpu_us: u64) -> UsageRow {
   let key = UsageKey::new(
     EngineKind::Pg,
     9,
-    TenantId::new(5),
+    OrgId::new(5),
     DatabaseId::new(6),
     RoleId::new(7),
   );
@@ -71,7 +71,7 @@ fn engine_row(bucket: u64, cpu_us: u64) -> UsageRow {
 fn sys_row(bucket: u64, cpu_us: u64) -> UsageRow {
   UsageRow {
     target: UsageTarget::Sys,
-    key: tenant_hourly_key(5, bucket, 9),
+    key: org_hourly_key(5, bucket, 9),
     value: KeyBuf::from_vec(encode_total_value(&UsageTotal::from_counter(
       5,
       9,
@@ -84,12 +84,12 @@ fn sys_row(bucket: u64, cpu_us: u64) -> UsageRow {
   }
 }
 
-async fn tenant_hourly_cpu(store: &TiKvUsageStore<MockTiKvClient>, bucket: u64) -> Option<u64> {
+async fn org_hourly_cpu(store: &TiKvUsageStore<MockTiKvClient>, bucket: u64) -> Option<u64> {
   let (budget, abort) = budget_and_abort();
   let row_li = store
     .scan_range(
       UsageTarget::Sys,
-      &table_range(SYS_USAGE_TENANT_HOURLY),
+      &table_range(SYS_USAGE_ORG_HOURLY),
       budget,
       &abort,
     )
@@ -98,8 +98,8 @@ async fn tenant_hourly_cpu(store: &TiKvUsageStore<MockTiKvClient>, bucket: u64) 
   row_li
     .iter()
     .find(|row| {
-      anydb_usage::decode_tenant_key(&row.key).is_some_and(|part| {
-        part.table_id == SYS_USAGE_TENANT_HOURLY && part.tenant_id == 5 && part.bucket == bucket
+      anydb_usage::decode_org_key(&row.key).is_some_and(|part| {
+        part.table_id == SYS_USAGE_ORG_HOURLY && part.org_id == 5 && part.bucket == bucket
       })
     })
     .and_then(|row| decode_total_value(&row.value).ok())
@@ -144,7 +144,7 @@ fn flush_merges_engine_and_sys_keyspace() {
     let sys_row_li = store
       .scan_range(
         UsageTarget::Sys,
-        &table_range(SYS_USAGE_TENANT_HOURLY),
+        &table_range(SYS_USAGE_ORG_HOURLY),
         budget,
         &abort,
       )
@@ -279,7 +279,7 @@ fn shared_keyspace_flush_seq_is_isolated_per_target() {
       .merge_target(UsageTarget::Sys, token, &[sys_row(0, 20)], budget, &abort)
       .await
       .expect("sys merge after pg");
-    assert_eq!(tenant_hourly_cpu(&store, 0).await, Some(20));
+    assert_eq!(org_hourly_cpu(&store, 0).await, Some(20));
     // Replaying the committed Pg sequence stays idempotent.
     store
       .merge_target(
@@ -312,7 +312,7 @@ fn shared_keyspace_flush_seq_is_isolated_per_target() {
       .await
       .expect("pg merge after sys");
     assert_eq!(hourly_cpu(&store, 0).await, Some(10));
-    assert_eq!(tenant_hourly_cpu(&store, 0).await, Some(20));
+    assert_eq!(org_hourly_cpu(&store, 0).await, Some(20));
   });
 }
 
@@ -434,7 +434,7 @@ fn internal_slice_is_observed_but_never_billed() {
   runtime.block_on(async {
     let (sink, mut collector) = channel(4);
     let mut internal = slice(30, 1_000).with_internal(true);
-    internal.tenant_id = 0;
+    internal.org_id = 0;
     assert!(sink.record_slice(internal));
     let store = MemoryUsageStore::new();
     let (budget, abort) = budget_and_abort();
@@ -611,7 +611,7 @@ fn paginated_scan_keeps_rows_after_a_trailing_ff_key() {
     let key = UsageKey::new(
       EngineKind::Pg,
       0xff,
-      TenantId::new(5),
+      OrgId::new(5),
       DatabaseId::new(6),
       RoleId::new(7),
     );

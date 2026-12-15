@@ -2,8 +2,8 @@
 //!
 //! Every descriptor change of the cluster is stamped with one monotonically
 //! increasing epoch stored in a single `SYS_SCHEMA_VER` row. The row carries no
-//! tenant or database dimension, so two writers acting on different databases
-//! or different tenants can never publish the same epoch number. Each
+//! org or database dimension, so two writers acting on different databases
+//! or different orgs can never publish the same epoch number. Each
 //! per-database `SYS_SCHEMA_VER` row receives that same number, which keeps
 //! per-database readers monotonic and lets the node watermark
 //! (`SYS_NODE_LEASE.applied_schema_ver`) be compared byte for byte with the
@@ -15,7 +15,7 @@
 //! CAS would let two unrelated changes share one epoch and break the barrier,
 //! so no production writer bypasses this function.
 
-use anydb_base::{DatabaseId, SchemaId, TableId, TenantId, tso_physical_ms};
+use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, tso_physical_ms};
 use anydb_kv::MutationEntry;
 use anydb_kv_proto::kvrpcpb::Assertion;
 
@@ -60,8 +60,8 @@ pub struct SchemaPublish {
 /// Inputs of one schema-version publish.
 #[derive(Debug, Clone, Copy)]
 pub struct SchemaPublishReq {
-  /// Tenant owning the changed descriptor.
-  pub tenant_id: TenantId,
+  /// Org owning the changed descriptor.
+  pub org_id: OrgId,
   /// Database owning the changed descriptor.
   pub db_id: DatabaseId,
   /// Schema owning the changed object.
@@ -91,7 +91,7 @@ pub struct SchemaPublishReq {
 /// present without the cluster epoch row, or the diff encoding failure.
 pub fn schema_publish_li(req: SchemaPublishReq) -> Result<SchemaPublish> {
   let SchemaPublishReq {
-    tenant_id,
+    org_id,
     db_id,
     schema_id,
     table_id,
@@ -107,7 +107,7 @@ pub fn schema_publish_li(req: SchemaPublishReq) -> Result<SchemaPublish> {
     (None, None) => 1,
     (None, Some(db_ver)) => {
       return Err(Error::MissingSchemaEpoch {
-        tenant_id,
+        org_id,
         db_id,
         db_version: db_ver.version,
       });
@@ -120,7 +120,7 @@ pub fn schema_publish_li(req: SchemaPublishReq) -> Result<SchemaPublish> {
   let diff = SchemaDiff {
     version,
     kind,
-    tenant_id,
+    org_id,
     db_id,
     schema_id,
     old_schema_id: None,
@@ -129,15 +129,12 @@ pub fn schema_publish_li(req: SchemaPublishReq) -> Result<SchemaPublish> {
     payload: Vec::new(),
   };
   let mutation_li = vec![
-    MutationEntry::put(
-      &schema_ver_key(tenant_id.get(), db_id.get()),
-      &value.encode(),
-    )
-    .with_assertion(presence(state.db_ver.is_some())),
+    MutationEntry::put(&schema_ver_key(org_id.get(), db_id.get()), &value.encode())
+      .with_assertion(presence(state.db_ver.is_some())),
     MutationEntry::put(&schema_epoch_key(), &value.encode())
       .with_assertion(presence(state.epoch.is_some())),
     MutationEntry::put(
-      &schema_diff_key(tenant_id.get(), db_id.get(), version),
+      &schema_diff_key(org_id.get(), db_id.get(), version),
       &diff.encode()?,
     )
     .with_assertion(Assertion::NotExist),

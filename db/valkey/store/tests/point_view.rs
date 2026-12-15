@@ -2,7 +2,7 @@
 
 use core::{cell::Cell, future::Future};
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{Expire, FieldExpireCond, SetCfg, ValkeyKeyspace, ValkeyStore};
 use hio::MockRuntime;
@@ -22,7 +22,7 @@ fn store(cluster: &MockCluster, codec: &anydb_kv::KeyspaceCodec) -> ValkeyStore<
   ValkeyStore::new(
     MockTiKvClient::new(cluster.clone(), codec.clone()),
     keyspace,
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(2),
   )
   .expect("store")
@@ -81,7 +81,7 @@ fn point_read_hides_a_key_after_its_ttl_elapses() {
   let store = ValkeyStore::new(
     MockTiKvClient::new(cluster.clone(), codec.clone()),
     keyspace,
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(2),
   )
   .expect("store")
@@ -137,7 +137,7 @@ fn read_only_connection_hides_a_key_after_its_ttl_across_snapshots() {
   let writer = ValkeyStore::new(
     MockTiKvClient::new(cluster.clone(), codec.clone()),
     keyspace.clone(),
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(2),
   )
   .expect("writer")
@@ -145,7 +145,7 @@ fn read_only_connection_hides_a_key_after_its_ttl_across_snapshots() {
   let reader = ValkeyStore::new(
     MockTiKvClient::new(cluster.clone(), codec.clone()),
     keyspace,
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(2),
   )
   .expect("reader")
@@ -180,7 +180,7 @@ fn read_only_connection_hides_an_expired_hash_field() {
   let writer = ValkeyStore::new(
     MockTiKvClient::new(cluster.clone(), codec.clone()),
     keyspace.clone(),
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(2),
   )
   .expect("writer")
@@ -188,7 +188,7 @@ fn read_only_connection_hides_an_expired_hash_field() {
   let reader = ValkeyStore::new(
     MockTiKvClient::new(cluster.clone(), codec.clone()),
     keyspace,
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(2),
   )
   .expect("reader")

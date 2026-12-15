@@ -6,7 +6,7 @@ mod common;
 use std::time::{Duration, Instant};
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, LeaseOwnerId, NodeId, OwnedDatum, SqlType, TenantId, TimeoutBudget,
+  ColId, DatabaseId, IndexId, LeaseOwnerId, NodeId, OrgId, OwnedDatum, SqlType, TimeoutBudget,
   TimeoutKind, strinc,
 };
 use anydb_catalog::{
@@ -100,7 +100,7 @@ fn prefix_next_and_table_range_are_overflow_free() -> TestResult {
 }
 
 #[test]
-fn sharded_queue_lets_tenant_progress_independently() -> TestResult {
+fn sharded_queue_lets_org_progress_independently() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -113,10 +113,10 @@ fn sharded_queue_lets_tenant_progress_independently() -> TestResult {
     let budget = TimeoutBudget::empty();
     let shard_a = queue.shard_of(1);
     assert_eq!(shard_a, shard_of(1, DEFAULT_DDL_SHARD_CNT));
-    let tenant_b = (2..10_000_u64)
-      .find(|tenant| queue.shard_of(*tenant) != shard_a)
+    let org_b = (2..10_000_u64)
+      .find(|org| queue.shard_of(*org) != shard_a)
       .ok_or("no independent shard")?;
-    let shard_b = queue.shard_of(tenant_b);
+    let shard_b = queue.shard_of(org_b);
     assert_ne!(shard_a, shard_b);
 
     let lease_a = queue
@@ -133,32 +133,32 @@ fn sharded_queue_lets_tenant_progress_independently() -> TestResult {
 
     let mut job_a = DdlJob::new(1, 1, DB_ID, SCHEMA_ID, 4, DdlKind::CreateTable);
     job_a.payload = b"a".to_vec();
-    let mut job_b = DdlJob::new(2, tenant_b, DB_ID, SCHEMA_ID, 4, DdlKind::CreateTable);
+    let mut job_b = DdlJob::new(2, org_b, DB_ID, SCHEMA_ID, 4, DdlKind::CreateTable);
     job_b.payload = b"b".to_vec();
     assert_eq!(queue.submit(&job_a, &lease_a, budget).await?, shard_a);
     assert_eq!(queue.submit(&job_b, &lease_b, budget).await?, shard_b);
 
-    seed_parent(&cluster, tenant_b).await?;
+    seed_parent(&cluster, org_b).await?;
     seed_parent(&cluster, 1).await?;
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
     let mut meta_a = table_meta(1, 10, 1024, None);
     meta_a.pg_oid = FIRST_USER_OID + 10;
-    let mut meta_b = table_meta(tenant_b, 11, 1028, None);
+    let mut meta_b = table_meta(org_b, 11, 1028, None);
     meta_b.pg_oid = FIRST_USER_OID + 11;
     let next_b = queue.next(shard_b, budget).await?.ok_or("missing job")?;
-    assert_eq!(next_b.tenant_id, tenant_b);
+    assert_eq!(next_b.org_id, org_b);
     executor.create_table(&meta_b, budget).await?;
     queue.archive(&next_b, &lease_b, budget).await?;
     drop(lease_b);
 
     let next_a = queue.next(shard_a, budget).await?.ok_or("missing job")?;
-    assert_eq!(next_a.tenant_id, 1);
+    assert_eq!(next_a.org_id, 1);
     executor.create_table(&meta_a, budget).await?;
     queue.archive(&next_a, &lease_a, budget).await?;
     drop(lease_a);
 
     assert!(
-      load_table(&backend(&cluster)?, tenant_b, DB_ID, SCHEMA_ID, 11, budget)
+      load_table(&backend(&cluster)?, org_b, DB_ID, SCHEMA_ID, 11, budget)
         .await?
         .is_some()
     );
@@ -406,7 +406,7 @@ fn schema_barrier_times_out_while_a_node_lags() -> TestResult {
     let err = executor
       .schema_barrier(
         anydb_ddl::SchemaEpoch {
-          tenant_id: TenantId::new(1),
+          org_id: OrgId::new(1),
           db_id: DatabaseId::new(DB_ID),
           epoch: 5,
         },
@@ -556,7 +556,7 @@ fn schema_validator_fences_a_stale_table_version() -> TestResult {
     };
     assert!(validator.observe_lease(&lease, 0));
     let fresh = SchemaFence {
-      tenant_id: meta.tenant_id,
+      org_id: meta.org_id,
       db_id: meta.db_id,
       schema_id: meta.schema_id,
       table_id: meta.table_id,
@@ -645,7 +645,7 @@ fn malformed_node_lease_fails_the_convergence_barrier() -> TestResult {
     let err = executor
       .schema_barrier(
         anydb_ddl::SchemaEpoch {
-          tenant_id: TenantId::new(1),
+          org_id: OrgId::new(1),
           db_id: DatabaseId::new(DB_ID),
           epoch: 2,
         },
@@ -691,7 +691,7 @@ fn low_version_db_is_not_released_by_a_high_version_peer() -> TestResult {
     seed_parent(&cluster, 1).await?;
     let catalog = Catalog::new(backend(&cluster)?)?;
     let budget = TimeoutBudget::empty();
-    let tenant = TenantId::new(1);
+    let org = OrgId::new(1);
     let high_db = DatabaseId::new(9);
     let this_db = DatabaseId::new(DB_ID);
     let ver_50 = SchemaVer {
@@ -703,10 +703,10 @@ fn low_version_db_is_not_released_by_a_high_version_peer() -> TestResult {
       updated_ts_ms: 1,
     };
     catalog
-      .put_schema_ver(tenant, high_db, ver_50, budget)
+      .put_schema_ver(org, high_db, ver_50, budget)
       .await?;
     catalog
-      .put_schema_ver(tenant, this_db, ver_1, budget)
+      .put_schema_ver(org, this_db, ver_1, budget)
       .await?;
     let node_id = NodeId::new(1).ok_or("invalid node id")?;
     let lease = NodeLease {
@@ -739,7 +739,7 @@ fn low_version_db_is_not_released_by_a_high_version_peer() -> TestResult {
     // A pure CREATE publishes the cluster-global epoch but needs no barrier.
     executor.create_table(&meta, budget).await?;
     let stored = catalog
-      .get_schema_ver(tenant, this_db, budget)
+      .get_schema_ver(org, this_db, budget)
       .await?
       .ok_or("missing per-database schema version")?;
     // Version 51 is above every existing database version instead of
@@ -776,7 +776,7 @@ fn low_version_db_is_not_released_by_a_high_version_peer() -> TestResult {
     executor
       .schema_barrier(
         anydb_ddl::SchemaEpoch {
-          tenant_id: tenant,
+          org_id: org,
           db_id: this_db,
           epoch: stored.version.saturating_add(1),
         },

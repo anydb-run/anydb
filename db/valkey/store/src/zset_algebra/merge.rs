@@ -71,8 +71,8 @@ impl<'a, B: KvClient + 'static> ZMergeStream<'a, B> {
 
   /// External source streaming its member-order data range.
   pub(super) fn external(store: &'a ValkeyStore<B>, view: &'a View<'a, B>, version: u64) -> Self {
-    let prefix = zset_data_start(store.tenant_id, store.phys_db.get(), version);
-    let end = zset_data_end(store.tenant_id, store.phys_db.get(), version);
+    let prefix = zset_data_start(store.org_id, store.phys_db.get(), version);
+    let end = zset_data_end(store.org_id, store.phys_db.get(), version);
     let cursor = prefix.clone();
     Self {
       store,

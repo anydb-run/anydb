@@ -219,7 +219,7 @@ async fn bind_session(
   engine: &Rc<support::MockEngine>,
   tag: &str,
 ) -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error::Error>> {
-  let (tenant, database, role) = engine
+  let (org, database, role) = engine
     .seed(
       tag,
       &format!("{tag}_db"),
@@ -228,7 +228,7 @@ async fn bind_session(
     )
     .await
     .map_err(|err| err.to_string())?;
-  let auth = auth_lookup(tenant, database, role).identity.clone();
+  let auth = auth_lookup(org, database, role).identity.clone();
   Ok(EmbedSqlSession::new(Rc::clone(engine), auth))
 }
 
@@ -475,7 +475,7 @@ fn intent_replay_keeps_new_and_legacy_layouts() -> TestResult {
     rt.block_on(async {
       let (engine, cluster) =
         support::engine_parts(&AnyDbConfig::default()).map_err(|err| err.to_string())?;
-      let (tenant, database, role) = engine
+      let (org, database, role) = engine
         .seed(
           "r4c3b2bi",
           "r4c3b2bi_db",
@@ -484,7 +484,7 @@ fn intent_replay_keeps_new_and_legacy_layouts() -> TestResult {
         )
         .await
         .map_err(|err| err.to_string())?;
-      let auth = auth_lookup(tenant.clone(), database.clone(), role)
+      let auth = auth_lookup(org.clone(), database.clone(), role)
         .identity
         .clone();
       let engine = Rc::new(engine);
@@ -507,7 +507,7 @@ fn intent_replay_keeps_new_and_legacy_layouts() -> TestResult {
         .probe()
         .dir
         .borrow()
-        .table(tenant.tenant_id, database.db_id, "it_wired")
+        .table(org.org_id, database.db_id, "it_wired")
         .ok_or("table it_wired is not resident")?
         .meta
         .table_id
@@ -541,11 +541,11 @@ fn intent_replay_keeps_new_and_legacy_layouts() -> TestResult {
       bound.extend_from_slice(&88_i64.to_be_bytes());
       let intent_li = [
         (
-          anydb_catalog::hnsw_intent_key(tenant.tenant_id.get(), database.db_id.get(), 101, 0),
+          anydb_catalog::hnsw_intent_key(org.org_id.get(), database.db_id.get(), 101, 0),
           legacy,
         ),
         (
-          anydb_catalog::hnsw_intent_key(tenant.tenant_id.get(), database.db_id.get(), 102, 0),
+          anydb_catalog::hnsw_intent_key(org.org_id.get(), database.db_id.get(), 102, 0),
           bound,
         ),
       ];
@@ -553,13 +553,13 @@ fn intent_replay_keeps_new_and_legacy_layouts() -> TestResult {
 
       // A stale scope makes the next statement reload, replay both intents
       // and adopt the legacy node afterwards.
-      engine.mark_db_stale(tenant.tenant_id, database.db_id, 0, None);
+      engine.mark_db_stale(org.org_id, database.db_id, 0, None);
       run_sql(&mut session, "SELECT count(*) FROM it_wired").await?;
 
       let probe = KvHnswIndex::new(engine.kv_backend(), spec.clone(), VectorMetric::L2, 16)
         .map_err(|err| err.to_string())?;
       let intent_begin =
-        anydb_catalog::hnsw_intent_db_prefix(tenant.tenant_id.get(), database.db_id.get());
+        anydb_catalog::hnsw_intent_db_prefix(org.org_id.get(), database.db_id.get());
       let intent_end = anydb_base::strinc(&intent_begin).ok_or("intent prefix has no end")?;
       let packed = codec.pack_range(&intent_begin, &intent_end);
       assert!(

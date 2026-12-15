@@ -24,7 +24,7 @@ use anydb_store::{SqlTxn, TableStore};
 use hio::sync::Mutex;
 
 use crate::{
-  engine::{SqlErr, TenantCatalog},
+  engine::{OrgCatalog, SqlErr},
   error::{Error, Result},
   exec::{QueryCtx, util::plan_err},
   sysview::{self, MariaDbSysCatalog, SysViewSource},
@@ -95,7 +95,7 @@ async fn materialize_depth<B: KvClient>(
     .collect::<Vec<_>>();
   let mut exec_ctx = ExecContext::<MariaDbDialect, NoSysView, B>::new_in(ctx.budget);
   exec_ctx.abort = Some(ctx.abort.clone());
-  exec_ctx.tenant_id = ctx.tenant_id;
+  exec_ctx.org_id = ctx.org_id;
   exec_ctx.db_id = ctx.db.db_id;
   let row_li = collect_all_async(&mut exec, &mut exec_ctx)
     .await
@@ -109,9 +109,9 @@ async fn build_exec<B: KvClient>(
   stmt: &IrStmt,
   depth: usize,
 ) -> Result<(Rc<PlanIr>, Vec<SqlType>, PhysExec<B>)> {
-  let view = TenantCatalog::new(ctx.dir, ctx.tenant_id);
+  let view = OrgCatalog::new(ctx.dir, ctx.org_id);
   let bind_ctx =
-    BindContext::<MariaDbDialect>::new(ctx.tenant_id, ctx.db.db_id, ctx.db.name.as_str(), ctx.user);
+    BindContext::<MariaDbDialect>::new(ctx.org_id, ctx.db.db_id, ctx.db.name.as_str(), ctx.user);
   let plan = IrBinder::<_, MariaDbDialect, MariaDbSysCatalog>::new(
     &view,
     bind_ctx,

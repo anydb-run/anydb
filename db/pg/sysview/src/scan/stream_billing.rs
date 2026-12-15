@@ -9,31 +9,31 @@ pub(super) fn billing_row_li<S: MetaSource>(
   scope_li: &[Scope],
 ) -> Vec<Row> {
   match kind {
-    BillingKind::TenantUsage => {
+    BillingKind::OrgUsage => {
       let mut row_li = Vec::new();
       let mut seen = HashSet::default();
       for scope in scope_li {
-        if !ctx.session.admits(scope.tenant, scope.db) || !seen.insert(scope.tenant) {
+        if !ctx.session.admits(scope.org, scope.db) || !seen.insert(scope.org) {
           continue;
         }
-        row_li.push(tenant_usage_row(source, ctx, scope.tenant, scope_li));
+        row_li.push(org_usage_row(source, ctx, scope.org, scope_li));
       }
       row_li
     }
     BillingKind::DatabaseUsage => scope_li
       .iter()
-      .filter(|scope| ctx.session.admits(scope.tenant, scope.db))
+      .filter(|scope| ctx.session.admits(scope.org, scope.db))
       .map(|scope| database_usage_row(source, ctx, *scope))
       .collect(),
     BillingKind::UsageHourly => {
       let mut row_li = Vec::new();
       for scope in scope_li {
-        if !ctx.session.admits(scope.tenant, scope.db) {
+        if !ctx.session.admits(scope.org, scope.db) {
           continue;
         }
         for bucket in ctx
           .usage
-          .bucket_li_for(&ctx.session, scope.tenant, scope.db, None)
+          .bucket_li_for(&ctx.session, scope.org, scope.db, None)
         {
           row_li.push(hourly_row(bucket));
         }
@@ -43,14 +43,14 @@ pub(super) fn billing_row_li<S: MetaSource>(
     BillingKind::UsageDaily => {
       let mut row_li = Vec::new();
       for scope in scope_li {
-        if !ctx.session.admits(scope.tenant, scope.db) {
+        if !ctx.session.admits(scope.org, scope.db) {
           continue;
         }
         let mut day_bucket_li: Vec<UsageBucket> = Vec::new();
         let mut day_index = HashMap::default();
         for bucket in ctx
           .usage
-          .bucket_li_for(&ctx.session, scope.tenant, scope.db, None)
+          .bucket_li_for(&ctx.session, scope.org, scope.db, None)
         {
           let day = bucket.bucket_start.div_euclid(86_400) * 86_400;
           if let Some(slot) = day_index.get(&day).copied() {
@@ -70,17 +70,17 @@ pub(super) fn billing_row_li<S: MetaSource>(
     }
     BillingKind::Current => scope_li
       .iter()
-      .filter(|scope| ctx.session.admits(scope.tenant, scope.db))
+      .filter(|scope| ctx.session.admits(scope.org, scope.db))
       .map(|scope| current_row(ctx, *scope))
       .collect(),
   }
 }
 
-/// Aggregates every visible database of `tenant` into one usage row.
-pub(super) fn tenant_usage_row<S: MetaSource>(
+/// Aggregates every visible database of `org` into one usage row.
+pub(super) fn org_usage_row<S: MetaSource>(
   source: &S,
   ctx: &SysContext,
-  tenant: TenantId,
+  org: OrgId,
   scope_li: &[Scope],
 ) -> Row {
   let now_ts = ctx.now_ts;
@@ -100,14 +100,14 @@ pub(super) fn tenant_usage_row<S: MetaSource>(
   let mut kv_read_byte = 0_u64;
   let mut kv_write_byte = 0_u64;
   for scope in scope_li {
-    if scope.tenant != tenant || !ctx.session.admits(scope.tenant, scope.db) {
+    if scope.org != org || !ctx.session.admits(scope.org, scope.db) {
       continue;
     }
     let counter = ctx
       .usage
-      .current_for(&ctx.session, scope.tenant, scope.db, ctx.now_ts);
+      .current_for(&ctx.session, scope.org, scope.db, ctx.now_ts);
     db_cnt += 1;
-    table_cnt = table_cnt.saturating_add(table_count(source, scope.tenant, scope.db));
+    table_cnt = table_cnt.saturating_add(table_count(source, scope.org, scope.db));
     storage_byte = storage_byte.saturating_add(counter.storage_byte);
     index_byte = index_byte.saturating_add(counter.index_byte);
     byte_sec = byte_sec.saturating_add(counter.carried_byte_sec(now_ts));
@@ -122,8 +122,8 @@ pub(super) fn tenant_usage_row<S: MetaSource>(
     kv_write_byte = kv_write_byte.saturating_add(counter.kv_write_byte);
   }
   vec![
-    datum::int(tenant.get() as i64),
-    datum::text(tenant_name(source, &ctx.session, tenant)),
+    datum::int(org.get() as i64),
+    datum::text(org_name(source, &ctx.session, org)),
     datum::int(db_cnt),
     datum::int(table_cnt as i64),
     datum::int(0),
@@ -149,13 +149,13 @@ pub(super) fn tenant_usage_row<S: MetaSource>(
 pub(super) fn database_usage_row<S: MetaSource>(source: &S, ctx: &SysContext, scope: Scope) -> Row {
   let counter = ctx
     .usage
-    .current_for(&ctx.session, scope.tenant, scope.db, ctx.now_ts);
+    .current_for(&ctx.session, scope.org, scope.db, ctx.now_ts);
   let byte_sec = counter.carried_byte_sec(ctx.now_ts);
   vec![
-    datum::int(scope.tenant.get() as i64),
+    datum::int(scope.org.get() as i64),
     datum::int(scope.db.get() as i64),
     datum::text(database_name(source, scope)),
-    datum::int(table_count(source, scope.tenant, scope.db) as i64),
+    datum::int(table_count(source, scope.org, scope.db) as i64),
     datum::int(0),
     datum::int(counter.storage_byte as i64),
     datum::int(counter.index_byte as i64),
@@ -177,10 +177,10 @@ pub(super) fn database_usage_row<S: MetaSource>(source: &S, ctx: &SysContext, sc
 pub(super) fn current_row(ctx: &SysContext, scope: Scope) -> Row {
   let counter = ctx
     .usage
-    .current_for(&ctx.session, scope.tenant, scope.db, ctx.now_ts);
+    .current_for(&ctx.session, scope.org, scope.db, ctx.now_ts);
   let byte_sec = counter.carried_byte_sec(ctx.now_ts);
   vec![
-    datum::int(scope.tenant.get() as i64),
+    datum::int(scope.org.get() as i64),
     datum::int(scope.db.get() as i64),
     datum::int(period_start_day(ctx.now_ts)),
     datum::int(counter.storage_byte as i64),
@@ -196,7 +196,7 @@ pub(super) fn current_row(ctx: &SysContext, scope: Scope) -> Row {
 
 pub(super) fn hourly_row(bucket: &UsageBucket) -> Row {
   vec![
-    datum::int(bucket.tenant_id.get() as i64),
+    datum::int(bucket.org_id.get() as i64),
     datum::int(bucket.db_id.get() as i64),
     datum::int(sec_micros(bucket.bucket_start)),
     datum::numeric_u128(bucket.storage_byte_sec),

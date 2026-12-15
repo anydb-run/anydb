@@ -12,7 +12,7 @@ use core::cell::RefCell;
 use std::collections::BTreeMap;
 
 use anydb_autoid::{AutoIdCfg, SysIdAllocator, TiKvAutoIdStore};
-use anydb_base::{BoundedLru, DatabaseId, LeaseOwnerId, TenantId, TimeoutBudget};
+use anydb_base::{BoundedLru, DatabaseId, LeaseOwnerId, OrgId, TimeoutBudget};
 use anydb_catalog::NodeLeaseWatch;
 use anydb_kv::KvClient;
 use hio::sync::{WatchTx, watch};
@@ -44,7 +44,7 @@ pub use recovery::RECOVERY_MAX_JOBS;
 pub use types::*;
 
 /// Catalog epoch of every database whose descriptors this executor publishes.
-type CatalogEpochLi = BoundedLru<(TenantId, DatabaseId), u64>;
+type CatalogEpochLi = BoundedLru<(OrgId, DatabaseId), u64>;
 
 /// Resident catalog epochs before the least recently used database is evicted.
 ///
@@ -60,7 +60,7 @@ pub struct DdlExecutor<B: KvClient> {
   /// Catalog epoch stamped on every descriptor this executor publishes, keyed
   /// by owning database.
   ///
-  /// Tracking the epoch per `(tenant_id, db_id)` keeps one database's
+  /// Tracking the epoch per `(org_id, db_id)` keeps one database's
   /// invalidation sequence from raising another's. A database that has not
   /// been observed yet falls back to the seed handed over at construction,
   /// which the owner derives from its resident databases.
@@ -112,10 +112,10 @@ impl<B: KvClient> DdlExecutor<B> {
   /// A restart load or a peer invalidation hands the surviving epoch over, so
   /// the next descriptor rewrite continues from it instead of regressing.
   #[inline]
-  pub fn observe_catalog_epoch(&self, tenant_id: TenantId, db_id: DatabaseId, epoch: u64) {
+  pub fn observe_catalog_epoch(&self, org_id: OrgId, db_id: DatabaseId, epoch: u64) {
     // An observed database starts from its own epoch, never from another
-    // database's floor, so one tenant can never raise a peer's sequence.
-    let key = (tenant_id, db_id);
+    // database's floor, so one org can never raise a peer's sequence.
+    let key = (org_id, db_id);
     let next = self
       .catalog_epoch_li
       .get(&key)
@@ -128,8 +128,8 @@ impl<B: KvClient> DdlExecutor<B> {
   /// Zero means the database has never been observed, so the owner keeps its
   /// own resident epoch instead of adopting a guess.
   #[inline]
-  pub fn observed_catalog_epoch(&self, tenant_id: TenantId, db_id: DatabaseId) -> u64 {
-    self.catalog_epoch_li.get(&(tenant_id, db_id)).unwrap_or(0)
+  pub fn observed_catalog_epoch(&self, org_id: OrgId, db_id: DatabaseId) -> u64 {
+    self.catalog_epoch_li.get(&(org_id, db_id)).unwrap_or(0)
   }
 
   /// Catalog epoch the next descriptor write of one database carries.
@@ -138,10 +138,10 @@ impl<B: KvClient> DdlExecutor<B> {
   /// reserves zero for a deleted table, so a cold or not-yet-loaded database
   /// starts at one.
   #[inline]
-  pub fn catalog_epoch(&self, tenant_id: TenantId, db_id: DatabaseId) -> u64 {
+  pub fn catalog_epoch(&self, org_id: OrgId, db_id: DatabaseId) -> u64 {
     self
       .catalog_epoch_li
-      .get(&(tenant_id, db_id))
+      .get(&(org_id, db_id))
       .unwrap_or(self.epoch_floor)
       .max(1)
   }

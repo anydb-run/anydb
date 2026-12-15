@@ -3,7 +3,7 @@
 use std::{cell::Cell, error};
 
 use anydb_base::{
-  DatabaseId, LeaseOwnerId, NodeId, SchemaId, TableId, TenantId, TimeoutBudget, tso_physical_ms,
+  DatabaseId, LeaseOwnerId, NodeId, OrgId, SchemaId, TableId, TimeoutBudget, tso_physical_ms,
 };
 use anydb_catalog::{
   AdvisoryKind, AdvisoryLock, AdvisoryLockId, AdvisoryLockManager, Catalog, CatalogInvalidation,
@@ -29,7 +29,7 @@ fn owner(byte: u8) -> LeaseOwnerId {
 
 fn fence(version: u64) -> SchemaFence {
   SchemaFence {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(2),
     schema_id: SchemaId::new(3),
     table_id: TableId::new(4),
@@ -123,15 +123,15 @@ fn targeted_invalidation_evicts_only_matching_proofs() -> TestResult {
     schema_id: SchemaId::new(6),
     ..base
   };
-  let same_tenant = SchemaFence {
+  let same_org = SchemaFence {
     db_id: DatabaseId::new(9),
     ..base
   };
-  let other_tenant = SchemaFence {
-    tenant_id: TenantId::new(7),
+  let other_org = SchemaFence {
+    org_id: OrgId::new(7),
     ..base
   };
-  let all_li = [base, same_schema, same_db, same_tenant, other_tenant];
+  let all_li = [base, same_schema, same_db, same_org, other_org];
   let record_all = || {
     for fence in &all_li {
       assert!(validator.record_table_verified(me, fence, 10, 100));
@@ -144,7 +144,7 @@ fn targeted_invalidation_evicts_only_matching_proofs() -> TestResult {
   };
 
   record_all();
-  validator.apply_invalidation(CatalogInvalidation::tenant(1));
+  validator.apply_invalidation(CatalogInvalidation::org(1));
   assert_fresh(&all_li[..4], false);
   assert_fresh(&all_li[4..], true);
 
@@ -250,7 +250,7 @@ fn table_proof_never_extends_the_lease() -> TestResult {
 /// Wake implementation that frees the conflicting lock on the first wait.
 struct ReleaseWake {
   catalog: Catalog<MockTiKvClient>,
-  tenant_id: u64,
+  org_id: u64,
   db_id: u64,
   id: AdvisoryLockId,
   call_cnt: Cell<u32>,
@@ -261,7 +261,7 @@ impl LockWake for ReleaseWake {
     self.call_cnt.set(self.call_cnt.get().saturating_add(1));
     let _ = self
       .catalog
-      .delete_advisory_lock(self.tenant_id, self.db_id, self.id, TimeoutBudget::empty())
+      .delete_advisory_lock(self.org_id, self.db_id, self.id, TimeoutBudget::empty())
       .await;
     true
   }
@@ -273,7 +273,7 @@ fn advisory_manager_waits_for_a_change_instead_of_polling() -> TestResult {
   runtime.block_on(async {
     let cluster = MockCluster::new();
     let holder = catalog(&cluster)?;
-    let tenant_id = 1_u64;
+    let org_id = 1_u64;
     let db_id = 2_u64;
     let id = AdvisoryLockId::new(AdvisoryKind::Big, 99);
     let holder_node = NodeId::new(3).ok_or("non-zero")?;
@@ -298,7 +298,7 @@ fn advisory_manager_waits_for_a_change_instead_of_polling() -> TestResult {
     assert!(
       holder
         .acquire_advisory_lock(
-          tenant_id,
+          org_id,
           db_id,
           AdvisoryLock {
             owner_id: holder_owner,
@@ -317,7 +317,7 @@ fn advisory_manager_waits_for_a_change_instead_of_polling() -> TestResult {
     let manager = AdvisoryLockManager::new(catalog(&cluster)?, manager_node, owner(4), 60_000);
     let wake = ReleaseWake {
       catalog: catalog(&cluster)?,
-      tenant_id,
+      org_id,
       db_id,
       id,
       call_cnt: Cell::new(0),
@@ -325,7 +325,7 @@ fn advisory_manager_waits_for_a_change_instead_of_polling() -> TestResult {
     assert!(
       manager
         .acquire_blocking(
-          LockReq::new(tenant_id, db_id, id, LockMode::Session, 1),
+          LockReq::new(org_id, db_id, id, LockMode::Session, 1),
           &wake,
           TimeoutBudget::empty()
         )
@@ -348,7 +348,7 @@ fn advisory_manager_reclaims_a_dead_holder() -> TestResult {
   runtime.block_on(async {
     let cluster = MockCluster::new();
     let holder = catalog(&cluster)?;
-    let tenant_id = 1_u64;
+    let org_id = 1_u64;
     let db_id = 2_u64;
     let id = AdvisoryLockId::new(AdvisoryKind::Pair, 17);
     let dead_node = NodeId::new(5).ok_or("non-zero")?;
@@ -372,7 +372,7 @@ fn advisory_manager_reclaims_a_dead_holder() -> TestResult {
       .await?;
     holder
       .acquire_advisory_lock(
-        tenant_id,
+        org_id,
         db_id,
         AdvisoryLock {
           owner_id: dead_owner,
@@ -393,7 +393,7 @@ fn advisory_manager_reclaims_a_dead_holder() -> TestResult {
     );
     assert!(
       holder
-        .get_advisory_lock(tenant_id, db_id, id, TimeoutBudget::empty())
+        .get_advisory_lock(org_id, db_id, id, TimeoutBudget::empty())
         .await?
         .is_none()
     );
@@ -464,7 +464,7 @@ fn delete_database_chunks_a_large_namespace() -> TestResult {
     catalog.put_raw_li(&pair_li, TimeoutBudget::empty()).await?;
     catalog
       .register_database(
-        TenantId::new(1),
+        OrgId::new(1),
         &anydb_catalog::DatabaseMeta {
           pg_oid: anydb_catalog::FIRST_USER_OID,
           db_id: db,
@@ -475,7 +475,7 @@ fn delete_database_chunks_a_large_namespace() -> TestResult {
       )
       .await?;
     catalog
-      .delete_database(TenantId::new(1), db, TimeoutBudget::empty())
+      .delete_database(OrgId::new(1), db, TimeoutBudget::empty())
       .await?;
     for idx in 0..700_u64 {
       assert!(
@@ -496,7 +496,7 @@ fn per_database_schema_versions_are_isolated() -> TestResult {
   runtime.block_on(async {
     let cluster = MockCluster::new();
     let catalog = catalog(&cluster)?;
-    let tenant = TenantId::new(1);
+    let org = OrgId::new(1);
     let ver_a = anydb_catalog::SchemaVer {
       version: 3,
       updated_ts_ms: 10,
@@ -507,27 +507,27 @@ fn per_database_schema_versions_are_isolated() -> TestResult {
     };
     catalog
       .put_raw(
-        &schema_ver_key(tenant.get(), DatabaseId::new(2).get()),
+        &schema_ver_key(org.get(), DatabaseId::new(2).get()),
         &ver_a.encode(),
         TimeoutBudget::empty(),
       )
       .await?;
     catalog
       .put_raw(
-        &schema_ver_key(tenant.get(), DatabaseId::new(3).get()),
+        &schema_ver_key(org.get(), DatabaseId::new(3).get()),
         &ver_b.encode(),
         TimeoutBudget::empty(),
       )
       .await?;
     assert_eq!(
       catalog
-        .get_schema_ver(tenant, DatabaseId::new(2), TimeoutBudget::empty())
+        .get_schema_ver(org, DatabaseId::new(2), TimeoutBudget::empty())
         .await?,
       Some(ver_a)
     );
     assert_eq!(
       catalog
-        .get_schema_ver(tenant, DatabaseId::new(3), TimeoutBudget::empty())
+        .get_schema_ver(org, DatabaseId::new(3), TimeoutBudget::empty())
         .await?,
       Some(ver_b)
     );
@@ -627,7 +627,7 @@ fn advisory_conflict_reclaims_live_lock_whose_node_heartbeat_is_dead() -> TestRe
   runtime.block_on(async {
     let cluster = MockCluster::new();
     let holder = catalog(&cluster)?;
-    let tenant_id = 1_u64;
+    let org_id = 1_u64;
     let db_id = 2_u64;
     let id = AdvisoryLockId::new(AdvisoryKind::Pair, 23);
     let dead_node = NodeId::new(5).ok_or("non-zero")?;
@@ -653,7 +653,7 @@ fn advisory_conflict_reclaims_live_lock_whose_node_heartbeat_is_dead() -> TestRe
     assert!(
       holder
         .acquire_advisory_lock(
-          tenant_id,
+          org_id,
           db_id,
           AdvisoryLock {
             owner_id: dead_owner,
@@ -676,13 +676,13 @@ fn advisory_conflict_reclaims_live_lock_whose_node_heartbeat_is_dead() -> TestRe
     assert!(
       manager
         .try_acquire(
-          LockReq::new(tenant_id, db_id, id, LockMode::Session, 1),
+          LockReq::new(org_id, db_id, id, LockMode::Session, 1),
           TimeoutBudget::empty()
         )
         .await?
     );
     let lock = holder
-      .get_advisory_lock(tenant_id, db_id, id, TimeoutBudget::empty())
+      .get_advisory_lock(org_id, db_id, id, TimeoutBudget::empty())
       .await?
       .expect("taken over");
     assert_eq!(lock.owner_id, manager_owner);

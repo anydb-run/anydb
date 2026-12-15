@@ -31,11 +31,11 @@ pub fn parse_arg() -> Option<ArgMatches> {
 /// Builds the complete command tree.
 pub fn configure_cmd(cmd: Command) -> Command {
   let mut cmd = cmd
-    .about("anydb interactive shell and multi-tenant operations CLI")
+    .about("anydb interactive shell and multi-org operations CLI")
     .args(global_arg_li())
     .subcommand(shell_cmd())
     .subcommand(keyspace_cmd())
-    .subcommand(tenant_cmd())
+    .subcommand(org_cmd())
     .subcommand(database_cmd())
     .subcommand(role_cmd())
     .subcommand(repl_cmd())
@@ -92,7 +92,7 @@ pub fn build_cfg(matches: &ArgMatches, file: CliFileCfg) -> Result<GlobalCfg> {
     .or(file.password)
     .unwrap_or_default();
   let database = cli_text(matches, "database").or(file.database);
-  let tenant = cli_text(matches, "tenant").or(file.tenant);
+  let org = cli_text(matches, "org").or(file.org);
   let keyspace_value = cli_text(matches, "keyspace-prefix").or(file.keyspace_prefix);
   let keyspace_prefix_explicit = keyspace_value.is_some();
   let keyspace_prefix = keyspace_value.unwrap_or_else(|| String::from(DEFAULT_KEYSPACE_PREFIX));
@@ -114,7 +114,7 @@ pub fn build_cfg(matches: &ArgMatches, file: CliFileCfg) -> Result<GlobalCfg> {
     Some(value) => value.parse()?,
     None => file.format.unwrap_or(OutputFormat::Table),
   };
-  let default_tenant_timeout = match file.default_tenant_timeout {
+  let default_org_timeout = match file.default_org_timeout {
     Some(value) => Some(parse_duration_ms(&value)?),
     None => None,
   };
@@ -125,13 +125,13 @@ pub fn build_cfg(matches: &ArgMatches, file: CliFileCfg) -> Result<GlobalCfg> {
     user,
     password,
     database,
-    tenant,
+    org,
     keyspace_prefix,
     keyspace_prefix_explicit,
     pd,
     sslmode,
     format,
-    default_tenant_timeout,
+    default_org_timeout,
     config_path,
   })
 }
@@ -156,14 +156,14 @@ fn global_arg_li() -> Vec<Arg> {
   vec![
     text_arg("host", "HOST", "PostgreSQL host name or address"),
     text_arg("port", "PORT", "PostgreSQL port"),
-    text_arg("user", "USER", "Login role, optionally role@tenant"),
+    text_arg("user", "USER", "Login role, optionally role@org"),
     text_arg(
       "password",
       "PASSWORD",
       "Login password (falls back to PGPASSWORD)",
     ),
     text_arg("database", "DATABASE", "Requested database"),
-    text_arg("tenant", "TENANT", "Tenant selected for the session"),
+    text_arg("org", "ORG", "Org selected for the session"),
     Arg::new("keyspace-prefix")
       .long("keyspace-prefix")
       .value_name("PREFIX")
@@ -254,49 +254,49 @@ fn keyspace_cmd() -> Command {
     )
 }
 
-fn tenant_cmd() -> Command {
-  Command::new("tenant")
-    .about("Manage tenants")
+fn org_cmd() -> Command {
+  Command::new("org")
+    .about("Manage orgs")
     .subcommand_required(true)
     .subcommand(
       Command::new("create")
-        .about("Create one tenant")
+        .about("Create one org")
         .arg(name_arg())
         .arg(if_not_exists_arg())
         .arg(max_conn_arg())
         .arg(require_tls_arg())
         .args(timeout_arg_li()),
     )
-    .subcommand(Command::new("list").about("List tenants known to the usage view"))
+    .subcommand(Command::new("list").about("List orgs known to the usage view"))
     .subcommand(
       Command::new("drop")
-        .about("Drop one tenant")
+        .about("Drop one org")
         .arg(name_arg())
         .arg(cascade_arg()),
     )
     .subcommand(
       Command::new("set-timeout")
-        .about("Update tenant timeout caps")
+        .about("Update org timeout caps")
         .arg(name_arg())
         .args(timeout_arg_li()),
     )
     .subcommand(
       Command::new("set-tls")
-        .about("Require or release TLS for one tenant")
+        .about("Require or release TLS for one org")
         .arg(name_arg())
         .arg(
           Arg::new("tls")
             .value_name("MODE")
             .required(true)
             .value_parser(["require", "disable"])
-            .help("Tenant TLS policy"),
+            .help("Org TLS policy"),
         ),
     )
 }
 
 fn database_cmd() -> Command {
   Command::new("database")
-    .about("Manage databases inside the current tenant")
+    .about("Manage databases inside the current org")
     .subcommand_required(true)
     .subcommand(
       Command::new("create")
@@ -318,7 +318,7 @@ fn database_cmd() -> Command {
 
 fn role_cmd() -> Command {
   Command::new("role")
-    .about("Manage tenant-scoped roles")
+    .about("Manage org-scoped roles")
     .subcommand_required(true)
     .subcommand(
       Command::new("create")
@@ -382,14 +382,14 @@ fn usage_cmd() -> Command {
     .about("Show metered usage")
     .subcommand_required(true)
     .subcommand(
-      Command::new("tenant")
-        .about("Show tenant usage")
-        .arg(tenant_id_arg()),
+      Command::new("org")
+        .about("Show org usage")
+        .arg(org_id_arg()),
     )
     .subcommand(
       Command::new("database")
         .about("Show database usage")
-        .arg(tenant_id_arg()),
+        .arg(org_id_arg()),
     )
 }
 
@@ -401,19 +401,19 @@ fn billing_cmd() -> Command {
       Command::new("current")
         .about("Show the current billing period")
         .arg(limit_arg())
-        .arg(tenant_id_arg()),
+        .arg(org_id_arg()),
     )
     .subcommand(
       Command::new("hourly")
         .about("Show hourly billing buckets")
         .arg(limit_arg())
-        .arg(tenant_id_arg()),
+        .arg(org_id_arg()),
     )
     .subcommand(
       Command::new("daily")
         .about("Show daily billing buckets")
         .arg(limit_arg())
-        .arg(tenant_id_arg()),
+        .arg(org_id_arg()),
     )
     .subcommand(
       Command::new("export")
@@ -432,7 +432,7 @@ fn billing_cmd() -> Command {
             .help("Write the export to a file"),
         )
         .arg(limit_arg())
-        .arg(tenant_id_arg()),
+        .arg(org_id_arg()),
     )
 }
 
@@ -495,7 +495,7 @@ fn reset_arg_li() -> Vec<Arg> {
         "max-conn",
         "all",
       ])
-      .help("Reset one timeout to the tenant ceiling"),
+      .help("Reset one timeout to the org ceiling"),
   ]
 }
 
@@ -506,7 +506,7 @@ fn target_arg_li() -> Vec<Arg> {
     text_arg_local("target-user", "USER", "Target role"),
     text_arg_local("target-password", "PASSWORD", "Target password"),
     text_arg_local("target-database", "DATABASE", "Target database"),
-    text_arg_local("target-tenant", "TENANT", "Target tenant"),
+    text_arg_local("target-org", "ORG", "Target org"),
   ]
 }
 
@@ -547,7 +547,7 @@ fn require_tls_arg() -> Arg {
   Arg::new("require-tls")
     .long("require-tls")
     .action(ArgAction::SetTrue)
-    .help("Require TLS for every tenant session")
+    .help("Require TLS for every org session")
 }
 
 fn login_arg() -> Arg {
@@ -585,9 +585,9 @@ fn limit_arg() -> Arg {
     .help("Maximum rows to return")
 }
 
-fn tenant_id_arg() -> Arg {
-  Arg::new("tenant-id")
-    .long("tenant-id")
+fn org_id_arg() -> Arg {
+  Arg::new("org-id")
+    .long("org-id")
     .value_name("ID")
-    .help("Filter by tenant identifier")
+    .help("Filter by org identifier")
 }

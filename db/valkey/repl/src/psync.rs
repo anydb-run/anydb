@@ -2,7 +2,7 @@
 
 use core::str;
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_valkey_proto::{RespFrame, RespVersion, encode_vec};
 use itoa::Buffer;
 
@@ -18,11 +18,11 @@ pub const MAX_REPL_ARG_BYTES: usize = 1024;
 /// Largest replica address accepted by `REPLCONF ip-address`.
 pub const MAX_REPLICA_ADDRESS_BYTES: usize = 255;
 
-/// Tenant and database served by one outbound replication stream.
+/// Org and database served by one outbound replication stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReplScope {
-  /// Tenant owning the stream.
-  pub tenant_id: TenantId,
+  /// Org owning the stream.
+  pub org_id: OrgId,
   /// Database exported by the stream.
   pub db_id: DatabaseId,
 }
@@ -31,15 +31,15 @@ impl ReplScope {
   /// Builds one scope.
   #[inline]
   #[must_use]
-  pub const fn new(tenant_id: TenantId, db_id: DatabaseId) -> Self {
-    Self { tenant_id, db_id }
+  pub const fn new(org_id: OrgId, db_id: DatabaseId) -> Self {
+    Self { org_id, db_id }
   }
 }
 
 /// Static configuration of one outbound stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReplCfg {
-  /// Tenant and database exported by the primary.
+  /// Org and database exported by the primary.
   pub scope: ReplScope,
   /// Hard byte bound of the replication backlog.
   pub max_backlog_bytes: usize,
@@ -287,7 +287,7 @@ impl OutboundRepl {
   /// # Errors
   ///
   /// Rejects a malformed command, an oversized or control-bearing argument,
-  /// and a request from another tenant or database.
+  /// and a request from another org or database.
   pub fn handle(&mut self, session: &mut ReplSession, arg_li: &[&[u8]]) -> Result<ReplReply> {
     let Some((command, rest)) = arg_li.split_first() else {
       return Err(Error::Protocol("empty replication command"));
@@ -501,7 +501,7 @@ impl OutboundRepl {
     Ok(ReplReply::Bytes(encode_vec(&frame, self.cfg.version)?))
   }
 
-  /// Rejects a session authenticated for another tenant or database.
+  /// Rejects a session authenticated for another org or database.
   fn check_scope(&self, session: &ReplSession) -> Result<()> {
     if session.scope == self.cfg.scope {
       Ok(())

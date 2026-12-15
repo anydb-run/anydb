@@ -33,7 +33,7 @@ pub enum StmtKind {
   Merge,
   /// `COPY`.
   Copy,
-  /// DDL such as tenant, publication or subscription management.
+  /// DDL such as org, publication or subscription management.
   Ddl,
   /// `EXPLAIN`.
   Explain,

@@ -58,14 +58,14 @@ impl<'a> ConnectDescriptor<'a> {
     })
   }
 
-  /// Tenant selected by `SERVICE_NAME=<tenant>/<pdb>`.
+  /// Org selected by `SERVICE_NAME=<org>/<pdb>`.
   #[inline]
   #[must_use]
-  pub fn tenant(&self) -> Option<&'a str> {
-    self.connect_data.and_then(|data| data.tenant)
+  pub fn org(&self) -> Option<&'a str> {
+    self.connect_data.and_then(|data| data.org)
   }
 
-  /// Pluggable database selected by `SERVICE_NAME=<tenant>/<pdb>`.
+  /// Pluggable database selected by `SERVICE_NAME=<org>/<pdb>`.
   #[inline]
   #[must_use]
   pub fn pdb(&self) -> Option<&'a str> {

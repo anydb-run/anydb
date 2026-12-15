@@ -8,7 +8,7 @@
 use core::{cell::RefCell, mem::take};
 use std::rc::Rc;
 
-use anydb_base::{ColId, Oid, OwnedDatum, RoleScope, SchemaId, SqlArray, SqlType, TenantId};
+use anydb_base::{ColId, Oid, OrgId, OwnedDatum, RoleScope, SchemaId, SqlArray, SqlType};
 use anydb_catalog::{ConstraintMeta, FkAction, FkMatch, IndexMeta, TableMeta};
 use anydb_pg_err::OidMap;
 use anydb_pg_gen::{
@@ -70,7 +70,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       }
       "current_user" | "current_role" | "user" => Ok(datum::text(&self.ctx.session.user_name)),
       "session_user" => Ok(datum::text(&self.ctx.session.login_user_name)),
-      "current_tenant" => Ok(datum::text(&self.ctx.session.tenant_name)),
+      "current_org" => Ok(datum::text(&self.ctx.session.org_name)),
       "pg_backend_pid" => Ok(OwnedDatum::Int4(self.ctx.backend_pid)),
       "pg_is_in_recovery" | "pg_is_wal_replay_paused" => Ok(OwnedDatum::Bool(false)),
       "pg_is_other_temp_schema" => {
@@ -86,7 +86,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         let oid = self.uint_arg(arg_li, 0, "pg_relation_is_publishable")?;
         let publishable = self
           .source
-          .table_by_oid(self.tenant(), self.db(), oid)
+          .table_by_oid(self.org(), self.db(), oid)
           .is_some_and(|table| !table.meta.temporary && !table.meta.unlogged);
         Ok(OwnedDatum::Bool(publishable))
       }
@@ -111,7 +111,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
           return Err(Error::NotFound(String::from("sequence state")));
         };
         let next = state.borrow_mut().nextval(
-          self.ctx.session.tenant_id,
+          self.ctx.session.org_id,
           self.ctx.session.db_id,
           schema_id,
           &name,
@@ -134,7 +134,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
           return Err(Error::NotFound(String::from("sequence state")));
         };
         let done = state.borrow_mut().request_setval(SetvalRequest {
-          tenant_id: self.ctx.session.tenant_id,
+          org_id: self.ctx.session.org_id,
           db_id: self.ctx.session.db_id,
           schema_id,
           name,
@@ -202,7 +202,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         let oid = self.uint_arg(arg_li, 0, "pg_get_triggerdef")?;
         let pretty = arg_li.get(1).and_then(datum::as_bool).unwrap_or(false);
         let trigger = self
-          .find_in_scope(|tenant, db| self.source.trigger_by_oid(tenant, db, oid))
+          .find_in_scope(|org, db| self.source.trigger_by_oid(org, db, oid))
           .ok_or_else(|| Error::NotFound(format!("trigger {oid}")))?;
         Ok(datum::text(pg_get_triggerdef(&trigger, pretty)))
       }
@@ -213,7 +213,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         let oid = self.uint_arg(arg_li, 0, "pg_get_ruledef")?;
         let pretty = arg_li.get(1).and_then(datum::as_bool).unwrap_or(false);
         let rule = self
-          .find_in_scope(|tenant, db| self.source.rule_by_oid(tenant, db, oid))
+          .find_in_scope(|org, db| self.source.rule_by_oid(org, db, oid))
           .ok_or_else(|| Error::NotFound(format!("rule {oid}")))?;
         Ok(datum::text(pg_get_ruledef(&rule, pretty)))
       }
@@ -223,7 +223,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         }
         let oid = self.uint_arg(arg_li, 0, "pg_get_partkeydef")?;
         let (strategy, col_li) = self
-          .find_in_scope(|tenant, db| self.source.partition_key(tenant, db, oid))
+          .find_in_scope(|org, db| self.source.partition_key(org, db, oid))
           .ok_or_else(|| Error::NotFound(format!("partitioned table {oid}")))?;
         let col_ref_li: Vec<&str> = col_li.iter().map(String::as_str).collect();
         Ok(datum::text(pg_get_partkeydef(strategy, &col_ref_li)))
@@ -234,7 +234,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         }
         let oid = self.uint_arg(arg_li, 0, "pg_get_partbounddef")?;
         let bound = self
-          .find_in_scope(|tenant, db| self.source.partition_bound(tenant, db, oid))
+          .find_in_scope(|org, db| self.source.partition_bound(org, db, oid))
           .ok_or_else(|| Error::NotFound(format!("partition {oid}")))?;
         Ok(datum::text(pg_get_partbounddef(&bound)))
       }
@@ -490,7 +490,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         }
         let oid = self.uint_arg(arg_li, 0, "pg_get_userbyid")?;
         let name = self
-          .find_in_scope(|tenant, _| self.source.role_by_oid(tenant, oid))
+          .find_in_scope(|org, _| self.source.role_by_oid(org, oid))
           .map_or_else(
             || format!("unknown (OID={oid})"),
             |role| role.name.to_string(),

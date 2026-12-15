@@ -1,4 +1,4 @@
-//! Cluster-global schema epoch regressions: DDL of different tenants
+//! Cluster-global schema epoch regressions: DDL of different orgs
 //! continues one sequence, and the convergence wait compares the bare epoch.
 
 use core::fmt;
@@ -8,8 +8,8 @@ use std::{
 };
 
 use anydb_base::{
-  ColId, DatabaseId, LeaseOwnerId, NodeId, RoleId, SchemaId, SqlType, TableId, TenantId,
-  TierPolicy, TimeoutBudget, Tso,
+  ColId, DatabaseId, LeaseOwnerId, NodeId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy,
+  TimeoutBudget, Tso,
 };
 use anydb_catalog::{
   Catalog, ColumnMeta, Error as CatalogError, FIRST_USER_OID, NodeLease, ReplicaIdentity,
@@ -75,23 +75,21 @@ fn backend(cluster: &MockCluster) -> Result<MockTiKvClient, TestError> {
   ))
 }
 
-/// Publishes the parent database and schema rows of one tenant.
-async fn seed_parent(cluster: &MockCluster, tenant: u64) -> TestResult {
+/// Publishes the parent database and schema rows of one org.
+async fn seed_parent(cluster: &MockCluster, org: u64) -> TestResult {
   let catalog = Catalog::new(backend(cluster)?)?;
   let budget = TimeoutBudget::empty();
+  catalog.put_raw(&db_key(org, DB_ID), b"db", budget).await?;
   catalog
-    .put_raw(&db_key(tenant, DB_ID), b"db", budget)
-    .await?;
-  catalog
-    .put_raw(&schema_key(tenant, DB_ID, SCHEMA_ID), b"schema", budget)
+    .put_raw(&schema_key(org, DB_ID, SCHEMA_ID), b"schema", budget)
     .await?;
   Ok(())
 }
 
-/// Descriptor of one fixture table owned by `tenant`.
-fn table_meta(tenant: u64, table_id: u64, phys: i64) -> anydb_catalog::TableMeta {
+/// Descriptor of one fixture table owned by `org`.
+fn table_meta(org: u64, table_id: u64, phys: i64) -> anydb_catalog::TableMeta {
   anydb_catalog::TableMeta {
-    tenant_id: TenantId::new(tenant),
+    org_id: OrgId::new(org),
     db_id: DatabaseId::new(DB_ID),
     schema_id: SchemaId::new(SCHEMA_ID),
     table_id: TableId::new(table_id),
@@ -133,7 +131,7 @@ async fn ver_row(
 }
 
 #[test]
-fn ddl_publishes_one_cluster_epoch_across_tenants() -> TestResult {
+fn ddl_publishes_one_cluster_epoch_across_orgs() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -154,7 +152,7 @@ fn ddl_publishes_one_cluster_epoch_across_tenants() -> TestResult {
       "the per-database row mirrors the cluster epoch"
     );
 
-    // A second tenant publishes through the same cluster row: its own version
+    // A second org publishes through the same cluster row: its own version
     // row continues the global sequence instead of restarting at one, so the
     // two changes can never share an epoch number.
     executor
@@ -164,7 +162,7 @@ fn ddl_publishes_one_cluster_epoch_across_tenants() -> TestResult {
     let ver_b = ver_row(&catalog, &schema_ver_key(2, DB_ID), budget).await?;
     assert!(
       epoch_b.version > epoch_a.version,
-      "the cluster epoch must advance across tenants"
+      "the cluster epoch must advance across orgs"
     );
     assert_eq!(
       ver_b.version, epoch_b.version,
@@ -199,11 +197,11 @@ fn barrier_compares_only_the_cluster_epoch() -> TestResult {
     let abort = AbortSource::new().token();
     let budget = TimeoutBudget::new(Some(Instant::now() + Duration::from_secs(5)), None, None);
 
-    // The change was published for a foreign tenant and database; the tenant
+    // The change was published for a foreign org and database; the org
     // and database fields are diagnostics and the wait compares the bare
     // cluster epoch with the reported watermark.
     let fence = SchemaEpoch {
-      tenant_id: TenantId::new(7),
+      org_id: OrgId::new(7),
       db_id: DatabaseId::new(9),
       epoch: 5,
     };

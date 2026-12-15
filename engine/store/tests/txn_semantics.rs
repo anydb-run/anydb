@@ -1,8 +1,8 @@
 //! Isolation, lock-strength, savepoint, retry and assertion semantics.
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, LockStrength, LockWait, OwnedDatum, RoleId, SchemaId, ScopeId,
-  SqlType, TableId, TenantId, TierPolicy, strinc,
+  ColId, DatabaseId, IndexId, LockStrength, LockWait, OrgId, OwnedDatum, RoleId, SchemaId, ScopeId,
+  SqlType, TableId, TierPolicy, strinc,
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta};
 use anydb_index::Handle;
@@ -19,7 +19,7 @@ const PHYS_TABLE_ID: i64 = 1024;
 
 fn table_meta(scope: Option<u64>) -> TableMeta {
   TableMeta {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(2),
     schema_id: SchemaId::new(3),
     table_id: TableId::new(4),

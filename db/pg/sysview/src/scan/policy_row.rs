@@ -41,10 +41,10 @@ pub(super) fn policy_role_text<S: MetaSource>(
   out
 }
 
-/// OID of one tenant role by name, or `0` for `PUBLIC`.
+/// OID of one org role by name, or `0` for `PUBLIC`.
 pub(super) fn role_pg_oid_by_name<S: MetaSource>(source: &S, scope: Scope, name: &str) -> u32 {
   source
-    .role_li(scope.tenant)
+    .role_li(scope.org)
     .iter()
     .find(|role| role.name.as_str().eq_ignore_ascii_case(name))
     .map_or(0, |role| role.pg_oid)
@@ -79,7 +79,7 @@ pub(super) fn policy_row<S: MetaSource>(
     vec![
       datum::oid(
         oid_map
-          .policy(scope.tenant, scope.db, table.meta.pg_oid, inner as u32)
+          .policy(scope.org, scope.db, table.meta.pg_oid, inner as u32)
           .unwrap_or(0),
       ),
       datum::text(policy.name.as_str()),
@@ -147,7 +147,7 @@ pub(super) fn trigger_row<S: MetaSource>(
           row_ctx
             .oid_map
             .trigger(
-              row_ctx.scope.tenant,
+              row_ctx.scope.org,
               row_ctx.scope.db,
               table.meta.pg_oid,
               inner as u32,
@@ -179,7 +179,7 @@ pub(super) fn trigger_row<S: MetaSource>(
   let slot = inner - fk_cnt;
   let trigger = row_ctx
     .source
-    .trigger_li_for_table(row_ctx.scope.tenant, row_ctx.scope.db, table.meta.pg_oid)
+    .trigger_li_for_table(row_ctx.scope.org, row_ctx.scope.db, table.meta.pg_oid)
     .into_iter()
     .nth(slot)?;
   Some((user_trigger_row(&trigger), inner + 1))

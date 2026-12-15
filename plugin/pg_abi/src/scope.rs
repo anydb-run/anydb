@@ -1,4 +1,4 @@
-//! `(TenantId, DatabaseId, db_gen)` scope isolation for the C ABI thread state.
+//! `(OrgId, DatabaseId, db_gen)` scope isolation for the C ABI thread state.
 //!
 //! PostgreSQL extensions observe process-global C symbols plus `_Thread_local`
 //! trampoline state. [`AbiScope`] mirrors the active Rust scope into that C
@@ -7,7 +7,7 @@
 
 use core::{cell::Cell, ffi::c_int};
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_plugin_spi::PluginScope;
 
 use crate::{
@@ -16,16 +16,16 @@ use crate::{
 };
 
 unsafe extern "C" {
-  fn anydb_abi_scope_set(tenant_id: u64, db_id: u64);
+  fn anydb_abi_scope_set(org_id: u64, db_id: u64);
   fn anydb_abi_scope_clear();
-  fn anydb_abi_scope_current(tenant_id: *mut u64, db_id: *mut u64) -> c_int;
+  fn anydb_abi_scope_current(org_id: *mut u64, db_id: *mut u64) -> c_int;
 }
 
 thread_local! {
   static ACTIVE_ABI_SCOPE: Cell<Option<AbiScope>> = const { Cell::new(None) };
 }
 
-/// Active `(tenant, database, generation)` scope of one C ABI call chain.
+/// Active `(org, database, generation)` scope of one C ABI call chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AbiScope {
   /// Shared plugin scope key.
@@ -33,19 +33,19 @@ pub struct AbiScope {
 }
 
 impl AbiScope {
-  /// Builds a scope from its tenant and database identifiers.
+  /// Builds a scope from its org and database identifiers.
   #[inline]
-  pub const fn new(tenant_id: TenantId, db_id: DatabaseId) -> Self {
+  pub const fn new(org_id: OrgId, db_id: DatabaseId) -> Self {
     Self {
-      plugin: PluginScope::new(tenant_id, db_id),
+      plugin: PluginScope::new(org_id, db_id),
     }
   }
 
-  /// Builds a scope from its tenant, database identifier, and lifecycle generation.
+  /// Builds a scope from its org, database identifier, and lifecycle generation.
   #[inline]
-  pub const fn with_gen(tenant_id: TenantId, db_id: DatabaseId, db_gen: u64) -> Self {
+  pub const fn with_gen(org_id: OrgId, db_id: DatabaseId, db_gen: u64) -> Self {
     Self {
-      plugin: PluginScope::with_gen(tenant_id, db_id, db_gen),
+      plugin: PluginScope::with_gen(org_id, db_id, db_gen),
     }
   }
 
@@ -61,11 +61,11 @@ impl AbiScope {
     if let Some(scope) = ACTIVE_ABI_SCOPE.with(Cell::get) {
       return Some(scope);
     }
-    let mut tenant_id = 0_u64;
+    let mut org_id = 0_u64;
     let mut db_id = 0_u64;
     // SAFETY: Both pointers reference live stack locals for the duration of the call.
-    let active = unsafe { anydb_abi_scope_current(&raw mut tenant_id, &raw mut db_id) };
-    (active != 0).then(|| Self::new(TenantId::new(tenant_id), DatabaseId::new(db_id)))
+    let active = unsafe { anydb_abi_scope_current(&raw mut org_id, &raw mut db_id) };
+    (active != 0).then(|| Self::new(OrgId::new(org_id), DatabaseId::new(db_id)))
   }
 
   /// Installs this scope in the thread-local slot and C mirror until the guard drops.
@@ -77,7 +77,7 @@ impl AbiScope {
     ACTIVE_ABI_SCOPE.with(|slot| slot.set(Some(self)));
     // SAFETY: The C entry point only writes two `_Thread_local` integers.
     unsafe {
-      anydb_abi_scope_set(self.plugin.tenant_id.get(), self.plugin.db_id.get());
+      anydb_abi_scope_set(self.plugin.org_id.get(), self.plugin.db_id.get());
     }
     if prev.map(|scope| scope.plugin) != Some(self.plugin) {
       isolate_scope_context(self.plugin);
@@ -107,7 +107,7 @@ impl Drop for AbiScopeGuard {
       Some(scope) => {
         // SAFETY: The C entry point only writes two `_Thread_local` integers.
         unsafe {
-          anydb_abi_scope_set(scope.plugin.tenant_id.get(), scope.plugin.db_id.get());
+          anydb_abi_scope_set(scope.plugin.org_id.get(), scope.plugin.db_id.get());
         }
       }
       None => {

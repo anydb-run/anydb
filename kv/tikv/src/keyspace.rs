@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use anydb_base::{
   KeyspaceId, KeyspaceLayout, KeyspaceSlot, KeyspaceUpperBound, RootScope, TimeoutBudget,
-  is_valkey_tenant_bounds,
+  is_valkey_org_bounds,
 };
 use anydb_kv_proto::{
   coprocessor,
@@ -36,9 +36,9 @@ const VALKEY_PREFIX: u8 = b'v';
 const VALKEY_VERSION_TAG: u8 = b'V';
 /// Exclusive end tag of a container version at `u64::MAX`.
 const VALKEY_VERSION_END_TAG: u8 = b'W';
-/// `v{tenant}{database}` prefix length in bytes.
+/// `v{org}{database}` prefix length in bytes.
 const VALKEY_DB_PREFIX_LEN: usize = 1 + 8 + 1 + 8;
-/// Length of `v{tenant}{database}V{version}` in bytes.
+/// Length of `v{org}{database}V{version}` in bytes.
 const VALKEY_VERSION_START_LEN: usize = VALKEY_DB_PREFIX_LEN + 1 + 8;
 
 /// Maximum number of `LoadKeyspace` polls while PD enables a new keyspace.
@@ -199,7 +199,7 @@ impl KeyspaceCodec {
     let logical = self.strip_key(start)?;
     // A Valkey range is either one container version interval or one physical
     // database interval. Reject any other `v`-prefixed range here, including
-    // the `M` metadata interval and the reserved tenant, so a caller can never
+    // the `M` metadata interval and the reserved org, so a caller can never
     // widen a sweep into another container or a `SYS_*` namespace. This branch
     // returns before the SQL table check because a Valkey key never carries a
     // table prefix.
@@ -303,14 +303,14 @@ fn sql_table_id(logical: &[u8]) -> KvResult<i64> {
 /// Only two layouts are legal: a container version interval
 /// `[v{tid}{did}V{ver}, v{tid}{did}V{ver + 1})` and a physical database
 /// interval `[v{tid}{phys_db}, v{tid}{phys_db + 1})`. Requiring a positive
-/// tenant, the exact tag and the exact successor bound makes the guard
+/// org, the exact tag and the exact successor bound makes the guard
 /// unbypassable from the store layer, so `FLUSHDB`/`FLUSHALL` stay O(1)
-/// without leaking into another tenant or a `SYS_*` namespace.
+/// without leaking into another org or a `SYS_*` namespace.
 fn validate_valkey_range(start: &[u8], end: &[u8]) -> KvResult<()> {
-  // A whole-tenant interval `[v{tid}, v{tid + 1})` is the narrowest range that
-  // covers one tenant; the 9-byte layout distinguishes it from a database
+  // A whole-org interval `[v{tid}, v{tid + 1})` is the narrowest range that
+  // covers one org; the 9-byte layout distinguishes it from a database
   // interval, so it is shared with the store layer instead of re-derived.
-  if is_valkey_tenant_bounds(start, end) {
+  if is_valkey_org_bounds(start, end) {
     return Ok(());
   }
   match start.len() {
@@ -329,10 +329,10 @@ fn validate_valkey_db_range(start: &[u8], end: &[u8]) -> KvResult<()> {
       "valkey database range does not name one interval",
     ));
   }
-  let tenant = read_be_u64(start.get(1..9))?;
-  if tenant == 0 {
+  let org = read_be_u64(start.get(1..9))?;
+  if org == 0 {
     return Err(KvError::UnsafeDestroyRejected(
-      "valkey range uses the reserved tenant",
+      "valkey range uses the reserved org",
     ));
   }
   let space = *start
@@ -346,7 +346,7 @@ fn validate_valkey_db_range(start: &[u8], end: &[u8]) -> KvResult<()> {
     ));
   }
   let db = read_be_u64(start.get(10..VALKEY_DB_PREFIX_LEN))?;
-  let end_tenant = read_be_u64(end.get(1..9))?;
+  let end_org = read_be_u64(end.get(1..9))?;
   let end_space = *end
     .get(9)
     .ok_or(KvError::UnsafeDestroyRejected("malformed valkey range"))?;
@@ -356,7 +356,7 @@ fn validate_valkey_db_range(start: &[u8], end: &[u8]) -> KvResult<()> {
     Some(db) => (space, db),
     None => (space + 1, 0),
   };
-  if end_tenant != tenant || (end_space, end_db) != want {
+  if end_org != org || (end_space, end_db) != want {
     return Err(KvError::UnsafeDestroyRejected(
       "valkey database range is not the exact half-open interval",
     ));
@@ -366,8 +366,8 @@ fn validate_valkey_db_range(start: &[u8], end: &[u8]) -> KvResult<()> {
 
 /// Rejects a Valkey destroy range that is not one exact user-version interval.
 ///
-/// The layout is `v{tenant}{database}V{version}` through the exclusive
-/// `V{version + 1}` bound. Requiring the reserved tenant to stay positive and
+/// The layout is `v{org}{database}V{version}` through the exclusive
+/// `V{version + 1}` bound. Requiring the reserved org to stay positive and
 /// the tag to be `V` (never the `M` metadata tag or a `SYS_*` prefix) makes the
 /// guard unbypassable from the store layer.
 fn validate_valkey_version_range(start: &[u8], end: &[u8]) -> KvResult<()> {
@@ -376,10 +376,10 @@ fn validate_valkey_version_range(start: &[u8], end: &[u8]) -> KvResult<()> {
       "valkey range does not name one version interval",
     ));
   }
-  let tenant = read_be_u64(start.get(1..9))?;
-  if tenant == 0 {
+  let org = read_be_u64(start.get(1..9))?;
+  if org == 0 {
     return Err(KvError::UnsafeDestroyRejected(
-      "valkey range uses the reserved tenant",
+      "valkey range uses the reserved org",
     ));
   }
   if *start
@@ -489,7 +489,7 @@ pub async fn resolve_keyspace<S: KeyspaceSource>(
   if let RootScope::Id(id) = scope {
     // An explicit identifier skips the name lookup, but a metadata record
     // that is reachable under the conventional name must still be enabled;
-    // silently accepting a disabled or foreign keyspace would route a tenant
+    // silently accepting a disabled or foreign keyspace would route an org
     // into storage that the control plane already fenced off.
     let name = format!("ks_{}", id.get());
     if let Some(meta) = source.load_keyspace(&name).await?
@@ -505,7 +505,7 @@ pub async fn resolve_keyspace<S: KeyspaceSource>(
   match source.load_keyspace(name).await? {
     Some(meta) if meta.state == KeyspaceState::Disabled as i32 && auto_create => {
       // PD leaves a freshly created keyspace in DISABLED until every region
-      // has been split; auto-creating tenants wait for the final flip.
+      // has been split; auto-creating orgs wait for the final flip.
       return wait_keyspace_enabled(source, name, None).await;
     }
     Some(meta) => return enabled_codec(&meta),

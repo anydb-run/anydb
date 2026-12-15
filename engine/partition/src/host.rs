@@ -183,8 +183,8 @@ pub struct PartitionCatalogReq<'a> {
   pub path: &'a [usize],
   /// Durable phase to publish.
   pub state: PartitionState,
-  /// Tenant owning the partition.
-  pub tenant_id: u64,
+  /// Org owning the partition.
+  pub org_id: u64,
   /// Database owning the partition.
   pub db_id: u64,
   /// Logical root table identifier.

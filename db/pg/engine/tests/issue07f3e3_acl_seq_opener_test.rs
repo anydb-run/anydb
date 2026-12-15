@@ -1,5 +1,5 @@
 //! Regression coverage for Issue 07f3e3:
-//! - Startup `ALTER ROLE ... SET role` permissions, per-DB scope, role escalation revocation, and tenant-level reload
+//! - Startup `ALTER ROLE ... SET role` permissions, per-DB scope, role escalation revocation, and org-level reload
 //! - Owner checks (`42501`) for `DROP`, `ALTER TABLE/SEQUENCE`, and `ANALYZE`, plus inherited `TRUNCATE`
 //! - Sequence `setval(v, false)` watermark with `INCREMENT BY != 1`, `TRUNCATE RESTART IDENTITY`, and `TEMPLATE` `!called` cloning
 //! - Cleanup of `SYS_META_EXT` `acl:t:*` entries on `DROP TABLE` and multi-target `GRANT` `search_path` resolution
@@ -11,14 +11,14 @@ mod support;
 use core::time::Duration;
 use std::{cell::Cell, rc::Rc};
 
-use anydb_base::{DatabaseId, EngineKind, SchemaId, TenantId, TimeoutBudget, TimeoutCeiling, Tso};
+use anydb_base::{DatabaseId, EngineKind, OrgId, SchemaId, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_catalog::MetaKind;
 use anydb_cdc::InvalidationKey;
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_kv_mock::MockTiKvClient;
 use anydb_net::pid_node_id;
 use anydb_pg_engine::{
-  EmbedSqlSession, EngineCtx, PgTenantAuth, RuntimeInvalidation,
+  EmbedSqlSession, EngineCtx, PgOrgAuth, RuntimeInvalidation,
   cluster::{IdleDbAction, PeerDbHook, PeerDbReq},
 };
 use anydb_pg_proto::SqlSessionSpi;
@@ -34,8 +34,8 @@ mod peer_drop;
 type TestResult = Result<(), String>;
 
 async fn login(
-  auth: &PgTenantAuth<MockTiKvClient>,
-  tenant: &str,
+  auth: &PgOrgAuth<MockTiKvClient>,
+  org: &str,
   role: &str,
   db: &str,
 ) -> Result<SessionIdentity, String> {
@@ -44,10 +44,10 @@ async fn login(
     engine: EngineKind::Pg,
     role_name: role,
     database_name: db,
-    tenant_hint: Some(tenant),
+    org_hint: Some(org),
     sni_host: None,
     is_tls: false,
-    default_tenant: Some(tenant),
+    default_org: Some(org),
   };
   auth
     .resolve_auth(&req, TimeoutBudget::empty(), &abort.token())
@@ -58,28 +58,27 @@ async fn login(
 
 struct Fixture {
   engine: Rc<EngineCtx<MockTiKvClient>>,
-  auth: PgTenantAuth<MockTiKvClient>,
+  auth: PgOrgAuth<MockTiKvClient>,
   admin: EmbedSqlSession<MockTiKvClient>,
   db_id: DatabaseId,
-  tenant_id: TenantId,
+  org_id: OrgId,
 }
 
-async fn build(tenant_name: &str) -> Result<Fixture, String> {
+async fn build(org_name: &str) -> Result<Fixture, String> {
   let cfg = AnyDbConfig::default();
   let engine = Rc::new(support::mock_engine(&cfg).map_err(|e| e.to_string())?);
-  let (tenant, db, ..) = engine
-    .seed(tenant_name, "main_db", "admin", TimeoutCeiling::default())
+  let (org, db, ..) = engine
+    .seed(org_name, "main_db", "admin", TimeoutCeiling::default())
     .await
     .map_err(|e| e.to_string())?;
-  let auth =
-    PgTenantAuth::new(Rc::clone(&engine), 0, Some(tenant_name)).map_err(|e| e.to_string())?;
-  let admin_id = login(&auth, tenant_name, "admin", "main_db").await?;
+  let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(org_name)).map_err(|e| e.to_string())?;
+  let admin_id = login(&auth, org_name, "admin", "main_db").await?;
   Ok(Fixture {
     engine: Rc::clone(&engine),
     auth,
     admin: EmbedSqlSession::new(engine, admin_id),
     db_id: db.db_id,
-    tenant_id: tenant.tenant_id,
+    org_id: org.org_id,
   })
 }
 
@@ -152,7 +151,7 @@ fn role_default_guc_enforces_switch_rules_db_scope_and_revocation() -> TestResul
       "a login with a revoked startup role must be refused"
     );
 
-    // Re-grant tenant-wide default, drop minimum-db_id `main_db`, and verify reload on peer node.
+    // Re-grant org-wide default, drop minimum-db_id `main_db`, and verify reload on peer node.
     exec_all(
       &mut f.admin,
       r#"
@@ -173,15 +172,15 @@ fn role_default_guc_enforces_switch_rules_db_scope_and_revocation() -> TestResul
       .probe()
       .dir
       .borrow()
-      .database(f.tenant_id, "db_b")
+      .database(f.org_id, "db_b")
       .ok_or("db_b missing")?;
-    peer.mark_db_stale(f.tenant_id, db_b_id, 0, None);
+    peer.mark_db_stale(f.org_id, db_b_id, 0, None);
     peer
-      .ensure_db_loaded(f.tenant_id, db_b_id, TimeoutBudget::empty())
+      .ensure_db_loaded(f.org_id, db_b_id, TimeoutBudget::empty())
       .await
       .map_err(|e| e.to_string())?;
     let peer_auth =
-      PgTenantAuth::new(Rc::clone(&peer), 0, Some("rev07f3e3_role")).map_err(|e| e.to_string())?;
+      PgOrgAuth::new(Rc::clone(&peer), 0, Some("rev07f3e3_role")).map_err(|e| e.to_string())?;
     let id_peer = login(&peer_auth, "rev07f3e3_role", "self_u", "db_b").await?;
     let mut sess_peer = EmbedSqlSession::new(Rc::clone(&peer), id_peer);
     assert_eq!(
@@ -356,7 +355,7 @@ fn sequence_setval_truncate_restart_and_template_clone() -> TestResult {
         .probe()
         .dir
         .borrow()
-        .sequence_in(f.tenant_id, f.db_id, SchemaId::new(1), "ser_t_id_seq")
+        .sequence_in(f.org_id, f.db_id, SchemaId::new(1), "ser_t_id_seq")
         .is_none(),
       "DROP TABLE must drop the sequence owned by its identity column"
     );
@@ -399,7 +398,7 @@ fn drop_table_cleans_acl_ext_and_grant_resolves_multi_target_and_search_path() -
       .probe()
       .dir
       .borrow()
-      .table(f.tenant_id, f.db_id, "t")
+      .table(f.org_id, f.db_id, "t")
       .ok_or("table t missing")?
       .meta
       .table_id
@@ -411,7 +410,7 @@ fn drop_table_cleans_acl_ext_and_grant_resolves_multi_target_and_search_path() -
       .kv
       .list_meta_object_db_li(
         MetaKind::Extension,
-        f.tenant_id,
+        f.org_id,
         f.db_id,
         TimeoutBudget::empty(),
       )
@@ -447,9 +446,9 @@ fn drop_table_cleans_acl_ext_and_grant_resolves_multi_target_and_search_path() -
     // rebuilds every grant from that record.
     let reader2_id = login(&f.auth, "rev07f3e3_acl", "reader2", "main_db").await?;
     let mut reader2_sess = EmbedSqlSession::new(Rc::clone(&f.engine), reader2_id);
-    f.engine.mark_db_stale(f.tenant_id, f.db_id, 0, None);
+    f.engine.mark_db_stale(f.org_id, f.db_id, 0, None);
     f.engine
-      .ensure_db_loaded(f.tenant_id, f.db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(f.org_id, f.db_id, TimeoutBudget::empty())
       .await
       .map_err(|e| e.to_string())?;
     for sess in [&mut reader_sess, &mut reader2_sess] {
@@ -466,7 +465,7 @@ fn drop_table_cleans_acl_ext_and_grant_resolves_multi_target_and_search_path() -
       .kv
       .list_meta_object_db_li(
         MetaKind::Extension,
-        f.tenant_id,
+        f.org_id,
         f.db_id,
         TimeoutBudget::empty(),
       )
@@ -547,24 +546,24 @@ fn add_column_if_not_exists_re_adds_dropped_column() -> TestResult {
 /// Asserts that a non-drop invalidation left the resident view readable.
 fn assert_dir_resident(
   engine: &EngineCtx<MockTiKvClient>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   schema_id: SchemaId,
   label: &str,
 ) {
   let dir = engine.probe().dir.borrow();
   assert!(
-    dir.sequence_in(tenant_id, db_id, schema_id, "s1").is_some(),
+    dir.sequence_in(org_id, db_id, schema_id, "s1").is_some(),
     "{label} invalidation must keep the resident sequence cache"
   );
   assert!(
     dir
-      .sequence_in(tenant_id, db_id, schema_id, "t1_id_seq")
+      .sequence_in(org_id, db_id, schema_id, "t1_id_seq")
       .is_some(),
     "{label} invalidation must keep the resident owned sequence cache"
   );
   assert!(
-    dir.database_meta(tenant_id, db_id).is_some(),
+    dir.database_meta(org_id, db_id).is_some(),
     "{label} invalidation must keep the resident database descriptor"
   );
 }
@@ -595,18 +594,18 @@ fn sequence_refill_survives_concurrent_dir_invalidation() -> TestResult {
       Some("1")
     );
 
-    let tenant_id = f.tenant_id;
+    let org_id = f.org_id;
     let db_id = f.db_id;
     let schema_id = SchemaId::new(1);
-    let mut inv_gen = f.engine.db_inv_gen(tenant_id, db_id);
+    let mut inv_gen = f.engine.db_inv_gen(org_id, db_id);
     for (label, key) in [
-      ("database", InvalidationKey::Database { tenant_id, db_id }),
-      ("tenant", InvalidationKey::Tenant { tenant_id }),
+      ("database", InvalidationKey::Database { org_id, db_id }),
+      ("org", InvalidationKey::Org { org_id }),
       ("all", InvalidationKey::All),
       (
         "schema",
         InvalidationKey::Schema {
-          tenant_id,
+          org_id,
           db_id,
           schema_id,
         },
@@ -615,16 +614,16 @@ fn sequence_refill_survives_concurrent_dir_invalidation() -> TestResult {
       f.engine
         .apply_invalidation(RuntimeInvalidation::from_key(key, Tso::ZERO));
       assert!(
-        !f.engine.db_loaded(tenant_id, db_id),
+        !f.engine.db_loaded(org_id, db_id),
         "{label} invalidation must mark the database stale"
       );
-      let next = f.engine.db_inv_gen(tenant_id, db_id);
+      let next = f.engine.db_inv_gen(org_id, db_id);
       assert!(
         next > inv_gen,
         "{label} invalidation must advance the invalidation generation"
       );
       inv_gen = next;
-      assert_dir_resident(&f.engine, tenant_id, db_id, schema_id, label);
+      assert_dir_resident(&f.engine, org_id, db_id, schema_id, label);
     }
 
     // The next entry point reloads in place; the resident sequence state is
@@ -632,7 +631,7 @@ fn sequence_refill_survives_concurrent_dir_invalidation() -> TestResult {
     f.engine
       .reset_sequence(
         &SetvalRequest {
-          tenant_id,
+          org_id,
           db_id,
           schema_id,
           name: String::from("s1"),
@@ -643,14 +642,14 @@ fn sequence_refill_survives_concurrent_dir_invalidation() -> TestResult {
       )
       .await
       .map_err(|err| err.to_string())?;
-    assert!(f.engine.db_loaded(tenant_id, db_id));
-    assert_dir_resident(&f.engine, tenant_id, db_id, schema_id, "reload");
+    assert!(f.engine.db_loaded(org_id, db_id));
+    assert_dir_resident(&f.engine, org_id, db_id, schema_id, "reload");
     assert_eq!(
       f.engine
         .probe()
         .dir
         .borrow()
-        .sequence_in(tenant_id, db_id, schema_id, "s1")
+        .sequence_in(org_id, db_id, schema_id, "s1")
         .map(|entry| entry.current_val),
       Some(42)
     );
@@ -660,7 +659,7 @@ fn sequence_refill_survives_concurrent_dir_invalidation() -> TestResult {
           .probe()
           .sequence
           .borrow_mut()
-          .nextval(tenant_id, db_id, schema_id, "s1"),
+          .nextval(org_id, db_id, schema_id, "s1"),
         Err(Error::SequenceRefill)
       ),
       "unbuffered nextval must stage a refill request"
@@ -674,7 +673,7 @@ fn sequence_refill_survives_concurrent_dir_invalidation() -> TestResult {
         .probe()
         .sequence
         .borrow_mut()
-        .nextval(tenant_id, db_id, schema_id, "s1")
+        .nextval(org_id, db_id, schema_id, "s1")
         .map_err(|err| err.to_string())?,
       42
     );
@@ -682,18 +681,18 @@ fn sequence_refill_survives_concurrent_dir_invalidation() -> TestResult {
     // Same stale-window path for an owned SERIAL sequence (`t1_id_seq`).
     f.engine.apply_invalidation(RuntimeInvalidation::from_key(
       InvalidationKey::Schema {
-        tenant_id,
+        org_id,
         db_id,
         schema_id,
       },
       Tso::ZERO,
     ));
-    assert!(!f.engine.db_loaded(tenant_id, db_id));
-    assert_dir_resident(&f.engine, tenant_id, db_id, schema_id, "schema");
+    assert!(!f.engine.db_loaded(org_id, db_id));
+    assert_dir_resident(&f.engine, org_id, db_id, schema_id, "schema");
     f.engine
       .reset_sequence(
         &SetvalRequest {
-          tenant_id,
+          org_id,
           db_id,
           schema_id,
           name: String::from("t1_id_seq"),
@@ -704,7 +703,7 @@ fn sequence_refill_survives_concurrent_dir_invalidation() -> TestResult {
       )
       .await
       .map_err(|err| err.to_string())?;
-    assert!(f.engine.db_loaded(tenant_id, db_id));
+    assert!(f.engine.db_loaded(org_id, db_id));
 
     assert_eq!(
       cell_str(&mut f.admin, "SELECT nextval('s1')")

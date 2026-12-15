@@ -399,7 +399,7 @@ impl<B: KvClient> EmbedRoutineHost<B> {
   async fn ensure_live_catalog(&mut self) -> PlResult<()> {
     let cold = self
       .engine
-      .ensure_db_loaded(self.auth.tenant_id, self.auth.db_id, self.budget)
+      .ensure_db_loaded(self.auth.org_id, self.auth.db_id, self.budget)
       .await
       .map_err(|err| PlError::raise("XX000", err.to_string()))?;
     if cold {
@@ -415,7 +415,7 @@ impl<B: KvClient> EmbedRoutineHost<B> {
       .catalog
       .dir
       .borrow()
-      .database_meta(self.auth.tenant_id, self.auth.db_id)
+      .database_meta(self.auth.org_id, self.auth.db_id)
       .is_none()
     {
       return Err(pl_diag(self.undefined_db_error()));
@@ -482,11 +482,11 @@ impl<B: KvClient> EmbedRoutineHost<B> {
       .catalog
       .dir
       .borrow()
-      .database_meta(self.auth.tenant_id, self.auth.db_id)
+      .database_meta(self.auth.org_id, self.auth.db_id)
       .cloned()
       .ok_or_else(|| self.undefined_db_error())?;
     Ok(Rc::new(self.engine.build_catalog_snapshot(
-      self.auth.tenant_id,
+      self.auth.org_id,
       self.auth.db_id,
       db,
       self.auth.role_id,

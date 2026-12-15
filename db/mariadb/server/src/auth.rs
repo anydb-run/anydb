@@ -1,11 +1,11 @@
-//! MariaDB multi-tenant login resolution, host ACL matching and connection
+//! MariaDB multi-org login resolution, host ACL matching and connection
 //! leases.
 //!
-//! [`MariaDbAuth`] reuses the frozen [`anydb_tenant::TenantPlane`] for
+//! [`MariaDbAuth`] reuses the frozen [`anydb_org::OrgPlane`] for
 //! `<prefix>_sys` role metadata, four-level timeout ceilings and
 //! `SYS_CONN_LEASE` accounting. The plane's `resolve_with_host` already selects
 //! the verifier admitted for the peer address, so this listener keeps no second
-//! `SYS_TENANT_ACL` copy.
+//! `SYS_ORG_ACL` copy.
 
 use core::{fmt, result::Result as CoreResult};
 
@@ -13,9 +13,7 @@ use anydb_base::{AuthCredential, EngineKind, Error as BaseError, LeaseOwnerId, T
 use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq};
 use anydb_kv::{KvClient, TiKvClient};
 use anydb_mariadb_proto::AuthPlugin;
-use anydb_tenant::{
-  AuthLookup, ConnLeaseStore, TenantLoader, TenantPlane, TenantSnapshot, TiKvTenantStore,
-};
+use anydb_org::{AuthLookup, ConnLeaseStore, OrgLoader, OrgPlane, OrgSnapshot, TiKvOrgStore};
 use hio_sync::AbortToken;
 
 use crate::error::Result;
@@ -23,7 +21,7 @@ use crate::error::Result;
 /// Resolved MariaDB login returned by [`EngineAuthSpi::resolve_auth`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MariaDbLogin {
-  /// Tenant, database and role metadata resolved from `<prefix>_sys`.
+  /// Org, database and role metadata resolved from `<prefix>_sys`.
   pub auth: AuthLookup,
   /// Verifier selected for this login after host ACL matching.
   pub credential: AuthCredential,
@@ -31,23 +29,22 @@ pub struct MariaDbLogin {
   pub plugin: AuthPlugin,
 }
 
-/// Tenant loader and quota store bound to the shared KV backend.
-pub type MariaDbTenantStore<B = TiKvClient> = TiKvTenantStore<B>;
+/// Org loader and quota store bound to the shared KV backend.
+pub type MariaDbOrgStore<B = TiKvClient> = TiKvOrgStore<B>;
 
 /// Login plane bound to one static backend.
-pub type MariaDbAuthPlane<B = TiKvClient> =
-  MariaDbAuth<MariaDbTenantStore<B>, MariaDbTenantStore<B>>;
+pub type MariaDbAuthPlane<B = TiKvClient> = MariaDbAuth<MariaDbOrgStore<B>, MariaDbOrgStore<B>>;
 
 /// MariaDB login resolver and connection-slot accounting.
 ///
 /// The plane type parameters let a deployment bind the durable
 /// `SYS_CONN_LEASE` store and the `<prefix>_sys` reload seam.
-pub struct MariaDbAuth<L = MariaDbTenantStore, S = MariaDbTenantStore> {
-  plane: TenantPlane<L, S>,
+pub struct MariaDbAuth<L = MariaDbOrgStore, S = MariaDbOrgStore> {
+  plane: OrgPlane<L, S>,
 }
 
-impl<B: KvClient> MariaDbAuth<TiKvTenantStore<B>, TiKvTenantStore<B>> {
-  /// Creates a plane over one shared TiKV-backed tenant store with a per-worker identity.
+impl<B: KvClient> MariaDbAuth<TiKvOrgStore<B>, TiKvOrgStore<B>> {
+  /// Creates a plane over one shared TiKV-backed org store with a per-worker identity.
   ///
   /// `cluster_node_id` is assigned once per compute node and `core_id` must be
   /// unique within the process, so two worker cores never share one
@@ -55,14 +52,14 @@ impl<B: KvClient> MariaDbAuth<TiKvTenantStore<B>, TiKvTenantStore<B>> {
   ///
   /// # Errors
   ///
-  /// Returns the tenant cache or worker identity construction failure.
+  /// Returns the org cache or worker identity construction failure.
   pub fn with_tikv_node(
     cap: usize,
-    store: MariaDbTenantStore<B>,
+    store: MariaDbOrgStore<B>,
     cluster_node_id: u32,
     core_id: u32,
   ) -> Result<Self> {
-    let plane = TenantPlane::with_node(
+    let plane = OrgPlane::with_node(
       cap,
       store.clone(),
       store,
@@ -75,23 +72,23 @@ impl<B: KvClient> MariaDbAuth<TiKvTenantStore<B>, TiKvTenantStore<B>> {
 }
 
 impl<L, S> MariaDbAuth<L, S> {
-  /// Binds the resolver to one per-core tenant plane.
+  /// Binds the resolver to one per-core org plane.
   #[must_use]
-  pub fn new(plane: TenantPlane<L, S>) -> Self {
+  pub fn new(plane: OrgPlane<L, S>) -> Self {
     Self { plane }
   }
 
-  /// Tenant plane shared with the other listeners of this core.
+  /// Org plane shared with the other listeners of this core.
   #[inline]
   #[must_use]
-  pub fn plane(&self) -> &TenantPlane<L, S> {
+  pub fn plane(&self) -> &OrgPlane<L, S> {
     &self.plane
   }
 }
 
-impl<L: TenantLoader, S: ConnLeaseStore> MariaDbAuth<L, S> {
-  /// Installs one `<prefix>_sys` snapshot into the shared tenant plane.
-  pub fn install_snapshot(&self, snapshot: TenantSnapshot) {
+impl<L: OrgLoader, S: ConnLeaseStore> MariaDbAuth<L, S> {
+  /// Installs one `<prefix>_sys` snapshot into the shared org plane.
+  pub fn install_snapshot(&self, snapshot: OrgSnapshot) {
     self.plane.install_snapshot(snapshot);
   }
 
@@ -151,7 +148,7 @@ impl<L, S> fmt::Debug for MariaDbAuth<L, S> {
   }
 }
 
-impl<L: TenantLoader, S: ConnLeaseStore> EngineAuthSpi for MariaDbAuth<L, S> {
+impl<L: OrgLoader, S: ConnLeaseStore> EngineAuthSpi for MariaDbAuth<L, S> {
   type Lookup = MariaDbLogin;
 
   async fn resolve_auth(

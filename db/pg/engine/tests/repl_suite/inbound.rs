@@ -7,10 +7,10 @@ fn inbound_sink_applies_extension_scalars_and_arrays_text_and_binary_with_zero_e
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-    let (tenant, database, role) = engine
+    let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(tenant.clone(), database.clone(), role).identity.clone();
+    let auth = auth_lookup(org.clone(), database.clone(), role).identity.clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
 
     run_sql(
@@ -37,7 +37,7 @@ fn inbound_sink_applies_extension_scalars_and_arrays_text_and_binary_with_zero_e
     let mut sink = EmbedInboundSink::new(
       InboundSinkStorage { backend: engine.backend.clone() },
       Rc::clone(engine.probe().dir),
-      tenant.tenant_id,
+      org.org_id,
       database.db_id,
       Rc::clone(engine.probe().auto_id),
     );
@@ -308,14 +308,14 @@ fn inbound_sink_applies_extension_scalars_and_arrays_text_and_binary_with_zero_e
 
     // 5) Outbound CDC stream with Origin::None must emit ZERO data frames for REPL_INBOUND_SOURCE writes!
     let repl_backend = engine.repl_backend_with::<MockCdcFeed, _>(
-      tenant.tenant_id.get(),
+      org.org_id.get(),
       database.db_id.get(),
       Rc::new(engine.sim_cluster().expect("mock engine")),
     );
     let slot = SlotState::new("slot_loop_check", "pgoutput", 0);
     repl_backend
       .put(
-        &slot_key(tenant.tenant_id.get(), database.db_id.get(), "slot_loop_check"),
+        &slot_key(org.org_id.get(), database.db_id.get(), "slot_loop_check"),
         &slot.encode(),
       )
       .await?;
@@ -331,7 +331,7 @@ fn inbound_sink_applies_extension_scalars_and_arrays_text_and_binary_with_zero_e
     };
     let mut stream = PgReplStream::new(
       repl_backend,
-      ReplConfig::new(tenant.tenant_id, database.db_id, "acme_db"),
+      ReplConfig::new(org.org_id, database.db_id, "acme_db"),
       slot,
       setup,
     );
@@ -365,10 +365,10 @@ fn inbound_composite_pk_missing_or_null_part_is_a_hook_error() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-    let (tenant, database, role) = engine
+    let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(tenant.clone(), database.clone(), role)
+    let auth = auth_lookup(org.clone(), database.clone(), role)
       .identity
       .clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
@@ -383,7 +383,7 @@ fn inbound_composite_pk_missing_or_null_part_is_a_hook_error() -> TestResult {
         backend: engine.backend.clone(),
       },
       Rc::clone(engine.probe().dir),
-      tenant.tenant_id,
+      org.org_id,
       database.db_id,
       Rc::clone(engine.probe().auto_id),
     );
@@ -504,10 +504,10 @@ fn inbound_null_handle_column_is_a_hook_error() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-    let (tenant, database, role) = engine
+    let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(tenant.clone(), database.clone(), role)
+    let auth = auth_lookup(org.clone(), database.clone(), role)
       .identity
       .clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
@@ -518,7 +518,7 @@ fn inbound_null_handle_column_is_a_hook_error() -> TestResult {
         backend: engine.backend.clone(),
       },
       Rc::clone(engine.probe().dir),
-      tenant.tenant_id,
+      org.org_id,
       database.db_id,
       Rc::clone(engine.probe().auto_id),
     );

@@ -1,7 +1,7 @@
 //! Protocol-neutral cluster runtime across the simulator keyspace matrix.
 //!
 //! The same assertions run under `mariadb`, `oracle`, `valkey` and `pg`: the
-//! runtime must never depend on a wire protocol to resolve keyspaces, tenants,
+//! runtime must never depend on a wire protocol to resolve keyspaces, orgs,
 //! usage, CDC or GC.
 
 use std::{error, time::Instant};
@@ -11,8 +11,7 @@ use anydb::{
   runtime::{CoreClusterRuntime, GrpcFeed, SafePointRegistration},
 };
 use anydb_base::{
-  DatabaseId, EngineKind, KeyspaceId, KeyspaceSlot, RoleId, TenantId, TimeoutBudget, Tso,
-  UsageSlice,
+  DatabaseId, EngineKind, KeyspaceId, KeyspaceSlot, OrgId, RoleId, TimeoutBudget, Tso, UsageSlice,
 };
 use anydb_catalog::{SYS_ADVISORY_LOCK, SYS_AUTOID, SYS_META_DB, table_boundary, table_id_of};
 use anydb_cdc::{CdcChange, InvalidationKey};
@@ -232,16 +231,16 @@ fn disabled_keyspace_is_rejected_not_recreated() -> TestResult {
 }
 
 #[test]
-fn sys_keyspace_serves_the_tenant_plane() -> TestResult {
+fn sys_keyspace_serves_the_org_plane() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let runtime = runtime().await?;
-    let plane = runtime.open_tenant_plane(64, 1)?;
-    assert_eq!(plane.cached_tenant_cnt(), 0);
-    let store = runtime.sys_tenant_store()?;
+    let plane = runtime.open_org_plane(64, 1)?;
+    assert_eq!(plane.cached_org_cnt(), 0);
+    let store = runtime.sys_org_store()?;
     assert!(
       store
-        .get_tenant(TenantId::new(42), TimeoutBudget::empty())
+        .get_org(OrgId::new(42), TimeoutBudget::empty())
         .await?
         .is_none()
     );
@@ -260,7 +259,7 @@ fn usage_channel_feeds_the_shared_rollup() -> TestResult {
     let mut slice = UsageSlice::new(
       EngineKind::MariaDb,
       u64::from(runtime.node_id()),
-      TenantId::new(1),
+      OrgId::new(1),
       DatabaseId::new(2),
       RoleId::new(3),
     );
@@ -368,7 +367,7 @@ fn project_invalidation_li_routes_metadata_and_drops_user_rows() {
     out_li[1],
     (
       InvalidationKey::AutoId {
-        tenant_id: TenantId::new(7),
+        org_id: OrgId::new(7),
         db_id: DatabaseId::new(8),
         kind: 0,
         object_id: (1_u64 << 32) + 9,

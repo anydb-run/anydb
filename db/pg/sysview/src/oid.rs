@@ -2,7 +2,7 @@
 //!
 //! Attributes, policies and triggers lack a stored PostgreSQL OID, so the
 //! virtual catalogs derive one from the full entity identity
-//! `(tenant, database, table, slot)`. Independent per-database OID spaces
+//! `(org, database, table, slot)`. Independent per-database OID spaces
 //! therefore never overwrite each other, and every stored catalog OID is
 //! reserved first, so a derived value never shadows a real object. Sequences
 //! and constraints carry a real OID and are read from the descriptor directly.
@@ -14,7 +14,7 @@
 
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_catalog::ConstraintKind;
 use ihash::{HashMap, HashSet, HashSetExt};
 
@@ -26,9 +26,9 @@ use crate::{
 /// First identifier handed to a derived catalog object.
 pub const OID_START: u32 = 16_384;
 
-/// `(tenant, database, table OID, slot or column id)`.
+/// `(org, database, table OID, slot or column id)`.
 type EntityKey = (u64, u64, u32, u32);
-/// `(tenant, database, table OID)`.
+/// `(org, database, table OID)`.
 type TableKey = (u64, u64, u32);
 
 /// Catalog epoch cached together with its derived OID map.
@@ -49,40 +49,34 @@ pub struct DerivedOidMap {
 
 impl DerivedOidMap {
   /// OID of a column default (`pg_attrdef`).
-  pub fn attr(&self, tenant: TenantId, db: DatabaseId, table_oid: u32, col_id: u32) -> Option<u32> {
+  pub fn attr(&self, org: OrgId, db: DatabaseId, table_oid: u32, col_id: u32) -> Option<u32> {
     self
       .attr
-      .get(&(tenant.get(), db.get(), table_oid, col_id))
+      .get(&(org.get(), db.get(), table_oid, col_id))
       .copied()
   }
 
   /// OID of a row-security policy (`pg_policy`).
-  pub fn policy(&self, tenant: TenantId, db: DatabaseId, table_oid: u32, slot: u32) -> Option<u32> {
+  pub fn policy(&self, org: OrgId, db: DatabaseId, table_oid: u32, slot: u32) -> Option<u32> {
     self
       .policy
-      .get(&(tenant.get(), db.get(), table_oid, slot))
+      .get(&(org.get(), db.get(), table_oid, slot))
       .copied()
   }
 
   /// OID of an internal trigger (`pg_trigger`).
-  pub fn trigger(
-    &self,
-    tenant: TenantId,
-    db: DatabaseId,
-    table_oid: u32,
-    slot: u32,
-  ) -> Option<u32> {
+  pub fn trigger(&self, org: OrgId, db: DatabaseId, table_oid: u32, slot: u32) -> Option<u32> {
     self
       .trigger
-      .get(&(tenant.get(), db.get(), table_oid, slot))
+      .get(&(org.get(), db.get(), table_oid, slot))
       .copied()
   }
 
   /// OID of a synthesized primary-key index when absent from `index_li`.
-  pub fn pk_index(&self, tenant: TenantId, db: DatabaseId, table_oid: u32) -> Option<u32> {
+  pub fn pk_index(&self, org: OrgId, db: DatabaseId, table_oid: u32) -> Option<u32> {
     self
       .pk_index
-      .get(&(tenant.get(), db.get(), table_oid))
+      .get(&(org.get(), db.get(), table_oid))
       .copied()
   }
 
@@ -102,11 +96,11 @@ pub fn snapshot_oid_map<S: MetaSource>(source: &S, ctx: &SysContext) -> DerivedO
   let scope_li = ctx.scope_li(source);
   let mut used = reserve_stored_oid_li(source, ctx, &scope_li);
   let mut out = DerivedOidMap::default();
-  for (tenant, db) in &scope_li {
+  for (org, db) in &scope_li {
     let db = *db;
-    let tenant = *tenant;
+    let org = *org;
     let mut table_index = 0;
-    while let Some(table) = source.table_at(tenant, db, table_index) {
+    while let Some(table) = source.table_at(org, db, table_index) {
       let table_oid = table.meta.pg_oid;
       let rel_type = derived_rel_type(table_oid);
       used.insert(rel_type);
@@ -116,24 +110,23 @@ pub fn snapshot_oid_map<S: MetaSource>(source: &S, ctx: &SysContext) -> DerivedO
           continue;
         }
         let oid = alloc(&mut used, seed(0x61, table_oid, column.col_id.get()));
-        out.attr.insert(
-          (tenant.get(), db.get(), table_oid, column.col_id.get()),
-          oid,
-        );
+        out
+          .attr
+          .insert((org.get(), db.get(), table_oid, column.col_id.get()), oid);
       }
       for (slot, _) in table.policy_li.iter().enumerate() {
         let slot = slot as u32;
         let oid = alloc(&mut used, seed(0x70, table_oid, slot));
         out
           .policy
-          .insert((tenant.get(), db.get(), table_oid, slot), oid);
+          .insert((org.get(), db.get(), table_oid, slot), oid);
       }
       for (slot, _) in table.fk_li.iter().enumerate() {
         let slot = slot as u32;
         let oid = alloc(&mut used, seed(0x74, table_oid, slot));
         out
           .trigger
-          .insert((tenant.get(), db.get(), table_oid, slot), oid);
+          .insert((org.get(), db.get(), table_oid, slot), oid);
       }
       if let Some(pk) = table
         .meta
@@ -146,9 +139,7 @@ pub fn snapshot_oid_map<S: MetaSource>(source: &S, ctx: &SysContext) -> DerivedO
         })
       {
         let oid = alloc(&mut used, seed(0x69, table_oid, 0));
-        out
-          .pk_index
-          .insert((tenant.get(), db.get(), table_oid), oid);
+        out.pk_index.insert((org.get(), db.get(), table_oid), oid);
       }
       table_index += 1;
     }
@@ -156,7 +147,7 @@ pub fn snapshot_oid_map<S: MetaSource>(source: &S, ctx: &SysContext) -> DerivedO
     // pure function of the view OID, and their values join the reserved set so
     // no other derived row reuses them.
     let mut view_index = 0;
-    while let Some(view) = source.view_at(tenant, db, view_index) {
+    while let Some(view) = source.view_at(org, db, view_index) {
       let view_id = view.view_id;
       let rel_type = derived_rel_type(view_id);
       used.insert(rel_type);
@@ -193,10 +184,10 @@ pub(crate) fn cached_oid_map<S: MetaSource>(ctx: &SysContext, source: &S) -> Rc<
 /// Hashes the visible scopes and their catalog epochs.
 fn oid_cache_key<S: MetaSource>(ctx: &SysContext, source: &S) -> u64 {
   let mut key: u64 = 0xcbf2_9ce4_8422_2325;
-  for (tenant, db) in ctx.scope_li(source) {
-    key = mix_u64(key, tenant.get());
+  for (org, db) in ctx.scope_li(source) {
+    key = mix_u64(key, org.get());
     key = mix_u64(key, db.get());
-    key = mix_u64(key, source.catalog_epoch(tenant, db));
+    key = mix_u64(key, source.catalog_epoch(org, db));
   }
   key
 }
@@ -230,24 +221,24 @@ pub fn derived_rule_oid(view_id: u32) -> u32 {
 fn reserve_stored_oid_li<S: MetaSource>(
   source: &S,
   ctx: &SysContext,
-  scope_li: &[(TenantId, DatabaseId)],
+  scope_li: &[(OrgId, DatabaseId)],
 ) -> HashSet<u32> {
   let mut used: HashSet<u32> = HashSet::new();
-  for (tenant, db) in scope_li {
-    let tenant = *tenant;
+  for (org, db) in scope_li {
+    let org = *org;
     let db = *db;
     let mut db_index = 0;
-    while let Some(database) = source.database_at(tenant, db_index) {
+    while let Some(database) = source.database_at(org, db_index) {
       used.insert(database.pg_oid);
       db_index += 1;
     }
     let mut schema_index = 0;
-    while let Some(schema) = source.schema_at(tenant, db, schema_index) {
+    while let Some(schema) = source.schema_at(org, db, schema_index) {
       used.insert(schema_pg_oid(schema.schema_id));
       schema_index += 1;
     }
     let mut table_index = 0;
-    while let Some(table) = source.table_at(tenant, db, table_index) {
+    while let Some(table) = source.table_at(org, db, table_index) {
       used.insert(table.meta.pg_oid);
       for index in &table.meta.index_li {
         used.insert(index.pg_oid);
@@ -258,17 +249,17 @@ fn reserve_stored_oid_li<S: MetaSource>(
       table_index += 1;
     }
     let mut sequence_index = 0;
-    while let Some(sequence) = source.sequence_at(tenant, db, sequence_index) {
+    while let Some(sequence) = source.sequence_at(org, db, sequence_index) {
       used.insert(sequence.pg_oid.get());
       sequence_index += 1;
     }
     let mut view_index = 0;
-    while let Some(view) = source.view_at(tenant, db, view_index) {
+    while let Some(view) = source.view_at(org, db, view_index) {
       used.insert(view.view_id);
       view_index += 1;
     }
     let mut enum_index = 0;
-    while let Some(item) = source.enum_at(tenant, db, enum_index) {
+    while let Some(item) = source.enum_at(org, db, enum_index) {
       used.insert(item.pg_oid);
       used.insert(item.array_oid);
       for label in &item.label_li {
@@ -276,22 +267,22 @@ fn reserve_stored_oid_li<S: MetaSource>(
       }
       enum_index += 1;
     }
-    for role in source.role_li(tenant) {
+    for role in source.role_li(org) {
       used.insert(role.pg_oid);
     }
-    for trigger in source.trigger_li(tenant, db) {
+    for trigger in source.trigger_li(org, db) {
       used.insert(trigger.oid);
     }
-    for publication in source.publication_li(tenant, db) {
+    for publication in source.publication_li(org, db) {
       used.insert(publication.oid);
     }
-    for subscription in source.subscription_li(tenant, db) {
+    for subscription in source.subscription_li(org, db) {
       used.insert(subscription.oid);
     }
-    for routine in source.routine_li(tenant, db) {
+    for routine in source.routine_li(org, db) {
       used.insert(routine.oid);
     }
-    for extension in source.extension_li(tenant, db) {
+    for extension in source.extension_li(org, db) {
       used.insert(extension.oid);
     }
   }

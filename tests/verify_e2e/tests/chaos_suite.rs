@@ -437,10 +437,10 @@ fn replication_disconnect_reconnect_and_loop_filter_converge() -> TestResult {
   let rt = mock_runtime()?;
   rt.block_on(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-    let (tenant, database, role) = engine
+    let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(tenant.clone(), database.clone(), role.clone())
+    let auth = auth_lookup(org.clone(), database.clone(), role.clone())
       .identity
       .clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
@@ -537,12 +537,12 @@ fn replication_disconnect_reconnect_and_loop_filter_converge() -> TestResult {
         MockTiKvClient::new(cluster.clone(), codec.clone()),
         codec.clone(),
         engine.probe().kv.clone(),
-        tenant.tenant_id.get(),
+        org.org_id.get(),
         database.db_id.get(),
         Rc::new(cluster.clone()),
       )
       .with_dir(Rc::clone(engine.probe().dir));
-    let repl_cfg = ReplConfig::new(tenant.tenant_id, database.db_id, "acme_db");
+    let repl_cfg = ReplConfig::new(org.org_id, database.db_id, "acme_db");
     let mut service = PgReplService::new(backend, repl_cfg);
     service
       .assert_startup()

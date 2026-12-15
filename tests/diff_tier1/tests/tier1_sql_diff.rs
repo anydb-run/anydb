@@ -27,12 +27,12 @@ type TestResult = Result<(), TestError>;
 /// Opens a fresh mock engine and its default authenticated login.
 async fn new_seed() -> Result<(Rc<test_support::MockEngine>, SessionIdentity), TestError> {
   let engine = Rc::new(test_support::mock_engine(&AnyDbConfig::default())?);
-  let (tenant, database, role) = engine
+  let (org, database, role) = engine
     .seed("tier1", "tier1_db", "alice", TimeoutCeiling::default())
     .await?;
   Ok((
     Rc::clone(&engine),
-    auth_lookup(tenant, database, role).identity.clone(),
+    auth_lookup(org, database, role).identity.clone(),
   ))
 }
 

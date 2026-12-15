@@ -361,7 +361,7 @@ fn builtin_extensions_sql_lifecycle_e2e() -> TestResult {
       .probe().dir
       .borrow()
       .table(
-        session.auth().tenant_id,
+        session.auth().org_id,
         session.auth().db_id,
         "docs_vec",
       )

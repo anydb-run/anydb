@@ -1,4 +1,4 @@
-//! Four-layer timeout, tenant-role isolation and dual-keyspace verification.
+//! Four-layer timeout, org-role isolation and dual-keyspace verification.
 //!
 //! Every policy check is exercised through the same public API the server uses
 //! on a live connection: `EffectiveTimeout::resolve`, the catalog guards, the
@@ -10,13 +10,13 @@ mod support;
 
 use std::{rc::Rc, time::Instant};
 
-use anydb::{AnyDbConfig, PgTenantAuth, engine::seed_id};
+use anydb::{AnyDbConfig, PgOrgAuth, engine::seed_id};
 use anydb_base::{
-  DatabaseId, EffectiveTimeout, EngineKind, Error as BaseError, RoleId, RoleScope,
-  SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_QUERY_CANCELED, SQLSTATE_TRANSACTION_TIMEOUT, TenantId,
+  DatabaseId, EffectiveTimeout, EngineKind, Error as BaseError, OrgId, RoleId, RoleScope,
+  SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_QUERY_CANCELED, SQLSTATE_TRANSACTION_TIMEOUT,
   TimeoutBudget, TimeoutCeiling, TimeoutCfg, TimeoutKind,
 };
-use anydb_catalog::{Error as CatalogError, TenantPolicy};
+use anydb_catalog::{Error as CatalogError, OrgPolicy};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_kv::{GcPd, KvError, MIN_PHYSICAL_TABLE_ID, TiKvTxn, TxnCfg, unsafe_destroy_range};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
@@ -31,7 +31,7 @@ use anydb_sysview::{BILLING_CURRENT_OID, BILLING_USAGE_HOURLY_OID, is_billing_vi
 use anydb_verify_e2e::{TestResult, VerifyError, message, mock_runtime, row_key};
 use hio::sync::AbortSource;
 
-const TENANT_CEILING: TimeoutCeiling = TimeoutCeiling {
+const ORG_CEILING: TimeoutCeiling = TimeoutCeiling {
   statement_ms: 5_000,
   transaction_ms: 60_000,
   idle_in_txn_ms: 30_000,
@@ -71,7 +71,7 @@ fn four_layer_timeout_resolves_to_the_documented_sqlstate() {
   // Every layer sets a value: the session wins each minimum, and the storage
   // lock cap ignores the session layer.
   let effective =
-    EffectiveTimeout::resolve(SESSION_CFG, TENANT_CEILING, DATABASE_CEILING, ROLE_CEILING);
+    EffectiveTimeout::resolve(SESSION_CFG, ORG_CEILING, DATABASE_CEILING, ROLE_CEILING);
   assert_eq!(effective.statement_ms, 1_000);
   assert_eq!(effective.transaction_ms, 30_000);
   assert_eq!(effective.idle_in_txn_ms, 5_000);
@@ -91,7 +91,7 @@ fn four_layer_timeout_resolves_to_the_documented_sqlstate() {
   // `u64::MAX` cannot widen it either.
   let open_session = EffectiveTimeout::resolve(
     TimeoutCfg::default(),
-    TENANT_CEILING,
+    ORG_CEILING,
     DATABASE_CEILING,
     ROLE_CEILING,
   );
@@ -103,11 +103,11 @@ fn four_layer_timeout_resolves_to_the_documented_sqlstate() {
     lock_ms: u64::MAX,
     idle_session_ms: u64::MAX,
   };
-  let clamped = EffectiveTimeout::resolve(bypass, TENANT_CEILING, DATABASE_CEILING, ROLE_CEILING);
+  let clamped = EffectiveTimeout::resolve(bypass, ORG_CEILING, DATABASE_CEILING, ROLE_CEILING);
   assert_eq!(clamped.statement_ms, 3_000);
   assert_eq!(clamped.lock_ms, 500);
 
-  // Enterprise (`0`) tenant plus every child at zero means truly unlimited.
+  // Enterprise (`0`) org plus every child at zero means truly unlimited.
   let enterprise = EffectiveTimeout::resolve(
     TimeoutCfg::default(),
     TimeoutCeiling::default(),
@@ -117,7 +117,7 @@ fn four_layer_timeout_resolves_to_the_documented_sqlstate() {
   assert_eq!(enterprise, EffectiveTimeout::default());
   assert_eq!(enterprise.statement_ms, 0);
 
-  // Lowering the tenant ceiling at runtime clamps already configured child
+  // Lowering the org ceiling at runtime clamps already configured child
   // layers on the next resolution; no database or role migration is needed.
   let lowered = TimeoutCeiling {
     statement_ms: 200,
@@ -137,57 +137,55 @@ fn four_layer_timeout_resolves_to_the_documented_sqlstate() {
 }
 
 #[test]
-fn child_ceiling_above_tenant_is_rejected_with_42501() -> TestResult {
+fn child_ceiling_above_org_is_rejected_with_42501() -> TestResult {
   let rt = mock_runtime()?;
   rt.block_on(async {
     let engine = support::mock_engine(&AnyDbConfig::default())?;
-    let (tenant, database, _role) = engine
-      .seed("acme", "acme_db", "alice", TENANT_CEILING)
-      .await?;
+    let (org, database, _role) = engine.seed("acme", "acme_db", "alice", ORG_CEILING).await?;
     let mut database_meta = engine
       .probe()
       .kv
-      .get_database(tenant.tenant_id, database.db_id, TimeoutBudget::empty())
+      .get_database(org.org_id, database.db_id, TimeoutBudget::empty())
       .await?
       .ok_or_else(|| message("seeded database missing"))?;
     let wider = TimeoutCeiling {
-      statement_ms: TENANT_CEILING.statement_ms + 1,
-      ..TENANT_CEILING
+      statement_ms: ORG_CEILING.statement_ms + 1,
+      ..ORG_CEILING
     };
     database_meta.timeout_ceiling = wider;
-    let tenant_policy = engine
-      .tenant_store()?
-      .get_tenant(tenant.tenant_id, TimeoutBudget::empty())
+    let org_policy = engine
+      .org_store()?
+      .get_org(org.org_id, TimeoutBudget::empty())
       .await?
-      .map(|tenant| TenantPolicy::new(tenant.timeout_ceiling, tenant.max_conn));
+      .map(|org| OrgPolicy::new(org.timeout_ceiling, org.max_conn));
     let error = engine
       .probe()
       .kv
       .update_database(
-        tenant.tenant_id,
+        org.org_id,
         &database_meta,
-        tenant_policy,
+        org_policy,
         TimeoutBudget::empty(),
       )
       .await
       .err()
       .ok_or_else(|| message("wider database ceiling was accepted"))?;
-    assert!(matches!(error, CatalogError::LimitExceedsTenant { .. }));
+    assert!(matches!(error, CatalogError::LimitExceedsOrg { .. }));
     assert_eq!(error.sqlstate(), SQLSTATE_INSUFFICIENT_PRIVILEGE);
 
     // The same guard applies to roles.
-    let tenant_store = engine.tenant_store()?;
-    let mut role_meta = tenant_store
+    let org_store = engine.org_store()?;
+    let mut role_meta = org_store
       .get_role(
-        tenant.tenant_id,
+        org.org_id,
         EngineKind::Pg,
         _role.role_id,
         TimeoutBudget::empty(),
       )
       .await?
       .ok_or_else(|| message("seeded role missing"))?;
-    role_meta.timeout_ceiling.lock_ms = TENANT_CEILING.lock_ms + 1;
-    let error = tenant_store
+    role_meta.timeout_ceiling.lock_ms = ORG_CEILING.lock_ms + 1;
+    let error = org_store
       .alter_role(&role_meta, TimeoutBudget::empty())
       .await
       .err()
@@ -199,33 +197,33 @@ fn child_ceiling_above_tenant_is_rejected_with_42501() -> TestResult {
 }
 
 #[test]
-fn tenant_role_is_scoped_and_cross_tenant_login_is_denied() -> TestResult {
+fn org_role_is_scoped_and_cross_org_login_is_denied() -> TestResult {
   let rt = mock_runtime()?;
   rt.block_on(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-    let (tenant_a, database_a, _role_a) = engine
-      .seed("tenant_a", "db_a", "admin_a", TimeoutCeiling::default())
+    let (org_a, database_a, _role_a) = engine
+      .seed("org_a", "db_a", "admin_a", TimeoutCeiling::default())
       .await?;
-    let tenant_b = engine
-      .create_tenant("tenant_b", TimeoutCeiling::default())
+    let org_b = engine
+      .create_org("org_b", TimeoutCeiling::default())
       .await?;
-    let owner_b = RoleId::new(seed_id("tenant_b.role", "admin_b"));
+    let owner_b = RoleId::new(seed_id("org_b.role", "admin_b"));
     let database_b = engine
-      .create_database(tenant_b.tenant_id, "db_b", owner_b)
+      .create_database(org_b.org_id, "db_b", owner_b)
       .await?;
     let role_b = engine
       .create_role(
-        tenant_b.tenant_id,
+        org_b.org_id,
         database_b.db_id,
         "admin_b",
-        RoleScope::TenantAdmin,
+        RoleScope::OrgAdmin,
         None,
       )
       .await?;
-    // Same name, independent role row and name index per tenant.
+    // Same name, independent role row and name index per org.
     let shared_a = engine
       .create_role(
-        tenant_a.tenant_id,
+        org_a.org_id,
         database_a.db_id,
         "shared",
         RoleScope::DatabaseScoped,
@@ -234,7 +232,7 @@ fn tenant_role_is_scoped_and_cross_tenant_login_is_denied() -> TestResult {
       .await?;
     let shared_b = engine
       .create_role(
-        tenant_b.tenant_id,
+        org_b.org_id,
         database_b.db_id,
         "shared",
         RoleScope::DatabaseScoped,
@@ -244,9 +242,9 @@ fn tenant_role_is_scoped_and_cross_tenant_login_is_denied() -> TestResult {
     assert_ne!(shared_a.role_id, shared_b.role_id);
     assert_eq!(
       engine
-        .tenant_store()?
+        .org_store()?
         .get_role_by_name(
-          tenant_a.tenant_id,
+          org_a.org_id,
           EngineKind::Pg,
           "shared",
           TimeoutBudget::empty()
@@ -257,9 +255,9 @@ fn tenant_role_is_scoped_and_cross_tenant_login_is_denied() -> TestResult {
     );
     assert_eq!(
       engine
-        .tenant_store()?
+        .org_store()?
         .get_role_by_name(
-          tenant_b.tenant_id,
+          org_b.org_id,
           EngineKind::Pg,
           "shared",
           TimeoutBudget::empty()
@@ -268,12 +266,12 @@ fn tenant_role_is_scoped_and_cross_tenant_login_is_denied() -> TestResult {
         .map(|meta| meta.role_id),
       Some(shared_b.role_id)
     );
-    // The role id is tenant scoped, so a foreign id never resolves.
+    // The role id is org scoped, so a foreign id never resolves.
     assert!(
       engine
-        .tenant_store()?
+        .org_store()?
         .get_role(
-          tenant_a.tenant_id,
+          org_a.org_id,
           EngineKind::Pg,
           shared_b.role_id,
           TimeoutBudget::empty()
@@ -281,7 +279,7 @@ fn tenant_role_is_scoped_and_cross_tenant_login_is_denied() -> TestResult {
         .await?
         .is_none()
     );
-    let auth = PgTenantAuth::new(Rc::clone(&engine), 0, None)?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, None)?;
     let abort = AbortSource::new();
     let token = abort.token();
     let budget = TimeoutBudget::empty();
@@ -291,21 +289,21 @@ fn tenant_role_is_scoped_and_cross_tenant_login_is_denied() -> TestResult {
           engine: EngineKind::Pg,
           role_name: "shared",
           database_name: "",
-          tenant_hint: Some("tenant_a"),
+          org_hint: Some("org_a"),
           sni_host: None,
           is_tls: false,
-          default_tenant: None,
+          default_org: None,
         },
         budget,
         &token,
       )
       .await;
     assert_eq!(
-      own.expect("own-tenant login").identity.role_id,
+      own.expect("own-org login").identity.role_id,
       shared_a.role_id
     );
 
-    // A role that only exists in tenant B is invisible to a tenant A login.
+    // A role that only exists in org B is invisible to an org A login.
     // The denial is a hard `28000`, never an empty-role placeholder that a
     // later admission step could accept.
     let denied = auth
@@ -314,22 +312,22 @@ fn tenant_role_is_scoped_and_cross_tenant_login_is_denied() -> TestResult {
           engine: EngineKind::Pg,
           role_name: "admin_b",
           database_name: "",
-          tenant_hint: Some("tenant_a"),
+          org_hint: Some("org_a"),
           sni_host: None,
           is_tls: false,
-          default_tenant: Some("tenant_a"),
+          default_org: Some("org_a"),
         },
         budget,
         &token,
       )
       .await
-      .expect_err("cross-tenant login must be rejected");
+      .expect_err("cross-org login must be rejected");
     assert_eq!(
       denied.sqlstate(),
       SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION
     );
     assert_ne!(denied.sqlstate(), SQLSTATE_INVALID_PASSWORD);
-    // An absent role in the resolved tenant keeps the same precise `28000`
+    // An absent role in the resolved org keeps the same precise `28000`
     // instead of collapsing into the wrong-password `28P01`.
     let absent = auth
       .resolve_auth(
@@ -337,10 +335,10 @@ fn tenant_role_is_scoped_and_cross_tenant_login_is_denied() -> TestResult {
           engine: EngineKind::Pg,
           role_name: "ghost_a",
           database_name: "",
-          tenant_hint: Some("tenant_a"),
+          org_hint: Some("org_a"),
           sni_host: None,
           is_tls: false,
-          default_tenant: Some("tenant_a"),
+          default_org: Some("org_a"),
         },
         budget,
         &token,
@@ -351,40 +349,40 @@ fn tenant_role_is_scoped_and_cross_tenant_login_is_denied() -> TestResult {
       absent.sqlstate(),
       SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION
     );
-    // An explicit tenant hint must win over the deployment default tenant:
-    // tenant B's role can never be authorized by falling back to it.
+    // An explicit org hint must win over the deployment default org:
+    // org B's role can never be authorized by falling back to it.
     let fallback = auth
       .resolve_auth(
         &EngineLoginReq {
           engine: EngineKind::Pg,
           role_name: "admin_b",
           database_name: "",
-          tenant_hint: Some("tenant_a"),
+          org_hint: Some("org_a"),
           sni_host: None,
           is_tls: false,
-          default_tenant: Some("tenant_b"),
+          default_org: Some("org_b"),
         },
         budget,
         &token,
       )
       .await
-      .expect_err("the default tenant must not override the hint");
+      .expect_err("the default org must not override the hint");
     assert_eq!(
       fallback.sqlstate(),
       SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION
     );
-    // The same role succeeds when routed to its own tenant through either the
-    // startup `tenant` hint or the `role@tenant` compound form.
+    // The same role succeeds when routed to its own org through either the
+    // startup `org` hint or the `role@org` compound form.
     let hinted = auth
       .resolve_auth(
         &EngineLoginReq {
           engine: EngineKind::Pg,
           role_name: "admin_b",
           database_name: "",
-          tenant_hint: Some("tenant_b"),
+          org_hint: Some("org_b"),
           sni_host: None,
           is_tls: false,
-          default_tenant: None,
+          default_org: None,
         },
         budget,
         &token,
@@ -396,12 +394,12 @@ fn tenant_role_is_scoped_and_cross_tenant_login_is_denied() -> TestResult {
       .resolve_auth(
         &EngineLoginReq {
           engine: EngineKind::Pg,
-          role_name: "admin_b@tenant_b",
+          role_name: "admin_b@org_b",
           database_name: "",
-          tenant_hint: None,
+          org_hint: None,
           sni_host: None,
           is_tls: false,
-          default_tenant: None,
+          default_org: None,
         },
         budget,
         &token,
@@ -409,17 +407,17 @@ fn tenant_role_is_scoped_and_cross_tenant_login_is_denied() -> TestResult {
       .await
       .map_err(auth_error)?;
     assert_eq!(compound.identity.role_id, role_b.role_id);
-    // TLS SNI routing resolves the tenant from the leftmost label.
+    // TLS SNI routing resolves the org from the leftmost label.
     let req = EngineLoginReq {
       engine: EngineKind::Pg,
       role_name: "admin_b",
       database_name: "",
-      tenant_hint: None,
-      sni_host: Some("tenant_b.example.com"),
+      org_hint: None,
+      sni_host: Some("org_b.example.com"),
       is_tls: true,
-      default_tenant: None,
+      default_org: None,
     };
-    assert_eq!(req.resolve().tenant_name, Some("tenant_b"));
+    assert_eq!(req.resolve().org_name, Some("org_b"));
     let sni = auth
       .resolve_auth(&req, budget, &token)
       .await
@@ -436,7 +434,7 @@ fn auth_error(err: BaseError) -> VerifyError {
 
 fn bind(schema: &SchemaSnapshot, role: RoleContext, sql: &str) -> Result<PlanIr, PlanError> {
   let context =
-    BindContext::<PgDialect>::new(TenantId::new(1), DatabaseId::new(1), "offline", "alice");
+    BindContext::<PgDialect>::new(OrgId::new(1), DatabaseId::new(1), "offline", "alice");
   bind_sql(schema, context, role, sql)
 }
 
@@ -448,7 +446,7 @@ fn billing_view_is_write_protected_and_projects_per_scope() -> TestResult {
   assert!(is_billing_view(BILLING_CURRENT_OID));
   assert!(is_billing_view(BILLING_USAGE_HOURLY_OID));
   for sql in [
-    "INSERT INTO pg_billing_current (tenant_id) VALUES (1)",
+    "INSERT INTO pg_billing_current (org_id) VALUES (1)",
     "UPDATE pg_billing_current SET cpu_ms = 1",
     "DELETE FROM pg_billing_current",
     "COPY pg_billing_current FROM STDIN",
@@ -465,28 +463,28 @@ fn billing_view_is_write_protected_and_projects_per_scope() -> TestResult {
     bind(
       &schema,
       superuser,
-      "COPY (SELECT tenant_id FROM pg_billing_current) TO STDOUT"
+      "COPY (SELECT org_id FROM pg_billing_current) TO STDOUT"
     )
     .is_ok()
   );
   // A database-scoped role reads only its own database projection and cannot
-  // read the cross-tenant metering view.
+  // read the cross-org metering view.
   let database_role = RoleContext::role(RoleId::new(1)).with_scope(RoleScope::DatabaseScoped);
   assert!(
     bind(
       &schema,
       database_role,
-      "SELECT tenant_id FROM pg_billing_current"
+      "SELECT org_id FROM pg_billing_current"
     )
     .is_ok()
   );
-  let error = bind(&schema, database_role, "SELECT * FROM pg_stat_tenant_usage")
-    .expect_err("tenant metering must be hidden");
+  let error = bind(&schema, database_role, "SELECT * FROM pg_stat_org_usage")
+    .expect_err("org metering must be hidden");
   assert_eq!(error.sqlstate(), SQLSTATE_INSUFFICIENT_PRIVILEGE);
   let plan = bind(
     &schema,
     database_role,
-    "SELECT tenant_id FROM pg_billing_current",
+    "SELECT org_id FROM pg_billing_current",
   )
   .map_err(|err| message(err.to_string()))?;
   let view =

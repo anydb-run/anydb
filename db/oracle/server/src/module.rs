@@ -7,8 +7,8 @@ use anydb_oracle_plsql::OraclePlsql;
 use anydb_oracle_proto::DEFAULT_PORT;
 use anydb_oracle_repl::{OracleReplSink, OracleReplSource};
 use anydb_oracle_sysview::OracleSysView;
+use anydb_org::OrgPlane;
 use anydb_sql_dialect::OracleDialect;
-use anydb_tenant::TenantPlane;
 use anydb_usage::UsageRollupCfg;
 
 use crate::{CatalogScope, OracleAuth, OracleCatalog, OracleCatalogSink, OracleServer};
@@ -51,8 +51,8 @@ pub const fn plsql() -> OraclePlsql {
 
 /// Per-core services shared by every Oracle session.
 pub struct OracleCore<L, S> {
-  /// Tenant control plane for the owning worker core.
-  pub tenant: TenantPlane<L, S>,
+  /// Org control plane for the owning worker core.
+  pub org: OrgPlane<L, S>,
   /// Billing rollup configuration.
   pub usage: UsageRollupCfg,
   /// Dictionary snapshot fed by this core's outbound change stream.

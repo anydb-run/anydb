@@ -6,9 +6,7 @@
 //! `SYS_NODE_LEASE`; a session of this node is live exactly while its cancel
 //! registration exists.
 
-use anydb_base::{
-  DatabaseId, EngineKind, RoleId, RoleScope, TenantId, TimeoutBudget, TimeoutCeiling,
-};
+use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling};
 use anydb_kv::KvClient;
 use hipstr::LocalHipStr;
 
@@ -30,7 +28,7 @@ pub(crate) async fn drop_session_temp_tables<B: KvClient>(
     .catalog
     .dir
     .borrow()
-    .table_li(auth.tenant_id, auth.db_id)
+    .table_li(auth.org_id, auth.db_id)
     .filter(|(_, table)| table.temp_owner == Some(owner))
     .map(|(_, table)| (table.meta.schema_id, table.clone()))
     .collect();
@@ -44,7 +42,7 @@ pub(crate) async fn drop_session_temp_tables<B: KvClient>(
   engine
     .catalog
     .kv
-    .delete_schema(auth.tenant_id, auth.db_id, schema_id, budget)
+    .delete_schema(auth.org_id, auth.db_id, schema_id, budget)
     .await
     .map_err(store_diag)?;
   let schema_name = temp_schema_name(owner);
@@ -52,7 +50,7 @@ pub(crate) async fn drop_session_temp_tables<B: KvClient>(
     .catalog
     .dir
     .borrow_mut()
-    .drop_schema(auth.tenant_id, auth.db_id, &schema_name);
+    .drop_schema(auth.org_id, auth.db_id, &schema_name);
   Ok(())
 }
 
@@ -63,14 +61,14 @@ pub(crate) async fn drop_session_temp_tables<B: KvClient>(
 /// expired.
 pub(crate) async fn sweep_stale_temp_tables<B: KvClient>(
   engine: &EngineCtx<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
   let owner_li: Vec<(u32, RoleId)> = {
     let dir = engine.catalog.dir.borrow();
     let mut out: Vec<(u32, RoleId)> = Vec::new();
-    for (_, table) in dir.table_li(tenant_id, db_id) {
+    for (_, table) in dir.table_li(org_id, db_id) {
       if let Some(owner) = table.temp_owner
         && !out.iter().any(|(known, _)| *known == owner)
       {
@@ -100,7 +98,7 @@ pub(crate) async fn sweep_stale_temp_tables<B: KvClient>(
     if alive {
       continue;
     }
-    let auth = cleanup_identity(tenant_id, db_id, role_id);
+    let auth = cleanup_identity(org_id, db_id, role_id);
     if let Err(err) = drop_session_temp_tables(engine, &auth, owner, budget).await {
       log::warn!(
         "temporary table reclaim failed for session {owner}: {}",
@@ -112,12 +110,12 @@ pub(crate) async fn sweep_stale_temp_tables<B: KvClient>(
 }
 
 /// Internal identity used to reclaim objects no live session owns any more.
-fn cleanup_identity(tenant_id: TenantId, db_id: DatabaseId, role_id: RoleId) -> SessionIdentity {
+fn cleanup_identity(org_id: OrgId, db_id: DatabaseId, role_id: RoleId) -> SessionIdentity {
   SessionIdentity {
     user_id: None,
     engine: EngineKind::Pg,
-    tenant_id,
-    tenant_name: LocalHipStr::from(""),
+    org_id,
+    org_name: LocalHipStr::from(""),
     db_id,
     db_name: LocalHipStr::from(""),
     role_id,
@@ -126,7 +124,7 @@ fn cleanup_identity(tenant_id: TenantId, db_id: DatabaseId, role_id: RoleId) -> 
     is_superuser: true,
     can_replicate: false,
     require_tls: false,
-    tenant_ceiling: TimeoutCeiling::default(),
+    org_ceiling: TimeoutCeiling::default(),
     db_ceiling: TimeoutCeiling::default(),
     role_ceiling: TimeoutCeiling::default(),
   }

@@ -8,7 +8,7 @@
 
 use core::num::NonZeroU32;
 
-use anydb_base::{DatabaseId, RoleId, SchemaId, TableId, TenantId, TierPolicy};
+use anydb_base::{DatabaseId, OrgId, RoleId, SchemaId, TableId, TierPolicy};
 use anydb_catalog::{ConstraintKind, ConstraintMeta, ReplicaIdentity, TableMeta};
 use anydb_gen::SqlWriter;
 use anydb_pg_gen::{
@@ -88,7 +88,7 @@ fn parser_legal_but_deparser_deep_expression_reports_stack_limit() {
 /// Builds a table descriptor without columns; check constraints do not need them.
 fn empty_table() -> TableMeta {
   TableMeta {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(1),
     schema_id: SchemaId::new(1),
     table_id: TableId::new(1),

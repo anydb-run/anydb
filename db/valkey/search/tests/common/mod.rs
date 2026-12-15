@@ -4,7 +4,7 @@ use core::{
   task::{Context, Poll, Waker},
 };
 
-use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget};
 use anydb_kv::{TiKvTxn, TxnCfg};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_search::SearchEngine;
@@ -29,8 +29,8 @@ pub fn begin(fixture: &Fixture) -> TiKvTxn<MockTiKvClient> {
   .unwrap()
 }
 
-pub fn tenant() -> TenantId {
-  TenantId::new(1)
+pub fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 pub fn db() -> DatabaseId {
@@ -75,7 +75,7 @@ impl Fixture {
     SearchEngine::with_scope(
       client,
       self.keyspace.clone(),
-      tenant(),
+      org(),
       db().get(),
       identity_entry(phys()),
       1,
@@ -84,7 +84,7 @@ impl Fixture {
 
   pub fn engine_at(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     logical_db_id: u64,
     phys_db: PhysDb,
     version: u64,
@@ -94,7 +94,7 @@ impl Fixture {
     SearchEngine::with_scope(
       client,
       self.keyspace.clone(),
-      tenant_id,
+      org_id,
       logical_db_id,
       identity_entry(phys_db),
       version,
@@ -116,8 +116,8 @@ fn helper_wiring_is_alive() {
   let engine = fixture.engine();
   let other = fixture.engine_in(fixture.cluster.clone());
   let _client = fixture.client();
-  let scoped = fixture.engine_at(TenantId::new(2), 3, PhysDb::identity(3), 1);
-  assert_eq!(tenant().get(), 1);
+  let scoped = fixture.engine_at(OrgId::new(2), 3, PhysDb::identity(3), 1);
+  assert_eq!(org().get(), 1);
   assert_eq!(db().get(), 0);
   assert_eq!(block_on(engine.ft_list()).unwrap().len(), 0);
   assert_eq!(block_on(other.ft_list()).unwrap().len(), 0);

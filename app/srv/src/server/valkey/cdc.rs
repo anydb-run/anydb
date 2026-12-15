@@ -18,10 +18,10 @@ use std::{
 };
 
 use anydb::{CdcFeedSpi, CoreClusterRuntime, RuntimeCdcFeed};
-use anydb_base::{EngineKind, Error as AnydbBaseError, TenantId, Tso};
+use anydb_base::{EngineKind, Error as AnydbBaseError, OrgId, Tso};
 use anydb_kv::KvClient;
 use anydb_net::Shutdown;
-use anydb_tenant::parse_acl_doc_key;
+use anydb_org::parse_acl_doc_key;
 use anydb_valkey_server::{
   CdcBatch, CdcDrainOutcome, CdcRow, CdcRowFeed, DATA_CDC_RANGE_LI, PhysScope, TiKvClient,
   ValkeyCdcHandle, consume_cdc_row_feed, meta_cdc_range,
@@ -54,14 +54,11 @@ enum FeedScope {
   /// Whole data keyspace tap feeding outbound PSYNC streams.
   Repl,
   /// Metadata rows of one physical database that holds a blocked consumer.
-  Meta {
-    tenant_id: TenantId,
-    scope: PhysScope,
-  },
+  Meta { org_id: OrgId, scope: PhysScope },
 }
 
-/// Tenant and physical scope of one metadata feed.
-type MetaScope = (TenantId, PhysScope);
+/// Org and physical scope of one metadata feed.
+type MetaScope = (OrgId, PhysScope);
 
 /// One open metadata feed and its idle debounce counter.
 struct MetaFeedSlot {
@@ -76,7 +73,7 @@ struct MetaFeedSlot {
 /// The keyspace-level CDC constructor only offers the whole sys-meta range, so
 /// the projector narrows it to the two domains a Valkey core actually applies:
 /// a cancel signal matched by the local node prefix, and a runtime ACL
-/// document by its tenant key layout. Precise per-domain sys ranges are an
+/// document by its org key layout. Precise per-domain sys ranges are an
 /// engine-side seam and would remove this predicate entirely.
 fn is_control_change(node_id: u64, key: &[u8]) -> bool {
   decode_cancel_signal_tail(node_id, key).is_ok()
@@ -167,7 +164,7 @@ fn open_feed(
       cluster.open_key_range_cdc(EngineKind::Valkey, Tso::new(start_ts), begin, end)
     }
     // The outbound PSYNC tap watches every logical data row; the projector of
-    // each exported scope drops the rows that belong to another tenant or
+    // each exported scope drops the rows that belong to another org or
     // database.
     FeedScope::Repl => cluster.open_key_range_cdc(
       EngineKind::Valkey,
@@ -175,8 +172,8 @@ fn open_feed(
       Vec::new(),
       vec![0xFF],
     ),
-    FeedScope::Meta { tenant_id, scope } => {
-      let (begin, end) = meta_cdc_range(tenant_id, scope);
+    FeedScope::Meta { org_id, scope } => {
+      let (begin, end) = meta_cdc_range(org_id, scope);
       cluster.open_key_range_cdc(EngineKind::Valkey, Tso::new(start_ts), begin, end)
     }
   }
@@ -244,9 +241,9 @@ fn spawn_feed_task(
       // A metadata feed opened after a waiter parked may start above the commit
       // that waiter missed, so one explicit wake makes every parked consumer
       // of the scope recheck before the feed starts delivering.
-      if let FeedScope::Meta { tenant_id, scope } = scope {
+      if let FeedScope::Meta { org_id, scope } = scope {
         for handle in handle_li.iter() {
-          handle.wake_scope(tenant_id, scope);
+          handle.wake_scope(org_id, scope);
         }
       }
       let progressed = match consume_cdc_row_feed(
@@ -342,7 +339,7 @@ fn spawn_meta_coordinator(
         if opened_li.iter().any(|(held, _)| held == key) {
           continue;
         }
-        let (tenant_id, scope) = *key;
+        let (org_id, scope) = *key;
         let Some(start_ts) = current_tso(&cluster, &stop).await else {
           return;
         };
@@ -356,7 +353,7 @@ fn spawn_meta_coordinator(
         ));
         spawn_feed_task(
           Rc::clone(&cluster),
-          FeedScope::Meta { tenant_id, scope },
+          FeedScope::Meta { org_id, scope },
           Rc::clone(&handle_li),
           node_id,
           &child,

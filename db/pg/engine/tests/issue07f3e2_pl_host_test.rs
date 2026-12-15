@@ -14,7 +14,7 @@ use std::rc::Rc;
 use anydb_base::{EngineKind, Oid, TimeoutBudget, TimeoutCeiling};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_kv_mock::MockTiKvClient;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgTenantAuth};
+use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgOrgAuth};
 use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -25,8 +25,8 @@ use support::SimEngine;
 type TestResult = Result<(), String>;
 
 async fn login(
-  auth: &PgTenantAuth<MockTiKvClient>,
-  tenant: &str,
+  auth: &PgOrgAuth<MockTiKvClient>,
+  org: &str,
   role: &str,
   db: &str,
 ) -> Result<SessionIdentity, String> {
@@ -35,10 +35,10 @@ async fn login(
     engine: EngineKind::Pg,
     role_name: role,
     database_name: db,
-    tenant_hint: Some(tenant),
+    org_hint: Some(org),
     sni_host: None,
     is_tls: false,
-    default_tenant: Some(tenant),
+    default_org: Some(org),
   };
   auth
     .resolve_auth(&req, TimeoutBudget::empty(), &abort.token())
@@ -49,16 +49,16 @@ async fn login(
 
 struct Fixture {
   engine: Rc<EngineCtx<MockTiKvClient>>,
-  auth: PgTenantAuth<MockTiKvClient>,
+  auth: PgOrgAuth<MockTiKvClient>,
   admin: EmbedSqlSession<MockTiKvClient>,
   db_id: anydb_base::DatabaseId,
-  tenant_id: anydb_base::TenantId,
+  org_id: anydb_base::OrgId,
 }
 
 async fn build() -> Result<Fixture, String> {
   let cfg = AnyDbConfig::default();
   let engine = Rc::new(support::mock_engine(&cfg).map_err(|e| e.to_string())?);
-  let (tenant, db, ..) = engine
+  let (org, db, ..) = engine
     .seed(
       "review07f3e2",
       "main_db",
@@ -68,14 +68,14 @@ async fn build() -> Result<Fixture, String> {
     .await
     .map_err(|e| e.to_string())?;
   let auth =
-    PgTenantAuth::new(Rc::clone(&engine), 0, Some("review07f3e2")).map_err(|e| e.to_string())?;
+    PgOrgAuth::new(Rc::clone(&engine), 0, Some("review07f3e2")).map_err(|e| e.to_string())?;
   let admin_id = login(&auth, "review07f3e2", "admin", "main_db").await?;
   Ok(Fixture {
     engine: Rc::clone(&engine),
     auth,
     admin: EmbedSqlSession::new(engine, admin_id),
     db_id: db.db_id,
-    tenant_id: tenant.tenant_id,
+    org_id: org.org_id,
   })
 }
 
@@ -243,8 +243,8 @@ fn security_definer_persists_real_owner_and_blocks_schema_create() -> TestResult
     // even if schema ownership later transfers to `admin`.
     exec_all(&mut admin, "ALTER SCHEMA alice_s OWNER TO admin;").await?;
     let node_b = Rc::new(f.engine.clone_core(&cfg).map_err(|e| e.to_string())?);
-    node_b.mark_db_stale(f.tenant_id, f.db_id, 0, None);
-    node_b.ensure_db_loaded(f.tenant_id, f.db_id, TimeoutBudget::empty()).await
+    node_b.mark_db_stale(f.org_id, f.db_id, 0, None);
+    node_b.ensure_db_loaded(f.org_id, f.db_id, TimeoutBudget::empty()).await
       .map_err(|e| e.to_string())?;
     let mut bob_b = EmbedSqlSession::new(node_b, bob_id);
     assert_eq!(

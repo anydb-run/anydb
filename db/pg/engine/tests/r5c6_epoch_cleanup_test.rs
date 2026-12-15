@@ -66,13 +66,12 @@ fn pg_catalog_store_advances_epoch_monotonically_without_scan() -> TestResult {
     let cfg = AnyDbConfig::default();
     let engine = Rc::new(support::mock_engine(&cfg)?);
     let cluster = engine.sim_cluster().ok_or("missing mock cluster")?;
-    let (tenant, db, role) = engine
+    let (org, db, role) = engine
       .seed("r5c6_t", "r5c6_db", "admin", TimeoutCeiling::default())
       .await?;
-    let tenant_id = tenant.tenant_id;
+    let org_id = org.org_id;
     let db_id = db.db_id;
-    let mut session =
-      EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(tenant, db, role).identity);
+    let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, db, role).identity);
 
     exec(
       &mut session,
@@ -83,7 +82,7 @@ fn pg_catalog_store_advances_epoch_monotonically_without_scan() -> TestResult {
     let epoch_after_table = read_epoch(&engine, &schema_epoch_key()).await?;
     assert!(epoch_after_table >= 1);
     assert_eq!(
-      read_epoch(&engine, &schema_ver_key(tenant_id.get(), db_id.get())).await?,
+      read_epoch(&engine, &schema_ver_key(org_id.get(), db_id.get())).await?,
       epoch_after_table
     );
 
@@ -124,7 +123,7 @@ fn pg_catalog_store_rejects_missing_global_epoch_without_scan() -> TestResult {
     let cfg = AnyDbConfig::default();
     let engine = Rc::new(support::mock_engine(&cfg)?);
     let cluster = engine.sim_cluster().ok_or("missing mock cluster")?;
-    let (tenant, db, role) = engine
+    let (org, db, role) = engine
       .seed(
         "r5c6_err",
         "r5c6_err_db",
@@ -132,10 +131,9 @@ fn pg_catalog_store_rejects_missing_global_epoch_without_scan() -> TestResult {
         TimeoutCeiling::default(),
       )
       .await?;
-    let tenant_id = tenant.tenant_id;
+    let org_id = org.org_id;
     let db_id = db.db_id;
-    let mut session =
-      EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(tenant, db, role).identity);
+    let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, db, role).identity);
 
     exec(
       &mut session,
@@ -150,7 +148,7 @@ fn pg_catalog_store_rejects_missing_global_epoch_without_scan() -> TestResult {
         .probe()
         .kv
         .get_raw(
-          &schema_ver_key(tenant_id.get(), db_id.get()),
+          &schema_ver_key(org_id.get(), db_id.get()),
           TimeoutBudget::empty()
         )
         .await?

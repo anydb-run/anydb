@@ -1,7 +1,7 @@
 //! Durable per-table scheduler lock.
 //!
 //! A DDL job only excludes another job that touches the same
-//! `(tenant, database, table)`. The lock row lives beside the job queue in the
+//! `(org, database, table)`. The lock row lives beside the job queue in the
 //! `SYS_DDL_JOB` table and carries the holder nonce, a monotonic epoch and a PD
 //! TSO expiry, so a crashed holder is taken over after the TTL without blocking
 //! any unrelated table.
@@ -108,7 +108,7 @@ impl TableLock {
 /// One table-scoped scheduler lease.
 pub struct TableLease<'a, B: KvClient> {
   queue: &'a DdlQueue<B>,
-  tenant_id: u64,
+  org_id: u64,
   db_id: u64,
   table_id: u64,
   shard: u16,
@@ -116,10 +116,10 @@ pub struct TableLease<'a, B: KvClient> {
 }
 
 impl<B: KvClient> TableLease<'_, B> {
-  /// Locked tenant.
+  /// Locked org.
   #[inline]
-  pub const fn tenant_id(&self) -> u64 {
-    self.tenant_id
+  pub const fn org_id(&self) -> u64 {
+    self.org_id
   }
 
   /// Locked database.
@@ -192,7 +192,7 @@ impl<B: KvClient> Drop for TableLease<'_, B> {
       .queue
       .table_busy
       .borrow_mut()
-      .remove(&(self.tenant_id, self.db_id, self.table_id));
+      .remove(&(self.org_id, self.db_id, self.table_id));
   }
 }
 
@@ -201,16 +201,16 @@ impl<B: KvClient> DdlQueue<B> {
   ///
   /// A live lock owned by another process is never stolen; an expired lock is
   /// fenced with the current PD TSO physical millisecond. Different tables and
-  /// different tenants always acquire independently. A transport failure is
+  /// different orgs always acquire independently. A transport failure is
   /// surfaced instead of being reported as contention.
   pub async fn try_table_lease(
     &self,
-    tenant_id: u64,
+    org_id: u64,
     db_id: u64,
     table_id: u64,
     budget: TimeoutBudget,
   ) -> Result<Option<TableLease<'_, B>>> {
-    let slot = (tenant_id, db_id, table_id);
+    let slot = (org_id, db_id, table_id);
     let Some(guard) = TableBusyGuard::acquire(self, slot) else {
       return Ok(None);
     };
@@ -219,10 +219,10 @@ impl<B: KvClient> DdlQueue<B> {
         guard.disarm();
         Ok(Some(TableLease {
           queue: self,
-          tenant_id,
+          org_id,
           db_id,
           table_id,
-          shard: self.shard_of(tenant_id),
+          shard: self.shard_of(org_id),
           lease_epoch,
         }))
       }
@@ -239,7 +239,7 @@ impl<B: KvClient> DdlQueue<B> {
     if !eq(lease.queue, self) {
       return Err(Error::LeaseLost);
     }
-    let key = table_lock_key(lease.tenant_id, lease.db_id, lease.table_id);
+    let key = table_lock_key(lease.org_id, lease.db_id, lease.table_id);
     let ts = self.backend.tso().await?;
     let Some(current) = self.read_table_lock(&key, ts, budget).await? else {
       return Ok(());
@@ -336,7 +336,7 @@ impl<B: KvClient> DdlQueue<B> {
     if !eq(lease.queue, self) {
       return Err(Error::LeaseLost);
     }
-    let key = table_lock_key(lease.tenant_id, lease.db_id, lease.table_id);
+    let key = table_lock_key(lease.org_id, lease.db_id, lease.table_id);
     let now_ms = tso_physical_ms(ts);
     let Some(current) = self.read_table_lock(&key, ts, budget).await? else {
       return Err(Error::LeaseLost);
@@ -367,7 +367,7 @@ impl<B: KvClient> DdlQueue<B> {
     if !eq(lease.queue, self) {
       return Err(Error::LeaseLost);
     }
-    let key = table_lock_key(lease.tenant_id, lease.db_id, lease.table_id);
+    let key = table_lock_key(lease.org_id, lease.db_id, lease.table_id);
     let ts = self.backend.tso().await?;
     let Some(current) = self.read_table_lock(&key, ts, budget).await? else {
       return Err(Error::LeaseLost);
@@ -383,7 +383,7 @@ impl<B: KvClient> DdlQueue<B> {
     if !eq(lease.queue, self) {
       return Err(Error::LeaseLost);
     }
-    let key = table_lock_key(lease.tenant_id, lease.db_id, lease.table_id);
+    let key = table_lock_key(lease.org_id, lease.db_id, lease.table_id);
     let ts = self.backend.tso().await?;
     let now_ms = tso_physical_ms(ts);
     let Some(current) = self.read_table_lock(&key, ts, budget).await? else {

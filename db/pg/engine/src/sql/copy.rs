@@ -80,7 +80,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
         stale_schema: Cell::new(false),
         listening_channel_li: self.engine.tier2.listening_channel_li(
           self.env.tier2_id,
-          self.identity.auth.tenant_id,
+          self.identity.auth.org_id,
           self.identity.auth.db_id,
         ),
         tier2_id: self.env.tier2_id,
@@ -111,7 +111,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
           let committed = self.txn.notify_buf.commit();
           self.engine.tier2.deliver_from(
             u32::try_from(self.backend_pid()).unwrap_or(0),
-            self.identity.auth.tenant_id,
+            self.identity.auth.org_id,
             self.identity.auth.db_id,
             &committed,
           );
@@ -158,7 +158,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       let committed = self.txn.notify_buf.commit();
       self.engine.tier2.deliver_from(
         u32::try_from(self.backend_pid()).unwrap_or(0),
-        self.identity.auth.tenant_id,
+        self.identity.auth.org_id,
         self.identity.auth.db_id,
         &committed,
       );

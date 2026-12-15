@@ -1,6 +1,6 @@
 //! Cluster catalog scan tests: triggers, replication and typed columns.
 
-use anydb_base::{DatabaseId, Datum, OwnedDatum, SqlType, TenantId};
+use anydb_base::{DatabaseId, Datum, OrgId, OwnedDatum, SqlType};
 use anydb_pg_binder::SchemaSnapshotExt;
 use anydb_plan::SchemaSnapshot;
 use anydb_sysview::{
@@ -92,7 +92,7 @@ fn replication_catalog_surfaces_user_trigger_and_slot_rows() {
   assert_eq!(trigger_li[0][tgname].as_text(), Some("orders_audit"));
   assert_eq!(trigger_li[0][tgtype].as_i64(), Some(23));
   let deparse = source
-    .trigger_by_oid(TenantId::new(1), DatabaseId::new(1), 9001)
+    .trigger_by_oid(OrgId::new(1), DatabaseId::new(1), 9001)
     .expect("deparse trigger");
   assert_eq!(deparse.function, "public.audit()");
 
@@ -193,7 +193,7 @@ fn timestamp_date_bytea_and_oid_columns_are_schema_typed() {
   let mut billing_ctx = ctx.clone();
   billing_ctx.usage = UsageSnapshot {
     current_li: vec![UsageCounter {
-      tenant_id: TenantId::new(1),
+      org_id: OrgId::new(1),
       db_id: DatabaseId::new(1),
       storage_byte: 10,
       last_rollup_ts: billing_ctx.now_ts - 5,
@@ -219,7 +219,7 @@ fn timestamp_date_bytea_and_oid_columns_are_schema_typed() {
   let trigger_source = source.clone().with_trigger_li(vec![TriggerMeta {
     oid: 9001,
     table_oid: source
-      .table_at(TenantId::new(1), DatabaseId::new(1), 0)
+      .table_at(OrgId::new(1), DatabaseId::new(1), 0)
       .expect("table")
       .meta
       .pg_oid,

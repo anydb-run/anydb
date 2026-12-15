@@ -29,7 +29,7 @@ pub(super) fn compile_index_expr_bytes<B: KvClient>(
     .catalog
     .dir
     .borrow()
-    .schema_by_id(auth.tenant_id, auth.db_id, table.schema_id)
+    .schema_by_id(auth.org_id, auth.db_id, table.schema_id)
     .map_or_else(|| String::from("public"), |schema| schema.name.to_string());
   let sql = format!(
     "SELECT ({expr_sql}) FROM {}.{}",
@@ -37,7 +37,7 @@ pub(super) fn compile_index_expr_bytes<B: KvClient>(
     quote_ident(table.name.as_str())
   );
   let bind_ctx = BindContext::new(
-    auth.tenant_id,
+    auth.org_id,
     auth.db_id,
     auth.db_name.as_str(),
     auth.role_name.as_str(),

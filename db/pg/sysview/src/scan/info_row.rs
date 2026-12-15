@@ -77,7 +77,7 @@ pub(super) fn info_referential_row<S: MetaSource>(
     .as_ref()
     .and_then(|name| {
       let mut index = 0;
-      while let Some(candidate) = source.schema_at(scope.tenant, scope.db, index) {
+      while let Some(candidate) = source.schema_at(scope.org, scope.db, index) {
         if candidate.name.as_str().eq_ignore_ascii_case(name.as_str()) {
           return Some(candidate.schema_id);
         }
@@ -87,7 +87,7 @@ pub(super) fn info_referential_row<S: MetaSource>(
     })
     .unwrap_or(table.meta.schema_id);
   let ref_table =
-    source.table_by_name(scope.tenant, scope.db, ref_schema_id, fk.ref_table.as_str())?;
+    source.table_by_name(scope.org, scope.db, ref_schema_id, fk.ref_table.as_str())?;
   let ref_schema = schema_name_for(source, scope, ref_schema_id);
   let unique = ref_table
     .meta
@@ -122,7 +122,7 @@ pub(super) fn info_referential_row<S: MetaSource>(
 
 pub(super) fn schema_name_by_pg_oid<S: MetaSource>(source: &S, scope: Scope, oid: u32) -> String {
   let mut index = 0;
-  while let Some(schema) = source.schema_at(scope.tenant, scope.db, index) {
+  while let Some(schema) = source.schema_at(scope.org, scope.db, index) {
     if schema_pg_oid(schema.schema_id) == oid {
       return schema.name.to_string();
     }
@@ -292,7 +292,7 @@ pub(super) fn table_oid_by_name<S: MetaSource>(
   name: &str,
 ) -> u32 {
   let mut index = 0;
-  while let Some(table) = source.table_at(scope.tenant, scope.db, index) {
+  while let Some(table) = source.table_at(scope.org, scope.db, index) {
     if table.meta.name.as_str() == name
       && schema_name_for(source, scope, table.meta.schema_id) == schema
     {
@@ -307,7 +307,7 @@ pub(super) fn table_oid_by_name<S: MetaSource>(
 pub(super) fn publication_row_li<S: MetaSource>(source: &S, scope_li: &[Scope]) -> Vec<Row> {
   let mut row_li = Vec::new();
   for &scope in scope_li {
-    for publication in source.publication_li(scope.tenant, scope.db) {
+    for publication in source.publication_li(scope.org, scope.db) {
       row_li.push(vec![
         datum::oid(publication.oid),
         datum::text(publication.name),
@@ -329,10 +329,10 @@ pub(super) fn publication_row_li<S: MetaSource>(source: &S, scope_li: &[Scope]) 
 pub(super) fn publication_table_row_li<S: MetaSource>(source: &S, scope_li: &[Scope]) -> Vec<Row> {
   let mut row_li = Vec::new();
   for &scope in scope_li {
-    for publication in source.publication_li(scope.tenant, scope.db) {
+    for publication in source.publication_li(scope.org, scope.db) {
       if publication.all_tables {
         let mut table_index = 0;
-        while let Some(table) = source.table_at(scope.tenant, scope.db, table_index) {
+        while let Some(table) = source.table_at(scope.org, scope.db, table_index) {
           row_li.push(vec![
             datum::text(publication.name.as_str()),
             datum::text(schema_name_for(source, scope, table.meta.schema_id)),
@@ -370,7 +370,7 @@ pub(super) fn publication_table_row_li<S: MetaSource>(source: &S, scope_li: &[Sc
 pub(super) fn publication_rel_row_li<S: MetaSource>(source: &S, scope_li: &[Scope]) -> Vec<Row> {
   let mut row_li = Vec::new();
   for &scope in scope_li {
-    for publication in source.publication_li(scope.tenant, scope.db) {
+    for publication in source.publication_li(scope.org, scope.db) {
       for (slot, table) in publication.table_li.iter().enumerate() {
         row_li.push(vec![
           datum::oid(
@@ -395,7 +395,7 @@ pub(super) fn subscription_row_li<S: MetaSource>(source: &S, scope_li: &[Scope])
   let mut row_li = Vec::new();
   for &scope in scope_li {
     let datoid = database_oid(source, scope);
-    for subscription in source.subscription_li(scope.tenant, scope.db) {
+    for subscription in source.subscription_li(scope.org, scope.db) {
       row_li.push(vec![
         datum::oid(subscription.oid),
         datum::oid(datoid),
@@ -428,8 +428,8 @@ pub(super) fn subscription_row_li<S: MetaSource>(source: &S, scope_li: &[Scope])
 pub(super) fn subscription_rel_row_li<S: MetaSource>(source: &S, scope_li: &[Scope]) -> Vec<Row> {
   let mut row_li = Vec::new();
   for &scope in scope_li {
-    for subscription in source.subscription_li(scope.tenant, scope.db) {
-      for publication in source.publication_li(scope.tenant, scope.db) {
+    for subscription in source.subscription_li(scope.org, scope.db) {
+      for publication in source.publication_li(scope.org, scope.db) {
         if !subscription
           .pub_li
           .iter()
@@ -439,7 +439,7 @@ pub(super) fn subscription_rel_row_li<S: MetaSource>(source: &S, scope_li: &[Sco
         }
         if publication.all_tables {
           let mut table_index = 0;
-          while let Some(table) = source.table_at(scope.tenant, scope.db, table_index) {
+          while let Some(table) = source.table_at(scope.org, scope.db, table_index) {
             row_li.push(vec![
               datum::oid(subscription.oid),
               datum::oid(table.meta.pg_oid),
@@ -477,7 +477,7 @@ pub(super) fn replication_slot_row_li<S: MetaSource>(
   let mut row_li = Vec::new();
   for &scope in scope_li {
     let datoid = database_oid(source, scope);
-    for slot in source.replication_slot_li(scope.tenant, scope.db) {
+    for slot in source.replication_slot_li(scope.org, scope.db) {
       row_li.push(vec![
         datum::text(slot.name.as_str()),
         datum::text(slot.plugin.as_str()),

@@ -539,7 +539,7 @@ async fn concurrent_deluser_and_setuser_leave_one_consistent_state() -> TestResu
   );
   sleep(Duration::from_millis(50)).await;
 
-  // Both writers serialize on the tenant ACL guard, so the batch delete and
+  // Both writers serialize on the org ACL guard, so the batch delete and
   // the clause merge cannot interleave inside one document set.
   let (del_res, set_res) = join2(
     call_tcp(&mut a, &mut a_buf, &[b"ACL", b"DELUSER", b"race_user"]),

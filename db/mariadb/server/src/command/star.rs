@@ -63,7 +63,7 @@ fn star_column_cnt<B: KvClient>(session: &MariaDbSession<B>, core: &SelectCore) 
     .as_ref()
     .ok_or_else(|| Error::from(SqlErr::internal("storage engine is unavailable")))?;
   let db = engine
-    .database(session.identity.tenant_id, db_name)
+    .database(session.identity.org_id, db_name)
     .ok_or_else(|| {
       Error::from(SqlErr::new(
         1049,

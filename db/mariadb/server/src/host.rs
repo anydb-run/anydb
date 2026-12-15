@@ -9,15 +9,15 @@ use core::str::from_utf8;
 use anydb_mariadb_proto::buf::{Reader, read_lenenc_int};
 pub use anydb_mariadb_sysview::host_match;
 
-/// Key of the tenant connection attribute used by every protocol front end.
-pub const TENANT_ATTR: &str = "_tenant";
+/// Key of the org connection attribute used by every protocol front end.
+pub const ORG_ATTR: &str = "_org";
 
 /// Reads one connection attribute value out of the raw `CLIENT_CONNECT_ATTRS`
 /// payload.
 ///
 /// The payload is a sequence of length-encoded key/value string pairs. A
 /// malformed length or a missing key yields `None`, so a corrupt attribute
-/// blob can never route a login to a tenant.
+/// blob can never route a login to an org.
 #[must_use]
 pub fn connect_attr<'a>(raw: &'a [u8], key: &str) -> Option<&'a str> {
   let mut r = Reader::new(raw);

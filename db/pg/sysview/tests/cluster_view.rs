@@ -3,7 +3,7 @@
 use core::cell::RefCell;
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, OwnedDatum, TenantId};
+use anydb_base::{DatabaseId, OrgId, OwnedDatum};
 use anydb_sql_dialect::SysViewProviderSpi;
 use anydb_sysview::{
   ActivityMeta, BackendSignalKind, Lookup, PgSysCatalog, ReplicationMeta, SnapshotSource,
@@ -14,9 +14,9 @@ mod common;
 
 use common::*;
 
-fn activity(tenant: u64, db: u64, pid: i32, user: &str) -> ActivityMeta {
+fn activity(org: u64, db: u64, pid: i32, user: &str) -> ActivityMeta {
   ActivityMeta {
-    tenant_id: TenantId::new(tenant),
+    org_id: OrgId::new(org),
     db_id: DatabaseId::new(db),
     datid: db as u32,
     datname: format!("db{db}"),
@@ -43,9 +43,9 @@ fn activity(tenant: u64, db: u64, pid: i32, user: &str) -> ActivityMeta {
   }
 }
 
-fn replication(tenant: u64, pid: i32) -> ReplicationMeta {
+fn replication(org: u64, pid: i32) -> ReplicationMeta {
   ReplicationMeta {
-    tenant_id: TenantId::new(tenant),
+    org_id: OrgId::new(org),
     pid,
     usesysid: 10,
     usename: String::from("alice"),
@@ -159,7 +159,7 @@ fn pg_stat_replication_is_empty_without_sender() {
 }
 
 #[test]
-fn backend_signal_checks_tenant_and_role_evidence() {
+fn backend_signal_checks_org_and_role_evidence() {
   let (source, ctx) = setup();
   let log = Rc::new(RefCell::new(Vec::new()));
   let source = source
@@ -175,7 +175,7 @@ fn backend_signal_checks_tenant_and_role_evidence() {
   let signal_li = log.borrow();
   assert_eq!(signal_li.len(), 1);
   assert_eq!(signal_li[0].pid, 5000);
-  assert_eq!(signal_li[0].tenant_id, TenantId::new(1));
+  assert_eq!(signal_li[0].org_id, OrgId::new(1));
   assert_eq!(signal_li[0].kind, BackendSignalKind::Cancel);
 }
 
@@ -189,13 +189,13 @@ fn self_pid_signal_is_delegated_to_the_source() {
   let signal_li = log.borrow();
   assert_eq!(signal_li.len(), 1);
   assert_eq!(signal_li[0].pid, ctx.backend_pid);
-  assert_eq!(signal_li[0].tenant_id, TenantId::new(1));
+  assert_eq!(signal_li[0].org_id, OrgId::new(1));
   assert_eq!(signal_li[0].db_id, DatabaseId::new(1));
   assert_eq!(signal_li[0].kind, BackendSignalKind::Cancel);
 }
 
 #[test]
-fn cluster_superuser_signals_any_tenant() {
+fn cluster_superuser_signals_any_org() {
   let (source, _) = setup();
   let log = Rc::new(RefCell::new(Vec::new()));
   let source = source

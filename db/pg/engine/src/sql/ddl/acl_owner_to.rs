@@ -33,7 +33,7 @@ pub(super) async fn exec_alter_schema_owner<B: KvClient>(
     .catalog
     .dir
     .borrow()
-    .schema(auth.tenant_id, auth.db_id, schema_name)
+    .schema(auth.org_id, auth.db_id, schema_name)
     .cloned()
     .ok_or_else(|| PgDiag::new("3F000", format!("schema \"{schema_name}\" does not exist")))?;
   if !auth.is_superuser && schema.owner_role_id != auth.role_id {
@@ -43,14 +43,14 @@ pub(super) async fn exec_alter_schema_owner<B: KvClient>(
     ));
   }
   schema.owner_role_id = new_owner;
-  catalog_store::persist_schema_row(&engine.catalog.kv, auth.tenant_id, &schema, budget)
+  catalog_store::persist_schema_row(&engine.catalog.kv, auth.org_id, &schema, budget)
     .await
     .map_err(store_diag)?;
   engine
     .catalog
     .dir
     .borrow_mut()
-    .insert_schema(auth.tenant_id, schema);
+    .insert_schema(auth.org_id, schema);
   Ok(())
 }
 
@@ -71,7 +71,7 @@ pub(super) async fn exec_alter_table_owner<B: KvClient>(
     .catalog
     .dir
     .borrow()
-    .table_in(auth.tenant_id, auth.db_id, schema_id, table_name)
+    .table_in(auth.org_id, auth.db_id, schema_id, table_name)
     .cloned()
   else {
     return Err(pg_error(
@@ -90,10 +90,10 @@ pub(super) async fn exec_alter_table_owner<B: KvClient>(
   let part_entry =
     engine
       .tier2
-      .part_snapshot_for_table(auth.tenant_id, auth.db_id, embed.meta.table_id.get());
+      .part_snapshot_for_table(auth.org_id, auth.db_id, embed.meta.table_id.get());
   engine
     .persist_table_meta_with_part(
-      auth.tenant_id,
+      auth.org_id,
       auth.db_id,
       &embed.meta,
       part_entry.as_ref(),
@@ -106,7 +106,7 @@ pub(super) async fn exec_alter_table_owner<B: KvClient>(
       .catalog
       .dir
       .borrow_mut()
-      .table_mut_in(auth.tenant_id, auth.db_id, schema_id, table_name)
+      .table_mut_in(auth.org_id, auth.db_id, schema_id, table_name)
   {
     slot.meta = embed.meta;
   }
@@ -140,7 +140,7 @@ pub(super) async fn exec_alter_obj_owner<B: KvClient>(
   } else {
     let current_owner = effective_obj_owner(
       engine,
-      auth.tenant_id,
+      auth.org_id,
       auth.db_id,
       target.kind,
       target.obj_id,
@@ -172,21 +172,19 @@ pub(super) async fn persist_non_table_owner<B: KvClient>(
   };
   catalog_store::persist_obj_owner(
     &engine.catalog.kv,
-    auth.tenant_id,
+    auth.org_id,
     auth.db_id,
     &payload,
     budget,
   )
   .await
   .map_err(store_diag)?;
-  engine.catalog.acl.borrow_mut().set_obj_owner(
-    auth.tenant_id,
-    auth.db_id,
-    kind,
-    obj_id,
-    new_owner,
-  );
-  engine.bump_catalog_epoch(auth.tenant_id, auth.db_id, None);
+  engine
+    .catalog
+    .acl
+    .borrow_mut()
+    .set_obj_owner(auth.org_id, auth.db_id, kind, obj_id, new_owner);
+  engine.bump_catalog_epoch(auth.org_id, auth.db_id, None);
   Ok(())
 }
 
@@ -200,7 +198,7 @@ pub(super) async fn purge_obj_acl_and_owner<B: KvClient>(
 ) {
   let _ = catalog_store::delete_obj_acl(
     &engine.catalog.kv,
-    auth.tenant_id,
+    auth.org_id,
     auth.db_id,
     kind,
     obj_id,
@@ -209,7 +207,7 @@ pub(super) async fn purge_obj_acl_and_owner<B: KvClient>(
   .await;
   let _ = catalog_store::delete_obj_owner(
     &engine.catalog.kv,
-    auth.tenant_id,
+    auth.org_id,
     auth.db_id,
     kind,
     obj_id,
@@ -217,8 +215,8 @@ pub(super) async fn purge_obj_acl_and_owner<B: KvClient>(
   )
   .await;
   let mut acl = engine.catalog.acl.borrow_mut();
-  acl.drop_obj_acl(auth.tenant_id, auth.db_id, kind, obj_id);
-  acl.drop_obj_owner(auth.tenant_id, auth.db_id, kind, obj_id);
+  acl.drop_obj_acl(auth.org_id, auth.db_id, kind, obj_id);
+  acl.drop_obj_owner(auth.org_id, auth.db_id, kind, obj_id);
 }
 
 async fn transfer_backing_table_owner<B: KvClient>(
@@ -232,7 +230,7 @@ async fn transfer_backing_table_owner<B: KvClient>(
     .catalog
     .dir
     .borrow()
-    .table_by_id(auth.tenant_id, auth.db_id, table_id)
+    .table_by_id(auth.org_id, auth.db_id, table_id)
     .map(|entry| {
       (
         entry.meta.schema_id,
@@ -252,7 +250,7 @@ async fn transfer_backing_table_owner<B: KvClient>(
     .catalog
     .dir
     .borrow()
-    .table_in(auth.tenant_id, auth.db_id, schema_id, &table_name)
+    .table_in(auth.org_id, auth.db_id, schema_id, &table_name)
     .cloned()
     .ok_or_else(|| {
       PgDiag::new(
@@ -262,7 +260,7 @@ async fn transfer_backing_table_owner<B: KvClient>(
     })?;
   embed.meta.owner = new_owner;
   engine
-    .persist_table_meta_with_part(auth.tenant_id, auth.db_id, &embed.meta, None, budget)
+    .persist_table_meta_with_part(auth.org_id, auth.db_id, &embed.meta, None, budget)
     .await
     .map_err(store_diag)?;
   if let Some(slot) =
@@ -270,7 +268,7 @@ async fn transfer_backing_table_owner<B: KvClient>(
       .catalog
       .dir
       .borrow_mut()
-      .table_mut_in(auth.tenant_id, auth.db_id, schema_id, &table_name)
+      .table_mut_in(auth.org_id, auth.db_id, schema_id, &table_name)
   {
     slot.meta = embed.meta;
   }
@@ -330,11 +328,11 @@ async fn exec_routine_owner<B: KvClient>(
   )?;
   let owner = engine
     .tier2
-    .routine_owner_of(auth.tenant_id, auth.db_id, &sig_text);
+    .routine_owner_of(auth.org_id, auth.db_id, &sig_text);
   require_routine_owner(engine, auth, &sig_text, owner, budget).await?;
   let src = engine
     .tier2
-    .routine_src_of(auth.tenant_id, auth.db_id, &sig_text)
+    .routine_src_of(auth.org_id, auth.db_id, &sig_text)
     .ok_or_else(|| {
       PgDiag::new(
         SQLSTATE_INTERNAL_ERROR,
@@ -360,13 +358,7 @@ fn matching_routine_sig<B: KvClient>(
   let hit_li = match qualifier {
     Some(schema) => engine
       .tier2
-      .matching_function_sig_li(
-        auth.tenant_id,
-        auth.db_id,
-        Some(schema),
-        name,
-        Some(arg_ty_li),
-      )
+      .matching_function_sig_li(auth.org_id, auth.db_id, Some(schema), name, Some(arg_ty_li))
       .map_err(|err| pg_error("42725", err))?,
     None => {
       let mut resolved_li = Vec::new();
@@ -380,7 +372,7 @@ fn matching_routine_sig<B: KvClient>(
           .catalog
           .dir
           .borrow()
-          .schema(auth.tenant_id, auth.db_id, candidate)
+          .schema(auth.org_id, auth.db_id, candidate)
           .is_none()
         {
           continue;
@@ -388,7 +380,7 @@ fn matching_routine_sig<B: KvClient>(
         let candidate_li = engine
           .tier2
           .matching_function_sig_li(
-            auth.tenant_id,
+            auth.org_id,
             auth.db_id,
             Some(candidate),
             name,

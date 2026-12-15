@@ -46,11 +46,11 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     // discover it without scanning the user keyspace; a read leaves an empty
     // database at zero cost.
     let is_write = !is_read_only_cmd(name, arg_li);
-    // The reserved system tenant owns no data keyspace; a pre-login command is
-    // rejected by the store with `ZeroTenant` exactly like before.
-    if session.tenant_id().get() != 0 {
+    // The reserved system org owns no data keyspace; a pre-login command is
+    // rejected by the store with `ZeroOrg` exactly like before.
+    if session.org_id().get() != 0 {
       backend
-        .ensure_db(session.tenant_id(), session.db_id, is_write)
+        .ensure_db(session.org_id(), session.db_id, is_write)
         .await?;
     }
     if let Some(reply) = Box::pin(self.exec_lua_cmd(session, name, arg_li, abort)).await {
@@ -67,7 +67,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     };
     let ctx = StoreCtx::new(
       &backend.core,
-      session.tenant_id(),
+      session.org_id(),
       session.db_id,
       &session.policy,
       &self.watch,

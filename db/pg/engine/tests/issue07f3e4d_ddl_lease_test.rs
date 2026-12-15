@@ -80,7 +80,7 @@ fn failed_unique_build_archives_the_job_and_releases_the_lease() -> TestResult {
     let (engine, cluster) = support::engine_parts(&cfg).map_err(|err| err.to_string())?;
     let codec = support::resolve_keyspace(&cluster, &cfg).map_err(|err| err.to_string())?;
     let engine = Rc::new(engine);
-    let (tenant, db, role) = engine
+    let (org, db, role) = engine
       .seed(
         "lease_fail_t",
         "lease_fail_db",
@@ -91,7 +91,7 @@ fn failed_unique_build_archives_the_job_and_releases_the_lease() -> TestResult {
       .map_err(|err| err.to_string())?;
     let mut session = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(tenant.clone(), db, role).identity,
+      auth_lookup(org.clone(), db, role).identity,
     );
 
     exec_all(
@@ -115,7 +115,7 @@ fn failed_unique_build_archives_the_job_and_releases_the_lease() -> TestResult {
     let probe_backend = MockTiKvClient::new(cluster, codec);
     let probe = DdlExecutor::new(probe_backend.clone(), DEFAULT_DDL_SHARD_CNT, 0)
       .map_err(|err| err.to_string())?;
-    let shard = probe.queue().shard_of(tenant.tenant_id.get());
+    let shard = probe.queue().shard_of(org.org_id.get());
     let budget = TimeoutBudget::empty();
     assert!(
       probe

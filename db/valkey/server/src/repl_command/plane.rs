@@ -1,6 +1,6 @@
-//! Per-tenant inbound upstream link plane and its replica applier adapter.
+//! Per-org inbound upstream link plane and its replica applier adapter.
 //!
-//! [`ReplPlane`] keeps one configured upstream per tenant together with the
+//! [`ReplPlane`] keeps one configured upstream per org together with the
 //! durable checkpoint of its last link, and [`UpstreamApply`] mirrors the live
 //! handshake state into the shared cells [`ROLE` and `INFO`] read.
 
@@ -11,7 +11,7 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{TenantId, Tso};
+use anydb_base::{OrgId, Tso};
 use anydb_kv::{GcPd, KvClient};
 use anydb_valkey_repl::{
   REPL_ID_LEN, ReplPos, ReplicaAction, ReplicaApply, ReplicaState, Result as ReplResult,
@@ -20,11 +20,7 @@ use anydb_valkey_repl::{
 use anydb_valkey_store::ReadTsGuard;
 use hio::sync::AbortSource;
 
-use crate::{
-  backend::ValkeyBackend,
-  error::Result,
-  repl_parse::repl_error,
-};
+use crate::{backend::ValkeyBackend, error::Result, repl_parse::repl_error};
 
 /// Identifier reported before the primary hands out a real one.
 pub(crate) const ZERO_REPL_ID: &str = "0000000000000000000000000000000000000000";
@@ -43,7 +39,7 @@ pub(crate) const REPLICA_DIAL_WAIT: Duration = Duration::from_secs(5);
 /// merely closes the usual CDC latency window; a full resync never blocks.
 pub(crate) const RESOLVE_WAIT: Duration = Duration::from_secs(1);
 
-/// One configured upstream link of a single tenant.
+/// One configured upstream link of a single org.
 #[derive(Debug)]
 pub(crate) struct Upstream {
   /// Upstream host name or numeric address.
@@ -98,15 +94,15 @@ impl Upstream {
   }
 }
 
-/// Per-tenant replication plane of one server core.
+/// Per-org replication plane of one server core.
 #[derive(Debug, Default)]
 pub(crate) struct ReplPlane {
-  upstream_map: BTreeMap<TenantId, Upstream>,
-  /// Durable checkpoint of the last link of each tenant.
+  upstream_map: BTreeMap<OrgId, Upstream>,
+  /// Durable checkpoint of the last link of each org.
   ///
   /// `REPLICAOF NO ONE` stops the running task but keeps this position, so a
   /// later link to the same primary can request a partial resynchronization.
-  pub(crate) checkpoint_map: BTreeMap<TenantId, ReplPos>,
+  pub(crate) checkpoint_map: BTreeMap<OrgId, ReplPos>,
 }
 
 impl ReplPlane {
@@ -119,14 +115,14 @@ impl ReplPlane {
     }
   }
 
-  /// Installs one already-started upstream for a tenant.
-  pub(crate) fn set(&mut self, tenant_id: TenantId, upstream: Upstream) {
-    self.upstream_map.insert(tenant_id, upstream);
+  /// Installs one already-started upstream for an org.
+  pub(crate) fn set(&mut self, org_id: OrgId, upstream: Upstream) {
+    self.upstream_map.insert(org_id, upstream);
   }
 
-  /// Stops the upstream of one tenant and keeps its durable checkpoint.
-  pub(crate) fn clear(&mut self, tenant_id: TenantId) -> bool {
-    let Some(upstream) = self.upstream_map.remove(&tenant_id) else {
+  /// Stops the upstream of one org and keeps its durable checkpoint.
+  pub(crate) fn clear(&mut self, org_id: OrgId) -> bool {
+    let Some(upstream) = self.upstream_map.remove(&org_id) else {
       return false;
     };
     upstream.abort.abort();
@@ -135,27 +131,27 @@ impl ReplPlane {
     if is_repl_id(&repl_id) {
       self
         .checkpoint_map
-        .insert(tenant_id, ReplPos::new(repl_id, upstream.offset.get()));
+        .insert(org_id, ReplPos::new(repl_id, upstream.offset.get()));
     }
     true
   }
 
-  /// Durable checkpoint a new link of one tenant resumes from.
+  /// Durable checkpoint a new link of one org resumes from.
   #[inline]
-  pub(crate) fn checkpoint(&self, tenant_id: TenantId) -> Option<ReplPos> {
-    self.checkpoint_map.get(&tenant_id).copied()
+  pub(crate) fn checkpoint(&self, org_id: OrgId) -> Option<ReplPos> {
+    self.checkpoint_map.get(&org_id).copied()
   }
 
-  /// Upstream configured by one tenant.
+  /// Upstream configured by one org.
   #[inline]
-  pub(crate) fn upstream(&self, tenant_id: TenantId) -> Option<&Upstream> {
-    self.upstream_map.get(&tenant_id)
+  pub(crate) fn upstream(&self, org_id: OrgId) -> Option<&Upstream> {
+    self.upstream_map.get(&org_id)
   }
 
-  /// Whether one tenant is configured as a replica.
+  /// Whether one org is configured as a replica.
   #[inline]
-  pub(crate) fn is_replica(&self, tenant_id: TenantId) -> bool {
-    self.upstream_map.contains_key(&tenant_id)
+  pub(crate) fn is_replica(&self, org_id: OrgId) -> bool {
+    self.upstream_map.contains_key(&org_id)
   }
 }
 
@@ -233,7 +229,11 @@ impl ReplBarrierLease {
       .pin_pd_with_ttl(backend.gc_pd(), clamped_ttl_s)
       .await
       .map_err(repl_error)?;
-    let renew_ms = (u64::try_from(clamped_ttl_s).unwrap_or(1).saturating_mul(1_000) / 5).max(50);
+    let renew_ms = (u64::try_from(clamped_ttl_s)
+      .unwrap_or(1)
+      .saturating_mul(1_000)
+      / 5)
+      .max(50);
     Ok(Self {
       barrier,
       _read_guard: read_guard,
@@ -255,7 +255,11 @@ impl ReplBarrierLease {
     if self.last_renew.elapsed() < self.renew_interval {
       return Ok(());
     }
-    self.barrier.renew_pd_with_ttl(pd, self.ttl_s).await.map_err(repl_error)?;
+    self
+      .barrier
+      .renew_pd_with_ttl(pd, self.ttl_s)
+      .await
+      .map_err(repl_error)?;
     self.last_renew = Instant::now();
     Ok(())
   }

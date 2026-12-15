@@ -5,7 +5,7 @@
 //! them on a dedicated auxiliary transaction before the executor marks the
 //! descriptor `Public`.
 
-use anydb_base::{ColId, DatabaseId, IndexId, OwnedDatum, ScopeId, TenantId, TimeoutKind};
+use anydb_base::{ColId, DatabaseId, IndexId, OrgId, OwnedDatum, ScopeId, TimeoutKind};
 use anydb_ddl::{Error as DdlError, GinBackfillHost, GinPage, Result as DdlResult};
 use anydb_fts::{GinConfig, GinDocAlloc, GinDocKey, GinWriteKey, ShardedGin, TiKvGinStore};
 use anydb_fts_core::{TsConfig, TsVector, parse_or_tokenize_vector};
@@ -21,7 +21,7 @@ pub(super) struct EmbedGinCfg {
   pub(super) index_id: u64,
   pub(super) tokenizer: TsConfig,
   pub(super) expression: bool,
-  pub(super) tenant_id: u64,
+  pub(super) org_id: u64,
   pub(super) db_id: u64,
   pub(super) scope_id: Option<ScopeId>,
   pub(super) registrable: bool,
@@ -34,7 +34,7 @@ pub(super) struct EmbedGinHost<'a, A: GinDocAlloc, B: KvClient> {
   engine: &'a EngineCtx<B>,
   gin: ShardedGin,
   alloc: &'a A,
-  tenant_id: u64,
+  org_id: u64,
   db_id: u64,
   col_id: ColId,
   tokenizer: TsConfig,
@@ -53,7 +53,7 @@ impl<'a, A: GinDocAlloc, B: KvClient> EmbedGinHost<'a, A, B> {
       engine,
       gin,
       alloc,
-      tenant_id: cfg.tenant_id,
+      org_id: cfg.org_id,
       db_id: cfg.db_id,
       col_id: cfg.col_id,
       tokenizer: cfg.tokenizer,
@@ -93,7 +93,7 @@ impl<A: GinDocAlloc, B: KvClient> GinBackfillHost for EmbedGinHost<'_, A, B> {
       return Ok(page.row_li.len());
     }
     let write = GinWriteKey::new(
-      GinDocKey::new(TenantId::new(self.tenant_id), DatabaseId::new(self.db_id)),
+      GinDocKey::new(OrgId::new(self.org_id), DatabaseId::new(self.db_id)),
       self.now_ms,
       budget,
     );

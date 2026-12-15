@@ -229,7 +229,7 @@ fn pgadmin_introspection_queries_work_end_to_end() -> TestResult {
     assert_eq!(scalar(&role.row_li, 0).as_deref(), Some("0"));
 
     // A database-scoped role still sees sibling database names through
-    // `pg_database`; pgAdmin's tenant browser relies on that listing.
+    // `pg_database`; pgAdmin's org browser relies on that listing.
     sql(session.execute("CREATE DATABASE admin_other_db").await)?;
     let database_row_li = sql(
       session

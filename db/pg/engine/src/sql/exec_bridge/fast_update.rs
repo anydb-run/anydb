@@ -89,12 +89,12 @@ impl PointUpdateFastPlan {
       || engine.tier2.has_gin(update.table_id.get())
       || engine
         .tier2
-        .is_partitioned(meta.tenant_id, meta.db_id, meta.name.as_str())
+        .is_partitioned(meta.org_id, meta.db_id, meta.name.as_str())
       || engine
         .catalog
         .dir
         .borrow()
-        .table_by_id(auth.tenant_id, auth.db_id, update.table_id)
+        .table_by_id(auth.org_id, auth.db_id, update.table_id)
         .is_some_and(|table| !table.fk_li.is_empty())
     {
       return None;

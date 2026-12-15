@@ -7,7 +7,7 @@ use super::{
   acl_object::effective_obj_owner,
   acl_owner_to::require_object_owner,
   context::{DdlCtx, PluginDdl, node_id_part_li, resolve_object_schema},
-  database_role::{exec_drop_tenant, require_table_owner, require_tenant_admin},
+  database_role::{exec_drop_org, require_org_admin, require_table_owner},
   extension_drop::drop_extension_scope,
   prelude::*,
   routine::exec_drop_function,
@@ -31,7 +31,7 @@ fn resolve_dropped_table<B: KvClient>(
       .catalog
       .dir
       .borrow()
-      .table_in(auth.tenant_id, auth.db_id, schema_id, name)
+      .table_in(auth.org_id, auth.db_id, schema_id, name)
       .is_some()
   })
   .and_then(|(schema_id, table_name)| {
@@ -39,7 +39,7 @@ fn resolve_dropped_table<B: KvClient>(
       .catalog
       .dir
       .borrow()
-      .table_in(auth.tenant_id, auth.db_id, schema_id, &table_name)
+      .table_in(auth.org_id, auth.db_id, schema_id, &table_name)
       .map(|embed| {
         (
           embed.meta.table_id.get(),
@@ -88,7 +88,7 @@ pub(super) async fn exec_drop<B: KvClient>(
             .catalog
             .dir
             .borrow()
-            .table_in(auth.tenant_id, auth.db_id, schema_id, name)
+            .table_in(auth.org_id, auth.db_id, schema_id, name)
             .is_some()
         });
         let Some((schema_id, table_name)) = resolved else {
@@ -104,7 +104,7 @@ pub(super) async fn exec_drop<B: KvClient>(
           .catalog
           .dir
           .borrow()
-          .table_in(auth.tenant_id, auth.db_id, schema_id, &table_name)
+          .table_in(auth.org_id, auth.db_id, schema_id, &table_name)
           .map(|entry| entry.meta.owner)
         {
           require_table_owner(auth, owner, &table_name, "drop table")?;
@@ -114,14 +114,14 @@ pub(super) async fn exec_drop<B: KvClient>(
         let mut child_route_li = Vec::new();
         let mut stack = engine
           .tier2
-          .partition_child_li(auth.tenant_id, auth.db_id, &table_name);
+          .partition_child_li(auth.org_id, auth.db_id, &table_name);
         while let Some(route) = stack.pop() {
           if engine
             .tier2
-            .is_partitioned(auth.tenant_id, auth.db_id, &route.child_name)
+            .is_partitioned(auth.org_id, auth.db_id, &route.child_name)
           {
             stack.extend(engine.tier2.partition_child_li(
-              auth.tenant_id,
+              auth.org_id,
               auth.db_id,
               &route.child_name,
             ));
@@ -136,7 +136,7 @@ pub(super) async fn exec_drop<B: KvClient>(
             .catalog
             .dir
             .borrow()
-            .table_by_id(auth.tenant_id, auth.db_id, TableId::new(route.table_id))
+            .table_by_id(auth.org_id, auth.db_id, TableId::new(route.table_id))
             .map(|entry| (entry.meta.schema_id, entry.meta.name.to_string()));
           if let Some((child_schema, child_name)) = child {
             let _ = drop_one_table_in(engine, auth, child_schema, &child_name, budget).await?;
@@ -144,10 +144,10 @@ pub(super) async fn exec_drop<B: KvClient>(
         }
         engine
           .tier2
-          .drop_partition_scheme(auth.tenant_id, auth.db_id, &table_name);
+          .drop_partition_scheme(auth.org_id, auth.db_id, &table_name);
         engine
           .tier2
-          .detach_partition_child_parent(auth.tenant_id, auth.db_id, &table_name);
+          .detach_partition_child_parent(auth.org_id, auth.db_id, &table_name);
       }
     }
     DropKind::Index => {
@@ -172,7 +172,7 @@ pub(super) async fn exec_drop<B: KvClient>(
               .map(String::as_str)
               .unwrap_or_default();
             dir
-              .schema(auth.tenant_id, auth.db_id, schema_name)
+              .schema(auth.org_id, auth.db_id, schema_name)
               .map(|schema| schema.schema_id)
               .into_iter()
               .collect()
@@ -186,7 +186,7 @@ pub(super) async fn exec_drop<B: KvClient>(
                   entry.as_str()
                 };
                 dir
-                  .schema(auth.tenant_id, auth.db_id, candidate)
+                  .schema(auth.org_id, auth.db_id, candidate)
                   .map(|schema| schema.schema_id)
               })
               .collect()
@@ -196,7 +196,7 @@ pub(super) async fn exec_drop<B: KvClient>(
           // cannot shadow the intended target.
           let mut found = false;
           for schema_id in &schema_id_li {
-            let anchor = dir.table_li(auth.tenant_id, auth.db_id).find(|(_, embed)| {
+            let anchor = dir.table_li(auth.org_id, auth.db_id).find(|(_, embed)| {
               embed.meta.schema_id == *schema_id
                 && embed
                   .meta
@@ -225,7 +225,7 @@ pub(super) async fn exec_drop<B: KvClient>(
         // Every partition child stores a remapped copy of the parent index and
         // shares its index id, so one logical drop removes all copies even when
         // the children live in another schema.
-        for (_, embed) in dir.table_li(auth.tenant_id, auth.db_id) {
+        for (_, embed) in dir.table_li(auth.org_id, auth.db_id) {
           let mut index_id_li = Vec::new();
           for index in &embed.meta.index_li {
             if target_index_set.contains(&index.index_id) {
@@ -271,9 +271,9 @@ pub(super) async fn exec_drop<B: KvClient>(
               Err(err) => {
                 // The executor may have persisted an intermediate reverse state
                 // before failing, so the resident descriptor version is stale.
-                engine.mark_db_stale(auth.tenant_id, auth.db_id, 0, None);
+                engine.mark_db_stale(auth.org_id, auth.db_id, 0, None);
                 if let Err(reload) = engine
-                  .ensure_db_loaded(auth.tenant_id, auth.db_id, budget)
+                  .ensure_db_loaded(auth.org_id, auth.db_id, budget)
                   .await
                 {
                   log::warn!("failed to reload database after DROP INDEX failure: {reload}");
@@ -285,7 +285,7 @@ pub(super) async fn exec_drop<B: KvClient>(
           }
           engine.evict_table_store(&meta);
           if let Some(embed) = engine.catalog.dir.borrow_mut().table_mut_in(
-            auth.tenant_id,
+            auth.org_id,
             auth.db_id,
             meta.schema_id,
             meta.name.as_str(),
@@ -313,7 +313,7 @@ pub(super) async fn exec_drop<B: KvClient>(
             .catalog
             .dir
             .borrow()
-            .view_in(auth.tenant_id, auth.db_id, schema_id, name)
+            .view_in(auth.org_id, auth.db_id, schema_id, name)
             .is_some()
         });
         let Some((schema_id, view_name)) = resolved else {
@@ -329,13 +329,13 @@ pub(super) async fn exec_drop<B: KvClient>(
           .catalog
           .dir
           .borrow()
-          .view_in(auth.tenant_id, auth.db_id, schema_id, &view_name)
+          .view_in(auth.org_id, auth.db_id, schema_id, &view_name)
           .cloned();
         match entry {
           Some(entry) => {
             let view_owner = effective_obj_owner(
               engine,
-              auth.tenant_id,
+              auth.org_id,
               auth.db_id,
               ObjAclKind::View,
               u64::from(entry.meta.view_id),
@@ -353,7 +353,7 @@ pub(super) async fn exec_drop<B: KvClient>(
                 .catalog
                 .dir
                 .borrow()
-                .table_by_id(auth.tenant_id, auth.db_id, backing_id)
+                .table_by_id(auth.org_id, auth.db_id, backing_id)
                 .map(|e| (e.meta.owner, e.meta.name.to_string()));
               if let Some((owner, bname)) = backing_owner {
                 require_table_owner(auth, owner, &bname, "drop materialized view")?;
@@ -362,7 +362,7 @@ pub(super) async fn exec_drop<B: KvClient>(
             // Delete the catalog row before mutating the directory.
             catalog_store::delete_view_row(
               &engine.catalog.kv,
-              auth.tenant_id,
+              auth.org_id,
               auth.db_id,
               schema_id,
               entry.meta.view_id,
@@ -371,7 +371,7 @@ pub(super) async fn exec_drop<B: KvClient>(
             .await
             .map_err(store_diag)?;
             engine.catalog.dir.borrow_mut().drop_view_in(
-              auth.tenant_id,
+              auth.org_id,
               auth.db_id,
               schema_id,
               &view_name,
@@ -379,7 +379,7 @@ pub(super) async fn exec_drop<B: KvClient>(
             let obj_id = u64::from(entry.meta.view_id);
             let _ = catalog_store::delete_obj_acl(
               &engine.catalog.kv,
-              auth.tenant_id,
+              auth.org_id,
               auth.db_id,
               ObjAclKind::View,
               obj_id,
@@ -388,7 +388,7 @@ pub(super) async fn exec_drop<B: KvClient>(
             .await;
             let _ = catalog_store::delete_obj_owner(
               &engine.catalog.kv,
-              auth.tenant_id,
+              auth.org_id,
               auth.db_id,
               ObjAclKind::View,
               obj_id,
@@ -397,21 +397,21 @@ pub(super) async fn exec_drop<B: KvClient>(
             .await;
             {
               let mut acl = engine.catalog.acl.borrow_mut();
-              acl.drop_obj_acl(auth.tenant_id, auth.db_id, ObjAclKind::View, obj_id);
-              acl.drop_obj_owner(auth.tenant_id, auth.db_id, ObjAclKind::View, obj_id);
+              acl.drop_obj_acl(auth.org_id, auth.db_id, ObjAclKind::View, obj_id);
+              acl.drop_obj_owner(auth.org_id, auth.db_id, ObjAclKind::View, obj_id);
             }
             if let Some(backing_id) = entry.backing_table {
               let backing = engine
                 .catalog
                 .dir
                 .borrow()
-                .table_by_id(auth.tenant_id, auth.db_id, backing_id)
+                .table_by_id(auth.org_id, auth.db_id, backing_id)
                 .map(|e| (e.meta.schema_id, e.meta.name.as_str().to_owned()));
               if let Some((b_schema_id, bname)) = backing {
                 let _ = drop_one_table_in(engine, auth, b_schema_id, &bname, budget).await?;
               }
             }
-            engine.bump_catalog_epoch(auth.tenant_id, auth.db_id, None);
+            engine.bump_catalog_epoch(auth.org_id, auth.db_id, None);
           }
           None if !drop.if_exists => {
             return Err(pg_error(
@@ -430,7 +430,7 @@ pub(super) async fn exec_drop<B: KvClient>(
             .catalog
             .dir
             .borrow()
-            .sequence_in(auth.tenant_id, auth.db_id, schema_id, name)
+            .sequence_in(auth.org_id, auth.db_id, schema_id, name)
             .is_some()
         });
         let Some((schema_id, seq_name)) = resolved else {
@@ -446,13 +446,13 @@ pub(super) async fn exec_drop<B: KvClient>(
           .catalog
           .dir
           .borrow()
-          .sequence_in(auth.tenant_id, auth.db_id, schema_id, &seq_name)
+          .sequence_in(auth.org_id, auth.db_id, schema_id, &seq_name)
           .cloned();
         if let Some(entry) = entry {
           let seq_oid = u64::from(entry.meta.pg_oid.get());
           let seq_owner = effective_obj_owner(
             engine,
-            auth.tenant_id,
+            auth.org_id,
             auth.db_id,
             ObjAclKind::Sequence,
             seq_oid,
@@ -479,7 +479,7 @@ pub(super) async fn exec_drop<B: KvClient>(
           // `SYS_AUTOID` row leaks for the rest of the database lifetime.
           let (seq_key, _) = engine
             .sequence_auto_key(
-              auth.tenant_id,
+              auth.org_id,
               auth.db_id,
               schema_id,
               &seq_name,
@@ -488,7 +488,7 @@ pub(super) async fn exec_drop<B: KvClient>(
             .map_err(engine_diag)?;
           catalog_store::delete_sequence_row(
             &engine.catalog.kv,
-            auth.tenant_id,
+            auth.org_id,
             auth.db_id,
             schema_id,
             entry.meta.pg_oid.get(),
@@ -497,13 +497,13 @@ pub(super) async fn exec_drop<B: KvClient>(
           .await
           .map_err(engine_diag)?;
           engine.catalog.dir.borrow_mut().drop_sequence_in(
-            auth.tenant_id,
+            auth.org_id,
             auth.db_id,
             schema_id,
             &seq_name,
           );
           engine.catalog.sequence.borrow_mut().invalidate_seq(
-            auth.tenant_id,
+            auth.org_id,
             auth.db_id,
             schema_id,
             &seq_name,
@@ -511,7 +511,7 @@ pub(super) async fn exec_drop<B: KvClient>(
           remove_sequence_watermark(engine, seq_key, budget).await?;
           let _ = catalog_store::delete_obj_acl(
             &engine.catalog.kv,
-            auth.tenant_id,
+            auth.org_id,
             auth.db_id,
             ObjAclKind::Sequence,
             seq_oid,
@@ -520,7 +520,7 @@ pub(super) async fn exec_drop<B: KvClient>(
           .await;
           let _ = catalog_store::delete_obj_owner(
             &engine.catalog.kv,
-            auth.tenant_id,
+            auth.org_id,
             auth.db_id,
             ObjAclKind::Sequence,
             seq_oid,
@@ -529,10 +529,10 @@ pub(super) async fn exec_drop<B: KvClient>(
           .await;
           {
             let mut acl = engine.catalog.acl.borrow_mut();
-            acl.drop_obj_acl(auth.tenant_id, auth.db_id, ObjAclKind::Sequence, seq_oid);
-            acl.drop_obj_owner(auth.tenant_id, auth.db_id, ObjAclKind::Sequence, seq_oid);
+            acl.drop_obj_acl(auth.org_id, auth.db_id, ObjAclKind::Sequence, seq_oid);
+            acl.drop_obj_owner(auth.org_id, auth.db_id, ObjAclKind::Sequence, seq_oid);
           }
-          engine.bump_catalog_epoch(auth.tenant_id, auth.db_id, None);
+          engine.bump_catalog_epoch(auth.org_id, auth.db_id, None);
         }
       }
     }
@@ -547,19 +547,19 @@ pub(super) async fn exec_drop<B: KvClient>(
       }
     }
     DropKind::Publication => {
-      require_tenant_admin(auth, "drop publication")?;
+      require_org_admin(auth, "drop publication")?;
       for name in name_li {
         let entry = engine
           .catalog
           .dir
           .borrow()
-          .publication_li(auth.tenant_id, auth.db_id)
+          .publication_li(auth.org_id, auth.db_id)
           .find(|entry| entry.name == name)
           .cloned();
         if let Some(entry) = entry {
           catalog_store::delete_publication_row(
             &engine.catalog.kv,
-            auth.tenant_id,
+            auth.org_id,
             auth.db_id,
             entry.pg_oid,
             budget,
@@ -570,36 +570,36 @@ pub(super) async fn exec_drop<B: KvClient>(
             .catalog
             .dir
             .borrow_mut()
-            .drop_publication(auth.tenant_id, auth.db_id, &name);
+            .drop_publication(auth.org_id, auth.db_id, &name);
         }
       }
     }
     DropKind::Subscription => {
-      require_tenant_admin(auth, "drop subscription")?;
+      require_org_admin(auth, "drop subscription")?;
       for name in name_li {
         let entry = engine
           .catalog
           .dir
           .borrow()
-          .subscription_li(auth.tenant_id, auth.db_id)
+          .subscription_li(auth.org_id, auth.db_id)
           .find(|entry| entry.name == name)
           .cloned();
         if let Some(entry) = entry {
           catalog_store::delete_subscription_row(
             &engine.catalog.kv,
-            auth.tenant_id,
+            auth.org_id,
             auth.db_id,
             entry.pg_oid,
             budget,
           )
           .await
           .map_err(store_diag)?;
-          engine.stop_subscription(auth.tenant_id, auth.db_id, &name);
+          engine.stop_subscription(auth.org_id, auth.db_id, &name);
           engine
             .catalog
             .dir
             .borrow_mut()
-            .drop_subscription(auth.tenant_id, auth.db_id, &name);
+            .drop_subscription(auth.org_id, auth.db_id, &name);
         }
       }
     }
@@ -618,7 +618,7 @@ pub(super) async fn exec_drop<B: KvClient>(
           if let Some(pid) = engine.tier2.policy_id_of(tid, pol_name) {
             catalog_store::delete_policy_row(
               &engine.catalog.kv,
-              auth.tenant_id,
+              auth.org_id,
               auth.db_id,
               schema_id,
               pid,
@@ -628,7 +628,7 @@ pub(super) async fn exec_drop<B: KvClient>(
             .map_err(store_diag)?;
           }
           if let Some(embed) = engine.catalog.dir.borrow_mut().table_mut_in(
-            auth.tenant_id,
+            auth.org_id,
             auth.db_id,
             schema_id,
             &table_name,
@@ -677,7 +677,7 @@ pub(super) async fn exec_drop<B: KvClient>(
           if let Some(trig_id) = trig_id {
             catalog_store::delete_trigger_row(
               &engine.catalog.kv,
-              auth.tenant_id,
+              auth.org_id,
               auth.db_id,
               schema_id,
               trig_id,
@@ -721,20 +721,20 @@ pub(super) async fn exec_drop<B: KvClient>(
           .catalog
           .dir
           .borrow()
-          .schema_li(auth.tenant_id, auth.db_id)
+          .schema_li(auth.org_id, auth.db_id)
           .map(|schema| schema.schema_id)
           .collect();
         for name in &name_li {
           let local = engine
             .plugin
             .host
-            .is_ext_installed(auth.tenant_id, auth.db_id, name);
+            .is_ext_installed(auth.org_id, auth.db_id, name);
           let mut live = false;
           if !local {
             for schema_id in &schema_id_li {
               let found = catalog_store::live_extension_name_li(
                 &engine.catalog.kv,
-                auth.tenant_id,
+                auth.org_id,
                 auth.db_id,
                 *schema_id,
                 budget,
@@ -762,8 +762,8 @@ pub(super) async fn exec_drop<B: KvClient>(
         drop_extension_scope(engine, auth, plugin_txn, name, cascade, budget).await?;
       }
     }
-    DropKind::Tenant => {
-      exec_drop_tenant(engine, auth, arena, drop, budget).await?;
+    DropKind::Org => {
+      exec_drop_org(engine, auth, arena, drop, budget).await?;
     }
     other => {
       return Err(pg_error(

@@ -2,7 +2,7 @@
 
 use core::{result::Result as CoreResult, slice::from_ref};
 
-use anydb_base::{DatabaseId, TenantId, now_ms};
+use anydb_base::{DatabaseId, OrgId, now_ms};
 use anydb_kv::{GcPd, KvClient};
 use anydb_valkey_proto::{CmdArgLi, command_spec};
 use anydb_valkey_queue::Error as QueueError;
@@ -36,12 +36,12 @@ const DUMP_CHECK_ERR: &[u8] = b"ERR DUMP payload version or checksum are wrong";
 /// Upstream error of `RESTORE` with an undecodable body.
 const DUMP_FORMAT_ERR: &[u8] = b"ERR Bad data format";
 
-/// Map key of one last-access record: tenant, database and 64-bit key hash.
+/// Map key of one last-access record: org, database and 64-bit key hash.
 ///
 /// Hashing keeps the touch path allocation-free even for very large keys; the
 /// clock only feeds an approximate idle time, so a 64-bit collision is
 /// harmless.
-type KeyAccessKey = (TenantId, DatabaseId, u64);
+type KeyAccessKey = (OrgId, DatabaseId, u64);
 
 /// Bounded per-core last-access clock used by `OBJECT IDLETIME`.
 pub(crate) struct KeyAccess {
@@ -57,8 +57,8 @@ impl KeyAccess {
   }
 
   /// Records one access of `key` at `now_ms`.
-  pub(crate) fn touch(&mut self, tenant_id: TenantId, db_id: DatabaseId, key: &[u8], now_ms: u64) {
-    let slot = (tenant_id, db_id, hash64(key));
+  pub(crate) fn touch(&mut self, org_id: OrgId, db_id: DatabaseId, key: &[u8], now_ms: u64) {
+    let slot = (org_id, db_id, hash64(key));
     if self.last_ms.len() >= KEY_ACCESS_CAP && !self.last_ms.contains_key(&slot) {
       // Bounded reset keeps every touch O(1) amortised without an LRU list.
       self.last_ms.clear();
@@ -67,8 +67,8 @@ impl KeyAccess {
   }
 
   /// Last access of `key` on this core, if it was ever read.
-  pub(crate) fn last_ms(&self, tenant_id: TenantId, db_id: DatabaseId, key: &[u8]) -> Option<u64> {
-    self.last_ms.get(&(tenant_id, db_id, hash64(key))).copied()
+  pub(crate) fn last_ms(&self, org_id: OrgId, db_id: DatabaseId, key: &[u8]) -> Option<u64> {
+    self.last_ms.get(&(org_id, db_id, hash64(key))).copied()
   }
 }
 
@@ -98,7 +98,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       return;
     };
     let arg_li = list.arg_li();
-    let tenant_id = session.tenant_id();
+    let org_id = session.org_id();
     let db_id = session.db_id;
     let now = now_ms();
     let mut access = self.backend.key_access.borrow_mut();
@@ -108,7 +108,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       };
       for idx in index_li {
         if let Some(arg) = arg_li.get(idx) {
-          access.touch(tenant_id, db_id, arg.as_bytes(), now);
+          access.touch(org_id, db_id, arg.as_bytes(), now);
         }
       }
     }
@@ -149,7 +149,7 @@ pub(crate) async fn cmd_object<B: KvClient + 'static>(
       .backend
       .key_access
       .borrow()
-      .last_ms(ctx.tenant_id, ctx.db_id, key)
+      .last_ms(ctx.org_id, ctx.db_id, key)
       .map_or(info.last_write_ms, |touch| touch.max(info.last_write_ms));
     let idle_sec = now_ms().saturating_sub(last) / 1_000;
     sink.integer(clamp_i64(idle_sec))?;

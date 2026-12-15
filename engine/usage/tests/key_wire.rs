@@ -1,10 +1,10 @@
-//! Fixed big-endian tails of engine, tenant and flush sequence keys.
+//! Fixed big-endian tails of engine, org and flush sequence keys.
 
-use anydb_base::{DatabaseId, EngineKind, RoleId, TenantId};
+use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId};
 use anydb_tuple::PREFIX_LEN;
 use anydb_usage::{
-  UsageKey, UsageTarget, decode_engine_key, decode_tenant_key, engine_hourly_key, flush_seq_key,
-  tenant_hourly_key,
+  UsageKey, UsageTarget, decode_engine_key, decode_org_key, engine_hourly_key, flush_seq_key,
+  org_hourly_key,
 };
 
 fn join(part_li: &[&[u8]]) -> Vec<u8> {
@@ -15,7 +15,7 @@ fn key() -> UsageKey {
   UsageKey::new(
     EngineKind::Pg,
     3,
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(2),
     RoleId::new(4),
   )
@@ -41,8 +41,8 @@ fn engine_row_tail_matches_the_big_endian_layout() {
 }
 
 #[test]
-fn tenant_row_tail_matches_the_big_endian_layout() {
-  let raw = tenant_hourly_key(1, 7, 3);
+fn org_row_tail_matches_the_big_endian_layout() {
+  let raw = org_hourly_key(1, 7, 3);
   let want = join(&[
     &1_u64.to_be_bytes(),
     &7_u64.to_be_bytes(),
@@ -50,7 +50,7 @@ fn tenant_row_tail_matches_the_big_endian_layout() {
   ]);
   assert_eq!(&raw[PREFIX_LEN..], want.as_slice());
   assert_eq!(
-    decode_tenant_key(&raw).map(|part| (part.tenant_id, part.bucket, part.node_id)),
+    decode_org_key(&raw).map(|part| (part.org_id, part.bucket, part.node_id)),
     Some((1, 7, 3))
   );
 }

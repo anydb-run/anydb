@@ -5,11 +5,11 @@ use std::{error, fmt::Display, rc::Rc, str::from_utf8};
 
 use anydb_base::{EngineKind, Oid, RoleScope, TimeoutBudget, TimeoutCeiling};
 use anydb_kv_mock::MockTiKvClient;
+use anydb_org::RoleMember;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_err::PgDiag;
 use anydb_pg_proto::{BindReq, ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
-use anydb_tenant::RoleMember;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -134,11 +134,11 @@ async fn expect_sqlstate(
 async fn superuser_session(
   engine: &Rc<EngineCtx<MockTiKvClient>>,
 ) -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error::Error>> {
-  let (tenant, database, role) = engine
+  let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await
     .map_err(boxed)?;
-  let auth = auth_lookup(tenant, database, role).identity.clone();
+  let auth = auth_lookup(org, database, role).identity.clone();
   Ok(EmbedSqlSession::new(Rc::clone(engine), auth))
 }
 
@@ -197,12 +197,12 @@ fn session_set_role_supersedes_local_undo() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-    let (tenant, database, alice) = engine
+    let (org, database, alice) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
     let bob = engine
       .create_role(
-        tenant.tenant_id,
+        org.org_id,
         database.db_id,
         "bob",
         RoleScope::DatabaseScoped,
@@ -212,7 +212,7 @@ fn session_set_role_supersedes_local_undo() -> TestResult {
     engine
       .grant_role_member(
         &RoleMember {
-          tenant_id: tenant.tenant_id,
+          org_id: org.org_id,
           engine: EngineKind::Pg,
           role_id: bob.role_id,
           member_id: alice.role_id,
@@ -223,7 +223,7 @@ fn session_set_role_supersedes_local_undo() -> TestResult {
         TimeoutBudget::empty(),
       )
       .await?;
-    let auth = auth_lookup(tenant, database, alice).identity.clone();
+    let auth = auth_lookup(org, database, alice).identity.clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
     exec(&mut session, "BEGIN").await?;
     exec(&mut session, "SET LOCAL ROLE bob").await?;
@@ -265,19 +265,19 @@ fn superuser_set_config_role_skips_membership_check() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-    let (tenant, database, _root) = engine
+    let (org, database, _root) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
     engine
       .create_role(
-        tenant.tenant_id,
+        org.org_id,
         database.db_id,
         "bob",
         RoleScope::DatabaseScoped,
         None,
       )
       .await?;
-    let auth = auth_lookup(tenant, database, _root).identity.clone();
+    let auth = auth_lookup(org, database, _root).identity.clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
     exec(&mut session, "SELECT set_config('role', 'bob', false)").await?;
     assert_eq!(
@@ -294,19 +294,19 @@ fn database_scoped_role_cannot_raise_own_timeout_ceiling() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-    let (tenant, database, _root) = engine
+    let (org, database, _root) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
     let bob = engine
       .create_role(
-        tenant.tenant_id,
+        org.org_id,
         database.db_id,
         "bob",
         RoleScope::DatabaseScoped,
         None,
       )
       .await?;
-    let auth = auth_lookup(tenant, database, bob).identity.clone();
+    let auth = auth_lookup(org, database, bob).identity.clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
     expect_sqlstate(
       &mut session,
@@ -320,23 +320,23 @@ fn database_scoped_role_cannot_raise_own_timeout_ceiling() -> TestResult {
 }
 
 #[test]
-fn tenant_admin_without_flags_cannot_create_roles_or_databases() -> TestResult {
+fn org_admin_without_flags_cannot_create_roles_or_databases() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-    let (tenant, database, _root) = engine
+    let (org, database, _root) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
     let admin = engine
       .create_role(
-        tenant.tenant_id,
+        org.org_id,
         database.db_id,
         "admin",
-        RoleScope::TenantAdmin,
+        RoleScope::OrgAdmin,
         None,
       )
       .await?;
-    let auth = auth_lookup(tenant.clone(), database.clone(), admin.clone())
+    let auth = auth_lookup(org.clone(), database.clone(), admin.clone())
       .identity
       .clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
@@ -344,7 +344,7 @@ fn tenant_admin_without_flags_cannot_create_roles_or_databases() -> TestResult {
     expect_sqlstate(&mut session, "CREATE ROLE helper", "42501").await?;
     expect_sqlstate(
       &mut session,
-      "ALTER TENANT acme SET (statement_timeout = '1s')",
+      "ALTER ORG acme SET (statement_timeout = '1s')",
       "42501",
     )
     .await?;
@@ -355,7 +355,7 @@ fn tenant_admin_without_flags_cannot_create_roles_or_databases() -> TestResult {
     engine
       .alter_role_budget(&flagged, TimeoutBudget::empty())
       .await?;
-    let auth = auth_lookup(tenant, database, flagged).identity.clone();
+    let auth = auth_lookup(org, database, flagged).identity.clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
     exec(&mut session, "CREATE ROLE helper").await?;
     exec(&mut session, "CREATE DATABASE other").await?;
@@ -555,10 +555,10 @@ fn pg_inherits_is_scoped_to_one_database() -> TestResult {
       vec![String::from("1")],
       "a sibling database must not duplicate the partition edge"
     );
-    let (tenant, other_db, role) = engine
+    let (org, other_db, role) = engine
       .seed("acme", "other_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(tenant, other_db, role).identity.clone();
+    let auth = auth_lookup(org, other_db, role).identity.clone();
     let mut other = EmbedSqlSession::new(Rc::clone(&engine), auth);
     assert_eq!(
       text_li(&mut other, "SELECT count(*) FROM pg_catalog.pg_inherits").await?,

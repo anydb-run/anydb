@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, EngineKind, RoleId, RoleScope, TenantId, TimeoutCeiling};
+use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, RoleScope, TimeoutCeiling};
 use anydb_engine_spi::SessionIdentity;
 use anydb_net::SessionIdentityTable;
 use hipstr::LocalHipStr;
@@ -16,17 +16,17 @@ fn identity(role_id: u64) -> SessionIdentity {
   SessionIdentity {
     user_id: None,
     engine: EngineKind::Pg,
-    tenant_id: TenantId::new(10),
-    tenant_name: LocalHipStr::borrowed("acme"),
+    org_id: OrgId::new(10),
+    org_name: LocalHipStr::borrowed("acme"),
     db_id: DatabaseId::new(0),
     db_name: LocalHipStr::borrowed("0"),
     role_id: RoleId::new(role_id),
     role_name: LocalHipStr::borrowed("default"),
-    scope: RoleScope::TenantAdmin,
+    scope: RoleScope::OrgAdmin,
     is_superuser: false,
     can_replicate: true,
     require_tls: false,
-    tenant_ceiling: TimeoutCeiling::default(),
+    org_ceiling: TimeoutCeiling::default(),
     db_ceiling: TimeoutCeiling::default(),
     role_ceiling: TimeoutCeiling::default(),
   }

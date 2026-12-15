@@ -1,6 +1,6 @@
 //! Shared fixtures for virtual catalog scan tests.
 
-use anydb_base::{DatabaseId, OwnedDatum, RoleId, TenantId};
+use anydb_base::{DatabaseId, OrgId, OwnedDatum, RoleId};
 use anydb_pg_binder::SchemaSnapshotExt;
 use anydb_plan::SchemaSnapshot;
 use anydb_sysview::{
@@ -39,11 +39,11 @@ pub const DDL: &str = "
 
 pub fn session() -> SessionAuth {
   SessionAuth::database_scoped(
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(1),
     RoleId::new(10),
     "anydb",
-    "tenant_a",
+    "org_a",
     "alice",
   )
 }

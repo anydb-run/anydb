@@ -3,7 +3,7 @@
 use std::error::Error as StdError;
 
 use anydb_autoid::{AutoIdCfg, BoundedAutoIdCache, TiKvAutoIdStore};
-use anydb_base::{DatabaseId, IndexId, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, IndexId, OrgId, TimeoutBudget};
 use anydb_fts::{
   Error as GinError,
   gin::{GinConfig, GinDocKey, GinStore, GinWriteKey, ShardedGin, TiKvGinStore},
@@ -154,7 +154,7 @@ fn handle_resolution_rejects_a_missing_document_row() -> Result<(), TestError> {
       let mut txn = begin(&cluster).await?;
       let mut store = TiKvGinStore::new(&mut txn);
       let write = GinWriteKey::new(
-        GinDocKey::new(TenantId(1), DatabaseId(1)),
+        GinDocKey::new(OrgId(1), DatabaseId(1)),
         0,
         TimeoutBudget::empty(),
       );

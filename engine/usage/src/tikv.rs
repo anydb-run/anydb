@@ -29,8 +29,8 @@ use crate::{
   error::{Error, Result},
   key::{
     ACTIVE_SHARD_CNT, FlushState, SYS_USAGE_ENGINE_DAILY, SYS_USAGE_ENGINE_HOURLY,
-    SYS_USAGE_TENANT_DAILY, SYS_USAGE_TENANT_HOURLY, active_shard_range, decode_active_key,
-    decode_flush_state, flush_seq_key, tenant_retention_range,
+    SYS_USAGE_ORG_DAILY, SYS_USAGE_ORG_HOURLY, active_shard_range, decode_active_key,
+    decode_flush_state, flush_seq_key, org_retention_range,
   },
   store::{FlushToken, UsageStore, merge_value},
 };
@@ -43,9 +43,9 @@ pub const MAX_CAS_ROUND: u32 = 16;
 const SCAN_PAGE_CNT: u32 = 256;
 /// Rows merged by one optimistic transaction.
 ///
-/// Sixteen tenant-contiguous rows keep one transaction inside a single Region,
-/// so a conflict on one tenant no longer retries the unrelated rows bound to
-/// the same 256-tenant chunk.
+/// Sixteen org-contiguous rows keep one transaction inside a single Region,
+/// so a conflict on one org no longer retries the unrelated rows bound to
+/// the same 256-org chunk.
 const MERGE_CHUNK_CNT: usize = 16;
 /// Number of engine keyspace slots.
 pub const ENGINE_CNT: usize = EngineKind::ALL.len();
@@ -96,8 +96,8 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
     if target_row_li.is_empty() {
       return Ok(());
     }
-    // Every row key leads with its tenant, so sorting first turns each chunk
-    // into one tenant-contiguous group that stays inside a single Region.
+    // Every row key leads with its org, so sorting first turns each chunk
+    // into one org-contiguous group that stays inside a single Region.
     let mut target_row_li = target_row_li;
     target_row_li.sort_unstable_by(|left, right| left.key.cmp(&right.key));
     let chunk_li: Vec<&[&UsageRow]> = target_row_li.chunks(MERGE_CHUNK_CNT).collect();
@@ -127,7 +127,7 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
 
   /// Scans the rows of one keyspace page by page and hands each row to `on_row`.
   ///
-  /// Only one page is resident at a time, so a cross-tenant sweep never buffers
+  /// Only one page is resident at a time, so a cross-org sweep never buffers
   /// a whole historical range. `on_row` runs synchronously between pages and
   /// may stop the scan by returning an error.
   async fn scan_bounded<F: FnMut(UsageRow) -> Result<()>>(
@@ -451,39 +451,39 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
     .await?
   }
 
-  /// Lists the distinct tenants that were active in `[begin_bucket, end_bucket)`.
+  /// Lists the distinct orgs that were active in `[begin_bucket, end_bucket)`.
   ///
   /// The activity directory is read through its sixteen shards, so the result is
-  /// proportional to the tenants actually active in the window rather than to
-  /// every tenant that ever wrote a bill.
+  /// proportional to the orgs actually active in the window rather than to
+  /// every org that ever wrote a bill.
   ///
   /// # Errors
   ///
   /// Forwards the store, timeout or cancellation failure.
-  pub async fn active_tenant_li(
+  pub async fn active_org_li(
     &self,
     begin_bucket: u64,
     end_bucket: u64,
     budget: TimeoutBudget,
     abort: &AbortToken,
   ) -> Result<Vec<(u64, u64)>> {
-    let mut tenant_set = HashSet::new();
+    let mut org_set = HashSet::new();
     for shard in 0..ACTIVE_SHARD_CNT as u8 {
       let range = active_shard_range(shard, begin_bucket, end_bucket);
       self
         .scan_stream(UsageTarget::Sys, &range, budget, abort, |row| {
-          let (tenant_id, bucket) = decode_active_key(&row.key).ok_or(Error::CorruptValue)?;
-          tenant_set.insert((tenant_id, bucket));
+          let (org_id, bucket) = decode_active_key(&row.key).ok_or(Error::CorruptValue)?;
+          org_set.insert((org_id, bucket));
           Ok(())
         })
         .await?;
     }
-    let mut out: Vec<(u64, u64)> = tenant_set.into_iter().collect();
+    let mut out: Vec<(u64, u64)> = org_set.into_iter().collect();
     out.sort_unstable();
     Ok(out)
   }
 
-  /// Deletes expired bills of every tenant active in `[begin_bucket, end_bucket)`.
+  /// Deletes expired bills of every org active in `[begin_bucket, end_bucket)`.
   ///
   /// Both bounds are hourly bucket identifiers. Hourly and daily keyspaces keep
   /// their own identifiers, so the hourly upper bound is converted into the last
@@ -491,10 +491,10 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
   /// straight into a daily range would delete about 24 times the expired window,
   /// including the current and future daily bills.
   ///
-  /// For each directory hit this deletes the tenant-contiguous retention range
+  /// For each directory hit this deletes the org-contiguous retention range
   /// of the given keyspaces, then removes the directory markers themselves. The
-  /// cost therefore follows the active tenants of the window, not the whole
-  /// historical tenant set.
+  /// cost therefore follows the active orgs of the window, not the whole
+  /// historical org set.
   ///
   /// # Errors
   ///
@@ -509,26 +509,26 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
   ) -> Result<usize> {
     let daily_end = end_bucket.saturating_mul(HOUR_MS) / DAY_MS;
     let target_li: Vec<UsageTarget> = target_li.into_iter().collect();
-    let tenant_li = self
-      .active_tenant_li(begin_bucket, end_bucket, budget, abort)
+    let org_li = self
+      .active_org_li(begin_bucket, end_bucket, budget, abort)
       .await?;
     let mut removed = 0_usize;
     let mut seen = HashSet::new();
-    for &(tenant_id, _) in &tenant_li {
-      // One tenant may appear in several hourly buckets; delete its retention
+    for &(org_id, _) in &org_li {
+      // One org may appear in several hourly buckets; delete its retention
       // ranges once.
-      if !seen.insert(tenant_id) {
+      if !seen.insert(org_id) {
         continue;
       }
       for target in &target_li {
-        // Every row leads with the tenant, so one retention range per resolution
+        // Every row leads with the org, so one retention range per resolution
         // covers the whole expired window.
         let (hourly_table, daily_table) = match target {
-          UsageTarget::Sys => (SYS_USAGE_TENANT_HOURLY, SYS_USAGE_TENANT_DAILY),
+          UsageTarget::Sys => (SYS_USAGE_ORG_HOURLY, SYS_USAGE_ORG_DAILY),
           UsageTarget::Engine(_) => (SYS_USAGE_ENGINE_HOURLY, SYS_USAGE_ENGINE_DAILY),
         };
-        let hourly = tenant_retention_range(hourly_table, tenant_id, end_bucket);
-        let daily = tenant_retention_range(daily_table, tenant_id, daily_end);
+        let hourly = org_retention_range(hourly_table, org_id, end_bucket);
+        let daily = org_retention_range(daily_table, org_id, daily_end);
         self.delete_bounded(*target, &hourly, budget, abort).await?;
         self.delete_bounded(*target, &daily, budget, abort).await?;
       }

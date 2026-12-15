@@ -1,7 +1,7 @@
 //! PostgreSQL 19 AST semantic binder and offline `schema.sql` builder.
 //!
 //! The binder resolves the four-level namespace
-//! (`TenantId -> DatabaseId -> SchemaId -> TableId`), applies `search_path`,
+//! (`OrgId -> DatabaseId -> SchemaId -> TableId`), applies `search_path`,
 //! rejects cross-database reads with SQLSTATE `0A000`, and lowers the
 //! PostgreSQL AST into the shared [`anydb_plan`] plan IR. Keeping it here lets
 //! `anydb_plan` parameterize its shared binder and optimizer over

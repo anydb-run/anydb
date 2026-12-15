@@ -35,11 +35,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       // session lazily loads exactly that scope before dispatch continues.
       self
         .engine
-        .ensure_db_loaded(
-          self.identity.auth.tenant_id,
-          self.identity.auth.db_id,
-          budget,
-        )
+        .ensure_db_loaded(self.identity.auth.org_id, self.identity.auth.db_id, budget)
         .await
         .map_err(store_diag)?;
       if eq_kw(text, "COMMIT") || eq_kw(text, "END") || starts_with_kw(text, "COMMIT") {
@@ -129,7 +125,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
             .tier2
             .unlisten(
               self.env.tier2_id,
-              self.identity.auth.tenant_id,
+              self.identity.auth.org_id,
               self.identity.auth.db_id,
               None,
             )
@@ -139,7 +135,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
             .cluster
             .advisory
             .release_all(
-              self.identity.auth.tenant_id.get(),
+              self.identity.auth.org_id.get(),
               self.identity.auth.db_id.get(),
               self.advisory_session(),
               TimeoutBudget::empty(),
@@ -272,7 +268,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
             stale_schema: Cell::new(false),
             listening_channel_li: self.engine.tier2.listening_channel_li(
               self.env.tier2_id,
-              self.identity.auth.tenant_id,
+              self.identity.auth.org_id,
               self.identity.auth.db_id,
             ),
             tier2_id: self.env.tier2_id,
@@ -309,7 +305,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
             self.apply_guc_write_li(guc_write_li, budget).await?;
             // Publish the new epoch only after the storage commit succeeded.
             self.engine.bump_catalog_epoch(
-              self.identity.auth.tenant_id,
+              self.identity.auth.org_id,
               self.identity.auth.db_id,
               None,
             );

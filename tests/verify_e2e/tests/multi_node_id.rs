@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use anydb::AnyDbConfig;
 use anydb_autoid::{AutoIdKey, AutoIdKind, SysIdAllocator, TiKvAutoIdStore};
-use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget};
 use anydb_catalog::{FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID};
 use anydb_kv_mock::MockTiKvClient;
 use anydb_verify_e2e::{TestResult, VerifyError, message, mock_runtime};
@@ -39,7 +39,7 @@ fn three_nodes_allocate_disjoint_oids_and_table_ids() -> TestResult {
     rt.block_on(Box::pin(async {
       let set = NodeSet::new(3).await?;
       let budget = TimeoutBudget::empty();
-      let tenant = set.auth.tenant_id;
+      let org = set.auth.org_id;
       let db = set.auth.db_id;
       set.reload_all().await?;
       let mut probe = set.session(0);
@@ -51,7 +51,7 @@ fn three_nodes_allocate_disjoint_oids_and_table_ids() -> TestResult {
 
       for sys_id in &sys_id_li {
         for _ in 0..16 {
-          let oid = sys_id.next_oid(tenant, db, 0, budget).await?;
+          let oid = sys_id.next_oid(org, db, 0, budget).await?;
           assert!(oid >= FIRST_USER_OID);
           assert!(oid_set.insert(oid), "duplicate oid {oid}");
         }
@@ -78,7 +78,7 @@ fn auto_id_column_sequence_never_collides_across_nodes() -> TestResult {
     rt.block_on(Box::pin(async {
       let set = NodeSet::new(3).await?;
       let budget = TimeoutBudget::empty();
-      let key = AutoIdKey::column(set.auth.tenant_id.get(), set.auth.db_id.get(), 1, 1);
+      let key = AutoIdKey::column(set.auth.org_id.get(), set.auth.db_id.get(), 1, 1);
       let mut seen = BTreeSet::new();
       for node in &set.node_li {
         for _ in 0..12 {
@@ -104,15 +104,15 @@ fn row_and_gin_document_domains_stay_disjoint_per_node() -> TestResult {
     rt.block_on(Box::pin(async {
       let set = NodeSet::new(3).await?;
       let budget = TimeoutBudget::empty();
-      let tenant = set.auth.tenant_id;
+      let org = set.auth.org_id;
       let db = set.auth.db_id;
       let mut row_set = BTreeSet::new();
       let mut gin_set = BTreeSet::new();
       let sys_id_li = sys_id_li(&set)?;
       for sys_id in &sys_id_li {
         for _ in 0..12 {
-          assert!(row_set.insert(sys_id.next_row_id(tenant, db, 0, budget).await?));
-          assert!(gin_set.insert(sys_id.next_gin_doc_id(tenant, db, 0, budget).await?));
+          assert!(row_set.insert(sys_id.next_row_id(org, db, 0, budget).await?));
+          assert!(gin_set.insert(sys_id.next_gin_doc_id(org, db, 0, budget).await?));
         }
       }
       assert_eq!(row_set.len(), 36);
@@ -123,31 +123,31 @@ fn row_and_gin_document_domains_stay_disjoint_per_node() -> TestResult {
 }
 
 #[test]
-fn invalidation_scopes_do_not_cross_tenant_or_database() -> TestResult {
+fn invalidation_scopes_do_not_cross_org_or_database() -> TestResult {
   on_test_stack(|| {
     let rt = mock_runtime()?;
     rt.block_on(Box::pin(async {
       let set = NodeSet::new(2).await?;
       let budget = TimeoutBudget::empty();
-      let tenant = set.auth.tenant_id;
+      let org = set.auth.org_id;
       let db = set.auth.db_id;
-      let other_tenant = TenantId::new(tenant.get().saturating_add(1));
+      let other_org = OrgId::new(org.get().saturating_add(1));
       let other_db = DatabaseId::new(db.get().saturating_add(1));
       let sys_id_li = sys_id_li(&set)?;
 
       for sys_id in &sys_id_li {
-        sys_id.next_oid(tenant, db, 0, budget).await?;
-        sys_id.next_oid(tenant, other_db, 0, budget).await?;
-        sys_id.next_oid(other_tenant, db, 0, budget).await?;
+        sys_id.next_oid(org, db, 0, budget).await?;
+        sys_id.next_oid(org, other_db, 0, budget).await?;
+        sys_id.next_oid(other_org, db, 0, budget).await?;
       }
 
       // Dropping one database window must leave the other two resident.
       let sys_id = &sys_id_li[0];
-      assert!(sys_id.invalidate_db(tenant.get(), db.get()) > 0);
-      assert!(sys_id.invalidate_tenant(other_tenant.get()) > 0);
+      assert!(sys_id.invalidate_db(org.get(), db.get()) > 0);
+      assert!(sys_id.invalidate_org(other_org.get()) > 0);
       assert!(
-        sys_id.invalidate_db(tenant.get(), other_db.get()) > 0,
-        "an unrelated tenant invalidation evicted this database window"
+        sys_id.invalidate_db(org.get(), other_db.get()) > 0,
+        "an unrelated org invalidation evicted this database window"
       );
       Ok(())
     }))
@@ -161,12 +161,12 @@ fn a_shared_watermark_rebase_fences_every_node_after_invalidation() -> TestResul
     rt.block_on(Box::pin(async {
       let set = NodeSet::new(2).await?;
       let budget = TimeoutBudget::empty();
-      let tenant = set.auth.tenant_id;
+      let org = set.auth.org_id;
       let db = set.auth.db_id;
-      let key = AutoIdKey::system(AutoIdKind::Oid, tenant.get(), db.get());
+      let key = AutoIdKey::system(AutoIdKind::Oid, org.get(), db.get());
       let sys_id_li = sys_id_li(&set)?;
 
-      let first = sys_id_li[0].next_oid(tenant, db, 0, budget).await?;
+      let first = sys_id_li[0].next_oid(org, db, 0, budget).await?;
       assert_eq!(first, FIRST_USER_OID);
 
       let rebase = i64::from(FIRST_USER_OID) + 1_000_000;
@@ -176,14 +176,14 @@ fn a_shared_watermark_rebase_fences_every_node_after_invalidation() -> TestResul
 
       // A resident window may still hand out its reserved range; after it is
       // invalidated the next node must observe the shared durable watermark.
-      sys_id_li[0].invalidate_db(tenant.get(), db.get());
-      let after = sys_id_li[0].next_oid(tenant, db, 0, budget).await?;
+      sys_id_li[0].invalidate_db(org.get(), db.get());
+      let after = sys_id_li[0].next_oid(org, db, 0, budget).await?;
       assert!(
         i64::from(after) >= rebase,
         "stale resident window escaped the rebased watermark: {after}"
       );
 
-      let from_peer = sys_id_li[1].next_oid(tenant, db, 0, budget).await?;
+      let from_peer = sys_id_li[1].next_oid(org, db, 0, budget).await?;
       assert_ne!(after, from_peer, "the rebased window collided");
       Ok(())
     }))

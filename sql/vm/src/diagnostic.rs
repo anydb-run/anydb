@@ -311,7 +311,7 @@ const FATAL_STATE_LI: [SqlState; 8] = [
   SqlState::from_code(CODE_CANNOT_CONNECT_NOW),
 ];
 
-/// Whether a condition is fatal for a multi-tenant engine and cannot be
+/// Whether a condition is fatal for a multi-org engine and cannot be
 /// handled by `WHEN OTHERS`.
 #[inline]
 pub fn is_fatal(state: SqlState) -> bool {

@@ -26,8 +26,8 @@ pub(crate) enum PgSysFunc {
   SessionUser,
   /// `current_role`
   CurrentRole,
-  /// `current_tenant`
-  CurrentTenant,
+  /// `current_org`
+  CurrentOrg,
   /// `current_setting`
   CurrentSetting,
   /// `set_config`
@@ -176,7 +176,7 @@ impl PgSysFunc {
       Self::CurrentUser => "current_user",
       Self::SessionUser => "session_user",
       Self::CurrentRole => "current_role",
-      Self::CurrentTenant => "current_tenant",
+      Self::CurrentOrg => "current_org",
       Self::CurrentSetting => "current_setting",
       Self::SetConfig => "set_config",
       Self::PgBackendPid => "pg_backend_pid",
@@ -290,7 +290,7 @@ impl PgSysFunc {
         ret: SqlType::Name,
         variadic: false,
       },
-      Self::CurrentTenant => FuncSig {
+      Self::CurrentOrg => FuncSig {
         arg_li: &[],
         ret: SqlType::Text,
         variadic: false,
@@ -629,7 +629,7 @@ impl PgSysFunc {
         | Self::CurrentUser
         | Self::SessionUser
         | Self::CurrentRole
-        | Self::CurrentTenant
+        | Self::CurrentOrg
         | Self::PgBackendPid
         | Self::PgIsInRecovery
         | Self::PgIsWalReplayPaused

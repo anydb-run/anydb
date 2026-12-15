@@ -1,15 +1,15 @@
 //! Relational catalog snapshots consumed by the dictionary synthesizer.
 //!
 //! Each descriptor mirrors only the facts a dictionary view exposes. The
-//! `From` implementations bind engine metadata (`TableMeta`, `TenantRole`) to
-//! those descriptors without copying a second per-tenant catalog: rows are
+//! `From` implementations bind engine metadata (`TableMeta`, `OrgRole`) to
+//! those descriptors without copying a second per-org catalog: rows are
 //! rendered on demand from the shared snapshot.
 
-use anydb_base::{ColId, DatabaseId, SchemaId, SqlType, TableId, TenantId};
+use anydb_base::{ColId, DatabaseId, OrgId, SchemaId, SqlType, TableId};
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, IndexMeta, OracleTableExt, TableMeta,
 };
-use anydb_tenant::TenantRole;
+use anydb_org::OrgRole;
 
 /// Converts a wide identifier into the exact numeric width of a dictionary row.
 #[inline]
@@ -21,9 +21,9 @@ pub(crate) fn id_i64(value: u64) -> i64 {
 /// One Oracle user. In Oracle a user and its schema share one identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DictUser {
-  /// Tenant owning the user.
-  pub tenant_id: TenantId,
-  /// Database the user is confined to, or `None` for the whole tenant.
+  /// Org owning the user.
+  pub org_id: OrgId,
+  /// Database the user is confined to, or `None` for the whole org.
   pub db_id: Option<DatabaseId>,
   /// Schema identity of the user.
   pub schema_id: SchemaId,
@@ -35,13 +35,13 @@ impl DictUser {
   /// Builds one user descriptor.
   #[must_use]
   pub fn new(
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: Option<DatabaseId>,
     schema_id: SchemaId,
     name: impl Into<String>,
   ) -> Self {
     Self {
-      tenant_id,
+      org_id,
       db_id,
       schema_id,
       name: name.into(),
@@ -49,10 +49,10 @@ impl DictUser {
   }
 }
 
-impl From<&TenantRole> for DictUser {
-  fn from(role: &TenantRole) -> Self {
+impl From<&OrgRole> for DictUser {
+  fn from(role: &OrgRole) -> Self {
     Self {
-      tenant_id: role.tenant_id,
+      org_id: role.org_id,
       db_id: role.allowed_db_id,
       schema_id: SchemaId::new(role.role_id.get()),
       name: role.name.to_string(),
@@ -356,8 +356,8 @@ impl From<&IndexMeta> for DictIndex {
 /// One table descriptor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DictTable {
-  /// Tenant owning the table.
-  pub tenant_id: TenantId,
+  /// Org owning the table.
+  pub org_id: OrgId,
   /// Database owning the table.
   pub db_id: DatabaseId,
   /// Schema owning the table.
@@ -388,14 +388,14 @@ impl DictTable {
   /// Builds one table descriptor with Oracle defaults.
   #[must_use]
   pub fn new(
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     schema_id: SchemaId,
     table_id: TableId,
     name: impl Into<String>,
   ) -> Self {
     Self {
-      tenant_id,
+      org_id,
       db_id,
       schema_id,
       table_id,
@@ -477,7 +477,7 @@ impl DictTable {
   #[must_use]
   pub fn from_meta(meta: &TableMeta) -> Self {
     Self {
-      tenant_id: meta.tenant_id,
+      org_id: meta.org_id,
       db_id: meta.db_id,
       schema_id: meta.schema_id,
       table_id: meta.table_id,

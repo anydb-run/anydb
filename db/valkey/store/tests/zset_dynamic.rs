@@ -1,6 +1,6 @@
 use core::{cell::Cell, future::Future, slice::from_ref, str};
 
-use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget};
 use anydb_kv::{KvError, TxnCfg, TxnMode};
 use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
 use anydb_valkey_store::{
@@ -32,8 +32,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   })
 }
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn db() -> DatabaseId {
@@ -55,7 +55,7 @@ fn fixture() -> Fixture {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster.clone(), codec);
-  let store = ValkeyStore::new(client, keyspace.clone(), tenant(), db())
+  let store = ValkeyStore::new(client, keyspace.clone(), org(), db())
     .unwrap()
     .with_clock(now_ms);
   Fixture {
@@ -67,7 +67,7 @@ fn fixture() -> Fixture {
 
 impl Fixture {
   fn meta(&self, key: &[u8]) -> Option<ValkeyMeta> {
-    let physical = self.keyspace.pack(&meta_key(tenant(), phys(), key));
+    let physical = self.keyspace.pack(&meta_key(org(), phys(), key));
     self
       .cluster
       .get_value(&physical, self.cluster.tso_one())
@@ -94,8 +94,8 @@ impl Fixture {
   }
 
   fn tag_pair_li(&self, version: u64, tag: SubTag) -> PairLi {
-    let begin = anydb_valkey_store::sub_key(tenant(), phys(), version, tag, b"");
-    let end = version_end(tenant(), phys(), version);
+    let begin = anydb_valkey_store::sub_key(org(), phys(), version, tag, b"");
+    let end = version_end(org(), phys(), version);
     let physical_begin = self.keyspace.pack(&begin);
     let physical_end = self.keyspace.pack(&end);
     self
@@ -117,7 +117,7 @@ impl Fixture {
     let write_li = vec![(
       self
         .keyspace
-        .pack(&counter_slot_key(tenant(), phys(), version, slot)),
+        .pack(&counter_slot_key(org(), phys(), version, slot)),
       Some(value.to_be_bytes().to_vec()),
     )];
     let start_ts = self.cluster.tso_one();
@@ -133,7 +133,7 @@ impl Fixture {
     meta.len_mode = 1;
     meta.exact_len = -1;
     let write_li = vec![(
-      self.keyspace.pack(&meta_key(tenant(), phys(), key)),
+      self.keyspace.pack(&meta_key(org(), phys(), key)),
       Some(encode_meta(&meta).unwrap()),
     )];
     let start_ts = self.cluster.tso_one();
@@ -668,7 +668,7 @@ fn external_row_write_avoids_the_exclusive_metadata_lock() {
   let q0_slot = counter_shard_of(b"q00000");
   f.seed_shard(version, q0_slot, 100);
   let codec = f.cluster.codec("anydb").unwrap();
-  let guard_key = meta_key(tenant(), phys(), b"z");
+  let guard_key = meta_key(org(), phys(), b"z");
   let mut guard = block_on(begin_mock(
     f.cluster.clone(),
     codec,

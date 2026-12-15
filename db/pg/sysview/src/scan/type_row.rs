@@ -55,7 +55,7 @@ pub(super) fn enum_type_row_li<S: MetaSource>(source: &S, scope_li: &[Scope]) ->
   let mut out = Vec::new();
   for scope in scope_li {
     let mut index = 0;
-    while let Some(item) = source.enum_at(scope.tenant, scope.db, index) {
+    while let Some(item) = source.enum_at(scope.org, scope.db, index) {
       out.push(enum_type_row(&item, false));
       out.push(enum_type_row(&item, true));
       index += 1;
@@ -79,7 +79,7 @@ pub(super) fn enum_label_row_li<S: MetaSource>(source: &S, scope_li: &[Scope]) -
   let mut out = Vec::new();
   for scope in scope_li {
     let mut index = 0;
-    while let Some(item) = source.enum_at(scope.tenant, scope.db, index) {
+    while let Some(item) = source.enum_at(scope.org, scope.db, index) {
       out.extend(
         item
           .label_li
@@ -230,7 +230,7 @@ pub(super) fn table_row_as<S: MetaSource>(
     CatalogKind::Class => (inner == 0).then(|| {
       let rel_type = row_ctx.oid_map.rel_type(table.meta.pg_oid).unwrap_or(0);
       (
-        class_row(row_ctx.source, row_ctx.scope.tenant, table, rel_type),
+        class_row(row_ctx.source, row_ctx.scope.org, table, rel_type),
         1,
       )
     }),
@@ -350,7 +350,7 @@ pub(super) fn lookup_non_table_class_by_oid<S: MetaSource>(
   oid: u32,
 ) -> Option<Row> {
   for scope in scope_li {
-    if let Some(view) = source.view_by_oid(scope.tenant, scope.db, oid) {
+    if let Some(view) = source.view_by_oid(scope.org, scope.db, oid) {
       let rel_type = derived_rel_type(view.view_id);
       return Some(view_class_row(source, *scope, &view, rel_type));
     }
@@ -358,19 +358,19 @@ pub(super) fn lookup_non_table_class_by_oid<S: MetaSource>(
   let oid_map = cached_oid_map(ctx, source);
   for scope in scope_li {
     let mut index = 0;
-    while let Some(table) = source.table_at(scope.tenant, scope.db, index) {
+    while let Some(table) = source.table_at(scope.org, scope.db, index) {
       if let Some((idx, _)) = effective_index_li(&table, &oid_map)
         .into_iter()
         .find(|(idx, _)| idx.pg_oid == oid)
       {
-        return Some(index_class_row(source, scope.tenant, &table.meta, &idx));
+        return Some(index_class_row(source, scope.org, &table.meta, &idx));
       }
       index += 1;
     }
   }
   for scope in scope_li {
     let mut index = 0;
-    while let Some(sequence) = source.sequence_at(scope.tenant, scope.db, index) {
+    while let Some(sequence) = source.sequence_at(scope.org, scope.db, index) {
       if sequence_oid(&sequence) == oid {
         return Some(sequence_class_row(source, *scope, &sequence, oid));
       }
@@ -392,7 +392,7 @@ pub(super) fn lookup_non_table_class_by_name<S: MetaSource>(
 ) -> Option<Row> {
   for scope in scope_li {
     let mut index = 0;
-    while let Some(view) = source.view_at(scope.tenant, scope.db, index) {
+    while let Some(view) = source.view_at(scope.org, scope.db, index) {
       if view.schema_id == schema_id && view.name.as_str() == name {
         let rel_type = derived_rel_type(view.view_id);
         return Some(view_class_row(source, *scope, &view, rel_type));
@@ -403,20 +403,20 @@ pub(super) fn lookup_non_table_class_by_name<S: MetaSource>(
   let oid_map = cached_oid_map(ctx, source);
   for scope in scope_li {
     let mut index = 0;
-    while let Some(table) = source.table_at(scope.tenant, scope.db, index) {
+    while let Some(table) = source.table_at(scope.org, scope.db, index) {
       if table.meta.schema_id == schema_id
         && let Some((idx, _)) = effective_index_li(&table, &oid_map)
           .into_iter()
           .find(|(idx, _)| idx.name.as_str() == name)
       {
-        return Some(index_class_row(source, scope.tenant, &table.meta, &idx));
+        return Some(index_class_row(source, scope.org, &table.meta, &idx));
       }
       index += 1;
     }
   }
   for scope in scope_li {
     let mut index = 0;
-    while let Some(sequence) = source.sequence_at(scope.tenant, scope.db, index) {
+    while let Some(sequence) = source.sequence_at(scope.org, scope.db, index) {
       if sequence.schema_id == schema_id && sequence.name.as_str() == name {
         let oid = sequence_oid(&sequence);
         return Some(sequence_class_row(source, *scope, &sequence, oid));
@@ -441,22 +441,22 @@ pub(super) fn class_row_li<S: MetaSource>(
   let mut out = Vec::new();
   for scope in scope_li {
     let mut table_idx = 0;
-    while let Some(table) = source.table_at(scope.tenant, scope.db, table_idx) {
+    while let Some(table) = source.table_at(scope.org, scope.db, table_idx) {
       let rel_type = oid_map.rel_type(table.meta.pg_oid).unwrap_or(0);
-      out.push(class_row(source, scope.tenant, &table, rel_type));
+      out.push(class_row(source, scope.org, &table, rel_type));
       for (idx, _) in effective_index_li(&table, &oid_map) {
-        out.push(index_class_row(source, scope.tenant, &table.meta, &idx));
+        out.push(index_class_row(source, scope.org, &table.meta, &idx));
       }
       table_idx += 1;
     }
     let mut view_idx = 0;
-    while let Some(view) = source.view_at(scope.tenant, scope.db, view_idx) {
+    while let Some(view) = source.view_at(scope.org, scope.db, view_idx) {
       let rel_type = oid_map.rel_type(view.view_id).unwrap_or(0);
       out.push(view_class_row(source, *scope, &view, rel_type));
       view_idx += 1;
     }
     let mut seq_idx = 0;
-    while let Some(sequence) = source.sequence_at(scope.tenant, scope.db, seq_idx) {
+    while let Some(sequence) = source.sequence_at(scope.org, scope.db, seq_idx) {
       let oid = sequence_oid(&sequence);
       out.push(sequence_class_row(source, *scope, &sequence, oid));
       seq_idx += 1;
@@ -532,7 +532,7 @@ pub(super) fn attribute_row<S: MetaSource>(
   };
   let array_oid = column.enum_type_oid.and_then(|oid| {
     source
-      .enum_by_oid(scope.tenant, scope.db, oid)
+      .enum_by_oid(scope.org, scope.db, oid)
       .map(|item| item.array_oid)
   });
   let wire_oid = OidMap::catalog_type_oid(

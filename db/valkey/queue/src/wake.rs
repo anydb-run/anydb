@@ -11,7 +11,7 @@
 
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
-use anydb_base::TenantId;
+use anydb_base::OrgId;
 use anydb_cdc::{CdcChange, WatchEvent, WatchKind};
 use anydb_valkey_store::{PhysDb, key_hash8, parse_meta_key};
 use hio::{
@@ -23,11 +23,11 @@ use hio::{
 };
 use hio_mesh::{CoreWakeGate, InboxRx, InboxTx, inbox_channel};
 
-/// One cross-core notification scoped by tenant, physical database and key hash.
+/// One cross-core notification scoped by org, physical database and key hash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyWakeMsg {
-  /// Tenant owning the modified key.
-  pub tenant_id: TenantId,
+  /// Org owning the modified key.
+  pub org_id: OrgId,
   /// Physical database generation owning the modified key.
   pub phys_db: PhysDb,
   /// Database map epoch of the writer, when known.
@@ -46,9 +46,9 @@ impl KeyWakeMsg {
   /// Builds one scoped key wake notification without a map epoch constraint.
   #[inline]
   #[must_use]
-  pub const fn new(tenant_id: TenantId, phys_db: PhysDb, key_hash: [u8; 8], wake_cnt: u32) -> Self {
+  pub const fn new(org_id: OrgId, phys_db: PhysDb, key_hash: [u8; 8], wake_cnt: u32) -> Self {
     Self {
-      tenant_id,
+      org_id,
       phys_db,
       db_epoch: None,
       key_hash,
@@ -353,8 +353,8 @@ impl<W: RemoteWake> KeyWakeInbox<W> {
   ///
   /// Forwards the remote wake failure instead of silently dropping it.
   #[inline]
-  pub fn wake(&self, tenant_id: TenantId, phys_db: PhysDb, key: &[u8], cnt: usize) -> IoResult<()> {
-    self.wake_hash(tenant_id, phys_db, key_hash8(key), cnt)
+  pub fn wake(&self, org_id: OrgId, phys_db: PhysDb, key: &[u8], cnt: usize) -> IoResult<()> {
+    self.wake_hash(org_id, phys_db, key_hash8(key), cnt)
   }
 
   /// Publishes one already computed logical-key hash into this own inbox.
@@ -366,12 +366,12 @@ impl<W: RemoteWake> KeyWakeInbox<W> {
   #[inline]
   pub fn wake_hash(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     phys_db: PhysDb,
     hash: [u8; 8],
     cnt: usize,
   ) -> IoResult<()> {
-    self.wake_scoped(tenant_id, phys_db, None, hash, cnt)
+    self.wake_scoped(org_id, phys_db, None, hash, cnt)
   }
 
   /// Publishes one scoped key notification with an optional database map epoch.
@@ -383,7 +383,7 @@ impl<W: RemoteWake> KeyWakeInbox<W> {
   #[inline]
   pub fn wake_scoped(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     phys_db: PhysDb,
     db_epoch: Option<u64>,
     hash: [u8; 8],
@@ -394,7 +394,7 @@ impl<W: RemoteWake> KeyWakeInbox<W> {
     }
     let wake_cnt = u32::try_from(cnt).unwrap_or(u32::MAX);
     let msg = KeyWakeMsg {
-      tenant_id,
+      org_id,
       phys_db,
       db_epoch,
       key_hash: hash,
@@ -481,14 +481,14 @@ impl<W: RemoteWake> KeyWakeInbox<W> {
     };
     // A watch event may already name a logical key (a local foreground write),
     // while a CDC change always names the physical metadata row.
-    let (tenant_id, phys_db, hash) = match parse_meta_key(key) {
-      Some(view) => (view.tenant_id, view.phys_db, view.hash),
-      None => (TenantId::new(0), PhysDb::identity(0), key_hash8(key)),
+    let (org_id, phys_db, hash) = match parse_meta_key(key) {
+      Some(view) => (view.org_id, view.phys_db, view.hash),
+      None => (OrgId::new(0), PhysDb::identity(0), key_hash8(key)),
     };
     match event.kind {
-      WatchKind::BlockingList => self.wake_hash(tenant_id, phys_db, hash, 1).map(|()| true),
+      WatchKind::BlockingList => self.wake_hash(org_id, phys_db, hash, 1).map(|()| true),
       WatchKind::StreamRead => self
-        .wake_hash(tenant_id, phys_db, hash, usize::MAX)
+        .wake_hash(org_id, phys_db, hash, usize::MAX)
         .map(|()| true),
       WatchKind::SysMeta | WatchKind::Generic => Ok(false),
     }
@@ -511,7 +511,7 @@ impl<W: RemoteWake> KeyWakeInbox<W> {
       return Ok(false);
     };
     self
-      .wake_hash(view.tenant_id, view.phys_db, view.hash, usize::MAX)
+      .wake_hash(view.org_id, view.phys_db, view.hash, usize::MAX)
       .map(|()| true)
   }
 
@@ -627,8 +627,8 @@ impl<W: RemoteWake> KeyWakeHandle<W> {
   ///
   /// Forwards the remote wake failure instead of silently dropping it.
   #[inline]
-  pub fn wake(&self, tenant_id: TenantId, phys_db: PhysDb, key: &[u8], cnt: usize) -> IoResult<()> {
-    self.wake_hash(tenant_id, phys_db, key_hash8(key), cnt)
+  pub fn wake(&self, org_id: OrgId, phys_db: PhysDb, key: &[u8], cnt: usize) -> IoResult<()> {
+    self.wake_hash(org_id, phys_db, key_hash8(key), cnt)
   }
 
   /// Publishes one already computed logical-key hash.
@@ -640,12 +640,12 @@ impl<W: RemoteWake> KeyWakeHandle<W> {
   #[inline]
   pub fn wake_hash(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     phys_db: PhysDb,
     hash: [u8; 8],
     cnt: usize,
   ) -> IoResult<()> {
-    self.wake_scoped(tenant_id, phys_db, None, hash, cnt)
+    self.wake_scoped(org_id, phys_db, None, hash, cnt)
   }
 
   /// Publishes one scoped key notification with an optional database map epoch.
@@ -661,7 +661,7 @@ impl<W: RemoteWake> KeyWakeHandle<W> {
   #[inline]
   pub fn wake_scoped(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     phys_db: PhysDb,
     db_epoch: Option<u64>,
     hash: [u8; 8],
@@ -672,7 +672,7 @@ impl<W: RemoteWake> KeyWakeHandle<W> {
     }
     let wake_cnt = u32::try_from(cnt).unwrap_or(u32::MAX);
     let msg = KeyWakeMsg {
-      tenant_id,
+      org_id,
       phys_db,
       db_epoch,
       key_hash: hash,

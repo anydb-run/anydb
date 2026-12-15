@@ -103,7 +103,7 @@ impl SysViewProviderSpi for MockSeqHost {
   fn is_billing_view(_view_id: u32) -> bool {
     false
   }
-  fn is_tenant_scope_view(_view_id: u32) -> bool {
+  fn is_org_scope_view(_view_id: u32) -> bool {
     false
   }
   fn is_readonly_system_id(_id: u32) -> bool {

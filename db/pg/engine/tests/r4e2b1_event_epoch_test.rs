@@ -86,7 +86,7 @@ fn replication_phys_index_resolves_tables() -> TestResult {
   rt.block_on(async {
     let cfg = AnyDbConfig::default();
     let engine = Rc::new(mock_engine(&cfg)?);
-    let (tenant, db, role) = engine
+    let (org, db, role) = engine
       .seed(
         "phys_index",
         "phys_index_db",
@@ -94,16 +94,15 @@ fn replication_phys_index_resolves_tables() -> TestResult {
         TimeoutCeiling::default(),
       )
       .await?;
-    let tenant_id = tenant.tenant_id;
+    let org_id = org.org_id;
     let db_id = db.db_id;
-    let mut session =
-      EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(tenant, db, role).identity);
+    let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, db, role).identity);
     exec(&mut session, "CREATE TABLE phys_idx (id int4 PRIMARY KEY);").await?;
     let dir = engine.probe().dir;
     let (phys, scope) = {
       let dir = dir.borrow();
       let table = dir
-        .table(tenant_id, db_id, "phys_idx")
+        .table(org_id, db_id, "phys_idx")
         .ok_or("created table is missing from the directory")?;
       (
         table.meta.phys_table_id,
@@ -112,7 +111,7 @@ fn replication_phys_index_resolves_tables() -> TestResult {
     };
     let dir = dir.borrow();
     let found = dir
-      .table_by_phys_id(tenant_id, db_id, phys, scope)
+      .table_by_phys_id(org_id, db_id, phys, scope)
       .ok_or("physical table index did not resolve the created table")?;
     assert_eq!(found.meta.phys_table_id, phys);
     assert_eq!(found.meta.name.as_str(), "phys_idx");
@@ -127,7 +126,7 @@ fn node_lease_reports_global_schema_epoch_across_databases() -> TestResult {
   rt.block_on(async {
     let cfg = AnyDbConfig::default();
     let engine = Rc::new(mock_engine(&cfg)?);
-    let (tenant, db, role) = engine
+    let (org, db, role) = engine
       .seed(
         "epoch_global",
         "epoch_db1",
@@ -135,8 +134,7 @@ fn node_lease_reports_global_schema_epoch_across_databases() -> TestResult {
         TimeoutCeiling::default(),
       )
       .await?;
-    let mut session =
-      EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(tenant, db, role).identity);
+    let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, db, role).identity);
     exec(
       &mut session,
       "CREATE TABLE epoch_one (id int4 PRIMARY KEY);",
@@ -154,7 +152,7 @@ fn node_lease_reports_global_schema_epoch_across_databases() -> TestResult {
 
     // A second database on the same node must not lower the reported applied
     // watermark; the node reports the highest resident database epoch.
-    let (tenant2, db2, role2) = engine
+    let (org2, db2, role2) = engine
       .seed(
         "epoch_global",
         "epoch_db2",
@@ -162,10 +160,8 @@ fn node_lease_reports_global_schema_epoch_across_databases() -> TestResult {
         TimeoutCeiling::default(),
       )
       .await?;
-    let mut session2 = EmbedSqlSession::new(
-      Rc::clone(&engine),
-      auth_lookup(tenant2, db2, role2).identity,
-    );
+    let mut session2 =
+      EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org2, db2, role2).identity);
     exec(
       &mut session2,
       "CREATE TABLE epoch_two (id int4 PRIMARY KEY);",

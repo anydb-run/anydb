@@ -5,7 +5,7 @@
 mod support;
 use std::{error, rc::Rc};
 
-use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget};
 use anydb_catalog::{IndexKind, IndexMeta};
 use anydb_index::EXPR_MAGIC;
 use anydb_kv_mock::MockTiKvClient;
@@ -20,21 +20,21 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 type Session = (
   Rc<EngineCtx<MockTiKvClient>>,
   EmbedSqlSession<MockTiKvClient>,
-  TenantId,
+  OrgId,
   DatabaseId,
 );
 
 async fn new_session() -> Result<Session, Box<dyn error::Error>> {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-  let (tenant, database, role) = engine
+  let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", Default::default())
     .await?;
-  let (tenant_id, db_id) = (tenant.tenant_id, database.db_id);
-  let auth = auth_lookup(tenant, database, role).identity.clone();
+  let (org_id, db_id) = (org.org_id, database.db_id);
+  let auth = auth_lookup(org, database, role).identity.clone();
   Ok((
     Rc::clone(&engine),
     EmbedSqlSession::new(engine, auth),
-    tenant_id,
+    org_id,
     db_id,
   ))
 }
@@ -79,7 +79,7 @@ fn cell(out: &QueryOutcome, row: usize, col: usize) -> String {
 
 fn index_of(
   engine: &EngineCtx<MockTiKvClient>,
-  tenant: TenantId,
+  org: OrgId,
   db: DatabaseId,
   table: &str,
   index: &str,
@@ -88,7 +88,7 @@ fn index_of(
     .probe()
     .dir
     .borrow()
-    .table(tenant, db, table)
+    .table(org, db, table)
     .and_then(|embed| {
       embed
         .meta
@@ -102,7 +102,7 @@ fn index_of(
 
 fn index_in(
   engine: &EngineCtx<MockTiKvClient>,
-  tenant: TenantId,
+  org: OrgId,
   db: DatabaseId,
   schema: &str,
   table: &str,
@@ -110,10 +110,10 @@ fn index_in(
 ) -> Result<IndexMeta, Box<dyn error::Error>> {
   let dir = engine.probe().dir.borrow();
   let schema_meta = dir
-    .schema(tenant, db, schema)
+    .schema(org, db, schema)
     .ok_or_else(|| format!("schema {schema} is missing"))?;
   dir
-    .table_in(tenant, db, schema_meta.schema_id, table)
+    .table_in(org, db, schema_meta.schema_id, table)
     .and_then(|embed| {
       embed
         .meta
@@ -127,7 +127,7 @@ fn index_in(
 
 fn table_id(
   engine: &EngineCtx<MockTiKvClient>,
-  tenant: TenantId,
+  org: OrgId,
   db: DatabaseId,
   name: &str,
 ) -> Result<u64, String> {
@@ -135,7 +135,7 @@ fn table_id(
     .probe()
     .dir
     .borrow()
-    .table(tenant, db, name)
+    .table(org, db, name)
     .map(|embed| embed.meta.table_id.get())
     .ok_or_else(|| format!("table {name} is missing"))
 }
@@ -157,11 +157,11 @@ async fn nearest_phnsw(
 fn expression_unique_partial_and_nulls_distinct() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (engine, mut session, tenant_id, db_id) = new_session().await?;
+    let (engine, mut session, org_id, db_id) = new_session().await?;
     run(&mut session, "CREATE TABLE users (id int8 PRIMARY KEY, email text, active bool)").await?;
     run(&mut session, "INSERT INTO users VALUES (1, 'A@x.com', true), (2, 'b@x.com', true)").await?;
     run(&mut session, "CREATE UNIQUE INDEX users_lower_email ON users ((lower(email)))").await?;
-    let index = index_of(&engine, tenant_id, db_id, "users", "users_lower_email")?;
+    let index = index_of(&engine, org_id, db_id, "users", "users_lower_email")?;
     assert!(index.expr_raw.as_deref().is_some_and(is_binary));
     // A different-case duplicate hits the expression key.
     let dupe = run_err(&mut session, "INSERT INTO users VALUES (3, 'a@X.com', true)").await?;
@@ -191,7 +191,7 @@ fn expression_unique_partial_and_nulls_distinct() -> TestResult {
     // A binary partial predicate is arbitrated without the host row scan.
     run(&mut session, "CREATE TABLE events (id int8 PRIMARY KEY, code text, active bool)").await?;
     run(&mut session, "CREATE UNIQUE INDEX events_active_code ON events (code) WHERE active = true").await?;
-    let partial = index_of(&engine, tenant_id, db_id, "events", "events_active_code")?;
+    let partial = index_of(&engine, org_id, db_id, "events", "events_active_code")?;
     assert!(partial.pred_raw.as_deref().is_some_and(is_binary));
     run(&mut session, "INSERT INTO events VALUES (1, 'x', true), (2, 'x', false)").await?;
     assert_eq!(run_err(&mut session, "INSERT INTO events VALUES (3, 'x', true)").await?.sqlstate, "23505");
@@ -218,7 +218,7 @@ fn expression_unique_partial_and_nulls_distinct() -> TestResult {
 fn durable_gin_backfill_survives_reload_and_drop() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (engine, mut session, tenant_id, db_id) = new_session().await?;
+    let (engine, mut session, org_id, db_id) = new_session().await?;
     run(
       &mut session,
       "CREATE TABLE gdocs (id int8 PRIMARY KEY, body text)",
@@ -234,20 +234,20 @@ fn durable_gin_backfill_survives_reload_and_drop() -> TestResult {
       "CREATE INDEX gdocs_gin ON gdocs USING gin (to_tsvector('simple', body))",
     )
     .await?;
-    let tid = table_id(&engine, tenant_id, db_id, "gdocs")?;
+    let tid = table_id(&engine, org_id, db_id, "gdocs")?;
     assert!(engine.tier2.has_gin(tid));
     let query = "SELECT id FROM gdocs \
                  WHERE to_tsvector('simple', body) @@ to_tsquery('simple', 'alpha')";
     assert_eq!(cell(&run(&mut session, query).await?, 0, 0), "1");
-    engine.mark_db_stale(tenant_id, db_id, 0, None);
+    engine.mark_db_stale(org_id, db_id, 0, None);
     engine
-      .ensure_db_loaded(tenant_id, db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(org_id, db_id, TimeoutBudget::empty())
       .await?;
     assert!(engine.tier2.has_gin(tid), "GIN restored from index kind");
     assert_eq!(cell(&run(&mut session, query).await?, 0, 0), "1");
     run(&mut session, "DROP INDEX gdocs_gin").await?;
     assert!(!engine.tier2.has_gin(tid), "DROP INDEX evicts Tier-2 GIN");
-    assert!(index_of(&engine, tenant_id, db_id, "gdocs", "gdocs_gin").is_err());
+    assert!(index_of(&engine, org_id, db_id, "gdocs", "gdocs_gin").is_err());
     Ok(())
   })
 }
@@ -256,7 +256,7 @@ fn durable_gin_backfill_survives_reload_and_drop() -> TestResult {
 fn jsonb_gin_is_non_registrable_and_reload_safe() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (engine, mut session, tenant_id, db_id) = new_session().await?;
+    let (engine, mut session, org_id, db_id) = new_session().await?;
     run(
       &mut session,
       "CREATE TABLE jdocs (id int8 PRIMARY KEY, payload jsonb)",
@@ -272,13 +272,13 @@ fn jsonb_gin_is_non_registrable_and_reload_safe() -> TestResult {
       "CREATE INDEX jdocs_gin ON jdocs USING gin (payload)",
     )
     .await?;
-    let tid = table_id(&engine, tenant_id, db_id, "jdocs")?;
-    let index = index_of(&engine, tenant_id, db_id, "jdocs", "jdocs_gin")?;
+    let tid = table_id(&engine, org_id, db_id, "jdocs")?;
+    let index = index_of(&engine, org_id, db_id, "jdocs", "jdocs_gin")?;
     assert!(matches!(&index.kind, IndexKind::Gin { raw } if raw.as_slice() == b"GIN0"));
     assert!(!engine.tier2.has_gin(tid));
-    engine.mark_db_stale(tenant_id, db_id, 0, None);
+    engine.mark_db_stale(org_id, db_id, 0, None);
     engine
-      .ensure_db_loaded(tenant_id, db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(org_id, db_id, TimeoutBudget::empty())
       .await?;
     assert!(!engine.tier2.has_gin(tid));
     let rows = run(
@@ -295,7 +295,7 @@ fn jsonb_gin_is_non_registrable_and_reload_safe() -> TestResult {
 fn partitioned_gin_searches_every_leaf_and_survives_reload() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (engine, mut session, tenant_id, db_id) = new_session().await?;
+    let (engine, mut session, org_id, db_id) = new_session().await?;
     run(
       &mut session,
       "CREATE TABLE pgin (id int8, body text) PARTITION BY RANGE (id)",
@@ -321,14 +321,14 @@ fn partitioned_gin_searches_every_leaf_and_survives_reload() -> TestResult {
       "CREATE INDEX pgin_gin ON pgin USING gin (to_tsvector('simple', body))",
     )
     .await?;
-    let tid = table_id(&engine, tenant_id, db_id, "pgin")?;
+    let tid = table_id(&engine, org_id, db_id, "pgin")?;
     assert!(engine.tier2.has_gin(tid));
     let query = "SELECT id FROM pgin \
                  WHERE to_tsvector('simple', body) @@ to_tsquery('simple', 'alpha') ORDER BY id";
     assert_eq!(run(&mut session, query).await?.row_li.len(), 2);
-    engine.mark_db_stale(tenant_id, db_id, 0, None);
+    engine.mark_db_stale(org_id, db_id, 0, None);
     engine
-      .ensure_db_loaded(tenant_id, db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(org_id, db_id, TimeoutBudget::empty())
       .await?;
     assert!(engine.tier2.has_gin(tid));
     let after = run(&mut session, query).await?;
@@ -346,7 +346,7 @@ fn partitioned_gin_searches_every_leaf_and_survives_reload() -> TestResult {
 fn conflict_arbiter_matches_only_the_targeted_index() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (engine, mut session, tenant_id, db_id) = new_session().await?;
+    let (engine, mut session, org_id, db_id) = new_session().await?;
     run(
       &mut session,
       "CREATE TABLE contacts (id int8 PRIMARY KEY, email text, code text)",
@@ -410,16 +410,7 @@ fn conflict_arbiter_matches_only_the_targeted_index() -> TestResult {
       ),
       "1"
     );
-    assert!(
-      index_of(
-        &engine,
-        tenant_id,
-        db_id,
-        "contacts",
-        "contacts_lower_email"
-      )
-      .is_ok()
-    );
+    assert!(index_of(&engine, org_id, db_id, "contacts", "contacts_lower_email").is_ok());
 
     // A predicate the expression kernel cannot compile is rejected at CREATE
     // INDEX instead of publishing a constraint the arbiter cannot enforce.
@@ -455,7 +446,7 @@ fn conflict_arbiter_matches_only_the_targeted_index() -> TestResult {
 fn unsupported_index_keys_are_rejected() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (engine, mut session, tenant_id, db_id) = new_session().await?;
+    let (engine, mut session, org_id, db_id) = new_session().await?;
     run(
       &mut session,
       "CREATE TABLE mixed_t (id int8 PRIMARY KEY, a int8, b int8)",
@@ -472,7 +463,7 @@ fn unsupported_index_keys_are_rejected() -> TestResult {
       assert_eq!(run_err(&mut session, sql).await?.sqlstate, "0A000", "{sql}");
     }
     assert!(
-      index_of(&engine, tenant_id, db_id, "mixed_t", "mixed_expr").is_err(),
+      index_of(&engine, org_id, db_id, "mixed_t", "mixed_expr").is_err(),
       "a rejected expression index must not publish a descriptor"
     );
     run(
@@ -492,7 +483,7 @@ fn unsupported_index_keys_are_rejected() -> TestResult {
 fn hnsw_online_build_reload_drop_and_explicit_txn_rejection() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (engine, mut session, tenant_id, db_id) = new_session().await?;
+    let (engine, mut session, org_id, db_id) = new_session().await?;
     run(&mut session, "CREATE EXTENSION vector").await?;
     run(
       &mut session,
@@ -509,7 +500,7 @@ fn hnsw_online_build_reload_drop_and_explicit_txn_rejection() -> TestResult {
       "CREATE INDEX vdocs_hnsw ON vdocs USING hnsw (emb vector_l2_ops)",
     )
     .await?;
-    let tid = table_id(&engine, tenant_id, db_id, "vdocs")?;
+    let tid = table_id(&engine, org_id, db_id, "vdocs")?;
     assert!(engine.tier2.has_hnsw(tid));
     let nearest = run(
       &mut session,
@@ -517,9 +508,9 @@ fn hnsw_online_build_reload_drop_and_explicit_txn_rejection() -> TestResult {
     )
     .await?;
     assert_eq!(cell(&nearest, 0, 0), "1");
-    engine.mark_db_stale(tenant_id, db_id, 0, None);
+    engine.mark_db_stale(org_id, db_id, 0, None);
     engine
-      .ensure_db_loaded(tenant_id, db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(org_id, db_id, TimeoutBudget::empty())
       .await?;
     assert!(engine.tier2.has_hnsw(tid), "HNSW restored from index kind");
 
@@ -544,7 +535,7 @@ fn hnsw_online_build_reload_drop_and_explicit_txn_rejection() -> TestResult {
     assert_eq!(txn_err.sqlstate, "25001");
     run(&mut session, "ROLLBACK").await?;
     assert!(
-      index_of(&engine, tenant_id, db_id, "vdocs", "vdocs_hnsw_txn").is_err(),
+      index_of(&engine, org_id, db_id, "vdocs", "vdocs_hnsw_txn").is_err(),
       "rejected HNSW build must not publish metadata"
     );
     // Dropping the surviving index must leave no HNSW registration behind; an
@@ -554,9 +545,9 @@ fn hnsw_online_build_reload_drop_and_explicit_txn_rejection() -> TestResult {
       !engine.tier2.has_hnsw(tid),
       "rejected HNSW build must not leave an orphan graph"
     );
-    engine.mark_db_stale(tenant_id, db_id, 0, None);
+    engine.mark_db_stale(org_id, db_id, 0, None);
     engine
-      .ensure_db_loaded(tenant_id, db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(org_id, db_id, TimeoutBudget::empty())
       .await?;
     assert!(!engine.tier2.has_hnsw(tid), "dropped HNSW stays dropped");
     Ok(())
@@ -567,7 +558,7 @@ fn hnsw_online_build_reload_drop_and_explicit_txn_rejection() -> TestResult {
 fn partitioned_hnsw_shares_the_parent_graph_across_dml_and_reload() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (engine, mut session, tenant_id, db_id) = new_session().await?;
+    let (engine, mut session, org_id, db_id) = new_session().await?;
     run(&mut session, "CREATE EXTENSION vector").await?;
     run(
       &mut session,
@@ -595,7 +586,7 @@ fn partitioned_hnsw_shares_the_parent_graph_across_dml_and_reload() -> TestResul
       "CREATE INDEX phnsw_hnsw ON phnsw USING hnsw (emb vector_l2_ops)",
     )
     .await?;
-    let tid = table_id(&engine, tenant_id, db_id, "phnsw")?;
+    let tid = table_id(&engine, org_id, db_id, "phnsw")?;
     assert!(engine.tier2.has_hnsw(tid));
     // The backfilled historical rows live in the parent physical graph.
     assert_eq!(nearest_phnsw(&mut session, "[0.9,0.1,0]").await?, "1");
@@ -618,9 +609,9 @@ fn partitioned_hnsw_shares_the_parent_graph_across_dml_and_reload() -> TestResul
     run(&mut session, "DELETE FROM phnsw WHERE id = -5").await?;
     assert_eq!(nearest_phnsw(&mut session, "[1,0,0]").await?, "102");
 
-    engine.mark_db_stale(tenant_id, db_id, 0, None);
+    engine.mark_db_stale(org_id, db_id, 0, None);
     engine
-      .ensure_db_loaded(tenant_id, db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(org_id, db_id, TimeoutBudget::empty())
       .await?;
     assert!(engine.tier2.has_hnsw(tid), "partitioned HNSW restored");
     assert_eq!(nearest_phnsw(&mut session, "[1,0,0]").await?, "102");
@@ -630,7 +621,7 @@ fn partitioned_hnsw_shares_the_parent_graph_across_dml_and_reload() -> TestResul
       !engine.tier2.has_hnsw(tid),
       "DROP INDEX evicts the parent graph"
     );
-    assert!(index_of(&engine, tenant_id, db_id, "phnsw", "phnsw_hnsw").is_err());
+    assert!(index_of(&engine, org_id, db_id, "phnsw", "phnsw_hnsw").is_err());
     Ok(())
   })
 }
@@ -639,7 +630,7 @@ fn partitioned_hnsw_shares_the_parent_graph_across_dml_and_reload() -> TestResul
 fn hnsw_rejects_non_vector_expression_unique_and_multi_column() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (_engine, mut session, _tenant_id, _db_id) = new_session().await?;
+    let (_engine, mut session, _org_id, _db_id) = new_session().await?;
     run(&mut session, "CREATE EXTENSION vector").await?;
     run(
       &mut session,
@@ -663,7 +654,7 @@ fn hnsw_rejects_non_vector_expression_unique_and_multi_column() -> TestResult {
 fn explicit_txn_expression_indexes_and_gin_mixed_expression() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (engine, mut session, tenant_id, db_id) = new_session().await?;
+    let (engine, mut session, org_id, db_id) = new_session().await?;
     run(
       &mut session,
       "CREATE TABLE txn_expr (id int8 PRIMARY KEY, email text, body text)",
@@ -685,7 +676,7 @@ fn explicit_txn_expression_indexes_and_gin_mixed_expression() -> TestResult {
     assert_eq!(dupe.sqlstate, "23505");
     run(&mut session, "ROLLBACK").await?;
     assert!(
-      index_of(&engine, tenant_id, db_id, "txn_expr", "txn_expr_lower").is_err(),
+      index_of(&engine, org_id, db_id, "txn_expr", "txn_expr_lower").is_err(),
       "a rejected unique expression index must not publish metadata"
     );
 
@@ -711,7 +702,7 @@ fn explicit_txn_expression_indexes_and_gin_mixed_expression() -> TestResult {
     .await?;
     assert_eq!(mixed.sqlstate, "0A000");
     assert!(
-      index_of(&engine, tenant_id, db_id, "txn_expr", "txn_expr_gin").is_err(),
+      index_of(&engine, org_id, db_id, "txn_expr", "txn_expr_gin").is_err(),
       "a rejected GIN index must not publish metadata"
     );
     Ok(())
@@ -722,7 +713,7 @@ fn explicit_txn_expression_indexes_and_gin_mixed_expression() -> TestResult {
 fn drop_index_resolves_the_qualified_schema_without_shadowing() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (engine, mut session, tenant_id, db_id) = new_session().await?;
+    let (engine, mut session, org_id, db_id) = new_session().await?;
     run(&mut session, "CREATE SCHEMA s2").await?;
     run(&mut session, "CREATE TABLE public.t (id int8 PRIMARY KEY)").await?;
     run(&mut session, "CREATE TABLE s2.t (id int8 PRIMARY KEY)").await?;
@@ -734,11 +725,11 @@ fn drop_index_resolves_the_qualified_schema_without_shadowing() -> TestResult {
     run(&mut session, "SET search_path = s2, public").await?;
     run(&mut session, "DROP INDEX idx").await?;
     assert!(
-      index_in(&engine, tenant_id, db_id, "s2", "t", "idx").is_err(),
+      index_in(&engine, org_id, db_id, "s2", "t", "idx").is_err(),
       "the search_path drop must remove the s2 index first"
     );
     assert!(
-      index_in(&engine, tenant_id, db_id, "public", "t", "idx").is_ok(),
+      index_in(&engine, org_id, db_id, "public", "t", "idx").is_ok(),
       "the public index must survive an unqualified drop"
     );
 
@@ -746,11 +737,11 @@ fn drop_index_resolves_the_qualified_schema_without_shadowing() -> TestResult {
     run(&mut session, "CREATE INDEX idx ON s2.t (id)").await?;
     run(&mut session, "DROP INDEX s2.idx").await?;
     assert!(
-      index_in(&engine, tenant_id, db_id, "s2", "t", "idx").is_err(),
+      index_in(&engine, org_id, db_id, "s2", "t", "idx").is_err(),
       "the qualified drop removed the s2 index"
     );
     assert!(
-      index_in(&engine, tenant_id, db_id, "public", "t", "idx").is_ok(),
+      index_in(&engine, org_id, db_id, "public", "t", "idx").is_ok(),
       "the public index must survive"
     );
 
@@ -759,12 +750,12 @@ fn drop_index_resolves_the_qualified_schema_without_shadowing() -> TestResult {
     let missing = run_err(&mut session, "DROP INDEX public.idx, s2.missing_idx").await?;
     assert_eq!(missing.sqlstate, "42P01");
     assert!(
-      index_in(&engine, tenant_id, db_id, "public", "t", "idx").is_ok(),
+      index_in(&engine, org_id, db_id, "public", "t", "idx").is_ok(),
       "a rejected multi-target drop must not remove existing indexes"
     );
 
     run(&mut session, "DROP INDEX public.idx").await?;
-    assert!(index_in(&engine, tenant_id, db_id, "public", "t", "idx").is_err());
+    assert!(index_in(&engine, org_id, db_id, "public", "t", "idx").is_err());
     Ok(())
   })
 }

@@ -133,7 +133,7 @@ impl<B: KvClient> DdlExecutor<B> {
     let (current, _) = self
       .read_table(
         (
-          meta.tenant_id.get(),
+          meta.org_id.get(),
           meta.db_id.get(),
           meta.schema_id.get(),
           meta.table_id.get(),
@@ -158,7 +158,7 @@ impl<B: KvClient> DdlExecutor<B> {
     if let Some((target_meta, ..)) = super::read_table_at(
       self.backend(),
       (
-        meta.tenant_id.get(),
+        meta.org_id.get(),
         meta.db_id.get(),
         meta.schema_id.get(),
         meta.table_id.get(),
@@ -177,7 +177,7 @@ impl<B: KvClient> DdlExecutor<B> {
       ));
     }
     let obj = obj_key(
-      meta.tenant_id.get(),
+      meta.org_id.get(),
       meta.db_id.get(),
       meta.schema_id.get(),
       meta.table_id.get(),

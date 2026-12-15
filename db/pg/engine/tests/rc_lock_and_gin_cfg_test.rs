@@ -40,10 +40,10 @@ async fn new_engine_session_pair() -> Result<
   Box<dyn error::Error>,
 > {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-  let (tenant, db, role) = engine
-    .seed("rc_tenant", "rc_db", "rc_user", TimeoutCeiling::default())
+  let (org, db, role) = engine
+    .seed("rc_org", "rc_db", "rc_user", TimeoutCeiling::default())
     .await?;
-  let auth = auth_lookup(tenant, db, role).identity.clone();
+  let auth = auth_lookup(org, db, role).identity.clone();
   let s1 = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
   let s2 = EmbedSqlSession::new(engine, auth);
   Ok((s1, s2))

@@ -2,7 +2,7 @@
 
 use core::future::Future;
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
   SetCfg, SetOutcome, ValkeyKeyspace, ValkeyStore, WriteCommitLog, track_write_commit,
@@ -15,7 +15,7 @@ fn block_on<F: Future>(fut: F) -> F::Output {
 }
 
 fn new_store(
-  tenant_id: u64,
+  org_id: u64,
   db_id: u64,
 ) -> (
   ValkeyStore<anydb_kv_mock::MockTiKvClient>,
@@ -30,7 +30,7 @@ fn new_store(
   let store = ValkeyStore::new(
     client.clone(),
     keyspace.clone(),
-    TenantId::new(tenant_id),
+    OrgId::new(org_id),
     DatabaseId::new(db_id),
   )
   .expect("store");
@@ -63,7 +63,7 @@ fn read_and_noop_write_do_not_advance_last_write_ts_or_log() {
     assert!(first_write_ts > 0);
     assert_eq!(
       write_log.take(),
-      vec![(TenantId::new(7), DatabaseId::new(0), first_write_ts)]
+      vec![(OrgId::new(7), DatabaseId::new(0), first_write_ts)]
     );
 
     let read_log = WriteCommitLog::new();
@@ -105,7 +105,7 @@ fn read_and_noop_write_do_not_advance_last_write_ts_or_log() {
     assert!(second_write_ts > first_write_ts);
     assert_eq!(
       del_log.take(),
-      vec![(TenantId::new(7), DatabaseId::new(0), second_write_ts)]
+      vec![(OrgId::new(7), DatabaseId::new(0), second_write_ts)]
     );
   });
 }
@@ -130,7 +130,7 @@ fn copy_swap_and_flush_attribute_committed_db_li() {
     assert!(copied);
     let copy_entry_li = copy_log.take();
     assert_eq!(copy_entry_li.len(), 1);
-    assert_eq!(copy_entry_li[0].0, TenantId::new(7));
+    assert_eq!(copy_entry_li[0].0, OrgId::new(7));
     assert_eq!(copy_entry_li[0].1, DatabaseId::new(1));
     assert!(copy_entry_li[0].2 > write_before);
 
@@ -148,7 +148,7 @@ fn copy_swap_and_flush_attribute_committed_db_li() {
     assert_eq!(swap_entry_li[0].2, swap_entry_li[1].2);
 
     let store_db1 =
-      ValkeyStore::new(client, keyspace, TenantId::new(7), DatabaseId::new(1)).expect("store db1");
+      ValkeyStore::new(client, keyspace, OrgId::new(7), DatabaseId::new(1)).expect("store db1");
     let got = store_db1.get(b"dst_key").await.expect("get copied key");
     assert_eq!(got.as_deref(), Some(b"hello".as_slice()));
 
@@ -197,7 +197,7 @@ fn concurrent_tracked_futures_keep_write_logs_isolated() {
     assert_eq!(write_entry_li.len(), 1);
     assert_eq!(
       write_entry_li[0],
-      (TenantId::new(7), DatabaseId::new(0), store.last_write_ts())
+      (OrgId::new(7), DatabaseId::new(0), store.last_write_ts())
     );
   });
 }
