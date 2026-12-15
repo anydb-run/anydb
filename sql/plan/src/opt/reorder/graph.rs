@@ -7,9 +7,7 @@ use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use super::{
   ReorderContext, SubtreeOut,
-  cost::{
-    ColSource, EdgeEstimate, col_source_li, estimate_subtree_row_cnt, unwrap_col_slot,
-  },
+  cost::{ColSource, EdgeEstimate, col_source_li, estimate_subtree_row_cnt, unwrap_col_slot},
   node_width, optimize_expr_subquery_li, optimize_subtree,
   remap::{ExprRemapper, and_conjunct_li},
 };
@@ -44,11 +42,7 @@ struct MaterializedNode {
 }
 
 /// Whether `id` starts a `Filter`-chain over an `Inner`/`Cross` join tree.
-pub(super) fn is_component_entry(
-  plan: &PlanIr,
-  mut id: PlanId,
-  ctx: &ReorderContext<'_>,
-) -> bool {
+pub(super) fn is_component_entry(plan: &PlanIr, mut id: PlanId, ctx: &ReorderContext<'_>) -> bool {
   let mut saw_join = false;
   loop {
     if ctx.parent_cnt.get(id.index()).copied().unwrap_or(0) > 1
@@ -391,7 +385,10 @@ fn expr_must_stay_above(plan: &PlanRef<'_>, root: ExprId) -> bool {
           return true;
         }
       }
-      ExprNode::FuncCall { id: func_id, arg_li } => {
+      ExprNode::FuncCall {
+        id: func_id,
+        arg_li,
+      } => {
         if func_id.is_volatile() {
           return true;
         }
@@ -515,10 +512,9 @@ fn evaluate_edge_with_map(
       key_nullable: false,
     };
   };
-  let (Some((old_l, l_ty)), Some((old_r, r_ty))) = (
-    unwrap_col_slot(plan, *left),
-    unwrap_col_slot(plan, *right),
-  ) else {
+  let (Some((old_l, l_ty)), Some((old_r, r_ty))) =
+    (unwrap_col_slot(plan, *left), unwrap_col_slot(plan, *right))
+  else {
     return EdgeEstimate {
       equi: false,
       selectivity: 0.33,

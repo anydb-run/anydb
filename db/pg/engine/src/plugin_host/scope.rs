@@ -144,12 +144,7 @@ impl EmbedPluginHost {
 
   /// Releases all generations of `(org_id, db_id)` across `state_map`,
   /// `PluginRegistry`, `PgAbiHost` and built-in per-scope state.
-  fn clear_db_scope_all(
-    &self,
-    org_id: OrgId,
-    db_id: DatabaseId,
-    registry: &mut PluginRegistry,
-  ) {
+  fn clear_db_scope_all(&self, org_id: OrgId, db_id: DatabaseId, registry: &mut PluginRegistry) {
     let target = PluginScope::new(org_id, db_id);
     let removed_li: Vec<(PluginScope, super::EmbedDbState)> = {
       let mut state_map = self.state_map.borrow_mut();

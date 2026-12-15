@@ -702,12 +702,8 @@ fn low_version_db_is_not_released_by_a_high_version_peer() -> TestResult {
       version: 1,
       updated_ts_ms: 1,
     };
-    catalog
-      .put_schema_ver(org, high_db, ver_50, budget)
-      .await?;
-    catalog
-      .put_schema_ver(org, this_db, ver_1, budget)
-      .await?;
+    catalog.put_schema_ver(org, high_db, ver_50, budget).await?;
+    catalog.put_schema_ver(org, this_db, ver_1, budget).await?;
     let node_id = NodeId::new(1).ok_or("invalid node id")?;
     let lease = NodeLease {
       node_id,

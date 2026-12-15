@@ -5,9 +5,7 @@ use core::ops::Range;
 use anydb_expr::{ExprId, ExprNode};
 use ihash::{HashMap, HashSet, HashSetExt};
 
-use super::remap::{
-  RemapTarget, push_child_expr_li, push_expr_copy, range_usize, remap_expr_node,
-};
+use super::remap::{RemapTarget, push_child_expr_li, push_expr_copy, range_usize, remap_expr_node};
 use crate::ir::{PlanId, PlanIr, PlanNode, ProjectItem, Slot, SortKey};
 
 /// Remaps `Slot::OuterRef` at `target_depth` inside the plan rooted at `root`.
@@ -267,7 +265,11 @@ fn remap_outer_expr_range(
   if range.is_empty() {
     return range;
   }
-  let Some(old_li) = plan.expr_ref_li.get(range_usize(range.clone())).map(<[ExprId]>::to_vec) else {
+  let Some(old_li) = plan
+    .expr_ref_li
+    .get(range_usize(range.clone()))
+    .map(<[ExprId]>::to_vec)
+  else {
     return range;
   };
   let mut new_li = Vec::with_capacity(old_li.len());
@@ -335,7 +337,10 @@ fn remap_outer_sort_range(
   if range.is_empty() {
     return range;
   }
-  let Some(old_li) = plan.sort_key_li.get(range_usize(range.clone())).map(<[SortKey]>::to_vec)
+  let Some(old_li) = plan
+    .sort_key_li
+    .get(range_usize(range.clone()))
+    .map(<[SortKey]>::to_vec)
   else {
     return range;
   };
@@ -397,7 +402,11 @@ fn remap_outer_win_item_li(
   col_map: &[u32],
   sub_stack: &mut Vec<(PlanId, u16)>,
 ) {
-  let Some(ref_li) = plan.window_ref_li.get(range_usize(range)).map(<[u32]>::to_vec) else {
+  let Some(ref_li) = plan
+    .window_ref_li
+    .get(range_usize(range))
+    .map(<[u32]>::to_vec)
+  else {
     return;
   };
   for win_idx in ref_li {

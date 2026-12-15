@@ -247,7 +247,9 @@ fn build_column_stat(
 ) -> ColumnStat {
   let kind = col_meta.map_or(SqlType::Unknown, |meta| meta.pg_type);
   let (numeric_prec, numeric_scale) = if kind == SqlType::Numeric {
-    col_meta.and_then(|meta| parse_numeric_typmod(meta.typmod)).unzip()
+    col_meta
+      .and_then(|meta| parse_numeric_typmod(meta.typmod))
+      .unzip()
   } else {
     (None, None)
   };

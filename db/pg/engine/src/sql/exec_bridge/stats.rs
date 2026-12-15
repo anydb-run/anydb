@@ -103,7 +103,7 @@ pub(super) async fn load_stats_catalog<B: KvClient>(
       txn.batch_get(&col_key_li).await
     } {
       let mut extra_by_table: Vec<Vec<Vec<u8>>> = vec![Vec::new(); meta_li.len()];
-      for ((idx, _, _), val_opt) in missing_col_req.into_iter().zip(col_val_li) {
+      for ((idx, ..), val_opt) in missing_col_req.into_iter().zip(col_val_li) {
         if let Some(raw) = val_opt {
           extra_by_table[idx].push(raw);
         }

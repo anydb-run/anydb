@@ -8,9 +8,7 @@ use std::{error, rc::Rc};
 
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::TableMeta;
-use anydb_exec::{
-  AnalyzeColumnResp, AnalyzeResp, TABLE_STAT_COL, encode_analyze_resp, stats_key,
-};
+use anydb_exec::{AnalyzeColumnResp, AnalyzeResp, TABLE_STAT_COL, encode_analyze_resp, stats_key};
 use anydb_kv::{CoprClient, CoprRow, CoprValue};
 use anydb_kv_mock::MockTiKvClient;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
@@ -200,8 +198,10 @@ fn tpch_q2_5_way_join_eliminates_cross_joins_and_executes_equivalently() -> Test
        s_nationkey int4, s_phone text, s_acctbal numeric, s_comment text)",
     )
     .await?;
-    db.exec("CREATE TABLE part (p_partkey int4 PRIMARY KEY, p_mfgr text, p_type text, p_size int4)")
-      .await?;
+    db.exec(
+      "CREATE TABLE part (p_partkey int4 PRIMARY KEY, p_mfgr text, p_type text, p_size int4)",
+    )
+    .await?;
     db.exec(
       "CREATE TABLE partsupp (ps_partkey int4, ps_suppkey int4, ps_supplycost numeric, \
        PRIMARY KEY (ps_partkey, ps_suppkey))",
@@ -249,9 +249,21 @@ fn tpch_q2_5_way_join_eliminates_cross_joins_and_executes_equivalently() -> Test
       &db,
       "nation",
       vec![
-        vec![CoprValue::Int(10), CoprValue::Text("FRANCE".into()), CoprValue::Int(1)],
-        vec![CoprValue::Int(11), CoprValue::Text("GERMANY".into()), CoprValue::Int(1)],
-        vec![CoprValue::Int(20), CoprValue::Text("JAPAN".into()), CoprValue::Int(2)],
+        vec![
+          CoprValue::Int(10),
+          CoprValue::Text("FRANCE".into()),
+          CoprValue::Int(1),
+        ],
+        vec![
+          CoprValue::Int(11),
+          CoprValue::Text("GERMANY".into()),
+          CoprValue::Int(1),
+        ],
+        vec![
+          CoprValue::Int(20),
+          CoprValue::Text("JAPAN".into()),
+          CoprValue::Int(2),
+        ],
       ],
     )?;
     db.exec("ANALYZE region").await?;
@@ -271,12 +283,8 @@ fn tpch_q2_5_way_join_eliminates_cross_joins_and_executes_equivalently() -> Test
       &[(1, 200_000, &[]), (4, 50, &[("15", 4_000)])],
     )
     .await?;
-    db.put_sys_stats(
-      "partsupp",
-      800_000,
-      &[(1, 200_000, &[]), (2, 10_000, &[])],
-    )
-    .await?;
+    db.put_sys_stats("partsupp", 800_000, &[(1, 200_000, &[]), (2, 10_000, &[])])
+      .await?;
 
     let q2_join = "\
       SELECT s_acctbal, s_name, n_name, p_partkey, p_mfgr \
@@ -296,7 +304,9 @@ fn tpch_q2_5_way_join_eliminates_cross_joins_and_executes_equivalently() -> Test
       "Q2 EXPLAIN must use Hash Join: {explain_join}"
     );
     assert!(
-      !explain_join.lines().any(|l| l.trim_start().starts_with("Join ") || l.contains("->  Join ")),
+      !explain_join
+        .lines()
+        .any(|l| l.trim_start().starts_with("Join ") || l.contains("->  Join ")),
       "Q2 EXPLAIN must not emit unjoined Join nodes: {explain_join}"
     );
     let est_rows = parse_first_rows_estimate(&explain_join).ok_or("missing rows= in EXPLAIN")?;
@@ -359,21 +369,33 @@ fn outer_joins_mixed_with_inner_joins_preserve_semantics_and_projection_slots() 
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
     let mut db = TestDb::new().await?;
-    db.exec("CREATE TABLE t1 (id int4 PRIMARY KEY, k int4, v1 text)").await?;
-    db.exec("CREATE TABLE t2 (id int4 PRIMARY KEY, k int4, v2 text)").await?;
-    db.exec("CREATE TABLE t3 (id int4 PRIMARY KEY, k int4, v3 text)").await?;
-    db.exec("CREATE TABLE t4 (id int4 PRIMARY KEY, k int4, v4 text)").await?;
+    db.exec("CREATE TABLE t1 (id int4 PRIMARY KEY, k int4, v1 text)")
+      .await?;
+    db.exec("CREATE TABLE t2 (id int4 PRIMARY KEY, k int4, v2 text)")
+      .await?;
+    db.exec("CREATE TABLE t3 (id int4 PRIMARY KEY, k int4, v3 text)")
+      .await?;
+    db.exec("CREATE TABLE t4 (id int4 PRIMARY KEY, k int4, v4 text)")
+      .await?;
 
-    db.exec("INSERT INTO t1 VALUES (1, 10, 'a1'), (2, 20, 'a2')").await?;
-    db.exec("INSERT INTO t2 VALUES (1, 10, 'b1'), (2, 99, 'b2')").await?;
-    db.exec("INSERT INTO t3 VALUES (1, 30, 'c1'), (3, 30, 'c3')").await?;
-    db.exec("INSERT INTO t4 VALUES (1, 30, 'd1'), (3, 99, 'd3')").await?;
+    db.exec("INSERT INTO t1 VALUES (1, 10, 'a1'), (2, 20, 'a2')")
+      .await?;
+    db.exec("INSERT INTO t2 VALUES (1, 10, 'b1'), (2, 99, 'b2')")
+      .await?;
+    db.exec("INSERT INTO t3 VALUES (1, 30, 'c1'), (3, 30, 'c3')")
+      .await?;
+    db.exec("INSERT INTO t4 VALUES (1, 30, 'd1'), (3, 99, 'd3')")
+      .await?;
 
     // Skewed statistics so inner join children swap build/probe sides.
-    db.put_sys_stats("t1", 50, &[(1, 50, &[]), (2, 50, &[])]).await?;
-    db.put_sys_stats("t2", 5_000, &[(1, 5_000, &[]), (2, 5_000, &[])]).await?;
-    db.put_sys_stats("t3", 20, &[(1, 20, &[]), (2, 20, &[])]).await?;
-    db.put_sys_stats("t4", 8_000, &[(1, 8_000, &[]), (2, 8_000, &[])]).await?;
+    db.put_sys_stats("t1", 50, &[(1, 50, &[]), (2, 50, &[])])
+      .await?;
+    db.put_sys_stats("t2", 5_000, &[(1, 5_000, &[]), (2, 5_000, &[])])
+      .await?;
+    db.put_sys_stats("t3", 20, &[(1, 20, &[]), (2, 20, &[])])
+      .await?;
+    db.put_sys_stats("t4", 8_000, &[(1, 8_000, &[]), (2, 8_000, &[])])
+      .await?;
 
     let left_sql = "\
       SELECT t1.id, t1.v1, t2.v2, t3.v3, t4.v4 \
@@ -433,18 +455,25 @@ fn lateral_subquery_and_table_func_remap_outer_refs_without_crossing_boundary() 
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
     let mut db = TestDb::new().await?;
-    db.exec("CREATE TABLE lt1 (id int4 PRIMARY KEY, x int4, arr int4[])").await?;
-    db.exec("CREATE TABLE lt2 (id int4 PRIMARY KEY, tag text)").await?;
-    db.exec("CREATE TABLE lt3 (id int4 PRIMARY KEY, k int4, y int4)").await?;
+    db.exec("CREATE TABLE lt1 (id int4 PRIMARY KEY, x int4, arr int4[])")
+      .await?;
+    db.exec("CREATE TABLE lt2 (id int4 PRIMARY KEY, tag text)")
+      .await?;
+    db.exec("CREATE TABLE lt3 (id int4 PRIMARY KEY, k int4, y int4)")
+      .await?;
 
-    db.exec("INSERT INTO lt1 VALUES (1, 10, ARRAY[7, 8]), (2, 20, ARRAY[9])").await?;
-    db.exec("INSERT INTO lt2 VALUES (1, 'one'), (2, 'two')").await?;
-    db.exec("INSERT INTO lt3 VALUES (1, 1, 100), (2, 1, 200), (3, 2, 300)").await?;
+    db.exec("INSERT INTO lt1 VALUES (1, 10, ARRAY[7, 8]), (2, 20, ARRAY[9])")
+      .await?;
+    db.exec("INSERT INTO lt2 VALUES (1, 'one'), (2, 'two')")
+      .await?;
+    db.exec("INSERT INTO lt3 VALUES (1, 1, 100), (2, 1, 200), (3, 2, 300)")
+      .await?;
 
     // Skew lt1 (10) vs lt2 (5000) so lt1 & lt2 swap sides in the left join subtree.
     db.put_sys_stats("lt1", 10, &[(1, 10, &[])]).await?;
     db.put_sys_stats("lt2", 5_000, &[(1, 5_000, &[])]).await?;
-    db.put_sys_stats("lt3", 1_000, &[(1, 1_000, &[]), (2, 500, &[])]).await?;
+    db.put_sys_stats("lt3", 1_000, &[(1, 1_000, &[]), (2, 500, &[])])
+      .await?;
 
     let lat_sub_sql = "\
       SELECT lt1.id, lt2.tag, l.val \
@@ -474,8 +503,14 @@ fn lateral_subquery_and_table_func_remap_outer_refs_without_crossing_boundary() 
     );
 
     let exp = db.explain(lat_sub_sql).await?;
-    assert!(exp.contains("Nested Loop"), "LATERAL boundary must stay Nested Loop: {exp}");
-    assert!(exp.contains("Hash Join"), "left inner join must still optimize to Hash Join: {exp}");
+    assert!(
+      exp.contains("Nested Loop"),
+      "LATERAL boundary must stay Nested Loop: {exp}"
+    );
+    assert!(
+      exp.contains("Hash Join"),
+      "left inner join must still optimize to Hash Join: {exp}"
+    );
     Ok::<(), Box<dyn error::Error>>(())
   }))?;
   Ok(())
@@ -486,8 +521,10 @@ fn missing_and_corrupt_sys_stats_fall_back_to_default_estimates() -> TestResult 
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
     let mut db = TestDb::new().await?;
-    db.exec("CREATE TABLE m1 (id int4 PRIMARY KEY, v text)").await?;
-    db.exec("CREATE TABLE m2 (id int4 PRIMARY KEY, m1_id int4, w text)").await?;
+    db.exec("CREATE TABLE m1 (id int4 PRIMARY KEY, v text)")
+      .await?;
+    db.exec("CREATE TABLE m2 (id int4 PRIMARY KEY, m1_id int4, w text)")
+      .await?;
     db.exec("INSERT INTO m1 VALUES (1, 'x'), (2, 'y')").await?;
     db.exec("INSERT INTO m2 VALUES (10, 1, 'ok')").await?;
 
@@ -495,9 +532,13 @@ fn missing_and_corrupt_sys_stats_fall_back_to_default_estimates() -> TestResult 
     let exp_missing = db
       .explain("SELECT m1.v, m2.w FROM m1, m2 WHERE m1.id = m2.m1_id")
       .await?;
-    assert!(exp_missing.contains("Hash Join"), "expected Hash Join: {exp_missing}");
+    assert!(
+      exp_missing.contains("Hash Join"),
+      "expected Hash Join: {exp_missing}"
+    );
     assert_eq!(
-      db.rows("SELECT m1.v, m2.w FROM m1, m2 WHERE m1.id = m2.m1_id").await?,
+      db.rows("SELECT m1.v, m2.w FROM m1, m2 WHERE m1.id = m2.m1_id")
+        .await?,
       vec![vec![s("x"), s("ok")]]
     );
 
@@ -511,9 +552,13 @@ fn missing_and_corrupt_sys_stats_fall_back_to_default_estimates() -> TestResult 
     let exp_corrupt = db
       .explain("SELECT m1.v, m2.w FROM m1, m2 WHERE m1.id = m2.m1_id")
       .await?;
-    assert!(exp_corrupt.contains("Hash Join"), "expected Hash Join: {exp_corrupt}");
+    assert!(
+      exp_corrupt.contains("Hash Join"),
+      "expected Hash Join: {exp_corrupt}"
+    );
     assert_eq!(
-      db.rows("SELECT m1.v, m2.w FROM m1, m2 WHERE m1.id = m2.m1_id").await?,
+      db.rows("SELECT m1.v, m2.w FROM m1, m2 WHERE m1.id = m2.m1_id")
+        .await?,
       vec![vec![s("x"), s("ok")]]
     );
     Ok::<(), Box<dyn error::Error>>(())

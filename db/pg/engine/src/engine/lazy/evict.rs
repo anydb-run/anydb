@@ -141,10 +141,7 @@ impl<B: KvClient> EngineCtx<B> {
       entry.loaded = false;
       entry.evicted_inv_gen.unwrap_or(0)
     };
-    self
-      .plugin
-      .host
-      .set_db_gen(org_id, db_id, next_plugin_gen);
+    self.plugin.host.set_db_gen(org_id, db_id, next_plugin_gen);
     self.trim_db_tombstone();
   }
 

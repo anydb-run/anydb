@@ -153,14 +153,8 @@ fn schema_publish_li_rejects_same_epoch_write() -> TestResult {
       replay.version, first.version,
       "the same snapshot must plan the same epoch"
     );
-    let replayed = commit_publish(
-      &backend,
-      ts,
-      &replay,
-      &schema_ver_key(ORG_A, DB_A),
-      budget,
-    )
-    .await;
+    let replayed =
+      commit_publish(&backend, ts, &replay, &schema_ver_key(ORG_A, DB_A), budget).await;
     match replayed {
       Ok(()) => return Err("the same-number epoch write must be rejected".into()),
       Err(err) => assert!(
@@ -207,8 +201,20 @@ fn first_publish_race_between_orgs_allows_one_winner_with_zero_scans() -> TestRe
     // Both initializers race on `schema_epoch_key()` with `NotExist`; only one
     // may commit epoch 1 and the loser must lose its CAS cleanly.
     let (res_a, res_b) = hio::join(
-      commit_publish(&backend_a, ts_a, &pub_a, &schema_ver_key(ORG_A, DB_A), budget),
-      commit_publish(&backend_b, ts_b, &pub_b, &schema_ver_key(ORG_B, DB_B), budget),
+      commit_publish(
+        &backend_a,
+        ts_a,
+        &pub_a,
+        &schema_ver_key(ORG_A, DB_A),
+        budget,
+      ),
+      commit_publish(
+        &backend_b,
+        ts_b,
+        &pub_b,
+        &schema_ver_key(ORG_B, DB_B),
+        budget,
+      ),
     )
     .await;
     let ok_cnt = usize::from(res_a.is_ok()) + usize::from(res_b.is_ok());
@@ -321,7 +327,14 @@ fn failed_first_publish_leaves_epoch_absent_and_retries_cleanly() -> TestResult 
     let retry_state = read_ver_state(&catalog, ORG_A, DB_A, budget).await?;
     let retry = schema_publish_li(publish_req(ORG_A, DB_A, retry_ts, retry_state))?;
     assert_eq!(retry.version, 1);
-    commit_publish(&backend, retry_ts, &retry, &schema_ver_key(ORG_A, DB_A), budget).await?;
+    commit_publish(
+      &backend,
+      retry_ts,
+      &retry,
+      &schema_ver_key(ORG_A, DB_A),
+      budget,
+    )
+    .await?;
     assert_eq!(
       ver_row(&catalog, &schema_epoch_key(), budget)
         .await?

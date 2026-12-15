@@ -215,7 +215,11 @@ impl SnapshotBarrier {
     if self.state != BarrierState::Pinned {
       return Err(Error::Barrier("snapshot barrier is not armed"));
     }
-    self.registration.arm(pd, self.pinned_ts, ttl_s).await.map_err(Error::from)
+    self
+      .registration
+      .arm(pd, self.pinned_ts, ttl_s)
+      .await
+      .map_err(Error::from)
   }
 
   /// Renews the active PD barrier lease with the default TTL.
@@ -227,7 +231,11 @@ impl SnapshotBarrier {
     if self.state != BarrierState::Pinned {
       return Err(Error::Barrier("snapshot barrier is not armed"));
     }
-    self.registration.arm_default(pd, self.pinned_ts).await.map_err(Error::from)
+    self
+      .registration
+      .arm_default(pd, self.pinned_ts)
+      .await
+      .map_err(Error::from)
   }
 
   /// Raises the protected watermark on PD while the snapshot still trails.

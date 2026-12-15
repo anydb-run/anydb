@@ -87,6 +87,9 @@ impl GcPd for ProductionGcPd {
   }
 
   async fn delete_gc_barrier(&self, keyspace_id: u32, barrier_id: &str) -> KvResult<()> {
-    self.inner()?.delete_gc_barrier(keyspace_id, barrier_id).await
+    self
+      .inner()?
+      .delete_gc_barrier(keyspace_id, barrier_id)
+      .await
   }
 }

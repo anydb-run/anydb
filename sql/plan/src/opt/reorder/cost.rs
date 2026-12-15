@@ -165,9 +165,10 @@ impl CostEstimator<'_> {
         };
         (rows, rows.mul_add(0.01, 0.1), 8.0)
       }
-      PlanNode::Sort { .. } | PlanNode::Window(_) | PlanNode::Lateral { .. } | PlanNode::CteRef(_) => {
-        (child_row, child_row.mul_add(0.01, 0.1), 8.0)
-      }
+      PlanNode::Sort { .. }
+      | PlanNode::Window(_)
+      | PlanNode::Lateral { .. }
+      | PlanNode::CteRef(_) => (child_row, child_row.mul_add(0.01, 0.1), 8.0),
       PlanNode::Limit { .. } => {
         let rows = child_row.clamp(1.0, 100.0);
         (rows, rows.mul_add(0.01, 0.1), 8.0)
@@ -271,7 +272,12 @@ pub(super) fn col_source_li(
       let mut li: Vec<ColSource> = plan
         .col_ref_li
         .get(range_usize(scan.col_li.clone()))
-        .map(|slice| slice.iter().map(|&cid| Some((scan.table_id, cid))).collect())
+        .map(|slice| {
+          slice
+            .iter()
+            .map(|&cid| Some((scan.table_id, cid)))
+            .collect()
+        })
         .unwrap_or_default();
       li.resize(li.len() + scan.sys_col_li.len(), None);
       li
@@ -280,7 +286,12 @@ pub(super) fn col_source_li(
       let mut li: Vec<ColSource> = plan
         .col_ref_li
         .get(range_usize(scan.col_li.clone()))
-        .map(|slice| slice.iter().map(|&cid| Some((scan.table_id, cid))).collect())
+        .map(|slice| {
+          slice
+            .iter()
+            .map(|&cid| Some((scan.table_id, cid)))
+            .collect()
+        })
         .unwrap_or_default();
       li.resize(li.len() + scan.sys_col_li.len(), None);
       li
@@ -410,7 +421,9 @@ fn estimate_binary_selectivity(
     BinaryOp::Eq => estimate_eq_const_sel(plan, col_stat, val_expr),
     BinaryOp::Ne => (1.0 - estimate_eq_const_sel(plan, col_stat, val_expr)).clamp(1e-9, 1.0),
     BinaryOp::Lt | BinaryOp::Le => match const_f64(plan, val_expr) {
-      Some(high) => col_stat.selectivity_range(None, Some(high)).clamp(1e-9, 1.0),
+      Some(high) => col_stat
+        .selectivity_range(None, Some(high))
+        .clamp(1e-9, 1.0),
       None => 0.33,
     },
     BinaryOp::Gt | BinaryOp::Ge => match const_f64(plan, val_expr) {

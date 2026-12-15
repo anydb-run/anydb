@@ -13,8 +13,8 @@ use anydb_plan::{
   NoStatsCatalog, StatsCatalog, StatsCatalogSpi,
   ir::{
     AggFunc, AggItem, AggregateNode, ExprTy, JoinNode, LockSpec, OuterRef, PlanId, PlanIr,
-    PlanNode, ProjectItem, ScanNode, Slot, SortKey, StmtKind, SubqueryKind, SubqueryRef,
-    TableFunc, TableFuncNode,
+    PlanNode, ProjectItem, ScanNode, Slot, SortKey, StmtKind, SubqueryKind, SubqueryRef, TableFunc,
+    TableFuncNode,
   },
   opt::{DEFAULT_POINT_SELECTIVITY, DEFAULT_ROW_CNT, JoinKindPlan, OptimizerPipeline},
 };
@@ -62,7 +62,11 @@ fn encode_pst0_table(phys_id: i64, row_cnt: u64, col_li: &[ColStatSeed<'_>]) -> 
   out
 }
 
-fn push_scan(plan: &mut PlanIr, table_id: u64, col_cnt: u32) -> Result<PlanId, Box<dyn error::Error>> {
+fn push_scan(
+  plan: &mut PlanIr,
+  table_id: u64,
+  col_cnt: u32,
+) -> Result<PlanId, Box<dyn error::Error>> {
   let start = u32::try_from(plan.col_ref_li.len())?;
   for idx in 1..=col_cnt {
     plan.push_col_ref(ColId::new(idx))?;
@@ -81,7 +85,11 @@ fn push_scan(plan: &mut PlanIr, table_id: u64, col_cnt: u32) -> Result<PlanId, B
   Ok(id)
 }
 
-fn eq_col(plan: &mut PlanIr, left_slot: u32, right_slot: u32) -> Result<anydb_expr::ExprId, Box<dyn error::Error>> {
+fn eq_col(
+  plan: &mut PlanIr,
+  left_slot: u32,
+  right_slot: u32,
+) -> Result<anydb_expr::ExprId, Box<dyn error::Error>> {
   let l = plan.push_expr(ExprNode::Column(left_slot), INT_TY)?;
   let r = plan.push_expr(ExprNode::Column(right_slot), INT_TY)?;
   Ok(plan.push_expr(
@@ -135,7 +143,12 @@ fn join_node(
   right: PlanId,
   on: Option<anydb_expr::ExprId>,
 ) -> Result<PlanId, Box<dyn error::Error>> {
-  Ok(plan.push_node(PlanNode::Join(JoinNode { kind, left, right, on }))?)
+  Ok(plan.push_node(PlanNode::Join(JoinNode {
+    kind,
+    left,
+    right,
+    on,
+  }))?)
 }
 
 fn push_proj(
@@ -290,11 +303,7 @@ fn sys_stats_decode_handles_dropped_columns_partial_analyze_and_corrupt_payload(
   let col3_raw = encode_pst0_table(1001, 5_000, &[(3, 5_000, 250, 5, &[("EUROPE", 1_000)])]);
 
   let mut catalog = StatsCatalog::new();
-  assert!(catalog.decode_sys_stats(
-    TableId::new(42),
-    Some(&meta),
-    &[&table_raw, &col3_raw],
-  )?);
+  assert!(catalog.decode_sys_stats(TableId::new(42), Some(&meta), &[&table_raw, &col3_raw],)?);
 
   assert_eq!(catalog.table_row_cnt(TableId::new(42)), 5_000.0);
   let col1 = catalog
@@ -311,8 +320,15 @@ fn sys_stats_decode_handles_dropped_columns_partial_analyze_and_corrupt_payload(
   assert!(col3.top_n.is_some());
 
   // Corrupt payload fails cleanly without panicking; empty catalog falls back.
-  assert!(catalog.decode_sys_stats(TableId::new(99), None, &[b"BAD!"]).is_err());
-  assert_eq!(NoStatsCatalog.table_row_cnt(TableId::new(42)), DEFAULT_ROW_CNT);
+  assert!(
+    catalog
+      .decode_sys_stats(TableId::new(99), None, &[b"BAD!"])
+      .is_err()
+  );
+  assert_eq!(
+    NoStatsCatalog.table_row_cnt(TableId::new(42)),
+    DEFAULT_ROW_CNT
+  );
   assert_eq!(
     NoStatsCatalog.point_selectivity(TableId::new(42), 0, 1.0),
     DEFAULT_POINT_SELECTIVITY
@@ -438,7 +454,16 @@ fn tpch_q2_5_way_cross_join_and_correlated_subquery_eliminate_cross_products() -
     pred: where_pred,
   })?;
 
-  let proj = push_proj(&mut plan, filter, &[(5, "s_acctbal"), (11, "n_name"), (0, "p_partkey"), (13, "r_name")])?;
+  let proj = push_proj(
+    &mut plan,
+    filter,
+    &[
+      (5, "s_acctbal"),
+      (11, "n_name"),
+      (0, "p_partkey"),
+      (13, "r_name"),
+    ],
+  )?;
   let sort_col = plan.push_expr(ExprNode::Column(0), INT_TY)?;
   let sk_start = plan.mark_sort_key();
   plan.push_sort_key(SortKey {
@@ -549,7 +574,10 @@ fn tpch_q2_5_way_cross_join_and_correlated_subquery_eliminate_cross_products() -
   let PlanNode::Filter {
     input: join_root_id,
     pred: remapped_sub_pred,
-  } = plan.node(outer_filter_id).cloned().ok_or("missing filter")?
+  } = plan
+    .node(outer_filter_id)
+    .cloned()
+    .ok_or("missing filter")?
   else {
     return Err("expected residual subquery filter".into());
   };
@@ -631,17 +659,41 @@ fn outer_join_and_lateral_boundaries_block_cross_boundary_reordering() -> TestRe
   let j_right = join_node(&mut plan, JoinKind::Inner, t3, t4, Some(on_34))?;
   let on_outer = eq_col(&mut plan, 1, 5)?; // t1.col2 = t3.col2
   let left_join = join_node(&mut plan, JoinKind::Left, j_left, j_right, Some(on_outer))?;
-  let proj = push_proj(&mut plan, left_join, &[(1, "c1"), (3, "c2"), (5, "c3"), (7, "c4")])?;
+  let proj = push_proj(
+    &mut plan,
+    left_join,
+    &[(1, "c1"), (3, "c2"), (5, "c3"), (7, "c4")],
+  )?;
   plan.root = proj;
 
   let mut stats = StatsCatalog::new();
-  stats.decode_sys_stats(TableId::new(1), None, &[&encode_pst0_table(1, 10, &[(1, 10, 0, 10, &[])])])?;
-  stats.decode_sys_stats(TableId::new(2), None, &[&encode_pst0_table(2, 1_000, &[(1, 1_000, 0, 1_000, &[])])])?;
-  stats.decode_sys_stats(TableId::new(3), None, &[&encode_pst0_table(3, 5, &[(1, 5, 0, 5, &[])])])?;
-  stats.decode_sys_stats(TableId::new(4), None, &[&encode_pst0_table(4, 2_000, &[(1, 2_000, 0, 2_000, &[])])])?;
+  stats.decode_sys_stats(
+    TableId::new(1),
+    None,
+    &[&encode_pst0_table(1, 10, &[(1, 10, 0, 10, &[])])],
+  )?;
+  stats.decode_sys_stats(
+    TableId::new(2),
+    None,
+    &[&encode_pst0_table(2, 1_000, &[(1, 1_000, 0, 1_000, &[])])],
+  )?;
+  stats.decode_sys_stats(
+    TableId::new(3),
+    None,
+    &[&encode_pst0_table(3, 5, &[(1, 5, 0, 5, &[])])],
+  )?;
+  stats.decode_sys_stats(
+    TableId::new(4),
+    None,
+    &[&encode_pst0_table(4, 2_000, &[(1, 2_000, 0, 2_000, &[])])],
+  )?;
 
   let _ = OptimizerPipeline::reorder_join(&mut plan, &stats);
-  let PlanNode::Project { input: lj_id, item_li } = plan.node(plan.root).cloned().ok_or("proj")? else {
+  let PlanNode::Project {
+    input: lj_id,
+    item_li,
+  } = plan.node(plan.root).cloned().ok_or("proj")?
+  else {
     return Err("expected project".into());
   };
   let PlanNode::Join(lj) = plan.node(lj_id).cloned().ok_or("left join")? else {
@@ -730,7 +782,8 @@ fn outer_join_and_lateral_boundaries_block_cross_boundary_reordering() -> TestRe
   );
   // Left child swapped t1 (build, 10) and t2 (probe, 1000), so t1 is at 2..4
   // and OuterRef in TableFunc must still match t1.col2's new slot (3)!
-  let PlanNode::Lateral { input: tf_id, .. } = lat_plan.node(tj.right).cloned().ok_or("lat")? else {
+  let PlanNode::Lateral { input: tf_id, .. } = lat_plan.node(tj.right).cloned().ok_or("lat")?
+  else {
     return Err("expected lateral".into());
   };
   let PlanNode::TableFunc(tf_node) = lat_plan.node(tf_id).cloned().ok_or("tf")? else {
@@ -749,8 +802,7 @@ fn outer_join_and_lateral_boundaries_block_cross_boundary_reordering() -> TestRe
     "LATERAL OuterRef must resolve to t1.col2"
   );
   let l_items = &lat_plan.project_item_li[lp_li.start as usize..lp_li.end as usize];
-  let Some(ExprNode::Column(proj_t1_slot)) = lat_plan.expr_ir().node(l_items[0].expr)
-  else {
+  let Some(ExprNode::Column(proj_t1_slot)) = lat_plan.expr_ir().node(l_items[0].expr) else {
     return Err("expected col".into());
   };
   assert_eq!(

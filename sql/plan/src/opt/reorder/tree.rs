@@ -12,9 +12,7 @@ use super::{
   cost::unwrap_col_slot,
   optimize_subtree,
   outer_remap::remap_outer_ref_in_plan,
-  remap::{
-    ExprRemapper, range_usize, remap_agg_item_li, remap_expr_ref_range, remap_win_item_li,
-  },
+  remap::{ExprRemapper, range_usize, remap_agg_item_li, remap_expr_ref_range, remap_win_item_li},
 };
 use crate::{
   ir::{AggregateNode, JoinNode, PlanId, PlanIr, PlanNode, PlanRef, Slot, WindowNode},
@@ -270,7 +268,7 @@ pub(super) fn optimize_barrier_join(
     left_out.width,
     right_out.width,
   ) {
-    (true, true, _, _) => Vec::new(),
+    (true, true, ..) => Vec::new(),
     (_, _, Some(lw), Some(rw)) => {
       let mut map = Vec::with_capacity(lw + rw);
       if left_out.slot_map.is_empty() {
@@ -362,11 +360,7 @@ pub(super) fn optimize_expr_subquery_li(
   }
 }
 
-fn collect_expr_sub_li(
-  plan: &PlanRef<'_>,
-  root: ExprId,
-  out: &mut Vec<(PlanId, Vec<ExprId>)>,
-) {
+fn collect_expr_sub_li(plan: &PlanRef<'_>, root: ExprId, out: &mut Vec<(PlanId, Vec<ExprId>)>) {
   let mut stack = vec![root];
   while let Some(id) = stack.pop() {
     let Some(node) = plan.expr.node(id) else {
@@ -411,25 +405,23 @@ fn collect_expr_sub_li(
 }
 
 fn has_equi_join(plan: &PlanRef<'_>, on: ExprId, left_width: usize) -> bool {
-  conjunct_li(plan, on)
-    .into_iter()
-    .any(|expr| {
-      let Some(ExprNode::Binary {
-        op: BinaryOp::Eq,
-        left,
-        right,
-      }) = plan.expr.node(expr)
-      else {
-        return false;
-      };
-      let Some((l_slot, _)) = unwrap_col_slot(plan, *left) else {
-        return false;
-      };
-      let Some((r_slot, _)) = unwrap_col_slot(plan, *right) else {
-        return false;
-      };
-      (l_slot < left_width) != (r_slot < left_width)
-    })
+  conjunct_li(plan, on).into_iter().any(|expr| {
+    let Some(ExprNode::Binary {
+      op: BinaryOp::Eq,
+      left,
+      right,
+    }) = plan.expr.node(expr)
+    else {
+      return false;
+    };
+    let Some((l_slot, _)) = unwrap_col_slot(plan, *left) else {
+      return false;
+    };
+    let Some((r_slot, _)) = unwrap_col_slot(plan, *right) else {
+      return false;
+    };
+    (l_slot < left_width) != (r_slot < left_width)
+  })
 }
 
 pub(super) fn node_width(plan: &PlanRef<'_>, root: PlanId) -> Option<usize> {
@@ -437,11 +429,7 @@ pub(super) fn node_width(plan: &PlanRef<'_>, root: PlanId) -> Option<usize> {
   node_width_inner(plan, root, &mut active)
 }
 
-fn node_width_inner(
-  plan: &PlanRef<'_>,
-  id: PlanId,
-  active: &mut HashSet<PlanId>,
-) -> Option<usize> {
+fn node_width_inner(plan: &PlanRef<'_>, id: PlanId, active: &mut HashSet<PlanId>) -> Option<usize> {
   if !active.insert(id) {
     return None;
   }

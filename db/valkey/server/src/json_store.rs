@@ -5,7 +5,9 @@ use std::rc::Rc;
 
 use anydb_base::JsonbDoc;
 use anydb_kv::KvClient;
-use anydb_valkey_store::{Error as StoreError, JsonBlobStore, JsonEdit, Result as StoreResult, ValkeyStore};
+use anydb_valkey_store::{
+  Error as StoreError, JsonBlobStore, JsonEdit, Result as StoreResult, ValkeyStore,
+};
 
 use crate::{backend::SearchHandle, search_hook::SearchHook};
 

@@ -89,11 +89,7 @@ impl ExprRemapper {
   }
 }
 
-pub(super) fn push_child_expr_li(
-  plan: &PlanIr,
-  node: &ExprNode,
-  stack: &mut Vec<(ExprId, bool)>,
-) {
+pub(super) fn push_child_expr_li(plan: &PlanIr, node: &ExprNode, stack: &mut Vec<(ExprId, bool)>) {
   match node {
     ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg) => {
       stack.push((*arg, false));
@@ -294,7 +290,14 @@ pub(super) fn remap_expr_node(
       if new_range == arg_li {
         Some(orig)
       } else {
-        push_expr_copy(plan, orig, ExprNode::FuncCall { id, arg_li: new_range })
+        push_expr_copy(
+          plan,
+          orig,
+          ExprNode::FuncCall {
+            id,
+            arg_li: new_range,
+          },
+        )
       }
     }
     _ => Some(orig),
