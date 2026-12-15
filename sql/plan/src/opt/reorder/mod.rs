@@ -1,0 +1,399 @@
+//! Cost-based join-order rewriting over `PlanIr`.
+//!
+//! Flattens maximal `Inner`/`Cross` join components (stopping strictly at
+//! outer join and `LATERAL` boundaries), pushes single-relation filters down,
+//! invokes [`crate::opt::reorder`] with [`StatsCatalogSpi`] statistics, and
+//! remaps all upper column slots and `OuterRef` depths.
+
+use anydb_expr::ExprId;
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
+
+mod cost;
+mod graph;
+mod outer_remap;
+mod remap;
+mod tree;
+
+pub use cost::estimate_plan_cost;
+use graph::{is_component_entry, reorder_component};
+use remap::{ExprRemapper, range_usize, remap_expr_ref_range, remap_sort_range};
+use tree::{
+  count_parent, node_width, optimize_agg, optimize_barrier_join, optimize_expr_subquery_li,
+  optimize_project, optimize_scan_filter, optimize_window,
+};
+
+use crate::{
+  catalog::StatsCatalogSpi,
+  ir::{PlanId, PlanIr, PlanNode, StmtKind},
+  opt::join::JoinKindPlan,
+};
+
+/// Result of running [`reorder_join`] on a bound plan.
+#[derive(Debug, Clone, Default)]
+pub struct ReorderReport {
+  /// Whether at least one join component was rewritten.
+  pub changed: bool,
+  /// Physical join algorithm chosen for each join node in the resulting plan.
+  pub join_kind_li: HashMap<PlanId, JoinKindPlan>,
+}
+
+pub(super) struct ReorderContext<'a> {
+  pub(super) stats: &'a dyn StatsCatalogSpi,
+  pub(super) parent_cnt: Vec<u32>,
+  pub(super) dml_cte_set: HashSet<PlanId>,
+  pub(super) active: HashSet<PlanId>,
+  pub(super) memo: HashMap<PlanId, SubtreeOut>,
+  pub(super) sub_done: HashSet<PlanId>,
+  pub(super) sub_root_map: HashMap<PlanId, PlanId>,
+  pub(super) join_kind_li: HashMap<PlanId, JoinKindPlan>,
+  pub(super) changed: bool,
+}
+
+#[derive(Clone)]
+pub(super) struct SubtreeOut {
+  pub(super) root: PlanId,
+  pub(super) width: Option<usize>,
+  pub(super) slot_map: Vec<u32>,
+}
+
+/// Reorders inner/cross join components in `plan` using `stats`.
+///
+/// Outer joins (`LEFT`/`RIGHT`/`FULL`) and `LATERAL` boundaries are never
+/// crossed. When table or column statistics are absent, conservative defaults
+/// are used and the query plan is never rejected.
+pub fn reorder_join(plan: &mut PlanIr, stats: &dyn StatsCatalogSpi) -> ReorderReport {
+  if plan.node_li.is_empty() {
+    return ReorderReport::default();
+  }
+  let entry_root = match plan.stmt_kind {
+    StmtKind::Select => plan.root,
+    StmtKind::Explain => match plan.node(plan.root) {
+      Some(PlanNode::Explain(explain)) => explain.input,
+      _ => return ReorderReport::default(),
+    },
+    _ => return ReorderReport::default(),
+  };
+  if entry_root.index() >= plan.node_li.len() {
+    return ReorderReport::default();
+  }
+
+  let parent_cnt = count_parent(&plan.as_ref(), entry_root);
+  let dml_cte_set: HashSet<PlanId> = plan.dml_cte_li.iter().map(|(id, _)| *id).collect();
+  let mut ctx = ReorderContext {
+    stats,
+    parent_cnt,
+    dml_cte_set,
+    active: HashSet::new(),
+    memo: HashMap::new(),
+    sub_done: HashSet::new(),
+    sub_root_map: HashMap::new(),
+    join_kind_li: HashMap::new(),
+    changed: false,
+  };
+
+  let out = optimize_subtree(plan, entry_root, true, &mut ctx);
+  if out.root != entry_root {
+    match plan.stmt_kind {
+      StmtKind::Select => plan.root = out.root,
+      StmtKind::Explain => {
+        if let Some(PlanNode::Explain(explain)) = plan.node_mut(plan.root) {
+          explain.input = out.root;
+        }
+      }
+      _ => {}
+    }
+  }
+
+  ReorderReport {
+    changed: ctx.changed,
+    join_kind_li: ctx.join_kind_li,
+  }
+}
+
+pub(super) fn optimize_subtree(
+  plan: &mut PlanIr,
+  id: PlanId,
+  allow_slot_remap: bool,
+  ctx: &mut ReorderContext<'_>,
+) -> SubtreeOut {
+  if let Some(cached) = ctx.memo.get(&id).cloned() {
+    return cached;
+  }
+  if ctx.dml_cte_set.contains(&id) || !ctx.active.insert(id) {
+    let width = node_width(&plan.as_ref(), id);
+    return SubtreeOut {
+      root: id,
+      width,
+      slot_map: Vec::new(),
+    };
+  }
+
+  let out = optimize_subtree_inner(plan, id, allow_slot_remap, ctx);
+  ctx.active.remove(&id);
+  if ctx.parent_cnt.get(id.index()).copied().unwrap_or(0) > 1 {
+    ctx.memo.insert(id, out.clone());
+  }
+  out
+}
+
+fn optimize_subtree_inner(
+  plan: &mut PlanIr,
+  id: PlanId,
+  allow_slot_remap: bool,
+  ctx: &mut ReorderContext<'_>,
+) -> SubtreeOut {
+  let shared = ctx.parent_cnt.get(id.index()).copied().unwrap_or(0) > 1;
+  let effective_allow = allow_slot_remap && !shared;
+  if effective_allow
+    && is_component_entry(plan, id, ctx)
+    && let Some(reordered) = reorder_component(plan, id, ctx)
+  {
+    return reordered;
+  }
+
+  let Some(node) = plan.node(id).cloned() else {
+    return SubtreeOut {
+      root: id,
+      width: None,
+      slot_map: Vec::new(),
+    };
+  };
+
+  match node {
+    PlanNode::SingleRow => SubtreeOut {
+      root: id,
+      width: Some(0),
+      slot_map: Vec::new(),
+    },
+    PlanNode::Scan(mut scan) => {
+      if let Some(updated) = optimize_scan_filter(plan, scan.filter, ctx) {
+        scan.filter = Some(updated);
+        if let Some(slot) = plan.node_mut(id) {
+          *slot = PlanNode::Scan(scan.clone());
+        }
+      }
+      let width = (scan.col_li.end - scan.col_li.start) as usize + scan.sys_col_li.len();
+      SubtreeOut {
+        root: id,
+        width: Some(width),
+        slot_map: Vec::new(),
+      }
+    }
+    PlanNode::IndexScan(mut scan) => {
+      if let Some(updated) = optimize_scan_filter(plan, scan.filter, ctx) {
+        scan.filter = Some(updated);
+        if let Some(slot) = plan.node_mut(id) {
+          *slot = PlanNode::IndexScan(scan.clone());
+        }
+      }
+      let width = (scan.col_li.end - scan.col_li.start) as usize + scan.sys_col_li.len();
+      SubtreeOut {
+        root: id,
+        width: Some(width),
+        slot_map: Vec::new(),
+      }
+    }
+    PlanNode::Values(values) => {
+      if let Some(slice) = plan
+        .expr_ref_li
+        .get(range_usize(values.item_li.clone()))
+        .map(<[ExprId]>::to_vec)
+      {
+        for expr in slice {
+          optimize_expr_subquery_li(plan, expr, ctx);
+        }
+      }
+      SubtreeOut {
+        root: id,
+        width: Some(values.col_len as usize),
+        slot_map: Vec::new(),
+      }
+    }
+    PlanNode::TableFunc(tf) => {
+      if let Some(slice) = plan
+        .expr_ref_li
+        .get(range_usize(tf.arg_li.clone()))
+        .map(<[ExprId]>::to_vec)
+      {
+        for expr in slice {
+          optimize_expr_subquery_li(plan, expr, ctx);
+        }
+      }
+      SubtreeOut {
+        root: id,
+        width: Some(tf.col_len as usize),
+        slot_map: Vec::new(),
+      }
+    }
+    PlanNode::Filter { input, mut pred } => {
+      let in_out = optimize_subtree(plan, input, effective_allow, ctx);
+      optimize_expr_subquery_li(plan, pred, ctx);
+      if !in_out.slot_map.is_empty() || !ctx.sub_root_map.is_empty() {
+        let mut remapper = ExprRemapper::default();
+        let mut remapped_outer = HashSet::new();
+        if let Some(new_pred) = remapper.remap(
+          plan,
+          pred,
+          &in_out.slot_map,
+          &ctx.sub_root_map,
+          &mut remapped_outer,
+        ) {
+          pred = new_pred;
+        }
+      }
+      if let Some(slot) = plan.node_mut(id) {
+        *slot = PlanNode::Filter {
+          input: in_out.root,
+          pred,
+        };
+      }
+      SubtreeOut {
+        root: id,
+        width: in_out.width,
+        slot_map: in_out.slot_map,
+      }
+    }
+    PlanNode::Project { input, item_li } => optimize_project(plan, id, input, item_li, ctx),
+    PlanNode::Aggregate(agg) => optimize_agg(plan, id, agg, ctx),
+    PlanNode::Window(win) => optimize_window(plan, id, win, effective_allow, ctx),
+    PlanNode::Sort { input, mut key_li } => {
+      let in_out = optimize_subtree(plan, input, effective_allow, ctx);
+      if let Some(slice) = plan
+        .sort_key_li
+        .get(range_usize(key_li.clone()))
+        .map(<[_]>::to_vec)
+      {
+        for key in slice {
+          optimize_expr_subquery_li(plan, key.expr, ctx);
+        }
+      }
+      if !in_out.slot_map.is_empty() || !ctx.sub_root_map.is_empty() {
+        let mut remapper = ExprRemapper::default();
+        let mut remapped_outer = HashSet::new();
+        if let Some(new_key_li) = remap_sort_range(
+          plan,
+          key_li.clone(),
+          &in_out.slot_map,
+          &ctx.sub_root_map,
+          &mut remapped_outer,
+          &mut remapper,
+        ) {
+          key_li = new_key_li;
+        }
+      }
+      if let Some(slot) = plan.node_mut(id) {
+        *slot = PlanNode::Sort {
+          input: in_out.root,
+          key_li,
+        };
+      }
+      SubtreeOut {
+        root: id,
+        width: in_out.width,
+        slot_map: in_out.slot_map,
+      }
+    }
+    PlanNode::Limit {
+      input,
+      limit,
+      offset,
+    } => {
+      let in_out = optimize_subtree(plan, input, effective_allow, ctx);
+      if let Some(slot) = plan.node_mut(id) {
+        *slot = PlanNode::Limit {
+          input: in_out.root,
+          limit,
+          offset,
+        };
+      }
+      SubtreeOut {
+        root: id,
+        width: in_out.width,
+        slot_map: in_out.slot_map,
+      }
+    }
+    PlanNode::Distinct { input, mut on_li } => {
+      let allow_child = effective_allow && !on_li.is_empty();
+      let in_out = optimize_subtree(plan, input, allow_child, ctx);
+      if !on_li.is_empty() {
+        if let Some(slice) = plan
+          .expr_ref_li
+          .get(range_usize(on_li.clone()))
+          .map(<[ExprId]>::to_vec)
+        {
+          for expr in slice {
+            optimize_expr_subquery_li(plan, expr, ctx);
+          }
+        }
+        if !in_out.slot_map.is_empty() || !ctx.sub_root_map.is_empty() {
+          let mut remapper = ExprRemapper::default();
+          let mut remapped_outer = HashSet::new();
+          if let Some(new_on) = remap_expr_ref_range(
+            plan,
+            on_li.clone(),
+            &in_out.slot_map,
+            &ctx.sub_root_map,
+            &mut remapped_outer,
+            &mut remapper,
+          ) {
+            on_li = new_on;
+          }
+        }
+      }
+      if let Some(slot) = plan.node_mut(id) {
+        *slot = PlanNode::Distinct {
+          input: in_out.root,
+          on_li,
+        };
+      }
+      SubtreeOut {
+        root: id,
+        width: in_out.width,
+        slot_map: in_out.slot_map,
+      }
+    }
+    PlanNode::Lateral { input, depth } => {
+      let allow_child = effective_allow && plan.hierarchy_of(id).is_none();
+      let in_out = optimize_subtree(plan, input, allow_child, ctx);
+      if let Some(slot) = plan.node_mut(id) {
+        *slot = PlanNode::Lateral {
+          input: in_out.root,
+          depth,
+        };
+      }
+      SubtreeOut {
+        root: id,
+        width: in_out.width,
+        slot_map: in_out.slot_map,
+      }
+    }
+    PlanNode::Join(join) => optimize_barrier_join(plan, id, join, shared, effective_allow, ctx),
+    PlanNode::SetOp {
+      op,
+      all,
+      left,
+      right,
+    } => {
+      let left_out = optimize_subtree(plan, left, false, ctx);
+      let right_out = optimize_subtree(plan, right, false, ctx);
+      if let Some(slot) = plan.node_mut(id) {
+        *slot = PlanNode::SetOp {
+          op,
+          all,
+          left: left_out.root,
+          right: right_out.root,
+        };
+      }
+      SubtreeOut {
+        root: id,
+        width: left_out.width,
+        slot_map: Vec::new(),
+      }
+    }
+    _ => SubtreeOut {
+      root: id,
+      width: node_width(&plan.as_ref(), id),
+      slot_map: Vec::new(),
+    },
+  }
+}

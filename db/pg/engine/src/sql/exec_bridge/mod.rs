@@ -91,6 +91,7 @@ mod range;
 mod row;
 mod splitter_ctx;
 mod sql_srf;
+mod stats;
 mod stream;
 
 pub(crate) use self::{
