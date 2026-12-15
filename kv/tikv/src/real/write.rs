@@ -2,13 +2,16 @@
 
 use std::{cell::RefCell, rc::Rc, time::Instant};
 
-use anydb_grpc::sched::OLTP_GROUP;
+use anydb_base::TimeoutBudget;
 use anydb_kv_proto::{kvrpcpb, tikvpb};
-use hio::try_spawn_local_in;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use super::{
   TiKvClient,
+  fanout::{
+    FanoutLabel, map_fanout_err, mutation_byte_cnt, remaining_mutation_li, run_key_regroup,
+    should_drain_err, take_sent_li,
+  },
   retry::{PrewriteRegionOutcome, PrewriteShared, combined_min_commit_ts},
   retry_mode::RequestRound,
   route::{KvRoute, pick_batch_rollback, pick_flush, pick_pessimistic_rollback, pick_resolve_lock},
@@ -17,10 +20,30 @@ use super::{
 use crate::{
   backend::{FlushReq, PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq},
   error::{KvError, KvResult},
-  join::JoinGuard,
+  join::FanoutStep,
   lock::ResolvedLockCache,
   region::RegionMeta,
-  txn::{MutationEntry, ReadMode},
+  txn::ReadMode,
+};
+
+const PREWRITE_LABEL: FanoutLabel = FanoutLabel {
+  spawn_msg: "prewrite task spawn failed",
+  task_msg: "prewrite task failed",
+};
+
+const ROLLBACK_LABEL: FanoutLabel = FanoutLabel {
+  spawn_msg: "rollback task spawn failed",
+  task_msg: "rollback task failed",
+};
+
+const PESSIMISTIC_ROLLBACK_LABEL: FanoutLabel = FanoutLabel {
+  spawn_msg: "pessimistic rollback task spawn failed",
+  task_msg: "pessimistic rollback task failed",
+};
+
+const FLUSH_LABEL: FanoutLabel = FanoutLabel {
+  spawn_msg: "flush task spawn failed",
+  task_msg: "flush task failed",
 };
 
 /// Scalar fields shared by every region task of one flush.
@@ -70,21 +93,35 @@ impl TiKvClient {
       has_assertion,
       req,
     });
+    let mut done_set: HashSet<Vec<u8>> = HashSet::with_capacity(physical_li.len());
+    let mut out = PrewriteResp::default();
+    let mut resp_min_li = Vec::new();
     let mut regrouped = 0_u32;
     loop {
-      // Regroup the mutations on every round: a split between attempts would
-      // otherwise replay a stale per-region batch forever.
-      let group = self
-        .group_mutation_packed(&shared.req.mutation_li, &physical_li)
-        .await?;
+      // Regroup only uncommitted mutations on each round: a split between
+      // attempts would otherwise replay stale batches or resend succeeded keys.
+      let group_li = if done_set.is_empty() {
+        self
+          .group_mutation_li(&shared.req.mutation_li, &physical_li)
+          .await?
+      } else {
+        let (remaining, remaining_phys_li) =
+          remaining_mutation_li(shared.req.mutation_li.as_slice(), &physical_li, &done_set);
+        if remaining.is_empty() {
+          out.min_commit_ts = combined_min_commit_ts(&resp_min_li, shared.req.use_async_commit);
+          return Ok(out);
+        }
+        self
+          .group_mutation_li(&remaining, &remaining_phys_li)
+          .await?
+      };
       // Multi-region batches (including splits discovered after regrouping)
       // must use 2PC rather than trying 1PC on only one sub-region.
-      let try_one_pc = shared.req.try_one_pc && group.len() == 1;
-      let mut out = PrewriteResp::default();
-      let mut resp_min_li = Vec::with_capacity(group.len());
+      let try_one_pc = shared.req.try_one_pc && done_set.is_empty() && group_li.len() == 1;
       let mut failure = None;
-      if group.len() <= 1 {
-        for (_, (meta, mutation_li)) in group {
+      if group_li.len() <= 1 {
+        for (meta, mutation_li) in group_li {
+          let sent_li: Vec<Vec<u8>> = mutation_li.iter().map(|m| m.key.clone()).collect();
           match self
             .prewrite_region(&meta, mutation_li, &shared, try_one_pc)
             .await
@@ -93,6 +130,7 @@ impl TiKvClient {
               min_commit_ts,
               one_pc_commit_ts,
             }) => {
+              done_set.extend(sent_li);
               resp_min_li.push(min_commit_ts);
               if one_pc_commit_ts != 0 {
                 out.one_pc_commit_ts = one_pc_commit_ts;
@@ -110,57 +148,57 @@ impl TiKvClient {
           }
         }
       } else {
-        let mut handle_li = JoinGuard::new();
-        for (_, (meta, mutation_li)) in group {
-          let client = self.clone();
-          let shared_ref = Rc::clone(&shared);
-          let spawn_meta = Rc::clone(&meta);
-          let mutation_rc = Rc::new(mutation_li);
-          let spawn_mutation = Rc::clone(&mutation_rc);
-          // A missing executor slot is a hard failure: silently serialising
-          // this region would hide the broken fan-out and lose the latency
-          // win, so the whole transaction aborts instead.
-          let handle = try_spawn_local_in(OLTP_GROUP, async move {
-            client
-              .prewrite_region(
-                &spawn_meta,
-                Rc::unwrap_or_clone(spawn_mutation),
-                &shared_ref,
-                false,
-              )
-              .await
-          })
-          .map_err(|_| KvError::RegionError("prewrite task spawn failed"))?;
-          // Drop the local reference so the task's `Rc` is the only strong
-          // reference and unwraps without cloning.
-          drop(mutation_rc);
-          handle_li.push(handle);
-        }
-        // A 1PC region may report `AlreadyCommitted` while siblings are still
-        // pending; the guard aborts them when this function returns early.
-        while let Some(joined) = handle_li.join_next().await {
-          match joined {
-            Ok(Ok(PrewriteRegionOutcome::Done {
-              min_commit_ts,
-              one_pc_commit_ts,
-            })) => {
-              resp_min_li.push(min_commit_ts);
-              if one_pc_commit_ts != 0 {
-                out.one_pc_commit_ts = one_pc_commit_ts;
+        let mut sent_li_li: Vec<Vec<Vec<u8>>> = group_li
+          .iter()
+          .map(|(_, mutation_li)| mutation_li.iter().map(|m| m.key.clone()).collect())
+          .collect();
+        let mut already_committed = false;
+        self
+          .fanout_ctx()
+          .run(
+            group_li,
+            |(_, mutation_li)| mutation_byte_cnt(mutation_li),
+            |_, (meta, mutation_li)| {
+              let client = self.clone();
+              let shared_ref = Rc::clone(&shared);
+              async move {
+                client
+                  .prewrite_region(&meta, mutation_li, &shared_ref, false)
+                  .await
               }
-              out.region_cnt += 1;
-            }
-            Ok(Ok(PrewriteRegionOutcome::AlreadyCommitted(commit_ts))) => {
-              out.already_committed_ts = commit_ts;
-              return Ok(out);
-            }
-            Ok(Err(error)) if failure.is_none() => failure = Some(error),
-            Ok(Err(_)) => {}
-            Err(_) if failure.is_none() => {
-              failure = Some(KvError::RegionError("prewrite task failed"));
-            }
-            Err(_) => {}
-          }
+            },
+            |idx, result| match result {
+              Ok(PrewriteRegionOutcome::Done {
+                min_commit_ts,
+                one_pc_commit_ts,
+              }) => {
+                done_set.extend(take_sent_li(&mut sent_li_li, idx));
+                resp_min_li.push(min_commit_ts);
+                if one_pc_commit_ts != 0 {
+                  out.one_pc_commit_ts = one_pc_commit_ts;
+                }
+                out.region_cnt += 1;
+                FanoutStep::Continue
+              }
+              Ok(PrewriteRegionOutcome::AlreadyCommitted(commit_ts)) => {
+                out.already_committed_ts = commit_ts;
+                already_committed = true;
+                FanoutStep::Abort
+              }
+              Err(error) => {
+                failure.get_or_insert(error);
+                if out.one_pc_commit_ts == 0 && should_drain_err(&failure, regrouped) {
+                  FanoutStep::StopAdmit
+                } else {
+                  FanoutStep::Abort
+                }
+              }
+            },
+          )
+          .await
+          .map_err(|err| map_fanout_err(err, PREWRITE_LABEL))?;
+        if already_committed {
+          return Ok(out);
         }
       }
       let Some(error) = failure else {
@@ -175,131 +213,130 @@ impl TiKvClient {
   }
 
   pub(super) async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
-    let lock_cache = RefCell::new(ResolvedLockCache::new());
     let physical_li: Vec<Vec<u8>> = req
       .key_li
       .iter()
       .map(|key| self.keyspace.pack_key(key))
       .collect();
-    let mut done_set: HashSet<Vec<u8>> = HashSet::with_capacity(physical_li.len());
-    let mut regrouped = 0_u32;
-    'regroup: loop {
-      let remaining: Vec<Vec<u8>> = physical_li
-        .iter()
-        .filter(|key| !done_set.contains(*key))
-        .cloned()
-        .collect();
-      if remaining.is_empty() {
-        return Ok(());
-      }
-      let group = self.group_by_region(remaining).await?;
-      for (_, (meta, key_li)) in group {
-        let sent_li = key_li.clone();
-        let call = kvrpcpb::BatchRollbackRequest {
-          context: None,
-          start_version: req.start_ts,
-          key_li,
-          is_txn_file: false,
-        };
-        let retry_key = call.key_li.first().map_or(&[][..], |key| key.as_slice());
-        let resp: kvrpcpb::BatchRollbackResponse = match self
-          .kv_retry(
-            KvRoute::new(&meta, 0, ReadMode::Leader)
-              .cleanup()
-              .regroup()
-              .at(retry_key),
-            req.budget,
-            |ctx| {
-              let mut attempt = call.clone();
-              attempt.context = Some(ctx);
-              tikvpb::batch_req::Cmd::BatchRollback(attempt)
-            },
-            pick_batch_rollback,
-            &lock_cache,
-          )
+    let start_ts = req.start_ts;
+    let budget = req.budget;
+    run_key_regroup(self, physical_li, ROLLBACK_LABEL, |meta, key_li| {
+      let client = self.clone();
+      async move {
+        client
+          .rollback_region(&meta, key_li, start_ts, budget)
           .await
-        {
-          Ok(resp) => resp,
-          Err(error) => {
-            step_regroup(error, &mut regrouped)?;
-            continue 'regroup;
-          }
-        };
-        if let Some(error) = resp.region_error {
-          step_regroup(self.region_error(&meta, error), &mut regrouped)?;
-          continue 'regroup;
-        }
-        if let Some(error) = resp.error {
-          return Err(Self::key_error(error));
-        }
-        done_set.extend(sent_li);
       }
-      return Ok(());
+    })
+    .await
+  }
+
+  /// Rolls back one region's key batch with `disk_full_allowed` cleanup routing.
+  async fn rollback_region(
+    &self,
+    meta: &RegionMeta,
+    key_li: Vec<Vec<u8>>,
+    start_ts: u64,
+    budget: TimeoutBudget,
+  ) -> KvResult<()> {
+    let lock_cache = RefCell::new(ResolvedLockCache::new());
+    let call = kvrpcpb::BatchRollbackRequest {
+      context: None,
+      start_version: start_ts,
+      key_li,
+      is_txn_file: false,
+    };
+    let retry_key = call.key_li.first().map_or(&[][..], |key| key.as_slice());
+    let resp: kvrpcpb::BatchRollbackResponse = self
+      .kv_retry(
+        KvRoute::new(meta, 0, ReadMode::Leader)
+          .cleanup()
+          .regroup()
+          .at(retry_key),
+        budget,
+        |ctx| {
+          let mut attempt = call.clone();
+          attempt.context = Some(ctx);
+          tikvpb::batch_req::Cmd::BatchRollback(attempt)
+        },
+        pick_batch_rollback,
+        &lock_cache,
+      )
+      .await?;
+    if let Some(error) = resp.region_error {
+      return Err(self.region_error(meta, error));
     }
+    if let Some(error) = resp.error {
+      return Err(Self::key_error(error));
+    }
+    Ok(())
   }
 
   pub(super) async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
-    let lock_cache = RefCell::new(ResolvedLockCache::new());
     let physical_li: Vec<Vec<u8>> = req
       .key_li
       .iter()
       .map(|key| self.keyspace.pack_key(key))
       .collect();
-    let mut done_set: HashSet<Vec<u8>> = HashSet::with_capacity(physical_li.len());
-    let mut regrouped = 0_u32;
-    'regroup: loop {
-      let remaining: Vec<Vec<u8>> = physical_li
-        .iter()
-        .filter(|key| !done_set.contains(*key))
-        .cloned()
-        .collect();
-      if remaining.is_empty() {
-        return Ok(());
-      }
-      let group = self.group_by_region(remaining).await?;
-      for (_, (meta, key_li)) in group {
-        let sent_li = key_li.clone();
-        let call = kvrpcpb::PessimisticRollbackRequest {
-          context: None,
-          start_version: req.start_ts,
-          for_update_ts: req.for_update_ts,
-          key_li,
-        };
-        let retry_key = call.key_li.first().map_or(&[][..], |key| key.as_slice());
-        let resp: kvrpcpb::PessimisticRollbackResponse = match self
-          .kv_retry(
-            KvRoute::new(&meta, 0, ReadMode::Leader)
-              .cleanup()
-              .regroup()
-              .at(retry_key),
-            req.budget,
-            |ctx| {
-              let mut attempt = call.clone();
-              attempt.context = Some(ctx);
-              tikvpb::batch_req::Cmd::PessimisticRollback(attempt)
-            },
-            pick_pessimistic_rollback,
-            &lock_cache,
-          )
-          .await
-        {
-          Ok(resp) => resp,
-          Err(error) => {
-            step_regroup(error, &mut regrouped)?;
-            continue 'regroup;
-          }
-        };
-        if let Some(error) = resp.region_error {
-          step_regroup(self.region_error(&meta, error), &mut regrouped)?;
-          continue 'regroup;
+    let start_ts = req.start_ts;
+    let for_update_ts = req.for_update_ts;
+    let budget = req.budget;
+    run_key_regroup(
+      self,
+      physical_li,
+      PESSIMISTIC_ROLLBACK_LABEL,
+      |meta, key_li| {
+        let client = self.clone();
+        async move {
+          client
+            .pessimistic_rollback_region(&meta, key_li, start_ts, for_update_ts, budget)
+            .await
         }
-        if let Some(error) = resp.error_li.into_iter().next() {
-          return Err(Self::key_error(error));
-        }
-        done_set.extend(sent_li);
-      }
-      return Ok(());
+      },
+    )
+    .await
+  }
+
+  /// Releases pessimistic locks of one region with `disk_full_allowed` cleanup routing.
+  async fn pessimistic_rollback_region(
+    &self,
+    meta: &RegionMeta,
+    key_li: Vec<Vec<u8>>,
+    start_ts: u64,
+    for_update_ts: u64,
+    budget: TimeoutBudget,
+  ) -> KvResult<()> {
+    let lock_cache = RefCell::new(ResolvedLockCache::new());
+    let call = kvrpcpb::PessimisticRollbackRequest {
+      context: None,
+      start_version: start_ts,
+      for_update_ts,
+      key_li,
+    };
+    let retry_key = call.key_li.first().map_or(&[][..], |key| key.as_slice());
+    let resp: kvrpcpb::PessimisticRollbackResponse = self
+      .kv_retry(
+        KvRoute::new(meta, 0, ReadMode::Leader)
+          .cleanup()
+          .regroup()
+          .at(retry_key),
+        budget,
+        |ctx| {
+          let mut attempt = call.clone();
+          attempt.context = Some(ctx);
+          tikvpb::batch_req::Cmd::PessimisticRollback(attempt)
+        },
+        pick_pessimistic_rollback,
+        &lock_cache,
+      )
+      .await?;
+    if let Some(error) = resp.region_error {
+      return Err(self.region_error(meta, error));
     }
+    if let Some(error) = resp.error_li.into_iter().next() {
+      return Err(Self::key_error(error));
+    }
+    Ok(())
   }
 
   pub(super) async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
@@ -399,77 +436,87 @@ impl TiKvClient {
       lock_ttl: req.lock_ttl,
     };
     let budget = req.budget;
-    let packed_li: Vec<(Vec<u8>, &MutationEntry)> = req
+    let physical_li: Vec<Vec<u8>> = req
       .mutation_li
       .iter()
-      .map(|entry| (self.keyspace.pack_key(&entry.key), entry))
+      .map(|entry| self.keyspace.pack_key(&entry.key))
       .collect();
-    let mut done_set: HashSet<Vec<u8>> = HashSet::with_capacity(packed_li.len());
+    let mut done_set: HashSet<Vec<u8>> = HashSet::with_capacity(physical_li.len());
     let mut regrouped = 0_u32;
-    'regroup: loop {
-      let mut remaining = Vec::new();
-      let mut remaining_phys_li = Vec::new();
-      for (phys, entry) in &packed_li {
-        if !done_set.contains(phys) {
-          remaining.push((*entry).clone());
-          remaining_phys_li.push(phys.clone());
+    loop {
+      let group_li = if done_set.is_empty() {
+        self
+          .group_mutation_li(req.mutation_li.as_slice(), &physical_li)
+          .await?
+      } else {
+        let (remaining, remaining_phys_li) =
+          remaining_mutation_li(req.mutation_li.as_slice(), &physical_li, &done_set);
+        if remaining.is_empty() {
+          return Ok(());
         }
-      }
-      if remaining.is_empty() {
-        return Ok(());
-      }
-      let group = self
-        .group_mutation_packed(&remaining, &remaining_phys_li)
-        .await?;
-      if group.len() <= 1 {
-        for (_, (meta, mutation_li)) in group {
+        self
+          .group_mutation_li(&remaining, &remaining_phys_li)
+          .await?
+      };
+      if group_li.len() <= 1 {
+        let mut failure = None;
+        for (meta, mutation_li) in group_li {
           let sent_li: Vec<Vec<u8>> = mutation_li.iter().map(|m| m.key.clone()).collect();
           match self.flush_region(&meta, mutation_li, &cfg, budget).await {
             Ok(()) => {
               done_set.extend(sent_li);
             }
             Err(error) => {
-              step_regroup(error, &mut regrouped)?;
-              continue 'regroup;
+              failure = Some(error);
+              break;
             }
           }
         }
+        if let Some(error) = failure {
+          step_regroup(error, &mut regrouped)?;
+          continue;
+        }
         return Ok(());
       }
-      let mut handle_li = JoinGuard::new();
-      for (_, (meta, mutation_li)) in group {
-        let sent_li: Vec<Vec<u8>> = mutation_li.iter().map(|m| m.key.clone()).collect();
-        let client = self.clone();
-        let task_cfg = cfg.clone();
-        let task_meta = Rc::clone(&meta);
-        let handle = match try_spawn_local_in(OLTP_GROUP, async move {
-          let result = client
-            .flush_region(&task_meta, mutation_li, &task_cfg, budget)
-            .await;
-          (sent_li, result)
-        }) {
-          Ok(handle) => handle,
-          Err(_) => return Err(KvError::RegionError("flush task spawn failed")),
-        };
-        handle_li.push(handle);
-      }
+      let mut sent_li_li: Vec<Vec<Vec<u8>>> = group_li
+        .iter()
+        .map(|(_, mutation_li)| mutation_li.iter().map(|m| m.key.clone()).collect())
+        .collect();
       let mut failure = None;
-      while let Some(joined) = handle_li.join_next().await {
-        match joined {
-          Ok((sent_li, Ok(()))) => {
-            done_set.extend(sent_li);
-          }
-          Ok((_, Err(error))) => {
-            failure.get_or_insert(error);
-          }
-          Err(_) => {
-            failure.get_or_insert(KvError::RegionError("flush task failed"));
-          }
-        }
-      }
+      self
+        .fanout_ctx()
+        .run(
+          group_li,
+          |(_, mutation_li)| mutation_byte_cnt(mutation_li),
+          |_, (meta, mutation_li)| {
+            let client = self.clone();
+            let task_cfg = cfg.clone();
+            async move {
+              client
+                .flush_region(&meta, mutation_li, &task_cfg, budget)
+                .await
+            }
+          },
+          |idx, result| match result {
+            Ok(()) => {
+              done_set.extend(take_sent_li(&mut sent_li_li, idx));
+              FanoutStep::Continue
+            }
+            Err(error) => {
+              failure.get_or_insert(error);
+              if should_drain_err(&failure, regrouped) {
+                FanoutStep::StopAdmit
+              } else {
+                FanoutStep::Abort
+              }
+            }
+          },
+        )
+        .await
+        .map_err(|err| map_fanout_err(err, FLUSH_LABEL))?;
       if let Some(error) = failure {
         step_regroup(error, &mut regrouped)?;
-        continue 'regroup;
+        continue;
       }
       return Ok(());
     }
@@ -481,7 +528,7 @@ impl TiKvClient {
     meta: &RegionMeta,
     mutation_li: Vec<kvrpcpb::Mutation>,
     cfg: &FlushCfg,
-    budget: anydb_base::TimeoutBudget,
+    budget: TimeoutBudget,
   ) -> KvResult<()> {
     let lock_cache = RefCell::new(ResolvedLockCache::new());
     let call = kvrpcpb::FlushRequest {
