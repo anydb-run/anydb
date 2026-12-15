@@ -150,7 +150,7 @@ fn cancel_listener_rebuilds_after_terminal_cdc_error() -> TestResult {
       let cfg = AnyDbConfig::default();
       let node_a = Rc::new(support::mock_engine(&cfg)?);
       let node_b = Rc::new(node_a.clone_node(&cfg)?);
-      let (tenant, db, role) = node_a
+      let (org, db, role) = node_a
         .seed(
           "rebuild_t",
           "rebuild_db",
@@ -159,7 +159,7 @@ fn cancel_listener_rebuilds_after_terminal_cdc_error() -> TestResult {
         )
         .await?;
 
-      let auth = auth_lookup(tenant, db, role).identity.clone();
+      let auth = auth_lookup(org, db, role).identity.clone();
       let pid = encode_pid(node_b.node_id_wire(), 0, 4244);
       let mut sess = EmbedSqlSession::new(Rc::clone(&node_b), auth);
       sess.set_backend_pid(pid);
@@ -198,11 +198,11 @@ fn notify_listener_rebuilds_after_terminal_cdc_error() -> TestResult {
       let cfg = AnyDbConfig::default();
       let node_a = Rc::new(support::mock_engine(&cfg)?);
       let node_b = Rc::new(node_a.clone_node(&cfg)?);
-      let (tenant, db, role) = node_a
+      let (org, db, role) = node_a
         .seed("nrbl_t", "nrbl_db", "nrbl_u", TimeoutCeiling::default())
         .await?;
 
-      let auth = auth_lookup(tenant, db, role).identity.clone();
+      let auth = auth_lookup(org, db, role).identity.clone();
       let mut listener_sess = EmbedSqlSession::new(Rc::clone(&node_b), auth.clone());
       let mut sender = EmbedSqlSession::new(Rc::clone(&node_a), auth);
       exec(&mut listener_sess, "LISTEN rebuild_chan").await?;

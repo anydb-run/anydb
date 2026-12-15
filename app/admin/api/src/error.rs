@@ -16,7 +16,7 @@ pub enum Error {
   Group,
   #[error("CPU budget must be a positive number of milliseconds")]
   Budget,
-  #[error("group not granted to this tenant")]
+  #[error("group not granted to this org")]
   NotGranted,
   #[error("invalid usage snapshot or database key")]
   Snapshot,

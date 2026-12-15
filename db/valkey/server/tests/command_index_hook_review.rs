@@ -1,7 +1,7 @@
 //! Search-hook, cross-database COPY, ACL and FLUSHDB regressions.
 
 mod support;
-use anydb_base::{AuthCredential, DatabaseId, KeyspaceId, TenantId};
+use anydb_base::{AuthCredential, DatabaseId, KeyspaceId, OrgId};
 use anydb_kv::KeyspaceCodec;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_proto::RespVersion;
@@ -9,7 +9,7 @@ use anydb_valkey_server::{AclPolicy, SessionControl, ValkeySession};
 use anydb_valkey_store::{ValkeyKeyspace, ValkeyStore};
 use hio_buf::LocalBufMut;
 use hio_sync::AbortSource;
-use support::snapshot::{DEFAULT_USER, MockAuthPlane, MockServer, TENANT, TENANT_ID, snapshot};
+use support::snapshot::{DEFAULT_USER, MockAuthPlane, MockServer, ORG, ORG_ID, snapshot};
 
 fn mock_server() -> MockServer {
   mock_server_with_cluster().0
@@ -26,7 +26,7 @@ fn mock_server_with_cluster() -> (MockServer, MockCluster, ValkeyKeyspace) {
 }
 
 fn auth_default_nopass() -> MockAuthPlane {
-  let auth = support::snapshot::auth_plane(8).with_default_tenant(TENANT);
+  let auth = support::snapshot::auth_plane(8).with_default_org(ORG);
   let mut snap = snapshot(&[]);
   if let Some(role) = snap
     .role_li
@@ -560,14 +560,9 @@ async fn setnx_replaces_an_expired_indexed_hash() {
   // The store clock starts at zero, so this absolute deadline is still in the
   // future for the writer but already past for the server's TSO clock.
   let client = MockTiKvClient::new(cluster, keyspace.codec().clone());
-  let store = ValkeyStore::new(
-    client,
-    keyspace,
-    TenantId::new(TENANT_ID),
-    DatabaseId::new(0),
-  )
-  .expect("store")
-  .with_clock(|| 0);
+  let store = ValkeyStore::new(client, keyspace, OrgId::new(ORG_ID), DatabaseId::new(0))
+    .expect("store")
+    .with_clock(|| 0);
   assert!(store.pexpire(b"doc:1", 1_000).await.unwrap());
 
   let (out, _) = run_cmd(&server, &mut session, &arg_li(&["SETNX", "doc:1", "fresh"])).await;

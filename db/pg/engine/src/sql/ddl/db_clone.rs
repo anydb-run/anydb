@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use anydb_autoid::{AutoIdKey, AutoIdKind};
-use anydb_base::{DatabaseId, EngineKind, IndexId, TableId, TenantId};
+use anydb_base::{DatabaseId, EngineKind, IndexId, OrgId, TableId};
 use anydb_catalog::autoid_key;
 use anydb_kv::{GetReq, KvClient, ReadMode};
 use ihash::{HashMap, HashMapExt};
@@ -31,7 +31,7 @@ pub(super) async fn clone_database_from_template<B: KvClient>(
   dst_owner_role_id: RoleId,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  let tenant_id = auth.tenant_id;
+  let org_id = auth.org_id;
   let dst_auth = SessionIdentity {
     db_id: dst_db_id,
     role_id: dst_owner_role_id,
@@ -42,20 +42,20 @@ pub(super) async fn clone_database_from_template<B: KvClient>(
   // routines and extensions. A non-drop invalidation keeps the resident view
   // readable for the rest of the clone, so no mid-step reload is needed.
   engine
-    .ensure_db_loaded(tenant_id, dst_db_id, budget)
+    .ensure_db_loaded(org_id, dst_db_id, budget)
     .await
     .map_err(engine_diag)?;
   engine
-    .ensure_db_loaded(tenant_id, src_db_id, budget)
+    .ensure_db_loaded(org_id, src_db_id, budget)
     .await
     .map_err(engine_diag)?;
 
-  clone_schema_li(engine, tenant_id, src_db_id, dst_db_id, budget).await?;
-  let enum_map = clone_enum_li(engine, tenant_id, src_db_id, dst_db_id, budget).await?;
+  clone_schema_li(engine, org_id, src_db_id, dst_db_id, budget).await?;
+  let enum_map = clone_enum_li(engine, org_id, src_db_id, dst_db_id, budget).await?;
   let table_map = clone_table_li(
     engine,
     CloneScope {
-      tenant_id,
+      org_id,
       src_db_id,
       dst_db_id,
     },
@@ -65,14 +65,13 @@ pub(super) async fn clone_database_from_template<B: KvClient>(
   .await?;
   // Sequences are cloned after tables so their persisted ownership can be
   // remapped onto the cloned table identifiers.
-  let seq_map =
-    clone_sequence_li(engine, tenant_id, src_db_id, dst_db_id, &table_map, budget).await?;
-  let view_map = clone_view_li(engine, tenant_id, src_db_id, dst_db_id, &table_map, budget).await?;
-  clone_extension_li(engine, &dst_auth, tenant_id, src_db_id, budget).await?;
-  clone_routine_li(engine, &dst_auth, tenant_id, src_db_id, dst_db_id, budget).await?;
+  let seq_map = clone_sequence_li(engine, org_id, src_db_id, dst_db_id, &table_map, budget).await?;
+  let view_map = clone_view_li(engine, org_id, src_db_id, dst_db_id, &table_map, budget).await?;
+  clone_extension_li(engine, &dst_auth, org_id, src_db_id, budget).await?;
+  clone_routine_li(engine, &dst_auth, org_id, src_db_id, dst_db_id, budget).await?;
   clone_acl_state(
     engine,
-    tenant_id,
+    org_id,
     src_db_id,
     dst_db_id,
     CloneIdMap {
@@ -84,14 +83,14 @@ pub(super) async fn clone_database_from_template<B: KvClient>(
     budget,
   )
   .await?;
-  engine.bump_catalog_epoch(tenant_id, dst_db_id, None);
-  engine.invalidate_tenant_cache(tenant_id);
+  engine.bump_catalog_epoch(org_id, dst_db_id, None);
+  engine.invalidate_org_cache(org_id);
   Ok(())
 }
 
 async fn clone_schema_li<B: KvClient>(
   engine: &EngineCtx<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   src_db_id: DatabaseId,
   dst_db_id: DatabaseId,
   budget: TimeoutBudget,
@@ -100,7 +99,7 @@ async fn clone_schema_li<B: KvClient>(
     .catalog
     .dir
     .borrow()
-    .schema_li(tenant_id, src_db_id)
+    .schema_li(org_id, src_db_id)
     .cloned()
     .collect();
   for mut schema in schema_li {
@@ -108,14 +107,14 @@ async fn clone_schema_li<B: KvClient>(
     // owner to the cloning role would silently escalate or downgrade every
     // object created under that schema.
     schema.db_id = dst_db_id;
-    catalog_store::persist_schema_row(&engine.catalog.kv, tenant_id, &schema, budget)
+    catalog_store::persist_schema_row(&engine.catalog.kv, org_id, &schema, budget)
       .await
       .map_err(engine_diag)?;
     engine
       .catalog
       .dir
       .borrow_mut()
-      .insert_schema(tenant_id, schema);
+      .insert_schema(org_id, schema);
   }
   Ok(())
 }
@@ -123,7 +122,7 @@ async fn clone_schema_li<B: KvClient>(
 /// Clones every enum type and returns the source-to-target OID mapping.
 async fn clone_enum_li<B: KvClient>(
   engine: &EngineCtx<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   src_db_id: DatabaseId,
   dst_db_id: DatabaseId,
   budget: TimeoutBudget,
@@ -132,36 +131,36 @@ async fn clone_enum_li<B: KvClient>(
     .catalog
     .dir
     .borrow()
-    .enum_li(tenant_id, src_db_id)
+    .enum_li(org_id, src_db_id)
     .cloned()
     .collect();
   let mut oid_map = HashMap::with_capacity(enum_li.len());
   for mut item in enum_li {
     let src_oid = item.pg_oid;
     item.pg_oid = engine
-      .alloc_oid(tenant_id, dst_db_id, budget)
+      .alloc_oid(org_id, dst_db_id, budget)
       .await
       .map_err(engine_diag)?;
     item.array_oid = engine
-      .alloc_oid(tenant_id, dst_db_id, budget)
+      .alloc_oid(org_id, dst_db_id, budget)
       .await
       .map_err(engine_diag)?;
     oid_map.insert(src_oid, item.pg_oid);
-    catalog_store::persist_enum_row(&engine.catalog.kv, tenant_id, dst_db_id, &item, budget)
+    catalog_store::persist_enum_row(&engine.catalog.kv, org_id, dst_db_id, &item, budget)
       .await
       .map_err(engine_diag)?;
     engine
       .catalog
       .dir
       .borrow_mut()
-      .insert_enum(tenant_id, dst_db_id, item);
+      .insert_enum(org_id, dst_db_id, item);
   }
   Ok(oid_map)
 }
 
 async fn clone_sequence_li<B: KvClient>(
   engine: &EngineCtx<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   src_db_id: DatabaseId,
   dst_db_id: DatabaseId,
   table_map: &HashMap<TableId, TableId>,
@@ -171,7 +170,7 @@ async fn clone_sequence_li<B: KvClient>(
     .catalog
     .dir
     .borrow()
-    .sequence_li(tenant_id, src_db_id)
+    .sequence_li(org_id, src_db_id)
     .cloned()
     .collect();
   let mut seq_map = HashMap::with_capacity(seq_li.len());
@@ -182,7 +181,7 @@ async fn clone_sequence_li<B: KvClient>(
     // reconcile the persisted catalog row.
     if !entry.called
       && let Some(persisted) =
-        persisted_sequence_entry(engine, tenant_id, src_db_id, &entry, budget).await?
+        persisted_sequence_entry(engine, org_id, src_db_id, &entry, budget).await?
     {
       entry.current_val = persisted.current_val;
       entry.called = persisted.called;
@@ -193,7 +192,7 @@ async fn clone_sequence_li<B: KvClient>(
     // hot clone core that already ran `nextval`.
     let (src_key, _) = engine
       .sequence_auto_key(
-        tenant_id,
+        org_id,
         src_db_id,
         entry.meta.schema_id,
         entry.meta.name.as_str(),
@@ -227,14 +226,14 @@ async fn clone_sequence_li<B: KvClient>(
       entry.owned_by = Some((dst_table_id, col_id));
     }
     entry.meta.pg_oid = engine
-      .alloc_nonzero_oid(tenant_id, dst_db_id, budget)
+      .alloc_nonzero_oid(org_id, dst_db_id, budget)
       .await
       .map_err(engine_diag)?;
     seq_map.insert(src_oid, entry.meta.pg_oid.get());
-    catalog_store::persist_sequence_row(&engine.catalog.kv, tenant_id, dst_db_id, &entry, budget)
+    catalog_store::persist_sequence_row(&engine.catalog.kv, org_id, dst_db_id, &entry, budget)
       .await
       .map_err(engine_diag)?;
-    let (key, kind) = cloned_sequence_key(engine, tenant_id, dst_db_id, &entry)?;
+    let (key, kind) = cloned_sequence_key(engine, org_id, dst_db_id, &entry)?;
     engine
       .catalog
       .auto_id
@@ -245,7 +244,7 @@ async fn clone_sequence_li<B: KvClient>(
       .catalog
       .dir
       .borrow_mut()
-      .insert_sequence(tenant_id, dst_db_id, entry);
+      .insert_sequence(org_id, dst_db_id, entry);
   }
   Ok(seq_map)
 }
@@ -258,16 +257,16 @@ async fn clone_sequence_li<B: KvClient>(
 /// `OWNED BY` association alone keeps the independent `(0, pg_oid)` key.
 fn cloned_sequence_key<B: KvClient>(
   engine: &EngineCtx<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   entry: &SequenceEntry,
 ) -> PgResult<(AutoIdKey, AutoIdKind)> {
   let Some((table_id, col_id)) = entry.owned_by.filter(|_| entry.binds_column_auto_id) else {
-    let key = AutoIdKey::column(tenant_id.get(), db_id.get(), 0, entry.meta.pg_oid.get());
+    let key = AutoIdKey::column(org_id.get(), db_id.get(), 0, entry.meta.pg_oid.get());
     return Ok((key, AutoIdKind::Int8));
   };
   let dir = engine.catalog.dir.borrow();
-  let table = dir.table_by_id(tenant_id, db_id, table_id).ok_or_else(|| {
+  let table = dir.table_by_id(org_id, db_id, table_id).ok_or_else(|| {
     pg_error(
       SQLSTATE_INTERNAL_ERROR,
       format!(
@@ -291,7 +290,7 @@ async fn read_autoid_watermark<B: KvClient>(
     .await
     .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
   let raw_key = autoid_key(
-    key.tenant_id(),
+    key.org_id(),
     key.db_id(),
     key.kind(),
     key.object_id(),
@@ -319,7 +318,7 @@ async fn read_autoid_watermark<B: KvClient>(
 /// Reads the durable state behind one in-memory sequence, when a row exists.
 async fn persisted_sequence_entry<B: KvClient>(
   engine: &EngineCtx<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   src_db_id: DatabaseId,
   entry: &SequenceEntry,
   budget: TimeoutBudget,
@@ -327,7 +326,7 @@ async fn persisted_sequence_entry<B: KvClient>(
   let obj_li = engine
     .catalog
     .kv
-    .list_seq_li(tenant_id, src_db_id, entry.meta.schema_id, budget)
+    .list_seq_li(org_id, src_db_id, entry.meta.schema_id, budget)
     .await
     .map_err(|err| engine_diag(err.into()))?;
   for obj in obj_li {
@@ -342,7 +341,7 @@ async fn persisted_sequence_entry<B: KvClient>(
 /// Source and target identity of one database clone.
 #[derive(Clone, Copy)]
 struct CloneScope {
-  tenant_id: TenantId,
+  org_id: OrgId,
   src_db_id: DatabaseId,
   dst_db_id: DatabaseId,
 }
@@ -354,7 +353,7 @@ async fn clone_table_li<B: KvClient>(
   budget: TimeoutBudget,
 ) -> PgResult<HashMap<TableId, TableId>> {
   let CloneScope {
-    tenant_id,
+    org_id,
     src_db_id,
     dst_db_id,
   } = scope;
@@ -362,7 +361,7 @@ async fn clone_table_li<B: KvClient>(
     .catalog
     .dir
     .borrow()
-    .table_li(tenant_id, src_db_id)
+    .table_li(org_id, src_db_id)
     .map(|(name, embed)| (name.to_owned(), embed.clone()))
     .collect();
   let mut id_map = HashMap::with_capacity(table_li.len());
@@ -380,7 +379,7 @@ async fn clone_table_li<B: KvClient>(
     let mut index_li = Vec::with_capacity(embed.meta.index_li.len());
     for mut index in embed.meta.index_li.clone() {
       let index_oid = engine
-        .alloc_oid(tenant_id, dst_db_id, budget)
+        .alloc_oid(org_id, dst_db_id, budget)
         .await
         .map_err(engine_diag)?;
       index.pg_oid = index_oid;
@@ -389,7 +388,7 @@ async fn clone_table_li<B: KvClient>(
     }
     let dst_meta = engine
       .create_table_with_ext(
-        tenant_id,
+        org_id,
         dst_db_id,
         CreateTableSpec {
           schema_id: embed.meta.schema_id,
@@ -430,9 +429,9 @@ async fn clone_table_li<B: KvClient>(
     }
 
     let policy_li =
-      clone_table_policy_li(engine, tenant_id, dst_db_id, &dst_meta, &embed, budget).await?;
+      clone_table_policy_li(engine, org_id, dst_db_id, &dst_meta, &embed, budget).await?;
     engine.catalog.dir.borrow_mut().insert_table(
-      tenant_id,
+      org_id,
       dst_db_id,
       table_name,
       EmbedTable {
@@ -454,7 +453,7 @@ async fn clone_table_li<B: KvClient>(
 /// Clones the row-security policies of one table and registers them in Tier-2.
 async fn clone_table_policy_li<B: KvClient>(
   engine: &EngineCtx<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   dst_db_id: DatabaseId,
   dst_meta: &TableMeta,
   src: &EmbedTable,
@@ -464,7 +463,7 @@ async fn clone_table_policy_li<B: KvClient>(
   for meta in &src.policy_li {
     let policy_id = u64::from(
       engine
-        .alloc_oid(tenant_id, dst_db_id, budget)
+        .alloc_oid(org_id, dst_db_id, budget)
         .await
         .map_err(engine_diag)?,
     );
@@ -485,7 +484,7 @@ async fn clone_table_policy_li<B: KvClient>(
     catalog_store::persist_policy_row(
       &engine.catalog.kv,
       catalog_store::MetaKey {
-        tenant_id,
+        org_id,
         db_id: dst_db_id,
         schema_id: dst_meta.schema_id,
         object_id: policy_id,
@@ -540,7 +539,7 @@ async fn open_ephemeral_txn<B: KvClient>(
 
 async fn clone_view_li<B: KvClient>(
   engine: &EngineCtx<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   src_db_id: DatabaseId,
   dst_db_id: DatabaseId,
   table_map: &HashMap<TableId, TableId>,
@@ -550,14 +549,14 @@ async fn clone_view_li<B: KvClient>(
     .catalog
     .dir
     .borrow()
-    .view_li(tenant_id, src_db_id)
+    .view_li(org_id, src_db_id)
     .cloned()
     .collect();
   let mut view_map = HashMap::with_capacity(view_li.len());
   for mut entry in view_li {
     let src_view_id = entry.meta.view_id;
     entry.meta.view_id = engine
-      .alloc_view_id(tenant_id, dst_db_id, budget)
+      .alloc_view_id(org_id, dst_db_id, budget)
       .await
       .map_err(engine_diag)?;
     view_map.insert(src_view_id, entry.meta.view_id);
@@ -565,14 +564,14 @@ async fn clone_view_li<B: KvClient>(
       .backing_table
       .and_then(|old_id| table_map.get(&old_id).copied());
     entry.refresh_fence = None;
-    catalog_store::persist_view_row(&engine.catalog.kv, tenant_id, dst_db_id, &entry, budget)
+    catalog_store::persist_view_row(&engine.catalog.kv, org_id, dst_db_id, &entry, budget)
       .await
       .map_err(engine_diag)?;
     engine
       .catalog
       .dir
       .borrow_mut()
-      .insert_view(tenant_id, dst_db_id, entry);
+      .insert_view(org_id, dst_db_id, entry);
   }
   Ok(view_map)
 }
@@ -580,7 +579,7 @@ async fn clone_view_li<B: KvClient>(
 async fn clone_extension_li<B: KvClient>(
   engine: &EngineCtx<B>,
   dst_auth: &SessionIdentity,
-  tenant_id: TenantId,
+  org_id: OrgId,
   src_db_id: DatabaseId,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
@@ -589,13 +588,13 @@ async fn clone_extension_li<B: KvClient>(
     engine
       .plugin
       .host
-      .installed_extension_li(&reg, tenant_id, src_db_id)
+      .installed_extension_li(&reg, org_id, src_db_id)
   };
   for ext in installed_li {
     if !engine
       .plugin
       .host
-      .is_ext_installed(tenant_id, src_db_id, &ext.name)
+      .is_ext_installed(org_id, src_db_id, &ext.name)
     {
       continue;
     }
@@ -635,18 +634,18 @@ async fn clone_extension_li<B: KvClient>(
 async fn clone_routine_li<B: KvClient>(
   engine: &EngineCtx<B>,
   dst_auth: &SessionIdentity,
-  tenant_id: TenantId,
+  org_id: OrgId,
   src_db_id: DatabaseId,
   dst_db_id: DatabaseId,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  for (sig_text, src) in engine.tier2.pl_function_src_li(tenant_id, src_db_id) {
+  for (sig_text, src) in engine.tier2.pl_function_src_li(org_id, src_db_id) {
     let schema_name = sig_text.split('.').next().unwrap_or("public");
     // PostgreSQL cloning preserves object ownership; substituting the cloning
     // role would escalate or silently downgrade every definer routine.
     let owner = engine
       .tier2
-      .routine_owner_of(tenant_id, src_db_id, &sig_text)
+      .routine_owner_of(org_id, src_db_id, &sig_text)
       .ok_or_else(|| {
         pg_error(
           "55000",
@@ -655,12 +654,12 @@ async fn clone_routine_li<B: KvClient>(
       })?;
     let registered_sig = engine
       .tier2
-      .register_function_sig_in(tenant_id, dst_db_id, &src, schema_name, true)
+      .register_function_sig_in(org_id, dst_db_id, &src, schema_name, true)
       .map_err(|err| pg_error(SQLSTATE_INVALID_OBJECT_DEFINITION, err))?;
     persist_routine_obj(engine, dst_auth, &registered_sig, &src, owner, budget).await?;
     copy_acl(
       engine,
-      tenant_id,
+      org_id,
       src_db_id,
       dst_db_id,
       &registered_sig,
@@ -668,11 +667,11 @@ async fn clone_routine_li<B: KvClient>(
     )
     .await?;
   }
-  for routine in engine.tier2.sql_function_li(tenant_id, src_db_id) {
+  for routine in engine.tier2.sql_function_li(org_id, src_db_id) {
     let src = routine.src.clone();
     let owner = engine
       .tier2
-      .routine_owner_of(tenant_id, src_db_id, &routine.sig_text())
+      .routine_owner_of(org_id, src_db_id, &routine.sig_text())
       .ok_or_else(|| {
         pg_error(
           "55000",
@@ -684,10 +683,10 @@ async fn clone_routine_li<B: KvClient>(
       })?;
     let sig_text = engine
       .tier2
-      .register_sql_function_sig(tenant_id, dst_db_id, routine, true)
+      .register_sql_function_sig(org_id, dst_db_id, routine, true)
       .map_err(|err| pg_error(SQLSTATE_INVALID_OBJECT_DEFINITION, err))?;
     persist_routine_obj(engine, dst_auth, &sig_text, &src, owner, budget).await?;
-    copy_acl(engine, tenant_id, src_db_id, dst_db_id, &sig_text, budget).await?;
+    copy_acl(engine, org_id, src_db_id, dst_db_id, &sig_text, budget).await?;
   }
   Ok(())
 }
@@ -695,7 +694,7 @@ async fn clone_routine_li<B: KvClient>(
 /// Resolves one database by name via at most two catalog point lookups.
 pub(super) async fn resolve_database_id<B: KvClient>(
   engine: &EngineCtx<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   name: &str,
   budget: TimeoutBudget,
 ) -> PgResult<Option<DatabaseId>> {
@@ -703,7 +702,7 @@ pub(super) async fn resolve_database_id<B: KvClient>(
   if let Some(meta) = engine
     .catalog
     .kv
-    .get_database_by_name(tenant_id, normalized, budget)
+    .get_database_by_name(org_id, normalized, budget)
     .await
     .map_err(|err| engine_diag(err.into()))?
   {
@@ -711,27 +710,27 @@ pub(super) async fn resolve_database_id<B: KvClient>(
       .catalog
       .dir
       .borrow_mut()
-      .insert_database_meta(tenant_id, meta.clone());
+      .insert_database_meta(org_id, meta.clone());
     return Ok(Some(meta.db_id));
   }
   let mut dir = engine.catalog.dir.borrow_mut();
-  if let Some(stale_id) = dir.database(tenant_id, normalized) {
-    dir.evict_db(tenant_id, stale_id);
+  if let Some(stale_id) = dir.database(org_id, normalized) {
+    dir.evict_db(org_id, stale_id);
   }
   Ok(None)
 }
 
-/// Ensures `tenant_store` has a role record using the engine kind constant.
+/// Ensures `org_store` has a role record using the engine kind constant.
 pub(super) async fn resolve_role_by_name<B: KvClient>(
   engine: &EngineCtx<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   name: &str,
   budget: TimeoutBudget,
-) -> PgResult<anydb_tenant::TenantRole> {
+) -> PgResult<anydb_org::OrgRole> {
   engine
-    .tenant_store()
+    .org_store()
     .map_err(engine_diag)?
-    .get_role_by_name(tenant_id, EngineKind::Pg, name, budget)
+    .get_role_by_name(org_id, EngineKind::Pg, name, budget)
     .await
     .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?
     .ok_or_else(|| {

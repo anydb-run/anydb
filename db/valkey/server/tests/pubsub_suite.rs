@@ -7,7 +7,7 @@ use core::{
   task::{Context, Poll, Waker},
 };
 
-use anydb_base::{TenantId, Tso};
+use anydb_base::{OrgId, Tso};
 use anydb_cdc::{WatchEvent, WatchKind, WatchPayload};
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_server::{SessionControl, ValkeySession};
@@ -169,7 +169,7 @@ fn cdc_event_fans_out_on_the_shard_channel() {
   run(&server, &mut sub, &["SSUBSCRIBE", "invalidated"]);
   assert_eq!(
     server
-      .on_watch_event(TenantId::new(0), &key_event(b"invalidated"))
+      .on_watch_event(OrgId::new(0), &key_event(b"invalidated"))
       .expect("watch event"),
     1
   );
@@ -211,8 +211,8 @@ fn shard_ack_counts_only_shard_subscriptions() {
 }
 
 #[test]
-fn channels_and_patterns_never_cross_a_tenant_boundary() {
-  let server = support::snapshot::server_from(support::snapshot::auth_two_tenant());
+fn channels_and_patterns_never_cross_a_org_boundary() {
+  let server = support::snapshot::server_from(support::snapshot::auth_two_org());
   let mut sub_a = session(40);
   let mut sub_b = session(41);
   assert_eq!(
@@ -254,8 +254,8 @@ fn channels_and_patterns_never_cross_a_tenant_boundary() {
 }
 
 #[test]
-fn shard_channels_and_cdc_events_stay_inside_one_tenant() {
-  let server = support::snapshot::server_from(support::snapshot::auth_two_tenant());
+fn shard_channels_and_cdc_events_stay_inside_one_org() {
+  let server = support::snapshot::server_from(support::snapshot::auth_two_org());
   let mut sub_a = session(43);
   let mut sub_b = session(44);
   run(&server, &mut sub_a, &["AUTH", "alice@acme", "secret"]);
@@ -276,7 +276,7 @@ fn shard_channels_and_cdc_events_stay_inside_one_tenant() {
 
   assert_eq!(
     server
-      .on_watch_event(TenantId::new(8), &key_event(b"left"))
+      .on_watch_event(OrgId::new(8), &key_event(b"left"))
       .expect("watch event"),
     0
   );
@@ -285,8 +285,8 @@ fn shard_channels_and_cdc_events_stay_inside_one_tenant() {
 }
 
 #[test]
-fn reauthentication_drops_subscriptions_of_the_previous_tenant() {
-  let server = support::snapshot::server_from(support::snapshot::auth_two_tenant());
+fn reauthentication_drops_subscriptions_of_the_previous_org() {
+  let server = support::snapshot::server_from(support::snapshot::auth_two_org());
   let mut sub = session(45);
   run(&server, &mut sub, &["HELLO", "3"]);
   run(&server, &mut sub, &["AUTH", "alice@acme", "secret"]);

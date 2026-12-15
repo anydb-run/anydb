@@ -29,7 +29,7 @@ pub(super) async fn exec_create_policy<B: KvClient>(
         .catalog
         .dir
         .borrow()
-        .table_in(auth.tenant_id, auth.db_id, schema_id, name)
+        .table_in(auth.org_id, auth.db_id, schema_id, name)
         .is_some()
     })
     .ok_or_else(|| {
@@ -58,7 +58,7 @@ pub(super) async fn exec_create_policy<B: KvClient>(
     .catalog
     .dir
     .borrow()
-    .table_in(auth.tenant_id, auth.db_id, schema_id, &table_name)
+    .table_in(auth.org_id, auth.db_id, schema_id, &table_name)
     .map(|embed| (embed.meta.table_id, embed.meta.owner))
     .ok_or_else(|| {
       PgDiag::new(
@@ -72,7 +72,7 @@ pub(super) async fn exec_create_policy<B: KvClient>(
   let live_pid = if local_pid.is_none() {
     catalog_store::live_policy_li(
       &engine.catalog.kv,
-      auth.tenant_id,
+      auth.org_id,
       auth.db_id,
       schema_id,
       budget,
@@ -95,7 +95,7 @@ pub(super) async fn exec_create_policy<B: KvClient>(
     Some(id) => id,
     None => u64::from(
       engine
-        .alloc_oid(auth.tenant_id, auth.db_id, budget)
+        .alloc_oid(auth.org_id, auth.db_id, budget)
         .await
         .map_err(store_diag)?,
     ),
@@ -125,7 +125,7 @@ pub(super) async fn exec_create_policy<B: KvClient>(
   catalog_store::persist_policy_row(
     &engine.catalog.kv,
     catalog_store::MetaKey {
-      tenant_id: auth.tenant_id,
+      org_id: auth.org_id,
       db_id: auth.db_id,
       schema_id,
       object_id: pid,
@@ -140,7 +140,7 @@ pub(super) async fn exec_create_policy<B: KvClient>(
   {
     let mut dir = engine.catalog.dir.borrow_mut();
     let embed = dir
-      .table_mut_in(auth.tenant_id, auth.db_id, schema_id, &table_name)
+      .table_mut_in(auth.org_id, auth.db_id, schema_id, &table_name)
       .ok_or_else(|| {
         PgDiag::new(
           SQLSTATE_UNDEFINED_TABLE,
@@ -180,7 +180,7 @@ pub(super) async fn exec_create_trigger<B: KvClient>(
         .catalog
         .dir
         .borrow()
-        .table_in(auth.tenant_id, auth.db_id, schema_id, name)
+        .table_in(auth.org_id, auth.db_id, schema_id, name)
         .is_some()
     })
     .ok_or_else(|| {
@@ -239,7 +239,7 @@ pub(super) async fn exec_create_trigger<B: KvClient>(
     .catalog
     .dir
     .borrow()
-    .table_in(auth.tenant_id, auth.db_id, table_schema, &table)
+    .table_in(auth.org_id, auth.db_id, table_schema, &table)
     .map(|embed| embed.meta.table_id.get())
     .ok_or_else(|| {
       PgDiag::new(
@@ -252,7 +252,7 @@ pub(super) async fn exec_create_trigger<B: KvClient>(
   let live_id = if local_id.is_none() {
     catalog_store::live_trigger_li(
       &engine.catalog.kv,
-      auth.tenant_id,
+      auth.org_id,
       auth.db_id,
       table_schema,
       budget,
@@ -275,7 +275,7 @@ pub(super) async fn exec_create_trigger<B: KvClient>(
     Some(id) => id,
     None => u64::from(
       engine
-        .alloc_oid(auth.tenant_id, auth.db_id, budget)
+        .alloc_oid(auth.org_id, auth.db_id, budget)
         .await
         .map_err(store_diag)?,
     ),
@@ -283,7 +283,7 @@ pub(super) async fn exec_create_trigger<B: KvClient>(
   catalog_store::persist_trigger_row(
     &engine.catalog.kv,
     catalog_store::MetaKey {
-      tenant_id: auth.tenant_id,
+      org_id: auth.org_id,
       db_id: auth.db_id,
       schema_id: table_schema,
       object_id: trig_id,

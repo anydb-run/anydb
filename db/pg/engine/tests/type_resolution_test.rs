@@ -6,7 +6,7 @@ mod support;
 
 use std::{error, rc::Rc};
 
-use anydb_base::{DatabaseId, SchemaId, SqlType, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, OrgId, SchemaId, SqlType, TimeoutBudget};
 use anydb_kv_mock::MockTiKvClient;
 use anydb_pg_engine::{
   EmbedSqlSession, EngineCtx,
@@ -24,21 +24,21 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 type Session = (
   Rc<EngineCtx<MockTiKvClient>>,
   EmbedSqlSession<MockTiKvClient>,
-  TenantId,
+  OrgId,
   DatabaseId,
 );
 
 async fn new_session() -> Result<Session, Box<dyn error::Error>> {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-  let (tenant, database, role) = engine
+  let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", Default::default())
     .await?;
-  let (tenant_id, db_id) = (tenant.tenant_id, database.db_id);
-  let auth = auth_lookup(tenant, database, role).identity.clone();
+  let (org_id, db_id) = (org.org_id, database.db_id);
+  let auth = auth_lookup(org, database, role).identity.clone();
   Ok((
     Rc::clone(&engine),
     EmbedSqlSession::new(engine, auth),
-    tenant_id,
+    org_id,
     db_id,
   ))
 }
@@ -73,7 +73,7 @@ async fn run_err(
 fn unknown_declared_type_is_rejected_and_catalog_types_resolve() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (_engine, mut session, _tenant_id, _db_id) = new_session().await?;
+    let (_engine, mut session, _org_id, _db_id) = new_session().await?;
     assert_eq!(
       run_err(&mut session, "CREATE TABLE bad_type (x notarealtype)")
         .await?
@@ -92,7 +92,7 @@ fn unknown_declared_type_is_rejected_and_catalog_types_resolve() -> TestResult {
 
 fn column_of(
   engine: &EngineCtx<MockTiKvClient>,
-  tenant: TenantId,
+  org: OrgId,
   db: DatabaseId,
   table: &str,
   column: &str,
@@ -101,7 +101,7 @@ fn column_of(
     .probe()
     .dir
     .borrow()
-    .table(tenant, db, table)
+    .table(org, db, table)
     .and_then(|embed| {
       embed
         .meta
@@ -117,21 +117,21 @@ fn column_of(
 fn array_modifiers_builtin_types_and_serial_names() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (engine, mut session, tenant_id, db_id) = new_session().await?;
+    let (engine, mut session, org_id, db_id) = new_session().await?;
     run(
       &mut session,
       "CREATE TABLE mod_arrays (a varchar(10)[], b numeric(10, 2)[], c int4[][])",
     )
     .await?;
-    let a = column_of(&engine, tenant_id, db_id, "mod_arrays", "a")?;
+    let a = column_of(&engine, org_id, db_id, "mod_arrays", "a")?;
     assert_eq!(a.pg_type, SqlType::VarcharArray);
     assert_eq!(a.elem_type, Some(SqlType::Varchar));
     assert_eq!(
-      column_of(&engine, tenant_id, db_id, "mod_arrays", "b")?.pg_type,
+      column_of(&engine, org_id, db_id, "mod_arrays", "b")?.pg_type,
       SqlType::NumericArray
     );
     assert_eq!(
-      column_of(&engine, tenant_id, db_id, "mod_arrays", "c")?.pg_type,
+      column_of(&engine, org_id, db_id, "mod_arrays", "c")?.pg_type,
       SqlType::Int4Array
     );
 
@@ -147,7 +147,7 @@ fn array_modifiers_builtin_types_and_serial_names() -> TestResult {
       ("x", SqlType::Xml),
     ] {
       assert_eq!(
-        column_of(&engine, tenant_id, db_id, "builtin_types", name)?.pg_type,
+        column_of(&engine, org_id, db_id, "builtin_types", name)?.pg_type,
         ty
       );
     }
@@ -164,7 +164,7 @@ fn array_modifiers_builtin_types_and_serial_names() -> TestResult {
       ("d", SqlType::Int8),
     ] {
       assert_eq!(
-        column_of(&engine, tenant_id, db_id, "serials", name)?.pg_type,
+        column_of(&engine, org_id, db_id, "serials", name)?.pg_type,
         ty
       );
     }
@@ -182,7 +182,7 @@ fn array_modifiers_builtin_types_and_serial_names() -> TestResult {
 fn alter_column_type_enum_and_drop_function_enum_argument() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (engine, mut session, tenant_id, db_id) = new_session().await?;
+    let (engine, mut session, org_id, db_id) = new_session().await?;
     run(&mut session, "CREATE TYPE mood AS ENUM ('sad', 'ok')").await?;
     run(
       &mut session,
@@ -190,12 +190,12 @@ fn alter_column_type_enum_and_drop_function_enum_argument() -> TestResult {
     )
     .await?;
     run(&mut session, "ALTER TABLE mood_t ALTER COLUMN m TYPE mood").await?;
-    let col = column_of(&engine, tenant_id, db_id, "mood_t", "m")?;
+    let col = column_of(&engine, org_id, db_id, "mood_t", "m")?;
     assert_eq!(col.pg_type, SqlType::Text);
     assert!(col.enum_type_oid.is_some(), "enum oid must be tracked");
     run(&mut session, "ALTER TABLE mood_t ALTER COLUMN m TYPE text").await?;
     assert!(
-      column_of(&engine, tenant_id, db_id, "mood_t", "m")?
+      column_of(&engine, org_id, db_id, "mood_t", "m")?
         .enum_type_oid
         .is_none()
     );
@@ -261,7 +261,7 @@ fn alter_column_type_enum_and_drop_function_enum_argument() -> TestResult {
 fn drop_function_named_param_shadowing_enum_type() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (_engine, mut session, _tenant_id, _db_id) = new_session().await?;
+    let (_engine, mut session, _org_id, _db_id) = new_session().await?;
     run(&mut session, "CREATE TYPE mood AS ENUM ('sad', 'ok')").await?;
     run(
       &mut session,
@@ -292,7 +292,7 @@ fn drop_function_named_param_shadowing_enum_type() -> TestResult {
 fn plugin_type_rejects_an_uninstalled_schema_qualifier() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (_engine, mut session, _tenant_id, _db_id) = new_session().await?;
+    let (_engine, mut session, _org_id, _db_id) = new_session().await?;
     run(&mut session, "CREATE EXTENSION vector").await?;
     // `public` and the extension's own schema qualify the plugin type.
     run(&mut session, "CREATE TABLE ok_vec (emb public.vector(3))").await?;
@@ -313,7 +313,7 @@ fn plugin_type_rejects_an_uninstalled_schema_qualifier() -> TestResult {
 fn grant_preflight_resolves_an_explicit_schema_outside_search_path() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (_engine, mut session, _tenant_id, _db_id) = new_session().await?;
+    let (_engine, mut session, _org_id, _db_id) = new_session().await?;
     run(&mut session, "CREATE SCHEMA s2").await?;
     run(&mut session, "CREATE TABLE s2.t (id int8)").await?;
     run(&mut session, "CREATE ROLE grantee").await?;
@@ -333,8 +333,8 @@ fn grant_preflight_resolves_an_explicit_schema_outside_search_path() -> TestResu
 fn plugin_restore_failure_clears_the_half_registered_scope() -> TestResult {
   let host = EmbedPluginHost::new();
   let mut registry = PluginRegistry::new();
-  let (tenant_id, db_id) = (TenantId::new(7), DatabaseId::new(8));
-  let scope = PluginScope::new(tenant_id, db_id);
+  let (org_id, db_id) = (OrgId::new(7), DatabaseId::new(8));
+  let scope = PluginScope::new(org_id, db_id);
   let ext = PersistedExtension {
     name: String::from("ghost_ext"),
     schema: String::from("public"),
@@ -354,7 +354,7 @@ fn plugin_restore_failure_clears_the_half_registered_scope() -> TestResult {
     volatility: 0,
   };
   let outcome = host.restore_db_ext_li(
-    tenant_id,
+    org_id,
     db_id,
     &[(SchemaId::new(1), 1, ext)],
     &[(SchemaId::new(1), 2, c_func)],

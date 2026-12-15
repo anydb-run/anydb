@@ -1,6 +1,6 @@
 //! Recursive binding must fail with `54001` instead of exhausting the stack.
 
-use anydb_base::{DatabaseId, RoleId, TenantId};
+use anydb_base::{DatabaseId, OrgId, RoleId};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{BindContext, Error, OFFLINE_DB_NAME, RoleContext, SchemaSnapshot};
 use anydb_sql_dialect::PgDialect;
@@ -8,12 +8,7 @@ use anydb_sql_dialect::PgDialect;
 const MAX_SQLSTATE: &str = "54001";
 
 fn ctx() -> BindContext<PgDialect> {
-  BindContext::<PgDialect>::new(
-    TenantId::new(1),
-    DatabaseId::new(1),
-    OFFLINE_DB_NAME,
-    "alice",
-  )
+  BindContext::<PgDialect>::new(OrgId::new(1), DatabaseId::new(1), OFFLINE_DB_NAME, "alice")
 }
 
 fn role() -> RoleContext {

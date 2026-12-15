@@ -8,7 +8,7 @@ use core::{
 };
 use std::{error, io, thread_local};
 
-use anydb_base::{DatabaseId, SchemaId, TableId, TenantId, Tso};
+use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, Tso};
 use anydb_cdc::{
   ChangeWatcher, Error, InvalidationKey, WatchEvent, WatchKind, WatchScope, WatchSourceEvent,
   WatchWorker,
@@ -83,22 +83,22 @@ impl RemoteWake for FlakyWake {
   }
 }
 
-fn tenant() -> InvalidationKey {
-  InvalidationKey::Tenant {
-    tenant_id: TenantId::new(7),
+fn org() -> InvalidationKey {
+  InvalidationKey::Org {
+    org_id: OrgId::new(7),
   }
 }
 
 fn database() -> InvalidationKey {
   InvalidationKey::Database {
-    tenant_id: TenantId::new(7),
+    org_id: OrgId::new(7),
     db_id: DatabaseId::new(1),
   }
 }
 
 fn schema() -> InvalidationKey {
   InvalidationKey::Schema {
-    tenant_id: TenantId::new(7),
+    org_id: OrgId::new(7),
     db_id: DatabaseId::new(1),
     schema_id: SchemaId::new(2),
   }
@@ -106,7 +106,7 @@ fn schema() -> InvalidationKey {
 
 fn table() -> InvalidationKey {
   InvalidationKey::Table {
-    tenant_id: TenantId::new(7),
+    org_id: OrgId::new(7),
     db_id: DatabaseId::new(1),
     schema_id: SchemaId::new(2),
     table_id: TableId::new(3),
@@ -140,14 +140,14 @@ fn scope_route_to_owning_core() -> TestResult {
   router.watch_blocking_list(1, b"v/1/l".to_vec())?;
   router.watch_stream(2, b"v/1/s".to_vec())?;
 
-  let sys = router.publish_invalidation(tenant(), Tso::new(10))?;
+  let sys = router.publish_invalidation(org(), Tso::new(10))?;
   assert_eq!(sys.matched_sub_cnt, 1);
   assert_eq!(sys.queued_core_cnt, 1);
   assert_eq!(sys.woken_core_cnt, 1);
   let event = drain_one(&worker_li, 1)?.ok_or("event queued for core 1")?;
   assert_eq!(event.kind, WatchKind::SysMeta);
   assert_eq!(event.resolved_ts, Tso::new(10));
-  assert_eq!(event.invalidation(), Some(tenant()));
+  assert_eq!(event.invalidation(), Some(org()));
   assert!(event.key().is_none());
 
   let list = router.publish(b"v/1/l", Tso::new(20))?;
@@ -215,7 +215,7 @@ fn unsubscribe_repairs_swap_removed_slot_index() -> TestResult {
 
   assert_eq!(
     router
-      .publish_invalidation(tenant(), Tso::new(1))?
+      .publish_invalidation(org(), Tso::new(1))?
       .matched_sub_cnt,
     3
   );
@@ -233,21 +233,21 @@ fn unsubscribe_repairs_swap_removed_slot_index() -> TestResult {
   assert!(router.unsubscribe(sys_a));
   assert_eq!(
     router
-      .publish_invalidation(tenant(), Tso::new(5))?
+      .publish_invalidation(org(), Tso::new(5))?
       .matched_sub_cnt,
     2
   );
   assert!(router.unsubscribe(sys_b));
   assert_eq!(
     router
-      .publish_invalidation(tenant(), Tso::new(6))?
+      .publish_invalidation(org(), Tso::new(6))?
       .matched_sub_cnt,
     1
   );
   assert!(router.unsubscribe(sys_c));
   assert_eq!(
     router
-      .publish_invalidation(tenant(), Tso::new(7))?
+      .publish_invalidation(org(), Tso::new(7))?
       .matched_sub_cnt,
     0
   );
@@ -396,14 +396,14 @@ fn slow_sys_meta_core_keeps_each_deferred_key() -> TestResult {
   let (mut router, worker_li) = watcher.split()?;
   router.watch_sys_meta(1, b"sys/".to_vec())?;
 
-  let first = router.publish_invalidation(tenant(), Tso::new(10))?;
+  let first = router.publish_invalidation(org(), Tso::new(10))?;
   assert_eq!(first.queued_core_cnt, 1);
   // The ring is full: the second invalidation is deferred by identity instead
   // of failing or blocking the healthy cores.
   let second = router.publish_invalidation(database(), Tso::new(20))?;
   assert_eq!(second.queued_core_cnt, 0);
   let event = drain_one(&worker_li, 1)?.ok_or("first invalidation")?;
-  assert_eq!(event.invalidation(), Some(tenant()));
+  assert_eq!(event.invalidation(), Some(org()));
 
   // Once the ring drains, the router emits the deferred database key first.
   router.publish_invalidation(schema(), Tso::new(30))?;
@@ -474,7 +474,7 @@ fn newer_key_never_overtakes_a_deferred_key() -> TestResult {
   // Fill the ring until one invalidation is downgraded to a dirty mark.
   let mut dirty_ts = 0_u64;
   for ts in 10..=40_u64 {
-    let report = router.publish_invalidation(tenant(), Tso::new(ts))?;
+    let report = router.publish_invalidation(org(), Tso::new(ts))?;
     if report.queued_core_cnt == 0 {
       dirty_ts = ts;
       break;
@@ -513,10 +513,7 @@ fn newer_key_never_overtakes_a_deferred_key() -> TestResult {
     .collect();
   assert_eq!(
     key_li,
-    vec![
-      (tenant(), Tso::new(dirty_ts)),
-      (schema(), Tso::new(newer_ts)),
-    ]
+    vec![(org(), Tso::new(dirty_ts)), (schema(), Tso::new(newer_ts)),]
   );
   assert!(
     !out_li
@@ -538,7 +535,7 @@ fn sys_meta_invalidation_targets_only_metadata_subscriber() -> TestResult {
   }
   router.watch_sys_meta(2, b"sys/".to_vec())?;
 
-  let report = router.publish_invalidation(tenant(), Tso::new(5))?;
+  let report = router.publish_invalidation(org(), Tso::new(5))?;
   assert_eq!(report.matched_sub_cnt, 1);
   assert_eq!(report.queued_core_cnt, 1);
   assert_eq!(report.woken_core_cnt, 1);
@@ -589,7 +586,7 @@ fn a_closed_sys_meta_ring_retires_its_dirty_mark() -> TestResult {
   router.watch_sys_meta(1, b"sys/".to_vec())?;
 
   // Fill the ring, then merge the next invalidation into the dirty mark.
-  router.publish_invalidation(tenant(), Tso::new(10))?;
+  router.publish_invalidation(org(), Tso::new(10))?;
   let merged = router.publish_invalidation(database(), Tso::new(20))?;
   assert_eq!(merged.queued_core_cnt, 0);
   assert!(router.has_pending());
@@ -694,7 +691,7 @@ fn metadata_burst_folds_into_a_bounded_database_fence() -> TestResult {
   let watcher = ChangeWatcher::new(0, vec![TestWake; 2], 2)?;
   let (mut router, worker_li) = watcher.split()?;
   router.watch_sys_meta(1, b"sys/".to_vec())?;
-  let tenant_id = TenantId::new(7);
+  let org_id = OrgId::new(7);
   let db_id = DatabaseId::new(1);
 
   for table_id in 1..=1_024_u64 {
@@ -702,7 +699,7 @@ fn metadata_burst_folds_into_a_bounded_database_fence() -> TestResult {
     // into the deferred mark instead of being dropped.
     let _ = router.publish_invalidation(
       InvalidationKey::Table {
-        tenant_id,
+        org_id,
         db_id,
         schema_id: SchemaId::new(2),
         table_id: TableId::new(table_id),
@@ -734,7 +731,7 @@ fn metadata_burst_folds_into_a_bounded_database_fence() -> TestResult {
     key_li.len()
   );
   assert!(
-    key_li.contains(&InvalidationKey::Database { tenant_id, db_id }),
+    key_li.contains(&InvalidationKey::Database { org_id, db_id }),
     "the burst must fold into a database-level fence"
   );
   assert!(

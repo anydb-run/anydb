@@ -21,8 +21,8 @@ pub struct AlterStmt {
 /// Altered object.
 #[derive(Debug, Clone)]
 pub enum AlterObject {
-  /// Tenant.
-  Tenant(AlterTenant),
+  /// Org.
+  Org(AlterOrg),
   /// Database.
   Database(DatabaseDef),
   /// Schema.
@@ -75,13 +75,13 @@ pub struct AlterExtensionDef {
   pub span: Span,
 }
 
-/// `ALTER TENANT` body.
+/// `ALTER ORG` body.
 #[derive(Debug, Clone)]
-pub struct AlterTenant {
-  /// Tenant name.
+pub struct AlterOrg {
+  /// Org name.
   pub name: NodeList,
   /// Action family.
-  pub action: TenantAction,
+  pub action: OrgAction,
   /// Option nodes of `SET (...)`.
   pub option_li: NodeList,
   /// New name of `RENAME TO`.
@@ -90,9 +90,9 @@ pub struct AlterTenant {
   pub span: Span,
 }
 
-/// `ALTER TENANT` action family.
+/// `ALTER ORG` action family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TenantAction {
+pub enum OrgAction {
   /// `SET (...)`.
   Set,
   /// `RENAME TO`.
@@ -326,8 +326,8 @@ pub struct DropStmt {
 /// Dropped object kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DropKind {
-  /// `TENANT`.
-  Tenant,
+  /// `ORG`.
+  Org,
   /// `DATABASE`.
   Database,
   /// `SCHEMA`.

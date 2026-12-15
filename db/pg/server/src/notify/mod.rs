@@ -4,7 +4,7 @@
 //! or discard entries with the same depth rules the row store uses, and a
 //! repeated `(channel, payload)` pair inside one transaction is deduplicated.
 //! The commit writer appends every surviving notification to
-//! `t{10}_r{tenant || db || bucket || start_ts || seq}` inside the caller's
+//! `t{10}_r{org || db || bucket || start_ts || seq}` inside the caller's
 //! transaction, so a rollback leaves no row behind.
 //!
 //! The cluster listener does not poll the log by `start_ts`. It consumes the
@@ -16,7 +16,7 @@
 
 use core::{future::Future, str::from_utf8};
 
-use anydb_base::{DatabaseId, KeyBound, KeyRange, TenantId, strinc, tso_physical_ms};
+use anydb_base::{DatabaseId, KeyBound, KeyRange, OrgId, strinc, tso_physical_ms};
 use anydb_catalog::SYS_NOTIFY_LOG;
 use anydb_store::SqlTxn;
 use anydb_tuple::{PREFIX_LEN, SIGN_MARK, TABLE_PREFIX};
@@ -285,45 +285,45 @@ const fn notify_code_prefix() -> [u8; PREFIX_LEN] {
 /// Shared `t{10}_r` prefix of the notification log.
 const NOTIFY_CODE_PREFIX: [u8; PREFIX_LEN] = notify_code_prefix();
 
-/// Prefix covering one `(tenant, database)` notification log.
-pub fn notify_db_prefix(tenant: TenantId, db: DatabaseId) -> Vec<u8> {
+/// Prefix covering one `(org, database)` notification log.
+pub fn notify_db_prefix(org: OrgId, db: DatabaseId) -> Vec<u8> {
   let mut out = Vec::with_capacity(PREFIX_LEN + 16);
   out.extend_from_slice(&NOTIFY_CODE_PREFIX);
-  out.extend_from_slice(&tenant.get().to_be_bytes());
+  out.extend_from_slice(&org.get().to_be_bytes());
   out.extend_from_slice(&db.get().to_be_bytes());
   out
 }
 
-/// Prefix covering one time bucket of one `(tenant, database)` log.
-pub fn notify_bucket_prefix(tenant: TenantId, db: DatabaseId, bucket: u64) -> Vec<u8> {
+/// Prefix covering one time bucket of one `(org, database)` log.
+pub fn notify_bucket_prefix(org: OrgId, db: DatabaseId, bucket: u64) -> Vec<u8> {
   let mut out = Vec::with_capacity(PREFIX_LEN + 24);
   out.extend_from_slice(&NOTIFY_CODE_PREFIX);
-  out.extend_from_slice(&tenant.get().to_be_bytes());
+  out.extend_from_slice(&org.get().to_be_bytes());
   out.extend_from_slice(&db.get().to_be_bytes());
   out.extend_from_slice(&bucket.to_be_bytes());
   out
 }
 
 /// Key of one durable notification.
-pub fn notify_log_key(tenant: TenantId, db: DatabaseId, start_ts: u64, seq: u64) -> Vec<u8> {
-  let mut out = notify_bucket_prefix(tenant, db, notify_bucket(start_ts));
+pub fn notify_log_key(org: OrgId, db: DatabaseId, start_ts: u64, seq: u64) -> Vec<u8> {
+  let mut out = notify_bucket_prefix(org, db, notify_bucket(start_ts));
   out.extend_from_slice(&start_ts.to_be_bytes());
   out.extend_from_slice(&seq.to_be_bytes());
   out
 }
 
 /// Half-open range covering every time bucket below `bucket`.
-pub fn notify_gc_range(tenant: TenantId, db: DatabaseId, bucket: u64) -> KeyRange {
-  let begin = notify_db_prefix(tenant, db);
-  let end = notify_bucket_prefix(tenant, db, bucket);
+pub fn notify_gc_range(org: OrgId, db: DatabaseId, bucket: u64) -> KeyRange {
+  let begin = notify_db_prefix(org, db);
+  let end = notify_bucket_prefix(org, db, bucket);
   KeyRange::with_bound(KeyBound::Included(begin), KeyBound::Excluded(end))
 }
 
 /// Scan bounds for events committed at or after `since_ts`.
-pub fn notify_scan_bound(tenant: TenantId, db: DatabaseId, since_ts: u64) -> (Vec<u8>, Vec<u8>) {
-  let mut begin = notify_bucket_prefix(tenant, db, notify_bucket(since_ts));
+pub fn notify_scan_bound(org: OrgId, db: DatabaseId, since_ts: u64) -> (Vec<u8>, Vec<u8>) {
+  let mut begin = notify_bucket_prefix(org, db, notify_bucket(since_ts));
   begin.extend_from_slice(&since_ts.to_be_bytes());
-  let db_prefix = notify_db_prefix(tenant, db);
+  let db_prefix = notify_db_prefix(org, db);
   let end = strinc(&db_prefix).unwrap_or_default();
   (begin, end)
 }
@@ -331,8 +331,8 @@ pub fn notify_scan_bound(tenant: TenantId, db: DatabaseId, since_ts: u64) -> (Ve
 /// Parsed fields of one durable notification key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NotifyLogKey {
-  /// Tenant owning the row.
-  pub tenant: TenantId,
+  /// Org owning the row.
+  pub org: OrgId,
   /// Database owning the row.
   pub db: DatabaseId,
   /// Time bucket of the row.
@@ -350,7 +350,7 @@ pub fn parse_notify_log_key(key: &[u8]) -> Option<NotifyLogKey> {
     return None;
   }
   Some(NotifyLogKey {
-    tenant: TenantId::new(read_u64(raw.get(..8)?)?),
+    org: OrgId::new(read_u64(raw.get(..8)?)?),
     db: DatabaseId::new(read_u64(raw.get(8..16)?)?),
     bucket: read_u64(raw.get(16..24)?)?,
     start_ts: read_u64(raw.get(24..32)?)?,
@@ -509,7 +509,7 @@ pub struct CommittedNotify {
 /// sender, not the listener itself.
 pub fn stage_commit<W: NotifyLogWrite>(
   txn: &mut W,
-  tenant: TenantId,
+  org: OrgId,
   db: DatabaseId,
   start_ts: u64,
   sender: NotifySender,
@@ -521,7 +521,7 @@ pub fn stage_commit<W: NotifyLogWrite>(
   };
   for (seq, notification) in notification_li.iter().enumerate() {
     let seq = u64::try_from(seq).unwrap_or(u64::MAX);
-    let key = notify_log_key(tenant, db, start_ts, seq);
+    let key = notify_log_key(org, db, start_ts, seq);
     let value = encode_notification_tagged(sender, notification);
     txn.put(&key, &value)?;
     out.key_li.push(key);
@@ -533,7 +533,7 @@ pub fn stage_commit<W: NotifyLogWrite>(
 pub fn commit_buffer<W: NotifyLogWrite>(
   buffer: &mut NotifyBuffer,
   txn: &mut W,
-  tenant: TenantId,
+  org: OrgId,
   db: DatabaseId,
   start_ts: u64,
   sender: NotifySender,
@@ -543,7 +543,7 @@ pub fn commit_buffer<W: NotifyLogWrite>(
     .iter()
     .map(|entry| &entry.notification)
     .collect();
-  let out = stage_commit(txn, tenant, db, start_ts, sender, &notification_li)?;
+  let out = stage_commit(txn, org, db, start_ts, sender, &notification_li)?;
   buffer.commit();
   Ok(out)
 }
@@ -553,15 +553,15 @@ pub fn commit_buffer<W: NotifyLogWrite>(
 /// The caller derives `cutoff_bucket` from PD `SafePointV2` or the minimum
 /// active `start_ts`, so a bucket is deleted only after every transaction that
 /// could still commit into it became visible. The range begins at the
-/// `(tenant, database)` prefix, so the pass can never delete another database's
+/// `(org, database)` prefix, so the pass can never delete another database's
 /// notifications.
 pub async fn gc_before_bucket(
   store: &mut impl NotifyLogStore,
-  tenant: TenantId,
+  org: OrgId,
   db: DatabaseId,
   cutoff_bucket: u64,
 ) -> Result<usize> {
-  let range = notify_gc_range(tenant, db, cutoff_bucket);
+  let range = notify_gc_range(org, db, cutoff_bucket);
   let begin = range.begin.as_key().unwrap_or(&[]).to_vec();
   let end = range.end.as_key().unwrap_or(&[]).to_vec();
   let mut cnt = 0;
@@ -588,9 +588,9 @@ pub async fn gc_before_bucket(
 /// Garbage-collects notifications whose transaction started before `cutoff_ts`.
 pub async fn gc_before_ts(
   store: &mut impl NotifyLogStore,
-  tenant: TenantId,
+  org: OrgId,
   db: DatabaseId,
   cutoff_ts: u64,
 ) -> Result<usize> {
-  gc_before_bucket(store, tenant, db, notify_bucket(cutoff_ts)).await
+  gc_before_bucket(store, org, db, notify_bucket(cutoff_ts)).await
 }

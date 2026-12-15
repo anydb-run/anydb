@@ -4,9 +4,9 @@
 
 # anydb_base
 
-Foundational types shared across all layers of anydb: tenant and object identifiers, privilege bits, key ranges, version stamps, PostgreSQL numerics, zero-copy `Datum`, columnar micro-batches, and unified errors.
+Foundational types shared across all layers of anydb: org and object identifiers, privilege bits, key ranges, version stamps, PostgreSQL numerics, zero-copy `Datum`, columnar micro-batches, and unified errors.
 
-It depends only on `anydb_int` and performs no I/O. Upper layers use it to describe tenant isolation, keyspace boundaries, wire types, and failure semantics.
+It depends only on `anydb_int` and performs no I/O. Upper layers use it to describe org isolation, keyspace boundaries, wire types, and failure semantics.
 
 `OwnedDatum`, `SqlDecimal`, and timestamp types are used concurrently by the SQL engine, `core/tuple` row encoding, and the `kv/tikv` decode path. High-precision decimal and time dependencies therefore remain shared at the crate level and are not split into features per SQL dialect.
 
@@ -26,12 +26,12 @@ It depends only on `anydb_int` and performs no I/O. Upper layers use it to descr
 ```rust
 use std::str::FromStr;
 
-use anydb_base::{BatchChunk, Datum, Error, KeyRange, PgNumeric, SqlType, TenantId};
+use anydb_base::{BatchChunk, Datum, Error, KeyRange, PgNumeric, SqlType, OrgId};
 
 fn main() -> Result<(), Error> {
-  // Tenant 0 is reserved for the system catalog; business tenants must be non-zero.
-  let tenant = TenantId::new(7).check_user()?;
-  assert_eq!(tenant.get(), 7);
+  // Org 0 is reserved for the system catalog; business orgs must be non-zero.
+  let org = OrgId::new(7).check_user()?;
+  assert_eq!(org.get(), 7);
 
   // Half-open interval [prefix, strinc(prefix)); an all-0xFF prefix extends to the end of the keyspace.
   let range = KeyRange::prefix_range(b"user:");
@@ -53,9 +53,9 @@ fn main() -> Result<(), Error> {
 
 ### Identity and Privileges
 
-- `TenantId`: a `u64` tenant identifier; `SYS` is 0 and reserved for the system catalog. `check_user` rejects the system tenant.
+- `OrgId`: a `u64` org identifier; `SYS` is 0 and reserved for the system catalog. `check_user` rejects the system org.
 - `DatabaseId`, `SchemaId`, `TableId`, `ScopeId`, `ColId`, `IndexId`, `RoleId`, `Oid`: four-level namespace and catalog object identifiers (`ScopeId` provides leading isolation for Mode A shared templates; `ColId` also serves as the Fory Tag ID).
-- `RoleScope`: the administrative breadth of a role — `ClusterSuperuser`, `TenantAdmin`, `DatabaseScoped`. It is the single definition across the entire repository; `to_u8` / `from_u8` are provided for metadata encoding and decoding.
+- `RoleScope`: the administrative breadth of a role — `ClusterSuperuser`, `OrgAdmin`, `DatabaseScoped`. It is the single definition across the entire repository; `to_u8` / `from_u8` are provided for metadata encoding and decoding.
 - `StorageEpoch`: the storage generation. `advance` is used for O(1) truncation and to isolate stale tasks.
 - `PrivFlag`: privilege bits for `USAGE`, `CREATE`, `CONNECT`, `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `TRUNCATE`, `REFERENCES`, `TRIGGER`, and `MAINTAIN`, with support for bitwise operations and the `ALL` combination.
 
@@ -95,10 +95,10 @@ fn main() -> Result<(), Error> {
 ### Timeout
 
 - `TimeoutKind`: Five timeout categories—statement, transaction, idle-in-transaction, lock wait, and session idle. `sqlstate` and `message` map to PostgreSQL 19's SQLSTATE and original message text; `is_fatal` distinguishes `ERROR` from `FATAL`.
-- `TimeoutCeiling`: A hard ceiling imposed at the tenant, database, or role level. `strict_multi_tenant` supplies the default for multi-tenant isolation; `0` means no limit at that level. `validate_child` rejects a child-level setting looser than its parent; `validate_explicit_set` rejects both out-of-range values and an explicit `0` when the parent is non-zero (use `RESET` to inherit instead); `clamp_to` tightens existing settings at runtime to the parent's ceiling.
+- `TimeoutCeiling`: A hard ceiling imposed at the org, database, or role level. `strict_multi_org` supplies the default for multi-org isolation; `0` means no limit at that level. `validate_child` rejects a child-level setting looser than its parent; `validate_explicit_set` rejects both out-of-range values and an explicit `0` when the parent is non-zero (use `RESET` to inherit instead); `clamp_to` tightens existing settings at runtime to the parent's ceiling.
 - `TimeoutCfg`: The timeout value requested by the session; `0` means not requested and cannot bypass any non-zero ceiling.
-- `EffectiveTimeout`: `resolve` picks the smallest non-zero value across the four tiers of session request, tenant, database, and role; `lock_ttl_cap_ms` is determined solely by the latter three tiers, with no process-level global cap.
-- `resolve_conn_limit`: Picks the smallest effective connection cap among the tenant, database, and role tiers; `0` or a negative value means no limit or inherit at that tier. If none of the three tiers set a limit, returns `0`.
+- `EffectiveTimeout`: `resolve` picks the smallest non-zero value across the four tiers of session request, org, database, and role; `lock_ttl_cap_ms` is determined solely by the latter three tiers, with no process-level global cap.
+- `resolve_conn_limit`: Picks the smallest effective connection cap among the org, database, and role tiers; `0` or a negative value means no limit or inherit at that tier. If none of the three tiers set a limit, returns `0`.
 - `TimeoutBudget`: Three sets of `Instant` deadlines for statements, transactions, and locks, exposing `effective_deadline`, `remaining_ms`, `remaining_dur`, and `expired_kind`. On a tie, lock timeouts take precedence; transaction timeouts are surfaced first because they are `FATAL`.
 
 ### Errors & Utilities

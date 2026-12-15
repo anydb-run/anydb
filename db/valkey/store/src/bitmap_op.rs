@@ -102,14 +102,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       let key_li: Vec<Vec<u8>> = src_plan_li
         .iter()
         .filter(|src| src.chunked && chunk_idx * STRING_CHUNK_BYTES < src.len)
-        .map(|src| {
-          chunk_key(
-            self.tenant_id,
-            self.phys_db.get(),
-            src.version,
-            chunk_idx_u32,
-          )
-        })
+        .map(|src| chunk_key(self.org_id, self.phys_db.get(), src.version, chunk_idx_u32))
         .collect();
       let value_li = if key_li.is_empty() {
         Vec::new()
@@ -162,7 +155,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         };
         self.push_meta(dst, &next, &mut mutation_li)?;
       } else {
-        let row_key = chunk_key(self.tenant_id, self.phys_db.get(), version, chunk_idx_u32);
+        let row_key = chunk_key(self.org_id, self.phys_db.get(), version, chunk_idx_u32);
         if out.iter().all(|byte| *byte == 0) {
           mutation_li.push(MutationEntry::delete(&row_key));
         } else {

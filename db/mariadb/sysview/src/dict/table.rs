@@ -19,7 +19,7 @@ pub(super) fn table_batch_row_li(
   catalog
     .table_iter(session)
     .map(|table| {
-      let db = catalog.database_name(table.tenant_id, table.db_id);
+      let db = catalog.database_name(table.org_id, table.db_id);
       info::build_table_row(
         db,
         table.name.as_str(),
@@ -38,7 +38,7 @@ pub(super) fn column_batch_row_li(
 ) -> Vec<DictRow> {
   let mut out = Vec::new();
   for table in catalog.table_iter(session) {
-    let db = catalog.database_name(table.tenant_id, table.db_id);
+    let db = catalog.database_name(table.org_id, table.db_id);
     let pk_col_li = info::primary_col_li(table);
     for (index, column) in table
       .column_li
@@ -75,7 +75,7 @@ pub(super) fn statistic_batch_row_li(
 ) -> Vec<DictRow> {
   let mut out = Vec::new();
   for table in catalog.table_iter(session) {
-    let db = catalog.database_name(table.tenant_id, table.db_id);
+    let db = catalog.database_name(table.org_id, table.db_id);
     let pk_col_li = info::primary_col_li(table);
     if !pk_col_li.is_empty() {
       info::push_index_row_li(&mut out, table, db, "PRIMARY", &pk_col_li, false);
@@ -104,7 +104,7 @@ pub(super) fn key_batch_row_li(
 ) -> Vec<DictRow> {
   let mut out = Vec::new();
   for table in catalog.table_iter(session) {
-    let db = catalog.database_name(table.tenant_id, table.db_id);
+    let db = catalog.database_name(table.org_id, table.db_id);
     let pk_col_li = info::primary_col_li(table);
     if !pk_col_li.is_empty() {
       info::push_key_row_li(&mut out, table, db, "PRIMARY", &pk_col_li);
@@ -126,7 +126,7 @@ pub(super) fn constraint_batch_row_li(
 ) -> Vec<DictRow> {
   let mut out = Vec::new();
   for table in catalog.table_iter(session) {
-    let db = catalog.database_name(table.tenant_id, table.db_id);
+    let db = catalog.database_name(table.org_id, table.db_id);
     for constraint in &table.constraint_li {
       out.push(vec![
         text(info::CATALOG),
@@ -150,7 +150,7 @@ pub(super) fn partition_batch_row_li(
   catalog
     .table_iter(session)
     .map(|table| {
-      let db = catalog.database_name(table.tenant_id, table.db_id);
+      let db = catalog.database_name(table.org_id, table.db_id);
       vec![
         text(info::CATALOG),
         text(db),

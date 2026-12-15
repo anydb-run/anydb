@@ -248,7 +248,7 @@ fn explain_option_list() {
 
 #[test]
 fn soft_keyword_identifier() {
-  let parsed = parsed!("SELECT tenant, use FROM t");
+  let parsed = parsed!("SELECT org, use FROM t");
   let Stmt::Select(select) = parsed.stmt(parsed.stmt_li[0]) else {
     unreachable!("expected SELECT");
   };
@@ -257,7 +257,7 @@ fn soft_keyword_identifier() {
   };
   assert_eq!(parsed.arena.list_slice(core.target_li).len(), 2);
 
-  let parsed = parsed!("CREATE TABLE tenant (use int)");
+  let parsed = parsed!("CREATE TABLE org (use int)");
   let Stmt::Create(create) = parsed.stmt(parsed.stmt_li[0]) else {
     unreachable!("expected CREATE TABLE");
   };
@@ -275,8 +275,8 @@ fn soft_keyword_identifier() {
 #[test]
 fn modelled_statement_trailing_junk_is_rejected() {
   for sql in [
-    "CREATE TENANT acme bogus",
-    "ALTER TENANT acme SET (region = 'eu') bogus",
+    "CREATE ORG acme bogus",
+    "ALTER ORG acme SET (region = 'eu') bogus",
     "CREATE PUBLICATION p FOR TABLE t bogus",
     "CREATE SUBSCRIPTION s CONNECTION 'x' PUBLICATION p bogus",
     "ALTER PUBLICATION p OWNER TO alice bogus",

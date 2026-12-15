@@ -6,7 +6,7 @@
 //! the keyspace it happened to scan.
 
 use anydb_base::{
-  EngineKind, EnvelopeReader, EnvelopeWriter, KeyspaceSlot, TenantId, WireReader, WireWriter,
+  EngineKind, EnvelopeReader, EnvelopeWriter, KeyspaceSlot, OrgId, WireReader, WireWriter,
   valkey_version_bounds,
 };
 use anydb_kv::KeyspaceCodec;
@@ -33,14 +33,14 @@ const VALKEY_SPACE_ROTATION: u8 = 1;
 ///
 /// A task may only destroy keys below exactly one namespace: the physical
 /// table prefix `t{phys}` of the SQL layout, or the container version interval
-/// `v{tenant}{space}{database}V{version}` of the Valkey layout. Encoding the prefix
+/// `v{org}{space}{database}V{version}` of the Valkey layout. Encoding the prefix
 /// beside the ranges lets the worker reject a task that crosses engines before
 /// any range reaches `unsafe_destroy_range`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GcPrefix {
   /// SQL physical table `t{phys_table_id}`.
   Sql(i64),
-  /// Valkey container version `v{tenant}{space}{db_id}V{version}`.
+  /// Valkey container version `v{org}{space}{db_id}V{version}`.
   Valkey {
     /// Physical namespace of the database: identity or rotation.
     space: u8,
@@ -64,14 +64,14 @@ pub struct ValkeyGcTarget {
 
 impl GcPrefix {
   /// Half-open range covered by this prefix.
-  pub fn bounds(self, tenant_id: u64) -> (Vec<u8>, Vec<u8>) {
+  pub fn bounds(self, org_id: u64) -> (Vec<u8>, Vec<u8>) {
     match self {
       Self::Sql(phys_table_id) => super::table_range(phys_table_id),
       Self::Valkey {
         space,
         db_id,
         version,
-      } => valkey_version_bounds(TenantId::new(tenant_id), space, db_id, version),
+      } => valkey_version_bounds(OrgId::new(org_id), space, db_id, version),
     }
   }
 
@@ -90,8 +90,8 @@ impl GcPrefix {
 pub struct GcTask {
   /// Globally unique task identifier allocated from `SYS_AUTOID`.
   pub task_id: u64,
-  /// Tenant that owned the dropped object.
-  pub tenant_id: u64,
+  /// Org that owned the dropped object.
+  pub org_id: u64,
   /// Keyspace identifier that owns every range of the task.
   ///
   /// Zero means the row has no routing identity yet; a drain then falls back to
@@ -115,7 +115,7 @@ impl GcTask {
   /// Builds a SQL task rooted at one physical table.
   pub fn new(
     task_id: u64,
-    tenant_id: u64,
+    org_id: u64,
     drop_start_ts: u64,
     phys_table_id: i64,
     scope_id: Option<u64>,
@@ -123,7 +123,7 @@ impl GcTask {
   ) -> Self {
     Self::with_prefix(
       task_id,
-      tenant_id,
+      org_id,
       drop_start_ts,
       GcPrefix::Sql(phys_table_id),
       scope_id,
@@ -134,7 +134,7 @@ impl GcTask {
   /// Builds an open task over any verified safe prefix.
   pub fn with_prefix(
     task_id: u64,
-    tenant_id: u64,
+    org_id: u64,
     drop_start_ts: u64,
     prefix: GcPrefix,
     scope_id: Option<u64>,
@@ -142,7 +142,7 @@ impl GcTask {
   ) -> Self {
     Self {
       task_id,
-      tenant_id,
+      org_id,
       keyspace_id: 0,
       slot: KeyspaceSlot::Sys,
       drop_ts: 0,
@@ -156,14 +156,14 @@ impl GcTask {
   /// Builds a Valkey task covering one container version.
   pub fn valkey(
     task_id: u64,
-    tenant_id: u64,
+    org_id: u64,
     drop_start_ts: u64,
     target: ValkeyGcTarget,
     range_li: Vec<GcRange>,
   ) -> Self {
     Self::with_prefix(
       task_id,
-      tenant_id,
+      org_id,
       drop_start_ts,
       GcPrefix::Valkey {
         space: target.space,
@@ -203,7 +203,7 @@ impl GcTask {
     {
       let core = out.core()?;
       core.u64(self.task_id);
-      core.u64(self.tenant_id);
+      core.u64(self.org_id);
       core.u32(self.keyspace_id);
       core.u8(slot_tag(self.slot));
       core.u64(self.drop_ts);
@@ -262,10 +262,10 @@ impl GcTask {
 
   /// Decodes the envelope core shared by version 5 and version 6.
   fn decode_body(envelope: &mut EnvelopeReader<'_>, has_routing: bool) -> Result<Self> {
-    let (task_id, tenant_id, keyspace_id, slot, drop_ts, drop_start_ts, prefix, scope_id, range_li) = {
+    let (task_id, org_id, keyspace_id, slot, drop_ts, drop_start_ts, prefix, scope_id, range_li) = {
       let core = envelope.core();
       let task_id = core.u64()?;
-      let tenant_id = core.u64()?;
+      let org_id = core.u64()?;
       let (keyspace_id, slot) = if has_routing {
         (core.u32()?, decode_slot(core.u8()?)?)
       } else {
@@ -288,7 +288,7 @@ impl GcTask {
       }
       (
         task_id,
-        tenant_id,
+        org_id,
         keyspace_id,
         slot,
         drop_ts,
@@ -300,7 +300,7 @@ impl GcTask {
     };
     Ok(Self {
       task_id,
-      tenant_id,
+      org_id,
       keyspace_id,
       slot,
       drop_ts,
@@ -332,7 +332,7 @@ impl GcTask {
       Ok(u64::from_le_bytes(word))
     };
     let task_id = take_u64(&mut rest)?;
-    let tenant_id = take_u64(&mut rest)?;
+    let org_id = take_u64(&mut rest)?;
     let drop_ts = take_u64(&mut rest)?;
     let drop_start_ts = take_u64(&mut rest)?;
     let prefix_tag = *rest
@@ -391,7 +391,7 @@ impl GcTask {
     }
     Ok(Self {
       task_id,
-      tenant_id,
+      org_id,
       keyspace_id: 0,
       slot: KeyspaceSlot::Sys,
       drop_ts,

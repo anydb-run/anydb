@@ -20,7 +20,7 @@ use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_mariadb_proto::{AuthPlugin, ColumnDefinition41, ErrPacket};
 use anydb_mariadb_server::{MariaDbAuthPlane, MariaDbServer, engine::MariaDbEngine};
 use anydb_net::{ListenerCfg, NetListener, Shutdown};
-use anydb_tenant::TiKvTenantStore;
+use anydb_org::TiKvOrgStore;
 use hio::{current_net_core, spawn_local, time::sleep};
 use hio_sync::AbortSource;
 
@@ -65,25 +65,25 @@ impl ReplFixture {
   }
 
   /// Physical storage value of one durable slot row.
-  pub(crate) fn slot_row(&self, tenant_id: u64, db_id: u64) -> Option<Vec<u8>> {
-    self.stored(&repl_slot_key(tenant_id, db_id, SLOT))
+  pub(crate) fn slot_row(&self, org_id: u64, db_id: u64) -> Option<Vec<u8>> {
+    self.stored(&repl_slot_key(org_id, db_id, SLOT))
   }
 
   /// Physical storage value of one subscription lease.
-  pub(crate) fn lease_row(&self, tenant_id: u64, db_id: u64) -> Option<Vec<u8>> {
-    self.stored(&sub_lease_key(tenant_id, db_id, SLOT))
+  pub(crate) fn lease_row(&self, org_id: u64, db_id: u64) -> Option<Vec<u8>> {
+    self.stored(&sub_lease_key(org_id, db_id, SLOT))
   }
 
   /// Durable `log_pos` of the slot row at its fixed big-endian wire offset.
-  pub(crate) fn slot_pos(&self, tenant_id: u64, db_id: u64) -> Option<u32> {
-    let raw = self.slot_row(tenant_id, db_id)?;
+  pub(crate) fn slot_pos(&self, org_id: u64, db_id: u64) -> Option<u32> {
+    let raw = self.slot_row(org_id, db_id)?;
     let raw = raw.get(11..15)?;
     Some(u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]))
   }
 
   /// Durable binlog file of the slot row, skipping host, user and password.
-  pub(crate) fn slot_file(&self, tenant_id: u64, db_id: u64) -> Option<String> {
-    let raw = self.slot_row(tenant_id, db_id)?;
+  pub(crate) fn slot_file(&self, org_id: u64, db_id: u64) -> Option<String> {
+    let raw = self.slot_row(org_id, db_id)?;
     let mut at = 31_usize;
     for _ in 0..3 {
       let len = usize::try_from(u32::from_be_bytes(raw.get(at..at + 4)?.try_into().ok()?)).ok()?;
@@ -94,17 +94,17 @@ impl ReplFixture {
     String::from_utf8(raw.get(start..start.checked_add(len)?)?.to_vec()).ok()
   }
 
-  /// Tenant and database identifiers of the test account.
+  /// Org and database identifiers of the test account.
   pub(crate) async fn slot_owner(&self) -> (u64, u64) {
     let source = AbortSource::new();
     let req = EngineLoginReq {
       engine: EngineKind::MariaDb,
       role_name: USER,
       database_name: DATABASE,
-      tenant_hint: Some("acme"),
+      org_hint: Some("acme"),
       sni_host: None,
       is_tls: false,
-      default_tenant: None,
+      default_org: None,
     };
     let lookup = self
       .auth
@@ -112,7 +112,7 @@ impl ReplFixture {
       .await
       .expect("account lookup");
     (
-      lookup.auth.identity.tenant_id.get(),
+      lookup.auth.identity.org_id.get(),
       lookup.auth.identity.db_id.get(),
     )
   }
@@ -132,7 +132,7 @@ pub(crate) fn opt() -> LoginOpt<'static> {
     password: PASSWORD,
     claim: None,
     claim_name: None,
-    tenant_attr: Some("acme"),
+    org_attr: Some("acme"),
     is_tls: false,
   }
 }
@@ -220,7 +220,7 @@ pub(crate) async fn until(probe: impl Fn() -> bool, window: Duration) -> bool {
 pub(crate) async fn spawn_fixture(identity: &Identity) -> ReplFixture {
   let cluster = MockCluster::new();
   let codec = cluster.codec("anydb").expect("keyspace");
-  let sys = TiKvTenantStore::new(MockTiKvClient::new(cluster.clone(), codec.clone()));
+  let sys = TiKvOrgStore::new(MockTiKvClient::new(cluster.clone(), codec.clone()));
   let engine = Rc::new(
     MariaDbEngine::try_from_backend(
       MockTiKvClient::new(cluster.clone(), codec.clone()),
@@ -247,7 +247,7 @@ pub(crate) async fn spawn_fixture(identity: &Identity) -> ReplFixture {
 async fn idle_driver_spawn_holds_no_task_and_wakes_no_timer() {
   let identity = Identity::new(AuthPlugin::MysqlNativePassword);
   let fixture = spawn_fixture(&identity).await;
-  let (tenant_id, db_id) = fixture.slot_owner().await;
+  let (org_id, db_id) = fixture.slot_owner().await;
 
   sleep(IDLE_PROBE).await;
   let mut client = Client::dial(fixture.addr).await.expect("dial");
@@ -259,11 +259,11 @@ async fn idle_driver_spawn_holds_no_task_and_wakes_no_timer() {
     "an idle start must not create a subscriber slot row"
   );
   assert!(
-    fixture.slot_row(tenant_id, db_id).is_none(),
+    fixture.slot_row(org_id, db_id).is_none(),
     "an idle start must not touch the slot row"
   );
   assert!(
-    fixture.lease_row(tenant_id, db_id).is_none(),
+    fixture.lease_row(org_id, db_id).is_none(),
     "an idle start must not acquire the subscription lease"
   );
   client.quit().await.expect("quit");
@@ -273,7 +273,7 @@ async fn idle_driver_spawn_holds_no_task_and_wakes_no_timer() {
 async fn start_slave_without_master_reports_the_failure_and_releases_the_lease() {
   let identity = Identity::new(AuthPlugin::MysqlNativePassword);
   let fixture = spawn_fixture(&identity).await;
-  let (tenant_id, db_id) = fixture.slot_owner().await;
+  let (org_id, db_id) = fixture.slot_owner().await;
   let mut client = Client::dial(fixture.addr).await.expect("dial");
   client.login(&identity, &opt()).await.expect("login");
 
@@ -290,9 +290,7 @@ async fn start_slave_without_master_reports_the_failure_and_releases_the_lease()
     0x00,
     "CHANGE MASTER TO must store the slot row"
   );
-  let row_raw = fixture
-    .slot_row(tenant_id, db_id)
-    .expect("durable slot row");
+  let row_raw = fixture.slot_row(org_id, db_id).expect("durable slot row");
   assert_eq!(
     &row_raw[..4],
     b"MSV2",
@@ -309,7 +307,7 @@ async fn start_slave_without_master_reports_the_failure_and_releases_the_lease()
 
   assert!(
     until(
-      || fixture.lease_row(tenant_id, db_id).is_none(),
+      || fixture.lease_row(org_id, db_id).is_none(),
       FAILURE_WINDOW,
     )
     .await,
@@ -322,9 +320,7 @@ async fn start_slave_without_master_reports_the_failure_and_releases_the_lease()
     cell(&status, "Last_Error").contains("binlog client"),
     "the pump records its connection failure, got {status:?}"
   );
-  let failed_row = fixture
-    .slot_row(tenant_id, db_id)
-    .expect("durable slot row");
+  let failed_row = fixture.slot_row(org_id, db_id).expect("durable slot row");
   assert!(
     !failed_row.windows(2).any(|window| window == b"pw"),
     "the failure path still never echoes the password"
@@ -336,7 +332,7 @@ async fn start_slave_without_master_reports_the_failure_and_releases_the_lease()
 async fn stop_slave_cancels_the_pump_and_releases_the_lease() {
   let identity = Identity::new(AuthPlugin::MysqlNativePassword);
   let fixture = spawn_fixture(&identity).await;
-  let (tenant_id, db_id) = fixture.slot_owner().await;
+  let (org_id, db_id) = fixture.slot_owner().await;
   let master_addr = stall_master().await;
   let mut client = Client::dial(fixture.addr).await.expect("dial");
   client.login(&identity, &opt()).await.expect("login");
@@ -358,7 +354,7 @@ async fn stop_slave_cancels_the_pump_and_releases_the_lease() {
 
   assert!(
     until(
-      || fixture.lease_row(tenant_id, db_id).is_some(),
+      || fixture.lease_row(org_id, db_id).is_some(),
       FAILURE_WINDOW,
     )
     .await,
@@ -367,11 +363,7 @@ async fn stop_slave_cancels_the_pump_and_releases_the_lease() {
 
   assert_eq!(client.query("STOP SLAVE").await.expect("stop")[0][0], 0x00);
   assert!(
-    until(
-      || fixture.lease_row(tenant_id, db_id).is_none(),
-      CANCEL_WINDOW,
-    )
-    .await,
+    until(|| fixture.lease_row(org_id, db_id).is_none(), CANCEL_WINDOW,).await,
     "STOP SLAVE must cancel the pump and release its lease"
   );
   let status = slave_status(&mut client).await;
@@ -388,7 +380,7 @@ async fn stop_slave_cancels_the_pump_and_releases_the_lease() {
 async fn change_master_decodes_quoted_values_and_reset_clears_the_slot() {
   let identity = Identity::new(AuthPlugin::MysqlNativePassword);
   let fixture = spawn_fixture(&identity).await;
-  let (tenant_id, db_id) = fixture.slot_owner().await;
+  let (org_id, db_id) = fixture.slot_owner().await;
   let mut client = Client::dial(fixture.addr).await.expect("dial");
   client.login(&identity, &opt()).await.expect("login");
 
@@ -414,9 +406,7 @@ async fn change_master_decodes_quoted_values_and_reset_clears_the_slot() {
     "the rendered status never echoes the password"
   );
 
-  let row_raw = fixture
-    .slot_row(tenant_id, db_id)
-    .expect("durable slot row");
+  let row_raw = fixture.slot_row(org_id, db_id).expect("durable slot row");
   assert_eq!(
     &row_raw[..4],
     b"MSV2",
@@ -436,7 +426,7 @@ async fn change_master_decodes_quoted_values_and_reset_clears_the_slot() {
     "RESET SLAVE removes the subscriber slot row"
   );
   assert!(
-    fixture.slot_row(tenant_id, db_id).is_none(),
+    fixture.slot_row(org_id, db_id).is_none(),
     "RESET SLAVE deletes the durable row"
   );
   assert_eq!(

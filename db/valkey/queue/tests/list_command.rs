@@ -5,7 +5,7 @@ use core::{
   task::{Context, Poll, Waker},
 };
 
-use anydb_base::{DatabaseId, TenantId, tso_physical_ms};
+use anydb_base::{DatabaseId, OrgId, tso_physical_ms};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_queue::{Error, QueueCfg, ValkeyQueue};
 use anydb_valkey_store::{
@@ -35,8 +35,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   }
 }
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn db() -> DatabaseId {
@@ -52,7 +52,7 @@ fn setup_with(cfg: QueueCfg) -> (ValkeyQueue<MockTiKvClient>, MockCluster, Valke
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster.clone(), codec);
-  let queue = ValkeyQueue::new(client, keyspace.clone(), tenant(), db(), cfg)
+  let queue = ValkeyQueue::new(client, keyspace.clone(), org(), db(), cfg)
     .unwrap()
     .with_clock(now_ms);
   (queue, cluster, keyspace)
@@ -64,13 +64,13 @@ fn setup() -> (ValkeyQueue<MockTiKvClient>, MockCluster, ValkeyKeyspace) {
 
 fn seed_meta(cluster: &MockCluster, keyspace: &ValkeyKeyspace, key: &[u8], meta: &ValkeyMeta) {
   let raw = encode_meta(meta).unwrap();
-  let physical = keyspace.pack(&meta_key(tenant(), phys(), key));
+  let physical = keyspace.pack(&meta_key(org(), phys(), key));
   let ts = cluster.tso_one();
   cluster.commit_write(vec![(physical, Some(raw))], ts, ts, 0);
 }
 
 fn physical(cluster: &MockCluster, keyspace: &ValkeyKeyspace, key: &[u8]) -> Option<Vec<u8>> {
-  let physical = keyspace.pack(&meta_key(tenant(), phys(), key));
+  let physical = keyspace.pack(&meta_key(org(), phys(), key));
   cluster.get_value(&physical, cluster.tso_one())
 }
 
@@ -290,7 +290,7 @@ fn del_enqueues_one_version_gc_task() {
   let (queue, cluster, keyspace) = setup();
   let item_li: Vec<Vec<u8>> = (0..100).map(|idx| format!("v{idx}").into_bytes()).collect();
   block_on(queue.rpush(b"l", &item_li)).unwrap();
-  let meta_key_physical = keyspace.pack(&meta_key(tenant(), phys(), b"l"));
+  let meta_key_physical = keyspace.pack(&meta_key(org(), phys(), b"l"));
   let raw = cluster
     .get_value(&meta_key_physical, cluster.tso_one())
     .unwrap();
@@ -303,9 +303,9 @@ fn del_enqueues_one_version_gc_task() {
       .is_none()
   );
   // The queue key is time-ordered, so the task is found by scanning the
-  // tenant/database queue and matched by its discarded version.
-  let queue_prefix = keyspace.pack(&gc_queue_prefix(tenant(), phys()));
-  let queue_end = keyspace.pack(&gc_queue_end(tenant(), phys()));
+  // org/database queue and matched by its discarded version.
+  let queue_prefix = keyspace.pack(&gc_queue_prefix(org(), phys()));
+  let queue_end = keyspace.pack(&gc_queue_end(org(), phys()));
   let (_, value) = cluster
     .scan_range(&queue_prefix, &queue_end, cluster.tso_one(), 8)
     .pop()
@@ -314,11 +314,11 @@ fn del_enqueues_one_version_gc_task() {
   // The ordered key must agree with the complete task carried by the value.
   assert_eq!(
     task.key().unwrap(),
-    GcTask::new(tenant(), phys(), meta.version, task.enqueued_ts.get())
+    GcTask::new(org(), phys(), meta.version, task.enqueued_ts.get())
       .key()
       .unwrap()
   );
-  assert_eq!(task.tenant_id.get(), tenant().get());
+  assert_eq!(task.org_id.get(), org().get());
   assert_eq!(task.db_id.get(), db().get());
   assert_eq!(task.version.get(), meta.version);
   // The enqueue stamp is the complete commit TSO allocated while the discard

@@ -10,7 +10,7 @@ use std::rc::Rc;
 use anydb_base::{EngineKind, TimeoutBudget, TimeoutCeiling};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_kv_mock::MockTiKvClient;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgTenantAuth};
+use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgOrgAuth};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -23,18 +23,18 @@ const _: () = {
   let _ = pl_sql::exec_err;
 };
 
-const TENANT: &str = "r4e3c_real_acl_e2e";
+const ORG: &str = "r4e3c_real_acl_e2e";
 
-async fn login(auth: &PgTenantAuth<MockTiKvClient>, role: &str) -> Result<SessionIdentity, String> {
+async fn login(auth: &PgOrgAuth<MockTiKvClient>, role: &str) -> Result<SessionIdentity, String> {
   let abort = AbortSource::new();
   let req = EngineLoginReq {
     engine: EngineKind::Pg,
     role_name: role,
     database_name: "main_db",
-    tenant_hint: Some(TENANT),
+    org_hint: Some(ORG),
     sni_host: None,
     is_tls: false,
-    default_tenant: Some(TENANT),
+    default_org: Some(ORG),
   };
   auth
     .resolve_auth(&req, TimeoutBudget::empty(), &abort.token())
@@ -52,10 +52,10 @@ async fn setup_session() -> Result<
 > {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default()).map_err(|e| e.to_string())?);
   engine
-    .seed(TENANT, "main_db", "admin", TimeoutCeiling::default())
+    .seed(ORG, "main_db", "admin", TimeoutCeiling::default())
     .await
     .map_err(|e| e.to_string())?;
-  let auth = PgTenantAuth::new(Rc::clone(&engine), 0, Some(TENANT)).map_err(|e| e.to_string())?;
+  let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(ORG)).map_err(|e| e.to_string())?;
   let admin_id = login(&auth, "admin").await?;
   let session = EmbedSqlSession::new(Rc::clone(&engine), admin_id);
   Ok((engine, session))

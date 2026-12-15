@@ -10,7 +10,7 @@
 use core::{hash::Hasher, str::from_utf8};
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{ColId, DatabaseId, SqlType, TenantId, strinc};
+use anydb_base::{ColId, DatabaseId, OrgId, SqlType, strinc};
 use anydb_catalog::SYS_STATS;
 use anydb_index::IndexSpec;
 use anydb_kv::{AnalyzeRun, CoprClient, KvClient, TiKvClient};

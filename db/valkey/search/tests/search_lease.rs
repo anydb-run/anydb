@@ -10,7 +10,7 @@ mod common;
 use core::cell::Cell;
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{AdaptiveWindow, DatabaseId, TSO_LOGICAL_BIT, TenantId, TimeoutBudget};
+use anydb_base::{AdaptiveWindow, DatabaseId, OrgId, TSO_LOGICAL_BIT, TimeoutBudget};
 use anydb_fts_core::TsConfig;
 use anydb_kv::{
   CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvIdentity, KvResult, Route,
@@ -24,7 +24,7 @@ use anydb_kv::{
 use anydb_kv_mock::{MockTiKvClient, PairLi, ValueLi};
 use anydb_valkey_search::{Document, Error, IndexSchema, SearchEngine};
 use anydb_valkey_store::{DbMapEntry, GC_GRACE_MS, PhysDb, ValkeyStore, db_end, db_prefix};
-use common::{Fixture, block_on, db, phys, tenant};
+use common::{Fixture, block_on, db, org, phys};
 
 /// Client that stamps every timestamp after the first one stale.
 ///
@@ -201,7 +201,7 @@ fn stale_engine(fixture: &Fixture) -> SearchEngine<StaleLeaseClient> {
   SearchEngine::with_scope(
     StaleLeaseClient::new(fixture.client()),
     fixture.keyspace.clone(),
-    tenant(),
+    org(),
     db().get(),
     DbMapEntry {
       phys: phys(),
@@ -215,7 +215,7 @@ fn store(fixture: &Fixture, logical_db_id: u64) -> ValkeyStore<MockTiKvClient> {
   ValkeyStore::new(
     fixture.client(),
     fixture.keyspace.clone(),
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(logical_db_id),
   )
   .expect("store")
@@ -223,8 +223,8 @@ fn store(fixture: &Fixture, logical_db_id: u64) -> ValkeyStore<MockTiKvClient> {
 
 /// Rows currently held by one physical range of the fixture cluster.
 fn range_row_cnt(fixture: &Fixture, phys_db: PhysDb) -> usize {
-  let begin = fixture.physical(&db_prefix(tenant(), phys_db));
-  let end = fixture.physical(&db_end(tenant(), phys_db));
+  let begin = fixture.physical(&db_prefix(org(), phys_db));
+  let end = fixture.physical(&db_end(org(), phys_db));
   fixture
     .cluster
     .scan_range(&begin, &end, fixture.cluster.tso_one(), 4_096)
@@ -247,7 +247,7 @@ fn a_commit_past_the_lease_window_is_refused() {
 #[test]
 fn a_flush_db_race_never_lands_rows_in_the_retired_space() {
   let fixture = Fixture::new();
-  let engine = fixture.engine_at(tenant(), 5, PhysDb::identity(5), 1);
+  let engine = fixture.engine_at(org(), 5, PhysDb::identity(5), 1);
   block_on(async {
     engine.create_index(schema("idx")).await.unwrap();
     let doc = Document::new(1, "doc:1").text("title", "lease row");
@@ -275,7 +275,7 @@ fn a_flush_db_race_never_lands_rows_in_the_retired_space() {
   let engine = SearchEngine::with_scope(
     fixture.client(),
     fixture.keyspace.clone(),
-    tenant(),
+    org(),
     5,
     lease.entry,
     1,

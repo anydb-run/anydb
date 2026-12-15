@@ -1,18 +1,13 @@
 //! Measure cooperative work with the group selected at request entry.
 
 use anydb_base::{
-  Result, RoleId, TenantId,
+  OrgId, Result, RoleId,
   cpu::{CpuMeter, GroupPolicy, checkpoint},
 };
 use hio::MockRuntime;
 
-async fn request(
-  policy: &GroupPolicy,
-  tenant: TenantId,
-  login: RoleId,
-  cpu_ns: &mut u64,
-) -> Result<()> {
-  let mut meter = CpuMeter::new(policy.limit(tenant, login));
+async fn request(policy: &GroupPolicy, org: OrgId, login: RoleId, cpu_ns: &mut u64) -> Result<()> {
+  let mut meter = CpuMeter::new(policy.limit(org, login));
   let outcome = meter.track(async { checkpoint() }).await;
   // Record usage before propagating errors, including timeouts.
   *cpu_ns = cpu_ns.saturating_add(meter.used_ns());
@@ -25,7 +20,7 @@ fn main() -> Result<()> {
   let mut cpu_ns = 0;
   MockRuntime::new()?.block_on(request(
     &policy,
-    TenantId::new(7),
+    OrgId::new(7),
     RoleId::new(11),
     &mut cpu_ns,
   ))

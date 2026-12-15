@@ -13,10 +13,10 @@ mod support;
 
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, EngineKind, RoleScope, TenantId, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{DatabaseId, EngineKind, OrgId, RoleScope, TimeoutBudget, TimeoutCeiling};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_kv_mock::MockTiKvClient;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgTenantAuth, auth::auth_lookup};
+use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgOrgAuth, auth::auth_lookup};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -26,38 +26,38 @@ type TestResult = Result<(), String>;
 
 struct Fixture {
   engine: Rc<EngineCtx<MockTiKvClient>>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
-  tenant: anydb_tenant::TenantMeta,
+  org: anydb_org::OrgMeta,
   database: anydb_catalog::DatabaseMeta,
-  admin_role: anydb_tenant::TenantRole,
+  admin_role: anydb_org::OrgRole,
 }
 
-fn session(f: &Fixture, role: &anydb_tenant::TenantRole) -> EmbedSqlSession<MockTiKvClient> {
+fn session(f: &Fixture, role: &anydb_org::OrgRole) -> EmbedSqlSession<MockTiKvClient> {
   EmbedSqlSession::new(
     Rc::clone(&f.engine),
-    auth_lookup(f.tenant.clone(), f.database.clone(), role.clone()).identity,
+    auth_lookup(f.org.clone(), f.database.clone(), role.clone()).identity,
   )
 }
 
-async fn make_role(f: &Fixture, name: &str) -> Result<anydb_tenant::TenantRole, String> {
+async fn make_role(f: &Fixture, name: &str) -> Result<anydb_org::OrgRole, String> {
   f.engine
-    .create_role(f.tenant_id, f.db_id, name, RoleScope::DatabaseScoped, None)
+    .create_role(f.org_id, f.db_id, name, RoleScope::DatabaseScoped, None)
     .await
     .map_err(|err| err.to_string())
 }
 
-async fn fixture(tenant: &str) -> Result<(Fixture, EmbedSqlSession<MockTiKvClient>), String> {
+async fn fixture(org: &str) -> Result<(Fixture, EmbedSqlSession<MockTiKvClient>), String> {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default()).map_err(|e| e.to_string())?);
-  let (tenant_meta, db_meta, admin_role) = engine
-    .seed(tenant, "main_db", "admin", TimeoutCeiling::default())
+  let (org_meta, db_meta, admin_role) = engine
+    .seed(org, "main_db", "admin", TimeoutCeiling::default())
     .await
     .map_err(|e| e.to_string())?;
   let f = Fixture {
     engine,
-    tenant_id: tenant_meta.tenant_id,
+    org_id: org_meta.org_id,
     db_id: db_meta.db_id,
-    tenant: tenant_meta,
+    org: org_meta,
     database: db_meta,
     admin_role,
   };
@@ -65,15 +65,15 @@ async fn fixture(tenant: &str) -> Result<(Fixture, EmbedSqlSession<MockTiKvClien
   Ok((f, admin))
 }
 
-fn login_req<'a>(role: &'a str, tenant: &'a str) -> EngineLoginReq<'a> {
+fn login_req<'a>(role: &'a str, org: &'a str) -> EngineLoginReq<'a> {
   EngineLoginReq {
     engine: EngineKind::Pg,
     role_name: role,
     database_name: "main_db",
-    tenant_hint: Some(tenant),
+    org_hint: Some(org),
     sni_host: None,
     is_tls: false,
-    default_tenant: Some(tenant),
+    default_org: Some(org),
   }
 }
 
@@ -173,7 +173,7 @@ fn template_clone_keeps_routine_owner_and_acl() -> TestResult {
     f.engine
       .create_role_budget(
         CreateRoleSpec {
-          tenant_id: f.tenant_id,
+          org_id: f.org_id,
           allowed_db_id: None,
           name: "low_u",
           scope: RoleScope::DatabaseScoped,
@@ -192,12 +192,12 @@ fn template_clone_keeps_routine_owner_and_acl() -> TestResult {
     let other_role = make_role(&f, "other_u").await?;
     let tpl = f
       .engine
-      .create_database(f.tenant_id, "tpl_r", f.admin_role.role_id)
+      .create_database(f.org_id, "tpl_r", f.admin_role.role_id)
       .await
       .map_err(|err| err.to_string())?;
     let mut tpl_admin = EmbedSqlSession::new(
       Rc::clone(&f.engine),
-      auth_lookup(f.tenant.clone(), tpl.clone(), f.admin_role.clone()).identity,
+      auth_lookup(f.org.clone(), tpl.clone(), f.admin_role.clone()).identity,
     );
     exec_all(
       &mut tpl_admin,
@@ -224,7 +224,7 @@ fn template_clone_keeps_routine_owner_and_acl() -> TestResult {
       .engine
       .probe()
       .kv
-      .list_database_li(f.tenant_id, TimeoutBudget::empty())
+      .list_database_li(f.org_id, TimeoutBudget::empty())
       .await
       .map_err(|err| err.to_string())?
       .into_iter()
@@ -232,11 +232,11 @@ fn template_clone_keeps_routine_owner_and_acl() -> TestResult {
       .ok_or("missing cloned dst_r")?;
     let mut dst_exec = EmbedSqlSession::new(
       Rc::clone(&f.engine),
-      auth_lookup(f.tenant.clone(), dst.clone(), exec_role).identity,
+      auth_lookup(f.org.clone(), dst.clone(), exec_role).identity,
     );
     let mut dst_other = EmbedSqlSession::new(
       Rc::clone(&f.engine),
-      auth_lookup(f.tenant.clone(), dst.clone(), other_role).identity,
+      auth_lookup(f.org.clone(), dst.clone(), other_role).identity,
     );
     assert_eq!(
       cell_str(&mut dst_exec, "SELECT low_fn();").await?,
@@ -272,8 +272,8 @@ fn missing_role_login_is_denied_with_28000() -> TestResult {
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(async {
     let (f, mut admin) = fixture("auth_enum").await?;
-    let auth = PgTenantAuth::new(Rc::clone(&f.engine), 0, Some("auth_enum"))
-      .map_err(|err| err.to_string())?;
+    let auth =
+      PgOrgAuth::new(Rc::clone(&f.engine), 0, Some("auth_enum")).map_err(|err| err.to_string())?;
     let abort = AbortSource::new();
     let token = abort.token();
 
@@ -301,12 +301,12 @@ fn missing_role_login_is_denied_with_28000() -> TestResult {
 
     let err = auth
       .resolve_auth(
-        &login_req("admin", "ghost_tenant"),
+        &login_req("admin", "ghost_org"),
         TimeoutBudget::empty(),
         &token,
       )
       .await
-      .expect_err("an unknown tenant keeps the precise authorization failure");
+      .expect_err("an unknown org keeps the precise authorization failure");
     assert_eq!(err.sqlstate(), "28000");
 
     Ok::<(), String>(())

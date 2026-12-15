@@ -1,7 +1,7 @@
 //! `ACL SETUSER` and `ACL SETROLE` clause application.
 
 use anydb_base::AuthCredential;
-use anydb_tenant::{ConnLeaseStore, TenantLoader};
+use anydb_org::{ConnLeaseStore, OrgLoader};
 use hipstr::LocalHipStr;
 
 use super::{AclRoleRecord, AclUserRecord, ValkeyAuth, sha256};
@@ -16,9 +16,9 @@ use crate::{
 ///
 /// Returns [`Error::Protocol`] for a malformed clause, an unknown role or an
 /// invalid password hash.
-pub(crate) fn apply_user_clause_li<L: TenantLoader, S: ConnLeaseStore>(
+pub(crate) fn apply_user_clause_li<L: OrgLoader, S: ConnLeaseStore>(
   auth: &ValkeyAuth<L, S>,
-  tenant_name: &str,
+  org_name: &str,
   record: &mut AclUserRecord,
   clause_li: &[Vec<u8>],
 ) -> Result<()> {
@@ -45,7 +45,7 @@ pub(crate) fn apply_user_clause_li<L: TenantLoader, S: ConnLeaseStore>(
     } else if clause.eq_ignore_ascii_case(b"resetroles") {
       record.role_name_li.clear();
     } else if let Some(spec) = strip_ascii_prefix_ignore_case(&clause, b"role=") {
-      record.role_name_li = resolve_role_li(auth, tenant_name, spec)?;
+      record.role_name_li = resolve_role_li(auth, org_name, spec)?;
     } else if let Some(password) = clause.strip_prefix(b">") {
       add_verifier(record, AuthCredential::ValkeySha256(sha256(password)));
     } else if let Some(password) = clause.strip_prefix(b"<") {
@@ -120,9 +120,9 @@ fn remove_verifier(record: &mut AclUserRecord, verifier: &AuthCredential) -> Res
 }
 
 /// Resolves a comma-separated role list, rejecting unknown or empty names.
-fn resolve_role_li<L: TenantLoader, S: ConnLeaseStore>(
+fn resolve_role_li<L: OrgLoader, S: ConnLeaseStore>(
   auth: &ValkeyAuth<L, S>,
-  tenant_name: &str,
+  org_name: &str,
   spec: &[u8],
 ) -> Result<Vec<LocalHipStr<'static>>> {
   if spec.is_empty() || spec.first() == Some(&b',') || spec.last() == Some(&b',') {
@@ -131,7 +131,7 @@ fn resolve_role_li<L: TenantLoader, S: ConnLeaseStore>(
   let mut role_name_li = Vec::new();
   for name in spec.split(|byte| *byte == b',') {
     let name = role_name_validate(name)?;
-    if auth.role(tenant_name, name).is_none() {
+    if auth.role(org_name, name).is_none() {
       return Err(Error::Protocol("unknown ACL role"));
     }
     if !role_name_li

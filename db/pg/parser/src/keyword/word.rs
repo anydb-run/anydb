@@ -716,8 +716,8 @@ pub const EVENT: &str = "event";
 pub const ALSO: &str = "also";
 /// `tables` keyword.
 pub const TABLES: &str = "tables";
-/// `tenant` (anydb extension, a soft keyword).
-pub const TENANT: &str = "tenant";
+/// `org` (anydb extension, a soft keyword).
+pub const ORG: &str = "org";
 /// `use` (anydb extension, a soft keyword).
 pub const USE: &str = "use";
 /// `plans` keyword.

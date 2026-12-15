@@ -6,8 +6,8 @@
 //! [`anydb_sql_dialect::SysViewProviderSpi`] implementation, and
 //! [`DictCatalog`] so the executor renders virtual rows on demand.
 //!
-//! Every scan is clamped to the caller's tenant, account, host and privileges:
-//! no per-tenant catalog copy table exists.
+//! Every scan is clamped to the caller's org, account, host and privileges:
+//! no per-org catalog copy table exists.
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 

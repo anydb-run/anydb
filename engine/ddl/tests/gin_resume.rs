@@ -4,7 +4,7 @@ use core::{cell::Cell, fmt};
 use std::{cell::RefCell, io::Error as IoError, rc::Rc};
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TenantId, TierPolicy,
+  ColId, DatabaseId, IndexId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
   TimeoutBudget, TimeoutKind, next_key,
 };
 use anydb_catalog::{
@@ -94,9 +94,9 @@ async fn begin(cluster: &MockCluster) -> Result<SqlTxn<MockTiKvClient>, TestErro
   )
 }
 
-fn table_meta(tenant: u64, table_id: u64, phys: i64) -> TableMeta {
+fn table_meta(org: u64, table_id: u64, phys: i64) -> TableMeta {
   TableMeta {
-    tenant_id: TenantId::new(tenant),
+    org_id: OrgId::new(org),
     db_id: DatabaseId::new(DB_ID),
     schema_id: SchemaId::new(SCHEMA_ID),
     table_id: TableId::new(table_id),
@@ -124,14 +124,12 @@ fn table_meta(tenant: u64, table_id: u64, phys: i64) -> TableMeta {
   }
 }
 
-async fn seed_parent(cluster: &MockCluster, tenant: u64) -> TestResult {
+async fn seed_parent(cluster: &MockCluster, org: u64) -> TestResult {
   let catalog = Catalog::new(backend(cluster)?)?;
   let budget = TimeoutBudget::empty();
+  catalog.put_raw(&db_key(org, DB_ID), b"db", budget).await?;
   catalog
-    .put_raw(&db_key(tenant, DB_ID), b"db", budget)
-    .await?;
-  catalog
-    .put_raw(&schema_key(tenant, DB_ID, SCHEMA_ID), b"schema", budget)
+    .put_raw(&schema_key(org, DB_ID, SCHEMA_ID), b"schema", budget)
     .await?;
   Ok(())
 }
@@ -298,7 +296,7 @@ fn a_crash_after_committed_pages_resumes_from_the_durable_cursor() -> TestResult
       .err()
       .ok_or("the aborted build must fail")?;
     assert!(matches!(err, Error::Timeout(_)));
-    let shard = executor.queue().shard_of(meta.tenant_id.get());
+    let shard = executor.queue().shard_of(meta.org_id.get());
     let history = executor
       .queue()
       .history(shard, TimeoutBudget::empty())

@@ -2,7 +2,7 @@
 
 use core::{cell::Cell, future::Future};
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_queue::{QueueCfg, ValkeyQueue};
 use anydb_valkey_store::{
@@ -27,8 +27,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   })
 }
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn db() -> DatabaseId {
@@ -54,14 +54,14 @@ fn setup() -> (ValkeyQueue<MockTiKvClient>, MockCluster, ValkeyKeyspace) {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster.clone(), codec);
-  let queue = ValkeyQueue::new(client, keyspace.clone(), tenant(), db(), cfg)
+  let queue = ValkeyQueue::new(client, keyspace.clone(), org(), db(), cfg)
     .unwrap()
     .with_clock(now_ms);
   (queue, cluster, keyspace)
 }
 
 fn meta_of(cluster: &MockCluster, keyspace: &ValkeyKeyspace, key: &[u8]) -> ValkeyMeta {
-  let physical = keyspace.pack(&meta_key(tenant(), phys(), key));
+  let physical = keyspace.pack(&meta_key(org(), phys(), key));
   let raw = cluster
     .get_value(&physical, cluster.tso_one())
     .expect("missing meta row");

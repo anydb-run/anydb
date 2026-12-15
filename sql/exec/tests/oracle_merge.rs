@@ -14,7 +14,7 @@ use anydb_exec::{
 };
 use anydb_index::Handle;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_plan::{OFFLINE_DB_ID, OFFLINE_TENANT_ID};
+use anydb_plan::{OFFLINE_DB_ID, OFFLINE_ORG_ID};
 use anydb_sql_dialect::{NoSysView, OracleDialect};
 use anydb_sql_ir::MergeMatch;
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
@@ -31,7 +31,7 @@ const SCHEMA_ID: SchemaId = SchemaId::new(2);
 
 fn table_meta() -> TableMeta {
   TableMeta {
-    tenant_id: OFFLINE_TENANT_ID,
+    org_id: OFFLINE_ORG_ID,
     db_id: OFFLINE_DB_ID,
     schema_id: SCHEMA_ID,
     table_id: TableId::new(19),

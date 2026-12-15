@@ -6,7 +6,7 @@ use core::{
 };
 use std::time::Duration;
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_queue::{Error, QueueCfg, ValkeyQueue};
 use anydb_valkey_store::{
@@ -53,8 +53,8 @@ async fn yield_once() {
   YieldOnce(false).await;
 }
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn db() -> DatabaseId {
@@ -70,15 +70,9 @@ fn setup() -> (ValkeyQueue<MockTiKvClient>, MockCluster, ValkeyKeyspace) {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster.clone(), codec);
-  let queue = ValkeyQueue::new(
-    client,
-    keyspace.clone(),
-    tenant(),
-    db(),
-    QueueCfg::default(),
-  )
-  .unwrap()
-  .with_clock(now_ms);
+  let queue = ValkeyQueue::new(client, keyspace.clone(), org(), db(), QueueCfg::default())
+    .unwrap()
+    .with_clock(now_ms);
   (queue, cluster, keyspace)
 }
 
@@ -97,13 +91,13 @@ fn item(score: f64, member: &str) -> ZItem {
 fn store_for(cluster: &MockCluster, keyspace: &ValkeyKeyspace) -> ValkeyStore<MockTiKvClient> {
   let codec = cluster.codec("anydb").unwrap();
   let client = MockTiKvClient::new(cluster.clone(), codec);
-  ValkeyStore::new(client, keyspace.clone(), tenant(), db())
+  ValkeyStore::new(client, keyspace.clone(), org(), db())
     .unwrap()
     .with_clock(now_ms)
 }
 
 fn meta_of(cluster: &MockCluster, keyspace: &ValkeyKeyspace, key: &[u8]) -> ValkeyMeta {
-  let physical = keyspace.pack(&meta_key(tenant(), phys(), key));
+  let physical = keyspace.pack(&meta_key(org(), phys(), key));
   let raw = cluster.get_value(&physical, cluster.tso_one()).unwrap();
   decode_meta(&raw).unwrap()
 }
@@ -153,7 +147,7 @@ fn large_sorted_set_promotes_to_external_rows() {
     .map(|idx| (f64::from(idx), v(&format!("m{idx}"))))
     .collect();
   assert_eq!(block_on(queue.zadd(b"z", &pair_li)).unwrap(), 100);
-  let physical = keyspace.pack(&meta_key(tenant(), phys(), b"z"));
+  let physical = keyspace.pack(&meta_key(org(), phys(), b"z"));
   let raw = cluster.get_value(&physical, cluster.tso_one()).unwrap();
   let meta = decode_meta(&raw).unwrap();
   assert_eq!(meta.encoding_tag(), 1);

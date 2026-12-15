@@ -3,7 +3,7 @@
 use core::{marker::PhantomData, result::Result as CoreResult};
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{DatabaseId, EffectiveTimeout, RoleId, TenantId, TimeoutCfg};
+use anydb_base::{DatabaseId, EffectiveTimeout, OrgId, RoleId, TimeoutCfg};
 use anydb_engine_spi::SessionIdentity;
 use anydb_kv::{KvClient, TiKvClient};
 use anydb_pg_proto::{CopyOutStep, ExecOutput, PgResult, SqlSessionSpi, TransactionStatus};
@@ -92,10 +92,10 @@ impl<B: KvClient> SessionHandle<B> {
     self.session.effective_timeout()
   }
 
-  /// Tenant currently selected.
+  /// Org currently selected.
   #[inline]
-  pub const fn tenant_id(&self) -> TenantId {
-    self.session.auth().tenant_id
+  pub const fn org_id(&self) -> OrgId {
+    self.session.auth().org_id
   }
 
   /// Database currently selected.

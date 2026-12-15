@@ -128,8 +128,8 @@ impl SnapshotRecord {
 
 /// Catalog key of one exported snapshot.
 #[inline]
-pub fn snapshot_key(tenant_id: u64, db_id: u64, name: &str) -> Vec<u8> {
-  repl_snapshot_key(tenant_id, db_id, slot_id(name))
+pub fn snapshot_key(org_id: u64, db_id: u64, name: &str) -> Vec<u8> {
+  repl_snapshot_key(org_id, db_id, slot_id(name))
 }
 
 /// Largest UTF-8 character boundary at or below `u16::MAX`.

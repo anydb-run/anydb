@@ -5,7 +5,7 @@ use core::{
   task::{Context, Poll, Waker},
 };
 
-use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget};
 use anydb_kv::{KvError, TiKvTxn, TxnCfg};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_queue::{Error, QueueCfg, ValkeyQueue};
@@ -29,8 +29,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   }
 }
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn db() -> DatabaseId {
@@ -51,7 +51,7 @@ fn setup() -> Fixture {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster.clone(), codec);
-  let queue = ValkeyQueue::new(client, keyspace, tenant(), db(), QueueCfg::default())
+  let queue = ValkeyQueue::new(client, keyspace, org(), db(), QueueCfg::default())
     .unwrap()
     .with_clock(now_ms);
   Fixture { queue, cluster }
@@ -81,7 +81,7 @@ fn same_chunk_rotation_conflicts_with_an_in_flight_del() {
     item_li.to_vec()
   );
 
-  let meta = meta_key(tenant(), phys(), b"l");
+  let meta = meta_key(org(), phys(), b"l");
   let mut del_txn = optimistic_txn(&fixture);
   del_txn.ensure_primary(&meta);
   block_on(del_txn.lock(&[meta], true)).unwrap();

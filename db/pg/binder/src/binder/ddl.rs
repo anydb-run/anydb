@@ -1,4 +1,4 @@
-//! Tenant, replication and `EXPLAIN` binding.
+//! Org, replication and `EXPLAIN` binding.
 
 use anydb_base::SqlType;
 use anydb_parser::{
@@ -20,8 +20,8 @@ impl<C: CatalogView> Binder<'_, C> {
     create: &CreateStmt,
   ) -> Result<(PlanId, Vec<OutCol>)> {
     let (kind, name, relation_name_li) = match &create.object {
-      CreateObject::Tenant(def) => (
-        DdlKind::CreateTenant,
+      CreateObject::Org(def) => (
+        DdlKind::CreateOrg,
         name_text(arena, def.name).join("."),
         Vec::new(),
       ),
@@ -62,7 +62,7 @@ impl<C: CatalogView> Binder<'_, C> {
     alter: &AlterStmt,
   ) -> Result<(PlanId, Vec<OutCol>)> {
     let (kind, name_li, relation_name_li) = match &alter.object {
-      AlterObject::Tenant(def) => (DdlKind::AlterTenant, name_text(arena, def.name), Vec::new()),
+      AlterObject::Org(def) => (DdlKind::AlterOrg, name_text(arena, def.name), Vec::new()),
       AlterObject::Publication(def) => {
         let relation_name_li = self.validate_publication(arena, def.table_li, def.schema_li)?;
         (
@@ -106,7 +106,7 @@ impl<C: CatalogView> Binder<'_, C> {
     drop: &DropStmt,
   ) -> Result<(PlanId, Vec<OutCol>)> {
     let kind = match drop.kind {
-      DropKind::Tenant => DdlKind::DropTenant,
+      DropKind::Org => DdlKind::DropOrg,
       DropKind::Publication => DdlKind::DropPublication,
       DropKind::Subscription => DdlKind::DropSubscription,
       DropKind::Extension => DdlKind::DropExtension,

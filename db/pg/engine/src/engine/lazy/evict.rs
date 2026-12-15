@@ -5,22 +5,22 @@ use anydb_plugin_spi::PluginScope;
 use super::*;
 
 impl<B: KvClient> EngineCtx<B> {
-  /// Active plugin generation of `(tenant_id, db_id)` observed in `db_state`.
+  /// Active plugin generation of `(org_id, db_id)` observed in `db_state`.
   #[inline]
-  pub fn db_plugin_gen(&self, tenant_id: TenantId, db_id: DatabaseId) -> u64 {
+  pub fn db_plugin_gen(&self, org_id: OrgId, db_id: DatabaseId) -> u64 {
     self
       .inval
       .db_state
       .borrow()
-      .get(&(tenant_id, db_id))
+      .get(&(org_id, db_id))
       .and_then(|state| state.evicted_inv_gen)
       .unwrap_or(0)
   }
 
-  /// Builds the [`PluginScope`] carrying the current generation of `(tenant_id, db_id)`.
+  /// Builds the [`PluginScope`] carrying the current generation of `(org_id, db_id)`.
   #[inline]
-  pub fn plugin_scope(&self, tenant_id: TenantId, db_id: DatabaseId) -> PluginScope {
-    PluginScope::with_gen(tenant_id, db_id, self.db_plugin_gen(tenant_id, db_id))
+  pub fn plugin_scope(&self, org_id: OrgId, db_id: DatabaseId) -> PluginScope {
+    PluginScope::with_gen(org_id, db_id, self.db_plugin_gen(org_id, db_id))
   }
   /// Marks one database stale after a non-drop invalidation.
   ///
@@ -39,111 +39,91 @@ impl<B: KvClient> EngineCtx<B> {
   /// snapshot and replace the resident view atomically.
   pub fn mark_db_stale(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     new_epoch: u64,
     drop_autoid: Option<TableId>,
   ) -> u64 {
     let epoch = {
       let mut state = self.inval.db_state.borrow_mut();
-      let entry = state.entry((tenant_id, db_id)).or_default();
+      let entry = state.entry((org_id, db_id)).or_default();
       entry.inv_gen = entry.inv_gen.saturating_add(1);
       entry.epoch = entry.epoch.saturating_add(1).max(new_epoch);
       entry.loaded = false;
       entry.epoch
     };
-    self.sync_executor_epoch(tenant_id, db_id, epoch);
+    self.sync_executor_epoch(org_id, db_id, epoch);
     if let Some(table_id) = drop_autoid {
       self
         .catalog
         .auto_id
         .0
-        .invalidate_table(tenant_id.get(), db_id.get(), table_id.get());
+        .invalidate_table(org_id.get(), db_id.get(), table_id.get());
       let _ = self
         .catalog
         .sys_id
-        .invalidate_table(tenant_id.get(), db_id.get(), table_id.get());
+        .invalidate_table(org_id.get(), db_id.get(), table_id.get());
     }
     self.cluster.lock_wake.signal();
     epoch
   }
 
   /// Evicts one database at storage timestamp `drop_ts` and fences older reads.
-  pub(crate) fn evict_db_scope_at(&self, tenant_id: TenantId, db_id: DatabaseId, drop_ts: Tso) {
-    self.evict_db_scope_inner(tenant_id, db_id, drop_ts, false);
+  pub(crate) fn evict_db_scope_at(&self, org_id: OrgId, db_id: DatabaseId, drop_ts: Tso) {
+    self.evict_db_scope_inner(org_id, db_id, drop_ts, false);
   }
 
-  /// Evicts any resident generation of `(tenant_id, db_id)` before a same-name
+  /// Evicts any resident generation of `(org_id, db_id)` before a same-name
   /// database is created again.
   ///
   /// A remote `DROP DATABASE` whose CDC event has not reached this core yet
   /// leaves the previous generation in the local directory. The descriptors and
   /// module state of that generation must not leak into the recreated database,
   /// while `exist_ts` is preserved so the delayed drop stays causally older.
-  pub(crate) fn evict_stale_db_gen(&self, tenant_id: TenantId, db_id: DatabaseId) {
+  pub(crate) fn evict_stale_db_gen(&self, org_id: OrgId, db_id: DatabaseId) {
     // A recreated database must not inherit a cached descriptor, name hint or
     // resident object of the previous generation, even when the local
     // directory never observed that generation. The eviction always runs, so
     // the L1 cache is cleared as well, while `exist_ts` is preserved so the
     // delayed drop stays causally older than the recreation.
-    self.evict_db_scope_inner(tenant_id, db_id, Tso::ZERO, true);
+    self.evict_db_scope_inner(org_id, db_id, Tso::ZERO, true);
   }
 
   /// Evicts one database from every per-core cache and marks it cold.
-  fn evict_db_scope_inner(
-    &self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    drop_ts: Tso,
-    keep_exist: bool,
-  ) {
+  fn evict_db_scope_inner(&self, org_id: OrgId, db_id: DatabaseId, drop_ts: Tso, keep_exist: bool) {
     // The L1 table cache and its name hints still hold descriptors of the
     // evicted generation; a recreated database must start from empty state.
-    self
-      .catalog
-      .kv
-      .cache()
-      .remove_db(tenant_id.get(), db_id.get());
-    let table_id_li = self.catalog.dir.borrow().table_id_li(tenant_id, db_id);
-    self.catalog.dir.borrow_mut().evict_db(tenant_id, db_id);
-    self.catalog.acl.borrow_mut().clear_db(tenant_id, db_id);
-    self.invalidate_pg_db_cache(tenant_id, db_id);
+    self.catalog.kv.cache().remove_db(org_id.get(), db_id.get());
+    let table_id_li = self.catalog.dir.borrow().table_id_li(org_id, db_id);
+    self.catalog.dir.borrow_mut().evict_db(org_id, db_id);
+    self.catalog.acl.borrow_mut().clear_db(org_id, db_id);
+    self.invalidate_pg_db_cache(org_id, db_id);
     {
       let mut store = self.catalog.table_store.borrow_mut();
       for table_id in &table_id_li {
         store.remove(table_id);
       }
     }
-    self
-      .catalog
-      .sequence
-      .borrow_mut()
-      .clear_db(tenant_id, db_id);
-    self.tier2.evict_db_scope(tenant_id, db_id);
+    self.catalog.sequence.borrow_mut().clear_db(org_id, db_id);
+    self.tier2.evict_db_scope(org_id, db_id);
     for table_id in &table_id_li {
-      self.tier2.evict_table(tenant_id, db_id, table_id.get());
+      self.tier2.evict_table(org_id, db_id, table_id.get());
     }
     {
       // An empty restore removes both extensions and C handlers of the scope.
       let mut reg = self.plugin.reg.borrow_mut();
-      self
-        .plugin
-        .host
-        .clear_db_ext_scope(tenant_id, db_id, &mut reg);
+      self.plugin.host.clear_db_ext_scope(org_id, db_id, &mut reg);
     }
     self
       .catalog
       .auto_id
       .0
-      .invalidate_db(tenant_id.get(), db_id.get());
-    let _ = self
-      .catalog
-      .sys_id
-      .invalidate_db(tenant_id.get(), db_id.get());
+      .invalidate_db(org_id.get(), db_id.get());
+    let _ = self.catalog.sys_id.invalidate_db(org_id.get(), db_id.get());
     let next_plugin_gen = {
       let mut state = self.inval.db_state.borrow_mut();
-      let prev_existed = state.contains_key(&(tenant_id, db_id));
-      let entry = state.entry((tenant_id, db_id)).or_default();
+      let prev_existed = state.contains_key(&(org_id, db_id));
+      let entry = state.entry((org_id, db_id)).or_default();
       entry.inv_gen = entry.inv_gen.saturating_add(1);
       // Keep the initial generation at 0 on a cold database; bump
       // `evicted_inv_gen` whenever a resident or prior scope is dropped/evicted.
@@ -164,14 +144,14 @@ impl<B: KvClient> EngineCtx<B> {
     self
       .plugin
       .host
-      .set_db_gen(tenant_id, db_id, next_plugin_gen);
+      .set_db_gen(org_id, db_id, next_plugin_gen);
     self.trim_db_tombstone();
   }
 
   /// Whether a known `DatabaseDropped` tombstone at or after `read_ts` fences this scope.
   pub(crate) fn is_db_dropped_at_or_after(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     read_ts: Tso,
   ) -> bool {
@@ -179,7 +159,7 @@ impl<B: KvClient> EngineCtx<B> {
       .inval
       .db_state
       .borrow()
-      .get(&(tenant_id, db_id))
+      .get(&(org_id, db_id))
       .is_some_and(|state| state.dropped_ts != Tso::ZERO && read_ts <= state.dropped_ts)
   }
 

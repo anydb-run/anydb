@@ -1,29 +1,27 @@
-//! Tenant snapshots and credential material shared by the wire tests.
+//! Org snapshots and credential material shared by the wire tests.
 
-use anydb_base::{AuthCredential, EngineKind, RoleId, RoleScope, TenantId, TimeoutCeiling, Tso};
+use anydb_base::{AuthCredential, EngineKind, OrgId, RoleId, RoleScope, TimeoutCeiling, Tso};
 use anydb_mariadb_proto::{AuthPlugin, sha1_digest, sha256_digest};
-use anydb_tenant::{
-  AclRecord, EnabledEngineSet, EngineAllocation, TenantMeta, TenantRole, TenantSnapshot,
-};
+use anydb_org::{AclRecord, EnabledEngineSet, EngineAllocation, OrgMeta, OrgRole, OrgSnapshot};
 use hipstr::LocalHipStr;
 use rcgen::{KeyPair, PKCS_ED25519, SigningKey};
 
-/// Login tenant of the test catalog.
-pub const TENANT: &str = "acme";
+/// Login org of the test catalog.
+pub const ORG: &str = "acme";
 /// Login role of the test catalog.
 pub const USER: &str = "alice";
 /// Database selected by every test login.
 pub const DATABASE: &str = "appdb";
 /// Plain password behind every password verifier.
 pub const PASSWORD: &str = "secret";
-/// Tenant identifier of the test catalog.
-pub const TENANT_ID: u64 = 1;
+/// Org identifier of the test catalog.
+pub const ORG_ID: u64 = 1;
 /// Role identifier of the test account.
 pub const ROLE_ID: u64 = 7;
 
 /// One test account with its stored verifier and optional Ed25519 signer.
 pub struct Identity {
-  /// Verifier stored in `SYS_TENANT_ROLE`.
+  /// Verifier stored in `SYS_ORG_ROLE`.
   pub credential: AuthCredential,
   /// Plugin the verifier requires.
   pub plugin: AuthPlugin,
@@ -78,31 +76,31 @@ impl Identity {
   }
 }
 
-/// Builds one tenant snapshot with no host ACL restriction.
-pub fn snapshot(identity: &Identity) -> TenantSnapshot {
+/// Builds one org snapshot with no host ACL restriction.
+pub fn snapshot(identity: &Identity) -> OrgSnapshot {
   snapshot_with_acl(identity, &[])
 }
 
-/// Builds one tenant snapshot restricted to the given host patterns.
-pub fn snapshot_with_acl(identity: &Identity, pattern_li: &[&str]) -> TenantSnapshot {
+/// Builds one org snapshot restricted to the given host patterns.
+pub fn snapshot_with_acl(identity: &Identity, pattern_li: &[&str]) -> OrgSnapshot {
   snapshot_with_statement(identity, pattern_li, 0)
 }
 
-/// Builds one tenant snapshot with an explicit tenant statement ceiling.
+/// Builds one org snapshot with an explicit org statement ceiling.
 pub fn snapshot_with_statement(
   identity: &Identity,
   pattern_li: &[&str],
   statement_ms: u64,
-) -> TenantSnapshot {
+) -> OrgSnapshot {
   snapshot_with_policy(identity, pattern_li, statement_ms, 0)
 }
 
-/// Builds one tenant snapshot with an explicit connection cap.
-pub fn snapshot_with_limit(identity: &Identity, max_conn: u32) -> TenantSnapshot {
+/// Builds one org snapshot with an explicit connection cap.
+pub fn snapshot_with_limit(identity: &Identity, max_conn: u32) -> OrgSnapshot {
   snapshot_with_policy(identity, &[], 0, max_conn)
 }
 
-/// Builds one tenant snapshot with explicit role and per-host ACL credentials.
+/// Builds one org snapshot with explicit role and per-host ACL credentials.
 ///
 /// This models an account whose password is disabled at the role level and a
 /// per-host record that supplies its own verifier, including a plugin that
@@ -112,13 +110,13 @@ pub fn snapshot_with_credentials(
   role_credential: AuthCredential,
   pattern: &str,
   acl_credential: AuthCredential,
-) -> TenantSnapshot {
+) -> OrgSnapshot {
   let mut snapshot = snapshot_with_policy(identity, &[], 0, 0);
   if let Some(role) = snapshot.role_li.first_mut() {
     role.credential = role_credential;
   }
   snapshot.acl_li = vec![AclRecord {
-    tenant_id: TenantId::new(TENANT_ID),
+    org_id: OrgId::new(ORG_ID),
     engine: EngineKind::MariaDb,
     role_id: RoleId::new(ROLE_ID),
     pattern: LocalHipStr::from(pattern),
@@ -128,34 +126,31 @@ pub fn snapshot_with_credentials(
   snapshot
 }
 
-/// Builds one tenant snapshot with several roles sharing one credential.
+/// Builds one org snapshot with several roles sharing one credential.
 ///
 /// The tuple is `(user, role_id, scope)`. Every role uses the supplied
 /// identity verifier, so a test can log in as an administrator and a
-/// least-privilege account of the same tenant.
-pub fn snapshot_with_roles(
-  identity: &Identity,
-  role_li: &[(&str, u64, RoleScope)],
-) -> TenantSnapshot {
-  let tenant_id = TenantId::new(TENANT_ID);
+/// least-privilege account of the same org.
+pub fn snapshot_with_roles(identity: &Identity, role_li: &[(&str, u64, RoleScope)]) -> OrgSnapshot {
+  let org_id = OrgId::new(ORG_ID);
   let mut enabled = EnabledEngineSet::NONE;
   enabled.insert(EngineKind::MariaDb);
-  TenantSnapshot {
-    meta: TenantMeta {
-      tenant_id,
-      name: LocalHipStr::from(TENANT),
+  OrgSnapshot {
+    meta: OrgMeta {
+      org_id,
+      name: LocalHipStr::from(ORG),
       timeout_ceiling: TimeoutCeiling::default(),
       max_conn: 0,
       require_tls: false,
       enabled_engine_set: enabled,
     },
     commit_ts: Tso::ZERO,
-    allocation_li: vec![EngineAllocation::new(tenant_id, EngineKind::MariaDb, 7, 0)],
+    allocation_li: vec![EngineAllocation::new(org_id, EngineKind::MariaDb, 7, 0)],
     role_li: role_li
       .iter()
-      .map(|(user, role_id, scope)| TenantRole {
+      .map(|(user, role_id, scope)| OrgRole {
         user_id: None,
-        tenant_id,
+        org_id,
         role_id: RoleId::new(*role_id),
         engine: EngineKind::MariaDb,
         pg_oid: 0,
@@ -178,21 +173,21 @@ pub fn snapshot_with_roles(
   }
 }
 
-/// Builds one tenant snapshot from its policy fields.
+/// Builds one org snapshot from its policy fields.
 fn snapshot_with_policy(
   identity: &Identity,
   pattern_li: &[&str],
   statement_ms: u64,
   max_conn: u32,
-) -> TenantSnapshot {
-  let tenant_id = TenantId::new(TENANT_ID);
+) -> OrgSnapshot {
+  let org_id = OrgId::new(ORG_ID);
   let role_id = RoleId::new(ROLE_ID);
   let mut enabled = EnabledEngineSet::NONE;
   enabled.insert(EngineKind::MariaDb);
-  TenantSnapshot {
-    meta: TenantMeta {
-      tenant_id,
-      name: LocalHipStr::from(TENANT),
+  OrgSnapshot {
+    meta: OrgMeta {
+      org_id,
+      name: LocalHipStr::from(ORG),
       timeout_ceiling: TimeoutCeiling {
         statement_ms,
         ..TimeoutCeiling::default()
@@ -202,10 +197,10 @@ fn snapshot_with_policy(
       enabled_engine_set: enabled,
     },
     commit_ts: Tso::ZERO,
-    allocation_li: vec![EngineAllocation::new(tenant_id, EngineKind::MariaDb, 7, 0)],
-    role_li: vec![TenantRole {
+    allocation_li: vec![EngineAllocation::new(org_id, EngineKind::MariaDb, 7, 0)],
+    role_li: vec![OrgRole {
       user_id: None,
-      tenant_id,
+      org_id,
       role_id,
       engine: EngineKind::MariaDb,
       pg_oid: 0,
@@ -225,7 +220,7 @@ fn snapshot_with_policy(
     acl_li: pattern_li
       .iter()
       .map(|pattern| AclRecord {
-        tenant_id,
+        org_id,
         engine: EngineKind::MariaDb,
         role_id,
         pattern: LocalHipStr::from(*pattern),
@@ -237,33 +232,33 @@ fn snapshot_with_policy(
   }
 }
 
-/// Builds one tenant snapshot with an explicit tenant, account and role scope.
+/// Builds one org snapshot with an explicit org, account and role scope.
 pub fn snapshot_for(
   identity: &Identity,
-  tenant_id: u64,
-  tenant_name: &str,
+  org_id: u64,
+  org_name: &str,
   user: &str,
   role_id: u64,
   scope: RoleScope,
-) -> TenantSnapshot {
-  let tenant_id = TenantId::new(tenant_id);
+) -> OrgSnapshot {
+  let org_id = OrgId::new(org_id);
   let role_id = RoleId::new(role_id);
   let mut enabled = EnabledEngineSet::NONE;
   enabled.insert(EngineKind::MariaDb);
-  TenantSnapshot {
-    meta: TenantMeta {
-      tenant_id,
-      name: LocalHipStr::from(tenant_name),
+  OrgSnapshot {
+    meta: OrgMeta {
+      org_id,
+      name: LocalHipStr::from(org_name),
       timeout_ceiling: TimeoutCeiling::default(),
       max_conn: 0,
       require_tls: false,
       enabled_engine_set: enabled,
     },
     commit_ts: Tso::ZERO,
-    allocation_li: vec![EngineAllocation::new(tenant_id, EngineKind::MariaDb, 7, 0)],
-    role_li: vec![TenantRole {
+    allocation_li: vec![EngineAllocation::new(org_id, EngineKind::MariaDb, 7, 0)],
+    role_li: vec![OrgRole {
       user_id: None,
-      tenant_id,
+      org_id,
       role_id,
       engine: EngineKind::MariaDb,
       pg_oid: 0,

@@ -6,7 +6,7 @@
 
 mod common;
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_fts_core::TsConfig;
 use anydb_kv_mock::MockTiKvClient;
 use anydb_valkey_search::{Error, IndexSchema, SearchEngine};
@@ -26,7 +26,7 @@ fn store(fixture: &Fixture, logical_db_id: u64) -> ValkeyStore<MockTiKvClient> {
   ValkeyStore::new(
     fixture.client(),
     fixture.keyspace.clone(),
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(logical_db_id),
   )
   .unwrap()
@@ -35,7 +35,7 @@ fn store(fixture: &Fixture, logical_db_id: u64) -> ValkeyStore<MockTiKvClient> {
 #[test]
 fn search_writes_avoid_the_database_map_shared_lock() {
   let fixture = Fixture::new();
-  let engine = fixture.engine_at(TenantId::new(1), 5, PhysDb::identity(5), 1);
+  let engine = fixture.engine_at(OrgId::new(1), 5, PhysDb::identity(5), 1);
   block_on(engine.create_index(schema("idx"))).unwrap();
   // The fence stages no mutation, so the definition transaction keeps the
   // one-phase commit fast path instead of the two-phase commit a lock forces.
@@ -45,7 +45,7 @@ fn search_writes_avoid_the_database_map_shared_lock() {
 #[test]
 fn stale_engine_write_is_rejected_after_flush_db() {
   let fixture = Fixture::new();
-  let engine = fixture.engine_at(TenantId::new(1), 5, PhysDb::identity(5), 1);
+  let engine = fixture.engine_at(OrgId::new(1), 5, PhysDb::identity(5), 1);
   block_on(engine.create_index(schema("idx"))).unwrap();
   block_on(store(&fixture, 5).flush_db()).unwrap();
   assert!(matches!(
@@ -57,7 +57,7 @@ fn stale_engine_write_is_rejected_after_flush_db() {
 #[test]
 fn stale_engine_write_is_rejected_after_swap_db() {
   let fixture = Fixture::new();
-  let engine: Engine = fixture.engine_at(TenantId::new(1), 0, PhysDb::identity(0), 1);
+  let engine: Engine = fixture.engine_at(OrgId::new(1), 0, PhysDb::identity(0), 1);
   block_on(engine.create_index(schema("idx"))).unwrap();
   block_on(store(&fixture, 0).swap_db(DatabaseId::new(0), DatabaseId::new(1))).unwrap();
   assert!(matches!(

@@ -1,10 +1,10 @@
 //! Column-type and constraint-metadata regression tests.
 
-use anydb_base::{ColId, DatabaseId, SchemaId, SqlType, TableId, TenantId};
+use anydb_base::{ColId, DatabaseId, OrgId, SchemaId, SqlType, TableId};
 use anydb_catalog::ConstraintKind;
 use anydb_oracle_sysview::{DictCatalog, DictColumn, DictConstraint, DictSession, DictTable};
 
-const TENANT: TenantId = TenantId::new(7);
+const ORG: OrgId = OrgId::new(7);
 const DB: DatabaseId = DatabaseId::new(1);
 const APP: SchemaId = SchemaId::new(10);
 
@@ -16,7 +16,7 @@ fn numeric_typmod(precision: i32, scale: i32) -> i32 {
 fn catalog() -> DictCatalog {
   let mut cat = DictCatalog::new();
   cat.push_table(
-    DictTable::new(TENANT, DB, APP, TableId::new(1001), "ORDERS")
+    DictTable::new(ORG, DB, APP, TableId::new(1001), "ORDERS")
       .with_column(DictColumn::new(1, "AMOUNT", SqlType::Numeric))
       .with_column(
         DictColumn::new(2, "FACTOR", SqlType::Numeric).with_typmod(numeric_typmod(5, -2)),
@@ -30,7 +30,7 @@ fn catalog() -> DictCatalog {
 }
 
 fn session() -> DictSession {
-  DictSession::new(TENANT, DB, APP, "APP")
+  DictSession::new(ORG, DB, APP, "APP")
 }
 
 #[test]

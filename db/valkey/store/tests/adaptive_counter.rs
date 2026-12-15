@@ -1,6 +1,6 @@
 use core::{cell::Cell, future::Future, slice};
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
   COUNTER_SHARD_CNT, CounterDelta, KeyValue, PhysDb, ValkeyKeyspace, ValkeyMeta, ValkeyStore,
@@ -27,8 +27,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   })
 }
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn db() -> DatabaseId {
@@ -50,7 +50,7 @@ fn fixture() -> Fixture {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster.clone(), codec);
-  let store = ValkeyStore::new(client, keyspace.clone(), tenant(), db())
+  let store = ValkeyStore::new(client, keyspace.clone(), org(), db())
     .unwrap()
     .with_clock(now_ms);
   Fixture {
@@ -62,7 +62,7 @@ fn fixture() -> Fixture {
 
 impl Fixture {
   fn meta(&self, key: &[u8]) -> Option<ValkeyMeta> {
-    let physical = self.keyspace.pack(&meta_key(tenant(), phys(), key));
+    let physical = self.keyspace.pack(&meta_key(org(), phys(), key));
     self
       .cluster
       .get_value(&physical, self.cluster.tso_one())
@@ -72,7 +72,7 @@ impl Fixture {
   fn shard(&self, version: u64, slot: u8) -> i64 {
     let physical = self
       .keyspace
-      .pack(&counter_slot_key(tenant(), phys(), version, slot));
+      .pack(&counter_slot_key(org(), phys(), version, slot));
     self
       .cluster
       .get_value(&physical, self.cluster.tso_one())
@@ -98,14 +98,14 @@ impl Fixture {
       _ => Vec::new(),
     };
     let mut write_li = vec![(
-      self.keyspace.pack(&meta_key(tenant(), phys(), key)),
+      self.keyspace.pack(&meta_key(org(), phys(), key)),
       Some(encode_meta(&meta).unwrap()),
     )];
     for (slot, value) in shard_li {
       write_li.push((
         self
           .keyspace
-          .pack(&counter_slot_key(tenant(), phys(), version, *slot)),
+          .pack(&counter_slot_key(org(), phys(), version, *slot)),
         Some(value.to_be_bytes().to_vec()),
       ));
     }

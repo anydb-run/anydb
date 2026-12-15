@@ -199,14 +199,12 @@ pub(super) const GC_TASK_PAGE: u32 = 256;
 /// must cover exactly one container version interval, because that is the only
 /// shape the storage layer accepts for `unsafe_destroy_range`.
 fn validate_task(task: &GcTask) -> Result<()> {
-  // A zero tenant owns no Valkey keyspace, so such a task would hand the
+  // A zero org owns no Valkey keyspace, so such a task would hand the
   // storage layer a reserved prefix it always rejects.
-  if matches!(task.prefix, GcPrefix::Valkey { .. }) && task.tenant_id == 0 {
-    return Err(Error::UnsafeRange(
-      "valkey GC task uses the reserved tenant",
-    ));
+  if matches!(task.prefix, GcPrefix::Valkey { .. }) && task.org_id == 0 {
+    return Err(Error::UnsafeRange("valkey GC task uses the reserved org"));
   }
-  let (prefix_start, prefix_end) = task.prefix.bounds(task.tenant_id);
+  let (prefix_start, prefix_end) = task.prefix.bounds(task.org_id);
   if prefix_start >= prefix_end {
     return Err(Error::UnsafeRange("empty GC safe prefix"));
   }
@@ -347,7 +345,7 @@ impl GcQueue {
     let mut stamped = task.clone();
     stamped.stamp_keyspace(backend.keyspace());
     validate_task(&stamped)?;
-    let key = gc_task_key(stamped.tenant_id, stamped.task_id);
+    let key = gc_task_key(stamped.org_id, stamped.task_id);
     commit_mutation_li(
       backend,
       vec![MutationEntry::put(&key, &stamped.encode()?)],
@@ -377,7 +375,7 @@ impl GcQueue {
         "finalising a task requires a drop timestamp",
       ));
     }
-    let key = gc_task_key(task.tenant_id, task.task_id);
+    let key = gc_task_key(task.org_id, task.task_id);
     let start_ts = backend.tso().await?;
     let raw = backend
       .get(GetReq {
@@ -427,7 +425,7 @@ impl GcQueue {
     budget: TimeoutBudget,
   ) -> Result<()> {
     validate_task(task)?;
-    let key = gc_task_key(task.tenant_id, task.task_id);
+    let key = gc_task_key(task.org_id, task.task_id);
     let mut stamped = task.clone();
     if stamped.keyspace_id == 0 {
       stamped.stamp_keyspace(backend.keyspace());
@@ -607,13 +605,13 @@ impl GcQueue {
 }
 
 /// Half-open range of one Valkey container version in one physical space.
-pub fn valkey_version_range(tenant_id: u64, space: u8, db_id: u64, version: u64) -> GcRange {
+pub fn valkey_version_range(org_id: u64, space: u8, db_id: u64, version: u64) -> GcRange {
   GcPrefix::Valkey {
     space,
     db_id,
     version,
   }
-  .bounds(tenant_id)
+  .bounds(org_id)
 }
 
 /// Default `gc_life_time` in milliseconds: history is kept for ten minutes.

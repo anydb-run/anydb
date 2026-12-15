@@ -85,7 +85,7 @@ pub(super) async fn install_named_extension<B: KvClient>(req: ExtNameReq<'_, B>)
   if engine
     .plugin
     .host
-    .is_ext_installed(auth.tenant_id, auth.db_id, name)
+    .is_ext_installed(auth.org_id, auth.db_id, name)
   {
     return Ok(());
   }
@@ -143,7 +143,7 @@ pub(super) async fn install_named_extension<B: KvClient>(req: ExtNameReq<'_, B>)
     txn
   } else {
     owned_txn = Rc::new(RefCell::new(PluginTxnState::new(
-      engine.plugin_scope(auth.tenant_id, auth.db_id),
+      engine.plugin_scope(auth.org_id, auth.db_id),
     )));
     &owned_txn
   };
@@ -162,7 +162,7 @@ pub(super) async fn install_named_extension<B: KvClient>(req: ExtNameReq<'_, B>)
     };
     // Run the install script before writing the catalog row so a failing native
     // extension never shows up as installed in `SYS_META_EXT`.
-    let scope = engine.plugin_scope(auth.tenant_id, auth.db_id);
+    let scope = engine.plugin_scope(auth.org_id, auth.db_id);
     let needs_script = !engine.plugin.reg.borrow().is_installed_in(scope, name);
     if needs_script {
       run_extension_script_li(
@@ -277,22 +277,18 @@ pub(super) async fn db_extension_record<B: KvClient>(
   if let Some(record) = engine
     .plugin
     .host
-    .ext_record_of(auth.tenant_id, auth.db_id, name)
+    .ext_record_of(auth.org_id, auth.db_id, name)
   {
     return Ok(Some(record));
   }
-  let live_li = catalog_store::live_extension_record_db_li(
-    &engine.catalog.kv,
-    auth.tenant_id,
-    auth.db_id,
-    budget,
-  )
-  .await
-  .map_err(store_diag)?;
+  let live_li =
+    catalog_store::live_extension_record_db_li(&engine.catalog.kv, auth.org_id, auth.db_id, budget)
+      .await
+      .map_err(store_diag)?;
   for (schema_id, object_id, record) in live_li {
     if record.name.eq_ignore_ascii_case(name) {
       engine.plugin.host.record_ext_meta(
-        auth.tenant_id,
+        auth.org_id,
         auth.db_id,
         &record.name,
         schema_id,
@@ -301,7 +297,7 @@ pub(super) async fn db_extension_record<B: KvClient>(
       engine
         .plugin
         .host
-        .record_ext_record(auth.tenant_id, auth.db_id, &record);
+        .record_ext_record(auth.org_id, auth.db_id, &record);
       return Ok(Some(record));
     }
   }
@@ -346,7 +342,7 @@ pub(super) async fn exec_alter_extension<B: KvClient>(args: ExtAlterReq<'_, B>) 
         from_native_abi: existing.from_native_abi,
       };
       persist_extension_record(engine, auth, &pext, plugin_txn, budget).await?;
-      let scope = engine.plugin_scope(auth.tenant_id, auth.db_id);
+      let scope = engine.plugin_scope(auth.org_id, auth.db_id);
       if engine.plugin.reg.borrow().is_installed_in(scope, &name) {
         record_extension_snapshot(engine, scope, plugin_txn, &name);
         engine
@@ -392,7 +388,7 @@ pub(super) async fn exec_alter_extension<B: KvClient>(args: ExtAlterReq<'_, B>) 
           from_native_abi: existing.from_native_abi,
         };
         persist_extension_record(engine, auth, &pext, plugin_txn, budget).await?;
-        let scope = engine.plugin_scope(auth.tenant_id, auth.db_id);
+        let scope = engine.plugin_scope(auth.org_id, auth.db_id);
         if engine.plugin.reg.borrow().is_installed_in(scope, &name) {
           record_extension_snapshot(engine, scope, plugin_txn, &name);
           engine
@@ -416,7 +412,7 @@ pub(super) async fn exec_alter_extension<B: KvClient>(args: ExtAlterReq<'_, B>) 
           from_native_abi: existing.from_native_abi,
         };
         persist_extension_record(engine, auth, &pext, plugin_txn, budget).await?;
-        let scope = engine.plugin_scope(auth.tenant_id, auth.db_id);
+        let scope = engine.plugin_scope(auth.org_id, auth.db_id);
         if engine.plugin.reg.borrow().is_installed_in(scope, &name) {
           record_extension_snapshot(engine, scope, plugin_txn, &name);
           engine

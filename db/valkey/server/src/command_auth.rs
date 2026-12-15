@@ -35,10 +35,10 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// One login attempt parsed from `AUTH` or `HELLO`.
 struct LoginSpec<'a> {
-  /// ACL user name, possibly carrying `<user>@<tenant>`.
+  /// ACL user name, possibly carrying `<user>@<org>`.
   user: &'a str,
-  /// Explicit tenant from `AUTH <tenant>:<password>`.
-  tenant_hint: Option<&'a str>,
+  /// Explicit org from `AUTH <org>:<password>`.
+  org_hint: Option<&'a str>,
   /// Plain password credential.
   password: &'a [u8],
 }
@@ -67,7 +67,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     if let Some(auth) = arg.auth {
       let spec = LoginSpec {
         user: from_utf8(auth.user).unwrap_or(""),
-        tenant_hint: None,
+        org_hint: None,
         password: auth.pass,
       };
       if !Box::pin(self.do_auth(session, spec, out, abort)).await? {
@@ -94,7 +94,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     put_str(out, "mode")?;
     put_str(out, "standalone")?;
     put_str(out, "role")?;
-    let role = if self.repl.borrow().is_replica(session.tenant_id()) {
+    let role = if self.repl.borrow().is_replica(session.org_id()) {
       "slave"
     } else {
       "master"
@@ -105,7 +105,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     Ok(SessionControl::Continue)
   }
 
-  /// Serves `AUTH [user] password` and `AUTH <tenant>:<password>`.
+  /// Serves `AUTH [user] password` and `AUTH <org>:<password>`.
   pub(crate) async fn cmd_auth(
     &self,
     session: &mut ValkeySession,
@@ -116,18 +116,18 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     let spec = match arg.user {
       Some(user) => LoginSpec {
         user: from_utf8(user).unwrap_or(""),
-        tenant_hint: None,
+        org_hint: None,
         password: arg.pass,
       },
       None => match arg.pass.iter().position(|byte| *byte == b':') {
         Some(idx) => LoginSpec {
           user: "default",
-          tenant_hint: Some(from_utf8(&arg.pass[..idx]).unwrap_or("")),
+          org_hint: Some(from_utf8(&arg.pass[..idx]).unwrap_or("")),
           password: &arg.pass[idx + 1..],
         },
         None => LoginSpec {
           user: "default",
-          tenant_hint: None,
+          org_hint: None,
           password: arg.pass,
         },
       },
@@ -148,10 +148,10 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
   ) -> Result<bool> {
     if !valid_login_text(spec.user.as_bytes())
       || spec
-        .tenant_hint
-        .is_some_and(|tenant| !valid_login_text(tenant.as_bytes()))
+        .org_hint
+        .is_some_and(|org| !valid_login_text(org.as_bytes()))
     {
-      self.acl_log_auth_failure(session.tenant_id(), spec.user, session.client_id);
+      self.acl_log_auth_failure(session.org_id(), spec.user, session.client_id);
       put_wrongpass(out)?;
       return Ok(false);
     }
@@ -162,10 +162,10 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       engine: EngineKind::Valkey,
       role_name: spec.user,
       database_name: session.db_name.as_str(),
-      tenant_hint: spec.tenant_hint,
+      org_hint: spec.org_hint,
       sni_host: session.sni.as_ref().map(LocalHipStr::as_str),
       is_tls: session.is_tls,
-      default_tenant: self.default_tenant(),
+      default_org: self.default_org(),
     };
     let now = Instant::now();
     let mut budget = session.statement_budget(now);
@@ -183,23 +183,23 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     {
       Ok(lookup) => lookup,
       Err(Error::Auth) | Err(Error::Base(BaseError::Auth)) => {
-        self.acl_log_auth_failure(session.tenant_id(), spec.user, session.client_id);
+        self.acl_log_auth_failure(session.org_id(), spec.user, session.client_id);
         put_wrongpass(out)?;
         return Ok(false);
       }
       Err(err) => return Err(err),
     };
     if !lookup.verify_password(spec.password) {
-      let tenant_id = lookup.tenant_id();
-      let tenant_name = lookup.auth.identity.tenant_name.clone();
+      let org_id = lookup.org_id();
+      let org_name = lookup.auth.identity.org_name.clone();
       if let Some(refreshed) = Box::pin(self.refresh_acl_after_auth_miss(
         AuthRefreshCtx {
           req: &req,
           peer_host: peer_host.as_deref(),
           budget,
           abort,
-          tenant_id,
-          tenant_name: tenant_name.as_str(),
+          org_id,
+          org_name: org_name.as_str(),
         },
         &mut session.acl_sync,
       ))
@@ -208,7 +208,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
         lookup = refreshed;
       }
       if !lookup.verify_password(spec.password) {
-        self.acl_log_auth_failure(tenant_id, spec.user, session.client_id);
+        self.acl_log_auth_failure(org_id, spec.user, session.client_id);
         put_wrongpass(out)?;
         return Ok(false);
       }
@@ -238,15 +238,15 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
         return Ok(false);
       }
     };
-    let old_tenant = session.tenant_id();
-    let new_tenant = lookup.auth.identity.tenant_id;
+    let old_org = session.org_id();
+    let new_org = lookup.auth.identity.org_id;
     session.authenticate(lookup);
     if let Some(monitor) = session.monitor.as_mut() {
-      monitor.set_tenant(new_tenant);
+      monitor.set_org(new_org);
     }
-    if old_tenant != new_tenant {
+    if old_org != new_org {
       // A subscription belongs to the identity that created it, so a login that
-      // lands in another tenant starts with an empty pub/sub state.
+      // lands in another org starts with an empty pub/sub state.
       session.pubsub.detach_all();
       session.subscribed = false;
     }

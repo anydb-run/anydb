@@ -95,7 +95,11 @@ pub async fn call_tcp(
 pub fn spawn_peer_node(
   cluster: &MockCluster,
   node_id: u64,
-) -> (SocketAddr, Shutdown, ValkeyCdcHandle<MockTiKvClient, MockCluster>) {
+) -> (
+  SocketAddr,
+  Shutdown,
+  ValkeyCdcHandle<MockTiKvClient, MockCluster>,
+) {
   let core = current_net_core();
   let listener = NetListener::bind_tcp(core, (Ipv4Addr::LOCALHOST, 0), ListenerCfg::default())
     .expect("bind loopback");
@@ -106,7 +110,7 @@ pub fn spawn_peer_node(
   // only the backing storage cluster is shared across nodes.
   let auth = snapshot::seeded_auth(
     16,
-    cluster::tenant_store(cluster, "valkey"),
+    cluster::org_store(cluster, "valkey"),
     "default",
     None,
     u32::try_from(node_id).unwrap_or(1),

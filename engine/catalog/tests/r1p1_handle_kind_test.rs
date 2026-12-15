@@ -4,7 +4,7 @@ use core::num::NonZeroU32;
 use std::error;
 
 use anydb_base::{
-  ColId, DatabaseId, HandleKind, RoleId, SchemaId, SqlType, TableId, TenantId, TierPolicy,
+  ColId, DatabaseId, HandleKind, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta,
@@ -32,7 +32,7 @@ fn meta_with(pg_type: Option<SqlType>) -> TableMeta {
     });
   }
   TableMeta {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(2),
     schema_id: SchemaId::new(3),
     table_id: TableId::new(4),

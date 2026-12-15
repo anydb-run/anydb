@@ -23,7 +23,7 @@ use hio::{
   time::sleep,
   yield_now,
 };
-use support::snapshot::{DEFAULT_USER, MockAuthPlane, TENANT, snapshot};
+use support::snapshot::{DEFAULT_USER, MockAuthPlane, ORG, snapshot};
 
 const NODE_ID: u32 = 1;
 const CORE_ID: u32 = 0;
@@ -33,12 +33,12 @@ type TapFn = Box<dyn Fn(&[CdcChange], u64) -> anydb_base::Result<usize>>;
 fn auth_nopass(cluster: &MockCluster) -> Rc<MockAuthPlane> {
   let auth = ValkeyAuth::with_tikv_node(
     8,
-    support::cluster::tenant_store(cluster, "valkey"),
+    support::cluster::org_store(cluster, "valkey"),
     NODE_ID,
     CORE_ID,
   )
   .expect("auth plane")
-  .with_default_tenant(TENANT);
+  .with_default_org(ORG);
   let mut snap = snapshot(&[]);
   if let Some(role) = snap
     .role_li

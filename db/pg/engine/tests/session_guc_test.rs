@@ -68,18 +68,18 @@ fn custom_gucs_are_session_scoped_and_local_changes_roll_back() -> TestResult {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
       let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-      let (tenant, db, role) = engine
+      let (org, db, role) = engine
         .seed("guc_t", "guc_db", "guc_u", TimeoutCeiling::default())
         .await?;
-      let auth = auth_lookup(tenant, db, role).identity.clone();
+      let auth = auth_lookup(org, db, role).identity.clone();
       let mut a = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
       let mut b = EmbedSqlSession::new(engine, auth);
 
       // A dotted custom GUC must never leak into another session on the same
-      // core (multi-tenant RLS depends on this isolation).
-      exec(&mut a, "SET app.tenant_id = 'alice'").await?;
-      assert_eq!(scalar(&exec(&mut a, "SHOW app.tenant_id").await?), "alice");
-      assert_eq!(scalar(&exec(&mut b, "SHOW app.tenant_id").await?), "");
+      // core (multi-org RLS depends on this isolation).
+      exec(&mut a, "SET app.org_id = 'alice'").await?;
+      assert_eq!(scalar(&exec(&mut a, "SHOW app.org_id").await?), "alice");
+      assert_eq!(scalar(&exec(&mut b, "SHOW app.org_id").await?), "");
 
       // `SET LOCAL` applies until the transaction ends.
       exec(&mut b, "SET app.mode = 'session'").await?;
@@ -97,7 +97,7 @@ fn custom_gucs_are_session_scoped_and_local_changes_roll_back() -> TestResult {
 
       // `RESET ALL` and `DISCARD ALL` drop every session-level value.
       exec(&mut a, "RESET ALL").await?;
-      assert_eq!(scalar(&exec(&mut a, "SHOW app.tenant_id").await?), "");
+      assert_eq!(scalar(&exec(&mut a, "SHOW app.org_id").await?), "");
       exec(&mut b, "DISCARD ALL").await?;
       assert_eq!(scalar(&exec(&mut b, "SHOW app.mode").await?), "");
 

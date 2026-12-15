@@ -12,7 +12,7 @@ use std::{
 };
 
 use anydb_base::{
-  DatabaseId, OwnedDatum, SQLSTATE_INVALID_PARAMETER_VALUE, SqlArray, SqlType, TenantId,
+  DatabaseId, OrgId, OwnedDatum, SQLSTATE_INVALID_PARAMETER_VALUE, SqlArray, SqlType,
 };
 use anydb_pg_abi::{
   AbiScope, CFuncSpec, ControlInstallReq, FunctionCallInfoBaseData, NullableDatum, PgAbiHost,
@@ -26,7 +26,7 @@ use ihash::HashMap;
 
 /// Scope installed around every C ABI call from this test binary.
 fn test_scope() -> AbiScope {
-  AbiScope::new(TenantId::new(1), DatabaseId::new(1))
+  AbiScope::new(OrgId::new(1), DatabaseId::new(1))
 }
 
 struct MockSqlHost {
@@ -390,7 +390,7 @@ fn spi_freetuptable_clears_published_pointer() -> Result<(), Box<dyn StdError>> 
 }
 
 /// Loading one library into a second scope must install only that library's
-/// GUCs with their defaults, never another tenant's current value.
+/// GUCs with their defaults, never another org's current value.
 #[test]
 fn library_guc_registration_stays_in_the_loading_scope() -> Result<(), Box<dyn StdError>> {
   let so_path = PgAbiHost::fixture_so_path().expect("compiled C fixture must be available");
@@ -399,8 +399,8 @@ fn library_guc_registration_stays_in_the_loading_scope() -> Result<(), Box<dyn S
   let mut abi = PgAbiHost::new();
   abi.add_search_dir(fixture_dir);
   let mut registry = PluginRegistry::new();
-  let scope_a = PluginScope::new(TenantId::new(1), DatabaseId::new(1));
-  let scope_b = PluginScope::new(TenantId::new(2), DatabaseId::new(2));
+  let scope_a = PluginScope::new(OrgId::new(1), DatabaseId::new(1));
+  let scope_b = PluginScope::new(OrgId::new(2), DatabaseId::new(2));
   let spec = |scope| CFuncSpec {
     sql_name: "c_add_mul",
     mod_spec: so_path_str,
@@ -415,7 +415,7 @@ fn library_guc_registration_stays_in_the_loading_scope() -> Result<(), Box<dyn S
 
   registry.set_scope(scope_a);
   abi.load_c_func(
-    spec(AbiScope::new(TenantId::new(1), DatabaseId::new(1))),
+    spec(AbiScope::new(OrgId::new(1), DatabaseId::new(1))),
     &mut registry,
   )?;
   assert_eq!(
@@ -433,13 +433,13 @@ fn library_guc_registration_stays_in_the_loading_scope() -> Result<(), Box<dyn S
 
   registry.set_scope(scope_b);
   abi.load_c_func(
-    spec(AbiScope::new(TenantId::new(2), DatabaseId::new(2))),
+    spec(AbiScope::new(OrgId::new(2), DatabaseId::new(2))),
     &mut registry,
   )?;
   assert_eq!(
     registry.get_guc_in(scope_b, "c_ext_fixture.multiplier"),
     Some("10"),
-    "the second scope inherited another tenant's value"
+    "the second scope inherited another org's value"
   );
   assert_eq!(
     registry.get_guc_in(scope_a, "c_ext_fixture.multiplier"),
@@ -483,13 +483,13 @@ fn native_calls_restore_the_calling_session_guc() -> Result<(), Box<dyn StdError
     &mut abi,
     &mut registry,
     "c_add_mul_a",
-    AbiScope::new(TenantId::new(1), DatabaseId::new(1)),
+    AbiScope::new(OrgId::new(1), DatabaseId::new(1)),
   )?;
   let func_b = load(
     &mut abi,
     &mut registry,
     "c_add_mul_b",
-    AbiScope::new(TenantId::new(2), DatabaseId::new(2)),
+    AbiScope::new(OrgId::new(2), DatabaseId::new(2)),
   )?;
   let mut map_a = HashMap::default();
   map_a.insert(ExtName::new("c_ext_fixture.multiplier"), String::from("3"));
@@ -531,7 +531,7 @@ fn c_set_config_option_updates_the_host_guc() -> Result<(), Box<dyn StdError>> {
   let mut abi = PgAbiHost::new();
   abi.add_search_dir(fixture_dir);
   let mut registry = PluginRegistry::new();
-  let scope = AbiScope::new(TenantId::new(1), DatabaseId::new(1));
+  let scope = AbiScope::new(OrgId::new(1), DatabaseId::new(1));
   let set_fn = abi.load_c_func(
     CFuncSpec {
       sql_name: "c_set_multiplier",

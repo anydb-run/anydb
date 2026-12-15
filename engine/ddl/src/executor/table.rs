@@ -49,7 +49,7 @@ impl<B: KvClient> DdlExecutor<B> {
       .retry_schema_cas(budget, |start_ts| async move {
         let mut parent_li = self.lock_parent_key_li(meta, start_ts, budget).await?;
         let mut mutation_li =
-          table_pair_li(meta, self.catalog_epoch(meta.tenant_id, meta.db_id), ext_li)?;
+          table_pair_li(meta, self.catalog_epoch(meta.org_id, meta.db_id), ext_li)?;
         // A concurrent CREATE of the same object or OID must conflict instead
         // of being silently overwritten.
         for entry in &mut mutation_li {
@@ -91,8 +91,8 @@ impl<B: KvClient> DdlExecutor<B> {
     start_ts: u64,
     budget: TimeoutBudget,
   ) -> Result<Vec<MutationEntry>> {
-    let db = db_key(meta.tenant_id.get(), meta.db_id.get());
-    let schema = schema_key(meta.tenant_id.get(), meta.db_id.get(), meta.schema_id.get());
+    let db = db_key(meta.org_id.get(), meta.db_id.get());
+    let schema = schema_key(meta.org_id.get(), meta.db_id.get(), meta.schema_id.get());
     let raw_li = self
       .backend
       .get(GetReq {
@@ -189,7 +189,7 @@ impl<B: KvClient> DdlExecutor<B> {
         };
         let mut task = GcTask::new(
           task_id,
-          current.tenant_id.get(),
+          current.org_id.get(),
           start_ts,
           old_phys,
           old_scope,
@@ -200,7 +200,7 @@ impl<B: KvClient> DdlExecutor<B> {
           .schema_mutation_li(&next, start_ts, SchemaDiffKind::Alter, budget)
           .await?;
         let obj = obj_key(
-          next.tenant_id.get(),
+          next.org_id.get(),
           next.db_id.get(),
           next.schema_id.get(),
           next.table_id.get(),
@@ -208,11 +208,11 @@ impl<B: KvClient> DdlExecutor<B> {
         mutation_li.push(
           MutationEntry::put(
             &obj,
-            &next.encode_with_ext(self.catalog_epoch(next.tenant_id, next.db_id), &ext_li)?,
+            &next.encode_with_ext(self.catalog_epoch(next.org_id, next.db_id), &ext_li)?,
           )
           .with_assertion(Assertion::Exist),
         );
-        let gc_key = gc_task_key(task.tenant_id, task.task_id);
+        let gc_key = gc_task_key(task.org_id, task.task_id);
         mutation_li
           .push(MutationEntry::put(&gc_key, &task.encode()?).with_assertion(Assertion::NotExist));
         let commit_ts = self.commit_schema_li(start_ts, mutation_li, budget).await?;
@@ -267,7 +267,7 @@ impl<B: KvClient> DdlExecutor<B> {
         let task_id = self.next_task_id(start_ts, budget).await?;
         let mut task = GcTask::new(
           task_id,
-          current.tenant_id.get(),
+          current.org_id.get(),
           start_ts,
           current.phys_table_id,
           current.scope_id.map(ScopeId::get),
@@ -278,7 +278,7 @@ impl<B: KvClient> DdlExecutor<B> {
           .schema_mutation_li(&current, start_ts, SchemaDiffKind::Drop, budget)
           .await?;
         let obj = obj_key(
-          current.tenant_id.get(),
+          current.org_id.get(),
           current.db_id.get(),
           current.schema_id.get(),
           current.table_id.get(),
@@ -298,10 +298,10 @@ impl<B: KvClient> DdlExecutor<B> {
           }
         }
         if current.pg_oid >= FIRST_USER_OID {
-          let oid = oid_key(current.tenant_id.get(), current.db_id.get(), current.pg_oid);
+          let oid = oid_key(current.org_id.get(), current.db_id.get(), current.pg_oid);
           mutation_li.push(MutationEntry::delete(&oid).with_assertion(Assertion::Exist));
         }
-        let gc_key = gc_task_key(task.tenant_id, task.task_id);
+        let gc_key = gc_task_key(task.org_id, task.task_id);
         mutation_li
           .push(MutationEntry::put(&gc_key, &task.encode()?).with_assertion(Assertion::NotExist));
         let commit_ts = self.commit_schema_li(start_ts, mutation_li, budget).await?;
@@ -370,7 +370,7 @@ impl<B: KvClient> DdlExecutor<B> {
           .schema_mutation_li(&next, start_ts, SchemaDiffKind::Alter, budget)
           .await?;
         let obj = obj_key(
-          next.tenant_id.get(),
+          next.org_id.get(),
           next.db_id.get(),
           next.schema_id.get(),
           next.table_id.get(),
@@ -378,7 +378,7 @@ impl<B: KvClient> DdlExecutor<B> {
         mutation_li.push(
           MutationEntry::put(
             &obj,
-            &next.encode_with_ext(self.catalog_epoch(next.tenant_id, next.db_id), ext_li)?,
+            &next.encode_with_ext(self.catalog_epoch(next.org_id, next.db_id), ext_li)?,
           )
           .with_assertion(Assertion::Exist),
         );
@@ -414,17 +414,16 @@ impl<B: KvClient> DdlExecutor<B> {
   fn invalidate_table_auto_id(&self, meta: &TableMeta) {
     self
       .alloc
-      .invalidate_table(meta.tenant_id.get(), meta.db_id.get(), meta.table_id.get());
+      .invalidate_table(meta.org_id.get(), meta.db_id.get(), meta.table_id.get());
   }
 
   /// Removes the durable watermarks of every auto-increment column of one table.
   async fn remove_table_auto_id(&self, meta: &TableMeta, budget: TimeoutBudget) {
-    let (tenant_id, db_id, table_id) =
-      (meta.tenant_id.get(), meta.db_id.get(), meta.table_id.get());
-    self.alloc.invalidate_table(tenant_id, db_id, table_id);
+    let (org_id, db_id, table_id) = (meta.org_id.get(), meta.db_id.get(), meta.table_id.get());
+    self.alloc.invalidate_table(org_id, db_id, table_id);
     if let Err(err) = self
       .alloc
-      .remove_table(tenant_id, db_id, table_id, budget)
+      .remove_table(org_id, db_id, table_id, budget)
       .await
     {
       warn!("auto-id watermarks of table {table_id} stayed: {err}");
@@ -434,15 +433,14 @@ impl<B: KvClient> DdlExecutor<B> {
   /// Resets every auto-increment column of one table to restart at one.
   pub async fn restart_identity(&self, meta: &TableMeta, budget: TimeoutBudget) -> Result<()> {
     validate_table(meta)?;
-    let (tenant_id, db_id, table_id) =
-      (meta.tenant_id.get(), meta.db_id.get(), meta.table_id.get());
+    let (org_id, db_id, table_id) = (meta.org_id.get(), meta.db_id.get(), meta.table_id.get());
     for col in &meta.column_li {
       let kind = match col.pg_type {
         SqlType::Int2 => AutoIdKind::Int2,
         SqlType::Int4 => AutoIdKind::Int4,
         _ => AutoIdKind::Int8,
       };
-      let key = AutoIdKey::column(tenant_id, db_id, table_id, col.col_id.get());
+      let key = AutoIdKey::column(org_id, db_id, table_id, col.col_id.get());
       self.alloc.reset(key, kind, 0, budget).await?;
     }
     Ok(())
@@ -508,7 +506,7 @@ impl<B: KvClient> DdlExecutor<B> {
           let (current, ext_li) = self
             .read_table(
               (
-                snapshot.tenant_id.get(),
+                snapshot.org_id.get(),
                 snapshot.db_id.get(),
                 snapshot.schema_id.get(),
                 snapshot.table_id.get(),
@@ -545,7 +543,7 @@ impl<B: KvClient> DdlExecutor<B> {
             .schema_mutation_li(&next, start_ts, SchemaDiffKind::Alter, budget)
             .await?;
           let obj = obj_key(
-            next.tenant_id.get(),
+            next.org_id.get(),
             next.db_id.get(),
             next.schema_id.get(),
             next.table_id.get(),
@@ -553,7 +551,7 @@ impl<B: KvClient> DdlExecutor<B> {
           mutation_li.push(
             MutationEntry::put(
               &obj,
-              &next.encode_with_ext(self.catalog_epoch(next.tenant_id, next.db_id), &ext_li)?,
+              &next.encode_with_ext(self.catalog_epoch(next.org_id, next.db_id), &ext_li)?,
             )
             .with_assertion(Assertion::Exist),
           );

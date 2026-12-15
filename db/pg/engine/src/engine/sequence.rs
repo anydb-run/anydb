@@ -4,20 +4,20 @@ use core::{cell::RefCell, future::Future, num::NonZeroU32};
 use std::rc::Rc;
 
 use anydb_autoid::{AutoIdKey, AutoIdKind};
-use anydb_base::{DatabaseId, SchemaId, TenantId, TimeoutBudget, now_ms};
+use anydb_base::{DatabaseId, OrgId, SchemaId, TimeoutBudget, now_ms};
 use anydb_catalog::Catalog;
 use anydb_exec::AutoIdCache;
 use anydb_kv::{KvClient, TiKvClient};
 use anydb_runtime::{Error, Result};
 use anydb_sysview::{SequenceState, SetvalRequest};
 
-use super::{SequenceEntry, TenantCatalog, auto_id_key_for_column};
+use super::{OrgCatalog, SequenceEntry, auto_id_key_for_column};
 use crate::catalog_store;
 
 /// Namespace and identifier of one sequence lookup.
 #[derive(Clone, Copy)]
 struct SequenceTarget<'a> {
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   schema_id: SchemaId,
   name: &'a str,
@@ -55,7 +55,7 @@ impl Drop for SequenceEvalGuard {
 pub(crate) struct SequenceRuntime<B: KvClient = TiKvClient> {
   auto_id: Rc<AutoIdCache<B>>,
   catalog: Rc<Catalog<B>>,
-  dir: Rc<RefCell<TenantCatalog>>,
+  dir: Rc<RefCell<OrgCatalog>>,
   sequence: Rc<RefCell<SequenceState>>,
   /// Core-level sequence telemetry mirror updated alongside per-session state.
   core_sequence: Option<Rc<RefCell<SequenceState>>>,
@@ -66,7 +66,7 @@ impl<B: KvClient> SequenceRuntime<B> {
   pub(crate) fn new(
     auto_id: Rc<AutoIdCache<B>>,
     catalog: Rc<Catalog<B>>,
-    dir: Rc<RefCell<TenantCatalog>>,
+    dir: Rc<RefCell<OrgCatalog>>,
     sequence: Rc<RefCell<SequenceState>>,
   ) -> Self {
     Self {
@@ -94,7 +94,7 @@ impl<B: KvClient> SequenceRuntime<B> {
   /// no table scan or name reconstruction runs on the allocation path.
   pub(crate) fn auto_key(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     schema_id: SchemaId,
     name: &str,
@@ -103,17 +103,17 @@ impl<B: KvClient> SequenceRuntime<B> {
     let owned_by = self
       .dir
       .borrow()
-      .sequence_in(tenant_id, db_id, schema_id, name)
+      .sequence_in(org_id, db_id, schema_id, name)
       .filter(|entry| entry.binds_column_auto_id)
       .and_then(|entry| entry.owned_by);
     let Some((table_id, col_id)) = owned_by else {
       return Ok((
-        AutoIdKey::column(tenant_id.get(), db_id.get(), 0, pg_oid.get()),
+        AutoIdKey::column(org_id.get(), db_id.get(), 0, pg_oid.get()),
         AutoIdKind::Int8,
       ));
     };
     let dir = self.dir.borrow();
-    let table = dir.table_by_id(tenant_id, db_id, table_id).ok_or_else(|| {
+    let table = dir.table_by_id(org_id, db_id, table_id).ok_or_else(|| {
       Error::Session(Box::new(format!(
         "owning table {} of sequence \"{name}\" does not exist",
         table_id.get()
@@ -134,12 +134,7 @@ impl<B: KvClient> SequenceRuntime<B> {
     let entry = self
       .dir
       .borrow()
-      .sequence_in(
-        target.tenant_id,
-        target.db_id,
-        target.schema_id,
-        target.name,
-      )
+      .sequence_in(target.org_id, target.db_id, target.schema_id, target.name)
       .cloned()
       .ok_or_else(|| {
         Error::Session(Box::new(format!(
@@ -148,7 +143,7 @@ impl<B: KvClient> SequenceRuntime<B> {
         )))
       })?;
     let (key, kind) = self.auto_key(
-      target.tenant_id,
+      target.org_id,
       target.db_id,
       target.schema_id,
       target.name,
@@ -160,14 +155,14 @@ impl<B: KvClient> SequenceRuntime<B> {
   /// Reserves the next value of one sequence from the distributed allocator.
   pub(crate) async fn alloc_nextval(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     schema_id: SchemaId,
     name: &str,
     budget: TimeoutBudget,
   ) -> Result<i64> {
     let target = SequenceTarget {
-      tenant_id,
+      org_id,
       db_id,
       schema_id,
       name,
@@ -195,7 +190,7 @@ impl<B: KvClient> SequenceRuntime<B> {
     if let Some(slot) = self
       .dir
       .borrow_mut()
-      .sequence_mut_in(tenant_id, db_id, schema_id, name)
+      .sequence_mut_in(org_id, db_id, schema_id, name)
     {
       slot.current_val = value;
       slot.called = true;
@@ -203,11 +198,11 @@ impl<B: KvClient> SequenceRuntime<B> {
     self
       .sequence
       .borrow_mut()
-      .setval_local(tenant_id, db_id, schema_id, name, value);
+      .setval_local(org_id, db_id, schema_id, name, value);
     if let Some(core) = &self.core_sequence {
       core
         .borrow_mut()
-        .setval_local(tenant_id, db_id, schema_id, name, value);
+        .setval_local(org_id, db_id, schema_id, name, value);
     }
     Ok(value)
   }
@@ -219,7 +214,7 @@ impl<B: KvClient> SequenceRuntime<B> {
     budget: TimeoutBudget,
   ) -> Result<()> {
     let target = SequenceTarget {
-      tenant_id: req.tenant_id,
+      org_id: req.org_id,
       db_id: req.db_id,
       schema_id: req.schema_id,
       name: &req.name,
@@ -234,12 +229,12 @@ impl<B: KvClient> SequenceRuntime<B> {
     entry.meta.start = req.value;
     entry.current_val = req.value;
     entry.called = req.is_called;
-    catalog_store::persist_sequence_row(&self.catalog, req.tenant_id, req.db_id, &entry, budget)
+    catalog_store::persist_sequence_row(&self.catalog, req.org_id, req.db_id, &entry, budget)
       .await?;
     self
       .dir
       .borrow_mut()
-      .insert_sequence(req.tenant_id, req.db_id, entry.clone());
+      .insert_sequence(req.org_id, req.db_id, entry.clone());
     let watermark = if req.is_called {
       req
         .value
@@ -255,13 +250,9 @@ impl<B: KvClient> SequenceRuntime<B> {
       .map_err(|err| Error::Session(Box::new(err.to_string())))?;
     self.sequence.borrow_mut().push_setval_done(req.clone());
     if let Some(core) = &self.core_sequence {
-      core.borrow_mut().setval_local(
-        req.tenant_id,
-        req.db_id,
-        req.schema_id,
-        &req.name,
-        req.value,
-      );
+      core
+        .borrow_mut()
+        .setval_local(req.org_id, req.db_id, req.schema_id, &req.name, req.value);
     }
     Ok(())
   }
@@ -273,20 +264,20 @@ impl<B: KvClient> SequenceRuntime<B> {
   /// inflates the caller's stack frame.
   pub(crate) async fn refill_pending<F, Fut>(&self, ensure: F, budget: TimeoutBudget) -> Result<()>
   where
-    F: Fn(TenantId, DatabaseId) -> Fut,
+    F: Fn(OrgId, DatabaseId) -> Fut,
     Fut: Future<Output = Result<()>>,
   {
     let setval_li = self.sequence.borrow_mut().take_setval_li();
     for req in setval_li {
-      ensure(req.tenant_id, req.db_id).await?;
+      ensure(req.org_id, req.db_id).await?;
       self.apply_setval(&req, budget).await?;
     }
     let request_li = self.sequence.borrow_mut().take_request_li();
     for request in request_li {
-      ensure(request.tenant_id, request.db_id).await?;
+      ensure(request.org_id, request.db_id).await?;
       let value = self
         .alloc_nextval(
-          request.tenant_id,
+          request.org_id,
           request.db_id,
           request.schema_id,
           &request.name,
@@ -294,7 +285,7 @@ impl<B: KvClient> SequenceRuntime<B> {
         )
         .await?;
       self.sequence.borrow_mut().push_allocated(
-        request.tenant_id,
+        request.org_id,
         request.db_id,
         request.schema_id,
         &request.name,

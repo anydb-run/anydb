@@ -8,7 +8,7 @@
 use std::rc::Rc;
 
 use anydb::{
-  AnyDbBuilder, AnyDbInstance, EmbedReplBackend, EmbedSqlSession, EngineCtx, Error, PgTenantAuth,
+  AnyDbBuilder, AnyDbInstance, EmbedReplBackend, EmbedSqlSession, EngineCtx, Error, PgOrgAuth,
   TikvOpener, cluster::EmbedClusterHook,
 };
 use anydb_base::{KeyspaceId, NodeId, Tso};
@@ -39,7 +39,7 @@ pub type MockHook = EmbedClusterHook<MockTiKvClient, MockCdcFeed>;
 pub type MockServer = Server<
   EmbedSqlSession<MockTiKvClient>,
   PgReplService<EmbedReplBackend<MockTiKvClient, MockCdcFeed, MockCluster>>,
-  PgTenantAuth<MockTiKvClient>,
+  PgOrgAuth<MockTiKvClient>,
   MockHook,
 >;
 

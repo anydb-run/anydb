@@ -11,18 +11,18 @@ use std::{
 use anydb_base::{AuthCredential, RoleScope};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_mariadb_server::{
-  MariaDbAuthPlane, MariaDbServer, MariaDbTenantStore, engine::MariaDbEngine,
+  MariaDbAuthPlane, MariaDbOrgStore, MariaDbServer, engine::MariaDbEngine,
 };
 use anydb_net::{
   CoreCfg, CoreServer, CoreStat, ListenerCfg, NetListener, SessionIdentityTable, Shutdown,
   TlsAcceptorSlot, TlsSource,
 };
-use anydb_tenant::TiKvTenantStore;
+use anydb_org::TiKvOrgStore;
 use hio::{current_net_core, spawn_local, time::sleep};
 use rcgen::generate_simple_self_signed;
 
 use super::snapshot::{
-  Identity, ROLE_ID, TENANT, TENANT_ID, USER, snapshot, snapshot_for, snapshot_with_acl,
+  Identity, ORG, ORG_ID, ROLE_ID, USER, snapshot, snapshot_for, snapshot_with_acl,
   snapshot_with_credentials, snapshot_with_limit, snapshot_with_roles, snapshot_with_statement,
 };
 
@@ -64,8 +64,8 @@ pub fn idle_cfg() -> CoreCfg {
   }
 }
 
-/// Tenant control-plane store bound to the simulator client.
-pub type MockTenantStore = MariaDbTenantStore<MockTiKvClient>;
+/// Org control-plane store bound to the simulator client.
+pub type MockOrgStore = MariaDbOrgStore<MockTiKvClient>;
 
 /// Login plane bound to the simulator client.
 pub type MockAuth = MariaDbAuthPlane<MockTiKvClient>;
@@ -76,12 +76,12 @@ pub type MockEngine = MariaDbEngine<MockTiKvClient>;
 /// Server over the simulator client.
 pub type MockServer = MariaDbServer<MockTiKvClient>;
 
-/// Builds one mock-backed tenant control-plane store.
+/// Builds one mock-backed org control-plane store.
 #[must_use]
-pub fn tenant_store() -> MockTenantStore {
+pub fn org_store() -> MockOrgStore {
   let cluster = MockCluster::new();
   let codec = cluster.codec("anydb").expect("keyspace");
-  TiKvTenantStore::new(MockTiKvClient::new(cluster, codec))
+  TiKvOrgStore::new(MockTiKvClient::new(cluster, codec))
 }
 
 /// Builds one storage engine over a fresh simulator cluster.
@@ -91,14 +91,14 @@ pub fn engine() -> Rc<MockEngine> {
   let codec = cluster.codec("anydb").expect("keyspace");
   let catalog = MockTiKvClient::new(cluster.clone(), codec.clone());
   let auto = MockTiKvClient::new(cluster.clone(), codec.clone());
-  let sys = TiKvTenantStore::new(MockTiKvClient::new(cluster, codec));
+  let sys = TiKvOrgStore::new(MockTiKvClient::new(cluster, codec));
   Rc::new(MariaDbEngine::try_from_backend(catalog, auto, sys).expect("storage engine"))
 }
 
-/// Builds a bare auth plane over a fresh mock tenant store.
+/// Builds a bare auth plane over a fresh mock org store.
 #[must_use]
 pub fn auth_plane() -> MockAuth {
-  MariaDbAuthPlane::with_tikv_node(8, tenant_store(), 1, 0).expect("auth plane")
+  MariaDbAuthPlane::with_tikv_node(8, org_store(), 1, 0).expect("auth plane")
 }
 
 /// Builds an auth plane serving one account snapshot.
@@ -108,21 +108,21 @@ pub fn auth(identity: &Identity) -> MockAuth {
   auth
 }
 
-/// Builds an auth plane serving one tenant-administrative account snapshot.
+/// Builds an auth plane serving one org-administrative account snapshot.
 pub fn auth_admin(identity: &Identity) -> MockAuth {
   let auth = auth_plane();
   auth.install_snapshot(snapshot_for(
     identity,
-    TENANT_ID,
-    TENANT,
+    ORG_ID,
+    ORG,
     USER,
     ROLE_ID,
-    RoleScope::TenantAdmin,
+    RoleScope::OrgAdmin,
   ));
   auth
 }
 
-/// Builds an auth plane serving several roles of one tenant.
+/// Builds an auth plane serving several roles of one org.
 pub fn auth_with_roles(identity: &Identity, role_li: &[(&str, u64, RoleScope)]) -> MockAuth {
   let auth = auth_plane();
   auth.install_snapshot(snapshot_with_roles(identity, role_li));
@@ -153,14 +153,14 @@ pub fn auth_with_credentials(
   auth
 }
 
-/// Builds an auth plane whose tenant caps the statement deadline.
+/// Builds an auth plane whose org caps the statement deadline.
 pub fn auth_with_statement(identity: &Identity, statement_ms: u64) -> MockAuth {
   let auth = auth_plane();
   auth.install_snapshot(snapshot_with_statement(identity, &[], statement_ms));
   auth
 }
 
-/// Builds an auth plane whose tenant caps the connection count.
+/// Builds an auth plane whose org caps the connection count.
 pub fn auth_with_limit(identity: &Identity, max_conn: u32) -> MockAuth {
   let auth = auth_plane();
   auth.install_snapshot(snapshot_with_limit(identity, max_conn));

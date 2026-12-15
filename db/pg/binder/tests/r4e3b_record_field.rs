@@ -3,8 +3,8 @@
 use std::borrow::Cow;
 
 use anydb_base::{
-  DatabaseId, OwnedDatum, RoleId, SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_WRONG_OBJECT_TYPE, SchemaId,
-  SqlType, TableId, TenantId,
+  DatabaseId, OrgId, OwnedDatum, RoleId, SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_WRONG_OBJECT_TYPE,
+  SchemaId, SqlType, TableId,
 };
 use anydb_catalog::{DatabaseMeta, EnumTypeMeta};
 use anydb_expr::{ExprId, ExprNode, FuncId};
@@ -17,12 +17,7 @@ use anydb_plugin_spi::{PluginFuncDef, PluginFuncHandler, PluginHost, PluginVolat
 use anydb_sql_dialect::PgDialect;
 
 fn ctx() -> BindContext<PgDialect> {
-  BindContext::<PgDialect>::new(
-    TenantId::new(1),
-    DatabaseId::new(1),
-    OFFLINE_DB_NAME,
-    "alice",
-  )
+  BindContext::<PgDialect>::new(OrgId::new(1), DatabaseId::new(1), OFFLINE_DB_NAME, "alice")
 }
 
 fn role() -> RoleContext {

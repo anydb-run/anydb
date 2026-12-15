@@ -10,7 +10,7 @@ use std::rc::Rc;
 use anydb_base::{EngineKind, SchemaId, TimeoutBudget, TimeoutCeiling};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_kv_mock::MockTiKvClient;
-use anydb_pg_engine::{EmbedSqlSession, PgTenantAuth};
+use anydb_pg_engine::{EmbedSqlSession, PgOrgAuth};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -23,18 +23,18 @@ const _: () = {
   let _ = pl_sql::sql::<()>;
 };
 
-const TENANT: &str = "rev07f3e3_owner_guard";
+const ORG: &str = "rev07f3e3_owner_guard";
 
-async fn login(auth: &PgTenantAuth<MockTiKvClient>, role: &str) -> Result<SessionIdentity, String> {
+async fn login(auth: &PgOrgAuth<MockTiKvClient>, role: &str) -> Result<SessionIdentity, String> {
   let abort = AbortSource::new();
   let req = EngineLoginReq {
     engine: EngineKind::Pg,
     role_name: role,
     database_name: "main_db",
-    tenant_hint: Some(TENANT),
+    org_hint: Some(ORG),
     sni_host: None,
     is_tls: false,
-    default_tenant: Some(TENANT),
+    default_org: Some(ORG),
   };
   auth
     .resolve_auth(&req, TimeoutBudget::empty(), &abort.token())
@@ -48,11 +48,11 @@ fn non_owner_relation_policy_and_trigger_changes_are_rejected() -> TestResult {
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default()).map_err(|e| e.to_string())?);
-    let (tenant, db, ..) = engine
-      .seed(TENANT, "main_db", "admin", TimeoutCeiling::default())
+    let (org, db, ..) = engine
+      .seed(ORG, "main_db", "admin", TimeoutCeiling::default())
       .await
       .map_err(|e| e.to_string())?;
-    let auth = PgTenantAuth::new(Rc::clone(&engine), 0, Some(TENANT)).map_err(|e| e.to_string())?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(ORG)).map_err(|e| e.to_string())?;
     let admin_id = login(&auth, "admin").await?;
     let mut admin = EmbedSqlSession::new(Rc::clone(&engine), admin_id);
     exec_all(
@@ -67,7 +67,7 @@ fn non_owner_relation_policy_and_trigger_changes_are_rejected() -> TestResult {
       "#,
     )
     .await?;
-    let _ = (tenant, db);
+    let _ = (org, db);
 
     let owner_id = login(&auth, "owner_u").await?;
     let mut owner = EmbedSqlSession::new(Rc::clone(&engine), owner_id);
@@ -106,11 +106,11 @@ fn drop_policy_and_trigger_resolve_a_schema_qualified_table() -> TestResult {
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default()).map_err(|e| e.to_string())?);
-    let (tenant, db, ..) = engine
-      .seed(TENANT, "main_db", "admin", TimeoutCeiling::default())
+    let (org, db, ..) = engine
+      .seed(ORG, "main_db", "admin", TimeoutCeiling::default())
       .await
       .map_err(|e| e.to_string())?;
-    let auth = PgTenantAuth::new(Rc::clone(&engine), 0, Some(TENANT)).map_err(|e| e.to_string())?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(ORG)).map_err(|e| e.to_string())?;
     let admin_id = login(&auth, "admin").await?;
     let mut admin = EmbedSqlSession::new(Rc::clone(&engine), admin_id);
     exec_all(
@@ -136,18 +136,18 @@ fn drop_policy_and_trigger_resolve_a_schema_qualified_table() -> TestResult {
     {
       let dir = engine.probe().dir.borrow();
       let schema_id = dir
-        .schema(tenant.tenant_id, db.db_id, "policy_s")
+        .schema(org.org_id, db.db_id, "policy_s")
         .ok_or("policy_s missing")?
         .schema_id;
       let target = dir
-        .table_in(tenant.tenant_id, db.db_id, schema_id, "qt")
+        .table_in(org.org_id, db.db_id, schema_id, "qt")
         .ok_or("policy_s.qt missing")?;
       assert!(
         target.policy_li.is_empty(),
         "the schema-qualified DROP POLICY must remove the targeted policy"
       );
       let shadowed = dir
-        .table_in(tenant.tenant_id, db.db_id, SchemaId::new(1), "qt")
+        .table_in(org.org_id, db.db_id, SchemaId::new(1), "qt")
         .ok_or("public.qt missing")?;
       assert_eq!(
         shadowed.policy_li.len(),

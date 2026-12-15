@@ -3,8 +3,8 @@
 use std::{error, rc::Rc, time::Instant};
 
 use anydb_base::{
-  AdaptiveWindow, BoundedLru, ColId, DatabaseId, EngineKind, RoleId, SchemaId, SqlType, TableId,
-  TenantId, TierPolicy, TimeoutBudget, TimeoutCeiling,
+  AdaptiveWindow, BoundedLru, ColId, DatabaseId, EngineKind, OrgId, RoleId, SchemaId, SqlType,
+  TableId, TierPolicy, TimeoutBudget, TimeoutCeiling,
 };
 use anydb_catalog::{
   CachedTable, Catalog, CatalogCache, CatalogInvalidation, ColumnMeta, DatabaseMeta,
@@ -24,9 +24,9 @@ use hio::{MockRuntime, sync::Notify};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn table(tenant: u64, db: u64, table_id: u64) -> TableMeta {
+fn table(org: u64, db: u64, table_id: u64) -> TableMeta {
   TableMeta {
-    tenant_id: TenantId::new(tenant),
+    org_id: OrgId::new(org),
     db_id: DatabaseId::new(db),
     schema_id: SchemaId::new(1),
     table_id: TableId::new(table_id),
@@ -55,14 +55,14 @@ fn table(tenant: u64, db: u64, table_id: u64) -> TableMeta {
 fn invalidation_epoch_fences_an_in_flight_load() -> TestResult {
   let cache = CatalogCache::new(8)?;
   let key = TableKey::new(
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(2),
     SchemaId::new(1),
     TableId::new(3),
   );
   let observed = cache.observed_epoch(key);
   let msg = CatalogInvalidation::Table {
-    tenant_id: 1,
+    org_id: 1,
     db_id: 2,
     schema_id: 1,
     table_id: 3,
@@ -77,13 +77,13 @@ fn invalidation_epoch_fences_an_in_flight_load() -> TestResult {
 fn saturated_remote_epoch_still_fences_the_next_invalidation() -> TestResult {
   let cache = CatalogCache::new(8)?;
   let key = TableKey::new(
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(2),
     SchemaId::new(1),
     TableId::new(3),
   );
   let msg = CatalogInvalidation::Table {
-    tenant_id: 1,
+    org_id: 1,
     db_id: 2,
     schema_id: 1,
     table_id: 3,
@@ -92,7 +92,7 @@ fn saturated_remote_epoch_still_fences_the_next_invalidation() -> TestResult {
   cache.apply_invalidation(msg);
   let observed = cache.observed_epoch(key);
   cache.apply_invalidation(CatalogInvalidation::Table {
-    tenant_id: 1,
+    org_id: 1,
     db_id: 2,
     schema_id: 1,
     table_id: 3,
@@ -106,7 +106,7 @@ fn saturated_remote_epoch_still_fences_the_next_invalidation() -> TestResult {
 fn stale_cold_load_keeps_the_decoded_table_snapshot() -> TestResult {
   let cache = CatalogCache::new(8)?;
   let key = TableKey::new(
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(2),
     SchemaId::new(1),
     TableId::new(3),
@@ -115,7 +115,7 @@ fn stale_cold_load_keeps_the_decoded_table_snapshot() -> TestResult {
   let meta = table(1, 2, 3);
   let cached = Rc::new(CachedTable::new(meta.clone(), TableExtList::default()));
   cache.apply_invalidation(CatalogInvalidation::Table {
-    tenant_id: 1,
+    org_id: 1,
     db_id: 2,
     schema_id: 1,
     table_id: 3,
@@ -133,7 +133,7 @@ fn stale_cold_load_keeps_the_decoded_table_snapshot() -> TestResult {
 fn remove_db_fences_a_cold_load_that_started_before_it() -> TestResult {
   let cache = CatalogCache::new(8)?;
   let key = TableKey::new(
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(2),
     SchemaId::new(1),
     TableId::new(3),
@@ -185,7 +185,7 @@ fn every_metadata_row_projects_a_targeted_invalidation() -> TestResult {
       matches!(
         project(key.clone(), Vec::new()),
         Some(CatalogInvalidation::Database {
-          tenant_id: 1,
+          org_id: 1,
           db_id: 2
         })
       ),
@@ -207,7 +207,7 @@ fn every_metadata_row_projects_a_targeted_invalidation() -> TestResult {
       matches!(
         project(key.clone(), Vec::new()),
         Some(CatalogInvalidation::Schema {
-          tenant_id: 1,
+          org_id: 1,
           db_id: 2,
           schema_id: 3
         })
@@ -218,18 +218,18 @@ fn every_metadata_row_projects_a_targeted_invalidation() -> TestResult {
   assert!(matches!(
     project(anydb_catalog::obj_key(1, 2, 3, 4), Vec::new()),
     Some(CatalogInvalidation::Table {
-      tenant_id: 1,
+      org_id: 1,
       db_id: 2,
       schema_id: 3,
       table_id: 4,
       ..
     })
   ));
-  // Tenant and role identity rows belong to the tenant control plane and must
+  // Org and role identity rows belong to the org control plane and must
   // never wipe this cache.
   for key in [
-    anydb_tenant::tenant_key(TenantId::new(1)),
-    anydb_tenant::tenant_role_key(TenantId::new(1), EngineKind::Pg, RoleId::new(2)),
+    anydb_org::org_key(OrgId::new(1)),
+    anydb_org::org_role_key(OrgId::new(1), EngineKind::Pg, RoleId::new(2)),
   ] {
     assert!(project(key.clone(), Vec::new()).is_none(), "{key:?}");
   }
@@ -416,7 +416,7 @@ fn invalidation_during_a_cold_load_returns_the_snapshot_without_caching() -> Tes
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
     let key = TableKey::new(
-      TenantId::new(1),
+      OrgId::new(1),
       DatabaseId::new(2),
       SchemaId::new(1),
       TableId::new(3),
@@ -432,12 +432,12 @@ fn invalidation_during_a_cold_load_returns_the_snapshot_without_caching() -> Tes
     let catalog = Rc::new(Catalog::new(client)?);
     let budget = TimeoutBudget::empty();
     catalog
-      .register_database(TenantId::new(1), &database(), None, budget)
+      .register_database(OrgId::new(1), &database(), None, budget)
       .await?;
     catalog
       .register_schema(
         &MetaObject {
-          tenant_id: TenantId::new(1),
+          org_id: OrgId::new(1),
           db_id: DatabaseId::new(2),
           schema_id: SchemaId::new(1),
           object_id: 1,
@@ -458,7 +458,7 @@ fn invalidation_during_a_cold_load_returns_the_snapshot_without_caching() -> Tes
     let task = hio::spawn_local(async move {
       load_catalog
         .get_table_rc(
-          TenantId::new(1),
+          OrgId::new(1),
           DatabaseId::new(2),
           SchemaId::new(1),
           TableId::new(3),
@@ -480,15 +480,15 @@ fn invalidation_during_a_cold_load_returns_the_snapshot_without_caching() -> Tes
 }
 
 #[test]
-fn tenant_invalidation_clears_only_that_tenant() -> TestResult {
+fn org_invalidation_clears_only_that_org() -> TestResult {
   let cache = CatalogCache::new(8)?;
   cache.put(table(1, 2, 3));
   cache.put(table(4, 5, 6));
-  cache.apply_invalidation(CatalogInvalidation::tenant(1));
+  cache.apply_invalidation(CatalogInvalidation::org(1));
   assert!(
     cache
       .get(TableKey::new(
-        TenantId::new(1),
+        OrgId::new(1),
         DatabaseId::new(2),
         SchemaId::new(1),
         TableId::new(3),
@@ -498,7 +498,7 @@ fn tenant_invalidation_clears_only_that_tenant() -> TestResult {
   assert!(
     cache
       .get(TableKey::new(
-        TenantId::new(4),
+        OrgId::new(4),
         DatabaseId::new(5),
         SchemaId::new(1),
         TableId::new(6),
@@ -518,7 +518,7 @@ fn single_table_invalidation_keeps_sibling_name_hints() -> TestResult {
   cache.name_remember(9, 8, 7, "other", TableId::new(6));
 
   cache.apply_invalidation(CatalogInvalidation::Table {
-    tenant_id: 1,
+    org_id: 1,
     db_id: 2,
     schema_id: 1,
     table_id: 3,
@@ -545,13 +545,13 @@ fn remove_db_fences_only_that_database() -> TestResult {
   cache.name_remember(1, 2, 1, "gone", TableId::new(3));
   cache.name_remember(1, 5, 1, "kept", TableId::new(6));
   let gone = TableKey::new(
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(2),
     SchemaId::new(1),
     TableId::new(3),
   );
   let kept = TableKey::new(
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(5),
     SchemaId::new(1),
     TableId::new(6),
@@ -572,19 +572,19 @@ fn remove_db_fences_only_that_database() -> TestResult {
 }
 
 #[test]
-fn remove_tenant_fences_only_that_tenant() -> TestResult {
+fn remove_org_fences_only_that_org() -> TestResult {
   let cache = CatalogCache::new(8)?;
   cache.name_remember(1, 2, 1, "gone", TableId::new(3));
   cache.name_remember(4, 5, 1, "kept", TableId::new(6));
   let kept = TableKey::new(
-    TenantId::new(4),
+    OrgId::new(4),
     DatabaseId::new(5),
     SchemaId::new(1),
     TableId::new(6),
   );
   let kept_observed = cache.observed_epoch(kept);
 
-  cache.remove_tenant(1);
+  cache.remove_org(1);
 
   assert!(cache.put_with_ext_if_fresh(table(4, 5, 6), Default::default(), kept_observed));
   assert_eq!(cache.name_lookup(1, 2, 1, "gone"), None);

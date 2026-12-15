@@ -17,9 +17,8 @@ use hio::sync::Notify;
 
 use crate::{
   Error, INFORMATION_SCHEMA, INFORMATION_SCHEMA_ID, Lookup, PG_CATALOG, PG_CATALOG_SCHEMA_ID,
-  SnapshotSource, SysContext, SysFuncEval, VirtualSysTableScan, is_billing_view,
-  is_readonly_system_id, is_system_schema, is_tenant_scope_view, relation_by_oid, relation_in,
-  system_schema_of,
+  SnapshotSource, SysContext, SysFuncEval, VirtualSysTableScan, is_billing_view, is_org_scope_view,
+  is_readonly_system_id, is_system_schema, relation_by_oid, relation_in, system_schema_of,
 };
 
 /// System-view provider carrying one session's catalog snapshot.
@@ -125,8 +124,8 @@ impl SysViewProviderSpi for PgSysViewProvider {
     is_billing_view(view_id)
   }
 
-  fn is_tenant_scope_view(view_id: u32) -> bool {
-    is_tenant_scope_view(view_id)
+  fn is_org_scope_view(view_id: u32) -> bool {
+    is_org_scope_view(view_id)
   }
 
   fn is_readonly_system_id(id: u32) -> bool {

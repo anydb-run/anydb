@@ -6,7 +6,7 @@ use super::Parser;
 use crate::{
   CopyValue, DeallocateStmt, DoStmt, ExecuteStmt, ExplainOption, ExplainStmt, GenericStmt, Node,
   NodeId, NodeList, PrepareStmt, ResetStmt, SetStmt, ShowStmt, Stmt, StmtId, TransactionKind,
-  TransactionStmt, UseTenantStmt, WithClause,
+  TransactionStmt, UseOrgStmt, WithClause,
   error::Result,
   keyword::word,
   token::{Tag, TokenKind},
@@ -37,7 +37,7 @@ impl<'a> Parser<'a> {
       if with.is_some() {
         return Err(self.unexpected());
       }
-      return self.parse_use_tenant(start);
+      return self.parse_use_org(start);
     }
     if !matches!(self.tag(), Tag::Keyword) {
       // Only a parenthesized query may start with a non-keyword token; words,
@@ -646,12 +646,12 @@ impl<'a> Parser<'a> {
     }
   }
 
-  /// Parses `USE TENANT name`.
-  fn parse_use_tenant(&mut self, start: u32) -> Result<StmtId> {
+  /// Parses `USE ORG name`.
+  fn parse_use_org(&mut self, start: u32) -> Result<StmtId> {
     self.bump()?;
-    self.expect_word(word::TENANT)?;
+    self.expect_word(word::ORG)?;
     let name = self.parse_name()?;
-    Ok(self.arena.push_stmt(Stmt::UseTenant(UseTenantStmt {
+    Ok(self.arena.push_stmt(Stmt::UseOrg(UseOrgStmt {
       name,
       span: self.span_from(start),
     })))

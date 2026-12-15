@@ -217,7 +217,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
           )
         })?;
         let key = snapshot_key(
-          self.identity.auth.tenant_id.get(),
+          self.identity.auth.org_id.get(),
           self.identity.auth.db_id.get(),
           &snap_name,
         );

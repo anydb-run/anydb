@@ -1,4 +1,4 @@
-use anydb_base::{DatabaseId, TenantId, Tso};
+use anydb_base::{DatabaseId, OrgId, Tso};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_queue::{QueueCfg, ValkeyQueue};
 use anydb_valkey_repl::{
@@ -633,14 +633,14 @@ fn applier(cluster: &MockCluster) -> ValkeyStoreApply<MockTiKvClient> {
   let store = ValkeyStore::new(
     store_client,
     keyspace.clone(),
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(2),
   )
   .unwrap();
   let queue = ValkeyQueue::new(
     queue_client,
     keyspace,
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(2),
     QueueCfg::default(),
   )

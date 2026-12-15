@@ -9,8 +9,8 @@ use anydb_catalog::{
   SYS_META_POLICY, SYS_META_PUB, SYS_META_SCHEMA, SYS_META_SEQ, SYS_META_SUB, SYS_META_TRIGGER,
   SYS_META_VIEW, SYS_NODE_LEASE, SYS_NOTIFY_LOG, SYS_REPL_SLOT, SYS_REPL_SNAPSHOT, SYS_SCHEMA_DIFF,
   SYS_SCHEMA_VER, SYS_SSI_EPOCH, SYS_STATS, SYS_SUB_LEASE, advisory_lock_key, autoid_db_end,
-  autoid_db_prefix, autoid_key, autoid_object_end, autoid_object_prefix, autoid_table_end,
-  autoid_table_prefix, autoid_tenant_end, is_meta_key, is_system_key, parse_autoid_key,
+  autoid_db_prefix, autoid_key, autoid_object_end, autoid_object_prefix, autoid_org_end,
+  autoid_table_end, autoid_table_prefix, is_meta_key, is_system_key, parse_autoid_key,
 };
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -62,9 +62,7 @@ fn reserved_system_id_is_unique() -> TestResult {
   let key = autoid_key(1, 2, AUTOID_KIND_COLUMN, 3, 4);
   assert!(is_system_key(&key));
   assert!(!is_meta_key(&key));
-  assert!(
-    autoid_tenant_end(u64::MAX) > autoid_key(u64::MAX, u64::MAX, u8::MAX, u64::MAX, u64::MAX)
-  );
+  assert!(autoid_org_end(u64::MAX) > autoid_key(u64::MAX, u64::MAX, u8::MAX, u64::MAX, u64::MAX));
   Ok(())
 }
 
@@ -97,7 +95,7 @@ fn autoid_five_tuple_prefix_and_end_stay_strictly_isolated() {
     assert_eq!(
       parse_autoid_key(&col_min),
       Some(AutoIdRowKey {
-        tenant_id: 1,
+        org_id: 1,
         db_id: 1,
         kind: AUTOID_KIND_COLUMN,
         object_id: obj_a,
@@ -107,7 +105,7 @@ fn autoid_five_tuple_prefix_and_end_stay_strictly_isolated() {
     assert_eq!(
       parse_autoid_key(&col_max),
       Some(AutoIdRowKey {
-        tenant_id: 1,
+        org_id: 1,
         db_id: 1,
         kind: AUTOID_KIND_COLUMN,
         object_id: obj_a,
@@ -140,7 +138,7 @@ fn autoid_five_tuple_prefix_and_end_stay_strictly_isolated() {
   assert_eq!(
     parse_autoid_key(&edge_key),
     Some(AutoIdRowKey {
-      tenant_id: u64::MAX,
+      org_id: u64::MAX,
       db_id: u64::MAX,
       kind: u8::MAX,
       object_id: u64::MAX,

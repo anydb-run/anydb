@@ -26,7 +26,7 @@ fn default_is_documented_value() {
   assert_eq!(cfg.admin_listen.to_string(), "127.0.0.1:9187");
   assert_eq!(cfg.engine.worker_core_cnt, 1);
   assert_eq!(cfg.engine.keyspace, "anydb");
-  assert_eq!(cfg.engine.default_tenant_timeout.statement_ms, 0);
+  assert_eq!(cfg.engine.default_org_timeout.statement_ms, 0);
   assert_eq!(cfg.shutdown_grace_ms, 30_000);
   assert_eq!(cfg.engine.pd_endpoint_li, ["127.0.0.1:2379"]);
 }

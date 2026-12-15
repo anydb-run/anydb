@@ -84,7 +84,7 @@ fn dba_view_requires_the_privilege() {
 }
 
 #[test]
-fn dba_view_never_crosses_the_tenant_boundary() {
+fn dba_view_never_crosses_the_org_boundary() {
   let cat = catalog();
   let dba_li = cat
     .view_row_li("DBA_TABLES", &session_app_dba())
@@ -111,13 +111,13 @@ fn dba_view_never_crosses_the_tenant_boundary() {
 }
 
 #[test]
-fn metering_view_is_privileged_and_tenant_scoped() {
+fn metering_view_is_privileged_and_org_scoped() {
   let cat = catalog();
   let dba_li = cat
     .view_row_li("DBA_ANYDB_USAGE", &session_app_dba())
     .expect("DBA_ANYDB_USAGE");
   assert_eq!(dba_li.len(), 1);
-  assert_eq!(dba_li[0].int_value("TENANT_ID"), Some(7));
+  assert_eq!(dba_li[0].int_value("ORG_ID"), Some(7));
   assert_eq!(dba_li[0].int_value("ROLE_ID"), Some(10));
   assert_eq!(dba_li[0].uint_value("SQL_CPU_US"), Some(1_000));
   assert_eq!(dba_li[0].int_value("LOGICAL_BYTE_DELTA"), Some(-128));
@@ -126,7 +126,7 @@ fn metering_view_is_privileged_and_tenant_scoped() {
     .view_row_li("DBA_ANYDB_USAGE", &session_secret())
     .expect("DBA_ANYDB_USAGE");
   assert_eq!(secret_li.len(), 1);
-  assert_eq!(secret_li[0].int_value("TENANT_ID"), Some(9));
+  assert_eq!(secret_li[0].int_value("ORG_ID"), Some(9));
   assert_eq!(secret_li[0].int_value("ROLE_ID"), Some(20));
 }
 

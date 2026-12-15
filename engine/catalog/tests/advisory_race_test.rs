@@ -248,7 +248,7 @@ fn release_serializes_against_a_concurrent_exclusive_acquire() -> TestResult {
     let armed = Rc::new(Cell::new(false));
     let entered = Rc::new(Notify::new());
     let resume = Rc::new(Notify::new());
-    let tenant_id = 1_u64;
+    let org_id = 1_u64;
     let db_id = 2_u64;
     let id = AdvisoryLockId::new(AdvisoryKind::Big, 91);
     let manager = Rc::new(manager(
@@ -256,12 +256,12 @@ fn release_serializes_against_a_concurrent_exclusive_acquire() -> TestResult {
       &armed,
       &entered,
       &resume,
-      advisory_lock_key(tenant_id, db_id, id),
+      advisory_lock_key(org_id, db_id, id),
     )?);
     let budget = TimeoutBudget::empty();
-    let shared_a = LockReq::shared(tenant_id, db_id, id, LockMode::Session, 1);
-    let shared_b = LockReq::shared(tenant_id, db_id, id, LockMode::Session, 2);
-    let exclusive = LockReq::new(tenant_id, db_id, id, LockMode::Session, 3);
+    let shared_a = LockReq::shared(org_id, db_id, id, LockMode::Session, 1);
+    let shared_b = LockReq::shared(org_id, db_id, id, LockMode::Session, 2);
+    let exclusive = LockReq::new(org_id, db_id, id, LockMode::Session, 3);
     assert!(manager.try_acquire(shared_a, budget).await?);
     assert!(manager.try_acquire(shared_b, budget).await?);
 
@@ -289,8 +289,8 @@ fn release_serializes_against_a_concurrent_exclusive_acquire() -> TestResult {
       !acquired,
       "the exclusive acquisition must observe the remaining shared holder"
     );
-    assert!(manager.session_holds(tenant_id, db_id, 2));
-    assert!(!manager.session_holds(tenant_id, db_id, 3));
+    assert!(manager.session_holds(org_id, db_id, 2));
+    assert!(!manager.session_holds(org_id, db_id, 3));
     assert_eq!(manager.held_cnt(), 1);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -305,7 +305,7 @@ fn release_keeps_a_concurrent_acquisition_lease() -> TestResult {
     let armed = Rc::new(Cell::new(false));
     let entered = Rc::new(Notify::new());
     let resume = Rc::new(Notify::new());
-    let tenant_id = 1_u64;
+    let org_id = 1_u64;
     let db_id = 2_u64;
     let id = AdvisoryLockId::new(AdvisoryKind::Pair, 37);
     let manager = Rc::new(manager(
@@ -313,11 +313,11 @@ fn release_keeps_a_concurrent_acquisition_lease() -> TestResult {
       &armed,
       &entered,
       &resume,
-      advisory_lock_key(tenant_id, db_id, id),
+      advisory_lock_key(org_id, db_id, id),
     )?);
     let budget = TimeoutBudget::empty();
-    let first = LockReq::new(tenant_id, db_id, id, LockMode::Session, 1);
-    let second = LockReq::new(tenant_id, db_id, id, LockMode::Session, 2);
+    let first = LockReq::new(org_id, db_id, id, LockMode::Session, 1);
+    let second = LockReq::new(org_id, db_id, id, LockMode::Session, 2);
     assert!(manager.try_acquire(first, budget).await?);
 
     // The last holder releases, so the commit deletes the durable lease and
@@ -341,12 +341,12 @@ fn release_keeps_a_concurrent_acquisition_lease() -> TestResult {
     );
     assert!(released);
     assert!(acquired);
-    assert!(manager.session_holds(tenant_id, db_id, 2));
+    assert!(manager.session_holds(org_id, db_id, 2));
     assert_eq!(manager.held_cnt(), 1);
     assert!(
       manager
         .catalog()
-        .get_advisory_lock(tenant_id, db_id, id, budget)
+        .get_advisory_lock(org_id, db_id, id, budget)
         .await?
         .is_some(),
       "the release must not delete the lease of a later acquisition"
@@ -364,7 +364,7 @@ fn flush_pending_does_not_delete_a_reacquired_durable_lease() -> TestResult {
     let armed = Rc::new(Cell::new(false));
     let entered = Rc::new(Notify::new());
     let resume = Rc::new(Notify::new());
-    let tenant_id = 1_u64;
+    let org_id = 1_u64;
     let db_id = 2_u64;
     let id = AdvisoryLockId::new(AdvisoryKind::Big, 105);
     let manager = Rc::new(manager(
@@ -372,7 +372,7 @@ fn flush_pending_does_not_delete_a_reacquired_durable_lease() -> TestResult {
       &armed,
       &entered,
       &resume,
-      advisory_lock_key(tenant_id, db_id, id),
+      advisory_lock_key(org_id, db_id, id),
     )?);
     let peer = AdvisoryLockManager::new(
       Catalog::new(MockTiKvClient::new(
@@ -384,12 +384,12 @@ fn flush_pending_does_not_delete_a_reacquired_durable_lease() -> TestResult {
       60_000,
     );
     let budget = TimeoutBudget::empty();
-    let first = LockReq::new(tenant_id, db_id, id, LockMode::Session, 1);
-    let second = LockReq::new(tenant_id, db_id, id, LockMode::Session, 2);
+    let first = LockReq::new(org_id, db_id, id, LockMode::Session, 1);
+    let second = LockReq::new(org_id, db_id, id, LockMode::Session, 2);
     assert!(manager.try_acquire(first, budget).await?);
 
     // Session 1 drops synchronously and stages its disconnect release.
-    manager.stage_release_all(tenant_id, db_id, 1);
+    manager.stage_release_all(org_id, db_id, 1);
     assert_eq!(manager.held_cnt(), 0);
 
     // Pause flush_pending inside release_advisory_lock while a reconnecting
@@ -409,11 +409,11 @@ fn flush_pending_does_not_delete_a_reacquired_durable_lease() -> TestResult {
     let acquired = acquire_task.await.expect("join")?;
     assert!(!armed.get(), "flush_pending must hit the gate");
     assert!(acquired);
-    assert!(manager.session_holds(tenant_id, db_id, 2));
+    assert!(manager.session_holds(org_id, db_id, 2));
     assert!(
       manager
         .catalog()
-        .get_advisory_lock(tenant_id, db_id, id, budget)
+        .get_advisory_lock(org_id, db_id, id, budget)
         .await?
         .is_some(),
       "flush_pending must not delete the newly acquired durable lease"
@@ -421,7 +421,7 @@ fn flush_pending_does_not_delete_a_reacquired_durable_lease() -> TestResult {
     assert!(
       !peer
         .try_acquire(
-          LockReq::new(tenant_id, db_id, id, LockMode::Session, 9),
+          LockReq::new(org_id, db_id, id, LockMode::Session, 9),
           budget
         )
         .await?,
@@ -440,7 +440,7 @@ fn staged_sibling_pending_stays_isolated_across_concurrent_flush() -> TestResult
     let armed = Rc::new(Cell::new(false));
     let entered = Rc::new(Notify::new());
     let resume = Rc::new(Notify::new());
-    let tenant_id = 1_u64;
+    let org_id = 1_u64;
     let db_id = 2_u64;
     let key_one = AdvisoryLockId::new(AdvisoryKind::Big, 201);
     let key_two = AdvisoryLockId::new(AdvisoryKind::Big, 202);
@@ -449,25 +449,25 @@ fn staged_sibling_pending_stays_isolated_across_concurrent_flush() -> TestResult
       &armed,
       &entered,
       &resume,
-      advisory_lock_key(tenant_id, db_id, key_one),
+      advisory_lock_key(org_id, db_id, key_one),
     )?);
     let budget = TimeoutBudget::empty();
-    let s1_k1 = LockReq::new(tenant_id, db_id, key_one, LockMode::Session, 1);
-    let s2_k2 = LockReq::new(tenant_id, db_id, key_two, LockMode::Session, 2);
-    let s3_k2 = LockReq::new(tenant_id, db_id, key_two, LockMode::Session, 3);
+    let s1_k1 = LockReq::new(org_id, db_id, key_one, LockMode::Session, 1);
+    let s2_k2 = LockReq::new(org_id, db_id, key_two, LockMode::Session, 2);
+    let s3_k2 = LockReq::new(org_id, db_id, key_two, LockMode::Session, 3);
     assert!(manager.try_acquire(s1_k1, budget).await?);
     assert!(manager.try_acquire(s2_k2, budget).await?);
 
     // Stage key_one first and suspend inside its durable release; stage
     // key_two afterward so an upfront drain would have lost key_two or skipped
     // the KeyGuard barrier.
-    manager.stage_release_all(tenant_id, db_id, 1);
+    manager.stage_release_all(org_id, db_id, 1);
     armed.set(true);
     let flush_mgr = Rc::clone(&manager);
     let flush_task = hio::spawn_local(async move { flush_mgr.flush_pending(budget).await });
     entered.notified().await;
 
-    manager.stage_release_all(tenant_id, db_id, 2);
+    manager.stage_release_all(org_id, db_id, 2);
     let acquire_mgr = Rc::clone(&manager);
     let acquire_task =
       hio::spawn_local(async move { acquire_mgr.try_acquire(s3_k2, budget).await });
@@ -481,7 +481,7 @@ fn staged_sibling_pending_stays_isolated_across_concurrent_flush() -> TestResult
     assert!(
       manager
         .catalog()
-        .get_advisory_lock(tenant_id, db_id, key_one, budget)
+        .get_advisory_lock(org_id, db_id, key_one, budget)
         .await?
         .is_none(),
       "key_one disconnect release must complete"
@@ -489,7 +489,7 @@ fn staged_sibling_pending_stays_isolated_across_concurrent_flush() -> TestResult
     assert!(
       manager
         .catalog()
-        .get_advisory_lock(tenant_id, db_id, key_two, budget)
+        .get_advisory_lock(org_id, db_id, key_two, budget)
         .await?
         .is_some(),
       "key_two must hold its fresh durable lease"
@@ -507,10 +507,10 @@ fn failed_release_keeps_the_local_renewal_handle() -> TestResult {
     let fail_cnt = Rc::new(Cell::new(0_u32));
     let manager = fault_manager(&cluster, &fail_cnt)?;
     let budget = TimeoutBudget::empty();
-    let tenant_id = 1_u64;
+    let org_id = 1_u64;
     let db_id = 2_u64;
     let id = AdvisoryLockId::new(AdvisoryKind::Big, 71);
-    let req = LockReq::new(tenant_id, db_id, id, LockMode::Session, 1);
+    let req = LockReq::new(org_id, db_id, id, LockMode::Session, 1);
     assert!(manager.try_acquire(req, budget).await?);
 
     fail_cnt.set(1);
@@ -520,11 +520,11 @@ fn failed_release_keeps_the_local_renewal_handle() -> TestResult {
       1,
       "a failed remote release must keep the local lease so renewal continues"
     );
-    assert!(manager.session_holds(tenant_id, db_id, 1));
+    assert!(manager.session_holds(org_id, db_id, 1));
     assert!(
       manager
         .catalog()
-        .get_advisory_lock(tenant_id, db_id, id, budget)
+        .get_advisory_lock(org_id, db_id, id, budget)
         .await?
         .is_some(),
       "the durable lease survives a failed release"
@@ -535,7 +535,7 @@ fn failed_release_keeps_the_local_renewal_handle() -> TestResult {
     assert!(
       manager
         .catalog()
-        .get_advisory_lock(tenant_id, db_id, id, budget)
+        .get_advisory_lock(org_id, db_id, id, budget)
         .await?
         .is_none()
     );
@@ -552,7 +552,7 @@ fn release_all_attempts_every_key_before_reporting_an_error() -> TestResult {
     let fail_cnt = Rc::new(Cell::new(0_u32));
     let manager = fault_manager(&cluster, &fail_cnt)?;
     let budget = TimeoutBudget::empty();
-    let tenant_id = 1_u64;
+    let org_id = 1_u64;
     let db_id = 2_u64;
     let key_a = AdvisoryLockId::new(AdvisoryKind::Big, 81);
     let key_b = AdvisoryLockId::new(AdvisoryKind::Pair, 82);
@@ -560,7 +560,7 @@ fn release_all_attempts_every_key_before_reporting_an_error() -> TestResult {
       assert!(
         manager
           .try_acquire(
-            LockReq::new(tenant_id, db_id, id, LockMode::Session, 1),
+            LockReq::new(org_id, db_id, id, LockMode::Session, 1),
             budget
           )
           .await?
@@ -570,12 +570,7 @@ fn release_all_attempts_every_key_before_reporting_an_error() -> TestResult {
 
     // The first remote release fails; the second must still be attempted.
     fail_cnt.set(1);
-    assert!(
-      manager
-        .release_all(tenant_id, db_id, 1, budget)
-        .await
-        .is_err()
-    );
+    assert!(manager.release_all(org_id, db_id, 1, budget).await.is_err());
     assert_eq!(
       manager.held_cnt(),
       1,
@@ -585,7 +580,7 @@ fn release_all_attempts_every_key_before_reporting_an_error() -> TestResult {
     for id in [key_a, key_b] {
       if manager
         .catalog()
-        .get_advisory_lock(tenant_id, db_id, id, budget)
+        .get_advisory_lock(org_id, db_id, id, budget)
         .await?
         .is_some()
       {
@@ -594,12 +589,7 @@ fn release_all_attempts_every_key_before_reporting_an_error() -> TestResult {
     }
     assert_eq!(durable, 1, "exactly the failed key keeps its durable lease");
 
-    assert!(
-      manager
-        .release_all(tenant_id, db_id, 1, budget)
-        .await
-        .is_ok()
-    );
+    assert!(manager.release_all(org_id, db_id, 1, budget).await.is_ok());
     assert_eq!(manager.held_cnt(), 0);
     Ok::<(), Box<dyn error::Error>>(())
   })?;

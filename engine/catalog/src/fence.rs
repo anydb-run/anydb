@@ -7,7 +7,7 @@
 
 use std::time::Instant;
 
-use anydb_base::{DatabaseId, SchemaId, TableId, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, TimeoutBudget};
 use anydb_kv::{GetReq, KvClient, ReadMode};
 
 use crate::{
@@ -21,8 +21,8 @@ use crate::{
 /// Identity and planned version of one fenced descriptor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SchemaFence {
-  /// Tenant owning the descriptor.
-  pub tenant_id: TenantId,
+  /// Org owning the descriptor.
+  pub org_id: OrgId,
   /// Database owning the descriptor.
   pub db_id: DatabaseId,
   /// Schema owning the descriptor.
@@ -38,7 +38,7 @@ impl SchemaFence {
   #[inline]
   pub fn from_meta(meta: &TableMeta) -> Self {
     Self {
-      tenant_id: meta.tenant_id,
+      org_id: meta.org_id,
       db_id: meta.db_id,
       schema_id: meta.schema_id,
       table_id: meta.table_id,
@@ -63,7 +63,7 @@ pub async fn check_schema_fence<B: KvClient>(
 ) -> Result<()> {
   let ts = backend.tso().await?;
   let key = obj_key(
-    fence.tenant_id.get(),
+    fence.org_id.get(),
     fence.db_id.get(),
     fence.schema_id.get(),
     fence.table_id.get(),

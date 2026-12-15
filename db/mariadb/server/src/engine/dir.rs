@@ -1,4 +1,4 @@
-//! Owned listener catalog snapshot and the tenant-filtered view over it.
+//! Owned listener catalog snapshot and the org-filtered view over it.
 
 use core::{cell::Cell, fmt};
 use std::rc::Rc;
@@ -7,8 +7,8 @@ use anydb_base::BoundedLru;
 
 use super::*;
 
-/// Maximum number of tenants one listener keeps resident.
-pub const RESIDENT_TENANT_CAP: usize = 64;
+/// Maximum number of orgs one listener keeps resident.
+pub const RESIDENT_ORG_CAP: usize = 64;
 
 /// Maximum number of cached table and database point lookups.
 pub const LOOKUP_ENTRY_CAP: usize = 512;
@@ -88,8 +88,8 @@ impl fmt::Debug for Lookup {
 /// Owned catalog snapshot served to the shared binder.
 #[derive(Debug, Default, Clone)]
 pub struct Directory {
-  /// Databases of the resident tenants.
-  pub(super) db_li: Rc<Vec<(TenantId, DatabaseMeta)>>,
+  /// Databases of the resident orgs.
+  pub(super) db_li: Rc<Vec<(OrgId, DatabaseMeta)>>,
   /// One schema per resident database.
   pub(super) schema_li: Rc<Vec<SchemaMeta>>,
   /// Tables of the resident databases.
@@ -98,8 +98,8 @@ pub struct Directory {
   pub(super) auto_li: Rc<Vec<(TableId, ColId)>>,
   /// Views of the resident databases and their `CREATE VIEW` text.
   pub(super) view_li: Rc<Vec<(ViewMeta, String)>>,
-  /// Resident tenants, least recently touched first.
-  tenant_li: Vec<TenantId>,
+  /// Resident orgs, least recently touched first.
+  org_li: Vec<OrgId>,
   /// Bounded point lookups over the resident rows, shared with clones.
   lookup: Rc<Lookup>,
   /// Table descriptor resolves served to statements, shared with clones.
@@ -111,14 +111,14 @@ pub struct Directory {
 }
 
 impl Directory {
-  /// Databases of every tenant served by this listener.
+  /// Databases of every org served by this listener.
   #[must_use]
-  pub fn database_li(&self) -> &[(TenantId, DatabaseMeta)] {
+  pub fn database_li(&self) -> &[(OrgId, DatabaseMeta)] {
     self.db_li.as_slice()
   }
 
-  /// Mutable database rows used while one tenant reloads.
-  pub(super) fn db_li_mut(&mut self) -> &mut Vec<(TenantId, DatabaseMeta)> {
+  /// Mutable database rows used while one org reloads.
+  pub(super) fn db_li_mut(&mut self) -> &mut Vec<(OrgId, DatabaseMeta)> {
     self.invalidate_lookup();
     Rc::make_mut(&mut self.db_li)
   }
@@ -139,10 +139,10 @@ impl Directory {
     Rc::make_mut(&mut self.view_li)
   }
 
-  /// Number of tenants currently resident in this listener.
+  /// Number of orgs currently resident in this listener.
   #[must_use]
-  pub fn resident_tenant_cnt(&self) -> usize {
-    self.tenant_li.len()
+  pub fn resident_org_cnt(&self) -> usize {
+    self.org_li.len()
   }
 
   /// Number of point lookups currently cached at one level.
@@ -166,27 +166,27 @@ impl Directory {
     Rc::make_mut(&mut self.lookup).clear();
   }
 
-  /// Marks one tenant resident, evicting the least recently touched one when
+  /// Marks one org resident, evicting the least recently touched one when
   /// the resident bound is reached.
-  pub(super) fn touch_tenant(&mut self, tenant_id: TenantId) {
-    if let Some(index) = self.tenant_li.iter().position(|id| *id == tenant_id) {
-      self.tenant_li.remove(index);
-    } else if self.tenant_li.len() >= RESIDENT_TENANT_CAP {
-      let oldest = self.tenant_li.remove(0);
-      self.evict_tenant(oldest);
+  pub(super) fn touch_org(&mut self, org_id: OrgId) {
+    if let Some(index) = self.org_li.iter().position(|id| *id == org_id) {
+      self.org_li.remove(index);
+    } else if self.org_li.len() >= RESIDENT_ORG_CAP {
+      let oldest = self.org_li.remove(0);
+      self.evict_org(oldest);
     }
-    self.tenant_li.push(tenant_id);
+    self.org_li.push(org_id);
   }
 
-  /// Drops every catalog row of one tenant.
-  fn evict_tenant(&mut self, tenant_id: TenantId) {
+  /// Drops every catalog row of one org.
+  fn evict_org(&mut self, org_id: OrgId) {
     let db_id_li: Vec<DatabaseId> = self
       .db_li
       .iter()
-      .filter(|(tenant, _)| *tenant == tenant_id)
+      .filter(|(org, _)| *org == org_id)
       .map(|(_, meta)| meta.db_id)
       .collect();
-    Rc::make_mut(&mut self.db_li).retain(|(tenant, _)| *tenant != tenant_id);
+    Rc::make_mut(&mut self.db_li).retain(|(org, _)| *org != org_id);
     for db_id in db_id_li {
       self.remove_db(db_id);
     }
@@ -206,19 +206,19 @@ impl Directory {
     }
   }
 
-  /// Looks up one database of `tenant_id` by name.
-  pub fn database(&self, tenant_id: TenantId, name: &str) -> Option<&DatabaseMeta> {
+  /// Looks up one database of `org_id` by name.
+  pub fn database(&self, org_id: OrgId, name: &str) -> Option<&DatabaseMeta> {
     let normalized = normalize_db_name_with_mode(name, self.lower_case_table_names);
-    let key = NameHashKey::new(tenant_id.get(), normalized.as_ref());
+    let key = NameHashKey::new(org_id.get(), normalized.as_ref());
     if let Some(index) = self.lookup.db_by_name.get(&key)
-      && let Some((tenant, meta)) = self.db_li.get(index as usize)
-      && *tenant == tenant_id
+      && let Some((org, meta)) = self.db_li.get(index as usize)
+      && *org == org_id
       && normalize_db_name_with_mode(meta.name.as_str(), self.lower_case_table_names) == normalized
     {
       return Some(meta);
     }
-    let found = self.db_li.iter().position(|(tenant, meta)| {
-      *tenant == tenant_id
+    let found = self.db_li.iter().position(|(org, meta)| {
+      *org == org_id
         && normalize_db_name_with_mode(meta.name.as_str(), self.lower_case_table_names)
           == normalized
     });
@@ -335,17 +335,17 @@ impl Directory {
   }
 
   /// Adds or refreshes one catalog database row and its implicit schema.
-  pub(super) fn ingest_database(&mut self, tenant_id: TenantId, meta: DatabaseMeta) {
+  pub(super) fn ingest_database(&mut self, org_id: OrgId, meta: DatabaseMeta) {
     self.invalidate_lookup();
     let db_id = meta.db_id;
     let schema_id = SchemaId::new(db_id.get());
     if let Some((_, held)) = Rc::make_mut(&mut self.db_li)
       .iter_mut()
-      .find(|(tenant, held)| *tenant == tenant_id && held.db_id == db_id)
+      .find(|(org, held)| *org == org_id && held.db_id == db_id)
     {
       *held = meta.clone();
     } else {
-      Rc::make_mut(&mut self.db_li).push((tenant_id, meta.clone()));
+      Rc::make_mut(&mut self.db_li).push((org_id, meta.clone()));
     }
     if let Some(schema) = Rc::make_mut(&mut self.schema_li)
       .iter_mut()
@@ -364,8 +364,8 @@ impl Directory {
   }
 
   /// Updates one resident database descriptor after a catalog rename.
-  pub(super) fn rename_database(&mut self, tenant_id: TenantId, meta: DatabaseMeta) {
-    self.ingest_database(tenant_id, meta);
+  pub(super) fn rename_database(&mut self, org_id: OrgId, meta: DatabaseMeta) {
+    self.ingest_database(org_id, meta);
   }
 
   /// Adds one catalog table row when absent.
@@ -400,26 +400,26 @@ impl Directory {
   }
 }
 
-/// Read-only view filtered to one tenant.
-pub struct TenantCatalog<'a> {
+/// Read-only view filtered to one org.
+pub struct OrgCatalog<'a> {
   dir: &'a Directory,
-  tenant_id: TenantId,
+  org_id: OrgId,
 }
 
-impl<'a> TenantCatalog<'a> {
-  /// Binds one directory snapshot to a tenant.
-  pub const fn new(dir: &'a Directory, tenant_id: TenantId) -> Self {
-    Self { dir, tenant_id }
+impl<'a> OrgCatalog<'a> {
+  /// Binds one directory snapshot to an org.
+  pub const fn new(dir: &'a Directory, org_id: OrgId) -> Self {
+    Self { dir, org_id }
   }
 }
 
-impl CatalogView for TenantCatalog<'_> {
+impl CatalogView for OrgCatalog<'_> {
   fn database_by_id(&self, db_id: DatabaseId) -> Option<&DatabaseMeta> {
     self.dir.database_by_id(db_id)
   }
 
   fn database_by_name(&self, name: &str) -> Option<&DatabaseMeta> {
-    self.dir.database(self.tenant_id, name)
+    self.dir.database(self.org_id, name)
   }
 
   fn schema_by_name(&self, db_id: DatabaseId, name: &str) -> Option<&SchemaMeta> {
@@ -527,7 +527,7 @@ mod tests {
   /// Builds one minimal resident table row.
   fn table(id: u64) -> TableMeta {
     TableMeta {
-      tenant_id: TenantId::new(1),
+      org_id: OrgId::new(1),
       db_id: DatabaseId::new(1),
       schema_id: SchemaId::new(1),
       table_id: TableId::new(id),
@@ -586,11 +586,9 @@ mod tests {
       name: "appdb".into(),
       ..DatabaseMeta::default()
     };
-    dir.ingest_database(TenantId::new(1), meta);
+    dir.ingest_database(OrgId::new(1), meta);
     assert_eq!(
-      dir
-        .database(TenantId::new(1), "appdb")
-        .map(|meta| meta.db_id),
+      dir.database(OrgId::new(1), "appdb").map(|meta| meta.db_id),
       Some(DatabaseId::new(7))
     );
     assert_eq!(
@@ -599,6 +597,6 @@ mod tests {
         .map(|meta| meta.name.as_str()),
       Some("appdb")
     );
-    assert!(dir.database(TenantId::new(1), "missing").is_none());
+    assert!(dir.database(OrgId::new(1), "missing").is_none());
   }
 }

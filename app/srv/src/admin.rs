@@ -121,8 +121,8 @@ pub struct MetricsSnapshot {
   pub region_retry_cnt: u64,
   /// Replication lag in milliseconds.
   pub replication_lag_ms: u64,
-  /// Creation-time tenant timeout template, if configured.
-  pub default_tenant_timeout_ms: Option<u64>,
+  /// Creation-time org timeout template, if configured.
+  pub default_org_timeout_ms: Option<u64>,
   /// Seconds since the process started.
   pub uptime_s: u64,
 }
@@ -258,9 +258,9 @@ impl MetricsSnapshot {
     let _ = writeln!(out, "anydb_region_retry_total {}", self.region_retry_cnt);
     out.push_str("# TYPE anydb_replication_lag_ms gauge\n");
     let _ = writeln!(out, "anydb_replication_lag_ms {}", self.replication_lag_ms);
-    if let Some(ms) = self.default_tenant_timeout_ms {
-      out.push_str("# TYPE anydb_default_tenant_timeout_ms gauge\n");
-      let _ = writeln!(out, "anydb_default_tenant_timeout_ms {ms}");
+    if let Some(ms) = self.default_org_timeout_ms {
+      out.push_str("# TYPE anydb_default_org_timeout_ms gauge\n");
+      let _ = writeln!(out, "anydb_default_org_timeout_ms {ms}");
     }
     out.push_str("# TYPE anydb_uptime_seconds gauge\n");
     let _ = writeln!(out, "anydb_uptime_seconds {}", self.uptime_s);

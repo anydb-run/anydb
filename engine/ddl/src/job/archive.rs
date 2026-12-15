@@ -2,7 +2,7 @@
 //!
 //! An archived job is keyed by the timestamp of the transaction that moved it
 //! out of the active queue, so retention follows queue order instead of each
-//! tenant's local job counter. A key-only index row shares that order and lets
+//! org's local job counter. A key-only index row shares that order and lets
 //! pruning find the retention boundary without reading history payloads.
 
 use std::time::Instant;
@@ -29,17 +29,17 @@ const ARCHIVE_PRUNE_PAGE: u32 = 256;
 /// Key bytes one pruning call may delete before leaving the rest for later.
 const ARCHIVE_PRUNE_BYTE_CNT: usize = 256 * 1024;
 
-/// Key of one archived job row ordered by archive time, tenant and job.
+/// Key of one archived job row ordered by archive time, org and job.
 ///
 /// The transaction timestamp is the ordering instant: two archives that
 /// commit concurrently are ordered by the TSO they observed, with the stable
-/// tenant and job identity breaking a tie. The previous `(job_id, tenant)`
-/// order mixed unrelated tenants' local counters.
-pub(crate) fn archive_key(shard: u16, archive_ts: u64, tenant_id: u64, job_id: u64) -> Vec<u8> {
+/// org and job identity breaking a tie. The previous `(job_id, org)`
+/// order mixed unrelated orgs' local counters.
+pub(crate) fn archive_key(shard: u16, archive_ts: u64, org_id: u64, job_id: u64) -> Vec<u8> {
   let mut out = shard_prefix(ARCHIVE_TAG, shard);
   out.reserve(24);
   out.extend_from_slice(&archive_ts.to_be_bytes());
-  out.extend_from_slice(&tenant_id.to_be_bytes());
+  out.extend_from_slice(&org_id.to_be_bytes());
   out.extend_from_slice(&job_id.to_be_bytes());
   out
 }
@@ -48,8 +48,8 @@ pub(crate) fn archive_key(shard: u16, archive_ts: u64, tenant_id: u64, job_id: u
 ///
 /// The value is empty: pruning only needs keys, so it never loads a full
 /// history payload on the response path.
-fn archive_index_key(shard: u16, archive_ts: u64, tenant_id: u64, job_id: u64) -> Vec<u8> {
-  let mut out = archive_key(shard, archive_ts, tenant_id, job_id);
+fn archive_index_key(shard: u16, archive_ts: u64, org_id: u64, job_id: u64) -> Vec<u8> {
+  let mut out = archive_key(shard, archive_ts, org_id, job_id);
   out[RECORD_TAG_POS] = ARCHIVE_INDEX_TAG;
   out
 }
@@ -70,15 +70,15 @@ impl<B: KvClient> DdlQueue<B> {
     lease: &L,
     budget: TimeoutBudget,
   ) -> Result<()> {
-    let shard = self.shard_of(job.tenant_id);
+    let shard = self.shard_of(job.org_id);
     if shard != lease.shard() {
       return Err(Error::LeaseLost);
     }
     let ts = self.backend.tso().await?;
     let mut mutation_li = lease.fence_mutation_li(ts, false, budget).await?;
-    let active = active_key(shard, job.job_id, job.tenant_id);
-    let archive = archive_key(shard, ts, job.tenant_id, job.job_id);
-    let archive_index = archive_index_key(shard, ts, job.tenant_id, job.job_id);
+    let active = active_key(shard, job.job_id, job.org_id);
+    let archive = archive_key(shard, ts, job.org_id, job.job_id);
+    let archive_index = archive_index_key(shard, ts, job.org_id, job.job_id);
     let mut terminal = job.clone();
     if !terminal.state.is_terminal() {
       terminal.state = DdlJobState::Done;

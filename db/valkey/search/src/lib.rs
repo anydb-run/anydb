@@ -7,7 +7,7 @@
 //! created on one instance and a document written on another are immediately
 //! visible to the next `FT.SEARCH`.
 //!
-//! [`SearchEngine`] owns only the keyspace binding and the tenant/database
+//! [`SearchEngine`] owns only the keyspace binding and the org/database
 //! scope. [`SearchIndex`] is a stateless view of one persisted definition, and
 //! the transactional hooks `on_hash_write` / `on_json_write` / `on_key_delete`
 //! keep the indexes synchronized with live Hash and JSON mutations.

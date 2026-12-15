@@ -1,13 +1,13 @@
 //! Bootstrap credential resolution for standalone engine listeners.
 //!
-//! Default tenants are seeded once, so a malformed password variable must fail
+//! Default orgs are seeded once, so a malformed password variable must fail
 //! at boot instead of silently installing an unintended verifier.
 
 use std::env::var_os;
 
 use crate::error::{Error, Result};
 
-/// Environment variable carrying the bootstrap password of the default Valkey tenant.
+/// Environment variable carrying the bootstrap password of the default Valkey org.
 #[cfg(feature = "valkey")]
 pub(super) const VALKEY_PASSWORD_ENV: &str = "ANYDB_VALKEY_PASSWORD";
 /// Environment variable that explicitly allows a passwordless Valkey bootstrap.
@@ -30,7 +30,7 @@ pub(super) fn required_env_password(
 ) -> Result<Option<String>> {
   let Some(raw) = var_os(env_name) else {
     if allow_passwordless(allow_no_password_env) {
-      log::warn!("{allow_no_password_env} is set: the default tenant starts without a password");
+      log::warn!("{allow_no_password_env} is set: the default org starts without a password");
       return Ok(None);
     }
     return Err(Error::Invalid(format!(

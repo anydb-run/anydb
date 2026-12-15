@@ -255,7 +255,7 @@ async fn cmd_move<B: KvClient + 'static>(
   // resolved map entry, so prime the cache before either is opened. The target
   // is registered so a rotation retry refreshes this second range as well.
   ctx.set_aux_db(db_id);
-  if let Err(err) = ctx.backend.ensure_db(ctx.tenant_id, db_id, true).await {
+  if let Err(err) = ctx.backend.ensure_db(ctx.org_id, db_id, true).await {
     return store_err(sink, err);
   }
   let handle = match ctx.open() {
@@ -462,7 +462,7 @@ async fn cmd_copy<B: KvClient + 'static>(
   // A cross-database copy resolves the destination range in the same retry
   // contract as `MOVE`, so the target is registered before it is opened.
   ctx.set_aux_db(db_id);
-  if let Err(err) = ctx.backend.ensure_db(ctx.tenant_id, db_id, true).await {
+  if let Err(err) = ctx.backend.ensure_db(ctx.org_id, db_id, true).await {
     return store_err(sink, err);
   }
   // The source is always read through the selected database; a cross-database

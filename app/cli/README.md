@@ -4,7 +4,7 @@
 
 # anydb_cli
 
-`anydb` is the unified command-line entry point for anydb: it is both a pure-Rust interactive client for PostgreSQL v3 and a one-stop operations tool for tenants, databases, roles, replication, and billing. The binary is named `anydb`, the crate is named `anydb_cli`, and it deliberately avoids depending on `app/embed` so it can be built in parallel with the embedded engine.
+`anydb` is the unified command-line entry point for anydb: it is both a pure-Rust interactive client for PostgreSQL v3 and a one-stop operations tool for orgs, databases, roles, replication, and billing. The binary is named `anydb`, the crate is named `anydb_cli`, and it deliberately avoids depending on `app/embed` so it can be built in parallel with the embedded engine.
 
 The protocol layer directly reuses the framing and TLS transport from [`pg/net`](https://atomgit.com/anydb/anydb/tree/main/pg/net), and the startup packets, SCRAM-SHA-256, `RowDescription`, and `DataRow` encoding/decoding from [`pg/proto`](https://atomgit.com/anydb/anydb/tree/main/pg/proto). Keyspace and health-check commands are accessed via the PD HTTP API v2 and do not require starting the TiKV client runtime.
 
@@ -15,7 +15,7 @@ The protocol layer directly reuses the framing and TLS transport from [`pg/net`]
 - [Subcommands](#subcommands)
   - [`shell`](#shell)
   - [`keyspace`](#keyspace)
-  - [`tenant`](#tenant)
+  - [`org`](#org)
   - [`database`](#database)
   - [`role`](#role)
   - [`repl`](#repl)
@@ -54,10 +54,10 @@ cargo run -p anydb_cli -- shell -c "SELECT 1"
 | --- | --- |
 | `--host <HOST>` | PostgreSQL / anydbd address, default `127.0.0.1` |
 | `--port <PORT>` | Port, default `5432` |
-| `--user <USER>` | Login role, which can be written as `role@tenant` |
+| `--user <USER>` | Login role, which can be written as `role@org` |
 | `--password <PASSWORD>` | Password; if not provided, reads `PGPASSWORD` |
 | `--database <DATABASE>` | Target database |
-| `--tenant <TENANT>` | Session tenant; takes precedence over the tenant in `role@tenant` |
+| `--org <ORG>` | Session org; takes precedence over the org in `role@org` |
 | `--keyspace-prefix <PREFIX>` | API v2 keyspace prefix, default `anydb` |
 | `--pd <PD>` | PD HTTP address, default `127.0.0.1:2379` |
 | `--sslmode <MODE>` | `disable`, `allow`, `prefer`, `require`, `verify-ca`, `verify-full` |
@@ -69,9 +69,9 @@ A explicitly provided `--keyspace-prefix` is sent to anydbd as the `keyspace` st
 
 Login routing is aligned with `pg/server`:
 
-1. `--tenant` is passed via the `tenant` startup parameter and `options=-c tenant=...`.
-2. `--user role@tenant` passes the composite role name directly to the server for resolution.
-3. TLS SNI uses `--host`; when a certificate overrides the `<tenant>.domain` convention, the server resolves the tenant from the leftmost label.
+1. `--org` is passed via the `org` startup parameter and `options=-c org=...`.
+2. `--user role@org` passes the composite role name directly to the server for resolution.
+3. TLS SNI uses `--host`; when a certificate overrides the `<org>.domain` convention, the server resolves the org from the leftmost label.
 
 ## Configuration Files
 
@@ -83,15 +83,15 @@ port: 5432
 user: postgres
 password: secret
 database: postgres
-tenant: acme
+org: acme
 keyspace_prefix: anydb
 pd: 127.0.0.1:2379
 sslmode: prefer
 format: json
-default_tenant_timeout: 5s
+default_org_timeout: 5s
 ```
 
-`default_tenant_timeout` serves as a fallback for `statement_timeout` only when no timeout parameters are explicitly specified in `tenant create` / `tenant set-timeout`. The CLI imposes no global hard cap; the effective limit is the smallest non-zero value across the tenant, database, role, and session layers.
+`default_org_timeout` serves as a fallback for `statement_timeout` only when no timeout parameters are explicitly specified in `org create` / `org set-timeout`. The CLI imposes no global hard cap; the effective limit is the smallest non-zero value across the org, database, role, and session layers.
 
 ## Subcommands
 
@@ -116,20 +116,20 @@ anydb keyspace state anydb
 
 `load` performs a load-only by default; if the keyspace is missing, add `--auto-create` to issue a `POST /pd/api/v2/keyspaces` request. `state` returns a non-zero exit code when the state is not `ENABLED`.
 
-### `tenant`
+### `org`
 
 ```bash
-anydb tenant create acme --statement-timeout 5s --max-conn 100
-anydb tenant list
-anydb tenant set-timeout acme --lock-timeout 1s
-anydb tenant set-tls acme require
-anydb tenant use acme
-anydb tenant drop acme --cascade
+anydb org create acme --statement-timeout 5s --max-conn 100
+anydb org list
+anydb org set-timeout acme --lock-timeout 1s
+anydb org set-tls acme require
+anydb org use acme
+anydb org drop acme --cascade
 ```
 
-`tenant use` executes `SET anydb.tenant` in the current session and does not persist after the process exits; subsequent commands should explicitly pass `--tenant acme`.
+`org use` executes `SET anydb.org` in the current session and does not persist after the process exits; subsequent commands should explicitly pass `--org acme`.
 
-Timeout parameters support the `ms`, `s`, `m`, `h`, and `d` suffixes, generating `CREATE TENANT ... WITH (...)` or `ALTER TENANT ... SET (...)`.
+Timeout parameters support the `ms`, `s`, `m`, `h`, and `d` suffixes, generating `CREATE ORG ... WITH (...)` or `ALTER ORG ... SET (...)`.
 
 ### `database`
 
@@ -140,7 +140,7 @@ anydb database alter app --reset all
 anydb database list
 ```
 
-When `SET` exceeds the current tenant cap or sets an intra-tenant cap to `0`, the server returns `42501`; the CLI displays it as-is and suggests lowering the value or contacting `TenantAdmin`. `RESET` causes the child layer to re-inherit the tenant cap.
+When `SET` exceeds the current org cap or sets an intra-org cap to `0`, the server returns `42501`; the CLI displays it as-is and suggests lowering the value or contacting `OrgAdmin`. `RESET` causes the child layer to re-inherit the org cap.
 
 ### `role`
 
@@ -152,7 +152,7 @@ anydb role list
 anydb role drop alice
 ```
 
-Roles are stored in `SYS_META_ROLE` (physical table 14) and are isolated by tenant; a role with the same name is invisible in other tenants. `--conn-limit` and timeout caps are likewise constrained by the tenant ceiling.
+Roles are stored in `SYS_META_ROLE` (physical table 14) and are isolated by org; a role with the same name is invisible in other orgs. `--conn-limit` and timeout caps are likewise constrained by the org ceiling.
 
 ### `repl`
 
@@ -169,14 +169,14 @@ anydb repl verify-sync --table public.orders --pk id --chunk 2000 \
 ### `usage` / `billing`
 
 ```bash
-anydb usage tenant
-anydb usage database --tenant-id 1
+anydb usage org
+anydb usage database --org-id 1
 anydb billing current --format json
 anydb billing hourly --limit 24
 anydb billing export --kind daily --out daily.csv
 ```
 
-Read-only queries against `pg_stat_tenant_usage`, `pg_stat_database_usage`, `pg_billing_current`, `pg_billing_usage_hourly`, and `pg_billing_usage_daily`. `export` automatically falls back to CSV when the global format is `table`; use `--format json` to export as JSON.
+Read-only queries against `pg_stat_org_usage`, `pg_stat_database_usage`, `pg_billing_current`, `pg_billing_usage_hourly`, and `pg_billing_usage_daily`. `export` automatically falls back to CSV when the global format is `table`; use `--format json` to export as JSON.
 
 ### `doctor`
 
@@ -208,9 +208,9 @@ CARGO_TARGET_DIR=/tmp/anydb_w_cli cargo nextest run -p anydb_cli
 
 Test coverage:
 
-- `clap_args` parsing, `serde_nt` configuration priority, `--sslmode` / `--no-tls`, and `role@tenant` target formatting.
+- `clap_args` parsing, `serde_nt` configuration priority, `--sslmode` / `--no-tls`, and `role@org` target formatting.
 - SQL generation, duration parsing, JSON/CSV formatting, and hash chunking logic.
-- A lightweight mock PG Wire responder built on a `pg/net` listener: cleartext and SCRAM-SHA-256 authentication, `shell -c`, `billing current`, `tenant create` DDL pass-through validation, and `42501` passthrough.
+- A lightweight mock PG Wire responder built on a `pg/net` listener: cleartext and SCRAM-SHA-256 authentication, `shell -c`, `billing current`, `org create` DDL pass-through validation, and `42501` passthrough.
 - `sslmode=allow` reconnects and upgrades to TLS after plaintext is rejected with `28000`; the connection remains reusable after a `hash_page` error.
 - Simulates PD and PG endpoints to verify that `doctor` returns a non-zero exit code when a Store is offline or overloaded, Region count is missing, or required TLS is rejected.
 

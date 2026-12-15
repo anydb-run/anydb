@@ -16,7 +16,7 @@ use super::{
   },
   database_role::{
     exec_alter_database, exec_alter_role, exec_create_database, exec_create_role,
-    exec_drop_database, exec_drop_role, require_superuser, require_tenant_admin,
+    exec_drop_database, exec_drop_role, require_org_admin, require_superuser,
   },
   default_acl::{exec_alter_default_priv, validate_operator_class},
   drop::{exec_drop, exec_truncate},
@@ -78,7 +78,7 @@ pub(crate) async fn try_exec_ddl<B: KvClient>(
       }
     }
     engine
-      .ensure_db_loaded(auth.tenant_id, auth.db_id, budget)
+      .ensure_db_loaded(auth.org_id, auth.db_id, budget)
       .await
       .map_err(store_diag)?;
     let Ok(parsed) = parse(sql) else {
@@ -108,30 +108,28 @@ pub(crate) async fn try_exec_ddl<B: KvClient>(
       .catalog
       .dir
       .borrow()
-      .table_li(auth.tenant_id, auth.db_id)
+      .table_li(auth.org_id, auth.db_id)
       .map(|(_, embed)| (embed.meta.table_id, embed.meta.table_version))
       .collect();
     let tag = match parsed.stmt(stmt_id) {
       Stmt::Create(create) => match &create.object {
-        CreateObject::Tenant(def) => {
-          require_superuser(auth, "create tenant")?;
+        CreateObject::Org(def) => {
+          require_superuser(auth, "create org")?;
           let name = node_list_name(arena, def.name)?;
-          pinned(|| {
-            engine.create_tenant_budget(&name, engine.runtime.default_tenant_timeout, budget)
-          })
-          .await
-          .map_err(store_diag)?;
-          Some(String::from("CREATE TENANT"))
+          pinned(|| engine.create_org_budget(&name, engine.runtime.default_org_timeout, budget))
+            .await
+            .map_err(store_diag)?;
+          Some(String::from("CREATE ORG"))
         }
         CreateObject::Database(def) => {
-          require_tenant_admin(auth, "create database")?;
-          // `CREATEDB` is an explicit catalog privilege; a tenant administrator
+          require_org_admin(auth, "create database")?;
+          // `CREATEDB` is an explicit catalog privilege; an org administrator
           // without the flag must not create databases.
           if !auth.is_superuser {
             let creator = engine
-              .tenant_store()
+              .org_store()
               .map_err(store_diag)?
-              .get_role(auth.tenant_id, EngineKind::Pg, auth.role_id, budget)
+              .get_role(auth.org_id, EngineKind::Pg, auth.role_id, budget)
               .await
               .map_err(store_diag)?;
             if !creator.is_some_and(|role| role.can_create_db) {
@@ -194,14 +192,14 @@ pub(crate) async fn try_exec_ddl<B: KvClient>(
             .catalog
             .dir
             .borrow()
-            .sequence_in(auth.tenant_id, auth.db_id, schema_id, &name)
+            .sequence_in(auth.org_id, auth.db_id, schema_id, &name)
             .is_some();
           let live_exists = !exists_in_dir
             && pinned(|| {
               engine
                 .catalog
                 .kv
-                .list_seq_li(auth.tenant_id, auth.db_id, schema_id, budget)
+                .list_seq_li(auth.org_id, auth.db_id, schema_id, budget)
             })
             .await
             .map_err(store_diag)?
@@ -247,7 +245,7 @@ pub(crate) async fn try_exec_ddl<B: KvClient>(
               1
             }
           });
-          let pg_oid = pinned(|| engine.alloc_nonzero_oid(auth.tenant_id, auth.db_id, budget))
+          let pg_oid = pinned(|| engine.alloc_nonzero_oid(auth.org_id, auth.db_id, budget))
             .await
             .map_err(store_diag)?;
           let entry = SequenceEntry {
@@ -272,7 +270,7 @@ pub(crate) async fn try_exec_ddl<B: KvClient>(
           pinned(|| {
             catalog_store::persist_sequence_row(
               &engine.catalog.kv,
-              auth.tenant_id,
+              auth.org_id,
               auth.db_id,
               &entry,
               budget,
@@ -292,7 +290,7 @@ pub(crate) async fn try_exec_ddl<B: KvClient>(
           })
           .await?;
           let def_seq_li = engine.catalog.acl.borrow().matching_default_grantee_li(
-            auth.tenant_id,
+            auth.org_id,
             auth.db_id,
             auth.role_id,
             schema_id,
@@ -309,7 +307,7 @@ pub(crate) async fn try_exec_ddl<B: KvClient>(
               })
               .collect();
             let target = ObjAclTarget {
-              tenant_id: auth.tenant_id,
+              org_id: auth.org_id,
               db_id: auth.db_id,
               kind: ObjAclKind::Sequence,
               obj_id: u64::from(pg_oid.get()),
@@ -333,7 +331,7 @@ pub(crate) async fn try_exec_ddl<B: KvClient>(
           }
           if start_val != 1 || increment_by != 1 {
             let (key, kind) = engine
-              .sequence_auto_key(auth.tenant_id, auth.db_id, schema_id, &name, pg_oid)
+              .sequence_auto_key(auth.org_id, auth.db_id, schema_id, &name, pg_oid)
               .map_err(store_diag)?;
             engine
               .catalog
@@ -343,7 +341,7 @@ pub(crate) async fn try_exec_ddl<B: KvClient>(
               .map_err(store_diag)?;
           }
           engine.catalog.sequence.borrow_mut().invalidate_seq(
-            auth.tenant_id,
+            auth.org_id,
             auth.db_id,
             schema_id,
             &name,
@@ -352,8 +350,8 @@ pub(crate) async fn try_exec_ddl<B: KvClient>(
             .catalog
             .dir
             .borrow_mut()
-            .insert_sequence(auth.tenant_id, auth.db_id, entry);
-          engine.bump_catalog_epoch(auth.tenant_id, auth.db_id, None);
+            .insert_sequence(auth.org_id, auth.db_id, entry);
+          engine.bump_catalog_epoch(auth.org_id, auth.db_id, None);
           Some(String::from("CREATE SEQUENCE"))
         }
         CreateObject::Policy(def) => {
@@ -472,11 +470,11 @@ pub(crate) async fn try_exec_ddl<B: KvClient>(
           pinned(|| exec_alter_sequence(&ctx, def)).await?;
           Some(String::from("ALTER SEQUENCE"))
         }
-        AlterObject::Tenant(_) => {
-          require_superuser(auth, "alter tenant")?;
+        AlterObject::Org(_) => {
+          require_superuser(auth, "alter org")?;
           return Err(pg_error(
             SQLSTATE_FEATURE_NOT_SUPPORTED,
-            "ALTER TENANT is not supported",
+            "ALTER ORG is not supported",
           ));
         }
         AlterObject::Function(_) => {
@@ -520,7 +518,7 @@ pub(crate) async fn try_exec_ddl<B: KvClient>(
           exec_drop(&ctx, drop, plugin_txn).await?;
         }
         let tag = match drop.kind {
-          DropKind::Tenant => "DROP TENANT",
+          DropKind::Org => "DROP ORG",
           DropKind::Database => "DROP DATABASE",
           DropKind::Schema => "DROP SCHEMA",
           DropKind::Table => "DROP TABLE",
@@ -559,7 +557,7 @@ pub(crate) async fn try_exec_ddl<B: KvClient>(
               .catalog
               .dir
               .borrow()
-              .view_in(auth.tenant_id, auth.db_id, schema_id, name)
+              .view_in(auth.org_id, auth.db_id, schema_id, name)
               .is_some()
           })
           .ok_or_else(|| {
@@ -612,7 +610,7 @@ pub(crate) async fn try_exec_ddl<B: KvClient>(
         version_snapshot_li
           .into_iter()
           .filter_map(|(table_id, planned_version)| {
-            match dir.table_by_id(auth.tenant_id, auth.db_id, table_id) {
+            match dir.table_by_id(auth.org_id, auth.db_id, table_id) {
               Some(embed) if embed.meta.table_version != planned_version => {
                 Some((table_id, Some(embed.meta.clone())))
               }

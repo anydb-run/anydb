@@ -4,7 +4,7 @@ use core::{
   ops::Range,
 };
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
   Error, HLL_DENSE_BYTES, HLL_ENC_DENSE, HLL_ENC_SPARSE, PhysDb, SetCfg, ValkeyKeyspace,
@@ -53,7 +53,7 @@ fn racy_now() -> u64 {
     });
     let codec = cluster.codec("anydb").unwrap();
     let client = MockTiKvClient::new(cluster, codec);
-    let store = ValkeyStore::new(client, keyspace, tenant(), db())
+    let store = ValkeyStore::new(client, keyspace, org(), db())
       .unwrap()
       .with_clock(now_ms);
     block_on(store.pfadd(b"hll", &[b"beta".to_vec()])).unwrap();
@@ -71,8 +71,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   })
 }
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn db() -> DatabaseId {
@@ -88,14 +88,14 @@ fn store() -> (ValkeyStore<MockTiKvClient>, MockCluster, ValkeyKeyspace) {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster.clone(), codec);
-  let store = ValkeyStore::new(client, keyspace.clone(), tenant(), db())
+  let store = ValkeyStore::new(client, keyspace.clone(), org(), db())
     .unwrap()
     .with_clock(now_ms);
   (store, cluster, keyspace)
 }
 
 fn meta_of(cluster: &MockCluster, keyspace: &ValkeyKeyspace, key: &[u8]) -> Option<ValkeyMeta> {
-  let physical = keyspace.pack(&meta_key(tenant(), phys(), key));
+  let physical = keyspace.pack(&meta_key(org(), phys(), key));
   cluster
     .get_value(&physical, cluster.tso_one())
     .map(|raw| decode_meta(&raw).unwrap())
@@ -107,7 +107,7 @@ fn chunk_value(
   version: u64,
   idx: u32,
 ) -> Option<Vec<u8>> {
-  let physical = keyspace.pack(&chunk_key(tenant(), phys(), version, idx));
+  let physical = keyspace.pack(&chunk_key(org(), phys(), version, idx));
   cluster.get_value(&physical, cluster.tso_one())
 }
 
@@ -156,7 +156,7 @@ fn concurrent_pfadd_rejects_the_stale_estimate() {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster.clone(), codec);
-  let store = ValkeyStore::new(client, keyspace.clone(), tenant(), db())
+  let store = ValkeyStore::new(client, keyspace.clone(), org(), db())
     .unwrap()
     .with_clock(racy_now);
   RACE.with(|slot| {

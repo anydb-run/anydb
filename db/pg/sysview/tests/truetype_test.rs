@@ -1,6 +1,6 @@
 //! `information_schema._pg_truetypid` and `_pg_truetypmod` behavior.
 
-use anydb_base::{DatabaseId, OwnedDatum, RoleId, SqlArray, SqlType, TenantId};
+use anydb_base::{DatabaseId, OrgId, OwnedDatum, RoleId, SqlArray, SqlType};
 use anydb_sysview::{SessionAuth, SnapshotSource, SysContext, SysFuncEval};
 
 fn text(value: &str) -> OwnedDatum {
@@ -33,11 +33,11 @@ fn typ(typtype: &str, typbasetype: &str, typtypmod: &str) -> OwnedDatum {
 
 fn setup() -> (SnapshotSource, SysContext) {
   let session = SessionAuth::database_scoped(
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(1),
     RoleId::new(10),
     "anydb",
-    "tenant_a",
+    "org_a",
     "alice",
   );
   (

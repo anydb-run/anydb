@@ -5,7 +5,7 @@ mod support;
 use core::cell::Cell;
 use std::{rc::Rc, thread};
 
-use anydb_base::TenantId;
+use anydb_base::OrgId;
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_server::{MeshEvent, MeshPub, PubSubInbox, ValkeyServer, ValkeySession};
 use hio::{IoResult, MockRuntime, rt::tuning::CoreState, r#trait::RemoteWake};
@@ -25,7 +25,7 @@ fn remote_wake() -> IoResult<()> {
 
 fn message() -> MeshEvent {
   MeshEvent::Pub(MeshPub {
-    tenant_id: TenantId::new(7),
+    org_id: OrgId::new(7),
     is_shard: false,
     channel: b"news".to_vec(),
     payload: b"hi".to_vec(),
@@ -82,7 +82,7 @@ fn remote_peer_wakes_sleeping_core() {
   // The publisher runs on another thread, so the parked target is claimed
   // through its sleep gate and the wake really fires across the core boundary.
   let handle = target.sender();
-  let (wake, tenant_id) = thread::scope(|scope| {
+  let (wake, org_id) = thread::scope(|scope| {
     scope
       .spawn(move || {
         let (client, keyspace) = snapshot::data_backend("valkey");
@@ -97,18 +97,18 @@ fn remote_peer_wakes_sleeping_core() {
         server.add_remote_peer(handle);
         let mut publisher = ValkeySession::new(RespVersion::Resp2, 1, [3; 16], 0);
         publish(&pub_rt, &server, &mut publisher, b"news", b"hi");
-        (wake_cnt(), publisher.tenant_id())
+        (wake_cnt(), publisher.org_id())
       })
       .join()
       .expect("publisher thread")
   });
   assert_eq!(wake, 1);
-  // The publisher tenant is whatever the snapshot plane resolved, so the
+  // The publisher org is whatever the snapshot plane resolved, so the
   // assertion reuses it instead of the fixture constant.
   assert_eq!(
     target.try_pop(),
     Some(MeshEvent::Pub(MeshPub {
-      tenant_id,
+      org_id,
       is_shard: false,
       channel: b"news".to_vec(),
       payload: b"hi".to_vec(),

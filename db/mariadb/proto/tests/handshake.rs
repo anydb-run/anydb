@@ -138,7 +138,7 @@ fn handshake_response_round_trips_a_lenenc_auth_response() {
     | CLIENT_PLUGIN_AUTH
     | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
     | CLIENT_SESSION_TRACK;
-  let mut response = HandshakeResponse41::new(capability, 1024, 0x2d, "tenant_user", &auth);
+  let mut response = HandshakeResponse41::new(capability, 1024, 0x2d, "org_user", &auth);
   response.auth_plugin_name = Some("caching_sha2_password");
   let mut wire = Vec::new();
   response.encode(&mut wire).expect("response encodes");

@@ -5,7 +5,7 @@ use core::{
   task::{Context, Poll, Waker},
 };
 
-use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget};
 use anydb_kv::{KvError, MutationEntry, TiKvTxn, TxnCfg, TxnMode};
 use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
 use anydb_valkey_queue::{Error, QueueCfg, ValkeyQueue};
@@ -31,8 +31,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   }
 }
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn db() -> DatabaseId {
@@ -66,7 +66,7 @@ fn setup() -> Fixture {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster.clone(), codec);
-  let queue = ValkeyQueue::new(client, keyspace.clone(), tenant(), db(), cfg)
+  let queue = ValkeyQueue::new(client, keyspace.clone(), org(), db(), cfg)
     .unwrap()
     .with_clock(now_ms);
   Fixture {
@@ -81,7 +81,7 @@ fn promote(fixture: &Fixture, key: &[u8]) -> u64 {
   let item_li: Vec<Vec<u8>> = (0..70).map(item).collect();
   block_on(fixture.queue.rpush(key, &item_li)).unwrap();
   block_on(fixture.queue.rpush(key, &item_li)).unwrap();
-  let physical = fixture.keyspace.pack(&meta_key(tenant(), phys(), key));
+  let physical = fixture.keyspace.pack(&meta_key(org(), phys(), key));
   let raw = fixture
     .cluster
     .get_value(&physical, fixture.cluster.tso_one())
@@ -104,8 +104,8 @@ fn optimistic_txn(fixture: &Fixture) -> TiKvTxn<MockTiKvClient> {
 }
 
 fn push_mutation_li(version: u64) -> Vec<MutationEntry> {
-  let meta = meta_key(tenant(), phys(), b"q");
-  let data = sub_key(tenant(), phys(), version, SubTag::Data, b"si-push");
+  let meta = meta_key(org(), phys(), b"q");
+  let data = sub_key(org(), phys(), version, SubTag::Data, b"si-push");
   vec![
     MutationEntry::shared_lock(&meta),
     MutationEntry::put(&data, b"pushed"),
@@ -149,7 +149,7 @@ fn emptying_pop_conflicts_with_an_in_flight_push() {
 
 fn hold_meta_lock(fixture: &Fixture) -> TiKvTxn<MockTiKvClient> {
   let codec = fixture.cluster.codec("anydb").unwrap();
-  let guard_key = meta_key(tenant(), phys(), b"q");
+  let guard_key = meta_key(org(), phys(), b"q");
   let mut guard = block_on(begin_mock(
     fixture.cluster.clone(),
     codec,
@@ -195,8 +195,8 @@ fn concurrent_push_locks_share_the_metadata_row() {
     .unwrap();
 
   let mut second = optimistic_txn(&fixture);
-  let meta = meta_key(tenant(), phys(), b"q");
-  let data = sub_key(tenant(), phys(), version, SubTag::Data, b"si-push-two");
+  let meta = meta_key(org(), phys(), b"q");
+  let data = sub_key(org(), phys(), version, SubTag::Data, b"si-push-two");
   let second_li = vec![
     MutationEntry::shared_lock(&meta),
     MutationEntry::put(&data, b"pushed"),

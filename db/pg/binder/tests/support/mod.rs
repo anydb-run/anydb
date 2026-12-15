@@ -1,7 +1,7 @@
 //! Test-only helpers for building detached Mode A catalog snapshots.
 
 use anydb_base::{
-  ColId, DatabaseId, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId, TierPolicy,
+  ColId, DatabaseId, OrgId, RoleId, SchemaId, ScopeId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_plan::TableSnapshot;
@@ -10,8 +10,8 @@ use hipstr::LocalHipStr;
 /// Description of a Mode A table built by [`shared_table`].
 #[derive(Debug, Clone, Copy)]
 pub struct SharedTableSpec<'a> {
-  /// Owning tenant.
-  pub tenant_id: TenantId,
+  /// Owning org.
+  pub org_id: OrgId,
   /// Owning database.
   pub db_id: DatabaseId,
   /// Owning schema.
@@ -31,7 +31,7 @@ pub struct SharedTableSpec<'a> {
 /// Convenience constructor for a Mode A table in tests.
 pub fn shared_table(spec: SharedTableSpec<'_>) -> TableSnapshot {
   let SharedTableSpec {
-    tenant_id,
+    org_id,
     db_id,
     schema_id,
     table_id,
@@ -48,7 +48,7 @@ pub fn shared_table(spec: SharedTableSpec<'_>) -> TableSnapshot {
     column_li.push(ColumnMeta::new(ColId::new(col_id), col_name, *ty));
   }
   let meta = TableMeta {
-    tenant_id,
+    org_id,
     db_id,
     schema_id,
     table_id,

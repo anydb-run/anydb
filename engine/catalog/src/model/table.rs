@@ -3,8 +3,8 @@
 use core::{mem::size_of, num::NonZeroU32};
 
 use anydb_base::{
-  ColId, DatabaseId, HandleKind, IndexId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TableId,
-  TenantId, TierPolicy,
+  ColId, DatabaseId, HandleKind, IndexId, OrgId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType,
+  TableId, TierPolicy,
 };
 use hipstr::LocalHipStr;
 use zerocopy::{
@@ -373,8 +373,8 @@ pub const fn is_int_handle_type(ty: SqlType) -> bool {
 /// One `pg_class` table row and its physical placement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableMeta {
-  /// Tenant owning the table.
-  pub tenant_id: TenantId,
+  /// Org owning the table.
+  pub org_id: OrgId,
   /// Database owning the table.
   pub db_id: DatabaseId,
   /// Schema owning the table.
@@ -558,7 +558,7 @@ impl TableMeta {
 pub struct ObjHeader {
   /// Table schema version.
   pub table_version: u64,
-  /// Tenant catalog epoch at publication time.
+  /// Org catalog epoch at publication time.
   pub catalog_epoch: u64,
 }
 

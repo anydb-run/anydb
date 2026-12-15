@@ -1,28 +1,28 @@
 use super::*;
 
-/// Physical tenant/database clamp derived from [`SessionAuth`].
+/// Physical org/database clamp derived from [`SessionAuth`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PhysicalClamp {
-  /// Pinned tenant, or `None` for a cluster-wide superuser.
-  pub tenant: Option<TenantId>,
-  /// Pinned database, or `None` when every database of the tenant is visible.
+  /// Pinned org, or `None` for a cluster-wide superuser.
+  pub org: Option<OrgId>,
+  /// Pinned database, or `None` when every database of the org is visible.
   pub db: Option<DatabaseId>,
 }
 
 impl PhysicalClamp {
-  /// Whether a row owned by `(tenant, db)` is visible.
-  pub fn admits(self, tenant: TenantId, db: DatabaseId) -> bool {
-    let tenant_ok = self.tenant.is_none_or(|pinned| pinned == tenant);
+  /// Whether a row owned by `(org, db)` is visible.
+  pub fn admits(self, org: OrgId, db: DatabaseId) -> bool {
+    let org_ok = self.org.is_none_or(|pinned| pinned == org);
     let db_ok = self.db.is_none_or(|pinned| pinned == db);
-    tenant_ok && db_ok
+    org_ok && db_ok
   }
 }
 
 /// Immutable authenticated identity of one session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionAuth {
-  /// Tenant owning the session.
-  pub tenant_id: TenantId,
+  /// Org owning the session.
+  pub org_id: OrgId,
   /// Database owning the session.
   pub db_id: DatabaseId,
   /// Authenticated role.
@@ -31,8 +31,8 @@ pub struct SessionAuth {
   pub scope: RoleScope,
   /// Bare database name matching `pg_database.datname`.
   pub db_name: String,
-  /// Tenant name.
-  pub tenant_name: String,
+  /// Org name.
+  pub org_name: String,
   /// Role name of the effective role (`current_user`).
   pub user_name: String,
   /// Login role name preserved across `SET ROLE` (`session_user`).
@@ -46,21 +46,21 @@ pub struct SessionAuth {
 impl SessionAuth {
   /// Builds a database-scoped session.
   pub fn database_scoped(
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     role_id: RoleId,
     db_name: impl Into<String>,
-    tenant_name: impl Into<String>,
+    org_name: impl Into<String>,
     user_name: impl Into<String>,
   ) -> Self {
     let user_name = user_name.into();
     Self {
-      tenant_id,
+      org_id,
       db_id,
       role_id,
       scope: RoleScope::DatabaseScoped,
       db_name: db_name.into(),
-      tenant_name: tenant_name.into(),
+      org_name: org_name.into(),
       login_user_name: user_name.clone(),
       user_name,
       is_superuser: false,
@@ -100,23 +100,23 @@ impl SessionAuth {
   pub const fn clamp(&self) -> PhysicalClamp {
     match self.scope {
       RoleScope::ClusterSuperuser => PhysicalClamp {
-        tenant: None,
+        org: None,
         db: None,
       },
-      RoleScope::TenantAdmin => PhysicalClamp {
-        tenant: Some(self.tenant_id),
+      RoleScope::OrgAdmin => PhysicalClamp {
+        org: Some(self.org_id),
         db: None,
       },
       RoleScope::DatabaseScoped => PhysicalClamp {
-        tenant: Some(self.tenant_id),
+        org: Some(self.org_id),
         db: Some(self.db_id),
       },
     }
   }
 
-  /// Whether this session may read rows owned by `(tenant, db)`.
-  pub fn admits(&self, tenant: TenantId, db: DatabaseId) -> bool {
-    self.clamp().admits(tenant, db)
+  /// Whether this session may read rows owned by `(org, db)`.
+  pub fn admits(&self, org: OrgId, db: DatabaseId) -> bool {
+    self.clamp().admits(org, db)
   }
 
   /// Rejects every write against a virtual relation.
@@ -128,8 +128,8 @@ impl SessionAuth {
 /// One per-node live usage counter row.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct UsageCounter {
-  /// Tenant owning the counter.
-  pub tenant_id: TenantId,
+  /// Org owning the counter.
+  pub org_id: OrgId,
   /// Database owning the counter.
   pub db_id: DatabaseId,
   /// TiKV node that accumulated it.
@@ -188,8 +188,8 @@ impl UsageCounter {
 /// One hourly billing bucket row.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct UsageBucket {
-  /// Tenant owning the bucket.
-  pub tenant_id: TenantId,
+  /// Org owning the bucket.
+  pub org_id: OrgId,
   /// Database owning the bucket.
   pub db_id: DatabaseId,
   /// TiKV node that accumulated it.
@@ -219,8 +219,8 @@ pub struct UsageBucket {
 /// One per-table usage row.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TableUsage {
-  /// Tenant owning the table.
-  pub tenant_id: TenantId,
+  /// Org owning the table.
+  pub org_id: OrgId,
   /// Database owning the table.
   pub db_id: DatabaseId,
   /// Logical table identifier.
@@ -252,20 +252,20 @@ impl UsageSnapshot {
   pub fn current_for(
     &self,
     session: &SessionAuth,
-    tenant: TenantId,
+    org: OrgId,
     db: DatabaseId,
     now_ts: i64,
   ) -> UsageCounter {
     let mut total = UsageCounter {
-      tenant_id: tenant,
+      org_id: org,
       db_id: db,
       ..UsageCounter::default()
     };
-    if !session.admits(tenant, db) {
+    if !session.admits(org, db) {
       return total;
     }
     for counter in &self.current_li {
-      if counter.tenant_id != tenant || counter.db_id != db {
+      if counter.org_id != org || counter.db_id != db {
         continue;
       }
       total.storage_byte = total.storage_byte.saturating_add(counter.storage_byte);
@@ -288,25 +288,23 @@ impl UsageSnapshot {
     total
   }
 
-  /// Byte-seconds with lazy carry-forward for one tenant/database.
+  /// Byte-seconds with lazy carry-forward for one org/database.
   pub fn carried_byte_sec(
     &self,
     session: &SessionAuth,
-    tenant: TenantId,
+    org: OrgId,
     db: DatabaseId,
     now_ts: i64,
   ) -> u128 {
-    self
-      .current_for(session, tenant, db, now_ts)
-      .storage_byte_sec
+    self.current_for(session, org, db, now_ts).storage_byte_sec
   }
 
   /// Storage bytes of one table.
-  pub fn table_byte(&self, tenant: TenantId, db: DatabaseId, table_id: TableId) -> u64 {
+  pub fn table_byte(&self, org: OrgId, db: DatabaseId, table_id: TableId) -> u64 {
     self
       .table_li
       .iter()
-      .filter(|row| row.tenant_id == tenant && row.db_id == db && row.table_id == table_id)
+      .filter(|row| row.org_id == org && row.db_id == db && row.table_id == table_id)
       .map(|row| row.storage_byte.saturating_add(row.index_byte))
       .fold(0_u64, u64::saturating_add)
   }
@@ -315,11 +313,11 @@ impl UsageSnapshot {
   pub fn database_byte(
     &self,
     session: &SessionAuth,
-    tenant: TenantId,
+    org: OrgId,
     db: DatabaseId,
     now_ts: i64,
   ) -> u64 {
-    let counter = self.current_for(session, tenant, db, now_ts);
+    let counter = self.current_for(session, org, db, now_ts);
     counter.storage_byte.saturating_add(counter.index_byte)
   }
 
@@ -327,14 +325,14 @@ impl UsageSnapshot {
   pub fn bucket_li_for(
     &self,
     session: &SessionAuth,
-    tenant: TenantId,
+    org: OrgId,
     db: DatabaseId,
     range: Option<Range<i64>>,
   ) -> impl Iterator<Item = &UsageBucket> {
     self.bucket_li.iter().filter(move |row| {
-      row.tenant_id == tenant
+      row.org_id == org
         && row.db_id == db
-        && session.admits(tenant, db)
+        && session.admits(org, db)
         && range
           .as_ref()
           .is_none_or(|window| window.contains(&row.bucket_start))
@@ -599,8 +597,8 @@ pub(crate) fn trigger_deparse_meta(trigger: &TriggerMeta) -> anydb_pg_gen::Trigg
 /// One live backend visible in cluster-wide `pg_stat_activity`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActivityMeta {
-  /// Tenant owning the backend.
-  pub tenant_id: TenantId,
+  /// Org owning the backend.
+  pub org_id: OrgId,
   /// Database owning the backend.
   pub db_id: DatabaseId,
   /// `pg_stat_activity.datid`.
@@ -652,8 +650,8 @@ pub struct ActivityMeta {
 /// One WAL sender visible in cluster-wide `pg_stat_replication`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReplicationMeta {
-  /// Tenant owning the sender.
-  pub tenant_id: TenantId,
+  /// Org owning the sender.
+  pub org_id: OrgId,
   /// WAL sender pid.
   pub pid: i32,
   /// `usesysid` of the replication role.
@@ -708,8 +706,8 @@ pub enum BackendSignalKind {
 /// One cross-node backend signal request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BackendSignal {
-  /// Tenant owning the target backend.
-  pub tenant_id: TenantId,
+  /// Org owning the target backend.
+  pub org_id: OrgId,
   /// Database owning the target backend.
   pub db_id: DatabaseId,
   /// Target backend pid.

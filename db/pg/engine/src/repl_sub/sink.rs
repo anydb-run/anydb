@@ -17,8 +17,8 @@ pub struct InboundSinkStorage<B: KvClient = TiKvClient> {
 /// [`TableStore`] with `txn_source = REPL_INBOUND_SOURCE` for loop avoidance.
 pub struct EmbedInboundSink<B: KvClient = TiKvClient> {
   backend: B,
-  dir: Rc<RefCell<TenantCatalog>>,
-  tenant_id: TenantId,
+  dir: Rc<RefCell<OrgCatalog>>,
+  org_id: OrgId,
   db_id: DatabaseId,
   active_txn: Option<SqlTxn<B>>,
   txn_source: u64,
@@ -65,19 +65,19 @@ fn inbound_handle(meta: &TableMeta, val_li: &[(ColId, OwnedDatum)]) -> ReplResul
 }
 
 impl<B: KvClient> EmbedInboundSink<B> {
-  /// Creates an inbound sink targeting one `(tenant_id, db_id)` database.
+  /// Creates an inbound sink targeting one `(org_id, db_id)` database.
   #[must_use]
   pub fn new(
     storage: InboundSinkStorage<B>,
-    dir: Rc<RefCell<TenantCatalog>>,
-    tenant_id: TenantId,
+    dir: Rc<RefCell<OrgCatalog>>,
+    org_id: OrgId,
     db_id: DatabaseId,
     auto_id: Rc<AutoIdCache<B>>,
   ) -> Self {
     Self {
       backend: storage.backend,
       dir,
-      tenant_id,
+      org_id,
       db_id,
       active_txn: None,
       txn_source: REPL_INBOUND_SOURCE,
@@ -105,7 +105,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
     self
       .dir
       .borrow()
-      .table(self.tenant_id, self.db_id, name)
+      .table(self.org_id, self.db_id, name)
       .is_some()
   }
 
@@ -113,7 +113,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
     let meta = {
       let dir = self.dir.borrow();
       dir
-        .table(self.tenant_id, self.db_id, &rel.relname)
+        .table(self.org_id, self.db_id, &rel.relname)
         .map(|embed| embed.meta.clone())
         .ok_or_else(|| {
           ReplError::Hook(format!(
@@ -131,23 +131,23 @@ impl<B: KvClient> EmbedInboundSink<B> {
   fn leaf_table_li(&self, parent_name: &str) -> ReplResult<Vec<(TableMeta, TableStore)>> {
     let mut stack = self
       .tier2
-      .partition_child_li(self.tenant_id, self.db_id, parent_name);
+      .partition_child_li(self.org_id, self.db_id, parent_name);
     let mut meta_li = Vec::new();
     {
       let dir = self.dir.borrow();
       while let Some(route) = stack.pop() {
         if self
           .tier2
-          .is_partitioned(self.tenant_id, self.db_id, &route.child_name)
+          .is_partitioned(self.org_id, self.db_id, &route.child_name)
         {
-          stack.extend(self.tier2.partition_child_li(
-            self.tenant_id,
-            self.db_id,
-            &route.child_name,
-          ));
+          stack.extend(
+            self
+              .tier2
+              .partition_child_li(self.org_id, self.db_id, &route.child_name),
+          );
           continue;
         }
-        if let Some(embed) = dir.table(self.tenant_id, self.db_id, &route.child_name) {
+        if let Some(embed) = dir.table(self.org_id, self.db_id, &route.child_name) {
           meta_li.push(embed.meta.clone());
         }
       }
@@ -203,11 +203,11 @@ impl<B: KvClient> EmbedInboundSink<B> {
     let mut cur_row = val_li.to_vec();
     while self
       .tier2
-      .is_partitioned(self.tenant_id, self.db_id, cur_meta.name.as_str())
+      .is_partitioned(self.org_id, self.db_id, cur_meta.name.as_str())
     {
       let key_col_li = self
         .tier2
-        .partition_key_col_li(self.tenant_id, self.db_id, cur_meta.name.as_str())
+        .partition_key_col_li(self.org_id, self.db_id, cur_meta.name.as_str())
         .unwrap_or_default();
       let mut key_row: Vec<PartValue> = Vec::with_capacity(key_col_li.len());
       for cid in &key_col_li {
@@ -225,12 +225,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
       }
       let route = self
         .tier2
-        .route_partition_row(
-          self.tenant_id,
-          self.db_id,
-          cur_meta.name.as_str(),
-          &[key_row],
-        )
+        .route_partition_row(self.org_id, self.db_id, cur_meta.name.as_str(), &[key_row])
         .ok_or_else(|| {
           ReplError::Hook(format!(
             "missing partition scheme for \"{}\"",
@@ -241,7 +236,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
       let child_meta = {
         let dir = self.dir.borrow();
         dir
-          .table(self.tenant_id, self.db_id, &route.child_name)
+          .table(self.org_id, self.db_id, &route.child_name)
           .map(|embed| embed.meta.clone())
           .ok_or_else(|| {
             ReplError::Hook(format!(
@@ -349,7 +344,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
       active_txn,
       tier2,
       auto_id,
-      tenant_id,
+      org_id,
       db_id,
       ..
     } = self;
@@ -360,7 +355,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
     let mut store = TiKvGinStore::new(txn);
     let alloc = GinDocAllocator::new(auto_id.as_ref());
     let ctx = GinWriteCtx {
-      tenant_id: *tenant_id,
+      org_id: *org_id,
       db_id: *db_id,
       // Refill hint only; the subscriber never orders records by wall time.
       now_ms: unix_now_ms(),
@@ -548,7 +543,7 @@ impl<B: KvClient> InboundSink for EmbedInboundSink<B> {
     };
     let partitioned = self
       .tier2
-      .is_partitioned(self.tenant_id, self.db_id, meta.name.as_str());
+      .is_partitioned(self.org_id, self.db_id, meta.name.as_str());
     let leaf_li = if partitioned {
       self.leaf_table_li(meta.name.as_str())?
     } else {
@@ -612,7 +607,7 @@ impl<B: KvClient> InboundSink for EmbedInboundSink<B> {
     let (meta, store) = self.target_table(relation)?;
     if self
       .tier2
-      .is_partitioned(self.tenant_id, self.db_id, meta.name.as_str())
+      .is_partitioned(self.org_id, self.db_id, meta.name.as_str())
     {
       let leaf_li = self.leaf_table_li(meta.name.as_str())?;
       return self
@@ -642,7 +637,7 @@ impl<B: KvClient> InboundSink for EmbedInboundSink<B> {
       let parent_table_id = meta.table_id.get();
       let target_li = if self
         .tier2
-        .is_partitioned(self.tenant_id, self.db_id, meta.name.as_str())
+        .is_partitioned(self.org_id, self.db_id, meta.name.as_str())
       {
         self.leaf_table_li(meta.name.as_str())?
       } else {
@@ -685,7 +680,7 @@ impl<B: KvClient> InboundSink for EmbedInboundSink<B> {
     let (meta, store) = self.target_table(relation)?;
     if self
       .tier2
-      .is_partitioned(self.tenant_id, self.db_id, meta.name.as_str())
+      .is_partitioned(self.org_id, self.db_id, meta.name.as_str())
     {
       let leaf_li = self.leaf_table_li(meta.name.as_str())?;
       let handle_li: Vec<Handle> = leaf_li

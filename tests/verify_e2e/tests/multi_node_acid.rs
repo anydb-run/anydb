@@ -60,21 +60,19 @@ fn two_nodes_share_storage_without_talking() -> TestResult {
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
       let node_a = Rc::new(support::mock_engine(&cfg)?);
-      let (tenant, db, role) = node_a
+      let (org, db, role) = node_a
         .seed("acid_t", "acid_db", "acid_u", TimeoutCeiling::default())
         .await?;
       let node_b = Rc::new(support::clone_engine(&node_a, &cfg)?);
       assert_ne!(node_a.node_id, node_b.node_id);
-      node_b.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
+      node_b.mark_db_stale(org.org_id, db.db_id, 0, None);
       assert!(
         node_b
-          .ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+          .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
           .await?
       );
 
-      let auth = auth_lookup(tenant.clone(), db.clone(), role)
-        .identity
-        .clone();
+      let auth = auth_lookup(org.clone(), db.clone(), role).identity.clone();
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
 
@@ -83,10 +81,10 @@ fn two_nodes_share_storage_without_talking() -> TestResult {
         "CREATE TABLE acid_rows (id int8 PRIMARY KEY, v text)",
       )
       .await?;
-      node_b.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
+      node_b.mark_db_stale(org.org_id, db.db_id, 0, None);
       assert!(
         node_b
-          .ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+          .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
           .await?
       );
 

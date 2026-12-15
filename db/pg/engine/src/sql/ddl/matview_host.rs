@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use anydb_base::{DatabaseId, IndexId, SchemaId, TenantId, TimeoutBudget, strinc};
+use anydb_base::{DatabaseId, IndexId, OrgId, SchemaId, TimeoutBudget, strinc};
 use anydb_catalog::{Error, TableKey, TableMeta, commit_mutation_li_at, gc_task_key};
 use anydb_ddl::{
   DiffOutcome, DiffReq, Error as DdlError, GcQueue, GcTask, MatViewHost, Result as DdlResult,
@@ -53,7 +53,7 @@ fn embed_to_ddl(err: EmbedError, view_id: u64, expected_epoch: u64) -> DdlError 
 /// Embedded materialized-view refresh host bound to one view and engine core.
 pub(super) struct EmbedMatViewHost<'a, B: KvClient> {
   engine: &'a EngineCtx<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   schema_id: SchemaId,
   view_id: u32,
@@ -73,7 +73,7 @@ impl<'a, B: KvClient> EmbedMatViewHost<'a, B> {
   ) -> Self {
     Self {
       engine,
-      tenant_id: backing_meta.tenant_id,
+      org_id: backing_meta.org_id,
       db_id: backing_meta.db_id,
       schema_id: entry.meta.schema_id,
       view_id: entry.meta.view_id,
@@ -96,7 +96,7 @@ impl<'a, B: KvClient> EmbedMatViewHost<'a, B> {
     fence_token: u64,
   ) -> catalog_store::ViewRefreshFence {
     catalog_store::ViewRefreshFence {
-      tenant_id: self.tenant_id,
+      org_id: self.org_id,
       db_id: self.db_id,
       schema_id: self.schema_id,
       view_id: self.view_id,
@@ -112,7 +112,7 @@ impl<'a, B: KvClient> EmbedMatViewHost<'a, B> {
       .index(IndexId::new(target_id))
       .ok_or(DdlError::Host("concurrent unique index disappeared"))?;
     Ok(IndexSpec::from_meta(
-      meta.tenant_id,
+      meta.org_id,
       meta.phys_table_id,
       meta.scope_id,
       idx_meta,
@@ -141,13 +141,13 @@ impl<'a, B: KvClient> EmbedMatViewHost<'a, B> {
     let start_ts = self.engine.store.tso.tso().await?;
     let mut task = GcTask::new(
       task_id,
-      self.tenant_id.get(),
+      self.org_id.get(),
       start_ts,
       phys_table_id,
       None,
       range_li,
     );
-    let gc_key = gc_task_key(task.tenant_id, task.task_id);
+    let gc_key = gc_task_key(task.org_id, task.task_id);
     let mutation_li =
       vec![MutationEntry::put(&gc_key, &task.encode()?).with_assertion(Assertion::NotExist)];
     let commit_ts = commit_mutation_li_at(
@@ -188,7 +188,7 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
       .catalog
       .dir
       .borrow()
-      .view_in(self.tenant_id, self.db_id, self.schema_id, &self.view_name)
+      .view_in(self.org_id, self.db_id, self.schema_id, &self.view_name)
       .cloned()
       .ok_or(DdlError::RefreshEpochChanged {
         view_id: req.view_id,
@@ -214,7 +214,7 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
       let task_id = self.engine.store.tso.tso().await?;
       task_li.push(GcTask::new(
         task_id,
-        self.tenant_id.get(),
+        self.org_id.get(),
         0,
         req.old_phys_table_id,
         None,
@@ -229,23 +229,23 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
       .catalog
       .dir
       .borrow()
-      .table_by_id(self.tenant_id, self.db_id, next_meta.table_id)
+      .table_by_id(self.org_id, self.db_id, next_meta.table_id)
       .cloned()
       .ok_or(DdlError::HostMsg(String::from(
         "materialized-view backing table disappeared before swap",
       )))?;
-    let part_entry = self.engine.tier2.part_snapshot_for_table(
-      self.tenant_id,
-      self.db_id,
-      next_meta.table_id.get(),
-    );
+    let part_entry =
+      self
+        .engine
+        .tier2
+        .part_snapshot_for_table(self.org_id, self.db_id, next_meta.table_id.get());
     let ext_li = catalog_store::encode_table_ext(
       embed.identity_col,
       &embed.fk_li,
       embed.temp_owner,
       part_entry.as_ref(),
     );
-    let catalog_epoch = self.engine.db_epoch(self.tenant_id, self.db_id);
+    let catalog_epoch = self.engine.db_epoch(self.org_id, self.db_id);
     let fence = self.refresh_fence(entry.refresh_epoch, self.fence_token);
     let Some(outcome) = catalog_store::swap_matview_atomic(
       &self.engine.catalog.kv,
@@ -271,7 +271,7 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
     // its local floor before its next descriptor rewrite.
     self
       .engine
-      .advance_db_epoch(self.tenant_id, self.db_id, outcome.catalog_epoch);
+      .advance_db_epoch(self.org_id, self.db_id, outcome.catalog_epoch);
     {
       let backend = self.engine.kv_backend();
       let queue = GcQueue::new();
@@ -285,7 +285,7 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
       }
     }
     self.engine.catalog.kv.cache().remove(TableKey::new(
-      self.tenant_id,
+      self.org_id,
       self.db_id,
       next_meta.schema_id,
       next_meta.table_id,
@@ -300,14 +300,14 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
     {
       let mut dir = self.engine.catalog.dir.borrow_mut();
       if let Some(slot) = dir.table_mut_in(
-        self.tenant_id,
+        self.org_id,
         self.db_id,
         next_meta.schema_id,
         next_meta.name.as_str(),
       ) {
         slot.meta = next_meta.clone();
       }
-      dir.insert_view(self.tenant_id, self.db_id, outcome.view);
+      dir.insert_view(self.org_id, self.db_id, outcome.view);
     }
     self.backing_meta = next_meta;
     Ok(())
@@ -470,7 +470,7 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
       for row in &req.insert_li {
         let row_id = self
           .engine
-          .alloc_row_id(self.tenant_id, self.db_id, budget)
+          .alloc_row_id(self.org_id, self.db_id, budget)
           .await
           .map_err(|err| embed_to_ddl(err, req.view_id, req.expected_refresh_epoch))?;
         let handle = Handle::Int(row_id);
@@ -497,7 +497,7 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
           .unwrap_or(req.expected_phys_table_id);
         task_li.push(GcTask::new(
           task_id,
-          self.tenant_id.get(),
+          self.org_id.get(),
           0,
           task_phys,
           None,
@@ -532,7 +532,7 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
         .catalog
         .dir
         .borrow_mut()
-        .insert_view(self.tenant_id, self.db_id, next_entry);
+        .insert_view(self.org_id, self.db_id, next_entry);
     }
 
     Ok(DiffOutcome {
@@ -566,7 +566,7 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
       .catalog
       .dir
       .borrow_mut()
-      .insert_view(self.tenant_id, self.db_id, claimed);
+      .insert_view(self.org_id, self.db_id, claimed);
     Ok(())
   }
 
@@ -588,7 +588,7 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
         .catalog
         .dir
         .borrow_mut()
-        .insert_view(self.tenant_id, self.db_id, updated);
+        .insert_view(self.org_id, self.db_id, updated);
     }
     Ok(())
   }

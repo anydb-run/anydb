@@ -12,12 +12,12 @@ use hio_buf::LocalBufMut;
 use hio_sync::AbortSource;
 use support::{
   block_on, cluster,
-  snapshot::{DEFAULT_USER, MockAuthPlane, MockServer, TENANT, auth_plane, snapshot},
+  snapshot::{DEFAULT_USER, MockAuthPlane, MockServer, ORG, auth_plane, snapshot},
 };
 
 /// Builds an auth plane whose default user accepts an empty password.
 fn nopass_auth() -> MockAuthPlane {
-  let auth = auth_plane(8).with_default_tenant(TENANT);
+  let auth = auth_plane(8).with_default_org(ORG);
   let mut snap = snapshot(&[]);
   if let Some(role) = snap
     .role_li

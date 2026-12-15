@@ -8,7 +8,7 @@
 use core::str::from_utf8;
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, TenantId, tso_physical_ms};
+use anydb_base::{DatabaseId, OrgId, tso_physical_ms};
 use anydb_kv::{KvClient, ReadMode};
 use anydb_valkey_queue::{
   CONSUMER_INACTIVE_NONE, IdBound, PendingRangeCfg, StreamEntry, ValkeyQueue,
@@ -56,7 +56,7 @@ pub struct StoreSnapshotCursor<B: KvClient + 'static> {
   store: Rc<ValkeyStore<B>>,
   queue: Rc<ValkeyQueue<B>>,
   view: View<'static, B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   phys_db: PhysDb,
   begin: Vec<u8>,
@@ -84,26 +84,26 @@ impl<B: KvClient + 'static> StoreSnapshotCursor<B> {
     if page_cnt == 0 {
       return Err(Error::Protocol("snapshot page bound is zero"));
     }
-    if store.tenant_id() != queue.tenant_id()
+    if store.org_id() != queue.org_id()
       || store.db_id() != queue.db_id()
       || store.phys_db() != queue.phys_db()
     {
       return Err(Error::Scope);
     }
-    let tenant_id = store.tenant_id();
+    let org_id = store.org_id();
     let phys_db = store.phys_db();
     let db_id = store.db_id();
     let read_guard = store.pin_active_read(snapshot_ts);
     Ok(Self {
-      begin: meta_db_prefix(tenant_id, phys_db),
-      end: meta_db_end(tenant_id, phys_db),
+      begin: meta_db_prefix(org_id, phys_db),
+      end: meta_db_end(org_id, phys_db),
       store,
       queue,
       view: View::Snapshot {
         ts: snapshot_ts,
         mode: ReadMode::Leader,
       },
-      tenant_id,
+      org_id,
       db_id,
       phys_db,
       pending_li: Vec::new(),
@@ -164,7 +164,7 @@ impl<B: KvClient + 'static> StoreSnapshotCursor<B> {
       let Some(parsed) = parse_meta_key(&raw_key) else {
         return Err(Error::Protocol("snapshot scan met a foreign key"));
       };
-      if parsed.tenant_id != self.tenant_id || parsed.phys_db != self.phys_db {
+      if parsed.org_id != self.org_id || parsed.phys_db != self.phys_db {
         return Err(Error::Scope);
       }
       let meta = decode_meta(&raw_meta)?;

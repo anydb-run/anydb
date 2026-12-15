@@ -1,24 +1,24 @@
-//! Authoritative tenant snapshot installation and refresh.
+//! Authoritative org snapshot installation and refresh.
 
 use anydb_base::EngineKind;
-use anydb_tenant::{AclRecord, ConnLeaseStore, TenantLoader, TenantSnapshot};
+use anydb_org::{AclRecord, ConnLeaseStore, OrgLoader, OrgSnapshot};
 
-use super::{ResidentRoleInfo, TenantMetaInfo, ValkeyAuth};
+use super::{OrgMetaInfo, ResidentRoleInfo, ValkeyAuth};
 use crate::{acl::AclPolicy, error::Error};
 
-impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
+impl<L: OrgLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
   /// Installs one `<prefix>_sys` snapshot and indexes its Valkey ACL rows.
   ///
   /// A replacement snapshot first drops every indexed binding and runtime user
-  /// of the same tenant, so a revoked pattern can never survive a reload.
+  /// of the same org, so a revoked pattern can never survive a reload.
   ///
   /// # Errors
   ///
   /// Returns [`Error::Protocol`] if any persisted ACL clause is invalid, and
   /// leaves the indexed state untouched in that case.
-  pub fn install_snapshot(&self, snapshot: TenantSnapshot) -> Result<(), Error> {
-    let tenant_name = snapshot.meta.name.clone();
-    let tenant_id = snapshot.meta.tenant_id;
+  pub fn install_snapshot(&self, snapshot: OrgSnapshot) -> Result<(), Error> {
+    let org_name = snapshot.meta.name.clone();
+    let org_id = snapshot.meta.org_id;
     let mut role_li = Vec::with_capacity(snapshot.role_li.len());
     let mut credential_li = Vec::with_capacity(snapshot.role_li.len());
     for role in &snapshot.role_li {
@@ -44,36 +44,33 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
     }
     {
       let mut slot = self.role_id_map.borrow_mut();
-      slot.retain(|(tenant, _), _| tenant != &tenant_name);
+      slot.retain(|(org, _), _| org != &org_name);
       for (role_name, role_id) in role_li {
-        slot.insert((tenant_name.clone(), role_name), role_id);
+        slot.insert((org_name.clone(), role_name), role_id);
       }
     }
     {
       let mut slot = self.role_info_map.borrow_mut();
-      slot.retain(|(tenant, _), _| tenant != &tenant_name);
+      slot.retain(|(org, _), _| org != &org_name);
       for (role_name, info) in credential_li {
-        slot.insert((tenant_name.clone(), role_name), info);
+        slot.insert((org_name.clone(), role_name), info);
       }
     }
+    let _ = self.org_map.borrow_mut().insert(org_name.clone(), org_id);
     let _ = self
-      .tenant_map
+      .org_meta_map
       .borrow_mut()
-      .insert(tenant_name.clone(), tenant_id);
-    let _ = self.tenant_meta_map.borrow_mut().insert(
-      tenant_name.clone(),
-      TenantMetaInfo::from_snapshot(&snapshot),
-    );
+      .insert(org_name.clone(), OrgMetaInfo::from_snapshot(&snapshot));
     let _ = self
-      .tenant_snapshot_map
+      .org_snapshot_map
       .borrow_mut()
-      .insert(tenant_id, snapshot.clone());
+      .insert(org_id, snapshot.clone());
     // A reloaded snapshot may carry different ACL clauses for the same role,
-    // so the shared policy of that tenant is dropped and rebuilt on demand.
+    // so the shared policy of that org is dropped and rebuilt on demand.
     let _ = self
       .policy_map
       .borrow_mut()
-      .remove_where(|(tenant, _), _| *tenant == tenant_id);
+      .remove_where(|(org, _), _| *org == org_id);
     self.plane.install_snapshot(snapshot);
     Ok(())
   }

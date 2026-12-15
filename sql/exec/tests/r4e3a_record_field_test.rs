@@ -56,7 +56,7 @@ impl SysViewProviderSpi for RecordHost {
     false
   }
 
-  fn is_tenant_scope_view(_view_id: u32) -> bool {
+  fn is_org_scope_view(_view_id: u32) -> bool {
     false
   }
 

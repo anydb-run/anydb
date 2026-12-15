@@ -14,14 +14,14 @@ use std::{
 };
 use std::{error, rc::Rc, time::Instant};
 
-use anydb_base::{DatabaseId, EngineKind, TenantId, TimeoutBudget, TimeoutCeiling, Tso};
+use anydb_base::{DatabaseId, EngineKind, OrgId, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_cdc::InvalidationKey;
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_kv_mock::MockTiKvClient;
 #[cfg(feature = "pg_abi")]
 use anydb_pg_abi::{PgAbiHost, fn_oid_cnt, guc_scope_cnt};
 use anydb_pg_engine::{
-  EmbedSqlSession, PgTenantAuth, QueryOutcome, RuntimeInvalidation, auth::auth_lookup, own_output,
+  EmbedSqlSession, PgOrgAuth, QueryOutcome, RuntimeInvalidation, auth::auth_lookup, own_output,
 };
 use anydb_pg_proto::{PgResult, SqlSessionSpi};
 use anydb_plugin::{builtin_plugin_set, uuid_v1_scope_cnt};
@@ -60,8 +60,8 @@ async fn exec(
 }
 
 async fn login(
-  auth: &PgTenantAuth<MockTiKvClient>,
-  tenant: &str,
+  auth: &PgOrgAuth<MockTiKvClient>,
+  org: &str,
   role: &str,
   db: &str,
 ) -> Result<SessionIdentity, Box<dyn error::Error>> {
@@ -70,10 +70,10 @@ async fn login(
     engine: EngineKind::Pg,
     role_name: role,
     database_name: db,
-    tenant_hint: Some(tenant),
+    org_hint: Some(org),
     sni_host: None,
     is_tls: false,
-    default_tenant: Some(tenant),
+    default_org: Some(org),
   };
   auth
     .resolve_auth(&req, TimeoutBudget::empty(), &abort.token())
@@ -111,26 +111,26 @@ fn interleaved_same_name_db_uuid_ossp_drop_and_recreate() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-    let (tenant_a, db_a_admin, role_a) = engine
+    let (org_a, db_a_admin, role_a) = engine
       .seed("r5a2b_ta", "postgres", "admin_a", TimeoutCeiling::default())
       .await?;
-    let (tenant_b, db_b_admin, role_b) = engine
+    let (org_b, db_b_admin, role_b) = engine
       .seed("r5a2b_tb", "postgres", "admin_b", TimeoutCeiling::default())
       .await?;
 
     let mut admin_a = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(tenant_a.clone(), db_a_admin, role_a).identity,
+      auth_lookup(org_a.clone(), db_a_admin, role_a).identity,
     );
     let mut admin_b = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(tenant_b.clone(), db_b_admin, role_b).identity,
+      auth_lookup(org_b.clone(), db_b_admin, role_b).identity,
     );
 
     exec(&mut admin_a, "CREATE DATABASE shared_app").await?;
     exec(&mut admin_b, "CREATE DATABASE shared_app").await?;
 
-    let auth = PgTenantAuth::new(Rc::clone(&engine), 0, None)?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, None)?;
     let id_a = login(&auth, "r5a2b_ta", "admin_a", "shared_app").await?;
     let id_b = login(&auth, "r5a2b_tb", "admin_b", "shared_app").await?;
     let db_a_id = id_a.db_id;
@@ -142,10 +142,10 @@ fn interleaved_same_name_db_uuid_ossp_drop_and_recreate() -> TestResult {
     exec(&mut sess_a, "CREATE EXTENSION \"uuid-ossp\"").await?;
     exec(&mut sess_b, "CREATE EXTENSION \"uuid-ossp\"").await?;
 
-    let scope_a_gen0 = engine.plugin_scope(tenant_a.tenant_id, db_a_id);
-    let scope_b_gen0 = engine.plugin_scope(tenant_b.tenant_id, db_b_id);
-    assert_eq!(scope_a_gen0, PluginScope::new(tenant_a.tenant_id, db_a_id));
-    assert_eq!(scope_b_gen0, PluginScope::new(tenant_b.tenant_id, db_b_id));
+    let scope_a_gen0 = engine.plugin_scope(org_a.org_id, db_a_id);
+    let scope_b_gen0 = engine.plugin_scope(org_b.org_id, db_b_id);
+    assert_eq!(scope_a_gen0, PluginScope::new(org_a.org_id, db_a_id));
+    assert_eq!(scope_b_gen0, PluginScope::new(org_b.org_id, db_b_id));
 
     let base_uuid_cnt = uuid_v1_scope_cnt();
     for _ in 0..8 {
@@ -166,7 +166,7 @@ fn interleaved_same_name_db_uuid_ossp_drop_and_recreate() -> TestResult {
     assert_eq!(uuid_v1_scope_cnt(), base_uuid_cnt + 2);
     assert_eq!(engine.plugin_reg().borrow().scope_cnt(), 2);
 
-    // Drop tenant A's shared_app database; only tenant A's state converges down.
+    // Drop org A's shared_app database; only org A's state converges down.
     drop(sess_a);
     exec(&mut admin_a, "DROP DATABASE shared_app WITH (FORCE)").await?;
     assert!(
@@ -176,7 +176,7 @@ fn interleaved_same_name_db_uuid_ossp_drop_and_recreate() -> TestResult {
     assert_eq!(engine.plugin_reg().borrow().scope_cnt(), 1);
     assert_eq!(uuid_v1_scope_cnt(), base_uuid_cnt + 1);
 
-    // Tenant B continues operating unaffected.
+    // Org B continues operating unaffected.
     let ub_after = cell_text(
       &exec(&mut sess_b, "SELECT uuid_generate_v1()::text").await?,
       0,
@@ -184,13 +184,13 @@ fn interleaved_same_name_db_uuid_ossp_drop_and_recreate() -> TestResult {
     );
     assert_eq!(ub_after.len(), 36);
 
-    // Recreate same-name database in tenant A -> same db_id, strictly newer db_gen.
+    // Recreate same-name database in org A -> same db_id, strictly newer db_gen.
     exec(&mut admin_a, "CREATE DATABASE shared_app").await?;
     let id_a2 = login(&auth, "r5a2b_ta", "admin_a", "shared_app").await?;
     assert_eq!(id_a2.db_id, db_a_id);
     let mut sess_a2 = EmbedSqlSession::new(Rc::clone(&engine), id_a2);
     exec(&mut sess_a2, "CREATE EXTENSION \"uuid-ossp\"").await?;
-    let scope_a_rebuilt = engine.plugin_scope(tenant_a.tenant_id, db_a_id);
+    let scope_a_rebuilt = engine.plugin_scope(org_a.org_id, db_a_id);
     assert!(
       scope_a_rebuilt.db_gen() > scope_a_gen0.db_gen(),
       "recreated same-ID database must advance db_gen"
@@ -257,7 +257,7 @@ CREATE FUNCTION guc_label_len() RETURNS int4 AS 'MODULE_PATHNAME', 'guc_label_le
         .with_native_dir(fixture_dir),
     )?;
 
-    let (tenant_a, db_a_admin, role_a) = engine
+    let (org_a, db_a_admin, role_a) = engine
       .seed(
         "r5a2b_c_ta",
         "postgres",
@@ -265,7 +265,7 @@ CREATE FUNCTION guc_label_len() RETURNS int4 AS 'MODULE_PATHNAME', 'guc_label_le
         TimeoutCeiling::default(),
       )
       .await?;
-    let (tenant_b, db_b_admin, role_b) = engine
+    let (org_b, db_b_admin, role_b) = engine
       .seed(
         "r5a2b_c_tb",
         "postgres",
@@ -276,21 +276,21 @@ CREATE FUNCTION guc_label_len() RETURNS int4 AS 'MODULE_PATHNAME', 'guc_label_le
 
     let mut admin_a = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(tenant_a.clone(), db_a_admin, role_a).identity,
+      auth_lookup(org_a.clone(), db_a_admin, role_a).identity,
     );
     let mut admin_b = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(tenant_b.clone(), db_b_admin, role_b).identity,
+      auth_lookup(org_b.clone(), db_b_admin, role_b).identity,
     );
 
     exec(&mut admin_a, "CREATE DATABASE app_db").await?;
     exec(&mut admin_b, "CREATE DATABASE app_db").await?;
 
-    let auth = PgTenantAuth::new(Rc::clone(&engine), 0, None)?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, None)?;
     let id_a = login(&auth, "r5a2b_c_ta", "admin_a", "app_db").await?;
     let id_b = login(&auth, "r5a2b_c_tb", "admin_b", "app_db").await?;
     let db_a_id: DatabaseId = id_a.db_id;
-    let tid_a: TenantId = tenant_a.tenant_id;
+    let oid_a: OrgId = org_a.org_id;
 
     let mut sess_a = EmbedSqlSession::new(Rc::clone(&engine), id_a.clone());
     let mut sess_b = EmbedSqlSession::new(Rc::clone(&engine), id_b);
@@ -306,7 +306,7 @@ CREATE FUNCTION guc_label_len() RETURNS int4 AS 'MODULE_PATHNAME', 'guc_label_le
     exec(&mut sess_b, "SET c_ext_fixture.multiplier = '7'").await?;
     exec(&mut sess_b, "SET c_ext_fixture.label = 'be'").await?;
 
-    // Interleaved execution across both tenants' same-named DBs.
+    // Interleaved execution across both orgs' same-named DBs.
     for round in 0..12_i32 {
       let sum_a = cell_text(
         &exec(&mut sess_a, &format!("SELECT add_mul({round}, 1)")).await?,
@@ -357,23 +357,23 @@ CREATE FUNCTION guc_label_len() RETURNS int4 AS 'MODULE_PATHNAME', 'guc_label_le
     assert_eq!(engine.plugin_reg().borrow().scope_cnt(), 2);
     assert_eq!(uuid_v1_scope_cnt(), base_uuid_cnt + 2);
 
-    // Lazy eviction of tenant A's app_db drops its ABI/plugin/uuid state while keeping tenant B intact.
-    let gen0 = engine.db_plugin_gen(tid_a, db_a_id);
+    // Lazy eviction of org A's app_db drops its ABI/plugin/uuid state while keeping org B intact.
+    let gen0 = engine.db_plugin_gen(oid_a, db_a_id);
     let _ = engine.apply_invalidation(RuntimeInvalidation::from_key(
       InvalidationKey::DatabaseDropped {
-        tenant_id: tid_a,
+        org_id: oid_a,
         db_id: db_a_id,
       },
       Tso::ZERO,
     ));
-    let gen_after_evict = engine.db_plugin_gen(tid_a, db_a_id);
+    let gen_after_evict = engine.db_plugin_gen(oid_a, db_a_id);
     assert!(gen_after_evict > gen0, "lazy eviction must advance db_gen");
     assert_eq!(engine.plugin_reg().borrow().scope_cnt(), 1);
     assert!(fn_oid_cnt() < fn_before_evict);
     assert!(guc_scope_cnt() < guc_before_evict);
     assert_eq!(uuid_v1_scope_cnt(), base_uuid_cnt + 1);
 
-    // Tenant B still keeps its GUC and function slots.
+    // Org B still keeps its GUC and function slots.
     assert_eq!(
       cell_text(&exec(&mut sess_b, "SELECT add_mul(2, 3)").await?, 0, 0),
       "35"
@@ -383,7 +383,7 @@ CREATE FUNCTION guc_label_len() RETURNS int4 AS 'MODULE_PATHNAME', 'guc_label_le
       "2"
     );
 
-    // A fresh session on lazily evicted tenant A reloads the catalog under gen_after_evict
+    // A fresh session on lazily evicted org A reloads the catalog under gen_after_evict
     // and starts with clean default C-ABI GUCs (`multiplier=10`, `label='demo'`).
     let mut fresh_a = EmbedSqlSession::new(Rc::clone(&engine), id_a);
     assert_eq!(
@@ -407,23 +407,23 @@ CREATE FUNCTION guc_label_len() RETURNS int4 AS 'MODULE_PATHNAME', 'guc_label_le
       engine
         .plugin_reg()
         .borrow()
-        .has_scope(PluginScope::with_gen(tid_a, db_a_id, gen_after_evict))
+        .has_scope(PluginScope::with_gen(oid_a, db_a_id, gen_after_evict))
     );
     assert!(
       !engine
         .plugin_reg()
         .borrow()
-        .has_scope(PluginScope::with_gen(tid_a, db_a_id, gen0))
+        .has_scope(PluginScope::with_gen(oid_a, db_a_id, gen0))
     );
 
-    // Drop and recreate tenant A's app_db with the exact same (tenant_id, db_id).
+    // Drop and recreate org A's app_db with the exact same (org_id, db_id).
     drop(sess_a);
     drop(fresh_a);
     exec(&mut admin_a, "DROP DATABASE app_db WITH (FORCE)").await?;
     exec(&mut admin_a, "CREATE DATABASE app_db").await?;
     let id_a_rebuilt = login(&auth, "r5a2b_c_ta", "admin_a", "app_db").await?;
     assert_eq!(id_a_rebuilt.db_id, db_a_id);
-    let gen_rebuilt = engine.db_plugin_gen(tid_a, db_a_id);
+    let gen_rebuilt = engine.db_plugin_gen(oid_a, db_a_id);
     assert!(
       gen_rebuilt > gen_after_evict,
       "drop + recreate must advance db_gen again"

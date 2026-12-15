@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) fn activity_row<S: MetaSource>(source: &S, ctx: &SysContext) -> Row {
   let scope = Scope {
-    tenant: ctx.session.tenant_id,
+    org: ctx.session.org_id,
     db: ctx.session.db_id,
   };
   vec![
@@ -43,7 +43,7 @@ pub(super) fn activity_row_li<S: MetaSource>(source: &S, ctx: &SysContext) -> Ve
   let mut row_li: Vec<Row> = source
     .activity_li()
     .into_iter()
-    .filter(|item| ctx.session.admits(item.tenant_id, item.db_id))
+    .filter(|item| ctx.session.admits(item.org_id, item.db_id))
     .map(activity_meta_row)
     .collect();
   if row_li.is_empty() {

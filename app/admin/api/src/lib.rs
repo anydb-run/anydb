@@ -46,8 +46,8 @@ pub struct Admin {
   client: Client,
 }
 
-/// A tenant administrator, never an individual database login.
-pub struct Tenant {
+/// An organization administrator, never an individual database login.
+pub struct Org {
   client: Client,
   id: u64,
 }
@@ -57,7 +57,7 @@ fn prefix(kind: &str, id: u64) -> String {
 }
 
 fn login(id: u64) -> String {
-  prefix("tenant-", id)
+  prefix("org-", id)
 }
 
 async fn connect(mut conf: Conf, user: &str, password: &[u8]) -> Result<Client> {
@@ -74,9 +74,9 @@ impl Admin {
     })
   }
 
-  /// Reuse the platform connection for operations on one tenant.
-  pub fn tenant(&self, id: u64) -> Tenant {
-    Tenant {
+  /// Reuse the platform connection for operations on one org.
+  pub fn org(&self, id: u64) -> Org {
+    Org {
       client: self.client.clone(),
       id,
     }
@@ -87,7 +87,7 @@ impl Admin {
     let mut spec = Self::account(password)?;
     spec
       .key(GROUP)
-      .key("cpu:tenant:*")
+      .key("cpu:org:*")
       .key("cpu:user:*")
       .allow_cmd("hget")
       .allow_cmd("eval_ro")
@@ -95,9 +95,9 @@ impl Admin {
     self.install(String::from(POLICY_LOGIN), spec).await
   }
 
-  /// Replace this tenant administrator's credentials and disconnect old sessions.
+  /// Replace this org administrator's credentials and disconnect old sessions.
   /// Persist ACL changes separately according to the server deployment.
-  pub async fn set_tenant_password(&self, id: u64, password: &[u8]) -> Result<()> {
+  pub async fn set_org_password(&self, id: u64, password: &[u8]) -> Result<()> {
     let user_key = user_prefix(id) + "*";
     let mut write = AclSelector::new();
     write.key(&user_key).allow_cmd("sadd").allow_cmd("srem");
@@ -144,7 +144,7 @@ impl Admin {
   }
 }
 
-impl Tenant {
+impl Org {
   pub async fn connect(conf: Conf, id: u64, password: &[u8]) -> Result<Self> {
     Ok(Self {
       client: connect(conf, &login(id), password).await?,

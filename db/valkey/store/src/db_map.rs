@@ -1,6 +1,6 @@
 //! Per-core cache of the sparse logical-to-physical database map.
 //!
-//! A missing `SYS_VALKEY_DB_MAP` row means the tenant never rotated the logical
+//! A missing `SYS_VALKEY_DB_MAP` row means the org never rotated the logical
 //! database, so the identity mapping with epoch zero applies. A row that does
 //! not decode as the fixed `(phys_db_id, db_epoch)` record is corrupt and fails
 //! instead of silently reverting to identity. A write command on a non-zero
@@ -12,7 +12,7 @@
 use core::{cell::Cell, slice};
 use std::time::Instant;
 
-use anydb_base::{BoundedLru, Error as BaseError, TenantId, TimeoutBudget, cas_backoff_wait};
+use anydb_base::{BoundedLru, Error as BaseError, OrgId, TimeoutBudget, cas_backoff_wait};
 use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, TiKvTxn, TxnCfg};
 
 use crate::{
@@ -24,7 +24,7 @@ use crate::{
 const DB_MAP_RECORD_RETRY: u32 = 8;
 /// Entries one core keeps of each database-map cache.
 ///
-/// A tenant with millions of logical databases must not grow one core's cache
+/// An org with millions of logical databases must not grow one core's cache
 /// without bound, so the cache evicts the least recently used binding. An
 /// evicted binding is re-read from `SYS_VALKEY_DB_MAP` on demand, so eviction
 /// never changes a resolved mapping.
@@ -43,8 +43,8 @@ pub struct DbFence {
   pub entry: DbMapEntry,
 }
 
-/// Tenant plus logical database identifier of one cached map entry.
-type DbMapId = (TenantId, u64);
+/// Org plus logical database identifier of one cached map entry.
+type DbMapId = (OrgId, u64);
 
 /// Per-core cache of resolved database map entries.
 pub struct DbMapCache {
@@ -79,16 +79,16 @@ impl DbMapCache {
   /// Cached entry of one logical database.
   #[inline]
   #[must_use]
-  pub fn get(&self, tenant_id: TenantId, logical_db_id: u64) -> Option<DbMapEntry> {
-    self.entry.get(&(tenant_id, logical_db_id))
+  pub fn get(&self, org_id: OrgId, logical_db_id: u64) -> Option<DbMapEntry> {
+    self.entry.get(&(org_id, logical_db_id))
   }
 
   /// Drops one cached entry after a peer or local rotation.
-  pub fn remove(&self, tenant_id: TenantId, logical_db_id: u64) {
+  pub fn remove(&self, org_id: OrgId, logical_db_id: u64) {
     self
       .invalidation_gen
       .set(self.invalidation_gen.get().wrapping_add(1));
-    let key = (tenant_id, logical_db_id);
+    let key = (org_id, logical_db_id);
     let _ = self.entry.remove(&key);
     let _ = self.recorded.remove(&key);
   }
@@ -107,17 +107,13 @@ impl DbMapCache {
     self.recorded.clear();
   }
 
-  /// Drops every cached entry of one tenant after `FLUSHALL`.
-  pub fn remove_tenant(&self, tenant_id: TenantId) {
+  /// Drops every cached entry of one org after `FLUSHALL`.
+  pub fn remove_org(&self, org_id: OrgId) {
     self
       .invalidation_gen
       .set(self.invalidation_gen.get().wrapping_add(1));
-    let _ = self
-      .entry
-      .remove_where(|(tenant, _), _| *tenant == tenant_id);
-    let _ = self
-      .recorded
-      .remove_where(|(tenant, _), _| *tenant == tenant_id);
+    let _ = self.entry.remove_where(|(org, _), _| *org == org_id);
+    let _ = self.recorded.remove_where(|(org, _), _| *org == org_id);
   }
 
   /// Resolves one logical database, optionally recording the identity row.
@@ -129,13 +125,13 @@ impl DbMapCache {
     &self,
     client: &B,
     keyspace: &ValkeyKeyspace,
-    tenant_id: TenantId,
+    org_id: OrgId,
     logical_db_id: u64,
     record: bool,
   ) -> Result<DbMapEntry> {
-    let cache_key = (tenant_id, logical_db_id);
+    let cache_key = (org_id, logical_db_id);
     let generation = self.invalidation_gen.get();
-    if let Some(cached) = self.get(tenant_id, logical_db_id) {
+    if let Some(cached) = self.get(org_id, logical_db_id) {
       // A read may have primed the cache before the first write; the identity
       // row still has to be durable for `FLUSHALL` discovery. Re-reading under
       // the write transaction observes a rotation another node committed while
@@ -143,16 +139,16 @@ impl DbMapCache {
       if !record || logical_db_id == 0 || self.recorded.contains(&cache_key) {
         return Ok(cached);
       }
-      let key = db_map_key(tenant_id, logical_db_id);
+      let key = db_map_key(org_id, logical_db_id);
       let fresh = self
-        .record_identity(client, tenant_id, logical_db_id, &key)
+        .record_identity(client, org_id, logical_db_id, &key)
         .await?;
       self.publish(cache_key, fresh, generation, true);
       return Ok(fresh);
     }
-    keyspace.validate_tenant(tenant_id)?;
-    let key = db_map_key(tenant_id, logical_db_id);
-    keyspace.guard_db_map_key(tenant_id, &key)?;
+    keyspace.validate_org(org_id)?;
+    let key = db_map_key(org_id, logical_db_id);
+    keyspace.guard_db_map_key(org_id, &key)?;
     let ts = client.tso().await?;
     let raw = client
       .get(GetReq {
@@ -169,7 +165,7 @@ impl DbMapCache {
     let mut entry = crate::db_map_decode(logical_db_id, raw.as_deref())?;
     if raw.is_none() && record && logical_db_id != 0 {
       entry = self
-        .record_identity(client, tenant_id, logical_db_id, &key)
+        .record_identity(client, org_id, logical_db_id, &key)
         .await?;
       self.publish(cache_key, entry, generation, true);
     } else {
@@ -205,13 +201,13 @@ impl DbMapCache {
   async fn record_identity<B: KvClient + 'static>(
     &self,
     client: &B,
-    tenant_id: TenantId,
+    org_id: OrgId,
     logical_db_id: u64,
     key: &[u8],
   ) -> Result<DbMapEntry> {
     let identity = DbMapEntry::identity(logical_db_id);
     let value = db_map_encode(identity);
-    let dir_key = db_dir_key(tenant_id);
+    let dir_key = db_dir_key(org_id);
     let key_li = [key.to_vec()];
     for attempt in 0..DB_MAP_RECORD_RETRY {
       let mut txn =

@@ -21,19 +21,19 @@ pub(super) fn role_row_li<S: MetaSource>(
     return Vec::new();
   }
   // `pg_user` exposes login roles only; `pg_roles` and `pg_authid` list every
-  // role of the tenant.
+  // role of the org.
   let login_only = kind == CatalogKind::Role && rel_name == "pg_user";
   let mut row_li = Vec::new();
-  for tenant in role_tenant_li(ctx, source, scope_li) {
+  for org in role_org_li(ctx, source, scope_li) {
     if let Some(oid) = lookup.oid {
-      if let Some(role) = source.role_by_oid(tenant, oid)
+      if let Some(role) = source.role_by_oid(org, oid)
         && (!login_only || role.can_login)
       {
         row_li.push(role_row_for(kind, rel_name, &role));
       }
       continue;
     }
-    for role in source.role_li(tenant) {
+    for role in source.role_li(org) {
       if !login_only || role.can_login {
         row_li.push(role_row_for(kind, rel_name, role));
       }
@@ -42,34 +42,34 @@ pub(super) fn role_row_li<S: MetaSource>(
   row_li
 }
 
-/// Tenants whose roles this session may list.
+/// Orgs whose roles this session may list.
 ///
-/// A cluster superuser enumerates every tenant even when it has no database
-/// row yet; other scopes only see their own tenant.
-pub(super) fn role_tenant_li<S: MetaSource>(
+/// A cluster superuser enumerates every org even when it has no database
+/// row yet; other scopes only see their own org.
+pub(super) fn role_org_li<S: MetaSource>(
   ctx: &SysContext,
   source: &S,
   scope_li: &[Scope],
-) -> Vec<TenantId> {
+) -> Vec<OrgId> {
   if !matches!(ctx.session.scope, RoleScope::ClusterSuperuser) {
-    return vec![ctx.session.tenant_id];
+    return vec![ctx.session.org_id];
   }
-  let mut tenant_li = Vec::new();
+  let mut org_li = Vec::new();
   let mut index = 0;
-  while let Some(tenant) = source.tenant_at(index) {
-    tenant_li.push(tenant);
+  while let Some(org) = source.org_at(index) {
+    org_li.push(org);
     index += 1;
   }
   for scope in scope_li {
-    if !tenant_li.contains(&scope.tenant) {
-      tenant_li.push(scope.tenant);
+    if !org_li.contains(&scope.org) {
+      org_li.push(scope.org);
     }
   }
-  tenant_li
+  org_li
 }
 
 /// Builds one `pg_roles`, `pg_user` or `pg_authid` row from role metadata.
-pub(super) fn role_row_for(kind: CatalogKind, rel_name: &str, role: &TenantRole) -> Row {
+pub(super) fn role_row_for(kind: CatalogKind, rel_name: &str, role: &OrgRole) -> Row {
   let is_super = matches!(role.scope, RoleScope::ClusterSuperuser);
   let conn_limit = i64::from(role.conn_limit);
   let valid_until = role.valid_until_us.map_or(OwnedDatum::Null, |value| {
@@ -132,15 +132,15 @@ pub(super) fn db_role_setting_row_li<S: MetaSource>(
   scope_li: &[Scope],
 ) -> Vec<Row> {
   let mut row_li = Vec::new();
-  let mut tenant_li = Vec::new();
+  let mut org_li = Vec::new();
   for scope in scope_li {
-    if tenant_li.contains(&scope.tenant) {
+    if org_li.contains(&scope.org) {
       continue;
     }
-    tenant_li.push(scope.tenant);
+    org_li.push(scope.org);
     let mut db_index = 0;
-    while let Some(db) = source.database_at(scope.tenant, db_index) {
-      if ctx.session.admits(scope.tenant, db.db_id)
+    while let Some(db) = source.database_at(scope.org, db_index) {
+      if ctx.session.admits(scope.org, db.db_id)
         && let Some(setting_li) = ceiling_setting_li(&db.timeout_ceiling)
       {
         row_li.push(vec![
@@ -152,8 +152,8 @@ pub(super) fn db_role_setting_row_li<S: MetaSource>(
       db_index += 1;
     }
   }
-  for tenant in role_tenant_li(ctx, source, scope_li) {
-    for role in source.role_li(tenant) {
+  for org in role_org_li(ctx, source, scope_li) {
+    for role in source.role_li(org) {
       if let Some(setting_li) = ceiling_setting_li(&role.timeout_ceiling) {
         row_li.push(vec![
           datum::oid(0),
@@ -196,10 +196,10 @@ fn text_array(item_li: &[String]) -> OwnedDatum {
 /// PostgreSQL OID of one catalog role, or the invalid OID when absent.
 pub(super) fn role_pg_oid<S: MetaSource>(
   source: &S,
-  tenant: TenantId,
+  org: OrgId,
   role_id: anydb_base::RoleId,
 ) -> u32 {
   source
-    .role_by_id(tenant, role_id)
+    .role_by_id(org, role_id)
     .map_or(0, |role| role.pg_oid)
 }

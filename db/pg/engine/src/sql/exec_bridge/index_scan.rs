@@ -138,7 +138,7 @@ pub(super) fn annotate_explain_index_scans<B: KvClient>(
         if ctx
           .engine
           .tier2
-          .is_partitioned(meta.tenant_id, meta.db_id, meta.name.as_str())
+          .is_partitioned(meta.org_id, meta.db_id, meta.name.as_str())
         {
           continue;
         }

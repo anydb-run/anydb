@@ -68,17 +68,15 @@ fn temporary_table_is_private_and_reclaimed_on_disconnect() -> TestResult {
       let rt = MockRuntime::new()?;
       rt.block_on(Box::pin(async {
         let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-        let (tenant, db, role) = engine
+        let (org, db, role) = engine
           .seed(
-            "temp_tenant",
+            "temp_org",
             "temp_db",
             "temp_user",
             TimeoutCeiling::default(),
           )
           .await?;
-        let auth = auth_lookup(tenant.clone(), db.clone(), role)
-          .identity
-          .clone();
+        let auth = auth_lookup(org.clone(), db.clone(), role).identity.clone();
         let mut owner = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
         let mut peer = EmbedSqlSession::new(Rc::clone(&engine), auth);
 
@@ -114,7 +112,7 @@ fn temporary_table_is_private_and_reclaimed_on_disconnect() -> TestResult {
             .probe()
             .dir
             .borrow()
-            .table_li(tenant.tenant_id, db.db_id)
+            .table_li(org.org_id, db.db_id)
             .filter(|(_, table)| table.temp_owner.is_some())
             .count();
           if live_temp == 1 {

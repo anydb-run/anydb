@@ -7,7 +7,7 @@
 use std::rc::Rc;
 
 use anydb_base::{
-  ColId, DatabaseId, OwnedDatum, PrivFlag, RoleId, SchemaId, TableId, TenantId, TierPolicy,
+  ColId, DatabaseId, OrgId, OwnedDatum, PrivFlag, RoleId, SchemaId, TableId, TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, ReplicaIdentity, TableMeta};
 use anydb_exec::{DataRow, Error as ExecError, Result as ExecResult, RowChunkSource};
@@ -71,8 +71,8 @@ impl SysViewProviderSpi for MariaDbSysCatalog {
     MariaDbSysView::is_billing_view(view_id)
   }
 
-  fn is_tenant_scope_view(view_id: u32) -> bool {
-    MariaDbSysView::is_tenant_scope_view(view_id)
+  fn is_org_scope_view(view_id: u32) -> bool {
+    MariaDbSysView::is_org_scope_view(view_id)
   }
 
   fn is_readonly_system_id(id: u32) -> bool {
@@ -103,7 +103,7 @@ fn virtual_relation(view: &VirtualRelation, name: &str) -> TableSnapshot {
   }
   let table_id = TableId::new(VIRTUAL_TABLE_BASE.saturating_add(u64::from(view.view_id)));
   let meta = TableMeta {
-    tenant_id: TenantId::default(),
+    org_id: OrgId::default(),
     db_id: DatabaseId::default(),
     schema_id: schema_id(view.schema),
     table_id,
@@ -154,7 +154,7 @@ pub fn scan_inputs<B: KvClient>(ctx: &QueryCtx<'_, B>) -> (Rc<DictSnapshot>, Dic
   drop(acl);
   let priv_flag = caller_priv_flag(&user_li, &grant_li, ctx);
   let usage_li = vec![DictUsage {
-    tenant_id: ctx.tenant_id,
+    org_id: ctx.org_id,
     db_id: ctx.db.db_id,
     db_name: ctx.db.name.as_str().to_owned(),
     engine: String::from("MariaDB"),
@@ -164,7 +164,7 @@ pub fn scan_inputs<B: KvClient>(ctx: &QueryCtx<'_, B>) -> (Rc<DictSnapshot>, Dic
   let program_li = program_row_li();
   let var_li = session_var_li(ctx);
   let session = DictScanSession {
-    tenant_id: ctx.tenant_id,
+    org_id: ctx.org_id,
     db_id: ctx.db.db_id,
     db_name: ctx.db.name.as_str().to_owned(),
     user: ctx.user.to_owned(),
@@ -235,21 +235,20 @@ impl RowChunkSource for SysViewSource {
   }
 }
 
-/// Global privileges of the caller from the tenant account snapshot.
+/// Global privileges of the caller from the org account snapshot.
 fn caller_priv_flag<B: KvClient>(
   user_li: &[DictUser],
   grant_li: &[DictGrant],
   ctx: &QueryCtx<'_, B>,
 ) -> PrivFlag {
   for user in user_li {
-    if user.tenant_id == ctx.tenant_id && user.name == ctx.user && host_match(&user.host, ctx.host)
-    {
+    if user.org_id == ctx.org_id && user.name == ctx.user && host_match(&user.host, ctx.host) {
       return user.global_priv;
     }
   }
   let mut flag = PrivFlag::NONE;
   for grant in grant_li {
-    if grant.tenant_id == ctx.tenant_id
+    if grant.org_id == ctx.org_id
       && grant.user == ctx.user
       && host_match(&grant.host, ctx.host)
       && matches!(grant.scope, DictScope::Global)

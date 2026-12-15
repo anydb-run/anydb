@@ -1,6 +1,6 @@
 //! Issue 06 binding: `AT TIME ZONE`, subscripting, JSONB and array built-ins.
 
-use anydb_base::{DatabaseId, RoleId, SqlType, TenantId};
+use anydb_base::{DatabaseId, OrgId, RoleId, SqlType};
 use anydb_expr::{ExprNode, FuncId};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{
@@ -9,7 +9,7 @@ use anydb_plan::{
 use anydb_sql_dialect::PgDialect;
 
 fn ctx() -> BindContext<PgDialect> {
-  BindContext::<PgDialect>::new(TenantId::new(1), DatabaseId::new(1), "anydb", "alice")
+  BindContext::<PgDialect>::new(OrgId::new(1), DatabaseId::new(1), "anydb", "alice")
 }
 
 fn bind(sql: &str) -> Result<PlanIr, Error> {

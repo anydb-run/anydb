@@ -1,4 +1,4 @@
-//! Handshake, plugin negotiation, host ACL and tenant routing tests.
+//! Handshake, plugin negotiation, host ACL and org routing tests.
 
 use anydb_base::{AuthCredential, EngineKind, Error as BaseError, TimeoutBudget};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
@@ -15,7 +15,7 @@ use crate::support::{
 fn opt<'a>(
   user: &'a str,
   db: &'a str,
-  tenant: Option<&'a str>,
+  org: Option<&'a str>,
   claim: Option<AuthPlugin>,
 ) -> LoginOpt<'a> {
   LoginOpt {
@@ -24,7 +24,7 @@ fn opt<'a>(
     password: PASSWORD,
     claim,
     claim_name: None,
-    tenant_attr: tenant,
+    org_attr: org,
     is_tls: false,
   }
 }
@@ -172,10 +172,10 @@ async fn host_acl_rejects_a_foreign_address() {
 }
 
 #[hio::test]
-async fn deployment_default_tenant_routes_without_a_hint() {
+async fn deployment_default_org_routes_without_a_hint() {
   let identity = Identity::new(AuthPlugin::MysqlNativePassword);
   let server = harness::spawn_server(
-    harness::server(harness::auth(&identity)).with_default_tenant("acme"),
+    harness::server(harness::auth(&identity)).with_default_org("acme"),
     harness::active_cfg(),
   )
   .expect("server");
@@ -191,7 +191,7 @@ async fn deployment_default_tenant_routes_without_a_hint() {
 }
 
 #[hio::test]
-async fn compound_user_name_routes_to_the_tenant() {
+async fn compound_user_name_routes_to_the_org() {
   let identity = Identity::new(AuthPlugin::MysqlNativePassword);
   let server = harness::spawn(harness::auth(&identity), harness::active_cfg()).expect("server");
   let mut client = Client::dial(server.addr).await.expect("dial");
@@ -206,7 +206,7 @@ async fn compound_user_name_routes_to_the_tenant() {
 }
 
 #[hio::test]
-async fn tenant_connection_attribute_routes_to_the_tenant() {
+async fn org_connection_attribute_routes_to_the_org() {
   let identity = Identity::new(AuthPlugin::MysqlNativePassword);
   let server = harness::spawn(harness::auth(&identity), harness::active_cfg()).expect("server");
   let mut client = Client::dial(server.addr).await.expect("dial");
@@ -229,10 +229,10 @@ async fn aborted_lease_acquisition_does_not_hold_a_slot() {
     engine: EngineKind::MariaDb,
     role_name: USER,
     database_name: DATABASE,
-    tenant_hint: Some("acme"),
+    org_hint: Some("acme"),
     sni_host: None,
     is_tls: false,
-    default_tenant: None,
+    default_org: None,
   };
   let lookup = auth
     .resolve_auth(&req, TimeoutBudget::empty(), &source.token())
@@ -338,10 +338,10 @@ async fn auth_rejects_a_foreign_engine() {
     engine: EngineKind::Pg,
     role_name: USER,
     database_name: DATABASE,
-    tenant_hint: Some("acme"),
+    org_hint: Some("acme"),
     sni_host: None,
     is_tls: false,
-    default_tenant: None,
+    default_org: None,
   };
   assert!(
     auth

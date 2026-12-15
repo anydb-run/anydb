@@ -1,8 +1,7 @@
 //! Catalog fixtures shared by the multi-scope virtual view tests.
 
 use anydb_base::{
-  ColId, DatabaseId, OwnedDatum, RoleId, RoleScope, SchemaId, SqlType, TableId, TenantId,
-  TierPolicy,
+  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, RoleScope, SchemaId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, ConstraintMeta, DatabaseMeta, ReplicaIdentity, TableMeta};
 use anydb_plan::{SchemaMeta, TableSnapshot, ViewColumn, ViewMeta};
@@ -63,7 +62,7 @@ pub fn table_meta(
   constraint_li: Vec<ConstraintMeta>,
 ) -> TableSnapshot {
   TableSnapshot::from_meta(TableMeta {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(db),
     schema_id: SchemaId::new(db),
     table_id: TableId::new(table_id),
@@ -102,9 +101,9 @@ pub fn view_meta(db: u64, view_id: u32, name: &str) -> ViewMeta {
 }
 
 pub fn multi_db_source() -> SnapshotSource {
-  let tenant = TenantId::new(1);
+  let org = OrgId::new(1);
   SnapshotSource::new(
-    tenant,
+    org,
     vec![db_meta(1, "alpha", 7), db_meta(2, "beta", 8)],
     vec![schema_meta(1, 1), schema_meta(2, 2)],
     vec![
@@ -128,16 +127,16 @@ pub fn multi_db_source() -> SnapshotSource {
   )
 }
 
-pub fn tenant_admin_ctx() -> SysContext {
+pub fn org_admin_ctx() -> SysContext {
   let session = SessionAuth::database_scoped(
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(1),
     RoleId::new(10),
     "anydb",
-    "tenant_a",
+    "org_a",
     "alice",
   )
-  .with_scope(RoleScope::TenantAdmin);
+  .with_scope(RoleScope::OrgAdmin);
   SysContext::new(session, 1_700_000_000, 4242)
 }
 

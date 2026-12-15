@@ -9,7 +9,7 @@
 use core::{cell::Cell, ops::RangeInclusive};
 
 use anydb_base::{
-  DatabaseId, EngineKind, PhysExtent, RoleId, SchemaId, ScopeId, TableId, TenantId, TimeoutBudget,
+  DatabaseId, EngineKind, OrgId, PhysExtent, RoleId, SchemaId, ScopeId, TableId, TimeoutBudget,
   biject64,
 };
 use anydb_catalog::{FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID};
@@ -77,12 +77,12 @@ impl<S: AutoIdStore> SysIdAllocator<S> {
   async fn alloc_budget(
     &self,
     kind: AutoIdKind,
-    tenant_id: u64,
+    org_id: u64,
     db_id: u64,
     now_ms: u64,
     budget: TimeoutBudget,
   ) -> Result<i64> {
-    let key = AutoIdKey::system(kind, tenant_id, db_id);
+    let key = AutoIdKey::system(kind, org_id, db_id);
     self.cache.alloc_one_budget(key, kind, now_ms, budget).await
   }
 
@@ -109,15 +109,15 @@ impl<S: AutoIdStore> SysIdAllocator<S> {
     Ok(raw)
   }
 
-  /// Allocates one tenant identifier across 64 sharded watermark rows.
+  /// Allocates one org identifier across 64 sharded watermark rows.
   ///
   /// The shard rotates by a bijective scatter of a local counter, so
   /// concurrent creators never contend on one global row and the encoded
   /// identifier keeps the shard in its low bits.
-  pub async fn next_tenant_id(&self, now_ms: u64, budget: TimeoutBudget) -> Result<TenantId> {
-    Ok(TenantId::new(
+  pub async fn next_org_id(&self, now_ms: u64, budget: TimeoutBudget) -> Result<OrgId> {
+    Ok(OrgId::new(
       self
-        .alloc_global_sharded(AutoIdKind::Tenant, now_ms, budget)
+        .alloc_global_sharded(AutoIdKind::Org, now_ms, budget)
         .await? as u64,
     ))
   }
@@ -158,22 +158,16 @@ impl<S: AutoIdStore> SysIdAllocator<S> {
     ))
   }
 
-  /// Allocates one user OID inside `(tenant_id, db_id)`.
+  /// Allocates one user OID inside `(org_id, db_id)`.
   pub async fn next_oid(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     now_ms: u64,
     budget: TimeoutBudget,
   ) -> Result<u32> {
     let raw = self
-      .alloc_budget(
-        AutoIdKind::Oid,
-        tenant_id.get(),
-        db_id.get(),
-        now_ms,
-        budget,
-      )
+      .alloc_budget(AutoIdKind::Oid, org_id.get(), db_id.get(), now_ms, budget)
       .await?;
     let oid = u32::try_from(raw).map_err(|_| AutoIdErr::Overflow {
       max: AutoIdKind::Oid.max_val(),
@@ -186,29 +180,23 @@ impl<S: AutoIdStore> SysIdAllocator<S> {
     Ok(oid)
   }
 
-  /// Allocates one synthetic row handle inside `(tenant_id, db_id)`.
+  /// Allocates one synthetic row handle inside `(org_id, db_id)`.
   pub async fn next_row_id(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     now_ms: u64,
     budget: TimeoutBudget,
   ) -> Result<i64> {
     self
-      .alloc_budget(
-        AutoIdKind::RowId,
-        tenant_id.get(),
-        db_id.get(),
-        now_ms,
-        budget,
-      )
+      .alloc_budget(AutoIdKind::RowId, org_id.get(), db_id.get(), now_ms, budget)
       .await
   }
 
-  /// Allocates one GIN document number inside `(tenant_id, db_id)`.
+  /// Allocates one GIN document number inside `(org_id, db_id)`.
   pub async fn next_gin_doc_id(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     now_ms: u64,
     budget: TimeoutBudget,
@@ -216,7 +204,7 @@ impl<S: AutoIdStore> SysIdAllocator<S> {
     self
       .alloc_budget(
         AutoIdKind::GinDoc,
-        tenant_id.get(),
+        org_id.get(),
         db_id.get(),
         now_ms,
         budget,
@@ -231,41 +219,35 @@ impl<S: AutoIdStore> SysIdAllocator<S> {
       .await
   }
 
-  /// Allocates one DDL job id inside one tenant.
+  /// Allocates one DDL job id inside one org.
   pub async fn next_ddl_job_id(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     now_ms: u64,
     budget: TimeoutBudget,
   ) -> Result<i64> {
     self
-      .alloc_budget(AutoIdKind::DdlJob, tenant_id.get(), 0, now_ms, budget)
+      .alloc_budget(AutoIdKind::DdlJob, org_id.get(), 0, now_ms, budget)
       .await
   }
 
-  /// Allocates one view identifier inside `(tenant_id, db_id)`.
+  /// Allocates one view identifier inside `(org_id, db_id)`.
   pub async fn next_view_id(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     now_ms: u64,
     budget: TimeoutBudget,
   ) -> Result<i64> {
     self
-      .alloc_budget(
-        AutoIdKind::View,
-        tenant_id.get(),
-        db_id.get(),
-        now_ms,
-        budget,
-      )
+      .alloc_budget(AutoIdKind::View, org_id.get(), db_id.get(), now_ms, budget)
       .await
   }
 
-  /// Allocates one sequence object identifier inside `(tenant_id, db_id)`.
+  /// Allocates one sequence object identifier inside `(org_id, db_id)`.
   pub async fn next_sequence_id(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     now_ms: u64,
     budget: TimeoutBudget,
@@ -273,7 +255,7 @@ impl<S: AutoIdStore> SysIdAllocator<S> {
     self
       .alloc_budget(
         AutoIdKind::Sequence,
-        tenant_id.get(),
+        org_id.get(),
         db_id.get(),
         now_ms,
         budget,
@@ -281,13 +263,13 @@ impl<S: AutoIdStore> SysIdAllocator<S> {
       .await
   }
 
-  /// Allocates one role identifier scoped to `(tenant, engine)`.
+  /// Allocates one role identifier scoped to `(org, engine)`.
   ///
   /// The key keeps `db_id = 0`, so `DROP DATABASE` over the user
   /// `DatabaseId(1..)` range never purges a role watermark.
   pub async fn next_role_id(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     engine: EngineKind,
     now_ms: u64,
     budget: TimeoutBudget,
@@ -295,7 +277,7 @@ impl<S: AutoIdStore> SysIdAllocator<S> {
     let raw = self
       .cache
       .alloc_one_budget(
-        AutoIdKey::role(tenant_id.get(), engine),
+        AutoIdKey::role(org_id.get(), engine),
         AutoIdKind::Role,
         now_ms,
         budget,
@@ -435,25 +417,25 @@ impl<S: AutoIdStore> SysIdAllocator<S> {
   /// Drops every column watermark of one logical table.
   pub async fn remove_table(
     &self,
-    tenant_id: u64,
+    org_id: u64,
     db_id: u64,
     table_id: u64,
     budget: TimeoutBudget,
   ) -> Result<()> {
     self
       .cache
-      .remove_table_budget(tenant_id, db_id, table_id, budget)
+      .remove_table_budget(org_id, db_id, table_id, budget)
       .await
   }
 
-  /// Drops every watermark of one `(tenant, database)` pair.
-  pub async fn remove_db(&self, tenant_id: u64, db_id: u64, budget: TimeoutBudget) -> Result<()> {
-    self.cache.remove_db_budget(tenant_id, db_id, budget).await
+  /// Drops every watermark of one `(org, database)` pair.
+  pub async fn remove_db(&self, org_id: u64, db_id: u64, budget: TimeoutBudget) -> Result<()> {
+    self.cache.remove_db_budget(org_id, db_id, budget).await
   }
 
-  /// Drops every watermark of one tenant.
-  pub async fn remove_tenant(&self, tenant_id: u64, budget: TimeoutBudget) -> Result<()> {
-    self.cache.remove_tenant_budget(tenant_id, budget).await
+  /// Drops every watermark of one org.
+  pub async fn remove_org(&self, org_id: u64, budget: TimeoutBudget) -> Result<()> {
+    self.cache.remove_org_budget(org_id, budget).await
   }
 
   /// Drops one resident window without touching the durable watermark.
@@ -474,19 +456,19 @@ impl<S: AutoIdStore> SysIdAllocator<S> {
       .invalidate_if_watermark_below_at(key, watermark, commit_ts)
   }
 
-  /// Drops every resident window of one `(tenant, database)` pair.
-  pub fn invalidate_db(&self, tenant_id: u64, db_id: u64) -> usize {
-    self.cache.invalidate_db(tenant_id, db_id)
+  /// Drops every resident window of one `(org, database)` pair.
+  pub fn invalidate_db(&self, org_id: u64, db_id: u64) -> usize {
+    self.cache.invalidate_db(org_id, db_id)
   }
 
-  /// Drops every resident window of one tenant.
-  pub fn invalidate_tenant(&self, tenant_id: u64) -> usize {
-    self.cache.invalidate_tenant(tenant_id)
+  /// Drops every resident window of one org.
+  pub fn invalidate_org(&self, org_id: u64) -> usize {
+    self.cache.invalidate_org(org_id)
   }
 
   /// Drops every resident user-column window of one auto-id table component.
-  pub fn invalidate_table(&self, tenant_id: u64, db_id: u64, table_key: u64) -> usize {
-    self.cache.invalidate_table(tenant_id, db_id, table_key)
+  pub fn invalidate_table(&self, org_id: u64, db_id: u64, table_key: u64) -> usize {
+    self.cache.invalidate_table(org_id, db_id, table_key)
   }
 
   /// Drops every resident window after a full-cache invalidation.

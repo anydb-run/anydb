@@ -55,8 +55,8 @@ pub use gc::gc_pace_until;
 use gc::spawn_store_gc;
 use runtime::shared_valkey_runtime;
 
-/// Resident tenants one worker core keeps for Valkey logins.
-const AUTH_TENANT_CAP: usize = 64;
+/// Resident orgs one worker core keeps for Valkey logins.
+const AUTH_ORG_CAP: usize = 64;
 
 /// Binds the plaintext and TLS listeners of the Valkey engine.
 pub(crate) async fn spawn_listener_li(ctx: ModuleCtx<'_>) -> Result<Vec<ListenerHandle>> {

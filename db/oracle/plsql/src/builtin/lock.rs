@@ -48,8 +48,8 @@ const MAX_RELEASE_RETRY: usize = 8;
 
 /// Key of one advisory lock row.
 #[must_use]
-pub fn advisory_key(tenant_id: u64, db_id: u64, id: AdvisoryLockId) -> Vec<u8> {
-  advisory_lock_key(tenant_id, db_id, id)
+pub fn advisory_key(org_id: u64, db_id: u64, id: AdvisoryLockId) -> Vec<u8> {
+  advisory_lock_key(org_id, db_id, id)
 }
 
 /// Projects one exclusive grant onto its catalog lease row.

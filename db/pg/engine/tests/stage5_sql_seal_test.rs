@@ -9,17 +9,17 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{DatabaseId, OwnedDatum, RoleScope, TenantId, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{DatabaseId, OrgId, OwnedDatum, RoleScope, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{DatabaseMeta, TableMeta};
 use anydb_exec::{TABLE_STAT_COL, decode_analyze_resp, stats_key};
 use anydb_kv::{CoprClient, CoprRow, CoprValue};
 use anydb_kv_mock::MockTiKvClient;
+use anydb_org::OrgMeta;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup, tier2::HioSpill};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_vm::{RoutineOutput, RoutineVm};
-use anydb_tenant::TenantMeta;
 use anydb_trigger::{
   Event, EventSet, Level, ReplRole, RowImage, StackGuard, Timing, TransitionCapture, TriggerMeta,
   TriggerRunner, TriggerSet,
@@ -44,10 +44,10 @@ fn diag(error: Box<anydb_pg_err::PgDiag>) -> Box<dyn error::Error> {
 
 async fn new_session() -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error::Error>> {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-  let (tenant, database, role) = engine
+  let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
-  let lookup = auth_lookup(tenant, database, role);
+  let lookup = auth_lookup(org, database, role);
   Ok(EmbedSqlSession::new(engine, lookup.identity))
 }
 
@@ -55,9 +55,9 @@ async fn new_session() -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error:
 struct TestEngine {
   engine: Rc<EngineCtx<MockTiKvClient>>,
   session: EmbedSqlSession<MockTiKvClient>,
-  tenant: TenantMeta,
+  org: OrgMeta,
   database: DatabaseMeta,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
 }
 
@@ -80,19 +80,19 @@ impl TestEngine {
       engine.install_copr_client(Rc::new(CoprClient::new(client)));
     }
     let engine = Rc::new(engine);
-    let (tenant, database, role) = engine
+    let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let tenant_id = tenant.tenant_id;
+    let org_id = org.org_id;
     let db_id = database.db_id;
-    let lookup = auth_lookup(tenant.clone(), database.clone(), role);
+    let lookup = auth_lookup(org.clone(), database.clone(), role);
     let session = EmbedSqlSession::new(Rc::clone(&engine), lookup.identity);
     Ok(Self {
       engine,
       session,
-      tenant,
+      org,
       database,
-      tenant_id,
+      org_id,
       db_id,
     })
   }
@@ -113,14 +113,14 @@ impl TestEngine {
     let role = self
       .engine
       .create_role(
-        self.tenant_id,
+        self.org_id,
         self.db_id,
         name,
         RoleScope::DatabaseScoped,
         None,
       )
       .await?;
-    let lookup = auth_lookup(self.tenant.clone(), self.database.clone(), role);
+    let lookup = auth_lookup(self.org.clone(), self.database.clone(), role);
     Ok(EmbedSqlSession::new(
       Rc::clone(&self.engine),
       lookup.identity,
@@ -133,7 +133,7 @@ impl TestEngine {
       .probe()
       .dir
       .borrow()
-      .table(self.tenant_id, self.db_id, name)
+      .table(self.org_id, self.db_id, name)
       .map(|entry| entry.meta.clone())
       .ok_or_else(|| format!("table {name} is missing").into())
   }
@@ -308,7 +308,7 @@ fn explain_tikv_renders_splitter_pushdown_and_analyze_stat() -> TestResult {
       "a quoted missing relation must still be rejected"
     );
     let mut txn = te.engine.begin_aux_txn(TimeoutBudget::empty()).await?;
-    let key = stats_key(te.tenant_id, te.db_id, meta.phys_table_id, TABLE_STAT_COL);
+    let key = stats_key(te.org_id, te.db_id, meta.phys_table_id, TABLE_STAT_COL);
     let Some(raw) = txn.get(&key).await? else {
       return Err("ANALYZE did not publish table statistics".into());
     };

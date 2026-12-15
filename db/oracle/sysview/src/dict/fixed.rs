@@ -200,13 +200,13 @@ pub(crate) fn v_database_row_li(cat: &DictCatalog, session: &DictSession) -> Dic
 
 /// Synthesizes `V$LOGMNR_CONTENTS` from the decoded outbound change rows.
 ///
-/// Rows are clamped to the caller's tenant database. Only cell values decoded
+/// Rows are clamped to the caller's org database. Only cell values decoded
 /// from committed redo are rendered, so an unattached stream renders no row.
 pub(crate) fn v_logmnr_contents_row_li(cat: &DictCatalog, session: &DictSession) -> DictRowList {
   cat
     .logmnr_li
     .iter()
-    .filter(|row| row.tenant_id == session.tenant_id && row.db_id == session.db_id)
+    .filter(|row| row.org_id == session.org_id && row.db_id == session.db_id)
     .map(logmnr_row)
     .collect()
 }
@@ -236,7 +236,7 @@ fn scn_i64(scn: u64) -> i64 {
   i64::try_from(scn).unwrap_or(i64::MAX)
 }
 
-/// Synthesizes `DBA_ANYDB_USAGE` for the caller tenant and database.
+/// Synthesizes `DBA_ANYDB_USAGE` for the caller org and database.
 pub(crate) fn anydb_usage_row_li(cat: &DictCatalog, session: &DictSession) -> DictRowList {
   cat
     .usage_li
@@ -244,7 +244,7 @@ pub(crate) fn anydb_usage_row_li(cat: &DictCatalog, session: &DictSession) -> Di
     .filter(|usage| cat.usage_visible(usage, session))
     .map(|usage| {
       let mut row = DictRow::new(ColRef::Spec(column::ANYDB_USAGE_COL_LI))
-        .int("TENANT_ID", id_i64(usage.tenant_id.get()))
+        .int("ORG_ID", id_i64(usage.org_id.get()))
         .int("DB_ID", id_i64(usage.db_id.get()))
         .int("ROLE_ID", id_i64(usage.role_id.get()));
       // Counter cells arrive flattened by the shared engine layout, so no

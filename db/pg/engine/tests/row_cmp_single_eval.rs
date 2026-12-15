@@ -9,7 +9,7 @@ use std::rc::Rc;
 use anydb_base::{EngineKind, TimeoutBudget, TimeoutCeiling};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_kv_mock::MockTiKvClient;
-use anydb_pg_engine::{EmbedSqlSession, PgTenantAuth};
+use anydb_pg_engine::{EmbedSqlSession, PgOrgAuth};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -18,8 +18,8 @@ use pl_sql::{cell_str, exec_all, exec_err};
 type TestResult = Result<(), String>;
 
 async fn login(
-  auth: &PgTenantAuth<MockTiKvClient>,
-  tenant: &str,
+  auth: &PgOrgAuth<MockTiKvClient>,
+  org: &str,
   role: &str,
   db: &str,
 ) -> Result<anydb_engine_spi::SessionIdentity, String> {
@@ -28,10 +28,10 @@ async fn login(
     engine: EngineKind::Pg,
     role_name: role,
     database_name: db,
-    tenant_hint: Some(tenant),
+    org_hint: Some(org),
     sni_host: None,
     is_tls: false,
-    default_tenant: Some(tenant),
+    default_org: Some(org),
   };
   auth
     .resolve_auth(&req, TimeoutBudget::empty(), &abort.token())
@@ -46,8 +46,7 @@ async fn build() -> Result<EmbedSqlSession<MockTiKvClient>, String> {
     .seed("row_cmp", "main_db", "admin", TimeoutCeiling::default())
     .await
     .map_err(|e| e.to_string())?;
-  let auth =
-    PgTenantAuth::new(Rc::clone(&engine), 0, Some("row_cmp")).map_err(|e| e.to_string())?;
+  let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some("row_cmp")).map_err(|e| e.to_string())?;
   let admin = login(&auth, "row_cmp", "admin", "main_db").await?;
   Ok(EmbedSqlSession::new(engine, admin))
 }

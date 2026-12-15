@@ -65,8 +65,8 @@ pub struct ServerBootstrap {
   failure: Rc<RefCell<Option<Error>>>,
   /// Task serving the admin endpoint, awaited during the shutdown drain.
   admin_handle: RefCell<Option<JoinHandle<()>>>,
-  /// Creation-time tenant timeout template, if configured.
-  default_tenant_timeout_ms: Option<u64>,
+  /// Creation-time org timeout template, if configured.
+  default_org_timeout_ms: Option<u64>,
   /// Grace period before a drain aborts sessions.
   shutdown_grace_ms: u64,
 }
@@ -74,7 +74,7 @@ pub struct ServerBootstrap {
 impl ServerBootstrap {
   /// Builds the shared lifecycle of `cfg` on the given shutdown latch.
   pub fn new(cfg: &DaemonCfg, stop: Shutdown, metric: Rc<RuntimeMetric>) -> Self {
-    let ms = cfg.engine.default_tenant_timeout.statement_ms;
+    let ms = cfg.engine.default_org_timeout.statement_ms;
     Self {
       worker_cnt: cfg.engine.worker_core_cnt.max(1),
       stop,
@@ -83,7 +83,7 @@ impl ServerBootstrap {
       admin_error: Rc::new(RefCell::new(None)),
       failure: Rc::new(RefCell::new(None)),
       admin_handle: RefCell::new(None),
-      default_tenant_timeout_ms: (ms != 0).then_some(ms),
+      default_org_timeout_ms: (ms != 0).then_some(ms),
       shutdown_grace_ms: cfg.shutdown_grace_ms,
     }
   }
@@ -124,7 +124,7 @@ impl ServerBootstrap {
       node_id,
       infra_core_cnt,
       worker_core_cnt: self.worker_cnt,
-      default_tenant_timeout_ms: self.default_tenant_timeout_ms,
+      default_org_timeout_ms: self.default_org_timeout_ms,
       ..MetricsSnapshot::default()
     }))
   }

@@ -3,7 +3,7 @@
 use core::cell::{Cell, RefCell};
 use std::path::PathBuf;
 
-use anydb_base::{DatabaseId, SchemaId, SqlType, TenantId};
+use anydb_base::{DatabaseId, OrgId, SchemaId, SqlType};
 #[cfg(feature = "pg_abi")]
 use anydb_pg_abi::{AbiScope, CFuncSpec, ControlInstallReq, PgAbiHost, PreparedControlInstall};
 use anydb_pg_err::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR};
@@ -25,7 +25,7 @@ pub(crate) use state::EmbedDbState;
 pub use state::{PersistedCFunc, PersistedExtension};
 
 /// Per-database active plugin generation tracked alongside `EngineCtx::inval.db_state`.
-type DbGenMap = HashMap<(TenantId, DatabaseId), u64>;
+type DbGenMap = HashMap<(OrgId, DatabaseId), u64>;
 
 /// Thread-local coordinator bridging [`PluginRegistry`] and optional `pg_abi` C-ABI loading.
 pub struct EmbedPluginHost {
@@ -34,7 +34,7 @@ pub struct EmbedPluginHost {
   native_abi_enabled: Cell<bool>,
   active_scope: Cell<PluginScope>,
   db_gen_map: RefCell<DbGenMap>,
-  /// Per-`(tenant, database, generation)` runtime extension state.
+  /// Per-`(org, database, generation)` runtime extension state.
   state_map: RefCell<HashMap<PluginScope, EmbedDbState>>,
 }
 
@@ -217,7 +217,7 @@ impl EmbedPluginHost {
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))
   }
 
-  /// Installed extensions visible inside one `(tenant, database)` pair.
+  /// Installed extensions visible inside one `(org, database)` pair.
   ///
   /// The shared registry holds one runtime entry per extension name, while
   /// `SYS_META_EXT` records which databases installed it. Filtering here keeps
@@ -225,10 +225,10 @@ impl EmbedPluginHost {
   pub fn installed_extension_li(
     &self,
     registry: &PluginRegistry,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
   ) -> Vec<InstalledExtension> {
-    let scope = self.scope_of(tenant_id, db_id);
+    let scope = self.scope_of(org_id, db_id);
     let state_map = self.state_map.borrow();
     registry
       .installed_li_in(scope)
@@ -266,11 +266,11 @@ impl EmbedPluginHost {
   /// Records the full local installation record of one extension.
   pub(crate) fn record_ext_record(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     ext: &PersistedExtension,
   ) {
-    let scope = self.scope_of(tenant_id, db_id);
+    let scope = self.scope_of(org_id, db_id);
     self
       .state_map
       .borrow_mut()
@@ -283,11 +283,11 @@ impl EmbedPluginHost {
   /// Removes one local installation record.
   pub(crate) fn take_ext_record(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     name: &str,
   ) -> Option<PersistedExtension> {
-    let scope = self.scope_of(tenant_id, db_id);
+    let scope = self.scope_of(org_id, db_id);
     let mut state_map = self.state_map.borrow_mut();
     let removed = state_map
       .get_mut(&scope)
@@ -301,11 +301,11 @@ impl EmbedPluginHost {
   /// Returns the local installation record of one extension.
   pub(crate) fn ext_record_of(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     name: &str,
   ) -> Option<PersistedExtension> {
-    let scope = self.scope_of(tenant_id, db_id);
+    let scope = self.scope_of(org_id, db_id);
     self
       .state_map
       .borrow()
@@ -315,13 +315,8 @@ impl EmbedPluginHost {
   }
 
   /// Whether one database installed `name`.
-  pub(crate) fn is_ext_installed(
-    &self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    name: &str,
-  ) -> bool {
-    let scope = self.scope_of(tenant_id, db_id);
+  pub(crate) fn is_ext_installed(&self, org_id: OrgId, db_id: DatabaseId, name: &str) -> bool {
+    let scope = self.scope_of(org_id, db_id);
     let key = normalize_ext_name(name);
     self
       .state_map
@@ -333,11 +328,11 @@ impl EmbedPluginHost {
   /// Whether any other database still references the C function `name`.
   pub(crate) fn other_db_c_func_reference(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     name: &str,
   ) -> bool {
-    let target = PluginScope::new(tenant_id, db_id);
+    let target = PluginScope::new(org_id, db_id);
     let key = name.to_ascii_lowercase();
     self.state_map.borrow().iter().any(|(other, state)| {
       !other.same_db(target)
@@ -374,13 +369,13 @@ impl EmbedPluginHost {
   /// Records `(schema_id, object_id)` of a persisted extension.
   pub(crate) fn record_ext_meta(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     name: &str,
     schema_id: SchemaId,
     object_id: u64,
   ) {
-    let scope = self.scope_of(tenant_id, db_id);
+    let scope = self.scope_of(org_id, db_id);
     self
       .state_map
       .borrow_mut()
@@ -393,11 +388,11 @@ impl EmbedPluginHost {
   /// Returns `(schema_id, object_id)` of a persisted extension.
   pub(crate) fn ext_meta_of(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     name: &str,
   ) -> Option<(SchemaId, u64)> {
-    let scope = self.scope_of(tenant_id, db_id);
+    let scope = self.scope_of(org_id, db_id);
     self
       .state_map
       .borrow()
@@ -409,11 +404,11 @@ impl EmbedPluginHost {
   /// Removes and returns `(schema_id, object_id)` of a persisted extension.
   pub(crate) fn take_ext_meta(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     name: &str,
   ) -> Option<(SchemaId, u64)> {
-    let scope = self.scope_of(tenant_id, db_id);
+    let scope = self.scope_of(org_id, db_id);
     let mut state_map = self.state_map.borrow_mut();
     let removed = state_map
       .get_mut(&scope)
@@ -427,11 +422,11 @@ impl EmbedPluginHost {
   /// Lists `(name, object_id)` of every extension installed in one schema.
   pub(crate) fn ext_li_in_schema(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     schema_id: SchemaId,
   ) -> Vec<(String, u64)> {
-    let scope = self.scope_of(tenant_id, db_id);
+    let scope = self.scope_of(org_id, db_id);
     let state_map = self.state_map.borrow();
     state_map
       .get(&scope)
@@ -449,13 +444,13 @@ impl EmbedPluginHost {
   /// Records `(schema_id, object_id)` of a persisted C function.
   pub(crate) fn record_c_func_meta(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     name: &str,
     schema_id: SchemaId,
     object_id: u64,
   ) {
-    let scope = self.scope_of(tenant_id, db_id);
+    let scope = self.scope_of(org_id, db_id);
     self
       .state_map
       .borrow_mut()
@@ -468,11 +463,11 @@ impl EmbedPluginHost {
   /// Returns `(schema_id, object_id)` of a persisted C function.
   pub(crate) fn c_func_meta_of(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     name: &str,
   ) -> Option<(SchemaId, u64)> {
-    let scope = self.scope_of(tenant_id, db_id);
+    let scope = self.scope_of(org_id, db_id);
     self
       .state_map
       .borrow()
@@ -484,11 +479,11 @@ impl EmbedPluginHost {
   /// Removes and returns `(schema_id, object_id)` of a persisted C function.
   pub(crate) fn take_c_func_meta(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     name: &str,
   ) -> Option<(SchemaId, u64)> {
-    let scope = self.scope_of(tenant_id, db_id);
+    let scope = self.scope_of(org_id, db_id);
     let mut state_map = self.state_map.borrow_mut();
     let removed = state_map
       .get_mut(&scope)
@@ -502,11 +497,11 @@ impl EmbedPluginHost {
   /// Lists `(name, object_id)` of every C function registered in one schema.
   pub(crate) fn c_func_li_in_schema(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     schema_id: SchemaId,
   ) -> Vec<(String, u64)> {
-    let scope = self.scope_of(tenant_id, db_id);
+    let scope = self.scope_of(org_id, db_id);
     let state_map = self.state_map.borrow();
     state_map
       .get(&scope)
@@ -535,11 +530,11 @@ impl EmbedPluginHost {
   /// Returns one loaded C-function record of `scope`.
   pub(crate) fn c_func_record_of(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     name: &str,
   ) -> Option<PersistedCFunc> {
-    let scope = self.scope_of(tenant_id, db_id);
+    let scope = self.scope_of(org_id, db_id);
     self
       .state_map
       .borrow()
@@ -571,20 +566,20 @@ impl EmbedPluginHost {
   /// Reconciles persisted extensions and C functions of one database.
   ///
   /// Only the named scope is replaced, so a reload of one database never drops
-  /// an extension installed under a sibling database or tenant. A failure
+  /// an extension installed under a sibling database or org. A failure
   /// clears every runtime record and registration of the scope so the caller
   /// can reload instead of observing a half-registered database.
   pub fn restore_db_ext_li(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     ext_li: &[(SchemaId, u64, PersistedExtension)],
     c_li: &[(SchemaId, u64, PersistedCFunc)],
     registry: &mut PluginRegistry,
   ) -> PgResult<()> {
-    let result = self.restore_db_ext_li_inner(tenant_id, db_id, ext_li, c_li, registry);
+    let result = self.restore_db_ext_li_inner(org_id, db_id, ext_li, c_li, registry);
     if result.is_err() {
-      self.reset_db_ext_scope(tenant_id, db_id, ext_li, c_li, registry);
+      self.reset_db_ext_scope(org_id, db_id, ext_li, c_li, registry);
     }
     result
   }
@@ -592,13 +587,13 @@ impl EmbedPluginHost {
   /// Applies the persisted extension and C-function snapshot of one scope.
   fn restore_db_ext_li_inner(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     ext_li: &[(SchemaId, u64, PersistedExtension)],
     c_li: &[(SchemaId, u64, PersistedCFunc)],
     registry: &mut PluginRegistry,
   ) -> PgResult<()> {
-    let scope = self.scope_of(tenant_id, db_id);
+    let scope = self.scope_of(org_id, db_id);
     let mut fresh = EmbedDbState::default();
     for (schema_id, object_id, ext) in ext_li {
       let key = normalize_ext_name(&ext.name);
@@ -701,7 +696,7 @@ impl EmbedPluginHost {
           volatility: cf.volatility,
           db_scope: scope,
           #[cfg(feature = "pg_abi")]
-          scope: AbiScope::with_gen(tenant_id, db_id, scope.db_gen()),
+          scope: AbiScope::with_gen(org_id, db_id, scope.db_gen()),
         },
         registry,
         true,

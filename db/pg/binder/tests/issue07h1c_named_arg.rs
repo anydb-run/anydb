@@ -1,7 +1,7 @@
 //! `07h1c`: named-argument resolution for system functions and `LATERAL`
 //! routine-backed set-returning functions.
 
-use anydb_base::{DatabaseId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TenantId};
+use anydb_base::{DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId};
 use anydb_catalog::{DatabaseMeta, EnumTypeMeta};
 use anydb_expr::{ExprId, ExprNode};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
@@ -15,7 +15,7 @@ use anydb_plugin_spi::{
 use anydb_sql_dialect::PgDialect;
 
 fn ctx() -> BindContext<PgDialect> {
-  BindContext::<PgDialect>::new(TenantId::new(1), DatabaseId::new(1), "anydb", "alice")
+  BindContext::<PgDialect>::new(OrgId::new(1), DatabaseId::new(1), "anydb", "alice")
 }
 
 fn bind(sql: &str) -> Result<PlanIr, Error> {

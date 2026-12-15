@@ -91,7 +91,7 @@ pub enum TriggerOrder {
   Name,
 }
 
-/// Logical namespace depth below `TenantId`.
+/// Logical namespace depth below `OrgId`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NamespaceModel {
   /// `Database -> Schema -> Relation` (PostgreSQL).

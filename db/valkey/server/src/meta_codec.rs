@@ -2,7 +2,7 @@
 
 use core::mem::size_of;
 
-use anydb_base::{AuthCredential, RoleId, TenantId, WireReader, WireWriter};
+use anydb_base::{AuthCredential, OrgId, RoleId, WireReader, WireWriter};
 use anydb_valkey_store::{
   SHA1_LEN, SYS_VALKEY_FUNC_END, SYS_VALKEY_SCRIPT_END, func_key, func_prefix, script_key,
 };
@@ -34,14 +34,14 @@ pub const CLIENT_SEQ_MASK: u64 = (1_u64 << CLIENT_CORE_SHIFT) - 1;
 pub const CLIENT_NODE_MASK: u64 = ((1_u64 << CLIENT_NODE_BIT) - 1) << CLIENT_NODE_SHIFT;
 /// Mask of the core field inside one wire `CLIENT ID`.
 pub const CLIENT_CORE_MASK: u64 = ((1_u64 << CLIENT_CORE_BIT) - 1) << CLIENT_CORE_SHIFT;
-/// Tenant plus client tail appended to a catalog cancel-signal prefix.
+/// Org plus client tail appended to a catalog cancel-signal prefix.
 pub const CANCEL_TAIL_LEN: usize = 16;
 
 const ACL_ENC_VERSION: u8 = 2;
 const FLAG_ENABLED: u8 = 1 << 0;
 const FLAG_PASS_RESET: u8 = 1 << 1;
 const FLAG_NOPASS: u8 = 1 << 2;
-/// The user owns a runtime-only `SYS_TENANT_ROLE` row.
+/// The user owns a runtime-only `SYS_ORG_ROLE` row.
 const FLAG_RUNTIME_ROLE: u8 = 1 << 3;
 const FLAG_KNOWN_MASK: u8 = FLAG_ENABLED | FLAG_PASS_RESET | FLAG_NOPASS | FLAG_RUNTIME_ROLE;
 
@@ -74,7 +74,7 @@ const ACL_USER_HEAD_LEN: usize = size_of::<AclUserHead>();
 const _: () = assert!(EPOCH_VAL_LEN == 8);
 const _: () = assert!(ACL_USER_HEAD_LEN == 3);
 
-/// Half-open CDC range covering every tenant database map row.
+/// Half-open CDC range covering every org database map row.
 #[must_use]
 pub fn db_map_cdc_range() -> (Vec<u8>, Vec<u8>) {
   (
@@ -83,10 +83,10 @@ pub fn db_map_cdc_range() -> (Vec<u8>, Vec<u8>) {
   )
 }
 
-/// Builds the half-open scan bounds of one tenant sparse database map.
+/// Builds the half-open scan bounds of one org sparse database map.
 #[must_use]
-pub fn db_map_range(tenant_id: TenantId) -> (Vec<u8>, Vec<u8>) {
-  anydb_valkey_store::db_map_tenant_range(tenant_id)
+pub fn db_map_range(org_id: OrgId) -> (Vec<u8>, Vec<u8>) {
+  anydb_valkey_store::db_map_org_range(org_id)
 }
 
 /// Logical database identifier carried by one sparse database map key.
@@ -100,39 +100,39 @@ pub fn db_map_logical_id(key: &[u8]) -> Result<u64> {
     .ok_or(Error::Protocol("corrupt valkey db map key"))
 }
 
-/// Builds the epoch row of one tenant Lua function registry.
+/// Builds the epoch row of one org Lua function registry.
 #[must_use]
-pub fn func_epoch_key(tenant_id: TenantId) -> Vec<u8> {
-  func_key(tenant_id, b"")
+pub fn func_epoch_key(org_id: OrgId) -> Vec<u8> {
+  func_key(org_id, b"")
 }
 
-/// Builds one tenant Lua function library key.
+/// Builds one org Lua function library key.
 #[must_use]
-pub fn func_entry_key(tenant_id: TenantId, lib_name: &[u8]) -> Vec<u8> {
-  func_key(tenant_id, lib_name)
+pub fn func_entry_key(org_id: OrgId, lib_name: &[u8]) -> Vec<u8> {
+  func_key(org_id, lib_name)
 }
 
-/// Builds the half-open scan bounds of one tenant function registry.
+/// Builds the half-open scan bounds of one org function registry.
 #[must_use]
-pub fn func_range(tenant_id: TenantId) -> (Vec<u8>, Vec<u8>) {
-  let start = func_prefix(tenant_id);
-  let end = match tenant_id.get().checked_add(1) {
-    Some(next_tid) => func_prefix(TenantId::new(next_tid)),
+pub fn func_range(org_id: OrgId) -> (Vec<u8>, Vec<u8>) {
+  let start = func_prefix(org_id);
+  let end = match org_id.get().checked_add(1) {
+    Some(next_tid) => func_prefix(OrgId::new(next_tid)),
     None => SYS_VALKEY_FUNC_END.to_vec(),
   };
   (start, end)
 }
 
-/// Decoded `(tenant, is_shard, channel)` parts of one pub/sub registry key.
-pub type PubSubKeyView = (TenantId, bool, Vec<u8>);
+/// Decoded `(org, is_shard, channel)` parts of one pub/sub registry key.
+pub type PubSubKeyView = (OrgId, bool, Vec<u8>);
 
-/// Validates and strips the tenant header from one function library key.
+/// Validates and strips the org header from one function library key.
 ///
 /// # Errors
 ///
 /// Returns [`Error::Protocol`] for a foreign key or the reserved epoch row.
-pub fn func_entry_name(tenant_id: TenantId, key: &[u8]) -> Result<&[u8]> {
-  let prefix = func_prefix(tenant_id);
+pub fn func_entry_name(org_id: OrgId, key: &[u8]) -> Result<&[u8]> {
+  let prefix = func_prefix(org_id);
   let name = key
     .strip_prefix(prefix.as_slice())
     .ok_or(Error::Protocol("foreign valkey function key"))?;
@@ -142,45 +142,45 @@ pub fn func_entry_name(tenant_id: TenantId, key: &[u8]) -> Result<&[u8]> {
   Ok(name)
 }
 
-/// Builds the epoch row of one tenant script cache.
+/// Builds the epoch row of one org script cache.
 ///
-/// The key is exactly `SYS_VALKEY_SCRIPT || tenant_id` (eight bytes after the
+/// The key is exactly `SYS_VALKEY_SCRIPT || org_id` (eight bytes after the
 /// prefix), so it is structurally distinct from the 36-byte
-/// `(tenant, sha1, epoch)` entry rows. The flush range still covers both, but
+/// `(org, sha1, epoch)` entry rows. The flush range still covers both, but
 /// [`crate::meta_kv`] skips this row when deleting the prefix.
 #[must_use]
-pub fn script_epoch_key(tenant_id: TenantId) -> Vec<u8> {
+pub fn script_epoch_key(org_id: OrgId) -> Vec<u8> {
   let mut out = Vec::with_capacity(anydb_valkey_store::SYS_VALKEY_SCRIPT.len() + 8);
   out.extend_from_slice(anydb_valkey_store::SYS_VALKEY_SCRIPT);
-  out.extend_from_slice(&tenant_id.get().to_be_bytes());
+  out.extend_from_slice(&org_id.get().to_be_bytes());
   out
 }
 
 /// Builds one script cache row under the current flush epoch.
 #[must_use]
-pub fn script_entry_key(tenant_id: TenantId, sha1: &[u8; SHA1_LEN], epoch: u64) -> Vec<u8> {
-  script_key(tenant_id, sha1, epoch)
+pub fn script_entry_key(org_id: OrgId, sha1: &[u8; SHA1_LEN], epoch: u64) -> Vec<u8> {
+  script_key(org_id, sha1, epoch)
 }
 
-/// Builds the half-open scan bounds of one tenant script cache.
+/// Builds the half-open scan bounds of one org script cache.
 #[must_use]
-pub fn script_range(tenant_id: TenantId) -> (Vec<u8>, Vec<u8>) {
-  let start = script_epoch_key(tenant_id);
-  let end = match tenant_id.get().checked_add(1) {
-    Some(next_tid) => script_epoch_key(TenantId::new(next_tid)),
+pub fn script_range(org_id: OrgId) -> (Vec<u8>, Vec<u8>) {
+  let start = script_epoch_key(org_id);
+  let end = match org_id.get().checked_add(1) {
+    Some(next_tid) => script_epoch_key(OrgId::new(next_tid)),
     None => SYS_VALKEY_SCRIPT_END.to_vec(),
   };
   (start, end)
 }
 
-/// Decodes the `(tenant, is_shard, channel)` head of one pub/sub row key.
+/// Decodes the `(org, is_shard, channel)` head of one pub/sub row key.
 ///
 /// # Errors
 ///
 /// Returns [`Error::Protocol`] for a truncated or foreign registry row.
 pub fn pubsub_row_parts(key: &[u8]) -> Result<PubSubKeyView> {
   anydb_valkey_store::parse_pubsub_key(key)
-    .map(|(tenant_id, is_shard, channel, _)| (tenant_id, is_shard, channel.to_vec()))
+    .map(|(org_id, is_shard, channel, _)| (org_id, is_shard, channel.to_vec()))
     .ok_or(Error::Protocol("corrupt valkey pubsub key"))
 }
 
@@ -195,11 +195,11 @@ struct PubSubValueHead {
 const PUBSUB_VALUE_HEAD_LEN: usize = size_of::<PubSubValueHead>();
 const _: () = assert!(PUBSUB_VALUE_HEAD_LEN == 16);
 
-/// Fixed `(tenant, client)` tail of one catalog cancel-signal row key.
+/// Fixed `(org, client)` tail of one catalog cancel-signal row key.
 #[repr(C)]
 #[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
 struct CancelSignalTail {
-  tenant_id: U64,
+  org_id: U64,
   client_id: U64,
 }
 
@@ -236,12 +236,12 @@ pub fn decode_pubsub_value(raw: &[u8]) -> Result<PubSubValueView<'_>> {
 /// Builds the key of one cross-node client cancel signal addressed to a node.
 ///
 /// The catalog table prefix already binds the target node, and the fixed tail
-/// binds the target tenant and wire client identifier, so a consumer never acts
-/// on a foreign tenant's session.
+/// binds the target org and wire client identifier, so a consumer never acts
+/// on a foreign org's session.
 #[must_use]
-pub fn cancel_signal_row_key(target_node_id: u64, tenant_id: TenantId, client_id: u64) -> Vec<u8> {
+pub fn cancel_signal_row_key(target_node_id: u64, org_id: OrgId, client_id: u64) -> Vec<u8> {
   let tail = CancelSignalTail {
-    tenant_id: U64::new(tenant_id.get()),
+    org_id: U64::new(org_id.get()),
     client_id: U64::new(client_id),
   };
   let mut out = anydb_catalog::cancel_signal_prefix(target_node_id);
@@ -258,22 +258,22 @@ pub const BROADCAST_NODE_ID: u64 = u64::MAX;
 
 /// Builds the key of one broadcast `CLIENT KILL USER` signal.
 ///
-/// The tail carries the tenant, the client to spare (`0` for none) and the raw
-/// user bytes, so a consumer matches sessions by tenant and user without
-/// resolving a tenant name.
+/// The tail carries the org, the client to spare (`0` for none) and the raw
+/// user bytes, so a consumer matches sessions by org and user without
+/// resolving an org name.
 #[must_use]
-pub fn user_kill_signal_row_key(tenant_id: TenantId, skip_client_id: u64, user: &[u8]) -> Vec<u8> {
+pub fn user_kill_signal_row_key(org_id: OrgId, skip_client_id: u64, user: &[u8]) -> Vec<u8> {
   let mut out = anydb_catalog::cancel_signal_prefix(BROADCAST_NODE_ID);
-  out.extend_from_slice(&tenant_id.get().to_be_bytes());
+  out.extend_from_slice(&org_id.get().to_be_bytes());
   out.extend_from_slice(&skip_client_id.to_be_bytes());
   out.extend_from_slice(user);
   out
 }
 
 /// Decoded tail of one broadcast user-kill row.
-pub type UserKillTail<'a> = (TenantId, u64, &'a [u8]);
+pub type UserKillTail<'a> = (OrgId, u64, &'a [u8]);
 
-/// Decodes the `(tenant, skip client, user)` tail of one user-kill row.
+/// Decodes the `(org, skip client, user)` tail of one user-kill row.
 ///
 /// # Errors
 ///
@@ -291,7 +291,7 @@ pub fn decode_user_kill_signal_tail(key: &[u8]) -> Result<UserKillTail<'_>> {
     return Err(Error::Protocol("empty valkey user kill signal"));
   }
   Ok((
-    TenantId::new(u64::from_be_bytes(
+    OrgId::new(u64::from_be_bytes(
       head
         .get(..8)
         .and_then(|raw| raw.try_into().ok())
@@ -307,20 +307,20 @@ pub fn decode_user_kill_signal_tail(key: &[u8]) -> Result<UserKillTail<'_>> {
   ))
 }
 
-/// Decodes the `(tenant, client)` tail of one cancel-signal row key.
+/// Decodes the `(org, client)` tail of one cancel-signal row key.
 ///
 /// # Errors
 ///
 /// Returns [`Error::Protocol`] when the key does not belong to the local node
 /// prefix or its fixed tail is truncated.
-pub fn decode_cancel_signal_tail(local_node_id: u64, key: &[u8]) -> Result<(TenantId, u64)> {
+pub fn decode_cancel_signal_tail(local_node_id: u64, key: &[u8]) -> Result<(OrgId, u64)> {
   let prefix = anydb_catalog::cancel_signal_prefix(local_node_id);
   let tail = key
     .strip_prefix(prefix.as_slice())
     .ok_or(Error::Protocol("foreign valkey cancel signal"))?;
   let tail = CancelSignalTail::ref_from_bytes(tail)
     .map_err(|_| Error::Protocol("corrupt valkey cancel signal"))?;
-  Ok((TenantId::new(tail.tenant_id.get()), tail.client_id.get()))
+  Ok((OrgId::new(tail.org_id.get()), tail.client_id.get()))
 }
 
 /// Node identifier encoded in the high bits of one wire `CLIENT ID`.
@@ -361,9 +361,9 @@ pub fn cdc_logical_key(key: &[u8]) -> Option<&[u8]> {
   anydb_valkey_store::parse_meta_key(key).map(|view| view.key)
 }
 
-/// Extracts the `(tenant, physical database)` scope of one physical user key.
+/// Extracts the `(org, physical database)` scope of one physical user key.
 #[must_use]
-pub fn user_key_scope(key: &[u8]) -> Option<(TenantId, anydb_valkey_store::PhysDb)> {
+pub fn user_key_scope(key: &[u8]) -> Option<(OrgId, anydb_valkey_store::PhysDb)> {
   anydb_valkey_store::parse_user_key_scope(key)
 }
 
@@ -398,7 +398,7 @@ pub fn decode_epoch(raw: Option<&[u8]>) -> Result<u64> {
 ///
 /// Returns [`Error::Protocol`] when the credential variant is unsupported or a
 /// length overflows `u32`.
-pub fn encode_acl_user(_tenant_id: TenantId, record: &AclUserRecord) -> Result<Vec<u8>> {
+pub fn encode_acl_user(_org_id: OrgId, record: &AclUserRecord) -> Result<Vec<u8>> {
   for verifier in &record.verifier_li {
     if matches!(verifier, AuthCredential::ScramSha256(_)) {
       return Err(Error::Protocol("unsupported valkey ACL credential"));
@@ -464,15 +464,15 @@ pub fn encode_acl_user(_tenant_id: TenantId, record: &AclUserRecord) -> Result<V
   Ok(writer.buf)
 }
 
-/// Decodes one [`AclUserRecord`] stored under `SYS_TENANT_ACL_DOC`.
+/// Decodes one [`AclUserRecord`] stored under `SYS_ORG_ACL_DOC`.
 ///
 /// # Errors
 ///
 /// Returns [`Error::Protocol`] on truncated buffers, unknown versions or tags,
 /// invalid clauses, or trailing unparsed bytes.
 pub fn decode_acl_user(
-  _tenant_id: TenantId,
-  tenant_name: &str,
+  _org_id: OrgId,
+  org_name: &str,
   name: &str,
   raw: &[u8],
 ) -> Result<AclUserRecord> {
@@ -503,7 +503,7 @@ pub fn decode_acl_user(
     policy.apply_clause_text(clause.as_bytes())?;
   }
   Ok(AclUserRecord {
-    tenant_name: LocalHipStr::from(tenant_name.to_owned()),
+    org_name: LocalHipStr::from(org_name.to_owned()),
     name: LocalHipStr::from(name.to_owned()),
     enabled: (head.flag_bits & FLAG_ENABLED) != 0,
     nopass: (head.flag_bits & FLAG_NOPASS) != 0,
@@ -541,7 +541,7 @@ pub(crate) fn encode_acl_role(record: &AclRoleRecord) -> Result<Vec<u8>> {
 /// # Errors
 ///
 /// Returns [`Error::Protocol`] on a truncated or unrecognized payload.
-pub(crate) fn decode_acl_role(tenant_name: &str, name: &str, raw: &[u8]) -> Result<AclRoleRecord> {
+pub(crate) fn decode_acl_role(org_name: &str, name: &str, raw: &[u8]) -> Result<AclRoleRecord> {
   let (head, rest) = raw
     .split_at_checked(ACL_ROLE_HEAD_LEN)
     .ok_or(Error::Protocol("corrupt valkey ACL role header"))?;
@@ -558,7 +558,7 @@ pub(crate) fn decode_acl_role(tenant_name: &str, name: &str, raw: &[u8]) -> Resu
     policy.apply_clause_text(clause.as_bytes())?;
   }
   Ok(AclRoleRecord {
-    tenant_name: LocalHipStr::from(tenant_name.to_owned()),
+    org_name: LocalHipStr::from(org_name.to_owned()),
     name: LocalHipStr::from(name.to_owned()),
     policy,
   })

@@ -526,7 +526,7 @@ pub(crate) async fn apply_replica_event<B: KvClient>(
       // statement binds it, so fall back to the subscribed database name.
       let db = engine_dir
         .database_by_id(session.identity.db_id)
-        .or_else(|| engine_dir.database(session.identity.tenant_id, session.database()))
+        .or_else(|| engine_dir.database(session.identity.org_id, session.database()))
         .cloned()
         .ok_or_else(|| Error::from(SqlErr::internal("replica database is missing")))?;
       let table = ObjectName::simple(map.table_name.clone());
@@ -539,7 +539,7 @@ pub(crate) async fn apply_replica_event<B: KvClient>(
       let ctx = super::QueryCtx {
         engine,
         dir: &engine_dir,
-        tenant_id: session.identity.tenant_id,
+        org_id: session.identity.org_id,
         db: &db,
         user: session.identity.role_name.as_str(),
         role_id: session.identity.role_id,
@@ -589,7 +589,7 @@ pub(crate) async fn pump_session<B: KvClient>(
   abort: &AbortSource,
   token: &AbortToken,
 ) -> PumpEnd {
-  let tenant_id = identity.tenant_id.get();
+  let org_id = identity.org_id.get();
   let db_id = identity.db_id.get();
   let mut end = PumpEnd {
     read_pos: u64::from(config.log_pos),
@@ -612,7 +612,7 @@ pub(crate) async fn pump_session<B: KvClient>(
       // The master never finished its greeting within one renewal window: a
       // `STOP SLAVE` while connecting exits cleanly, a still-running slot
       // reports the stall so the next `START SLAVE` retries it.
-      match slot_config(engine, tenant_id, db_id).await {
+      match slot_config(engine, org_id, db_id).await {
         Ok(Some(config)) if config.run => {
           end.failure = Some(String::from("binlog connect timeout"));
         }
@@ -632,7 +632,7 @@ pub(crate) async fn pump_session<B: KvClient>(
     if token.is_aborted() {
       break;
     }
-    if !renew_replica_lease(engine, tenant_id, db_id, owner, false)
+    if !renew_replica_lease(engine, org_id, db_id, owner, false)
       .await
       .unwrap_or(false)
     {
@@ -648,11 +648,11 @@ pub(crate) async fn pump_session<B: KvClient>(
       Either::Left(()) => break,
       Either::Right(Err(_)) => {
         // Renewal boundary: the durable run flag decides continue versus stop.
-        match slot_config(engine, tenant_id, db_id).await {
+        match slot_config(engine, org_id, db_id).await {
           Ok(Some(config)) if config.run => {}
           _ => break,
         }
-        if !renew_replica_lease(engine, tenant_id, db_id, owner, true)
+        if !renew_replica_lease(engine, org_id, db_id, owner, true)
           .await
           .unwrap_or(false)
         {
@@ -723,7 +723,7 @@ pub(crate) async fn pump_session<B: KvClient>(
         if let Some(gtid) = pending_gtid.take() {
           end.gtid = Some(gtid);
         }
-        let persisted = update_slot_row(engine, tenant_id, db_id, |row| {
+        let persisted = update_slot_row(engine, org_id, db_id, |row| {
           row.log_pos = u32::try_from(log_pos).unwrap_or(u32::MAX);
           row.gtid = end.gtid;
         })
@@ -744,7 +744,7 @@ pub(crate) async fn pump_session<B: KvClient>(
         // file. Persisting only the new name would resume at the old file's
         // offset on the next start, so move both halves of the coordinate.
         end.read_pos = u64::from(next_pos);
-        let persisted = update_slot_row(engine, tenant_id, db_id, |row| {
+        let persisted = update_slot_row(engine, org_id, db_id, |row| {
           row.log_file = next_file;
           row.log_pos = next_pos;
         })

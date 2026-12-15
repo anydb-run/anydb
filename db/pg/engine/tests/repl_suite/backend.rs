@@ -6,11 +6,11 @@ fn catalog_rows_support_lease_style_compare_and_put() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let engine = support::mock_engine(&AnyDbConfig::default())?;
-    let (tenant, database, _role) = engine
+    let (org, database, _role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
     let mut backend = engine.repl_backend_with::<MockCdcFeed, _>(
-      tenant.tenant_id.get(),
+      org.org_id.get(),
       database.db_id.get(),
       Rc::new(engine.sim_cluster().expect("mock engine")),
     );
@@ -78,10 +78,10 @@ fn subscription_ddl_parses_options_and_cleans_up() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-    let (tenant, database, role) = engine
+    let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(tenant.clone(), database.clone(), role).identity.clone();
+    let auth = auth_lookup(org.clone(), database.clone(), role).identity.clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
 
     run_sql(
@@ -93,7 +93,7 @@ fn subscription_ddl_parses_options_and_cleans_up() -> TestResult {
     {
       let dir = engine.probe().dir.borrow();
       let entry = dir
-        .subscription_li(tenant.tenant_id, database.db_id)
+        .subscription_li(org.org_id, database.db_id)
         .find(|s| s.name == "sub_opts")
         .ok_or("missing subscription entry")?;
       assert!(!entry.enabled);
@@ -108,7 +108,7 @@ fn subscription_ddl_parses_options_and_cleans_up() -> TestResult {
       engine
         .probe().dir
         .borrow()
-        .subscription_li(tenant.tenant_id, database.db_id)
+        .subscription_li(org.org_id, database.db_id)
         .next()
         .is_none()
     );
@@ -122,18 +122,18 @@ fn replication_slot_listing_reads_persisted_slots() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let engine = support::mock_engine(&AnyDbConfig::default())?;
-    let (tenant, database, _role) = engine
+    let (org, database, _role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
     let backend = engine.repl_backend_with::<MockCdcFeed, _>(
-      tenant.tenant_id.get(),
+      org.org_id.get(),
       database.db_id.get(),
       Rc::new(engine.sim_cluster().expect("mock engine")),
     );
     let slot = SlotState::new("slot_a", "pgoutput", 0x10_0000_0010);
     backend
       .put(
-        &slot_key(tenant.tenant_id.get(), database.db_id.get(), "slot_a"),
+        &slot_key(org.org_id.get(), database.db_id.get(), "slot_a"),
         &slot.encode(),
       )
       .await?;

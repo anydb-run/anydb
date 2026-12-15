@@ -1,6 +1,6 @@
 use core::{cell::Cell, future::Future, slice, slice::from_ref};
 
-use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget};
 use anydb_kv::{KvError, TiKvTxn, TxnCfg, TxnMode};
 use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
 use anydb_valkey_store::{
@@ -33,8 +33,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   })
 }
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn db() -> DatabaseId {
@@ -56,7 +56,7 @@ fn fixture() -> Fixture {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster.clone(), codec);
-  let store = ValkeyStore::new(client, keyspace.clone(), tenant(), db())
+  let store = ValkeyStore::new(client, keyspace.clone(), org(), db())
     .unwrap()
     .with_clock(now_ms);
   Fixture {
@@ -68,7 +68,7 @@ fn fixture() -> Fixture {
 
 impl Fixture {
   fn meta(&self, key: &[u8]) -> Option<ValkeyMeta> {
-    let physical = self.keyspace.pack(&meta_key(tenant(), phys(), key));
+    let physical = self.keyspace.pack(&meta_key(org(), phys(), key));
     self
       .cluster
       .get_value(&physical, self.cluster.tso_one())
@@ -78,17 +78,13 @@ impl Fixture {
   fn row(&self, version: u64, member: &[u8]) -> Option<Vec<u8>> {
     let physical = self
       .keyspace
-      .pack(&set_data_key(tenant(), phys(), version, member));
+      .pack(&set_data_key(org(), phys(), version, member));
     self.cluster.get_value(&physical, self.cluster.tso_one())
   }
 
   fn index_pair_li(&self, version: u64) -> Vec<KeyValue> {
-    let begin = self
-      .keyspace
-      .pack(&set_index_start(tenant(), phys(), version));
-    let end = self
-      .keyspace
-      .pack(&set_index_end(tenant(), phys(), version));
+    let begin = self.keyspace.pack(&set_index_start(org(), phys(), version));
+    let end = self.keyspace.pack(&set_index_end(org(), phys(), version));
     self
       .cluster
       .scan_range(&begin, &end, self.cluster.tso_one(), 4_096)
@@ -98,12 +94,10 @@ impl Fixture {
   }
 
   fn member_index_pair_li(&self, version: u64) -> Vec<KeyValue> {
-    let begin = self
-      .keyspace
-      .pack(&set_index_start(tenant(), phys(), version));
+    let begin = self.keyspace.pack(&set_index_start(org(), phys(), version));
     let end = self
       .keyspace
-      .pack(&set_index_member_end(tenant(), phys(), version));
+      .pack(&set_index_member_end(org(), phys(), version));
     self
       .cluster
       .scan_range(&begin, &end, self.cluster.tso_one(), 4_096)
@@ -113,10 +107,8 @@ impl Fixture {
   }
 
   fn data_pair_li(&self, version: u64) -> Vec<KeyValue> {
-    let begin = self
-      .keyspace
-      .pack(&set_data_start(tenant(), phys(), version));
-    let end = self.keyspace.pack(&set_data_end(tenant(), phys(), version));
+    let begin = self.keyspace.pack(&set_data_start(org(), phys(), version));
+    let end = self.keyspace.pack(&set_data_end(org(), phys(), version));
     self
       .cluster
       .scan_range(&begin, &end, self.cluster.tso_one(), 4_096)
@@ -129,12 +121,12 @@ impl Fixture {
     let meta = self.meta(key).unwrap();
     let version = meta.version;
     let data_li = self.data_pair_li(version);
-    let data_prefix = set_data_start(tenant(), phys(), version);
+    let data_prefix = set_data_start(org(), phys(), version);
     let mut slot_len_li = [0_u64; COUNTER_SHARD_CNT as usize];
     for slot in 0..COUNTER_SHARD_CNT {
       let physical = self
         .keyspace
-        .pack(&set_slot_len_key(tenant(), phys(), version, slot));
+        .pack(&set_slot_len_key(org(), phys(), version, slot));
       slot_len_li[usize::from(slot)] = self
         .cluster
         .get_value(&physical, self.cluster.tso_one())
@@ -150,7 +142,7 @@ impl Fixture {
       let pos = set_pos_decode(raw_pos).unwrap();
       let slot = counter_shard_of(member);
       assert!(pos < slot_len_li[usize::from(slot)]);
-      let expected_index_key = set_index_key(tenant(), phys(), version, slot, pos);
+      let expected_index_key = set_index_key(org(), phys(), version, slot, pos);
       let found = index_li
         .iter()
         .find(|(idx_key, _)| idx_key == &expected_index_key)
@@ -164,7 +156,7 @@ impl Fixture {
     let mut meta = self.meta(key).unwrap();
     meta.len_mode = 1;
     meta.exact_len = -1;
-    let physical = self.keyspace.pack(&meta_key(tenant(), phys(), key));
+    let physical = self.keyspace.pack(&meta_key(org(), phys(), key));
     let start_ts = self.cluster.tso_one();
     let commit_ts = self.cluster.tso_one();
     self.cluster.commit_write(
@@ -179,7 +171,7 @@ impl Fixture {
 /// Holds the exclusive metadata lock of one key until rolled back.
 fn hold_meta_lock(f: &Fixture, key: &[u8]) -> TiKvTxn<MockTiKvClient> {
   let codec = f.cluster.codec("anydb").unwrap();
-  let guard_key = meta_key(tenant(), phys(), key);
+  let guard_key = meta_key(org(), phys(), key);
   let mut guard = block_on(begin_mock(
     f.cluster.clone(),
     codec,
@@ -272,7 +264,7 @@ fn inline_set_promotes_past_the_byte_threshold() {
   assert_eq!(block_on(f.store.scard(b"s")).unwrap(), 43);
   let extra_pos = set_pos_decode(&f.row(meta.version, &extra).unwrap()).unwrap();
   let extra_slot = counter_shard_of(&extra);
-  let extra_index_key = set_index_key(tenant(), phys(), meta.version, extra_slot, extra_pos);
+  let extra_index_key = set_index_key(org(), phys(), meta.version, extra_slot, extra_pos);
   let index_li = f.member_index_pair_li(meta.version);
   assert_eq!(index_li.len(), 43);
   assert!(
@@ -308,7 +300,7 @@ fn oversized_member_promotes_without_a_u16_cast_error() {
   assert!(block_on(f.store.sismember(b"big", b"small")).unwrap());
   let big_pos = set_pos_decode(&f.row(meta.version, &big).unwrap()).unwrap();
   let big_slot = counter_shard_of(&big);
-  let big_index_key = set_index_key(tenant(), phys(), meta.version, big_slot, big_pos);
+  let big_index_key = set_index_key(org(), phys(), meta.version, big_slot, big_pos);
   let index_li = f.member_index_pair_li(meta.version);
   assert_eq!(index_li.len(), 2);
   assert!(
@@ -479,10 +471,10 @@ fn bidirectional_slot_mapping_survives_sadd_srem_spop_and_srandmember() {
   let index_li = f.member_index_pair_li(meta.version);
   assert_eq!(index_li.len(), seed_li.len());
   assert!(index_li.iter().any(|(key, value)| key
-    == &set_index_key(tenant(), phys(), meta.version, first_slot, first_pos)
+    == &set_index_key(org(), phys(), meta.version, first_slot, first_pos)
     && value == &first));
   assert!(index_li.iter().any(|(key, value)| key
-    == &set_index_key(tenant(), phys(), meta.version, second_slot, second_pos)
+    == &set_index_key(org(), phys(), meta.version, second_slot, second_pos)
     && value == &second));
 
   let sampled = match block_on(f.store.srandmember(b"s", Some(200))).unwrap() {

@@ -1,4 +1,4 @@
-//! Storage backend bridge, active session kill tracking and per-tenant Lua state.
+//! Storage backend bridge, active session kill tracking and per-org Lua state.
 
 use core::ops::Deref;
 use std::rc::Rc;
@@ -10,15 +10,15 @@ use anydb_valkey_lua::{FunctionRegistry, ScriptStore};
 use anydb_valkey_queue::{KeyWakeHandle, KeyWakeInbox};
 use anydb_valkey_store::ValkeyKeyspace;
 
-pub(crate) use crate::backend_core::{
-  JsonHandle, PhysKey, QueueHandle, SearchHandle, StoreKey, ValkeyCoreBackend,
-};
-pub(crate) use crate::json_store::JsonStore;
 use crate::gc::ProductionGcPd;
+pub(crate) use crate::{
+  backend_core::{JsonHandle, PhysKey, QueueHandle, SearchHandle, StoreKey, ValkeyCoreBackend},
+  json_store::JsonStore,
+};
 
-/// Per-tenant Lua function registry and `EVAL` script cache.
+/// Per-org Lua function registry and `EVAL` script cache.
 #[derive(Default)]
-pub(crate) struct TenantLuaState {
+pub(crate) struct OrgLuaState {
   pub(crate) registry: Rc<FunctionRegistry>,
   pub(crate) script_store: Rc<ScriptStore>,
   pub(crate) func_epoch: u64,

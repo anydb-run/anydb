@@ -3,7 +3,7 @@
 //! The client folds `ExecDetailsV2` counters into one plain `Copy` value on the
 //! owning core, so a session reads its usage without a lock or a cross-core
 //! hop. Requests explicitly labelled `internal_*` (GC, CDC, statistics, DDL,
-//! billing compaction and archive) never contribute to a tenant bill.
+//! billing compaction and archive) never contribute to an org bill.
 
 use anydb_kv_proto::kvrpcpb::ExecDetailsV2;
 
@@ -81,7 +81,7 @@ impl RpcUsage {
       .saturating_add(u64::try_from(byte_cnt).unwrap_or(u64::MAX));
   }
 
-  /// Records write bytes only when the request belongs to a tenant bill.
+  /// Records write bytes only when the request belongs to an org bill.
   #[inline]
   pub fn add_billed_write_byte(&mut self, request_source: Option<&str>, byte_cnt: usize) {
     if is_internal(request_source) {

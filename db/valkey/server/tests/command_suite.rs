@@ -1,7 +1,7 @@
-//! RESP command dispatch, multi-tenant authentication and ACL enforcement.
+//! RESP command dispatch, multi-org authentication and ACL enforcement.
 
 mod support;
-use anydb_base::{AuthCredential, DatabaseId, RoleId, TenantId};
+use anydb_base::{AuthCredential, DatabaseId, OrgId, RoleId};
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_server::{AclPolicy, SessionControl, ValkeySession};
 use hio_buf::LocalBufMut;
@@ -99,14 +99,14 @@ fn multi_keeps_a_negative_select_queued_without_marking_the_transaction_dirty() 
 }
 
 #[test]
-fn auth_supports_user_at_tenant_and_tenant_colon_password() {
+fn auth_supports_user_at_org_and_org_colon_password() {
   let server = support::snapshot::server_from(auth(&[]));
   let mut session = open_session();
   let (out, control) = run(&server, &mut session, &["AUTH", "alice@acme", "secret"]);
   assert_eq!(out, b"+OK\r\n");
   assert_eq!(control, SessionControl::Continue);
   let identity = session.identity.as_ref().expect("authenticated");
-  assert_eq!(identity.tenant_id, TenantId::new(7));
+  assert_eq!(identity.org_id, OrgId::new(7));
   assert_eq!(identity.role_name.as_str(), "alice");
   let (out, _) = run(&server, &mut session, &["AUTH", "alice@acme", "wrong"]);
   assert!(text(&out).starts_with("-WRONGPASS"));
@@ -115,12 +115,12 @@ fn auth_supports_user_at_tenant_and_tenant_colon_password() {
   let (out, _) = run(&server, &mut default_session, &["AUTH", "acme:secret"]);
   assert_eq!(out, b"+OK\r\n");
   let identity = default_session.identity.as_ref().expect("default login");
-  assert_eq!(identity.tenant_id, TenantId::new(7));
+  assert_eq!(identity.org_id, OrgId::new(7));
   assert_eq!(identity.role_name.as_str(), "default");
 }
 
 #[test]
-fn sni_routes_above_the_tenant_hint() {
+fn sni_routes_above_the_org_hint() {
   let server = support::snapshot::server_from(auth(&[]));
   let mut session = open_session();
   session.is_tls = true;
@@ -128,7 +128,7 @@ fn sni_routes_above_the_tenant_hint() {
   let (out, _) = run(&server, &mut session, &["AUTH", "wrong:secret"]);
   assert_eq!(out, b"+OK\r\n");
   let identity = session.identity.as_ref().expect("sni login");
-  assert_eq!(identity.tenant_id, TenantId::new(7));
+  assert_eq!(identity.org_id, OrgId::new(7));
 }
 
 #[test]
@@ -254,7 +254,7 @@ fn acl_policy_round_trips_through_acl_record() {
   policy.apply_clause(b"~app:*").expect("key clause");
   policy.apply_clause(b"+@read").expect("category clause");
   policy.apply_clause(b"-@dangerous").expect("deny clause");
-  let record_li = policy.record_li(TenantId::new(7), RoleId::new(11), &AuthCredential::None);
+  let record_li = policy.record_li(OrgId::new(7), RoleId::new(11), &AuthCredential::None);
   let restored = AclPolicy::try_from_record_li(&record_li).expect("record roundtrip");
   assert!(restored.allows_key(b"app:1"));
   assert!(!restored.allows_key(b"other:1"));

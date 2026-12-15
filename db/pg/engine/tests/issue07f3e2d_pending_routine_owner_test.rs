@@ -14,7 +14,7 @@ use std::rc::Rc;
 use anydb_base::{EngineKind, TimeoutBudget, TimeoutCeiling};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_kv_mock::MockTiKvClient;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgTenantAuth};
+use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgOrgAuth};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -23,8 +23,8 @@ use pl_sql::{cell_str, exec_all, exec_err};
 type TestResult = Result<(), String>;
 
 async fn login(
-  auth: &PgTenantAuth<MockTiKvClient>,
-  tenant: &str,
+  auth: &PgOrgAuth<MockTiKvClient>,
+  org: &str,
   role: &str,
   db: &str,
 ) -> Result<SessionIdentity, String> {
@@ -33,10 +33,10 @@ async fn login(
     engine: EngineKind::Pg,
     role_name: role,
     database_name: db,
-    tenant_hint: Some(tenant),
+    org_hint: Some(org),
     sni_host: None,
     is_tls: false,
-    default_tenant: Some(tenant),
+    default_org: Some(org),
   };
   auth
     .resolve_auth(&req, TimeoutBudget::empty(), &abort.token())
@@ -47,20 +47,19 @@ async fn login(
 
 struct Fixture {
   engine: Rc<EngineCtx<MockTiKvClient>>,
-  auth: PgTenantAuth<MockTiKvClient>,
+  auth: PgOrgAuth<MockTiKvClient>,
   admin: EmbedSqlSession<MockTiKvClient>,
 }
 
-async fn build(tenant: &str) -> Result<Fixture, String> {
+async fn build(org: &str) -> Result<Fixture, String> {
   let engine =
     Rc::new(support::mock_engine(&AnyDbConfig::default()).map_err(|err| err.to_string())?);
   engine
-    .seed(tenant, "main_db", "admin", TimeoutCeiling::default())
+    .seed(org, "main_db", "admin", TimeoutCeiling::default())
     .await
     .map_err(|err| err.to_string())?;
-  let auth =
-    PgTenantAuth::new(Rc::clone(&engine), 0, Some(tenant)).map_err(|err| err.to_string())?;
-  let admin_id = login(&auth, tenant, "admin", "main_db").await?;
+  let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(org)).map_err(|err| err.to_string())?;
+  let admin_id = login(&auth, org, "admin", "main_db").await?;
   Ok(Fixture {
     admin: EmbedSqlSession::new(Rc::clone(&engine), admin_id),
     engine,
@@ -70,11 +69,11 @@ async fn build(tenant: &str) -> Result<Fixture, String> {
 
 async fn session(
   engine: &Rc<EngineCtx<MockTiKvClient>>,
-  auth: &PgTenantAuth<MockTiKvClient>,
-  tenant: &str,
+  auth: &PgOrgAuth<MockTiKvClient>,
+  org: &str,
   role: &str,
 ) -> Result<EmbedSqlSession<MockTiKvClient>, String> {
-  let id = login(auth, tenant, role, "main_db").await?;
+  let id = login(auth, org, role, "main_db").await?;
   Ok(EmbedSqlSession::new(Rc::clone(engine), id))
 }
 
@@ -98,8 +97,8 @@ END
 fn same_transaction_replace_keeps_creator_ownership() -> TestResult {
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(async {
-    let tenant = "rev07f3e2d_replace";
-    let f = build(tenant).await?;
+    let org = "rev07f3e2d_replace";
+    let f = build(org).await?;
     let mut admin = f.admin;
     exec_all(
       &mut admin,
@@ -115,7 +114,7 @@ fn same_transaction_replace_keeps_creator_ownership() -> TestResult {
       ),
     )
     .await?;
-    let mut alice = session(&f.engine, &f.auth, tenant, "alice").await?;
+    let mut alice = session(&f.engine, &f.auth, org, "alice").await?;
     exec_all(&mut alice, "BEGIN;").await?;
     exec_all(
       &mut alice,
@@ -134,7 +133,7 @@ fn same_transaction_replace_keeps_creator_ownership() -> TestResult {
     exec_all(&mut alice, "COMMIT;").await?;
 
     // The committed owner is Alice, so Bob executes under her definer rights.
-    let mut bob = session(&f.engine, &f.auth, tenant, "bob").await?;
+    let mut bob = session(&f.engine, &f.auth, org, "bob").await?;
     assert_eq!(
       cell_str(&mut bob, "SELECT alice_s.f();").await?.as_deref(),
       Some("visible-replaced")
@@ -156,8 +155,8 @@ fn same_transaction_replace_keeps_creator_ownership() -> TestResult {
 fn set_role_before_commit_keeps_staged_creator() -> TestResult {
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(async {
-    let tenant = "rev07f3e2d_set_role";
-    let f = build(tenant).await?;
+    let org = "rev07f3e2d_set_role";
+    let f = build(org).await?;
     let mut admin = f.admin;
     exec_all(
       &mut admin,
@@ -181,7 +180,7 @@ fn set_role_before_commit_keeps_staged_creator() -> TestResult {
     exec_all(&mut admin, "SET ROLE bob;").await?;
     exec_all(&mut admin, "COMMIT;").await?;
 
-    let mut bob = session(&f.engine, &f.auth, tenant, "bob").await?;
+    let mut bob = session(&f.engine, &f.auth, org, "bob").await?;
     assert_eq!(
       cell_str(&mut bob, "SELECT public.definer_fn();")
         .await?
@@ -205,8 +204,8 @@ fn set_role_before_commit_keeps_staged_creator() -> TestResult {
 fn savepoint_rollback_restores_definition_and_owner() -> TestResult {
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(async {
-    let tenant = "rev07f3e2d_savepoint";
-    let f = build(tenant).await?;
+    let org = "rev07f3e2d_savepoint";
+    let f = build(org).await?;
     let mut admin = f.admin;
     exec_all(
       &mut admin,
@@ -219,7 +218,7 @@ fn savepoint_rollback_restores_definition_and_owner() -> TestResult {
       ),
     )
     .await?;
-    let mut alice = session(&f.engine, &f.auth, tenant, "alice").await?;
+    let mut alice = session(&f.engine, &f.auth, org, "alice").await?;
     exec_all(&mut alice, "BEGIN;").await?;
     exec_all(
       &mut alice,
@@ -242,7 +241,7 @@ fn savepoint_rollback_restores_definition_and_owner() -> TestResult {
       Some("first")
     );
     // The rolled-back replacement leaves Alice, the first creator, as owner.
-    let mut bob = session(&f.engine, &f.auth, tenant, "bob").await?;
+    let mut bob = session(&f.engine, &f.auth, org, "bob").await?;
     assert_eq!(
       exec_err(
         &mut bob,

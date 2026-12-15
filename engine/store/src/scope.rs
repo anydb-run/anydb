@@ -3,7 +3,7 @@
 //! A Mode A table is one shared physical template; the first bytes after the
 //! record marker are the comparable `_scope_id` datum `[0x04, u64_be]`. Every
 //! row read and write goes through [`row_prefix`], so a query can never touch
-//! another tenant's scope.
+//! another org's scope.
 //!
 //! The serializable predicate epoch is bucketed by the hash of the written
 //! primary key: a writer bumps one bucket, while a predicate scan validates

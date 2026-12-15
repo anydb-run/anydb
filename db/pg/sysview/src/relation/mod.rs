@@ -242,8 +242,8 @@ pub enum InfoKind {
 /// Billing / metering view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BillingKind {
-  /// `pg_stat_tenant_usage` (9001).
-  TenantUsage,
+  /// `pg_stat_org_usage` (9001).
+  OrgUsage,
   /// `pg_stat_database_usage` (9002).
   DatabaseUsage,
   /// `pg_billing_usage_hourly` (9003).
@@ -444,8 +444,8 @@ pub fn relation_by_oid(oid: u32) -> Option<&'static RelationSpec> {
   RELATION_LI.iter().find(|rel| rel.oid == oid)
 }
 
-/// Fixed OID of `pg_stat_tenant_usage`.
-pub const BILLING_TENANT_USAGE_OID: u32 = 9001;
+/// Fixed OID of `pg_stat_org_usage`.
+pub const BILLING_ORG_USAGE_OID: u32 = 9001;
 /// Fixed OID of `pg_stat_database_usage`.
 pub const BILLING_DATABASE_USAGE_OID: u32 = 9002;
 /// Fixed OID of `pg_billing_usage_hourly`.
@@ -457,12 +457,12 @@ pub const BILLING_CURRENT_OID: u32 = 9005;
 
 /// Whether `oid` names a read-only billing view.
 pub fn is_billing_view(oid: u32) -> bool {
-  matches!(oid, BILLING_TENANT_USAGE_OID..=BILLING_CURRENT_OID)
+  matches!(oid, BILLING_ORG_USAGE_OID..=BILLING_CURRENT_OID)
 }
 
-/// Whether `oid` names a tenant-wide metering view.
-pub fn is_tenant_scope_view(oid: u32) -> bool {
-  oid == BILLING_TENANT_USAGE_OID
+/// Whether `oid` names an org-wide metering view.
+pub fn is_org_scope_view(oid: u32) -> bool {
+  oid == BILLING_ORG_USAGE_OID
 }
 
 /// All relations visible in one virtual schema.

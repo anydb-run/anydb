@@ -91,7 +91,7 @@ impl<B: KvClient> EmbedRoutineHost<B> {
       let start_ts = guard.start_ts();
       for (seq, notification) in staged_li.iter().enumerate() {
         let key = notify_log_key(
-          self.auth.tenant_id,
+          self.auth.org_id,
           self.auth.db_id,
           start_ts,
           u64::try_from(seq).unwrap_or(0),
@@ -121,7 +121,7 @@ impl<B: KvClient> EmbedRoutineHost<B> {
         if pending.is_empty() {
           Ok(Vec::new())
         } else {
-          pending.stage_intent_li(&mut guard, self.auth.tenant_id, self.auth.db_id, start_ts)
+          pending.stage_intent_li(&mut guard, self.auth.org_id, self.auth.db_id, start_ts)
         }
       };
       let hnsw_intent_key_li = match hnsw_stage {
@@ -166,7 +166,7 @@ impl<B: KvClient> EmbedRoutineHost<B> {
       self
         .engine
         .tier2
-        .deliver_from(pid, self.auth.tenant_id, self.auth.db_id, &staged_li);
+        .deliver_from(pid, self.auth.org_id, self.auth.db_id, &staged_li);
     }
     self.guc_update_li.borrow_mut().retain(|w| !w.is_local);
     self.savepoint_li.clear();
@@ -221,7 +221,7 @@ impl<B: KvClient> EmbedRoutineHost<B> {
 
   async fn apply_live_gin_in(&self, txn: &mut SqlTxn<B>, op_li: Vec<GinOp>) -> Result<(), String> {
     let ctx = GinWriteCtx {
-      tenant_id: self.auth.tenant_id,
+      org_id: self.auth.org_id,
       db_id: self.auth.db_id,
       now_ms: unix_now_ms(),
       budget: self.budget,
@@ -241,7 +241,7 @@ impl<B: KvClient> EmbedRoutineHost<B> {
       .cluster
       .advisory
       .release_transaction(
-        self.auth.tenant_id.get(),
+        self.auth.org_id.get(),
         self.auth.db_id.get(),
         u64::try_from(self.backend_pid.max(0)).unwrap_or(0),
         TimeoutBudget::empty(),

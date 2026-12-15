@@ -1,13 +1,13 @@
-//! Tenant-scoped account and privilege store.
+//! Org-scoped account and privilege store.
 //!
-//! Every listener keeps one in-memory ACL snapshot per served tenant. Accounts
-//! are keyed by `(tenant_id, user, host)`, so a name created by one tenant is
+//! Every listener keeps one in-memory ACL snapshot per served org. Accounts
+//! are keyed by `(org_id, user, host)`, so a name created by one org is
 //! never visible to another. The virtual `mysql.*` and
 //! `information_schema.*_PRIVILEGES` views render this snapshot on demand.
 
 use core::cell::RefCell;
 
-use anydb_base::{PrivFlag, RoleId, RoleScope, TenantId};
+use anydb_base::{OrgId, PrivFlag, RoleId, RoleScope};
 use anydb_engine_spi::SessionIdentity;
 use anydb_mariadb_sysview::{DictGrant, DictScope, DictUser, priv_name_li};
 use ihash::HashMap;
@@ -17,8 +17,8 @@ use crate::{engine::SqlErr, host::host_match};
 /// One stored account.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AclAccount {
-  /// Tenant owning the account.
-  pub tenant_id: TenantId,
+  /// Org owning the account.
+  pub org_id: OrgId,
   /// Account name.
   pub name: String,
   /// Account host pattern.
@@ -42,7 +42,7 @@ impl AclAccount {
   #[must_use]
   pub fn dict_user(&self) -> DictUser {
     DictUser {
-      tenant_id: self.tenant_id,
+      org_id: self.org_id,
       name: self.name.clone(),
       host: self.host.clone(),
       role_id: self.role_id,
@@ -75,7 +75,7 @@ pub struct GrantReq {
   pub grant_option: bool,
 }
 
-/// Accounts and privilege grants of every tenant served by one listener.
+/// Accounts and privilege grants of every org served by one listener.
 #[derive(Debug, Default)]
 pub struct AclStore {
   account_li: Vec<AclAccount>,
@@ -83,15 +83,15 @@ pub struct AclStore {
   index: RefCell<AclIndex>,
 }
 
-/// Per-tenant row indexes over the flat account and grant vectors.
+/// Per-org row indexes over the flat account and grant vectors.
 ///
 /// Writes invalidate the index and the next read rebuilds it in one pass, so a
-/// tenant's login and privilege checks only visit its own rows.
+/// org's login and privilege checks only visit its own rows.
 #[derive(Debug, Default)]
 struct AclIndex {
-  /// Account row indexes keyed by raw tenant id.
+  /// Account row indexes keyed by raw org id.
   account: HashMap<u64, Vec<usize>>,
-  /// Grant row indexes keyed by raw tenant id.
+  /// Grant row indexes keyed by raw org id.
   grant: HashMap<u64, Vec<usize>>,
   /// Whether the vectors changed since the last rebuild.
   dirty: bool,
@@ -104,12 +104,12 @@ impl AclStore {
     Self::default()
   }
 
-  /// Marks the tenant index stale after a row change.
+  /// Marks the org index stale after a row change.
   fn mark_dirty(&self) {
     self.index.borrow_mut().dirty = true;
   }
 
-  /// Rebuilds the per-tenant row index when a write invalidated it.
+  /// Rebuilds the per-org row index when a write invalidated it.
   fn ensure_index(&self) {
     let mut index = self.index.borrow_mut();
     if !index.dirty {
@@ -120,25 +120,21 @@ impl AclStore {
     for (pos, account) in self.account_li.iter().enumerate() {
       index
         .account
-        .entry(account.tenant_id.get())
+        .entry(account.org_id.get())
         .or_default()
         .push(pos);
     }
     for (pos, grant) in self.grant_li.iter().enumerate() {
-      index
-        .grant
-        .entry(grant.tenant_id.get())
-        .or_default()
-        .push(pos);
+      index.grant.entry(grant.org_id.get()).or_default().push(pos);
     }
     index.dirty = false;
   }
 
-  /// Whether one tenant already has a matching account row.
-  fn account_matches(&self, tenant_id: TenantId, name: &str, host: &str) -> bool {
+  /// Whether one org already has a matching account row.
+  fn account_matches(&self, org_id: OrgId, name: &str, host: &str) -> bool {
     self.ensure_index();
     let index = self.index.borrow();
-    let Some(rows) = index.account.get(&tenant_id.get()) else {
+    let Some(rows) = index.account.get(&org_id.get()) else {
       return false;
     };
     rows.iter().any(|&pos| {
@@ -147,11 +143,11 @@ impl AclStore {
     })
   }
 
-  /// Whether one tenant already has an account with the exact host spelling.
-  fn account_host_exists(&self, tenant_id: TenantId, name: &str, host: &str) -> bool {
+  /// Whether one org already has an account with the exact host spelling.
+  fn account_host_exists(&self, org_id: OrgId, name: &str, host: &str) -> bool {
     self.ensure_index();
     let index = self.index.borrow();
-    let Some(rows) = index.account.get(&tenant_id.get()) else {
+    let Some(rows) = index.account.get(&org_id.get()) else {
       return false;
     };
     rows.iter().any(|&pos| {
@@ -160,11 +156,11 @@ impl AclStore {
     })
   }
 
-  /// Host spelling of the first grant of one tenant that admits `host`.
-  fn grant_host_for(&self, tenant_id: TenantId, name: &str, host: &str) -> Option<String> {
+  /// Host spelling of the first grant of one org that admits `host`.
+  fn grant_host_for(&self, org_id: OrgId, name: &str, host: &str) -> Option<String> {
     self.ensure_index();
     let index = self.index.borrow();
-    let rows = index.grant.get(&tenant_id.get())?;
+    let rows = index.grant.get(&org_id.get())?;
     rows.iter().find_map(|&pos| {
       let grant = &self.grant_li[pos];
       (grant.user == name && host_match(&grant.host, host)).then(|| grant.host.clone())
@@ -182,19 +178,19 @@ impl AclStore {
   /// database-scoped role receives `ALL` on its own database only, and an
   /// administrative role receives global `ALL`.
   pub fn ensure_login(&mut self, identity: &SessionIdentity, host: &str) {
-    let tenant_id = identity.tenant_id;
+    let org_id = identity.org_id;
     let name = identity.role_name.as_str();
-    if self.account_matches(tenant_id, name, host) {
+    if self.account_matches(org_id, name, host) {
       return;
     }
     // A `GRANT ... TO 'user'@'host'` without a preceding `CREATE USER` still
     // defines the account; MariaDB creates the account implicitly. Register a
     // privilege-free row under the grant's host spelling so `mysql.user` and
     // `SHOW GRANTS FOR` see it, but add no implicit grant.
-    if let Some(grant_host) = self.grant_host_for(tenant_id, name, host) {
-      if !self.account_host_exists(tenant_id, name, &grant_host) {
+    if let Some(grant_host) = self.grant_host_for(org_id, name, host) {
+      if !self.account_host_exists(org_id, name, &grant_host) {
         self.account_li.push(AclAccount {
-          tenant_id,
+          org_id,
           name: name.to_owned(),
           host: grant_host,
           role_id: identity.role_id,
@@ -210,7 +206,7 @@ impl AclStore {
     }
     let admin = is_admin(identity);
     self.account_li.push(AclAccount {
-      tenant_id,
+      org_id,
       name: name.to_owned(),
       host: host.to_owned(),
       role_id: identity.role_id,
@@ -223,7 +219,7 @@ impl AclStore {
     self.mark_dirty();
     if admin {
       self.grant(
-        tenant_id,
+        org_id,
         name,
         host,
         GrantReq {
@@ -234,7 +230,7 @@ impl AclStore {
       );
     } else if !identity.db_name.is_empty() {
       self.grant(
-        tenant_id,
+        org_id,
         name,
         host,
         GrantReq {
@@ -253,13 +249,13 @@ impl AclStore {
   /// Returns `1396` when the account exists and `IF NOT EXISTS` is unset.
   pub fn create_user(
     &mut self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     name: &str,
     host: &str,
     password: Option<&str>,
     if_not_exists: bool,
   ) -> Result<(), SqlErr> {
-    if self.find(tenant_id, name, host).is_some() {
+    if self.find(org_id, name, host).is_some() {
       if if_not_exists {
         return Ok(());
       }
@@ -270,7 +266,7 @@ impl AclStore {
       ));
     }
     self.account_li.push(AclAccount {
-      tenant_id,
+      org_id,
       name: name.to_owned(),
       host: host.to_owned(),
       role_id: RoleId::default(),
@@ -291,12 +287,12 @@ impl AclStore {
   /// Returns `1396` when the account does not exist.
   pub fn alter_user(
     &mut self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     name: &str,
     host: &str,
     password: Option<&str>,
   ) -> Result<(), SqlErr> {
-    let Some(account) = self.find_mut(tenant_id, name, host) else {
+    let Some(account) = self.find_mut(org_id, name, host) else {
       return Err(operation_err("ALTER USER", name, host));
     };
     if let Some(password) = password {
@@ -312,14 +308,14 @@ impl AclStore {
   /// Returns `1396` when the account is missing and `IF EXISTS` is unset.
   pub fn drop_user(
     &mut self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     name: &str,
     host: &str,
     if_exists: bool,
   ) -> Result<(), SqlErr> {
     let before = self.account_li.len();
     self.account_li.retain(|account| {
-      !(account.tenant_id == tenant_id && account.name == name && account.host == host)
+      !(account.org_id == org_id && account.name == name && account.host == host)
     });
     if self.account_li.len() == before {
       if if_exists {
@@ -329,19 +325,16 @@ impl AclStore {
     }
     self
       .grant_li
-      .retain(|grant| !(grant.tenant_id == tenant_id && grant.user == name && grant.host == host));
+      .retain(|grant| !(grant.org_id == org_id && grant.user == name && grant.host == host));
     self.mark_dirty();
     Ok(())
   }
 
   /// Adds one privilege grant.
-  pub fn grant(&mut self, tenant_id: TenantId, name: &str, host: &str, req: GrantReq) {
+  pub fn grant(&mut self, org_id: OrgId, name: &str, host: &str, req: GrantReq) {
     let mut merged = false;
     if let Some(grant) = self.grant_li.iter_mut().find(|grant| {
-      grant.tenant_id == tenant_id
-        && grant.user == name
-        && grant.host == host
-        && grant.scope == req.scope
+      grant.org_id == org_id && grant.user == name && grant.host == host && grant.scope == req.scope
     }) {
       grant.priv_flag |= req.priv_flag;
       grant.grant_option |= req.grant_option;
@@ -352,7 +345,7 @@ impl AclStore {
       return;
     }
     self.grant_li.push(DictGrant {
-      tenant_id,
+      org_id,
       user: name.to_owned(),
       host: host.to_owned(),
       scope: req.scope,
@@ -365,7 +358,7 @@ impl AclStore {
   /// Removes privileges from one grant.
   pub fn revoke(
     &mut self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     name: &str,
     host: &str,
     scope: &DictScope,
@@ -373,10 +366,7 @@ impl AclStore {
   ) {
     let mut drop_row = false;
     for grant in &mut self.grant_li {
-      if grant.tenant_id != tenant_id
-        || grant.user != name
-        || grant.host != host
-        || &grant.scope != scope
+      if grant.org_id != org_id || grant.user != name || grant.host != host || &grant.scope != scope
       {
         continue;
       }
@@ -385,7 +375,7 @@ impl AclStore {
     }
     if drop_row {
       self.grant_li.retain(|grant| {
-        !(grant.tenant_id == tenant_id
+        !(grant.org_id == org_id
           && grant.user == name
           && grant.host == host
           && &grant.scope == scope)
@@ -394,7 +384,7 @@ impl AclStore {
     }
   }
 
-  /// Whether `(tenant, user, host)` holds every privilege in `need` on
+  /// Whether `(org, user, host)` holds every privilege in `need` on
   /// `db_name`, or on `table_name` inside it.
   ///
   /// The host half of every grant is matched as a pattern, so a grant stored
@@ -405,7 +395,7 @@ impl AclStore {
   #[must_use]
   pub fn has_priv(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     name: &str,
     host: &str,
     target: PrivTarget<'_>,
@@ -413,7 +403,7 @@ impl AclStore {
   ) -> bool {
     self.ensure_index();
     let index = self.index.borrow();
-    let Some(rows) = index.grant.get(&tenant_id.get()) else {
+    let Some(rows) = index.grant.get(&org_id.get()) else {
       return false;
     };
     rows.iter().any(|&pos| {
@@ -441,11 +431,11 @@ impl AclStore {
   /// keeps its identifier semantics; a wildcard or CIDR record then matches
   /// the real peer address of the caller.
   #[must_use]
-  pub fn matched_host(&self, tenant_id: TenantId, name: &str, host: &str) -> Option<String> {
+  pub fn matched_host(&self, org_id: OrgId, name: &str, host: &str) -> Option<String> {
     self.ensure_index();
     {
       let index = self.index.borrow();
-      if let Some(rows) = index.account.get(&tenant_id.get()) {
+      if let Some(rows) = index.account.get(&org_id.get()) {
         if let Some(host) = rows.iter().find_map(|&pos| {
           let account = &self.account_li[pos];
           (account.name == name && account.host == host).then(|| account.host.clone())
@@ -460,35 +450,35 @@ impl AclStore {
         }
       }
     }
-    self.grant_host_for(tenant_id, name, host)
+    self.grant_host_for(org_id, name, host)
   }
 
-  /// Dictionary users of every tenant.
+  /// Dictionary users of every org.
   #[must_use]
   pub fn dict_user_li(&self) -> Vec<DictUser> {
     self.account_li.iter().map(AclAccount::dict_user).collect()
   }
 
-  /// Privilege grants of every tenant.
+  /// Privilege grants of every org.
   #[must_use]
   pub fn grant_li(&self) -> &[DictGrant] {
     &self.grant_li
   }
 
-  /// Whether one account exists inside `tenant_id`.
+  /// Whether one account exists inside `org_id`.
   #[must_use]
-  pub fn has_account(&self, tenant_id: TenantId, name: &str, host: &str) -> bool {
-    self.find(tenant_id, name, host).is_some()
+  pub fn has_account(&self, org_id: OrgId, name: &str, host: &str) -> bool {
+    self.find(org_id, name, host).is_some()
   }
 
   /// `GRANT` statements of one account.
   #[must_use]
-  pub fn grant_sql_li(&self, tenant_id: TenantId, name: &str, host: &str) -> Vec<String> {
+  pub fn grant_sql_li(&self, org_id: OrgId, name: &str, host: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut global = PrivFlag::NONE;
     let mut global_grant = false;
     for grant in &self.grant_li {
-      if grant.tenant_id != tenant_id || grant.user != name || grant.host != host {
+      if grant.org_id != org_id || grant.user != name || grant.host != host {
         continue;
       }
       if grant.scope == DictScope::Global {
@@ -507,17 +497,19 @@ impl AclStore {
   }
 
   /// Borrows one account.
-  fn find(&self, tenant_id: TenantId, name: &str, host: &str) -> Option<&AclAccount> {
-    self.account_li.iter().find(|account| {
-      account.tenant_id == tenant_id && account.name == name && account.host == host
-    })
+  fn find(&self, org_id: OrgId, name: &str, host: &str) -> Option<&AclAccount> {
+    self
+      .account_li
+      .iter()
+      .find(|account| account.org_id == org_id && account.name == name && account.host == host)
   }
 
   /// Mutably borrows one account.
-  fn find_mut(&mut self, tenant_id: TenantId, name: &str, host: &str) -> Option<&mut AclAccount> {
-    self.account_li.iter_mut().find(|account| {
-      account.tenant_id == tenant_id && account.name == name && account.host == host
-    })
+  fn find_mut(&mut self, org_id: OrgId, name: &str, host: &str) -> Option<&mut AclAccount> {
+    self
+      .account_li
+      .iter_mut()
+      .find(|account| account.org_id == org_id && account.name == name && account.host == host)
   }
 }
 

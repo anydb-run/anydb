@@ -2,10 +2,10 @@
 
 mod support;
 
-use anydb_base::{DatabaseId, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId};
+use anydb_base::{DatabaseId, OrgId, RoleId, SchemaId, ScopeId, SqlType, TableId};
 use anydb_plan::{
   BindContext, CatalogSnapshotView, Error, IrBinder, OFFLINE_DB_ID, OFFLINE_DB_NAME,
-  OFFLINE_TENANT_ID, PlanIr, PlanNode, RoleContext, SchemaMeta, TableSnapshot,
+  OFFLINE_ORG_ID, PlanIr, PlanNode, RoleContext, SchemaMeta, TableSnapshot,
   opt::{LocalExec, PushdownPlan, SplitterCtx, TiKvExec, TiKvPushdownSplitter},
 };
 use anydb_sql_dialect::{MariaDbDialect, OracleDialect, PgDialect, SqlDialect};
@@ -36,7 +36,7 @@ fn table(
   col_li: &[(&str, SqlType)],
 ) -> TableSnapshot {
   shared_table(SharedTableSpec {
-    tenant_id: OFFLINE_TENANT_ID,
+    org_id: OFFLINE_ORG_ID,
     db_id: OFFLINE_DB_ID,
     schema_id,
     table_id,
@@ -133,7 +133,7 @@ fn select(order: bool) -> IrStmt {
 }
 
 fn ctx<D: SqlDialect>(db_name: &str, user: &str) -> BindContext<D> {
-  BindContext::new(TenantId::new(1), DatabaseId::new(1), db_name, user)
+  BindContext::new(OrgId::new(1), DatabaseId::new(1), db_name, user)
 }
 
 fn bind<D: SqlDialect>(
@@ -325,12 +325,8 @@ fn function_arguments_land_in_the_argument_pool() {
     })),
     ..QueryStmt::default()
   }));
-  let ctx = BindContext::<PgDialect>::new(
-    TenantId::new(1),
-    DatabaseId::new(1),
-    OFFLINE_DB_NAME,
-    "alice",
-  );
+  let ctx =
+    BindContext::<PgDialect>::new(OrgId::new(1), DatabaseId::new(1), OFFLINE_DB_NAME, "alice");
   let plan = IrBinder::<_, PgDialect>::new(&view, ctx, RoleContext::role(RoleId::new(1)))
     .bind(&stmt)
     .expect("bind function call");
@@ -379,12 +375,8 @@ fn order_by_a_non_output_column_adds_a_hidden_projection() {
     }],
     ..QueryStmt::default()
   }));
-  let ctx = BindContext::<PgDialect>::new(
-    TenantId::new(1),
-    DatabaseId::new(1),
-    OFFLINE_DB_NAME,
-    "alice",
-  );
+  let ctx =
+    BindContext::<PgDialect>::new(OrgId::new(1), DatabaseId::new(1), OFFLINE_DB_NAME, "alice");
   let plan = IrBinder::<_, PgDialect>::new(&view, ctx, RoleContext::role(RoleId::new(1)))
     .bind(&stmt)
     .expect("bind order by");

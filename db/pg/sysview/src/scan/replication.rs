@@ -8,7 +8,7 @@ pub(super) fn stat_subscription_row_li<S: MetaSource>(
 ) -> Vec<Row> {
   let mut row_li = Vec::new();
   for &scope in scope_li {
-    for subscription in source.subscription_li(scope.tenant, scope.db) {
+    for subscription in source.subscription_li(scope.org, scope.db) {
       if !subscription.active {
         continue;
       }
@@ -44,7 +44,7 @@ pub(super) fn replication_row_li<S: MetaSource>(source: &S, ctx: &SysContext) ->
   source
     .replication_li()
     .into_iter()
-    .filter(|item| clamp.tenant.is_none_or(|tenant| tenant == item.tenant_id))
+    .filter(|item| clamp.org.is_none_or(|org| org == item.org_id))
     .filter(|item| {
       clamp.db.is_none_or(|db| {
         // A sender without backend evidence cannot be attributed to another
@@ -127,7 +127,7 @@ pub(super) fn depend_row_li<S: MetaSource>(
   let oid_map = cached_oid_map(ctx, source);
   for scope in scope_li {
     let mut table_index = 0;
-    while let Some(table) = source.table_at(scope.tenant, scope.db, table_index) {
+    while let Some(table) = source.table_at(scope.org, scope.db, table_index) {
       let index_li = effective_index_li(&table, &oid_map);
       for constraint in &table.meta.constraint_li {
         if !matches!(
@@ -168,10 +168,10 @@ pub(super) fn depend_row_li<S: MetaSource>(
 /// One `pg_statio_all_sequences` row per visible sequence.
 pub(super) fn statio_sequence_row_li<S: MetaSource>(source: &S, ctx: &SysContext) -> Vec<Row> {
   let mut row_li = Vec::new();
-  for (tenant, db) in ctx.scope_li(source) {
-    let scope = Scope { tenant, db };
+  for (org, db) in ctx.scope_li(source) {
+    let scope = Scope { org, db };
     let mut index = 0;
-    while let Some(sequence) = source.sequence_at(tenant, db, index) {
+    while let Some(sequence) = source.sequence_at(org, db, index) {
       row_li.push(vec![
         datum::oid(sequence_oid(&sequence)),
         datum::text(schema_name_for(source, scope, sequence.schema_id)),

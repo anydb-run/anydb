@@ -1,4 +1,4 @@
-//! TLS negotiation modes, direct TLS and SNI-based tenant routing.
+//! TLS negotiation modes, direct TLS and SNI-based org routing.
 
 use std::{net::Ipv4Addr, time::Duration};
 
@@ -87,7 +87,7 @@ fn bind_tls(config: &ServerCfg, material: &Material) -> Listener {
 async fn allow_mode_upgrades_ssl_request_and_routes_by_sni() {
   let material = Material::new();
   let config = ServerCfg {
-    default_tenant: None,
+    default_org: None,
     idle_park: false,
     ..cfg(false)
   };
@@ -119,7 +119,7 @@ async fn allow_mode_upgrades_ssl_request_and_routes_by_sni() {
 async fn direct_tls_client_hello_is_accepted() {
   let material = Material::new();
   let config = ServerCfg {
-    default_tenant: None,
+    default_org: None,
     idle_park: false,
     ..cfg(false)
   };
@@ -173,10 +173,10 @@ async fn disabled_mode_declines_ssl_and_stays_plaintext() {
 }
 
 #[hio::test]
-async fn listener_loop_routes_tls_sni_over_options_tenant() {
+async fn listener_loop_routes_tls_sni_over_options_org() {
   let material = Material::new();
   let config = ServerCfg {
-    default_tenant: None,
+    default_org: None,
     idle_park: false,
     ..cfg(false)
   };
@@ -205,13 +205,13 @@ async fn listener_loop_routes_tls_sni_over_options_tenant() {
       .await
       .expect("tls handshake");
     let mut client = Client::new(tls);
-    // The option names a non-existent tenant; only SNI makes the login pass.
+    // The option names a non-existent org; only SNI makes the login pass.
     let info = client
       .login_with(
         &[
           ("user", USER),
           ("database", "appdb"),
-          ("options", "-c tenant=wrong"),
+          ("options", "-c org=wrong"),
         ],
         PASSWORD,
         0x0003_0000,
@@ -229,7 +229,7 @@ async fn listener_loop_routes_tls_sni_over_options_tenant() {
 async fn userspace_tls_idle_wake_preserves_the_frame_stream() {
   let material = Material::new();
   let mut config = ServerCfg {
-    default_tenant: None,
+    default_org: None,
     idle_park: true,
     idle_sweep: Duration::from_millis(10),
     idle_park_delay: Duration::ZERO,

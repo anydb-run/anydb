@@ -2,19 +2,19 @@
 
 use std::rc::Rc;
 
-use anydb_base::{TenantId, TimeoutBudget};
+use anydb_base::{OrgId, TimeoutBudget};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_mariadb_proto::{AuthPlugin, ErrPacket};
 use anydb_mariadb_server::{
   MariaDbServer,
   engine::{MariaDbEngine, normalize_db_name, normalize_db_name_with_mode},
 };
-use anydb_tenant::TiKvTenantStore;
+use anydb_org::TiKvOrgStore;
 
 use crate::support::{
   client::{Client, LoginOpt},
   harness,
-  snapshot::{Identity, PASSWORD, TENANT_ID, USER},
+  snapshot::{Identity, ORG_ID, PASSWORD, USER},
 };
 
 fn opt(db: &'static str) -> LoginOpt<'static> {
@@ -24,14 +24,14 @@ fn opt(db: &'static str) -> LoginOpt<'static> {
     password: PASSWORD,
     claim: None,
     claim_name: None,
-    tenant_attr: Some("acme"),
+    org_attr: Some("acme"),
     is_tls: false,
   }
 }
 
 fn engine_on(cluster: &MockCluster) -> Rc<MariaDbEngine<MockTiKvClient>> {
   let codec = cluster.codec("anydb").expect("keyspace");
-  let sys = TiKvTenantStore::new(MockTiKvClient::new(cluster.clone(), codec.clone()));
+  let sys = TiKvOrgStore::new(MockTiKvClient::new(cluster.clone(), codec.clone()));
   Rc::new(
     MariaDbEngine::try_from_backend(
       MockTiKvClient::new(cluster.clone(), codec.clone()),
@@ -105,45 +105,45 @@ async fn concurrent_create_database_allows_only_one_and_returns_1007() {
 }
 
 #[hio::test]
-async fn case_mode_cross_tenant_rename_drop_recreate_and_if_not_exists_race() {
+async fn case_mode_cross_org_rename_drop_recreate_and_if_not_exists_race() {
   assert_eq!(normalize_db_name("AppDb").as_ref(), "AppDb");
   assert_eq!(normalize_db_name_with_mode("AppDb", 1).as_ref(), "appdb");
 
   let cluster = MockCluster::new();
   let budget = TimeoutBudget::empty();
-  let tenant_a = TenantId::new(TENANT_ID);
-  let tenant_b = TenantId::new(TENANT_ID + 1);
+  let org_a = OrgId::new(ORG_ID);
+  let org_b = OrgId::new(ORG_ID + 1);
 
   // Default mode (`lower_case_table_names = 0`) preserves case, so `AppDb` and
   // `appdb` coexist, while identical case across two engines conflicts with 1007.
   let eng_a = engine_on(&cluster);
   let eng_b = engine_on(&cluster);
   eng_a
-    .create_database(tenant_a, "AppDb", false, budget)
+    .create_database(org_a, "AppDb", false, budget)
     .await
     .expect("create AppDb");
   eng_b
-    .create_database(tenant_a, "appdb", false, budget)
+    .create_database(org_a, "appdb", false, budget)
     .await
     .expect("create appdb");
   let dup = eng_b
-    .create_database(tenant_a, "AppDb", false, budget)
+    .create_database(org_a, "AppDb", false, budget)
     .await
     .expect_err("duplicate exact-case database");
   assert_eq!(dup.code, 1007);
 
-  // Cross-tenant same-name databases stay isolated.
+  // Cross-org same-name databases stay isolated.
   eng_b
-    .create_database(tenant_b, "AppDb", false, budget)
+    .create_database(org_b, "AppDb", false, budget)
     .await
-    .expect("cross-tenant AppDb");
+    .expect("cross-org AppDb");
 
   // Mode `1` folds ASCII case so `MixedCase` and `mixedcase` collide with 1007.
   let fold_a = Rc::new(
     MariaDbEngine::try_from_backend(
       MockTiKvClient::new(cluster.clone(), cluster.codec("anydb").expect("keyspace")),
       MockTiKvClient::new(cluster.clone(), cluster.codec("anydb").expect("keyspace")),
-      TiKvTenantStore::new(MockTiKvClient::new(
+      TiKvOrgStore::new(MockTiKvClient::new(
         cluster.clone(),
         cluster.codec("anydb").expect("keyspace"),
       )),
@@ -155,7 +155,7 @@ async fn case_mode_cross_tenant_rename_drop_recreate_and_if_not_exists_race() {
     MariaDbEngine::try_from_backend(
       MockTiKvClient::new(cluster.clone(), cluster.codec("anydb").expect("keyspace")),
       MockTiKvClient::new(cluster.clone(), cluster.codec("anydb").expect("keyspace")),
-      TiKvTenantStore::new(MockTiKvClient::new(
+      TiKvOrgStore::new(MockTiKvClient::new(
         cluster.clone(),
         cluster.codec("anydb").expect("keyspace"),
       )),
@@ -164,41 +164,41 @@ async fn case_mode_cross_tenant_rename_drop_recreate_and_if_not_exists_race() {
     .with_lower_case_table_names(1),
   );
   fold_a
-    .create_database(tenant_b, "MixedCase", false, budget)
+    .create_database(org_b, "MixedCase", false, budget)
     .await
     .expect("create folded db");
   let fold_dup = fold_b
-    .create_database(tenant_b, "mixedcase", false, budget)
+    .create_database(org_b, "mixedcase", false, budget)
     .await
     .expect_err("folded duplicate must return 1007");
   assert_eq!(fold_dup.code, 1007);
 
   // `rename_database` rejects collisions with 1007 and moves the unique key on success.
   let rename_dup = eng_a
-    .rename_database(tenant_a, "AppDb", "appdb", budget)
+    .rename_database(org_a, "AppDb", "appdb", budget)
     .await
     .expect_err("rename collision");
   assert_eq!(rename_dup.code, 1007);
 
   let renamed = eng_a
-    .rename_database(tenant_a, "AppDb", "AppRenamed", budget)
+    .rename_database(org_a, "AppDb", "AppRenamed", budget)
     .await
     .expect("rename success");
   assert_eq!(renamed.name.as_str(), "AppRenamed");
-  assert!(eng_a.database(tenant_a, "AppDb").is_none());
-  assert!(eng_a.database(tenant_a, "AppRenamed").is_some());
+  assert!(eng_a.database(org_a, "AppDb").is_none());
+  assert!(eng_a.database(org_a, "AppRenamed").is_some());
 
   // Released old name can be recreated, and dropping cleans the unique key.
   eng_b
-    .create_database(tenant_a, "AppDb", false, budget)
+    .create_database(org_a, "AppDb", false, budget)
     .await
     .expect("recreate old name after rename");
   eng_a
-    .drop_database(tenant_a, "AppRenamed", false, budget)
+    .drop_database(org_a, "AppRenamed", false, budget)
     .await
     .expect("drop renamed");
   eng_b
-    .create_database(tenant_a, "AppRenamed", false, budget)
+    .create_database(org_a, "AppRenamed", false, budget)
     .await
     .expect("recreate after drop");
 }

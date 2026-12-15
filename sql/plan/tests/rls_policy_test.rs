@@ -2,7 +2,7 @@
 
 mod support;
 
-use anydb_base::{DatabaseId, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId};
+use anydb_base::{DatabaseId, OrgId, RoleId, SchemaId, ScopeId, SqlType, TableId};
 use anydb_plan::{
   PolicyMeta, PolicyRequest, PolicySelection, PolicySet, PolicyState, SecurityMode, TableSnapshot,
   evaluate_policy, policy_applies, rls::Cmd, select_policy, select_using_policy,
@@ -31,7 +31,7 @@ fn permissive_check_li<'a>(set: &'a PolicySet<'a>) -> Vec<&'a str> {
 
 fn table(name: &str, policy_li: Vec<PolicyMeta>) -> TableSnapshot {
   let mut snapshot = shared_table(SharedTableSpec {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(1),
     schema_id: SchemaId::new(1),
     table_id: TableId::new(1),
@@ -321,7 +321,7 @@ fn insert_policy_never_falls_back_to_its_using_clause() {
         PolicyCommand::Insert,
         true,
         Vec::new(),
-        Some("tenant = current_tenant"),
+        Some("org = current_org"),
         None,
       ),
       policy(
@@ -350,7 +350,7 @@ fn insert_policy_never_falls_back_to_its_using_clause() {
       PolicyCommand::Insert,
       true,
       Vec::new(),
-      Some("tenant = current_tenant"),
+      Some("org = current_org"),
       None,
     )],
     true,

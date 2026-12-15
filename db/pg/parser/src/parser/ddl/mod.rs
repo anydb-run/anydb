@@ -4,8 +4,8 @@ use smallvec::SmallVec;
 
 use super::Parser;
 use crate::{
-  CreateExtensionDef, CreateObject, CreateStmt, DatabaseDef, GenericDef, NodeId, NodeList,
-  SchemaDef, Stmt, StmtId, TableDef, TenantDef,
+  CreateExtensionDef, CreateObject, CreateStmt, DatabaseDef, GenericDef, NodeId, NodeList, OrgDef,
+  SchemaDef, Stmt, StmtId, TableDef,
   error::{ErrorKind, Result},
   keyword::{KeywordInfo, word},
   token::Tag,
@@ -40,9 +40,9 @@ impl<'a> Parser<'a> {
         break;
       }
     }
-    // `TENANT` is a soft keyword arriving as an identifier.
-    let object = if self.is_soft_kw(word::TENANT) {
-      CreateObject::Tenant(self.parse_create_tenant()?)
+    // `ORG` is a soft keyword arriving as an identifier.
+    let object = if self.is_soft_kw(word::ORG) {
+      CreateObject::Org(self.parse_create_org()?)
     } else {
       match self.current_keyword() {
         word::DATABASE => CreateObject::Database(self.parse_create_database()?),
@@ -81,7 +81,7 @@ impl<'a> Parser<'a> {
       }
     };
     let if_not_exists = match &object {
-      CreateObject::Tenant(def) => def.if_not_exists,
+      CreateObject::Org(def) => def.if_not_exists,
       CreateObject::Schema(def) => def.if_not_exists,
       CreateObject::Table(def) => def.if_not_exists,
       CreateObject::Index(def) => def.if_not_exists,
@@ -165,8 +165,8 @@ impl<'a> Parser<'a> {
     })
   }
 
-  /// Parses `CREATE TENANT`.
-  fn parse_create_tenant(&mut self) -> Result<TenantDef> {
+  /// Parses `CREATE ORG`.
+  fn parse_create_org(&mut self) -> Result<OrgDef> {
     let start = self.cur.span.start();
     self.bump()?;
     let if_not_exists = self.eat_if_not_exists()?;
@@ -177,7 +177,7 @@ impl<'a> Parser<'a> {
     } else {
       NodeList::EMPTY
     };
-    Ok(TenantDef {
+    Ok(OrgDef {
       name,
       if_not_exists,
       option_li,

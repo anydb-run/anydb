@@ -10,7 +10,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
   pub(super) fn plugin_scope(&self) -> PluginScope {
     self
       .engine
-      .plugin_scope(self.identity.auth.tenant_id, self.identity.auth.db_id)
+      .plugin_scope(self.identity.auth.org_id, self.identity.auth.db_id)
   }
 
   /// Selects this session's database view for scope-less registry lookups.
@@ -113,7 +113,7 @@ pub(crate) async fn reconcile_plugin_undo<B: KvClient>(
         next,
       } => match prev {
         Some((schema_id, object_id, record)) => {
-          let obj = extension_object(scope.tenant_id, scope.db_id, *schema_id, *object_id, record);
+          let obj = extension_object(scope.org_id, scope.db_id, *schema_id, *object_id, record);
           engine
             .catalog
             .kv
@@ -125,7 +125,7 @@ pub(crate) async fn reconcile_plugin_undo<B: KvClient>(
           {
             delete_ext_row(
               &engine.catalog.kv,
-              scope.tenant_id,
+              scope.org_id,
               scope.db_id,
               *next_schema,
               *next_object,
@@ -139,7 +139,7 @@ pub(crate) async fn reconcile_plugin_undo<B: KvClient>(
           if let Some((schema_id, object_id)) = next {
             delete_ext_row(
               &engine.catalog.kv,
-              scope.tenant_id,
+              scope.org_id,
               scope.db_id,
               *schema_id,
               *object_id,
@@ -160,14 +160,13 @@ pub(crate) async fn reconcile_plugin_undo<B: KvClient>(
         // in-memory record is re-encoded at its original locator so a later
         // catalog reload keeps the function alive.
         Some((schema_id, object_id)) => {
-          if let Some(record) =
-            engine
-              .plugin
-              .host
-              .c_func_record_of(scope.tenant_id, scope.db_id, name)
+          if let Some(record) = engine
+            .plugin
+            .host
+            .c_func_record_of(scope.org_id, scope.db_id, name)
           {
             let key = MetaKey {
-              tenant_id: scope.tenant_id,
+              org_id: scope.org_id,
               db_id: scope.db_id,
               schema_id: *schema_id,
               object_id: *object_id,
@@ -181,7 +180,7 @@ pub(crate) async fn reconcile_plugin_undo<B: KvClient>(
           {
             delete_ext_row(
               &engine.catalog.kv,
-              scope.tenant_id,
+              scope.org_id,
               scope.db_id,
               *next_schema,
               *next_object,
@@ -195,7 +194,7 @@ pub(crate) async fn reconcile_plugin_undo<B: KvClient>(
           if let Some((schema_id, object_id)) = next {
             delete_ext_row(
               &engine.catalog.kv,
-              scope.tenant_id,
+              scope.org_id,
               scope.db_id,
               *schema_id,
               *object_id,

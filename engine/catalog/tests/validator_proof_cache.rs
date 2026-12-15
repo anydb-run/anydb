@@ -1,7 +1,7 @@
 //! Per-table schema proofs, their cross-dimension boundary and bounded
 //! eviction.
 
-use anydb_base::{DatabaseId, LeaseOwnerId, NodeId, SchemaId, TableId, TenantId};
+use anydb_base::{DatabaseId, LeaseOwnerId, NodeId, OrgId, SchemaId, TableId};
 use anydb_catalog::{Error, NodeLease, Result, SchemaFence, SchemaValidator};
 
 /// Capacity of the per-table proof cache.
@@ -13,7 +13,7 @@ fn owner(byte: u8) -> LeaseOwnerId {
 
 fn fence(table_id: u64, version: u64) -> SchemaFence {
   SchemaFence {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(2),
     schema_id: SchemaId::new(3),
     table_id: TableId::new(table_id),

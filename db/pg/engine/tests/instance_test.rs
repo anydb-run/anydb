@@ -6,7 +6,7 @@ mod support_topology;
 use std::{error, rc::Rc};
 
 use anydb_base::{
-  DatabaseId, EngineKind, RoleId, RoleScope, SchemaId, TableId, TenantId, TimeoutBudget,
+  DatabaseId, EngineKind, OrgId, RoleId, RoleScope, SchemaId, TableId, TimeoutBudget,
   TimeoutCeiling, UsageSlice,
 };
 use anydb_catalog::CatalogInvalidation;
@@ -15,7 +15,7 @@ use anydb_pg_engine::{EmbedSqlSession, WorkerReq, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi, TransactionStatus};
 use anydb_runtime::{AnyDbConfig, Error};
 use anydb_usage::{
-  SYS_USAGE_ENGINE_HOURLY, SYS_USAGE_TENANT_HOURLY, UsageStore, UsageTarget, decode_total_value,
+  SYS_USAGE_ENGINE_HOURLY, SYS_USAGE_ORG_HOURLY, UsageStore, UsageTarget, decode_total_value,
   decode_value, table_range,
 };
 use hio::{MockRuntime, chan::mpmc};
@@ -76,7 +76,7 @@ fn cross_core_invalidation_reaches_every_worker() -> TestResult {
     };
     let mut instance = support::new_instance(cfg).await?;
     let msg = CatalogInvalidation::Table {
-      tenant_id: 7,
+      org_id: 7,
       db_id: 9,
       schema_id: 1,
       table_id: 42,
@@ -87,7 +87,7 @@ fn cross_core_invalidation_reaches_every_worker() -> TestResult {
     assert_eq!(instance.invalidation_cnt(), sent as u64);
     assert!(instance.drain_invalidation(0).is_empty());
     let expected = InvalidationKey::Table {
-      tenant_id: TenantId::new(7),
+      org_id: OrgId::new(7),
       db_id: DatabaseId::new(9),
       schema_id: SchemaId::new(1),
       table_id: TableId::new(42),
@@ -109,7 +109,7 @@ fn usage_and_control_queues_cross_to_the_infra_core() -> TestResult {
     let mut slice = UsageSlice::new(
       EngineKind::Pg,
       1,
-      TenantId::new(1),
+      OrgId::new(1),
       DatabaseId::new(1),
       RoleId::new(1),
     );
@@ -121,8 +121,8 @@ fn usage_and_control_queues_cross_to_the_infra_core() -> TestResult {
       instance
         .usage_rollup()
         .borrow()
-        .tenant_total(1)
-        .expect("tenant total")
+        .org_total(1)
+        .expect("org total")
         .sql_cpu_us,
       10
     );
@@ -130,7 +130,7 @@ fn usage_and_control_queues_cross_to_the_infra_core() -> TestResult {
     let req = WorkerReq {
       worker: 1,
       kind: 3,
-      tenant_id: 1,
+      org_id: 1,
       db_id: 1,
       seq: 1,
     };
@@ -171,7 +171,7 @@ fn embedded_session_executes_constant_and_guc() -> TestResult {
 }
 
 #[test]
-fn four_layer_timeout_never_exceeds_the_tenant_ceiling() -> TestResult {
+fn four_layer_timeout_never_exceeds_the_org_ceiling() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
     let mut instance = support::new_instance(AnyDbConfig::default()).await?;
@@ -179,15 +179,15 @@ fn four_layer_timeout_never_exceeds_the_tenant_ceiling() -> TestResult {
       statement_ms: 100,
       ..TimeoutCeiling::default()
     };
-    let tenant = instance.engine().create_tenant("acme", ceiling).await?;
+    let org = instance.engine().create_org("acme", ceiling).await?;
     let db = instance
       .engine()
-      .create_database(tenant.tenant_id, "acme_db", RoleId::new(9))
+      .create_database(org.org_id, "acme_db", RoleId::new(9))
       .await?;
     instance
       .engine()
       .create_role(
-        tenant.tenant_id,
+        org.org_id,
         db.db_id,
         "alice",
         RoleScope::DatabaseScoped,
@@ -201,7 +201,7 @@ fn four_layer_timeout_never_exceeds_the_tenant_ceiling() -> TestResult {
     let err = session
       .execute("SET statement_timeout = '5s'")
       .await
-      .expect_err("a session cannot widen the tenant ceiling");
+      .expect_err("a session cannot widen the org ceiling");
     assert_eq!(err.sqlstate, "42501");
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -213,18 +213,18 @@ fn billing_views_require_privilege() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
     let mut instance = support::new_instance(AnyDbConfig::default()).await?;
-    let tenant = instance
+    let org = instance
       .engine()
-      .create_tenant("acme", TimeoutCeiling::default())
+      .create_org("acme", TimeoutCeiling::default())
       .await?;
     let db = instance
       .engine()
-      .create_database(tenant.tenant_id, "acme_db", RoleId::new(9))
+      .create_database(org.org_id, "acme_db", RoleId::new(9))
       .await?;
     instance
       .engine()
       .create_role(
-        tenant.tenant_id,
+        org.org_id,
         db.db_id,
         "reader",
         RoleScope::DatabaseScoped,
@@ -233,7 +233,7 @@ fn billing_views_require_privilege() -> TestResult {
       .await?;
     let mut session = sql(instance.session_as("acme", "acme_db", "reader").await)?;
     let err = session
-      .execute("SELECT * FROM pg_stat_tenant_usage")
+      .execute("SELECT * FROM pg_stat_org_usage")
       .await
       .expect_err("billing views are protected");
     assert_eq!(err.sqlstate, "42501");
@@ -346,7 +346,7 @@ fn broadcast_invalidation_wakes_every_worker_gate() -> TestResult {
   router.watch_sys_meta(1, Vec::new())?;
   router.watch_sys_meta(2, Vec::new())?;
   let msg = InvalidationKey::Table {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(2),
     schema_id: SchemaId::new(3),
     table_id: TableId::new(4),
@@ -371,10 +371,10 @@ fn cross_core_sys_meta_embed_reloads_on_invalidation() -> TestResult {
   rt.block_on(async {
     let cfg = AnyDbConfig::default();
     let engine_a = Rc::new(support::mock_engine(&cfg)?);
-    let (tenant, database, role) = engine_a
+    let (org, database, role) = engine_a
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(tenant.clone(), database.clone(), role.clone())
+    let auth = auth_lookup(org.clone(), database.clone(), role.clone())
       .identity
       .clone();
     let abort = AbortSource::new();
@@ -437,7 +437,7 @@ fn usage_slice_persists_and_mirrors_into_the_rollup() -> TestResult {
     let mut slice = UsageSlice::new(
       EngineKind::Pg,
       node_id,
-      TenantId::new(1),
+      OrgId::new(1),
       DatabaseId::new(10),
       RoleId::new(1),
     );
@@ -452,7 +452,7 @@ fn usage_slice_persists_and_mirrors_into_the_rollup() -> TestResult {
     {
       let rollup = instance.usage_rollup();
       let rollup = rollup.borrow();
-      let total = rollup.tenant_total(1).expect("tenant rollup");
+      let total = rollup.org_total(1).expect("org rollup");
       assert_eq!(total.sql_cpu_us, 350);
       assert_eq!(total.read_op_cnt, 5);
       assert_eq!(total.write_op_cnt, 2);
@@ -482,14 +482,14 @@ fn usage_slice_persists_and_mirrors_into_the_rollup() -> TestResult {
     let sys_li = store
       .scan_range(
         UsageTarget::Sys,
-        &table_range(SYS_USAGE_TENANT_HOURLY),
+        &table_range(SYS_USAGE_ORG_HOURLY),
         budget,
         &abort,
       )
       .await?;
     assert_eq!(sys_li.len(), 1);
     let total = decode_total_value(&sys_li[0].value)?;
-    assert_eq!(total.tenant_id, 1);
+    assert_eq!(total.org_id, 1);
     assert_eq!(total.sql_cpu_us, 350);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -505,7 +505,7 @@ fn internal_usage_is_observed_but_not_billed() -> TestResult {
     let mut slice = UsageSlice::new(
       EngineKind::Pg,
       node_id,
-      TenantId::new(0),
+      OrgId::new(0),
       DatabaseId::new(10),
       RoleId::new(1),
     )
@@ -518,12 +518,12 @@ fn internal_usage_is_observed_but_not_billed() -> TestResult {
     assert_eq!(instance.compact_usage(), 0);
     let rollup = instance.usage_rollup();
     let rollup = rollup.borrow();
-    assert!(rollup.tenant_total(0).is_none());
+    assert!(rollup.org_total(0).is_none());
     let text = rollup.render_prometheus();
     let needle =
       format!("anydb_usage_internal_sql_cpu_us_total{{engine=\"pg\",node_id=\"{node_id}\"}} 30");
     assert!(text.contains(&needle), "{text}");
-    assert!(!text.contains("anydb_usage_sql_cpu_us_total{engine=\"pg\",tenant_id=\"0\""));
+    assert!(!text.contains("anydb_usage_sql_cpu_us_total{engine=\"pg\",org_id=\"0\""));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -537,7 +537,7 @@ fn topology_worker_receives_invalidation_through_the_watcher() -> TestResult {
   let (src_tx, src_rx) = mpmc::bounded_async::<CatalogInvalidation>(4);
   let (got_tx, got_rx) = mpmc::bounded_async::<InvalidationKey>(4);
   let msg = CatalogInvalidation::Table {
-    tenant_id: 3,
+    org_id: 3,
     db_id: 4,
     schema_id: 5,
     table_id: 6,
@@ -568,7 +568,7 @@ fn topology_worker_receives_invalidation_through_the_watcher() -> TestResult {
   assert_eq!(
     key,
     InvalidationKey::Table {
-      tenant_id: TenantId::new(3),
+      org_id: OrgId::new(3),
       db_id: DatabaseId::new(4),
       schema_id: SchemaId::new(5),
       table_id: TableId::new(6),
@@ -584,7 +584,7 @@ fn full_worker_ring_degrades_to_a_full_invalidation() -> TestResult {
   rt.block_on(async {
     let mut instance = support::new_instance(AnyDbConfig::default()).await?;
     let msg = CatalogInvalidation::Table {
-      tenant_id: 1,
+      org_id: 1,
       db_id: 2,
       schema_id: 3,
       table_id: 4,

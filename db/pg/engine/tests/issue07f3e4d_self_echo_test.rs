@@ -93,16 +93,16 @@ fn template_clone_delayed_cdc_self_echo_keeps_cloned_db_autoid_window() -> TestR
     let cfg = AnyDbConfig::default();
     let mut instance = support::new_instance(cfg.clone()).await?;
     let engine = instance.engine_handle();
-    let (tenant, site0_db, role) = engine
+    let (org, site0_db, role) = engine
       .seed("echo_t", "site0", "admin", TimeoutCeiling::default())
       .await?;
     let tpl_db = engine
-      .create_database(tenant.tenant_id, "site_tpl", role.role_id)
+      .create_database(org.org_id, "site_tpl", role.role_id)
       .await
       .map_err(|err| err.to_string())?;
     let mut tpl_sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(tenant.clone(), tpl_db, role.clone()).identity,
+      auth_lookup(org.clone(), tpl_db, role.clone()).identity,
     );
     exec(
       &mut tpl_sess,
@@ -113,19 +113,19 @@ fn template_clone_delayed_cdc_self_echo_keeps_cloned_db_autoid_window() -> TestR
 
     let mut site0_sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(tenant.clone(), site0_db, role.clone()).identity,
+      auth_lookup(org.clone(), site0_db, role.clone()).identity,
     );
     exec(&mut site0_sess, "CREATE DATABASE site_dst TEMPLATE site_tpl").await?;
     let dst_db = engine
       .probe().kv
-      .list_database_li(tenant.tenant_id, TimeoutBudget::empty())
+      .list_database_li(org.org_id, TimeoutBudget::empty())
       .await?
       .into_iter()
       .find(|db| db.name.as_str() == "site_dst")
       .ok_or("missing site_dst")?;
     let mut dst_sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(tenant.clone(), dst_db.clone(), role.clone()).identity,
+      auth_lookup(org.clone(), dst_db.clone(), role.clone()).identity,
     );
     for expected in ["1", "2"] {
       assert_eq!(
@@ -146,17 +146,17 @@ fn template_clone_delayed_cdc_self_echo_keeps_cloned_db_autoid_window() -> TestR
     let node_b = Rc::new(engine.clone_core(&cfg)?);
     let mut node_b_sess = EmbedSqlSession::new(
       Rc::clone(&node_b),
-      auth_lookup(tenant.clone(), dst_db.clone(), role).identity,
+      auth_lookup(org.clone(), dst_db.clone(), role).identity,
     );
     assert_eq!(scalar(&exec(&mut node_b_sess, "SELECT nextval('u_seq')").await?), "9");
     let seq_oid = node_b
       .probe().dir
       .borrow()
-      .sequence_in(tenant.tenant_id, dst_db.db_id, SchemaId::new(1), "u_seq")
+      .sequence_in(org.org_id, dst_db.db_id, SchemaId::new(1), "u_seq")
       .ok_or("missing u_seq")?
       .meta
       .pg_oid;
-    let seq_key = AutoIdKey::column(tenant.tenant_id.get(), dst_db.db_id.get(), 0, seq_oid.get());
+    let seq_key = AutoIdKey::column(org.org_id.get(), dst_db.db_id.get(), 0, seq_oid.get());
 
     drop(dst_sess);
     drop(node_b_sess);

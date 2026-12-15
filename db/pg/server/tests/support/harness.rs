@@ -8,7 +8,7 @@ use anydb_pg_server::{CancelCfg, Server, ServerCfg};
 use hio::{current_net_core, sync::AbortSource};
 
 use super::{
-  TENANT,
+  ORG,
   auth::MockAuth,
   hook::NoHook,
   repl::{MockOpen, MockRepl},
@@ -21,7 +21,7 @@ pub fn cfg(idle_park: bool) -> ServerCfg {
     // A wire pid always names a real compute node, so tests pin one.
     node_id: 1,
     tls_mode: TlsMode::Allow,
-    default_tenant: Some(TENANT.into()),
+    default_org: Some(ORG.into()),
     idle_park,
     ..ServerCfg::default()
   }

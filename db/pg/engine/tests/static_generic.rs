@@ -1,7 +1,7 @@
 //! Static generic core construction over a concrete simulator client.
 //!
 //! The suite never names `KvBackend`: the engine context, the session, the
-//! tenant auth plane, the replication backend and the assembled instance are
+//! org auth plane, the replication backend and the assembled instance are
 //! built directly over `MockTiKvClient` and one static CDC pipeline body.
 
 mod support;
@@ -16,7 +16,7 @@ use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_kv::{GcPd, KeyspaceCodec, KvClient};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_pg_engine::{
-  AnyDbInstance, EmbedReplBackend, EmbedSqlSession, EngineCtx, PgTenantAuth, TikvOpener,
+  AnyDbInstance, EmbedReplBackend, EmbedSqlSession, EngineCtx, PgOrgAuth, TikvOpener,
   auth::session_identity,
 };
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
@@ -61,15 +61,15 @@ async fn run_sql<B: KvClient>(
   Ok(row_li)
 }
 
-/// Seeds one tenant, database and superuser on `engine`.
+/// Seeds one org, database and superuser on `engine`.
 async fn seed<B: KvClient>(
   engine: &EngineCtx<B>,
 ) -> Result<(SessionIdentity, u64, u64), Box<dyn error::Error>> {
-  let (tenant, database, role) = engine
+  let (org, database, role) = engine
     .seed("acme", "appdb", "root", TimeoutCeiling::default())
     .await?;
-  let identity = session_identity(&tenant, &database, &role);
-  Ok((identity, tenant.tenant_id.get(), database.db_id.get()))
+  let identity = session_identity(&org, &database, &role);
+  Ok((identity, org.org_id.get(), database.db_id.get()))
 }
 
 fn login_req<'a>(database: &'a str) -> EngineLoginReq<'a> {
@@ -77,10 +77,10 @@ fn login_req<'a>(database: &'a str) -> EngineLoginReq<'a> {
     engine: EngineKind::Pg,
     role_name: "root",
     database_name: database,
-    tenant_hint: Some("acme"),
+    org_hint: Some("acme"),
     sni_host: None,
     is_tls: false,
-    default_tenant: Some("acme"),
+    default_org: Some("acme"),
   }
 }
 
@@ -116,8 +116,7 @@ fn static_generic_auth_plane_resolves_a_login() -> TestResult {
       &AnyDbConfig::default(),
     )?);
     seed(&engine).await?;
-    let auth: PgTenantAuth<MockTiKvClient> =
-      PgTenantAuth::new(Rc::clone(&engine), 0, Some("acme"))?;
+    let auth: PgOrgAuth<MockTiKvClient> = PgOrgAuth::new(Rc::clone(&engine), 0, Some("acme"))?;
     let abort = AbortSource::new();
     let lookup = auth
       .resolve_auth(&login_req("appdb"), TimeoutBudget::empty(), &abort.token())
@@ -136,13 +135,13 @@ fn static_generic_repl_backend_round_trips_catalog_rows() -> TestResult {
     let client = MockTiKvClient::new(cluster.clone(), codec.clone());
     let engine: EngineCtx<MockTiKvClient> =
       EngineCtx::from_backend(client.clone(), &AnyDbConfig::default())?;
-    let (_, tenant_id, db_id) = seed(&engine).await?;
+    let (_, org_id, db_id) = seed(&engine).await?;
     let mut backend: EmbedReplBackend<MockTiKvClient, MockCdcFeed, MockCluster> =
       EmbedReplBackend::new(
         MockTiKvClient::new(cluster.clone(), codec),
         engine.probe().keyspace.clone(),
         Rc::clone(engine.probe().kv),
-        tenant_id,
+        org_id,
         db_id,
         Rc::new(cluster),
       );
@@ -183,12 +182,12 @@ fn static_generic_repl_safe_points_use_the_injected_gc() -> TestResult {
       MockTiKvClient::new(cluster.clone(), codec.clone()),
       &AnyDbConfig::default(),
     )?;
-    let (_, tenant_id, db_id) = seed(&engine).await?;
+    let (_, org_id, db_id) = seed(&engine).await?;
     let backend: EmbedReplBackend<MockTiKvClient, MockFeed, MockCluster> = EmbedReplBackend::new(
       MockTiKvClient::new(cluster.clone(), codec),
       engine.probe().keyspace.clone(),
       Rc::clone(engine.probe().kv),
-      tenant_id,
+      org_id,
       db_id,
       Rc::new(cluster.clone()),
     );

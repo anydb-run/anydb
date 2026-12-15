@@ -11,7 +11,7 @@ impl<B: KvClient> EngineCtx<B> {
   /// pre-DDL snapshot so the next access reloads the new version.
   pub(crate) fn evict_table_store(&self, meta: &TableMeta) {
     self.catalog.kv.cache().remove(TableKey::new(
-      meta.tenant_id,
+      meta.org_id,
       meta.db_id,
       meta.schema_id,
       meta.table_id,
@@ -22,7 +22,7 @@ impl<B: KvClient> EngineCtx<B> {
   /// Persists the current in-memory table descriptor plus its identity, FK, partition, and GIN state.
   pub(crate) async fn persist_table(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     schema_id: SchemaId,
     name: &str,
@@ -32,15 +32,13 @@ impl<B: KvClient> EngineCtx<B> {
       .catalog
       .dir
       .borrow()
-      .table_in(tenant_id, db_id, schema_id, name)
+      .table_in(org_id, db_id, schema_id, name)
       .cloned()
     else {
       return Ok(());
     };
     let table_id = embed.meta.table_id.get();
-    let part_entry = self
-      .tier2
-      .part_snapshot_for_table(tenant_id, db_id, table_id);
+    let part_entry = self.tier2.part_snapshot_for_table(org_id, db_id, table_id);
     let ext_li = catalog_store::encode_table_ext(
       embed.identity_col,
       &embed.fk_li,
@@ -67,7 +65,7 @@ impl<B: KvClient> EngineCtx<B> {
       .catalog
       .dir
       .borrow()
-      .table_in(table.tenant_id, table.db_id, table.schema_id, table.name)
+      .table_in(table.org_id, table.db_id, table.schema_id, table.name)
       .cloned()
     else {
       return Ok(());
@@ -88,7 +86,7 @@ impl<B: KvClient> EngineCtx<B> {
   /// the table's current identity, foreign-key, and GIN extension state.
   pub(crate) async fn persist_table_meta_with_part(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     meta: &TableMeta,
     part_entry: Option<&PartEntrySnapshot>,
@@ -98,7 +96,7 @@ impl<B: KvClient> EngineCtx<B> {
       .catalog
       .dir
       .borrow()
-      .table_by_id(tenant_id, db_id, meta.table_id)
+      .table_by_id(org_id, db_id, meta.table_id)
       .cloned()
     else {
       return Ok(());
@@ -129,7 +127,7 @@ impl<B: KvClient> EngineCtx<B> {
       .catalog
       .dir
       .borrow()
-      .table_by_id(meta.tenant_id, meta.db_id, meta.table_id)
+      .table_by_id(meta.org_id, meta.db_id, meta.table_id)
       .cloned()
     else {
       return Ok(0);
@@ -158,7 +156,7 @@ impl<B: KvClient> EngineCtx<B> {
       &self.catalog.kv,
       catalog_store::PutTableGcReq {
         meta,
-        catalog_epoch: self.db_epoch(meta.tenant_id, meta.db_id).max(1),
+        catalog_epoch: self.db_epoch(meta.org_id, meta.db_id).max(1),
         ext_li,
         expected_table_version,
         bump_schema_ver: expected_table_version.is_some(),
@@ -170,7 +168,7 @@ impl<B: KvClient> EngineCtx<B> {
     // The stored epoch may already be ahead of this core's floor, so the
     // successful rewrite hands the surviving value back before later
     // statements stamp another descriptor.
-    self.advance_db_epoch(meta.tenant_id, meta.db_id, outcome.catalog_epoch);
+    self.advance_db_epoch(meta.org_id, meta.db_id, outcome.catalog_epoch);
     // Finalisation is stateless, so a local queue avoids holding the
     // engine's `RefCell` borrow across the storage round trip.
     let queue = GcQueue::new();
@@ -196,7 +194,7 @@ impl<B: KvClient> EngineCtx<B> {
     budget: TimeoutBudget,
   ) -> Result<Option<EmbedTable>> {
     let TableRef {
-      tenant_id,
+      org_id,
       db_id,
       schema_id: src_schema,
       name,
@@ -205,7 +203,7 @@ impl<B: KvClient> EngineCtx<B> {
       .catalog
       .dir
       .borrow()
-      .table_in(tenant_id, db_id, src_schema, name)
+      .table_in(org_id, db_id, src_schema, name)
       .cloned()
     else {
       return Ok(None);
@@ -213,9 +211,7 @@ impl<B: KvClient> EngineCtx<B> {
     embed.meta.schema_id = dst_schema;
     embed.meta.table_version = embed.meta.table_version.saturating_add(1);
     let table_id = embed.meta.table_id.get();
-    let part_entry = self
-      .tier2
-      .part_snapshot_for_table(tenant_id, db_id, table_id);
+    let part_entry = self.tier2.part_snapshot_for_table(org_id, db_id, table_id);
     let ext_li = catalog_store::encode_table_ext(
       embed.identity_col,
       &embed.fk_li,
@@ -232,7 +228,7 @@ impl<B: KvClient> EngineCtx<B> {
           MetaKind::Policy,
           catalog_store::meta_obj(
             catalog_store::MetaKey {
-              tenant_id,
+              org_id,
               db_id,
               schema_id: dst_schema,
               object_id: pid,
@@ -249,7 +245,7 @@ impl<B: KvClient> EngineCtx<B> {
         MetaKind::Trigger,
         catalog_store::meta_obj(
           catalog_store::MetaKey {
-            tenant_id,
+            org_id,
             db_id,
             schema_id: dst_schema,
             object_id: tid_obj,
@@ -267,7 +263,7 @@ impl<B: KvClient> EngineCtx<B> {
       .catalog
       .kv
       .move_table_bundle(
-        (src_schema, self.db_epoch(tenant_id, db_id)),
+        (src_schema, self.db_epoch(org_id, db_id)),
         &embed.meta,
         &ext_li,
         &meta_move_li,
@@ -276,18 +272,18 @@ impl<B: KvClient> EngineCtx<B> {
       .await?;
     // The move may have adopted an epoch a peer advanced, so this core raises
     // its local floor before its next descriptor rewrite.
-    self.advance_db_epoch(tenant_id, db_id, next_epoch);
+    self.advance_db_epoch(org_id, db_id, next_epoch);
 
     let _ = self
       .catalog
       .dir
       .borrow_mut()
-      .move_table(tenant_id, db_id, src_schema, name, dst_schema);
+      .move_table(org_id, db_id, src_schema, name, dst_schema);
     if let Some(slot) = self
       .catalog
       .dir
       .borrow_mut()
-      .table_mut_in(tenant_id, db_id, dst_schema, name)
+      .table_mut_in(org_id, db_id, dst_schema, name)
     {
       slot.meta.table_version = embed.meta.table_version;
     }

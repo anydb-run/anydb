@@ -18,7 +18,7 @@ pub(crate) fn view_row_li(
     .filter(|object| object.kind == DictObjectKind::View)
     .filter(|object| cat.object_visible(object, family, session))
     .map(|object| {
-      let owner = cat.owner_name(session.tenant_id, session.db_id, object.schema_id);
+      let owner = cat.owner_name(session.org_id, session.db_id, object.schema_id);
       let text = object
         .source_li
         .iter()
@@ -57,7 +57,7 @@ pub(crate) fn sequence_row_li(
     .filter(|object| object.kind == DictObjectKind::Sequence)
     .filter(|object| cat.object_visible(object, family, session))
     .map(|object| {
-      let owner = cat.owner_name(session.tenant_id, session.db_id, object.schema_id);
+      let owner = cat.owner_name(session.org_id, session.db_id, object.schema_id);
       let seq = object.sequence.clone().unwrap_or_default();
       DictRow::new(ColRef::Name(column::SEQUENCE_COL_LI))
         .text("SEQUENCE_OWNER", owner)
@@ -90,7 +90,7 @@ pub(crate) fn synonym_row_li(
     .iter()
     .filter(|synonym| cat.synonym_visible(synonym, family, session))
     .map(|synonym| {
-      let owner = cat.owner_name(session.tenant_id, session.db_id, synonym.schema_id);
+      let owner = cat.owner_name(session.org_id, session.db_id, synonym.schema_id);
       DictRow::new(ColRef::Name(column::SYNONYM_COL_LI))
         .text("OWNER", owner)
         .text("SYNONYM_NAME", synonym.name.as_str())
@@ -114,7 +114,7 @@ pub(crate) fn object_row_li(
     .iter()
     .filter(|table| cat.table_visible(table, family, session))
   {
-    let owner = cat.owner_name(session.tenant_id, session.db_id, table.schema_id);
+    let owner = cat.owner_name(session.org_id, session.db_id, table.schema_id);
     let object_id = id_i64(table.table_id.get());
     row_li.push(
       DictRow::new(ColRef::Name(column::OBJECT_COL_LI))
@@ -173,7 +173,7 @@ pub(crate) fn object_row_li(
     .iter()
     .filter(|synonym| cat.synonym_visible(synonym, family, session))
   {
-    let owner = cat.owner_name(session.tenant_id, session.db_id, synonym.schema_id);
+    let owner = cat.owner_name(session.org_id, session.db_id, synonym.schema_id);
     row_li.push(
       DictRow::new(ColRef::Name(column::OBJECT_COL_LI))
         .text("OWNER", owner)
@@ -223,7 +223,7 @@ fn object_dictionary_row<'a>(
   object: &'a DictObject,
   session: &DictSession,
 ) -> DictRow {
-  let owner = cat.owner_name(session.tenant_id, session.db_id, object.schema_id);
+  let owner = cat.owner_name(session.org_id, session.db_id, object.schema_id);
   DictRow::new(ColRef::Name(column::OBJECT_COL_LI))
     .text("OWNER", owner)
     .text("OBJECT_NAME", object.name.as_str())
@@ -301,7 +301,7 @@ pub(crate) fn source_row_li(
     .filter(|object| object.kind == DictObjectKind::Trigger)
     .filter(|object| cat.object_visible(object, family, session))
   {
-    let owner = cat.owner_name(session.tenant_id, session.db_id, object.schema_id);
+    let owner = cat.owner_name(session.org_id, session.db_id, object.schema_id);
     for line in &object.source_li {
       row_li.push(
         DictRow::new(ColRef::Name(column::SOURCE_COL_LI))
@@ -329,7 +329,7 @@ pub(crate) fn trigger_row_li(
     .filter(|object| object.kind == DictObjectKind::Trigger)
     .filter(|object| cat.object_visible(object, family, session))
     .map(|object| {
-      let owner = cat.owner_name(session.tenant_id, session.db_id, object.schema_id);
+      let owner = cat.owner_name(session.org_id, session.db_id, object.schema_id);
       let trigger = object.trigger.as_ref();
       DictRow::new(ColRef::Name(column::TRIGGER_COL_LI))
         .text("OWNER", owner)

@@ -8,7 +8,7 @@
 use core::str::from_utf8;
 use std::{collections::VecDeque, net::SocketAddr};
 
-use anydb_base::TenantId;
+use anydb_base::OrgId;
 use anydb_kv::{GcPd, KvClient};
 use anydb_valkey_proto::{CmdArg, put_array_len, put_bulk, put_err_msg, put_integer, put_ok};
 use hio::r#trait::RemoteWake;
@@ -23,7 +23,7 @@ use crate::{
   session::ValkeySession,
 };
 
-/// Default ring capacity of one tenant on one worker core.
+/// Default ring capacity of one org on one worker core.
 pub const SLOWLOG_CAP: usize = 128;
 /// Hard cap of the whole slow-log ring of one worker core.
 pub const SLOWLOG_TOTAL_CAP: usize = 512;
@@ -39,8 +39,8 @@ pub const SLOWLOG_GET_DEFAULT_CNT: usize = 10;
 /// One recorded slow command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlowEntry {
-  /// Tenant owning the issuing session.
-  pub tenant_id: TenantId,
+  /// Org owning the issuing session.
+  pub org_id: OrgId,
   /// Monotonic entry identifier.
   pub id: u64,
   /// Unix time at which the command finished, in seconds.
@@ -80,23 +80,20 @@ impl SlowLog {
     arg_li: &[CmdArg<'_>],
     duration_us: u64,
   ) {
-    let tenant_id = session.tenant_id();
-    let Some(entry) = slow_entry(self.next_id, tenant_id, session, arg_li, duration_us) else {
+    let org_id = session.org_id();
+    let Some(entry) = slow_entry(self.next_id, org_id, session, arg_li, duration_us) else {
       return;
     };
     self.next_id = self.next_id.saturating_add(1);
-    // Keep one tenant below its own bound so a single hot tenant cannot evict
-    // the retained entries of every other tenant.
-    let tenant_cnt = self
+    // Keep one org below its own bound so a single hot org cannot evict
+    // the retained entries of every other org.
+    let org_cnt = self
       .entry_li
       .iter()
-      .filter(|held| held.tenant_id == tenant_id)
+      .filter(|held| held.org_id == org_id)
       .count();
-    if tenant_cnt >= SLOWLOG_CAP
-      && let Some(pos) = self
-        .entry_li
-        .iter()
-        .position(|held| held.tenant_id == tenant_id)
+    if org_cnt >= SLOWLOG_CAP
+      && let Some(pos) = self.entry_li.iter().position(|held| held.org_id == org_id)
     {
       self.entry_li.remove(pos);
     }
@@ -106,36 +103,36 @@ impl SlowLog {
     self.entry_li.push_back(entry);
   }
 
-  /// Number of entries recorded for one tenant.
+  /// Number of entries recorded for one org.
   #[inline]
-  pub(crate) fn len(&self, tenant_id: TenantId) -> usize {
+  pub(crate) fn len(&self, org_id: OrgId) -> usize {
     self
       .entry_li
       .iter()
-      .filter(|entry| entry.tenant_id == tenant_id)
+      .filter(|entry| entry.org_id == org_id)
       .count()
   }
 
-  /// Newest entries of one tenant first, limited to `cnt`.
-  pub(crate) fn get(&self, cnt: usize, tenant_id: TenantId) -> impl Iterator<Item = &SlowEntry> {
+  /// Newest entries of one org first, limited to `cnt`.
+  pub(crate) fn get(&self, cnt: usize, org_id: OrgId) -> impl Iterator<Item = &SlowEntry> {
     self
       .entry_li
       .iter()
       .rev()
-      .filter(move |entry| entry.tenant_id == tenant_id)
+      .filter(move |entry| entry.org_id == org_id)
       .take(cnt)
   }
 
-  /// Drops every entry recorded for one tenant.
-  pub(crate) fn reset(&mut self, tenant_id: TenantId) {
-    self.entry_li.retain(|entry| entry.tenant_id != tenant_id);
+  /// Drops every entry recorded for one org.
+  pub(crate) fn reset(&mut self, org_id: OrgId) {
+    self.entry_li.retain(|entry| entry.org_id != org_id);
   }
 }
 
 /// Builds one entry from the command that just finished.
 fn slow_entry(
   id: u64,
-  tenant_id: TenantId,
+  org_id: OrgId,
   session: &ValkeySession,
   arg_li: &[CmdArg<'_>],
   duration_us: u64,
@@ -150,7 +147,7 @@ fn slow_entry(
     kept.push(raw[..end].to_vec());
   }
   Some(SlowEntry {
-    tenant_id,
+    org_id,
     id,
     timestamp_sec: now_us / 1_000_000,
     timestamp_usec: u32::try_from(now_us % 1_000_000).unwrap_or(0),
@@ -197,7 +194,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     arg_li: &[CmdArg<'_>],
     out: &mut LocalBufMut,
   ) -> Result<SessionControl> {
-    let tenant_id = session.tenant_id();
+    let org_id = session.org_id();
     let Some(sub) = arg_li.first().map(CmdArg::as_bytes) else {
       put_err_msg(out, b"wrong number of arguments for 'slowlog' command")?;
       return Ok(SessionControl::Continue);
@@ -207,7 +204,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
         put_err_msg(out, b"wrong number of arguments for 'slowlog|len' command")?;
         return Ok(SessionControl::Continue);
       }
-      let len = self.slowlog.borrow().len(tenant_id);
+      let len = self.slowlog.borrow().len(org_id);
       put_integer(out, i64::try_from(len).unwrap_or(i64::MAX))?;
       return Ok(SessionControl::Continue);
     }
@@ -219,7 +216,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
         )?;
         return Ok(SessionControl::Continue);
       }
-      self.slowlog.borrow_mut().reset(tenant_id);
+      self.slowlog.borrow_mut().reset(org_id);
       put_ok(out)?;
       return Ok(SessionControl::Continue);
     }
@@ -241,8 +238,8 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       },
     };
     let log = self.slowlog.borrow();
-    put_array_len(out, Some(cnt.min(log.len(tenant_id))))?;
-    for entry in log.get(cnt, tenant_id) {
+    put_array_len(out, Some(cnt.min(log.len(org_id))))?;
+    for entry in log.get(cnt, org_id) {
       put_array_len(out, Some(6))?;
       put_integer(out, clamp_i64(entry.id))?;
       put_integer(out, clamp_i64(entry.timestamp_sec))?;

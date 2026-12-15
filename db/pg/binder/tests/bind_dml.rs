@@ -219,7 +219,7 @@ fn copy_and_ddl_and_explain_bind() -> Result<(), Error> {
   let schema = schema()?;
   let plan = bind(&schema, "COPY plain (id, name) FROM STDIN")?;
   assert!(matches!(plan.node(plan.root()), Some(PlanNode::Copy(_))));
-  let plan = bind(&schema, "CREATE TENANT acme")?;
+  let plan = bind(&schema, "CREATE ORG acme")?;
   assert!(matches!(plan.node(plan.root()), Some(PlanNode::Ddl(_))));
   let plan = bind(&schema, "CREATE PUBLICATION pub FOR TABLE plain")?;
   assert!(matches!(plan.node(plan.root()), Some(PlanNode::Ddl(_))));

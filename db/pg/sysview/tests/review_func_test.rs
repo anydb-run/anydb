@@ -1,7 +1,7 @@
 //! Regression coverage for the `07f3d` review fixes.
 
 use anydb_base::{
-  AuthCredential, DatabaseId, EngineKind, OwnedDatum, RoleId, RoleScope, SqlArray, TenantId,
+  AuthCredential, DatabaseId, EngineKind, OrgId, OwnedDatum, RoleId, RoleScope, SqlArray,
   TimeoutCeiling,
 };
 use anydb_pg_binder::SchemaSnapshotExt;
@@ -16,11 +16,11 @@ fn setup() -> (SnapshotSource, SysContext) {
     SchemaSnapshot::from_ddl("CREATE TABLE public.orders (id bigint);").expect("snapshot");
   let source = SnapshotSource::from_snapshot(&snapshot);
   let session = SessionAuth::database_scoped(
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(1),
     RoleId::new(10),
     "anydb",
-    "tenant_a",
+    "org_a",
     "alice",
   );
   (source, SysContext::new(session, 1_700_000_000, 4242))
@@ -34,10 +34,10 @@ fn int(value: i64) -> OwnedDatum {
   OwnedDatum::Int8(value)
 }
 
-fn role(id: u64, name: &str, scope: RoleScope) -> anydb_tenant::TenantRole {
-  anydb_tenant::TenantRole {
+fn role(id: u64, name: &str, scope: RoleScope) -> anydb_org::OrgRole {
+  anydb_org::OrgRole {
     user_id: None,
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     role_id: RoleId::new(id),
     engine: EngineKind::Pg,
     pg_oid: 9_000 + id as u32,

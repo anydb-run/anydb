@@ -3,7 +3,7 @@
 use std::error;
 
 use anydb_base::{
-  ColId, Datum, HandleKind, IndexId, JsonbDoc, OwnedDatum, ScopeId, TenantId, inet_cmp,
+  ColId, Datum, HandleKind, IndexId, JsonbDoc, OrgId, OwnedDatum, ScopeId, inet_cmp,
 };
 use anydb_index::{
   Error, Handle, INDEX_INT_HANDLE_LEN, IndexEntry, IndexSpec, Row, decode_index_tail,
@@ -66,14 +66,14 @@ fn handle_int_roundtrips_native_big_endian_and_avoids_clustered_header() -> Test
 #[test]
 fn mode_a_scope_change_index_prefix() -> TestResult {
   let scoped = IndexSpec::new(
-    TenantId::new(1),
+    OrgId::new(1),
     1024,
     Some(ScopeId::new(55)),
     IndexId::new(2),
     vec![ColId::new(1)],
   );
   let other = IndexSpec::new(
-    TenantId::new(1),
+    OrgId::new(1),
     1024,
     Some(ScopeId::new(56)),
     IndexId::new(2),
@@ -95,7 +95,7 @@ fn mode_a_scope_change_index_prefix() -> TestResult {
 #[test]
 fn key_datum_orders_int128_and_uint128() -> TestResult {
   let i128_spec = IndexSpec::new(
-    TenantId::new(1),
+    OrgId::new(1),
     1024,
     None,
     IndexId::new(5),
@@ -132,7 +132,7 @@ fn key_datum_orders_int128_and_uint128() -> TestResult {
 #[test]
 fn numeric_inet_and_jsonb_keys_are_ordered_and_canonical() -> TestResult {
   let spec = IndexSpec::new(
-    TenantId::new(1),
+    OrgId::new(1),
     1024,
     None,
     IndexId::new(9),
@@ -214,7 +214,7 @@ fn jsonb_equality_key_is_independent_of_number_spelling() -> TestResult {
 #[test]
 fn non_unique_integer_handle_tail_carries_the_tikv_int_tag() -> TestResult {
   let spec = IndexSpec::new(
-    TenantId::new(1),
+    OrgId::new(1),
     1024,
     None,
     IndexId::new(7),

@@ -5,11 +5,11 @@ use std::{error, fmt::Display, rc::Rc, str::from_utf8};
 
 use anydb_base::{EngineKind, RoleScope, TimeoutBudget, TimeoutCeiling};
 use anydb_kv_mock::MockTiKvClient;
+use anydb_org::RoleMember;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_err::PgDiag;
 use anydb_pg_proto::{BindReq, ExecOutput, SqlSessionSpi, TransactionStatus};
 use anydb_runtime::AnyDbConfig;
-use anydb_tenant::RoleMember;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -134,11 +134,11 @@ async fn expect_sqlstate(
 async fn superuser_session(
   engine: &Rc<EngineCtx<MockTiKvClient>>,
 ) -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error::Error>> {
-  let (tenant, database, role) = engine
+  let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await
     .map_err(boxed)?;
-  let auth = auth_lookup(tenant, database, role).identity.clone();
+  let auth = auth_lookup(org, database, role).identity.clone();
   Ok(EmbedSqlSession::new(Rc::clone(engine), auth))
 }
 
@@ -179,25 +179,25 @@ fn database_scoped_role_is_denied_admin_commands() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-    let (tenant, database, _root) = engine
+    let (org, database, _root) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
     let bob = engine
       .create_role(
-        tenant.tenant_id,
+        org.org_id,
         database.db_id,
         "bob",
         RoleScope::DatabaseScoped,
         None,
       )
       .await?;
-    let auth = auth_lookup(tenant, database, bob).identity.clone();
+    let auth = auth_lookup(org, database, bob).identity.clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
     for sql in [
       "CREATE DATABASE other",
       "CREATE ROLE evil SUPERUSER",
       "CREATE ROLE sneaky BYPASSRLS",
-      "CREATE TENANT other_tenant",
+      "CREATE ORG other_org",
       "ALTER ROLE alice SUPERUSER",
       "DROP ROLE alice",
     ] {
@@ -288,12 +288,12 @@ fn set_role_switches_current_user_and_keeps_session_user() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-    let (tenant, database, alice) = engine
+    let (org, database, alice) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
     let bob = engine
       .create_role(
-        tenant.tenant_id,
+        org.org_id,
         database.db_id,
         "bob",
         RoleScope::DatabaseScoped,
@@ -303,7 +303,7 @@ fn set_role_switches_current_user_and_keeps_session_user() -> TestResult {
     engine
       .grant_role_member(
         &RoleMember {
-          tenant_id: tenant.tenant_id,
+          org_id: org.org_id,
           engine: EngineKind::Pg,
           role_id: bob.role_id,
           member_id: alice.role_id,
@@ -314,7 +314,7 @@ fn set_role_switches_current_user_and_keeps_session_user() -> TestResult {
         TimeoutBudget::empty(),
       )
       .await?;
-    let auth = auth_lookup(tenant, database, alice).identity.clone();
+    let auth = auth_lookup(org, database, alice).identity.clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
     assert_eq!(
       text_li(

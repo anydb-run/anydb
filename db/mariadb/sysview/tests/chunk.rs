@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use anydb_base::{
-  ColId, DatabaseId, PrivFlag, RoleId, SchemaId, SqlType, TableId, TenantId, TierPolicy,
+  ColId, DatabaseId, OrgId, PrivFlag, RoleId, SchemaId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, DatabaseMeta, ReplicaIdentity, TableMeta};
 use anydb_mariadb_sysview::{
@@ -22,7 +22,7 @@ fn table(table_id: u64, column_cnt: u64) -> TableMeta {
     })
     .collect();
   TableMeta {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(1),
     schema_id: SchemaId::new(1),
     table_id: TableId::new(table_id),
@@ -61,7 +61,7 @@ fn database() -> DatabaseMeta {
 /// Builds one administrative session over the sample database.
 fn session() -> DictScanSession {
   DictScanSession {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(1),
     db_name: String::from("appdb"),
     user: String::from("alice"),
@@ -78,12 +78,12 @@ fn session() -> DictScanSession {
 fn columns_scan_renders_one_table_per_chunk() {
   let table_li: Vec<TableMeta> = (1..=5).map(|id| table(id, 2)).collect();
   let database = database();
-  let db_li = [DictDatabase::new(TenantId::new(1), &database)];
+  let db_li = [DictDatabase::new(OrgId::new(1), &database)];
   let full = DictCatalog::new(&db_li, &table_li, &[], &[], &[], &[])
     .row_li("information_schema", "columns", &session().as_dict())
     .expect("full render");
   let snapshot = Rc::new(DictSnapshot::new(
-    vec![(TenantId::new(1), database)],
+    vec![(OrgId::new(1), database)],
     table_li,
     Vec::new(),
     Vec::new(),
@@ -108,7 +108,7 @@ fn columns_scan_renders_one_table_per_chunk() {
 fn routines_scan_batches_stored_programs() {
   let program_li: Vec<DictProgram> = (0..40)
     .map(|index| DictProgram {
-      tenant: 1,
+      org: 1,
       kind: DictProgramKind::Procedure,
       db: String::from("appdb"),
       name: format!("p{index}"),

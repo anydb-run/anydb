@@ -15,14 +15,14 @@ use hio_buf::LocalBufMut;
 use hio_sync::AbortSource;
 use support::{
   cluster,
-  snapshot::{MockServer, TENANT, seeded_auth},
+  snapshot::{MockServer, ORG, seeded_auth},
 };
 
 fn attach(cluster: &MockCluster, node_id: u64) -> MockServer {
   let auth = seeded_auth(
     16,
-    cluster::tenant_store(cluster, "valkey"),
-    TENANT,
+    cluster::org_store(cluster, "valkey"),
+    ORG,
     None,
     u32::try_from(node_id).unwrap_or(1),
     0,

@@ -114,7 +114,7 @@ async fn cmd_flushdb<B: KvClient + 'static, P: GcPd>(
   // The rotation already moved every user, search and GC row to the new
   // physical database; only the per-core caches, watch stamps and the blocked
   // consumers parked on the retired range remain.
-  ctx.backend.invalidate_db(ctx.tenant_id, ctx.db_id);
+  ctx.backend.invalidate_db(ctx.org_id, ctx.db_id);
   ctx.touch_watch_db(ctx.db_id);
   sink.status(b"OK")?;
   Ok(true)
@@ -122,7 +122,7 @@ async fn cmd_flushdb<B: KvClient + 'static, P: GcPd>(
 
 /// Serves `FLUSHALL [ASYNC | SYNC]`.
 ///
-/// The whole tenant rotates in one transaction, so the background or
+/// The whole org rotates in one transaction, so the background or
 /// synchronous destroy covers every registered database at once.
 async fn cmd_flushall<B: KvClient + 'static, P: GcPd>(
   ctx: &StoreCtx<'_, B>,
@@ -147,15 +147,18 @@ async fn cmd_flushall<B: KvClient + 'static, P: GcPd>(
     require_proof: false,
   };
   let result = if sync {
-    handle.flush_all_db_sync_with_pd(&permit_ctx).await.map(|_| ())
+    handle
+      .flush_all_db_sync_with_pd(&permit_ctx)
+      .await
+      .map(|_| ())
   } else {
     handle.flush_all_db().await.map(|_| ())
   };
   if let Err(err) = result {
     return store_err(sink, err);
   }
-  ctx.backend.invalidate_tenant(ctx.tenant_id);
-  ctx.touch_watch_tenant();
+  ctx.backend.invalidate_org(ctx.org_id);
+  ctx.touch_watch_org();
   sink.status(b"OK")?;
   Ok(true)
 }
@@ -193,7 +196,7 @@ async fn cmd_swapdb<B: KvClient + 'static>(
   let db1 = DatabaseId::new(first);
   let db2 = DatabaseId::new(second);
   for db_id in [db1, db2] {
-    if let Err(err) = ctx.backend.ensure_db(ctx.tenant_id, db_id, false).await {
+    if let Err(err) = ctx.backend.ensure_db(ctx.org_id, db_id, false).await {
       return store_err(sink, err);
     }
   }
@@ -204,8 +207,8 @@ async fn cmd_swapdb<B: KvClient + 'static>(
   if let Err(err) = handle.swap_db(db1, db2).await {
     return store_err(sink, err);
   }
-  ctx.backend.invalidate_db(ctx.tenant_id, db1);
-  ctx.backend.invalidate_db(ctx.tenant_id, db2);
+  ctx.backend.invalidate_db(ctx.org_id, db1);
+  ctx.backend.invalidate_db(ctx.org_id, db2);
   ctx.touch_watch_db(db1);
   ctx.touch_watch_db(db2);
   sink.status(b"OK")?;

@@ -2,7 +2,7 @@
 
 mod support;
 
-use anydb_base::{ColId, DatabaseId, IndexId, SchemaId, ScopeId, SqlType, TableId, TenantId};
+use anydb_base::{ColId, DatabaseId, IndexId, OrgId, SchemaId, ScopeId, SqlType, TableId};
 use anydb_catalog::IndexMeta;
 use anydb_plan::{
   SystemColumn, TableSnapshot,
@@ -17,7 +17,7 @@ use support::{SharedTableSpec, shared_table};
 
 fn snapshot() -> TableSnapshot {
   shared_table(SharedTableSpec {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(1),
     schema_id: SchemaId::new(1),
     table_id: TableId::new(1),

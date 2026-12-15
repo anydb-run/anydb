@@ -1,5 +1,5 @@
 //! PostgreSQL database unique name key: concurrent create, dialect
-//! normalization, cross-tenant isolation, rename, drop-recreate and rollback.
+//! normalization, cross-org isolation, rename, drop-recreate and rollback.
 
 mod support;
 
@@ -36,10 +36,10 @@ fn concurrent_create_database_across_cores_allows_one_winner() -> TestResult {
     let cfg = AnyDbConfig::default();
     let eng_a = Rc::new(support::mock_engine(&cfg)?);
     let eng_b = Rc::new(eng_a.clone_node(&cfg)?);
-    let (tenant, db, role) = eng_a
+    let (org, db, role) = eng_a
       .seed("conc_t", "postgres", "admin", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(tenant, db, role).identity;
+    let auth = auth_lookup(org, db, role).identity;
     let mut sess_a = EmbedSqlSession::new(Rc::clone(&eng_a), auth.clone());
     let mut sess_b = EmbedSqlSession::new(Rc::clone(&eng_b), auth);
 
@@ -62,7 +62,7 @@ fn concurrent_create_database_across_cores_allows_one_winner() -> TestResult {
 }
 
 #[test]
-fn pg_dialect_normalization_cross_tenant_rename_drop_and_rollback() -> TestResult {
+fn pg_dialect_normalization_cross_org_rename_drop_and_rollback() -> TestResult {
   assert_eq!(normalize_db_name("MyDb"), "MyDb");
   assert_eq!(normalize_db_name(&"x".repeat(80)).len(), 63);
 
@@ -71,20 +71,18 @@ fn pg_dialect_normalization_cross_tenant_rename_drop_and_rollback() -> TestResul
     let cfg = AnyDbConfig::default();
     let eng_a = Rc::new(support::mock_engine(&cfg)?);
     let eng_b = Rc::new(eng_a.clone_node(&cfg)?);
-    let (tenant_a, db_a, role_a) = eng_a
-      .seed("tenant_a", "postgres", "admin", TimeoutCeiling::default())
+    let (org_a, db_a, role_a) = eng_a
+      .seed("org_a", "postgres", "admin", TimeoutCeiling::default())
       .await?;
-    let (tenant_b, db_b, role_b) = eng_b
-      .seed("tenant_b", "postgres", "admin", TimeoutCeiling::default())
+    let (org_b, db_b, role_b) = eng_b
+      .seed("org_b", "postgres", "admin", TimeoutCeiling::default())
       .await?;
     let mut sess_a = EmbedSqlSession::new(
       Rc::clone(&eng_a),
-      auth_lookup(tenant_a.clone(), db_a, role_a).identity,
+      auth_lookup(org_a.clone(), db_a, role_a).identity,
     );
-    let mut sess_b = EmbedSqlSession::new(
-      Rc::clone(&eng_b),
-      auth_lookup(tenant_b, db_b, role_b).identity,
-    );
+    let mut sess_b =
+      EmbedSqlSession::new(Rc::clone(&eng_b), auth_lookup(org_b, db_b, role_b).identity);
 
     // Unquoted identifiers fold to lowercase; quoted identifiers preserve case.
     sql(run_sql(&mut sess_a, "CREATE DATABASE AppDb").await)?;
@@ -104,7 +102,7 @@ fn pg_dialect_normalization_cross_tenant_rename_drop_and_rollback() -> TestResul
       .expect_err("truncated 63-byte identifiers must collide");
     assert_eq!(long_dup.sqlstate, "42P04");
 
-    // Another tenant can create the exact same database name independently.
+    // Another org can create the exact same database name independently.
     sql(run_sql(&mut sess_b, "CREATE DATABASE appdb").await)?;
 
     // `ALTER DATABASE ... RENAME TO ...` checks conflicts, rejects active DB,
@@ -152,7 +150,7 @@ fn pg_dialect_normalization_cross_tenant_rename_drop_and_rollback() -> TestResul
     let found = eng_a
       .probe()
       .kv
-      .get_database_by_name(tenant_a.tenant_id, "rollback_db", TimeoutBudget::empty())
+      .get_database_by_name(org_a.org_id, "rollback_db", TimeoutBudget::empty())
       .await?;
     assert!(found.is_some());
     Ok::<(), Box<dyn error::Error>>(())
@@ -166,33 +164,26 @@ fn rollback_after_seed_failure_cleans_up_name_key() -> TestResult {
   rt.block_on(Box::pin(async {
     let cfg = AnyDbConfig::default();
     let eng = Rc::new(support::mock_engine(&cfg)?);
-    let (tenant, db, role) = eng
+    let (org, db, role) = eng
       .seed("rb_t", "postgres", "admin", TimeoutCeiling::default())
       .await?;
-    let mut sess = EmbedSqlSession::new(
-      Rc::clone(&eng),
-      auth_lookup(tenant.clone(), db, role).identity,
-    );
+    let mut sess =
+      EmbedSqlSession::new(Rc::clone(&eng), auth_lookup(org.clone(), db, role).identity);
 
     sql(run_sql(&mut sess, "CREATE DATABASE tpl_src").await)?;
     let mut src_sess = EmbedSqlSession::new(
       Rc::clone(&eng),
       auth_lookup(
-        tenant.clone(),
+        org.clone(),
         eng
           .probe()
           .kv
-          .get_database_by_name(tenant.tenant_id, "tpl_src", TimeoutBudget::empty())
+          .get_database_by_name(org.org_id, "tpl_src", TimeoutBudget::empty())
           .await?
           .ok_or("tpl_src missing")?,
         eng
-          .tenant_store()?
-          .get_role_by_name(
-            tenant.tenant_id,
-            EngineKind::Pg,
-            "admin",
-            TimeoutBudget::empty(),
-          )
+          .org_store()?
+          .get_role_by_name(org.org_id, EngineKind::Pg, "admin", TimeoutBudget::empty())
           .await?
           .ok_or("admin missing")?,
       )

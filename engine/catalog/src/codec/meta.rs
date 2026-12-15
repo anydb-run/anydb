@@ -1,4 +1,4 @@
-//! Database, tenant, role and object-level metadata codecs.
+//! Database, org, role and object-level metadata codecs.
 
 use super::*;
 
@@ -64,7 +64,7 @@ pub(crate) fn decode_database(raw: &[u8]) -> Result<DatabaseMeta> {
 /// envelope.
 pub(crate) fn encode_meta_object(meta: &MetaObject) -> Result<Vec<u8>> {
   let mut w = wire::Writer::with_capacity(64 + meta.payload.len());
-  w.u64(meta.tenant_id.get());
+  w.u64(meta.org_id.get());
   w.u64(meta.db_id.get());
   w.u64(meta.schema_id.get());
   w.u64(meta.object_id);
@@ -78,7 +78,7 @@ pub(crate) fn encode_meta_object(meta: &MetaObject) -> Result<Vec<u8>> {
 /// Decodes one object-level metadata row.
 pub(crate) fn decode_meta_object(raw: &[u8]) -> Result<MetaObject> {
   let mut r = wire::Reader::new(open_value(raw)?);
-  let tenant_id = TenantId::new(r.u64()?);
+  let org_id = OrgId::new(r.u64()?);
   let db_id = DatabaseId::new(r.u64()?);
   let schema_id = SchemaId::new(r.u64()?);
   let object_id = r.u64()?;
@@ -87,7 +87,7 @@ pub(crate) fn decode_meta_object(raw: &[u8]) -> Result<MetaObject> {
   let version = r.u64()?;
   let payload = r.raw()?.to_vec();
   Ok(MetaObject {
-    tenant_id,
+    org_id,
     db_id,
     schema_id,
     object_id,

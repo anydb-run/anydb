@@ -91,7 +91,7 @@ pub(crate) async fn register<B: KvClient>(
   let engine = session.engine()?;
   let commit_ts = current_tso(session).await?;
   let key = repl_slot_key(
-    session.identity.tenant_id.get(),
+    session.identity.org_id.get(),
     session.identity.db_id.get(),
     u64::from(slave.server_id),
   );

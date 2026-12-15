@@ -3,7 +3,7 @@
 use core::{error::Error as CoreError, fmt};
 
 use anydb_base::{
-  ColId, DatabaseId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TenantId, TierPolicy,
+  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, IndexMeta, ReplicaIdentity, TableMeta};
 use anydb_oracle_plsql::{
@@ -182,7 +182,7 @@ impl TriggerHost for OracleHost {
 
 fn table(column_li: Vec<ColumnMeta>) -> TableMeta {
   TableMeta {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(1),
     schema_id: SchemaId::new(1),
     table_id: TableId::new(1),

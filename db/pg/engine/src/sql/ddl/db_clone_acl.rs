@@ -1,6 +1,6 @@
 //! ACL and object-owner cloning helpers for `CREATE DATABASE ... TEMPLATE ...`.
 
-use anydb_base::{DatabaseId, TableId, TenantId};
+use anydb_base::{DatabaseId, OrgId, TableId};
 use anydb_kv::KvClient;
 use ihash::HashMap;
 
@@ -21,7 +21,7 @@ pub(super) struct CloneIdMap<'a> {
 /// default privileges from `src_db_id` to `dst_db_id`.
 pub(super) async fn clone_acl_state<B: KvClient>(
   engine: &EngineCtx<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   src_db_id: DatabaseId,
   dst_db_id: DatabaseId,
   id_map: CloneIdMap<'_>,
@@ -31,34 +31,26 @@ pub(super) async fn clone_acl_state<B: KvClient>(
     .catalog
     .acl
     .borrow()
-    .is_db_acl_strict(tenant_id, src_db_id);
+    .is_db_acl_strict(org_id, src_db_id);
   if is_strict {
-    catalog_store::persist_db_acl_strict(&engine.catalog.kv, tenant_id, dst_db_id, budget)
+    catalog_store::persist_db_acl_strict(&engine.catalog.kv, org_id, dst_db_id, budget)
       .await
       .map_err(engine_diag)?;
     engine
       .catalog
       .acl
       .borrow_mut()
-      .mark_db_strict(tenant_id, dst_db_id);
+      .mark_db_strict(org_id, dst_db_id);
   }
-  clone_table_acl_li(
-    engine,
-    tenant_id,
-    src_db_id,
-    dst_db_id,
-    id_map.table,
-    budget,
-  )
-  .await?;
-  clone_obj_acl_li(engine, tenant_id, src_db_id, dst_db_id, &id_map, budget).await?;
-  clone_obj_owner_li(engine, tenant_id, src_db_id, dst_db_id, &id_map, budget).await?;
-  clone_default_acl_li(engine, tenant_id, src_db_id, dst_db_id, budget).await
+  clone_table_acl_li(engine, org_id, src_db_id, dst_db_id, id_map.table, budget).await?;
+  clone_obj_acl_li(engine, org_id, src_db_id, dst_db_id, &id_map, budget).await?;
+  clone_obj_owner_li(engine, org_id, src_db_id, dst_db_id, &id_map, budget).await?;
+  clone_default_acl_li(engine, org_id, src_db_id, dst_db_id, budget).await
 }
 
 async fn clone_table_acl_li<B: KvClient>(
   engine: &EngineCtx<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   src_db_id: DatabaseId,
   dst_db_id: DatabaseId,
   table_map: &HashMap<TableId, TableId>,
@@ -69,7 +61,7 @@ async fn clone_table_acl_li<B: KvClient>(
       .catalog
       .acl
       .borrow()
-      .table_acl_grant_li(tenant_id, src_db_id, old_id);
+      .table_acl_grant_li(org_id, src_db_id, old_id);
     if grant_li.is_empty() {
       continue;
     }
@@ -77,7 +69,7 @@ async fn clone_table_acl_li<B: KvClient>(
     // commits through a single replacing write preserving grantor and grant option.
     catalog_store::persist_table_acl(
       &engine.catalog.kv,
-      tenant_id,
+      org_id,
       dst_db_id,
       new_id,
       TableAclUpdate::Full(grant_li.clone()),
@@ -89,31 +81,27 @@ async fn clone_table_acl_li<B: KvClient>(
       .catalog
       .acl
       .borrow_mut()
-      .set_table_acl(tenant_id, dst_db_id, new_id, &grant_li);
+      .set_table_acl(org_id, dst_db_id, new_id, &grant_li);
   }
   Ok(())
 }
 
 async fn clone_obj_acl_li<B: KvClient>(
   engine: &EngineCtx<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   src_db_id: DatabaseId,
   dst_db_id: DatabaseId,
   id_map: &CloneIdMap<'_>,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  let item_li = engine
-    .catalog
-    .acl
-    .borrow()
-    .db_obj_acl_li(tenant_id, src_db_id);
+  let item_li = engine.catalog.acl.borrow().db_obj_acl_li(org_id, src_db_id);
   for item in item_li {
     let Some(dst_obj_id) = remap_obj_id(item.kind, item.obj_id, id_map) else {
       continue;
     };
     let keep_empty = matches!(item.kind, ObjAclKind::Schema | ObjAclKind::Type);
     let target = ObjAclTarget {
-      tenant_id,
+      org_id,
       db_id: dst_db_id,
       kind: item.kind,
       obj_id: dst_obj_id,
@@ -138,7 +126,7 @@ async fn clone_obj_acl_li<B: KvClient>(
 
 async fn clone_obj_owner_li<B: KvClient>(
   engine: &EngineCtx<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   src_db_id: DatabaseId,
   dst_db_id: DatabaseId,
   id_map: &CloneIdMap<'_>,
@@ -148,7 +136,7 @@ async fn clone_obj_owner_li<B: KvClient>(
     .catalog
     .acl
     .borrow()
-    .db_obj_owner_li(tenant_id, src_db_id);
+    .db_obj_owner_li(org_id, src_db_id);
   for item in owner_li {
     let Some(dst_obj_id) = remap_obj_id(item.kind, item.obj_id, id_map) else {
       continue;
@@ -158,11 +146,11 @@ async fn clone_obj_owner_li<B: KvClient>(
       obj_id: dst_obj_id,
       owner_role_id: item.owner_role_id,
     };
-    catalog_store::persist_obj_owner(&engine.catalog.kv, tenant_id, dst_db_id, &payload, budget)
+    catalog_store::persist_obj_owner(&engine.catalog.kv, org_id, dst_db_id, &payload, budget)
       .await
       .map_err(engine_diag)?;
     engine.catalog.acl.borrow_mut().set_obj_owner(
-      tenant_id,
+      org_id,
       dst_db_id,
       item.kind,
       dst_obj_id,
@@ -174,7 +162,7 @@ async fn clone_obj_owner_li<B: KvClient>(
 
 async fn clone_default_acl_li<B: KvClient>(
   engine: &EngineCtx<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   src_db_id: DatabaseId,
   dst_db_id: DatabaseId,
   budget: TimeoutBudget,
@@ -183,10 +171,10 @@ async fn clone_default_acl_li<B: KvClient>(
     .catalog
     .acl
     .borrow()
-    .default_acl_entry_li(tenant_id, src_db_id);
+    .default_acl_entry_li(org_id, src_db_id);
   for entry in def_entry_li {
     let key = DefaultAclKey {
-      tenant_id,
+      org_id,
       db_id: dst_db_id,
       owner_id: entry.owner_id,
       schema_id: entry.schema_id,
@@ -198,7 +186,7 @@ async fn clone_default_acl_li<B: KvClient>(
       bits: prev | entry.bits,
       ..entry
     };
-    catalog_store::persist_default_acl(&engine.catalog.kv, tenant_id, dst_db_id, &payload, budget)
+    catalog_store::persist_default_acl(&engine.catalog.kv, org_id, dst_db_id, &payload, budget)
       .await
       .map_err(engine_diag)?;
     engine

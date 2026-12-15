@@ -132,8 +132,8 @@ impl OracleChange {
 /// Native batch of one committed upstream Oracle transaction or SCN range.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OracleChangeBatch {
-  /// Tenant owning the target keyspace.
-  pub tenant_id: u64,
+  /// Org owning the target keyspace.
+  pub org_id: u64,
   /// Database owning the target keyspace.
   pub db_id: u64,
   /// Commit SCN of the last change, which is also the batch watermark.
@@ -145,9 +145,9 @@ pub struct OracleChangeBatch {
 impl OracleChangeBatch {
   /// Builds an empty batch at `scn`.
   #[must_use]
-  pub fn new(tenant_id: u64, db_id: u64, scn: OracleScn) -> Self {
+  pub fn new(org_id: u64, db_id: u64, scn: OracleScn) -> Self {
     Self {
-      tenant_id,
+      org_id,
       db_id,
       scn,
       change_li: Vec::new(),
@@ -177,7 +177,7 @@ impl OracleChangeBatch {
   ///
   /// A change carrying DDL text never enters the row projection: it becomes a
   /// [`DdlStatement`] for the inbound DDL SPI and keeps its commit position and
-  /// tenant scope, so the shared validator can reject empty text, a foreign
+  /// org scope, so the shared validator can reject empty text, a foreign
   /// scope or a DDL statement that shares a commit with a row mutation.
   ///
   /// # Errors
@@ -196,7 +196,7 @@ impl OracleChangeBatch {
       }
       if let Some(sql) = change.ddl.as_deref() {
         ddl_li.push(DdlStatement {
-          tenant_id: self.tenant_id,
+          org_id: self.org_id,
           db_id: self.db_id,
           commit_scn: change.commit_ts.get(),
           sql,

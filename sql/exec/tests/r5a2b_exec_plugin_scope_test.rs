@@ -1,8 +1,8 @@
-//! r5a2b: `ExecPluginCallCtx::scope()` reads the active `(tenant, database, db_gen)` scope from `plugin_reg`.
+//! r5a2b: `ExecPluginCallCtx::scope()` reads the active `(org, database, db_gen)` scope from `plugin_reg`.
 
 use std::{cell::RefCell, rc::Rc};
 
-use anydb_base::{DatabaseId, OwnedDatum, SchemaId, SqlType, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, OrgId, OwnedDatum, SchemaId, SqlType, TimeoutBudget};
 use anydb_exec::{
   DataRow, Error as ExecError, ExecContext, PhysExec, PluginResult, Result as ExecResult,
   SysEvalHost, SysViewHostSpi, compile, eval_plugin_srf,
@@ -40,7 +40,7 @@ impl SysViewProviderSpi for ScopeTestProvider {
     false
   }
 
-  fn is_tenant_scope_view(_view_id: u32) -> bool {
+  fn is_org_scope_view(_view_id: u32) -> bool {
     false
   }
 
@@ -126,7 +126,7 @@ fn fn_echo_scope(_arg_li: &[OwnedDatum], host: &mut dyn PluginHost) -> PluginRes
   Ok(OwnedDatum::Text(
     format!(
       "{}/{}/{}",
-      scope.tenant_id.get(),
+      scope.org_id.get(),
       scope.db_id.get(),
       scope.db_gen()
     )
@@ -142,7 +142,7 @@ fn fn_echo_scope_srf(
   Ok(vec![vec![OwnedDatum::Text(
     format!(
       "{}/{}/{}",
-      scope.tenant_id.get(),
+      scope.org_id.get(),
       scope.db_id.get(),
       scope.db_gen()
     )
@@ -207,8 +207,8 @@ fn build_scalar_plan(name: &str) -> PlanIr {
 fn exec_plugin_call_ctx_reads_active_scope_with_gen() -> ExecResult<()> {
   let rt = MockRuntime::new().map_err(|_| ExecError::Invalid("runtime"))?;
   rt.block_on(async {
-    let scope_a = PluginScope::with_gen(TenantId::new(11), DatabaseId::new(22), 7);
-    let scope_b = PluginScope::with_gen(TenantId::new(11), DatabaseId::new(22), 9);
+    let scope_a = PluginScope::with_gen(OrgId::new(11), DatabaseId::new(22), 7);
+    let scope_b = PluginScope::with_gen(OrgId::new(11), DatabaseId::new(22), 9);
 
     let host_a = Rc::new(SysEvalHost::new(ScopeTestProvider).with_plugin_reg(scoped_reg(scope_a)));
     let host_b = Rc::new(SysEvalHost::new(ScopeTestProvider).with_plugin_reg(scoped_reg(scope_b)));

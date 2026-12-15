@@ -3,7 +3,7 @@
 mod support;
 use std::error;
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_kv_mock::MockTiKvClient;
 use anydb_pg_engine::{
   QueryOutcome,
@@ -85,18 +85,18 @@ fn statement_trigger_fires_around_insert() -> TestResult {
         )
         .await,
     )?;
-    let tenant = engine.probe().dir.borrow().tenant("anydb").expect("tenant");
+    let org = engine.probe().dir.borrow().org("anydb").expect("org");
     let db = engine
       .probe()
       .dir
       .borrow()
-      .database(tenant, "anydb")
+      .database(org, "anydb")
       .expect("database");
     let table_id = engine
       .probe()
       .dir
       .borrow()
-      .table(tenant, db, "audits")
+      .table(org, db, "audits")
       .expect("audits")
       .meta
       .table_id
@@ -144,18 +144,18 @@ fn row_security_policies_gate_visibility() -> TestResult {
     let mut session = instance.session()?;
     sql(session.execute("CREATE TABLE secured (id int)").await)?;
 
-    let tenant = engine.probe().dir.borrow().tenant("anydb").expect("tenant");
+    let org = engine.probe().dir.borrow().org("anydb").expect("org");
     let db = engine
       .probe()
       .dir
       .borrow()
-      .database(tenant, "anydb")
+      .database(org, "anydb")
       .expect("database");
     let table_id = engine
       .probe()
       .dir
       .borrow()
-      .table(tenant, db, "secured")
+      .table(org, db, "secured")
       .expect("secured")
       .meta
       .table_id
@@ -248,9 +248,9 @@ fn statement_trigger_fires_once_per_timing() -> TestResult {
 
     let (table_id, meta) = {
       let dir = engine.probe().dir.borrow();
-      let tenant = dir.tenant("anydb").expect("tenant");
-      let db = dir.database(tenant, "anydb").expect("database");
-      let embed = dir.table(tenant, db, "counters").expect("counters");
+      let org = dir.org("anydb").expect("org");
+      let db = dir.database(org, "anydb").expect("database");
+      let embed = dir.table(org, db, "counters").expect("counters");
       (embed.meta.table_id.get(), embed.meta.clone())
     };
 
@@ -430,10 +430,10 @@ fn notification_reaches_the_issuing_session_with_its_backend_pid() -> TestResult
   let tier2 = Tier2State::<MockTiKvClient>::new();
   let session = tier2.new_session();
   let channel = "self_events";
-  let tenant = TenantId::new(1);
+  let org = OrgId::new(1);
   let db = DatabaseId::new(2);
-  tier2.listen(session, tenant, db, channel)?;
-  tier2.deliver_from(4242, tenant, db, &[Notification::new(channel, "own")?]);
+  tier2.listen(session, org, db, channel)?;
+  tier2.deliver_from(4242, org, db, &[Notification::new(channel, "own")?]);
   assert_eq!(
     tier2
       .take_pending(session)
@@ -444,8 +444,8 @@ fn notification_reaches_the_issuing_session_with_its_backend_pid() -> TestResult
   );
   assert!(tier2.take_pending(session).is_empty());
 
-  tier2.unlisten(session, tenant, db, Some(channel))?;
-  tier2.deliver_from(4242, tenant, db, &[Notification::new(channel, "late")?]);
+  tier2.unlisten(session, org, db, Some(channel))?;
+  tier2.deliver_from(4242, org, db, &[Notification::new(channel, "late")?]);
   assert!(tier2.take_pending(session).is_empty());
   Ok(())
 }
@@ -553,10 +553,10 @@ fn dropping_a_session_releases_its_tier2_state() -> TestResult {
 #[test]
 fn partition_invalidation_drops_affected_scheme() -> TestResult {
   let state = Tier2State::<MockTiKvClient>::new();
-  let tenant_id = TenantId::new(1);
+  let org_id = OrgId::new(1);
   let db_id = DatabaseId::new(2);
   let root = PartitionRoot {
-    tenant_id,
+    org_id,
     db_id,
     table: "parts",
     root_table_id: 10,
@@ -566,28 +566,28 @@ fn partition_invalidation_drops_affected_scheme() -> TestResult {
     state
       .create_hash_partition(root, 2)
       .map_err(|err| format!("partition scheme: {err}"))?;
-    assert!(state.is_partitioned(tenant_id, db_id, "parts"));
+    assert!(state.is_partitioned(org_id, db_id, "parts"));
     assert_eq!(
-      state.invalidate_partition_table(tenant_id, db_id, 10),
+      state.invalidate_partition_table(org_id, db_id, 10),
       1,
       "the table handler must drop the scheme rooted at the changed table"
     );
-    assert!(!state.is_partitioned(tenant_id, db_id, "parts"));
+    assert!(!state.is_partitioned(org_id, db_id, "parts"));
   }
   state
     .create_hash_partition(root, 2)
     .map_err(|err| format!("partition scheme: {err}"))?;
-  assert_eq!(state.invalidate_partition_db(tenant_id, db_id), 1);
-  assert!(!state.is_partitioned(tenant_id, db_id, "parts"));
+  assert_eq!(state.invalidate_partition_db(org_id, db_id), 1);
+  assert!(!state.is_partitioned(org_id, db_id, "parts"));
   state
     .create_hash_partition(root, 2)
     .map_err(|err| format!("partition scheme: {err}"))?;
-  assert_eq!(state.invalidate_partition_tenant(tenant_id), 1);
+  assert_eq!(state.invalidate_partition_org(org_id), 1);
   state
     .create_hash_partition(root, 2)
     .map_err(|err| format!("partition scheme: {err}"))?;
   assert_eq!(state.clear_partition(), 1);
-  assert!(!state.is_partitioned(tenant_id, db_id, "parts"));
+  assert!(!state.is_partitioned(org_id, db_id, "parts"));
   Ok(())
 }
 

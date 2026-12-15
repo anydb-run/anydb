@@ -7,7 +7,7 @@
 use core::num::NonZeroU32;
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, RoleId, SchemaId, SqlType, TableId, TenantId, TierPolicy,
+  ColId, DatabaseId, IndexId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, FkAction, FkMatch, IndexKind, IndexMeta,
@@ -24,7 +24,7 @@ fn sample_table() -> TableMeta {
   let name = ColumnMeta::new(ColId::new(2), "name", SqlType::Text);
   let index = IndexMeta::new(IndexId::new(1), "orders_pkey", 16_401, vec![ColId::new(1)]);
   TableMeta {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(1),
     schema_id: SchemaId::new(1),
     table_id: TableId::new(1),

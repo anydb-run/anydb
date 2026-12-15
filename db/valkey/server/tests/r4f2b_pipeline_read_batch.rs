@@ -21,7 +21,7 @@ use hio::{
   current_net_core, spawn_local,
   tcp::TcpStream,
 };
-use support::snapshot::{DEFAULT_USER, MockAuthPlane, TENANT, snapshot};
+use support::snapshot::{DEFAULT_USER, MockAuthPlane, ORG, snapshot};
 
 /// Pipelined frames one batch absorbs before flushing, per [`SQUASH_FRAME_MAX`].
 const PIPELINE_CNT: usize = 64;
@@ -32,7 +32,7 @@ struct ServerHandle {
 }
 
 fn auth_default_nopass() -> MockAuthPlane {
-  let auth = support::snapshot::auth_plane(8).with_default_tenant(TENANT);
+  let auth = support::snapshot::auth_plane(8).with_default_org(ORG);
   let mut snap = snapshot(&[]);
   if let Some(role) = snap
     .role_li

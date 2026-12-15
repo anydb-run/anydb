@@ -27,8 +27,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       return Err(Error::CorruptMeta);
     }
     let total_chunk = len.div_ceil(STRING_CHUNK_BYTES);
-    let begin = chunk_start(self.tenant_id, self.phys_db.get(), meta.version);
-    let end = chunk_end(self.tenant_id, self.phys_db.get(), meta.version);
+    let begin = chunk_start(self.org_id, self.phys_db.get(), meta.version);
+    let end = chunk_end(self.org_id, self.phys_db.get(), meta.version);
     let pair_li = self
       .view_scan(
         view,
@@ -56,12 +56,12 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let last_idx = last / STRING_CHUNK_BYTES;
     let chunk_cnt = last_idx - first_idx + 1;
     let first_key = chunk_key(
-      self.tenant_id,
+      self.org_id,
       self.phys_db.get(),
       meta.version,
       u32::try_from(first_idx).map_err(|_| Error::TooLarge)?,
     );
-    let end = chunk_end(self.tenant_id, self.phys_db.get(), meta.version);
+    let end = chunk_end(self.org_id, self.phys_db.get(), meta.version);
     let pair_li = self
       .view_scan(
         view,
@@ -97,7 +97,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       return Err(Error::CorruptChunk);
     }
     let first_key = chunk_key(
-      self.tenant_id,
+      self.org_id,
       self.phys_db.get(),
       meta.version,
       u32::try_from(first_idx).map_err(|_| Error::TooLarge)?,

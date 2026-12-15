@@ -56,7 +56,7 @@ use anydb_fts::{GinConfig, GinDocKey, GinWriteKey, ShardedGin, TiKvGinStore};
 
 let gin = ShardedGin::new(GinConfig::new(1024, IndexId::new(7), None)).unwrap();
 let mut store = TiKvGinStore::new(&mut txn);
-let write = GinWriteKey::new(GinDocKey::new(tenant_id, db_id), now_ms);
+let write = GinWriteKey::new(GinDocKey::new(org_id, db_id), now_ms);
 let doc_id = gin
   .insert_text(&mut store, &allocator, write, &handle, "quick brown fox")
   .await?;
@@ -103,7 +103,7 @@ assert!(query.matches(&vector));
 
 The English configuration drops stop words but position counters still advance, so phrase gaps across stop words match PostgreSQL. Tokenization performs only ASCII case folding; multi-byte characters are preserved as raw bytes.
 
-The inverted index does not store an entire posting list in a single key. All rows share the `t{phys}_i{idx}{scope}` prefix; `ShardedGin::with_prefix` lets non-SQL engines switch to a `v{tenant}{db}V{ver}` logical prefix:
+The inverted index does not store an entire posting list in a single key. All rows share the `t{phys}_i{idx}{scope}` prefix; `ShardedGin::with_prefix` lets non-SQL engines switch to a `v{org}{db}V{ver}` logical prefix:
 
 - `\x00 || term || \x01 || u48 shard`: compressed shard; value is a `roaring::RoaringBitmap`, each shard holds at most `2^16` document offsets.
 - `\x02 || doc_id`: compact document-to-handle row; `\x03 || type || handle`: handle-to-document-number.
@@ -154,7 +154,7 @@ The `LEAKPROOF` barrier splits the policy predicate into two parts:
 
 User-supplied non-leakproof conditions are never evaluated before the policy predicate; `1 / (secret - 10)` cannot see rows hidden by the policy. `AND` is split term by term, and if any `OR` branch is non-leakproof, the entire `OR` stays local.
 
-The Mode A `_scope_id` predicate is always added to `using` and `check`, and sits below `BYPASSRLS`. Superusers can only cross rows within the same database, not across tenants.
+The Mode A `_scope_id` predicate is always added to `using` and `check`, and sits below `BYPASSRLS`. Superusers can only cross rows within the same database, not across orgs.
 
 The plan cache key `PlanCacheKey { role_id, bypass_rls, policy_version, mode_a_scope }` includes the effective role after resolving the view's security context, plus the Mode A scope baked into the predicate. A `SECURITY DEFINER` view matches policies as the owner role and explicitly carries the owner's `bypass_rls`/`is_owner` flags via `SecurityMode::definer`, so even a caller holding `BYPASSRLS` or table-owner identity cannot escalate privileges through the function; `SECURITY INVOKER` uses the caller's own flags.
 
@@ -174,19 +174,19 @@ The plan cache key `PlanCacheKey { role_id, bypass_rls, policy_version, mode_a_s
 The key for `SYS_NOTIFY_LOG` is:
 
 ```text
-t{10}_r {tenant_id} {database_id} {time_bucket} {start_ts} {seq}
+t{10}_r {org_id} {database_id} {time_bucket} {start_ts} {seq}
 ```
 
-All scans and GC runs start from the `(tenant_id, database_id)` prefix and are invisible across tenants. Time buckets are split every 60 seconds on TSO physical milliseconds; GC deletes only whole buckets and does not touch the current bucket.
+All scans and GC runs start from the `(org_id, database_id)` prefix and are invisible across orgs. Time buckets are split every 60 seconds on TSO physical milliseconds; GC deletes only whole buckets and does not touch the current bucket.
 
 ```rust
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_fts::notify::{MemNotifyLog, NotifyBuffer, commit_buffer};
 
 let mut log = MemNotifyLog::new();
 let mut buffer = NotifyBuffer::new();
 buffer.notify("orders", "created").unwrap();
-commit_buffer(&mut buffer, &mut log, TenantId(1), DatabaseId(2), 1 << 18).unwrap();
+commit_buffer(&mut buffer, &mut log, OrgId(1), DatabaseId(2), 1 << 18).unwrap();
 ```
 
 `NotifyHub` receives the startup `now_tso` at construction and begins subscribing from that timestamp without replaying earlier history. Each `poll` rescans from this watermark and deduplicates by persisted key: keys are sorted by `start_ts`, but transactions are visible in commit order. If key order were used as the watermark, late-committed long transactions would be permanently skipped. The dedup set is the price of this correctness; `advance_since_ts` advances the watermark to the GC-safe commit boundary and purges all keys below it, keeping the set size bounded under long-running subscriptions.
@@ -216,5 +216,5 @@ use anydb_fts::notify::{NotifyHub, ReadyTag, SessionId};
 
 - high-frequency-word intersection over 100k documents, cross-shard compressed merge via shard directories, phrase `<->` and distance `<N>`, tombstones and rebuild;
 - RLS permissive/strict combinations, default-deny, `42501` from `WITH CHECK`, ON CONFLICT/`MERGE` branch validation, `LEAKPROOF` barriers, Pattern A scoping and plan-cache keys;
-- notification deduplication, `SAVEPOINT` rollback, commit/rollback log writes, tenant and database isolation, no replay of startup history, late-committed transactions, cross-core frame handoff, sleeping-core wake, and `ReadyForQuery('I')` frame boundaries.
+- notification deduplication, `SAVEPOINT` rollback, commit/rollback log writes, org and database isolation, no replay of startup history, late-committed transactions, cross-core frame handoff, sleeping-core wake, and `ReadyForQuery('I')` frame boundaries.
 

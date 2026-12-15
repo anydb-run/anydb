@@ -154,7 +154,7 @@ async fn idle_in_transaction_timeout_is_fatal_25p03() {
 }
 
 #[hio::test]
-async fn tenant_ceiling_survives_a_zero_session_value() {
+async fn org_ceiling_survives_a_zero_session_value() {
   let config = cfg(false);
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
@@ -168,7 +168,7 @@ async fn tenant_ceiling_survives_a_zero_session_value() {
       .await
       .expect("login");
 
-    // Zero means "this layer did not set a value"; the tenant ceiling still
+    // Zero means "this layer did not set a value"; the org ceiling still
     // applies, so there is no global hard cap but also no way around it.
     client
       .query("SET statement_timeout = 0")

@@ -5,8 +5,8 @@ use core::num::NonZeroU32;
 use std::{cell::Cell, error, rc::Rc, time::Instant};
 
 use anydb_base::{
-  AdaptiveWindow, ColId, DatabaseId, IndexId, OwnedDatum, RoleId, SchemaId, SqlType, TableId,
-  TenantId, TierPolicy, TimeoutBudget,
+  AdaptiveWindow, ColId, DatabaseId, IndexId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType,
+  TableId, TierPolicy, TimeoutBudget,
 };
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta,
@@ -234,7 +234,7 @@ fn table_meta(include_col_li: Vec<ColId>) -> TableMeta {
   );
   idx.include_col_li = include_col_li;
   TableMeta {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(2),
     schema_id: SchemaId::new(3),
     table_id: TableId::new(4),
@@ -440,7 +440,7 @@ fn dag_covering_scan_merges_r5s2_overlay_without_base_lookup() -> TestResult {
     // Commit committed rows and seed mock coprocessor index snapshot.
     let mut writer = begin(&cluster, &counter).await?;
     let spec = IndexSpec::from_meta(
-      meta.tenant_id,
+      meta.org_id,
       meta.phys_table_id,
       meta.scope_id,
       &idx,

@@ -108,7 +108,7 @@ fn shared_flashback_restores_secondary_index() -> TestResult {
       .await?;
     assert_eq!(entry_li.len(), 1);
     let spec = IndexSpec::from_meta(
-      meta.tenant_id,
+      meta.org_id,
       meta.phys_table_id,
       meta.scope_id,
       index,

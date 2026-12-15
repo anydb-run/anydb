@@ -1,6 +1,6 @@
 //! Static PostgreSQL engine module registration.
 //!
-//! Every type below is a real protocol implementation: the tenant auth plane,
+//! Every type below is a real protocol implementation: the org auth plane,
 //! the owned inbound applier, the `pgoutput` sink, and the wire server that
 //! drives the embedded session. The descriptor performs no dispatch at runtime,
 //! so `app/embed` can register the module without a single placeholder.
@@ -11,7 +11,7 @@ use anydb_pg_repl::{PgOwnedReplSource, PgReplService, PgReplSink};
 use anydb_pg_server::PgHandler;
 
 use crate::{
-  EmbedReplBackend, EmbedSqlSession, PgTenantAuth, TikvOpener, cluster::EmbedClusterHook,
+  EmbedReplBackend, EmbedSqlSession, PgOrgAuth, TikvOpener, cluster::EmbedClusterHook,
   repl_sub::EmbedInboundSink,
 };
 
@@ -21,13 +21,13 @@ pub struct PgModule;
 
 impl EngineModuleSpi for PgModule {
   const KIND: EngineKind = EngineKind::Pg;
-  type Auth = PgTenantAuth;
+  type Auth = PgOrgAuth;
   type ReplSource = PgOwnedReplSource<EmbedInboundSink>;
   type ReplSink = PgReplSink<EmbedReplBackend>;
   type Server = PgHandler<
     EmbedSqlSession,
     PgReplService<EmbedReplBackend>,
-    PgTenantAuth,
+    PgOrgAuth,
     EmbedClusterHook,
     TikvOpener,
   >;

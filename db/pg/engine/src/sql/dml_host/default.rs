@@ -45,42 +45,43 @@ pub(crate) async fn prefetch_default_nextval_li<B: KvClient>(
   let engine = bridge.engine;
   let auth = bridge.auth;
   for name in nextval_name_li(expr) {
-    let resolved = {
-      let dir = engine.catalog.dir.borrow();
-      let qualified = name
-        .rsplit_once('.')
-        .map(|(schema, seq)| (schema.trim(), seq.trim()));
-      match qualified {
-        Some((schema_name, seq_name)) => dir
-          .schema(auth.tenant_id, auth.db_id, schema_name)
-          .and_then(|schema| {
-            dir
-              .sequence_in(auth.tenant_id, auth.db_id, schema.schema_id, seq_name)
-              .map(|entry| (schema.schema_id, entry.meta.name.to_string()))
-          }),
-        None => dir
-          .sequence_in(auth.tenant_id, auth.db_id, DEFAULT_SCHEMA_ID, &name)
-          .or_else(|| {
-            dir
-              .sequence_li(auth.tenant_id, auth.db_id)
-              .find(|entry| entry.meta.name.as_str().eq_ignore_ascii_case(&name))
-          })
-          .map(|entry| (entry.meta.schema_id, entry.meta.name.to_string())),
-      }
-    };
+    let resolved =
+      {
+        let dir = engine.catalog.dir.borrow();
+        let qualified = name
+          .rsplit_once('.')
+          .map(|(schema, seq)| (schema.trim(), seq.trim()));
+        match qualified {
+          Some((schema_name, seq_name)) => dir
+            .schema(auth.org_id, auth.db_id, schema_name)
+            .and_then(|schema| {
+              dir
+                .sequence_in(auth.org_id, auth.db_id, schema.schema_id, seq_name)
+                .map(|entry| (schema.schema_id, entry.meta.name.to_string()))
+            }),
+          None => dir
+            .sequence_in(auth.org_id, auth.db_id, DEFAULT_SCHEMA_ID, &name)
+            .or_else(|| {
+              dir
+                .sequence_li(auth.org_id, auth.db_id)
+                .find(|entry| entry.meta.name.as_str().eq_ignore_ascii_case(&name))
+            })
+            .map(|entry| (entry.meta.schema_id, entry.meta.name.to_string())),
+        }
+      };
     let Some((schema_id, seq_name)) = resolved else {
       continue;
     };
     let value = engine
       .alloc_sequence_nextval_for(
         &bridge.sequence,
-        (auth.tenant_id, auth.db_id, schema_id, &seq_name),
+        (auth.org_id, auth.db_id, schema_id, &seq_name),
         bridge.budget,
       )
       .await
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
     bridge.sequence.borrow_mut().push_allocated(
-      auth.tenant_id,
+      auth.org_id,
       auth.db_id,
       schema_id,
       &seq_name,

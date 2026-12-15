@@ -8,7 +8,7 @@
 
 use anydb_base::{ColId, RoleId, SchemaId, SqlType, TableId, TierPolicy};
 use anydb_catalog::{ColumnMeta, ReplicaIdentity, TableMeta};
-use anydb_plan::{OFFLINE_DB_ID, OFFLINE_TENANT_ID, SysCatalogProvider, TableSnapshot};
+use anydb_plan::{OFFLINE_DB_ID, OFFLINE_ORG_ID, SysCatalogProvider, TableSnapshot};
 use anydb_sql_dialect::SysViewProviderSpi;
 
 use crate::{
@@ -55,7 +55,7 @@ fn snapshot(view_id: u32, name: &'static str, col_li: &[ColumnSpec]) -> Option<T
   }
   let table_id = TableId::new(VIRTUAL_TABLE_BASE + u64::from(view_id));
   let meta = TableMeta {
-    tenant_id: OFFLINE_TENANT_ID,
+    org_id: OFFLINE_ORG_ID,
     db_id: OFFLINE_DB_ID,
     schema_id: SchemaId::new(SYSTEM_SCHEMA_ID),
     table_id,

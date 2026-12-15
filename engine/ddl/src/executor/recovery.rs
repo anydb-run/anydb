@@ -115,7 +115,7 @@ impl<B: KvClient> DdlExecutor<B> {
     };
     let Some(meta) = load_table(
       self.backend(),
-      job.tenant_id,
+      job.org_id,
       job.db_id,
       job.schema_id,
       job.table_id,
@@ -126,7 +126,7 @@ impl<B: KvClient> DdlExecutor<B> {
       self.fail_job(&job, lease, budget).await?;
       return Ok(false);
     };
-    if meta.tenant_id.get() != job.tenant_id
+    if meta.org_id.get() != job.org_id
       || meta.db_id.get() != job.db_id
       || meta.schema_id.get() != job.schema_id
       || meta.table_id.get() != job.table_id

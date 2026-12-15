@@ -4,7 +4,7 @@
 
 # AnyDB
 
-AnyDB is a distributed, multi-protocol database written entirely in Rust. Built on the [TiKV](https://github.com/tikv/tikv) key-value store and lock-free per-core scheduling, it currently delivers PostgreSQL (PG) and Valkey (Redis) as the main line, while continuously hardening the shared tenant, catalog, transaction, index, and garbage-collection foundation. MariaDB (MySQL) and Oracle (IvorySQL) keep their implementations and tests but are disabled by default and moved to the roadmap.
+AnyDB is a distributed, multi-protocol database written entirely in Rust. Built on the [TiKV](https://github.com/tikv/tikv) key-value store and lock-free per-core scheduling, it currently delivers PostgreSQL (PG) and Valkey (Redis) as the main line, while continuously hardening the shared org, catalog, transaction, index, and garbage-collection foundation. MariaDB (MySQL) and Oracle (IvorySQL) keep their implementations and tests but are disabled by default and moved to the roadmap.
 
 It consolidates multiple protocols onto a single distributed storage, multi-tenancy, and metering foundation, eliminating the need to maintain separate clusters for different engines. It also supports smooth horizontal scaling up to the tens-of-millions scale and can host millions of idle connections.
 
@@ -42,10 +42,10 @@ By ingesting each protocol's native replication stream, AnyDB can synchronize da
 
 ## Multi-Tenancy and Governance
 
-- Tenant and database isolation: supports `u64` tenant identifiers and `u64` database identifiers. An idle tenant consumes only about 1 KB of metadata and is not allocated dedicated threads or empty Regions.
+- Org and database isolation: supports `u64` org identifiers and `u64` database identifiers. An idle org consumes only about 1 KB of metadata and is not allocated dedicated threads or empty Regions.
 - Connection scheduling and dehydration: implements per-core pinning and lock-free network event loops using [hio](https://crates.io/crates/hio). Idle connection state can be dehydrated and parked to keep the memory floor under control.
-- Four-level timeout governance: the smallest nonzero value across the tenant, database, user, and session levels is used as the timeout limit, providing uniform constraints on slow queries and long-running transactions.
-- Usage metering and cost allocation: provides real-time statistics on reads and writes, compute, and storage usage by tenant, database, and user, making it easy to build a multi-tenant billing system.
+- Four-level timeout governance: the smallest nonzero value across the org, database, user, and session levels is used as the timeout limit, providing uniform constraints on slow queries and long-running transactions.
+- Usage metering and cost allocation: provides real-time statistics on reads and writes, compute, and storage usage by org, database, and user, making it easy to build a multi-org billing system.
 
 ## Massive-Scale Containers and Chinese Word Segmentation
 
@@ -114,7 +114,7 @@ auto_create_keyspace: true
 worker_core_cnt: 4
 plain_listen: 127.0.0.1:5432
 admin_listen: 127.0.0.1:9187
-default_tenant_timeout: 0
+default_org_timeout: 0
 tls_mode: allow
 tikv:
   pd_endpoint_li: 127.0.0.1:2379
@@ -125,7 +125,7 @@ tikv:
 - `worker_core_cnt`: number of worker cores. One additional infrastructure core is automatically allocated for CDC and GC.
 - `plain_listen`: listening address for plaintext services.
 - `admin_listen`: listening address for the administration interface and monitoring metrics.
-- `default_tenant_timeout`: default timeout template for newly created tenants, in milliseconds (`0` means no limit).
+- `default_org_timeout`: default timeout template for newly created orgs, in milliseconds (`0` means no limit).
 - `tls_mode`: transport security mode; supports `disabled`, `allow`, and `require`.
 - `tikv.pd_endpoint_li`: comma-separated list of PD node addresses.
 

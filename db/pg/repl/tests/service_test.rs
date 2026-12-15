@@ -3,9 +3,7 @@
 use core::cell::RefCell;
 use std::rc::Rc;
 
-use anydb_base::{
-  DatabaseId, EngineKind, RoleId, RoleScope, TenantId, TimeoutBudget, TimeoutCeiling,
-};
+use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::TableMeta;
 use anydb_engine_spi::SessionIdentity;
 use anydb_pg_proto::{PgOutputVersion, ReplHandlerSpi, ReplMsg, ReplOutcome, ReplStreamSpi};
@@ -169,15 +167,15 @@ impl ReplBackend for MockBackend {
 }
 
 fn config() -> ReplConfig {
-  ReplConfig::new(TenantId::new(1), DatabaseId::new(1), "app")
+  ReplConfig::new(OrgId::new(1), DatabaseId::new(1), "app")
 }
 
 fn session(can_replicate: bool) -> SessionIdentity {
   SessionIdentity {
     user_id: None,
     engine: EngineKind::Pg,
-    tenant_id: TenantId::new(1),
-    tenant_name: "tenant".into(),
+    org_id: OrgId::new(1),
+    org_name: "org".into(),
     db_id: DatabaseId::new(1),
     db_name: "app".into(),
     role_id: RoleId::new(1),
@@ -186,7 +184,7 @@ fn session(can_replicate: bool) -> SessionIdentity {
     is_superuser: can_replicate,
     can_replicate,
     require_tls: false,
-    tenant_ceiling: TimeoutCeiling::default(),
+    org_ceiling: TimeoutCeiling::default(),
     db_ceiling: TimeoutCeiling::default(),
     role_ceiling: TimeoutCeiling::default(),
   }

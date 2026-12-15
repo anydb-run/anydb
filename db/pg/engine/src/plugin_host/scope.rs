@@ -1,6 +1,6 @@
 //! Database scope generation tracking, GUC sync and scope teardown.
 
-use anydb_base::{DatabaseId, SchemaId, TenantId};
+use anydb_base::{DatabaseId, OrgId, SchemaId};
 #[cfg(feature = "pg_abi")]
 use anydb_pg_abi::AbiScope;
 #[cfg(feature = "pg_abi")]
@@ -15,36 +15,36 @@ use anydb_plugin_spi::{PluginRegistry, PluginScope, PluginUndoOp, normalize_ext_
 use super::{EmbedPluginHost, PersistedCFunc, PersistedExtension};
 
 impl EmbedPluginHost {
-  /// Active database generation currently recorded for `(tenant_id, db_id)`.
+  /// Active database generation currently recorded for `(org_id, db_id)`.
   #[inline]
-  pub(crate) fn db_gen(&self, tenant_id: TenantId, db_id: DatabaseId) -> u64 {
+  pub(crate) fn db_gen(&self, org_id: OrgId, db_id: DatabaseId) -> u64 {
     self
       .db_gen_map
       .borrow()
-      .get(&(tenant_id, db_id))
+      .get(&(org_id, db_id))
       .copied()
       .unwrap_or(0)
   }
 
-  /// Updates the active database generation tracked for `(tenant_id, db_id)`.
-  pub(crate) fn set_db_gen(&self, tenant_id: TenantId, db_id: DatabaseId, db_gen: u64) {
+  /// Updates the active database generation tracked for `(org_id, db_id)`.
+  pub(crate) fn set_db_gen(&self, org_id: OrgId, db_id: DatabaseId, db_gen: u64) {
     let mut map = self.db_gen_map.borrow_mut();
     if db_gen == 0 {
-      map.remove(&(tenant_id, db_id));
+      map.remove(&(org_id, db_id));
     } else {
-      map.insert((tenant_id, db_id), db_gen);
+      map.insert((org_id, db_id), db_gen);
     }
   }
 
   /// Removes a trimmed database generation entry.
-  pub(crate) fn clear_db_gen(&self, tenant_id: TenantId, db_id: DatabaseId) {
-    self.db_gen_map.borrow_mut().remove(&(tenant_id, db_id));
+  pub(crate) fn clear_db_gen(&self, org_id: OrgId, db_id: DatabaseId) {
+    self.db_gen_map.borrow_mut().remove(&(org_id, db_id));
   }
 
-  /// Builds the [`PluginScope`] carrying the current generation of `(tenant_id, db_id)`.
+  /// Builds the [`PluginScope`] carrying the current generation of `(org_id, db_id)`.
   #[inline]
-  pub(crate) fn scope_of(&self, tenant_id: TenantId, db_id: DatabaseId) -> PluginScope {
-    PluginScope::with_gen(tenant_id, db_id, self.db_gen(tenant_id, db_id))
+  pub(crate) fn scope_of(&self, org_id: OrgId, db_id: DatabaseId) -> PluginScope {
+    PluginScope::with_gen(org_id, db_id, self.db_gen(org_id, db_id))
   }
 
   /// Records the caller's active [`PluginScope`] for scope-less ABI GUC syncs.
@@ -89,11 +89,11 @@ impl EmbedPluginHost {
   /// database still has the same extension installed.
   pub(crate) fn drop_db_state(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     registry: &mut PluginRegistry,
   ) {
-    self.clear_db_scope_all(tenant_id, db_id, registry);
+    self.clear_db_scope_all(org_id, db_id, registry);
   }
 
   /// Clears every extension and C-function record cached for one database.
@@ -102,11 +102,11 @@ impl EmbedPluginHost {
   /// expressed as infallible undo operations.
   pub(crate) fn clear_db_ext_scope(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     registry: &mut PluginRegistry,
   ) {
-    self.clear_db_scope_all(tenant_id, db_id, registry);
+    self.clear_db_scope_all(org_id, db_id, registry);
   }
 
   /// Releases registry, C-ABI and built-in runtime state for `scope` when no
@@ -142,15 +142,15 @@ impl EmbedPluginHost {
     clear_uuid_v1_scope(scope);
   }
 
-  /// Releases all generations of `(tenant_id, db_id)` across `state_map`,
+  /// Releases all generations of `(org_id, db_id)` across `state_map`,
   /// `PluginRegistry`, `PgAbiHost` and built-in per-scope state.
   fn clear_db_scope_all(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     registry: &mut PluginRegistry,
   ) {
-    let target = PluginScope::new(tenant_id, db_id);
+    let target = PluginScope::new(org_id, db_id);
     let removed_li: Vec<(PluginScope, super::EmbedDbState)> = {
       let mut state_map = self.state_map.borrow_mut();
       let drop_key_li: Vec<PluginScope> = state_map
@@ -177,25 +177,25 @@ impl EmbedPluginHost {
     }
     // Remove registry scopes before unloading C-ABI libraries so dropped
     // `PluginFuncDef` closures release their `Rc<PgSharedLib>` handles first.
-    let _ = registry.remove_db_scope_li(tenant_id, db_id);
+    let _ = registry.remove_db_scope_li(org_id, db_id);
     #[cfg(feature = "pg_abi")]
     {
-      self.abi.borrow_mut().unload_db(tenant_id, db_id);
+      self.abi.borrow_mut().unload_db(org_id, db_id);
     }
     #[cfg(feature = "uuid_ossp")]
-    clear_uuid_v1_db(tenant_id, db_id);
+    clear_uuid_v1_db(org_id, db_id);
   }
 
   /// Clears every runtime record a failed restore could have created for a scope.
   pub(super) fn reset_db_ext_scope(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     ext_li: &[(SchemaId, u64, PersistedExtension)],
     c_li: &[(SchemaId, u64, PersistedCFunc)],
     registry: &mut PluginRegistry,
   ) {
-    let scope = self.scope_of(tenant_id, db_id);
+    let scope = self.scope_of(org_id, db_id);
     self.state_map.borrow_mut().remove(&scope);
     for (_, _, cf) in c_li {
       registry.remove_func_in(scope, &cf.name, &cf.arg_ty_li, false);

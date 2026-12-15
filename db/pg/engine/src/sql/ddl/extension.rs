@@ -33,7 +33,7 @@ pub(super) async fn install_builtin_scope<B: KvClient>(
     txn: plugin_txn,
     budget,
   } = plugin;
-  let scope = engine.plugin_scope(auth.tenant_id, auth.db_id);
+  let scope = engine.plugin_scope(auth.org_id, auth.db_id);
   let mut local_delta = PluginDelta::new(scope);
   let mark = plugin_txn.map(|state| state.borrow().savepoint());
   let mut host = LocalPluginCallCtx::new(None, None).with_scope(scope);
@@ -116,7 +116,7 @@ pub(super) fn record_installed_scope<B: KvClient>(
   ext: InstalledExtension,
   plugin_txn: Option<&Rc<RefCell<PluginTxnState>>>,
 ) -> PgResult<()> {
-  let scope = engine.plugin_scope(auth.tenant_id, auth.db_id);
+  let scope = engine.plugin_scope(auth.org_id, auth.db_id);
   let key = normalize_ext_name(&ext.name);
   engine
     .plugin
@@ -142,11 +142,11 @@ pub(super) fn record_c_func_meta_scope<B: KvClient>(
   object_id: u64,
 ) {
   if let Some(state_rc) = plugin_txn {
-    let scope = engine.plugin_scope(auth.tenant_id, auth.db_id);
+    let scope = engine.plugin_scope(auth.org_id, auth.db_id);
     let prev = engine
       .plugin
       .host
-      .c_func_meta_of(auth.tenant_id, auth.db_id, name);
+      .c_func_meta_of(auth.org_id, auth.db_id, name);
     state_rc.borrow_mut().push(DbUndoOp::CFuncMeta {
       scope,
       name: name.to_ascii_lowercase(),
@@ -157,7 +157,7 @@ pub(super) fn record_c_func_meta_scope<B: KvClient>(
   engine
     .plugin
     .host
-    .record_c_func_meta(auth.tenant_id, auth.db_id, name, schema_id, object_id);
+    .record_c_func_meta(auth.org_id, auth.db_id, name, schema_id, object_id);
 }
 
 /// Commits one extension record before any in-memory registry mutation.
@@ -175,12 +175,12 @@ pub(super) async fn persist_extension_record<B: KvClient>(
   let existing = engine
     .plugin
     .host
-    .ext_meta_of(auth.tenant_id, auth.db_id, &ext.name);
+    .ext_meta_of(auth.org_id, auth.db_id, &ext.name);
   let object_id = match existing {
     Some((_, object_id)) => object_id,
     None => u64::from(
       engine
-        .alloc_oid(auth.tenant_id, auth.db_id, budget)
+        .alloc_oid(auth.org_id, auth.db_id, budget)
         .await
         .map_err(store_diag)?,
     ),
@@ -190,17 +190,17 @@ pub(super) async fn persist_extension_record<B: KvClient>(
       engine
         .plugin
         .host
-        .ext_record_of(auth.tenant_id, auth.db_id, &ext.name)
+        .ext_record_of(auth.org_id, auth.db_id, &ext.name)
         .map(|record| (prev_schema, prev_object, record))
     });
     state_rc.borrow_mut().push(DbUndoOp::Ext {
-      scope: engine.plugin_scope(auth.tenant_id, auth.db_id),
+      scope: engine.plugin_scope(auth.org_id, auth.db_id),
       name: normalize_ext_name(&ext.name),
       prev,
       next: Some((schema_id, object_id)),
     });
   }
-  let obj = catalog_store::extension_object(auth.tenant_id, auth.db_id, schema_id, object_id, ext);
+  let obj = catalog_store::extension_object(auth.org_id, auth.db_id, schema_id, object_id, ext);
   match existing {
     Some((old_schema, _)) if old_schema != schema_id => {
       engine
@@ -222,18 +222,18 @@ pub(super) async fn persist_extension_record<B: KvClient>(
   engine
     .plugin
     .host
-    .record_ext_meta(auth.tenant_id, auth.db_id, &ext.name, schema_id, object_id);
+    .record_ext_meta(auth.org_id, auth.db_id, &ext.name, schema_id, object_id);
   engine
     .plugin
     .host
-    .record_ext_record(auth.tenant_id, auth.db_id, ext);
+    .record_ext_record(auth.org_id, auth.db_id, ext);
   Ok(())
 }
 
 /// Whether one database installed `name`, consulting the live catalog when
 /// the per-core cache has not observed the installation yet.
 ///
-/// The check is always scoped to `(auth.tenant_id, auth.db_id)`; another
+/// The check is always scoped to `(auth.org_id, auth.db_id)`; another
 /// database's installation must never satisfy a dependency of this one.
 pub(super) async fn extension_installed_in_db<B: KvClient>(
   engine: &EngineCtx<B>,
@@ -244,18 +244,13 @@ pub(super) async fn extension_installed_in_db<B: KvClient>(
   if engine
     .plugin
     .host
-    .is_ext_installed(auth.tenant_id, auth.db_id, name)
+    .is_ext_installed(auth.org_id, auth.db_id, name)
   {
     return Ok(true);
   }
   Ok(
     pinned(|| {
-      catalog_store::live_extension_name_db_li(
-        &engine.catalog.kv,
-        auth.tenant_id,
-        auth.db_id,
-        budget,
-      )
+      catalog_store::live_extension_name_db_li(&engine.catalog.kv, auth.org_id, auth.db_id, budget)
     })
     .await
     .map_err(store_diag)?
@@ -340,12 +335,12 @@ pub(super) async fn exec_create_extension<B: KvClient>(args: ExtCreateReq<'_, B>
     let local_exists = engine
       .plugin
       .host
-      .is_ext_installed(auth.tenant_id, auth.db_id, &name);
+      .is_ext_installed(auth.org_id, auth.db_id, &name);
     let live_exists = !local_exists
       && pinned(|| {
         catalog_store::live_extension_name_db_li(
           &engine.catalog.kv,
-          auth.tenant_id,
+          auth.org_id,
           auth.db_id,
           budget,
         )
@@ -420,7 +415,7 @@ pub(super) async fn exec_create_extension<B: KvClient>(args: ExtCreateReq<'_, B>
       txn
     } else {
       owned_txn = Rc::new(RefCell::new(PluginTxnState::new(
-        engine.plugin_scope(auth.tenant_id, auth.db_id),
+        engine.plugin_scope(auth.org_id, auth.db_id),
       )));
       &owned_txn
     };
@@ -428,12 +423,12 @@ pub(super) async fn exec_create_extension<B: KvClient>(args: ExtCreateReq<'_, B>
       let local_exists = engine
         .plugin
         .host
-        .is_ext_installed(auth.tenant_id, auth.db_id, &name);
+        .is_ext_installed(auth.org_id, auth.db_id, &name);
       let live_exists = !local_exists
         && pinned(|| {
           catalog_store::live_extension_name_db_li(
             &engine.catalog.kv,
-            auth.tenant_id,
+            auth.org_id,
             auth.db_id,
             budget,
           )
@@ -490,7 +485,7 @@ pub(super) async fn exec_create_extension<B: KvClient>(args: ExtCreateReq<'_, B>
       };
       // Run the install script first: if it fails no `SYS_META_EXT` row exists,
       // so the extension never appears installed without its objects.
-      let scope = engine.plugin_scope(auth.tenant_id, auth.db_id);
+      let scope = engine.plugin_scope(auth.org_id, auth.db_id);
       let needs_script = !engine.plugin.reg.borrow().is_installed_in(scope, &name);
       let before_func_li = needs_script.then(|| {
         engine

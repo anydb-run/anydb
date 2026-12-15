@@ -10,11 +10,11 @@ mod support;
 
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, EngineKind, TenantId, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{DatabaseId, EngineKind, OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::Catalog;
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_kv_mock::MockTiKvClient;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgTenantAuth};
+use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgOrgAuth};
 use anydb_runtime::{AnyDbConfig, Error};
 use hio::{MockRuntime, join};
 use hio_sync::AbortSource;
@@ -23,7 +23,7 @@ use support::SimEngine;
 
 type TestResult = Result<(), String>;
 
-const TENANT: &str = "rev07f3e3_acl_cas";
+const ORG: &str = "rev07f3e3_acl_cas";
 
 const _: () = {
   let _ = pl_sql::cell_str;
@@ -102,16 +102,16 @@ fn update_raw_with_retry_replays_a_transient_conflict() -> TestResult {
   })
 }
 
-async fn login(auth: &PgTenantAuth<MockTiKvClient>, role: &str) -> Result<SessionIdentity, String> {
+async fn login(auth: &PgOrgAuth<MockTiKvClient>, role: &str) -> Result<SessionIdentity, String> {
   let abort = AbortSource::new();
   let req = EngineLoginReq {
     engine: EngineKind::Pg,
     role_name: role,
     database_name: "main_db",
-    tenant_hint: Some(TENANT),
+    org_hint: Some(ORG),
     sni_host: None,
     is_tls: false,
-    default_tenant: Some(TENANT),
+    default_org: Some(ORG),
   };
   auth
     .resolve_auth(&req, TimeoutBudget::empty(), &abort.token())
@@ -125,11 +125,11 @@ fn concurrent_grants_keep_every_grantee_in_one_table_record() -> TestResult {
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default()).map_err(|e| e.to_string())?);
-    let (tenant, db, ..) = engine
-      .seed(TENANT, "main_db", "admin", TimeoutCeiling::default())
+    let (org, db, ..) = engine
+      .seed(ORG, "main_db", "admin", TimeoutCeiling::default())
       .await
       .map_err(|e| e.to_string())?;
-    let auth = PgTenantAuth::new(Rc::clone(&engine), 0, Some(TENANT)).map_err(|e| e.to_string())?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(ORG)).map_err(|e| e.to_string())?;
     let admin_id = login(&auth, "admin").await?;
     let mut admin = EmbedSqlSession::new(Rc::clone(&engine), admin_id.clone());
     exec_all(
@@ -154,9 +154,9 @@ fn concurrent_grants_keep_every_grantee_in_one_table_record() -> TestResult {
     b?;
 
     // A cold reload rebuilds both grants from the single merged record.
-    engine.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
+    engine.mark_db_stale(org.org_id, db.db_id, 0, None);
     engine
-      .ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
       .await
       .map_err(|e| e.to_string())?;
     // `GRANT` enabled strict ACL enforcement, so each grantee keeps exactly
@@ -193,12 +193,12 @@ fn sibling_core(
 /// Reloads one database so the next statement reads the committed ACL record.
 async fn reload(
   engine: &EngineCtx<MockTiKvClient>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
 ) -> TestResult {
-  engine.mark_db_stale(tenant_id, db_id, 0, None);
+  engine.mark_db_stale(org_id, db_id, 0, None);
   engine
-    .ensure_db_loaded(tenant_id, db_id, TimeoutBudget::empty())
+    .ensure_db_loaded(org_id, db_id, TimeoutBudget::empty())
     .await
     .map_err(|err| err.to_string())?;
   Ok(())
@@ -210,12 +210,11 @@ fn concurrent_same_role_grants_compose_both_privileges() -> TestResult {
   rt.block_on(async {
     let cfg = AnyDbConfig::default();
     let engine_a = Rc::new(support::mock_engine(&cfg).map_err(|e| e.to_string())?);
-    let (tenant, db, ..) = engine_a
-      .seed(TENANT, "main_db", "admin", TimeoutCeiling::default())
+    let (org, db, ..) = engine_a
+      .seed(ORG, "main_db", "admin", TimeoutCeiling::default())
       .await
       .map_err(|e| e.to_string())?;
-    let auth_a =
-      PgTenantAuth::new(Rc::clone(&engine_a), 0, Some(TENANT)).map_err(|e| e.to_string())?;
+    let auth_a = PgOrgAuth::new(Rc::clone(&engine_a), 0, Some(ORG)).map_err(|e| e.to_string())?;
     let mut admin_a = EmbedSqlSession::new(Rc::clone(&engine_a), login(&auth_a, "admin").await?);
     exec_all(
       &mut admin_a,
@@ -228,8 +227,7 @@ fn concurrent_same_role_grants_compose_both_privileges() -> TestResult {
     )
     .await?;
     let engine_b = sibling_core(&engine_a, &cfg)?;
-    let auth_b =
-      PgTenantAuth::new(Rc::clone(&engine_b), 0, Some(TENANT)).map_err(|e| e.to_string())?;
+    let auth_b = PgOrgAuth::new(Rc::clone(&engine_b), 0, Some(ORG)).map_err(|e| e.to_string())?;
     let mut admin_b = EmbedSqlSession::new(Rc::clone(&engine_b), login(&auth_b, "admin").await?);
     // Every core keeps its own ACL cache, so the second statement plans from a
     // bitmap that misses the first one. The persisted delta must compose with
@@ -242,7 +240,7 @@ fn concurrent_same_role_grants_compose_both_privileges() -> TestResult {
     left?;
     right?;
 
-    reload(engine_a.as_ref(), tenant.tenant_id, db.db_id).await?;
+    reload(engine_a.as_ref(), org.org_id, db.db_id).await?;
     let shared_id = login(&auth_a, "shared_r").await?;
     let mut shared = EmbedSqlSession::new(Rc::clone(&engine_a), shared_id);
     exec_all(&mut shared, "SELECT * FROM share_t").await?;
@@ -257,12 +255,11 @@ fn concurrent_grant_and_revoke_keep_the_surviving_bits() -> TestResult {
   rt.block_on(async {
     let cfg = AnyDbConfig::default();
     let engine_a = Rc::new(support::mock_engine(&cfg).map_err(|e| e.to_string())?);
-    let (tenant, db, ..) = engine_a
-      .seed(TENANT, "main_db", "admin", TimeoutCeiling::default())
+    let (org, db, ..) = engine_a
+      .seed(ORG, "main_db", "admin", TimeoutCeiling::default())
       .await
       .map_err(|e| e.to_string())?;
-    let auth_a =
-      PgTenantAuth::new(Rc::clone(&engine_a), 0, Some(TENANT)).map_err(|e| e.to_string())?;
+    let auth_a = PgOrgAuth::new(Rc::clone(&engine_a), 0, Some(ORG)).map_err(|e| e.to_string())?;
     let mut admin_a = EmbedSqlSession::new(Rc::clone(&engine_a), login(&auth_a, "admin").await?);
     exec_all(
       &mut admin_a,
@@ -276,8 +273,7 @@ fn concurrent_grant_and_revoke_keep_the_surviving_bits() -> TestResult {
     )
     .await?;
     let engine_b = sibling_core(&engine_a, &cfg)?;
-    let auth_b =
-      PgTenantAuth::new(Rc::clone(&engine_b), 0, Some(TENANT)).map_err(|e| e.to_string())?;
+    let auth_b = PgOrgAuth::new(Rc::clone(&engine_b), 0, Some(ORG)).map_err(|e| e.to_string())?;
     let mut admin_b = EmbedSqlSession::new(Rc::clone(&engine_b), login(&auth_b, "admin").await?);
     let (left, right) = join(
       exec_all(&mut admin_a, "GRANT INSERT ON rw_t TO rw_r"),
@@ -287,7 +283,7 @@ fn concurrent_grant_and_revoke_keep_the_surviving_bits() -> TestResult {
     left?;
     right?;
 
-    reload(engine_a.as_ref(), tenant.tenant_id, db.db_id).await?;
+    reload(engine_a.as_ref(), org.org_id, db.db_id).await?;
     let rw_id = login(&auth_a, "rw_r").await?;
     let mut rw = EmbedSqlSession::new(Rc::clone(&engine_a), rw_id);
     exec_all(&mut rw, "INSERT INTO rw_t VALUES (1)").await?;

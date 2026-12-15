@@ -1,7 +1,7 @@
 //! Acceptance tests for r5c4 (part 2):
 //! - Cross-node role/DB/startup-role revocation
 //! - Drop and recreate database generation fencing
-//! - Bounded dual-limit (entry count + byte count) `tenant_cache` eviction & reconnect
+//! - Bounded dual-limit (entry count + byte count) `org_cache` eviction & reconnect
 
 mod support;
 
@@ -12,7 +12,7 @@ use anydb_cdc::{InvalidationKey, WatchEvent, WatchPayload};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_kv::KvClient;
 use anydb_pg_engine::{
-  EmbedSqlSession, PgTenantAuth, QueryOutcome, RuntimeInvalidation, auth::auth_lookup,
+  EmbedSqlSession, PgOrgAuth, QueryOutcome, RuntimeInvalidation, auth::auth_lookup,
 };
 use anydb_pg_err::PgDiag;
 use anydb_pg_proto::{AuthLookup, SqlSessionSpi};
@@ -47,10 +47,10 @@ async fn exec<B: KvClient>(session: &mut EmbedSqlSession<B>, query: &str) -> Tes
 }
 
 async fn login_with<B: KvClient>(
-  auth: &PgTenantAuth<B>,
+  auth: &PgOrgAuth<B>,
   role: &str,
   database: &str,
-  tenant: &str,
+  org: &str,
 ) -> Result<AuthLookup, anydb_base::Error> {
   let abort = AbortSource::new();
   let token = abort.token();
@@ -60,10 +60,10 @@ async fn login_with<B: KvClient>(
         engine: EngineKind::Pg,
         role_name: role,
         database_name: database,
-        tenant_hint: Some(tenant),
+        org_hint: Some(org),
         sni_host: None,
         is_tls: false,
-        default_tenant: Some(tenant),
+        default_org: Some(org),
       },
       TimeoutBudget::empty(),
       &token,
@@ -112,12 +112,12 @@ fn cross_node_revoke_updates_auth_across_sys_and_pg_domains() -> TestResult {
     let cfg = AnyDbConfig::default();
     let mut instance = support::new_instance(cfg.clone()).await?;
     let node_a = instance.engine_handle();
-    let (tenant, db, role) = node_a
+    let (org, db, role) = node_a
       .seed("rev_t", "rev_db", "rev_admin", TimeoutCeiling::default())
       .await?;
     let mut admin_a = EmbedSqlSession::new(
       Rc::clone(&node_a),
-      auth_lookup(tenant.clone(), db.clone(), role).identity,
+      auth_lookup(org.clone(), db.clone(), role).identity,
     );
     exec(
       &mut admin_a,
@@ -136,13 +136,13 @@ fn cross_node_revoke_updates_auth_across_sys_and_pg_domains() -> TestResult {
     let _ = drain_after_commit(&mut instance).await?;
 
     let node_b = Rc::new(node_a.clone_core(&cfg)?);
-    let auth_b = PgTenantAuth::new(Rc::clone(&node_b), 1, Some("rev_t"))?;
+    let auth_b = PgOrgAuth::new(Rc::clone(&node_b), 1, Some("rev_t"))?;
 
     // Warm `_sys`, `_pg` DB auth, and startup role entries on node B.
     let _ = login_with(&auth_b, "u_member", "rev_db", "rev_t").await?;
     let _ = login_with(&auth_b, "u_direct", "rev_db", "rev_t").await?;
     let _ = login_with(&auth_b, "u_startup", "rev_db", "rev_t").await?;
-    let before = node_b.tenant_cache_stat();
+    let before = node_b.org_cache_stat();
     assert!(before.sys_entry_cnt >= 1);
     assert!(before.pg_entry_cnt >= 1);
 
@@ -152,7 +152,7 @@ fn cross_node_revoke_updates_auth_across_sys_and_pg_domains() -> TestResult {
     for (_, ev) in drain_after_commit(&mut instance).await? {
       let _ = node_b.apply_invalidation(ev);
     }
-    let after_sys = node_b.tenant_cache_stat();
+    let after_sys = node_b.org_cache_stat();
     assert_eq!(after_sys.sys_entry_cnt, 0);
     assert!(
       after_sys.pg_entry_cnt >= 1,
@@ -164,7 +164,11 @@ fn cross_node_revoke_updates_auth_across_sys_and_pg_domains() -> TestResult {
     assert_eq!(err.sqlstate(), "28000");
 
     // Case 2: `_pg` database CONNECT revoke on node A denies `u_direct` on node B.
-    exec(&mut admin_a, "REVOKE CONNECT ON DATABASE rev_db FROM u_direct;").await?;
+    exec(
+      &mut admin_a,
+      "REVOKE CONNECT ON DATABASE rev_db FROM u_direct;",
+    )
+    .await?;
     for (_, ev) in drain_after_commit(&mut instance).await? {
       let _ = node_b.apply_invalidation(ev);
     }
@@ -202,22 +206,22 @@ fn drop_recreate_database_updates_pg_generation_and_blocks_stale_drop() -> TestR
     let cfg = AnyDbConfig::default();
     let mut instance = support::new_instance(cfg.clone()).await?;
     let node_a = instance.engine_handle();
-    let (tenant, db, admin_role) = node_a
+    let (org, db, admin_role) = node_a
       .seed("dr_t", "dr_main", "dr_admin", TimeoutCeiling::default())
       .await?;
     let mut admin_a = EmbedSqlSession::new(
       Rc::clone(&node_a),
-      auth_lookup(tenant.clone(), db, admin_role).identity,
+      auth_lookup(org.clone(), db, admin_role).identity,
     );
     exec(&mut admin_a, "CREATE DATABASE site_db;").await?;
     let _ = drain_after_commit(&mut instance).await?;
 
     let node_b = Rc::new(node_a.clone_core(&cfg)?);
-    let auth_b = PgTenantAuth::new(Rc::clone(&node_b), 1, Some("dr_t"))?;
+    let auth_b = PgOrgAuth::new(Rc::clone(&node_b), 1, Some("dr_t"))?;
 
     let first_lookup = login_with(&auth_b, "dr_admin", "site_db", "dr_t").await?;
     let site_db_id = first_lookup.identity.db_id;
-    let sys_before = node_b.tenant_cache_stat().sys_entry_cnt;
+    let sys_before = node_b.org_cache_stat().sys_entry_cnt;
 
     // Drop and recreate under the same name (reuses deterministic DatabaseId),
     // then disable connections on the new generation.
@@ -239,7 +243,7 @@ fn drop_recreate_database_updates_pg_generation_and_blocks_stale_drop() -> TestR
       let _ = node_b.apply_invalidation(ev);
     }
     assert_eq!(
-      node_b.tenant_cache_stat().sys_entry_cnt,
+      node_b.org_cache_stat().sys_entry_cnt,
       sys_before,
       "database drop must not evict `_sys` snapshot"
     );
@@ -273,15 +277,15 @@ fn drop_recreate_database_updates_pg_generation_and_blocks_stale_drop() -> TestR
 
     // A stale delayed DatabaseDropped from before recreation must not evict
     // the freshly resolved `PgDb` entry.
-    let pg_before = node_b.tenant_cache_stat().pg_entry_cnt;
+    let pg_before = node_b.org_cache_stat().pg_entry_cnt;
     let _ = node_b.apply_invalidation(RuntimeInvalidation::from_key(
       InvalidationKey::DatabaseDropped {
-        tenant_id: tenant.tenant_id,
+        org_id: org.org_id,
         db_id: site_db_id,
       },
       old_drop_ts,
     ));
-    assert_eq!(node_b.tenant_cache_stat().pg_entry_cnt, pg_before);
+    assert_eq!(node_b.org_cache_stat().pg_entry_cnt, pg_before);
     let after_stale = login_with(&auth_b, "dr_admin", "site_db", "dr_t").await?;
     assert_eq!(after_stale.identity.db_id, site_db_id);
 
@@ -291,14 +295,14 @@ fn drop_recreate_database_updates_pg_generation_and_blocks_stale_drop() -> TestR
 }
 
 #[test]
-fn tenant_cache_dual_limit_eviction_recovers_on_reconnect() -> TestResult {
+fn org_cache_dual_limit_eviction_recovers_on_reconnect() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
     let cfg = AnyDbConfig::default();
     let engine = Rc::new(support::mock_engine(&cfg)?);
-    let auth = PgTenantAuth::new(Rc::clone(&engine), 0, None)?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, None)?;
 
-    // Seed 5 independent tenants, each with its own database and login role.
+    // Seed 5 independent orgs, each with its own database and login role.
     for idx in 0..5 {
       let t_name = format!("cap_t_{idx}");
       let d_name = format!("cap_db_{idx}");
@@ -308,8 +312,8 @@ fn tenant_cache_dual_limit_eviction_recovers_on_reconnect() -> TestResult {
         .await?;
     }
 
-    // 1. Entry-count limit: cap at 3 entries, log into 5 tenants -> eviction + reconnect recovery.
-    engine.set_tenant_cache_limit(3, 64 * 1024 * 1024);
+    // 1. Entry-count limit: cap at 3 entries, log into 5 orgs -> eviction + reconnect recovery.
+    engine.set_org_cache_limit(3, 64 * 1024 * 1024);
     for idx in 0..5 {
       let t_name = format!("cap_t_{idx}");
       let d_name = format!("cap_db_{idx}");
@@ -317,20 +321,20 @@ fn tenant_cache_dual_limit_eviction_recovers_on_reconnect() -> TestResult {
       let res = login_with(&auth, &r_name, &d_name, &t_name).await?;
       assert_eq!(res.identity.db_name.as_str(), d_name);
     }
-    let stat_entry = engine.tenant_cache_stat();
+    let stat_entry = engine.org_cache_stat();
     assert!(stat_entry.entry_cnt <= 3);
     assert!(stat_entry.evict_cnt > 0);
-    // Reconnect to the earliest evicted tenant must reload and succeed.
+    // Reconnect to the earliest evicted org must reload and succeed.
     let recovered = login_with(&auth, "cap_u_0", "cap_db_0", "cap_t_0").await?;
     assert_eq!(recovered.identity.db_name.as_str(), "cap_db_0");
 
-    // 2. Byte-count limit: raise entry cap to 1024, shrink byte cap to hold ~1 tenant.
-    engine.set_tenant_cache_limit(1_024, 64 * 1024 * 1024);
+    // 2. Byte-count limit: raise entry cap to 1024, shrink byte cap to hold ~1 org.
+    engine.set_org_cache_limit(1_024, 64 * 1024 * 1024);
     let _ = login_with(&auth, "cap_u_0", "cap_db_0", "cap_t_0").await?;
-    let single_tenant_bytes = engine.tenant_cache_stat().byte_cnt;
-    let tight_byte_cap = single_tenant_bytes.saturating_add(128);
-    engine.set_tenant_cache_limit(1_024, tight_byte_cap);
-    let baseline_evict = engine.tenant_cache_stat().evict_cnt;
+    let single_org_bytes = engine.org_cache_stat().byte_cnt;
+    let tight_byte_cap = single_org_bytes.saturating_add(128);
+    engine.set_org_cache_limit(1_024, tight_byte_cap);
+    let baseline_evict = engine.org_cache_stat().evict_cnt;
 
     for idx in 1..5 {
       let t_name = format!("cap_t_{idx}");
@@ -339,15 +343,15 @@ fn tenant_cache_dual_limit_eviction_recovers_on_reconnect() -> TestResult {
       let res = login_with(&auth, &r_name, &d_name, &t_name).await?;
       assert_eq!(res.identity.db_name.as_str(), d_name);
     }
-    let stat_byte = engine.tenant_cache_stat();
+    let stat_byte = engine.org_cache_stat();
     assert!(stat_byte.byte_cnt <= tight_byte_cap);
     assert!(stat_byte.entry_cnt < 1_024);
     assert!(stat_byte.evict_cnt > baseline_evict);
 
-    // Reconnect to evicted tenant 0 under tight byte cap must succeed cleanly.
+    // Reconnect to evicted org 0 under tight byte cap must succeed cleanly.
     let recovered_byte = login_with(&auth, "cap_u_0", "cap_db_0", "cap_t_0").await?;
     assert_eq!(recovered_byte.identity.db_name.as_str(), "cap_db_0");
-    assert!(engine.tenant_cache_stat().byte_cnt <= tight_byte_cap);
+    assert!(engine.org_cache_stat().byte_cnt <= tight_byte_cap);
 
     Ok::<(), Box<dyn error::Error>>(())
   }))?;

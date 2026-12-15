@@ -13,10 +13,10 @@ use anydb_valkey_server::{SessionControl, ValkeyBackend, ValkeySession};
 use anydb_valkey_store::ValkeyKeyspace;
 use hio::sync::AbortSource;
 use hio_buf::LocalBufMut;
-use support::snapshot::{DEFAULT_USER, MockAuthPlane, MockServer, TENANT, snapshot};
+use support::snapshot::{DEFAULT_USER, MockAuthPlane, MockServer, ORG, snapshot};
 
 fn auth_default_nopass() -> MockAuthPlane {
-  let auth = support::snapshot::auth_plane(8).with_default_tenant(TENANT);
+  let auth = support::snapshot::auth_plane(8).with_default_org(ORG);
   let mut snap = snapshot(&[]);
   if let Some(role) = snap
     .role_li

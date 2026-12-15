@@ -32,7 +32,7 @@ pub(crate) fn default_routine_schema<B: KvClient>(
     } else {
       entry.as_str()
     };
-    if let Some(schema) = dir.schema(auth.tenant_id, auth.db_id, candidate) {
+    if let Some(schema) = dir.schema(auth.org_id, auth.db_id, candidate) {
       return Ok(schema.name.as_str().to_owned());
     }
   }
@@ -160,20 +160,20 @@ pub(crate) async fn persist_routine_obj<B: KvClient>(
   let schema_id = schema_id_for_name(engine, auth, schema_name)?;
   let existing = engine
     .tier2
-    .routine_meta_of(auth.tenant_id, auth.db_id, sig_text);
+    .routine_meta_of(auth.org_id, auth.db_id, sig_text);
   let fresh = existing.is_none();
   let object_id = match existing {
     Some((_, object_id)) => object_id,
     None => u64::from(
       engine
-        .alloc_oid(auth.tenant_id, auth.db_id, budget)
+        .alloc_oid(auth.org_id, auth.db_id, budget)
         .await
         .map_err(store_diag)?,
     ),
   };
   let obj = catalog_store::routine_object(
     catalog_store::MetaKey {
-      tenant_id: auth.tenant_id,
+      org_id: auth.org_id,
       db_id: auth.db_id,
       schema_id,
       object_id,
@@ -203,12 +203,12 @@ pub(crate) async fn persist_routine_obj<B: KvClient>(
   // The catalog row is durable now; only then may the in-memory identity move.
   engine
     .tier2
-    .record_routine_meta(auth.tenant_id, auth.db_id, sig_text, schema_id, object_id);
+    .record_routine_meta(auth.org_id, auth.db_id, sig_text, schema_id, object_id);
   engine
     .tier2
-    .record_routine_owner(auth.tenant_id, auth.db_id, sig_text, owner_role_id);
+    .record_routine_owner(auth.org_id, auth.db_id, sig_text, owner_role_id);
   // A fresh routine starts with PostgreSQL's implicit `PUBLIC` execute grant.
-  ensure_default_acl(engine, auth.tenant_id, auth.db_id, sig_text, fresh, budget).await?;
+  ensure_default_acl(engine, auth.org_id, auth.db_id, sig_text, fresh, budget).await?;
   Ok(())
 }
 
@@ -223,7 +223,7 @@ async fn require_schema_owner<B: KvClient>(
     .catalog
     .dir
     .borrow()
-    .schema_by_id(auth.tenant_id, auth.db_id, schema_id)
+    .schema_by_id(auth.org_id, auth.db_id, schema_id)
     .is_some();
   if !exists {
     return Err(
@@ -264,14 +264,14 @@ pub(super) async fn exec_drop_function<B: KvClient>(
     let c_meta = engine
       .plugin
       .host
-      .c_func_meta_of(auth.tenant_id, auth.db_id, name);
+      .c_func_meta_of(auth.org_id, auth.db_id, name);
     let c_in_schema = |schema_name: &str| {
       c_meta.filter(|(schema_id, _)| {
         engine
           .catalog
           .dir
           .borrow()
-          .schema_by_id(auth.tenant_id, auth.db_id, *schema_id)
+          .schema_by_id(auth.org_id, auth.db_id, *schema_id)
           .is_some_and(|schema| schema.name.as_str().eq_ignore_ascii_case(schema_name))
       })
     };
@@ -287,7 +287,7 @@ pub(super) async fn exec_drop_function<B: KvClient>(
         let sig_li = engine
           .tier2
           .matching_function_sig_li(
-            auth.tenant_id,
+            auth.org_id,
             auth.db_id,
             Some(qualifier),
             name,
@@ -314,7 +314,7 @@ pub(super) async fn exec_drop_function<B: KvClient>(
             .catalog
             .dir
             .borrow()
-            .schema(auth.tenant_id, auth.db_id, candidate)
+            .schema(auth.org_id, auth.db_id, candidate)
             .is_none()
           {
             continue;
@@ -322,7 +322,7 @@ pub(super) async fn exec_drop_function<B: KvClient>(
           let candidate_sig_li = engine
             .tier2
             .matching_function_sig_li(
-              auth.tenant_id,
+              auth.org_id,
               auth.db_id,
               Some(candidate),
               name,
@@ -352,7 +352,7 @@ pub(super) async fn exec_drop_function<B: KvClient>(
     for sig_text in &sig_li {
       let owner = engine
         .tier2
-        .routine_owner_of(auth.tenant_id, auth.db_id, sig_text);
+        .routine_owner_of(auth.org_id, auth.db_id, sig_text);
       require_routine_owner(engine, auth, sig_text, owner, budget).await?;
     }
     // A C function has no per-object owner column, so its schema owner is the
@@ -366,11 +366,11 @@ pub(super) async fn exec_drop_function<B: KvClient>(
       if let Some((schema_id, object_id)) =
         engine
           .tier2
-          .routine_meta_of(auth.tenant_id, auth.db_id, sig_text)
+          .routine_meta_of(auth.org_id, auth.db_id, sig_text)
       {
         catalog_store::delete_ext_row(
           &engine.catalog.kv,
-          auth.tenant_id,
+          auth.org_id,
           auth.db_id,
           schema_id,
           object_id,
@@ -379,12 +379,12 @@ pub(super) async fn exec_drop_function<B: KvClient>(
         .await
         .map_err(store_diag)?;
       }
-      drop_acl(engine, auth.tenant_id, auth.db_id, sig_text, budget).await?;
+      drop_acl(engine, auth.org_id, auth.db_id, sig_text, budget).await?;
     }
     if let Some((schema_id, object_id)) = c_func {
       catalog_store::delete_ext_row(
         &engine.catalog.kv,
-        auth.tenant_id,
+        auth.org_id,
         auth.db_id,
         schema_id,
         object_id,
@@ -395,7 +395,7 @@ pub(super) async fn exec_drop_function<B: KvClient>(
     }
     if !sig_li.is_empty() {
       let _ = engine.tier2.drop_function_sig_li(
-        auth.tenant_id,
+        auth.org_id,
         auth.db_id,
         schema.as_deref(),
         name,
@@ -405,14 +405,14 @@ pub(super) async fn exec_drop_function<B: KvClient>(
     for sig_text in sig_li {
       let _ = engine
         .tier2
-        .take_routine_meta(auth.tenant_id, auth.db_id, &sig_text);
+        .take_routine_meta(auth.org_id, auth.db_id, &sig_text);
     }
     if let Some(prev_meta) = c_func {
-      let scope = engine.plugin_scope(auth.tenant_id, auth.db_id);
+      let scope = engine.plugin_scope(auth.org_id, auth.db_id);
       let prev_loaded = engine
         .plugin
         .host
-        .c_func_record_of(auth.tenant_id, auth.db_id, name);
+        .c_func_record_of(auth.org_id, auth.db_id, name);
       let func = prev_loaded.as_ref().and_then(|record| {
         engine
           .plugin
@@ -451,7 +451,7 @@ pub(super) async fn exec_drop_function<B: KvClient>(
       let _ = engine
         .plugin
         .host
-        .take_c_func_meta(auth.tenant_id, auth.db_id, name);
+        .take_c_func_meta(auth.org_id, auth.db_id, name);
       if plugin_txn.is_none() {
         let mut reg = engine.plugin.reg.borrow_mut();
         engine.plugin.host.unload_scope_if_idle(scope, &mut reg);
@@ -487,7 +487,7 @@ pub(super) async fn exec_create_function<B: KvClient>(
   let sig_text = sig.sig_text();
   let local_exists = engine
     .tier2
-    .routine_sig_exists(auth.tenant_id, auth.db_id, &sig);
+    .routine_sig_exists(auth.org_id, auth.db_id, &sig);
   let routine_schema_id = schema_id_for_name(engine, auth, &routine.schema)?;
   require_schema_create(engine, auth, routine_schema_id, &routine.schema, budget).await?;
   let live_row = if local_exists {
@@ -495,7 +495,7 @@ pub(super) async fn exec_create_function<B: KvClient>(
   } else {
     catalog_store::live_routine_sig_li(
       &engine.catalog.kv,
-      auth.tenant_id,
+      auth.org_id,
       auth.db_id,
       routine_schema_id,
       budget,
@@ -511,7 +511,7 @@ pub(super) async fn exec_create_function<B: KvClient>(
   let existing_owner = if local_exists {
     engine
       .tier2
-      .routine_owner_of(auth.tenant_id, auth.db_id, &sig_text)
+      .routine_owner_of(auth.org_id, auth.db_id, &sig_text)
   } else {
     live_row.as_ref().and_then(|(_, _, owner)| *owner)
   };
@@ -526,7 +526,7 @@ pub(super) async fn exec_create_function<B: KvClient>(
   }
   if let Some(object_id) = live_object_id {
     engine.tier2.record_routine_meta(
-      auth.tenant_id,
+      auth.org_id,
       auth.db_id,
       &sig_text,
       routine_schema_id,
@@ -539,7 +539,7 @@ pub(super) async fn exec_create_function<B: KvClient>(
   persist_routine_obj(engine, auth, &sig_text, &src, owner_role_id, budget).await?;
   engine
     .tier2
-    .register_sql_function_sig(auth.tenant_id, auth.db_id, routine, true)
+    .register_sql_function_sig(auth.org_id, auth.db_id, routine, true)
     .map_err(|err| pg_error("42723", err))?;
   Ok(Some(String::from("CREATE FUNCTION")))
 }
@@ -582,7 +582,7 @@ pub(super) async fn exec_create_c_function<B: KvClient>(
     .catalog
     .dir
     .borrow()
-    .schema_by_id(auth.tenant_id, auth.db_id, schema_id)
+    .schema_by_id(auth.org_id, auth.db_id, schema_id)
     .map_or_else(|| String::from("public"), |s| s.name.to_string());
   require_schema_create(engine, auth, schema_id, &schema_name, budget).await?;
   let module_path = expr_unquoted_text(arena, def.body, sql).ok_or_else(|| {
@@ -597,14 +597,14 @@ pub(super) async fn exec_create_c_function<B: KvClient>(
   let existing_meta = engine
     .plugin
     .host
-    .c_func_meta_of(auth.tenant_id, auth.db_id, &sql_name);
+    .c_func_meta_of(auth.org_id, auth.db_id, &sql_name);
   let local_exists = existing_meta.is_some();
   let live_object_id = if local_exists {
     None
   } else {
     catalog_store::live_c_func_name_li(
       &engine.catalog.kv,
-      auth.tenant_id,
+      auth.org_id,
       auth.db_id,
       schema_id,
       budget,
@@ -664,12 +664,11 @@ pub(super) async fn exec_create_c_function<B: KvClient>(
     strict: def.strict,
     volatility: def.volatility,
   };
-  let prev_c_func =
-    engine
-      .plugin
-      .host
-      .c_func_record_of(auth.tenant_id, auth.db_id, &persisted.name);
-  let scope = engine.plugin_scope(auth.tenant_id, auth.db_id);
+  let prev_c_func = engine
+    .plugin
+    .host
+    .c_func_record_of(auth.org_id, auth.db_id, &persisted.name);
+  let scope = engine.plugin_scope(auth.org_id, auth.db_id);
   let prev_func = prev_c_func.as_ref().and_then(|record| {
     engine
       .plugin
@@ -683,7 +682,7 @@ pub(super) async fn exec_create_c_function<B: KvClient>(
     Some(oid) => oid,
     None => u64::from(
       engine
-        .alloc_oid(auth.tenant_id, auth.db_id, budget)
+        .alloc_oid(auth.org_id, auth.db_id, budget)
         .await
         .map_err(store_diag)?,
     ),
@@ -713,7 +712,7 @@ pub(super) async fn exec_create_c_function<B: KvClient>(
   if let Err(err) = catalog_store::persist_c_func_row(
     &engine.catalog.kv,
     catalog_store::MetaKey {
-      tenant_id: auth.tenant_id,
+      org_id: auth.org_id,
       db_id: auth.db_id,
       schema_id,
       object_id,

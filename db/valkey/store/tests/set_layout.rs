@@ -1,12 +1,12 @@
-use anydb_base::TenantId;
+use anydb_base::OrgId;
 use anydb_valkey_store::{
   COUNTER_SHARD_CNT, PhysDb, SubTag, index_end, set_data_end, set_data_key, set_data_start,
   set_index_end, set_index_key, set_index_member_end, set_index_start, set_slot_len_key,
   version_key_byte, zset_index_end,
 };
 
-fn tenant() -> TenantId {
-  TenantId::new(5)
+fn org() -> OrgId {
+  OrgId::new(5)
 }
 
 fn db() -> PhysDb {
@@ -19,7 +19,7 @@ fn version() -> u64 {
 
 #[test]
 fn set_membership_key_places_version_and_member() {
-  let key = set_data_key(tenant(), db(), version(), b"member");
+  let key = set_data_key(org(), db(), version(), b"member");
   assert_eq!(key[0], b'v');
   assert_eq!(&key[1..9], &5_u64.to_be_bytes());
   assert_eq!(key[9], 0);
@@ -34,7 +34,7 @@ fn set_membership_key_places_version_and_member() {
 fn set_index_key_carries_slot_and_dense_position() {
   let slot = 17_u8;
   let pos = 0x1112_1314_1516_1718_u64;
-  let key = set_index_key(tenant(), db(), version(), slot, pos);
+  let key = set_index_key(org(), db(), version(), slot, pos);
   assert_eq!(key[27], SubTag::Index.tag());
   assert_eq!(key[28], slot);
   assert_eq!(&key[29..37], &pos.to_be_bytes());
@@ -43,13 +43,13 @@ fn set_index_key_carries_slot_and_dense_position() {
 
 #[test]
 fn set_index_key_orders_by_slot_then_position() {
-  let s0_p0 = set_index_key(tenant(), db(), version(), 0, 0);
-  let s0_p1 = set_index_key(tenant(), db(), version(), 0, 1);
-  let s1_p0 = set_index_key(tenant(), db(), version(), 1, 0);
-  let s63_last = set_index_key(tenant(), db(), version(), COUNTER_SHARD_CNT - 1, u64::MAX);
-  let member_end = set_index_member_end(tenant(), db(), version());
-  let len_0 = set_slot_len_key(tenant(), db(), version(), 0);
-  let len_63 = set_slot_len_key(tenant(), db(), version(), COUNTER_SHARD_CNT - 1);
+  let s0_p0 = set_index_key(org(), db(), version(), 0, 0);
+  let s0_p1 = set_index_key(org(), db(), version(), 0, 1);
+  let s1_p0 = set_index_key(org(), db(), version(), 1, 0);
+  let s63_last = set_index_key(org(), db(), version(), COUNTER_SHARD_CNT - 1, u64::MAX);
+  let member_end = set_index_member_end(org(), db(), version());
+  let len_0 = set_slot_len_key(org(), db(), version(), 0);
+  let len_63 = set_slot_len_key(org(), db(), version(), COUNTER_SHARD_CNT - 1);
 
   assert!(s0_p0 < s0_p1);
   assert!(s0_p1 < s1_p0);
@@ -61,14 +61,14 @@ fn set_index_key_orders_by_slot_then_position() {
 
 #[test]
 fn set_ranges_bracket_the_rows() {
-  let data_start = set_data_start(tenant(), db(), version());
-  let data_end = set_data_end(tenant(), db(), version());
-  let index_start = set_index_start(tenant(), db(), version());
-  let member_end = set_index_member_end(tenant(), db(), version());
-  let len_63 = set_slot_len_key(tenant(), db(), version(), COUNTER_SHARD_CNT - 1);
-  let index_end_set = set_index_end(tenant(), db(), version());
-  let index_end_shared = index_end(tenant(), db(), version());
-  let index_end_zset = zset_index_end(tenant(), db(), version());
+  let data_start = set_data_start(org(), db(), version());
+  let data_end = set_data_end(org(), db(), version());
+  let index_start = set_index_start(org(), db(), version());
+  let member_end = set_index_member_end(org(), db(), version());
+  let len_63 = set_slot_len_key(org(), db(), version(), COUNTER_SHARD_CNT - 1);
+  let index_end_set = set_index_end(org(), db(), version());
+  let index_end_shared = index_end(org(), db(), version());
+  let index_end_zset = zset_index_end(org(), db(), version());
 
   assert!(data_start < data_end);
   assert!(data_end < index_start);

@@ -4,16 +4,16 @@ use core::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use anydb_base::{
-  AuthCredential, DatabaseId, EngineKind, Error as BaseError, RoleId, RoleScope, TenantId,
+  AuthCredential, DatabaseId, EngineKind, Error as BaseError, OrgId, RoleId, RoleScope,
   TimeoutBudget, TimeoutCeiling,
 };
 use anydb_catalog::DatabaseMeta;
 use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq, SessionIdentity};
+use anydb_org::{EnabledEngineSet, OrgMeta, OrgRole};
 use anydb_pg_proto::{AuthLookup, ServerSecret};
-use anydb_tenant::{EnabledEngineSet, TenantMeta, TenantRole};
 use hio::sync::AbortToken;
 
-use super::{DATABASE, PASSWORD, SALT, TENANT, USER};
+use super::{DATABASE, ORG, PASSWORD, SALT, USER};
 
 /// Observations recorded by the authentication mock.
 #[derive(Debug, Default)]
@@ -28,12 +28,12 @@ pub struct AuthProbe {
 
 /// Deterministic authentication and connection admission.
 pub struct MockAuth {
-  /// Tenant row.
-  pub tenant: TenantMeta,
+  /// Org row.
+  pub org: OrgMeta,
   /// Database row.
   pub database: DatabaseMeta,
   /// Role row.
-  pub role: TenantRole,
+  pub role: OrgRole,
   /// Live connection count.
   pub live: Cell<u32>,
   /// Rejection threshold; zero means unlimited.
@@ -43,13 +43,13 @@ pub struct MockAuth {
 }
 
 impl MockAuth {
-  /// Builds a catalog with one role, database and tenant.
+  /// Builds a catalog with one role, database and org.
   pub fn new() -> Self {
     let secret =
       ServerSecret::from_password(PASSWORD.as_bytes(), SALT, 4_096).expect("mock SCRAM secret");
-    let tenant = TenantMeta {
-      tenant_id: TenantId::new(7),
-      name: TENANT.into(),
+    let org = OrgMeta {
+      org_id: OrgId::new(7),
+      name: ORG.into(),
       timeout_ceiling: TimeoutCeiling::default(),
       max_conn: 0,
       require_tls: false,
@@ -70,10 +70,10 @@ impl MockAuth {
       is_template: false,
       allow_connections: true,
     };
-    let role = TenantRole {
+    let role = OrgRole {
       user_id: None,
       role_id: RoleId::new(3),
-      tenant_id: TenantId::new(7),
+      org_id: OrgId::new(7),
       engine: EngineKind::Pg,
       pg_oid: 16_385,
       name: USER.into(),
@@ -90,7 +90,7 @@ impl MockAuth {
       timeout_ceiling: TimeoutCeiling::default(),
     };
     Self {
-      tenant,
+      org,
       database,
       role,
       live: Cell::new(0),
@@ -105,15 +105,15 @@ impl MockAuth {
     self
   }
 
-  /// Sets the tenant statement ceiling.
+  /// Sets the org statement ceiling.
   pub fn with_statement_ceiling(mut self, ms: u64) -> Self {
-    self.tenant.timeout_ceiling.statement_ms = ms;
+    self.org.timeout_ceiling.statement_ms = ms;
     self
   }
 
-  /// Sets the tenant TLS requirement.
+  /// Sets the org TLS requirement.
   pub fn with_require_tls(mut self, require: bool) -> Self {
-    self.tenant.require_tls = require;
+    self.org.require_tls = require;
     self
   }
 
@@ -144,13 +144,13 @@ impl EngineAuthSpi for MockAuth {
       probe.borrow_mut().lookup_cnt += 1;
     }
     let resolved = req.resolve();
-    let Some(tenant) = resolved.tenant_name else {
+    let Some(org) = resolved.org_name else {
       return Err(BaseError::Auth);
     };
-    if tenant != TENANT || resolved.role_name != USER {
+    if org != ORG || resolved.role_name != USER {
       return Err(BaseError::Auth);
     }
-    Ok(mock_lookup(&self.tenant, &self.database, &self.role))
+    Ok(mock_lookup(&self.org, &self.database, &self.role))
   }
 
   async fn acquire_conn_lease(
@@ -170,7 +170,7 @@ impl EngineAuthSpi for MockAuth {
     let identity = &lookup.identity;
     Ok(ConnLease::new(
       EngineKind::Pg,
-      identity.tenant_id,
+      identity.org_id,
       identity.db_id,
       identity.role_id,
     ))
@@ -186,16 +186,12 @@ impl EngineAuthSpi for MockAuth {
 }
 
 /// Builds the shared identity of one mock catalog row.
-pub fn mock_identity(
-  tenant: &TenantMeta,
-  database: &DatabaseMeta,
-  role: &TenantRole,
-) -> SessionIdentity {
+pub fn mock_identity(org: &OrgMeta, database: &DatabaseMeta, role: &OrgRole) -> SessionIdentity {
   SessionIdentity {
     user_id: None,
     engine: EngineKind::Pg,
-    tenant_id: tenant.tenant_id,
-    tenant_name: tenant.name.clone(),
+    org_id: org.org_id,
+    org_name: org.name.clone(),
     db_id: database.db_id,
     db_name: database.name.clone(),
     role_id: role.role_id,
@@ -203,24 +199,24 @@ pub fn mock_identity(
     scope: role.scope,
     is_superuser: role.scope == RoleScope::ClusterSuperuser,
     can_replicate: role.can_replicate,
-    require_tls: tenant.require_tls,
-    tenant_ceiling: tenant.timeout_ceiling,
+    require_tls: org.require_tls,
+    org_ceiling: org.timeout_ceiling,
     db_ceiling: database.timeout_ceiling,
     role_ceiling: role.timeout_ceiling,
   }
 }
 
 /// Builds one resolved login from mock catalog rows.
-pub fn mock_lookup(tenant: &TenantMeta, database: &DatabaseMeta, role: &TenantRole) -> AuthLookup {
+pub fn mock_lookup(org: &OrgMeta, database: &DatabaseMeta, role: &OrgRole) -> AuthLookup {
   let credential = role.scram_verifier().map_or(AuthCredential::None, |raw| {
     AuthCredential::ScramSha256(raw.to_vec())
   });
   AuthLookup {
-    identity: mock_identity(tenant, database, role),
+    identity: mock_identity(org, database, role),
     valid_until_us: role.valid_until_us,
     credential,
     bypass_rls: role.bypass_rls,
-    tenant_cap: tenant.max_conn,
+    org_cap: org.max_conn,
     engine_cap: 0,
     db_cap: database.max_conn,
     role_cap: match role.conn_limit {

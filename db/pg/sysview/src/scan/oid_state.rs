@@ -10,17 +10,12 @@ pub(super) fn attrdef_oid_state<S: MetaSource>(
   let oid_map = cached_oid_map(ctx, source);
   for scope in scope_li {
     let mut table_index = 0;
-    while let Some(table) = source.table_at(scope.tenant, scope.db, table_index) {
+    while let Some(table) = source.table_at(scope.org, scope.db, table_index) {
       for slot in 0..table.meta.column_li.len() {
         let column = &table.meta.column_li[slot];
         if !column.dropped
           && column.default_val.is_some()
-          && oid_map.attr(
-            scope.tenant,
-            scope.db,
-            table.meta.pg_oid,
-            column.col_id.get(),
-          ) == Some(oid)
+          && oid_map.attr(scope.org, scope.db, table.meta.pg_oid, column.col_id.get()) == Some(oid)
           && let Some((row, _)) = attrdef_row(&table, slot, &oid_map)
         {
           return State::Buffer {
@@ -45,9 +40,9 @@ pub(super) fn policy_oid_state<S: MetaSource>(
   let oid_map = cached_oid_map(ctx, source);
   for scope in scope_li {
     let mut table_index = 0;
-    while let Some(table) = source.table_at(scope.tenant, scope.db, table_index) {
+    while let Some(table) = source.table_at(scope.org, scope.db, table_index) {
       for slot in 0..table.policy_li.len() {
-        if oid_map.policy(scope.tenant, scope.db, table.meta.pg_oid, slot as u32) == Some(oid)
+        if oid_map.policy(scope.org, scope.db, table.meta.pg_oid, slot as u32) == Some(oid)
           && let Some((row, _)) = policy_row(source, &table, slot, scope, &oid_map)
         {
           return State::Buffer {
@@ -72,7 +67,7 @@ pub(super) fn trigger_oid_state<S: MetaSource>(
   let oid_map = cached_oid_map(ctx, source);
   for scope in scope_li {
     if let Some(trigger) = source
-      .trigger_li(scope.tenant, scope.db)
+      .trigger_li(scope.org, scope.db)
       .into_iter()
       .find(|trigger| trigger.oid == oid)
     {
@@ -82,7 +77,7 @@ pub(super) fn trigger_oid_state<S: MetaSource>(
       };
     }
     let mut table_index = 0;
-    while let Some(table) = source.table_at(scope.tenant, scope.db, table_index) {
+    while let Some(table) = source.table_at(scope.org, scope.db, table_index) {
       let row_ctx = TableRowCtx {
         kind: CatalogKind::Trigger,
         source,
@@ -90,7 +85,7 @@ pub(super) fn trigger_oid_state<S: MetaSource>(
         oid_map: &oid_map,
       };
       for slot in 0..table.fk_li.len() {
-        if oid_map.trigger(scope.tenant, scope.db, table.meta.pg_oid, slot as u32) == Some(oid)
+        if oid_map.trigger(scope.org, scope.db, table.meta.pg_oid, slot as u32) == Some(oid)
           && let Some((row, _)) = trigger_row(&row_ctx, &table, slot)
         {
           return State::Buffer {
@@ -112,11 +107,11 @@ pub(super) fn point_table_state<S: MetaSource>(
   ctx: &SysContext,
 ) -> State {
   let scope = Scope {
-    tenant: table.meta.tenant_id,
+    org: table.meta.org_id,
     db: table.meta.db_id,
   };
   let schema = source
-    .schema_by_id(scope.tenant, scope.db, table.meta.schema_id)
+    .schema_by_id(scope.org, scope.db, table.meta.schema_id)
     .map_or_else(|| String::from("public"), |schema| schema.name.to_string());
   let oid_map = if needs_derived_oid(kind) {
     cached_oid_map(ctx, source)
@@ -156,7 +151,7 @@ pub(super) fn schema_name_for<S: MetaSource>(
   schema_id: SchemaId,
 ) -> String {
   source
-    .schema_by_id(scope.tenant, scope.db, schema_id)
+    .schema_by_id(scope.org, scope.db, schema_id)
     .map(|schema| schema.name.to_string())
     .unwrap_or_else(|| {
       String::from(if schema_id.get() == 0 {
@@ -176,7 +171,7 @@ pub(super) fn view_row_for<S: MetaSource>(
   let schema = schema_name_for(source, scope, view.schema_id);
   let owner = owner_role_name(source, scope, view.schema_id);
   let definition = source
-    .view_definition(scope.tenant, scope.db, view.view_id)
+    .view_definition(scope.org, scope.db, view.view_id)
     .unwrap_or_default();
   match kind {
     CatalogKind::View => vec![
@@ -235,7 +230,7 @@ pub(super) fn sequence_row_for<S: MetaSource>(
   }
 }
 
-/// Synthesizes role rows from the tenant role catalog.
+/// Synthesizes role rows from the org role catalog.
 ///
 /// When the source carries no role metadata the scanner falls back to the
 /// session's own role, which keeps offline snapshots and existing tests
@@ -248,7 +243,7 @@ pub(super) fn database_row<S: MetaSource>(
   vec![
     datum::oid(db.pg_oid),
     datum::text(db.name.as_str()),
-    datum::oid(role_pg_oid(source, scope.tenant, db.owner_role_id)),
+    datum::oid(role_pg_oid(source, scope.org, db.owner_role_id)),
     datum::int(i64::from(db.encoding)),
     datum::text(String::from(db.datlocprovider)),
     datum::boolean(db.is_template),
@@ -269,10 +264,10 @@ pub(super) fn database_row<S: MetaSource>(
     OwnedDatum::Null,
     format_acl_array_datum(
       source,
-      scope.tenant,
+      scope.org,
       db.owner_role_id,
       AclBitKind::Database,
-      source.obj_acl_grant_li(scope.tenant, db.db_id, OBJ_ACL_DB, db.db_id.get()),
+      source.obj_acl_grant_li(scope.org, db.db_id, OBJ_ACL_DB, db.db_id.get()),
       true,
     ),
   ]
@@ -282,18 +277,13 @@ pub(super) fn namespace_row<S: MetaSource>(source: &S, scope: Scope, schema: &Sc
   vec![
     datum::oid(schema_pg_oid(schema.schema_id)),
     datum::text(schema.name.as_str()),
-    datum::oid(role_pg_oid(source, scope.tenant, schema.owner_role_id)),
+    datum::oid(role_pg_oid(source, scope.org, schema.owner_role_id)),
     format_acl_array_datum(
       source,
-      scope.tenant,
+      scope.org,
       schema.owner_role_id,
       AclBitKind::Schema,
-      source.obj_acl_grant_li(
-        scope.tenant,
-        scope.db,
-        OBJ_ACL_SCHEMA,
-        schema.schema_id.get(),
-      ),
+      source.obj_acl_grant_li(scope.org, scope.db, OBJ_ACL_SCHEMA, schema.schema_id.get()),
       true,
     ),
   ]
@@ -304,7 +294,7 @@ pub(super) fn default_acl_row_li<S: MetaSource>(source: &S, scope_li: &[Scope]) 
   let mut out = Vec::new();
   for scope in scope_li {
     let mut entry_li: Vec<DefaultAclMeta> = source
-      .default_acl_li(scope.tenant, scope.db)
+      .default_acl_li(scope.org, scope.db)
       .iter()
       .copied()
       .filter(|entry| entry.bits != 0)
@@ -340,19 +330,13 @@ pub(super) fn default_acl_row_li<S: MetaSource>(source: &S, scope_li: &[Scope]) 
         2 => (AclBitKind::Routine, "f"),
         _ => (AclBitKind::Relation, "T"),
       };
-      let defaclacl = format_acl_array_datum(
-        source,
-        scope.tenant,
-        head.owner_id,
-        bit_kind,
-        &grant_li,
-        false,
-      );
+      let defaclacl =
+        format_acl_array_datum(source, scope.org, head.owner_id, bit_kind, &grant_li, false);
       if !matches!(&defaclacl, OwnedDatum::Array(arr) if arr.as_ref().is_empty()) {
         let oid = FIRST_NORMAL_OBJECT_ID.saturating_add(out.len() as u32);
         out.push(vec![
           datum::oid(oid),
-          datum::oid(role_pg_oid(source, scope.tenant, head.owner_id)),
+          datum::oid(role_pg_oid(source, scope.org, head.owner_id)),
           datum::oid(schema_pg_oid(head.schema_id)),
           datum::text(obj_type),
           defaclacl,
@@ -578,15 +562,15 @@ pub(super) fn static_type_row_li() -> Vec<Row> {
 /// falling back to the database owner when the schema row is unavailable.
 pub(super) fn owner_pg_oid<S: MetaSource>(source: &S, scope: Scope, schema_id: SchemaId) -> u32 {
   let role_id = source
-    .schema_by_id(scope.tenant, scope.db, schema_id)
+    .schema_by_id(scope.org, scope.db, schema_id)
     .map(|schema| schema.owner_role_id)
     .or_else(|| {
       source
-        .database_by_id(scope.tenant, scope.db)
+        .database_by_id(scope.org, scope.db)
         .map(|database| database.owner_role_id)
     });
   role_id.map_or(10, |role_id| {
-    oid_state::role_pg_oid(source, scope.tenant, role_id)
+    oid_state::role_pg_oid(source, scope.org, role_id)
   })
 }
 
@@ -601,16 +585,16 @@ pub(super) fn owner_role_name<S: MetaSource>(
   schema_id: SchemaId,
 ) -> String {
   let role_id = source
-    .schema_by_id(scope.tenant, scope.db, schema_id)
+    .schema_by_id(scope.org, scope.db, schema_id)
     .map(|schema| schema.owner_role_id)
     .or_else(|| {
       source
-        .database_by_id(scope.tenant, scope.db)
+        .database_by_id(scope.org, scope.db)
         .map(|database| database.owner_role_id)
     });
   role_id.map_or(String::new(), |role_id| {
     source
-      .role_by_id(scope.tenant, role_id)
+      .role_by_id(scope.org, role_id)
       .map_or(String::new(), |role| role.name.as_str().to_owned())
   })
 }

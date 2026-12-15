@@ -3,7 +3,7 @@ name = "anydb_valkey_server"
 description = "Per-core Valkey 9 session, authentication and RESP dispatch"
 keywords = ["valkey", "server", "session", "resp", "thread-per-core"]
 categories = ["database", "network-programming"]
-version.workspace = true
+version = "0.1.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -20,7 +20,7 @@ anydb_cdc.workspace = true
 anydb_engine_spi = { workspace = true, features = ["server"] }
 anydb_kv.workspace = true
 anydb_net.workspace = true
-anydb_tenant.workspace = true
+anydb_org.workspace = true
 anydb_usage.workspace = true
 anydb_valkey_json.workspace = true
 anydb_valkey_lua.workspace = true

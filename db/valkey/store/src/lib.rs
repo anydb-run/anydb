@@ -128,10 +128,10 @@ pub use key::{
   SYS_VALKEY_SCRIPT, SYS_VALKEY_SCRIPT_END, SubTag, ValkeyType, chunk_key, counter_shard_key,
   counter_shard_of, counter_slot_key, db_end, db_prefix, gc_key, gc_queue_prefix, hash_data_end,
   hash_data_start, hash_field_key, hash_index_key, hash_index_start, index_end, key_hash8,
-  meta_db_end, meta_db_prefix, meta_key, parse_gc_key, parse_meta_key, parse_phys_db_from_user_key,
-  parse_user_key_scope, parse_version_key, set_data_end, set_data_key, set_data_start,
-  set_index_end, set_index_key, set_index_member_end, set_index_start, set_slot_len_key, sub_key,
-  tenant_end, tenant_prefix, version_end, version_key_byte, version_start,
+  meta_db_end, meta_db_prefix, meta_key, org_end, org_prefix, parse_gc_key, parse_meta_key,
+  parse_phys_db_from_user_key, parse_user_key_scope, parse_version_key, set_data_end, set_data_key,
+  set_data_start, set_index_end, set_index_key, set_index_member_end, set_index_start,
+  set_slot_len_key, sub_key, version_end, version_key_byte, version_start,
 };
 pub use keyspace::ValkeyKeyspace;
 pub use meta::{
@@ -153,10 +153,10 @@ pub use stream_version::{StreamVersionPlan, consumer_meta_version, group_meta_ve
 pub use string::{Expire, GetExOpt, SetCfg, SetOutcome};
 pub use system_key::{
   DB_DIR_VALUE_LEN, DB_MAP_FLAG_HAS_EXTERNAL, DB_MAP_FORMAT_VER_V1, DB_MAP_VALUE_LEN, DbMapEntry,
-  PUBSUB_RETENTION_MS, PubSubKeyParts, SHA1_LEN, TenantKeyHead, db_dir_decode, db_dir_encode,
-  db_dir_key, db_map_decode, db_map_encode, db_map_key, db_map_tenant_range, func_key, func_prefix,
-  gc_queue_end, gc_tenant_range, parse_db_map_key, parse_pubsub_key, pubsub_end, pubsub_expired,
-  pubsub_key, pubsub_key_ts, pubsub_prefix, script_key, system_key_tenant,
+  OrgKeyHead, PUBSUB_RETENTION_MS, PubSubKeyParts, SHA1_LEN, db_dir_decode, db_dir_encode,
+  db_dir_key, db_map_decode, db_map_encode, db_map_key, db_map_org_range, func_key, func_prefix,
+  gc_org_range, gc_queue_end, parse_db_map_key, parse_pubsub_key, pubsub_end, pubsub_expired,
+  pubsub_key, pubsub_key_ts, pubsub_prefix, script_key, system_key_org,
 };
 pub use write_commit::{WriteCommitFuture, WriteCommitLog, track_write_commit};
 pub use zset::{

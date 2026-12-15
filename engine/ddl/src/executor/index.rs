@@ -98,7 +98,7 @@ impl<B: KvClient> DdlExecutor<B> {
     let definition = checkpoint.index.clone();
     let lease = self
       .queue
-      .try_table_lease(job.tenant_id, job.db_id, job.table_id, budget)
+      .try_table_lease(job.org_id, job.db_id, job.table_id, budget)
       .await?
       .ok_or(Error::LeaseLost)?;
     let shard = lease.shard();
@@ -229,7 +229,7 @@ impl<B: KvClient> DdlExecutor<B> {
     let lease = self
       .queue
       .try_table_lease(
-        meta.tenant_id.get(),
+        meta.org_id.get(),
         meta.db_id.get(),
         meta.table_id.get(),
         budget,
@@ -241,12 +241,12 @@ impl<B: KvClient> DdlExecutor<B> {
       let start_ts = self.backend().tso().await?;
       let raw_id = self
         .alloc
-        .next_ddl_job_id(meta.tenant_id, tso_physical_ms(start_ts), budget)
+        .next_ddl_job_id(meta.org_id, tso_physical_ms(start_ts), budget)
         .await?;
       let job_id = u64::try_from(raw_id).map_err(|_| Error::InvalidTable("DDL job id overflow"))?;
       let mut job = DdlJob::new(
         job_id,
-        meta.tenant_id.get(),
+        meta.org_id.get(),
         meta.db_id.get(),
         meta.schema_id.get(),
         meta.table_id.get(),
@@ -645,7 +645,7 @@ impl<B: KvClient> DdlExecutor<B> {
       let Some((mut current, _ext_li)) = self
         .read_table(
           (
-            meta.tenant_id.get(),
+            meta.org_id.get(),
             meta.db_id.get(),
             meta.schema_id.get(),
             meta.table_id.get(),
@@ -722,7 +722,7 @@ impl<B: KvClient> DdlExecutor<B> {
         let task_id = self.next_task_id(start_ts, budget).await?;
         let mut task = GcTask::new(
           task_id,
-          current.tenant_id.get(),
+          current.org_id.get(),
           start_ts,
           phys_table_id,
           scope_id.map(ScopeId::get),
@@ -733,7 +733,7 @@ impl<B: KvClient> DdlExecutor<B> {
           .schema_mutation_li(&current, start_ts, SchemaDiffKind::Alter, budget)
           .await?;
         let obj = obj_key(
-          current.tenant_id.get(),
+          current.org_id.get(),
           current.db_id.get(),
           current.schema_id.get(),
           current.table_id.get(),
@@ -741,15 +741,12 @@ impl<B: KvClient> DdlExecutor<B> {
         mutation_li.push(
           MutationEntry::put(
             &obj,
-            &current.encode_with_ext(
-              self.catalog_epoch(current.tenant_id, current.db_id),
-              &ext_li,
-            )?,
+            &current.encode_with_ext(self.catalog_epoch(current.org_id, current.db_id), &ext_li)?,
           )
           .with_assertion(Assertion::Exist),
         );
         mutation_li.extend(lease.fence_mutation_li(start_ts, true, budget).await?);
-        let gc_key = gc_task_key(task.tenant_id, task.task_id);
+        let gc_key = gc_task_key(task.org_id, task.task_id);
         mutation_li
           .push(MutationEntry::put(&gc_key, &task.encode()?).with_assertion(Assertion::NotExist));
         let commit_ts = self.commit_schema_li(start_ts, mutation_li, budget).await?;

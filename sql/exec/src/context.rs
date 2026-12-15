@@ -6,7 +6,7 @@ use core::pin::Pin;
 use core::{cell::RefCell, future::Future, marker::PhantomData, mem::take};
 use std::{path::PathBuf, rc::Rc, time::Instant};
 
-use anydb_base::{DatabaseId, OwnedDatum, TenantId, TimeoutBudget, TimeoutKind, cpu, now_us};
+use anydb_base::{DatabaseId, OrgId, OwnedDatum, TimeoutBudget, TimeoutKind, cpu, now_us};
 use anydb_expr::{EvalEffect, EvalPolicy};
 use anydb_kv::{KvClient, RpcUsage, TiKvClient};
 use anydb_plan::opt::DagRuntimeStat;
@@ -27,7 +27,7 @@ use crate::{
 /// Shared session sequence state of one KV backend.
 pub type SequenceStateCell<B> = Rc<RefCell<SequenceState<B>>>;
 
-/// One tenant-database usage bucket.
+/// One org-database usage bucket.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UsageDelta {
   /// Monotonic on-CPU microseconds spent in SQL execution.
@@ -69,7 +69,7 @@ impl UsageDelta {
 /// Core-local usage accumulator committed when the transaction ends.
 #[derive(Debug, Default)]
 pub struct UsageAccumulator {
-  bucket: HashMap<(TenantId, DatabaseId), UsageDelta>,
+  bucket: HashMap<(OrgId, DatabaseId), UsageDelta>,
   pending: UsageDelta,
   cpu_remainder_ns: u16,
 }
@@ -113,22 +113,22 @@ impl UsageAccumulator {
       .saturating_add(usage.write_byte_cnt);
   }
 
-  /// Commits the pending slice into one tenant-database bucket.
-  pub fn commit(&mut self, tenant: TenantId, db: DatabaseId) -> UsageDelta {
+  /// Commits the pending slice into one org-database bucket.
+  pub fn commit(&mut self, org: OrgId, db: DatabaseId) -> UsageDelta {
     let delta = take(&mut self.pending);
     if !delta.is_zero() {
-      let entry = self.bucket.entry((tenant, db)).or_default();
+      let entry = self.bucket.entry((org, db)).or_default();
       entry.add(delta);
     }
     delta
   }
 
   /// Reads one committed bucket.
-  pub fn bucket(&self, tenant: TenantId, db: DatabaseId) -> UsageDelta {
-    self.bucket.get(&(tenant, db)).copied().unwrap_or_default()
+  pub fn bucket(&self, org: OrgId, db: DatabaseId) -> UsageDelta {
+    self.bucket.get(&(org, db)).copied().unwrap_or_default()
   }
 
-  /// Number of tenant-database buckets.
+  /// Number of org-database buckets.
   pub fn bucket_cnt(&self) -> usize {
     self.bucket.len()
   }
@@ -164,8 +164,8 @@ pub struct ExecContext<D: SqlDialect, P: SysViewHostSpi, B: KvClient = TiKvClien
   pub group: SchedGroup,
   /// Memory budget of one operator, in bytes.
   pub work_mem: usize,
-  /// Tenant whose usage this statement accrues.
-  pub tenant_id: TenantId,
+  /// Org whose usage this statement accrues.
+  pub org_id: OrgId,
   /// Database whose usage this statement accrues.
   pub db_id: DatabaseId,
   /// Core-local usage accumulator.
@@ -217,7 +217,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, B: KvClient> ExecContext<D, P, B> {
       abort: None,
       group: SchedGroup::default(),
       work_mem: 64 * 1024 * 1024,
-      tenant_id: TenantId::new(0),
+      org_id: OrgId::new(0),
       db_id: DatabaseId::new(0),
       usage: UsageAccumulator::new(),
       max_row: None,
@@ -342,8 +342,8 @@ impl<D: SqlDialect, P: SysViewHostSpi, B: KvClient> ExecContext<D, P, B> {
   }
 
   /// Binds the billing identity.
-  pub const fn with_identity(mut self, tenant: TenantId, db: DatabaseId) -> Self {
-    self.tenant_id = tenant;
+  pub const fn with_identity(mut self, org: OrgId, db: DatabaseId) -> Self {
+    self.org_id = org;
     self.db_id = db;
     self
   }

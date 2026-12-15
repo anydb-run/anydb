@@ -5,7 +5,7 @@ mod support;
 use std::rc::Rc;
 
 use anydb_autoid::{AutoIdCfg, AutoIdKey, AutoIdKind, BoundedAutoIdCache, TiKvAutoIdStore};
-use anydb_base::{DatabaseId, TenantId, TimeoutBudget, Tso};
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget, Tso};
 use anydb_cdc::InvalidationKey;
 use anydb_kv_mock::MockTiKvClient;
 use anydb_pg_engine::RuntimeInvalidation;
@@ -118,7 +118,7 @@ fn cdc_invalidation_isolates_64bit_column_and_system_oid_windows() -> TestResult
     // A newer downward watermark on col_edge drops only col_edge and keeps col_high and sys_oid.
     engine.apply_invalidation(RuntimeInvalidation::from_key(
       InvalidationKey::AutoId {
-        tenant_id: TenantId::new(1),
+        org_id: OrgId::new(1),
         db_id: DatabaseId::new(1),
         kind: col_edge.kind(),
         object_id: col_edge.object_id(),
@@ -146,7 +146,7 @@ fn cdc_invalidation_isolates_64bit_column_and_system_oid_windows() -> TestResult
     // Invalidating system OID via CDC drops only the OID window, keeping col_high.
     engine.apply_invalidation(RuntimeInvalidation::from_key(
       InvalidationKey::AutoId {
-        tenant_id: TenantId::new(1),
+        org_id: OrgId::new(1),
         db_id: DatabaseId::new(1),
         kind: sys_oid.kind(),
         object_id: sys_oid.object_id(),

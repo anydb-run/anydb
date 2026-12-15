@@ -10,14 +10,14 @@ fn multi_database_isolation_for_extensions_and_indexes() -> TestResult {
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
       let node_a = Rc::new(support::mock_engine(&cfg)?);
-      let (tenant, db, role) = node_a
+      let (org, db, role) = node_a
         .seed("iso_t", "iso_db", "iso_u", TimeoutCeiling::default())
         .await?;
       let db2 = node_a
-        .create_database(tenant.tenant_id, "iso_db2", role.role_id)
+        .create_database(org.org_id, "iso_db2", role.role_id)
         .await?;
-      let auth1 = auth_lookup(tenant.clone(), db.clone(), role.clone()).identity;
-      let auth2 = auth_lookup(tenant, db2, role).identity;
+      let auth1 = auth_lookup(org.clone(), db.clone(), role.clone()).identity;
+      let auth2 = auth_lookup(org, db2, role).identity;
       let mut sess1 = EmbedSqlSession::new(Rc::clone(&node_a), auth1.clone());
       let mut sess2 = EmbedSqlSession::new(Rc::clone(&node_a), auth2.clone());
 
@@ -76,7 +76,7 @@ fn multi_database_isolation_for_extensions_and_indexes() -> TestResult {
           .probe()
           .dir
           .borrow()
-          .table(auth1.tenant_id, db_id, "iso_docs")
+          .table(auth1.org_id, db_id, "iso_docs")
           .map(|embed| embed.meta.table_id.get())
       };
       let t1 = table_id(auth1.db_id).ok_or("missing iso_docs in db1")?;
@@ -91,7 +91,7 @@ fn multi_database_isolation_for_extensions_and_indexes() -> TestResult {
           .probe()
           .dir
           .borrow()
-          .table(auth1.tenant_id, db_id, "iso_vec")
+          .table(auth1.org_id, db_id, "iso_vec")
           .map(|embed| embed.meta.table_id.get())
       };
       let v1 = vec_id(auth1.db_id).ok_or("missing iso_vec in db1")?;
@@ -124,15 +124,15 @@ fn extension_names_are_unique_per_database_across_schemas() -> TestResult {
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
       let node_a = Rc::new(support::mock_engine(&cfg)?);
-      let (tenant, db, role) = node_a
+      let (org, db, role) = node_a
         .seed("xdb_t", "xdb_db", "xdb_u", TimeoutCeiling::default())
         .await?;
       let db2 = node_a
-        .create_database(tenant.tenant_id, "xdb_db2", role.role_id)
+        .create_database(org.org_id, "xdb_db2", role.role_id)
         .await?;
       let node_b = Rc::new(node_a.clone_core(&cfg)?);
-      let auth1 = auth_lookup(tenant.clone(), db.clone(), role.clone()).identity;
-      let auth2 = auth_lookup(tenant, db2, role).identity;
+      let auth1 = auth_lookup(org.clone(), db.clone(), role.clone()).identity;
+      let auth2 = auth_lookup(org, db2, role).identity;
       let mut sess1 = EmbedSqlSession::new(Rc::clone(&node_a), auth1.clone());
       let mut sess2 = EmbedSqlSession::new(Rc::clone(&node_a), auth2);
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth1.clone());
@@ -179,7 +179,7 @@ fn extension_names_are_unique_per_database_across_schemas() -> TestResult {
           .probe()
           .dir
           .borrow()
-          .schema(auth1.tenant_id, auth1.db_id, name)
+          .schema(auth1.org_id, auth1.db_id, name)
           .map(|schema| schema.schema_id)
       };
       let s1_id = schema_id("s1").ok_or("missing schema s1")?;
@@ -187,14 +187,14 @@ fn extension_names_are_unique_per_database_across_schemas() -> TestResult {
       let s1_cnt = node_a
         .probe()
         .kv
-        .list_extension_li(auth1.tenant_id, auth1.db_id, s1_id, TimeoutBudget::empty())
+        .list_extension_li(auth1.org_id, auth1.db_id, s1_id, TimeoutBudget::empty())
         .await
         .map_err(|err| err.to_string())?
         .len();
       let s2_cnt = node_a
         .probe()
         .kv
-        .list_extension_li(auth1.tenant_id, auth1.db_id, s2_id, TimeoutBudget::empty())
+        .list_extension_li(auth1.org_id, auth1.db_id, s2_id, TimeoutBudget::empty())
         .await
         .map_err(|err| err.to_string())?
         .len();
@@ -213,7 +213,7 @@ fn failed_builtin_extension_install_leaves_no_row() -> TestResult {
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
       let node = Rc::new(support::mock_engine(&cfg)?);
-      let (tenant, db, role) = node
+      let (org, db, role) = node
         .seed(
           "ext_fail_t",
           "ext_fail_db",
@@ -221,7 +221,7 @@ fn failed_builtin_extension_install_leaves_no_row() -> TestResult {
           TimeoutCeiling::default(),
         )
         .await?;
-      let auth = auth_lookup(tenant, db, role).identity;
+      let auth = auth_lookup(org, db, role).identity;
       let mut sess = EmbedSqlSession::new(Rc::clone(&node), auth.clone());
 
       let bad = try_exec(&mut sess, "CREATE EXTENSION hstore VERSION 'bogus'").await;
@@ -240,18 +240,13 @@ fn failed_builtin_extension_install_leaves_no_row() -> TestResult {
         .probe()
         .dir
         .borrow()
-        .schema(auth.tenant_id, auth.db_id, "public")
+        .schema(auth.org_id, auth.db_id, "public")
         .map(|schema| schema.schema_id)
         .ok_or("missing public schema")?;
       let ext_cnt = node
         .probe()
         .kv
-        .list_extension_li(
-          auth.tenant_id,
-          auth.db_id,
-          schema_id,
-          TimeoutBudget::empty(),
-        )
+        .list_extension_li(auth.org_id, auth.db_id, schema_id, TimeoutBudget::empty())
         .await
         .map_err(|err| err.to_string())?
         .len();
@@ -269,11 +264,11 @@ fn cross_node_plpgsql_function_conflict_and_replace() -> TestResult {
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
       let node_a = Rc::new(support::mock_engine(&cfg)?);
-      let (tenant, db, role) = node_a
+      let (org, db, role) = node_a
         .seed("plx_t", "plx_db", "plx_u", TimeoutCeiling::default())
         .await?;
       let node_b = Rc::new(node_a.clone_core(&cfg)?);
-      let auth = auth_lookup(tenant, db, role).identity.clone();
+      let auth = auth_lookup(org, db, role).identity.clone();
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth.clone());
 
@@ -284,12 +279,12 @@ fn cross_node_plpgsql_function_conflict_and_replace() -> TestResult {
       .await?;
       let schema_id = node_a.probe().dir
         .borrow()
-        .schema(auth.tenant_id, auth.db_id, "public")
+        .schema(auth.org_id, auth.db_id, "public")
         .map(|schema| schema.schema_id)
         .ok_or("missing public schema")?;
       let before = node_a.probe().kv
         .list_extension_li(
-          auth.tenant_id,
+          auth.org_id,
           auth.db_id,
           schema_id,
           TimeoutBudget::empty(),
@@ -324,7 +319,7 @@ fn cross_node_plpgsql_function_conflict_and_replace() -> TestResult {
       .await?;
       let after = node_a.probe().kv
         .list_extension_li(
-          auth.tenant_id,
+          auth.org_id,
           auth.db_id,
           schema_id,
           TimeoutBudget::empty(),
