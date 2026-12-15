@@ -1,6 +1,6 @@
 mod common;
 
-use anydb_base::TenantId;
+use anydb_base::OrgId;
 use anydb_fts_core::TsConfig;
 use anydb_index::VectorMetric;
 use anydb_valkey_search::{Document, IndexSchema, ParamBag, VectorAlgo};
@@ -18,11 +18,11 @@ fn schema() -> IndexSchema {
 }
 
 #[test]
-fn search_indexes_isolate_across_tenant_generations() {
+fn search_indexes_isolate_across_org_generations() {
   let fixture = Fixture::new();
-  let tid = TenantId::new(1);
-  let eng_gen0 = fixture.engine_at(tid, 0, PhysDb::identity(0).with_gen(0), 1);
-  let eng_gen1 = fixture.engine_at(tid, 0, PhysDb::identity(0).with_gen(1), 1);
+  let oid = OrgId::new(1);
+  let eng_gen0 = fixture.engine_at(oid, 0, PhysDb::identity(0).with_gen(0), 1);
+  let eng_gen1 = fixture.engine_at(oid, 0, PhysDb::identity(0).with_gen(1), 1);
 
   block_on(async {
     eng_gen0.create_index(schema()).await.unwrap();

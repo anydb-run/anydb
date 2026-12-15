@@ -111,7 +111,7 @@ impl EmbedRowEval {
     let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
     let tz = req.guc.get("timezone").map_or("UTC", String::as_str);
     let bind_ctx = BindContext::new(
-      req.auth.tenant_id,
+      req.auth.org_id,
       req.auth.db_id,
       req.auth.db_name.as_str(),
       req.auth.role_name.as_str(),

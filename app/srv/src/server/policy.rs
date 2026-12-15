@@ -44,9 +44,7 @@ impl ModuleScope {
           request.complete(None);
           continue;
         };
-        let owner = request
-          .owner
-          .map(|(tenant, user)| (tenant.get(), user.get()));
+        let owner = request.owner.map(|(org, user)| (org.get(), user.get()));
         let read = async {
           if reader.is_none() {
             reader = Some(

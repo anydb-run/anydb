@@ -1,6 +1,6 @@
 //! Physical anti-loop persistence of inbound Valkey replication batches.
 
-use anydb_base::{DatabaseId, EngineKind, TenantId, Tso};
+use anydb_base::{DatabaseId, EngineKind, OrgId, Tso};
 use anydb_engine_spi::{CdcOrigin, LogicalBatch, LogicalMutation, MutationChange, ReplSourceSpi};
 use anydb_kv::{CdcPollReq, CdcSource};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
@@ -11,8 +11,8 @@ use anydb_valkey_store::{
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn db() -> DatabaseId {
@@ -40,7 +40,7 @@ fn store(cluster: &MockCluster) -> ValkeyStore<MockTiKvClient> {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster.clone(), codec);
-  ValkeyStore::new(client, keyspace, tenant(), db()).unwrap()
+  ValkeyStore::new(client, keyspace, org(), db()).unwrap()
 }
 
 #[test]
@@ -49,7 +49,7 @@ fn tagged_batch_lands_physically_and_is_loop_filtered() {
   runtime.block_on(async {
     let cluster = MockCluster::new();
     let mut source = ValkeyReplSource::new(store(&cluster), ReplPos::default());
-    let key = meta_key(tenant(), phys(), b"user:1");
+    let key = meta_key(org(), phys(), b"user:1");
     let value = string_meta(9, b"persisted");
     let mutation = LogicalMutation {
       key: &key,
@@ -121,7 +121,7 @@ fn untagged_batch_is_rejected_without_writing() {
   runtime.block_on(async {
     let cluster = MockCluster::new();
     let mut source = ValkeyReplSource::new(store(&cluster), ReplPos::default());
-    let key = meta_key(tenant(), phys(), b"user:2");
+    let key = meta_key(org(), phys(), b"user:2");
     let value = string_meta(3, b"rejected");
     let mutation = LogicalMutation {
       key: &key,

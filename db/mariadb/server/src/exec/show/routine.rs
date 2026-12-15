@@ -23,7 +23,7 @@ use crate::{
 
 /// Databases whose program directory the caller may inspect.
 ///
-/// Administrators read the whole tenant directory; every other account reads
+/// Administrators read the whole org directory; every other account reads
 /// the directory of the selected database, matching the clamp the dictionary
 /// views apply to `information_schema.ROUTINES` and `.TRIGGERS`.
 pub(super) fn routine_db_li<B: KvClient>(
@@ -43,7 +43,7 @@ pub(super) fn routine_db_li<B: KvClient>(
     dir
       .database_li()
       .iter()
-      .filter(|(tenant, _)| *tenant == session.identity.tenant_id)
+      .filter(|(org, _)| *org == session.identity.org_id)
       .filter(|(_, db)| admin || db.db_id == session.identity.db_id)
       .map(|(_, db)| db.clone())
       .collect(),
@@ -80,13 +80,13 @@ pub(super) async fn show_trigger_list<B: KvClient>(
   for db in routine_db_li(session, dir, schema)? {
     for trigger in program::list_in_db(
       session,
-      session.identity.tenant_id,
+      session.identity.org_id,
       &db,
       program::ProgramKind::Trigger,
     )
     .await?
     {
-      let Some(entry) = trigger.to_dict(session.identity.tenant_id.get(), db.name.as_str()) else {
+      let Some(entry) = trigger.to_dict(session.identity.org_id.get(), db.name.as_str()) else {
         continue;
       };
       table.push(vec![
@@ -136,7 +136,7 @@ pub(super) async fn show_routine_status<B: KvClient>(
   let charset = String::from(default_charset_name());
   let collation = String::from(default_collation_name());
   for db in routine_db_li(session, dir, None)? {
-    for routine in program::list_in_db(session, session.identity.tenant_id, &db, kind).await? {
+    for routine in program::list_in_db(session, session.identity.org_id, &db, kind).await? {
       let created = render_ms(routine.created_ms);
       table.push(vec![
         Some(db.name.as_str().to_owned()),

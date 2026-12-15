@@ -10,20 +10,18 @@ fn two_nodes_converge_on_ddl_and_respect_rollback() -> TestResult {
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
       let node_a = Rc::new(support::mock_engine(&cfg)?);
-      let (tenant, db, role) = node_a
+      let (org, db, role) = node_a
         .seed("multi_t", "multi_db", "multi_u", TimeoutCeiling::default())
         .await?;
       // A second independent node over the same MockCluster.
       let node_b = Rc::new(node_a.clone_core(&cfg)?);
       assert_ne!(node_a.node_id, node_b.node_id, "node ids must be unique");
-      node_b.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
+      node_b.mark_db_stale(org.org_id, db.db_id, 0, None);
       node_b
-        .ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
         .await?;
 
-      let auth = auth_lookup(tenant.clone(), db.clone(), role)
-        .identity
-        .clone();
+      let auth = auth_lookup(org.clone(), db.clone(), role).identity.clone();
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
 
@@ -33,9 +31,9 @@ fn two_nodes_converge_on_ddl_and_respect_rollback() -> TestResult {
       )
       .await?;
       // The other node only learns about the DDL through the catalog snapshot.
-      node_b.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
+      node_b.mark_db_stale(org.org_id, db.db_id, 0, None);
       node_b
-        .ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
         .await?;
 
       exec(
@@ -74,9 +72,9 @@ fn two_nodes_converge_on_ddl_and_respect_rollback() -> TestResult {
         "CREATE TABLE converged (id int8 PRIMARY KEY, v text)",
       )
       .await?;
-      node_b.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
+      node_b.mark_db_stale(org.org_id, db.db_id, 0, None);
       node_b
-        .ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
         .await?;
       exec(
         &mut sess_b,
@@ -98,16 +96,16 @@ fn two_node_concurrent_ddl_and_autoid_disjoint() -> TestResult {
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
       let node_a = Rc::new(support::mock_engine(&cfg)?);
-      let (tenant, db, role) = node_a
+      let (org, db, role) = node_a
         .seed("conc_t", "conc_db", "conc_u", TimeoutCeiling::default())
         .await?;
       let node_b = Rc::new(node_a.clone_core(&cfg)?);
       assert_ne!(node_a.node_id, node_b.node_id, "node ids must be unique");
-      node_b.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
-      node_b.ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty()).await?;
+      node_b.mark_db_stale(org.org_id, db.db_id, 0, None);
+      node_b.ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty()).await?;
 
-      let auth = auth_lookup(tenant.clone(), db.clone(), role).identity.clone();
-      let tenant_id = auth.tenant_id;
+      let auth = auth_lookup(org.clone(), db.clone(), role).identity.clone();
+      let org_id = auth.org_id;
       let db_id = auth.db_id;
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
@@ -117,8 +115,8 @@ fn two_node_concurrent_ddl_and_autoid_disjoint() -> TestResult {
         "CREATE TABLE shared_nopk (node text, seq_no int8)",
       )
       .await?;
-      node_b.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
-      node_b.ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty()).await?;
+      node_b.mark_db_stale(org.org_id, db.db_id, 0, None);
+      node_b.ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty()).await?;
 
       // Node A creates its full set of objects before Node B reloads.
       exec(&mut sess_a, "CREATE SCHEMA sa").await?;
@@ -187,72 +185,72 @@ fn two_node_concurrent_ddl_and_autoid_disjoint() -> TestResult {
       .await?;
 
       // Both nodes reload from shared catalog tables and must see every object.
-      node_a.mark_db_stale(tenant_id, db_id, 0, None);
-      node_a.ensure_db_loaded(tenant_id, db_id, TimeoutBudget::empty()).await?;
-      node_b.mark_db_stale(tenant_id, db_id, 0, None);
-      node_b.ensure_db_loaded(tenant_id, db_id, TimeoutBudget::empty()).await?;
+      node_a.mark_db_stale(org_id, db_id, 0, None);
+      node_a.ensure_db_loaded(org_id, db_id, TimeoutBudget::empty()).await?;
+      node_b.mark_db_stale(org_id, db_id, 0, None);
+      node_b.ensure_db_loaded(org_id, db_id, TimeoutBudget::empty()).await?;
 
       {
         let dir_a = node_a.probe().dir.borrow();
         let dir_b = node_b.probe().dir.borrow();
-        let sa_a = dir_a.schema(tenant_id, db_id, "sa").expect("sa on node_a");
-        let sb_a = dir_a.schema(tenant_id, db_id, "sb").expect("sb on node_a");
-        let sa_b = dir_b.schema(tenant_id, db_id, "sa").expect("sa on node_b");
-        let sb_b = dir_b.schema(tenant_id, db_id, "sb").expect("sb on node_b");
+        let sa_a = dir_a.schema(org_id, db_id, "sa").expect("sa on node_a");
+        let sb_a = dir_a.schema(org_id, db_id, "sb").expect("sb on node_a");
+        let sa_b = dir_b.schema(org_id, db_id, "sa").expect("sa on node_b");
+        let sb_b = dir_b.schema(org_id, db_id, "sb").expect("sb on node_b");
         assert_eq!(sa_a.schema_id, sa_b.schema_id);
         assert_eq!(sb_a.schema_id, sb_b.schema_id);
         assert_ne!(sa_a.schema_id, sb_a.schema_id);
 
         let ta = dir_a
-          .table_in(tenant_id, db_id, sa_a.schema_id, "tbl_a")
+          .table_in(org_id, db_id, sa_a.schema_id, "tbl_a")
           .expect("tbl_a on node_a");
         let tb = dir_a
-          .table_in(tenant_id, db_id, sb_a.schema_id, "tbl_b")
+          .table_in(org_id, db_id, sb_a.schema_id, "tbl_b")
           .expect("tbl_b on node_a");
-        assert!(dir_b.table_in(tenant_id, db_id, sa_a.schema_id, "tbl_a").is_some());
-        assert!(dir_b.table_in(tenant_id, db_id, sb_a.schema_id, "tbl_b").is_some());
+        assert!(dir_b.table_in(org_id, db_id, sa_a.schema_id, "tbl_a").is_some());
+        assert!(dir_b.table_in(org_id, db_id, sb_a.schema_id, "tbl_b").is_some());
         assert_ne!(ta.meta.table_id, tb.meta.table_id);
         assert_ne!(ta.meta.phys_table_id, tb.meta.phys_table_id);
         assert_ne!(ta.meta.pg_oid, tb.meta.pg_oid);
 
         let np_a = dir_a
-          .table_in(tenant_id, db_id, sa_a.schema_id, "nopk_a")
+          .table_in(org_id, db_id, sa_a.schema_id, "nopk_a")
           .expect("nopk_a on node_a");
         let np_b = dir_a
-          .table_in(tenant_id, db_id, sb_a.schema_id, "nopk_b")
+          .table_in(org_id, db_id, sb_a.schema_id, "nopk_b")
           .expect("nopk_b on node_a");
         assert_ne!(np_a.meta.table_id, np_b.meta.table_id);
         assert_ne!(np_a.meta.phys_table_id, np_b.meta.phys_table_id);
         assert_ne!(np_a.meta.pg_oid, np_b.meta.pg_oid);
 
         let va = dir_a
-          .view_in(tenant_id, db_id, sa_a.schema_id, "view_a")
+          .view_in(org_id, db_id, sa_a.schema_id, "view_a")
           .expect("view_a on node_a");
         let vb = dir_a
-          .view_in(tenant_id, db_id, sb_a.schema_id, "view_b")
+          .view_in(org_id, db_id, sb_a.schema_id, "view_b")
           .expect("view_b on node_a");
-        assert!(dir_b.view_in(tenant_id, db_id, sa_a.schema_id, "view_a").is_some());
-        assert!(dir_b.view_in(tenant_id, db_id, sb_a.schema_id, "view_b").is_some());
+        assert!(dir_b.view_in(org_id, db_id, sa_a.schema_id, "view_a").is_some());
+        assert!(dir_b.view_in(org_id, db_id, sb_a.schema_id, "view_b").is_some());
         assert_ne!(va.meta.view_id, vb.meta.view_id);
 
         let seq_a = dir_a
-          .sequence_in(tenant_id, db_id, sa_a.schema_id, "seq_a")
+          .sequence_in(org_id, db_id, sa_a.schema_id, "seq_a")
           .expect("seq_a on node_a");
         let seq_b = dir_a
-          .sequence_in(tenant_id, db_id, sb_a.schema_id, "seq_b")
+          .sequence_in(org_id, db_id, sb_a.schema_id, "seq_b")
           .expect("seq_b on node_a");
-        assert!(dir_b.sequence_in(tenant_id, db_id, sa_a.schema_id, "seq_a").is_some());
-        assert!(dir_b.sequence_in(tenant_id, db_id, sb_a.schema_id, "seq_b").is_some());
+        assert!(dir_b.sequence_in(org_id, db_id, sa_a.schema_id, "seq_a").is_some());
+        assert!(dir_b.sequence_in(org_id, db_id, sb_a.schema_id, "seq_b").is_some());
         assert_ne!(seq_a.meta.pg_oid, seq_b.meta.pg_oid);
 
         let enum_a = dir_a
-          .enum_in(tenant_id, db_id, sa_a.schema_id, "enum_a")
+          .enum_in(org_id, db_id, sa_a.schema_id, "enum_a")
           .expect("enum_a on node_a");
         let enum_b = dir_a
-          .enum_in(tenant_id, db_id, sb_a.schema_id, "enum_b")
+          .enum_in(org_id, db_id, sb_a.schema_id, "enum_b")
           .expect("enum_b on node_a");
-        assert!(dir_b.enum_in(tenant_id, db_id, sa_a.schema_id, "enum_a").is_some());
-        assert!(dir_b.enum_in(tenant_id, db_id, sb_a.schema_id, "enum_b").is_some());
+        assert!(dir_b.enum_in(org_id, db_id, sa_a.schema_id, "enum_a").is_some());
+        assert!(dir_b.enum_in(org_id, db_id, sb_a.schema_id, "enum_b").is_some());
         assert_ne!(enum_a.pg_oid, enum_b.pg_oid);
 
         assert_eq!(ta.policy_li.len(), 1);
@@ -318,13 +316,11 @@ fn concurrent_same_name_ddl_is_rejected() -> TestResult {
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
       let node_a = Rc::new(support::mock_engine(&cfg)?);
-      let (tenant, db, role) = node_a
+      let (org, db, role) = node_a
         .seed("dup_t", "dup_db", "dup_u", TimeoutCeiling::default())
         .await?;
       let node_b = Rc::new(node_a.clone_core(&cfg)?);
-      let auth = auth_lookup(tenant.clone(), db.clone(), role)
-        .identity
-        .clone();
+      let auth = auth_lookup(org.clone(), db.clone(), role).identity.clone();
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
       exec(&mut sess_a, "CREATE TABLE dup_t (id int8)").await?;
@@ -351,11 +347,11 @@ fn cross_node_same_name_objects_conflict_and_replace() -> TestResult {
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
       let node_a = Rc::new(support::mock_engine(&cfg)?);
-      let (tenant, db, role) = node_a
+      let (org, db, role) = node_a
         .seed("dup_t", "dup_db", "dup_u", TimeoutCeiling::default())
         .await?;
       let node_b = Rc::new(node_a.clone_core(&cfg)?);
-      let auth = auth_lookup(tenant.clone(), db.clone(), role).identity.clone();
+      let auth = auth_lookup(org.clone(), db.clone(), role).identity.clone();
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
 
@@ -365,8 +361,8 @@ fn cross_node_same_name_objects_conflict_and_replace() -> TestResult {
         "CREATE FUNCTION dup_trg() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
       )
       .await?;
-      node_b.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
-      node_b.ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty()).await?;
+      node_b.mark_db_stale(org.org_id, db.db_id, 0, None);
+      node_b.ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty()).await?;
 
       // Policy: node B has no local memory of node A's policy yet.
       exec(
@@ -391,8 +387,8 @@ fn cross_node_same_name_objects_conflict_and_replace() -> TestResult {
         "CREATE OR REPLACE POLICY dup_policy ON dup_t USING (true)",
       )
       .await?;
-      node_a.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
-      node_a.ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty()).await?;
+      node_a.mark_db_stale(org.org_id, db.db_id, 0, None);
+      node_a.ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty()).await?;
       assert_eq!(
         scalar(
           &exec(
@@ -427,8 +423,8 @@ fn cross_node_same_name_objects_conflict_and_replace() -> TestResult {
         "CREATE OR REPLACE TRIGGER dup_trigger AFTER INSERT ON dup_t FOR EACH ROW EXECUTE FUNCTION dup_trg()",
       )
       .await?;
-      node_a.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
-      node_a.ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty()).await?;
+      node_a.mark_db_stale(org.org_id, db.db_id, 0, None);
+      node_a.ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty()).await?;
       assert_eq!(
         scalar(
           &exec(
@@ -463,8 +459,8 @@ fn cross_node_same_name_objects_conflict_and_replace() -> TestResult {
         "CREATE OR REPLACE FUNCTION dup_fn(x int8) RETURNS int8 LANGUAGE sql AS 'SELECT x + 1'",
       )
       .await?;
-      node_a.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
-      node_a.ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty()).await?;
+      node_a.mark_db_stale(org.org_id, db.db_id, 0, None);
+      node_a.ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty()).await?;
       assert_eq!(
         scalar(
           &exec(

@@ -137,7 +137,7 @@ impl<B: KvClient> TriggerHostImpl<'_, B> {
   fn find_func(&mut self, trigger: &TriggerMeta) -> Result<(String, CompiledFunction), Tier2Error> {
     find_trigger_func(
       self.state,
-      self.meta.tenant_id,
+      self.meta.org_id,
       self.meta.db_id,
       trigger.function.as_str(),
     )
@@ -326,8 +326,7 @@ impl<B: KvClient> TriggerHost for TriggerHostImpl<'_, B> {
     row: &RowImage,
   ) -> Result<Option<TableId>, Self::Error> {
     let part_map = self.part_map.borrow();
-    let Some(entry) = part_map.get(&part_key(meta.tenant_id, meta.db_id, meta.name.as_str()))
-    else {
+    let Some(entry) = part_map.get(&part_key(meta.org_id, meta.db_id, meta.name.as_str())) else {
       return Ok(None);
     };
     let mut key_tuple = Vec::with_capacity(entry.key_col_li.len());
@@ -385,7 +384,7 @@ pub(crate) fn record_image(meta: &TableMeta, base: Option<&RowImage>, rec: Recor
 
 fn find_trigger_func<B: KvClient>(
   state: &Tier2State<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   name: &str,
 ) -> Option<(String, CompiledFunction)> {
@@ -396,8 +395,8 @@ fn find_trigger_func<B: KvClient>(
   };
   let func_map = state.func_map.borrow();
   let mut best: Option<(FuncSigKey, &CompiledFunction)> = None;
-  for key in state.func_sig_candidate_li(tenant_id, db_id, routine) {
-    let Some(func) = func_map.get(&(tenant_id, db_id, key.clone())) else {
+  for key in state.func_sig_candidate_li(org_id, db_id, routine) {
+    let Some(func) = func_map.get(&(org_id, db_id, key.clone())) else {
       continue;
     };
     if let Some(s) = qual

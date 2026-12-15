@@ -1,6 +1,6 @@
 use anydb_base::{
-  KeyspaceId, SYS_VALKEY_DOMAIN_PREFIX, TenantId, VALKEY_PREFIX, VALKEY_VERSION_TAG, biject64,
-  valkey_db_bounds, valkey_gen_range, valkey_meta_end, valkey_meta_prefix, valkey_tenant_bounds,
+  KeyspaceId, OrgId, SYS_VALKEY_DOMAIN_PREFIX, VALKEY_PREFIX, VALKEY_VERSION_TAG, biject64,
+  valkey_db_bounds, valkey_gen_range, valkey_meta_end, valkey_meta_prefix, valkey_org_bounds,
 };
 use anydb_kv::KeyspaceCodec;
 
@@ -16,21 +16,22 @@ fn physical_range(codec: &KeyspaceCodec, start: &[u8], end: &[u8]) -> (Vec<u8>, 
 }
 
 #[test]
-fn destroy_accepts_generation_and_max_tenant_bounds() {
+fn destroy_accepts_generation_and_max_org_bounds() {
   let codec = codec();
-  for tenant in [1_u64, u64::MAX] {
-    let tid = TenantId::new(tenant);
-    let (t_start, t_end) = physical_range(&codec, &valkey_tenant_bounds(tid).0, &valkey_tenant_bounds(tid).1);
+  for org in [1_u64, u64::MAX] {
+    let oid = OrgId::new(org);
+    let (o_start, o_end) =
+      physical_range(&codec, &valkey_org_bounds(oid).0, &valkey_org_bounds(oid).1);
     codec
-      .validate_unsafe_destroy_range(&t_start, &t_end, MIN_PHYSICAL_TABLE_ID)
-      .expect("tenant range including u64::MAX must be allowed");
+      .validate_unsafe_destroy_range(&o_start, &o_end, MIN_PHYSICAL_TABLE_ID)
+      .expect("org range including u64::MAX must be allowed");
 
-    for tenant_gen in [0_u64, 42, u64::MAX] {
-      let (start, end) = valkey_gen_range(tid, tenant_gen);
+    for org_gen in [0_u64, 42, u64::MAX] {
+      let (start, end) = valkey_gen_range(oid, org_gen);
       let (p_start, p_end) = physical_range(&codec, &start, &end);
       codec
         .validate_unsafe_destroy_range(&p_start, &p_end, MIN_PHYSICAL_TABLE_ID)
-        .expect("single tenant generation range must be allowed");
+        .expect("single org generation range must be allowed");
     }
   }
 }
@@ -49,9 +50,9 @@ fn destroy_rejects_control_domain_and_cross_gen_or_legacy_ranges() {
       .is_err()
   );
 
-  let tid = TenantId::new(9);
-  let (g0_start, _) = valkey_gen_range(tid, 0);
-  let (_, g1_end) = valkey_gen_range(tid, 1);
+  let oid = OrgId::new(9);
+  let (g0_start, _) = valkey_gen_range(oid, 0);
+  let (_, g1_end) = valkey_gen_range(oid, 1);
   let (p_s, p_e) = physical_range(&codec, &g0_start, &g1_end);
   assert!(
     codec
@@ -92,15 +93,15 @@ fn destroy_rejects_control_domain_and_cross_gen_or_legacy_ranges() {
   // Reject metadata prefix range and invalid space.
   let (p_ms, p_me) = physical_range(
     &codec,
-    &valkey_meta_prefix(tid, 0, 0, 1),
-    &valkey_meta_end(tid, 0, 0, 1),
+    &valkey_meta_prefix(oid, 0, 0, 1),
+    &valkey_meta_end(oid, 0, 0, 1),
   );
   assert!(
     codec
       .validate_unsafe_destroy_range(&p_ms, &p_me, MIN_PHYSICAL_TABLE_ID)
       .is_err()
   );
-  let (bad_db_s, bad_db_e) = valkey_db_bounds(tid, 0, 2, 1);
+  let (bad_db_s, bad_db_e) = valkey_db_bounds(oid, 0, 2, 1);
   let (p_bds, p_bde) = physical_range(&codec, &bad_db_s, &bad_db_e);
   assert!(
     codec

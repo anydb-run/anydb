@@ -57,8 +57,8 @@ impl ShardedGin {
 
   /// Builds the operator under an owner-supplied logical keyspace prefix.
   ///
-  /// A non-SQL engine passes `v{tenant}{db}V{ver}` so its posting rows stay in
-  /// their own tenant/GC domain instead of a SQL physical-table keyspace.
+  /// A non-SQL engine passes `v{org}{db}V{ver}` so its posting rows stay in
+  /// their own org/GC domain instead of a SQL physical-table keyspace.
   pub fn with_prefix(cfg: GinConfig, prefix: impl Into<Vec<u8>>) -> Result<Self> {
     Ok(Self {
       key: GinKeySpace::with_prefix(cfg, prefix)?,

@@ -49,7 +49,7 @@ pub(super) fn render(
     "user_privileges" => user_privilege_row_li(catalog, session),
     "schema_privileges" => schema_privilege_row_li(catalog, session),
     "processlist" => processlist_row_li(session),
-    "anydb_tenant_usage" => tenant_usage_row_li(catalog, session),
+    "anydb_org_usage" => org_usage_row_li(catalog, session),
     "anydb_database_usage" => database_usage_row_li(catalog, session),
     _ => Vec::new(),
   }
@@ -527,15 +527,15 @@ fn processlist_row_li(session: &DictSession<'_>) -> Vec<DictRow> {
   out
 }
 
-/// Renders `ANYDB_TENANT_USAGE`.
-fn tenant_usage_row_li(catalog: &DictCatalog<'_>, session: &DictSession<'_>) -> Vec<DictRow> {
+/// Renders `ANYDB_ORG_USAGE`.
+fn org_usage_row_li(catalog: &DictCatalog<'_>, session: &DictSession<'_>) -> Vec<DictRow> {
   catalog
     .usage_li
     .iter()
-    .filter(|usage| usage.tenant_id == session.tenant_id)
+    .filter(|usage| usage.org_id == session.org_id)
     .map(|usage| {
       vec![
-        DictValue::Uint(usage.tenant_id.get()),
+        DictValue::Uint(usage.org_id.get()),
         text(&usage.engine),
         DictValue::Uint(usage.window_start_ms),
         DictValue::Uint(usage.counter.net_byte_cnt),
@@ -556,11 +556,11 @@ fn database_usage_row_li(catalog: &DictCatalog<'_>, session: &DictSession<'_>) -
   catalog
     .usage_li
     .iter()
-    .filter(|usage| usage.tenant_id == session.tenant_id)
+    .filter(|usage| usage.org_id == session.org_id)
     .filter(|usage| catalog.db_visible(usage.db_id, session))
     .map(|usage| {
       vec![
-        DictValue::Uint(usage.tenant_id.get()),
+        DictValue::Uint(usage.org_id.get()),
         DictValue::Uint(usage.db_id.get()),
         text(&usage.db_name),
         text(&usage.engine),

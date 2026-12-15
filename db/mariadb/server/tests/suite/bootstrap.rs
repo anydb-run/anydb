@@ -1,4 +1,4 @@
-//! Integration tests for idempotent MariaDB default-tenant and database bootstrap.
+//! Integration tests for idempotent MariaDB default-org and database bootstrap.
 
 use std::rc::Rc;
 
@@ -11,7 +11,7 @@ use anydb_mariadb_server::{
   mysql_native_credential,
 };
 use anydb_net::Shutdown;
-use anydb_tenant::{DEFAULT_TENANT, TenantLoader, TiKvTenantStore};
+use anydb_org::{DEFAULT_ORG, OrgLoader, TiKvOrgStore};
 
 use super::super::support::{
   client::{Client, LoginOpt},
@@ -20,12 +20,12 @@ use super::super::support::{
 };
 
 fn request<'a>(
-  tenant_name: &'a str,
+  org_name: &'a str,
   keyspace_id: KeyspaceId,
   password: &'a str,
 ) -> MariaDbBootstrapReq<'a> {
   MariaDbBootstrapReq {
-    tenant_name,
+    org_name,
     keyspace_id,
     role_name: DEFAULT_MARIADB_ROLE,
     password,
@@ -37,12 +37,12 @@ fn request<'a>(
 async fn bootstrap_default_mariadb_seeds_once_and_never_overwrites_existing_role() {
   let cluster = MockCluster::new();
   let codec = cluster.codec("anydb").expect("keyspace");
-  let store = TiKvTenantStore::new(MockTiKvClient::new(cluster, codec));
+  let store = TiKvOrgStore::new(MockTiKvClient::new(cluster, codec));
   let keyspace_id = KeyspaceId::new(1).expect("valid keyspace id");
 
   bootstrap_default_mariadb(
     &store,
-    &request(DEFAULT_TENANT, keyspace_id, "secret"),
+    &request(DEFAULT_ORG, keyspace_id, "secret"),
     &Shutdown::new(),
   )
   .await
@@ -51,17 +51,17 @@ async fn bootstrap_default_mariadb_seeds_once_and_never_overwrites_existing_role
   // Re-running with a different password must keep the persisted verifier intact.
   bootstrap_default_mariadb(
     &store,
-    &request(DEFAULT_TENANT, keyspace_id, "override"),
+    &request(DEFAULT_ORG, keyspace_id, "override"),
     &Shutdown::new(),
   )
   .await
   .expect("idempotent retry");
 
   let snapshot = store
-    .load_by_name(DEFAULT_TENANT, TimeoutBudget::empty())
+    .load_by_name(DEFAULT_ORG, TimeoutBudget::empty())
     .await
-    .expect("load default tenant")
-    .expect("default tenant must exist");
+    .expect("load default org")
+    .expect("default org must exist");
   let role = snapshot
     .role_li
     .iter()
@@ -74,12 +74,12 @@ async fn bootstrap_default_mariadb_seeds_once_and_never_overwrites_existing_role
 async fn bootstrap_rejects_empty_password() {
   let cluster = MockCluster::new();
   let codec = cluster.codec("anydb").expect("keyspace");
-  let store = TiKvTenantStore::new(MockTiKvClient::new(cluster, codec));
+  let store = TiKvOrgStore::new(MockTiKvClient::new(cluster, codec));
   let keyspace_id = KeyspaceId::new(1).expect("valid keyspace id");
 
   let err = bootstrap_default_mariadb(
     &store,
-    &request(DEFAULT_TENANT, keyspace_id, ""),
+    &request(DEFAULT_ORG, keyspace_id, ""),
     &Shutdown::new(),
   )
   .await
@@ -88,36 +88,36 @@ async fn bootstrap_rejects_empty_password() {
 }
 
 #[hio::test]
-async fn bootstrapped_listener_accepts_wire_login_without_tenant_hint() {
+async fn bootstrapped_listener_accepts_wire_login_without_org_hint() {
   let cluster = MockCluster::new();
   let codec = cluster.codec("anydb").expect("keyspace");
   let keyspace_id = codec.id();
   let client = || MockTiKvClient::new(cluster.clone(), codec.clone());
-  let store = TiKvTenantStore::new(client());
+  let store = TiKvOrgStore::new(client());
   let stop = Shutdown::new();
 
-  let tenant_id = bootstrap_default_mariadb(
+  let org_id = bootstrap_default_mariadb(
     &store,
-    &request(DEFAULT_TENANT, keyspace_id, "pw-maria"),
+    &request(DEFAULT_ORG, keyspace_id, "pw-maria"),
     &stop,
   )
   .await
-  .expect("bootstrap tenant");
+  .expect("bootstrap org");
 
   let engine =
     Rc::new(MariaDbEngine::try_from_backend(client(), client(), store.clone()).expect("engine"));
-  ensure_default_database(&engine, tenant_id, DEFAULT_MARIADB_DATABASE, &stop)
+  ensure_default_database(&engine, org_id, DEFAULT_MARIADB_DATABASE, &stop)
     .await
     .expect("bootstrap database");
   // Second pass must remain idempotent.
-  ensure_default_database(&engine, tenant_id, DEFAULT_MARIADB_DATABASE, &stop)
+  ensure_default_database(&engine, org_id, DEFAULT_MARIADB_DATABASE, &stop)
     .await
     .expect("idempotent database");
 
   let auth = Rc::new(MariaDbAuthPlane::with_tikv_node(8, store, 1, 0).expect("auth plane"));
   let server = MariaDbServer::from_shared(auth)
     .with_engine(engine)
-    .with_default_tenant(DEFAULT_TENANT);
+    .with_default_org(DEFAULT_ORG);
   let handle = spawn_server(server, active_cfg()).expect("spawn listener");
 
   let mut wire = Client::dial(handle.addr).await.expect("dial");
@@ -132,7 +132,7 @@ async fn bootstrapped_listener_accepts_wire_login_without_tenant_hint() {
     password: "pw-maria",
     claim: Some(AuthPlugin::MysqlNativePassword),
     claim_name: None,
-    tenant_attr: None,
+    org_attr: None,
     is_tls: false,
   };
   assert_eq!(wire.login(&identity, &opt).await.expect("login"), None);

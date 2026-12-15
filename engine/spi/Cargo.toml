@@ -3,7 +3,7 @@ name = "anydb_engine_spi"
 description = "Protocol-agnostic static-dispatch SPI traits shared across all anydb engines"
 keywords = ["database", "spi", "traits", "multi-protocol", "thread-per-core"]
 categories = ["database"]
-version = "0.1.1"
+version = "0.1.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -16,7 +16,7 @@ workspace = true
 [features]
 default = ["server"]
 # Transport-server seam: the SPI traits stay usable by pure logic crates
-# (`engine/tenant`, `engine/usage`, `engine/cdc`, `db/pg/proto`) without pulling the
+# (`engine/org`, `engine/usage`, `engine/cdc`, `db/pg/proto`) without pulling the
 # kernel network drivers or rustls.
 server = ["dep:hio"]
 

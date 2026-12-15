@@ -1,7 +1,7 @@
 //! Canonical single-format body and optional dialect TLV round-trips.
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId, TierPolicy,
+  ColId, DatabaseId, IndexId, OrgId, RoleId, SchemaId, ScopeId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{
   ColumnMeta, FIRST_USER_OID, ForeignKeyMeta, IndexKind, IndexMeta, MariaDbTableExt,
@@ -16,7 +16,7 @@ type TestResult = Result<()>;
 
 fn table_meta() -> TableMeta {
   TableMeta {
-    tenant_id: TenantId::new(7),
+    org_id: OrgId::new(7),
     db_id: DatabaseId::new(9),
     schema_id: SchemaId::new(3),
     table_id: TableId::new(11),

@@ -36,7 +36,7 @@ impl<S: MetaSource> VirtualSysTableScan<'_, S> {
     };
     if phase == 0 {
       let Some(table) = table else {
-        return match self.source.table_at(pos.tenant, pos.db, index) {
+        return match self.source.table_at(pos.org, pos.db, index) {
           Some(table) => (
             None,
             State::InfoTrigger(Box::new(InfoTriggerCursor {
@@ -52,7 +52,7 @@ impl<S: MetaSource> VirtualSysTableScan<'_, S> {
             })),
           ),
           None => {
-            let trigger_li = Rc::new(self.source.trigger_li(pos.tenant, pos.db));
+            let trigger_li = Rc::new(self.source.trigger_li(pos.org, pos.db));
             return (
               None,
               State::InfoTrigger(Box::new(InfoTriggerCursor {
@@ -139,7 +139,7 @@ impl<S: MetaSource> VirtualSysTableScan<'_, S> {
         })),
       );
     };
-    let Some(table) = self.source.table_by_oid(pos.tenant, pos.db, item.table_oid) else {
+    let Some(table) = self.source.table_by_oid(pos.org, pos.db, item.table_oid) else {
       return (
         None,
         State::InfoTrigger(Box::new(InfoTriggerCursor {
@@ -204,7 +204,7 @@ impl<S: MetaSource> VirtualSysTableScan<'_, S> {
     let Some(pos) = self.scope_li.get(scope).copied() else {
       return (None, State::Done);
     };
-    match self.source.sequence_at(pos.tenant, pos.db, index) {
+    match self.source.sequence_at(pos.org, pos.db, index) {
       Some(sequence) => (
         Some(info_sequence_row(self.source, self.ctx, pos, &sequence)),
         State::InfoSequence {
@@ -255,7 +255,7 @@ impl<S: MetaSource> VirtualSysTableScan<'_, S> {
           },
         );
       }
-      let routine_li = Rc::new(self.source.routine_li(pos.tenant, pos.db));
+      let routine_li = Rc::new(self.source.routine_li(pos.org, pos.db));
       return (
         None,
         State::InfoRoutine {
@@ -363,7 +363,7 @@ impl<S: MetaSource> VirtualSysTableScan<'_, S> {
           },
         );
       }
-      let routine_li = Rc::new(self.source.routine_li(pos.tenant, pos.db));
+      let routine_li = Rc::new(self.source.routine_li(pos.org, pos.db));
       return (
         None,
         State::InfoParameter {
@@ -439,7 +439,7 @@ impl<S: MetaSource> VirtualSysTableScan<'_, S> {
       return (None, State::Done);
     };
     let Some(table) = table else {
-      return match self.source.table_at(pos.tenant, pos.db, index) {
+      return match self.source.table_at(pos.org, pos.db, index) {
         Some(table) => (
           None,
           State::InfoRoleGrant(Box::new(InfoRoleGrantCursor {
@@ -494,7 +494,7 @@ impl<S: MetaSource> VirtualSysTableScan<'_, S> {
     }
     let acl = self
       .source
-      .table_acl_li(pos.tenant, pos.db, table.meta.table_id);
+      .table_acl_li(pos.org, pos.db, table.meta.table_id);
     let Some((grantee, bits)) = acl.get(entry) else {
       return (
         None,
@@ -564,7 +564,7 @@ impl<S: MetaSource> VirtualSysTableScan<'_, S> {
   fn role_name(&self, scope: Scope, role_id: RoleId) -> String {
     self
       .source
-      .role_by_id(scope.tenant, role_id)
+      .role_by_id(scope.org, role_id)
       .map_or_else(|| role_id.get().to_string(), |role| role.name.to_string())
   }
 }

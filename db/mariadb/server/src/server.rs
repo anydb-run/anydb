@@ -35,7 +35,7 @@ use crate::{
   engine::{COMMAND_QUERY, COMMAND_SLEEP, MariaDbEngine},
   error::{Error, Result},
   hook::MariaDbHook,
-  host::{TENANT_ATTR, connect_attr},
+  host::{ORG_ATTR, connect_attr},
   idle::MariaDbIdle,
   module::repl::spawn_core_driver,
   session::MariaDbSession,
@@ -80,8 +80,8 @@ pub struct MariaDbServer<B: KvClient = TiKvClient> {
   tls: Option<TlsAcceptorSlot>,
   /// Whether the listener expects TLS before the MariaDB handshake.
   tls_immediate: bool,
-  /// Deployment default tenant used when no routing hint is present.
-  default_tenant: Option<LocalHipStr<'static>>,
+  /// Deployment default org used when no routing hint is present.
+  default_org: Option<LocalHipStr<'static>>,
   /// Billing ring shared with the Infra core.
   usage: Option<UsageSender>,
   /// Cluster node identifier stamped into usage slices.
@@ -109,7 +109,7 @@ impl<B: KvClient> MariaDbServer<B> {
       guard: Rc::new(RefCell::new(HashMap::new())),
       tls: None,
       tls_immediate: false,
-      default_tenant: None,
+      default_org: None,
       usage: None,
       node_id: 0,
       conn_id: Cell::new(0),
@@ -179,10 +179,10 @@ impl<B: KvClient> MariaDbServer<B> {
     Ok(engine)
   }
 
-  /// Binds a deployment tenant used when no routing hint is present.
+  /// Binds a deployment org used when no routing hint is present.
   #[must_use]
-  pub fn with_default_tenant(mut self, tenant: impl Into<LocalHipStr<'static>>) -> Self {
-    self.default_tenant = Some(tenant.into());
+  pub fn with_default_org(mut self, org: impl Into<LocalHipStr<'static>>) -> Self {
+    self.default_org = Some(org.into());
     self
   }
 
@@ -329,9 +329,9 @@ impl<B: KvClient> MariaDbServer<B> {
       .unwrap_or(AUTH_MYSQL_NATIVE_PASSWORD)
       .to_owned();
     let mut client_response = response.auth_response.to_vec();
-    let tenant_hint = response
+    let org_hint = response
       .connect_attr
-      .and_then(|raw| connect_attr(raw, TENANT_ATTR))
+      .and_then(|raw| connect_attr(raw, ORG_ATTR))
       .map(str::to_owned);
     // An IPv4-mapped IPv6 peer must match the same ACL as its IPv4 form.
     let peer_host = wire.peer().map(|addr| addr.ip().to_canonical().to_string());
@@ -339,10 +339,10 @@ impl<B: KvClient> MariaDbServer<B> {
       engine: EngineKind::MariaDb,
       role_name: &username,
       database_name: &database,
-      tenant_hint: tenant_hint.as_deref(),
+      org_hint: org_hint.as_deref(),
       sni_host: sni.as_deref(),
       is_tls: wire.is_tls(),
-      default_tenant: self.default_tenant.as_ref().map(|name| name.as_str()),
+      default_org: self.default_org.as_ref().map(|name| name.as_str()),
     };
     let deadline = Instant::now() + STARTUP_TIMEOUT;
     let budget = TimeoutBudget::new(Some(deadline), None, None);

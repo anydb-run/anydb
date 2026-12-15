@@ -113,12 +113,12 @@ impl<B: KvClient> EngineCtx<B> {
   ///
   /// Both ports stay statically dispatched: a caller may select any
   /// [`CdcOpen`] feed body and [`GcPd`] source, while the keyspace, catalog and
-  /// tenant directory always come from this core. The GC handle is mandatory,
+  /// org directory always come from this core. The GC handle is mandatory,
   /// so a slot can never reach a safe-point call without its control plane.
   #[must_use]
   pub fn repl_backend_with<S: CdcOpen<B>, G: GcPd>(
     &self,
-    tenant_id: u64,
+    org_id: u64,
     db_id: u64,
     gc: Rc<G>,
   ) -> EmbedReplBackend<B, S, G> {
@@ -126,7 +126,7 @@ impl<B: KvClient> EngineCtx<B> {
       self.backend.clone(),
       self.store.keyspace.clone(),
       Rc::clone(&self.catalog.kv),
-      tenant_id,
+      org_id,
       db_id,
       gc,
     )
@@ -198,7 +198,7 @@ impl<B: KvClient> EngineCtx<B> {
     let (sys_backend, _) = sys.unwrap_or_else(|| (backend.clone(), keyspace.clone()));
     // The online DDL executor writes catalog descriptors and user index rows
     // through one backend, so the catalog stays on the data plane until that
-    // split exists; the tenant plane and every allocator already use `_sys`.
+    // split exists; the org plane and every allocator already use `_sys`.
     let catalog = Rc::new(Catalog::new(backend.clone())?);
     let auto_id = Rc::new(AutoIdCache::new(bounded_auto_id(sys_backend.clone(), cfg)?));
     // The online DDL executor owns a second `SysIdAllocator` on the data plane
@@ -230,7 +230,7 @@ impl<B: KvClient> EngineCtx<B> {
     };
     let catalog = CatalogPlane {
       kv: catalog,
-      dir: Rc::new(RefCell::new(TenantCatalog::default())),
+      dir: Rc::new(RefCell::new(OrgCatalog::default())),
       acl: RefCell::new(PgAclState::default()),
       auto_id,
       sys_id,
@@ -262,7 +262,7 @@ impl<B: KvClient> EngineCtx<B> {
     };
     let runtime = RuntimePlane {
       work_mem: cfg.work_mem,
-      default_tenant_timeout: cfg.default_tenant_timeout,
+      default_org_timeout: cfg.default_org_timeout,
       on_conflict_defer_autoid: cfg.on_conflict_defer_autoid,
       enable_rc_check_ts: cfg.enable_rc_check_ts,
       cpu_policy: GroupPolicy::default(),
@@ -283,8 +283,8 @@ impl<B: KvClient> EngineCtx<B> {
       inv_tx: RefCell::new(None),
       inv_overflow: Cell::new(false),
       db_state: RefCell::new(HashMap::default()),
-      tenant_cache: RefCell::new(tenant_cache::TenantAuthCache::default()),
-      tenant_plane_li: RefCell::new(Vec::new()),
+      org_cache: RefCell::new(org_cache::OrgAuthCache::default()),
+      org_plane_li: RefCell::new(Vec::new()),
       next_sub_id: Cell::new(0),
     };
     Ok(Self {

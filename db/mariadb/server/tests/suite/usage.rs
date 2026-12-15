@@ -8,7 +8,7 @@ use hio_sync::AbortSource;
 use crate::support::{
   client::{Client, LoginOpt},
   harness,
-  snapshot::{DATABASE, Identity, PASSWORD, ROLE_ID, TENANT_ID, USER},
+  snapshot::{DATABASE, Identity, ORG_ID, PASSWORD, ROLE_ID, USER},
 };
 
 /// Builds one plaintext login option.
@@ -19,7 +19,7 @@ fn opt() -> LoginOpt<'static> {
     password: PASSWORD,
     claim: None,
     claim_name: None,
-    tenant_attr: Some("acme"),
+    org_attr: Some("acme"),
     is_tls: false,
   }
 }
@@ -55,7 +55,7 @@ async fn usage_slice_reports_the_session_delta() {
   let slice = slice.expect("usage slice");
   assert_eq!(slice.engine(), Some(EngineKind::MariaDb));
   assert_eq!(slice.node_id, 9);
-  assert_eq!(slice.tenant_id, TENANT_ID);
+  assert_eq!(slice.org_id, ORG_ID);
   assert_eq!(slice.role_id, ROLE_ID);
   assert!(slice.net_byte_cnt > 0);
   assert!(slice.read_op_cnt >= 1);

@@ -15,7 +15,7 @@ type TestResult = Result<(), TestError>;
 
 async fn new_session() -> Result<test_support::MockSession, TestError> {
   let engine = Rc::new(test_support::mock_engine(&AnyDbConfig::default())?);
-  let (tenant, database, role) = engine
+  let (org, database, role) = engine
     .seed(
       "sqlancer",
       "sqlancer_db",
@@ -25,7 +25,7 @@ async fn new_session() -> Result<test_support::MockSession, TestError> {
     .await?;
   Ok(test_support::MockSession::new(
     engine,
-    auth_lookup(tenant, database, role).identity.clone(),
+    auth_lookup(org, database, role).identity.clone(),
   ))
 }
 

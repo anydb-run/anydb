@@ -26,7 +26,7 @@ use anydb_store::{SqlTxn, SqlTxnCfg, row_prefix};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
-const TENANT: u64 = 1;
+const ORG: u64 = 1;
 const DB: u64 = 2;
 
 fn block_on<F: Future>(fut: F) -> F::Output {
@@ -62,7 +62,7 @@ async fn put_key(cluster: &MockCluster, key: &[u8], value: &[u8]) {
 }
 
 fn insert_batch(scn: u64, key: &[u8], value: &[u8]) -> OracleChangeBatch {
-  let mut batch = OracleChangeBatch::new(TENANT, DB, OracleScn::new(scn));
+  let mut batch = OracleChangeBatch::new(ORG, DB, OracleScn::new(scn));
   batch.push(OracleChange::insert(
     key.to_vec(),
     value.to_vec(),
@@ -73,13 +73,7 @@ fn insert_batch(scn: u64, key: &[u8], value: &[u8]) -> OracleChangeBatch {
 }
 
 fn source(cluster: &MockCluster) -> OracleReplSource<MockTiKvClient> {
-  OracleReplSource::new(
-    client(cluster),
-    TENANT,
-    DB,
-    INBOUND_SLOT_ID,
-    OracleScn::ZERO,
-  )
+  OracleReplSource::new(client(cluster), ORG, DB, INBOUND_SLOT_ID, OracleScn::ZERO)
 }
 
 #[test]
@@ -119,14 +113,8 @@ fn source_applies_once_and_persists_the_slot_checkpoint() -> Result<(), Box<dyn 
       Some(b"alpha".as_slice())
     );
 
-    let resumed = OracleReplSource::resume(
-      client(&cluster),
-      TENANT,
-      DB,
-      INBOUND_SLOT_ID,
-      OracleScn::ZERO,
-    )
-    .await?;
+    let resumed =
+      OracleReplSource::resume(client(&cluster), ORG, DB, INBOUND_SLOT_ID, OracleScn::ZERO).await?;
     assert_eq!(resumed.checkpoint(), OracleScn::new(21));
     Ok::<(), Box<dyn StdError>>(())
   })
@@ -145,7 +133,7 @@ fn overlapping_batch_skips_the_committed_prefix() -> Result<(), Box<dyn StdError
       .apply_batch(&insert_batch(10, b"row-a", b"alpha"), &abort)
       .await?;
     // One transaction commits two rows at SCN 11 and must stay together.
-    let mut committed = OracleChangeBatch::new(TENANT, DB, OracleScn::new(11));
+    let mut committed = OracleChangeBatch::new(ORG, DB, OracleScn::new(11));
     for (key, value) in [
       (b"row-b".as_slice(), b"beta".as_slice()),
       (b"row-b2", b"beta2"),
@@ -160,20 +148,14 @@ fn overlapping_batch_skips_the_committed_prefix() -> Result<(), Box<dyn StdError
     applier.apply_batch(&committed, &abort).await?;
 
     // Simulate a crash restart: resume reads the persisted checkpoint.
-    let mut applier = OracleReplSource::resume(
-      client(&cluster),
-      TENANT,
-      DB,
-      INBOUND_SLOT_ID,
-      OracleScn::ZERO,
-    )
-    .await?;
+    let mut applier =
+      OracleReplSource::resume(client(&cluster), ORG, DB, INBOUND_SLOT_ID, OracleScn::ZERO).await?;
     assert_eq!(applier.checkpoint(), OracleScn::new(11));
 
     // The retried batch starts at the already committed SCN 11 and continues
     // with SCN 12. Re-applying either row at SCN 11 would fail its insert
     // before-image check.
-    let mut overlap = OracleChangeBatch::new(TENANT, DB, OracleScn::new(12));
+    let mut overlap = OracleChangeBatch::new(ORG, DB, OracleScn::new(12));
     for (key, value) in [
       (b"row-b".as_slice(), b"beta".as_slice()),
       (b"row-b2", b"beta2"),
@@ -216,7 +198,7 @@ fn mismatching_before_image_rolls_back_every_write() -> Result<(), Box<dyn StdEr
     let abort = abort_source.token();
     let mut applier = source(&cluster);
 
-    let mut batch = OracleChangeBatch::new(TENANT, DB, OracleScn::new(22));
+    let mut batch = OracleChangeBatch::new(ORG, DB, OracleScn::new(22));
     batch.push(OracleChange::update(
       b"row-1".to_vec(),
       b"stale".to_vec(),
@@ -244,7 +226,7 @@ fn out_of_order_batch_is_rejected_without_writes() -> Result<(), Box<dyn StdErro
     let abort = abort_source.token();
     let mut applier = source(&cluster);
 
-    let mut batch = OracleChangeBatch::new(TENANT, DB, OracleScn::new(25));
+    let mut batch = OracleChangeBatch::new(ORG, DB, OracleScn::new(25));
     batch.push(OracleChange::insert(
       b"row-1".to_vec(),
       b"a".to_vec(),
@@ -273,7 +255,7 @@ fn foreign_scope_batch_is_rejected() -> Result<(), Box<dyn StdError>> {
     let abort = abort_source.token();
     let mut applier = source(&cluster);
     let mut batch = insert_batch(21, b"row-1", b"alpha");
-    batch.tenant_id = TENANT + 1;
+    batch.org_id = ORG + 1;
     assert!(applier.apply_batch(&batch, &abort).await.is_err());
     assert!(read_key(&cluster, b"row-1").await.is_none());
     Ok::<(), Box<dyn StdError>>(())
@@ -331,7 +313,7 @@ fn outbound_stream_round_trips_through_the_native_applier() -> Result<(), Box<dy
       .await?
       .expect("non-empty batch");
 
-    let batch = decode_batch(TENANT, DB, &frame.wire)?;
+    let batch = decode_batch(ORG, DB, &frame.wire)?;
     assert_eq!(batch.scn, OracleScn::new(30));
     assert_eq!(batch.len(), 3);
     assert_eq!(batch.change_li[0].kind, OracleChangeKind::Insert);
@@ -566,7 +548,7 @@ fn decoder_drops_the_echo_of_its_own_replica_tag() -> Result<(), Box<dyn StdErro
       29,
       30,
     );
-    let batch = decode_batch(TENANT, DB, &wire)?;
+    let batch = decode_batch(ORG, DB, &wire)?;
     assert_eq!(batch.scn, OracleScn::new(30));
     assert!(batch.is_empty(), "own replica echo must be dropped");
 
@@ -589,7 +571,7 @@ fn decoder_keeps_a_foreign_replica_change() -> Result<(), Box<dyn StdError>> {
     let cluster = MockCluster::new();
     let foreign = ReplicaTag::new(1).expect("pg tag");
     let wire = encode_with_origin(CdcOrigin::Replica(foreign), 31, b"pg-row", b"value", 30, 31);
-    let batch = decode_batch(TENANT, DB, &wire)?;
+    let batch = decode_batch(ORG, DB, &wire)?;
     assert_eq!(batch.len(), 1);
     assert_eq!(batch.change_li[0].kind, OracleChangeKind::Insert);
 
@@ -609,16 +591,16 @@ fn decoder_keeps_a_foreign_replica_change() -> Result<(), Box<dyn StdError>> {
 fn decoder_rejects_unknown_flags_and_an_inconsistent_origin() -> Result<(), Box<dyn StdError>> {
   let wire = encode_with_origin(CdcOrigin::Local, 30, b"row", b"v", 29, 30);
   let unknown = mutate_payload(&wire, |payload| payload[20] |= 0x04);
-  assert!(decode_batch(TENANT, DB, &unknown).is_err());
+  assert!(decode_batch(ORG, DB, &unknown).is_err());
   let inconsistent = mutate_payload(&wire, |payload| payload[20] |= 0x02);
-  assert!(decode_batch(TENANT, DB, &inconsistent).is_err());
+  assert!(decode_batch(ORG, DB, &inconsistent).is_err());
   Ok(())
 }
 
 #[test]
 fn decoder_rejects_a_change_committed_above_the_batch_scn() {
   let wire = encode_with_origin(CdcOrigin::Local, 20, b"row", b"v", 19, 30);
-  assert!(decode_batch(TENANT, DB, &wire).is_err());
+  assert!(decode_batch(ORG, DB, &wire).is_err());
 }
 
 #[test]
@@ -629,7 +611,7 @@ fn ddl_change_is_rejected_before_any_write() -> Result<(), Box<dyn StdError>> {
     let abort_source = AbortSource::new();
     let abort = abort_source.token();
     let mut applier = source(&cluster);
-    let mut batch = OracleChangeBatch::new(TENANT, DB, OracleScn::new(40));
+    let mut batch = OracleChangeBatch::new(ORG, DB, OracleScn::new(40));
     batch.push(
       OracleChange::insert(b"row".to_vec(), b"v".to_vec(), Tso::new(39), Tso::new(40))
         .with_table("HR.EMP")
@@ -743,7 +725,7 @@ fn a_late_change_failure_rolls_back_earlier_changes_and_the_slot() -> Result<(),
     let abort = abort_source.token();
     let mut applier = source(&cluster);
 
-    let mut batch = OracleChangeBatch::new(TENANT, DB, OracleScn::new(22));
+    let mut batch = OracleChangeBatch::new(ORG, DB, OracleScn::new(22));
     batch.push(OracleChange::insert(
       b"row-ins".to_vec(),
       b"new".to_vec(),
@@ -785,14 +767,8 @@ fn restart_resumes_from_the_slot_and_skips_replayed_scn() -> Result<(), Box<dyn 
       .apply_batch(&insert_batch(30, b"row-2", b"b"), &abort)
       .await?;
 
-    let mut resumed = OracleReplSource::resume(
-      client(&cluster),
-      TENANT,
-      DB,
-      INBOUND_SLOT_ID,
-      OracleScn::ZERO,
-    )
-    .await?;
+    let mut resumed =
+      OracleReplSource::resume(client(&cluster), ORG, DB, INBOUND_SLOT_ID, OracleScn::ZERO).await?;
     assert_eq!(resumed.checkpoint(), OracleScn::new(30));
     assert_eq!(
       resumed

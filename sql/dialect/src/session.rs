@@ -1,7 +1,7 @@
 //! Four-layer session variable store shared by every dialect.
 //!
 //! A value resolves from the transaction-local layer first, then the session
-//! layer, the tenant/database layer and finally the server-wide layer. The
+//! layer, the org/database layer and finally the server-wide layer. The
 //! transaction-local layer reproduces PostgreSQL `SET LOCAL` semantics:
 //!
 //! - `SET LOCAL` writes the transaction layer and is discarded on both `COMMIT`
@@ -18,7 +18,7 @@ use std::{
   collections::{BTreeMap, BTreeSet},
 };
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 
 use crate::{mariadb_mode::MariaDbSqlMode, policy::DivByZeroMode, trait_def::SqlDialect};
 
@@ -244,7 +244,7 @@ pub const TXN_SETTING_VAR: &str = "transaction_setting";
 /// Four-layer session variable store for dialect `D`.
 #[derive(Debug)]
 pub struct SessionVarStore<D: SqlDialect> {
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   global: BTreeMap<String, VarValue>,
   scope: BTreeMap<String, VarValue>,
@@ -263,14 +263,14 @@ pub struct SessionVarStore<D: SqlDialect> {
 
 impl<D: SqlDialect> Default for SessionVarStore<D> {
   fn default() -> Self {
-    Self::new(TenantId(0), DatabaseId(0))
+    Self::new(OrgId(0), DatabaseId(0))
   }
 }
 
 impl<D: SqlDialect> Clone for SessionVarStore<D> {
   fn clone(&self) -> Self {
     Self {
-      tenant_id: self.tenant_id,
+      org_id: self.org_id,
       db_id: self.db_id,
       global: self.global.clone(),
       scope: self.scope.clone(),
@@ -286,10 +286,10 @@ impl<D: SqlDialect> Clone for SessionVarStore<D> {
 }
 
 impl<D: SqlDialect> SessionVarStore<D> {
-  /// Builds an empty store for one tenant/database scope.
-  pub fn new(tenant_id: TenantId, db_id: DatabaseId) -> Self {
+  /// Builds an empty store for one org/database scope.
+  pub fn new(org_id: OrgId, db_id: DatabaseId) -> Self {
     Self {
-      tenant_id,
+      org_id,
       db_id,
       global: BTreeMap::new(),
       scope: BTreeMap::new(),
@@ -303,13 +303,13 @@ impl<D: SqlDialect> SessionVarStore<D> {
     }
   }
 
-  /// Tenant of the tenant/database layer.
+  /// Org of the org/database layer.
   #[inline]
-  pub const fn tenant_id(&self) -> TenantId {
-    self.tenant_id
+  pub const fn org_id(&self) -> OrgId {
+    self.org_id
   }
 
-  /// Database of the tenant/database layer.
+  /// Database of the org/database layer.
   #[inline]
   pub const fn db_id(&self) -> DatabaseId {
     self.db_id
@@ -321,10 +321,10 @@ impl<D: SqlDialect> SessionVarStore<D> {
     self.txn_active
   }
 
-  /// Rebinds the tenant/database layer, discarding a previous scope.
-  pub fn bind_scope(&mut self, tenant_id: TenantId, db_id: DatabaseId) {
-    if (tenant_id, db_id) != (self.tenant_id, self.db_id) {
-      self.tenant_id = tenant_id;
+  /// Rebinds the org/database layer, discarding a previous scope.
+  pub fn bind_scope(&mut self, org_id: OrgId, db_id: DatabaseId) {
+    if (org_id, db_id) != (self.org_id, self.db_id) {
+      self.org_id = org_id;
       self.db_id = db_id;
       self.scope.clear();
     }
@@ -361,7 +361,7 @@ impl<D: SqlDialect> SessionVarStore<D> {
     self.global.insert(norm_key(key).into_owned(), value.into());
   }
 
-  /// Writes the tenant/database layer.
+  /// Writes the org/database layer.
   pub fn set_scope(&mut self, key: &str, value: impl Into<VarValue>) {
     self.scope.insert(norm_key(key).into_owned(), value.into());
   }

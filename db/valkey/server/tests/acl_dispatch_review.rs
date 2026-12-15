@@ -1,6 +1,6 @@
 //! Dispatch, idle revocation, subcommand arity and cross-node ACL regressions.
 
-use anydb_base::TenantId;
+use anydb_base::OrgId;
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_server::{
   SessionControl, ValkeySession,
@@ -14,7 +14,7 @@ use support::{
   snapshot::{MockServer, auth, server_from},
 };
 
-const TENANT: &str = "acme";
+const ORG: &str = "acme";
 const ADMIN: &str = "alice";
 const PASSWORD: &str = "secret";
 
@@ -51,7 +51,7 @@ fn user(server: &MockServer, name: &str, password: &str, client_id: u64) -> Valk
   let (out, _) = run(
     server,
     &mut session,
-    &["AUTH", &format!("{name}@{TENANT}"), password],
+    &["AUTH", &format!("{name}@{ORG}"), password],
   );
   assert_eq!(out, b"+OK\r\n", "user {name} must authenticate");
   session
@@ -342,10 +342,10 @@ fn runtime_user_document_round_trips_the_runtime_flag() {
     "flagged",
     &["reset", "on", ">pw", "resetkeys", "+@all"],
   );
-  let record = server.auth().user(TENANT, "flagged").expect("runtime user");
+  let record = server.auth().user(ORG, "flagged").expect("runtime user");
   assert!(record.is_runtime_role);
-  let tenant_id = TenantId::new(support::snapshot::TENANT_ID);
-  let raw = encode_acl_user(tenant_id, &record).expect("encode");
-  let decoded = decode_acl_user(tenant_id, TENANT, "flagged", &raw).expect("decode");
+  let org_id = OrgId::new(support::snapshot::ORG_ID);
+  let raw = encode_acl_user(org_id, &record).expect("encode");
+  let decoded = decode_acl_user(org_id, ORG, "flagged", &raw).expect("decode");
   assert!(decoded.is_runtime_role);
 }

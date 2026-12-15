@@ -66,7 +66,7 @@ pub(super) fn build_class_row(entry: ClassEntry<'_>) -> Row {
 
 pub(super) fn class_row<S: MetaSource>(
   source: &S,
-  tenant: TenantId,
+  org: OrgId,
   table: &TableSnapshot,
   rel_type: u32,
 ) -> Row {
@@ -82,7 +82,7 @@ pub(super) fn class_row<S: MetaSource>(
     name: meta.name.as_str(),
     schema_id: meta.schema_id,
     rel_type,
-    relowner: role_row::role_pg_oid(source, tenant, meta.owner),
+    relowner: role_row::role_pg_oid(source, org, meta.owner),
     relam: 2,
     relfilenode: meta.phys_table_id,
     relallfrozen: meta.relallfrozen,
@@ -106,10 +106,10 @@ pub(super) fn class_row<S: MetaSource>(
     relreplident: meta.replica_identity.as_char(),
     relacl: format_acl_array_datum(
       source,
-      tenant,
+      org,
       meta.owner,
       AclBitKind::Relation,
-      source.table_acl_grant_li(tenant, meta.db_id, meta.table_id),
+      source.table_acl_grant_li(org, meta.db_id, meta.table_id),
       true,
     ),
   })
@@ -117,7 +117,7 @@ pub(super) fn class_row<S: MetaSource>(
 
 pub(super) fn index_class_row<S: MetaSource>(
   source: &S,
-  tenant: TenantId,
+  org: OrgId,
   table: &TableMeta,
   index: &IndexMeta,
 ) -> Row {
@@ -126,7 +126,7 @@ pub(super) fn index_class_row<S: MetaSource>(
     name: index.name.as_str(),
     schema_id: table.schema_id,
     rel_type: 0,
-    relowner: role_row::role_pg_oid(source, tenant, table.owner),
+    relowner: role_row::role_pg_oid(source, org, table.owner),
     relam: index_am_oid(&index.kind),
     relfilenode: 0,
     relallfrozen: 0,
@@ -188,15 +188,10 @@ pub(super) fn view_class_row<S: MetaSource>(
     relreplident: 'n',
     relacl: format_acl_array_datum(
       source,
-      scope.tenant,
+      scope.org,
       fallback_owner,
       AclBitKind::Relation,
-      source.obj_acl_grant_li(
-        scope.tenant,
-        scope.db,
-        OBJ_ACL_VIEW,
-        u64::from(view.view_id),
-      ),
+      source.obj_acl_grant_li(scope.org, scope.db, OBJ_ACL_VIEW, u64::from(view.view_id)),
       true,
     ),
   })
@@ -234,10 +229,10 @@ pub(super) fn sequence_class_row<S: MetaSource>(
     relreplident: 'n',
     relacl: format_acl_array_datum(
       source,
-      scope.tenant,
+      scope.org,
       fallback_owner,
       AclBitKind::Sequence,
-      source.obj_acl_grant_li(scope.tenant, scope.db, OBJ_ACL_SEQUENCE, u64::from(oid)),
+      source.obj_acl_grant_li(scope.org, scope.db, OBJ_ACL_SEQUENCE, u64::from(oid)),
       true,
     ),
   })
@@ -251,15 +246,15 @@ fn non_table_owner_id<S: MetaSource>(
   schema_id: SchemaId,
 ) -> RoleId {
   source
-    .obj_owner_id(scope.tenant, scope.db, kind, obj_id)
+    .obj_owner_id(scope.org, scope.db, kind, obj_id)
     .or_else(|| {
       source
-        .schema_by_id(scope.tenant, scope.db, schema_id)
+        .schema_by_id(scope.org, scope.db, schema_id)
         .map(|schema| schema.owner_role_id)
     })
     .or_else(|| {
       source
-        .database_by_id(scope.tenant, scope.db)
+        .database_by_id(scope.org, scope.db)
         .map(|database| database.owner_role_id)
     })
     .unwrap_or(RoleId::new(10))

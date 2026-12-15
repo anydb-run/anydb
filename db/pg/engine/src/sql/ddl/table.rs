@@ -45,7 +45,7 @@ pub(super) async fn exec_create_table<B: KvClient>(
     let exists = engine
       .catalog
       .kv
-      .get_schema(auth.tenant_id, auth.db_id, schema_id, budget)
+      .get_schema(auth.org_id, auth.db_id, schema_id, budget)
       .await
       .map_err(store_diag)?
       .is_some();
@@ -56,14 +56,14 @@ pub(super) async fn exec_create_table<B: KvClient>(
         name: LocalHipStr::from(schema_name),
         owner_role_id: auth.role_id,
       };
-      catalog_store::persist_schema_row(&engine.catalog.kv, auth.tenant_id, &schema, budget)
+      catalog_store::persist_schema_row(&engine.catalog.kv, auth.org_id, &schema, budget)
         .await
         .map_err(store_diag)?;
       engine
         .catalog
         .dir
         .borrow_mut()
-        .insert_schema(auth.tenant_id, schema);
+        .insert_schema(auth.org_id, schema);
     }
     let name = part_li
       .last()
@@ -98,7 +98,7 @@ pub(super) async fn exec_create_table<B: KvClient>(
       .catalog
       .dir
       .borrow()
-      .table(auth.tenant_id, auth.db_id, &source_name)
+      .table(auth.org_id, auth.db_id, &source_name)
       .map(|entry| entry.meta.clone())
       .ok_or_else(|| {
         PgDiag::new(
@@ -152,13 +152,13 @@ pub(super) async fn exec_create_table<B: KvClient>(
     .catalog
     .dir
     .borrow()
-    .table_in(auth.tenant_id, auth.db_id, schema_id, &parsed.name)
+    .table_in(auth.org_id, auth.db_id, schema_id, &parsed.name)
     .is_some();
   let live_exists = !exists_in_dir
     && engine
       .catalog
       .kv
-      .list_table_with_ext_li(auth.tenant_id, auth.db_id, budget)
+      .list_table_with_ext_li(auth.org_id, auth.db_id, budget)
       .await
       .map_err(store_diag)?
       .iter()
@@ -185,7 +185,7 @@ pub(super) async fn exec_create_table<B: KvClient>(
   });
   for idx in &mut parsed.index_li {
     let oid = engine
-      .alloc_oid(auth.tenant_id, auth.db_id, budget)
+      .alloc_oid(auth.org_id, auth.db_id, budget)
       .await
       .map_err(store_diag)?;
     idx.pg_oid = oid;
@@ -194,14 +194,14 @@ pub(super) async fn exec_create_table<B: KvClient>(
   let mut constraint_li = Vec::with_capacity(parsed.constraint_li.len());
   for constraint in parsed.constraint_li {
     let pg_oid = engine
-      .alloc_nonzero_oid(auth.tenant_id, auth.db_id, budget)
+      .alloc_nonzero_oid(auth.org_id, auth.db_id, budget)
       .await
       .map_err(store_diag)?;
     constraint_li.push(constraint.into_meta(pg_oid));
   }
   let meta = engine
     .create_table_with_ext(
-      auth.tenant_id,
+      auth.org_id,
       auth.db_id,
       CreateTableSpec {
         schema_id,
@@ -223,7 +223,7 @@ pub(super) async fn exec_create_table<B: KvClient>(
     .await
     .map_err(store_diag)?;
   engine.catalog.dir.borrow_mut().insert_table(
-    auth.tenant_id,
+    auth.org_id,
     auth.db_id,
     parsed.name.clone(),
     EmbedTable {
@@ -239,7 +239,7 @@ pub(super) async fn exec_create_table<B: KvClient>(
     // sequence: a same-named independent sequence forces a numeric suffix.
     let seq_name = unique_sequence_name(engine, auth, schema_id, &base_name)?;
     let pg_oid = engine
-      .alloc_nonzero_oid(auth.tenant_id, auth.db_id, budget)
+      .alloc_nonzero_oid(auth.org_id, auth.db_id, budget)
       .await
       .map_err(engine_diag)?;
     let entry = SequenceEntry {
@@ -263,7 +263,7 @@ pub(super) async fn exec_create_table<B: KvClient>(
     };
     catalog_store::persist_sequence_row(
       &engine.catalog.kv,
-      auth.tenant_id,
+      auth.org_id,
       auth.db_id,
       &entry,
       budget,
@@ -280,7 +280,7 @@ pub(super) async fn exec_create_table<B: KvClient>(
     )
     .await?;
     let def_seq_li = engine.catalog.acl.borrow().matching_default_grantee_li(
-      auth.tenant_id,
+      auth.org_id,
       auth.db_id,
       auth.role_id,
       schema_id,
@@ -297,7 +297,7 @@ pub(super) async fn exec_create_table<B: KvClient>(
         })
         .collect();
       let target = ObjAclTarget {
-        tenant_id: auth.tenant_id,
+        org_id: auth.org_id,
         db_id: auth.db_id,
         kind: ObjAclKind::Sequence,
         obj_id: u64::from(pg_oid.get()),
@@ -321,7 +321,7 @@ pub(super) async fn exec_create_table<B: KvClient>(
       .catalog
       .dir
       .borrow_mut()
-      .insert_sequence(auth.tenant_id, auth.db_id, entry);
+      .insert_sequence(auth.org_id, auth.db_id, entry);
   }
 
   if let Some((strategy_name, key_col_name, modulus)) = part_clause {
@@ -390,7 +390,7 @@ pub(super) async fn register_partition_scheme<B: KvClient>(
       .tier2
       .create_partition_scheme(
         PartitionRoot {
-          tenant_id: auth.tenant_id,
+          org_id: auth.org_id,
           db_id: auth.db_id,
           table: table_name,
           root_table_id: meta.table_id.get(),
@@ -409,7 +409,7 @@ pub(super) async fn register_partition_scheme<B: KvClient>(
         .tier2
         .attach_partition(
           PartitionRoot {
-            tenant_id: auth.tenant_id,
+            org_id: auth.org_id,
             db_id: auth.db_id,
             table: table_name,
             root_table_id: meta.table_id.get(),
@@ -441,7 +441,7 @@ pub(super) async fn register_partition_scheme<B: KvClient>(
       .tier2
       .create_partition_scheme(
         PartitionRoot {
-          tenant_id: auth.tenant_id,
+          org_id: auth.org_id,
           db_id: auth.db_id,
           table: table_name,
           root_table_id: meta.table_id.get(),
@@ -455,13 +455,7 @@ pub(super) async fn register_partition_scheme<B: KvClient>(
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
   }
   engine
-    .persist_table(
-      auth.tenant_id,
-      auth.db_id,
-      meta.schema_id,
-      table_name,
-      budget,
-    )
+    .persist_table(auth.org_id, auth.db_id, meta.schema_id, table_name, budget)
     .await
     .map_err(store_diag)?;
   Ok(())
@@ -479,7 +473,7 @@ pub(super) async fn create_table_from_parent<B: KvClient>(
   let mut constraint_li = Vec::with_capacity(parent.constraint_li.len());
   for constraint in &parent.constraint_li {
     let pg_oid = engine
-      .alloc_nonzero_oid(auth.tenant_id, auth.db_id, budget)
+      .alloc_nonzero_oid(auth.org_id, auth.db_id, budget)
       .await
       .map_err(store_diag)?;
     let mut copy = constraint.clone();
@@ -488,7 +482,7 @@ pub(super) async fn create_table_from_parent<B: KvClient>(
   }
   let meta = engine
     .create_table_with_ext(
-      auth.tenant_id,
+      auth.org_id,
       auth.db_id,
       CreateTableSpec {
         schema_id: parent.schema_id,
@@ -510,7 +504,7 @@ pub(super) async fn create_table_from_parent<B: KvClient>(
     .await
     .map_err(store_diag)?;
   engine.catalog.dir.borrow_mut().insert_table(
-    auth.tenant_id,
+    auth.org_id,
     auth.db_id,
     name.to_owned(),
     EmbedTable {
@@ -536,7 +530,7 @@ pub(super) async fn create_partition_child<B: KvClient>(
     .catalog
     .dir
     .borrow()
-    .table(auth.tenant_id, auth.db_id, parent_name)
+    .table(auth.org_id, auth.db_id, parent_name)
     .map(|e| e.meta.clone())
     .ok_or_else(|| {
       PgDiag::new(
@@ -548,7 +542,7 @@ pub(super) async fn create_partition_child<B: KvClient>(
   let bound_clean = strip_partition_by(bound_raw);
   let key_kind_li = engine
     .tier2
-    .part_snapshot_for_table(auth.tenant_id, auth.db_id, parent_meta.table_id.get())
+    .part_snapshot_for_table(auth.org_id, auth.db_id, parent_meta.table_id.get())
     .map(|snap| snap.key_kind_li)
     .unwrap_or_default();
   let bound = parse_part_bound_for(bound_clean, &key_kind_li)?;
@@ -557,7 +551,7 @@ pub(super) async fn create_partition_child<B: KvClient>(
     .tier2
     .attach_partition(
       PartitionRoot {
-        tenant_id: auth.tenant_id,
+        org_id: auth.org_id,
         db_id: auth.db_id,
         table: parent_name,
         root_table_id: parent_meta.table_id.get(),
@@ -573,7 +567,7 @@ pub(super) async fn create_partition_child<B: KvClient>(
     .map_err(|err| pg_error(SQLSTATE_INVALID_OBJECT_DEFINITION, err))?;
   engine
     .persist_table(
-      auth.tenant_id,
+      auth.org_id,
       auth.db_id,
       parent_meta.schema_id,
       parent_meta.name.as_str(),
@@ -612,13 +606,13 @@ fn unique_sequence_name<B: KvClient>(
   let dir = engine.catalog.dir.borrow();
   let is_free = |name: &str| {
     dir
-      .sequence_in(auth.tenant_id, auth.db_id, schema_id, name)
+      .sequence_in(auth.org_id, auth.db_id, schema_id, name)
       .is_none()
       && dir
-        .table_in(auth.tenant_id, auth.db_id, schema_id, name)
+        .table_in(auth.org_id, auth.db_id, schema_id, name)
         .is_none()
       && dir
-        .view_in(auth.tenant_id, auth.db_id, schema_id, name)
+        .view_in(auth.org_id, auth.db_id, schema_id, name)
         .is_none()
   };
   if is_free(base) {
@@ -646,7 +640,7 @@ async fn apply_default_table_acl<B: KvClient>(
     .catalog
     .acl
     .borrow()
-    .matching_default_table_grantee_li(auth.tenant_id, auth.db_id, meta.owner, meta.schema_id);
+    .matching_default_table_grantee_li(auth.org_id, auth.db_id, meta.owner, meta.schema_id);
   if default_li.is_empty() {
     return Ok(());
   }
@@ -664,7 +658,7 @@ async fn apply_default_table_acl<B: KvClient>(
     .collect();
   catalog_store::persist_table_acl(
     &engine.catalog.kv,
-    auth.tenant_id,
+    auth.org_id,
     auth.db_id,
     meta.table_id,
     TableAclUpdate::Full(grant_li.clone()),
@@ -672,11 +666,10 @@ async fn apply_default_table_acl<B: KvClient>(
   )
   .await
   .map_err(engine_diag)?;
-  engine.catalog.acl.borrow_mut().set_table_acl(
-    auth.tenant_id,
-    auth.db_id,
-    meta.table_id,
-    &grant_li,
-  );
+  engine
+    .catalog
+    .acl
+    .borrow_mut()
+    .set_table_acl(auth.org_id, auth.db_id, meta.table_id, &grant_li);
   Ok(())
 }

@@ -13,8 +13,8 @@ use anydb_kv::KvClient;
 use crate::{
   Error, Result, ValkeyMeta, ValkeyStore, ValkeyType,
   key::{
-    KEY_HASH_LEN, KEYSPACE_HEAD_LEN, hash_data_end, hash_data_start, set_data_end,
-    set_data_start, set_index_member_end, set_index_start,
+    KEY_HASH_LEN, KEYSPACE_HEAD_LEN, hash_data_end, hash_data_start, set_data_end, set_data_start,
+    set_index_member_end, set_index_start,
   },
   meta::{STRING_ENC_CHUNKED, STRING_ENC_INLINE, STRING_ENC_INT64},
   set_inline_decode,
@@ -281,8 +281,8 @@ fn hash_range<B: KvClient + 'static>(
   meta: &ValkeyMeta,
 ) -> (Vec<u8>, Vec<u8>) {
   (
-    hash_data_start(store.tenant_id, store.phys_db.get(), meta.version),
-    hash_data_end(store.tenant_id, store.phys_db.get(), meta.version),
+    hash_data_start(store.org_id, store.phys_db.get(), meta.version),
+    hash_data_end(store.org_id, store.phys_db.get(), meta.version),
   )
 }
 
@@ -292,8 +292,8 @@ fn set_data_range<B: KvClient + 'static>(
   meta: &ValkeyMeta,
 ) -> (Vec<u8>, Vec<u8>) {
   (
-    set_data_start(store.tenant_id, store.phys_db.get(), meta.version),
-    set_data_end(store.tenant_id, store.phys_db.get(), meta.version),
+    set_data_start(store.org_id, store.phys_db.get(), meta.version),
+    set_data_end(store.org_id, store.phys_db.get(), meta.version),
   )
 }
 
@@ -303,8 +303,8 @@ fn set_index_range<B: KvClient + 'static>(
   meta: &ValkeyMeta,
 ) -> (Vec<u8>, Vec<u8>) {
   (
-    set_index_start(store.tenant_id, store.phys_db.get(), meta.version),
-    set_index_member_end(store.tenant_id, store.phys_db.get(), meta.version),
+    set_index_start(store.org_id, store.phys_db.get(), meta.version),
+    set_index_member_end(store.org_id, store.phys_db.get(), meta.version),
   )
 }
 
@@ -314,8 +314,8 @@ fn zset_data_range<B: KvClient + 'static>(
   meta: &ValkeyMeta,
 ) -> (Vec<u8>, Vec<u8>) {
   (
-    zset_data_start(store.tenant_id, store.phys_db.get(), meta.version),
-    zset_data_end(store.tenant_id, store.phys_db.get(), meta.version),
+    zset_data_start(store.org_id, store.phys_db.get(), meta.version),
+    zset_data_end(store.org_id, store.phys_db.get(), meta.version),
   )
 }
 
@@ -325,7 +325,7 @@ fn zset_index_range<B: KvClient + 'static>(
   meta: &ValkeyMeta,
 ) -> (Vec<u8>, Vec<u8>) {
   (
-    zset_index_start(store.tenant_id, store.phys_db.get(), meta.version),
-    zset_index_end(store.tenant_id, store.phys_db.get(), meta.version),
+    zset_index_start(store.org_id, store.phys_db.get(), meta.version),
+    zset_index_end(store.org_id, store.phys_db.get(), meta.version),
   )
 }

@@ -92,12 +92,12 @@ impl<B: KvClient> MariaDbSession<B> {
     node_id: u64,
     usage_sink: Option<UsageSink>,
   ) -> Self {
-    let var = store::default_store(identity.tenant_id, identity.db_id);
+    let var = store::default_store(identity.org_id, identity.db_id);
     let effective = resolve_timeout(&var, &identity);
     let mut usage = UsageSlice::new(
       EngineKind::MariaDb,
       node_id,
-      identity.tenant_id,
+      identity.org_id,
       identity.db_id,
       identity.role_id,
     );
@@ -183,7 +183,7 @@ impl<B: KvClient> MariaDbSession<B> {
   /// a value that does not fit the target variable.
   pub fn apply_set(&mut self, set: &SetStmt) -> Result<()> {
     if set.reset_all {
-      self.var = store::default_store(self.identity.tenant_id, self.identity.db_id);
+      self.var = store::default_store(self.identity.org_id, self.identity.db_id);
       self.recompute_timeout();
       return Ok(());
     }
@@ -311,7 +311,7 @@ impl<B: KvClient> MariaDbSession<B> {
 
   /// Restores default variables and drops every prepared statement.
   pub fn reset(&mut self) {
-    self.var = store::default_store(self.identity.tenant_id, self.identity.db_id);
+    self.var = store::default_store(self.identity.org_id, self.identity.db_id);
     binlog::seed_globals(self);
     self.prep.clear();
     self.cursor.clear();
@@ -369,7 +369,7 @@ impl<B: KvClient> MariaDbSession<B> {
 
   /// Drops the mutable state already captured by an overlay.
   pub fn clear_dehydrated(&mut self) {
-    self.var = store::default_store(self.identity.tenant_id, self.identity.db_id);
+    self.var = store::default_store(self.identity.org_id, self.identity.db_id);
     binlog::seed_globals(self);
     self.prep.clear();
     self.cursor.clear();
@@ -495,7 +495,7 @@ fn resolve_timeout(
   };
   EffectiveTimeout::resolve(
     session,
-    identity.tenant_ceiling,
+    identity.org_ceiling,
     identity.db_ceiling,
     identity.role_ceiling,
   )

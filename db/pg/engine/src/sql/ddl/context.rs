@@ -56,7 +56,7 @@ pub(super) fn resolve_create_schema<B: KvClient>(
       .map(String::as_str)
       .unwrap_or_default();
     let schema = dir
-      .schema(auth.tenant_id, auth.db_id, schema_name)
+      .schema(auth.org_id, auth.db_id, schema_name)
       .ok_or_else(|| PgDiag::new("3F000", format!("schema \"{schema_name}\" does not exist")))?;
     return Ok((schema.schema_id, name));
   }
@@ -66,7 +66,7 @@ pub(super) fn resolve_create_schema<B: KvClient>(
     } else {
       entry.as_str()
     };
-    if let Some(schema) = dir.schema(auth.tenant_id, auth.db_id, candidate) {
+    if let Some(schema) = dir.schema(auth.org_id, auth.db_id, candidate) {
       return Ok((schema.schema_id, name));
     }
   }
@@ -92,7 +92,7 @@ where
   let dir = engine.catalog.dir.borrow();
   if parts.len() >= 2 {
     let schema_name = parts.get(parts.len() - 2)?;
-    let schema = dir.schema(auth.tenant_id, auth.db_id, schema_name)?;
+    let schema = dir.schema(auth.org_id, auth.db_id, schema_name)?;
     return exists(schema.schema_id, &name).then_some((schema.schema_id, name));
   }
   for entry in search_li {
@@ -101,7 +101,7 @@ where
     } else {
       entry.as_str()
     };
-    if let Some(schema) = dir.schema(auth.tenant_id, auth.db_id, candidate)
+    if let Some(schema) = dir.schema(auth.org_id, auth.db_id, candidate)
       && exists(schema.schema_id, &name)
     {
       return Some((schema.schema_id, name));
@@ -122,9 +122,9 @@ pub(super) fn enum_oid_of<B: KvClient>(
   let dir = engine.catalog.dir.borrow();
   if parts.len() >= 2 {
     let schema_name = parts.get(parts.len() - 2)?;
-    let schema = dir.schema(auth.tenant_id, auth.db_id, schema_name)?;
+    let schema = dir.schema(auth.org_id, auth.db_id, schema_name)?;
     return dir
-      .enum_in(auth.tenant_id, auth.db_id, schema.schema_id, name)
+      .enum_in(auth.org_id, auth.db_id, schema.schema_id, name)
       .map(|item| item.pg_oid);
   }
   for entry in search_li {
@@ -133,8 +133,8 @@ pub(super) fn enum_oid_of<B: KvClient>(
     } else {
       entry.as_str()
     };
-    if let Some(schema) = dir.schema(auth.tenant_id, auth.db_id, candidate)
-      && let Some(item) = dir.enum_in(auth.tenant_id, auth.db_id, schema.schema_id, name)
+    if let Some(schema) = dir.schema(auth.org_id, auth.db_id, candidate)
+      && let Some(item) = dir.enum_in(auth.org_id, auth.db_id, schema.schema_id, name)
     {
       return Some(item.pg_oid);
     }

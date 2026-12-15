@@ -14,7 +14,7 @@ mod support;
 use core::cell::Cell;
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, OwnedDatum, RoleScope, SqlType, TenantId, TimeoutCeiling};
+use anydb_base::{DatabaseId, OrgId, OwnedDatum, RoleScope, SqlType, TimeoutCeiling};
 use anydb_kv_mock::MockTiKvClient;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_plugin_spi::{PluginFuncDef, PluginScope, PluginVolatility};
@@ -26,38 +26,38 @@ type TestResult = Result<(), String>;
 
 struct Fixture {
   engine: Rc<EngineCtx<MockTiKvClient>>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
-  tenant: anydb_tenant::TenantMeta,
+  org: anydb_org::OrgMeta,
   database: anydb_catalog::DatabaseMeta,
-  admin_role: anydb_tenant::TenantRole,
+  admin_role: anydb_org::OrgRole,
 }
 
-fn session(f: &Fixture, role: &anydb_tenant::TenantRole) -> EmbedSqlSession<MockTiKvClient> {
+fn session(f: &Fixture, role: &anydb_org::OrgRole) -> EmbedSqlSession<MockTiKvClient> {
   EmbedSqlSession::new(
     Rc::clone(&f.engine),
-    auth_lookup(f.tenant.clone(), f.database.clone(), role.clone()).identity,
+    auth_lookup(f.org.clone(), f.database.clone(), role.clone()).identity,
   )
 }
 
-async fn make_role(f: &Fixture, name: &str) -> Result<anydb_tenant::TenantRole, String> {
+async fn make_role(f: &Fixture, name: &str) -> Result<anydb_org::OrgRole, String> {
   f.engine
-    .create_role(f.tenant_id, f.db_id, name, RoleScope::DatabaseScoped, None)
+    .create_role(f.org_id, f.db_id, name, RoleScope::DatabaseScoped, None)
     .await
     .map_err(|err| err.to_string())
 }
 
-async fn fixture(tenant: &str) -> Result<(Fixture, EmbedSqlSession<MockTiKvClient>), String> {
+async fn fixture(org: &str) -> Result<(Fixture, EmbedSqlSession<MockTiKvClient>), String> {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default()).map_err(|e| e.to_string())?);
-  let (tenant_meta, db_meta, admin_role) = engine
-    .seed(tenant, "main_db", "admin", TimeoutCeiling::default())
+  let (org_meta, db_meta, admin_role) = engine
+    .seed(org, "main_db", "admin", TimeoutCeiling::default())
     .await
     .map_err(|e| e.to_string())?;
   let f = Fixture {
     engine,
-    tenant_id: tenant_meta.tenant_id,
+    org_id: org_meta.org_id,
     db_id: db_meta.db_id,
-    tenant: tenant_meta,
+    org: org_meta,
     database: db_meta,
     admin_role,
   };
@@ -186,7 +186,7 @@ fn builtin_wrapping_an_extension_call_evaluates_it_once() -> TestResult {
     let hit_cnt = Rc::new(Cell::new(0_u32));
     let hit_cnt_fn = Rc::clone(&hit_cnt);
     f.engine.probe().plugin_reg.borrow_mut().register_func_in(
-      PluginScope::new(f.tenant_id, f.db_id),
+      PluginScope::new(f.org_id, f.db_id),
       PluginFuncDef::scalar(
         "count_ping",
         Vec::new(),

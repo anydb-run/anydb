@@ -1,4 +1,4 @@
-use anydb_base::{KeyspaceId, TenantId, unbiject64};
+use anydb_base::{KeyspaceId, OrgId, unbiject64};
 use anydb_valkey_store::{
   CONTAINER_INLINE_MAX_BYTES, PhysDb, STRING_CHUNK_BYTES, SubTag, ValkeyKeyspace, ValkeyMeta,
   ValkeyType, db_prefix, decode_meta, encode_meta, key_hash8, meta_key, parse_meta_key,
@@ -12,9 +12,9 @@ fn db() -> PhysDb {
 
 #[test]
 fn meta_key_embeds_hash_and_original_bytes() {
-  let tenant_id = TenantId::new(7);
+  let org_id = OrgId::new(7);
   let phys = db().with_gen(42);
-  let key = meta_key(tenant_id, phys, b"user:1");
+  let key = meta_key(org_id, phys, b"user:1");
   assert_eq!(key[0], b'v');
   assert_eq!(&key[1..9], &7_u64.to_be_bytes());
   assert_eq!(&key[9..17], &42_u64.to_be_bytes());
@@ -29,7 +29,7 @@ fn meta_key_embeds_hash_and_original_bytes() {
 #[test]
 fn sub_key_places_version_before_tag() {
   let key = sub_key(
-    TenantId::new(1),
+    OrgId::new(1),
     PhysDb::identity(2).with_gen(99),
     0x0102_0304_0506_0708,
     SubTag::Data,
@@ -51,9 +51,9 @@ fn sub_key_places_version_before_tag() {
 
 #[test]
 fn version_rows_round_trip_through_the_bijection() {
-  let tenant_id = TenantId::new(1);
+  let org_id = OrgId::new(1);
   let version = 0x0102_0304_0506_0708;
-  let key = sub_key(tenant_id, db(), version, SubTag::Data, b"payload");
+  let key = sub_key(org_id, db(), version, SubTag::Data, b"payload");
   let parsed = parse_version_key(&key).expect("version key decodes");
   assert_eq!(parsed.version, version);
   assert_eq!(parsed.sub_tag, SubTag::Data);
@@ -62,20 +62,14 @@ fn version_rows_round_trip_through_the_bijection() {
 
 #[test]
 fn one_version_interval_is_bracketed_and_disjoint() {
-  let tenant_id = TenantId::new(1);
+  let org_id = OrgId::new(1);
   for version in [0_u64, 1, 42, u64::MAX / 3, u64::MAX - 1] {
-    let start = version_start(tenant_id, db(), version);
-    let end = version_end(tenant_id, db(), version);
+    let start = version_start(org_id, db(), version);
+    let end = version_end(org_id, db(), version);
     assert!(start < end, "empty interval for {version}");
-    let row = sub_key(tenant_id, db(), version, SubTag::Index, b"row");
+    let row = sub_key(org_id, db(), version, SubTag::Index, b"row");
     assert!(start <= row && row < end, "row outside interval {version}");
-    let other = sub_key(
-      tenant_id,
-      db(),
-      version.wrapping_add(1),
-      SubTag::Data,
-      b"row",
-    );
+    let other = sub_key(org_id, db(), version.wrapping_add(1), SubTag::Data, b"row");
     assert!(
       other < start || other >= end,
       "adjacent version leaked into {version}"
@@ -85,11 +79,11 @@ fn one_version_interval_is_bracketed_and_disjoint() {
 
 #[test]
 fn version_end_uses_the_end_tag_at_the_maximum_key_byte() {
-  let tenant_id = TenantId::new(1);
+  let org_id = OrgId::new(1);
   let version = unbiject64(u64::MAX);
-  let mut want = db_prefix(tenant_id, db());
+  let mut want = db_prefix(org_id, db());
   want.push(b'W');
-  assert_eq!(version_end(tenant_id, db(), version), want);
+  assert_eq!(version_end(org_id, db(), version), want);
 }
 
 #[test]
@@ -104,10 +98,10 @@ fn search_sub_tags_decode_and_container_inline_is_split() {
 
 #[test]
 fn rotation_space_stays_disjoint_from_identity_identifiers() {
-  let tenant_id = TenantId::new(7);
-  let identity = meta_key(tenant_id, PhysDb::identity(9), b"k");
+  let org_id = OrgId::new(7);
+  let identity = meta_key(org_id, PhysDb::identity(9), b"k");
   // A rotation allocated the TSO 9 must still occupy another prefix.
-  let rotation = meta_key(tenant_id, PhysDb::rotation(9), b"k");
+  let rotation = meta_key(org_id, PhysDb::rotation(9), b"k");
   assert_ne!(identity, rotation);
   assert_eq!(identity[17], 0);
   assert_eq!(rotation[17], 1);
@@ -138,13 +132,7 @@ fn corrupt_meta_is_rejected() {
 fn keyspace_packs_and_strips_prefix() {
   let id = KeyspaceId::new(11).unwrap();
   let keyspace = ValkeyKeyspace::new(id, "valkey");
-  let logical = sub_key(
-    TenantId::new(3),
-    PhysDb::identity(4),
-    5,
-    SubTag::Index,
-    b"m",
-  );
+  let logical = sub_key(OrgId::new(3), PhysDb::identity(4), 5, SubTag::Index, b"m");
   let physical = keyspace.pack(&logical);
   assert!(physical.starts_with(keyspace.codec().prefix()));
   assert_eq!(keyspace.strip(&physical).unwrap(), logical.as_slice());
@@ -153,24 +141,24 @@ fn keyspace_packs_and_strips_prefix() {
 
 #[test]
 fn physical_key_parsers_decode_head_and_payload() {
-  let tenant_id = TenantId::new(7);
+  let org_id = OrgId::new(7);
   let phys = db();
-  let meta = meta_key(tenant_id, phys, b"user:1");
+  let meta = meta_key(org_id, phys, b"user:1");
   let view = parse_meta_key(&meta).expect("meta key");
-  assert_eq!(view.tenant_id, tenant_id);
+  assert_eq!(view.org_id, org_id);
   assert_eq!(view.phys_db, phys);
   assert_eq!(view.hash, key_hash8(b"user:1"));
   assert_eq!(view.key, b"user:1");
   assert!(parse_version_key(&meta).is_none());
-  assert_eq!(parse_user_key_scope(&meta), Some((tenant_id, phys)));
+  assert_eq!(parse_user_key_scope(&meta), Some((org_id, phys)));
 
-  let sub = sub_key(tenant_id, phys, 0x0102_0304_0506_0708, SubTag::Index, b"m");
+  let sub = sub_key(org_id, phys, 0x0102_0304_0506_0708, SubTag::Index, b"m");
   let view = parse_version_key(&sub).expect("version key");
-  assert_eq!(view.tenant_id, tenant_id);
+  assert_eq!(view.org_id, org_id);
   assert_eq!(view.phys_db, phys);
   assert_eq!(view.version, 0x0102_0304_0506_0708);
   assert_eq!(view.sub_tag, SubTag::Index);
   assert_eq!(view.payload, b"m");
   assert!(parse_meta_key(&sub).is_none());
-  assert_eq!(parse_user_key_scope(&sub), Some((tenant_id, phys)));
+  assert_eq!(parse_user_key_scope(&sub), Some((org_id, phys)));
 }

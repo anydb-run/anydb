@@ -68,10 +68,10 @@ pub(super) async fn exec_create_index<B: KvClient>(
     |schema_id, name| {
       let dir = engine.catalog.dir.borrow();
       dir
-        .table_in(auth.tenant_id, auth.db_id, schema_id, name)
+        .table_in(auth.org_id, auth.db_id, schema_id, name)
         .is_some()
         || dir
-          .view_in(auth.tenant_id, auth.db_id, schema_id, name)
+          .view_in(auth.org_id, auth.db_id, schema_id, name)
           .is_some_and(|entry| entry.materialized && entry.backing_table.is_some())
     },
   )
@@ -90,15 +90,15 @@ pub(super) async fn exec_create_index<B: KvClient>(
   let table_name = {
     let dir = engine.catalog.dir.borrow();
     if dir
-      .table_in(auth.tenant_id, auth.db_id, schema_id, &object_name)
+      .table_in(auth.org_id, auth.db_id, schema_id, &object_name)
       .is_some()
     {
       object_name.clone()
     } else {
       dir
-        .view_in(auth.tenant_id, auth.db_id, schema_id, &object_name)
+        .view_in(auth.org_id, auth.db_id, schema_id, &object_name)
         .and_then(|entry| entry.backing_table)
-        .and_then(|backing_id| dir.table_by_id(auth.tenant_id, auth.db_id, backing_id))
+        .and_then(|backing_id| dir.table_by_id(auth.org_id, auth.db_id, backing_id))
         .map(|entry| entry.meta.name.as_str().to_owned())
         .ok_or_else(|| {
           PgDiag::new(
@@ -170,13 +170,13 @@ pub(super) async fn exec_create_index<B: KvClient>(
   let include_name_li = collect_ident_list(arena, def.include_li);
   let is_partitioned = engine
     .tier2
-    .is_partitioned(auth.tenant_id, auth.db_id, &table_name);
+    .is_partitioned(auth.org_id, auth.db_id, &table_name);
   let is_only_part = def.only && is_partitioned;
 
   let (table_meta, key_col_li, include_col_li, is_gin, gin_expression, gin_registrable) = {
     let dir = engine.catalog.dir.borrow();
     let embed = dir
-      .table_in(auth.tenant_id, auth.db_id, schema_id, &table_name)
+      .table_in(auth.org_id, auth.db_id, schema_id, &table_name)
       .ok_or_else(|| {
         PgDiag::new(
           SQLSTATE_UNDEFINED_TABLE,
@@ -328,7 +328,7 @@ pub(super) async fn exec_create_index<B: KvClient>(
     ));
   }
   let idx_oid = engine
-    .alloc_oid(auth.tenant_id, auth.db_id, budget)
+    .alloc_oid(auth.org_id, auth.db_id, budget)
     .await
     .map_err(store_diag)?;
   let idx_id = IndexId::new(u64::from(idx_oid));
@@ -421,23 +421,23 @@ pub(super) async fn exec_create_index<B: KvClient>(
   let target_meta_li: Vec<TableMeta> = if is_partitioned {
     let mut stack = engine
       .tier2
-      .partition_child_li(auth.tenant_id, auth.db_id, &table_name);
+      .partition_child_li(auth.org_id, auth.db_id, &table_name);
     let dir = engine.catalog.dir.borrow();
     let mut out_li = Vec::new();
     while let Some(route) = stack.pop() {
       if engine
         .tier2
-        .is_partitioned(auth.tenant_id, auth.db_id, &route.child_name)
+        .is_partitioned(auth.org_id, auth.db_id, &route.child_name)
       {
-        stack.extend(engine.tier2.partition_child_li(
-          auth.tenant_id,
-          auth.db_id,
-          &route.child_name,
-        ));
+        stack.extend(
+          engine
+            .tier2
+            .partition_child_li(auth.org_id, auth.db_id, &route.child_name),
+        );
         continue;
       }
       if let Some(child_embed) =
-        dir.table_by_id(auth.tenant_id, auth.db_id, TableId::new(route.table_id))
+        dir.table_by_id(auth.org_id, auth.db_id, TableId::new(route.table_id))
       {
         out_li.push(child_embed.meta.clone());
       }
@@ -569,7 +569,7 @@ pub(super) async fn exec_create_index<B: KvClient>(
       // expiry never mixes wall-clock and transaction timestamps.
       let now_ms = tso_physical_ms(engine.store.tso.tso().await.map_err(store_diag)?);
       let ctx = GinWriteCtx {
-        tenant_id: auth.tenant_id,
+        org_id: auth.org_id,
         db_id: auth.db_id,
         now_ms,
         budget,
@@ -714,7 +714,7 @@ async fn publish_index_descriptor<B: KvClient>(req: IndexPublishReq<'_, B>) -> P
     .dir
     .borrow()
     .table_in(
-      auth.tenant_id,
+      auth.org_id,
       auth.db_id,
       table_meta.schema_id,
       table_meta.name.as_str(),
@@ -733,7 +733,7 @@ async fn publish_index_descriptor<B: KvClient>(req: IndexPublishReq<'_, B>) -> P
   }
   flush_alter_table_ext(engine, auth, &mut parent_embed, budget).await?;
   if let Some(embed) = engine.catalog.dir.borrow_mut().table_mut_in(
-    auth.tenant_id,
+    auth.org_id,
     auth.db_id,
     parent_embed.meta.schema_id,
     parent_embed.meta.name.as_str(),
@@ -752,7 +752,7 @@ async fn publish_index_descriptor<B: KvClient>(req: IndexPublishReq<'_, B>) -> P
       .catalog
       .dir
       .borrow()
-      .table_by_id(auth.tenant_id, auth.db_id, target_meta.table_id)
+      .table_by_id(auth.org_id, auth.db_id, target_meta.table_id)
       .cloned()
     else {
       continue;
@@ -770,7 +770,7 @@ async fn publish_index_descriptor<B: KvClient>(req: IndexPublishReq<'_, B>) -> P
     }
     flush_alter_table_ext(engine, auth, &mut child_embed, budget).await?;
     if let Some(embed) = engine.catalog.dir.borrow_mut().table_mut_in(
-      auth.tenant_id,
+      auth.org_id,
       auth.db_id,
       child_embed.meta.schema_id,
       child_embed.meta.name.as_str(),

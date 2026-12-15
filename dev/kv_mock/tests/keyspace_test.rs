@@ -272,9 +272,9 @@ fn gc_coordinator_isolates_service_and_gates_destroy() -> TestResult {
 /// Identity space marker of the Valkey physical database layout.
 const VALKEY_SPACE_IDENTITY: u8 = 0;
 
-fn valkey_version_key(tenant: u64, db: u64, version: u64) -> Vec<u8> {
+fn valkey_version_key(org: u64, db: u64, version: u64) -> Vec<u8> {
   let mut out = vec![b'v'];
-  out.extend_from_slice(&tenant.to_be_bytes());
+  out.extend_from_slice(&org.to_be_bytes());
   out.push(VALKEY_SPACE_IDENTITY);
   out.extend_from_slice(&db.to_be_bytes());
   out.push(b'V');
@@ -282,9 +282,9 @@ fn valkey_version_key(tenant: u64, db: u64, version: u64) -> Vec<u8> {
   out
 }
 
-fn valkey_db_key(tenant: u64, db: u64) -> Vec<u8> {
+fn valkey_db_key(org: u64, db: u64) -> Vec<u8> {
   let mut out = vec![b'v'];
-  out.extend_from_slice(&tenant.to_be_bytes());
+  out.extend_from_slice(&org.to_be_bytes());
   out.push(VALKEY_SPACE_IDENTITY);
   out.extend_from_slice(&db.to_be_bytes());
   out
@@ -313,7 +313,7 @@ fn destroy_range_accepts_only_exact_valkey_database_intervals() -> TestResult {
       ),
       Err(KvError::UnsafeDestroyRejected(_))
     ));
-    // Crossing tenants is forbidden even when both bounds name one database.
+    // Crossing orgs is forbidden even when both bounds name one database.
     let foreign_end = valkey_db_key(2, 3);
     assert!(matches!(
       codec.validate_unsafe_destroy_range(
@@ -323,7 +323,7 @@ fn destroy_range_accepts_only_exact_valkey_database_intervals() -> TestResult {
       ),
       Err(KvError::UnsafeDestroyRejected(_))
     ));
-    // The reserved tenant can never be flushed.
+    // The reserved org can never be flushed.
     assert!(matches!(
       codec.validate_unsafe_destroy_range(
         &codec.pack_key(&valkey_db_key(0, 2)),

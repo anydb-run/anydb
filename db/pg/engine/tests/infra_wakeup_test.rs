@@ -9,7 +9,7 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{DatabaseId, SchemaId, TableId, TenantId};
+use anydb_base::{DatabaseId, OrgId, SchemaId, TableId};
 use anydb_catalog::CatalogInvalidation;
 use anydb_cdc::InvalidationKey;
 use anydb_kv_mock::MockTiKvClient;
@@ -21,7 +21,7 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 
 fn sample_msg() -> CatalogInvalidation {
   CatalogInvalidation::Table {
-    tenant_id: 3,
+    org_id: 3,
     db_id: 4,
     schema_id: 5,
     table_id: 6,
@@ -31,7 +31,7 @@ fn sample_msg() -> CatalogInvalidation {
 
 fn expected_key() -> InvalidationKey {
   InvalidationKey::Table {
-    tenant_id: TenantId::new(3),
+    org_id: OrgId::new(3),
     db_id: DatabaseId::new(4),
     schema_id: SchemaId::new(5),
     table_id: TableId::new(6),

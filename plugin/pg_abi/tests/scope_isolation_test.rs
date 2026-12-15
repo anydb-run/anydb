@@ -6,7 +6,7 @@ use core::{
 };
 use std::borrow::Cow;
 
-use anydb_base::{DatabaseId, OwnedDatum, SqlType, TenantId};
+use anydb_base::{DatabaseId, OrgId, OwnedDatum, SqlType};
 use anydb_pg_abi::{
   AbiScope, CFuncSpec, PgAbiHost, clear_scope_runtime, deregister_scope_fn_li, fn_oid_cnt,
   free_oid_cnt, get_abi_guc_in, guc_scope_cnt, has_pending_error, mem_stat, next_fn_oid,
@@ -148,12 +148,13 @@ impl PluginHost for ScopedGucHost {
 }
 
 #[test]
-fn two_tenants_interleaved_switch_guc_longjmp_cancel_unload_and_rebuild() {
+fn two_orgs_interleaved_switch_guc_longjmp_cancel_unload_and_rebuild() {
+  const LABEL_A: &str = "org_alpha";
   let (mut abi, path) = fixture();
   let mut registry = PluginRegistry::new();
 
-  let scope_a = AbiScope::with_gen(TenantId::new(1), DatabaseId::new(1), 1);
-  let scope_b = AbiScope::with_gen(TenantId::new(2), DatabaseId::new(1), 1);
+  let scope_a = AbiScope::with_gen(OrgId::new(1), DatabaseId::new(1), 1);
+  let scope_b = AbiScope::with_gen(OrgId::new(2), DatabaseId::new(1), 1);
 
   registry.set_scope(scope_a.plugin);
   let mut func_a = Some((
@@ -255,7 +256,7 @@ fn two_tenants_interleaved_switch_guc_longjmp_cancel_unload_and_rebuild() {
   // Set distinct string and int GUCs per scope.
   assert!(
     abi
-      .update_guc_in(scope_a.plugin, "c_ext_fixture.label", "tenant_alpha")
+      .update_guc_in(scope_a.plugin, "c_ext_fixture.label", LABEL_A)
       .unwrap()
   );
   assert!(
@@ -265,7 +266,7 @@ fn two_tenants_interleaved_switch_guc_longjmp_cancel_unload_and_rebuild() {
   );
   assert_eq!(
     get_abi_guc_in(scope_a.plugin, "c_ext_fixture.label").as_deref(),
-    Some("tenant_alpha")
+    Some(LABEL_A)
   );
   assert_eq!(
     get_abi_guc_in(scope_b.plugin, "c_ext_fixture.label").as_deref(),
@@ -306,10 +307,10 @@ fn two_tenants_interleaved_switch_guc_longjmp_cancel_unload_and_rebuild() {
       OwnedDatum::Int4(5 * mult_b)
     );
 
-    // Tenant B reading its own label sees length 1 ("b"), never tenant A's 12-byte label.
+    // Org B reading its own label sees length 1 ("b"), never org A's label.
     assert_eq!(
       label_a.eval_scalar(&[], &mut host_a).expect("label_a"),
-      OwnedDatum::Int4(12)
+      OwnedDatum::Int4(LABEL_A.len() as i32)
     );
     assert_eq!(
       label_b
@@ -318,7 +319,7 @@ fn two_tenants_interleaved_switch_guc_longjmp_cancel_unload_and_rebuild() {
       OwnedDatum::Int4(1)
     );
 
-    // MemoryContext roundtrip inside tenant A.
+    // MemoryContext roundtrip inside org A.
     assert_eq!(
       mem_a
         .eval_scalar(&[OwnedDatum::Int4(256)], &mut host_a)
@@ -326,14 +327,14 @@ fn two_tenants_interleaved_switch_guc_longjmp_cancel_unload_and_rebuild() {
       OwnedDatum::Int4(1)
     );
 
-    // Trigger C siglongjmp in tenant A; tenant B must not observe any error state.
+    // Trigger C siglongjmp in org A; org B must not observe any error state.
     let err = fail_a
       .eval_scalar(&[OwnedDatum::Text("boom_a".into())], &mut host_a)
       .expect_err("fail_a raises");
     assert_eq!(err.sqlstate, "22023");
     assert!(!has_pending_error());
 
-    // Trigger cancellation in tenant A; verify 57014 and clean state.
+    // Trigger cancellation in org A; verify 57014 and clean state.
     host_a.abort_src.abort();
     let cancel_err = cancel_a
       .eval_scalar(&[], &mut host_a)
@@ -357,7 +358,7 @@ fn two_tenants_interleaved_switch_guc_longjmp_cancel_unload_and_rebuild() {
   assert_eq!(Some(after_churn_mem), round1_mem);
   assert_eq!(after_churn_mem.ctx_cnt, 1);
 
-  // Drop tenant A's functions, unload its scope, and rebuild the same (tenant, db_id) at gen=2.
+  // Drop org A's functions, unload its scope, and rebuild the same (org, db_id) at gen=2.
   drop(func_a.take());
   abi.unload_scope(scope_a.plugin);
   registry.remove_scope(scope_a.plugin);
@@ -367,7 +368,7 @@ fn two_tenants_interleaved_switch_guc_longjmp_cancel_unload_and_rebuild() {
   );
   assert_eq!(guc_scope_cnt(), 1);
 
-  // Tenant B stays intact while tenant A gen=1 was unloaded.
+  // Org B stays intact while org A gen=1 was unloaded.
   {
     let (add_b, _, label_b) = func_b.as_ref().expect("func_b still live");
     assert_eq!(
@@ -384,8 +385,8 @@ fn two_tenants_interleaved_switch_guc_longjmp_cancel_unload_and_rebuild() {
     );
   }
 
-  // Rebuilt database (tenant=1, db=1, gen=2) must start clean (default multiplier=10, label="demo").
-  let scope_a_gen2 = AbiScope::with_gen(TenantId::new(1), DatabaseId::new(1), 2);
+  // Rebuilt database (org=1, db=1, gen=2) must start clean (default multiplier=10, label="demo").
+  let scope_a_gen2 = AbiScope::with_gen(OrgId::new(1), DatabaseId::new(1), 2);
   registry.set_scope(scope_a_gen2.plugin);
   let add_a2 = load_fn(
     &mut abi,
@@ -439,12 +440,12 @@ fn two_tenants_interleaved_switch_guc_longjmp_cancel_unload_and_rebuild() {
 fn fmgr_oid_slots_recycle_and_reject_cross_scope_lookup() {
   let (mut abi, path) = fixture();
   let mut registry = PluginRegistry::new();
-  let scope_a = AbiScope::with_gen(TenantId::new(11), DatabaseId::new(1), 1);
-  let scope_b = AbiScope::with_gen(TenantId::new(12), DatabaseId::new(1), 1);
+  let scope_a = AbiScope::with_gen(OrgId::new(11), DatabaseId::new(1), 1);
+  let scope_b = AbiScope::with_gen(OrgId::new(12), DatabaseId::new(1), 1);
 
   let initial_next = next_fn_oid();
   for round in 0..40_u64 {
-    let sc = AbiScope::with_gen(TenantId::new(11), DatabaseId::new(1), round + 1);
+    let sc = AbiScope::with_gen(OrgId::new(11), DatabaseId::new(1), round + 1);
     let func = load_fn(
       &mut abi,
       &mut registry,
@@ -524,8 +525,8 @@ fn fmgr_oid_slots_recycle_and_reject_cross_scope_lookup() {
 
 #[test]
 fn memctx_reclaims_aborted_top_child_and_isolates_scopes() {
-  let scope_a = AbiScope::with_gen(TenantId::new(21), DatabaseId::new(1), 1);
-  let scope_b = AbiScope::with_gen(TenantId::new(22), DatabaseId::new(1), 1);
+  let scope_a = AbiScope::with_gen(OrgId::new(21), DatabaseId::new(1), 1);
+  let scope_b = AbiScope::with_gen(OrgId::new(22), DatabaseId::new(1), 1);
   clear_scope_runtime(scope_a.plugin);
   clear_scope_runtime(scope_b.plugin);
 
@@ -595,7 +596,7 @@ fn memctx_reclaims_aborted_top_child_and_isolates_scopes() {
       // SAFETY: Triggers ereport(ERROR) inside C trampoline.
       unsafe {
         if errstart(21, null_mut()) {
-          errmsg(c"tenant_a_secret_error".as_ptr());
+          errmsg(c"org_a_secret_error".as_ptr());
           errfinish(c"test.c".as_ptr(), 1, c"raw_raise".as_ptr());
         }
       }
@@ -621,7 +622,7 @@ fn multi_host_lib_refcount_prevents_premature_guc_eviction() {
   let (mut abi_1, path) = fixture();
   let (mut abi_2, _) = fixture();
   let mut reg = PluginRegistry::new();
-  let scope = AbiScope::with_gen(TenantId::new(31), DatabaseId::new(1), 1);
+  let scope = AbiScope::with_gen(OrgId::new(31), DatabaseId::new(1), 1);
   reg.set_scope(scope.plugin);
 
   let fn_1 = load_fn(

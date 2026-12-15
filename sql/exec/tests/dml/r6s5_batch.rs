@@ -281,7 +281,7 @@ mod r6s5_batch_test {
     split_fixed_three_region(cluster, codec, store)?;
     let meta = store.meta();
     let spec_one = IndexSpec::from_meta(
-      meta.tenant_id,
+      meta.org_id,
       meta.phys_table_id,
       meta.scope_id,
       &meta.index_li[0],
@@ -289,7 +289,7 @@ mod r6s5_batch_test {
       None,
     )?;
     let spec_two = IndexSpec::from_meta(
-      meta.tenant_id,
+      meta.org_id,
       meta.phys_table_id,
       meta.scope_id,
       &meta.index_li[1],

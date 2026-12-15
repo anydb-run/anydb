@@ -2,20 +2,20 @@
 
 use std::collections::VecDeque;
 
-use anydb_base::{TenantId, now_ms};
+use anydb_base::{OrgId, now_ms};
 
 use super::eval::DenyReason;
 
-/// Maximum retained denial entries of one tenant.
+/// Maximum retained denial entries of one org.
 pub(crate) const ACL_LOG_MAX_CNT: usize = 128;
-/// Maximum retained denial entries across every tenant of one core.
+/// Maximum retained denial entries across every org of one core.
 pub(crate) const ACL_LOG_TOTAL_CNT: usize = 512;
 
 /// One aggregated ACL denial entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AclLogEntry {
-  /// Tenant owning the denying session.
-  pub(crate) tenant_id: TenantId,
+  /// Org owning the denying session.
+  pub(crate) org_id: OrgId,
   /// Strictly increasing entry identifier.
   pub(crate) entry_id: u64,
   /// Number of identical denials aggregated into this entry.
@@ -38,8 +38,8 @@ pub(crate) struct AclLogEntry {
 
 /// One denial observed by the ACL log.
 pub(crate) struct AclDeny<'a> {
-  /// Tenant owning the denying session.
-  pub(crate) tenant_id: TenantId,
+  /// Org owning the denying session.
+  pub(crate) org_id: OrgId,
   /// Denied dimension.
   pub(crate) reason: DenyReason,
   /// Invocation context: `toplevel`, `multi`, `lua` or `script`.
@@ -66,7 +66,7 @@ impl AclLog {
   /// Records one denial, aggregating an identical recent entry.
   pub(crate) fn record(&mut self, deny: AclDeny<'_>) {
     let AclDeny {
-      tenant_id,
+      org_id,
       reason,
       context,
       object,
@@ -75,7 +75,7 @@ impl AclLog {
     } = deny;
     let now = now_ms();
     let matched = self.entry_li.iter().position(|entry| {
-      entry.tenant_id == tenant_id
+      entry.org_id == org_id
         && entry.reason == reason
         && entry.context == context
         && entry.object == object
@@ -92,22 +92,22 @@ impl AclLog {
       self.entry_li.push_front(entry);
       return;
     }
-    let tenant_cnt = self
+    let org_cnt = self
       .entry_li
       .iter()
-      .filter(|entry| entry.tenant_id == tenant_id)
+      .filter(|entry| entry.org_id == org_id)
       .count();
-    if tenant_cnt >= ACL_LOG_MAX_CNT
+    if org_cnt >= ACL_LOG_MAX_CNT
       && let Some(pos) = self
         .entry_li
         .iter()
-        .rposition(|entry| entry.tenant_id == tenant_id)
+        .rposition(|entry| entry.org_id == org_id)
     {
       self.entry_li.remove(pos);
     }
     self.next_id = self.next_id.saturating_add(1);
     self.entry_li.push_front(AclLogEntry {
-      tenant_id,
+      org_id,
       entry_id: self.next_id,
       count: 1,
       reason,
@@ -121,21 +121,17 @@ impl AclLog {
     self.entry_li.truncate(ACL_LOG_TOTAL_CNT);
   }
 
-  /// Drops every retained entry of one tenant.
-  pub(crate) fn reset(&mut self, tenant_id: TenantId) {
-    self.entry_li.retain(|entry| entry.tenant_id != tenant_id);
+  /// Drops every retained entry of one org.
+  pub(crate) fn reset(&mut self, org_id: OrgId) {
+    self.entry_li.retain(|entry| entry.org_id != org_id);
   }
 
-  /// Entries of one tenant newest first, limited to `count`.
-  pub(crate) fn entry_li(
-    &self,
-    count: usize,
-    tenant_id: TenantId,
-  ) -> impl Iterator<Item = &AclLogEntry> {
+  /// Entries of one org newest first, limited to `count`.
+  pub(crate) fn entry_li(&self, count: usize, org_id: OrgId) -> impl Iterator<Item = &AclLogEntry> {
     self
       .entry_li
       .iter()
-      .filter(move |entry| entry.tenant_id == tenant_id)
+      .filter(move |entry| entry.org_id == org_id)
       .take(count)
   }
 }

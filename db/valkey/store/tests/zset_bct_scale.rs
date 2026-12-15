@@ -8,7 +8,7 @@
 
 use core::{cell::Cell, future::Future};
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
   KeyValue, PhysDb, SubTag, ValkeyKeyspace, ValkeyMeta, ValkeyStore, ZAddCfg, ZItem, ZRangeBy,
@@ -35,8 +35,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   })
 }
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn db() -> DatabaseId {
@@ -58,7 +58,7 @@ fn fixture() -> Fixture {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster.clone(), codec);
-  let store = ValkeyStore::new(client, keyspace.clone(), tenant(), db())
+  let store = ValkeyStore::new(client, keyspace.clone(), org(), db())
     .unwrap()
     .with_clock(now_ms);
   Fixture {
@@ -70,7 +70,7 @@ fn fixture() -> Fixture {
 
 impl Fixture {
   fn meta(&self, key: &[u8]) -> ValkeyMeta {
-    let physical = self.keyspace.pack(&meta_key(tenant(), phys(), key));
+    let physical = self.keyspace.pack(&meta_key(org(), phys(), key));
     let raw = self
       .cluster
       .get_value(&physical, self.cluster.tso_one())
@@ -79,8 +79,8 @@ impl Fixture {
   }
 
   fn tag_pair_li(&self, version: u64, tag: SubTag) -> Vec<KeyValue> {
-    let begin = sub_key(tenant(), phys(), version, tag, b"");
-    let end = version_end(tenant(), phys(), version);
+    let begin = sub_key(org(), phys(), version, tag, b"");
+    let end = version_end(org(), phys(), version);
     let physical_begin = self.keyspace.pack(&begin);
     let physical_end = self.keyspace.pack(&end);
     self
@@ -123,14 +123,11 @@ fn rank_seek_reads_a_root_level_of_a_hundred_million_element_tree() {
   let fanout = ZSET_BCT_ROOT_FANOUT;
   let mut txn = block_on(f.store.begin_txn()).unwrap();
   txn
-    .put(
-      &meta_key(tenant(), phys(), b"z"),
-      &encode_meta(&meta).unwrap(),
-    )
+    .put(&meta_key(org(), phys(), b"z"), &encode_meta(&meta).unwrap())
     .unwrap();
   for idx in 0..LEAF_CNT {
     let start = idx * LEAF_CAP;
-    let anchor = anydb_valkey_store::zset_bct_key(tenant(), phys(), meta.version, 0, start);
+    let anchor = anydb_valkey_store::zset_bct_key(org(), phys(), meta.version, 0, start);
     let mut value = [0_u8; 16];
     value[..8].copy_from_slice(&start.to_be_bytes());
     value[8..].copy_from_slice(&LEAF_CAP.to_be_bytes());
@@ -142,15 +139,15 @@ fn rank_seek_reads_a_root_level_of_a_hundred_million_element_tree() {
     let start = first_leaf * LEAF_CAP;
     let leaf_span = (LEAF_CNT - first_leaf).min(fanout);
     let count = leaf_span * LEAF_CAP;
-    let anchor = zset_bct_key(tenant(), phys(), meta.version, ZSET_BCT_LEVEL_ROOT, start);
+    let anchor = zset_bct_key(org(), phys(), meta.version, ZSET_BCT_LEVEL_ROOT, start);
     let mut value = [0_u8; 16];
     value[..8].copy_from_slice(&start.to_be_bytes());
     value[8..].copy_from_slice(&count.to_be_bytes());
     txn.put(&anchor, &value).unwrap();
   }
-  let index = zset_index_key(tenant(), phys(), meta.version, target_sortable, &target);
+  let index = zset_index_key(org(), phys(), meta.version, target_sortable, &target);
   txn.put(&index, &[]).unwrap();
-  let data = zset_data_key(tenant(), phys(), meta.version, &target);
+  let data = zset_data_key(org(), phys(), meta.version, &target);
   txn.put(&data, &target_score.to_le_bytes()).unwrap();
   block_on(txn.commit()).unwrap();
 

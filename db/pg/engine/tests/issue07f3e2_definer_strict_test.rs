@@ -11,10 +11,10 @@ mod support;
 
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, EngineKind, TenantId, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{DatabaseId, EngineKind, OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_kv_mock::MockTiKvClient;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgTenantAuth};
+use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgOrgAuth};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -23,8 +23,8 @@ use pl_sql::{cell_str, exec_all, exec_err};
 type TestResult = Result<(), String>;
 
 async fn login(
-  auth: &PgTenantAuth<MockTiKvClient>,
-  tenant: &str,
+  auth: &PgOrgAuth<MockTiKvClient>,
+  org: &str,
   role: &str,
   db: &str,
 ) -> Result<SessionIdentity, String> {
@@ -33,10 +33,10 @@ async fn login(
     engine: EngineKind::Pg,
     role_name: role,
     database_name: db,
-    tenant_hint: Some(tenant),
+    org_hint: Some(org),
     sni_host: None,
     is_tls: false,
-    default_tenant: Some(tenant),
+    default_org: Some(org),
   };
   auth
     .resolve_auth(&req, TimeoutBudget::empty(), &abort.token())
@@ -47,26 +47,26 @@ async fn login(
 
 struct Fixture {
   engine: Rc<EngineCtx<MockTiKvClient>>,
-  auth: PgTenantAuth<MockTiKvClient>,
+  auth: PgOrgAuth<MockTiKvClient>,
   admin: EmbedSqlSession<MockTiKvClient>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
 }
 
-async fn build(tenant: &str) -> Result<Fixture, String> {
+async fn build(org: &str) -> Result<Fixture, String> {
   let cfg = AnyDbConfig::default();
   let engine = Rc::new(support::mock_engine(&cfg).map_err(|e| e.to_string())?);
-  let (tenant_meta, db_meta, _) = engine
-    .seed(tenant, "main_db", "admin", TimeoutCeiling::default())
+  let (org_meta, db_meta, _) = engine
+    .seed(org, "main_db", "admin", TimeoutCeiling::default())
     .await
     .map_err(|e| e.to_string())?;
-  let auth = PgTenantAuth::new(Rc::clone(&engine), 0, Some(tenant)).map_err(|e| e.to_string())?;
-  let admin_id = login(&auth, tenant, "admin", "main_db").await?;
+  let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(org)).map_err(|e| e.to_string())?;
+  let admin_id = login(&auth, org, "admin", "main_db").await?;
   Ok(Fixture {
     admin: EmbedSqlSession::new(Rc::clone(&engine), admin_id),
     engine,
     auth,
-    tenant_id: tenant_meta.tenant_id,
+    org_id: org_meta.org_id,
     db_id: db_meta.db_id,
   })
 }
@@ -170,7 +170,7 @@ fn definer_routine_without_recorded_owner_is_rejected() -> TestResult {
     f.engine
       .tier2
       .register_function(
-        f.tenant_id,
+        f.org_id,
         f.db_id,
         "CREATE FUNCTION public.orphan_pl() RETURNS int8 LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN RETURN 7; END $$;",
         false,

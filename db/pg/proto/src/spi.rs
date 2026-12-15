@@ -48,7 +48,7 @@ pub fn pg_error(code: &'static str, message: impl Into<LocalHipStr<'static>>) ->
 // Authentication lookup and connection leases
 // ---------------------------------------------------------------------------
 
-/// Tenant, database and role facts resolved for one PostgreSQL login.
+/// Org, database and role facts resolved for one PostgreSQL login.
 ///
 /// The shared [`SessionIdentity`] replaces the former duplicated `SessionAuth`;
 /// the credential and every policy-layer cap ride along so the connection lease
@@ -63,9 +63,9 @@ pub struct AuthLookup {
   pub credential: AuthCredential,
   /// Row-level security bypass privilege of the authenticated role.
   pub bypass_rls: bool,
-  /// Tenant `max_conn` cap (`0` disables the check).
-  pub tenant_cap: u32,
-  /// Engine allocation `max_conn` cap (`0` inherits the tenant layer).
+  /// Org `max_conn` cap (`0` disables the check).
+  pub org_cap: u32,
+  /// Engine allocation `max_conn` cap (`0` inherits the org layer).
   pub engine_cap: u32,
   /// Database `max_conn` cap (`0` disables the check).
   pub db_cap: u32,
@@ -204,7 +204,7 @@ pub struct GucSetting {
 /// Session GUC overlay saved by an idle connection.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GucDelta {
-  /// Assignments that differ from the tenant and database defaults.
+  /// Assignments that differ from the org and database defaults.
   pub setting_li: Vec<GucSetting>,
 }
 

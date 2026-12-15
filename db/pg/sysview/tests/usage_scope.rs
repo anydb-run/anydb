@@ -1,27 +1,27 @@
-//! Tenant billing counters, rollups and cross-tenant naming.
+//! Org billing counters, rollups and cross-org naming.
 
-use anydb_base::{DatabaseId, OwnedDatum, SqlDecimal, TenantId};
+use anydb_base::{DatabaseId, OrgId, OwnedDatum, SqlDecimal};
 use anydb_sysview::{MetaSource, UsageBucket, UsageCounter, UsageSnapshot};
 use ihash::HashMap;
 
 #[path = "common/scope_base.rs"]
 mod scope_base;
 
-use scope_base::{DatumExt, column, multi_db_source, row_li_for, tenant_admin_ctx};
+use scope_base::{DatumExt, column, multi_db_source, org_admin_ctx, row_li_for};
 
 fn numeric(value: &str) -> OwnedDatum {
   OwnedDatum::Numeric(SqlDecimal::finite(value.parse().expect("numeric")))
 }
 
 #[test]
-fn tenant_usage_aggregates_every_database() {
+fn org_usage_aggregates_every_database() {
   let source = multi_db_source();
   let now = 1_700_000_000;
-  let mut ctx = tenant_admin_ctx();
+  let mut ctx = org_admin_ctx();
   ctx.usage = UsageSnapshot {
     current_li: vec![
       UsageCounter {
-        tenant_id: TenantId::new(1),
+        org_id: OrgId::new(1),
         db_id: DatabaseId::new(1),
         storage_byte: 1_000_000,
         index_byte: 2_000,
@@ -32,7 +32,7 @@ fn tenant_usage_aggregates_every_database() {
         ..UsageCounter::default()
       },
       UsageCounter {
-        tenant_id: TenantId::new(1),
+        org_id: OrgId::new(1),
         db_id: DatabaseId::new(2),
         storage_byte: 2_000_000,
         index_byte: 4_000,
@@ -45,27 +45,27 @@ fn tenant_usage_aggregates_every_database() {
     ],
     ..UsageSnapshot::default()
   };
-  let row_li = row_li_for("pg_catalog", "pg_stat_tenant_usage", &source, &ctx);
-  assert_eq!(row_li.len(), 1, "one row per tenant");
+  let row_li = row_li_for("pg_catalog", "pg_stat_org_usage", &source, &ctx);
+  assert_eq!(row_li.len(), 1, "one row per org");
   let row = &row_li[0];
   assert_eq!(
-    row[column("pg_catalog", "pg_stat_tenant_usage", "db_cnt")],
+    row[column("pg_catalog", "pg_stat_org_usage", "db_cnt")],
     OwnedDatum::Int8(2)
   );
   assert_eq!(
-    row[column("pg_catalog", "pg_stat_tenant_usage", "table_cnt")],
+    row[column("pg_catalog", "pg_stat_org_usage", "table_cnt")],
     OwnedDatum::Int8(2)
   );
   assert_eq!(
-    row[column("pg_catalog", "pg_stat_tenant_usage", "tenant_name")].as_text(),
-    Some("tenant_a")
+    row[column("pg_catalog", "pg_stat_org_usage", "org_name")].as_text(),
+    Some("org_a")
   );
   assert_eq!(
-    row[column("pg_catalog", "pg_stat_tenant_usage", "storage_bytes")],
+    row[column("pg_catalog", "pg_stat_org_usage", "storage_bytes")],
     OwnedDatum::Int8(3_000_000)
   );
   assert_eq!(
-    row[column("pg_catalog", "pg_stat_tenant_usage", "query_cnt")],
+    row[column("pg_catalog", "pg_stat_org_usage", "query_cnt")],
     OwnedDatum::Int8(12)
   );
 }
@@ -73,7 +73,7 @@ fn tenant_usage_aggregates_every_database() {
 #[test]
 fn database_usage_and_stat_database_use_own_database_name() {
   let source = multi_db_source();
-  let ctx = tenant_admin_ctx();
+  let ctx = org_admin_ctx();
   let usage = row_li_for("pg_catalog", "pg_stat_database_usage", &source, &ctx);
   assert_eq!(usage.len(), 2);
   let name = column("pg_catalog", "pg_stat_database_usage", "db_name");
@@ -92,11 +92,11 @@ fn hourly_and_daily_view_stream_every_visible_bucket() {
   let source = multi_db_source();
   let now: i64 = 1_700_000_000;
   let day = now.div_euclid(86_400) * 86_400;
-  let mut ctx = tenant_admin_ctx();
+  let mut ctx = org_admin_ctx();
   ctx.usage = UsageSnapshot {
     bucket_li: vec![
       UsageBucket {
-        tenant_id: TenantId::new(1),
+        org_id: OrgId::new(1),
         db_id: DatabaseId::new(1),
         bucket_start: day,
         storage_byte_sec: 11,
@@ -104,7 +104,7 @@ fn hourly_and_daily_view_stream_every_visible_bucket() {
         ..UsageBucket::default()
       },
       UsageBucket {
-        tenant_id: TenantId::new(1),
+        org_id: OrgId::new(1),
         db_id: DatabaseId::new(1),
         bucket_start: day + 3_600,
         storage_byte_sec: 12,
@@ -112,7 +112,7 @@ fn hourly_and_daily_view_stream_every_visible_bucket() {
         ..UsageBucket::default()
       },
       UsageBucket {
-        tenant_id: TenantId::new(1),
+        org_id: OrgId::new(1),
         db_id: DatabaseId::new(2),
         bucket_start: day,
         storage_byte_sec: 21,
@@ -120,7 +120,7 @@ fn hourly_and_daily_view_stream_every_visible_bucket() {
         ..UsageBucket::default()
       },
       UsageBucket {
-        tenant_id: TenantId::new(1),
+        org_id: OrgId::new(1),
         db_id: DatabaseId::new(2),
         bucket_start: day + 3_600,
         storage_byte_sec: 22,
@@ -143,10 +143,10 @@ fn hourly_and_daily_view_stream_every_visible_bucket() {
 fn current_view_uses_lazy_carry_forward_byte_second() {
   let source = multi_db_source();
   let now = 1_700_000_000;
-  let mut ctx = tenant_admin_ctx();
+  let mut ctx = org_admin_ctx();
   ctx.usage = UsageSnapshot {
     current_li: vec![UsageCounter {
-      tenant_id: TenantId::new(1),
+      org_id: OrgId::new(1),
       db_id: DatabaseId::new(1),
       storage_byte: 1_000_000,
       storage_byte_sec: 500,
@@ -165,14 +165,11 @@ fn current_view_uses_lazy_carry_forward_byte_second() {
 }
 
 #[test]
-fn tenant_name_map_names_another_tenant() {
-  let mut tenant_name_map = HashMap::default();
-  tenant_name_map.insert(2_u64, String::from("tenant_b"));
-  let source = multi_db_source().with_tenant_name_map(tenant_name_map);
-  assert_eq!(
-    source.tenant_name(TenantId::new(2)).as_deref(),
-    Some("tenant_b")
-  );
-  assert_eq!(source.tenant_name(TenantId::new(1)), None);
-  assert_eq!(source.tenant_name(TenantId::new(3)), None);
+fn org_name_map_names_another_org() {
+  let mut org_name_map = HashMap::default();
+  org_name_map.insert(2_u64, String::from("org_b"));
+  let source = multi_db_source().with_org_name_map(org_name_map);
+  assert_eq!(source.org_name(OrgId::new(2)).as_deref(), Some("org_b"));
+  assert_eq!(source.org_name(OrgId::new(1)), None);
+  assert_eq!(source.org_name(OrgId::new(3)), None);
 }

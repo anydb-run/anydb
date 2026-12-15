@@ -261,8 +261,8 @@ fn read_text<'a>(r: &mut WireReader<'a>) -> Result<&'a str> {
 pub struct DdlJob {
   /// Monotonic job identifier allocated from `SYS_AUTOID`.
   pub job_id: u64,
-  /// Tenant owning the object.
-  pub tenant_id: u64,
+  /// Org owning the object.
+  pub org_id: u64,
   /// Database owning the object.
   pub db_id: u64,
   /// Schema owning the object.
@@ -281,7 +281,7 @@ impl DdlJob {
   /// Builds a pending job.
   pub fn new(
     job_id: u64,
-    tenant_id: u64,
+    org_id: u64,
     db_id: u64,
     schema_id: u64,
     table_id: u64,
@@ -289,7 +289,7 @@ impl DdlJob {
   ) -> Self {
     Self {
       job_id,
-      tenant_id,
+      org_id,
       db_id,
       schema_id,
       table_id,
@@ -305,7 +305,7 @@ impl DdlJob {
     {
       let core = out.core()?;
       core.u64(self.job_id);
-      core.u64(self.tenant_id);
+      core.u64(self.org_id);
       core.u64(self.db_id);
       core.u64(self.schema_id);
       core.u64(self.table_id);
@@ -324,16 +324,16 @@ impl DdlJob {
     if envelope.version() != JOB_ENVELOPE_VER {
       return Err(Error::InvalidJob("unknown DDL job version"));
     }
-    let (job_id, tenant_id, db_id, schema_id, table_id, kind, state) = {
+    let (job_id, org_id, db_id, schema_id, table_id, kind, state) = {
       let core = envelope.core();
       let job_id = core.u64()?;
-      let tenant_id = core.u64()?;
+      let org_id = core.u64()?;
       let db_id = core.u64()?;
       let schema_id = core.u64()?;
       let table_id = core.u64()?;
       let kind = DdlKind::from_u8(core.u8()?)?;
       let state = DdlJobState::from_u8(core.u8()?)?;
-      (job_id, tenant_id, db_id, schema_id, table_id, kind, state)
+      (job_id, org_id, db_id, schema_id, table_id, kind, state)
     };
     let mut payload = Vec::new();
     while let Some(item) = envelope.next_tlv(&[JOB_PAYLOAD_TLV])? {
@@ -343,7 +343,7 @@ impl DdlJob {
     }
     Ok(Self {
       job_id,
-      tenant_id,
+      org_id,
       db_id,
       schema_id,
       table_id,

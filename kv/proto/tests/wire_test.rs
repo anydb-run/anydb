@@ -180,7 +180,7 @@ fn keyspace_meta_round_trip() -> Result<(), prost::DecodeError> {
   config.insert("gc_ttl".to_string(), "3600".to_string());
   let meta = KeyspaceMeta {
     id: Some(7),
-    name: "tenant".to_string(),
+    name: "org".to_string(),
     state: KeyspaceState::Enabled as i32,
     created_at: 11,
     state_changed_at: 12,

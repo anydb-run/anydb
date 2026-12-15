@@ -2,7 +2,7 @@
 use std::error;
 
 use anydb_base::{
-  ColId, DatabaseId, LeaseOwnerId, NodeId, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId,
+  ColId, DatabaseId, LeaseOwnerId, NodeId, OrgId, RoleId, SchemaId, ScopeId, SqlType, TableId,
   TierPolicy, TimeoutBudget, TimeoutCeiling,
 };
 use anydb_catalog::{
@@ -27,9 +27,9 @@ fn catalog(cluster: &MockCluster) -> TestResult2<Catalog<MockTiKvClient>> {
 
 type TestResult2<T> = Result<T, Box<dyn error::Error>>;
 
-fn public_schema(tenant_id: TenantId, db_id: DatabaseId, schema_id: SchemaId) -> MetaObject {
+fn public_schema(org_id: OrgId, db_id: DatabaseId, schema_id: SchemaId) -> MetaObject {
   MetaObject {
-    tenant_id,
+    org_id,
     db_id,
     schema_id,
     object_id: schema_id.get(),
@@ -60,7 +60,7 @@ fn database_meta() -> DatabaseMeta {
 
 fn table_meta(pg_oid: u32) -> TableMeta {
   TableMeta {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(2),
     schema_id: SchemaId::new(3),
     table_id: TableId::new(4),
@@ -93,7 +93,7 @@ fn delete_database_removes_every_namespace_row_in_one_snapshot() -> TestResult {
     let catalog = catalog(&cluster)?;
     catalog
       .register_database(
-        TenantId::new(1),
+        OrgId::new(1),
         &database_meta(),
         None,
         TimeoutBudget::empty(),
@@ -101,7 +101,7 @@ fn delete_database_removes_every_namespace_row_in_one_snapshot() -> TestResult {
       .await?;
     catalog
       .register_schema(
-        &public_schema(TenantId::new(1), DatabaseId::new(2), SchemaId::new(3)),
+        &public_schema(OrgId::new(1), DatabaseId::new(2), SchemaId::new(3)),
         TimeoutBudget::empty(),
       )
       .await?;
@@ -116,7 +116,7 @@ fn delete_database_removes_every_namespace_row_in_one_snapshot() -> TestResult {
     let diff = SchemaDiff {
       version: 9,
       kind: SchemaDiffKind::Create,
-      tenant_id: TenantId::new(1),
+      org_id: OrgId::new(1),
       db_id: DatabaseId::new(2),
       schema_id: SchemaId::new(3),
       old_schema_id: None,
@@ -163,18 +163,18 @@ fn delete_database_removes_every_namespace_row_in_one_snapshot() -> TestResult {
     }
 
     catalog
-      .delete_database(TenantId::new(1), DatabaseId::new(2), TimeoutBudget::empty())
+      .delete_database(OrgId::new(1), DatabaseId::new(2), TimeoutBudget::empty())
       .await?;
 
     assert!(
       catalog
-        .get_database(TenantId::new(1), DatabaseId::new(2), TimeoutBudget::empty())
+        .get_database(OrgId::new(1), DatabaseId::new(2), TimeoutBudget::empty())
         .await?
         .is_none()
     );
     assert!(
       catalog
-        .list_table_li(TenantId::new(1), DatabaseId::new(2), TimeoutBudget::empty())
+        .list_table_li(OrgId::new(1), DatabaseId::new(2), TimeoutBudget::empty())
         .await?
         .is_empty()
     );
@@ -204,19 +204,19 @@ fn reserved_database_zero_is_rejected() -> TestResult {
     meta.db_id = DatabaseId::new(0);
     assert!(
       catalog
-        .register_database(TenantId::new(1), &meta, None, TimeoutBudget::empty())
+        .register_database(OrgId::new(1), &meta, None, TimeoutBudget::empty())
         .await
         .is_err()
     );
     assert!(
       catalog
-        .get_database(TenantId::new(1), DatabaseId::new(0), TimeoutBudget::empty())
+        .get_database(OrgId::new(1), DatabaseId::new(0), TimeoutBudget::empty())
         .await
         .is_err()
     );
     assert!(
       catalog
-        .delete_database(TenantId::new(1), DatabaseId::new(0), TimeoutBudget::empty())
+        .delete_database(OrgId::new(1), DatabaseId::new(0), TimeoutBudget::empty())
         .await
         .is_err()
     );
@@ -233,7 +233,7 @@ fn non_pg_table_skips_the_reverse_oid_row() -> TestResult {
     let catalog = catalog(&cluster)?;
     catalog
       .register_database(
-        TenantId::new(1),
+        OrgId::new(1),
         &database_meta(),
         None,
         TimeoutBudget::empty(),
@@ -241,7 +241,7 @@ fn non_pg_table_skips_the_reverse_oid_row() -> TestResult {
       .await?;
     catalog
       .register_schema(
-        &public_schema(TenantId::new(1), DatabaseId::new(2), SchemaId::new(3)),
+        &public_schema(OrgId::new(1), DatabaseId::new(2), SchemaId::new(3)),
         TimeoutBudget::empty(),
       )
       .await?;
@@ -252,7 +252,7 @@ fn non_pg_table_skips_the_reverse_oid_row() -> TestResult {
     assert!(
       catalog
         .get_table_rc(
-          TenantId::new(1),
+          OrgId::new(1),
           DatabaseId::new(2),
           SchemaId::new(3),
           TableId::new(4),
@@ -322,14 +322,14 @@ fn node_lease_and_schema_diff_round_trip() -> TestResult {
     // the typed API, so no bypass of the publish path is exercised here.
     catalog
       .put_raw(
-        &schema_ver_key(TenantId::new(1).get(), DatabaseId::new(2).get()),
+        &schema_ver_key(OrgId::new(1).get(), DatabaseId::new(2).get()),
         &ver.encode(),
         TimeoutBudget::empty(),
       )
       .await?;
     assert_eq!(
       catalog
-        .get_schema_ver(TenantId::new(1), DatabaseId::new(2), TimeoutBudget::empty())
+        .get_schema_ver(OrgId::new(1), DatabaseId::new(2), TimeoutBudget::empty())
         .await?,
       Some(ver)
     );
@@ -337,7 +337,7 @@ fn node_lease_and_schema_diff_round_trip() -> TestResult {
     let diff = SchemaDiff {
       version: 5,
       kind: SchemaDiffKind::Create,
-      tenant_id: TenantId::new(1),
+      org_id: OrgId::new(1),
       db_id: DatabaseId::new(2),
       schema_id: SchemaId::new(3),
       old_schema_id: None,
@@ -347,7 +347,7 @@ fn node_lease_and_schema_diff_round_trip() -> TestResult {
     };
     catalog
       .put_raw(
-        &schema_diff_key(diff.tenant_id.get(), diff.db_id.get(), diff.version),
+        &schema_diff_key(diff.org_id.get(), diff.db_id.get(), diff.version),
         &diff.encode()?,
         TimeoutBudget::empty(),
       )
@@ -493,7 +493,7 @@ fn clear_all_invalidation_empties_the_whole_cache() -> TestResult {
   cache.put(other);
   assert_eq!(cache.len(), 2);
   let key = TableKey::new(
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(2),
     SchemaId::new(3),
     TableId::new(4),
@@ -515,18 +515,18 @@ fn table_upsert_move_delete_and_db_scan_round_trip() -> TestResult {
     let cluster = MockCluster::new();
     let catalog = catalog(&cluster)?;
     let budget = TimeoutBudget::empty();
-    let tenant_id = TenantId::new(1);
+    let org_id = OrgId::new(1);
     let db_id = DatabaseId::new(2);
     let src_schema = SchemaId::new(3);
     let dst_schema = SchemaId::new(8);
     catalog
-      .register_database(tenant_id, &database_meta(), None, budget)
+      .register_database(org_id, &database_meta(), None, budget)
       .await?;
     for (sid, sname) in [(src_schema, "s_src"), (dst_schema, "s_dst")] {
       catalog
         .put_schema(
           &MetaObject {
-            tenant_id,
+            org_id,
             db_id,
             schema_id: sid,
             object_id: sid.get(),
@@ -558,7 +558,7 @@ fn table_upsert_move_delete_and_db_scan_round_trip() -> TestResult {
       .put_table_with_ext(&meta, 2, &ext_v2, budget)
       .await?;
     let loaded = catalog
-      .list_table_with_ext_li(tenant_id, db_id, budget)
+      .list_table_with_ext_li(org_id, db_id, budget)
       .await?;
     assert_eq!(loaded.len(), 1);
     assert_eq!(loaded[0].0.table_version, 2);
@@ -574,22 +574,22 @@ fn table_upsert_move_delete_and_db_scan_round_trip() -> TestResult {
       .await?;
     assert!(
       catalog
-        .get_table_rc(tenant_id, db_id, src_schema, meta.table_id, budget)
+        .get_table_rc(org_id, db_id, src_schema, meta.table_id, budget)
         .await?
         .is_none()
     );
     assert!(
       catalog
-        .get_table_rc(tenant_id, db_id, dst_schema, meta.table_id, budget)
+        .get_table_rc(org_id, db_id, dst_schema, meta.table_id, budget)
         .await?
         .is_some()
     );
     assert_eq!(
       catalog
-        .lookup_oid(tenant_id.get(), db_id.get(), meta.pg_oid, budget)
+        .lookup_oid(org_id.get(), db_id.get(), meta.pg_oid, budget)
         .await?,
       Some(obj_key(
-        tenant_id.get(),
+        org_id.get(),
         db_id.get(),
         dst_schema.get(),
         meta.table_id.get()
@@ -600,7 +600,7 @@ fn table_upsert_move_delete_and_db_scan_round_trip() -> TestResult {
       catalog
         .put_view(
           &MetaObject {
-            tenant_id,
+            org_id,
             db_id,
             schema_id: sid,
             object_id: oid_num,
@@ -614,32 +614,32 @@ fn table_upsert_move_delete_and_db_scan_round_trip() -> TestResult {
         .await?;
     }
     let view_li = catalog
-      .list_meta_object_db_li(MetaKind::View, tenant_id, db_id, budget)
+      .list_meta_object_db_li(MetaKind::View, org_id, db_id, budget)
       .await?;
     assert_eq!(view_li.len(), 2);
 
     catalog
       .delete_table(
-        TableKey::new(tenant_id, db_id, dst_schema, meta.table_id),
+        TableKey::new(org_id, db_id, dst_schema, meta.table_id),
         meta.pg_oid,
         budget,
       )
       .await?;
     assert!(
       catalog
-        .get_table_rc(tenant_id, db_id, dst_schema, meta.table_id, budget)
+        .get_table_rc(org_id, db_id, dst_schema, meta.table_id, budget)
         .await?
         .is_none()
     );
     assert!(
       catalog
-        .lookup_oid(tenant_id.get(), db_id.get(), meta.pg_oid, budget)
+        .lookup_oid(org_id.get(), db_id.get(), meta.pg_oid, budget)
         .await?
         .is_none()
     );
     assert!(
       catalog
-        .list_table_with_ext_li(tenant_id, db_id, budget)
+        .list_table_with_ext_li(org_id, db_id, budget)
         .await?
         .is_empty()
     );

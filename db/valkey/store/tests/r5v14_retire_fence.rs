@@ -11,7 +11,7 @@ use core::{
 };
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{AdaptiveWindow, DatabaseId, TenantId, TimeoutBudget};
+use anydb_base::{AdaptiveWindow, DatabaseId, OrgId, TimeoutBudget};
 use anydb_kv::{
   CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, KvResult,
   MutOp, Route, ScanReq, TxnHeartbeatHub,
@@ -51,8 +51,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   })
 }
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn db() -> DatabaseId {
@@ -107,7 +107,7 @@ impl TracingClient {
   }
 
   fn has_meta_prewrite(&self, key: &[u8]) -> bool {
-    let target = meta_key(tenant(), phys(), key);
+    let target = meta_key(org(), phys(), key);
     self
       .state
       .borrow()
@@ -340,7 +340,7 @@ impl Fixture {
   fn tracing_store(&self, db_id: DatabaseId) -> (ValkeyStore<TracingClient>, TracingClient) {
     let inner = MockTiKvClient::new(self.cluster.clone(), self.keyspace.codec().clone());
     let client = TracingClient::new(inner);
-    let store = ValkeyStore::new(client.clone(), self.keyspace.clone(), tenant(), db_id)
+    let store = ValkeyStore::new(client.clone(), self.keyspace.clone(), org(), db_id)
       .unwrap()
       .with_clock(now_ms);
     (store, client)
@@ -348,13 +348,13 @@ impl Fixture {
 
   fn plain_store(&self, db_id: DatabaseId) -> ValkeyStore<MockTiKvClient> {
     let inner = MockTiKvClient::new(self.cluster.clone(), self.keyspace.codec().clone());
-    ValkeyStore::new(inner, self.keyspace.clone(), tenant(), db_id)
+    ValkeyStore::new(inner, self.keyspace.clone(), org(), db_id)
       .unwrap()
       .with_clock(now_ms)
   }
 
   fn meta(&self, key: &[u8]) -> Option<ValkeyMeta> {
-    let physical = self.keyspace.pack(&meta_key(tenant(), phys(), key));
+    let physical = self.keyspace.pack(&meta_key(org(), phys(), key));
     self
       .cluster
       .get_value(&physical, self.cluster.tso_one())
@@ -367,14 +367,14 @@ impl Fixture {
     meta.len_mode = 1;
     meta.exact_len = -1;
     let mut write_li = vec![(
-      self.keyspace.pack(&meta_key(tenant(), phys(), key)),
+      self.keyspace.pack(&meta_key(org(), phys(), key)),
       Some(encode_meta(&meta).unwrap()),
     )];
     for &(slot, value) in slot_li {
       write_li.push((
         self
           .keyspace
-          .pack(&counter_slot_key(tenant(), phys(), meta.version, slot)),
+          .pack(&counter_slot_key(org(), phys(), meta.version, slot)),
         Some(CounterDelta::encode(value).to_vec()),
       ));
     }
@@ -384,7 +384,7 @@ impl Fixture {
   }
 
   fn seed_db_map(&self, db_id: u64) {
-    let key = self.keyspace.pack(&db_map_key(tenant(), db_id));
+    let key = self.keyspace.pack(&db_map_key(org(), db_id));
     let val = db_map_encode(DbMapEntry::identity(db_id));
     let start_ts = self.cluster.tso_one();
     let commit_ts = self.cluster.tso_one();

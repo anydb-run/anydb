@@ -1,4 +1,4 @@
-//! Database and tenant descriptors.
+//! Database and org descriptors.
 
 use anydb_base::{DatabaseId, RoleId, TimeoutCeiling};
 use hipstr::LocalHipStr;
@@ -10,7 +10,7 @@ use crate::{codec, error::Result};
 pub struct DatabaseMeta {
   /// PostgreSQL OID.
   pub pg_oid: u32,
-  /// Logical database identifier inside the tenant.
+  /// Logical database identifier inside the org.
   pub db_id: DatabaseId,
   /// Owner role.
   pub owner_role_id: RoleId,
@@ -28,7 +28,7 @@ pub struct DatabaseMeta {
   pub ctype: LocalHipStr<'static>,
   /// Hard upper bounds this database imposes on its roles and sessions.
   pub timeout_ceiling: TimeoutCeiling,
-  /// Connection cap of this database; zero inherits the tenant cap.
+  /// Connection cap of this database; zero inherits the org cap.
   pub max_conn: u32,
   /// Whether `CREATE DATABASE ... TEMPLATE` may clone this database (`datistemplate`).
   pub is_template: bool,
@@ -68,21 +68,21 @@ impl DatabaseMeta {
   }
 }
 
-/// Tenant policy a database descriptor must stay within.
+/// Org policy a database descriptor must stay within.
 ///
-/// The tenant row lives in `anydb_tenant` (`SYS_TENANT`), so the catalog cannot
+/// The org row lives in `anydb_org` (`SYS_ORG`), so the catalog cannot
 /// read or lock it. Callers pass the resolved policy explicitly, which also
-/// keeps the catalog free of a second tenant source of truth.
+/// keeps the catalog free of a second org source of truth.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct TenantPolicy {
+pub struct OrgPolicy {
   /// Hard upper bounds resolved against database, role and session policy.
   pub timeout_ceiling: TimeoutCeiling,
-  /// Connection cap of this tenant; zero means unlimited.
+  /// Connection cap of this org; zero means unlimited.
   pub max_conn: u32,
 }
 
-impl TenantPolicy {
-  /// Builds one tenant policy.
+impl OrgPolicy {
+  /// Builds one org policy.
   #[inline]
   pub const fn new(timeout_ceiling: TimeoutCeiling, max_conn: u32) -> Self {
     Self {

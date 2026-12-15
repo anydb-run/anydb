@@ -6,10 +6,10 @@ fn inbound_sink_routes_partitions_maintains_gin_and_applies_copy_rows() -> TestR
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-    let (tenant, database, role) = engine
+    let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(tenant.clone(), database.clone(), role)
+    let auth = auth_lookup(org.clone(), database.clone(), role)
       .identity
       .clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
@@ -38,7 +38,7 @@ fn inbound_sink_routes_partitions_maintains_gin_and_applies_copy_rows() -> TestR
     let (parent_id, body_col_id) = {
       let dir = engine.probe().dir.borrow();
       let embed = dir
-        .table(tenant.tenant_id, database.db_id, "p_docs")
+        .table(org.org_id, database.db_id, "p_docs")
         .ok_or("missing parent table")?;
       let body_id = embed
         .meta
@@ -80,7 +80,7 @@ fn inbound_sink_routes_partitions_maintains_gin_and_applies_copy_rows() -> TestR
         backend: engine.backend.clone(),
       },
       Rc::clone(engine.probe().dir),
-      tenant.tenant_id,
+      org.org_id,
       database.db_id,
       Rc::clone(engine.probe().auto_id),
     )

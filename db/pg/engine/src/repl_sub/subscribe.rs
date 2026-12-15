@@ -23,13 +23,13 @@ pub(crate) fn spawn_subscription<B: KvClient>(
       return;
     }
   };
-  let (run_id, abort) = engine.register_subscription_abort(auth.tenant_id, auth.db_id, &entry.name);
+  let (run_id, abort) = engine.register_subscription_abort(auth.org_id, auth.db_id, &entry.name);
   let sink = EmbedInboundSink::new(
     InboundSinkStorage {
       backend: engine.backend.clone(),
     },
     Rc::clone(&engine.catalog.dir),
-    auth.tenant_id,
+    auth.org_id,
     auth.db_id,
     Rc::clone(&engine.catalog.auto_id),
   )

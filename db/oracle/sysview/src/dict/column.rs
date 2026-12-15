@@ -602,7 +602,7 @@ pub(crate) const V_DATABASE_COL_LI: &[ColumnSpec] = &[
 
 /// Columns of `DBA_ANYDB_USAGE`.
 pub(crate) const ANYDB_USAGE_COL_LI: &[ColumnSpec] = &[
-  int("TENANT_ID"),
+  int("ORG_ID"),
   int("DB_ID"),
   int("ROLE_ID"),
   uint("SQL_CPU_US"),

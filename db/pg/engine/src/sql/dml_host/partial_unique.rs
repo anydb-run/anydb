@@ -243,7 +243,7 @@ async fn index_probe_range<B: KvClient>(
     return Ok(None);
   };
   let Ok(spec) = IndexSpec::from_meta(
-    phys_meta.tenant_id,
+    phys_meta.org_id,
     phys_meta.phys_table_id,
     phys_meta.scope_id,
     compiled,

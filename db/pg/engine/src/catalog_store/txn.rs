@@ -64,15 +64,15 @@ pub(crate) async fn put_table_with_gc<B: KvClient>(
     mut task_li,
   } = req;
   let backend = catalog.backend();
-  let db_row_key = db_key(meta.tenant_id.get(), meta.db_id.get());
+  let db_row_key = db_key(meta.org_id.get(), meta.db_id.get());
   let obj = obj_key(
-    meta.tenant_id.get(),
+    meta.org_id.get(),
     meta.db_id.get(),
     meta.schema_id.get(),
     meta.table_id.get(),
   );
-  let ver_key = schema_ver_key(meta.tenant_id.get(), meta.db_id.get());
-  let key = TableKey::new(meta.tenant_id, meta.db_id, meta.schema_id, meta.table_id);
+  let ver_key = schema_ver_key(meta.org_id.get(), meta.db_id.get());
+  let key = TableKey::new(meta.org_id, meta.db_id, meta.schema_id, meta.table_id);
   let max_attempts = if bump_schema_ver {
     SCHEMA_CAS_RETRY_CNT
   } else {
@@ -114,7 +114,7 @@ pub(crate) async fn put_table_with_gc<B: KvClient>(
     if db_raw.is_none() {
       return Err(Error::Catalog(Box::new(
         AnydbCatalogError::DatabaseNotFound {
-          tenant_id: meta.tenant_id,
+          org_id: meta.org_id,
           db_id: meta.db_id,
         },
       )));
@@ -170,9 +170,9 @@ pub(crate) async fn put_table_with_gc<B: KvClient>(
     ];
     if meta.pg_oid != 0 {
       mutation_li.push(MutationEntry::put(
-        &oid_key(meta.tenant_id.get(), meta.db_id.get(), meta.pg_oid),
+        &oid_key(meta.org_id.get(), meta.db_id.get(), meta.pg_oid),
         &oid_value(
-          meta.tenant_id.get(),
+          meta.org_id.get(),
           meta.db_id.get(),
           meta.schema_id.get(),
           meta.table_id.get(),
@@ -190,7 +190,7 @@ pub(crate) async fn put_table_with_gc<B: KvClient>(
         schema_epoch_floor(backend, start_ts, budget, "internal_ddl".into()).await?
       };
       let publish = schema_publish_li(SchemaPublishReq {
-        tenant_id: meta.tenant_id,
+        org_id: meta.org_id,
         db_id: meta.db_id,
         schema_id: meta.schema_id,
         table_id: meta.table_id,
@@ -232,7 +232,7 @@ pub(crate) async fn put_table_with_gc<B: KvClient>(
 
 /// Appends the open task row with its not-exist assertion.
 pub(super) fn push_open_task(mutation_li: &mut Vec<MutationEntry>, task: &GcTask) -> Result<()> {
-  let key = gc_task_key(task.tenant_id, task.task_id);
+  let key = gc_task_key(task.org_id, task.task_id);
   mutation_li.push(MutationEntry::put(&key, &task.encode()?).with_assertion(Assertion::NotExist));
   Ok(())
 }

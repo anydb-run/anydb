@@ -33,7 +33,7 @@ use std::{
   rc::Rc,
 };
 
-use anydb_base::{DatabaseId, SqlType, TenantId};
+use anydb_base::{DatabaseId, OrgId, SqlType};
 use anydb_plugin_spi::{
   InstallExtOpt, InstalledExtension, PluginErr, PluginFuncDef, PluginFuncHandler, PluginHost,
   PluginRegistry, PluginScope, PluginTypeDef, PluginVolatility, Result as SpiResult, ascii_lower,
@@ -91,11 +91,11 @@ pub fn clear_scope_runtime(scope: PluginScope) {
   reset_pending_error_for_scope(scope);
 }
 
-/// Clears all thread-local C-ABI state for every generation of `(tenant_id, db_id)`.
-pub fn clear_db_runtime(tenant_id: TenantId, db_id: DatabaseId) {
-  clear_db_guc(tenant_id, db_id);
-  let _ = deregister_db_fn_li(tenant_id, db_id);
-  clear_db_mem(tenant_id, db_id);
+/// Clears all thread-local C-ABI state for every generation of `(org_id, db_id)`.
+pub fn clear_db_runtime(org_id: OrgId, db_id: DatabaseId) {
+  clear_db_guc(org_id, db_id);
+  let _ = deregister_db_fn_li(org_id, db_id);
+  clear_db_mem(org_id, db_id);
 }
 
 /// Parsed `.control` metadata and SQL installation statements ready for async execution.
@@ -136,7 +136,7 @@ pub struct CFuncSpec<'a> {
   pub returns_set: bool,
   /// Volatility tag.
   pub volatility: PluginVolatility,
-  /// `(tenant, database)` scope installed around every C ABI invocation of this function.
+  /// `(org, database)` scope installed around every C ABI invocation of this function.
   pub scope: AbiScope,
 }
 

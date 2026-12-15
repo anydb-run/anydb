@@ -36,7 +36,7 @@ pub(crate) async fn run<B: KvClient>(
     } => {
       let target = object_name_tail(name);
       engine
-        .create_database(session.identity.tenant_id, target, *if_not_exists, budget)
+        .create_database(session.identity.org_id, target, *if_not_exists, budget)
         .await?;
     }
     DdlAction::DropSchema {
@@ -44,7 +44,7 @@ pub(crate) async fn run<B: KvClient>(
     } => {
       let target = object_name_tail(name);
       engine
-        .drop_database(session.identity.tenant_id, target, *if_exists, budget)
+        .drop_database(session.identity.org_id, target, *if_exists, budget)
         .await?;
       if session.database() == target {
         // A session cannot keep a dropped database selected: the next
@@ -62,7 +62,7 @@ pub(crate) async fn run<B: KvClient>(
       let engine_name = table_engine(raw);
       let auto_col = auto_increment_column(raw);
       let req = CreateTableReq {
-        tenant_id: session.identity.tenant_id,
+        org_id: session.identity.org_id,
         db: &db,
         name,
         def,
@@ -82,7 +82,7 @@ pub(crate) async fn run<B: KvClient>(
         let db = target_db(engine, session, table, budget).await?;
         let name = object_name_tail(table);
         engine
-          .drop_table(session.identity.tenant_id, &db, name, *if_exists, budget)
+          .drop_table(session.identity.org_id, &db, name, *if_exists, budget)
           .await?;
       }
     }
@@ -143,11 +143,11 @@ async fn target_db<B: KvClient>(
     // A qualified target must already exist; unlike the selected database it
     // cannot be created as a side effect of `CREATE` or `DROP ... IF EXISTS`.
     return engine
-      .database(session.identity.tenant_id, &db_name)
+      .database(session.identity.org_id, &db_name)
       .ok_or_else(|| unknown_database_err(&db_name));
   }
   engine
-    .ensure_database(session.identity.tenant_id, &db_name, budget)
+    .ensure_database(session.identity.org_id, &db_name, budget)
     .await
     .map_err(Error::from)
 }

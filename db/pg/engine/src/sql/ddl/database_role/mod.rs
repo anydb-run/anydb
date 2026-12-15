@@ -1,18 +1,18 @@
 //! Database and role DDL.
 
+mod org_drop;
 mod rollback;
-mod tenant_drop;
 
-use anydb_base::{DatabaseId, EngineKind, TenantId};
-use anydb_catalog::{Error as CatalogError, TenantPolicy};
+use anydb_base::{DatabaseId, EngineKind, OrgId};
+use anydb_catalog::{Error as CatalogError, OrgPolicy};
 use anydb_kv::KvClient;
 use anydb_net::pid_is_broadcast;
 use anydb_pg_proto::{ServerSecret, random_salt};
 use anydb_runtime::Error as EmbedError;
 use anydb_sysview::{BackendSignal, BackendSignalKind};
 use hio::{Either, select};
+pub(super) use org_drop::{drop_database_by_id, exec_drop_org};
 use rollback::rollback_created_database;
-pub(super) use tenant_drop::{drop_database_by_id, exec_drop_tenant};
 
 use super::{
   acl_owner::{parse_owner_to_role, resolve_owner_target},
@@ -44,8 +44,8 @@ pub(super) fn require_superuser(auth: &SessionIdentity, action: &str) -> PgResul
   }
 }
 
-/// Rejects a tenant-level administrative command issued by a database-scoped role.
-pub(super) fn require_tenant_admin(auth: &SessionIdentity, action: &str) -> PgResult<()> {
+/// Rejects an org-level administrative command issued by a database-scoped role.
+pub(super) fn require_org_admin(auth: &SessionIdentity, action: &str) -> PgResult<()> {
   if auth.scope == RoleScope::DatabaseScoped {
     Err(pg_error(
       SQLSTATE_INSUFFICIENT_PRIVILEGE,
@@ -83,7 +83,7 @@ pub(super) async fn exec_create_database<B: KvClient>(
 ) -> PgResult<()> {
   let raw_name = node_list_name(arena, def.name)?;
   let name = normalize_db_name(&raw_name).to_owned();
-  if resolve_database_id(engine, auth.tenant_id, &name, budget)
+  if resolve_database_id(engine, auth.org_id, &name, budget)
     .await?
     .is_some()
   {
@@ -95,7 +95,7 @@ pub(super) async fn exec_create_database<B: KvClient>(
   let (template_name, owner_name) = parse_create_db_opt(sql);
   let mut owner_role = match owner_name.as_deref() {
     Some(owner) if !owner.eq_ignore_ascii_case("default") => {
-      Some(resolve_role_by_name(engine, auth.tenant_id, owner, budget).await?)
+      Some(resolve_role_by_name(engine, auth.org_id, owner, budget).await?)
     }
     _ => None,
   };
@@ -105,7 +105,7 @@ pub(super) async fn exec_create_database<B: KvClient>(
 
   let template_db_id = match template_name.as_deref() {
     Some(tpl) => {
-      let cached = resolve_database_id(engine, auth.tenant_id, tpl, budget).await?;
+      let cached = resolve_database_id(engine, auth.org_id, tpl, budget).await?;
       if cached.is_none()
         && !tpl.eq_ignore_ascii_case("template0")
         && !tpl.eq_ignore_ascii_case("template1")
@@ -120,10 +120,9 @@ pub(super) async fn exec_create_database<B: KvClient>(
     None => None,
   };
 
-  let created =
-    pinned(|| engine.create_database_budget(auth.tenant_id, &name, owner_role_id, budget))
-      .await
-      .map_err(|err| map_database_err(err, &name))?;
+  let created = pinned(|| engine.create_database_budget(auth.org_id, &name, owner_role_id, budget))
+    .await
+    .map_err(|err| map_database_err(err, &name))?;
   let prior_allowed_db_id = owner_role.as_ref().and_then(|role| role.allowed_db_id);
   if let Some(ref mut role) = owner_role
     && role.scope != RoleScope::ClusterSuperuser
@@ -171,9 +170,9 @@ pub(super) async fn exec_alter_database<B: KvClient>(
     budget,
     ..
   } = *ctx;
-  require_tenant_admin(auth, "alter database")?;
+  require_org_admin(auth, "alter database")?;
   let name = normalize_db_name(raw_name);
-  let Some(db_id) = resolve_database_id(engine, auth.tenant_id, name, budget).await? else {
+  let Some(db_id) = resolve_database_id(engine, auth.org_id, name, budget).await? else {
     return Err(pg_error(
       SQLSTATE_UNDEFINED_DATABASE,
       format!("database \"{name}\" does not exist"),
@@ -188,7 +187,7 @@ pub(super) async fn exec_alter_database<B: KvClient>(
       ));
     }
     if target != name
-      && resolve_database_id(engine, auth.tenant_id, target, budget)
+      && resolve_database_id(engine, auth.org_id, target, budget)
         .await?
         .is_some()
     {
@@ -198,7 +197,7 @@ pub(super) async fn exec_alter_database<B: KvClient>(
       ));
     }
     engine
-      .rename_database_budget(auth.tenant_id, db_id, target, budget)
+      .rename_database_budget(auth.org_id, db_id, target, budget)
       .await
       .map_err(|err| map_database_err(err, target))?;
     return Ok(());
@@ -206,7 +205,7 @@ pub(super) async fn exec_alter_database<B: KvClient>(
   let Some(mut db_meta) = engine
     .catalog
     .kv
-    .get_database(auth.tenant_id, db_id, budget)
+    .get_database(auth.org_id, db_id, budget)
     .await
     .map_err(|err| engine_diag(err.into()))?
   else {
@@ -220,9 +219,9 @@ pub(super) async fn exec_alter_database<B: KvClient>(
   if let Some(owner_name) = parse_owner_to_role(sql) {
     let new_owner = resolve_owner_target(engine, auth, &owner_name, budget).await?;
     db_meta.owner_role_id = new_owner;
-    let store = engine.tenant_store().map_err(engine_diag)?;
+    let store = engine.org_store().map_err(engine_diag)?;
     let Some(mut role) = store
-      .get_role(auth.tenant_id, EngineKind::Pg, new_owner, budget)
+      .get_role(auth.org_id, EngineKind::Pg, new_owner, budget)
       .await
       .map_err(|err| engine_diag(err.into()))?
     else {
@@ -243,17 +242,17 @@ pub(super) async fn exec_alter_database<B: KvClient>(
     db_meta.allow_connections = val;
   }
   apply_timeout_set(sql, &mut db_meta.timeout_ceiling);
-  let tenant_policy = engine
-    .tenant_store()
+  let org_policy = engine
+    .org_store()
     .map_err(engine_diag)?
-    .get_tenant(auth.tenant_id, budget)
+    .get_org(auth.org_id, budget)
     .await
     .map_err(|err| engine_diag(err.into()))?
-    .map(|tenant| TenantPolicy::new(tenant.timeout_ceiling, tenant.max_conn));
+    .map(|org| OrgPolicy::new(org.timeout_ceiling, org.max_conn));
   engine
     .catalog
     .kv
-    .update_database(auth.tenant_id, &db_meta, tenant_policy, budget)
+    .update_database(auth.org_id, &db_meta, org_policy, budget)
     .await
     .map_err(|err| engine_diag(err.into()))?;
   if let Some(role) = owner_role
@@ -265,7 +264,7 @@ pub(super) async fn exec_alter_database<B: KvClient>(
     let _ = engine
       .catalog
       .kv
-      .update_database(auth.tenant_id, &db_meta, tenant_policy, budget)
+      .update_database(auth.org_id, &db_meta, org_policy, budget)
       .await;
     return Err(engine_diag(err));
   }
@@ -273,9 +272,9 @@ pub(super) async fn exec_alter_database<B: KvClient>(
     .catalog
     .dir
     .borrow_mut()
-    .insert_database_meta(auth.tenant_id, db_meta.clone());
-  engine.bump_catalog_epoch(auth.tenant_id, db_meta.db_id, None);
-  engine.invalidate_tenant_cache(auth.tenant_id);
+    .insert_database_meta(auth.org_id, db_meta.clone());
+  engine.bump_catalog_epoch(auth.org_id, db_meta.db_id, None);
+  engine.invalidate_org_cache(auth.org_id);
   Ok(())
 }
 
@@ -315,7 +314,7 @@ pub(super) async fn exec_alter_role<B: KvClient>(
   }
   // A role's timeout ceiling bounds every later session of that role, so a
   // database-scoped role must not raise or lower its own ceiling. Only a
-  // superuser or a tenant administrator may rewrite it.
+  // superuser or an org administrator may rewrite it.
   if touches_timeout_ceiling(&upper)
     && !auth.is_superuser
     && auth.scope == RoleScope::DatabaseScoped
@@ -326,9 +325,9 @@ pub(super) async fn exec_alter_role<B: KvClient>(
     ));
   }
   let Some(mut role) = engine
-    .tenant_store()
+    .org_store()
     .map_err(engine_diag)?
-    .get_role_by_name(auth.tenant_id, EngineKind::Pg, name, budget)
+    .get_role_by_name(auth.org_id, EngineKind::Pg, name, budget)
     .await
     .map_err(|err| engine_diag(err.into()))?
   else {
@@ -367,7 +366,7 @@ pub(super) async fn exec_alter_role<B: KvClient>(
   if let Some(target_role) = parse_role_set_guc(sql) {
     let db_id = match parse_role_in_database(sql) {
       Some(db_name) => Some(
-        resolve_database_id(engine, auth.tenant_id, &db_name, budget)
+        resolve_database_id(engine, auth.org_id, &db_name, budget)
           .await?
           .ok_or_else(|| {
             pg_error(
@@ -472,7 +471,7 @@ pub(super) async fn exec_drop_database<B: KvClient>(
   sql: &str,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  require_tenant_admin(auth, "drop database")?;
+  require_org_admin(auth, "drop database")?;
   let force = drop.force || sql_has_with_force(sql);
   for &node_id in arena.list_slice(drop.name_li) {
     let parts = node_id_part_li(arena, node_id);
@@ -480,7 +479,7 @@ pub(super) async fn exec_drop_database<B: KvClient>(
       continue;
     };
     let name = normalize_db_name(&raw_name);
-    let db_id = resolve_database_id(engine, auth.tenant_id, name, budget)
+    let db_id = resolve_database_id(engine, auth.org_id, name, budget)
       .await?
       .ok_or_else(|| {
         PgDiag::new(
@@ -499,15 +498,15 @@ pub(super) async fn exec_drop_database<B: KvClient>(
         "cannot drop the currently open database",
       ));
     }
-    if !force && active_db_session_cnt(engine, auth.tenant_id, db_id, budget).await > 0 {
+    if !force && active_db_session_cnt(engine, auth.org_id, db_id, budget).await > 0 {
       return Err(pg_error(
         SQLSTATE_OBJECT_IN_USE,
         format!("database \"{name}\" is being accessed by other users"),
       ));
     }
     if force {
-      terminate_db_session_li(engine, auth.tenant_id, db_id, budget).await;
-      drain_db_session_li(engine, auth.tenant_id, db_id, budget).await;
+      terminate_db_session_li(engine, auth.org_id, db_id, budget).await;
+      drain_db_session_li(engine, auth.org_id, db_id, budget).await;
     }
 
     drop_database_by_id(engine, auth, db_id, budget).await?;
@@ -515,7 +514,7 @@ pub(super) async fn exec_drop_database<B: KvClient>(
   Ok(())
 }
 
-/// Drops tenant roles; role names are not schema-qualified.
+/// Drops org roles; role names are not schema-qualified.
 pub(super) async fn exec_drop_role<B: KvClient>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
@@ -523,16 +522,16 @@ pub(super) async fn exec_drop_role<B: KvClient>(
   drop: &DropStmt,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  require_tenant_admin(auth, "drop role")?;
+  require_org_admin(auth, "drop role")?;
   for id in arena.list_slice(drop.name_li) {
     let part_li = node_id_part_li(arena, *id);
     let Some(name) = part_li.last().cloned() else {
       continue;
     };
     let Some(role) = engine
-      .tenant_store()
+      .org_store()
       .map_err(engine_diag)?
-      .get_role_by_name(auth.tenant_id, EngineKind::Pg, &name, budget)
+      .get_role_by_name(auth.org_id, EngineKind::Pg, &name, budget)
       .await
       .map_err(|err| engine_diag(err.into()))?
     else {
@@ -551,7 +550,7 @@ pub(super) async fn exec_drop_role<B: KvClient>(
       ));
     }
     engine
-      .drop_role_budget(auth.tenant_id, role.role_id, budget)
+      .drop_role_budget(auth.org_id, role.role_id, budget)
       .await
       .map_err(engine_diag)?;
   }
@@ -567,14 +566,14 @@ pub(super) async fn exec_create_role<B: KvClient>(
   sql: &str,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  require_tenant_admin(auth, "create role")?;
-  // `CREATEROLE` is an explicit catalog privilege; a tenant administrator
-  // without the flag must not mint roles for the tenant.
+  require_org_admin(auth, "create role")?;
+  // `CREATEROLE` is an explicit catalog privilege; an org administrator
+  // without the flag must not mint roles for the org.
   if !auth.is_superuser {
     let creator = engine
-      .tenant_store()
+      .org_store()
       .map_err(engine_diag)?
-      .get_role(auth.tenant_id, EngineKind::Pg, auth.role_id, budget)
+      .get_role(auth.org_id, EngineKind::Pg, auth.role_id, budget)
       .await
       .map_err(|err| engine_diag(err.into()))?;
     if !creator.is_some_and(|role| role.can_create_role) {
@@ -620,7 +619,7 @@ pub(super) async fn exec_create_role<B: KvClient>(
   pinned(|| {
     engine.create_role_budget(
       CreateRoleSpec {
-        tenant_id: auth.tenant_id,
+        org_id: auth.org_id,
         allowed_db_id: None,
         name: &name,
         scope,
@@ -642,36 +641,36 @@ pub(super) async fn exec_create_role<B: KvClient>(
 /// Counts active and parked sessions on this core and sibling worker cores.
 async fn active_db_session_cnt<B: KvClient>(
   engine: &EngineCtx<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   budget: TimeoutBudget,
 ) -> usize {
-  engine.local_db_session_cnt(tenant_id, db_id)
-    + engine.peer_db_session_cnt(tenant_id, db_id, budget).await
+  engine.local_db_session_cnt(org_id, db_id)
+    + engine.peer_db_session_cnt(org_id, db_id, budget).await
 }
 
 /// Delivers termination signals to local, sibling-core, and remote sessions of `db_id`.
 async fn terminate_db_session_li<B: KvClient>(
   engine: &EngineCtx<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   budget: TimeoutBudget,
 ) {
-  engine.terminate_local_db_sessions(tenant_id, db_id);
+  engine.terminate_local_db_sessions(org_id, db_id);
   engine
-    .terminate_peer_db_sessions(tenant_id, db_id, budget)
+    .terminate_peer_db_sessions(org_id, db_id, budget)
     .await;
-  // The scoped view only returns real business sessions of `(tenant, db)`, so
+  // The scoped view only returns real business sessions of `(org, db)`, so
   // a compute-node broadcast row can never be turned into a termination signal.
-  let remote_li = engine.cluster_activity_li(tenant_id, db_id);
+  let remote_li = engine.cluster_activity_li(org_id, db_id);
   let mut staged = false;
   for item in remote_li {
     let Ok(pid) = u32::try_from(item.pid) else {
       continue;
     };
-    if item.tenant_id == tenant_id && item.db_id == db_id && pid != 0 && !pid_is_broadcast(pid) {
+    if item.org_id == org_id && item.db_id == db_id && pid != 0 && !pid_is_broadcast(pid) {
       engine.cluster.signal_li.borrow_mut().push(BackendSignal {
-        tenant_id,
+        org_id,
         db_id,
         pid: item.pid,
         kind: BackendSignalKind::Terminate,
@@ -694,7 +693,7 @@ async fn terminate_db_session_li<B: KvClient>(
 /// session that cannot observe its abort token therefore never hangs the drop.
 async fn drain_db_session_li<B: KvClient>(
   engine: &EngineCtx<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   budget: TimeoutBudget,
 ) {
@@ -704,7 +703,7 @@ async fn drain_db_session_li<B: KvClient>(
     None => Instant::now() + cap,
   };
   loop {
-    if engine.local_db_session_cnt(tenant_id, db_id) == 0 {
+    if engine.local_db_session_cnt(org_id, db_id) == 0 {
       return;
     }
     let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {

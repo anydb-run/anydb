@@ -1,6 +1,6 @@
 //! Store-backed inbound applier for snapshots and online write commands.
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_engine_spi::CdcOrigin;
 use anydb_kv::{CdcPollReq, CdcSource};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
@@ -13,8 +13,8 @@ use anydb_valkey_repl::{
 use anydb_valkey_store::{ValkeyKeyspace, ValkeyStore, ValkeyType, ZItem};
 use hio::MockRuntime;
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn db() -> DatabaseId {
@@ -26,9 +26,8 @@ fn applier(cluster: &MockCluster) -> ValkeyStoreApply<MockTiKvClient> {
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let store_client = MockTiKvClient::new(cluster.clone(), codec.clone());
   let queue_client = MockTiKvClient::new(cluster.clone(), codec);
-  let store = ValkeyStore::new(store_client, keyspace.clone(), tenant(), db()).unwrap();
-  let queue =
-    ValkeyQueue::new(queue_client, keyspace, tenant(), db(), QueueCfg::default()).unwrap();
+  let store = ValkeyStore::new(store_client, keyspace.clone(), org(), db()).unwrap();
+  let queue = ValkeyQueue::new(queue_client, keyspace, org(), db(), QueueCfg::default()).unwrap();
   ValkeyStoreApply::new(store, queue, ReplPos::default()).unwrap()
 }
 

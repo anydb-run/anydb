@@ -39,7 +39,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
         (
           plane.count_acked_at_ts(scope, target_ts).unwrap_or(0),
           plane.ack_wait(scope),
-          self.peer_acked_ts(scope.tenant_id.get(), scope.db_id.get(), target_ts),
+          self.peer_acked_ts(scope.org_id.get(), scope.db_id.get(), target_ts),
         )
       };
       let total = acked.saturating_add(peer_ack);

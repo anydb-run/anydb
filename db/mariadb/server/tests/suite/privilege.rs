@@ -10,14 +10,14 @@ use crate::support::{
 };
 
 /// Builds one login option.
-fn opt(user: &'static str, tenant: &'static str, db: &'static str) -> LoginOpt<'static> {
+fn opt(user: &'static str, org: &'static str, db: &'static str) -> LoginOpt<'static> {
   LoginOpt {
     user,
     db,
     password: PASSWORD,
     claim: None,
     claim_name: None,
-    tenant_attr: Some(tenant),
+    org_attr: Some(org),
     is_tls: false,
   }
 }
@@ -61,16 +61,16 @@ async fn spawn_alice() -> (harness::ServerHandle, Client) {
   (server, client)
 }
 
-/// Spawns a tenant with an administrative and a least-privilege login.
+/// Spawns an org with an administrative and a least-privilege login.
 async fn spawn_with_shared() -> (harness::ServerHandle, Client, Client) {
   let identity = Identity::new(AuthPlugin::MysqlNativePassword);
   let auth = harness::auth_with_roles(
     &identity,
     &[
-      ("alice", 7, RoleScope::TenantAdmin),
+      ("alice", 7, RoleScope::OrgAdmin),
       ("shared", 8, RoleScope::DatabaseScoped),
       ("ghost", 10, RoleScope::DatabaseScoped),
-      ("bob", 11, RoleScope::TenantAdmin),
+      ("bob", 11, RoleScope::OrgAdmin),
     ],
   );
   let server = harness::spawn(auth, harness::active_cfg()).expect("server");
@@ -371,7 +371,7 @@ async fn cidr_host_patterns_match_the_real_peer_address() {
   let auth = harness::auth_with_roles(
     &identity,
     &[
-      ("alice", 7, RoleScope::TenantAdmin),
+      ("alice", 7, RoleScope::OrgAdmin),
       ("cidr", 9, RoleScope::DatabaseScoped),
     ],
   );

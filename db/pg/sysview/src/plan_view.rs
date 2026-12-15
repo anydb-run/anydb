@@ -10,12 +10,12 @@ use core::num::NonZeroU32;
 
 use anydb_base::{ColId, RoleId, SchemaId, TableId, TierPolicy};
 use anydb_catalog::{ColumnMeta, ConstraintMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
-use anydb_plan::{OFFLINE_DB_ID, OFFLINE_TENANT_ID, SysCatalogProvider, TableSnapshot};
+use anydb_plan::{OFFLINE_DB_ID, OFFLINE_ORG_ID, SysCatalogProvider, TableSnapshot};
 use anydb_sql_dialect::SysViewProviderSpi;
 
 use crate::{
   INFORMATION_SCHEMA, INFORMATION_SCHEMA_ID, PG_CATALOG, PG_CATALOG_SCHEMA_ID, is_billing_view,
-  is_readonly_system_id, is_system_schema, is_tenant_scope_view, relation_in, system_schema_of,
+  is_org_scope_view, is_readonly_system_id, is_system_schema, relation_in, system_schema_of,
 };
 
 /// Base logical table identifier assigned to a synthesized relation.
@@ -56,7 +56,7 @@ pub fn virtual_relation(schema: &str, name: &str) -> Option<TableSnapshot> {
     column_li.push(column);
   }
   let meta = TableMeta {
-    tenant_id: OFFLINE_TENANT_ID,
+    org_id: OFFLINE_ORG_ID,
     db_id: OFFLINE_DB_ID,
     schema_id,
     table_id,
@@ -135,8 +135,8 @@ impl SysViewProviderSpi for PgSysCatalog {
     is_billing_view(view_id)
   }
 
-  fn is_tenant_scope_view(view_id: u32) -> bool {
-    is_tenant_scope_view(view_id)
+  fn is_org_scope_view(view_id: u32) -> bool {
+    is_org_scope_view(view_id)
   }
 
   fn is_readonly_system_id(id: u32) -> bool {

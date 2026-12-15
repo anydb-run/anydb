@@ -12,7 +12,7 @@
 use core::mem::size_of;
 use std::time::Instant;
 
-use anydb_base::{TSO_LOGICAL_BIT, TenantId, TimeoutBudget};
+use anydb_base::{OrgId, TSO_LOGICAL_BIT, TimeoutBudget};
 use anydb_kv::{
   GcPd, KvClient, MIN_PHYSICAL_TABLE_ID, MutationEntry, ReadMode, ScanReq, unsafe_destroy_range,
 };
@@ -70,16 +70,16 @@ const PUBSUB_DRAIN_TASK_MAX: usize = 1_024;
 /// The complete task travels in the value, so a drain decodes the identity and
 /// the grace timestamp in one `zerocopy` read instead of combining a half
 /// decoded key with a half decoded value. The key stays the ordered index that
-/// bounds one tenant/database queue.
+/// bounds one org/database queue.
 #[repr(C)]
 #[derive(
   Debug, Clone, Copy, PartialEq, Eq, FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
 )]
 pub struct GcTask {
-  /// Owning tenant.
-  pub tenant_id: U64,
-  /// Owning tenant generation.
-  pub tenant_gen: U64,
+  /// Owning org.
+  pub org_id: U64,
+  /// Owning org generation.
+  pub org_gen: U64,
   /// Namespace of the owning physical database.
   pub space: u8,
   /// Owning physical database identifier.
@@ -97,11 +97,11 @@ impl GcTask {
   /// Builds one GC task.
   #[inline]
   #[must_use]
-  pub fn new(tenant_id: TenantId, phys: impl Into<PhysDb>, version: u64, enqueued_ts: u64) -> Self {
+  pub fn new(org_id: OrgId, phys: impl Into<PhysDb>, version: u64, enqueued_ts: u64) -> Self {
     let phys = phys.into();
     Self {
-      tenant_id: U64::new(tenant_id.get()),
-      tenant_gen: U64::new(phys.tenant_gen()),
+      org_id: U64::new(org_id.get()),
+      org_gen: U64::new(phys.org_gen()),
       space: phys.space().tag(),
       db_id: U64::new(phys.id()),
       version: U64::new(version),
@@ -117,7 +117,7 @@ impl GcTask {
         DbSpace::Identity => PhysDb::identity(self.db_id.get()),
         DbSpace::Rotation => PhysDb::rotation(self.db_id.get()),
       }
-      .with_gen(self.tenant_gen.get()),
+      .with_gen(self.org_gen.get()),
     )
   }
 
@@ -131,7 +131,7 @@ impl GcTask {
   pub fn key(&self) -> Result<Vec<u8>> {
     let phys = self.phys_db()?;
     Ok(gc_key(
-      TenantId::new(self.tenant_id.get()),
+      OrgId::new(self.org_id.get()),
       phys,
       self.enqueued_ts.get(),
       self.version.get(),
@@ -240,7 +240,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     self.drain_local_gc_with_permit(max_task, ctx).await
   }
 
-  /// Drains the tenant/database queue, recovering unfinalised commit stamps
+  /// Drains the org/database queue, recovering unfinalised commit stamps
   /// conservatively before checking physical destruction permission.
   async fn drain_local_gc_with_permit<P: GcPd>(
     &self,
@@ -272,8 +272,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
           .strip_prefix(SYS_VALKEY_GC)
           .ok_or(Error::CorruptMeta)?;
         let tail = GcKeyTail::ref_from_bytes(key_tail).map_err(|_| Error::CorruptMeta)?;
-        if tail.tenant_id.get() != task.tenant_id.get()
-          || tail.tenant_gen.get() != task.tenant_gen.get()
+        if tail.org_id.get() != task.org_id.get()
+          || tail.org_gen.get() != task.org_gen.get()
           || tail.space != task.space
           || tail.db_id.get() != task.db_id.get()
           || tail.enqueued_ts.get() != task.enqueued_ts.get()
@@ -287,39 +287,38 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       for (queue_key, task) in decoded_li {
         let phys = task.phys_db()?;
         let version = task.version.get();
-        let (drop_ts, just_repaired, current_queue_key) =
-          match stamp_map.remove(&(phys, version)) {
-            Some(stamp) if !stamp.is_finalized() => {
-              match self
-                .repair_gc_stamp_at(obs_ts, &queue_key, &task, &stamp)
-                .await?
-              {
-                GcRepairOutcome::Gone => continue,
-                GcRepairOutcome::Retry => {
-                  record_deny(&mut report, GcDenyReason::UnfinalisedCommitBound);
-                  continue;
-                }
-                GcRepairOutcome::Finalized {
-                  drop_ts,
-                  queue_key_updated,
-                } => {
-                  report.repaired_cnt = report.repaired_cnt.saturating_add(1);
-                  let key = if queue_key_updated {
-                    gc_key(self.tenant_id, phys, drop_ts, version)
-                  } else {
-                    queue_key
-                  };
-                  (drop_ts, true, key)
-                }
+        let (drop_ts, just_repaired, current_queue_key) = match stamp_map.remove(&(phys, version)) {
+          Some(stamp) if !stamp.is_finalized() => {
+            match self
+              .repair_gc_stamp_at(obs_ts, &queue_key, &task, &stamp)
+              .await?
+            {
+              GcRepairOutcome::Gone => continue,
+              GcRepairOutcome::Retry => {
+                record_deny(&mut report, GcDenyReason::UnfinalisedCommitBound);
+                continue;
+              }
+              GcRepairOutcome::Finalized {
+                drop_ts,
+                queue_key_updated,
+              } => {
+                report.repaired_cnt = report.repaired_cnt.saturating_add(1);
+                let key = if queue_key_updated {
+                  gc_key(self.org_id, phys, drop_ts, version)
+                } else {
+                  queue_key
+                };
+                (drop_ts, true, key)
               }
             }
-            Some(stamp) => (
-              stamp.commit_ts.get().max(task.enqueued_ts.get()),
-              false,
-              queue_key,
-            ),
-            None => (task.enqueued_ts.get(), false, queue_key),
-          };
+          }
+          Some(stamp) => (
+            stamp.commit_ts.get().max(task.enqueued_ts.get()),
+            false,
+            queue_key,
+          ),
+          None => (task.enqueued_ts.get(), false, queue_key),
+        };
         if !self.gc_ready(drop_ts) {
           record_deny(&mut report, GcDenyReason::GraceWindow);
           if just_repaired {
@@ -327,7 +326,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
           }
           break 'scan;
         }
-        match self.destroy_version_with_permit(version, drop_ts, ctx).await? {
+        match self
+          .destroy_version_with_permit(version, drop_ts, ctx)
+          .await?
+        {
           GcPermit::Allow => {
             self
               .delete_task_and_stamp(&current_queue_key, phys, version)
@@ -362,8 +364,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     if max_task == 0 {
       return Ok(0);
     }
-    let mut cursor = pubsub_prefix(self.tenant_id);
-    let end = pubsub_end(self.tenant_id);
+    let mut cursor = pubsub_prefix(self.org_id);
+    let end = pubsub_end(self.org_id);
     let mut done = 0_usize;
     loop {
       let txn = self
@@ -378,7 +380,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       let page_len = pair_li.len();
       let mut mutation_li = Vec::new();
       for (key, _) in &pair_li {
-        self.keyspace.guard_pubsub_key(self.tenant_id, key)?;
+        self.keyspace.guard_pubsub_key(self.org_id, key)?;
         let ts_seq = pubsub_key_ts(key).ok_or(Error::CorruptMeta)?;
         if pubsub_expired(ts_seq, now) {
           mutation_li.push(MutationEntry::delete(key));
@@ -390,7 +392,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
           break;
         }
       }
-      // The pub/sub registry is a tenant-level system prefix unrelated to any
+      // The pub/sub registry is an org-level system prefix unrelated to any
       // logical or physical database, so sweeping it must not fence a database
       // map row: a rotated physical store has no matching map row of its own.
       self.commit_raw(txn, mutation_li).await?;
@@ -452,12 +454,14 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     drop_ts: u64,
     ctx: &GcPermitCtx<'_, P>,
   ) -> Result<GcPermit> {
-    let begin = db_prefix(self.tenant_id, phys);
-    let end = db_end(self.tenant_id, phys);
+    let begin = db_prefix(self.org_id, phys);
+    let end = db_end(self.org_id, phys);
     self
       .keyspace
-      .guard_user_range(self.tenant_id, phys, &begin, &end)?;
-    let permit = self.check_destroy_permit(&begin, &end, drop_ts, ctx).await?;
+      .guard_user_range(self.org_id, phys, &begin, &end)?;
+    let permit = self
+      .check_destroy_permit(&begin, &end, drop_ts, ctx)
+      .await?;
     if permit != GcPermit::Allow {
       return Ok(permit);
     }
@@ -473,14 +477,14 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     Ok(GcPermit::Allow)
   }
 
-  /// Range of one whole physical database of the bound tenant.
+  /// Range of one whole physical database of the bound org.
   fn db_range(&self) -> Result<ByteRange> {
     let phys = self.phys_db.get();
-    let begin = db_prefix(self.tenant_id, phys);
-    let end = db_end(self.tenant_id, phys);
+    let begin = db_prefix(self.org_id, phys);
+    let end = db_end(self.org_id, phys);
     self
       .keyspace
-      .guard_user_range(self.tenant_id, phys, &begin, &end)?;
+      .guard_user_range(self.org_id, phys, &begin, &end)?;
     Ok((begin, end))
   }
 
@@ -488,29 +492,27 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   pub(crate) fn version_range(&self, version: u64) -> Result<ByteRange> {
     self
       .keyspace
-      .validate_version_range(self.tenant_id, self.phys_db.get(), version)
+      .validate_version_range(self.org_id, self.phys_db.get(), version)
   }
 
-  /// Validates one GC task row against the bound tenant and database queue.
+  /// Validates one GC task row against the bound org and database queue.
   ///
   /// A time-ordered task key is one single-key range inside the queue, so the
   /// range guard covers it without a second fixed-width namespace contract.
   pub(crate) fn guard_gc_task_row(&self, phys: PhysDb, key: &[u8]) -> Result<()> {
     let mut end = key.to_vec();
     end.push(0);
-    self
-      .keyspace
-      .guard_gc_range(self.tenant_id, phys, key, &end)
+    self.keyspace.guard_gc_range(self.org_id, phys, key, &end)
   }
 
-  /// Scans the bounded GC queue of the bound tenant and database.
+  /// Scans the bounded GC queue of the bound org and database.
   async fn scan_gc(&self, begin: Option<&[u8]>, limit: u32) -> Result<Vec<KeyValue>> {
     let phys = self.phys_db.get();
-    let begin = begin.map_or_else(|| gc_queue_prefix(self.tenant_id, phys), <[u8]>::to_vec);
-    let end = gc_queue_end(self.tenant_id, phys);
+    let begin = begin.map_or_else(|| gc_queue_prefix(self.org_id, phys), <[u8]>::to_vec);
+    let end = gc_queue_end(self.org_id, phys);
     self
       .keyspace
-      .guard_gc_range(self.tenant_id, phys, &begin, &end)?;
+      .guard_gc_range(self.org_id, phys, &begin, &end)?;
     // Every page of one drain shares the TSO observed at its start.
     let ts = self.last_ts();
     Ok(

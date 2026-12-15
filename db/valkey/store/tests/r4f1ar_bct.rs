@@ -8,7 +8,7 @@
 
 use core::{cell::Cell, future::Future};
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
   PhysDb, SubTag, ValkeyKeyspace, ValkeyMeta, ValkeyStore, ZAddCfg, ZItem, ZRangeBy, ZRangeCfg,
@@ -33,8 +33,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   })
 }
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn db() -> DatabaseId {
@@ -56,7 +56,7 @@ fn fixture() -> Fixture {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster.clone(), codec);
-  let store = ValkeyStore::new(client, keyspace.clone(), tenant(), db())
+  let store = ValkeyStore::new(client, keyspace.clone(), org(), db())
     .unwrap()
     .with_clock(now_ms);
   Fixture {
@@ -68,7 +68,7 @@ fn fixture() -> Fixture {
 
 impl Fixture {
   fn version(&self, key: &[u8]) -> u64 {
-    let physical = self.keyspace.pack(&meta_key(tenant(), phys(), key));
+    let physical = self.keyspace.pack(&meta_key(org(), phys(), key));
     let raw = self
       .cluster
       .get_value(&physical, self.cluster.tso_one())
@@ -79,8 +79,8 @@ impl Fixture {
 
   /// Folds the raw anchor rows of one level into one `(start, count)` per start.
   fn anchor_li(&self, version: u64, level: u8) -> Vec<(u64, u64)> {
-    let begin = sub_key(tenant(), phys(), version, SubTag::Bct, b"");
-    let end = version_end(tenant(), phys(), version);
+    let begin = sub_key(org(), phys(), version, SubTag::Bct, b"");
+    let end = version_end(org(), phys(), version);
     let physical_begin = self.keyspace.pack(&begin);
     let physical_end = self.keyspace.pack(&end);
     let mut out: Vec<(u64, u64)> = Vec::new();

@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use anydb_base::{
   Error, KeyspaceId, KeyspaceLayout, KeyspaceSlot, KeyspaceUpperBound, RootScope, TimeoutBudget,
-  ValkeyDomain, valkey_key_domain, validate_valkey_destroy_range,
+  ValkeyDomain, validate_valkey_destroy_range, valkey_key_domain,
 };
 use anydb_kv_proto::{
   coprocessor,
@@ -188,7 +188,7 @@ impl KeyspaceCodec {
     let logical = self.strip_key(start)?;
     // Control-domain keys (`SYS_VALKEY_*`) never enter data-domain sweeps;
     // data-domain ranges delegate strictly to the shared `anydb_base` parser
-    // and validator so tenant, generation, database, and container version
+    // and validator so org, generation, database, and container version
     // bounds never drift across crates.
     match valkey_key_domain(logical) {
       Some(ValkeyDomain::Control) => {
@@ -296,10 +296,6 @@ fn sql_table_id(logical: &[u8]) -> KvResult<i64> {
     ))
 }
 
-/// Rejects a Valkey destroy range that is not one exact half-open interval.
-///
-/// Only two layouts are legal: a container version interval
-/// `[v{tid}{did}V{ver}, v{tid}{did}V{ver + 1})` and a physical database
 /// Inputs of [`KeyspaceCodec::build_context`].
 #[derive(Debug, Clone)]
 pub struct ContextCfg<'a> {
@@ -369,7 +365,7 @@ pub async fn resolve_keyspace<S: KeyspaceSource>(
   if let RootScope::Id(id) = scope {
     // An explicit identifier skips the name lookup, but a metadata record
     // that is reachable under the conventional name must still be enabled;
-    // silently accepting a disabled or foreign keyspace would route a tenant
+    // silently accepting a disabled or foreign keyspace would route an org
     // into storage that the control plane already fenced off.
     let name = format!("ks_{}", id.get());
     if let Some(meta) = source.load_keyspace(&name).await?
@@ -385,7 +381,7 @@ pub async fn resolve_keyspace<S: KeyspaceSource>(
   match source.load_keyspace(name).await? {
     Some(meta) if meta.state == KeyspaceState::Disabled as i32 && auto_create => {
       // PD leaves a freshly created keyspace in DISABLED until every region
-      // has been split; auto-creating tenants wait for the final flip.
+      // has been split; auto-creating orgs wait for the final flip.
       return wait_keyspace_enabled(source, name, None).await;
     }
     Some(meta) => return enabled_codec(&meta),

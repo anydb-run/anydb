@@ -13,39 +13,39 @@ macro_rules! meta_crud {
     /// Loads one object descriptor of this kind.
     pub async fn $get(
       &self,
-      tenant_id: TenantId,
+      org_id: OrgId,
       db_id: DatabaseId,
       schema_id: SchemaId,
       object_id: u64,
       budget: TimeoutBudget,
     ) -> Result<Option<MetaObject>> {
-      let id = MetaObjectKey::new($kind, tenant_id, db_id, schema_id, object_id);
+      let id = MetaObjectKey::new($kind, org_id, db_id, schema_id, object_id);
       self.get_meta_object(id, budget).await
     }
 
     /// Lists every object descriptor of this kind in one schema.
     pub async fn $list(
       &self,
-      tenant_id: TenantId,
+      org_id: OrgId,
       db_id: DatabaseId,
       schema_id: SchemaId,
       budget: TimeoutBudget,
     ) -> Result<Vec<MetaObject>> {
       self
-        .list_meta_object_li($kind, tenant_id, db_id, schema_id, budget)
+        .list_meta_object_li($kind, org_id, db_id, schema_id, budget)
         .await
     }
 
     /// Deletes one object descriptor of this kind.
     pub async fn $delete(
       &self,
-      tenant_id: TenantId,
+      org_id: OrgId,
       db_id: DatabaseId,
       schema_id: SchemaId,
       object_id: u64,
       budget: TimeoutBudget,
     ) -> Result<()> {
-      let id = MetaObjectKey::new($kind, tenant_id, db_id, schema_id, object_id);
+      let id = MetaObjectKey::new($kind, org_id, db_id, schema_id, object_id);
       self.delete_meta_object(id, budget).await
     }
   };
@@ -102,13 +102,12 @@ impl<B: KvClient> Catalog<B> {
   ) -> Result<()> {
     let start_ts = self.backend.tso().await?;
     self
-      .require_parent_schema(meta.tenant_id, meta.db_id, meta.schema_id, start_ts, budget)
+      .require_parent_schema(meta.org_id, meta.db_id, meta.schema_id, start_ts, budget)
       .await?;
-    let parent_schema_key =
-      schema_key(meta.tenant_id.get(), meta.db_id.get(), meta.schema_id.get());
+    let parent_schema_key = schema_key(meta.org_id.get(), meta.db_id.get(), meta.schema_id.get());
     let key = meta_object_key(
       kind.table_id(),
-      meta.tenant_id.get(),
+      meta.org_id.get(),
       meta.db_id.get(),
       meta.schema_id.get(),
       meta.object_id,
@@ -146,19 +145,19 @@ impl<B: KvClient> Catalog<B> {
     }
     let start_ts = self.backend.tso().await?;
     self
-      .require_parent_schema(meta.tenant_id, meta.db_id, meta.schema_id, start_ts, budget)
+      .require_parent_schema(meta.org_id, meta.db_id, meta.schema_id, start_ts, budget)
       .await?;
-    let dst_schema_key = schema_key(meta.tenant_id.get(), meta.db_id.get(), meta.schema_id.get());
+    let dst_schema_key = schema_key(meta.org_id.get(), meta.db_id.get(), meta.schema_id.get());
     let old_key = meta_object_key(
       kind.table_id(),
-      meta.tenant_id.get(),
+      meta.org_id.get(),
       meta.db_id.get(),
       old_schema_id.get(),
       meta.object_id,
     );
     let new_key = meta_object_key(
       kind.table_id(),
-      meta.tenant_id.get(),
+      meta.org_id.get(),
       meta.db_id.get(),
       meta.schema_id.get(),
       meta.object_id,
@@ -182,7 +181,7 @@ impl<B: KvClient> Catalog<B> {
   ) -> Result<Option<MetaObject>> {
     let key = meta_object_key(
       id.kind.table_id(),
-      id.tenant_id.get(),
+      id.org_id.get(),
       id.db_id.get(),
       id.schema_id.get(),
       id.object_id,
@@ -201,14 +200,14 @@ impl<B: KvClient> Catalog<B> {
   pub async fn list_meta_object_li(
     &self,
     kind: MetaKind,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     schema_id: SchemaId,
     budget: TimeoutBudget,
   ) -> Result<Vec<MetaObject>> {
     let ts = self.backend.tso().await?;
     self
-      .list_meta_object_li_at(kind, (tenant_id, db_id, schema_id), Tso::new(ts), budget)
+      .list_meta_object_li_at(kind, (org_id, db_id, schema_id), Tso::new(ts), budget)
       .await
   }
 
@@ -216,17 +215,13 @@ impl<B: KvClient> Catalog<B> {
   pub async fn list_meta_object_li_at(
     &self,
     kind: MetaKind,
-    scope: (TenantId, DatabaseId, SchemaId),
+    scope: (OrgId, DatabaseId, SchemaId),
     ts: Tso,
     budget: TimeoutBudget,
   ) -> Result<Vec<MetaObject>> {
-    let (tenant_id, db_id, schema_id) = scope;
-    let begin = meta_object_schema_prefix(
-      kind.table_id(),
-      tenant_id.get(),
-      db_id.get(),
-      schema_id.get(),
-    );
+    let (org_id, db_id, schema_id) = scope;
+    let begin =
+      meta_object_schema_prefix(kind.table_id(), org_id.get(), db_id.get(), schema_id.get());
     let end = strinc(&begin).ok_or(Error::CorruptKey)?;
     let pair_li = self.scan_at(&begin, &end, ts.get(), budget).await?;
     let mut object_li = Vec::with_capacity(pair_li.len());
@@ -240,13 +235,13 @@ impl<B: KvClient> Catalog<B> {
   pub async fn list_meta_object_db_li(
     &self,
     kind: MetaKind,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     budget: TimeoutBudget,
   ) -> Result<Vec<MetaObject>> {
     let ts = self.backend.tso().await?;
     self
-      .list_meta_object_db_li_at(kind, tenant_id, db_id, Tso::new(ts), budget)
+      .list_meta_object_db_li_at(kind, org_id, db_id, Tso::new(ts), budget)
       .await
   }
 
@@ -255,24 +250,24 @@ impl<B: KvClient> Catalog<B> {
   pub async fn list_meta_object_db_li_at(
     &self,
     kind: MetaKind,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     ts: Tso,
     budget: TimeoutBudget,
   ) -> Result<Vec<MetaObject>> {
-    let begin = meta_object_db_prefix(kind.table_id(), tenant_id.get(), db_id.get());
+    let begin = meta_object_db_prefix(kind.table_id(), org_id.get(), db_id.get());
     let end = strinc(&begin).ok_or(Error::CorruptKey)?;
     let pair_li = self.scan_at(&begin, &end, ts.get(), budget).await?;
     let mut object_li = Vec::with_capacity(pair_li.len());
     for (key, raw) in pair_li {
-      let Some((key_tenant, key_db, ..)) = parse_meta_object_key(kind.table_id(), &key) else {
+      let Some((key_org, key_db, ..)) = parse_meta_object_key(kind.table_id(), &key) else {
         return Err(Error::CorruptKey);
       };
-      if key_tenant != tenant_id.get() || key_db != db_id.get() {
+      if key_org != org_id.get() || key_db != db_id.get() {
         return Err(Error::CorruptKey);
       }
       let meta = MetaObject::decode(&raw)?;
-      if meta.tenant_id != tenant_id || meta.db_id != db_id {
+      if meta.org_id != org_id || meta.db_id != db_id {
         return Err(Error::CorruptValue);
       }
       object_li.push(meta);
@@ -284,7 +279,7 @@ impl<B: KvClient> Catalog<B> {
   pub async fn delete_meta_object(&self, id: MetaObjectKey, budget: TimeoutBudget) -> Result<()> {
     let key = meta_object_key(
       id.kind.table_id(),
-      id.tenant_id.get(),
+      id.org_id.get(),
       id.db_id.get(),
       id.schema_id.get(),
       id.object_id,
@@ -323,14 +318,14 @@ impl<B: KvClient> Catalog<B> {
     budget: TimeoutBudget,
   ) -> Result<()> {
     let start_ts = self.backend.tso().await?;
-    let db_row_key = db_key(meta.tenant_id.get(), meta.db_id.get());
+    let db_row_key = db_key(meta.org_id.get(), meta.db_id.get());
     if self.get_at(&db_row_key, start_ts, budget).await?.is_none() {
       return Err(Error::DatabaseNotFound {
-        tenant_id: meta.tenant_id,
+        org_id: meta.org_id,
         db_id: meta.db_id,
       });
     }
-    let key = schema_key(meta.tenant_id.get(), meta.db_id.get(), meta.schema_id.get());
+    let key = schema_key(meta.org_id.get(), meta.db_id.get(), meta.schema_id.get());
     let put = MutationEntry::put(&key, &meta.encode()?);
     let entry = match assertion {
       Some(assertion) => put.with_assertion(assertion),
@@ -346,12 +341,12 @@ impl<B: KvClient> Catalog<B> {
   /// Loads one schema row.
   pub async fn get_schema(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     schema_id: SchemaId,
     budget: TimeoutBudget,
   ) -> Result<Option<MetaObject>> {
-    let key = schema_key(tenant_id.get(), db_id.get(), schema_id.get());
+    let key = schema_key(org_id.get(), db_id.get(), schema_id.get());
     let Some(raw) = self.get_raw(&key, budget).await? else {
       return Ok(None);
     };
@@ -365,31 +360,31 @@ impl<B: KvClient> Catalog<B> {
   /// Lists every schema row of one database in key order.
   pub async fn list_schema_li(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     budget: TimeoutBudget,
   ) -> Result<Vec<MetaObject>> {
     let ts = self.backend.tso().await?;
     self
-      .list_schema_li_at(tenant_id, db_id, Tso::new(ts), budget)
+      .list_schema_li_at(org_id, db_id, Tso::new(ts), budget)
       .await
   }
 
   /// Lists every schema row of one database at an existing snapshot.
   pub async fn list_schema_li_at(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     ts: Tso,
     budget: TimeoutBudget,
   ) -> Result<Vec<MetaObject>> {
-    let begin = schema_db_prefix(tenant_id.get(), db_id.get());
+    let begin = schema_db_prefix(org_id.get(), db_id.get());
     let end = strinc(&begin).ok_or(Error::CorruptKey)?;
     let pair_li = self.scan_at(&begin, &end, ts.get(), budget).await?;
     let mut schema_li = Vec::with_capacity(pair_li.len());
     for (key, raw) in pair_li {
-      let (key_tenant, key_db, _) = parse_schema_key(&key).ok_or(Error::CorruptKey)?;
-      if key_tenant != tenant_id.get() || key_db != db_id.get() {
+      let (key_org, key_db, _) = parse_schema_key(&key).ok_or(Error::CorruptKey)?;
+      if key_org != org_id.get() || key_db != db_id.get() {
         return Err(Error::CorruptKey);
       }
       schema_li.push(MetaObject::decode(&raw)?);
@@ -404,17 +399,16 @@ impl<B: KvClient> Catalog<B> {
   /// the schema row conflicts instead of leaving an orphan.
   pub async fn delete_schema(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     schema_id: SchemaId,
     budget: TimeoutBudget,
   ) -> Result<()> {
     let start_ts = self.backend.tso().await?;
-    let key = schema_key(tenant_id.get(), db_id.get(), schema_id.get());
+    let key = schema_key(org_id.get(), db_id.get(), schema_id.get());
     let mut mutation_li = vec![MutationEntry::delete(&key)];
     for table_id in SYS_META_VIEW..META_OBJECT_TABLE_END {
-      let begin =
-        meta_object_schema_prefix(table_id, tenant_id.get(), db_id.get(), schema_id.get());
+      let begin = meta_object_schema_prefix(table_id, org_id.get(), db_id.get(), schema_id.get());
       let end = strinc(&begin).ok_or(Error::CorruptKey)?;
       for (row_key, _) in self.scan_at(&begin, &end, start_ts, budget).await? {
         mutation_li.push(MutationEntry::delete(&row_key));
@@ -425,7 +419,7 @@ impl<B: KvClient> Catalog<B> {
     // entries and name hints of this schema must not survive the call.
     self
       .cache
-      .remove_schema(tenant_id.get(), db_id.get(), schema_id.get());
+      .remove_schema(org_id.get(), db_id.get(), schema_id.get());
     Ok(())
   }
 

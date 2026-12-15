@@ -18,8 +18,8 @@ use anydb_catalog::{
 };
 use anydb_expr::{ExprId, ExprNode};
 use anydb_plan::{
-  BindContext, CatalogSnapshotView, ConflictAction, Error, IrBinder, OFFLINE_DB_ID,
-  OFFLINE_TENANT_ID, OnConflictPlan, PlanIr, PlanNode, RoleContext, SchemaMeta, TableSnapshot,
+  BindContext, CatalogSnapshotView, ConflictAction, Error, IrBinder, OFFLINE_DB_ID, OFFLINE_ORG_ID,
+  OnConflictPlan, PlanIr, PlanNode, RoleContext, SchemaMeta, TableSnapshot,
 };
 use anydb_sql_dialect::MariaDbDialect;
 use anydb_sql_ir::{
@@ -80,7 +80,7 @@ fn rowid_pk() -> ConstraintMeta {
 /// Wraps one column/constraint pair into a single-table catalog snapshot.
 fn snapshot(column_li: Vec<ColumnMeta>, constraint_li: Vec<ConstraintMeta>) -> TableSnapshot {
   let meta = TableMeta {
-    tenant_id: OFFLINE_TENANT_ID,
+    org_id: OFFLINE_ORG_ID,
     db_id: OFFLINE_DB_ID,
     schema_id: SchemaId::new(1),
     table_id: TableId::new(1),
@@ -154,7 +154,7 @@ fn bind_upsert(
   }];
   let table_li = [table];
   let catalog = CatalogSnapshotView::new(&[], &schema_li, &table_li, &[], &[]);
-  let ctx = BindContext::<MariaDbDialect>::new(OFFLINE_TENANT_ID, OFFLINE_DB_ID, "public", "alice");
+  let ctx = BindContext::<MariaDbDialect>::new(OFFLINE_ORG_ID, OFFLINE_DB_ID, "public", "alice");
   let insert = InsertStmt {
     with: None,
     table: ObjectName::simple("t"),

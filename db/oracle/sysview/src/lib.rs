@@ -9,11 +9,11 @@
 //!
 //! # Isolation
 //!
-//! Every scan is clamped to the caller's [`DictSession::tenant_id`] and
+//! Every scan is clamped to the caller's [`DictSession::org_id`] and
 //! [`DictSession::db_id`]. `USER_*` relations only expose objects owned by the
 //! caller schema, `ALL_*` relations expose schemas the caller was granted, and
-//! `DBA_*` relations require [`DictSession::is_dba`] and never cross the tenant
-//! boundary. No per-tenant catalog copy table exists: the shared snapshot is
+//! `DBA_*` relations require [`DictSession::is_dba`] and never cross the org
+//! boundary. No per-org catalog copy table exists: the shared snapshot is
 //! rendered per query.
 
 #![cfg_attr(docsrs, feature(doc_cfg))]

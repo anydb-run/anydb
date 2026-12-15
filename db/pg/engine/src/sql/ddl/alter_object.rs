@@ -67,7 +67,7 @@ pub(super) async fn exec_alter_view<B: KvClient>(
         .catalog
         .dir
         .borrow()
-        .view_in(auth.tenant_id, auth.db_id, schema_id, name)
+        .view_in(auth.org_id, auth.db_id, schema_id, name)
         .is_some()
     })
   else {
@@ -91,7 +91,7 @@ pub(super) async fn exec_alter_view<B: KvClient>(
         .catalog
         .dir
         .borrow()
-        .view_in(auth.tenant_id, auth.db_id, schema_id, &view_name)
+        .view_in(auth.org_id, auth.db_id, schema_id, &view_name)
         .map(|v| (v.meta.view_id, v.backing_table));
       let Some((view_id, backing)) = view_meta else {
         return Ok(());
@@ -132,10 +132,10 @@ pub(super) async fn exec_alter_view<B: KvClient>(
     let mut entry = {
       let dir = engine.catalog.dir.borrow();
       if dir
-        .view_in(auth.tenant_id, auth.db_id, schema_id, &new_name)
+        .view_in(auth.org_id, auth.db_id, schema_id, &new_name)
         .is_some()
         || dir
-          .table_in(auth.tenant_id, auth.db_id, schema_id, &new_name)
+          .table_in(auth.org_id, auth.db_id, schema_id, &new_name)
           .is_some()
       {
         return Err(pg_error(
@@ -144,7 +144,7 @@ pub(super) async fn exec_alter_view<B: KvClient>(
         ));
       }
       dir
-        .view_in(auth.tenant_id, auth.db_id, schema_id, &view_name)
+        .view_in(auth.org_id, auth.db_id, schema_id, &view_name)
         .cloned()
         .ok_or_else(|| {
           PgDiag::new(
@@ -157,7 +157,7 @@ pub(super) async fn exec_alter_view<B: KvClient>(
     // a materialized view also requires the owner of the backing table.
     let view_owner = effective_obj_owner(
       engine,
-      auth.tenant_id,
+      auth.org_id,
       auth.db_id,
       ObjAclKind::View,
       u64::from(entry.meta.view_id),
@@ -175,7 +175,7 @@ pub(super) async fn exec_alter_view<B: KvClient>(
         .catalog
         .dir
         .borrow()
-        .table_by_id(auth.tenant_id, auth.db_id, backing_id)
+        .table_by_id(auth.org_id, auth.db_id, backing_id)
         .map(|table| (table.meta.owner, table.meta.name.to_string()));
       if let Some((owner, backing_name)) = backing {
         require_table_owner(auth, owner, &backing_name, "alter materialized view")?;
@@ -184,7 +184,7 @@ pub(super) async fn exec_alter_view<B: KvClient>(
     entry.meta.name = LocalHipStr::from(new_name.as_str());
     catalog_store::delete_view_row(
       &engine.catalog.kv,
-      auth.tenant_id,
+      auth.org_id,
       auth.db_id,
       schema_id,
       entry.meta.view_id,
@@ -192,18 +192,12 @@ pub(super) async fn exec_alter_view<B: KvClient>(
     )
     .await
     .map_err(store_diag)?;
-    catalog_store::persist_view_row(
-      &engine.catalog.kv,
-      auth.tenant_id,
-      auth.db_id,
-      &entry,
-      budget,
-    )
-    .await
-    .map_err(store_diag)?;
+    catalog_store::persist_view_row(&engine.catalog.kv, auth.org_id, auth.db_id, &entry, budget)
+      .await
+      .map_err(store_diag)?;
     let mut dir = engine.catalog.dir.borrow_mut();
-    dir.drop_view_in(auth.tenant_id, auth.db_id, schema_id, &view_name);
-    dir.insert_view(auth.tenant_id, auth.db_id, entry);
+    dir.drop_view_in(auth.org_id, auth.db_id, schema_id, &view_name);
+    dir.insert_view(auth.org_id, auth.db_id, entry);
     return Ok(());
   }
   if arena.list_slice(tbl.action_li).is_empty() {
@@ -230,7 +224,7 @@ pub(super) async fn alter_table_rename<B: KvClient>(
   let embed = {
     let dir = engine.catalog.dir.borrow();
     if dir
-      .table_in(auth.tenant_id, auth.db_id, schema_id, new_name)
+      .table_in(auth.org_id, auth.db_id, schema_id, new_name)
       .is_some()
     {
       return Err(pg_error(
@@ -239,7 +233,7 @@ pub(super) async fn alter_table_rename<B: KvClient>(
       ));
     }
     dir
-      .table_in(auth.tenant_id, auth.db_id, schema_id, table_name)
+      .table_in(auth.org_id, auth.db_id, schema_id, table_name)
       .cloned()
       .ok_or_else(|| {
         PgDiag::new(
@@ -256,13 +250,13 @@ pub(super) async fn alter_table_rename<B: KvClient>(
   // in-memory mutation.
   let parent_update = engine
     .tier2
-    .parent_of_child(auth.tenant_id, auth.db_id, table_name)
+    .parent_of_child(auth.org_id, auth.db_id, table_name)
     .and_then(|parent_name| {
       let parent = engine
         .catalog
         .dir
         .borrow()
-        .table(auth.tenant_id, auth.db_id, &parent_name)
+        .table(auth.org_id, auth.db_id, &parent_name)
         .map(|entry| {
           (
             entry.meta.schema_id,
@@ -274,7 +268,7 @@ pub(super) async fn alter_table_rename<B: KvClient>(
       let mut snapshot =
         engine
           .tier2
-          .part_snapshot_for_table(auth.tenant_id, auth.db_id, parent_id)?;
+          .part_snapshot_for_table(auth.org_id, auth.db_id, parent_id)?;
       for (child_name, ..) in &mut snapshot.child_li {
         if child_name.eq_ignore_ascii_case(table_name) {
           *child_name = new_name.to_owned();
@@ -285,26 +279,20 @@ pub(super) async fn alter_table_rename<B: KvClient>(
   let mut self_part =
     engine
       .tier2
-      .part_snapshot_for_table(auth.tenant_id, auth.db_id, meta.table_id.get());
+      .part_snapshot_for_table(auth.org_id, auth.db_id, meta.table_id.get());
   if let Some(snapshot) = self_part.as_mut() {
     // The partition scheme key is the parent name, which just changed.
     snapshot.parent = new_name.to_owned();
   }
   engine
-    .persist_table_meta_with_part(
-      auth.tenant_id,
-      auth.db_id,
-      &meta,
-      self_part.as_ref(),
-      budget,
-    )
+    .persist_table_meta_with_part(auth.org_id, auth.db_id, &meta, self_part.as_ref(), budget)
     .await
     .map_err(store_diag)?;
   if let Some((parent_schema, parent_name, snapshot)) = &parent_update {
     engine
       .persist_table_with_part(
         TableRef {
-          tenant_id: auth.tenant_id,
+          org_id: auth.org_id,
           db_id: auth.db_id,
           schema_id: *parent_schema,
           name: parent_name,
@@ -317,18 +305,18 @@ pub(super) async fn alter_table_rename<B: KvClient>(
   }
   engine
     .tier2
-    .rename_partition_table(auth.tenant_id, auth.db_id, table_name, new_name);
+    .rename_partition_table(auth.org_id, auth.db_id, table_name, new_name);
   {
     let mut dir = engine.catalog.dir.borrow_mut();
     dir
-      .rename_table(auth.tenant_id, auth.db_id, schema_id, table_name, new_name)
+      .rename_table(auth.org_id, auth.db_id, schema_id, table_name, new_name)
       .ok_or_else(|| {
         PgDiag::new(
           SQLSTATE_UNDEFINED_TABLE,
           format!("relation \"{table_name}\" does not exist"),
         )
       })?;
-    if let Some(slot) = dir.table_mut_in(auth.tenant_id, auth.db_id, schema_id, new_name) {
+    if let Some(slot) = dir.table_mut_in(auth.org_id, auth.db_id, schema_id, new_name) {
       slot.meta = meta;
     }
   }
@@ -347,7 +335,7 @@ pub(super) async fn alter_table_set_schema<B: KvClient>(
   let (dst_schema, dst_owner, src_owner) = {
     let dir = engine.catalog.dir.borrow();
     let (dst_schema, dst_owner) = dir
-      .schema(auth.tenant_id, auth.db_id, dst_schema_name)
+      .schema(auth.org_id, auth.db_id, dst_schema_name)
       .map(|schema| (schema.schema_id, schema.owner_role_id))
       .ok_or_else(|| {
         PgDiag::new(
@@ -359,7 +347,7 @@ pub(super) async fn alter_table_set_schema<B: KvClient>(
       return Ok(());
     }
     if dir
-      .table_in(auth.tenant_id, auth.db_id, dst_schema, table_name)
+      .table_in(auth.org_id, auth.db_id, dst_schema, table_name)
       .is_some()
     {
       return Err(pg_error(
@@ -368,7 +356,7 @@ pub(super) async fn alter_table_set_schema<B: KvClient>(
       ));
     }
     let src_owner = dir
-      .table_in(auth.tenant_id, auth.db_id, src_schema, table_name)
+      .table_in(auth.org_id, auth.db_id, src_schema, table_name)
       .map(|table| table.meta.owner)
       .ok_or_else(|| {
         PgDiag::new(
@@ -387,7 +375,7 @@ pub(super) async fn alter_table_set_schema<B: KvClient>(
   engine
     .move_table_persisted(
       TableRef {
-        tenant_id: auth.tenant_id,
+        org_id: auth.org_id,
         db_id: auth.db_id,
         schema_id: src_schema,
         name: table_name,

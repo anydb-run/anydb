@@ -23,7 +23,7 @@ fn opt(user: &'static str) -> LoginOpt<'static> {
     password: PASSWORD,
     claim: None,
     claim_name: None,
-    tenant_attr: Some("acme"),
+    org_attr: Some("acme"),
     is_tls: false,
   }
 }
@@ -258,7 +258,7 @@ async fn non_admin_sees_only_own_sessions() {
   let auth = harness::auth_with_roles(
     &identity,
     &[
-      (USER, ROLE_ID, RoleScope::TenantAdmin),
+      (USER, ROLE_ID, RoleScope::OrgAdmin),
       ("bob", 8, RoleScope::DatabaseScoped),
     ],
   );

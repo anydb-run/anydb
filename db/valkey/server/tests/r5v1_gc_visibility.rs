@@ -11,7 +11,7 @@ use std::{
   time::Duration,
 };
 
-use anydb_base::{AuthCredential, EngineKind, TenantId, Tso};
+use anydb_base::{AuthCredential, EngineKind, OrgId, Tso};
 use anydb_cdc::{CdcChange, CdcPipeline, PipelineCfg};
 use anydb_kv::{
   GcBarrier, GcPd, GcSafePointAdvance, GcState, KeyspaceCodec, KvError, KvResult,
@@ -35,7 +35,7 @@ use hio::{
 };
 use hio_buf::LocalBufMut;
 use hio_sync::AbortSource;
-use support::snapshot::{DEFAULT_USER, MockAuthPlane, TENANT, snapshot};
+use support::snapshot::{DEFAULT_USER, MockAuthPlane, ORG, snapshot};
 
 const CORE_ID: u32 = 0;
 
@@ -93,12 +93,12 @@ impl GcPd for FaultyBarrierPd {
 fn auth_nopass(cluster: &MockCluster, node_id: u32) -> Rc<MockAuthPlane> {
   let auth = ValkeyAuth::with_tikv_node(
     8,
-    support::cluster::tenant_store(cluster, "valkey"),
+    support::cluster::org_store(cluster, "valkey"),
     node_id,
     CORE_ID,
   )
   .expect("auth plane")
-  .with_default_tenant(TENANT);
+  .with_default_org(ORG);
   let mut snap = snapshot(&[]);
   if let Some(role) = snap
     .role_li
@@ -114,7 +114,10 @@ fn auth_nopass(cluster: &MockCluster, node_id: u32) -> Rc<MockAuthPlane> {
 fn node_server(
   cluster: &MockCluster,
   node_id: u64,
-) -> (ValkeyServer<MockTiKvClient, NoopWake, MockCluster>, KeyspaceCodec) {
+) -> (
+  ValkeyServer<MockTiKvClient, NoopWake, MockCluster>,
+  KeyspaceCodec,
+) {
   let codec = cluster.codec("valkey").expect("valkey codec");
   let server = support::cluster::attach(cluster, auth_nopass(cluster, node_id as u32), "valkey")
     .with_node_id(node_id);
@@ -171,7 +174,7 @@ fn large_payload(byte: u8) -> Vec<u8> {
 fn meta_version(cluster: &MockCluster, codec: &KeyspaceCodec, key: &[u8]) -> u64 {
   let ks = ValkeyKeyspace::new(codec.id(), "valkey");
   let packed = ks.pack(&meta_key(
-    TenantId::new(support::snapshot::TENANT_ID),
+    OrgId::new(support::snapshot::ORG_ID),
     PhysDb::identity(0),
     key,
   ));
@@ -184,7 +187,7 @@ fn meta_version(cluster: &MockCluster, codec: &KeyspaceCodec, key: &[u8]) -> u64
 fn has_chunk(cluster: &MockCluster, codec: &KeyspaceCodec, version: u64) -> bool {
   let ks = ValkeyKeyspace::new(codec.id(), "valkey");
   let packed = ks.pack(&chunk_key(
-    TenantId::new(support::snapshot::TENANT_ID),
+    OrgId::new(support::snapshot::ORG_ID),
     PhysDb::identity(0),
     version,
     0,
@@ -245,7 +248,12 @@ async fn two_node_long_read_blocks_drain_and_sync_flush_until_released() {
     b"+OK\r\n"
   );
   assert_eq!(
-    exec_cmd(&node_b, &mut sess_b, &[b"SET", b"db1k", &large_payload(b'4')]).await,
+    exec_cmd(
+      &node_b,
+      &mut sess_b,
+      &[b"SET", b"db1k", &large_payload(b'4')]
+    )
+    .await,
     b"+OK\r\n"
   );
   assert_eq!(
@@ -376,7 +384,12 @@ async fn gc_lease_renewal_failure_aborts_gc_without_premature_destroy() {
     b"+OK\r\n"
   );
   assert_eq!(
-    exec_cmd(&node_a, &mut sess_a, &[b"SET", b"keep2", &large_payload(b'q')]).await,
+    exec_cmd(
+      &node_a,
+      &mut sess_a,
+      &[b"SET", b"keep2", &large_payload(b'q')]
+    )
+    .await,
     b"+OK\r\n"
   );
   let old_ver = meta_version(&cluster, &codec, b"v1");
@@ -543,14 +556,23 @@ async fn connect_and_send_psync(addr: SocketAddr) -> TcpStream {
     .await
     .expect("connect replica");
   let mut rep_buf = Vec::new();
-  tcp_send(&mut rep_io, &encode_cmd(&["REPLCONF", "listening-port", "6380"]))
-    .await
-    .expect("replconf port");
-  assert_eq!(read_frame(&mut rep_io, &mut rep_buf).await.expect("ok"), b"+OK\r\n");
+  tcp_send(
+    &mut rep_io,
+    &encode_cmd(&["REPLCONF", "listening-port", "6380"]),
+  )
+  .await
+  .expect("replconf port");
+  assert_eq!(
+    read_frame(&mut rep_io, &mut rep_buf).await.expect("ok"),
+    b"+OK\r\n"
+  );
   tcp_send(&mut rep_io, &encode_cmd(&["REPLCONF", "capa", "eof"]))
     .await
     .expect("replconf capa");
-  assert_eq!(read_frame(&mut rep_io, &mut rep_buf).await.expect("ok"), b"+OK\r\n");
+  assert_eq!(
+    read_frame(&mut rep_io, &mut rep_buf).await.expect("ok"),
+    b"+OK\r\n"
+  );
   tcp_send(&mut rep_io, &encode_cmd(&["PSYNC", "?", "-1"]))
     .await
     .expect("psync");
@@ -605,11 +627,21 @@ async fn slow_psync_barrier_pins_before_resolve_renews_and_aborts_on_renew_fail(
   tcp_send(&mut client_io, &encode_cmd(&["SET", "snap_k", &big_snap]))
     .await
     .expect("set snap_k");
-  assert_eq!(read_frame(&mut client_io, &mut client_buf).await.expect("ok"), b"+OK\r\n");
+  assert_eq!(
+    read_frame(&mut client_io, &mut client_buf)
+      .await
+      .expect("ok"),
+    b"+OK\r\n"
+  );
   tcp_send(&mut client_io, &encode_cmd(&["SET", "adj_k", &big_adj]))
     .await
     .expect("set adj_k");
-  assert_eq!(read_frame(&mut client_io, &mut client_buf).await.expect("ok"), b"+OK\r\n");
+  assert_eq!(
+    read_frame(&mut client_io, &mut client_buf)
+      .await
+      .expect("ok"),
+    b"+OK\r\n"
+  );
   let snap_ver = meta_version(&cluster, &codec, b"snap_k");
   let adj_ver = meta_version(&cluster, &codec, b"adj_k");
   pump_cdc(&mut pipeline, &tap).await;
@@ -640,7 +672,12 @@ async fn slow_psync_barrier_pins_before_resolve_renews_and_aborts_on_renew_fail(
   tcp_send(&mut client_io, &encode_cmd(&["SET", "snap_k", &big_over]))
     .await
     .expect("overwrite snap_k");
-  assert_eq!(read_frame(&mut client_io, &mut client_buf).await.expect("ok"), b"+OK\r\n");
+  assert_eq!(
+    read_frame(&mut client_io, &mut client_buf)
+      .await
+      .expect("ok"),
+    b"+OK\r\n"
+  );
   let over_ver = meta_version(&cluster, &codec, b"snap_k");
   cluster.advance_physical_ms(GC_GRACE_MS + 200);
   let rep_blocked = node_b.drain_all_gc_report(16).await;

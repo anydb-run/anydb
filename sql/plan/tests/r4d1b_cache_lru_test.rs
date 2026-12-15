@@ -4,7 +4,7 @@
 use core::mem::size_of;
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, EngineKind, RoleId, TableId, TenantId};
+use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, TableId};
 use anydb_plan::{PlanCache, PlanIr, PlanKey, PlanNode, PlanScope, plan_cache::plan_ir_heap_bytes};
 
 fn key(text: &str) -> PlanKey {
@@ -12,7 +12,7 @@ fn key(text: &str) -> PlanKey {
     PlanScope::new(
       EngineKind::Pg,
       1,
-      TenantId::new(1),
+      OrgId::new(1),
       DatabaseId::new(2),
       RoleId::new(3),
       false,

@@ -245,7 +245,7 @@ impl<'a, B: KvClient> EmbedDmlHost<'a, B> {
 
   fn is_partitioned(&self) -> bool {
     self.bridge.engine.tier2.is_partitioned(
-      self.table.tenant_id,
+      self.table.org_id,
       self.table.db_id,
       self.table.name.as_str(),
     )

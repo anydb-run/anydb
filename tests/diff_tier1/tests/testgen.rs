@@ -103,10 +103,10 @@ enum SkipKind {
 /// Opens one authenticated mock session.
 async fn new_session() -> Result<test_support::MockSession, TestError> {
   let engine = Rc::new(test_support::mock_engine(&AnyDbConfig::default())?);
-  let (tenant, database, role) = engine
+  let (org, database, role) = engine
     .seed("tier1", "tier1_db", "alice", TimeoutCeiling::default())
     .await?;
-  let auth = auth_lookup(tenant, database, role).identity.clone();
+  let auth = auth_lookup(org, database, role).identity.clone();
   Ok(test_support::MockSession::new(engine, auth))
 }
 

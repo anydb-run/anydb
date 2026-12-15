@@ -16,7 +16,7 @@ pub(crate) const REPL_LEASE_TTL_MS: u64 = 15_000;
 
 pub(crate) async fn renew_replica_lease<B: KvClient>(
   engine: &MariaDbEngine<B>,
-  tenant_id: u64,
+  org_id: u64,
   db_id: u64,
   owner: LeaseOwnerId,
   acquire: bool,
@@ -26,7 +26,7 @@ pub(crate) async fn renew_replica_lease<B: KvClient>(
     .tso()
     .await
     .map_err(|err| Error::from(SqlErr::internal(format!("lease timestamp: {err}"))))?;
-  let key = sub_lease_key(tenant_id, db_id, SLOT_ID);
+  let key = sub_lease_key(org_id, db_id, SLOT_ID);
   let cfg = SqlTxnCfg::new()
     .with_isolation(IsolationLevel::Serializable)
     .with_budget(TimeoutBudget::empty());
@@ -70,11 +70,11 @@ pub(crate) async fn renew_replica_lease<B: KvClient>(
 
 pub(crate) async fn release_replica_lease<B: KvClient>(
   engine: &MariaDbEngine<B>,
-  tenant_id: u64,
+  org_id: u64,
   db_id: u64,
   owner: LeaseOwnerId,
 ) -> Result<()> {
-  let key = sub_lease_key(tenant_id, db_id, SLOT_ID);
+  let key = sub_lease_key(org_id, db_id, SLOT_ID);
   let cfg = SqlTxnCfg::new()
     .with_isolation(IsolationLevel::Serializable)
     .with_budget(TimeoutBudget::empty());

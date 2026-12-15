@@ -22,7 +22,7 @@ use anydb_kv::{
 };
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_pg_engine::{
-  EmbedSqlSession, EngineCtx, PgTenantAuth, QueryOutcome, RuntimeInvalidation, auth::auth_lookup,
+  EmbedSqlSession, EngineCtx, PgOrgAuth, QueryOutcome, RuntimeInvalidation, auth::auth_lookup,
 };
 use anydb_pg_err::PgDiag;
 use anydb_pg_proto::{AuthLookup, SqlSessionSpi};
@@ -100,10 +100,15 @@ impl KvClient for ProbeKvClient {
   }
 
   async fn get(&self, req: GetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.get_req_cnt.set(self.get_req_cnt.get().saturating_add(1));
     self
-      .get_key_cnt
-      .set(self.get_key_cnt.get().saturating_add(req.key_li.len() as u64));
+      .get_req_cnt
+      .set(self.get_req_cnt.get().saturating_add(1));
+    self.get_key_cnt.set(
+      self
+        .get_key_cnt
+        .get()
+        .saturating_add(req.key_li.len() as u64),
+    );
     let out = self.inner.get(req).await?;
     let bytes: u64 = out
       .iter()
@@ -123,10 +128,7 @@ impl KvClient for ProbeKvClient {
     self
       .scan_row_cnt
       .set(self.scan_row_cnt.get().saturating_add(out.len() as u64));
-    let bytes: u64 = out
-      .iter()
-      .map(|(k, v)| (k.len() + v.len()) as u64)
-      .sum();
+    let bytes: u64 = out.iter().map(|(k, v)| (k.len() + v.len()) as u64).sum();
     self
       .read_byte_cnt
       .set(self.read_byte_cnt.get().saturating_add(bytes));
@@ -279,10 +281,10 @@ async fn query_text<B: KvClient>(
 }
 
 async fn login_with<B: KvClient>(
-  auth: &PgTenantAuth<B>,
+  auth: &PgOrgAuth<B>,
   role: &str,
   database: &str,
-  tenant: &str,
+  org: &str,
 ) -> Result<AuthLookup, anydb_base::Error> {
   let abort = AbortSource::new();
   let token = abort.token();
@@ -292,10 +294,10 @@ async fn login_with<B: KvClient>(
         engine: EngineKind::Pg,
         role_name: role,
         database_name: database,
-        tenant_hint: Some(tenant),
+        org_hint: Some(org),
         sni_host: None,
         is_tls: false,
-        default_tenant: Some(tenant),
+        default_org: Some(org),
       },
       TimeoutBudget::empty(),
       &token,
@@ -323,13 +325,13 @@ async fn run_scale_login_bench(db_cnt: usize) -> Result<ScaleBenchResult, Box<dy
     1,
     Rc::new(anydb_catalog::MeshLockWake::new()?),
   )?);
-  let (tenant, db0, admin_role) = seed_engine
+  let (org, db0, admin_role) = seed_engine
     .seed("scale_t", "db_00000", "admin_u", TimeoutCeiling::default())
     .await?;
 
   let mut admin_sess = EmbedSqlSession::new(
     Rc::clone(&seed_engine),
-    auth_lookup(tenant.clone(), db0.clone(), admin_role.clone()).identity,
+    auth_lookup(org.clone(), db0.clone(), admin_role.clone()).identity,
   );
   exec(
     &mut admin_sess,
@@ -363,12 +365,9 @@ async fn run_scale_login_bench(db_cnt: usize) -> Result<ScaleBenchResult, Box<dy
       is_template: false,
       allow_connections: true,
     };
+    batch.push((db_key(org.org_id.get(), db_id.get()), meta.encode()?));
     batch.push((
-      db_key(tenant.tenant_id.get(), db_id.get()),
-      meta.encode()?,
-    ));
-    batch.push((
-      db_name_key(tenant.tenant_id.get(), &name),
+      db_name_key(org.org_id.get(), &name),
       db_id.get().to_be_bytes().to_vec(),
     ));
     if batch.len() >= 1_000 {
@@ -388,24 +387,20 @@ async fn run_scale_login_bench(db_cnt: usize) -> Result<ScaleBenchResult, Box<dy
     2,
     Rc::new(anydb_catalog::MeshLockWake::new()?),
   )?);
-  let auth = PgTenantAuth::new(Rc::clone(&cold_engine), 0, Some("scale_t"))?;
+  let auth = PgOrgAuth::new(Rc::clone(&cold_engine), 0, Some("scale_t"))?;
 
   probe.reset();
   let cold_lookup = login_with(&auth, "u_login", "db_00000", "scale_t").await?;
   assert_eq!(cold_lookup.identity.db_id, db0.db_id);
   let cold_read = probe.stat();
-  let cache_bytes = cold_engine.tenant_cache_stat().byte_cnt;
+  let cache_bytes = cold_engine.org_cache_stat().byte_cnt;
   let dir_db_cnt = cold_engine
     .probe()
     .dir
     .borrow()
-    .database_li(tenant.tenant_id)
+    .database_li(org.org_id)
     .count();
-  let dbs_loaded_after_login = cold_engine
-    .probe()
-    .dir
-    .borrow()
-    .tenant_dbs_loaded(tenant.tenant_id);
+  let dbs_loaded_after_login = cold_engine.probe().dir.borrow().org_dbs_loaded(org.org_id);
 
   // Warm login must perform zero storage reads and never duplicate all D databases.
   probe.reset();
@@ -416,13 +411,7 @@ async fn run_scale_login_bench(db_cnt: usize) -> Result<ScaleBenchResult, Box<dy
   // Explicit `pg_database` enumeration must still return all D databases.
   let mut sess = EmbedSqlSession::new(Rc::clone(&cold_engine), warm_lookup.identity);
   let pg_database_cnt = query_text(&mut sess, "SELECT count(*) FROM pg_database").await?;
-  assert!(
-    cold_engine
-      .probe()
-      .dir
-      .borrow()
-      .tenant_dbs_loaded(tenant.tenant_id)
-  );
+  assert!(cold_engine.probe().dir.borrow().org_dbs_loaded(org.org_id));
   if db_cnt > 1 {
     let last_name = format!("db_{:05}", db_cnt - 1);
     let exists = query_text(
@@ -498,25 +487,25 @@ fn sys_and_pg_domain_invalidations_stay_strictly_isolated() -> TestResult {
       1,
       Rc::new(anydb_catalog::MeshLockWake::new()?),
     )?);
-    let (tenant, db, role) = engine
+    let (org, db, role) = engine
       .seed("dom_t", "dom_db", "dom_u", TimeoutCeiling::default())
       .await?;
-    let auth = PgTenantAuth::new(Rc::clone(&engine), 0, Some("dom_t"))?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some("dom_t"))?;
 
     let _ = login_with(&auth, "dom_u", "dom_db", "dom_t").await?;
-    let warm = engine.tenant_cache_stat();
+    let warm = engine.org_cache_stat();
     assert_eq!(warm.sys_entry_cnt, 1);
     assert!(warm.pg_entry_cnt >= 1);
 
     // `_pg` invalidation drops the DB entry while keeping `_sys` resident.
     engine.apply_runtime_invalidation(RuntimeInvalidation::from_key(
       InvalidationKey::Database {
-        tenant_id: tenant.tenant_id,
+        org_id: org.org_id,
         db_id: db.db_id,
       },
       Tso::new(10),
     ));
-    let after_pg_inv = engine.tenant_cache_stat();
+    let after_pg_inv = engine.org_cache_stat();
     assert_eq!(after_pg_inv.sys_entry_cnt, 1);
 
     // Re-login after `_pg` invalidation must perform zero `_sys` scans.
@@ -527,20 +516,18 @@ fn sys_and_pg_domain_invalidations_stay_strictly_isolated() -> TestResult {
     assert!(pg_reload_stat.get_key_cnt > 0);
 
     // `_sys` invalidation drops the `_sys` snapshot while keeping `_pg` entries resident.
-    let pg_cnt_before_sys_inv = engine.tenant_cache_stat().pg_entry_cnt;
+    let pg_cnt_before_sys_inv = engine.org_cache_stat().pg_entry_cnt;
     engine.apply_runtime_invalidation(RuntimeInvalidation::from_key(
-      InvalidationKey::Tenant {
-        tenant_id: tenant.tenant_id,
-      },
+      InvalidationKey::Org { org_id: org.org_id },
       Tso::new(20),
     ));
-    let after_sys_inv = engine.tenant_cache_stat();
+    let after_sys_inv = engine.org_cache_stat();
     assert_eq!(after_sys_inv.sys_entry_cnt, 0);
     assert_eq!(after_sys_inv.pg_entry_cnt, pg_cnt_before_sys_inv);
 
     let _ = login_with(&auth, "dom_u", "dom_db", "dom_t").await?;
-    assert_eq!(role.tenant_id, tenant.tenant_id);
-    assert_eq!(engine.tenant_cache_stat().sys_entry_cnt, 1);
+    assert_eq!(role.org_id, org.org_id);
+    assert_eq!(engine.org_cache_stat().sys_entry_cnt, 1);
 
     Ok::<(), Box<dyn error::Error>>(())
   }))?;

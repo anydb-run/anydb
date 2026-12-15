@@ -25,7 +25,7 @@ async fn main() -> ExitCode {
       if error.needs_privilege_hint() {
         let _ = writeln!(
           err,
-          "hint: the requested value exceeds the tenant ceiling; lower it or ask a TenantAdmin"
+          "hint: the requested value exceeds the org ceiling; lower it or ask a OrgAdmin"
         );
       }
       ExitCode::FAILURE

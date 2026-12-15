@@ -46,7 +46,7 @@ impl CredentialKind {
   }
 }
 
-/// Credential verifier attached to one tenant-scoped role or ACL user.
+/// Credential verifier attached to one org-scoped role or ACL user.
 ///
 /// The raw secret bytes are never printed by [`fmt::Debug`].
 #[derive(Clone, PartialEq, Eq, Default)]

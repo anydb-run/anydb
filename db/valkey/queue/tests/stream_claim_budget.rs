@@ -8,7 +8,7 @@ use core::{
 };
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{AdaptiveWindow, DatabaseId, TenantId, TimeoutBudget};
+use anydb_base::{AdaptiveWindow, DatabaseId, OrgId, TimeoutBudget};
 use anydb_kv::{
   CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, KvResult,
   Route, ScanReq, TiKvTxn, TxnCfg,
@@ -47,8 +47,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   }
 }
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn db() -> DatabaseId {
@@ -75,7 +75,7 @@ fn setup_with<C: KvClient + 'static>(
   let cluster = MockCluster::new();
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
-  let queue = ValkeyQueue::new(make(cluster.clone(), codec), keyspace, tenant(), db(), cfg)
+  let queue = ValkeyQueue::new(make(cluster.clone(), codec), keyspace, org(), db(), cfg)
     .unwrap()
     .with_clock(now_ms);
   Fixture { queue, cluster }
@@ -567,7 +567,7 @@ fn batch_read_failure_leaves_the_pending_list_untouched() {
     armed: Cell::new(false),
   });
   let client = FaultClient::new(MockTiKvClient::new(cluster, codec), Rc::clone(&state));
-  let queue = ValkeyQueue::new(client, keyspace, tenant(), db(), QueueCfg::default())
+  let queue = ValkeyQueue::new(client, keyspace, org(), db(), QueueCfg::default())
     .unwrap()
     .with_clock(now_ms);
   add(&queue, 1);
@@ -637,7 +637,7 @@ fn concurrent_ack_conflict_keeps_counts_exact_once() {
     TimeoutBudget::empty(),
   ))
   .unwrap();
-  let meta = meta_key(tenant(), phys(), b"s");
+  let meta = meta_key(org(), phys(), b"s");
   ack_txn.ensure_primary(&meta);
   block_on(ack_txn.lock(&[meta], true)).unwrap();
 

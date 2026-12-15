@@ -4,11 +4,12 @@ use core::str::from_utf8;
 use std::time::Instant;
 
 use anydb_base::{
-  Error as BaseError, LeaseOwnerId, TenantId, TimeoutBudget, cas_backoff_wait, strinc,
-  tso_physical_ms,
+  Error as BaseError, LeaseOwnerId, OrgId, TimeoutBudget, cas_backoff_wait, strinc, tso_physical_ms,
 };
 use anydb_catalog::{CancelAuth, CancelReason, CancelSignal, cancel_signal_prefix};
-use anydb_kv::{GcPd, GetReq, KvClient, KvError, MutationEntry, ReadMode, ScanReq, TiKvTxn, TxnCfg};
+use anydb_kv::{
+  GcPd, GetReq, KvClient, KvError, MutationEntry, ReadMode, ScanReq, TiKvTxn, TxnCfg,
+};
 use anydb_valkey_store::{
   Error as StoreError, PhysDb, Result as StoreResult, SYS_VALKEY_GC, SYS_VALKEY_GC_END,
   gc_queue_end, parse_gc_key,
@@ -218,12 +219,12 @@ async fn txn_scan_prefix<B: KvClient + 'static>(
 }
 
 impl<B: KvClient + 'static> ValkeyCoreBackend<B> {
-  /// Scans every raw row of one tenant table if `remote_epoch != local_epoch`.
+  /// Scans every raw row of one org table if `remote_epoch != local_epoch`.
   ///
   /// The caller owns the entry-prefix layout and strips the name from each raw
   /// key, so a function registry and an ACL table share one consistent
   /// snapshot-plus-epoch read.
-  pub(crate) async fn sync_tenant_raw_li(
+  pub(crate) async fn sync_org_raw_li(
     &self,
     scan: EpochScan,
     local_epoch: u64,
@@ -279,7 +280,7 @@ impl<B: KvClient + 'static> ValkeyCoreBackend<B> {
   /// compute node.
   pub(crate) async fn publish_row(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     is_shard: bool,
     channel: &[u8],
     value: &[u8],
@@ -292,7 +293,7 @@ impl<B: KvClient + 'static> ValkeyCoreBackend<B> {
     // The raw PD TSO (physical milliseconds plus 18 logical bits) is globally
     // unique and monotonic, so two publishes never overwrite each other and the
     // retention clock never drifts with local wall time.
-    let key = anydb_valkey_store::pubsub_key(tenant_id, is_shard, channel, ts);
+    let key = anydb_valkey_store::pubsub_key(org_id, is_shard, channel, ts);
     for attempt in 0..META_CAS_MAX_RETRY {
       let mut txn = TiKvTxn::begin(
         self.client().clone(),
@@ -319,12 +320,12 @@ impl<B: KvClient + 'static> ValkeyCoreBackend<B> {
   ///
   /// The signal lives under the catalog cancel table, never the pub/sub
   /// registry, so an ordinary client cannot forge it through `PUBLISH`. The
-  /// fixed key tail binds the target tenant and wire client identifier.
+  /// fixed key tail binds the target org and wire client identifier.
   pub(crate) async fn write_cancel_signal(
     &self,
     control: &B,
     target_node_id: u64,
-    tenant_id: TenantId,
+    org_id: OrgId,
     client_id: u64,
   ) -> Result<()> {
     let ts = control
@@ -339,7 +340,7 @@ impl<B: KvClient + 'static> ValkeyCoreBackend<B> {
       auth: CancelAuth::Trusted,
     };
     let value = signal.encode();
-    let key = cancel_signal_row_key(target_node_id, tenant_id, client_id);
+    let key = cancel_signal_row_key(target_node_id, org_id, client_id);
     for attempt in 0..META_CAS_MAX_RETRY {
       let mut txn = TiKvTxn::begin(
         control.clone(),
@@ -370,7 +371,7 @@ impl<B: KvClient + 'static> ValkeyCoreBackend<B> {
   pub(crate) async fn write_user_kill_signal(
     &self,
     control: &B,
-    tenant_id: TenantId,
+    org_id: OrgId,
     skip_client_id: u64,
     user: &[u8],
   ) -> Result<()> {
@@ -388,7 +389,7 @@ impl<B: KvClient + 'static> ValkeyCoreBackend<B> {
       auth: CancelAuth::Trusted,
     };
     let value = signal.encode();
-    let key = user_kill_signal_row_key(tenant_id, skip_client_id, user);
+    let key = user_kill_signal_row_key(org_id, skip_client_id, user);
     for attempt in 0..META_CAS_MAX_RETRY {
       let mut txn = TiKvTxn::begin(
         control.clone(),
@@ -411,14 +412,14 @@ impl<B: KvClient + 'static> ValkeyCoreBackend<B> {
     Err(Error::Protocol("valkey user kill commit retry exhausted"))
   }
 
-  /// Logical databases of one tenant recorded in `SYS_VALKEY_DB_MAP`.
+  /// Logical databases of one org recorded in `SYS_VALKEY_DB_MAP`.
   ///
-  /// Database zero is always included because a tenant starts there and its
+  /// Database zero is always included because an org starts there and its
   /// row is only written once a rotation happens. A database that received data
   /// has an identity row written by [`Self::ensure_db`], so this scan discovers
   /// the active set without touching any user key.
-  pub(crate) async fn db_logical_li(&self, tenant_id: TenantId) -> StoreResult<Vec<u64>> {
-    let (begin, end) = db_map_range(tenant_id);
+  pub(crate) async fn db_logical_li(&self, org_id: OrgId) -> StoreResult<Vec<u64>> {
+    let (begin, end) = db_map_range(org_id);
     let ts = self.client().tso().await?;
     let pair_li = kv_scan_at_ts(self.client(), begin, &end, ts)
       .await
@@ -433,14 +434,14 @@ impl<B: KvClient + 'static> ValkeyCoreBackend<B> {
     Ok(db_id_li)
   }
 
-  /// Every tenant and physical database with a queued GC task.
+  /// Every org and physical database with a queued GC task.
   ///
-  /// The scan walks the global `SYS_VALKEY_GC` prefix instead of the tenants a
-  /// core happens to have cached. Every queue row carries the tenant and
+  /// The scan walks the global `SYS_VALKEY_GC` prefix instead of the orgs a
+  /// core happens to have cached. Every queue row carries the org and
   /// physical database in its fixed head, so the cursor consumes the whole
   /// page — not just its first row — and jumps to the end of the last queue it
-  /// saw; a cold tenant is reclaimed without any local state.
-  pub(crate) async fn gc_global_scope_li(&self) -> StoreResult<Vec<(TenantId, PhysDb)>> {
+  /// saw; a cold org is reclaimed without any local state.
+  pub(crate) async fn gc_global_scope_li(&self) -> StoreResult<Vec<(OrgId, PhysDb)>> {
     let ts = self.client().tso().await?;
     let end = SYS_VALKEY_GC_END.to_vec();
     let mut cursor = SYS_VALKEY_GC.to_vec();
@@ -465,13 +466,13 @@ impl<B: KvClient + 'static> ValkeyCoreBackend<B> {
         .map_err(BaseError::from)?;
       let mut jumped = None;
       for (key, _) in &page {
-        let (tenant_id, phys, _) = parse_gc_key(key).ok_or(StoreError::CorruptMeta)?;
-        if seen.insert((tenant_id.get(), phys)) {
-          scope_li.push((tenant_id, phys));
+        let (org_id, phys, _) = parse_gc_key(key).ok_or(StoreError::CorruptMeta)?;
+        if seen.insert((org_id.get(), phys)) {
+          scope_li.push((org_id, phys));
         }
         // Queue rows sort contiguously, so the end of the last queue on the
         // page is a safe jump target that still makes progress.
-        jumped = Some(gc_queue_end(tenant_id, phys));
+        jumped = Some(gc_queue_end(org_id, phys));
       }
       match jumped {
         Some(next) => cursor = next,
@@ -524,7 +525,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     let mut primary = None;
     let mut delete_li = Vec::with_capacity(pair_li.len());
     for (key, value) in pair_li {
-      let Ok((tenant_id, client_id)) = decode_cancel_signal_tail(self.node_id(), &key) else {
+      let Ok((org_id, client_id)) = decode_cancel_signal_tail(self.node_id(), &key) else {
         // A malformed row inside this node's prefix can never name a session;
         // reclaim it so it does not starve the bounded scan window.
         primary.get_or_insert(key.clone());
@@ -556,9 +557,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
         }
         continue;
       }
-      killed = killed.saturating_add(usize::from(
-        self.active.kill_by_id(tenant_id, client_id) > 0,
-      ));
+      killed = killed.saturating_add(usize::from(self.active.kill_by_id(org_id, client_id) > 0));
       primary.get_or_insert(key.clone());
       delete_li.push(MutationEntry::delete(&key));
     }
@@ -625,7 +624,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
         delete_li.push(MutationEntry::delete(&key));
         continue;
       }
-      let Ok((tenant_id, skip_client_id, raw_user)) = decode_user_kill_signal_tail(&key) else {
+      let Ok((org_id, skip_client_id, raw_user)) = decode_user_kill_signal_tail(&key) else {
         delete_li.push(MutationEntry::delete(&key));
         continue;
       };
@@ -636,7 +635,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       killed = killed.saturating_add(usize::from(
         self
           .active
-          .kill_user_once(signal.origin_id.get(), tenant_id, user, skip)
+          .kill_user_once(signal.origin_id.get(), org_id, user, skip)
           > 0,
       ));
     }

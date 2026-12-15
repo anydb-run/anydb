@@ -2,7 +2,7 @@
 
 use core::{fmt, marker::PhantomData};
 
-use anydb_base::{DatabaseId, RoleId, RoleScope, TenantId};
+use anydb_base::{DatabaseId, OrgId, RoleId, RoleScope};
 use anydb_sql_dialect::{DefaultNullOrder, SqlDialect};
 use anydb_sql_ir::{NullOrder, SortDir};
 use hipstr::LocalHipStr;
@@ -14,8 +14,8 @@ use smallvec::SmallVec;
 /// marker is zero-sized, so both the PostgreSQL AST binder and the shared
 /// [`crate::IrBinder`] use one layout.
 pub struct BindContext<D: SqlDialect> {
-  /// Tenant owning the session.
-  pub tenant_id: TenantId,
+  /// Org owning the session.
+  pub org_id: OrgId,
   /// Current database.
   pub db_id: DatabaseId,
   /// Current database name used to accept same-database qualification.
@@ -34,7 +34,7 @@ pub struct BindContext<D: SqlDialect> {
 impl<D: SqlDialect> Clone for BindContext<D> {
   fn clone(&self) -> Self {
     Self {
-      tenant_id: self.tenant_id,
+      org_id: self.org_id,
       db_id: self.db_id,
       current_db_name: self.current_db_name.clone(),
       user_name: self.user_name.clone(),
@@ -50,7 +50,7 @@ impl<D: SqlDialect> fmt::Debug for BindContext<D> {
   fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
     formatter
       .debug_struct("BindContext")
-      .field("tenant_id", &self.tenant_id)
+      .field("org_id", &self.org_id)
       .field("db_id", &self.db_id)
       .field("current_db_name", &self.current_db_name)
       .field("user_name", &self.user_name)
@@ -63,7 +63,7 @@ impl<D: SqlDialect> fmt::Debug for BindContext<D> {
 
 impl<D: SqlDialect> PartialEq for BindContext<D> {
   fn eq(&self, other: &Self) -> bool {
-    self.tenant_id == other.tenant_id
+    self.org_id == other.org_id
       && self.db_id == other.db_id
       && self.current_db_name == other.current_db_name
       && self.user_name == other.user_name
@@ -77,13 +77,13 @@ impl<D: SqlDialect> Eq for BindContext<D> {}
 
 impl<D: SqlDialect> BindContext<D> {
   /// Builds a context with the dialect default `search_path`.
-  pub fn new(tenant_id: TenantId, db_id: DatabaseId, db_name: &str, user_name: &str) -> Self {
+  pub fn new(org_id: OrgId, db_id: DatabaseId, db_name: &str, user_name: &str) -> Self {
     let mut search_path = SmallVec::new();
     for name in D::default_search_path() {
       search_path.push(LocalHipStr::from(*name));
     }
     Self {
-      tenant_id,
+      org_id,
       db_id,
       current_db_name: LocalHipStr::from(db_name),
       user_name: LocalHipStr::from(user_name),

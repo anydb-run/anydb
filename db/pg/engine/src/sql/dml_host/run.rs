@@ -504,7 +504,7 @@ pub(super) async fn reserve_row_id_li<B: KvClient>(
     out.push(
       bridge
         .engine
-        .alloc_row_id(table.tenant_id, table.db_id, bridge.budget)
+        .alloc_row_id(table.org_id, table.db_id, bridge.budget)
         .await
         .map_err(error_diag)?,
     );

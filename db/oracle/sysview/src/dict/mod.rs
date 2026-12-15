@@ -1,8 +1,8 @@
 //! On-demand Oracle data-dictionary synthesis.
 //!
-//! One shared snapshot describes every tenant and database. A scan renders
+//! One shared snapshot describes every org and database. A scan renders
 //! virtual rows on demand into fixed-order [`DictRow`] values and clamps them
-//! to the caller's tenant, pluggable database and privileges, so no per-tenant
+//! to the caller's org, pluggable database and privileges, so no per-org
 //! dictionary copy table exists and no per-row column map is built.
 
 pub(crate) mod column;
@@ -15,7 +15,7 @@ mod rel;
 mod row;
 mod scan;
 
-use anydb_base::{DatabaseId, SchemaId, TenantId, Tso};
+use anydb_base::{DatabaseId, OrgId, SchemaId, Tso};
 pub use fixed::{ORACLE_BANNER, ORACLE_BANNER_FULL, ORACLE_VERSION};
 pub use logmnr::DictLogmnrRow;
 pub use meta::{
@@ -129,23 +129,18 @@ impl DictCatalog {
     !self.logmnr_li.is_empty()
   }
 
-  /// Looks up a canonical user name inside one tenant database.
+  /// Looks up a canonical user name inside one org database.
   ///
-  /// A schema identifier is only unique inside its owning tenant and database,
+  /// A schema identifier is only unique inside its owning org and database,
   /// so both are part of the lookup key. Matching on the schema alone would
-  /// leak another tenant's user name.
+  /// leak another org's user name.
   #[must_use]
-  pub fn user_name(
-    &self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    schema_id: SchemaId,
-  ) -> Option<&str> {
+  pub fn user_name(&self, org_id: OrgId, db_id: DatabaseId, schema_id: SchemaId) -> Option<&str> {
     self
       .user_li
       .iter()
       .find(|user| {
-        user.tenant_id == tenant_id
+        user.org_id == org_id
           && user
             .db_id
             .is_none_or(|user_db_id: DatabaseId| user_db_id == db_id)
@@ -226,21 +221,14 @@ impl DictCatalog {
     }
   }
 
-  /// Canonical owner name inside the caller's tenant database, or an empty
+  /// Canonical owner name inside the caller's org database, or an empty
   /// string when the schema is unknown.
   #[must_use]
-  pub(crate) fn owner_name(
-    &self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    schema_id: SchemaId,
-  ) -> &str {
-    self
-      .user_name(tenant_id, db_id, schema_id)
-      .unwrap_or_default()
+  pub(crate) fn owner_name(&self, org_id: OrgId, db_id: DatabaseId, schema_id: SchemaId) -> &str {
+    self.user_name(org_id, db_id, schema_id).unwrap_or_default()
   }
 
-  /// Whether one table passes the tenant, database and family filters.
+  /// Whether one table passes the org, database and family filters.
   #[must_use]
   pub(crate) fn table_visible(
     &self,
@@ -248,12 +236,12 @@ impl DictCatalog {
     family: ViewFamily,
     session: &DictSession,
   ) -> bool {
-    table.tenant_id == session.tenant_id
+    table.org_id == session.org_id
       && table.db_id == session.db_id
       && family_allows(family, session, table.schema_id)
   }
 
-  /// Whether one object passes the tenant, database and family filters.
+  /// Whether one object passes the org, database and family filters.
   #[must_use]
   pub(crate) fn object_visible(
     &self,
@@ -261,12 +249,12 @@ impl DictCatalog {
     family: ViewFamily,
     session: &DictSession,
   ) -> bool {
-    object.tenant_id == session.tenant_id
+    object.org_id == session.org_id
       && object.db_id == session.db_id
       && family_allows(family, session, object.schema_id)
   }
 
-  /// Whether one synonym passes the tenant, database and family filters.
+  /// Whether one synonym passes the org, database and family filters.
   #[must_use]
   pub(crate) fn synonym_visible(
     &self,
@@ -274,12 +262,12 @@ impl DictCatalog {
     family: ViewFamily,
     session: &DictSession,
   ) -> bool {
-    synonym.tenant_id == session.tenant_id
+    synonym.org_id == session.org_id
       && synonym.db_id == session.db_id
       && family_allows(family, session, synonym.schema_id)
   }
 
-  /// Whether one user passes the tenant and family filters.
+  /// Whether one user passes the org and family filters.
   #[must_use]
   pub(crate) fn user_visible(
     &self,
@@ -287,7 +275,7 @@ impl DictCatalog {
     family: ViewFamily,
     session: &DictSession,
   ) -> bool {
-    user.tenant_id == session.tenant_id
+    user.org_id == session.org_id
       && user
         .db_id
         .is_none_or(|db_id: DatabaseId| db_id == session.db_id)
@@ -297,19 +285,19 @@ impl DictCatalog {
       }
   }
 
-  /// Whether one metering row belongs to the caller's tenant and database.
+  /// Whether one metering row belongs to the caller's org and database.
   #[must_use]
   pub(crate) fn usage_visible(&self, usage: &DictUsage, session: &DictSession) -> bool {
-    usage.tenant_id == session.tenant_id && usage.db_id == session.db_id
+    usage.org_id == session.org_id && usage.db_id == session.db_id
   }
 
-  /// First database of the caller's tenant and database.
+  /// First database of the caller's org and database.
   #[must_use]
   pub(crate) fn database(&self, session: &DictSession) -> Option<&DictDatabase> {
     self
       .database_li
       .iter()
-      .find(|database| database.tenant_id == session.tenant_id && database.db_id == session.db_id)
+      .find(|database| database.org_id == session.org_id && database.db_id == session.db_id)
   }
 }
 

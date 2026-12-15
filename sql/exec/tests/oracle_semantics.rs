@@ -15,7 +15,7 @@ use anydb_exec::{
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_plan::{
   BindContext, CatalogSnapshotView, Error as PlanError, IrBinder, OFFLINE_DB_ID, OFFLINE_DB_NAME,
-  OFFLINE_TENANT_ID, PlanId, PlanIr, PlanRef, RoleContext, SchemaMeta, TableSnapshot,
+  OFFLINE_ORG_ID, PlanId, PlanIr, PlanRef, RoleContext, SchemaMeta, TableSnapshot,
 };
 use anydb_sql_dialect::{NoSysView, OracleDialect};
 use anydb_sql_ir::{
@@ -72,7 +72,7 @@ fn table(name: &str, table_id: u64, col_li: &[(&str, SqlType)]) -> TableSnapshot
     })
     .collect();
   let meta = TableMeta {
-    tenant_id: OFFLINE_TENANT_ID,
+    org_id: OFFLINE_ORG_ID,
     db_id: OFFLINE_DB_ID,
     schema_id: SCHEMA_ID,
     table_id: TableId::new(table_id),
@@ -111,7 +111,7 @@ fn bind(table_li: &[TableSnapshot], stmt: &IrStmt) -> Result<PlanIr, PlanError> 
   let schema_li = [schema()];
   let view = CatalogSnapshotView::new(&[], &schema_li, table_li, &[], &[]);
   let ctx =
-    BindContext::<OracleDialect>::new(OFFLINE_TENANT_ID, OFFLINE_DB_ID, OFFLINE_DB_NAME, "ALICE");
+    BindContext::<OracleDialect>::new(OFFLINE_ORG_ID, OFFLINE_DB_ID, OFFLINE_DB_NAME, "ALICE");
   IrBinder::<_, OracleDialect>::new(&view, ctx, RoleContext::role(RoleId::new(1))).bind(stmt)
 }
 
@@ -462,7 +462,7 @@ fn hierarchy_clause(nocycle: bool) -> HierarchyQuery {
 
 fn merge_table_meta() -> TableMeta {
   TableMeta {
-    tenant_id: OFFLINE_TENANT_ID,
+    org_id: OFFLINE_ORG_ID,
     db_id: OFFLINE_DB_ID,
     schema_id: SCHEMA_ID,
     table_id: TableId::new(9),

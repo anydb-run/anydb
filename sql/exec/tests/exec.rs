@@ -9,8 +9,8 @@ use std::{
 };
 
 use anydb_base::{
-  ColId, DatabaseId, Datum, IndexId, JsonbDoc, LockStrength, LockWait, OwnedDatum, RoleId,
-  SchemaId, SqlArray, SqlDecimal, SqlType, TableId, TenantId, TierPolicy, TimeoutBudget,
+  ColId, DatabaseId, Datum, IndexId, JsonbDoc, LockStrength, LockWait, OrgId, OwnedDatum, RoleId,
+  SchemaId, SqlArray, SqlDecimal, SqlType, TableId, TierPolicy, TimeoutBudget,
 };
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta,
@@ -70,7 +70,7 @@ async fn collect(exec: &mut PhysExec<MockTiKvClient>) -> Result<Vec<DataRow>, Er
 
 fn table_meta() -> TableMeta {
   TableMeta {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(2),
     schema_id: SchemaId::new(3),
     table_id: TableId::new(4),

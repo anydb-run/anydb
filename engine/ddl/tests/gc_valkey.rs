@@ -3,9 +3,7 @@
 use core::fmt;
 use std::{io::Error as IoError, time::Instant};
 
-use anydb_base::{
-  TenantId, TimeoutBudget, VALKEY_GEN_PREFIX_LEN, ValkeyDbHead, valkey_sub_key,
-};
+use anydb_base::{OrgId, TimeoutBudget, VALKEY_GEN_PREFIX_LEN, ValkeyDbHead, valkey_sub_key};
 use anydb_catalog::commit_mutation_li;
 use anydb_ddl::{
   Error as DdlError, GcDrain, GcQueue, GcRoute, GcTask, ValkeyGcTarget, valkey_gen_range,
@@ -66,23 +64,29 @@ fn drain_run(lease_held: bool, abort: &AbortToken) -> GcDrain<'_> {
 }
 
 #[test]
-fn valkey_task_with_a_zero_tenant_is_rejected_on_persist() -> TestResult {
+fn valkey_task_with_a_zero_org_is_rejected_on_persist() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
     let kv = backend(&cluster)?;
     let queue = GcQueue::new();
     let target = ValkeyGcTarget {
-      tenant_gen: 0,
+      org_gen: 0,
       space: 0,
       db_id: 2,
       version: 3,
     };
-    let task = GcTask::valkey(1, 0, 1_000, target, vec![valkey_version_range(0, 0, 0, 2, 3)]);
+    let task = GcTask::valkey(
+      1,
+      0,
+      1_000,
+      target,
+      vec![valkey_version_range(0, 0, 0, 2, 3)],
+    );
     let err = queue
       .persist(&kv, &task, TimeoutBudget::empty())
       .await
-      .expect_err("the reserved tenant must be rejected before it is durable");
+      .expect_err("the reserved org must be rejected before it is durable");
     assert!(matches!(err, DdlError::UnsafeRange(_)));
     assert!(
       queue
@@ -105,7 +109,7 @@ fn gc_queue_accepts_a_valkey_version_prefix() -> TestResult {
     let budget = TimeoutBudget::empty();
     let (start, end) = valkey_version_range(1, 0, 0, 2, 7);
     let target = ValkeyGcTarget {
-      tenant_gen: 0,
+      org_gen: 0,
       space: 0,
       db_id: 2,
       version: 7,
@@ -164,12 +168,12 @@ fn gc_queue_accepts_a_valkey_version_prefix() -> TestResult {
 fn valkey_task_carries_its_physical_space_and_generation() {
   let identity = valkey_version_range(1, 3, 0, 2, 7);
   let rotation = valkey_version_range(1, 3, 1, 2, 7);
-  // The space marker follows `v{tenant}{tenant_gen}` and keeps the two namespaces apart.
+  // The space marker follows `v{org}{org_gen}` and keeps the two namespaces apart.
   assert_eq!(identity.0[VALKEY_GEN_PREFIX_LEN], 0);
   assert_eq!(rotation.0[VALKEY_GEN_PREFIX_LEN], 1);
   assert_ne!(identity, rotation);
   let target = ValkeyGcTarget {
-    tenant_gen: 3,
+    org_gen: 3,
     space: 1,
     db_id: 2,
     version: 7,
@@ -179,7 +183,7 @@ fn valkey_task_carries_its_physical_space_and_generation() {
   assert_eq!(GcTask::decode(&raw).expect("decode"), task);
   // An unknown space can never be persisted or decoded.
   let bad_target = ValkeyGcTarget {
-    tenant_gen: 3,
+    org_gen: 3,
     space: 2,
     db_id: 2,
     version: 7,
@@ -197,9 +201,9 @@ fn valkey_gen_gc_drains_old_generation_and_preserves_adjacent_generation() -> Te
     let mut queue = GcQueue::new();
     let kv = backend(&cluster)?;
     let budget = TimeoutBudget::empty();
-    let tid = TenantId::new(1);
-    let gen0_key = valkey_sub_key(ValkeyDbHead::new(tid, 0, 0, 2), 7, b'f', b"old");
-    let gen1_key = valkey_sub_key(ValkeyDbHead::new(tid, 1, 0, 2), 7, b'f', b"new");
+    let oid = OrgId::new(1);
+    let gen0_key = valkey_sub_key(ValkeyDbHead::new(oid, 0, 0, 2), 7, b'f', b"old");
+    let gen1_key = valkey_sub_key(ValkeyDbHead::new(oid, 1, 0, 2), 7, b'f', b"new");
     commit_mutation_li(
       &kv,
       vec![

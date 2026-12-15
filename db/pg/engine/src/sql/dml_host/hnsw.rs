@@ -3,7 +3,7 @@
 use core::{cell::RefCell, mem::take};
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{ColId, DatabaseId, OwnedDatum, TenantId, TimeoutBudget, strinc};
+use anydb_base::{ColId, DatabaseId, OrgId, OwnedDatum, TimeoutBudget, strinc};
 use anydb_catalog::{hnsw_intent_db_prefix, hnsw_intent_key};
 use anydb_index::{Error as HnswError, KvHnswIndex, hnsw_node_id};
 use anydb_kv::KvClient;
@@ -127,14 +127,14 @@ impl HnswBuffer {
   pub(crate) fn stage_intent_li<B: KvClient>(
     &self,
     txn: &mut SqlTxn<B>,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     start_ts: u64,
   ) -> Result<Vec<Vec<u8>>, anydb_store::Error> {
     let mut key_li = Vec::with_capacity(self.op_li.len());
     for (seq, pending) in self.op_li.iter().enumerate() {
       let key = hnsw_intent_key(
-        tenant_id.get(),
+        org_id.get(),
         db_id.get(),
         start_ts,
         u64::try_from(seq).unwrap_or(u64::MAX),
@@ -551,11 +551,11 @@ pub(crate) async fn clear_hnsw_intent_li<B: KvClient>(
 /// key order so a tombstone and its replacement keep their statement order.
 pub(crate) async fn replay_hnsw_intent_li<B: KvClient>(
   engine: &EngineCtx<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  let begin = hnsw_intent_db_prefix(tenant_id.get(), db_id.get());
+  let begin = hnsw_intent_db_prefix(org_id.get(), db_id.get());
   let Some(end) = strinc(&begin) else {
     return Ok(());
   };

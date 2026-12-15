@@ -157,12 +157,12 @@ impl<B: KvClient> AdvisoryLockManager<B> {
   ///
   /// The local counts are cleared synchronously, so the drop cannot await while
   /// a reconnecting client still observes the lease.
-  pub fn stage_release_all(&self, tenant_id: u64, db_id: u64, session: u64) {
+  pub fn stage_release_all(&self, org_id: u64, db_id: u64, session: u64) {
     let mut held = self.held.borrow_mut();
     let mut pending = self.pending.borrow_mut();
     let mut remove_li = Vec::new();
     for (key, entry) in held.iter_mut() {
-      if key.0 != tenant_id || key.1 != db_id || !entry.holds(session) {
+      if key.0 != org_id || key.1 != db_id || !entry.holds(session) {
         continue;
       }
       entry.clear(session, false, true);
@@ -296,14 +296,14 @@ impl<B: KvClient> AdvisoryLockManager<B> {
     };
     if let Some(lock) = self
       .catalog
-      .acquire_advisory_lock(req.tenant_id, req.db_id, template, self.ttl_ms, budget)
+      .acquire_advisory_lock(req.org_id, req.db_id, template, self.ttl_ms, budget)
       .await?
     {
       return Ok(Some(lock.owner_id));
     }
     let Some(current) = self
       .catalog
-      .get_advisory_lock(req.tenant_id, req.db_id, req.id, budget)
+      .get_advisory_lock(req.org_id, req.db_id, req.id, budget)
       .await?
     else {
       return Ok(None);
@@ -318,7 +318,7 @@ impl<B: KvClient> AdvisoryLockManager<B> {
     // took it over concurrently is never erased.
     if !self
       .catalog
-      .delete_advisory_lock_if_owner(req.tenant_id, req.db_id, req.id, current.owner_id, budget)
+      .delete_advisory_lock_if_owner(req.org_id, req.db_id, req.id, current.owner_id, budget)
       .await?
     {
       return Ok(None);
@@ -326,7 +326,7 @@ impl<B: KvClient> AdvisoryLockManager<B> {
     Ok(
       self
         .catalog
-        .acquire_advisory_lock(req.tenant_id, req.db_id, template, self.ttl_ms, budget)
+        .acquire_advisory_lock(req.org_id, req.db_id, template, self.ttl_ms, budget)
         .await?
         .map(|lock| lock.owner_id),
     )
@@ -508,39 +508,39 @@ impl<B: KvClient> AdvisoryLockManager<B> {
   /// Releases every transaction-class acquisition of one session.
   pub async fn release_transaction(
     &self,
-    tenant_id: u64,
+    org_id: u64,
     db_id: u64,
     session: u64,
     budget: TimeoutBudget,
   ) -> Result<()> {
     self
-      .release_matching(tenant_id, db_id, session, ClearClass::Xact, budget)
+      .release_matching(org_id, db_id, session, ClearClass::Xact, budget)
       .await
   }
 
   /// Releases every session-class acquisition of one session.
   pub async fn release_session(
     &self,
-    tenant_id: u64,
+    org_id: u64,
     db_id: u64,
     session: u64,
     budget: TimeoutBudget,
   ) -> Result<()> {
     self
-      .release_matching(tenant_id, db_id, session, ClearClass::Session, budget)
+      .release_matching(org_id, db_id, session, ClearClass::Session, budget)
       .await
   }
 
   /// Releases every acquisition of one session, both classes included.
   pub async fn release_all(
     &self,
-    tenant_id: u64,
+    org_id: u64,
     db_id: u64,
     session: u64,
     budget: TimeoutBudget,
   ) -> Result<()> {
     self
-      .release_matching(tenant_id, db_id, session, ClearClass::All, budget)
+      .release_matching(org_id, db_id, session, ClearClass::All, budget)
       .await
   }
 
@@ -552,7 +552,7 @@ impl<B: KvClient> AdvisoryLockManager<B> {
   /// kept so its renewal continues and the release can be retried.
   async fn release_matching(
     &self,
-    tenant_id: u64,
+    org_id: u64,
     db_id: u64,
     session: u64,
     class: ClearClass,
@@ -565,9 +565,7 @@ impl<B: KvClient> AdvisoryLockManager<B> {
       let held = self.held.borrow();
       held
         .iter()
-        .filter(|((tenant, db, _), entry)| {
-          *tenant == tenant_id && *db == db_id && entry.holds(session)
-        })
+        .filter(|((org, db, _), entry)| *org == org_id && *db == db_id && entry.holds(session))
         .map(|(key, _)| *key)
         .collect()
     };
@@ -597,13 +595,13 @@ impl<B: KvClient> AdvisoryLockManager<B> {
     }
   }
 
-  /// Whether `session` still holds at least one lease in `(tenant, db)`.
-  pub fn session_holds(&self, tenant_id: u64, db_id: u64, session: u64) -> bool {
+  /// Whether `session` still holds at least one lease in `(org, db)`.
+  pub fn session_holds(&self, org_id: u64, db_id: u64, session: u64) -> bool {
     self
       .held
       .borrow()
       .iter()
-      .any(|((tenant, db, _), entry)| *tenant == tenant_id && *db == db_id && entry.holds(session))
+      .any(|((org, db, _), entry)| *org == org_id && *db == db_id && entry.holds(session))
   }
 
   /// Extends every live lease owned by this core.
@@ -619,8 +617,8 @@ impl<B: KvClient> AdvisoryLockManager<B> {
         })
         .collect()
     };
-    for ((tenant_id, db_id, id), owner) in scope_li {
-      let key = (tenant_id, db_id, id);
+    for ((org_id, db_id, id), owner) in scope_li {
+      let key = (org_id, db_id, id);
       let _guard = self.lock_key(key).await;
       // A concurrent release may have dropped this entry before the guard was
       // granted, so the snapshot is only a candidate list.
@@ -635,7 +633,7 @@ impl<B: KvClient> AdvisoryLockManager<B> {
       };
       if self
         .catalog
-        .renew_advisory_lock(tenant_id, db_id, template, self.ttl_ms, budget)
+        .renew_advisory_lock(org_id, db_id, template, self.ttl_ms, budget)
         .await?
         .is_none()
       {
@@ -662,7 +660,7 @@ impl<B: KvClient> AdvisoryLockManager<B> {
         .catalog
         .list_advisory_lock_page_li(cursor.as_deref(), ADVISORY_SWEEP_PAGE, budget)
         .await?;
-      for (tenant_id, db_id, id, lock) in lock_li {
+      for (org_id, db_id, id, lock) in lock_li {
         let live = match live_map.get(&lock.owner_id) {
           Some(live) => *live,
           None => {
@@ -676,7 +674,7 @@ impl<B: KvClient> AdvisoryLockManager<B> {
         }
         if self
           .catalog
-          .delete_advisory_lock_if_owner(tenant_id, db_id, id, lock.owner_id, budget)
+          .delete_advisory_lock_if_owner(org_id, db_id, id, lock.owner_id, budget)
           .await?
         {
           reclaimed = reclaimed.saturating_add(1);

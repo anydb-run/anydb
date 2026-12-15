@@ -12,7 +12,7 @@ use core::{
   task::{Context, Poll, Waker},
 };
 
-use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget};
 use anydb_kv::{KvError, TiKvTxn, TxnCfg};
 use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
 use anydb_valkey_store::{
@@ -60,8 +60,8 @@ fn poll_until_paused<F: Future>(fut: &mut Pin<Box<F>>, f: &Fixture) {
   panic!("maintenance pause was not observed");
 }
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn db() -> DatabaseId {
@@ -83,7 +83,7 @@ fn fixture() -> Fixture {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster.clone(), codec);
-  let store = ValkeyStore::new(client, keyspace.clone(), tenant(), db())
+  let store = ValkeyStore::new(client, keyspace.clone(), org(), db())
     .unwrap()
     .with_clock(now_ms);
   Fixture {
@@ -95,7 +95,7 @@ fn fixture() -> Fixture {
 
 impl Fixture {
   fn meta(&self, key: &[u8]) -> Option<ValkeyMeta> {
-    let physical = self.keyspace.pack(&meta_key(tenant(), phys(), key));
+    let physical = self.keyspace.pack(&meta_key(org(), phys(), key));
     self
       .cluster
       .get_value(&physical, self.cluster.tso_one())
@@ -103,8 +103,8 @@ impl Fixture {
   }
 
   fn tag_pair_li(&self, version: u64, tag: SubTag) -> Vec<KeyValue> {
-    let begin = sub_key(tenant(), phys(), version, tag, b"");
-    let end = version_end(tenant(), phys(), version);
+    let begin = sub_key(org(), phys(), version, tag, b"");
+    let end = version_end(org(), phys(), version);
     let physical_begin = self.keyspace.pack(&begin);
     let physical_end = self.keyspace.pack(&end);
     self
@@ -159,8 +159,8 @@ fn maintain_reports_corruption_without_overriding_the_committed_add() {
   // Claim a materialized tree whose anchor level is empty, so the primary write
   // succeeds and only the post-commit maintenance pass rebuilds the tree.
   meta.set_bct_enabled(true);
-  let key = meta_key(tenant(), phys(), b"z");
-  let broken = zset_index_start(tenant(), phys(), meta.version);
+  let key = meta_key(org(), phys(), b"z");
+  let broken = zset_index_start(org(), phys(), meta.version);
   commit_put(&f, &key, &encode_meta(&meta).unwrap());
   commit_put(&f, &broken, &[]);
 

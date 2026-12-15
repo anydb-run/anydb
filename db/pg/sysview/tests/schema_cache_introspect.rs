@@ -1,6 +1,6 @@
 //! `07h1b` regression coverage for catalog introspection details.
 
-use anydb_base::{DatabaseId, OwnedDatum, RoleId, SchemaId, SqlType, TenantId};
+use anydb_base::{DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType};
 use anydb_pg_binder::SchemaSnapshotExt;
 use anydb_pg_err::OidMap;
 use anydb_plan::SchemaSnapshot;
@@ -17,15 +17,15 @@ const DDL: &str = "
 fn setup() -> (SnapshotSource, SysContext) {
   let snapshot = SchemaSnapshot::from_ddl(DDL).expect("snapshot");
   let mut source = SnapshotSource::from_snapshot(&snapshot);
-  if let Some(view) = source.view_at(TenantId::new(1), DatabaseId::new(1), 0) {
+  if let Some(view) = source.view_at(OrgId::new(1), DatabaseId::new(1), 0) {
     source = source.with_view_definition(view.view_id, "SELECT id, name FROM public.orders");
   }
   let session = SessionAuth::database_scoped(
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(1),
     RoleId::new(10),
     "anydb",
-    "tenant_a",
+    "org_a",
     "alice",
   );
   (source, SysContext::new(session, 1_700_000_000, 4242))
@@ -86,7 +86,7 @@ fn reg_names_validate_oids_and_handle_quotes() {
     regnamespace("public").expect("public"),
     schema_pg_oid(
       source
-        .schema_at(TenantId::new(1), DatabaseId::new(1), 0)
+        .schema_at(OrgId::new(1), DatabaseId::new(1), 0)
         .map_or(SchemaId::new(1), |schema| schema.schema_id)
     )
   );
@@ -235,7 +235,7 @@ fn routine(namespace_oid: u32) -> RoutineMeta {
 fn pg_proc_fields_come_from_routine_metadata() {
   let (source, ctx) = setup();
   let schema_id = source
-    .schema_at(TenantId::new(1), DatabaseId::new(1), 0)
+    .schema_at(OrgId::new(1), DatabaseId::new(1), 0)
     .expect("schema")
     .schema_id;
   let namespace_oid = schema_pg_oid(schema_id);

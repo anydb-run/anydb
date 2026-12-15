@@ -28,7 +28,7 @@ pub(super) fn view_rule_row_li<S: MetaSource>(
   let mut row_li = Vec::new();
   for scope in scope_li {
     let mut index = 0;
-    while let Some(view) = source.view_at(scope.tenant, scope.db, index) {
+    while let Some(view) = source.view_at(scope.org, scope.db, index) {
       if let Some(oid) = oid_map.rule(view.view_id) {
         row_li.push(view_rule_row(source, *scope, &view, oid));
       }
@@ -59,7 +59,7 @@ fn view_rule_row<S: MetaSource>(source: &S, scope: Scope, view: &ViewMeta, oid: 
 /// plain column of one base table; computed expressions and unresolvable
 /// references stay zero, exactly as PostgreSQL records them.
 fn view_origin_li<S: MetaSource>(source: &S, scope: Scope, view: &ViewMeta) -> Vec<(u32, u32)> {
-  let Some(definition) = source.view_definition(scope.tenant, scope.db, view.view_id) else {
+  let Some(definition) = source.view_definition(scope.org, scope.db, view.view_id) else {
     return vec![(0, 0); view.col_li.len()];
   };
   let Some(table) = view_base_table(source, scope, &definition) else {
@@ -105,7 +105,7 @@ pub(crate) fn view_base_table<S: MetaSource>(
       Some(SchemaId::new(u64::MAX))
     } else {
       let mut index = 0;
-      while let Some(schema) = source.schema_at(scope.tenant, scope.db, index) {
+      while let Some(schema) = source.schema_at(scope.org, scope.db, index) {
         if schema.name.as_str().eq_ignore_ascii_case(name) {
           return Some(schema.schema_id);
         }
@@ -115,7 +115,7 @@ pub(crate) fn view_base_table<S: MetaSource>(
     }
   });
   let mut index = 0;
-  while let Some(table) = source.table_at(scope.tenant, scope.db, index) {
+  while let Some(table) = source.table_at(scope.org, scope.db, index) {
     let name_match = table.meta.name.as_str() == table_name;
     let schema_match = schema_id.is_none_or(|id| table.meta.schema_id == id);
     if name_match && schema_match {

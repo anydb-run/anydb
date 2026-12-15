@@ -12,7 +12,7 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
-use anydb_base::{DatabaseId, OwnedDatum, SqlDiag, SqlType, TenantId};
+use anydb_base::{DatabaseId, OrgId, OwnedDatum, SqlDiag, SqlType};
 use anydb_pg_abi::{
   AbiScope, CFuncSpec, ControlInstallReq, PgAbiHost, UPSTREAM_EXT_BUILD, UPSTREAM_EXT_NAME_LI,
   error::AbiError, parse_created_type_def,
@@ -27,7 +27,7 @@ pub type TestResult = Result<(), Box<dyn StdError>>;
 
 /// Scope installed around every C ABI call from this test binary.
 pub fn test_scope() -> AbiScope {
-  AbiScope::new(TenantId::new(1), DatabaseId::new(1))
+  AbiScope::new(OrgId::new(1), DatabaseId::new(1))
 }
 
 /// Temporary extension directory holding copied `.so` files plus `.control`/`.sql` assets.

@@ -3,15 +3,15 @@
 use core::time::Duration;
 use std::rc::Rc;
 
-use anydb::PgTenantAuth;
-use anydb_base::{DatabaseId, EngineKind, NodeId, TenantId, TimeoutBudget, TimeoutCeiling};
+use anydb::PgOrgAuth;
+use anydb_base::{DatabaseId, EngineKind, NodeId, OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{AdvisoryKind, AdvisoryLockId, NodeLease, advisory_lock_key, node_lease_key};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
-use anydb_tenant::{ConnLeaseScope, ConnLeaseSlice, conn_lease_key, worker_node_id};
+use anydb_org::{ConnLeaseScope, ConnLeaseSlice, conn_lease_key, worker_node_id};
 use hio::{Runtime, sync::AbortSource, time::sleep};
 
 use super::harness::{
-  DATABASE, NODE_A, ROLE, TENANT, TestResult, connect, err_str, exec, on_test_stack, scalar,
+  DATABASE, NODE_A, ORG, ROLE, TestResult, connect, err_str, exec, on_test_stack, scalar,
   start_cluster,
 };
 use crate::support::MockEngine;
@@ -45,19 +45,19 @@ async fn expire_node_lease(engine: &MockEngine, node_id: u32) -> Result<(), Stri
 /// Expires every connection slice one compute node holds.
 async fn expire_conn_slice(
   engine: &MockEngine,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   node_id: u32,
 ) -> Result<(), String> {
   let node = worker_node_id(node_id, 0).ok_or_else(|| String::from("bad worker id"))?;
   let scope_li = [
-    ConnLeaseScope::Tenant { tenant_id },
+    ConnLeaseScope::Org { org_id },
     ConnLeaseScope::Engine {
-      tenant_id,
+      org_id,
       engine: EngineKind::Pg,
     },
     ConnLeaseScope::Database {
-      tenant_id,
+      org_id,
       engine: EngineKind::Pg,
       db_id,
     },
@@ -91,16 +91,16 @@ async fn expire_conn_slice(
 
 /// Attempts to acquire one connection lease for a third worker core.
 async fn try_conn_lease(engine: Rc<MockEngine>) -> Result<Result<(), String>, String> {
-  let auth = PgTenantAuth::new(engine, 1, Some(TENANT)).map_err(err_str)?;
+  let auth = PgOrgAuth::new(engine, 1, Some(ORG)).map_err(err_str)?;
   auth.plane().set_disconnect_grace_ms(0);
   let req = EngineLoginReq {
     engine: EngineKind::Pg,
     role_name: ROLE,
     database_name: DATABASE,
-    tenant_hint: Some(TENANT),
+    org_hint: Some(ORG),
     sni_host: None,
     is_tls: false,
-    default_tenant: Some(TENANT),
+    default_org: Some(ORG),
   };
   let abort = AbortSource::new();
   let lookup = auth
@@ -125,22 +125,17 @@ fn node_failure_expires_lease_and_peer_takes_over() -> TestResult {
     let runtime = Runtime::new().map_err(|err| err.to_string())?;
     runtime.block_on(Box::pin(async {
       let cluster = start_cluster().await?;
-      let (tenant, db, _) = cluster
+      let (org, db, _) = cluster
         .a
         .engine
-        .seed(TENANT, DATABASE, ROLE, TimeoutCeiling::default())
+        .seed(ORG, DATABASE, ROLE, TimeoutCeiling::default())
         .await
         .map_err(err_str)?;
-      let mut tenant = tenant;
+      let mut org = org;
       // Peer A and peer B each hold one slot; a third core must be denied
       // until A's node lease expires.
-      tenant.max_conn = 2;
-      cluster
-        .a
-        .engine
-        .update_tenant(&tenant)
-        .await
-        .map_err(err_str)?;
+      org.max_conn = 2;
+      cluster.a.engine.update_org(&org).await.map_err(err_str)?;
       cluster
         .a
         .engine
@@ -156,7 +151,7 @@ fn node_failure_expires_lease_and_peer_takes_over() -> TestResult {
         .probe()
         .kv
         .get_advisory_lock(
-          tenant.tenant_id.get(),
+          org.org_id.get(),
           db.db_id.get(),
           lock_id,
           TimeoutBudget::empty(),
@@ -176,7 +171,7 @@ fn node_failure_expires_lease_and_peer_takes_over() -> TestResult {
       cluster.a.stop.trigger();
       sleep(Duration::from_millis(50)).await;
       expire_node_lease(&cluster.a.engine, NODE_A).await?;
-      expire_conn_slice(&cluster.a.engine, tenant.tenant_id, db.db_id, NODE_A).await?;
+      expire_conn_slice(&cluster.a.engine, org.org_id, db.db_id, NODE_A).await?;
       cluster
         .b
         .engine
@@ -203,7 +198,7 @@ fn node_failure_expires_lease_and_peer_takes_over() -> TestResult {
         .probe()
         .kv
         .put_raw(
-          &advisory_lock_key(tenant.tenant_id.get(), db.db_id.get(), lock_id),
+          &advisory_lock_key(org.org_id.get(), db.db_id.get(), lock_id),
           &expired.encode(),
           TimeoutBudget::empty(),
         )

@@ -7,7 +7,7 @@
 //! for the whole `u64` logical range, so a rotation can never alias a logical
 //! database whose identifier happens to equal the allocated TSO.
 
-use anydb_base::{DatabaseId, TenantId, VALKEY_DEFAULT_TENANT_GEN, ValkeyDbHead};
+use anydb_base::{DatabaseId, OrgId, VALKEY_DEFAULT_ORG_GEN, ValkeyDbHead};
 
 /// Namespace of one physical database identifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -46,13 +46,13 @@ impl DbSpace {
   }
 }
 
-/// Physical database identifier carrying its tenant generation and namespace marker.
+/// Physical database identifier carrying its org generation and namespace marker.
 ///
 /// The identity and rotation namespaces share the `u64` identifier value inside
-/// each tenant generation without ever sharing the same physical key prefix.
+/// each org generation without ever sharing the same physical key prefix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PhysDb {
-  tenant_gen: u64,
+  org_gen: u64,
   space: DbSpace,
   id: u64,
 }
@@ -71,7 +71,7 @@ impl PhysDb {
   #[must_use]
   pub const fn identity(id: u64) -> Self {
     Self {
-      tenant_gen: VALKEY_DEFAULT_TENANT_GEN,
+      org_gen: VALKEY_DEFAULT_ORG_GEN,
       space: DbSpace::Identity,
       id,
     }
@@ -82,32 +82,32 @@ impl PhysDb {
   #[must_use]
   pub const fn rotation(id: u64) -> Self {
     Self {
-      tenant_gen: VALKEY_DEFAULT_TENANT_GEN,
+      org_gen: VALKEY_DEFAULT_ORG_GEN,
       space: DbSpace::Rotation,
       id,
     }
   }
 
-  /// Tenant generation of this physical database.
+  /// Org generation of this physical database.
   #[inline]
   #[must_use]
-  pub const fn tenant_gen(self) -> u64 {
-    self.tenant_gen
+  pub const fn org_gen(self) -> u64 {
+    self.org_gen
   }
 
-  /// Same database inside a different tenant generation.
+  /// Same database inside a different org generation.
   #[inline]
   #[must_use]
-  pub const fn with_gen(mut self, tenant_gen: u64) -> Self {
-    self.tenant_gen = tenant_gen;
+  pub const fn with_gen(mut self, org_gen: u64) -> Self {
+    self.org_gen = org_gen;
     self
   }
 
-  /// Builds the shared 26-byte physical database head of `tenant_id`.
+  /// Builds the shared 26-byte physical database head of `org_id`.
   #[inline]
   #[must_use]
-  pub const fn to_head(self, tenant_id: TenantId) -> ValkeyDbHead {
-    ValkeyDbHead::new(tenant_id, self.tenant_gen, self.space.tag(), self.id)
+  pub const fn to_head(self, org_id: OrgId) -> ValkeyDbHead {
+    ValkeyDbHead::new(org_id, self.org_gen, self.space.tag(), self.id)
   }
 
   /// Decodes one [`PhysDb`] from a shared 26-byte physical database head.
@@ -118,7 +118,7 @@ impl PhysDb {
       return None;
     };
     Some(Self {
-      tenant_gen: head.tenant_gen,
+      org_gen: head.org_gen,
       space,
       id: head.db_id,
     })

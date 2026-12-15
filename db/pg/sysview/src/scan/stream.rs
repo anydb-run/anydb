@@ -12,10 +12,10 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
     // and billing views follow the full session clamp.
     let scope_li = if matches!(spec.source, RelSource::Information(_)) {
       let scope = Scope {
-        tenant: ctx.session.tenant_id,
+        org: ctx.session.org_id,
         db: ctx.session.db_id,
       };
-      if ctx.session.admits(scope.tenant, scope.db) {
+      if ctx.session.admits(scope.org, scope.db) {
         vec![scope]
       } else {
         Vec::new()
@@ -24,7 +24,7 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
       ctx
         .scope_li(source)
         .into_iter()
-        .map(|(tenant, db)| Scope { tenant, db })
+        .map(|(org, db)| Scope { org, db })
         .collect::<Vec<Scope>>()
     };
     let point = lookup.is_point();
@@ -111,56 +111,43 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
           (row, state)
         }
         State::Database {
-          tenant_index,
+          org_index,
           db_index,
         } => {
-          let tenant = self
-            .source
-            .tenant_at(tenant_index)
-            .or(if tenant_index == 0 {
-              Some(self.ctx.session.tenant_id)
-            } else {
-              None
-            });
-          let tenant = tenant?;
-          match self.source.database_at(tenant, db_index) {
+          let org = self.source.org_at(org_index).or(if org_index == 0 {
+            Some(self.ctx.session.org_id)
+          } else {
+            None
+          });
+          let org = org?;
+          match self.source.database_at(org, db_index) {
             Some(db) => {
-              // `pg_database` names every database in the caller's tenant even
+              // `pg_database` names every database in the caller's org even
               // when the role is database-scoped; the clamp protects row data,
               // not the catalog listing PostgreSQL exposes to all roles.
-              let tenant_visible = match self.ctx.session.scope {
+              let org_visible = match self.ctx.session.scope {
                 RoleScope::ClusterSuperuser => true,
-                RoleScope::TenantAdmin | RoleScope::DatabaseScoped => {
-                  tenant == self.ctx.session.tenant_id
-                }
+                RoleScope::OrgAdmin | RoleScope::DatabaseScoped => org == self.ctx.session.org_id,
               };
-              let row = tenant_visible.then(|| {
-                database_row(
-                  self.source,
-                  Scope {
-                    tenant,
-                    db: db.db_id,
-                  },
-                  &db,
-                )
-              });
+              let row =
+                org_visible.then(|| database_row(self.source, Scope { org, db: db.db_id }, &db));
               (
                 row,
                 State::Database {
-                  tenant_index,
+                  org_index,
                   db_index: db_index + 1,
                 },
               )
             }
             None => {
-              let next_tenant = tenant_index + 1;
-              if self.source.tenant_at(next_tenant).is_none() {
+              let next_org = org_index + 1;
+              if self.source.org_at(next_org).is_none() {
                 (None, State::Done)
               } else {
                 (
                   None,
                   State::Database {
-                    tenant_index: next_tenant,
+                    org_index: next_org,
                     db_index: 0,
                   },
                 )
@@ -186,10 +173,7 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
               },
             )
           } else {
-            match self
-              .source
-              .schema_at(pos.tenant, pos.db, index - sys_offset)
-            {
+            match self.source.schema_at(pos.org, pos.db, index - sys_offset) {
               Some(schema) => (
                 Some(namespace_row(self.source, pos, &schema)),
                 State::Schema {
@@ -210,7 +194,7 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
         } => self.step_table(kind, scope, index, table, inner),
         State::View { kind, scope, index } => {
           let pos = self.scope_li.get(scope).copied()?;
-          match self.source.view_at(pos.tenant, pos.db, index) {
+          match self.source.view_at(pos.org, pos.db, index) {
             Some(view) => (
               Some(self.view_row(kind, pos, &view)),
               State::View {
@@ -231,7 +215,7 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
         }
         State::Sequence { kind, scope, index } => {
           let pos = self.scope_li.get(scope).copied()?;
-          match self.source.sequence_at(pos.tenant, pos.db, index) {
+          match self.source.sequence_at(pos.org, pos.db, index) {
             Some(sequence) => (
               Some(self.sequence_row(kind, pos, &sequence)),
               State::Sequence {
@@ -274,7 +258,7 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
           // 10), the same role every synthetic catalog row reports.
           let system_owner = self
             .source
-            .role_by_oid(pos.tenant, 10)
+            .role_by_oid(pos.org, 10)
             .map_or_else(String::new, |role| role.name.as_str().to_owned());
           let sys_offset = if scope == 0 { 2 } else { 0 };
           if scope == 0
@@ -288,14 +272,11 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
               },
             )
           } else {
-            match self
-              .source
-              .schema_at(pos.tenant, pos.db, index - sys_offset)
-            {
+            match self.source.schema_at(pos.org, pos.db, index - sys_offset) {
               Some(schema) => {
                 let owner = self
                   .source
-                  .role_by_id(pos.tenant, schema.owner_role_id)
+                  .role_by_id(pos.org, schema.owner_role_id)
                   .map_or_else(String::new, |role| role.name.as_str().to_owned());
                 (
                   Some(schemata_row(schema.name.as_str(), owner.as_str())),
@@ -311,7 +292,7 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
         }
         State::InfoView { scope, index } => {
           let pos = self.scope_li.get(scope).copied()?;
-          match self.source.view_at(pos.tenant, pos.db, index) {
+          match self.source.view_at(pos.org, pos.db, index) {
             Some(view) => {
               let schema = self.schema_name(pos, view.schema_id);
               (
@@ -322,7 +303,7 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
                   datum::text(
                     self
                       .source
-                      .view_definition(pos.tenant, pos.db, view.view_id)
+                      .view_definition(pos.org, pos.db, view.view_id)
                       .unwrap_or_default(),
                   ),
                   datum::text("NONE"),
@@ -388,7 +369,7 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
             self
               .ctx
               .usage
-              .current_for(&self.ctx.session, pos.tenant, pos.db, self.ctx.now_ts);
+              .current_for(&self.ctx.session, pos.org, pos.db, self.ctx.now_ts);
           (
             Some(stat_database_row(self, pos, &counter)),
             State::StatDatabase { scope: scope + 1 },
@@ -430,7 +411,7 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
       return (None, State::Done);
     };
     let Some(table) = table else {
-      return match self.source.table_at(pos.tenant, pos.db, index) {
+      return match self.source.table_at(pos.org, pos.db, index) {
         Some(table) => (
           None,
           State::Table {
@@ -495,7 +476,7 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
       return (None, State::Done);
     };
     let Some(table) = table else {
-      return match self.source.table_at(pos.tenant, pos.db, index) {
+      return match self.source.table_at(pos.org, pos.db, index) {
         Some(table) => (
           None,
           State::Info {
@@ -591,7 +572,7 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
 
 /// Builds every billing row the caller is allowed to see.
 ///
-/// The tenant view collapses every visible database of one tenant into a
+/// The org view collapses every visible database of one org into a
 /// single aggregate row; the per-database and bucket views emit one row per
 /// visible scope or bucket.
 /// Synthetic `pg_namespace` row for the two built-in schemas.

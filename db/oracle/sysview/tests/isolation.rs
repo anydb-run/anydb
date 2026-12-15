@@ -1,25 +1,25 @@
-//! Cross-tenant regression tests for user-name resolution.
+//! Cross-org regression tests for user-name resolution.
 
 use std::collections::BTreeSet;
 
-use anydb_base::{DatabaseId, SchemaId, SqlType, TableId, TenantId};
+use anydb_base::{DatabaseId, OrgId, SchemaId, SqlType, TableId};
 use anydb_oracle_sysview::{DictCatalog, DictColumn, DictRow, DictSession, DictTable, DictUser};
 
-const TENANT_A: TenantId = TenantId::new(11);
-const TENANT_B: TenantId = TenantId::new(12);
+const ORG_A: OrgId = OrgId::new(11);
+const ORG_B: OrgId = OrgId::new(12);
 const DB: DatabaseId = DatabaseId::new(1);
 const SHARED_SCHEMA: SchemaId = SchemaId::new(10);
 
 fn catalog() -> DictCatalog {
   let mut cat = DictCatalog::new();
-  cat.push_user(DictUser::new(TENANT_A, Some(DB), SHARED_SCHEMA, "ALICE"));
-  cat.push_user(DictUser::new(TENANT_B, Some(DB), SHARED_SCHEMA, "BOB"));
-  for (tenant_id, table_id, name) in [
-    (TENANT_A, TableId::new(101), "A_ACCOUNTS"),
-    (TENANT_B, TableId::new(102), "B_ACCOUNTS"),
+  cat.push_user(DictUser::new(ORG_A, Some(DB), SHARED_SCHEMA, "ALICE"));
+  cat.push_user(DictUser::new(ORG_B, Some(DB), SHARED_SCHEMA, "BOB"));
+  for (org_id, table_id, name) in [
+    (ORG_A, TableId::new(101), "A_ACCOUNTS"),
+    (ORG_B, TableId::new(102), "B_ACCOUNTS"),
   ] {
     cat.push_table(
-      DictTable::new(tenant_id, DB, SHARED_SCHEMA, table_id, name).with_column(DictColumn::new(
+      DictTable::new(org_id, DB, SHARED_SCHEMA, table_id, name).with_column(DictColumn::new(
         1,
         "ID",
         SqlType::Int4,
@@ -30,11 +30,11 @@ fn catalog() -> DictCatalog {
 }
 
 fn session_a() -> DictSession {
-  DictSession::new(TENANT_A, DB, SHARED_SCHEMA, "ALICE").with_dba()
+  DictSession::new(ORG_A, DB, SHARED_SCHEMA, "ALICE").with_dba()
 }
 
 fn session_b() -> DictSession {
-  DictSession::new(TENANT_B, DB, SHARED_SCHEMA, "BOB").with_dba()
+  DictSession::new(ORG_B, DB, SHARED_SCHEMA, "BOB").with_dba()
 }
 
 fn owner_li(row_li: &[DictRow]) -> BTreeSet<&str> {
@@ -52,15 +52,15 @@ fn user_name_li(row_li: &[DictRow]) -> BTreeSet<&str> {
 }
 
 #[test]
-fn user_name_lookup_is_scoped_to_tenant_and_database() {
+fn user_name_lookup_is_scoped_to_org_and_database() {
   let cat = catalog();
-  assert_eq!(cat.user_name(TENANT_A, DB, SHARED_SCHEMA), Some("ALICE"));
-  assert_eq!(cat.user_name(TENANT_B, DB, SHARED_SCHEMA), Some("BOB"));
-  assert_eq!(cat.user_name(TenantId::new(99), DB, SHARED_SCHEMA), None);
+  assert_eq!(cat.user_name(ORG_A, DB, SHARED_SCHEMA), Some("ALICE"));
+  assert_eq!(cat.user_name(ORG_B, DB, SHARED_SCHEMA), Some("BOB"));
+  assert_eq!(cat.user_name(OrgId::new(99), DB, SHARED_SCHEMA), None);
 }
 
 #[test]
-fn table_views_never_expose_another_tenants_user_name() {
+fn table_views_never_expose_another_orgs_user_name() {
   let cat = catalog();
   for view in ["USER_TABLES", "ALL_TABLES", "DBA_TABLES"] {
     let a_li = cat.view_row_li(view, &session_a()).expect(view);
@@ -71,7 +71,7 @@ fn table_views_never_expose_another_tenants_user_name() {
       a_li
         .iter()
         .all(|row| row.text_value("TABLE_NAME") != Some("B_ACCOUNTS")),
-      "{view}: leaked tenant B table"
+      "{view}: leaked org B table"
     );
 
     let b_li = cat.view_row_li(view, &session_b()).expect(view);
@@ -82,13 +82,13 @@ fn table_views_never_expose_another_tenants_user_name() {
       b_li
         .iter()
         .all(|row| row.text_value("TABLE_NAME") != Some("A_ACCOUNTS")),
-      "{view}: leaked tenant A table"
+      "{view}: leaked org A table"
     );
   }
 }
 
 #[test]
-fn user_views_never_expose_another_tenants_user() {
+fn user_views_never_expose_another_orgs_user() {
   let cat = catalog();
   for view in ["USER_USERS", "ALL_USERS", "DBA_USERS"] {
     let a_row_li = cat.view_row_li(view, &session_a()).expect(view);

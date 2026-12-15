@@ -5,7 +5,7 @@ use anydb_base::SingleFlight;
 #[test]
 fn one_leader_per_key_and_drop_releases_followers() {
   let flight = SingleFlight::new();
-  let key = String::from("tenant");
+  let key = String::from("org");
   let lead = flight.enter(key.clone()).expect("first caller leads");
   assert!(flight.is_leader(&key));
   assert!(flight.enter(key.clone()).is_none());

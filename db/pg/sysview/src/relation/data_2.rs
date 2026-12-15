@@ -427,12 +427,12 @@ pub(super) const RELATION_CHUNK_2: &[RelationSpec] = &[
   rel!(
     9001,
     PG_CATALOG,
-    "pg_stat_tenant_usage",
+    "pg_stat_org_usage",
     View,
-    RelSource::Billing(BillingKind::TenantUsage),
+    RelSource::Billing(BillingKind::OrgUsage),
     [
-      c!("tenant_id", Int8),
-      c!("tenant_name", Name),
+      c!("org_id", Int8),
+      c!("org_name", Name),
       c!("db_cnt", Int8),
       c!("table_cnt", Int8),
       c!("row_cnt", Int8),
@@ -460,7 +460,7 @@ pub(super) const RELATION_CHUNK_2: &[RelationSpec] = &[
     View,
     RelSource::Billing(BillingKind::DatabaseUsage),
     [
-      c!("tenant_id", Int8),
+      c!("org_id", Int8),
       c!("db_id", Int8),
       c!("db_name", Name),
       c!("table_cnt", Int8),
@@ -487,7 +487,7 @@ pub(super) const RELATION_CHUNK_2: &[RelationSpec] = &[
     View,
     RelSource::Billing(BillingKind::UsageHourly),
     [
-      c!("tenant_id", Int8),
+      c!("org_id", Int8),
       c!("db_id", Int8),
       c!("bucket_start", TimestampTz),
       c!("storage_byte_sec", Numeric),
@@ -509,7 +509,7 @@ pub(super) const RELATION_CHUNK_2: &[RelationSpec] = &[
     View,
     RelSource::Billing(BillingKind::UsageDaily),
     [
-      c!("tenant_id", Int8),
+      c!("org_id", Int8),
       c!("db_id", Int8),
       c!("bucket_date", Date),
       c!("storage_byte_sec", Numeric),
@@ -531,7 +531,7 @@ pub(super) const RELATION_CHUNK_2: &[RelationSpec] = &[
     View,
     RelSource::Billing(BillingKind::Current),
     [
-      c!("tenant_id", Int8),
+      c!("org_id", Int8),
       c!("db_id", Int8),
       c!("period_start", Date),
       c!("storage_bytes", Int8),

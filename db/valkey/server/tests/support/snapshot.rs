@@ -1,34 +1,33 @@
-//! Tenant snapshots and verifier material shared by the Valkey suites.
+//! Org snapshots and verifier material shared by the Valkey suites.
 
 use std::rc::Rc;
 
 use anydb_base::{
-  AuthCredential, EngineKind, KeyspaceId, RoleId, RoleScope, TenantId, TimeoutCeiling, Tso,
+  AuthCredential, EngineKind, KeyspaceId, OrgId, RoleId, RoleScope, TimeoutCeiling, Tso,
 };
 use anydb_kv::KeyspaceCodec;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_tenant::{
-  AclRecord, EnabledEngineSet, EngineAllocation, TenantMeta, TenantRole, TenantSnapshot,
-  TiKvTenantStore,
+use anydb_org::{
+  AclRecord, EnabledEngineSet, EngineAllocation, OrgMeta, OrgRole, OrgSnapshot, TiKvOrgStore,
 };
 
-/// Builds a plane seeded with `tenant` and a `default` Valkey role.
+/// Builds a plane seeded with `org` and a `default` Valkey role.
 ///
 /// This in-memory snapshot exists only for the deterministic daemon and the
 /// multi-peer HA suites; a production listener loads `<prefix>_sys` instead.
 #[must_use]
 pub fn seeded_auth(
   cap: usize,
-  store: MockTenantStore,
-  tenant: &str,
+  store: MockOrgStore,
+  org: &str,
   password: Option<&str>,
   cluster_node_id: u32,
   core_id: u32,
 ) -> MockAuthPlane {
   let auth = ValkeyAuth::with_tikv_node(cap, store, cluster_node_id, core_id)
     .expect("auth plane")
-    .with_default_tenant(tenant.to_owned());
-  let tenant_id = TenantId::new(1);
+    .with_default_org(org.to_owned());
+  let org_id = OrgId::new(1);
   let mut enabled = EnabledEngineSet::NONE;
   enabled.insert(EngineKind::Valkey);
   let credential = match password {
@@ -36,25 +35,25 @@ pub fn seeded_auth(
     _ => AuthCredential::None,
   };
   auth
-    .install_snapshot(TenantSnapshot {
-      meta: TenantMeta {
-        tenant_id,
-        name: LocalHipStr::from(tenant.to_owned()),
+    .install_snapshot(OrgSnapshot {
+      meta: OrgMeta {
+        org_id,
+        name: LocalHipStr::from(org.to_owned()),
         timeout_ceiling: TimeoutCeiling::default(),
         max_conn: 0,
         require_tls: false,
         enabled_engine_set: enabled,
       },
       commit_ts: Tso::ZERO,
-      allocation_li: vec![EngineAllocation::new(tenant_id, EngineKind::Valkey, 1, 0)],
-      role_li: vec![TenantRole {
+      allocation_li: vec![EngineAllocation::new(org_id, EngineKind::Valkey, 1, 0)],
+      role_li: vec![OrgRole {
         user_id: None,
-        tenant_id,
+        org_id,
         engine: EngineKind::Valkey,
         role_id: RoleId::new(1),
         pg_oid: 10,
         name: LocalHipStr::from("default"),
-        scope: RoleScope::TenantAdmin,
+        scope: RoleScope::OrgAdmin,
         allowed_db_id: None,
         can_create_db: false,
         can_create_role: false,
@@ -73,7 +72,7 @@ pub fn seeded_auth(
   auth
 }
 use anydb_valkey_server::{
-  NoopWake, ValkeyAuth, ValkeyAuthPlane, ValkeyBackend, ValkeyServer, ValkeyTenantStore, sha256,
+  NoopWake, ValkeyAuth, ValkeyAuthPlane, ValkeyBackend, ValkeyOrgStore, ValkeyServer, sha256,
 };
 use anydb_valkey_store::{STRING_CHUNK_BYTES, ValkeyKeyspace};
 use hipstr::LocalHipStr;
@@ -83,8 +82,8 @@ const FIXTURE_NODE_ID: u32 = 1;
 /// Worker core identifier of the fixture auth plane.
 const FIXTURE_CORE_ID: u32 = 0;
 
-/// Tenant control-plane store bound to the simulator client.
-pub type MockTenantStore = ValkeyTenantStore<MockTiKvClient>;
+/// Org control-plane store bound to the simulator client.
+pub type MockOrgStore = ValkeyOrgStore<MockTiKvClient>;
 
 /// Login plane bound to the simulator client.
 pub type MockAuthPlane = ValkeyAuthPlane<MockTiKvClient>;
@@ -92,22 +91,22 @@ pub type MockAuthPlane = ValkeyAuthPlane<MockTiKvClient>;
 /// Server over the simulator client and mock keyspace PD.
 pub type MockServer = ValkeyServer<MockTiKvClient, NoopWake, MockCluster>;
 
-/// Builds one mock-backed tenant control-plane store.
+/// Builds one mock-backed org control-plane store.
 #[must_use]
-pub fn tenant_store() -> MockTenantStore {
+pub fn org_store() -> MockOrgStore {
   let cluster = MockCluster::new();
   let raw = cluster.add_keyspace("valkey").id.unwrap_or(1).max(1);
   let keyspace_id = KeyspaceId::new(raw.min(0x00FF_FFFF)).unwrap_or_default();
-  TiKvTenantStore::new(MockTiKvClient::new(
+  TiKvOrgStore::new(MockTiKvClient::new(
     cluster,
     KeyspaceCodec::new(keyspace_id, "valkey"),
   ))
 }
 
-/// Builds one auth plane over a fresh mock tenant store.
+/// Builds one auth plane over a fresh mock org store.
 #[must_use]
 pub fn auth_plane(cap: usize) -> MockAuthPlane {
-  ValkeyAuth::with_tikv_node(cap, tenant_store(), FIXTURE_NODE_ID, FIXTURE_CORE_ID)
+  ValkeyAuth::with_tikv_node(cap, org_store(), FIXTURE_NODE_ID, FIXTURE_CORE_ID)
     .expect("auth plane")
 }
 
@@ -170,7 +169,7 @@ pub fn server_with_store() -> MockServer {
   let cluster = super::cluster::new_cluster();
   let auth = ValkeyAuth::with_tikv_node(
     8,
-    super::cluster::tenant_store(&cluster, "valkey"),
+    super::cluster::org_store(&cluster, "valkey"),
     FIXTURE_NODE_ID,
     FIXTURE_CORE_ID,
   )
@@ -178,16 +177,16 @@ pub fn server_with_store() -> MockServer {
   super::cluster::attach(&cluster, Rc::new(auth), "valkey")
 }
 
-/// Routing tenant of the fixture catalog.
-pub const TENANT: &str = "acme";
+/// Routing org of the fixture catalog.
+pub const ORG: &str = "acme";
 /// Login role of the fixture catalog.
 pub const USER: &str = "alice";
 /// Default role of the fixture catalog.
 pub const DEFAULT_USER: &str = "default";
 /// Plain password behind every verifier.
 pub const PASSWORD: &str = "secret";
-/// Tenant identifier of the fixture catalog.
-pub const TENANT_ID: u64 = 7;
+/// Org identifier of the fixture catalog.
+pub const ORG_ID: u64 = 7;
 /// Role identifier of the named account.
 pub const ROLE_ID: u64 = 11;
 /// Role identifier of the default account.
@@ -199,16 +198,16 @@ pub fn credential() -> AuthCredential {
   AuthCredential::ValkeySha256(sha256(PASSWORD.as_bytes()))
 }
 
-/// Builds one tenant snapshot with the given ACL clauses on [`USER`].
+/// Builds one org snapshot with the given ACL clauses on [`USER`].
 #[must_use]
-pub fn snapshot(acl_li: &[&str]) -> TenantSnapshot {
-  let tenant_id = TenantId::new(TENANT_ID);
+pub fn snapshot(acl_li: &[&str]) -> OrgSnapshot {
+  let org_id = OrgId::new(ORG_ID);
   let mut enabled = EnabledEngineSet::NONE;
   enabled.insert(EngineKind::Valkey);
   let acl_record_li = acl_li
     .iter()
     .map(|pattern| AclRecord {
-      tenant_id,
+      org_id,
       engine: EngineKind::Valkey,
       role_id: RoleId::new(ROLE_ID),
       pattern: LocalHipStr::from((*pattern).to_owned()),
@@ -216,43 +215,43 @@ pub fn snapshot(acl_li: &[&str]) -> TenantSnapshot {
       credential: AuthCredential::None,
     })
     .collect();
-  TenantSnapshot {
-    meta: TenantMeta {
-      tenant_id,
-      name: LocalHipStr::from(TENANT),
+  OrgSnapshot {
+    meta: OrgMeta {
+      org_id,
+      name: LocalHipStr::from(ORG),
       timeout_ceiling: TimeoutCeiling::default(),
       max_conn: 0,
       require_tls: false,
       enabled_engine_set: enabled,
     },
     commit_ts: Tso::ZERO,
-    allocation_li: vec![EngineAllocation::new(tenant_id, EngineKind::Valkey, 1, 0)],
+    allocation_li: vec![EngineAllocation::new(org_id, EngineKind::Valkey, 1, 0)],
     role_li: vec![
-      role(tenant_id, RoleId::new(ROLE_ID), USER),
-      role(tenant_id, RoleId::new(DEFAULT_ROLE_ID), DEFAULT_USER),
+      role(org_id, RoleId::new(ROLE_ID), USER),
+      role(org_id, RoleId::new(DEFAULT_ROLE_ID), DEFAULT_USER),
     ],
     acl_li: acl_record_li,
     binding_li: Vec::new(),
   }
 }
 
-/// Builds one tenant snapshot holding a single named login role.
+/// Builds one org snapshot holding a single named login role.
 #[must_use]
-pub fn tenant_snapshot(
-  tenant: &str,
-  tenant_id_raw: u64,
+pub fn org_snapshot(
+  org: &str,
+  org_id_raw: u64,
   role_id_raw: u64,
   user: &str,
   acl_li: &[&str],
-) -> TenantSnapshot {
-  let tenant_id = TenantId::new(tenant_id_raw);
+) -> OrgSnapshot {
+  let org_id = OrgId::new(org_id_raw);
   let role_id = RoleId::new(role_id_raw);
   let mut enabled = EnabledEngineSet::NONE;
   enabled.insert(EngineKind::Valkey);
   let acl_record_li = acl_li
     .iter()
     .map(|pattern| AclRecord {
-      tenant_id,
+      org_id,
       engine: EngineKind::Valkey,
       role_id,
       pattern: LocalHipStr::from((*pattern).to_owned()),
@@ -260,41 +259,41 @@ pub fn tenant_snapshot(
       credential: AuthCredential::None,
     })
     .collect();
-  TenantSnapshot {
-    meta: TenantMeta {
-      tenant_id,
-      name: LocalHipStr::from(tenant.to_owned()),
+  OrgSnapshot {
+    meta: OrgMeta {
+      org_id,
+      name: LocalHipStr::from(org.to_owned()),
       timeout_ceiling: TimeoutCeiling::default(),
       max_conn: 0,
       require_tls: false,
       enabled_engine_set: enabled,
     },
     commit_ts: Tso::ZERO,
-    allocation_li: vec![EngineAllocation::new(tenant_id, EngineKind::Valkey, 1, 0)],
-    role_li: vec![role(tenant_id, role_id, user)],
+    allocation_li: vec![EngineAllocation::new(org_id, EngineKind::Valkey, 1, 0)],
+    role_li: vec![role(org_id, role_id, user)],
     acl_li: acl_record_li,
     binding_li: Vec::new(),
   }
 }
 
-/// Builds a local auth plane with two tenants sharing one verifier.
+/// Builds a local auth plane with two orgs sharing one verifier.
 #[must_use]
-pub fn auth_two_tenant() -> MockAuthPlane {
-  let auth = auth_plane(8).with_default_tenant(TENANT);
+pub fn auth_two_org() -> MockAuthPlane {
+  let auth = auth_plane(8).with_default_org(ORG);
   auth
-    .install_snapshot(tenant_snapshot(TENANT, TENANT_ID, ROLE_ID, USER, &[]))
+    .install_snapshot(org_snapshot(ORG, ORG_ID, ROLE_ID, USER, &[]))
     .expect("valid ACL snapshot");
   auth
-    .install_snapshot(tenant_snapshot("globex", 8, 21, "bob", &[]))
+    .install_snapshot(org_snapshot("globex", 8, 21, "bob", &[]))
     .expect("valid ACL snapshot");
   auth
 }
 
 /// Builds one login role with the shared verifier.
-fn role(tenant_id: TenantId, role_id: RoleId, name: &str) -> TenantRole {
-  TenantRole {
+fn role(org_id: OrgId, role_id: RoleId, name: &str) -> OrgRole {
+  OrgRole {
     user_id: None,
-    tenant_id,
+    org_id,
     role_id,
     engine: EngineKind::Valkey,
     pg_oid: 0,
@@ -319,10 +318,10 @@ pub fn auth(acl_li: &[&str]) -> MockAuthPlane {
   auth_with_limit(acl_li, 0)
 }
 
-/// Builds a local auth plane whose tenant caps its connection count.
+/// Builds a local auth plane whose org caps its connection count.
 #[must_use]
 pub fn auth_with_limit(acl_li: &[&str], max_conn: u32) -> MockAuthPlane {
-  let auth = auth_plane(8).with_default_tenant(TENANT);
+  let auth = auth_plane(8).with_default_org(ORG);
   let mut snapshot = snapshot(acl_li);
   snapshot.meta.max_conn = max_conn;
   auth.install_snapshot(snapshot).expect("valid ACL snapshot");

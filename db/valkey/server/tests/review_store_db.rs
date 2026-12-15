@@ -9,7 +9,7 @@ use anydb_valkey_server::{SessionControl, ValkeySession};
 use anydb_valkey_store::ValkeyKeyspace;
 use hio_buf::LocalBufMut;
 use hio_sync::AbortSource;
-use support::snapshot::{DEFAULT_USER, MockAuthPlane, MockServer, TENANT, snapshot};
+use support::snapshot::{DEFAULT_USER, MockAuthPlane, MockServer, ORG, snapshot};
 
 fn mock_server() -> MockServer {
   let cluster = MockCluster::new();
@@ -20,7 +20,7 @@ fn mock_server() -> MockServer {
 }
 
 fn auth_default_nopass() -> MockAuthPlane {
-  let auth = support::snapshot::auth_plane(8).with_default_tenant(TENANT);
+  let auth = support::snapshot::auth_plane(8).with_default_org(ORG);
   let mut snap = snapshot(&[]);
   if let Some(role) = snap
     .role_li
@@ -224,7 +224,7 @@ async fn flushall_requires_an_unrestricted_database_scope() {
   );
 
   // A user pinned to db 0 is equally restricted: `FLUSHALL` spans every
-  // logical database of the tenant, not only the selected one.
+  // logical database of the org, not only the selected one.
   assert_eq!(
     run_cmd(
       &server,

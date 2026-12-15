@@ -8,7 +8,7 @@ use std::{
 };
 
 use anydb_autoid::{AutoIdCfg, BoundedAutoIdCache, TiKvAutoIdStore};
-use anydb_base::{DatabaseId, IndexId, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, IndexId, OrgId, TimeoutBudget};
 use anydb_fts::{
   Error as GinError, KvPair,
   codec::DeltaChunk,
@@ -151,7 +151,7 @@ impl GinStore for ProbeStore<'_> {
 /// One write context at an explicit PD TSO millisecond.
 fn write_at(now_ms: u64) -> GinWriteKey {
   GinWriteKey::new(
-    GinDocKey::new(TenantId(1), DatabaseId(1)),
+    GinDocKey::new(OrgId(1), DatabaseId(1)),
     now_ms,
     TimeoutBudget::empty(),
   )

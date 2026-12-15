@@ -9,7 +9,7 @@ use anydb_oracle_sysview::{
 };
 use anydb_sql_dialect::{
   BILLING_VIEW_BEGIN, BILLING_VIEW_END, SysViewProviderSpi, is_billing_view_id,
-  is_readonly_system_id, is_tenant_scope_view_id,
+  is_org_scope_view_id, is_readonly_system_id,
 };
 use anydb_usage::{SYS_USAGE_ENGINE_DAILY, SYS_USAGE_ENGINE_HOURLY};
 
@@ -49,8 +49,8 @@ fn dual_is_a_synthesized_system_table() {
 fn billing_range_and_readonly_range_do_not_overlap() {
   assert!(OracleSysView::is_billing_view(BILLING_VIEW_BEGIN));
   assert!(!OracleSysView::is_billing_view(BILLING_VIEW_END + 1));
-  assert!(OracleSysView::is_tenant_scope_view(BILLING_VIEW_BEGIN));
-  assert!(!OracleSysView::is_tenant_scope_view(BILLING_VIEW_END));
+  assert!(OracleSysView::is_org_scope_view(BILLING_VIEW_BEGIN));
+  assert!(!OracleSysView::is_org_scope_view(BILLING_VIEW_END));
   assert!(OracleSysView::is_readonly_system_id(1));
   assert!(!OracleSysView::is_readonly_system_id(0));
   assert!(!OracleSysView::is_typeof_fn("typeof"));
@@ -66,8 +66,8 @@ fn billing_range_delegates_to_the_shared_dialect_range() {
   ] {
     assert_eq!(OracleSysView::is_billing_view(id), is_billing_view_id(id));
     assert_eq!(
-      OracleSysView::is_tenant_scope_view(id),
-      is_tenant_scope_view_id(id)
+      OracleSysView::is_org_scope_view(id),
+      is_org_scope_view_id(id)
     );
     assert_eq!(
       OracleSysView::is_readonly_system_id(id),
@@ -87,8 +87,8 @@ fn dictionary_ids_stay_outside_the_shared_metering_range() {
       "{name} entered the metering range"
     );
     assert!(
-      !OracleSysView::is_tenant_scope_view(id),
-      "{name} entered the tenant metering range"
+      !OracleSysView::is_org_scope_view(id),
+      "{name} entered the org metering range"
     );
     assert!(
       !OracleSysView::is_readonly_system_id(id),

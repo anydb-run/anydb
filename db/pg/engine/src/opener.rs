@@ -90,7 +90,7 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B> + 'static, G: GcPd + 'static> TikvO
       .engine
       .validate_session_access(auth, true, TimeoutBudget::empty())
       .await?;
-    let cfg = ReplConfig::new(auth.tenant_id, auth.db_id, auth.db_name.as_str());
+    let cfg = ReplConfig::new(auth.org_id, auth.db_id, auth.db_name.as_str());
     // The feed itself parks until a change arrives, so the idle window only
     // bounds how long one `poll` waits before returning a keepalive batch. Waking
     // at the keepalive cadence instead of a fixed 10ms tick removes the busy
@@ -98,7 +98,7 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B> + 'static, G: GcPd + 'static> TikvO
     let idle = Duration::from_millis((cfg.lease_ttl_ms / 3).max(1));
     let backend = self
       .engine
-      .repl_backend_with::<S, G>(auth.tenant_id.get(), auth.db_id.get(), Rc::clone(&self.gc))
+      .repl_backend_with::<S, G>(auth.org_id.get(), auth.db_id.get(), Rc::clone(&self.gc))
       .with_idle_poll(idle);
     Ok(PgReplService::new(backend, cfg))
   }

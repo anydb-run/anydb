@@ -6,7 +6,7 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{DatabaseId, LeaseOwnerId, NodeId, TenantId, TimeoutBudget, Tso};
+use anydb_base::{DatabaseId, LeaseOwnerId, NodeId, OrgId, TimeoutBudget, Tso};
 use anydb_catalog::{Catalog, NodeLease, node_lease_key};
 use anydb_cdc::CdcChange;
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, SchemaEpoch};
@@ -92,7 +92,7 @@ fn node_lease_event_wakes_the_schema_barrier() -> TestResult {
     let abort = abort_token();
     let budget = TimeoutBudget::new(Some(Instant::now() + Duration::from_secs(5)), None, None);
     let fence = SchemaEpoch {
-      tenant_id: TenantId::new(1),
+      org_id: OrgId::new(1),
       db_id: DatabaseId::new(2),
       epoch: 5,
     };
@@ -125,7 +125,7 @@ fn lease_of(node: u64, applied_schema_ver: u64, expire_ts_ms: u64) -> Result<Nod
 
 fn barrier_fence(epoch: u64) -> SchemaEpoch {
   SchemaEpoch {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(2),
     epoch,
   }

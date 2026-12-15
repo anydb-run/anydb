@@ -7,7 +7,7 @@ mod subscribe;
 use core::{cell::RefCell, result::Result, time::Duration};
 use std::{rc::Rc, str::from_utf8};
 
-use anydb_base::{ColId, DatabaseId, OwnedDatum, TenantId};
+use anydb_base::{ColId, DatabaseId, OrgId, OwnedDatum};
 use anydb_catalog::{GeneratedKind, TableMeta};
 use anydb_engine_spi::SessionIdentity;
 use anydb_exec::AutoIdCache;
@@ -28,7 +28,7 @@ use ihash::HashMap;
 use log::{debug, warn};
 
 use crate::{
-  engine::{EngineCtx, SubscriptionEntry, TenantCatalog},
+  engine::{EngineCtx, OrgCatalog, SubscriptionEntry},
   sql::{
     dml_host::{coerce_for_column, col_pos_map, remap_row_if_needed},
     exec_bridge::{encode_pk_handle, handle_col, pk_col_li},

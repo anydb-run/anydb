@@ -21,7 +21,7 @@ anydb's PostgreSQL 19 session state machine: authentication and login, SQL and r
 
 ## What problem does this solve?
 
-`pg/net` handles only byte I/O and TLS handshakes, while the engine exposes only SQL and replication interfaces. Between them lies a protocol state machine that this crate supplies: it parses `StartupMessage` into a login request, routes it through the tenant to complete SCRAM-SHA-256 authentication, and then dispatches subsequent packets to `SqlSessionSpi` or `ReplHandlerSpi` based on syntax.
+`pg/net` handles only byte I/O and TLS handshakes, while the engine exposes only SQL and replication interfaces. Between them lies a protocol state machine that this crate supplies: it parses `StartupMessage` into a login request, routes it through the org to complete SCRAM-SHA-256 authentication, and then dispatches subsequent packets to `SqlSessionSpi` or `ReplHandlerSpi` based on syntax.
 
 A session always stays on the `hio` core that accepted the connection. At runtime there are no cross-core locks, atomic counters, or shared session state; idle connections retain neither tasks nor timers.
 
@@ -31,7 +31,7 @@ A session always stays on the `hio` core that accepted the connection. At runtim
 pg/net Listener
       |
       v
-  pg/server  -- EngineAuthSpi --> tenant, database, and role metadata
+  pg/server  -- EngineAuthSpi --> org, database, and role metadata
       |
       +-- SqlSessionSpi      simple queries, extended queries, execution, and rollback
       +-- ReplHandlerSpi     replication=database commands and CopyBoth streams
@@ -63,7 +63,7 @@ where
 {
   let cfg = ServerCfg {
     tls_mode: TlsMode::Allow,
-    default_tenant: Some("acme".into()),
+    default_org: Some("acme".into()),
     ..ServerCfg::default()
   };
   let net = cfg.listener_cfg(anydb_pg_net::NetCfg::default());
@@ -77,20 +77,20 @@ where
 
 ## Startup and login
 
-`StartupMessage` supports `user`, `database`, `options`, `tenant`, and `replication=database`.
+`StartupMessage` supports `user`, `database`, `options`, `org`, and `replication=database`.
 
 The major version must be 3; if the minor version exceeds 3.2, it falls back to 3.2 and first sends `NegotiateProtocolVersion`. Unknown startup parameters beginning with `_pq_.` are also reported through this message, allowing clients to determine which protocol extensions were not accepted.
 
-Tenant sources are resolved in priority order:
+Org sources are resolved in priority order:
 
-1. `<tenant>.domain` from TLS SNI;
-2. `options -c tenant=...` or `-c anydb.tenant=...`;
-3. A composite role name `<role>@<tenant>`;
-4. The default tenant configured for single-tenant or embedded deployments.
+1. `<org>.domain` from TLS SNI;
+2. `options -c org=...` or `-c anydb.org=...`;
+3. A composite role name `<role>@<org>`;
+4. The default org configured for single-org or embedded deployments.
 
-`EngineAuthSpi` returns the tenant-isolated role, database, and timeout limits by `(tenant_id, name)`. It then validates `min_nonzero(tenant.max_conn, database.max_conn, role.conn_limit)` and returns `53300` if the limit is exceeded.
+`EngineAuthSpi` returns the org-isolated role, database, and timeout limits by `(org_id, name)`. It then validates `min_nonzero(org.max_conn, database.max_conn, role.conn_limit)` and returns `53300` if the limit is exceeded.
 
-Authentication always uses SCRAM-SHA-256, with the verifier taken from the role's `TenantRole.credential`. If the role's `rolvaliduntil` (`TenantRole.valid_until_us`) has expired, the connection is also rejected with `28P01`; clients cannot distinguish this from an incorrect password. On success, the server sends, in PG 19 order, `server_version=19.0`, `server_version_num=190000`, the encoding, `DateStyle`, `TimeZone`, `integer_datetimes`, `standard_conforming_strings`, and `is_superuser`, followed by `BackendKeyData` and the first `ReadyForQuery`.
+Authentication always uses SCRAM-SHA-256, with the verifier taken from the role's `OrgRole.credential`. If the role's `rolvaliduntil` (`OrgRole.valid_until_us`) has expired, the connection is also rejected with `28P01`; clients cannot distinguish this from an incorrect password. On success, the server sends, in PG 19 order, `server_version=19.0`, `server_version_num=190000`, the encoding, `DateStyle`, `TimeZone`, `integer_datetimes`, `standard_conforming_strings`, and `is_superuser`, followed by `BackendKeyData` and the first `ReadyForQuery`.
 
 `SessionIdentity` is written once during authentication and shared between active and parked sessions as an `Rc<SessionIdentity>`. The database name it contains is a bare name, matching `pg_database.datname` in the catalog.
 
@@ -110,7 +110,7 @@ The stream returned by `START_REPLICATION` is encoded as `CopyBothResponse`, `Co
 
 ## Timeout
 
-All five GUCs are computed by `EffectiveTimeout::resolve(session, tenant, database, role)`, with each layer taking the minimum non-zero value. `0` merely indicates that the layer has no setting; it cannot disable the upper-layer limit. There is no global runtime hard ceiling.
+All five GUCs are computed by `EffectiveTimeout::resolve(session, org, database, role)`, with each layer taking the minimum non-zero value. `0` merely indicates that the layer has no setting; it cannot disable the upper-layer limit. There is no global runtime hard ceiling.
 
 | GUC | SQLSTATE | Level |
 | --- | --- | --- |
@@ -122,7 +122,7 @@ All five GUCs are computed by `EffectiveTimeout::resolve(session, tenant, databa
 
 Timeouts, cancellations, and disconnections all trigger `AbortToken` first, then invoke `abort_and_rollback()` to release pessimistic locks and uncommitted transactions.
 
-Limits for tenant, database, and role are written into the immutable `SessionIdentity` at login; after each `SET`, values are re-resolved against these limits. An authenticated connection must log in again to detect post-hoc downward adjustments to metadata limits.
+Limits for org, database, and role are written into the immutable `SessionIdentity` at login; after each `SET`, values are re-resolved against these limits. An authenticated connection must log in again to detect post-hoc downward adjustments to metadata limits.
 
 The session also exposes `anydb.on_conflict_defer_autoid` (default `on`), answered directly by `SET`, `SHOW`, and `RESET`.
 
@@ -148,18 +148,18 @@ Idle connections do not retain a `CancelRegistry` entry; they keep only a parked
 
 - `Disabled`: no certificate; `SSLRequest` is answered with `N`, plaintext is accepted.
 - `Allow`: the same listener accepts both plaintext and TLS, supporting PG 17's direct-TLS `0x16` start byte and kernel TLS offloading.
-- `Require`: a plaintext startup is rejected with `28000`; a tenant's `require_tls` also returns `28000`.
+- `Require`: a plaintext startup is rejected with `28000`; an org's `require_tls` also returns `28000`.
 
-SNI is passed in by the transport integration layer at `serve_conn` time. The current `pg/net` listener does not expose SNI; production entry points route via the default tenant or `options`/composite role names; tests pass SNI directly to override priority.
+SNI is passed in by the transport integration layer at `serve_conn` time. The current `pg/net` listener does not expose SNI; production entry points route via the default org or `options`/composite role names; tests pass SNI directly to override priority.
 
 ## Tests
 
 Integration tests use real loopback TCP and TLS connections and implement mock executors for three SPIs:
 
-- startup, parameter bursts, `user@tenant`, `options`, SNI, SCRAM, and `28P01`;
+- startup, parameter bursts, `user@org`, `options`, SNI, SCRAM, and `28P01`;
 - multi-statement stop-on-error, full `ErrorResponse` fields, extended-query `'E'` state with `Sync` recovery, `PortalSuspended`;
 - interleaving SQL and replication commands on the same `replication=database` connection;
-- all five timeouts, tenant limits and zero-value bypass, FATAL close;
+- all five timeouts, org limits and zero-value bypass, FATAL close;
 - both active and parked paths for `CancelRequest`, wrong key, protocols 3.0 and 3.2;
 - parking and reclaim in `IdleTcpSet`, GUC and prepared-statement restoration, deep-sleep page serialization;
 - TLS upgrade, direct TLS, and `Disabled` answering `N`.

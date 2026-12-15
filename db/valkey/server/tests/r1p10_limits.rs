@@ -6,14 +6,14 @@ mod support;
 
 use std::{net::SocketAddr, rc::Rc, time::Instant};
 
-use anydb_base::{TenantId, TimeoutBudget, Tso};
+use anydb_base::{OrgId, TimeoutBudget, Tso};
 use anydb_cdc::CdcChange;
 use anydb_engine_spi::{CdcOrigin, ChangeOp};
 use anydb_kv::{KvClient, ReadMode, ScanReq};
 use anydb_kv_mock::{MockCluster, MockTiKvClient, PairLi};
 use anydb_valkey_proto::{RespFrame, RespVersion};
 use anydb_valkey_server::{SessionControl, ValkeySession};
-use anydb_valkey_store::{GcTask, PhysDb, ValkeyKeyspace, gc_key, gc_tenant_range};
+use anydb_valkey_store::{GcTask, PhysDb, ValkeyKeyspace, gc_key, gc_org_range};
 use hio::{current_net_core, tcp::TcpStream};
 use hio_buf::LocalBufMut;
 use hio_sync::AbortSource;
@@ -93,22 +93,22 @@ fn acl_rejects_a_non_utf8_host_pattern() {
 }
 
 #[test]
-fn global_gc_reclaims_a_tenant_this_core_never_cached() {
+fn global_gc_reclaims_a_org_this_core_never_cached() {
   let cluster = cluster::new_cluster();
   let codec = cluster.codec("valkey").expect("valkey keyspace");
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
-  // A tenant this core never authenticated. Its queued task uses an enqueue
+  // An org this core never authenticated. Its queued task uses an enqueue
   // stamp old enough that the drain's grace window has already elapsed.
-  let tenant_id = TenantId::new(77);
-  let task = GcTask::new(tenant_id, PhysDb::identity(0), 5, 0);
-  let key = keyspace.pack(&gc_key(tenant_id, PhysDb::identity(0), 0, 5));
+  let org_id = OrgId::new(77);
+  let task = GcTask::new(org_id, PhysDb::identity(0), 5, 0);
+  let key = keyspace.pack(&gc_key(org_id, PhysDb::identity(0), 0, 5));
   let ts = cluster.tso_one();
   cluster.commit_write(vec![(key, Some(task.encode().to_vec()))], ts, ts, 0);
-  assert_eq!(scan_gc(&cluster, TenantId::new(77)).len(), 1);
+  assert_eq!(scan_gc(&cluster, OrgId::new(77)).len(), 1);
 
   let auth = snapshot::seeded_auth(
     8,
-    cluster::tenant_store(&cluster, "valkey"),
+    cluster::org_store(&cluster, "valkey"),
     "default",
     None,
     1,
@@ -116,12 +116,12 @@ fn global_gc_reclaims_a_tenant_this_core_never_cached() {
   );
   let server = cluster::attach(&cluster, Rc::new(auth), "valkey");
   assert_eq!(block_on(server.drain_all_gc(16)), 0);
-  assert!(scan_gc(&cluster, TenantId::new(77)).is_empty());
+  assert!(scan_gc(&cluster, OrgId::new(77)).is_empty());
 }
 
-fn scan_gc(cluster: &MockCluster, tenant_id: TenantId) -> PairLi {
+fn scan_gc(cluster: &MockCluster, org_id: OrgId) -> PairLi {
   let client = cluster::data_client(cluster, "valkey");
-  let (begin, end) = gc_tenant_range(tenant_id);
+  let (begin, end) = gc_org_range(org_id);
   scan(&client, begin, end, "r1p10_gc")
 }
 

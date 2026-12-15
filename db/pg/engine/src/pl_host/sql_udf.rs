@@ -17,6 +17,7 @@ use anydb_exec::{
 };
 use anydb_expr::ExprId;
 use anydb_kv::{KvClient, TiKvClient};
+use anydb_org::OrgRole;
 use anydb_pg_binder::bind_sql;
 use anydb_plan::{AggFunc, PlanId, PlanIr, PlanNode, PlanRef, RoleContext, TableFunc};
 use anydb_plugin_spi::{
@@ -24,7 +25,6 @@ use anydb_plugin_spi::{
 };
 use anydb_sql_dialect::PgDialect;
 use anydb_sysview::SequenceState;
-use anydb_tenant::TenantRole;
 use hio_sync::AbortToken;
 use ihash::HashMap;
 
@@ -164,14 +164,14 @@ impl<B: KvClient> SqlUdfEval<B> {
       backend_pid,
       abort: abort.clone(),
     };
-    let snapshot = engine.cached_tenant_snapshot(auth.tenant_id);
-    let role_li: &[TenantRole] = snapshot
+    let snapshot = engine.cached_org_snapshot(auth.org_id);
+    let role_li: &[OrgRole] = snapshot
       .as_deref()
       .map_or(catalog.role_li.as_slice(), |snapshot| {
         snapshot.role_li.as_slice()
       });
     let mut def_map = HashMap::default();
-    let tier2_li = engine.tier2.sql_function_li(auth.tenant_id, auth.db_id);
+    let tier2_li = engine.tier2.sql_function_li(auth.org_id, auth.db_id);
     for routine in &tier2_li {
       let sig_text = routine.sig_text();
       let key = routine.runtime_key();
@@ -181,7 +181,7 @@ impl<B: KvClient> SqlUdfEval<B> {
       let (owner, definer_error) = if routine.security_definer {
         let owner_id = engine
           .tier2
-          .routine_owner_of(auth.tenant_id, auth.db_id, &sig_text);
+          .routine_owner_of(auth.org_id, auth.db_id, &sig_text);
         let role = owner_id.and_then(|owner_id| {
           role_li
             .iter()

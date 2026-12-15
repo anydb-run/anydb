@@ -1,10 +1,10 @@
 //! Cluster-global schema epoch publish: the same-number rejection, the single
-//! sequence across tenants and the upgrade floor scan.
+//! sequence across orgs and the upgrade floor scan.
 
 use core::fmt;
 use std::io::Error as IoError;
 
-use anydb_base::{DatabaseId, SchemaId, TableId, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, TimeoutBudget};
 use anydb_catalog::{
   Catalog, Error as CatalogError, SchemaDiffKind, SchemaPublishReq, SchemaVer, SchemaVerState,
   commit_mutation_li_at, is_cas_conflict, schema_epoch_floor, schema_epoch_key, schema_publish_li,
@@ -14,13 +14,13 @@ use anydb_kv::{KvClient, KvError};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use hio::MockRuntime;
 
-/// Tenant of the first fixture writer.
-const TENANT_A: u64 = 1;
-/// Tenant of the second fixture writer.
-const TENANT_B: u64 = 2;
-/// Database of tenant A's fixture writer.
+/// Org of the first fixture writer.
+const ORG_A: u64 = 1;
+/// Org of the second fixture writer.
+const ORG_B: u64 = 2;
+/// Database of org A's fixture writer.
 const DB_A: u64 = 11;
-/// Database of tenant B's fixture writer.
+/// Database of org B's fixture writer.
 const DB_B: u64 = 22;
 /// Fixed schema and table identity of every fixture change.
 const SCHEMA: u64 = 3;
@@ -69,16 +69,16 @@ fn backend(cluster: &MockCluster) -> Result<MockTiKvClient, TestError> {
   ))
 }
 
-/// Builds one publish request for `(tenant, db)` at the given snapshot.
+/// Builds one publish request for `(org, db)` at the given snapshot.
 fn publish_req(
-  tenant: u64,
+  org: u64,
   db: u64,
   start_ts: u64,
   floor: u64,
   state: SchemaVerState,
 ) -> SchemaPublishReq {
   SchemaPublishReq {
-    tenant_id: TenantId::new(tenant),
+    org_id: OrgId::new(org),
     db_id: DatabaseId::new(db),
     schema_id: SchemaId::new(SCHEMA),
     table_id: TableId::new(TABLE),
@@ -133,21 +133,14 @@ fn schema_publish_li_rejects_same_epoch_write() -> TestResult {
 
     let ts = backend.tso().await?;
     let stale = SchemaVerState::decode(None, None)?;
-    let first = schema_publish_li(publish_req(TENANT_A, DB_A, ts, 0, stale))?;
+    let first = schema_publish_li(publish_req(ORG_A, DB_A, ts, 0, stale))?;
     assert_eq!(first.version, 1);
-    commit_publish(
-      &backend,
-      ts,
-      &first,
-      &schema_ver_key(TENANT_A, DB_A),
-      budget,
-    )
-    .await?;
+    commit_publish(&backend, ts, &first, &schema_ver_key(ORG_A, DB_A), budget).await?;
 
     // The replay plans the same number from the same stale snapshot, but the
     // diff row of that epoch already exists, so the commit must lose its
     // `NotExist` CAS instead of republishing the change.
-    let replay = schema_publish_li(publish_req(TENANT_A, DB_A, ts, 0, stale))?;
+    let replay = schema_publish_li(publish_req(ORG_A, DB_A, ts, 0, stale))?;
     assert_eq!(
       replay.version, first.version,
       "the same snapshot must plan the same epoch"
@@ -156,7 +149,7 @@ fn schema_publish_li_rejects_same_epoch_write() -> TestResult {
       &backend,
       ts,
       replay.mutation_li,
-      &schema_ver_key(TENANT_A, DB_A),
+      &schema_ver_key(ORG_A, DB_A),
       budget,
       "epoch_publish_test",
     )
@@ -173,7 +166,7 @@ fn schema_publish_li_rejects_same_epoch_write() -> TestResult {
     // of colliding with the rejected number.
     let ts = backend.tso().await?;
     let db_raw = catalog
-      .get_raw(&schema_ver_key(TENANT_A, DB_A), budget)
+      .get_raw(&schema_ver_key(ORG_A, DB_A), budget)
       .await?
       .ok_or("per-database row is missing")?;
     let epoch_raw = catalog
@@ -181,16 +174,9 @@ fn schema_publish_li_rejects_same_epoch_write() -> TestResult {
       .await?
       .ok_or("cluster epoch row is missing")?;
     let state = SchemaVerState::decode(Some(&db_raw), Some(&epoch_raw))?;
-    let second = schema_publish_li(publish_req(TENANT_A, DB_A, ts, 0, state))?;
+    let second = schema_publish_li(publish_req(ORG_A, DB_A, ts, 0, state))?;
     assert_eq!(second.version, 2);
-    commit_publish(
-      &backend,
-      ts,
-      &second,
-      &schema_ver_key(TENANT_A, DB_A),
-      budget,
-    )
-    .await?;
+    commit_publish(&backend, ts, &second, &schema_ver_key(ORG_A, DB_A), budget).await?;
     assert_eq!(
       ver_row(&catalog, &schema_epoch_key(), budget)
         .await?
@@ -202,7 +188,7 @@ fn schema_publish_li_rejects_same_epoch_write() -> TestResult {
 }
 
 #[test]
-fn one_sequence_orders_every_tenant() -> TestResult {
+fn one_sequence_orders_every_org() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -212,52 +198,38 @@ fn one_sequence_orders_every_tenant() -> TestResult {
 
     let ts = backend.tso().await?;
     let first = schema_publish_li(publish_req(
-      TENANT_A,
+      ORG_A,
       DB_A,
       ts,
       0,
       SchemaVerState::decode(None, None)?,
     ))?;
-    commit_publish(
-      &backend,
-      ts,
-      &first,
-      &schema_ver_key(TENANT_A, DB_A),
-      budget,
-    )
-    .await?;
+    commit_publish(&backend, ts, &first, &schema_ver_key(ORG_A, DB_A), budget).await?;
 
-    // Tenant B owns no version rows yet; only the cluster epoch row of tenant
+    // Org B owns no version rows yet; only the cluster epoch row of org
     // A's change is visible. Its first change must continue that sequence, so
-    // two tenants can never publish the same epoch number.
+    // two orgs can never publish the same epoch number.
     let ts = backend.tso().await?;
     let epoch_raw = catalog
       .get_raw(&schema_epoch_key(), budget)
       .await?
       .ok_or("cluster epoch row is missing")?;
     let state_b = SchemaVerState::decode(None, Some(&epoch_raw))?;
-    let second = schema_publish_li(publish_req(TENANT_B, DB_B, ts, 0, state_b))?;
+    let second = schema_publish_li(publish_req(ORG_B, DB_B, ts, 0, state_b))?;
     assert_eq!(
       second.version, 2,
-      "a second tenant must continue the cluster sequence"
+      "a second org must continue the cluster sequence"
     );
-    commit_publish(
-      &backend,
-      ts,
-      &second,
-      &schema_ver_key(TENANT_B, DB_B),
-      budget,
-    )
-    .await?;
+    commit_publish(&backend, ts, &second, &schema_ver_key(ORG_B, DB_B), budget).await?;
 
     assert_eq!(
-      ver_row(&catalog, &schema_ver_key(TENANT_A, DB_A), budget)
+      ver_row(&catalog, &schema_ver_key(ORG_A, DB_A), budget)
         .await?
         .version,
       1
     );
     assert_eq!(
-      ver_row(&catalog, &schema_ver_key(TENANT_B, DB_B), budget)
+      ver_row(&catalog, &schema_ver_key(ORG_B, DB_B), budget)
         .await?
         .version,
       2
@@ -273,7 +245,7 @@ fn one_sequence_orders_every_tenant() -> TestResult {
 }
 
 #[test]
-fn epoch_floor_scan_spans_every_tenant_and_skips_the_epoch_row() -> TestResult {
+fn epoch_floor_scan_spans_every_org_and_skips_the_epoch_row() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -281,12 +253,12 @@ fn epoch_floor_scan_spans_every_tenant_and_skips_the_epoch_row() -> TestResult {
     let catalog = Catalog::new(backend.clone())?;
     let budget = TimeoutBudget::empty();
 
-    // Legacy per-database rows of two tenants; the epoch row does not exist
+    // Legacy per-database rows of two orgs; the epoch row does not exist
     // yet, which is exactly the upgrade state the floor scan serves.
-    for (tenant, db, version) in [(TENANT_A, DB_A, 5_u64), (TENANT_B, DB_B, 9_u64)] {
+    for (org, db, version) in [(ORG_A, DB_A, 5_u64), (ORG_B, DB_B, 9_u64)] {
       catalog
         .put_raw(
-          &schema_ver_key(tenant, db),
+          &schema_ver_key(org, db),
           &SchemaVer {
             version,
             updated_ts_ms: 0,
@@ -300,7 +272,7 @@ fn epoch_floor_scan_spans_every_tenant_and_skips_the_epoch_row() -> TestResult {
     let floor = schema_epoch_floor(&backend, ts, budget, "epoch_publish_test".into()).await?;
     assert_eq!(
       floor, 9,
-      "the first global epoch must start above every legacy tenant number"
+      "the first global epoch must start above every legacy org number"
     );
 
     // The epoch row itself is never a database row, so a present epoch row

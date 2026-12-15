@@ -168,8 +168,8 @@ impl GinKeySpace {
 
   /// Builds one key space under an owner-supplied logical prefix.
   ///
-  /// A non-SQL engine (for example Valkey Search) passes `v{tenant}{db}V{ver}`
-  /// so its posting rows live in their own tenant/GC domain instead of
+  /// A non-SQL engine (for example Valkey Search) passes `v{org}{db}V{ver}`
+  /// so its posting rows live in their own org/GC domain instead of
   /// colliding with a SQL physical table id.
   pub fn with_prefix(cfg: GinConfig, prefix: impl Into<Vec<u8>>) -> Result<Self> {
     let prefix = prefix.into();

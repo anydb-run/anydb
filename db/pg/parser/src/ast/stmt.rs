@@ -63,8 +63,8 @@ pub enum Stmt<'a> {
   Explain(ExplainStmt),
   /// `DO`.
   Do(DoStmt),
-  /// `USE TENANT`.
-  UseTenant(UseTenantStmt),
+  /// `USE ORG`.
+  UseOrg(UseOrgStmt),
   /// `VACUUM`.
   Vacuum(VacuumStmt),
   /// `ANALYZE` or `ANALYSE`.
@@ -108,7 +108,7 @@ impl<'a> Stmt<'a> {
       Self::Reset(stmt) => stmt.span,
       Self::Explain(stmt) => stmt.span,
       Self::Do(stmt) => stmt.span,
-      Self::UseTenant(stmt) => stmt.span,
+      Self::UseOrg(stmt) => stmt.span,
       Self::Vacuum(stmt) => stmt.span,
       Self::Analyze(stmt) => stmt.span,
       Self::Call(stmt) => stmt.span,
@@ -454,10 +454,10 @@ pub struct DoStmt {
   pub span: Span,
 }
 
-/// `USE TENANT` statement.
+/// `USE ORG` statement.
 #[derive(Debug, Clone)]
-pub struct UseTenantStmt {
-  /// Tenant name.
+pub struct UseOrgStmt {
+  /// Org name.
   pub name: NodeList,
   /// Source span.
   pub span: Span,

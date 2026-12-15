@@ -5,7 +5,7 @@ mod support;
 
 use std::rc::Rc;
 
-use anydb::{AnyDbConfig, EmbedSqlSession, PgTenantAuth};
+use anydb::{AnyDbConfig, EmbedSqlSession, PgOrgAuth};
 use anydb_base::{EngineKind, TimeoutBudget, TimeoutCeiling};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_kv::KvClient;
@@ -33,8 +33,8 @@ async fn exec_all<B: KvClient>(
 }
 
 async fn login<B: KvClient>(
-  auth: &PgTenantAuth<B>,
-  tenant: &str,
+  auth: &PgOrgAuth<B>,
+  org: &str,
   role: &str,
   db: &str,
 ) -> Result<SessionIdentity, String> {
@@ -43,10 +43,10 @@ async fn login<B: KvClient>(
     engine: EngineKind::Pg,
     role_name: role,
     database_name: db,
-    tenant_hint: Some(tenant),
+    org_hint: Some(org),
     sni_host: None,
     is_tls: false,
-    default_tenant: Some(tenant),
+    default_org: Some(org),
   };
   auth
     .resolve_auth(&req, TimeoutBudget::empty(), &abort.token())
@@ -71,8 +71,8 @@ fn opener_fails_closed_for_db_access_allow_connections_repl_and_deleted_entities
       )
       .await
       .map_err(|e| e.to_string())?;
-    let auth = PgTenantAuth::new(Rc::clone(&engine), 0, Some("rev07f3e3_open"))
-      .map_err(|e| e.to_string())?;
+    let auth =
+      PgOrgAuth::new(Rc::clone(&engine), 0, Some("rev07f3e3_open")).map_err(|e| e.to_string())?;
     let admin_id = login(&auth, "rev07f3e3_open", "admin", "main_db").await?;
     let mut admin = EmbedSqlSession::new(Rc::clone(&engine), admin_id.clone());
 
@@ -155,7 +155,7 @@ fn opener_fails_closed_for_db_access_allow_connections_repl_and_deleted_entities
       .probe()
       .dir
       .borrow()
-      .database(admin_id.tenant_id, "db_closed")
+      .database(admin_id.org_id, "db_closed")
       .ok_or("db_closed missing")?;
     let closed_admin = SessionIdentity {
       db_id: db_closed_id,

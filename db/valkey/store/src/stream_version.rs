@@ -220,7 +220,7 @@ pub(crate) async fn scan_group_family<B: KvClient + 'static>(
   phys: PhysDb,
   version: u64,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-  let (begin, end) = group_range(store.tenant_id(), phys, version);
+  let (begin, end) = group_range(store.org_id(), phys, version);
   let mut cursor = begin;
   let mut out = Vec::new();
   loop {

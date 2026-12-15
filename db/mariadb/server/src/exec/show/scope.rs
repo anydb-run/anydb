@@ -28,7 +28,7 @@ pub(super) fn ensure_db_visible<B: KvClient>(
   let host = session.peer_host.as_deref().unwrap_or("%");
   let engine = session.engine()?;
   if engine.acl().has_priv(
-    session.identity.tenant_id,
+    session.identity.org_id,
     session.identity.role_name.as_str(),
     host,
     PrivTarget {
@@ -51,7 +51,7 @@ pub(super) fn ensure_db_visible<B: KvClient>(
   )))
 }
 
-/// Resolves the database named `name` inside the caller's tenant.
+/// Resolves the database named `name` inside the caller's org.
 pub(super) fn find_database<B: KvClient>(
   session: &MariaDbSession<B>,
   dir: &Directory,
@@ -60,9 +60,7 @@ pub(super) fn find_database<B: KvClient>(
   dir
     .database_li()
     .iter()
-    .find(|(tenant_id, database)| {
-      *tenant_id == session.identity.tenant_id && database.name.as_str() == name
-    })
+    .find(|(org_id, database)| *org_id == session.identity.org_id && database.name.as_str() == name)
     .map(|(_, database)| database.clone())
 }
 

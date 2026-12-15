@@ -2,7 +2,7 @@
 //!
 //! `CREATE USER`, `ALTER USER`, `DROP USER`, `GRANT`, `REVOKE` and
 //! `FLUSH PRIVILEGES` lower onto the shared DDL action set so the executor can
-//! enforce tenant-scoped privileges without a MariaDB-only IR variant.
+//! enforce org-scoped privileges without a MariaDB-only IR variant.
 
 use anydb_sql_ir::{
   DdlAction, DdlStmt, GrantScope, Ident, IrStmt, ObjectName, Result as IrResult, UserIdent,

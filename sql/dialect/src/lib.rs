@@ -28,8 +28,7 @@ pub use session::{
   VarValue,
 };
 pub use sysview::{
-  BILLING_VIEW_BEGIN, BILLING_VIEW_END, NoSysView, SYSTEM_ID_BEGIN, SYSTEM_ID_END,
-  SysViewProviderSpi, TENANT_VIEW_END, is_billing_view_id, is_readonly_system_id,
-  is_tenant_scope_view_id,
+  BILLING_VIEW_BEGIN, BILLING_VIEW_END, NoSysView, ORG_VIEW_END, SYSTEM_ID_BEGIN, SYSTEM_ID_END,
+  SysViewProviderSpi, is_billing_view_id, is_org_scope_view_id, is_readonly_system_id,
 };
 pub use trait_def::SqlDialect;

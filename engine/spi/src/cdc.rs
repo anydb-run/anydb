@@ -228,8 +228,8 @@ pub trait ReplSourceSpi {
 /// applier never parses or rewrites it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DdlStatement<'a> {
-  /// Tenant owning the target keyspace.
-  pub tenant_id: u64,
+  /// Org owning the target keyspace.
+  pub org_id: u64,
   /// Database owning the target keyspace.
   pub db_id: u64,
   /// Upstream commit position of the schema change.

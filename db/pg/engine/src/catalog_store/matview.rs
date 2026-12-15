@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use anydb_base::{DatabaseId, SchemaId, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, OrgId, SchemaId, TimeoutBudget};
 use anydb_catalog::{
   Catalog, MetaKind, MetaObject, ObjHeader, SchemaDiffKind, SchemaPublishReq, SchemaVerState,
   TableExtList, TableMeta, commit_mutation_li_at, db_key, gc_task_key, is_cas_conflict,
@@ -25,7 +25,7 @@ use crate::engine::ViewEntry;
 /// Target view and fencing parameters for one CAS refresh state transition.
 #[derive(Clone, Copy)]
 pub(crate) struct ViewRefreshFence {
-  pub tenant_id: TenantId,
+  pub org_id: OrgId,
   pub db_id: DatabaseId,
   pub schema_id: SchemaId,
   pub view_id: u32,
@@ -37,7 +37,7 @@ impl ViewRefreshFence {
   fn object_key(self) -> Vec<u8> {
     meta_object_key(
       MetaKind::View.table_id(),
-      self.tenant_id.get(),
+      self.org_id.get(),
       self.db_id.get(),
       self.schema_id.get(),
       u64::from(self.view_id),
@@ -47,7 +47,7 @@ impl ViewRefreshFence {
   fn meta_obj(self, entry: &ViewEntry) -> MetaObject {
     meta_obj(
       MetaKey {
-        tenant_id: self.tenant_id,
+        org_id: self.org_id,
         db_id: self.db_id,
         schema_id: self.schema_id,
         object_id: u64::from(self.view_id),
@@ -160,7 +160,7 @@ pub(crate) async fn finish_view_refresh<B: KvClient>(
     .push(MutationEntry::put(&view_key, &next_obj.encode()?).with_assertion(Assertion::Exist));
   for task in &mut task_li {
     task.drop_start_ts = start_ts;
-    let gc_key = gc_task_key(task.tenant_id, task.task_id);
+    let gc_key = gc_task_key(task.org_id, task.task_id);
     mutation_li
       .push(MutationEntry::put(&gc_key, &task.encode()?).with_assertion(Assertion::NotExist));
   }
@@ -277,14 +277,14 @@ pub(crate) async fn swap_matview_atomic<B: KvClient>(
   let backend = catalog.backend();
   let start_ts = backend.tso().await?;
   let view_key = fence.object_key();
-  let db_row_key = db_key(next_meta.tenant_id.get(), next_meta.db_id.get());
+  let db_row_key = db_key(next_meta.org_id.get(), next_meta.db_id.get());
   let table_key = obj_key(
-    next_meta.tenant_id.get(),
+    next_meta.org_id.get(),
     next_meta.db_id.get(),
     next_meta.schema_id.get(),
     next_meta.table_id.get(),
   );
-  let ver_key = schema_ver_key(next_meta.tenant_id.get(), next_meta.db_id.get());
+  let ver_key = schema_ver_key(next_meta.org_id.get(), next_meta.db_id.get());
   let raw_li = backend
     .get(GetReq {
       key_li: vec![
@@ -346,12 +346,12 @@ pub(crate) async fn swap_matview_atomic<B: KvClient>(
   if next_meta.pg_oid != 0 {
     mutation_li.push(MutationEntry::put(
       &oid_key(
-        next_meta.tenant_id.get(),
+        next_meta.org_id.get(),
         next_meta.db_id.get(),
         next_meta.pg_oid,
       ),
       &oid_value(
-        next_meta.tenant_id.get(),
+        next_meta.org_id.get(),
         next_meta.db_id.get(),
         next_meta.schema_id.get(),
         next_meta.table_id.get(),
@@ -368,7 +368,7 @@ pub(crate) async fn swap_matview_atomic<B: KvClient>(
     schema_epoch_floor(backend, start_ts, budget, "internal_ddl".into()).await?
   };
   let publish = schema_publish_li(SchemaPublishReq {
-    tenant_id: next_meta.tenant_id,
+    org_id: next_meta.org_id,
     db_id: next_meta.db_id,
     schema_id: next_meta.schema_id,
     table_id: next_meta.table_id,

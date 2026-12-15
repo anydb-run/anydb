@@ -6,7 +6,7 @@ use std::{
 };
 
 use anydb_admin::{
-  Admin, Tenant,
+  Admin, Org,
   error::Error,
   usage::{Database, Publisher, Reader, Scope, Usage},
 };
@@ -89,12 +89,12 @@ impl Server {
       .await
       .unwrap();
     admin.init().await.unwrap();
-    admin.set_tenant_password(42, b"only-42").await.unwrap();
+    admin.set_org_password(42, b"only-42").await.unwrap();
     admin
   }
 
-  async fn tenant(&self) -> Tenant {
-    Tenant::connect(self.conf(), 42, b"only-42").await.unwrap()
+  async fn org(&self) -> Org {
+    Org::connect(self.conf(), 42, b"only-42").await.unwrap()
   }
 }
 
@@ -102,8 +102,8 @@ impl Server {
 async fn group_policy() {
   let server = Server::start();
   let admin = server.admin().await;
-  let tenant = server.tenant().await;
-  assert_eq!(tenant.user_cpu_ms(7).await.unwrap(), 10);
+  let org = server.org().await;
+  assert_eq!(org.user_cpu_ms(7).await.unwrap(), 100);
   assert!(matches!(
     admin.set_group("slow", 0).await,
     Err(Error::Budget)
@@ -113,25 +113,25 @@ async fn group_policy() {
     Err(Error::Group)
   ));
   assert!(matches!(
-    tenant.add_user_group(7, "paid").await,
+    org.add_user_group(7, "paid").await,
     Err(Error::NotGranted)
   ));
   assert!(admin.grant_group(42, "paid").await.unwrap());
-  assert_eq!(tenant.group_li().await.unwrap(), ["paid"]);
+  assert_eq!(org.group_li().await.unwrap(), ["paid"]);
   admin.grant_group(42, "free").await.unwrap();
-  assert!(tenant.add_user_group(7, "free").await.unwrap());
-  assert!(tenant.add_user_group(7, "paid").await.unwrap());
-  assert!(!tenant.add_user_group(7, "paid").await.unwrap());
-  assert_eq!(tenant.user_cpu_ms(7).await.unwrap(), 30_000);
-  assert_eq!(tenant.user_cpu_ms(8).await.unwrap(), 10);
-  admin.set_group("paid", 50).await.unwrap();
+  assert!(org.add_user_group(7, "free").await.unwrap());
+  assert!(org.add_user_group(7, "paid").await.unwrap());
+  assert!(!org.add_user_group(7, "paid").await.unwrap());
+  assert_eq!(org.user_cpu_ms(7).await.unwrap(), 30_000);
+  assert_eq!(org.user_cpu_ms(8).await.unwrap(), 100);
+  admin.set_group("paid", 500).await.unwrap();
   admin.init().await.unwrap();
-  assert_eq!(admin.tenant(42).user_cpu_ms(7).await.unwrap(), 50);
+  assert_eq!(admin.org(42).user_cpu_ms(7).await.unwrap(), 500);
   assert!(admin.revoke_group(42, "paid").await.unwrap());
-  assert_eq!(tenant.user_cpu_ms(7).await.unwrap(), 10);
-  assert!(tenant.remove_user_group(7, "paid").await.unwrap());
+  assert_eq!(org.user_cpu_ms(7).await.unwrap(), 100);
+  assert!(org.remove_user_group(7, "paid").await.unwrap());
   admin.grant_group(42, "paid").await.unwrap();
-  assert_eq!(tenant.user_group_li(7).await.unwrap(), ["free"]);
+  assert_eq!(org.user_group_li(7).await.unwrap(), ["free"]);
 }
 
 #[hio::test]
@@ -139,25 +139,21 @@ async fn enforce_acl_without_sdk() {
   let server = Server::start();
   let admin = server.admin().await;
   assert!(matches!(
-    Tenant::connect(server.conf(), 42, b"").await,
+    Org::connect(server.conf(), 42, b"").await,
     Err(Error::Credential)
   ));
-  assert!(Tenant::connect(server.conf(), 42, b"wrong").await.is_err());
-  assert!(
-    Tenant::connect(server.conf(), 420, b"only-42")
-      .await
-      .is_err()
-  );
+  assert!(Org::connect(server.conf(), 42, b"wrong").await.is_err());
+  assert!(Org::connect(server.conf(), 420, b"only-42").await.is_err());
   let raw = server
     .conf()
-    .user("tenant-42")
+    .user("org-42")
     .passwd(b"only-42")
     .connect()
     .await
     .unwrap();
   for result in [
     raw.hset("cpu:group", "paid", 100).await,
-    raw.sadd("cpu:tenant:42", "paid").await,
+    raw.sadd("cpu:org:42", "paid").await,
     raw.sadd("cpu:user:420:7", "paid").await,
     raw.hset("usage:42:202612", "pg:1", "fake").await,
     raw.sadd("usage:42:202612", "fake").await,
@@ -171,17 +167,11 @@ async fn enforce_acl_without_sdk() {
   assert!(raw.select_db(1).await.is_err());
   assert!(raw.hget::<String>("usage:42:202612", "pg:1").await.is_err());
   raw.sadd("cpu:user:42:7", "paid").await.unwrap();
-  assert_eq!(server.tenant().await.user_cpu_ms(7).await.unwrap(), 10);
-  admin.set_tenant_password(42, b"rotated").await.unwrap();
-  assert!(raw.smember_li::<String>("cpu:tenant:42").await.is_err());
-  assert!(
-    Tenant::connect(server.conf(), 42, b"only-42")
-      .await
-      .is_err()
-  );
-  Tenant::connect(server.conf(), 42, b"rotated")
-    .await
-    .unwrap();
+  assert_eq!(server.org().await.user_cpu_ms(7).await.unwrap(), 100);
+  admin.set_org_password(42, b"rotated").await.unwrap();
+  assert!(raw.smember_li::<String>("cpu:org:42").await.is_err());
+  assert!(Org::connect(server.conf(), 42, b"only-42").await.is_err());
+  Org::connect(server.conf(), 42, b"rotated").await.unwrap();
 }
 
 #[hio::test]
@@ -194,7 +184,7 @@ async fn usage_by_database_and_user() {
   let admin = Publisher::connect(server.conf(), "publisher", b"publish")
     .await
     .unwrap();
-  let tenant = Reader::connect(server.conf(), 42, b"read-only")
+  let org = Reader::connect(server.conf(), 42, b"read-only")
     .await
     .unwrap();
   let raw = server
@@ -240,10 +230,10 @@ async fn usage_by_database_and_user() {
     usage,
   };
   let pending = snapshot(None);
-  assert_eq!(tenant.usage(scope, "pg", 1).await.unwrap(), None);
+  assert_eq!(org.usage(scope, "pg", 1).await.unwrap(), None);
   assert!(admin.publish(42, scope, "pg", 1, &pending).await.unwrap());
   assert_eq!(
-    tenant.usage(scope, "pg", 1).await.unwrap(),
+    org.usage(scope, "pg", 1).await.unwrap(),
     Some(snapshot(None))
   );
   assert!(
@@ -326,15 +316,15 @@ async fn usage_by_database_and_user() {
     .await
     .unwrap();
   assert_eq!(
-    tenant.usage(scope, "pg", 1).await.unwrap(),
+    org.usage(scope, "pg", 1).await.unwrap(),
     Some(snapshot(Some(pg)))
   );
   assert_eq!(
-    tenant.usage(user, "pg", 1).await.unwrap(),
+    org.usage(user, "pg", 1).await.unwrap(),
     Some(snapshot(Some(vk)))
   );
   assert_eq!(
-    tenant.usage(scope, "valkey", 1).await.unwrap(),
+    org.usage(scope, "valkey", 1).await.unwrap(),
     Some(snapshot(Some(vk)))
   );
   let idle = Database {
@@ -347,12 +337,12 @@ async fn usage_by_database_and_user() {
     }),
   };
   admin.publish(42, scope, "pg", 2, &idle).await.unwrap();
-  let (cursor, row_li) = tenant.usage_page(scope, 0).await.unwrap();
+  let (cursor, row_li) = org.usage_page(scope, 0).await.unwrap();
   assert_eq!(cursor, 0);
   assert_eq!(row_li.len(), 3);
   assert!(row_li.contains(&("pg:2".into(), idle)));
   assert!(
-    tenant
+    org
       .usage(
         Scope {
           month: 202613,
@@ -371,21 +361,22 @@ async fn daemon_can_only_read_granted_cpu_limits() {
   use anydb_admin::PolicyReader;
   let server = Server::start();
   let admin = server.admin().await;
-  let tenant = server.tenant().await;
+  let org = server.org().await;
   admin.set_policy_password(b"policy-only").await.unwrap();
   let reader = PolicyReader::local(&server.socket(), b"policy-only")
     .await
     .unwrap();
   admin.set_group("free", 11).await.unwrap();
+  admin.init().await.unwrap();
   assert_eq!(reader.cpu_ms(None).await.unwrap(), 11);
   let owner = Some((42, 7));
   admin.grant_group(42, "paid").await.unwrap();
-  tenant.add_user_group(7, "paid").await.unwrap();
+  org.add_user_group(7, "paid").await.unwrap();
   assert_eq!(reader.cpu_ms(owner).await.unwrap(), 30_000);
   assert_eq!(reader.cpu_ms(Some((43, 7))).await.unwrap(), 11);
   admin.set_group("custom", 500).await.unwrap();
   admin.grant_group(42, "custom").await.unwrap();
-  tenant.add_user_group(7, "custom").await.unwrap();
+  org.add_user_group(7, "custom").await.unwrap();
   admin.set_group("paid", 100).await.unwrap();
   assert_eq!(reader.cpu_ms(owner).await.unwrap(), 500);
   admin.revoke_group(42, "custom").await.unwrap();
@@ -402,7 +393,7 @@ async fn daemon_can_only_read_granted_cpu_limits() {
     .unwrap();
   for denied in [
     raw.hset("cpu:group", "paid", 1).await,
-    raw.sadd("cpu:tenant:42", "paid").await,
+    raw.sadd("cpu:org:42", "paid").await,
     raw.sadd("cpu:user:42:7", "paid").await,
   ] {
     assert!(matches!(denied, Err(ValkeyError::Server(e)) if e.kind == ErrKind::NoPerm));

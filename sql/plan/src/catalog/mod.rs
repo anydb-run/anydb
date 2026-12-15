@@ -6,7 +6,7 @@
 
 use core::num::NonZeroU32;
 
-use anydb_base::{ColId, DatabaseId, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId};
+use anydb_base::{ColId, DatabaseId, OrgId, RoleId, SchemaId, ScopeId, SqlType, TableId};
 use anydb_catalog::{
   ColumnMeta, DatabaseMeta, EnumTypeMeta, FkAction, FkMatch, IndexMeta, TableMeta,
 };
@@ -307,8 +307,8 @@ pub fn resolve_role_member(
 
 /// Default database identifier used by an offline snapshot.
 pub const OFFLINE_DB_ID: DatabaseId = DatabaseId(1);
-/// Default tenant identifier used by an offline snapshot.
-pub const OFFLINE_TENANT_ID: TenantId = TenantId(1);
+/// Default org identifier used by an offline snapshot.
+pub const OFFLINE_ORG_ID: OrgId = OrgId(1);
 /// Name of the schema created with every database.
 pub const PUBLIC_SCHEMA: &str = "public";
 /// Default database name of an offline snapshot.

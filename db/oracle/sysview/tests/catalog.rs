@@ -1,7 +1,7 @@
 use core::num::NonZeroU32;
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, RoleId, SchemaId, SqlType, TableId, TenantId, TierPolicy,
+  ColId, DatabaseId, IndexId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, IndexMeta, MetaKind, MetaObject, OracleTableExt,
@@ -11,7 +11,7 @@ use anydb_oracle_sysview::{DictObject, DictObjectKind, DictTable};
 
 fn table_meta() -> TableMeta {
   TableMeta {
-    tenant_id: TenantId::new(7),
+    org_id: OrgId::new(7),
     db_id: DatabaseId::new(1),
     schema_id: SchemaId::new(10),
     table_id: TableId::new(1001),
@@ -82,7 +82,7 @@ fn oracle_trailer_overrides_tablespace_and_compression() {
 #[test]
 fn object_metadata_maps_supported_kind_only() {
   let object = MetaObject {
-    tenant_id: TenantId::new(7),
+    org_id: OrgId::new(7),
     db_id: DatabaseId::new(1),
     schema_id: SchemaId::new(10),
     object_id: 3001,

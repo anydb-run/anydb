@@ -3,7 +3,7 @@
 use core::cell::RefCell;
 use std::{error, rc::Rc};
 
-use anydb_base::{DatabaseId, OwnedDatum, RoleId, SchemaId, SqlType, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TimeoutBudget};
 use anydb_exec::{
   AggSpec, AggregateExec, DataRow, ExecContext, PhysExec, ScalarExpr, SortKeySpec, SortedExec,
   ValuesExec, compile,
@@ -108,7 +108,7 @@ fn compiler_join_rebases_right_keys() -> TestResult {
   rt.block_on(async {
     let schema = SchemaSnapshot::from_ddl("CREATE TABLE a (x int8); CREATE TABLE b (y int8);")?;
     let context = BindContext::<PgDialect>::new(
-      TenantId::new(1),
+      OrgId::new(1),
       DatabaseId::new(1),
       anydb_plan::OFFLINE_DB_NAME,
       "alice",
@@ -157,7 +157,7 @@ fn compiler_join_rebases_right_keys() -> TestResult {
 fn compiler_rejects_invalid_window_frame() -> TestResult {
   let schema = SchemaSnapshot::from_ddl("CREATE TABLE t (x int8);")?;
   let context = BindContext::<PgDialect>::new(
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(1),
     anydb_plan::OFFLINE_DB_NAME,
     "alice",
@@ -208,7 +208,7 @@ fn sum_float4_stays_float4() -> TestResult {
 fn compiler_lowers_pure_operators() -> TestResult {
   let schema = SchemaSnapshot::from_ddl("CREATE TABLE t (id int8);")?;
   let context = BindContext::<PgDialect>::new(
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(1),
     anydb_plan::OFFLINE_DB_NAME,
     "alice",
@@ -235,7 +235,7 @@ fn compiler_lowers_pure_operators() -> TestResult {
 fn bind_plan(ddl: &str, sql: &str) -> Result<anydb_plan::PlanIr, Box<dyn error::Error>> {
   let schema = SchemaSnapshot::from_ddl(ddl)?;
   let context = BindContext::<PgDialect>::new(
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(1),
     anydb_plan::OFFLINE_DB_NAME,
     "alice",
@@ -445,7 +445,7 @@ fn compiler_executes_scalar_subquery_before_filtering() -> TestResult {
   rt.block_on(async {
     let schema = SchemaSnapshot::from_ddl("CREATE TABLE t (x int8); CREATE TABLE s (x int8);")?;
     let context = BindContext::<PgDialect>::new(
-      TenantId::new(1),
+      OrgId::new(1),
       DatabaseId::new(1),
       anydb_plan::OFFLINE_DB_NAME,
       "alice",

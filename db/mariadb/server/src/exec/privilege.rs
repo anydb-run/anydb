@@ -171,7 +171,7 @@ fn require_target<B: KvClient>(
   }
   let host = session.peer_host.as_deref().unwrap_or("%");
   if engine.acl().has_priv(
-    session.identity.tenant_id,
+    session.identity.org_id,
     session.identity.role_name.as_str(),
     host,
     PrivTarget {

@@ -67,7 +67,7 @@ fn bounded_cache_evicts_reclaims_and_invalidates() -> TestResult {
         .alloc_one(column(2, 1, seq), AutoIdKind::Int8, 0)
         .await?;
     }
-    assert_eq!(cache.invalidate_tenant(1), 8);
+    assert_eq!(cache.invalidate_org(1), 8);
     assert_eq!(cache.len(), 8);
     assert!(cache.slot_of(column(2, 1, 0)).is_some());
     assert!(cache.slot_of(column(1, 1, 0)).is_none());

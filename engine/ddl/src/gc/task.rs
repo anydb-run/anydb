@@ -1,12 +1,12 @@
 //! Durable `SYS_GC_TASK` row codec.
 //!
 //! Version 7 is one big-endian envelope value with a TLV trailer carrying the
-//! owning keyspace, slot, and Valkey tenant generation. A newer writer may append
+//! owning keyspace, slot, and Valkey org generation. A newer writer may append
 //! fields without rewriting every task, and a drain pass never guesses the
 //! backend from the keyspace it happened to scan.
 
 use anydb_base::{
-  EngineKind, EnvelopeReader, EnvelopeWriter, KeyspaceSlot, TenantId, VALKEY_SPACE_ROTATION,
+  EngineKind, EnvelopeReader, EnvelopeWriter, KeyspaceSlot, OrgId, VALKEY_SPACE_ROTATION,
   WireReader, WireWriter, valkey_gen_range, valkey_version_bounds,
 };
 use anydb_kv::KeyspaceCodec;
@@ -20,25 +20,25 @@ const GC_TASK_VERSION: u8 = 7;
 const PREFIX_SQL: u8 = 0;
 /// Prefix tag of a Valkey container version interval.
 const PREFIX_VALKEY: u8 = 1;
-/// Prefix tag of a Valkey tenant generation interval.
+/// Prefix tag of a Valkey org generation interval.
 const PREFIX_VALKEY_GEN: u8 = 2;
 
 /// Verified safe prefix that owns every range of one GC task.
 ///
 /// A task may only destroy keys below exactly one namespace: the physical
-/// table prefix `t{phys}` of the SQL layout, the tenant generation prefix
-/// `v{tenant}{tenant_gen}` of Valkey, or one container version interval
-/// `v{tenant}{tenant_gen}{space}{database}V{version}`. Encoding the prefix
+/// table prefix `t{phys}` of the SQL layout, the org generation prefix
+/// `v{org}{org_gen}` of Valkey, or one container version interval
+/// `v{org}{org_gen}{space}{database}V{version}`. Encoding the prefix
 /// beside the ranges lets the worker reject a task that crosses engines before
 /// any range reaches `unsafe_destroy_range`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GcPrefix {
   /// SQL physical table `t{phys_table_id}`.
   Sql(i64),
-  /// Valkey container version `v{tenant}{tenant_gen}{space}{db_id}V{version}`.
+  /// Valkey container version `v{org}{org_gen}{space}{db_id}V{version}`.
   Valkey {
-    /// Tenant generation that owns the container.
-    tenant_gen: u64,
+    /// Org generation that owns the container.
+    org_gen: u64,
     /// Physical namespace of the database: identity or rotation.
     space: u8,
     /// Database owning the container.
@@ -46,18 +46,18 @@ pub enum GcPrefix {
     /// Container version that became unreachable.
     version: u64,
   },
-  /// Whole Valkey tenant generation `v{tenant}{tenant_gen}`.
+  /// Whole Valkey org generation `v{org}{org_gen}`.
   ValkeyGen {
-    /// Tenant generation that became unreachable.
-    tenant_gen: u64,
+    /// Org generation that became unreachable.
+    org_gen: u64,
   },
 }
 
 /// Target of one Valkey container-version GC task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ValkeyGcTarget {
-  /// Tenant generation that owns the container.
-  pub tenant_gen: u64,
+  /// Org generation that owns the container.
+  pub org_gen: u64,
   /// Physical namespace: identity or rotation.
   pub space: u8,
   /// Database owning the container.
@@ -68,16 +68,16 @@ pub struct ValkeyGcTarget {
 
 impl GcPrefix {
   /// Half-open range covered by this prefix.
-  pub fn bounds(self, tenant_id: u64) -> (Vec<u8>, Vec<u8>) {
+  pub fn bounds(self, org_id: u64) -> (Vec<u8>, Vec<u8>) {
     match self {
       Self::Sql(phys_table_id) => super::table_range(phys_table_id),
       Self::Valkey {
-        tenant_gen,
+        org_gen,
         space,
         db_id,
         version,
-      } => valkey_version_bounds(TenantId::new(tenant_id), tenant_gen, space, db_id, version),
-      Self::ValkeyGen { tenant_gen } => valkey_gen_range(TenantId::new(tenant_id), tenant_gen),
+      } => valkey_version_bounds(OrgId::new(org_id), org_gen, space, db_id, version),
+      Self::ValkeyGen { org_gen } => valkey_gen_range(OrgId::new(org_id), org_gen),
     }
   }
 
@@ -96,8 +96,8 @@ impl GcPrefix {
 pub struct GcTask {
   /// Globally unique task identifier allocated from `SYS_AUTOID`.
   pub task_id: u64,
-  /// Tenant that owned the dropped object.
-  pub tenant_id: u64,
+  /// Org that owned the dropped object.
+  pub org_id: u64,
   /// Keyspace identifier that owns every range of the task.
   ///
   /// Zero means the row has no routing identity yet; a drain then falls back to
@@ -121,7 +121,7 @@ impl GcTask {
   /// Builds a SQL task rooted at one physical table.
   pub fn new(
     task_id: u64,
-    tenant_id: u64,
+    org_id: u64,
     drop_start_ts: u64,
     phys_table_id: i64,
     scope_id: Option<u64>,
@@ -129,7 +129,7 @@ impl GcTask {
   ) -> Self {
     Self::with_prefix(
       task_id,
-      tenant_id,
+      org_id,
       drop_start_ts,
       GcPrefix::Sql(phys_table_id),
       scope_id,
@@ -140,7 +140,7 @@ impl GcTask {
   /// Builds an open task over any verified safe prefix.
   pub fn with_prefix(
     task_id: u64,
-    tenant_id: u64,
+    org_id: u64,
     drop_start_ts: u64,
     prefix: GcPrefix,
     scope_id: Option<u64>,
@@ -148,7 +148,7 @@ impl GcTask {
   ) -> Self {
     Self {
       task_id,
-      tenant_id,
+      org_id,
       keyspace_id: 0,
       slot: KeyspaceSlot::Sys,
       drop_ts: 0,
@@ -162,17 +162,17 @@ impl GcTask {
   /// Builds a Valkey task covering one container version.
   pub fn valkey(
     task_id: u64,
-    tenant_id: u64,
+    org_id: u64,
     drop_start_ts: u64,
     target: ValkeyGcTarget,
     range_li: Vec<GcRange>,
   ) -> Self {
     Self::with_prefix(
       task_id,
-      tenant_id,
+      org_id,
       drop_start_ts,
       GcPrefix::Valkey {
-        tenant_gen: target.tenant_gen,
+        org_gen: target.org_gen,
         space: target.space,
         db_id: target.db_id,
         version: target.version,
@@ -182,19 +182,19 @@ impl GcTask {
     )
   }
 
-  /// Builds a Valkey task covering one whole tenant generation.
+  /// Builds a Valkey task covering one whole org generation.
   pub fn valkey_gen(
     task_id: u64,
-    tenant_id: u64,
+    org_id: u64,
     drop_start_ts: u64,
-    tenant_gen: u64,
+    org_gen: u64,
     range_li: Vec<GcRange>,
   ) -> Self {
     Self::with_prefix(
       task_id,
-      tenant_id,
+      org_id,
       drop_start_ts,
-      GcPrefix::ValkeyGen { tenant_gen },
+      GcPrefix::ValkeyGen { org_gen },
       None,
       range_li,
     )
@@ -228,7 +228,7 @@ impl GcTask {
     {
       let core = out.core()?;
       core.u64(self.task_id);
-      core.u64(self.tenant_id);
+      core.u64(self.org_id);
       core.u32(self.keyspace_id);
       core.u8(slot_tag(self.slot));
       core.u64(self.drop_ts);
@@ -265,10 +265,10 @@ impl GcTask {
 
   /// Decodes the current envelope core.
   fn decode_body(envelope: &mut EnvelopeReader<'_>) -> Result<Self> {
-    let (task_id, tenant_id, keyspace_id, slot, drop_ts, drop_start_ts, prefix, scope_id, range_li) = {
+    let (task_id, org_id, keyspace_id, slot, drop_ts, drop_start_ts, prefix, scope_id, range_li) = {
       let core = envelope.core();
       let task_id = core.u64()?;
-      let tenant_id = core.u64()?;
+      let org_id = core.u64()?;
       let (keyspace_id, slot) = (core.u32()?, decode_slot(core.u8()?)?);
       let drop_ts = core.u64()?;
       let drop_start_ts = core.u64()?;
@@ -287,7 +287,7 @@ impl GcTask {
       }
       (
         task_id,
-        tenant_id,
+        org_id,
         keyspace_id,
         slot,
         drop_ts,
@@ -299,7 +299,7 @@ impl GcTask {
     };
     Ok(Self {
       task_id,
-      tenant_id,
+      org_id,
       keyspace_id,
       slot,
       drop_ts,
@@ -319,20 +319,20 @@ fn encode_prefix(core: &mut WireWriter, prefix: GcPrefix) {
       core.i64(phys_table_id);
     }
     GcPrefix::Valkey {
-      tenant_gen,
+      org_gen,
       space,
       db_id,
       version,
     } => {
       core.u8(PREFIX_VALKEY);
-      core.u64(tenant_gen);
+      core.u64(org_gen);
       core.u8(space);
       core.u64(db_id);
       core.u64(version);
     }
-    GcPrefix::ValkeyGen { tenant_gen } => {
+    GcPrefix::ValkeyGen { org_gen } => {
       core.u8(PREFIX_VALKEY_GEN);
-      core.u64(tenant_gen);
+      core.u64(org_gen);
     }
   }
 }
@@ -369,20 +369,20 @@ fn decode_prefix(core: &mut WireReader<'_>) -> Result<GcPrefix> {
   match core.u8()? {
     PREFIX_SQL => Ok(GcPrefix::Sql(core.i64()?)),
     PREFIX_VALKEY => {
-      let tenant_gen = core.u64()?;
+      let org_gen = core.u64()?;
       let space = core.u8()?;
       if space > VALKEY_SPACE_ROTATION {
         return Err(Error::InvalidJob("invalid Valkey physical space"));
       }
       Ok(GcPrefix::Valkey {
-        tenant_gen,
+        org_gen,
         space,
         db_id: core.u64()?,
         version: core.u64()?,
       })
     }
     PREFIX_VALKEY_GEN => Ok(GcPrefix::ValkeyGen {
-      tenant_gen: core.u64()?,
+      org_gen: core.u64()?,
     }),
     _ => Err(Error::InvalidJob("invalid GC task prefix tag")),
   }

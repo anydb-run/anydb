@@ -1,6 +1,6 @@
 //! System-function registration for shared advisory locks and notification.
 
-use anydb_base::{DatabaseId, RoleId, TenantId};
+use anydb_base::{DatabaseId, OrgId, RoleId};
 use anydb_expr::{ExprId, ExprNode, FuncId};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{BindContext, Error, PlanIr, RoleContext, SchemaSnapshot};
@@ -10,7 +10,7 @@ fn bind(sql: &str) -> Result<PlanIr, Error> {
   let schema = SchemaSnapshot::from_ddl("CREATE TABLE public.t (id int8);")?;
   bind_sql(
     &schema,
-    BindContext::<PgDialect>::new(TenantId::new(1), DatabaseId::new(1), "anydb", "alice"),
+    BindContext::<PgDialect>::new(OrgId::new(1), DatabaseId::new(1), "anydb", "alice"),
     RoleContext::role(RoleId::new(1)),
     sql,
   )

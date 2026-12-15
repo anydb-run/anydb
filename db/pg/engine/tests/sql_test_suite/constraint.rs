@@ -6,10 +6,10 @@ fn merge_and_on_conflict_enforce_rls_filters_and_checks() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-    let (tenant, database, role) = engine
+    let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let alice_auth = auth_lookup(tenant.clone(), database.clone(), role)
+    let alice_auth = auth_lookup(org.clone(), database.clone(), role)
       .identity
       .clone();
     let mut alice = EmbedSqlSession::new(Rc::clone(&engine), alice_auth);
@@ -26,7 +26,7 @@ fn merge_and_on_conflict_enforce_rls_filters_and_checks() -> TestResult {
 
     let bob_role = engine
       .create_role(
-        tenant.tenant_id,
+        org.org_id,
         database.db_id,
         "bob",
         RoleScope::DatabaseScoped,
@@ -35,7 +35,7 @@ fn merge_and_on_conflict_enforce_rls_filters_and_checks() -> TestResult {
       .await?;
     let mut bob = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(tenant, database, bob_role).identity.clone(),
+      auth_lookup(org, database, bob_role).identity.clone(),
     );
     let abort = AbortSource::new();
 

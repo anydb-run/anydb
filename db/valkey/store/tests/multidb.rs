@@ -2,7 +2,7 @@
 
 use core::{cell::Cell, future::Future};
 
-use anydb_base::{DatabaseId, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget};
 use anydb_kv::{MutationEntry, TiKvTxn, TxnCfg};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
@@ -24,8 +24,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   rt.block_on(fut)
 }
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 struct Fixture {
@@ -46,13 +46,13 @@ impl Fixture {
   }
 
   fn store(&self, db_id: DatabaseId) -> ValkeyStore<MockTiKvClient> {
-    ValkeyStore::new(self.client(), self.keyspace.clone(), tenant(), db_id)
+    ValkeyStore::new(self.client(), self.keyspace.clone(), org(), db_id)
       .expect("store")
       .with_clock(now_ms)
   }
 
   fn store_at(&self, db_id: DatabaseId, entry: DbMapEntry) -> ValkeyStore<MockTiKvClient> {
-    ValkeyStore::new(self.client(), self.keyspace.clone(), tenant(), db_id)
+    ValkeyStore::new(self.client(), self.keyspace.clone(), org(), db_id)
       .expect("store")
       .with_db_map(entry)
       .with_clock(now_ms)
@@ -61,7 +61,7 @@ impl Fixture {
   async fn resolve(&self, db_id: DatabaseId) -> DbMapEntry {
     let cache = DbMapCache::new();
     cache
-      .resolve(&self.client(), &self.keyspace, tenant(), db_id.get(), false)
+      .resolve(&self.client(), &self.keyspace, org(), db_id.get(), false)
       .await
       .expect("resolve")
   }
@@ -91,7 +91,7 @@ fn missing_map_row_is_identity_and_corruption_fails() {
     block_on(fx.resolve(DatabaseId::new(15))),
     DbMapEntry::identity(15)
   );
-  let key = db_map_key(tenant(), 15);
+  let key = db_map_key(org(), 15);
   block_on(async {
     let mut txn = TiKvTxn::begin(fx.client(), TxnCfg::optimistic(), TimeoutBudget::empty())
       .await
@@ -102,8 +102,8 @@ fn missing_map_row_is_identity_and_corruption_fails() {
     txn.commit().await.expect("commit");
   });
   let cache = DbMapCache::new();
-  let err = block_on(cache.resolve(&fx.client(), &fx.keyspace, tenant(), 15, false))
-    .expect_err("corrupt row");
+  let err =
+    block_on(cache.resolve(&fx.client(), &fx.keyspace, org(), 15, false)).expect_err("corrupt row");
   assert!(matches!(err, Error::CorruptMeta));
 }
 
@@ -222,9 +222,9 @@ fn copy_db_replace_overwrites_only_when_requested() {
 }
 
 #[test]
-fn db_map_rows_are_tenant_scoped() {
+fn db_map_rows_are_org_scoped() {
   let fx = Fixture::new();
-  let key = db_map_key(tenant(), 15);
+  let key = db_map_key(org(), 15);
   let entry = DbMapEntry {
     phys: PhysDb::identity(40),
     db_epoch: 2,
@@ -241,11 +241,11 @@ fn db_map_rows_are_tenant_scoped() {
   });
   let cache = DbMapCache::new();
   assert_eq!(
-    block_on(cache.resolve(&fx.client(), &fx.keyspace, tenant(), 15, false)).unwrap(),
+    block_on(cache.resolve(&fx.client(), &fx.keyspace, org(), 15, false)).unwrap(),
     entry
   );
   assert_eq!(
-    block_on(cache.resolve(&fx.client(), &fx.keyspace, TenantId::new(2), 15, false)).unwrap(),
+    block_on(cache.resolve(&fx.client(), &fx.keyspace, OrgId::new(2), 15, false)).unwrap(),
     DbMapEntry::identity(15)
   );
 }
@@ -381,7 +381,7 @@ fn first_write_records_the_identity_row_of_a_non_zero_database() {
   let db = DatabaseId::new(15);
   let store = fx.store(db);
   block_on(store.set(b"k", b"v", SetCfg::default())).unwrap();
-  let physical = fx.keyspace.pack(&db_map_key(tenant(), 15));
+  let physical = fx.keyspace.pack(&db_map_key(org(), 15));
   assert!(
     fx.cluster
       .get_value(&physical, fx.cluster.tso_one())
@@ -433,7 +433,7 @@ fn swap_db_with_the_same_database_is_a_noop() {
   block_on(store.swap_db(db, db)).unwrap();
   assert_eq!(block_on(store.get(b"k")).unwrap(), Some(b"v".to_vec()));
   assert_eq!(block_on(fx.resolve(db)), DbMapEntry::identity(6));
-  let physical = fx.keyspace.pack(&db_map_key(tenant(), 6));
+  let physical = fx.keyspace.pack(&db_map_key(org(), 6));
   let raw = fx
     .cluster
     .get_value(&physical, fx.cluster.tso_one())

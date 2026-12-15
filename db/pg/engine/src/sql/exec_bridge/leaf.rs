@@ -101,7 +101,7 @@ pub(super) fn make_leaf_fn<B: KvClient>(
   let view_li: Vec<ViewEntry> = if has_view_or_sys_scan {
     let dir_borrow = dir.borrow();
     let collected: Vec<ViewEntry> = dir_borrow
-      .view_li(auth.tenant_id, auth.db_id)
+      .view_li(auth.org_id, auth.db_id)
       .cloned()
       .collect();
     for view in &collected {
@@ -118,7 +118,7 @@ pub(super) fn make_leaf_fn<B: KvClient>(
   let table_map: HashMap<TableId, TableMeta> = {
     let dir_borrow = dir.borrow();
     dir_borrow
-      .table_li(auth.tenant_id, auth.db_id)
+      .table_li(auth.org_id, auth.db_id)
       .filter(|(_, embed)| has_view_or_sys_scan || ref_table_id_li.contains(&embed.meta.table_id))
       .map(|(_, embed)| (embed.meta.table_id, embed.meta.clone()))
       .collect()
@@ -128,22 +128,22 @@ pub(super) fn make_leaf_fn<B: KvClient>(
   for node in plan_ref_scan.node_li.iter() {
     if let PlanNode::Scan(scan) = node
       && let Some(meta) = table_map.get(&scan.table_id)
-      && tier2_snapshot.is_partitioned(meta.tenant_id, meta.db_id, meta.name.as_str())
+      && tier2_snapshot.is_partitioned(meta.org_id, meta.db_id, meta.name.as_str())
     {
       let dir_borrow = dir.borrow();
       let mut stack =
-        tier2_snapshot.partition_child_li(meta.tenant_id, meta.db_id, meta.name.as_str());
+        tier2_snapshot.partition_child_li(meta.org_id, meta.db_id, meta.name.as_str());
       let mut child_li = Vec::new();
       while let Some(route) = stack.pop() {
-        if tier2_snapshot.is_partitioned(meta.tenant_id, meta.db_id, &route.child_name) {
+        if tier2_snapshot.is_partitioned(meta.org_id, meta.db_id, &route.child_name) {
           stack.extend(tier2_snapshot.partition_child_li(
-            meta.tenant_id,
+            meta.org_id,
             meta.db_id,
             &route.child_name,
           ));
           continue;
         }
-        if let Some(child) = dir_borrow.table(auth.tenant_id, auth.db_id, &route.child_name) {
+        if let Some(child) = dir_borrow.table(auth.org_id, auth.db_id, &route.child_name) {
           child_li.push(child.meta.clone());
         }
       }
@@ -672,7 +672,7 @@ pub(super) fn make_leaf_fn<B: KvClient>(
         {
           let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
           let bind_ctx = BindContext::new(
-            auth.tenant_id,
+            auth.org_id,
             auth.db_id,
             auth.db_name.as_str(),
             auth.role_name.as_str(),

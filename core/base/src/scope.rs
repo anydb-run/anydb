@@ -2,7 +2,7 @@
 //!
 //! TiKV API v2 reserves the leading `b'x'` byte plus a 24-bit big-endian
 //! `keyspace_id` (`0..=0x00FF_FFFF`, 4 bytes total) for cluster-level isolation.
-//! Unlimited `u64` tenants, databases and schemas live *inside* that root scope
+//! Unlimited `u64` orgs, databases and schemas live *inside* that root scope
 //! via physical table IDs (Mode B) or comparable `_scope_id` handles (Mode A).
 
 use core::ops::Deref;
@@ -13,7 +13,7 @@ use crate::{
   engine::{DEFAULT_KEYSPACE_PREFIX, MAX_KEYSPACE_NAME_LEN},
   error::{Error, Result},
   hash::{biject64, unbiject64},
-  id::TenantId,
+  id::OrgId,
   key::strinc,
 };
 
@@ -203,16 +203,16 @@ pub const VALKEY_SPACE_IDENTITY: u8 = 0;
 /// Rotation physical database space marker (`1`).
 pub const VALKEY_SPACE_ROTATION: u8 = 1;
 
-/// Default tenant generation before any generation rotation.
-pub const VALKEY_DEFAULT_TENANT_GEN: u64 = 0;
+/// Default org generation before any generation rotation.
+pub const VALKEY_DEFAULT_ORG_GEN: u64 = 0;
 
-/// Metadata sub-key tag of one physical database (`v{tid}{gen}{space}{db}M`).
+/// Metadata sub-key tag of one physical database (`v{oid}{gen}{space}{db}M`).
 pub const VALKEY_META_TAG: u8 = b'M';
 
 /// Exclusive end tag of one physical database metadata interval.
 pub const VALKEY_META_END_TAG: u8 = b'N';
 
-/// Search registry metadata tag (`v{tid}{gen}{space}{db}S`).
+/// Search registry metadata tag (`v{oid}{gen}{space}{db}S`).
 pub const VALKEY_SEARCH_META_TAG: u8 = b'S';
 
 /// Version sub-key tag of one container interval.
@@ -221,30 +221,30 @@ pub const VALKEY_VERSION_TAG: u8 = b'V';
 /// Exclusive end tag used when a version cannot increment.
 pub const VALKEY_VERSION_END_TAG: u8 = b'W';
 
-/// Encoded width of the `v{tenant}` prefix.
-pub const VALKEY_TENANT_PREFIX_LEN: usize = 1 + 8;
+/// Encoded width of the `v{org}` prefix.
+pub const VALKEY_ORG_PREFIX_LEN: usize = 1 + 8;
 
-/// Encoded width of the `v{tenant}{gen}` prefix.
-pub const VALKEY_GEN_PREFIX_LEN: usize = VALKEY_TENANT_PREFIX_LEN + 8;
+/// Encoded width of the `v{org}{gen}` prefix.
+pub const VALKEY_GEN_PREFIX_LEN: usize = VALKEY_ORG_PREFIX_LEN + 8;
 
-/// Encoded width of the `v{tenant}{gen}{space}{database}` head.
+/// Encoded width of the `v{org}{gen}{space}{database}` head.
 pub const VALKEY_DB_HEAD_LEN: usize = VALKEY_GEN_PREFIX_LEN + 1 + 8;
 
-/// Encoded width of the `v{tenant}{gen}{space}{database}M` metadata prefix.
+/// Encoded width of the `v{org}{gen}{space}{database}M` metadata prefix.
 pub const VALKEY_META_PREFIX_LEN: usize = VALKEY_DB_HEAD_LEN + 1;
 
-/// Encoded width of `v{tenant}{gen}{space}{database}V{version}`.
+/// Encoded width of `v{org}{gen}{space}{database}V{version}`.
 pub const VALKEY_VERSION_START_LEN: usize = VALKEY_DB_HEAD_LEN + 1 + 8;
 
-/// Encoded width of `v{tenant}{gen}{space}{database}V{version}{sub_tag}`.
+/// Encoded width of `v{org}{gen}{space}{database}V{version}{sub_tag}`.
 pub const VALKEY_SUB_PREFIX_LEN: usize = VALKEY_VERSION_START_LEN + 1;
 
-/// Domain separating Valkey control metadata from tenant data keys.
+/// Domain separating Valkey control metadata from org data keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValkeyDomain {
   /// Control-plane metadata (`SYS_VALKEY_*`), outside every data destroy range.
   Control,
-  /// Tenant user, search, or container-version data (`v...`).
+  /// Org user, search, or container-version data (`v...`).
   Data,
 }
 
@@ -260,14 +260,14 @@ pub fn valkey_key_domain(key: &[u8]) -> Option<ValkeyDomain> {
   }
 }
 
-/// Fixed `v{tenant}{gen}{space}{db}` prefix shared by every data row of one
-/// physical database within one tenant generation.
+/// Fixed `v{org}{gen}{space}{db}` prefix shared by every data row of one
+/// physical database within one org generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ValkeyDbHead {
-  /// Owning tenant identifier.
-  pub tenant_id: TenantId,
-  /// Owning tenant generation.
-  pub tenant_gen: u64,
+  /// Owning org identifier.
+  pub org_id: OrgId,
+  /// Owning org generation.
+  pub org_gen: u64,
   /// Physical database space (`0` identity, `1` rotation).
   pub space: u8,
   /// Physical database identifier.
@@ -277,10 +277,10 @@ pub struct ValkeyDbHead {
 impl ValkeyDbHead {
   /// Builds one physical database head.
   #[inline]
-  pub const fn new(tenant_id: TenantId, tenant_gen: u64, space: u8, db_id: u64) -> Self {
+  pub const fn new(org_id: OrgId, org_gen: u64, space: u8, db_id: u64) -> Self {
     Self {
-      tenant_id,
-      tenant_gen,
+      org_id,
+      org_gen,
       space,
       db_id,
     }
@@ -289,19 +289,19 @@ impl ValkeyDbHead {
   /// Encodes the fixed 26-byte prefix into a stack array.
   #[inline]
   pub const fn encode(self) -> [u8; VALKEY_DB_HEAD_LEN] {
-    let tid = self.tenant_id.get().to_be_bytes();
-    let gen_be = self.tenant_gen.to_be_bytes();
+    let oid = self.org_id.get().to_be_bytes();
+    let gen_be = self.org_gen.to_be_bytes();
     let db = self.db_id.to_be_bytes();
     [
       VALKEY_PREFIX,
-      tid[0],
-      tid[1],
-      tid[2],
-      tid[3],
-      tid[4],
-      tid[5],
-      tid[6],
-      tid[7],
+      oid[0],
+      oid[1],
+      oid[2],
+      oid[3],
+      oid[4],
+      oid[5],
+      oid[6],
+      oid[7],
       gen_be[0],
       gen_be[1],
       gen_be[2],
@@ -341,21 +341,21 @@ pub enum ValkeyKeyKind<'a> {
 /// Validated Valkey data interval authorized for `unsafe_destroy_range`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValkeyDestroyScope {
-  /// Whole tenant across all generations `[v{tid}, end)`.
-  Tenant { tenant_id: TenantId },
-  /// One tenant generation across all spaces and databases `[v{tid}{gen}, end)`.
-  TenantGen { tenant_id: TenantId, tenant_gen: u64 },
-  /// One physical database `[v{tid}{gen}{space}{db}, end)`.
+  /// Whole org across all generations `[v{oid}, end)`.
+  Org { org_id: OrgId },
+  /// One org generation across all spaces and databases `[v{oid}{gen}, end)`.
+  OrgGen { org_id: OrgId, org_gen: u64 },
+  /// One physical database `[v{oid}{gen}{space}{db}, end)`.
   Db {
-    tenant_id: TenantId,
-    tenant_gen: u64,
+    org_id: OrgId,
+    org_gen: u64,
     space: u8,
     db_id: u64,
   },
-  /// One container version `[v{tid}{gen}{space}{db}V{biject(ver)}, end)`.
+  /// One container version `[v{oid}{gen}{space}{db}V{biject(ver)}, end)`.
   Version {
-    tenant_id: TenantId,
-    tenant_gen: u64,
+    org_id: OrgId,
+    org_gen: u64,
     space: u8,
     db_id: u64,
     version: u64,
@@ -371,103 +371,93 @@ fn strinc_valkey_in_place(buf: &mut Vec<u8>) {
   }
 }
 
-/// Builds the `v{tenant}` prefix of one tenant namespace.
-pub fn valkey_tenant_prefix(tenant_id: TenantId) -> Vec<u8> {
-  let mut out = Vec::with_capacity(VALKEY_TENANT_PREFIX_LEN);
+/// Builds the `v{org}` prefix of one org namespace.
+pub fn valkey_org_prefix(org_id: OrgId) -> Vec<u8> {
+  let mut out = Vec::with_capacity(VALKEY_ORG_PREFIX_LEN);
   out.push(VALKEY_PREFIX);
-  out.extend_from_slice(&tenant_id.get().to_be_bytes());
+  out.extend_from_slice(&org_id.get().to_be_bytes());
   out
 }
 
-/// Builds the strict exclusive end of one tenant namespace.
-pub fn valkey_tenant_end(tenant_id: TenantId) -> Vec<u8> {
-  let mut out = valkey_tenant_prefix(tenant_id);
+/// Builds the strict exclusive end of one org namespace.
+pub fn valkey_org_end(org_id: OrgId) -> Vec<u8> {
+  let mut out = valkey_org_prefix(org_id);
   strinc_valkey_in_place(&mut out);
   out
 }
 
-/// Builds the half-open `[v{tenant}, end)` tenant namespace.
-pub fn valkey_tenant_bounds(tenant_id: TenantId) -> (Vec<u8>, Vec<u8>) {
-  let start = valkey_tenant_prefix(tenant_id);
+/// Builds the half-open `[v{org}, end)` org namespace.
+pub fn valkey_org_bounds(org_id: OrgId) -> (Vec<u8>, Vec<u8>) {
+  let start = valkey_org_prefix(org_id);
   let mut end = start.clone();
   strinc_valkey_in_place(&mut end);
   (start, end)
 }
 
-/// Builds the `v{tenant}{gen}` prefix of one tenant generation.
-pub fn valkey_gen_prefix(tenant_id: TenantId, tenant_gen: u64) -> Vec<u8> {
+/// Builds the `v{org}{gen}` prefix of one org generation.
+pub fn valkey_gen_prefix(org_id: OrgId, org_gen: u64) -> Vec<u8> {
   let mut out = Vec::with_capacity(VALKEY_GEN_PREFIX_LEN);
   out.push(VALKEY_PREFIX);
-  out.extend_from_slice(&tenant_id.get().to_be_bytes());
-  out.extend_from_slice(&tenant_gen.to_be_bytes());
+  out.extend_from_slice(&org_id.get().to_be_bytes());
+  out.extend_from_slice(&org_gen.to_be_bytes());
   out
 }
 
-/// Builds the strict exclusive end of one tenant generation.
-pub fn valkey_gen_end(tenant_id: TenantId, tenant_gen: u64) -> Vec<u8> {
-  let mut out = valkey_gen_prefix(tenant_id, tenant_gen);
+/// Builds the strict exclusive end of one org generation.
+pub fn valkey_gen_end(org_id: OrgId, org_gen: u64) -> Vec<u8> {
+  let mut out = valkey_gen_prefix(org_id, org_gen);
   strinc_valkey_in_place(&mut out);
   out
 }
 
-/// Builds the half-open `[v{tenant}{gen}, end)` interval of one tenant generation.
-pub fn valkey_gen_range(tenant_id: TenantId, tenant_gen: u64) -> (Vec<u8>, Vec<u8>) {
-  let start = valkey_gen_prefix(tenant_id, tenant_gen);
+/// Builds the half-open `[v{org}{gen}, end)` interval of one org generation.
+pub fn valkey_gen_range(org_id: OrgId, org_gen: u64) -> (Vec<u8>, Vec<u8>) {
+  let start = valkey_gen_prefix(org_id, org_gen);
   let mut end = start.clone();
   strinc_valkey_in_place(&mut end);
   (start, end)
 }
 
-/// Builds the `v{tenant}{gen}{space}{database}` head shared by every row of one
+/// Builds the `v{org}{gen}{space}{database}` head shared by every row of one
 /// physical database.
-pub fn valkey_db_head(tenant_id: TenantId, tenant_gen: u64, space: u8, db_id: u64) -> Vec<u8> {
-  ValkeyDbHead::new(tenant_id, tenant_gen, space, db_id)
+pub fn valkey_db_head(org_id: OrgId, org_gen: u64, space: u8, db_id: u64) -> Vec<u8> {
+  ValkeyDbHead::new(org_id, org_gen, space, db_id)
     .encode()
     .to_vec()
 }
 
 /// Builds the strict exclusive end of one physical database.
-pub fn valkey_db_end(tenant_id: TenantId, tenant_gen: u64, space: u8, db_id: u64) -> Vec<u8> {
-  let mut out = valkey_db_head(tenant_id, tenant_gen, space, db_id);
+pub fn valkey_db_end(org_id: OrgId, org_gen: u64, space: u8, db_id: u64) -> Vec<u8> {
+  let mut out = valkey_db_head(org_id, org_gen, space, db_id);
   strinc_valkey_in_place(&mut out);
   out
 }
 
 /// Builds the half-open interval covering one physical database.
-pub fn valkey_db_bounds(
-  tenant_id: TenantId,
-  tenant_gen: u64,
-  space: u8,
-  db_id: u64,
-) -> (Vec<u8>, Vec<u8>) {
-  let start = valkey_db_head(tenant_id, tenant_gen, space, db_id);
+pub fn valkey_db_bounds(org_id: OrgId, org_gen: u64, space: u8, db_id: u64) -> (Vec<u8>, Vec<u8>) {
+  let start = valkey_db_head(org_id, org_gen, space, db_id);
   let mut end = start.clone();
   strinc_valkey_in_place(&mut end);
   (start, end)
 }
 
-/// Builds the inclusive metadata prefix `v{tenant}{gen}{space}{database}M`.
-pub fn valkey_meta_prefix(
-  tenant_id: TenantId,
-  tenant_gen: u64,
-  space: u8,
-  db_id: u64,
-) -> Vec<u8> {
+/// Builds the inclusive metadata prefix `v{org}{gen}{space}{database}M`.
+pub fn valkey_meta_prefix(org_id: OrgId, org_gen: u64, space: u8, db_id: u64) -> Vec<u8> {
   let mut out = Vec::with_capacity(VALKEY_META_PREFIX_LEN);
-  out.extend_from_slice(&ValkeyDbHead::new(tenant_id, tenant_gen, space, db_id).encode());
+  out.extend_from_slice(&ValkeyDbHead::new(org_id, org_gen, space, db_id).encode());
   out.push(VALKEY_META_TAG);
   out
 }
 
-/// Builds the exclusive metadata end `v{tenant}{gen}{space}{database}N`.
-pub fn valkey_meta_end(tenant_id: TenantId, tenant_gen: u64, space: u8, db_id: u64) -> Vec<u8> {
+/// Builds the exclusive metadata end `v{org}{gen}{space}{database}N`.
+pub fn valkey_meta_end(org_id: OrgId, org_gen: u64, space: u8, db_id: u64) -> Vec<u8> {
   let mut out = Vec::with_capacity(VALKEY_META_PREFIX_LEN);
-  out.extend_from_slice(&ValkeyDbHead::new(tenant_id, tenant_gen, space, db_id).encode());
+  out.extend_from_slice(&ValkeyDbHead::new(org_id, org_gen, space, db_id).encode());
   out.push(VALKEY_META_END_TAG);
   out
 }
 
-/// Builds one metadata key `v{tenant}{gen}{space}{database}M{hash8}{key}`.
+/// Builds one metadata key `v{org}{gen}{space}{database}M{hash8}{key}`.
 pub fn valkey_meta_key(head: ValkeyDbHead, hash8: [u8; 8], key: &[u8]) -> Vec<u8> {
   let mut out = Vec::with_capacity(VALKEY_META_PREFIX_LEN + 8 + key.len());
   out.extend_from_slice(&head.encode());
@@ -477,17 +467,17 @@ pub fn valkey_meta_key(head: ValkeyDbHead, hash8: [u8; 8], key: &[u8]) -> Vec<u8
   out
 }
 
-/// Builds the inclusive start `v{tenant}{gen}{space}{database}V{biject64(version)}`.
+/// Builds the inclusive start `v{org}{gen}{space}{database}V{biject64(version)}`.
 pub fn valkey_version_start(
-  tenant_id: TenantId,
-  tenant_gen: u64,
+  org_id: OrgId,
+  org_gen: u64,
   space: u8,
   db_id: u64,
   version: u64,
 ) -> Vec<u8> {
   let key = biject64(version);
   let mut out = Vec::with_capacity(VALKEY_VERSION_START_LEN);
-  out.extend_from_slice(&ValkeyDbHead::new(tenant_id, tenant_gen, space, db_id).encode());
+  out.extend_from_slice(&ValkeyDbHead::new(org_id, org_gen, space, db_id).encode());
   out.push(VALKEY_VERSION_TAG);
   out.extend_from_slice(&key.to_be_bytes());
   out
@@ -495,13 +485,13 @@ pub fn valkey_version_start(
 
 /// Builds the strict exclusive end of one container version interval.
 pub fn valkey_version_end(
-  tenant_id: TenantId,
-  tenant_gen: u64,
+  org_id: OrgId,
+  org_gen: u64,
   space: u8,
   db_id: u64,
   version: u64,
 ) -> Vec<u8> {
-  let mut out = valkey_version_start(tenant_id, tenant_gen, space, db_id, version);
+  let mut out = valkey_version_start(org_id, org_gen, space, db_id, version);
   strinc_valkey_in_place(&mut out);
   out
 }
@@ -512,19 +502,19 @@ pub fn valkey_version_end(
 /// TiKV keyspace guard and the DDL GC planner; all three never re-derive the
 /// offset themselves.
 pub fn valkey_version_bounds(
-  tenant_id: TenantId,
-  tenant_gen: u64,
+  org_id: OrgId,
+  org_gen: u64,
   space: u8,
   db_id: u64,
   version: u64,
 ) -> (Vec<u8>, Vec<u8>) {
-  let start = valkey_version_start(tenant_id, tenant_gen, space, db_id, version);
+  let start = valkey_version_start(org_id, org_gen, space, db_id, version);
   let mut end = start.clone();
   strinc_valkey_in_place(&mut end);
   (start, end)
 }
 
-/// Builds the prefix `v{tenant}{gen}{space}{database}V{biject64(version)}{sub_tag}`.
+/// Builds the prefix `v{org}{gen}{space}{database}V{biject64(version)}{sub_tag}`.
 pub fn valkey_sub_prefix(head: ValkeyDbHead, version: u64, sub_tag: u8) -> Vec<u8> {
   let mut out = Vec::with_capacity(VALKEY_SUB_PREFIX_LEN);
   out.extend_from_slice(&head.encode());
@@ -541,7 +531,7 @@ pub fn valkey_sub_end(head: ValkeyDbHead, version: u64, sub_tag: u8) -> Vec<u8> 
   out
 }
 
-/// Builds `v{tenant}{gen}{space}{database}V{biject64(version)}{sub_tag}{entry}`.
+/// Builds `v{org}{gen}{space}{database}V{biject64(version)}{sub_tag}{entry}`.
 pub fn valkey_sub_key(head: ValkeyDbHead, version: u64, sub_tag: u8, entry: &[u8]) -> Vec<u8> {
   let mut out = Vec::with_capacity(VALKEY_SUB_PREFIX_LEN + entry.len());
   out.extend_from_slice(&head.encode());
@@ -552,25 +542,25 @@ pub fn valkey_sub_key(head: ValkeyDbHead, version: u64, sub_tag: u8, entry: &[u8
   out
 }
 
-/// Parses the fixed `v{tenant}{gen}{space}{database}` head of a user key,
-/// rejecting the reserved tenant `0` and unknown spaces above rotation (`1`).
+/// Parses the fixed `v{org}{gen}{space}{database}` head of a user key,
+/// rejecting the reserved org `0` and unknown spaces above rotation (`1`).
 pub fn parse_valkey_db_head(raw: &[u8]) -> Option<(ValkeyDbHead, &[u8])> {
   let (head_raw, rest) = raw.split_at_checked(VALKEY_DB_HEAD_LEN)?;
   if head_raw[0] != VALKEY_PREFIX {
     return None;
   }
-  let tenant = be_u64(&head_raw[1..VALKEY_TENANT_PREFIX_LEN])?;
-  if tenant == 0 {
+  let org = be_u64(&head_raw[1..VALKEY_ORG_PREFIX_LEN])?;
+  if org == 0 {
     return None;
   }
-  let tenant_gen = be_u64(&head_raw[VALKEY_TENANT_PREFIX_LEN..VALKEY_GEN_PREFIX_LEN])?;
+  let org_gen = be_u64(&head_raw[VALKEY_ORG_PREFIX_LEN..VALKEY_GEN_PREFIX_LEN])?;
   let space = head_raw[VALKEY_GEN_PREFIX_LEN];
   if space > VALKEY_SPACE_ROTATION {
     return None;
   }
   let db_id = be_u64(&head_raw[VALKEY_GEN_PREFIX_LEN + 1..VALKEY_DB_HEAD_LEN])?;
   Some((
-    ValkeyDbHead::new(TenantId::new(tenant), tenant_gen, space, db_id),
+    ValkeyDbHead::new(OrgId::new(org), org_gen, space, db_id),
     rest,
   ))
 }
@@ -605,15 +595,15 @@ pub fn parse_valkey_data_key(raw: &[u8]) -> Option<(ValkeyDbHead, ValkeyKeyKind<
 /// `unsafe_destroy_range`.
 ///
 /// Only four exact half-open intervals are legal:
-/// - Whole tenant: `[v{tid}, strinc(v{tid}))`
-/// - Tenant generation: `[v{tid}{gen}, strinc(v{tid}{gen}))`
-/// - Physical database: `[v{tid}{gen}{space}{db}, strinc(v{tid}{gen}{space}{db}))`
-/// - Container version: `[v{tid}{gen}{space}{db}V{biject(ver)}, strinc(...))`
+/// - Whole org: `[v{oid}, strinc(v{oid}))`
+/// - Org generation: `[v{oid}{gen}, strinc(v{oid}{gen}))`
+/// - Physical database: `[v{oid}{gen}{space}{db}, strinc(v{oid}{gen}{space}{db}))`
+/// - Container version: `[v{oid}{gen}{space}{db}V{biject(ver)}, strinc(...))`
 ///
-/// Rejecting `Control` keys, tenant `0`, unknown spaces (`> 1`), metadata
+/// Rejecting `Control` keys, org `0`, unknown spaces (`> 1`), metadata
 /// prefixes (`M`/`S`), sub-family prefixes, and any end key not equal to the
 /// strict prefix successor prevents range destruction from ever touching a
-/// `SYS_VALKEY_*` table or an adjacent tenant, generation, database, or
+/// `SYS_VALKEY_*` table or an adjacent org, generation, database, or
 /// version.
 pub fn parse_valkey_destroy_scope(start: &[u8], end: &[u8]) -> Result<ValkeyDestroyScope> {
   if valkey_key_domain(start) != Some(ValkeyDomain::Data) {
@@ -628,45 +618,47 @@ pub fn parse_valkey_destroy_scope(start: &[u8], end: &[u8]) -> Result<ValkeyDest
     ));
   }
   match start.len() {
-    VALKEY_TENANT_PREFIX_LEN => {
-      let tenant = be_u64(&start[1..VALKEY_TENANT_PREFIX_LEN])
-        .ok_or(Error::Scope("malformed valkey tenant range"))?;
-      if tenant == 0 {
-        return Err(Error::Scope("valkey range uses the reserved tenant"));
+    VALKEY_ORG_PREFIX_LEN => {
+      let org = be_u64(&start[1..VALKEY_ORG_PREFIX_LEN])
+        .ok_or(Error::Scope("malformed valkey org range"))?;
+      if org == 0 {
+        return Err(Error::Scope("valkey range uses the reserved org"));
       }
-      Ok(ValkeyDestroyScope::Tenant {
-        tenant_id: TenantId::new(tenant),
+      Ok(ValkeyDestroyScope::Org {
+        org_id: OrgId::new(org),
       })
     }
     VALKEY_GEN_PREFIX_LEN => {
-      let tenant = be_u64(&start[1..VALKEY_TENANT_PREFIX_LEN])
+      let org = be_u64(&start[1..VALKEY_ORG_PREFIX_LEN])
         .ok_or(Error::Scope("malformed valkey generation range"))?;
-      if tenant == 0 {
-        return Err(Error::Scope("valkey range uses the reserved tenant"));
+      if org == 0 {
+        return Err(Error::Scope("valkey range uses the reserved org"));
       }
-      let tenant_gen = be_u64(&start[VALKEY_TENANT_PREFIX_LEN..VALKEY_GEN_PREFIX_LEN])
+      let org_gen = be_u64(&start[VALKEY_ORG_PREFIX_LEN..VALKEY_GEN_PREFIX_LEN])
         .ok_or(Error::Scope("malformed valkey generation range"))?;
-      Ok(ValkeyDestroyScope::TenantGen {
-        tenant_id: TenantId::new(tenant),
-        tenant_gen,
+      Ok(ValkeyDestroyScope::OrgGen {
+        org_id: OrgId::new(org),
+        org_gen,
       })
     }
     VALKEY_DB_HEAD_LEN => {
-      let (head, rest) = parse_valkey_db_head(start)
-        .ok_or(Error::Scope("valkey range uses reserved tenant or unknown space"))?;
+      let (head, rest) = parse_valkey_db_head(start).ok_or(Error::Scope(
+        "valkey range uses reserved org or unknown space",
+      ))?;
       if !rest.is_empty() {
         return Err(Error::Scope("malformed valkey database range"));
       }
       Ok(ValkeyDestroyScope::Db {
-        tenant_id: head.tenant_id,
-        tenant_gen: head.tenant_gen,
+        org_id: head.org_id,
+        org_gen: head.org_gen,
         space: head.space,
         db_id: head.db_id,
       })
     }
     VALKEY_VERSION_START_LEN => {
-      let (head, rest) = parse_valkey_db_head(start)
-        .ok_or(Error::Scope("valkey range uses reserved tenant or unknown space"))?;
+      let (head, rest) = parse_valkey_db_head(start).ok_or(Error::Scope(
+        "valkey range uses reserved org or unknown space",
+      ))?;
       if rest.first() != Some(&VALKEY_VERSION_TAG) {
         return Err(Error::Scope(
           "valkey range does not name one version interval",
@@ -674,15 +666,15 @@ pub fn parse_valkey_destroy_scope(start: &[u8], end: &[u8]) -> Result<ValkeyDest
       }
       let ver_raw = be_u64(&rest[1..]).ok_or(Error::Scope("malformed valkey version range"))?;
       Ok(ValkeyDestroyScope::Version {
-        tenant_id: head.tenant_id,
-        tenant_gen: head.tenant_gen,
+        org_id: head.org_id,
+        org_gen: head.org_gen,
         space: head.space,
         db_id: head.db_id,
         version: unbiject64(ver_raw),
       })
     }
     _ => Err(Error::Scope(
-      "valkey range does not name a tenant, generation, database, or version",
+      "valkey range does not name an org, generation, database, or version",
     )),
   }
 }
@@ -693,19 +685,19 @@ pub fn validate_valkey_destroy_range(start: &[u8], end: &[u8]) -> Result<()> {
   parse_valkey_destroy_scope(start, end).map(|_| ())
 }
 
-/// Whether `[start, end)` is exactly one tenant namespace.
-pub fn is_valkey_tenant_bounds(start: &[u8], end: &[u8]) -> bool {
+/// Whether `[start, end)` is exactly one org namespace.
+pub fn is_valkey_org_bounds(start: &[u8], end: &[u8]) -> bool {
   matches!(
     parse_valkey_destroy_scope(start, end),
-    Ok(ValkeyDestroyScope::Tenant { .. })
+    Ok(ValkeyDestroyScope::Org { .. })
   )
 }
 
-/// Whether `[start, end)` is exactly one tenant generation interval.
+/// Whether `[start, end)` is exactly one org generation interval.
 pub fn is_valkey_gen_range(start: &[u8], end: &[u8]) -> bool {
   matches!(
     parse_valkey_destroy_scope(start, end),
-    Ok(ValkeyDestroyScope::TenantGen { .. })
+    Ok(ValkeyDestroyScope::OrgGen { .. })
   )
 }
 

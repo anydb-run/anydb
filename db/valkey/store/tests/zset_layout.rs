@@ -1,12 +1,12 @@
-use anydb_base::TenantId;
+use anydb_base::OrgId;
 use anydb_valkey_store::{
   PhysDb, SubTag, ZSET_BCT_LEVEL_LEAF, version_key_byte, zset_bct_key, zset_data_end,
   zset_data_key, zset_data_start, zset_index_end, zset_index_key, zset_index_start,
   zset_sortable_decode, zset_sortable_encode,
 };
 
-fn tenant() -> TenantId {
-  TenantId::new(5)
+fn org() -> OrgId {
+  OrgId::new(5)
 }
 
 fn db() -> PhysDb {
@@ -64,7 +64,7 @@ fn sortable_bytes_order_like_members() {
 #[test]
 fn score_and_member_rows_share_the_versioned_layout() {
   let sortable = zset_sortable_encode(1.5);
-  let data = zset_data_key(tenant(), db(), version(), b"member");
+  let data = zset_data_key(org(), db(), version(), b"member");
   assert_eq!(data[0], b'v');
   assert_eq!(&data[1..9], &5_u64.to_be_bytes());
   assert_eq!(&data[9..17], &0_u64.to_be_bytes());
@@ -75,7 +75,7 @@ fn score_and_member_rows_share_the_versioned_layout() {
   assert_eq!(data[35], SubTag::Data.tag());
   assert_eq!(&data[36..], b"member");
 
-  let index = zset_index_key(tenant(), db(), version(), sortable, b"member");
+  let index = zset_index_key(org(), db(), version(), sortable, b"member");
   assert_eq!(index[35], SubTag::Index.tag());
   assert_eq!(&index[36..44], &sortable.to_be_bytes());
   assert_eq!(&index[44..], b"member");
@@ -83,21 +83,21 @@ fn score_and_member_rows_share_the_versioned_layout() {
 
 #[test]
 fn score_order_keys_sort_by_score_then_member() {
-  let low = zset_index_key(tenant(), db(), version(), zset_sortable_encode(1.0), b"z");
-  let high = zset_index_key(tenant(), db(), version(), zset_sortable_encode(2.0), b"a");
+  let low = zset_index_key(org(), db(), version(), zset_sortable_encode(1.0), b"z");
+  let high = zset_index_key(org(), db(), version(), zset_sortable_encode(2.0), b"a");
   assert!(low < high);
-  let first = zset_index_key(tenant(), db(), version(), zset_sortable_encode(2.0), b"a");
-  let second = zset_index_key(tenant(), db(), version(), zset_sortable_encode(2.0), b"b");
+  let first = zset_index_key(org(), db(), version(), zset_sortable_encode(2.0), b"a");
+  let second = zset_index_key(org(), db(), version(), zset_sortable_encode(2.0), b"b");
   assert!(first < second);
 }
 
 #[test]
 fn family_ranges_are_disjoint_and_ordered() {
-  let data_start = zset_data_start(tenant(), db(), version());
-  let data_end = zset_data_end(tenant(), db(), version());
-  let index_start = zset_index_start(tenant(), db(), version());
-  let index_end = zset_index_end(tenant(), db(), version());
-  let tree = zset_bct_key(tenant(), db(), version(), ZSET_BCT_LEVEL_LEAF, 0);
+  let data_start = zset_data_start(org(), db(), version());
+  let data_end = zset_data_end(org(), db(), version());
+  let index_start = zset_index_start(org(), db(), version());
+  let index_end = zset_index_end(org(), db(), version());
+  let tree = zset_bct_key(org(), db(), version(), ZSET_BCT_LEVEL_LEAF, 0);
   assert!(data_start < data_end);
   assert!(data_end <= index_start);
   assert!(index_start < index_end);
@@ -109,9 +109,9 @@ fn family_ranges_are_disjoint_and_ordered() {
 
 #[test]
 fn tree_rows_are_ordered_by_level_and_start() {
-  let first = zset_bct_key(tenant(), db(), version(), ZSET_BCT_LEVEL_LEAF, 0);
-  let second = zset_bct_key(tenant(), db(), version(), ZSET_BCT_LEVEL_LEAF, 1);
-  let next_level = zset_bct_key(tenant(), db(), version(), ZSET_BCT_LEVEL_LEAF + 1, 0);
+  let first = zset_bct_key(org(), db(), version(), ZSET_BCT_LEVEL_LEAF, 0);
+  let second = zset_bct_key(org(), db(), version(), ZSET_BCT_LEVEL_LEAF, 1);
+  let next_level = zset_bct_key(org(), db(), version(), ZSET_BCT_LEVEL_LEAF + 1, 0);
   assert!(first < second);
   assert!(second < next_level);
 }

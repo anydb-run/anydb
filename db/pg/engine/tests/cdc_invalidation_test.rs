@@ -10,7 +10,7 @@ use std::{error, rc::Rc, time::Instant};
 
 use anydb_autoid::{AutoIdKey, AutoIdKind};
 use anydb_base::{
-  ColId, DatabaseId, EngineKind, Error, RoleId, RoleScope, SchemaId, SqlType, TableId, TenantId,
+  ColId, DatabaseId, EngineKind, Error, OrgId, RoleId, RoleScope, SchemaId, SqlType, TableId,
   TierPolicy, TimeoutBudget, TimeoutCeiling, Tso, now_ms,
 };
 use anydb_catalog::{ColumnMeta, ReplicaIdentity, SYS_META_DB, TableKey, table_boundary};
@@ -112,11 +112,10 @@ fn single_tick_consumes_a_ready_batch() -> TestResult {
       drain_in_order(&instance);
     }
     let engine = instance.engine_handle();
-    let (tenant, db, role) = engine
+    let (org, db, role) = engine
       .seed("ready_t", "ready_db", "admin", TimeoutCeiling::default())
       .await?;
-    let mut session =
-      EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(tenant, db, role).identity);
+    let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, db, role).identity);
     exec(&mut session, "CREATE TABLE ready_items (id int8)").await?;
     instance.infra_tick().await?;
     let event_li = drain_in_order(&instance);
@@ -139,30 +138,30 @@ fn cdc_invalidation_covers_every_family_in_commit_order() -> TestResult {
     };
     let mut instance = support::new_instance(cfg).await?;
     let engine = instance.engine_handle();
-    let tenant = engine
-      .create_tenant("cdc_t", TimeoutCeiling::default())
+    let org = engine
+      .create_org("cdc_t", TimeoutCeiling::default())
       .await?;
     let db = engine
-      .create_database(tenant.tenant_id, "cdc_db", RoleId::new(1))
+      .create_database(org.org_id, "cdc_db", RoleId::new(1))
       .await
       .map_err(|err| err.to_string())?;
     let role = engine
       .create_role(
-        tenant.tenant_id,
+        org.org_id,
         db.db_id,
         "cdc_u",
         RoleScope::DatabaseScoped,
         None,
       )
       .await?;
-    let mut renamed = tenant.clone();
+    let mut renamed = org.clone();
     renamed.name = LocalHipStr::from("cdc_t2");
-    engine.update_tenant(&renamed).await?;
+    engine.update_org(&renamed).await?;
     let mut renamed_role = role.clone();
     renamed_role.name = LocalHipStr::from("cdc_u2");
     engine.alter_role(&renamed_role).await?;
 
-    let auth = auth_lookup(tenant.clone(), db.clone(), role.clone())
+    let auth = auth_lookup(org.clone(), db.clone(), role.clone())
       .identity
       .clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
@@ -212,14 +211,14 @@ fn cdc_invalidation_covers_every_family_in_commit_order() -> TestResult {
       assert!(
         key_li
           .iter()
-          .any(|key| matches!(key, InvalidationKey::Tenant { .. })),
-        "tenant rows must reach TenantPlane invalidation on core {core}"
+          .any(|key| matches!(key, InvalidationKey::Org { .. })),
+        "org rows must reach OrgPlane invalidation on core {core}"
       );
       assert!(
         key_li
           .iter()
-          .any(|key| matches!(key, InvalidationKey::TenantName { .. })),
-        "the SYS_TENANT name index must invalidate by name hash on core {core}"
+          .any(|key| matches!(key, InvalidationKey::OrgName { .. })),
+        "the SYS_ORG name index must invalidate by name hash on core {core}"
       );
       assert!(
         key_li
@@ -241,7 +240,7 @@ fn cdc_invalidation_covers_every_family_in_commit_order() -> TestResult {
       .probe()
       .dir
       .borrow()
-      .table(tenant.tenant_id, db.db_id, "cdc_items")
+      .table(org.org_id, db.db_id, "cdc_items")
       .ok_or("missing cdc_items")?
       .meta
       .clone();
@@ -249,7 +248,7 @@ fn cdc_invalidation_covers_every_family_in_commit_order() -> TestResult {
       .identity_col
       .ok_or("cdc_items must own an identity column")?;
     let seq_key = AutoIdKey::column(
-      meta.tenant_id.get(),
+      meta.org_id.get(),
       meta.db_id.get(),
       meta.table_id.get(),
       id_col.get(),
@@ -262,7 +261,7 @@ fn cdc_invalidation_covers_every_family_in_commit_order() -> TestResult {
     // self-echo must keep the range instead of rebasing the next value.
     engine.apply_invalidation(RuntimeInvalidation::from_key(
       InvalidationKey::AutoId {
-        tenant_id: TenantId::new(seq_key.tenant_id()),
+        org_id: OrgId::new(seq_key.org_id()),
         db_id: DatabaseId::new(seq_key.db_id()),
         kind: seq_key.kind(),
         object_id: seq_key.object_id(),
@@ -308,10 +307,10 @@ fn second_node_converges_after_applying_cdc_invalidation() -> TestResult {
     let node_b = Rc::new(node_a.clone_core(&cfg)?);
     assert_ne!(node_a.node_id, node_b.node_id);
 
-    let (tenant, db, role) = node_a
+    let (org, db, role) = node_a
       .seed("wire_t", "wire_db", "wire_u", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(tenant.clone(), db.clone(), role.clone())
+    let auth = auth_lookup(org.clone(), db.clone(), role.clone())
       .identity
       .clone();
     let mut session_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
@@ -363,13 +362,13 @@ fn second_node_converges_after_applying_cdc_invalidation() -> TestResult {
 
 /// Builds one table descriptor for cache-eviction tests.
 fn partition_table(
-  tenant_id: u64,
+  org_id: u64,
   db_id: u64,
   schema_id: u64,
   table_id: u64,
 ) -> anydb_catalog::TableMeta {
   anydb_catalog::TableMeta {
-    tenant_id: TenantId::new(tenant_id),
+    org_id: OrgId::new(org_id),
     db_id: DatabaseId::new(db_id),
     schema_id: SchemaId::new(schema_id),
     table_id: TableId::new(table_id),
@@ -407,7 +406,7 @@ fn partition_invalidation_evicts_a_non_zero_schema_entry() -> TestResult {
 
     engine.apply_invalidation(RuntimeInvalidation::from_key(
       InvalidationKey::Partition {
-        tenant_id: TenantId::new(1),
+        org_id: OrgId::new(1),
         db_id: DatabaseId::new(2),
         table_id: TableId::new(42),
       },
@@ -420,7 +419,7 @@ fn partition_invalidation_evicts_a_non_zero_schema_entry() -> TestResult {
       "every schema entry of the partitioned table must be evicted"
     );
     let survivor = TableKey::new(
-      TenantId::new(1),
+      OrgId::new(1),
       DatabaseId::new(2),
       SchemaId::new(7),
       TableId::new(43),
@@ -507,10 +506,10 @@ fn runtime_invalidation_fences_the_catalog_epoch() -> TestResult {
   rt.block_on(async {
     let cfg = AnyDbConfig::default();
     let engine = support::mock_engine(&cfg)?;
-    let before = engine.bump_catalog_epoch(TenantId::new(1), DatabaseId::new(1), None);
+    let before = engine.bump_catalog_epoch(OrgId::new(1), DatabaseId::new(1), None);
     let applied = engine.apply_invalidation(RuntimeInvalidation {
       key: InvalidationKey::Table {
-        tenant_id: TenantId::new(1),
+        org_id: OrgId::new(1),
         db_id: DatabaseId::new(1),
         schema_id: SchemaId::new(1),
         table_id: TableId::new(7),
@@ -526,10 +525,10 @@ fn runtime_invalidation_fences_the_catalog_epoch() -> TestResult {
 }
 
 async fn lookup(
-  auth: &anydb_pg_engine::PgTenantAuth<MockTiKvClient>,
+  auth: &anydb_pg_engine::PgOrgAuth<MockTiKvClient>,
   role: &str,
   database: &str,
-  tenant: &str,
+  org: &str,
 ) -> Result<anydb_pg_proto::AuthLookup, anydb_base::Error> {
   use anydb_engine_spi::EngineAuthSpi;
   let abort = AbortSource::new();
@@ -540,10 +539,10 @@ async fn lookup(
         engine: EngineKind::Pg,
         role_name: role,
         database_name: database,
-        tenant_hint: Some(tenant),
+        org_hint: Some(org),
         sni_host: None,
         is_tls: false,
-        default_tenant: Some(tenant),
+        default_org: Some(org),
       },
       TimeoutBudget::empty(),
       &token,
@@ -552,41 +551,41 @@ async fn lookup(
 }
 
 #[test]
-fn tenant_role_rename_and_conn_limit_follow_cdc_invalidation() -> TestResult {
+fn org_role_rename_and_conn_limit_follow_cdc_invalidation() -> TestResult {
   use anydb_engine_spi::EngineAuthSpi;
-  use anydb_pg_engine::{PgTenantAuth, auth::auth_lookup};
+  use anydb_pg_engine::{PgOrgAuth, auth::auth_lookup};
 
   let rt = rt()?;
   rt.block_on(async {
     let cfg = AnyDbConfig::default();
     let mut instance = support::new_instance(cfg.clone()).await?;
     let node_a = instance.engine_handle();
-    let (tenant, db, role) = node_a
+    let (org, db, role) = node_a
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let mut capped = tenant.clone();
+    let mut capped = org.clone();
     capped.max_conn = 1;
-    node_a.update_tenant(&capped).await?;
+    node_a.update_org(&capped).await?;
 
     let node_b = Rc::new(node_a.clone_core(&cfg)?);
-    let auth = PgTenantAuth::new(Rc::clone(&node_b), 1, Some("acme"))?;
+    let auth = PgOrgAuth::new(Rc::clone(&node_b), 1, Some("acme"))?;
     let first = lookup(&auth, "alice", "acme_db", "acme").await?;
     let abort = AbortSource::new();
     let token = abort.token();
     let lease = auth
       .acquire_conn_lease(&first, TimeoutBudget::empty(), &token)
       .await
-      .expect("the first slot fits the tenant cap");
+      .expect("the first slot fits the org cap");
     let err = auth
       .acquire_conn_lease(&first, TimeoutBudget::empty(), &token)
       .await
-      .expect_err("the second slot exceeds the tenant cap");
+      .expect_err("the second slot exceeds the org cap");
     assert!(matches!(err, Error::LimitExceeded(_)));
     auth.release_conn_lease(lease).await?;
 
-    let mut renamed = tenant.clone();
+    let mut renamed = org.clone();
     renamed.name = LocalHipStr::from("acme2");
-    node_a.update_tenant(&renamed).await?;
+    node_a.update_org(&renamed).await?;
     let mut renamed_role = role.clone();
     renamed_role.name = LocalHipStr::from("alice2");
     node_a.alter_role(&renamed_role).await?;
@@ -598,7 +597,7 @@ fn tenant_role_rename_and_conn_limit_follow_cdc_invalidation() -> TestResult {
 
     let err = lookup(&auth, "alice2", "acme_db", "acme")
       .await
-      .expect_err("the old tenant name must be evicted");
+      .expect_err("the old org name must be evicted");
     assert_eq!(err.sqlstate(), "28000");
     // The evicted role name must be rejected instead of becoming an empty role.
     let denied = lookup(&auth, "alice", "acme_db", "acme2")
@@ -606,9 +605,9 @@ fn tenant_role_rename_and_conn_limit_follow_cdc_invalidation() -> TestResult {
       .expect_err("the old role name must be evicted");
     assert_eq!(denied.sqlstate(), "28000");
     let renamed_lookup = lookup(&auth, "alice2", "acme_db", "acme2").await?;
-    assert_eq!(renamed_lookup.identity.tenant_name.as_str(), "acme2");
+    assert_eq!(renamed_lookup.identity.org_name.as_str(), "acme2");
     assert_eq!(renamed_lookup.identity.role_name.as_str(), "alice2");
-    drop(auth_lookup(tenant, db, role));
+    drop(auth_lookup(org, db, role));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -620,17 +619,17 @@ fn template_clone_cdc_burst_keeps_sibling_db_autoid_window() -> TestResult {
   rt.block_on(async {
     let mut instance = support::new_instance(AnyDbConfig::default()).await?;
     let engine = instance.engine_handle();
-    let (tenant, site0_db, role) = engine
+    let (org, site0_db, role) = engine
       .seed("site_cdc", "site0", "admin", TimeoutCeiling::default())
       .await?;
     let tpl_db = engine
-      .create_database(tenant.tenant_id, "site_tpl", role.role_id)
+      .create_database(org.org_id, "site_tpl", role.role_id)
       .await
       .map_err(|err| err.to_string())?;
 
     let mut site0_sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(tenant.clone(), site0_db.clone(), role.clone()).identity,
+      auth_lookup(org.clone(), site0_db.clone(), role.clone()).identity,
     );
     exec(&mut site0_sess, "CREATE SEQUENCE site_id_seq").await?;
 
@@ -639,7 +638,7 @@ fn template_clone_cdc_burst_keeps_sibling_db_autoid_window() -> TestResult {
     // not coalesced per batch.
     let mut tpl_sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(tenant.clone(), tpl_db.clone(), role.clone()).identity,
+      auth_lookup(org.clone(), tpl_db.clone(), role.clone()).identity,
     );
     exec(&mut tpl_sess, "CREATE TABLE t_seed (id int8 PRIMARY KEY)").await?;
     for idx in 0..320_usize {
@@ -665,7 +664,7 @@ fn template_clone_cdc_burst_keeps_sibling_db_autoid_window() -> TestResult {
     );
     let mut dst_sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(tenant, site0_db, role).identity,
+      auth_lookup(org, site0_db, role).identity,
     );
     exec(&mut dst_sess, "CREATE DATABASE site_dst TEMPLATE site_tpl").await?;
     let event_li = drain_after_commit(&mut instance).await?;
@@ -691,10 +690,10 @@ fn table_invalidation_and_do_ddl_loop_reload_evicted_scope() -> TestResult {
     let cfg = AnyDbConfig::default();
     let mut instance = support::new_instance(cfg).await?;
     let engine = instance.engine_handle();
-    let (tenant, db, role) = engine
+    let (org, db, role) = engine
       .seed("do_t", "do_db", "alice", TimeoutCeiling::default())
       .await?;
-    let identity = auth_lookup(tenant.clone(), db.clone(), role).identity;
+    let identity = auth_lookup(org.clone(), db.clone(), role).identity;
     let mut sess = EmbedSqlSession::new(Rc::clone(&engine), identity);
 
     exec(&mut sess, "CREATE ROLE bob WITH LOGIN").await?;
@@ -708,7 +707,7 @@ fn table_invalidation_and_do_ddl_loop_reload_evicted_scope() -> TestResult {
     let table_id = engine
       .probe().dir
       .borrow()
-      .table(tenant.tenant_id, db.db_id, "agent")
+      .table(org.org_id, db.db_id, "agent")
       .ok_or("missing agent table")?
       .meta
       .table_id;
@@ -717,7 +716,7 @@ fn table_invalidation_and_do_ddl_loop_reload_evicted_scope() -> TestResult {
     // query reloads the evicted table descriptor instead of raising 42P01.
     engine.apply_invalidation(RuntimeInvalidation {
       key: InvalidationKey::Table {
-        tenant_id: tenant.tenant_id,
+        org_id: org.org_id,
         db_id: db.db_id,
         schema_id: SchemaId::new(1),
         table_id,
@@ -726,12 +725,12 @@ fn table_invalidation_and_do_ddl_loop_reload_evicted_scope() -> TestResult {
       commit_ts: Tso::ZERO,
       new_epoch: 0,
     });
-    assert!(!engine.db_loaded(tenant.tenant_id, db.db_id));
+    assert!(!engine.db_loaded(org.org_id, db.db_id));
     assert_eq!(
       scalar(&exec(&mut sess, "SELECT id FROM public.agent WHERE id = 7").await?),
       "7"
     );
-    assert!(engine.db_loaded(tenant.tenant_id, db.db_id));
+    assert!(engine.db_loaded(org.org_id, db.db_id));
 
     // 2. Multi-statement DO DDL transfers must survive interleaved CDC invalidation
     // without losing table or routine metadata mid-block.
@@ -764,16 +763,16 @@ fn cross_core_template_clone_inherits_durable_sequence_watermark() -> TestResult
   rt.block_on(async {
     let cfg = AnyDbConfig::default();
     let node_a = Rc::new(support::mock_engine(&cfg)?);
-    let (tenant, site0_db, role) = node_a
+    let (org, site0_db, role) = node_a
       .seed("wm_t", "site0", "admin", TimeoutCeiling::default())
       .await?;
     let tpl_db = node_a
-      .create_database(tenant.tenant_id, "tpl_seq", role.role_id)
+      .create_database(org.org_id, "tpl_seq", role.role_id)
       .await
       .map_err(|err| err.to_string())?;
     let mut tpl_sess = EmbedSqlSession::new(
       Rc::clone(&node_a),
-      auth_lookup(tenant.clone(), tpl_db, role.clone()).identity,
+      auth_lookup(org.clone(), tpl_db, role.clone()).identity,
     );
     exec(&mut tpl_sess, "CREATE SEQUENCE public.mig_id_seq").await?;
     exec(
@@ -787,21 +786,19 @@ fn cross_core_template_clone_inherits_durable_sequence_watermark() -> TestResult
     let node_b = Rc::new(node_a.clone_core(&cfg)?);
     let mut clone_sess = EmbedSqlSession::new(
       Rc::clone(&node_b),
-      auth_lookup(tenant.clone(), site0_db, role.clone()).identity,
+      auth_lookup(org.clone(), site0_db, role.clone()).identity,
     );
     exec(&mut clone_sess, "CREATE DATABASE dst_seq TEMPLATE tpl_seq").await?;
     let dst_db = node_b
       .probe()
       .kv
-      .list_database_li(tenant.tenant_id, TimeoutBudget::empty())
+      .list_database_li(org.org_id, TimeoutBudget::empty())
       .await?
       .into_iter()
       .find(|db| db.name.as_str() == "dst_seq")
       .ok_or("missing cloned dst_seq")?;
-    let mut dst_sess = EmbedSqlSession::new(
-      Rc::clone(&node_b),
-      auth_lookup(tenant, dst_db, role).identity,
-    );
+    let mut dst_sess =
+      EmbedSqlSession::new(Rc::clone(&node_b), auth_lookup(org, dst_db, role).identity);
     let inserted_id: i64 = scalar(
       &exec(
         &mut dst_sess,
@@ -821,18 +818,18 @@ fn cross_core_template_clone_inherits_durable_sequence_watermark() -> TestResult
 
 #[test]
 fn login_binding_refreshes_local_and_peer_authentication() -> TestResult {
-  use anydb_pg_engine::PgTenantAuth;
+  use anydb_pg_engine::PgOrgAuth;
 
   rt()?.block_on(async {
     let cfg = AnyDbConfig::default();
     let mut instance = support::new_instance(cfg.clone()).await?;
     let node = instance.engine_handle();
-    let (tenant, _, role) = node
+    let (org, _, role) = node
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
     let peer = Rc::new(node.clone_core(&cfg)?);
-    let local = PgTenantAuth::new(Rc::clone(&node), 0, Some("acme"))?;
-    let remote = PgTenantAuth::new(Rc::clone(&peer), 1, Some("acme"))?;
+    let local = PgOrgAuth::new(Rc::clone(&node), 0, Some("acme"))?;
+    let remote = PgOrgAuth::new(Rc::clone(&peer), 1, Some("acme"))?;
     for auth in [&local, &remote] {
       assert_eq!(
         lookup(auth, "alice", "acme_db", "acme")
@@ -844,7 +841,7 @@ fn login_binding_refreshes_local_and_peer_authentication() -> TestResult {
     }
     let owner = node
       .bind_user(
-        tenant.tenant_id,
+        org.org_id,
         (EngineKind::Pg, role.role_id),
         None,
         TimeoutBudget::empty(),

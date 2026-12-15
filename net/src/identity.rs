@@ -1,6 +1,6 @@
 //! Per-core interning table for authenticated session identities.
 //!
-//! Every session of one core that resolves to the same tenant, database, role
+//! Every session of one core that resolves to the same org, database, role
 //! and policy ceilings shares one `Rc<SessionIdentity>` instead of allocating
 //! its own copy. The table stays on the owning core: interning never crosses a
 //! thread, so the shared values need no atomics or locks. A 1 Hz executor
@@ -187,8 +187,8 @@ impl Drop for SessionIdentityTable {
 fn identity_hash(identity: &SessionIdentity) -> u128 {
   let mut hasher = IHasher::new();
   identity.engine.hash(&mut hasher);
-  identity.tenant_id.hash(&mut hasher);
-  identity.tenant_name.as_str().hash(&mut hasher);
+  identity.org_id.hash(&mut hasher);
+  identity.org_name.as_str().hash(&mut hasher);
   identity.db_id.hash(&mut hasher);
   identity.db_name.as_str().hash(&mut hasher);
   identity.role_id.hash(&mut hasher);
@@ -198,7 +198,7 @@ fn identity_hash(identity: &SessionIdentity) -> u128 {
   hasher.write_u8(u8::from(identity.is_superuser));
   hasher.write_u8(u8::from(identity.can_replicate));
   hasher.write_u8(u8::from(identity.require_tls));
-  hash_ceiling(&mut hasher, &identity.tenant_ceiling);
+  hash_ceiling(&mut hasher, &identity.org_ceiling);
   hash_ceiling(&mut hasher, &identity.db_ceiling);
   hash_ceiling(&mut hasher, &identity.role_ceiling);
   hasher.finish_u128()

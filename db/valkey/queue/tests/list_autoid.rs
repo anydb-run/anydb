@@ -5,7 +5,7 @@ use core::{
   task::{Context, Poll, Waker},
 };
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_queue::{QueueCfg, ValkeyQueue, chunk_key};
 use anydb_valkey_store::{
@@ -57,8 +57,8 @@ fn join2<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
   }
 }
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn db() -> DatabaseId {
@@ -78,14 +78,14 @@ fn setup() -> (ValkeyQueue<MockTiKvClient>, MockCluster, ValkeyKeyspace) {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster.clone(), codec);
-  let queue = ValkeyQueue::new(client, keyspace.clone(), tenant(), db(), cfg)
+  let queue = ValkeyQueue::new(client, keyspace.clone(), org(), db(), cfg)
     .unwrap()
     .with_clock(now_ms);
   (queue, cluster, keyspace)
 }
 
 fn meta_of(cluster: &MockCluster, keyspace: &ValkeyKeyspace, key: &[u8]) -> Option<ValkeyMeta> {
-  let physical = keyspace.pack(&meta_key(tenant(), phys(), key));
+  let physical = keyspace.pack(&meta_key(org(), phys(), key));
   cluster
     .get_value(&physical, cluster.tso_one())
     .map(|raw| decode_meta(&raw).unwrap())
@@ -94,7 +94,7 @@ fn meta_of(cluster: &MockCluster, keyspace: &ValkeyKeyspace, key: &[u8]) -> Opti
 fn shard_sum(cluster: &MockCluster, keyspace: &ValkeyKeyspace, version: u64) -> u64 {
   (0..COUNTER_SHARD_CNT)
     .map(|slot| {
-      let logical = counter_slot_key(tenant(), phys(), version, slot);
+      let logical = counter_slot_key(org(), phys(), version, slot);
       let physical = keyspace.pack(&logical);
       cluster
         .get_value(&physical, cluster.tso_one())
@@ -128,7 +128,7 @@ fn hot_queue_promotes_to_autoid_and_uses_shards() {
   assert_eq!(meta.exact_len, -1);
   assert_eq!(shard_sum(&cluster, &keyspace, meta.version), 140);
   assert_eq!(block_on(queue.llen(b"q")).unwrap(), 140);
-  let first_chunk = chunk_key(&keyspace, tenant(), phys(), meta.version, 1);
+  let first_chunk = chunk_key(&keyspace, org(), phys(), meta.version, 1);
   assert!(cluster.get_value(&first_chunk, cluster.tso_one()).is_some());
 }
 
@@ -225,7 +225,7 @@ fn two_engines_reserve_disjoint_autoid_windows() {
   let first = ValkeyQueue::new(
     MockTiKvClient::new(cluster.clone(), codec.clone()),
     keyspace.clone(),
-    tenant(),
+    org(),
     db(),
     cfg.clone(),
   )
@@ -234,7 +234,7 @@ fn two_engines_reserve_disjoint_autoid_windows() {
   let second = ValkeyQueue::new(
     MockTiKvClient::new(cluster.clone(), codec),
     keyspace.clone(),
-    tenant(),
+    org(),
     db(),
     cfg,
   )

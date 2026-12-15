@@ -3,9 +3,11 @@
 use core::{result::Result as CoreResult, slice::from_ref};
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{Error as BaseError, TenantId, TimeoutBudget, cas_backoff_wait, now_ms};
+use anydb_base::{Error as BaseError, OrgId, TimeoutBudget, cas_backoff_wait, now_ms};
 use anydb_engine_spi::EngineLoginReq;
-use anydb_kv::{GcPd, GetReq, KvClient, KvError, MutationEntry, ReadMode, TiKvTxn, TxnCfg, TxnMode};
+use anydb_kv::{
+  GcPd, GetReq, KvClient, KvError, MutationEntry, ReadMode, TiKvTxn, TxnCfg, TxnMode,
+};
 use anydb_valkey_lua::{Error as LuaError, FunctionRegistry, LuaVm, ScriptStore};
 use anydb_valkey_store::SHA1_LEN;
 use hio::{sync::AbortToken, r#trait::RemoteWake};
@@ -37,19 +39,19 @@ pub(crate) struct AuthRefreshCtx<'a> {
   pub(crate) peer_host: Option<&'a str>,
   pub(crate) budget: TimeoutBudget,
   pub(crate) abort: &'a AbortToken,
-  pub(crate) tenant_id: TenantId,
-  pub(crate) tenant_name: &'a str,
+  pub(crate) org_id: OrgId,
+  pub(crate) org_name: &'a str,
 }
 
 impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServer<B, W, P> {
-  /// Synchronizes `tenant_id`'s local [`FunctionRegistry`] from KV if its epoch changed.
+  /// Synchronizes `org_id`'s local [`FunctionRegistry`] from KV if its epoch changed.
   ///
   /// # Errors
   ///
   /// Returns storage, decoding, abort, or Lua compilation failures without mutating local state.
   pub(crate) async fn sync_func_if_stale(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     abort: &AbortToken,
     force: bool,
   ) -> Result<bool> {
@@ -61,7 +63,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     let (local_epoch, last_sync_ms) = self
       .lua
       .borrow()
-      .get(&tenant_id)
+      .get(&org_id)
       .map_or((0, 0), |state| (state.func_epoch, state.last_sync_ms));
     // A CDC invalidation clears the local epoch, so the cooldown only suppresses
     // repeated cold-start probes; a peer change still reaches the registry even
@@ -69,10 +71,10 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     if !force && within_cooldown(last_sync_ms, FUNC_SYNC_COOLDOWN_MS, now) {
       return Ok(false);
     }
-    let (begin, end) = func_range(tenant_id);
-    let epoch_key = func_epoch_key(tenant_id);
+    let (begin, end) = func_range(org_id);
+    let epoch_key = func_epoch_key(org_id);
     let Some((remote_epoch, raw_li)) = backend
-      .sync_tenant_raw_li(
+      .sync_org_raw_li(
         EpochScan {
           epoch_key: epoch_key.clone(),
           begin,
@@ -85,7 +87,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       self
         .lua
         .borrow_mut()
-        .entry(tenant_id)
+        .entry(org_id)
         .or_default()
         .last_sync_ms = now;
       return Ok(false);
@@ -100,7 +102,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       if raw_key == epoch_key {
         continue;
       }
-      let lib_name = func_entry_name(tenant_id, &raw_key)?.to_vec();
+      let lib_name = func_entry_name(org_id, &raw_key)?.to_vec();
       if !seen_lib.insert(lib_name.clone()) {
         return Err(Error::Protocol("duplicate lua library entry in KV"));
       }
@@ -116,7 +118,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       }
     }
     let mut map = self.lua.borrow_mut();
-    let state = map.entry(tenant_id).or_default();
+    let state = map.entry(org_id).or_default();
     state.last_sync_ms = now;
     // A delayed scan may pair an older snapshot with a registry that already
     // holds a newer commit, so only a strictly newer epoch may replace it.
@@ -131,7 +133,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
   /// Atomically validates, persists to KV under epoch CAS, and installs one Lua library.
   pub(crate) async fn apply_function_load(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     code: &[u8],
     replace: bool,
     budget: TimeoutBudget,
@@ -139,30 +141,28 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
   ) -> CoreResult<Vec<u8>, LuaError> {
     let backend = &self.backend;
     for attempt in 0..META_CAS_MAX_RETRY {
-      if let Err(err) = self.sync_func_if_stale(tenant_id, abort, true).await {
+      if let Err(err) = self.sync_func_if_stale(org_id, abort, true).await {
         return Err(server_err_to_lua(err));
       }
       let local_epoch = self
         .lua
         .borrow()
-        .get(&tenant_id)
+        .get(&org_id)
         .map_or(0, |state| state.func_epoch);
-      let mut candidate = (*self.registry_rc(tenant_id)).clone();
+      let mut candidate = (*self.registry_rc(org_id)).clone();
       let mut vm = LuaVm::with_shared_env(&self.lua_env, FunctionLoadHost);
       vm.set_timeout(budget);
       let lib_name = vm
         .function_load_opt(&mut candidate, code, replace, abort)
         .await?;
-      let item_key = func_entry_key(tenant_id, &lib_name);
+      let item_key = func_entry_key(org_id, &lib_name);
       let mutation_li = [MutationEntry::put(&item_key, code)];
       match backend
-        .cas_mutate_epoch(&func_epoch_key(tenant_id), Some(local_epoch), &mutation_li)
+        .cas_mutate_epoch(&func_epoch_key(org_id), Some(local_epoch), &mutation_li)
         .await
       {
         Ok(CasOutcome::Committed { next_epoch, .. }) => {
-          self
-            .finish_func_cas(tenant_id, next_epoch, candidate)
-            .await?;
+          self.finish_func_cas(org_id, next_epoch, candidate).await?;
           return Ok(lib_name);
         }
         Ok(CasOutcome::StaleEpoch) => {
@@ -179,30 +179,30 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
   /// Atomically deletes one Lua library in KV under epoch CAS before updating local state.
   pub(crate) async fn apply_function_delete(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     lib_name: &[u8],
     abort: &AbortToken,
   ) -> CoreResult<(), LuaError> {
     let backend = &self.backend;
     for attempt in 0..META_CAS_MAX_RETRY {
-      if let Err(err) = self.sync_func_if_stale(tenant_id, abort, true).await {
+      if let Err(err) = self.sync_func_if_stale(org_id, abort, true).await {
         return Err(server_err_to_lua(err));
       }
       let local_epoch = self
         .lua
         .borrow()
-        .get(&tenant_id)
+        .get(&org_id)
         .map_or(0, |state| state.func_epoch);
-      let mut candidate = (*self.registry_rc(tenant_id)).clone();
+      let mut candidate = (*self.registry_rc(org_id)).clone();
       candidate.delete(lib_name)?;
-      let item_key = func_entry_key(tenant_id, lib_name);
+      let item_key = func_entry_key(org_id, lib_name);
       let mutation_li = [MutationEntry::delete(&item_key)];
       match backend
-        .cas_mutate_epoch(&func_epoch_key(tenant_id), Some(local_epoch), &mutation_li)
+        .cas_mutate_epoch(&func_epoch_key(org_id), Some(local_epoch), &mutation_li)
         .await
       {
         Ok(CasOutcome::Committed { next_epoch, .. }) => {
-          return self.finish_func_cas(tenant_id, next_epoch, candidate).await;
+          return self.finish_func_cas(org_id, next_epoch, candidate).await;
         }
         Ok(CasOutcome::StaleEpoch) => {
           if let Err(err) = cas_backoff_wait(attempt, TimeoutBudget::empty()).await {
@@ -221,12 +221,12 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
   /// outcome is always installable here and no reload branch is reachable.
   async fn finish_func_cas(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     next_epoch: u64,
     candidate: FunctionRegistry,
   ) -> CoreResult<(), LuaError> {
     let mut map = self.lua.borrow_mut();
-    let state = map.entry(tenant_id).or_default();
+    let state = map.entry(org_id).or_default();
     state.last_sync_ms = now_ms();
     // The CAS already advanced the persisted epoch; a delayed CDC invalidation
     // may have zeroed the local one, so the install must win. An epoch that is
@@ -239,16 +239,16 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     Ok(())
   }
 
-  /// Atomically flushes all Lua libraries for `tenant_id` in KV before clearing memory.
-  pub(crate) async fn apply_function_flush(&self, tenant_id: TenantId) -> Result<()> {
+  /// Atomically flushes all Lua libraries for `org_id` in KV before clearing memory.
+  pub(crate) async fn apply_function_flush(&self, org_id: OrgId) -> Result<()> {
     let backend = &self.backend;
-    let (begin, end) = func_range(tenant_id);
+    let (begin, end) = func_range(org_id);
     let next_epoch = backend
-      .cas_clear_entry_li(&func_epoch_key(tenant_id), &begin, &end)
+      .cas_clear_entry_li(&func_epoch_key(org_id), &begin, &end)
       .await?;
     let now = now_ms();
     let mut map = self.lua.borrow_mut();
-    let state = map.entry(tenant_id).or_default();
+    let state = map.entry(org_id).or_default();
     state.last_sync_ms = now;
     // A flush that committed under a newer epoch is the only one allowed to
     // replace the local registry, so a stale observation cannot clear a load
@@ -275,7 +275,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
   /// without mutating the local registry.
   pub(crate) async fn apply_function_restore(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     serialized: &[u8],
     mode: FunctionRestoreMode,
     budget: TimeoutBudget,
@@ -284,22 +284,22 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     let src_li = decode_function_restore(serialized)?;
     let backend = &self.backend;
     for attempt in 0..META_CAS_MAX_RETRY {
-      if let Err(err) = self.sync_func_if_stale(tenant_id, abort, true).await {
+      if let Err(err) = self.sync_func_if_stale(org_id, abort, true).await {
         return Err(server_err_to_lua(err));
       }
       let local_epoch = self
         .lua
         .borrow()
-        .get(&tenant_id)
+        .get(&org_id)
         .map_or(0, |state| state.func_epoch);
-      let existing = self.registry_rc(tenant_id);
+      let existing = self.registry_rc(org_id);
       let mut mutation_li = Vec::new();
       let (mut candidate, replace) = match mode {
         FunctionRestoreMode::Flush => {
           // `lib_name_li` also covers a library that registers no function, so
           // `FUNCTION RESTORE ... FLUSH` never leaves a stale row behind.
           for name in existing.lib_name_li() {
-            mutation_li.push(MutationEntry::delete(&func_entry_key(tenant_id, name)));
+            mutation_li.push(MutationEntry::delete(&func_entry_key(org_id, name)));
           }
           (FunctionRegistry::new(), false)
         }
@@ -312,16 +312,14 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
         let name = vm
           .function_load_opt(&mut candidate, src, replace, abort)
           .await?;
-        mutation_li.push(MutationEntry::put(&func_entry_key(tenant_id, &name), src));
+        mutation_li.push(MutationEntry::put(&func_entry_key(org_id, &name), src));
       }
       match backend
-        .cas_mutate_epoch(&func_epoch_key(tenant_id), Some(local_epoch), &mutation_li)
+        .cas_mutate_epoch(&func_epoch_key(org_id), Some(local_epoch), &mutation_li)
         .await
       {
         Ok(CasOutcome::Committed { next_epoch, .. }) => {
-          self
-            .finish_func_cas(tenant_id, next_epoch, candidate)
-            .await?;
+          self.finish_func_cas(org_id, next_epoch, candidate).await?;
           return Ok(());
         }
         Ok(CasOutcome::StaleEpoch) => {
@@ -344,12 +342,12 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
   /// # Errors
   ///
   /// Returns storage or decoding failures instead of trusting a stale epoch.
-  pub(crate) async fn sync_script_epoch(&self, tenant_id: TenantId) -> Result<()> {
-    let remote_epoch = self.script_epoch(tenant_id).await?;
+  pub(crate) async fn sync_script_epoch(&self, org_id: OrgId) -> Result<()> {
+    let remote_epoch = self.script_epoch(org_id).await?;
     let local_epoch = self
       .script_epoch
       .borrow()
-      .get(&tenant_id)
+      .get(&org_id)
       .copied()
       .unwrap_or(0);
     // Only a strictly newer flush epoch may discard the local script cache; an
@@ -358,13 +356,10 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       return Ok(());
     }
     let mut map = self.lua.borrow_mut();
-    let state = map.entry(tenant_id).or_default();
+    let state = map.entry(org_id).or_default();
     state.script_store = Rc::new(ScriptStore::new());
     drop(map);
-    self
-      .script_epoch
-      .borrow_mut()
-      .insert(tenant_id, remote_epoch);
+    self.script_epoch.borrow_mut().insert(org_id, remote_epoch);
     Ok(())
   }
 
@@ -372,29 +367,29 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
   ///
   /// The epoch only moves forward, so a delayed local observation can never
   /// roll the cache back below a flush that another peer already committed.
-  pub(crate) fn record_script_epoch(&self, tenant_id: TenantId, epoch: u64) {
+  pub(crate) fn record_script_epoch(&self, org_id: OrgId, epoch: u64) {
     let mut map = self.script_epoch.borrow_mut();
-    let slot = map.entry(tenant_id).or_insert(0);
+    let slot = map.entry(org_id).or_insert(0);
     *slot = (*slot).max(epoch);
   }
 
-  /// Reads the persisted `SCRIPT FLUSH` epoch of one tenant.
+  /// Reads the persisted `SCRIPT FLUSH` epoch of one org.
   ///
   /// # Errors
   ///
   /// Returns storage or decoding failures instead of assuming a zero epoch.
-  pub(crate) async fn script_epoch(&self, tenant_id: TenantId) -> Result<u64> {
+  pub(crate) async fn script_epoch(&self, org_id: OrgId) -> Result<u64> {
     let client = self.backend.client();
     let ts = client
       .tso()
       .await
       .map_err(|err| kv_error("valkey script tso failed", err))?;
-    self.script_epoch_at(tenant_id, ts).await
+    self.script_epoch_at(org_id, ts).await
   }
 
   /// Reads the persisted epoch at one already observed snapshot.
-  async fn script_epoch_at(&self, tenant_id: TenantId, ts: u64) -> Result<u64> {
-    let key = script_epoch_key(tenant_id);
+  async fn script_epoch_at(&self, org_id: OrgId, ts: u64) -> Result<u64> {
+    let key = script_epoch_key(org_id);
     let mut raw_li = self
       .backend
       .client()
@@ -421,10 +416,10 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
   /// Returns storage or decoding failures instead of reporting `NOSCRIPT`.
   pub(crate) async fn load_script_source(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     sha1: &[u8; SHA1_LEN],
   ) -> Result<(u64, Option<Vec<u8>>)> {
-    let (epoch, mut source_li) = self.load_script_source_many(tenant_id, &[*sha1]).await?;
+    let (epoch, mut source_li) = self.load_script_source_many(org_id, &[*sha1]).await?;
     Ok((epoch, source_li.pop().flatten()))
   }
 
@@ -439,7 +434,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
   /// Returns storage or decoding failures instead of reporting `NOSCRIPT`.
   pub(crate) async fn load_script_source_many(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     sha_li: &[[u8; SHA1_LEN]],
   ) -> Result<(u64, Vec<Option<Vec<u8>>>)> {
     if sha_li.is_empty() {
@@ -450,10 +445,10 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       .tso()
       .await
       .map_err(|err| kv_error("valkey script tso failed", err))?;
-    let epoch = self.script_epoch_at(tenant_id, ts).await?;
+    let epoch = self.script_epoch_at(org_id, ts).await?;
     let key_li = sha_li
       .iter()
-      .map(|sha1| script_entry_key(tenant_id, sha1, epoch))
+      .map(|sha1| script_entry_key(org_id, sha1, epoch))
       .collect();
     let source_li = client
       .get(GetReq {
@@ -480,11 +475,11 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
   /// Returns storage failures without touching the local cache.
   pub(crate) async fn persist_script_live(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     sha1: &[u8; SHA1_LEN],
     src: &[u8],
   ) -> Result<u64> {
-    let epoch_key = script_epoch_key(tenant_id);
+    let epoch_key = script_epoch_key(org_id);
     let client = self.backend.client();
     let cfg = TxnCfg {
       mode: TxnMode::Pessimistic,
@@ -520,7 +515,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
           return Err(err);
         }
       };
-      let key = script_entry_key(tenant_id, sha1, epoch);
+      let key = script_entry_key(org_id, sha1, epoch);
       if let Err(err) = txn.record_mutation_li(vec![MutationEntry::put(&key, src)], &key) {
         let _ = txn.rollback_in_place().await;
         return Err(kv_error("valkey script record failed", err));
@@ -540,19 +535,19 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     Err(Error::Protocol("valkey script commit retry exhausted"))
   }
 
-  /// Advances the tenant script flush epoch and drops every cached row.
+  /// Advances the org script flush epoch and drops every cached row.
   ///
   /// # Errors
   ///
   /// Returns storage failures and leaves the local cache untouched on failure.
-  pub(crate) async fn flush_script(&self, tenant_id: TenantId) -> Result<u64> {
-    let (begin, end) = script_range(tenant_id);
+  pub(crate) async fn flush_script(&self, org_id: OrgId) -> Result<u64> {
+    let (begin, end) = script_range(org_id);
     self
       .backend
-      .cas_clear_entry_li(&script_epoch_key(tenant_id), &begin, &end)
+      .cas_clear_entry_li(&script_epoch_key(org_id), &begin, &end)
       .await
   }
-  /// Resolves one login using pure tenant routing before authenticating against KV-synced ACLs.
+  /// Resolves one login using pure org routing before authenticating against KV-synced ACLs.
   pub(crate) async fn resolve_login_synced(
     &self,
     req: &EngineLoginReq<'_>,
@@ -561,34 +556,34 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     abort: &AbortToken,
     sync: &mut AclSyncClock,
   ) -> CoreResult<ValkeyAclUser, Error> {
-    let (tenant_id, tenant_name) = self.auth().resolve_tenant(req, timeout, abort).await?;
+    let (org_id, org_name) = self.auth().resolve_org(req, timeout, abort).await?;
     let now = now_ms();
     let session_fresh = sync.stamp.is_some_and(|(tid, at_ms)| {
-      tid == tenant_id && now.saturating_sub(at_ms) < SESSION_ACL_COOLDOWN_MS
+      tid == org_id && now.saturating_sub(at_ms) < SESSION_ACL_COOLDOWN_MS
     });
-    // A dirty tenant or a feed reconnect means the cached table is known to be
+    // A dirty org or a feed reconnect means the cached table is known to be
     // stale, so the cooldown can never suppress the mandatory reload.
-    let must_sync = self.acl_sync.borrow().dirty.contains(&tenant_id) || {
+    let must_sync = self.acl_sync.borrow().dirty.contains(&org_id) || {
       let synced_gen = self
         .acl_sync
         .borrow()
         .synced_gen
-        .get(&tenant_id)
+        .get(&org_id)
         .copied()
         .unwrap_or(0);
       synced_gen < self.acl_sync.borrow().resync_gen
     };
     if must_sync || !session_fresh {
-      // A cold session reloads the tenant ACL documents once, so a login sees
+      // A cold session reloads the org ACL documents once, so a login sees
       // every peer commit even before its CDC event reaches this core. A hot
       // session relies on the dirty flag instead of polling.
       if let Some(snapshot_tso) = self
-        .sync_acl_if_dirty(tenant_id, tenant_name.as_str(), true)
+        .sync_acl_if_dirty(org_id, org_name.as_str(), true)
         .await?
       {
-        sync.watermark = Some((tenant_id, snapshot_tso));
+        sync.watermark = Some((org_id, snapshot_tso));
       }
-      sync.stamp = Some((tenant_id, now));
+      sync.stamp = Some((org_id, now));
     }
     let res = self
       .auth()
@@ -601,12 +596,12 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     // core has not consumed its CDC event yet, so reload once before
     // reporting the authentication failure.
     if let Some(snapshot_tso) = self
-      .sync_acl_if_dirty(tenant_id, tenant_name.as_str(), true)
+      .sync_acl_if_dirty(org_id, org_name.as_str(), true)
       .await?
     {
-      sync.watermark = Some((tenant_id, snapshot_tso));
+      sync.watermark = Some((org_id, snapshot_tso));
     }
-    sync.stamp = Some((tenant_id, now_ms()));
+    sync.stamp = Some((org_id, now_ms()));
     // The retry is the authoritative outcome: a credential that only exists in
     // the refreshed snapshot must succeed, and a retry failure (for example a
     // storage fault) must reach the caller instead of the first stale error.
@@ -627,13 +622,13 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       peer_host,
       budget,
       abort,
-      tenant_id,
-      tenant_name,
+      org_id,
+      org_name,
     } = ctx;
-    if let Some(snapshot_tso) = self.sync_acl_if_dirty(tenant_id, tenant_name, true).await? {
-      sync.watermark = Some((tenant_id, snapshot_tso));
+    if let Some(snapshot_tso) = self.sync_acl_if_dirty(org_id, org_name, true).await? {
+      sync.watermark = Some((org_id, snapshot_tso));
     }
-    sync.stamp = Some((tenant_id, now_ms()));
+    sync.stamp = Some((org_id, now_ms()));
     match self
       .auth()
       .resolve_with_host(req, peer_host, budget, abort)

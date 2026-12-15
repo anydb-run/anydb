@@ -49,9 +49,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     remap: RowRemap<'_>,
   ) -> Result<()> {
     let dst_db = dst_fence.entry.phys;
-    let old_prefix = version_start(self.tenant_id, self.phys_db.get(), src_version);
-    let new_prefix = version_start(self.tenant_id, dst_db, dst_version);
-    let end = version_end(self.tenant_id, self.phys_db.get(), src_version);
+    let old_prefix = version_start(self.org_id, self.phys_db.get(), src_version);
+    let new_prefix = version_start(self.org_id, dst_db, dst_version);
+    let end = version_end(self.org_id, self.phys_db.get(), src_version);
     let mut cursor = old_prefix.clone();
     loop {
       let pair_li = self.view_scan(view, &cursor, &end, COPY_SCAN_BATCH).await?;

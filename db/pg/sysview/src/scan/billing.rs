@@ -1,8 +1,8 @@
 use super::{stream::system_schema_row, *};
 use crate::oid::{cached_oid_map, derived_rel_type};
 
-pub(super) fn table_count<S: MetaSource>(source: &S, tenant: TenantId, db: DatabaseId) -> u64 {
-  source.table_count(tenant, db)
+pub(super) fn table_count<S: MetaSource>(source: &S, org: OrgId, db: DatabaseId) -> u64 {
+  source.table_count(org, db)
 }
 
 pub(super) fn resolve_state<S: MetaSource>(
@@ -137,13 +137,13 @@ pub(super) fn resolve_catalog_state<S: MetaSource>(
   }
   if let Some(attrelid) = lookup.attrelid {
     for scope in scope_li {
-      if let Some(table) = source.table_by_oid(scope.tenant, scope.db, attrelid) {
+      if let Some(table) = source.table_by_oid(scope.org, scope.db, attrelid) {
         return point_table_state(kind, table, source, ctx);
       }
     }
     if kind == CatalogKind::Attribute {
       for scope in scope_li {
-        if let Some(view) = source.view_by_oid(scope.tenant, scope.db, attrelid) {
+        if let Some(view) = source.view_by_oid(scope.org, scope.db, attrelid) {
           return State::Buffer {
             row_li: view_attribute_row_li(&view),
             next: 0,
@@ -166,7 +166,7 @@ pub(super) fn resolve_catalog_state<S: MetaSource>(
       return State::Done;
     };
     for scope in scope_li {
-      if let Some(table) = source.table_by_name(scope.tenant, scope.db, schema_id, name) {
+      if let Some(table) = source.table_by_name(scope.org, scope.db, schema_id, name) {
         return point_table_state(kind, table, source, ctx);
       }
     }
@@ -207,15 +207,15 @@ pub(super) fn catalog_oid_state<S: MetaSource>(
   let local_scope_li: Vec<Scope> = scope_li
     .iter()
     .copied()
-    .filter(|scope| scope.tenant == ctx.session.tenant_id && scope.db == ctx.session.db_id)
+    .filter(|scope| scope.org == ctx.session.org_id && scope.db == ctx.session.db_id)
     .collect();
   match kind {
     CatalogKind::Class => {
       for scope in scope_li {
-        if let Some(table) = source.table_by_oid(scope.tenant, scope.db, oid) {
+        if let Some(table) = source.table_by_oid(scope.org, scope.db, oid) {
           let rel_type = derived_rel_type(table.meta.pg_oid);
           return State::Buffer {
-            row_li: vec![class_row(source, scope.tenant, &table, rel_type)],
+            row_li: vec![class_row(source, scope.org, &table, rel_type)],
             next: 0,
           };
         }
@@ -243,7 +243,7 @@ pub(super) fn catalog_oid_state<S: MetaSource>(
         return State::Done;
       };
       for scope in scope_li {
-        if let Some(schema) = source.schema_by_id(scope.tenant, scope.db, schema_id) {
+        if let Some(schema) = source.schema_by_id(scope.org, scope.db, schema_id) {
           return State::Buffer {
             row_li: vec![namespace_row(source, *scope, &schema)],
             next: 0,
@@ -255,8 +255,8 @@ pub(super) fn catalog_oid_state<S: MetaSource>(
     CatalogKind::Database => {
       for scope in scope_li {
         let mut index = 0;
-        while let Some(db) = source.database_at(scope.tenant, index) {
-          if db.pg_oid == oid && ctx.session.admits(scope.tenant, db.db_id) {
+        while let Some(db) = source.database_at(scope.org, index) {
+          if db.pg_oid == oid && ctx.session.admits(scope.org, db.db_id) {
             return State::Buffer {
               row_li: vec![database_row(source, *scope, &db)],
               next: 0,
@@ -269,7 +269,7 @@ pub(super) fn catalog_oid_state<S: MetaSource>(
     }
     CatalogKind::View | CatalogKind::MatView => {
       for scope in scope_li {
-        if let Some(view) = source.view_by_oid(scope.tenant, scope.db, oid) {
+        if let Some(view) = source.view_by_oid(scope.org, scope.db, oid) {
           return State::Buffer {
             row_li: vec![view_row_for(kind, source, *scope, &view)],
             next: 0,
@@ -281,7 +281,7 @@ pub(super) fn catalog_oid_state<S: MetaSource>(
     CatalogKind::Sequence | CatalogKind::SequenceView => {
       for scope in scope_li {
         let mut index = 0;
-        while let Some(sequence) = source.sequence_at(scope.tenant, scope.db, index) {
+        while let Some(sequence) = source.sequence_at(scope.org, scope.db, index) {
           if sequence_oid(&sequence) == oid {
             return State::Buffer {
               row_li: vec![sequence_row_for(kind, source, *scope, &sequence, oid)],
@@ -300,7 +300,7 @@ pub(super) fn catalog_oid_state<S: MetaSource>(
     CatalogKind::Trigger => trigger_oid_state(source, ctx, scope_li, oid),
     kind if is_table_oid_catalog(kind) => {
       for scope in scope_li {
-        if let Some(table) = source.table_by_oid(scope.tenant, scope.db, oid) {
+        if let Some(table) = source.table_by_oid(scope.org, scope.db, oid) {
           return point_table_state(kind, table, source, ctx);
         }
       }
@@ -309,7 +309,7 @@ pub(super) fn catalog_oid_state<S: MetaSource>(
     CatalogKind::Enum => {
       for scope in scope_li {
         let mut index = 0;
-        while let Some(item) = source.enum_at(scope.tenant, scope.db, index) {
+        while let Some(item) = source.enum_at(scope.org, scope.db, index) {
           if let Some(label) = item.label_li.iter().find(|label| label.pg_oid == oid) {
             return State::Buffer {
               row_li: vec![enum_label_row(label, &item)],
@@ -326,7 +326,7 @@ pub(super) fn catalog_oid_state<S: MetaSource>(
       for scope in &local_scope_li {
         row_li.extend(
           source
-            .extension_li(scope.tenant, scope.db)
+            .extension_li(scope.org, scope.db)
             .into_iter()
             .filter(|ext| ext.oid == oid)
             .map(extension_row),
@@ -376,7 +376,7 @@ pub(super) fn enumeration_state<S: MetaSource>(
   let local_scope_li: Vec<Scope> = scope_li
     .iter()
     .copied()
-    .filter(|scope| scope.tenant == ctx.session.tenant_id && scope.db == ctx.session.db_id)
+    .filter(|scope| scope.org == ctx.session.org_id && scope.db == ctx.session.db_id)
     .collect();
   match kind {
     CatalogKind::Class => State::Buffer {
@@ -388,7 +388,7 @@ pub(super) fn enumeration_state<S: MetaSource>(
       next: 0,
     },
     CatalogKind::Database => State::Database {
-      tenant_index: 0,
+      org_index: 0,
       db_index: 0,
     },
     CatalogKind::Rewrite => State::Buffer {
@@ -409,7 +409,7 @@ pub(super) fn enumeration_state<S: MetaSource>(
     CatalogKind::Inherits => {
       let mut row_li = Vec::new();
       for scope in scope_li {
-        row_li.extend(source.inherits_li(scope.tenant, scope.db).into_iter().map(
+        row_li.extend(source.inherits_li(scope.org, scope.db).into_iter().map(
           |(child, parent, seqno, pending)| {
             vec![
               datum::oid(child),
@@ -513,7 +513,7 @@ pub(super) fn enumeration_state<S: MetaSource>(
       for scope in &local_scope_li {
         row_li.extend(
           source
-            .extension_li(scope.tenant, scope.db)
+            .extension_li(scope.org, scope.db)
             .into_iter()
             .map(extension_row),
         );
@@ -525,7 +525,7 @@ pub(super) fn enumeration_state<S: MetaSource>(
       for scope in &local_scope_li {
         row_li.extend(
           source
-            .available_extension_li(scope.tenant, scope.db)
+            .available_extension_li(scope.org, scope.db)
             .into_iter()
             .map(|ext| {
               vec![
@@ -619,7 +619,7 @@ pub(super) fn index_oid_state<S: MetaSource>(
   let oid_map = cached_oid_map(ctx, source);
   for scope in scope_li {
     let mut table_index = 0;
-    while let Some(table) = source.table_at(scope.tenant, scope.db, table_index) {
+    while let Some(table) = source.table_at(scope.org, scope.db, table_index) {
       if let Some(slot) = effective_index_li(&table, &oid_map)
         .iter()
         .position(|(index, _)| index.pg_oid == oid)
@@ -645,7 +645,7 @@ pub(super) fn constraint_oid_state<S: MetaSource>(
 ) -> State {
   for scope in scope_li {
     let mut table_index = 0;
-    while let Some(table) = source.table_at(scope.tenant, scope.db, table_index) {
+    while let Some(table) = source.table_at(scope.org, scope.db, table_index) {
       for (slot, constraint) in table.meta.constraint_li.iter().enumerate() {
         if constraint.pg_oid.get() != oid {
           continue;

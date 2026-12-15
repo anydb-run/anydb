@@ -86,7 +86,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       )
     } else {
       let Some((start, end)) =
-        zset_score_range(self.tenant_id, self.phys_db.get(), meta.version, min, max)
+        zset_score_range(self.org_id, self.phys_db.get(), meta.version, min, max)
       else {
         self.finish_txn(txn, mutation_li).await?;
         return Ok(0);
@@ -135,7 +135,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       )
     } else {
       let Some((start, end)) =
-        zset_lex_range(self.tenant_id, self.phys_db.get(), meta.version, min, max)
+        zset_lex_range(self.org_id, self.phys_db.get(), meta.version, min, max)
       else {
         self.finish_txn(txn, mutation_li).await?;
         return Ok(0);
@@ -503,7 +503,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     if start >= end {
       return Ok(Vec::new());
     }
-    let prefix = zset_data_start(self.tenant_id, self.phys_db.get(), version);
+    let prefix = zset_data_start(self.org_id, self.phys_db.get(), version);
     let mut cursor = start.to_vec();
     let mut out = Vec::new();
     loop {

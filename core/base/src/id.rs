@@ -1,4 +1,4 @@
-//! Tenant and object identifiers plus the shared SQL privilege bits.
+//! Org and object identifiers plus the shared SQL privilege bits.
 //!
 //! [`Oid`] is an engine-neutral 32-bit catalog object identifier; the
 //! PostgreSQL wire OID mapping lives solely in `db/pg/err::OidMap`.
@@ -55,15 +55,15 @@ macro_rules! define_id {
 }
 
 define_id!(
-  TenantId,
+  OrgId,
   u64,
-  "Identifies one tenant in the 4-level TenantId -> DatabaseId -> SchemaId -> TableId hierarchy; zero is reserved for system catalog metadata."
+  "Identifies one org in the 4-level OrgId -> DatabaseId -> SchemaId -> TableId hierarchy; zero is reserved for system catalog metadata."
 );
 
 define_id!(
   DatabaseId,
   u64,
-  "Identifies one PostgreSQL database inside a tenant."
+  "Identifies one PostgreSQL database inside an org."
 );
 define_id!(SchemaId, u64, "Identifies one schema inside a database.");
 define_id!(
@@ -82,26 +82,22 @@ define_id!(
   "Identifies one column; also used as the Apache Fory tag id."
 );
 define_id!(IndexId, u64, "Identifies one secondary index.");
-define_id!(
-  UserId,
-  u64,
-  "Stable tenant user shared across engine logins."
-);
+define_id!(UserId, u64, "Stable org user shared across engine logins.");
 define_id!(RoleId, u64, "Identifies one role.");
 
-/// Non-zero tenant identifier of a real user tenant.
+/// Non-zero org identifier of a real user org.
 ///
-/// [`TenantId`] stays a wire-compatible raw `u64` whose zero value still marks
-/// the system catalog namespace. A [`TenantScope`] distinguishes the two at the
-/// type level, so storage code never has to guess whether a zero tenant means
+/// [`OrgId`] stays a wire-compatible raw `u64` whose zero value still marks
+/// the system catalog namespace. A [`OrgScope`] distinguishes the two at the
+/// type level, so storage code never has to guess whether a zero org means
 /// "system" or "uninitialized". The `NonZeroU64` niche keeps
-/// `Option<UserTenantId>` at eight bytes.
+/// `Option<UserOrgId>` at eight bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
-pub struct UserTenantId(NonZeroU64);
+pub struct UserOrgId(NonZeroU64);
 
-impl UserTenantId {
-  /// Wraps a non-zero user tenant identifier, rejecting zero.
+impl UserOrgId {
+  /// Wraps a non-zero user org identifier, rejecting zero.
   #[inline]
   pub const fn new(raw: u64) -> Option<Self> {
     match NonZeroU64::new(raw) {
@@ -116,7 +112,7 @@ impl UserTenantId {
     Self(raw)
   }
 
-  /// Returns the raw user tenant identifier.
+  /// Returns the raw user org identifier.
   #[inline]
   pub const fn get(self) -> u64 {
     self.0.get()
@@ -124,92 +120,92 @@ impl UserTenantId {
 
   /// Converts to the wire-compatible catalog identifier.
   #[inline]
-  pub const fn tenant_id(self) -> TenantId {
-    TenantId::new(self.0.get())
+  pub const fn org_id(self) -> OrgId {
+    OrgId::new(self.0.get())
   }
 }
 
-impl fmt::Display for UserTenantId {
+impl fmt::Display for UserOrgId {
   #[inline]
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     fmt::Display::fmt(&self.0.get(), f)
   }
 }
 
-impl From<UserTenantId> for u64 {
+impl From<UserOrgId> for u64 {
   #[inline]
-  fn from(value: UserTenantId) -> Self {
+  fn from(value: UserOrgId) -> Self {
     value.get()
   }
 }
 
-impl From<UserTenantId> for TenantId {
+impl From<UserOrgId> for OrgId {
   #[inline]
-  fn from(value: UserTenantId) -> Self {
-    value.tenant_id()
+  fn from(value: UserOrgId) -> Self {
+    value.org_id()
   }
 }
 
-impl TryFrom<u64> for UserTenantId {
+impl TryFrom<u64> for UserOrgId {
   type Error = Error;
 
   #[inline]
   fn try_from(value: u64) -> Result<Self> {
-    Self::new(value).ok_or(Error::Scope("tenant id must be non-zero"))
+    Self::new(value).ok_or(Error::Scope("org id must be non-zero"))
   }
 }
 
-impl TryFrom<TenantId> for UserTenantId {
+impl TryFrom<OrgId> for UserOrgId {
   type Error = Error;
 
   #[inline]
-  fn try_from(value: TenantId) -> Result<Self> {
+  fn try_from(value: OrgId) -> Result<Self> {
     Self::try_from(value.get())
   }
 }
 
-/// Namespace a tenant-scoped operation runs in.
+/// Namespace an org-scoped operation runs in.
 ///
-/// `System` covers the shared catalog and control plane; `Tenant` carries a
+/// `System` covers the shared catalog and control plane; `Org` carries a
 /// compiler-proven non-zero identifier. Callers convert the wire `u64` once at
 /// the boundary and pass this value inward, so no inner layer re-checks zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum TenantScope {
+pub enum OrgScope {
   /// Shared system catalog and cluster control plane.
   System,
-  /// One real user tenant.
-  Tenant(UserTenantId),
+  /// One real user org.
+  Org(UserOrgId),
 }
 
-impl TenantScope {
-  /// Raw tenant identifier of the system catalog namespace.
-  pub const SYSTEM_RAW: TenantId = TenantId::new(0);
+impl OrgScope {
+  /// Raw org identifier of the system catalog namespace.
+  pub const SYSTEM_RAW: OrgId = OrgId::new(0);
 
-  /// Resolves a wire tenant identifier, mapping zero to [`Self::System`].
+  /// Resolves a wire org identifier, mapping zero to [`Self::System`].
   #[inline]
   pub const fn from_raw(raw: u64) -> Result<Self> {
-    match UserTenantId::new(raw) {
-      Some(id) => Ok(Self::Tenant(id)),
+    match UserOrgId::new(raw) {
+      Some(id) => Ok(Self::Org(id)),
       None => Ok(Self::System),
     }
   }
 
-  /// Resolves a wire tenant identifier, rejecting zero.
+  /// Resolves a wire org identifier, rejecting zero.
   ///
-  /// Use this when the caller already proved the row belongs to a user tenant
+  /// Use this when the caller already proved the row belongs to a user org
   /// and a system row would be a contract violation.
   #[inline]
-  pub const fn tenant(raw: u64) -> Result<Self> {
-    match UserTenantId::new(raw) {
-      Some(id) => Ok(Self::Tenant(id)),
-      None => Err(Error::Scope("tenant id must be non-zero")),
+  pub const fn org(raw: u64) -> Result<Self> {
+    match UserOrgId::new(raw) {
+      Some(id) => Ok(Self::Org(id)),
+      None => Err(Error::Scope("org id must be non-zero")),
     }
   }
 
-  /// Wraps an already validated user tenant.
+  /// Wraps an already validated user org.
   #[inline]
-  pub const fn of(id: UserTenantId) -> Self {
-    Self::Tenant(id)
+  pub const fn of(id: UserOrgId) -> Self {
+    Self::Org(id)
   }
 
   /// Whether this scope is the shared system catalog.
@@ -218,59 +214,59 @@ impl TenantScope {
     matches!(self, Self::System)
   }
 
-  /// Whether this scope is a real user tenant.
+  /// Whether this scope is a real user org.
   #[inline]
-  pub const fn is_tenant(self) -> bool {
-    matches!(self, Self::Tenant(_))
+  pub const fn is_org(self) -> bool {
+    matches!(self, Self::Org(_))
   }
 
-  /// User tenant identifier, if any.
+  /// User org identifier, if any.
   #[inline]
-  pub const fn user(self) -> Option<UserTenantId> {
+  pub const fn user(self) -> Option<UserOrgId> {
     match self {
       Self::System => None,
-      Self::Tenant(id) => Some(id),
+      Self::Org(id) => Some(id),
     }
   }
 
   /// Wire-compatible identifier; the system scope maps to zero.
   #[inline]
-  pub const fn tenant_id(self) -> TenantId {
+  pub const fn org_id(self) -> OrgId {
     match self {
       Self::System => Self::SYSTEM_RAW,
-      Self::Tenant(id) => id.tenant_id(),
+      Self::Org(id) => id.org_id(),
     }
   }
 }
 
-impl From<UserTenantId> for TenantScope {
+impl From<UserOrgId> for OrgScope {
   #[inline]
-  fn from(id: UserTenantId) -> Self {
-    Self::Tenant(id)
+  fn from(id: UserOrgId) -> Self {
+    Self::Org(id)
   }
 }
 
-impl TryFrom<TenantId> for TenantScope {
+impl TryFrom<OrgId> for OrgScope {
   type Error = Error;
 
   #[inline]
-  fn try_from(id: TenantId) -> Result<Self> {
-    Self::tenant(id.get())
+  fn try_from(id: OrgId) -> Result<Self> {
+    Self::org(id.get())
   }
 }
 
 /// Administrative breadth of one authenticated role.
 ///
-/// A tenant-scoped deployment never stores this value in a global table: the
-/// scope travels with the role metadata of its own tenant, so the same role
-/// name can carry different breadth in different tenants.
+/// An org-scoped deployment never stores this value in a global table: the
+/// scope travels with the role metadata of its own org, so the same role
+/// name can carry different breadth in different orgs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 #[repr(u8)]
 pub enum RoleScope {
-  /// May read and administer every tenant.
+  /// May read and administer every org.
   ClusterSuperuser = 0,
-  /// May read and administer every database of one tenant.
-  TenantAdmin = 1,
+  /// May read and administer every database of one org.
+  OrgAdmin = 1,
   /// Confined to the current database.
   #[default]
   DatabaseScoped = 2,
@@ -288,7 +284,7 @@ impl RoleScope {
   pub const fn from_u8(raw: u8) -> Option<Self> {
     match raw {
       0 => Some(Self::ClusterSuperuser),
-      1 => Some(Self::TenantAdmin),
+      1 => Some(Self::OrgAdmin),
       2 => Some(Self::DatabaseScoped),
       _ => None,
     }
@@ -485,8 +481,8 @@ impl HandleKind {
 
 /// Contiguous half-open range of physical identifiers.
 ///
-/// One extent spans the physical tables of every database inside a tenant, so
-/// `DROP DATABASE` and `DROP TENANT` can destroy a single interval instead of
+/// One extent spans the physical tables of every database inside an org, so
+/// `DROP DATABASE` and `DROP ORG` can destroy a single interval instead of
 /// enumerating tables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct PhysExtent {

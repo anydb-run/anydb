@@ -69,7 +69,7 @@ pub(crate) fn table_row_li(
     .iter()
     .filter(|table| cat.table_visible(table, family, session))
     .map(|table| {
-      let owner = cat.owner_name(session.tenant_id, session.db_id, table.schema_id);
+      let owner = cat.owner_name(session.org_id, session.db_id, table.schema_id);
       DictRow::new(ColRef::Name(column::TABLE_COL_LI))
         .text("OWNER", owner)
         .text("TABLE_NAME", table.name.as_str())
@@ -181,7 +181,7 @@ pub(crate) fn tab_column_row_li(
     .iter()
     .filter(|table| cat.table_visible(table, family, session))
   {
-    let owner = cat.owner_name(session.tenant_id, session.db_id, table.schema_id);
+    let owner = cat.owner_name(session.org_id, session.db_id, table.schema_id);
     for col in table.column_li.iter().filter(|col| !col.dropped) {
       row_li.push(tab_column_row(
         owner,
@@ -198,7 +198,7 @@ pub(crate) fn tab_column_row_li(
     .filter(|object| object.kind == DictObjectKind::View)
     .filter(|object| cat.object_visible(object, family, session))
   {
-    let owner = cat.owner_name(session.tenant_id, session.db_id, object.schema_id);
+    let owner = cat.owner_name(session.org_id, session.db_id, object.schema_id);
     for col in object.column_li.iter().filter(|col| !col.dropped) {
       row_li.push(tab_column_row(
         owner,
@@ -228,7 +228,7 @@ pub(crate) fn tab_col_row_li(
     .iter()
     .filter(|table| cat.table_visible(table, family, session))
   {
-    let owner = cat.owner_name(session.tenant_id, session.db_id, table.schema_id);
+    let owner = cat.owner_name(session.org_id, session.db_id, table.schema_id);
     for col in &table.column_li {
       row_li.push(tab_column_row(
         owner,
@@ -245,7 +245,7 @@ pub(crate) fn tab_col_row_li(
     .filter(|object| object.kind == DictObjectKind::View)
     .filter(|object| cat.object_visible(object, family, session))
   {
-    let owner = cat.owner_name(session.tenant_id, session.db_id, object.schema_id);
+    let owner = cat.owner_name(session.org_id, session.db_id, object.schema_id);
     for col in &object.column_li {
       row_li.push(tab_column_row(
         owner,
@@ -272,7 +272,7 @@ pub(crate) fn tab_comment_row_li(
     .iter()
     .filter(|table| cat.table_visible(table, family, session))
   {
-    let owner = cat.owner_name(session.tenant_id, session.db_id, table.schema_id);
+    let owner = cat.owner_name(session.org_id, session.db_id, table.schema_id);
     row_li.push(
       DictRow::new(ColRef::Name(column::TAB_COMMENT_COL_LI))
         .text("OWNER", owner)
@@ -288,7 +288,7 @@ pub(crate) fn tab_comment_row_li(
     .filter(|object| object.kind == DictObjectKind::View)
     .filter(|object| cat.object_visible(object, family, session))
   {
-    let owner = cat.owner_name(session.tenant_id, session.db_id, object.schema_id);
+    let owner = cat.owner_name(session.org_id, session.db_id, object.schema_id);
     row_li.push(
       DictRow::new(ColRef::Name(column::TAB_COMMENT_COL_LI))
         .text("OWNER", owner)
@@ -329,7 +329,7 @@ pub(crate) fn col_comment_row_li(
     .iter()
     .filter(|table| cat.table_visible(table, family, session))
   {
-    let owner = cat.owner_name(session.tenant_id, session.db_id, table.schema_id);
+    let owner = cat.owner_name(session.org_id, session.db_id, table.schema_id);
     for col in table.column_li.iter().filter(|col| !col.dropped) {
       row_li.push(col_comment_row(owner, table.name.as_str(), col, con_id));
     }
@@ -340,7 +340,7 @@ pub(crate) fn col_comment_row_li(
     .filter(|object| object.kind == DictObjectKind::View)
     .filter(|object| cat.object_visible(object, family, session))
   {
-    let owner = cat.owner_name(session.tenant_id, session.db_id, object.schema_id);
+    let owner = cat.owner_name(session.org_id, session.db_id, object.schema_id);
     for col in object.column_li.iter().filter(|col| !col.dropped) {
       row_li.push(col_comment_row(owner, object.name.as_str(), col, con_id));
     }
@@ -388,7 +388,7 @@ pub(crate) fn constraint_row_li(
     .iter()
     .filter(|table| cat.table_visible(table, family, session))
   {
-    let owner = cat.owner_name(session.tenant_id, session.db_id, table.schema_id);
+    let owner = cat.owner_name(session.org_id, session.db_id, table.schema_id);
     for constraint in &table.constraint_li {
       let index = constraint_index(table, constraint);
       row_li.push(
@@ -439,7 +439,7 @@ fn push_cons_column_row<'a>(
   table: &'a DictTable,
   session: &DictSession,
 ) {
-  let owner = cat.owner_name(session.tenant_id, session.db_id, table.schema_id);
+  let owner = cat.owner_name(session.org_id, session.db_id, table.schema_id);
   let con_id = id_i64(session.db_id.get());
   for constraint in &table.constraint_li {
     for (position, col_id) in constraint.col_id_li.iter().enumerate() {
@@ -481,7 +481,7 @@ pub(crate) fn index_row_li(
     .iter()
     .filter(|table| cat.table_visible(table, family, session))
   {
-    let owner = cat.owner_name(session.tenant_id, session.db_id, table.schema_id);
+    let owner = cat.owner_name(session.org_id, session.db_id, table.schema_id);
     for index in &table.index_li {
       row_li.push(
         DictRow::new(ColRef::Name(column::INDEX_COL_LI))
@@ -547,7 +547,7 @@ pub(crate) fn ind_column_row_li(
     .iter()
     .filter(|table| cat.table_visible(table, family, session))
   {
-    let owner = cat.owner_name(session.tenant_id, session.db_id, table.schema_id);
+    let owner = cat.owner_name(session.org_id, session.db_id, table.schema_id);
     for index in &table.index_li {
       for (position, col_id) in index.col_id_li.iter().enumerate() {
         let Some(col) = table.column(*col_id) else {

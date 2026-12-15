@@ -19,7 +19,7 @@ use std::rc::Rc;
 
 use anydb::{AnyDbConfig, QueryOutcome, auth::auth_lookup};
 use anydb_base::{
-  DatabaseId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, StorageTier, TableId, TenantId,
+  DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, StorageTier, TableId,
   TierPolicy, TimeoutBudget, TimeoutCeiling,
 };
 use anydb_copr::{column_ref, order_by};
@@ -58,7 +58,7 @@ fn dataset_ty() -> Vec<SqlType> {
 /// Catalog facts shared by the hot and cold bindings.
 fn snapshot(cold: bool) -> Result<SchemaSnapshot, TestError> {
   let mut table = shared_table(SharedTableSpec {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(1),
     schema_id: SchemaId::new(1),
     table_id: TableId::new(100),
@@ -85,7 +85,7 @@ fn snapshot(cold: bool) -> Result<SchemaSnapshot, TestError> {
 
 /// Binds one statement against a detached catalog snapshot.
 fn bind(snapshot: &SchemaSnapshot, sql: &str) -> Result<PlanIr, TestError> {
-  let ctx = BindContext::<PgDialect>::new(TenantId::new(1), DatabaseId::new(1), "offline", "alice");
+  let ctx = BindContext::<PgDialect>::new(OrgId::new(1), DatabaseId::new(1), "offline", "alice");
   Ok(bind_sql(
     snapshot,
     ctx,
@@ -205,10 +205,10 @@ async fn run_sql(
 /// Opens the embedded session with the shared four-row table.
 async fn seeded_session() -> Result<test_support::MockSession, TestError> {
   let engine = Rc::new(test_support::mock_engine(&AnyDbConfig::default())?);
-  let (tenant, database, role) = engine
+  let (org, database, role) = engine
     .seed("tier1", "tier1_db", "alice", TimeoutCeiling::default())
     .await?;
-  let auth = auth_lookup(tenant, database, role).identity.clone();
+  let auth = auth_lookup(org, database, role).identity.clone();
   let mut session = test_support::MockSession::new(engine, auth);
   run_sql(
     &mut session,

@@ -103,15 +103,15 @@ pub(crate) fn apply_db_undo_op(host: &EmbedPluginHost, op: &DbUndoOp) {
       prev,
       next: _,
     } => {
-      let (tenant_id, db_id) = (scope.tenant_id, scope.db_id);
+      let (org_id, db_id) = (scope.org_id, scope.db_id);
       match prev {
         Some((schema_id, object_id, record)) => {
-          host.record_ext_meta(tenant_id, db_id, name, *schema_id, *object_id);
-          host.record_ext_record(tenant_id, db_id, record);
+          host.record_ext_meta(org_id, db_id, name, *schema_id, *object_id);
+          host.record_ext_record(org_id, db_id, record);
         }
         None => {
-          let _ = host.take_ext_meta(tenant_id, db_id, name);
-          let _ = host.take_ext_record(tenant_id, db_id, name);
+          let _ = host.take_ext_meta(org_id, db_id, name);
+          let _ = host.take_ext_record(org_id, db_id, name);
         }
       }
     }
@@ -121,13 +121,13 @@ pub(crate) fn apply_db_undo_op(host: &EmbedPluginHost, op: &DbUndoOp) {
       prev,
       next: _,
     } => {
-      let (tenant_id, db_id) = (scope.tenant_id, scope.db_id);
+      let (org_id, db_id) = (scope.org_id, scope.db_id);
       match prev {
         Some((schema_id, object_id)) => {
-          host.record_c_func_meta(tenant_id, db_id, name, *schema_id, *object_id);
+          host.record_c_func_meta(org_id, db_id, name, *schema_id, *object_id);
         }
         None => {
-          let _ = host.take_c_func_meta(tenant_id, db_id, name);
+          let _ = host.take_c_func_meta(org_id, db_id, name);
         }
       }
     }
@@ -151,7 +151,7 @@ pub(crate) struct CFuncLoadReq {
   pub volatility: u8,
   /// Database view owning the loaded record.
   pub db_scope: PluginScope,
-  /// `(tenant, database)` scope installed around every C ABI invocation.
+  /// `(org, database)` scope installed around every C ABI invocation.
   #[cfg(feature = "pg_abi")]
   pub scope: anydb_pg_abi::AbiScope,
 }

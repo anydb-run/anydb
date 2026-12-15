@@ -111,7 +111,7 @@ pub(super) fn composite_type_row_li<S: MetaSource>(
   let mut row_li = Vec::new();
   for scope in scope_li {
     let mut index = 0;
-    while let Some(table) = source.table_at(scope.tenant, scope.db, index) {
+    while let Some(table) = source.table_at(scope.org, scope.db, index) {
       if let Some(rel_type) = oid_map.rel_type(table.meta.pg_oid)
         && target.is_none_or(|oid| oid == rel_type)
       {
@@ -125,7 +125,7 @@ pub(super) fn composite_type_row_li<S: MetaSource>(
       index += 1;
     }
     let mut view_index = 0;
-    while let Some(view) = source.view_at(scope.tenant, scope.db, view_index) {
+    while let Some(view) = source.view_at(scope.org, scope.db, view_index) {
       if let Some(rel_type) = oid_map.rel_type(view.view_id)
         && target.is_none_or(|oid| oid == rel_type)
       {

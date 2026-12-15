@@ -12,7 +12,7 @@
 use core::mem::size_of;
 use std::time::Instant;
 
-use anydb_base::{TenantId, TimeoutBudget};
+use anydb_base::{OrgId, TimeoutBudget};
 use anydb_kv::{GetReq, KvClient, MutOp, MutationEntry, ReadMode};
 use ihash::{HashMap, HashMapExt};
 use zerocopy::{
@@ -42,8 +42,8 @@ pub const GC_STAMP_FINALIZED: u8 = 1;
 #[repr(C)]
 #[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
 pub(crate) struct GcCommitStampKeyTail {
-  pub(crate) tenant_id: U64,
-  pub(crate) tenant_gen: U64,
+  pub(crate) org_id: U64,
+  pub(crate) org_gen: U64,
   pub(crate) space: u8,
   pub(crate) db_id: U64,
   pub(crate) version: U64,
@@ -128,12 +128,12 @@ impl GcCommitStamp {
   }
 }
 
-/// Builds the durable commit-stamp key of `(tenant_id, phys, version)`.
+/// Builds the durable commit-stamp key of `(org_id, phys, version)`.
 #[must_use]
-pub fn gc_commit_stamp_key(tenant_id: TenantId, phys: PhysDb, version: u64) -> Vec<u8> {
+pub fn gc_commit_stamp_key(org_id: OrgId, phys: PhysDb, version: u64) -> Vec<u8> {
   let tail = GcCommitStampKeyTail {
-    tenant_id: U64::new(tenant_id.get()),
-    tenant_gen: U64::new(phys.tenant_gen()),
+    org_id: U64::new(org_id.get()),
+    org_gen: U64::new(phys.org_gen()),
     space: phys.space().tag(),
     db_id: U64::new(phys.id()),
     version: U64::new(version),
@@ -146,7 +146,7 @@ pub fn gc_commit_stamp_key(tenant_id: TenantId, phys: PhysDb, version: u64) -> V
 
 /// Decodes one durable commit-stamp key.
 #[must_use]
-pub fn parse_gc_commit_stamp_key(raw: &[u8]) -> Option<(TenantId, PhysDb, u64)> {
+pub fn parse_gc_commit_stamp_key(raw: &[u8]) -> Option<(OrgId, PhysDb, u64)> {
   let tail_raw = raw.strip_prefix(SYS_VALKEY_DROP_TS)?;
   let tail = GcCommitStampKeyTail::ref_from_bytes(tail_raw).ok()?;
   let space = DbSpace::from_tag(tail.space)?;
@@ -154,12 +154,8 @@ pub fn parse_gc_commit_stamp_key(raw: &[u8]) -> Option<(TenantId, PhysDb, u64)> 
     DbSpace::Identity => PhysDb::identity(tail.db_id.get()),
     DbSpace::Rotation => PhysDb::rotation(tail.db_id.get()),
   }
-  .with_gen(tail.tenant_gen.get());
-  Some((
-    TenantId::new(tail.tenant_id.get()),
-    phys,
-    tail.version.get(),
-  ))
+  .with_gen(tail.org_gen.get());
+  Some((OrgId::new(tail.org_id.get()), phys, tail.version.get()))
 }
 
 /// One GC task staged in a foreground transaction awaiting post-commit stamp finalisation.
@@ -199,14 +195,14 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       if !entry.key.starts_with(SYS_VALKEY_GC) {
         continue;
       }
-      let (tenant_id, phys, version) = parse_gc_key(&entry.key).ok_or(Error::CorruptMeta)?;
-      if tenant_id != self.tenant_id {
+      let (org_id, phys, version) = parse_gc_key(&entry.key).ok_or(Error::CorruptMeta)?;
+      if org_id != self.org_id {
         return Err(Error::Namespace);
       }
       match entry.op {
         MutOp::Put => {
           let mut task = GcTask::decode(&entry.value)?;
-          if task.tenant_id.get() != tenant_id.get()
+          if task.org_id.get() != org_id.get()
             || task.phys_db()? != phys
             || task.version.get() != version
           {
@@ -227,8 +223,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
               version,
               queue_ts,
             });
-            let stamp_key = gc_commit_stamp_key(self.tenant_id, phys, version);
-            self.keyspace.guard_system_key(self.tenant_id, &stamp_key)?;
+            let stamp_key = gc_commit_stamp_key(self.org_id, phys, version);
+            self.keyspace.guard_system_key(self.org_id, &stamp_key)?;
             let stamp = GcCommitStamp::pending(start_ts, queue_ts);
             extra_li.push(MutationEntry::put(&stamp_key, &stamp.encode()));
           }
@@ -236,8 +232,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         MutOp::Delete => {
           if !seen_li.contains(&(phys, version)) {
             seen_li.push((phys, version));
-            let stamp_key = gc_commit_stamp_key(self.tenant_id, phys, version);
-            self.keyspace.guard_system_key(self.tenant_id, &stamp_key)?;
+            let stamp_key = gc_commit_stamp_key(self.org_id, phys, version);
+            self.keyspace.guard_system_key(self.org_id, &stamp_key)?;
             extra_li.push(MutationEntry::delete(&stamp_key));
           }
         }
@@ -267,17 +263,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     };
     let mut key_li = Vec::with_capacity(staged_li.len() * 2);
     for task in staged_li {
-      key_li.push(gc_commit_stamp_key(
-        self.tenant_id,
-        task.phys,
-        task.version,
-      ));
-      key_li.push(gc_key(
-        self.tenant_id,
-        task.phys,
-        task.queue_ts,
-        task.version,
-      ));
+      key_li.push(gc_commit_stamp_key(self.org_id, task.phys, task.version));
+      key_li.push(gc_key(self.org_id, task.phys, task.queue_ts, task.version));
     }
     let Ok(raw_li) = txn.batch_get(&key_li).await else {
       return false;
@@ -299,11 +286,11 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       let next_stamp = GcCommitStamp::finalized(stamp.lower_ts.get(), final_ts, final_ts);
       mutation_li.push(MutationEntry::put(stamp_key, &next_stamp.encode()));
       if raw_li.get(idx * 2 + 1).and_then(Option::as_deref).is_some() {
-        let next_gc_key = gc_key(self.tenant_id, task.phys, final_ts, task.version);
+        let next_gc_key = gc_key(self.org_id, task.phys, final_ts, task.version);
         if next_gc_key != *old_gc_key {
           mutation_li.push(MutationEntry::delete(old_gc_key));
         }
-        let next_task = GcTask::new(self.tenant_id, task.phys, task.version, final_ts);
+        let next_task = GcTask::new(self.org_id, task.phys, task.version, final_ts);
         mutation_li.push(MutationEntry::put(&next_gc_key, &next_task.encode()));
       }
     }
@@ -339,8 +326,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     for (_, task) in task_li {
       let phys = task.phys_db()?;
       let version = task.version.get();
-      let stamp_key = gc_commit_stamp_key(self.tenant_id, phys, version);
-      self.keyspace.guard_system_key(self.tenant_id, &stamp_key)?;
+      let stamp_key = gc_commit_stamp_key(self.org_id, phys, version);
+      self.keyspace.guard_system_key(self.org_id, &stamp_key)?;
       key_li.push(stamp_key);
       id_li.push((phys, version));
     }
@@ -366,10 +353,14 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   }
 
   /// Reads one commit stamp at leader `ts`.
-  pub(crate) async fn load_gc_stamp(&self, phys: PhysDb, version: u64) -> Result<Option<GcCommitStamp>> {
+  pub(crate) async fn load_gc_stamp(
+    &self,
+    phys: PhysDb,
+    version: u64,
+  ) -> Result<Option<GcCommitStamp>> {
     let ts = self.backend.tso().await?;
-    let stamp_key = gc_commit_stamp_key(self.tenant_id, phys, version);
-    self.keyspace.guard_system_key(self.tenant_id, &stamp_key)?;
+    let stamp_key = gc_commit_stamp_key(self.org_id, phys, version);
+    self.keyspace.guard_system_key(self.org_id, &stamp_key)?;
     let raw = self
       .backend
       .get(GetReq {
@@ -404,14 +395,12 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     }
     let phys = task.phys_db()?;
     let version = task.version.get();
-    let conservative_ts = obs_ts
-      .max(stamp.lower_ts.get())
-      .max(task.enqueued_ts.get());
+    let conservative_ts = obs_ts.max(stamp.lower_ts.get()).max(task.enqueued_ts.get());
     if conservative_ts == 0 {
       return Err(Error::CorruptMeta);
     }
-    let stamp_key = gc_commit_stamp_key(self.tenant_id, phys, version);
-    self.keyspace.guard_system_key(self.tenant_id, &stamp_key)?;
+    let stamp_key = gc_commit_stamp_key(self.org_id, phys, version);
+    self.keyspace.guard_system_key(self.org_id, &stamp_key)?;
     let mut txn = self.begin_txn().await?;
     let raw_li = txn
       .batch_get(&[stamp_key.clone(), queue_key.to_vec()])
@@ -430,14 +419,14 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let next_stamp = GcCommitStamp::finalized(current.lower_ts.get(), repaired_ts, repaired_ts);
     let mut mutation_li = Vec::with_capacity(3);
     mutation_li.push(MutationEntry::put(&stamp_key, &next_stamp.encode()));
-    let next_gc_key = gc_key(self.tenant_id, phys, repaired_ts, version);
+    let next_gc_key = gc_key(self.org_id, phys, repaired_ts, version);
     let mut queue_key_updated = false;
     if raw_li.get(1).and_then(Option::as_deref).is_some() {
       if next_gc_key.as_slice() != queue_key {
         mutation_li.push(MutationEntry::delete(queue_key));
         queue_key_updated = true;
       }
-      let next_task = GcTask::new(self.tenant_id, phys, version, repaired_ts);
+      let next_task = GcTask::new(self.org_id, phys, version, repaired_ts);
       mutation_li.push(MutationEntry::put(&next_gc_key, &next_task.encode()));
     }
     self.validate_mutation_li(&mutation_li)?;
@@ -466,8 +455,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     phys: PhysDb,
     version: u64,
   ) -> Result<()> {
-    let stamp_key = gc_commit_stamp_key(self.tenant_id, phys, version);
-    self.keyspace.guard_system_key(self.tenant_id, &stamp_key)?;
+    let stamp_key = gc_commit_stamp_key(self.org_id, phys, version);
+    self.keyspace.guard_system_key(self.org_id, &stamp_key)?;
     self
       .commit(vec![
         MutationEntry::delete(queue_key),
@@ -477,23 +466,20 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   }
 
   /// Deletes a slice of completed rotation GC task keys and their stamps.
-  pub(crate) async fn delete_rotation_task_li(
-    &self,
-    item_li: &[(PhysDb, u64)],
-  ) -> Result<()> {
+  pub(crate) async fn delete_rotation_task_li(&self, item_li: &[(PhysDb, u64)]) -> Result<()> {
     if item_li.is_empty() {
       return Ok(());
     }
     let mut mutation_li = Vec::with_capacity(item_li.len() * 2);
     for &(phys, enqueued_ts) in item_li {
       mutation_li.push(MutationEntry::delete(&gc_key(
-        self.tenant_id,
+        self.org_id,
         phys,
         enqueued_ts,
         0,
       )));
-      let stamp_key = gc_commit_stamp_key(self.tenant_id, phys, 0);
-      self.keyspace.guard_system_key(self.tenant_id, &stamp_key)?;
+      let stamp_key = gc_commit_stamp_key(self.org_id, phys, 0);
+      self.keyspace.guard_system_key(self.org_id, &stamp_key)?;
       mutation_li.push(MutationEntry::delete(&stamp_key));
     }
     self.commit(mutation_li).await

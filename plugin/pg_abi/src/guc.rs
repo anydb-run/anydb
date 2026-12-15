@@ -41,8 +41,8 @@ unsafe fn cstr_opt(ptr: *const c_char) -> Option<String> {
 /// Registers the custom GUCs owned by `owner` into the active registry scope.
 ///
 /// Only definitions are copied, and only when the scope does not already know
-/// them; the value starts at the manifest default so one tenant's `SET` can
-/// never seed another tenant's session state.
+/// them; the value starts at the manifest default so one org's `SET` can
+/// never seed another org's session state.
 pub fn sync_library_guc_to_registry(owner: &Path, registry: &mut PluginRegistry) {
   sync_library_guc(owner, registry, false);
 }
@@ -79,7 +79,7 @@ fn sync_library_guc(owner: &Path, registry: &mut PluginRegistry, keep_current: b
 
 /// Restores every registered GUC's session value into its C variable.
 ///
-/// A single `.so` is shared by every tenant on a worker core, so the C global
+/// A single `.so` is shared by every org on a worker core, so the C global
 /// must be re-seeded from the calling session (or that scope's default) before
 /// each native invocation.
 pub fn apply_host_guc(host: &dyn PluginHost) -> Result<(), AbiError> {

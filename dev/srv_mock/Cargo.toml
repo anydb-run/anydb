@@ -42,7 +42,7 @@ anydb_srv.workspace = true
 anydb_mariadb_server = { workspace = true, optional = true, default-features = false }
 anydb_net.workspace = true
 anydb_pg_proto.workspace = true
-anydb_tenant.workspace = true
+anydb_org.workspace = true
 anydb_valkey_server = { workspace = true, optional = true }
 anydb_valkey_store = { workspace = true, optional = true }
 clap_args = "0.1.9"

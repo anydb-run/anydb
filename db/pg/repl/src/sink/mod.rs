@@ -226,7 +226,7 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
   /// Creates a sink continuing `slot` with the negotiated stream options.
   #[must_use]
   pub fn new(backend: B, cfg: ReplConfig, slot: SlotState, setup: StreamSetup) -> Self {
-    let slot_key = slot_key(cfg.tenant_id.get(), cfg.db_id.get(), &slot.name);
+    let slot_key = slot_key(cfg.org_id.get(), cfg.db_id.get(), &slot.name);
     let service_id = service_id_wide(backend.keyspace_id(), EngineKind::Pg, slot.slot_id);
     let last_commit_ts = slot.confirmed_commit_ts;
     let lease = SlotLeaseGuard::new(&backend, &cfg, &slot, &slot_key, &service_id);
@@ -327,7 +327,7 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
   ///
   /// `Begin` is deferred until the first in-scope row or truncate actually
   /// passes filtering, so a stream never emits empty transactions for foreign
-  /// tenants or metadata-only events.
+  /// orgs or metadata-only events.
   pub fn begin_txn(&mut self, commit_ts: u64, start_ts: u64, streaming: bool) -> Result<()> {
     LsnTsoCodec::assert_commit_ts(commit_ts)?;
     if !matches!(self.txn, OutboundTxnState::Idle) {

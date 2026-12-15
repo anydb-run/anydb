@@ -2,7 +2,7 @@
 
 use core::mem::size_of;
 
-use anydb_base::{DatabaseId, SchemaId, TableId, TenantId};
+use anydb_base::{DatabaseId, OrgId, SchemaId, TableId};
 use zerocopy::{
   FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::big_endian::U64, transmute,
 };
@@ -75,8 +75,8 @@ pub struct SchemaDiff {
   pub version: u64,
   /// Kind of change.
   pub kind: SchemaDiffKind,
-  /// Tenant owning the changed object.
-  pub tenant_id: TenantId,
+  /// Org owning the changed object.
+  pub org_id: OrgId,
   /// Database owning the changed object.
   pub db_id: DatabaseId,
   /// Schema owning the changed object.
@@ -97,7 +97,7 @@ impl SchemaDiff {
     let mut w = wire::Writer::with_capacity(62 + self.payload.len());
     w.u64(self.version);
     w.u8(self.kind as u8);
-    w.u64(self.tenant_id.get());
+    w.u64(self.org_id.get());
     w.u64(self.db_id.get());
     w.u64(self.schema_id.get());
     w.opt_u64(self.old_schema_id.map(SchemaId::get))?;
@@ -112,7 +112,7 @@ impl SchemaDiff {
     let mut r = wire::Reader::new(open_value(raw)?);
     let version = r.u64()?;
     let kind = SchemaDiffKind::from_repr(r.u8()?).ok_or(Error::CorruptValue)?;
-    let tenant_id = TenantId::new(r.u64()?);
+    let org_id = OrgId::new(r.u64()?);
     let db_id = DatabaseId::new(r.u64()?);
     let schema_id = SchemaId::new(r.u64()?);
     let old_schema_id = read_opt_u64(&mut r)?.map(SchemaId::new);
@@ -122,7 +122,7 @@ impl SchemaDiff {
     Ok(Self {
       version,
       kind,
-      tenant_id,
+      org_id,
       db_id,
       schema_id,
       old_schema_id,

@@ -2,7 +2,7 @@
 
 use std::error;
 
-use anydb_base::{ColId, DatabaseId, RoleId, SchemaId, SqlType, TableId, TenantId, TierPolicy};
+use anydb_base::{ColId, DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy};
 use anydb_catalog::{
   ColumnMeta, EnumOidExt, OBJ_HEADER_LEN, ReplicaIdentity, TableExt, TableExtList, TableMeta,
 };
@@ -15,7 +15,7 @@ fn table(enum_oid: Option<u32>) -> TableMeta {
   let mut tagged = ColumnMeta::new(ColId::new(2), "m", SqlType::Text);
   tagged.enum_type_oid = enum_oid;
   TableMeta {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(1),
     schema_id: SchemaId::new(1),
     table_id: TableId::new(7),

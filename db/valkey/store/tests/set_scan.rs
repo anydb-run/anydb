@@ -1,6 +1,6 @@
 use core::{cell::Cell, future::Future};
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
   Error, PhysDb, SRandMember, SScanCfg, SScanCursor, ValkeyKeyspace, ValkeyStore, decode_meta,
@@ -26,8 +26,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   })
 }
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn db() -> DatabaseId {
@@ -45,7 +45,7 @@ fn fixture() -> Fixture {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster.clone(), codec);
-  let store = ValkeyStore::new(client, keyspace.clone(), tenant(), db())
+  let store = ValkeyStore::new(client, keyspace.clone(), org(), db())
     .unwrap()
     .with_clock(now_ms);
   Fixture {
@@ -62,7 +62,7 @@ fn store() -> ValkeyStore<MockTiKvClient> {
 impl Fixture {
   fn version(&self, key: &[u8]) -> u64 {
     let phys = PhysDb::identity(db().get());
-    let physical = self.keyspace.pack(&meta_key(tenant(), phys, key));
+    let physical = self.keyspace.pack(&meta_key(org(), phys, key));
     let raw = self
       .cluster
       .get_value(&physical, self.cluster.tso_one())
@@ -487,7 +487,7 @@ fn sscan_around_region_split_keeps_cursor_order() {
   let phys = PhysDb::identity(db().get());
   let split_key = f
     .keyspace
-    .pack(&set_data_key(tenant(), phys, version, b"m250"));
+    .pack(&set_data_key(org(), phys, version, b"m250"));
   assert!(f.cluster.split_region(&split_key).is_some());
   let mut got = scan_all(
     &f.store,

@@ -1,18 +1,14 @@
 //! r5p1: composite field selections name their output column after the field.
 
-use anydb_base::{DatabaseId, RoleId, TenantId};
+use anydb_base::{DatabaseId, OrgId, RoleId};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{BindContext, Error, OFFLINE_DB_NAME, PlanIr, RoleContext, SchemaSnapshot};
 use anydb_sql_dialect::PgDialect;
 
 fn bind(sql: &str) -> Result<PlanIr, Error> {
   let schema = SchemaSnapshot::from_ddl("CREATE TABLE t (id int8, note text)")?;
-  let ctx = BindContext::<PgDialect>::new(
-    TenantId::new(1),
-    DatabaseId::new(1),
-    OFFLINE_DB_NAME,
-    "alice",
-  );
+  let ctx =
+    BindContext::<PgDialect>::new(OrgId::new(1), DatabaseId::new(1), OFFLINE_DB_NAME, "alice");
   bind_sql(&schema, ctx, RoleContext::role(RoleId::new(1)), sql)
 }
 

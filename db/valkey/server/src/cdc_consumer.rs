@@ -7,7 +7,7 @@
 
 use core::future::Future;
 
-use anydb_base::{Result as BaseResult, TenantId, Tso};
+use anydb_base::{OrgId, Result as BaseResult, Tso};
 use anydb_cdc::CdcChange;
 use anydb_engine_spi::{CdcOrigin, ChangeOp};
 use anydb_kv::{GcPd, KvClient};
@@ -42,9 +42,9 @@ pub const DATA_CDC_RANGE_LI: [CdcRange; 3] = [
 
 /// Physical database scope of one blocked consumer.
 ///
-/// The scope preserves the tenant generation and physical namespace of the
+/// The scope preserves the org generation and physical namespace of the
 /// database so blocked-consumer CDC subscriptions never alias across rotations
-/// or tenant generations.
+/// or org generations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PhysScope {
   phys_db: PhysDb,
@@ -68,11 +68,11 @@ impl PhysScope {
 
 /// Metadata interval of one physical scope that holds a blocked consumer.
 #[must_use]
-pub fn meta_cdc_range(tenant_id: TenantId, scope: PhysScope) -> (Vec<u8>, Vec<u8>) {
+pub fn meta_cdc_range(org_id: OrgId, scope: PhysScope) -> (Vec<u8>, Vec<u8>) {
   let phys_db = scope.phys_db();
   (
-    anydb_valkey_store::meta_db_prefix(tenant_id, phys_db),
-    anydb_valkey_store::meta_db_end(tenant_id, phys_db),
+    anydb_valkey_store::meta_db_prefix(org_id, phys_db),
+    anydb_valkey_store::meta_db_end(org_id, phys_db),
   )
 }
 
@@ -155,7 +155,11 @@ pub fn apply_cdc_batch<B: KvClient + 'static, P: GcPd + Clone + 'static>(
 /// # Errors
 ///
 /// Returns the first cross-core wake failure raised while applying a batch.
-pub async fn consume_cdc_row_feed<F: CdcRowFeed, B: KvClient + 'static, P: GcPd + Clone + 'static>(
+pub async fn consume_cdc_row_feed<
+  F: CdcRowFeed,
+  B: KvClient + 'static,
+  P: GcPd + Clone + 'static,
+>(
   feed: &mut F,
   handle_li: &[ValkeyCdcHandle<B, P>],
   stop: &Shutdown,

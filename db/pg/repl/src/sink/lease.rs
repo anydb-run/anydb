@@ -122,11 +122,7 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
     if self.slot.temporary {
       // A temporary slot never outlives its stream; remove both rows and the
       // PD GC barrier in one guarded transaction.
-      let snapshot = snapshot_key(
-        self.cfg.tenant_id.get(),
-        self.cfg.db_id.get(),
-        &self.slot.name,
-      );
+      let snapshot = snapshot_key(self.cfg.org_id.get(), self.cfg.db_id.get(), &self.slot.name);
       let write_li = [
         ReplWrite::Delete {
           key: self.slot_key.clone(),
@@ -247,7 +243,7 @@ impl<B: ReplBackend + 'static> SlotLeaseGuard<B> {
       service_id: service_id.to_owned(),
       snapshot: slot
         .temporary
-        .then(|| snapshot_key(cfg.tenant_id.get(), cfg.db_id.get(), &slot.name)),
+        .then(|| snapshot_key(cfg.org_id.get(), cfg.db_id.get(), &slot.name)),
       armed: true,
     })
   }

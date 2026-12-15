@@ -4,13 +4,13 @@ use core::mem::size_of;
 
 use crate::{
   engine::EngineKind,
-  id::{DatabaseId, RoleId, TenantId},
+  id::{DatabaseId, OrgId, RoleId},
 };
 
 /// Bit of [`UsageSlice::flag`] marking non-billable internal accounting.
 pub const FLAG_INTERNAL: u8 = 1;
 
-/// Per-tenant, per-database, per-role billing delta emitted by any engine worker core.
+/// Per-org, per-database, per-role billing delta emitted by any engine worker core.
 ///
 /// Kept `Copy` and fixed-size so hot paths accumulate metrics without heap
 /// allocation and hand slices across cores through `hio::chan` rings.
@@ -22,8 +22,8 @@ pub struct UsageSlice {
   pad: [u8; 6],
   /// Cluster node identifier.
   pub node_id: u64,
-  /// Tenant identifier (`u64`).
-  pub tenant_id: u64,
+  /// Org identifier (`u64`).
+  pub org_id: u64,
   /// Database identifier (`u64`) inside the target engine.
   pub db_id: u64,
   /// Authenticated role or ACL user identifier (`u64`).
@@ -49,13 +49,13 @@ pub struct UsageSlice {
 }
 
 impl UsageSlice {
-  /// Creates a zeroed billing slice scoped to an engine, tenant, database and role.
+  /// Creates a zeroed billing slice scoped to an engine, org, database and role.
   #[inline]
   #[must_use]
   pub const fn new(
     engine: EngineKind,
     node_id: u64,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     role_id: RoleId,
   ) -> Self {
@@ -64,7 +64,7 @@ impl UsageSlice {
       flag: 0,
       pad: [0; 6],
       node_id,
-      tenant_id: tenant_id.get(),
+      org_id: org_id.get(),
       db_id: db_id.get(),
       role_id: role_id.get(),
       sql_cpu_us: 0,

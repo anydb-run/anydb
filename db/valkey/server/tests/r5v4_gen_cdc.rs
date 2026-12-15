@@ -1,10 +1,10 @@
-use anydb_base::TenantId;
+use anydb_base::OrgId;
 use anydb_valkey_server::{DATA_CDC_RANGE_LI, PhysScope, meta_cdc_range};
 use anydb_valkey_store::{PhysDb, SYS_VALKEY_DROP_TS, SYS_VALKEY_GC, meta_key};
 
 #[test]
 fn phys_scope_and_meta_cdc_range_isolate_generations_and_control_domain() {
-  let tid = TenantId::new(12);
+  let oid = OrgId::new(12);
   let phys_g6 = PhysDb::identity(5).with_gen(6);
   let phys_g7 = PhysDb::identity(5).with_gen(7);
 
@@ -13,9 +13,9 @@ fn phys_scope_and_meta_cdc_range_isolate_generations_and_control_domain() {
   assert_ne!(scope_g6, scope_g7);
   assert_eq!(scope_g7.phys_db(), phys_g7);
 
-  let (begin, end) = meta_cdc_range(tid, scope_g7);
-  let mk_g6 = meta_key(tid, phys_g6, b"q");
-  let mk_g7 = meta_key(tid, phys_g7, b"q");
+  let (begin, end) = meta_cdc_range(oid, scope_g7);
+  let mk_g6 = meta_key(oid, phys_g6, b"q");
+  let mk_g7 = meta_key(oid, phys_g7, b"q");
   assert!(mk_g7 >= begin && mk_g7 < end);
   assert!(!(mk_g6 >= begin && mk_g6 < end));
 

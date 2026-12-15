@@ -16,9 +16,9 @@ impl<B: KvClient> Catalog<B> {
     if !is_user_oid(oid) {
       return Err(Error::ReservedOid { oid });
     }
-    let key = oid_key(target.tenant_id, target.db_id, oid);
+    let key = oid_key(target.org_id, target.db_id, oid);
     let value = oid_value(
-      target.tenant_id,
+      target.org_id,
       target.db_id,
       target.schema_id,
       target.table_id,
@@ -32,12 +32,12 @@ impl<B: KvClient> Catalog<B> {
   /// Resolves a user OID to its exact object key.
   pub async fn lookup_oid(
     &self,
-    tenant_id: u64,
+    org_id: u64,
     db_id: u64,
     oid: u32,
     budget: TimeoutBudget,
   ) -> Result<Option<Vec<u8>>> {
-    self.get_raw(&oid_key(tenant_id, db_id, oid), budget).await
+    self.get_raw(&oid_key(org_id, db_id, oid), budget).await
   }
 
   /// Publishes one full table descriptor and its reverse OID row atomically.
@@ -130,26 +130,26 @@ impl<B: KvClient> Catalog<B> {
     }
     validate_table(meta)?;
     for (_, obj) in meta_move_li {
-      if obj.tenant_id != meta.tenant_id || obj.db_id != meta.db_id {
+      if obj.org_id != meta.org_id || obj.db_id != meta.db_id {
         return Err(Error::CorruptValue);
       }
     }
     let start_ts = self.backend.tso().await?;
     self
-      .require_parent_schema(meta.tenant_id, meta.db_id, meta.schema_id, start_ts, budget)
+      .require_parent_schema(meta.org_id, meta.db_id, meta.schema_id, start_ts, budget)
       .await?;
-    let old_key = TableKey::new(meta.tenant_id, meta.db_id, src_schema, meta.table_id);
-    let new_key = TableKey::new(meta.tenant_id, meta.db_id, meta.schema_id, meta.table_id);
+    let old_key = TableKey::new(meta.org_id, meta.db_id, src_schema, meta.table_id);
+    let new_key = TableKey::new(meta.org_id, meta.db_id, meta.schema_id, meta.table_id);
     let observed = self.cache.observed_epoch(new_key);
-    let dst_schema_key = schema_key(meta.tenant_id.get(), meta.db_id.get(), meta.schema_id.get());
+    let dst_schema_key = schema_key(meta.org_id.get(), meta.db_id.get(), meta.schema_id.get());
     let old_obj = obj_key(
-      meta.tenant_id.get(),
+      meta.org_id.get(),
       meta.db_id.get(),
       src_schema.get(),
       meta.table_id.get(),
     );
     let new_obj = obj_key(
-      meta.tenant_id.get(),
+      meta.org_id.get(),
       meta.db_id.get(),
       meta.schema_id.get(),
       meta.table_id.get(),
@@ -178,9 +178,9 @@ impl<B: KvClient> Catalog<B> {
     ];
     if meta.pg_oid != 0 {
       mutation_li.push(MutationEntry::put(
-        &oid_key(meta.tenant_id.get(), meta.db_id.get(), meta.pg_oid),
+        &oid_key(meta.org_id.get(), meta.db_id.get(), meta.pg_oid),
         &oid_value(
-          meta.tenant_id.get(),
+          meta.org_id.get(),
           meta.db_id.get(),
           meta.schema_id.get(),
           meta.table_id.get(),
@@ -190,14 +190,14 @@ impl<B: KvClient> Catalog<B> {
     for (kind, obj) in meta_move_li {
       let old_meta = meta_object_key(
         kind.table_id(),
-        obj.tenant_id.get(),
+        obj.org_id.get(),
         obj.db_id.get(),
         src_schema.get(),
         obj.object_id,
       );
       let new_meta = meta_object_key(
         kind.table_id(),
-        obj.tenant_id.get(),
+        obj.org_id.get(),
         obj.db_id.get(),
         obj.schema_id.get(),
         obj.object_id,
@@ -211,7 +211,7 @@ impl<B: KvClient> Catalog<B> {
     // The name hint belongs to one schema, so a move invalidates both sides.
     for schema in [src_schema.get(), meta.schema_id.get()] {
       self.cache.name_forget(
-        meta.tenant_id.get(),
+        meta.org_id.get(),
         meta.db_id.get(),
         schema,
         meta.name.as_str(),
@@ -243,18 +243,13 @@ impl<B: KvClient> Catalog<B> {
     meta_del_li: &[(MetaKind, u64)],
     budget: TimeoutBudget,
   ) -> Result<()> {
-    let (tenant_id, db_id, schema_id, table_id) = key.typed();
+    let (org_id, db_id, schema_id, table_id) = key.typed();
     let start_ts = self.backend.tso().await?;
-    let obj = obj_key(
-      tenant_id.get(),
-      db_id.get(),
-      schema_id.get(),
-      table_id.get(),
-    );
+    let obj = obj_key(org_id.get(), db_id.get(), schema_id.get(), table_id.get());
     let mut mutation_li = vec![MutationEntry::delete(&obj)];
     if pg_oid != 0 {
       mutation_li.push(MutationEntry::delete(&oid_key(
-        tenant_id.get(),
+        org_id.get(),
         db_id.get(),
         pg_oid,
       )));
@@ -262,7 +257,7 @@ impl<B: KvClient> Catalog<B> {
     for (kind, object_id) in meta_del_li {
       mutation_li.push(MutationEntry::delete(&meta_object_key(
         kind.table_id(),
-        tenant_id.get(),
+        org_id.get(),
         db_id.get(),
         schema_id.get(),
         *object_id,
@@ -271,7 +266,7 @@ impl<B: KvClient> Catalog<B> {
     self.mutate_at(start_ts, mutation_li, &obj, budget).await?;
     self
       .cache
-      .remove(TableKey::new(tenant_id, db_id, schema_id, table_id));
+      .remove(TableKey::new(org_id, db_id, schema_id, table_id));
     Ok(())
   }
 
@@ -294,12 +289,12 @@ impl<B: KvClient> Catalog<B> {
     validate_table(meta)?;
     let start_ts = self.backend.tso().await?;
     self
-      .require_parent_schema(meta.tenant_id, meta.db_id, meta.schema_id, start_ts, budget)
+      .require_parent_schema(meta.org_id, meta.db_id, meta.schema_id, start_ts, budget)
       .await?;
-    let key = TableKey::new(meta.tenant_id, meta.db_id, meta.schema_id, meta.table_id);
+    let key = TableKey::new(meta.org_id, meta.db_id, meta.schema_id, meta.table_id);
     let observed = self.cache.observed_epoch(key);
     let obj = obj_key(
-      meta.tenant_id.get(),
+      meta.org_id.get(),
       meta.db_id.get(),
       meta.schema_id.get(),
       meta.table_id.get(),
@@ -321,7 +316,7 @@ impl<B: KvClient> Catalog<B> {
     // Locking the parent schema row prevents a write-skew orphan: a concurrent
     // `delete_database` that removes this schema now conflicts with the object
     // write instead of observing a snapshot without this table.
-    let parent_schema = schema_key(meta.tenant_id.get(), meta.db_id.get(), meta.schema_id.get());
+    let parent_schema = schema_key(meta.org_id.get(), meta.db_id.get(), meta.schema_id.get());
     let put_obj = MutationEntry::put(&obj, &meta.encode_with_ext(next_epoch, ext_li)?);
     let entry = match assertion {
       Some(assertion) => put_obj.with_assertion(assertion),
@@ -330,9 +325,9 @@ impl<B: KvClient> Catalog<B> {
     let mut mutation_li = vec![MutationEntry::lock(&parent_schema), entry];
     if meta.pg_oid != 0 {
       mutation_li.push(MutationEntry::put(
-        &oid_key(meta.tenant_id.get(), meta.db_id.get(), meta.pg_oid),
+        &oid_key(meta.org_id.get(), meta.db_id.get(), meta.pg_oid),
         &oid_value(
-          meta.tenant_id.get(),
+          meta.org_id.get(),
           meta.db_id.get(),
           meta.schema_id.get(),
           meta.table_id.get(),
@@ -342,7 +337,7 @@ impl<B: KvClient> Catalog<B> {
     self.mutate_at(start_ts, mutation_li, &obj, budget).await?;
     // A committed create or upsert makes any absent hint for this name stale.
     self.cache.name_forget(
-      meta.tenant_id.get(),
+      meta.org_id.get(),
       meta.db_id.get(),
       meta.schema_id.get(),
       meta.name.as_str(),
@@ -356,25 +351,20 @@ impl<B: KvClient> Catalog<B> {
   /// Loads one full table descriptor together with its dialect extensions.
   pub async fn get_table_with_ext(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     schema_id: SchemaId,
     table_id: TableId,
     budget: TimeoutBudget,
   ) -> Result<Option<(TableMeta, TableExtList)>> {
-    let key = TableKey::new(tenant_id, db_id, schema_id, table_id);
+    let key = TableKey::new(org_id, db_id, schema_id, table_id);
     if let Some(cached) = self.cache.get_cached(key) {
       return Ok(Some(((*cached.meta).clone(), cached.ext_li.clone())));
     }
     let observed = self.cache.observed_epoch(key);
     let raw = self
       .get_raw(
-        &obj_key(
-          tenant_id.get(),
-          db_id.get(),
-          schema_id.get(),
-          table_id.get(),
-        ),
+        &obj_key(org_id.get(), db_id.get(), schema_id.get(), table_id.get()),
         budget,
       )
       .await?;
@@ -391,25 +381,20 @@ impl<B: KvClient> Catalog<B> {
   /// Loads one table descriptor as a shared handle without a deep copy.
   pub async fn get_table_rc(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     schema_id: SchemaId,
     table_id: TableId,
     budget: TimeoutBudget,
   ) -> Result<Option<Rc<TableMeta>>> {
-    let key = TableKey::new(tenant_id, db_id, schema_id, table_id);
+    let key = TableKey::new(org_id, db_id, schema_id, table_id);
     if let Some(cached) = self.cache.get_cached(key) {
       return Ok(Some(Rc::clone(&cached.meta)));
     }
     let observed = self.cache.observed_epoch(key);
     let raw = self
       .get_raw(
-        &obj_key(
-          tenant_id.get(),
-          db_id.get(),
-          schema_id.get(),
-          table_id.get(),
-        ),
+        &obj_key(org_id.get(), db_id.get(), schema_id.get(), table_id.get()),
         budget,
       )
       .await?;
@@ -425,14 +410,14 @@ impl<B: KvClient> Catalog<B> {
     Ok(Some(Rc::clone(&cached.meta)))
   }
 
-  /// Lists every table descriptor belonging to `(tenant_id, db_id)`.
+  /// Lists every table descriptor belonging to `(org_id, db_id)`.
   pub async fn list_table_li(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     budget: TimeoutBudget,
   ) -> Result<Vec<TableMeta>> {
-    let begin = obj_db_prefix(tenant_id.get(), db_id.get());
+    let begin = obj_db_prefix(org_id.get(), db_id.get());
     let end = strinc(&begin).ok_or(Error::CorruptKey)?;
     let pair_li = self.scan_raw(begin, end, budget).await?;
     let mut table_li = Vec::with_capacity(pair_li.len());
@@ -442,15 +427,15 @@ impl<B: KvClient> Catalog<B> {
     Ok(table_li)
   }
 
-  /// Lists every table descriptor together with its dialect extensions inside `(tenant_id, db_id)`.
+  /// Lists every table descriptor together with its dialect extensions inside `(org_id, db_id)`.
   pub async fn list_table_with_ext_li(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     budget: TimeoutBudget,
   ) -> Result<Vec<(TableMeta, TableExtList)>> {
     let ts = self.backend.tso().await?;
-    let pair_li = self.scan_table_at(tenant_id, db_id, ts, budget).await?;
+    let pair_li = self.scan_table_at(org_id, db_id, ts, budget).await?;
     let mut table_li = Vec::with_capacity(pair_li.len());
     for (_, raw) in pair_li {
       let (meta, ext_li, _) = TableMeta::decode_with_ext_epoch(&raw)?;
@@ -467,14 +452,12 @@ impl<B: KvClient> Catalog<B> {
   /// from zero.
   pub async fn list_table_with_ext_li_at(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     ts: Tso,
     budget: TimeoutBudget,
   ) -> Result<Vec<(TableMeta, TableExtList, u64)>> {
-    let pair_li = self
-      .scan_table_at(tenant_id, db_id, ts.get(), budget)
-      .await?;
+    let pair_li = self.scan_table_at(org_id, db_id, ts.get(), budget).await?;
     let mut table_li = Vec::with_capacity(pair_li.len());
     for (_, raw) in pair_li {
       let (meta, ext_li, catalog_epoch) = TableMeta::decode_with_ext_epoch(&raw)?;
@@ -486,12 +469,12 @@ impl<B: KvClient> Catalog<B> {
   /// Scans the descriptor range of one database at `ts`.
   async fn scan_table_at(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     ts: u64,
     budget: TimeoutBudget,
   ) -> Result<Vec<RawPair>> {
-    let begin = obj_db_prefix(tenant_id.get(), db_id.get());
+    let begin = obj_db_prefix(org_id.get(), db_id.get());
     let end = strinc(&begin).ok_or(Error::CorruptKey)?;
     self.scan_at(&begin, &end, ts, budget).await
   }

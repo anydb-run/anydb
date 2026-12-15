@@ -6,7 +6,7 @@ use anydb_ddl::{DdlJob, Error};
 mod common;
 
 use anydb_base::{
-  ColId, DatabaseId, LeaseOwnerId, TenantId, TimeoutBudget, VALKEY_DB_HEAD_LEN,
+  ColId, DatabaseId, LeaseOwnerId, OrgId, TimeoutBudget, VALKEY_DB_HEAD_LEN,
   VALKEY_VERSION_END_TAG, VALKEY_VERSION_TAG, biject64, unbiject64,
 };
 use anydb_catalog::Catalog;
@@ -46,21 +46,21 @@ fn table_locks_isolate_tables_instead_of_whole_shards() -> TestResult {
     let budget = TimeoutBudget::empty();
     let shard = queue.shard_of(1);
     let peer = (2..10_000_u64)
-      .find(|tenant| queue.shard_of(*tenant) == shard)
-      .ok_or("no tenant collides on the same shard")?;
+      .find(|org| queue.shard_of(*org) == shard)
+      .ok_or("no org collides on the same shard")?;
 
     let first = queue
       .try_table_lease(1, DB_ID, 10, budget)
       .await?
       .ok_or("first table could not be locked")?;
-    let cross_tenant = queue
+    let cross_org = queue
       .try_table_lease(peer, DB_ID, 10, budget)
       .await?
-      .ok_or("another tenant was blocked by a shared shard")?;
+      .ok_or("another org was blocked by a shared shard")?;
     let other_table = queue
       .try_table_lease(1, DB_ID, 11, budget)
       .await?
-      .ok_or("another table of the same tenant was blocked")?;
+      .ok_or("another table of the same org was blocked")?;
     assert!(
       queue.try_table_lease(1, DB_ID, 10, budget).await?.is_none(),
       "the same table is mutually exclusive"
@@ -73,7 +73,7 @@ fn table_locks_isolate_tables_instead_of_whole_shards() -> TestResult {
       .ok_or("a lock this process still owns must be retakeable")?;
     assert!(retaken.lease_epoch() > 1);
 
-    assert_eq!(cross_tenant.table_id(), 10);
+    assert_eq!(cross_org.table_id(), 10);
     assert_eq!(other_table.table_id(), 11);
     Ok(())
   })
@@ -98,12 +98,11 @@ fn gc_task_v7_is_big_endian_and_rejects_old_envelope() -> TestResult {
 
 #[test]
 fn valkey_bounds_match_the_shared_biject_definition() {
-  for tenant in [1_u64, u64::from(u32::MAX), u64::MAX - 1] {
-    for tenant_gen in [0_u64, 9, u64::MAX] {
+  for org in [1_u64, u64::from(u32::MAX), u64::MAX - 1] {
+    for org_gen in [0_u64, 9, u64::MAX] {
       for version in [0_u64, 1, u64::MAX - 1, u64::MAX, unbiject64(u64::MAX)] {
-        let (start, end) = anydb_ddl::valkey_version_range(tenant, tenant_gen, 0, 9, version);
-        let want =
-          anydb_base::valkey_version_bounds(TenantId::new(tenant), tenant_gen, 0, 9, version);
+        let (start, end) = anydb_ddl::valkey_version_range(org, org_gen, 0, 9, version);
+        let want = anydb_base::valkey_version_bounds(OrgId::new(org), org_gen, 0, 9, version);
         assert_eq!(start, want.0);
         assert_eq!(end, want.1);
         let key = biject64(version);
@@ -128,15 +127,15 @@ fn catalog_epoch_cache_evicts_instead_of_growing_without_bound() -> TestResult {
     let cluster = MockCluster::new();
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
     for db_id in 0..70_000_u64 {
-      executor.observe_catalog_epoch(TenantId::new(1), DatabaseId::new(db_id), 7);
+      executor.observe_catalog_epoch(OrgId::new(1), DatabaseId::new(db_id), 7);
     }
     assert_eq!(
-      executor.observed_catalog_epoch(TenantId::new(1), DatabaseId::new(69_999)),
+      executor.observed_catalog_epoch(OrgId::new(1), DatabaseId::new(69_999)),
       7,
       "the newest database stays resident"
     );
     assert_eq!(
-      executor.observed_catalog_epoch(TenantId::new(1), DatabaseId::new(0)),
+      executor.observed_catalog_epoch(OrgId::new(1), DatabaseId::new(0)),
       0,
       "the oldest database is evicted instead of pinning memory"
     );
@@ -287,7 +286,7 @@ fn gc_drain_stops_at_the_first_task_above_the_safe_point() -> TestResult {
     let left = queue.pending_li(&kv, budget).await?;
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].task_id, 2, "the newer task stays protected");
-    assert_eq!(left[0].tenant_id, 1);
+    assert_eq!(left[0].org_id, 1);
     Ok(())
   })
 }

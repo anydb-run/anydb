@@ -24,7 +24,7 @@ use std::{
 use anydb_base::{EngineKind, OwnedDatum, SqlType, TimeoutBudget, TimeoutCeiling};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_kv_mock::MockTiKvClient;
-use anydb_pg_engine::{AnyDbInstance, EmbedSqlSession, EngineCtx, PgTenantAuth, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbInstance, EmbedSqlSession, EngineCtx, PgOrgAuth, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_plugin_spi::{PgPlugin, PluginFuncDef, PluginHost, PluginManifest, PluginSpec};
 use anydb_runtime::AnyDbConfig;
@@ -106,22 +106,22 @@ async fn cell(
   )
 }
 
-/// Resolves one plain login of the seeded tenant through the auth plane.
+/// Resolves one plain login of the seeded org through the auth plane.
 async fn login_as(
   engine: &Rc<EngineCtx<MockTiKvClient>>,
-  tenant: &str,
+  org: &str,
   role: &str,
 ) -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error::Error>> {
-  let auth = PgTenantAuth::new(Rc::clone(engine), 0, Some(tenant))
+  let auth = PgOrgAuth::new(Rc::clone(engine), 0, Some(org))
     .map_err(|err| format!("auth plane: {err:?}"))?;
   let req = EngineLoginReq {
     engine: EngineKind::Pg,
     role_name: role,
     database_name: "acme_db",
-    tenant_hint: Some(tenant),
+    org_hint: Some(org),
     sni_host: None,
     is_tls: false,
-    default_tenant: Some(tenant),
+    default_org: Some(org),
   };
   let abort = AbortSource::new();
   let lookup = auth
@@ -148,11 +148,11 @@ async fn build_suite(plugin: bool) -> Result<Suite, Box<dyn error::Error>> {
     builder.build_mock().await?
   };
   let engine = instance.engine_handle();
-  let (tenant_meta, db_meta, role_meta) = engine
+  let (org_meta, db_meta, role_meta) = engine
     .seed("acme", "acme_db", "anydb", TimeoutCeiling::default())
     .await
     .map_err(|err| format!("seed: {err:?}"))?;
-  let auth = auth_lookup(tenant_meta, db_meta, role_meta).identity;
+  let auth = auth_lookup(org_meta, db_meta, role_meta).identity;
   Ok(Suite {
     engine: Rc::clone(&engine),
     admin: EmbedSqlSession::new(engine, auth),

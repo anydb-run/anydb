@@ -1,4 +1,4 @@
-use anydb_base::{DatabaseId, EngineKind, TenantId, TimeoutBudget, Tso};
+use anydb_base::{DatabaseId, EngineKind, OrgId, TimeoutBudget, Tso};
 use anydb_engine_spi::{CdcOrigin, LogicalBatch, LogicalMutation, MutationChange, ReplSinkSpi};
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_repl::{OutboundCfg, ValkeyReplSink};
@@ -20,21 +20,21 @@ fn string_meta(version: u64, value: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn repl_sink_filters_mutations_by_tenant_generation() {
+fn repl_sink_filters_mutations_by_org_generation() {
   let rt = MockRuntime::new().expect("mock runtime");
   rt.block_on(async {
-    let tid = TenantId::new(1);
+    let oid = OrgId::new(1);
     let phys_gen6 = PhysDb::identity(2).with_gen(6);
     let phys_gen7 = PhysDb::identity(2).with_gen(7);
     let mut sink = ValkeyReplSink::new(OutboundCfg::new(
-      tid,
+      oid,
       DatabaseId::new(2),
       phys_gen7,
       RespVersion::Resp2,
     ));
 
-    let k_gen6 = meta_key(tid, phys_gen6, b"old:k");
-    let k_gen7 = meta_key(tid, phys_gen7, b"new:k");
+    let k_gen6 = meta_key(oid, phys_gen6, b"old:k");
+    let k_gen7 = meta_key(oid, phys_gen7, b"new:k");
     let v_gen6 = string_meta(5, b"stale");
     let v_gen7 = string_meta(6, b"live");
     let mutation_li = [

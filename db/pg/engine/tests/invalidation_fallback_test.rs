@@ -3,13 +3,13 @@
 mod support;
 use std::time::Instant;
 
-use anydb_base::{DatabaseId, SchemaId, TableId, TenantId, TimeoutBudget, TimeoutCeiling, Tso};
+use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_catalog::{CatalogInvalidation, SchemaFence};
 use anydb_cdc::InvalidationKey;
 use anydb_kv_mock::MockTiKvClient;
+use anydb_org::{EnabledEngineSet, OrgMeta};
 use anydb_pg_engine::{EngineCtx, RuntimeInvalidation};
 use anydb_runtime::AnyDbConfig;
-use anydb_tenant::{EnabledEngineSet, TenantMeta};
 use hio::{
   MockRuntime,
   chan::{MAsyncRx, mpmc},
@@ -35,18 +35,18 @@ fn full_invalidation_ring_degrades_to_a_full_wipe() -> TestResult {
     let engine = engine()?;
     let (tx, mut rx) = mpmc::bounded_async::<CatalogInvalidation>(1);
     engine.set_invalidation_tx(tx);
-    let tenant_id = TenantId::new(1);
+    let org_id = OrgId::new(1);
 
     // Fill the one-slot ring, then fail the next targeted send.
-    engine.bump_catalog_epoch(tenant_id, DatabaseId::new(1), None);
-    engine.bump_catalog_epoch(tenant_id, DatabaseId::new(2), None);
+    engine.bump_catalog_epoch(org_id, DatabaseId::new(1), None);
+    engine.bump_catalog_epoch(org_id, DatabaseId::new(2), None);
     match recv(&mut rx)? {
       CatalogInvalidation::Database { db_id, .. } => assert_eq!(db_id, 1),
       other => return Err(format!("unexpected first invalidation: {other:?}")),
     }
 
     // The overflow marker makes the next forward publish a full wipe first.
-    engine.bump_catalog_epoch(tenant_id, DatabaseId::new(3), None);
+    engine.bump_catalog_epoch(org_id, DatabaseId::new(3), None);
     match recv(&mut rx)? {
       CatalogInvalidation::All { .. } => {}
       other => return Err(format!("overflow must degrade to All, got {other:?}")),
@@ -79,7 +79,7 @@ fn worker_mesh_overflow_degrades_to_all_on_every_core() -> TestResult {
         .map_err(|err| err.to_string())?
         .saturating_add(1);
       instance.broadcast_invalidation(CatalogInvalidation::Table {
-        tenant_id: 1,
+        org_id: 1,
         db_id: 1,
         schema_id: 1,
         table_id,
@@ -99,7 +99,7 @@ fn worker_mesh_overflow_degrades_to_all_on_every_core() -> TestResult {
     }
 
     let target = CatalogInvalidation::Table {
-      tenant_id: 1,
+      org_id: 1,
       db_id: 1,
       schema_id: 1,
       table_id: TARGET_TABLE_ID,
@@ -112,7 +112,7 @@ fn worker_mesh_overflow_degrades_to_all_on_every_core() -> TestResult {
       "every worker must receive the merged All mark and the targeted key"
     );
     let expected = InvalidationKey::Table {
-      tenant_id: TenantId::new(1),
+      org_id: OrgId::new(1),
       db_id: DatabaseId::new(1),
       schema_id: SchemaId::new(1),
       table_id: TableId::new(TARGET_TABLE_ID),
@@ -144,11 +144,11 @@ fn inactive_drop_tombstones_stay_bounded() -> TestResult {
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(Box::pin(async {
     let engine = engine()?;
-    let tenant_id = TenantId::new(9);
+    let org_id = OrgId::new(9);
     for db_id in 1..=4_097_u64 {
       engine.apply_invalidation(RuntimeInvalidation::from_key(
         InvalidationKey::DatabaseDropped {
-          tenant_id,
+          org_id,
           db_id: DatabaseId::new(db_id),
         },
         Tso::new(db_id + 1),
@@ -164,50 +164,48 @@ fn inactive_drop_tombstones_stay_bounded() -> TestResult {
 }
 
 #[test]
-fn tenant_mutation_forwards_a_tenant_invalidation() -> TestResult {
+fn org_mutation_forwards_a_org_invalidation() -> TestResult {
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(Box::pin(async {
     let engine = engine()?;
     let (tx, mut rx) = mpmc::bounded_async::<CatalogInvalidation>(8);
     engine.set_invalidation_tx(tx);
-    let tenant_id = TenantId::new(7);
-    let tenant = TenantMeta {
-      tenant_id,
-      name: "tenant".into(),
+    let org_id = OrgId::new(7);
+    let org = OrgMeta {
+      org_id,
+      name: "org".into(),
       timeout_ceiling: TimeoutCeiling::default(),
       max_conn: 0,
       require_tls: false,
       enabled_engine_set: EnabledEngineSet::ALL,
     };
     engine
-      .update_tenant(&tenant)
+      .update_org(&org)
       .await
       .map_err(|err| err.to_string())?;
     match recv(&mut rx)? {
-      CatalogInvalidation::Tenant {
-        tenant_id: forwarded,
-      } => {
-        assert_eq!(forwarded, tenant_id.get());
+      CatalogInvalidation::Org { org_id: forwarded } => {
+        assert_eq!(forwarded, org_id.get());
       }
-      other => return Err(format!("expected a tenant invalidation, got {other:?}")),
+      other => return Err(format!("expected an org invalidation, got {other:?}")),
     }
     Ok(())
   }))
 }
 
 #[test]
-fn catalog_tenant_invalidation_maps_to_the_tenant_key() {
-  let msg = RuntimeInvalidation::from(CatalogInvalidation::tenant(7));
+fn catalog_org_invalidation_maps_to_the_org_key() {
+  let msg = RuntimeInvalidation::from(CatalogInvalidation::org(7));
   assert_eq!(
     msg.key,
-    InvalidationKey::Tenant {
-      tenant_id: TenantId::new(7)
+    InvalidationKey::Org {
+      org_id: OrgId::new(7)
     }
   );
 }
 
 #[test]
-fn tenant_invalidation_drives_the_schema_proof() -> TestResult {
+fn org_invalidation_drives_the_schema_proof() -> TestResult {
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(Box::pin(async {
     let engine = engine()?;
@@ -216,7 +214,7 @@ fn tenant_invalidation_drives_the_schema_proof() -> TestResult {
       .await
       .map_err(|err| err.to_string())?;
     let fence = SchemaFence {
-      tenant_id: TenantId::new(5),
+      org_id: OrgId::new(5),
       db_id: DatabaseId::new(1),
       schema_id: SchemaId::new(1),
       table_id: TableId::new(42),
@@ -225,14 +223,14 @@ fn tenant_invalidation_drives_the_schema_proof() -> TestResult {
     engine.record_schema_fence_verified(&fence, Instant::now());
     assert!(engine.is_schema_fence_fresh(&fence, Instant::now()));
     engine.apply_invalidation(RuntimeInvalidation::from_key(
-      InvalidationKey::Tenant {
-        tenant_id: fence.tenant_id,
+      InvalidationKey::Org {
+        org_id: fence.org_id,
       },
       Tso::new(1),
     ));
     assert!(
       !engine.is_schema_fence_fresh(&fence, Instant::now()),
-      "a tenant invalidation must evict the tenant's cached table proofs"
+      "an org invalidation must evict the org's cached table proofs"
     );
     Ok(())
   }))
@@ -243,25 +241,25 @@ fn recreated_database_survives_the_tombstone_cap() -> TestResult {
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(Box::pin(async {
     let engine = engine()?;
-    let (tenant, db, role) = engine
+    let (org, db, role) = engine
       .seed(
-        "tombstone_tenant",
+        "tombstone_org",
         "postgres",
         "admin",
         TimeoutCeiling::default(),
       )
       .await
       .map_err(|err| err.to_string())?;
-    let tenant_id = tenant.tenant_id;
+    let org_id = org.org_id;
     let db_id = db.db_id;
     let drop_ts = engine
       .probe()
       .kv
-      .delete_database_ts(tenant_id, db_id, TimeoutBudget::empty())
+      .delete_database_ts(org_id, db_id, TimeoutBudget::empty())
       .await
       .map_err(|err| err.to_string())?;
     engine.apply_invalidation(RuntimeInvalidation::from_key(
-      InvalidationKey::DatabaseDropped { tenant_id, db_id },
+      InvalidationKey::DatabaseDropped { org_id, db_id },
       drop_ts,
     ));
 
@@ -269,20 +267,20 @@ fn recreated_database_survives_the_tombstone_cap() -> TestResult {
     // fence while the old drop timestamp survives as a stale tombstone value.
     engine
       .create_database_budget(
-        tenant_id,
+        org_id,
         db.name.as_str(),
         role.role_id,
         TimeoutBudget::empty(),
       )
       .await
       .map_err(|err| err.to_string())?;
-    engine.mark_db_stale(tenant_id, db_id, 0, None);
+    engine.mark_db_stale(org_id, db_id, 0, None);
     assert!(
       engine
         .probe()
         .dir
         .borrow()
-        .database_meta(tenant_id, db_id)
+        .database_meta(org_id, db_id)
         .is_some()
     );
 
@@ -293,7 +291,7 @@ fn recreated_database_survives_the_tombstone_cap() -> TestResult {
       let other = DatabaseId::new(100_000 + offset);
       engine.apply_invalidation(RuntimeInvalidation::from_key(
         InvalidationKey::DatabaseDropped {
-          tenant_id,
+          org_id,
           db_id: other,
         },
         Tso::new(drop_ts.get().saturating_add(offset)),
@@ -309,7 +307,7 @@ fn recreated_database_survives_the_tombstone_cap() -> TestResult {
         .probe()
         .dir
         .borrow()
-        .database_meta(tenant_id, db_id)
+        .database_meta(org_id, db_id)
         .is_some(),
       "the recreated active database must not be trimmed as a tombstone"
     );
@@ -317,7 +315,7 @@ fn recreated_database_survives_the_tombstone_cap() -> TestResult {
     // The stale drop of the previous generation stays causally older than the
     // recreation, so it must not evict the recreated database.
     engine.apply_invalidation(RuntimeInvalidation::from_key(
-      InvalidationKey::DatabaseDropped { tenant_id, db_id },
+      InvalidationKey::DatabaseDropped { org_id, db_id },
       drop_ts,
     ));
     assert!(
@@ -325,7 +323,7 @@ fn recreated_database_survives_the_tombstone_cap() -> TestResult {
         .probe()
         .dir
         .borrow()
-        .database_meta(tenant_id, db_id)
+        .database_meta(org_id, db_id)
         .is_some(),
       "a stale drop must not evict the recreated database"
     );

@@ -56,14 +56,14 @@ impl DirtyMeta {
   /// A key without a database bucket has no coarser fence below
   /// [`InvalidationKey::All`], so the whole mark collapses instead.
   fn fold_bucket(&mut self, key: InvalidationKey, resolved_ts: Tso) {
-    let Some((tenant_id, db_id)) = key.db_bucket() else {
+    let Some((org_id, db_id)) = key.db_bucket() else {
       self.collapse_all(resolved_ts);
       return;
     };
     let mut dropped = matches!(key, InvalidationKey::DatabaseDropped { .. });
     let mut merged_ts = resolved_ts;
     self.entry_li.retain(|(pending, pending_ts)| {
-      if pending.db_bucket() != Some((tenant_id, db_id)) {
+      if pending.db_bucket() != Some((org_id, db_id)) {
         return true;
       }
       merged_ts = merged_ts.max(*pending_ts);
@@ -72,9 +72,9 @@ impl DirtyMeta {
       false
     });
     let fence = if dropped {
-      InvalidationKey::DatabaseDropped { tenant_id, db_id }
+      InvalidationKey::DatabaseDropped { org_id, db_id }
     } else {
-      InvalidationKey::Database { tenant_id, db_id }
+      InvalidationKey::Database { org_id, db_id }
     };
     if self.entry_li.len() < DIRTY_META_CAP {
       self.entry_li.push_back((fence, merged_ts));

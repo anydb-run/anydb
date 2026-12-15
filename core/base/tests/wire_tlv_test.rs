@@ -6,9 +6,9 @@ use anydb_base::{
 const EXT_HINT: u16 = 7;
 const EXT_MANDATORY: u16 = 9;
 
-fn build(ver: u8, flags: u8, tenant: u64, epoch: u32) -> Vec<u8> {
+fn build(ver: u8, flags: u8, org: u64, epoch: u32) -> Vec<u8> {
   let mut env = EnvelopeWriter::new(ver, flags);
-  env.core().unwrap().u64(tenant);
+  env.core().unwrap().u64(org);
   env.core().unwrap().u32(epoch);
   env.finish().unwrap()
 }

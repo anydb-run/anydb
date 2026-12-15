@@ -33,7 +33,7 @@ use anydb_sql_ir::{
 use anydb_store::TableStore;
 
 use crate::{
-  engine::{Directory, SqlErr, TenantCatalog},
+  engine::{Directory, OrgCatalog, SqlErr},
   error::{Error, Result},
   exec::{QueryCtx, select::materialize, util::plan_err},
 };
@@ -141,7 +141,7 @@ fn deferred_of<B: KvClient>(
     return Ok(None);
   };
   let key = AutoIdKey::column(
-    meta.tenant_id.get(),
+    meta.org_id.get(),
     meta.db_id.get(),
     meta.table_id.get(),
     auto_col.get(),
@@ -376,9 +376,9 @@ async fn pull<B: KvClient>(phys: &mut PhysExec<B>, ctx: &QueryCtx<'_, B>) -> Res
 
 /// Binds one statement through the shared generic binder.
 fn bind<B: KvClient>(ctx: &QueryCtx<'_, B>, stmt: &IrStmt) -> Result<PlanIr> {
-  let view = TenantCatalog::new(ctx.dir, ctx.tenant_id);
+  let view = OrgCatalog::new(ctx.dir, ctx.org_id);
   let bind_ctx =
-    BindContext::<MariaDbDialect>::new(ctx.tenant_id, ctx.db.db_id, ctx.db.name.as_str(), ctx.user);
+    BindContext::<MariaDbDialect>::new(ctx.org_id, ctx.db.db_id, ctx.db.name.as_str(), ctx.user);
   IrBinder::<_, MariaDbDialect>::new(&view, bind_ctx, RoleContext::role(ctx.role_id))
     .bind(stmt)
     .map_err(|err| Error::from(plan_err(&err)))
@@ -520,10 +520,7 @@ fn target_query<B: KvClient>(
 ) -> Result<QueryStmt> {
   if table.part_li.len() >= 2
     && let Some(qualifier) = table.part_li.get(table.part_li.len() - 2)
-    && ctx
-      .dir
-      .database(ctx.tenant_id, qualifier.as_str())
-      .is_none()
+    && ctx.dir.database(ctx.org_id, qualifier.as_str()).is_none()
   {
     return Err(Error::from(SqlErr::new(
       1049,

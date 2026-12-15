@@ -1,6 +1,6 @@
 use core::{cell::Cell, future::Future};
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{Error, GetExOpt, SetCfg, ValkeyKeyspace, ValkeyStore, ValkeyType};
 use hio::MockRuntime;
@@ -28,7 +28,7 @@ fn store() -> ValkeyStore<MockTiKvClient> {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster, codec);
-  ValkeyStore::new(client, keyspace, TenantId::new(1), DatabaseId::new(2))
+  ValkeyStore::new(client, keyspace, OrgId::new(1), DatabaseId::new(2))
     .unwrap()
     .with_clock(now_ms)
 }

@@ -26,7 +26,7 @@ use crate::{
   Error, OracleChange, OracleChangeBatch, OracleChangeKind, Result, decode::decode_batch,
 };
 
-/// Stable identifier of the single Oracle inbound slot per tenant database.
+/// Stable identifier of the single Oracle inbound slot per org database.
 pub const INBOUND_SLOT_ID: u64 = 1;
 
 /// Layout version of one persisted checkpoint row.
@@ -83,7 +83,7 @@ where
 {
   backend: B,
   ddl: D,
-  tenant_id: u64,
+  org_id: u64,
   db_id: u64,
   slot_id: u64,
   checkpoint: OracleScn,
@@ -118,7 +118,7 @@ impl<B: KvClient> OracleReplSource<B, NoDdlHook<B>> {
   #[must_use]
   pub const fn new(
     backend: B,
-    tenant_id: u64,
+    org_id: u64,
     db_id: u64,
     slot_id: u64,
     checkpoint: OracleScn,
@@ -126,7 +126,7 @@ impl<B: KvClient> OracleReplSource<B, NoDdlHook<B>> {
     Self {
       backend,
       ddl: NoDdlHook::new(),
-      tenant_id,
+      org_id,
       db_id,
       slot_id,
       checkpoint,
@@ -140,12 +140,12 @@ impl<B: KvClient> OracleReplSource<B, NoDdlHook<B>> {
   /// Returns a storage failure or a malformed persisted row.
   pub async fn resume(
     backend: B,
-    tenant_id: u64,
+    org_id: u64,
     db_id: u64,
     slot_id: u64,
     start: OracleScn,
   ) -> Result<Self> {
-    let key = checkpoint_key(tenant_id, db_id, slot_id);
+    let key = checkpoint_key(org_id, db_id, slot_id);
     let cfg = SqlTxnCfg::new().with_budget(TimeoutBudget::empty());
     let mut txn = SqlTxn::begin(backend.clone(), cfg).await?;
     let persisted = txn.get(&key).await?;
@@ -155,7 +155,7 @@ impl<B: KvClient> OracleReplSource<B, NoDdlHook<B>> {
     };
     // A read-only probe leaves nothing to commit.
     txn.rollback().await?;
-    Ok(Self::new(backend, tenant_id, db_id, slot_id, checkpoint))
+    Ok(Self::new(backend, org_id, db_id, slot_id, checkpoint))
   }
 }
 
@@ -165,7 +165,7 @@ impl<B: KvClient, D: ReplDdlSpi<Txn = SqlTxn<B>>> OracleReplSource<B, D> {
   #[must_use]
   pub const fn with_ddl_hook(
     backend: B,
-    tenant_id: u64,
+    org_id: u64,
     db_id: u64,
     slot_id: u64,
     checkpoint: OracleScn,
@@ -174,7 +174,7 @@ impl<B: KvClient, D: ReplDdlSpi<Txn = SqlTxn<B>>> OracleReplSource<B, D> {
     Self {
       backend,
       ddl,
-      tenant_id,
+      org_id,
       db_id,
       slot_id,
       checkpoint,
@@ -194,7 +194,7 @@ impl<B: KvClient, D: ReplDdlSpi<Txn = SqlTxn<B>>> OracleReplSource<B, D> {
   ///
   /// Returns a framing or record failure from [`decode_batch`].
   pub fn decode(&self, wire: &[u8]) -> Result<OracleChangeBatch> {
-    decode_batch(self.tenant_id, self.db_id, wire)
+    decode_batch(self.org_id, self.db_id, wire)
   }
 
   /// Last durably persisted source checkpoint.
@@ -208,7 +208,7 @@ impl<B: KvClient, D: ReplDdlSpi<Txn = SqlTxn<B>>> OracleReplSource<B, D> {
   #[inline]
   #[must_use]
   pub fn slot_key(&self) -> Vec<u8> {
-    checkpoint_key(self.tenant_id, self.db_id, self.slot_id)
+    checkpoint_key(self.org_id, self.db_id, self.slot_id)
   }
 
   /// Applies one validated batch and its checkpoint atomically.
@@ -225,9 +225,9 @@ impl<B: KvClient, D: ReplDdlSpi<Txn = SqlTxn<B>>> OracleReplSource<B, D> {
     abort
       .check()
       .map_err(|_| Error::Base(BaseError::Canceled))?;
-    if batch.tenant_id != self.tenant_id || batch.db_id != self.db_id {
+    if batch.org_id != self.org_id || batch.db_id != self.db_id {
       return Err(Error::Protocol(
-        "oracle inbound batch belongs to another tenant database",
+        "oracle inbound batch belongs to another org database",
       ));
     }
     if batch.scn <= self.checkpoint {
@@ -285,7 +285,7 @@ impl<B: KvClient, D: ReplDdlSpi<Txn = SqlTxn<B>>> OracleReplSource<B, D> {
       group_change_li.push(InboundChange::Ddl(*ddl));
     }
     validate_inbound_group(&InboundGroup {
-      tenant_id: batch.tenant_id,
+      org_id: batch.org_id,
       db_id: batch.db_id,
       resolved_ts: batch.scn.to_tso(),
       change_li: &group_change_li,
@@ -397,8 +397,8 @@ pub const fn pipeline_cfg(start_ts: Tso) -> PipelineCfg {
 
 /// Durable checkpoint row key of one replication slot.
 #[must_use]
-pub fn checkpoint_key(tenant_id: u64, db_id: u64, slot_id: u64) -> Vec<u8> {
-  repl_slot_key(tenant_id, db_id, slot_id)
+pub fn checkpoint_key(org_id: u64, db_id: u64, slot_id: u64) -> Vec<u8> {
+  repl_slot_key(org_id, db_id, slot_id)
 }
 
 /// Replay row prefix of one Oracle table.

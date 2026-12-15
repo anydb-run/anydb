@@ -12,7 +12,7 @@ use core::{
 use std::rc::Rc;
 
 use anydb_autoid::{BoundedAutoIdCache, TiKvAutoIdStore};
-use anydb_base::{DatabaseId, TenantId, tso_physical_ms};
+use anydb_base::{DatabaseId, OrgId, tso_physical_ms};
 use anydb_cdc::{WatchEvent, WatchKind};
 use anydb_kv::{KvClient, MutationEntry, TiKvTxn};
 pub(crate) use anydb_valkey_store::View;
@@ -78,7 +78,7 @@ impl<B: KvClient + 'static> TxnHook<B> for NoHook {
   }
 }
 
-/// One queue engine bound to a tenant and database of a Valkey keyspace.
+/// One queue engine bound to an org and database of a Valkey keyspace.
 pub struct ValkeyQueue<B: KvClient + 'static, W: RemoteWake = NoopWake> {
   pub(crate) cfg: QueueCfg,
   /// Blocked consumers registered by this core.
@@ -102,16 +102,16 @@ pub struct ValkeyQueue<B: KvClient + 'static, W: RemoteWake = NoopWake> {
 }
 
 impl<B: KvClient + 'static> ValkeyQueue<B, NoopWake> {
-  /// Binds one engine to a keyspace, tenant, database and configuration.
+  /// Binds one engine to a keyspace, org, database and configuration.
   pub fn new(
     backend: B,
     keyspace: ValkeyKeyspace,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     cfg: QueueCfg,
   ) -> Result<Self> {
     cfg.validate()?;
-    let store = ValkeyStore::new(backend.clone(), keyspace, tenant_id, db_id)?;
+    let store = ValkeyStore::new(backend.clone(), keyspace, org_id, db_id)?;
     let autoid = BoundedAutoIdCache::new(TiKvAutoIdStore::new(backend), cfg.autoid)?;
     Ok(Self {
       cfg,
@@ -144,11 +144,11 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     self
   }
 
-  /// Tenant bound to this engine.
+  /// Org bound to this engine.
   #[inline]
   #[must_use]
-  pub fn tenant_id(&self) -> TenantId {
-    self.store.tenant_id()
+  pub fn org_id(&self) -> OrgId {
+    self.store.org_id()
   }
 
   /// Logical database selected by the client.
@@ -185,10 +185,10 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     self.binding_stale.get()
   }
 
-  /// Binds the tenant generation without changing the physical database space or id.
+  /// Binds the org generation without changing the physical database space or id.
   #[must_use]
-  pub fn with_tenant_gen(mut self, tenant_gen: u64) -> Self {
-    self.store = self.store.with_tenant_gen(tenant_gen);
+  pub fn with_org_gen(mut self, org_gen: u64) -> Self {
+    self.store = self.store.with_org_gen(org_gen);
     self
   }
 
@@ -249,19 +249,19 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
   /// Logical start of the data rows of one version.
   #[inline]
   pub(crate) fn data_start(&self, version: u64) -> Vec<u8> {
-    sub_key(self.tenant_id(), self.phys_db(), version, SubTag::Data, b"")
+    sub_key(self.org_id(), self.phys_db(), version, SubTag::Data, b"")
   }
 
   /// Logical end of every data row of one version.
   #[inline]
   pub(crate) fn data_end(&self, version: u64) -> Vec<u8> {
-    hash_data_end(self.tenant_id(), self.phys_db(), version)
+    hash_data_end(self.org_id(), self.phys_db(), version)
   }
 
   /// Logical key of one counter shard.
   #[inline]
   pub(crate) fn counter_key(&self, version: u64, slot: u8) -> Vec<u8> {
-    counter_slot_key(self.tenant_id(), self.phys_db(), version, slot)
+    counter_slot_key(self.org_id(), self.phys_db(), version, slot)
   }
 
   /// Queues the external rows of one replaced version for background cleanup.
@@ -407,16 +407,16 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     if cnt == 0 {
       return Ok(());
     }
-    let tenant_id = self.tenant_id();
+    let org_id = self.org_id();
     let phys_db = self.phys_db();
     let db_epoch = self.db_epoch();
     let hash = key_hash8(key);
     self
       .key_wake
       .get()
-      .wake_scoped(tenant_id, phys_db, Some(db_epoch), hash, cnt)?;
+      .wake_scoped(org_id, phys_db, Some(db_epoch), hash, cnt)?;
     for handle in &self.fanout {
-      handle.wake_scoped(tenant_id, phys_db, Some(db_epoch), hash, cnt)?;
+      handle.wake_scoped(org_id, phys_db, Some(db_epoch), hash, cnt)?;
     }
     // A core-level pump owns every shared inbox that carries a scheduler
     // signal; draining it here would dispatch a peer-targeted message into
@@ -430,10 +430,10 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
 
   /// Dispatches one already drained scoped key notification to this queue's waiters.
   ///
-  /// Notifications targeting another tenant, physical database or map epoch
+  /// Notifications targeting another org, physical database or map epoch
   /// are ignored so a shared inbox can never cross-wake an unrelated waiter.
   pub fn dispatch_wake(&self, msg: KeyWakeMsg) -> usize {
-    if msg.tenant_id != self.tenant_id()
+    if msg.org_id != self.org_id()
       || msg.phys_db != self.phys_db()
       || msg.db_epoch.is_some_and(|epoch| epoch != self.db_epoch())
     {

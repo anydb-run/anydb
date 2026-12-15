@@ -1,6 +1,6 @@
 use core::{cell::Cell, future::Future, slice};
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
   Error, Expire, PhysDb, STRING_CHUNK_BYTES, STRING_ENC_INT64, STRING_INT64_BYTES, SetCfg,
@@ -31,8 +31,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   })
 }
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn db() -> DatabaseId {
@@ -48,7 +48,7 @@ fn store() -> (ValkeyStore<MockTiKvClient>, MockCluster, ValkeyKeyspace) {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster.clone(), codec);
-  let store = ValkeyStore::new(client, keyspace.clone(), tenant(), db())
+  let store = ValkeyStore::new(client, keyspace.clone(), org(), db())
     .unwrap()
     .with_clock(now_ms);
   (store, cluster, keyspace)
@@ -61,7 +61,7 @@ fn store_with_inline(
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster.clone(), codec);
-  let store = ValkeyStore::new(client, keyspace.clone(), tenant(), db())
+  let store = ValkeyStore::new(client, keyspace.clone(), org(), db())
     .unwrap()
     .with_clock(now_ms)
     .with_inline_max_byte(inline_max_byte);
@@ -74,12 +74,12 @@ fn chunk_value(
   version: u64,
   idx: u32,
 ) -> Option<Vec<u8>> {
-  let physical = keyspace.pack(&chunk_key(tenant(), phys(), version, idx));
+  let physical = keyspace.pack(&chunk_key(org(), phys(), version, idx));
   cluster.get_value(&physical, cluster.tso_one())
 }
 
 fn version_of(cluster: &MockCluster, keyspace: &ValkeyKeyspace, key: &[u8]) -> u64 {
-  let physical = keyspace.pack(&meta_key(tenant(), phys(), key));
+  let physical = keyspace.pack(&meta_key(org(), phys(), key));
   let raw = cluster.get_value(&physical, cluster.tso_one()).unwrap();
   decode_meta(&raw).unwrap().version
 }
@@ -94,14 +94,14 @@ fn seed_meta(
 ) {
   let meta = ValkeyMeta::new(kind, version).with_bct_enabled(bct);
   let raw = encode_meta(&meta).unwrap();
-  let physical = keyspace.pack(&meta_key(tenant(), phys(), key));
+  let physical = keyspace.pack(&meta_key(org(), phys(), key));
   let start_ts = cluster.tso_one();
   let commit_ts = cluster.tso_one();
   cluster.commit_write(vec![(physical, Some(raw))], start_ts, commit_ts, 0);
 }
 
 fn meta_of(cluster: &MockCluster, keyspace: &ValkeyKeyspace, key: &[u8]) -> ValkeyMeta {
-  let physical = keyspace.pack(&meta_key(tenant(), phys(), key));
+  let physical = keyspace.pack(&meta_key(org(), phys(), key));
   let raw = cluster.get_value(&physical, cluster.tso_one()).unwrap();
   decode_meta(&raw).unwrap()
 }
@@ -112,7 +112,7 @@ fn kv_backend_enum_drives_the_engine() {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let backend = MockTiKvClient::new(cluster, codec);
-  let store = ValkeyStore::new(backend, keyspace, tenant(), db())
+  let store = ValkeyStore::new(backend, keyspace, org(), db())
     .unwrap()
     .with_clock(now_ms);
   block_on(store.set(b"k", b"v", SetCfg::default())).unwrap();

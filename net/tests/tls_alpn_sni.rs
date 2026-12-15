@@ -112,7 +112,7 @@ async fn accept_buffered_userspace_tls(
 
 #[hio::test]
 async fn captures_alpn_sni_and_rehydrates_tls_transport() -> io::Result<()> {
-  let mat = CertMaterial::new("db.tenant.local")?;
+  let mat = CertMaterial::new("db.org.local")?;
   let alpn_li = vec![b"valkey".to_vec()];
   let slot = TlsAcceptorSlot::with_alpn(mat.source(), alpn_li).map_err(io::Error::other)?;
   assert_eq!(slot.alpn_li(), &[b"valkey".to_vec()]);
@@ -136,11 +136,11 @@ async fn captures_alpn_sni_and_rehydrates_tls_transport() -> io::Result<()> {
       .await
       .map_err(io::Error::other)?;
     assert!(conn.is_tls());
-    assert_eq!(conn.sni_host(), Some("db.tenant.local"));
+    assert_eq!(conn.sni_host(), Some("db.org.local"));
     // `hio_tls` keeps the negotiated protocol across a kTLS offload, so the
     // driver reports the value the transport actually observed.
     assert_eq!(conn.alpn(), Some(b"valkey".as_slice()));
-    assert_eq!(conn.take_sni().as_deref(), Some("db.tenant.local"));
+    assert_eq!(conn.take_sni().as_deref(), Some("db.org.local"));
     assert_eq!(conn.sni_host(), None);
 
     let peer = conn.peer;
@@ -377,8 +377,8 @@ async fn ktls_never_fabricates_an_unnegotiated_alpn() -> io::Result<()> {
 
 #[hio::test]
 async fn slot_reload_and_install_preserve_alpn() -> io::Result<()> {
-  let mat_old = CertMaterial::new("old.tenant.local")?;
-  let mat_new = CertMaterial::new("new.tenant.local")?;
+  let mat_old = CertMaterial::new("old.org.local")?;
+  let mat_new = CertMaterial::new("new.org.local")?;
   let slot = TlsAcceptorSlot::with_alpn(mat_old.source(), vec![b"postgresql".to_vec()])
     .map_err(io::Error::other)?;
   slot.reload().map_err(io::Error::other)?;
@@ -398,7 +398,7 @@ async fn slot_reload_and_install_preserve_alpn() -> io::Result<()> {
       .accept_tls(&server_slot)
       .await
       .map_err(io::Error::other)?;
-    assert_eq!(conn.sni_host(), Some("new.tenant.local"));
+    assert_eq!(conn.sni_host(), Some("new.org.local"));
     assert_eq!(conn.alpn(), Some(b"postgresql".as_slice()));
     let (res, buf) = conn.io.read(vec![0u8; 2]).await;
     let n = res?;

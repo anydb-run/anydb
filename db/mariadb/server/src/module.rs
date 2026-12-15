@@ -5,7 +5,7 @@ use anydb_mariadb_proto::DEFAULT_PORT;
 use anydb_mariadb_psm::MariaDbPsm;
 use anydb_mariadb_repl::{MariaDbReplSink, MariaDbReplSource};
 use anydb_mariadb_sysview::MariaDbSysView;
-use anydb_tenant::TenantPlane;
+use anydb_org::OrgPlane;
 use anydb_usage::UsageRollupCfg;
 
 use crate::{MariaDbAuth, MariaDbServer};
@@ -48,8 +48,8 @@ pub const fn psm() -> MariaDbPsm {
 
 /// Per-core services shared by every MariaDB session.
 pub struct MariaDbCore<L, S> {
-  /// Tenant control plane for the owning worker core.
-  pub tenant: TenantPlane<L, S>,
+  /// Org control plane for the owning worker core.
+  pub org: OrgPlane<L, S>,
   /// Billing rollup configuration.
   pub usage: UsageRollupCfg,
 }

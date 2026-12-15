@@ -364,7 +364,7 @@ async fn cross_node_pubsub_blocking_and_same_node_mesh() -> TestResult {
   Ok(())
 }
 #[hio::test]
-async fn cross_node_client_kill_and_cross_tenant_rejection() -> TestResult {
+async fn cross_node_client_kill_and_cross_org_rejection() -> TestResult {
   let cluster = MockCluster::new();
   let high_node = u64::from(u32::MAX);
   let node_a = spawn_node(&cluster, high_node, 0).await?;
@@ -378,7 +378,7 @@ async fn cross_node_client_kill_and_cross_tenant_rejection() -> TestResult {
   };
   let client_id = u64::try_from(client_id).expect("non-negative client id");
   assert_eq!(client_node_id(client_id), 1_u64 << 20);
-  // A different tenant can never cancel the session, even with the right id.
+  // A different org can never cancel the session, even with the right id.
   let mut other = dial(node_a.addr).await?;
   let mut other_buf = Vec::new();
   assert_eq!(
@@ -402,9 +402,9 @@ async fn cross_node_client_kill_and_cross_tenant_rejection() -> TestResult {
     call_tcp(&mut victim, &mut victim_buf, &[b"PING"])
       .await
       .is_ok(),
-    "a cross-tenant kill must not disconnect the victim"
+    "a cross-org kill must not disconnect the victim"
   );
-  // The owning tenant disconnects the same session through the sys CDC feed.
+  // The owning org disconnects the same session through the sys CDC feed.
   let mut killer = dial(node_a.addr).await?;
   let mut killer_buf = Vec::new();
   assert_eq!(
@@ -623,7 +623,7 @@ async fn concurrent_function_load_and_script_flush_never_resurrect() -> TestResu
 }
 
 #[hio::test]
-async fn feed_reconnect_resync_refreshes_a_pure_acl_tenant() -> TestResult {
+async fn feed_reconnect_resync_refreshes_a_pure_acl_org() -> TestResult {
   let cluster = MockCluster::new();
   let node_a = spawn_node(&cluster, 71, 0).await?;
   // Node B keeps its listener but never starts a CDC consumer, so the ACL row
@@ -647,7 +647,7 @@ async fn feed_reconnect_resync_refreshes_a_pure_acl_tenant() -> TestResult {
     .await?,
     b"+OK\r\n"
   );
-  // The pure key-value/ACL tenant never ran Lua and was never explicitly
+  // The pure key-value/ACL org never ran Lua and was never explicitly
   // marked dirty, so only the reconnect generation can force the reload.
   let still_stale = call_tcp(&mut b, &mut buf_b, &[b"ACL", b"GETUSER", b"re$user"]).await?;
   assert!(!String::from_utf8_lossy(&still_stale).contains("b:*"));

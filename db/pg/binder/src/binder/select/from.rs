@@ -12,7 +12,7 @@ use anydb_plan::{
   ir::{PlanNode, ScanNode, SourceRef, SysViewScanNode, SystemColumn, ValuesNode, ViewScanNode},
 };
 use anydb_sql_ir::{JoinKind, PolicyCommand};
-use anydb_sysview::is_tenant_scope_view;
+use anydb_sysview::is_org_scope_view;
 use hipstr::LocalHipStr;
 
 use super::{
@@ -324,15 +324,14 @@ impl<C: CatalogView> Binder<'_, C> {
     }
   }
 
-  /// Rejects a tenant-wide metering view for a database-scoped role.
+  /// Rejects an org-wide metering view for a database-scoped role.
   pub(super) fn check_view_scope(&self, table: &TableSnapshot) -> Result<()> {
-    if is_tenant_scope_view(table.meta.pg_oid)
-      && matches!(self.role.scope, RoleScope::DatabaseScoped)
+    if is_org_scope_view(table.meta.pg_oid) && matches!(self.role.scope, RoleScope::DatabaseScoped)
     {
       return Err(Error::InsufficientPrivilege(Box::new(
         anydb_plan::InsufficientPrivilegeError {
           relation: table.meta.name.clone(),
-          reason: "tenant-wide metering requires tenant administrator scope",
+          reason: "org-wide metering requires org administrator scope",
         },
       )));
     }

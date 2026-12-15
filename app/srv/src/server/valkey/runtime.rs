@@ -11,15 +11,15 @@ use std::rc::Rc;
 use anydb::CoreClusterRuntime;
 use anydb_base::EngineKind;
 use anydb_net::Shutdown;
-use anydb_tenant::DEFAULT_TENANT;
+use anydb_org::DEFAULT_ORG;
 use anydb_valkey_server::{
   ActiveSessionTable, ProductionGcPd, ValkeyAuth, ValkeyBackend, ValkeyBootstrapReq,
-  ValkeyServerMesh, ValkeyTenantStore, ValkeyWakeMesh, bootstrap_default_valkey,
+  ValkeyOrgStore, ValkeyServerMesh, ValkeyWakeMesh, bootstrap_default_valkey,
 };
 
 use super::{
   super::credential::{VALKEY_ALLOW_NO_PASSWORD_ENV, VALKEY_PASSWORD_ENV, required_env_password},
-  AUTH_TENANT_CAP,
+  AUTH_ORG_CAP,
 };
 use crate::{
   config::DaemonCfg,
@@ -32,8 +32,8 @@ use crate::{
 
 /// Resolved control plane, data plane and storage backend of one scope.
 pub(super) struct ValkeyPlaneSet {
-  /// Tenant control-plane store.
-  store: ValkeyTenantStore,
+  /// Org control-plane store.
+  store: ValkeyOrgStore,
   /// Resolved data plane.
   data: ValkeyData,
   /// Cluster connection the runtime keeps alive.
@@ -68,23 +68,18 @@ pub(super) async fn shared_valkey_runtime(
   bootstrap_default_valkey(
     &plane_set.store,
     &ValkeyBootstrapReq {
-      tenant_name: DEFAULT_TENANT,
+      org_name: DEFAULT_ORG,
       keyspace_id: plane_set.data.keyspace_id,
       password: passwd.as_deref(),
-      timeout_ceiling: cfg.engine.default_tenant_timeout,
+      timeout_ceiling: cfg.engine.default_org_timeout,
     },
     stop,
   )
   .await
   .map_err(|err| Error::Server(err.to_string()))?;
-  let auth = ValkeyAuth::with_tikv_node(
-    AUTH_TENANT_CAP,
-    plane_set.store,
-    cluster_node_id,
-    lease_slot,
-  )
-  .map_err(|err| Error::Server(err.to_string()))?
-  .with_default_tenant(DEFAULT_TENANT);
+  let auth = ValkeyAuth::with_tikv_node(AUTH_ORG_CAP, plane_set.store, cluster_node_id, lease_slot)
+    .map_err(|err| Error::Server(err.to_string()))?
+    .with_default_org(DEFAULT_ORG);
   // Each worker core owns one scoped queue inbox and one cross-core server
   // mesh driven by its real event-loop wake handle, so producers on sibling
   // cores reach blocked waiters, `WAIT` barriers and subscribers without
@@ -145,7 +140,7 @@ async fn valkey_plane(cfg: &DaemonCfg) -> Result<ValkeyPlaneSet> {
       .await
       .map_err(Error::Engine)?,
   );
-  let store = runtime.sys_tenant_store().map_err(Error::Engine)?;
+  let store = runtime.sys_org_store().map_err(Error::Engine)?;
   let backend = runtime
     .keyspace()
     .engine(EngineKind::Valkey)

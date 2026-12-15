@@ -7,7 +7,7 @@ pub(super) fn attribute_row_li<S: MetaSource>(source: &S, scope_li: &[Scope]) ->
   let mut row_li = Vec::new();
   for scope in scope_li {
     let mut table_index = 0;
-    while let Some(table) = source.table_at(scope.tenant, scope.db, table_index) {
+    while let Some(table) = source.table_at(scope.org, scope.db, table_index) {
       let mut inner = 0;
       while let Some((row, next)) = attribute_row(source, *scope, &table, inner) {
         row_li.push(row);
@@ -16,7 +16,7 @@ pub(super) fn attribute_row_li<S: MetaSource>(source: &S, scope_li: &[Scope]) ->
       table_index += 1;
     }
     let mut view_index = 0;
-    while let Some(view) = source.view_at(scope.tenant, scope.db, view_index) {
+    while let Some(view) = source.view_at(scope.org, scope.db, view_index) {
       row_li.extend(view_attribute_row_li(&view));
       view_index += 1;
     }
@@ -93,7 +93,7 @@ pub(super) fn info_column_row<S: MetaSource>(
 ) -> Row {
   let enum_meta = info
     .enum_type_oid
-    .and_then(|oid| source.enum_by_oid(scope.tenant, scope.db, oid));
+    .and_then(|oid| source.enum_by_oid(scope.org, scope.db, oid));
   let (udt_schema, udt_name) = enum_meta.as_ref().map_or_else(
     || (String::from(PG_CATALOG), info.sql_type.name().to_owned()),
     |item| {

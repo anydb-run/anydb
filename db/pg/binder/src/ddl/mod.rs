@@ -5,13 +5,13 @@
 
 use core::num::NonZeroU32;
 
-use anydb_base::{DatabaseId, RoleId, SchemaId, SqlType, TenantId, TimeoutCeiling};
+use anydb_base::{DatabaseId, OrgId, RoleId, SchemaId, SqlType, TimeoutCeiling};
 use anydb_catalog::{DatabaseMeta, EnumTypeMeta, FIRST_USER_OID};
 use anydb_parser::{AlterObject, CreateObject, Parsed, Stmt, StmtId, TypeDefKind, parse};
 use anydb_plan::{
   DefaultValue, Error, Result, SchemaMeta, SchemaSnapshot, SchemaSnapshotContent, SequenceMeta,
   TableSnapshot, ViewMeta,
-  catalog::{OFFLINE_DB_ID, OFFLINE_DB_NAME, OFFLINE_TENANT_ID, PUBLIC_SCHEMA, schema_signature},
+  catalog::{OFFLINE_DB_ID, OFFLINE_DB_NAME, OFFLINE_ORG_ID, PUBLIC_SCHEMA, schema_signature},
 };
 use hipstr::LocalHipStr;
 
@@ -45,7 +45,7 @@ fn hip(text: impl AsRef<str>) -> LocalHipStr<'static> {
 // --- DDL builder ----------------------------------------------------------
 
 struct Builder {
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   db_name: String,
   schema_li: Vec<SchemaMeta>,
@@ -61,7 +61,7 @@ struct Builder {
 }
 
 impl Builder {
-  pub(super) fn new(tenant_id: TenantId, db_id: DatabaseId, db_name: &str) -> Self {
+  pub(super) fn new(org_id: OrgId, db_id: DatabaseId, db_name: &str) -> Self {
     let public = SchemaMeta {
       schema_id: SchemaId::new(1),
       db_id,
@@ -69,7 +69,7 @@ impl Builder {
       owner_role_id: RoleId::new(1),
     };
     Self {
-      tenant_id,
+      org_id,
       db_id,
       db_name: String::from(db_name),
       schema_li: vec![public],
@@ -118,7 +118,7 @@ impl Builder {
     }];
     Ok(
       SchemaSnapshot::from_parts(SchemaSnapshotContent {
-        tenant_id: self.tenant_id,
+        org_id: self.org_id,
         db_li,
         schema_li: self.schema_li,
         table_li: self.table_li,
@@ -189,30 +189,20 @@ pub trait SchemaSnapshotExt: Sized {
   /// Builds the virtual catalog for a caller-selected database identifier.
   fn from_ddl_for_db(sql: &str, db_id: DatabaseId) -> Result<Self>;
 
-  /// Builds a snapshot for an explicit tenant, database and name.
-  fn from_ddl_full(
-    sql: &str,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    db_name: &str,
-  ) -> Result<Self>;
+  /// Builds a snapshot for an explicit org, database and name.
+  fn from_ddl_full(sql: &str, org_id: OrgId, db_id: DatabaseId, db_name: &str) -> Result<Self>;
 }
 
 impl SchemaSnapshotExt for SchemaSnapshot {
   fn from_ddl(sql: &str) -> Result<Self> {
-    Builder::new(OFFLINE_TENANT_ID, OFFLINE_DB_ID, OFFLINE_DB_NAME).build(sql)
+    Builder::new(OFFLINE_ORG_ID, OFFLINE_DB_ID, OFFLINE_DB_NAME).build(sql)
   }
 
   fn from_ddl_for_db(sql: &str, db_id: DatabaseId) -> Result<Self> {
-    Builder::new(OFFLINE_TENANT_ID, db_id, OFFLINE_DB_NAME).build(sql)
+    Builder::new(OFFLINE_ORG_ID, db_id, OFFLINE_DB_NAME).build(sql)
   }
 
-  fn from_ddl_full(
-    sql: &str,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    db_name: &str,
-  ) -> Result<Self> {
-    Builder::new(tenant_id, db_id, db_name).build(sql)
+  fn from_ddl_full(sql: &str, org_id: OrgId, db_id: DatabaseId, db_name: &str) -> Result<Self> {
+    Builder::new(org_id, db_id, db_name).build(sql)
   }
 }

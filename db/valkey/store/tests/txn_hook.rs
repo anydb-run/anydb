@@ -3,7 +3,7 @@
 use core::{cell::Cell, future::Future};
 use std::cell::RefCell;
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_kv::TiKvTxn;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
@@ -34,7 +34,7 @@ fn store() -> ValkeyStore<MockTiKvClient> {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster, codec);
-  ValkeyStore::new(client, keyspace, TenantId::new(1), DatabaseId::new(2)).unwrap()
+  ValkeyStore::new(client, keyspace, OrgId::new(1), DatabaseId::new(2)).unwrap()
 }
 
 /// Hook that rejects every transaction before its commit.
@@ -173,7 +173,7 @@ fn store_in(
   db_id: DatabaseId,
 ) -> ValkeyStore<MockTiKvClient> {
   let client = MockTiKvClient::new(cluster.clone(), keyspace.codec().clone());
-  ValkeyStore::new(client, keyspace.clone(), TenantId::new(1), db_id)
+  ValkeyStore::new(client, keyspace.clone(), OrgId::new(1), db_id)
     .unwrap()
     .with_clock(copy_now)
 }
@@ -456,7 +456,7 @@ fn copy_inline_source_reclaims_an_expired_external_destination() {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let store = store_in(&cluster, &keyspace, DatabaseId::new(2));
-  let tenant = TenantId::new(1);
+  let org = OrgId::new(1);
   let db_id = DatabaseId::new(2);
 
   COPY_NOW.with(|now| now.set(1_000));
@@ -474,7 +474,7 @@ fn copy_inline_source_reclaims_an_expired_external_destination() {
     &raw_value(
       &cluster,
       &keyspace,
-      &meta_key(tenant, PhysDb::identity(db_id.get()), b"dst"),
+      &meta_key(org, PhysDb::identity(db_id.get()), b"dst"),
     )
     .unwrap(),
   )
@@ -496,8 +496,8 @@ fn copy_inline_source_reclaims_an_expired_external_destination() {
   // The task is found by its version inside the time-ordered queue, whose key
   // carries the enqueue stamp the copy recorded.
   let dst_phys = PhysDb::identity(db_id.get());
-  let queue_prefix = keyspace.pack(&gc_queue_prefix(tenant, dst_phys));
-  let queue_end = keyspace.pack(&gc_queue_end(tenant, dst_phys));
+  let queue_prefix = keyspace.pack(&gc_queue_prefix(org, dst_phys));
+  let queue_end = keyspace.pack(&gc_queue_end(org, dst_phys));
   let queued = |ts: u64| {
     cluster
       .scan_range(&queue_prefix, &queue_end, ts, 64)

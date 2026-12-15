@@ -8,7 +8,7 @@ use core::{
 };
 use std::{collections::BTreeSet, rc::Rc, time::Instant};
 
-use anydb_base::{AdaptiveWindow, DatabaseId, TenantId, TimeoutBudget};
+use anydb_base::{AdaptiveWindow, DatabaseId, OrgId, TimeoutBudget};
 use anydb_kv::{
   CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, KvResult,
   Route, ScanReq,
@@ -48,8 +48,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   }
 }
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn db() -> DatabaseId {
@@ -381,15 +381,9 @@ fn setup() -> Fixture {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = TracingClient::new(MockTiKvClient::new(cluster.clone(), codec), cluster.clone());
-  let queue = ValkeyQueue::new(
-    client.clone(),
-    keyspace,
-    tenant(),
-    db(),
-    QueueCfg::default(),
-  )
-  .unwrap()
-  .with_clock(now_ms);
+  let queue = ValkeyQueue::new(client.clone(), keyspace, org(), db(), QueueCfg::default())
+    .unwrap()
+    .with_clock(now_ms);
   Fixture {
     queue,
     client,
