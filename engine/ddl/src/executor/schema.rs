@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 use anydb_base::{TimeoutBudget, TimeoutKind, Tso, strinc, tso_physical_ms};
 use anydb_catalog::{
   NodeLease, NodeLeaseState, NodeLeaseWatch, SchemaDiffKind, SchemaPublishReq, SchemaVerState,
-  TableMeta, node_lease_key, node_lease_prefix, schema_epoch_floor, schema_epoch_key,
-  schema_publish_li, schema_ver_key,
+  TableMeta, node_lease_key, node_lease_prefix, schema_epoch_key, schema_publish_li,
+  schema_ver_key,
 };
 use anydb_cdc::CdcChange;
 use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
@@ -37,12 +37,6 @@ use crate::{
 const NODE_LEASE_PAGE: u32 = 256;
 /// Retries a schema-version CAS transaction before surfacing the conflict.
 const SCHEMA_CAS_RETRY_CNT: u32 = 8;
-/// Cache key of the single global epoch-floor entry.
-///
-/// The epoch is a cluster-global sequence, so the seed cache holds exactly one
-/// floor while the epoch row is still missing; the reserved zero key keeps the
-/// migrated cache without an org dimension.
-const GLOBAL_EPOCH_SEED: u64 = 0;
 
 impl<B: KvClient> DdlExecutor<B> {
   /// Publishes a schema epoch bump and its incremental diff atomically.
@@ -77,17 +71,6 @@ impl<B: KvClient> DdlExecutor<B> {
     let db_raw = raw_iter.next().flatten();
     let epoch_raw = raw_iter.next().flatten();
     let state = SchemaVerState::decode(db_raw.as_deref(), epoch_raw.as_deref())?;
-    // A cluster upgraded from a build without the epoch row has no seeded
-    // sequence yet. Derive it once from a bounded max scan and cache the floor
-    // until the epoch row is persisted: a CAS retry must never rescan the
-    // cluster. While the row is absent no new descriptor commit can advance a
-    // per-database version, because every one of them also writes this row.
-    let floor = if state.epoch.is_some() {
-      self.epoch_seed_li.remove(&GLOBAL_EPOCH_SEED);
-      0
-    } else {
-      self.schema_epoch_floor_cached(start_ts, budget).await?
-    };
     let publish = schema_publish_li(SchemaPublishReq {
       org_id: meta.org_id,
       db_id: meta.db_id,
@@ -95,7 +78,6 @@ impl<B: KvClient> DdlExecutor<B> {
       table_id: meta.table_id,
       kind,
       start_ts,
-      floor,
       state,
     })?;
     let fence = SchemaEpoch {
@@ -104,21 +86,6 @@ impl<B: KvClient> DdlExecutor<B> {
       epoch: publish.version,
     };
     Ok((fence, publish.mutation_li))
-  }
-
-  /// Cached floor of a cluster whose global epoch row is still missing.
-  ///
-  /// The scan runs once per process and its result is reused until the epoch
-  /// row is observed, so CAS retries and repeated DDL calls never walk every
-  /// database of every org again.
-  async fn schema_epoch_floor_cached(&self, ts: u64, budget: TimeoutBudget) -> Result<u64> {
-    if let Some(floor) = self.epoch_seed_li.get(&GLOBAL_EPOCH_SEED) {
-      return Ok(floor);
-    }
-    let floor =
-      schema_epoch_floor(&self.backend, ts, budget, crate::INTERNAL_SCHEMA_SOURCE).await?;
-    self.epoch_seed_li.insert(GLOBAL_EPOCH_SEED, floor);
-    Ok(floor)
   }
 
   /// Waits until every live node applied `fence.epoch`, or its lease expired.

@@ -15,28 +15,15 @@
 //! CAS would let two unrelated changes share one epoch and break the barrier,
 //! so no production writer bypasses this function.
 
-use std::time::Instant;
-
-use anydb_base::{
-  DatabaseId, OrgId, SchemaId, TableId, TimeoutBudget, next_key, strinc, tso_physical_ms,
-};
-use anydb_kv::{KvClient, MutationEntry, ReadMode, ScanReq};
+use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, tso_physical_ms};
+use anydb_kv::MutationEntry;
 use anydb_kv_proto::kvrpcpb::Assertion;
-use hipstr::LocalHipStr;
 
 use crate::{
-  error::Result,
-  key::{
-    parse_schema_ver_key, schema_diff_key, schema_epoch_key, schema_ver_key,
-    schema_ver_table_prefix,
-  },
+  error::{Error, Result},
+  key::{schema_diff_key, schema_epoch_key, schema_ver_key},
   model::{SchemaDiff, SchemaDiffKind, SchemaVer},
 };
-
-/// Fixed page size of the upgrade seeding scan.
-const SCHEMA_VER_PAGE: u32 = 256;
-/// Upper bound used when a table prefix has no finite successor.
-const SCAN_FALLBACK_END: u8 = b'u';
 
 /// Rows observed for one schema change at a single snapshot.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -85,27 +72,23 @@ pub struct SchemaPublishReq {
   pub kind: SchemaDiffKind,
   /// Snapshot timestamp the caller read `state` at.
   pub start_ts: u64,
-  /// Highest version published before the epoch row existed.
-  ///
-  /// Only an upgraded cluster needs it; the steady state observes the epoch row
-  /// and passes zero.
-  pub floor: u64,
   /// Version rows observed at `start_ts`.
   pub state: SchemaVerState,
 }
 
 /// Plans the single atomic publish of one schema change.
 ///
-/// The next epoch is strictly greater than the per-database row, the cluster
-/// epoch row and the upgrade floor, and both version rows receive it. Their
-/// writes carry the `Exist`/`NotExist` assertion derived from `state`, so two
-/// writers that read the same epoch conflict instead of publishing the same
-/// number; the diff row is published with `NotExist`, so a duplicated epoch is
-/// rejected even when a writer skipped the assertion.
+/// When both the cluster epoch row and the per-database row are absent, this
+/// initializes the cluster epoch sequence at `1` with `Assertion::NotExist` on
+/// both rows, so concurrent initializers are arbitrated by the single global
+/// epoch key without any prefix scan. If a per-database `SYS_SCHEMA_VER` row
+/// already exists while the cluster epoch row is missing, this returns
+/// [`Error::MissingSchemaEpoch`] instead of scanning the keyspace.
 ///
 /// # Errors
 ///
-/// Returns the diff encoding failure.
+/// Returns [`Error::MissingSchemaEpoch`] when a per-database version row is
+/// present without the cluster epoch row, or the diff encoding failure.
 pub fn schema_publish_li(req: SchemaPublishReq) -> Result<SchemaPublish> {
   let SchemaPublishReq {
     org_id,
@@ -114,13 +97,22 @@ pub fn schema_publish_li(req: SchemaPublishReq) -> Result<SchemaPublish> {
     table_id,
     kind,
     start_ts,
-    floor,
     state,
   } = req;
-  let version = floor
-    .max(state.db_ver.map_or(0, |ver| ver.version))
-    .max(state.epoch.map_or(0, |ver| ver.version))
-    .saturating_add(1);
+  let version = match (state.epoch, state.db_ver) {
+    (Some(epoch), db_ver) => epoch
+      .version
+      .max(db_ver.map_or(0, |ver| ver.version))
+      .saturating_add(1),
+    (None, None) => 1,
+    (None, Some(db_ver)) => {
+      return Err(Error::MissingSchemaEpoch {
+        org_id,
+        db_id,
+        db_version: db_ver.version,
+      });
+    }
+  };
   let value = SchemaVer {
     version,
     updated_ts_ms: tso_physical_ms(start_ts),
@@ -151,63 +143,6 @@ pub fn schema_publish_li(req: SchemaPublishReq) -> Result<SchemaPublish> {
     version,
     mutation_li,
   })
-}
-
-/// Highest schema version already published anywhere in the cluster.
-///
-/// Only the absence of the cluster epoch row needs this scan: that happens once
-/// when a cluster is upgraded from a build whose sequences were per org. The
-/// scan covers every per-database row of every org and skips the epoch row,
-/// so the first global epoch starts above every legacy number.
-///
-/// # Errors
-///
-/// Returns the scan or decode failure.
-pub async fn schema_epoch_floor<B: KvClient>(
-  backend: &B,
-  ts: u64,
-  budget: TimeoutBudget,
-  request_source: LocalHipStr<'static>,
-) -> Result<u64> {
-  let begin = schema_ver_table_prefix();
-  let end = strinc(&begin).unwrap_or_else(|| vec![SCAN_FALLBACK_END]);
-  let mut cursor = begin;
-  let mut max = 0_u64;
-  loop {
-    let pair_li = backend
-      .scan(ScanReq {
-        begin: cursor.clone(),
-        end: end.clone(),
-        limit: SCHEMA_VER_PAGE,
-        ts,
-        mode: ReadMode::Leader,
-        busy_threshold_ms: 0,
-        not_fill_cache: true,
-        request_source: request_source.clone(),
-        budget,
-        now: Instant::now(),
-      })
-      .await?;
-    let Some(last) = pair_li.last().map(|(key, _)| key.clone()) else {
-      break;
-    };
-    let full_page = pair_li.len() == SCHEMA_VER_PAGE as usize;
-    for (key, raw) in pair_li {
-      // The epoch row itself has a one-byte tail and is not a database row.
-      if parse_schema_ver_key(&key).is_none() {
-        continue;
-      }
-      max = max.max(SchemaVer::decode(&raw)?.version);
-    }
-    if !full_page {
-      break;
-    }
-    cursor = next_key(&last);
-    if cursor >= end {
-      break;
-    }
-  }
-  Ok(max)
 }
 
 /// Assertion requiring a version row to exist or to be absent.

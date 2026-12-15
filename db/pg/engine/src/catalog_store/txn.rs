@@ -14,8 +14,7 @@ use anydb_base::TimeoutBudget;
 use anydb_catalog::{
   Catalog, Error as AnydbCatalogError, ObjHeader, SchemaDiffKind, SchemaPublishReq, SchemaVerState,
   TableExtList, TableKey, TableMeta, commit_mutation_li_at, db_key, gc_task_key, is_cas_conflict,
-  obj_key, oid_key, oid_value, schema_epoch_floor, schema_epoch_key, schema_publish_li,
-  schema_ver_key,
+  obj_key, oid_key, oid_value, schema_epoch_key, schema_publish_li, schema_ver_key,
 };
 use anydb_ddl::GcTask;
 use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode};
@@ -184,11 +183,6 @@ pub(crate) async fn put_table_with_gc<B: KvClient>(
       // the diff in one CAS-arbitrated batch, so a change can never reuse an
       // epoch another writer already took.
       let state = SchemaVerState::decode(ver_raw.as_deref(), epoch_raw.as_deref())?;
-      let floor = if state.epoch.is_some() {
-        0
-      } else {
-        schema_epoch_floor(backend, start_ts, budget, "internal_ddl".into()).await?
-      };
       let publish = schema_publish_li(SchemaPublishReq {
         org_id: meta.org_id,
         db_id: meta.db_id,
@@ -196,7 +190,6 @@ pub(crate) async fn put_table_with_gc<B: KvClient>(
         table_id: meta.table_id,
         kind: SchemaDiffKind::Alter,
         start_ts,
-        floor,
         state,
       })?;
       mutation_li.extend(publish.mutation_li);
