@@ -1,50 +1,10 @@
 use anydb_index::Row;
 use anydb_kv::ExecNode;
 
-/// Maximum handles remembered by the streamed index dedupe window.
-///
-/// Index entries arrive ordered by key, so a repeated handle is normally close
-/// to its previous occurrence. A fixed window keeps memory flat on an index with
-/// millions of entries; an evicted handle can only be seen again if the index
-/// itself is inconsistent.
-const INDEX_DEDUPE_CAP: usize = 4096;
-
 /// One local index entry and its row handle.
 type LocalIndexRow = (Vec<u8>, Handle);
 /// One DAG index row key and its row handle; the key is present when merging.
 type DagIndexRow = (Option<Vec<u8>>, Handle);
-
-/// Bounded first-seen dedupe for streamed index handles.
-struct BoundedDedupe {
-  seen: HashSet<Vec<u8>>,
-  order: VecDeque<Vec<u8>>,
-  cap: usize,
-}
-
-impl BoundedDedupe {
-  /// Creates a window holding at most `cap` handles.
-  fn new(cap: usize) -> Self {
-    Self {
-      seen: HashSet::default(),
-      order: VecDeque::new(),
-      cap: cap.max(1),
-    }
-  }
-
-  /// Records one handle and reports whether it was new inside the window.
-  fn insert(&mut self, key: Vec<u8>) -> bool {
-    if !self.seen.insert(key.clone()) {
-      return false;
-    }
-    self.order.push_back(key);
-    if self.order.len() > self.cap
-      && let Some(evicted) = self.order.pop_front()
-    {
-      self.seen.remove(&evicted);
-    }
-    true
-  }
-}
 
 /// Streaming index side of a two-stage lookup.
 struct IndexSide<B: KvClient = TiKvClient> {
@@ -87,33 +47,6 @@ struct IndexSide<B: KvClient = TiKvClient> {
   dag_buf: VecDeque<DagIndexRow>,
   /// Whether the DAG stream reached its end.
   dag_done: bool,
-}
-
-/// Builds a storage handle from the typed key values of one index row.
-fn typed_handle(ty_li: &[SqlType], val_li: &[OwnedDatum]) -> Option<Handle> {
-  if let ([ty], [val]) = (ty_li, val_li) {
-    return pk_handle_of_value(val, *ty).ok();
-  }
-  let mut buf = IndexKeyBuf::with_capacity(ty_li.len() * 12);
-  for (ty, val) in ty_li.iter().zip(val_li) {
-    encode_pk_col_bytes(val, *ty, &mut buf)?;
-  }
-  Some(Handle::Common(buf.into_vec()))
-}
-
-/// Returns whether TiKV `IndexScanExecutor` can decode all key columns of `index`.
-fn index_supports_copr(table: &TableMeta, index: &IndexMeta) -> bool {
-  if table.scope_id.is_some() {
-    return false;
-  }
-  let mut key_type_li = Vec::with_capacity(index.key_col_li.len());
-  for &cid in &index.key_col_li {
-    let Some(col) = table.column(cid) else {
-      return false;
-    };
-    key_type_li.push(col.pg_type);
-  }
-  supports_tikv_index_pushdown_type_li(index, &key_type_li)
 }
 
 impl<B: KvClient> IndexSide<B> {
@@ -185,17 +118,21 @@ impl<B: KvClient> IndexSide<B> {
 
   /// Builds the `IndexScan` DAG of this index side.
   ///
-  /// The plan requests the index key columns followed by the handle columns,
-  /// so one response carries everything needed to rebuild the storage handle.
-  /// An integer primary key uses TiKV's synthetic handle column (`-1`) because
-  /// it is not stored inside a secondary index entry.
-  fn dag_plan(&mut self, table: &TableMeta) -> Result<Option<DagPlan>> {
+  /// When `need_handle` is true the plan requests the key columns followed by the
+  /// handle columns; covering scans without local overlay mutations set
+  /// `need_handle` to false to avoid decoding handles.
+  fn dag_plan_with(&mut self, table: &TableMeta, need_handle: bool) -> Result<Option<DagPlan>> {
     if self.copr.is_none() || !index_supports_copr(table, &self.meta) {
       return Ok(None);
     }
     let index = &self.meta;
+    let pk_li = if need_handle {
+      self.pk_col_li.as_slice()
+    } else {
+      &[]
+    };
     let (column_info_li, out_ty, primary_wire_li) =
-      index_scan_col_li(table, &index.key_col_li, &self.pk_col_li)?;
+      index_scan_col_li(table, &index.key_col_li, pk_li)?;
     self.key_cnt = index.key_col_li.len();
     self.field_li = out_ty.iter().map(|ty| storage_field_type(*ty)).collect();
     self.out_ty = out_ty;
@@ -215,19 +152,40 @@ impl<B: KvClient> IndexSide<B> {
     Ok(Some(dag))
   }
 
-  /// Pulls one DAG page and returns the handles it carries.
-  async fn pull_dag_page<D: SqlDialect, P: SysViewHostSpi>(
+  /// Advances the local KV scan cursor after a page ending at `last_key`.
+  fn advance_page(&mut self, last_key: Vec<u8>) {
+    if self.reverse {
+      if last_key <= self.start || (!self.stop.is_empty() && last_key >= self.stop) {
+        self.done = true;
+      } else {
+        self.stop = last_key;
+      }
+    } else {
+      let mut next = last_key;
+      next.push(0);
+      if next <= self.start || (!self.stop.is_empty() && next >= self.stop) {
+        self.done = true;
+      } else {
+        self.start = next;
+      }
+    }
+    self.page_size = (self.page_size.saturating_mul(2)).min(self.max_page_size);
+  }
+
+  /// Pulls one raw `CoprBatch` page from the pushed `IndexScan` DAG.
+  async fn pull_raw_dag_batch<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     table: &TableMeta,
     txn: &Rc<Mutex<SqlTxn<B>>>,
     start_ts: u64,
+    need_handle: bool,
     ctx: &mut ExecContext<D, P, B>,
-  ) -> Result<Option<Vec<DagIndexRow>>> {
+  ) -> Result<Option<CoprBatch>> {
     if self.done {
       return Ok(None);
     }
     if self.plan.is_none() {
-      let Some(plan) = self.dag_plan(table)? else {
+      let Some(plan) = self.dag_plan_with(table, need_handle)? else {
         self.done = true;
         return Ok(None);
       };
@@ -283,6 +241,23 @@ impl<B: KvClient> IndexSide<B> {
       return Ok(None);
     };
     ctx.usage.record_rpc(batch.usage, Some("external"));
+    Ok(Some(batch))
+  }
+
+  /// Pulls one DAG page and returns the handles it carries.
+  async fn pull_dag_page<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    table: &TableMeta,
+    txn: &Rc<Mutex<SqlTxn<B>>>,
+    start_ts: u64,
+    ctx: &mut ExecContext<D, P, B>,
+  ) -> Result<Option<Vec<DagIndexRow>>> {
+    let Some(batch) = self
+      .pull_raw_dag_batch(table, txn, start_ts, true, ctx)
+      .await?
+    else {
+      return Ok(None);
+    };
     if batch.region_cnt == 0 && batch.row_cnt() == 0 {
       return Ok(Some(Vec::new()));
     }
@@ -335,6 +310,7 @@ pub struct IndexLookUpExec<B: KvClient = TiKvClient> {
   cursor: usize,
   index: Option<Box<IndexSide<B>>>,
   pending: Vec<Handle>,
+  covering: Option<Box<CoveringExecState>>,
 }
 
 impl<B: KvClient> IndexLookUpExec<B> {
@@ -359,6 +335,7 @@ impl<B: KvClient> IndexLookUpExec<B> {
       cursor: 0,
       index: None,
       pending: Vec::new(),
+      covering: None,
     }
   }
 
@@ -446,6 +423,7 @@ impl<B: KvClient> IndexLookUpExec<B> {
       cursor: 0,
       index: Some(Box::new(side)),
       pending: Vec::new(),
+      covering: None,
     })
   }
 
@@ -466,8 +444,14 @@ impl<B: KvClient> IndexLookUpExec<B> {
   /// Compiled index-scan DAG, or `None` while the local path is used.
   pub fn dag_plan(&mut self) -> Result<Option<DagPlan>> {
     let table = self.store.meta().clone();
+    let need_handle = self.covering.as_ref().is_none_or(|cov| {
+      self
+        .index
+        .as_ref()
+        .is_some_and(|index| !cov.local_add_li.is_empty() || !index.local_del_li.is_empty())
+    });
     match self.index.as_mut() {
-      Some(index) => index.dag_plan(&table),
+      Some(index) => index.dag_plan_with(&table, need_handle),
       None => Ok(None),
     }
   }
@@ -547,12 +531,18 @@ impl<B: KvClient> IndexLookUpExec<B> {
       index.seen = BoundedDedupe::new(INDEX_DEDUPE_CAP);
       index.reset_local();
     }
+    if let Some(cov) = &mut self.covering {
+      cov.reset();
+    }
   }
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
+    if self.covering.is_some() {
+      return self.next_covering_chunk(ctx).await;
+    }
     loop {
       ctx.checkpoint().await?;
       if let Some(limit) = self.limit
@@ -690,22 +680,7 @@ impl<B: KvClient> IndexLookUpExec<B> {
           self.pending.push(handle);
         }
       }
-      if index.reverse {
-        if last_key <= index.start || (!index.stop.is_empty() && last_key >= index.stop) {
-          index.done = true;
-        } else {
-          index.stop = last_key;
-        }
-      } else {
-        let mut next = last_key;
-        next.push(0);
-        if next <= index.start || (!index.stop.is_empty() && next >= index.stop) {
-          index.done = true;
-        } else {
-          index.start = next;
-        }
-      }
-      index.page_size = (index.page_size.saturating_mul(2)).min(index.max_page_size);
+      index.advance_page(last_key);
     }
     Ok(())
   }
@@ -785,3 +760,5 @@ impl<B: KvClient> IndexLookUpExec<B> {
     Ok(())
   }
 }
+
+include!("covering.rs");

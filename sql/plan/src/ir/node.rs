@@ -2,7 +2,8 @@
 
 use core::{mem::size_of, ops::Range};
 
-use anydb_base::{DatabaseId, IndexId, RoleScope, ScopeId, SqlType, TableId, TierPolicy, Tso};
+use anydb_base::{ColId, DatabaseId, IndexId, RoleScope, ScopeId, SqlType, TableId, TierPolicy, Tso};
+use anydb_catalog::{IndexMeta, TableMeta};
 use anydb_expr::ExprId;
 use anydb_sql_ir::{JoinKind, NullOrder, SetOpKind, SortDir};
 use hipstr::LocalHipStr;
@@ -12,6 +13,7 @@ use super::{
   slot::PlanId,
   vec_heap_bytes,
 };
+use crate::opt::index::{CoveringCheck, build_covering_scan_plan};
 
 /// Statement family of a plan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -170,10 +172,77 @@ pub struct IndexScanNode {
   pub tier_policy: TierPolicy,
 }
 
+/// Where a covering index scan obtains one projected column value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoveringSource {
+  /// Reconstructed from an index key column.
+  Key {
+    /// Zero-based position in `IndexMeta::key_col_li`.
+    key_pos: usize,
+    /// Zero-based position in `CoveringScanPlan::need_key_pos_li`.
+    buf_pos: usize,
+  },
+  /// Reconstructed from an index `INCLUDE` column.
+  Include {
+    /// Zero-based position in `IndexMeta::include_col_li`.
+    include_pos: usize,
+    /// Zero-based position in `CoveringScanPlan::need_include_pos_li`.
+    buf_pos: usize,
+  },
+}
+
+/// One projected slot described for a covering index scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoveringColSpec {
+  /// Column identifier in the base table.
+  pub col_id: ColId,
+  /// Declared SQL type in the base table.
+  pub sql_type: SqlType,
+  /// Source inside the index entry, or `None` when the slot is unreferenced.
+  pub source: Option<CoveringSource>,
+}
+
+/// Shared covering-scan projection descriptor used by planning and execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoveringScanPlan {
+  /// Output columns in scan projection order.
+  pub col_li: Vec<CoveringColSpec>,
+  /// Sorted, deduplicated key positions decoded from each index key.
+  pub need_key_pos_li: Vec<usize>,
+  /// Sorted, deduplicated `INCLUDE` positions decoded from each index value.
+  pub need_include_pos_li: Vec<usize>,
+  /// Whether any `INCLUDE` column is needed.
+  pub needs_include: bool,
+}
+
 impl IndexScanNode {
   /// Heap bytes behind the boxed index-scan payload.
   pub fn heap_bytes(&self) -> usize {
     size_of::<Self>() + vec_heap_bytes(&self.sys_col_li)
+  }
+
+  /// Builds the shared covering-scan projection when this node can read the
+  /// index without touching the base table.
+  pub fn covering_scan_plan(
+    &self,
+    table: &TableMeta,
+    index: &IndexMeta,
+    projection_li: &[ColId],
+    used_slot_li: Option<&[usize]>,
+    has_lock: bool,
+  ) -> Option<CoveringScanPlan> {
+    if !self.index_only {
+      return None;
+    }
+    build_covering_scan_plan(&CoveringCheck {
+      table,
+      index,
+      scan_scope_id: self.scope_id,
+      projection_li,
+      used_slot_li,
+      sys_col_li: &self.sys_col_li,
+      has_lock,
+    })
   }
 }
 
