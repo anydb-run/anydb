@@ -7,7 +7,6 @@
 
 use anydb_base::{IndexId, TimeoutBudget, cpu};
 use anydb_fts::{GinDocKey, GinWriteKey, ShardedGin};
-use anydb_fts_core::to_tsvector;
 use anydb_index::{
   Handle, KvHnsw, KvHnswIndex, META_TAG, VECTOR_TAG, encode_vector as encode_hnsw_vector,
 };
@@ -19,8 +18,9 @@ use crate::{
   codec::norm_float,
   document::{Document, FieldValue},
   error::{Error, Result},
+  index_stat::{field_len, node_of, normalize_tag, read_field_stat, read_stat},
   key::ValkeySearchKey,
-  record::{FieldStat, IndexRecord, StoredDoc, decode_stat, encode_stat},
+  record::{FieldStat, IndexRecord, StoredDoc, encode_stat},
   schema::{FieldKind, FieldSpec, IndexSchema, OnKind},
   store::{FixedDocAlloc, TxnGinStore, batch_get_chunk},
   vector::{VectorAlgo, validate_vector},
@@ -682,49 +682,4 @@ impl SearchIndex {
     )
     .await
   }
-}
-
-/// Normalizes one tag according to case sensitivity.
-pub(crate) fn normalize_tag(raw: &str, case_sensitive: bool) -> Box<str> {
-  let tag = raw.trim();
-  if case_sensitive {
-    Box::from(tag)
-  } else {
-    Box::from(tag.to_lowercase())
-  }
-}
-
-/// Decodes one internal node identifier.
-fn node_of(raw: &[u8]) -> Result<u64> {
-  let bytes: [u8; 8] = raw
-    .try_into()
-    .map_err(|_| Error::Corrupt(Box::from("node mapping width")))?;
-  Ok(u64::from_be_bytes(bytes))
-}
-
-/// Token count of one text field.
-fn field_len(text: &str, cfg: anydb_fts_core::TsConfig) -> u64 {
-  to_tsvector(text, cfg)
-    .lexeme_li()
-    .iter()
-    .map(|lexeme| (lexeme.position_cnt() as u64).max(1))
-    .sum()
-}
-
-async fn read_stat<B: KvClient + Clone + 'static>(
-  txn: &TiKvTxn<B>,
-  key: &[u8],
-) -> Result<(u64, u64)> {
-  match txn.get(key).await? {
-    Some(raw) => decode_stat(&raw),
-    None => Ok((0, 0)),
-  }
-}
-
-async fn read_field_stat<B: KvClient + Clone + 'static>(
-  txn: &TiKvTxn<B>,
-  key: &[u8],
-) -> Result<FieldStat> {
-  let (doc_cnt, total_len) = read_stat(txn, key).await?;
-  Ok(FieldStat { doc_cnt, total_len })
 }

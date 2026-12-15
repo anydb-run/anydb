@@ -17,7 +17,8 @@ use anydb_valkey_store::zset_sortable_encode;
 use crate::{
   codec::{SCAN_PAGE, norm_float, prefix_fail},
   error::{Error, Result},
-  index::{SearchIndex, normalize_tag},
+  index::SearchIndex,
+  index_stat::normalize_tag,
   key::tag_of_posting_key,
   param::{ParamBag, ParamValue},
   query::{Bound, QueryExpr, TagAtom, TextKind},
