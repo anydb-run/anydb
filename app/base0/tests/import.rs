@@ -6,7 +6,8 @@ use anydb_admin::{
 };
 use anydb_base0::{AnyDbSource, Detail, Item, Manifest, error::Error};
 use base0_trait::router::Route;
-use hivk::{Conf, Exec};
+use hivk::Conf;
+use hivk_site::Exec;
 use site_db::{
   KvSiteDb, SiteDb,
   bill::{Month, Resource, downstream, error::SyncError, price::Rate, report, statement::Plan},
@@ -28,14 +29,19 @@ const HOUR: u128 = 3_600_000_000_000;
 const UPSTREAM: u64 = 42;
 const END: u64 = 1798761600000;
 
-fn conf(name: &str) -> Conf {
+fn socket(name: &str) -> PathBuf {
+  PathBuf::from(env::var_os("BILL_TEST_DIR").unwrap()).join(name)
+}
+
+fn reader_conf() -> Conf {
   let mut c = Conf::new();
-  c.unix(PathBuf::from(env::var_os("BILL_TEST_DIR").unwrap()).join(name));
+  c.unix(socket("usage.sock"));
   c
 }
 async fn db(id: u32, user: &str, pass: &[u8]) -> KvSiteDb {
   SiteDb::kv(
-    conf("site.sock")
+    hivk_site::Conf::new()
+      .unix(socket("site.sock"))
       .user(user)
       .passwd(pass)
       .db(id)
@@ -121,14 +127,14 @@ async fn site(id: u32, price: u64, origin: u64) -> (Route<KvSiteDb>, u64, Month,
 #[hio::test]
 #[ignore = "requires disposable Valkey 9.1+ instances from ./test.sh"]
 async fn seller_isolation() {
-  let admin = Admin::connect(conf("usage.sock"), "platform", b"fixture")
+  let admin = Admin::connect(reader_conf(), "platform", b"fixture")
     .await
     .unwrap();
   admin.set_reader_password(UPSTREAM, b"read").await.unwrap();
-  let reader = Reader::connect(conf("usage.sock"), UPSTREAM, b"read")
+  let reader = Reader::connect(reader_conf(), UPSTREAM, b"read")
     .await
     .unwrap();
-  let p = Publisher::connect(conf("usage.sock"), "publisher", b"feed")
+  let p = Publisher::connect(reader_conf(), "publisher", b"feed")
     .await
     .unwrap();
   let source = AnyDbSource {
