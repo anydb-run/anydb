@@ -160,6 +160,8 @@ pub(crate) enum PgSysFunc {
   HashText,
   /// `hashtextextended`
   HashTextExtended,
+  /// `aclexplode`
+  AclExplode,
 }
 
 impl PgSysFunc {
@@ -241,6 +243,7 @@ impl PgSysFunc {
       Self::PgTerminateBackend => "pg_terminate_backend",
       Self::HashText => "hashtext",
       Self::HashTextExtended => "hashtextextended",
+      Self::AclExplode => "aclexplode",
     }
   }
 
@@ -602,6 +605,11 @@ impl PgSysFunc {
         ret: SqlType::Int8,
         variadic: false,
       },
+      Self::AclExplode => FuncSig {
+        arg_li: &[SqlType::AclItemArray],
+        ret: SqlType::Record,
+        variadic: false,
+      },
     }
   }
 
@@ -732,6 +740,7 @@ impl PgSysFunc {
       (Self::PgRelationIsUpdatable, 1) => Some(SqlType::Bool),
       (Self::ParseIdent, 0) => Some(SqlType::Text),
       (Self::ParseIdent, 1) => Some(SqlType::Bool),
+      (Self::AclExplode, 0) => None,
       _ => {
         let sig = self.signature();
         if index >= sig.arg_li.len() {

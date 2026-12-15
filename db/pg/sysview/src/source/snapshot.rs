@@ -95,6 +95,7 @@ pub struct SnapshotSource {
   pub(super) obj_acl_grant: ObjAclGrantMap,
   pub(super) obj_acl_explicit: ObjAclExplicitSet,
   pub(super) obj_owner_map: ObjOwnerMap,
+  pub(super) default_acl_map: HashMap<ScopeKey, Vec<DefaultAclMeta>>,
   pub(super) catalog_epoch: u64,
   pub(super) activity_li: Vec<ActivityMeta>,
   pub(super) replication_li: Vec<ReplicationMeta>,
@@ -169,6 +170,7 @@ impl SnapshotSource {
       obj_acl_grant: HashMap::new(),
       obj_acl_explicit: HashSet::new(),
       obj_owner_map: HashMap::new(),
+      default_acl_map: HashMap::new(),
       catalog_epoch: 0,
       activity_li: Vec::new(),
       replication_li: Vec::new(),
@@ -266,6 +268,15 @@ impl SnapshotSource {
     self
       .obj_owner_map
       .insert((self.tenant_id.get(), db_id.get(), kind, obj_id), owner);
+  }
+
+  /// Appends one `ALTER DEFAULT PRIVILEGES` entry for `db_id`.
+  pub fn push_default_acl(&mut self, db_id: DatabaseId, entry: DefaultAclMeta) {
+    self
+      .default_acl_map
+      .entry((self.tenant_id.get(), db_id.get()))
+      .or_default()
+      .push(entry);
   }
 
   /// Attaches display names for tenants outside the modeled one.

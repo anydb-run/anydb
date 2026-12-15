@@ -18,6 +18,8 @@ pub struct PgProcRow {
   pub all_arg_li: &'static [u32],
   /// `pg_proc.proargmodes`; empty when every argument is `IN`.
   pub arg_mode_li: &'static [char],
+  /// `pg_proc.proargnames`; empty when unnamed.
+  pub arg_name_li: &'static [&'static str],
   /// `pg_proc.proargdefaults` node text; absent for built-ins without defaults.
   pub default_node: Option<&'static str>,
   /// `pg_proc.pronargdefaults`.
@@ -462,7 +464,8 @@ static PROC_HEAD_LI: &[PgProcRow] = &[
       OidMap::TEXT,
       OidMap::BOOL,
     ],
-    modes: &['i', 'o', 'o', 'o']
+    modes: &['i', 'o', 'o', 'o', 'o'],
+    names: &["acl", "grantor", "grantee", "privilege_type", "is_grantable"]
   ),
   p!(
     11049,

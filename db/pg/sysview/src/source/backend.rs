@@ -160,6 +160,16 @@ impl MetaSource for SnapshotSource {
       .copied()
   }
 
+  fn default_acl_li(&self, tenant: TenantId, db: DatabaseId) -> &[DefaultAclMeta] {
+    if tenant != self.tenant_id {
+      return &[];
+    }
+    self
+      .default_acl_map
+      .get(&(tenant.get(), db.get()))
+      .map_or(&[], Vec::as_slice)
+  }
+
   fn catalog_epoch(&self, tenant: TenantId, _db: DatabaseId) -> u64 {
     if tenant != self.tenant_id {
       return 0;

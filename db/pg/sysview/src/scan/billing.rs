@@ -356,6 +356,13 @@ pub(super) fn catalog_oid_state<S: MetaSource>(
         .collect(),
       next: 0,
     },
+    CatalogKind::DefaultAcl => State::Buffer {
+      row_li: default_acl_row_li(source, &local_scope_li)
+        .into_iter()
+        .filter(|row| matches!(row.first(), Some(OwnedDatum::Oid(value)) if *value == oid))
+        .collect(),
+      next: 0,
+    },
     _ => State::Done,
   }
 }
@@ -534,6 +541,10 @@ pub(super) fn enumeration_state<S: MetaSource>(
       }
       State::Buffer { row_li, next: 0 }
     }
+    CatalogKind::DefaultAcl => State::Buffer {
+      row_li: default_acl_row_li(source, &local_scope_li),
+      next: 0,
+    },
     kind if is_table_catalog(kind) => State::Table {
       kind,
       scope: 0,

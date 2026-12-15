@@ -4,7 +4,7 @@ use core::{cell::RefCell, time::Duration};
 
 use anydb_kv::{KvClient, TiKvClient};
 use anydb_plpgsql::ParamMode;
-use anydb_sysview::{AdvisoryRemote, PgSysViewProvider, SequenceState};
+use anydb_sysview::{AdvisoryRemote, DefaultAclMeta, PgSysViewProvider, SequenceState};
 use hio_sync::AbortToken;
 
 use super::{prelude::*, *};
@@ -556,6 +556,18 @@ pub(super) fn build_snapshot_source<B: KvClient>(
     }
     for item in acl.db_obj_owner_li(auth.tenant_id, auth.db_id) {
       source.set_obj_owner(auth.db_id, item.kind.tag(), item.obj_id, item.owner_role_id);
+    }
+    for item in acl.default_acl_entry_li(auth.tenant_id, auth.db_id) {
+      source.push_default_acl(
+        auth.db_id,
+        DefaultAclMeta {
+          owner_id: item.owner_id,
+          schema_id: item.schema_id,
+          obj_kind: item.obj_kind,
+          grantee_id: item.grantee_id,
+          bits: item.bits,
+        },
+      );
     }
   }
   source

@@ -13,7 +13,7 @@ pub(super) const RELATION_CHUNK_1: &[RelationSpec] = &[
       c!("defaclrole", Oid),
       c!("defaclnamespace", Oid),
       c!("defaclobjtype", Char),
-      c!("defaclacl", Text),
+      c!("defaclacl", AclItemArray),
     ]
   ),
   rel!(
@@ -176,7 +176,7 @@ pub(super) const RELATION_CHUNK_1: &[RelationSpec] = &[
       c!("fdwowner", Oid),
       c!("fdwhandler", Oid),
       c!("fdwvalidator", Oid),
-      c!("fdwacl", Text, null),
+      c!("fdwacl", AclItemArray, null),
       c!("fdwoptions", TextArray, null),
     ]
   ),
@@ -193,7 +193,7 @@ pub(super) const RELATION_CHUNK_1: &[RelationSpec] = &[
       c!("srvfdw", Oid),
       c!("srvtype", Text, null),
       c!("srvversion", Text, null),
-      c!("srvacl", Text, null),
+      c!("srvacl", AclItemArray, null),
       c!("srvoptions", TextArray, null),
     ]
   ),
@@ -626,7 +626,7 @@ pub(super) const RELATION_CHUNK_1: &[RelationSpec] = &[
       c!("typcollation", Oid),
       c!("typdefaultbin", PgNodeTree, null),
       c!("typdefault", Text, null),
-      c!("typacl", Text, null),
+      c!("typacl", AclItemArray, null),
     ]
   ),
   rel!(
@@ -689,7 +689,7 @@ pub(super) const RELATION_CHUNK_1: &[RelationSpec] = &[
       c!("probin", Text, null),
       c!("prosqlbody", PgNodeTree, null),
       c!("proconfig", TextArray, null),
-      c!("proacl", Text, null),
+      c!("proacl", AclItemArray, null),
     ]
   ),
   rel!(
@@ -735,7 +735,7 @@ pub(super) const RELATION_CHUNK_1: &[RelationSpec] = &[
       c!("lanplcallfoid", Oid),
       c!("laninline", Oid),
       c!("lanvalidator", Oid),
-      c!("lanacl", Text, null),
+      c!("lanacl", AclItemArray, null),
     ]
   ),
 ];

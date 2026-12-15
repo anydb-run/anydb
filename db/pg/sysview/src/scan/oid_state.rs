@@ -267,7 +267,14 @@ pub(super) fn database_row<S: MetaSource>(
     datum::text(db.datlocale.as_str()),
     OwnedDatum::Null,
     OwnedDatum::Null,
-    OwnedDatum::Null,
+    format_acl_array_datum(
+      source,
+      scope.tenant,
+      db.owner_role_id,
+      AclBitKind::Database,
+      source.obj_acl_grant_li(scope.tenant, db.db_id, OBJ_ACL_DB, db.db_id.get()),
+      true,
+    ),
   ]
 }
 
@@ -276,8 +283,74 @@ pub(super) fn namespace_row<S: MetaSource>(source: &S, scope: Scope, schema: &Sc
     datum::oid(schema_pg_oid(schema.schema_id)),
     datum::text(schema.name.as_str()),
     datum::oid(role_pg_oid(source, scope.tenant, schema.owner_role_id)),
-    OwnedDatum::Null,
+    format_acl_array_datum(
+      source,
+      scope.tenant,
+      schema.owner_role_id,
+      AclBitKind::Schema,
+      source.obj_acl_grant_li(scope.tenant, scope.db, OBJ_ACL_SCHEMA, schema.schema_id.get()),
+      true,
+    ),
   ]
+}
+
+/// Builds `pg_default_acl` rows grouped by `(owner, schema, obj_kind)`.
+pub(super) fn default_acl_row_li<S: MetaSource>(source: &S, scope_li: &[Scope]) -> Vec<Row> {
+  let mut out = Vec::new();
+  for scope in scope_li {
+    let mut entry_li: Vec<DefaultAclMeta> = source
+      .default_acl_li(scope.tenant, scope.db)
+      .iter()
+      .copied()
+      .filter(|entry| entry.bits != 0)
+      .collect();
+    entry_li.sort_by_key(|entry| {
+      (
+        entry.owner_id.get(),
+        entry.schema_id.get(),
+        entry.obj_kind,
+        entry.grantee_id.get(),
+      )
+    });
+    let mut idx = 0;
+    while idx < entry_li.len() {
+      let head = entry_li[idx];
+      let mut grant_li = Vec::new();
+      while idx < entry_li.len()
+        && entry_li[idx].owner_id == head.owner_id
+        && entry_li[idx].schema_id == head.schema_id
+        && entry_li[idx].obj_kind == head.obj_kind
+      {
+        grant_li.push((entry_li[idx].grantee_id, entry_li[idx].bits, 0, head.owner_id));
+        idx += 1;
+      }
+      let (bit_kind, obj_type) = match head.obj_kind {
+        0 => (AclBitKind::Relation, "r"),
+        1 => (AclBitKind::Sequence, "S"),
+        2 => (AclBitKind::Routine, "f"),
+        _ => (AclBitKind::Relation, "T"),
+      };
+      let defaclacl = format_acl_array_datum(
+        source,
+        scope.tenant,
+        head.owner_id,
+        bit_kind,
+        &grant_li,
+        false,
+      );
+      if !matches!(&defaclacl, OwnedDatum::Array(arr) if arr.as_ref().is_empty()) {
+        let oid = FIRST_NORMAL_OBJECT_ID.saturating_add(out.len() as u32);
+        out.push(vec![
+          datum::oid(oid),
+          datum::oid(role_pg_oid(source, scope.tenant, head.owner_id)),
+          datum::oid(schema_pg_oid(head.schema_id)),
+          datum::text(obj_type),
+          defaclacl,
+        ]);
+      }
+    }
+  }
+  out
 }
 
 pub(super) fn setting_row(name: &str, value: &str) -> Row {

@@ -7,6 +7,7 @@
 //! `SYS_META_OID` point index. Every scan is clamped by the immutable
 //! [`SessionAuth`], so no SQL predicate can widen a tenant's view.
 
+mod acl_item;
 mod advisory;
 mod datum;
 mod dict;
@@ -22,6 +23,7 @@ mod sequence;
 mod source;
 mod usage;
 
+pub use acl_item::{AclExplodeRow, eval_aclexplode};
 pub use advisory::{
   AdvisoryCall, AdvisoryKey, AdvisoryLockState, AdvisoryOp, AdvisoryRemote, AdvisoryReply,
   AdvisoryScope,
@@ -49,7 +51,8 @@ pub use scan::{
 };
 pub use sequence::{SequenceRequest, SequenceState, SetvalRequest};
 pub use source::{
-  ActivityMeta, AvailableExtensionMeta, BackendSignal, BackendSignalKind, ExtensionMeta,
+  ActivityMeta, AvailableExtensionMeta, BackendSignal, BackendSignalKind, DefaultAclMeta,
+  ExtensionMeta,
   MetaSource, PRIV_ALL, PRIV_COLUMN_ALL, PRIV_DELETE, PRIV_INSERT, PRIV_REFERENCES, PRIV_SELECT,
   PRIV_TRIGGER, PRIV_TRUNCATE, PRIV_UPDATE, PhysicalClamp, PublicationMeta, PublicationTableMeta,
   ReplicationMeta, ReplicationSlotMeta, RoutineMeta, SessionAuth, SnapshotSource, SubscriptionMeta,

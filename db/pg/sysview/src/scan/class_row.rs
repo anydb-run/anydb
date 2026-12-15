@@ -20,6 +20,7 @@ pub(super) struct ClassEntry<'a> {
   pub(super) relrowsecurity: bool,
   pub(super) relforcerowsecurity: bool,
   pub(super) relreplident: char,
+  pub(super) relacl: OwnedDatum,
 }
 
 pub(super) fn build_class_row(entry: ClassEntry<'_>) -> Row {
@@ -55,7 +56,7 @@ pub(super) fn build_class_row(entry: ClassEntry<'_>) -> Row {
     datum::oid(0),
     datum::int(0),
     datum::int(0),
-    OwnedDatum::Null,
+    entry.relacl,
     OwnedDatum::Null,
     OwnedDatum::Null,
     datum::oid(1_259),
@@ -103,6 +104,14 @@ pub(super) fn class_row<S: MetaSource>(
     relrowsecurity: table.meta.rls,
     relforcerowsecurity: table.meta.force_rls,
     relreplident: meta.replica_identity.as_char(),
+    relacl: format_acl_array_datum(
+      source,
+      tenant,
+      meta.owner,
+      AclBitKind::Relation,
+      source.table_acl_grant_li(tenant, meta.db_id, meta.table_id),
+      true,
+    ),
   })
 }
 
@@ -129,6 +138,7 @@ pub(super) fn index_class_row<S: MetaSource>(
     relrowsecurity: false,
     relforcerowsecurity: false,
     relreplident: 'n',
+    relacl: OwnedDatum::Null,
   })
 }
 
@@ -152,6 +162,13 @@ pub(super) fn view_class_row<S: MetaSource>(
   view: &ViewMeta,
   rel_type: u32,
 ) -> Row {
+  let fallback_owner = non_table_owner_id(
+    source,
+    scope,
+    OBJ_ACL_VIEW,
+    u64::from(view.view_id),
+    view.schema_id,
+  );
   build_class_row(ClassEntry {
     oid: view.view_id,
     name: view.name.as_str(),
@@ -169,6 +186,14 @@ pub(super) fn view_class_row<S: MetaSource>(
     relrowsecurity: false,
     relforcerowsecurity: false,
     relreplident: 'n',
+    relacl: format_acl_array_datum(
+      source,
+      scope.tenant,
+      fallback_owner,
+      AclBitKind::Relation,
+      source.obj_acl_grant_li(scope.tenant, scope.db, OBJ_ACL_VIEW, u64::from(view.view_id)),
+      true,
+    ),
   })
 }
 
@@ -178,6 +203,13 @@ pub(super) fn sequence_class_row<S: MetaSource>(
   sequence: &SequenceMeta,
   oid: u32,
 ) -> Row {
+  let fallback_owner = non_table_owner_id(
+    source,
+    scope,
+    OBJ_ACL_SEQUENCE,
+    u64::from(oid),
+    sequence.schema_id,
+  );
   build_class_row(ClassEntry {
     oid,
     name: sequence.name.as_str(),
@@ -195,5 +227,35 @@ pub(super) fn sequence_class_row<S: MetaSource>(
     relrowsecurity: false,
     relforcerowsecurity: false,
     relreplident: 'n',
+    relacl: format_acl_array_datum(
+      source,
+      scope.tenant,
+      fallback_owner,
+      AclBitKind::Sequence,
+      source.obj_acl_grant_li(scope.tenant, scope.db, OBJ_ACL_SEQUENCE, u64::from(oid)),
+      true,
+    ),
   })
+}
+
+fn non_table_owner_id<S: MetaSource>(
+  source: &S,
+  scope: Scope,
+  kind: u8,
+  obj_id: u64,
+  schema_id: SchemaId,
+) -> RoleId {
+  source
+    .obj_owner_id(scope.tenant, scope.db, kind, obj_id)
+    .or_else(|| {
+      source
+        .schema_by_id(scope.tenant, scope.db, schema_id)
+        .map(|schema| schema.owner_role_id)
+    })
+    .or_else(|| {
+      source
+        .database_by_id(scope.tenant, scope.db)
+        .map(|database| database.owner_role_id)
+    })
+    .unwrap_or(RoleId::new(10))
 }
