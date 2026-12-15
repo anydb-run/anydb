@@ -16,8 +16,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
     match limit {
       Ok(ms) => Ok(CpuMeter::new(ms)),
       Err(err) => {
-        if self.txn.state == TransactionStatus::InTransaction {
-          self.txn.state = TransactionStatus::FailedTransaction;
+        // The policy outage also blocks a client-issued ROLLBACK. Release locks now.
+        if self.txn.state != TransactionStatus::Idle {
+          pinned(|| self.abort_and_rollback()).await?;
         }
         Err(diag::cpu_diag(err))
       }

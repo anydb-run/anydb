@@ -200,13 +200,15 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvTenantStore<B> {
 
   /// Allocate a stable ID for a legacy login or link it to an existing login of this tenant.
   /// Never resolve an owner by name, and never reassign an already bound login.
+  /// Publish the returned commit timestamp to invalidate cached login snapshots.
+  /// An idempotent retry returns no commit timestamp.
   pub async fn bind_user(
     &self,
     tenant: TenantId,
     login: (EngineKind, RoleId),
     source: Option<(EngineKind, RoleId)>,
     budget: TimeoutBudget,
-  ) -> Result<UserId> {
+  ) -> Result<(UserId, Option<Tso>)> {
     let start = self.backend.tso().await?;
     let tenant_row = tenant_key(tenant);
     if self.get_one(&tenant_row, start, budget).await?.is_none() {
@@ -227,13 +229,13 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvTenantStore<B> {
     };
     if let Some(existing) = target.user_id {
       return (existing == owner)
-        .then_some(existing)
+        .then_some((existing, None))
         .ok_or(Error::RoleNotAuthorized);
     }
     target.user_id = Some(owner);
     mutation_li.push(MutationEntry::put(&key, &target.encode()?).with_assertion(Assertion::Exist));
-    self.mutate(start, mutation_li, &key, budget).await?;
-    Ok(owner)
+    let commit = self.mutate(start, mutation_li, &key, budget).await?;
+    Ok((owner, Some(Tso::new(commit))))
   }
 
   async fn login_at(

@@ -818,3 +818,56 @@ fn cross_core_template_clone_inherits_durable_sequence_watermark() -> TestResult
   })?;
   Ok(())
 }
+
+#[test]
+fn login_binding_refreshes_local_and_peer_authentication() -> TestResult {
+  use anydb_pg_engine::PgTenantAuth;
+
+  rt()?.block_on(async {
+    let cfg = AnyDbConfig::default();
+    let mut instance = support::new_instance(cfg.clone()).await?;
+    let node = instance.engine_handle();
+    let (tenant, _, role) = node
+      .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
+      .await?;
+    let peer = Rc::new(node.clone_core(&cfg)?);
+    let local = PgTenantAuth::new(Rc::clone(&node), 0, Some("acme"))?;
+    let remote = PgTenantAuth::new(Rc::clone(&peer), 1, Some("acme"))?;
+    for auth in [&local, &remote] {
+      assert_eq!(
+        lookup(auth, "alice", "acme_db", "acme")
+          .await?
+          .identity
+          .user_id,
+        None
+      );
+    }
+    let owner = node
+      .bind_user(
+        tenant.tenant_id,
+        (EngineKind::Pg, role.role_id),
+        None,
+        TimeoutBudget::empty(),
+      )
+      .await?;
+    assert_eq!(
+      lookup(&local, "alice", "acme_db", "acme")
+        .await?
+        .identity
+        .user_id,
+      Some(owner)
+    );
+    for (_, event) in drain_after_commit(&mut instance).await? {
+      peer.apply_invalidation(event);
+    }
+    assert_eq!(
+      lookup(&remote, "alice", "acme_db", "acme")
+        .await?
+        .identity
+        .user_id,
+      Some(owner)
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

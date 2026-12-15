@@ -12,7 +12,9 @@ const CACHE_TTL: Duration = Duration::from_secs(5);
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(2);
 
 impl ModuleScope {
-  pub(super) fn attach_policy(&self, policy: &GroupPolicy) -> Result<()> {
+  /// Enable CPU limits and attach this worker's configured metadata reader.
+  /// Call inside the worker runtime, before accepting client requests.
+  pub fn attach_policy(&self, policy: &GroupPolicy) -> Result<()> {
     policy.enable();
     if let Some(cache) = self.group_cache.borrow().as_ref() {
       policy.attach(Rc::clone(cache));

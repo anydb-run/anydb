@@ -13,6 +13,7 @@
 use core::{
   future::{Future, pending},
   num::NonZeroU32,
+  pin::pin,
   result::Result as CoreResult,
 };
 
@@ -136,15 +137,16 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     abort: &AbortToken,
     stop: impl Future<Output = ()>,
   ) -> Result<SessionControl> {
+    let mut stop = pin!(stop);
     let owner = session.cpu_owner();
     let limit = if let Some(login) = &session.identity {
-      match self
+      let resolve = self
         .cpu_policy
-        .resolve(login.tenant_id, login.role_id, login.user_id)
-        .await
-      {
-        Ok(limit) => limit,
-        Err(_) => {
+        .resolve(login.tenant_id, login.role_id, login.user_id);
+      match select(stop.as_mut(), resolve).await {
+        Either::Left(()) => return Err(Error::Base(BaseError::Canceled)),
+        Either::Right(Ok(limit)) => limit,
+        Either::Right(Err(_)) => {
           if session.in_multi {
             session.txn.dirty = true;
           }

@@ -230,7 +230,14 @@ impl GroupPolicy {
 }
 
 type Owner = Option<(TenantId, UserId)>;
-type Response = Option<(Instant, Option<NonZeroU32>)>;
+type CachedLimit = (Instant, NonZeroU32);
+
+#[derive(Clone, Copy)]
+enum Response {
+  Loading(Option<CachedLimit>),
+  Ready(CachedLimit),
+  Failed(Instant),
+}
 const CACHE_CAP: usize = 4096;
 const MAX_PENDING: usize = 256;
 
@@ -244,7 +251,11 @@ pub struct GroupLookup {
 impl GroupLookup {
   /// A failed lookup must never grant a default or reuse a revoked group.
   pub fn complete(self, limit: Option<NonZeroU32>) {
-    let _ = self.reply.send(Some((self.started, limit)));
+    let response = match limit {
+      Some(ms) => Response::Ready((self.started, ms)),
+      None => Response::Failed(Instant::now()),
+    };
+    let _ = self.reply.send(response);
   }
 }
 
@@ -273,22 +284,33 @@ impl GroupCache {
       Some(rx) => {
         let snapshot = *rx.borrow();
         match snapshot {
-          Some((at, Some(ms))) if at.elapsed() < self.ttl => return Ok(ms),
-          None if rx.has_changed().is_ok() => rx,
-          _ => self.request(owner)?,
+          Response::Ready((at, ms)) if at.elapsed() < self.ttl => {
+            // Active users refresh in the background. An idle user has no timer.
+            if at.elapsed() >= self.ttl / 2 {
+              let _ = self.request(owner, Some((at, ms)));
+            }
+            return Ok(ms);
+          }
+          Response::Loading(Some((at, ms))) if at.elapsed() < self.ttl => return Ok(ms),
+          Response::Loading(_) if rx.has_changed().is_ok() => rx,
+          Response::Failed(at) if at.elapsed() < self.ttl.min(Duration::from_millis(250)) => {
+            return Err(Error::Internal("CPU group policy unavailable"));
+          }
+          _ => self.request(owner, None)?,
         }
       }
-      None => self.request(owner)?,
+      None => self.request(owner, None)?,
     };
     let _ = rx.changed().await;
     let result = *rx.borrow();
-    result
-      .and_then(|(_, ms)| ms)
-      .ok_or(Error::Internal("CPU group policy unavailable"))
+    match result {
+      Response::Ready((at, ms)) if at.elapsed() < self.ttl => Ok(ms),
+      _ => Err(Error::Internal("CPU group policy unavailable")),
+    }
   }
 
-  fn request(&self, owner: Owner) -> Result<WatchRx<Response>> {
-    let (reply, rx) = watch::channel(None);
+  fn request(&self, owner: Owner, previous: Option<CachedLimit>) -> Result<WatchRx<Response>> {
+    let (reply, rx) = watch::channel(Response::Loading(previous));
     self
       .tx
       .try_send(GroupLookup {

@@ -15,7 +15,7 @@ use hio::{
   proc::{ProcSignal, ProcSpawnDriver, SpawnOpt, StdioMode},
 };
 use hio_trait::PathView;
-use hivk::{Conf, ErrKind, Error as ValkeyError, Exec, ScanOpt};
+use hivk::{Cmd, Conf, ErrKind, Error as ValkeyError, Exec, ScanOpt};
 use rustix::process::{Pid, WaitOptions, waitpid};
 use tempfile::{TempDir, tempdir_in};
 
@@ -410,4 +410,15 @@ async fn daemon_can_only_read_granted_cpu_limits() {
   assert!(
     matches!(raw.hget::<String>("usage:42:202612", "pg:1").await, Err(ValkeyError::Server(e)) if e.kind == ErrKind::NoPerm)
   );
+  for script in [
+    "return redis.call('HGET','usage:42:202612','pg:1')",
+    "return redis.call('HSET','cpu:group','free',999)",
+  ] {
+    let cmd = Cmd::new("EVAL_RO").arg(script).arg(0);
+    assert!(matches!(
+      raw.exec::<Option<u32>>(cmd).await,
+      Err(ValkeyError::Server(_))
+    ));
+  }
+  assert_eq!(reader.cpu_ms(None).await.unwrap(), 11);
 }

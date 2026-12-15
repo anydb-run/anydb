@@ -383,7 +383,9 @@ impl<B: KvClient + 'static> ValkeyAuth<TiKvTenantStore<B>, TiKvTenantStore<B>> {
       .remove(&(tenant_id, role_id));
     let snapshot = self.tenant_snapshot_map.borrow().get(&tenant_id);
     if let Some(mut snapshot) = snapshot {
-      snapshot.role_li.retain(|role| role.role_id != role_id);
+      snapshot
+        .role_li
+        .retain(|role| role.engine != EngineKind::Valkey || role.role_id != role_id);
       return self.install_snapshot(snapshot);
     }
     Ok(())
@@ -479,7 +481,11 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
           let existing = snapshot
             .role_li
             .iter()
-            .find(|role| role.role_id == record.role_id || role.name == record.name)
+            .find(|role| {
+              role.engine == EngineKind::Valkey
+                && role.role_id == record.role_id
+                && role.name == record.name
+            })
             .cloned();
           let role = runtime_tenant_role(record, tenant_id, existing.as_ref());
           upsert_snapshot_role(&mut snapshot, role);
@@ -499,7 +505,7 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
         if !stale_li.is_empty() {
           snapshot
             .role_li
-            .retain(|role| !stale_li.contains(&role.role_id));
+            .retain(|role| role.engine != EngineKind::Valkey || !stale_li.contains(&role.role_id));
         }
         self.install_snapshot(snapshot)?;
         let mut set = self.runtime_role_set.borrow_mut();
