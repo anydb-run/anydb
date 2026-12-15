@@ -81,7 +81,7 @@ impl<C: CatalogView> Binder<'_, C> {
   }
 
   /// Builds one `RECORD_FIELD_FUNC` call over a declared field index.
-  fn make_record_field(
+  pub(crate) fn make_record_field(
     &mut self,
     record: ExprId,
     index: usize,
@@ -139,6 +139,34 @@ impl<C: CatalogView> Binder<'_, C> {
         nullable: true,
       })
       .collect();
+    self.register_row_field(expr, field_li)
+  }
+
+  /// Marks `aclexplode(...)` as set-returning and registers its four PG19 output fields.
+  pub(super) fn attach_aclexplode_record(&mut self, expr: ExprId) -> Result<()> {
+    self.plan.mark_set_returning(expr)?;
+    let field_li = vec![
+      RecordField {
+        name: LocalHipStr::from("grantor"),
+        sql_type: SqlType::Oid,
+        nullable: false,
+      },
+      RecordField {
+        name: LocalHipStr::from("grantee"),
+        sql_type: SqlType::Oid,
+        nullable: false,
+      },
+      RecordField {
+        name: LocalHipStr::from("privilege_type"),
+        sql_type: SqlType::Text,
+        nullable: false,
+      },
+      RecordField {
+        name: LocalHipStr::from("is_grantable"),
+        sql_type: SqlType::Bool,
+        nullable: false,
+      },
+    ];
     self.register_row_field(expr, field_li)
   }
 }

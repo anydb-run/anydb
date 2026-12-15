@@ -40,7 +40,7 @@ pub(super) const RELATION_CHUNK_0: &[RelationSpec] = &[
       c!("relrewrite", Oid),
       c!("relfrozenxid", Xid),
       c!("relminmxid", Xid),
-      c!("relacl", Text, null),
+      c!("relacl", AclItemArray, null),
       c!("reloptions", TextArray, null),
       c!("relpartbound", PgNodeTree, null),
       c!("tableoid", Oid),
@@ -76,7 +76,7 @@ pub(super) const RELATION_CHUNK_0: &[RelationSpec] = &[
       c!("attislocal", Bool),
       c!("attinhcount", Int4),
       c!("attcollation", Oid),
-      c!("attacl", Text, null),
+      c!("attacl", AclItemArray, null),
       c!("attoptions", TextArray, null),
       c!("attfdwoptions", TextArray, null),
       c!("attmissingval", Text, null),
@@ -94,7 +94,7 @@ pub(super) const RELATION_CHUNK_0: &[RelationSpec] = &[
       c!("oid", Oid),
       c!("nspname", Name),
       c!("nspowner", Oid),
-      c!("nspacl", Text, null),
+      c!("nspacl", AclItemArray, null),
     ]
   ),
   rel!(
@@ -234,7 +234,7 @@ pub(super) const RELATION_CHUNK_0: &[RelationSpec] = &[
       c!("datlocale", Text),
       c!("daticurules", Text, null),
       c!("datcollversion", Text, null),
-      c!("datacl", Text, null),
+      c!("datacl", AclItemArray, null),
     ]
   ),
   rel!(

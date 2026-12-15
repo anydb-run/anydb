@@ -136,7 +136,11 @@ pub(super) fn proc_row(row: &dict::PgProcRow) -> Row {
     oid_array(row.arg_li, 0),
     all_arg_array(row.all_arg_li),
     mode_array(row.arg_mode_li),
-    OwnedDatum::Null,
+    if row.arg_name_li.is_empty() {
+      OwnedDatum::Null
+    } else {
+      SqlArray::from_text_slice(row.arg_name_li).map_or(OwnedDatum::Null, OwnedDatum::Array)
+    },
     row.default_node.map_or(OwnedDatum::Null, datum::text),
     OwnedDatum::Null,
     datum::text(row.src),
@@ -497,6 +501,7 @@ fn system_class_row(spec: &RelationSpec) -> Row {
     relrowsecurity: false,
     relforcerowsecurity: false,
     relreplident: 'd',
+    relacl: OwnedDatum::Null,
   })
 }
 

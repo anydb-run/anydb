@@ -15,7 +15,8 @@ use core::{
 use std::rc::Rc;
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, OwnedDatum, RoleScope, SchemaId, SqlType, TenantId, TimeoutCeiling,
+  ColId, DatabaseId, IndexId, OwnedDatum, RoleId, RoleScope, SchemaId, SqlArray, SqlType,
+  TenantId, TimeoutCeiling,
 };
 use anydb_catalog::{
   ConstraintKind, ConstraintMeta, EnumTypeMeta, FkAction, FkMatch, GeneratedKind, IndexKind,
@@ -29,6 +30,7 @@ use hio::sync::Notify;
 use ihash::{HashMap, HashSet};
 
 use crate::{
+  acl_item::{AclBitKind, format_acl_array_datum},
   advisory::AdvisoryLockState,
   datum::{self, Row},
   dict::{self, DictRowList, PROC_LI, type_by_oid},
@@ -36,11 +38,13 @@ use crate::{
   guc::GucState,
   oid::{DerivedOidMap, EpochOidMap, cached_oid_map},
   relation::{
-    BillingKind, CatalogKind, DictKind, INFORMATION_SCHEMA, InfoKind, PG_CATALOG, RELATION_LI,
-    RelKind, RelSource, RelationSpec, relation, relation_by_oid, relation_in,
+    BillingKind, CatalogKind, DictKind, FIRST_NORMAL_OBJECT_ID, INFORMATION_SCHEMA, InfoKind,
+    PG_CATALOG, RELATION_LI, RelKind, RelSource, RelationSpec, relation, relation_by_oid,
+    relation_in,
   },
   source::{
-    ActivityMeta, ExtensionMeta, MetaSource, ReplicationMeta, RoutineMeta, SessionAuth,
+    ActivityMeta, DefaultAclMeta, ExtensionMeta, MetaSource, OBJ_ACL_DB, OBJ_ACL_SCHEMA,
+    OBJ_ACL_SEQUENCE, OBJ_ACL_VIEW, ReplicationMeta, RoutineMeta, SessionAuth,
     TriggerMeta, UsageBucket, UsageCounter, UsageSnapshot, schema_pg_oid,
   },
   usage,

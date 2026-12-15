@@ -54,3 +54,18 @@ pub(crate) const PRIV_SEQ_ALL: u16 = PRIV_SEQ_USAGE | PRIV_SEQ_SELECT | PRIV_SEQ
 
 /// Privileges a column-level check accepts.
 pub const PRIV_COLUMN_ALL: u16 = PRIV_SELECT | PRIV_INSERT | PRIV_UPDATE | PRIV_REFERENCES;
+
+/// One persisted `ALTER DEFAULT PRIVILEGES` entry exposed to `pg_default_acl`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DefaultAclMeta {
+  /// Role whose future objects inherit this default ACL.
+  pub owner_id: anydb_base::RoleId,
+  /// Schema scope (`DEFAULT_SCHEMA_ID` when omitted).
+  pub schema_id: anydb_base::SchemaId,
+  /// Object class (`0` = table, `1` = sequence, `2` = routine).
+  pub obj_kind: u8,
+  /// Grantee role (`RoleId::new(0)` for `PUBLIC`).
+  pub grantee_id: anydb_base::RoleId,
+  /// Granted privilege bitmask.
+  pub bits: u16,
+}

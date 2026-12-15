@@ -66,7 +66,7 @@ pub(super) const RELATION_CHUNK_3: &[RelationSpec] = &[
       c!("oid", Oid),
       c!("spcname", Name),
       c!("spcowner", Oid),
-      c!("spcacl", Text, null),
+      c!("spcacl", AclItemArray, null),
       c!("spcoptions", TextArray, null),
     ]
   ),

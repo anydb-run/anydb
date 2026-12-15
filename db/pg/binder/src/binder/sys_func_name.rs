@@ -79,4 +79,5 @@ pub(super) static SYS_FUNC_BY_NAME: Map<&'static str, PgSysFunc> = phf_map! {
   "pg_terminate_backend" => PgSysFunc::PgTerminateBackend,
   "hashtext" => PgSysFunc::HashText,
   "hashtextextended" => PgSysFunc::HashTextExtended,
+  "aclexplode" => PgSysFunc::AclExplode,
 };

@@ -3,7 +3,7 @@
 use core::{cell::RefCell, future::Future, str};
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, OwnedDatum, SqlType, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, Oid, OwnedDatum, SqlArray, SqlType, TenantId, TimeoutBudget};
 use anydb_exec::{DataRow, Error as ExecError, SysViewError, SysViewHostSpi};
 use anydb_kv::{KvClient, TiKvClient};
 use anydb_pg_proto::{
@@ -13,7 +13,7 @@ use anydb_pg_proto::{
 use anydb_sql_dialect::SysViewProviderSpi;
 use anydb_sysview::{
   AdvisoryCall, AdvisoryOp, AdvisoryReply, Error as SysviewError, GucWrite, PgSysViewProvider,
-  SequenceRefill, SequenceState,
+  SequenceRefill, SequenceState, eval_aclexplode,
 };
 use hipstr::LocalHipStr;
 
@@ -187,6 +187,23 @@ impl<B: KvClient, A: AdvisoryCall + 'static, Q: SequenceRefill + 'static> SysVie
   for PgExecProvider<B, A, Q>
 {
   fn eval_builtin(&self, name: &str, arg_li: &[OwnedDatum]) -> anydb_exec::Result<OwnedDatum> {
+    if name.eq_ignore_ascii_case("aclexplode") {
+      let row_li = eval_aclexplode(&self.inner.ctx, &self.inner.source, arg_li)
+        .map_err(to_exec_error)?;
+      let mut record_li = Vec::with_capacity(row_li.len());
+      for row in row_li {
+        let encoded = self.encode_record(&[
+          (SqlType::Oid, OwnedDatum::Oid(row.grantor)),
+          (SqlType::Oid, OwnedDatum::Oid(row.grantee)),
+          (SqlType::Text, OwnedDatum::Text(row.privilege_type.into())),
+          (SqlType::Bool, OwnedDatum::Bool(row.is_grantable)),
+        ])?;
+        record_li.push(encoded);
+      }
+      return SqlArray::from_owned_slice(SqlType::Bytea, &record_li)
+        .map(OwnedDatum::Array)
+        .map_err(|_| ExecError::Invalid("aclexplode record array"));
+    }
     if self.acl_strict && matches!(name, "nextval" | "currval" | "setval") {
       let req_priv = match name {
         "currval" => "USAGE,SELECT",
@@ -284,6 +301,27 @@ impl<B: KvClient, A: AdvisoryCall + 'static, Q: SequenceRefill + 'static> SysVie
     }
     out.push(')');
     Ok(out)
+  }
+
+  fn decode_record_field(
+    &self,
+    payload: &[u8],
+    index: usize,
+    target_ty: SqlType,
+  ) -> anydb_exec::Result<OwnedDatum> {
+    let field_li = decode_record_binary(payload).map_err(record_error)?;
+    let Some(field) = field_li.get(index) else {
+      return Err(ExecError::Invalid("record field index out of bounds"));
+    };
+    if field.oid != Oid(0) && field.oid != type_oid(target_ty) {
+      return Err(ExecError::Invalid("record field type mismatch"));
+    }
+    let Some(raw) = field.payload.as_deref() else {
+      return Ok(OwnedDatum::Null);
+    };
+    let mut decode_buf = DecodeBuf::new();
+    let datum = decode_buf.decode_binary(target_ty, raw).map_err(record_error)?;
+    Ok(OwnedDatum::from(datum))
   }
 
   fn setting(&self, name: &str) -> Option<String> {

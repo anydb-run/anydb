@@ -22,6 +22,7 @@ use ihash::HashSet;
 
 use crate::{
   SetvalRequest,
+  acl_item::{eval_aclexplode, format_aclexplode_text_array},
   advisory::{
     AdvisoryKey, AdvisoryLockState, AdvisoryMode, AdvisoryOp, AdvisoryRemote, AdvisoryReply,
     AdvisoryScope,
@@ -496,7 +497,10 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
           );
         Ok(datum::text(name))
       }
-      "aclexplode" => Ok(OwnedDatum::Array(SqlArray::empty(SqlType::Text))),
+      "aclexplode" => {
+        let row_li = eval_aclexplode(self.ctx, self.source, arg_li)?;
+        Ok(format_aclexplode_text_array(&row_li))
+      }
       // `LISTEN` registration lives in the session host; the evaluator exposes
       // the channels that host attached to this context.
       "pg_listening_channels" => {

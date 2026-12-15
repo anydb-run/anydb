@@ -160,6 +160,9 @@ impl<C: CatalogView> Binder<'_, C> {
       },
     )?;
     self.plan.set_func_name(node, func.sql_name())?;
+    if func == PgSysFunc::AclExplode {
+      self.attach_aclexplode_record(node)?;
+    }
     Ok(node)
   }
 
@@ -240,6 +243,25 @@ impl<C: CatalogView> Binder<'_, C> {
             | SqlType::RegroleArray
         ) {
           *expr = self.cast_expr(*expr, SqlType::Text, CastContext::Explicit)?;
+        }
+      }
+    }
+    if func == PgSysFunc::AclExplode
+      && let Some(arg) = arg_id_li.first_mut()
+    {
+      let arg_ty = self.ty_of(*arg).sql_type;
+      match arg_ty {
+        SqlType::AclItemArray | SqlType::Text | SqlType::TextArray | SqlType::AnyArray => {}
+        SqlType::Unknown => {
+          *arg = self.cast_expr(*arg, SqlType::Text, CastContext::Implicit)?;
+        }
+        _ => {
+          return Err(Error::UndefinedFunction(Box::new(
+            anydb_plan::UndefinedFunctionError {
+              name: String::from(func.sql_name()).into(),
+              arg_li: self.arg_name_li(arena, arg_li).into(),
+            },
+          )));
         }
       }
     }

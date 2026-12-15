@@ -23,6 +23,7 @@ mod lateral_filter;
 mod order;
 mod query;
 mod select_core;
+mod srf_split;
 mod table_func;
 mod target;
 mod window_key;

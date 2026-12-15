@@ -491,11 +491,74 @@ impl<C: CatalogView> Binder<'_, C> {
       });
     }
     let item_li = self.plan.project_range_tail(item_start)?;
-    let col_len = u32::try_from(col_li.len()).unwrap_or(u32::MAX);
-    let plan = self.make_node(PlanNode::Project {
+    let mut plan = self.make_node(PlanNode::Project {
       input: single,
       item_li,
     })?;
+    let record_key = self.expr_record_key(scalar_expr);
+    if self.plan.as_ref().is_set_returning(scalar_expr) && record_key != 0 {
+      let field_li = self
+        .record_field_li(record_key)
+        .ok_or(Error::Internal("record fields missing for set-returning function"))?
+        .to_vec();
+      let col_ref = self.make_expr(
+        ExprNode::Column(0),
+        ExprTy {
+          sql_type: ty.sql_type,
+          nullable: ty.nullable,
+        },
+      )?;
+      let outer_start = self.plan.mark_project_item();
+      col_li.clear();
+      for (idx, field) in field_li.into_iter().enumerate() {
+        let field_expr = self.make_record_field(col_ref, idx, field.sql_type, field.nullable)?;
+        let field_name_id = self.make_name(field.name.as_str())?;
+        self.plan.push_project_item(ProjectItem {
+          expr: field_expr,
+          name_id: field_name_id,
+        })?;
+        col_li.push(BoundColumn {
+          name: field.name,
+          sql_type: field.sql_type,
+          typmod: -1,
+          nullable: field.nullable,
+          slot: u32::try_from(idx).unwrap_or(u32::MAX),
+          hidden: false,
+          system: false,
+          record_key: 0,
+        });
+      }
+      if ordinality {
+        let ord_ref = self.make_expr(
+          ExprNode::Column(1),
+          ExprTy {
+            sql_type: SqlType::Int8,
+            nullable: false,
+          },
+        )?;
+        let ord_name = self.make_name("ordinality")?;
+        self.plan.push_project_item(ProjectItem {
+          expr: ord_ref,
+          name_id: ord_name,
+        })?;
+        col_li.push(BoundColumn {
+          name: LocalHipStr::from("ordinality"),
+          sql_type: SqlType::Int8,
+          typmod: -1,
+          nullable: false,
+          slot: u32::try_from(col_li.len()).unwrap_or(u32::MAX),
+          hidden: false,
+          system: false,
+          record_key: 0,
+        });
+      }
+      let outer_li = self.plan.project_range_tail(outer_start)?;
+      plan = self.make_node(PlanNode::Project {
+        input: plan,
+        item_li: outer_li,
+      })?;
+    }
+    let col_len = u32::try_from(col_li.len()).unwrap_or(u32::MAX);
     Ok(FromOut {
       plan,
       col_li,
@@ -581,6 +644,7 @@ impl<C: CatalogView> Binder<'_, C> {
 /// Declared argument names of the built-in table functions.
 fn table_func_arg_name_li(name: &str) -> &'static [&'static str] {
   match name {
+    "aclexplode" => &["acl"],
     "generate_series" => &["start", "stop", "step"],
     "generate_subscripts" => &["array", "dim"],
     "unnest" => &["anyarray"],

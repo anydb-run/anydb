@@ -307,18 +307,7 @@ impl<C: CatalogView> Binder<'_, C> {
         qualify,
       }))?;
     }
-    let item_start = self.plan.mark_project_item();
-    for item in item_li {
-      self.plan.push_project_item(item)?;
-    }
-    for item in hidden_item_li {
-      self.plan.push_project_item(item)?;
-    }
-    let item_li = self.plan.project_range_tail(item_start)?;
-    plan = self.make_node(PlanNode::Project {
-      input: plan,
-      item_li,
-    })?;
+    plan = self.build_srf_aware_project(plan, item_li, hidden_item_li)?;
     if matches!(core.distinct, Distinct::Distinct | Distinct::On(_)) {
       let on_start = self.plan.mark_expr_ref();
       for expr in &distinct_expr_li {
