@@ -81,10 +81,10 @@ impl Fixture {
   fn anchor_map(&self, version: u64) -> HashMap<u64, u64> {
     let mut out = HashMap::default();
     for (key, raw) in self.tag_pair_li(version, SubTag::Bct) {
-      if key.get(28) != Some(&0) {
+      if key.get(36) != Some(&0) {
         continue;
       }
-      let start = u64::from_be_bytes(key[29..37].try_into().unwrap());
+      let start = u64::from_be_bytes(key[37..45].try_into().unwrap());
       let count = u64::from_be_bytes(raw[8..16].try_into().unwrap());
       // One bucket spreads its count over shard delta rows sharing the start.
       let slot = out.entry(start).or_insert(0);
@@ -108,7 +108,7 @@ impl Fixture {
       )
       .into_iter()
       .map(|(key, value)| (self.keyspace.strip(&key).unwrap().to_vec(), value))
-      .filter(|(key, _)| key.get(27) == Some(&tag.tag()))
+      .filter(|(key, _)| key.get(35) == Some(&tag.tag()))
       .collect()
   }
 
@@ -171,7 +171,7 @@ fn inline_and_external_score_codec_is_little_endian() {
     .map(|(_, raw)| raw.clone())
     .expect("q00001 primary row");
   for (key, raw) in &data_li {
-    let member = key.get(28..).unwrap();
+    let member = key.get(36..).unwrap();
     let idx: usize = str::from_utf8(&member[1..]).unwrap().parse().unwrap();
     // Every primary row uses the shared little-endian score encoding.
     assert_eq!(raw, &(idx as f64).to_le_bytes().to_vec());

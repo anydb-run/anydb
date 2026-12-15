@@ -62,7 +62,11 @@ impl DbMapLease {
   #[inline]
   #[must_use]
   pub fn covers(&self, logical_db_id: u64, entry: DbMapEntry, commit_ts: u64) -> bool {
-    self.logical_db_id == logical_db_id && self.entry == entry && commit_ts <= self.valid_until_ts()
+    self.logical_db_id == logical_db_id
+      && self.entry.db_epoch == entry.db_epoch
+      && self.entry.phys.space() == entry.phys.space()
+      && self.entry.phys.id() == entry.phys.id()
+      && commit_ts <= self.valid_until_ts()
   }
 }
 

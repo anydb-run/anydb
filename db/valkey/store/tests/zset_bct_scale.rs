@@ -93,7 +93,7 @@ impl Fixture {
       )
       .into_iter()
       .map(|(key, value)| (self.keyspace.strip(&key).unwrap().to_vec(), value))
-      .filter(|(key, _)| key.get(27) == Some(&tag.tag()))
+      .filter(|(key, _)| key.get(35) == Some(&tag.tag()))
       .collect()
   }
 }
@@ -173,7 +173,7 @@ fn rank_seek_reads_a_root_level_of_a_hundred_million_element_tree() {
   let root_li = f.tag_pair_li(meta.version, SubTag::Bct);
   let root_pair_li: Vec<&KeyValue> = root_li
     .iter()
-    .filter(|(key, _)| key[28] == ZSET_BCT_LEVEL_ROOT)
+    .filter(|(key, _)| key[36] == ZSET_BCT_LEVEL_ROOT)
     .collect();
   assert_eq!(
     u64::try_from(root_pair_li.len()).unwrap(),

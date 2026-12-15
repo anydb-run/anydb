@@ -20,8 +20,8 @@ use crate::{
   gc_permit::ActiveReadTracker,
   hash_meta::{hash_all_expired, hash_has_deadline},
   key::{
-    CONTAINER_INLINE_MAX_BYTES, KEY_HASH_LEN, KeyValue, META_TAG, STRING_CHUNK_BYTES, db_prefix,
-    meta_key, meta_key_hashed,
+    CONTAINER_INLINE_MAX_BYTES, KEY_HASH_LEN, KeyValue, STRING_CHUNK_BYTES, meta_key,
+    meta_key_hashed, parse_meta_key,
   },
   meta::{STRING_ENC_CHUNKED, STRING_ENC_INLINE, STRING_ENC_INT64},
   number::int64_text,
@@ -192,6 +192,13 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     self
   }
 
+  /// Binds the org generation without changing the physical database space or id.
+  #[must_use]
+  pub fn with_org_gen(self, org_gen: u64) -> Self {
+    self.phys_db.set(self.phys_db.get().with_gen(org_gen));
+    self
+  }
+
   /// Binds the resolved `SYS_VALKEY_DB_MAP` entry of the logical database.
   ///
   /// An engine created by [`Self::new`] maps a logical database onto the same
@@ -200,7 +207,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   /// epoch here before the first row is built.
   #[must_use]
   pub fn with_db_map(self, entry: DbMapEntry) -> Self {
-    self.phys_db.set(entry.phys);
+    let org_gen = self.phys_db.get().org_gen();
+    self.phys_db.set(entry.phys.with_gen(org_gen));
     self.db_epoch.set(entry.db_epoch);
     self
   }
@@ -497,11 +505,12 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       ];
       match self.commit_rotation(txn, mutation_li, &[db1, db2]).await {
         RotationCommit::Done(_) => {
+          let org_gen = self.phys_db.get().org_gen();
           if self.db_id == db1 {
-            self.phys_db.set(next1.phys);
+            self.phys_db.set(next1.phys.with_gen(org_gen));
             self.db_epoch.set(next1.db_epoch);
           } else if self.db_id == db2 {
-            self.phys_db.set(next2.phys);
+            self.phys_db.set(next2.phys.with_gen(org_gen));
             self.db_epoch.set(next2.db_epoch);
           }
           return Ok(());
@@ -751,21 +760,11 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
 
   /// Splits one logical meta key into its hash and user key bytes.
   pub(crate) fn split_meta_key<'a>(&self, key: &'a [u8]) -> Result<MetaSplit<'a>> {
-    let prefix = db_prefix(self.org_id, self.phys_db.get());
-    let raw = key
-      .strip_prefix(prefix.as_slice())
-      .ok_or(Error::Namespace)?;
-    if raw.first() != Some(&META_TAG) {
+    let parsed = parse_meta_key(key).ok_or(Error::Namespace)?;
+    if parsed.org_id != self.org_id || parsed.phys_db != self.phys_db.get() {
       return Err(Error::Namespace);
     }
-    let body = raw.get(1..).ok_or(Error::CorruptMeta)?;
-    let hash8: [u8; KEY_HASH_LEN] = body
-      .get(..KEY_HASH_LEN)
-      .ok_or(Error::CorruptMeta)?
-      .try_into()
-      .map_err(|_| Error::CorruptMeta)?;
-    let user = body.get(KEY_HASH_LEN..).ok_or(Error::CorruptMeta)?;
-    Ok((hash8, user))
+    Ok((parsed.hash, parsed.key))
   }
 }
 

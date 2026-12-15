@@ -78,6 +78,8 @@ const PUBSUB_DRAIN_TASK_MAX: usize = 1_024;
 pub struct GcTask {
   /// Owning org.
   pub org_id: U64,
+  /// Owning org generation.
+  pub org_gen: U64,
   /// Namespace of the owning physical database.
   pub space: u8,
   /// Owning physical database identifier.
@@ -99,6 +101,7 @@ impl GcTask {
     let phys = phys.into();
     Self {
       org_id: U64::new(org_id.get()),
+      org_gen: U64::new(phys.org_gen()),
       space: phys.space().tag(),
       db_id: U64::new(phys.id()),
       version: U64::new(version),
@@ -109,10 +112,13 @@ impl GcTask {
   /// Physical database owning this task.
   pub fn phys_db(&self) -> Result<PhysDb> {
     let space = DbSpace::from_tag(self.space).ok_or(Error::CorruptMeta)?;
-    Ok(match space {
-      DbSpace::Identity => PhysDb::identity(self.db_id.get()),
-      DbSpace::Rotation => PhysDb::rotation(self.db_id.get()),
-    })
+    Ok(
+      match space {
+        DbSpace::Identity => PhysDb::identity(self.db_id.get()),
+        DbSpace::Rotation => PhysDb::rotation(self.db_id.get()),
+      }
+      .with_gen(self.org_gen.get()),
+    )
   }
 
   /// Logical queue key of this task.
@@ -267,6 +273,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
           .ok_or(Error::CorruptMeta)?;
         let tail = GcKeyTail::ref_from_bytes(key_tail).map_err(|_| Error::CorruptMeta)?;
         if tail.org_id.get() != task.org_id.get()
+          || tail.org_gen.get() != task.org_gen.get()
           || tail.space != task.space
           || tail.db_id.get() != task.db_id.get()
           || tail.enqueued_ts.get() != task.enqueued_ts.get()

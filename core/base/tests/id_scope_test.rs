@@ -1,7 +1,8 @@
 use anydb_base::{
-  HandleKind, OrgId, PhysExtent, VALKEY_DB_HEAD_LEN, VALKEY_PREFIX, VALKEY_VERSION_END_TAG,
-  VALKEY_VERSION_START_LEN, VALKEY_VERSION_TAG, biject64, is_valkey_db_bounds,
-  is_valkey_org_bounds, is_valkey_version_bounds, unbiject64, valkey_db_bounds, valkey_db_head,
+  HandleKind, OrgId, PhysExtent, VALKEY_DB_HEAD_LEN, VALKEY_DEFAULT_ORG_GEN, VALKEY_GEN_PREFIX_LEN,
+  VALKEY_ORG_PREFIX_LEN, VALKEY_PREFIX, VALKEY_VERSION_END_TAG, VALKEY_VERSION_START_LEN,
+  VALKEY_VERSION_TAG, biject64, is_valkey_db_bounds, is_valkey_gen_range, is_valkey_org_bounds,
+  is_valkey_version_bounds, unbiject64, valkey_db_bounds, valkey_db_head, valkey_gen_range,
   valkey_org_bounds, valkey_version_bounds,
 };
 
@@ -46,19 +47,20 @@ fn phys_extent_is_half_open_and_merges_adjacent_ranges() {
 
 #[test]
 fn valkey_db_head_layout_matches_the_store() {
-  let head = valkey_db_head(OrgId::new(7), 1, 42);
+  let head = valkey_db_head(OrgId::new(7), 99, 1, 42);
   assert_eq!(head.len(), VALKEY_DB_HEAD_LEN);
   assert_eq!(head[0], VALKEY_PREFIX);
   assert_eq!(&head[1..9], &7_u64.to_be_bytes());
-  assert_eq!(head[9], 1);
-  assert_eq!(&head[10..18], &42_u64.to_be_bytes());
+  assert_eq!(&head[9..17], &99_u64.to_be_bytes());
+  assert_eq!(head[17], 1);
+  assert_eq!(&head[18..26], &42_u64.to_be_bytes());
 }
 
 #[test]
 fn valkey_version_bounds_encode_the_shared_biject_key() {
   let org = OrgId::new(9);
   for version in [0_u64, 1, 11, u64::MAX] {
-    let (start, end) = valkey_version_bounds(org, 0, 5, version);
+    let (start, end) = valkey_version_bounds(org, 12, 0, 5, version);
     let key = biject64(version);
     assert_eq!(start.len(), VALKEY_VERSION_START_LEN);
     assert_eq!(start[VALKEY_DB_HEAD_LEN], VALKEY_VERSION_TAG);
@@ -79,7 +81,7 @@ fn valkey_version_bounds_encode_the_shared_biject_key() {
 #[test]
 fn valkey_version_bounds_handle_the_biject_maximum() {
   let version = unbiject64(u64::MAX);
-  let (start, end) = valkey_version_bounds(OrgId::new(1), 0, 0, version);
+  let (start, end) = valkey_version_bounds(OrgId::new(1), VALKEY_DEFAULT_ORG_GEN, 0, 0, version);
   assert_eq!(&start[VALKEY_DB_HEAD_LEN + 1..], &u64::MAX.to_be_bytes());
   assert_eq!(end.len(), VALKEY_DB_HEAD_LEN + 1);
   assert_eq!(end[VALKEY_DB_HEAD_LEN], VALKEY_VERSION_END_TAG);
@@ -89,7 +91,7 @@ fn valkey_version_bounds_handle_the_biject_maximum() {
 
 #[test]
 fn valkey_version_validation_rejects_cross_package_drift() {
-  let (start, end) = valkey_version_bounds(OrgId::new(3), 0, 1, 4);
+  let (start, end) = valkey_version_bounds(OrgId::new(3), 2, 0, 1, 4);
   let mut wrong_end = end.clone();
   let last = wrong_end.len() - 1;
   wrong_end[last] ^= 1;
@@ -102,21 +104,38 @@ fn valkey_version_validation_rejects_cross_package_drift() {
 }
 
 #[test]
-fn org_and_database_bounds_are_contiguous() {
+fn org_gen_and_database_bounds_are_contiguous() {
   let org = OrgId::new(5);
   let (tstart, tend) = valkey_org_bounds(org);
-  assert_eq!(tstart.len(), 9);
+  assert_eq!(tstart.len(), VALKEY_ORG_PREFIX_LEN);
   assert!(is_valkey_org_bounds(&tstart, &tend));
   let (next_tstart, _) = valkey_org_bounds(OrgId::new(6));
   assert_eq!(tend, next_tstart);
 
-  let (db_start, db_end) = valkey_db_bounds(org, 0, u64::MAX);
+  let (gstart, gend) = valkey_gen_range(org, 7);
+  assert_eq!(gstart.len(), VALKEY_GEN_PREFIX_LEN);
+  assert!(is_valkey_gen_range(&gstart, &gend));
+  let (next_gstart, _) = valkey_gen_range(org, 8);
+  assert_eq!(gend, next_gstart);
+
+  let (last_gstart, last_gend) = valkey_gen_range(org, u64::MAX);
+  assert_eq!(last_gend, tend);
+  assert!(is_valkey_gen_range(&last_gstart, &last_gend));
+
+  let (db_start, db_end) = valkey_db_bounds(org, 7, 0, u64::MAX);
   assert_eq!(db_start.len(), VALKEY_DB_HEAD_LEN);
-  assert_eq!(db_end, valkey_db_head(org, 1, 0));
+  let mut want_space1_prefix = valkey_gen_range(org, 7).0;
+  want_space1_prefix.push(1);
+  assert_eq!(db_end, want_space1_prefix);
+  assert!(db_end < valkey_db_head(org, 7, 1, 0));
   assert!(is_valkey_db_bounds(&db_start, &db_end));
 
-  let (last_db_start, last_db_end) = valkey_db_bounds(org, u8::MAX, u64::MAX);
-  assert_eq!(last_db_end, tend);
-  assert!(is_valkey_db_bounds(&last_db_start, &last_db_end));
+  let (rot_start, rot_end) = valkey_db_bounds(org, 7, 1, u64::MAX);
+  assert!(rot_end < gend);
+  assert!(is_valkey_db_bounds(&rot_start, &rot_end));
+
+  let (last_db_start, last_db_end) = valkey_db_bounds(org, 7, u8::MAX, u64::MAX);
+  assert_eq!(last_db_end, gend);
+  assert!(!is_valkey_db_bounds(&last_db_start, &last_db_end));
   assert!(!is_valkey_db_bounds(&db_start, &db_end[..db_end.len() - 1]));
 }

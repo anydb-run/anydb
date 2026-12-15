@@ -22,12 +22,13 @@ fn set_membership_key_places_version_and_member() {
   let key = set_data_key(org(), db(), version(), b"member");
   assert_eq!(key[0], b'v');
   assert_eq!(&key[1..9], &5_u64.to_be_bytes());
-  assert_eq!(key[9], 0);
-  assert_eq!(&key[10..18], &7_u64.to_be_bytes());
-  assert_eq!(key[18], b'V');
-  assert_eq!(&key[19..27], &version_key_byte(version()).to_be_bytes());
-  assert_eq!(key[27], SubTag::Data.tag());
-  assert_eq!(&key[28..], b"member");
+  assert_eq!(&key[9..17], &0_u64.to_be_bytes());
+  assert_eq!(key[17], 0);
+  assert_eq!(&key[18..26], &7_u64.to_be_bytes());
+  assert_eq!(key[26], b'V');
+  assert_eq!(&key[27..35], &version_key_byte(version()).to_be_bytes());
+  assert_eq!(key[35], SubTag::Data.tag());
+  assert_eq!(&key[36..], b"member");
 }
 
 #[test]
@@ -35,10 +36,10 @@ fn set_index_key_carries_slot_and_dense_position() {
   let slot = 17_u8;
   let pos = 0x1112_1314_1516_1718_u64;
   let key = set_index_key(org(), db(), version(), slot, pos);
-  assert_eq!(key[27], SubTag::Index.tag());
-  assert_eq!(key[28], slot);
-  assert_eq!(&key[29..37], &pos.to_be_bytes());
-  assert_eq!(key.len(), 28 + 9);
+  assert_eq!(key[35], SubTag::Index.tag());
+  assert_eq!(key[36], slot);
+  assert_eq!(&key[37..45], &pos.to_be_bytes());
+  assert_eq!(key.len(), 36 + 9);
 }
 
 #[test]

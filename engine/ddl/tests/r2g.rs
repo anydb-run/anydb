@@ -80,41 +80,42 @@ fn table_locks_isolate_tables_instead_of_whole_shards() -> TestResult {
 }
 
 #[test]
-fn gc_task_v6_is_big_endian_and_rejects_the_legacy_shell() -> TestResult {
+fn gc_task_v7_is_big_endian_and_rejects_old_envelope() -> TestResult {
   let mut task = GcTask::new(7, 3, 90, 1024, None, vec![(vec![b'a'], vec![b'z'])]);
   task.drop_ts = 100;
   let raw = task.encode()?;
-  assert_eq!(raw[0], 6, "version 6 envelope");
+  assert_eq!(raw[0], 7, "version 7 envelope");
   assert_eq!(raw[4..12], 7_u64.to_be_bytes(), "big-endian task id");
   assert_eq!(GcTask::decode(&raw)?, task);
 
-  // The version-4 little-endian shell is no longer accepted: every durable row
-  // is written by the current envelope, so a legacy header is corruption.
-  let mut legacy = Vec::new();
-  legacy.extend_from_slice(b"GCTK");
-  legacy.push(4);
-  assert!(GcTask::decode(&legacy).is_err());
+  // Older envelope versions and raw non-envelope payloads must be rejected.
+  let mut old_shell = Vec::new();
+  old_shell.extend_from_slice(b"GCTK");
+  old_shell.push(4);
+  assert!(GcTask::decode(&old_shell).is_err());
   Ok(())
 }
 
 #[test]
 fn valkey_bounds_match_the_shared_biject_definition() {
   for org in [1_u64, u64::from(u32::MAX), u64::MAX - 1] {
-    for version in [0_u64, 1, u64::MAX - 1, u64::MAX, unbiject64(u64::MAX)] {
-      let (start, end) = anydb_ddl::valkey_version_range(org, 0, 9, version);
-      let want = anydb_base::valkey_version_bounds(OrgId::new(org), 0, 9, version);
-      assert_eq!(start, want.0);
-      assert_eq!(end, want.1);
-      let key = biject64(version);
-      assert_eq!(start[VALKEY_DB_HEAD_LEN], VALKEY_VERSION_TAG);
-      assert_eq!(&start[VALKEY_DB_HEAD_LEN + 1..], &key.to_be_bytes());
-      if key == u64::MAX {
-        assert_eq!(end[VALKEY_DB_HEAD_LEN], VALKEY_VERSION_END_TAG);
-      } else {
-        assert_eq!(end[VALKEY_DB_HEAD_LEN], VALKEY_VERSION_TAG);
-        assert_eq!(&end[VALKEY_DB_HEAD_LEN + 1..], &(key + 1).to_be_bytes());
+    for org_gen in [0_u64, 9, u64::MAX] {
+      for version in [0_u64, 1, u64::MAX - 1, u64::MAX, unbiject64(u64::MAX)] {
+        let (start, end) = anydb_ddl::valkey_version_range(org, org_gen, 0, 9, version);
+        let want = anydb_base::valkey_version_bounds(OrgId::new(org), org_gen, 0, 9, version);
+        assert_eq!(start, want.0);
+        assert_eq!(end, want.1);
+        let key = biject64(version);
+        assert_eq!(start[VALKEY_DB_HEAD_LEN], VALKEY_VERSION_TAG);
+        assert_eq!(&start[VALKEY_DB_HEAD_LEN + 1..], &key.to_be_bytes());
+        if key == u64::MAX {
+          assert_eq!(end[VALKEY_DB_HEAD_LEN], VALKEY_VERSION_END_TAG);
+        } else {
+          assert_eq!(end[VALKEY_DB_HEAD_LEN], VALKEY_VERSION_TAG);
+          assert_eq!(&end[VALKEY_DB_HEAD_LEN + 1..], &(key + 1).to_be_bytes());
+        }
+        assert_eq!(unbiject64(biject64(version)), version);
       }
-      assert_eq!(unbiject64(biject64(version)), version);
     }
   }
 }

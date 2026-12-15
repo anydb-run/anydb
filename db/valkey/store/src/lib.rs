@@ -128,10 +128,11 @@ pub use key::{
   SYS_VALKEY_SCRIPT, SYS_VALKEY_SCRIPT_END, SubTag, ValkeyType, chunk_key, counter_shard_key,
   counter_shard_of, counter_slot_key, db_end, db_prefix, gc_key, gc_queue_prefix, hash_data_end,
   hash_data_start, hash_field_key, hash_index_key, hash_index_start, index_end, key_hash8,
-  meta_db_end, meta_db_prefix, meta_key, org_end, org_prefix, parse_gc_key, parse_meta_key,
-  parse_phys_db_from_user_key, parse_user_key_scope, parse_version_key, set_data_end, set_data_key,
-  set_data_start, set_index_end, set_index_key, set_index_member_end, set_index_start,
-  set_slot_len_key, sub_key, version_end, version_key_byte, version_start,
+  meta_db_end, meta_db_prefix, meta_key, org_end, org_gen_end, org_gen_prefix, org_prefix,
+  parse_gc_key, parse_meta_key, parse_phys_db_from_user_key, parse_user_key_scope,
+  parse_version_key, set_data_end, set_data_key, set_data_start, set_index_end, set_index_key,
+  set_index_member_end, set_index_start, set_slot_len_key, sub_key, version_end, version_key_byte,
+  version_start,
 };
 pub use keyspace::ValkeyKeyspace;
 pub use meta::{

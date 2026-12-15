@@ -70,10 +70,10 @@ impl GcQueue {
   /// destroyed through its own backend and coordinator, and it is gated by the
   /// GC state of that same keyspace: borrowing the scanning keyspace's safe
   /// point would destroy data another keyspace still protects with a PD 9
-  /// `GcBarrier`. A task without a routing identity, or a call with no targets,
-  /// keeps the scanning backend so legacy rows and single-keyspace deployments
-  /// still drain. A stamped task whose keyspace is not owned by this runtime is
-  /// left untouched for the runtime that does own it.
+  /// `GcBarrier`. An unstamped task (`keyspace_id == 0`), or a call with no
+  /// targets, keeps the scanning backend for single-keyspace deployments. A
+  /// stamped task whose keyspace is not owned by this runtime is left untouched
+  /// for the runtime that does own it.
   pub async fn drain_routed<P: GcPd, B: KvClient>(
     &mut self,
     route: GcRoute<'_, B, P>,
@@ -215,29 +215,11 @@ impl GcQueue {
       for (key, raw) in pair_li {
         let mut task = match GcTask::decode(&raw) {
           Ok(task) => task,
-          // A row written before the routing identity was added still names
-          // its ranges; rewrite it in place instead of deleting a dead letter
-          // whose ranges would then leak forever.
-          Err(err) => match GcTask::decode_legacy(&raw) {
-            Ok(Some(mut legacy)) => {
-              legacy.stamp_keyspace(backend.keyspace());
-              warn!("migrating legacy SYS_GC_TASK row: {err}");
-              Self::migrate_task(backend, &key, &legacy, budget).await?;
-              legacy
-            }
-            Ok(None) => {
-              warn!("quarantining malformed SYS_GC_TASK row: {err}");
-              poison_key_li.push(key);
-              continue;
-            }
-            Err(legacy_err) => {
-              warn!(
-                "quarantining malformed SYS_GC_TASK row: {err}; legacy decode failed: {legacy_err}"
-              );
-              poison_key_li.push(key);
-              continue;
-            }
-          },
+          Err(err) => {
+            warn!("quarantining malformed SYS_GC_TASK row: {err}");
+            poison_key_li.push(key);
+            continue;
+          }
         };
         if let Err(err) = validate_task(&task) {
           warn!("quarantining invalid SYS_GC_TASK row: {err}");
@@ -345,25 +327,6 @@ impl GcQueue {
       .await?;
     }
     Ok(true)
-  }
-
-  /// Rewrites one legacy task row in place under the current envelope.
-  ///
-  /// A concurrent migrator winning the CAS is success: the row it wrote has the
-  /// same identity and ranges, so this drain can still retire it.
-  async fn migrate_task<B: KvClient>(
-    backend: &B,
-    key: &[u8],
-    task: &GcTask,
-    budget: TimeoutBudget,
-  ) -> Result<()> {
-    let mutation_li =
-      vec![MutationEntry::put(key, &task.encode()?).with_assertion(Assertion::Exist)];
-    match commit_mutation_li(backend, mutation_li, key, budget, "internal_ddl").await {
-      Ok(_) => Ok(()),
-      Err(err) if is_cas_conflict(&err) => Ok(()),
-      Err(err) => Err(Error::from(err)),
-    }
   }
 
   /// Deletes every retired or quarantined task of one page atomically.

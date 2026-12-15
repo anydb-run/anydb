@@ -5,7 +5,7 @@
 //! without any resident registry. Logical keys stay relative to the API v2
 //! keyspace; the backend injects the physical `x{keyspace}` prefix.
 
-use anydb_base::{OrgId, WireWriter};
+use anydb_base::{OrgId, VALKEY_SEARCH_META_TAG, WireWriter};
 use anydb_valkey_store::{PhysDb, SubTag, ValkeyKeyspace, db_prefix, sub_key, version_start};
 
 use crate::{
@@ -24,7 +24,7 @@ pub const SEARCH_META_VERSION: u64 = u64::MAX - 1;
 /// metadata family (`M`) and the version family (`V`), so dropping a container
 /// version never touches a registry row and a registry scan never walks user
 /// data.
-pub const SEARCH_META_ROOT_TAG: u8 = b'S';
+pub const SEARCH_META_ROOT_TAG: u8 = VALKEY_SEARCH_META_TAG;
 
 /// Root tag of the Valkey Search row family.
 const ROOT_TAG: u8 = b'S';

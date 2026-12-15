@@ -13,37 +13,40 @@ fn db() -> PhysDb {
 #[test]
 fn meta_key_embeds_hash_and_original_bytes() {
   let org_id = OrgId::new(7);
-  let key = meta_key(org_id, db(), b"user:1");
+  let phys = db().with_gen(42);
+  let key = meta_key(org_id, phys, b"user:1");
   assert_eq!(key[0], b'v');
   assert_eq!(&key[1..9], &7_u64.to_be_bytes());
+  assert_eq!(&key[9..17], &42_u64.to_be_bytes());
   // The one-byte space marker keeps identity and rotation namespaces disjoint.
-  assert_eq!(key[9], 0);
-  assert_eq!(&key[10..18], &9_u64.to_be_bytes());
-  assert_eq!(key[18], b'M');
-  assert_eq!(&key[19..27], &key_hash8(b"user:1"));
-  assert_eq!(&key[27..], b"user:1");
+  assert_eq!(key[17], 0);
+  assert_eq!(&key[18..26], &9_u64.to_be_bytes());
+  assert_eq!(key[26], b'M');
+  assert_eq!(&key[27..35], &key_hash8(b"user:1"));
+  assert_eq!(&key[35..], b"user:1");
 }
 
 #[test]
 fn sub_key_places_version_before_tag() {
   let key = sub_key(
     OrgId::new(1),
-    PhysDb::identity(2),
+    PhysDb::identity(2).with_gen(99),
     0x0102_0304_0506_0708,
     SubTag::Data,
     b"payload",
   );
   assert_eq!(key[0], b'v');
   assert_eq!(&key[1..9], &1_u64.to_be_bytes());
-  assert_eq!(key[9], 0);
-  assert_eq!(&key[10..18], &2_u64.to_be_bytes());
-  assert_eq!(key[18], b'V');
+  assert_eq!(&key[9..17], &99_u64.to_be_bytes());
+  assert_eq!(key[17], 0);
+  assert_eq!(&key[18..26], &2_u64.to_be_bytes());
+  assert_eq!(key[26], b'V');
   assert_eq!(
-    &key[19..27],
+    &key[27..35],
     &version_key_byte(0x0102_0304_0506_0708).to_be_bytes()
   );
-  assert_eq!(key[27], b'D');
-  assert_eq!(&key[28..], b"payload");
+  assert_eq!(key[35], b'D');
+  assert_eq!(&key[36..], b"payload");
 }
 
 #[test]
@@ -100,9 +103,9 @@ fn rotation_space_stays_disjoint_from_identity_identifiers() {
   // A rotation allocated the TSO 9 must still occupy another prefix.
   let rotation = meta_key(org_id, PhysDb::rotation(9), b"k");
   assert_ne!(identity, rotation);
-  assert_eq!(identity[9], 0);
-  assert_eq!(rotation[9], 1);
-  assert_eq!(&identity[10..18], &rotation[10..18]);
+  assert_eq!(identity[17], 0);
+  assert_eq!(rotation[17], 1);
+  assert_eq!(&identity[18..26], &rotation[18..26]);
 }
 
 #[test]

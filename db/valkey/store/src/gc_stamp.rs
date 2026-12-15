@@ -43,6 +43,7 @@ pub const GC_STAMP_FINALIZED: u8 = 1;
 #[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
 pub(crate) struct GcCommitStampKeyTail {
   pub(crate) org_id: U64,
+  pub(crate) org_gen: U64,
   pub(crate) space: u8,
   pub(crate) db_id: U64,
   pub(crate) version: U64,
@@ -132,6 +133,7 @@ impl GcCommitStamp {
 pub fn gc_commit_stamp_key(org_id: OrgId, phys: PhysDb, version: u64) -> Vec<u8> {
   let tail = GcCommitStampKeyTail {
     org_id: U64::new(org_id.get()),
+    org_gen: U64::new(phys.org_gen()),
     space: phys.space().tag(),
     db_id: U64::new(phys.id()),
     version: U64::new(version),
@@ -151,7 +153,8 @@ pub fn parse_gc_commit_stamp_key(raw: &[u8]) -> Option<(OrgId, PhysDb, u64)> {
   let phys = match space {
     DbSpace::Identity => PhysDb::identity(tail.db_id.get()),
     DbSpace::Rotation => PhysDb::rotation(tail.db_id.get()),
-  };
+  }
+  .with_gen(tail.org_gen.get());
   Some((OrgId::new(tail.org_id.get()), phys, tail.version.get()))
 }
 
@@ -205,8 +208,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
           {
             return Err(Error::CorruptMeta);
           }
-          // Normalize queue stamps earlier than `start_ts` (such as truncated
-          // milliseconds from legacy callers) onto `start_ts`.
+          // Clamp pre-transaction enqueue timestamps up to the deleting
+          // transaction's `start_ts` so `queue_ts >= lower_ts` always holds.
           if task.enqueued_ts.get() < start_ts {
             task.enqueued_ts = U64::new(start_ts);
             entry.key = task.key()?;

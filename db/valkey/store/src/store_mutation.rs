@@ -554,7 +554,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       .await?;
     for (fence, (key, raw)) in fence_li.iter().zip(key_li.into_iter().zip(raw_li)) {
       let latest = db_map_decode(fence.logical_db_id, raw.as_deref())?;
-      if latest != fence.entry {
+      if latest.phys.space() != fence.entry.phys.space()
+        || latest.phys.id() != fence.entry.phys.id()
+        || latest.db_epoch != fence.entry.db_epoch
+      {
         return Err(Error::DbEpochMismatch);
       }
       if raw.is_none() && fence.logical_db_id != 0 {

@@ -8,7 +8,13 @@
 
 use core::mem::size_of;
 
-use anydb_base::{OrgId, biject64, unbiject64, xxh3_64};
+use anydb_base::{
+  OrgId, VALKEY_DB_HEAD_LEN, VALKEY_VERSION_TAG, ValkeyKeyKind, biject64, parse_valkey_data_key,
+  parse_valkey_db_head, strinc, valkey_db_end, valkey_db_head, valkey_gen_end, valkey_gen_prefix,
+  valkey_meta_end, valkey_meta_key, valkey_meta_prefix, valkey_org_end, valkey_org_prefix,
+  valkey_sub_end, valkey_sub_key, valkey_sub_prefix, valkey_version_end, valkey_version_start,
+  xxh3_64,
+};
 use zerocopy::{
   FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
   byteorder::big_endian::{U32, U64},
@@ -20,18 +26,8 @@ use crate::{
   phys_db::{DbSpace, PhysDb},
 };
 
-/// Meta key tag.
-pub(crate) const META_TAG: u8 = b'M';
-/// Exclusive end tag of the metadata interval.
-pub(crate) const META_END_TAG: u8 = b'N';
 /// Versioned sub-key tag.
-pub(crate) const VERSION_TAG: u8 = b'V';
-/// End tag of the data sub-key family.
-pub(crate) const DATA_END_TAG: u8 = b'E';
-/// End tag of the secondary index sub-key family.
-pub(crate) const INDEX_END_TAG: u8 = b'J';
-/// Leading byte of every Valkey logical user key.
-pub(crate) const PREFIX: u8 = b'v';
+pub(crate) const VERSION_TAG: u8 = VALKEY_VERSION_TAG;
 /// Width of the key hash embedded in a meta key.
 pub const KEY_HASH_LEN: usize = 8;
 /// Canonical type name reported by `TYPE` for JSON documents.
@@ -240,88 +236,48 @@ pub fn key_hash8(key: &[u8]) -> [u8; KEY_HASH_LEN] {
   xxh3_64(key).to_be_bytes()
 }
 
-/// Builds the `v{tid}` prefix of one org namespace.
+/// Builds the `v{oid}` prefix of one org namespace.
 #[must_use]
 pub fn org_prefix(org_id: OrgId) -> Vec<u8> {
-  let mut out = Vec::with_capacity(9);
-  out.push(PREFIX);
-  out.extend_from_slice(&org_id.get().to_be_bytes());
-  out
+  valkey_org_prefix(org_id)
 }
 
 /// Builds the exclusive end of one org namespace.
 #[must_use]
 pub fn org_end(org_id: OrgId) -> Vec<u8> {
-  if org_id.get() == u64::MAX {
-    return vec![PREFIX + 1];
-  }
-  org_prefix(OrgId::new(org_id.get() + 1))
+  valkey_org_end(org_id)
 }
 
-/// Encoded width of one `v{org}{space}{db}` physical head.
-pub const KEYSPACE_HEAD_LEN: usize = 1 + 8 + 1 + 8;
-
-/// Fixed `v{org}{space}{db}` prefix of every user key.
-///
-/// The explicit space byte keeps the identity and rotation namespaces disjoint
-/// over the whole `u64` identifier range, so a rotated physical database can
-/// never alias a logical database whose identifier equals the allocated TSO.
-#[repr(C)]
-#[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
-pub(crate) struct KeyspaceHead {
-  pub(crate) tag: u8,
-  pub(crate) org_id: U64,
-  pub(crate) space: u8,
-  pub(crate) db_id: U64,
+/// Builds the `v{oid}{gen}` prefix of one org generation.
+#[must_use]
+pub fn org_gen_prefix(org_id: OrgId, org_gen: u64) -> Vec<u8> {
+  valkey_gen_prefix(org_id, org_gen)
 }
 
-impl KeyspaceHead {
-  /// Builds the stack prefix of one physical database namespace.
-  #[inline]
-  #[must_use]
-  pub(crate) fn new(org_id: OrgId, phys: PhysDb) -> Self {
-    Self {
-      tag: PREFIX,
-      org_id: U64::new(org_id.get()),
-      space: phys.space().tag(),
-      db_id: U64::new(phys.id()),
-    }
-  }
-
-  /// Physical database encoded in this head.
-  #[inline]
-  #[must_use]
-  pub(crate) fn phys_db(&self) -> Option<PhysDb> {
-    let space = DbSpace::from_tag(self.space)?;
-    Some(match space {
-      DbSpace::Identity => PhysDb::identity(self.db_id.get()),
-      DbSpace::Rotation => PhysDb::rotation(self.db_id.get()),
-    })
-  }
+/// Builds the exclusive end of one org generation.
+#[must_use]
+pub fn org_gen_end(org_id: OrgId, org_gen: u64) -> Vec<u8> {
+  valkey_gen_end(org_id, org_gen)
 }
+
+/// Encoded width of one `v{org}{gen}{space}{db}` physical head.
+pub const KEYSPACE_HEAD_LEN: usize = VALKEY_DB_HEAD_LEN;
 
 /// Extracts the physical database from one physical user key of `org_id`.
 #[must_use]
 pub fn parse_phys_db_from_user_key(org_id: OrgId, key: &[u8]) -> Option<PhysDb> {
-  let (head, _) = KeyspaceHead::ref_from_prefix(key).ok()?;
-  if head.tag != PREFIX || head.org_id.get() != org_id.get() {
+  let (head, _) = parse_valkey_db_head(key)?;
+  if head.org_id != org_id {
     return None;
   }
-  head.phys_db()
+  PhysDb::from_head(head)
 }
 
 /// Extracts the `(org, physical database)` scope of any physical user key.
-///
-/// Both metadata and versioned sub-keys share the fixed `v{tid}{space}{did}`
-/// head, so this decodes it once for a CDC consumer instead of repeating the
-/// offsets.
 #[must_use]
 pub fn parse_user_key_scope(raw: &[u8]) -> Option<(OrgId, PhysDb)> {
-  let (head, _) = KeyspaceHead::ref_from_prefix(raw).ok()?;
-  if head.tag != PREFIX {
-    return None;
-  }
-  Some((OrgId::new(head.org_id.get()), head.phys_db()?))
+  let (head, _) = parse_valkey_db_head(raw)?;
+  Some((head.org_id, PhysDb::from_head(head)?))
 }
 
 /// Decoded scope and logical key of one physical metadata row.
@@ -333,31 +289,23 @@ pub struct PhysicalMetaKey<'a> {
   pub phys_db: PhysDb,
   /// Deterministic hash embedded in the fixed head.
   pub hash: [u8; KEY_HASH_LEN],
-  /// Logical user key appended after the fixed `v{tid}{space}{did}M{hash8}` head.
+  /// Logical user key appended after the fixed `v{oid}{gen}{space}{did}M{hash8}` head.
   pub key: &'a [u8],
 }
 
-/// Decodes one `v{tid}{did}M{hash8}{key}` physical metadata key.
-///
-/// Returns `None` for a system key, a version row or a truncated head, so a
-/// caller never has to repeat the fixed tag and slice offsets by hand.
+/// Decodes one `v{oid}{gen}{space}{did}M{hash8}{key}` physical metadata key.
 #[must_use]
 pub fn parse_meta_key(raw: &[u8]) -> Option<PhysicalMetaKey<'_>> {
-  let (head, rest) = KeyspaceHead::ref_from_prefix(raw).ok()?;
-  if head.tag != PREFIX {
-    return None;
+  let (head, kind) = parse_valkey_data_key(raw)?;
+  match kind {
+    ValkeyKeyKind::Meta { hash, key } => Some(PhysicalMetaKey {
+      org_id: head.org_id,
+      phys_db: PhysDb::from_head(head)?,
+      hash,
+      key,
+    }),
+    ValkeyKeyKind::SearchMeta { .. } | ValkeyKeyKind::Version { .. } => None,
   }
-  let (tag, rest) = rest.split_first()?;
-  if *tag != META_TAG {
-    return None;
-  }
-  let (hash_raw, key) = rest.split_at_checked(KEY_HASH_LEN)?;
-  Some(PhysicalMetaKey {
-    org_id: OrgId::new(head.org_id.get()),
-    phys_db: head.phys_db()?,
-    hash: hash_raw.try_into().ok()?,
-    key,
-  })
 }
 
 /// Decoded scope, version and payload of one physical versioned sub-key row.
@@ -375,52 +323,42 @@ pub struct PhysicalVersionKey<'a> {
   pub payload: &'a [u8],
 }
 
-/// Decodes one `v{tid}{did}V{ver}{tag}{payload}` physical versioned sub-key.
-///
-/// Returns `None` for a metadata row, a system key, an unknown family tag or a
-/// truncated head.
+/// Decodes one `v{oid}{gen}{space}{did}V{ver}{tag}{payload}` physical versioned sub-key.
 #[must_use]
 pub fn parse_version_key(raw: &[u8]) -> Option<PhysicalVersionKey<'_>> {
-  let (head, rest) = KeyspaceHead::ref_from_prefix(raw).ok()?;
-  if head.tag != PREFIX {
-    return None;
+  let (head, kind) = parse_valkey_data_key(raw)?;
+  match kind {
+    ValkeyKeyKind::Version {
+      version,
+      sub_tag,
+      entry,
+    } => Some(PhysicalVersionKey {
+      org_id: head.org_id,
+      phys_db: PhysDb::from_head(head)?,
+      version,
+      sub_tag: SubTag::from_tag(sub_tag)?,
+      payload: entry,
+    }),
+    ValkeyKeyKind::Meta { .. } | ValkeyKeyKind::SearchMeta { .. } => None,
   }
-  let (tag, rest) = rest.split_first()?;
-  if *tag != VERSION_TAG {
-    return None;
-  }
-  let (version_raw, rest) = U64::ref_from_prefix(rest).ok()?;
-  let version = unbiject64(version_raw.get());
-  let (sub_raw, payload) = rest.split_first()?;
-  Some(PhysicalVersionKey {
-    org_id: OrgId::new(head.org_id.get()),
-    phys_db: head.phys_db()?,
-    version,
-    sub_tag: SubTag::from_tag(*sub_raw)?,
-    payload,
-  })
 }
 
-/// Fixed `(org, space, database)` head shared by every system prefix.
+/// Fixed `(org, generation, space, database)` head shared by every GC prefix.
 #[repr(C)]
 #[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
 pub(crate) struct OrgDbHead {
   pub(crate) org_id: U64,
+  pub(crate) org_gen: U64,
   pub(crate) space: u8,
   pub(crate) db_id: U64,
 }
 
-/// Fixed `(org, space, database, enqueue TSO, version)` tail of one GC
-/// queue key.
-///
-/// The enqueue TSO precedes the version, so the queue orders tasks by the time
-/// they were recorded and a drain that walks the range from its start always
-/// meets the lease-expired tasks first. A backlog of tasks that are still
-/// inside the lease window can therefore never starve the ready ones.
+/// Fixed `(org, generation, space, database, enqueue TSO, version)` tail of one GC queue key.
 #[repr(C)]
 #[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
 pub(crate) struct GcKeyTail {
   pub(crate) org_id: U64,
+  pub(crate) org_gen: U64,
   pub(crate) space: u8,
   pub(crate) db_id: U64,
   pub(crate) enqueued_ts: U64,
@@ -436,57 +374,55 @@ pub(crate) struct ChunkKeyTail {
   pub(crate) idx: U32,
 }
 
-/// Builds the `v{tid}{space}{did}` prefix of one database namespace.
+/// Builds the `v{oid}{gen}{space}{did}` prefix of one database namespace.
 #[must_use]
 pub fn db_prefix(org_id: OrgId, phys: PhysDb) -> Vec<u8> {
-  KeyspaceHead::new(org_id, phys).as_bytes().to_vec()
+  valkey_db_head(org_id, phys.org_gen(), phys.space().tag(), phys.id())
 }
 
 /// Builds the exclusive end of one database namespace.
-///
-/// The next identifier inside the same space bounds the range. The last
-/// identifier of a space ends at the start of the next space, so the two
-/// physical namespaces form one contiguous org range without ever mixing.
 #[must_use]
 pub fn db_end(org_id: OrgId, phys: PhysDb) -> Vec<u8> {
-  if phys.id() != u64::MAX {
-    return db_prefix(org_id, phys.with_id(phys.id() + 1));
-  }
-  let mut out = org_prefix(org_id);
-  out.push(phys.space().next_tag());
-  out.extend_from_slice(&0_u64.to_be_bytes());
-  out
+  valkey_db_end(org_id, phys.org_gen(), phys.space().tag(), phys.id())
 }
 
 /// Builds the inclusive start of the metadata interval of one database.
 #[must_use]
 pub fn meta_db_prefix(org_id: OrgId, phys: PhysDb) -> Vec<u8> {
-  let mut out = db_prefix(org_id, phys);
-  out.push(META_TAG);
-  out
+  valkey_meta_prefix(org_id, phys.org_gen(), phys.space().tag(), phys.id())
 }
 
 /// Builds the exclusive end of the metadata interval of one database.
 #[must_use]
 pub fn meta_db_end(org_id: OrgId, phys: PhysDb) -> Vec<u8> {
-  let mut out = db_prefix(org_id, phys);
-  out.push(META_END_TAG);
-  out
+  valkey_meta_end(org_id, phys.org_gen(), phys.space().tag(), phys.id())
 }
 
 /// Builds the inclusive start of one container version interval.
 #[must_use]
 pub fn version_start(org_id: OrgId, phys: PhysDb, version: u64) -> Vec<u8> {
-  anydb_base::valkey_version_bounds(org_id, phys.space().tag(), phys.id(), version).0
+  valkey_version_start(
+    org_id,
+    phys.org_gen(),
+    phys.space().tag(),
+    phys.id(),
+    version,
+  )
 }
 
 /// Builds the exclusive end of one container version interval.
 #[must_use]
 pub fn version_end(org_id: OrgId, phys: PhysDb, version: u64) -> Vec<u8> {
-  anydb_base::valkey_version_bounds(org_id, phys.space().tag(), phys.id(), version).1
+  valkey_version_end(
+    org_id,
+    phys.org_gen(),
+    phys.space().tag(),
+    phys.id(),
+    version,
+  )
 }
 
-/// Builds `v{tid}{space}{did}M{hash8}{key}`.
+/// Builds `v{oid}{gen}{space}{did}M{hash8}{key}`.
 #[must_use]
 pub fn meta_key(org_id: OrgId, phys: PhysDb, key: &[u8]) -> Vec<u8> {
   meta_key_hashed(org_id, phys, &key_hash8(key), key)
@@ -500,24 +436,13 @@ pub(crate) fn meta_key_hashed(
   hash8: &[u8; KEY_HASH_LEN],
   key: &[u8],
 ) -> Vec<u8> {
-  let mut out = Vec::with_capacity(size_of::<KeyspaceHead>() + 1 + KEY_HASH_LEN + key.len());
-  out.extend_from_slice(KeyspaceHead::new(org_id, phys).as_bytes());
-  out.push(META_TAG);
-  out.extend_from_slice(hash8);
-  out.extend_from_slice(key);
-  out
+  valkey_meta_key(phys.to_head(org_id), *hash8, key)
 }
 
-/// Builds `v{tid}{space}{did}V{ver}{tag}{payload}`.
+/// Builds `v{oid}{gen}{space}{did}V{ver}{tag}{payload}`.
 #[must_use]
 pub fn sub_key(org_id: OrgId, phys: PhysDb, version: u64, tag: SubTag, payload: &[u8]) -> Vec<u8> {
-  let mut out = Vec::with_capacity(size_of::<KeyspaceHead>() + 1 + 8 + 1 + payload.len());
-  out.extend_from_slice(KeyspaceHead::new(org_id, phys).as_bytes());
-  out.push(VERSION_TAG);
-  out.extend_from_slice(&version_key_byte(version).to_be_bytes());
-  out.push(tag.tag());
-  out.extend_from_slice(payload);
-  out
+  valkey_sub_key(phys.to_head(org_id), version, tag.tag(), payload)
 }
 
 /// Builds the data row of one string chunk.
@@ -528,8 +453,9 @@ pub fn chunk_key(org_id: OrgId, phys: PhysDb, version: u64, idx: u32) -> Vec<u8>
     tag: SubTag::Data.tag(),
     idx: U32::new(idx),
   };
-  let mut out = Vec::with_capacity(size_of::<KeyspaceHead>() + 1 + size_of::<ChunkKeyTail>());
-  out.extend_from_slice(KeyspaceHead::new(org_id, phys).as_bytes());
+  let head = phys.to_head(org_id).encode();
+  let mut out = Vec::with_capacity(VALKEY_DB_HEAD_LEN + 1 + size_of::<ChunkKeyTail>());
+  out.extend_from_slice(&head);
   out.push(VERSION_TAG);
   out.extend_from_slice(tail.as_bytes());
   out
@@ -544,21 +470,17 @@ pub(crate) fn chunk_start(org_id: OrgId, phys: PhysDb, version: u64) -> Vec<u8> 
 /// Builds the exclusive end of the data rows of one version.
 #[must_use]
 pub(crate) fn chunk_end(org_id: OrgId, phys: PhysDb, version: u64) -> Vec<u8> {
-  let mut out = db_prefix(org_id, phys);
-  out.push(VERSION_TAG);
-  out.extend_from_slice(&version_key_byte(version).to_be_bytes());
-  out.push(DATA_END_TAG);
-  out
+  valkey_sub_end(phys.to_head(org_id), version, SubTag::Data.tag())
 }
 
 /// Inclusive start and exclusive end of the `G` family of one version.
 #[must_use]
 pub fn group_range(org_id: OrgId, phys: PhysDb, version: u64) -> ByteRange {
-  let begin = sub_key(org_id, phys, version, SubTag::Group, b"");
-  let mut end = begin.clone();
-  end.pop();
-  end.push(SubTag::Group.tag() + 1);
-  (begin, end)
+  let head = phys.to_head(org_id);
+  (
+    valkey_sub_prefix(head, version, SubTag::Group.tag()),
+    valkey_sub_end(head, version, SubTag::Group.tag()),
+  )
 }
 
 /// Maps a logical counter key onto one of the 64 shards.
@@ -692,11 +614,7 @@ pub fn set_index_member_end(org_id: OrgId, phys: PhysDb, version: u64) -> Vec<u8
 /// Builds the exclusive end of the `I` secondary index family of one version.
 #[must_use]
 pub fn index_end(org_id: OrgId, phys: PhysDb, version: u64) -> Vec<u8> {
-  let mut out = db_prefix(org_id, phys);
-  out.push(VERSION_TAG);
-  out.extend_from_slice(&version_key_byte(version).to_be_bytes());
-  out.push(INDEX_END_TAG);
-  out
+  valkey_sub_end(phys.to_head(org_id), version, SubTag::Index.tag())
 }
 
 /// Builds the exclusive end of the set sampling index of one version.
@@ -710,6 +628,7 @@ pub fn set_index_end(org_id: OrgId, phys: PhysDb, version: u64) -> Vec<u8> {
 pub fn gc_queue_prefix(org_id: OrgId, phys: PhysDb) -> Vec<u8> {
   let head = OrgDbHead {
     org_id: U64::new(org_id.get()),
+    org_gen: U64::new(phys.org_gen()),
     space: phys.space().tag(),
     db_id: U64::new(phys.id()),
   };
@@ -719,12 +638,11 @@ pub fn gc_queue_prefix(org_id: OrgId, phys: PhysDb) -> Vec<u8> {
   out
 }
 
-/// Builds the exclusive end of one org/physical-database GC queue.
+/// Builds the strict exclusive end of one org/physical-database GC queue.
 #[must_use]
 pub fn gc_queue_end(org_id: OrgId, phys: PhysDb) -> Vec<u8> {
-  let mut out = gc_queue_prefix(org_id, phys);
-  out.extend_from_slice(&[0xFF; 10]);
-  out
+  let prefix = gc_queue_prefix(org_id, phys);
+  strinc(&prefix).unwrap_or_else(|| SYS_VALKEY_GC_END.to_vec())
 }
 
 /// Decoded `(org, physical database, version)` of one GC queue key.
@@ -736,19 +654,17 @@ pub fn parse_gc_key(raw: &[u8]) -> Option<(OrgId, PhysDb, u64)> {
   let phys = match space {
     DbSpace::Identity => PhysDb::identity(tail.db_id.get()),
     DbSpace::Rotation => PhysDb::rotation(tail.db_id.get()),
-  };
+  }
+  .with_gen(tail.org_gen.get());
   Some((OrgId::new(tail.org_id.get()), phys, tail.version.get()))
 }
 
 /// Builds one lazy GC queue key.
-///
-/// The key is the time-ordered index of the queue: `enqueued_ts` is the full
-/// 64-bit start TSO observed when the discarding transaction began, and the
-/// version keeps one task per discarded container unique.
 #[must_use]
 pub fn gc_key(org_id: OrgId, phys: PhysDb, enqueued_ts: u64, version: u64) -> Vec<u8> {
   let tail = GcKeyTail {
     org_id: U64::new(org_id.get()),
+    org_gen: U64::new(phys.org_gen()),
     space: phys.space().tag(),
     db_id: U64::new(phys.id()),
     enqueued_ts: U64::new(enqueued_ts),

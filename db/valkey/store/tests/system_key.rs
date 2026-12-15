@@ -357,10 +357,14 @@ fn org_ranges_use_the_fixed_heads() {
   let max = OrgId::new(u64::MAX);
   assert_eq!(db_map_org_range(max).1, SYS_VALKEY_DB_MAP_END.to_vec());
   assert_eq!(gc_org_range(max).1, SYS_VALKEY_GC_END.to_vec());
-  // The queue end carries the one-byte physical space marker.
-  let end = gc_queue_end(org_id, PhysDb::rotation(9));
+  // The queue end carries the org generation and the one-byte physical space marker.
+  let end = gc_queue_end(org_id, PhysDb::rotation(9).with_gen(4));
   assert_eq!(end[..SYS_VALKEY_GC.len()], *SYS_VALKEY_GC);
-  assert_eq!(end[SYS_VALKEY_GC.len() + 8], 1);
+  assert_eq!(
+    &end[SYS_VALKEY_GC.len() + 8..SYS_VALKEY_GC.len() + 16],
+    &4_u64.to_be_bytes()
+  );
+  assert_eq!(end[SYS_VALKEY_GC.len() + 16], 1);
 }
 
 #[test]
