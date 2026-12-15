@@ -1,6 +1,6 @@
 [package]
 name = "anydb_tenant"
-version = "0.1.1"
+version = "0.1.2"
 description = "Multi-tenant sys-plane metadata, multi-protocol credentials and O(1) login/cap plane"
 keywords = [
   "anydb",

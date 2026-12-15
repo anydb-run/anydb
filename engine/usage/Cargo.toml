@@ -1,11 +1,10 @@
 [package]
 name = "anydb_usage"
+version = "0.1.1"
 description = "Real-time per-engine, per-tenant, per-database and per-role usage accounting"
 keywords = ["anydb", "billing", "usage", "multi-tenant", "thread-per-core"]
 categories = ["database"]
 
-[package.version]
-workspace = true
 
 [package.edition]
 workspace = true
