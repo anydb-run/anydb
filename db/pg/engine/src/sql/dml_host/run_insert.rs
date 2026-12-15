@@ -305,7 +305,19 @@ async fn run_insert<B: KvClient>(
     exec = exec.with_auto_id(auto_id);
   }
   let mut exec_ctx = exec_context(bridge, ctx.sys_host.as_ref());
-  let row_li = Box::pin(pull_exec(&mut exec, &mut host, &mut exec_ctx)).await?;
+  let mut row_li = Vec::new();
+  while let Some(chunk) = Box::pin(exec.next_chunk_with_host(&mut exec_ctx, &mut host))
+    .await
+    .map_err(exec_diag)?
+  {
+    for row_idx in 0..chunk.row_len() {
+      let mut row = Vec::with_capacity(chunk.col_len());
+      for col_idx in 0..chunk.col_len() {
+        row.push(chunk.owned(row_idx, col_idx).unwrap_or(OwnedDatum::Null));
+      }
+      row_li.push(row);
+    }
+  }
   let affected_cnt = exec
     .inserted_cnt()
     .saturating_add(exec.updated_cnt())

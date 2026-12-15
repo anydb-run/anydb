@@ -94,10 +94,7 @@ impl<B: KvClient> InsertExec<B> {
               if column.is_some_and(|meta| meta.attgenerated != GeneratedKind::None) {
                 return InsertColSource::Generated;
               }
-              InsertColSource::Default(
-                *col,
-                column.and_then(|meta| meta.default_val.clone()),
-              )
+              InsertColSource::Default(*col, column.and_then(|meta| meta.default_val.clone()))
             },
             InsertColSource::Supplied,
           )
@@ -268,7 +265,6 @@ impl<B: KvClient> InsertExec<B> {
       let source_li = collect_work_mem_async(&mut self.input, ctx, ctx.work_mem).await?;
       self.source_li = Some(source_li);
     }
-    let cur_xid = self.cur_xid;
     let source_len = self.source_li.as_ref().map_or(0, Vec::len);
     // A multi-row statement may repeat a constrained value within one command,
     // so it keeps the batched remote probe that reports the first collision.
@@ -276,6 +272,22 @@ impl<B: KvClient> InsertExec<B> {
     let mut out = Vec::new();
     while self.source_cursor < source_len {
       ctx.checkpoint().await?;
+      let remaining = source_len.saturating_sub(self.source_cursor);
+      if remaining > 1
+        && self.conflict.is_none()
+        && !self.uncompiled_unique
+        && self.auto_id.is_none()
+        && self.nextval_slot_li.is_empty()
+        && !self.has_text_default()
+        && !host.has_before_insert_trigger()
+        && self.run_insert_batch(ctx, host, &mut out).await?
+      {
+        self.returning_row_li.append(&mut out);
+        if self.pending_returning_row() >= DEFAULT_CHUNK_ROW_CNT {
+          return self.take_returning_batch();
+        }
+        continue;
+      }
       let source_li = self
         .source_li
         .as_mut()
@@ -461,111 +473,20 @@ impl<B: KvClient> InsertExec<B> {
         }
         continue;
       }
-      if let Some(corr) = &mut self.correlated {
-        corr.refresh(ctx, &full_row).await?;
-      }
-      let view = (self.store.as_ref(), self.cfg.table_col_li.as_slice());
-      if !host
-        .validate_check_constraint_li(DmlEvent::Insert, &full_row, view)
-        .await?
-      {
-        return Err(Error::Invalid("check constraint violated"));
-      }
-      host.validate_row(&self.cfg.table_col_li, &full_row)?;
-      if let Some(check) = &self.check
-        && !eval_pred_row(ctx, check, &full_row).await?
-      {
-        return Err(Error::PolicyViolation);
-      }
-      let (store, target_proj, target_pk) = match &routed {
-        Some(target) => (
-          &target.store,
-          target.projection.as_slice(),
-          remap_pk_col_li(
-            &self.cfg.table_col_li,
-            &target.projection,
-            &self.cfg.pk_col_li,
-          ),
-        ),
-        None => (
-          self.store.as_ref(),
-          self.cfg.table_col_li.as_slice(),
-          self.cfg.pk_col_li.clone(),
-        ),
-      };
-      // A `BEFORE` rewrite, generated column or deferred default must reach
-      // the store payload, and a routed child receives its own column ids.
-      value_li = target_proj
-        .iter()
-        .copied()
-        .zip(full_row.iter().cloned())
-        .collect();
-      host
-        .validate_fk(DmlEvent::Insert, None, &full_row, view)
-        .await?;
-      let handle = host.resolve_handle(store, target_proj, &full_row, &target_pk)?;
-      let inserted = {
-        let mut txn = ctx.race(self.txn.lock()).await?;
-        if let Some(target) = &routed {
-          txn.set_schema_fence(target.fence);
-        }
-        store.insert(&mut txn, &handle, &value_li)
-      };
-      if let Err(err) = inserted {
-        if let Some(id) = allocated
-          && let Some(auto_id) = &self.auto_id
-        {
-          auto_id.cache.try_rollback_last(auto_id.key, id);
-        }
-        return Err(Error::from(err));
-      }
-      self.written.insert(store.row_key(&handle));
-      // Secondary indexes are maintained only after the storage write
-      // succeeds, so a rejected insert never pollutes index state. A routed
-      // child observes its physical full-projection order.
-      let index_row;
-      let hook_row: &[OwnedDatum] = if routed.is_some() {
-        index_row = project_into(&store.full_projection(), target_proj, &full_row, store);
-        &index_row
-      } else {
-        &full_row
-      };
-      host
-        .maintain_custom_index(
-          DmlEvent::Insert,
-          IndexHandle::new(&handle),
-          store,
-          None,
-          hook_row,
+      self
+        .apply_insert_row(
+          host,
+          ctx,
+          ApplyInsertReq {
+            full_row: &full_row,
+            routed: routed.as_ref(),
+            pre_handle: None,
+            allocated,
+          },
+          &mut out,
         )
         .await?;
-      host
-        .capture_transition_row(DmlEvent::Insert, None, &full_row, view)
-        .await?;
-      self.inserted_cnt = self.inserted_cnt.saturating_add(1);
-      if self.first_inserted_auto.is_none() {
-        self.first_inserted_auto = allocated;
-      }
-      host
-        .after_row(DmlEvent::Insert, None, &full_row, view)
-        .await?;
-      if self.returning.is_some() {
-        // The inserted row is exactly `full_row`; re-reading it would add a
-        // round trip without observing any other value.
-        let old_row = vec![OwnedDatum::Null; full_row.len()];
-        self
-          .push_returning(
-            &mut out,
-            &old_row,
-            &full_row,
-            ReturningSys {
-              table_oid: store.meta().pg_oid,
-              xmin: cur_xid,
-              xmax: 0,
-            },
-            ctx,
-          )
-          .await?;
+      if !out.is_empty() {
         self.returning_row_li.append(&mut out);
         if self.pending_returning_row() >= DEFAULT_CHUNK_ROW_CNT {
           return self.take_returning_batch();
@@ -716,6 +637,8 @@ impl<B: KvClient> InsertExec<B> {
     .await
   }
 }
+
+include!("insert_batch.rs");
 
 impl<B: KvClient> ExecutorMeta for InsertExec<B> {
   fn name(&self) -> &'static str {

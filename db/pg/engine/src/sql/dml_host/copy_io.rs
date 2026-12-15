@@ -383,6 +383,10 @@ pub(crate) async fn run_copy_from<B: KvClient>(
     exec = exec.with_auto_id(auto_id);
   }
   let mut exec_ctx = exec_context(bridge, None);
-  Box::pin(pull_exec(&mut exec, &mut host, &mut exec_ctx)).await?;
+  while Box::pin(exec.next_chunk_with_host(&mut exec_ctx, &mut host))
+    .await
+    .map_err(exec_diag)?
+    .is_some()
+  {}
   Ok(exec.inserted_cnt().max(host.affected_cnt()) as u64)
 }
