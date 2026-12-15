@@ -18,6 +18,9 @@ pub enum RegionRecovery {
   DataNotReady,
   /// The error carries no recovery data and the entry was evicted.
   Invalidated,
+  /// The store rejected the request under load or flow control while the
+  /// cached route stays valid; the entry must not be evicted or refreshed.
+  Overloaded,
   /// Any other region error.
   Unrecovered,
 }
@@ -25,8 +28,9 @@ pub enum RegionRecovery {
 /// Applies one TiKV region error to the routing cache.
 ///
 /// `NotLeader` and `EpochNotMatch` carry everything needed to update the cache
-/// inline, so recovery costs zero PD RPCs; only an error without recovery data
-/// evicts the stale interval.
+/// inline, so recovery costs zero PD RPCs; only a topology error without
+/// recovery data evicts the stale interval, while store-side overload and
+/// readiness rejections keep the cached route intact.
 pub fn recover_region_error(
   cache: &mut LocalRegionCache,
   meta: &RegionMeta,
@@ -93,6 +97,15 @@ pub fn recover_region_error(
     RegionRecovery::BucketChanged
   } else if error.data_is_not_ready.is_some() {
     RegionRecovery::DataNotReady
+  } else if error.server_is_busy.is_some()
+    || error.max_timestamp_not_synced.is_some()
+    || error.read_index_not_ready.is_some()
+    || error.disk_full.is_some()
+  {
+    // Store-side backpressure and readiness signals prove nothing about the
+    // region mapping. Evicting the healthy route would force a PD refresh on
+    // every overloaded reply and multiply load during a busy period.
+    RegionRecovery::Overloaded
   } else if error.region_not_found.is_some()
     || error.key_not_in_region.is_some()
     || error.store_not_match.is_some()

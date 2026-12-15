@@ -28,7 +28,7 @@ use std::{
   time::Instant,
 };
 
-use anydb_base::{AdaptiveWindow, KeyspaceId, KeyspaceSlot, TimeoutBudget};
+use anydb_base::{AdaptiveWindow, FlowError, KeyspaceId, KeyspaceSlot, TimeoutBudget};
 use anydb_grpc::{GrpcChannel, H2Cfg, sched::OLTP_GROUP};
 use anydb_kv_proto::{errorpb, kvrpcpb};
 use hio::sync::{AbortSource, AbortToken};
@@ -597,6 +597,9 @@ impl TiKvClient {
     }
     match recover_region_error(&mut self.transport.cache().borrow_mut(), meta, error) {
       RegionRecovery::DataNotReady => KvError::DataNotReady,
+      // Overload rejection keeps the route intact and is not a topology
+      // failure, so outer regroup loops must not replay it as a stale region.
+      RegionRecovery::Overloaded => KvError::Flow(FlowError::RetryExhausted),
       RegionRecovery::LeaderChanged => KvError::RegionError("region leader changed"),
       RegionRecovery::EpochChanged => KvError::RegionError("region epoch changed"),
       RegionRecovery::BucketChanged => KvError::RegionError("region bucket version changed"),
