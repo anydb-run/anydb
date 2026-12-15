@@ -62,6 +62,7 @@ pub const fn is_cas_conflict(error: &KvError) -> bool {
   matches!(
     error,
     KvError::Conflict
+      | KvError::WriteConflict { .. }
       | KvError::KeyLocked(_)
       | KvError::Deadlock
       // A failed `NotExist` assertion means a concurrent CAS already created

@@ -106,6 +106,8 @@ pub struct Directory {
   open_table: Rc<Cell<u64>>,
   /// Table lock requests granted without waiting, shared with clones.
   lock_immediate: Rc<Cell<u64>>,
+  /// Engine-wide `lower_case_table_names` mode used for database names.
+  lower_case_table_names: u8,
 }
 
 impl Directory {
@@ -125,11 +127,6 @@ impl Directory {
   pub(super) fn table_li_mut(&mut self) -> &mut Vec<TableSnapshot> {
     self.invalidate_lookup();
     Rc::make_mut(&mut self.table_li)
-  }
-
-  /// Mutable schema rows paired with the resident databases.
-  pub(super) fn schema_li_mut(&mut self) -> &mut Vec<SchemaMeta> {
-    Rc::make_mut(&mut self.schema_li)
   }
 
   /// Mutable auto-increment columns paired with the table rows.
@@ -201,20 +198,30 @@ impl Directory {
     self.table_li.as_slice()
   }
 
+  /// Sets the `lower_case_table_names` normalization mode for database lookups.
+  pub(crate) fn set_lower_case_table_names(&mut self, mode: u8) {
+    if self.lower_case_table_names != mode {
+      self.lower_case_table_names = mode;
+      self.invalidate_lookup();
+    }
+  }
+
   /// Looks up one database of `tenant_id` by name.
   pub fn database(&self, tenant_id: TenantId, name: &str) -> Option<&DatabaseMeta> {
-    let key = NameHashKey::new(tenant_id.get(), name);
+    let normalized = normalize_db_name_with_mode(name, self.lower_case_table_names);
+    let key = NameHashKey::new(tenant_id.get(), normalized.as_ref());
     if let Some(index) = self.lookup.db_by_name.get(&key)
       && let Some((tenant, meta)) = self.db_li.get(index as usize)
       && *tenant == tenant_id
-      && meta.name.as_str() == name
+      && normalize_db_name_with_mode(meta.name.as_str(), self.lower_case_table_names) == normalized
     {
       return Some(meta);
     }
-    let found = self
-      .db_li
-      .iter()
-      .position(|(tenant, meta)| *tenant == tenant_id && meta.name.as_str() == name);
+    let found = self.db_li.iter().position(|(tenant, meta)| {
+      *tenant == tenant_id
+        && normalize_db_name_with_mode(meta.name.as_str(), self.lower_case_table_names)
+          == normalized
+    });
     if let Some(index) = found {
       self.lookup.db_by_name.insert(key, index as u32);
       return self.db_li.get(index).map(|(_, meta)| meta);
@@ -327,30 +334,38 @@ impl Directory {
       .map(|(view, raw)| (view, raw.as_str()))
   }
 
-  /// Adds one catalog database row and its implicit schema when absent.
+  /// Adds or refreshes one catalog database row and its implicit schema.
   pub(super) fn ingest_database(&mut self, tenant_id: TenantId, meta: DatabaseMeta) {
     self.invalidate_lookup();
     let db_id = meta.db_id;
     let schema_id = SchemaId::new(db_id.get());
-    if !self
-      .db_li
-      .iter()
-      .any(|(tenant, held)| *tenant == tenant_id && held.db_id == db_id)
+    if let Some((_, held)) = Rc::make_mut(&mut self.db_li)
+      .iter_mut()
+      .find(|(tenant, held)| *tenant == tenant_id && held.db_id == db_id)
     {
+      *held = meta.clone();
+    } else {
       Rc::make_mut(&mut self.db_li).push((tenant_id, meta.clone()));
     }
-    if !self
-      .schema_li
-      .iter()
-      .any(|schema| schema.schema_id == schema_id)
+    if let Some(schema) = Rc::make_mut(&mut self.schema_li)
+      .iter_mut()
+      .find(|schema| schema.schema_id == schema_id)
     {
+      schema.name = meta.name;
+      schema.owner_role_id = meta.owner_role_id;
+    } else {
       Rc::make_mut(&mut self.schema_li).push(SchemaMeta {
         schema_id,
         db_id,
-        name: meta.name.clone(),
+        name: meta.name,
         owner_role_id: meta.owner_role_id,
       });
     }
+  }
+
+  /// Updates one resident database descriptor after a catalog rename.
+  pub(super) fn rename_database(&mut self, tenant_id: TenantId, meta: DatabaseMeta) {
+    self.ingest_database(tenant_id, meta);
   }
 
   /// Adds one catalog table row when absent.

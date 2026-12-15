@@ -74,12 +74,16 @@ impl TenantCatalog {
 
   /// Records one database under its tenant.
   pub fn insert_database(&mut self, tenant_id: TenantId, name: &str, db_id: DatabaseId) {
+    if let Some(prev) = self
+      .db_name
+      .insert((tenant_id, db_id), LocalHipStr::from(name))
+      && prev.as_str() != name
+    {
+      self.db_by_name.remove(&(tenant_id, prev));
+    }
     self
       .db_by_name
       .insert((tenant_id, LocalHipStr::from(name)), db_id);
-    self
-      .db_name
-      .insert((tenant_id, db_id), LocalHipStr::from(name));
     if self.schema(tenant_id, db_id, "public").is_none() {
       self.insert_schema(
         tenant_id,

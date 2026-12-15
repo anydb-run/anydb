@@ -432,7 +432,7 @@ pub(crate) async fn try_exec_ddl<B: KvClient>(
         }
         AlterObject::Database(def) => {
           let name = node_list_name(arena, def.name)?;
-          pinned(|| exec_alter_database(engine, auth, &name, sql, budget)).await?;
+          pinned(|| exec_alter_database(&ctx, def, &name)).await?;
           Some(String::from("ALTER DATABASE"))
         }
         AlterObject::Role(def) => {
