@@ -3,7 +3,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 export VALKEY_SERVER="$(command -v "${VALKEY_SERVER:-valkey-server}")"
 : "${VALKEY_SERVER:?Set VALKEY_SERVER to the valkey-server executable}"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
+root_target="${CARGO_TARGET_DIR:-}"
+export CARGO_TARGET_DIR="${root_target:-$PWD/target}"
 cargo nextest run --all-features
 cargo build -p anydb-admin
 bin="$CARGO_TARGET_DIR/debug/anydb-admin"
@@ -67,4 +68,17 @@ rows=$(bill_cli usage 42 202612)
 [[ $rows == *'"pg:1"'* && $rows == *'"valkey:1"'* ]]
 if bill_cli publish 42 202612 pg 1 "$dir/pg.json" 2>/dev/null; then
   exit 1
+fi
+
+# Optional cross-workspace test against the same disposable metadata server.
+if [[ ${1:-} == --policy ]]; then
+  ANYDB_ADMIN_PASSWORD=fixture group_cli set-group free 11
+  [[ $(group_cli add 42 7 paid) == true ]]
+  export ANYDB_POLICY_SOCKET="$dir/group.sock" ANYDB_POLICY_PASSWORD=local-policy
+  unset ANYDB_READER_PASSWORD ANYDB_PUBLISHER_PASSWORD
+  if [[ -z $root_target ]]; then
+    unset CARGO_TARGET_DIR
+  fi
+  cd ../..
+  cargo nextest run --all-features -p anydb_srv --test policy_live --run-ignored only
 fi

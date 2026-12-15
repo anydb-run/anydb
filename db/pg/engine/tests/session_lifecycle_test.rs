@@ -178,3 +178,31 @@ fn embedded_usage_collection_and_hosted_limits_are_independent() -> TestResult {
     Ok(())
   }))
 }
+
+#[test]
+fn unavailable_group_policy_rolls_back_open_transaction() -> TestResult {
+  use std::time::Duration;
+
+  use anydb_base::cpu::GroupCache;
+
+  MockRuntime::new()?.block_on(Box::pin(async {
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
+    let mut session = instance.session()?;
+    sql(session.execute("BEGIN").await)?;
+    assert_eq!(session.txn_status(), TransactionStatus::InTransaction);
+    let (cache, queue) = GroupCache::channel(Duration::from_secs(5));
+    instance.engine().cpu_policy().attach(cache);
+    drop(queue);
+    let err = session
+      .execute("SELECT 1")
+      .await
+      .err()
+      .ok_or("expected policy outage")?;
+    assert!(
+      err.message.contains("CPU group policy unavailable"),
+      "{err:?}"
+    );
+    assert_eq!(session.txn_status(), TransactionStatus::Idle);
+    Ok(())
+  }))
+}

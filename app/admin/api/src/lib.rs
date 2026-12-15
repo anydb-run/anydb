@@ -5,7 +5,8 @@ pub mod usage;
 
 use std::path::Path;
 
-use hivk::{AclExec, AclSelector, AclUserSpec, Client, Conf, Exec};
+pub use hivk::Conf;
+use hivk::{AclExec, AclSelector, AclUserSpec, Client, Exec};
 use itoa::Buffer;
 use sha2::{Digest, Sha256};
 
@@ -37,14 +38,7 @@ impl PolicyReader {
 
   /// Unbound logins resolve only the configured default, never a numeric role ID.
   pub async fn cpu_ms(&self, owner: Option<(u64, u64)>) -> Result<u32> {
-    let tenant = Tenant {
-      client: self.client.clone(),
-      id: owner.map_or(0, |(id, _)| id),
-    };
-    match owner {
-      Some((_, user)) => tenant.user_cpu_ms(user).await,
-      None => tenant.group_cpu_ms(group::FREE).await,
-    }
+    group::read_policy(&self.client, owner).await
   }
 }
 
@@ -96,7 +90,7 @@ impl Admin {
       .key("cpu:tenant:*")
       .key("cpu:user:*")
       .allow_cmd("hget")
-      .allow_cmd("hmget")
+      .allow_cmd("eval_ro")
       .allow_cmd("sinter");
     self.install(String::from(POLICY_LOGIN), spec).await
   }

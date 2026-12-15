@@ -279,3 +279,45 @@ async fn resync_baseline_rejects_every_parked_session_after_one_reload() {
     "a parked session of a password-only change must not resume"
   );
 }
+
+#[hio::test]
+async fn runtime_acl_reload_preserves_only_the_matching_valkey_user() {
+  use anydb_base::{EngineKind, UserId};
+
+  let cluster = cluster::new_cluster();
+  let writer = cluster::attach(&cluster, Rc::new(snapshot::auth(&[])), "valkey");
+  let mut admin = session(71);
+  assert_eq!(
+    run_async(&writer, &mut admin, &["AUTH", "alice@acme", "secret"]).await,
+    b"+OK\r\n"
+  );
+  assert_eq!(
+    run_async(
+      &writer,
+      &mut admin,
+      &["ACL", "SETUSER", "service", "on", ">pw", "+@all", "~*"]
+    )
+    .await,
+    b"+OK\r\n"
+  );
+  let record = writer.auth().get_user("acme", "service").unwrap().unwrap();
+  let mut snap = snapshot::snapshot(&[]);
+  let mut vk = snap.role_li[0].clone();
+  vk.role_id = record.role_id;
+  vk.name = record.name;
+  vk.user_id = Some(UserId::new(200));
+  let mut pg = vk.clone();
+  pg.engine = EngineKind::Pg;
+  pg.user_id = Some(UserId::new(100));
+  snap.role_li.extend([pg, vk]);
+  let auth = snapshot::auth_plane(8);
+  auth.install_snapshot(snap).unwrap();
+  let peer = cluster::attach(&cluster, Rc::new(auth), "valkey");
+  peer.cdc_handle().mark_resync();
+  let mut login = session(72);
+  assert_eq!(
+    run_async(&peer, &mut login, &["AUTH", "service@acme", "pw"]).await,
+    b"+OK\r\n"
+  );
+  assert_eq!(login.identity.unwrap().user_id, Some(UserId::new(200)));
+}

@@ -301,8 +301,8 @@ pub(super) fn runtime_tenant_role(
 
 /// Inserts or replaces one role row inside a snapshot.
 pub(super) fn upsert_snapshot_role(snapshot: &mut TenantSnapshot, role: TenantRole) {
-  snapshot
-    .role_li
-    .retain(|current| current.role_id != role.role_id && current.name != role.name);
+  snapshot.role_li.retain(|current| {
+    current.engine != role.engine || (current.role_id != role.role_id && current.name != role.name)
+  });
   snapshot.role_li.push(role);
 }

@@ -207,23 +207,42 @@ fn policy_cache_coalesces_requests_and_keeps_legacy_logins_separate() {
 }
 
 #[test]
-fn expired_group_cannot_survive_a_failed_refresh() {
+fn active_group_refreshes_once_and_never_reuses_expired_permissions() {
   use std::time::Duration;
 
   use anydb_base::{UserId, cpu::GroupCache};
-  let (cache, mut queue) = GroupCache::channel(Duration::ZERO);
+  let ttl = Duration::from_secs(60);
+  let (cache, mut queue) = GroupCache::channel(ttl);
   let policy = GroupPolicy::default();
   policy.attach(cache);
   let mut cx = Context::from_waker(Waker::noop());
-  for limit in [NonZeroU32::new(30_000), None, NonZeroU32::new(10)] {
-    let mut task = pin!(policy.resolve(TenantId::new(1), RoleId::new(2), Some(UserId::new(3))));
-    assert!(task.as_mut().poll(&mut cx).is_pending());
-    queue.try_recv().unwrap().complete(limit);
-    let result = ready(task);
-    if limit.is_some() {
-      assert_eq!(result.unwrap(), limit);
-    } else {
-      assert!(result.is_err());
-    }
-  }
+  let resolve = || policy.resolve(TenantId::new(1), RoleId::new(2), Some(UserId::new(3)));
+  let mut first = pin!(resolve());
+  assert!(first.as_mut().poll(&mut cx).is_pending());
+  let paid = NonZeroU32::new(30_000);
+  let mut read = queue.try_recv().unwrap();
+  read.started -= ttl / 2;
+  read.complete(paid);
+  assert_eq!(ready(first).unwrap(), paid);
+  assert_eq!(ready(resolve()).unwrap(), paid);
+  assert_eq!(ready(resolve()).unwrap(), paid);
+  let refresh = queue.try_recv().unwrap();
+  assert!(queue.try_recv().is_err());
+  refresh.complete(None);
+  assert!(ready(resolve()).is_err());
+
+  // A policy can expire while the caller is waiting to be scheduled.
+  let (cache, mut queue) = GroupCache::channel(ttl);
+  policy.attach(cache);
+  let mut task = pin!(resolve());
+  assert!(task.as_mut().poll(&mut cx).is_pending());
+  let mut stale = queue.try_recv().unwrap();
+  stale.started -= ttl;
+  stale.complete(paid);
+  assert!(ready(task).is_err());
+  let mut retry = pin!(resolve());
+  assert!(retry.as_mut().poll(&mut cx).is_pending());
+  let free = NonZeroU32::new(10);
+  queue.try_recv().unwrap().complete(free);
+  assert_eq!(ready(retry).unwrap(), free);
 }

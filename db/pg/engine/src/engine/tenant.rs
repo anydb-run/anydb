@@ -1,5 +1,7 @@
 //! Tenant, role, database and usage administration.
 
+use anydb_base::UserId;
+
 use super::*;
 use crate::repl::EmbedReplSlotView;
 
@@ -363,6 +365,27 @@ impl<B: KvClient> EngineCtx<B> {
     self.invalidate_tenant_plane_li(TenantInvalidation::tenant(meta.tenant_id, commit_ts));
     self.forward_tenant_invalidation(meta.tenant_id);
     Ok(())
+  }
+
+  /// Bind a login after the management caller has authorized this tenant.
+  /// Existing sessions keep their original identity until reauthentication.
+  pub async fn bind_user(
+    &self,
+    tenant: TenantId,
+    login: (EngineKind, RoleId),
+    source: Option<(EngineKind, RoleId)>,
+    budget: TimeoutBudget,
+  ) -> Result<UserId> {
+    let (owner, commit) = self
+      .tenant_store()?
+      .bind_user(tenant, login, source, budget)
+      .await?;
+    if let Some(ts) = commit {
+      self.invalidate_sys_tenant_cache(tenant);
+      self.invalidate_tenant_plane_li(TenantInvalidation::tenant(tenant, ts));
+      self.forward_tenant_invalidation(tenant);
+    }
+    Ok(owner)
   }
 
   /// Replaces one role row and moves its name index on rename.

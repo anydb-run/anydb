@@ -1,4 +1,4 @@
-use hivk::Exec;
+use hivk::{Client, Cmd, Exec};
 use itoa::Buffer;
 
 use crate::{
@@ -21,6 +21,47 @@ pub(crate) fn user_prefix(id: u64) -> String {
 
 fn user_key(id: u64, user: u64) -> String {
   user_prefix(id) + Buffer::new().format(user)
+}
+
+// Read grants, selections and limits in one snapshot, even during revocation.
+// Return raw strings to enforce the same integer rules as a direct HGET.
+const POLICY: &str = r"
+local names = redis.call('SINTER', KEYS[2], KEYS[3])
+if #names == 0 then names = {ARGV[1]} end
+local limits = {}
+for i, name in ipairs(names) do
+  limits[i] = redis.call('HGET', KEYS[1], name)
+end
+return limits
+";
+
+pub(super) async fn read_policy(client: &Client, owner: Option<(u64, u64)>) -> Result<u32> {
+  let Some((tenant, user)) = owner else {
+    return max_limit([client.hget::<u32>(GROUP, FREE).await?]);
+  };
+  let cmd = Cmd::new("EVAL_RO")
+    .arg(POLICY)
+    .arg(3)
+    .key(GROUP)
+    .key(grant_key(tenant))
+    .key(user_key(tenant, user))
+    .arg(FREE);
+  max_limit(client.exec::<Vec<Option<u32>>>(cmd).await?)
+}
+
+fn max_limit(values: impl IntoIterator<Item = Option<u32>>) -> Result<u32> {
+  let mut max = 0;
+  for value in values {
+    let ms = value.ok_or(Error::Group)?;
+    if ms == 0 {
+      return Err(Error::Budget);
+    }
+    max = max.max(ms);
+  }
+  if max == 0 {
+    return Err(Error::Group);
+  }
+  Ok(max)
 }
 
 impl Admin {
@@ -56,15 +97,7 @@ impl Admin {
 
 impl Tenant {
   pub async fn group_cpu_ms(&self, name: &str) -> Result<u32> {
-    let ms = self
-      .client
-      .hget::<u32>(GROUP, name)
-      .await?
-      .ok_or(Error::Group)?;
-    if ms == 0 {
-      return Err(Error::Budget);
-    }
-    Ok(ms)
+    max_limit([self.client.hget::<u32>(GROUP, name).await?])
   }
 
   pub async fn group_li(&self) -> Result<Vec<String>> {
@@ -98,14 +131,6 @@ impl Tenant {
     if group_li.is_empty() {
       return self.group_cpu_ms(FREE).await;
     }
-    let mut max = 0;
-    for ms in self.client.hmget::<u32, _>(GROUP, &group_li).await? {
-      let ms = ms.ok_or(Error::Group)?;
-      if ms == 0 {
-        return Err(Error::Budget);
-      }
-      max = max.max(ms);
-    }
-    Ok(max)
+    max_limit(self.client.hmget::<u32, _>(GROUP, &group_li).await?)
   }
 }
