@@ -1,7 +1,11 @@
 //! Region retry matrix, per-region prewrite/commit attempts and attempt
 //! accounting shared by the write paths.
 
-use std::{cell::RefCell, time::Instant};
+use std::{
+  cell::{Cell, RefCell},
+  rc::Rc,
+  time::Instant,
+};
 
 use anydb_base::TimeoutBudget;
 use anydb_kv_proto::{kvrpcpb, tikvpb};
@@ -88,6 +92,43 @@ pub(super) struct PrewriteShared {
   pub(super) has_assertion: bool,
   /// Caller request.
   pub(super) req: PrewriteReq,
+}
+
+/// Failure of one per-region transactional write RPC.
+///
+/// Separates a reroutable region/split error from an undetermined write or
+/// non-retryable failure so an unverified write is never replayed via regroup.
+pub(super) enum WriteRegionError {
+  /// Stale region or split that may regroup and retry.
+  Regroup(KvError),
+  /// Non-replayable failure or undetermined outcome.
+  Fatal(KvError),
+}
+
+impl WriteRegionError {
+  /// Classifies a `kv_retry` error into regroupable vs fatal.
+  #[inline]
+  pub(super) fn from_kv(error: KvError) -> Self {
+    if matches!(error, KvError::RegionError(_)) {
+      Self::Regroup(error)
+    } else {
+      Self::Fatal(error)
+    }
+  }
+
+  /// Extracts the underlying [`KvError`].
+  #[inline]
+  pub(super) fn into_kv(self) -> KvError {
+    match self {
+      Self::Regroup(err) | Self::Fatal(err) => err,
+    }
+  }
+
+  /// Whether this failure may trigger outer regrouping.
+  #[inline]
+  pub(super) const fn is_regroup(&self) -> bool {
+    matches!(self, Self::Regroup(_))
+  }
 }
 
 /// Outcome of one per-region prewrite.
@@ -198,13 +239,13 @@ impl TiKvClient {
   pub(super) fn should_retry_prewrite(
     &self,
     out: &PrewriteResp,
-    error: &KvError,
+    error: &WriteRegionError,
     regrouped: &mut u32,
   ) -> bool {
     if out.one_pc_commit_ts != 0 {
       return false;
     }
-    if matches!(error, KvError::RegionError(_)) && *regrouped < REGION_REGROUP_MAX {
+    if error.is_regroup() && *regrouped < REGION_REGROUP_MAX {
       *regrouped = regrouped.saturating_add(1);
       return true;
     }
@@ -218,7 +259,7 @@ impl TiKvClient {
     mutation_li: Vec<kvrpcpb::Mutation>,
     ctx: &PrewriteShared,
     try_one_pc: bool,
-  ) -> KvResult<PrewriteRegionOutcome> {
+  ) -> Result<PrewriteRegionOutcome, WriteRegionError> {
     let req = &ctx.req;
     let region_byte_cnt: usize = mutation_li
       .iter()
@@ -297,7 +338,8 @@ impl TiKvClient {
           pick_prewrite,
           &lock_cache,
         )
-        .await?;
+        .await
+        .map_err(WriteRegionError::from_kv)?;
       if let Some(error) = resp.region_error {
         if error.undetermined_result.is_some() {
           let status = match self
@@ -308,17 +350,19 @@ impl TiKvClient {
             // A primary with no lock and no commit record is uncommitted; the
             // prewrite must surface as a conflict, never a region error.
             Err(KvError::TxnNotFound | KvError::TxnLockNotFound) => {
-              return Err(KvError::Conflict);
+              return Err(WriteRegionError::Fatal(KvError::Conflict));
             }
-            Err(error) => return Err(error),
+            // Primary verification failed (e.g. region error or timeout):
+            // keep it fatal so the caller never regroups/replays blindly.
+            Err(error) => return Err(WriteRegionError::Fatal(error)),
           };
           if status.commit_ts != 0 {
             return Ok(PrewriteRegionOutcome::AlreadyCommitted(status.commit_ts));
           }
           // Uncommitted undetermined prewrite must never trigger region regroup/replay.
-          return Err(KvError::Conflict);
+          return Err(WriteRegionError::Fatal(KvError::Conflict));
         }
-        return Err(self.region_error(meta, error));
+        return Err(WriteRegionError::from_kv(self.region_error(meta, error)));
       }
       if let Some(error) = resp.error_li.into_iter().next() {
         match Self::key_error(error) {
@@ -326,14 +370,15 @@ impl TiKvClient {
             let lock = *lock;
             self
               .resolve_locked(&lock_cache, &lock, req.budget, Instant::now())
-              .await?;
+              .await
+              .map_err(WriteRegionError::Fatal)?;
             if !round.advance() {
-              return Err(KvError::KeyLocked(Box::new(lock)));
+              return Err(WriteRegionError::Fatal(KvError::KeyLocked(Box::new(lock))));
             }
-            round.pause().await?;
+            round.pause().await.map_err(WriteRegionError::Fatal)?;
             continue;
           }
-          other => return Err(other),
+          other => return Err(WriteRegionError::Fatal(other)),
         }
       }
       self.record_write_byte(req.request_source.as_deref(), region_byte_cnt);
@@ -354,7 +399,7 @@ impl TiKvClient {
     meta: &RegionMeta,
     key_li: Vec<Vec<u8>>,
     req: &CommitCtx,
-  ) -> KvResult<()> {
+  ) -> Result<(), WriteRegionError> {
     let region_byte_cnt: usize = key_li.iter().map(Vec::len).sum();
     let primary = self.keyspace.pack_key(&req.primary);
     let commit_role = if key_li.contains(&primary) || meta.contains(&primary) {
@@ -387,7 +432,8 @@ impl TiKvClient {
         pick_commit,
         &lock_cache,
       )
-      .await?;
+      .await
+      .map_err(WriteRegionError::from_kv)?;
     if let Some(error) = resp.region_error {
       if error.undetermined_result.is_some() {
         let status = match self
@@ -396,9 +442,9 @@ impl TiKvClient {
         {
           Ok(status) => status,
           Err(KvError::TxnNotFound | KvError::TxnLockNotFound) => {
-            return Err(KvError::Conflict);
+            return Err(WriteRegionError::Fatal(KvError::Conflict));
           }
-          Err(error) => return Err(error),
+          Err(error) => return Err(WriteRegionError::Fatal(error)),
         };
         if status.commit_ts != 0 {
           // The primary proves this region's write is durable; committing the
@@ -406,12 +452,12 @@ impl TiKvClient {
           return Ok(());
         }
         // Uncommitted undetermined commit must not trigger outer regroup/replay.
-        return Err(KvError::Conflict);
+        return Err(WriteRegionError::Fatal(KvError::Conflict));
       }
-      return Err(self.region_error(meta, error));
+      return Err(WriteRegionError::from_kv(self.region_error(meta, error)));
     }
     if let Some(error) = resp.error {
-      return Err(Self::key_error(error));
+      return Err(WriteRegionError::Fatal(Self::key_error(error)));
     }
     self.record_write_byte(req.request_source.as_deref(), region_byte_cnt);
     self.record_write(
@@ -467,7 +513,7 @@ impl TiKvClient {
       }
       // Rebuild per-region groups only for uncommitted keys so a secondary split
       // never re-commits the primary or already committed secondaries.
-      let group_li = self.group_by_region_li(remaining).await?;
+      let group_li = self.group_by_region_li_with(remaining, req.budget).await?;
       let mut primary_group = None;
       let mut secondary_group = Vec::new();
       for (meta, key_li) in group_li {
@@ -482,6 +528,13 @@ impl TiKvClient {
       if let Some((meta, key_li)) = primary_group {
         let sent_li = key_li.clone();
         if let Err(error) = self.commit_region(&meta, key_li, &commit_ctx).await {
+          let error = match error {
+            WriteRegionError::Regroup(err) => {
+              step_regroup(err, &mut regrouped)?;
+              continue;
+            }
+            WriteRegionError::Fatal(err) => err,
+          };
           // Readers may have pushed the minimum commit timestamp past ours;
           // allocate a fresh TSO and retry the primary before surfacing.
           if matches!(error, KvError::CommitTsExpired) && commit_ts_retry < 3 {
@@ -489,12 +542,12 @@ impl TiKvClient {
             req.commit_ts = self.tso().await?;
             continue;
           }
-          step_regroup(error, &mut regrouped)?;
-          continue;
+          return Err(error);
         }
         primary_committed = true;
         done_set.extend(sent_li);
       }
+      let fatal_flag = Rc::new(Cell::new(false));
       let failure = run_key_unit_fanout(
         self,
         secondary_group,
@@ -504,7 +557,19 @@ impl TiKvClient {
         |meta, key_li| {
           let client = self.clone();
           let task_ctx = commit_ctx.clone();
-          async move { client.commit_region(&meta, key_li, &task_ctx).await }
+          let flag = Rc::clone(&fatal_flag);
+          async move {
+            client
+              .commit_region(&meta, key_li, &task_ctx)
+              .await
+              .map_err(|err| match err {
+                WriteRegionError::Regroup(err) => err,
+                WriteRegionError::Fatal(err) => {
+                  flag.set(true);
+                  err
+                }
+              })
+          }
         },
       )
       .await?;
@@ -514,7 +579,12 @@ impl TiKvClient {
             commit_ts: req.commit_ts,
           });
         }
-        Some(error) => step_regroup(error, &mut regrouped)?,
+        Some(error) => {
+          if fatal_flag.get() {
+            return Err(error);
+          }
+          step_regroup(error, &mut regrouped)?;
+        }
       }
     }
   }
@@ -540,7 +610,7 @@ impl TiKvClient {
       if remaining.is_empty() {
         return Ok(out);
       }
-      let group_li = self.group_by_region_li(remaining).await?;
+      let group_li = self.group_by_region_li_with(remaining, req.budget).await?;
       if group_li.len() <= 1 {
         let mut failure = None;
         for (meta, key_li) in group_li {
@@ -667,7 +737,7 @@ impl TiKvClient {
     req: CheckTxnStatusReq,
   ) -> KvResult<CheckTxnStatusResp> {
     let primary = req.primary.clone();
-    let meta = self.region_for_async(&primary).await?;
+    let meta = self.region_for_async_with(&primary, req.budget).await?;
     let lock_cache = RefCell::new(ResolvedLockCache::new());
     let call = kvrpcpb::CheckTxnStatusRequest {
       context: None,

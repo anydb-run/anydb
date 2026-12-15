@@ -262,6 +262,11 @@ impl TiKvClient {
         Err(err) => return Err(RegionLockError::Fatal(err)),
       };
       if let Some(error) = resp.region_error {
+        if error.undetermined_result.is_some() {
+          return Err(RegionLockError::Fatal(KvError::RegionError(
+            "pessimistic lock result is undetermined",
+          )));
+        }
         let mapped = self.region_error(meta, error);
         return Err(if matches!(mapped, KvError::RegionError(_)) {
           RegionLockError::Regroup(mapped)
@@ -397,7 +402,7 @@ impl TiKvClient {
       if remaining.is_empty() {
         break;
       }
-      let group_li = self.group_by_region_li(remaining).await?;
+      let group_li = self.group_by_region_li_with(remaining, req.budget).await?;
       // A single region keeps the direct call: no task, no scheduling.
       if group_li.len() == 1 {
         for (meta, key_li) in group_li {

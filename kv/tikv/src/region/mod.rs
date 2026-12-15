@@ -29,6 +29,16 @@ type PairLi = Vec<(Vec<u8>, Vec<u8>)>;
 /// One region split entry: metadata plus the clipped sub-range.
 pub(crate) type RegionSplitLi = Vec<(Rc<RegionMeta>, Vec<u8>, Vec<u8>)>;
 
+/// Result of attempting to insert a PD route snapshot into [`LocalRegionCache`].
+#[derive(Debug, Clone)]
+pub(crate) enum RouteInsert {
+  /// The route was accepted and is now resident in the cache.
+  Inserted(Rc<RegionMeta>),
+  /// The incoming route carried an older epoch than the cached entry, so the
+  /// cached entry was retained instead.
+  RejectedStale(Rc<RegionMeta>),
+}
+
 /// Hottest regions kept resident per core.
 ///
 /// One `RegionMeta` is dominated by its two boundary keys and peer list, a few
@@ -156,6 +166,12 @@ impl RegionMeta {
   #[inline]
   pub fn contains(&self, key: &[u8]) -> bool {
     key >= self.start_key.as_slice() && (self.end_key.is_empty() || key < self.end_key.as_slice())
+  }
+
+  /// Whether this metadata carries a routable leader peer (`store_id != 0`).
+  #[inline]
+  pub fn has_leader(&self) -> bool {
+    self.store_id != 0 && self.leader.as_ref().is_some_and(|peer| peer.store_id != 0)
   }
 
   /// Whether this region intersects the half-open range `[start, end)`.
@@ -354,11 +370,12 @@ impl LocalRegionCache {
 
   /// Inserts or refreshes one region, evicting every stale overlapping interval.
   pub fn insert(&mut self, meta: RegionMeta) {
-    self.insert_route(meta);
+    let _ = self.insert_route(meta);
   }
 
-  /// Retains this route for the caller even if the next insertion evicts it.
-  pub(crate) fn insert_route(&mut self, meta: RegionMeta) -> Rc<RegionMeta> {
+  /// Retains this route for the caller even if the next insertion evicts it,
+  /// reporting when an older epoch snapshot was rejected.
+  pub(crate) fn insert_route(&mut self, meta: RegionMeta) -> RouteInsert {
     let start = meta.start_key.clone();
     let mut state = self.state.borrow_mut();
     // A delayed response must never regress a newer epoch. Reject an entry
@@ -367,7 +384,7 @@ impl LocalRegionCache {
     if let Some(old) = state.by_id.get(&meta.id).cloned()
       && epoch_older(&meta.epoch, &old.epoch)
     {
-      return old;
+      return RouteInsert::RejectedStale(old);
     }
     // A merge can move an existing region's start key leftward. Remove the
     // previous start-key slot first, otherwise it stays resident forever and
@@ -397,7 +414,7 @@ impl LocalRegionCache {
     state.stamp.entry(shared.id).or_insert_with(|| Cell::new(0));
     state.touch(shared.id);
     state.evict_to_capacity();
-    shared
+    RouteInsert::Inserted(shared)
   }
 
   /// Inserts a batch of regions returned by one PD scan.

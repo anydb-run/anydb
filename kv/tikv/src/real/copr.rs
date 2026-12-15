@@ -203,12 +203,15 @@ impl TiKvClient {
       // scans resolve the region holding the lower bound; a descending scan
       // resolves the region just below its current upper bound.
       let meta = if desc {
-        let Some(meta) = self.region_before_async(&cursor, &task.range.start).await? else {
+        let Some(meta) = self
+          .region_before_async_with(&cursor, &task.range.start, req.budget)
+          .await?
+        else {
           break;
         };
         meta
       } else {
-        self.region_for_async(&cursor).await?
+        self.region_for_async_with(&cursor, req.budget).await?
       };
       let region_lower = task.range.start.clone().max(meta.start_key.clone());
       let upper = if desc {
@@ -397,12 +400,15 @@ impl TiKvClient {
     let mut round = RequestRound::new(req.budget, self.abort());
     loop {
       let meta = if desc {
-        let Some(meta) = self.region_before_async(&cursor, &task.range.start).await? else {
+        let Some(meta) = self
+          .region_before_async_with(&cursor, &task.range.start, req.budget)
+          .await?
+        else {
           return Ok(());
         };
         meta
       } else {
-        self.region_for_async(&cursor).await?
+        self.region_for_async_with(&cursor, req.budget).await?
       };
       let region_lower = if desc {
         task.range.start.clone().max(meta.start_key.clone())

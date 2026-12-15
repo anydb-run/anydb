@@ -2,16 +2,21 @@
 
 use std::{cell::RefCell, rc::Rc, time::Instant};
 
-use anydb_base::TimeoutBudget;
+use anydb_base::{FlowError, TimeoutBudget, precheck, with_budget};
 use anydb_kv_proto::{errorpb, kvrpcpb, tikvpb};
 use anydb_tuple::encode_memcmp;
 use ihash::{HashMap, HashMapExt};
 use prost::Message;
 
 use super::{
-  RegionGroupLi, RegionKeyLi, RegionKeyMap, RegionMutationLi, TiKvClient, clamp_region_end,
+  RegionGroupLi, RegionKeyLi, RegionKeyMap, RegionMutationLi, TiKvClient,
+  batch_route::{DecodedRoute, decode_route},
+  clamp_region_end,
   retry_mode::{
     RegionAttemptError, RegionErrorView, RetryTarget, region_attempt_error, run_region_retry_mode,
+  },
+  route_refresh::{
+    RefreshOutcome, RouteDiagEvent, classify_refresh_error, map_flow_error, wait_retry_step,
   },
 };
 use crate::{
@@ -232,17 +237,47 @@ impl TiKvClient {
           }
         }
       },
-      |key| {
+      |key, round| {
         let this = self;
-        async move { this.refresh_region(&key).await.map(|meta| (*meta).clone()) }
+        async move {
+          let outcome = this.single_flight_refresh_once(&key, round, budget).await?;
+          match &outcome {
+            RefreshOutcome::Leaderless { region_id, version } => {
+              this.emit_route_diag(RouteDiagEvent {
+                event: "retry_refresh_leaderless",
+                key: Some(&key),
+                region_id: *region_id,
+                version: *version,
+                has_leader: false,
+                attempt: round,
+              });
+            }
+            RefreshOutcome::Uncovered => {
+              this.emit_route_diag(RouteDiagEvent {
+                event: "retry_refresh_uncovered",
+                key: Some(&key),
+                region_id: 0,
+                version: 0,
+                has_leader: false,
+                attempt: round,
+              });
+            }
+            RefreshOutcome::Ready(_) => {}
+          }
+          Ok(outcome)
+        }
       },
     )
     .await
   }
 
-  /// Groups physical keys by their region.
-  pub(super) async fn group_by_region(&self, key_li: Vec<Vec<u8>>) -> KvResult<RegionKeyMap> {
-    let route_li = self.resolve_batch(&key_li).await?;
+  /// Groups physical keys by their region under `budget`.
+  pub(super) async fn group_by_region_with(
+    &self,
+    key_li: Vec<Vec<u8>>,
+    budget: TimeoutBudget,
+  ) -> KvResult<RegionKeyMap> {
+    let route_li = self.resolve_batch_with(&key_li, budget).await?;
     let mut out: RegionKeyMap = HashMap::new();
     for (key, meta) in key_li.into_iter().zip(route_li) {
       let meta = meta?;
@@ -255,9 +290,13 @@ impl TiKvClient {
     Ok(out)
   }
 
-  /// Groups physical keys by region in input first-appearance order.
-  pub(super) async fn group_by_region_li(&self, key_li: Vec<Vec<u8>>) -> KvResult<RegionKeyLi> {
-    let route_li = self.resolve_batch(&key_li).await?;
+  /// Groups physical keys by region in input first-appearance order under `budget`.
+  pub(super) async fn group_by_region_li_with(
+    &self,
+    key_li: Vec<Vec<u8>>,
+    budget: TimeoutBudget,
+  ) -> KvResult<RegionKeyLi> {
+    let route_li = self.resolve_batch_with(&key_li, budget).await?;
     let mut index_map: HashMap<u64, usize> = HashMap::new();
     let mut out: RegionKeyLi = Vec::new();
     for (key, meta) in key_li.into_iter().zip(route_li) {
@@ -267,12 +306,13 @@ impl TiKvClient {
   }
 
   /// Groups mutations by region in input order reusing already-packed physical keys.
-  pub(super) async fn group_mutation_li(
+  pub(super) async fn group_mutation_li_with(
     &self,
     mutation_li: &[MutationEntry],
     key_li: &[Vec<u8>],
+    budget: TimeoutBudget,
   ) -> KvResult<RegionMutationLi> {
-    let route_li = self.resolve_batch(key_li).await?;
+    let route_li = self.resolve_batch_with(key_li, budget).await?;
     let mut index_map: HashMap<u64, usize> = HashMap::new();
     let mut out: RegionMutationLi = Vec::new();
     for ((entry, key), meta) in mutation_li.iter().zip(key_li).zip(route_li) {
@@ -293,6 +333,17 @@ impl TiKvClient {
   }
 
   /// Resolves the region holding keys below `upper`.
+  pub(super) async fn region_before_async(
+    &self,
+    upper: &[u8],
+    lower: &[u8],
+  ) -> KvResult<Option<Rc<RegionMeta>>> {
+    self
+      .region_before_async_with(upper, lower, TimeoutBudget::empty())
+      .await
+  }
+
+  /// Resolves the region holding keys below `upper` under `budget`.
   ///
   /// A resident region answers immediately. Otherwise PD resolves the region
   /// containing `upper`; when `upper` is exactly a region start, PD's
@@ -301,39 +352,108 @@ impl TiKvClient {
   /// region in O(1) instead of the previous bounded backward walk, which
   /// silently returned zero rows once the range spanned more regions than the
   /// warm limit.
-  pub(super) async fn region_before_async(
+  pub(super) async fn region_before_async_with(
     &self,
     upper: &[u8],
     _lower: &[u8],
+    budget: TimeoutBudget,
   ) -> KvResult<Option<Rc<RegionMeta>>> {
-    if let Some(meta) = self.transport.cache().borrow().find_before(upper) {
+    if let Some(meta) = self
+      .transport
+      .cache()
+      .borrow()
+      .find_before(upper)
+      .filter(|meta| meta.has_leader())
+    {
       return Ok(Some(meta));
     }
     // An exclusive upper bound outside the keyspace has no containing region
     // here, so the predecessor lookup below is the only valid path for it.
     if upper < self.keyspace.end_key() {
-      let covering = self.region_for_async(upper).await?;
+      let covering = self.region_for_async_with(upper, budget).await?;
       // The region containing `upper` also holds every key below it, which is
       // the common case for a cursor inside a region.
       if covering.start_key.as_slice() < upper {
         return Ok(Some(covering));
       }
     }
+    if self.retry_cfg.max_attempt == 0 {
+      return Err(KvError::Flow(FlowError::RetryExhausted));
+    }
     let mut bound = Vec::with_capacity(upper.len() + 16);
     encode_memcmp(upper, &mut bound);
     let pd = self.transport.pd();
-    let Some(entry) = pd.get_prev_region(&bound).await? else {
-      return Ok(None);
-    };
-    let meta = super::batch_route::decode_route(entry)?
-      .ok_or(KvError::RegionError("predecessor has no leader"))?;
-    // A predecessor that stops below `upper` leaves an uncached interval
-    // between them; report the miss instead of skipping that interval.
-    if !meta.end_key.is_empty() && meta.end_key.as_slice() < upper {
-      return Ok(None);
+    let mut attempt = 0_u32;
+    loop {
+      precheck(budget, Instant::now(), Some(&self.abort)).map_err(map_flow_error)?;
+      let entry_res = with_budget(
+        pd.get_prev_region(&bound),
+        budget,
+        Instant::now(),
+        Some(&self.abort),
+      )
+      .await
+      .map_err(map_flow_error)?;
+      let entry = match entry_res {
+        Ok(Some(entry)) => entry,
+        Ok(None) => return Ok(None),
+        Err(error) => {
+          attempt = attempt.saturating_add(1);
+          let class = classify_refresh_error(&error);
+          wait_retry_step(self.retry_cfg, class, attempt, budget, &self.abort, error).await?;
+          continue;
+        }
+      };
+      match decode_route(entry)? {
+        DecodedRoute::Ready(meta) => {
+          // A predecessor that stops below `upper` leaves an uncached interval
+          // between them; report the miss instead of skipping that interval.
+          if !meta.end_key.is_empty() && meta.end_key.as_slice() < upper {
+            return Ok(None);
+          }
+          let _ = self.transport.cache().borrow_mut().insert_route(meta);
+          if let Some(found) = self
+            .transport
+            .cache()
+            .borrow()
+            .find_before(upper)
+            .filter(|found| found.has_leader())
+          {
+            return Ok(Some(found));
+          }
+          attempt = attempt.saturating_add(1);
+          wait_retry_step(
+            self.retry_cfg,
+            RetryClass::RegionStale,
+            attempt,
+            budget,
+            &self.abort,
+            KvError::RegionError("predecessor did not cover upper bound"),
+          )
+          .await?;
+        }
+        DecodedRoute::Leaderless(meta) => {
+          attempt = attempt.saturating_add(1);
+          self.emit_route_diag(RouteDiagEvent {
+            event: "predecessor_leaderless",
+            key: Some(upper),
+            region_id: meta.id,
+            version: meta.epoch.version,
+            has_leader: false,
+            attempt,
+          });
+          wait_retry_step(
+            self.retry_cfg,
+            RetryClass::LeaderChanged,
+            attempt,
+            budget,
+            &self.abort,
+            KvError::RegionError("predecessor has no leader"),
+          )
+          .await?;
+        }
+      }
     }
-    self.transport.cache().borrow_mut().insert(meta);
-    Ok(self.transport.cache().borrow().find_before(upper))
   }
 
   pub(super) fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {

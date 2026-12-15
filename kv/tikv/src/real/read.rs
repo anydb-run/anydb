@@ -171,7 +171,7 @@ impl TiKvClient {
     let mut regrouped = 0_u32;
     let mut round = RequestRound::new(req.budget, self.abort());
     'regroup: loop {
-      let meta = self.region_for_async(&key).await?;
+      let meta = self.region_for_async_with(&key, req.budget).await?;
       loop {
         let resp: kvrpcpb::GetResponse = match self
           .kv_retry(
@@ -249,7 +249,7 @@ impl TiKvClient {
       if remaining.is_empty() {
         break;
       }
-      let region_map = self.group_by_region(remaining).await?;
+      let region_map = self.group_by_region_with(remaining, req.budget).await?;
       let mut task_li: Vec<Rc<BatchGetTask>> = Vec::with_capacity(region_map.len());
       for (_, (meta, key_li)) in region_map {
         task_li.push(Rc::new(BatchGetTask {
@@ -347,7 +347,7 @@ impl TiKvClient {
       if remaining.is_empty() {
         break;
       }
-      let group = self.group_by_region(remaining).await?;
+      let group = self.group_by_region_with(remaining, req.budget).await?;
       for (_, (meta, key_li)) in group {
         let sent_li = key_li.clone();
         let call = kvrpcpb::BufferBatchGetRequest {
@@ -460,7 +460,7 @@ impl TiKvClient {
       if out.len() >= req.limit as usize {
         break;
       }
-      let meta = self.region_for_async(&cursor).await?;
+      let meta = self.region_for_async_with(&cursor, req.budget).await?;
       let region_end = clamp_region_end(&meta.end_key, &range.end);
       if region_end <= cursor {
         break;
@@ -594,7 +594,10 @@ impl TiKvClient {
       if out.len() >= req.limit as usize {
         break;
       }
-      let Some(meta) = self.region_before_async(&upper, &range.start).await? else {
+      let Some(meta) = self
+        .region_before_async_with(&upper, &range.start, req.budget)
+        .await?
+      else {
         break;
       };
       let region_lower = meta.start_key.clone().max(range.start.clone());
@@ -715,7 +718,7 @@ impl TiKvClient {
 
   pub(super) async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
     let primary = self.keyspace.pack_key(&req.primary);
-    let meta = self.region_for_async(&primary).await?;
+    let meta = self.region_for_async_with(&primary, req.budget).await?;
     let lock_cache = RefCell::new(ResolvedLockCache::new());
     let call = kvrpcpb::TxnHeartBeatRequest {
       context: None,

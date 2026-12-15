@@ -214,10 +214,12 @@ impl TiKvClient {
       }
       let next = if desc {
         self
-          .region_before_retry(current.id, request_end, request_start)
+          .region_before_retry(current.id, request_end, request_start, spec.budget)
           .await?
       } else {
-        self.region_at_retry(current.id, request_start).await?
+        self
+          .region_at_retry(current.id, request_start, spec.budget)
+          .await?
       };
       *state.current.borrow_mut() = next;
       return Err(CoprFail {
@@ -246,17 +248,26 @@ impl TiKvClient {
   }
 
   /// Resolves the retry region of an ascending request by its lower bound.
-  async fn region_at_retry(&self, region_id: u64, key: &[u8]) -> KvResult<RegionMeta> {
+  async fn region_at_retry(
+    &self,
+    region_id: u64,
+    key: &[u8],
+    budget: TimeoutBudget,
+  ) -> KvResult<RegionMeta> {
     let cached = {
       let cache = self.transport.cache().borrow();
       cache
         .by_id(region_id)
-        .filter(|meta| meta.contains(key))
-        .or_else(|| cache.find(key))
+        .filter(|meta| meta.contains(key) && meta.has_leader())
+        .or_else(|| {
+          cache
+            .find(key)
+            .filter(|meta| meta.contains(key) && meta.has_leader())
+        })
     };
     match cached {
       Some(next) => Ok((*next).clone()),
-      None => Ok((*self.region_for_async(key).await?).clone()),
+      None => Ok((*self.region_for_async_with(key, budget).await?).clone()),
     }
   }
 
@@ -269,18 +280,26 @@ impl TiKvClient {
     region_id: u64,
     request_end: &[u8],
     request_start: &[u8],
+    budget: TimeoutBudget,
   ) -> KvResult<RegionMeta> {
     let cached = {
       let cache = self.transport.cache().borrow();
       cache
         .by_id(region_id)
-        .filter(|meta| covers_upper(meta, request_end))
-        .or_else(|| cache.find_before(request_end))
+        .filter(|meta| covers_upper(meta, request_end) && meta.has_leader())
+        .or_else(|| {
+          cache
+            .find_before(request_end)
+            .filter(|meta| meta.has_leader())
+        })
     };
     if let Some(next) = cached {
       return Ok((*next).clone());
     }
-    match self.region_before_async(request_end, request_start).await? {
+    match self
+      .region_before_async_with(request_end, request_start, budget)
+      .await?
+    {
       Some(next) => Ok((*next).clone()),
       None => Err(KvError::RegionError("region before upper bound not found")),
     }
