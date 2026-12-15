@@ -22,7 +22,7 @@
 use std::time::Instant;
 
 use anydb_base::{GuardedError, guarded};
-use anydb_kv::KvClient;
+use anydb_kv::{GcPd, KvClient};
 use anydb_valkey_proto::{CmdArg, CmdArgLi};
 use hio::r#trait::RemoteWake;
 use hio_buf::LocalBufMut;
@@ -202,8 +202,8 @@ impl PipelineBatchExecutor {
   /// # Errors
   ///
   /// Returns a fatal reply-encoding failure.
-  pub(crate) async fn exec<B: KvClient + 'static, W: RemoteWake>(
-    server: &ValkeyServer<B, W>,
+  pub(crate) async fn exec<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static>(
+    server: &ValkeyServer<B, W, P>,
     session: &mut ValkeySession,
     batch: &mut CoreReadBatcher,
     out: &mut LocalBufMut,

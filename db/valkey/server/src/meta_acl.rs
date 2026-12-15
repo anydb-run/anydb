@@ -3,7 +3,7 @@
 use core::{slice::from_ref, str::from_utf8};
 
 use anydb_base::{EngineKind, TenantId, TimeoutBudget, Tso, cas_backoff_wait, strinc};
-use anydb_kv::{KvClient, MutationEntry, TiKvTxn, TxnCfg, TxnMode};
+use anydb_kv::{GcPd, KvClient, MutationEntry, TiKvTxn, TxnCfg, TxnMode};
 use anydb_tenant::{
   AclDoc, AclDocKind, Error as AnydbTenantError, TenantRole, acl_doc_key, acl_doc_prefix,
 };
@@ -28,7 +28,7 @@ pub(crate) enum AclDelUserOutcome {
   ResidentRole(Box<str>),
 }
 
-impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
+impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServer<B, W, P> {
   /// Reloads `tenant_name`'s runtime ACL documents when CDC marked them dirty.
   ///
   /// The dirty flag is set by [`ValkeyCdcHandle`](crate::pubsub_hub::ValkeyCdcHandle)

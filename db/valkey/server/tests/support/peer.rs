@@ -95,7 +95,7 @@ pub async fn call_tcp(
 pub fn spawn_peer_node(
   cluster: &MockCluster,
   node_id: u64,
-) -> (SocketAddr, Shutdown, ValkeyCdcHandle<MockTiKvClient>) {
+) -> (SocketAddr, Shutdown, ValkeyCdcHandle<MockTiKvClient, MockCluster>) {
   let core = current_net_core();
   let listener = NetListener::bind_tcp(core, (Ipv4Addr::LOCALHOST, 0), ListenerCfg::default())
     .expect("bind loopback");

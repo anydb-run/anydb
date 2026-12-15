@@ -11,7 +11,7 @@ use std::{
 };
 
 use anydb_base::{Error as BaseError, TimeoutBudget, TimeoutKind};
-use anydb_kv::{KvClient, KvError};
+use anydb_kv::{GcPd, KvClient, KvError};
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_queue::Error as QueueError;
 use anydb_valkey_store::{Error as StoreError, KeyValue, ValkeyStore, ZLexBound, ZScoreBound};
@@ -421,29 +421,34 @@ fn hex_value(raw: u8) -> Option<u8> {
   }
 }
 
+/// Borrowed command slice and cancellation limits for one store dispatch.
+pub(crate) struct DataCmdReq<'a> {
+  pub(crate) name: &'a [u8],
+  pub(crate) arg_li: &'a [Vec<u8>],
+  pub(crate) budget: TimeoutBudget,
+  pub(crate) abort: &'a AbortToken,
+}
+
 /// Executes one string, key, hash, set, sorted-set, bitmap, HLL, geo, list or
 /// stream command.
 ///
 /// The caller races this future against the statement budget and abort token,
 /// so a storage round trip in flight is interrupted instead of waiting for the
 /// backend to answer.
-pub(crate) async fn exec_data_cmd<B: KvClient + 'static>(
+pub(crate) async fn exec_data_cmd<B: KvClient + 'static, P: GcPd>(
   ctx: &StoreCtx<'_, B>,
-  name: &[u8],
-  arg_li: &[Vec<u8>],
+  pd: &P,
+  req: DataCmdReq<'_>,
   sink: &mut ReplySink<'_>,
-  budget: TimeoutBudget,
-  abort: &AbortToken,
 ) -> Result<bool> {
-  check_cancel(budget, abort)?;
-  // One binary search resolves the owning family, so the former thirteen-step
-  // fall-through chain becomes a single jump. An unknown command still returns
-  // `false` and the caller writes the same protocol error.
-  let Some(id) = lookup(name) else {
+  check_cancel(req.budget, req.abort)?;
+  let Some(id) = lookup(req.name) else {
     return Ok(false);
   };
+  let name = req.name;
+  let arg_li = req.arg_li;
   match id.family() {
-    CmdFamily::Db => exec_db_cmd(ctx, name, arg_li, sink).await,
+    CmdFamily::Db => exec_db_cmd(ctx, pd, name, arg_li, sink).await,
     CmdFamily::Server => exec_server_cmd(ctx, id, arg_li, sink).await,
     CmdFamily::String => exec_string_cmd(ctx, name, arg_li, sink).await,
     CmdFamily::Key => exec_key_cmd(ctx, name, arg_li, sink).await,

@@ -5,7 +5,7 @@ use std::rc::Rc;
 use anydb_base::{
   DatabaseId, Error as BaseError, GuardedError, TenantId, TimeoutBudget, cpu, guarded, guarded_wait,
 };
-use anydb_kv::KvClient;
+use anydb_kv::{GcPd, KvClient};
 use anydb_valkey_lua::{
   Error as LuaError, FcallArgs, FunctionRegistry, LuaHost, LuaValue, LuaVm, Result as LuaResult,
   ScriptReply, ScriptStore, bind_args, error_table,
@@ -18,7 +18,8 @@ use crate::{
   acl::{AclDeny, AclPolicy, command_has_sub},
   command::{DB_EPOCH_RETRY, is_db_independent_cmd},
   command_store::{
-    CMD_CONFLICT_RETRY, conflict_backoff, conflict_retryable, exec_data_cmd, is_read_only_cmd,
+    CMD_CONFLICT_RETRY, DataCmdReq, conflict_backoff, conflict_retryable, exec_data_cmd,
+    is_read_only_cmd,
   },
   error::Error as SrvError,
   function_restore::FunctionRestoreMode,
@@ -33,8 +34,8 @@ use crate::{
   store_ctx::StoreCtx,
 };
 /// Async host bridge exposing [`ValkeyServer`]'s store to Lua scripts.
-struct ServerLuaHost<'a, B: KvClient + 'static, W: RemoteWake> {
-  server: &'a ValkeyServer<B, W>,
+struct ServerLuaHost<'a, B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> {
+  server: &'a ValkeyServer<B, W, P>,
   tenant_id: TenantId,
   db_id: DatabaseId,
   policy: &'a AclPolicy,
@@ -51,7 +52,9 @@ struct ServerLuaHost<'a, B: KvClient + 'static, W: RemoteWake> {
   /// Committed write timestamps collected across script write commands.
   write_log: Option<Rc<WriteCommitLog>>,
 }
-impl<B: KvClient + 'static, W: RemoteWake> ServerLuaHost<'_, B, W> {
+impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static>
+  ServerLuaHost<'_, B, W, P>
+{
   async fn run_cmd(
     &mut self,
     cmd_upper: Vec<u8>,
@@ -172,7 +175,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ServerLuaHost<'_, B, W> {
           .map_err(|err| LuaError::Base(BaseError::from(SrvError::from(err))))?;
       }
       let ctx = StoreCtx::new(
-        &self.server.backend,
+        &self.server.backend.core,
         self.tenant_id,
         self.db_id,
         self.policy,
@@ -180,18 +183,17 @@ impl<B: KvClient + 'static, W: RemoteWake> ServerLuaHost<'_, B, W> {
       );
       let mut sink = ReplySink::lua(self.version);
       let logical_before = self.logical_byte.get();
+      let req = DataCmdReq {
+        name: &cmd_upper,
+        arg_li: &raw_arg_li,
+        budget: self.budget,
+        abort: self.abort,
+      };
       let result = if let Some(log) = &attempt_log {
         guarded(
           track_write_commit(
             Rc::clone(log),
-            exec_data_cmd(
-              &ctx,
-              &cmd_upper,
-              &raw_arg_li,
-              &mut sink,
-              self.budget,
-              self.abort,
-            ),
+            exec_data_cmd(&ctx, self.server.backend.gc_pd(), req, &mut sink),
           ),
           self.budget,
           self.abort,
@@ -199,14 +201,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ServerLuaHost<'_, B, W> {
         .await
       } else {
         guarded(
-          exec_data_cmd(
-            &ctx,
-            &cmd_upper,
-            &raw_arg_li,
-            &mut sink,
-            self.budget,
-            self.abort,
-          ),
+          exec_data_cmd(&ctx, self.server.backend.gc_pd(), req, &mut sink),
           self.budget,
           self.abort,
         )
@@ -285,7 +280,9 @@ impl<B: KvClient + 'static, W: RemoteWake> ServerLuaHost<'_, B, W> {
     }
   }
 }
-impl<B: KvClient + 'static, W: RemoteWake> LuaHost for ServerLuaHost<'_, B, W> {
+impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> LuaHost
+  for ServerLuaHost<'_, B, W, P>
+{
   fn call(
     &mut self,
     cmd: &[u8],
@@ -320,7 +317,7 @@ impl<B: KvClient + 'static, W: RemoteWake> LuaHost for ServerLuaHost<'_, B, W> {
     self.version = version;
   }
 }
-impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
+impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServer<B, W, P> {
   /// Dispatches one Lua library or script command when `name` matches.
   pub(crate) async fn exec_lua_cmd(
     &self,
@@ -509,7 +506,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     abort: &'a AbortToken,
     logical_byte: &'a Cell<i64>,
     write_log: Option<Rc<WriteCommitLog>>,
-  ) -> ServerLuaHost<'a, B, W> {
+  ) -> ServerLuaHost<'a, B, W, P> {
     ServerLuaHost {
       server: self,
       tenant_id: session.tenant_id(),

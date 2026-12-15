@@ -14,8 +14,8 @@ use anydb_valkey_queue::{
   CONSUMER_INACTIVE_NONE, IdBound, PendingRangeCfg, StreamEntry, ValkeyQueue,
 };
 use anydb_valkey_store::{
-  KeyValue, PhysDb, ValkeyMeta, ValkeyStore, ValkeyType, View, ZItem, ZRangeBy, ZRangeCfg,
-  decode_meta, meta_db_end, meta_db_prefix, parse_meta_key,
+  KeyValue, PhysDb, ReadTsGuard, ValkeyMeta, ValkeyStore, ValkeyType, View, ZItem, ZRangeBy,
+  ZRangeCfg, decode_meta, meta_db_end, meta_db_prefix, parse_meta_key,
 };
 
 use crate::{
@@ -66,6 +66,7 @@ pub struct StoreSnapshotCursor<B: KvClient + 'static> {
   done: bool,
   page_cnt: u32,
   now_ms: u64,
+  _read_guard: Option<ReadTsGuard>,
 }
 
 impl<B: KvClient + 'static> StoreSnapshotCursor<B> {
@@ -92,6 +93,7 @@ impl<B: KvClient + 'static> StoreSnapshotCursor<B> {
     let tenant_id = store.tenant_id();
     let phys_db = store.phys_db();
     let db_id = store.db_id();
+    let read_guard = store.pin_active_read(snapshot_ts);
     Ok(Self {
       begin: meta_db_prefix(tenant_id, phys_db),
       end: meta_db_end(tenant_id, phys_db),
@@ -109,6 +111,7 @@ impl<B: KvClient + 'static> StoreSnapshotCursor<B> {
       done: false,
       page_cnt,
       now_ms: tso_physical_ms(snapshot_ts),
+      _read_guard: read_guard,
     })
   }
 

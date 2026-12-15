@@ -30,12 +30,12 @@ use core::cell::RefCell;
 use std::{net::SocketAddr, rc::Rc, time::Duration};
 
 use anydb_base::{EngineKind, Tso};
-use anydb_kv::KvClient;
+use anydb_kv::{GcPd, KvClient};
 use anydb_net::{CoreServer, CoreStat as ServerStat, NetListener, Shutdown, TlsMode};
 use anydb_usage::UsageSender;
 use anydb_valkey_server::{
-  ActiveSessionTable, TiKvClient, ValkeyAuthPlane, ValkeyBackend, ValkeyCdcHandle, ValkeyServer,
-  ValkeyServerMesh, core_cfg,
+  ActiveSessionTable, NoopWake, TiKvClient, ValkeyAuthPlane, ValkeyBackend, ValkeyCdcHandle,
+  ValkeyServer, ValkeyServerMesh, core_cfg,
 };
 use hio::{Either, current_net_core, select, spawn_local, time::sleep};
 
@@ -208,14 +208,14 @@ fn build_server(runtime: &ValkeyRuntime, node_id: u64, core_id: u32) -> ValkeySe
 
 /// Assembles one Valkey server over explicit planes and binds `usage` to every session.
 #[must_use]
-pub fn valkey_server<B: KvClient + 'static>(
+pub fn valkey_server<B: KvClient + 'static, P: GcPd + Clone + 'static>(
   auth: Rc<ValkeyAuthPlane<B>>,
-  backend: Rc<ValkeyBackend<B>>,
+  backend: Rc<ValkeyBackend<B, P>>,
   control: B,
   active: Rc<ActiveSessionTable>,
   usage: UsageSender,
   node_id: u64,
-) -> ValkeyServer<B> {
+) -> ValkeyServer<B, NoopWake, P> {
   let server = ValkeyServer::with_backend(auth, backend)
     .with_control_client(control)
     .with_shared_active_table(active)

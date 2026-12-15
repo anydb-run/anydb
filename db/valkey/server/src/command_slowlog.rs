@@ -9,6 +9,7 @@ use core::str::from_utf8;
 use std::{collections::VecDeque, net::SocketAddr};
 
 use anydb_base::TenantId;
+use anydb_kv::{GcPd, KvClient};
 use anydb_valkey_proto::{CmdArg, put_array_len, put_bulk, put_err_msg, put_integer, put_ok};
 use hio::r#trait::RemoteWake;
 use hio_buf::LocalBufMut;
@@ -163,7 +164,7 @@ fn slow_entry(
   })
 }
 
-impl<B: anydb_kv::KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
+impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServer<B, W, P> {
   /// Records one command in the per-core slow-log ring.
   ///
   /// The frame arrives as owned bytes; the borrowed view is built only when an

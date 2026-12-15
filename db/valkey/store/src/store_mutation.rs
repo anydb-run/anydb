@@ -436,6 +436,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     self
       .fence_db_map(&txn, scope.fence_li, &mut mutation_li)
       .await?;
+    let staged_li = self.prepare_gc_stamps(txn.start_ts(), &mut mutation_li)?;
     let Some(primary) = mutation_li.first().map(|entry| entry.key.clone()) else {
       return Ok(Vec::new());
     };
@@ -449,6 +450,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     for &db_id in scope.write_db_li {
       record_write_commit(self.tenant_id, db_id, outcome.commit_ts);
     }
+    let _ = self
+      .finalise_gc_commit_li(&staged_li, outcome.commit_ts)
+      .await;
     Ok(flush_li)
   }
 
@@ -459,12 +463,13 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   pub(crate) async fn commit_raw(
     &self,
     mut txn: TiKvTxn<B>,
-    mutation_li: Vec<MutationEntry>,
+    mut mutation_li: Vec<MutationEntry>,
   ) -> Result<()> {
     if mutation_li.is_empty() {
       return Ok(());
     }
     self.validate_mutation_li(&mutation_li)?;
+    let staged_li = self.prepare_gc_stamps(txn.start_ts(), &mut mutation_li)?;
     let primary = mutation_li
       .first()
       .map(|entry| entry.key.clone())
@@ -474,6 +479,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       .map_err(Error::from)?;
     let outcome = txn.commit().await.map_err(Error::from)?;
     self.observe_commit_ts(outcome.commit_ts);
+    let _ = self
+      .finalise_gc_commit_li(&staged_li, outcome.commit_ts)
+      .await;
     Ok(())
   }
 

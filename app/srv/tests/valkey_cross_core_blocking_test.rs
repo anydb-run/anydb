@@ -75,8 +75,8 @@ struct WiredCoreSpec<'a> {
 
 struct WiredCore {
   addr: SocketAddr,
-  backend: Rc<ValkeyBackend<MockTiKvClient>>,
-  cdc: ValkeyCdcHandle<MockTiKvClient>,
+  backend: Rc<ValkeyBackend<MockTiKvClient, MockCluster>>,
+  cdc: ValkeyCdcHandle<MockTiKvClient, MockCluster>,
 }
 
 struct RangeFeed {
@@ -277,7 +277,7 @@ fn spawn_wired_core(
   stop: &Shutdown,
 ) -> TestResult<WiredCore> {
   let auth = seeded_two_tenant_auth(spec);
-  let backend = ValkeyBackend::from_parts(
+  let backend = ValkeyBackend::from_parts_with_pd(
     MockTiKvClient::new(
       spec.cluster.clone(),
       KeyspaceCodec::new(spec.keyspace_id, spec.prefix),
@@ -285,6 +285,7 @@ fn spawn_wired_core(
     spec.keyspace_id,
     spec.prefix,
     1_024,
+    spec.cluster.clone(),
   );
   let (backend, server_mesh) = wake_mesh.bind_runtime(backend, stop);
   let (usage, _rx) = channel_pair(64);
@@ -322,7 +323,7 @@ fn spawn_wired_core(
 
 fn spawn_db_map_cdc(
   runtime: Rc<SimRuntime>,
-  cdc: ValkeyCdcHandle<MockTiKvClient>,
+  cdc: ValkeyCdcHandle<MockTiKvClient, MockCluster>,
   stop: Shutdown,
   start_ts: u64,
 ) {

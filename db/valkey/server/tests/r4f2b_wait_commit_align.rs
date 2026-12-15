@@ -9,7 +9,9 @@ use anydb_cdc::{CdcChange, CdcPipeline, PipelineCfg};
 use anydb_engine_spi::IdleSessionSpi;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_proto::RespVersion;
-use anydb_valkey_server::{SessionControl, ValkeyAuth, ValkeyIdle, ValkeyServer, ValkeySession};
+use anydb_valkey_server::{
+  NoopWake, SessionControl, ValkeyAuth, ValkeyIdle, ValkeyServer, ValkeySession,
+};
 use hio_buf::LocalBufMut;
 use hio_sync::AbortSource;
 use support::snapshot::{DEFAULT_USER, MockAuthPlane, TENANT, snapshot};
@@ -20,7 +22,7 @@ const CORE_ID: u32 = 0;
 type TapFn = Box<dyn Fn(&[CdcChange], u64) -> anydb_base::Result<usize>>;
 
 struct Harness {
-  server: ValkeyServer<MockTiKvClient>,
+  server: ValkeyServer<MockTiKvClient, NoopWake, MockCluster>,
   pipeline: CdcPipeline<MockCluster>,
   tap: TapFn,
 }
@@ -145,7 +147,7 @@ fn new_session(client_id: u64) -> ValkeySession {
 }
 
 async fn run_cmd(
-  server: &ValkeyServer<MockTiKvClient>,
+  server: &ValkeyServer<MockTiKvClient, NoopWake, MockCluster>,
   session: &mut ValkeySession,
   arg_li: &[&str],
 ) -> (String, SessionControl) {

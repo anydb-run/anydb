@@ -7,19 +7,19 @@ use core::{
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{
-  DatabaseId, EngineKind, Error as BaseError, KeyspaceId, TenantId, TimeoutBudget, cpu::GroupPolicy,
+  EngineKind, Error as BaseError, KeyspaceId, TenantId, TimeoutBudget, cpu::GroupPolicy,
 };
 use anydb_engine_spi::{
   ConnLease, EngineAuthSpi, EngineLoginReq, IdleParkReq, RawConn, RunOutcome,
 };
-use anydb_kv::{KvClient, TiKvClient};
+use anydb_kv::{GcPd, KvClient, TiKvClient};
 use anydb_net::{IoStream, TlsAcceptorSlot};
 use anydb_usage::UsageSender;
 use anydb_valkey_lua::SharedLuaEnv;
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_queue::{FnWake, NoopWake};
 use anydb_valkey_repl::OutboundPlane;
-use anydb_valkey_store::{PhysDb, STRING_CHUNK_BYTES, ValkeyKeyspace};
+use anydb_valkey_store::{STRING_CHUNK_BYTES, ValkeyKeyspace};
 use getrandom::fill as fill_random;
 use hio::{
   IoResult,
@@ -29,7 +29,7 @@ use hio::{
 };
 use hio_buf::LocalBufMut;
 use hipstr::LocalHipStr;
-use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use ihash::{HashMap, HashMapExt};
 
 use crate::{
   acl::{AclDeny, AclLog, AclSyncState, DenyReason, advance_acl_user_change_tso},
@@ -38,6 +38,7 @@ use crate::{
   command_monitor::MonitorHub,
   command_slowlog::{SLOWLOG_THRESHOLD_US, SlowLog},
   error::{Error, Result},
+  gc::{ProductionGcPd, ValkeyGcState},
   idle::{ValkeyConn, ValkeyIdle, shared_idle_policy},
   meta_codec::make_client_id,
   pubsub_hub::{MeshFanout, PubSubHub, ReplProg},
@@ -67,7 +68,11 @@ pub(crate) type PeerReplMap = HashMap<(u64, u64, u64), ReplProg>;
 ///
 /// The key-value backend is a static generic with a production default, so the
 /// server keeps monomorphised storage calls and no storage enum dispatch.
-pub struct ValkeyServer<B: KvClient + 'static = TiKvClient, W: RemoteWake = NoopWake> {
+pub struct ValkeyServer<
+  B: KvClient + 'static = TiKvClient,
+  W: RemoteWake = NoopWake,
+  P: GcPd + Clone + 'static = ProductionGcPd,
+> {
   /// Dialect a fresh connection starts in.
   version: RespVersion,
   /// Login resolver and connection-slot accounting.
@@ -115,7 +120,9 @@ pub struct ValkeyServer<B: KvClient + 'static = TiKvClient, W: RemoteWake = Noop
   /// Live sessions indexed by `client_id` for `CLIENT KILL`.
   pub(crate) active: Rc<ActiveSessionTable>,
   /// Key-value backend serving store commands and Lua `redis.call`.
-  pub(crate) backend: Rc<ValkeyBackend<B>>,
+  pub(crate) backend: Rc<ValkeyBackend<B, P>>,
+  /// Per-server `SYS_GC_LEASE` and PD safe-point state.
+  pub(crate) gc_state: RefCell<ValkeyGcState>,
   /// Control-plane client of `<prefix>_sys`.
   ///
   /// Cancel signals and ACL metadata live in the system keyspace, so a
@@ -144,71 +151,7 @@ pub struct ValkeyServer<B: KvClient + 'static = TiKvClient, W: RemoteWake = Noop
   /// Monitoring sessions of this core.
   pub(crate) monitor: Rc<RefCell<MonitorHub>>,
 }
-impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
-  /// Drains one bounded batch of queued GC versions of `(tenant_id, db_id)`.
-  pub async fn drain_store_gc(&self, tenant_id: TenantId, db_id: DatabaseId, batch: usize) -> bool {
-    if self
-      .backend
-      .ensure_db(tenant_id, db_id, false)
-      .await
-      .is_err()
-    {
-      return false;
-    }
-    let Ok(store) = self.backend.open(tenant_id, db_id) else {
-      return false;
-    };
-    store.drain_gc(batch).await.is_ok()
-  }
-
-  /// Drains one bounded GC batch of every queued scope in the global GC prefix.
-  ///
-  /// The queue itself is the durable directory: paging `SYS_VALKEY_GC` and
-  /// jumping to the end of each tenant/database queue reclaims work of tenants
-  /// this core never cached, including a tenant whose compute node is gone. A
-  /// pinned snapshot barrier of this core defers the whole pass, because a
-  /// streaming replica still reads the versions a drain would destroy.
-  ///
-  /// Returns the number of scopes whose drain failed, so the caller can log
-  /// them instead of silently swallowing the error.
-  pub async fn drain_all_gc(&self, batch: usize) -> usize {
-    let mut failed = 0_usize;
-    let keyspace_id = self.backend.keyspace().codec().id().get();
-    if self.backend.gc_pd().barrier_floor(keyspace_id) == 0 {
-      match self.backend.gc_global_scope_li().await {
-        Ok(scope_li) => {
-          let mut tenant_set = HashSet::new();
-          for (tenant_id, phys) in scope_li {
-            tenant_set.insert(tenant_id);
-            let Ok(store) = self.backend.physical_store(tenant_id, phys) else {
-              failed = failed.saturating_add(1);
-              continue;
-            };
-            if store.drain_scope_gc(batch).await.is_err() {
-              failed = failed.saturating_add(1);
-            }
-          }
-          for tenant_id in tenant_set {
-            let Ok(pubsub_store) = self.backend.physical_store(tenant_id, PhysDb::identity(0))
-            else {
-              failed = failed.saturating_add(1);
-              continue;
-            };
-            if pubsub_store.drain_pubsub_gc(batch).await.is_err() {
-              failed = failed.saturating_add(1);
-            }
-          }
-        }
-        Err(_) => failed = failed.saturating_add(1),
-      }
-    }
-    if self.consume_cancel_signal().await.is_err() {
-      failed = failed.saturating_add(1);
-    }
-    failed
-  }
-}
-impl<B: KvClient + 'static> ValkeyServer<B, NoopWake> {
+impl<B: KvClient + 'static> ValkeyServer<B, NoopWake, ProductionGcPd> {
   /// Builds a server over one shared auth plane, data client and keyspace.
   #[must_use]
   pub fn new(auth: Rc<ValkeyAuthPlane<B>>, client: B, keyspace: ValkeyKeyspace) -> Self {
@@ -272,14 +215,16 @@ impl<B: KvClient + 'static> ValkeyServer<B, NoopWake> {
     )
   }
   /// Builds a server over one auth plane and an already shared backend.
-  ///
-  /// Every listener and the background GC of one worker core share the same
-  /// backend, so their store cache, deferred expiry and sampling seed stay one
-  /// set of state instead of drifting apart per listener.
   #[must_use]
-  pub fn with_backend(auth: Rc<ValkeyAuthPlane<B>>, backend: Rc<ValkeyBackend<B>>) -> Self {
-    Self::assemble(auth, backend, RespVersion::Resp2)
+  pub fn with_backend<P: GcPd + Clone + 'static>(
+    auth: Rc<ValkeyAuthPlane<B>>,
+    backend: Rc<ValkeyBackend<B, P>>,
+  ) -> ValkeyServer<B, NoopWake, P> {
+    ValkeyServer::<B, NoopWake, P>::assemble(auth, backend, RespVersion::Resp2)
   }
+}
+
+impl<B: KvClient + 'static, P: GcPd + Clone + 'static> ValkeyServer<B, NoopWake, P> {
   /// Binds the core-level cross-core server mesh for `WAIT` and pub/sub.
   ///
   /// Callers should invoke [`Self::with_core_id`] before calling this method so
@@ -301,7 +246,7 @@ impl<B: KvClient + 'static> ValkeyServer<B, NoopWake> {
   /// Assembles one server over a resolved backend.
   fn assemble(
     auth: Rc<ValkeyAuthPlane<B>>,
-    backend: Rc<ValkeyBackend<B>>,
+    backend: Rc<ValkeyBackend<B, P>>,
     version: RespVersion,
   ) -> Self {
     Self::assemble_with(auth, backend, version, PubSubInbox::new())
@@ -309,10 +254,10 @@ impl<B: KvClient + 'static> ValkeyServer<B, NoopWake> {
   /// Assembles one server over a resolved backend and one mesh inbox.
   fn assemble_with<W: RemoteWake>(
     auth: Rc<ValkeyAuthPlane<B>>,
-    backend: Rc<ValkeyBackend<B>>,
+    backend: Rc<ValkeyBackend<B, P>>,
     version: RespVersion,
     mesh_in: PubSubInbox<W>,
-  ) -> ValkeyServer<B, W> {
+  ) -> ValkeyServer<B, W, P> {
     let default_tenant = auth
       .default_tenant()
       .map(|name| LocalHipStr::from(name.to_owned()));
@@ -339,6 +284,7 @@ impl<B: KvClient + 'static> ValkeyServer<B, NoopWake> {
       outbound: Rc::new(RefCell::new(OutboundPlane::new())),
       active: Rc::new(ActiveSessionTable::new()),
       backend,
+      gc_state: RefCell::new(ValkeyGcState::default()),
       control,
       lua: Rc::new(RefCell::new(HashMap::new())),
       lua_env: SharedLuaEnv::new(),
@@ -353,7 +299,7 @@ impl<B: KvClient + 'static> ValkeyServer<B, NoopWake> {
     }
   }
 }
-impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
+impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServer<B, W, P> {
   /// Records one accepted connection.
   pub(crate) fn record_connection(&self) {
     self.total_conn.set(self.total_conn.get().saturating_add(1));

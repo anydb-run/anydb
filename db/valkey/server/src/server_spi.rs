@@ -8,7 +8,7 @@ use anydb_engine_spi::{
   ConnLease, EngineAuthSpi, HandshakeOutcome, InlineOutcome, ProtocolServerSpi, RawConn,
   ResumedConn, RunOutcome,
 };
-use anydb_kv::{KvClient, TiKvClient};
+use anydb_kv::{GcPd, KvClient, TiKvClient};
 use anydb_net::{CoreCfg, CoreHook};
 use anydb_usage::UsageSender;
 use anydb_valkey_proto::{CmdArgLi, Request, RequestDecoder, put_pong};
@@ -41,7 +41,9 @@ pub struct ValkeyHook<B: KvClient + 'static = TiKvClient> {
   pub(crate) cancel: Rc<RefCell<CancelMap>>,
 }
 
-impl<B: KvClient + 'static, W: RemoteWake> CoreHook<ValkeyServer<B, W>> for ValkeyHook<B> {
+impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static>
+  CoreHook<ValkeyServer<B, W, P>> for ValkeyHook<B>
+{
   fn conn_started(&self, id: u64, conn: &mut ValkeyConn) {
     conn.id = id;
     conn.session.driver_id = id;
@@ -60,7 +62,7 @@ impl<B: KvClient + 'static, W: RemoteWake> CoreHook<ValkeyServer<B, W>> for Valk
   }
 }
 
-impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
+impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServer<B, W, P> {
   /// Re-synchronizes and revalidates the ACL of one parked session.
   ///
   /// Returns the watermark to install on the rebuilt session, or `None` when
@@ -144,7 +146,9 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
   }
 }
 
-impl<B: KvClient + 'static, W: RemoteWake> ProtocolServerSpi for ValkeyServer<B, W> {
+impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ProtocolServerSpi
+  for ValkeyServer<B, W, P>
+{
   type Conn = ValkeyConn;
   type Idle = ValkeyIdle;
 

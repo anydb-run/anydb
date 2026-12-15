@@ -25,9 +25,9 @@ use anydb_net::{CoreServer, ListenerCfg, NetListener, Shutdown};
 use anydb_runtime_mock::{MockCdcFeed, mock_cluster_runtime_with};
 use anydb_tenant::{EnabledEngineSet, EngineAllocation, TenantMeta, TenantRole, TenantSnapshot};
 use anydb_valkey_server::{
-  ActiveSessionTable, CdcBatch, CdcRow, CdcRowFeed, DATA_CDC_RANGE_LI, PhysScope, ValkeyAuth,
-  ValkeyBackend, ValkeyCdcHandle, ValkeyServer, consume_cdc_row_feed, core_cfg, meta_cdc_range,
-  meta_codec::decode_cancel_signal_tail,
+  ActiveSessionTable, CdcBatch, CdcRow, CdcRowFeed, DATA_CDC_RANGE_LI, NoopWake, PhysScope,
+  ValkeyAuth, ValkeyBackend, ValkeyCdcHandle, ValkeyServer, consume_cdc_row_feed, core_cfg,
+  meta_cdc_range, meta_codec::decode_cancel_signal_tail,
 };
 use hio::{
   Either,
@@ -44,7 +44,7 @@ type SimRuntime = CoreClusterRuntime<MockTiKvClient, MockCluster, MockCdcFeed>;
 pub struct Peer {
   pub addr: SocketAddr,
   pub stop: Shutdown,
-  pub cdc: ValkeyCdcHandle<MockTiKvClient>,
+  pub cdc: ValkeyCdcHandle<MockTiKvClient, MockCluster>,
 }
 /// Minimal RESP reply used by the assertions of this suite.
 #[derive(Debug, PartialEq, Eq)]
@@ -320,7 +320,7 @@ fn open_feed(
 fn spawn_feed(
   runtime: Rc<SimRuntime>,
   scope: Scope,
-  cdc: ValkeyCdcHandle<MockTiKvClient>,
+  cdc: ValkeyCdcHandle<MockTiKvClient, MockCluster>,
   stop: Shutdown,
   start_ts: u64,
 ) {
@@ -340,7 +340,7 @@ fn spawn_feed(
 /// Runs the production-shaped consumer of one peer.
 fn spawn_consumer(
   runtime: Rc<SimRuntime>,
-  cdc: ValkeyCdcHandle<MockTiKvClient>,
+  cdc: ValkeyCdcHandle<MockTiKvClient, MockCluster>,
   stop: Shutdown,
   start_ts: u64,
 ) {
@@ -401,7 +401,11 @@ pub async fn build_peer(
   cluster: &MockCluster,
   node_id: u64,
   core_id: u32,
-) -> TestResult<(ValkeyServer<MockTiKvClient>, Rc<SimRuntime>, u64)> {
+) -> TestResult<(
+  ValkeyServer<MockTiKvClient, NoopWake, MockCluster>,
+  Rc<SimRuntime>,
+  u64,
+)> {
   let cfg = AnyDbConfig {
     node_id: Some(u32::try_from(node_id).unwrap_or(1)),
     ..AnyDbConfig::default()
@@ -432,11 +436,12 @@ pub async fn build_peer(
     .install_snapshot(tenant_snapshot(TenantId::new(2), "other", None))
     .map_err(BaseError::from)?;
   // The second tenant only exists to prove a cross-tenant kill is rejected.
-  let backend = Rc::new(ValkeyBackend::from_parts(
+  let backend = Rc::new(ValkeyBackend::from_parts_with_pd(
     client,
     codec.id(),
     codec.name(),
     1_024,
+    cluster.clone(),
   ));
   let start_ts = runtime
     .keyspace()
@@ -456,7 +461,9 @@ pub async fn build_peer(
 ///
 /// The isolated peer keeps the handle, so a test can simulate a broken feed
 /// and drive `mark_resync` by hand.
-pub fn spawn_peer_isolated(server: ValkeyServer<MockTiKvClient>) -> TestResult<Peer> {
+pub fn spawn_peer_isolated(
+  server: ValkeyServer<MockTiKvClient, NoopWake, MockCluster>,
+) -> TestResult<Peer> {
   let core = current_net_core();
   let listener = NetListener::bind_tcp(core, (Ipv4Addr::LOCALHOST, 0), ListenerCfg::default())
     .map_err(|err| BaseError::Io(io::Error::other(err.to_string())))?;
@@ -478,7 +485,7 @@ pub fn spawn_peer_isolated(server: ValkeyServer<MockTiKvClient>) -> TestResult<P
 
 /// Starts one built peer listener and its CDC consumer.
 pub fn spawn_peer(
-  server: ValkeyServer<MockTiKvClient>,
+  server: ValkeyServer<MockTiKvClient, NoopWake, MockCluster>,
   runtime: Rc<SimRuntime>,
   start_ts: u64,
 ) -> TestResult<Peer> {

@@ -2,14 +2,14 @@
 
 use std::time::{Duration, Instant};
 
-use anydb_kv::KvClient;
+use anydb_kv::{GcPd, KvClient};
 use anydb_valkey_repl::ReplScope;
 use hio::{Either, select, time::timeout, r#trait::RemoteWake};
 use hio_sync::AbortToken;
 
 use crate::server::ValkeyServer;
 
-impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
+impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServer<B, W, P> {
   /// Parks until `want` replicas acknowledge `target_ts`, the caller timeout
   /// expires, or the connection is aborted.
   ///

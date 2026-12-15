@@ -3,7 +3,7 @@
 use core::{mem::MaybeUninit, str::from_utf8};
 
 use anydb_base::{DatabaseId, now_ms};
-use anydb_kv::KvClient;
+use anydb_kv::{GcPd, KvClient};
 use anydb_valkey_proto::{
   COMMAND_SPEC_TABLE, CmdArg, CmdFlags, CommandArg, CommandSpec, InfoArg, KeyBeginSearch, KeyFind,
   RespFrame, SubArg, command_spec, encode, put_array_len, put_bulk, put_err_msg, put_integer,
@@ -23,7 +23,7 @@ use crate::{
   session::{CLIENT_INFO_MAX_BYTE, CLIENT_NAME_MAX_BYTE, ValkeySession},
 };
 
-impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
+impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServer<B, W, P> {
   /// Serves `CLIENT SETNAME|GETNAME|ID|LIST|KILL`.
   pub(crate) async fn cmd_client(
     &self,

@@ -16,6 +16,7 @@ use zerocopy::{
 
 use crate::{
   counter::AdaptiveCounter,
+  gc_stamp::SYS_VALKEY_DROP_TS,
   phys_db::{DbSpace, PhysDb},
 };
 
@@ -101,8 +102,9 @@ pub const SYS_VALKEY_DB_DIR_END: &[u8] = b"SYS_VALKEY_DB_DIS";
 /// User keys start with `v`, so no logical user key can ever begin with one of
 /// these prefixes. The namespace guard checks this list before any request is
 /// built.
-pub static SYS_VALKEY_PREFIX_LI: [&[u8]; 6] = [
+pub static SYS_VALKEY_PREFIX_LI: [&[u8]; 7] = [
   SYS_VALKEY_GC,
+  SYS_VALKEY_DROP_TS,
   SYS_VALKEY_SCRIPT,
   SYS_VALKEY_FUNC,
   SYS_VALKEY_PUBSUB,

@@ -7,7 +7,7 @@
 //! its chunk rows, so a value is never assembled from two snapshots.
 
 use core::cell::{Cell, RefCell};
-use std::time::Instant;
+use std::{rc::Rc, time::Instant};
 
 use anydb_base::{DatabaseId, TenantId, TimeoutBudget, cas_backoff_wait, tso_physical_ms};
 use anydb_kv::{KvClient, MutationEntry, ReadMode, ScanReq, TiKvTxn, TxnCfg};
@@ -17,6 +17,7 @@ use crate::{
   DbFence, Error, Result, ValkeyKeyspace, ValkeyMeta,
   container_rotate::RotationCommit,
   db_map_decode, db_map_encode, decode_meta,
+  gc_permit::ActiveReadTracker,
   hash_meta::{hash_all_expired, hash_has_deadline},
   key::{
     CONTAINER_INLINE_MAX_BYTES, KEY_HASH_LEN, KeyValue, META_TAG, STRING_CHUNK_BYTES, db_prefix,
@@ -80,6 +81,8 @@ pub struct ValkeyStore<B> {
   /// deduplicated by key and the queue is bounded, so a hot read path cannot
   /// accumulate an unbounded backlog of repeated GC mutations.
   deferred_expire: RefCell<DeferredExpire>,
+  pub(crate) active_read: Rc<ActiveReadTracker>,
+  pub(crate) skip_gc_finalise_for_test: bool,
 }
 
 /// Version and TTL of one string write.
@@ -150,6 +153,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       inline_max_byte: STRING_CHUNK_BYTES,
       txn_source: 0,
       deferred_expire: RefCell::new(DeferredExpire::default()),
+      active_read: Rc::new(ActiveReadTracker::new()),
+      skip_gc_finalise_for_test: false,
     })
   }
 
@@ -491,7 +496,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         MutationEntry::put(&key2, &db_map_encode(next2)),
       ];
       match self.commit_rotation(txn, mutation_li, &[db1, db2]).await {
-        RotationCommit::Done => {
+        RotationCommit::Done(_) => {
           if self.db_id == db1 {
             self.phys_db.set(next1.phys);
             self.db_epoch.set(next1.db_epoch);

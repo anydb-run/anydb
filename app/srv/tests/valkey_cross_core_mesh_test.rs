@@ -245,11 +245,12 @@ fn spawn_wired_core(
   let raw_id = cluster.add_keyspace("valkey").id.unwrap_or(1).max(1);
   let keyspace_id = KeyspaceId::new(raw_id.min(0x00FF_FFFF)).expect("keyspace id");
   let auth = seeded_auth(&cluster, keyspace_id, node_id, core_id);
-  let backend = ValkeyBackend::from_parts(
+  let backend = ValkeyBackend::from_parts_with_pd(
     MockTiKvClient::new(cluster.clone(), KeyspaceCodec::new(keyspace_id, "valkey")),
     keyspace_id,
     "valkey",
     1_024,
+    cluster.clone(),
   );
   let (backend, server_mesh) = wake_mesh.bind_runtime(backend, stop);
   let (usage, _rx) = channel_pair(64);

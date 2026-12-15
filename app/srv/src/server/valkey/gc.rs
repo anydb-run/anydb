@@ -61,6 +61,7 @@ pub(super) async fn gc_until(server: ValkeyServer, batch: usize, stop: Shutdown)
     &stop,
   )
   .await;
+  let _ = server.release_gc_lease().await;
 }
 
 /// Paces the background drain rounds shared by the real and the injected drain.
@@ -95,6 +96,7 @@ async fn drain_once(server: &ValkeyServer, batch: usize, last_drain_us: &mut u64
     return;
   }
   *last_drain_us = now_us;
+  let _ = server.sync_local_read_barrier().await;
   let failed = server.drain_all_gc(batch).await;
   if failed > 0 {
     log::warn!("valkey store GC failed for {failed} tenant/database pairs");

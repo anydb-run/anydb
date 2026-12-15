@@ -3,7 +3,7 @@
 use core::{result::Result as CoreResult, slice::from_ref};
 
 use anydb_base::{DatabaseId, TenantId, now_ms};
-use anydb_kv::KvClient;
+use anydb_kv::{GcPd, KvClient};
 use anydb_valkey_proto::{CmdArgLi, command_spec};
 use anydb_valkey_queue::Error as QueueError;
 use anydb_valkey_repl::{
@@ -72,7 +72,7 @@ impl KeyAccess {
   }
 }
 
-impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
+impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServer<B, W, P> {
   /// Records the key arguments of one invocation on the access clock.
   pub(crate) fn touch_command_keys(
     &self,

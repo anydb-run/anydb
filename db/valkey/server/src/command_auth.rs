@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use anydb_base::{EngineKind, Error as BaseError, TimeoutBudget};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
-use anydb_kv::KvClient;
+use anydb_kv::{GcPd, KvClient};
 use anydb_valkey_proto::{
   AuthArg, HelloArg, put_array_len, put_err_msg, put_integer, put_map_len, put_ok,
 };
@@ -43,7 +43,7 @@ struct LoginSpec<'a> {
   password: &'a [u8],
 }
 
-impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
+impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServer<B, W, P> {
   /// Serves `HELLO [2|3] [AUTH user pass] [SETNAME name]`.
   pub(crate) async fn cmd_hello(
     &self,

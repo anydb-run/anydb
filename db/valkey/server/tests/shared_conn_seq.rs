@@ -10,11 +10,11 @@ mod support;
 use core::time::Duration;
 use std::{io, net::SocketAddr, rc::Rc};
 
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_net::{CoreServer, ListenerCfg, NetListener, Shutdown};
 use anydb_valkey_proto::{Error as RespError, RespDecoder, RespFrame};
 use anydb_valkey_server::{
-  ActiveSessionTable, ValkeyAuthPlane, ValkeyServer, core_cfg,
+  ActiveSessionTable, NoopWake, ValkeyAuthPlane, ValkeyServer, core_cfg,
   meta_codec::{client_core_id, client_node_id},
 };
 use hio::{
@@ -88,7 +88,7 @@ const NODE_ID: u64 = 7;
 const CORE_ID: u32 = 3;
 
 /// Binds and runs one listener, returning its address and stop latch.
-fn spawn_listener(server: ValkeyServer<MockTiKvClient>) -> (SocketAddr, Shutdown) {
+fn spawn_listener(server: ValkeyServer<MockTiKvClient, NoopWake, MockCluster>) -> (SocketAddr, Shutdown) {
   let core = current_net_core();
   let listener = NetListener::bind_tcp(core, "127.0.0.1:0", ListenerCfg::default())
     .expect("bind loopback listener");

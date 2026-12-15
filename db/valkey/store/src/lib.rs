@@ -33,6 +33,8 @@ mod counter;
 mod db_map;
 mod error;
 mod gc;
+mod gc_permit;
+mod gc_stamp;
 mod geo;
 mod geo_command;
 mod geo_search;
@@ -91,7 +93,16 @@ pub use counter::{
 };
 pub use db_map::{DbFence, DbMapCache};
 pub use error::{Error, Result};
-pub use gc::{DB_MAP_LEASE_TSO, GC_DRAIN_TASK_MAX, GC_GRACE_MS, GC_TASK_LEN, GcDrain, GcTask};
+pub use gc::{
+  DB_MAP_LEASE_TSO, GC_DRAIN_TASK_MAX, GC_GRACE_MS, GC_TASK_LEN, GcDrain, GcDrainReport, GcTask,
+};
+pub use gc_permit::{
+  ActiveReadTracker, GcDenyReason, GcPermit, GcPermitCtx, ReadTsGuard, SharedGcPd, UnattachedGcPd,
+};
+pub use gc_stamp::{
+  GC_COMMIT_STAMP_LEN, GC_STAMP_FINALIZED, GC_STAMP_PENDING, GcCommitStamp, SYS_VALKEY_DROP_TS,
+  SYS_VALKEY_DROP_TS_END, gc_commit_stamp_key, parse_gc_commit_stamp_key,
+};
 pub use geo::{
   GEO_LAT_MAX, GEO_LAT_MIN, GEO_LON_MAX, GEO_LON_MIN, GeoAddCfg, GeoFrom, GeoItem, GeoPos,
   GeoResult, GeoSearchCfg, GeoShape, GeoSort, GeoUnit, geo_decode, geo_encode, geo_hash_string,
