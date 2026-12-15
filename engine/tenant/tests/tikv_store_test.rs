@@ -38,6 +38,7 @@ fn snapshot() -> TenantSnapshot {
       .map(|engine| EngineAllocation::new(tenant_id, engine, engine as u32 + 1, 16))
       .collect(),
     role_li: vec![TenantRole {
+      user_id: None,
       tenant_id,
       role_id: RoleId::new(3),
       engine: EngineKind::Pg,
@@ -626,6 +627,73 @@ fn empty_scope_reservation_reads_no_node_leases() -> TestResult {
     assert_eq!(client.node_lease_read_cnt(), 0);
     assert_eq!(client.node_lease_batch_cnt(), 0);
     assert_eq!(client.lease_round_cnt(), 1);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn explicit_user_binding_survives_reload_but_not_login_recreation() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let client = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
+    let store = TiKvTenantStore::new(client.clone());
+    let snap = snapshot();
+    let tenant = snap.meta.tenant_id;
+    let budget = TimeoutBudget::empty();
+    write_snapshot(&client, None, &snap, budget).await?;
+    let mut vk = snap.role_li[0].clone();
+    vk.engine = EngineKind::Valkey;
+    vk.credential = AuthCredential::ValkeySha256([5; 32]);
+    store.create_role(&vk, budget).await?;
+    let pg_login = (EngineKind::Pg, vk.role_id);
+    let vk_login = (EngineKind::Valkey, vk.role_id);
+    let owner = store.bind_user(tenant, pg_login, None, budget).await?;
+    assert_eq!(
+      store.bind_user(tenant, pg_login, None, budget).await?,
+      owner
+    );
+    let reload = |engine| store.load_identity("acme", engine, "app", budget);
+    assert_eq!(
+      reload(EngineKind::Valkey).await?.unwrap().role_li[0].user_id,
+      None
+    );
+    assert_eq!(
+      store
+        .bind_user(tenant, vk_login, Some(pg_login), budget)
+        .await?,
+      owner
+    );
+    for engine in [EngineKind::Pg, EngineKind::Valkey] {
+      assert_eq!(
+        reload(engine).await?.unwrap().role_li[0].user_id,
+        Some(owner)
+      );
+    }
+    assert!(store.alter_role(&vk, budget).await.is_err());
+    assert!(
+      store
+        .bind_user(TenantId::new(8), vk_login, Some(pg_login), budget)
+        .await
+        .is_err()
+    );
+    store
+      .drop_role(tenant, vk.engine, vk.role_id, budget)
+      .await?;
+    store.create_role(&vk, budget).await?;
+    let next = store.bind_user(tenant, vk_login, None, budget).await?;
+    assert_ne!(owner, next);
+    assert!(
+      store
+        .bind_user(tenant, vk_login, Some(pg_login), budget)
+        .await
+        .is_err()
+    );
+    assert_eq!(
+      reload(EngineKind::Valkey).await?.unwrap().role_li[0].user_id,
+      Some(next)
+    );
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

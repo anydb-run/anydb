@@ -163,6 +163,8 @@ where
     hook,
     module,
   } = ctx;
+  // Hosted queries always have a group, independent of how usage is collected.
+  scope.attach_policy(engine.cpu_policy())?;
   let core = current_net_core();
   let mut handle_li = Vec::new();
   let idle_cancel = idle_cancel_map();

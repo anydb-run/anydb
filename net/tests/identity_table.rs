@@ -14,6 +14,7 @@ fn init() {
 
 fn identity(role_id: u64) -> SessionIdentity {
   SessionIdentity {
+    user_id: None,
     engine: EngineKind::Pg,
     tenant_id: TenantId::new(10),
     tenant_name: LocalHipStr::borrowed("acme"),

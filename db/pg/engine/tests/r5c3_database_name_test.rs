@@ -51,7 +51,10 @@ fn concurrent_create_database_across_cores_allows_one_winner() -> TestResult {
 
     let ok_cnt = usize::from(res_a.is_ok()) + usize::from(res_b.is_ok());
     assert_eq!(ok_cnt, 1, "only one concurrent CREATE DATABASE may succeed");
-    let err = res_a.err().or_else(|| res_b.err()).ok_or("expected duplicate error")?;
+    let err = res_a
+      .err()
+      .or_else(|| res_b.err())
+      .ok_or("expected duplicate error")?;
     assert_eq!(err.sqlstate, "42P04");
     Ok::<(), Box<dyn error::Error>>(())
   }))?;
@@ -107,9 +110,12 @@ fn pg_dialect_normalization_cross_tenant_rename_drop_and_rollback() -> TestResul
     // `ALTER DATABASE ... RENAME TO ...` checks conflicts, rejects active DB,
     // and releases the old name for immediate reuse (even when `seed_id` of the
     // old name stays held by the renamed database).
-    let active_err = run_sql(&mut sess_a, "ALTER DATABASE postgres RENAME TO postgres_new")
-      .await
-      .expect_err("renaming the open database must fail");
+    let active_err = run_sql(
+      &mut sess_a,
+      "ALTER DATABASE postgres RENAME TO postgres_new",
+    )
+    .await
+    .expect_err("renaming the open database must fail");
     assert_eq!(active_err.sqlstate, "55006");
 
     let rename_conflict = run_sql(&mut sess_a, r#"ALTER DATABASE appdb RENAME TO "AppDb""#)
@@ -125,15 +131,21 @@ fn pg_dialect_normalization_cross_tenant_rename_drop_and_rollback() -> TestResul
     sql(run_sql(&mut sess_a, "CREATE DATABASE renamed_db").await)?;
 
     // Failed creation (missing template) rolls back cleanly without keeping `db_name_key`.
-    let tpl_err = run_sql(&mut sess_a, "CREATE DATABASE rollback_db TEMPLATE missing_tpl")
-      .await
-      .expect_err("missing template must fail");
+    let tpl_err = run_sql(
+      &mut sess_a,
+      "CREATE DATABASE rollback_db TEMPLATE missing_tpl",
+    )
+    .await
+    .expect_err("missing template must fail");
     assert_eq!(tpl_err.sqlstate, "3D000");
 
     // Failed role update rolls back database creation including `db_name_key`.
-    let fail_create = run_sql(&mut sess_a, "CREATE DATABASE rollback_db OWNER missing_owner")
-      .await
-      .expect_err("missing owner must fail");
+    let fail_create = run_sql(
+      &mut sess_a,
+      "CREATE DATABASE rollback_db OWNER missing_owner",
+    )
+    .await
+    .expect_err("missing owner must fail");
     assert_eq!(fail_create.sqlstate, "42704");
     sql(run_sql(&mut sess_a, "CREATE DATABASE rollback_db").await)?;
 
@@ -157,7 +169,10 @@ fn rollback_after_seed_failure_cleans_up_name_key() -> TestResult {
     let (tenant, db, role) = eng
       .seed("rb_t", "postgres", "admin", TimeoutCeiling::default())
       .await?;
-    let mut sess = EmbedSqlSession::new(Rc::clone(&eng), auth_lookup(tenant.clone(), db, role).identity);
+    let mut sess = EmbedSqlSession::new(
+      Rc::clone(&eng),
+      auth_lookup(tenant.clone(), db, role).identity,
+    );
 
     sql(run_sql(&mut sess, "CREATE DATABASE tpl_src").await)?;
     let mut src_sess = EmbedSqlSession::new(
@@ -172,7 +187,12 @@ fn rollback_after_seed_failure_cleans_up_name_key() -> TestResult {
           .ok_or("tpl_src missing")?,
         eng
           .tenant_store()?
-          .get_role_by_name(tenant.tenant_id, EngineKind::Pg, "admin", TimeoutBudget::empty())
+          .get_role_by_name(
+            tenant.tenant_id,
+            EngineKind::Pg,
+            "admin",
+            TimeoutBudget::empty(),
+          )
           .await?
           .ok_or("admin missing")?,
       )

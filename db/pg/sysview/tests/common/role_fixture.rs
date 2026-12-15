@@ -5,6 +5,7 @@ use anydb_tenant::TenantRole;
 
 pub fn role(role_id: u64, pg_oid: u32, name: &str) -> TenantRole {
   TenantRole {
+    user_id: None,
     role_id: RoleId::new(role_id),
     tenant_id: TenantId::new(1),
     pg_oid,

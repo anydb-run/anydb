@@ -1,17 +1,18 @@
 //! Region retry matrix, per-region prewrite/commit attempts and attempt
 //! accounting shared by the write paths.
 
-use std::{cell::RefCell, rc::Rc, time::Instant};
+use std::{cell::RefCell, time::Instant};
 
 use anydb_base::TimeoutBudget;
-use anydb_grpc::sched::OLTP_GROUP;
 use anydb_kv_proto::{kvrpcpb, tikvpb};
-use hio::try_spawn_local_in;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashSet, HashSetExt};
 
 use super::{
   REGION_REGROUP_MAX, TiKvClient,
+  fanout::{
+    FanoutLabel, key_byte_cnt, map_fanout_err, run_key_unit_fanout, should_drain_err, take_sent_li,
+  },
   retry_mode::RequestRound,
   route::{
     KvRoute, pick_check_secondary_lock, pick_check_txn_status, pick_commit, pick_prewrite,
@@ -25,11 +26,21 @@ use crate::{
     CommitResp, KvClient, PrewriteReq, PrewriteResp, RollbackReq,
   },
   error::{KvError, KvResult, LockedKey},
-  join::JoinGuard,
+  join::FanoutStep,
   lock::ResolvedLockCache,
   region::RegionMeta,
   txn::ReadMode,
   usage::RpcUsage,
+};
+
+const COMMIT_LABEL: FanoutLabel = FanoutLabel {
+  spawn_msg: "commit task spawn failed",
+  task_msg: "commit task failed",
+};
+
+const CHECK_SECONDARY_LABEL: FanoutLabel = FanoutLabel {
+  spawn_msg: "secondary probe task spawn failed",
+  task_msg: "secondary probe task failed",
 };
 
 /// Fields one per-region commit RPC needs.
@@ -456,10 +467,10 @@ impl TiKvClient {
       }
       // Rebuild per-region groups only for uncommitted keys so a secondary split
       // never re-commits the primary or already committed secondaries.
-      let group = self.group_by_region(remaining).await?;
+      let group_li = self.group_by_region_li(remaining).await?;
       let mut primary_group = None;
       let mut secondary_group = Vec::new();
-      for (_, (meta, key_li)) in group {
+      for (meta, key_li) in group_li {
         if !primary_committed && primary_group.is_none() && meta.contains(&primary) {
           primary_group = Some((meta, key_li));
         } else {
@@ -484,67 +495,19 @@ impl TiKvClient {
         primary_committed = true;
         done_set.extend(sent_li);
       }
-      let failure = if secondary_group.len() <= 1 {
-        let mut failure = None;
-        for (meta, key_li) in secondary_group {
-          let sent_li = key_li.clone();
-          if let Err(error) = self.commit_region(&meta, key_li, &commit_ctx).await {
-            failure = Some(error);
-            break;
-          }
-          done_set.extend(sent_li);
-        }
-        failure
-      } else {
-        let mut handle_li = JoinGuard::new();
-        let mut result_li = Vec::with_capacity(secondary_group.len());
-        for (meta, key_li) in secondary_group {
+      let failure = run_key_unit_fanout(
+        self,
+        secondary_group,
+        &mut done_set,
+        regrouped,
+        COMMIT_LABEL,
+        |meta, key_li| {
           let client = self.clone();
-          let spawn_ctx = commit_ctx.clone();
-          let key_rc = Rc::new(key_li);
-          let spawn_key = Rc::clone(&key_rc);
-          let spawn_meta = Rc::clone(&meta);
-          match try_spawn_local_in(OLTP_GROUP, async move {
-            // The key list is cloned inside the spawned task, so a missing
-            // executor never pays for a defensive pre-clone.
-            let key_li = (*spawn_key).clone();
-            let result = client.commit_region(&spawn_meta, key_li, &spawn_ctx).await;
-            (spawn_key, result)
-          }) {
-            Ok(handle) => handle_li.push(handle),
-            Err(_) => {
-              result_li.push((
-                Rc::clone(&key_rc),
-                self
-                  .commit_region(&meta, (*key_rc).clone(), &commit_ctx)
-                  .await,
-              ));
-            }
-          }
-        }
-        // A failed secondary surfaces immediately; the guard aborts the rest.
-        while let Some(joined) = handle_li.join_next().await {
-          match joined {
-            Ok(completed) => result_li.push(completed),
-            Err(_) => result_li.push((
-              Rc::new(Vec::new()),
-              Err(KvError::RegionError("commit task failed")),
-            )),
-          }
-        }
-        let mut failure = None;
-        for (sent_li, result) in result_li {
-          match result {
-            Ok(()) if failure.is_none() => {
-              done_set.extend(sent_li.iter().cloned());
-            }
-            Ok(()) => {}
-            Err(error) if failure.is_none() => failure = Some(error),
-            Err(_) => {}
-          }
-        }
-        failure
-      };
+          let task_ctx = commit_ctx.clone();
+          async move { client.commit_region(&meta, key_li, &task_ctx).await }
+        },
+      )
+      .await?;
       match failure {
         None => {
           return Ok(CommitResp {
@@ -564,18 +527,23 @@ impl TiKvClient {
     let mut out = CheckSecondaryResp::default();
     let mut done_set: HashSet<Vec<u8>> = HashSet::with_capacity(physical_li.len());
     let mut regrouped = 0_u32;
-    'regroup: loop {
-      let remaining: Vec<Vec<u8>> = physical_li
-        .iter()
-        .filter(|key| !done_set.contains(*key))
-        .cloned()
-        .collect();
+    loop {
+      let remaining: Vec<Vec<u8>> = if done_set.is_empty() {
+        physical_li.clone()
+      } else {
+        physical_li
+          .iter()
+          .filter(|key| !done_set.contains(*key))
+          .cloned()
+          .collect()
+      };
       if remaining.is_empty() {
         return Ok(out);
       }
-      let group = self.group_by_region(remaining).await?;
-      if group.len() <= 1 {
-        for (_, (meta, key_li)) in group {
+      let group_li = self.group_by_region_li(remaining).await?;
+      if group_li.len() <= 1 {
+        let mut failure = None;
+        for (meta, key_li) in group_li {
           let sent_li = key_li.clone();
           match self
             .check_secondary_region(&meta, key_li, req.start_ts, req.budget)
@@ -583,48 +551,72 @@ impl TiKvClient {
           {
             Ok(resp) => merge_secondary(&mut out, resp, &mut done_set, sent_li),
             Err(error) => {
-              step_regroup(error, &mut regrouped)?;
-              continue 'regroup;
+              failure = Some(error);
+              break;
             }
           }
+        }
+        if let Some(error) = failure {
+          step_regroup(error, &mut regrouped)?;
+          continue;
         }
         return Ok(out);
       }
-      let mut handle_li = JoinGuard::new();
-      for (_, (meta, key_li)) in group {
-        let sent_li = key_li.clone();
-        let client = self.clone();
-        let task_meta = Rc::clone(&meta);
-        let start_ts = req.start_ts;
-        let budget = req.budget;
-        let handle = match try_spawn_local_in(OLTP_GROUP, async move {
-          let result = client
-            .check_secondary_region(&task_meta, key_li, start_ts, budget)
-            .await;
-          (sent_li, result)
-        }) {
-          Ok(handle) => handle,
-          Err(_) => return Err(KvError::RegionError("secondary probe task spawn failed")),
-        };
-        handle_li.push(handle);
-      }
-      // A region that already knows the transaction committed decides the
-      // whole probe; the guard aborts every remaining region.
-      while let Some(joined) = handle_li.join_next().await {
-        match joined {
-          Ok((sent_li, Ok(resp))) => {
-            let committed = resp.commit_ts != 0;
-            merge_secondary(&mut out, resp, &mut done_set, sent_li);
-            if committed {
-              return Ok(out);
+      let mut sent_li_li: Vec<Vec<Vec<u8>>> = group_li
+        .iter()
+        .map(|(_, key_li)| key_li.clone())
+        .collect();
+      let mut failure = None;
+      let mut committed_done = false;
+      self
+        .fanout_ctx()
+        .run(
+          group_li,
+          |(_, key_li)| key_byte_cnt(key_li),
+          |_, (meta, key_li)| {
+            let client = self.clone();
+            let start_ts = req.start_ts;
+            let budget = req.budget;
+            async move {
+              client
+                .check_secondary_region(&meta, key_li, start_ts, budget)
+                .await
             }
-          }
-          Ok((_, Err(error))) => {
-            step_regroup(error, &mut regrouped)?;
-            continue 'regroup;
-          }
-          Err(_) => return Err(KvError::RegionError("secondary probe task failed")),
-        }
+          },
+          |idx, result| match result {
+            Ok(resp) => {
+              let committed = resp.commit_ts != 0;
+              merge_secondary(
+                &mut out,
+                resp,
+                &mut done_set,
+                take_sent_li(&mut sent_li_li, idx),
+              );
+              if committed {
+                committed_done = true;
+                FanoutStep::Abort
+              } else {
+                FanoutStep::Continue
+              }
+            }
+            Err(error) => {
+              failure.get_or_insert(error);
+              if should_drain_err(&failure, regrouped) {
+                FanoutStep::StopAdmit
+              } else {
+                FanoutStep::Abort
+              }
+            }
+          },
+        )
+        .await
+        .map_err(|err| map_fanout_err(err, CHECK_SECONDARY_LABEL))?;
+      if committed_done {
+        return Ok(out);
+      }
+      if let Some(error) = failure {
+        step_regroup(error, &mut regrouped)?;
+        continue;
       }
       return Ok(out);
     }

@@ -42,7 +42,7 @@ use anydb_pg_err::{
 use anydb_pg_proto::{PgResult, pg_error};
 use anydb_plan::{
   Assignment, BindContext, Error as PlanError, PlanId, PlanIr, PlanNode, PlanRef, RoleContext,
-  ScanRoute, Slot, SysViewScanNode, SystemColumn, TableFunc,
+  ScanRoute, Slot, StmtKind, SysViewScanNode, SystemColumn, TableFunc,
   opt::{
     AnalyzePlan, DagRuntimeStat, IndexPredicate, IndexProbe, LeafPushdown, LocalExec,
     OptimizerPipeline, PushdownPlan, ReadStrategy, ReplicaRead, SplitterCtx, StaleRead, TiKvExec,
@@ -80,6 +80,7 @@ mod fast_select;
 mod fast_update;
 mod gin;
 mod host;
+mod index_scan;
 mod leaf;
 mod leaf_sub;
 mod pk;

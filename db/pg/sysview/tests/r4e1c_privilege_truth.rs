@@ -20,6 +20,7 @@ const DDL: &str = "
 /// role confined to the database by its boundary grant.
 fn role(role_id: u64, name: &str, allowed_db_id: Option<DatabaseId>) -> anydb_tenant::TenantRole {
   anydb_tenant::TenantRole {
+    user_id: None,
     tenant_id: TenantId::new(1),
     role_id: RoleId::new(role_id),
     pg_oid: 1_000 + u32::try_from(role_id).unwrap_or(0),

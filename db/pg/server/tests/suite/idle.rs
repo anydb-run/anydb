@@ -90,6 +90,7 @@ impl SessionOpenSpi for CountingOpen {
 /// Authentication facts for a manually constructed idle session.
 fn idle_auth() -> SessionIdentity {
   SessionIdentity {
+    user_id: None,
     engine: EngineKind::Pg,
     tenant_id: TenantId::new(1),
     tenant_name: LocalHipStr::from("tenant-a"),

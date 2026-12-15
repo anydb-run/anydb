@@ -104,6 +104,48 @@ impl<B: KvClient> EmbedSqlSession<B> {
     timeout: TimeoutBudget,
     abort: &AbortToken,
   ) -> PgResult<ExecOutput<'s>> {
+    let mut meter = match self.plan.portal.get_mut(portal).and_then(|p| p.cpu.take()) {
+      Some(meter) => meter,
+      None => self.cpu_meter().await?,
+    };
+    let before = meter.used_ns();
+    let result = meter
+      .track(self.run_portal(portal, max_row, timeout, abort))
+      .await;
+    let result = self.finish_cpu(&meter, before, result);
+    // Encoding a partial batch may itself exhaust the budget. Release the stream
+    // now, even when the client never sends another Execute.
+    if let Err(err) = meter.check()
+      && !matches!(result, Ok((_, _, false)))
+    {
+      self.plan.active_portal.replace(None);
+      self.close_portal(portal).await?;
+      if self.txn.state == TransactionStatus::InTransaction {
+        self.txn.state = TransactionStatus::FailedTransaction;
+      }
+      return result.and(Err(diag::cpu_diag(err)));
+    }
+    let (offset, end, suspended) = result?;
+    if suspended && let Some(bound) = self.plan.portal.get_mut(portal) {
+      bound.cpu = Some(meter);
+    }
+    let cache = self
+      .plan
+      .portal
+      .get(portal)
+      .and_then(|p| p.cache.as_ref())
+      .ok_or_else(|| internal("portal cache is missing"))?;
+    self.plan.active_portal.replace(None);
+    Ok(cache.to_output(offset, end, suspended))
+  }
+
+  async fn run_portal(
+    &mut self,
+    portal: &str,
+    max_row: u32,
+    timeout: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<(usize, usize, bool)> {
     Box::pin(async move {
       // Publish the executing portal so a `COMMIT`/`ROLLBACK` issued through
       // it never closes its own result set.
@@ -586,18 +628,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       if let Some(bound) = self.plan.portal.get_mut(portal) {
         bound.row_off = end;
       }
-      self.flush_usage();
-      let bound = self
-        .plan
-        .portal
-        .get(portal)
-        .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?;
-      let Some(cache) = bound.cache.as_ref() else {
-        return Err(internal("portal cache is missing"));
-      };
-      let output = cache.to_output(offset.min(total), end, suspended);
-      self.plan.active_portal.replace(None);
-      Ok(output)
+      Ok((offset.min(total), end, suspended))
     })
     .await
   }

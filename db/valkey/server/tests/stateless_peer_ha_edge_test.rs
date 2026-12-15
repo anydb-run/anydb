@@ -106,6 +106,7 @@ fn install_tenant(auth: &MockAuthPlane, tenant_id: u64, name: &str) {
       commit_ts: Tso::ZERO,
       allocation_li: vec![EngineAllocation::new(tid, EngineKind::Valkey, 1, 0)],
       role_li: vec![TenantRole {
+        user_id: None,
         tenant_id: tid,
         engine: EngineKind::Valkey,
         role_id: RoleId::new(1),
@@ -511,6 +512,7 @@ fn cold_snapshot(max_conn: u32) -> TenantSnapshot {
     commit_ts: Tso::ZERO,
     allocation_li: vec![EngineAllocation::new(tenant_id, EngineKind::Valkey, 1, 0)],
     role_li: vec![TenantRole {
+      user_id: None,
       tenant_id,
       engine: EngineKind::Valkey,
       role_id: RoleId::new(1),
@@ -534,7 +536,7 @@ fn cold_snapshot(max_conn: u32) -> TenantSnapshot {
 }
 
 #[hio::test]
-async fn cold_kv_snapshot_load_enforces_max_conn_across_nodes() {
+async fn cold_kv_identity_load_enforces_max_conn_across_nodes() {
   let cluster = cluster::new_cluster();
   let store = cluster::tenant_store(&cluster, "valkey");
   let snapshot = cold_snapshot(2);
@@ -555,12 +557,13 @@ async fn cold_kv_snapshot_load_enforces_max_conn_across_nodes() {
       .expect("persist role");
   }
 
-  // Neither plane installs the snapshot in memory, so both logins must load it
-  // from `<prefix>_sys` through `load_by_name` on a cold cache.
+  // Each node must load only the login identity from the shared KV store.
   let auth_a = MockAuthPlane::with_tikv_node(8, store.clone(), 11, 0).expect("node a auth");
   let auth_b = MockAuthPlane::with_tikv_node(8, store, 12, 0).expect("node b auth");
-  assert_eq!(auth_a.plane().cached_tenant_cnt(), 0);
-  assert_eq!(auth_b.plane().cached_tenant_cnt(), 0);
+  for auth in [&auth_a, &auth_b] {
+    assert_eq!(auth.plane().cached_tenant_cnt(), 0);
+    assert_eq!(auth.plane().cached_identity_cnt(), 0);
+  }
 
   let source = AbortSource::new();
   let req = EngineLoginReq {
@@ -581,7 +584,19 @@ async fn cold_kv_snapshot_load_enforces_max_conn_across_nodes() {
     .await
     .expect("cold login on node b");
   assert_eq!(lookup_a.tenant_id(), TenantId::new(21));
-  assert_eq!(auth_a.plane().cached_tenant_cnt(), 1);
+  assert_eq!(lookup_b.tenant_id(), lookup_a.tenant_id());
+  let scans = cluster.scan_call_cnt();
+  for auth in [&auth_a, &auth_b] {
+    assert_eq!(auth.plane().cached_tenant_cnt(), 0);
+    assert_eq!(auth.plane().cached_identity_cnt(), 1);
+    let warm = auth
+      .resolve_auth(&req, TimeoutBudget::empty(), &source.token())
+      .await
+      .expect("warm login");
+    assert_eq!(warm.tenant_id(), lookup_a.tenant_id());
+    assert_eq!(warm.role_id(), lookup_a.role_id());
+    assert_eq!(cluster.scan_call_cnt(), scans);
+  }
 
   let lease_a1 = auth_a
     .acquire_conn_lease(&lookup_a, TimeoutBudget::empty(), &source.token())

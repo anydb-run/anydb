@@ -596,6 +596,7 @@ fn pg_proc_and_functiondef_reflect_routine_meta() {
 fn pg_get_userbyid_resolves_catalog_roles() {
   let (source, ctx) = setup();
   let source = source.with_role_li(vec![anydb_tenant::TenantRole {
+    user_id: None,
     role_id: RoleId::new(10),
     tenant_id: TenantId::new(1),
     pg_oid: 1_010,

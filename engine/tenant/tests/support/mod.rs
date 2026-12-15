@@ -459,6 +459,7 @@ pub fn snapshot_at(
     role_li: EngineKind::ALL
       .into_iter()
       .map(|engine| TenantRole {
+        user_id: None,
         tenant_id,
         role_id: RoleId::new(11),
         engine,

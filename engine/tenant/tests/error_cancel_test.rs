@@ -73,6 +73,7 @@ fn snapshot_of(spec: &SnapSpec<'_>) -> TenantSnapshot {
     allocation_li: vec![EngineAllocation::new(tenant_id, EngineKind::Pg, 1, 0)],
     role_li: if spec.with_role {
       vec![TenantRole {
+        user_id: None,
         tenant_id,
         role_id: RoleId::new(3),
         engine: EngineKind::Pg,

@@ -15,13 +15,14 @@
 
 use std::{borrow::Cow, net::IpAddr};
 
-use anydb_base::{Datum, HandleKind, IndexId, KeyRange, ScopeId};
+use anydb_base::{Datum, HandleKind, IndexId, KeyRange, ScopeId, SqlType};
 use anydb_catalog::FIRST_USER_PHYS_TABLE_ID;
 use anydb_int::{ExtInt, Int128, Uint128};
 use anydb_tuple::{
-  INT_HANDLE_LEN, INT_TAG, KeyDatum, VectorFloat32Ref, decode, decode_i64,
-  encode_common_handle_index_value, encode_i64, encode_key, encode_numeric_key_into,
-  encode_scope_datum, encode_value, push_index_prefix, scope_index_range,
+  BYTEA_TAG, INT_HANDLE_LEN, INT_TAG, KeyDatum, MAX_TAG, NON_UNIQUE_INDEX_VALUE,
+  VectorFloat32Ref, datum_len, decode, decode_i64, encode_common_handle_index_value, encode_i64,
+  encode_key, encode_numeric_key_into, encode_scope_datum, encode_value, push_index_prefix,
+  scope_index_range,
 };
 use smallvec::SmallVec;
 
@@ -129,19 +130,34 @@ pub fn hnsw_node_id(handle: &Handle) -> u64 {
   }
 }
 
+/// Validates the handle tail of a non-unique index key without allocating.
+pub(crate) fn validate_index_tail(tail: &[u8], kind: HandleKind) -> Result<()> {
+  match kind {
+    HandleKind::IntHandle => {
+      if tail.len() != INDEX_INT_HANDLE_LEN || tail.first() != Some(&INT_TAG) {
+        return Err(Error::CorruptEntry("integer handle tail width"));
+      }
+      let _ = decode_i64(&tail[1..])?;
+      Ok(())
+    }
+    HandleKind::CommonHandle => {
+      if tail.is_empty() {
+        return Err(Error::CorruptEntry("empty common handle tail"));
+      }
+      Ok(())
+    }
+  }
+}
+
 /// Decodes the handle tail of a non-unique index key.
 ///
 /// The persisted [`HandleKind`] selects the layout: an integer handle must be
 /// the tagged nine-byte tail, while a common handle keeps its memcomparable
 /// bytes verbatim. The width alone never decides the kind.
 pub fn decode_index_tail(tail: &[u8], kind: HandleKind) -> Result<Handle> {
+  validate_index_tail(tail, kind)?;
   match kind {
-    HandleKind::IntHandle => {
-      if tail.len() != INDEX_INT_HANDLE_LEN || tail.first() != Some(&INT_TAG) {
-        return Err(Error::CorruptEntry("integer handle tail width"));
-      }
-      Ok(Handle::Int(decode_i64(&tail[1..])?))
-    }
+    HandleKind::IntHandle => Ok(Handle::Int(decode_i64(&tail[1..])?)),
     HandleKind::CommonHandle => Ok(Handle::Common(tail.to_vec())),
   }
 }
@@ -155,6 +171,42 @@ pub fn encode_unique_value(handle: &Handle) -> Result<Vec<u8>> {
   match handle {
     Handle::Int(value) => Ok(value.to_be_bytes().to_vec()),
     Handle::Common(raw) => Ok(encode_common_handle_index_value(raw)?.into_vec()),
+  }
+}
+
+/// Validates and returns the common-handle slice inside a unique value.
+fn unique_common_slice(value: &[u8]) -> Result<&[u8]> {
+  if !value.starts_with(&[0, 125, 1, 127]) {
+    return Err(Error::CorruptEntry("common unique value header"));
+  }
+  let len_raw = value
+    .get(4..CLUSTERED_VALUE_HEAD_LEN)
+    .ok_or(Error::CorruptEntry("clustered value header"))?;
+  let mut len_buf = [0_u8; 2];
+  len_buf.copy_from_slice(len_raw);
+  let len = usize::from(u16::from_be_bytes(len_buf));
+  let raw = value
+    .get(CLUSTERED_VALUE_HEAD_LEN..CLUSTERED_VALUE_HEAD_LEN + len)
+    .ok_or(Error::CorruptEntry("clustered handle bytes"))?;
+  if value.len() != CLUSTERED_VALUE_HEAD_LEN + len {
+    return Err(Error::CorruptEntry("clustered value trailing bytes"));
+  }
+  Ok(raw)
+}
+
+/// Validates a TiKV unique-index value without allocating a [`Handle`].
+pub(crate) fn validate_unique_value(value: &[u8], kind: HandleKind) -> Result<()> {
+  match kind {
+    HandleKind::IntHandle => {
+      if value.len() != INT_HANDLE_LEN {
+        return Err(Error::CorruptEntry("integer unique value width"));
+      }
+      Ok(())
+    }
+    HandleKind::CommonHandle => {
+      let _ = unique_common_slice(value)?;
+      Ok(())
+    }
   }
 }
 
@@ -172,24 +224,7 @@ pub fn decode_unique_value(value: &[u8], kind: HandleKind) -> Result<Handle> {
       raw.copy_from_slice(value);
       Ok(Handle::Int(i64::from_be_bytes(raw)))
     }
-    HandleKind::CommonHandle => {
-      if !value.starts_with(&[0, 125, 1, 127]) {
-        return Err(Error::CorruptEntry("common unique value header"));
-      }
-      let len_raw = value
-        .get(4..CLUSTERED_VALUE_HEAD_LEN)
-        .ok_or(Error::CorruptEntry("clustered value header"))?;
-      let mut len_buf = [0_u8; 2];
-      len_buf.copy_from_slice(len_raw);
-      let len = usize::from(u16::from_be_bytes(len_buf));
-      let raw = value
-        .get(CLUSTERED_VALUE_HEAD_LEN..CLUSTERED_VALUE_HEAD_LEN + len)
-        .ok_or(Error::CorruptEntry("clustered handle bytes"))?;
-      if value.len() != CLUSTERED_VALUE_HEAD_LEN + len {
-        return Err(Error::CorruptEntry("clustered value trailing bytes"));
-      }
-      Ok(Handle::Common(raw.to_vec()))
-    }
+    HandleKind::CommonHandle => Ok(Handle::Common(unique_common_slice(value)?.to_vec())),
   }
 }
 
@@ -373,6 +408,73 @@ pub enum ScalarValue {
   Vector(Vec<f32>),
 }
 
+impl ScalarValue {
+  /// Whether a key column of `ty` can be losslessly reconstructed from an index key.
+  ///
+  /// Normalized keys (`float`, `numeric`, `jsonb`, `inet`) and collation-sensitive
+  /// text keys stay on the base-table lookup path; integer keys keep their exact
+  /// value in both local index keys and TiKV coprocessor responses.
+  #[inline]
+  pub const fn is_covering_key_type(ty: SqlType) -> bool {
+    matches!(
+      ty,
+      SqlType::Bool
+        | SqlType::Int1
+        | SqlType::Int2
+        | SqlType::Year
+        | SqlType::Int4
+        | SqlType::Int8
+        | SqlType::Uint1
+        | SqlType::Uint2
+        | SqlType::Uint4
+        | SqlType::Xid
+        | SqlType::Cid
+        | SqlType::Uint8
+        | SqlType::Set64
+        | SqlType::Oid
+    )
+  }
+
+  /// Whether an `INCLUDE` column of `ty` can be losslessly reconstructed from an index value.
+  #[inline]
+  pub const fn is_covering_include_type(ty: SqlType) -> bool {
+    Self::is_covering_key_type(ty)
+      || matches!(
+        ty,
+        SqlType::Int128
+          | SqlType::Uint128
+          | SqlType::Float4
+          | SqlType::BinaryFloat
+          | SqlType::Float8
+          | SqlType::BinaryDouble
+          | SqlType::Text
+          | SqlType::Varchar
+          | SqlType::Char
+          | SqlType::Bpchar
+          | SqlType::Name
+          | SqlType::Clob
+          | SqlType::Json
+          | SqlType::Bytea
+          | SqlType::Raw
+          | SqlType::Blob
+          | SqlType::Uuid
+          | SqlType::Date
+          | SqlType::Time
+          | SqlType::Timestamp
+          | SqlType::TimestampTz
+          | SqlType::TimeTz
+          | SqlType::Interval
+          | SqlType::Numeric
+          | SqlType::Money
+          | SqlType::Inet
+          | SqlType::Cidr
+          | SqlType::Jsonb
+          | SqlType::Vector
+      )
+      || ty.is_array()
+  }
+}
+
 /// Converts one decoded datum into its owned scalar form.
 pub fn scalar(value: KeyDatum<'_>) -> Result<ScalarValue> {
   Ok(match value {
@@ -423,6 +525,159 @@ pub fn decode_value_datum_li(raw: &[u8]) -> Result<Vec<ScalarValue>> {
     out.push(scalar(value)?);
   }
   Ok(out)
+}
+
+/// Skips one encoded datum without allocating after rejecting sentinel tags.
+fn skip_entry_datum(data: &[u8]) -> Result<&[u8]> {
+  if data.first() == Some(&MAX_TAG) || (data.len() == 1 && data[0] == BYTEA_TAG) {
+    return Err(Error::CorruptEntry("sentinel datum in an index entry"));
+  }
+  let len = datum_len(data)?;
+  data
+    .get(len..)
+    .ok_or(Error::CorruptEntry("truncated datum in an index entry"))
+}
+
+/// Decodes only the sorted `need_pos_li` key columns from `raw` into `out`.
+///
+/// Unrequested columns are skipped without allocating and the unconsumed handle
+/// tail is returned along with whether any key column was `NULL`.
+pub(crate) fn decode_covering_key_into<'a>(
+  raw: &'a [u8],
+  count: usize,
+  need_pos_li: &[usize],
+  out: &mut Vec<ScalarValue>,
+) -> Result<(bool, &'a [u8])> {
+  out.clear();
+  let mut data = raw;
+  let mut any_null = false;
+  let mut next_idx = 0usize;
+  for pos in 0..count {
+    any_null |= data.first() == Some(&0x00);
+    if need_pos_li.get(next_idx) == Some(&pos) {
+      let value = decode(&mut data)?;
+      out.push(scalar(value)?);
+      next_idx += 1;
+    } else {
+      data = skip_entry_datum(data)?;
+    }
+  }
+  if next_idx != need_pos_li.len() {
+    return Err(Error::InvalidSpec("covering key position out of range"));
+  }
+  Ok((any_null, data))
+}
+
+/// `(is_common, handle_bytes, include_raw)` split from a unique `INCLUDE` value.
+pub(crate) type LocalUniqueInclude<'a> = (bool, &'a [u8], &'a [u8]);
+
+/// Validates and splits `(is_common, handle_bytes, include_raw)` of a unique `INCLUDE` value.
+pub(crate) fn split_local_unique_include(value: &[u8]) -> Result<LocalUniqueInclude<'_>> {
+  let common = match value.get(1) {
+    Some(0) => false,
+    Some(1) => true,
+    Some(_) => return Err(Error::CorruptEntry("local unique include flag")),
+    None => return Err(Error::CorruptEntry("local unique include header")),
+  };
+  let len_raw = value
+    .get(2..4)
+    .ok_or(Error::CorruptEntry("local unique include header"))?;
+  let len = usize::from(u16::from_le_bytes([len_raw[0], len_raw[1]]));
+  let handle_byte = value
+    .get(4..4 + len)
+    .ok_or(Error::CorruptEntry("local unique include handle"))?;
+  let include_raw = value
+    .get(4 + len..)
+    .ok_or(Error::CorruptEntry("local unique include payload"))?;
+  if common && handle_byte.is_empty() {
+    return Err(Error::CorruptEntry("empty common handle"));
+  }
+  if !common
+    && (handle_byte.len() != INDEX_INT_HANDLE_LEN || handle_byte.first() != Some(&INT_TAG))
+  {
+    return Err(Error::CorruptEntry("local unique integer handle width"));
+  }
+  Ok((common, handle_byte, include_raw))
+}
+
+/// Validates a non-partitioned value layout and returns its `INCLUDE` slice when present.
+pub(crate) fn covering_include_raw(
+  unique: bool,
+  has_include: bool,
+  handle_kind: HandleKind,
+  payload: &[u8],
+  has_tail: bool,
+) -> Result<Option<&[u8]>> {
+  let first = payload.first().copied();
+  match (unique, has_tail, has_include) {
+    (true, true, true) => {
+      if first != Some(LOCAL_INCLUDE_TAG) {
+        return Err(Error::CorruptEntry("demoted unique entry has no include tag"));
+      }
+      Ok(Some(&payload[1..]))
+    }
+    (true, false, true) => {
+      if first != Some(LOCAL_UNIQUE_INCLUDE_TAG) {
+        return Err(Error::CorruptEntry("unique include entry has no tag"));
+      }
+      Ok(Some(split_local_unique_include(payload)?.2))
+    }
+    (true, false, false) => {
+      validate_unique_value(payload, handle_kind)?;
+      Ok(None)
+    }
+    (false, false, _) => Err(Error::CorruptEntry("non-unique entry has no handle tail")),
+    (false, true, true) => {
+      if first != Some(LOCAL_INCLUDE_TAG) {
+        return Err(Error::CorruptEntry("covered entry has no include tag"));
+      }
+      Ok(Some(&payload[1..]))
+    }
+    (_, true, false) => {
+      if payload == NON_UNIQUE_INDEX_VALUE.as_slice() {
+        Ok(None)
+      } else {
+        Err(Error::CorruptEntry("unexpected non-unique index value"))
+      }
+    }
+  }
+}
+
+/// Decodes only the sorted `need_pos_li` `INCLUDE` columns from `raw` into `out`.
+///
+/// When `need_pos_li` is empty this returns immediately without decoding the
+/// payload so key-only covering scans avoid per-row value allocation.
+pub(crate) fn decode_covering_value_into(
+  raw: &[u8],
+  expected_len: usize,
+  need_pos_li: &[usize],
+  out: &mut Vec<ScalarValue>,
+) -> Result<()> {
+  out.clear();
+  if need_pos_li.is_empty() {
+    return Ok(());
+  }
+  let mut data = raw;
+  let mut next_idx = 0usize;
+  for pos in 0..expected_len {
+    if data.is_empty() {
+      return Err(Error::CorruptEntry("include column count mismatch"));
+    }
+    if need_pos_li.get(next_idx) == Some(&pos) {
+      let value = decode(&mut data)?;
+      out.push(scalar(value)?);
+      next_idx += 1;
+    } else {
+      data = skip_entry_datum(data)?;
+    }
+  }
+  if next_idx != need_pos_li.len() {
+    return Err(Error::InvalidSpec("covering include position out of range"));
+  }
+  if !data.is_empty() {
+    return Err(Error::CorruptEntry("include column count mismatch"));
+  }
+  Ok(())
 }
 
 /// Validates the physical identity shared by every index key helper.

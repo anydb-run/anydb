@@ -122,6 +122,7 @@ fn non_login_role_is_rejected() -> TestResult {
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
     let group = anydb_tenant::TenantRole {
+      user_id: None,
       role_id: RoleId::new(77),
       tenant_id: tenant.tenant_id,
       engine: EngineKind::Pg,

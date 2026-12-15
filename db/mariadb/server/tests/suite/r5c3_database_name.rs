@@ -107,10 +107,7 @@ async fn concurrent_create_database_allows_only_one_and_returns_1007() {
 #[hio::test]
 async fn case_mode_cross_tenant_rename_drop_recreate_and_if_not_exists_race() {
   assert_eq!(normalize_db_name("AppDb").as_ref(), "AppDb");
-  assert_eq!(
-    normalize_db_name_with_mode("AppDb", 1).as_ref(),
-    "appdb"
-  );
+  assert_eq!(normalize_db_name_with_mode("AppDb", 1).as_ref(), "appdb");
 
   let cluster = MockCluster::new();
   let budget = TimeoutBudget::empty();

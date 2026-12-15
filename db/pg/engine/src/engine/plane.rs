@@ -104,6 +104,7 @@ pub(crate) struct RuntimePlane {
   pub(crate) on_conflict_defer_autoid: bool,
   /// Whether READ COMMITTED checks the commit timestamp of each read.
   pub(crate) enable_rc_check_ts: bool,
+  pub(crate) cpu_policy: GroupPolicy,
   /// Worker sink forwarding usage slices to the Infra core.
   pub(crate) usage_sink: RefCell<Option<UsageSink>>,
   /// Compacted usage totals indexed by `(tenant_id, db_id)`.

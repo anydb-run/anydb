@@ -73,7 +73,13 @@ fn pg_proc_aclexplode_matches_pg19_signature() {
   assert_eq!(proc_row.arg_mode_li, &['i', 'o', 'o', 'o', 'o']);
   assert_eq!(
     proc_row.arg_name_li,
-    &["acl", "grantor", "grantee", "privilege_type", "is_grantable"]
+    &[
+      "acl",
+      "grantor",
+      "grantee",
+      "privilege_type",
+      "is_grantable"
+    ]
   );
 }
 
@@ -92,7 +98,12 @@ fn relacl_and_aclexplode_handle_grant_option_public_and_quoting() {
   source.push_table_acl_grant(
     DatabaseId::new(1),
     table.meta.table_id,
-    (RoleId::new(20), PRIV_SELECT | PRIV_INSERT, PRIV_INSERT, RoleId::new(10)),
+    (
+      RoleId::new(20),
+      PRIV_SELECT | PRIV_INSERT,
+      PRIV_INSERT,
+      RoleId::new(10),
+    ),
   );
   source.push_table_acl_grant(
     DatabaseId::new(1),
@@ -174,11 +185,19 @@ fn aclexplode_handles_null_empty_and_errors() {
   let source = SnapshotSource::from_snapshot(&snapshot).with_role_li(vec![role(10, 10, "admin")]);
   let ctx = sys_ctx();
 
-  assert!(eval_aclexplode(&ctx, &source, &[OwnedDatum::Null]).expect("null").is_empty());
   assert!(
-    eval_aclexplode(&ctx, &source, &[OwnedDatum::Array(SqlArray::empty(SqlType::Text))])
-      .expect("empty arr")
+    eval_aclexplode(&ctx, &source, &[OwnedDatum::Null])
+      .expect("null")
       .is_empty()
+  );
+  assert!(
+    eval_aclexplode(
+      &ctx,
+      &source,
+      &[OwnedDatum::Array(SqlArray::empty(SqlType::Text))]
+    )
+    .expect("empty arr")
+    .is_empty()
   );
   assert!(
     eval_aclexplode(&ctx, &source, &[OwnedDatum::Text("{}".into())])
@@ -190,7 +209,12 @@ fn aclexplode_handles_null_empty_and_errors() {
   assert!(eval_aclexplode(&ctx, &source, &[OwnedDatum::Array(null_elem_arr)]).is_err());
   assert!(eval_aclexplode(&ctx, &source, &[OwnedDatum::Text("{bad}".into())]).is_err());
   assert!(
-    eval_aclexplode(&ctx, &source, &[OwnedDatum::Text("{=r/missing_role}".into())]).is_err()
+    eval_aclexplode(
+      &ctx,
+      &source,
+      &[OwnedDatum::Text("{=r/missing_role}".into())]
+    )
+    .is_err()
   );
 }
 

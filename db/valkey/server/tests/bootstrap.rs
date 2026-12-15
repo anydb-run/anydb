@@ -94,6 +94,7 @@ fn bootstrap_never_overwrites_the_existing_tenant_policy() {
 
 fn admin_role(tenant_id: TenantId, role_id: RoleId) -> TenantRole {
   TenantRole {
+    user_id: None,
     tenant_id,
     role_id,
     engine: EngineKind::Valkey,

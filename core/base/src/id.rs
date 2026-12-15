@@ -82,6 +82,11 @@ define_id!(
   "Identifies one column; also used as the Apache Fory tag id."
 );
 define_id!(IndexId, u64, "Identifies one secondary index.");
+define_id!(
+  UserId,
+  u64,
+  "Stable tenant user shared across engine logins."
+);
 define_id!(RoleId, u64, "Identifies one role.");
 
 /// Non-zero tenant identifier of a real user tenant.

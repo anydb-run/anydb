@@ -97,6 +97,9 @@ pub(crate) async fn spawn_listener_li(ctx: ModuleCtx<'_>) -> Result<Vec<Listener
       .with_shared_outbound_from(&listen_li[0].1);
     listen_li.push((addr, tls_server));
   }
+  for (_, server) in &listen_li {
+    scope.attach_policy(server.cpu_policy())?;
+  }
   // Every listener of this core shares one CDC consumer, so the plaintext and
   // TLS servers never open two full keyspace streams. Same-thread listeners are
   // additionally linked through the mesh for zero-latency local fan-out.
@@ -213,11 +216,13 @@ pub fn valkey_server<B: KvClient + 'static, P: GcPd + Clone + 'static>(
   usage: UsageSender,
   node_id: u64,
 ) -> ValkeyServer<B, NoopWake, P> {
-  ValkeyServer::with_backend(auth, backend)
+  let server = ValkeyServer::with_backend(auth, backend)
     .with_control_client(control)
     .with_shared_active_table(active)
     .with_usage(usage)
-    .with_node_id(node_id)
+    .with_node_id(node_id);
+  server.cpu_policy().enable();
+  server
 }
 
 /// Serves one bound Valkey listener until shutdown.

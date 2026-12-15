@@ -32,6 +32,7 @@ mod command_key_meta;
 mod command_list;
 mod command_lua;
 mod command_monitor;
+mod command_other;
 mod command_search;
 mod command_set;
 mod command_slowlog;

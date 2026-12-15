@@ -1,15 +1,8 @@
 //! Unique database-name key, concurrency, point-lookup bound, rename, drop and rollback.
 
-use std::{
-  cell::Cell,
-  error,
-  rc::Rc,
-  time::Instant,
-};
+use std::{cell::Cell, error, rc::Rc, time::Instant};
 
-use anydb_base::{
-  DatabaseId, RoleId, TenantId, TimeoutBudget, TimeoutCeiling,
-};
+use anydb_base::{DatabaseId, RoleId, TenantId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{
   Catalog, DatabaseMeta, Error, FIRST_USER_OID, RenameDatabaseReq, db_key, db_name_key,
   db_norm_key, db_tenant_prefix, parse_db_key, parse_db_name_key,
@@ -240,7 +233,10 @@ fn concurrent_register_same_name_allows_only_one_winner() -> TestResult {
 
     let ok_cnt = usize::from(res_a.is_ok()) + usize::from(res_b.is_ok());
     assert_eq!(ok_cnt, 1, "exactly one concurrent creator must win");
-    let err = res_a.err().or_else(|| res_b.err()).ok_or("expected loser")?;
+    let err = res_a
+      .err()
+      .or_else(|| res_b.err())
+      .ok_or("expected loser")?;
     assert!(matches!(err, Error::DatabaseExists { .. }));
 
     // A second tenant can still create the exact same name concurrently.
@@ -248,20 +244,8 @@ fn concurrent_register_same_name_allows_only_one_winner() -> TestResult {
     cat_b
       .register_database_named_ts(other_tenant, &meta_b, "orders", None, budget)
       .await?;
-    assert_eq!(
-      cat_a
-        .list_database_li(tenant, budget)
-        .await?
-        .len(),
-      1
-    );
-    assert_eq!(
-      cat_a
-        .list_database_li(other_tenant, budget)
-        .await?
-        .len(),
-      1
-    );
+    assert_eq!(cat_a.list_database_li(tenant, budget).await?.len(), 1);
+    assert_eq!(cat_a.list_database_li(other_tenant, budget).await?.len(), 1);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -272,7 +256,10 @@ fn get_database_by_name_uses_at_most_two_point_lookups() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let probe = ProbeClient::new(MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?));
+    let probe = ProbeClient::new(MockTiKvClient::new(
+      cluster.clone(),
+      cluster.codec("anydb")?,
+    ));
     let catalog = Catalog::new(probe.clone())?;
     let tenant = TenantId::new(5);
     let budget = TimeoutBudget::empty();
@@ -306,7 +293,10 @@ fn rename_drop_recreate_and_commit_rollback_keep_name_key_consistent() -> TestRe
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let probe = ProbeClient::new(MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?));
+    let probe = ProbeClient::new(MockTiKvClient::new(
+      cluster.clone(),
+      cluster.codec("anydb")?,
+    ));
     let catalog = Catalog::new(probe.clone())?;
     let tenant = TenantId::new(9);
     let budget = TimeoutBudget::empty();

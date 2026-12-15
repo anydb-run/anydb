@@ -11,7 +11,7 @@ use core::mem::size_of;
 
 use anydb_base::{
   AuthCredential, CredentialKind, DatabaseId, EngineKind, LeaseOwnerId, NodeId, RoleId, RoleScope,
-  TenantId, Tso,
+  TenantId, Tso, UserId,
 };
 use anydb_catalog::wire::{Reader, Writer, decode_timeout_ceiling, encode_timeout_ceiling};
 use hipstr::LocalHipStr;
@@ -27,6 +27,7 @@ use crate::{
 
 /// Only value layout written by this crate.
 const FORMAT: u8 = 1;
+const BOUND_ROLE_FORMAT: u8 = 2;
 
 /// Encodes one tenant row.
 pub(crate) fn encode_tenant(meta: &TenantMeta) -> Result<Vec<u8>> {
@@ -171,8 +172,15 @@ pub(crate) fn decode_conn_lease(raw: &[u8]) -> Result<ConnLeaseSlice> {
 pub(crate) fn encode_role(role: &TenantRole) -> Result<Vec<u8>> {
   validate_role(role)?;
   let mut w = Writer::with_capacity(160);
-  w.u8(FORMAT);
+  w.u8(if role.user_id.is_some() {
+    BOUND_ROLE_FORMAT
+  } else {
+    FORMAT
+  });
   w.u64(role.tenant_id.get());
+  if let Some(user_id) = role.user_id {
+    w.u64(user_id.get());
+  }
   w.u64(role.role_id.get());
   w.u8(role.engine as u8);
   w.u32(role.pg_oid);
@@ -197,10 +205,13 @@ pub(crate) fn encode_role(role: &TenantRole) -> Result<Vec<u8>> {
 /// Decodes one tenant role row.
 pub(crate) fn decode_role(raw: &[u8]) -> Result<TenantRole> {
   let mut r = Reader::new(raw);
-  if read_u8(&mut r)? != FORMAT {
-    return Err(Error::CorruptValue);
-  }
+  let format = read_u8(&mut r)?;
   let tenant_id = TenantId::new(read_u64(&mut r)?);
+  let user_id = match format {
+    FORMAT => None,
+    BOUND_ROLE_FORMAT => Some(UserId::new(read_u64(&mut r)?)),
+    _ => return Err(Error::CorruptValue),
+  };
   let role_id = RoleId::new(read_u64(&mut r)?);
   let engine = EngineKind::from_tag(read_u8(&mut r)?).ok_or(Error::CorruptValue)?;
   let pg_oid = read_u32(&mut r)?;
@@ -212,6 +223,7 @@ pub(crate) fn decode_role(raw: &[u8]) -> Result<TenantRole> {
     _ => return Err(Error::CorruptValue),
   };
   let role = TenantRole {
+    user_id,
     tenant_id,
     role_id,
     engine,
@@ -382,7 +394,7 @@ fn validate_name(name: &str) -> Result<()> {
 /// Rejects a role name or connection limit that violates the persisted model.
 fn validate_role(role: &TenantRole) -> Result<()> {
   validate_name(role.name.as_str())?;
-  if role.conn_limit < -1 {
+  if role.conn_limit < -1 || role.user_id.is_some_and(|id| id.get() == 0) {
     return Err(Error::CorruptValue);
   }
   Ok(())

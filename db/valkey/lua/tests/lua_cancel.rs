@@ -110,7 +110,8 @@ fn pcall_cannot_swallow_a_timeout() {
   let deadline = Instant::now() + Duration::from_millis(2);
   let budget = TimeoutBudget::new(Some(deadline), None, None);
   let proto = compile("local ok = pcall(function() while true do end end) return ok");
-  let mut vm = new_vm();
+  // Optimized builds may exhaust the independent instruction quota before the deadline.
+  let mut vm = LuaVm::with_host_budget(NullHost, u32::MAX);
   let err = block_on(vm.execute_with_timeout(&proto, &abort, budget))
     .expect_err("timeout must escape pcall");
   assert!(matches!(
@@ -133,3 +134,39 @@ fn long_native_loops_are_charged() {
 
 mod support;
 pub use support::{NullHost, block_on, new_vm};
+
+#[test]
+fn cpu_limit_escapes_pcall_and_coroutine() {
+  use std::num::NonZeroU32;
+
+  use anydb_base::cpu::CpuMeter;
+  for src in [
+    "local ok=pcall(function() while true do end end) return ok",
+    "local s=string.rep('a',500) return pcall(function() return string.match(s,'^a*a*a*b') end)",
+    "local t=coroutine.create(function() while true do end end) return coroutine.resume(t)",
+  ] {
+    let source = AbortSource::new();
+    let mut vm = LuaVm::with_host_budget(NullHost, u32::MAX);
+    let mut meter = CpuMeter::new(NonZeroU32::new(1));
+    let err = block_on(meter.track(vm.execute(&compile(src), &source.token())))
+      .unwrap()
+      .unwrap_err();
+    assert!(matches!(err, Error::Base(BaseError::CpuLimit)), "{err:?}");
+    assert!(meter.used_ns() >= 1_000_000);
+    assert!(block_on(vm.execute(&compile("return 1"), &source.token())).is_ok());
+  }
+}
+
+#[test]
+fn deep_pattern_stops_before_exhausting_the_worker_stack() {
+  let source = AbortSource::new();
+  let mut vm = new_vm();
+  let simple = compile("local s=string.rep('a',5000) return string.len(string.match(s,s))");
+  assert!(block_on(vm.execute(&simple, &source.token())).is_ok());
+  let proto = compile("return string.match(string.rep('a',5000),string.rep('a?',5000))");
+  let err = block_on(vm.execute(&proto, &source.token())).unwrap_err();
+  assert!(
+    matches!(err, Error::Runtime("pattern too complex")),
+    "{err:?}"
+  );
+}

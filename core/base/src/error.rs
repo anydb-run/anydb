@@ -116,6 +116,10 @@ pub enum Error {
   #[error("{0}")]
   Timeout(TimeoutKind),
 
+  /// The active query exhausted its group CPU budget.
+  #[error("query CPU time limit exceeded")]
+  CpuLimit,
+
   /// The user or a cooperating caller cancelled the operation.
   #[error("operation canceled")]
   Canceled,
@@ -165,7 +169,7 @@ impl Error {
       Self::Codec(_) => SQLSTATE_DATA_EXCEPTION,
       Self::Sql(_) => SQLSTATE_SYNTAX_ERROR,
       Self::Timeout(kind) => kind.sqlstate(),
-      Self::Canceled => SQLSTATE_QUERY_CANCELED,
+      Self::CpuLimit | Self::Canceled => SQLSTATE_QUERY_CANCELED,
       Self::Internal(_) => SQLSTATE_INTERNAL_ERROR,
       Self::FailedTxn => SQLSTATE_IN_FAILED_TXN,
       Self::Deadlock => SQLSTATE_DEADLOCK_DETECTED,
@@ -216,6 +220,7 @@ impl Error {
       Self::Conflict => SqlDiag::new(sqlstate, "transaction conflict"),
       Self::DatumType => SqlDiag::new(sqlstate, "datatype mismatch"),
       Self::Auth => SqlDiag::new(sqlstate, "authentication failed"),
+      Self::CpuLimit => SqlDiag::new(sqlstate, "query CPU time limit exceeded"),
       Self::Canceled => SqlDiag::new(sqlstate, "operation canceled"),
       Self::FailedTxn => SqlDiag::new(
         sqlstate,

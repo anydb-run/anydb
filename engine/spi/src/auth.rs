@@ -3,7 +3,7 @@
 use core::{future::Future, net::IpAddr};
 
 use anydb_base::{
-  DatabaseId, EngineKind, Error, RoleId, RoleScope, TenantId, TimeoutBudget, TimeoutCeiling,
+  DatabaseId, EngineKind, Error, RoleId, RoleScope, TenantId, TimeoutBudget, TimeoutCeiling, UserId,
 };
 use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
@@ -114,6 +114,8 @@ pub struct SessionIdentity {
   pub db_name: LocalHipStr<'static>,
   /// Authenticated role or ACL user id.
   pub role_id: RoleId,
+  /// Explicit cross-engine owner. Legacy and system roles have no implicit mapping.
+  pub user_id: Option<UserId>,
   /// Bare authenticated user name.
   pub role_name: LocalHipStr<'static>,
   /// Role privilege tier.

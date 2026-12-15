@@ -10,7 +10,7 @@ use std::{
 use anydb_net::{Error, ListenerCfg, NetListener, TlsAcceptorSlot, TlsSource, TlsSourceTable};
 use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
-  cert::{CertLoader, CertStoreCfg, EvictPolicy},
+  cert::{CertLoader, CertScope, CertStoreCfg, EvictPolicy},
   current_net_core,
   tcp::TcpStream,
   time::{sleep, timeout},
@@ -70,18 +70,37 @@ fn listen() -> io::Result<(NetListener, SocketAddr)> {
 
 #[hio::test]
 async fn exact_host_selects_its_own_certificate() -> io::Result<()> {
-  let mat_a = CertMaterial::new("a.tenant.local")?;
+  // Warm the fallback and wildcard before looking up either exact entry.
+  let fallback = CertMaterial::new("unknown.example")?;
+  let mat_a = CertMaterial::new("*.tenant.local")?;
   let mat_b = CertMaterial::new("b.tenant.local")?;
-  let source_li = vec![
-    ("a.tenant.local".to_owned().into(), mat_a.source()),
-    ("b.tenant.local".to_owned().into(), mat_b.source()),
+  let mat_c = CertMaterial::new("c.tenant.local")?;
+  let table = TlsSourceTable::new();
+  table.set_default(fallback.source());
+  table.insert("*.TENANT.local", mat_a.source());
+  table.insert("B.Tenant.Local", mat_b.source());
+  table.insert("c.tenant.local", mat_c.source());
+  let cfg = CertStoreCfg::new().with_idle_ttl(Duration::ZERO);
+  let slot = TlsAcceptorSlot::with_table(table, Vec::new(), cfg).map_err(io::Error::other)?;
+  let hosts = [
+    "unknown.example",
+    "a.tenant.local",
+    "b.tenant.local",
+    "c.tenant.local",
+    "d.tenant.local",
+    "unknown.example",
+    "unknown.example",
   ];
-  let slot = TlsAcceptorSlot::with_sni(source_li, Vec::new()).map_err(io::Error::other)?;
   let (listener, addr) = listen()?;
 
   let server_slot = slot.clone();
   let server = async move {
-    for host in ["a.tenant.local", "b.tenant.local"] {
+    for (idx, host) in hosts.into_iter().enumerate() {
+      if idx == hosts.len() - 1 {
+        // The default and wildcard each occupied a single cache entry.
+        assert_eq!(server_slot.load_cnt(), Some(4));
+        server_slot.sweep().await.map_err(io::Error::other)?;
+      }
       let mut conn = listener
         .accept_tls(&server_slot)
         .await
@@ -92,11 +111,17 @@ async fn exact_host_selects_its_own_certificate() -> io::Result<()> {
       conn.io.write_all(buf[..n].to_vec()).await.0?;
       conn.io.flush().await?;
     }
+    assert_eq!(server_slot.load_cnt(), Some(5));
     Ok::<(), io::Error>(())
   };
 
   let client = async move {
-    for (mat, host) in [(&mat_a, "a.tenant.local"), (&mat_b, "b.tenant.local")] {
+    for (mat, host) in [
+      &fallback, &mat_a, &mat_b, &mat_c, &mat_a, &fallback, &fallback,
+    ]
+    .into_iter()
+    .zip(hosts)
+    {
       let tcp = TcpStream::connect(current_net_core(), addr).await?;
       let connector = TlsConnector::new(mat.client_cfg().into(), current_net_core().shared_pool());
       // Each client trusts only its own certificate, so a wrong SNI selection
@@ -176,10 +201,61 @@ async fn wildcard_bundle_answers_every_child_once() -> io::Result<()> {
 }
 
 #[hio::test]
+async fn mixed_case_exact_precedes_a_single_label_wildcard() -> io::Result<()> {
+  let table = TlsSourceTable::new();
+  table.insert(
+    "Api.Tenant.Local",
+    CertMaterial::new("api.tenant.local")?.source(),
+  );
+  table.insert(
+    "*.TENANT.local",
+    CertMaterial::new("*.tenant.local")?.source(),
+  );
+
+  for (host, scope) in [
+    ("API.tenant.LOCAL", None),
+    ("Other.Tenant.Local", Some(CertScope::Wildcard)),
+  ] {
+    let bundle = table
+      .load(Some(host))
+      .await
+      .map_err(io::Error::other)?
+      .ok_or_else(|| io::Error::other("missing certificate"))?;
+    assert_eq!(bundle.scope, scope, "{host}");
+  }
+  for host in ["tenant.local", "a.b.tenant.local"] {
+    assert!(
+      table
+        .load(Some(host))
+        .await
+        .map_err(io::Error::other)?
+        .is_none(),
+      "{host}"
+    );
+  }
+  Ok(())
+}
+
+#[hio::test]
 async fn negative_answer_is_cached_then_evicted() -> io::Result<()> {
+  check_negative(None).await
+}
+
+#[hio::test]
+async fn slot_insert_invalidates_a_cached_miss_before_expiry() -> io::Result<()> {
+  check_negative(Some("Late.TENANT.local")).await?;
+  check_negative(Some("*.Tenant.LOCAL")).await
+}
+
+async fn check_negative(registration: Option<&'static str>) -> io::Result<()> {
   let host = "late.tenant.local";
   let mat = CertMaterial::new(host)?;
-  let neg_ttl = Duration::from_millis(20);
+  // The insertion test must not pass by waiting out the TTL.
+  let neg_ttl = if registration.is_some() {
+    Duration::from_secs(60)
+  } else {
+    Duration::from_millis(20)
+  };
   let cfg = CertStoreCfg::new()
     .with_evict_policy(EvictPolicy::Lru)
     .with_neg_ttl(neg_ttl);
@@ -227,16 +303,20 @@ async fn negative_answer_is_cached_then_evicted() -> io::Result<()> {
       Some(1),
       "the second attempt must hit the negative cache"
     );
-    // Registering the certificate does not clear the cached negative answer.
-    client_table.insert(host.to_owned(), source);
     assert_eq!(client_slot.neg_cnt(), Some(1));
-    // A coarse timer may fire slightly early under load, so retry the sweep
-    // until the expired negative answer is gone instead of trusting one sleep.
-    for _ in 0..50 {
-      sleep(neg_ttl).await;
-      client_slot.sweep().await.map_err(io::Error::other)?;
-      if client_slot.neg_cnt() == Some(0) {
-        break;
+    if let Some(key) = registration {
+      client_slot.insert(key, source).map_err(io::Error::other)?;
+    } else {
+      // Updating the loader alone leaves the cached negative answer in place.
+      client_table.insert(host, source);
+      assert_eq!(client_slot.neg_cnt(), Some(1));
+      // A coarse timer may fire early, so retry until the entry expires.
+      for _ in 0..50 {
+        sleep(neg_ttl).await;
+        client_slot.sweep().await.map_err(io::Error::other)?;
+        if client_slot.neg_cnt() == Some(0) {
+          break;
+        }
       }
     }
     assert_eq!(client_slot.neg_cnt(), Some(0));

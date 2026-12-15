@@ -1,5 +1,7 @@
 //! Key range bounds and secondary-index selection.
 
+use anydb_plan::opt::index::{CoveringCheck, build_covering_scan_plan};
+
 use super::{prelude::*, *};
 
 #[derive(Default)]
@@ -83,12 +85,13 @@ pub(super) struct ScanHintCtx<'a> {
   pub(super) pred_ctx: &'a ScanPredContext,
   pub(super) meta: &'a TableMeta,
   pub(super) projection: &'a [ColId],
+  pub(super) used_slot_li: Option<&'a [usize]>,
   pub(super) slot: &'a SlotValue,
   /// Statement timestamp shared with the scan predicate collection.
   pub(super) now_micro: Option<i64>,
 }
 
-pub(super) type IndexScore = (usize, bool, bool);
+pub(super) type IndexScore = (usize, bool, bool, bool);
 pub(super) type DmlIndexScore = (usize, bool);
 
 pub(super) fn resolve_scan_order_limit(
@@ -104,6 +107,7 @@ pub(super) fn resolve_scan_order_limit(
     projection,
     slot,
     now_micro,
+    ..
   } = *ctx;
   let mut slot_map: Vec<Option<usize>> = (0..projection.len()).map(Some).collect();
   let mut cur = scan_id;
@@ -578,10 +582,16 @@ pub(super) fn select_best_secondary_index(
   ctx: &ScanHintCtx<'_>,
   pk_hint: &RangeLimitHint,
 ) -> Option<SecondaryIndexPick> {
+  let pk_base = (
+    pk_hint.eq_prefix_len,
+    pk_hint.has_range,
+    pk_hint.matches_sort,
+  );
   let pk_score = (
     pk_hint.eq_prefix_len,
     pk_hint.has_range,
     pk_hint.matches_sort,
+    true,
   );
   let mut best: Option<(IndexScore, SecondaryIndexPick)> = None;
   for index in &ctx.meta.index_li {
@@ -611,8 +621,22 @@ pub(super) fn select_best_secondary_index(
     } else {
       (false, None, false)
     };
-    let score = (bound.eq_prefix_len, bound.has_range, matches_sort);
-    if score == (0, false, false) || score <= pk_score {
+    let base_score = (bound.eq_prefix_len, bound.has_range, matches_sort);
+    if base_score == (0, false, false) {
+      continue;
+    }
+    let covering = build_covering_scan_plan(&CoveringCheck {
+      table: ctx.meta,
+      index,
+      scan_scope_id: ctx.meta.scope_id,
+      projection_li: ctx.projection,
+      used_slot_li: ctx.used_slot_li,
+      sys_col_li: &[],
+      has_lock: false,
+    })
+    .is_some();
+    let score = (bound.eq_prefix_len, bound.has_range, matches_sort, covering);
+    if score <= pk_score {
       continue;
     }
     let covered_len =
@@ -635,7 +659,7 @@ pub(super) fn select_best_secondary_index(
     }
   }
   if best.is_none()
-    && pk_score == (0, false, false)
+    && pk_base == (0, false, false)
     && (!ctx.pred_ctx.eq_li.is_empty() || !ctx.pred_ctx.range_li.is_empty())
   {
     let mut pred_li = Vec::with_capacity(ctx.pred_ctx.eq_li.len() + ctx.pred_ctx.range_li.len());
@@ -656,7 +680,7 @@ pub(super) fn select_best_secondary_index(
         choice.eq_prefix_len,
         choice.range_after_prefix,
         choice.ordered,
-      ) > pk_score
+      ) > pk_base
     {
       return build_index_lookup_hint_with(ctx, choice.index, true);
     }

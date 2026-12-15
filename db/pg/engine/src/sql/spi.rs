@@ -165,262 +165,17 @@ impl<B: KvClient> SqlSessionSpi for EmbedSqlSession<B> {
     timeout: TimeoutBudget,
     abort: &AbortToken,
   ) -> PgResult<()> {
-    if abort.is_aborted() {
-      return Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling statement"));
-    }
-    if !self.plan.prepared.contains_key(name) && self.plan.prepared.len() >= PREPARED_CAP {
-      return Err(pg_error(
-        "54000",
-        "too many prepared statements in this session",
-      ));
-    }
-    self.sync_plugin_scope();
-    let raw_oid_li: Vec<u32> = param_oid_li.iter().map(|oid| oid.get()).collect();
-    let param_oid_li = raw_oid_li.as_slice();
-    let stripped = strip_comment(sql);
-    let text = stripped.trim().trim_end_matches(';').trim();
-    // Decide once, at prepare time, whether execution must refresh the cluster
-    // view; every later `Execute` reuses the flag instead of rescanning the SQL.
-    let needs_cluster_view = Self::needs_cluster_view(text);
-    self
-      .engine
-      .ensure_db_loaded(
-        self.identity.auth.tenant_id,
-        self.identity.auth.db_id,
-        timeout,
-      )
-      .await
-      .map_err(store_diag)?;
-    let epoch = self.catalog_epoch();
-    if let Some(entry) = self.lookup_plan_cache(epoch, text) {
-      let merged_param_oid_li = merge_param_oid_li(param_oid_li, &entry.inferred_param_li);
-      let cached_plan = Some(CachedPlan {
-        epoch,
-        role_id: self.identity.auth.role_id,
-        bypass_rls: self.identity.bypass_rls,
-        time_zone: self.effective_time_zone(),
-        plan: Rc::clone(&entry.plan),
-        point_fast: entry.point_fast.clone(),
-        point_update: entry.point_update.clone(),
-      });
-      if let Some(slot) = self.plan.prepared.get_mut(name) {
-        slot.trimmed_sql = Rc::clone(&entry.trimmed_sql);
-        slot.can_fast_exec = entry.can_fast_exec;
-        slot.needs_cluster_view = needs_cluster_view;
-        slot.param_oid_li = merged_param_oid_li;
-        slot.col_name_li = Rc::clone(&entry.col_name_li);
-        slot.col_ty_li = Rc::clone(&entry.col_ty_li);
-        slot.col_tymod_li = Rc::clone(&entry.col_tymod_li);
-        slot.cached_plan = cached_plan;
-      } else {
-        self.plan.prepared.insert(
-          name.to_owned(),
-          Prepared {
-            trimmed_sql: Rc::clone(&entry.trimmed_sql),
-            can_fast_exec: entry.can_fast_exec,
-            needs_cluster_view,
-            param_oid_li: merged_param_oid_li,
-            col_name_li: Rc::clone(&entry.col_name_li),
-            col_ty_li: Rc::clone(&entry.col_ty_li),
-            col_tymod_li: Rc::clone(&entry.col_tymod_li),
-            cached_plan,
-          },
-        );
-      }
-      return Ok(());
-    }
-
-    let is_query_or_dml = if text.is_empty() {
-      false
-    } else {
-      let parsed = parse(text).map_err(|err| pg_error(SQLSTATE_SYNTAX_ERROR, err.to_string()))?;
-      parsed.stmt_li.first().is_some_and(|&stmt_id| {
-        matches!(
-          parsed.stmt(stmt_id),
-          Stmt::Select(_)
-            | Stmt::Insert(_)
-            | Stmt::Update(_)
-            | Stmt::Delete(_)
-            | Stmt::Merge(_)
-            | Stmt::Copy(_)
-        )
-      })
-    };
-    let mut catalog = self.catalog_snapshot(timeout).await?;
-    if let Some(desc) = self.pl_select_describe(text) {
-      self.store_pl_select_prepared(name, text, needs_cluster_view, param_oid_li, desc);
-      return Ok(());
-    }
-    let mut epoch = self.catalog_epoch();
-    let mut bind_res = self.bind_cached(&catalog, text);
-    // A plan cached before a remote DDL can name a dropped or newly created
-    // object (including routines). The shared recovery marks the scope stale,
-    // reloads it atomically and re-resolves the statement once.
-    if let Err(diag) = &bind_res
-      && self.stale_bind_retry(diag)
-    {
-      let undefined_function = diag.sqlstate == SQLSTATE_UNDEFINED_FUNCTION;
-      catalog = self.refresh_stale_catalog(timeout).await?;
-      if undefined_function && let Some(desc) = self.pl_select_describe(text) {
-        self.store_pl_select_prepared(name, text, needs_cluster_view, param_oid_li, desc);
-        return Ok(());
-      }
-      epoch = self.catalog_epoch();
-      bind_res = self.bind_cached(&catalog, text);
-    }
-    let (
-      trimmed_sql,
-      col_name_li,
-      col_ty_li,
-      col_tymod_li,
-      inferred_param_li,
-      can_fast_exec,
-      cached_plan,
-    ) = match bind_res {
-      Ok(entry) => {
-        let cached = Some(CachedPlan {
-          epoch,
-          role_id: self.identity.auth.role_id,
-          bypass_rls: self.identity.bypass_rls,
-          time_zone: self.effective_time_zone(),
-          plan: Rc::clone(&entry.plan),
-          point_fast: entry.point_fast.clone(),
-          point_update: entry.point_update.clone(),
-        });
-        (
-          Rc::clone(&entry.trimmed_sql),
-          Rc::clone(&entry.col_name_li),
-          Rc::clone(&entry.col_ty_li),
-          Rc::clone(&entry.col_tymod_li),
-          Rc::clone(&entry.inferred_param_li),
-          entry.can_fast_exec,
-          cached,
-        )
-      }
-      Err(diag) if is_query_or_dml => return Err(diag),
-      Err(_) => (
-        Rc::from(text),
-        Rc::new(Vec::new()),
-        Rc::new(Vec::new()),
-        Rc::new(Vec::new()),
-        Rc::new(Vec::new()),
-        false,
-        None,
-      ),
-    };
-    let merged_param_oid_li = merge_param_oid_li(param_oid_li, &inferred_param_li);
-    if let Some(slot) = self.plan.prepared.get_mut(name) {
-      slot.trimmed_sql = trimmed_sql;
-      slot.can_fast_exec = can_fast_exec;
-      slot.needs_cluster_view = needs_cluster_view;
-      slot.param_oid_li = merged_param_oid_li;
-      slot.col_name_li = col_name_li;
-      slot.col_ty_li = col_ty_li;
-      slot.col_tymod_li = col_tymod_li;
-      slot.cached_plan = cached_plan;
-    } else {
-      self.plan.prepared.insert(
-        name.to_owned(),
-        Prepared {
-          trimmed_sql,
-          can_fast_exec,
-          needs_cluster_view,
-          param_oid_li: merged_param_oid_li,
-          col_name_li,
-          col_ty_li,
-          col_tymod_li,
-          cached_plan,
-        },
-      );
-    }
-    Ok(())
+    let mut meter = self.cpu_meter().await?;
+    let result = meter
+      .track(self.parse_inner(name, sql, param_oid_li, timeout, abort))
+      .await;
+    self.finish_cpu(&meter, 0, result)
   }
 
   async fn bind(&mut self, req: BindReq<'_>) -> PgResult<()> {
-    let BindReq {
-      portal,
-      stmt,
-      param_format_li,
-      param_val_li,
-      result_format_li,
-    } = req;
-    self.sync_plugin_scope();
-    if !self.plan.prepared.contains_key(stmt) {
-      return Err(pg_error(
-        SQLSTATE_INVALID_PARAMETER_VALUE,
-        "unknown statement",
-      ));
-    }
-    if !self.plan.portal.contains_key(portal) && self.plan.portal.len() >= PORTAL_CAP {
-      return Err(pg_error("54000", "too many open portals in this session"));
-    }
-    let col_cnt = self
-      .plan
-      .prepared
-      .get(stmt)
-      .map_or(0, |p| p.col_ty_li.len());
-    // Rebinding the unnamed portal is the extended-protocol hot path, so the
-    // existing entry keeps its string and vector capacity.
-    if !self.plan.portal.contains_key(portal) {
-      self
-        .plan
-        .portal
-        .insert(portal.to_owned(), Portal::default());
-    }
-    let bound = self
-      .plan
-      .portal
-      .get_mut(portal)
-      .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?;
-    bound.stmt.clear();
-    bound.stmt.push_str(stmt);
-    expand_format_code_li_into(
-      param_format_li,
-      param_val_li.len(),
-      &mut bound.param_format_li,
-    )?;
-    expand_format_code_li_into(result_format_li, col_cnt, &mut bound.result_format_li)?;
-    bound.param_buf.clear();
-    let total_byte: usize = param_val_li
-      .iter()
-      .map(|val| val.map_or(0, <[u8]>::len))
-      .sum();
-    bound.param_buf.reserve(total_byte);
-    bound.param_span_li.clear();
-    bound.param_span_li.reserve(param_val_li.len());
-    for value in param_val_li {
-      match value {
-        Some(raw) => {
-          let start = u32::try_from(bound.param_buf.len()).map_err(|_| {
-            pg_error(
-              SQLSTATE_INVALID_PARAMETER_VALUE,
-              "bind parameters exceed 4 GiB",
-            )
-          })?;
-          bound.param_buf.extend_from_slice(raw);
-          let end = u32::try_from(bound.param_buf.len()).map_err(|_| {
-            pg_error(
-              SQLSTATE_INVALID_PARAMETER_VALUE,
-              "bind parameters exceed 4 GiB",
-            )
-          })?;
-          bound.param_span_li.push(Some((start, end)));
-        }
-        None => bound.param_span_li.push(None),
-      }
-    }
-    bound.row_off = 0;
-    let prev_stream = bound.stream.take();
-    bound.cache = None;
-    if let Some(stream) = prev_stream {
-      let explicit = stream.explicit;
-      let budget = stream.budget;
-      drop(stream);
-      if !explicit && !self.txn.explicit && self.txn.state == TransactionStatus::Idle {
-        self.discard_idle_txn(budget).await;
-      }
-    }
-    Ok(())
+    let mut meter = self.cpu_meter().await?;
+    let result = meter.track(self.bind_inner(req)).await;
+    self.finish_cpu(&meter, 0, result)
   }
 
   async fn describe_stmt<'s>(&'s self, stmt: &str) -> PgResult<StmtDescription<'s>> {
@@ -772,6 +527,281 @@ impl<B: KvClient> SqlSessionSpi for EmbedSqlSession<B> {
   async fn restore_guc_delta(&mut self, delta: &GucDelta) -> PgResult<()> {
     self.apply_restored_guc_delta(delta).await?;
     self.plan.epoch = self.plan.epoch.saturating_add(1);
+    Ok(())
+  }
+}
+
+impl<B: KvClient> EmbedSqlSession<B> {
+  async fn parse_inner(
+    &mut self,
+    name: &str,
+    sql: &str,
+    param_oid_li: &[Oid],
+    timeout: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<()> {
+    if abort.is_aborted() {
+      return Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling statement"));
+    }
+    if !self.plan.prepared.contains_key(name) && self.plan.prepared.len() >= PREPARED_CAP {
+      return Err(pg_error(
+        "54000",
+        "too many prepared statements in this session",
+      ));
+    }
+    self.sync_plugin_scope();
+    let raw_oid_li: Vec<u32> = param_oid_li.iter().map(|oid| oid.get()).collect();
+    let param_oid_li = raw_oid_li.as_slice();
+    let stripped = strip_comment(sql);
+    let text = stripped.trim().trim_end_matches(';').trim();
+    // Decide once, at prepare time, whether execution must refresh the cluster
+    // view; every later `Execute` reuses the flag instead of rescanning the SQL.
+    let needs_cluster_view = Self::needs_cluster_view(text);
+    self
+      .engine
+      .ensure_db_loaded(
+        self.identity.auth.tenant_id,
+        self.identity.auth.db_id,
+        timeout,
+      )
+      .await
+      .map_err(store_diag)?;
+    let epoch = self.catalog_epoch();
+    cpu::checkpoint().map_err(diag::cpu_diag)?;
+    if let Some(entry) = self.lookup_plan_cache(epoch, text) {
+      let merged_param_oid_li = merge_param_oid_li(param_oid_li, &entry.inferred_param_li);
+      let cached_plan = Some(CachedPlan {
+        epoch,
+        role_id: self.identity.auth.role_id,
+        bypass_rls: self.identity.bypass_rls,
+        time_zone: self.effective_time_zone(),
+        plan: Rc::clone(&entry.plan),
+        point_fast: entry.point_fast.clone(),
+        point_update: entry.point_update.clone(),
+      });
+      if let Some(slot) = self.plan.prepared.get_mut(name) {
+        slot.trimmed_sql = Rc::clone(&entry.trimmed_sql);
+        slot.can_fast_exec = entry.can_fast_exec;
+        slot.needs_cluster_view = needs_cluster_view;
+        slot.param_oid_li = merged_param_oid_li;
+        slot.col_name_li = Rc::clone(&entry.col_name_li);
+        slot.col_ty_li = Rc::clone(&entry.col_ty_li);
+        slot.col_tymod_li = Rc::clone(&entry.col_tymod_li);
+        slot.cached_plan = cached_plan;
+      } else {
+        self.plan.prepared.insert(
+          name.to_owned(),
+          Prepared {
+            trimmed_sql: Rc::clone(&entry.trimmed_sql),
+            can_fast_exec: entry.can_fast_exec,
+            needs_cluster_view,
+            param_oid_li: merged_param_oid_li,
+            col_name_li: Rc::clone(&entry.col_name_li),
+            col_ty_li: Rc::clone(&entry.col_ty_li),
+            col_tymod_li: Rc::clone(&entry.col_tymod_li),
+            cached_plan,
+          },
+        );
+      }
+      return Ok(());
+    }
+
+    let is_query_or_dml = if text.is_empty() {
+      false
+    } else {
+      let parsed = parse(text).map_err(|err| pg_error(SQLSTATE_SYNTAX_ERROR, err.to_string()))?;
+      parsed.stmt_li.first().is_some_and(|&stmt_id| {
+        matches!(
+          parsed.stmt(stmt_id),
+          Stmt::Select(_)
+            | Stmt::Insert(_)
+            | Stmt::Update(_)
+            | Stmt::Delete(_)
+            | Stmt::Merge(_)
+            | Stmt::Copy(_)
+        )
+      })
+    };
+    let mut catalog = self.catalog_snapshot(timeout).await?;
+    if let Some(desc) = self.pl_select_describe(text) {
+      self.store_pl_select_prepared(name, text, needs_cluster_view, param_oid_li, desc);
+      return Ok(());
+    }
+    let mut epoch = self.catalog_epoch();
+    let mut bind_res = self.bind_cached(&catalog, text);
+    // A plan cached before a remote DDL can name a dropped or newly created
+    // object (including routines). The shared recovery marks the scope stale,
+    // reloads it atomically and re-resolves the statement once.
+    if let Err(diag) = &bind_res
+      && self.stale_bind_retry(diag)
+    {
+      let undefined_function = diag.sqlstate == SQLSTATE_UNDEFINED_FUNCTION;
+      catalog = self.refresh_stale_catalog(timeout).await?;
+      if undefined_function && let Some(desc) = self.pl_select_describe(text) {
+        self.store_pl_select_prepared(name, text, needs_cluster_view, param_oid_li, desc);
+        return Ok(());
+      }
+      epoch = self.catalog_epoch();
+      bind_res = self.bind_cached(&catalog, text);
+    }
+    let (
+      trimmed_sql,
+      col_name_li,
+      col_ty_li,
+      col_tymod_li,
+      inferred_param_li,
+      can_fast_exec,
+      cached_plan,
+    ) = match bind_res {
+      Ok(entry) => {
+        let cached = Some(CachedPlan {
+          epoch,
+          role_id: self.identity.auth.role_id,
+          bypass_rls: self.identity.bypass_rls,
+          time_zone: self.effective_time_zone(),
+          plan: Rc::clone(&entry.plan),
+          point_fast: entry.point_fast.clone(),
+          point_update: entry.point_update.clone(),
+        });
+        (
+          Rc::clone(&entry.trimmed_sql),
+          Rc::clone(&entry.col_name_li),
+          Rc::clone(&entry.col_ty_li),
+          Rc::clone(&entry.col_tymod_li),
+          Rc::clone(&entry.inferred_param_li),
+          entry.can_fast_exec,
+          cached,
+        )
+      }
+      Err(diag) if is_query_or_dml => return Err(diag),
+      Err(_) => (
+        Rc::from(text),
+        Rc::new(Vec::new()),
+        Rc::new(Vec::new()),
+        Rc::new(Vec::new()),
+        Rc::new(Vec::new()),
+        false,
+        None,
+      ),
+    };
+    cpu::checkpoint().map_err(diag::cpu_diag)?;
+    let merged_param_oid_li = merge_param_oid_li(param_oid_li, &inferred_param_li);
+    if let Some(slot) = self.plan.prepared.get_mut(name) {
+      slot.trimmed_sql = trimmed_sql;
+      slot.can_fast_exec = can_fast_exec;
+      slot.needs_cluster_view = needs_cluster_view;
+      slot.param_oid_li = merged_param_oid_li;
+      slot.col_name_li = col_name_li;
+      slot.col_ty_li = col_ty_li;
+      slot.col_tymod_li = col_tymod_li;
+      slot.cached_plan = cached_plan;
+    } else {
+      self.plan.prepared.insert(
+        name.to_owned(),
+        Prepared {
+          trimmed_sql,
+          can_fast_exec,
+          needs_cluster_view,
+          param_oid_li: merged_param_oid_li,
+          col_name_li,
+          col_ty_li,
+          col_tymod_li,
+          cached_plan,
+        },
+      );
+    }
+    Ok(())
+  }
+
+  async fn bind_inner(&mut self, req: BindReq<'_>) -> PgResult<()> {
+    let BindReq {
+      portal,
+      stmt,
+      param_format_li,
+      param_val_li,
+      result_format_li,
+    } = req;
+    self.sync_plugin_scope();
+    if !self.plan.prepared.contains_key(stmt) {
+      return Err(pg_error(
+        SQLSTATE_INVALID_PARAMETER_VALUE,
+        "unknown statement",
+      ));
+    }
+    if !self.plan.portal.contains_key(portal) && self.plan.portal.len() >= PORTAL_CAP {
+      return Err(pg_error("54000", "too many open portals in this session"));
+    }
+    let col_cnt = self
+      .plan
+      .prepared
+      .get(stmt)
+      .map_or(0, |p| p.col_ty_li.len());
+    // Rebinding the unnamed portal is the extended-protocol hot path, so the
+    // existing entry keeps its string and vector capacity.
+    if !self.plan.portal.contains_key(portal) {
+      self
+        .plan
+        .portal
+        .insert(portal.to_owned(), Portal::default());
+    }
+    let bound = self
+      .plan
+      .portal
+      .get_mut(portal)
+      .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?;
+    bound.stmt.clear();
+    bound.stmt.push_str(stmt);
+    expand_format_code_li_into(
+      param_format_li,
+      param_val_li.len(),
+      &mut bound.param_format_li,
+    )?;
+    expand_format_code_li_into(result_format_li, col_cnt, &mut bound.result_format_li)?;
+    bound.param_buf.clear();
+    let total_byte: usize = param_val_li
+      .iter()
+      .map(|val| val.map_or(0, <[u8]>::len))
+      .sum();
+    bound.param_buf.reserve(total_byte);
+    bound.param_span_li.clear();
+    bound.param_span_li.reserve(param_val_li.len());
+    for value in param_val_li {
+      match value {
+        Some(raw) => {
+          let start = u32::try_from(bound.param_buf.len()).map_err(|_| {
+            pg_error(
+              SQLSTATE_INVALID_PARAMETER_VALUE,
+              "bind parameters exceed 4 GiB",
+            )
+          })?;
+          bound.param_buf.extend_from_slice(raw);
+          let end = u32::try_from(bound.param_buf.len()).map_err(|_| {
+            pg_error(
+              SQLSTATE_INVALID_PARAMETER_VALUE,
+              "bind parameters exceed 4 GiB",
+            )
+          })?;
+          bound.param_span_li.push(Some((start, end)));
+        }
+        None => bound.param_span_li.push(None),
+      }
+    }
+    if let Err(err) = cpu::checkpoint() {
+      self.close_portal(portal).await?;
+      return Err(diag::cpu_diag(err));
+    }
+    bound.row_off = 0;
+    bound.cpu = None;
+    let prev_stream = bound.stream.take();
+    bound.cache = None;
+    if let Some(stream) = prev_stream {
+      let explicit = stream.explicit;
+      let budget = stream.budget;
+      drop(stream);
+      if !explicit && !self.txn.explicit && self.txn.state == TransactionStatus::Idle {
+        self.discard_idle_txn(budget).await;
+      }
+    }
     Ok(())
   }
 }

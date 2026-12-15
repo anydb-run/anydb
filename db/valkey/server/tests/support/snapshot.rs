@@ -48,6 +48,7 @@ pub fn seeded_auth(
       commit_ts: Tso::ZERO,
       allocation_li: vec![EngineAllocation::new(tenant_id, EngineKind::Valkey, 1, 0)],
       role_li: vec![TenantRole {
+        user_id: None,
         tenant_id,
         engine: EngineKind::Valkey,
         role_id: RoleId::new(1),
@@ -292,6 +293,7 @@ pub fn auth_two_tenant() -> MockAuthPlane {
 /// Builds one login role with the shared verifier.
 fn role(tenant_id: TenantId, role_id: RoleId, name: &str) -> TenantRole {
   TenantRole {
+    user_id: None,
     tenant_id,
     role_id,
     engine: EngineKind::Valkey,

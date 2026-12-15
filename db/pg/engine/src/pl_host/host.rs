@@ -7,7 +7,7 @@ use core::{
 };
 use std::{cell::RefCell, mem::replace, rc::Rc, time::Instant};
 
-use anydb_base::{OwnedDatum, TableId, TimeoutBudget};
+use anydb_base::{OwnedDatum, TableId, TimeoutBudget, cpu};
 use anydb_catalog::TableMeta;
 use anydb_engine_spi::SessionIdentity;
 use anydb_exec::DataRow;
@@ -572,7 +572,6 @@ impl<B: KvClient> EmbedRoutineHost<B> {
           col_name_li: Rc::clone(&col_name_li),
           col_ty_li,
           col_tymod_li,
-          started: Instant::now(),
         },
       )
       .await
@@ -786,6 +785,7 @@ impl<B: KvClient> RoutineHostSpi for EmbedRoutineHost<B> {
         "canceling statement due to user request",
       )));
     }
+    cpu::checkpoint().map_err(|err| vm_error(PlError::raise(err.sqlstate(), err.to_string())))?;
     if let Some(kind) = self.budget.expired_kind(Instant::now()) {
       return Err(vm_error(PlError::raise(kind.sqlstate(), kind.message())));
     }

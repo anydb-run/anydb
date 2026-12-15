@@ -39,6 +39,7 @@ fn assert_feed<S: CdcFeedSpi>() {}
 /// Administrative MariaDB identity used by the embedded SQL path.
 fn mariadb_identity() -> SessionIdentity {
   SessionIdentity {
+    user_id: None,
     engine: EngineKind::MariaDb,
     tenant_id: TenantId::new(1),
     tenant_name: "acme".into(),

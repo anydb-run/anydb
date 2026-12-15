@@ -192,7 +192,7 @@ pub(crate) fn format_acl_array_datum<S: MetaSource>(
   let mut sorted_li: Vec<(u32, u32, TableAclGrantEntry)> = grant_li
     .iter()
     .copied()
-    .filter(|(_, bits, _, _)| to_pg_acl_mask(kind, *bits) != 0)
+    .filter(|(_, bits, ..)| to_pg_acl_mask(kind, *bits) != 0)
     .map(|entry| {
       let grantee_oid = if entry.0.get() == 0 {
         0
@@ -261,7 +261,11 @@ pub(crate) fn format_acl_array_datum<S: MetaSource>(
       grantor
     };
     let grantor_name = if eff_grantor.get() == 0 {
-      format_role_label(source, tenant, RoleId::new(u64::from(BOOTSTRAP_SUPERUSER_OID)))
+      format_role_label(
+        source,
+        tenant,
+        RoleId::new(u64::from(BOOTSTRAP_SUPERUSER_OID)),
+      )
     } else {
       format_role_label(source, tenant, eff_grantor)
     };

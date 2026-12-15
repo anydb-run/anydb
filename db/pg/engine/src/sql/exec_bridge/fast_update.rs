@@ -1,6 +1,7 @@
 //! Cached primary-key point update fast path.
 use core::time::Duration;
 
+use anydb_base::cpu;
 use anydb_catalog::{GeneratedKind, SchemaFence};
 use anydb_exec::predicate_holds_env;
 use anydb_kv::{KvClient, KvError};
@@ -18,7 +19,7 @@ use super::{
 use crate::{
   engine::{PRIV_SELECT, PRIV_UPDATE},
   sql::{
-    diag::store_error_diag,
+    diag::{cpu_diag, store_error_diag},
     dml_host::{coerce_for_column, validate_fast_update_row},
   },
 };
@@ -318,6 +319,10 @@ async fn execute_update_optimistic<B: KvClient>(
     .store
     .put_row(&mut txn, handle, &new_value_li)
     .map_err(store_error_diag)?;
+  if let Err(err) = cpu::checkpoint() {
+    let _ = txn.rollback().await;
+    return Err(cpu_diag(err));
+  }
   match txn.commit().await {
     Ok(_) => {
       if fence_armed && let Some(fence) = schema_fence {
@@ -422,6 +427,10 @@ async fn execute_update_pessimistic<B: KvClient>(
     if let Err(err) = fast.store.put_row(&mut txn, handle, &new_value_li) {
       let _ = txn.rollback().await;
       return Err(store_error_diag(err));
+    }
+    if let Err(err) = cpu::checkpoint() {
+      let _ = txn.rollback().await;
+      return Err(cpu_diag(err));
     }
     match txn.commit().await {
       Ok(_) => {

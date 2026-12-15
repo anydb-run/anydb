@@ -41,6 +41,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       // The previous statement may have recorded a fence hit; every run starts
       // from a clean report of its own commit.
       self.txn.stale_schema_hit = false;
+      cpu::checkpoint().map_err(diag::cpu_diag)?;
       let stmt_kind = plan.stmt_kind();
       // Keep the prepared column metadata behind its shared handle; the
       // result-encoding branch materializes owned vectors only when needed.
@@ -92,7 +93,6 @@ impl<B: KvClient> EmbedSqlSession<B> {
           Some(catalog.as_ref()),
           &plan,
         )?;
-        let started = Instant::now();
         let time_zone = self.effective_time_zone();
         let exec = execute_point_select_autocommit(
           AutocommitSelectCtx {
@@ -119,11 +119,8 @@ impl<B: KvClient> EmbedSqlSession<B> {
         };
         match outcome {
           Ok(Some(mut row_li)) => {
+            cpu::checkpoint().map_err(diag::cpu_diag)?;
             let row_cnt = row_li.len();
-            self
-              .usage
-              .accum
-              .record_sql_cpu(u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
             self.env.metric.record_request();
             self.encode_flat_row_li(
               &mut row_li,
@@ -140,10 +137,6 @@ impl<B: KvClient> EmbedSqlSession<B> {
           }
           Ok(None) => {}
           Err(diag) => {
-            self
-              .usage
-              .accum
-              .record_sql_cpu(u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
             return Err(diag);
           }
         }
@@ -188,7 +181,6 @@ impl<B: KvClient> EmbedSqlSession<B> {
       // transaction has no index view of its own writes, and a snapshot older
       // than the newest applied commit cannot trust the candidate set.
       let gin_pushdown_ok = !explicit && self.engine.tier2.gin_snapshot_ready(stmt_read_ts);
-      let started = Instant::now();
       let backend_pid = self.backend_pid();
       let pending_sql_cpu_us = self.usage.accum.pending().sql_cpu_us;
       let eval_effect = Rc::new(RefCell::new(EvalEffect::default()));
@@ -371,12 +363,13 @@ impl<B: KvClient> EmbedSqlSession<B> {
       // Staged `set_config` writes only reach the session when the statement
       // succeeds, so a failed statement leaves no partially applied state.
       let mut guc_write_li = take(&mut *guc_update_li.borrow_mut());
-      // CPU accounting excludes the deferred sleep below.
-      let elapsed = started.elapsed();
-      self
-        .usage
-        .accum
-        .record_sql_cpu(u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX));
+      // Check before staging effects. Never hide a completed fast-path commit.
+      let outcome = outcome.and_then(|value| {
+        if !fast_committed.get() {
+          cpu::checkpoint().map_err(diag::cpu_diag)?;
+        }
+        Ok(value)
+      });
 
       // `pg_notify` stages in the transaction and `pg_sleep` runs after the
       // rows are materialized, so both stay cancellable and rollback-safe.

@@ -6,6 +6,7 @@
 //! peer attachment or disconnect arrives, and never double-counts same-core
 //! plaintext/TLS listeners.
 
+use anydb_valkey_store::ValkeyKeyspace;
 mod support;
 
 use core::time::Duration;
@@ -282,7 +283,7 @@ fn build_shared_mesh_pair(stop: &Shutdown) -> (MockCluster, ServerHandle, Server
   let (backend_a, server_mesh_a) = mesh_a.bind_runtime(
     ValkeyBackend::new_with_pd(
       support::cluster::data_client(&cluster, "valkey"),
-      anydb_valkey_store::ValkeyKeyspace::new(codec.id(), "valkey"),
+      ValkeyKeyspace::new(codec.id(), "valkey"),
       1_024,
       cluster.clone(),
     ),
@@ -297,7 +298,7 @@ fn build_shared_mesh_pair(stop: &Shutdown) -> (MockCluster, ServerHandle, Server
   let (backend_b, server_mesh_b) = mesh_b.bind_runtime(
     ValkeyBackend::new_with_pd(
       support::cluster::data_client(&cluster, "valkey"),
-      anydb_valkey_store::ValkeyKeyspace::new(codec.id(), "valkey"),
+      ValkeyKeyspace::new(codec.id(), "valkey"),
       1_024,
       cluster.clone(),
     ),

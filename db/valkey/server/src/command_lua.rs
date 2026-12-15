@@ -3,7 +3,7 @@ use core::{cell::Cell, future::Future, result::Result as CoreResult};
 use std::rc::Rc;
 
 use anydb_base::{
-  DatabaseId, Error as BaseError, GuardedError, TenantId, TimeoutBudget, guarded, guarded_wait,
+  DatabaseId, Error as BaseError, GuardedError, TenantId, TimeoutBudget, cpu, guarded, guarded_wait,
 };
 use anydb_kv::{GcPd, KvClient};
 use anydb_valkey_lua::{
@@ -64,6 +64,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static>
     if self.abort.is_aborted() {
       return Err(LuaError::Base(BaseError::Canceled));
     }
+    cpu::checkpoint().map_err(LuaError::Base)?;
     if cmd_upper.eq_ignore_ascii_case(b"SELECT") {
       let [raw_db] = raw_arg_li.as_slice() else {
         return lua_cmd_err(is_pcall, b"ERR wrong number of arguments");
@@ -230,6 +231,12 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static>
       }
       let handled = match result {
         Ok(handled) => handled,
+        Err(GuardedError::Inner(
+          SrvError::Base(BaseError::CpuLimit)
+          | SrvError::Store(StoreError::Base(BaseError::CpuLimit)),
+        )) => {
+          return Err(LuaError::Base(BaseError::CpuLimit));
+        }
         Err(GuardedError::Inner(SrvError::Base(BaseError::Timeout(_)))) => {
           return lua_cmd_err(is_pcall, b"ERR statement timeout");
         }
@@ -265,6 +272,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static>
           target.record(tenant_id, db_id, commit_ts);
         }
       }
+      cpu::checkpoint().map_err(LuaError::Base)?;
       return match sink.into_reply() {
         ScriptReply::Error(msg) => lua_cmd_err(is_pcall, &msg),
         other => Ok(LuaValue::from_reply(&other, self.version)),

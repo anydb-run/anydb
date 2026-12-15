@@ -9,10 +9,11 @@ use std::{
 
 use anydb_net::{
   Error, FRAME_HEAD_MAX, FrameCfg, FrameCodec, FrameHead, FramedStream, IoStream, ListenerCfg,
-  NetListener, Result as NetResult,
+  NetListener, RecvBuf, Result as NetResult,
 };
 use hio::{
-  buf::{AsyncWriteRent, WriteRentExt},
+  ErrorKind,
+  buf::{AsyncReadRent, AsyncWriteRent, BufPool, BufResult, IoBufMut, WriteRentExt},
   current_net_core,
   tcp::TcpStream,
   time::{sleep, timeout},
@@ -309,4 +310,39 @@ fn length_field_decoding_reports_a_missing_buffer() {
     anydb_net::decode_be_u32(Some(&[0, 0, 1, 2]), 0).expect("four bytes"),
     0x0102
   );
+}
+
+#[hio::test]
+async fn invalid_windows_keep_the_original_pool_block_or_heap_allocation() {
+  struct NoRead;
+
+  impl AsyncReadRent for NoRead {
+    async fn read<B: IoBufMut>(&mut self, _: B) -> BufResult<usize, B> {
+      unreachable!("an invalid receive window must not reach the reader")
+    }
+  }
+
+  let pool = BufPool::new();
+  for mut buf in [
+    RecvBuf::alloc(&pool, 16),
+    RecvBuf::Heap(Vec::with_capacity(16)),
+  ] {
+    buf.push(b"abc");
+    let pooled = matches!(buf, RecvBuf::Pooled(_));
+    let ptr = buf.as_slice().as_ptr();
+    let cap = buf.cap();
+    for (start, end) in [(4, 5), (2, 1), (0, cap + 1), (0, usize::MAX)] {
+      let (res, returned) = buf.read_into(&mut NoRead, start, end).await;
+      assert_eq!(
+        res.expect_err("invalid window").kind(),
+        ErrorKind::InvalidInput
+      );
+      assert_eq!(matches!(returned, RecvBuf::Pooled(_)), pooled);
+      assert_eq!(returned.as_slice().as_ptr(), ptr);
+      assert_eq!(returned.as_slice(), b"abc");
+      assert_eq!(returned.cap(), cap);
+      buf = returned;
+    }
+  }
+  assert_eq!(pool.total_live_block_cnt(), 0);
 }
