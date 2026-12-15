@@ -1,7 +1,7 @@
 //! Read models published by the trusted ledger, never additive billing events.
 use std::{slice::from_ref, sync::LazyLock};
 
-use hivk::{Client, Conf, Exec, ScanOpt, Script};
+use hivk::{Client, Conf, Exec, Pipe, ScanOpt, Script};
 use itoa::Buffer;
 use jiff::{
   Timestamp,
@@ -28,11 +28,22 @@ return 1
   )
 });
 
+/// Maximum number of point reads in one pipeline round trip.
+pub const BATCH: usize = 64;
+
 /// UTC billing month (YYYYMM). None selects the database total across users.
 #[derive(Clone, Copy, Debug)]
 pub struct Scope {
   pub month: u32,
   pub user: Option<u64>,
+}
+
+/// One database reading for a scope.
+#[derive(Clone, Copy, Debug)]
+pub struct Query<'a> {
+  pub scope: Scope,
+  pub engine: &'a str,
+  pub db: u64,
 }
 
 impl Scope {
@@ -185,6 +196,32 @@ impl Reader {
     Ok(value.as_deref().map(sonic_rs::from_str).transpose()?)
   }
 
+  /// Read many point values with bounded pipelines. Query order is preserved.
+  pub async fn usage_li(&self, query_li: &[Query<'_>]) -> Result<Vec<Option<Database>>> {
+    let mut out = Vec::with_capacity(query_li.len());
+    for chunk in query_li.chunks(BATCH) {
+      let mut pair_li = Vec::with_capacity(chunk.len());
+      for query in chunk {
+        pair_li.push((query.scope.key(self.id)?, field(query.engine, query.db)?));
+      }
+      let mut pipe = Pipe::with_cap(chunk.len());
+      for (key, field) in &pair_li {
+        pipe.hget(key.as_str(), field.as_str());
+      }
+      let raw_li: Vec<Option<String>> = pipe.query(&self.client).await?;
+      if raw_li.len() != chunk.len() {
+        return Err(Error::Snapshot);
+      }
+      for raw in raw_li {
+        out.push(match raw.as_deref() {
+          Some(text) => Some(sonic_rs::from_str(text)?),
+          None => None,
+        });
+      }
+    }
+    Ok(out)
+  }
+
   /// Start at zero and stop on a zero reply cursor. Fields are engine:database.
   pub async fn usage_page(
     &self,
@@ -193,7 +230,7 @@ impl Reader {
   ) -> Result<(u64, Vec<(String, Database)>)> {
     let (next, page) = self
       .client
-      .hscan::<String, String>(scope.key(self.id)?, cursor, ScanOpt::new().count(64))
+      .hscan::<String, String>(scope.key(self.id)?, cursor, ScanOpt::new().count(BATCH))
       .await?;
     let row_li = page
       .into_iter()
