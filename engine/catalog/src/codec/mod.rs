@@ -7,8 +7,8 @@
 //! large allocation.
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, JsonbDoc, OwnedDatum, RoleId, SchemaId, ScopeId, SqlArray,
-  SqlDecimal, SqlInterval, SqlType, StorageEpoch, StorageTier, TableId, TenantId, TierPolicy,
+  ColId, DatabaseId, IndexId, JsonbDoc, OrgId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlArray,
+  SqlDecimal, SqlInterval, SqlType, StorageEpoch, StorageTier, TableId, TierPolicy,
   TierWritePolicy, Tso,
 };
 use hipstr::LocalHipByt;

@@ -1,17 +1,17 @@
 //! Per-core application of committed cross-core metadata invalidations.
 //!
 //! One compact [`InvalidationKey`] arrives from the ordered CDC watcher on every
-//! worker core. The same payload drives the catalog cache, the tenant snapshot
+//! worker core. The same payload drives the catalog cache, the org snapshot
 //! planes, the auto-increment windows and the declarative partition directory,
 //! so a committed object or control-plane change never leaves one of those
 //! caches serving a stale descriptor.
 
 use anydb_autoid::AutoIdKey;
-use anydb_base::{DatabaseId, SchemaId, TableId, TenantId, Tso};
+use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, Tso};
 use anydb_catalog::CatalogInvalidation;
 use anydb_cdc::{InvalidationKey, WatchEvent, WatchPayload};
 use anydb_kv::KvClient;
-use anydb_tenant::{TenantInvalidation, TenantInvalidationTarget};
+use anydb_org::{OrgInvalidation, OrgInvalidationTarget};
 
 use super::EngineCtx;
 
@@ -57,14 +57,14 @@ impl From<CatalogInvalidation> for RuntimeInvalidation {
         new_epoch,
       },
       CatalogInvalidation::Table {
-        tenant_id,
+        org_id,
         db_id,
         schema_id,
         table_id,
         new_epoch,
       } => Self {
         key: InvalidationKey::Table {
-          tenant_id: TenantId::new(tenant_id),
+          org_id: OrgId::new(org_id),
           db_id: DatabaseId::new(db_id),
           schema_id: SchemaId::new(schema_id),
           table_id: TableId::new(table_id),
@@ -74,29 +74,29 @@ impl From<CatalogInvalidation> for RuntimeInvalidation {
         new_epoch,
       },
       CatalogInvalidation::Schema {
-        tenant_id,
+        org_id,
         db_id,
         schema_id,
       } => Self {
         key: InvalidationKey::Schema {
-          tenant_id: TenantId::new(tenant_id),
+          org_id: OrgId::new(org_id),
           db_id: DatabaseId::new(db_id),
           schema_id: SchemaId::new(schema_id),
         },
         commit_ts: Tso::ZERO,
         new_epoch: 0,
       },
-      CatalogInvalidation::Database { tenant_id, db_id } => Self {
+      CatalogInvalidation::Database { org_id, db_id } => Self {
         key: InvalidationKey::Database {
-          tenant_id: TenantId::new(tenant_id),
+          org_id: OrgId::new(org_id),
           db_id: DatabaseId::new(db_id),
         },
         commit_ts: Tso::ZERO,
         new_epoch: 0,
       },
-      CatalogInvalidation::Tenant { tenant_id } => Self {
-        key: InvalidationKey::Tenant {
-          tenant_id: TenantId::new(tenant_id),
+      CatalogInvalidation::Org { org_id } => Self {
+        key: InvalidationKey::Org {
+          org_id: OrgId::new(org_id),
         },
         commit_ts: Tso::ZERO,
         new_epoch: 0,
@@ -105,12 +105,12 @@ impl From<CatalogInvalidation> for RuntimeInvalidation {
   }
 }
 
-impl From<TenantInvalidation> for RuntimeInvalidation {
-  fn from(msg: TenantInvalidation) -> Self {
+impl From<OrgInvalidation> for RuntimeInvalidation {
+  fn from(msg: OrgInvalidation) -> Self {
     let key = match msg.target {
-      TenantInvalidationTarget::Tenant(tenant_id) => InvalidationKey::Tenant { tenant_id },
-      TenantInvalidationTarget::NameHash(name_hash) => InvalidationKey::TenantName { name_hash },
-      TenantInvalidationTarget::All => InvalidationKey::All,
+      OrgInvalidationTarget::Org(org_id) => InvalidationKey::Org { org_id },
+      OrgInvalidationTarget::NameHash(name_hash) => InvalidationKey::OrgName { name_hash },
+      OrgInvalidationTarget::All => InvalidationKey::All,
     };
     Self::from_key(key, msg.commit_ts)
   }
@@ -142,7 +142,7 @@ impl<B: KvClient> EngineCtx<B> {
   /// ceiling keep the core's disjoint cached range intact across self-echo.
   pub(crate) fn apply_cdc_invalidation(&self, key: InvalidationKey, commit_ts: Tso) {
     if let InvalidationKey::AutoId {
-      tenant_id,
+      org_id,
       db_id,
       kind,
       object_id,
@@ -150,7 +150,7 @@ impl<B: KvClient> EngineCtx<B> {
       watermark: Some(watermark),
     } = key
     {
-      let auto_key = AutoIdKey::from_raw(tenant_id.get(), db_id.get(), kind, object_id, sub_id);
+      let auto_key = AutoIdKey::from_raw(org_id.get(), db_id.get(), kind, object_id, sub_id);
       self.invalidate_auto_id_seq_if_below(auto_key, watermark, commit_ts);
       return;
     }
@@ -160,7 +160,7 @@ impl<B: KvClient> EngineCtx<B> {
   /// Applies every cache handler selected by one compact invalidation key.
   ///
   /// Every arm addresses exactly the scope it names; a database or table event
-  /// never advances a peer database epoch and never touches a sibling tenant.
+  /// never advances a peer database epoch and never touches a sibling org.
   pub fn apply_runtime_invalidation(&self, msg: RuntimeInvalidation) -> u64 {
     let ts = msg.commit_ts;
     match msg.key {
@@ -169,14 +169,14 @@ impl<B: KvClient> EngineCtx<B> {
         0
       }
       InvalidationKey::Table {
-        tenant_id,
+        org_id,
         db_id,
         schema_id,
         table_id,
         new_epoch,
       } => {
         let inv = CatalogInvalidation::Table {
-          tenant_id: tenant_id.get(),
+          org_id: org_id.get(),
           db_id: db_id.get(),
           schema_id: schema_id.get(),
           table_id: table_id.get(),
@@ -185,103 +185,89 @@ impl<B: KvClient> EngineCtx<B> {
         self.apply_catalog_invalidation(inv);
         // A dropped table (`new_epoch == 0`) must not keep minting identifiers.
         let drop_autoid = (new_epoch == 0).then_some(table_id);
-        self.mark_db_stale(tenant_id, db_id, new_epoch, drop_autoid)
+        self.mark_db_stale(org_id, db_id, new_epoch, drop_autoid)
       }
-      InvalidationKey::Database { tenant_id, db_id } => {
-        self
-          .apply_catalog_invalidation(CatalogInvalidation::database(tenant_id.get(), db_id.get()));
-        self
-          .catalog
-          .dir
-          .borrow_mut()
-          .clear_tenant_dbs_loaded(tenant_id);
-        self.mark_db_stale(tenant_id, db_id, 0, None)
+      InvalidationKey::Database { org_id, db_id } => {
+        self.apply_catalog_invalidation(CatalogInvalidation::database(org_id.get(), db_id.get()));
+        self.catalog.dir.borrow_mut().clear_org_dbs_loaded(org_id);
+        self.mark_db_stale(org_id, db_id, 0, None)
       }
-      InvalidationKey::DatabaseDropped { tenant_id, db_id } => {
-        if self.is_stale_db_drop(tenant_id, db_id, ts) {
-          return self.db_epoch(tenant_id, db_id);
+      InvalidationKey::DatabaseDropped { org_id, db_id } => {
+        if self.is_stale_db_drop(org_id, db_id, ts) {
+          return self.db_epoch(org_id, db_id);
         }
-        self
-          .apply_catalog_invalidation(CatalogInvalidation::database(tenant_id.get(), db_id.get()));
-        self.evict_db_scope_at(tenant_id, db_id, ts);
-        self
-          .catalog
-          .dir
-          .borrow_mut()
-          .clear_tenant_dbs_loaded(tenant_id);
-        self.advance_db_epoch(tenant_id, db_id, 0)
+        self.apply_catalog_invalidation(CatalogInvalidation::database(org_id.get(), db_id.get()));
+        self.evict_db_scope_at(org_id, db_id, ts);
+        self.catalog.dir.borrow_mut().clear_org_dbs_loaded(org_id);
+        self.advance_db_epoch(org_id, db_id, 0)
       }
       InvalidationKey::Schema {
-        tenant_id,
+        org_id,
         db_id,
         schema_id,
       } => {
         self.apply_catalog_invalidation(CatalogInvalidation::schema(
-          tenant_id.get(),
+          org_id.get(),
           db_id.get(),
           schema_id.get(),
         ));
         if db_id.get() == 0 && schema_id.get() == 0 {
-          // Tenant-wide database ACLs and startup role defaults live under
-          // `(tenant_id, 0, 0)` in `SYS_META_EXT`.
-          self
-            .catalog
-            .acl
-            .borrow_mut()
-            .clear_tenant_role_default(tenant_id);
-          self.invalidate_pg_tenant_cache(tenant_id);
+          // Org-wide database ACLs and startup role defaults live under
+          // `(org_id, 0, 0)` in `SYS_META_EXT`.
+          self.catalog.acl.borrow_mut().clear_org_role_default(org_id);
+          self.invalidate_pg_org_cache(org_id);
         }
         // A schema change is a superset of its objects, so the whole database
         // is reloaded at the next entry point while every resident object stays
         // readable meanwhile.
-        self.mark_db_stale(tenant_id, db_id, 0, None)
+        self.mark_db_stale(org_id, db_id, 0, None)
       }
-      InvalidationKey::Tenant { tenant_id } => {
-        // A tenant-plane change covers role, membership and database rows, so
-        // only this tenant's identity caches are dropped. The L1 cache and the
+      InvalidationKey::Org { org_id } => {
+        // An org-plane change covers role, membership and database rows, so
+        // only this org's identity caches are dropped. The L1 cache and the
         // schema proof are invalidated through the same path as the table,
         // schema and database keys. Resident database descriptors stay until a
-        // reload or `apply_tenant_dbs` replaces them.
-        self.apply_catalog_invalidation(CatalogInvalidation::tenant(tenant_id.get()));
-        self.catalog.dir.borrow_mut().evict_tenant(tenant_id);
-        self.invalidate_sys_tenant_cache(tenant_id);
+        // reload or `apply_org_dbs` replaces them.
+        self.apply_catalog_invalidation(CatalogInvalidation::org(org_id.get()));
+        self.catalog.dir.borrow_mut().evict_org(org_id);
+        self.invalidate_sys_org_cache(org_id);
         let db_li: Vec<DatabaseId> = self
           .inval
           .db_state
           .borrow()
           .keys()
-          .filter_map(|(tenant, db)| (*tenant == tenant_id).then_some(*db))
+          .filter_map(|(org, db)| (*org == org_id).then_some(*db))
           .collect();
         for db_id in db_li {
-          self.mark_db_stale(tenant_id, db_id, 0, None);
+          self.mark_db_stale(org_id, db_id, 0, None);
         }
-        self.invalidate_tenant_plane_li(TenantInvalidation::tenant(tenant_id, ts));
+        self.invalidate_org_plane_li(OrgInvalidation::org(org_id, ts));
         self.cluster.lock_wake.signal();
         0
       }
-      InvalidationKey::TenantName { name_hash } => {
-        self.invalidate_tenant_plane_li(TenantInvalidation::name_hash(name_hash, ts));
+      InvalidationKey::OrgName { name_hash } => {
+        self.invalidate_org_plane_li(OrgInvalidation::name_hash(name_hash, ts));
         0
       }
       InvalidationKey::AutoId {
-        tenant_id,
+        org_id,
         db_id,
         kind,
         object_id,
         sub_id,
         watermark,
       } => {
-        let auto_key = AutoIdKey::from_raw(tenant_id.get(), db_id.get(), kind, object_id, sub_id);
+        let auto_key = AutoIdKey::from_raw(org_id.get(), db_id.get(), kind, object_id, sub_id);
         match watermark {
           Some(wm) => {
             self.invalidate_auto_id_seq_if_below(auto_key, wm, ts);
           }
           None => self.invalidate_auto_id_seq(auto_key),
         }
-        self.db_epoch(tenant_id, db_id)
+        self.db_epoch(org_id, db_id)
       }
       InvalidationKey::Partition {
-        tenant_id,
+        org_id,
         db_id,
         table_id,
       } => {
@@ -289,9 +275,9 @@ impl<B: KvClient> EngineCtx<B> {
           .catalog
           .kv
           .cache()
-          .remove_table_id(tenant_id, db_id, table_id);
+          .remove_table_id(org_id, db_id, table_id);
         log::trace!("anydb: partition invalidation evicted {evicted} cached table entries");
-        self.mark_db_stale(tenant_id, db_id, 0, Some(table_id))
+        self.mark_db_stale(org_id, db_id, 0, Some(table_id))
       }
       InvalidationKey::Advisory => {
         // A peer released an advisory lease. No descriptor is stale, so the
@@ -306,12 +292,12 @@ impl<B: KvClient> EngineCtx<B> {
   fn apply_catalog_invalidation(&self, msg: CatalogInvalidation) {
     self.catalog.kv.cache().apply_invalidation(msg);
     self.observe_schema_invalidation(msg);
-    if let CatalogInvalidation::Database { tenant_id, db_id } = msg {
+    if let CatalogInvalidation::Database { org_id, db_id } = msg {
       // A database row change invalidates that database's `_pg` login entry and
-      // the tenant's complete-list residency mark without dropping `_sys` roles.
-      let tenant = TenantId::new(tenant_id);
-      self.invalidate_pg_db_cache(tenant, DatabaseId::new(db_id));
-      self.catalog.dir.borrow_mut().clear_tenant_dbs_loaded(tenant);
+      // the org's complete-list residency mark without dropping `_sys` roles.
+      let org = OrgId::new(org_id);
+      self.invalidate_pg_db_cache(org, DatabaseId::new(db_id));
+      self.catalog.dir.borrow_mut().clear_org_dbs_loaded(org);
     }
     self.cluster.lock_wake.signal();
   }
@@ -329,13 +315,13 @@ impl<B: KvClient> EngineCtx<B> {
     let inv = CatalogInvalidation::All { new_epoch };
     self.catalog.kv.cache().apply_invalidation(inv);
     self.observe_schema_invalidation(inv);
-    let db_li: Vec<(TenantId, DatabaseId)> = self.inval.db_state.borrow().keys().copied().collect();
-    for (tenant_id, db_id) in db_li {
-      self.mark_db_stale(tenant_id, db_id, new_epoch, None);
+    let db_li: Vec<(OrgId, DatabaseId)> = self.inval.db_state.borrow().keys().copied().collect();
+    for (org_id, db_id) in db_li {
+      self.mark_db_stale(org_id, db_id, new_epoch, None);
     }
-    self.inval.tenant_cache.borrow_mut().clear_all();
-    self.catalog.dir.borrow_mut().clear_all_tenant_dbs_loaded();
-    self.invalidate_tenant_plane_li(TenantInvalidation::all(commit_ts));
+    self.inval.org_cache.borrow_mut().clear_all();
+    self.catalog.dir.borrow_mut().clear_all_org_dbs_loaded();
+    self.invalidate_org_plane_li(OrgInvalidation::all(commit_ts));
     self.clear_auto_id();
     self.cluster.lock_wake.signal();
   }

@@ -2,7 +2,7 @@
 
 use std::panic::panic_any;
 
-use anydb_base::{DatabaseId, OwnedDatum, SqlType, TenantId};
+use anydb_base::{DatabaseId, OrgId, OwnedDatum, SqlType};
 use anydb_pg_abi::{
   AbiScope, CFuncSpec, PgAbiHost,
   ffi::{ffi_guard, ffi_guard_with},
@@ -38,11 +38,11 @@ fn guard_with_reports_panic_without_a_value() {
 #[test]
 fn abi_scope_mirrors_and_restores_nested_scopes() {
   assert_eq!(AbiScope::current(), None);
-  let outer = AbiScope::new(TenantId::new(7), DatabaseId::new(3));
+  let outer = AbiScope::new(OrgId::new(7), DatabaseId::new(3));
   let outer_guard = outer.enter();
   assert_eq!(AbiScope::current(), Some(outer));
   {
-    let inner = AbiScope::new(TenantId::new(8), DatabaseId::new(4));
+    let inner = AbiScope::new(OrgId::new(8), DatabaseId::new(4));
     let _inner_guard = inner.enter();
     assert_eq!(AbiScope::current(), Some(inner));
   }
@@ -55,7 +55,7 @@ fn abi_scope_mirrors_and_restores_nested_scopes() {
 fn alloc_overflow_longjmp_releases_arena_and_keeps_palloc_working() {
   let so_path = PgAbiHost::fixture_so_path().expect("compiled C fixture must be available");
   let so_path_str = so_path.to_str().expect("fixture path is UTF-8");
-  let scope = AbiScope::new(TenantId::new(1), DatabaseId::new(1));
+  let scope = AbiScope::new(OrgId::new(1), DatabaseId::new(1));
   let mut abi = PgAbiHost::new();
   abi.add_search_dir(so_path.parent().expect("fixture parent directory"));
   let mut registry = PluginRegistry::new();

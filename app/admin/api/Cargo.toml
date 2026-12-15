@@ -2,8 +2,8 @@
 name = "anydb_admin"
 version = "0.1.0"
 edition = "2024"
-description = "Manage AnyDB tenant CPU groups and read usage snapshots through Valkey"
-keywords = ["anydb", "valkey", "tenant", "metering"]
+description = "Manage AnyDB organization CPU groups and read usage snapshots through Valkey"
+keywords = ["anydb", "valkey", "org", "metering"]
 license = "MulanPSL-2.0"
 repository = "https://atomgit.com/anydb/anydb"
 

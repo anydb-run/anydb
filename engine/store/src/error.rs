@@ -65,8 +65,8 @@ pub enum Error {
   MissingColumn(ColId),
 
   /// A read or write escaped the Mode A scope boundary.
-  #[error("operation crosses the tenant scope boundary")]
-  CrossTenant,
+  #[error("operation crosses the org scope boundary")]
+  CrossOrg,
 
   /// A read set or predicate changed after the snapshot.
   #[error("serialization failure: {0}")]
@@ -117,7 +117,7 @@ impl Error {
       Self::Tuple(err) => err.sqlstate(),
       Self::CorruptRow(_) => SQLSTATE_DATA_EXCEPTION,
       Self::MissingColumn(_) => SQLSTATE_UNDEFINED_COLUMN,
-      Self::CrossTenant => SQLSTATE_INSUFFICIENT_PRIVILEGE,
+      Self::CrossOrg => SQLSTATE_INSUFFICIENT_PRIVILEGE,
       Self::Serialization(_) => SQLSTATE_SERIALIZATION_FAILURE,
       Self::LockUnavailable(_) => SQLSTATE_LOCK_NOT_AVAILABLE,
       Self::InFailedTransaction => SQLSTATE_IN_FAILED_TXN,

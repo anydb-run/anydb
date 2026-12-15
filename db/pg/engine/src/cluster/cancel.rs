@@ -490,12 +490,10 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> NotifyListenerSpi for EmbedNotifyL
       {
         continue;
       }
-      self.engine.tier2.deliver_from(
-        sender_pid,
-        parsed.tenant,
-        parsed.db,
-        from_ref(&notification),
-      );
+      self
+        .engine
+        .tier2
+        .deliver_from(sender_pid, parsed.org, parsed.db, from_ref(&notification));
     }
     Ok(())
   }

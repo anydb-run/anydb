@@ -28,13 +28,13 @@ pub(super) async fn exec_create_publication<B: KvClient>(
     .catalog
     .dir
     .borrow()
-    .publication_li(auth.tenant_id, auth.db_id)
+    .publication_li(auth.org_id, auth.db_id)
     .any(|p| p.name == name);
   let live_exists = !exists_in_dir
     && engine
       .catalog
       .kv
-      .list_publication_li(auth.tenant_id, auth.db_id, DEFAULT_SCHEMA_ID, budget)
+      .list_publication_li(auth.org_id, auth.db_id, DEFAULT_SCHEMA_ID, budget)
       .await
       .map_err(store_diag)?
       .iter()
@@ -49,13 +49,13 @@ pub(super) async fn exec_create_publication<B: KvClient>(
     .catalog
     .dir
     .borrow()
-    .publication_li(auth.tenant_id, auth.db_id)
+    .publication_li(auth.org_id, auth.db_id)
     .find(|p| p.name == name)
     .map(|p| p.pg_oid)
     .filter(|oid| *oid != 0);
   let pg_oid = match existing_oid {
     Some(oid) => oid,
-    None => pinned(|| engine.alloc_oid(auth.tenant_id, auth.db_id, budget))
+    None => pinned(|| engine.alloc_oid(auth.org_id, auth.db_id, budget))
       .await
       .map_err(store_diag)?,
   };
@@ -68,7 +68,7 @@ pub(super) async fn exec_create_publication<B: KvClient>(
   pinned(|| {
     catalog_store::persist_publication_row(
       &engine.catalog.kv,
-      auth.tenant_id,
+      auth.org_id,
       auth.db_id,
       &entry,
       budget,
@@ -80,7 +80,7 @@ pub(super) async fn exec_create_publication<B: KvClient>(
     .catalog
     .dir
     .borrow_mut()
-    .insert_publication(auth.tenant_id, auth.db_id, entry);
+    .insert_publication(auth.org_id, auth.db_id, entry);
   Ok(())
 }
 
@@ -98,17 +98,16 @@ pub(super) async fn exec_create_subscription<B: KvClient>(
     ..
   } = *ctx;
   let name = node_list_name(arena, def.name)?;
-  let exists_in_dir =
-    engine
-      .catalog
-      .dir
-      .borrow()
-      .has_subscription(auth.tenant_id, auth.db_id, &name);
+  let exists_in_dir = engine
+    .catalog
+    .dir
+    .borrow()
+    .has_subscription(auth.org_id, auth.db_id, &name);
   let live_exists = !exists_in_dir
     && engine
       .catalog
       .kv
-      .list_subscription_li(auth.tenant_id, auth.db_id, DEFAULT_SCHEMA_ID, budget)
+      .list_subscription_li(auth.org_id, auth.db_id, DEFAULT_SCHEMA_ID, budget)
       .await
       .map_err(store_diag)?
       .iter()
@@ -119,7 +118,7 @@ pub(super) async fn exec_create_subscription<B: KvClient>(
       format!("subscription \"{name}\" already exists"),
     ));
   }
-  let pg_oid = pinned(|| engine.alloc_oid(auth.tenant_id, auth.db_id, budget))
+  let pg_oid = pinned(|| engine.alloc_oid(auth.org_id, auth.db_id, budget))
     .await
     .map_err(store_diag)?;
   let conninfo = def
@@ -149,7 +148,7 @@ pub(super) async fn exec_create_subscription<B: KvClient>(
   pinned(|| {
     catalog_store::persist_subscription_row(
       &engine.catalog.kv,
-      auth.tenant_id,
+      auth.org_id,
       auth.db_id,
       &entry,
       budget,
@@ -161,7 +160,7 @@ pub(super) async fn exec_create_subscription<B: KvClient>(
     .catalog
     .dir
     .borrow_mut()
-    .insert_subscription(auth.tenant_id, auth.db_id, entry.clone());
+    .insert_subscription(auth.org_id, auth.db_id, entry.clone());
   spawn_subscription(engine, auth, &entry);
   Ok(())
 }
@@ -185,7 +184,7 @@ pub(super) async fn exec_alter_publication<B: KvClient>(
   let persisted = {
     let dir = engine.catalog.dir.borrow();
     let found = dir
-      .publication_li(auth.tenant_id, auth.db_id)
+      .publication_li(auth.org_id, auth.db_id)
       .find(|p| p.name == name)
       .cloned();
     found.map(|mut updated| {
@@ -220,7 +219,7 @@ pub(super) async fn exec_alter_publication<B: KvClient>(
     pinned(|| {
       catalog_store::persist_publication_row(
         &engine.catalog.kv,
-        auth.tenant_id,
+        auth.org_id,
         auth.db_id,
         &entry,
         budget,
@@ -230,9 +229,9 @@ pub(super) async fn exec_alter_publication<B: KvClient>(
     .map_err(store_diag)?;
     let mut dir = engine.catalog.dir.borrow_mut();
     if entry.name != name {
-      dir.drop_publication(auth.tenant_id, auth.db_id, &name);
+      dir.drop_publication(auth.org_id, auth.db_id, &name);
     }
-    dir.insert_publication(auth.tenant_id, auth.db_id, entry);
+    dir.insert_publication(auth.org_id, auth.db_id, entry);
   }
   Ok(())
 }
@@ -256,7 +255,7 @@ pub(super) async fn exec_alter_subscription<B: KvClient>(
   {
     let new_name = node_list_name(arena, new_node)?;
     let dir = engine.catalog.dir.borrow();
-    if new_name != name && dir.has_subscription(auth.tenant_id, auth.db_id, &new_name) {
+    if new_name != name && dir.has_subscription(auth.org_id, auth.db_id, &new_name) {
       return Err(pg_error(
         "42710",
         format!("subscription \"{new_name}\" already exists"),
@@ -268,7 +267,7 @@ pub(super) async fn exec_alter_subscription<B: KvClient>(
   let updated_entry = {
     let dir = engine.catalog.dir.borrow();
     dir
-      .subscription_li(auth.tenant_id, auth.db_id)
+      .subscription_li(auth.org_id, auth.db_id)
       .find(|entry| entry.name == name)
       .cloned()
       .map(|mut entry| {
@@ -308,7 +307,7 @@ pub(super) async fn exec_alter_subscription<B: KvClient>(
     pinned(|| {
       catalog_store::persist_subscription_row(
         &engine.catalog.kv,
-        auth.tenant_id,
+        auth.org_id,
         auth.db_id,
         &entry,
         budget,
@@ -319,16 +318,16 @@ pub(super) async fn exec_alter_subscription<B: KvClient>(
     {
       let mut dir = engine.catalog.dir.borrow_mut();
       if entry.name != name {
-        dir.drop_subscription(auth.tenant_id, auth.db_id, &name);
+        dir.drop_subscription(auth.org_id, auth.db_id, &name);
       }
-      dir.insert_subscription(auth.tenant_id, auth.db_id, entry.clone());
+      dir.insert_subscription(auth.org_id, auth.db_id, entry.clone());
     }
     if entry.name != name {
-      engine.rename_subscription_abort(auth.tenant_id, auth.db_id, &name, &entry.name);
+      engine.rename_subscription_abort(auth.org_id, auth.db_id, &name, &entry.name);
     }
     match def.action {
       SubscriptionAction::Disable => {
-        engine.stop_subscription(auth.tenant_id, auth.db_id, &entry.name);
+        engine.stop_subscription(auth.org_id, auth.db_id, &entry.name);
       }
       SubscriptionAction::Enable
       | SubscriptionAction::SetPublication
@@ -337,7 +336,7 @@ pub(super) async fn exec_alter_subscription<B: KvClient>(
         if entry.enabled {
           spawn_subscription(engine, auth, &entry);
         } else {
-          engine.stop_subscription(auth.tenant_id, auth.db_id, &entry.name);
+          engine.stop_subscription(auth.org_id, auth.db_id, &entry.name);
         }
       }
       _ => {}

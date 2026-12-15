@@ -373,7 +373,7 @@ impl<B: KvClient> IndexLookUpExec<B> {
       .map(|raw| compile_expr(raw, slot_col_li))
       .transpose()?;
     let spec = IndexSpec::from_meta(
-      meta.tenant_id,
+      meta.org_id,
       meta.phys_table_id,
       meta.scope_id,
       &index,

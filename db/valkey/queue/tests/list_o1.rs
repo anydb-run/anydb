@@ -1,7 +1,7 @@
 use core::{cell::Cell, future::Future};
 
 use anydb_autoid::{AutoIdKey, AutoIdKind};
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_queue::{QueueCfg, ValkeyQueue, chunk_key, queue_head_seq_key, queue_seq_key};
 use anydb_valkey_store::{
@@ -27,8 +27,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   })
 }
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn db() -> DatabaseId {
@@ -51,18 +51,12 @@ fn setup() -> Fixture {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster.clone(), codec);
-  let queue = ValkeyQueue::new(
-    client,
-    keyspace.clone(),
-    tenant(),
-    db(),
-    QueueCfg::default(),
-  )
-  .unwrap()
-  .with_clock(now_ms);
+  let queue = ValkeyQueue::new(client, keyspace.clone(), org(), db(), QueueCfg::default())
+    .unwrap()
+    .with_clock(now_ms);
   let codec = cluster.codec("anydb").unwrap();
   let client = MockTiKvClient::new(cluster.clone(), codec);
-  let store = ValkeyStore::new(client, keyspace.clone(), tenant(), db())
+  let store = ValkeyStore::new(client, keyspace.clone(), org(), db())
     .unwrap()
     .with_clock(now_ms);
   Fixture {
@@ -74,7 +68,7 @@ fn setup() -> Fixture {
 }
 
 fn meta_of(fixture: &Fixture, key: &[u8]) -> Option<ValkeyMeta> {
-  let physical = fixture.keyspace.pack(&meta_key(tenant(), phys(), key));
+  let physical = fixture.keyspace.pack(&meta_key(org(), phys(), key));
   fixture
     .cluster
     .get_value(&physical, fixture.cluster.tso_one())
@@ -82,7 +76,7 @@ fn meta_of(fixture: &Fixture, key: &[u8]) -> Option<ValkeyMeta> {
 }
 
 fn chunk_value(fixture: &Fixture, version: u64, seq: i64) -> Option<Vec<u8>> {
-  let physical = chunk_key(&fixture.keyspace, tenant(), phys(), version, seq);
+  let physical = chunk_key(&fixture.keyspace, org(), phys(), version, seq);
   fixture
     .cluster
     .get_value(&physical, fixture.cluster.tso_one())
@@ -99,7 +93,7 @@ fn queue_with(
 ) -> ValkeyQueue<MockTiKvClient> {
   let codec = cluster.codec("anydb").unwrap();
   let client = MockTiKvClient::new(cluster.clone(), codec);
-  ValkeyQueue::new(client, keyspace.clone(), tenant(), db(), cfg)
+  ValkeyQueue::new(client, keyspace.clone(), org(), db(), cfg)
     .unwrap()
     .with_clock(now_ms)
 }
@@ -142,11 +136,11 @@ fn persisted_chunk_width_survives_a_config_change() {
 
 #[test]
 fn autoid_sequence_key_carries_the_physical_space() {
-  let identity = queue_seq_key(tenant(), PhysDb::identity(9), 7);
-  let rotation = queue_seq_key(tenant(), PhysDb::rotation(9), 7);
-  let head = queue_head_seq_key(tenant(), PhysDb::identity(9), 7);
-  let col = AutoIdKey::column(tenant().get(), 9, 7, 0);
-  let bit63 = queue_seq_key(tenant(), PhysDb::identity(9), 7 ^ (1_u64 << 63));
+  let identity = queue_seq_key(org(), PhysDb::identity(9), 7);
+  let rotation = queue_seq_key(org(), PhysDb::rotation(9), 7);
+  let head = queue_head_seq_key(org(), PhysDb::identity(9), 7);
+  let col = AutoIdKey::column(org().get(), 9, 7, 0);
+  let bit63 = queue_seq_key(org(), PhysDb::identity(9), 7 ^ (1_u64 << 63));
   assert_ne!(identity, rotation);
   assert_eq!(identity.db_id(), 9);
   assert_eq!(rotation.db_id(), 9 | (1_u64 << 63));

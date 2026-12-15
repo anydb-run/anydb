@@ -289,14 +289,14 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let count = cfg.page_size();
     let view = self.snapshot_view().await?;
     let now = self.now_ms(&view);
-    let end = meta_db_end(self.tenant_id, self.phys_db.get());
+    let end = meta_db_end(self.org_id, self.phys_db.get());
     let bucket_mode = matches!(
       cursor,
       ScanCursor::BucketStart | ScanCursor::AfterBucket { .. }
     );
     let mut begin = match cursor {
       ScanCursor::Start | ScanCursor::BucketStart => {
-        meta_db_prefix(self.tenant_id, self.phys_db.get())
+        meta_db_prefix(self.org_id, self.phys_db.get())
       }
       ScanCursor::AfterKey { hash8, key } => {
         let mut next = self.meta_key_of_cursor(hash8, key);
@@ -304,7 +304,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         next
       }
       ScanCursor::AfterBucket { hash8 } => {
-        let mut next = meta_db_prefix(self.tenant_id, self.phys_db.get());
+        let mut next = meta_db_prefix(self.org_id, self.phys_db.get());
         match u64::from_be_bytes(*hash8).checked_add(1) {
           Some(hash) => next.extend_from_slice(&hash.to_be_bytes()),
           None => next = end.clone(),
@@ -574,7 +574,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       // `src` without changing the summed cardinality.
       let shard_li = self.counter_value_li(&view, src_meta.version).await?;
       for (slot, val) in (0..COUNTER_SHARD_CNT).zip(shard_li) {
-        let slot_key = counter_slot_key(self.tenant_id, self.phys_db.get(), src_meta.version, slot);
+        let slot_key = counter_slot_key(self.org_id, self.phys_db.get(), src_meta.version, slot);
         mutation_li.push(MutationEntry::put(&slot_key, &CounterDelta::encode(val)));
       }
     }

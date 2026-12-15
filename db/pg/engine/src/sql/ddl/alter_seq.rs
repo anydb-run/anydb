@@ -34,7 +34,7 @@ pub(super) async fn exec_alter_sequence<B: KvClient>(
         .catalog
         .dir
         .borrow()
-        .sequence_in(auth.tenant_id, auth.db_id, schema_id, name)
+        .sequence_in(auth.org_id, auth.db_id, schema_id, name)
         .is_some()
     })
     .ok_or_else(|| {
@@ -50,14 +50,14 @@ pub(super) async fn exec_alter_sequence<B: KvClient>(
     .catalog
     .dir
     .borrow()
-    .sequence_in(auth.tenant_id, auth.db_id, schema_id, &name)
+    .sequence_in(auth.org_id, auth.db_id, schema_id, &name)
     .cloned()
   else {
     return Ok(());
   };
   let seq_owner = effective_obj_owner(
     engine,
-    auth.tenant_id,
+    auth.org_id,
     auth.db_id,
     ObjAclKind::Sequence,
     u64::from(entry.meta.pg_oid.get()),
@@ -151,32 +151,20 @@ pub(super) async fn exec_alter_sequence<B: KvClient>(
     entry.binds_column_auto_id = false;
   }
   // Persist the updated options before mutating in-memory sequence state.
-  catalog_store::persist_sequence_row(
-    &engine.catalog.kv,
-    auth.tenant_id,
-    auth.db_id,
-    &entry,
-    budget,
-  )
-  .await
-  .map_err(engine_diag)?;
+  catalog_store::persist_sequence_row(&engine.catalog.kv, auth.org_id, auth.db_id, &entry, budget)
+    .await
+    .map_err(engine_diag)?;
   engine
     .catalog
     .dir
     .borrow_mut()
-    .insert_sequence(auth.tenant_id, auth.db_id, entry.clone());
+    .insert_sequence(auth.org_id, auth.db_id, entry.clone());
   let need_rebase = restart.is_some()
     || options_changed
     || (owned_changed && previous_binds_column_auto_id && (entry.called || entry.current_val != 0));
   if need_rebase {
     let (key, kind) = engine
-      .sequence_auto_key(
-        auth.tenant_id,
-        auth.db_id,
-        schema_id,
-        &name,
-        entry.meta.pg_oid,
-      )
+      .sequence_auto_key(auth.org_id, auth.db_id, schema_id, &name, entry.meta.pg_oid)
       .map_err(engine_diag)?;
     let base_val = if entry.called {
       entry
@@ -203,12 +191,11 @@ pub(super) async fn exec_alter_sequence<B: KvClient>(
         .await
     };
     watermark.map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
-    engine.catalog.sequence.borrow_mut().invalidate_seq(
-      auth.tenant_id,
-      auth.db_id,
-      schema_id,
-      &name,
-    );
+    engine
+      .catalog
+      .sequence
+      .borrow_mut()
+      .invalidate_seq(auth.org_id, auth.db_id, schema_id, &name);
   }
   Ok(())
 }
@@ -301,7 +288,7 @@ fn resolve_sequence_owner<B: KvClient>(
       .catalog
       .dir
       .borrow()
-      .table_in(auth.tenant_id, auth.db_id, schema_id, name)
+      .table_in(auth.org_id, auth.db_id, schema_id, name)
       .is_some()
   })
   .ok_or_else(|| {
@@ -318,7 +305,7 @@ fn resolve_sequence_owner<B: KvClient>(
     .catalog
     .dir
     .borrow()
-    .table_in(auth.tenant_id, auth.db_id, schema_id, &table_name)
+    .table_in(auth.org_id, auth.db_id, schema_id, &table_name)
     .cloned()
     .ok_or_else(|| {
       PgDiag::new(

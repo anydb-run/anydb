@@ -9,7 +9,7 @@ use core::num::NonZeroU32;
 use std::{error, rc::Rc};
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TenantId, TierPolicy,
+  ColId, DatabaseId, IndexId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
   TimeoutBudget,
 };
 use anydb_catalog::{
@@ -33,7 +33,7 @@ fn ctx() -> ExecContext<PgDialect, NoSysView, MockTiKvClient> {
 
 fn table_meta() -> TableMeta {
   TableMeta {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(2),
     schema_id: SchemaId::new(3),
     table_id: TableId::new(4),

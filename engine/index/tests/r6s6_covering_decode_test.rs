@@ -2,7 +2,7 @@
 
 use std::error;
 
-use anydb_base::{ColId, HandleKind, IndexId, OwnedDatum, ScopeId, SqlType, TenantId};
+use anydb_base::{ColId, HandleKind, IndexId, OrgId, OwnedDatum, ScopeId, SqlType};
 use anydb_index::{Handle, IndexEntry, IndexSpec, Row, ScalarValue};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -10,7 +10,7 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 #[test]
 fn selective_decode_skips_unneeded_include_and_validates_structure() -> TestResult {
   let spec = IndexSpec::new(
-    TenantId::new(1),
+    OrgId::new(1),
     1024,
     None,
     IndexId::new(7),
@@ -66,7 +66,7 @@ fn selective_decode_skips_unneeded_include_and_validates_structure() -> TestResu
 #[test]
 fn selective_decode_handles_unique_nulls_common_handle_and_scoped() -> TestResult {
   let spec = IndexSpec::new(
-    TenantId::new(1),
+    OrgId::new(1),
     1024,
     Some(ScopeId(3)),
     IndexId::new(8),

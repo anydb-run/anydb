@@ -86,8 +86,8 @@ pub(crate) struct SlaveConfig {
   pub connect_retry: u32,
   /// Domains ignored by the applier.
   pub ignore_domain_li: Vec<u32>,
-  /// Tenant owning the subscription.
-  pub tenant_id: u64,
+  /// Org owning the subscription.
+  pub org_id: u64,
   /// Database keyspace of the subscription.
   pub db_id: u64,
   /// Whether `START SLAVE` asked the applier pump to run.
@@ -104,7 +104,7 @@ impl SlaveConfig {
     out.u16(self.port);
     out.u32(self.connect_retry);
     out.u32(self.log_pos);
-    out.u64(self.tenant_id);
+    out.u64(self.org_id);
     out.u64(self.db_id);
     for text in [&self.host, &self.user, &self.password, &self.log_file] {
       out.text(text)?;
@@ -139,7 +139,7 @@ impl SlaveConfig {
     let port = row_field(r.u16())?;
     let connect_retry = row_field(r.u32())?;
     let log_pos = row_field(r.u32())?;
-    let tenant_id = row_field(r.u64())?;
+    let org_id = row_field(r.u64())?;
     let db_id = row_field(r.u64())?;
     let host = row_field(r.str_ref())?.to_owned();
     let user = row_field(r.str_ref())?.to_owned();
@@ -175,7 +175,7 @@ impl SlaveConfig {
       gtid,
       connect_retry,
       ignore_domain_li,
-      tenant_id,
+      org_id,
       db_id,
       run,
       last_error,
@@ -338,7 +338,7 @@ async fn change_master<B: KvClient>(
   if config.host.is_empty() || config.user.is_empty() {
     return Err(syntax("MASTER_HOST and MASTER_USER are required"));
   }
-  config.tenant_id = session.identity.tenant_id.get();
+  config.org_id = session.identity.org_id.get();
   config.db_id = session.identity.db_id.get();
   store_config(session, &config).await
 }
@@ -346,9 +346,9 @@ async fn change_master<B: KvClient>(
 async fn start_slave<B: KvClient>(session: &MariaDbSession<B>) -> Result<()> {
   let engine = session.engine()?;
   let identity = session.identity.clone();
-  let tenant_id = identity.tenant_id.get();
+  let org_id = identity.org_id.get();
   let db_id = identity.db_id.get();
-  let stored = update_slot_row(&engine, tenant_id, db_id, |config| {
+  let stored = update_slot_row(&engine, org_id, db_id, |config| {
     config.run = true;
     config.last_error.clear();
   })
@@ -362,9 +362,9 @@ async fn start_slave<B: KvClient>(session: &MariaDbSession<B>) -> Result<()> {
 
 async fn stop_slave<B: KvClient>(session: &MariaDbSession<B>) -> Result<()> {
   let engine = session.engine()?;
-  let tenant_id = session.identity.tenant_id.get();
+  let org_id = session.identity.org_id.get();
   let db_id = session.identity.db_id.get();
-  stop_slot_row(&engine, tenant_id, db_id).await
+  stop_slot_row(&engine, org_id, db_id).await
 }
 
 async fn reset_slave<B: KvClient>(session: &MariaDbSession<B>) -> Result<()> {
@@ -378,7 +378,7 @@ async fn reset_slave<B: KvClient>(session: &MariaDbSession<B>) -> Result<()> {
   // attempt instead of holding the slot open behind a deleted row.
   txn
     .delete(&sub_lease_key(
-      session.identity.tenant_id.get(),
+      session.identity.org_id.get(),
       session.identity.db_id.get(),
       SLOT_ID,
     ))
@@ -420,9 +420,9 @@ pub(crate) async fn show_slave_status<B: KvClient>(
   let Some(config) = load_config(session).await? else {
     return Ok((col_li, Vec::new()));
   };
-  let tenant_id = session.identity.tenant_id.get();
+  let org_id = session.identity.org_id.get();
   let db_id = session.identity.db_id.get();
-  let running = config.run && lease_live(&engine, tenant_id, db_id).await?;
+  let running = config.run && lease_live(&engine, org_id, db_id).await?;
   let last_error = config.last_error.clone();
   let io_running = running && last_error.is_empty();
   let io_state = if io_running {
@@ -463,7 +463,7 @@ pub(crate) async fn show_slave_status<B: KvClient>(
 /// that some pump still works the slot.
 async fn lease_live<B: KvClient>(
   engine: &MariaDbEngine<B>,
-  tenant_id: u64,
+  org_id: u64,
   db_id: u64,
 ) -> Result<bool> {
   let now = engine
@@ -473,7 +473,7 @@ async fn lease_live<B: KvClient>(
     .map_err(|err| Error::from(SqlErr::internal(format!("lease timestamp: {err}"))))?;
   let mut txn = begin_slot_txn(engine, slot_txn_cfg()).await?;
   let raw = txn
-    .get(&sub_lease_key(tenant_id, db_id, SLOT_ID))
+    .get(&sub_lease_key(org_id, db_id, SLOT_ID))
     .await
     .map_err(|err| Error::from(SqlErr::internal(format!("lease read: {err}"))))?;
   txn
@@ -483,18 +483,18 @@ async fn lease_live<B: KvClient>(
   Ok(raw.is_some_and(|raw| SubLease::decode(&raw).is_ok_and(|lease| lease.is_live(now))))
 }
 
-/// Reads one durable slot row by tenant and database.
+/// Reads one durable slot row by org and database.
 ///
 /// Returns `None` when the row is gone, so a pump notices a concurrent
 /// `RESET SLAVE` and exits instead of recreating the slot.
 pub(crate) async fn slot_config<B: KvClient>(
   engine: &MariaDbEngine<B>,
-  tenant_id: u64,
+  org_id: u64,
   db_id: u64,
 ) -> Result<Option<SlaveConfig>> {
   let mut txn = begin_slot_txn(engine, slot_txn_cfg()).await?;
   let raw = txn
-    .get(&repl_slot_key(tenant_id, db_id, SLOT_ID))
+    .get(&repl_slot_key(org_id, db_id, SLOT_ID))
     .await
     .map_err(|err| Error::from(SqlErr::internal(format!("subscriber slot read: {err}"))))?;
   txn
@@ -507,12 +507,12 @@ pub(crate) async fn slot_config<B: KvClient>(
 /// Read-modify-writes one durable slot row.
 pub(crate) async fn update_slot_row<B: KvClient>(
   engine: &MariaDbEngine<B>,
-  tenant_id: u64,
+  org_id: u64,
   db_id: u64,
   update: impl FnOnce(&mut SlaveConfig),
 ) -> Result<Option<SlaveConfig>> {
   let mut txn = begin_slot_txn(engine, slot_txn_cfg()).await?;
-  let key = repl_slot_key(tenant_id, db_id, SLOT_ID);
+  let key = repl_slot_key(org_id, db_id, SLOT_ID);
   let Some(raw) = txn
     .get(&key)
     .await
@@ -540,11 +540,11 @@ pub(crate) async fn update_slot_row<B: KvClient>(
 /// re-acquire the lease without waiting for the previous pump to notice.
 pub(crate) async fn stop_slot_row<B: KvClient>(
   engine: &MariaDbEngine<B>,
-  tenant_id: u64,
+  org_id: u64,
   db_id: u64,
 ) -> Result<()> {
   let mut txn = begin_slot_txn(engine, slot_txn_cfg()).await?;
-  let key = repl_slot_key(tenant_id, db_id, SLOT_ID);
+  let key = repl_slot_key(org_id, db_id, SLOT_ID);
   if let Some(raw) = txn
     .get(&key)
     .await
@@ -557,7 +557,7 @@ pub(crate) async fn stop_slot_row<B: KvClient>(
       .map_err(|err| Error::from(SqlErr::internal(format!("subscriber slot write: {err}"))))?;
   }
   txn
-    .delete(&sub_lease_key(tenant_id, db_id, SLOT_ID))
+    .delete(&sub_lease_key(org_id, db_id, SLOT_ID))
     .map_err(|err| Error::from(SqlErr::internal(format!("subscriber lease delete: {err}"))))?;
   commit_slot_txn(txn).await
 }
@@ -568,7 +568,7 @@ fn gtid_text(gtid: Gtid) -> String {
 
 fn slot_key<B: KvClient>(session: &MariaDbSession<B>) -> Vec<u8> {
   repl_slot_key(
-    session.identity.tenant_id.get(),
+    session.identity.org_id.get(),
     session.identity.db_id.get(),
     SLOT_ID,
   )
@@ -605,7 +605,7 @@ async fn load_config<B: KvClient>(session: &MariaDbSession<B>) -> Result<Option<
   let engine = session.engine()?;
   slot_config(
     &engine,
-    session.identity.tenant_id.get(),
+    session.identity.org_id.get(),
     session.identity.db_id.get(),
   )
   .await
@@ -724,16 +724,16 @@ async fn run_pump<B: KvClient>(
   let Ok(owner) = LeaseOwnerId::generate() else {
     return;
   };
-  let tenant_id = identity.tenant_id.get();
+  let org_id = identity.org_id.get();
   let db_id = identity.db_id.get();
   if token.is_aborted() {
     return;
   }
-  let Some(config) = slot_config(&engine, tenant_id, db_id).await.unwrap_or(None) else {
+  let Some(config) = slot_config(&engine, org_id, db_id).await.unwrap_or(None) else {
     return;
   };
   let owned = config.run
-    && renew_replica_lease(&engine, tenant_id, db_id, owner, true)
+    && renew_replica_lease(&engine, org_id, db_id, owner, true)
       .await
       .unwrap_or(false);
   if !owned {
@@ -748,11 +748,11 @@ async fn run_pump<B: KvClient>(
   // writer must skip the terminal state entirely, otherwise it would rewind
   // the fresh pump's watermark or clear the run flag under it.
   let still_owned = !end.lease_lost
-    && renew_replica_lease(&engine, tenant_id, db_id, owner, true)
+    && renew_replica_lease(&engine, org_id, db_id, owner, true)
       .await
       .unwrap_or(false);
   if still_owned {
-    let _ = update_slot_row(&engine, tenant_id, db_id, |config| {
+    let _ = update_slot_row(&engine, org_id, db_id, |config| {
       config.run = false;
       config.log_pos = u32::try_from(end.read_pos).unwrap_or(u32::MAX);
       config.gtid = end.gtid;
@@ -762,5 +762,5 @@ async fn run_pump<B: KvClient>(
     })
     .await;
   }
-  let _ = release_replica_lease(&engine, tenant_id, db_id, owner).await;
+  let _ = release_replica_lease(&engine, org_id, db_id, owner).await;
 }

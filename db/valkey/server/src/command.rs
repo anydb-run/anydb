@@ -108,7 +108,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
 
   pub(crate) fn group_ms(&self, session: &ValkeySession) -> Option<NonZeroU32> {
     let login = session.identity.as_ref()?;
-    self.cpu_policy.limit(login.tenant_id, login.role_id)
+    self.cpu_policy.limit(login.org_id, login.role_id)
   }
 
   /// Serves one decoded command argument list.
@@ -142,7 +142,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     let limit = if let Some(login) = &session.identity {
       let resolve = self
         .cpu_policy
-        .resolve(login.tenant_id, login.role_id, login.user_id);
+        .resolve(login.org_id, login.role_id, login.user_id);
       match select(stop.as_mut(), resolve).await {
         Either::Left(()) => return Err(Error::Base(BaseError::Canceled)),
         Either::Right(Ok(limit)) => limit,
@@ -184,10 +184,10 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       .map(|raw| CmdArg::Borrowed(raw.as_slice()))
       .collect();
     let list = CmdArgLi::from_arg_li(cmd_arg_li);
-    let tenant_id = session.tenant_id();
+    let org_id = session.org_id();
     session
       .pubsub
-      .attach(&self.pubsub, session.client_id, tenant_id);
+      .attach(&self.pubsub, session.client_id, org_id);
     session.subscribed = session.pubsub.has_any();
     session.txn.attach_store(&self.watch);
     self.pump_mesh();
@@ -223,7 +223,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       return Ok(SessionControl::Continue);
     }
     // Only an authenticated command that passed the command ACL is observable,
-    // so an unauthenticated peer can never feed a tenant's monitor stream.
+    // so an unauthenticated peer can never feed an org's monitor stream.
     if !session.in_multi {
       self.monitor_feed(session, list.arg_li());
     }
@@ -477,13 +477,13 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
         // A `SELECT` inside `MULTI` is replayed by `EXEC`, so it must not clear
         // the queue or the `WATCH` set of the session. It only switches the
         // selected database and primes the physical map; the transaction
-        // snapshot of a watched key keeps its `(tenant, db, key)` scope.
-        // The reserved system tenant owns no data keyspace, so a pre-login
+        // snapshot of a watched key keeps its `(org, db, key)` scope.
+        // The reserved system org owns no data keyspace, so a pre-login
         // `SELECT` only records the wire state.
-        if session.tenant_id().get() != 0 {
+        if session.org_id().get() != 0 {
           self
             .backend
-            .ensure_db(session.tenant_id(), DatabaseId::new(db), false)
+            .ensure_db(session.org_id(), DatabaseId::new(db), false)
             .await?;
         }
         session.select(db);
@@ -608,9 +608,9 @@ fn current_command(
   }
 }
 
-/// Whether `name` does not read or mutate a tenant logical database.
+/// Whether `name` does not read or mutate an org logical database.
 ///
-/// `FLUSHALL` is deliberately absent: it spans every database of a tenant, so
+/// `FLUSHALL` is deliberately absent: it spans every database of an org, so
 /// the caller has to require [`AclPolicy::allows_all_dbs`] explicitly. Routed
 /// names resolve the flag from the perfect hash; the two unrouted Lua control
 /// commands keep their explicit compares on this cold path.

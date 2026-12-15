@@ -342,23 +342,23 @@ fn system_var_key(scope: Option<SetScope>, name: &Ident) -> String {
   }
 }
 
-/// Loads the tenant and the current database namespace from the catalog.
+/// Loads the org and the current database namespace from the catalog.
 ///
 /// A peer may have created the database or table this session names, so a cold
 /// core reads the resident rows once before the name lookups run.
 async fn load_session_namespace<B: KvClient>(session: &MariaDbSession<B>) -> Result<()> {
   let engine = session.engine()?;
-  let tenant_id = session.identity.tenant_id;
+  let org_id = session.identity.org_id;
   let budget = session.statement_budget(Instant::now());
-  engine.ensure_tenant(tenant_id, budget).await?;
+  engine.ensure_org(org_id, budget).await?;
   let name = session.database();
   if name.is_empty() || MariaDbSysView::is_system_schema(name) {
     return Ok(());
   }
-  let Some(db) = engine.database(tenant_id, name) else {
+  let Some(db) = engine.database(org_id, name) else {
     return Ok(());
   };
-  engine.ensure_namespace(tenant_id, &db, budget).await?;
+  engine.ensure_namespace(org_id, &db, budget).await?;
   Ok(())
 }
 

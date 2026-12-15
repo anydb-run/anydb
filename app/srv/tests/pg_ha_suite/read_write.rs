@@ -36,11 +36,11 @@ fn peer_node_read_write_and_notify_over_zero_poll_cdc() -> TestResult {
       cluster
         .b
         .engine
-        .mark_db_stale(cluster.tenant_id, cluster.db_id, 0, None);
+        .mark_db_stale(cluster.org_id, cluster.db_id, 0, None);
       cluster
         .b
         .engine
-        .ensure_db_loaded(cluster.tenant_id, cluster.db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(cluster.org_id, cluster.db_id, TimeoutBudget::empty())
         .await
         .map_err(err_str)?;
       exec(

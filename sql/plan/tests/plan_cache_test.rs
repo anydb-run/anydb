@@ -3,7 +3,7 @@
 use core::cell::Cell;
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, EngineKind, RoleId, SqlType, TableId, TenantId};
+use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, SqlType, TableId};
 use anydb_plan::{
   PlanCache, PlanId, PlanIr, PlanKey, PlanScope, normalize_sql, plan_cache::plan_ir_heap_bytes,
   shared_plan_cache,
@@ -15,7 +15,7 @@ fn key() -> PlanKey {
     PlanScope::new(
       EngineKind::Pg,
       7,
-      TenantId::new(1),
+      OrgId::new(1),
       DatabaseId::new(2),
       RoleId::new(3),
       false,
@@ -44,7 +44,7 @@ fn every_key_component_separates_an_entry() {
       ..base.clone()
     },
     PlanKey {
-      tenant_id: TenantId::new(9),
+      org_id: OrgId::new(9),
       ..base.clone()
     },
     PlanKey {
@@ -160,7 +160,7 @@ fn borrowed_scope_probe_needs_no_owned_scope() {
   let scope = PlanScope::new(
     EngineKind::Pg,
     7,
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(2),
     RoleId::new(3),
     false,
@@ -193,7 +193,7 @@ fn sql_mode_text_populates_the_plan_key_bits() {
     PlanScope::new(
       EngineKind::Pg,
       7,
-      TenantId::new(1),
+      OrgId::new(1),
       DatabaseId::new(2),
       RoleId::new(3),
       false,

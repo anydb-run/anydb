@@ -43,7 +43,7 @@ pub(super) async fn exec_alter_table<B: KvClient>(
         .catalog
         .dir
         .borrow()
-        .table_in(auth.tenant_id, auth.db_id, schema_id, name)
+        .table_in(auth.org_id, auth.db_id, schema_id, name)
         .is_some()
     })
     .ok_or_else(|| {
@@ -81,11 +81,11 @@ pub(super) async fn exec_alter_table<B: KvClient>(
   let (schema_lookup, enum_lookup) = {
     let dir = engine.catalog.dir.borrow();
     let schema_lookup: Vec<(String, SchemaId)> = dir
-      .schema_li(auth.tenant_id, auth.db_id)
+      .schema_li(auth.org_id, auth.db_id)
       .map(|schema| (schema.name.as_str().to_owned(), schema.schema_id))
       .collect();
     let enum_lookup: Vec<(SchemaId, String, u32)> = dir
-      .enum_li(auth.tenant_id, auth.db_id)
+      .enum_li(auth.org_id, auth.db_id)
       .map(|item| (item.schema_id, item.name.as_str().to_owned(), item.pg_oid))
       .collect();
     (schema_lookup, enum_lookup)
@@ -128,7 +128,7 @@ pub(super) async fn exec_alter_table<B: KvClient>(
     .catalog
     .dir
     .borrow()
-    .table_in(auth.tenant_id, auth.db_id, schema_id, &table_name)
+    .table_in(auth.org_id, auth.db_id, schema_id, &table_name)
     .cloned()
     .ok_or_else(|| {
       PgDiag::new(
@@ -398,7 +398,7 @@ pub(super) async fn exec_alter_table<B: KvClient>(
             .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
           embed.meta = report.meta;
           engine.catalog.kv.cache().remove(TableKey::new(
-            auth.tenant_id,
+            auth.org_id,
             auth.db_id,
             embed.meta.schema_id,
             embed.meta.table_id,
@@ -456,7 +456,7 @@ pub(super) async fn exec_alter_table<B: KvClient>(
             .catalog
             .dir
             .borrow()
-            .table_in(auth.tenant_id, auth.db_id, schema_id, &table_name)
+            .table_in(auth.org_id, auth.db_id, schema_id, &table_name)
             .map(|entry| (entry.meta.owner, entry.meta.table_version))
         {
           embed.meta.owner = owner;
@@ -489,7 +489,7 @@ pub(super) async fn exec_alter_table<B: KvClient>(
             .catalog
             .dir
             .borrow()
-            .table(auth.tenant_id, auth.db_id, &child_name)
+            .table(auth.org_id, auth.db_id, &child_name)
             .cloned()
             .ok_or_else(|| {
               PgDiag::new(
@@ -523,7 +523,7 @@ pub(super) async fn exec_alter_table<B: KvClient>(
               })
             {
               let pg_oid = engine
-                .alloc_nonzero_oid(auth.tenant_id, auth.db_id, budget)
+                .alloc_nonzero_oid(auth.org_id, auth.db_id, budget)
                 .await
                 .map_err(store_diag)?;
               child_embed
@@ -539,7 +539,7 @@ pub(super) async fn exec_alter_table<B: KvClient>(
           }
           let key_kind_li = engine
             .tier2
-            .part_snapshot_for_table(auth.tenant_id, auth.db_id, parent_meta.table_id.get())
+            .part_snapshot_for_table(auth.org_id, auth.db_id, parent_meta.table_id.get())
             .map(|snap| snap.key_kind_li)
             .unwrap_or_default();
           let bound = parse_part_bound_for(strip_partition_by(&bound_raw), &key_kind_li)?;
@@ -548,7 +548,7 @@ pub(super) async fn exec_alter_table<B: KvClient>(
           flush_alter_table_ext(engine, auth, &mut child_embed, budget).await?;
           let child_meta = child_embed.meta.clone();
           if let Some(slot) = engine.catalog.dir.borrow_mut().table_mut_in(
-            auth.tenant_id,
+            auth.org_id,
             auth.db_id,
             child_meta.schema_id,
             child_meta.name.as_str(),
@@ -557,7 +557,7 @@ pub(super) async fn exec_alter_table<B: KvClient>(
           }
           let mut part_dir = engine
             .tier2
-            .partition_directory(auth.tenant_id, auth.db_id, &table_name)
+            .partition_directory(auth.org_id, auth.db_id, &table_name)
             .ok_or_else(|| {
               pg_error(
                 SQLSTATE_INVALID_OBJECT_DEFINITION,
@@ -575,7 +575,7 @@ pub(super) async fn exec_alter_table<B: KvClient>(
           );
           let mut host = EmbedPartitionHost::new(
             engine,
-            auth.tenant_id.get(),
+            auth.org_id.get(),
             auth.db_id.get(),
             embed.meta.table_id.get(),
           );
@@ -585,12 +585,12 @@ pub(super) async fn exec_alter_table<B: KvClient>(
             .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
           engine
             .tier2
-            .store_partition_directory(auth.tenant_id, auth.db_id, &table_name, part_dir);
+            .store_partition_directory(auth.org_id, auth.db_id, &table_name, part_dir);
           if let Some(persisted) = engine
             .catalog
             .dir
             .borrow()
-            .table_by_id(auth.tenant_id, auth.db_id, embed.meta.table_id)
+            .table_by_id(auth.org_id, auth.db_id, embed.meta.table_id)
             .map(|entry| entry.meta.table_version)
           {
             embed.meta.table_version = persisted;
@@ -614,7 +614,7 @@ pub(super) async fn exec_alter_table<B: KvClient>(
         let Some(mut part_dir) =
           engine
             .tier2
-            .partition_directory(auth.tenant_id, auth.db_id, &table_name)
+            .partition_directory(auth.org_id, auth.db_id, &table_name)
         else {
           return Err(pg_error(
             SQLSTATE_INVALID_OBJECT_DEFINITION,
@@ -635,7 +635,7 @@ pub(super) async fn exec_alter_table<B: KvClient>(
         let path = vec![idx];
         let mut host = EmbedPartitionHost::new(
           engine,
-          auth.tenant_id.get(),
+          auth.org_id.get(),
           auth.db_id.get(),
           embed.meta.table_id.get(),
         );
@@ -644,7 +644,7 @@ pub(super) async fn exec_alter_table<B: KvClient>(
         let fence_ts = engine
           .catalog
           .kv
-          .get_schema_ver(auth.tenant_id, auth.db_id, budget)
+          .get_schema_ver(auth.org_id, auth.db_id, budget)
           .await
           .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?
           .map_or(0, |ver| ver.version);
@@ -674,12 +674,12 @@ pub(super) async fn exec_alter_table<B: KvClient>(
         }
         engine
           .tier2
-          .store_partition_directory(auth.tenant_id, auth.db_id, &table_name, part_dir);
+          .store_partition_directory(auth.org_id, auth.db_id, &table_name, part_dir);
         if let Some(persisted) = engine
           .catalog
           .dir
           .borrow()
-          .table_by_id(auth.tenant_id, auth.db_id, embed.meta.table_id)
+          .table_by_id(auth.org_id, auth.db_id, embed.meta.table_id)
           .map(|entry| entry.meta.table_version)
         {
           embed.meta.table_version = persisted;
@@ -710,7 +710,7 @@ pub(super) async fn exec_alter_table<B: KvClient>(
   let target_schema = meta.schema_id;
   let target_name = meta.name.to_string();
   if let Some(slot) = engine.catalog.dir.borrow_mut().table_mut_in(
-    auth.tenant_id,
+    auth.org_id,
     auth.db_id,
     target_schema,
     &target_name,

@@ -8,9 +8,7 @@ use core::future::Future;
 use std::time::Instant;
 
 use anydb_autoid::{AutoIdKey, AutoIdKind, AutoIdStore, BoundedAutoIdCache};
-use anydb_base::{
-  DatabaseId, Error as AnydbBaseError, IndexId, TenantId, TimeoutBudget, TimeoutKind,
-};
+use anydb_base::{DatabaseId, Error as AnydbBaseError, IndexId, OrgId, TimeoutBudget, TimeoutKind};
 use anydb_kv::{KvClient, TiKvClient};
 use anydb_store::SqlTxn;
 
@@ -30,8 +28,8 @@ pub const SCAN_PAGE: u32 = 1_024;
 /// per-database sequence for callers that allocate outside an index write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GinDocKey {
-  /// Tenant owning the sequence.
-  pub tenant_id: TenantId,
+  /// Org owning the sequence.
+  pub org_id: OrgId,
   /// Database owning the sequence.
   pub db_id: DatabaseId,
   /// Physical table of the owning index when scoped.
@@ -45,9 +43,9 @@ pub struct GinDocKey {
 impl GinDocKey {
   /// Builds one database-wide sequence identity.
   #[inline]
-  pub const fn new(tenant_id: TenantId, db_id: DatabaseId) -> Self {
+  pub const fn new(org_id: OrgId, db_id: DatabaseId) -> Self {
     Self {
-      tenant_id,
+      org_id,
       db_id,
       phys_table_id: 0,
       index_id: IndexId::new(0),
@@ -58,13 +56,13 @@ impl GinDocKey {
   /// Builds one sequence identity scoped to a physical index.
   #[inline]
   pub const fn for_index(
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     phys_table_id: i64,
     index_id: IndexId,
   ) -> Self {
     Self {
-      tenant_id,
+      org_id,
       db_id,
       phys_table_id,
       index_id,
@@ -81,7 +79,7 @@ impl GinDocKey {
     if self.scoped {
       self
     } else {
-      Self::for_index(self.tenant_id, self.db_id, phys_table_id, index_id)
+      Self::for_index(self.org_id, self.db_id, phys_table_id, index_id)
     }
   }
 
@@ -95,13 +93,13 @@ impl GinDocKey {
     if self.scoped {
       AutoIdKey::domain(
         AutoIdKind::GinDoc,
-        self.tenant_id.get(),
+        self.org_id.get(),
         self.db_id.get(),
         self.phys_table_id as u64,
         self.index_id.get(),
       )
     } else {
-      AutoIdKey::system(AutoIdKind::GinDoc, self.tenant_id.get(), self.db_id.get())
+      AutoIdKey::system(AutoIdKind::GinDoc, self.org_id.get(), self.db_id.get())
     }
   }
 }

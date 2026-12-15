@@ -9,7 +9,7 @@ use super::*;
 ///
 /// Registration overwrites an equal live signature (`CREATE OR REPLACE`
 /// re-registers in place), so the index keeps exactly one entry per signature.
-fn func_sig_push<B: KvClient>(state: &Tier2State<B>, key: &(TenantId, DatabaseId, FuncSigKey)) {
+fn func_sig_push<B: KvClient>(state: &Tier2State<B>, key: &(OrgId, DatabaseId, FuncSigKey)) {
   let mut index = state.func_sig_index.borrow_mut();
   let sig_li = index.entry((key.0, key.1)).or_default();
   if !sig_li.contains(&key.2) {
@@ -18,7 +18,7 @@ fn func_sig_push<B: KvClient>(state: &Tier2State<B>, key: &(TenantId, DatabaseId
 }
 
 /// Drops one routine signature from the per-database index.
-fn func_sig_drop<B: KvClient>(state: &Tier2State<B>, key: &(TenantId, DatabaseId, FuncSigKey)) {
+fn func_sig_drop<B: KvClient>(state: &Tier2State<B>, key: &(OrgId, DatabaseId, FuncSigKey)) {
   let mut index = state.func_sig_index.borrow_mut();
   let Some(sig_li) = index.get_mut(&(key.0, key.1)) else {
     return;
@@ -30,16 +30,16 @@ fn func_sig_drop<B: KvClient>(state: &Tier2State<B>, key: &(TenantId, DatabaseId
 }
 
 impl<B: KvClient> Tier2State<B> {
-  /// Signature keys registered for one `(tenant, database)` and routine name.
+  /// Signature keys registered for one `(org, database)` and routine name.
   pub(crate) fn func_sig_candidate_li(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     name: &str,
   ) -> Vec<FuncSigKey> {
     let index = self.func_sig_index.borrow();
     index
-      .get(&(tenant_id, db_id))
+      .get(&(org_id, db_id))
       .map(|sig_li| {
         sig_li
           .iter()
@@ -50,12 +50,12 @@ impl<B: KvClient> Tier2State<B> {
       .unwrap_or_default()
   }
 
-  /// Every signature key registered for one `(tenant, database)`.
-  pub(crate) fn func_sig_all_li(&self, tenant_id: TenantId, db_id: DatabaseId) -> Vec<FuncSigKey> {
+  /// Every signature key registered for one `(org, database)`.
+  pub(crate) fn func_sig_all_li(&self, org_id: OrgId, db_id: DatabaseId) -> Vec<FuncSigKey> {
     self
       .func_sig_index
       .borrow()
-      .get(&(tenant_id, db_id))
+      .get(&(org_id, db_id))
       .cloned()
       .unwrap_or_default()
   }
@@ -70,32 +70,32 @@ impl<B: KvClient> Tier2State<B> {
   /// Returns the parse, compile or duplicate-name failure.
   pub fn register_function(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     src: &str,
     replace: bool,
   ) -> Result<String, String> {
     self
-      .register_function_inner(tenant_id, db_id, src, "public", replace)
+      .register_function_inner(org_id, db_id, src, "public", replace)
       .map(|(name, _)| name)
   }
 
   pub(crate) fn register_function_sig_in(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     src: &str,
     default_schema: &str,
     replace: bool,
   ) -> Result<String, String> {
     self
-      .register_function_inner(tenant_id, db_id, src, default_schema, replace)
+      .register_function_inner(org_id, db_id, src, default_schema, replace)
       .map(|(_, sig_text)| sig_text)
   }
 
   fn register_function_inner(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     src: &str,
     default_schema: &str,
@@ -105,7 +105,7 @@ impl<B: KvClient> Tier2State<B> {
     let sig = pl_sig_key_in(&compiled, default_schema);
     let sig_text = sig.sig_text();
     let name = sig.name.clone();
-    let key = (tenant_id, db_id, sig);
+    let key = (org_id, db_id, sig);
     let mut map = self.func_map.borrow_mut();
     let mut sql_map = self.sql_func_map.borrow_mut();
     let sql_collides = sql_map.contains_key(&key);
@@ -123,7 +123,7 @@ impl<B: KvClient> Tier2State<B> {
     self
       .func_src_map
       .borrow_mut()
-      .insert((tenant_id, db_id, sig_text.clone()), src.to_owned());
+      .insert((org_id, db_id, sig_text.clone()), src.to_owned());
     Ok((name, sig_text))
   }
 
@@ -134,39 +134,39 @@ impl<B: KvClient> Tier2State<B> {
   /// Returns the duplicate-signature failure when `replace` is false.
   pub fn register_sql_function(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     routine: SqlRoutine,
     replace: bool,
   ) -> Result<String, String> {
     self
-      .register_sql_function_inner(tenant_id, db_id, routine, replace)
+      .register_sql_function_inner(org_id, db_id, routine, replace)
       .map(|(name, _)| name)
   }
 
   /// Registers one `LANGUAGE sql` routine and returns its canonical `sig_text`.
   pub(crate) fn register_sql_function_sig(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     routine: SqlRoutine,
     replace: bool,
   ) -> Result<String, String> {
     self
-      .register_sql_function_inner(tenant_id, db_id, routine, replace)
+      .register_sql_function_inner(org_id, db_id, routine, replace)
       .map(|(_, sig_text)| sig_text)
   }
 
   fn register_sql_function_inner(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     routine: SqlRoutine,
     replace: bool,
   ) -> Result<(String, String), String> {
     let sig = routine.sig_key();
     let sig_text = sig.sig_text();
-    let key = (tenant_id, db_id, sig);
+    let key = (org_id, db_id, sig);
     let mut map = self.sql_func_map.borrow_mut();
     let mut pl_map = self.func_map.borrow_mut();
     let pl_collides = pl_map.contains_key(&key);
@@ -181,14 +181,14 @@ impl<B: KvClient> Tier2State<B> {
       self
         .func_src_map
         .borrow_mut()
-        .remove(&(tenant_id, db_id, sig_text.clone()));
+        .remove(&(org_id, db_id, sig_text.clone()));
       func_sig_drop(self, &key);
     }
     let name = routine.name.clone();
     self
       .func_src_map
       .borrow_mut()
-      .insert((tenant_id, db_id, sig_text.clone()), routine.src.clone());
+      .insert((org_id, db_id, sig_text.clone()), routine.src.clone());
     map.insert(key.clone(), routine);
     drop(map);
     drop(pl_map);
@@ -197,17 +197,12 @@ impl<B: KvClient> Tier2State<B> {
   }
 
   /// Returns a registered `LANGUAGE sql` routine matching `name` (preferring `public`).
-  pub fn sql_function(
-    &self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    name: &str,
-  ) -> Option<SqlRoutine> {
+  pub fn sql_function(&self, org_id: OrgId, db_id: DatabaseId, name: &str) -> Option<SqlRoutine> {
     let lower = name.to_ascii_lowercase();
     let map = self.sql_func_map.borrow();
     let mut fallback: Option<&SqlRoutine> = None;
-    for sig in self.func_sig_candidate_li(tenant_id, db_id, &lower) {
-      let Some(routine) = map.get(&(tenant_id, db_id, sig)) else {
+    for sig in self.func_sig_candidate_li(org_id, db_id, &lower) {
+      let Some(routine) = map.get(&(org_id, db_id, sig)) else {
         continue;
       };
       if routine.schema == "public" {
@@ -221,33 +216,33 @@ impl<B: KvClient> Tier2State<B> {
   }
 
   /// Whether a `LANGUAGE sql` routine with `name` is registered in one database.
-  pub fn has_sql_function(&self, tenant_id: TenantId, db_id: DatabaseId, name: &str) -> bool {
+  pub fn has_sql_function(&self, org_id: OrgId, db_id: DatabaseId, name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     let map = self.sql_func_map.borrow();
     self
-      .func_sig_candidate_li(tenant_id, db_id, &lower)
+      .func_sig_candidate_li(org_id, db_id, &lower)
       .iter()
-      .any(|sig| map.contains_key(&(tenant_id, db_id, sig.clone())))
+      .any(|sig| map.contains_key(&(org_id, db_id, sig.clone())))
   }
 
   /// Every `LANGUAGE sql` routine registered in one database.
-  pub fn sql_function_li(&self, tenant_id: TenantId, db_id: DatabaseId) -> Vec<SqlRoutine> {
+  pub fn sql_function_li(&self, org_id: OrgId, db_id: DatabaseId) -> Vec<SqlRoutine> {
     let map = self.sql_func_map.borrow();
     self
-      .func_sig_all_li(tenant_id, db_id)
+      .func_sig_all_li(org_id, db_id)
       .iter()
-      .filter_map(|sig| map.get(&(tenant_id, db_id, sig.clone())))
+      .filter_map(|sig| map.get(&(org_id, db_id, sig.clone())))
       .cloned()
       .collect()
   }
 
   /// Every PL/pgSQL routine registered in one database.
-  pub fn pl_function_li(&self, tenant_id: TenantId, db_id: DatabaseId) -> Vec<CompiledFunction> {
+  pub fn pl_function_li(&self, org_id: OrgId, db_id: DatabaseId) -> Vec<CompiledFunction> {
     let map = self.func_map.borrow();
     self
-      .func_sig_all_li(tenant_id, db_id)
+      .func_sig_all_li(org_id, db_id)
       .iter()
-      .filter_map(|sig| map.get(&(tenant_id, db_id, sig.clone())))
+      .filter_map(|sig| map.get(&(org_id, db_id, sig.clone())))
       .cloned()
       .collect()
   }
@@ -255,16 +250,16 @@ impl<B: KvClient> Tier2State<B> {
   /// Every PL/pgSQL routine registered in one database alongside its signature key.
   pub(crate) fn pl_function_entry_li(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
   ) -> Vec<(FuncSigKey, CompiledFunction)> {
     let map = self.func_map.borrow();
     self
-      .func_sig_all_li(tenant_id, db_id)
+      .func_sig_all_li(org_id, db_id)
       .iter()
       .filter_map(|sig| {
         map
-          .get(&(tenant_id, db_id, sig.clone()))
+          .get(&(org_id, db_id, sig.clone()))
           .map(|func| (sig.clone(), func.clone()))
       })
       .collect()
@@ -274,21 +269,17 @@ impl<B: KvClient> Tier2State<B> {
   ///
   /// The source map holds both language kinds, so candidates are narrowed to
   /// the compiled PL map before projection.
-  pub fn pl_function_src_li(
-    &self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-  ) -> Vec<(String, String)> {
+  pub fn pl_function_src_li(&self, org_id: OrgId, db_id: DatabaseId) -> Vec<(String, String)> {
     let src_map = self.func_src_map.borrow();
     let pl_map = self.func_map.borrow();
     self
-      .func_sig_all_li(tenant_id, db_id)
+      .func_sig_all_li(org_id, db_id)
       .iter()
-      .filter(|key| pl_map.contains_key(&(tenant_id, db_id, (*key).clone())))
+      .filter(|key| pl_map.contains_key(&(org_id, db_id, (*key).clone())))
       .filter_map(|key| {
         let sig = key.sig_text();
         src_map
-          .get(&(tenant_id, db_id, sig.clone()))
+          .get(&(org_id, db_id, sig.clone()))
           .map(|src| (sig, src.clone()))
       })
       .collect()
@@ -297,7 +288,7 @@ impl<B: KvClient> Tier2State<B> {
   /// Removes matching routines and returns their canonical `sig_text` values.
   pub fn drop_function_sig(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     schema: Option<&str>,
     name: &str,
@@ -305,7 +296,7 @@ impl<B: KvClient> Tier2State<B> {
   ) -> Result<bool, String> {
     Ok(
       !self
-        .drop_function_sig_li(tenant_id, db_id, schema, name, arg_ty_li)?
+        .drop_function_sig_li(org_id, db_id, schema, name, arg_ty_li)?
         .is_empty(),
     )
   }
@@ -314,7 +305,7 @@ impl<B: KvClient> Tier2State<B> {
   /// without mutating the registry.
   pub(crate) fn matching_function_sig_li(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     schema: Option<&str>,
     name: &str,
@@ -330,12 +321,12 @@ impl<B: KvClient> Tier2State<B> {
     let mut out_li: Vec<String> = Vec::new();
     let sql_map = self.sql_func_map.borrow();
     let pl_map = self.func_map.borrow();
-    for key in self.func_sig_candidate_li(tenant_id, db_id, &lower_name) {
+    for key in self.func_sig_candidate_li(org_id, db_id, &lower_name) {
       if !in_scope(&key) {
         continue;
       }
-      if sql_map.contains_key(&(tenant_id, db_id, key.clone()))
-        || pl_map.contains_key(&(tenant_id, db_id, key.clone()))
+      if sql_map.contains_key(&(org_id, db_id, key.clone()))
+        || pl_map.contains_key(&(org_id, db_id, key.clone()))
       {
         out_li.push(key.sig_text());
       }
@@ -350,7 +341,7 @@ impl<B: KvClient> Tier2State<B> {
   /// returning every removed `sig_text`.
   pub(crate) fn drop_function_sig_li(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     schema: Option<&str>,
     name: &str,
@@ -365,16 +356,16 @@ impl<B: KvClient> Tier2State<B> {
         && lower_schema.as_deref().is_none_or(|s| key.schema == s)
         && arg_ty_li.is_none_or(|arg_li| sig_args_match(&key.arg_ty_li, arg_li))
     };
-    let mut sql_match_li: Vec<(TenantId, DatabaseId, FuncSigKey)> = Vec::new();
-    let mut pl_match_li: Vec<(TenantId, DatabaseId, FuncSigKey)> = Vec::new();
-    for key in self.func_sig_candidate_li(tenant_id, db_id, &lower_name) {
+    let mut sql_match_li: Vec<(OrgId, DatabaseId, FuncSigKey)> = Vec::new();
+    let mut pl_match_li: Vec<(OrgId, DatabaseId, FuncSigKey)> = Vec::new();
+    for key in self.func_sig_candidate_li(org_id, db_id, &lower_name) {
       if !in_scope(&key) {
         continue;
       }
-      if sql_map.contains_key(&(tenant_id, db_id, key.clone())) {
-        sql_match_li.push((tenant_id, db_id, key));
-      } else if pl_map.contains_key(&(tenant_id, db_id, key.clone())) {
-        pl_match_li.push((tenant_id, db_id, key));
+      if sql_map.contains_key(&(org_id, db_id, key.clone())) {
+        sql_match_li.push((org_id, db_id, key));
+      } else if pl_map.contains_key(&(org_id, db_id, key.clone())) {
+        pl_match_li.push((org_id, db_id, key));
       }
     }
 
@@ -410,50 +401,50 @@ impl<B: KvClient> Tier2State<B> {
   /// Records `(schema_id, object_id)` of one persisted routine signature.
   pub(crate) fn record_routine_meta(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     sig_text: &str,
     schema_id: SchemaId,
     object_id: u64,
   ) {
-    self.routine_meta_map.borrow_mut().insert(
-      (tenant_id, db_id, sig_text.to_owned()),
-      (schema_id, object_id),
-    );
+    self
+      .routine_meta_map
+      .borrow_mut()
+      .insert((org_id, db_id, sig_text.to_owned()), (schema_id, object_id));
   }
 
   /// Returns `(schema_id, object_id)` of one persisted routine signature.
   pub(crate) fn routine_meta_of(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     sig_text: &str,
   ) -> Option<(SchemaId, u64)> {
     self
       .routine_meta_map
       .borrow()
-      .get(&(tenant_id, db_id, sig_text.to_owned()))
+      .get(&(org_id, db_id, sig_text.to_owned()))
       .copied()
   }
 
   /// Removes and returns `(schema_id, object_id)` of one routine signature.
   pub(crate) fn take_routine_meta(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     sig_text: &str,
   ) -> Option<(SchemaId, u64)> {
     self
       .routine_meta_map
       .borrow_mut()
-      .remove(&(tenant_id, db_id, sig_text.to_owned()))
+      .remove(&(org_id, db_id, sig_text.to_owned()))
   }
 
   /// Lists `(sig_text, schema_id, object_id)` of every routine in one schema
   /// without mutating the registry.
   pub(crate) fn routine_meta_li_for_schema(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     schema_id: SchemaId,
   ) -> Vec<(String, SchemaId, u64)> {
@@ -461,7 +452,7 @@ impl<B: KvClient> Tier2State<B> {
       .routine_meta_map
       .borrow()
       .iter()
-      .filter(|((tid, db, _), (sid, _))| *tid == tenant_id && *db == db_id && *sid == schema_id)
+      .filter(|((tid, db, _), (sid, _))| *tid == org_id && *db == db_id && *sid == schema_id)
       .map(|((_, _, sig), (sid, oid))| (sig.clone(), *sid, *oid))
       .collect()
   }
@@ -469,7 +460,7 @@ impl<B: KvClient> Tier2State<B> {
   /// Removes all routine entries belonging to `schema_id` after `DROP SCHEMA`.
   pub(crate) fn drop_schema_routine_li(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     schema_id: SchemaId,
   ) {
@@ -477,7 +468,7 @@ impl<B: KvClient> Tier2State<B> {
       .routine_meta_map
       .borrow()
       .iter()
-      .filter(|((tid, db, _), (sid, _))| *tid == tenant_id && *db == db_id && *sid == schema_id)
+      .filter(|((tid, db, _), (sid, _))| *tid == org_id && *db == db_id && *sid == schema_id)
       .map(|((_, _, sig), _)| sig.clone())
       .collect();
     let mut meta_map = self.routine_meta_map.borrow_mut();
@@ -486,18 +477,18 @@ impl<B: KvClient> Tier2State<B> {
     let mut sql_map = self.sql_func_map.borrow_mut();
     let mut pl_map = self.func_map.borrow_mut();
     for sig in sig_li {
-      meta_map.remove(&(tenant_id, db_id, sig.clone()));
-      owner_map.remove(&(tenant_id, db_id, sig.clone()));
-      src_map.remove(&(tenant_id, db_id, sig.clone()));
-      sql_map.retain(|(tid, db, k), _| *tid != tenant_id || *db != db_id || k.sig_text() != sig);
-      pl_map.retain(|(tid, db, k), _| *tid != tenant_id || *db != db_id || k.sig_text() != sig);
+      meta_map.remove(&(org_id, db_id, sig.clone()));
+      owner_map.remove(&(org_id, db_id, sig.clone()));
+      src_map.remove(&(org_id, db_id, sig.clone()));
+      sql_map.retain(|(tid, db, k), _| *tid != org_id || *db != db_id || k.sig_text() != sig);
+      pl_map.retain(|(tid, db, k), _| *tid != org_id || *db != db_id || k.sig_text() != sig);
     }
   }
 
   /// Records creator `owner_role_id` of one persisted routine signature.
   pub(crate) fn record_routine_owner(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     sig_text: &str,
     owner_role_id: RoleId,
@@ -505,48 +496,48 @@ impl<B: KvClient> Tier2State<B> {
     self
       .routine_owner_map
       .borrow_mut()
-      .insert((tenant_id, db_id, sig_text.to_owned()), owner_role_id);
+      .insert((org_id, db_id, sig_text.to_owned()), owner_role_id);
   }
 
   /// Returns the registered source text of one routine signature.
   pub(crate) fn routine_src_of(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     sig_text: &str,
   ) -> Option<String> {
     self
       .func_src_map
       .borrow()
-      .get(&(tenant_id, db_id, sig_text.to_owned()))
+      .get(&(org_id, db_id, sig_text.to_owned()))
       .cloned()
   }
 
   /// Returns creator `owner_role_id` of one persisted routine signature.
   pub(crate) fn routine_owner_of(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     sig_text: &str,
   ) -> Option<RoleId> {
     self
       .routine_owner_map
       .borrow()
-      .get(&(tenant_id, db_id, sig_text.to_owned()))
+      .get(&(org_id, db_id, sig_text.to_owned()))
       .copied()
   }
 
   /// Removes one registered routine by name.
-  pub fn drop_function(&self, tenant_id: TenantId, db_id: DatabaseId, name: &str) -> bool {
+  pub fn drop_function(&self, org_id: OrgId, db_id: DatabaseId, name: &str) -> bool {
     self
-      .drop_function_sig(tenant_id, db_id, None, name, None)
+      .drop_function_sig(org_id, db_id, None, name, None)
       .unwrap_or(false)
   }
 
   /// Whether any PL/pgSQL routine matches optional `schema.name` along `search_path`.
   pub(crate) fn has_function_in(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     name: &str,
     search_path: &[String],
@@ -559,14 +550,14 @@ impl<B: KvClient> Tier2State<B> {
     let map = self.func_map.borrow();
     if let Some(schema) = qual {
       return map.keys().any(|(tid, db, key)| {
-        *tid == tenant_id && *db == db_id && key.schema == schema && key.name == routine
+        *tid == org_id && *db == db_id && key.schema == schema && key.name == routine
       });
     }
     if !search_path.is_empty() {
       for schema in search_path {
         let s = schema.to_ascii_lowercase();
         if map.keys().any(|(tid, db, key)| {
-          *tid == tenant_id && *db == db_id && key.schema == s && key.name == routine
+          *tid == org_id && *db == db_id && key.schema == s && key.name == routine
         }) {
           return true;
         }
@@ -575,13 +566,13 @@ impl<B: KvClient> Tier2State<B> {
     }
     map
       .keys()
-      .any(|(tid, db, key)| *tid == tenant_id && *db == db_id && key.name == routine)
+      .any(|(tid, db, key)| *tid == org_id && *db == db_id && key.name == routine)
   }
 
   /// Resolves the best-matching PL/pgSQL overload for `name`, `search_path`, and `arg_li`.
   pub(crate) fn resolve_pl_call(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     name: &str,
     search_path: &[String],
@@ -597,7 +588,7 @@ impl<B: KvClient> Tier2State<B> {
       let cand_li: Vec<(&FuncSigKey, &CompiledFunction)> = map
         .iter()
         .filter(|((tid, db, key), _)| {
-          *tid == tenant_id && *db == db_id && key.schema == schema && key.name == routine
+          *tid == org_id && *db == db_id && key.schema == schema && key.name == routine
         })
         .map(|((_, _, key), func)| (key, func))
         .collect();
@@ -612,7 +603,7 @@ impl<B: KvClient> Tier2State<B> {
       let cand_li: Vec<(&FuncSigKey, &CompiledFunction)> = map
         .iter()
         .filter(|((tid, db, key), _)| {
-          *tid == tenant_id && *db == db_id && key.schema == *schema && key.name == routine
+          *tid == org_id && *db == db_id && key.schema == *schema && key.name == routine
         })
         .map(|((_, _, key), func)| (key, func))
         .collect();
@@ -623,7 +614,7 @@ impl<B: KvClient> Tier2State<B> {
     if search_path.is_empty() {
       let cand_li: Vec<(&FuncSigKey, &CompiledFunction)> = map
         .iter()
-        .filter(|((tid, db, key), _)| *tid == tenant_id && *db == db_id && key.name == routine)
+        .filter(|((tid, db, key), _)| *tid == org_id && *db == db_id && key.name == routine)
         .map(|((_, _, key), func)| (key, func))
         .collect();
       return pick_best_pl_overload(&cand_li, arg_li);
@@ -634,7 +625,7 @@ impl<B: KvClient> Tier2State<B> {
   /// Resolves the best-matching scalar `LANGUAGE sql` overload for `name`, `search_path`, and args.
   pub(crate) fn resolve_sql_call(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     name: &str,
     search_path: &[String],
@@ -652,7 +643,7 @@ impl<B: KvClient> Tier2State<B> {
       let cand_li: Vec<&SqlRoutine> = map
         .iter()
         .filter(|((tid, db, key), _)| {
-          *tid == tenant_id && *db == db_id && key.schema == schema && key.name == routine
+          *tid == org_id && *db == db_id && key.schema == schema && key.name == routine
         })
         .map(|(_, r)| r)
         .collect();
@@ -667,7 +658,7 @@ impl<B: KvClient> Tier2State<B> {
       let cand_li: Vec<&SqlRoutine> = map
         .iter()
         .filter(|((tid, db, key), _)| {
-          *tid == tenant_id && *db == db_id && key.schema == *schema && key.name == routine
+          *tid == org_id && *db == db_id && key.schema == *schema && key.name == routine
         })
         .map(|(_, r)| r)
         .collect();
@@ -693,11 +684,11 @@ impl<B: KvClient> Tier2State<B> {
   /// Whether any SQL or PL/pgSQL routine already uses `sig` in one database.
   pub(crate) fn routine_sig_exists(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     sig: &FuncSigKey,
   ) -> bool {
-    let key = (tenant_id, db_id, sig.clone());
+    let key = (org_id, db_id, sig.clone());
     self.sql_func_map.borrow().contains_key(&key) || self.func_map.borrow().contains_key(&key)
   }
 
@@ -705,16 +696,16 @@ impl<B: KvClient> Tier2State<B> {
   /// `default_schema`, returning its canonical `sig_text`.
   pub(crate) fn register_source_sig_in(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     src: &str,
     default_schema: &str,
     replace: bool,
   ) -> Result<String, String> {
     if let Some(routine) = sql_routine_from_source_in(src, default_schema) {
-      return self.register_sql_function_sig(tenant_id, db_id, routine, replace);
+      return self.register_sql_function_sig(org_id, db_id, routine, replace);
     }
-    self.register_function_sig_in(tenant_id, db_id, src, default_schema, replace)
+    self.register_function_sig_in(org_id, db_id, src, default_schema, replace)
   }
 
   /// Invokes an already-resolved compiled PL/pgSQL routine using an explicit live host.
@@ -748,7 +739,7 @@ impl<B: KvClient> Tier2State<B> {
   /// is declared `VOLATILE`.
   pub(crate) fn has_volatile_routine_in(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     ident_matches: impl Fn(&str) -> bool,
   ) -> bool {
@@ -757,13 +748,13 @@ impl<B: KvClient> Tier2State<B> {
       .borrow()
       .iter()
       .any(|((tid, db, key), routine)| {
-        *tid == tenant_id && *db == db_id && routine.volatile == 'v' && ident_matches(&key.name)
+        *tid == org_id && *db == db_id && routine.volatile == 'v' && ident_matches(&key.name)
       });
     if sql_volatile {
       return true;
     }
     self.func_map.borrow().iter().any(|((tid, db, key), func)| {
-      *tid == tenant_id
+      *tid == org_id
         && *db == db_id
         && func.volatility == Volatility::Volatile
         && ident_matches(&key.name)

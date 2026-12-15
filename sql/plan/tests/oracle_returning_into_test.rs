@@ -6,7 +6,7 @@ use anydb_base::{ColId, RoleId, SchemaId, ScopeId, SqlType, TableId, TierPolicy}
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_plan::{
   BindContext, CatalogSnapshotView, Error as PlanError, IrBinder, MergeActionPlan, OFFLINE_DB_ID,
-  OFFLINE_DB_NAME, OFFLINE_TENANT_ID, PlanIr, PlanNode, RoleContext, SchemaMeta, TableSnapshot,
+  OFFLINE_DB_NAME, OFFLINE_ORG_ID, PlanIr, PlanNode, RoleContext, SchemaMeta, TableSnapshot,
 };
 use anydb_sql_dialect::OracleDialect;
 use anydb_sql_ir::{
@@ -40,7 +40,7 @@ fn table(name: &str, table_id: u64, col_li: &[(&str, SqlType)]) -> TableSnapshot
     })
     .collect();
   let meta = TableMeta {
-    tenant_id: OFFLINE_TENANT_ID,
+    org_id: OFFLINE_ORG_ID,
     db_id: OFFLINE_DB_ID,
     schema_id: SCHEMA_ID,
     table_id: TableId::new(table_id),
@@ -70,7 +70,7 @@ fn bind(table_li: &[TableSnapshot], stmt: &IrStmt) -> PlanIr {
   let schema_li = [schema()];
   let view = CatalogSnapshotView::new(&[], &schema_li, table_li, &[], &[]);
   let ctx =
-    BindContext::<OracleDialect>::new(OFFLINE_TENANT_ID, OFFLINE_DB_ID, OFFLINE_DB_NAME, "ALICE");
+    BindContext::<OracleDialect>::new(OFFLINE_ORG_ID, OFFLINE_DB_ID, OFFLINE_DB_NAME, "ALICE");
   IrBinder::<_, OracleDialect>::new(&view, ctx, RoleContext::role(RoleId::new(1)))
     .bind(stmt)
     .expect("bind statement")
@@ -80,7 +80,7 @@ fn try_bind(table_li: &[TableSnapshot], stmt: &IrStmt) -> Result<PlanIr, PlanErr
   let schema_li = [schema()];
   let view = CatalogSnapshotView::new(&[], &schema_li, table_li, &[], &[]);
   let ctx =
-    BindContext::<OracleDialect>::new(OFFLINE_TENANT_ID, OFFLINE_DB_ID, OFFLINE_DB_NAME, "ALICE");
+    BindContext::<OracleDialect>::new(OFFLINE_ORG_ID, OFFLINE_DB_ID, OFFLINE_DB_NAME, "ALICE");
   IrBinder::<_, OracleDialect>::new(&view, ctx, RoleContext::role(RoleId::new(1))).bind(stmt)
 }
 

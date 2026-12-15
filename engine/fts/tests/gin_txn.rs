@@ -5,7 +5,7 @@ use std::{
 };
 
 use anydb_autoid::{AutoIdCfg, BoundedAutoIdCache, TiKvAutoIdStore};
-use anydb_base::{DatabaseId, IndexId, TenantId, TimeoutBudget, TimeoutKind};
+use anydb_base::{DatabaseId, IndexId, OrgId, TimeoutBudget, TimeoutKind};
 use anydb_fts::{
   Error as GinError, Result as GinResult,
   gin::{GinConfig, GinDocKey, GinKeySpace, GinStore, GinWriteKey, ShardedGin, TiKvGinStore},
@@ -39,7 +39,7 @@ async fn begin(cluster: &MockCluster) -> Result<SqlTxn<MockTiKvClient>, TestErro
 /// Document-number context shared by every test write.
 fn write() -> GinWriteKey {
   GinWriteKey::new(
-    GinDocKey::new(TenantId(1), DatabaseId(1)),
+    GinDocKey::new(OrgId(1), DatabaseId(1)),
     0,
     TimeoutBudget::empty(),
   )

@@ -166,7 +166,7 @@ impl GcQueue {
             return Err(err);
           }
           // The safety guard will reject this range forever, so retire the
-          // dead letter instead of pinning every later tenant task behind
+          // dead letter instead of pinning every later org task behind
           // it.
           warn!(
             "quarantining GC task {} after a permanent rejection: {err}",

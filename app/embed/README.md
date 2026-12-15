@@ -8,7 +8,7 @@
 
 It addresses two categories of problems:
 
-- Applications or tests need to run a real multi-tenant SQL engine in the same process without incurring network or protocol overhead;
+- Applications or tests need to run a real multi-org SQL engine in the same process without incurring network or protocol overhead;
 - The `anydbd` daemon needs a reusable runtime substrate: core selection, binding, cross-core invalidation broadcast, billing aggregation, and graceful shutdown are all centralized here.
 
 - [Quick Start](#quick-start)
@@ -44,7 +44,7 @@ instance.shutdown().await?;
 
 - `AnyDbInstance`: owns the Infra core and `worker_core_cnt` worker cores; responsible for core selection, ordered CDC invalidation broadcast, billing, and control queues.
 - `SessionHandle`: a `!Send` embedded SQL handle bound to the current reactor. Statements are executed via `anydb_parser -> anydb_plan -> anydb_exec`; virtual tables are synthesized by `anydb_sysview` and `EXPLAIN` is rendered by `anydb_gen`. Supports multi-table JOIN, `WHERE`, aggregation, window functions, `ORDER BY`, `MERGE`, `COPY ... TO`, `UPDATE`, `DELETE`, `ON CONFLICT`, explicit transactions, and extended protocol parameters.
-- `PgTenantAuth`: login resolution and connection admission based on `TenantPlane`, routing in the order of TLS SNI, `tenant` parameter, `user@tenant`, and default tenant, and enforcing connection limits at the tenant/database/role levels via `SYS_CONN_LEASE`.
+- `PgOrgAuth`: login resolution and connection admission based on `OrgPlane`, routing in the order of TLS SNI, `org` parameter, `user@org`, and default org, and enforcing connection limits at the org/database/role levels via `SYS_CONN_LEASE`.
 - `EmbedSqlSession`: implements `SqlSessionSpi`, allowing `pg/server` to drive it directly over PG Wire connections.
 - `EmbedReplBackend`: implements `ReplBackend` from `pg/repl`; slots and snapshot watermarks use optimistic Percolator transactions for atomic compare-and-put, with the change stream sourced from CDC of the same keyspace.
 - `UsageFlushMsg`: a `Copy` billing slice sent from worker cores to the Infra core via `hio::chan`.
@@ -63,8 +63,8 @@ When only a non-PostgreSQL engine is needed, use `--no-default-features --featur
 
 Key constraints:
 
-- `default_tenant_timeout` is only a creation-time template for `CREATE TENANT`; the default `0` means no limit. There is no global timeout hard cap at runtime.
-- Session timeout is determined by taking the non-zero minimum across the tenant, database, role, and session levels; `SET ... = 0` or an oversized value cannot override a non-zero upper-level cap.
+- `default_org_timeout` is only a creation-time template for `CREATE ORG`; the default `0` means no limit. There is no global timeout hard cap at runtime.
+- Session timeout is determined by taking the non-zero minimum across the org, database, role, and session levels; `SET ... = 0` or an oversized value cannot override a non-zero upper-level cap.
 - `autoid` defaults: `max_entry = 65536`, `ttl_ms = 60000`, `min_step = 8`, `max_step = 32768`, `max_step_i32 = 4096`.
 - `cold_store` defaults to `None`.
 
@@ -93,7 +93,7 @@ Key constraints:
 
 `run_topology()` uses `hio::run_each` to launch the actual `N + 1` bound threads. Each thread internally calls `pin_verify`. The Infra core collects `CoreState` from all worker cores, hands the receive endpoints split from `ChangeWatcher` to the corresponding worker cores, finalizes billing slices, and advances GC safe points on the real cluster. Each worker core builds its own engine and runs the work loop provided by the caller.
 
-The Infra core exclusively owns the ordered catalog CDC pipeline, GC coordination, and billing finalization. Worker cores do not share writable business state. `CdcPipeline` projects committed changes into compact `InvalidationKey` entries. `ChangeWatcher` delivers them in commit order to each worker core's catalog, tenant, AutoID, and partition invalidation handlers. When a worker core's ring queue is full, updates are coalesced into a single full invalidation and delivered after recovery, without silent loss. The embedded single-threaded assembly and `run_topology` share the same `ChangeWatcher` endpoints.
+The Infra core exclusively owns the ordered catalog CDC pipeline, GC coordination, and billing finalization. Worker cores do not share writable business state. `CdcPipeline` projects committed changes into compact `InvalidationKey` entries. `ChangeWatcher` delivers them in commit order to each worker core's catalog, org, AutoID, and partition invalidation handlers. When a worker core's ring queue is full, updates are coalesced into a single full invalidation and delivered after recovery, without silent loss. The embedded single-threaded assembly and `run_topology` share the same `ChangeWatcher` endpoints.
 
 The singleton slot is a process-level atomic flag. A second instance in the same process returns `Error::DuplicateInstance`. The flag is released after the first instance is dropped. `shutdown()` stops accepting work and releases the flag. No residual handles are produced.
 

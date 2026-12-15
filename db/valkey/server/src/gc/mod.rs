@@ -7,7 +7,7 @@ mod pd;
 use core::time::Duration;
 use std::{io::Error as IoError, time::Instant};
 
-use anydb_base::{DatabaseId, LeaseOwnerId, TenantId, TimeoutBudget, Tso, tso_physical_ms};
+use anydb_base::{DatabaseId, LeaseOwnerId, OrgId, TimeoutBudget, Tso, tso_physical_ms};
 use anydb_catalog::{Catalog, GcLease, SYS_GC_LEASE_TABLE};
 use anydb_cdc::SAFE_POINT_TTL_S;
 use anydb_kv::{
@@ -264,7 +264,11 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
 
   /// Computes the minimum active read timestamp across local backend guards
   /// and live remote `NodeLease` records.
-  async fn cluster_read_floor(&self, catalog: &Catalog<B>, budget: TimeoutBudget) -> Result<(Option<u64>, Option<u64>)> {
+  async fn cluster_read_floor(
+    &self,
+    catalog: &Catalog<B>,
+    budget: TimeoutBudget,
+  ) -> Result<(Option<u64>, Option<u64>)> {
     let local_floor = self.backend.active_read_floor();
     let ts = self.control.tso().await?;
     let now_ms = tso_physical_ms(ts);
@@ -361,15 +365,10 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     Ok((bound, Some(proof)))
   }
 
-  /// Drains one bounded batch of queued GC versions of `(tenant_id, db_id)`
+  /// Drains one bounded batch of queued GC versions of `(org_id, db_id)`
   /// under `SYS_GC_LEASE`, safe-point coordination, and unified permission check.
-  pub async fn drain_store_gc(&self, tenant_id: TenantId, db_id: DatabaseId, batch: usize) -> bool {
-    if self
-      .backend
-      .ensure_db(tenant_id, db_id, false)
-      .await
-      .is_err()
-    {
+  pub async fn drain_store_gc(&self, org_id: OrgId, db_id: DatabaseId, batch: usize) -> bool {
+    if self.backend.ensure_db(org_id, db_id, false).await.is_err() {
       return false;
     }
     let Ok(Some(lease)) = self.ensure_gc_lease().await else {
@@ -389,7 +388,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       self.gc_state.borrow_mut().lease = None;
       return false;
     };
-    let Ok(store) = self.backend.open(tenant_id, db_id) else {
+    let Ok(store) = self.backend.open(org_id, db_id) else {
       return false;
     };
     let permit_ctx = GcPermitCtx {
@@ -428,7 +427,9 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
                       lock_proof: proof.as_ref(),
                       require_proof: true,
                     };
-                    self.drain_scopes_with_ctx(batch, &permit_ctx, &mut report).await;
+                    self
+                      .drain_scopes_with_ctx(batch, &permit_ctx, &mut report)
+                      .await;
                   }
                   Err(_) => {
                     self.gc_state.borrow_mut().lease = None;
@@ -474,10 +475,10 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
   ) {
     match self.backend.gc_global_scope_li().await {
       Ok(scope_li) => {
-        let mut tenant_set = HashSet::new();
-        for (tenant_id, phys) in scope_li {
-          tenant_set.insert(tenant_id);
-          let Ok(store) = self.backend.physical_store(tenant_id, phys) else {
+        let mut org_set = HashSet::new();
+        for (org_id, phys) in scope_li {
+          org_set.insert(org_id);
+          let Ok(store) = self.backend.physical_store(org_id, phys) else {
             report.failed_cnt = report.failed_cnt.saturating_add(1);
             continue;
           };
@@ -497,8 +498,8 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
             }
           }
         }
-        for tenant_id in tenant_set {
-          let Ok(pubsub_store) = self.backend.physical_store(tenant_id, PhysDb::identity(0)) else {
+        for org_id in org_set {
+          let Ok(pubsub_store) = self.backend.physical_store(org_id, PhysDb::identity(0)) else {
             report.failed_cnt = report.failed_cnt.saturating_add(1);
             continue;
           };

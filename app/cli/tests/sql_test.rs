@@ -1,8 +1,8 @@
 //! SQL generation and the PostgreSQL lexical statement splitter.
 
 use anydb_cli::sql::{
-  LOCK, MAX_CONN, TimeoutSet, alter_database, alter_role, create_tenant, quote_ident,
-  quote_literal, reset_option_li, split_statement, split_statement_state,
+  LOCK, MAX_CONN, TimeoutSet, alter_database, alter_role, create_org, quote_ident, quote_literal,
+  reset_option_li, split_statement, split_statement_state,
 };
 
 #[test]
@@ -12,16 +12,16 @@ fn quotes_identifier_and_literal() {
 }
 
 #[test]
-fn renders_create_tenant_with_timeouts() {
+fn renders_create_org_with_timeouts() {
   let timeout = TimeoutSet {
     statement_ms: Some(5_000),
     lock_ms: Some(1_000),
     ..TimeoutSet::default()
   };
-  let sql = create_tenant("acme", &timeout, &[], true);
+  let sql = create_org("acme", &timeout, &[], true);
   assert_eq!(
     sql,
-    "CREATE TENANT IF NOT EXISTS \"acme\" WITH (statement_timeout = 5000, lock_timeout = 1000)"
+    "CREATE ORG IF NOT EXISTS \"acme\" WITH (statement_timeout = 5000, lock_timeout = 1000)"
   );
 }
 

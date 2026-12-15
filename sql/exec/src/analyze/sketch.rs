@@ -63,7 +63,9 @@ impl FmSketch {
         rank_li: vec![0; FM_ROW_CNT],
       };
     }
-    let top_bit = u64::BITS.saturating_sub(1).saturating_sub(mask.leading_zeros());
+    let top_bit = u64::BITS
+      .saturating_sub(1)
+      .saturating_sub(mask.leading_zeros());
     let rank = top_bit.saturating_add(1).min(u32::BITS);
     Self {
       rank_li: vec![rank; FM_ROW_CNT],
@@ -241,8 +243,7 @@ impl<B: KvClient> AnalyzeExec<B> {
   fn analyze_prefix(&self) -> Result<KeyPair> {
     if !self.plan.is_index() {
       let begin = self.store.row_prefix();
-      let end =
-        strinc(&begin).ok_or(Error::Analyze("table prefix has no successor"))?;
+      let end = strinc(&begin).ok_or(Error::Analyze("table prefix has no successor"))?;
       return Ok((begin, end));
     }
     let index_id = self
@@ -254,9 +255,11 @@ impl<B: KvClient> AnalyzeExec<B> {
       .index_li
       .iter()
       .find(|index| i64::try_from(index.index_id.get()).ok() == Some(index_id))
-      .ok_or(Error::Analyze("analyzed index is missing from the table metadata"))?;
+      .ok_or(Error::Analyze(
+        "analyzed index is missing from the table metadata",
+      ))?;
     let spec = IndexSpec::from_meta(
-      meta.tenant_id,
+      meta.org_id,
       meta.phys_table_id,
       meta.scope_id,
       index,
@@ -264,8 +267,7 @@ impl<B: KvClient> AnalyzeExec<B> {
       None,
     )?;
     let begin = spec.prefix()?;
-    let end =
-      strinc(&begin).ok_or(Error::Analyze("index prefix has no successor"))?;
+    let end = strinc(&begin).ok_or(Error::Analyze("index prefix has no successor"))?;
     Ok((begin, end))
   }
 
@@ -315,11 +317,9 @@ impl<B: KvClient> AnalyzeExec<B> {
   }
 
   fn column_info(&self, col: ColId) -> Result<tipb::ColumnInfo> {
-    let meta = self
-      .store
-      .meta()
-      .column(col)
-      .ok_or(Error::Analyze("analyzed column is missing from the table metadata"))?;
+    let meta = self.store.meta().column(col).ok_or(Error::Analyze(
+      "analyzed column is missing from the table metadata",
+    ))?;
     let kind = meta.pg_type;
     let field = anydb_kv::field_type(kind);
     Ok(tipb::ColumnInfo {
@@ -341,9 +341,9 @@ impl<B: KvClient> AnalyzeExec<B> {
     resp: &AnalyzeResp,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
-    let tenant_id = self.store.meta().tenant_id;
+    let org_id = self.store.meta().org_id;
     let db_id = self.store.meta().db_id;
-    let table_key = stats_key(tenant_id, db_id, resp.table_id, TABLE_STAT_COL);
+    let table_key = stats_key(org_id, db_id, resp.table_id, TABLE_STAT_COL);
     let mut txn = ctx.race(self.txn.lock()).await?;
     txn
       .put(&table_key, &encode_analyze_resp(resp))
@@ -354,7 +354,7 @@ impl<B: KvClient> AnalyzeExec<B> {
         row_cnt: resp.row_cnt,
         column_li: vec![col.clone()],
       };
-      let key = stats_key(tenant_id, db_id, resp.table_id, col.column_id);
+      let key = stats_key(org_id, db_id, resp.table_id, col.column_id);
       txn
         .put(&key, &encode_analyze_resp(&single))
         .map_err(Error::from)?;
@@ -375,15 +375,15 @@ impl<B: KvClient> ExecutorMeta for AnalyzeExec<B> {
 /// Builds the `SYS_STATS` key of one table or column.
 ///
 /// The layout mirrors every other catalog row: `b't' || table_id || b"_r"`
-/// followed by unsigned big-endian tenant, database, table and column
+/// followed by unsigned big-endian org, database, table and column
 /// identifiers. [`TABLE_STAT_COL`] encodes the table-level summary as
 /// `u64::MAX` because column identifiers never reach that value.
-pub fn stats_key(tenant_id: TenantId, db_id: DatabaseId, table_id: i64, column_id: i64) -> Vec<u8> {
+pub fn stats_key(org_id: OrgId, db_id: DatabaseId, table_id: i64, column_id: i64) -> Vec<u8> {
   let mut out = Vec::with_capacity(49);
   out.push(b't');
   out.extend_from_slice(&encode_i64(SYS_STATS));
   out.extend_from_slice(b"_r");
-  out.extend_from_slice(&tenant_id.get().to_be_bytes());
+  out.extend_from_slice(&org_id.get().to_be_bytes());
   out.extend_from_slice(&db_id.get().to_be_bytes());
   out.extend_from_slice(&u64::try_from(table_id).unwrap_or(u64::MAX).to_be_bytes());
   out.extend_from_slice(&u64::try_from(column_id).unwrap_or(u64::MAX).to_be_bytes());

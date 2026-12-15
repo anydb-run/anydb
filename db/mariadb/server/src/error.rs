@@ -5,7 +5,7 @@ use anydb_base::{Error as BaseError, TimeoutKind};
 use anydb_mariadb_err::{Error as MariaDbError, MariaDbDiag};
 use anydb_mariadb_parser::ParseError;
 use anydb_mariadb_proto::Error as ProtoError;
-use anydb_tenant::Error as TenantError;
+use anydb_org::Error as OrgError;
 use thiserror::Error;
 
 use crate::engine::SqlErr;
@@ -37,9 +37,9 @@ pub enum Error {
   /// SQL parser failure.
   #[error(transparent)]
   Parse(#[from] ParseError),
-  /// Tenant control-plane failure.
+  /// Org control-plane failure.
   #[error(transparent)]
-  Tenant(#[from] TenantError),
+  Org(#[from] OrgError),
   /// Shared engine failure.
   #[error(transparent)]
   Base(#[from] BaseError),
@@ -83,7 +83,7 @@ impl Error {
     match self {
       Self::Db(err) => err.diag(),
       Self::Proto(_) | Self::Parse(_) => syntax_diag(),
-      Self::Tenant(err) => tenant_diag(err),
+      Self::Org(err) => org_diag(err),
       Self::Base(err) => MariaDbDiag::from_error(err),
       Self::Io(_) => MariaDbDiag::new(2013, "HY000", "Lost connection to server during query"),
       Self::Auth => MariaDbDiag::new(
@@ -117,30 +117,30 @@ impl Error {
   }
 }
 
-/// Maps one tenant failure onto the wire diagnostic class it belongs to.
-fn tenant_diag(err: &TenantError) -> MariaDbDiag {
+/// Maps one org failure onto the wire diagnostic class it belongs to.
+fn org_diag(err: &OrgError) -> MariaDbDiag {
   match err {
-    TenantError::ConnLimitExceeded { .. } => MariaDbDiag::new(
+    OrgError::ConnLimitExceeded { .. } => MariaDbDiag::new(
       ER_TOO_MANY_USER_CONNECTIONS,
       "42000",
       "User has already more than 'max_user_connections' active connections",
     ),
-    TenantError::TlsRequired { .. } => MariaDbDiag::new(
+    OrgError::TlsRequired { .. } => MariaDbDiag::new(
       ER_ACCESS_DENIED_ERROR,
       "28000",
-      "Access denied: TLS is required for this tenant",
+      "Access denied: TLS is required for this org",
     ),
-    TenantError::Canceled => MariaDbDiag::new(
+    OrgError::Canceled => MariaDbDiag::new(
       ER_CONNECTION_KILLED,
       "70100",
       "Query execution was interrupted",
     ),
-    TenantError::Timeout(kind) => MariaDbDiag::from_error(&BaseError::Timeout(*kind)),
-    TenantError::UnknownTenant
-    | TenantError::TenantNotResident
-    | TenantError::EngineDisabled { .. }
-    | TenantError::RoleNotAuthorized
-    | TenantError::InvalidDatabaseId => {
+    OrgError::Timeout(kind) => MariaDbDiag::from_error(&BaseError::Timeout(*kind)),
+    OrgError::UnknownOrg
+    | OrgError::OrgNotResident
+    | OrgError::EngineDisabled { .. }
+    | OrgError::RoleNotAuthorized
+    | OrgError::InvalidDatabaseId => {
       MariaDbDiag::new(ER_ACCESS_DENIED_ERROR, "28000", "Access denied for user")
     }
     _ => MariaDbDiag::new(ER_SERVER_SHUTDOWN, "08S01", "Server is shutting down"),
@@ -165,7 +165,7 @@ impl From<Error> for BaseError {
       },
       Error::Proto(_) => BaseError::Protocol("mariadb wire codec"),
       Error::Parse(_) => BaseError::Sql("mariadb parse"),
-      Error::Tenant(err) => BaseError::from(err),
+      Error::Org(err) => BaseError::from(err),
       Error::Base(err) => err,
       Error::Io(err) => BaseError::Io(err),
       Error::Auth => BaseError::Auth,

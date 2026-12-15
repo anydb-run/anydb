@@ -1,12 +1,12 @@
-//! Role catalog views and tenant-scoped role lookup.
+//! Role catalog views and org-scoped role lookup.
 
 use anydb_base::{
-  AuthCredential, DatabaseId, EngineKind, OwnedDatum, RoleId, RoleScope, TenantId, TimeoutCeiling,
+  AuthCredential, DatabaseId, EngineKind, OrgId, OwnedDatum, RoleId, RoleScope, TimeoutCeiling,
 };
+use anydb_org::OrgRole;
 use anydb_sysview::{
   Lookup, MetaSource, SessionAuth, SnapshotSource, SysContext, VirtualSysTableScan, relation,
 };
-use anydb_tenant::TenantRole;
 
 #[path = "common/role_fixture.rs"]
 mod role_fixture;
@@ -15,17 +15,17 @@ mod scope_base;
 
 use role_fixture::role;
 use scope_base::{
-  DatumExt, column, db_meta, multi_db_source, row_li_for, schema_meta, tenant_admin_ctx,
+  DatumExt, column, db_meta, multi_db_source, org_admin_ctx, row_li_for, schema_meta,
 };
 
 /// `pg_authid` is readable only with superuser authority.
 fn superuser_ctx() -> SysContext {
   let session = SessionAuth::database_scoped(
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(1),
     RoleId::new(10),
     "anydb",
-    "tenant_a",
+    "org_a",
     "alice",
   )
   .with_scope(RoleScope::ClusterSuperuser)
@@ -69,7 +69,7 @@ fn role_relation_exposes_the_session_role() {
 
 #[test]
 fn role_metadata_drives_pg_role_and_db_role_setting() {
-  let tenant = TenantId::new(1);
+  let org = OrgId::new(1);
   let mut db = db_meta(1, "alpha", 7);
   db.timeout_ceiling = TimeoutCeiling {
     statement_ms: 4_000,
@@ -78,7 +78,7 @@ fn role_metadata_drives_pg_role_and_db_role_setting() {
   };
   db.max_conn = 20;
   let source = SnapshotSource::new(
-    tenant,
+    org,
     vec![db],
     vec![schema_meta(1, 1)],
     Vec::new(),
@@ -86,13 +86,13 @@ fn role_metadata_drives_pg_role_and_db_role_setting() {
     Vec::new(),
   )
   .with_role_li(vec![
-    TenantRole {
+    OrgRole {
       user_id: None,
       role_id: RoleId::new(10),
-      tenant_id: tenant,
+      org_id: org,
       pg_oid: 1_010,
       name: "alice".into(),
-      scope: RoleScope::TenantAdmin,
+      scope: RoleScope::OrgAdmin,
       allowed_db_id: None,
       can_login: true,
       can_create_db: true,
@@ -108,10 +108,10 @@ fn role_metadata_drives_pg_role_and_db_role_setting() {
         ..TimeoutCeiling::default()
       },
     },
-    TenantRole {
+    OrgRole {
       user_id: None,
       role_id: RoleId::new(11),
-      tenant_id: tenant,
+      org_id: org,
       pg_oid: 1_011,
       name: "bob".into(),
       scope: RoleScope::DatabaseScoped,
@@ -130,7 +130,7 @@ fn role_metadata_drives_pg_role_and_db_role_setting() {
   ]);
   let ctx = superuser_ctx();
 
-  // Both tenant-scoped roles appear, with their attributes and connection cap.
+  // Both org-scoped roles appear, with their attributes and connection cap.
   let role_li = row_li_for("pg_catalog", "pg_roles", &source, &ctx);
   assert_eq!(role_li.len(), 2);
   assert_eq!(
@@ -182,14 +182,14 @@ fn role_metadata_drives_pg_role_and_db_role_setting() {
 
 #[test]
 fn role_oid_lookup_miss_does_not_fabricate_row() {
-  let tenant = TenantId::new(1);
-  let source = multi_db_source().with_role_li(vec![TenantRole {
+  let org = OrgId::new(1);
+  let source = multi_db_source().with_role_li(vec![OrgRole {
     user_id: None,
     role_id: RoleId::new(10),
-    tenant_id: tenant,
+    org_id: org,
     pg_oid: 1_010,
     name: "alice".into(),
-    scope: RoleScope::TenantAdmin,
+    scope: RoleScope::OrgAdmin,
     allowed_db_id: None,
     can_login: true,
     can_create_db: false,
@@ -202,7 +202,7 @@ fn role_oid_lookup_miss_does_not_fabricate_row() {
     credential: AuthCredential::None,
     timeout_ceiling: TimeoutCeiling::default(),
   }]);
-  let ctx = tenant_admin_ctx();
+  let ctx = org_admin_ctx();
   let spec = relation("pg_roles").expect("pg_roles");
 
   // Metadata exists, so an unknown OID yields no row instead of the session
@@ -221,16 +221,16 @@ fn role_oid_lookup_miss_does_not_fabricate_row() {
 }
 
 #[test]
-fn role_of_another_tenant_is_dropped() {
+fn role_of_another_org_is_dropped() {
   let source = multi_db_source().with_role_li(vec![
     role(10, 1_010, "alice"),
-    TenantRole {
+    OrgRole {
       user_id: None,
       role_id: RoleId::new(20),
-      tenant_id: TenantId::new(2),
+      org_id: OrgId::new(2),
       pg_oid: 2_020,
       name: "bob".into(),
-      scope: RoleScope::TenantAdmin,
+      scope: RoleScope::OrgAdmin,
       allowed_db_id: None,
       can_login: true,
       can_create_db: false,
@@ -244,8 +244,8 @@ fn role_of_another_tenant_is_dropped() {
       timeout_ceiling: TimeoutCeiling::default(),
     },
   ]);
-  assert_eq!(source.role_li(TenantId::new(2)).len(), 0);
-  assert!(source.role_by_oid(TenantId::new(2), 2_020).is_none());
-  assert_eq!(source.role_li(TenantId::new(1)).len(), 1);
-  assert!(source.role_by_oid(TenantId::new(1), 1_010).is_some());
+  assert_eq!(source.role_li(OrgId::new(2)).len(), 0);
+  assert!(source.role_by_oid(OrgId::new(2), 2_020).is_none());
+  assert_eq!(source.role_li(OrgId::new(1)).len(), 1);
+  assert!(source.role_by_oid(OrgId::new(1), 1_010).is_some());
 }

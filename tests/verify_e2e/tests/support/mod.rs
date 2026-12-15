@@ -115,7 +115,7 @@ impl NodeSet {
   pub async fn new(count: usize) -> Result<Self, VerifyError> {
     let cfg = AnyDbConfig::default();
     let first = Rc::new(mock_engine(&cfg)?);
-    let (tenant, database, role) = first
+    let (org, database, role) = first
       .seed(
         "verify_t",
         "verify_db",
@@ -123,13 +123,13 @@ impl NodeSet {
         TimeoutCeiling::default(),
       )
       .await?;
-    let auth = auth_lookup(tenant.clone(), database.clone(), role).identity;
+    let auth = auth_lookup(org.clone(), database.clone(), role).identity;
     let mut node_li = Vec::with_capacity(count);
     node_li.push(Rc::clone(&first));
     for _ in 1..count {
       let node = Rc::new(clone_engine(&first, &cfg)?);
       node
-        .ensure_db_loaded(tenant.tenant_id, database.db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(org.org_id, database.db_id, TimeoutBudget::empty())
         .await?;
       node_li.push(node);
     }
@@ -155,9 +155,9 @@ impl NodeSet {
   /// Returns the first reload failure.
   pub async fn reload_all(&self) -> TestResult {
     for node in &self.node_li {
-      node.mark_db_stale(self.auth.tenant_id, self.auth.db_id, 0, None);
+      node.mark_db_stale(self.auth.org_id, self.auth.db_id, 0, None);
       node
-        .ensure_db_loaded(self.auth.tenant_id, self.auth.db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(self.auth.org_id, self.auth.db_id, TimeoutBudget::empty())
         .await?;
     }
     Ok(())

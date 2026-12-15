@@ -65,7 +65,7 @@ async fn query_one(
 /// Resident plan-level foreign keys of one table.
 fn resident_fk_li(
   engine: &anydb_pg_engine::EngineCtx<anydb_kv_mock::MockTiKvClient>,
-  tenant_id: anydb_base::TenantId,
+  org_id: anydb_base::OrgId,
   db_id: anydb_base::DatabaseId,
   table: &str,
 ) -> Result<Vec<ForeignKey>, String> {
@@ -73,7 +73,7 @@ fn resident_fk_li(
     .probe()
     .dir
     .borrow()
-    .table(tenant_id, db_id, table)
+    .table(org_id, db_id, table)
     .map(|entry| entry.fk_li.clone())
     .ok_or_else(|| format!("{table} is not resident"))
 }
@@ -125,7 +125,7 @@ fn fk_actions_round_trip_and_legacy_payload_defaults() -> TestResult {
   rt.block_on(async {
     let cfg = AnyDbConfig::default();
     let engine = Rc::new(mock_engine(&cfg).map_err(|err| err.to_string())?);
-    let (tenant, db, role) = engine
+    let (org, db, role) = engine
       .seed(
         "fk_sync_t",
         "fk_sync_db",
@@ -134,7 +134,7 @@ fn fk_actions_round_trip_and_legacy_payload_defaults() -> TestResult {
       )
       .await
       .map_err(|err| format!("seed: {err:?}"))?;
-    let identity = auth_lookup(tenant.clone(), db.clone(), role.clone()).identity;
+    let identity = auth_lookup(org.clone(), db.clone(), role.clone()).identity;
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), identity);
 
     exec_all(
@@ -148,7 +148,7 @@ fn fk_actions_round_trip_and_legacy_payload_defaults() -> TestResult {
     )
     .await?;
 
-    let persisted = resident_fk_li(&engine, tenant.tenant_id, db.db_id, "fk_child")?;
+    let persisted = resident_fk_li(&engine, org.org_id, db.db_id, "fk_child")?;
     let persisted = persisted.first().ok_or("child foreign key is missing")?;
     assert_eq!(persisted.on_update, FkAction::Cascade);
     assert_eq!(persisted.on_delete, FkAction::SetNull);
@@ -158,10 +158,10 @@ fn fk_actions_round_trip_and_legacy_payload_defaults() -> TestResult {
     // instead of the in-memory binder snapshot.
     let restarted = Rc::new(engine.clone_node(&cfg).map_err(|err| err.to_string())?);
     restarted
-      .ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
       .await
       .map_err(|err| format!("reload: {err:?}"))?;
-    let reloaded = resident_fk_li(&restarted, tenant.tenant_id, db.db_id, "fk_child")?;
+    let reloaded = resident_fk_li(&restarted, org.org_id, db.db_id, "fk_child")?;
     let reloaded = reloaded.first().ok_or("reloaded foreign key is missing")?;
     assert_eq!(reloaded.on_update, FkAction::Cascade);
     assert_eq!(reloaded.on_delete, FkAction::SetNull);
@@ -175,7 +175,7 @@ fn fk_actions_round_trip_and_legacy_payload_defaults() -> TestResult {
       .probe()
       .dir
       .borrow()
-      .table(tenant.tenant_id, db.db_id, "fk_parent")
+      .table(org.org_id, db.db_id, "fk_parent")
       .map(|entry| entry.meta.clone())
       .ok_or("parent table is not resident")?;
     let ref_col_li = reloaded
@@ -202,7 +202,7 @@ fn fk_actions_round_trip_and_legacy_payload_defaults() -> TestResult {
       .probe()
       .kv
       .list_table_with_ext_li_at(
-        tenant.tenant_id,
+        org.org_id,
         db.db_id,
         anydb_base::Tso(ts),
         TimeoutBudget::empty(),
@@ -241,12 +241,12 @@ fn fk_actions_round_trip_and_legacy_payload_defaults() -> TestResult {
 
     let legacy = Rc::new(engine.clone_node(&cfg).map_err(|err| err.to_string())?);
     legacy
-      .ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
       .await
       .map_err(|err| format!("legacy reload: {err:?}"))?;
     let mut legacy_session = EmbedSqlSession::new(
       Rc::clone(&legacy),
-      auth_lookup(tenant.clone(), db.clone(), role).identity,
+      auth_lookup(org.clone(), db.clone(), role).identity,
     );
     let rendered = query_one(
       &mut legacy_session,
@@ -260,7 +260,7 @@ fn fk_actions_round_trip_and_legacy_payload_defaults() -> TestResult {
       "pg_constraint must render the declared update/delete/match characters"
     );
 
-    let decoded = resident_fk_li(&legacy, tenant.tenant_id, db.db_id, "fk_child")?;
+    let decoded = resident_fk_li(&legacy, org.org_id, db.db_id, "fk_child")?;
     let decoded = decoded.first().ok_or("legacy foreign key is missing")?;
     assert_eq!(
       decoded.on_update,

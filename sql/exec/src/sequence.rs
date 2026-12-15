@@ -11,7 +11,7 @@ use core::{cell::RefCell, fmt, iter::repeat_n};
 use std::rc::Rc;
 
 use anydb_autoid::{AutoIdKey, AutoIdKind};
-use anydb_base::{DatabaseId, OwnedDatum, SqlType, TenantId};
+use anydb_base::{DatabaseId, OrgId, OwnedDatum, SqlType};
 use anydb_kv::{KvClient, TiKvClient};
 use anydb_plan::{SequenceCall, SequenceCallKind};
 use anydb_sql_dialect::SqlDialect;
@@ -334,7 +334,7 @@ impl<B: KvClient> SequenceExec<B> {
       .call_li
       .get(call_index)
       .ok_or(Error::Invalid("sequence occurrence is out of range"))?;
-    let key = sequence_key(ctx.tenant_id, ctx.db_id, &call.name);
+    let key = sequence_key(ctx.org_id, ctx.db_id, &call.name);
     while self.tick_cache_li.len() <= call_index {
       self.tick_cache_li.push(TickCache::empty());
     }
@@ -402,7 +402,7 @@ impl<B: KvClient> SequenceExec<B> {
           let meta = self.meta_li.get(call_index).copied().unwrap_or(self.meta);
           let value = match call.kind {
             SequenceCallKind::NextVal => {
-              let key = sequence_key(ctx.tenant_id, ctx.db_id, &call.name);
+              let key = sequence_key(ctx.org_id, ctx.db_id, &call.name);
               match &distributed {
                 Some(_) => {
                   let tick = self
@@ -420,7 +420,7 @@ impl<B: KvClient> SequenceExec<B> {
               }
             }
             SequenceCallKind::CurrVal => {
-              let key = sequence_key(ctx.tenant_id, ctx.db_id, &call.name);
+              let key = sequence_key(ctx.org_id, ctx.db_id, &call.name);
               state.borrow().currval(key.object_id(), &call.name)?
             }
           };
@@ -459,14 +459,14 @@ impl<B: KvClient> SequenceExec<B> {
 const SEQ_NAME_TAG: &[u8] = b"anydb/sequence\x1f";
 
 /// Stable auto-increment key of one schema-qualified folded sequence name.
-fn sequence_key(tenant_id: TenantId, db_id: DatabaseId, name: &str) -> AutoIdKey {
+fn sequence_key(org_id: OrgId, db_id: DatabaseId, name: &str) -> AutoIdKey {
   let mut mixed = SmallVec::<[u8; 96]>::new();
   mixed.extend_from_slice(SEQ_NAME_TAG);
   mixed.extend_from_slice(name.as_bytes());
   let name_hash = ihash::hash64(&mixed);
   AutoIdKey::domain(
     AutoIdKind::NamedSeq,
-    tenant_id.get(),
+    org_id.get(),
     db_id.get(),
     name_hash,
     0,

@@ -117,7 +117,7 @@ pub async fn begin_detach<H: PartitionHost>(
   budget: TimeoutBudget,
 ) -> Result<DetachFsm> {
   let (&last, parent) = path.split_last().ok_or(Error::InvalidPartitionPath)?;
-  let (phys_table_id, epoch, epoch_before, tenant_id, db_id, root_table_id, partition_meta, bound) = {
+  let (phys_table_id, epoch, epoch_before, org_id, db_id, root_table_id, partition_meta, bound) = {
     let scheme = dir.scheme(parent).ok_or(Error::InvalidPartitionPath)?;
     let part = scheme
       .part_li()
@@ -130,7 +130,7 @@ pub async fn begin_detach<H: PartitionHost>(
       part.meta.phys_table_id,
       scheme.schema_epoch.saturating_add(1),
       scheme.schema_epoch,
-      scheme.tenant_id,
+      scheme.org_id,
       scheme.db_id,
       scheme.root_table_id,
       part.meta.clone(),
@@ -142,7 +142,7 @@ pub async fn begin_detach<H: PartitionHost>(
       PartitionCatalogReq {
         path,
         state: PartitionState::PendingDetach { fence_ts },
-        tenant_id,
+        org_id,
         db_id,
         root_table_id,
         schema_epoch: epoch,
@@ -179,11 +179,11 @@ pub async fn poll_detach<H: PartitionHost>(
     )
   {
     let (&last, parent) = fsm.path.split_last().ok_or(Error::InvalidPartitionPath)?;
-    let (epoch, tenant_id, db_id, root_table_id, epoch_before, bound) = {
+    let (epoch, org_id, db_id, root_table_id, epoch_before, bound) = {
       let scheme = dir.scheme(parent).ok_or(Error::InvalidPartitionPath)?;
       (
         scheme.schema_epoch.saturating_add(1),
-        scheme.tenant_id,
+        scheme.org_id,
         scheme.db_id,
         scheme.root_table_id,
         scheme.schema_epoch,
@@ -195,7 +195,7 @@ pub async fn poll_detach<H: PartitionHost>(
         PartitionCatalogReq {
           path: &fsm.path,
           state: PartitionState::Detached,
-          tenant_id,
+          org_id,
           db_id,
           root_table_id,
           schema_epoch: epoch,
@@ -232,11 +232,11 @@ pub async fn drop_partition<H: PartitionHost>(
   let bound = part.bound.clone();
   let phys_li = dir.phys_subtree(path)?;
   let parent = path.split_last().map_or(&[][..], |(_, parent)| parent);
-  let (epoch, tenant_id, db_id, root_table_id, epoch_before) = {
+  let (epoch, org_id, db_id, root_table_id, epoch_before) = {
     let scheme = dir.scheme(parent).ok_or(Error::InvalidPartitionPath)?;
     (
       scheme.schema_epoch.saturating_add(1),
-      scheme.tenant_id,
+      scheme.org_id,
       scheme.db_id,
       scheme.root_table_id,
       scheme.schema_epoch,
@@ -247,7 +247,7 @@ pub async fn drop_partition<H: PartitionHost>(
       PartitionCatalogReq {
         path,
         state: PartitionState::Detached,
-        tenant_id,
+        org_id,
         db_id,
         root_table_id,
         schema_epoch: epoch,

@@ -1,4 +1,4 @@
-//! Multi-tenant SNI certificate store: exact hosts, wildcard reuse and
+//! Multi-org SNI certificate store: exact hosts, wildcard reuse and
 //! negative-answer eviction.
 
 use std::{
@@ -72,22 +72,22 @@ fn listen() -> io::Result<(NetListener, SocketAddr)> {
 async fn exact_host_selects_its_own_certificate() -> io::Result<()> {
   // Warm the fallback and wildcard before looking up either exact entry.
   let fallback = CertMaterial::new("unknown.example")?;
-  let mat_a = CertMaterial::new("*.tenant.local")?;
-  let mat_b = CertMaterial::new("b.tenant.local")?;
-  let mat_c = CertMaterial::new("c.tenant.local")?;
+  let mat_a = CertMaterial::new("*.org.local")?;
+  let mat_b = CertMaterial::new("b.org.local")?;
+  let mat_c = CertMaterial::new("c.org.local")?;
   let table = TlsSourceTable::new();
   table.set_default(fallback.source());
-  table.insert("*.TENANT.local", mat_a.source());
-  table.insert("B.Tenant.Local", mat_b.source());
-  table.insert("c.tenant.local", mat_c.source());
+  table.insert("*.ORG.local", mat_a.source());
+  table.insert("B.Org.Local", mat_b.source());
+  table.insert("c.org.local", mat_c.source());
   let cfg = CertStoreCfg::new().with_idle_ttl(Duration::ZERO);
   let slot = TlsAcceptorSlot::with_table(table, Vec::new(), cfg).map_err(io::Error::other)?;
   let hosts = [
     "unknown.example",
-    "a.tenant.local",
-    "b.tenant.local",
-    "c.tenant.local",
-    "d.tenant.local",
+    "a.org.local",
+    "b.org.local",
+    "c.org.local",
+    "d.org.local",
     "unknown.example",
     "unknown.example",
   ];
@@ -125,7 +125,7 @@ async fn exact_host_selects_its_own_certificate() -> io::Result<()> {
       let tcp = TcpStream::connect(current_net_core(), addr).await?;
       let connector = TlsConnector::new(mat.client_cfg().into(), current_net_core().shared_pool());
       // Each client trusts only its own certificate, so a wrong SNI selection
-      // fails the handshake instead of quietly serving another tenant.
+      // fails the handshake instead of quietly serving another org.
       let mut tls = connector
         .connect(host, tcp)
         .await
@@ -149,14 +149,14 @@ async fn exact_host_selects_its_own_certificate() -> io::Result<()> {
 
 #[hio::test]
 async fn wildcard_bundle_answers_every_child_once() -> io::Result<()> {
-  let mat = CertMaterial::new("*.tenant.local")?;
-  let source_li = vec![("*.tenant.local".to_owned().into(), mat.source())];
+  let mat = CertMaterial::new("*.org.local")?;
+  let source_li = vec![("*.org.local".to_owned().into(), mat.source())];
   let slot = TlsAcceptorSlot::with_sni(source_li, Vec::new()).map_err(io::Error::other)?;
   let (listener, addr) = listen()?;
 
   let server_slot = slot.clone();
   let server = async move {
-    for host in ["one.tenant.local", "two.tenant.local"] {
+    for host in ["one.org.local", "two.org.local"] {
       let mut conn = listener
         .accept_tls(&server_slot)
         .await
@@ -176,7 +176,7 @@ async fn wildcard_bundle_answers_every_child_once() -> io::Result<()> {
   };
 
   let client = async move {
-    for host in ["one.tenant.local", "two.tenant.local"] {
+    for host in ["one.org.local", "two.org.local"] {
       let tcp = TcpStream::connect(current_net_core(), addr).await?;
       let connector = TlsConnector::new(mat.client_cfg().into(), current_net_core().shared_pool());
       let mut tls = connector
@@ -204,17 +204,14 @@ async fn wildcard_bundle_answers_every_child_once() -> io::Result<()> {
 async fn mixed_case_exact_precedes_a_single_label_wildcard() -> io::Result<()> {
   let table = TlsSourceTable::new();
   table.insert(
-    "Api.Tenant.Local",
-    CertMaterial::new("api.tenant.local")?.source(),
+    "Api.Org.Local",
+    CertMaterial::new("api.org.local")?.source(),
   );
-  table.insert(
-    "*.TENANT.local",
-    CertMaterial::new("*.tenant.local")?.source(),
-  );
+  table.insert("*.ORG.local", CertMaterial::new("*.org.local")?.source());
 
   for (host, scope) in [
-    ("API.tenant.LOCAL", None),
-    ("Other.Tenant.Local", Some(CertScope::Wildcard)),
+    ("API.org.LOCAL", None),
+    ("Other.Org.Local", Some(CertScope::Wildcard)),
   ] {
     let bundle = table
       .load(Some(host))
@@ -223,7 +220,7 @@ async fn mixed_case_exact_precedes_a_single_label_wildcard() -> io::Result<()> {
       .ok_or_else(|| io::Error::other("missing certificate"))?;
     assert_eq!(bundle.scope, scope, "{host}");
   }
-  for host in ["tenant.local", "a.b.tenant.local"] {
+  for host in ["org.local", "a.b.org.local"] {
     assert!(
       table
         .load(Some(host))
@@ -243,12 +240,12 @@ async fn negative_answer_is_cached_then_evicted() -> io::Result<()> {
 
 #[hio::test]
 async fn slot_insert_invalidates_a_cached_miss_before_expiry() -> io::Result<()> {
-  check_negative(Some("Late.TENANT.local")).await?;
-  check_negative(Some("*.Tenant.LOCAL")).await
+  check_negative(Some("Late.ORG.local")).await?;
+  check_negative(Some("*.Org.LOCAL")).await
 }
 
 async fn check_negative(registration: Option<&'static str>) -> io::Result<()> {
-  let host = "late.tenant.local";
+  let host = "late.org.local";
   let mat = CertMaterial::new(host)?;
   // The insertion test must not pass by waiting out the TTL.
   let neg_ttl = if registration.is_some() {
@@ -346,7 +343,7 @@ async fn check_negative(registration: Option<&'static str>) -> io::Result<()> {
 
 #[hio::test]
 async fn single_slot_reports_no_store_state() -> io::Result<()> {
-  let mat = CertMaterial::new("solo.tenant.local")?;
+  let mat = CertMaterial::new("solo.org.local")?;
   let slot = TlsAcceptorSlot::new(mat.source()).map_err(io::Error::other)?;
   assert_eq!(slot.neg_cnt(), None);
   assert_eq!(slot.load_cnt(), None);
@@ -359,7 +356,7 @@ async fn single_slot_reports_no_store_state() -> io::Result<()> {
 
 #[hio::test]
 async fn default_source_answers_a_hostless_or_unknown_request() -> io::Result<()> {
-  let mat = CertMaterial::new("default.tenant.local")?;
+  let mat = CertMaterial::new("default.org.local")?;
   let table = TlsSourceTable::new();
   table.set_default(mat.source());
   // A client that sends no SNI extension must reach the default certificate
@@ -370,7 +367,7 @@ async fn default_source_answers_a_hostless_or_unknown_request() -> io::Result<()
   );
   assert!(
     table
-      .load(Some("unknown.tenant.local"))
+      .load(Some("unknown.org.local"))
       .await
       .map_err(io::Error::other)?
       .is_some(),

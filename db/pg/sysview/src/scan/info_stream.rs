@@ -17,7 +17,7 @@ impl<S: MetaSource> VirtualSysTableScan<'_, S> {
       return (None, State::Done);
     };
     if phase == 0 {
-      return match self.source.table_at(pos.tenant, pos.db, index) {
+      return match self.source.table_at(pos.org, pos.db, index) {
         Some(table) => {
           let schema = self.schema_name(pos, table.meta.schema_id);
           let row = named_row(
@@ -50,7 +50,7 @@ impl<S: MetaSource> VirtualSysTableScan<'_, S> {
         ),
       };
     }
-    match self.source.view_at(pos.tenant, pos.db, index) {
+    match self.source.view_at(pos.org, pos.db, index) {
       Some(view) => {
         let schema = self.schema_name(pos, view.schema_id);
         let row = named_row(
@@ -97,7 +97,7 @@ impl<S: MetaSource> VirtualSysTableScan<'_, S> {
     };
     if phase == 0 {
       let Some(table) = table else {
-        return match self.source.table_at(pos.tenant, pos.db, index) {
+        return match self.source.table_at(pos.org, pos.db, index) {
           Some(table) => (
             None,
             State::InfoColumn {
@@ -170,7 +170,7 @@ impl<S: MetaSource> VirtualSysTableScan<'_, S> {
         ),
       };
     }
-    match self.source.view_at(pos.tenant, pos.db, index) {
+    match self.source.view_at(pos.org, pos.db, index) {
       Some(view) => match view.col_li.get(inner) {
         Some(column) => {
           let schema = self.schema_name(pos, view.schema_id);
@@ -239,7 +239,7 @@ impl<S: MetaSource> VirtualSysTableScan<'_, S> {
       return (None, State::Done);
     };
     let Some(table) = table else {
-      return match self.source.table_at(pos.tenant, pos.db, index) {
+      return match self.source.table_at(pos.org, pos.db, index) {
         Some(table) => (
           None,
           State::InfoKeyColumn {
@@ -320,7 +320,7 @@ impl<S: MetaSource> VirtualSysTableScan<'_, S> {
       return (None, State::Done);
     };
     let Some(table) = table else {
-      return match self.source.table_at(pos.tenant, pos.db, index) {
+      return match self.source.table_at(pos.org, pos.db, index) {
         Some(table) => (
           None,
           State::InfoReferential {

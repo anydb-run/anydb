@@ -197,7 +197,7 @@ fn flush_error_keeps_intents_for_replay() -> TestResult {
     rt.block_on(async {
       let (engine, cluster) =
         support::engine_parts(&AnyDbConfig::default()).map_err(|err| err.to_string())?;
-      let (tenant, database, role) = engine
+      let (org, database, role) = engine
         .seed(
           "r4c3b2bf",
           "r4c3b2bf_db",
@@ -206,7 +206,7 @@ fn flush_error_keeps_intents_for_replay() -> TestResult {
         )
         .await
         .map_err(|err| err.to_string())?;
-      let auth = auth_lookup(tenant.clone(), database.clone(), role)
+      let auth = auth_lookup(org.clone(), database.clone(), role)
         .identity
         .clone();
       let engine = Rc::new(engine);
@@ -251,7 +251,7 @@ fn flush_error_keeps_intents_for_replay() -> TestResult {
 
       // The failure keeps the single intent row of the insert for the replay.
       let intent_begin =
-        anydb_catalog::hnsw_intent_db_prefix(tenant.tenant_id.get(), database.db_id.get());
+        anydb_catalog::hnsw_intent_db_prefix(org.org_id.get(), database.db_id.get());
       let intent_end = anydb_base::strinc(&intent_begin).ok_or("intent prefix has no end")?;
       let packed = codec.pack_range(&intent_begin, &intent_end);
       let intent_li = cluster.scan_range(&packed.start, &packed.end, cluster.tso_one(), 100);
@@ -264,7 +264,7 @@ fn flush_error_keeps_intents_for_replay() -> TestResult {
 
       // Recovery: the forged row is gone, so the replay binds normally.
       raw_delete_li(&cluster, &codec, &[forged_key])?;
-      engine.mark_db_stale(tenant.tenant_id, database.db_id, 0, None);
+      engine.mark_db_stale(org.org_id, database.db_id, 0, None);
       run_sql(&mut session, "SELECT count(*) FROM it_stuck").await?;
       let budget = TimeoutBudget::empty();
       let probe = KvHnswIndex::new(engine.kv_backend(), spec.clone(), VectorMetric::L2, 16)
@@ -316,7 +316,7 @@ fn dropped_index_intent_skips_without_error() -> TestResult {
     rt.block_on(async {
       let (engine, cluster) =
         support::engine_parts(&AnyDbConfig::default()).map_err(|err| err.to_string())?;
-      let (tenant, database, role) = engine
+      let (org, database, role) = engine
         .seed(
           "r4c3b2bd",
           "r4c3b2bd_db",
@@ -325,7 +325,7 @@ fn dropped_index_intent_skips_without_error() -> TestResult {
         )
         .await
         .map_err(|err| err.to_string())?;
-      let auth = auth_lookup(tenant.clone(), database.clone(), role)
+      let auth = auth_lookup(org.clone(), database.clone(), role)
         .identity
         .clone();
       let engine = Rc::new(engine);
@@ -346,7 +346,7 @@ fn dropped_index_intent_skips_without_error() -> TestResult {
         .probe()
         .dir
         .borrow()
-        .table(tenant.tenant_id, database.db_id, "dp_idx")
+        .table(org.org_id, database.db_id, "dp_idx")
         .ok_or("table dp_idx is not resident")?
         .meta
         .table_id
@@ -376,15 +376,15 @@ fn dropped_index_intent_skips_without_error() -> TestResult {
       intent.push(0_u8);
       intent.extend_from_slice(&77_i64.to_be_bytes());
       let intent_key =
-        anydb_catalog::hnsw_intent_key(tenant.tenant_id.get(), database.db_id.get(), 201, 0);
+        anydb_catalog::hnsw_intent_key(org.org_id.get(), database.db_id.get(), 201, 0);
       raw_put_li(&cluster, &codec, vec![(intent_key, intent)])?;
 
       // The cold load replays the batch: the flush drops the mutations of the
       // dropped pair and stays a success, so the replay clears its row.
-      engine.mark_db_stale(tenant.tenant_id, database.db_id, 0, None);
+      engine.mark_db_stale(org.org_id, database.db_id, 0, None);
       run_sql(&mut session, "SELECT count(*) FROM dp_idx").await?;
       let intent_begin =
-        anydb_catalog::hnsw_intent_db_prefix(tenant.tenant_id.get(), database.db_id.get());
+        anydb_catalog::hnsw_intent_db_prefix(org.org_id.get(), database.db_id.get());
       let intent_end = anydb_base::strinc(&intent_begin).ok_or("intent prefix has no end")?;
       let packed = codec.pack_range(&intent_begin, &intent_end);
       assert!(

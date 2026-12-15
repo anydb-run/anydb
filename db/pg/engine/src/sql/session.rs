@@ -11,7 +11,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let limit = self
       .engine
       .cpu_policy()
-      .resolve(login.tenant_id, login.role_id, login.user_id)
+      .resolve(login.org_id, login.role_id, login.user_id)
       .await;
     match limit {
       Ok(ms) => Ok(CpuMeter::new(ms)),
@@ -49,7 +49,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
   pub(super) fn catalog_epoch(&self) -> u64 {
     self
       .engine
-      .db_epoch(self.identity.auth.tenant_id, self.identity.auth.db_id)
+      .db_epoch(self.identity.auth.org_id, self.identity.auth.db_id)
   }
 
   /// Opens a session for one authenticated login.
@@ -69,7 +69,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let login_auth = auth.clone();
     let session_pid = embedded_pid(engine.node_id, engine.cluster.core_id.get(), tier2_id);
     let activity = SessionActivity {
-      tenant_id: auth.tenant_id,
+      org_id: auth.org_id,
       db_id: auth.db_id,
       datid: u32::try_from(auth.db_id.get()).unwrap_or(u32::MAX),
       datname: auth.db_name.to_string(),
@@ -99,10 +99,10 @@ impl<B: KvClient> EmbedSqlSession<B> {
     // that survived that recheck. A direct constructor still verifies the same
     // invariants before it can widen the login identity.
     if let Some((target_id, _)) = engine.catalog.acl.borrow().role_default_role(
-      effective_auth.tenant_id,
+      effective_auth.org_id,
       effective_auth.role_id,
       effective_auth.db_id,
-    ) && let Some(snapshot) = engine.cached_tenant_snapshot(effective_auth.tenant_id)
+    ) && let Some(snapshot) = engine.cached_org_snapshot(effective_auth.org_id)
       && let Some(target) = snapshot.pg_role_of(target_id)
     {
       let member_ok = login_auth.is_superuser
@@ -317,7 +317,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       });
     }
     // Session GUCs live only in this session's map. The core-shared registry
-    // is never mutated, so one tenant cannot observe another tenant's value.
+    // is never mutated, so one org cannot observe another org's value.
     if self.engine.plugin.host.native_abi_enabled()
       && (key.contains('.') || self.engine.plugin.reg.borrow().get_guc(&key).is_some())
     {
@@ -468,7 +468,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
   /// Routes one key through the partition directory of `table`.
   pub fn partition_for(&self, table: &str, key: i64) -> Option<Result<i64, String>> {
     self.engine.tier2.partition_for(
-      self.identity.auth.tenant_id,
+      self.identity.auth.org_id,
       self.identity.auth.db_id,
       table,
       key,
@@ -487,11 +487,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       .catalog
       .dir
       .borrow()
-      .table(
-        self.identity.auth.tenant_id,
-        self.identity.auth.db_id,
-        table,
-      )
+      .table(self.identity.auth.org_id, self.identity.auth.db_id, table)
       .map(|embed| embed.meta.table_id.get())?;
     Some(
       self
@@ -528,11 +524,11 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let delta = self
       .usage
       .accum
-      .commit(self.identity.auth.tenant_id, self.identity.auth.db_id);
+      .commit(self.identity.auth.org_id, self.identity.auth.db_id);
     let mut slice = UsageSlice::new(
       EngineKind::Pg,
       node_id,
-      self.identity.auth.tenant_id,
+      self.identity.auth.org_id,
       self.identity.auth.db_id,
       self.identity.login_auth.role_id,
     );
@@ -554,12 +550,12 @@ impl<B: KvClient> EmbedSqlSession<B> {
     slice
   }
 
-  /// Effective deadlines after the tenant, database, role and session layers.
+  /// Effective deadlines after the org, database, role and session layers.
   #[must_use]
   pub fn effective_timeout(&self) -> EffectiveTimeout {
     EffectiveTimeout::resolve(
       self.env.session_timeout,
-      self.identity.auth.tenant_ceiling,
+      self.identity.auth.org_ceiling,
       self.identity.auth.db_ceiling,
       self.identity.auth.role_ceiling,
     )
@@ -608,13 +604,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
       GUC_IDLE_TXN => TimeoutKind::IdleInTransaction,
       _ => return Ok(()),
     };
-    let parent = self.identity.auth.tenant_ceiling.limit(kind);
-    TimeoutCeiling::validate_explicit_set(kind, ms, parent).map_err(|_| {
-      PgDiag::new(
-        SQLSTATE_INSUFFICIENT_PRIVILEGE,
-        "timeout exceeds tenant limit",
-      )
-    })?;
+    let parent = self.identity.auth.org_ceiling.limit(kind);
+    TimeoutCeiling::validate_explicit_set(kind, ms, parent)
+      .map_err(|_| PgDiag::new(SQLSTATE_INSUFFICIENT_PRIVILEGE, "timeout exceeds org limit"))?;
     match kind {
       TimeoutKind::Statement => self.env.session_timeout.statement_ms = ms,
       TimeoutKind::Transaction => self.env.session_timeout.transaction_ms = ms,
@@ -648,19 +640,19 @@ impl<B: KvClient> EmbedSqlSession<B> {
     &mut self,
     budget: TimeoutBudget,
   ) -> PgResult<Rc<EmbedCatalog>> {
-    let tenant_id = self.identity.auth.tenant_id;
+    let org_id = self.identity.auth.org_id;
     let db_id = self.identity.auth.db_id;
     self
       .engine
-      .ensure_db_loaded(tenant_id, db_id, budget)
+      .ensure_db_loaded(org_id, db_id, budget)
       .await
       .map_err(store_diag)?;
     let db_list_refreshed = self
       .engine
-      .ensure_tenant_dbs_loaded(tenant_id, budget)
+      .ensure_org_dbs_loaded(org_id, budget)
       .await
       .map_err(store_diag)?;
-    let epoch = self.engine.db_epoch(tenant_id, db_id);
+    let epoch = self.engine.db_epoch(org_id, db_id);
     if !db_list_refreshed
       && self.plan.cached_epoch == epoch
       && let Some(cached) = &self.plan.cached_catalog
@@ -672,7 +664,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       .catalog
       .dir
       .borrow()
-      .database_meta(tenant_id, db_id)
+      .database_meta(org_id, db_id)
       .cloned()
       .ok_or_else(|| {
         pg_error(
@@ -682,7 +674,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       })?;
     let snapshot = self
       .engine
-      .tenant_snapshot(tenant_id, budget)
+      .org_snapshot(org_id, budget)
       .await
       .map_err(store_diag)?;
     let role_li = snapshot.role_li.clone();
@@ -703,7 +695,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let db_name = database.name.to_string();
     let replication_slot_li = self
       .engine
-      .repl_backend(tenant_id.get(), db_id.get())
+      .repl_backend(org_id.get(), db_id.get())
       .list_repl_slot_li()
       .await
       .map_err(store_diag)?
@@ -724,9 +716,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
         inactive_since: None,
       })
       .collect();
-    let built_epoch = self.engine.db_epoch(tenant_id, db_id);
+    let built_epoch = self.engine.db_epoch(org_id, db_id);
     let mut built = self.engine.build_catalog_snapshot(
-      tenant_id,
+      org_id,
       db_id,
       database,
       self.identity.auth.role_id,

@@ -71,7 +71,7 @@ pub(crate) fn effective_index_li(
     && !out.iter().any(|(_, is_pk)| *is_pk)
   {
     let pk_oid = oid_map
-      .pk_index(table.meta.tenant_id, table.meta.db_id, table.meta.pg_oid)
+      .pk_index(table.meta.org_id, table.meta.db_id, table.meta.pg_oid)
       .unwrap_or(0);
     let mut idx = IndexMeta::new(
       IndexId::new(u64::from(pk_oid)),
@@ -177,7 +177,7 @@ pub(super) fn constraint_row<S: MetaSource>(
       .map(|idx| idx.pg_oid)
       .or_else(|| {
         (constraint.kind == ConstraintKind::PrimaryKey)
-          .then(|| oid_map.pk_index(table.meta.tenant_id, table.meta.db_id, table.meta.pg_oid))
+          .then(|| oid_map.pk_index(table.meta.org_id, table.meta.db_id, table.meta.pg_oid))
           .flatten()
       })
       .unwrap_or(0)
@@ -283,7 +283,7 @@ pub(super) fn resolve_fk_target<S: MetaSource>(
     Some(name) => {
       let mut found = None;
       let mut idx = 0;
-      while let Some(schema) = source.schema_at(scope.tenant, scope.db, idx) {
+      while let Some(schema) = source.schema_at(scope.org, scope.db, idx) {
         if schema.name.as_str().eq_ignore_ascii_case(name.as_str()) {
           found = Some(schema.schema_id);
           break;
@@ -295,7 +295,7 @@ pub(super) fn resolve_fk_target<S: MetaSource>(
     None => table.meta.schema_id,
   };
   let Some(ref_table) =
-    source.table_by_name(scope.tenant, scope.db, ref_schema_id, fk.ref_table.as_str())
+    source.table_by_name(scope.org, scope.db, ref_schema_id, fk.ref_table.as_str())
   else {
     return (0, OwnedDatum::Null);
   };
@@ -365,7 +365,7 @@ pub(super) fn attrdef_row(
         datum::oid(
           oid_map
             .attr(
-              table.meta.tenant_id,
+              table.meta.org_id,
               table.meta.db_id,
               table.meta.pg_oid,
               column.col_id.get(),

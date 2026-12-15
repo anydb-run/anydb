@@ -1,6 +1,6 @@
 //! Shared fixtures of the outbound CDC projector tests.
 
-use anydb_base::{DatabaseId, EngineKind, JsonbDoc, TenantId, Tso};
+use anydb_base::{DatabaseId, EngineKind, JsonbDoc, OrgId, Tso};
 use anydb_engine_spi::{CdcOrigin, LogicalBatch, LogicalMutation, MutationChange};
 use anydb_frame::Frame;
 use anydb_valkey_proto::{RespDecoder, RespFrame, RespVersion};
@@ -12,8 +12,8 @@ use anydb_valkey_store::{
 
 pub(crate) const VERSION: RespVersion = RespVersion::Resp2;
 
-pub(crate) fn tenant() -> TenantId {
-  TenantId::new(1)
+pub(crate) fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 pub(crate) fn db() -> DatabaseId {
@@ -25,7 +25,7 @@ pub(crate) fn phys() -> PhysDb {
 }
 
 pub(crate) fn encoder() -> ValkeyCdcEncoder {
-  ValkeyCdcEncoder::new(OutboundCfg::new(tenant(), db(), phys(), VERSION))
+  ValkeyCdcEncoder::new(OutboundCfg::new(org(), db(), phys(), VERSION))
 }
 
 /// Encodes one framed list chunk with the given window start offset.
@@ -252,27 +252,27 @@ pub(crate) fn expected_hll_wire(dense: &[u8]) -> Vec<u8> {
 }
 
 pub(crate) fn meta_key_of(key: &[u8]) -> Vec<u8> {
-  meta_key(tenant(), phys(), key)
+  meta_key(org(), phys(), key)
 }
 
 pub(crate) fn hash_key(version: u64, field: &[u8]) -> Vec<u8> {
-  hash_field_key(tenant(), phys(), version, field)
+  hash_field_key(org(), phys(), version, field)
 }
 
 pub(crate) fn set_key(version: u64, member: &[u8]) -> Vec<u8> {
-  set_data_key(tenant(), phys(), version, member)
+  set_data_key(org(), phys(), version, member)
 }
 
 pub(crate) fn zset_key(version: u64, member: &[u8]) -> Vec<u8> {
-  zset_data_key(tenant(), phys(), version, member)
+  zset_data_key(org(), phys(), version, member)
 }
 
 pub(crate) fn data_key(version: u64, payload: &[u8]) -> Vec<u8> {
-  sub_key(tenant(), phys(), version, SubTag::Data, payload)
+  sub_key(org(), phys(), version, SubTag::Data, payload)
 }
 
 pub(crate) fn json_chunk_key(version: u64, index: u32) -> Vec<u8> {
-  chunk_key(tenant(), phys(), version, index)
+  chunk_key(org(), phys(), version, index)
 }
 
 pub(crate) fn put<'a>(key: &'a [u8], value: &'a [u8]) -> LogicalMutation<'a> {

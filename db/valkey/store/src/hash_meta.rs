@@ -259,7 +259,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       // Fence every counter shard so concurrent slot additions/deletions that
       // assumed no field TTLs existed conflict and retry with `HASH_FLAG_TTL`.
       for (slot, val) in (0..COUNTER_SHARD_CNT).zip(shard_li) {
-        let slot_key = counter_slot_key(self.tenant_id, self.phys_db.get(), base.version, slot);
+        let slot_key = counter_slot_key(self.org_id, self.phys_db.get(), base.version, slot);
         if !mutation_li.iter().any(|entry| entry.key == slot_key) {
           mutation_li.push(MutationEntry::put(&slot_key, &CounterDelta::encode(val)));
         }
@@ -283,8 +283,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         .drop_deadline_li()
         .iter()
         .any(|deadline| *deadline == current.max_exptime.get());
-      let start = hash_index_start(self.tenant_id, self.phys_db.get(), base.version);
-      let end = index_end(self.tenant_id, self.phys_db.get(), base.version);
+      let start = hash_index_start(self.org_id, self.phys_db.get(), base.version);
+      let end = index_end(self.org_id, self.phys_db.get(), base.version);
       if touch_min {
         min = self
           .hash_bound_scan(view, &start, &end, &drop_set, false)
@@ -384,7 +384,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   /// Builds the expiry index row removed by one field cleanup.
   #[inline]
   pub(crate) fn hash_index_row(&self, version: u64, deadline: u64, field: &[u8]) -> Vec<u8> {
-    hash_index_key(self.tenant_id, self.phys_db.get(), version, deadline, field)
+    hash_index_key(self.org_id, self.phys_db.get(), version, deadline, field)
   }
 }
 

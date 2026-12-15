@@ -182,8 +182,8 @@ impl Partition {
 pub struct SchemeCfg {
   /// Relation name used by diagnostics.
   pub name: LocalHipStr<'static>,
-  /// Tenant owning the table.
-  pub tenant_id: u64,
+  /// Org owning the table.
+  pub org_id: u64,
   /// Database owning the table.
   pub db_id: u64,
   /// Logical root table identifier.
@@ -219,7 +219,7 @@ impl SchemeCfg {
   ) -> Self {
     Self {
       name: name.into(),
-      tenant_id: 0,
+      org_id: 0,
       db_id: 0,
       root_table_id,
       root_phys_table_id,
@@ -232,10 +232,10 @@ impl SchemeCfg {
     }
   }
 
-  /// Declares the owning tenant and database.
+  /// Declares the owning org and database.
   #[must_use]
-  pub const fn with_owner(mut self, tenant_id: u64, db_id: u64) -> Self {
-    self.tenant_id = tenant_id;
+  pub const fn with_owner(mut self, org_id: u64, db_id: u64) -> Self {
+    self.org_id = org_id;
     self.db_id = db_id;
     self
   }

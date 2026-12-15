@@ -1,10 +1,10 @@
-//! Multi-tenant statement, transaction and session timeouts.
+//! Multi-org statement, transaction and session timeouts.
 //!
-//! Timeouts form four nested layers: a tenant policy, a database policy, a
+//! Timeouts form four nested layers: an org policy, a database policy, a
 //! PG role policy and the session GUCs. Each policy layer imposes a hard
 //! ceiling, the effective value is the smallest non-zero one, and there is no
-//! process-wide runtime cap: a tenant whose ceiling is zero is genuinely
-//! unlimited. A session can therefore never disable a deadline that a tenant
+//! process-wide runtime cap: an org whose ceiling is zero is genuinely
+//! unlimited. A session can therefore never disable a deadline that an org
 //! administrator configured by passing `0` or `u64::MAX`.
 //!
 //! Deadlines use [`Instant`], never the coarse wall clock, because elapsed
@@ -129,14 +129,14 @@ impl TimeoutCeiling {
     })
   }
 
-  /// Ceilings suitable for isolating many tenants on one cluster.
+  /// Ceilings suitable for isolating many orgs on one cluster.
   ///
   /// A runaway statement is cancelled after 30 s, a transaction is terminated
   /// after five minutes, an abandoned transaction or an idle connection is
   /// dropped after a minute or thirty minutes respectively, and lock waits are
-  /// capped at five seconds so one tenant cannot stall another.
+  /// capped at five seconds so one org cannot stall another.
   #[inline]
-  pub const fn strict_multi_tenant() -> Self {
+  pub const fn strict_multi_org() -> Self {
     Self {
       statement_ms: 30_000,
       transaction_ms: 300_000,
@@ -270,20 +270,20 @@ const fn min_nonzero_4(first: u64, second: u64, third: u64, fourth: u64) -> u64 
 
 /// Resolves the effective connection cap across the three policy layers.
 ///
-/// A zero tenant or database cap means "unlimited", and a negative role cap
+/// A zero org or database cap means "unlimited", and a negative role cap
 /// means "inherit". An explicit role cap of zero forbids every connection, as
 /// PostgreSQL `ALTER ROLE ... CONNECTION LIMIT 0` requires, so it wins over the
 /// other layers. Returns `None` when no layer caps connections. The session
 /// layer cannot alter this value.
 #[inline]
-pub const fn resolve_conn_limit(tenant: u32, database: u32, role: i32) -> Option<u32> {
+pub const fn resolve_conn_limit(org: u32, database: u32, role: i32) -> Option<u32> {
   if role == 0 {
     return Some(0);
   }
   let role_cap = if role > 0 { role as u32 } else { 0 };
   // Every input is a `u32`, so widening and narrowing the shared `u64` helper
   // is exact.
-  match min_nonzero_3(tenant as u64, database as u64, role_cap as u64) as u32 {
+  match min_nonzero_3(org as u64, database as u64, role_cap as u64) as u32 {
     0 => None,
     cap => Some(cap),
   }
@@ -302,53 +302,48 @@ const fn smaller_nonzero(left: u64, right: u64) -> u64 {
 }
 
 impl EffectiveTimeout {
-  /// Resolves the session request against the tenant, database and role
+  /// Resolves the session request against the org, database and role
   /// ceilings.
   ///
   /// Each timeout becomes the smallest non-zero value among the four layers.
-  /// A non-zero tenant ceiling therefore survives any `0` or `u64::MAX` in the
+  /// A non-zero org ceiling therefore survives any `0` or `u64::MAX` in the
   /// database, role or session layer. `lock_ttl_cap_ms` is a storage knob, so
   /// only the three policy layers participate in it.
   #[inline]
   pub const fn resolve(
     session: TimeoutCfg,
-    tenant: TimeoutCeiling,
+    org: TimeoutCeiling,
     database: TimeoutCeiling,
     role: TimeoutCeiling,
   ) -> Self {
     Self {
       statement_ms: min_nonzero_4(
         session.statement_ms,
-        tenant.statement_ms,
+        org.statement_ms,
         database.statement_ms,
         role.statement_ms,
       ),
       transaction_ms: min_nonzero_4(
         session.transaction_ms,
-        tenant.transaction_ms,
+        org.transaction_ms,
         database.transaction_ms,
         role.transaction_ms,
       ),
       idle_in_txn_ms: min_nonzero_4(
         session.idle_in_txn_ms,
-        tenant.idle_in_txn_ms,
+        org.idle_in_txn_ms,
         database.idle_in_txn_ms,
         role.idle_in_txn_ms,
       ),
-      lock_ms: min_nonzero_4(
-        session.lock_ms,
-        tenant.lock_ms,
-        database.lock_ms,
-        role.lock_ms,
-      ),
+      lock_ms: min_nonzero_4(session.lock_ms, org.lock_ms, database.lock_ms, role.lock_ms),
       idle_session_ms: min_nonzero_4(
         session.idle_session_ms,
-        tenant.idle_session_ms,
+        org.idle_session_ms,
         database.idle_session_ms,
         role.idle_session_ms,
       ),
       lock_ttl_cap_ms: min_nonzero_3(
-        tenant.lock_ttl_cap_ms,
+        org.lock_ttl_cap_ms,
         database.lock_ttl_cap_ms,
         role.lock_ttl_cap_ms,
       ),

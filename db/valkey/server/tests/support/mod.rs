@@ -59,16 +59,16 @@ pub async fn join2<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
 fn fixture_plane_build() {
   let cluster = cluster::new_cluster();
   let _ = cluster::data_client(&cluster, "valkey");
-  let _ = cluster::tenant_store(&cluster, "valkey");
+  let _ = cluster::org_store(&cluster, "valkey");
   let _ = snapshot::auth(&[]);
   let _ = snapshot::auth_with_limit(&[], 1);
-  let _ = snapshot::auth_two_tenant();
+  let _ = snapshot::auth_two_org();
   let _ = snapshot::server();
   let _ = snapshot::server_with_store();
   let (client, keyspace) = snapshot::data_backend("valkey");
   let _ = snapshot::server_data(snapshot::auth(&[]), client, keyspace);
-  let _ = snapshot::seeded_auth(4, snapshot::tenant_store(), "anydb", None, 1, 0);
-  let _ = snapshot::tenant_snapshot("fixture", 1, 1, "user", &[]);
+  let _ = snapshot::seeded_auth(4, snapshot::org_store(), "anydb", None, 1, 0);
+  let _ = snapshot::org_snapshot("fixture", 1, 1, "user", &[]);
 }
 
 #[test]

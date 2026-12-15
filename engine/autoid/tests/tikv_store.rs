@@ -15,9 +15,9 @@ use hio::MockRuntime;
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 /// Builds one column key with `table_id` zero so the sequence id survives.
-fn auto_key(tenant_id: u64, db_id: u64, seq_id: u64) -> AutoIdKey {
+fn auto_key(org_id: u64, db_id: u64, seq_id: u64) -> AutoIdKey {
   AutoIdKey::column(
-    tenant_id,
+    org_id,
     db_id,
     0,
     u32::try_from(seq_id).expect("sequence id must fit a column id"),
@@ -91,7 +91,7 @@ fn tikv_store_reserves_rebases_and_purges() -> TestResult {
         .map(|(start, end, _)| (start, end))?,
       (1, 4)
     );
-    store.remove_tenant(1, budget).await?;
+    store.remove_org(1, budget).await?;
     assert_eq!(
       store
         .fetch_add(FetchReq::new(first, 4, 1, 1, i64::MAX), budget)
@@ -433,7 +433,7 @@ fn remove_table_boundary_never_swallows_system_oid_or_adjacent_db() -> TestResul
     );
     assert_eq!(cache.alloc_one(next_db_col, AutoIdKind::Int8, 0).await?, 9);
 
-    // All-0xFF tenant/db/table/col boundary also isolates from same-db system OID.
+    // All-0xFF org/db/table/col boundary also isolates from same-db system OID.
     let edge_col = AutoIdKey::column(u64::MAX, u64::MAX, u64::MAX, u32::MAX);
     let edge_oid = AutoIdKey::system(AutoIdKind::Oid, u64::MAX, u64::MAX);
     assert_eq!(cache.alloc_one(edge_col, AutoIdKind::Int8, 0).await?, 1);

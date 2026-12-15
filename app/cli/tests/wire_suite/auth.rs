@@ -16,11 +16,11 @@ use super::mock::{
 };
 
 #[hio::test]
-async fn tenant_and_keyspace_reach_the_startup_packet() -> io::Result<()> {
+async fn org_and_keyspace_reach_the_startup_packet() -> io::Result<()> {
   let (listener, port) = listener()?;
   let expect = StartupExpect {
     user: "alice",
-    tenant: Some("acme"),
+    org: Some("acme"),
     keyspace: Some("ks_one"),
   };
   let server = accept_one(
@@ -34,7 +34,7 @@ async fn tenant_and_keyspace_reach_the_startup_packet() -> io::Result<()> {
     let arg_li = base_arg_li(
       port,
       &[
-        "--tenant",
+        "--org",
         "acme",
         "--keyspace-prefix",
         "ks_one",
@@ -78,7 +78,7 @@ async fn allow_mode_retries_plaintext_rejection_over_tls() -> io::Result<()> {
       user: String::from("alice"),
       password: String::from("secret"),
       database: None,
-      tenant: None,
+      org: None,
       keyspace: None,
       application_name: String::from("anydb_test"),
       ssl: SslMode::Allow,
@@ -148,7 +148,7 @@ async fn scram_without_sasl_final_is_rejected() -> io::Result<()> {
       user: String::from("alice"),
       password: String::from("secret"),
       database: None,
-      tenant: None,
+      org: None,
       keyspace: None,
       application_name: String::from("anydb_test"),
       ssl: SslMode::Disable,
@@ -213,7 +213,7 @@ fn client_cfg(port: u16, ssl: SslMode) -> ClientCfg {
     user: String::from("alice"),
     password: String::from("secret"),
     database: None,
-    tenant: None,
+    org: None,
     keyspace: None,
     application_name: String::from("anydb_test"),
     ssl,
@@ -342,7 +342,7 @@ async fn short_backend_key_secret_is_rejected() -> io::Result<()> {
       user: String::from("alice"),
       password: String::from("secret"),
       database: None,
-      tenant: None,
+      org: None,
       keyspace: None,
       application_name: String::from("anydb_test"),
       ssl: SslMode::Disable,

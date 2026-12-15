@@ -1,10 +1,10 @@
 //! Static generic instantiation over a concrete simulator client.
 //!
-//! The suite never names `KvBackend`: it builds the server, the tenant store
+//! The suite never names `KvBackend`: it builds the server, the org store
 //! and the session directly over `MockTiKvClient`, proving the Valkey engine
 //! core is monomorphised on `KvClient` alone.
 
-use anydb_base::TenantId;
+use anydb_base::OrgId;
 mod support;
 use anydb_base::{
   AuthCredential, EngineKind, KeyspaceId, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling, Tso,
@@ -13,13 +13,12 @@ use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_kv::KeyspaceCodec;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_net::Shutdown;
-use anydb_tenant::{
-  EnabledEngineSet, EngineAllocation, TenantLoader, TenantMeta, TenantRole, TenantSnapshot,
-  TiKvTenantStore,
+use anydb_org::{
+  EnabledEngineSet, EngineAllocation, OrgLoader, OrgMeta, OrgRole, OrgSnapshot, TiKvOrgStore,
 };
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_server::{
-  SessionControl, ValkeyBootstrapReq, ValkeySession, ValkeyTenantStore, bootstrap_default_valkey,
+  SessionControl, ValkeyBootstrapReq, ValkeyOrgStore, ValkeySession, bootstrap_default_valkey,
 };
 use anydb_valkey_store::ValkeyKeyspace;
 use hio_buf::LocalBufMut;
@@ -30,8 +29,8 @@ use support::{
   snapshot::{MockAuthPlane, MockServer},
 };
 
-/// Default tenant seeded by the static generic auth plane.
-const TENANT: &str = "anydb";
+/// Default org seeded by the static generic auth plane.
+const ORG: &str = "anydb";
 
 /// Creates a mock cluster plus its first keyspace identifier.
 fn mock_cluster(name: &str) -> (MockCluster, KeyspaceId) {
@@ -41,30 +40,30 @@ fn mock_cluster(name: &str) -> (MockCluster, KeyspaceId) {
   (cluster, keyspace_id)
 }
 
-/// Builds the resident `<prefix>_sys` snapshot of the default tenant.
-fn tenant_snapshot(tenant: &str) -> TenantSnapshot {
-  let tenant_id = TenantId::new(1);
+/// Builds the resident `<prefix>_sys` snapshot of the default org.
+fn org_snapshot(org: &str) -> OrgSnapshot {
+  let org_id = OrgId::new(1);
   let mut enabled = EnabledEngineSet::NONE;
   enabled.insert(EngineKind::Valkey);
-  TenantSnapshot {
-    meta: TenantMeta {
-      tenant_id,
-      name: LocalHipStr::from(tenant.to_owned()),
+  OrgSnapshot {
+    meta: OrgMeta {
+      org_id,
+      name: LocalHipStr::from(org.to_owned()),
       timeout_ceiling: TimeoutCeiling::default(),
       max_conn: 0,
       require_tls: false,
       enabled_engine_set: enabled,
     },
     commit_ts: Tso::ZERO,
-    allocation_li: vec![EngineAllocation::new(tenant_id, EngineKind::Valkey, 1, 0)],
-    role_li: vec![TenantRole {
+    allocation_li: vec![EngineAllocation::new(org_id, EngineKind::Valkey, 1, 0)],
+    role_li: vec![OrgRole {
       user_id: None,
-      tenant_id,
+      org_id,
       engine: EngineKind::Valkey,
       role_id: RoleId::new(1),
       pg_oid: 10,
       name: LocalHipStr::from("default"),
-      scope: RoleScope::TenantAdmin,
+      scope: RoleScope::OrgAdmin,
       allowed_db_id: None,
       can_create_db: false,
       can_create_role: false,
@@ -82,15 +81,15 @@ fn tenant_snapshot(tenant: &str) -> TenantSnapshot {
 }
 
 /// Resolves the seeded default role and authenticates one session.
-fn login(server: &MockServer, tenant: &str) -> ValkeySession {
+fn login(server: &MockServer, org: &str) -> ValkeySession {
   let req = EngineLoginReq {
     engine: EngineKind::Valkey,
     role_name: "default",
     database_name: "0",
-    tenant_hint: Some(tenant),
+    org_hint: Some(org),
     sni_host: None,
     is_tls: false,
-    default_tenant: Some(tenant),
+    default_org: Some(org),
   };
   let abort = AbortSource::new();
   let lookup = block_on(EngineAuthSpi::resolve_auth(
@@ -126,12 +125,12 @@ fn snapshot_server(name: &str) -> (MockServer, MockCluster) {
   let codec = KeyspaceCodec::new(keyspace_id, name);
   let control_client = MockTiKvClient::new(cluster.clone(), codec.clone());
   let data_client = MockTiKvClient::new(cluster.clone(), codec);
-  let store: ValkeyTenantStore<MockTiKvClient> = TiKvTenantStore::new(control_client);
+  let store: ValkeyOrgStore<MockTiKvClient> = TiKvOrgStore::new(control_client);
   let auth = MockAuthPlane::with_tikv_node(8, store, 1, 0)
     .expect("static generic auth")
-    .with_default_tenant(TENANT);
+    .with_default_org(ORG);
   auth
-    .install_snapshot(tenant_snapshot(TENANT))
+    .install_snapshot(org_snapshot(ORG))
     .expect("static generic snapshot");
   let server =
     support::snapshot::server_data(auth, data_client, ValkeyKeyspace::new(keyspace_id, name));
@@ -141,7 +140,7 @@ fn snapshot_server(name: &str) -> (MockServer, MockCluster) {
 #[test]
 fn static_generic_server_runs_real_commands() {
   let (server, _cluster) = snapshot_server("static");
-  let mut session = login(&server, TENANT);
+  let mut session = login(&server, ORG);
 
   let set = execute(&server, &mut session, &[b"SET", b"greeting", b"hello"]);
   assert_eq!(set, b"+OK\r\n");
@@ -167,34 +166,34 @@ fn static_generic_server_runs_real_commands() {
 }
 
 #[test]
-fn static_generic_bootstrap_seeds_the_durable_default_tenant() {
+fn static_generic_bootstrap_seeds_the_durable_default_org() {
   let (cluster, keyspace_id) = mock_cluster("bootstrap");
   let codec = KeyspaceCodec::new(keyspace_id, "bootstrap");
   let client = MockTiKvClient::new(cluster, codec);
-  let store: ValkeyTenantStore<MockTiKvClient> = TiKvTenantStore::new(client);
+  let store: ValkeyOrgStore<MockTiKvClient> = TiKvOrgStore::new(client);
   let req = ValkeyBootstrapReq {
-    tenant_name: TENANT,
+    org_name: ORG,
     keyspace_id,
     password: None,
     timeout_ceiling: TimeoutCeiling::default(),
   };
   block_on(bootstrap_default_valkey(&store, &req, &Shutdown::new()))
-    .expect("bootstrap default tenant");
+    .expect("bootstrap default org");
 
-  let tenant = block_on(store.load_by_name(TENANT, TimeoutBudget::empty()))
-    .expect("tenant load")
-    .expect("bootstrap created the default tenant");
-  assert_eq!(tenant.meta.name.as_str(), TENANT);
+  let org = block_on(store.load_by_name(ORG, TimeoutBudget::empty()))
+    .expect("org load")
+    .expect("bootstrap created the default org");
+  assert_eq!(org.meta.name.as_str(), ORG);
 
   let auth = MockAuthPlane::with_tikv_node(8, store.clone(), 1, 0).expect("static generic auth");
   let req = EngineLoginReq {
     engine: EngineKind::Valkey,
     role_name: "default",
     database_name: "0",
-    tenant_hint: Some(TENANT),
+    org_hint: Some(ORG),
     sni_host: None,
     is_tls: false,
-    default_tenant: Some(TENANT),
+    default_org: Some(ORG),
   };
   let abort = AbortSource::new();
   block_on(EngineAuthSpi::resolve_auth(
@@ -209,7 +208,7 @@ fn static_generic_bootstrap_seeds_the_durable_default_tenant() {
 #[test]
 fn static_generic_flush_all_drops_every_database() {
   let (server, _cluster) = snapshot_server("flush");
-  let mut session = login(&server, TENANT);
+  let mut session = login(&server, ORG);
   let set = execute(&server, &mut session, &[b"SET", b"flush-key", b"value"]);
   assert_eq!(set, b"+OK\r\n");
 

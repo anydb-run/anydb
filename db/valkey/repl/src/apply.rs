@@ -106,7 +106,7 @@ impl<S: InboundSink> ReplicaApply for S {
 
 /// Physical applier over one store and the queue sharing its keyspace.
 ///
-/// The store and queue must be bound to the same tenant, database and
+/// The store and queue must be bound to the same org, database and
 /// keyspace; a mismatched pair would split one replicated key across two
 /// unrelated scopes.
 pub struct ValkeyStoreApply<B: KvClient = TiKvClient> {
@@ -122,7 +122,7 @@ impl<B: KvClient> ValkeyStoreApply<B> {
   ///
   /// Rejects a queue and store that do not describe the same scope.
   pub fn new(store: ValkeyStore<B>, queue: ValkeyQueue<B>, checkpoint: ReplPos) -> Result<Self> {
-    if store.tenant_id() != queue.tenant_id()
+    if store.org_id() != queue.org_id()
       || store.db_id() != queue.db_id()
       || store.keyspace().codec().id() != queue.keyspace().codec().id()
     {

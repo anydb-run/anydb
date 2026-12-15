@@ -12,7 +12,7 @@ mod common;
 
 use anydb_autoid::{AutoIdCfg, BoundedAutoIdCache, TiKvAutoIdStore};
 use anydb_base::{
-  ColId, DatabaseId, IndexId, OwnedDatum, SqlType, TenantId, TimeoutBudget, tso_physical_ms,
+  ColId, DatabaseId, IndexId, OrgId, OwnedDatum, SqlType, TimeoutBudget, tso_physical_ms,
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexKind, IndexMeta, IndexState};
 use anydb_ddl::{
@@ -37,7 +37,7 @@ struct TxnGinHost<'a, A: GinDocAlloc, B: KvClient> {
   gin: ShardedGin,
   store: TiKvGinStore<'a, B>,
   alloc: &'a A,
-  tenant_id: u64,
+  org_id: u64,
   db_id: u64,
   col_id: ColId,
 }
@@ -47,7 +47,7 @@ impl<'a, A: GinDocAlloc, B: KvClient> TxnGinHost<'a, A, B> {
     gin: ShardedGin,
     txn: &'a mut SqlTxn<B>,
     alloc: &'a A,
-    tenant_id: u64,
+    org_id: u64,
     db_id: u64,
     col_id: ColId,
   ) -> Self {
@@ -55,7 +55,7 @@ impl<'a, A: GinDocAlloc, B: KvClient> TxnGinHost<'a, A, B> {
       gin,
       store: TiKvGinStore::new(txn),
       alloc,
-      tenant_id,
+      org_id,
       db_id,
       col_id,
     }
@@ -73,7 +73,7 @@ impl<A: GinDocAlloc, B: KvClient> GinBackfillHost for TxnGinHost<'_, A, B> {
       return Err(DdlError::Timeout(TimeoutKind::Statement));
     }
     let write = GinWriteKey::new(
-      GinDocKey::new(TenantId::new(self.tenant_id), DatabaseId::new(self.db_id)),
+      GinDocKey::new(OrgId::new(self.org_id), DatabaseId::new(self.db_id)),
       tso_physical_ms(self.store.txn().start_ts()),
       budget,
     );
@@ -388,7 +388,7 @@ fn gin_build_with_sharded_host_indexes_rows() -> TestResult {
       gin,
       &mut txn,
       &alloc,
-      meta.tenant_id.get(),
+      meta.org_id.get(),
       meta.db_id.get(),
       ColId::new(2),
     );

@@ -1,6 +1,6 @@
 //! Publisher test split: ordering and scope cases.
 
-use anydb_base::{ColId, OwnedDatum, TenantId};
+use anydb_base::{ColId, OrgId, OwnedDatum};
 use anydb_kv::CdcOp;
 use anydb_pg_proto::{OldTuple, PgOutputMsg, PgOutputVersion, TupleValue};
 use anydb_pg_repl::{ChangeBatch, MetaEvent, PgReplStream, SlotState, StreamSetup, StreamingMode};
@@ -131,11 +131,11 @@ fn poll_position_follows_the_resolved_watermark_only() {
 }
 
 #[test]
-fn truncate_of_a_foreign_tenant_is_ignored() {
+fn truncate_of_a_foreign_org_is_ignored() {
   let runtime = MockRuntime::new().expect("runtime");
   let backend = MockBackend::new();
   let mut foreign = table_meta(Some(8));
-  foreign.tenant_id = TenantId::new(2);
+  foreign.org_id = OrgId::new(2);
   backend.insert_table(foreign);
   backend.push_batch(ChangeBatch {
     event_li: Vec::new(),

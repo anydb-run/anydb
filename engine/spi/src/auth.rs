@@ -1,9 +1,9 @@
-//! Multi-protocol login routing, tenant identity and linear connection leases.
+//! Multi-protocol login routing, org identity and linear connection leases.
 
 use core::{future::Future, net::IpAddr};
 
 use anydb_base::{
-  DatabaseId, EngineKind, Error, RoleId, RoleScope, TenantId, TimeoutBudget, TimeoutCeiling, UserId,
+  DatabaseId, EngineKind, Error, OrgId, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling, UserId,
 };
 use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
@@ -13,37 +13,37 @@ use hipstr::LocalHipStr;
 pub struct EngineLoginReq<'a> {
   /// Protocol engine handling this connection.
   pub engine: EngineKind,
-  /// Wire role or ACL user name, possibly carrying `@<tenant>`.
+  /// Wire role or ACL user name, possibly carrying `@<org>`.
   pub role_name: &'a str,
   /// Target logical database identifier or name.
   pub database_name: &'a str,
-  /// Optional explicit tenant parameter supplied during handshake.
-  pub tenant_hint: Option<&'a str>,
+  /// Optional explicit org parameter supplied during handshake.
+  pub org_hint: Option<&'a str>,
   /// TLS SNI host name when encrypted with SNI extension.
   pub sni_host: Option<&'a str>,
   /// Whether the socket transport is protected by TLS.
   pub is_tls: bool,
-  /// Optional deployment default tenant fallback.
-  pub default_tenant: Option<&'a str>,
+  /// Optional deployment default org fallback.
+  pub default_org: Option<&'a str>,
 }
 
-/// Bare user name paired with the tenant name resolved for one login attempt.
+/// Bare user name paired with the org name resolved for one login attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResolvedLogin<'a> {
-  /// Username stripped of any `@<tenant>` suffix.
+  /// Username stripped of any `@<org>` suffix.
   pub role_name: &'a str,
-  /// Resolved tenant name, if any.
-  pub tenant_name: Option<&'a str>,
+  /// Resolved org name, if any.
+  pub org_name: Option<&'a str>,
 }
 
 impl<'a> EngineLoginReq<'a> {
-  /// Extracts `<tenant>` from `<tenant>.<domain>` when TLS SNI is present and not an IP literal.
+  /// Extracts `<org>` from `<org>.<domain>` when TLS SNI is present and not an IP literal.
   ///
   /// A trailing root dot is accepted exactly once, and bracketed IPv6 hosts,
   /// embedded ports and empty labels are rejected so a malformed SNI name can
-  /// never route to a bogus tenant.
+  /// never route to a bogus org.
   #[inline]
-  fn sni_tenant(&self) -> Option<&'a str> {
+  fn sni_org(&self) -> Option<&'a str> {
     if !self.is_tls {
       return None;
     }
@@ -59,37 +59,37 @@ impl<'a> EngineLoginReq<'a> {
     if host.parse::<IpAddr>().is_ok() {
       return None;
     }
-    let (tenant, domain) = host.split_once('.')?;
-    let valid = !tenant.is_empty() && domain.split('.').all(|label| !label.is_empty());
-    valid.then_some(tenant)
+    let (org, domain) = host.split_once('.')?;
+    let valid = !org.is_empty() && domain.split('.').all(|label| !label.is_empty());
+    valid.then_some(org)
   }
 
-  /// Splits `<role>@<tenant>` using the rightmost `@`.
+  /// Splits `<role>@<org>` using the rightmost `@`.
   #[inline]
   #[must_use]
   fn compound(&self) -> Option<(&'a str, &'a str)> {
-    let (role, tenant) = self.role_name.rsplit_once('@')?;
-    (!role.is_empty() && !tenant.is_empty()).then_some((role, tenant))
+    let (role, org) = self.role_name.rsplit_once('@')?;
+    (!role.is_empty() && !org.is_empty()).then_some((role, org))
   }
 
-  /// Resolves role and tenant using fixed precedence:
-  /// TLS SNI > explicit tenant hint > `<role>@<tenant>` > deployment default.
+  /// Resolves role and org using fixed precedence:
+  /// TLS SNI > explicit org hint > `<role>@<org>` > deployment default.
   #[must_use]
   pub fn resolve(&self) -> ResolvedLogin<'a> {
     let compound = self.compound();
     let role_name = compound.map_or(self.role_name, |(role, _)| role);
-    let tenant_name = if let Some(tenant) = self.sni_tenant() {
-      Some(tenant)
-    } else if let Some(tenant) = nonempty(self.tenant_hint) {
-      Some(tenant)
-    } else if let Some((_, tenant)) = compound {
-      Some(tenant)
+    let org_name = if let Some(org) = self.sni_org() {
+      Some(org)
+    } else if let Some(org) = nonempty(self.org_hint) {
+      Some(org)
+    } else if let Some((_, org)) = compound {
+      Some(org)
     } else {
-      nonempty(self.default_tenant)
+      nonempty(self.default_org)
     };
     ResolvedLogin {
       role_name,
-      tenant_name,
+      org_name,
     }
   }
 }
@@ -104,10 +104,10 @@ fn nonempty(val: Option<&str>) -> Option<&str> {
 pub struct SessionIdentity {
   /// Engine serving this session.
   pub engine: EngineKind,
-  /// Resolved tenant id.
-  pub tenant_id: TenantId,
-  /// Resolved tenant display name.
-  pub tenant_name: LocalHipStr<'static>,
+  /// Resolved org id.
+  pub org_id: OrgId,
+  /// Resolved org display name.
+  pub org_name: LocalHipStr<'static>,
   /// Resolved database id inside `engine`.
   pub db_id: DatabaseId,
   /// Resolved database name.
@@ -124,10 +124,10 @@ pub struct SessionIdentity {
   pub is_superuser: bool,
   /// Logical replication privilege flag.
   pub can_replicate: bool,
-  /// Whether the tenant requires TLS for all logins.
+  /// Whether the org requires TLS for all logins.
   pub require_tls: bool,
-  /// Tenant timeout ceiling.
-  pub tenant_ceiling: TimeoutCeiling,
+  /// Org timeout ceiling.
+  pub org_ceiling: TimeoutCeiling,
   /// Database timeout ceiling.
   pub db_ceiling: TimeoutCeiling,
   /// Role timeout ceiling.
@@ -141,12 +141,12 @@ pub struct SessionIdentity {
 #[must_use = "release the slot with `EngineAuthSpi::release_conn_lease`"]
 pub struct ConnLease {
   engine: EngineKind,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   role_id: RoleId,
   /// Quota layers whose counter this lease incremented at acquisition.
   ///
-  /// Order matches the tenant, engine, database and role scopes, so a release
+  /// Order matches the org, engine, database and role scopes, so a release
   /// only decrements the layers that were finite when the lease was issued.
   counted: [bool; 4],
 }
@@ -157,15 +157,10 @@ impl ConnLease {
   /// Every layer is marked counted. Callers that know which layers were
   /// unlimited must use [`Self::with_counted_layers`] instead.
   #[inline]
-  pub const fn new(
-    engine: EngineKind,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    role_id: RoleId,
-  ) -> Self {
+  pub const fn new(engine: EngineKind, org_id: OrgId, db_id: DatabaseId, role_id: RoleId) -> Self {
     Self {
       engine,
-      tenant_id,
+      org_id,
       db_id,
       role_id,
       counted: [true; 4],
@@ -176,14 +171,14 @@ impl ConnLease {
   #[inline]
   pub const fn with_counted_layers(
     engine: EngineKind,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     role_id: RoleId,
     counted: [bool; 4],
   ) -> Self {
     Self {
       engine,
-      tenant_id,
+      org_id,
       db_id,
       role_id,
       counted,
@@ -197,11 +192,11 @@ impl ConnLease {
     self.engine
   }
 
-  /// Tenant whose slot counter was incremented.
+  /// Org whose slot counter was incremented.
   #[inline]
   #[must_use]
-  pub const fn tenant_id(&self) -> TenantId {
-    self.tenant_id
+  pub const fn org_id(&self) -> OrgId {
+    self.org_id
   }
 
   /// Database whose slot counter was incremented.
@@ -218,7 +213,7 @@ impl ConnLease {
     self.role_id
   }
 
-  /// Layers this lease counted, in tenant, engine, database, role order.
+  /// Layers this lease counted, in org, engine, database, role order.
   #[inline]
   #[must_use]
   pub const fn counted_layers(&self) -> [bool; 4] {
@@ -233,10 +228,10 @@ impl ConnLease {
 /// the other logins of the same core. Implementations keep mutable counters in
 /// `Cell`/`RefCell` and never hold such a borrow across an await.
 pub trait EngineAuthSpi {
-  /// Engine-specific lookup payload containing tenant/db/role metadata and credentials.
+  /// Engine-specific lookup payload containing org/db/role metadata and credentials.
   type Lookup;
 
-  /// Resolves tenant, database, role metadata and credential verifier for a login attempt.
+  /// Resolves org, database, role metadata and credential verifier for a login attempt.
   ///
   /// `timeout` and `abort` cancel the underlying catalog or TiKV round trip; a
   /// caller whose startup deadline expires cannot leak a slot.
@@ -247,7 +242,7 @@ pub trait EngineAuthSpi {
     abort: &AbortToken,
   ) -> impl Future<Output = Result<Self::Lookup, Error>>;
 
-  /// Reserves one connection slot across tenant, database and role caps.
+  /// Reserves one connection slot across org, database and role caps.
   ///
   /// The resolved caps come from [`Self::Lookup`], so an implementation
   /// performs no second catalog lookup. The durable lease lives in
@@ -303,7 +298,7 @@ impl SessionIdentity {
 
 /// Periodic durable connection-lease renewal of one engine authentication plane.
 ///
-/// PostgreSQL, MariaDB and Valkey each own a per-core tenant plane with the
+/// PostgreSQL, MariaDB and Valkey each own a per-core org plane with the
 /// same renewal contract. This trait is the protocol-neutral seam a launcher
 /// drives; an engine adapter forwards to its plane and maps the plane error
 /// into the shared [`Error`].
@@ -330,7 +325,7 @@ pub trait LeaseRenewSpi {
 ///
 /// A launcher holds one `Rc<A>` and drives [`LeaseRenewSpi`] through this
 /// associated plane instead of downcasting the engine type.
-pub trait TenantPlaneHost {
+pub trait OrgPlaneHost {
   /// Lease plane of this adapter.
   type Plane: LeaseRenewSpi;
 

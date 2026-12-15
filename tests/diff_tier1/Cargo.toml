@@ -1,7 +1,7 @@
 [package]
 name = "anydb_diff_tier1"
 description = "PostgreSQL 19.0 Differential Oracle Tier-1 and Self-Diff Verification Suite"
-version.workspace = true
+version = "0.1.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -16,7 +16,7 @@ hio = { workspace = true, features = ["tcp", "tls", "chan", "sync", "mock"] }
 anydb.workspace = true
 anydb_base.workspace = true
 anydb_catalog.workspace = true
-anydb_tenant.workspace = true
+anydb_org.workspace = true
 anydb_exec.workspace = true
 anydb_parser.workspace = true
 anydb_pg_err = { workspace = true, features = ["errmsg-lookup"] }

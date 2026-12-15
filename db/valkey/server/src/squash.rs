@@ -112,9 +112,9 @@ impl CoreReadBatcher {
     if session.in_multi || session.subscribed || session.identity.is_none() {
       return false;
     }
-    // The reserved system tenant owns no data keyspace; the dispatcher path
-    // rejects it with `ZeroTenant`, so the fast path never claims it.
-    if session.tenant_id().get() == 0 {
+    // The reserved system org owns no data keyspace; the dispatcher path
+    // rejects it with `ZeroOrg`, so the fast path never claims it.
+    if session.org_id().get() == 0 {
       return false;
     }
     is_get_frame(arg_li)
@@ -211,16 +211,16 @@ impl PipelineBatchExecutor {
     abort: &AbortToken,
   ) -> Result<BatchOutcome> {
     let run_mark = out.len();
-    let tenant_id = session.tenant_id();
+    let org_id = session.org_id();
     let db_id = session.db_id;
     let backend = &server.backend;
     let rollback_all = |out: &mut LocalBufMut| out.truncate(run_mark);
     // One binding per run replaces the per-command map resolution.
-    if backend.ensure_db(tenant_id, db_id, false).await.is_err() {
+    if backend.ensure_db(org_id, db_id, false).await.is_err() {
       rollback_all(out);
       return Ok(BatchOutcome { replied: 0 });
     }
-    let Ok(store) = backend.open(tenant_id, db_id) else {
+    let Ok(store) = backend.open(org_id, db_id) else {
       rollback_all(out);
       return Ok(BatchOutcome { replied: 0 });
     };

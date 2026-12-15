@@ -9,7 +9,7 @@
 use std::time::Instant;
 
 use anydb_autoid::{AutoIdCfg, SysIdAllocator, TiKvAutoIdStore};
-use anydb_base::{DatabaseId, SchemaId, TenantId, TimeoutBudget, now_ms};
+use anydb_base::{DatabaseId, OrgId, SchemaId, TimeoutBudget, now_ms};
 use anydb_catalog::{
   Catalog, DatabaseMeta, Error as CatalogError, MetaKind, MetaObject,
   wire::{Reader, Writer},
@@ -168,7 +168,7 @@ impl Program {
   ///
   /// Views are catalogued through the ordinary `TABLES` path, so they publish
   /// no program entry.
-  pub(crate) fn to_dict(&self, tenant: u64, db: &str) -> Option<DictProgram> {
+  pub(crate) fn to_dict(&self, org: u64, db: &str) -> Option<DictProgram> {
     let kind = match self.kind {
       ProgramKind::Procedure => DictProgramKind::Procedure,
       ProgramKind::Function => DictProgramKind::Function,
@@ -176,7 +176,7 @@ impl Program {
       ProgramKind::View => return None,
     };
     Some(DictProgram {
-      tenant,
+      org,
       kind,
       db: db.to_owned(),
       name: self.name.clone(),
@@ -205,7 +205,7 @@ async fn next_object_id<B: KvClient>(
   let alloc = SysIdAllocator::new(store, AutoIdCfg::default())
     .map_err(|err| Error::from(SqlErr::internal(format!("id allocator failed: {err}"))))?;
   let oid = alloc
-    .next_oid(session.identity.tenant_id, db_id, now_ms(), budget)
+    .next_oid(session.identity.org_id, db_id, now_ms(), budget)
     .await
     .map_err(|err| Error::from(SqlErr::internal(format!("id allocation failed: {err}"))))?;
   Ok(u64::from(oid))
@@ -234,12 +234,12 @@ async fn target_db<B: KvClient>(
   }
   if name.part_li.len() <= 1 {
     return engine
-      .ensure_database(session.identity.tenant_id, &db_name, budget(session))
+      .ensure_database(session.identity.org_id, &db_name, budget(session))
       .await
       .map_err(Error::from);
   }
   engine
-    .database(session.identity.tenant_id, &db_name)
+    .database(session.identity.org_id, &db_name)
     .ok_or_else(|| {
       Error::from(SqlErr::new(
         1049,
@@ -260,16 +260,16 @@ pub(super) async fn list<B: KvClient>(
   kind: ProgramKind,
 ) -> Result<Vec<Program>> {
   let db = current_db(session).await?;
-  list_in_db(session, session.identity.tenant_id, &db, kind).await
+  list_in_db(session, session.identity.org_id, &db, kind).await
 }
 
-/// Lists every program of one kind inside `db` owned by `tenant_id`.
+/// Lists every program of one kind inside `db` owned by `org_id`.
 ///
-/// The tenant is spelled separately from the session so the dictionary
-/// publisher can walk every tenant of the listener, not only the caller's.
+/// The org is spelled separately from the session so the dictionary
+/// publisher can walk every org of the listener, not only the caller's.
 pub(super) async fn list_in_db<B: KvClient>(
   session: &MariaDbSession<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db: &DatabaseMeta,
   kind: ProgramKind,
 ) -> Result<Vec<Program>> {
@@ -278,19 +278,15 @@ pub(super) async fn list_in_db<B: KvClient>(
   let budget = budget(session);
   let schema_id = SchemaId::new(db.db_id.get());
   let meta_li = match kind.meta_kind() {
-    MetaKind::View => {
-      cat
-        .list_view_li(tenant_id, db.db_id, schema_id, budget)
-        .await
-    }
+    MetaKind::View => cat.list_view_li(org_id, db.db_id, schema_id, budget).await,
     MetaKind::Trigger => {
       cat
-        .list_trigger_li(tenant_id, db.db_id, schema_id, budget)
+        .list_trigger_li(org_id, db.db_id, schema_id, budget)
         .await
     }
     MetaKind::Extension => {
       cat
-        .list_extension_li(tenant_id, db.db_id, schema_id, budget)
+        .list_extension_li(org_id, db.db_id, schema_id, budget)
         .await
     }
     _ => return Err(Error::from(SqlErr::internal("unsupported program kind"))),
@@ -342,7 +338,7 @@ async fn put<B: KvClient>(
 ) -> Result<()> {
   let db = target_db(session, name).await?;
   let plain = object_name_tail(name);
-  let existing = list_in_db(session, session.identity.tenant_id, &db, kind).await?;
+  let existing = list_in_db(session, session.identity.org_id, &db, kind).await?;
   let found = existing
     .iter()
     .find(|program| program.name.eq_ignore_ascii_case(plain));
@@ -376,7 +372,7 @@ async fn put<B: KvClient>(
     created_ms: now_ms(),
   };
   let meta = MetaObject {
-    tenant_id: session.identity.tenant_id,
+    org_id: session.identity.org_id,
     db_id: db.db_id,
     schema_id,
     object_id,
@@ -408,17 +404,17 @@ async fn old_object_id<B: KvClient>(
   let meta_li = match kind.meta_kind() {
     MetaKind::View => {
       cat
-        .list_view_li(session.identity.tenant_id, db.db_id, schema_id, budget)
+        .list_view_li(session.identity.org_id, db.db_id, schema_id, budget)
         .await
     }
     MetaKind::Trigger => {
       cat
-        .list_trigger_li(session.identity.tenant_id, db.db_id, schema_id, budget)
+        .list_trigger_li(session.identity.org_id, db.db_id, schema_id, budget)
         .await
     }
     _ => {
       cat
-        .list_extension_li(session.identity.tenant_id, db.db_id, schema_id, budget)
+        .list_extension_li(session.identity.org_id, db.db_id, schema_id, budget)
         .await
     }
   }
@@ -457,7 +453,7 @@ async fn drop_one<B: KvClient>(
     MetaKind::View => {
       cat
         .delete_view(
-          session.identity.tenant_id,
+          session.identity.org_id,
           db.db_id,
           schema_id,
           object_id,
@@ -468,7 +464,7 @@ async fn drop_one<B: KvClient>(
     MetaKind::Trigger => {
       cat
         .delete_trigger(
-          session.identity.tenant_id,
+          session.identity.org_id,
           db.db_id,
           schema_id,
           object_id,
@@ -479,7 +475,7 @@ async fn drop_one<B: KvClient>(
     MetaKind::Extension => {
       cat
         .delete_extension(
-          session.identity.tenant_id,
+          session.identity.org_id,
           db.db_id,
           schema_id,
           object_id,
@@ -538,7 +534,7 @@ fn session_definer<B: KvClient>(session: &MariaDbSession<B>) -> String {
 
 /// Refreshes the dictionary snapshot the routine views render from.
 ///
-/// The snapshot covers every routine and trigger of every tenant served by
+/// The snapshot covers every routine and trigger of every org served by
 /// this listener; `INFORMATION_SCHEMA.ROUTINES`, `TRIGGERS` and `PARAMETERS`
 /// clamp it to the caller at render time. Publishing runs after each catalog
 /// mutation on the core that later renders the views, so the read never
@@ -547,16 +543,16 @@ async fn publish_dict<B: KvClient>(session: &MariaDbSession<B>) -> Result<()> {
   let engine = session.engine()?;
   let dir = engine.directory_snapshot();
   let mut row_li = Vec::new();
-  for (tenant_id, db) in dir.database_li() {
+  for (org_id, db) in dir.database_li() {
     let db_name = db.name.as_str().to_owned();
-    let tenant = tenant_id.get();
+    let org = org_id.get();
     for kind in [
       ProgramKind::Procedure,
       ProgramKind::Function,
       ProgramKind::Trigger,
     ] {
-      for program in list_in_db(session, *tenant_id, db, kind).await? {
-        if let Some(row) = program.to_dict(tenant, &db_name) {
+      for program in list_in_db(session, *org_id, db, kind).await? {
+        if let Some(row) = program.to_dict(org, &db_name) {
           row_li.push(row);
         }
       }

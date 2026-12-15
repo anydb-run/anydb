@@ -246,10 +246,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         .await?;
       return Ok(MoveOutcome::Done(false));
     };
-    let dst_meta_key = meta_key(self.tenant_id, dst_phys, dst);
+    let dst_meta_key = meta_key(self.org_id, dst_phys, dst);
     self
       .keyspace
-      .guard_user_key(self.tenant_id, dst_phys, &dst_meta_key)?;
+      .guard_user_key(self.org_id, dst_phys, &dst_meta_key)?;
     let raw = self
       .view_get_raw(&view, vec![dst_meta_key.clone()])
       .await?
@@ -280,7 +280,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       _ => &src_meta,
     };
     let version = self.next_version(&txn, Some(version_anchor)).await?;
-    let source_meta_key = meta_key(self.tenant_id, self.phys_db.get(), src);
+    let source_meta_key = meta_key(self.org_id, self.phys_db.get(), src);
     let mut moved = src_meta.clone();
     moved.version = version;
     let move_hook = MoveHook {

@@ -65,7 +65,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
         .ok_or(Error::Internal("view column count exceeds u32"))?;
       let table = TableSnapshot {
         meta: anydb_catalog::TableMeta {
-          tenant_id: self.ctx.tenant_id,
+          org_id: self.ctx.org_id,
           db_id,
           schema_id,
           table_id: TableId::new(u64::from(view.view_id)),
@@ -145,9 +145,9 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
           .push_node(PlanNode::SysViewScan(Box::new(SysViewScanNode {
             view_id,
             scope: self.role.scope,
-            // A tenant-wide metering view aggregates every database, so
+            // An org-wide metering view aggregates every database, so
             // clamping it to the session database would hide rows.
-            db_filter: (!S::is_tenant_scope_view(view_id)).then_some(self.ctx.db_id),
+            db_filter: (!S::is_org_scope_view(view_id)).then_some(self.ctx.db_id),
             bucket_time_range: None,
             filter: None,
           })))

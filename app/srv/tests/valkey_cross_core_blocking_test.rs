@@ -2,8 +2,8 @@
 //!
 //! Verifies that cores wired via `mesh::ring_li` + `mesh::resolve_wake_mesh` +
 //! `ValkeyWakeMesh::bind_runtime` + `ValkeyServer::with_core_mesh`:
-//! 1. Route blocking queue wakes strictly by `(tenant_id, phys_db, db_epoch)` so
-//!    cross-tenant same-key, same-tenant cross-DB, and `FLUSHDB` generation
+//! 1. Route blocking queue wakes strictly by `(org_id, phys_db, db_epoch)` so
+//!    cross-org same-key, same-org cross-DB, and `FLUSHDB` generation
 //!    switches have zero crosstalk.
 //! 2. Skip same-node `SYS_VALKEY_PUBSUB` CDC echoes while still delivering
 //!    remote-node CDC publications once.
@@ -21,19 +21,17 @@ use std::{
 
 use anydb::{AnyDbConfig, CoreClusterRuntime, RuntimeCdcFeed};
 use anydb_base::{
-  AuthCredential, EngineKind, Error as BaseError, KeyspaceId, Result as BaseResult, RoleId,
-  RoleScope, TenantId, TimeoutCeiling, Tso,
+  AuthCredential, EngineKind, Error as BaseError, KeyspaceId, OrgId, Result as BaseResult, RoleId,
+  RoleScope, TimeoutCeiling, Tso,
 };
 use anydb_kv::{KeyspaceCodec, KvClient};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_net::{CoreServer, ListenerCfg, NetListener, Shutdown};
+use anydb_org::{EnabledEngineSet, EngineAllocation, OrgMeta, OrgRole, OrgSnapshot, TiKvOrgStore};
 use anydb_runtime_mock::{MockCdcFeed, mock_cluster_runtime_with};
 use anydb_srv::server::{
   mesh::{resolve_wake_mesh, ring_li},
   valkey_server,
-};
-use anydb_tenant::{
-  EnabledEngineSet, EngineAllocation, TenantMeta, TenantRole, TenantSnapshot, TiKvTenantStore,
 };
 use anydb_usage::channel_pair;
 use anydb_valkey_server::{
@@ -216,12 +214,12 @@ async fn dial(addr: SocketAddr) -> TestResult<TcpStream> {
     .map_err(io_error)
 }
 
-fn tenant_snapshot(tenant_id: TenantId, name: &str) -> TenantSnapshot {
+fn org_snapshot(org_id: OrgId, name: &str) -> OrgSnapshot {
   let mut enabled = EnabledEngineSet::NONE;
   enabled.insert(EngineKind::Valkey);
-  TenantSnapshot {
-    meta: TenantMeta {
-      tenant_id,
+  OrgSnapshot {
+    meta: OrgMeta {
+      org_id,
       name: name.into(),
       timeout_ceiling: TimeoutCeiling::default(),
       max_conn: 0,
@@ -229,15 +227,15 @@ fn tenant_snapshot(tenant_id: TenantId, name: &str) -> TenantSnapshot {
       enabled_engine_set: enabled,
     },
     commit_ts: Tso::ZERO,
-    allocation_li: vec![EngineAllocation::new(tenant_id, EngineKind::Valkey, 1, 0)],
-    role_li: vec![TenantRole {
+    allocation_li: vec![EngineAllocation::new(org_id, EngineKind::Valkey, 1, 0)],
+    role_li: vec![OrgRole {
       user_id: None,
-      tenant_id,
+      org_id,
       engine: EngineKind::Valkey,
       role_id: RoleId::new(1),
       pg_oid: 10,
       name: "default".into(),
-      scope: RoleScope::TenantAdmin,
+      scope: RoleScope::OrgAdmin,
       allowed_db_id: None,
       can_create_db: false,
       can_create_role: false,
@@ -254,19 +252,19 @@ fn tenant_snapshot(tenant_id: TenantId, name: &str) -> TenantSnapshot {
   }
 }
 
-fn seeded_two_tenant_auth(spec: &WiredCoreSpec<'_>) -> Rc<ValkeyAuthPlane<MockTiKvClient>> {
-  let store = TiKvTenantStore::new(MockTiKvClient::new(
+fn seeded_two_org_auth(spec: &WiredCoreSpec<'_>) -> Rc<ValkeyAuthPlane<MockTiKvClient>> {
+  let store = TiKvOrgStore::new(MockTiKvClient::new(
     spec.cluster.clone(),
     KeyspaceCodec::new(spec.keyspace_id, spec.prefix),
   ));
   let auth = ValkeyAuth::with_tikv_node(16, store, spec.node_id, spec.core_id)
     .expect("valkey auth plane")
-    .with_default_tenant("acme");
+    .with_default_org("acme");
   auth
-    .install_snapshot(tenant_snapshot(TenantId::new(1), "acme"))
+    .install_snapshot(org_snapshot(OrgId::new(1), "acme"))
     .expect("acme snapshot");
   auth
-    .install_snapshot(tenant_snapshot(TenantId::new(2), "globex"))
+    .install_snapshot(org_snapshot(OrgId::new(2), "globex"))
     .expect("globex snapshot");
   Rc::new(auth)
 }
@@ -276,7 +274,7 @@ fn spawn_wired_core(
   wake_mesh: ValkeyWakeMesh,
   stop: &Shutdown,
 ) -> TestResult<WiredCore> {
-  let auth = seeded_two_tenant_auth(spec);
+  let auth = seeded_two_org_auth(spec);
   let backend = ValkeyBackend::from_parts_with_pd(
     MockTiKvClient::new(
       spec.cluster.clone(),
@@ -339,17 +337,17 @@ fn spawn_db_map_cdc(
   });
 }
 
-async fn dial_tenant(addr: SocketAddr, tenant: &str) -> TestResult<(TcpStream, Vec<u8>)> {
+async fn dial_org(addr: SocketAddr, org: &str) -> TestResult<(TcpStream, Vec<u8>)> {
   let mut stream = dial(addr).await?;
   let mut buf = Vec::new();
-  let auth_arg = format!("default@{tenant}");
+  let auth_arg = format!("default@{org}");
   let reply = call_tcp(&mut stream, &mut buf, &[b"AUTH", auth_arg.as_bytes(), b""]).await?;
   assert_eq!(reply, b"+OK\r\n");
   Ok((stream, buf))
 }
 
 #[hio::test]
-async fn cross_core_blocking_isolates_tenant_db_flush_and_skips_dup_cdc() -> TestResult {
+async fn cross_core_blocking_isolates_org_db_flush_and_skips_dup_cdc() -> TestResult {
   let cluster = MockCluster::new();
   let cfg = AnyDbConfig {
     node_id: Some(55),
@@ -521,11 +519,11 @@ async fn cross_core_blocking_isolates_tenant_db_flush_and_skips_dup_cdc() -> Tes
     "disconnecting a subscriber must clear PubSubHub registrations"
   );
 
-  // 2. Cross-tenant same-key isolation: acme blocks on core 0 while globex
+  // 2. Cross-org same-key isolation: acme blocks on core 0 while globex
   //    pushes the same key on core 1; acme must not wake or see globex's item.
-  let (mut acme0, mut acme0_buf) = dial_tenant(core0.addr, "acme").await?;
-  let (mut acme1, mut acme1_buf) = dial_tenant(core1.addr, "acme").await?;
-  let (mut globex1, mut globex1_buf) = dial_tenant(core1.addr, "globex").await?;
+  let (mut acme0, mut acme0_buf) = dial_org(core0.addr, "acme").await?;
+  let (mut acme1, mut acme1_buf) = dial_org(core1.addr, "acme").await?;
+  let (mut globex1, mut globex1_buf) = dial_org(core1.addr, "globex").await?;
 
   send_tcp(&mut acme0, &[b"BLPOP", b"shared:q", b"5"]).await?;
   sleep(Duration::from_millis(30)).await;
@@ -542,7 +540,7 @@ async fn cross_core_blocking_isolates_tenant_db_flush_and_skips_dup_cdc() -> Tes
   assert_eq!(
     core0.backend.blocked_scope_li().len(),
     1,
-    "cross-tenant push must leave acme waiter parked"
+    "cross-org push must leave acme waiter parked"
   );
   assert_eq!(
     call_tcp(
@@ -564,7 +562,7 @@ async fn cross_core_blocking_isolates_tenant_db_flush_and_skips_dup_cdc() -> Tes
     ])
   );
 
-  // 3. Same-tenant cross-DB isolation: DB 2 reader on core 0 vs DB 3 writer on core 1.
+  // 3. Same-org cross-DB isolation: DB 2 reader on core 0 vs DB 3 writer on core 1.
   assert_eq!(
     call_tcp(&mut acme0, &mut acme0_buf, &[b"SELECT", b"2"]).await?,
     b"+OK\r\n"

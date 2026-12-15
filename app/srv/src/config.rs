@@ -112,8 +112,8 @@ fn daemon_arg_li() -> Vec<Arg> {
     text_arg("worker-core-cnt", "number of SQL worker cores"),
     text_arg("pin-cpu-li", "comma separated CPU ids"),
     text_arg(
-      "default-tenant-timeout",
-      "creation-time tenant timeout template in milliseconds (0 = unlimited)",
+      "default-org-timeout",
+      "creation-time org timeout template in milliseconds (0 = unlimited)",
     ),
     text_arg("tls-mode", "disabled, allow or require"),
     text_arg("tls-cert", "server certificate path"),
@@ -245,13 +245,13 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
     .map(parse_cpu_li)
     .transpose()?
     .unwrap_or_default();
-  let tenant_timeout_ms = match text(matches, "default-tenant-timeout") {
-    Some(raw) => Some(parse_u64(&raw, "default-tenant-timeout")?),
-    None => file.default_tenant_timeout,
+  let org_timeout_ms = match text(matches, "default-org-timeout") {
+    Some(raw) => Some(parse_u64(&raw, "default-org-timeout")?),
+    None => file.default_org_timeout,
   };
-  let mut default_tenant_timeout = TimeoutCeiling::default();
-  if let Some(ms) = tenant_timeout_ms {
-    default_tenant_timeout.statement_ms = ms;
+  let mut default_org_timeout = TimeoutCeiling::default();
+  if let Some(ms) = org_timeout_ms {
+    default_org_timeout.statement_ms = ms;
   }
 
   let tls_mode = match text(matches, "tls-mode").or(file.tls_mode) {
@@ -320,7 +320,7 @@ pub fn build_cfg(matches: &ArgMatches, file: FileCfg) -> Result<DaemonCfg> {
     },
     worker_core_cnt,
     pin_cpu_li,
-    default_tenant_timeout,
+    default_org_timeout,
     tls_mode,
     tls_cert,
     tls_key,

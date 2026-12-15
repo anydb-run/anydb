@@ -1,4 +1,4 @@
-//! `REPLICAOF`, `SLAVEOF`, `ROLE` and `INFO replication` tenant isolation.
+//! `REPLICAOF`, `SLAVEOF`, `ROLE` and `INFO replication` org isolation.
 
 mod support;
 use std::{
@@ -13,7 +13,7 @@ use hio_buf::LocalBufMut;
 use hio_sync::AbortSource;
 use support::{
   block_on,
-  snapshot::{MockServer, auth, auth_two_tenant, server},
+  snapshot::{MockServer, auth, auth_two_org, server},
 };
 
 fn session() -> ValkeySession {
@@ -116,7 +116,7 @@ async fn wait_and_waitaof_use_the_shared_outbound_plane() -> io::Result<()> {
 }
 
 #[hio::test]
-async fn role_reports_master_then_slave_for_the_same_tenant() -> io::Result<()> {
+async fn role_reports_master_then_slave_for_the_same_org() -> io::Result<()> {
   let server = support::snapshot::server_from(auth(&[]));
   let mut session = session();
   let addr = upstream_start()?;
@@ -193,8 +193,8 @@ fn role_rejects_trailing_arguments() {
 }
 
 #[hio::test]
-async fn replication_state_is_isolated_per_tenant() -> io::Result<()> {
-  let server = support::snapshot::server_from(auth_two_tenant());
+async fn replication_state_is_isolated_per_org() -> io::Result<()> {
+  let server = support::snapshot::server_from(auth_two_org());
   let mut alice = session();
   let mut bob = session();
   let alice_addr = upstream_start()?;
@@ -240,7 +240,7 @@ async fn replication_state_is_isolated_per_tenant() -> io::Result<()> {
   assert!(out.contains(&bob_port));
   assert!(!out.contains(&alice_port));
 
-  // Clearing one tenant never clears the other link.
+  // Clearing one org never clears the other link.
   assert_eq!(
     run_async(&server, &mut alice, &["REPLICAOF", "NO", "ONE"])
       .await

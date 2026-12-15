@@ -10,7 +10,7 @@
 
 use core::cell::OnceCell;
 
-use anydb_base::{ColId, Datum, HandleKind, IndexId, KeyRange, ScopeId, SqlType, TenantId};
+use anydb_base::{ColId, Datum, HandleKind, IndexId, KeyRange, OrgId, ScopeId, SqlType};
 use anydb_catalog::{FIRST_USER_PHYS_TABLE_ID, IndexKeyAttr, IndexMeta, IndexState};
 use anydb_tuple::{NON_UNIQUE_INDEX_VALUE, decode_i64};
 
@@ -44,8 +44,8 @@ pub struct DecodedIndexEntry {
 /// Everything maintenance needs to know about one index.
 #[derive(Debug, Clone)]
 pub struct IndexSpec {
-  /// Tenant owning the table.
-  pub tenant_id: TenantId,
+  /// Org owning the table.
+  pub org_id: OrgId,
   /// Physical table id, shared (Mode A) or dedicated (Mode B).
   pub phys_table_id: i64,
   /// Mode A isolation scope.
@@ -85,7 +85,7 @@ pub struct IndexSpec {
 
 impl PartialEq for IndexSpec {
   fn eq(&self, other: &Self) -> bool {
-    self.tenant_id == other.tenant_id
+    self.org_id == other.org_id
       && self.phys_table_id == other.phys_table_id
       && self.scope_id == other.scope_id
       && self.handle_kind == other.handle_kind
@@ -107,14 +107,14 @@ impl Eq for IndexSpec {}
 impl IndexSpec {
   /// Builds a plain index with no predicate and no expression.
   pub fn new(
-    tenant_id: TenantId,
+    org_id: OrgId,
     phys_table_id: i64,
     scope_id: Option<ScopeId>,
     index_id: IndexId,
     key_col_li: Vec<ColId>,
   ) -> Self {
     Self {
-      tenant_id,
+      org_id,
       phys_table_id,
       scope_id,
       handle_kind: HandleKind::IntHandle,
@@ -153,7 +153,7 @@ impl IndexSpec {
   /// after restart; until then the flag must be restored by the caller with
   /// [`Self::with_global_partition`] from DDL or the partition directory.
   pub fn from_meta(
-    tenant_id: TenantId,
+    org_id: OrgId,
     phys_table_id: i64,
     scope_id: Option<ScopeId>,
     meta: &IndexMeta,
@@ -170,7 +170,7 @@ impl IndexSpec {
       return Err(Error::InvalidSpec("index has no key columns"));
     }
     let spec = Self {
-      tenant_id,
+      org_id,
       phys_table_id,
       scope_id,
       handle_kind: HandleKind::IntHandle,

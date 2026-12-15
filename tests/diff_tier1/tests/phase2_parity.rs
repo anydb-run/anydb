@@ -27,18 +27,18 @@ async fn new_seed() -> Result<
     Rc<test_support::MockEngine>,
     SessionIdentity,
     AuthLookup,
-    anydb_tenant::TenantMeta,
+    anydb_org::OrgMeta,
     anydb_catalog::DatabaseMeta,
   ),
   TestError,
 > {
   let engine = Rc::new(test_support::mock_engine(&AnyDbConfig::default())?);
-  let (tenant, database, role) = engine
+  let (org, database, role) = engine
     .seed("phase2", "phase2_db", "alice", TimeoutCeiling::default())
     .await?;
-  let lookup = auth_lookup(tenant.clone(), database.clone(), role);
+  let lookup = auth_lookup(org.clone(), database.clone(), role);
   let auth = lookup.identity.clone();
-  Ok((Rc::clone(&engine), auth, lookup, tenant, database))
+  Ok((Rc::clone(&engine), auth, lookup, org, database))
 }
 
 /// Executes one SQL statement and returns its completion tag, column names and text rows.
@@ -222,7 +222,7 @@ fn rls_restrictive_policy_and_security_barrier_leakproof_check() -> TestResult {
   // SQL-level RLS permissive + RESTRICTIVE policy evaluation.
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
-    let (engine, auth, _lookup, tenant, database) = new_seed().await?;
+    let (engine, auth, _lookup, org, database) = new_seed().await?;
     let mut owner_session = test_support::MockSession::new(Rc::clone(&engine), auth);
 
     exec_ok(
@@ -253,14 +253,14 @@ fn rls_restrictive_policy_and_security_barrier_leakproof_check() -> TestResult {
 
     let bob_role = engine
       .create_role(
-        tenant.tenant_id,
+        org.org_id,
         database.db_id,
         "bob",
         RoleScope::DatabaseScoped,
         None,
       )
       .await?;
-    let bob_lookup = auth_lookup(tenant.clone(), database.clone(), bob_role);
+    let bob_lookup = auth_lookup(org.clone(), database.clone(), bob_role);
     let mut bob_session =
       test_support::MockSession::new(Rc::clone(&engine), bob_lookup.identity.clone());
 

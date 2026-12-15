@@ -3,7 +3,7 @@
 use core::num::NonZeroU32;
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, RoleId, SchemaId, SqlType, TableId, TenantId, TierPolicy,
+  ColId, DatabaseId, IndexId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, GeneratedKind, IndexMeta, ReplicaIdentity, TableMeta,
@@ -52,7 +52,7 @@ fn expression_roundtrip_is_stable() {
   roundtrip_expr("lower(name) LIKE 'a%' ESCAPE '!'");
   roundtrip_expr("CAST(a AS numeric(10,2))");
   roundtrip_expr("count(DISTINCT id) FILTER (WHERE id > 0)");
-  roundtrip_expr("sum(amount) OVER (PARTITION BY tenant ORDER BY ts DESC)");
+  roundtrip_expr("sum(amount) OVER (PARTITION BY org ORDER BY ts DESC)");
 }
 
 #[test]
@@ -193,7 +193,7 @@ fn sample_table() -> TableMeta {
   let mut index = IndexMeta::new(IndexId::new(1), "orders_pkey", 16_401, vec![ColId::new(1)]);
   index.unique = true;
   TableMeta {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(1),
     schema_id: SchemaId::new(1),
     table_id: TableId::new(1),

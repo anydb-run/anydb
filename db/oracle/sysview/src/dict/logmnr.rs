@@ -4,16 +4,16 @@
 //! pushed into the shared [`DictCatalog`](super::DictCatalog) snapshot. The
 //! catalog never invents a row: an empty stream renders an empty view.
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 
-/// One decoded LogMiner change row owned by one tenant database.
+/// One decoded LogMiner change row owned by one org database.
 ///
 /// Optional LogMiner cells stay empty strings and render as `NULL`, so the
 /// column contract never depends on placeholder text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DictLogmnrRow {
-  /// Tenant owning the change.
-  pub tenant_id: TenantId,
+  /// Org owning the change.
+  pub org_id: OrgId,
   /// Database owning the change.
   pub db_id: DatabaseId,
   /// System change number of the change row.
@@ -48,7 +48,7 @@ impl DictLogmnrRow {
   /// Builds a change row carrying the required identity cells.
   #[must_use]
   pub fn new(
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     scn: u64,
     commit_scn: u64,
@@ -56,7 +56,7 @@ impl DictLogmnrRow {
     operation_code: i64,
   ) -> Self {
     Self {
-      tenant_id,
+      org_id,
       db_id,
       scn,
       commit_scn,

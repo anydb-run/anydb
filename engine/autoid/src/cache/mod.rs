@@ -1,6 +1,6 @@
 //! Bounded per-core cache of adaptive auto-increment windows.
 //!
-//! Each hot `(tenant, database, sequence)` owns one reserved ID window in
+//! Each hot `(org, database, sequence)` owns one reserved ID window in
 //! memory. A window doubles its step when it drains inside [`AutoIdCfg::ttl_ms`]
 //! and shrinks back when the TTL expires with many rows unused, so a burst costs
 //! O(log step) storage round trips while an idle table keeps its restart gap
@@ -12,7 +12,7 @@
 //! generation fence. A refill that started under an older generation of its key
 //! is dropped on install, so a stale reservation can never move the local cursor
 //! below the authoritative watermark. Fencing one key never burns the
-//! pre-allocated segments of an unrelated tenant.
+//! pre-allocated segments of an unrelated org.
 
 mod state;
 
@@ -424,39 +424,39 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
   /// Drops every column watermark of one logical table.
   pub async fn remove_table_budget(
     &self,
-    tenant_id: u64,
+    org_id: u64,
     db_id: u64,
     table_id: u64,
     budget: TimeoutBudget,
   ) -> Result<()> {
     self
       .store
-      .remove_table(tenant_id, db_id, table_id, budget)
+      .remove_table(org_id, db_id, table_id, budget)
       .await?;
-    self.invalidate_table(tenant_id, db_id, table_id);
+    self.invalidate_table(org_id, db_id, table_id);
     Ok(())
   }
 
-  /// Drops every durable watermark of one `(tenant, database)` pair.
+  /// Drops every durable watermark of one `(org, database)` pair.
   pub async fn remove_db_budget(
     &self,
-    tenant_id: u64,
+    org_id: u64,
     db_id: u64,
     budget: TimeoutBudget,
   ) -> Result<()> {
-    self.store.remove_db(tenant_id, db_id, budget).await?;
+    self.store.remove_db(org_id, db_id, budget).await?;
     let mut state = self.state.borrow_mut();
-    state.fence_where(|key| key.tenant_id == tenant_id && key.db_id == db_id);
-    state.evict_where(|slot| slot.key.tenant_id == tenant_id && slot.key.db_id == db_id);
+    state.fence_where(|key| key.org_id == org_id && key.db_id == db_id);
+    state.evict_where(|slot| slot.key.org_id == org_id && slot.key.db_id == db_id);
     Ok(())
   }
 
-  /// Drops every durable watermark of one tenant.
-  pub async fn remove_tenant_budget(&self, tenant_id: u64, budget: TimeoutBudget) -> Result<()> {
-    self.store.remove_tenant(tenant_id, budget).await?;
+  /// Drops every durable watermark of one org.
+  pub async fn remove_org_budget(&self, org_id: u64, budget: TimeoutBudget) -> Result<()> {
+    self.store.remove_org(org_id, budget).await?;
     let mut state = self.state.borrow_mut();
-    state.fence_where(|key| key.tenant_id == tenant_id);
-    state.evict_where(|slot| slot.key.tenant_id == tenant_id);
+    state.fence_where(|key| key.org_id == org_id);
+    state.evict_where(|slot| slot.key.org_id == org_id);
     Ok(())
   }
 
@@ -495,18 +495,18 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
     state.evict_key(key)
   }
 
-  /// Drops every resident window of one tenant and returns the drop count.
-  pub fn invalidate_tenant(&self, tenant_id: u64) -> usize {
+  /// Drops every resident window of one org and returns the drop count.
+  pub fn invalidate_org(&self, org_id: u64) -> usize {
     let mut state = self.state.borrow_mut();
-    state.fence_where(|key| key.tenant_id == tenant_id);
-    state.evict_where(|slot| slot.key.tenant_id == tenant_id)
+    state.fence_where(|key| key.org_id == org_id);
+    state.evict_where(|slot| slot.key.org_id == org_id)
   }
 
-  /// Drops every resident window of one `(tenant, database)` pair.
-  pub fn invalidate_db(&self, tenant_id: u64, db_id: u64) -> usize {
+  /// Drops every resident window of one `(org, database)` pair.
+  pub fn invalidate_db(&self, org_id: u64, db_id: u64) -> usize {
     let mut state = self.state.borrow_mut();
-    state.fence_where(|key| key.tenant_id == tenant_id && key.db_id == db_id);
-    state.evict_where(|slot| slot.key.tenant_id == tenant_id && slot.key.db_id == db_id)
+    state.fence_where(|key| key.org_id == org_id && key.db_id == db_id);
+    state.evict_where(|slot| slot.key.org_id == org_id && slot.key.db_id == db_id)
   }
 
   /// Drops every resident user-column window of one logical table.
@@ -515,10 +515,10 @@ impl<S: AutoIdStore> BoundedAutoIdCache<S> {
   /// table descriptor, so every window derived from that table must refill
   /// from the durable watermark before serving another row. The table index
   /// keeps this lookup proportional to the windows of one table instead of
-  /// scanning every resident tenant.
-  pub fn invalidate_table(&self, tenant_id: u64, db_id: u64, table_key: u64) -> usize {
+  /// scanning every resident org.
+  pub fn invalidate_table(&self, org_id: u64, db_id: u64, table_key: u64) -> usize {
     let mut state = self.state.borrow_mut();
-    let key_li = state.table_key_li(tenant_id, db_id, table_key);
+    let key_li = state.table_key_li(org_id, db_id, table_key);
     let mut dropped = 0;
     for key in key_li {
       state.fence_in_flight(key);

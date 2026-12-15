@@ -5,8 +5,8 @@ use std::rc::Rc;
 use anydb_base::KeyspaceId;
 use anydb_kv::KeyspaceCodec;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_tenant::TiKvTenantStore;
-use anydb_valkey_server::{NoopWake, ValkeyAuthPlane, ValkeyBackend, ValkeyServer, ValkeyTenantStore};
+use anydb_org::TiKvOrgStore;
+use anydb_valkey_server::{NoopWake, ValkeyAuthPlane, ValkeyBackend, ValkeyOrgStore, ValkeyServer};
 use anydb_valkey_store::{STRING_CHUNK_BYTES, ValkeyKeyspace};
 
 /// Keyspace name every shared fixture adds to its fresh cluster.
@@ -38,10 +38,10 @@ pub fn data_client(cluster: &MockCluster, prefix: &str) -> MockTiKvClient {
   )
 }
 
-/// Builds the tenant control-plane store over `cluster`.
+/// Builds the org control-plane store over `cluster`.
 #[must_use]
-pub fn tenant_store(cluster: &MockCluster, prefix: &str) -> ValkeyTenantStore<MockTiKvClient> {
-  TiKvTenantStore::new(MockTiKvClient::new(
+pub fn org_store(cluster: &MockCluster, prefix: &str) -> ValkeyOrgStore<MockTiKvClient> {
+  TiKvOrgStore::new(MockTiKvClient::new(
     cluster.clone(),
     KeyspaceCodec::new(keyspace_id(cluster), prefix),
   ))

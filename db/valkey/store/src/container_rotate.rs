@@ -1,4 +1,4 @@
-//! Database rotation, tenant-wide flush and keyspace statistics.
+//! Database rotation, org-wide flush and keyspace statistics.
 
 use core::slice;
 
@@ -7,7 +7,7 @@ use anydb_kv::{GcPd, KvClient, KvError, MutationEntry, TiKvTxn};
 
 use crate::{
   DbMapEntry, Error, Result, ValkeyStore, db_dir_decode, db_dir_encode, db_dir_key, db_map_decode,
-  db_map_encode, db_map_key, db_map_tenant_range, decode_meta,
+  db_map_encode, db_map_key, db_map_org_range, decode_meta,
   gc_permit::{GcPermit, GcPermitCtx, UnattachedGcPd},
   gc_stamp::ensure_sync_stamp_finalised,
   hash_meta::hash_all_expired,
@@ -49,7 +49,7 @@ pub struct DbKeyStat {
   pub used_memory: u64,
 }
 
-/// Maximum map rows read by one page while collecting a tenant rotation.
+/// Maximum map rows read by one page while collecting an org rotation.
 const DB_MAP_SCAN_PAGE: u32 = 256;
 
 /// Outcome of one map rotation commit, keeping conflicts retryable.
@@ -118,14 +118,14 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
 
   /// `FLUSHALL`: rotates every registered database in one transaction.
   ///
-  /// The tenant directory is read inside the rotation transaction, so a new
+  /// The org directory is read inside the rotation transaction, so a new
   /// database registered concurrently forces a CAS retry instead of being
   /// skipped. Both logical database zero and the bound database are always
   /// rotated, because database zero never records an identity row. Every old
   /// physical range is queued for one whole-database GC.
   pub async fn flush_all_db(&self) -> Result<Vec<DbRotation>> {
     let mut rotation_li = Vec::new();
-    let begin = db_map_tenant_range(self.tenant_id).0;
+    let begin = db_map_org_range(self.org_id).0;
     for attempt in 0..DB_MAP_CAS_RETRY {
       rotation_li.clear();
       let txn = self.begin_txn().await?;
@@ -148,7 +148,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
           phys: new_phys,
           db_epoch: entry.db_epoch.saturating_add(1),
         };
-        let map_key = db_map_key(self.tenant_id, *logical_db_id);
+        let map_key = db_map_key(self.org_id, *logical_db_id);
         mutation_li.push(MutationEntry::put(&map_key, &db_map_encode(next)));
         self.push_gc_task_db(entry.phys, 0, enqueued_ts, &mut mutation_li)?;
         rotation_li.push(DbRotation {
@@ -157,10 +157,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
           enqueued_ts,
         });
       }
-      // Reading and incrementing the tenant directory epoch makes a concurrent
+      // Reading and incrementing the org directory epoch makes a concurrent
       // first registration of a non-zero database conflict with this rotation.
-      let dir_key = db_dir_key(self.tenant_id);
-      self.keyspace.guard_system_key(self.tenant_id, &dir_key)?;
+      let dir_key = db_dir_key(self.org_id);
+      self.keyspace.guard_system_key(self.org_id, &dir_key)?;
       let dir_raw = txn
         .batch_get(slice::from_ref(&dir_key))
         .await?
@@ -248,8 +248,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   pub async fn db_key_stat(&self) -> Result<DbKeyStat> {
     let view = self.snapshot_view().await?;
     let now = self.now_ms(&view);
-    let end = meta_db_end(self.tenant_id, self.phys_db.get());
-    let mut begin = meta_db_prefix(self.tenant_id, self.phys_db.get());
+    let end = meta_db_end(self.org_id, self.phys_db.get());
+    let mut begin = meta_db_prefix(self.org_id, self.phys_db.get());
     let mut stat = DbKeyStat::default();
     let mut ttl_sum = 0_u128;
     loop {
@@ -288,8 +288,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   /// Rotates one logical database with a bounded CAS retry loop.
   async fn rotate_db(&self) -> Result<DbRotation> {
     let logical_db_id = self.db_id.get();
-    let map_key = db_map_key(self.tenant_id, logical_db_id);
-    self.keyspace.guard_db_map_key(self.tenant_id, &map_key)?;
+    let map_key = db_map_key(self.org_id, logical_db_id);
+    self.keyspace.guard_db_map_key(self.org_id, &map_key)?;
     for attempt in 0..DB_MAP_CAS_RETRY {
       let txn = self.begin_txn().await?;
       let view = View::Txn(&txn);
@@ -337,12 +337,12 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     Ok(new_phys)
   }
 
-  /// Scans every registered map row of one tenant through an open transaction.
+  /// Scans every registered map row of one org through an open transaction.
   async fn scan_db_map(&self, txn: &TiKvTxn<B>, begin: &[u8]) -> Result<Vec<(u64, DbMapEntry)>> {
-    let end = db_map_tenant_range(self.tenant_id).1;
+    let end = db_map_org_range(self.org_id).1;
     self
       .keyspace
-      .guard_system_range(self.tenant_id, SYS_VALKEY_DB_MAP, begin, &end)?;
+      .guard_system_range(self.org_id, SYS_VALKEY_DB_MAP, begin, &end)?;
     let mut cursor = begin.to_vec();
     let mut out = Vec::new();
     loop {
@@ -352,8 +352,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       }
       let page_len = pair_li.len();
       for (key, raw) in pair_li {
-        let (tenant_id, logical_db_id) = parse_db_map_key(&key).ok_or(Error::CorruptMeta)?;
-        if tenant_id != self.tenant_id || raw.len() != DB_MAP_VALUE_LEN {
+        let (org_id, logical_db_id) = parse_db_map_key(&key).ok_or(Error::CorruptMeta)?;
+        if org_id != self.org_id || raw.len() != DB_MAP_VALUE_LEN {
           return Err(Error::CorruptMeta);
         }
         out.push((logical_db_id, db_map_decode(logical_db_id, Some(&raw))?));
@@ -394,7 +394,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         // the commit timestamp before stamping anything behind it.
         self.observe_commit_ts(outcome.commit_ts);
         for &db_id in write_db_li {
-          record_write_commit(self.tenant_id, db_id, outcome.commit_ts);
+          record_write_commit(self.org_id, db_id, outcome.commit_ts);
         }
         let finalised = self
           .finalise_gc_commit_li(&staged_li, outcome.commit_ts)

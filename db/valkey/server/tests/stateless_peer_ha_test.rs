@@ -7,7 +7,7 @@ mod support;
 
 use std::time::Instant;
 
-use anydb_base::{TenantId, Tso};
+use anydb_base::{OrgId, Tso};
 use anydb_catalog::{CancelAuth, CancelReason, CancelSignal, cancel_signal_prefix};
 use anydb_cdc::CdcChange;
 use anydb_engine_spi::{CdcOrigin, ChangeOp};
@@ -497,11 +497,11 @@ async fn cross_node_sparse_flushall() {
   stop_b.trigger();
 }
 
-/// Scans every `SYS_VALKEY_DB_MAP` row of the shared tenant.
+/// Scans every `SYS_VALKEY_DB_MAP` row of the shared org.
 async fn scan_db_map(cluster: &MockCluster) -> Vec<(Vec<u8>, Vec<u8>)> {
   let client = cluster::data_client(cluster, "valkey");
   let ts = client.tso().await.expect("db map tso");
-  let (begin, end) = db_map_range(TenantId::new(1));
+  let (begin, end) = db_map_range(OrgId::new(1));
   let mut cursor = begin;
   let mut out = Vec::new();
   loop {
@@ -533,14 +533,14 @@ async fn scan_db_map(cluster: &MockCluster) -> Vec<(Vec<u8>, Vec<u8>)> {
   out
 }
 
-/// Scans every `SYS_VALKEY_PUBSUB` row of the shared tenant.
+/// Scans every `SYS_VALKEY_PUBSUB` row of the shared org.
 async fn scan_pubsub(cluster: &MockCluster) -> Vec<(Vec<u8>, Vec<u8>)> {
   let client = cluster::data_client(cluster, "valkey");
   let ts = client.tso().await.expect("pubsub tso");
   client
     .scan(ScanReq {
-      begin: pubsub_prefix(TenantId::new(1)),
-      end: pubsub_end(TenantId::new(1)),
+      begin: pubsub_prefix(OrgId::new(1)),
+      end: pubsub_end(OrgId::new(1)),
       limit: 64,
       ts,
       mode: ReadMode::Leader,

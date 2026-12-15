@@ -1,6 +1,6 @@
 //! Backend process-id allocation and the frozen wire field layout.
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_net::{
   CancelHub, CancelRegistry, CancelReq, PID_CORE_CNT, PID_NODE_MASK, PID_SEQ_MASK, encode_pid,
   is_local_pid, is_valid_session_pid, pid_core, pid_is_broadcast, pid_node_id,
@@ -170,7 +170,7 @@ fn cancel_dispatch_wakes_exactly_the_addressed_parked_pid() {
       IdleCancel {
         source: AbortSource::new(),
         secret: CancelSecret::Mac(mac_secret(pid)),
-        tenant_id: TenantId::new(1),
+        org_id: OrgId::new(1),
         db_id: DatabaseId::new(1),
       },
     );

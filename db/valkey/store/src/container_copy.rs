@@ -306,10 +306,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         .await?;
       return Ok(false);
     };
-    let dst_meta_key = meta_key(self.tenant_id, dst_phys, dst);
+    let dst_meta_key = meta_key(self.org_id, dst_phys, dst);
     self
       .keyspace
-      .guard_user_key(self.tenant_id, dst_phys, &dst_meta_key)?;
+      .guard_user_key(self.org_id, dst_phys, &dst_meta_key)?;
     let raw = self
       .view_get_raw(&view, vec![dst_meta_key])
       .await?
@@ -393,10 +393,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       }
       let (mut check_src_li, _) = self.load_meta_view(&commit_view, &[src.to_vec()]).await?;
       let check_src = check_src_li.pop().flatten();
-      let dst_meta_key = meta_key(self.tenant_id, dst_phys, dst);
+      let dst_meta_key = meta_key(self.org_id, dst_phys, dst);
       self
         .keyspace
-        .guard_user_key(self.tenant_id, dst_phys, &dst_meta_key)?;
+        .guard_user_key(self.org_id, dst_phys, &dst_meta_key)?;
       let raw = self
         .view_get_raw(&commit_view, vec![dst_meta_key])
         .await?
@@ -462,7 +462,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
           .push_drop_db(dst_phys, dst, meta, &mut mutation_li)
           .await?;
       }
-      let dst_meta_key = meta_key(self.tenant_id, dst_phys, dst);
+      let dst_meta_key = meta_key(self.org_id, dst_phys, dst);
       mutation_li.push(MutationEntry::put(&dst_meta_key, &encode_meta(&copied)?));
       // Only a commit failure leaves the pre-committed rows unreachable.
       let fence_li = [src_fence, dst_fence];
@@ -508,7 +508,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         .push_drop_db(dst_phys, dst, meta, &mut mutation_li)
         .await?;
     }
-    let dst_meta_key = meta_key(self.tenant_id, dst_phys, dst);
+    let dst_meta_key = meta_key(self.org_id, dst_phys, dst);
     mutation_li.push(MutationEntry::put(&dst_meta_key, &encode_meta(&copied)?));
     // An inline source owns no external rows, so a failed commit leaves
     // nothing to reclaim.
@@ -536,8 +536,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     view: &View<'_, B>,
     logical_db_id: u64,
   ) -> Result<DbMapEntry> {
-    let key = db_map_key(self.tenant_id, logical_db_id);
-    self.keyspace.guard_db_map_key(self.tenant_id, &key)?;
+    let key = db_map_key(self.org_id, logical_db_id);
+    self.keyspace.guard_db_map_key(self.org_id, &key)?;
     let raw = self.view_get_raw(view, vec![key]).await?.pop().flatten();
     db_map_decode(logical_db_id, raw.as_deref())
   }

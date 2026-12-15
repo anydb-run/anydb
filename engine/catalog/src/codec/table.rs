@@ -45,7 +45,7 @@ fn encode_table_body(
   }
   .encode();
   let mut w = wire::Writer::with_capacity(256);
-  w.u64(meta.tenant_id.get());
+  w.u64(meta.org_id.get());
   w.u64(meta.db_id.get());
   w.u64(meta.schema_id.get());
   w.u64(meta.table_id.get());
@@ -327,7 +327,7 @@ fn decode_table_meta_inner(raw: &[u8]) -> Result<(ObjHeader, TableMeta, TableExt
     }
   }
   let mut r = wire::Reader::new(body.ok_or(Error::CorruptValue)?);
-  let tenant_id = TenantId::new(r.u64()?);
+  let org_id = OrgId::new(r.u64()?);
   let db_id = DatabaseId::new(r.u64()?);
   let schema_id = SchemaId::new(r.u64()?);
   let table_id = TableId::new(r.u64()?);
@@ -384,7 +384,7 @@ fn decode_table_meta_inner(raw: &[u8]) -> Result<(ObjHeader, TableMeta, TableExt
     }
   }
   let meta = TableMeta {
-    tenant_id,
+    org_id,
     db_id,
     schema_id,
     table_id,

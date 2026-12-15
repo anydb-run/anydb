@@ -1,4 +1,4 @@
-//! Multi-tenant routing, binary Lua payloads, CAS conflict recovery, and codec validation tests.
+//! Multi-org routing, binary Lua payloads, CAS conflict recovery, and codec validation tests.
 
 mod support;
 
@@ -10,15 +10,14 @@ use std::{
 };
 
 use anydb_base::{
-  AuthCredential, EngineKind, RoleId, RoleScope, TenantId, TimeoutBudget, TimeoutCeiling, Tso,
+  AuthCredential, EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling, Tso,
 };
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_kv::KvError;
 use anydb_kv_mock::MockCluster;
 use anydb_net::{CoreServer, ListenerCfg, NetListener, Shutdown};
-use anydb_tenant::{
-  ConnLeaseScope, EnabledEngineSet, EngineAllocation, TenantMeta, TenantRole, TenantSnapshot,
-  worker_node_id,
+use anydb_org::{
+  ConnLeaseScope, EnabledEngineSet, EngineAllocation, OrgMeta, OrgRole, OrgSnapshot, worker_node_id,
 };
 use anydb_valkey_proto::{Error as RespError, RespDecoder, RespFrame};
 use anydb_valkey_server::{
@@ -89,14 +88,14 @@ async fn call_tcp(
   recv_frame(stream, read_buf).await
 }
 
-fn install_tenant(auth: &MockAuthPlane, tenant_id: u64, name: &str) {
-  let tid = TenantId::new(tenant_id);
+fn install_org(auth: &MockAuthPlane, org_id: u64, name: &str) {
+  let tid = OrgId::new(org_id);
   let mut enabled = EnabledEngineSet::NONE;
   enabled.insert(EngineKind::Valkey);
   auth
-    .install_snapshot(TenantSnapshot {
-      meta: TenantMeta {
-        tenant_id: tid,
+    .install_snapshot(OrgSnapshot {
+      meta: OrgMeta {
+        org_id: tid,
         name: LocalHipStr::from(name.to_owned()),
         timeout_ceiling: TimeoutCeiling::default(),
         max_conn: 0,
@@ -105,14 +104,14 @@ fn install_tenant(auth: &MockAuthPlane, tenant_id: u64, name: &str) {
       },
       commit_ts: Tso::ZERO,
       allocation_li: vec![EngineAllocation::new(tid, EngineKind::Valkey, 1, 0)],
-      role_li: vec![TenantRole {
+      role_li: vec![OrgRole {
         user_id: None,
-        tenant_id: tid,
+        org_id: tid,
         engine: EngineKind::Valkey,
         role_id: RoleId::new(1),
         pg_oid: 10,
         name: LocalHipStr::from("default"),
-        scope: RoleScope::TenantAdmin,
+        scope: RoleScope::OrgAdmin,
         allowed_db_id: None,
         can_create_db: false,
         can_create_role: false,
@@ -127,10 +126,10 @@ fn install_tenant(auth: &MockAuthPlane, tenant_id: u64, name: &str) {
       acl_li: Vec::new(),
       binding_li: Vec::new(),
     })
-    .expect("valid tenant snapshot");
+    .expect("valid org snapshot");
 }
 
-fn spawn_multi_tenant_peer(cluster: &MockCluster, node_id: u64) -> (SocketAddr, Shutdown) {
+fn spawn_multi_org_peer(cluster: &MockCluster, node_id: u64) -> (SocketAddr, Shutdown) {
   let core = current_net_core();
   let listener = NetListener::bind_tcp(core, (Ipv4Addr::LOCALHOST, 0), ListenerCfg::default())
     .expect("bind loopback");
@@ -139,13 +138,13 @@ fn spawn_multi_tenant_peer(cluster: &MockCluster, node_id: u64) -> (SocketAddr, 
 
   let auth = support::snapshot::seeded_auth(
     16,
-    cluster::tenant_store(cluster, "valkey"),
+    cluster::org_store(cluster, "valkey"),
     "default",
     None,
     u32::try_from(node_id).unwrap_or(1),
     0,
   );
-  install_tenant(&auth, 2, "acme");
+  install_org(&auth, 2, "acme");
   let active = ActiveSessionTable::new();
   let server = cluster::attach(cluster, Rc::new(auth), "valkey")
     .with_shared_active_table(Rc::new(active))
@@ -162,10 +161,10 @@ fn spawn_multi_tenant_peer(cluster: &MockCluster, node_id: u64) -> (SocketAddr, 
 }
 
 #[hio::test]
-async fn resolve_login_synced_tenant_suffix_host_and_default_off() {
+async fn resolve_login_synced_org_suffix_host_and_default_off() {
   let cluster = cluster::new_cluster();
-  let (addr_a, stop_a) = spawn_multi_tenant_peer(&cluster, 1);
-  let (addr_b, stop_b) = spawn_multi_tenant_peer(&cluster, 2);
+  let (addr_a, stop_a) = spawn_multi_org_peer(&cluster, 1);
+  let (addr_b, stop_b) = spawn_multi_org_peer(&cluster, 2);
 
   let mut admin_acme = TcpStream::connect(current_net_core(), addr_a)
     .await
@@ -248,13 +247,9 @@ async fn resolve_login_synced_tenant_suffix_host_and_default_off() {
     b"+OK\r\n"
   );
   assert_eq!(
-    call_tcp(
-      &mut peer_alice,
-      &mut alice_buf,
-      &[b"SET", b"tenant:k", b"v"]
-    )
-    .await
-    .expect("alice set"),
+    call_tcp(&mut peer_alice, &mut alice_buf, &[b"SET", b"org:k", b"v"])
+      .await
+      .expect("alice set"),
     b"+OK\r\n"
   );
 
@@ -311,8 +306,8 @@ async fn resolve_login_synced_tenant_suffix_host_and_default_off() {
 #[hio::test]
 async fn binary_safe_lua_library_cross_node() {
   let cluster = cluster::new_cluster();
-  let (addr_a, stop_a) = spawn_multi_tenant_peer(&cluster, 1);
-  let (addr_b, stop_b) = spawn_multi_tenant_peer(&cluster, 2);
+  let (addr_a, stop_a) = spawn_multi_org_peer(&cluster, 1);
+  let (addr_b, stop_b) = spawn_multi_org_peer(&cluster, 2);
 
   let mut node_a = TcpStream::connect(current_net_core(), addr_a)
     .await
@@ -349,8 +344,8 @@ async fn binary_safe_lua_library_cross_node() {
 #[hio::test]
 async fn cas_conflict_retry_and_hard_failure_no_divergence() {
   let cluster = cluster::new_cluster();
-  let (addr_a, stop_a) = spawn_multi_tenant_peer(&cluster, 1);
-  let (addr_b, stop_b) = spawn_multi_tenant_peer(&cluster, 2);
+  let (addr_a, stop_a) = spawn_multi_org_peer(&cluster, 1);
+  let (addr_b, stop_b) = spawn_multi_org_peer(&cluster, 2);
 
   let mut node_a = TcpStream::connect(current_net_core(), addr_a)
     .await
@@ -437,15 +432,15 @@ async fn cas_conflict_retry_and_hard_failure_no_divergence() {
 }
 
 #[test]
-fn meta_codec_rejects_corrupt_trailing_and_max_tenant() {
-  let (start, end) = script_range(TenantId::new(u64::MAX));
-  assert!(start < end, "u64::MAX tenant range must remain non-empty");
+fn meta_codec_rejects_corrupt_trailing_and_max_org() {
+  let (start, end) = script_range(OrgId::new(u64::MAX));
+  assert!(start < end, "u64::MAX org range must remain non-empty");
 
   assert_eq!(decode_epoch(None).expect("absent epoch"), 0);
   assert!(decode_epoch(Some(&[1, 2, 3])).is_err());
 
   let bad_rec = AclUserRecord {
-    tenant_name: LocalHipStr::from("default"),
+    org_name: LocalHipStr::from("default"),
     name: LocalHipStr::from("scram"),
     enabled: true,
     nopass: false,
@@ -456,13 +451,13 @@ fn meta_codec_rejects_corrupt_trailing_and_max_tenant() {
     role_name_li: Vec::new(),
     policy: AclPolicy::default(),
   };
-  assert!(encode_acl_user(TenantId::new(1), &bad_rec).is_err());
+  assert!(encode_acl_user(OrgId::new(1), &bad_rec).is_err());
 
   let mut policy = AclPolicy::default();
   policy.apply_clause(b"~k:*").expect("clause");
   policy.apply_clause(b"+@all").expect("all commands");
   let rec = AclUserRecord {
-    tenant_name: LocalHipStr::from("default"),
+    org_name: LocalHipStr::from("default"),
     name: LocalHipStr::from("u"),
     enabled: true,
     nopass: false,
@@ -473,36 +468,36 @@ fn meta_codec_rejects_corrupt_trailing_and_max_tenant() {
     role_name_li: Vec::new(),
     policy,
   };
-  let encoded = encode_acl_user(TenantId::new(1), &rec).expect("encode acl");
-  let decoded = decode_acl_user(TenantId::new(1), "default", "u", &encoded).expect("decode acl");
+  let encoded = encode_acl_user(OrgId::new(1), &rec).expect("encode acl");
+  let decoded = decode_acl_user(OrgId::new(1), "default", "u", &encoded).expect("decode acl");
   assert!(decoded.policy.allows_command(b"SET"));
   assert!(decoded.policy.allows_key(b"k:1"));
 
   let mut trailing = encoded.clone();
   trailing.push(0);
-  assert!(decode_acl_user(TenantId::new(1), "default", "u", &trailing).is_err());
+  assert!(decode_acl_user(OrgId::new(1), "default", "u", &trailing).is_err());
 
   let truncated = &encoded[..encoded.len() - 1];
-  assert!(decode_acl_user(TenantId::new(1), "default", "u", truncated).is_err());
+  assert!(decode_acl_user(OrgId::new(1), "default", "u", truncated).is_err());
 
   let mut bad_cred = encoded.clone();
   bad_cred[2] = 99;
-  assert!(decode_acl_user(TenantId::new(1), "default", "u", &bad_cred).is_err());
+  assert!(decode_acl_user(OrgId::new(1), "default", "u", &bad_cred).is_err());
 
   let mut bad_ver = encoded;
   // 2 is the live payload version; only an unknown version must be rejected.
   bad_ver[0] = 3;
-  assert!(decode_acl_user(TenantId::new(1), "default", "u", &bad_ver).is_err());
+  assert!(decode_acl_user(OrgId::new(1), "default", "u", &bad_ver).is_err());
 }
 
-/// One credential-free snapshot with an explicit tenant connection cap.
-fn cold_snapshot(max_conn: u32) -> TenantSnapshot {
-  let tenant_id = TenantId::new(21);
+/// One credential-free snapshot with an explicit org connection cap.
+fn cold_snapshot(max_conn: u32) -> OrgSnapshot {
+  let org_id = OrgId::new(21);
   let mut enabled = EnabledEngineSet::NONE;
   enabled.insert(EngineKind::Valkey);
-  TenantSnapshot {
-    meta: TenantMeta {
-      tenant_id,
+  OrgSnapshot {
+    meta: OrgMeta {
+      org_id,
       name: LocalHipStr::from("cold"),
       timeout_ceiling: TimeoutCeiling::default(),
       max_conn,
@@ -510,15 +505,15 @@ fn cold_snapshot(max_conn: u32) -> TenantSnapshot {
       enabled_engine_set: enabled,
     },
     commit_ts: Tso::ZERO,
-    allocation_li: vec![EngineAllocation::new(tenant_id, EngineKind::Valkey, 1, 0)],
-    role_li: vec![TenantRole {
+    allocation_li: vec![EngineAllocation::new(org_id, EngineKind::Valkey, 1, 0)],
+    role_li: vec![OrgRole {
       user_id: None,
-      tenant_id,
+      org_id,
       engine: EngineKind::Valkey,
       role_id: RoleId::new(1),
       pg_oid: 10,
       name: LocalHipStr::from("default"),
-      scope: RoleScope::TenantAdmin,
+      scope: RoleScope::OrgAdmin,
       allowed_db_id: None,
       can_create_db: false,
       can_create_role: false,
@@ -538,12 +533,12 @@ fn cold_snapshot(max_conn: u32) -> TenantSnapshot {
 #[hio::test]
 async fn cold_kv_identity_load_enforces_max_conn_across_nodes() {
   let cluster = cluster::new_cluster();
-  let store = cluster::tenant_store(&cluster, "valkey");
+  let store = cluster::org_store(&cluster, "valkey");
   let snapshot = cold_snapshot(2);
   store
-    .upsert_tenant(&snapshot.meta, TimeoutBudget::empty())
+    .upsert_org(&snapshot.meta, TimeoutBudget::empty())
     .await
-    .expect("persist tenant");
+    .expect("persist org");
   for allocation in &snapshot.allocation_li {
     store
       .ensure_allocation(allocation, TimeoutBudget::empty())
@@ -561,7 +556,7 @@ async fn cold_kv_identity_load_enforces_max_conn_across_nodes() {
   let auth_a = MockAuthPlane::with_tikv_node(8, store.clone(), 11, 0).expect("node a auth");
   let auth_b = MockAuthPlane::with_tikv_node(8, store, 12, 0).expect("node b auth");
   for auth in [&auth_a, &auth_b] {
-    assert_eq!(auth.plane().cached_tenant_cnt(), 0);
+    assert_eq!(auth.plane().cached_org_cnt(), 0);
     assert_eq!(auth.plane().cached_identity_cnt(), 0);
   }
 
@@ -570,10 +565,10 @@ async fn cold_kv_identity_load_enforces_max_conn_across_nodes() {
     engine: EngineKind::Valkey,
     role_name: "default",
     database_name: "0",
-    tenant_hint: Some("cold"),
+    org_hint: Some("cold"),
     sni_host: None,
     is_tls: false,
-    default_tenant: None,
+    default_org: None,
   };
   let lookup_a = auth_a
     .resolve_auth(&req, TimeoutBudget::empty(), &source.token())
@@ -583,17 +578,17 @@ async fn cold_kv_identity_load_enforces_max_conn_across_nodes() {
     .resolve_auth(&req, TimeoutBudget::empty(), &source.token())
     .await
     .expect("cold login on node b");
-  assert_eq!(lookup_a.tenant_id(), TenantId::new(21));
-  assert_eq!(lookup_b.tenant_id(), lookup_a.tenant_id());
+  assert_eq!(lookup_a.org_id(), OrgId::new(21));
+  assert_eq!(lookup_b.org_id(), lookup_a.org_id());
   let scans = cluster.scan_call_cnt();
   for auth in [&auth_a, &auth_b] {
-    assert_eq!(auth.plane().cached_tenant_cnt(), 0);
+    assert_eq!(auth.plane().cached_org_cnt(), 0);
     assert_eq!(auth.plane().cached_identity_cnt(), 1);
     let warm = auth
       .resolve_auth(&req, TimeoutBudget::empty(), &source.token())
       .await
       .expect("warm login");
-    assert_eq!(warm.tenant_id(), lookup_a.tenant_id());
+    assert_eq!(warm.org_id(), lookup_a.org_id());
     assert_eq!(warm.role_id(), lookup_a.role_id());
     assert_eq!(cluster.scan_call_cnt(), scans);
   }
@@ -613,12 +608,12 @@ async fn cold_kv_identity_load_enforces_max_conn_across_nodes() {
       .acquire_conn_lease(&lookup_b, TimeoutBudget::empty(), &source.token())
       .await
       .is_err(),
-    "the tenant cap must be cluster across node slices"
+    "the org cap must be cluster across node slices"
   );
 
   // Each node writes its own `SYS_CONN_LEASE` slice under its own `NodeId`.
-  let scope = ConnLeaseScope::Tenant {
-    tenant_id: TenantId::new(21),
+  let scope = ConnLeaseScope::Org {
+    org_id: OrgId::new(21),
   };
   let slice_a = auth_a.plane().lease_slice(scope).expect("node a slice");
   assert_eq!(slice_a.node_id, worker_node_id(11, 0).expect("node a id"));
@@ -641,7 +636,7 @@ async fn cold_kv_identity_load_enforces_max_conn_across_nodes() {
     .acquire_conn_lease(&lookup_b, TimeoutBudget::empty(), &source.token())
     .await
     .expect("peer reuses the released quota");
-  assert_eq!(lease_b.tenant_id(), TenantId::new(21));
+  assert_eq!(lease_b.org_id(), OrgId::new(21));
   auth_b
     .release_conn_lease(lease_b)
     .await

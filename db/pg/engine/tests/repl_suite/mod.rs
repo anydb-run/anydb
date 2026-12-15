@@ -53,11 +53,11 @@ fn catalog_rows_support_lease_style_compare_and_put() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let engine = support::mock_engine(&AnyDbConfig::default())?;
-    let (tenant, database, _role) = engine
+    let (org, database, _role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
     let mut backend = engine.repl_backend_with::<MockCdcFeed, _>(
-      tenant.tenant_id.get(),
+      org.org_id.get(),
       database.db_id.get(),
       Rc::new(engine.sim_cluster().expect("mock engine")),
     );

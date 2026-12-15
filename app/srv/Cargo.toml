@@ -3,7 +3,7 @@ name = "anydb_srv"
 description = "anydb per-core shared-nothing server daemon"
 keywords = ["database", "postgresql", "server", "daemon", "thread-per-core"]
 categories = ["database", "command-line-utilities"]
-version.workspace = true
+version = "0.1.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -24,14 +24,14 @@ pg = [
   "dep:anydb_pg_server",
   "dep:anydb_plugin",
   "dep:anydb_plugin_spi",
-  "dep:anydb_tenant"
+  "dep:anydb_org"
 ]
-mariadb = ["anydb/mariadb", "dep:anydb_mariadb_server", "dep:anydb_tenant"]
+mariadb = ["anydb/mariadb", "dep:anydb_mariadb_server", "dep:anydb_org"]
 oracle = ["anydb/oracle"]
 valkey = [
   "anydb/valkey",
   "dep:anydb_valkey_server",
-  "dep:anydb_tenant",
+  "dep:anydb_org",
   "dep:anydb_kv"
 ]
 builtin_all = [
@@ -88,7 +88,7 @@ anydb_valkey_server = { workspace = true, optional = true }
 anydb_usage.workspace = true
 anydb_pg_net = { workspace = true, optional = true }
 anydb_pg_server = { workspace = true, optional = true }
-anydb_tenant = { workspace = true, optional = true }
+anydb_org = { workspace = true, optional = true }
 anydb_plugin = { workspace = true, default-features = false, optional = true }
 anydb_plugin_spi = { workspace = true, optional = true }
 log_init = "0.1.40"

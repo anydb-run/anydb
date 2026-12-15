@@ -3,8 +3,8 @@
 use std::{error, rc::Rc};
 
 use anydb_base::{
-  ColId, DatabaseId, LeaseOwnerId, LockStrength, LockWait, NodeId, RoleId, SchemaId, SqlType,
-  TableId, TenantId, TierPolicy, Tso, tso_physical_ms,
+  ColId, DatabaseId, LeaseOwnerId, LockStrength, LockWait, NodeId, OrgId, RoleId, SchemaId,
+  SqlType, TableId, TierPolicy, Tso, tso_physical_ms,
 };
 use anydb_catalog::{
   ColumnMeta, Error as CatalogError, FIRST_USER_OID, NodeLease, ReplicaIdentity, SchemaFence,
@@ -17,14 +17,14 @@ use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-const TENANT_ID: TenantId = TenantId::new(1);
+const ORG_ID: OrgId = OrgId::new(1);
 const DB_ID: DatabaseId = DatabaseId::new(2);
 const SCHEMA_ID: SchemaId = SchemaId::new(3);
 const TABLE_ID: TableId = TableId::new(4);
 
 fn table_meta(table_id: TableId, version: u64) -> TableMeta {
   TableMeta {
-    tenant_id: TENANT_ID,
+    org_id: ORG_ID,
     db_id: DB_ID,
     schema_id: SCHEMA_ID,
     table_id,
@@ -51,7 +51,7 @@ fn table_meta(table_id: TableId, version: u64) -> TableMeta {
 
 fn fence(table_id: TableId, version: u64) -> SchemaFence {
   SchemaFence {
-    tenant_id: TENANT_ID,
+    org_id: ORG_ID,
     db_id: DB_ID,
     schema_id: SCHEMA_ID,
     table_id,
@@ -73,12 +73,7 @@ async fn seed_table(
   version: u64,
 ) -> Result<(), Error> {
   let mut txn = begin(cluster, codec, SqlTxnCfg::new()).await?;
-  let key = obj_key(
-    TENANT_ID.get(),
-    DB_ID.get(),
-    SCHEMA_ID.get(),
-    TABLE_ID.get(),
-  );
+  let key = obj_key(ORG_ID.get(), DB_ID.get(), SCHEMA_ID.get(), TABLE_ID.get());
   txn.put(&key, &table_meta(TABLE_ID, version).encode(0)?)?;
   txn.commit().await?;
   Ok(())

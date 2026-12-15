@@ -76,7 +76,7 @@ static PROC_HEAD_LI: &[PgProcRow] = &[
     's',
     false
   ),
-  p!(11005, "current_tenant", OidMap::NAME, &[], 'f', 's', false),
+  p!(11005, "current_org", OidMap::NAME, &[], 'f', 's', false),
   p!(11006, "pg_backend_pid", OidMap::INT4, &[], 'f', 's', false),
   p!(
     11007,

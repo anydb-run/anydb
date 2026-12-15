@@ -12,7 +12,7 @@ use anydb_autoid::{
   AutoIdCfg, AutoIdErr, AutoIdKey, AutoIdKind, GLOBAL_SHARD_CNT, PHYS_EXTENT_BAND_END,
   PHYS_TABLE_BAND_BASE, SysIdAllocator, bounded_sharded_id, global_split, pool_channel,
 };
-use anydb_base::{EngineKind, TenantId, TimeoutBudget, TimeoutKind};
+use anydb_base::{EngineKind, OrgId, TimeoutBudget, TimeoutKind};
 use anydb_catalog::FIRST_USER_PHYS_TABLE_ID;
 use anydb_kv::KvError;
 use hio::MockRuntime;
@@ -41,7 +41,7 @@ fn drop_database_keeps_every_engine_role_watermark() -> TestResult {
   rt.block_on(async {
     let alloc = allocator()?;
     let budget = TimeoutBudget::empty();
-    let tenant = TenantId::new(9);
+    let org = OrgId::new(9);
     let engine_li = [
       EngineKind::Pg,
       EngineKind::MariaDb,
@@ -49,23 +49,17 @@ fn drop_database_keeps_every_engine_role_watermark() -> TestResult {
       EngineKind::Valkey,
     ];
     for engine in engine_li {
-      assert_eq!(
-        alloc.next_role_id(tenant, engine, 0, budget).await?.get(),
-        1
-      );
-      assert_eq!(
-        alloc.next_role_id(tenant, engine, 0, budget).await?.get(),
-        2
-      );
+      assert_eq!(alloc.next_role_id(org, engine, 0, budget).await?.get(), 1);
+      assert_eq!(alloc.next_role_id(org, engine, 0, budget).await?.get(), 2);
     }
     for db_id in 1..=3 {
-      alloc.remove_db(tenant.get(), db_id, budget).await?;
+      alloc.remove_db(org.get(), db_id, budget).await?;
     }
     // Drop every resident window so the next role allocation must read the
     // durable watermark that `DROP DATABASE` could have erased.
     alloc.clear();
     for engine in engine_li {
-      let after = alloc.next_role_id(tenant, engine, 0, budget).await?.get();
+      let after = alloc.next_role_id(org, engine, 0, budget).await?.get();
       assert!(
         after > 2,
         "DROP DATABASE rewound the {engine:?} role watermark to {after}"
@@ -73,7 +67,7 @@ fn drop_database_keeps_every_engine_role_watermark() -> TestResult {
     }
     let mut obj_seen = Vec::new();
     for engine in engine_li {
-      let key = AutoIdKey::role(tenant.get(), engine);
+      let key = AutoIdKey::role(org.get(), engine);
       assert_eq!(key.db_id(), 0);
       assert_eq!(key.kind(), AutoIdKind::Role.tag());
       assert!(!obj_seen.contains(&key.object_id()));

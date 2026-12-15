@@ -10,13 +10,11 @@ fn routines_round_trip_into_non_public_schema() -> TestResult {
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
       let node_a = Rc::new(support::mock_engine(&cfg)?);
-      let (tenant, db, role) = node_a
+      let (org, db, role) = node_a
         .seed("rout_t", "rout_db", "rout_u", TimeoutCeiling::default())
         .await?;
       let node_b = Rc::new(node_a.clone_core(&cfg)?);
-      let auth = auth_lookup(tenant.clone(), db.clone(), role)
-        .identity
-        .clone();
+      let auth = auth_lookup(org.clone(), db.clone(), role).identity.clone();
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
 
@@ -33,9 +31,9 @@ fn routines_round_trip_into_non_public_schema() -> TestResult {
       )
       .await?;
 
-      node_b.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
+      node_b.mark_db_stale(org.org_id, db.db_id, 0, None);
       node_b
-        .ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
         .await?;
       assert_eq!(
         scalar(&exec(&mut sess_b, "SELECT s1.fn_local(1)").await?),
@@ -61,12 +59,12 @@ fn alter_table_set_schema_moves_policies_and_triggers() -> TestResult {
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
       let node_a = Rc::new(support::mock_engine(&cfg)?);
-      let (tenant, db, role) = node_a
+      let (org, db, role) = node_a
         .seed("move_t", "move_db", "move_u", TimeoutCeiling::default())
         .await?;
       let node_b = Rc::new(node_a.clone_core(&cfg)?);
-      let auth = auth_lookup(tenant.clone(), db.clone(), role).identity.clone();
-      let tenant_id = auth.tenant_id;
+      let auth = auth_lookup(org.clone(), db.clone(), role).identity.clone();
+      let org_id = auth.org_id;
       let db_id = auth.db_id;
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
@@ -92,25 +90,25 @@ fn alter_table_set_schema_moves_policies_and_triggers() -> TestResult {
       exec(&mut sess_a, "ALTER TABLE mv_src SET SCHEMA moved").await?;
       let moved_id = node_a.probe().dir
         .borrow()
-        .schema(tenant_id, db_id, "moved")
+        .schema(org_id, db_id, "moved")
         .expect("moved schema")
         .schema_id;
       assert_eq!(
         node_a.probe().dir
           .borrow()
-          .table_in(tenant_id, db_id, moved_id, "mv_src")
+          .table_in(org_id, db_id, moved_id, "mv_src")
           .expect("moved table")
           .policy_li
           .len(),
         1
       );
 
-      node_b.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
-      node_b.ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty()).await?;
+      node_b.mark_db_stale(org.org_id, db.db_id, 0, None);
+      node_b.ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty()).await?;
       assert_eq!(
         node_b.probe().dir
           .borrow()
-          .table_in(tenant_id, db_id, moved_id, "mv_src")
+          .table_in(org_id, db_id, moved_id, "mv_src")
           .expect("moved table on node_b")
           .policy_li
           .len(),
@@ -138,12 +136,10 @@ fn drop_schema_rejects_public_and_cascades_routines_and_partitions() -> TestResu
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
       let node_a = Rc::new(support::mock_engine(&cfg)?);
-      let (tenant, db, role) = node_a
+      let (org, db, role) = node_a
         .seed("drop_t", "drop_db", "drop_u", TimeoutCeiling::default())
         .await?;
-      let auth = auth_lookup(tenant.clone(), db.clone(), role)
-        .identity
-        .clone();
+      let auth = auth_lookup(org.clone(), db.clone(), role).identity.clone();
       let mut sess = EmbedSqlSession::new(Rc::clone(&node_a), auth);
       let err = try_exec(&mut sess, "DROP SCHEMA public")
         .await
@@ -196,15 +192,15 @@ fn drop_database_evicts_extension_and_routine_state() -> TestResult {
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
       let node = Rc::new(support::mock_engine(&cfg)?);
-      let (tenant, db, role) = node
+      let (org, db, role) = node
         .seed("evict_t", "evict_db", "evict_u", TimeoutCeiling::default())
         .await?;
       let db2 = node
-        .create_database(tenant.tenant_id, "evict_db2", role.role_id)
+        .create_database(org.org_id, "evict_db2", role.role_id)
         .await?;
-      let tid = tenant.tenant_id;
-      let auth1 = auth_lookup(tenant.clone(), db.clone(), role.clone()).identity;
-      let auth2 = auth_lookup(tenant, db2, role).identity;
+      let tid = org.org_id;
+      let auth1 = auth_lookup(org.clone(), db.clone(), role.clone()).identity;
+      let auth2 = auth_lookup(org, db2, role).identity;
       let mut sess1 = EmbedSqlSession::new(Rc::clone(&node), auth1.clone());
       let mut sess2 = EmbedSqlSession::new(Rc::clone(&node), auth2.clone());
 

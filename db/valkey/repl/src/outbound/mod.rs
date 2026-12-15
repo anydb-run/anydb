@@ -6,7 +6,7 @@ mod snapshot;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use anydb_base::{DatabaseId, EngineKind, TenantId};
+use anydb_base::{DatabaseId, EngineKind, OrgId};
 use anydb_engine_spi::{ChangeOp, LogicalBatch, LogicalMutation};
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_store::{
@@ -55,8 +55,8 @@ const ONE_TOKEN: &[u8] = b"1";
 /// Configuration of one outbound CDC projector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutboundCfg {
-  /// Tenant exported by the stream.
-  pub tenant_id: TenantId,
+  /// Org exported by the stream.
+  pub org_id: OrgId,
   /// Logical database reported to the replica by `SELECT`.
   pub db_id: DatabaseId,
   /// Physical database whose rows the stream exports.
@@ -70,13 +70,13 @@ impl OutboundCfg {
   #[inline]
   #[must_use]
   pub const fn new(
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     phys_db: PhysDb,
     version: RespVersion,
   ) -> Self {
     Self {
-      tenant_id,
+      org_id,
       db_id,
       phys_db,
       version,
@@ -107,7 +107,7 @@ type ChunkRowMap<'a> = BTreeMap<u64, ChunkRowLi<'a>>;
 ///
 /// Metadata rows become `DEL` plus the inline body of the container; versioned
 /// sub-rows resolve their user key through metadata seen earlier in this
-/// stream or in the current batch. Rows from another tenant, another database,
+/// stream or in the current batch. Rows from another org, another database,
 /// another engine or a replica origin are dropped before they reach the wire.
 #[derive(Debug, Clone)]
 pub struct ValkeyCdcEncoder {
@@ -123,7 +123,7 @@ pub struct ValkeyCdcEncoder {
 }
 
 impl ValkeyCdcEncoder {
-  /// Builds a projector bound to one tenant and database.
+  /// Builds a projector bound to one org and database.
   #[must_use]
   pub fn new(cfg: OutboundCfg) -> Self {
     Self {
@@ -154,7 +154,7 @@ impl ValkeyCdcEncoder {
   /// Projects one ordered batch.
   ///
   /// Returns `None` when the batch belongs to another engine or contributes no
-  /// command after tenant filtering.
+  /// command after org filtering.
   ///
   /// # Errors
   ///
@@ -459,7 +459,7 @@ impl ValkeyCdcEncoder {
   fn user_meta_key<'a>(&self, key: &'a [u8]) -> Option<&'a [u8]> {
     let parsed = parse_meta_key(key)?;
     self
-      .in_scope(parsed.tenant_id, parsed.phys_db)
+      .in_scope(parsed.org_id, parsed.phys_db)
       .then_some(parsed.key)
   }
 
@@ -467,13 +467,13 @@ impl ValkeyCdcEncoder {
   fn user_version_key<'a>(&self, key: &'a [u8]) -> Option<PhysicalVersionKey<'a>> {
     let parsed = parse_version_key(key)?;
     self
-      .in_scope(parsed.tenant_id, parsed.phys_db)
+      .in_scope(parsed.org_id, parsed.phys_db)
       .then_some(parsed)
   }
 
-  /// Whether one decoded row belongs to the exported tenant and database.
-  fn in_scope(&self, tenant_id: TenantId, phys_db: PhysDb) -> bool {
-    tenant_id == self.cfg.tenant_id && phys_db == self.cfg.phys_db
+  /// Whether one decoded row belongs to the exported org and database.
+  fn in_scope(&self, org_id: OrgId, phys_db: PhysDb) -> bool {
+    org_id == self.cfg.org_id && phys_db == self.cfg.phys_db
   }
 }
 

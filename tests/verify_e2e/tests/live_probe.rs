@@ -24,7 +24,7 @@ use std::{
   time::Duration,
 };
 
-use anydb::{AnyDbConfig, PgTenantAuth};
+use anydb::{AnyDbConfig, PgOrgAuth};
 use anydb_base::{EngineKind, TimeoutBudget, TimeoutCeiling};
 use anydb_kv_mock::MockCluster;
 use anydb_net::{Shutdown, TlsMode};
@@ -53,15 +53,15 @@ const HOST_PROC_TIMEOUT: Duration = Duration::from_secs(5);
 async fn probe_engine() -> Result<(Rc<support::MockEngine>, MockCluster), VerifyError> {
   let (engine, cluster) = support::engine_parts(&AnyDbConfig::default())?;
   let engine = Rc::new(engine);
-  let (tenant, _database, role) = engine
+  let (org, _database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
   let secret = ServerSecret::from_password(PASSWORD.as_bytes(), SALT, 4_096)
     .map_err(|err| message(err.to_string()))?;
   let mut role = engine
-    .tenant_store()?
+    .org_store()?
     .get_role(
-      tenant.tenant_id,
+      org.org_id,
       EngineKind::Pg,
       role.role_id,
       TimeoutBudget::empty(),
@@ -394,11 +394,11 @@ fn real_psql_runs_the_pg19_wire_smoke_over_loopback() -> Result<(), VerifyError>
   let runtime = Runtime::new().map_err(|err| message(err.to_string()))?;
   runtime.block_on(async {
     let (engine, cluster) = probe_engine().await?;
-    let auth = PgTenantAuth::new(Rc::clone(&engine), 0, Some("acme"))
+    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some("acme"))
       .map_err(|err| message(err.to_string()))?;
     let cfg = ServerCfg {
       tls_mode: TlsMode::Disabled,
-      default_tenant: Some("acme".into()),
+      default_org: Some("acme".into()),
       ..ServerCfg::default()
     };
     let listener = Listener::bind_tcp(

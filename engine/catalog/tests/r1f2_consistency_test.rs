@@ -3,7 +3,7 @@
 use std::error;
 
 use anydb_base::{
-  ColId, DatabaseId, RoleId, SchemaId, SqlType, TableId, TenantId, TierPolicy, TimeoutBudget,
+  ColId, DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy, TimeoutBudget,
   TimeoutCeiling,
 };
 use anydb_catalog::{
@@ -15,14 +15,14 @@ use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-const TENANT: TenantId = TenantId::new(1);
+const ORG: OrgId = OrgId::new(1);
 const DB: DatabaseId = DatabaseId::new(2);
 const SCHEMA: SchemaId = SchemaId::new(3);
 const TABLE: TableId = TableId::new(4);
 
 fn table_meta(name: &str) -> TableMeta {
   TableMeta {
-    tenant_id: TENANT,
+    org_id: ORG,
     db_id: DB,
     schema_id: SCHEMA,
     table_id: TABLE,
@@ -50,7 +50,7 @@ fn table_meta(name: &str) -> TableMeta {
 async fn seed_schema(catalog: &Catalog<MockTiKvClient>, budget: TimeoutBudget) -> TestResult {
   catalog
     .register_database(
-      TENANT,
+      ORG,
       &DatabaseMeta {
         pg_oid: FIRST_USER_OID,
         db_id: DB,
@@ -73,7 +73,7 @@ async fn seed_schema(catalog: &Catalog<MockTiKvClient>, budget: TimeoutBudget) -
   catalog
     .put_schema(
       &MetaObject {
-        tenant_id: TENANT,
+        org_id: ORG,
         db_id: DB,
         schema_id: SCHEMA,
         object_id: SCHEMA.get(),
@@ -103,25 +103,25 @@ fn delete_schema_evicts_resident_tables_and_name_hints() -> TestResult {
       .register_table_with_ext(&table_meta("orders"), 1, &TableExtList::default(), budget)
       .await?;
 
-    let key = TableKey::new(TENANT, DB, SCHEMA, TABLE);
+    let key = TableKey::new(ORG, DB, SCHEMA, TABLE);
     assert!(
       catalog
-        .get_table_rc(TENANT, DB, SCHEMA, TABLE, budget)
+        .get_table_rc(ORG, DB, SCHEMA, TABLE, budget)
         .await?
         .is_some()
     );
     catalog
       .cache()
-      .name_remember(TENANT.get(), DB.get(), SCHEMA.get(), "orders", TABLE);
+      .name_remember(ORG.get(), DB.get(), SCHEMA.get(), "orders", TABLE);
     assert!(catalog.cache().get(key).is_some());
     assert_eq!(
       catalog
         .cache()
-        .name_lookup(TENANT.get(), DB.get(), SCHEMA.get(), "orders"),
+        .name_lookup(ORG.get(), DB.get(), SCHEMA.get(), "orders"),
       Some(Some(TABLE))
     );
 
-    catalog.delete_schema(TENANT, DB, SCHEMA, budget).await?;
+    catalog.delete_schema(ORG, DB, SCHEMA, budget).await?;
 
     assert!(
       catalog.cache().get(key).is_none(),
@@ -130,7 +130,7 @@ fn delete_schema_evicts_resident_tables_and_name_hints() -> TestResult {
     assert_eq!(
       catalog
         .cache()
-        .name_lookup(TENANT.get(), DB.get(), SCHEMA.get(), "orders"),
+        .name_lookup(ORG.get(), DB.get(), SCHEMA.get(), "orders"),
       None,
       "a dropped schema must not keep a name hint"
     );
@@ -153,11 +153,11 @@ fn table_write_forgets_a_negative_name_hint() -> TestResult {
 
     catalog
       .cache()
-      .name_remember_absent(TENANT.get(), DB.get(), SCHEMA.get(), "orders");
+      .name_remember_absent(ORG.get(), DB.get(), SCHEMA.get(), "orders");
     assert_eq!(
       catalog
         .cache()
-        .name_lookup(TENANT.get(), DB.get(), SCHEMA.get(), "orders"),
+        .name_lookup(ORG.get(), DB.get(), SCHEMA.get(), "orders"),
       Some(None)
     );
     let generation = catalog.cache().name_generation();
@@ -169,7 +169,7 @@ fn table_write_forgets_a_negative_name_hint() -> TestResult {
     assert_eq!(
       catalog
         .cache()
-        .name_lookup(TENANT.get(), DB.get(), SCHEMA.get(), "orders"),
+        .name_lookup(ORG.get(), DB.get(), SCHEMA.get(), "orders"),
       None,
       "a created table must clear the negative name hint it contradicts"
     );

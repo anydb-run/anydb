@@ -6,15 +6,15 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{DatabaseId, EngineKind, KeyspaceId, RoleId, RoleScope, TenantId, TimeoutCeiling};
+use anydb_base::{DatabaseId, EngineKind, KeyspaceId, OrgId, RoleId, RoleScope, TimeoutCeiling};
 use anydb_engine_spi::SessionIdentity;
 use anydb_kv::KeyspaceCodec;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_mariadb_server::{
-  MariaDbAuthPlane, MariaDbServer, MariaDbSession, MariaDbTenantStore, engine::MariaDbEngine,
+  MariaDbAuthPlane, MariaDbOrgStore, MariaDbServer, MariaDbSession, engine::MariaDbEngine,
   execute_sql,
 };
-use anydb_tenant::TiKvTenantStore;
+use anydb_org::TiKvOrgStore;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 use hipstr::LocalHipStr;
@@ -26,17 +26,17 @@ fn identity() -> SessionIdentity {
   SessionIdentity {
     user_id: None,
     engine: EngineKind::MariaDb,
-    tenant_id: TenantId::new(1),
-    tenant_name: LocalHipStr::from("acme"),
+    org_id: OrgId::new(1),
+    org_name: LocalHipStr::from("acme"),
     db_id: DatabaseId::new(1),
     db_name: LocalHipStr::from("appdb"),
     role_id: RoleId::new(7),
     role_name: LocalHipStr::from("root"),
-    scope: RoleScope::TenantAdmin,
+    scope: RoleScope::OrgAdmin,
     is_superuser: true,
     can_replicate: false,
     require_tls: false,
-    tenant_ceiling: TimeoutCeiling::default(),
+    org_ceiling: TimeoutCeiling::default(),
     db_ceiling: TimeoutCeiling::default(),
     role_ceiling: TimeoutCeiling::default(),
   }
@@ -53,15 +53,14 @@ fn static_generic_engine_runs_ddl_and_dml() -> TestResult {
     let catalog_client = MockTiKvClient::new(cluster.clone(), codec.clone());
     let auto_client = MockTiKvClient::new(cluster.clone(), codec.clone());
     let sys_client = MockTiKvClient::new(cluster.clone(), codec.clone());
-    let sys_store: MariaDbTenantStore<MockTiKvClient> = TiKvTenantStore::new(sys_client);
+    let sys_store: MariaDbOrgStore<MockTiKvClient> = TiKvOrgStore::new(sys_client);
     let engine: MariaDbEngine<MockTiKvClient> =
       MariaDbEngine::try_from_backend(catalog_client, auto_client, sys_store)
         .expect("static generic engine");
 
-    let tenant_store: MariaDbTenantStore<MockTiKvClient> =
-      TiKvTenantStore::new(MockTiKvClient::new(cluster, codec));
-    let auth =
-      MariaDbAuthPlane::with_tikv_node(4, tenant_store, 1, 0).expect("static generic auth");
+    let org_store: MariaDbOrgStore<MockTiKvClient> =
+      TiKvOrgStore::new(MockTiKvClient::new(cluster, codec));
+    let auth = MariaDbAuthPlane::with_tikv_node(4, org_store, 1, 0).expect("static generic auth");
     let engine = Rc::new(engine);
     let server: MariaDbServer<MockTiKvClient> =
       MariaDbServer::from_shared(Rc::new(auth)).with_engine(Rc::clone(&engine));

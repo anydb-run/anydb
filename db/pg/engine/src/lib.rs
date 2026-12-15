@@ -1,7 +1,7 @@
 //! PostgreSQL 19 embedded engine.
 //!
 //! The crate owns the PostgreSQL-specific half of an in-process server:
-//! catalog persistence, tenant catalogs, sessions, DDL and DML, routines, tier-2
+//! catalog persistence, org catalogs, sessions, DDL and DML, routines, tier-2
 //! state, logical replication and the plugin extension host. The protocol
 //! server (`anydb_pg_server`) drives it through the static
 //! `anydb_engine_spi` contracts, and the protocol-neutral handles come from
@@ -31,8 +31,8 @@ pub mod repl_sub;
 pub mod sql;
 pub mod tier2;
 
-pub use auth::{EmbedTenantPlane, PgTenantAuth, auth_diag, session_identity};
-pub use engine::{EngineCtx, RuntimeInvalidation, TenantCatalog};
+pub use auth::{EmbedOrgPlane, PgOrgAuth, auth_diag, session_identity};
+pub use engine::{EngineCtx, OrgCatalog, RuntimeInvalidation};
 pub use instance::{
   AnyDbBuilder, AnyDbInstance, CoreBoot, CoreRole, CoreSpec, SessionHandle, TopologyRuntime,
   WorkerReq, own_output, run_topology, run_topology_with_boot, run_topology_with_plugin_set,

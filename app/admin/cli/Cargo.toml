@@ -2,8 +2,8 @@
 name = "anydb-admin"
 version = "0.1.0"
 edition = "2024"
-description = "Manage AnyDB tenant CPU groups and inspect database usage"
-keywords = ["anydb", "valkey", "tenant", "cli"]
+description = "Manage AnyDB organization CPU groups and inspect database usage"
+keywords = ["anydb", "valkey", "org", "cli"]
 license = "MulanPSL-2.0"
 repository = "https://atomgit.com/anydb/anydb"
 

@@ -71,7 +71,7 @@ fn over_limit_slice_reports_instead_of_dropping_the_field() {
 #[test]
 fn overlay_round_trip_without_crossing_field() {
   for idx in 0..4_096_u32 {
-    let name = format!("tenant-{idx}");
+    let name = format!("org-{idx}");
     let overlay = OverlayWriter::new()
       .u32(idx)
       .str(&name)

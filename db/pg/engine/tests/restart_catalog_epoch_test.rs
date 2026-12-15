@@ -11,7 +11,7 @@ mod support;
 use std::{rc::Rc, str, time::Instant};
 
 use anydb_base::{
-  ColId, DatabaseId, SchemaId, SqlType, TableId, TenantId, TimeoutBudget, TimeoutCeiling,
+  ColId, DatabaseId, OrgId, SchemaId, SqlType, TableId, TimeoutBudget, TimeoutCeiling,
 };
 use anydb_catalog::{ColumnMeta, ObjHeader, TableExtList, obj_key};
 use anydb_kv::{GetReq, KvClient, ReadMode};
@@ -63,7 +63,7 @@ async fn query_one(
 
 fn table_id(
   engine: &EngineCtx<MockTiKvClient>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   name: &str,
 ) -> Result<TableId, String> {
@@ -71,14 +71,14 @@ fn table_id(
     .probe()
     .dir
     .borrow()
-    .table(tenant_id, db_id, name)
+    .table(org_id, db_id, name)
     .map(|table| table.meta.table_id)
     .ok_or_else(|| format!("{name} is not resident"))
 }
 
 fn schema_of(
   engine: &EngineCtx<MockTiKvClient>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   name: &str,
 ) -> Result<SchemaId, String> {
@@ -86,7 +86,7 @@ fn schema_of(
     .probe()
     .dir
     .borrow()
-    .schema(tenant_id, db_id, name)
+    .schema(org_id, db_id, name)
     .map(|schema| schema.schema_id)
     .ok_or_else(|| format!("schema {name} is not resident"))
 }
@@ -94,7 +94,7 @@ fn schema_of(
 /// Epoch stored in the live `events` descriptor header.
 async fn persisted_epoch(
   engine: &EngineCtx<MockTiKvClient>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   schema_id: SchemaId,
   table_id: TableId,
@@ -104,7 +104,7 @@ async fn persisted_epoch(
   let raw = backend
     .get(GetReq {
       key_li: vec![obj_key(
-        tenant_id.get(),
+        org_id.get(),
         db_id.get(),
         schema_id.get(),
         table_id.get(),
@@ -133,12 +133,12 @@ fn restarted_core_continues_the_persisted_catalog_epoch() -> TestResult {
   rt.block_on(async {
     let cfg = AnyDbConfig::default();
     let engine = Rc::new(support::mock_engine(&cfg).map_err(|err| err.to_string())?);
-    let (tenant, db, role) = engine
+    let (org, db, role) = engine
       .seed("epoch_t", "epoch_db", "admin", TimeoutCeiling::default())
       .await
       .map_err(|err| err.to_string())?;
     let owner = role.role_id;
-    let identity = auth_lookup(tenant.clone(), db.clone(), role).identity;
+    let identity = auth_lookup(org.clone(), db.clone(), role).identity;
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), identity.clone());
 
     exec_all(
@@ -160,19 +160,18 @@ fn restarted_core_continues_the_persisted_catalog_epoch() -> TestResult {
       .probe()
       .dir
       .borrow()
-      .table(tenant.tenant_id, db.db_id, "events")
+      .table(org.org_id, db.db_id, "events")
       .map(|table| table.meta.schema_id)
       .ok_or_else(|| String::from("events is not resident"))?;
-    let events_id = table_id(&engine, tenant.tenant_id, db.db_id, "events")?;
-    let epoch_before =
-      persisted_epoch(&engine, tenant.tenant_id, db.db_id, schema_id, events_id).await?;
-    let local_before = engine.db_epoch(tenant.tenant_id, db.db_id);
+    let events_id = table_id(&engine, org.org_id, db.db_id, "events")?;
+    let epoch_before = persisted_epoch(&engine, org.org_id, db.db_id, schema_id, events_id).await?;
+    let local_before = engine.db_epoch(org.org_id, db.db_id);
     assert!(local_before > epoch_before);
 
     // A new node over the same storage starts with no in-memory catalog state,
     // exactly like a restarted process.
     let restarted = Rc::new(engine.clone_node(&cfg).map_err(|err| err.to_string())?);
-    assert_eq!(restarted.db_epoch(tenant.tenant_id, db.db_id), 0);
+    assert_eq!(restarted.db_epoch(org.org_id, db.db_id), 0);
 
     let mut cold = EmbedSqlSession::new(Rc::clone(&restarted), identity);
     exec_all(
@@ -202,27 +201,27 @@ fn restarted_core_continues_the_persisted_catalog_epoch() -> TestResult {
     );
 
     let epoch_after =
-      persisted_epoch(&restarted, tenant.tenant_id, db.db_id, schema_id, events_id).await?;
+      persisted_epoch(&restarted, org.org_id, db.db_id, schema_id, events_id).await?;
     assert!(
       epoch_after >= epoch_before,
       "restart rewrote the descriptor with a regressed epoch: {epoch_after} < {epoch_before}"
     );
     assert!(
-      restarted.db_epoch(tenant.tenant_id, db.db_id) >= epoch_before,
+      restarted.db_epoch(org.org_id, db.db_id) >= epoch_before,
       "a cold core must seed its epoch from the persisted catalog"
     );
 
     // The peer advances the persisted epoch of two descriptors without bumping
     // their versions. The old core still holds its pre-invalidation copies, so
     // both migration paths must adopt the persisted floor instead of regressing.
-    let peer_epoch = restarted.db_epoch(tenant.tenant_id, db.db_id);
-    let public_schema = schema_of(&engine, tenant.tenant_id, db.db_id, "public")?;
-    let movable_id = table_id(&engine, tenant.tenant_id, db.db_id, "movable")?;
+    let peer_epoch = restarted.db_epoch(org.org_id, db.db_id);
+    let public_schema = schema_of(&engine, org.org_id, db.db_id, "public")?;
+    let movable_id = table_id(&engine, org.org_id, db.db_id, "movable")?;
     let movable_meta = restarted
       .probe()
       .dir
       .borrow()
-      .table_by_id(tenant.tenant_id, db.db_id, movable_id)
+      .table_by_id(org.org_id, db.db_id, movable_id)
       .map(|table| table.meta.clone())
       .ok_or_else(|| String::from("movable is not resident on the peer"))?;
     restarted
@@ -240,7 +239,7 @@ fn restarted_core_continues_the_persisted_catalog_epoch() -> TestResult {
       .probe()
       .dir
       .borrow()
-      .view_in(tenant.tenant_id, db.db_id, public_schema, "mv_keep")
+      .view_in(org.org_id, db.db_id, public_schema, "mv_keep")
       .cloned()
       .ok_or_else(|| String::from("mv_keep is not resident"))?;
     let backing_id = view
@@ -250,7 +249,7 @@ fn restarted_core_continues_the_persisted_catalog_epoch() -> TestResult {
       .probe()
       .dir
       .borrow()
-      .table_by_id(tenant.tenant_id, db.db_id, backing_id)
+      .table_by_id(org.org_id, db.db_id, backing_id)
       .map(|table| table.meta.clone())
       .ok_or_else(|| String::from("mv_keep backing table is not resident on the peer"))?;
     restarted
@@ -274,34 +273,22 @@ fn restarted_core_continues_the_persisted_catalog_epoch() -> TestResult {
     )
     .await?;
 
-    let archive_schema = schema_of(&engine, tenant.tenant_id, db.db_id, "archive_v1")?;
-    let moved_epoch = persisted_epoch(
-      &engine,
-      tenant.tenant_id,
-      db.db_id,
-      archive_schema,
-      movable_id,
-    )
-    .await?;
+    let archive_schema = schema_of(&engine, org.org_id, db.db_id, "archive_v1")?;
+    let moved_epoch =
+      persisted_epoch(&engine, org.org_id, db.db_id, archive_schema, movable_id).await?;
     assert!(
       moved_epoch >= peer_epoch,
       "SET SCHEMA regressed the persisted epoch: {moved_epoch} < {peer_epoch}"
     );
-    let backing_epoch = persisted_epoch(
-      &engine,
-      tenant.tenant_id,
-      db.db_id,
-      public_schema,
-      backing_id,
-    )
-    .await?;
+    let backing_epoch =
+      persisted_epoch(&engine, org.org_id, db.db_id, public_schema, backing_id).await?;
     assert!(
       backing_epoch >= peer_epoch,
       "a materialized-view swap regressed the persisted epoch: {backing_epoch} < {peer_epoch}"
     );
-    let after_id = table_id(&engine, tenant.tenant_id, db.db_id, "after_refresh")?;
+    let after_id = table_id(&engine, org.org_id, db.db_id, "after_refresh")?;
     let after_epoch =
-      persisted_epoch(&engine, tenant.tenant_id, db.db_id, public_schema, after_id).await?;
+      persisted_epoch(&engine, org.org_id, db.db_id, public_schema, after_id).await?;
     assert!(
       after_epoch >= peer_epoch,
       "a rewrite after a peer epoch advance regressed: {after_epoch} < {peer_epoch}"
@@ -310,11 +297,11 @@ fn restarted_core_continues_the_persisted_catalog_epoch() -> TestResult {
     // A core that never loaded the database still publishes epoch one on its
     // first descriptor: zero is reserved for a deleted table.
     let empty = Rc::new(engine.clone_node(&cfg).map_err(|err| err.to_string())?);
-    assert!(!empty.db_loaded(tenant.tenant_id, db.db_id));
-    assert_eq!(empty.db_epoch(tenant.tenant_id, db.db_id), 0);
+    assert!(!empty.db_loaded(org.org_id, db.db_id));
+    assert_eq!(empty.db_epoch(org.org_id, db.db_id), 0);
     let cold_empty = empty
       .create_table(
-        tenant.tenant_id,
+        org.org_id,
         db.db_id,
         CreateTableSpec {
           schema_id: public_schema,
@@ -331,7 +318,7 @@ fn restarted_core_continues_the_persisted_catalog_epoch() -> TestResult {
       .map_err(|err| err.to_string())?;
     let cold_epoch = persisted_epoch(
       &empty,
-      tenant.tenant_id,
+      org.org_id,
       db.db_id,
       public_schema,
       cold_empty.table_id,

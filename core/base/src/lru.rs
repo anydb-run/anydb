@@ -4,7 +4,7 @@
 //! slot table stores the key exactly once next to its value and intrusive
 //! recency links. Insert, hit and eviction are O(1) and nothing allocates once
 //! the capacity is reached. A borrow-only lookup never clones the key, so the
-//! map serves per-core catalog, plan and tenant caches.
+//! map serves per-core catalog, plan and org caches.
 //!
 //! The map is single-owner and uses `Rc<RefCell<_>>` so a reclaim hook can
 //! trim an idle cache while the owner still borrows it as `&self`.

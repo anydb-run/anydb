@@ -5,7 +5,7 @@
 //! ownership chain instead of inheriting table grants.
 
 use anydb_base::{
-  AuthCredential, DatabaseId, EngineKind, OwnedDatum, RoleId, RoleScope, TenantId, TimeoutCeiling,
+  AuthCredential, DatabaseId, EngineKind, OrgId, OwnedDatum, RoleId, RoleScope, TimeoutCeiling,
 };
 use anydb_pg_binder::SchemaSnapshotExt;
 use anydb_plan::SchemaSnapshot;
@@ -18,10 +18,10 @@ const DDL: &str = "
 
 /// Database owner (role 1, schema `public` owner), the session role and a
 /// role confined to the database by its boundary grant.
-fn role(role_id: u64, name: &str, allowed_db_id: Option<DatabaseId>) -> anydb_tenant::TenantRole {
-  anydb_tenant::TenantRole {
+fn role(role_id: u64, name: &str, allowed_db_id: Option<DatabaseId>) -> anydb_org::OrgRole {
+  anydb_org::OrgRole {
     user_id: None,
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     role_id: RoleId::new(role_id),
     pg_oid: 1_000 + u32::try_from(role_id).unwrap_or(0),
     name: name.into(),
@@ -40,7 +40,7 @@ fn role(role_id: u64, name: &str, allowed_db_id: Option<DatabaseId>) -> anydb_te
   }
 }
 
-/// Evaluates as the given database role of tenant 1, database 1.
+/// Evaluates as the given database role of org 1, database 1.
 fn eval_as(role_id: u64, name: &str) -> (SnapshotSource, SysContext) {
   let snapshot = SchemaSnapshot::from_ddl(DDL).expect("snapshot");
   let source = SnapshotSource::from_snapshot(&snapshot).with_role_li(vec![
@@ -49,11 +49,11 @@ fn eval_as(role_id: u64, name: &str) -> (SnapshotSource, SysContext) {
     role(20, "bob", Some(DatabaseId::new(1))),
   ]);
   let session = SessionAuth::database_scoped(
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(1),
     RoleId::new(role_id),
     "anydb",
-    "tenant_a",
+    "org_a",
     name,
   );
   (source, SysContext::new(session, 1_700_000_000, 4242))
@@ -225,14 +225,14 @@ fn sequence_privilege_reads_its_own_ownership_chain() {
 }
 
 #[test]
-fn connect_role_reaches_excludes_inherited_tenant_admin_and_honors_db_acl() {
+fn connect_role_reaches_excludes_inherited_org_admin_and_honors_db_acl() {
   let snapshot = SchemaSnapshot::from_ddl(DDL).expect("snapshot");
-  let mut ta = role(30, "tenant_adm", None);
-  ta.scope = RoleScope::TenantAdmin;
+  let mut ta = role(30, "org_adm", None);
+  ta.scope = RoleScope::OrgAdmin;
   let member_db_scoped = role(31, "scoped_member", None);
   let other_scoped = role(32, "direct_grantee", None);
 
-  // Direct TenantAdmin holds CONNECT without a boundary or DB ACL row.
+  // Direct OrgAdmin holds CONNECT without a boundary or DB ACL row.
   let source = SnapshotSource::from_snapshot(&snapshot).with_role_li(vec![
     role(1, "postgres", None),
     ta.clone(),
@@ -240,24 +240,24 @@ fn connect_role_reaches_excludes_inherited_tenant_admin_and_honors_db_acl() {
     other_scoped.clone(),
   ]);
   let ta_session = SessionAuth::database_scoped(
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(1),
     RoleId::new(30),
     "anydb",
-    "tenant_a",
-    "tenant_adm",
+    "org_a",
+    "org_adm",
   );
   let ta_ctx = SysContext::new(ta_session, 1_700_000_000, 4242);
   let mut eval = SysFuncEval::new(&ta_ctx, &source);
   assert_eq!(
     call(&mut eval, "has_database_privilege", "anydb", "connect"),
     OwnedDatum::Bool(true),
-    "direct TenantAdmin subject reaches CONNECT on databases in its tenant"
+    "direct OrgAdmin subject reaches CONNECT on databases in its org"
   );
 
-  // Inheriting TenantAdmin must NOT grant CONNECT to a DatabaseScoped member.
+  // Inheriting OrgAdmin must NOT grant CONNECT to a DatabaseScoped member.
   let source = source.with_role_member_li(vec![
-    (String::from("tenant_adm"), String::from("scoped_member")),
+    (String::from("org_adm"), String::from("scoped_member")),
     (
       String::from("direct_grantee"),
       String::from("scoped_member"),
@@ -268,7 +268,7 @@ fn connect_role_reaches_excludes_inherited_tenant_admin_and_honors_db_acl() {
   assert_eq!(
     call(&mut eval, "has_database_privilege", "anydb", "connect"),
     OwnedDatum::Bool(false),
-    "inherited TenantAdmin scope must not bypass database isolation"
+    "inherited OrgAdmin scope must not bypass database isolation"
   );
 
   // Explicit OBJ_ACL_DB PRIV_DB_CONNECT grant reaches CONNECT directly and via inheritance.
@@ -304,23 +304,23 @@ fn snapshot_source_exposes_grant_option_grantor_and_obj_acls() {
     TableId::new(42),
     (RoleId::new(20), PRIV_SELECT, PRIV_SELECT, RoleId::new(10)),
   );
-  let grants = source.table_acl_grant_li(TenantId::new(1), DatabaseId::new(1), TableId::new(42));
+  let grants = source.table_acl_grant_li(OrgId::new(1), DatabaseId::new(1), TableId::new(42));
   assert_eq!(
     grants,
     &[(RoleId::new(20), PRIV_SELECT, PRIV_SELECT, RoleId::new(10))]
   );
   assert_eq!(
-    source.table_acl_li(TenantId::new(1), DatabaseId::new(1), TableId::new(42)),
+    source.table_acl_li(OrgId::new(1), DatabaseId::new(1), TableId::new(42)),
     &[(RoleId::new(20), PRIV_SELECT)]
   );
   source.set_obj_owner(DatabaseId::new(2), 4, 777, RoleId::new(20));
   assert_eq!(
-    source.obj_owner_id(TenantId::new(1), DatabaseId::new(1), 4, 777),
+    source.obj_owner_id(OrgId::new(1), DatabaseId::new(1), 4, 777),
     None
   );
   source.set_obj_owner(DatabaseId::new(1), 4, 777, RoleId::new(20));
   assert_eq!(
-    source.obj_owner_id(TenantId::new(1), DatabaseId::new(1), 4, 777),
+    source.obj_owner_id(OrgId::new(1), DatabaseId::new(1), 4, 777),
     Some(RoleId::new(20))
   );
 }

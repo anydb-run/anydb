@@ -4,9 +4,9 @@ use smallvec::SmallVec;
 
 use super::Parser;
 use crate::{
-  AlterPublication, AlterSubscription, AlterTenant, ExprAstId, Node, NodeId, NodeList,
+  AlterOrg, AlterPublication, AlterSubscription, ExprAstId, Node, NodeId, NodeList, OrgAction,
   PublicationAction, PublicationDef, PublicationTable, SubscriptionAction, SubscriptionDef,
-  TenantAction, error::Result, keyword::word, token::Tag,
+  error::Result, keyword::word, token::Tag,
 };
 
 /// Publication objects collected from one `FOR` or `ALTER` action.
@@ -187,8 +187,8 @@ impl<'a> Parser<'a> {
     })))
   }
 
-  /// Parses `ALTER TENANT`.
-  pub(super) fn parse_alter_tenant(&mut self) -> Result<(AlterTenant, bool)> {
+  /// Parses `ALTER ORG`.
+  pub(super) fn parse_alter_org(&mut self) -> Result<(AlterOrg, bool)> {
     let start = self.cur.span.start();
     self.bump()?;
     let mut if_exists = false;
@@ -202,16 +202,16 @@ impl<'a> Parser<'a> {
     let action = if self.eat_kw(word::SET)? {
       let li = self.parse_paren_option_li()?;
       option_li = self.arena.push_list(li);
-      TenantAction::Set
+      OrgAction::Set
     } else if self.eat_word(word::RENAME)? {
       self.expect_kw(word::TO)?;
       new_name = Some(self.parse_name_any()?);
-      TenantAction::Rename
+      OrgAction::Rename
     } else {
       return Err(self.unexpected());
     };
     Ok((
-      AlterTenant {
+      AlterOrg {
         name,
         action,
         option_li,

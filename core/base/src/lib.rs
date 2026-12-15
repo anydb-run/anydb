@@ -77,8 +77,8 @@ pub use hash::{
   SPLITMIX_GAMMA, SPLITMIX_MIX1, SPLITMIX_MIX2, biject64, splitmix64, unbiject64, xxh3_64,
 };
 pub use id::{
-  ColId, DatabaseId, HandleKind, IndexId, Oid, PhysExtent, PrivFlag, RoleId, RoleScope, SchemaId,
-  ScopeId, StorageEpoch, TableId, TenantId, TenantScope, UserId, UserTenantId,
+  ColId, DatabaseId, HandleKind, IndexId, Oid, OrgId, OrgScope, PhysExtent, PrivFlag, RoleId,
+  RoleScope, SchemaId, ScopeId, StorageEpoch, TableId, UserId, UserOrgId,
 };
 pub use identity::{LeaseOwnerId, NodeId};
 pub use json::{
@@ -95,10 +95,10 @@ pub use numeric::{
 pub use rate::WindowRateLimiter;
 pub use sched::{DirtyDebouncer, DirtySignal, TicklessHandle, TicklessScheduler};
 pub use scope::{
-  KeyspaceId, KeyspaceUpperBound, RootScope, VALKEY_DB_HEAD_LEN, VALKEY_PREFIX,
-  VALKEY_TENANT_PREFIX_LEN, VALKEY_VERSION_END_TAG, VALKEY_VERSION_START_LEN, VALKEY_VERSION_TAG,
-  is_valkey_db_bounds, is_valkey_tenant_bounds, is_valkey_version_bounds, valkey_db_bounds,
-  valkey_db_head, valkey_tenant_bounds, valkey_version_bounds,
+  KeyspaceId, KeyspaceUpperBound, RootScope, VALKEY_DB_HEAD_LEN, VALKEY_ORG_PREFIX_LEN,
+  VALKEY_PREFIX, VALKEY_VERSION_END_TAG, VALKEY_VERSION_START_LEN, VALKEY_VERSION_TAG,
+  is_valkey_db_bounds, is_valkey_org_bounds, is_valkey_version_bounds, valkey_db_bounds,
+  valkey_db_head, valkey_org_bounds, valkey_version_bounds,
 };
 pub use sql_type::SqlType;
 pub use sqlstate::{

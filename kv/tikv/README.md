@@ -21,7 +21,7 @@ All state remains on the current `hio` core, using `Rc`, `RefCell`, and `hio::sy
 ## Problems addressed
 
 The remaining layers of anydb only handle relative logical keys. This crate is the only layer that injects and strips the `x{keyspace}` prefix,
-and here rejects out-of-bounds keys, empty range upper bounds, and cross-tenant destroy requests.
+and here rejects out-of-bounds keys, empty range upper bounds, and cross-org destroy requests.
 
 The same transport layer provides:
 
@@ -152,7 +152,7 @@ while statement and transaction timeouts map to `57014` and `25P04` respectively
 `RpcUsage { tikv_cpu_ns, processed_key_cnt, processed_byte_cnt, write_byte_cnt }` aggregates the TiKV cost of a single request.
 
 - `RpcUsage::accumulate` reads `time_detail_v2.process_wall_time_ns`, `scan_detail_v2.*`, and `write_detail.process_nanos` from `ExecDetailsV2`.
-- Requests whose source begins with `internal_` (GC, CDC, statistics, DDL, billing compression, archiving) are not counted toward tenant billing.
+- Requests whose source begins with `internal_` (GC, CDC, statistics, DDL, billing compression, archiving) are not counted toward org billing.
 - `CoprBatch::usage`, `TiKvClient::usage` / `take_usage`, and `KeyspaceHandle::usage` / `take_usage` expose their respective accumulated values via single-core `Cell`s, so that multiple engine views sharing a transport do not interfere with each other.
 
 ### CDC

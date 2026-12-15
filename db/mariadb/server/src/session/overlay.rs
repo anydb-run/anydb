@@ -153,7 +153,7 @@ impl<B: KvClient> super::MariaDbSession<B> {
     if !cur.is_empty() {
       return Err(Error::Protocol("trailing session overlay bytes"));
     }
-    let mut var = store::default_store(self.identity.tenant_id, self.identity.db_id);
+    let mut var = store::default_store(self.identity.org_id, self.identity.db_id);
     var.set_session("autocommit", autocommit);
     var.set_session("max_execution_time", max_execution_time as i64);
     var.set_sql_mode(MariaDbSqlMode::from_bits(sql_mode));

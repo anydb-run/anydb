@@ -108,7 +108,7 @@ fn cold_load_backfills_the_legacy_graph_once() -> TestResult {
     rt.block_on(async {
       let (engine, cluster) =
         support::engine_parts(&AnyDbConfig::default()).map_err(|err| err.to_string())?;
-      let (tenant, database, role) = engine
+      let (org, database, role) = engine
         .seed(
           "r4c3b2a",
           "r4c3b2a_db",
@@ -117,7 +117,7 @@ fn cold_load_backfills_the_legacy_graph_once() -> TestResult {
         )
         .await
         .map_err(|err| err.to_string())?;
-      let auth = auth_lookup(tenant.clone(), database.clone(), role)
+      let auth = auth_lookup(org.clone(), database.clone(), role)
         .identity
         .clone();
       let engine = Rc::new(engine);
@@ -190,7 +190,7 @@ fn cold_load_backfills_the_legacy_graph_once() -> TestResult {
 
       // A stale scope makes the next statement reload, and the reload runs the
       // startup backfill after the intent replay.
-      engine.mark_db_stale(tenant.tenant_id, database.db_id, 0, None);
+      engine.mark_db_stale(org.org_id, database.db_id, 0, None);
       run_sql(&mut session, "SELECT count(*) FROM bf_legacy").await?;
 
       for id in 1..=3_i64 {
@@ -218,7 +218,7 @@ fn cold_load_backfills_the_legacy_graph_once() -> TestResult {
         .put_node(4, &[0.0, 0.0, 1.0], &[], budget)
         .await
         .map_err(|err| err.to_string())?;
-      engine.mark_db_stale(tenant.tenant_id, database.db_id, 0, None);
+      engine.mark_db_stale(org.org_id, database.db_id, 0, None);
       run_sql(&mut session, "SELECT count(*) FROM bf_legacy").await?;
       assert_eq!(mapping_row_cnt(&cluster, &codec, &spec, HANDLE_TAG)?, 3);
       assert_eq!(probe.handle_of_node(4, budget).await?, None);

@@ -4,11 +4,11 @@ use core::{cell::RefCell, pin::pin, time::Duration};
 use std::{path::PathBuf, rc::Rc};
 
 use anydb::{
-  CdcFeedSpi, CdcOpen, EngineCtx, PgTenantAuth,
+  CdcFeedSpi, CdcOpen, EngineCtx, PgOrgAuth,
   cluster::{EmbedClusterHook, IdleDbAction, LocalAbortHook, PeerDbHook, PeerDbReq},
-  instance::{DEFAULT_TENANT, InvalidationRx},
+  instance::{DEFAULT_ORG, InvalidationRx},
 };
-use anydb_base::{DatabaseId, EngineKind, TenantId};
+use anydb_base::{DatabaseId, EngineKind, OrgId};
 use anydb_kv::{GcPd, KvClient};
 use anydb_net::{
   CancelRegistry, CoreStat as ServerStat, Shutdown, TlsAcceptorSlot, TlsMode, TlsSource,
@@ -66,7 +66,7 @@ where
   /// Engine of this worker core.
   pub(super) engine: Rc<EngineCtx<B>>,
   /// Login resolver of this worker core.
-  pub(super) auth: PgTenantAuth<B>,
+  pub(super) auth: PgOrgAuth<B>,
   /// Zero-based worker core index shared by every engine of this core.
   pub(super) worker_core_id: u32,
   /// Plaintext listener configuration.
@@ -112,14 +112,14 @@ where
 #[doc(hidden)]
 pub async fn wait_local_db_sessions_zero<B: KvClient>(
   engine: &Rc<EngineCtx<B>>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
 ) {
   let deadline = sleep(TERMINATE_DRAIN_TIMEOUT);
   let mut deadline = pin!(deadline);
   let tap = WakeTap::register();
   loop {
-    if engine.local_db_session_cnt(tenant_id, db_id) == 0 {
+    if engine.local_db_session_cnt(org_id, db_id) == 0 {
       return;
     }
     match select(&mut deadline, tap.wait()).await {
@@ -188,14 +188,14 @@ where
         match select(my_rx.recv(), peer_stop.wait()).await {
           Either::Left(Ok(req)) => match req.action {
             IdleDbAction::Count => {
-              let cnt = peer_engine.local_db_session_cnt(req.tenant_id, req.db_id);
+              let cnt = peer_engine.local_db_session_cnt(req.org_id, req.db_id);
               if req.reply.try_send(cnt).is_err() {
                 log::debug!("anydbd: cross-core database session count reply lost");
               }
             }
             IdleDbAction::Terminate => {
-              peer_engine.terminate_local_db_sessions(req.tenant_id, req.db_id);
-              wait_local_db_sessions_zero(&peer_engine, req.tenant_id, req.db_id).await;
+              peer_engine.terminate_local_db_sessions(req.org_id, req.db_id);
+              wait_local_db_sessions_zero(&peer_engine, req.org_id, req.db_id).await;
               if req.reply.try_send(0).is_err() {
                 log::debug!("anydbd: cross-core database terminate reply lost");
               }
@@ -389,7 +389,7 @@ where
   /// Engine of the first worker core.
   engine: Rc<EngineCtx<B>>,
   /// Login resolver of the first worker core.
-  auth: PgTenantAuth<B>,
+  auth: PgOrgAuth<B>,
   /// Local socket path.
   path: PathBuf,
   /// Shutdown latch.
@@ -458,12 +458,12 @@ where
     .map_err(|err| Error::Server(err.to_string()))
 }
 
-/// Builds one worker core's tenant login resolver.
+/// Builds one worker core's org login resolver.
 pub(super) fn auth_of<B: KvClient>(
   engine: &Rc<EngineCtx<B>>,
   core_id: u32,
-) -> Result<PgTenantAuth<B>> {
-  PgTenantAuth::new(Rc::clone(engine), core_id, Some(DEFAULT_TENANT))
+) -> Result<PgOrgAuth<B>> {
+  PgOrgAuth::new(Rc::clone(engine), core_id, Some(DEFAULT_ORG))
     .map_err(|err| Error::Server(err.to_string()))
 }
 

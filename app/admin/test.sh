@@ -33,10 +33,10 @@ done
 group_cli() { "$bin" --socket "$dir/group.sock" "$@"; }
 bill_cli() { "$bin" --socket "$dir/bill.sock" "$@"; }
 
-export ANYDB_ADMIN_PASSWORD=fixture ANYDB_TENANT_PASSWORD=fixture-group ANYDB_READER_PASSWORD=fixture-reader
+export ANYDB_ADMIN_PASSWORD=fixture ANYDB_ORG_PASSWORD=fixture-group ANYDB_READER_PASSWORD=fixture-reader
 group_cli init
 ANYDB_POLICY_PASSWORD=local-policy group_cli policy-password
-group_cli tenant-password 42
+group_cli org-password 42
 bill_cli reader-password 42
 [[ $(group_cli grant 42 paid) == true ]]
 unset ANYDB_ADMIN_PASSWORD
@@ -44,7 +44,7 @@ unset ANYDB_ADMIN_PASSWORD
 [[ $(group_cli cpu 42 7) == 30000 ]]
 [[ $(group_cli groups 42 7) == '["paid"]' ]]
 [[ $(group_cli remove 42 7 paid) == true ]]
-[[ $(group_cli cpu 42 7) == 10 ]]
+[[ $(group_cli cpu 42 7) == 100 ]]
 [[ $(bill_cli usage 42 202612 --engine pg --db 1) == null ]]
 if group_cli usage 42 202612 2>/dev/null || bill_cli add 42 7 paid 2>/dev/null || group_cli grant 42 paid 2>/dev/null; then
   exit 1

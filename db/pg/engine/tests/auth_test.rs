@@ -1,4 +1,4 @@
-//! Tenant-plane login routing and durable connection admission.
+//! Org-plane login routing and durable connection admission.
 
 mod support;
 use std::{
@@ -12,7 +12,7 @@ use anydb_base::{
 };
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_kv_mock::MockTiKvClient;
-use anydb_pg_engine::{EngineCtx, PgTenantAuth};
+use anydb_pg_engine::{EngineCtx, PgOrgAuth};
 use anydb_pg_proto::AuthLookup;
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -21,7 +21,7 @@ use hio_sync::AbortSource;
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 async fn lookup(
-  auth: &PgTenantAuth<MockTiKvClient>,
+  auth: &PgOrgAuth<MockTiKvClient>,
   req: &EngineLoginReq<'_>,
 ) -> Result<AuthLookup, BaseError> {
   let abort = AbortSource::new();
@@ -39,45 +39,45 @@ fn login_req<'a>(
     engine: EngineKind::Pg,
     role_name: role,
     database_name: database,
-    tenant_hint: hint,
+    org_hint: hint,
     sni_host: sni,
     is_tls: sni.is_some(),
-    default_tenant: Some("acme"),
+    default_org: Some("acme"),
   }
 }
 
-/// Builds one mock engine with the `acme` tenant capped at `max_conn`.
+/// Builds one mock engine with the `acme` org capped at `max_conn`.
 async fn capped_engine(
   max_conn: u32,
 ) -> Result<Rc<EngineCtx<MockTiKvClient>>, Box<dyn error::Error>> {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-  let (tenant, ..) = engine
+  let (org, ..) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
-  let mut capped = tenant;
+  let mut capped = org;
   capped.max_conn = max_conn;
-  engine.update_tenant(&capped).await?;
+  engine.update_org(&capped).await?;
   Ok(engine)
 }
 
 #[test]
-fn login_route_selects_the_expected_tenant() -> TestResult {
+fn login_route_selects_the_expected_org() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = PgTenantAuth::new(Rc::clone(&engine), 0, Some("acme"))?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some("acme"))?;
 
     let default = lookup(&auth, &login_req("alice", "acme_db", None, None)).await?;
-    assert_eq!(default.identity.tenant_name.as_str(), "acme");
+    assert_eq!(default.identity.org_name.as_str(), "acme");
     assert_eq!(default.identity.role_name.as_str(), "alice");
-    assert_eq!(default.identity.tenant_ceiling.statement_ms, 0);
+    assert_eq!(default.identity.org_ceiling.statement_ms, 0);
     assert_eq!(default.identity.db_name.as_str(), "acme_db");
 
     let hint = lookup(&auth, &login_req("alice", "acme_db", Some("acme"), None)).await?;
-    assert_eq!(hint.identity.tenant_name.as_str(), "acme");
+    assert_eq!(hint.identity.org_name.as_str(), "acme");
 
     let compound = lookup(&auth, &login_req("alice@acme", "acme_db", None, None)).await?;
     assert_eq!(compound.identity.role_name.as_str(), "alice");
@@ -87,26 +87,26 @@ fn login_route_selects_the_expected_tenant() -> TestResult {
       &login_req("alice", "acme_db", None, Some("acme.example.com")),
     )
     .await?;
-    assert_eq!(sni.identity.tenant_name.as_str(), "acme");
+    assert_eq!(sni.identity.org_name.as_str(), "acme");
     let resolved = login_req("alice", "acme_db", None, Some("acme.example.com")).resolve();
-    assert_eq!(resolved.tenant_name, Some("acme"));
+    assert_eq!(resolved.org_name, Some("acme"));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
 }
 
 #[test]
-fn unknown_tenant_is_rejected_with_28000() -> TestResult {
+fn unknown_org_is_rejected_with_28000() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = PgTenantAuth::new(Rc::clone(&engine), 0, None)?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, None)?;
     let err = lookup(&auth, &login_req("alice", "acme_db", Some("ghost"), None))
       .await
-      .expect_err("unknown tenant must fail");
+      .expect_err("unknown org must fail");
     assert_eq!(err.sqlstate(), "28000");
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -118,13 +118,13 @@ fn non_login_role_is_rejected() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-    let (tenant, database, _role) = engine
+    let (org, database, _role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let group = anydb_tenant::TenantRole {
+    let group = anydb_org::OrgRole {
       user_id: None,
       role_id: RoleId::new(77),
-      tenant_id: tenant.tenant_id,
+      org_id: org.org_id,
       engine: EngineKind::Pg,
       pg_oid: 9001,
       name: "grp".into(),
@@ -141,7 +141,7 @@ fn non_login_role_is_rejected() -> TestResult {
       timeout_ceiling: TimeoutCeiling::default(),
     };
     engine.register_role(&group).await?;
-    let auth = PgTenantAuth::new(Rc::clone(&engine), 0, Some("acme"))?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some("acme"))?;
     let err = lookup(&auth, &login_req("grp", "acme_db", None, None))
       .await
       .expect_err("a group role cannot log in");
@@ -152,11 +152,11 @@ fn non_login_role_is_rejected() -> TestResult {
 }
 
 #[test]
-fn connection_slot_respects_the_tenant_cap() -> TestResult {
+fn connection_slot_respects_the_org_cap() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let engine = capped_engine(1).await?;
-    let auth = PgTenantAuth::new(Rc::clone(&engine), 0, Some("acme"))?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some("acme"))?;
     let info = lookup(&auth, &login_req("alice", "acme_db", None, None)).await?;
     let abort = AbortSource::new();
     let token = abort.token();
@@ -186,12 +186,12 @@ fn zero_role_conn_limit_denies_every_login() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-    let (_tenant, _database, mut role) = engine
+    let (_org, _database, mut role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
     role.conn_limit = 0;
     engine.alter_role(&role).await?;
-    let auth = PgTenantAuth::new(Rc::clone(&engine), 0, Some("acme"))?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some("acme"))?;
     let info = lookup(&auth, &login_req("alice", "acme_db", None, None)).await?;
     assert_eq!(
       info.role_cap,
@@ -214,7 +214,7 @@ fn cancelled_acquire_does_not_leak_a_slot() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let engine = capped_engine(1).await?;
-    let auth = PgTenantAuth::new(Rc::clone(&engine), 0, Some("acme"))?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some("acme"))?;
     let info = lookup(&auth, &login_req("alice", "acme_db", None, None)).await?;
     let abort = AbortSource::new();
     abort.abort();
@@ -240,7 +240,7 @@ fn timed_out_acquire_does_not_leak_a_slot() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let engine = capped_engine(1).await?;
-    let auth = PgTenantAuth::new(Rc::clone(&engine), 0, Some("acme"))?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some("acme"))?;
     let info = lookup(&auth, &login_req("alice", "acme_db", None, None)).await?;
     let abort = AbortSource::new();
     let budget = TimeoutBudget::new(Some(Instant::now() - Duration::from_millis(1)), None, None);
@@ -266,8 +266,8 @@ fn distributed_lease_coordinates_the_connection_cap() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let engine = capped_engine(1).await?;
-    let auth_a = PgTenantAuth::new(Rc::clone(&engine), 0, Some("acme"))?;
-    let auth_b = PgTenantAuth::new(Rc::clone(&engine), 1, Some("acme"))?;
+    let auth_a = PgOrgAuth::new(Rc::clone(&engine), 0, Some("acme"))?;
+    let auth_b = PgOrgAuth::new(Rc::clone(&engine), 1, Some("acme"))?;
     // This test asserts that a released quota slice is immediately available.
     auth_a.plane().set_disconnect_grace_ms(0);
     auth_b.plane().set_disconnect_grace_ms(0);
@@ -303,15 +303,15 @@ fn resolve_auth_defers_the_database_scope_load() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-    let (tenant, database, ..) = engine
+    let (org, database, ..) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = PgTenantAuth::new(Rc::clone(&engine), 0, None)?;
-    let before = engine.db_loaded(tenant.tenant_id, database.db_id);
+    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, None)?;
+    let before = engine.db_loaded(org.org_id, database.db_id);
     let resolved = lookup(&auth, &login_req("alice", "acme_db", None, None)).await?;
     assert_eq!(resolved.identity.db_id, database.db_id);
     assert_eq!(
-      engine.db_loaded(tenant.tenant_id, database.db_id),
+      engine.db_loaded(org.org_id, database.db_id),
       before,
       "resolving a login must not load the database scope"
     );
@@ -321,14 +321,14 @@ fn resolve_auth_defers_the_database_scope_load() -> TestResult {
       .await
       .map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))?;
     assert!(
-      engine.db_loaded(tenant.tenant_id, database.db_id),
+      engine.db_loaded(org.org_id, database.db_id),
       "session validation must publish the database scope"
     );
-    // A second login of the same tenant resolves from the resident snapshot
+    // A second login of the same org resolves from the resident snapshot
     // and leaves the loaded scope untouched.
     let again = lookup(&auth, &login_req("alice", "acme_db", None, None)).await?;
     assert_eq!(again.identity.db_id, database.db_id);
-    assert!(engine.db_loaded(tenant.tenant_id, database.db_id));
+    assert!(engine.db_loaded(org.org_id, database.db_id));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

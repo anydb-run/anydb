@@ -12,7 +12,7 @@ use hio_sync::AbortToken;
 
 use super::{context::resolve_object_schema, prelude::*};
 use crate::{
-  engine::TenantCatalog,
+  engine::OrgCatalog,
   sql::{
     EmbedSqlSession,
     exec_bridge::{AnalyzeTarget, execute_analyze},
@@ -113,7 +113,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
         return Ok(Vec::new());
       }
       let mut out = Vec::new();
-      for (_, embed) in dir.table_li(self.identity.auth.tenant_id, self.identity.auth.db_id) {
+      for (_, embed) in dir.table_li(self.identity.auth.org_id, self.identity.auth.db_id) {
         if self.identity.auth.is_superuser || embed.meta.owner == self.identity.auth.role_id {
           out.push(analyze_target(embed.meta.clone(), &[])?);
         }
@@ -125,7 +125,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       let part_li = name_part_li(arena, id);
       let Some(embed) = analyze_relation(
         &dir,
-        self.identity.auth.tenant_id,
+        self.identity.auth.org_id,
         self.identity.auth.db_id,
         &part_li,
       ) else {
@@ -188,7 +188,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let dir = self.engine.catalog.dir.borrow();
     let Some(embed) = analyze_relation(
       &dir,
-      self.identity.auth.tenant_id,
+      self.identity.auth.org_id,
       self.identity.auth.db_id,
       &part_li,
     ) else {
@@ -254,7 +254,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       "table" | "foreign table" => {
         if analyze_relation(
           &dir,
-          self.identity.auth.tenant_id,
+          self.identity.auth.org_id,
           self.identity.auth.db_id,
           object_part_li,
         )
@@ -297,11 +297,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
           .map(String::as_str)
           .unwrap_or_default();
         if dir
-          .schema(
-            self.identity.auth.tenant_id,
-            self.identity.auth.db_id,
-            schema,
-          )
+          .schema(self.identity.auth.org_id, self.identity.auth.db_id, schema)
           .is_none()
         {
           return Err(pg_error(
@@ -316,7 +312,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
           .map(String::as_str)
           .unwrap_or_default();
         if !dir
-          .database_name(self.identity.auth.tenant_id, self.identity.auth.db_id)
+          .database_name(self.identity.auth.org_id, self.identity.auth.db_id)
           .is_some_and(|db_name| db_name.eq_ignore_ascii_case(name))
         {
           return Err(pg_error(
@@ -334,7 +330,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
         };
         let Some(embed) = analyze_relation(
           &dir,
-          self.identity.auth.tenant_id,
+          self.identity.auth.org_id,
           self.identity.auth.db_id,
           table_part_li,
         ) else {
@@ -365,7 +361,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let dir = self.engine.catalog.dir.borrow();
     if !name.is_empty()
       && !dir
-        .database_name(self.identity.auth.tenant_id, self.identity.auth.db_id)
+        .database_name(self.identity.auth.org_id, self.identity.auth.db_id)
         .is_some_and(|db_name| db_name.eq_ignore_ascii_case(name))
     {
       return Err(pg_error(
@@ -387,11 +383,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let schema = part_li.last().map(String::as_str).unwrap_or_default();
     let dir = self.engine.catalog.dir.borrow();
     if dir
-      .schema(
-        self.identity.auth.tenant_id,
-        self.identity.auth.db_id,
-        schema,
-      )
+      .schema(self.identity.auth.org_id, self.identity.auth.db_id, schema)
       .is_none()
     {
       return Err(pg_error(
@@ -413,7 +405,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let dir = self.engine.catalog.dir.borrow();
     let Some(embed) = analyze_relation(
       &dir,
-      self.identity.auth.tenant_id,
+      self.identity.auth.org_id,
       self.identity.auth.db_id,
       &part_li,
     ) else {
@@ -452,7 +444,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
   }
 
   /// Finds the owning table metadata for an index path in the table descriptor.
-  fn find_index_owner_table(&self, dir: &TenantCatalog, part_li: &[String]) -> Option<TableMeta> {
+  fn find_index_owner_table(&self, dir: &OrgCatalog, part_li: &[String]) -> Option<TableMeta> {
     let index_name = part_li.last().map(String::as_str)?;
     if index_name.is_empty() {
       return None;
@@ -462,7 +454,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       Some(
         dir
           .schema(
-            self.identity.auth.tenant_id,
+            self.identity.auth.org_id,
             self.identity.auth.db_id,
             schema_name,
           )?
@@ -472,7 +464,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       None
     };
     dir
-      .table_li(self.identity.auth.tenant_id, self.identity.auth.db_id)
+      .table_li(self.identity.auth.org_id, self.identity.auth.db_id)
       .find(|(_, embed)| {
         schema_filter.is_none_or(|sid| embed.meta.schema_id == sid)
           && embed
@@ -558,7 +550,7 @@ fn view_exists<B: KvClient>(
       .catalog
       .dir
       .borrow()
-      .view_in(auth.tenant_id, auth.db_id, schema_id, name)
+      .view_in(auth.org_id, auth.db_id, schema_id, name)
       .is_some()
   })
   .is_some()

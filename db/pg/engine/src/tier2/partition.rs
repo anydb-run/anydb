@@ -14,7 +14,7 @@ impl<B: KvClient> Tier2State<B> {
     strategy: PartitionStrategy,
   ) -> Result<(), String> {
     let PartitionRoot {
-      tenant_id,
+      org_id,
       db_id,
       table,
       root_table_id,
@@ -27,14 +27,14 @@ impl<B: KvClient> Tier2State<B> {
       key_col_li.clone(),
       strategy,
     )
-    .with_owner(tenant_id.get(), db_id.get())
+    .with_owner(org_id.get(), db_id.get())
     .with_key_kind_li(key_kind_li.clone());
     let scheme = PartitionScheme::new(cfg, Vec::new()).map_err(|err| err.to_string())?;
     self.part_map.borrow_mut().insert(
-      part_key(tenant_id, db_id, table),
+      part_key(org_id, db_id, table),
       PartitionEntry {
         dir: PartitionDirectory::new(scheme),
-        tenant_id: tenant_id.get(),
+        org_id: org_id.get(),
         db_id: db_id.get(),
         root_table_id,
         root_phys_table_id,
@@ -54,7 +54,7 @@ impl<B: KvClient> Tier2State<B> {
     child: PartitionChild,
   ) -> Result<(), String> {
     let PartitionRoot {
-      tenant_id,
+      org_id,
       db_id,
       table: parent,
       ..
@@ -67,7 +67,7 @@ impl<B: KvClient> Tier2State<B> {
     } = child;
     let mut map = self.part_map.borrow_mut();
     let entry = map
-      .get_mut(&part_key(tenant_id, db_id, parent))
+      .get_mut(&part_key(org_id, db_id, parent))
       .ok_or_else(|| format!("table \"{parent}\" is not partitioned"))?;
     let meta = PartitionMeta::new(child_name.clone(), child_table_id, child_phys_table_id)
       .with_tier_policy(TierPolicy::HOT_ONLY);
@@ -79,15 +79,15 @@ impl<B: KvClient> Tier2State<B> {
   }
 
   /// Detaches a dropped child partition from any parent scheme referencing it.
-  pub fn detach_partition_child(&self, tenant_id: TenantId, db_id: DatabaseId, child_name: &str) {
-    let _ = self.detach_partition_child_parent(tenant_id, db_id, child_name);
+  pub fn detach_partition_child(&self, org_id: OrgId, db_id: DatabaseId, child_name: &str) {
+    let _ = self.detach_partition_child_parent(org_id, db_id, child_name);
   }
 
   /// Detaches a dropped child partition and returns the parent's `root_table_id`
   /// when a parent scheme changed.
   pub(crate) fn detach_partition_child_parent(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     child_name: &str,
   ) -> Option<u64> {
@@ -96,7 +96,7 @@ impl<B: KvClient> Tier2State<B> {
     let mut touched = Vec::new();
     let mut parent_id = None;
     for ((tid, db, parent), entry) in map.iter_mut() {
-      if *tid != tenant_id || *db != db_id {
+      if *tid != org_id || *db != db_id {
         continue;
       }
       let before = entry.child_li.len();
@@ -109,33 +109,33 @@ impl<B: KvClient> Tier2State<B> {
       }
     }
     for parent in touched {
-      if let Some(entry) = map.get_mut(&(tenant_id, db_id, parent.clone()))
+      if let Some(entry) = map.get_mut(&(org_id, db_id, parent.clone()))
         && let Err(err) = rebuild_partition_dir(&parent, entry)
       {
         log::warn!("failed to rebuild partition directory for {parent}: {err}");
       }
     }
-    let _ = map.remove(&(tenant_id, db_id, lower));
+    let _ = map.remove(&(org_id, db_id, lower));
     parent_id
   }
 
   /// Updates partition scheme names after `ALTER TABLE ... RENAME TO`.
   pub(crate) fn rename_partition_table(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     old_name: &str,
     new_name: &str,
   ) {
     let mut map = self.part_map.borrow_mut();
-    let old_key = part_key(tenant_id, db_id, old_name);
-    let new_key = part_key(tenant_id, db_id, new_name);
+    let old_key = part_key(org_id, db_id, old_name);
+    let new_key = part_key(org_id, db_id, new_name);
     if let Some(entry) = map.remove(&old_key) {
       map.insert(new_key, entry);
     }
     let mut touched = Vec::new();
     for ((tid, db, parent), entry) in map.iter_mut() {
-      if *tid != tenant_id || *db != db_id {
+      if *tid != org_id || *db != db_id {
         continue;
       }
       let mut changed = false;
@@ -151,7 +151,7 @@ impl<B: KvClient> Tier2State<B> {
       }
     }
     for parent in touched {
-      if let Some(entry) = map.get_mut(&(tenant_id, db_id, parent.clone()))
+      if let Some(entry) = map.get_mut(&(org_id, db_id, parent.clone()))
         && let Err(err) = rebuild_partition_dir(&parent, entry)
       {
         log::warn!("failed to rebuild partition directory for {parent}: {err}");
@@ -163,7 +163,7 @@ impl<B: KvClient> Tier2State<B> {
   /// `PartitionState`, `TierPolicy`, and `key_kind_li`.
   pub(crate) fn restore_partition_snapshot(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     part: &PartEntrySnapshot,
   ) -> Result<(), String> {
@@ -179,15 +179,15 @@ impl<B: KvClient> Tier2State<B> {
       part.key_col_li.clone(),
       part.strategy,
     )
-    .with_owner(tenant_id.get(), db_id.get())
+    .with_owner(org_id.get(), db_id.get())
     .with_key_kind_li(part.key_kind_li.clone());
     let mut scheme = PartitionScheme::new(cfg, part_li).map_err(|err| err.to_string())?;
     scheme.schema_epoch = part.schema_epoch;
     self.part_map.borrow_mut().insert(
-      part_key(tenant_id, db_id, &part.parent),
+      part_key(org_id, db_id, &part.parent),
       PartitionEntry {
         dir: PartitionDirectory::new(scheme),
-        tenant_id: tenant_id.get(),
+        org_id: org_id.get(),
         db_id: db_id.get(),
         root_table_id: part.root_table_id,
         root_phys_table_id: part.root_phys_table_id,
@@ -203,27 +203,27 @@ impl<B: KvClient> Tier2State<B> {
   /// Clones the routing directory of one registered partition scheme.
   pub(crate) fn partition_directory(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     parent: &str,
   ) -> Option<PartitionDirectory> {
     self
       .part_map
       .borrow()
-      .get(&part_key(tenant_id, db_id, parent))
+      .get(&part_key(org_id, db_id, parent))
       .map(|entry| entry.dir.clone())
   }
 
   /// Stores one routing transition and mirrors its children into the snapshot.
   pub(crate) fn store_partition_directory(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     parent: &str,
     dir: PartitionDirectory,
   ) {
     let mut map = self.part_map.borrow_mut();
-    if let Some(entry) = map.get_mut(&part_key(tenant_id, db_id, parent)) {
+    if let Some(entry) = map.get_mut(&part_key(org_id, db_id, parent)) {
       entry.child_li = dir
         .root()
         .part_li()
@@ -243,7 +243,7 @@ impl<B: KvClient> Tier2State<B> {
   /// Exports the partition scheme snapshot owned by `root_table_id`, if any.
   pub(crate) fn part_snapshot_for_table(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     root_table_id: u64,
   ) -> Option<PartEntrySnapshot> {
@@ -252,7 +252,7 @@ impl<B: KvClient> Tier2State<B> {
       .borrow()
       .iter()
       .find(|((tid, db, _), entry)| {
-        *tid == tenant_id && *db == db_id && entry.root_table_id == root_table_id
+        *tid == org_id && *db == db_id && entry.root_table_id == root_table_id
       })
       .map(|((_, _, parent), entry)| PartEntrySnapshot {
         parent: parent.clone(),
@@ -306,13 +306,13 @@ impl<B: KvClient> Tier2State<B> {
   /// Routes a partition key tuple to its child partition route, if `table` is partitioned.
   pub fn route_partition_row(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     table: &str,
     key_li: &[Vec<PartValue>],
   ) -> Option<Result<PartitionRoute, String>> {
     let map = self.part_map.borrow();
-    let entry = map.get(&part_key(tenant_id, db_id, table))?;
+    let entry = map.get(&part_key(org_id, db_id, table))?;
     let routed = entry.dir.route(key_li).map_err(|err| err.to_string());
     Some(routed.map(|part| PartitionRoute {
       child_name: String::from(part.name.as_str()),
@@ -328,47 +328,47 @@ impl<B: KvClient> Tier2State<B> {
   /// Returns the routing failure, or `None` when the table is not partitioned.
   pub fn partition_for(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     table: &str,
     key: i64,
   ) -> Option<Result<i64, String>> {
     self
-      .route_partition_row(tenant_id, db_id, table, &[vec![PartValue::Int(key)]])
+      .route_partition_row(org_id, db_id, table, &[vec![PartValue::Int(key)]])
       .map(|res| res.map(|route| route.phys_table_id))
   }
 
   /// Whether `table` has a registered declarative partition scheme.
-  pub fn is_partitioned(&self, tenant_id: TenantId, db_id: DatabaseId, table: &str) -> bool {
+  pub fn is_partitioned(&self, org_id: OrgId, db_id: DatabaseId, table: &str) -> bool {
     self
       .part_map
       .borrow()
-      .contains_key(&part_key(tenant_id, db_id, table))
+      .contains_key(&part_key(org_id, db_id, table))
   }
 
   /// Partition key columns for a partitioned parent table.
   pub fn partition_key_col_li(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     table: &str,
   ) -> Option<Vec<ColId>> {
     self
       .part_map
       .borrow()
-      .get(&part_key(tenant_id, db_id, table))
+      .get(&part_key(org_id, db_id, table))
       .map(|e| e.key_col_li.clone())
   }
 
   /// Lists every attached child partition of `parent`.
   pub fn partition_child_li(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     parent: &str,
   ) -> Vec<PartitionRoute> {
     let map = self.part_map.borrow();
-    let Some(entry) = map.get(&part_key(tenant_id, db_id, parent)) else {
+    let Some(entry) = map.get(&part_key(org_id, db_id, parent)) else {
       return Vec::new();
     };
     entry
@@ -385,19 +385,19 @@ impl<B: KvClient> Tier2State<B> {
   /// Removes a partitioned scheme and all nested child partition schemes, returning dropped child names.
   pub fn drop_partition_scheme(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     parent: &str,
   ) -> Vec<String> {
     let mut map = self.part_map.borrow_mut();
     let mut dropped = Vec::new();
-    let mut queue = vec![part_key(tenant_id, db_id, parent)];
+    let mut queue = vec![part_key(org_id, db_id, parent)];
     while let Some(key) = queue.pop() {
       if let Some(entry) = map.remove(&key) {
         for (child_name, ..) in entry.child_li {
           let lower = child_name.to_ascii_lowercase();
           dropped.push(child_name);
-          queue.push((tenant_id, db_id, lower));
+          queue.push((org_id, db_id, lower));
         }
       }
     }
@@ -405,15 +405,10 @@ impl<B: KvClient> Tier2State<B> {
   }
 
   /// Resolves the partitioned parent name for an attached child partition table.
-  pub fn parent_of_child(
-    &self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    child: &str,
-  ) -> Option<String> {
+  pub fn parent_of_child(&self, org_id: OrgId, db_id: DatabaseId, child: &str) -> Option<String> {
     let map = self.part_map.borrow();
     for ((tid, db, parent), entry) in map.iter() {
-      if *tid != tenant_id || *db != db_id {
+      if *tid != org_id || *db != db_id {
         continue;
       }
       if entry
@@ -430,11 +425,11 @@ impl<B: KvClient> Tier2State<B> {
 
 /// Builds the scoped partition-map key for one database object.
 pub(crate) fn part_key(
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   table: &str,
-) -> (TenantId, DatabaseId, String) {
-  (tenant_id, db_id, table.to_ascii_lowercase())
+) -> (OrgId, DatabaseId, String) {
+  (org_id, db_id, table.to_ascii_lowercase())
 }
 
 fn rebuild_partition_dir(parent: &str, entry: &mut PartitionEntry) -> Result<(), String> {
@@ -451,7 +446,7 @@ fn rebuild_partition_dir(parent: &str, entry: &mut PartitionEntry) -> Result<(),
     entry.key_col_li.clone(),
     entry.strategy,
   )
-  .with_owner(entry.tenant_id, entry.db_id)
+  .with_owner(entry.org_id, entry.db_id)
   .with_key_kind_li(entry.key_kind_li.clone());
   let mut scheme = PartitionScheme::new(cfg, part_li).map_err(|err| err.to_string())?;
   scheme.schema_epoch = epoch;

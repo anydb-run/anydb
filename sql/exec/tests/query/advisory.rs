@@ -126,7 +126,7 @@ fn advisory_lock_wait_retries_and_wakes_in_async_operators() -> TestResult {
     fn is_billing_view(_view_id: u32) -> bool {
       false
     }
-    fn is_tenant_scope_view(_view_id: u32) -> bool {
+    fn is_org_scope_view(_view_id: u32) -> bool {
       false
     }
     fn is_readonly_system_id(_id: u32) -> bool {
@@ -135,13 +135,13 @@ fn advisory_lock_wait_retries_and_wakes_in_async_operators() -> TestResult {
   }
 
   impl SysViewHostSpi for MockAdvisoryHost {
-  fn encode_record(&self, _field_li: &[(SqlType, OwnedDatum)]) -> ExecResult<OwnedDatum> {
-    Err(ExecError::Invalid("composite rows are unsupported"))
-  }
+    fn encode_record(&self, _field_li: &[(SqlType, OwnedDatum)]) -> ExecResult<OwnedDatum> {
+      Err(ExecError::Invalid("composite rows are unsupported"))
+    }
 
-  fn render_record_text(&self, _payload: &[u8]) -> ExecResult<String> {
-    Err(ExecError::Invalid("composite rows are unsupported"))
-  }
+    fn render_record_text(&self, _payload: &[u8]) -> ExecResult<String> {
+      Err(ExecError::Invalid("composite rows are unsupported"))
+    }
 
     fn eval_builtin(&self, name: &str, _arg_li: &[OwnedDatum]) -> ExecResult<OwnedDatum> {
       if name == "pg_advisory_lock" {
@@ -182,11 +182,7 @@ fn advisory_lock_wait_retries_and_wakes_in_async_operators() -> TestResult {
 
     fn sync_plugin_guc(&self, _name: &str, _value: &str) {}
 
-    fn eval_typeof(
-      &self,
-      _value: &OwnedDatum,
-      _fallback_ty: SqlType,
-    ) -> ExecResult<OwnedDatum> {
+    fn eval_typeof(&self, _value: &OwnedDatum, _fallback_ty: SqlType) -> ExecResult<OwnedDatum> {
       Ok(OwnedDatum::Null)
     }
 
@@ -198,28 +194,28 @@ fn advisory_lock_wait_retries_and_wakes_in_async_operators() -> TestResult {
       }
     }
 
-  fn resolve_namespace_id(&self, _text: &str) -> ExecResult<u32> {
-    Err(Error::Invalid("regnamespace resolution is unavailable"))
+    fn resolve_namespace_id(&self, _text: &str) -> ExecResult<u32> {
+      Err(Error::Invalid("regnamespace resolution is unavailable"))
+    }
+
+    fn resolve_reg_id(&self, _target: SqlType, _text: &str) -> ExecResult<u32> {
+      Err(Error::Invalid("reg* name resolution is unavailable"))
+    }
+
+    fn render_reg_name(&self, _target: SqlType, _oid: u32) -> ExecResult<String> {
+      Err(Error::Invalid("reg* name rendering is unavailable"))
+    }
+
+    async fn refill_sequence(&self) -> ExecResult<()> {
+      Err(Error::SequenceRefill)
+    }
+
+    fn begin_eval(&self) {}
+
+    fn reset_eval_cursor(&self) {}
+
+    fn finish_eval(&self) {}
   }
-
-  fn resolve_reg_id(&self, _target: SqlType, _text: &str) -> ExecResult<u32> {
-    Err(Error::Invalid("reg* name resolution is unavailable"))
-  }
-
-  fn render_reg_name(&self, _target: SqlType, _oid: u32) -> ExecResult<String> {
-    Err(Error::Invalid("reg* name rendering is unavailable"))
-  }
-
-  async fn refill_sequence(&self) -> ExecResult<()> {
-    Err(Error::SequenceRefill)
-  }
-
-  fn begin_eval(&self) {}
-
-  fn reset_eval_cursor(&self) {}
-
-  fn finish_eval(&self) {}
-}
 
   let rt = MockRuntime::new()?;
   let res: TestResult = rt.block_on(async {

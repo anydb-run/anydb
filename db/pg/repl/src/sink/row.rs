@@ -28,12 +28,12 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
       return Ok(());
     };
     let meta = &relation.meta;
-    if !in_scope(meta, self.cfg.tenant_id, self.cfg.db_id) || !self.is_published(meta.pg_oid) {
+    if !in_scope(meta, self.cfg.org_id, self.cfg.db_id) || !self.is_published(meta.pg_oid) {
       return Ok(());
     }
     let expected_scope = (scope != NO_SCOPE).then_some(scope);
     if meta.scope_id.map(|scope| scope.get()) != expected_scope {
-      // A Mode A table belongs to exactly one scope; events from another tenant
+      // A Mode A table belongs to exactly one scope; events from another org
       // share the physical template but never its publication.
       return Ok(());
     }

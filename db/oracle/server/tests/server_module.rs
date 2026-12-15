@@ -30,10 +30,10 @@ fn login(engine: EngineKind) -> EngineLoginReq<'static> {
     engine,
     role_name: "scott@pdb1",
     database_name: "pdb1",
-    tenant_hint: None,
+    org_hint: None,
     sni_host: None,
     is_tls: false,
-    default_tenant: None,
+    default_org: None,
   }
 }
 
@@ -76,7 +76,7 @@ fn auth_rejects_foreign_and_unwired_oracle_logins() {
     block_on(OracleAuth.resolve_auth(&empty, TimeoutBudget::empty(), &abort)),
     Err(BaseError::Auth)
   ));
-  // Every non-empty Oracle login is rejected until a tenant role store is wired.
+  // Every non-empty Oracle login is rejected until an org role store is wired.
   assert!(matches!(
     block_on(OracleAuth.resolve_auth(&login(EngineKind::Oracle), TimeoutBudget::empty(), &abort)),
     Err(BaseError::Unsupported(_))

@@ -1,6 +1,6 @@
 //! Compact session overlay boundary and validation tests.
 
-use anydb_base::{DatabaseId, EngineKind, RoleId, RoleScope, TenantId, TimeoutCeiling};
+use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, RoleScope, TimeoutCeiling};
 use anydb_engine_spi::SessionIdentity;
 use anydb_mariadb_server::{MAX_USERLAND_OVERLAY_BYTE, MariaDbSession, Prepared};
 use hipstr::LocalHipStr;
@@ -10,8 +10,8 @@ fn identity() -> SessionIdentity {
   SessionIdentity {
     user_id: None,
     engine: EngineKind::MariaDb,
-    tenant_id: TenantId::new(1),
-    tenant_name: LocalHipStr::from("acme"),
+    org_id: OrgId::new(1),
+    org_name: LocalHipStr::from("acme"),
     db_id: DatabaseId::new(1),
     db_name: LocalHipStr::from("appdb"),
     role_id: RoleId::new(7),
@@ -20,7 +20,7 @@ fn identity() -> SessionIdentity {
     is_superuser: false,
     can_replicate: false,
     require_tls: false,
-    tenant_ceiling: TimeoutCeiling::default(),
+    org_ceiling: TimeoutCeiling::default(),
     db_ceiling: TimeoutCeiling::default(),
     role_ceiling: TimeoutCeiling::default(),
   }

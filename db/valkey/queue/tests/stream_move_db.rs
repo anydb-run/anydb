@@ -7,7 +7,7 @@ use core::{
   task::{Context, Poll, Waker},
 };
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_kv::TiKvTxn;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_queue::{
@@ -38,8 +38,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   }
 }
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn phys(db: DatabaseId) -> PhysDb {
@@ -71,7 +71,7 @@ impl Fixture {
     ValkeyQueue::new(
       self.client(),
       self.keyspace.clone(),
-      tenant(),
+      org(),
       db,
       QueueCfg::default(),
     )
@@ -80,7 +80,7 @@ impl Fixture {
   }
 
   fn store(&self, db: DatabaseId) -> ValkeyStore<MockTiKvClient> {
-    ValkeyStore::new(self.client(), self.keyspace.clone(), tenant(), db)
+    ValkeyStore::new(self.client(), self.keyspace.clone(), org(), db)
       .expect("store")
       .with_clock(now_ms)
   }
@@ -151,7 +151,7 @@ fn group_version_li(
 ) -> Vec<u64> {
   let view = block_on(store.snapshot_view()).expect("snapshot");
   let phys = phys(db);
-  let begin = sub_key(tenant(), phys, stream_version, SubTag::Group, b"");
+  let begin = sub_key(org(), phys, stream_version, SubTag::Group, b"");
   let mut end = begin.clone();
   end.pop();
   end.push(SubTag::Group.tag() + 1);
@@ -175,8 +175,8 @@ fn group_version_li(
 fn range_empty(store: &ValkeyStore<MockTiKvClient>, db: DatabaseId, version: u64) -> bool {
   let view = block_on(store.snapshot_view()).expect("snapshot");
   let phys = phys(db);
-  let begin = version_start(tenant(), phys, version);
-  let end = version_end(tenant(), phys, version);
+  let begin = version_start(org(), phys, version);
+  let end = version_end(org(), phys, version);
   block_on(store.view_scan_phys(&view, phys, &begin, &end, 1_024))
     .expect("scan")
     .is_empty()
@@ -358,8 +358,8 @@ fn failed_stream_move_reclaims_the_relocated_group_version() {
   // main version and every relocated group and consumer version.
   let dst_store = fx.store(dst_db);
   let view = block_on(dst_store.snapshot_view()).unwrap();
-  let begin = db_prefix(tenant(), phys(dst_db));
-  let end = db_end(tenant(), phys(dst_db));
+  let begin = db_prefix(org(), phys(dst_db));
+  let end = db_end(org(), phys(dst_db));
   let before =
     block_on(dst_store.view_scan_phys(&view, phys(dst_db), &begin, &end, 4_096)).unwrap();
   assert!(!before.is_empty());

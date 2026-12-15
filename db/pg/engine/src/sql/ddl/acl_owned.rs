@@ -67,9 +67,9 @@ async fn require_role_membership<B: KvClient>(
   if auth.is_superuser || auth.role_id == target {
     return Ok(());
   }
-  let store = engine.tenant_store().map_err(store_diag)?;
+  let store = engine.org_store().map_err(store_diag)?;
   let member_li = store
-    .list_role_member_li(auth.tenant_id, budget)
+    .list_role_member_li(auth.org_id, budget)
     .await
     .map_err(store_diag)?;
   let mut visited = HashSet::default();
@@ -103,7 +103,7 @@ async fn drop_owned_table_li<B: KvClient>(
   let drop_target_li: Vec<(SchemaId, String)> = {
     let dir = engine.catalog.dir.borrow();
     dir
-      .table_li(auth.tenant_id, auth.db_id)
+      .table_li(auth.org_id, auth.db_id)
       .filter(|(_, embed)| old_id_li.contains(&embed.meta.owner))
       .map(|(name, embed)| (embed.meta.schema_id, name.to_owned()))
       .collect()
@@ -114,17 +114,17 @@ async fn drop_owned_table_li<B: KvClient>(
     let mut child_route_li = Vec::new();
     let mut stack = engine
       .tier2
-      .partition_child_li(auth.tenant_id, auth.db_id, &table_name);
+      .partition_child_li(auth.org_id, auth.db_id, &table_name);
     while let Some(route) = stack.pop() {
       if engine
         .tier2
-        .is_partitioned(auth.tenant_id, auth.db_id, &route.child_name)
+        .is_partitioned(auth.org_id, auth.db_id, &route.child_name)
       {
-        stack.extend(engine.tier2.partition_child_li(
-          auth.tenant_id,
-          auth.db_id,
-          &route.child_name,
-        ));
+        stack.extend(
+          engine
+            .tier2
+            .partition_child_li(auth.org_id, auth.db_id, &route.child_name),
+        );
       }
       child_route_li.push(route);
     }
@@ -134,7 +134,7 @@ async fn drop_owned_table_li<B: KvClient>(
           .catalog
           .dir
           .borrow()
-          .table_by_id(auth.tenant_id, auth.db_id, TableId::new(route.table_id))
+          .table_by_id(auth.org_id, auth.db_id, TableId::new(route.table_id))
           .map(|entry| (entry.meta.schema_id, entry.meta.name.to_string()))
       };
       if let Some((child_schema, child_name)) = child {
@@ -144,10 +144,10 @@ async fn drop_owned_table_li<B: KvClient>(
     let _ = drop_one_table_in(engine, auth, schema_id, &table_name, budget).await?;
     engine
       .tier2
-      .drop_partition_scheme(auth.tenant_id, auth.db_id, &table_name);
+      .drop_partition_scheme(auth.org_id, auth.db_id, &table_name);
     engine
       .tier2
-      .detach_partition_child_parent(auth.tenant_id, auth.db_id, &table_name);
+      .detach_partition_child_parent(auth.org_id, auth.db_id, &table_name);
   }
   Ok(())
 }
@@ -162,11 +162,11 @@ async fn drop_owned_view_li<B: KvClient>(
   let view_li: Vec<(SchemaId, u32, String)> = {
     let dir = engine.catalog.dir.borrow();
     dir
-      .view_li(auth.tenant_id, auth.db_id)
+      .view_li(auth.org_id, auth.db_id)
       .filter(|entry| {
         effective_obj_owner(
           engine,
-          auth.tenant_id,
+          auth.org_id,
           auth.db_id,
           ObjAclKind::View,
           u64::from(entry.meta.view_id),
@@ -192,7 +192,7 @@ async fn drop_owned_view_li<B: KvClient>(
   for (schema_id, view_id, view_name) in view_li {
     catalog_store::delete_view_row(
       &engine.catalog.kv,
-      auth.tenant_id,
+      auth.org_id,
       auth.db_id,
       schema_id,
       view_id,
@@ -203,7 +203,7 @@ async fn drop_owned_view_li<B: KvClient>(
     let obj_id = u64::from(view_id);
     let _ = catalog_store::delete_obj_acl(
       &engine.catalog.kv,
-      auth.tenant_id,
+      auth.org_id,
       auth.db_id,
       ObjAclKind::View,
       obj_id,
@@ -212,7 +212,7 @@ async fn drop_owned_view_li<B: KvClient>(
     .await;
     let _ = catalog_store::delete_obj_owner(
       &engine.catalog.kv,
-      auth.tenant_id,
+      auth.org_id,
       auth.db_id,
       ObjAclKind::View,
       obj_id,
@@ -221,14 +221,14 @@ async fn drop_owned_view_li<B: KvClient>(
     .await;
     {
       let mut acl = engine.catalog.acl.borrow_mut();
-      acl.drop_obj_acl(auth.tenant_id, auth.db_id, ObjAclKind::View, obj_id);
-      acl.drop_obj_owner(auth.tenant_id, auth.db_id, ObjAclKind::View, obj_id);
+      acl.drop_obj_acl(auth.org_id, auth.db_id, ObjAclKind::View, obj_id);
+      acl.drop_obj_owner(auth.org_id, auth.db_id, ObjAclKind::View, obj_id);
     }
     engine
       .catalog
       .dir
       .borrow_mut()
-      .drop_view_in(auth.tenant_id, auth.db_id, schema_id, &view_name);
+      .drop_view_in(auth.org_id, auth.db_id, schema_id, &view_name);
   }
   Ok(())
 }
@@ -242,11 +242,11 @@ async fn drop_owned_sequence_li<B: KvClient>(
   let seq_li: Vec<(SchemaId, u32, String)> = {
     let dir = engine.catalog.dir.borrow();
     dir
-      .sequence_li(auth.tenant_id, auth.db_id)
+      .sequence_li(auth.org_id, auth.db_id)
       .filter(|entry| {
         effective_obj_owner(
           engine,
-          auth.tenant_id,
+          auth.org_id,
           auth.db_id,
           ObjAclKind::Sequence,
           u64::from(entry.meta.pg_oid.get()),
@@ -266,7 +266,7 @@ async fn drop_owned_sequence_li<B: KvClient>(
   for (schema_id, pg_oid, seq_name) in seq_li {
     catalog_store::delete_sequence_row(
       &engine.catalog.kv,
-      auth.tenant_id,
+      auth.org_id,
       auth.db_id,
       schema_id,
       pg_oid,
@@ -277,7 +277,7 @@ async fn drop_owned_sequence_li<B: KvClient>(
     let obj_id = u64::from(pg_oid);
     let _ = catalog_store::delete_obj_acl(
       &engine.catalog.kv,
-      auth.tenant_id,
+      auth.org_id,
       auth.db_id,
       ObjAclKind::Sequence,
       obj_id,
@@ -286,7 +286,7 @@ async fn drop_owned_sequence_li<B: KvClient>(
     .await;
     let _ = catalog_store::delete_obj_owner(
       &engine.catalog.kv,
-      auth.tenant_id,
+      auth.org_id,
       auth.db_id,
       ObjAclKind::Sequence,
       obj_id,
@@ -295,15 +295,14 @@ async fn drop_owned_sequence_li<B: KvClient>(
     .await;
     {
       let mut acl = engine.catalog.acl.borrow_mut();
-      acl.drop_obj_acl(auth.tenant_id, auth.db_id, ObjAclKind::Sequence, obj_id);
-      acl.drop_obj_owner(auth.tenant_id, auth.db_id, ObjAclKind::Sequence, obj_id);
+      acl.drop_obj_acl(auth.org_id, auth.db_id, ObjAclKind::Sequence, obj_id);
+      acl.drop_obj_owner(auth.org_id, auth.db_id, ObjAclKind::Sequence, obj_id);
     }
-    engine.catalog.dir.borrow_mut().drop_sequence_in(
-      auth.tenant_id,
-      auth.db_id,
-      schema_id,
-      &seq_name,
-    );
+    engine
+      .catalog
+      .dir
+      .borrow_mut()
+      .drop_sequence_in(auth.org_id, auth.db_id, schema_id, &seq_name);
   }
   Ok(())
 }
@@ -318,11 +317,11 @@ async fn drop_owned_enum_li<B: KvClient>(
   let enum_li: Vec<(SchemaId, u32, String)> = {
     let dir = engine.catalog.dir.borrow();
     dir
-      .enum_li(auth.tenant_id, auth.db_id)
+      .enum_li(auth.org_id, auth.db_id)
       .filter(|item| {
         effective_obj_owner(
           engine,
-          auth.tenant_id,
+          auth.org_id,
           auth.db_id,
           ObjAclKind::Type,
           u64::from(item.pg_oid),
@@ -338,7 +337,7 @@ async fn drop_owned_enum_li<B: KvClient>(
       .catalog
       .dir
       .borrow()
-      .table_li(auth.tenant_id, auth.db_id)
+      .table_li(auth.org_id, auth.db_id)
       .any(|(_, t)| {
         t.meta
           .column_li
@@ -356,7 +355,7 @@ async fn drop_owned_enum_li<B: KvClient>(
     }
     catalog_store::delete_enum_row(
       &engine.catalog.kv,
-      auth.tenant_id,
+      auth.org_id,
       auth.db_id,
       schema_id,
       pg_oid,
@@ -367,7 +366,7 @@ async fn drop_owned_enum_li<B: KvClient>(
     let obj_id = u64::from(pg_oid);
     let _ = catalog_store::delete_obj_acl(
       &engine.catalog.kv,
-      auth.tenant_id,
+      auth.org_id,
       auth.db_id,
       ObjAclKind::Type,
       obj_id,
@@ -376,7 +375,7 @@ async fn drop_owned_enum_li<B: KvClient>(
     .await;
     let _ = catalog_store::delete_obj_owner(
       &engine.catalog.kv,
-      auth.tenant_id,
+      auth.org_id,
       auth.db_id,
       ObjAclKind::Type,
       obj_id,
@@ -385,14 +384,14 @@ async fn drop_owned_enum_li<B: KvClient>(
     .await;
     {
       let mut acl = engine.catalog.acl.borrow_mut();
-      acl.drop_obj_acl(auth.tenant_id, auth.db_id, ObjAclKind::Type, obj_id);
-      acl.drop_obj_owner(auth.tenant_id, auth.db_id, ObjAclKind::Type, obj_id);
+      acl.drop_obj_acl(auth.org_id, auth.db_id, ObjAclKind::Type, obj_id);
+      acl.drop_obj_owner(auth.org_id, auth.db_id, ObjAclKind::Type, obj_id);
     }
     engine
       .catalog
       .dir
       .borrow_mut()
-      .drop_enum_in(auth.tenant_id, auth.db_id, schema_id, &enum_name);
+      .drop_enum_in(auth.org_id, auth.db_id, schema_id, &enum_name);
   }
   Ok(())
 }
@@ -408,7 +407,7 @@ async fn drop_owned_schema_li<B: KvClient>(
     .catalog
     .dir
     .borrow()
-    .schema_li(auth.tenant_id, auth.db_id)
+    .schema_li(auth.org_id, auth.db_id)
     .filter(|schema| old_id_li.contains(&schema.owner_role_id) && schema.name.as_str() != "public")
     .cloned()
     .collect();
@@ -416,13 +415,13 @@ async fn drop_owned_schema_li<B: KvClient>(
     let empty = {
       let dir = engine.catalog.dir.borrow();
       !dir
-        .table_li(auth.tenant_id, auth.db_id)
+        .table_li(auth.org_id, auth.db_id)
         .any(|(_, embed)| embed.meta.schema_id == schema.schema_id)
         && !dir
-          .view_li(auth.tenant_id, auth.db_id)
+          .view_li(auth.org_id, auth.db_id)
           .any(|entry| entry.meta.schema_id == schema.schema_id)
         && !dir
-          .sequence_li(auth.tenant_id, auth.db_id)
+          .sequence_li(auth.org_id, auth.db_id)
           .any(|entry| entry.meta.schema_id == schema.schema_id)
     };
     if !empty {
@@ -440,17 +439,17 @@ async fn drop_owned_schema_li<B: KvClient>(
     engine
       .catalog
       .kv
-      .delete_schema(auth.tenant_id, auth.db_id, schema.schema_id, budget)
+      .delete_schema(auth.org_id, auth.db_id, schema.schema_id, budget)
       .await
       .map_err(store_diag)?;
     engine
       .tier2
-      .drop_schema_routine_li(auth.tenant_id, auth.db_id, schema.schema_id);
+      .drop_schema_routine_li(auth.org_id, auth.db_id, schema.schema_id);
     engine
       .catalog
       .dir
       .borrow_mut()
-      .drop_schema(auth.tenant_id, auth.db_id, schema.name.as_str());
+      .drop_schema(auth.org_id, auth.db_id, schema.name.as_str());
   }
   Ok(())
 }
@@ -465,11 +464,11 @@ async fn reassign_schema_and_table_li<B: KvClient>(
   let view_id_li: Vec<u64> = {
     let dir = engine.catalog.dir.borrow();
     dir
-      .view_li(auth.tenant_id, auth.db_id)
+      .view_li(auth.org_id, auth.db_id)
       .filter(|entry| {
         effective_obj_owner(
           engine,
-          auth.tenant_id,
+          auth.org_id,
           auth.db_id,
           ObjAclKind::View,
           u64::from(entry.meta.view_id),
@@ -486,11 +485,11 @@ async fn reassign_schema_and_table_li<B: KvClient>(
   let seq_id_li: Vec<u64> = {
     let dir = engine.catalog.dir.borrow();
     dir
-      .sequence_li(auth.tenant_id, auth.db_id)
+      .sequence_li(auth.org_id, auth.db_id)
       .filter(|entry| {
         effective_obj_owner(
           engine,
-          auth.tenant_id,
+          auth.org_id,
           auth.db_id,
           ObjAclKind::Sequence,
           u64::from(entry.meta.pg_oid.get()),
@@ -515,11 +514,11 @@ async fn reassign_schema_and_table_li<B: KvClient>(
   let enum_id_li: Vec<u64> = {
     let dir = engine.catalog.dir.borrow();
     dir
-      .enum_li(auth.tenant_id, auth.db_id)
+      .enum_li(auth.org_id, auth.db_id)
       .filter(|item| {
         effective_obj_owner(
           engine,
-          auth.tenant_id,
+          auth.org_id,
           auth.db_id,
           ObjAclKind::Type,
           u64::from(item.pg_oid),
@@ -537,26 +536,26 @@ async fn reassign_schema_and_table_li<B: KvClient>(
     .catalog
     .dir
     .borrow()
-    .schema_li(auth.tenant_id, auth.db_id)
+    .schema_li(auth.org_id, auth.db_id)
     .filter(|schema| old_id_li.contains(&schema.owner_role_id))
     .cloned()
     .collect();
   for mut schema in schema_li {
     schema.owner_role_id = new_owner;
-    catalog_store::persist_schema_row(&engine.catalog.kv, auth.tenant_id, &schema, budget)
+    catalog_store::persist_schema_row(&engine.catalog.kv, auth.org_id, &schema, budget)
       .await
       .map_err(store_diag)?;
     engine
       .catalog
       .dir
       .borrow_mut()
-      .insert_schema(auth.tenant_id, schema);
+      .insert_schema(auth.org_id, schema);
   }
   let table_li: Vec<EmbedTable> = engine
     .catalog
     .dir
     .borrow()
-    .table_li(auth.tenant_id, auth.db_id)
+    .table_li(auth.org_id, auth.db_id)
     .filter(|(_, embed)| old_id_li.contains(&embed.meta.owner))
     .map(|(_, embed)| embed.clone())
     .collect();
@@ -566,10 +565,10 @@ async fn reassign_schema_and_table_li<B: KvClient>(
     let part_entry =
       engine
         .tier2
-        .part_snapshot_for_table(auth.tenant_id, auth.db_id, embed.meta.table_id.get());
+        .part_snapshot_for_table(auth.org_id, auth.db_id, embed.meta.table_id.get());
     engine
       .persist_table_meta_with_part(
-        auth.tenant_id,
+        auth.org_id,
         auth.db_id,
         &embed.meta,
         part_entry.as_ref(),
@@ -578,7 +577,7 @@ async fn reassign_schema_and_table_li<B: KvClient>(
       .await
       .map_err(store_diag)?;
     if let Some(slot) = engine.catalog.dir.borrow_mut().table_mut_in(
-      auth.tenant_id,
+      auth.org_id,
       auth.db_id,
       embed.meta.schema_id,
       embed.meta.name.as_str(),

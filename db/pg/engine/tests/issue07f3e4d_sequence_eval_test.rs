@@ -57,15 +57,15 @@ async fn cell_str(
 }
 
 /// Builds one session over the simulator engine.
-async fn session(tenant: &str, database: &str) -> Result<EmbedSqlSession<MockTiKvClient>, String> {
+async fn session(org: &str, database: &str) -> Result<EmbedSqlSession<MockTiKvClient>, String> {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default()).map_err(|e| e.to_string())?);
-  let (tenant, db, role) = engine
-    .seed(tenant, database, "admin", TimeoutCeiling::default())
+  let (org, db, role) = engine
+    .seed(org, database, "admin", TimeoutCeiling::default())
     .await
     .map_err(|err| err.to_string())?;
   Ok(EmbedSqlSession::new(
     Rc::clone(&engine),
-    auth_lookup(tenant, db, role).identity,
+    auth_lookup(org, db, role).identity,
   ))
 }
 
@@ -105,7 +105,7 @@ fn builtin_wrapped_extension_call_runs_exactly_once_per_statement() -> TestResul
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default()).map_err(|e| e.to_string())?);
-    let (tenant, db, role) = engine
+    let (org, db, role) = engine
       .seed(
         "eval_once_t",
         "eval_once_db",
@@ -117,7 +117,7 @@ fn builtin_wrapped_extension_call_runs_exactly_once_per_statement() -> TestResul
     let hit_cnt = Rc::new(Cell::new(0_u32));
     let hit_cnt_fn = Rc::clone(&hit_cnt);
     engine.probe().plugin_reg.borrow_mut().register_func_in(
-      PluginScope::new(tenant.tenant_id, db.db_id),
+      PluginScope::new(org.org_id, db.db_id),
       PluginFuncDef::scalar(
         "count_ping",
         Vec::new(),
@@ -129,8 +129,7 @@ fn builtin_wrapped_extension_call_runs_exactly_once_per_statement() -> TestResul
       )
       .with_volatility(PluginVolatility::Volatile),
     );
-    let mut session =
-      EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(tenant, db, role).identity);
+    let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, db, role).identity);
     exec_all(
       &mut session,
       "CREATE FUNCTION outer_ping() RETURNS int4 LANGUAGE sql AS $$ SELECT abs(count_ping()) $$;",

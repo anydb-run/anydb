@@ -1,4 +1,4 @@
-//! Tenant, database and role administration commands.
+//! Org, database and role administration commands.
 
 use std::io::Write;
 
@@ -35,28 +35,28 @@ impl Plan {
   }
 }
 
-/// Runs one tenant subcommand.
-pub async fn run_tenant<W: Write>(
+/// Runs one org subcommand.
+pub async fn run_org<W: Write>(
   sub: &ArgMatches,
   cfg: &GlobalCfg,
   target: &Target,
   out: &mut W,
 ) -> Result<()> {
   let (name, matches) = subcommand(sub)?;
-  let plan = tenant_plan(name, matches, cfg)?;
+  let plan = org_plan(name, matches, cfg)?;
   let mut client = connect(cfg, target).await?;
   let result = plan.run(&mut client, cfg, out).await;
   client.close().await;
   result
 }
 
-fn tenant_plan(name: &str, matches: &ArgMatches, cfg: &GlobalCfg) -> Result<Plan> {
+fn org_plan(name: &str, matches: &ArgMatches, cfg: &GlobalCfg) -> Result<Plan> {
   match name {
     "create" => {
       let mut timeout = timeout_set(matches)?;
-      timeout.with_default(cfg.default_tenant_timeout);
-      let extra_li = tenant_option_li(matches)?;
-      Ok(Plan::One(sql::create_tenant(
+      timeout.with_default(cfg.default_org_timeout);
+      let extra_li = org_option_li(matches)?;
+      Ok(Plan::One(sql::create_org(
         required_text(matches, "name")?,
         &timeout,
         &extra_li,
@@ -64,18 +64,18 @@ fn tenant_plan(name: &str, matches: &ArgMatches, cfg: &GlobalCfg) -> Result<Plan
       )))
     }
     "list" => Ok(Plan::Query(
-      "SELECT DISTINCT tenant_id, tenant_name \
-       FROM pg_stat_tenant_usage ORDER BY tenant_name",
+      "SELECT DISTINCT org_id, org_name \
+       FROM pg_stat_org_usage ORDER BY org_name",
     )),
-    "drop" => Ok(Plan::One(sql::drop_tenant(
+    "drop" => Ok(Plan::One(sql::drop_org(
       required_text(matches, "name")?,
       flag(matches, "cascade"),
     ))),
     "set-timeout" => {
       let mut timeout = timeout_set(matches)?;
-      timeout.with_default(cfg.default_tenant_timeout);
+      timeout.with_default(cfg.default_org_timeout);
       let option_li = timeout.option_li();
-      Ok(Plan::One(sql::alter_tenant_set(
+      Ok(Plan::One(sql::alter_org_set(
         required_text(matches, "name")?,
         &option_li,
       )?))
@@ -83,14 +83,12 @@ fn tenant_plan(name: &str, matches: &ArgMatches, cfg: &GlobalCfg) -> Result<Plan
     "set-tls" => {
       let require = required_text(matches, "tls")? == "require";
       let option_li = [format!("{REQUIRE_TLS} = {require}")];
-      Ok(Plan::One(sql::alter_tenant_set(
+      Ok(Plan::One(sql::alter_org_set(
         required_text(matches, "name")?,
         &option_li,
       )?))
     }
-    other => Err(Error::Invalid(format!(
-      "unknown tenant subcommand `{other}`"
-    ))),
+    other => Err(Error::Invalid(format!("unknown org subcommand `{other}`"))),
   }
 }
 
@@ -192,7 +190,7 @@ fn role_plan(name: &str, matches: &ArgMatches) -> Result<Plan> {
   }
 }
 
-fn tenant_option_li(matches: &ArgMatches) -> Result<Vec<String>> {
+fn org_option_li(matches: &ArgMatches) -> Result<Vec<String>> {
   let mut option_li = Vec::with_capacity(2);
   if let Some(value) = u32_number(matches, "max-conn")? {
     option_li.push(format!("{MAX_CONN} = {value}"));

@@ -2,11 +2,9 @@
 
 use core::{slice::from_ref, str::from_utf8};
 
-use anydb_base::{EngineKind, TenantId, TimeoutBudget, Tso, cas_backoff_wait, strinc};
+use anydb_base::{EngineKind, OrgId, TimeoutBudget, Tso, cas_backoff_wait, strinc};
 use anydb_kv::{GcPd, KvClient, MutationEntry, TiKvTxn, TxnCfg, TxnMode};
-use anydb_tenant::{
-  AclDoc, AclDocKind, Error as AnydbTenantError, TenantRole, acl_doc_key, acl_doc_prefix,
-};
+use anydb_org::{AclDoc, AclDocKind, Error as AnydbOrgError, OrgRole, acl_doc_key, acl_doc_prefix};
 use anydb_valkey_proto::CmdArg;
 use hio::r#trait::RemoteWake;
 use ihash::{HashSet, HashSetExt};
@@ -29,10 +27,10 @@ pub(crate) enum AclDelUserOutcome {
 }
 
 impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServer<B, W, P> {
-  /// Reloads `tenant_name`'s runtime ACL documents when CDC marked them dirty.
+  /// Reloads `org_name`'s runtime ACL documents when CDC marked them dirty.
   ///
   /// The dirty flag is set by [`ValkeyCdcHandle`](crate::pubsub_hub::ValkeyCdcHandle)
-  /// when a peer commits a `SYS_TENANT_ACL_DOC` row, so a steady-state command
+  /// when a peer commits a `SYS_ORG_ACL_DOC` row, so a steady-state command
   /// performs no metadata round trip. `force` bypasses the flag for a local
   /// write or a credential miss.
   ///
@@ -45,11 +43,11 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
   /// Returns storage or wire decoding failures without replacing the in-memory table.
   pub(crate) async fn sync_acl_if_dirty(
     &self,
-    tenant_id: TenantId,
-    tenant_name: &str,
+    org_id: OrgId,
+    org_name: &str,
     force: bool,
   ) -> Result<Option<Tso>> {
-    // A feed reconnect bumps the global generation, so a tenant that loaded
+    // A feed reconnect bumps the global generation, so an org that loaded
     // its table below the current generation must reload even when it never
     // ran a script and was never explicitly marked dirty.
     let resync_gen = self.acl_sync.borrow().resync_gen;
@@ -57,20 +55,20 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       .acl_sync
       .borrow()
       .synced_gen
-      .get(&tenant_id)
+      .get(&org_id)
       .copied()
       .unwrap_or(0);
     // A feed reconnect forces the reload even without a dirty flag. The scan
-    // snapshot then becomes the tenant baseline that every older parked session
+    // snapshot then becomes the org baseline that every older parked session
     // is measured against.
     let resync = synced_gen < resync_gen;
-    if !force && !self.acl_sync.borrow().dirty.contains(&tenant_id) && !resync {
+    if !force && !self.acl_sync.borrow().dirty.contains(&org_id) && !resync {
       return Ok(None);
     }
     // The control-plane client is the same one the CAS writes through, so a
     // read never observes a different keyspace than the commit it follows.
     let client = self.control_client();
-    let begin = acl_doc_prefix(tenant_id, EngineKind::Valkey);
+    let begin = acl_doc_prefix(org_id, EngineKind::Valkey);
     let end = strinc(&begin).ok_or(Error::Protocol("valkey ACL prefix overflow"))?;
     let txn = TiKvTxn::begin(client.clone(), TxnCfg::optimistic(), TimeoutBudget::empty())
       .await
@@ -99,16 +97,14 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
           AclDoc::decode(&raw).map_err(|_| Error::Protocol("corrupt valkey ACL document"))?;
         match doc.kind {
           AclDocKind::User => record_li.push(decode_acl_user(
-            tenant_id,
-            tenant_name,
+            org_id,
+            org_name,
             doc.name.as_str(),
             &doc.rule_raw,
           )?),
-          AclDocKind::Role => role_li.push(decode_acl_role(
-            tenant_name,
-            doc.name.as_str(),
-            &doc.rule_raw,
-          )?),
+          AclDocKind::Role => {
+            role_li.push(decode_acl_role(org_name, doc.name.as_str(), &doc.rule_raw)?)
+          }
           _ => continue,
         }
       }
@@ -117,24 +113,24 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       }
     }
     drop(txn);
-    self.auth().replace_tenant_role_li(tenant_name, role_li);
-    self.auth().replace_tenant_user_li(tenant_name, record_li)?;
+    self.auth().replace_org_role_li(org_name, role_li);
+    self.auth().replace_org_user_li(org_name, record_li)?;
     self
       .auth()
-      .refresh_tenant_if_present(tenant_id, TimeoutBudget::empty())
+      .refresh_org_if_present(org_id, TimeoutBudget::empty())
       .await?;
-    self.acl_sync.borrow_mut().dirty.remove(&tenant_id);
+    self.acl_sync.borrow_mut().dirty.remove(&org_id);
     self
       .acl_sync
       .borrow_mut()
       .synced_gen
-      .insert(tenant_id, resync_gen);
+      .insert(org_id, resync_gen);
     if resync {
       // Every parked session scanned before this snapshot may have missed a
       // row the down feed never delivered, so the baseline advances
       // monotonically and forces those sessions through a full login.
       let mut sync = self.acl_sync.borrow_mut();
-      let slot = sync.resync_tso.entry(tenant_id).or_insert(0);
+      let slot = sync.resync_tso.entry(org_id).or_insert(0);
       *slot = (*slot).max(snapshot_tso);
     }
     Ok(Some(Tso::new(snapshot_tso)))
@@ -147,25 +143,25 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
   /// the loser conflicts at prewrite and retries from a fresh snapshot.
   async fn cas_set_acl_user(
     &self,
-    tenant_id: TenantId,
-    tenant_name: &str,
+    org_id: OrgId,
+    org_name: &str,
     user_name: &str,
     clause_li: &[Vec<u8>],
-  ) -> Result<(AclUserRecord, Tso, Option<TenantRole>)> {
+  ) -> Result<(AclUserRecord, Tso, Option<OrgRole>)> {
     let key = acl_doc_key(
-      tenant_id,
+      org_id,
       EngineKind::Valkey,
       AclDocKind::User.as_u8(),
       user_name,
     );
-    let guard = acl_guard_key(tenant_id);
+    let guard = acl_guard_key(org_id);
     let client = self.control_client();
     for attempt in 0..META_CAS_MAX_RETRY {
       let mut txn = TiKvTxn::begin(client.clone(), acl_txn_cfg(), TimeoutBudget::empty())
         .await
         .map_err(|err| kv_error("valkey ACL txn begin failed", err))?;
       txn.ensure_primary(&guard);
-      // Every ACL writer takes the tenant guard, then the user document and
+      // Every ACL writer takes the org guard, then the user document and
       // only then any role document. The fixed `guard -> doc -> role` order
       // removes the cross-region cycle a batched lock could form.
       let Some(_) = lock_and_fetch_or_retry(
@@ -189,17 +185,17 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
         continue;
       };
       let existing = decode_existing_user(
-        tenant_id,
-        tenant_name,
+        org_id,
+        org_name,
         user_name,
         value_li.first().and_then(|value| value.as_deref()),
       );
       let existing = finish_acl_txn(&mut txn, existing).await?;
       let updated = self
         .auth()
-        .preview_set_user_from(tenant_name, user_name, clause_li, existing);
+        .preview_set_user_from(org_name, user_name, clause_li, existing);
       let updated = finish_acl_txn(&mut txn, updated).await?;
-      // Every role reference is locked and rechecked under the tenant guard, so
+      // Every role reference is locked and rechecked under the org guard, so
       // a concurrent `ACL DELROLE` can never leave a dangling assignment.
       if !updated.role_name_li.is_empty() {
         let role_key_li: Vec<Vec<u8>> = updated
@@ -207,7 +203,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
           .iter()
           .map(|name| {
             acl_doc_key(
-              tenant_id,
+              org_id,
               EngineKind::Valkey,
               AclDocKind::Role.as_u8(),
               name.as_str(),
@@ -229,10 +225,10 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
           return Err(Error::Protocol("unknown ACL role"));
         }
       }
-      // The authoritative `SYS_TENANT_ROLE` row is written while the guard is
+      // The authoritative `SYS_ORG_ROLE` row is written while the guard is
       // still held, so a concurrent `SETUSER`/`DELUSER` can never leave the ACL
       // document and the role row describing different users.
-      let role = match self.auth().persist_runtime_role(&updated, tenant_id).await {
+      let role = match self.auth().persist_runtime_role(&updated, org_id).await {
         Ok(role) => role,
         Err(err) => {
           let _ = txn.rollback_in_place().await;
@@ -245,7 +241,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
           return Err(err);
         }
       };
-      let doc = acl_doc_from_record(tenant_id, &updated);
+      let doc = acl_doc_from_record(org_id, &updated);
       let doc = finish_acl_txn(&mut txn, doc).await?;
       let recorded = txn
         .record_mutation_li(vec![MutationEntry::put(&key, &doc)], &key)
@@ -263,34 +259,34 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     ))
   }
 
-  /// Applies `ACL SETUSER` by CAS-updating the tenant ACL document.
+  /// Applies `ACL SETUSER` by CAS-updating the org ACL document.
   ///
   /// # Errors
   ///
   /// Returns clause validation, codec, or KV commit errors without diverging local memory.
   pub(crate) async fn apply_acl_set_user(
     &self,
-    tenant_id: TenantId,
-    tenant_name: &str,
+    org_id: OrgId,
+    org_name: &str,
     user_name: &str,
     clause_li: &[Vec<u8>],
   ) -> Result<Tso> {
-    let _snapshot_tso = self.sync_acl_if_dirty(tenant_id, tenant_name, true).await?;
+    let _snapshot_tso = self.sync_acl_if_dirty(org_id, org_name, true).await?;
     let (updated, commit_tso, role) = self
-      .cas_set_acl_user(tenant_id, tenant_name, user_name, clause_li)
+      .cas_set_acl_user(org_id, org_name, user_name, clause_li)
       .await?;
     if let Some(role) = role {
       self.auth().install_runtime_role(role)?;
     }
     self.auth().upsert_user(updated);
-    self.advance_acl_change_tso(tenant_id, commit_tso.get());
-    self.advance_acl_user_change_tso(tenant_id, user_name, commit_tso.get());
+    self.advance_acl_change_tso(org_id, commit_tso.get());
+    self.advance_acl_user_change_tso(org_id, user_name, commit_tso.get());
     Ok(commit_tso)
   }
 
   /// Deletes a batch of runtime ACL users from `<prefix>_sys`.
   ///
-  /// The tenant guard and the target rows are locked before they are read, so
+  /// The org guard and the target rows are locked before they are read, so
   /// the batch commits once and serializes with every other ACL writer.
   ///
   /// # Errors
@@ -298,8 +294,8 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
   /// Returns storage errors without mutating in-memory users on a failed delete.
   pub(crate) async fn apply_acl_del_user_li(
     &self,
-    tenant_id: TenantId,
-    tenant_name: &str,
+    org_id: OrgId,
+    org_name: &str,
     raw_name_li: &[CmdArg<'_>],
   ) -> Result<AclDelUserOutcome> {
     let mut name_li = Vec::with_capacity(raw_name_li.len());
@@ -319,16 +315,9 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     }
     let key_li: Vec<Vec<u8>> = name_li
       .iter()
-      .map(|name| {
-        acl_doc_key(
-          tenant_id,
-          EngineKind::Valkey,
-          AclDocKind::User.as_u8(),
-          name,
-        )
-      })
+      .map(|name| acl_doc_key(org_id, EngineKind::Valkey, AclDocKind::User.as_u8(), name))
       .collect();
-    let guard = acl_guard_key(tenant_id);
+    let guard = acl_guard_key(org_id);
     let client = self.control_client();
     'attempt: for attempt in 0..META_CAS_MAX_RETRY {
       let mut txn = TiKvTxn::begin(client.clone(), acl_txn_cfg(), TimeoutBudget::empty())
@@ -346,11 +335,11 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
         continue;
       };
       // The guard waits for in-flight ACL writers, so this scan sees every commit.
-      let synced = self.sync_acl_if_dirty(tenant_id, tenant_name, true).await;
+      let synced = self.sync_acl_if_dirty(org_id, org_name, true).await;
       let snapshot_tso = finish_acl_txn(&mut txn, synced).await?;
       // A resident role needs its authoritative row; deleting only its override fakes success.
       for name in &name_li {
-        if self.auth().is_resident_role(tenant_name, name) {
+        if self.auth().is_resident_role(org_name, name) {
           let _ = txn.rollback_in_place().await;
           return Ok(AclDelUserOutcome::ResidentRole(Box::from(*name)));
         }
@@ -372,7 +361,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
         // names must not resume even though this node deleted no row.
         let tso = snapshot_tso.map_or(0, Tso::get);
         for name in &name_li {
-          self.advance_acl_user_change_tso(tenant_id, name, tso);
+          self.advance_acl_user_change_tso(org_id, name, tso);
         }
         let _ = txn.rollback_in_place().await;
         return Ok(AclDelUserOutcome::Removed {
@@ -389,7 +378,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
         };
         let record = AclDoc::decode(raw)
           .map_err(|_| Error::Protocol("corrupt valkey ACL document"))
-          .and_then(|doc| decode_acl_user(tenant_id, tenant_name, name, &doc.rule_raw));
+          .and_then(|doc| decode_acl_user(org_id, org_name, name, &doc.rule_raw));
         match record {
           Ok(record) => deleted_record_li.push(record),
           Err(err) => {
@@ -400,14 +389,14 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       }
       // Dropping the authoritative role rows inside the guard critical section
       // keeps the ACL document and the role table in step even when a peer
-      // concurrently runs `SETUSER`/`DELUSER` on the same tenant.
+      // concurrently runs `SETUSER`/`DELUSER` on the same org.
       for record in &deleted_record_li {
         if !record.is_runtime_role {
           continue;
         }
         if let Err(err) = self
           .auth()
-          .persist_drop_runtime_role(tenant_id, record.role_id)
+          .persist_drop_runtime_role(org_id, record.role_id)
           .await
         {
           let _ = txn.rollback_in_place().await;
@@ -442,17 +431,17 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
         if record.is_runtime_role {
           self
             .auth()
-            .install_drop_runtime_role(tenant_id, record.role_id)?;
+            .install_drop_runtime_role(org_id, record.role_id)?;
         }
       }
       for name in &existing_li {
-        let _removed = self.auth().del_user(tenant_name, name);
+        let _removed = self.auth().del_user(org_name, name);
       }
       // Revoke every requested name, including one a peer already removed.
       for name in &name_li {
-        self.advance_acl_user_change_tso(tenant_id, name, commit_tso.get());
+        self.advance_acl_user_change_tso(org_id, name, commit_tso.get());
       }
-      self.advance_acl_change_tso(tenant_id, commit_tso.get());
+      self.advance_acl_change_tso(org_id, commit_tso.get());
       return Ok(AclDelUserOutcome::Removed {
         removed,
         commit_tso,
@@ -464,18 +453,18 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
   /// Applies one runtime RBAC role with a transaction-scoped CAS.
   async fn cas_set_acl_role(
     &self,
-    tenant_id: TenantId,
-    tenant_name: &str,
+    org_id: OrgId,
+    org_name: &str,
     role_name: &str,
     clause_li: &[Vec<u8>],
   ) -> Result<(AclRoleRecord, Tso)> {
     let key = acl_doc_key(
-      tenant_id,
+      org_id,
       EngineKind::Valkey,
       AclDocKind::Role.as_u8(),
       role_name,
     );
-    let guard = acl_guard_key(tenant_id);
+    let guard = acl_guard_key(org_id);
     let client = self.control_client();
     for attempt in 0..META_CAS_MAX_RETRY {
       let mut txn = TiKvTxn::begin(client.clone(), acl_txn_cfg(), TimeoutBudget::empty())
@@ -503,16 +492,16 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
         continue;
       };
       let existing = decode_existing_role(
-        tenant_name,
+        org_name,
         role_name,
         value_li.first().and_then(|value| value.as_deref()),
       );
       let existing = finish_acl_txn(&mut txn, existing).await?;
       let updated = self
         .auth()
-        .preview_set_role_from(tenant_name, role_name, clause_li, existing);
+        .preview_set_role_from(org_name, role_name, clause_li, existing);
       let updated = finish_acl_txn(&mut txn, updated).await?;
-      let doc = acl_doc_from_role(tenant_id, &updated);
+      let doc = acl_doc_from_role(org_id, &updated);
       let doc = finish_acl_txn(&mut txn, doc).await?;
       let recorded = txn
         .record_mutation_li(vec![MutationEntry::put(&key, &doc)], &key)
@@ -530,35 +519,35 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     ))
   }
 
-  /// Applies `ACL SETROLE` by CAS-updating the tenant role document.
+  /// Applies `ACL SETROLE` by CAS-updating the org role document.
   ///
   /// # Errors
   ///
   /// Returns clause validation, codec, or KV commit errors without diverging local memory.
   pub(crate) async fn apply_acl_set_role(
     &self,
-    tenant_id: TenantId,
-    tenant_name: &str,
+    org_id: OrgId,
+    org_name: &str,
     role_name: &str,
     clause_li: &[Vec<u8>],
   ) -> Result<Tso> {
-    let _snapshot_tso = self.sync_acl_if_dirty(tenant_id, tenant_name, true).await?;
+    let _snapshot_tso = self.sync_acl_if_dirty(org_id, org_name, true).await?;
     let (updated, commit_tso) = self
-      .cas_set_acl_role(tenant_id, tenant_name, role_name, clause_li)
+      .cas_set_acl_role(org_id, org_name, role_name, clause_li)
       .await?;
     self.auth().upsert_role(updated);
-    self.advance_acl_change_tso(tenant_id, commit_tso.get());
+    self.advance_acl_change_tso(org_id, commit_tso.get());
     // Every member inherits the edited selectors, so its parked sessions reject
     // the stale policy on resume.
-    for user in self.auth().user_name_li_with_role(tenant_name, role_name) {
-      self.advance_acl_user_change_tso(tenant_id, &user, commit_tso.get());
+    for user in self.auth().user_name_li_with_role(org_name, role_name) {
+      self.advance_acl_user_change_tso(org_id, &user, commit_tso.get());
     }
     Ok(commit_tso)
   }
 
   /// Deletes a batch of runtime RBAC roles from `<prefix>_sys`.
   ///
-  /// The tenant guard, every target role row and the member scan are serialized
+  /// The org guard, every target role row and the member scan are serialized
   /// inside one pessimistic transaction. A concurrent `ACL SETUSER ... role=r1`
   /// therefore either commits before the scan (and blocks the delete) or waits
   /// for this commit and then fails its own role existence assertion, so no
@@ -570,8 +559,8 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
   /// error without mutating in-memory roles on a failed delete.
   pub(crate) async fn apply_acl_del_role_li(
     &self,
-    tenant_id: TenantId,
-    tenant_name: &str,
+    org_id: OrgId,
+    org_name: &str,
     raw_name_li: &[CmdArg<'_>],
   ) -> Result<(u64, Tso)> {
     let mut name_li = Vec::with_capacity(raw_name_li.len());
@@ -586,8 +575,8 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     if name_li.is_empty() {
       return Ok((0, Tso::ZERO));
     }
-    let _snapshot_tso = self.sync_acl_if_dirty(tenant_id, tenant_name, true).await?;
-    let guard = acl_guard_key(tenant_id);
+    let _snapshot_tso = self.sync_acl_if_dirty(org_id, org_name, true).await?;
+    let guard = acl_guard_key(org_id);
     let client = self.control_client();
     for attempt in 0..META_CAS_MAX_RETRY {
       let mut txn = TiKvTxn::begin(client.clone(), acl_txn_cfg(), TimeoutBudget::empty())
@@ -605,14 +594,14 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
         continue;
       };
       // The guard serializes this delete with every `ACL SETUSER` of the
-      // tenant. Acquiring it waited for any in-flight writer to commit, so a
+      // org. Acquiring it waited for any in-flight writer to commit, so a
       // fresh scan now observes every member that was just added.
-      let synced = self.sync_acl_if_dirty(tenant_id, tenant_name, true).await;
+      let synced = self.sync_acl_if_dirty(org_id, org_name, true).await;
       finish_acl_txn(&mut txn, synced).await?;
       for name in &name_li {
         if !self
           .auth()
-          .user_name_li_with_role(tenant_name, name)
+          .user_name_li_with_role(org_name, name)
           .is_empty()
         {
           let _ = txn.rollback_in_place().await;
@@ -621,14 +610,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       }
       let key_li: Vec<Vec<u8>> = name_li
         .iter()
-        .map(|name| {
-          acl_doc_key(
-            tenant_id,
-            EngineKind::Valkey,
-            AclDocKind::Role.as_u8(),
-            name,
-          )
-        })
+        .map(|name| acl_doc_key(org_id, EngineKind::Valkey, AclDocKind::Role.as_u8(), name))
         .collect();
       let Some(value_li) = lock_and_fetch_or_retry(
         &mut txn,
@@ -670,12 +652,12 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
         .map_err(|_| Error::Protocol("valkey ACL role delete count overflow"))?;
       for name in existing_li {
         // Read members before the row disappears; a racing grant may still use it.
-        for user in self.auth().user_name_li_with_role(tenant_name, name) {
-          self.advance_acl_user_change_tso(tenant_id, &user, commit_tso.get());
+        for user in self.auth().user_name_li_with_role(org_name, name) {
+          self.advance_acl_user_change_tso(org_id, &user, commit_tso.get());
         }
-        let _removed = self.auth().del_role(tenant_name, name);
+        let _removed = self.auth().del_role(org_name, name);
       }
-      self.advance_acl_change_tso(tenant_id, commit_tso.get());
+      self.advance_acl_change_tso(org_id, commit_tso.get());
       return Ok((removed, commit_tso));
     }
     Err(Error::Protocol("valkey ACL role delete retry exhausted"))
@@ -686,7 +668,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
 ///
 /// The rollback is awaited instead of relying on `Drop`, because a dropped
 /// transaction only schedules its rollback on the background group. A caller
-/// that retries immediately (or the next command on the same tenant) must not
+/// that retries immediately (or the next command on the same org) must not
 /// wait for a guard lock that this transaction still holds.
 async fn finish_acl_txn<B: KvClient + Clone + 'static, T>(
   txn: &mut TiKvTxn<B>,
@@ -698,10 +680,10 @@ async fn finish_acl_txn<B: KvClient + Clone + 'static, T>(
   result
 }
 
-/// Decodes the existing user row read under the tenant guard.
+/// Decodes the existing user row read under the org guard.
 fn decode_existing_user(
-  tenant_id: TenantId,
-  tenant_name: &str,
+  org_id: OrgId,
+  org_name: &str,
   user_name: &str,
   raw: Option<&[u8]>,
 ) -> Result<Option<AclUserRecord>> {
@@ -709,12 +691,12 @@ fn decode_existing_user(
     return Ok(None);
   };
   let doc = AclDoc::decode(raw).map_err(|_| Error::Protocol("corrupt valkey ACL document"))?;
-  decode_acl_user(tenant_id, tenant_name, user_name, &doc.rule_raw).map(Some)
+  decode_acl_user(org_id, org_name, user_name, &doc.rule_raw).map(Some)
 }
 
-/// Decodes the existing role row read under the tenant guard.
+/// Decodes the existing role row read under the org guard.
 fn decode_existing_role(
-  tenant_name: &str,
+  org_name: &str,
   role_name: &str,
   raw: Option<&[u8]>,
 ) -> Result<Option<AclRoleRecord>> {
@@ -722,18 +704,18 @@ fn decode_existing_role(
     return Ok(None);
   };
   let doc = AclDoc::decode(raw).map_err(|_| Error::Protocol("corrupt valkey ACL document"))?;
-  decode_acl_role(tenant_name, role_name, &doc.rule_raw).map(Some)
+  decode_acl_role(org_name, role_name, &doc.rule_raw).map(Some)
 }
 
-/// Reserved tenant-level serialization row of every ACL mutation.
+/// Reserved org-level serialization row of every ACL mutation.
 ///
 /// The prefix is outside the ACL document range, so the ACL scan never tries to
 /// decode it, while every peer using the same bytes serializes its writes.
-fn acl_guard_key(tenant_id: TenantId) -> Vec<u8> {
+fn acl_guard_key(org_id: OrgId) -> Vec<u8> {
   const GUARD_PREFIX: &[u8] = b"\x00anydb_valkey_acl_guard\x00";
   let mut key = Vec::with_capacity(GUARD_PREFIX.len() + 8);
   key.extend_from_slice(GUARD_PREFIX);
-  key.extend_from_slice(&tenant_id.get().to_be_bytes());
+  key.extend_from_slice(&org_id.get().to_be_bytes());
   key
 }
 
@@ -746,26 +728,26 @@ fn acl_txn_cfg() -> TxnCfg {
 }
 
 /// Encodes one runtime ACL user as its `<prefix>_sys` document row.
-fn acl_doc_from_record(tenant_id: TenantId, record: &AclUserRecord) -> Result<Vec<u8>> {
+fn acl_doc_from_record(org_id: OrgId, record: &AclUserRecord) -> Result<Vec<u8>> {
   AclDoc {
-    tenant_id,
+    org_id,
     engine: EngineKind::Valkey,
     kind: AclDocKind::User,
     name: record.name.clone(),
     verifier_li: record.verifier_li.clone(),
     selector_li: Vec::new(),
     rbac_role_li: record.role_name_li.clone(),
-    rule_raw: encode_acl_user(tenant_id, record)?,
+    rule_raw: encode_acl_user(org_id, record)?,
     commit_ts: Tso::ZERO,
   }
   .encode()
-  .map_err(tenant_error)
+  .map_err(org_error)
 }
 
 /// Encodes one runtime RBAC role as its `<prefix>_sys` document row.
-fn acl_doc_from_role(tenant_id: TenantId, record: &AclRoleRecord) -> Result<Vec<u8>> {
+fn acl_doc_from_role(org_id: OrgId, record: &AclRoleRecord) -> Result<Vec<u8>> {
   AclDoc {
-    tenant_id,
+    org_id,
     engine: EngineKind::Valkey,
     kind: AclDocKind::Role,
     name: record.name.clone(),
@@ -776,13 +758,13 @@ fn acl_doc_from_role(tenant_id: TenantId, record: &AclRoleRecord) -> Result<Vec<
     commit_ts: Tso::ZERO,
   }
   .encode()
-  .map_err(tenant_error)
+  .map_err(org_error)
 }
 
-/// Maps one tenant control-plane failure onto the server error.
-fn tenant_error(err: anydb_tenant::Error) -> Error {
+/// Maps one org control-plane failure onto the server error.
+fn org_error(err: anydb_org::Error) -> Error {
   match err {
-    AnydbTenantError::Base(base) => Error::Base(base),
+    AnydbOrgError::Base(base) => Error::Base(base),
     _ => Error::Protocol("valkey ACL metadata operation failed"),
   }
 }

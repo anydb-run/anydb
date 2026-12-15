@@ -19,7 +19,7 @@ use anydb_base::{EngineKind, TimeoutBudget, TimeoutCeiling};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_kv_mock::MockTiKvClient;
 use anydb_pg_abi::PgAbiHost;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgTenantAuth};
+use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgOrgAuth};
 use anydb_plugin_spi::PluginSet;
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -29,8 +29,8 @@ use pl_sql::{cell_str, exec_all, exec_err};
 type TestResult = Result<(), String>;
 
 async fn login(
-  auth: &PgTenantAuth<MockTiKvClient>,
-  tenant: &str,
+  auth: &PgOrgAuth<MockTiKvClient>,
+  org: &str,
   role: &str,
   db: &str,
 ) -> Result<SessionIdentity, String> {
@@ -39,10 +39,10 @@ async fn login(
     engine: EngineKind::Pg,
     role_name: role,
     database_name: db,
-    tenant_hint: Some(tenant),
+    org_hint: Some(org),
     sni_host: None,
     is_tls: false,
-    default_tenant: Some(tenant),
+    default_org: Some(org),
   };
   auth
     .resolve_auth(&req, TimeoutBudget::empty(), &abort.token())
@@ -53,13 +53,13 @@ async fn login(
 
 struct Fixture {
   engine: Rc<EngineCtx<MockTiKvClient>>,
-  auth: PgTenantAuth<MockTiKvClient>,
+  auth: PgOrgAuth<MockTiKvClient>,
   admin: EmbedSqlSession<MockTiKvClient>,
-  tenant: String,
+  org: String,
 }
 
 /// Builds an engine with the compiled C fixture on its native search path.
-async fn build(tenant: &str) -> Result<Fixture, String> {
+async fn build(org: &str) -> Result<Fixture, String> {
   let so_path = PgAbiHost::fixture_so_path().ok_or_else(|| String::from("missing C fixture"))?;
   let so_path = so_path
     .to_str()
@@ -75,27 +75,26 @@ async fn build(tenant: &str) -> Result<Fixture, String> {
     .apply_plugin_set(&PluginSet::new().with_native_dir(native_dir))
     .map_err(|err| err.to_string())?;
   let _ = engine
-    .seed(tenant, "main_db", "admin", TimeoutCeiling::default())
+    .seed(org, "main_db", "admin", TimeoutCeiling::default())
     .await
     .map_err(|err| err.to_string())?;
-  let auth =
-    PgTenantAuth::new(Rc::clone(&engine), 0, Some(tenant)).map_err(|err| err.to_string())?;
-  let admin_id = login(&auth, tenant, "admin", "main_db").await?;
+  let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(org)).map_err(|err| err.to_string())?;
+  let admin_id = login(&auth, org, "admin", "main_db").await?;
   Ok(Fixture {
     admin: EmbedSqlSession::new(Rc::clone(&engine), admin_id),
     engine,
     auth,
-    tenant: tenant.to_owned(),
+    org: org.to_owned(),
   })
 }
 
 async fn session(
   engine: &Rc<EngineCtx<MockTiKvClient>>,
-  auth: &PgTenantAuth<MockTiKvClient>,
-  tenant: &str,
+  auth: &PgOrgAuth<MockTiKvClient>,
+  org: &str,
   role: &str,
 ) -> Result<EmbedSqlSession<MockTiKvClient>, String> {
-  let id = login(auth, tenant, role, "main_db").await?;
+  let id = login(auth, org, role, "main_db").await?;
   Ok(EmbedSqlSession::new(Rc::clone(engine), id))
 }
 
@@ -126,20 +125,20 @@ fn c_func_unqualified_sql(so_path: &str) -> String {
 fn c_function_ddl_uses_schema_owner_boundary() -> TestResult {
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(async {
-    let tenant = "rev07f3e2b_cfunc";
-    let f = build(tenant).await?;
+    let org = "rev07f3e2b_cfunc";
+    let f = build(org).await?;
     let mut admin = f.admin;
     exec_all(&mut admin, ROLE_SETUP).await?;
     let so_path = PgAbiHost::fixture_so_path()
       .and_then(|path| path.to_str().map(str::to_owned))
       .ok_or_else(|| String::from("missing C fixture"))?;
-    let mut alice = session(&f.engine, &f.auth, tenant, "alice").await?;
+    let mut alice = session(&f.engine, &f.auth, org, "alice").await?;
     exec_all(&mut alice, &c_func_sql("c_s", &so_path)).await?;
     let baseline = cell_str(&mut admin, "SELECT c_probe(2, 3);")
       .await?
       .ok_or_else(|| String::from("c_probe returned no row"))?;
 
-    let mut bob = session(&f.engine, &f.auth, &f.tenant, "bob").await?;
+    let mut bob = session(&f.engine, &f.auth, &f.org, "bob").await?;
     // Bob owns `bypass_s` and may create there, but the name already lives in
     // Alice's schema, so the replacement must be rejected.
     assert_eq!(
@@ -202,8 +201,8 @@ fn c_function_ddl_uses_schema_owner_boundary() -> TestResult {
 fn qualified_c_function_creates_with_empty_search_path() -> TestResult {
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(async {
-    let tenant = "rev07f3e2c_cfunc";
-    let f = build(tenant).await?;
+    let org = "rev07f3e2c_cfunc";
+    let f = build(org).await?;
     let mut admin = f.admin;
     exec_all(&mut admin, "CREATE SCHEMA c_s;").await?;
     let so_path = PgAbiHost::fixture_so_path()

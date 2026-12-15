@@ -69,17 +69,17 @@ impl<B: KvClient> EngineCtx<B> {
     }
   }
 
-  /// Allocates one distributed view identifier inside `(tenant_id, db_id)`.
+  /// Allocates one distributed view identifier inside `(org_id, db_id)`.
   pub async fn alloc_view_id(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     budget: TimeoutBudget,
   ) -> Result<u32> {
     let raw = self
       .catalog
       .sys_id
-      .next_view_id(tenant_id, db_id, now_ms(), budget)
+      .next_view_id(org_id, db_id, now_ms(), budget)
       .await
       .map_err(Error::from)?;
     u32::try_from(raw).map_err(|_| {
@@ -89,17 +89,17 @@ impl<B: KvClient> EngineCtx<B> {
     })
   }
 
-  /// Allocates one distributed PostgreSQL OID inside `(tenant_id, db_id)`.
+  /// Allocates one distributed PostgreSQL OID inside `(org_id, db_id)`.
   pub async fn alloc_oid(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     budget: TimeoutBudget,
   ) -> Result<u32> {
     self
       .catalog
       .sys_id
-      .next_oid(tenant_id, db_id, now_ms(), budget)
+      .next_oid(org_id, db_id, now_ms(), budget)
       .await
       .map_err(Error::from)
   }
@@ -112,26 +112,26 @@ impl<B: KvClient> EngineCtx<B> {
   /// allocator contract forbids.
   pub async fn alloc_nonzero_oid(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     budget: TimeoutBudget,
   ) -> Result<NonZeroU32> {
-    let oid = self.alloc_oid(tenant_id, db_id, budget).await?;
+    let oid = self.alloc_oid(org_id, db_id, budget).await?;
     NonZeroU32::new(oid)
       .ok_or_else(|| Error::Runtime(Box::new(String::from("allocated OID is zero"))))
   }
 
-  /// Allocates one distributed synthetic row handle inside `(tenant_id, db_id)`.
+  /// Allocates one distributed synthetic row handle inside `(org_id, db_id)`.
   pub async fn alloc_row_id(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     budget: TimeoutBudget,
   ) -> Result<i64> {
     self
       .catalog
       .sys_id
-      .next_row_id(tenant_id, db_id, now_ms(), budget)
+      .next_row_id(org_id, db_id, now_ms(), budget)
       .await
       .map_err(Error::from)
   }
@@ -159,7 +159,7 @@ impl<B: KvClient> EngineCtx<B> {
   /// Resolves the distributed key of one sequence.
   pub(crate) fn sequence_auto_key(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     schema_id: SchemaId,
     name: &str,
@@ -167,14 +167,14 @@ impl<B: KvClient> EngineCtx<B> {
   ) -> Result<(AutoIdKey, AutoIdKind)> {
     self
       .sequence_runtime()
-      .auto_key(tenant_id, db_id, schema_id, name, pg_oid)
+      .auto_key(org_id, db_id, schema_id, name, pg_oid)
   }
 
   /// Reserves the next value of one sequence into a session-scoped sequence state.
   pub(crate) async fn alloc_sequence_nextval_for(
     &self,
     sequence: &Rc<RefCell<SequenceState>>,
-    key: (TenantId, DatabaseId, SchemaId, &str),
+    key: (OrgId, DatabaseId, SchemaId, &str),
     budget: TimeoutBudget,
   ) -> Result<i64> {
     self.ensure_db_loaded(key.0, key.1, budget).await?;
@@ -193,10 +193,10 @@ impl<B: KvClient> EngineCtx<B> {
     self
       .sequence_runtime_for(Rc::clone(sequence))
       .refill_pending(
-        |tenant_id, db_id| {
+        |org_id, db_id| {
           Box::pin(async move {
             self
-              .ensure_db_loaded(tenant_id, db_id, budget)
+              .ensure_db_loaded(org_id, db_id, budget)
               .await
               .map(|_| ())
           })
@@ -211,10 +211,10 @@ impl<B: KvClient> EngineCtx<B> {
     self
       .sequence_runtime()
       .refill_pending(
-        |tenant_id, db_id| {
+        |org_id, db_id| {
           Box::pin(async move {
             self
-              .ensure_db_loaded(tenant_id, db_id, budget)
+              .ensure_db_loaded(org_id, db_id, budget)
               .await
               .map(|_| ())
           })
@@ -226,9 +226,7 @@ impl<B: KvClient> EngineCtx<B> {
 
   /// Persists and rebases a sequence watermark to `(value, is_called)`.
   pub async fn reset_sequence(&self, req: &SetvalRequest, budget: TimeoutBudget) -> Result<()> {
-    self
-      .ensure_db_loaded(req.tenant_id, req.db_id, budget)
-      .await?;
+    self.ensure_db_loaded(req.org_id, req.db_id, budget).await?;
     self.sequence_runtime().apply_setval(req, budget).await
   }
 
@@ -274,7 +272,7 @@ type SysResult<T> = anydb_sysview::Result<T>;
 /// Session and namespace of one parked advisory request.
 #[derive(Debug, Clone, Copy)]
 struct AdvisoryScope {
-  tenant: TenantId,
+  org: OrgId,
   db: DatabaseId,
   session: u64,
   budget: TimeoutBudget,
@@ -286,7 +284,7 @@ impl<B: KvClient> EngineHooks for EngineCtx<B> {
 
   fn advisory_call(
     &self,
-    tenant: TenantId,
+    org: OrgId,
     db: DatabaseId,
     session: u64,
     budget: TimeoutBudget,
@@ -299,7 +297,7 @@ impl<B: KvClient> EngineHooks for EngineCtx<B> {
         .ok()
         .and_then(|pid| self.session_cancel_token(pid)),
       scope: AdvisoryScope {
-        tenant,
+        org,
         db,
         session,
         budget,
@@ -451,12 +449,7 @@ async fn run_advisory<B: KvClient>(
     }
     AdvisoryOp::UnlockAll => {
       manager
-        .release_session(
-          scope.tenant.get(),
-          scope.db.get(),
-          scope.session,
-          scope.budget,
-        )
+        .release_session(scope.org.get(), scope.db.get(), scope.session, scope.budget)
         .await
         .map_err(advisory_error)?;
       wake.signal();
@@ -474,9 +467,9 @@ fn advisory_req(
   shared: bool,
 ) -> anydb_catalog::LockReq {
   if shared {
-    LockReq::shared(scope.tenant.get(), scope.db.get(), id, mode, scope.session)
+    LockReq::shared(scope.org.get(), scope.db.get(), id, mode, scope.session)
   } else {
-    LockReq::new(scope.tenant.get(), scope.db.get(), id, mode, scope.session)
+    LockReq::new(scope.org.get(), scope.db.get(), id, mode, scope.session)
   }
 }
 

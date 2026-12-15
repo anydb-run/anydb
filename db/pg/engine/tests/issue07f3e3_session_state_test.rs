@@ -9,7 +9,7 @@ use std::{rc::Rc, time::Instant};
 use anydb_base::{DatabaseId, EngineKind, TimeoutBudget, TimeoutCeiling};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_kv_mock::MockTiKvClient;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgTenantAuth};
+use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgOrgAuth};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -26,10 +26,10 @@ async fn exec(session: &mut EmbedSqlSession<MockTiKvClient>, sql: &str) -> Resul
     .map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))
 }
 
-const TENANT: &str = "rev07f3e3_state";
+const ORG: &str = "rev07f3e3_state";
 
 async fn login(
-  auth: &PgTenantAuth<MockTiKvClient>,
+  auth: &PgOrgAuth<MockTiKvClient>,
   role: &str,
   db: &str,
 ) -> Result<SessionIdentity, String> {
@@ -38,10 +38,10 @@ async fn login(
     engine: EngineKind::Pg,
     role_name: role,
     database_name: db,
-    tenant_hint: Some(TENANT),
+    org_hint: Some(ORG),
     sni_host: None,
     is_tls: false,
-    default_tenant: Some(TENANT),
+    default_org: Some(ORG),
   };
   auth
     .resolve_auth(&req, TimeoutBudget::empty(), &abort.token())
@@ -50,15 +50,14 @@ async fn login(
     .map_err(|err| format!("{err:?}"))
 }
 
-async fn build() -> Result<(Rc<EngineCtx<MockTiKvClient>>, PgTenantAuth<MockTiKvClient>), String> {
+async fn build() -> Result<(Rc<EngineCtx<MockTiKvClient>>, PgOrgAuth<MockTiKvClient>), String> {
   let cfg = AnyDbConfig::default();
   let engine = Rc::new(support::mock_engine(&cfg).map_err(|err| err.to_string())?);
   engine
-    .seed(TENANT, "main_db", "admin", TimeoutCeiling::default())
+    .seed(ORG, "main_db", "admin", TimeoutCeiling::default())
     .await
     .map_err(|err| err.to_string())?;
-  let auth =
-    PgTenantAuth::new(Rc::clone(&engine), 0, Some(TENANT)).map_err(|err| err.to_string())?;
+  let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(ORG)).map_err(|err| err.to_string())?;
   Ok((engine, auth))
 }
 
@@ -93,7 +92,7 @@ fn validate_session_access_reports_exact_sqlstate() -> TestResult {
 
     // An expired budget faults the first catalog read. The KV timeout class
     // must pass through instead of collapsing into an internal error.
-    engine.mark_db_stale(gate_id.tenant_id, gate_id.db_id, 0, None);
+    engine.mark_db_stale(gate_id.org_id, gate_id.db_id, 0, None);
     let expired = TimeoutBudget::new(Some(Instant::now()), None, None);
     let diag = engine
       .validate_session_access(&gate_id, false, expired)
@@ -167,7 +166,7 @@ fn startup_role_missing_and_database_scope_report_exact_sqlstate() -> TestResult
       .probe()
       .dir
       .borrow()
-      .database(miss_id.tenant_id, "db_b")
+      .database(miss_id.org_id, "db_b")
       .ok_or("db_b missing")?;
     let mut in_b = scope_id;
     in_b.db_id = db_b_id;

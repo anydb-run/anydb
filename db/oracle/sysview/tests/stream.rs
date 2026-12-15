@@ -3,7 +3,7 @@
 use anydb_oracle_sysview::{DictDatabase, Error};
 mod support;
 
-use anydb_base::{ColId, DatabaseId, OwnedDatum, SchemaId, SqlType, TableId, TenantId};
+use anydb_base::{ColId, DatabaseId, OrgId, OwnedDatum, SchemaId, SqlType, TableId};
 use anydb_oracle_sysview::{
   DUAL_VIEW_ID, DictCatalog, DictColumn, DictScan, DictSession, DictTable, OracleSysView,
   SYSTEM_VIEW_LI, resolve_view, resolve_view_id, view_id, view_name_by_id,
@@ -11,7 +11,7 @@ use anydb_oracle_sysview::{
 use anydb_plan::{SysCatalogProvider, TableSnapshot};
 use support::{catalog, session_app, session_app_dba, session_hr, session_secret};
 
-const TENANT: TenantId = TenantId::new(7);
+const ORG: OrgId = OrgId::new(7);
 const DB: DatabaseId = DatabaseId::new(1);
 const APP: SchemaId = SchemaId::new(10);
 
@@ -36,19 +36,19 @@ fn dropped_catalog() -> DictCatalog {
   dropped.dropped = true;
   let mut cat = DictCatalog::new();
   cat.push_table(
-    DictTable::new(TENANT, DB, APP, TableId::new(1001), "EMP")
+    DictTable::new(ORG, DB, APP, TableId::new(1001), "EMP")
       .with_column(DictColumn::new(1, "EMPNO", SqlType::Numeric))
       .with_column(dropped)
       .with_column(DictColumn::new(3, "ENAME", SqlType::Varchar)),
   );
-  cat.push_database(DictDatabase::new(TENANT, DB, "ORCL"));
+  cat.push_database(DictDatabase::new(ORG, DB, "ORCL"));
   cat
 }
 
 #[test]
 fn tab_cols_keeps_dropped_columns_as_hidden_rows() {
   let cat = dropped_catalog();
-  let session = DictSession::new(TENANT, DB, APP, "APP");
+  let session = DictSession::new(ORG, DB, APP, "APP");
   let scan = DictScan::new(&cat, &session);
   let row_li = scan
     .materialize_scan(view_id("ALL_TAB_COLS").expect("ALL_TAB_COLS"), None)
@@ -84,7 +84,7 @@ fn materialize_scan_follows_the_declared_column_order() {
 }
 
 #[test]
-fn materialize_scan_clamps_tenant_and_family() {
+fn materialize_scan_clamps_org_and_family() {
   let cat = catalog();
   let app = DictScan::new(&cat, &session_app())
     .materialize_scan(view_id("USER_TABLES").expect("USER_TABLES"), None)
@@ -115,7 +115,7 @@ fn materialize_scan_clamps_tenant_and_family() {
     .expect("DBA_TABLES");
   let secret_li: Vec<&str> = secret.iter().filter_map(|row| text(row, 1)).collect();
   assert_eq!(secret_li, ["HIDDEN", "DUAL"]);
-  assert!(!secret_li.contains(&"EMP"), "tenant boundary crossed");
+  assert!(!secret_li.contains(&"EMP"), "org boundary crossed");
 }
 
 #[test]

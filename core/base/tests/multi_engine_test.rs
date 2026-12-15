@@ -1,8 +1,8 @@
 //! Integration tests for shared multi-engine primitives in `anydb_base`.
 
 use anydb_base::{
-  AuthCredential, CredentialKind, DatabaseId, EngineKind, KeyspaceLayout, KeyspaceSlot, RoleId,
-  TenantId, UsageSlice,
+  AuthCredential, CredentialKind, DatabaseId, EngineKind, KeyspaceLayout, KeyspaceSlot, OrgId,
+  RoleId, UsageSlice,
 };
 
 #[test]
@@ -47,11 +47,11 @@ fn credential_debug_never_leaks_secret_byte() {
 }
 
 #[test]
-fn usage_slice_tracks_tenant_db_role_and_merges() {
+fn usage_slice_tracks_org_db_role_and_merges() {
   let mut a = UsageSlice::new(
     EngineKind::Valkey,
     7,
-    TenantId::new(100),
+    OrgId::new(100),
     DatabaseId::new(42),
     RoleId::new(9),
   );
@@ -65,7 +65,7 @@ fn usage_slice_tracks_tenant_db_role_and_merges() {
   let mut b = UsageSlice::new(
     EngineKind::Valkey,
     7,
-    TenantId::new(100),
+    OrgId::new(100),
     DatabaseId::new(42),
     RoleId::new(9),
   );

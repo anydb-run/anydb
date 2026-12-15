@@ -6,7 +6,7 @@ use anydb_autoid::AutoIdKey;
 use anydb_base::{EngineKind, RoleScope, SchemaId, TimeoutBudget, TimeoutCeiling};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_kv_mock::MockTiKvClient;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgTenantAuth};
+use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgOrgAuth};
 use anydb_pg_proto::{ExecOutput, PgResult, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -75,8 +75,8 @@ async fn cell_str(
 }
 
 async fn login(
-  auth: &PgTenantAuth<MockTiKvClient>,
-  tenant: &str,
+  auth: &PgOrgAuth<MockTiKvClient>,
+  org: &str,
   role: &str,
   db: &str,
 ) -> Result<anydb_engine_spi::SessionIdentity, String> {
@@ -85,10 +85,10 @@ async fn login(
     engine: EngineKind::Pg,
     role_name: role,
     database_name: db,
-    tenant_hint: Some(tenant),
+    org_hint: Some(org),
     sni_host: None,
     is_tls: false,
-    default_tenant: Some(tenant),
+    default_org: Some(org),
   };
   auth
     .resolve_auth(&req, TimeoutBudget::empty(), &abort.token())
@@ -99,24 +99,24 @@ async fn login(
 
 struct Fixture {
   engine: Rc<EngineCtx<MockTiKvClient>>,
-  auth: PgTenantAuth<MockTiKvClient>,
+  auth: PgOrgAuth<MockTiKvClient>,
   admin: EmbedSqlSession<MockTiKvClient>,
-  tenant_id: anydb_base::TenantId,
+  org_id: anydb_base::OrgId,
 }
 
 async fn build() -> Result<Fixture, String> {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default()).map_err(|e| e.to_string())?);
-  let (tenant, ..) = engine
+  let (org, ..) = engine
     .seed("review", "main_db", "admin", TimeoutCeiling::default())
     .await
     .map_err(|e| e.to_string())?;
-  let auth = PgTenantAuth::new(Rc::clone(&engine), 0, Some("review")).map_err(|e| e.to_string())?;
+  let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some("review")).map_err(|e| e.to_string())?;
   let admin_id = login(&auth, "review", "admin", "main_db").await?;
   Ok(Fixture {
     engine: Rc::clone(&engine),
     auth,
     admin: EmbedSqlSession::new(engine, admin_id),
-    tenant_id: tenant.tenant_id,
+    org_id: org.org_id,
   })
 }
 
@@ -181,10 +181,10 @@ fn template_clone_clears_the_reserved_sequence_watermark() -> TestResult {
       .probe()
       .dir
       .borrow()
-      .sequence_in(f.tenant_id, tpl_db, SchemaId::new(1), "seq")
+      .sequence_in(f.org_id, tpl_db, SchemaId::new(1), "seq")
       .map(|entry| entry.meta.pg_oid.get())
       .ok_or("template sequence is not resident")?;
-    let key = AutoIdKey::column(f.tenant_id.get(), tpl_db.get(), 0, pg_oid);
+    let key = AutoIdKey::column(f.org_id.get(), tpl_db.get(), 0, pg_oid);
     let reserved = f
       .engine
       .probe()
@@ -310,10 +310,10 @@ fn alter_role_ignores_literals_and_role_name_substrings() -> TestResult {
       "ALTER ROLE my_superuser PASSWORD 'statement_timeout = 1ms';",
     )
     .await?;
-    let store = f.engine.tenant_store().map_err(|e| e.to_string())?;
+    let store = f.engine.org_store().map_err(|e| e.to_string())?;
     let role = store
       .get_role_by_name(
-        f.tenant_id,
+        f.org_id,
         EngineKind::Pg,
         "my_superuser",
         TimeoutBudget::empty(),

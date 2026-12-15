@@ -3,7 +3,7 @@
 use core::{mem::size_of, net::SocketAddr, result::Result as CoreResult};
 use std::rc::Rc;
 
-use anydb_base::{Error as BaseError, TenantId};
+use anydb_base::{Error as BaseError, OrgId};
 use anydb_engine_spi::{ConnLease, DehydratedOverlay, IdleSessionSpi, SessionIdentity};
 use anydb_kv::KvClient;
 use hio_buf::LocalBufMut;
@@ -70,8 +70,8 @@ pub struct ValkeyIdle {
   pub idle_timeout_ms: u64,
   /// Session flags: authentication, TLS and ACL-watermark presence.
   flags: u8,
-  /// Tenant of the ACL scan that fed `policy`, zero without a watermark.
-  acl_wm_tenant: u64,
+  /// Org of the ACL scan that fed `policy`, zero without a watermark.
+  acl_wm_org: u64,
   /// TSO of the ACL scan that fed `policy`.
   acl_wm_tso: u64,
 }
@@ -91,10 +91,10 @@ impl ValkeyIdle {
     if session.is_tls {
       flags |= IDLE_TLS;
     }
-    let (acl_wm_tenant, acl_wm_tso) = match session.acl_sync.watermark {
-      Some((tenant_id, tso)) => {
+    let (acl_wm_org, acl_wm_tso) = match session.acl_sync.watermark {
+      Some((org_id, tso)) => {
         flags |= IDLE_ACL_WATERMARK;
-        (tenant_id.get(), tso.get())
+        (org_id.get(), tso.get())
       }
       None => (0, 0),
     };
@@ -108,16 +108,16 @@ impl ValkeyIdle {
       peer,
       idle_timeout_ms,
       flags,
-      acl_wm_tenant,
+      acl_wm_org,
       acl_wm_tso,
     }
   }
 
   /// Whether the parked policy already covers ACL commits up to `tso`.
   #[must_use]
-  pub(crate) fn acl_watermark_covers(&self, tenant_id: TenantId, tso: u64) -> bool {
+  pub(crate) fn acl_watermark_covers(&self, org_id: OrgId, tso: u64) -> bool {
     self.flags & IDLE_ACL_WATERMARK != 0
-      && self.acl_wm_tenant == tenant_id.get()
+      && self.acl_wm_org == org_id.get()
       && self.acl_wm_tso >= tso
   }
   /// Whether the deployment default user still requires an explicit `AUTH`.
@@ -175,7 +175,7 @@ impl IdleSessionSpi for ValkeyIdle {
 /// Returns the shared policy handle of one session for idle parking.
 ///
 /// A resident role without a runtime ACL override reuses one `Rc<AclPolicy>`
-/// per tenant and role, so repeated dehydration never deep-copies the policy
+/// per org and role, so repeated dehydration never deep-copies the policy
 /// vectors; a runtime override keeps a private copy because it can change at
 /// any time.
 pub(crate) fn shared_idle_policy<B: KvClient + 'static>(
@@ -184,9 +184,9 @@ pub(crate) fn shared_idle_policy<B: KvClient + 'static>(
 ) -> Rc<AclPolicy> {
   match &session.identity {
     Some(identity) => auth.shared_policy(
-      identity.tenant_id,
+      identity.org_id,
       identity.role_id,
-      identity.tenant_name.as_str(),
+      identity.org_name.as_str(),
       identity.role_name.as_str(),
       &session.policy,
     ),

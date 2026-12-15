@@ -7,7 +7,7 @@
 //! to 64 independent shard rows; every later increment then touches exactly one
 //! shard and accumulates onto the value read in the same snapshot.
 
-use anydb_base::TenantId;
+use anydb_base::OrgId;
 use anydb_kv::{KvClient, MutOp, MutationEntry};
 use ihash::{HashMap, hash64};
 use zerocopy::{
@@ -229,13 +229,13 @@ impl AdaptiveCounter {
 
   /// Appends the shard mutations of one plan.
   ///
-  /// `scope` is `(tenant, database, version)` of the container that owns the
+  /// `scope` is `(org, database, version)` of the container that owns the
   /// counter. `shard_li` is the shard snapshot read in the same transaction and
   /// is updated in place, so several plans that target one shard accumulate
   /// onto its latest value instead of overwriting each other.
   pub fn push_mutation_li(
     &self,
-    scope: (TenantId, PhysDb, u64),
+    scope: (OrgId, PhysDb, u64),
     plan: CounterPlan,
     shard_li: &mut [i64],
     mutation_li: &mut Vec<MutationEntry>,
@@ -277,7 +277,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     }
     let key_li: Vec<Vec<u8>> = slot_li
       .iter()
-      .map(|&slot| counter_slot_key(self.tenant_id, self.phys_db.get(), version, slot))
+      .map(|&slot| counter_slot_key(self.org_id, self.phys_db.get(), version, slot))
       .collect();
     let value_li = self.view_get_li(view, key_li).await?;
     let mut out = Vec::with_capacity(value_li.len());
@@ -361,7 +361,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let delta_sum = delta_by_slot
       .values()
       .fold(0_i128, |sum, delta| sum.saturating_add(i128::from(*delta)));
-    let scope = (self.tenant_id, self.phys_db.get(), meta.version);
+    let scope = (self.org_id, self.phys_db.get(), meta.version);
     if meta.len_mode == 0 {
       let total = u64::try_from(meta.exact_len).map_err(|_| Error::CorruptMeta)?;
       let next = i128::from(total).saturating_add(delta_sum);
@@ -486,7 +486,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
 }
 
 fn push_shard(
-  scope: (TenantId, PhysDb, u64),
+  scope: (OrgId, PhysDb, u64),
   slot: u8,
   delta: i64,
   shard_li: &mut [i64],
@@ -514,13 +514,13 @@ fn push_shard(
 /// mutation per row lets the last accumulated value win without sending a
 /// duplicate key to the transaction buffer.
 fn push_slot(
-  scope: (TenantId, PhysDb, u64),
+  scope: (OrgId, PhysDb, u64),
   slot: u8,
   value: i64,
   mutation_li: &mut Vec<MutationEntry>,
 ) {
-  let (tenant_id, phys, version) = scope;
-  let key = counter_slot_key(tenant_id, phys, version, slot);
+  let (org_id, phys, version) = scope;
+  let key = counter_slot_key(org_id, phys, version, slot);
   let encoded = CounterDelta::encode(value);
   match mutation_li.iter_mut().find(|entry| entry.key == key) {
     Some(entry) => entry.value = encoded.to_vec(),
@@ -530,13 +530,13 @@ fn push_slot(
 
 /// Appends one shard write only when the batch has not already staged that row.
 fn push_slot_if_absent(
-  scope: (TenantId, PhysDb, u64),
+  scope: (OrgId, PhysDb, u64),
   slot: u8,
   value: i64,
   mutation_li: &mut Vec<MutationEntry>,
 ) {
-  let (tenant_id, phys, version) = scope;
-  let key = counter_slot_key(tenant_id, phys, version, slot);
+  let (org_id, phys, version) = scope;
+  let key = counter_slot_key(org_id, phys, version, slot);
   if !mutation_li.iter().any(|entry| entry.key == key) {
     mutation_li.push(MutationEntry::put(&key, &CounterDelta::encode(value)));
   }

@@ -2,7 +2,7 @@
 
 use core::mem::size_of;
 
-use anydb_base::{DatabaseId, EngineKind, OwnedDatum, RoleId, TenantId, UsageSlice};
+use anydb_base::{DatabaseId, EngineKind, OrgId, OwnedDatum, RoleId, UsageSlice};
 use anydb_tuple::KeyBuf;
 
 /// Milliseconds in one hourly billing bucket.
@@ -65,8 +65,8 @@ pub struct UsageKey {
   pub engine: EngineKind,
   /// Cluster node identifier.
   pub node_id: u64,
-  /// Tenant identifier.
-  pub tenant_id: u64,
+  /// Org identifier.
+  pub org_id: u64,
   /// Database identifier inside the engine.
   pub db_id: u64,
   /// Authenticated role or ACL user identifier.
@@ -81,7 +81,7 @@ impl UsageKey {
     Some(Self {
       engine: slice.engine()?,
       node_id: slice.node_id,
-      tenant_id: slice.tenant_id,
+      org_id: slice.org_id,
       db_id: slice.db_id,
       role_id: slice.role_id,
     })
@@ -93,14 +93,14 @@ impl UsageKey {
   pub const fn new(
     engine: EngineKind,
     node_id: u64,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     role_id: RoleId,
   ) -> Self {
     Self {
       engine,
       node_id,
-      tenant_id: tenant_id.get(),
+      org_id: org_id.get(),
       db_id: db_id.get(),
       role_id: role_id.get(),
     }
@@ -110,7 +110,7 @@ impl UsageKey {
 /// Keyspace a persisted usage row belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum UsageTarget {
-  /// Cross-engine tenant total in `<prefix>_sys`.
+  /// Cross-engine org total in `<prefix>_sys`.
   Sys,
   /// Engine-local bucket in `<prefix>_<engine>`.
   Engine(EngineKind),
@@ -119,7 +119,7 @@ pub enum UsageTarget {
 /// Eight billing counters without any identity header.
 ///
 /// Keys carry the identity, so a map value stays exactly 64 bytes instead of
-/// repeating the 48-byte `(engine, node, tenant, db, role)` tuple.
+/// repeating the 48-byte `(engine, node, org, db, role)` tuple.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UsageCounter {
   /// Worker core CPU time in microseconds.
@@ -224,11 +224,11 @@ impl UsageCounter {
   }
 }
 
-/// Cross-engine tenant total row identity plus its counters.
+/// Cross-engine org total row identity plus its counters.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UsageTotal {
-  /// Tenant identifier.
-  pub tenant_id: u64,
+  /// Org identifier.
+  pub org_id: u64,
   /// Cluster node identifier.
   pub node_id: u64,
   /// Canonical bucket start timestamp in Unix milliseconds.
@@ -256,13 +256,13 @@ impl UsageTotal {
   #[inline]
   #[must_use]
   pub fn from_counter(
-    tenant_id: u64,
+    org_id: u64,
     node_id: u64,
     window_start_ms: u64,
     counter: UsageCounter,
   ) -> Self {
     Self {
-      tenant_id,
+      org_id,
       node_id,
       window_start_ms,
       sql_cpu_us: counter.sql_cpu_us,
@@ -292,7 +292,7 @@ impl UsageTotal {
     }
   }
 
-  /// Folds another total of the same tenant and node.
+  /// Folds another total of the same org and node.
   #[inline]
   pub fn merge(&mut self, other: Self) {
     self.sql_cpu_us = self.sql_cpu_us.saturating_add(other.sql_cpu_us);

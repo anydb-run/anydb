@@ -9,7 +9,7 @@ use std::{
 };
 
 use anydb_base::{
-  AdaptiveWindow, ColId, DatabaseId, RoleId, SchemaId, SqlType, TableId, TenantId, TierPolicy,
+  AdaptiveWindow, ColId, DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy,
   TimeoutBudget, TimeoutCeiling,
 };
 use anydb_catalog::{
@@ -35,7 +35,7 @@ type PairLi = Vec<(Vec<u8>, Vec<u8>)>;
 /// is still sweeping.
 struct RecreatePlan {
   catalog: Catalog<MockTiKvClient>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   meta: DatabaseMeta,
   schema: MetaObject,
   table: TableMeta,
@@ -133,7 +133,7 @@ impl KvClient for FaultClient {
         let budget = TimeoutBudget::empty();
         plan
           .catalog
-          .register_database(plan.tenant_id, &plan.meta, None, budget)
+          .register_database(plan.org_id, &plan.meta, None, budget)
           .await
           .map_err(|_| KvError::RegionError("tail recreation failed"))?;
         plan
@@ -326,9 +326,9 @@ fn database_meta(db_id: DatabaseId) -> DatabaseMeta {
   }
 }
 
-fn public_schema(tenant_id: TenantId, db_id: DatabaseId) -> MetaObject {
+fn public_schema(org_id: OrgId, db_id: DatabaseId) -> MetaObject {
   MetaObject {
-    tenant_id,
+    org_id,
     db_id,
     schema_id: SchemaId::new(1),
     object_id: 1,
@@ -339,9 +339,9 @@ fn public_schema(tenant_id: TenantId, db_id: DatabaseId) -> MetaObject {
   }
 }
 
-fn table_meta(tenant_id: TenantId, db_id: DatabaseId, table_id: u64, name: &str) -> TableMeta {
+fn table_meta(org_id: OrgId, db_id: DatabaseId, table_id: u64, name: &str) -> TableMeta {
   TableMeta {
-    tenant_id,
+    org_id,
     db_id,
     schema_id: SchemaId::new(1),
     table_id: TableId::new(table_id),
@@ -371,27 +371,27 @@ fn non_empty_drop_snapshots_after_its_own_preclean_locks() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let tenant_id = TenantId::new(1);
+    let org_id = OrgId::new(1);
     let db_id = DatabaseId::new(2);
     let inner = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
-    let client = FaultClient::new(inner, db_key(tenant_id.get(), db_id.get()));
+    let client = FaultClient::new(inner, db_key(org_id.get(), db_id.get()));
     let lock_commit_ts = Rc::clone(&client.lock_commit_ts);
     let delete_start_ts = Rc::clone(&client.delete_start_ts);
     let catalog = Catalog::new(client)?;
     let budget = TimeoutBudget::empty();
     catalog
-      .register_database(tenant_id, &database_meta(db_id), None, budget)
+      .register_database(org_id, &database_meta(db_id), None, budget)
       .await?;
     catalog
-      .register_schema(&public_schema(tenant_id, db_id), budget)
+      .register_schema(&public_schema(org_id, db_id), budget)
       .await?;
     catalog
-      .register_table_with_ext(&table_meta(tenant_id, db_id, 4, "t"), 1, &TableExtList::default(), budget)
+      .register_table_with_ext(&table_meta(org_id, db_id, 4, "t"), 1, &TableExtList::default(), budget)
       .await?;
 
     // The descriptor row is present, so the pre-clean sweep commits lock
     // records on it before the descriptor transaction runs.
-    catalog.delete_database_ts(tenant_id, db_id, budget).await?;
+    catalog.delete_database_ts(org_id, db_id, budget).await?;
 
     let lock_ts = lock_commit_ts.get();
     let delete_ts = delete_start_ts.get();
@@ -402,17 +402,17 @@ fn non_empty_drop_snapshots_after_its_own_preclean_locks() -> TestResult {
     );
     assert!(
       catalog
-        .get_database(tenant_id, db_id, budget)
+        .get_database(org_id, db_id, budget)
         .await?
         .is_none(),
       "the descriptor must be gone after the drop"
     );
     assert!(catalog
-      .list_schema_li(tenant_id, db_id, budget)
+      .list_schema_li(org_id, db_id, budget)
       .await?
       .is_empty());
     assert!(catalog
-      .list_table_with_ext_li(tenant_id, db_id, budget)
+      .list_table_with_ext_li(org_id, db_id, budget)
       .await?
       .is_empty());
     Ok::<(), Box<dyn error::Error>>(())
@@ -425,22 +425,22 @@ fn tail_sweep_stops_when_the_database_reappears() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let tenant_id = TenantId::new(1);
+    let org_id = OrgId::new(1);
     let db_id = DatabaseId::new(2);
     let inner = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
-    let client = FaultClient::new(inner, db_key(tenant_id.get(), db_id.get()));
+    let client = FaultClient::new(inner, db_key(org_id.get(), db_id.get()));
     let armed = Rc::clone(&client.stale_armed);
     let catalog = Catalog::new(client)?;
     let budget = TimeoutBudget::empty();
     catalog
-      .register_database(tenant_id, &database_meta(db_id), None, budget)
+      .register_database(org_id, &database_meta(db_id), None, budget)
       .await?;
     catalog
-      .register_schema(&public_schema(tenant_id, db_id), budget)
+      .register_schema(&public_schema(org_id, db_id), budget)
       .await?;
     catalog
       .register_table_with_ext(
-        &table_meta(tenant_id, db_id, 4, "t"),
+        &table_meta(org_id, db_id, 4, "t"),
         1,
         &TableExtList::default(),
         budget,
@@ -450,7 +450,7 @@ fn tail_sweep_stops_when_the_database_reappears() -> TestResult {
     // The delete observes the row as absent while the recreated generation is
     // already committed, exactly like a read taken before the recreate commit.
     armed.set(true);
-    let drop_ts = catalog.delete_database_ts(tenant_id, db_id, budget).await?;
+    let drop_ts = catalog.delete_database_ts(org_id, db_id, budget).await?;
     assert!(
       !armed.get(),
       "the delete must have performed the stale read"
@@ -458,23 +458,17 @@ fn tail_sweep_stops_when_the_database_reappears() -> TestResult {
     assert!(drop_ts.get() > 0);
 
     assert!(
-      catalog
-        .get_database(tenant_id, db_id, budget)
-        .await?
-        .is_some(),
+      catalog.get_database(org_id, db_id, budget).await?.is_some(),
       "recreated database row must survive the tail of the previous delete"
     );
     assert_eq!(
-      catalog
-        .list_schema_li(tenant_id, db_id, budget)
-        .await?
-        .len(),
+      catalog.list_schema_li(org_id, db_id, budget).await?.len(),
       1,
       "recreated public schema must not be swept"
     );
     assert_eq!(
       catalog
-        .list_table_with_ext_li(tenant_id, db_id, budget)
+        .list_table_with_ext_li(org_id, db_id, budget)
         .await?
         .len(),
       1,
@@ -490,23 +484,23 @@ fn tail_sweep_conflicts_with_a_concurrent_registration() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let tenant_id = TenantId::new(1);
+    let org_id = OrgId::new(1);
     let db_id = DatabaseId::new(2);
     let inner = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
-    let client = FaultClient::new(inner.clone(), db_key(tenant_id.get(), db_id.get()));
+    let client = FaultClient::new(inner.clone(), db_key(org_id.get(), db_id.get()));
     let recreate = Rc::clone(&client.recreate);
     let tail_pair_li = Rc::clone(&client.tail_pair_li);
     let catalog = Catalog::new(client)?;
     let budget = TimeoutBudget::empty();
     catalog
-      .register_database(tenant_id, &database_meta(db_id), None, budget)
+      .register_database(org_id, &database_meta(db_id), None, budget)
       .await?;
     catalog
-      .register_schema(&public_schema(tenant_id, db_id), budget)
+      .register_schema(&public_schema(org_id, db_id), budget)
       .await?;
     catalog
       .register_table_with_ext(
-        &table_meta(tenant_id, db_id, 4, "t"),
+        &table_meta(org_id, db_id, 4, "t"),
         1,
         &TableExtList::default(),
         budget,
@@ -518,40 +512,34 @@ fn tail_sweep_conflicts_with_a_concurrent_registration() -> TestResult {
     // sweep before the shared schema key is removed.
     *recreate.borrow_mut() = Some(RecreatePlan {
       catalog: Catalog::new(inner)?,
-      tenant_id,
+      org_id,
       meta: database_meta(db_id),
-      schema: public_schema(tenant_id, db_id),
-      table: table_meta(tenant_id, db_id, 4, "t"),
+      schema: public_schema(org_id, db_id),
+      table: table_meta(org_id, db_id, 4, "t"),
     });
     *tail_pair_li.borrow_mut() = Some(vec![(
-      schema_key(tenant_id.get(), db_id.get(), SchemaId::new(1).get()),
+      schema_key(org_id.get(), db_id.get(), SchemaId::new(1).get()),
       Vec::new(),
     )]);
 
-    let drop_ts = catalog.delete_database_ts(tenant_id, db_id, budget).await?;
+    let drop_ts = catalog.delete_database_ts(org_id, db_id, budget).await?;
     assert!(drop_ts.get() > 0);
     assert!(
       recreate.borrow().is_none(),
       "the tail sweep must have observed the concurrent registration"
     );
     assert!(
-      catalog
-        .get_database(tenant_id, db_id, budget)
-        .await?
-        .is_some(),
+      catalog.get_database(org_id, db_id, budget).await?.is_some(),
       "the concurrently registered database row must survive"
     );
     assert_eq!(
-      catalog
-        .list_schema_li(tenant_id, db_id, budget)
-        .await?
-        .len(),
+      catalog.list_schema_li(org_id, db_id, budget).await?.len(),
       1,
       "the concurrently registered public schema must survive the tail sweep"
     );
     assert_eq!(
       catalog
-        .list_table_with_ext_li(tenant_id, db_id, budget)
+        .list_table_with_ext_li(org_id, db_id, budget)
         .await?
         .len(),
       1,
@@ -567,26 +555,26 @@ fn chunked_delete_cas_retries_are_bounded() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let tenant_id = TenantId::new(1);
+    let org_id = OrgId::new(1);
     let db_id = DatabaseId::new(2);
     let inner = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
-    let client = FaultClient::new(inner, db_key(tenant_id.get(), db_id.get()));
+    let client = FaultClient::new(inner, db_key(org_id.get(), db_id.get()));
     let armed = Rc::clone(&client.conflict_armed);
     let conflict_cnt = Rc::clone(&client.conflict_cnt);
     let catalog = Catalog::new(client)?;
     let budget = TimeoutBudget::empty();
     catalog
-      .register_database(tenant_id, &database_meta(db_id), None, budget)
+      .register_database(org_id, &database_meta(db_id), None, budget)
       .await?;
     catalog
-      .register_schema(&public_schema(tenant_id, db_id), budget)
+      .register_schema(&public_schema(org_id, db_id), budget)
       .await?;
 
     // Every sweep round loses the CAS, so the sweep must give up after its
     // retry budget instead of spinning forever.
     armed.set(true);
     let err = catalog
-      .delete_database_ts(tenant_id, db_id, budget)
+      .delete_database_ts(org_id, db_id, budget)
       .await
       .expect_err("a permanently losing CAS must surface an error");
     assert!(matches!(err, Error::Kv(KvError::Conflict)));

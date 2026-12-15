@@ -2,7 +2,8 @@
 
 use anydb_base::{Oid, SqlType};
 use anydb_pg_err::{
-  OidMap, PG_ERR_TABLE, PgDiag, PgErr, lookup_condition, lookup_errmsg_sqlstate, lookup_sqlstate,
+  BUILTIN_FUNC_LI, OidMap, PG_ERR_TABLE, PgDiag, PgErr, builtin_func_name, lookup_condition,
+  lookup_errmsg_sqlstate, lookup_sqlstate,
 };
 
 /// Every canonical constructor with the SQLSTATE PostgreSQL 19 raises.
@@ -183,4 +184,13 @@ fn class_indexed_catalogue_covers_every_sqlstate() {
   for code in ["2201", "2201x", "22p01", "ZZ999", ""] {
     assert_eq!(lookup_condition(code), None, "{code}");
   }
+}
+
+#[test]
+fn builtin_names_are_sorted_and_resolvable() {
+  assert!(BUILTIN_FUNC_LI.windows(2).all(|pair| pair[0] < pair[1]));
+  for &name in BUILTIN_FUNC_LI {
+    assert_eq!(builtin_func_name(name), Some(name));
+  }
+  assert_eq!(builtin_func_name("CURRENT_ORG"), Some("current_org"));
 }

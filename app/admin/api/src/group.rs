@@ -2,17 +2,17 @@ use hivk::{Client, Cmd, Exec};
 use itoa::Buffer;
 
 use crate::{
-  Admin, Tenant,
+  Admin, Org,
   error::{Error, Result},
   prefix,
 };
 
 pub(crate) const GROUP: &str = "cpu:group";
 pub(crate) const FREE: &str = "free";
-const DEFAULT: [(&str, u32); 2] = [(FREE, 10), ("paid", 30_000)];
+const DEFAULT: [(&str, u32); 2] = [(FREE, 100), ("paid", 30_000)];
 
 pub(crate) fn grant_key(id: u64) -> String {
-  prefix("cpu:tenant:", id)
+  prefix("cpu:org:", id)
 }
 
 pub(crate) fn user_prefix(id: u64) -> String {
@@ -36,15 +36,15 @@ return limits
 ";
 
 pub(super) async fn read_policy(client: &Client, owner: Option<(u64, u64)>) -> Result<u32> {
-  let Some((tenant, user)) = owner else {
+  let Some((org, user)) = owner else {
     return max_limit([client.hget::<u32>(GROUP, FREE).await?]);
   };
   let cmd = Cmd::new("EVAL_RO")
     .arg(POLICY)
     .arg(3)
     .key(GROUP)
-    .key(grant_key(tenant))
-    .key(user_key(tenant, user))
+    .key(grant_key(org))
+    .key(user_key(org, user))
     .arg(FREE);
   max_limit(client.exec::<Vec<Option<u32>>>(cmd).await?)
 }
@@ -85,7 +85,7 @@ impl Admin {
   }
 
   pub async fn grant_group(&self, id: u64, name: &str) -> Result<bool> {
-    self.tenant(id).group_cpu_ms(name).await?;
+    self.org(id).group_cpu_ms(name).await?;
     Ok(self.client.sadd(grant_key(id), name).await? != 0)
   }
 
@@ -95,7 +95,7 @@ impl Admin {
   }
 }
 
-impl Tenant {
+impl Org {
   pub async fn group_cpu_ms(&self, name: &str) -> Result<u32> {
     max_limit([self.client.hget::<u32>(GROUP, name).await?])
   }

@@ -18,7 +18,7 @@ fn opt() -> LoginOpt<'static> {
     password: PASSWORD,
     claim: None,
     claim_name: None,
-    tenant_attr: Some("acme"),
+    org_attr: Some("acme"),
     is_tls: false,
   }
 }
@@ -141,7 +141,7 @@ async fn framed_channel_carries_multi_chunk_commands_and_results() {
 }
 
 #[hio::test]
-async fn information_schema_columns_streams_over_tenant_tables() {
+async fn information_schema_columns_streams_over_org_tables() {
   let identity = Identity::new(AuthPlugin::MysqlNativePassword);
   let server =
     harness::spawn(harness::auth_admin(&identity), harness::active_cfg()).expect("server");

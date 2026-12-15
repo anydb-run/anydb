@@ -6,7 +6,7 @@
 
 `anydbd` is the service daemon for anydb: it binds PostgreSQL listeners on `N` worker cores, with a dedicated Infra core handling catalog CDC, GC, and billing, while also exposing a Prometheus management endpoint.
 
-It targets scenarios where multi-tenant PostgreSQL-compatible services need to run on a single host or inside a container. Each worker core binds its own `SO_REUSEPORT` listener with no central scheduler; each session belongs to exactly one core.
+It targets scenarios where multi-org PostgreSQL-compatible services need to run on a single host or inside a container. Each worker core binds its own `SO_REUSEPORT` listener with no central scheduler; each session belongs to exactly one core.
 
 A real cluster startup goes through `server::run_topology`: `anydb::run_topology` establishes an `N + 1` bind topology (Infra core + worker cores), where each worker core binds its own listener and the first worker core also hosts the management endpoint. The `--mock` configuration still uses single-threaded `serve`, driven directly by deterministic tests.
 
@@ -85,7 +85,7 @@ The `anydb_conn{state="active"|"idle"}` metric on `/metrics` is taken from each 
 - `--auto-create-keyspace <true|false>`: Create the keyspace via PD API v2 when missing, enabled by default; an explicit `false` overrides the default.
 - `--worker-core-cnt <N>`: Number of SQL worker cores; plus 1 Infra core.
 - `--pin-cpu-li <0,2,4>`: Explicit CPU affinity list.
-- `--default-tenant-timeout <MS>`: `CREATE TENANT` creation-period template; default `0` means unlimited.
+- `--default-org-timeout <MS>`: `CREATE ORG` creation-period template; default `0` means unlimited.
 - `--tls-mode <disabled|allow|require>`: Transport security mode; an explicit `disabled` is not overridden to `allow` by a certificate pair.
 - `--tls-cert <PATH>` / `--tls-key <PATH>`: Server certificate and private key.
 - `--plain-listen <ADDR>` / `--tls-listen <ADDR>`: Plaintext and dedicated TLS listen addresses; both take effect simultaneously.
@@ -108,7 +108,7 @@ worker_core_cnt: 2
 pin_cpu_li: 0, 2
 plain_listen: 0.0.0.0:5432
 admin_listen: 127.0.0.1:9187
-default_tenant_timeout: 0
+default_org_timeout: 0
 tls_mode: disabled
 tikv:
   pd_endpoint_li:
@@ -130,7 +130,7 @@ usage:
 
 Both `autoid.max_entries` and `autoid.max_entry` are available and equivalent.
 
-`default_tenant_timeout` only affects the creation-time template when `CREATE TENANT` does not explicitly specify a limit; it is not a hard runtime upper bound.
+`default_org_timeout` only affects the creation-time template when `CREATE ORG` does not explicitly specify a limit; it is not a hard runtime upper bound.
 
 ## Management endpoints
 

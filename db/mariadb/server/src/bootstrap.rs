@@ -1,22 +1,22 @@
-//! Idempotent cluster-wide MariaDB default-tenant and database bootstrap.
+//! Idempotent cluster-wide MariaDB default-org and database bootstrap.
 //!
 //! Parallel worker cores and compute nodes converge on the same persisted
-//! tenant, MariaDB allocation, default `anydb` role, and initial `anydb`
+//! org, MariaDB allocation, default `anydb` role, and initial `anydb`
 //! database without overwriting operator credentials.
 
 use core::time::Duration;
 
 use anydb_base::{
-  AuthCredential, EngineKind, Error as BaseError, KeyspaceId, RoleScope, TenantId, TimeoutBudget,
+  AuthCredential, EngineKind, Error as BaseError, KeyspaceId, OrgId, RoleScope, TimeoutBudget,
   TimeoutCeiling,
 };
 use anydb_kv::KvClient;
 use anydb_mariadb_proto::sha1_digest;
 use anydb_net::Shutdown;
-use anydb_tenant::{DEFAULT_ROLE_OID, EngineBootstrapReq, bootstrap_default_engine};
+use anydb_org::{DEFAULT_ROLE_OID, EngineBootstrapReq, bootstrap_default_engine};
 use hio::time::sleep;
 
-use crate::{Error, MariaDbTenantStore, Result, engine::MariaDbEngine};
+use crate::{Error, MariaDbOrgStore, Result, engine::MariaDbEngine};
 
 /// Default MariaDB login role name.
 pub const DEFAULT_MARIADB_ROLE: &str = "anydb";
@@ -28,17 +28,17 @@ const DB_ATTEMPT_CNT: u32 = 16;
 /// Delay between concurrent database bootstrap retries, in milliseconds.
 const DB_RETRY_DELAY_MS: u64 = 25;
 
-/// Deployment parameters for seeding the default MariaDB tenant and role.
+/// Deployment parameters for seeding the default MariaDB org and role.
 pub struct MariaDbBootstrapReq<'a> {
-  /// Default tenant routing name when the client omits a tenant prefix.
-  pub tenant_name: &'a str,
+  /// Default org routing name when the client omits an org prefix.
+  pub org_name: &'a str,
   /// TiKV API v2 keyspace identifier backing MariaDB data keys.
   pub keyspace_id: KeyspaceId,
   /// Initial login role name.
   pub role_name: &'a str,
   /// Startup password hashed into `AuthCredential::MysqlNative`.
   pub password: &'a str,
-  /// Hard timeout ceiling installed when creating a missing default tenant.
+  /// Hard timeout ceiling installed when creating a missing default org.
   pub timeout_ceiling: TimeoutCeiling,
 }
 
@@ -50,27 +50,27 @@ pub fn mysql_native_credential(password: &str) -> AuthCredential {
   AuthCredential::MysqlNative(stage2)
 }
 
-/// Idempotently seeds the default MariaDB tenant, allocation, and role in `<prefix>_sys`.
+/// Idempotently seeds the default MariaDB org, allocation, and role in `<prefix>_sys`.
 ///
 /// # Errors
 ///
 /// Returns [`Error::Auth`] when `req.password` is empty, [`BaseError::Canceled`]
 /// once `stop` is hit, or the control-plane error.
 pub async fn bootstrap_default_mariadb<B: KvClient + 'static>(
-  store: &MariaDbTenantStore<B>,
+  store: &MariaDbOrgStore<B>,
   req: &MariaDbBootstrapReq<'_>,
   stop: &Shutdown,
-) -> Result<TenantId> {
+) -> Result<OrgId> {
   if req.password.is_empty() {
     return Err(Error::Auth);
   }
   let engine_req = EngineBootstrapReq {
     engine: EngineKind::MariaDb,
-    tenant_name: req.tenant_name,
+    org_name: req.org_name,
     keyspace_id: req.keyspace_id,
     role_name: req.role_name,
     role_oid: DEFAULT_ROLE_OID,
-    role_scope: RoleScope::TenantAdmin,
+    role_scope: RoleScope::OrgAdmin,
     credential: mysql_native_credential(req.password),
     can_create_db: true,
     can_create_role: true,
@@ -81,14 +81,14 @@ pub async fn bootstrap_default_mariadb<B: KvClient + 'static>(
     .map_err(|err| Error::Base(err.to_base()))
 }
 
-/// Idempotently ensures `db_name` exists for `tenant_id` in the MariaDB catalog.
+/// Idempotently ensures `db_name` exists for `org_id` in the MariaDB catalog.
 ///
 /// # Errors
 ///
 /// Returns [`BaseError::Canceled`] once `stop` is hit or the last catalog error.
 pub async fn ensure_default_database<B: KvClient>(
   engine: &MariaDbEngine<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_name: &str,
   stop: &Shutdown,
 ) -> Result<()> {
@@ -97,11 +97,11 @@ pub async fn ensure_default_database<B: KvClient>(
       return Err(Error::Base(BaseError::Canceled));
     }
     let budget = TimeoutBudget::empty();
-    match engine.ensure_database(tenant_id, db_name, budget).await {
+    match engine.ensure_database(org_id, db_name, budget).await {
       Ok(_) => return Ok(()),
       Err(err) => {
-        if engine.ensure_tenant(tenant_id, budget).await.is_ok()
-          && engine.database(tenant_id, db_name).is_some()
+        if engine.ensure_org(org_id, budget).await.is_ok()
+          && engine.database(org_id, db_name).is_some()
         {
           return Ok(());
         }

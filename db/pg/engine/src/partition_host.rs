@@ -9,7 +9,7 @@
 
 use std::time::Instant;
 
-use anydb_base::{ColId, DatabaseId, KeyBound, TableId, TenantId, TimeoutBudget, TimeoutKind};
+use anydb_base::{ColId, DatabaseId, KeyBound, OrgId, TableId, TimeoutBudget, TimeoutKind};
 use anydb_catalog::TableMeta;
 use anydb_ddl::{Error as DdlError, GcQueue, GcTask, SchemaEpoch, physical_range_li};
 use anydb_engine_spi::DestroyHost;
@@ -31,17 +31,17 @@ const MATCH_SCAN_PAGE: u32 = 1_024;
 /// Host implementation bound to one root table of one embedded engine.
 pub struct EmbedPartitionHost<'a, B: KvClient = TiKvClient> {
   engine: &'a EngineCtx<B>,
-  tenant_id: u64,
+  org_id: u64,
   db_id: u64,
   root_table_id: u64,
 }
 
 impl<'a, B: KvClient> EmbedPartitionHost<'a, B> {
   /// Binds the host to one logical root table.
-  pub fn new(engine: &'a EngineCtx<B>, tenant_id: u64, db_id: u64, root_table_id: u64) -> Self {
+  pub fn new(engine: &'a EngineCtx<B>, org_id: u64, db_id: u64, root_table_id: u64) -> Self {
     Self {
       engine,
-      tenant_id,
+      org_id,
       db_id,
       root_table_id,
     }
@@ -55,7 +55,7 @@ impl<'a, B: KvClient> EmbedPartitionHost<'a, B> {
       .dir
       .borrow()
       .table_by_id(
-        TenantId::new(self.tenant_id),
+        OrgId::new(self.org_id),
         DatabaseId::new(self.db_id),
         TableId::new(self.root_table_id),
       )
@@ -70,14 +70,14 @@ impl<'a, B: KvClient> EmbedPartitionHost<'a, B> {
       .catalog
       .dir
       .borrow()
-      .table_li(TenantId::new(self.tenant_id), DatabaseId::new(self.db_id))
+      .table_li(OrgId::new(self.org_id), DatabaseId::new(self.db_id))
       .map(|(_, embed)| embed.meta.clone())
       .find(|meta| meta.phys_table_id == phys_table_id)
   }
 
   /// Partition key columns of the scheme owning `phys_table_id`.
   fn key_col_li_of(&self, phys_table_id: i64) -> Option<Vec<ColId>> {
-    let tenant = TenantId::new(self.tenant_id);
+    let org = OrgId::new(self.org_id);
     let db = DatabaseId::new(self.db_id);
     let mut stack = vec![self.root_table_id];
     let mut steps = 0_usize;
@@ -86,11 +86,7 @@ impl<'a, B: KvClient> EmbedPartitionHost<'a, B> {
       if steps > 1_024 {
         break;
       }
-      let Some(snapshot) = self
-        .engine
-        .tier2
-        .part_snapshot_for_table(tenant, db, table_id)
-      else {
+      let Some(snapshot) = self.engine.tier2.part_snapshot_for_table(org, db, table_id) else {
         continue;
       };
       if snapshot.root_phys_table_id == phys_table_id
@@ -118,7 +114,7 @@ impl<'a, B: KvClient> EmbedPartitionHost<'a, B> {
     let task_id = self.engine.store.tso.tso().await?;
     let task = GcTask::new(
       task_id,
-      self.tenant_id,
+      self.org_id,
       0,
       phys_table_id,
       None,
@@ -262,7 +258,7 @@ impl<'a, B: KvClient> EmbedPartitionHost<'a, B> {
     executor
       .schema_barrier(
         SchemaEpoch {
-          tenant_id: TenantId::new(self.tenant_id),
+          org_id: OrgId::new(self.org_id),
           db_id: DatabaseId::new(self.db_id),
           epoch: schema_ver,
         },
@@ -280,17 +276,17 @@ impl<'a, B: KvClient> EmbedPartitionHost<'a, B> {
     req: PartitionCatalogReq<'_>,
     budget: TimeoutBudget,
   ) -> anydb_partition::Result<u64> {
-    if req.tenant_id != self.tenant_id || req.db_id != self.db_id {
+    if req.org_id != self.org_id || req.db_id != self.db_id {
       return Err(AnydbPartitionError::Host(
         "partition transition escaped its database",
       ));
     }
-    let tenant = TenantId::new(self.tenant_id);
+    let org = OrgId::new(self.org_id);
     let db = DatabaseId::new(self.db_id);
     let mut snapshot = self
       .engine
       .tier2
-      .part_snapshot_for_table(tenant, db, self.root_table_id)
+      .part_snapshot_for_table(org, db, self.root_table_id)
       .ok_or(AnydbPartitionError::Host("partition scheme disappeared"))?;
     if snapshot.schema_epoch != req.expected_schema_epoch {
       return Err(AnydbPartitionError::CatalogEpochChanged {
@@ -355,7 +351,7 @@ impl<'a, B: KvClient> EmbedPartitionHost<'a, B> {
         .map_err(AnydbPartitionError::Kv)?;
       task_li.push(GcTask::new(
         task_id,
-        self.tenant_id,
+        self.org_id,
         0,
         *phys,
         None,
@@ -378,20 +374,19 @@ impl<'a, B: KvClient> EmbedPartitionHost<'a, B> {
     if let Err(err) = self
       .engine
       .tier2
-      .restore_partition_snapshot(tenant, db, &snapshot)
+      .restore_partition_snapshot(org, db, &snapshot)
     {
       log::warn!(
         "failed to refresh partition snapshot {}: {err}",
         snapshot.parent
       );
     }
-    if let Some(embed) =
-      self
-        .engine
-        .catalog
-        .dir
-        .borrow_mut()
-        .table_mut(tenant, db, meta.name.as_str())
+    if let Some(embed) = self
+      .engine
+      .catalog
+      .dir
+      .borrow_mut()
+      .table_mut(org, db, meta.name.as_str())
     {
       embed.meta = meta;
     }

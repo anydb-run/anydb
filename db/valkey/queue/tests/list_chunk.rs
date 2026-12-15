@@ -5,7 +5,7 @@ use core::{
   task::{Context, Poll, Waker},
 };
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_queue::{QueueCfg, ValkeyQueue, chunk_key, decode_inline_item_li, encode_i64};
 use anydb_valkey_store::{
@@ -30,8 +30,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   }
 }
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn db() -> DatabaseId {
@@ -47,20 +47,14 @@ fn setup() -> (ValkeyQueue<MockTiKvClient>, MockCluster, ValkeyKeyspace) {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster.clone(), codec);
-  let queue = ValkeyQueue::new(
-    client,
-    keyspace.clone(),
-    tenant(),
-    db(),
-    QueueCfg::default(),
-  )
-  .unwrap()
-  .with_clock(now_ms);
+  let queue = ValkeyQueue::new(client, keyspace.clone(), org(), db(), QueueCfg::default())
+    .unwrap()
+    .with_clock(now_ms);
   (queue, cluster, keyspace)
 }
 
 fn meta_of(cluster: &MockCluster, keyspace: &ValkeyKeyspace, key: &[u8]) -> Option<ValkeyMeta> {
-  let physical = keyspace.pack(&meta_key(tenant(), phys(), key));
+  let physical = keyspace.pack(&meta_key(org(), phys(), key));
   cluster
     .get_value(&physical, cluster.tso_one())
     .map(|raw| decode_meta(&raw).unwrap())
@@ -72,7 +66,7 @@ fn chunk_value(
   version: u64,
   seq: i64,
 ) -> Option<Vec<u8>> {
-  let physical = chunk_key(keyspace, tenant(), phys(), version, seq);
+  let physical = chunk_key(keyspace, org(), phys(), version, seq);
   cluster.get_value(&physical, cluster.tso_one())
 }
 
@@ -187,9 +181,9 @@ fn public_inline_decoder_reads_a_length_prefixed_sequence() {
 #[test]
 fn encoded_chunk_keys_sort_numerically() {
   let (_, _, keyspace) = setup();
-  let low = chunk_key(&keyspace, tenant(), phys(), 1, -3);
-  let high = chunk_key(&keyspace, tenant(), phys(), 1, 3);
+  let low = chunk_key(&keyspace, org(), phys(), 1, -3);
+  let high = chunk_key(&keyspace, org(), phys(), 1, 3);
   assert!(low < high);
-  let encoded = keyspace.pack(&sub_key(tenant(), phys(), 1, SubTag::Data, &encode_i64(-3)));
+  let encoded = keyspace.pack(&sub_key(org(), phys(), 1, SubTag::Data, &encode_i64(-3)));
   assert_eq!(low, encoded);
 }

@@ -10,7 +10,7 @@ mod support;
 use core::time::Duration;
 use std::rc::Rc;
 
-use anydb_base::{TenantId, Tso};
+use anydb_base::{OrgId, Tso};
 use anydb_cdc::CdcChange;
 use anydb_engine_spi::{CdcOrigin, ChangeOp};
 use anydb_kv_mock::MockCluster;
@@ -22,14 +22,14 @@ use hio_buf::LocalBufMut;
 use hio_sync::AbortSource;
 use support::{
   cluster,
-  snapshot::{MockServer, TENANT, seeded_auth},
+  snapshot::{MockServer, ORG, seeded_auth},
 };
 
 fn attach(cluster: &MockCluster, node_id: u64) -> MockServer {
   let auth = seeded_auth(
     16,
-    cluster::tenant_store(cluster, "valkey"),
-    TENANT,
+    cluster::org_store(cluster, "valkey"),
+    ORG,
     None,
     u32::try_from(node_id).unwrap_or(1),
     0,
@@ -192,10 +192,7 @@ async fn concurrent_invalidate_is_not_resurrected_by_ensure_db() {
   select(&peer_a, &mut a, b"3").await;
   cluster.inject_prewrite_conflict();
   let cdc = peer_a.cdc_handle();
-  let change = put_change(
-    db_map_key(TenantId::new(1), 2),
-    vec![0_u8; DB_MAP_VALUE_LEN],
-  );
+  let change = put_change(db_map_key(OrgId::new(1), 2), vec![0_u8; DB_MAP_VALUE_LEN]);
   let (set_out, applied) = support::block_on(support::join2(
     run_cmd(&peer_a, &mut a, &[b"SET", b"k3", b"v3"]),
     async { cdc.apply_cdc_change(&change).expect("map invalidation") },

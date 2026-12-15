@@ -162,12 +162,12 @@ impl<B: KvClient> Tier2State<B> {
 
   /// Restores the Tier-2 state of exactly one database.
   ///
-  /// Only entries owned by `(tenant_id, db_id)` and by the table ids of that
+  /// Only entries owned by `(org_id, db_id)` and by the table ids of that
   /// database are replaced; routines, partitions and indexes of every other
   /// database stay resident.
   pub(crate) fn restore_db_state<RS, EO, BH>(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     old_table_id_li: &[u64],
     state: &LoadedDb,
@@ -182,14 +182,14 @@ impl<B: KvClient> Tier2State<B> {
       table_set.insert(table.meta.table_id.get());
     }
     self.evict_table_li(&table_set);
-    self.evict_db_scope(tenant_id, db_id);
+    self.evict_db_scope(org_id, db_id);
 
     for (schema_id, object_id, src, owner_role_id) in &state.routine_li {
       let schema_name = (hooks.resolve_schema)(*schema_id);
-      if let Ok(sig_text) = self.register_source_sig_in(tenant_id, db_id, src, &schema_name, true) {
-        self.record_routine_meta(tenant_id, db_id, &sig_text, *schema_id, *object_id);
+      if let Ok(sig_text) = self.register_source_sig_in(org_id, db_id, src, &schema_name, true) {
+        self.record_routine_meta(org_id, db_id, &sig_text, *schema_id, *object_id);
         if let Some(owner) = owner_role_id {
-          self.record_routine_owner(tenant_id, db_id, &sig_text, *owner);
+          self.record_routine_owner(org_id, db_id, &sig_text, *owner);
         }
       }
     }
@@ -218,7 +218,7 @@ impl<B: KvClient> Tier2State<B> {
     }
 
     for part in &state.part_li {
-      if let Err(err) = self.restore_partition_snapshot(tenant_id, db_id, part) {
+      if let Err(err) = self.restore_partition_snapshot(org_id, db_id, part) {
         log::warn!("failed to restore partition scheme {}: {err}", part.parent);
       }
     }
@@ -264,32 +264,32 @@ impl<B: KvClient> Tier2State<B> {
   }
 
   /// Drops every routine, signature and partition of one database.
-  pub(crate) fn evict_db_scope(&self, tenant_id: TenantId, db_id: DatabaseId) {
+  pub(crate) fn evict_db_scope(&self, org_id: OrgId, db_id: DatabaseId) {
     self
       .func_map
       .borrow_mut()
-      .retain(|(tenant, db, _), _| !(*tenant == tenant_id && *db == db_id));
-    self.func_sig_index.borrow_mut().remove(&(tenant_id, db_id));
+      .retain(|(org, db, _), _| !(*org == org_id && *db == db_id));
+    self.func_sig_index.borrow_mut().remove(&(org_id, db_id));
     self
       .func_src_map
       .borrow_mut()
-      .retain(|(tenant, db, _), _| !(*tenant == tenant_id && *db == db_id));
+      .retain(|(org, db, _), _| !(*org == org_id && *db == db_id));
     self
       .sql_func_map
       .borrow_mut()
-      .retain(|(tenant, db, _), _| !(*tenant == tenant_id && *db == db_id));
+      .retain(|(org, db, _), _| !(*org == org_id && *db == db_id));
     self
       .routine_meta_map
       .borrow_mut()
-      .retain(|(tenant, db, _), _| !(*tenant == tenant_id && *db == db_id));
+      .retain(|(org, db, _), _| !(*org == org_id && *db == db_id));
     self
       .routine_owner_map
       .borrow_mut()
-      .retain(|(tenant, db, _), _| !(*tenant == tenant_id && *db == db_id));
+      .retain(|(org, db, _), _| !(*org == org_id && *db == db_id));
     self
       .part_map
       .borrow_mut()
-      .retain(|(tenant, db, _), _| !(*tenant == tenant_id && *db == db_id));
+      .retain(|(org, db, _), _| !(*org == org_id && *db == db_id));
   }
 
   /// Drops every table-scoped entry of the listed identifiers.
@@ -321,11 +321,11 @@ impl<B: KvClient> Tier2State<B> {
   }
 
   /// Drops every Tier-2 entry owned by one table.
-  pub(crate) fn evict_table(&self, tenant_id: TenantId, db_id: DatabaseId, table_id: u64) {
+  pub(crate) fn evict_table(&self, org_id: OrgId, db_id: DatabaseId, table_id: u64) {
     let mut set = HashSet::default();
     set.insert(table_id);
     self.evict_table_li(&set);
-    let _ = self.invalidate_partition_table(tenant_id, db_id, table_id);
+    let _ = self.invalidate_partition_table(org_id, db_id, table_id);
   }
 
   /// Drops every GIN index owned by `table_id`.
@@ -416,7 +416,7 @@ impl<B: KvClient> Tier2State<B> {
     op_li: Vec<GinOp>,
   ) -> Result<(), String> {
     let write = GinWriteKey::new(
-      GinDocKey::new(ctx.tenant_id, ctx.db_id),
+      GinDocKey::new(ctx.org_id, ctx.db_id),
       ctx.now_ms,
       ctx.budget,
     );

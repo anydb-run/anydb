@@ -1,9 +1,9 @@
 //! `ALTER DEFAULT PRIVILEGES`, DB strict-ACL marking, role default GUC
 //! persistence, and operator-class validation.
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_kv::KvClient;
-use anydb_tenant::TenantRole;
+use anydb_org::OrgRole;
 
 use super::{
   acl_owner::{find_kw_pos, first_ident_token, parse_seq_priv_bits, resolve_owner_target},
@@ -20,7 +20,7 @@ use crate::{
 
 /// Inputs for persisting or clearing one `ALTER ROLE ... SET role` default.
 pub(super) struct RoleDefaultSyncReq<'a> {
-  pub role: &'a TenantRole,
+  pub role: &'a OrgRole,
   pub db_id: Option<DatabaseId>,
   pub target_role: &'a str,
 }
@@ -48,7 +48,7 @@ pub(super) async fn exec_alter_default_priv<B: KvClient>(
         .catalog
         .dir
         .borrow()
-        .schema(auth.tenant_id, auth.db_id, name)
+        .schema(auth.org_id, auth.db_id, name)
         .map(|schema| (schema.schema_id, schema.owner_role_id));
       let Some((schema_id, owner)) = found else {
         return Err(pg_error(
@@ -71,11 +71,11 @@ pub(super) async fn exec_alter_default_priv<B: KvClient>(
     if grantee.eq_ignore_ascii_case("public") {
       grantee_id_li.push(PUBLIC_ROLE_ID);
     } else {
-      let role = resolve_role_by_name(engine, auth.tenant_id, grantee, budget).await?;
+      let role = resolve_role_by_name(engine, auth.org_id, grantee, budget).await?;
       grantee_id_li.push(role.role_id);
     }
   }
-  mark_db_acl_strict(engine, auth.tenant_id, auth.db_id, budget).await?;
+  mark_db_acl_strict(engine, auth.org_id, auth.db_id, budget).await?;
   let bits = match parsed.obj_kind {
     0 => parse_table_priv_bits(&parsed.priv_li)?,
     1 => parse_seq_priv_bits(&parsed.priv_li)?,
@@ -83,7 +83,7 @@ pub(super) async fn exec_alter_default_priv<B: KvClient>(
   };
   for grantee_id in grantee_id_li {
     let key = DefaultAclKey {
-      tenant_id: auth.tenant_id,
+      org_id: auth.org_id,
       db_id: auth.db_id,
       owner_id,
       schema_id,
@@ -105,7 +105,7 @@ pub(super) async fn exec_alter_default_priv<B: KvClient>(
     };
     catalog_store::persist_default_acl(
       &engine.catalog.kv,
-      auth.tenant_id,
+      auth.org_id,
       auth.db_id,
       &payload,
       budget,
@@ -126,11 +126,11 @@ pub(super) async fn exec_alter_default_priv<B: KvClient>(
         .grant_default_priv(key, bits);
     }
   }
-  engine.bump_catalog_epoch(auth.tenant_id, auth.db_id, None);
+  engine.bump_catalog_epoch(auth.org_id, auth.db_id, None);
   Ok(())
 }
 
-/// Persists or clears a role's startup `SET role` target under tenant scope.
+/// Persists or clears a role's startup `SET role` target under org scope.
 pub(super) async fn sync_role_default_guc<B: KvClient>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
@@ -145,7 +145,7 @@ pub(super) async fn sync_role_default_guc<B: KvClient>(
   if target_role.eq_ignore_ascii_case("none") || target_role.eq_ignore_ascii_case("default") {
     catalog_store::persist_role_default_role(
       &engine.catalog.kv,
-      auth.tenant_id,
+      auth.org_id,
       role.role_id,
       db_id,
       None,
@@ -157,9 +157,9 @@ pub(super) async fn sync_role_default_guc<B: KvClient>(
       .catalog
       .acl
       .borrow_mut()
-      .clear_role_default_role(auth.tenant_id, role.role_id, db_id);
+      .clear_role_default_role(auth.org_id, role.role_id, db_id);
   } else {
-    let target = resolve_role_by_name(engine, auth.tenant_id, target_role, budget).await?;
+    let target = resolve_role_by_name(engine, auth.org_id, target_role, budget).await?;
     if !auth.is_superuser {
       if target.scope == RoleScope::ClusterSuperuser {
         return Err(pg_error(
@@ -168,7 +168,7 @@ pub(super) async fn sync_role_default_guc<B: KvClient>(
         ));
       }
       let snapshot = engine
-        .tenant_snapshot(auth.tenant_id, budget)
+        .org_snapshot(auth.org_id, budget)
         .await
         .map_err(engine_diag)?;
       let member_li = role_member_pair_li(&snapshot);
@@ -197,7 +197,7 @@ pub(super) async fn sync_role_default_guc<B: KvClient>(
     };
     catalog_store::persist_role_default_role(
       &engine.catalog.kv,
-      auth.tenant_id,
+      auth.org_id,
       role.role_id,
       db_id,
       Some(&entry),
@@ -206,41 +206,36 @@ pub(super) async fn sync_role_default_guc<B: KvClient>(
     .await
     .map_err(engine_diag)?;
     engine.catalog.acl.borrow_mut().set_role_default_role(
-      auth.tenant_id,
+      auth.org_id,
       role.role_id,
       db_id,
       target.role_id,
       target.name,
     );
   }
-  engine.bump_catalog_epoch(auth.tenant_id, auth.db_id, None);
+  engine.bump_catalog_epoch(auth.org_id, auth.db_id, None);
   Ok(())
 }
 
-/// Enables persisted strict ACL enforcement for `(tenant_id, db_id)`.
+/// Enables persisted strict ACL enforcement for `(org_id, db_id)`.
 pub(super) async fn mark_db_acl_strict<B: KvClient>(
   engine: &EngineCtx<B>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  if engine
-    .catalog
-    .acl
-    .borrow()
-    .is_db_acl_strict(tenant_id, db_id)
-  {
+  if engine.catalog.acl.borrow().is_db_acl_strict(org_id, db_id) {
     return Ok(());
   }
-  catalog_store::persist_db_acl_strict(&engine.catalog.kv, tenant_id, db_id, budget)
+  catalog_store::persist_db_acl_strict(&engine.catalog.kv, org_id, db_id, budget)
     .await
     .map_err(engine_diag)?;
   engine
     .catalog
     .acl
     .borrow_mut()
-    .mark_db_strict(tenant_id, db_id);
-  engine.bump_catalog_epoch(tenant_id, db_id, None);
+    .mark_db_strict(org_id, db_id);
+  engine.bump_catalog_epoch(org_id, db_id, None);
   Ok(())
 }
 
@@ -367,7 +362,7 @@ pub(super) fn validate_operator_class<B: KvClient>(
     .catalog
     .dir
     .borrow()
-    .schema(auth.tenant_id, auth.db_id, schema_name)
+    .schema(auth.org_id, auth.db_id, schema_name)
     .map(|schema| schema.owner_role_id);
   let Some(owner) = owner else {
     return Err(pg_error(

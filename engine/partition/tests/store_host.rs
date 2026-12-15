@@ -136,7 +136,7 @@ impl PartitionHost for StoreHost {
       .map_err(map_store_error)?;
     for phys in &req.destroy_phys_li {
       txn
-        .put(&gc_task_key(req.tenant_id, *phys as u64), b"drop")
+        .put(&gc_task_key(req.org_id, *phys as u64), b"drop")
         .map_err(map_store_error)?;
     }
     txn.commit().await.map_err(map_store_error)?;

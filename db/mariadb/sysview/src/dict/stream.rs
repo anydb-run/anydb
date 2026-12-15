@@ -9,7 +9,7 @@
 
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, PrivFlag, RoleId, TenantId};
+use anydb_base::{DatabaseId, OrgId, PrivFlag, RoleId};
 use anydb_catalog::{DatabaseMeta, TableMeta};
 
 use super::{
@@ -32,17 +32,17 @@ const PROGRAM_BATCH_CNT: usize = 16;
 /// share the same `Rc` without copying descriptors.
 #[derive(Debug, Clone, Default)]
 pub struct DictSnapshot {
-  /// Databases of every resident tenant.
-  pub database_li: Vec<(TenantId, DatabaseMeta)>,
+  /// Databases of every resident org.
+  pub database_li: Vec<(OrgId, DatabaseMeta)>,
   /// Tables of every resident database.
   pub table_li: Vec<TableMeta>,
-  /// Accounts of every resident tenant.
+  /// Accounts of every resident org.
   pub user_li: Vec<DictUser>,
-  /// Privilege grants of every resident tenant.
+  /// Privilege grants of every resident org.
   pub grant_li: Vec<DictGrant>,
   /// Billing counters of the session database.
   pub usage_li: Vec<DictUsage>,
-  /// Stored routines and triggers of every resident tenant.
+  /// Stored routines and triggers of every resident org.
   pub program_li: Vec<DictProgram>,
 }
 
@@ -50,7 +50,7 @@ impl DictSnapshot {
   /// Binds one owned snapshot.
   #[must_use]
   pub const fn new(
-    database_li: Vec<(TenantId, DatabaseMeta)>,
+    database_li: Vec<(OrgId, DatabaseMeta)>,
     table_li: Vec<TableMeta>,
     user_li: Vec<DictUser>,
     grant_li: Vec<DictGrant>,
@@ -96,8 +96,8 @@ impl DictSnapshot {
 /// statement borrow that produced it.
 #[derive(Debug, Clone, Default)]
 pub struct DictScanSession {
-  /// Tenant owning the session.
-  pub tenant_id: TenantId,
+  /// Org owning the session.
+  pub org_id: OrgId,
   /// Current database identifier.
   pub db_id: DatabaseId,
   /// Current database name.
@@ -110,7 +110,7 @@ pub struct DictScanSession {
   pub role_id: RoleId,
   /// Implicit privileges of the account on its own database.
   pub priv_flag: PrivFlag,
-  /// Whether the caller may inspect every database of the tenant.
+  /// Whether the caller may inspect every database of the org.
   pub is_admin: bool,
   /// Connection identifier.
   pub connection_id: u64,
@@ -123,7 +123,7 @@ impl DictScanSession {
   #[must_use]
   pub fn as_dict(&self) -> DictSession<'_> {
     DictSession {
-      tenant_id: self.tenant_id,
+      org_id: self.org_id,
       db_id: self.db_id,
       db_name: &self.db_name,
       user: &self.user,
@@ -213,7 +213,7 @@ impl DictCursor {
       .snapshot
       .database_li
       .iter()
-      .map(|(tenant_id, meta)| DictDatabase::new(*tenant_id, meta))
+      .map(|(org_id, meta)| DictDatabase::new(*org_id, meta))
       .collect();
     let session = self.session.as_dict();
     let catalog = DictCatalog::new(
@@ -233,7 +233,7 @@ impl DictCursor {
       .snapshot
       .database_li
       .iter()
-      .map(|(tenant_id, meta)| DictDatabase::new(*tenant_id, meta))
+      .map(|(org_id, meta)| DictDatabase::new(*org_id, meta))
       .collect();
     let session = self.session.as_dict();
     let catalog = DictCatalog::new(

@@ -8,14 +8,14 @@ use core::{
 };
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 
 thread_local! {
   static ACTIVE_WRITE_LOG: RefCell<Option<Rc<WriteCommitLog>>> = const { RefCell::new(None) };
 }
 
-/// Committed `(tenant, database, commit_ts)` record of one write transaction.
-pub type WriteCommitEntry = (TenantId, DatabaseId, u64);
+/// Committed `(org, database, commit_ts)` record of one write transaction.
+pub type WriteCommitEntry = (OrgId, DatabaseId, u64);
 
 /// Committed write timestamps observed while polling one foreground write.
 #[derive(Debug, Default)]
@@ -30,15 +30,12 @@ impl WriteCommitLog {
     Rc::new(Self::default())
   }
 
-  /// Appends one committed `(tenant_id, db_id, commit_ts)` entry.
-  pub fn record(&self, tenant_id: TenantId, db_id: DatabaseId, commit_ts: u64) {
+  /// Appends one committed `(org_id, db_id, commit_ts)` entry.
+  pub fn record(&self, org_id: OrgId, db_id: DatabaseId, commit_ts: u64) {
     if commit_ts == 0 {
       return;
     }
-    self
-      .entry_li
-      .borrow_mut()
-      .push((tenant_id, db_id, commit_ts));
+    self.entry_li.borrow_mut().push((org_id, db_id, commit_ts));
   }
 
   /// Clears any entries captured during a retried attempt.
@@ -46,7 +43,7 @@ impl WriteCommitLog {
     self.entry_li.borrow_mut().clear();
   }
 
-  /// Drains every captured `(tenant_id, db_id, commit_ts)` entry.
+  /// Drains every captured `(org_id, db_id, commit_ts)` entry.
   #[must_use]
   pub fn take(&self) -> Vec<WriteCommitEntry> {
     self.entry_li.borrow_mut().drain(..).collect()
@@ -54,13 +51,13 @@ impl WriteCommitLog {
 }
 
 /// Records one committed write into the currently polled command log, if any.
-pub(crate) fn record_write_commit(tenant_id: TenantId, db_id: DatabaseId, commit_ts: u64) {
+pub(crate) fn record_write_commit(org_id: OrgId, db_id: DatabaseId, commit_ts: u64) {
   if commit_ts == 0 {
     return;
   }
   ACTIVE_WRITE_LOG.with(|slot| {
     if let Some(log) = slot.borrow().as_ref() {
-      log.record(tenant_id, db_id, commit_ts);
+      log.record(org_id, db_id, commit_ts);
     }
   });
 }

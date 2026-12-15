@@ -448,7 +448,7 @@ fn gin_search_handle_li_sparse_negative_common_and_prefix_after_compact() -> Res
     let h_neg = Handle::Int(-42);
     let h_sparse = Handle::Int(1_000_000);
     let h_common_8 = Handle::Common(vec![1, 2, 3, 4, 5, 6, 7, 8]);
-    let h_text = Handle::Common(b"tenant-alpha:doc-99".to_vec());
+    let h_text = Handle::Common(b"org-alpha:doc-99".to_vec());
 
     let d_neg = insert_text(
       &gin,

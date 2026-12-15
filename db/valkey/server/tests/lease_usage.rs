@@ -3,7 +3,7 @@
 mod support;
 use std::{cell::Cell, num::NonZeroU32, rc::Rc};
 
-use anydb_base::{DatabaseId, EngineKind, RoleId, TenantId};
+use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId};
 use anydb_usage::channel;
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_server::ValkeySession;
@@ -19,7 +19,7 @@ fn session() -> ValkeySession {
 }
 
 #[test]
-fn usage_slice_carries_engine_tenant_database_and_user() {
+fn usage_slice_carries_engine_org_database_and_user() {
   let mut session = session();
   session.add_usage(12, 2, 1, 5);
   let slice = session.take_usage_slice(99).expect("usage slice");
@@ -44,7 +44,7 @@ fn authenticated_usage_slice_carries_identity_scope() {
   session.add_usage(7, 1, 0, 2);
   let slice = session.take_usage_slice(0).expect("usage slice");
   assert_eq!(slice.engine(), Some(EngineKind::Valkey));
-  assert_eq!(slice.tenant_id, TenantId::new(7).get());
+  assert_eq!(slice.org_id, OrgId::new(7).get());
   assert_eq!(slice.db_id, DatabaseId::new(0).get());
   assert_eq!(slice.role_id, RoleId::new(11).get());
 }
@@ -53,7 +53,7 @@ fn authenticated_usage_slice_carries_identity_scope() {
 fn usage_ring_receives_flushed_slice() {
   let (sink, mut collector) = channel(8);
   let mut session = session();
-  session.usage.tenant_id = 7;
+  session.usage.org_id = 7;
   session.usage.role_id = 11;
   session.usage_sink = Some(sink);
   session.add_usage(20, 3, 4, 6);
@@ -115,7 +115,7 @@ fn exec_stops_after_script_timeout_and_select_keeps_old_cpu_owner() {
   let group = Rc::new(Cell::new(NonZeroU32::new(100).unwrap()));
   server
     .cpu_policy()
-    .bind(TenantId::new(7), RoleId::new(11), Some(Rc::clone(&group)));
+    .bind(OrgId::new(7), RoleId::new(11), Some(Rc::clone(&group)));
   assert_eq!(run(&[b"MULTI"]), "+OK\r\n");
   assert_eq!(run(&[b"EVAL", b"while true do end", b"0"]), "+QUEUED\r\n");
   assert_eq!(run(&[b"SET", b"later", b"no"]), "+QUEUED\r\n");
@@ -142,7 +142,7 @@ fn exec_stops_after_script_timeout_and_select_keeps_old_cpu_owner() {
   assert_eq!(session.usage.sql_cpu_us, 0);
   let mut old_us = 0;
   collector.drain_limit_with(8, |slice| {
-    assert_eq!((slice.tenant_id, slice.role_id, slice.db_id), (7, 11, 0));
+    assert_eq!((slice.org_id, slice.role_id, slice.db_id), (7, 11, 0));
     old_us += slice.sql_cpu_us;
   });
   assert!(old_us >= before);

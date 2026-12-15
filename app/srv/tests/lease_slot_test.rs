@@ -3,8 +3,8 @@
 #![cfg(any(feature = "pg", feature = "mariadb", feature = "valkey"))]
 
 use anydb_base::EngineKind;
+use anydb_org::worker_node_id;
 use anydb_srv::server::lease_core_id;
-use anydb_tenant::worker_node_id;
 
 /// Every engine of every worker core derives its own non-zero node identity.
 ///

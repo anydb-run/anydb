@@ -11,7 +11,7 @@ pub type Result<T> = result::Result<T, Error>;
 ///
 /// Every payload lives behind a box. A runtime error is returned by value from
 /// hot call paths, so keeping the enum pointer-sized avoids copying the large
-/// catalog, store and tenant enums on every `Err` arm. String failures are
+/// catalog, store and org enums on every `Err` arm. String failures are
 /// boxed for the same reason; callers build them through the small
 /// [`Error::config`]-style constructors.
 #[derive(Debug, Error)]
@@ -37,9 +37,9 @@ pub enum Error {
   /// Usage accumulation or persistence failure.
   #[error(transparent)]
   Usage(Box<anydb_usage::Error>),
-  /// Tenant control-plane snapshot or lease failure.
+  /// Org control-plane snapshot or lease failure.
   #[error(transparent)]
-  Tenant(Box<anydb_tenant::Error>),
+  Org(Box<anydb_org::Error>),
   /// Invalid configuration value.
   #[error("configuration: {0}")]
   Config(Box<String>),
@@ -78,7 +78,7 @@ boxed_from!(Cdc, anydb_cdc::Error);
 boxed_from!(Store, anydb_store::Error);
 boxed_from!(AutoId, anydb_autoid::AutoIdErr);
 boxed_from!(Usage, anydb_usage::Error);
-boxed_from!(Tenant, anydb_tenant::Error);
+boxed_from!(Org, anydb_org::Error);
 boxed_from!(Mesh, hio_mesh::MeshError);
 
 impl Error {

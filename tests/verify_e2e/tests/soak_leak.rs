@@ -18,8 +18,9 @@ use std::{
 use anydb::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup, tier2::Tier2State};
 use anydb_autoid::{AutoIdCfg, AutoIdKey, AutoIdKind, BoundedAutoIdCache, TiKvAutoIdStore};
 use anydb_base::{
-  DatabaseId, LockStrength, LockWait, SQLSTATE_IDLE_IN_TXN_TIMEOUT, SQLSTATE_LOCK_NOT_AVAILABLE,
-  SQLSTATE_QUERY_CANCELED, SQLSTATE_TRANSACTION_TIMEOUT, TenantId, TimeoutBudget, TimeoutCeiling,
+  DatabaseId, LockStrength, LockWait, OrgId, SQLSTATE_IDLE_IN_TXN_TIMEOUT,
+  SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_QUERY_CANCELED, SQLSTATE_TRANSACTION_TIMEOUT,
+  TimeoutBudget, TimeoutCeiling,
 };
 use anydb_kv::KeyspaceCodec;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
@@ -63,10 +64,10 @@ fn mixed_oltp_ddl_and_notify_soak_leaves_no_lock() -> TestResult {
   let rt = mock_runtime()?;
   rt.block_on(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-    let (tenant, database, role) = engine
+    let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(tenant, database, role.clone()).identity.clone();
+    let auth = auth_lookup(org, database, role.clone()).identity.clone();
     let mut listener_session = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
     let mut ddl_session = EmbedSqlSession::new(Rc::clone(&engine), auth);
     exec_sql(&mut listener_session, "LISTEN soak_chan").await?;
@@ -297,14 +298,14 @@ fn tier2_session_and_autoid_cache_stay_bounded() -> TestResult {
   let rt = mock_runtime()?;
   rt.block_on(async {
     let tier2 = Tier2State::<MockTiKvClient>::new();
-    let tenant = TenantId::new(1);
+    let org = OrgId::new(1);
     let db = DatabaseId::new(1);
     for step in 0..5_000_u64 {
       let session = tier2.new_session();
       tier2
-        .listen(session, tenant, db, "soak_chan")
+        .listen(session, org, db, "soak_chan")
         .map_err(message)?;
-      tier2.unlisten(session, tenant, db, None).map_err(message)?;
+      tier2.unlisten(session, org, db, None).map_err(message)?;
       if step % 7 == 0 {
         tier2.drop_session(session);
       }

@@ -26,7 +26,7 @@ mod sysview;
 mod wire;
 
 use anydb_kv::KvClient;
-pub use auth::{MariaDbAuth, MariaDbAuthPlane, MariaDbLogin, MariaDbTenantStore};
+pub use auth::{MariaDbAuth, MariaDbAuthPlane, MariaDbLogin, MariaDbOrgStore};
 pub use bootstrap::{
   DEFAULT_MARIADB_DATABASE, DEFAULT_MARIADB_ROLE, MariaDbBootstrapReq, bootstrap_default_mariadb,
   ensure_default_database, mysql_native_credential,

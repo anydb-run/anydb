@@ -325,7 +325,7 @@ struct UsageEntry {
 /// one depth fold into a single entry, so space stays O(depth) instead of
 /// growing with the number of rows. `RELEASE` retags the subtransaction
 /// records to the parent depth and `ROLLBACK TO` drops them, so a rolled-back
-/// statement never reaches a tenant bill. Only [`Self::commit`] drains the
+/// statement never reaches an org bill. Only [`Self::commit`] drains the
 /// stack into the committed delta.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TxnUsageBuf {
@@ -407,7 +407,7 @@ impl TxnUsageBuf {
   }
 }
 
-/// Transaction settings resolved from the session and tenant policy.
+/// Transaction settings resolved from the session and org policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SqlTxnCfg {
   /// Storage transaction configuration.

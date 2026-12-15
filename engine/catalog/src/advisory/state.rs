@@ -49,8 +49,8 @@ pub(super) type HeldKey = (u64, u64, AdvisoryLockId);
 /// Key and acquisition class of one advisory-lock operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LockReq {
-  /// Tenant owning the key.
-  pub tenant_id: u64,
+  /// Org owning the key.
+  pub org_id: u64,
   /// Database owning the key.
   pub db_id: u64,
   /// Durable advisory key.
@@ -67,14 +67,14 @@ impl LockReq {
   /// Builds one fully-qualified exclusive request.
   #[inline]
   pub const fn new(
-    tenant_id: u64,
+    org_id: u64,
     db_id: u64,
     id: AdvisoryLockId,
     mode: LockMode,
     session: u64,
   ) -> Self {
     Self {
-      tenant_id,
+      org_id,
       db_id,
       id,
       mode,
@@ -86,14 +86,14 @@ impl LockReq {
   /// Builds one fully-qualified shared request.
   #[inline]
   pub const fn shared(
-    tenant_id: u64,
+    org_id: u64,
     db_id: u64,
     id: AdvisoryLockId,
     mode: LockMode,
     session: u64,
   ) -> Self {
     Self {
-      tenant_id,
+      org_id,
       db_id,
       id,
       mode,
@@ -105,7 +105,7 @@ impl LockReq {
   /// Identity of the held entry.
   #[inline]
   pub(super) const fn held_key(self) -> HeldKey {
-    (self.tenant_id, self.db_id, self.id)
+    (self.org_id, self.db_id, self.id)
   }
 }
 

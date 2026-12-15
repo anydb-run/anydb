@@ -8,8 +8,8 @@ use core::{
 use std::borrow::Cow;
 
 use anydb_base::{
-  DatabaseId, OwnedDatum, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE,
-  SqlType, TenantId,
+  DatabaseId, OrgId, OwnedDatum, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE,
+  SqlType,
 };
 use anydb_pg_abi::{AbiScope, CFuncSpec, PgAbiHost};
 use anydb_plugin_spi::{
@@ -42,7 +42,7 @@ unsafe extern "C" fn write_large_guc(fcinfo: *mut c_void) -> usize {
   // SAFETY: `req.abi` stays alive and unborrowed for the whole protected call.
   match unsafe {
     (*req.abi).update_guc_in(
-      AbiScope::new(TenantId::new(1), DatabaseId::new(1)).plugin,
+      AbiScope::new(OrgId::new(1), DatabaseId::new(1)).plugin,
       "c_ext_fixture.label",
       text,
     )
@@ -67,7 +67,7 @@ fn load_probe(
   symbol: &'static str,
   arg_ty_li: Vec<SqlType>,
 ) -> PluginFuncDef {
-  let scope = AbiScope::new(TenantId::new(1), DatabaseId::new(1));
+  let scope = AbiScope::new(OrgId::new(1), DatabaseId::new(1));
   let mut registry = PluginRegistry::new();
   abi
     .load_c_func(
@@ -107,7 +107,7 @@ fn failed_string_allocation_releases_the_store_borrow() {
   );
   let read_probe = load_probe(&mut abi, &path, "guc_label_len", Vec::new());
 
-  let scope = AbiScope::new(TenantId::new(1), DatabaseId::new(1)).plugin;
+  let scope = AbiScope::new(OrgId::new(1), DatabaseId::new(1)).plugin;
   assert!(
     abi
       .update_guc_in(scope, "c_ext_fixture.label", "ok")

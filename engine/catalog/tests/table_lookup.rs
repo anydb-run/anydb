@@ -1,13 +1,13 @@
 //! Dense fast path and sparse fallback of the table column/index lookups.
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, RoleId, SchemaId, SqlType, TableId, TenantId, TierPolicy,
+  ColId, DatabaseId, IndexId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, IndexMeta, ReplicaIdentity, TableMeta};
 
 fn meta(col_id_li: &[u32], index_id_li: &[u64]) -> TableMeta {
   TableMeta {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(2),
     schema_id: SchemaId::new(3),
     table_id: TableId::new(4),

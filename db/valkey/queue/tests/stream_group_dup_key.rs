@@ -5,7 +5,7 @@ use core::{
   task::{Context, Poll, Waker},
 };
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_queue::{
   AddId, CONSUMER_INACTIVE_NONE, GroupReadId, GroupStart, QueueCfg, StreamId, ValkeyQueue, XAddCfg,
@@ -31,8 +31,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   }
 }
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn db() -> DatabaseId {
@@ -44,7 +44,7 @@ fn setup() -> ValkeyQueue<MockTiKvClient> {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster, codec);
-  ValkeyQueue::new(client, keyspace, tenant(), db(), QueueCfg::default())
+  ValkeyQueue::new(client, keyspace, org(), db(), QueueCfg::default())
     .unwrap()
     .with_clock(now_ms)
 }

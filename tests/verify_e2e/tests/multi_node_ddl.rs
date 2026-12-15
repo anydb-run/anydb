@@ -9,7 +9,7 @@ use support::{NodeSet, exec, on_test_stack, scalar};
 fn column_state(set: &NodeSet, index: usize, name: &str) -> Option<SchemaState> {
   let node = set.node(index);
   let dir = node.probe().dir.borrow();
-  let table = dir.table(set.auth.tenant_id, set.auth.db_id, "ddl_rows")?;
+  let table = dir.table(set.auth.org_id, set.auth.db_id, "ddl_rows")?;
   table
     .meta
     .column_li
@@ -22,7 +22,7 @@ fn table_version(set: &NodeSet, index: usize) -> Option<u64> {
   let node = set.node(index);
   let dir = node.probe().dir.borrow();
   dir
-    .table(set.auth.tenant_id, set.auth.db_id, "ddl_rows")
+    .table(set.auth.org_id, set.auth.db_id, "ddl_rows")
     .map(|table| table.meta.table_version)
 }
 
@@ -113,7 +113,7 @@ fn failed_online_ddl_leaves_every_node_unchanged() -> TestResult {
         let node = set.node(index);
         let dir = node.probe().dir.borrow();
         let table = dir
-          .table(set.auth.tenant_id, set.auth.db_id, "ddl_rows")
+          .table(set.auth.org_id, set.auth.db_id, "ddl_rows")
           .ok_or_else(|| message("table descriptor missing"))?;
         assert!(
           table
@@ -169,7 +169,7 @@ fn index_ddl_converges_and_is_used_by_a_peer_node() -> TestResult {
         let node = set.node(index);
         let dir = node.probe().dir.borrow();
         let table = dir
-          .table(set.auth.tenant_id, set.auth.db_id, "ddl_rows")
+          .table(set.auth.org_id, set.auth.db_id, "ddl_rows")
           .ok_or_else(|| message("table descriptor missing"))?;
         let built = table
           .meta

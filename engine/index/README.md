@@ -20,12 +20,12 @@ Vector indexes provide a KV adjacency list and a `VectorFloat32` binary layout, 
 ## Usage
 
 ```rust
-use anydb_base::{ColId, IndexId, OwnedDatum, TenantId};
+use anydb_base::{ColId, IndexId, OwnedDatum, OrgId};
 use anydb_index::{Handle, IndexSpec, Row};
 
 fn build() -> Result<(), anydb_index::Error> {
   let spec = IndexSpec::new(
-    TenantId::new(1),
+    OrgId::new(1),
     1024,
     None,
     IndexId::new(7),
@@ -65,7 +65,7 @@ fn build() -> Result<(), anydb_index::Error> {
 
 - `KvHnsw`: key ranges for adjacency rows, vector rows, tombstone rows, and the pending-merge queue; Mode A scopes provide natural isolation.
 - `KvHnswIndex::put_node`, `enqueue`, `flush_delta`, `mark_tombstone`, `search`: writes, merges, tombstones, and retrieval. Retrieval completes searches on the sparse graph using bounded neighborhoods and will not degrade into a full vector scan.
-- `KvHnswIndex::with_logical_prefix`: replaces the SQL physical table prefix with a caller-supplied logical prefix, allowing non-SQL engines such as Valkey Search to share the same implementation across independent tenants and recycle domains.
+- `KvHnswIndex::with_logical_prefix`: replaces the SQL physical table prefix with a caller-supplied logical prefix, allowing non-SQL engines such as Valkey Search to share the same implementation across independent orgs and recycle domains.
 - `KvHnswIndex::with_hnsw_params`: specifies the `M` and `EF_CONSTRUCTION` parameters used when writing the initial configuration row.
 - `UpperLayerCache`: a read-only adjacency-row cache backed by `BoundedLru`. On a hit, no additional tombstone-row read is issued; merges invalidate only the keys that were rewritten.
 

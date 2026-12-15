@@ -89,7 +89,7 @@ dependencies = [
 
 [[package]]
 name = "anydb"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anydb_autoid",
  "anydb_base",
@@ -104,12 +104,12 @@ dependencies = [
  "anydb_mariadb_server",
  "anydb_net",
  "anydb_oracle_server",
+ "anydb_org",
  "anydb_partition",
  "anydb_pg_engine",
  "anydb_runtime",
  "anydb_runtime_mock",
  "anydb_sql_dialect",
- "anydb_tenant",
  "anydb_valkey_server",
  "hio",
 ]
@@ -130,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_autoid"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anydb_base",
  "anydb_catalog",
@@ -146,7 +146,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_base"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anydb_int",
  "bigdecimal",
@@ -170,15 +170,15 @@ dependencies = [
 
 [[package]]
 name = "anydb_catalog"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anydb_base",
  "anydb_cdc",
  "anydb_kv",
  "anydb_kv_mock",
  "anydb_kv_proto",
+ "anydb_org",
  "anydb_store",
- "anydb_tenant",
  "anydb_tuple",
  "hio",
  "hio_mesh",
@@ -195,7 +195,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_cdc"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anydb_base",
  "anydb_engine_spi",
@@ -215,7 +215,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_cli"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anydb_base",
  "anydb_net",
@@ -246,7 +246,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_ddl"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anydb_autoid",
  "anydb_base",
@@ -271,7 +271,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_diff_tier1"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anydb",
  "anydb_autoid",
@@ -283,6 +283,7 @@ dependencies = [
  "anydb_kv",
  "anydb_kv_mock",
  "anydb_net",
+ "anydb_org",
  "anydb_parser",
  "anydb_pg_binder",
  "anydb_pg_err",
@@ -296,13 +297,12 @@ dependencies = [
  "anydb_sql_ir",
  "anydb_srv",
  "anydb_store",
- "anydb_tenant",
  "hio",
 ]
 
 [[package]]
 name = "anydb_engine_spi"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anydb_base",
  "hio",
@@ -312,7 +312,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_exec"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anydb_autoid",
  "anydb_base",
@@ -350,7 +350,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_expr"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anydb_base",
  "anydb_fts_core",
@@ -391,7 +391,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_fts"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anydb_autoid",
  "anydb_base",
@@ -422,7 +422,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_gen"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anydb_base",
  "anydb_expr",
@@ -438,7 +438,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_grpc"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anydb_base",
  "anydb_kv_proto",
@@ -455,7 +455,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_index"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anydb_base",
  "anydb_catalog",
@@ -482,7 +482,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_kv"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anydb_base",
  "anydb_copr",
@@ -524,7 +524,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_kv_proto"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "prost",
 ]
@@ -540,7 +540,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_mariadb_parser"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anydb_base",
  "anydb_mariadb_err",
@@ -581,7 +581,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_mariadb_repl"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anydb_base",
  "anydb_cdc",
@@ -595,7 +595,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_mariadb_server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anydb_autoid",
  "anydb_base",
@@ -612,6 +612,7 @@ dependencies = [
  "anydb_mariadb_repl",
  "anydb_mariadb_sysview",
  "anydb_net",
+ "anydb_org",
  "anydb_plan",
  "anydb_plugin_spi",
  "anydb_runtime_mock",
@@ -619,7 +620,6 @@ dependencies = [
  "anydb_sql_ir",
  "anydb_sql_vm",
  "anydb_store",
- "anydb_tenant",
  "anydb_usage",
  "getrandom 0.4.4",
  "hio",
@@ -634,7 +634,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_mariadb_sysview"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anydb_base",
  "anydb_catalog",
@@ -646,7 +646,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_net"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "anydb_base",
  "anydb_engine_spi",
@@ -674,7 +674,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_oracle_parser"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anydb_base",
  "anydb_oracle_err",
@@ -685,7 +685,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_oracle_plsql"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anydb_base",
  "anydb_catalog",
@@ -712,7 +712,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_oracle_repl"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anydb_base",
  "anydb_catalog",
@@ -731,7 +731,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_oracle_server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anydb_base",
  "anydb_engine_spi",
@@ -742,9 +742,9 @@ dependencies = [
  "anydb_oracle_proto",
  "anydb_oracle_repl",
  "anydb_oracle_sysview",
+ "anydb_org",
  "anydb_pg_proto",
  "anydb_sql_dialect",
- "anydb_tenant",
  "anydb_usage",
  "hio",
  "hio_sync",
@@ -753,22 +753,42 @@ dependencies = [
 
 [[package]]
 name = "anydb_oracle_sysview"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anydb_base",
  "anydb_catalog",
  "anydb_exec",
  "anydb_oracle_err",
+ "anydb_org",
  "anydb_plan",
  "anydb_sql_dialect",
- "anydb_tenant",
  "anydb_usage",
  "thiserror",
 ]
 
 [[package]]
+name = "anydb_org"
+version = "0.1.2"
+dependencies = [
+ "anydb_base",
+ "anydb_catalog",
+ "anydb_engine_spi",
+ "anydb_kv",
+ "anydb_kv_mock",
+ "anydb_kv_proto",
+ "anydb_org",
+ "anydb_store",
+ "anydb_tuple",
+ "hio",
+ "hio_sync",
+ "hipstr",
+ "ihash",
+ "thiserror",
+]
+
+[[package]]
 name = "anydb_parser"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anydb_base",
  "anydb_catalog",
@@ -788,7 +808,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_partition"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anydb_base",
  "anydb_catalog",
@@ -810,7 +830,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_pg_abi"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anydb_base",
  "anydb_pg_err",
@@ -826,7 +846,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_pg_binder"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anydb_base",
  "anydb_catalog",
@@ -846,7 +866,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_pg_engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anydb_autoid",
  "anydb_base",
@@ -864,6 +884,7 @@ dependencies = [
  "anydb_kv_mock",
  "anydb_kv_proto",
  "anydb_net",
+ "anydb_org",
  "anydb_parser",
  "anydb_partition",
  "anydb_pg_abi",
@@ -883,7 +904,6 @@ dependencies = [
  "anydb_sql_vm",
  "anydb_store",
  "anydb_sysview",
- "anydb_tenant",
  "anydb_trigger",
  "anydb_tuple",
  "anydb_usage",
@@ -899,14 +919,14 @@ dependencies = [
 
 [[package]]
 name = "anydb_pg_err"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anydb_base",
 ]
 
 [[package]]
 name = "anydb_pg_gen"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anydb_base",
  "anydb_catalog",
@@ -921,7 +941,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_pg_net"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anydb_base",
  "anydb_engine_spi",
@@ -940,7 +960,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_pg_proto"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anydb_base",
  "anydb_engine_spi",
@@ -972,7 +992,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_pg_repl"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anydb_base",
  "anydb_catalog",
@@ -993,20 +1013,20 @@ dependencies = [
 
 [[package]]
 name = "anydb_pg_server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anydb_base",
  "anydb_catalog",
  "anydb_cdc",
  "anydb_engine_spi",
  "anydb_net",
+ "anydb_org",
  "anydb_parser",
  "anydb_pg_err",
  "anydb_pg_net",
  "anydb_pg_proto",
  "anydb_sql_dialect",
  "anydb_store",
- "anydb_tenant",
  "anydb_tuple",
  "hio",
  "hio_buf",
@@ -1023,7 +1043,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_plan"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anydb_base",
  "anydb_catalog",
@@ -1045,7 +1065,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_plpgsql"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anydb_base",
  "anydb_parser",
@@ -1061,7 +1081,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_plugin"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anydb_base",
  "anydb_plugin_spi",
@@ -1078,7 +1098,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_plugin_spi"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anydb_base",
  "hio_sync",
@@ -1087,7 +1107,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_runtime"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anydb_autoid",
  "anydb_base",
@@ -1097,8 +1117,8 @@ dependencies = [
  "anydb_grpc",
  "anydb_kv",
  "anydb_net",
+ "anydb_org",
  "anydb_store",
- "anydb_tenant",
  "anydb_usage",
  "hio",
  "hio_mesh",
@@ -1122,7 +1142,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_sql_dialect"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anydb_base",
  "phf",
@@ -1130,7 +1150,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_sql_ir"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anydb_base",
  "hipstr",
@@ -1139,7 +1159,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_sql_vm"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anydb_base",
  "anydb_sql_dialect",
@@ -1150,7 +1170,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_srv"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anydb",
  "anydb_admin",
@@ -1162,6 +1182,7 @@ dependencies = [
  "anydb_kv_mock",
  "anydb_mariadb_server",
  "anydb_net",
+ "anydb_org",
  "anydb_pg_net",
  "anydb_pg_proto",
  "anydb_pg_repl",
@@ -1169,7 +1190,6 @@ dependencies = [
  "anydb_plugin",
  "anydb_plugin_spi",
  "anydb_runtime_mock",
- "anydb_tenant",
  "anydb_usage",
  "anydb_valkey_server",
  "clap_args",
@@ -1192,13 +1212,13 @@ dependencies = [
  "anydb_kv_mock",
  "anydb_mariadb_server",
  "anydb_net",
+ "anydb_org",
  "anydb_pg_net",
  "anydb_pg_proto",
  "anydb_pg_repl",
  "anydb_pg_server",
  "anydb_runtime_mock",
  "anydb_srv",
- "anydb_tenant",
  "anydb_valkey_server",
  "anydb_valkey_store",
  "clap_args",
@@ -1209,7 +1229,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_store"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "anydb_base",
  "anydb_catalog",
@@ -1231,19 +1251,19 @@ dependencies = [
 
 [[package]]
 name = "anydb_sysview"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anydb_base",
  "anydb_catalog",
  "anydb_exec",
  "anydb_gen",
+ "anydb_org",
  "anydb_pg_binder",
  "anydb_pg_err",
  "anydb_pg_gen",
  "anydb_plan",
  "anydb_sql_dialect",
  "anydb_sql_ir",
- "anydb_tenant",
  "bigdecimal",
  "hio",
  "hipstr",
@@ -1254,28 +1274,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "anydb_tenant"
-version = "0.1.1"
-dependencies = [
- "anydb_base",
- "anydb_catalog",
- "anydb_engine_spi",
- "anydb_kv",
- "anydb_kv_mock",
- "anydb_kv_proto",
- "anydb_store",
- "anydb_tenant",
- "anydb_tuple",
- "hio",
- "hio_sync",
- "hipstr",
- "ihash",
- "thiserror",
-]
-
-[[package]]
 name = "anydb_trigger"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anydb_base",
  "anydb_catalog",
@@ -1301,7 +1301,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_usage"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anydb_base",
  "anydb_catalog",
@@ -1322,7 +1322,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_valkey_json"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anydb_base",
  "anydb_valkey_store",
@@ -1332,7 +1332,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_valkey_lua"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anydb_base",
  "anydb_valkey_proto",
@@ -1345,7 +1345,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_valkey_proto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anydb_base",
  "hio_buf",
@@ -1355,7 +1355,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_valkey_queue"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anydb_autoid",
  "anydb_base",
@@ -1376,7 +1376,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_valkey_repl"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anydb_base",
  "anydb_cdc",
@@ -1399,7 +1399,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_valkey_search"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anydb_base",
  "anydb_fts",
@@ -1417,7 +1417,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_valkey_server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anydb_base",
  "anydb_catalog",
@@ -1426,8 +1426,8 @@ dependencies = [
  "anydb_kv",
  "anydb_kv_mock",
  "anydb_net",
+ "anydb_org",
  "anydb_runtime_mock",
- "anydb_tenant",
  "anydb_usage",
  "anydb_valkey_json",
  "anydb_valkey_lua",
@@ -1453,7 +1453,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_valkey_store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anydb_base",
  "anydb_frame",
@@ -1469,7 +1469,7 @@ dependencies = [
 
 [[package]]
 name = "anydb_verify_e2e"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anydb",
  "anydb_autoid",
@@ -1479,6 +1479,7 @@ dependencies = [
  "anydb_kv",
  "anydb_kv_mock",
  "anydb_net",
+ "anydb_org",
  "anydb_pg_binder",
  "anydb_pg_err",
  "anydb_pg_net",
@@ -1491,7 +1492,6 @@ dependencies = [
  "anydb_srv",
  "anydb_store",
  "anydb_sysview",
- "anydb_tenant",
  "anydb_tuple",
  "hio",
 ]

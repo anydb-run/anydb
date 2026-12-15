@@ -9,14 +9,14 @@ use anydb_valkey_server::{SessionControl, ValkeySession};
 use anydb_valkey_store::ValkeyKeyspace;
 use hio_buf::LocalBufMut;
 use hio_sync::AbortSource;
-use support::snapshot::{DEFAULT_USER, MockServer, TENANT, auth_plane, snapshot};
+use support::snapshot::{DEFAULT_USER, MockServer, ORG, auth_plane, snapshot};
 
 fn mock_server() -> MockServer {
   let cluster = MockCluster::new();
   let keyspace_id = KeyspaceId::new(1).expect("ks");
   let client = MockTiKvClient::new(cluster, KeyspaceCodec::new(keyspace_id, "valkey"));
   let keyspace = ValkeyKeyspace::new(keyspace_id, "valkey");
-  let auth = auth_plane(8).with_default_tenant(TENANT);
+  let auth = auth_plane(8).with_default_org(ORG);
   let mut snap = snapshot(&[]);
   if let Some(role) = snap
     .role_li

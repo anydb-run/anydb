@@ -4,7 +4,7 @@ use core::num::NonZeroU32;
 use std::{error, rc::Rc};
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TenantId, TierPolicy,
+  ColId, DatabaseId, IndexId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
   TimeoutBudget,
 };
 use anydb_catalog::{
@@ -23,7 +23,7 @@ type CoprResult = Result<Rc<CoprClient<MockTiKvClient>>, Box<dyn error::Error>>;
 
 fn table_meta(pk_col_li: Vec<ColId>, scope_id: Option<anydb_base::ScopeId>) -> TableMeta {
   TableMeta {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(2),
     schema_id: SchemaId::new(3),
     table_id: TableId::new(4),
@@ -277,7 +277,7 @@ fn pushed_index_scan_serves_a_non_covering_projection() -> TestResult {
     let table = wide_table_meta(vec![ColId::new(1)]);
     let index = table.index_li[0].clone();
     let spec = IndexSpec::from_meta(
-      table.tenant_id,
+      table.org_id,
       table.phys_table_id,
       table.scope_id,
       &index,
@@ -374,7 +374,7 @@ fn seed_snapshot(
 ) -> Result<(), Box<dyn error::Error>> {
   let table = table_meta(vec![ColId::new(1)], None);
   let spec = IndexSpec::from_meta(
-    table.tenant_id,
+    table.org_id,
     table.phys_table_id,
     table.scope_id,
     &table.index_li[0],

@@ -259,7 +259,7 @@ impl TiKvClient {
 
   /// Records value bytes of one write request.
   ///
-  /// Background work labelled `internal_*` never contributes to a tenant bill.
+  /// Background work labelled `internal_*` never contributes to an org bill.
   fn record_write_byte(&self, request_source: Option<&str>, byte_cnt: usize) {
     let mut usage = self.usage.get();
     usage.add_billed_write_byte(request_source, byte_cnt);

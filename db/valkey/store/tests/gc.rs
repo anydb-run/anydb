@@ -1,6 +1,6 @@
 use core::{cell::Cell, future::Future};
 
-use anydb_base::{DatabaseId, TenantId, TimeoutBudget, tso_physical_ms};
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget, tso_physical_ms};
 use anydb_kv::{KvError, TxnCfg};
 use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
 use anydb_valkey_store::{
@@ -32,8 +32,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   })
 }
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn db() -> DatabaseId {
@@ -49,7 +49,7 @@ fn store() -> (ValkeyStore<MockTiKvClient>, MockCluster, ValkeyKeyspace) {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster.clone(), codec);
-  let store = ValkeyStore::new(client, keyspace.clone(), tenant(), db())
+  let store = ValkeyStore::new(client, keyspace.clone(), org(), db())
     .unwrap()
     .with_clock(now_ms);
   (store, cluster, keyspace)
@@ -61,7 +61,7 @@ fn timed_store() -> (ValkeyStore<MockTiKvClient>, MockCluster, ValkeyKeyspace) {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster.clone(), codec);
-  let store = ValkeyStore::new(client, keyspace.clone(), tenant(), db()).unwrap();
+  let store = ValkeyStore::new(client, keyspace.clone(), org(), db()).unwrap();
   (store, cluster, keyspace)
 }
 
@@ -71,12 +71,12 @@ fn chunk_value(
   version: u64,
   idx: u32,
 ) -> Option<Vec<u8>> {
-  let physical = keyspace.pack(&chunk_key(tenant(), phys(), version, idx));
+  let physical = keyspace.pack(&chunk_key(org(), phys(), version, idx));
   cluster.get_value(&physical, cluster.tso_one())
 }
 
 fn version_of(cluster: &MockCluster, keyspace: &ValkeyKeyspace, key: &[u8]) -> u64 {
-  let physical = keyspace.pack(&meta_key(tenant(), phys(), key));
+  let physical = keyspace.pack(&meta_key(org(), phys(), key));
   let raw = cluster.get_value(&physical, cluster.tso_one()).unwrap();
   decode_meta(&raw).unwrap().version
 }
@@ -141,7 +141,7 @@ fn store_at(
   db_id: DatabaseId,
 ) -> ValkeyStore<MockTiKvClient> {
   let client = MockTiKvClient::new(cluster.clone(), keyspace.codec().clone());
-  ValkeyStore::new(client, keyspace.clone(), tenant(), db_id)
+  ValkeyStore::new(client, keyspace.clone(), org(), db_id)
     .unwrap()
     .with_clock(now_ms)
 }
@@ -250,7 +250,7 @@ fn a_not_ready_task_ends_the_pass_without_wasting_the_budget() {
   block_on(store.set(b"fresh", &large(b'a'), SetCfg::default())).unwrap();
   let fresh_ver = version_of(&cluster, &keyspace, b"fresh");
   // The only queued task is still inside its lease window.
-  let task = GcTask::new(tenant(), phys(), fresh_ver, cluster.tso_one());
+  let task = GcTask::new(org(), phys(), fresh_ver, cluster.tso_one());
   let codec = cluster.codec("anydb").unwrap();
   let mut txn = block_on(begin_mock(
     cluster.clone(),
@@ -279,7 +279,7 @@ fn drain_ignores_foreign_queue() {
     TimeoutBudget::empty(),
   ))
   .unwrap();
-  let foreign = gc_key(TenantId::new(9), phys(), 0, 123);
+  let foreign = gc_key(OrgId::new(9), phys(), 0, 123);
   txn.put(&foreign, &[0_u8; 24]).unwrap();
   block_on(txn.commit()).unwrap();
 
@@ -302,13 +302,13 @@ fn drain_of_a_rotated_physical_store_sweeps_expired_pubsub() {
   // The background pass binds an engine directly to the physical database
   // with no matching logical map row, exactly like the server GC scope scan.
   let client = MockTiKvClient::new(cluster.clone(), keyspace.codec().clone());
-  let physical = ValkeyStore::new(client, keyspace.clone(), tenant(), phys.database())
+  let physical = ValkeyStore::new(client, keyspace.clone(), org(), phys.database())
     .unwrap()
     .with_db_map(DbMapEntry { phys, db_epoch: 0 })
     .with_clock(now_ms);
 
   let ts = cluster.tso_one();
-  let key = pubsub_key(tenant(), false, b"channel", ts);
+  let key = pubsub_key(org(), false, b"channel", ts);
   let mut txn = block_on(begin_mock(
     cluster.clone(),
     keyspace.codec().clone(),
@@ -320,7 +320,7 @@ fn drain_of_a_rotated_physical_store_sweeps_expired_pubsub() {
   block_on(txn.commit()).unwrap();
   set_now(tso_physical_ms(ts) + PUBSUB_RETENTION_MS + 1);
 
-  // Sweeping the tenant-level registry must not fence a database map row of
+  // Sweeping the org-level registry must not fence a database map row of
   // the rotated physical scope.
   let swept = block_on(physical.drain_gc(8)).unwrap();
   assert_eq!(swept.task_cnt, 0);
@@ -349,11 +349,11 @@ fn flush_db_empties_a_large_database_in_one_rotation() {
 
 #[test]
 fn gc_task_codec_carries_every_field() {
-  let task = GcTask::new(tenant(), phys(), 7, 1_234);
+  let task = GcTask::new(org(), phys(), 7, 1_234);
   let raw = task.encode();
   assert_eq!(raw.len(), GC_TASK_LEN);
   assert_eq!(GcTask::decode(&raw).unwrap(), task);
-  assert_eq!(task.key().unwrap(), gc_key(tenant(), phys(), 1_234, 7));
+  assert_eq!(task.key().unwrap(), gc_key(org(), phys(), 1_234, 7));
   // The key is the ordered index, never a second partial source of truth.
   assert!(GcTask::decode(&raw[..GC_TASK_LEN - 1]).is_err());
   assert!(GcTask::decode(&[raw.as_slice(), &[0_u8]].concat()).is_err());
@@ -364,7 +364,7 @@ fn corrupt_queue_value_reports_instead_of_destroying() {
   let (store, cluster, keyspace) = store();
   block_on(store.set(b"k", &large(b'a'), SetCfg::default())).unwrap();
   let version = version_of(&cluster, &keyspace, b"k");
-  let task = GcTask::new(tenant(), phys(), version, 0);
+  let task = GcTask::new(org(), phys(), version, 0);
   let mut txn = block_on(begin_mock(
     cluster.clone(),
     cluster.codec("anydb").unwrap(),
@@ -414,9 +414,9 @@ fn mismatched_queue_key_and_task_are_rejected() {
   let (store, cluster, keyspace) = store();
   block_on(store.set(b"k", &large(b'a'), SetCfg::default())).unwrap();
   let version = version_of(&cluster, &keyspace, b"k");
-  let task = GcTask::new(tenant(), phys(), version, 0);
+  let task = GcTask::new(org(), phys(), version, 0);
   // The ordered key names a different enqueue stamp than the value it carries.
-  let queue_key = gc_key(tenant(), phys(), 1, version);
+  let queue_key = gc_key(org(), phys(), 1, version);
   let mut txn = block_on(begin_mock(
     cluster.clone(),
     cluster.codec("anydb").unwrap(),
@@ -513,7 +513,7 @@ fn safe_point_lag_keeps_the_version_queued() {
   // Claim the safe point still lags the enqueue snapshot by queueing the
   // discard explicitly with a future timestamp. The grace check is bypassed by
   // the test clock, so only the safe-point gate can hold the range back.
-  let task = GcTask::new(tenant(), phys(), version, u64::MAX);
+  let task = GcTask::new(org(), phys(), version, u64::MAX);
   let mut txn = block_on(begin_mock(
     cluster.clone(),
     cluster.codec("anydb").unwrap(),

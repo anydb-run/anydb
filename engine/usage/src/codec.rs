@@ -5,7 +5,7 @@
 //! second copy. The field order is an explicit constant, not a raw
 //! `size_of::<UsageSlice>()`, so a future field change cannot silently break
 //! decoding of existing bills. Byte zero carries the engine tag (or
-//! [`ENGINE_TAG_TENANT`]), byte one the format version, bytes two through seven
+//! [`ENGINE_TAG_ORG`]), byte one the format version, bytes two through seven
 //! stay reserved zero, and every counter is big-endian.
 //!
 //! A value is stored as the shared [`anydb_base::EnvelopeWriter`] envelope:
@@ -17,7 +17,7 @@
 use core::mem::{offset_of, size_of};
 
 use anydb_base::{
-  DatabaseId, ENVELOPE_HEADER_LEN, EngineKind, EnvelopeReader, RoleId, TenantId, UsageSlice,
+  DatabaseId, ENVELOPE_HEADER_LEN, EngineKind, EnvelopeReader, OrgId, RoleId, UsageSlice,
   WireWriter,
 };
 use zerocopy::{
@@ -41,18 +41,18 @@ pub const USAGE_ENVELOPE_VERSION: u8 = 2;
 const VALUE_VERSION: u8 = 1;
 /// Header bytes two through eight stay reserved zero.
 const HEADER_RESERVED_LEN: usize = 6;
-/// First byte of the tenant `db_id` and `role_id` reservation.
-const TENANT_RESERVED_START: usize = 24;
-/// First byte after the tenant reservation.
-const TENANT_RESERVED_END: usize = 40;
+/// First byte of the org `db_id` and `role_id` reservation.
+const ORG_RESERVED_START: usize = 24;
+/// First byte after the org reservation.
+const ORG_RESERVED_END: usize = 40;
 
-/// Engine tag reserved for a cross-engine tenant total.
-pub const ENGINE_TAG_TENANT: u8 = u8::MAX;
+/// Engine tag reserved for a cross-engine org total.
+pub const ENGINE_TAG_ORG: u8 = u8::MAX;
 
-/// Fixed on-disk layout shared by engine slices and tenant totals.
+/// Fixed on-disk layout shared by engine slices and org totals.
 ///
-/// `db_id` and `role_id` stay zero in a tenant total; the decoder rejects a
-/// tenant tag that carries either identifier.
+/// `db_id` and `role_id` stay zero in an org total; the decoder rejects a
+/// org tag that carries either identifier.
 #[repr(C)]
 #[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
 struct UsageValueWire {
@@ -60,7 +60,7 @@ struct UsageValueWire {
   version: u8,
   reserved: [u8; HEADER_RESERVED_LEN],
   node_id: U64,
-  tenant_id: U64,
+  org_id: U64,
   db_id: U64,
   role_id: U64,
   sql_cpu_us: U64,
@@ -82,7 +82,7 @@ const _: () = assert!(size_of::<UsageSlice>() == USAGE_VALUE_LEN);
 /// # Errors
 ///
 /// Returns [`Error::CorruptValue`] when the slice names no protocol engine,
-/// instead of silently writing a tenant tag for an engine row.
+/// instead of silently writing an org tag for an engine row.
 pub fn encode_value(slice: &UsageSlice) -> Result<Vec<u8>> {
   let engine = slice.engine().ok_or(Error::CorruptValue)?;
   Ok(encode_engine_value(engine, slice))
@@ -99,7 +99,7 @@ pub fn encode_engine_value(engine: EngineKind, slice: &UsageSlice) -> Vec<u8> {
     version: VALUE_VERSION,
     reserved: [0; HEADER_RESERVED_LEN],
     node_id: U64::new(slice.node_id),
-    tenant_id: U64::new(slice.tenant_id),
+    org_id: U64::new(slice.org_id),
     db_id: U64::new(slice.db_id),
     role_id: U64::new(slice.role_id),
     sql_cpu_us: U64::new(slice.sql_cpu_us),
@@ -114,15 +114,15 @@ pub fn encode_engine_value(engine: EngineKind, slice: &UsageSlice) -> Vec<u8> {
   }))
 }
 
-/// Encodes one cross-engine tenant total with the reserved tenant tag.
+/// Encodes one cross-engine org total with the reserved org tag.
 #[must_use]
 pub fn encode_total_value(total: &UsageTotal) -> Vec<u8> {
   envelope(&transmute!(UsageValueWire {
-    engine: ENGINE_TAG_TENANT,
+    engine: ENGINE_TAG_ORG,
     version: VALUE_VERSION,
     reserved: [0; HEADER_RESERVED_LEN],
     node_id: U64::new(total.node_id),
-    tenant_id: U64::new(total.tenant_id),
+    org_id: U64::new(total.org_id),
     db_id: U64::new(0),
     role_id: U64::new(0),
     sql_cpu_us: U64::new(total.sql_cpu_us),
@@ -160,7 +160,7 @@ pub fn decode_value(raw: &[u8]) -> Result<UsageSlice> {
   let mut slice = UsageSlice::new(
     engine,
     buf.node_id.get(),
-    TenantId::new(buf.tenant_id.get()),
+    OrgId::new(buf.org_id.get()),
     DatabaseId::new(buf.db_id.get()),
     RoleId::new(buf.role_id.get()),
   );
@@ -169,20 +169,20 @@ pub fn decode_value(raw: &[u8]) -> Result<UsageSlice> {
   Ok(slice)
 }
 
-/// Decodes one cross-engine tenant total value.
+/// Decodes one cross-engine org total value.
 ///
 /// # Errors
 ///
 /// Returns [`Error::CorruptValue`] unless the tag is exactly
-/// [`ENGINE_TAG_TENANT`], the version matches, the header reserved bytes and
-/// the tenant identity bytes `24..40` are zero.
+/// [`ENGINE_TAG_ORG`], the version matches, the header reserved bytes and
+/// the org identity bytes `24..40` are zero.
 pub fn decode_total_value(raw: &[u8]) -> Result<UsageTotal> {
   let wire = checked_buf(raw)?;
-  if wire.engine != ENGINE_TAG_TENANT || wire.db_id.get() != 0 || wire.role_id.get() != 0 {
+  if wire.engine != ENGINE_TAG_ORG || wire.db_id.get() != 0 || wire.role_id.get() != 0 {
     return Err(Error::CorruptValue);
   }
   Ok(UsageTotal::from_counter(
-    wire.tenant_id.get(),
+    wire.org_id.get(),
     wire.node_id.get(),
     wire.window_start_ms.get(),
     counter_of(wire),
@@ -241,7 +241,7 @@ fn counter_of(buf: &UsageValueWire) -> UsageCounter {
   }
 }
 
-// The tenant reservation documents the exact wire span of `db_id` and
+// The org reservation documents the exact wire span of `db_id` and
 // `role_id`, so a field reorder breaks the build instead of the bills.
-const _: () = assert!(offset_of!(UsageValueWire, db_id) == TENANT_RESERVED_START);
-const _: () = assert!(offset_of!(UsageValueWire, sql_cpu_us) == TENANT_RESERVED_END);
+const _: () = assert!(offset_of!(UsageValueWire, db_id) == ORG_RESERVED_START);
+const _: () = assert!(offset_of!(UsageValueWire, sql_cpu_us) == ORG_RESERVED_END);

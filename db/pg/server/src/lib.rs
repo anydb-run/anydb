@@ -9,14 +9,14 @@
 //! ```text
 //! db/pg/net listener
 //!       |
-//!    db/pg/server  -- EngineAuthSpi -> tenant, database and role metadata
+//!    db/pg/server  -- EngineAuthSpi -> org, database and role metadata
 //!       |
 //!   SqlSessionSpi / ReplHandlerSpi
 //! ```
 //!
 //! The session layer owns four concerns:
 //!
-//! * login routing (`SNI` > `options -c tenant=...` > `user@tenant` > default),
+//! * login routing (`SNI` > `options -c org=...` > `user@org` > default),
 //!   SCRAM-SHA-256 and the PostgreSQL 19 parameter burst;
 //! * simple and extended query processing, including the error state that skips
 //!   messages until `Sync`;

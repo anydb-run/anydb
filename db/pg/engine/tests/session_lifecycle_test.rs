@@ -21,10 +21,10 @@ fn dehydration_requires_a_stateless_idle_session() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-    let (tenant, database, role) = engine
+    let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(tenant, database, role).identity;
+    let auth = auth_lookup(org, database, role).identity;
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
     let abort = AbortSource::new();
     let token = abort.token();
@@ -100,11 +100,10 @@ fn cpu_budget_stops_work_and_allows_a_fresh_statement() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-    let (tenant, db, role) = engine
+    let (org, db, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let mut session =
-      EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(tenant, db, role).identity);
+    let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, db, role).identity);
     let source = AbortSource::new();
     let token = source.token();
     let budget = TimeoutBudget::empty();
@@ -167,13 +166,11 @@ fn embedded_usage_collection_and_hosted_limits_are_independent() -> TestResult {
     let session = instance.session()?;
     let login = session.auth();
     let policy = instance.engine().cpu_policy();
-    assert!(policy.limit(login.tenant_id, login.role_id).is_none());
+    assert!(policy.limit(login.org_id, login.role_id).is_none());
     policy.enable();
     assert_eq!(
-      policy
-        .limit(login.tenant_id, login.role_id)
-        .map(|ms| ms.get()),
-      Some(10)
+      policy.limit(login.org_id, login.role_id).map(|ms| ms.get()),
+      Some(100)
     );
     Ok(())
   }))

@@ -156,7 +156,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     } = seed;
     let timeout = TimeoutState::resolve(
       session.timeout_cfg(),
-      auth.tenant_ceiling,
+      auth.org_ceiling,
       auth.db_ceiling,
       auth.role_ceiling,
     );
@@ -750,7 +750,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     let cfg = self.session.timeout_cfg();
     self.timeout.refresh(
       cfg,
-      self.auth.tenant_ceiling,
+      self.auth.org_ceiling,
       self.auth.db_ceiling,
       self.auth.role_ceiling,
     );
