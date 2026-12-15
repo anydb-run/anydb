@@ -1,8 +1,27 @@
 //! Database scope eviction, staleness marking and drop tombstones.
 
+use anydb_plugin_spi::PluginScope;
+
 use super::*;
 
 impl<B: KvClient> EngineCtx<B> {
+  /// Active plugin generation of `(tenant_id, db_id)` observed in `db_state`.
+  #[inline]
+  pub fn db_plugin_gen(&self, tenant_id: TenantId, db_id: DatabaseId) -> u64 {
+    self
+      .inval
+      .db_state
+      .borrow()
+      .get(&(tenant_id, db_id))
+      .and_then(|state| state.evicted_inv_gen)
+      .unwrap_or(0)
+  }
+
+  /// Builds the [`PluginScope`] carrying the current generation of `(tenant_id, db_id)`.
+  #[inline]
+  pub fn plugin_scope(&self, tenant_id: TenantId, db_id: DatabaseId) -> PluginScope {
+    PluginScope::with_gen(tenant_id, db_id, self.db_plugin_gen(tenant_id, db_id))
+  }
   /// Marks one database stale after a non-drop invalidation.
   ///
   /// The caller has already applied the matching scoped catalog invalidation
@@ -121,11 +140,16 @@ impl<B: KvClient> EngineCtx<B> {
       .catalog
       .sys_id
       .invalidate_db(tenant_id.get(), db_id.get());
-    {
+    let next_plugin_gen = {
       let mut state = self.inval.db_state.borrow_mut();
+      let prev_existed = state.contains_key(&(tenant_id, db_id));
       let entry = state.entry((tenant_id, db_id)).or_default();
       entry.inv_gen = entry.inv_gen.saturating_add(1);
-      entry.evicted_inv_gen = Some(entry.inv_gen);
+      // Keep the initial generation at 0 on a cold database; bump
+      // `evicted_inv_gen` whenever a resident or prior scope is dropped/evicted.
+      if !keep_exist || prev_existed {
+        entry.evicted_inv_gen = Some(entry.inv_gen);
+      }
       entry.dropped_ts = if drop_ts == Tso::ZERO {
         Tso::ZERO
       } else {
@@ -135,7 +159,12 @@ impl<B: KvClient> EngineCtx<B> {
         entry.exist_ts = Tso::ZERO;
       }
       entry.loaded = false;
-    }
+      entry.evicted_inv_gen.unwrap_or(0)
+    };
+    self
+      .plugin
+      .host
+      .set_db_gen(tenant_id, db_id, next_plugin_gen);
     self.trim_db_tombstone();
   }
 
@@ -189,6 +218,7 @@ impl<B: KvClient> EngineCtx<B> {
     let drop_cnt = state.len().saturating_sub(DB_TOMBSTONE_CAP);
     for (key, _) in tomb_li.into_iter().take(drop_cnt) {
       state.remove(&key);
+      self.plugin.host.clear_db_gen(key.0, key.1);
     }
   }
 }

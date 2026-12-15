@@ -1,6 +1,7 @@
 //! CREATE EXTENSION orchestration.
 
 use anydb_kv::KvClient;
+use anydb_plugin_spi::LocalPluginCallCtx;
 
 #[cfg(feature = "pg_abi")]
 use super::extension_install::{
@@ -32,9 +33,10 @@ pub(super) async fn install_builtin_scope<B: KvClient>(
     txn: plugin_txn,
     budget,
   } = plugin;
-  let scope = PluginScope::new(auth.tenant_id, auth.db_id);
+  let scope = engine.plugin_scope(auth.tenant_id, auth.db_id);
   let mut local_delta = PluginDelta::new(scope);
   let mark = plugin_txn.map(|state| state.borrow().savepoint());
+  let mut host = LocalPluginCallCtx::new(None, None).with_scope(scope);
   {
     let mut registry = engine.plugin.reg.borrow_mut();
     if !registry.is_installed_in(scope, name) {
@@ -42,7 +44,7 @@ pub(super) async fn install_builtin_scope<B: KvClient>(
         Some(state_rc) => {
           let mut delta = PluginDelta::new(scope);
           registry
-            .install_builtin_recorded(name, opt, None, &mut delta)
+            .install_builtin_recorded(name, opt, Some(&mut host), &mut delta)
             .map_err(|err| *err)?;
           let mut state = state_rc.borrow_mut();
           for op in delta.into_op_li() {
@@ -51,7 +53,7 @@ pub(super) async fn install_builtin_scope<B: KvClient>(
         }
         None => {
           registry
-            .install_builtin_recorded(name, opt, None, &mut local_delta)
+            .install_builtin_recorded(name, opt, Some(&mut host), &mut local_delta)
             .map_err(|err| *err)?;
         }
       }
@@ -114,7 +116,7 @@ pub(super) fn record_installed_scope<B: KvClient>(
   ext: InstalledExtension,
   plugin_txn: Option<&Rc<RefCell<PluginTxnState>>>,
 ) -> PgResult<()> {
-  let scope = PluginScope::new(auth.tenant_id, auth.db_id);
+  let scope = engine.plugin_scope(auth.tenant_id, auth.db_id);
   let key = normalize_ext_name(&ext.name);
   engine
     .plugin
@@ -140,7 +142,7 @@ pub(super) fn record_c_func_meta_scope<B: KvClient>(
   object_id: u64,
 ) {
   if let Some(state_rc) = plugin_txn {
-    let scope = PluginScope::new(auth.tenant_id, auth.db_id);
+    let scope = engine.plugin_scope(auth.tenant_id, auth.db_id);
     let prev = engine
       .plugin
       .host
@@ -192,7 +194,7 @@ pub(super) async fn persist_extension_record<B: KvClient>(
         .map(|record| (prev_schema, prev_object, record))
     });
     state_rc.borrow_mut().push(DbUndoOp::Ext {
-      scope: PluginScope::new(auth.tenant_id, auth.db_id),
+      scope: engine.plugin_scope(auth.tenant_id, auth.db_id),
       name: normalize_ext_name(&ext.name),
       prev,
       next: Some((schema_id, object_id)),
@@ -417,10 +419,9 @@ pub(super) async fn exec_create_extension<B: KvClient>(args: ExtCreateReq<'_, B>
     let plugin_txn = if let Some(txn) = plugin_txn {
       txn
     } else {
-      owned_txn = Rc::new(RefCell::new(PluginTxnState::new(PluginScope::new(
-        auth.tenant_id,
-        auth.db_id,
-      ))));
+      owned_txn = Rc::new(RefCell::new(PluginTxnState::new(
+        engine.plugin_scope(auth.tenant_id, auth.db_id),
+      )));
       &owned_txn
     };
     let result: PgResult<()> = async {
@@ -489,7 +490,7 @@ pub(super) async fn exec_create_extension<B: KvClient>(args: ExtCreateReq<'_, B>
       };
       // Run the install script first: if it fails no `SYS_META_EXT` row exists,
       // so the extension never appears installed without its objects.
-      let scope = PluginScope::new(auth.tenant_id, auth.db_id);
+      let scope = engine.plugin_scope(auth.tenant_id, auth.db_id);
       let needs_script = !engine.plugin.reg.borrow().is_installed_in(scope, &name);
       let before_func_li = needs_script.then(|| {
         engine

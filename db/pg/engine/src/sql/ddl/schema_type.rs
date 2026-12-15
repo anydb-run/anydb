@@ -555,21 +555,23 @@ pub(super) async fn drop_schema<B: KvClient>(
   for (ext_name, _) in ext_li {
     drop_extension_scope(engine, auth, plugin_txn, &ext_name, false, budget).await?;
   }
+  let scope = engine.plugin_scope(auth.tenant_id, auth.db_id);
   for (func_name, _) in c_func_li {
     if !engine
       .plugin
       .host
       .other_db_c_func_reference(auth.tenant_id, auth.db_id, &func_name)
     {
-      engine
-        .plugin
-        .host
-        .remove_c_func(PluginScope::new(auth.tenant_id, auth.db_id), &func_name);
+      engine.plugin.host.remove_c_func(scope, &func_name);
     }
     let _ = engine
       .plugin
       .host
       .take_c_func_meta(auth.tenant_id, auth.db_id, &func_name);
+  }
+  if plugin_txn.is_none() {
+    let mut reg = engine.plugin.reg.borrow_mut();
+    engine.plugin.host.unload_scope_if_idle(scope, &mut reg);
   }
   for (_, obj_id) in &view_li {
     purge_obj_acl_and_owner(engine, auth, ObjAclKind::View, *obj_id, budget).await;

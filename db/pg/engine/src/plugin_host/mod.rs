@@ -6,8 +6,6 @@ use std::path::PathBuf;
 use anydb_base::{DatabaseId, SchemaId, SqlType, TenantId};
 #[cfg(feature = "pg_abi")]
 use anydb_pg_abi::{AbiScope, CFuncSpec, ControlInstallReq, PgAbiHost, PreparedControlInstall};
-#[cfg(feature = "pg_abi")]
-use anydb_pg_err::SQLSTATE_PROGRAM_LIMIT_EXCEEDED;
 use anydb_pg_err::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR};
 use anydb_pg_proto::{PgResult, pg_error};
 #[cfg(feature = "pg_abi")]
@@ -20,17 +18,23 @@ use ihash::HashMap;
 
 use crate::plugin_txn::CFuncLoadReq;
 
+mod scope;
 mod state;
 
 pub(crate) use state::EmbedDbState;
 pub use state::{PersistedCFunc, PersistedExtension};
+
+/// Per-database active plugin generation tracked alongside `EngineCtx::inval.db_state`.
+type DbGenMap = HashMap<(TenantId, DatabaseId), u64>;
 
 /// Thread-local coordinator bridging [`PluginRegistry`] and optional `pg_abi` C-ABI loading.
 pub struct EmbedPluginHost {
   #[cfg(feature = "pg_abi")]
   abi: RefCell<PgAbiHost>,
   native_abi_enabled: Cell<bool>,
-  /// Per-`(tenant, database)` runtime extension state.
+  active_scope: Cell<PluginScope>,
+  db_gen_map: RefCell<DbGenMap>,
+  /// Per-`(tenant, database, generation)` runtime extension state.
   state_map: RefCell<HashMap<PluginScope, EmbedDbState>>,
 }
 
@@ -50,6 +54,8 @@ impl EmbedPluginHost {
       #[cfg(feature = "pg_abi")]
       abi,
       native_abi_enabled: Cell::new(cfg!(feature = "pg_abi")),
+      active_scope: Cell::new(PluginScope::default()),
+      db_gen_map: RefCell::new(HashMap::default()),
       state_map: RefCell::new(HashMap::default()),
     }
   }
@@ -162,26 +168,6 @@ impl EmbedPluginHost {
     }
   }
 
-  /// Synchronizes a GUC mutation into registered C extension variables when loaded.
-  ///
-  /// Scoped registry state is owned by the caller; this only updates the
-  /// extension's own C storage.
-  pub fn sync_guc_to_abi(&self, name: &str, value: &str) -> PgResult<()> {
-    #[cfg(feature = "pg_abi")]
-    if self.native_abi_enabled() {
-      // `update_guc` reports whether a native variable matched; a missing one
-      // is not an error because the GUC may belong to a Rust-only plugin.
-      let _matched = self
-        .abi
-        .borrow()
-        .update_guc(name, value)
-        .map_err(|err| pg_error(SQLSTATE_PROGRAM_LIMIT_EXCEEDED, err.to_string()))?;
-    }
-    #[cfg(not(feature = "pg_abi"))]
-    let _ = (name, value);
-    Ok(())
-  }
-
   /// Prepares installation metadata and SQL statements from a `.control` + `--ver.sql` bundle.
   #[cfg(feature = "pg_abi")]
   pub fn prepare_control_install(
@@ -242,7 +228,7 @@ impl EmbedPluginHost {
     tenant_id: TenantId,
     db_id: DatabaseId,
   ) -> Vec<InstalledExtension> {
-    let scope = PluginScope::new(tenant_id, db_id);
+    let scope = self.scope_of(tenant_id, db_id);
     let state_map = self.state_map.borrow();
     registry
       .installed_li_in(scope)
@@ -284,7 +270,7 @@ impl EmbedPluginHost {
     db_id: DatabaseId,
     ext: &PersistedExtension,
   ) {
-    let scope = PluginScope::new(tenant_id, db_id);
+    let scope = self.scope_of(tenant_id, db_id);
     self
       .state_map
       .borrow_mut()
@@ -301,12 +287,15 @@ impl EmbedPluginHost {
     db_id: DatabaseId,
     name: &str,
   ) -> Option<PersistedExtension> {
-    let scope = PluginScope::new(tenant_id, db_id);
-    self
-      .state_map
-      .borrow_mut()
+    let scope = self.scope_of(tenant_id, db_id);
+    let mut state_map = self.state_map.borrow_mut();
+    let removed = state_map
       .get_mut(&scope)
-      .and_then(|state| state.ext_map.remove(&normalize_ext_name(name)))
+      .and_then(|state| state.ext_map.remove(&normalize_ext_name(name)));
+    if state_map.get(&scope).is_some_and(EmbedDbState::is_empty) {
+      state_map.remove(&scope);
+    }
+    removed
   }
 
   /// Returns the local installation record of one extension.
@@ -316,38 +305,13 @@ impl EmbedPluginHost {
     db_id: DatabaseId,
     name: &str,
   ) -> Option<PersistedExtension> {
-    let scope = PluginScope::new(tenant_id, db_id);
+    let scope = self.scope_of(tenant_id, db_id);
     self
       .state_map
       .borrow()
       .get(&scope)
       .and_then(|state| state.ext_map.get(&normalize_ext_name(name)))
       .cloned()
-  }
-
-  /// Drops every extension and C-function state owned by one database.
-  ///
-  /// Every database view is an independent installation owner, so dropping one
-  /// database always releases its own runtime entries even when another
-  /// database still has the same extension installed.
-  pub(crate) fn drop_db_state(
-    &self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    registry: &mut PluginRegistry,
-  ) {
-    let scope = PluginScope::new(tenant_id, db_id);
-    let removed = self
-      .state_map
-      .borrow_mut()
-      .remove(&scope)
-      .unwrap_or_default();
-    let undo_li: Vec<_> = removed
-      .ext_meta_map
-      .into_keys()
-      .map(PluginUndoOp::RemoveInstalled)
-      .collect();
-    registry.apply_undo_li_in(scope, undo_li);
   }
 
   /// Whether one database installed `name`.
@@ -357,7 +321,7 @@ impl EmbedPluginHost {
     db_id: DatabaseId,
     name: &str,
   ) -> bool {
-    let scope = PluginScope::new(tenant_id, db_id);
+    let scope = self.scope_of(tenant_id, db_id);
     let key = normalize_ext_name(name);
     self
       .state_map
@@ -373,10 +337,10 @@ impl EmbedPluginHost {
     db_id: DatabaseId,
     name: &str,
   ) -> bool {
-    let scope = PluginScope::new(tenant_id, db_id);
+    let target = PluginScope::new(tenant_id, db_id);
     let key = name.to_ascii_lowercase();
     self.state_map.borrow().iter().any(|(other, state)| {
-      *other != scope
+      !other.same_db(target)
         && (state.c_func_meta_map.contains_key(&key)
           || state.c_func_li.iter().any(|cf| cf.name == key))
     })
@@ -416,7 +380,7 @@ impl EmbedPluginHost {
     schema_id: SchemaId,
     object_id: u64,
   ) {
-    let scope = PluginScope::new(tenant_id, db_id);
+    let scope = self.scope_of(tenant_id, db_id);
     self
       .state_map
       .borrow_mut()
@@ -433,7 +397,7 @@ impl EmbedPluginHost {
     db_id: DatabaseId,
     name: &str,
   ) -> Option<(SchemaId, u64)> {
-    let scope = PluginScope::new(tenant_id, db_id);
+    let scope = self.scope_of(tenant_id, db_id);
     self
       .state_map
       .borrow()
@@ -449,12 +413,15 @@ impl EmbedPluginHost {
     db_id: DatabaseId,
     name: &str,
   ) -> Option<(SchemaId, u64)> {
-    let scope = PluginScope::new(tenant_id, db_id);
-    self
-      .state_map
-      .borrow_mut()
+    let scope = self.scope_of(tenant_id, db_id);
+    let mut state_map = self.state_map.borrow_mut();
+    let removed = state_map
       .get_mut(&scope)
-      .and_then(|state| state.ext_meta_map.remove(&normalize_ext_name(name)))
+      .and_then(|state| state.ext_meta_map.remove(&normalize_ext_name(name)));
+    if state_map.get(&scope).is_some_and(EmbedDbState::is_empty) {
+      state_map.remove(&scope);
+    }
+    removed
   }
 
   /// Lists `(name, object_id)` of every extension installed in one schema.
@@ -464,7 +431,7 @@ impl EmbedPluginHost {
     db_id: DatabaseId,
     schema_id: SchemaId,
   ) -> Vec<(String, u64)> {
-    let scope = PluginScope::new(tenant_id, db_id);
+    let scope = self.scope_of(tenant_id, db_id);
     let state_map = self.state_map.borrow();
     state_map
       .get(&scope)
@@ -488,7 +455,7 @@ impl EmbedPluginHost {
     schema_id: SchemaId,
     object_id: u64,
   ) {
-    let scope = PluginScope::new(tenant_id, db_id);
+    let scope = self.scope_of(tenant_id, db_id);
     self
       .state_map
       .borrow_mut()
@@ -505,7 +472,7 @@ impl EmbedPluginHost {
     db_id: DatabaseId,
     name: &str,
   ) -> Option<(SchemaId, u64)> {
-    let scope = PluginScope::new(tenant_id, db_id);
+    let scope = self.scope_of(tenant_id, db_id);
     self
       .state_map
       .borrow()
@@ -521,12 +488,15 @@ impl EmbedPluginHost {
     db_id: DatabaseId,
     name: &str,
   ) -> Option<(SchemaId, u64)> {
-    let scope = PluginScope::new(tenant_id, db_id);
-    self
-      .state_map
-      .borrow_mut()
+    let scope = self.scope_of(tenant_id, db_id);
+    let mut state_map = self.state_map.borrow_mut();
+    let removed = state_map
       .get_mut(&scope)
-      .and_then(|state| state.c_func_meta_map.remove(&name.to_ascii_lowercase()))
+      .and_then(|state| state.c_func_meta_map.remove(&name.to_ascii_lowercase()));
+    if state_map.get(&scope).is_some_and(EmbedDbState::is_empty) {
+      state_map.remove(&scope);
+    }
+    removed
   }
 
   /// Lists `(name, object_id)` of every C function registered in one schema.
@@ -536,7 +506,7 @@ impl EmbedPluginHost {
     db_id: DatabaseId,
     schema_id: SchemaId,
   ) -> Vec<(String, u64)> {
-    let scope = PluginScope::new(tenant_id, db_id);
+    let scope = self.scope_of(tenant_id, db_id);
     let state_map = self.state_map.borrow();
     state_map
       .get(&scope)
@@ -553,8 +523,12 @@ impl EmbedPluginHost {
 
   /// Removes one loaded C function from the host records of `scope`.
   pub(crate) fn remove_c_func(&self, scope: PluginScope, name: &str) {
-    if let Some(state) = self.state_map.borrow_mut().get_mut(&scope) {
+    let mut state_map = self.state_map.borrow_mut();
+    if let Some(state) = state_map.get_mut(&scope) {
       state.remove_c_func(name);
+      if state.is_empty() {
+        state_map.remove(&scope);
+      }
     }
   }
 
@@ -565,7 +539,7 @@ impl EmbedPluginHost {
     db_id: DatabaseId,
     name: &str,
   ) -> Option<PersistedCFunc> {
-    let scope = PluginScope::new(tenant_id, db_id);
+    let scope = self.scope_of(tenant_id, db_id);
     self
       .state_map
       .borrow()
@@ -581,10 +555,16 @@ impl EmbedPluginHost {
     prev: Option<PersistedCFunc>,
   ) {
     let mut state_map = self.state_map.borrow_mut();
-    let state = state_map.entry(scope).or_default();
     match prev {
-      Some(record) => state.record_c_func(record),
-      None => state.remove_c_func(name),
+      Some(record) => state_map.entry(scope).or_default().record_c_func(record),
+      None => {
+        if let Some(state) = state_map.get_mut(&scope) {
+          state.remove_c_func(name);
+          if state.is_empty() {
+            state_map.remove(&scope);
+          }
+        }
+      }
     }
   }
 
@@ -609,27 +589,6 @@ impl EmbedPluginHost {
     result
   }
 
-  /// Clears every runtime record this restore could have created for a scope.
-  fn reset_db_ext_scope(
-    &self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    ext_li: &[(SchemaId, u64, PersistedExtension)],
-    c_li: &[(SchemaId, u64, PersistedCFunc)],
-    registry: &mut PluginRegistry,
-  ) {
-    let scope = PluginScope::new(tenant_id, db_id);
-    self.state_map.borrow_mut().remove(&scope);
-    for (_, _, cf) in c_li {
-      registry.remove_func_in(scope, &cf.name, &cf.arg_ty_li, false);
-    }
-    let undo_li: Vec<_> = ext_li
-      .iter()
-      .map(|(_, _, ext)| PluginUndoOp::RemoveInstalled(normalize_ext_name(&ext.name)))
-      .collect();
-    registry.apply_undo_li_in(scope, undo_li);
-  }
-
   /// Applies the persisted extension and C-function snapshot of one scope.
   fn restore_db_ext_li_inner(
     &self,
@@ -639,7 +598,7 @@ impl EmbedPluginHost {
     c_li: &[(SchemaId, u64, PersistedCFunc)],
     registry: &mut PluginRegistry,
   ) -> PgResult<()> {
-    let scope = PluginScope::new(tenant_id, db_id);
+    let scope = self.scope_of(tenant_id, db_id);
     let mut fresh = EmbedDbState::default();
     for (schema_id, object_id, ext) in ext_li {
       let key = normalize_ext_name(&ext.name);
@@ -726,7 +685,9 @@ impl EmbedPluginHost {
         .c_func_meta_map
         .insert(cf.name.to_ascii_lowercase(), (*schema_id, *object_id));
     }
-    self.state_map.borrow_mut().insert(scope, fresh);
+    if !fresh.is_empty() {
+      self.state_map.borrow_mut().insert(scope, fresh);
+    }
     for (_, _, cf) in c_li {
       self.load_c_func(
         CFuncLoadReq {
@@ -740,37 +701,12 @@ impl EmbedPluginHost {
           volatility: cf.volatility,
           db_scope: scope,
           #[cfg(feature = "pg_abi")]
-          scope: AbiScope::new(tenant_id, db_id),
+          scope: AbiScope::with_gen(tenant_id, db_id, scope.db_gen()),
         },
         registry,
         true,
       )?;
     }
     Ok(())
-  }
-
-  /// Clears every extension and C-function record cached for one database.
-  ///
-  /// Eviction cannot await catalog cleanup, so the registry work here is
-  /// expressed as infallible undo operations.
-  pub(crate) fn clear_db_ext_scope(
-    &self,
-    tenant_id: TenantId,
-    db_id: DatabaseId,
-    registry: &mut PluginRegistry,
-  ) {
-    let scope = PluginScope::new(tenant_id, db_id);
-    let Some(previous) = self.state_map.borrow_mut().remove(&scope) else {
-      return;
-    };
-    for cf in &previous.c_func_li {
-      registry.remove_func_in(scope, &cf.name, &cf.arg_ty_li, false);
-    }
-    let undo_li: Vec<_> = previous
-      .ext_meta_map
-      .into_keys()
-      .map(PluginUndoOp::RemoveInstalled)
-      .collect();
-    registry.apply_undo_li_in(scope, undo_li);
   }
 }

@@ -26,6 +26,14 @@ pub(crate) struct EmbedDbState {
 }
 
 impl EmbedDbState {
+  /// Whether this scope holds no extension or C-function state.
+  pub(crate) fn is_empty(&self) -> bool {
+    self.ext_map.is_empty()
+      && self.ext_meta_map.is_empty()
+      && self.c_func_meta_map.is_empty()
+      && self.c_func_li.is_empty()
+  }
+
   /// Inserts or replaces one loaded C-function record.
   pub(crate) fn record_c_func(&mut self, cf: PersistedCFunc) {
     self.c_func_li.retain(|item| item.name != cf.name);
