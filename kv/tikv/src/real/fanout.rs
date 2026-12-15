@@ -90,10 +90,8 @@ where
     return Ok(None);
   }
 
-  let mut sent_li_li: Vec<Vec<Vec<u8>>> = group_li
-    .iter()
-    .map(|(_, key_li)| key_li.clone())
-    .collect();
+  let mut sent_li_li: Vec<Vec<Vec<u8>>> =
+    group_li.iter().map(|(_, key_li)| key_li.clone()).collect();
   let mut failure: Option<KvError> = None;
 
   client

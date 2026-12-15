@@ -23,9 +23,7 @@ fn selective_decode_skips_unneeded_include_and_validates_structure() -> TestResu
     .with_field(ColId::new(3), OwnedDatum::Int4(9))
     .with_field(ColId::new(4), OwnedDatum::Int4(100))
     .with_field(ColId::new(5), OwnedDatum::Text("payload".into()));
-  let entry = spec
-    .entry(&row, &Handle::Int(11))?
-    .ok_or("missing entry")?;
+  let entry = spec.entry(&row, &Handle::Int(11))?.ok_or("missing entry")?;
 
   let mut key_buf = Vec::new();
   let mut inc_buf = Vec::new();
@@ -53,7 +51,13 @@ fn selective_decode_skips_unneeded_include_and_validates_structure() -> TestResu
   corrupt_val[0] = 0x7f;
   assert!(
     spec
-      .decode_covering_bytes_into(&entry.key, &corrupt_val, (&[0], &[]), &mut key_buf, &mut inc_buf)
+      .decode_covering_bytes_into(
+        &entry.key,
+        &corrupt_val,
+        (&[0], &[]),
+        &mut key_buf,
+        &mut inc_buf
+      )
       .is_err()
   );
   Ok(())

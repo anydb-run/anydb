@@ -19,10 +19,9 @@ use anydb_base::{Datum, HandleKind, IndexId, KeyRange, ScopeId, SqlType};
 use anydb_catalog::FIRST_USER_PHYS_TABLE_ID;
 use anydb_int::{ExtInt, Int128, Uint128};
 use anydb_tuple::{
-  BYTEA_TAG, INT_HANDLE_LEN, INT_TAG, KeyDatum, MAX_TAG, NON_UNIQUE_INDEX_VALUE,
-  VectorFloat32Ref, datum_len, decode, decode_i64, encode_common_handle_index_value, encode_i64,
-  encode_key, encode_numeric_key_into, encode_scope_datum, encode_value, push_index_prefix,
-  scope_index_range,
+  BYTEA_TAG, INT_HANDLE_LEN, INT_TAG, KeyDatum, MAX_TAG, NON_UNIQUE_INDEX_VALUE, VectorFloat32Ref,
+  datum_len, decode, decode_i64, encode_common_handle_index_value, encode_i64, encode_key,
+  encode_numeric_key_into, encode_scope_datum, encode_value, push_index_prefix, scope_index_range,
 };
 use smallvec::SmallVec;
 
@@ -592,8 +591,7 @@ pub(crate) fn split_local_unique_include(value: &[u8]) -> Result<LocalUniqueIncl
   if common && handle_byte.is_empty() {
     return Err(Error::CorruptEntry("empty common handle"));
   }
-  if !common
-    && (handle_byte.len() != INDEX_INT_HANDLE_LEN || handle_byte.first() != Some(&INT_TAG))
+  if !common && (handle_byte.len() != INDEX_INT_HANDLE_LEN || handle_byte.first() != Some(&INT_TAG))
   {
     return Err(Error::CorruptEntry("local unique integer handle width"));
   }
@@ -612,7 +610,9 @@ pub(crate) fn covering_include_raw(
   match (unique, has_tail, has_include) {
     (true, true, true) => {
       if first != Some(LOCAL_INCLUDE_TAG) {
-        return Err(Error::CorruptEntry("demoted unique entry has no include tag"));
+        return Err(Error::CorruptEntry(
+          "demoted unique entry has no include tag",
+        ));
       }
       Ok(Some(&payload[1..]))
     }

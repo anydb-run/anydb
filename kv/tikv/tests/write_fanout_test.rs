@@ -21,7 +21,9 @@ use anydb_kv::{
 };
 use anydb_kv_proto::{
   errorpb::{DiskFull, Error as RegionError},
-  kvrpcpb::{BatchRollbackResponse, CheckSecondaryLocksResponse, DiskFullOpt, PessimisticRollbackResponse},
+  kvrpcpb::{
+    BatchRollbackResponse, CheckSecondaryLocksResponse, DiskFullOpt, PessimisticRollbackResponse,
+  },
   metapb::{Peer, Region, RegionEpoch},
   pdpb::PdRegion,
   tikvpb::{BatchReq, BatchResp, batch_req, batch_resp},
@@ -134,7 +136,12 @@ impl FanoutHarness {
   }
 
   fn seed(&self, key_li: &[Vec<u8>]) {
-    seed_region_cache(&mut self.client.cache().borrow_mut(), &self.codec, key_li, 1);
+    seed_region_cache(
+      &mut self.client.cache().borrow_mut(),
+      &self.codec,
+      key_li,
+      1,
+    );
     let mut pd_li = Vec::with_capacity(key_li.len());
     for (idx, logical_key) in key_li.iter().enumerate() {
       let region_id = u64::try_from(idx + 1).unwrap_or(1);
@@ -399,7 +406,6 @@ fn all_write_and_cleanup_ops_fanout_and_disk_full() -> TestResult {
     let commit_ts_h = Rc::clone(&commit_ts_probe);
 
     let harness = FanoutHarness::start(Rc::new(move |_, req| {
-      let region_id = inspect_batch_req(&req).region_id;
       let disk_full_h = Rc::clone(&disk_full_h);
       let commit_ts_h = Rc::clone(&commit_ts_h);
       Box::pin(async move {
@@ -414,9 +420,10 @@ fn all_write_and_cleanup_ops_fanout_and_disk_full() -> TestResult {
           };
           return rollback_err_batch_resp(&req, err);
         }
-        if matches!(req.cmd.as_ref(), Some(batch_req::Cmd::CheckSecondaryLocks(_)))
-          && commit_ts_h.get() != 0
-          && region_id == 2
+        if matches!(
+          req.cmd.as_ref(),
+          Some(batch_req::Cmd::CheckSecondaryLocks(_))
+        ) && commit_ts_h.get() != 0
         {
           return BatchResp {
             cmd: Some(batch_resp::Cmd::CheckSecondaryLocks(
@@ -563,7 +570,8 @@ fn all_write_and_cleanup_ops_fanout_and_disk_full() -> TestResult {
     assert_eq!(harness.store.stat.req_cnt.get(), count);
     assert_eq!(harness.store.stat.peak_active_cnt.get(), w);
 
-    // Early abort when region 2 reports committed_ts != 0.
+    // Every region reports the same committed transaction. Whichever finishes
+    // first must stop admission before a slot can be refilled.
     harness.store.stat.reset();
     commit_ts_probe.set(350);
     let probed = harness

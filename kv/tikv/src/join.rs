@@ -8,7 +8,9 @@ use core::{
 };
 use std::{collections::VecDeque, io, rc::Rc};
 
-use hio::{Either, JoinHandle, rt::tuning::SchedGroup, select, sync::AbortToken, try_spawn_local_in};
+use hio::{
+  Either, JoinHandle, rt::tuning::SchedGroup, select, sync::AbortToken, try_spawn_local_in,
+};
 
 /// Shared completion queue notified in O(1) by per-slot task wakers.
 struct ReadyState {

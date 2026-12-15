@@ -2,7 +2,9 @@
 
 use core::{mem::size_of, ops::Range};
 
-use anydb_base::{ColId, DatabaseId, IndexId, RoleScope, ScopeId, SqlType, TableId, TierPolicy, Tso};
+use anydb_base::{
+  ColId, DatabaseId, IndexId, RoleScope, ScopeId, SqlType, TableId, TierPolicy, Tso,
+};
 use anydb_catalog::{IndexMeta, TableMeta};
 use anydb_expr::ExprId;
 use anydb_sql_ir::{JoinKind, NullOrder, SetOpKind, SortDir};
