@@ -9,14 +9,35 @@ use crate::{
   engine::{TxnCtx, ValkeyQueue},
   error::{Error, Result},
   stream::{
-    CONSUMER_INACTIVE_NONE, ConsumerMeta, ConsumerPending, GroupMeta, GroupStart, IdBound,
-    PendingEntry, PendingMeta, PendingRangeCfg, PendingSummary, StreamId, add_consumer_delta,
-    unique_id_li,
+    CONSUMER_INACTIVE_NONE, ConsumerMeta, ConsumerPending, GroupMeta, GroupStart, PendingEntry,
+    PendingMeta, PendingRangeCfg, PendingSummary, StreamId, add_consumer_delta, unique_id_li,
   },
-  stream_group_store::{ConsumerRef, GroupRef, pending_owner_version},
-  stream_key::{id_of_pending_key, pel_key, pel_range},
-  stream_meta::STREAM_SWEEP_PAGE,
+  stream_group_store::{ConsumerRef, GroupRef, PEL_BATCH_BYTE, PelBatch, pending_owner_version},
+  stream_key::{consumer_pel_key, consumer_pel_range, id_of_pending_key, pel_bound_range},
+  stream_meta::{STREAM_SWEEP_PAGE, STREAM_SWEEP_PAGE_USIZE},
 };
+
+/// First probe page size when scanning a consumer index with an `IDLE` filter
+/// or after skipping mismatched group rows.
+const PEL_PROBE_ROW: usize = 64;
+
+/// Index scan window sizing across pages of a consumer-scoped `XPENDING`.
+enum ScanPageMode {
+  Exact,
+  Probe,
+  Full,
+}
+
+/// Shared parameters for verifying one page of consumer-scoped pending rows.
+struct ConsumerPendingArg<'a> {
+  group_version: u64,
+  group: &'a [u8],
+  consumer: &'a [u8],
+  consumer_version: u64,
+  now_ms: u64,
+  idle_ms: Option<u64>,
+  count: usize,
+}
 
 /// Arguments of one group creation inside an already started transaction.
 struct GroupCreateArg<'a> {
@@ -410,8 +431,193 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
       self.store.finish_txn(txn, mutation_li).await?;
       return Ok(Vec::new());
     }
-    let begin = self.pel_low(group_meta.version, group, cfg.start)?;
-    let end = self.pel_high(group_meta.version, group, cfg.end)?;
+    let out = match cfg.consumer.as_deref() {
+      Some(consumer) => {
+        self
+          .xpending_range_consumer(&mut ctx, &group_meta, group, consumer, cfg)
+          .await?
+      }
+      None => {
+        self
+          .xpending_range_group(&mut ctx, key, &group_meta, group, cfg)
+          .await?
+      }
+    };
+    self.store.finish_txn(txn, mutation_li).await?;
+    Ok(out)
+  }
+
+  /// Reads extended `XPENDING` rows for one named consumer using its own
+  /// pending index, then verifies ownership, version and idle time in
+  /// row-and-byte bounded batches against the group pending rows.
+  async fn xpending_range_consumer(
+    &self,
+    ctx: &mut TxnCtx<'_, B>,
+    group_meta: &GroupMeta,
+    group: &[u8],
+    consumer: &[u8],
+    cfg: &PendingRangeCfg,
+  ) -> Result<Vec<PendingEntry>> {
+    let Some(consumer_meta) = self
+      .consumer_get(ctx, group_meta.version, group, consumer)
+      .await?
+    else {
+      return Ok(Vec::new());
+    };
+    if consumer_meta.pel_cnt == 0 {
+      return Ok(Vec::new());
+    }
+    let (begin, end) = consumer_pel_range(
+      self.tenant_id(),
+      self.phys_db(),
+      consumer_meta.version,
+      group,
+      consumer,
+      (cfg.start, cfg.end),
+    )?;
+    if begin >= end {
+      return Ok(Vec::new());
+    }
+    let now = self.store.now_ms(&ctx.view());
+    let key_probe = consumer_pel_key(
+      self.tenant_id(),
+      self.phys_db(),
+      consumer_meta.version,
+      group,
+      consumer,
+      StreamId::ZERO,
+    )?;
+    let scan_byte_cap = (PEL_BATCH_BYTE / key_probe.len().max(1)).clamp(1, STREAM_SWEEP_PAGE_USIZE);
+    let mut out = Vec::new();
+    let mut cursor = begin;
+    let mut mode = if cfg.idle_ms.is_some_and(|min_idle| min_idle > 0) {
+      ScanPageMode::Probe
+    } else {
+      ScanPageMode::Exact
+    };
+    while out.len() < cfg.count && cursor < end {
+      let remaining = cfg.count - out.len();
+      let want = match mode {
+        ScanPageMode::Exact => remaining,
+        ScanPageMode::Probe => remaining.max(PEL_PROBE_ROW),
+        ScanPageMode::Full => STREAM_SWEEP_PAGE_USIZE,
+      }
+      .min(scan_byte_cap);
+      let limit = u32::try_from(want).map_err(|_| Error::BadCount)?;
+      let pair_li = self
+        .store
+        .view_scan(&ctx.view(), &cursor, &end, limit)
+        .await?;
+      if pair_li.is_empty() {
+        break;
+      }
+      let page_len = pair_li.len();
+      let last_key = pair_li.last().map(|(row_key, _)| row_key.clone());
+      let mut id_li = Vec::with_capacity(page_len);
+      for (row_key, _) in pair_li {
+        id_li.push(id_of_pending_key(&row_key)?);
+      }
+      let skipped = self
+        .collect_consumer_pending(
+          ctx,
+          ConsumerPendingArg {
+            group_version: group_meta.version,
+            group,
+            consumer,
+            consumer_version: consumer_meta.version,
+            now_ms: now,
+            idle_ms: cfg.idle_ms,
+            count: cfg.count,
+          },
+          &id_li,
+          &mut out,
+        )
+        .await?;
+      if out.len() >= cfg.count || page_len < want {
+        break;
+      }
+      if skipped {
+        mode = match mode {
+          ScanPageMode::Exact => ScanPageMode::Probe,
+          ScanPageMode::Probe | ScanPageMode::Full => ScanPageMode::Full,
+        };
+      }
+      let Some(mut last_key) = last_key else {
+        break;
+      };
+      last_key.push(0);
+      cursor = last_key;
+    }
+    Ok(out)
+  }
+
+  /// Verifies one scanned page of consumer pending identifiers against the
+  /// group pending rows in row-and-byte bounded batches.
+  async fn collect_consumer_pending(
+    &self,
+    ctx: &mut TxnCtx<'_, B>,
+    arg: ConsumerPendingArg<'_>,
+    id_li: &[StreamId],
+    out: &mut Vec<PendingEntry>,
+  ) -> Result<bool> {
+    // Expected group-row value size: 2-byte name length + name + 24-byte delivery header.
+    let val_hint = 26_usize.saturating_add(arg.consumer.len());
+    let mut batch = PelBatch::new(arg.group_version, arg.group, id_li, val_hint);
+    let mut skipped = false;
+    while out.len() < arg.count {
+      let Some((id_chunk, value_li)) = self.pel_batch_next(ctx, &mut batch).await? else {
+        break;
+      };
+      for (id, raw) in id_chunk.into_iter().zip(value_li) {
+        let Some(raw) = raw else {
+          // Concurrent XACK already removed the group row; skip and continue.
+          skipped = true;
+          continue;
+        };
+        let pending = PendingMeta::decode(&raw)?;
+        if pending.consumer.as_slice() != arg.consumer
+          || pending.consumer_version != arg.consumer_version
+        {
+          // Concurrent XCLAIM or consumer recreate changed ownership or version.
+          skipped = true;
+          continue;
+        }
+        let idle_ms = arg.now_ms.saturating_sub(pending.delivery_ms);
+        if arg.idle_ms.is_some_and(|min_idle| idle_ms < min_idle) {
+          skipped = true;
+          continue;
+        }
+        out.push(PendingEntry {
+          id,
+          consumer: pending.consumer,
+          idle_ms,
+          delivery_cnt: pending.delivery_cnt,
+        });
+        if out.len() >= arg.count {
+          break;
+        }
+      }
+    }
+    Ok(skipped)
+  }
+
+  /// Group-wide `XPENDING` path when no consumer filter is supplied; sweeps and
+  /// deletes stale tombstones of deleted consumers under metadata lock protection.
+  async fn xpending_range_group(
+    &self,
+    ctx: &mut TxnCtx<'_, B>,
+    key: &[u8],
+    group_meta: &GroupMeta,
+    group: &[u8],
+    cfg: &PendingRangeCfg,
+  ) -> Result<Vec<PendingEntry>> {
+    let (begin, end) = pel_bound_range(
+      self.tenant_id(),
+      self.phys_db(),
+      group_meta.version,
+      group,
+      (cfg.start, cfg.end),
+    )?;
     let now = self.store.now_ms(&ctx.view());
     let mut out = Vec::new();
     let mut cursor = begin;
@@ -437,7 +643,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
         .map(|(_, pending)| pending.consumer.clone())
         .collect();
       let version_by_owner = self
-        .consumer_version_map(&mut ctx, group_meta.version, group, &owner_li)
+        .consumer_version_map(ctx, group_meta.version, group, &owner_li)
         .await?;
       for (id, pending) in row_li {
         if pending_owner_version(&version_by_owner, &pending).is_none() {
@@ -447,16 +653,11 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
             self.store.share_meta(key, ctx.mutation_li);
             swept = true;
           }
-          self.pel_delete_group(&mut ctx, group_meta.version, group, id)?;
+          self.pel_delete_group(ctx, group_meta.version, group, id)?;
           continue;
         }
         let idle_ms = now.saturating_sub(pending.delivery_ms);
         if cfg.idle_ms.is_some_and(|min_idle| idle_ms < min_idle) {
-          continue;
-        }
-        if let Some(filter) = &cfg.consumer
-          && filter.as_slice() != pending.consumer.as_slice()
-        {
           continue;
         }
         out.push(PendingEntry {
@@ -475,33 +676,6 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
       last.push(0);
       cursor = last;
     }
-    self.store.finish_txn(txn, mutation_li).await?;
     Ok(out)
-  }
-
-  fn pel_low(&self, version: u64, group: &[u8], bound: IdBound) -> Result<Vec<u8>> {
-    let (begin, end) = pel_range(self.tenant_id(), self.phys_db(), version, group)?;
-    match bound {
-      IdBound::Minus => Ok(begin),
-      IdBound::Plus => Ok(end),
-      IdBound::Included(id) => pel_key(self.tenant_id(), self.phys_db(), version, group, id),
-      IdBound::Excluded(id) => match id.succ() {
-        Some(next) => pel_key(self.tenant_id(), self.phys_db(), version, group, next),
-        None => Ok(end),
-      },
-    }
-  }
-
-  fn pel_high(&self, version: u64, group: &[u8], bound: IdBound) -> Result<Vec<u8>> {
-    let (begin, end) = pel_range(self.tenant_id(), self.phys_db(), version, group)?;
-    match bound {
-      IdBound::Minus => Ok(begin),
-      IdBound::Plus => Ok(end),
-      IdBound::Included(id) => match id.succ() {
-        Some(next) => pel_key(self.tenant_id(), self.phys_db(), version, group, next),
-        None => Ok(end),
-      },
-      IdBound::Excluded(id) => pel_key(self.tenant_id(), self.phys_db(), version, group, id),
-    }
   }
 }

@@ -391,8 +391,8 @@ fn pending_tombstone_cleanup_conflicts_with_an_in_flight_del() {
   del_txn.ensure_primary(&meta);
   block_on(del_txn.lock(&[meta], true)).unwrap();
 
-  // Both summary paths delete stale group rows, so their shared metadata lock
-  // must turn the orphan cleanup into a conflict.
+  // Summary and unfiltered range still clean stale group rows, so their
+  // shared metadata lock must turn the orphan cleanup into a conflict.
   assert!(matches!(
     block_on(queue.xpending(b"s", b"g")),
     Err(Error::Kv(KvError::Conflict))
@@ -406,11 +406,30 @@ fn pending_tombstone_cleanup_conflicts_with_an_in_flight_del() {
         start: IdBound::Minus,
         end: IdBound::Plus,
         count: 10,
-        consumer: Some(b"c2".to_vec()),
+        consumer: None,
       },
     )),
     Err(Error::Kv(KvError::Conflict))
   ));
+
+  // Filtering by a live consumer reads only its index and group rows at the
+  // same snapshot without writing unrelated cleanup mutations.
+  let filtered = block_on(queue.xpending_range(
+    b"s",
+    b"g",
+    &PendingRangeCfg {
+      idle_ms: None,
+      start: IdBound::Minus,
+      end: IdBound::Plus,
+      count: 10,
+      consumer: Some(b"c2".to_vec()),
+    },
+  ))
+  .unwrap();
+  assert_eq!(
+    filtered.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+    vec![StreamId::new(3, 0), StreamId::new(4, 0)]
+  );
 
   block_on(del_txn.rollback()).unwrap();
   let summary = block_on(queue.xpending(b"s", b"g")).unwrap();
@@ -420,6 +439,22 @@ fn pending_tombstone_cleanup_conflicts_with_an_in_flight_del() {
   assert_eq!(summary.consumer_pending_li.len(), 1);
   assert_eq!(summary.consumer_pending_li[0].name, b"c2".to_vec());
   assert_eq!(summary.consumer_pending_li[0].cnt, 2);
+  let unfiltered = block_on(queue.xpending_range(
+    b"s",
+    b"g",
+    &PendingRangeCfg {
+      idle_ms: None,
+      start: IdBound::Minus,
+      end: IdBound::Plus,
+      count: 10,
+      consumer: None,
+    },
+  ))
+  .unwrap();
+  assert_eq!(
+    unfiltered.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+    vec![StreamId::new(3, 0), StreamId::new(4, 0)]
+  );
   let range = block_on(queue.xpending_range(
     b"s",
     b"g",
