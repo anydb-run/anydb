@@ -128,6 +128,19 @@ pub enum Error {
   #[error("fenced table {0} no longer exists")]
   FenceTableMissing(TableId),
 
+  /// A per-database schema version exists while the cluster-global epoch row is missing.
+  #[error(
+    "cluster schema epoch row is missing while database {db_id} of tenant {tenant_id} already has schema version {db_version}"
+  )]
+  MissingSchemaEpoch {
+    /// Tenant owning the existing database version row.
+    tenant_id: TenantId,
+    /// Database owning the existing version row.
+    db_id: anydb_base::DatabaseId,
+    /// Existing per-database schema version.
+    db_version: u64,
+  },
+
   /// The storage layer failed.
   #[error(transparent)]
   Kv(#[from] anydb_kv::KvError),
@@ -200,6 +213,7 @@ impl From<Error> for anydb_base::Error {
       Error::SchemaNotFound { .. } => Self::Catalog("schema not found"),
       Error::SchemaFence { .. } | Error::SchemaLeaseExpired { .. } => Self::Conflict,
       Error::FenceTableMissing(_) => Self::UndefinedTable("table"),
+      Error::MissingSchemaEpoch { .. } => Self::Catalog("cluster schema epoch row is missing"),
     }
   }
 }

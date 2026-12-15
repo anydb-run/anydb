@@ -27,9 +27,7 @@ pub mod wire;
 pub use advisory::{AdvisoryLockManager, LockMode, LockReq, LockWake, MeshLockWake};
 pub use cache::{CachedTable, CatalogCache, CatalogInvalidation};
 pub use catalog::{Catalog, DEFAULT_CACHE_CAP, RawPair, RenameDatabaseReq};
-pub use epoch::{
-  SchemaPublish, SchemaPublishReq, SchemaVerState, schema_epoch_floor, schema_publish_li,
-};
+pub use epoch::{SchemaPublish, SchemaPublishReq, SchemaVerState, schema_publish_li};
 pub use error::{Error, Result};
 pub use fence::{SchemaFence, check_schema_fence};
 pub use key::{
@@ -55,9 +53,9 @@ pub use key::{
   parse_oid_db_key, parse_schema_key, parse_schema_ver_key, policy_key, policy_prefix, pub_key,
   pub_prefix, repl_slot_key, repl_slot_prefix, repl_snapshot_key, repl_snapshot_prefix,
   schema_db_prefix, schema_diff_db_prefix, schema_diff_key, schema_diff_prefix, schema_epoch_key,
-  schema_key, schema_ver_db_prefix, schema_ver_key, schema_ver_prefix, schema_ver_table_prefix,
-  seq_key, seq_prefix, sub_key, sub_lease_key, sub_prefix, system_zone, table_boundary,
-  table_id_of, table_prefix_with, table_range, trigger_key, trigger_prefix, view_key, view_prefix,
+  schema_key, schema_ver_db_prefix, schema_ver_key, schema_ver_prefix, seq_key, seq_prefix,
+  sub_key, sub_lease_key, sub_prefix, system_zone, table_boundary, table_id_of, table_prefix_with,
+  table_range, trigger_key, trigger_prefix, view_key, view_prefix,
 };
 pub use lease::{
   ADVISORY_LOCK_LEN, AdvisoryKind, AdvisoryLock, AdvisoryLockId, CANCEL_SIGNAL_LEN, CancelAuth,

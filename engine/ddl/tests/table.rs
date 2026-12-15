@@ -10,8 +10,8 @@ use anydb_base::{
   TimeoutKind, strinc,
 };
 use anydb_catalog::{
-  Catalog, ColumnMeta, FIRST_USER_OID, IndexMeta, NodeLease, SchemaFence, SchemaState,
-  SchemaValidator, node_lease_key,
+  Catalog, ColumnMeta, Error as CatalogError, FIRST_USER_OID, IndexMeta, NodeLease, SchemaFence,
+  SchemaState, SchemaValidator, SchemaVer, node_lease_key, schema_epoch_key,
 };
 use anydb_ddl::{
   DEFAULT_DDL_LEASE_MS, DEFAULT_DDL_SHARD_CNT, DdlCall, DdlExecutor, DdlJob, DdlKind, DdlQueue,
@@ -694,27 +694,19 @@ fn low_version_db_is_not_released_by_a_high_version_peer() -> TestResult {
     let tenant = TenantId::new(1);
     let high_db = DatabaseId::new(9);
     let this_db = DatabaseId::new(DB_ID);
+    let ver_50 = SchemaVer {
+      version: 50,
+      updated_ts_ms: 1,
+    };
+    let ver_1 = SchemaVer {
+      version: 1,
+      updated_ts_ms: 1,
+    };
     catalog
-      .put_schema_ver(
-        tenant,
-        high_db,
-        anydb_catalog::SchemaVer {
-          version: 50,
-          updated_ts_ms: 1,
-        },
-        budget,
-      )
+      .put_schema_ver(tenant, high_db, ver_50, budget)
       .await?;
     catalog
-      .put_schema_ver(
-        tenant,
-        this_db,
-        anydb_catalog::SchemaVer {
-          version: 1,
-          updated_ts_ms: 1,
-        },
-        budget,
-      )
+      .put_schema_ver(tenant, this_db, ver_1, budget)
       .await?;
     let node_id = NodeId::new(1).ok_or("invalid node id")?;
     let lease = NodeLease {
@@ -730,7 +722,21 @@ fn low_version_db_is_not_released_by_a_high_version_peer() -> TestResult {
       .await?;
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
     let meta = table_meta(1, 51, 15_360, None);
-    // A pure CREATE publishes the tenant-global epoch but needs no barrier.
+    let scan_before = cluster.scan_call_cnt();
+    let missing_err = executor
+      .create_table(&meta, budget)
+      .await
+      .err()
+      .ok_or("missing global epoch row with existing schema_ver must fail")?;
+    assert!(matches!(
+      missing_err,
+      DdlError::Catalog(ref cat) if matches!(cat.as_ref(), CatalogError::MissingSchemaEpoch { .. })
+    ));
+    assert_eq!(cluster.scan_call_cnt(), scan_before);
+    catalog
+      .put_raw(&schema_epoch_key(), &ver_50.encode(), budget)
+      .await?;
+    // A pure CREATE publishes the cluster-global epoch but needs no barrier.
     executor.create_table(&meta, budget).await?;
     let stored = catalog
       .get_schema_ver(tenant, this_db, budget)

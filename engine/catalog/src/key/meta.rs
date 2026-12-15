@@ -184,14 +184,6 @@ pub fn schema_epoch_key() -> Vec<u8> {
   out
 }
 
-/// Prefix covering every `SYS_SCHEMA_VER` row of the cluster.
-///
-/// The range spans the per-database rows of every tenant together with the
-/// single global epoch row, so the upgrade seeding scan sees one sequence.
-pub fn schema_ver_table_prefix() -> Vec<u8> {
-  table_prefix(SYS_SCHEMA_VER)
-}
-
 /// Prefix covering every per-database schema version row of one tenant.
 pub fn schema_ver_prefix(tenant_id: u64) -> Vec<u8> {
   let mut out = table_prefix_with(SYS_SCHEMA_VER, ID_LEN);

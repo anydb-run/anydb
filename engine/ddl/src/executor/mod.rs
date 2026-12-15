@@ -53,13 +53,6 @@ type CatalogEpochLi = BoundedLru<(TenantId, DatabaseId), u64>;
 /// with hundreds of millions of them.
 const CATALOG_EPOCH_CAP: usize = 1 << 16;
 
-/// Tenant floors cached while the tenant-global epoch row is still missing.
-///
-/// An upgraded cluster seeds one row per tenant on its first DDL; caching the
-/// derived floor keeps CAS retries and follow-up calls from rescanning every
-/// database. Entries are dropped as soon as the epoch row is observed.
-const EPOCH_SEED_CAP: usize = 1 << 12;
-
 /// DDL executor bound to one TiKV backend and one shard configuration.
 pub struct DdlExecutor<B: KvClient> {
   backend: B,
@@ -75,8 +68,6 @@ pub struct DdlExecutor<B: KvClient> {
   /// Epoch floor applied until a database is observed through a load, an
   /// invalidation or a descriptor read.
   epoch_floor: u64,
-  /// Derived tenant floors cached until the global epoch row is observed.
-  epoch_seed_li: BoundedLru<u64, u64>,
   shard_cnt: u16,
   gc: GcQueue,
   queue: DdlQueue<B>,
@@ -108,7 +99,6 @@ impl<B: KvClient> DdlExecutor<B> {
       backend,
       catalog_epoch_li: CatalogEpochLi::new(CATALOG_EPOCH_CAP)?,
       epoch_floor: catalog_epoch,
-      epoch_seed_li: BoundedLru::new(EPOCH_SEED_CAP)?,
       shard_cnt,
       gc: GcQueue::new(),
       queue,

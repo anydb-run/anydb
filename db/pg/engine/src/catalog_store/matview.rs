@@ -6,8 +6,8 @@ use anydb_base::{DatabaseId, SchemaId, TenantId, TimeoutBudget};
 use anydb_catalog::{
   Catalog, MetaKind, MetaObject, ObjHeader, SchemaDiffKind, SchemaPublishReq, SchemaVerState,
   TableExtList, TableMeta, commit_mutation_li_at, db_key, gc_task_key, is_cas_conflict,
-  meta_object_key, obj_key, oid_key, oid_value, schema_epoch_floor, schema_epoch_key,
-  schema_publish_li, schema_ver_key,
+  meta_object_key, obj_key, oid_key, oid_value, schema_epoch_key, schema_publish_li,
+  schema_ver_key,
 };
 use anydb_ddl::GcTask;
 use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode};
@@ -362,11 +362,6 @@ pub(crate) async fn swap_matview_atomic<B: KvClient>(
   // the diff in one CAS-arbitrated batch, so the swap can never reuse an epoch
   // another writer already took.
   let state = SchemaVerState::decode(ver_raw.as_deref(), epoch_raw.as_deref())?;
-  let floor = if state.epoch.is_some() {
-    0
-  } else {
-    schema_epoch_floor(backend, start_ts, budget, "internal_ddl".into()).await?
-  };
   let publish = schema_publish_li(SchemaPublishReq {
     tenant_id: next_meta.tenant_id,
     db_id: next_meta.db_id,
@@ -374,7 +369,6 @@ pub(crate) async fn swap_matview_atomic<B: KvClient>(
     table_id: next_meta.table_id,
     kind: SchemaDiffKind::Alter,
     start_ts,
-    floor,
     state,
   })?;
   mutation_li.extend(publish.mutation_li);
