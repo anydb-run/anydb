@@ -296,7 +296,7 @@ fn suspended_portal_keeps_one_cpu_budget_across_fetches() -> TestResult {
         })
         .await,
     )?;
-    engine.cpu_policy().set_default(NonZeroU32::new(10).unwrap());
+    engine.cpu_policy().set_default(NonZeroU32::new(50).unwrap());
     let mut suspended = 0usize;
     let mut limit = None;
     for _ in 0..200_000 {
@@ -317,7 +317,7 @@ fn suspended_portal_keeps_one_cpu_budget_across_fetches() -> TestResult {
     assert_eq!(diag.sqlstate, "57014", "{diag:?}");
     assert!(diag.message.contains("CPU"), "{diag:?}");
     let slice = session.take_usage(1);
-    assert!(slice.sql_cpu_us >= 10_000);
+    assert!(slice.sql_cpu_us >= 50_000);
     let closed = session
       .execute_portal("p", 1, budget, &token)
       .await
