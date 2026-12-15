@@ -738,9 +738,9 @@ dependencies = [
 
 [[package]]
 name = "hivk"
-version = "0.1.6"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "305b025727f49b315964fa0bf072da85b8424cd2e0b4f09ea9ee2bb9e8aaf36b"
+checksum = "55973cf9af7f3e203843a9652fc41d68a7c14ec8affe9e5a1670084222af4bac"
 dependencies = [
  "hio",
  "hipeer",

@@ -19,7 +19,7 @@ thiserror = "2"
 
 [dev-dependencies]
 hio = { version = "0.2.0", features = ["macro"] }
-hivk = { version = "0.1.6", default-features = false, features = [
+hivk = { version = "0.2.0", default-features = false, features = [
   "standalone",
   "acl",
   "script",

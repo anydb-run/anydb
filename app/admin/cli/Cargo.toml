@@ -11,7 +11,7 @@ repository = "https://atomgit.com/anydb/anydb"
 anydb_admin = { version = "0.1.1", path = "../api" }
 clap_args = { version = "0.1.9", features = ["macro"] }
 hio = { version = "0.2.0", features = ["macro", "tls"] }
-hivk = "0.1.6"
+hivk = "0.2.0"
 rustls = { version = "0.23.49", default-features = false, features = [
   "std",
   "tls12"
