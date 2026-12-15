@@ -3,7 +3,7 @@
 use core::{ffi::c_int, ptr::read_volatile};
 use std::thread;
 
-use anydb_base::{DatabaseId, OwnedDatum, SQLSTATE_QUERY_CANCELED, SqlType, TenantId};
+use anydb_base::{DatabaseId, OrgId, OwnedDatum, SQLSTATE_QUERY_CANCELED, SqlType};
 use anydb_pg_abi::{AbiScope, CFuncSpec, PgAbiHost};
 use anydb_pg_err::SQLSTATE_STATEMENT_TOO_COMPLEX;
 use anydb_plugin_spi::{LocalPluginCallCtx, PluginFuncDef, PluginRegistry, PluginVolatility};
@@ -28,7 +28,7 @@ fn interrupt_pending() -> c_int {
 
 /// Loads one no-argument fixture function returning `int4`.
 fn load_probe(abi: &mut PgAbiHost, so_path: &str, symbol: &'static str) -> PluginFuncDef {
-  let scope = AbiScope::new(TenantId::new(1), DatabaseId::new(1));
+  let scope = AbiScope::new(OrgId::new(1), DatabaseId::new(1));
   let mut registry = PluginRegistry::new();
   abi
     .load_c_func(

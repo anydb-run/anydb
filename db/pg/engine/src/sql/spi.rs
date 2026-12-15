@@ -19,7 +19,7 @@ impl<B: KvClient> SqlSessionSpi for EmbedSqlSession<B> {
       && !self.engine.tier2.is_listening(self.env.tier2_id)
       && self.plan.cursor.is_empty()
       && !self.engine.cluster.advisory.session_holds(
-        self.identity.auth.tenant_id.get(),
+        self.identity.auth.org_id.get(),
         self.identity.auth.db_id.get(),
         self.advisory_session(),
       )
@@ -130,7 +130,7 @@ impl<B: KvClient> SqlSessionSpi for EmbedSqlSession<B> {
           let committed = self.txn.notify_buf.commit();
           self.engine.tier2.deliver_from(
             u32::try_from(self.backend_pid()).unwrap_or(0),
-            self.identity.auth.tenant_id,
+            self.identity.auth.org_id,
             self.identity.auth.db_id,
             &committed,
           );
@@ -400,7 +400,7 @@ impl<B: KvClient> SqlSessionSpi for EmbedSqlSession<B> {
       return;
     };
     let activity = SessionActivity {
-      tenant_id: self.identity.auth.tenant_id,
+      org_id: self.identity.auth.org_id,
       db_id: self.identity.auth.db_id,
       datid: u32::try_from(self.identity.auth.db_id.get()).unwrap_or(u32::MAX),
       datname: self.identity.auth.db_name.to_string(),
@@ -559,11 +559,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let needs_cluster_view = Self::needs_cluster_view(text);
     self
       .engine
-      .ensure_db_loaded(
-        self.identity.auth.tenant_id,
-        self.identity.auth.db_id,
-        timeout,
-      )
+      .ensure_db_loaded(self.identity.auth.org_id, self.identity.auth.db_id, timeout)
       .await
       .map_err(store_diag)?;
     let epoch = self.catalog_epoch();

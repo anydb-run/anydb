@@ -53,7 +53,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let dir = self.engine.catalog.dir.borrow();
     if spec_li.is_empty() {
       let mut out = Vec::new();
-      for (_, embed) in dir.table_li(self.identity.auth.tenant_id, self.identity.auth.db_id) {
+      for (_, embed) in dir.table_li(self.identity.auth.org_id, self.identity.auth.db_id) {
         if self.identity.auth.is_superuser || embed.meta.owner == self.identity.auth.role_id {
           out.push(analyze_target(embed.meta.clone(), &[])?);
         }
@@ -64,7 +64,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     for spec in spec_li {
       let Some(embed) = analyze_relation(
         &dir,
-        self.identity.auth.tenant_id,
+        self.identity.auth.org_id,
         self.identity.auth.db_id,
         &spec.part_li,
       ) else {
@@ -94,18 +94,18 @@ pub(super) struct AnalyzeSpec {
 
 /// Resolves one parsed relation path against the catalog directory.
 pub(super) fn analyze_relation<'a>(
-  dir: &'a TenantCatalog,
-  tenant_id: TenantId,
+  dir: &'a OrgCatalog,
+  org_id: OrgId,
   db_id: DatabaseId,
   part_li: &[String],
 ) -> Option<&'a EmbedTable> {
   let name = part_li.last()?;
   if part_li.len() < 2 {
-    return dir.table(tenant_id, db_id, name);
+    return dir.table(org_id, db_id, name);
   }
   let schema_name = part_li.get(part_li.len() - 2)?;
-  let schema = dir.schema(tenant_id, db_id, schema_name)?;
-  dir.table_in(tenant_id, db_id, schema.schema_id, name)
+  let schema = dir.schema(org_id, db_id, schema_name)?;
+  dir.table_in(org_id, db_id, schema.schema_id, name)
 }
 
 /// Parses `ANALYZE` / `ANALYSE [(options)] [table [(columns)] [, ...]]`.

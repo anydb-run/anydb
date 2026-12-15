@@ -126,13 +126,13 @@ impl AutoIdStore for MemAutoIdStore {
 
   async fn remove_table(
     &self,
-    tenant_id: u64,
+    org_id: u64,
     db_id: u64,
     table_id: u64,
     _budget: TimeoutBudget,
   ) -> AutoResult<()> {
     self.state.borrow_mut().water.retain(|key, _| {
-      !(key.tenant_id() == tenant_id
+      !(key.org_id() == org_id
         && key.db_id() == db_id
         && key.is_column()
         && key.column_table_id() == table_id)
@@ -140,21 +140,21 @@ impl AutoIdStore for MemAutoIdStore {
     Ok(())
   }
 
-  async fn remove_tenant(&self, tenant_id: u64, _budget: TimeoutBudget) -> AutoResult<()> {
+  async fn remove_org(&self, org_id: u64, _budget: TimeoutBudget) -> AutoResult<()> {
     self
       .state
       .borrow_mut()
       .water
-      .retain(|key, _| key.tenant_id() != tenant_id);
+      .retain(|key, _| key.org_id() != org_id);
     Ok(())
   }
 
-  async fn remove_db(&self, tenant_id: u64, db_id: u64, _budget: TimeoutBudget) -> AutoResult<()> {
+  async fn remove_db(&self, org_id: u64, db_id: u64, _budget: TimeoutBudget) -> AutoResult<()> {
     self
       .state
       .borrow_mut()
       .water
-      .retain(|key, _| key.tenant_id() != tenant_id || key.db_id() != db_id);
+      .retain(|key, _| key.org_id() != org_id || key.db_id() != db_id);
     Ok(())
   }
 }
@@ -251,37 +251,37 @@ impl AutoIdStore for MockStore {
 
   async fn remove_table(
     &self,
-    tenant_id: u64,
+    org_id: u64,
     db_id: u64,
     table_id: u64,
     budget: TimeoutBudget,
   ) -> AutoResult<()> {
     self
       .inner
-      .remove_table(tenant_id, db_id, table_id, budget)
+      .remove_table(org_id, db_id, table_id, budget)
       .await
   }
 
-  async fn remove_tenant(&self, tenant_id: u64, budget: TimeoutBudget) -> AutoResult<()> {
-    self.inner.remove_tenant(tenant_id, budget).await
+  async fn remove_org(&self, org_id: u64, budget: TimeoutBudget) -> AutoResult<()> {
+    self.inner.remove_org(org_id, budget).await
   }
 
-  async fn remove_db(&self, tenant_id: u64, db_id: u64, budget: TimeoutBudget) -> AutoResult<()> {
-    self.inner.remove_db(tenant_id, db_id, budget).await
+  async fn remove_db(&self, org_id: u64, db_id: u64, budget: TimeoutBudget) -> AutoResult<()> {
+    self.inner.remove_db(org_id, db_id, budget).await
   }
 }
 
 /// Builds one column key with `table_id` zero so the sequence id survives.
-pub fn column(tenant_id: u64, db_id: u64, seq_id: u64) -> AutoIdKey {
+pub fn column(org_id: u64, db_id: u64, seq_id: u64) -> AutoIdKey {
   AutoIdKey::column(
-    tenant_id,
+    org_id,
     db_id,
     0,
     u32::try_from(seq_id).expect("sequence id must fit a column id"),
   )
 }
 
-/// Builds one column key inside tenant 1, database 1.
+/// Builds one column key inside org 1, database 1.
 pub fn key(seq_id: u64) -> AutoIdKey {
   column(1, 1, seq_id)
 }

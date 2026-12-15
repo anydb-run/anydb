@@ -2,13 +2,13 @@
 //!
 //! Every logical key built by [`crate::key`] stays inside the dedicated
 //! `<prefix>_valkey` keyspace; this type injects and strips the TiKV API v2
-//! prefix exactly once. The guard rejects the reserved tenant, foreign
+//! prefix exactly once. The guard rejects the reserved org, foreign
 //! databases, other SQL `SYS_*` prefixes and any range that leaves the
 //! `v{tid}{did}` or `SYS_VALKEY_GC` namespace before a request is built.
 
 use core::mem::size_of;
 
-use anydb_base::{KeyspaceId, TenantId};
+use anydb_base::{KeyspaceId, OrgId};
 use anydb_kv::KeyspaceCodec;
 use zerocopy::{FromBytes, IntoBytes, byteorder::big_endian::U64};
 
@@ -16,14 +16,14 @@ use crate::{
   Error, Result,
   gc_stamp::{SYS_VALKEY_DROP_TS, SYS_VALKEY_DROP_TS_END},
   key::{
-    ByteRange, KEYSPACE_HEAD_LEN, KeyspaceHead, SYS_VALKEY_DB_DIR, SYS_VALKEY_DB_DIR_END,
-    SYS_VALKEY_DB_MAP, SYS_VALKEY_DB_MAP_END, SYS_VALKEY_FUNC, SYS_VALKEY_FUNC_END, SYS_VALKEY_GC,
-    SYS_VALKEY_GC_END, SYS_VALKEY_PREFIX_LI, SYS_VALKEY_PUBSUB, SYS_VALKEY_PUBSUB_END,
-    SYS_VALKEY_SCRIPT, SYS_VALKEY_SCRIPT_END, TenantDbHead, db_end, gc_queue_end, gc_queue_prefix,
-    version_end, version_start,
+    ByteRange, KEYSPACE_HEAD_LEN, KeyspaceHead, OrgDbHead, SYS_VALKEY_DB_DIR,
+    SYS_VALKEY_DB_DIR_END, SYS_VALKEY_DB_MAP, SYS_VALKEY_DB_MAP_END, SYS_VALKEY_FUNC,
+    SYS_VALKEY_FUNC_END, SYS_VALKEY_GC, SYS_VALKEY_GC_END, SYS_VALKEY_PREFIX_LI, SYS_VALKEY_PUBSUB,
+    SYS_VALKEY_PUBSUB_END, SYS_VALKEY_SCRIPT, SYS_VALKEY_SCRIPT_END, db_end, gc_queue_end,
+    gc_queue_prefix, version_end, version_start,
   },
   phys_db::PhysDb,
-  system_key::{DbMapKey, FuncKeyHead, PubSubKeyHead, ScriptKeyHead, TenantKeyHead},
+  system_key::{DbMapKey, FuncKeyHead, OrgKeyHead, PubSubKeyHead, ScriptKeyHead},
 };
 
 /// Inclusive reserved prefix and its exclusive end.
@@ -87,11 +87,11 @@ impl ValkeyKeyspace {
     self.codec.end_key()
   }
 
-  /// Rejects the reserved system tenant.
+  /// Rejects the reserved system org.
   #[inline]
-  pub fn validate_tenant(&self, tenant_id: TenantId) -> Result<()> {
-    if tenant_id.get() == 0 {
-      return Err(Error::ZeroTenant);
+  pub fn validate_org(&self, org_id: OrgId) -> Result<()> {
+    if org_id.get() == 0 {
+      return Err(Error::ZeroOrg);
     }
     Ok(())
   }
@@ -99,9 +99,9 @@ impl ValkeyKeyspace {
   /// Stack-resident `v{tid}{space}{did}` prefix of one database namespace.
   #[inline]
   #[must_use]
-  pub fn keyspace_head(tenant_id: TenantId, phys: PhysDb) -> [u8; KEYSPACE_HEAD_LEN] {
+  pub fn keyspace_head(org_id: OrgId, phys: PhysDb) -> [u8; KEYSPACE_HEAD_LEN] {
     let mut out = [0_u8; KEYSPACE_HEAD_LEN];
-    out.copy_from_slice(KeyspaceHead::new(tenant_id, phys).as_bytes());
+    out.copy_from_slice(KeyspaceHead::new(org_id, phys).as_bytes());
     out
   }
 
@@ -109,15 +109,15 @@ impl ValkeyKeyspace {
   ///
   /// A logical user key can never start with a reserved `SYS_VALKEY_*` prefix;
   /// checking it here stops a client key from ever aliasing cluster metadata.
-  pub fn guard_user_key(&self, tenant_id: TenantId, phys: PhysDb, logical: &[u8]) -> Result<()> {
-    self.validate_tenant(tenant_id)?;
+  pub fn guard_user_key(&self, org_id: OrgId, phys: PhysDb, logical: &[u8]) -> Result<()> {
+    self.validate_org(org_id)?;
     if SYS_VALKEY_PREFIX_LI
       .iter()
       .any(|prefix| logical.starts_with(prefix))
     {
       return Err(Error::Namespace);
     }
-    let head = Self::keyspace_head(tenant_id, phys);
+    let head = Self::keyspace_head(org_id, phys);
     if logical.starts_with(&head) {
       Ok(())
     } else {
@@ -125,133 +125,133 @@ impl ValkeyKeyspace {
     }
   }
 
-  /// Accepts only a key below one reserved tenant system prefix.
+  /// Accepts only a key below one reserved org system prefix.
   ///
-  /// The fixed head of every system layout carries the owning tenant, so a key
-  /// of another tenant is rejected even when its prefix is reserved.
-  pub fn guard_system_key(&self, tenant_id: TenantId, logical: &[u8]) -> Result<SystemRange> {
-    self.validate_tenant(tenant_id)?;
+  /// The fixed head of every system layout carries the owning org, so a key
+  /// of another org is rejected even when its prefix is reserved.
+  pub fn guard_system_key(&self, org_id: OrgId, logical: &[u8]) -> Result<SystemRange> {
+    self.validate_org(org_id)?;
     let (prefix, end) = system_prefix_of(logical).ok_or(Error::Namespace)?;
     let raw = logical.get(prefix.len()..).ok_or(Error::Namespace)?;
     let owner = (if prefix == SYS_VALKEY_GC || prefix == SYS_VALKEY_DROP_TS {
-      TenantDbHead::ref_from_prefix(raw)
-        .map(|(head, _)| head.tenant_id.get())
+      OrgDbHead::ref_from_prefix(raw)
+        .map(|(head, _)| head.org_id.get())
         .ok()
     } else if prefix == SYS_VALKEY_SCRIPT {
       ScriptKeyHead::ref_from_prefix(raw)
-        .map(|(head, _)| head.tenant_id.get())
+        .map(|(head, _)| head.org_id.get())
         .ok()
     } else if prefix == SYS_VALKEY_FUNC {
       FuncKeyHead::ref_from_prefix(raw)
-        .map(|(head, _)| head.tenant_id.get())
+        .map(|(head, _)| head.org_id.get())
         .ok()
     } else if prefix == SYS_VALKEY_PUBSUB {
       PubSubKeyHead::ref_from_prefix(raw)
-        .map(|(head, _)| head.tenant_id.get())
+        .map(|(head, _)| head.org_id.get())
         .ok()
     } else {
-      // The directory epoch key is the tenant head alone, while every logical
+      // The directory epoch key is the org head alone, while every logical
       // map key starts with the same head followed by the logical identifier,
-      // so the common tenant head decodes both layouts.
-      TenantKeyHead::ref_from_prefix(raw)
-        .map(|(head, _)| head.tenant_id.get())
+      // so the common org head decodes both layouts.
+      OrgKeyHead::ref_from_prefix(raw)
+        .map(|(head, _)| head.org_id.get())
         .ok()
     })
     .ok_or(Error::Namespace)?;
-    if owner != tenant_id.get() {
+    if owner != org_id.get() {
       return Err(Error::Namespace);
     }
     Ok((prefix, end))
   }
 
-  /// Accepts only a half-open range inside one tenant's reserved system prefix.
+  /// Accepts only a half-open range inside one org's reserved system prefix.
   ///
-  /// The fixed head of every system layout carries the owning tenant, so a
-  /// range must stay between `prefix || tenant_id` and
-  /// `prefix || (tenant_id + 1)`. Without that inner bound a range rooted at one
-  /// tenant could scan another tenant's rows sharing the same reserved prefix.
+  /// The fixed head of every system layout carries the owning org, so a
+  /// range must stay between `prefix || org_id` and
+  /// `prefix || (org_id + 1)`. Without that inner bound a range rooted at one
+  /// org could scan another org's rows sharing the same reserved prefix.
   pub fn guard_system_range(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     prefix: &[u8],
     begin: &[u8],
     end: &[u8],
   ) -> Result<()> {
-    self.validate_tenant(tenant_id)?;
+    self.validate_org(org_id)?;
     let Some((reserved, reserved_end)) = system_prefix_of(prefix) else {
       return Err(Error::Namespace);
     };
     if reserved != prefix {
       return Err(Error::Namespace);
     }
-    let head = TenantKeyHead {
-      tenant_id: U64::new(tenant_id.get()),
+    let head = OrgKeyHead {
+      org_id: U64::new(org_id.get()),
     };
-    let mut tenant_begin = prefix.to_vec();
-    tenant_begin.extend_from_slice(head.as_bytes());
-    let tenant_end = if tenant_id.get() == u64::MAX {
+    let mut org_begin = prefix.to_vec();
+    org_begin.extend_from_slice(head.as_bytes());
+    let org_end = if org_id.get() == u64::MAX {
       reserved_end.to_vec()
     } else {
-      let bound = TenantKeyHead {
-        tenant_id: U64::new(tenant_id.get() + 1),
+      let bound = OrgKeyHead {
+        org_id: U64::new(org_id.get() + 1),
       };
       let mut out = prefix.to_vec();
       out.extend_from_slice(bound.as_bytes());
       out
     };
-    if begin < tenant_begin.as_slice() || begin >= end || end > tenant_end.as_slice() {
+    if begin < org_begin.as_slice() || begin >= end || end > org_end.as_slice() {
       return Err(Error::Namespace);
     }
     Ok(())
   }
 
-  /// Validates one script cache key of the bound tenant.
-  pub fn guard_script_key(&self, tenant_id: TenantId, logical: &[u8]) -> Result<()> {
-    self.validate_tenant(tenant_id)?;
+  /// Validates one script cache key of the bound org.
+  pub fn guard_script_key(&self, org_id: OrgId, logical: &[u8]) -> Result<()> {
+    self.validate_org(org_id)?;
     let raw = logical
       .strip_prefix(SYS_VALKEY_SCRIPT)
       .ok_or(Error::Namespace)?;
     let (head, _) = ScriptKeyHead::ref_from_prefix(raw).map_err(|_| Error::Namespace)?;
-    if head.tenant_id.get() != tenant_id.get() {
+    if head.org_id.get() != org_id.get() {
       return Err(Error::Namespace);
     }
     Ok(())
   }
 
-  /// Validates one function library key of the bound tenant.
-  pub fn guard_func_key(&self, tenant_id: TenantId, logical: &[u8]) -> Result<()> {
-    self.validate_tenant(tenant_id)?;
+  /// Validates one function library key of the bound org.
+  pub fn guard_func_key(&self, org_id: OrgId, logical: &[u8]) -> Result<()> {
+    self.validate_org(org_id)?;
     let raw = logical
       .strip_prefix(SYS_VALKEY_FUNC)
       .ok_or(Error::Namespace)?;
     let (head, _) = FuncKeyHead::ref_from_prefix(raw).map_err(|_| Error::Namespace)?;
-    if head.tenant_id.get() != tenant_id.get() {
+    if head.org_id.get() != org_id.get() {
       return Err(Error::Namespace);
     }
     Ok(())
   }
 
-  /// Validates one pub/sub registry key of the bound tenant.
-  pub fn guard_pubsub_key(&self, tenant_id: TenantId, logical: &[u8]) -> Result<()> {
-    self.validate_tenant(tenant_id)?;
+  /// Validates one pub/sub registry key of the bound org.
+  pub fn guard_pubsub_key(&self, org_id: OrgId, logical: &[u8]) -> Result<()> {
+    self.validate_org(org_id)?;
     let raw = logical
       .strip_prefix(SYS_VALKEY_PUBSUB)
       .ok_or(Error::Namespace)?;
     let (head, _) = PubSubKeyHead::ref_from_prefix(raw).map_err(|_| Error::Namespace)?;
-    if head.tenant_id.get() != tenant_id.get() {
+    if head.org_id.get() != org_id.get() {
       return Err(Error::Namespace);
     }
     Ok(())
   }
 
-  /// Validates one logical-to-physical database map key of the bound tenant.
-  pub fn guard_db_map_key(&self, tenant_id: TenantId, logical: &[u8]) -> Result<()> {
-    self.validate_tenant(tenant_id)?;
+  /// Validates one logical-to-physical database map key of the bound org.
+  pub fn guard_db_map_key(&self, org_id: OrgId, logical: &[u8]) -> Result<()> {
+    self.validate_org(org_id)?;
     let raw = logical
       .strip_prefix(SYS_VALKEY_DB_MAP)
       .ok_or(Error::Namespace)?;
     let (head, _) = DbMapKey::ref_from_prefix(raw).map_err(|_| Error::Namespace)?;
-    if raw.len() != size_of::<DbMapKey>() || head.tenant_id.get() != tenant_id.get() {
+    if raw.len() != size_of::<DbMapKey>() || head.org_id.get() != org_id.get() {
       return Err(Error::Namespace);
     }
     Ok(())
@@ -260,14 +260,14 @@ impl ValkeyKeyspace {
   /// Accepts only a half-open range fully contained in one database namespace.
   pub fn guard_user_range(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     phys: PhysDb,
     begin: &[u8],
     end: &[u8],
   ) -> Result<()> {
-    self.validate_tenant(tenant_id)?;
-    let head = Self::keyspace_head(tenant_id, phys);
-    let bound = db_end(tenant_id, phys);
+    self.validate_org(org_id)?;
+    let head = Self::keyspace_head(org_id, phys);
+    let bound = db_end(org_id, phys);
     if begin.starts_with(&head)
       && begin < bound.as_slice()
       && begin < end
@@ -279,10 +279,10 @@ impl ValkeyKeyspace {
     }
   }
 
-  /// Accepts only a task key of one tenant/database GC queue.
-  pub fn guard_gc_key(&self, tenant_id: TenantId, phys: PhysDb, logical: &[u8]) -> Result<()> {
-    self.validate_tenant(tenant_id)?;
-    let prefix = gc_queue_prefix(tenant_id, phys);
+  /// Accepts only a task key of one org/database GC queue.
+  pub fn guard_gc_key(&self, org_id: OrgId, phys: PhysDb, logical: &[u8]) -> Result<()> {
+    self.validate_org(org_id)?;
+    let prefix = gc_queue_prefix(org_id, phys);
     if logical.len() == prefix.len() + 8 && logical.starts_with(prefix.as_slice()) {
       Ok(())
     } else {
@@ -290,17 +290,17 @@ impl ValkeyKeyspace {
     }
   }
 
-  /// Accepts only a half-open range inside one tenant/database GC queue.
+  /// Accepts only a half-open range inside one org/database GC queue.
   pub fn guard_gc_range(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     phys: PhysDb,
     begin: &[u8],
     end: &[u8],
   ) -> Result<()> {
-    self.validate_tenant(tenant_id)?;
-    let prefix = gc_queue_prefix(tenant_id, phys);
-    let bound = gc_queue_end(tenant_id, phys);
+    self.validate_org(org_id)?;
+    let prefix = gc_queue_prefix(org_id, phys);
+    let bound = gc_queue_end(org_id, phys);
     if begin >= prefix.as_slice() && begin < end && end <= bound.as_slice() {
       Ok(())
     } else {
@@ -311,17 +311,17 @@ impl ValkeyKeyspace {
   /// Validates one version interval before a GC sweep touches it.
   ///
   /// The returned bounds are logical keys; the caller must still pack them
-  /// through this keyspace. A version sweep never escapes the tenant and
+  /// through this keyspace. A version sweep never escapes the org and
   /// database it was enqueued for.
   pub fn validate_version_range(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     phys: PhysDb,
     version: u64,
   ) -> Result<ByteRange> {
-    let begin = version_start(tenant_id, phys, version);
-    let end = version_end(tenant_id, phys, version);
-    self.guard_user_range(tenant_id, phys, &begin, &end)?;
+    let begin = version_start(org_id, phys, version);
+    let end = version_end(org_id, phys, version);
+    self.guard_user_range(org_id, phys, &begin, &end)?;
     Ok((begin, end))
   }
 }

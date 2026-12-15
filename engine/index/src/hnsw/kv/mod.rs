@@ -223,8 +223,8 @@ impl<B: KvClient> KvHnswIndex<B> {
   /// Replaces the SQL physical-table prefix with an owner-supplied logical
   /// keyspace prefix.
   ///
-  /// A non-SQL engine (for example Valkey Search) passes `v{tenant}{db}V{ver}`
-  /// so its graph rows live in its own tenant/GC domain instead of colliding
+  /// A non-SQL engine (for example Valkey Search) passes `v{org}{db}V{ver}`
+  /// so its graph rows live in its own org/GC domain instead of colliding
   /// with a SQL physical table id.
   pub fn with_logical_prefix(mut self, prefix: impl Into<Vec<u8>>) -> Result<Self> {
     let prefix = prefix.into();

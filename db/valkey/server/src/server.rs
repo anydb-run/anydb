@@ -7,7 +7,7 @@ use core::{
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{
-  EngineKind, Error as BaseError, KeyspaceId, TenantId, TimeoutBudget, cpu::GroupPolicy,
+  EngineKind, Error as BaseError, KeyspaceId, OrgId, TimeoutBudget, cpu::GroupPolicy,
 };
 use anydb_engine_spi::{
   ConnLease, EngineAuthSpi, EngineLoginReq, IdleParkReq, RawConn, RunOutcome,
@@ -34,7 +34,7 @@ use ihash::{HashMap, HashMapExt};
 use crate::{
   acl::{AclDeny, AclLog, AclSyncState, DenyReason, advance_acl_user_change_tso},
   auth::ValkeyAuthPlane,
-  backend::{TenantLuaState, ValkeyBackend},
+  backend::{OrgLuaState, ValkeyBackend},
   command_monitor::MonitorHub,
   command_slowlog::{SLOWLOG_THRESHOLD_US, SlowLog},
   error::{Error, Result},
@@ -62,7 +62,7 @@ const CLIENT_ID_STEP: u64 = 0x9E37_79B9_7F4A_7C15;
 const DEFAULT_INLINE_VALUE_MAX_BYTE: usize = STRING_CHUNK_BYTES;
 /// Cancel secret of every live driver connection.
 pub(crate) type CancelMap = HashMap<u64, [u8; CANCEL_SECRET_BYTE]>;
-/// Replica progress summaries keyed by `(tenant, database, sending core)`.
+/// Replica progress summaries keyed by `(org, database, sending core)`.
 pub(crate) type PeerReplMap = HashMap<(u64, u64, u64), ReplProg>;
 /// Per-core Valkey protocol server.
 ///
@@ -83,8 +83,8 @@ pub struct ValkeyServer<
   pub(crate) cancel: Rc<RefCell<CancelMap>>,
   /// TLS acceptor of this listener, when the daemon configured one.
   tls: Option<TlsAcceptorSlot>,
-  /// Deployment default tenant used when no routing hint is present.
-  default_tenant: Option<LocalHipStr<'static>>,
+  /// Deployment default org used when no routing hint is present.
+  default_org: Option<LocalHipStr<'static>>,
   pub(crate) cpu_policy: GroupPolicy,
   /// Billing ring shared with the Infra core.
   pub(crate) usage: Option<UsageSender>,
@@ -92,8 +92,8 @@ pub struct ValkeyServer<
   pub(crate) pubsub: Rc<RefCell<PubSubHub>>,
   /// Typed cross-core fan-out targets of this worker core.
   pub(crate) mesh_peer: Rc<RefCell<MeshFanout<W>>>,
-  /// Last observed `SCRIPT FLUSH` epoch per tenant.
-  pub(crate) script_epoch: Rc<RefCell<HashMap<TenantId, u64>>>,
+  /// Last observed `SCRIPT FLUSH` epoch per org.
+  pub(crate) script_epoch: Rc<RefCell<HashMap<OrgId, u64>>>,
   /// Cross-core publish inbox of this worker core.
   pub(crate) mesh_in: Rc<RefCell<PubSubInbox<W>>>,
   /// Local wake signal of the mesh inbox.
@@ -113,7 +113,7 @@ pub struct ValkeyServer<
   pub(crate) cross_core_mesh: Rc<Cell<bool>>,
   /// Watched-key snapshot stamps.
   pub(crate) watch: Rc<RefCell<WatchStore>>,
-  /// Per-tenant inbound replication links.
+  /// Per-org inbound replication links.
   pub(crate) repl: RefCell<ReplPlane>,
   /// Outbound PSYNC streams of this core, shared with the CDC tap.
   pub(crate) outbound: Rc<RefCell<OutboundPlane>>,
@@ -130,8 +130,8 @@ pub struct ValkeyServer<
   /// overrides it with the resolved system client; a bare construction that
   /// shares one keyspace reuses the backend client.
   pub(crate) control: B,
-  /// Per-tenant Lua function registries and script caches.
-  pub(crate) lua: Rc<RefCell<HashMap<TenantId, TenantLuaState>>>,
+  /// Per-org Lua function registries and script caches.
+  pub(crate) lua: Rc<RefCell<HashMap<OrgId, OrgLuaState>>>,
   /// Standard-library prototype reused by every script execution of this core.
   pub(crate) lua_env: SharedLuaEnv,
   /// Consolidated ACL invalidation state shared with the CDC handle.
@@ -258,8 +258,8 @@ impl<B: KvClient + 'static, P: GcPd + Clone + 'static> ValkeyServer<B, NoopWake,
     version: RespVersion,
     mesh_in: PubSubInbox<W>,
   ) -> ValkeyServer<B, W, P> {
-    let default_tenant = auth
-      .default_tenant()
+    let default_org = auth
+      .default_org()
       .map(|name| LocalHipStr::from(name.to_owned()));
     let control = backend.client().clone();
     ValkeyServer {
@@ -268,7 +268,7 @@ impl<B: KvClient + 'static, P: GcPd + Clone + 'static> ValkeyServer<B, NoopWake,
       guard: Rc::new(RefCell::new(HashMap::new())),
       cancel: Rc::new(RefCell::new(HashMap::new())),
       tls: None,
-      default_tenant,
+      default_org,
       cpu_policy: GroupPolicy::default(),
       usage: None,
       pubsub: Rc::new(RefCell::new(PubSubHub::new())),
@@ -347,10 +347,10 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
   pub const fn version(&self) -> RespVersion {
     self.version
   }
-  /// Binds a deployment tenant used when no routing hint is present.
+  /// Binds a deployment org used when no routing hint is present.
   #[must_use]
-  pub fn with_default_tenant(mut self, tenant: impl Into<LocalHipStr<'static>>) -> Self {
-    self.default_tenant = Some(tenant.into());
+  pub fn with_default_org(mut self, org: impl Into<LocalHipStr<'static>>) -> Self {
+    self.default_org = Some(org.into());
     self
   }
   /// Group bindings come from the trusted administration service.
@@ -425,35 +425,35 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     self.auth.as_ref()
   }
 
-  /// Latest ACL commit TSO observed for one tenant.
+  /// Latest ACL commit TSO observed for one org.
   #[must_use]
-  pub(crate) fn acl_change_tso(&self, tenant_id: TenantId) -> Option<u64> {
-    self.acl_sync.borrow().change_tso.get(&tenant_id).copied()
+  pub(crate) fn acl_change_tso(&self, org_id: OrgId) -> Option<u64> {
+    self.acl_sync.borrow().change_tso.get(&org_id).copied()
   }
 
-  /// Advances the ACL change watermark of one tenant, ignoring older commits.
-  pub(crate) fn advance_acl_change_tso(&self, tenant_id: TenantId, tso: u64) {
+  /// Advances the ACL change watermark of one org, ignoring older commits.
+  pub(crate) fn advance_acl_change_tso(&self, org_id: OrgId, tso: u64) {
     let mut sync = self.acl_sync.borrow_mut();
-    let slot = sync.change_tso.entry(tenant_id).or_insert(0);
+    let slot = sync.change_tso.entry(org_id).or_insert(0);
     *slot = (*slot).max(tso);
   }
 
-  /// Latest ACL commit TSO observed for one user of one tenant.
+  /// Latest ACL commit TSO observed for one user of one org.
   #[must_use]
-  pub(crate) fn acl_user_change_tso(&self, tenant_id: TenantId, user_name: &str) -> Option<u64> {
+  pub(crate) fn acl_user_change_tso(&self, org_id: OrgId, user_name: &str) -> Option<u64> {
     self
       .acl_sync
       .borrow()
       .user_change_tso
-      .get(&(tenant_id, Box::from(user_name)))
+      .get(&(org_id, Box::from(user_name)))
       .copied()
   }
 
   /// Advances the ACL change watermark of one user, ignoring older commits.
-  pub(crate) fn advance_acl_user_change_tso(&self, tenant_id: TenantId, user_name: &str, tso: u64) {
+  pub(crate) fn advance_acl_user_change_tso(&self, org_id: OrgId, user_name: &str, tso: u64) {
     advance_acl_user_change_tso(
       &mut self.acl_sync.borrow_mut().user_change_tso,
-      tenant_id,
+      org_id,
       user_name,
       tso,
     );
@@ -482,7 +482,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       .as_ref()
       .map_or("default", |identity| identity.role_name.as_str());
     self.acl_log_entry(AclDeny {
-      tenant_id: session.tenant_id(),
+      org_id: session.org_id(),
       reason,
       context,
       object,
@@ -496,13 +496,13 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     self.acl_log.borrow_mut().record(deny);
   }
 
-  /// Records one rejected credential under the tenant it resolved to.
+  /// Records one rejected credential under the org it resolved to.
   ///
   /// Upstream stores the attempted user name both as the object and as the
   /// entry user, because the session never authenticated.
-  pub(crate) fn acl_log_auth_failure(&self, tenant_id: TenantId, username: &str, client_id: u64) {
+  pub(crate) fn acl_log_auth_failure(&self, org_id: OrgId, username: &str, client_id: u64) {
     self.acl_log.borrow_mut().record(AclDeny {
-      tenant_id,
+      org_id,
       reason: DenyReason::Auth,
       context: "toplevel",
       object: username.as_bytes(),
@@ -510,24 +510,24 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       client_id,
     });
   }
-  /// Deployment default tenant used when no routing hint is present.
+  /// Deployment default org used when no routing hint is present.
   #[inline]
   #[must_use]
-  pub(crate) fn default_tenant(&self) -> Option<&str> {
-    self.default_tenant.as_ref().map(LocalHipStr::as_str)
+  pub(crate) fn default_org(&self) -> Option<&str> {
+    self.default_org.as_ref().map(LocalHipStr::as_str)
   }
-  /// Kills one active connection by wire `client_id` inside `tenant_id`.
-  pub(crate) fn kill_session_by_id(&self, tenant_id: TenantId, client_id: u64) -> u64 {
-    self.active.kill_by_id(tenant_id, client_id)
+  /// Kills one active connection by wire `client_id` inside `org_id`.
+  pub(crate) fn kill_session_by_id(&self, org_id: OrgId, client_id: u64) -> u64 {
+    self.active.kill_by_id(org_id, client_id)
   }
-  /// Kills every active connection in `tenant_name` authenticated as `user`.
+  /// Kills every active connection in `org_name` authenticated as `user`.
   pub(crate) fn kill_session_by_user(
     &self,
-    tenant_name: &str,
+    org_name: &str,
     user: &str,
     skip_client_id: Option<u64>,
   ) -> u64 {
-    self.active.kill_by_user(tenant_name, user, skip_client_id)
+    self.active.kill_by_user(org_name, user, skip_client_id)
   }
   /// Compute node identifier of this listener.
   #[inline]
@@ -646,16 +646,16 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     &'a self,
     conn: &'a ValkeyConn,
     role_name: &'a str,
-    tenant_hint: Option<&'a str>,
+    org_hint: Option<&'a str>,
   ) -> EngineLoginReq<'a> {
     EngineLoginReq {
       engine: EngineKind::Valkey,
       role_name,
       database_name: conn.session.db_name.as_str(),
-      tenant_hint,
+      org_hint,
       sni_host: conn.session.sni.as_ref().map(LocalHipStr::as_str),
       is_tls: conn.session.is_tls,
-      default_tenant: self.default_tenant.as_ref().map(LocalHipStr::as_str),
+      default_org: self.default_org.as_ref().map(LocalHipStr::as_str),
     }
   }
   /// Releases the reserved slot of one closed connection.
@@ -667,7 +667,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       .borrow_mut()
       .detach_client(conn.session.client_id);
     if detached && let Some(scope) = scope {
-      self.broadcast_repl_scope(scope.tenant_id, scope.db_id);
+      self.broadcast_repl_scope(scope.org_id, scope.db_id);
     }
     conn.session.flush_usage();
     if let Some(lease) = conn.lease.take() {

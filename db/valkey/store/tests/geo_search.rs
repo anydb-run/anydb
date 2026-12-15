@@ -1,6 +1,6 @@
 use core::{cell::Cell, future::Future};
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
   Error, GeoAddCfg, GeoFrom, GeoItem, GeoSearchCfg, GeoShape, GeoSort, GeoUnit, PhysDb, SetCfg,
@@ -26,8 +26,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   })
 }
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn db() -> DatabaseId {
@@ -43,7 +43,7 @@ fn store() -> (ValkeyStore<MockTiKvClient>, MockCluster, ValkeyKeyspace) {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster.clone(), codec);
-  let store = ValkeyStore::new(client, keyspace.clone(), tenant(), db())
+  let store = ValkeyStore::new(client, keyspace.clone(), org(), db())
     .unwrap()
     .with_clock(now_ms);
   (store, cluster, keyspace)
@@ -333,6 +333,6 @@ fn geosearch_store_overwrites_and_deletes_the_destination() {
     block_on(store.geosearch_store(b"dst", b"Sicily", &empty, false)).unwrap(),
     0
   );
-  let physical = keyspace.pack(&meta_key(tenant(), phys(), b"dst"));
+  let physical = keyspace.pack(&meta_key(org(), phys(), b"dst"));
   assert!(cluster.get_value(&physical, cluster.tso_one()).is_none());
 }

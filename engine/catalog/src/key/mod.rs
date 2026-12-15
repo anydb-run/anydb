@@ -27,7 +27,7 @@ pub const SYS_META_DB: i64 = 1;
 pub const SYS_META_SCHEMA: i64 = 2;
 /// Object metadata table (`pg_class`, `pg_attribute`, index and constraint rows).
 pub const SYS_META_OBJ: i64 = 3;
-/// Reverse `(tenant, database, oid) -> object key` table.
+/// Reverse `(org, database, oid) -> object key` table.
 pub const SYS_META_OID: i64 = 4;
 /// Views, materialized views and their query descriptors.
 pub const SYS_META_VIEW: i64 = 24;
@@ -90,7 +90,7 @@ const _: () = assert!(SYS_GC_LEASE > 0 && SYS_GC_LEASE <= u16::MAX as i64);
 
 /// Background table and column statistics.
 pub const SYS_STATS: i64 = 132;
-/// Per-`(tenant, database, sequence)` auto-increment watermarks.
+/// Per-`(org, database, sequence)` auto-increment watermarks.
 pub const SYS_AUTOID: i64 = 133;
 /// Durable deferred range-destruction tasks.
 pub const SYS_GC_TASK: i64 = 134;

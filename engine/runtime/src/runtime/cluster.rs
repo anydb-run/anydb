@@ -1,7 +1,7 @@
-//! Protocol-neutral cluster runtime: keyspaces, catalog, tenants and usage.
+//! Protocol-neutral cluster runtime: keyspaces, catalog, orgs and usage.
 //!
 //! One compute node owns exactly one runtime per core. It resolves the API v2
-//! keyspace views once, then hands out the catalog, tenant store, usage ring and
+//! keyspace views once, then hands out the catalog, org store, usage ring and
 //! CDC feed handles a protocol server needs. Nothing in this module depends on a
 //! wire protocol, so the PostgreSQL, MariaDB, Oracle and Valkey front ends all
 //! build on the same assembly.
@@ -17,7 +17,7 @@ use anydb_kv::{
   ClusterBackend, GcCoordinator, GcPd, KvClient, PdClient, TiKvClient, TiKvTransport,
 };
 use anydb_net::{CancelHub, CancelPort, CancelRegistry, PID_NODE_MASK};
-use anydb_tenant::{TenantPlane, TiKvTenantStore};
+use anydb_org::{OrgPlane, TiKvOrgStore};
 use anydb_usage::{TiKvUsageStore, UsageReceiver, UsageRollup, UsageSender, channel_pair};
 use ihash::{HashSet, HashSetExt};
 
@@ -31,8 +31,8 @@ use crate::{
   error::{Error, Result},
 };
 
-/// Tenant plane bound to one core's `<prefix>_sys` control plane.
-pub type CoreTenantPlane<B = TiKvClient> = TenantPlane<TiKvTenantStore<B>, TiKvTenantStore<B>>;
+/// Org plane bound to one core's `<prefix>_sys` control plane.
+pub type CoreOrgPlane<B = TiKvClient> = OrgPlane<TiKvOrgStore<B>, TiKvOrgStore<B>>;
 
 /// Node-local cluster runtime shared by every engine front end.
 ///
@@ -184,23 +184,23 @@ impl<B: KvClient, G: GcPd, S: CdcFeedSpi> CoreClusterRuntime<B, G, S> {
     Rc::clone(&self.usage_rollup)
   }
 
-  /// TiKV-backed tenant control-plane store of `<prefix>_sys`.
+  /// TiKV-backed org control-plane store of `<prefix>_sys`.
   ///
   /// # Errors
   ///
   /// Returns a configuration failure when no control-plane backend exists.
-  pub fn sys_tenant_store(&self) -> Result<TiKvTenantStore<B>> {
-    Ok(TiKvTenantStore::new(self.keyspace.sys().clone()))
+  pub fn sys_org_store(&self) -> Result<TiKvOrgStore<B>> {
+    Ok(TiKvOrgStore::new(self.keyspace.sys().clone()))
   }
 
-  /// Opens one worker core's tenant plane over `<prefix>_sys`.
+  /// Opens one worker core's org plane over `<prefix>_sys`.
   ///
   /// # Errors
   ///
-  /// Returns a worker identity or tenant cache construction failure.
-  pub fn open_tenant_plane(&self, cap: usize, core_id: u32) -> Result<CoreTenantPlane<B>> {
-    let store = self.sys_tenant_store()?;
-    TenantPlane::with_node(
+  /// Returns a worker identity or org cache construction failure.
+  pub fn open_org_plane(&self, cap: usize, core_id: u32) -> Result<CoreOrgPlane<B>> {
+    let store = self.sys_org_store()?;
+    OrgPlane::with_node(
       cap,
       store.clone(),
       store,

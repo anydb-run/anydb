@@ -5,7 +5,7 @@ mod support;
 use std::{error, num::NonZeroU32};
 
 use anydb_base::{
-  ColId, DatabaseId, LockStrength, LockWait, SchemaId, ScopeId, SqlType, TableId, TenantId,
+  ColId, DatabaseId, LockStrength, LockWait, OrgId, SchemaId, ScopeId, SqlType, TableId,
 };
 use anydb_catalog::{ColumnMeta, ConstraintKind, ConstraintMeta};
 use anydb_expr::{BinaryOp, ExprNode};
@@ -259,7 +259,7 @@ fn subtree_width(plan: &PlanIr, id: PlanId) -> Option<usize> {
 #[test]
 fn sys_stats_decode_handles_dropped_columns_partial_analyze_and_corrupt_payload() -> TestResult {
   let mut meta = shared_table(SharedTableSpec {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(1),
     schema_id: SchemaId::new(1),
     table_id: TableId::new(42),

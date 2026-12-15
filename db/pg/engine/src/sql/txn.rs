@@ -13,7 +13,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       .cluster
       .advisory
       .release_transaction(
-        self.identity.auth.tenant_id.get(),
+        self.identity.auth.org_id.get(),
         self.identity.auth.db_id.get(),
         self.advisory_session(),
         TimeoutBudget::empty(),
@@ -210,7 +210,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let start_ts = txn.start_ts();
     for (seq, notification) in self.txn.notify_buf.pending_li().enumerate() {
       let key = notify_log_key(
-        self.identity.auth.tenant_id,
+        self.identity.auth.org_id,
         self.identity.auth.db_id,
         start_ts,
         u64::try_from(seq).unwrap_or(0),
@@ -246,7 +246,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       } else {
         pending.stage_intent_li(
           &mut txn,
-          self.identity.auth.tenant_id,
+          self.identity.auth.org_id,
           self.identity.auth.db_id,
           start_ts,
         )
@@ -330,7 +330,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       // `OR REPLACE` updates that row instead of allocating a duplicate.
       if let Some(object_id) = item.live_object_id {
         self.engine.tier2.record_routine_meta(
-          self.identity.auth.tenant_id,
+          self.identity.auth.org_id,
           self.identity.auth.db_id,
           &item.sig_text,
           item.schema_id,
@@ -356,7 +356,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       // later routine in this batch fails to register.
       registered = true;
       if let Err(err) = self.engine.tier2.register_function_sig_in(
-        self.identity.auth.tenant_id,
+        self.identity.auth.org_id,
         self.identity.auth.db_id,
         &item.text,
         &item.schema_name,
@@ -369,7 +369,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     if registered {
       self
         .engine
-        .bump_catalog_epoch(self.identity.auth.tenant_id, self.identity.auth.db_id, None);
+        .bump_catalog_epoch(self.identity.auth.org_id, self.identity.auth.db_id, None);
       self.plan.cached_catalog = None;
     }
     result
@@ -392,7 +392,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     budget: TimeoutBudget,
   ) -> Result<(), String> {
     let ctx = GinWriteCtx {
-      tenant_id: self.identity.auth.tenant_id,
+      org_id: self.identity.auth.org_id,
       db_id: self.identity.auth.db_id,
       now_ms: util::unix_now_ms(),
       budget,
@@ -647,7 +647,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let committed = self.txn.notify_buf.commit();
     self.engine.tier2.deliver_from(
       u32::try_from(self.backend_pid()).unwrap_or(0),
-      self.identity.auth.tenant_id,
+      self.identity.auth.org_id,
       self.identity.auth.db_id,
       &committed,
     );

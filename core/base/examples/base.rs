@@ -2,12 +2,12 @@
 
 use std::str::FromStr;
 
-use anydb_base::{BatchChunk, Datum, Error, KeyRange, SqlDecimal, SqlType, TenantId};
+use anydb_base::{BatchChunk, Datum, Error, KeyRange, OrgId, SqlDecimal, SqlType};
 
 fn main() -> Result<(), Error> {
-  // Tenant 0 is reserved for the system catalog.
-  let tenant = TenantId::new(7);
-  assert_eq!(tenant.get(), 7);
+  // Org 0 is reserved for the system catalog.
+  let org = OrgId::new(7);
+  assert_eq!(org.get(), 7);
 
   // Half-open [prefix, strinc(prefix)) range; an all-0xFF prefix is unbounded.
   let range = KeyRange::prefix_range(b"user:");

@@ -38,7 +38,7 @@ const GC_MIN_INTERVAL_US: u64 = 1_000_000;
 /// this loop arms after a wake covers exactly that edge.
 pub(crate) const GC_GRACE_WINDOW: Duration = Duration::from_millis(3_000);
 
-/// Spawns the background store GC drain of every active tenant and database.
+/// Spawns the background store GC drain of every active org and database.
 pub(super) fn spawn_store_gc(
   runtime: &ValkeyRuntime,
   batch: usize,
@@ -99,6 +99,6 @@ async fn drain_once(server: &ValkeyServer, batch: usize, last_drain_us: &mut u64
   let _ = server.sync_local_read_barrier().await;
   let failed = server.drain_all_gc(batch).await;
   if failed > 0 {
-    log::warn!("valkey store GC failed for {failed} tenant/database pairs");
+    log::warn!("valkey store GC failed for {failed} org/database pairs");
   }
 }

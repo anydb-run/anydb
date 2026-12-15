@@ -30,11 +30,11 @@ fn hash_partition_children_get_distinct_constraint_oid() -> TestResult {
         .await,
     )?;
     let dir = engine.probe().dir.borrow();
-    let tenant = dir.tenant("anydb").expect("tenant");
-    let db = dir.database(tenant, "anydb").expect("database");
+    let org = dir.org("anydb").expect("org");
+    let db = dir.database(org, "anydb").expect("database");
     let mut oid_li = Vec::new();
     for name in ["parts", "parts_p0", "parts_p1", "parts_p2", "parts_p3"] {
-      let entry = dir.table(tenant, db, name).expect("partition relation");
+      let entry = dir.table(org, db, name).expect("partition relation");
       assert!(
         !entry.meta.constraint_li.is_empty(),
         "{name} must inherit the parent constraints"
@@ -77,10 +77,10 @@ fn attach_partition_gives_the_child_a_fresh_constraint_oid() -> TestResult {
     )?;
     let child_before = {
       let dir = engine.probe().dir.borrow();
-      let tenant = dir.tenant("anydb").expect("tenant");
-      let db = dir.database(tenant, "anydb").expect("database");
+      let org = dir.org("anydb").expect("org");
+      let db = dir.database(org, "anydb").expect("database");
       dir
-        .table(tenant, db, "child")
+        .table(org, db, "child")
         .map(|entry| entry.meta.constraint_li.clone())
         .expect("child")
     };
@@ -90,10 +90,10 @@ fn attach_partition_gives_the_child_a_fresh_constraint_oid() -> TestResult {
         .await,
     )?;
     let dir = engine.probe().dir.borrow();
-    let tenant = dir.tenant("anydb").expect("tenant");
-    let db = dir.database(tenant, "anydb").expect("database");
+    let org = dir.org("anydb").expect("org");
+    let db = dir.database(org, "anydb").expect("database");
     let parent_oid_li: HashSet<u32> = dir
-      .table(tenant, db, "parent")
+      .table(org, db, "parent")
       .expect("parent")
       .meta
       .constraint_li
@@ -101,7 +101,7 @@ fn attach_partition_gives_the_child_a_fresh_constraint_oid() -> TestResult {
       .map(|constraint| constraint.pg_oid.get())
       .collect();
     let child_oid_li: HashSet<u32> = dir
-      .table(tenant, db, "child")
+      .table(org, db, "child")
       .expect("child")
       .meta
       .constraint_li

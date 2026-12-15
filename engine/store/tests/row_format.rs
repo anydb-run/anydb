@@ -3,7 +3,7 @@
 use std::error;
 
 use anydb_base::{
-  ColId, DatabaseId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId, TierPolicy,
+  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta, obj_key};
 use anydb_store::{decode_row, encode_row, encode_row_checked};
@@ -17,7 +17,7 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 
 fn table_meta(scope: Option<u64>) -> TableMeta {
   TableMeta {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(2),
     schema_id: SchemaId::new(3),
     table_id: TableId::new(4),

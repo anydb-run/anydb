@@ -10,8 +10,8 @@ use std::time::Instant;
 
 use anydb_base::{TimeoutBudget, cas_backoff_wait};
 use anydb_catalog::{
-  autoid_db_end, autoid_db_prefix, autoid_key, autoid_table_end, autoid_table_prefix,
-  autoid_tenant_end, autoid_tenant_prefix, commit_mutation_li_at, is_cas_conflict,
+  autoid_db_end, autoid_db_prefix, autoid_key, autoid_org_end, autoid_org_prefix, autoid_table_end,
+  autoid_table_prefix, commit_mutation_li_at, is_cas_conflict,
 };
 use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
@@ -23,7 +23,7 @@ use crate::{
 
 /// Conditional-update attempts before a watermark conflict is reported.
 const MAX_CAS_ROUND: u32 = 16;
-/// Rows deleted by one tenant or database purge transaction.
+/// Rows deleted by one org or database purge transaction.
 const PURGE_SCAN_LIMIT: u32 = 256;
 /// Metrics label of an internal auto-increment request.
 const REQUEST_SOURCE: &str = "internal_autoid";
@@ -114,23 +114,20 @@ pub trait AutoIdStore {
   /// Drops every column watermark of one logical table.
   fn remove_table(
     &self,
-    tenant_id: u64,
+    org_id: u64,
     db_id: u64,
     table_id: u64,
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<()>> + '_;
 
-  /// Drops every sequence watermark of one tenant.
-  fn remove_tenant(
-    &self,
-    tenant_id: u64,
-    budget: TimeoutBudget,
-  ) -> impl Future<Output = Result<()>> + '_;
+  /// Drops every sequence watermark of one org.
+  fn remove_org(&self, org_id: u64, budget: TimeoutBudget)
+  -> impl Future<Output = Result<()>> + '_;
 
-  /// Drops every sequence watermark of one `(tenant, database)` pair.
+  /// Drops every sequence watermark of one `(org, database)` pair.
   fn remove_db(
     &self,
-    tenant_id: u64,
+    org_id: u64,
     db_id: u64,
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<()>> + '_;
@@ -251,7 +248,7 @@ impl<C: KvClient> AutoIdStore for TiKvAutoIdStore<C> {
       count: req.min_count,
     })?;
     let raw_key = autoid_key(
-      req.key.tenant_id,
+      req.key.org_id,
       req.key.db_id,
       req.key.kind,
       req.key.object_id,
@@ -306,13 +303,7 @@ impl<C: KvClient> AutoIdStore for TiKvAutoIdStore<C> {
     if min_next_val > type_max {
       return Err(AutoIdErr::Overflow { max: type_max });
     }
-    let raw_key = autoid_key(
-      key.tenant_id,
-      key.db_id,
-      key.kind,
-      key.object_id,
-      key.sub_id,
-    );
+    let raw_key = autoid_key(key.org_id, key.db_id, key.kind, key.object_id, key.sub_id);
     for attempt in 0..MAX_CAS_ROUND {
       check_budget(&budget)?;
       let start_ts = self.client.tso().await?;
@@ -368,13 +359,7 @@ impl<C: KvClient> AutoIdStore for TiKvAutoIdStore<C> {
       return Err(AutoIdErr::Overflow { max: type_max });
     }
     let next = next_val.max(0);
-    let raw_key = autoid_key(
-      key.tenant_id,
-      key.db_id,
-      key.kind,
-      key.object_id,
-      key.sub_id,
-    );
+    let raw_key = autoid_key(key.org_id, key.db_id, key.kind, key.object_id, key.sub_id);
     for attempt in 0..MAX_CAS_ROUND {
       check_budget(&budget)?;
       let start_ts = self.client.tso().await?;
@@ -403,13 +388,7 @@ impl<C: KvClient> AutoIdStore for TiKvAutoIdStore<C> {
   }
 
   async fn remove(&self, key: AutoIdKey, budget: TimeoutBudget) -> Result<()> {
-    let raw_key = autoid_key(
-      key.tenant_id,
-      key.db_id,
-      key.kind,
-      key.object_id,
-      key.sub_id,
-    );
+    let raw_key = autoid_key(key.org_id, key.db_id, key.kind, key.object_id, key.sub_id);
     for attempt in 0..MAX_CAS_ROUND {
       check_budget(&budget)?;
       let start_ts = self.client.tso().await?;
@@ -437,35 +416,31 @@ impl<C: KvClient> AutoIdStore for TiKvAutoIdStore<C> {
 
   async fn remove_table(
     &self,
-    tenant_id: u64,
+    org_id: u64,
     db_id: u64,
     table_id: u64,
     budget: TimeoutBudget,
   ) -> Result<()> {
     self
       .purge_range(
-        autoid_table_prefix(tenant_id, db_id, table_id),
-        autoid_table_end(tenant_id, db_id, table_id),
+        autoid_table_prefix(org_id, db_id, table_id),
+        autoid_table_end(org_id, db_id, table_id),
         budget,
       )
       .await
   }
 
-  async fn remove_tenant(&self, tenant_id: u64, budget: TimeoutBudget) -> Result<()> {
+  async fn remove_org(&self, org_id: u64, budget: TimeoutBudget) -> Result<()> {
     self
-      .purge_range(
-        autoid_tenant_prefix(tenant_id),
-        autoid_tenant_end(tenant_id),
-        budget,
-      )
+      .purge_range(autoid_org_prefix(org_id), autoid_org_end(org_id), budget)
       .await
   }
 
-  async fn remove_db(&self, tenant_id: u64, db_id: u64, budget: TimeoutBudget) -> Result<()> {
+  async fn remove_db(&self, org_id: u64, db_id: u64, budget: TimeoutBudget) -> Result<()> {
     self
       .purge_range(
-        autoid_db_prefix(tenant_id, db_id),
-        autoid_db_end(tenant_id, db_id),
+        autoid_db_prefix(org_id, db_id),
+        autoid_db_end(org_id, db_id),
         budget,
       )
       .await

@@ -1,4 +1,4 @@
-//! Infra-core usage rollup over hourly, daily and cross-engine tenant buckets.
+//! Infra-core usage rollup over hourly, daily and cross-engine org buckets.
 //!
 //! Pending (not yet persisted) deltas and the bounded observation windows are
 //! separate containers: a flush drains only the pending deltas, so a scrape or
@@ -13,7 +13,7 @@
 
 use core::hash::Hash;
 
-use anydb_base::{BoundedLru, DatabaseId, EngineKind, RoleId, TenantId, TenantScope, UsageSlice};
+use anydb_base::{BoundedLru, DatabaseId, EngineKind, OrgId, OrgScope, RoleId, UsageSlice};
 use anydb_tuple::KeyBuf;
 use ihash::{HashMap, HashMapExt};
 
@@ -25,7 +25,7 @@ use crate::{
   error::{Error, Result},
   key::{
     SYS_USAGE_ENGINE_DAILY, SYS_USAGE_ENGINE_HOURLY, active_bucket_key, engine_daily_key,
-    engine_hourly_key, tenant_daily_key, tenant_hourly_key,
+    engine_hourly_key, org_daily_key, org_hourly_key,
   },
 };
 
@@ -33,9 +33,9 @@ use crate::{
 pub const DEFAULT_USAGE_CAP: usize = 65_536;
 /// Largest capacity the shared bounded LRU slot index can address.
 const MAX_LRU_CAP: usize = u32::MAX as usize;
-/// Tenant totals keep four times the detail budget so a full detail map never
-/// drops the tenant-level bill.
-const TENANT_CAP_FACTOR: usize = 4;
+/// Org totals keep four times the detail budget so a full detail map never
+/// drops the org-level bill.
+const ORG_CAP_FACTOR: usize = 4;
 /// Pending maps flush once they reach half of their capacity.
 const HIGH_WATER_NUM: usize = 1;
 /// High-water denominator paired with [`HIGH_WATER_NUM`].
@@ -66,36 +66,36 @@ impl Default for UsageRollupCfg {
 }
 
 type EngineMap = HashMap<(UsageKey, u64), UsageCounter>;
-/// `(tenant, bucket, node) -> total`, aggregated across engine, database and role.
-type TenantMap = HashMap<(u64, u64, u64), UsageTotal>;
+/// `(org, bucket, node) -> total`, aggregated across engine, database and role.
+type OrgMap = HashMap<(u64, u64, u64), UsageTotal>;
 type CounterLru<K> = BoundedLru<K, UsageCounter>;
-/// Tenant hourly totals kept in step with the pending hourly map.
-type TenantTotalMap = HashMap<u64, UsageCounter>;
+/// Org hourly totals kept in step with the pending hourly map.
+type OrgTotalMap = HashMap<u64, UsageCounter>;
 /// Identity of one non-billable internal counter.
 type InternalKey = (EngineKind, u64);
 
-/// One pending tenant total bucket identity.
-struct TenantBucket {
-  tenant_id: u64,
+/// One pending org total bucket identity.
+struct OrgBucket {
+  org_id: u64,
   bucket: u64,
   node_id: u64,
   window_start_ms: u64,
 }
 
-/// Admission-controlled view of one pending tenant map.
-struct TenantPending<'a> {
-  map: &'a mut TenantMap,
-  total: Option<&'a mut TenantTotalMap>,
+/// Admission-controlled view of one pending org map.
+struct OrgPending<'a> {
+  map: &'a mut OrgMap,
+  total: Option<&'a mut OrgTotalMap>,
   dropped: &'a mut u64,
   cap: usize,
 }
 
-impl TenantPending<'_> {
+impl OrgPending<'_> {
   /// Merges one counter, refusing a new key past the ceiling.
-  fn merge(&mut self, bucket: TenantBucket, counter: UsageCounter) {
-    let key = (bucket.tenant_id, bucket.bucket, bucket.node_id);
+  fn merge(&mut self, bucket: OrgBucket, counter: UsageCounter) {
+    let key = (bucket.org_id, bucket.bucket, bucket.node_id);
     let total = UsageTotal::from_counter(
-      bucket.tenant_id,
+      bucket.org_id,
       bucket.node_id,
       bucket.window_start_ms,
       counter,
@@ -111,7 +111,7 @@ impl TenantPending<'_> {
       }
     }
     if let Some(total_li) = self.total.as_mut() {
-      total_li.entry(bucket.tenant_id).or_default().merge(counter);
+      total_li.entry(bucket.org_id).or_default().merge(counter);
     }
   }
 }
@@ -122,13 +122,13 @@ pub struct UsageRollup {
   pub(crate) hourly_pending: EngineMap,
   /// Pending engine-local daily buckets keyed by `(key, bucket_day)`.
   pub(crate) daily_pending: EngineMap,
-  /// Pending tenant hourly totals keyed by `(tenant, bucket, node)`.
-  pub(crate) tenant_hourly_pending: TenantMap,
-  /// Pending tenant daily totals keyed by `(tenant, bucket, node)`.
-  pub(crate) tenant_daily_pending: TenantMap,
-  /// Hourly tenant sum kept in step with `tenant_hourly_pending`.
-  tenant_hourly_total: TenantTotalMap,
-  /// `(tenant, bucket_hour)` pairs already announced to the activity directory.
+  /// Pending org hourly totals keyed by `(org, bucket, node)`.
+  pub(crate) org_hourly_pending: OrgMap,
+  /// Pending org daily totals keyed by `(org, bucket, node)`.
+  pub(crate) org_daily_pending: OrgMap,
+  /// Hourly org sum kept in step with `org_hourly_pending`.
+  org_hourly_total: OrgTotalMap,
+  /// `(org, bucket_hour)` pairs already announced to the activity directory.
   active_seen: BoundedLru<(u64, u64), ()>,
   /// New activity markers not yet persisted.
   active_pending: HashMap<(u64, u64), ()>,
@@ -154,9 +154,9 @@ impl UsageRollup {
     Self {
       hourly_pending: HashMap::new(),
       daily_pending: HashMap::new(),
-      tenant_hourly_pending: HashMap::new(),
-      tenant_daily_pending: HashMap::new(),
-      tenant_hourly_total: HashMap::new(),
+      org_hourly_pending: HashMap::new(),
+      org_daily_pending: HashMap::new(),
+      org_hourly_total: HashMap::new(),
       active_seen: reclaimed(DEFAULT_USAGE_CAP),
       active_pending: HashMap::new(),
       realtime: reclaimed(DEFAULT_USAGE_CAP),
@@ -192,9 +192,9 @@ impl UsageRollup {
     Ok(Self {
       hourly_pending: HashMap::new(),
       daily_pending: HashMap::new(),
-      tenant_hourly_pending: HashMap::new(),
-      tenant_daily_pending: HashMap::new(),
-      tenant_hourly_total: HashMap::new(),
+      org_hourly_pending: HashMap::new(),
+      org_daily_pending: HashMap::new(),
+      org_hourly_total: HashMap::new(),
       active_seen: bounded(cfg.max_pending_bucket)?,
       active_pending: HashMap::new(),
       realtime: bounded(cfg.realtime_cap)?,
@@ -209,7 +209,7 @@ impl UsageRollup {
   /// Folds one usage slice into every pending bucket it contributes to.
   ///
   /// Returns `false` when the slice is empty, names no protocol engine, or is
-  /// non-billable (system tenant or flagged internal), which only updates the
+  /// non-billable (system org or flagged internal), which only updates the
   /// bounded internal observation.
   pub fn ingest(&mut self, slice: UsageSlice) -> bool {
     if slice.is_zero() {
@@ -219,7 +219,7 @@ impl UsageRollup {
       return false;
     };
     let counter = UsageCounter::from_slice(&slice);
-    let Ok(scope) = TenantScope::from_raw(slice.tenant_id) else {
+    let Ok(scope) = OrgScope::from_raw(slice.org_id) else {
       return false;
     };
     if scope.is_system() || slice.is_internal() {
@@ -228,7 +228,7 @@ impl UsageRollup {
     }
     let bucket_hour = BucketKind::Hourly.window_id(slice.window_start_ms);
     let bucket_day = BucketKind::Daily.window_id(slice.window_start_ms);
-    self.announce_active(key.tenant_id, bucket_hour);
+    self.announce_active(key.org_id, bucket_hour);
     merge_engine(
       &mut self.hourly_pending,
       &mut self.dropped_pending_cnt,
@@ -243,33 +243,33 @@ impl UsageRollup {
       (key, bucket_day),
       counter,
     );
-    // The tenant total budget is wider than the detail budget, so a saturated
-    // detail map never drops the tenant-level bill.
-    let cap = self.tenant_cap();
-    let mut hourly_pending = TenantPending {
-      map: &mut self.tenant_hourly_pending,
-      total: Some(&mut self.tenant_hourly_total),
+    // The org total budget is wider than the detail budget, so a saturated
+    // detail map never drops the org-level bill.
+    let cap = self.org_cap();
+    let mut hourly_pending = OrgPending {
+      map: &mut self.org_hourly_pending,
+      total: Some(&mut self.org_hourly_total),
       dropped: &mut self.dropped_pending_cnt,
       cap,
     };
     hourly_pending.merge(
-      TenantBucket {
-        tenant_id: key.tenant_id,
+      OrgBucket {
+        org_id: key.org_id,
         bucket: bucket_hour,
         node_id: key.node_id,
         window_start_ms: bucket_hour.saturating_mul(HOUR_MS),
       },
       counter,
     );
-    let mut daily_pending = TenantPending {
-      map: &mut self.tenant_daily_pending,
+    let mut daily_pending = OrgPending {
+      map: &mut self.org_daily_pending,
       total: None,
       dropped: &mut self.dropped_pending_cnt,
       cap,
     };
     daily_pending.merge(
-      TenantBucket {
-        tenant_id: key.tenant_id,
+      OrgBucket {
+        org_id: key.org_id,
         bucket: bucket_day,
         node_id: key.node_id,
         window_start_ms: bucket_day.saturating_mul(DAY_MS),
@@ -282,28 +282,28 @@ impl UsageRollup {
     true
   }
 
-  /// Records one tenant-hour in the activity directory at most once.
+  /// Records one org-hour in the activity directory at most once.
   ///
   /// A marker is remembered as announced only after it entered
-  /// `active_pending`. Marking a refused marker would lose that tenant
+  /// `active_pending`. Marking a refused marker would lose that org
   /// permanently, because no later slice would ever queue it again.
-  fn announce_active(&mut self, tenant_id: u64, bucket_hour: u64) {
-    let key = (tenant_id, bucket_hour);
+  fn announce_active(&mut self, org_id: u64, bucket_hour: u64) {
+    let key = (org_id, bucket_hour);
     if self.active_seen.update(&key, |_| {}) {
       return;
     }
-    if self.active_pending.len() >= self.tenant_cap() {
+    if self.active_pending.len() >= self.org_cap() {
       return;
     }
     self.active_pending.insert(key, ());
     self.active_seen.insert(key, ());
   }
 
-  /// Capacity of the tenant total maps.
-  fn tenant_cap(&self) -> usize {
+  /// Capacity of the org total maps.
+  fn org_cap(&self) -> usize {
     self
       .max_pending_bucket
-      .saturating_mul(TENANT_CAP_FACTOR)
+      .saturating_mul(ORG_CAP_FACTOR)
       .min(MAX_LRU_CAP - 1)
   }
 
@@ -329,13 +329,13 @@ impl UsageRollup {
   }
 
   /// Total hourly counters across every engine, database, role and node of one
-  /// tenant.
+  /// org.
   ///
   /// Counters are commutative, so the result never depends on map iteration
   /// order and never picks an arbitrary node or window of a merged row.
   #[must_use]
-  pub fn tenant_total(&self, tenant_id: u64) -> Option<UsageCounter> {
-    self.tenant_hourly_total.get(&tenant_id).copied()
+  pub fn org_total(&self, org_id: u64) -> Option<UsageCounter> {
+    self.org_hourly_total.get(&org_id).copied()
   }
 
   /// Number of engine-local hourly buckets.
@@ -365,8 +365,8 @@ impl UsageRollup {
   pub fn is_empty(&self) -> bool {
     self.hourly_pending.is_empty()
       && self.daily_pending.is_empty()
-      && self.tenant_hourly_pending.is_empty()
-      && self.tenant_daily_pending.is_empty()
+      && self.org_hourly_pending.is_empty()
+      && self.org_daily_pending.is_empty()
       && self.active_pending.is_empty()
   }
 
@@ -377,11 +377,11 @@ impl UsageRollup {
   #[must_use]
   pub fn pending_high_water(&self) -> bool {
     let detail = self.max_pending_bucket;
-    let total = self.tenant_cap();
+    let total = self.org_cap();
     at_high_water(self.hourly_pending.len(), detail)
       || at_high_water(self.daily_pending.len(), detail)
-      || at_high_water(self.tenant_hourly_pending.len(), total)
-      || at_high_water(self.tenant_daily_pending.len(), total)
+      || at_high_water(self.org_hourly_pending.len(), total)
+      || at_high_water(self.org_daily_pending.len(), total)
       || at_high_water(self.active_pending.len(), detail)
   }
 
@@ -400,9 +400,9 @@ impl UsageRollup {
     self
       .daily_pending
       .retain(|(_, bucket), _| *bucket >= min_day);
-    prune_tenant_map(&mut self.tenant_hourly_pending, min_hour);
-    prune_tenant_map(&mut self.tenant_daily_pending, min_day);
-    rebuild_tenant_total(&self.tenant_hourly_pending, &mut self.tenant_hourly_total);
+    prune_org_map(&mut self.org_hourly_pending, min_hour);
+    prune_org_map(&mut self.org_daily_pending, min_day);
+    rebuild_org_total(&self.org_hourly_pending, &mut self.org_hourly_total);
     let _ = self
       .recent_hourly
       .remove_where(|(_, bucket), _| *bucket < min_hour);
@@ -441,8 +441,8 @@ impl UsageRollup {
         out.push(UsageTarget::Engine(engine));
       }
     }
-    if !self.tenant_hourly_pending.is_empty()
-      || !self.tenant_daily_pending.is_empty()
+    if !self.org_hourly_pending.is_empty()
+      || !self.org_daily_pending.is_empty()
       || !self.active_pending.is_empty()
     {
       out.push(UsageTarget::Sys);
@@ -468,8 +468,8 @@ impl UsageRollup {
         }
       }
       UsageTarget::Sys => {
-        push_tenant_row_li(&mut row_li, &self.tenant_hourly_pending, true);
-        push_tenant_row_li(&mut row_li, &self.tenant_daily_pending, false);
+        push_org_row_li(&mut row_li, &self.org_hourly_pending, true);
+        push_org_row_li(&mut row_li, &self.org_daily_pending, false);
         push_active_row_li(&mut row_li, &self.active_pending);
       }
     }
@@ -501,8 +501,8 @@ impl UsageRollup {
         .push(engine_row(key, bucket, *counter, false));
     }
     let mut sys_li = Vec::new();
-    push_tenant_row_li(&mut sys_li, &self.tenant_hourly_pending, true);
-    push_tenant_row_li(&mut sys_li, &self.tenant_daily_pending, false);
+    push_org_row_li(&mut sys_li, &self.org_hourly_pending, true);
+    push_org_row_li(&mut sys_li, &self.org_daily_pending, false);
     push_active_row_li(&mut sys_li, &self.active_pending);
     let mut out = Vec::with_capacity(batch_map.len() + 1);
     for engine in EngineKind::ALL {
@@ -530,9 +530,9 @@ impl UsageRollup {
           .retain(|(key, _), _| key.engine != engine);
       }
       UsageTarget::Sys => {
-        self.tenant_hourly_pending.clear();
-        self.tenant_daily_pending.clear();
-        self.tenant_hourly_total.clear();
+        self.org_hourly_pending.clear();
+        self.org_daily_pending.clear();
+        self.org_hourly_total.clear();
         self.active_pending.clear();
         self.active_pending.shrink_to_fit();
       }
@@ -540,8 +540,8 @@ impl UsageRollup {
     shrink_pending(
       &mut self.hourly_pending,
       &mut self.daily_pending,
-      &mut self.tenant_hourly_pending,
-      &mut self.tenant_daily_pending,
+      &mut self.org_hourly_pending,
+      &mut self.org_daily_pending,
     );
   }
 
@@ -556,15 +556,15 @@ impl UsageRollup {
   pub fn clear(&mut self) {
     self.hourly_pending.clear();
     self.daily_pending.clear();
-    self.tenant_hourly_pending.clear();
-    self.tenant_daily_pending.clear();
-    self.tenant_hourly_total.clear();
+    self.org_hourly_pending.clear();
+    self.org_daily_pending.clear();
+    self.org_hourly_total.clear();
     self.active_pending.clear();
     shrink_pending(
       &mut self.hourly_pending,
       &mut self.daily_pending,
-      &mut self.tenant_hourly_pending,
-      &mut self.tenant_daily_pending,
+      &mut self.org_hourly_pending,
+      &mut self.org_daily_pending,
     );
     self.active_pending.shrink_to_fit();
   }
@@ -606,13 +606,13 @@ impl UsageRollup {
   }
 }
 
-/// Emits the rows of one tenant total map.
-fn push_tenant_row_li(row_li: &mut Vec<UsageRow>, map: &TenantMap, hourly: bool) {
-  for (&(tenant_id, bucket, node_id), total) in map {
+/// Emits the rows of one org total map.
+fn push_org_row_li(row_li: &mut Vec<UsageRow>, map: &OrgMap, hourly: bool) {
+  for (&(org_id, bucket, node_id), total) in map {
     let key = if hourly {
-      tenant_hourly_key(tenant_id, bucket, node_id)
+      org_hourly_key(org_id, bucket, node_id)
     } else {
-      tenant_daily_key(tenant_id, bucket, node_id)
+      org_daily_key(org_id, bucket, node_id)
     };
     row_li.push(UsageRow {
       target: UsageTarget::Sys,
@@ -624,17 +624,17 @@ fn push_tenant_row_li(row_li: &mut Vec<UsageRow>, map: &TenantMap, hourly: bool)
 
 /// Emits the activity directory rows of one pending set.
 fn push_active_row_li(row_li: &mut Vec<UsageRow>, map: &HashMap<(u64, u64), ()>) {
-  for &(tenant_id, bucket) in map.keys() {
+  for &(org_id, bucket) in map.keys() {
     row_li.push(UsageRow {
       target: UsageTarget::Sys,
-      key: active_bucket_key(tenant_id, bucket),
+      key: active_bucket_key(org_id, bucket),
       value: KeyBuf::new(),
     });
   }
 }
 
-/// Drops tenant buckets below one resolution.
-fn prune_tenant_map(map: &mut TenantMap, min_bucket: u64) {
+/// Drops org buckets below one resolution.
+fn prune_org_map(map: &mut OrgMap, min_bucket: u64) {
   map.retain(|(_, bucket, _), _| *bucket >= min_bucket);
 }
 
@@ -648,7 +648,7 @@ fn engine_row(key: UsageKey, bucket: u64, counter: UsageCounter, hourly: bool) -
   let mut slice = UsageSlice::new(
     key.engine,
     key.node_id,
-    TenantId::new(key.tenant_id),
+    OrgId::new(key.org_id),
     DatabaseId::new(key.db_id),
     RoleId::new(key.role_id),
   );
@@ -676,8 +676,8 @@ fn at_high_water(len: usize, cap: usize) -> bool {
 fn shrink_pending(
   hourly: &mut EngineMap,
   daily: &mut EngineMap,
-  tenant_hourly: &mut TenantMap,
-  tenant_daily: &mut TenantMap,
+  org_hourly: &mut OrgMap,
+  org_daily: &mut OrgMap,
 ) {
   if hourly.is_empty() {
     hourly.shrink_to_fit();
@@ -685,11 +685,11 @@ fn shrink_pending(
   if daily.is_empty() {
     daily.shrink_to_fit();
   }
-  if tenant_hourly.is_empty() {
-    tenant_hourly.shrink_to_fit();
+  if org_hourly.is_empty() {
+    org_hourly.shrink_to_fit();
   }
-  if tenant_daily.is_empty() {
-    tenant_daily.shrink_to_fit();
+  if org_daily.is_empty() {
+    org_daily.shrink_to_fit();
   }
 }
 
@@ -735,11 +735,11 @@ where
   BoundedLru::with_reclaim(cap).map_err(|_| Error::Capacity { cap })
 }
 
-/// Rebuilds the incremental tenant hourly sum after a prune.
-fn rebuild_tenant_total(pending: &TenantMap, total: &mut TenantTotalMap) {
+/// Rebuilds the incremental org hourly sum after a prune.
+fn rebuild_org_total(pending: &OrgMap, total: &mut OrgTotalMap) {
   total.clear();
-  for (&(tenant_id, ..), row) in pending {
-    total.entry(tenant_id).or_default().merge(row.counter());
+  for (&(org_id, ..), row) in pending {
+    total.entry(org_id).or_default().merge(row.counter());
   }
 }
 

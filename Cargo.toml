@@ -45,7 +45,7 @@ members = [
   "app/srv",
   "app/cli",
   "net",
-  "engine/tenant",
+  "engine/org",
   "engine/usage",
   "engine/cdc",
   "engine/runtime",
@@ -114,7 +114,7 @@ version = "0.1.0"
 
 [workspace.dependencies.anydb_base]
 path = "core/base"
-version = "0.1.3"
+version = "0.1.4"
 
 [workspace.dependencies.anydb_fts_core]
 path = "core/fts"
@@ -122,11 +122,11 @@ version = "0.1.2"
 
 [workspace.dependencies.anydb_engine_spi]
 path = "engine/spi"
-version = "0.1.1"
+version = "0.1.2"
 
 [workspace.dependencies.anydb_sql_dialect]
 path = "sql/dialect"
-version = "0.1.1"
+version = "0.1.2"
 
 [workspace.dependencies.anydb_tuple]
 path = "core/tuple"
@@ -134,7 +134,7 @@ version = "0.1.1"
 
 [workspace.dependencies.anydb_expr]
 path = "core/expr"
-version = "0.1.1"
+version = "0.1.2"
 
 [workspace.dependencies.anydb_frame]
 path = "core/frame"
@@ -142,15 +142,15 @@ version = "0.1.1"
 
 [workspace.dependencies.anydb_kv_proto]
 path = "kv/proto"
-version = "0.1.1"
+version = "0.1.2"
 
 [workspace.dependencies.anydb_grpc]
 path = "kv/grpc"
-version = "0.1.2"
+version = "0.1.3"
 
 [workspace.dependencies.anydb_kv]
 path = "kv/tikv"
-version = "0.1.2"
+version = "0.1.3"
 
 [workspace.dependencies.anydb_copr]
 path = "kv/copr"
@@ -158,124 +158,124 @@ version = "0.1.0"
 
 [workspace.dependencies.anydb_pg_proto]
 path = "db/pg/proto"
-version = "0.1.2"
+version = "0.1.3"
 
 [workspace.dependencies.anydb_pg_net]
 path = "db/pg/net"
-version = "0.1.2"
+version = "0.1.3"
 
 [workspace.dependencies.anydb_pg_engine]
 path = "db/pg/engine"
-version = "0.1.0"
+version = "0.1.1"
 
 [workspace.dependencies.anydb_pg_repl]
 path = "db/pg/repl"
-version = "0.1.0"
+version = "0.1.1"
 
 [workspace.dependencies.anydb_pg_server]
 path = "db/pg/server"
-version = "0.1.0"
+version = "0.1.1"
 
 [workspace.dependencies.anydb_pg_err]
 path = "db/pg/err"
-version = "0.1.0"
+version = "0.1.1"
 
 [workspace.dependencies.anydb_parser]
 path = "db/pg/parser"
-version = "0.1.1"
+version = "0.1.2"
 
 [workspace.dependencies.anydb_catalog]
 path = "engine/catalog"
-version = "0.1.1"
+version = "0.1.2"
 
 [workspace.dependencies.anydb_autoid]
 path = "engine/autoid"
-version = "0.1.1"
+version = "0.1.2"
 
 [workspace.dependencies.anydb_plan]
 path = "sql/plan"
-version = "0.1.0"
+version = "0.1.1"
 
 [workspace.dependencies.anydb_index]
 path = "engine/index"
-version = "0.1.1"
+version = "0.1.2"
 
 [workspace.dependencies.anydb_gen]
 path = "sql/gen"
-version = "0.1.0"
+version = "0.1.1"
 
 [workspace.dependencies.anydb_pg_binder]
 path = "db/pg/binder"
-version = "0.1.0"
+version = "0.1.1"
 
 [workspace.dependencies.anydb_pg_gen]
 path = "db/pg/deparse"
-version = "0.1.0"
+version = "0.1.1"
 
 [workspace.dependencies.anydb_sysview]
 path = "db/pg/sysview"
-version = "0.1.0"
+version = "0.1.1"
 
 [workspace.dependencies.anydb_store]
 path = "engine/store"
-version = "0.1.1"
+version = "0.1.2"
 default-features = false
 
 [workspace.dependencies.anydb_ddl]
 path = "engine/ddl"
-version = "0.1.1"
+version = "0.1.2"
 
 [workspace.dependencies.anydb_partition]
 path = "engine/partition"
-version = "0.1.1"
+version = "0.1.2"
 
 [workspace.dependencies.anydb_fts]
 path = "engine/fts"
-version = "0.1.1"
+version = "0.1.2"
 
 [workspace.dependencies.anydb_exec]
 path = "sql/exec"
-version = "0.1.0"
+version = "0.1.1"
 
 [workspace.dependencies.anydb_plpgsql]
 path = "db/pg/plpgsql"
-version = "0.1.1"
+version = "0.1.2"
 
 [workspace.dependencies.anydb_trigger]
 path = "sql/trigger"
-version = "0.1.0"
+version = "0.1.1"
 
 [workspace.dependencies.anydb_plugin_spi]
 path = "plugin/spi"
-version = "0.1.2"
+version = "0.1.3"
 
 [workspace.dependencies.anydb_pg_abi]
 path = "plugin/pg_abi"
-version = "0.1.2"
+version = "0.1.3"
 
 [workspace.dependencies.anydb_plugin]
 path = "plugin/builtin"
-version = "0.1.1"
+version = "0.1.2"
 
 [workspace.dependencies.anydb_net]
 path = "net"
-version = "0.1.3"
+version = "0.1.4"
 
-[workspace.dependencies.anydb_tenant]
-path = "engine/tenant"
-version = "0.1.1"
+[workspace.dependencies.anydb_org]
+path = "engine/org"
+version = "0.1.2"
 
 [workspace.dependencies.anydb_usage]
 path = "engine/usage"
-version = "0.1.0"
+version = "0.1.1"
 
 [workspace.dependencies.anydb_cdc]
 path = "engine/cdc"
-version = "0.1.1"
+version = "0.1.2"
 
 [workspace.dependencies.anydb_runtime]
 path = "engine/runtime"
-version = "0.1.0"
+version = "0.1.1"
 
 [workspace.dependencies.anydb_kv_mock]
 path = "dev/kv_mock"
@@ -287,11 +287,11 @@ version = "0.1.0"
 
 [workspace.dependencies.anydb_sql_ir]
 path = "sql/ir"
-version = "0.1.1"
+version = "0.1.2"
 
 [workspace.dependencies.anydb_sql_vm]
 path = "sql/vm"
-version = "0.1.1"
+version = "0.1.2"
 
 [workspace.dependencies.anydb_mariadb_err]
 path = "db/mariadb/err"
@@ -303,15 +303,15 @@ version = "0.1.1"
 
 [workspace.dependencies.anydb_mariadb_parser]
 path = "db/mariadb/parser"
-version = "0.1.1"
+version = "0.1.2"
 
 [workspace.dependencies.anydb_mariadb_server]
 path = "db/mariadb/server"
-version = "0.1.0"
+version = "0.1.1"
 
 [workspace.dependencies.anydb_mariadb_sysview]
 path = "db/mariadb/sysview"
-version = "0.1.0"
+version = "0.1.1"
 
 [workspace.dependencies.anydb_mariadb_psm]
 path = "db/mariadb/psm"
@@ -319,39 +319,39 @@ version = "0.1.0"
 
 [workspace.dependencies.anydb_mariadb_repl]
 path = "db/mariadb/repl"
-version = "0.1.0"
+version = "0.1.1"
 
 [workspace.dependencies.anydb_valkey_proto]
 path = "db/valkey/proto"
-version = "0.1.0"
+version = "0.1.1"
 
 [workspace.dependencies.anydb_valkey_server]
 path = "db/valkey/server"
-version = "0.1.0"
+version = "0.1.1"
 
 [workspace.dependencies.anydb_valkey_store]
 path = "db/valkey/store"
-version = "0.1.0"
+version = "0.1.1"
 
 [workspace.dependencies.anydb_valkey_queue]
 path = "db/valkey/queue"
-version = "0.1.0"
+version = "0.1.1"
 
 [workspace.dependencies.anydb_valkey_lua]
 path = "db/valkey/lua"
-version = "0.1.0"
+version = "0.1.1"
 
 [workspace.dependencies.anydb_valkey_search]
 path = "db/valkey/search"
-version = "0.1.0"
+version = "0.1.1"
 
 [workspace.dependencies.anydb_valkey_json]
 path = "db/valkey/json"
-version = "0.1.0"
+version = "0.1.1"
 
 [workspace.dependencies.anydb_valkey_repl]
 path = "db/valkey/repl"
-version = "0.1.0"
+version = "0.1.1"
 
 [workspace.dependencies.anydb_oracle_err]
 path = "db/oracle/err"
@@ -359,7 +359,7 @@ version = "0.1.1"
 
 [workspace.dependencies.anydb_oracle_parser]
 path = "db/oracle/parser"
-version = "0.1.1"
+version = "0.1.2"
 
 [workspace.dependencies.anydb_oracle_proto]
 path = "db/oracle/proto"
@@ -367,32 +367,32 @@ version = "0.1.1"
 
 [workspace.dependencies.anydb_oracle_server]
 path = "db/oracle/server"
-version = "0.1.0"
+version = "0.1.1"
 
 [workspace.dependencies.anydb_oracle_sysview]
 path = "db/oracle/sysview"
-version = "0.1.0"
+version = "0.1.1"
 
 [workspace.dependencies.anydb_oracle_plsql]
 path = "db/oracle/plsql"
-version = "0.1.0"
+version = "0.1.1"
 
 [workspace.dependencies.anydb_oracle_repl]
 path = "db/oracle/repl"
-version = "0.1.0"
+version = "0.1.1"
 
 # Application shells.
 [workspace.dependencies.anydb]
 path = "app/embed"
-version = "0.1.0"
+version = "0.1.1"
 
 [workspace.dependencies.anydb_srv]
 path = "app/srv"
-version = "0.1.0"
+version = "0.1.1"
 
 [workspace.dependencies.anydb_cli]
 path = "app/cli"
-version = "0.1.1"
+version = "0.1.2"
 
 [workspace.dependencies.hio]
 version = "0.2.0"

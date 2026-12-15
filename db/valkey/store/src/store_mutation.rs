@@ -48,8 +48,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   pub async fn acquire_db_map_lease(&self) -> Result<DbMapLease> {
     let ts = self.backend.tso().await?;
     let logical_db_id = self.db_id.get();
-    let key = db_map_key(self.tenant_id, logical_db_id);
-    self.keyspace.guard_db_map_key(self.tenant_id, &key)?;
+    let key = db_map_key(self.org_id, logical_db_id);
+    self.keyspace.guard_db_map_key(self.org_id, &key)?;
     let raw = self
       .view_get_raw(
         &View::Snapshot {
@@ -97,7 +97,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     meta: &ValkeyMeta,
     mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<()> {
-    let meta_key = meta_key(self.tenant_id, phys, key);
+    let meta_key = meta_key(self.org_id, phys, key);
     match mutation_li
       .iter_mut()
       .rev()
@@ -157,7 +157,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       return;
     }
     for slot in 0..COUNTER_SHARD_CNT {
-      let slot_key = counter_slot_key(self.tenant_id, phys, meta.version, slot);
+      let slot_key = counter_slot_key(self.org_id, phys, meta.version, slot);
       match mutation_li.iter_mut().find(|entry| entry.key == slot_key) {
         Some(entry) => {
           entry.op = MutOp::Delete;
@@ -194,7 +194,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     enqueued_ts: u64,
     mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<()> {
-    let task = GcTask::new(self.tenant_id, phys, version, enqueued_ts);
+    let task = GcTask::new(self.org_id, phys, version, enqueued_ts);
     let key = task.key()?;
     self.guard_gc_task_row(phys, &key)?;
     mutation_li.push(MutationEntry::put(&key, &task.encode()));
@@ -254,7 +254,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     if meta.encoding_tag() == STRING_ENC_CHUNKED {
       for (idx, chunk) in value.chunks(STRING_CHUNK_BYTES).enumerate() {
         let idx = u32::try_from(idx).map_err(|_| Error::TooLarge)?;
-        let chunk_key = chunk_key(self.tenant_id, self.phys_db.get(), opt.version, idx);
+        let chunk_key = chunk_key(self.org_id, self.phys_db.get(), opt.version, idx);
         mutation_li.push(MutationEntry::put(&chunk_key, chunk));
       }
     }
@@ -448,7 +448,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let outcome = txn.commit().await.map_err(Error::from)?;
     self.observe_commit_ts(outcome.commit_ts);
     for &db_id in scope.write_db_li {
-      record_write_commit(self.tenant_id, db_id, outcome.commit_ts);
+      record_write_commit(self.org_id, db_id, outcome.commit_ts);
     }
     let _ = self
       .finalise_gc_commit_li(&staged_li, outcome.commit_ts)
@@ -537,8 +537,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let key_li: Vec<Vec<u8>> = fence_li
       .iter()
       .map(|fence| {
-        let key = db_map_key(self.tenant_id, fence.logical_db_id);
-        self.keyspace.guard_db_map_key(self.tenant_id, &key)?;
+        let key = db_map_key(self.org_id, fence.logical_db_id);
+        self.keyspace.guard_db_map_key(self.org_id, &key)?;
         Ok(key)
       })
       .collect::<Result<_>>()?;
@@ -559,7 +559,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       }
       if raw.is_none() && fence.logical_db_id != 0 {
         mutation_li.push(MutationEntry::put(&key, &db_map_encode(fence.entry)));
-        // Registering a new non-zero database advances the tenant directory
+        // Registering a new non-zero database advances the org directory
         // epoch, so a concurrent `FLUSHALL` that scans the directory conflicts
         // instead of skipping the database that just became visible.
         self.bump_dir_epoch(txn, mutation_li).await?;
@@ -568,14 +568,14 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     Ok(())
   }
 
-  /// Increments the tenant directory epoch inside one write transaction.
+  /// Increments the org directory epoch inside one write transaction.
   async fn bump_dir_epoch(
     &self,
     txn: &TiKvTxn<B>,
     mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<()> {
-    let dir_key = db_dir_key(self.tenant_id);
-    self.keyspace.guard_system_key(self.tenant_id, &dir_key)?;
+    let dir_key = db_dir_key(self.org_id);
+    self.keyspace.guard_system_key(self.org_id, &dir_key)?;
     if mutation_li.iter().any(|entry| entry.key == dir_key) {
       return Ok(());
     }
@@ -593,8 +593,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   pub(crate) fn validate_mutation_li(&self, mutation_li: &[MutationEntry]) -> Result<()> {
     for entry in mutation_li {
       if entry.key.starts_with(SYS_VALKEY_GC) {
-        let (tenant_id, phys, _) = parse_gc_key(&entry.key).ok_or(Error::Namespace)?;
-        if tenant_id != self.tenant_id {
+        let (org_id, phys, _) = parse_gc_key(&entry.key).ok_or(Error::Namespace)?;
+        if org_id != self.org_id {
           return Err(Error::Namespace);
         }
         self.guard_gc_task_row(phys, &entry.key)?;
@@ -602,15 +602,15 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         .iter()
         .any(|prefix| entry.key.starts_with(prefix))
       {
-        self.keyspace.guard_system_key(self.tenant_id, &entry.key)?;
+        self.keyspace.guard_system_key(self.org_id, &entry.key)?;
       } else {
-        let (tenant_id, phys) = parse_user_key_scope(&entry.key).ok_or(Error::Namespace)?;
-        if tenant_id != self.tenant_id {
+        let (org_id, phys) = parse_user_key_scope(&entry.key).ok_or(Error::Namespace)?;
+        if org_id != self.org_id {
           return Err(Error::Namespace);
         }
         self
           .keyspace
-          .guard_user_key(self.tenant_id, phys, &entry.key)?;
+          .guard_user_key(self.org_id, phys, &entry.key)?;
       }
     }
     Ok(())

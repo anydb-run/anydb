@@ -10,7 +10,7 @@
 use core::cell::RefCell;
 use std::{collections::VecDeque, rc::Rc};
 
-use anydb_base::TenantId;
+use anydb_base::OrgId;
 use anydb_kv::{GcPd, KvClient};
 use anydb_valkey_proto::{CmdArg, CmdFlags, command_spec, command_spec_sub, put_ok, put_simple};
 use hio::r#trait::RemoteWake;
@@ -39,18 +39,18 @@ pub(crate) struct MonitorState {
   hub: Rc<RefCell<MonitorHub>>,
   /// Wire client identifier used as the registry key.
   client_id: u64,
-  /// Tenant of the authenticated identity that owns this subscription.
-  tenant_id: TenantId,
+  /// Org of the authenticated identity that owns this subscription.
+  org_id: OrgId,
 }
 
 impl MonitorState {
   /// Registers one monitoring session with the per-core hub.
-  fn register(hub: Rc<RefCell<MonitorHub>>, client_id: u64, tenant_id: TenantId) -> Self {
+  fn register(hub: Rc<RefCell<MonitorHub>>, client_id: u64, org_id: OrgId) -> Self {
     let outbox = Rc::new(RefCell::new(VecDeque::new()));
     let wake = Rc::new(Notify::new());
     hub.borrow_mut().subscribe(MonitorSub {
       client_id,
-      tenant_id,
+      org_id,
       outbox: Rc::clone(&outbox),
       wake: Rc::clone(&wake),
     });
@@ -59,7 +59,7 @@ impl MonitorState {
       wake,
       hub,
       client_id,
-      tenant_id,
+      org_id,
     }
   }
 
@@ -69,14 +69,14 @@ impl MonitorState {
     &self.wake
   }
 
-  /// Rebinds the subscription to the tenant of a re-authenticated identity.
-  pub(crate) fn set_tenant(&mut self, tenant_id: TenantId) {
-    if self.tenant_id == tenant_id {
+  /// Rebinds the subscription to the org of a re-authenticated identity.
+  pub(crate) fn set_org(&mut self, org_id: OrgId) {
+    if self.org_id == org_id {
       return;
     }
-    self.tenant_id = tenant_id;
+    self.org_id = org_id;
     if let Ok(mut hub) = self.hub.try_borrow_mut() {
-      hub.set_tenant(self.client_id, tenant_id);
+      hub.set_org(self.client_id, org_id);
     }
   }
 
@@ -106,8 +106,8 @@ impl Drop for MonitorState {
 struct MonitorSub {
   /// Wire client identifier.
   client_id: u64,
-  /// Tenant whose commands this subscription may observe.
-  tenant_id: TenantId,
+  /// Org whose commands this subscription may observe.
+  org_id: OrgId,
   /// Buffered lines shared with the session.
   outbox: Rc<RefCell<VecDeque<Vec<u8>>>>,
   /// Wake signal shared with the session.
@@ -143,14 +143,14 @@ impl MonitorHub {
     self.sub_li.retain(|sub| sub.client_id != client_id);
   }
 
-  /// Rebinds one subscription to another tenant.
-  fn set_tenant(&mut self, client_id: u64, tenant_id: TenantId) {
+  /// Rebinds one subscription to another org.
+  fn set_org(&mut self, client_id: u64, org_id: OrgId) {
     if let Some(sub) = self
       .sub_li
       .iter_mut()
       .find(|sub| sub.client_id == client_id)
     {
-      sub.tenant_id = tenant_id;
+      sub.org_id = org_id;
     }
   }
 
@@ -160,9 +160,9 @@ impl MonitorHub {
     self.sub_li.is_empty()
   }
 
-  /// Delivers one formatted line to every monitoring session of `tenant_id`.
-  fn broadcast(&self, tenant_id: TenantId, line: &[u8]) {
-    for sub in self.sub_li.iter().filter(|sub| sub.tenant_id == tenant_id) {
+  /// Delivers one formatted line to every monitoring session of `org_id`.
+  fn broadcast(&self, org_id: OrgId, line: &[u8]) {
+    for sub in self.sub_li.iter().filter(|sub| sub.org_id == org_id) {
       let mut outbox = sub.outbox.borrow_mut();
       if outbox.len() >= MONITOR_PENDING_MAX_LINE {
         // A monitor that cannot keep up loses the oldest line instead of
@@ -186,7 +186,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       session.monitor = Some(MonitorState::register(
         Rc::clone(&self.monitor),
         session.client_id,
-        session.tenant_id(),
+        session.org_id(),
       ));
     }
     put_ok(out)?;
@@ -207,7 +207,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     let Some(line) = monitor_line(session, arg_li) else {
       return;
     };
-    self.monitor.borrow().broadcast(session.tenant_id(), &line);
+    self.monitor.borrow().broadcast(session.org_id(), &line);
   }
 
   /// Resolves when the session or its core receives a monitor line.
@@ -233,7 +233,7 @@ fn skip_monitor(name: &[u8], arg_li: &[CmdArg<'_>]) -> bool {
     return true;
   }
   // Credential-bearing rewrites would expose a plaintext password or a new
-  // verifier to every monitor of the tenant, so the whole line is suppressed.
+  // verifier to every monitor of the org, so the whole line is suppressed.
   let sub_is = |want: &[u8]| sub.is_some_and(|sub| sub.eq_ignore_ascii_case(want));
   match resolve(name).map(|route| route.kind) {
     Some(RouteKind::Core) if name.eq_ignore_ascii_case(b"ACL") => {

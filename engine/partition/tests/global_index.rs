@@ -2,7 +2,7 @@
 
 use std::error::Error as StdError;
 
-use anydb_base::{ColId, IndexId, OwnedDatum, PhysExtent, TenantId};
+use anydb_base::{ColId, IndexId, OrgId, OwnedDatum, PhysExtent};
 use anydb_index::{
   GLOBAL_INDEX_VALUE_FRAME_LEN, GLOBAL_INDEX_VALUE_VERSION as INDEX_GLOBAL_INDEX_VALUE_VERSION,
   Handle, IndexEntry, IndexSpec, PARTITION_ID_FLAG as INDEX_PARTITION_ID_FLAG, Row as IndexRow,
@@ -163,7 +163,7 @@ fn phys_extent_rejects_duplicate_or_foreign_leaf() -> TestResult {
 fn index_codec_agrees_with_the_partition_frame() -> TestResult {
   let dir = directory()?;
   let spec = IndexSpec::new(
-    TenantId::new(1),
+    OrgId::new(1),
     1024,
     None,
     IndexId::new(9),

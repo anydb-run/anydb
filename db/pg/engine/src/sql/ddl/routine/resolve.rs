@@ -28,7 +28,7 @@ pub(crate) fn schema_id_for_name<B: KvClient>(
     .catalog
     .dir
     .borrow()
-    .schema(auth.tenant_id, auth.db_id, schema)
+    .schema(auth.org_id, auth.db_id, schema)
     .map(|meta| meta.schema_id)
     .ok_or_else(|| pg_error("3F000", format!("schema \"{schema}\" does not exist")))
 }

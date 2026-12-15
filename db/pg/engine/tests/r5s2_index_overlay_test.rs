@@ -57,12 +57,12 @@ fn index_lookup_sees_the_transactions_uncommitted_rows() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-    let (tenant, database, role) = engine
+    let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
     let mut session = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(tenant, database, role).identity,
+      auth_lookup(org, database, role).identity,
     );
     for sql in [
       "CREATE TABLE idx_overlay (id int8 PRIMARY KEY, grp int4, name text)",

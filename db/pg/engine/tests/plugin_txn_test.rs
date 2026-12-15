@@ -164,7 +164,7 @@ fn drop_database_releases_only_its_extension_scope() -> TestResult {
       db2.auth().db_id
     };
     sql(db1.execute("CREATE EXTENSION hstore").await)?;
-    let tenant_id = db1.auth().tenant_id;
+    let org_id = db1.auth().org_id;
     let db1_id = db1.auth().db_id;
 
     sql(db1.execute("DROP DATABASE txn_iso").await)?;
@@ -172,11 +172,11 @@ fn drop_database_releases_only_its_extension_scope() -> TestResult {
     {
       let reg = instance.engine().plugin_reg().borrow();
       assert!(
-        reg.is_installed_in(PluginScope::new(tenant_id, db1_id), "hstore"),
+        reg.is_installed_in(PluginScope::new(org_id, db1_id), "hstore"),
         "the surviving database must keep its extension"
       );
       assert!(
-        !reg.is_installed_in(PluginScope::new(tenant_id, db2_id), "hstore"),
+        !reg.is_installed_in(PluginScope::new(org_id, db2_id), "hstore"),
         "the dropped database view must release its extension"
       );
     }
@@ -197,18 +197,18 @@ fn reload_catalog_releases_removed_scope_while_peer_keeps_extension() -> TestRes
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
       let node_a = Rc::new(support::mock_engine(&cfg)?);
-      let (tenant, db1_meta, role) = node_a
+      let (org, db1_meta, role) = node_a
         .seed("txn_t", "txn_a", "txn_u", TimeoutCeiling::default())
         .await?;
       let node_b = Rc::new(node_a.clone_core(&cfg)?);
-      node_b.mark_db_stale(tenant.tenant_id, db1_meta.db_id, 0, None);
+      node_b.mark_db_stale(org.org_id, db1_meta.db_id, 0, None);
       node_b
-        .ensure_db_loaded(tenant.tenant_id, db1_meta.db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(org.org_id, db1_meta.db_id, TimeoutBudget::empty())
         .await?;
 
-      let tenant_id = tenant.tenant_id;
+      let org_id = org.org_id;
       let db1_id = db1_meta.db_id;
-      let auth1 = auth_lookup(tenant.clone(), db1_meta.clone(), role.clone())
+      let auth1 = auth_lookup(org.clone(), db1_meta.clone(), role.clone())
         .identity
         .clone();
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth1);
@@ -217,30 +217,30 @@ fn reload_catalog_releases_removed_scope_while_peer_keeps_extension() -> TestRes
         .probe()
         .dir
         .borrow()
-        .database(tenant.tenant_id, "txn_b")
+        .database(org.org_id, "txn_b")
         .ok_or("created database missing from the directory")?;
       let db2_meta = node_a
         .probe()
         .kv
-        .get_database(tenant.tenant_id, db2_id, TimeoutBudget::empty())
+        .get_database(org.org_id, db2_id, TimeoutBudget::empty())
         .await?
         .ok_or("created database missing from the catalog")?;
-      let auth2 = auth_lookup(tenant, db2_meta, role).identity.clone();
+      let auth2 = auth_lookup(org, db2_meta, role).identity.clone();
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_a), auth2);
 
       exec(&mut sess_b, "CREATE EXTENSION hstore").await?;
       exec(&mut sess_a, "CREATE EXTENSION hstore").await?;
-      node_b.mark_db_stale(tenant_id, db1_id, 0, None);
+      node_b.mark_db_stale(org_id, db1_id, 0, None);
       node_b
-        .ensure_db_loaded(tenant_id, db1_id, TimeoutBudget::empty())
+        .ensure_db_loaded(org_id, db1_id, TimeoutBudget::empty())
         .await?;
-      node_b.mark_db_stale(tenant_id, db2_id, 0, None);
+      node_b.mark_db_stale(org_id, db2_id, 0, None);
       node_b
-        .ensure_db_loaded(tenant_id, db2_id, TimeoutBudget::empty())
+        .ensure_db_loaded(org_id, db2_id, TimeoutBudget::empty())
         .await?;
 
-      let db1_scope = PluginScope::new(tenant_id, db1_id);
-      let db2_scope = PluginScope::new(tenant_id, db2_id);
+      let db1_scope = PluginScope::new(org_id, db1_id);
+      let db2_scope = PluginScope::new(org_id, db2_id);
       {
         let reg = node_b.probe().plugin_reg.borrow();
         assert!(reg.is_installed_in(db1_scope, "hstore"));
@@ -248,13 +248,13 @@ fn reload_catalog_releases_removed_scope_while_peer_keeps_extension() -> TestRes
       }
 
       exec(&mut sess_a, "DROP DATABASE txn_b WITH (FORCE)").await?;
-      node_b.mark_db_stale(tenant_id, db1_id, 0, None);
+      node_b.mark_db_stale(org_id, db1_id, 0, None);
       node_b
-        .ensure_db_loaded(tenant_id, db1_id, TimeoutBudget::empty())
+        .ensure_db_loaded(org_id, db1_id, TimeoutBudget::empty())
         .await?;
-      node_b.mark_db_stale(tenant_id, db2_id, 0, None);
+      node_b.mark_db_stale(org_id, db2_id, 0, None);
       node_b
-        .ensure_db_loaded(tenant_id, db2_id, TimeoutBudget::empty())
+        .ensure_db_loaded(org_id, db2_id, TimeoutBudget::empty())
         .await?;
 
       let reg = node_b.probe().plugin_reg.borrow();
@@ -272,17 +272,17 @@ fn reload_catalog_releases_removed_scope_while_peer_keeps_extension() -> TestRes
   })
 }
 
-/// Interleaved activation, unload and rollback across two tenants must keep
-/// every extension object inside its own `(TenantId, DatabaseId)` scope.
+/// Interleaved activation, unload and rollback across two orgs must keep
+/// every extension object inside its own `(OrgId, DatabaseId)` scope.
 #[cfg(feature = "builtin_all")]
 #[test]
-fn interleaved_tenant_extension_lifecycle_leaks_nothing() -> TestResult {
+fn interleaved_org_extension_lifecycle_leaks_nothing() -> TestResult {
   on_test_stack(|| {
     let rt = MockRuntime::new().map_err(|err| err.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
       let node = Rc::new(support::mock_engine(&cfg)?);
-      let (tenant_a, db_a, role_a) = node
+      let (org_a, db_a, role_a) = node
         .seed(
           "s6c_iso_a",
           "s6c_db_a",
@@ -290,7 +290,7 @@ fn interleaved_tenant_extension_lifecycle_leaks_nothing() -> TestResult {
           TimeoutCeiling::default(),
         )
         .await?;
-      let (tenant_b, db_b, role_b) = node
+      let (org_b, db_b, role_b) = node
         .seed(
           "s6c_iso_b",
           "s6c_db_b",
@@ -300,16 +300,16 @@ fn interleaved_tenant_extension_lifecycle_leaks_nothing() -> TestResult {
         .await?;
       let mut sess_a = EmbedSqlSession::new(
         Rc::clone(&node),
-        auth_lookup(tenant_a.clone(), db_a.clone(), role_a).identity,
+        auth_lookup(org_a.clone(), db_a.clone(), role_a).identity,
       );
       let mut sess_b = EmbedSqlSession::new(
         Rc::clone(&node),
-        auth_lookup(tenant_b.clone(), db_b.clone(), role_b).identity,
+        auth_lookup(org_b.clone(), db_b.clone(), role_b).identity,
       );
-      let scope_a = PluginScope::new(tenant_a.tenant_id, db_a.db_id);
-      let scope_b = PluginScope::new(tenant_b.tenant_id, db_b.db_id);
+      let scope_a = PluginScope::new(org_a.org_id, db_a.db_id);
+      let scope_b = PluginScope::new(org_b.org_id, db_b.db_id);
 
-      // Tenant A activates hstore; tenant B must see neither row nor function.
+      // Org A activates hstore; org B must see neither row nor function.
       exec(&mut sess_a, "CREATE EXTENSION hstore").await?;
       assert!(ext_in_session(&mut sess_a, "hstore").await?);
       assert!(!ext_in_session(&mut sess_b, "hstore").await?);
@@ -317,10 +317,10 @@ fn interleaved_tenant_extension_lifecycle_leaks_nothing() -> TestResult {
         try_exec(&mut sess_b, "SELECT hstore(ARRAY['a', '1'])")
           .await
           .is_err(),
-        "tenant B resolved tenant A's hstore function"
+        "org B resolved org A's hstore function"
       );
 
-      // Tenant B installs pg_trgm in a transaction while tenant A installs it
+      // Org B installs pg_trgm in a transaction while org A installs it
       // outside one; B's rollback must not touch A's activation.
       exec(&mut sess_b, "BEGIN").await?;
       exec(&mut sess_b, "CREATE EXTENSION pg_trgm").await?;
@@ -334,11 +334,11 @@ fn interleaved_tenant_extension_lifecycle_leaks_nothing() -> TestResult {
         try_exec(&mut sess_b, "SELECT similarity('a', 'ab')")
           .await
           .is_err(),
-        "tenant B kept tenant A's pg_trgm function"
+        "org B kept org A's pg_trgm function"
       );
       exec(&mut sess_a, "SELECT similarity('a', 'ab')").await?;
 
-      // Tenant A unloads hstore inside a transaction while tenant B activates
+      // Org A unloads hstore inside a transaction while org B activates
       // its own hstore; A's rollback restores only A's copy.
       exec(&mut sess_a, "BEGIN").await?;
       exec(&mut sess_a, "DROP EXTENSION hstore").await?;
@@ -377,7 +377,7 @@ fn reload_removes_a_remotely_dropped_c_func() -> TestResult {
       for node in [&node_a, &node_b] {
         node.apply_plugin_set(&PluginSet::new().with_native_dir(&fixture_dir))?;
       }
-      let (tenant, db, role) = node_a
+      let (org, db, role) = node_a
         .seed(
           "reload_t",
           "reload_db",
@@ -385,7 +385,7 @@ fn reload_removes_a_remotely_dropped_c_func() -> TestResult {
           TimeoutCeiling::default(),
         )
         .await?;
-      let auth = auth_lookup(tenant.clone(), db.clone(), role).identity;
+      let auth = auth_lookup(org.clone(), db.clone(), role).identity;
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
       let create = format!(
@@ -401,8 +401,8 @@ fn reload_removes_a_remotely_dropped_c_func() -> TestResult {
         "50"
       );
 
-      node_b.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
-      node_b.ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty()).await?;
+      node_b.mark_db_stale(org.org_id, db.db_id, 0, None);
+      node_b.ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty()).await?;
       exec(&mut sess_b, "DROP FUNCTION reload_direct_add(int4, int4)").await?;
       assert!(
         try_exec(&mut sess_b, "SELECT reload_direct_add(2, 3)")
@@ -411,9 +411,9 @@ fn reload_removes_a_remotely_dropped_c_func() -> TestResult {
         "the dropping node still resolved the function"
       );
 
-      node_a.mark_db_stale(tenant.tenant_id, db.db_id, 0, None);
-      node_a.ensure_db_loaded(tenant.tenant_id, db.db_id, TimeoutBudget::empty()).await?;
-      let scope = PluginScope::new(tenant.tenant_id, db.db_id);
+      node_a.mark_db_stale(org.org_id, db.db_id, 0, None);
+      node_a.ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty()).await?;
+      let scope = PluginScope::new(org.org_id, db.db_id);
       assert!(
         node_a
           .plugin_reg()
@@ -499,7 +499,7 @@ fn failed_c_function_leaves_no_catalog_row_or_handler() -> TestResult {
       .await
       .expect_err("the missing symbol must fail the load");
     assert!(session.execute("SELECT txn_missing(2, 3)").await.is_err());
-    let scope = PluginScope::new(session.auth().tenant_id, session.auth().db_id);
+    let scope = PluginScope::new(session.auth().org_id, session.auth().db_id);
     assert!(
       instance
         .engine()
@@ -510,9 +510,9 @@ fn failed_c_function_leaves_no_catalog_row_or_handler() -> TestResult {
     );
 
     instance
-      .engine().mark_db_stale(session.auth().tenant_id, session.auth().db_id, 0, None);
+      .engine().mark_db_stale(session.auth().org_id, session.auth().db_id, 0, None);
     instance
-      .engine().ensure_db_loaded(session.auth().tenant_id, session.auth().db_id, TimeoutBudget::empty()).await?;
+      .engine().ensure_db_loaded(session.auth().org_id, session.auth().db_id, TimeoutBudget::empty()).await?;
     let proc = sql(
       session
         .execute("SELECT count(*) FROM pg_proc WHERE proname = 'txn_missing'")
@@ -592,18 +592,18 @@ fn failed_script_rolls_back_repeated_c_func_mutations_in_lifo_order() -> TestRes
       .execute("CREATE EXTENSION lifo_demo")
       .await
       .expect_err("the missing symbol must fail the install script");
-    let scope = PluginScope::new(session.auth().tenant_id, session.auth().db_id);
+    let scope = PluginScope::new(session.auth().org_id, session.auth().db_id);
     let schema_id = instance
       .engine()
       .probe().dir
       .borrow()
-      .schema(scope.tenant_id, scope.db_id, "public")
+      .schema(scope.org_id, scope.db_id, "public")
       .map(|schema| schema.schema_id)
       .ok_or("missing public schema")?;
     let rows = instance
       .engine()
       .probe().kv
-      .list_extension_li(scope.tenant_id, scope.db_id, schema_id, TimeoutBudget::empty())
+      .list_extension_li(scope.org_id, scope.db_id, schema_id, TimeoutBudget::empty())
       .await
       .map_err(|err| err.to_string())?;
     assert!(
@@ -621,9 +621,9 @@ fn failed_script_rolls_back_repeated_c_func_mutations_in_lifo_order() -> TestRes
     assert!(session.execute("SELECT lifo_fn(2, 3)").await.is_err());
 
     instance
-      .engine().mark_db_stale(session.auth().tenant_id, session.auth().db_id, 0, None);
+      .engine().mark_db_stale(session.auth().org_id, session.auth().db_id, 0, None);
     instance
-      .engine().ensure_db_loaded(session.auth().tenant_id, session.auth().db_id, TimeoutBudget::empty()).await?;
+      .engine().ensure_db_loaded(session.auth().org_id, session.auth().db_id, TimeoutBudget::empty()).await?;
     assert!(!resolves(), "the reload revived the rolled-back handler");
     let query = "SELECT count(*) FROM pg_proc WHERE proname LIKE 'lifo%'";
     let proc = sql(session.execute(query).await)?;

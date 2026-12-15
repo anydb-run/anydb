@@ -4,8 +4,8 @@ use core::{cell::RefCell, num::NonZeroU32, slice};
 use std::rc::Rc;
 
 use anydb_base::{
-  ColId, DatabaseId, EngineKind, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TenantId,
-  TierPolicy, TimeoutBudget, Tso,
+  ColId, DatabaseId, EngineKind, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
+  TimeoutBudget, Tso,
 };
 use anydb_catalog::{ColumnMeta, ConstraintKind, ConstraintMeta, ReplicaIdentity, TableMeta};
 use anydb_engine_spi::{
@@ -203,7 +203,7 @@ impl ReplBackend for MockBackend {
 fn table_meta() -> TableMeta {
   let id = ColId::new(1);
   TableMeta {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(1),
     schema_id: SchemaId::new(1),
     table_id: TableId::new(1),
@@ -245,7 +245,7 @@ fn row_key() -> Vec<u8> {
 }
 
 fn config() -> ReplConfig {
-  ReplConfig::new(TenantId::new(1), DatabaseId::new(1), "app")
+  ReplConfig::new(OrgId::new(1), DatabaseId::new(1), "app")
 }
 
 fn setup() -> StreamSetup {

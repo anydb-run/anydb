@@ -108,8 +108,8 @@ pub struct FileCfg {
   pub worker_core_cnt: Option<usize>,
   /// Comma separated CPU ids.
   pub pin_cpu_li: Option<String>,
-  /// Creation-time tenant timeout template in milliseconds.
-  pub default_tenant_timeout: Option<u64>,
+  /// Creation-time org timeout template in milliseconds.
+  pub default_org_timeout: Option<u64>,
   /// `disabled`, `allow` or `require`.
   pub tls_mode: Option<String>,
   /// Server certificate.

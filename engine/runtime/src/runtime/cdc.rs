@@ -7,7 +7,7 @@
 
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, KeyspaceSlot, SchemaId, TableId, TenantId, Tso};
+use anydb_base::{DatabaseId, KeyspaceSlot, OrgId, SchemaId, TableId, Tso};
 use anydb_catalog::{
   CatalogInvalidation, META_STREAM_END, MetaStream, SYS_ADVISORY_LOCK, SYS_AUTOID,
   SYS_CANCEL_SIGNAL, SYS_META_DB, SYS_NODE_LEASE, is_advisory_key, is_system_key, parse_autoid_key,
@@ -17,7 +17,7 @@ use anydb_cdc::{
   CdcChange, CdcChangeBatch, CdcPipeline, Error as AnydbCdcError, InvalidationKey, PipelineCfg,
 };
 use anydb_kv::{CdcSource, GcPd, KeyspaceCodec, KvClient, TiKvClient};
-use anydb_tenant::{TenantInvalidation, TenantInvalidationTarget, TenantStream};
+use anydb_org::{OrgInvalidation, OrgInvalidationTarget, OrgStream};
 use hio::{
   Either, JoinHandle,
   chan::{MAsyncRx, mpmc},
@@ -245,13 +245,13 @@ fn spawn_feed<S: CdcSource + 'static>(pipeline: CdcPipeline<S>) -> GrpcFeed {
 
 /// Projects one committed change onto every cache family it invalidates.
 ///
-/// Control-plane tenant rows and `SYS_AUTOID` watermarks stay out of the catalog
+/// Control-plane org rows and `SYS_AUTOID` watermarks stay out of the catalog
 /// stream, so each change is routed to exactly one family. Object descriptors
 /// carry their catalog epoch and reach the table, auto-increment and partition
 /// handlers through a single [`InvalidationKey::Table`] message.
 pub(crate) fn push_change_invalidation_li(change: &CdcChange, out_li: &mut Vec<InvalidationKey>) {
   let key = change.key.as_slice();
-  // User rows never invalidate a catalog or tenant cache. Rejecting them by
+  // User rows never invalidate a catalog or org cache. Rejecting them by
   // their reserved-table id keeps the three metadata decoders off the data
   // path, so a YCSB row write cannot reach `reload_catalog`.
   if !is_system_key(key) {
@@ -267,8 +267,8 @@ pub(crate) fn push_change_invalidation_li(change: &CdcChange, out_li: &mut Vec<I
     }
     return;
   }
-  if let Some(msg) = TenantStream::invalidation(key, change.commit_ts) {
-    out_li.push(tenant_key(msg));
+  if let Some(msg) = OrgStream::invalidation(key, change.commit_ts) {
+    out_li.push(org_key(msg));
     return;
   }
   if let Some(parsed) = parse_autoid_key(key) {
@@ -278,7 +278,7 @@ pub(crate) fn push_change_invalidation_li(change: &CdcChange, out_li: &mut Vec<I
       .and_then(|raw| <[u8; 8]>::try_from(raw).ok())
       .map(i64::from_be_bytes);
     out_li.push(InvalidationKey::AutoId {
-      tenant_id: TenantId::new(parsed.tenant_id),
+      org_id: OrgId::new(parsed.org_id),
       db_id: DatabaseId::new(parsed.db_id),
       kind: parsed.kind,
       object_id: parsed.object_id,
@@ -291,10 +291,10 @@ pub(crate) fn push_change_invalidation_li(change: &CdcChange, out_li: &mut Vec<I
   if let Some(msg) = MetaStream::invalidation_of(key, value) {
     let invalidation = if change.value.is_none()
       && table_id_of(key) == Some(SYS_META_DB)
-      && let CatalogInvalidation::Database { tenant_id, db_id } = msg
+      && let CatalogInvalidation::Database { org_id, db_id } = msg
     {
       InvalidationKey::DatabaseDropped {
-        tenant_id: TenantId::new(tenant_id),
+        org_id: OrgId::new(org_id),
         db_id: DatabaseId::new(db_id),
       }
     } else {
@@ -308,7 +308,7 @@ pub(crate) fn push_change_invalidation_li(change: &CdcChange, out_li: &mut Vec<I
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum CoalesceSlot {
   Exact(InvalidationKey),
-  Table(TenantId, DatabaseId, SchemaId, TableId),
+  Table(OrgId, DatabaseId, SchemaId, TableId),
 }
 
 /// Coalesces one CDC batch into unique invalidations while preserving emit order.
@@ -335,13 +335,13 @@ pub fn coalesce_batch_invalidation_li(
     for &key in scratch.iter().rev() {
       match key {
         InvalidationKey::Table {
-          tenant_id,
+          org_id,
           db_id,
           schema_id,
           table_id,
           new_epoch,
         } => {
-          let slot = CoalesceSlot::Table(tenant_id, db_id, schema_id, table_id);
+          let slot = CoalesceSlot::Table(org_id, db_id, schema_id, table_id);
           if let Some(&idx) = slot_map.get(&slot) {
             if let InvalidationKey::Table {
               new_epoch: prev_epoch,
@@ -370,12 +370,12 @@ pub fn coalesce_batch_invalidation_li(
   out_li.reverse();
 }
 
-/// Maps one tenant invalidation onto its compact wire form.
-fn tenant_key(msg: TenantInvalidation) -> InvalidationKey {
+/// Maps one org invalidation onto its compact wire form.
+fn org_key(msg: OrgInvalidation) -> InvalidationKey {
   match msg.target {
-    TenantInvalidationTarget::Tenant(tenant_id) => InvalidationKey::Tenant { tenant_id },
-    TenantInvalidationTarget::NameHash(name_hash) => InvalidationKey::TenantName { name_hash },
-    TenantInvalidationTarget::All => InvalidationKey::All,
+    OrgInvalidationTarget::Org(org_id) => InvalidationKey::Org { org_id },
+    OrgInvalidationTarget::NameHash(name_hash) => InvalidationKey::OrgName { name_hash },
+    OrgInvalidationTarget::All => InvalidationKey::All,
   }
 }
 
@@ -384,33 +384,33 @@ fn catalog_key(msg: anydb_catalog::CatalogInvalidation) -> InvalidationKey {
   match msg {
     CatalogInvalidation::All { .. } => InvalidationKey::All,
     CatalogInvalidation::Table {
-      tenant_id,
+      org_id,
       db_id,
       schema_id,
       table_id,
       new_epoch,
     } => InvalidationKey::Table {
-      tenant_id: TenantId::new(tenant_id),
+      org_id: OrgId::new(org_id),
       db_id: DatabaseId::new(db_id),
       schema_id: SchemaId::new(schema_id),
       table_id: TableId::new(table_id),
       new_epoch,
     },
     CatalogInvalidation::Schema {
-      tenant_id,
+      org_id,
       db_id,
       schema_id,
     } => InvalidationKey::Schema {
-      tenant_id: TenantId::new(tenant_id),
+      org_id: OrgId::new(org_id),
       db_id: DatabaseId::new(db_id),
       schema_id: SchemaId::new(schema_id),
     },
-    CatalogInvalidation::Database { tenant_id, db_id } => InvalidationKey::Database {
-      tenant_id: TenantId::new(tenant_id),
+    CatalogInvalidation::Database { org_id, db_id } => InvalidationKey::Database {
+      org_id: OrgId::new(org_id),
       db_id: DatabaseId::new(db_id),
     },
-    CatalogInvalidation::Tenant { tenant_id } => InvalidationKey::Tenant {
-      tenant_id: TenantId::new(tenant_id),
+    CatalogInvalidation::Org { org_id } => InvalidationKey::Org {
+      org_id: OrgId::new(org_id),
     },
   }
 }

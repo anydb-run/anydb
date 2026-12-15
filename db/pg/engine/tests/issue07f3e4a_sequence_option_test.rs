@@ -17,7 +17,7 @@ type TestResult = Result<(), String>;
 
 async fn session() -> Result<EmbedSqlSession<MockTiKvClient>, String> {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default()).map_err(|e| e.to_string())?);
-  let (tenant, db, role) = engine
+  let (org, db, role) = engine
     .seed(
       "rev07f3e4a_seq_opt",
       "main_db",
@@ -28,7 +28,7 @@ async fn session() -> Result<EmbedSqlSession<MockTiKvClient>, String> {
     .map_err(|e| e.to_string())?;
   Ok(EmbedSqlSession::new(
     Rc::clone(&engine),
-    auth_lookup(tenant, db, role).identity,
+    auth_lookup(org, db, role).identity,
   ))
 }
 

@@ -155,8 +155,8 @@ pub struct CliFileCfg {
   pub password: Option<String>,
   /// Requested database.
   pub database: Option<String>,
-  /// Tenant selected for the session.
-  pub tenant: Option<String>,
+  /// Org selected for the session.
+  pub org: Option<String>,
   /// API v2 keyspace prefix shared by every engine.
   pub keyspace_prefix: Option<String>,
   /// PD HTTP address.
@@ -168,8 +168,8 @@ pub struct CliFileCfg {
   pub no_tls: Option<bool>,
   /// Default result layout.
   pub format: Option<OutputFormat>,
-  /// Fallback statement timeout applied by `tenant create` and `tenant set-timeout`.
-  pub default_tenant_timeout: Option<String>,
+  /// Fallback statement timeout applied by `org create` and `org set-timeout`.
+  pub default_org_timeout: Option<String>,
 }
 
 /// Fully resolved global configuration.
@@ -179,14 +179,14 @@ pub struct GlobalCfg {
   pub host: String,
   /// PostgreSQL port.
   pub port: u16,
-  /// Login role, possibly in `role@tenant` form.
+  /// Login role, possibly in `role@org` form.
   pub user: String,
   /// Login password.
   pub password: String,
   /// Requested database.
   pub database: Option<String>,
-  /// Explicit tenant selected for the session.
-  pub tenant: Option<String>,
+  /// Explicit org selected for the session.
+  pub org: Option<String>,
   /// API v2 keyspace prefix shared by every engine.
   pub keyspace_prefix: String,
   /// Whether the keyspace prefix was selected explicitly by the user or `.nt`.
@@ -198,30 +198,30 @@ pub struct GlobalCfg {
   /// Default result layout.
   pub format: OutputFormat,
   /// Fallback statement timeout from `.nt`.
-  pub default_tenant_timeout: Option<u64>,
+  pub default_org_timeout: Option<u64>,
   /// Configuration file the values were loaded from.
   pub config_path: Option<String>,
 }
 
 impl GlobalCfg {
-  /// Splits `role@tenant`, returning the bare role and the compound tenant.
+  /// Splits `role@org`, returning the bare role and the compound org.
   pub fn split_user(&self) -> (String, Option<String>) {
-    split_user_tenant(&self.user)
+    split_user_org(&self.user)
   }
 
-  /// Tenant selected explicitly or through a compound role name.
-  pub fn effective_tenant(&self) -> Option<String> {
-    self.tenant.clone().or_else(|| self.split_user().1)
+  /// Org selected explicitly or through a compound role name.
+  pub fn effective_org(&self) -> Option<String> {
+    self.org.clone().or_else(|| self.split_user().1)
   }
 }
 
-/// Splits a `<role>@<tenant>` login name.
+/// Splits a `<role>@<org>` login name.
 ///
 /// A missing or empty part leaves the whole input as the role.
-pub fn split_user_tenant(value: &str) -> (String, Option<String>) {
+pub fn split_user_org(value: &str) -> (String, Option<String>) {
   match value.rsplit_once('@') {
-    Some((role, tenant)) if !role.is_empty() && !tenant.is_empty() => {
-      (String::from(role), Some(String::from(tenant)))
+    Some((role, org)) if !role.is_empty() && !org.is_empty() => {
+      (String::from(role), Some(String::from(org)))
     }
     _ => (String::from(value), None),
   }
@@ -296,8 +296,8 @@ pub struct Target {
   pub port: u16,
   /// Login role exactly as supplied.
   pub user: String,
-  /// Explicit tenant hint sent in the startup packet.
-  pub tenant: Option<String>,
+  /// Explicit org hint sent in the startup packet.
+  pub org: Option<String>,
   /// Requested database.
   pub database: Option<String>,
 }
@@ -309,27 +309,24 @@ impl Target {
       host: cfg.host.clone(),
       port: cfg.port,
       user: cfg.user.clone(),
-      tenant: cfg.tenant.clone(),
+      org: cfg.org.clone(),
       database: cfg.database.clone(),
     }
   }
 
-  /// Tenant displayed for the destination.
-  pub fn display_tenant(&self) -> Option<String> {
-    self
-      .tenant
-      .clone()
-      .or_else(|| split_user_tenant(&self.user).1)
+  /// Org displayed for the destination.
+  pub fn display_org(&self) -> Option<String> {
+    self.org.clone().or_else(|| split_user_org(&self.user).1)
   }
 
-  /// Compact `role@tenant@host:port/database` label.
+  /// Compact `role@org@host:port/database` label.
   pub fn label(&self) -> String {
-    let (role, compound) = split_user_tenant(&self.user);
-    let tenant = self.tenant.clone().or(compound);
+    let (role, compound) = split_user_org(&self.user);
+    let org = self.org.clone().or(compound);
     let mut out = role;
-    if let Some(tenant) = tenant {
+    if let Some(org) = org {
       out.push('@');
-      out.push_str(&tenant);
+      out.push_str(&org);
     }
     out.push('@');
     out.push_str(&self.host);

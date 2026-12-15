@@ -243,7 +243,7 @@ fn hip(text: impl AsRef<str>) -> LocalHipStr<'static> {
 /// Fully materialized offline schema built from a DDL script.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SchemaSnapshot {
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_li: Vec<DatabaseMeta>,
   schema_li: Vec<SchemaMeta>,
   table_li: Vec<TableSnapshot>,
@@ -258,8 +258,8 @@ pub struct SchemaSnapshot {
 /// Materialized rows used to assemble a [`SchemaSnapshot`].
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SchemaSnapshotContent {
-  /// Tenant the snapshot models.
-  pub tenant_id: TenantId,
+  /// Org the snapshot models.
+  pub org_id: OrgId,
   /// Database rows.
   pub db_li: Vec<DatabaseMeta>,
   /// Schema rows.
@@ -281,7 +281,7 @@ impl SchemaSnapshot {
   pub fn from_parts(content: SchemaSnapshotContent) -> Self {
     let index = SnapshotIndex::from_content(&content);
     Self {
-      tenant_id: content.tenant_id,
+      org_id: content.org_id,
       db_li: content.db_li,
       schema_li: content.schema_li,
       table_li: content.table_li,
@@ -319,9 +319,9 @@ impl SchemaSnapshot {
     self.db_li.first().map_or(OFFLINE_DB_ID, |db| db.db_id)
   }
 
-  /// Tenant identifier this snapshot models.
-  pub fn tenant_id(&self) -> TenantId {
-    self.tenant_id
+  /// Org identifier this snapshot models.
+  pub fn org_id(&self) -> OrgId {
+    self.org_id
   }
 
   /// Database rows.

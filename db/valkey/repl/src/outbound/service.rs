@@ -1,6 +1,6 @@
 //! Per-core outbound replication plane shared by the server and its CDC tap.
 //!
-//! Every exported `(tenant, database)` owns one [`OutboundStream`]: a bounded
+//! Every exported `(org, database)` owns one [`OutboundStream`]: a bounded
 //! backlog, the CDC projector of the exported scope and one wake handle per
 //! attached replica. The CDC tap appends encoded batches; a replica transport
 //! reads the backlog from its own offset and waits on its own [`Notify`], so a
@@ -11,7 +11,7 @@ use std::{
   rc::Rc,
 };
 
-use anydb_base::{DatabaseId, EngineKind, TenantId, Tso};
+use anydb_base::{DatabaseId, EngineKind, OrgId, Tso};
 use anydb_cdc::CdcChange;
 use anydb_engine_spi::{LogicalBatch, LogicalMutation};
 use anydb_valkey_proto::RespVersion;
@@ -41,7 +41,7 @@ struct LinkSlot {
 struct OutboundStream {
   /// Backlog, identity and replica list of this stream.
   repl: OutboundRepl,
-  /// Canonical RESP projector of the exported tenant and database.
+  /// Canonical RESP projector of the exported org and database.
   sink: ValkeyReplSink,
   /// Offset preceding the oldest retained segment.
   base_offset: u64,
@@ -72,7 +72,7 @@ impl OutboundStream {
     Ok(Self {
       repl: OutboundRepl::new(cfg)?,
       sink: ValkeyReplSink::new(OutboundCfg::new(
-        scope.tenant_id,
+        scope.org_id,
         scope.db_id,
         phys_db,
         version,
@@ -313,7 +313,7 @@ impl OutboundPlane {
     phys_db: PhysDb,
     version: RespVersion,
   ) -> Result<bool> {
-    let key = (scope.tenant_id.get(), scope.db_id.get());
+    let key = (scope.org_id.get(), scope.db_id.get());
     if self.stream_map.contains_key(&key) {
       return Ok(false);
     }
@@ -330,7 +330,7 @@ impl OutboundPlane {
   pub fn handle(&mut self, session: &mut ReplSession, arg_li: &[&[u8]]) -> Result<ReplReply> {
     let stream = self
       .stream_map
-      .get_mut(&(session.scope.tenant_id.get(), session.scope.db_id.get()))
+      .get_mut(&(session.scope.org_id.get(), session.scope.db_id.get()))
       .ok_or(Error::Scope)?;
     stream.repl.handle(session, arg_li)
   }
@@ -366,7 +366,7 @@ impl OutboundPlane {
     }
     let mut applied = 0_usize;
     let mut changed_scope_li = Vec::new();
-    for (&(tenant_id, db_id), stream) in &mut self.stream_map {
+    for (&(org_id, db_id), stream) in &mut self.stream_map {
       let (stream_applied, progressed) = stream.append_change_li(change_li, resolved_ts)?;
       applied = applied.saturating_add(stream_applied);
       // A sibling scope that already published this batch must wake its
@@ -375,10 +375,7 @@ impl OutboundPlane {
         stream.wake_link_li();
       }
       if progressed && !stream.repl.replica_li().is_empty() {
-        changed_scope_li.push(ReplScope::new(
-          TenantId::new(tenant_id),
-          DatabaseId::new(db_id),
-        ));
+        changed_scope_li.push(ReplScope::new(OrgId::new(org_id), DatabaseId::new(db_id)));
       }
     }
     Ok((applied, changed_scope_li))
@@ -388,7 +385,7 @@ impl OutboundPlane {
   pub fn attach(&mut self, scope: ReplScope, client_id: u64, ip: &str, port: u16) -> bool {
     self
       .stream_map
-      .get_mut(&(scope.tenant_id.get(), scope.db_id.get()))
+      .get_mut(&(scope.org_id.get(), scope.db_id.get()))
       .is_some_and(|stream| {
         stream.attach(client_id, ip, port);
         true
@@ -418,7 +415,7 @@ impl OutboundPlane {
   pub fn wake(&self, scope: ReplScope, client_id: u64) -> Option<Rc<Notify>> {
     self
       .stream_map
-      .get(&(scope.tenant_id.get(), scope.db_id.get()))
+      .get(&(scope.org_id.get(), scope.db_id.get()))
       .and_then(|stream| stream.wake(client_id))
   }
 
@@ -427,7 +424,7 @@ impl OutboundPlane {
   pub fn ack_wait(&self, scope: ReplScope) -> Option<Rc<Notify>> {
     self
       .stream_map
-      .get(&(scope.tenant_id.get(), scope.db_id.get()))
+      .get(&(scope.org_id.get(), scope.db_id.get()))
       .map(OutboundStream::ack_wait)
   }
 
@@ -436,7 +433,7 @@ impl OutboundPlane {
   pub fn count_acked(&self, scope: ReplScope, offset: u64) -> Option<usize> {
     self
       .stream_map
-      .get(&(scope.tenant_id.get(), scope.db_id.get()))
+      .get(&(scope.org_id.get(), scope.db_id.get()))
       .map(|stream| stream.repl.count_acked_at(offset))
   }
 
@@ -445,7 +442,7 @@ impl OutboundPlane {
   pub fn target_offset_for_ts(&self, scope: ReplScope, target_ts: u64) -> Option<u64> {
     self
       .stream_map
-      .get(&(scope.tenant_id.get(), scope.db_id.get()))
+      .get(&(scope.org_id.get(), scope.db_id.get()))
       .and_then(|stream| stream.target_offset_for_ts(target_ts))
   }
 
@@ -454,7 +451,7 @@ impl OutboundPlane {
   pub fn count_acked_at_ts(&self, scope: ReplScope, target_ts: u64) -> Option<usize> {
     self
       .stream_map
-      .get(&(scope.tenant_id.get(), scope.db_id.get()))
+      .get(&(scope.org_id.get(), scope.db_id.get()))
       .map(|stream| stream.count_acked_at_ts(target_ts))
   }
 
@@ -463,7 +460,7 @@ impl OutboundPlane {
   pub fn replica_ack_ts_li(&self, scope: ReplScope) -> Vec<u64> {
     self
       .stream_map
-      .get(&(scope.tenant_id.get(), scope.db_id.get()))
+      .get(&(scope.org_id.get(), scope.db_id.get()))
       .map_or_else(Vec::new, OutboundStream::ack_ts_li)
   }
 
@@ -472,7 +469,7 @@ impl OutboundPlane {
   pub fn aof_fsync(&self, scope: ReplScope) -> Option<bool> {
     self
       .stream_map
-      .get(&(scope.tenant_id.get(), scope.db_id.get()))
+      .get(&(scope.org_id.get(), scope.db_id.get()))
       .map(|stream| stream.repl.aof_fsync_enabled())
   }
 
@@ -481,7 +478,7 @@ impl OutboundPlane {
   pub fn resolved_ts(&self, scope: ReplScope) -> Option<u64> {
     self
       .stream_map
-      .get(&(scope.tenant_id.get(), scope.db_id.get()))
+      .get(&(scope.org_id.get(), scope.db_id.get()))
       .map(|stream| stream.resolved_ts)
   }
 
@@ -493,7 +490,7 @@ impl OutboundPlane {
   pub fn slice_from(&self, scope: ReplScope, offset: u64) -> Option<Vec<u8>> {
     self
       .stream_map
-      .get(&(scope.tenant_id.get(), scope.db_id.get()))
+      .get(&(scope.org_id.get(), scope.db_id.get()))
       .and_then(|stream| stream.repl.backlog().slice_from(offset))
   }
 
@@ -502,7 +499,7 @@ impl OutboundPlane {
   pub fn snapshot_offset(&self, scope: ReplScope, snapshot_ts: u64) -> Option<u64> {
     self
       .stream_map
-      .get(&(scope.tenant_id.get(), scope.db_id.get()))
+      .get(&(scope.org_id.get(), scope.db_id.get()))
       .map(|stream| stream.snapshot_offset(snapshot_ts))
   }
 
@@ -511,7 +508,7 @@ impl OutboundPlane {
   pub fn identity(&self, scope: ReplScope) -> Option<(u64, [u8; REPL_ID_LEN])> {
     self
       .stream_map
-      .get(&(scope.tenant_id.get(), scope.db_id.get()))
+      .get(&(scope.org_id.get(), scope.db_id.get()))
       .map(|stream| {
         (
           stream.repl.identity().offset(),
@@ -525,7 +522,7 @@ impl OutboundPlane {
   pub fn replica_li(&self, scope: ReplScope) -> Vec<Replica> {
     self
       .stream_map
-      .get(&(scope.tenant_id.get(), scope.db_id.get()))
+      .get(&(scope.org_id.get(), scope.db_id.get()))
       .map_or_else(Vec::new, |stream| stream.repl.replica_li().to_vec())
   }
 }

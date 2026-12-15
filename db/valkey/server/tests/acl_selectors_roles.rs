@@ -3,7 +3,7 @@
 use anydb_base::RoleId;
 mod support;
 
-use anydb_base::{AuthCredential, TenantId};
+use anydb_base::{AuthCredential, OrgId};
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_server::{
   AclPolicy, AclUserRecord, SessionControl, ValkeySession,
@@ -447,7 +447,7 @@ fn restrictive_user_document_round_trip_never_widens_commands() {
   policy.apply_clause(b"-@all").expect("-@all");
   policy.apply_clause(b"-get").expect("-get");
   let record = AclUserRecord {
-    tenant_name: LocalHipStr::from("acme"),
+    org_name: LocalHipStr::from("acme"),
     name: LocalHipStr::from("u"),
     enabled: true,
     nopass: false,
@@ -458,14 +458,14 @@ fn restrictive_user_document_round_trip_never_widens_commands() {
     role_name_li: Vec::new(),
     policy: policy.clone(),
   };
-  let raw = encode_acl_user(TenantId::new(1), &record).expect("encode acl user");
-  let decoded = decode_acl_user(TenantId::new(1), "acme", "u", &raw).expect("decode acl user");
+  let raw = encode_acl_user(OrgId::new(1), &record).expect("encode acl user");
+  let decoded = decode_acl_user(OrgId::new(1), "acme", "u", &raw).expect("decode acl user");
   assert!(!decoded.policy.allows_command(b"GET"));
   assert!(!decoded.policy.allows_command(b"SET"));
   assert!(!decoded.policy.allows_key(b"k:1"));
   assert!(!decoded.policy.allows_channel(b"chan"));
 
-  let record_li = policy.record_li(TenantId::new(1), RoleId::new(42), &AuthCredential::None);
+  let record_li = policy.record_li(OrgId::new(1), RoleId::new(42), &AuthCredential::None);
   let restored = AclPolicy::try_from_record_li(&record_li).expect("record roundtrip");
   assert!(!restored.allows_command(b"SET"));
   assert!(!restored.allows_key(b"k:1"));
@@ -602,7 +602,7 @@ fn selector_and_role_round_trip_through_acl_record() {
   policy.apply_clause(b"resetkeys").expect("resetkeys");
   policy.apply_clause(b"nocommands").expect("nocommands");
   policy.apply_clause(b"( ~b:* +@read )").expect("selector");
-  let record_li = policy.record_li(TenantId::new(2), RoleId::new(7), &AuthCredential::None);
+  let record_li = policy.record_li(OrgId::new(2), RoleId::new(7), &AuthCredential::None);
   let restored = AclPolicy::try_from_record_li(&record_li).expect("roundtrip");
   assert_eq!(restored, policy);
   assert!(restored.allows_key(b"b:1"));

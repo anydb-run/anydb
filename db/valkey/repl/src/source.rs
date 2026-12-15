@@ -7,7 +7,7 @@
 
 use core::result::Result as CoreResult;
 
-use anydb_base::{EngineKind, Error, TenantId, Tso};
+use anydb_base::{EngineKind, Error, OrgId, Tso};
 use anydb_cdc::PipelineCfg;
 use anydb_engine_spi::{
   CdcOrigin, ChangeOp, LogicalBatch, LogicalMutation, ReplSourceSpi, ReplicaTag,
@@ -175,12 +175,12 @@ pub const fn pipeline_cfg(start_ts: Tso) -> PipelineCfg {
 #[must_use]
 pub fn replay_key(
   keyspace: &ValkeyKeyspace,
-  tenant_id: TenantId,
+  org_id: OrgId,
   phys_db: PhysDb,
   pos: ReplPos,
 ) -> Vec<u8> {
   let mut payload = Vec::with_capacity(REPL_ID_LEN + 8);
   payload.extend_from_slice(&pos.repl_id);
   payload.extend_from_slice(&pos.offset.to_be_bytes());
-  keyspace.pack(&sub_key(tenant_id, phys_db, 0, SubTag::Group, &payload))
+  keyspace.pack(&sub_key(org_id, phys_db, 0, SubTag::Group, &payload))
 }

@@ -4,7 +4,7 @@
 mod support;
 use std::time::Duration;
 
-use anydb_base::{AuthCredential, KeyspaceId, TenantId, TimeoutBudget};
+use anydb_base::{AuthCredential, KeyspaceId, OrgId, TimeoutBudget};
 use anydb_kv::{KeyspaceCodec, TxnCfg, TxnMode};
 use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
 use anydb_valkey_proto::{RespDecoder, RespFrame, RespVersion};
@@ -13,7 +13,7 @@ use anydb_valkey_store::{PhysDb, ValkeyKeyspace, meta_key};
 use hio::time::sleep;
 use hio_buf::LocalBufMut;
 use hio_sync::AbortSource;
-use support::snapshot::{DEFAULT_USER, MockAuthPlane, MockServer, TENANT, TENANT_ID, snapshot};
+use support::snapshot::{DEFAULT_USER, MockAuthPlane, MockServer, ORG, ORG_ID, snapshot};
 
 fn mock_server() -> MockServer {
   let cluster = MockCluster::new();
@@ -24,7 +24,7 @@ fn mock_server() -> MockServer {
 }
 
 fn auth_default_nopass() -> MockAuthPlane {
-  let auth = support::snapshot::auth_plane(8).with_default_tenant(TENANT);
+  let auth = support::snapshot::auth_plane(8).with_default_org(ORG);
   let mut snap = snapshot(&[]);
   if let Some(role) = snap
     .role_li
@@ -561,7 +561,7 @@ async fn command_replays_a_retryable_transaction_conflict() {
 
   // Hold the container metadata row of `replay` so the first SET attempt loses
   // the optimistic race, then release it while the server retries.
-  let meta = meta_key(TenantId::new(TENANT_ID), PhysDb::identity(0), b"replay");
+  let meta = meta_key(OrgId::new(ORG_ID), PhysDb::identity(0), b"replay");
   let physical = ValkeyKeyspace::new(keyspace_id, "valkey").pack(&meta);
   let mut guard = support::block_on(begin_mock(
     cluster,

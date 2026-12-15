@@ -31,10 +31,10 @@ async fn run(session: &mut EmbedSqlSession<MockTiKvClient>, sql: &str) -> TestRe
 async fn new_session(
   engine: &Rc<EngineCtx<MockTiKvClient>>,
 ) -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error::Error>> {
-  let (tenant, database, role) = engine
+  let (org, database, role) = engine
     .seed("r1j1", "r1j1_db", "r1j1_user", TimeoutCeiling::default())
     .await?;
-  let identity = auth_lookup(tenant, database, role).identity;
+  let identity = auth_lookup(org, database, role).identity;
   Ok(EmbedSqlSession::new(Rc::clone(engine), identity))
 }
 

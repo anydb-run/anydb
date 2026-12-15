@@ -22,7 +22,7 @@ fn opt() -> LoginOpt<'static> {
     password: PASSWORD,
     claim: None,
     claim_name: None,
-    tenant_attr: Some("acme"),
+    org_attr: Some("acme"),
     is_tls: false,
   }
 }
@@ -358,7 +358,7 @@ async fn max_execution_time_interrupts_a_long_statement() {
 }
 
 #[hio::test]
-async fn tenant_ceiling_clamps_the_session_deadline() {
+async fn org_ceiling_clamps_the_session_deadline() {
   let identity = Identity::new(AuthPlugin::MysqlNativePassword);
   let server = harness::spawn(
     harness::auth_with_statement(&identity, 10),

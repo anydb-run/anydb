@@ -43,7 +43,7 @@ pub enum Error {
   /// An inline container body is truncated or internally inconsistent.
   #[error("corrupt valkey replication payload")]
   Corrupt,
-  /// A replication request belongs to another tenant or database.
+  /// A replication request belongs to another org or database.
   #[error("replication scope does not match this keyspace")]
   Scope,
   /// A snapshot barrier transition is illegal.

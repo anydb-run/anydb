@@ -1,9 +1,9 @@
 [package]
 name = "anydb_runtime"
-description = "Protocol-neutral per-core cluster runtime: keyspaces, catalog, tenants, usage, CDC, GC and safe points"
+description = "Protocol-neutral per-core cluster runtime: keyspaces, catalog, orgs, usage, CDC, GC and safe points"
 keywords = ["anydb", "runtime", "tikv", "keyspace", "thread-per-core"]
 categories = ["database", "asynchronous"]
-version.workspace = true
+version = "0.1.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -32,6 +32,6 @@ anydb_grpc.workspace = true
 anydb_kv.workspace = true
 anydb_net.workspace = true
 anydb_store.workspace = true
-anydb_tenant.workspace = true
+anydb_org.workspace = true
 anydb_usage.workspace = true
 

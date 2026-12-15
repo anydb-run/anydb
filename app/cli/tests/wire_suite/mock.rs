@@ -28,8 +28,8 @@ pub(crate) enum Auth {
 pub(crate) struct StartupExpect {
   /// Login role.
   pub(crate) user: &'static str,
-  /// Tenant hint.
-  pub(crate) tenant: Option<&'static str>,
+  /// Org hint.
+  pub(crate) org: Option<&'static str>,
   /// Keyspace hint.
   pub(crate) keyspace: Option<&'static str>,
 }
@@ -190,13 +190,13 @@ pub(crate) fn sasl_initial(body: &[u8]) -> io::Result<&[u8]> {
 fn check_startup(body: &[u8], expect: &StartupExpect) -> io::Result<()> {
   let text = from_utf8(body).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
   let mut user = None;
-  let mut tenant = None;
+  let mut org = None;
   let mut keyspace = None;
   let mut part_iter = text.split_terminator('\0');
   while let (Some(key), Some(value)) = (part_iter.next(), part_iter.next()) {
     match key {
       "user" => user = Some(value),
-      "tenant" => tenant = Some(value),
+      "org" => org = Some(value),
       "keyspace" => keyspace = Some(value),
       _ => {}
     }
@@ -207,10 +207,10 @@ fn check_startup(body: &[u8], expect: &StartupExpect) -> io::Result<()> {
       format!("unexpected startup user {user:?}"),
     ));
   }
-  if tenant != expect.tenant {
+  if org != expect.org {
     return Err(io::Error::new(
       io::ErrorKind::InvalidData,
-      format!("unexpected startup tenant {tenant:?}"),
+      format!("unexpected startup org {org:?}"),
     ));
   }
   if keyspace != expect.keyspace {
@@ -298,7 +298,7 @@ pub(crate) async fn serve(
             &mut conn,
             BeMessage::ErrorResponse(Box::new(ErrorResponse::error(
               state,
-              "requested cap exceeds the tenant ceiling",
+              "requested cap exceeds the org ceiling",
             ))),
           )
           .await?;
@@ -386,7 +386,7 @@ async fn respond_statement(conn: &mut Conn, sql: &str) -> io::Result<()> {
       send_be(conn, BeMessage::CommandComplete { tag: "SELECT 1" }).await
     } else if sql.contains("pg_billing_current") {
       let field_li = Cow::Owned(vec![
-        FieldDescription::new("tenant_id", SqlType::Int8, FormatCode::Text),
+        FieldDescription::new("org_id", SqlType::Int8, FormatCode::Text),
         FieldDescription::new("db_id", SqlType::Int8, FormatCode::Text),
         FieldDescription::new("storage_gb_month", SqlType::Float8, FormatCode::Text),
       ]);
@@ -415,14 +415,8 @@ async fn respond_statement(conn: &mut Conn, sql: &str) -> io::Result<()> {
       .await?;
       send_be(conn, BeMessage::CommandComplete { tag: "SELECT 1" }).await
     }
-  } else if sql.starts_with("CREATE TENANT") {
-    send_be(
-      conn,
-      BeMessage::CommandComplete {
-        tag: "CREATE TENANT",
-      },
-    )
-    .await
+  } else if sql.starts_with("CREATE ORG") {
+    send_be(conn, BeMessage::CommandComplete { tag: "CREATE ORG" }).await
   } else {
     send_be(conn, BeMessage::CommandComplete { tag: "OK" }).await
   }

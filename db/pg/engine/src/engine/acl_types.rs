@@ -1,6 +1,6 @@
 //! Shared constants and persisted payload types for PG ACLs and owners.
 
-use anydb_base::{DatabaseId, RoleId, SchemaId, TableId, TenantId};
+use anydb_base::{DatabaseId, OrgId, RoleId, SchemaId, TableId};
 
 /// Sentinel grantee identifier representing the built-in `PUBLIC` pseudo-role.
 pub(crate) const PUBLIC_ROLE_ID: RoleId = RoleId::new(0);
@@ -123,18 +123,18 @@ pub(crate) struct RoleDefaultPayload {
 /// Decoded ACL snapshot entries assembled during catalog reload.
 #[derive(Debug, Default)]
 pub(crate) struct LoadedAclState {
-  pub strict_db_li: Vec<(TenantId, DatabaseId)>,
-  pub table_acl_li: Vec<(TenantId, DatabaseId, TableAclPayload)>,
-  pub obj_acl_li: Vec<(TenantId, DatabaseId, ObjAclPayload)>,
-  pub obj_owner_li: Vec<(TenantId, DatabaseId, ObjOwnerPayload)>,
-  pub default_acl_li: Vec<(TenantId, DatabaseId, DefaultAclPayload)>,
-  pub role_default_li: Vec<(TenantId, RoleDefaultPayload)>,
+  pub strict_db_li: Vec<(OrgId, DatabaseId)>,
+  pub table_acl_li: Vec<(OrgId, DatabaseId, TableAclPayload)>,
+  pub obj_acl_li: Vec<(OrgId, DatabaseId, ObjAclPayload)>,
+  pub obj_owner_li: Vec<(OrgId, DatabaseId, ObjOwnerPayload)>,
+  pub default_acl_li: Vec<(OrgId, DatabaseId, DefaultAclPayload)>,
+  pub role_default_li: Vec<(OrgId, RoleDefaultPayload)>,
 }
 
 /// Scope and identity of one non-table object ACL record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ObjAclTarget {
-  pub tenant_id: TenantId,
+  pub org_id: OrgId,
   pub db_id: DatabaseId,
   pub kind: ObjAclKind,
   pub obj_id: u64,
@@ -143,7 +143,7 @@ pub(crate) struct ObjAclTarget {
 /// Key identifying one `ALTER DEFAULT PRIVILEGES` entry.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DefaultAclKey {
-  pub tenant_id: TenantId,
+  pub org_id: OrgId,
   pub db_id: DatabaseId,
   pub owner_id: RoleId,
   pub schema_id: SchemaId,

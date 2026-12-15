@@ -44,9 +44,7 @@ pub(super) fn is_volatile_default<B: KvClient>(
   }
   engine
     .tier2
-    .has_volatile_routine_in(auth.tenant_id, auth.db_id, |name| {
-      ident_in_text(&lower, name)
-    })
+    .has_volatile_routine_in(auth.org_id, auth.db_id, |name| ident_in_text(&lower, name))
 }
 
 /// Counts existing rows in `meta` with paginated key-only scans.
@@ -208,7 +206,7 @@ pub(super) async fn exec_add_column_online<B: KvClient>(
   }
 
   engine.catalog.kv.cache().remove(TableKey::new(
-    auth.tenant_id,
+    auth.org_id,
     auth.db_id,
     embed.meta.schema_id,
     embed.meta.table_id,
@@ -231,7 +229,7 @@ pub(super) async fn flush_alter_table_ext<B: KvClient>(
   let tid = embed.meta.table_id.get();
   let part_entry = engine
     .tier2
-    .part_snapshot_for_table(auth.tenant_id, auth.db_id, tid);
+    .part_snapshot_for_table(auth.org_id, auth.db_id, tid);
   let ext_li = catalog_store::encode_table_ext(
     embed.identity_col,
     &embed.fk_li,
@@ -247,7 +245,7 @@ pub(super) async fn flush_alter_table_ext<B: KvClient>(
     .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
   embed.meta.table_version = outcome.table_version;
   engine.catalog.kv.cache().remove(TableKey::new(
-    auth.tenant_id,
+    auth.org_id,
     auth.db_id,
     embed.meta.schema_id,
     embed.meta.table_id,

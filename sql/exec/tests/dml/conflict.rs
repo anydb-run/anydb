@@ -100,7 +100,7 @@ fn analyze_builds_internal_request_and_publishes_sys_stats() -> TestResult {
     assert_eq!(resp.column_li[0].ndv, 2);
     assert!(resp.column_li[0].sketch.is_some());
 
-    let key = stats_key(TenantId::new(1), DatabaseId::new(2), 1024, 2);
+    let key = stats_key(OrgId::new(1), DatabaseId::new(2), 1024, 2);
     let raw = {
       let mut txn = txn.lock().await;
       txn.get(&key).await?

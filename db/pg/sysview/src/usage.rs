@@ -1,6 +1,6 @@
 //! Billing arithmetic over `SYS_USAGE_*` counters.
 //!
-//! `storage_byte_sec` is a `u128`, so a long-lived tenant cannot overflow a
+//! `storage_byte_sec` is a `u128`, so a long-lived org cannot overflow a
 //! 64-bit counter. Idle databases write no empty bucket: the current logical
 //! size is multiplied by the elapsed seconds when the view is read.
 

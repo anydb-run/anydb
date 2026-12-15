@@ -106,7 +106,7 @@ async fn eval_sql_srf_map_at<B: KvClient>(
   let routine_li = ctx
     .engine
     .tier2
-    .sql_function_li(ctx.auth.tenant_id, ctx.auth.db_id);
+    .sql_function_li(ctx.auth.org_id, ctx.auth.db_id);
   let mut routine_map = HashMap::with_capacity(routine_li.len());
   for routine in routine_li {
     routine_map.insert(routine.runtime_key(), routine);

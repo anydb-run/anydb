@@ -1,13 +1,13 @@
 //! Commit-timestamp alignment for `OutboundPlane` replication acknowledgements.
 
-use anydb_base::{DatabaseId, TenantId, Tso};
+use anydb_base::{DatabaseId, OrgId, Tso};
 use anydb_cdc::CdcChange;
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_repl::{OutboundPlane, ReplScope};
 use anydb_valkey_store::{PhysDb, ValkeyMeta, ValkeyType, encode_meta, meta_key};
 
 fn scope() -> ReplScope {
-  ReplScope::new(TenantId::new(7), DatabaseId::new(0))
+  ReplScope::new(OrgId::new(7), DatabaseId::new(0))
 }
 
 fn string_meta(version: u64, value: &[u8]) -> Vec<u8> {
@@ -26,7 +26,7 @@ fn string_meta(version: u64, value: &[u8]) -> Vec<u8> {
 fn put_change(key: &[u8], value: &[u8], commit_ts: u64) -> CdcChange {
   let phys = PhysDb::identity(0);
   CdcChange::put(
-    meta_key(TenantId::new(7), phys, key),
+    meta_key(OrgId::new(7), phys, key),
     string_meta(commit_ts, value),
     Tso::new(commit_ts.saturating_sub(1)),
     Tso::new(commit_ts),

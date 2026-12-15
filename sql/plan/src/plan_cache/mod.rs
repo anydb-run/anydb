@@ -2,7 +2,7 @@
 //!
 //! A plan is reusable only when every session fact that changes name
 //! resolution or row security matches, so the key pins the catalog epoch, the
-//! tenant/database/role identity, the row-security bypass, the SQL mode bits,
+//! org/database/role identity, the row-security bypass, the SQL mode bits,
 //! the effective `search_path`, the session time zone, the bind-parameter types
 //! and the normalized statement text. The cache lives behind one [`Rc`] per
 //! reactor; owners never share it across cores.
@@ -19,7 +19,7 @@ use core::{
 };
 use std::{cell::RefCell, rc::Rc};
 
-use anydb_base::{BoundedLru, DatabaseId, EngineKind, RoleId, SqlType, TableId, TenantId};
+use anydb_base::{BoundedLru, DatabaseId, EngineKind, OrgId, RoleId, SqlType, TableId};
 use anydb_sql_dialect::MariaDbSqlMode;
 use ihash::IHasher;
 use smallvec::SmallVec;
@@ -43,8 +43,8 @@ pub struct PlanKey {
   pub engine: EngineKind,
   /// Catalog epoch; a DDL or statistics change bumps it.
   pub epoch: u64,
-  /// Owning tenant.
-  pub tenant_id: TenantId,
+  /// Owning org.
+  pub org_id: OrgId,
   /// Current database.
   pub db_id: DatabaseId,
   /// Authenticated role.
@@ -75,8 +75,8 @@ pub struct PlanKeyRef<'a> {
   pub engine: EngineKind,
   /// Catalog epoch.
   pub epoch: u64,
-  /// Owning tenant.
-  pub tenant_id: TenantId,
+  /// Owning org.
+  pub org_id: OrgId,
   /// Current database.
   pub db_id: DatabaseId,
   /// Authenticated role.
@@ -103,7 +103,7 @@ impl Hash for PlanKeyRef<'_> {
     // hash exactly like their borrowed `str` and slice forms.
     self.engine.hash(state);
     self.epoch.hash(state);
-    self.tenant_id.hash(state);
+    self.org_id.hash(state);
     self.db_id.hash(state);
     self.role_id.hash(state);
     self.bypass_rls.hash(state);
@@ -122,7 +122,7 @@ impl PlanKey {
     Self {
       engine: scope.engine,
       epoch: scope.epoch,
-      tenant_id: scope.tenant_id,
+      org_id: scope.org_id,
       db_id: scope.db_id,
       role_id: scope.role_id,
       bypass_rls: scope.bypass_rls,
@@ -151,7 +151,7 @@ impl PlanKey {
     PlanKeyRef {
       engine: self.engine,
       epoch: self.epoch,
-      tenant_id: self.tenant_id,
+      org_id: self.org_id,
       db_id: self.db_id,
       role_id: self.role_id,
       bypass_rls: self.bypass_rls,
@@ -169,7 +169,7 @@ impl PlanKey {
   fn eq_ref(&self, other: &PlanKeyRef<'_>) -> bool {
     self.engine == other.engine
       && self.epoch == other.epoch
-      && self.tenant_id == other.tenant_id
+      && self.org_id == other.org_id
       && self.db_id == other.db_id
       && self.role_id == other.role_id
       && self.bypass_rls == other.bypass_rls
@@ -189,8 +189,8 @@ pub struct PlanScope {
   pub engine: EngineKind,
   /// Catalog epoch.
   pub epoch: u64,
-  /// Owning tenant.
-  pub tenant_id: TenantId,
+  /// Owning org.
+  pub org_id: OrgId,
   /// Current database.
   pub db_id: DatabaseId,
   /// Authenticated role.
@@ -214,7 +214,7 @@ impl PlanScope {
   pub fn new(
     engine: EngineKind,
     epoch: u64,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     role_id: RoleId,
     bypass_rls: bool,
@@ -222,7 +222,7 @@ impl PlanScope {
     Self {
       engine,
       epoch,
-      tenant_id,
+      org_id,
       db_id,
       role_id,
       bypass_rls,
@@ -276,7 +276,7 @@ impl PlanScope {
     PlanScopeRef {
       engine: self.engine,
       epoch: self.epoch,
-      tenant_id: self.tenant_id,
+      org_id: self.org_id,
       db_id: self.db_id,
       role_id: self.role_id,
       bypass_rls: self.bypass_rls,
@@ -294,8 +294,8 @@ pub struct PlanScopeRef<'a> {
   pub engine: EngineKind,
   /// Catalog epoch.
   pub epoch: u64,
-  /// Owning tenant.
-  pub tenant_id: TenantId,
+  /// Owning org.
+  pub org_id: OrgId,
   /// Current database.
   pub db_id: DatabaseId,
   /// Authenticated role.
@@ -322,7 +322,7 @@ impl<'a> PlanScopeRef<'a> {
     PlanKeyRef {
       engine: self.engine,
       epoch: self.epoch,
-      tenant_id: self.tenant_id,
+      org_id: self.org_id,
       db_id: self.db_id,
       role_id: self.role_id,
       bypass_rls: self.bypass_rls,

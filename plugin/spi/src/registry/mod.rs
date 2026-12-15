@@ -2,7 +2,7 @@
 //!
 //! The registry splits cleanly into focused submodules:
 //! 1. `mod` owns the per-core state, the immutable built-in catalog handle, the
-//!    core-wide preinstalled view and the per-`(tenant, database)` explicit view map;
+//!    core-wide preinstalled view and the per-`(org, database)` explicit view map;
 //! 2. `install` installs, records and drops extensions;
 //! 3. `resolve` resolves functions, operators, types and GUCs and lists views;
 //! 4. `undo` applies the savepoint-aware reverse operations of `PluginDelta`.
@@ -19,7 +19,7 @@ mod undo;
 
 use core::fmt;
 
-use anydb_base::{DatabaseId, SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SqlType, TenantId};
+use anydb_base::{DatabaseId, OrgId, SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SqlType};
 use ihash::{HashMap, HashMapExt};
 pub use resolve::{AvailableExtension, FuncSig, InstalledExtension};
 use undo::{
@@ -53,7 +53,7 @@ pub struct InstallExtOpt<'a> {
 pub(super) enum PluginTarget {
   /// Core-wide view shared by every database.
   Preinstalled,
-  /// Explicit install view owned by one `(tenant, database)`.
+  /// Explicit install view owned by one `(org, database)`.
   Scope(PluginScope),
 }
 
@@ -65,7 +65,7 @@ pub struct PluginRegistry {
   preinstalled: DbPluginState,
   /// Database view selected by scope-less lookups.
   active_scope: PluginScope,
-  /// Per-`(tenant, database, generation)` explicit install views.
+  /// Per-`(org, database, generation)` explicit install views.
   db_map: HashMap<PluginScope, DbPluginState>,
   /// Monotonic access counter for LRU eviction of inactive scopes.
   access_tick: u64,
@@ -163,9 +163,9 @@ impl PluginRegistry {
     self.db_map.remove(&scope)
   }
 
-  /// Removes every generation of `(tenant_id, db_id)` from `db_map`, returning removed count.
-  pub fn remove_db_scope_li(&mut self, tenant_id: TenantId, db_id: DatabaseId) -> usize {
-    let target = PluginScope::new(tenant_id, db_id);
+  /// Removes every generation of `(org_id, db_id)` from `db_map`, returning removed count.
+  pub fn remove_db_scope_li(&mut self, org_id: OrgId, db_id: DatabaseId) -> usize {
+    let target = PluginScope::new(org_id, db_id);
     let drop_li: Vec<PluginScope> = self
       .db_map
       .keys()

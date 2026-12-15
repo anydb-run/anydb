@@ -1,8 +1,8 @@
-//! Issue 15 delta: tenants and logical replication DDL.
+//! Issue 15 delta: orgs and logical replication DDL.
 
 use anydb_parser::{
-  AlterObject, CreateObject, DropKind, DropStmt, Node, PublicationAction, Stmt, SubscriptionAction,
-  TenantAction, parse,
+  AlterObject, CreateObject, DropKind, DropStmt, Node, OrgAction, PublicationAction, Stmt,
+  SubscriptionAction, parse,
 };
 
 mod common;
@@ -20,67 +20,67 @@ macro_rules! parsed {
 }
 
 #[test]
-fn tenant_ddl_and_session() {
-  let parsed = parsed!("CREATE TENANT IF NOT EXISTS acme WITH (region = 'us', shard = 3)");
+fn org_ddl_and_session() {
+  let parsed = parsed!("CREATE ORG IF NOT EXISTS acme WITH (region = 'us', shard = 3)");
   let Stmt::Create(create) = parsed.stmt(parsed.stmt_li[0]) else {
-    unreachable!("expected CREATE TENANT");
+    unreachable!("expected CREATE ORG");
   };
-  let CreateObject::Tenant(tenant) = &create.object else {
-    unreachable!("expected tenant object");
+  let CreateObject::Org(org) = &create.object else {
+    unreachable!("expected org object");
   };
-  assert!(tenant.if_not_exists);
-  assert_eq!(parsed.arena.list_slice(tenant.name).len(), 1);
-  assert_eq!(parsed.arena.list_slice(tenant.option_li).len(), 2);
+  assert!(org.if_not_exists);
+  assert_eq!(parsed.arena.list_slice(org.name).len(), 1);
+  assert_eq!(parsed.arena.list_slice(org.option_li).len(), 2);
 
-  let parsed = parsed!("ALTER TENANT IF EXISTS acme SET (region = 'eu')");
+  let parsed = parsed!("ALTER ORG IF EXISTS acme SET (region = 'eu')");
   let Stmt::Alter(alter) = parsed.stmt(parsed.stmt_li[0]) else {
-    unreachable!("expected ALTER TENANT");
+    unreachable!("expected ALTER ORG");
   };
-  let AlterObject::Tenant(tenant) = &alter.object else {
-    unreachable!("expected ALTER TENANT");
+  let AlterObject::Org(org) = &alter.object else {
+    unreachable!("expected ALTER ORG");
   };
-  assert_eq!(tenant.action, TenantAction::Set);
-  assert_eq!(parsed.arena.list_slice(tenant.option_li).len(), 1);
-  let option = parsed.arena.list_slice(tenant.option_li)[0];
+  assert_eq!(org.action, OrgAction::Set);
+  assert_eq!(parsed.arena.list_slice(org.option_li).len(), 1);
+  let option = parsed.arena.list_slice(org.option_li)[0];
   let Node::Option(option) = parsed.arena.node(option) else {
-    unreachable!("expected tenant option");
+    unreachable!("expected org option");
   };
   assert_eq!(option.name.as_str(), "region");
 
-  let parsed = parsed!("ALTER TENANT acme RENAME TO acme2");
+  let parsed = parsed!("ALTER ORG acme RENAME TO acme2");
   let Stmt::Alter(alter) = parsed.stmt(parsed.stmt_li[0]) else {
-    unreachable!("expected ALTER TENANT");
+    unreachable!("expected ALTER ORG");
   };
-  let AlterObject::Tenant(tenant) = &alter.object else {
-    unreachable!("expected ALTER TENANT");
+  let AlterObject::Org(org) = &alter.object else {
+    unreachable!("expected ALTER ORG");
   };
-  assert_eq!(tenant.action, TenantAction::Rename);
-  assert!(tenant.new_name.is_some());
+  assert_eq!(org.action, OrgAction::Rename);
+  assert!(org.new_name.is_some());
 
-  let parsed = parsed!("DROP TENANT IF EXISTS acme CASCADE");
+  let parsed = parsed!("DROP ORG IF EXISTS acme CASCADE");
   let Stmt::Drop(drop) = parsed.stmt(parsed.stmt_li[0]) else {
-    unreachable!("expected DROP TENANT");
+    unreachable!("expected DROP ORG");
   };
-  assert_eq!(drop.kind, DropKind::Tenant);
+  assert_eq!(drop.kind, DropKind::Org);
   assert!(drop.if_exists);
   assert_eq!(parsed.arena.list_slice(drop.name_li).len(), 1);
 
-  let parsed = parsed!("USE TENANT acme");
-  let Stmt::UseTenant(use_tenant) = parsed.stmt(parsed.stmt_li[0]) else {
-    unreachable!("expected USE TENANT");
+  let parsed = parsed!("USE ORG acme");
+  let Stmt::UseOrg(use_org) = parsed.stmt(parsed.stmt_li[0]) else {
+    unreachable!("expected USE ORG");
   };
-  assert_eq!(parsed.arena.list_slice(use_tenant.name).len(), 1);
+  assert_eq!(parsed.arena.list_slice(use_org.name).len(), 1);
 
   for sql in [
-    "SET tenant = 'acme'",
+    "SET org = 'acme'",
     "SET search_path TO app, public",
     "SET statement_timeout = 5000",
     "SET lock_timeout = 100",
     "SET transaction_timeout = 1000",
     "SET idle_in_transaction_session_timeout = 1000",
     "SET idle_session_timeout = 1000",
-    "SHOW tenant",
-    "RESET tenant",
+    "SHOW org",
+    "RESET org",
   ] {
     let parsed = parsed!(sql);
     assert!(matches!(
@@ -89,7 +89,7 @@ fn tenant_ddl_and_session() {
     ));
   }
 
-  let parsed = parsed!("SET tenant = 'acme'");
+  let parsed = parsed!("SET org = 'acme'");
   let Stmt::Set(set) = parsed.stmt(parsed.stmt_li[0]) else {
     unreachable!("expected SET");
   };
@@ -97,7 +97,7 @@ fn tenant_ddl_and_session() {
   let Node::Ident(name) = parsed.arena.node(name) else {
     unreachable!("expected SET name");
   };
-  assert_eq!(name.as_str(), "tenant");
+  assert_eq!(name.as_str(), "org");
   assert_eq!(parsed.arena.list_slice(set.value_li).len(), 1);
 }
 

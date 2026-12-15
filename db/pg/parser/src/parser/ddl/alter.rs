@@ -21,10 +21,10 @@ impl<'a> Parser<'a> {
   pub(crate) fn parse_alter_stmt(&mut self, start: u32) -> Result<StmtId> {
     self.expect_kw(word::ALTER)?;
     let mut if_exists = false;
-    let object = if self.is_soft_kw(word::TENANT) {
-      let (tenant, flag) = self.parse_alter_tenant()?;
+    let object = if self.is_soft_kw(word::ORG) {
+      let (org, flag) = self.parse_alter_org()?;
       if_exists = flag;
-      AlterObject::Tenant(tenant)
+      AlterObject::Org(org)
     } else {
       match self.current_keyword() {
         word::DATABASE => AlterObject::Database(self.parse_alter_database()?),
@@ -512,9 +512,9 @@ impl<'a> Parser<'a> {
   /// Parses `DROP`.
   pub(crate) fn parse_drop_stmt(&mut self, start: u32) -> Result<StmtId> {
     self.expect_kw(word::DROP)?;
-    let kind = if self.is_soft_kw(word::TENANT) {
+    let kind = if self.is_soft_kw(word::ORG) {
       self.bump()?;
-      DropKind::Tenant
+      DropKind::Org
     } else {
       match self.current_keyword() {
         word::DATABASE => {

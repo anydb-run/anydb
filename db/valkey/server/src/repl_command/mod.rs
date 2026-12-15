@@ -1,8 +1,8 @@
 //! Replication commands: `REPLICAOF`, `SLAVEOF`, `ROLE`, `INFO` and the
 //! outbound `REPLCONF`/`PSYNC`/`SYNC` handshake.
 //!
-//! Each tenant owns one inbound upstream link, so a command issued by one
-//! tenant never observes or replaces the replication state of another.
+//! Each org owns one inbound upstream link, so a command issued by one
+//! org never observes or replaces the replication state of another.
 //! `REPLICAOF` dials the primary before it acknowledges, then hands the socket
 //! to [`replicaof_run`]; `REPLICAOF NO ONE` aborts that task and keeps the last
 //! durable checkpoint so a later link can resume partially. The outbound half
@@ -14,7 +14,7 @@ mod plane;
 use core::cell::Cell;
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, Error as BaseError, TenantId};
+use anydb_base::{DatabaseId, Error as BaseError, OrgId};
 use anydb_kv::{GcPd, KvClient};
 use anydb_valkey_proto::{
   CmdArgLi, DEFAULT_PORT, put_array_len, put_bulk, put_err_msg, put_integer, put_ok,
@@ -60,7 +60,7 @@ struct FullResyncReq {
 
 /// Store scope and watermark of one streamed snapshot.
 struct SnapshotScope {
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   snapshot_ts: u64,
 }
@@ -106,8 +106,8 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
   /// attachment travels with its own acknowledged offset, so a sibling whose
   /// `WAIT` offset sits below one replica but above another never counts the
   /// laggard.
-  pub(crate) fn broadcast_repl_scope(&self, tenant_id: TenantId, db_id: DatabaseId) {
-    let scope = ReplScope::new(tenant_id, db_id);
+  pub(crate) fn broadcast_repl_scope(&self, org_id: OrgId, db_id: DatabaseId) {
+    let scope = ReplScope::new(org_id, db_id);
     let plane = self.outbound.borrow();
     let ack_offset_li: Vec<u64> = plane
       .replica_li(scope)
@@ -118,7 +118,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     let resolved_ts = plane.resolved_ts(scope).unwrap_or(0);
     drop(plane);
     let _ = self.broadcast_repl_progress(
-      (tenant_id.get(), db_id.get()),
+      (org_id.get(), db_id.get()),
       ack_offset_li,
       ack_ts_li,
       resolved_ts,
@@ -132,13 +132,13 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     list: &CmdArgLi<'_>,
     out: &mut LocalBufMut,
   ) -> Result<SessionControl> {
-    let tenant_id = session.tenant_id();
+    let org_id = session.org_id();
     let arg_li = list.rest();
     if arg_li.len() == 2
       && arg_li[0].as_bytes().eq_ignore_ascii_case(b"NO")
       && arg_li[1].as_bytes().eq_ignore_ascii_case(b"ONE")
     {
-      self.repl.borrow_mut().clear(tenant_id);
+      self.repl.borrow_mut().clear(org_id);
       put_ok(out)?;
       return Ok(SessionControl::Continue);
     }
@@ -154,10 +154,10 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       put_err_msg(out, b"invalid master port")?;
       return Ok(SessionControl::Continue);
     };
-    // A new upstream replaces the previous link of this tenant, so its task
+    // A new upstream replaces the previous link of this org, so its task
     // must stop before the fresh one can own the shared checkpoint.
-    self.repl.borrow_mut().clear(tenant_id);
-    let checkpoint = self.repl.borrow().checkpoint(tenant_id);
+    self.repl.borrow_mut().clear(org_id);
+    let checkpoint = self.repl.borrow().checkpoint(org_id);
     let mut cfg = ReplicaCfg::new(host.as_str(), port, DEFAULT_PORT);
     if let Some(pos) = checkpoint {
       cfg = cfg.with_checkpoint(pos);
@@ -169,7 +169,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       return Ok(SessionControl::Continue);
     };
     let (store, queue) = self
-      .replica_engine_pair(session.tenant_id(), session.db_id)
+      .replica_engine_pair(session.org_id(), session.db_id)
       .await?;
     let start = checkpoint.unwrap_or_default();
     let apply = match ValkeyStoreApply::new(store, queue, start) {
@@ -200,7 +200,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       }
     });
     self.repl.borrow_mut().set(
-      tenant_id,
+      org_id,
       Upstream {
         host,
         port,
@@ -217,21 +217,21 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
   /// Builds the private store and queue engines of one inbound applier.
   async fn replica_engine_pair(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
   ) -> Result<(ValkeyStore<B>, ValkeyQueue<B>)> {
-    let entry = self.backend.ensure_db(tenant_id, db_id, false).await?;
-    let base = self.backend.open(tenant_id, db_id)?;
+    let entry = self.backend.ensure_db(org_id, db_id, false).await?;
+    let base = self.backend.open(org_id, db_id)?;
     let client = self.backend.client().clone();
     let keyspace = base.keyspace().clone();
-    let store = ValkeyStore::new(client.clone(), keyspace.clone(), tenant_id, db_id)?
+    let store = ValkeyStore::new(client.clone(), keyspace.clone(), org_id, db_id)?
       .with_db_map(entry)
       .with_inline_max_byte(base.inline_max_byte());
     let cfg = QueueCfg {
       inline_max_bytes: base.inline_max_byte().clamp(1, STRING_CHUNK_BYTES),
       ..QueueCfg::default()
     };
-    let queue = ValkeyQueue::new(client, keyspace, tenant_id, db_id, cfg)?.with_db_map(entry);
+    let queue = ValkeyQueue::new(client, keyspace, org_id, db_id, cfg)?.with_db_map(entry);
     Ok((store, queue))
   }
 
@@ -244,10 +244,10 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     out: &mut LocalBufMut,
     abort: &AbortToken,
   ) -> Result<SessionControl> {
-    let tenant_id = session.tenant_id();
+    let org_id = session.org_id();
     let db_id = session.db_id;
-    let entry = self.backend.ensure_db(tenant_id, db_id, false).await?;
-    let scope = ReplScope::new(tenant_id, db_id);
+    let entry = self.backend.ensure_db(org_id, db_id, false).await?;
+    let scope = ReplScope::new(org_id, db_id);
     let phys_db = entry.phys;
     {
       let mut plane = self.outbound.borrow_mut();
@@ -292,7 +292,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
             .borrow_mut()
             .ack_client(session.client_id, link.session.ack_offset)
         {
-          self.broadcast_repl_scope(scope.tenant_id, scope.db_id);
+          self.broadcast_repl_scope(scope.org_id, scope.db_id);
         }
         SessionControl::Continue
       }
@@ -301,7 +301,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
         SessionControl::Continue
       }
       ReplReply::Wait(plan) => {
-        let target_ts = session.last_write_ts(tenant_id, db_id);
+        let target_ts = session.last_write_ts(org_id, db_id);
         let acked = self
           .await_replica_ack(scope, plan.want, plan.timeout_ms, target_ts, abort)
           .await;
@@ -311,7 +311,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       ReplReply::WaitAof(plan) => {
         let local_ok =
           i64::from(plan.local == 0 || self.outbound.borrow().aof_fsync(scope).unwrap_or(false));
-        let target_ts = session.last_write_ts(tenant_id, db_id);
+        let target_ts = session.last_write_ts(org_id, db_id);
         let acked = self
           .await_replica_ack(scope, plan.want, plan.timeout_ms, target_ts, abort)
           .await;
@@ -333,7 +333,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
         } else {
           // The status line is written after the snapshot offset is aligned, so
           // the replica resumes at the exact byte its stream continues from.
-          let view = self.backend.open(tenant_id, db_id)?.snapshot_view().await?;
+          let view = self.backend.open(org_id, db_id)?.snapshot_view().await?;
           let snapshot_ts = match view {
             View::Snapshot { ts, .. } => ts,
             View::Txn(_) => {
@@ -359,7 +359,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
           .outbound
           .borrow_mut()
           .attach(scope, session.client_id, &ip, port);
-        self.broadcast_repl_scope(tenant_id, db_id);
+        self.broadcast_repl_scope(org_id, db_id);
         SessionControl::Replica
       }
     };
@@ -396,7 +396,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
           changed_scope_li
             .into_iter()
             .map(|scope| ReplProg {
-              scope: (scope.tenant_id.get(), scope.db_id.get()),
+              scope: (scope.org_id.get(), scope.db_id.get()),
               from_core: core_id,
               ack_offset_li: plane
                 .replica_li(scope)
@@ -506,7 +506,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
         Either::Right(Either::Left(Ok(Some(arg_li)))) => {
           if let Some(ack) = replica_ack_offset(&arg_li)? {
             self.outbound.borrow_mut().ack_client(client_id, ack);
-            self.broadcast_repl_scope(scope.tenant_id, scope.db_id);
+            self.broadcast_repl_scope(scope.org_id, scope.db_id);
           }
         }
         Either::Right(Either::Left(Ok(None) | Err(_))) => return Ok(()),
@@ -602,11 +602,11 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     abort: &AbortToken,
     kill: &AbortToken,
   ) -> Result<()> {
-    let tenant_id = conn.session.tenant_id();
+    let org_id = conn.session.org_id();
     let db_id = conn.session.db_id;
-    self.backend.ensure_db(tenant_id, db_id, false).await?;
+    self.backend.ensure_db(org_id, db_id, false).await?;
     let scope = SnapshotScope {
-      tenant_id,
+      org_id,
       db_id,
       snapshot_ts: lease.snapshot_ts(),
     };
@@ -655,8 +655,8 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     abort: &AbortToken,
     kill: &AbortToken,
   ) -> Result<u64> {
-    let store = self.backend.open(scope.tenant_id, scope.db_id)?;
-    let queue = self.backend.open_queue(scope.tenant_id, scope.db_id)?;
+    let store = self.backend.open(scope.org_id, scope.db_id)?;
+    let queue = self.backend.open_queue(scope.org_id, scope.db_id)?;
     let mut cursor =
       StoreSnapshotCursor::open_at(store, queue, SNAPSHOT_PAGE_CNT, scope.snapshot_ts)
         .map_err(repl_error)?;
@@ -695,7 +695,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     out: &mut LocalBufMut,
   ) -> Result<SessionControl> {
     let plane = self.repl.borrow();
-    if let Some(upstream) = plane.upstream(session.tenant_id()) {
+    if let Some(upstream) = plane.upstream(session.org_id()) {
       let state = match upstream.state() {
         ReplicaState::Stream => "connected",
         ReplicaState::Snapshot => "sync",
@@ -709,7 +709,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
       put_integer(out, clamp_i64(upstream.offset()))?;
       return Ok(SessionControl::Continue);
     }
-    let scope = ReplScope::new(session.tenant_id(), session.db_id);
+    let scope = ReplScope::new(session.org_id(), session.db_id);
     let plane = self.outbound.borrow();
     let replica_li = plane.replica_li(scope);
     let offset = plane
@@ -730,9 +730,9 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
 
   /// Renders the `Replication` section of `INFO`.
   pub(crate) fn replication_info(&self, session: &ValkeySession) -> String {
-    let tenant_id = session.tenant_id();
+    let org_id = session.org_id();
     let plane = self.repl.borrow();
-    if let Some(upstream) = plane.upstream(tenant_id) {
+    if let Some(upstream) = plane.upstream(org_id) {
       let link = if upstream.is_linked() { "up" } else { "down" };
       let raw_repl_id = upstream.repl_id();
       let repl_id = if is_repl_id(&raw_repl_id) {
@@ -757,7 +757,7 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
         upstream.offset()
       );
     }
-    let scope = ReplScope::new(tenant_id, session.db_id);
+    let scope = ReplScope::new(org_id, session.db_id);
     let plane = self.outbound.borrow();
     let replica_li = plane.replica_li(scope);
     let (offset, repl_id) = plane

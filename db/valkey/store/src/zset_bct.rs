@@ -314,13 +314,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       }
       self.zset_bct_put_shard(version, to_start, shard, next, delta.mutation_li);
       if cur > 0 {
-        let key = zset_bct_shard_key(
-          self.tenant_id,
-          self.phys_db.get(),
-          version,
-          from_start,
-          shard,
-        );
+        let key = zset_bct_shard_key(self.org_id, self.phys_db.get(), version, from_start, shard);
         delta.mutation_li.push(MutationEntry::delete(&key));
       }
     }
@@ -342,7 +336,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let key_li: Vec<Vec<u8>> = probe_li
       .iter()
       .map(|(start, shard)| {
-        zset_bct_shard_key(self.tenant_id, self.phys_db.get(), version, *start, *shard)
+        zset_bct_shard_key(self.org_id, self.phys_db.get(), version, *start, *shard)
       })
       .collect();
     let raw_li = self.view_get_li(view, key_li).await?;
@@ -663,7 +657,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     count: u64,
     mutation_li: &mut Vec<MutationEntry>,
   ) {
-    let key = zset_bct_shard_key(self.tenant_id, self.phys_db.get(), version, start, shard);
+    let key = zset_bct_shard_key(self.org_id, self.phys_db.get(), version, start, shard);
     if count == 0 {
       mutation_li.push(MutationEntry::delete(&key));
       return;

@@ -54,7 +54,7 @@ impl<B: KvClient> DdlExecutor<B> {
     let lease = self
       .queue
       .try_table_lease(
-        meta.tenant_id.get(),
+        meta.org_id.get(),
         meta.db_id.get(),
         meta.table_id.get(),
         budget,
@@ -83,7 +83,7 @@ impl<B: KvClient> DdlExecutor<B> {
     let lease = self
       .queue
       .try_table_lease(
-        meta.tenant_id.get(),
+        meta.org_id.get(),
         meta.db_id.get(),
         meta.table_id.get(),
         budget,
@@ -113,7 +113,7 @@ impl<B: KvClient> DdlExecutor<B> {
     let lease = self
       .queue
       .try_table_lease(
-        meta.tenant_id.get(),
+        meta.org_id.get(),
         meta.db_id.get(),
         meta.table_id.get(),
         budget,
@@ -345,7 +345,7 @@ impl<B: KvClient> DdlExecutor<B> {
       self.wait_schema_convergence(fence, budget, abort).await?;
     }
     let key = AutoIdKey::column(
-      next.tenant_id.get(),
+      next.org_id.get(),
       next.db_id.get(),
       next.table_id.get(),
       col_id.get(),

@@ -638,7 +638,7 @@ async fn mid_txn_stop_keeps_the_committed_watermark_and_replays() {
   let identity = Identity::new(AuthPlugin::MysqlNativePassword);
   let master = FakeMaster::spawn();
   let fixture = spawn_fixture(&identity).await;
-  let (tenant_id, db_id) = fixture.slot_owner().await;
+  let (org_id, db_id) = fixture.slot_owner().await;
   let mut client = Client::dial(fixture.addr).await.expect("dial");
   client.login(&identity, &opt()).await.expect("login");
   // Row assertions run on a second session: a data statement binds its
@@ -667,7 +667,7 @@ async fn mid_txn_stop_keeps_the_committed_watermark_and_replays() {
 
   assert!(
     until(
-      || fixture.slot_pos(tenant_id, db_id) == Some(master.plan.script.committed_pos),
+      || fixture.slot_pos(org_id, db_id) == Some(master.plan.script.committed_pos),
       LEASE_WINDOW,
     )
     .await,
@@ -679,15 +679,11 @@ async fn mid_txn_stop_keeps_the_committed_watermark_and_replays() {
   sleep(APPLY_PAUSE).await;
   assert_eq!(client.query("STOP SLAVE").await.expect("stop")[0][0], 0x00);
   assert!(
-    until(
-      || fixture.lease_row(tenant_id, db_id).is_none(),
-      RENEW_WINDOW,
-    )
-    .await,
+    until(|| fixture.lease_row(org_id, db_id).is_none(), RENEW_WINDOW,).await,
     "STOP SLAVE must release the subscription lease"
   );
   assert_eq!(
-    fixture.slot_pos(tenant_id, db_id),
+    fixture.slot_pos(org_id, db_id),
     Some(master.plan.script.committed_pos),
     "the durable position must stay at the committed Xid, never past the open transaction"
   );
@@ -718,7 +714,7 @@ async fn mid_txn_stop_keeps_the_committed_watermark_and_replays() {
   );
   assert!(
     until(
-      || fixture.slot_pos(tenant_id, db_id) == Some(master.plan.script.held_pos),
+      || fixture.slot_pos(org_id, db_id) == Some(master.plan.script.held_pos),
       RENEW_WINDOW,
     )
     .await,
@@ -746,7 +742,7 @@ async fn rotate_persists_the_new_file_and_offset_across_restart() {
   let identity = Identity::new(AuthPlugin::MysqlNativePassword);
   let master = FakeMaster::build(false, rotate_script());
   let fixture = spawn_fixture(&identity).await;
-  let (tenant_id, db_id) = fixture.slot_owner().await;
+  let (org_id, db_id) = fixture.slot_owner().await;
   let mut client = Client::dial(fixture.addr).await.expect("dial");
   client.login(&identity, &opt()).await.expect("login");
 
@@ -772,7 +768,7 @@ async fn rotate_persists_the_new_file_and_offset_across_restart() {
   // at the rotated first-event offset.
   assert!(
     until(
-      || fixture.slot_file(tenant_id, db_id).as_deref() == Some(ROTATE_FILE),
+      || fixture.slot_file(org_id, db_id).as_deref() == Some(ROTATE_FILE),
       LEASE_WINDOW,
     )
     .await,
@@ -780,11 +776,7 @@ async fn rotate_persists_the_new_file_and_offset_across_restart() {
   );
   assert_eq!(client.query("STOP SLAVE").await.expect("stop")[0][0], 0x00);
   assert!(
-    until(
-      || fixture.lease_row(tenant_id, db_id).is_none(),
-      RENEW_WINDOW,
-    )
-    .await,
+    until(|| fixture.lease_row(org_id, db_id).is_none(), RENEW_WINDOW,).await,
     "STOP SLAVE must release the subscription lease"
   );
 
@@ -810,7 +802,7 @@ async fn rotate_persists_the_new_file_and_offset_across_restart() {
   );
   assert!(
     until(
-      || fixture.slot_pos(tenant_id, db_id) == Some(ROTATED_COMMIT_POS),
+      || fixture.slot_pos(org_id, db_id) == Some(ROTATED_COMMIT_POS),
       RENEW_WINDOW,
     )
     .await,
@@ -832,7 +824,7 @@ async fn stale_pump_exit_cannot_clobber_the_fresh_pump() {
   let identity = Identity::new(AuthPlugin::MysqlNativePassword);
   let master = FakeMaster::spawn_stall_first();
   let fixture = spawn_fixture(&identity).await;
-  let (tenant_id, db_id) = fixture.slot_owner().await;
+  let (org_id, db_id) = fixture.slot_owner().await;
   let mut client = Client::dial(fixture.addr).await.expect("dial");
   client.login(&identity, &opt()).await.expect("login");
 
@@ -848,11 +840,7 @@ async fn stale_pump_exit_cannot_clobber_the_fresh_pump() {
     0x00
   );
   assert!(
-    until(
-      || fixture.lease_row(tenant_id, db_id).is_some(),
-      LEASE_WINDOW,
-    )
-    .await,
+    until(|| fixture.lease_row(org_id, db_id).is_some(), LEASE_WINDOW,).await,
     "the first pump must hold the subscription lease while connecting"
   );
   // Swap pumps while A still hangs in its connect window.
@@ -862,11 +850,7 @@ async fn stale_pump_exit_cannot_clobber_the_fresh_pump() {
     0x00
   );
   assert!(
-    until(
-      || fixture.lease_row(tenant_id, db_id).is_some(),
-      LEASE_WINDOW,
-    )
-    .await,
+    until(|| fixture.lease_row(org_id, db_id).is_some(), LEASE_WINDOW,).await,
     "the fresh pump must acquire the subscription lease"
   );
 

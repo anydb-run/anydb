@@ -5,7 +5,7 @@
 mod support;
 use std::{error, rc::Rc};
 
-use anydb_base::{DatabaseId, RoleScope, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, OrgId, RoleScope, TimeoutBudget};
 use anydb_ddl::{GcQueue, physical_range_li};
 use anydb_kv_mock::MockTiKvClient;
 use anydb_pg_engine::{
@@ -24,20 +24,20 @@ async fn new_session() -> Result<
   (
     Rc<EngineCtx<MockTiKvClient>>,
     EmbedSqlSession<MockTiKvClient>,
-    TenantId,
+    OrgId,
     DatabaseId,
   ),
   Box<dyn error::Error>,
 > {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-  let (tenant, database, role) = engine
+  let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", Default::default())
     .await?;
-  let tenant_id = tenant.tenant_id;
+  let org_id = org.org_id;
   let db_id = database.db_id;
-  let auth = auth_lookup(tenant, database, role).identity.clone();
+  let auth = auth_lookup(org, database, role).identity.clone();
   let session = EmbedSqlSession::new(Rc::clone(&engine), auth);
-  Ok((engine, session, tenant_id, db_id))
+  Ok((engine, session, org_id, db_id))
 }
 
 async fn run(
@@ -82,7 +82,7 @@ fn cell(out: &QueryOutcome, row: usize, col: usize) -> String {
 fn matview_full_concurrent_schema_and_with_no_data() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (engine, mut session, tenant_id, db_id) = new_session().await?;
+    let (engine, mut session, org_id, db_id) = new_session().await?;
     run(
       &mut session,
       "CREATE TABLE mv_src (id int8 PRIMARY KEY, val text)",
@@ -121,14 +121,14 @@ fn matview_full_concurrent_schema_and_with_no_data() -> TestResult {
       .probe()
       .dir
       .borrow()
-      .view_in(tenant_id, db_id, DEFAULT_SCHEMA_ID, "mv_empty")
+      .view_in(org_id, db_id, DEFAULT_SCHEMA_ID, "mv_empty")
       .and_then(|v| v.backing_table)
       .ok_or("missing backing table")?;
     let old_phys_0 = engine
       .probe()
       .dir
       .borrow()
-      .table_by_id(tenant_id, db_id, backing_id_0)
+      .table_by_id(org_id, db_id, backing_id_0)
       .ok_or("missing backing meta")?
       .meta
       .phys_table_id;
@@ -144,7 +144,7 @@ fn matview_full_concurrent_schema_and_with_no_data() -> TestResult {
       .probe()
       .dir
       .borrow()
-      .table_by_id(tenant_id, db_id, backing_id_0)
+      .table_by_id(org_id, db_id, backing_id_0)
       .ok_or("missing backing meta")?
       .meta
       .phys_table_id;
@@ -176,7 +176,7 @@ fn matview_full_concurrent_schema_and_with_no_data() -> TestResult {
       .probe()
       .dir
       .borrow()
-      .view_in(tenant_id, db_id, DEFAULT_SCHEMA_ID, "mv_empty")
+      .view_in(org_id, db_id, DEFAULT_SCHEMA_ID, "mv_empty")
       .ok_or("missing view")?
       .refresh_epoch;
 
@@ -200,7 +200,7 @@ fn matview_full_concurrent_schema_and_with_no_data() -> TestResult {
       .probe()
       .dir
       .borrow()
-      .view_in(tenant_id, db_id, DEFAULT_SCHEMA_ID, "mv_empty")
+      .view_in(org_id, db_id, DEFAULT_SCHEMA_ID, "mv_empty")
       .cloned()
       .ok_or("missing view")?;
     assert!(view_after.refresh_epoch > epoch_before);
@@ -234,7 +234,7 @@ fn matview_full_concurrent_schema_and_with_no_data() -> TestResult {
 fn matview_refresh_is_atomic_and_preserves_gin() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (engine, mut session, tenant_id, db_id) = new_session().await?;
+    let (engine, mut session, org_id, db_id) = new_session().await?;
     run(
       &mut session,
       "CREATE TABLE mv_fts_src (id int8 PRIMARY KEY, body text)",
@@ -263,7 +263,7 @@ fn matview_refresh_is_atomic_and_preserves_gin() -> TestResult {
       .probe()
       .dir
       .borrow()
-      .view_in(tenant_id, db_id, DEFAULT_SCHEMA_ID, "mv_fts")
+      .view_in(org_id, db_id, DEFAULT_SCHEMA_ID, "mv_fts")
       .cloned()
       .ok_or("missing mv_fts")?;
     assert!(before.populated);
@@ -276,7 +276,7 @@ fn matview_refresh_is_atomic_and_preserves_gin() -> TestResult {
       .probe()
       .dir
       .borrow()
-      .view_in(tenant_id, db_id, DEFAULT_SCHEMA_ID, "mv_fts")
+      .view_in(org_id, db_id, DEFAULT_SCHEMA_ID, "mv_fts")
       .cloned()
       .ok_or("missing mv_fts")?;
     assert!(refreshed.populated);
@@ -294,7 +294,7 @@ fn matview_refresh_is_atomic_and_preserves_gin() -> TestResult {
       .probe()
       .dir
       .borrow()
-      .view_in(tenant_id, db_id, DEFAULT_SCHEMA_ID, "mv_fts")
+      .view_in(org_id, db_id, DEFAULT_SCHEMA_ID, "mv_fts")
       .cloned()
       .ok_or("missing mv_fts")?;
     assert!(!emptied.populated);
@@ -312,7 +312,7 @@ fn matview_refresh_is_atomic_and_preserves_gin() -> TestResult {
 fn truncate_uses_ddl_executor_swaps_phys_id_and_rebinds_gin() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (engine, mut session, tenant_id, db_id) = new_session().await?;
+    let (engine, mut session, org_id, db_id) = new_session().await?;
     run(
       &mut session,
       "CREATE TABLE tr_docs (id bigserial PRIMARY KEY, body text)",
@@ -332,13 +332,13 @@ fn truncate_uses_ddl_executor_swaps_phys_id_and_rebinds_gin() -> TestResult {
     let old_phys = engine
       .probe().dir
       .borrow()
-      .table(tenant_id, db_id, "tr_docs")
+      .table(org_id, db_id, "tr_docs")
       .ok_or("missing tr_docs")?
       .meta
       .phys_table_id;
     let ver_before = engine
       .probe().kv
-      .get_schema_ver(tenant_id, db_id, TimeoutBudget::empty())
+      .get_schema_ver(org_id, db_id, TimeoutBudget::empty())
       .await?
       .map_or(0, |v| v.version);
 
@@ -347,7 +347,7 @@ fn truncate_uses_ddl_executor_swaps_phys_id_and_rebinds_gin() -> TestResult {
     let new_phys = engine
       .probe().dir
       .borrow()
-      .table(tenant_id, db_id, "tr_docs")
+      .table(org_id, db_id, "tr_docs")
       .ok_or("missing tr_docs")?
       .meta
       .phys_table_id;
@@ -355,7 +355,7 @@ fn truncate_uses_ddl_executor_swaps_phys_id_and_rebinds_gin() -> TestResult {
 
     let ver_after = engine
       .probe().kv
-      .get_schema_ver(tenant_id, db_id, TimeoutBudget::empty())
+      .get_schema_ver(org_id, db_id, TimeoutBudget::empty())
       .await?
       .map_or(0, |v| v.version);
     assert!(ver_after > ver_before, "TRUNCATE must bump SYS_SCHEMA_VER");
@@ -398,7 +398,7 @@ fn truncate_uses_ddl_executor_swaps_phys_id_and_rebinds_gin() -> TestResult {
 fn drop_table_uses_ddl_executor_and_cleans_dependents() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (engine, mut session, tenant_id, db_id) = new_session().await?;
+    let (engine, mut session, org_id, db_id) = new_session().await?;
     run(
       &mut session,
       "CREATE TABLE dt_tbl (id int8 PRIMARY KEY, tag text)",
@@ -425,13 +425,13 @@ fn drop_table_uses_ddl_executor_and_cleans_dependents() -> TestResult {
     let meta = engine
       .probe().dir
       .borrow()
-      .table(tenant_id, db_id, "dt_tbl")
+      .table(org_id, db_id, "dt_tbl")
       .ok_or("missing dt_tbl")?
       .meta
       .clone();
     let ver_before = engine
       .probe().kv
-      .get_schema_ver(tenant_id, db_id, TimeoutBudget::empty())
+      .get_schema_ver(org_id, db_id, TimeoutBudget::empty())
       .await?
       .map_or(0, |v| v.version);
 
@@ -439,7 +439,7 @@ fn drop_table_uses_ddl_executor_and_cleans_dependents() -> TestResult {
 
     let ver_after = engine
       .probe().kv
-      .get_schema_ver(tenant_id, db_id, TimeoutBudget::empty())
+      .get_schema_ver(org_id, db_id, TimeoutBudget::empty())
       .await?
       .map_or(0, |v| v.version);
     assert!(ver_after > ver_before, "DROP TABLE must bump SYS_SCHEMA_VER");
@@ -454,7 +454,7 @@ fn drop_table_uses_ddl_executor_and_cleans_dependents() -> TestResult {
       "dropped table range must reach SYS_GC_TASK"
     );
     assert!(
-      engine.probe().dir.borrow().table(tenant_id, db_id, "dt_tbl").is_none(),
+      engine.probe().dir.borrow().table(org_id, db_id, "dt_tbl").is_none(),
       "dropped table must be evicted from directory"
     );
     let pol_rows = run(
@@ -469,10 +469,10 @@ fn drop_table_uses_ddl_executor_and_cleans_dependents() -> TestResult {
     )
     .await?;
     assert_eq!(cell(&trig_rows, 0, 0), "0");
-    engine.mark_db_stale(tenant_id, db_id, 0, None);
-    engine.ensure_db_loaded(tenant_id, db_id, TimeoutBudget::empty()).await?;
+    engine.mark_db_stale(org_id, db_id, 0, None);
+    engine.ensure_db_loaded(org_id, db_id, TimeoutBudget::empty()).await?;
     assert!(
-      engine.probe().dir.borrow().table(tenant_id, db_id, "dt_tbl").is_none(),
+      engine.probe().dir.borrow().table(org_id, db_id, "dt_tbl").is_none(),
       "dropped table must stay absent after catalog reload"
     );
     Ok(())
@@ -483,7 +483,7 @@ fn drop_table_uses_ddl_executor_and_cleans_dependents() -> TestResult {
 fn alter_table_volatile_defaults_multi_action_and_partition_sqlstate() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (engine, mut session, tenant_id, db_id) = new_session().await?;
+    let (engine, mut session, org_id, db_id) = new_session().await?;
     run(&mut session, "CREATE SEQUENCE alt_seq START 1").await?;
     run(
       &mut session,
@@ -533,7 +533,7 @@ fn alter_table_volatile_defaults_multi_action_and_partition_sqlstate() -> TestRe
     let ver_before = engine
       .probe()
       .kv
-      .get_schema_ver(tenant_id, db_id, TimeoutBudget::empty())
+      .get_schema_ver(org_id, db_id, TimeoutBudget::empty())
       .await?
       .map_or(0, |v| v.version);
     run(
@@ -544,7 +544,7 @@ fn alter_table_volatile_defaults_multi_action_and_partition_sqlstate() -> TestRe
     let ver_after = engine
       .probe()
       .kv
-      .get_schema_ver(tenant_id, db_id, TimeoutBudget::empty())
+      .get_schema_ver(org_id, db_id, TimeoutBudget::empty())
       .await?
       .map_or(0, |v| v.version);
     assert!(ver_after > ver_before);
@@ -576,12 +576,12 @@ fn maintenance_tier2_visibility_owner_checks_and_drop_unsupported() -> TestResul
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-    let (tenant, database, alice) = engine
+    let (org, database, alice) = engine
       .seed("acme", "acme_db", "alice", Default::default())
       .await?;
     let bob = engine
       .create_role(
-        tenant.tenant_id,
+        org.org_id,
         database.db_id,
         "bob",
         RoleScope::DatabaseScoped,
@@ -590,12 +590,10 @@ fn maintenance_tier2_visibility_owner_checks_and_drop_unsupported() -> TestResul
       .await?;
     let mut alice_sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(tenant.clone(), database.clone(), alice).identity,
+      auth_lookup(org.clone(), database.clone(), alice).identity,
     );
-    let mut bob_sess = EmbedSqlSession::new(
-      Rc::clone(&engine),
-      auth_lookup(tenant, database, bob).identity,
-    );
+    let mut bob_sess =
+      EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, database, bob).identity);
 
     run(
       &mut alice_sess,

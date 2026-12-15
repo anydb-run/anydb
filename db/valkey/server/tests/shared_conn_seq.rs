@@ -88,7 +88,9 @@ const NODE_ID: u64 = 7;
 const CORE_ID: u32 = 3;
 
 /// Binds and runs one listener, returning its address and stop latch.
-fn spawn_listener(server: ValkeyServer<MockTiKvClient, NoopWake, MockCluster>) -> (SocketAddr, Shutdown) {
+fn spawn_listener(
+  server: ValkeyServer<MockTiKvClient, NoopWake, MockCluster>,
+) -> (SocketAddr, Shutdown) {
   let core = current_net_core();
   let listener = NetListener::bind_tcp(core, "127.0.0.1:0", ListenerCfg::default())
     .expect("bind loopback listener");
@@ -125,7 +127,7 @@ async fn shared_table_keeps_listener_client_id_unique_and_killable() {
   let active = Rc::new(ActiveSessionTable::new());
   let auth: Rc<ValkeyAuthPlane<MockTiKvClient>> = Rc::new(snapshot::seeded_auth(
     16,
-    cluster::tenant_store(&cluster, "valkey"),
+    cluster::org_store(&cluster, "valkey"),
     "anydb",
     None,
     u32::try_from(NODE_ID).expect("node id fits u32"),

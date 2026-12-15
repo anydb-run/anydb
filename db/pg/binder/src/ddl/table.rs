@@ -270,7 +270,7 @@ impl Builder {
     }
     let (scope_id, phys_table_id) = table_layout(parsed, def, table_id)?;
     let meta = TableMeta {
-      tenant_id: self.tenant_id,
+      org_id: self.org_id,
       db_id: self.db_id,
       schema_id,
       table_id,

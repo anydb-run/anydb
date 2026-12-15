@@ -120,9 +120,9 @@ pub(super) fn build_explain_name_src<B: KvClient>(
   let dir = engine.catalog.dir.borrow();
   let mut relation_li = HashMap::new();
   let mut index_li = HashMap::new();
-  for (name, table) in dir.table_li(auth.tenant_id, auth.db_id) {
+  for (name, table) in dir.table_li(auth.org_id, auth.db_id) {
     let schema = dir
-      .schema_by_id(auth.tenant_id, auth.db_id, table.meta.schema_id)
+      .schema_by_id(auth.org_id, auth.db_id, table.meta.schema_id)
       .map_or("public", |schema| schema.name.as_str());
     relation_li.insert(table.meta.table_id, RelationName::new(schema, name));
     for index in &table.meta.index_li {

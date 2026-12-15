@@ -51,16 +51,16 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     view: &View<'_, B>,
     version: u64,
   ) -> Result<(Vec<u64>, u64)> {
-    let prefix = zset_bct_row_prefix(self.tenant_id, self.phys_db.get(), version);
+    let prefix = zset_bct_row_prefix(self.org_id, self.phys_db.get(), version);
     let begin = zset_bct_prefix(
-      self.tenant_id,
+      self.org_id,
       self.phys_db.get(),
       version,
       ZSET_BCT_LEVEL_LEAF,
       0,
     );
     let end = zset_bct_level_end(
-      self.tenant_id,
+      self.org_id,
       self.phys_db.get(),
       version,
       ZSET_BCT_LEVEL_LEAF,
@@ -123,8 +123,8 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     version: u64,
     level: u8,
   ) -> Result<Vec<Vec<u8>>> {
-    let begin = zset_bct_prefix(self.tenant_id, self.phys_db.get(), version, level, 0);
-    let end = zset_bct_level_end(self.tenant_id, self.phys_db.get(), version, level);
+    let begin = zset_bct_prefix(self.org_id, self.phys_db.get(), version, level, 0);
+    let end = zset_bct_level_end(self.org_id, self.phys_db.get(), version, level);
     let mut cursor = begin;
     let mut out = Vec::new();
     while cursor < end {
@@ -185,17 +185,17 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     end: u64,
     page: u32,
   ) -> Result<Vec<(Vec<u8>, ZBctShardRow)>> {
-    let prefix = zset_bct_row_prefix(self.tenant_id, self.phys_db.get(), version);
-    let start_key = zset_bct_shard_key(self.tenant_id, self.phys_db.get(), version, begin, 0);
+    let prefix = zset_bct_row_prefix(self.org_id, self.phys_db.get(), version);
+    let start_key = zset_bct_shard_key(self.org_id, self.phys_db.get(), version, begin, 0);
     let end_key = if end == u64::MAX {
       zset_bct_level_end(
-        self.tenant_id,
+        self.org_id,
         self.phys_db.get(),
         version,
         ZSET_BCT_LEVEL_LEAF,
       )
     } else {
-      zset_bct_shard_key(self.tenant_id, self.phys_db.get(), version, end, 0)
+      zset_bct_shard_key(self.org_id, self.phys_db.get(), version, end, 0)
     };
     let mut cursor = start_key;
     let mut out = Vec::new();
@@ -424,7 +424,7 @@ impl<'a, B: KvClient + 'static> ZBctFixer<'a, B> {
         .await?;
       for (shard, _) in &old_rows {
         let key = zset_bct_shard_key(
-          self.store.tenant_id,
+          self.store.org_id,
           self.store.phys_db.get(),
           self.version,
           start,

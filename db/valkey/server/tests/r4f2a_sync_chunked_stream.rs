@@ -31,7 +31,7 @@ use anydb_kv::{
 };
 use anydb_kv_mock::{MockCluster, MockTiKvClient, PairLi, ValueLi};
 use anydb_net::{CoreCfg, CoreServer, ListenerCfg, NetListener, Shutdown};
-use anydb_tenant::TiKvTenantStore;
+use anydb_org::TiKvOrgStore;
 use anydb_valkey_proto::{Error as RespError, RespDecoder};
 use anydb_valkey_repl::DEFAULT_RDB_CHUNK_BYTES;
 use anydb_valkey_server::{ValkeyAuth, ValkeyAuthPlane, ValkeyBackend, ValkeyServer};
@@ -42,7 +42,7 @@ use hio::{
   tcp::TcpStream,
   time::timeout,
 };
-use support::snapshot::{DEFAULT_USER, TENANT, snapshot};
+use support::snapshot::{DEFAULT_USER, ORG, snapshot};
 
 /// Reply deadline of one frame read, so a broken reply stream fails the test
 /// instead of parking it forever.
@@ -226,7 +226,7 @@ fn auth_default_nopass(count: &Rc<ReadCount>) -> ValkeyAuthPlane<CountingClient>
   let control_id = KeyspaceId::new(raw.min(0x00FF_FFFF)).unwrap_or_default();
   let auth = ValkeyAuth::with_tikv_node(
     8,
-    TiKvTenantStore::new(CountingClient::new(
+    TiKvOrgStore::new(CountingClient::new(
       MockTiKvClient::new(control, KeyspaceCodec::new(control_id, "valkey")),
       Rc::clone(count),
     )),
@@ -234,7 +234,7 @@ fn auth_default_nopass(count: &Rc<ReadCount>) -> ValkeyAuthPlane<CountingClient>
     0,
   )
   .expect("auth plane")
-  .with_default_tenant(TENANT);
+  .with_default_org(ORG);
   let mut snap = snapshot(&[]);
   if let Some(role) = snap
     .role_li

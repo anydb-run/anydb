@@ -4,7 +4,7 @@ mod support;
 
 use core::num::NonZeroU32;
 
-use anydb_base::{ColId, DatabaseId, IndexId, SchemaId, ScopeId, SqlType, TableId, TenantId};
+use anydb_base::{ColId, DatabaseId, IndexId, OrgId, SchemaId, ScopeId, SqlType, TableId};
 use anydb_catalog::{ConstraintKind, ConstraintMeta, IndexMeta};
 use anydb_plan::{
   TableSnapshot,
@@ -18,7 +18,7 @@ use support::{SharedTableSpec, shared_table};
 
 fn table() -> TableSnapshot {
   let mut snapshot = shared_table(SharedTableSpec {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(1),
     schema_id: SchemaId::new(1),
     table_id: TableId::new(1),
@@ -26,7 +26,7 @@ fn table() -> TableSnapshot {
     scope_id: ScopeId::new(1),
     phys_table_id: 1,
     col_li: &[
-      ("tenant", SqlType::Int8),
+      ("org", SqlType::Int8),
       ("id", SqlType::Int8),
       ("name", SqlType::Text),
       ("created", SqlType::Int8),

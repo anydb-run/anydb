@@ -5,12 +5,12 @@
 //! [`anydb_catalog`], so this module never re-derives a bound: the old local
 //! builder produced an inverted `begin > end` interval that scanned nothing.
 //!
-//! - engine row: `(tenant, bucket, engine, db, role, node)`;
-//! - tenant row: `(tenant, bucket, node)`;
-//! - active directory row: `(shard, bucket, tenant)`;
+//! - engine row: `(org, bucket, engine, db, role, node)`;
+//! - org row: `(org, bucket, node)`;
+//! - active directory row: `(shard, bucket, org)`;
 //! - flush sequence row: `(shard, target, node)`.
 //!
-//! Every row leads with the tenant or node so a billing window, a retention
+//! Every row leads with the org or node so a billing window, a retention
 //! sweep and an idempotency lookup stay one contiguous TiKV range.
 
 use core::mem::size_of;
@@ -31,35 +31,35 @@ use crate::{
 pub const SYS_USAGE_ENGINE_HOURLY: i64 = 192;
 /// Daily buckets in one engine keyspace `<prefix>_<engine>`.
 pub const SYS_USAGE_ENGINE_DAILY: i64 = 193;
-/// Hourly tenant total in `<prefix>_sys`.
-pub const SYS_USAGE_TENANT_HOURLY: i64 = 194;
-/// Daily tenant total in `<prefix>_sys`.
-pub const SYS_USAGE_TENANT_DAILY: i64 = 195;
+/// Hourly org total in `<prefix>_sys`.
+pub const SYS_USAGE_ORG_HOURLY: i64 = 194;
+/// Daily org total in `<prefix>_sys`.
+pub const SYS_USAGE_ORG_DAILY: i64 = 195;
 /// Committed idempotency state of one `(target, node)` writer.
 pub const SYS_USAGE_FLUSH_SEQ: i64 = 196;
 /// Lightweight per-hour activity directory that bounds time-range sweeps.
 pub const SYS_USAGE_ACTIVE_BUCKET: i64 = 197;
-/// Number of shards that spread the tenant hash of the activity directory.
+/// Number of shards that spread the org hash of the activity directory.
 pub const ACTIVE_SHARD_CNT: usize = 16;
 
 const _: () = assert!(SYS_USAGE_ENGINE_HOURLY >= ZONE_USAGE_BEGIN);
 const _: () = assert!(SYS_USAGE_ENGINE_DAILY >= ZONE_USAGE_BEGIN);
-const _: () = assert!(SYS_USAGE_TENANT_HOURLY >= ZONE_USAGE_BEGIN);
-const _: () = assert!(SYS_USAGE_TENANT_DAILY >= ZONE_USAGE_BEGIN);
+const _: () = assert!(SYS_USAGE_ORG_HOURLY >= ZONE_USAGE_BEGIN);
+const _: () = assert!(SYS_USAGE_ORG_DAILY >= ZONE_USAGE_BEGIN);
 const _: () = assert!(SYS_USAGE_FLUSH_SEQ >= ZONE_USAGE_BEGIN);
 const _: () = assert!(SYS_USAGE_ACTIVE_BUCKET >= ZONE_USAGE_BEGIN);
 const _: () = assert!(SYS_USAGE_ENGINE_HOURLY < ZONE_USAGE_END);
 const _: () = assert!(SYS_USAGE_ENGINE_DAILY < ZONE_USAGE_END);
-const _: () = assert!(SYS_USAGE_TENANT_HOURLY < ZONE_USAGE_END);
-const _: () = assert!(SYS_USAGE_TENANT_DAILY < ZONE_USAGE_END);
+const _: () = assert!(SYS_USAGE_ORG_HOURLY < ZONE_USAGE_END);
+const _: () = assert!(SYS_USAGE_ORG_DAILY < ZONE_USAGE_END);
 const _: () = assert!(SYS_USAGE_FLUSH_SEQ < ZONE_USAGE_END);
 const _: () = assert!(SYS_USAGE_ACTIVE_BUCKET < ZONE_USAGE_END);
 
-/// Engine row tail width: tenant, bucket, engine tag, db, role and node.
+/// Engine row tail width: org, bucket, engine tag, db, role and node.
 const ENGINE_TAIL_LEN: usize = 8 + 8 + 1 + 8 + 8 + 8;
-/// Tenant row tail width: tenant, bucket and node.
-const TENANT_TAIL_LEN: usize = 8 + 8 + 8;
-/// Active directory row tail width: shard, bucket and tenant.
+/// Org row tail width: org, bucket and node.
+const ORG_TAIL_LEN: usize = 8 + 8 + 8;
+/// Active directory row tail width: shard, bucket and org.
 const ACTIVE_TAIL_LEN: usize = 1 + 8 + 8;
 /// Flush sequence row tail width: shard, target tag and node.
 const FLUSH_TAIL_LEN: usize = 1 + 1 + 8;
@@ -68,7 +68,7 @@ const FLUSH_TAIL_LEN: usize = 1 + 1 + 8;
 #[repr(C)]
 #[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
 struct EngineTail {
-  tenant_id: U64,
+  org_id: U64,
   bucket: U64,
   engine: u8,
   db_id: U64,
@@ -78,16 +78,16 @@ struct EngineTail {
 
 const _: () = assert!(size_of::<EngineTail>() == ENGINE_TAIL_LEN);
 
-/// Fixed big-endian tail of one tenant total row.
+/// Fixed big-endian tail of one org total row.
 #[repr(C)]
 #[derive(FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned)]
-struct TenantTail {
-  tenant_id: U64,
+struct OrgTail {
+  org_id: U64,
   bucket: U64,
   node_id: U64,
 }
 
-const _: () = assert!(size_of::<TenantTail>() == TENANT_TAIL_LEN);
+const _: () = assert!(size_of::<OrgTail>() == ORG_TAIL_LEN);
 
 /// Fixed big-endian tail of one active directory row.
 #[repr(C)]
@@ -95,7 +95,7 @@ const _: () = assert!(size_of::<TenantTail>() == TENANT_TAIL_LEN);
 struct ActiveTail {
   shard: u8,
   bucket: U64,
-  tenant_id: U64,
+  org_id: U64,
 }
 
 const _: () = assert!(size_of::<ActiveTail>() == ACTIVE_TAIL_LEN);
@@ -113,25 +113,25 @@ const _: () = assert!(size_of::<FlushTail>() == FLUSH_TAIL_LEN);
 
 /// Exact length of one engine row key.
 const ENGINE_KEY_LEN: usize = PREFIX_LEN + ENGINE_TAIL_LEN;
-/// Exact length of one tenant row key.
-const TENANT_KEY_LEN: usize = PREFIX_LEN + TENANT_TAIL_LEN;
+/// Exact length of one org row key.
+const ORG_KEY_LEN: usize = PREFIX_LEN + ORG_TAIL_LEN;
 /// Exact length of one active directory key.
 const ACTIVE_KEY_LEN: usize = PREFIX_LEN + ACTIVE_TAIL_LEN;
 
 /// Builds one record prefix with exact tail capacity.
 ///
 /// The prefix is written directly into the inline key buffer, so no temporary
-/// heap vector is allocated for the common engine and tenant key widths.
+/// heap vector is allocated for the common engine and org key widths.
 fn prefix_with(table_id: i64, tail_len: usize) -> KeyBuf {
   let mut out = KeyBuf::with_capacity(PREFIX_LEN + tail_len);
   push_record_prefix(&mut out, table_id);
   out
 }
 
-/// Prefix of one table with a tenant id after it.
-fn tenant_prefix_with(table_id: i64, tenant_id: u64, tail_len: usize) -> KeyBuf {
+/// Prefix of one table with an org id after it.
+fn org_prefix_with(table_id: i64, org_id: u64, tail_len: usize) -> KeyBuf {
   let mut out = prefix_with(table_id, ID_LEN + tail_len);
-  out.extend_from_slice(U64::new(tenant_id).as_bytes());
+  out.extend_from_slice(U64::new(org_id).as_bytes());
   out
 }
 
@@ -152,7 +152,7 @@ fn engine_key(table_id: i64, key: &UsageKey, bucket: u64) -> KeyBuf {
   let mut out = prefix_with(table_id, ENGINE_TAIL_LEN);
   out.extend_from_slice(
     EngineTail {
-      tenant_id: U64::new(key.tenant_id),
+      org_id: U64::new(key.org_id),
       bucket: U64::new(bucket),
       engine: key.engine as u8,
       db_id: U64::new(key.db_id),
@@ -164,27 +164,27 @@ fn engine_key(table_id: i64, key: &UsageKey, bucket: u64) -> KeyBuf {
   out
 }
 
-/// Key of one cross-engine tenant hourly total.
+/// Key of one cross-engine org hourly total.
 ///
-/// The engine, database and role are aggregated away: the tenant total is the
-/// documented three-tuple `(tenant_id, bucket, node_id)`.
+/// The engine, database and role are aggregated away: the org total is the
+/// documented three-tuple `(org_id, bucket, node_id)`.
 #[must_use]
-pub fn tenant_hourly_key(tenant_id: u64, bucket_hour: u64, node_id: u64) -> KeyBuf {
-  tenant_key(SYS_USAGE_TENANT_HOURLY, tenant_id, bucket_hour, node_id)
+pub fn org_hourly_key(org_id: u64, bucket_hour: u64, node_id: u64) -> KeyBuf {
+  org_key(SYS_USAGE_ORG_HOURLY, org_id, bucket_hour, node_id)
 }
 
-/// Key of one cross-engine tenant daily total.
+/// Key of one cross-engine org daily total.
 #[must_use]
-pub fn tenant_daily_key(tenant_id: u64, bucket_day: u64, node_id: u64) -> KeyBuf {
-  tenant_key(SYS_USAGE_TENANT_DAILY, tenant_id, bucket_day, node_id)
+pub fn org_daily_key(org_id: u64, bucket_day: u64, node_id: u64) -> KeyBuf {
+  org_key(SYS_USAGE_ORG_DAILY, org_id, bucket_day, node_id)
 }
 
-/// Key of one tenant total bucket of `table_id`.
-fn tenant_key(table_id: i64, tenant_id: u64, bucket: u64, node_id: u64) -> KeyBuf {
-  let mut out = prefix_with(table_id, TENANT_TAIL_LEN);
+/// Key of one org total bucket of `table_id`.
+fn org_key(table_id: i64, org_id: u64, bucket: u64, node_id: u64) -> KeyBuf {
+  let mut out = prefix_with(table_id, ORG_TAIL_LEN);
   out.extend_from_slice(
-    TenantTail {
-      tenant_id: U64::new(tenant_id),
+    OrgTail {
+      org_id: U64::new(org_id),
       bucket: U64::new(bucket),
       node_id: U64::new(node_id),
     }
@@ -193,32 +193,32 @@ fn tenant_key(table_id: i64, tenant_id: u64, bucket: u64, node_id: u64) -> KeyBu
   out
 }
 
-/// Shard of one tenant in the activity directory.
+/// Shard of one org in the activity directory.
 ///
 /// A four-bit hash keeps the directory in sixteen contiguous key ranges, so a
-/// time sweep reads at most sixteen cursors regardless of the tenant count.
+/// time sweep reads at most sixteen cursors regardless of the org count.
 #[inline]
 #[must_use]
-pub const fn active_shard(tenant_id: u64) -> u8 {
-  (splitmix64(tenant_id) & (ACTIVE_SHARD_CNT as u64 - 1)) as u8
+pub const fn active_shard(org_id: u64) -> u8 {
+  (splitmix64(org_id) & (ACTIVE_SHARD_CNT as u64 - 1)) as u8
 }
 
-/// Key of one tenant activity marker in one hourly bucket.
+/// Key of one org activity marker in one hourly bucket.
 #[must_use]
-pub fn active_bucket_key(tenant_id: u64, bucket_hour: u64) -> KeyBuf {
+pub fn active_bucket_key(org_id: u64, bucket_hour: u64) -> KeyBuf {
   let mut out = prefix_with(SYS_USAGE_ACTIVE_BUCKET, ACTIVE_TAIL_LEN);
   out.extend_from_slice(
     ActiveTail {
-      shard: active_shard(tenant_id),
+      shard: active_shard(org_id),
       bucket: U64::new(bucket_hour),
-      tenant_id: U64::new(tenant_id),
+      org_id: U64::new(org_id),
     }
     .as_bytes(),
   );
   out
 }
 
-/// Decodes the tenant and hourly bucket of one activity marker key.
+/// Decodes the org and hourly bucket of one activity marker key.
 #[must_use]
 pub fn decode_active_key(key: &[u8]) -> Option<(u64, u64)> {
   if key.len() != ACTIVE_KEY_LEN || record_table_id(key)? != SYS_USAGE_ACTIVE_BUCKET {
@@ -227,8 +227,7 @@ pub fn decode_active_key(key: &[u8]) -> Option<(u64, u64)> {
   let Ok(tail) = ActiveTail::ref_from_bytes(key.get(PREFIX_LEN..)?) else {
     return None;
   };
-  (tail.shard == active_shard(tail.tenant_id.get()))
-    .then_some((tail.tenant_id.get(), tail.bucket.get()))
+  (tail.shard == active_shard(tail.org_id.get())).then_some((tail.org_id.get(), tail.bucket.get()))
 }
 
 /// Half-open range of one shard between two hourly buckets.
@@ -304,7 +303,7 @@ pub fn decode_engine_key(key: &[u8]) -> Option<(i64, UsageKey, u64)> {
     UsageKey {
       engine,
       node_id: tail.node_id.get(),
-      tenant_id: tail.tenant_id.get(),
+      org_id: tail.org_id.get(),
       db_id: tail.db_id.get(),
       role_id: tail.role_id.get(),
     },
@@ -312,49 +311,49 @@ pub fn decode_engine_key(key: &[u8]) -> Option<(i64, UsageKey, u64)> {
   ))
 }
 
-/// Parsed identity of one tenant total key.
+/// Parsed identity of one org total key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TenantKeyPart {
+pub struct OrgKeyPart {
   /// Table that owns the row.
   pub table_id: i64,
-  /// Tenant identifier.
-  pub tenant_id: u64,
+  /// Org identifier.
+  pub org_id: u64,
   /// Bucket identifier, hourly or daily.
   pub bucket: u64,
   /// Cluster node identifier.
   pub node_id: u64,
 }
 
-/// Decodes the identity of one tenant total key.
+/// Decodes the identity of one org total key.
 #[must_use]
-pub fn decode_tenant_key(key: &[u8]) -> Option<TenantKeyPart> {
-  if key.len() != TENANT_KEY_LEN {
+pub fn decode_org_key(key: &[u8]) -> Option<OrgKeyPart> {
+  if key.len() != ORG_KEY_LEN {
     return None;
   }
   let table_id = record_table_id(key)?;
-  if !matches!(table_id, SYS_USAGE_TENANT_HOURLY | SYS_USAGE_TENANT_DAILY) {
+  if !matches!(table_id, SYS_USAGE_ORG_HOURLY | SYS_USAGE_ORG_DAILY) {
     return None;
   }
-  let Ok(tail) = TenantTail::ref_from_bytes(key.get(PREFIX_LEN..)?) else {
+  let Ok(tail) = OrgTail::ref_from_bytes(key.get(PREFIX_LEN..)?) else {
     return None;
   };
-  Some(TenantKeyPart {
+  Some(OrgKeyPart {
     table_id,
-    tenant_id: tail.tenant_id.get(),
+    org_id: tail.org_id.get(),
     bucket: tail.bucket.get(),
     node_id: tail.node_id.get(),
   })
 }
 
-/// Half-open range of every tenant row of one tenant inside `[begin, end)`.
+/// Half-open range of every org row of one org inside `[begin, end)`.
 #[must_use]
-pub fn tenant_window_range(
+pub fn org_window_range(
   table_id: i64,
-  tenant_id: u64,
+  org_id: u64,
   begin_bucket: u64,
   end_bucket: u64,
 ) -> KeyRange {
-  let prefix = tenant_prefix_with(table_id, tenant_id, 8);
+  let prefix = org_prefix_with(table_id, org_id, 8);
   let mut begin = prefix.clone();
   begin.extend_from_slice(U64::new(begin_bucket).as_bytes());
   let mut end = prefix;
@@ -365,13 +364,13 @@ pub fn tenant_window_range(
   )
 }
 
-/// Half-open range of every tenant row up to but excluding `end_bucket`.
+/// Half-open range of every org row up to but excluding `end_bucket`.
 #[must_use]
-pub fn tenant_retention_range(table_id: i64, tenant_id: u64, end_bucket: u64) -> KeyRange {
-  tenant_window_range(table_id, tenant_id, 0, end_bucket)
+pub fn org_retention_range(table_id: i64, org_id: u64, end_bucket: u64) -> KeyRange {
+  org_window_range(table_id, org_id, 0, end_bucket)
 }
 
-/// Whole-table range used by cross-tenant retention sweeps.
+/// Whole-table range used by cross-org retention sweeps.
 #[must_use]
 pub fn table_range(table_id: i64) -> KeyRange {
   anydb_catalog::table_range(table_id)

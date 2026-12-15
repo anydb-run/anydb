@@ -81,11 +81,11 @@ pub use acl::HostMatcher;
 pub use acl::{ACL_FLAG_ALLOW, ACL_FLAG_DB, AclPolicy};
 pub use anydb_valkey_queue::NoopWake;
 pub use auth::{
-  AclUserRecord, ValkeyAclUser, ValkeyAuth, ValkeyAuthPlane, ValkeyTenantStore, constant_time_eq,
+  AclUserRecord, ValkeyAclUser, ValkeyAuth, ValkeyAuthPlane, ValkeyOrgStore, constant_time_eq,
   sha256,
 };
 pub use backend::{TiKvClient, ValkeyBackend};
-pub use bootstrap::{ValkeyBootstrapReq, bootstrap_default_valkey, seed_tenant_id};
+pub use bootstrap::{ValkeyBootstrapReq, bootstrap_default_valkey, seed_org_id};
 pub use cdc_consumer::{
   CdcBatch, CdcDrainOutcome, CdcRow, CdcRowFeed, DATA_CDC_RANGE_LI, PhysScope, apply_cdc_batch,
   consume_cdc_row_feed, meta_cdc_range,

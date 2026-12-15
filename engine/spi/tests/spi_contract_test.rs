@@ -3,7 +3,7 @@
 use core::{cell::RefCell, future::Future, mem::size_of, task::Context, time::Duration};
 
 use anydb_base::{
-  DatabaseId, EngineKind, Error, KeyspaceLayout, RoleId, RoleScope, TenantId, TimeoutBudget,
+  DatabaseId, EngineKind, Error, KeyspaceLayout, OrgId, RoleId, RoleScope, TimeoutBudget,
   TimeoutCeiling, Tso, UsageSlice,
 };
 use anydb_engine_spi::{
@@ -18,7 +18,7 @@ use hipstr::LocalHipStr;
 struct MockAuth;
 
 impl EngineAuthSpi for MockAuth {
-  type Lookup = TenantId;
+  type Lookup = OrgId;
 
   async fn resolve_auth(
     &self,
@@ -27,8 +27,8 @@ impl EngineAuthSpi for MockAuth {
     _abort: &AbortToken,
   ) -> Result<Self::Lookup, Error> {
     let resolved = req.resolve();
-    if resolved.tenant_name == Some("acme") {
-      return Ok(TenantId::new(42));
+    if resolved.org_name == Some("acme") {
+      return Ok(OrgId::new(42));
     }
     Err(Error::Auth)
   }
@@ -197,15 +197,15 @@ fn block_ready<F: Future>(fut: F) -> F::Output {
   }
 }
 
-fn login_req<'a>(role: &'a str, tenant_hint: &'a str, sni_host: &'a str) -> EngineLoginReq<'a> {
+fn login_req<'a>(role: &'a str, org_hint: &'a str, sni_host: &'a str) -> EngineLoginReq<'a> {
   EngineLoginReq {
     engine: EngineKind::Valkey,
     role_name: role,
     database_name: "0",
-    tenant_hint: Some(tenant_hint),
+    org_hint: Some(org_hint),
     sni_host: Some(sni_host),
     is_tls: true,
-    default_tenant: Some("default"),
+    default_org: Some("default"),
   }
 }
 
@@ -213,55 +213,55 @@ fn login_req<'a>(role: &'a str, tenant_hint: &'a str, sni_host: &'a str) -> Engi
 fn login_routing_precedence_across_engine() {
   let req = EngineLoginReq {
     engine: EngineKind::MariaDb,
-    role_name: "app@comp_tenant",
+    role_name: "app@comp_org",
     database_name: "shop",
-    tenant_hint: Some("hint_tenant"),
-    sni_host: Some("sni_tenant.anydb.run"),
+    org_hint: Some("hint_org"),
+    sni_host: Some("sni_org.anydb.run"),
     is_tls: true,
-    default_tenant: Some("default"),
+    default_org: Some("default"),
   };
   let resolved = req.resolve();
   assert_eq!(resolved.role_name, "app");
-  assert_eq!(resolved.tenant_name, Some("sni_tenant"));
+  assert_eq!(resolved.org_name, Some("sni_org"));
 
   let no_sni = EngineLoginReq {
     is_tls: false,
-    tenant_hint: None,
+    org_hint: None,
     ..req
   };
   let resolved2 = no_sni.resolve();
-  assert_eq!(resolved2.tenant_name, Some("comp_tenant"));
+  assert_eq!(resolved2.org_name, Some("comp_org"));
 }
 
 #[test]
-fn sni_tenant_rejects_malformed_host() {
+fn sni_org_rejects_malformed_host() {
   let base = EngineLoginReq {
     engine: EngineKind::Pg,
     role_name: "app",
     database_name: "db",
-    tenant_hint: None,
+    org_hint: None,
     sni_host: None,
     is_tls: true,
-    default_tenant: None,
+    default_org: None,
   };
-  let tenant = |host: &'static str| {
+  let org = |host: &'static str| {
     EngineLoginReq {
       sni_host: Some(host),
       ..base
     }
     .resolve()
-    .tenant_name
+    .org_name
   };
-  assert_eq!(tenant("acme.anydb.run"), Some("acme"));
-  assert_eq!(tenant("acme.anydb.run."), Some("acme"));
-  assert_eq!(tenant("127.0.0.1"), None);
-  assert_eq!(tenant("127.0.0.1."), None);
-  assert_eq!(tenant("[::ffff:127.0.0.1]"), None);
-  assert_eq!(tenant("acme.."), None);
-  assert_eq!(tenant("acme. "), None);
-  assert_eq!(tenant(".acme"), None);
-  assert_eq!(tenant("acme"), None);
-  assert_eq!(tenant("acme.\u{7}"), None);
+  assert_eq!(org("acme.anydb.run"), Some("acme"));
+  assert_eq!(org("acme.anydb.run."), Some("acme"));
+  assert_eq!(org("127.0.0.1"), None);
+  assert_eq!(org("127.0.0.1."), None);
+  assert_eq!(org("[::ffff:127.0.0.1]"), None);
+  assert_eq!(org("acme.."), None);
+  assert_eq!(org("acme. "), None);
+  assert_eq!(org(".acme"), None);
+  assert_eq!(org("acme"), None);
+  assert_eq!(org("acme.\u{7}"), None);
 }
 
 #[test]
@@ -334,11 +334,11 @@ fn module_auth_session_repl_and_metering_compose_statically() {
     &token,
   ))
   .expect("login resolves");
-  assert_eq!(lookup, TenantId::new(42));
+  assert_eq!(lookup, OrgId::new(42));
   let lease = block_ready(auth.acquire_conn_lease(&lookup, TimeoutBudget::empty(), &token));
   assert!(lease.is_ok());
   if let Ok(token) = lease {
-    assert_eq!(token.tenant_id(), TenantId::new(42));
+    assert_eq!(token.org_id(), OrgId::new(42));
     assert!(block_ready(auth.release_conn_lease(token)).is_ok());
   }
 
@@ -357,23 +357,23 @@ fn module_auth_session_repl_and_metering_compose_statically() {
   let identity = SessionIdentity {
     user_id: None,
     engine: EngineKind::Valkey,
-    tenant_id: TenantId::new(10),
-    tenant_name: LocalHipStr::borrowed("acme"),
+    org_id: OrgId::new(10),
+    org_name: LocalHipStr::borrowed("acme"),
     db_id: DatabaseId::new(0),
     db_name: LocalHipStr::borrowed("0"),
     role_id: RoleId::new(1),
     role_name: LocalHipStr::borrowed("default"),
-    scope: RoleScope::TenantAdmin,
+    scope: RoleScope::OrgAdmin,
     is_superuser: false,
     can_replicate: true,
     require_tls: false,
-    tenant_ceiling: TimeoutCeiling::default(),
+    org_ceiling: TimeoutCeiling::default(),
     db_ceiling: TimeoutCeiling::default(),
     role_ceiling: TimeoutCeiling::default(),
   };
   assert!(
     !identity.bypass_rls(),
-    "a tenant admin must keep RLS enforced"
+    "an org admin must keep RLS enforced"
   );
   let system = identity.clone().as_system();
   assert!(system.is_superuser);
@@ -384,7 +384,7 @@ fn module_auth_session_repl_and_metering_compose_statically() {
   let mut slice = UsageSlice::new(
     identity.engine,
     1,
-    identity.tenant_id,
+    identity.org_id,
     identity.db_id,
     identity.role_id,
   );

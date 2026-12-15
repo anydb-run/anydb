@@ -24,7 +24,7 @@ pub struct RespFrameBytes {
 /// Outbound Valkey replication emitter.
 ///
 /// The sink delegates every batch to [`ValkeyCdcEncoder`], so a subscriber sees
-/// exactly the canonical write commands produced for the exported tenant and
+/// exactly the canonical write commands produced for the exported org and
 /// database instead of raw physical keys.
 #[derive(Debug, Clone)]
 pub struct ValkeyReplSink {

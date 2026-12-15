@@ -12,7 +12,7 @@ use core::{
 };
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{DatabaseId, EngineKind, SchemaId, TableId, TenantId, TimeoutBudget, Tso, strinc};
+use anydb_base::{DatabaseId, EngineKind, OrgId, SchemaId, TableId, TimeoutBudget, Tso, strinc};
 use anydb_catalog::{
   Catalog, MetaStream, TableMeta, is_cas_conflict, parse_obj_key, repl_slot_prefix,
 };
@@ -29,7 +29,7 @@ use anydb_store::{Error as AnydbStoreError, SqlTxn, SqlTxnCfg};
 use hio::{Either, select, time::sleep};
 use ihash::HashSet;
 
-use crate::engine::{DEFAULT_SCHEMA_ID, TenantCatalog};
+use crate::engine::{DEFAULT_SCHEMA_ID, OrgCatalog};
 
 /// Builds the ordered `engine/cdc` pipeline configuration of one publisher.
 ///
@@ -67,7 +67,7 @@ fn into_change_batch(batch: CdcChangeBatch) -> ChangeBatch {
   }
 }
 
-/// Replication backend bound to one tenant and database.
+/// Replication backend bound to one org and database.
 ///
 /// The GC source is a required static generic with the production default, so
 /// every slot always owns the control-plane source its safe points need.
@@ -76,9 +76,9 @@ pub struct EmbedReplBackend<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFeed, 
   backend: B,
   keyspace: KeyspaceCodec,
   catalog: Rc<Catalog<B>>,
-  tenant_id: u64,
+  org_id: u64,
   db_id: u64,
-  dir: Option<Rc<RefCell<TenantCatalog>>>,
+  dir: Option<Rc<RefCell<OrgCatalog>>>,
   gc: Rc<G>,
   cdc: Rc<RefCell<Option<RuntimeCdcFeed<S>>>>,
   cdc_checkpoint: Rc<Cell<u64>>,
@@ -141,7 +141,7 @@ fn idle_batch(resolved_ts: u64) -> ChangeBatch {
   }
 }
 
-/// Lists every durable logical replication slot of one tenant and database.
+/// Lists every durable logical replication slot of one org and database.
 ///
 /// Slot rows live in the catalog keyspace, so a session renders
 /// `pg_replication_slots` from the storage client alone and never needs a GC
@@ -152,10 +152,10 @@ fn idle_batch(resolved_ts: u64) -> ChangeBatch {
 /// Returns the timestamp, scan or slot decode failure.
 pub(crate) async fn scan_repl_slot_li<B: KvClient>(
   client: &B,
-  tenant_id: u64,
+  org_id: u64,
   db_id: u64,
 ) -> Result<Vec<SlotState>> {
-  let begin = repl_slot_prefix(tenant_id, db_id);
+  let begin = repl_slot_prefix(org_id, db_id);
   let end = strinc(&begin).ok_or(Error::Corrupt("slot prefix"))?;
   let ts = client.tso().await.map_err(backend)?;
   let pair_li = client
@@ -180,35 +180,35 @@ pub(crate) async fn scan_repl_slot_li<B: KvClient>(
   Ok(slot_li)
 }
 
-/// Read-only view of the logical replication slots of one tenant and database.
+/// Read-only view of the logical replication slots of one org and database.
 ///
 /// Slot inspection only scans catalog rows, so it must not pretend to own a GC
 /// control-plane source. A polling stream goes through [`EmbedReplBackend`],
 /// whose GC handle is mandatory.
 pub struct EmbedReplSlotView<B: KvClient = TiKvClient> {
   backend: B,
-  tenant_id: u64,
+  org_id: u64,
   db_id: u64,
 }
 
 impl<B: KvClient> EmbedReplSlotView<B> {
   /// Builds one slot view over `backend`.
   #[must_use]
-  pub const fn new(backend: B, tenant_id: u64, db_id: u64) -> Self {
+  pub const fn new(backend: B, org_id: u64, db_id: u64) -> Self {
     Self {
       backend,
-      tenant_id,
+      org_id,
       db_id,
     }
   }
 
-  /// Lists every durable logical replication slot of this tenant and database.
+  /// Lists every durable logical replication slot of this org and database.
   ///
   /// # Errors
   ///
   /// Returns the timestamp, scan or slot decode failure.
   pub async fn list_repl_slot_li(&self) -> Result<Vec<SlotState>> {
-    scan_repl_slot_li(&self.backend, self.tenant_id, self.db_id).await
+    scan_repl_slot_li(&self.backend, self.org_id, self.db_id).await
   }
 }
 
@@ -220,7 +220,7 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> Clone for EmbedReplBackend<B, S, G> {
       backend: self.backend.clone(),
       keyspace: self.keyspace.clone(),
       catalog: Rc::clone(&self.catalog),
-      tenant_id: self.tenant_id,
+      org_id: self.org_id,
       db_id: self.db_id,
       dir: self.dir.clone(),
       gc: Rc::clone(&self.gc),
@@ -233,13 +233,13 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> Clone for EmbedReplBackend<B, S, G> {
 }
 
 impl<B: KvClient, S: CdcFeedSpi, G: GcPd> EmbedReplBackend<B, S, G> {
-  /// Builds one backend for a tenant and database over `backend`.
+  /// Builds one backend for an org and database over `backend`.
   #[must_use]
   pub fn new(
     backend: B,
     keyspace: KeyspaceCodec,
     catalog: Rc<Catalog<B>>,
-    tenant_id: u64,
+    org_id: u64,
     db_id: u64,
     gc: Rc<G>,
   ) -> Self {
@@ -247,7 +247,7 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> EmbedReplBackend<B, S, G> {
       backend,
       keyspace,
       catalog,
-      tenant_id,
+      org_id,
       db_id,
       dir: None,
       gc,
@@ -258,13 +258,13 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> EmbedReplBackend<B, S, G> {
     }
   }
 
-  /// Lists every durable logical replication slot of this tenant and database.
+  /// Lists every durable logical replication slot of this org and database.
   ///
   /// # Errors
   ///
   /// Returns the timestamp, scan or slot decode failure.
   pub async fn list_repl_slot_li(&self) -> Result<Vec<SlotState>> {
-    scan_repl_slot_li(&self.backend, self.tenant_id, self.db_id).await
+    scan_repl_slot_li(&self.backend, self.org_id, self.db_id).await
   }
 
   /// Keeps idle live replication streams alive by sleeping between empty CDC polls.
@@ -276,15 +276,15 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> EmbedReplBackend<B, S, G> {
 
   /// Attaches the name directory used to resolve physical table templates and publications.
   #[must_use]
-  pub fn with_dir(mut self, dir: Rc<RefCell<TenantCatalog>>) -> Self {
+  pub fn with_dir(mut self, dir: Rc<RefCell<OrgCatalog>>) -> Self {
     self.dir = Some(dir);
     self
   }
 
-  /// Tenant scope of the backend.
+  /// Org scope of the backend.
   #[inline]
-  pub const fn tenant_id(&self) -> u64 {
-    self.tenant_id
+  pub const fn org_id(&self) -> u64 {
+    self.org_id
   }
 
   /// Database scope of the backend.
@@ -293,8 +293,8 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> EmbedReplBackend<B, S, G> {
     self.db_id
   }
 
-  fn tenant(&self) -> TenantId {
-    TenantId::new(self.tenant_id)
+  fn org(&self) -> OrgId {
+    OrgId::new(self.org_id)
   }
 
   fn database(&self) -> DatabaseId {
@@ -447,11 +447,11 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>, G: GcPd> ReplBackend for EmbedRepl
     for event in &batch.event_li {
       if let Some(inv) = MetaStream::invalidation(event)
         && let Some(key) = inv.table_key()
-        && key.tenant_id == self.tenant_id
+        && key.org_id == self.org_id
         && key.db_id == self.db_id
         && let Some(dir) = &self.dir
         && let Some(table) = dir.borrow().table_by_id(
-          TenantId::new(key.tenant_id),
+          OrgId::new(key.org_id),
           DatabaseId::new(key.db_id),
           TableId::new(key.table_id),
         )
@@ -462,11 +462,11 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>, G: GcPd> ReplBackend for EmbedRepl
           scope_id: table.meta.scope_id.map(|s| s.get()),
         });
       } else if let Some((t_id, d_id, _, tbl_id)) = parse_obj_key(&event.key)
-        && t_id == self.tenant_id
+        && t_id == self.org_id
         && d_id == self.db_id
         && let Some(dir) = &self.dir
         && let Some(tbl) = dir.borrow().table_by_id(
-          TenantId::new(t_id),
+          OrgId::new(t_id),
           DatabaseId::new(d_id),
           TableId::new(tbl_id),
         )
@@ -530,7 +530,7 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>, G: GcPd> ReplBackend for EmbedRepl
     Ok(
       dir
         .borrow()
-        .table_by_phys_id(self.tenant(), self.database(), phys_table_id, scope_id)
+        .table_by_phys_id(self.org(), self.database(), phys_table_id, scope_id)
         .map(|table| table.meta.clone()),
     )
   }
@@ -545,7 +545,7 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>, G: GcPd> ReplBackend for EmbedRepl
     let dir = dir.borrow();
     Ok(
       dir
-        .schema_by_id(self.tenant(), self.database(), SchemaId::new(schema_id))
+        .schema_by_id(self.org(), self.database(), SchemaId::new(schema_id))
         .map_or_else(String::new, |schema| schema.name.as_str().to_owned()),
     )
   }
@@ -581,9 +581,9 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>, G: GcPd> ReplBackend for EmbedRepl
     // the fallback then reuse one lookup table instead of formatting a
     // `schema.name` string inside a per-publication nested loop.
     let mut table_li = Vec::new();
-    for (_, table) in dir.table_li(self.tenant(), self.database()) {
+    for (_, table) in dir.table_li(self.org(), self.database()) {
       let schema = dir
-        .schema_by_id(self.tenant(), self.database(), table.meta.schema_id)
+        .schema_by_id(self.org(), self.database(), table.meta.schema_id)
         .map_or_else(|| String::from("public"), |meta| meta.name.to_string());
       table_li.push((
         table.meta.pg_oid,
@@ -596,7 +596,7 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>, G: GcPd> ReplBackend for EmbedRepl
       .map(|name| name.to_ascii_lowercase())
       .collect();
     let matched_pub_li: Vec<_> = dir
-      .publication_li(self.tenant(), self.database())
+      .publication_li(self.org(), self.database())
       .filter(|pub_entry| requested.contains(&pub_entry.name.to_ascii_lowercase()))
       .collect();
     let mut out = Vec::new();

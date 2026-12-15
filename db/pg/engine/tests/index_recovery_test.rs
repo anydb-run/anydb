@@ -13,7 +13,7 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{DatabaseId, TenantId, TimeoutBudget, Tso};
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget, Tso};
 use anydb_catalog::{IndexState, commit_mutation_li};
 use anydb_ddl::{
   DEFAULT_DDL_SHARD_CNT, DdlExecutor, DdlJobState, DdlKind, load_table, table_lock_key,
@@ -48,7 +48,7 @@ enum Phase {
 struct Ctx {
   engine: Rc<EngineCtx<MockTiKvClient>>,
   auth: SessionIdentity,
-  tenant: TenantId,
+  org: OrgId,
   db: DatabaseId,
   schema_id: u64,
   table_id: u64,
@@ -75,13 +75,13 @@ async fn setup() -> Result<Ctx, Box<dyn error::Error>> {
   let engine = Rc::new(
     support::mock_engine(&AnyDbConfig::default()).map_err(|err| format!("mock engine: {err}"))?,
   );
-  let (tenant, database, role) = engine
+  let (org, database, role) = engine
     .seed("acme", "recovery_db", "alice", Default::default())
     .await
     .map_err(|err| format!("seed: {err}"))?;
-  let tenant_id = tenant.tenant_id;
+  let org_id = org.org_id;
   let db_id = database.db_id;
-  let auth = auth_lookup(tenant, database, role).identity.clone();
+  let auth = auth_lookup(org, database, role).identity.clone();
   let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
   run(
     &mut session,
@@ -95,12 +95,12 @@ async fn setup() -> Result<Ctx, Box<dyn error::Error>> {
   )
   .await
   .map_err(|err| format!("insert rows: {err}"))?;
-  let table_id = table_id_of(&engine, tenant_id, db_id, "t")
+  let table_id = table_id_of(&engine, org_id, db_id, "t")
     .await
     .map_err(|err| format!("table id: {err}"))?;
   let meta = load_table(
     &engine.backend,
-    tenant_id.get(),
+    org_id.get(),
     db_id.get(),
     1,
     table_id,
@@ -112,7 +112,7 @@ async fn setup() -> Result<Ctx, Box<dyn error::Error>> {
   Ok(Ctx {
     engine,
     auth,
-    tenant: tenant_id,
+    org: org_id,
     db: db_id,
     schema_id: meta.schema_id.get(),
     table_id: meta.table_id.get(),
@@ -121,7 +121,7 @@ async fn setup() -> Result<Ctx, Box<dyn error::Error>> {
 
 async fn table_id_of(
   engine: &EngineCtx<MockTiKvClient>,
-  tenant: TenantId,
+  org: OrgId,
   db: DatabaseId,
   name: &str,
 ) -> Result<u64, Box<dyn error::Error>> {
@@ -129,7 +129,7 @@ async fn table_id_of(
     .probe()
     .dir
     .borrow()
-    .table(tenant, db, name)
+    .table(org, db, name)
     .map(|embed| embed.meta.table_id.get())
     .ok_or_else(|| format!("table {name} is missing").into())
 }
@@ -138,7 +138,7 @@ async fn index_meta(ctx: &Ctx) -> Result<Option<anydb_catalog::IndexMeta>, Box<d
   Ok(
     load_table(
       &ctx.engine.backend,
-      ctx.tenant.get(),
+      ctx.org.get(),
       ctx.db.get(),
       ctx.schema_id,
       ctx.table_id,
@@ -157,7 +157,7 @@ async fn index_meta(ctx: &Ctx) -> Result<Option<anydb_catalog::IndexMeta>, Box<d
 
 async fn active_job(ctx: &Ctx) -> Result<Option<anydb_ddl::DdlJob>, Box<dyn error::Error>> {
   let executor = DdlExecutor::new(ctx.engine.backend.clone(), DEFAULT_DDL_SHARD_CNT, 1)?;
-  let shard = executor.queue().shard_of(ctx.tenant.get());
+  let shard = executor.queue().shard_of(ctx.org.get());
   Ok(
     executor
       .queue()
@@ -174,7 +174,7 @@ async fn index_entry_cnt(ctx: &Ctx) -> Result<usize, Box<dyn error::Error>> {
   };
   let meta = load_table(
     &ctx.engine.backend,
-    ctx.tenant.get(),
+    ctx.org.get(),
     ctx.db.get(),
     ctx.schema_id,
     ctx.table_id,
@@ -210,7 +210,7 @@ async fn index_entry_cnt(ctx: &Ctx) -> Result<usize, Box<dyn error::Error>> {
 }
 
 async fn expire_table_lease(ctx: &Ctx) -> Result<(), Box<dyn error::Error>> {
-  let key = table_lock_key(ctx.tenant.get(), ctx.db.get(), ctx.table_id);
+  let key = table_lock_key(ctx.org.get(), ctx.db.get(), ctx.table_id);
   let ts = ctx.engine.backend.tso().await?;
   let raw = ctx
     .engine
@@ -340,7 +340,7 @@ async fn run_phase(phase: Phase) -> TestResult {
     .await?;
   wait_recovered(&ctx).await?;
   let executor = DdlExecutor::new(ctx.engine.backend.clone(), DEFAULT_DDL_SHARD_CNT, 1)?;
-  let shard = executor.queue().shard_of(ctx.tenant.get());
+  let shard = executor.queue().shard_of(ctx.org.get());
   let history = executor
     .queue()
     .history(shard, TimeoutBudget::empty())

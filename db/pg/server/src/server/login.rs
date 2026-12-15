@@ -21,7 +21,7 @@ struct LoginFacts {
   session_replication_role: Option<String>,
   user: String,
   database: String,
-  tenant_hint: Option<String>,
+  org_hint: Option<String>,
   replication: bool,
   application_name: Option<String>,
 }
@@ -50,7 +50,7 @@ impl LoginFacts {
       session_replication_role: req.opt.session_replication_role.map(str::to_owned),
       user: user.to_owned(),
       database: req.database().to_owned(),
-      tenant_hint: req.tenant_hint().map(str::to_owned),
+      org_hint: req.org_hint().map(str::to_owned),
       replication: req.replication(),
       application_name: req.param.get("application_name").map(str::to_owned),
     }
@@ -58,7 +58,7 @@ impl LoginFacts {
 
   fn login_req<'a>(
     &'a self,
-    default_tenant: Option<&'a str>,
+    default_org: Option<&'a str>,
     sni_host: Option<&'a str>,
     is_tls: bool,
   ) -> EngineLoginReq<'a> {
@@ -66,10 +66,10 @@ impl LoginFacts {
       engine: EngineKind::Pg,
       role_name: &self.user,
       database_name: &self.database,
-      tenant_hint: self.tenant_hint.as_deref(),
+      org_hint: self.org_hint.as_deref(),
       sni_host,
       is_tls,
-      default_tenant,
+      default_org,
     }
   }
 }
@@ -148,8 +148,8 @@ where
       return Ok(None);
     }
 
-    let default_tenant = self.cfg.default_tenant.as_deref();
-    let login_req = facts.login_req(default_tenant, sni_host, is_tls);
+    let default_org = self.cfg.default_org.as_deref();
+    let login_req = facts.login_req(default_org, sni_host, is_tls);
     let rem = deadline.saturating_duration_since(Instant::now());
     let startup_budget = TimeoutBudget::new(Some(deadline), None, None);
     let lookup = match timeout(
@@ -175,7 +175,7 @@ where
     if lookup.identity.require_tls && !is_tls {
       let diag = PgDiag::new(
         SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
-        "tenant requires TLS",
+        "org requires TLS",
       );
       reject(&mut conn, &diag).await?;
       return Ok(None);
@@ -190,7 +190,7 @@ where
       return Ok(None);
     };
     // Authentication finishes before the admission slot is taken, so an
-    // unauthenticated peer can never exhaust the tenant connection quota.
+    // unauthenticated peer can never exhaust the org connection quota.
     let rem = deadline.saturating_duration_since(Instant::now());
     match timeout(
       rem,
@@ -235,7 +235,7 @@ where
     // One reference-counted identity travels from login to dehydration, so a
     // parked connection never rebuilds or deep-clones its facts. The per-core
     // identity table shares equal logins, so a million connections of one
-    // tenant keep one copy instead of one deep clone each.
+    // org keep one copy instead of one deep clone each.
     let session_auth = self.identities.intern_ref(&lookup.identity);
     let session_bypass_rls = lookup.bypass_rls;
     let guard_map = Rc::clone(&self.guard_map);
@@ -587,7 +587,7 @@ where
   ///
   /// The backend pid lease is returned before the transport reports the
   /// cancellation, so a shutdown storm of resumed connections cannot exhaust
-  /// the tenant quota.
+  /// the org quota.
   async fn cancel_resume(&self, pid: u32, conn: &mut Conn) -> Error {
     // Only an administrator terminate or a shutdown aborts a parked source, so
     // the connection reports the PostgreSQL admin-shutdown diagnostic instead

@@ -11,7 +11,7 @@ use crate::{
   model::{AutoIdCfg, AutoIdKey, AutoIdKind},
 };
 
-/// `(tenant, database, table component)` index key of resident column windows.
+/// `(org, database, table component)` index key of resident column windows.
 type TableKey = (u64, u64, u64);
 
 /// Snapshot of a resident window that can serve an allocation right now.
@@ -73,12 +73,12 @@ pub(super) struct CacheState {
   max_step_i32: u64,
   /// Resident windows in recency order.
   entry: BoundedLru<AutoIdKey, AutoIdSlot>,
-  /// Resident keys, used to invalidate by tenant or table without scanning the
+  /// Resident keys, used to invalidate by org or table without scanning the
   /// LRU internals.
   resident_map: HashMap<AutoIdKey, ()>,
   /// Resident column keys grouped by their storage table component.
   ///
-  /// One deleted table must not scan every resident tenant, so a table
+  /// One deleted table must not scan every resident org, so a table
   /// invalidation walks only the windows that belong to that exact table.
   table_map: HashMap<TableKey, HashSet<AutoIdKey>>,
   /// Keys whose in-flight refill must be discarded after a durable reset.
@@ -288,7 +288,7 @@ impl CacheState {
   fn table_key_of(key: AutoIdKey) -> Option<TableKey> {
     key
       .is_column()
-      .then(|| (key.tenant_id(), key.db_id(), key.column_table_id()))
+      .then(|| (key.org_id(), key.db_id(), key.column_table_id()))
   }
 
   /// Adds one resident key to its table bucket.
@@ -313,10 +313,10 @@ impl CacheState {
   }
 
   /// Resident keys of one exact table component.
-  pub(super) fn table_key_li(&self, tenant_id: u64, db_id: u64, table_key: u64) -> Vec<AutoIdKey> {
+  pub(super) fn table_key_li(&self, org_id: u64, db_id: u64, table_key: u64) -> Vec<AutoIdKey> {
     self
       .table_map
-      .get(&(tenant_id, db_id, table_key))
+      .get(&(org_id, db_id, table_key))
       .map_or_else(Vec::new, |bucket| bucket.iter().copied().collect())
   }
 

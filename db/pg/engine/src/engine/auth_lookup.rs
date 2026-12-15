@@ -3,11 +3,10 @@
 use core::{mem::size_of, str::from_utf8};
 use std::rc::Rc;
 
-use anydb_base::{
-  DatabaseId, EngineKind, RoleId, RoleScope, TenantId, TimeoutBudget,
-};
+use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget};
 use anydb_catalog::{DatabaseMeta, MetaKind, MetaObject, MetaObjectKey};
 use anydb_kv::KvClient;
+use anydb_org::{OrgRole, RoleMember};
 use anydb_pg_err::{
   PgDiag, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INVALID_PARAMETER_VALUE,
   SQLSTATE_UNDEFINED_OBJECT,
@@ -15,21 +14,20 @@ use anydb_pg_err::{
 use anydb_pg_proto::pg_error;
 use anydb_plan::resolve_role_member;
 use anydb_runtime::{Error as RuntimeError, Result as RuntimeResult};
-use anydb_tenant::{RoleMember, TenantRole};
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashSet, HashSetExt};
 
 use super::{
-  EngineCtx, ObjAclKind, PRIV_DB_CONNECT, PUBLIC_ROLE_ID, PgDbAuth, PgRoleDefault, SchemaId,
-  TableAclGrant, TenantCacheStat, seed_id,
+  EngineCtx, ObjAclKind, OrgCacheStat, PRIV_DB_CONNECT, PUBLIC_ROLE_ID, PgDbAuth, PgRoleDefault,
+  SchemaId, TableAclGrant, seed_id,
 };
 
 /// Bounded reload attempts when a concurrent invalidation lands across an await.
 const AUTH_RELOAD_RETRY: u32 = 3;
-/// Reserved schema identifier of tenant-wide ACL rows in `SYS_META_EXT`.
+/// Reserved schema identifier of org-wide ACL rows in `SYS_META_EXT`.
 const ACL_SCHEMA_ID: SchemaId = SchemaId::new(0);
-/// Reserved database identifier of tenant-wide ACL rows in `SYS_META_EXT`.
-const TENANT_ACL_DB_ID: DatabaseId = DatabaseId::new(0);
+/// Reserved database identifier of org-wide ACL rows in `SYS_META_EXT`.
+const ORG_ACL_DB_ID: DatabaseId = DatabaseId::new(0);
 /// Payload format version across `SYS_META_EXT` rows.
 const EXT_PAYLOAD_VER: u8 = 1;
 /// Discriminant for startup `ALTER ROLE ... SET role` payloads.
@@ -37,16 +35,16 @@ const EXT_TAG_ROLE_DEFAULT_ROLE: u8 = 6;
 /// Discriminant for non-table object ACL payloads.
 const EXT_TAG_OBJ_ACL: u8 = 9;
 
-/// Cached `_sys` role and membership graph of one tenant.
+/// Cached `_sys` role and membership graph of one org.
 ///
 /// Database descriptors are deliberately excluded so neither cold nor warm
-/// logins load or clone all `D` databases of a tenant; full database listing
-/// lives exclusively in [`EngineCtx::ensure_tenant_dbs_loaded`] for `pg_database`.
+/// logins load or clone all `D` databases of an org; full database listing
+/// lives exclusively in [`EngineCtx::ensure_org_dbs_loaded`] for `pg_database`.
 #[derive(Debug)]
-pub(crate) struct TenantSnapshot {
-  /// Live roles of the tenant.
-  pub role_li: Vec<TenantRole>,
-  /// Role membership edges of the tenant.
+pub(crate) struct OrgSnapshot {
+  /// Live roles of the org.
+  pub role_li: Vec<OrgRole>,
+  /// Role membership edges of the org.
   pub role_member_li: Vec<RoleMember>,
   /// Position of each role id in `role_li` (first occurrence wins).
   role_pos_by_id: HashMap<RoleId, usize>,
@@ -58,10 +56,10 @@ pub(crate) struct TenantSnapshot {
   byte_cnt: usize,
 }
 
-impl TenantSnapshot {
+impl OrgSnapshot {
   /// Builds one `_sys` role/membership snapshot and computes its byte footprint.
-  fn from_sys(role_li: Vec<TenantRole>, role_member_li: Vec<RoleMember>) -> Self {
-    // Role IDs are local to an engine, even in a shared tenant snapshot.
+  fn from_sys(role_li: Vec<OrgRole>, role_member_li: Vec<RoleMember>) -> Self {
+    // Role IDs are local to an engine, even in a shared org snapshot.
     let role_pos_by_id = role_li
       .iter()
       .enumerate()
@@ -112,7 +110,7 @@ impl TenantSnapshot {
   }
 
   /// Role of one id, resolved through the resident position index.
-  pub(crate) fn role_of(&self, role_id: RoleId) -> Option<&TenantRole> {
+  pub(crate) fn role_of(&self, role_id: RoleId) -> Option<&OrgRole> {
     self
       .role_pos_by_id
       .get(&role_id)
@@ -120,7 +118,7 @@ impl TenantSnapshot {
   }
 
   /// `Pg` role of one id, resolved through the resident position index.
-  pub(crate) fn pg_role_of(&self, role_id: RoleId) -> Option<&TenantRole> {
+  pub(crate) fn pg_role_of(&self, role_id: RoleId) -> Option<&OrgRole> {
     self
       .role_of(role_id)
       .filter(|role| role.engine == EngineKind::Pg)
@@ -129,22 +127,21 @@ impl TenantSnapshot {
 
 /// Estimates resident bytes of one `_sys` role/membership snapshot.
 fn snapshot_byte_cnt(
-  role_li: &[TenantRole],
+  role_li: &[OrgRole],
   role_member_li: &[RoleMember],
   pg_pair_li: &[(LocalHipStr<'static>, LocalHipStr<'static>)],
 ) -> usize {
-  let mut total = size_of::<TenantSnapshot>();
+  let mut total = size_of::<OrgSnapshot>();
   for role in role_li {
-    total += size_of::<TenantRole>()
+    total += size_of::<OrgRole>()
       + role.name.len()
       + role.scram_verifier().map_or(0, <[u8]>::len)
       + size_of::<(RoleId, usize)>();
   }
   total += role_member_li.len() * (size_of::<RoleMember>() + size_of::<RoleId>());
   for (granted, member) in pg_pair_li {
-    total += size_of::<(LocalHipStr<'static>, LocalHipStr<'static>)>()
-      + granted.len()
-      + member.len();
+    total +=
+      size_of::<(LocalHipStr<'static>, LocalHipStr<'static>)>() + granted.len() + member.len();
   }
   total
 }
@@ -158,7 +155,7 @@ pub(crate) enum DbLookupKey<'a> {
 
 /// Rejection reason of a configured `ALTER ROLE ... SET role` target.
 pub(crate) enum StartupRoleReject<'a> {
-  /// The configured target role no longer exists in the tenant.
+  /// The configured target role no longer exists in the org.
   Missing(&'a str),
   /// The login role is no longer a member of the configured target role.
   NotGranted,
@@ -166,23 +163,23 @@ pub(crate) enum StartupRoleReject<'a> {
   DatabaseScope,
 }
 
-/// `(granted role, member role)` name pairs of one tenant snapshot.
+/// `(granted role, member role)` name pairs of one org snapshot.
 pub(crate) fn role_member_pair_li(
-  snapshot: &TenantSnapshot,
+  snapshot: &OrgSnapshot,
 ) -> &[(LocalHipStr<'static>, LocalHipStr<'static>)] {
   &snapshot.pg_pair_li
 }
 
 /// Whether `role` may open `database` through ownership or membership.
 pub(crate) fn role_can_access_db(
-  role: &TenantRole,
+  role: &OrgRole,
   database: &DatabaseMeta,
-  snapshot: &TenantSnapshot,
+  snapshot: &OrgSnapshot,
   connect_role_set: &HashSet<RoleId>,
 ) -> bool {
   if matches!(
     role.scope,
-    RoleScope::ClusterSuperuser | RoleScope::TenantAdmin
+    RoleScope::ClusterSuperuser | RoleScope::OrgAdmin
   ) || database.owner_role_id == role.role_id
     || role.allowed_db_id == Some(database.db_id)
     || connect_role_set.contains(&role.role_id)
@@ -217,9 +214,9 @@ pub(crate) fn role_can_access_db(
 
 /// Rechecks a configured startup role before a session may assume it.
 pub(crate) fn validate_startup_role<'a>(
-  login: &TenantRole,
+  login: &OrgRole,
   db_id: DatabaseId,
-  snapshot: &TenantSnapshot,
+  snapshot: &OrgSnapshot,
   target: Option<(RoleId, &'a str)>,
 ) -> Result<(), StartupRoleReject<'a>> {
   let Some((target_id, target_name)) = target else {
@@ -268,48 +265,47 @@ pub(crate) fn startup_role_diag(reject: StartupRoleReject<'_>, db_name: &str) ->
 }
 
 impl<B: KvClient> EngineCtx<B> {
-  /// Updates the entry-count and byte-count limits of this core's `tenant_cache`.
+  /// Updates the entry-count and byte-count limits of this core's `org_cache`.
   #[doc(hidden)]
-  pub fn set_tenant_cache_limit(&self, max_entry_cnt: usize, max_byte_cnt: usize) {
+  pub fn set_org_cache_limit(&self, max_entry_cnt: usize, max_byte_cnt: usize) {
     self
       .inval
-      .tenant_cache
+      .org_cache
       .borrow_mut()
       .set_limit(max_entry_cnt, max_byte_cnt);
   }
 
-  /// Returns sizing, eviction and domain-generation metrics of `tenant_cache`.
+  /// Returns sizing, eviction and domain-generation metrics of `org_cache`.
   #[doc(hidden)]
-  pub fn tenant_cache_stat(&self) -> TenantCacheStat {
-    self.inval.tenant_cache.borrow().stat()
+  pub fn org_cache_stat(&self) -> OrgCacheStat {
+    self.inval.org_cache.borrow().stat()
   }
 
-  /// Returns the cached `_sys` role and membership snapshot of one tenant.
+  /// Returns the cached `_sys` role and membership snapshot of one org.
   ///
   /// # Errors
   ///
   /// Returns the first `_sys` control-plane read failure.
-  pub(crate) async fn tenant_snapshot(
+  pub(crate) async fn org_snapshot(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     budget: TimeoutBudget,
-  ) -> RuntimeResult<Rc<TenantSnapshot>> {
-    if let Some(snapshot) = self.inval.tenant_cache.borrow_mut().get_sys(tenant_id) {
+  ) -> RuntimeResult<Rc<OrgSnapshot>> {
+    if let Some(snapshot) = self.inval.org_cache.borrow_mut().get_sys(org_id) {
       return Ok(snapshot);
     }
-    let store = self.tenant_store()?;
+    let store = self.org_store()?;
     let mut latest = None;
     for _ in 0..AUTH_RELOAD_RETRY {
-      let observed = self.inval.tenant_cache.borrow().observe_sys(tenant_id);
-      let role_li = store.list_role_li(tenant_id, budget).await?;
-      let role_member_li = store.list_role_member_li(tenant_id, budget).await?;
-      let snapshot = Rc::new(TenantSnapshot::from_sys(role_li, role_member_li));
-      if self
-        .inval
-        .tenant_cache
-        .borrow_mut()
-        .insert_sys_if_fresh(tenant_id, Rc::clone(&snapshot), observed)
-      {
+      let observed = self.inval.org_cache.borrow().observe_sys(org_id);
+      let role_li = store.list_role_li(org_id, budget).await?;
+      let role_member_li = store.list_role_member_li(org_id, budget).await?;
+      let snapshot = Rc::new(OrgSnapshot::from_sys(role_li, role_member_li));
+      if self.inval.org_cache.borrow_mut().insert_sys_if_fresh(
+        org_id,
+        Rc::clone(&snapshot),
+        observed,
+      ) {
         return Ok(snapshot);
       }
       latest = Some(snapshot);
@@ -317,30 +313,30 @@ impl<B: KvClient> EngineCtx<B> {
     match latest {
       Some(snapshot) => Ok(snapshot),
       None => {
-        let role_li = store.list_role_li(tenant_id, budget).await?;
-        let role_member_li = store.list_role_member_li(tenant_id, budget).await?;
-        Ok(Rc::new(TenantSnapshot::from_sys(role_li, role_member_li)))
+        let role_li = store.list_role_li(org_id, budget).await?;
+        let role_member_li = store.list_role_member_li(org_id, budget).await?;
+        Ok(Rc::new(OrgSnapshot::from_sys(role_li, role_member_li)))
       }
     }
   }
 
-  /// Returns the resident `_sys` tenant snapshot without hitting storage.
-  pub(crate) fn cached_tenant_snapshot(&self, tenant_id: TenantId) -> Option<Rc<TenantSnapshot>> {
-    self.inval.tenant_cache.borrow().peek_sys(tenant_id)
+  /// Returns the resident `_sys` org snapshot without hitting storage.
+  pub(crate) fn cached_org_snapshot(&self, org_id: OrgId) -> Option<Rc<OrgSnapshot>> {
+    self.inval.org_cache.borrow().peek_sys(org_id)
   }
 
   /// Resolves one `_pg` database descriptor and its `CONNECT` ACL by point reads.
   pub(crate) async fn resolve_pg_db_auth(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     target: DbLookupKey<'_>,
     budget: TimeoutBudget,
   ) -> RuntimeResult<Option<Rc<PgDbAuth>>> {
     {
-      let mut cache = self.inval.tenant_cache.borrow_mut();
+      let mut cache = self.inval.org_cache.borrow_mut();
       let hit = match target {
-        DbLookupKey::Name(name) => cache.get_pg_db_by_name(tenant_id, name),
-        DbLookupKey::Id(db_id) => cache.get_pg_db_by_id(tenant_id, db_id),
+        DbLookupKey::Name(name) => cache.get_pg_db_by_name(org_id, name),
+        DbLookupKey::Id(db_id) => cache.get_pg_db_by_id(org_id, db_id),
       };
       if let Some(entry) = hit {
         return Ok(Some(entry));
@@ -348,47 +344,46 @@ impl<B: KvClient> EngineCtx<B> {
     }
     let mut latest: Option<Rc<PgDbAuth>> = None;
     for _ in 0..AUTH_RELOAD_RETRY {
-      let observed = self.inval.tenant_cache.borrow().observe_pg(tenant_id, 0);
+      let observed = self.inval.org_cache.borrow().observe_pg(org_id, 0);
       let (meta_opt, read_ts) = match target {
         DbLookupKey::Name(name) => {
           self
             .catalog
             .kv
-            .get_database_by_name_with_ts(tenant_id, name, budget)
+            .get_database_by_name_with_ts(org_id, name, budget)
             .await?
         }
         DbLookupKey::Id(db_id) => {
           self
             .catalog
             .kv
-            .get_database_with_ts(tenant_id, db_id, budget)
+            .get_database_with_ts(org_id, db_id, budget)
             .await?
         }
       };
       let Some(meta) = meta_opt else {
-        if self.inval.tenant_cache.borrow().is_pg_db_fresh(observed) {
+        if self.inval.org_cache.borrow().is_pg_db_fresh(observed) {
           return Ok(None);
         }
         latest = None;
         continue;
       };
-      if self.is_db_dropped_at_or_after(tenant_id, meta.db_id, read_ts) {
+      if self.is_db_dropped_at_or_after(org_id, meta.db_id, read_ts) {
         latest = None;
         continue;
       }
-      let acl_key = db_obj_acl_meta_key(tenant_id, meta.db_id);
+      let acl_key = db_obj_acl_meta_key(org_id, meta.db_id);
       let grant_li = match self.catalog.kv.get_meta_object(acl_key, budget).await? {
         Some(obj) => decode_db_obj_acl_payload(&obj)?,
         None => Vec::new(),
       };
       let entry = Rc::new(PgDbAuth::new(meta.clone(), &grant_li, PRIV_DB_CONNECT));
-      if self
-        .inval
-        .tenant_cache
-        .borrow_mut()
-        .insert_pg_db_if_fresh(tenant_id, Rc::clone(&entry), observed)
-      {
-        self.record_db_created(tenant_id, meta.db_id, read_ts);
+      if self.inval.org_cache.borrow_mut().insert_pg_db_if_fresh(
+        org_id,
+        Rc::clone(&entry),
+        observed,
+      ) {
+        self.record_db_created(org_id, meta.db_id, read_ts);
         return Ok(Some(entry));
       }
       latest = Some(entry);
@@ -399,70 +394,68 @@ impl<B: KvClient> EngineCtx<B> {
   /// Resolves one role's startup `ALTER ROLE ... SET role` target by point reads.
   pub(crate) async fn resolve_pg_role_default(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     role_id: RoleId,
     db_id: DatabaseId,
     budget: TimeoutBudget,
   ) -> RuntimeResult<Option<(RoleId, LocalHipStr<'static>)>> {
     if let Some(target) = self
-      .resolve_one_role_default(tenant_id, role_id, Some(db_id), budget)
+      .resolve_one_role_default(org_id, role_id, Some(db_id), budget)
       .await?
     {
       return Ok(Some(target));
     }
     self
-      .resolve_one_role_default(tenant_id, role_id, None, budget)
+      .resolve_one_role_default(org_id, role_id, None, budget)
       .await
   }
 
-  /// Resolves one `(tenant_id, role_id, scope_db)` startup-role slot and syncs `catalog.acl`.
+  /// Resolves one `(org_id, role_id, scope_db)` startup-role slot and syncs `catalog.acl`.
   async fn resolve_one_role_default(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     role_id: RoleId,
     scope_db: Option<DatabaseId>,
     budget: TimeoutBudget,
   ) -> RuntimeResult<Option<(RoleId, LocalHipStr<'static>)>> {
-    let cur_gen = self.catalog.acl.borrow().role_default_gen(tenant_id);
+    let cur_gen = self.catalog.acl.borrow().role_default_gen(org_id);
     if let Some(cached) = self
       .inval
-      .tenant_cache
+      .org_cache
       .borrow_mut()
-      .get_pg_role_default(tenant_id, role_id, scope_db, cur_gen)
+      .get_pg_role_default(org_id, role_id, scope_db, cur_gen)
     {
-      self
-        .catalog
-        .acl
-        .borrow_mut()
-        .sync_role_default_role(tenant_id, role_id, scope_db, cached.target.clone());
+      self.catalog.acl.borrow_mut().sync_role_default_role(
+        org_id,
+        role_id,
+        scope_db,
+        cached.target.clone(),
+      );
       return Ok(cached.target.clone());
     }
     let mut latest = None;
     for _ in 0..AUTH_RELOAD_RETRY {
-      let acl_gen = self.catalog.acl.borrow().role_default_gen(tenant_id);
-      let observed = self
-        .inval
-        .tenant_cache
-        .borrow()
-        .observe_pg(tenant_id, acl_gen);
-      let key = role_default_meta_key(tenant_id, role_id, scope_db);
+      let acl_gen = self.catalog.acl.borrow().role_default_gen(org_id);
+      let observed = self.inval.org_cache.borrow().observe_pg(org_id, acl_gen);
+      let key = role_default_meta_key(org_id, role_id, scope_db);
       let target = match self.catalog.kv.get_meta_object(key, budget).await? {
         Some(obj) => Some(decode_role_default_payload(&obj)?),
         None => None,
       };
-      let after_gen = self.catalog.acl.borrow().role_default_gen(tenant_id);
+      let after_gen = self.catalog.acl.borrow().role_default_gen(org_id);
       let entry = Rc::new(PgRoleDefault::new(target.clone(), after_gen));
       if self
         .inval
-        .tenant_cache
+        .org_cache
         .borrow_mut()
         .insert_pg_role_default_if_fresh(role_id, scope_db, entry, observed, after_gen)
       {
-        self
-          .catalog
-          .acl
-          .borrow_mut()
-          .sync_role_default_role(tenant_id, role_id, scope_db, target.clone());
+        self.catalog.acl.borrow_mut().sync_role_default_role(
+          org_id,
+          role_id,
+          scope_db,
+          target.clone(),
+        );
         return Ok(target);
       }
       latest = target;
@@ -471,52 +464,40 @@ impl<B: KvClient> EngineCtx<B> {
   }
 
   /// Drops `_pg` cached database auth entries and the database-list residency
-  /// mark of one tenant after a database DDL or database-level ACL change.
-  pub fn invalidate_tenant_cache(&self, tenant_id: TenantId) {
-    self.invalidate_pg_tenant_cache(tenant_id);
+  /// mark of one org after a database DDL or database-level ACL change.
+  pub fn invalidate_org_cache(&self, org_id: OrgId) {
+    self.invalidate_pg_org_cache(org_id);
   }
 
-  /// Drops only the `_sys` role and membership snapshot of `tenant_id`.
-  pub(crate) fn invalidate_sys_tenant_cache(&self, tenant_id: TenantId) {
-    self
-      .inval
-      .tenant_cache
-      .borrow_mut()
-      .invalidate_sys_tenant(tenant_id);
+  /// Drops only the `_sys` role and membership snapshot of `org_id`.
+  pub(crate) fn invalidate_sys_org_cache(&self, org_id: OrgId) {
+    self.inval.org_cache.borrow_mut().invalidate_sys_org(org_id);
   }
 
-  /// Drops one `_pg` database auth entry of `tenant_id` without touching `_sys`.
-  pub(crate) fn invalidate_pg_db_cache(&self, tenant_id: TenantId, db_id: DatabaseId) {
+  /// Drops one `_pg` database auth entry of `org_id` without touching `_sys`.
+  pub(crate) fn invalidate_pg_db_cache(&self, org_id: OrgId, db_id: DatabaseId) {
     self
       .inval
-      .tenant_cache
+      .org_cache
       .borrow_mut()
-      .invalidate_pg_db(tenant_id, db_id);
+      .invalidate_pg_db(org_id, db_id);
   }
 
-  /// Drops every `_pg` auth entry and complete-list mark of `tenant_id`.
-  pub(crate) fn invalidate_pg_tenant_cache(&self, tenant_id: TenantId) {
-    self
-      .inval
-      .tenant_cache
-      .borrow_mut()
-      .invalidate_pg_tenant(tenant_id);
-    self
-      .catalog
-      .dir
-      .borrow_mut()
-      .clear_tenant_dbs_loaded(tenant_id);
+  /// Drops every `_pg` auth entry and complete-list mark of `org_id`.
+  pub(crate) fn invalidate_pg_org_cache(&self, org_id: OrgId) {
+    self.inval.org_cache.borrow_mut().invalidate_pg_org(org_id);
+    self.catalog.dir.borrow_mut().clear_org_dbs_loaded(org_id);
   }
 }
 
 /// Builds the `SYS_META_EXT` key of one database's `ObjAclKind::Database` row.
-fn db_obj_acl_meta_key(tenant_id: TenantId, db_id: DatabaseId) -> MetaObjectKey {
+fn db_obj_acl_meta_key(org_id: OrgId, db_id: DatabaseId) -> MetaObjectKey {
   let name = format!("acl:o:{}:{}", ObjAclKind::Database.tag(), db_id.get());
   let object_id = u64::MAX - seed_id("acl:obj", &name);
   MetaObjectKey {
     kind: MetaKind::Extension,
-    tenant_id,
-    db_id: TENANT_ACL_DB_ID,
+    org_id,
+    db_id: ORG_ACL_DB_ID,
     schema_id: ACL_SCHEMA_ID,
     object_id,
   }
@@ -524,7 +505,7 @@ fn db_obj_acl_meta_key(tenant_id: TenantId, db_id: DatabaseId) -> MetaObjectKey 
 
 /// Builds the `SYS_META_EXT` key of one role's startup `SET role` row.
 fn role_default_meta_key(
-  tenant_id: TenantId,
+  org_id: OrgId,
   role_id: RoleId,
   scope_db: Option<DatabaseId>,
 ) -> MetaObjectKey {
@@ -536,8 +517,8 @@ fn role_default_meta_key(
   let object_id = u64::MAX - seed_id("acl:role_default", &name);
   MetaObjectKey {
     kind: MetaKind::Extension,
-    tenant_id,
-    db_id: TENANT_ACL_DB_ID,
+    org_id,
+    db_id: ORG_ACL_DB_ID,
     schema_id: ACL_SCHEMA_ID,
     object_id,
   }
@@ -564,9 +545,9 @@ fn decode_db_obj_acl_payload(obj: &MetaObject) -> RuntimeResult<Vec<TableAclGran
   for _ in 0..grant_cnt {
     let role_id = RoleId::new(take_u64(&mut buf)?);
     let bits = u16::try_from(take_u32(&mut buf)?).map_err(|_| corrupt_ext("invalid acl bits"))?;
-    let grant_option_bits =
-      u16::try_from(take_u32(&mut buf)?).map_err(|_| corrupt_ext("invalid acl grant option"))?
-        & bits;
+    let grant_option_bits = u16::try_from(take_u32(&mut buf)?)
+      .map_err(|_| corrupt_ext("invalid acl grant option"))?
+      & bits;
     let grantor = RoleId::new(take_u64(&mut buf)?);
     grant_li.push(TableAclGrant {
       role_id,
@@ -582,9 +563,7 @@ fn decode_db_obj_acl_payload(obj: &MetaObject) -> RuntimeResult<Vec<TableAclGran
 }
 
 /// Decodes one persisted `RoleDefaultPayload` from `SYS_META_EXT`.
-fn decode_role_default_payload(
-  obj: &MetaObject,
-) -> RuntimeResult<(RoleId, LocalHipStr<'static>)> {
+fn decode_role_default_payload(obj: &MetaObject) -> RuntimeResult<(RoleId, LocalHipStr<'static>)> {
   let mut buf = obj.payload.as_slice();
   if take_u8(&mut buf)? != EXT_PAYLOAD_VER {
     return Err(corrupt_ext("unsupported catalog object payload version"));

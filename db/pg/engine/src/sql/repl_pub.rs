@@ -52,7 +52,7 @@ pub(crate) fn try_exec_repl_pub_query<B: KvClient>(
     let req_li = extract_in_literal_li(&flat);
     let dir = engine.catalog.dir.borrow();
     let mut row_li = Vec::new();
-    for entry in dir.publication_li(auth.tenant_id, auth.db_id) {
+    for entry in dir.publication_li(auth.org_id, auth.db_id) {
       if req_li.is_empty()
         || req_li
           .iter()
@@ -161,7 +161,7 @@ pub(crate) fn try_exec_repl_pub_query<B: KvClient>(
     let relname = extract_eq_literal(&flat, "c.relname =").unwrap_or_default();
     let dir = engine.catalog.dir.borrow();
     let mut row_li = Vec::new();
-    if let Some(tbl) = dir.table(auth.tenant_id, auth.db_id, &relname) {
+    if let Some(tbl) = dir.table(auth.org_id, auth.db_id, &relname) {
       row_li.push(vec![
         Some(tbl.meta.pg_oid.to_string().into_bytes()),
         Some(vec![tbl.meta.replica_identity.as_char() as u8]),
@@ -205,7 +205,7 @@ pub(crate) fn try_exec_repl_pub_query<B: KvClient>(
     let relname = extract_eq_literal(&flat, "c.relname =").unwrap_or_default();
     let dir = engine.catalog.dir.borrow();
     let mut row_li = Vec::new();
-    if let Some(tbl) = dir.table(auth.tenant_id, auth.db_id, &relname) {
+    if let Some(tbl) = dir.table(auth.org_id, auth.db_id, &relname) {
       let key_li = replica_key_col_li(&tbl.meta);
       let oid_raw = tbl.meta.pg_oid.to_string().into_bytes();
       let replident_raw = vec![tbl.meta.replica_identity.as_char() as u8];
@@ -257,7 +257,7 @@ pub(crate) fn try_exec_repl_pub_query<B: KvClient>(
   {
     let dir = engine.catalog.dir.borrow();
     let table_opt = dir
-      .table_li(auth.tenant_id, auth.db_id)
+      .table_li(auth.org_id, auth.db_id)
       .find(|(_, tbl)| tbl.meta.pg_oid == relid)
       .map(|(_, tbl)| tbl.meta.clone());
     let mut row_li = Vec::new();
@@ -330,7 +330,7 @@ fn pub_included_table_li<B: KvClient>(
 ) -> Vec<(String, String)> {
   let dir = engine.catalog.dir.borrow();
   let mut pub_li = Vec::new();
-  for entry in dir.publication_li(auth.tenant_id, auth.db_id) {
+  for entry in dir.publication_li(auth.org_id, auth.db_id) {
     if req_li.is_empty()
       || req_li
         .iter()
@@ -341,15 +341,15 @@ fn pub_included_table_li<B: KvClient>(
   }
   let mut seen = HashSet::new();
   let mut table_li = Vec::new();
-  for (table_name, table) in dir.table_li(auth.tenant_id, auth.db_id) {
+  for (table_name, table) in dir.table_li(auth.org_id, auth.db_id) {
     if engine
       .tier2
-      .is_partitioned(auth.tenant_id, auth.db_id, table_name)
+      .is_partitioned(auth.org_id, auth.db_id, table_name)
     {
       continue;
     }
     let schema = dir
-      .schema_by_id(auth.tenant_id, auth.db_id, table.meta.schema_id)
+      .schema_by_id(auth.org_id, auth.db_id, table.meta.schema_id)
       .map_or_else(|| String::from("public"), |meta| meta.name.to_string());
     let qualified = format!("{schema}.{table_name}");
     let included = pub_li.iter().any(|pub_entry| {

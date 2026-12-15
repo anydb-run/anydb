@@ -61,12 +61,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
     &mut self,
     budget: TimeoutBudget,
   ) -> PgResult<Rc<EmbedCatalog>> {
-    self.engine.mark_db_stale(
-      self.identity.auth.tenant_id,
-      self.identity.auth.db_id,
-      0,
-      None,
-    );
+    self
+      .engine
+      .mark_db_stale(self.identity.auth.org_id, self.identity.auth.db_id, 0, None);
     self.plan.cached_catalog = None;
     pinned(|| self.catalog_snapshot(budget)).await
   }

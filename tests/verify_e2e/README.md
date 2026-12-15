@@ -81,14 +81,14 @@ clippy: exit 0（零 warning、零 `#[allow]`）
 
 ## 4. 超时、角色隔离与双 Keyspace（`tests/isolation_e2e.rs`）
 
-- `EffectiveTimeout::resolve(session, tenant, database, role)` 四级最小非零：
+- `EffectiveTimeout::resolve(session, org, database, role)` 四级最小非零：
   五个超时分别映射 `57014` / `55P03` / `25P04` / `25P03` / `57P05`；
-  Enterprise `0` 真正不限；`u64::MAX` 不能绕过 ceiling；租户下调后立即钳制。
-- 子层 ceiling 高于 tenant：Catalog `LimitExceedsTenant` → `42501`。
-- Tenant A/B 同名角色各自独立（`SYS_META_ROLE = 14`）；`tenant` hint、
-  `role@tenant`、TLS SNI 三种路由命中正确 RoleMeta；跨租户登录 `28000`。
+  Enterprise `0` 真正不限；`u64::MAX` 不能绕过 ceiling；组织下调后立即钳制。
+- 子层 ceiling 高于 org：Catalog `LimitExceedsOrg` → `42501`。
+- Org A/B 同名角色各自独立（`SYS_META_ROLE = 14`）；`org` hint、
+  `role@org`、TLS SNI 三种路由命中正确 RoleMeta；跨组织登录 `28000`。
 - `pg_billing_*` 所有写家族 `42501`，读与 `COPY (SELECT ...) TO STDOUT` 允许；
-  DatabaseScoped 角色只投影本库（`db_filter`），租户账单不可读。
+  DatabaseScoped 角色只投影本库（`db_filter`），组织账单不可读。
 - 两个 API v2 keyspace：同一逻辑 key 各自读写隔离；GC safe point 独立；
   跨 keyspace 的 `UnsafeDestroyRange` 被拒绝；销毁 alpha 后 beta 键全部保留。
 
@@ -115,7 +115,7 @@ clippy: exit 0（零 warning、零 `#[allow]`）
   NOWAIT` 行锁竞争与解锁唤醒，`FOR KEY SHARE` 共享锁共存且排斥
   `FOR UPDATE`，以及保存点回滚的跨节点可见性。
 - `multi_node_id.rs`：`SysIdAllocator` 与 `AutoIdCache` 在三个节点上的 OID、
-  逻辑表号、物理表号、行句柄、GIN 文档号零冲突；按库、按租户失效互不影响；
+  逻辑表号、物理表号、行句柄、GIN 文档号零冲突；按库、按组织失效互不影响；
   共享水位重设后失效窗口重新分配。
 - `multi_node_ddl.rs`：三节点 F1 五态在线 DDL 收敛到 `Public`，唯一索引构建
   中途失败时所有节点都不残留部分描述符，索引 DDL 收敛后可被对端使用。

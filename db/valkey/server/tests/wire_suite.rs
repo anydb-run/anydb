@@ -21,7 +21,7 @@ use hio::{
 use hio_sync::AbortSource;
 use support::{
   block_on,
-  snapshot::{DEFAULT_USER, MockAuthPlane, TENANT, USER, auth_with_limit, snapshot},
+  snapshot::{DEFAULT_USER, MockAuthPlane, ORG, USER, auth_with_limit, snapshot},
 };
 
 /// Grace period that keeps a session active between two commands.
@@ -52,7 +52,7 @@ fn idle_cfg() -> CoreCfg {
 }
 
 fn auth_default_nopass() -> MockAuthPlane {
-  let auth = support::snapshot::auth_plane(8).with_default_tenant(TENANT);
+  let auth = support::snapshot::auth_plane(8).with_default_org(ORG);
   let mut snapshot = snapshot(&[]);
   if let Some(role) = snapshot
     .role_li
@@ -165,7 +165,7 @@ async fn wait_drained(stat: &CoreStat) {
 }
 
 #[hio::test]
-async fn hello_and_multi_tenant_auth_reach_the_wire() {
+async fn hello_and_multi_org_auth_reach_the_wire() {
   let auth = Rc::new(auth_with_limit(&[], 0));
   let server = spawn_server(Rc::clone(&auth), active_cfg()).expect("server");
   let mut io = TcpStream::connect(current_net_core(), server.addr)
@@ -217,10 +217,10 @@ async fn shutdown_drain_releases_the_connection_slot() {
     engine: EngineKind::Valkey,
     role_name: USER,
     database_name: "0",
-    tenant_hint: Some("acme"),
+    org_hint: Some("acme"),
     sni_host: None,
     is_tls: false,
-    default_tenant: None,
+    default_org: None,
   };
   let lookup = block_on(EngineAuthSpi::resolve_auth(
     auth.as_ref(),

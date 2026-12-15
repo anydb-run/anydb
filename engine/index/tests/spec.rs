@@ -2,7 +2,7 @@
 
 use std::error;
 
-use anydb_base::{ColId, IndexId, OwnedDatum, SqlType, TenantId};
+use anydb_base::{ColId, IndexId, OrgId, OwnedDatum, SqlType};
 use anydb_catalog::{IndexKeyAttr, IndexMeta, IndexState};
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
 use anydb_index::{
@@ -77,7 +77,7 @@ fn unique_null_distinct_with_include_preserves_payload() -> TestResult {
 #[test]
 fn include_col_decode_without_table_lookup() -> TestResult {
   let spec = IndexSpec::new(
-    TenantId::new(1),
+    OrgId::new(1),
     2048,
     None,
     IndexId::new(3),
@@ -122,7 +122,7 @@ fn partial_and_expression_index_handle_update_transition() -> TestResult {
     vec![ColId::new(1)],
   )?;
   let spec = IndexSpec::new(
-    TenantId::new(1),
+    OrgId::new(1),
     2048,
     None,
     IndexId::new(4),
@@ -154,7 +154,7 @@ fn partial_and_expression_index_handle_update_transition() -> TestResult {
     &encode_expr(&expr_node, &[], ExprId(2))?,
     vec![ColId::new(1)],
   )?;
-  let expr_spec = IndexSpec::new(TenantId::new(1), 2048, None, IndexId::new(5), Vec::new())
+  let expr_spec = IndexSpec::new(OrgId::new(1), 2048, None, IndexId::new(5), Vec::new())
     .with_unique(true)
     .with_expression(expr);
   let entry = expr_spec
@@ -334,13 +334,13 @@ fn index_pushdown_rejects_non_wire_key_types_and_index_shapes() -> TestResult {
 fn index_spec_preserves_and_validates_key_attributes() -> TestResult {
   let mut meta = IndexMeta::new(IndexId::new(3), "attr", 16_384, vec![ColId::new(1)]);
   meta.key_attr_li = vec![IndexKeyAttr::new("c", "")];
-  let spec = IndexSpec::from_meta(TenantId::new(1), 1024, None, &meta, None, None)?;
+  let spec = IndexSpec::from_meta(OrgId::new(1), 1024, None, &meta, None, None)?;
   assert_eq!(spec.key_attr_li.len(), 1);
   assert_eq!(spec.key_attr_li[0].collation.as_str(), "c");
 
   meta.key_attr_li = vec![IndexKeyAttr::new("c", ""), IndexKeyAttr::new("d", "")];
   assert!(
-    IndexSpec::from_meta(TenantId::new(1), 1024, None, &meta, None, None).is_err(),
+    IndexSpec::from_meta(OrgId::new(1), 1024, None, &meta, None, None).is_err(),
     "misaligned key attributes were accepted"
   );
 
@@ -361,7 +361,7 @@ fn index_spec_preserves_and_validates_key_attributes() -> TestResult {
     vec![ColId::new(1)],
   )?;
   assert!(
-    IndexSpec::from_meta(TenantId::new(1), 1024, None, &expr_meta, None, Some(expr)).is_err(),
+    IndexSpec::from_meta(OrgId::new(1), 1024, None, &expr_meta, None, Some(expr)).is_err(),
     "expression index accepted key attributes"
   );
   Ok(())
@@ -409,7 +409,7 @@ fn untouched_check_ignores_non_indexed_columns_only() -> TestResult {
   assert!(spec.is_untouched(&old, &same));
 
   let covering = IndexSpec::new(
-    TenantId::new(1),
+    OrgId::new(1),
     1024,
     None,
     IndexId::new(8),
@@ -423,7 +423,7 @@ fn untouched_check_ignores_non_indexed_columns_only() -> TestResult {
 #[test]
 fn global_partition_frame_round_trip_is_strict() -> TestResult {
   let base = IndexSpec::new(
-    TenantId::new(1),
+    OrgId::new(1),
     2048,
     None,
     IndexId::new(4),
@@ -489,7 +489,7 @@ fn global_partition_frame_round_trip_is_strict() -> TestResult {
 #[test]
 fn global_partition_unique_frame_round_trips_every_layout() -> TestResult {
   let base = IndexSpec::new(
-    TenantId::new(1),
+    OrgId::new(1),
     2048,
     None,
     IndexId::new(6),

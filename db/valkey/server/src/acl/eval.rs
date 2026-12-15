@@ -138,7 +138,7 @@ fn selector_deny(selector: &AclSelector, invocation: &Invocation<'_, '_>) -> Opt
 /// Database-level denial of one selector.
 fn db_deny(selector: &AclSelector, invocation: &Invocation<'_, '_>) -> Option<Deny> {
   let Some(spec) = invocation.spec else {
-    // An uncatalogued command (`JSON.*`) still reads and writes tenant keys,
+    // An uncatalogued command (`JSON.*`) still reads and writes org keys,
     // so it follows the database rule of the selected database.
     return (!selector.allows_db(invocation.db_id)).then_some(Deny {
       reason: DenyReason::Db,

@@ -21,13 +21,13 @@ use anydb_cdc::{InvalidationKey, WatchEvent, WatchKind, WatchPayload};
 use anydb_ddl::{GcAdvance, GcQueue, GcRun};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity, UsageSinkSpi};
 use anydb_kv::{GcPd, KvClient, PdClient, TiKvClient};
+use anydb_org::{OrgMeta, OrgRole};
 use anydb_pg_proto::PgResult;
 use anydb_plugin_spi::PluginSet;
 use anydb_runtime::{
   AnyDbConfig, Error, Result, RuntimeCdcFeed,
   runtime::{CdcFeedSpi, CdcOpen, GrpcFeed, advance_gc_with_pd, coalesce_batch_invalidation_li},
 };
-use anydb_tenant::{TenantMeta, TenantRole};
 use anydb_usage::{
   TiKvUsageStore, UsageCollector, UsageRollup, UsageSender, UsageSink, channel_pair,
 };
@@ -110,13 +110,13 @@ pub struct TopologyRuntime<'a, Boot> {
 }
 
 use crate::{
-  auth::{PgTenantAuth, auth_diag, session_identity},
+  auth::{PgOrgAuth, auth_diag, session_identity},
   engine::{EngineCtx, RuntimeInvalidation},
   sql::util::unix_now_ms,
 };
 
-/// Tenant created for an embedded instance that starts from an empty cluster.
-pub const DEFAULT_TENANT: &str = anydb_tenant::DEFAULT_TENANT;
+/// Org created for an embedded instance that starts from an empty cluster.
+pub const DEFAULT_ORG: &str = anydb_org::DEFAULT_ORG;
 /// Lease TTL granted to the active GC coordinator core (in milliseconds).
 pub(crate) const GC_LEASE_TTL_MS: u64 = 60_000;
 /// Safety-point barrier TTL passed to `GcAdvance`, in seconds.
@@ -144,8 +144,8 @@ pub struct WorkerReq {
   pub worker: u32,
   /// Request family: 1 starts a subscription, 2 stops one, 3 queues GC.
   pub kind: u8,
-  /// Tenant of the request.
-  pub tenant_id: u64,
+  /// Org of the request.
+  pub org_id: u64,
   /// Database of the request.
   pub db_id: u64,
   /// Monotonic request sequence of the worker.
@@ -187,7 +187,7 @@ pub struct AnyDbInstance<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFeed, G: 
   cfg: AnyDbConfig,
   core_li: Vec<CoreSpec>,
   engine: Rc<EngineCtx<B>>,
-  auth: PgTenantAuth<B>,
+  auth: PgOrgAuth<B>,
   default_auth: SessionIdentity,
   default_bypass_rls: bool,
   /// Directed invalidation mesh of the Infra core.
@@ -285,24 +285,24 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
     let core_li = select_core_li(&cfg)?;
     engine.apply_plugin_set(plugin_set)?;
     let engine = Rc::new(engine);
-    let (tenant, database, role) = engine
+    let (org, database, role) = engine
       .seed(
-        DEFAULT_TENANT,
+        DEFAULT_ORG,
         DEFAULT_DATABASE,
         DEFAULT_ROLE,
-        cfg.default_tenant_timeout,
+        cfg.default_org_timeout,
       )
       .await?;
     // Standard PostgreSQL tools and upstream fuzzers expect `/postgres` and
-    // `/test` alongside the default tenant database.
+    // `/test` alongside the default org database.
     engine
-      .ensure_database(tenant.tenant_id, DEFAULT_PG_DATABASE, role.role_id)
+      .ensure_database(org.org_id, DEFAULT_PG_DATABASE, role.role_id)
       .await?;
     engine
-      .ensure_database(tenant.tenant_id, DEFAULT_TEST_DATABASE, role.role_id)
+      .ensure_database(org.org_id, DEFAULT_TEST_DATABASE, role.role_id)
       .await?;
-    let auth = PgTenantAuth::new(Rc::clone(&engine), 0, Some(DEFAULT_TENANT))?;
-    let default_auth = session_auth(&tenant, &database, &role);
+    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(DEFAULT_ORG))?;
+    let default_auth = session_auth(&org, &database, &role);
     let default_bypass_rls = role.bypass_rls;
     let watch = MeshSpscMatrix::new(core_li.len(), MESH_RING_CAP)?;
     let watch_dirty_li = vec![None; core_li.len()];
@@ -397,7 +397,7 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
 
   /// Auth resolver of this instance.
   #[inline]
-  pub const fn auth(&self) -> &PgTenantAuth<B> {
+  pub const fn auth(&self) -> &PgOrgAuth<B> {
     &self.auth
   }
 
@@ -521,7 +521,7 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
     let engine = Rc::clone(&self.engine);
     let rollup = Rc::clone(&self.usage_rollup);
     let cnt = self.usage_collector.drain_limit_with(usize::MAX, |slice| {
-      if slice.tenant_id != 0 && !slice.is_internal() {
+      if slice.org_id != 0 && !slice.is_internal() {
         engine.record_usage_compaction(slice);
       }
       rollup.borrow_mut().ingest(slice);
@@ -549,7 +549,7 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
     let rollup = Rc::clone(&self.usage_rollup);
     let abort = self.usage_abort.token();
     let mut on_slice = |slice: UsageSlice| {
-      if slice.tenant_id != 0 && !slice.is_internal() {
+      if slice.org_id != 0 && !slice.is_internal() {
         engine.record_usage_compaction(slice);
       }
       rollup.borrow_mut().ingest(slice);
@@ -720,11 +720,11 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
     ))
   }
 
-  /// Opens an embedded session for an explicit tenant, database and role.
-  /// Returns the lookup failure of an unknown tenant or role.
+  /// Opens an embedded session for an explicit org, database and role.
+  /// Returns the lookup failure of an unknown org or role.
   pub async fn session_as(
     &mut self,
-    tenant: &str,
+    org: &str,
     database: &str,
     role: &str,
   ) -> PgResult<SessionHandle<B>> {
@@ -732,10 +732,10 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
       engine: EngineKind::Pg,
       role_name: role,
       database_name: database,
-      tenant_hint: Some(tenant),
+      org_hint: Some(org),
       sni_host: None,
       is_tls: false,
-      default_tenant: Some(DEFAULT_TENANT),
+      default_org: Some(DEFAULT_ORG),
     };
     let abort = AbortSource::new();
     let token = abort.token();

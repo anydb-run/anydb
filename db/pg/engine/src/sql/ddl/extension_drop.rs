@@ -40,7 +40,7 @@ pub(super) fn persisted_ext_record<B: KvClient>(
   if let Some(record) = engine
     .plugin
     .host
-    .ext_record_of(auth.tenant_id, auth.db_id, name)
+    .ext_record_of(auth.org_id, auth.db_id, name)
   {
     return Some(record);
   }
@@ -48,7 +48,7 @@ pub(super) fn persisted_ext_record<B: KvClient>(
     .plugin
     .reg
     .borrow()
-    .installed_in(PluginScope::new(auth.tenant_id, auth.db_id), name)
+    .installed_in(PluginScope::new(auth.org_id, auth.db_id), name)
     .map(|ext| PersistedExtension {
       name: ext.name.clone(),
       schema: ext.schema.clone(),
@@ -72,7 +72,7 @@ pub(super) async fn drop_extension_scope<B: KvClient>(
   cascade: bool,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  let scope = PluginScope::new(auth.tenant_id, auth.db_id);
+  let scope = PluginScope::new(auth.org_id, auth.db_id);
   let mut order_li = Vec::new();
   {
     let registry = engine.plugin.reg.borrow();
@@ -90,7 +90,7 @@ pub(super) async fn drop_extension_scope<B: KvClient>(
       let prev = engine
         .plugin
         .host
-        .ext_meta_of(auth.tenant_id, auth.db_id, key)
+        .ext_meta_of(auth.org_id, auth.db_id, key)
         .and_then(|(schema_id, object_id)| {
           persisted_ext_record(engine, auth, key).map(|record| (schema_id, object_id, record))
         });
@@ -124,7 +124,7 @@ pub(super) async fn drop_extension_scope<B: KvClient>(
     if let Some((schema_id, object_id, _)) = &prev {
       catalog_store::delete_ext_row(
         &engine.catalog.kv,
-        auth.tenant_id,
+        auth.org_id,
         auth.db_id,
         *schema_id,
         *object_id,
@@ -144,11 +144,11 @@ pub(super) async fn drop_extension_scope<B: KvClient>(
     let _ = engine
       .plugin
       .host
-      .take_ext_meta(auth.tenant_id, auth.db_id, &key);
+      .take_ext_meta(auth.org_id, auth.db_id, &key);
     let _ = engine
       .plugin
       .host
-      .take_ext_record(auth.tenant_id, auth.db_id, &key);
+      .take_ext_record(auth.org_id, auth.db_id, &key);
   }
   Ok(())
 }

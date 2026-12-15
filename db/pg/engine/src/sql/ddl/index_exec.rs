@@ -97,7 +97,7 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
           index_id: new_index.index_id.get(),
           tokenizer: gin_cfg,
           expression: gin_expression,
-          tenant_id: auth.tenant_id.get(),
+          org_id: auth.org_id.get(),
           db_id: auth.db_id.get(),
           scope_id: table_meta.scope_id,
           registrable: gin_registrable,
@@ -108,7 +108,7 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
       })
       .await?;
       if let Some(embed) = engine.catalog.dir.borrow_mut().table_mut_in(
-        auth.tenant_id,
+        auth.org_id,
         auth.db_id,
         report.meta.schema_id,
         report.meta.name.as_str(),
@@ -124,7 +124,7 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
       .dir
       .borrow()
       .table_in(
-        auth.tenant_id,
+        auth.org_id,
         auth.db_id,
         table_meta.schema_id,
         table_meta.name.as_str(),
@@ -148,7 +148,7 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
       .dir
       .borrow()
       .table_in(
-        auth.tenant_id,
+        auth.org_id,
         auth.db_id,
         parent_meta.schema_id,
         parent_meta.name.as_str(),
@@ -163,7 +163,7 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
     parent_embed.meta = parent_meta;
     flush_alter_table_ext(engine, auth, &mut parent_embed, budget).await?;
     if let Some(embed) = engine.catalog.dir.borrow_mut().table_mut_in(
-      auth.tenant_id,
+      auth.org_id,
       auth.db_id,
       parent_embed.meta.schema_id,
       parent_embed.meta.name.as_str(),
@@ -219,7 +219,7 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
       index_id: new_index.index_id.get(),
       tokenizer: gin_cfg,
       expression: gin_expression,
-      tenant_id: auth.tenant_id.get(),
+      org_id: auth.org_id.get(),
       db_id: auth.db_id.get(),
       scope_id: table_meta.scope_id,
       registrable: gin_registrable,
@@ -234,7 +234,7 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
   })
   .await?;
   if let Some(embed) = engine.catalog.dir.borrow_mut().table_mut_in(
-    auth.tenant_id,
+    auth.org_id,
     auth.db_id,
     report.meta.schema_id,
     report.meta.name.as_str(),
@@ -347,9 +347,9 @@ async fn build_one<B: KvClient>(req: BuildReq<'_, B>) -> PgResult<anydb_ddl::Cre
       // bumped the descriptor version before rolling back. Mark the scope
       // stale so the next entry point installs one fresh snapshot and a retry
       // does not run against a stale version.
-      engine.mark_db_stale(auth.tenant_id, auth.db_id, 0, None);
+      engine.mark_db_stale(auth.org_id, auth.db_id, 0, None);
       let _ = engine
-        .ensure_db_loaded(auth.tenant_id, auth.db_id, call.budget)
+        .ensure_db_loaded(auth.org_id, auth.db_id, call.budget)
         .await;
       return Err(pg_error(err.sqlstate(), err.to_string()));
     }

@@ -46,7 +46,7 @@ impl SysViewProviderSpi for MockProvider {
     view_id == 42
   }
 
-  fn is_tenant_scope_view(view_id: u32) -> bool {
+  fn is_org_scope_view(view_id: u32) -> bool {
     view_id == 42
   }
 
@@ -311,7 +311,7 @@ impl SysViewProviderSpi for TrackingProvider {
     view_id == 42
   }
 
-  fn is_tenant_scope_view(_view_id: u32) -> bool {
+  fn is_org_scope_view(_view_id: u32) -> bool {
     false
   }
 

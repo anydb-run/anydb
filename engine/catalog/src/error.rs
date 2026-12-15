@@ -3,9 +3,9 @@
 use core::result;
 
 use anydb_base::{
-  SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE,
-  SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNDEFINED_TABLE, SqlDiag,
-  TableId, TenantId, TimeoutKind,
+  OrgId, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR,
+  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNDEFINED_OBJECT,
+  SQLSTATE_UNDEFINED_TABLE, SqlDiag, TableId, TimeoutKind,
 };
 use thiserror::Error;
 
@@ -40,7 +40,7 @@ pub enum Error {
   },
 
   /// The reserved database id zero was requested.
-  #[error("database id zero is reserved for the tenant row")]
+  #[error("database id zero is reserved for the org row")]
   ReservedDatabaseId,
 
   /// A table descriptor violates the Mode A/B physical layout.
@@ -57,49 +57,49 @@ pub enum Error {
     ttl_ms: u64,
   },
 
-  /// A database or role timeout exceeds the tenant ceiling.
-  #[error("timeout {kind:?} of {requested_ms} ms exceeds the tenant limit of {tenant_max_ms} ms")]
-  LimitExceedsTenant {
+  /// A database or role timeout exceeds the org ceiling.
+  #[error("timeout {kind:?} of {requested_ms} ms exceeds the org limit of {org_max_ms} ms")]
+  LimitExceedsOrg {
     /// Timeout being widened.
     kind: TimeoutKind,
     /// Requested ceiling, in milliseconds.
     requested_ms: u64,
-    /// Tenant ceiling, in milliseconds.
-    tenant_max_ms: u64,
+    /// Org ceiling, in milliseconds.
+    org_max_ms: u64,
   },
 
-  /// A database or role connection cap exceeds the tenant cap.
-  #[error("connection limit {requested} exceeds the tenant limit of {tenant_max}")]
-  ConnLimitExceedsTenant {
+  /// A database or role connection cap exceeds the org cap.
+  #[error("connection limit {requested} exceeds the org limit of {org_max}")]
+  ConnLimitExceedsOrg {
     /// Requested connection cap.
     requested: u32,
-    /// Tenant connection cap.
-    tenant_max: u32,
+    /// Org connection cap.
+    org_max: u32,
   },
 
-  /// A database name is already taken inside the same tenant namespace.
-  #[error("database \"{name}\" already exists in tenant {tenant_id}")]
+  /// A database name is already taken inside the same org namespace.
+  #[error("database \"{name}\" already exists in org {org_id}")]
   DatabaseExists {
-    /// Tenant owning the namespace.
-    tenant_id: TenantId,
+    /// Org owning the namespace.
+    org_id: OrgId,
     /// Requested database name.
     name: String,
   },
 
   /// A table or object targets a database row that does not exist.
-  #[error("database {db_id} does not exist in tenant {tenant_id}")]
+  #[error("database {db_id} does not exist in org {org_id}")]
   DatabaseNotFound {
-    /// Tenant owning the namespace.
-    tenant_id: TenantId,
+    /// Org owning the namespace.
+    org_id: OrgId,
     /// Requested database identifier.
     db_id: anydb_base::DatabaseId,
   },
 
   /// A table or object targets a schema row that does not exist.
-  #[error("schema {schema_id} does not exist in database {db_id} of tenant {tenant_id}")]
+  #[error("schema {schema_id} does not exist in database {db_id} of org {org_id}")]
   SchemaNotFound {
-    /// Tenant owning the namespace.
-    tenant_id: TenantId,
+    /// Org owning the namespace.
+    org_id: OrgId,
     /// Database owning the schema.
     db_id: anydb_base::DatabaseId,
     /// Requested schema identifier.
@@ -141,8 +141,8 @@ impl Error {
   /// PostgreSQL SQLSTATE of this failure.
   pub const fn sqlstate(&self) -> &'static str {
     match self {
-      Self::LimitExceedsTenant { .. }
-      | Self::ConnLimitExceedsTenant { .. }
+      Self::LimitExceedsOrg { .. }
+      | Self::ConnLimitExceedsOrg { .. }
       | Self::ReservedDatabaseId => SQLSTATE_INSUFFICIENT_PRIVILEGE,
       Self::ReservedOid { .. } | Self::InvalidTable { .. } | Self::InvalidLeaseTtl { .. } => {
         SQLSTATE_INVALID_PARAMETER_VALUE
@@ -191,9 +191,9 @@ impl From<Error> for anydb_base::Error {
       Error::ReservedDatabaseId => Self::InvalidParameter("database id zero is reserved"),
       Error::InvalidTable { reason } => Self::InvalidParameter(reason),
       Error::InvalidLeaseTtl { .. } => Self::InvalidParameter("lease ttl must be positive"),
-      Error::LimitExceedsTenant { .. } => Self::Catalog("timeout exceeds tenant limit"),
-      Error::ConnLimitExceedsTenant { .. } => {
-        Self::LimitExceeded("connection limit exceeds tenant limit")
+      Error::LimitExceedsOrg { .. } => Self::Catalog("timeout exceeds org limit"),
+      Error::ConnLimitExceedsOrg { .. } => {
+        Self::LimitExceeded("connection limit exceeds org limit")
       }
       Error::DatabaseNotFound { .. } => Self::UndefinedTable("database"),
       Error::DatabaseExists { .. } => Self::Catalog("database already exists"),

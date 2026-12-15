@@ -1,7 +1,7 @@
 //! Stored-routine and trigger rows of the dictionary views.
 //!
 //! The server publishes one [`DictProgram`] entry per persisted routine and
-//! trigger of every tenant it serves. The renderer slices the submitted
+//! trigger of every org it serves. The renderer slices the submitted
 //! definition text into the body, the trigger firing parts and the parameter
 //! declarations, so `information_schema.ROUTINES`, `.TRIGGERS` and
 //! `.PARAMETERS` render the same directory truth the listener keeps.
@@ -75,11 +75,11 @@ pub struct DictParam {
   pub with_charset: bool,
 }
 
-/// One published stored program of one tenant.
+/// One published stored program of one org.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DictProgram {
-  /// Owning tenant.
-  pub tenant: u64,
+  /// Owning org.
+  pub org: u64,
   /// Object class.
   pub kind: DictProgramKind,
   /// Database holding the object.
@@ -260,7 +260,7 @@ fn sql_mode_text(session: &DictSession<'_>) -> String {
 
 /// Whether `program` is visible to the calling session.
 fn is_visible(program: &DictProgram, session: &DictSession<'_>) -> bool {
-  program.tenant == session.tenant_id.get()
+  program.org == session.org_id.get()
     && (session.is_admin || program.db.eq_ignore_ascii_case(session.db_name))
 }
 

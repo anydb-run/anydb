@@ -4,7 +4,7 @@ use core::fmt;
 use std::io::Error as IoError;
 
 use anydb_base::{
-  ColId, DatabaseId, RoleId, SchemaId, SqlType, TableId, TenantId, TierPolicy, TimeoutBudget,
+  ColId, DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy, TimeoutBudget,
 };
 use anydb_catalog::{
   Catalog, ColumnMeta, Error as CatalogError, FIRST_USER_OID, ReplicaIdentity, SchemaState,
@@ -74,21 +74,19 @@ fn abort_token() -> AbortToken {
   AbortSource::new().token()
 }
 
-async fn seed_parent(cluster: &MockCluster, tenant: u64) -> TestResult {
+async fn seed_parent(cluster: &MockCluster, org: u64) -> TestResult {
   let catalog = Catalog::new(backend(cluster)?)?;
   let budget = TimeoutBudget::empty();
+  catalog.put_raw(&db_key(org, DB_ID), b"db", budget).await?;
   catalog
-    .put_raw(&db_key(tenant, DB_ID), b"db", budget)
-    .await?;
-  catalog
-    .put_raw(&schema_key(tenant, DB_ID, SCHEMA_ID), b"schema", budget)
+    .put_raw(&schema_key(org, DB_ID, SCHEMA_ID), b"schema", budget)
     .await?;
   Ok(())
 }
 
-fn table_meta(tenant: u64, table_id: u64, phys: i64) -> TableMeta {
+fn table_meta(org: u64, table_id: u64, phys: i64) -> TableMeta {
   TableMeta {
-    tenant_id: TenantId::new(tenant),
+    org_id: OrgId::new(org),
     db_id: DatabaseId::new(DB_ID),
     schema_id: SchemaId::new(SCHEMA_ID),
     table_id: TableId::new(table_id),

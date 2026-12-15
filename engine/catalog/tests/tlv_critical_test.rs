@@ -1,7 +1,7 @@
 //! Unknown critical TLV records must fail instead of being dropped.
 
 use anydb_base::{
-  ColId, DatabaseId, RoleId, SchemaId, SqlType, TableId, TenantId, TierPolicy, TimeoutCeiling,
+  ColId, DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy, TimeoutCeiling,
 };
 use anydb_catalog::{
   ColumnMeta, DatabaseMeta, MetaObject, ReplicaIdentity, Result, SchemaDiff, SchemaDiffKind,
@@ -19,7 +19,7 @@ fn append_tlv(raw: &mut Vec<u8>, tag: u16, payload: &[u8]) {
 
 fn table() -> TableMeta {
   TableMeta {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(2),
     schema_id: SchemaId::new(3),
     table_id: TableId::new(4),
@@ -64,7 +64,7 @@ fn database() -> DatabaseMeta {
 
 fn meta_object() -> MetaObject {
   MetaObject {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(2),
     schema_id: SchemaId::new(3),
     object_id: 7,
@@ -79,7 +79,7 @@ fn diff() -> SchemaDiff {
   SchemaDiff {
     version: 5,
     kind: SchemaDiffKind::Alter,
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(2),
     schema_id: SchemaId::new(3),
     old_schema_id: None,

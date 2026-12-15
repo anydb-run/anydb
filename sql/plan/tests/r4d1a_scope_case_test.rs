@@ -7,10 +7,10 @@
 
 mod support;
 
-use anydb_base::{DatabaseId, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId};
+use anydb_base::{DatabaseId, OrgId, RoleId, SchemaId, ScopeId, SqlType, TableId};
 use anydb_plan::{
   BindContext, CatalogSnapshotView, Error, IrBinder, OFFLINE_DB_ID, OFFLINE_DB_NAME,
-  OFFLINE_TENANT_ID, PlanIr, RoleContext, SchemaMeta, TableSnapshot,
+  OFFLINE_ORG_ID, PlanIr, RoleContext, SchemaMeta, TableSnapshot,
 };
 use anydb_sql_dialect::{MariaDbDialect, PgDialect};
 use anydb_sql_ir::{
@@ -35,7 +35,7 @@ impl Fixture {
         owner_role_id: RoleId::new(1),
       }],
       table_li: vec![shared_table(SharedTableSpec {
-        tenant_id: OFFLINE_TENANT_ID,
+        org_id: OFFLINE_ORG_ID,
         db_id: OFFLINE_DB_ID,
         schema_id: SchemaId::new(1),
         table_id: TableId::new(1),
@@ -87,7 +87,7 @@ fn bind<D: anydb_sql_dialect::SqlDialect>(
   alias: Ident,
 ) -> Result<PlanIr, Error> {
   let catalog = fixture.view();
-  let ctx = BindContext::<D>::new(TenantId::new(1), DatabaseId::new(1), db_name, "alice");
+  let ctx = BindContext::<D>::new(OrgId::new(1), DatabaseId::new(1), db_name, "alice");
   IrBinder::<_, D>::new(&catalog, ctx, RoleContext::role(RoleId::new(1)))
     .bind(&select_item(item, alias))
 }

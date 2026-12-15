@@ -7,7 +7,7 @@ mod support;
 use std::rc::Rc;
 
 use anydb_autoid::AutoIdKey;
-use anydb_base::{DatabaseId, SchemaId, TenantId, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{DatabaseId, OrgId, SchemaId, TimeoutBudget, TimeoutCeiling};
 use anydb_kv_mock::MockTiKvClient;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_plugin_spi::{PgPlugin, PluginManifest, PluginSet, PluginSpec};
@@ -60,7 +60,7 @@ fn fault_set() -> PluginSet {
 
 fn independent_key(
   engine: &EngineCtx<MockTiKvClient>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   name: &str,
 ) -> Result<AutoIdKey, String> {
@@ -68,12 +68,12 @@ fn independent_key(
     .probe()
     .dir
     .borrow()
-    .sequence_in(tenant_id, db_id, SchemaId::new(1), name)
+    .sequence_in(org_id, db_id, SchemaId::new(1), name)
     .ok_or_else(|| format!("sequence {name} is not resident"))?
     .meta
     .pg_oid
     .get();
-  Ok(AutoIdKey::column(tenant_id.get(), db_id.get(), 0, pg_oid))
+  Ok(AutoIdKey::column(org_id.get(), db_id.get(), 0, pg_oid))
 }
 
 #[test]
@@ -82,7 +82,7 @@ fn one_changed_sequence_keeps_the_other_window() -> TestResult {
   rt.block_on(async {
     let cfg = AnyDbConfig::default();
     let node_a = Rc::new(support::mock_engine(&cfg).map_err(|e| e.to_string())?);
-    let (tenant, db, role) = node_a
+    let (org, db, role) = node_a
       .seed(
         "rev07f3e4a_scope",
         "main_db",
@@ -94,7 +94,7 @@ fn one_changed_sequence_keeps_the_other_window() -> TestResult {
     let db_id = db.db_id;
     let mut sess_a = EmbedSqlSession::new(
       Rc::clone(&node_a),
-      auth_lookup(tenant.clone(), db.clone(), role.clone()).identity,
+      auth_lookup(org.clone(), db.clone(), role.clone()).identity,
     );
     exec_all(
       &mut sess_a,
@@ -102,8 +102,8 @@ fn one_changed_sequence_keeps_the_other_window() -> TestResult {
        SELECT nextval('a_seq'); SELECT nextval('b_seq');",
     )
     .await?;
-    let a_key = independent_key(&node_a, tenant.tenant_id, db_id, "a_seq")?;
-    let b_key = independent_key(&node_a, tenant.tenant_id, db_id, "b_seq")?;
+    let a_key = independent_key(&node_a, org.org_id, db_id, "a_seq")?;
+    let b_key = independent_key(&node_a, org.org_id, db_id, "b_seq")?;
     assert!(node_a.probe().auto_id.0.slot_of(a_key).is_some());
     assert!(node_a.probe().auto_id.0.slot_of(b_key).is_some());
     let b_last =
@@ -111,7 +111,7 @@ fn one_changed_sequence_keeps_the_other_window() -> TestResult {
         .probe()
         .sequence
         .borrow()
-        .last_val(tenant.tenant_id, db_id, SchemaId::new(1), "b_seq");
+        .last_val(org.org_id, db_id, SchemaId::new(1), "b_seq");
     assert!(b_last.is_some());
 
     // A sibling core alters only `a_seq`; the local core still holds the old
@@ -119,13 +119,13 @@ fn one_changed_sequence_keeps_the_other_window() -> TestResult {
     let node_b = Rc::new(node_a.clone_core(&cfg).map_err(|e| e.to_string())?);
     let mut sess_b = EmbedSqlSession::new(
       node_b,
-      auth_lookup(tenant.clone(), db.clone(), role.clone()).identity,
+      auth_lookup(org.clone(), db.clone(), role.clone()).identity,
     );
     exec_all(&mut sess_b, "ALTER SEQUENCE a_seq INCREMENT BY 5").await?;
 
-    node_a.mark_db_stale(tenant.tenant_id, db_id, 0, None);
+    node_a.mark_db_stale(org.org_id, db_id, 0, None);
     node_a
-      .ensure_db_loaded(tenant.tenant_id, db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(org.org_id, db_id, TimeoutBudget::empty())
       .await
       .map_err(|e| e.to_string())?;
 
@@ -142,7 +142,7 @@ fn one_changed_sequence_keeps_the_other_window() -> TestResult {
         .probe()
         .sequence
         .borrow()
-        .last_val(tenant.tenant_id, db_id, SchemaId::new(1), "a_seq"),
+        .last_val(org.org_id, db_id, SchemaId::new(1), "a_seq"),
       None,
       "the changed sequence local cursor must be dropped"
     );
@@ -151,7 +151,7 @@ fn one_changed_sequence_keeps_the_other_window() -> TestResult {
         .probe()
         .sequence
         .borrow()
-        .last_val(tenant.tenant_id, db_id, SchemaId::new(1), "b_seq"),
+        .last_val(org.org_id, db_id, SchemaId::new(1), "b_seq"),
       b_last,
       "an unchanged sequence local cursor must survive the reload"
     );
@@ -168,7 +168,7 @@ fn failed_plugin_restore_still_invalidates_changed_sequence() -> TestResult {
     node_a
       .apply_plugin_set(&fault_set())
       .map_err(|e| e.to_string())?;
-    let (tenant, db, role) = node_a
+    let (org, db, role) = node_a
       .seed(
         "rev07f3e4a_fault",
         "main_db",
@@ -180,7 +180,7 @@ fn failed_plugin_restore_still_invalidates_changed_sequence() -> TestResult {
     let db_id = db.db_id;
     let mut sess_a = EmbedSqlSession::new(
       Rc::clone(&node_a),
-      auth_lookup(tenant.clone(), db.clone(), role.clone()).identity,
+      auth_lookup(org.clone(), db.clone(), role.clone()).identity,
     );
     exec_all(
       &mut sess_a,
@@ -189,14 +189,14 @@ fn failed_plugin_restore_still_invalidates_changed_sequence() -> TestResult {
        SELECT nextval('fault_seq');",
     )
     .await?;
-    let key = independent_key(&node_a, tenant.tenant_id, db_id, "fault_seq")?;
+    let key = independent_key(&node_a, org.org_id, db_id, "fault_seq")?;
     assert!(node_a.probe().auto_id.0.slot_of(key).is_some());
     assert!(
       node_a
         .probe()
         .sequence
         .borrow()
-        .last_val(tenant.tenant_id, db_id, SchemaId::new(1), "fault_seq")
+        .last_val(org.org_id, db_id, SchemaId::new(1), "fault_seq")
         .is_some()
     );
 
@@ -206,7 +206,7 @@ fn failed_plugin_restore_still_invalidates_changed_sequence() -> TestResult {
       .map_err(|e| e.to_string())?;
     let mut sess_b = EmbedSqlSession::new(
       Rc::clone(&node_b),
-      auth_lookup(tenant.clone(), db.clone(), role.clone()).identity,
+      auth_lookup(org.clone(), db.clone(), role.clone()).identity,
     );
     // A remote core adds an extension this core never installed, so the reload
     // must install it before it can finish.
@@ -223,9 +223,9 @@ fn failed_plugin_restore_still_invalidates_changed_sequence() -> TestResult {
       .plugin_reg
       .borrow_mut()
       .set_next_oid(u32::MAX);
-    node_a.mark_db_stale(tenant.tenant_id, db_id, 0, None);
+    node_a.mark_db_stale(org.org_id, db_id, 0, None);
     let reload = node_a
-      .ensure_db_loaded(tenant.tenant_id, db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(org.org_id, db_id, TimeoutBudget::empty())
       .await;
     assert!(reload.is_err(), "the injected plugin restore must fail");
 
@@ -234,12 +234,11 @@ fn failed_plugin_restore_still_invalidates_changed_sequence() -> TestResult {
       "a failed plugin restore must not keep the stale sequence window"
     );
     assert_eq!(
-      node_a.probe().sequence.borrow().last_val(
-        tenant.tenant_id,
-        db_id,
-        SchemaId::new(1),
-        "fault_seq"
-      ),
+      node_a
+        .probe()
+        .sequence
+        .borrow()
+        .last_val(org.org_id, db_id, SchemaId::new(1), "fault_seq"),
       None,
       "a failed plugin restore must not keep the stale local cursor"
     );

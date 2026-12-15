@@ -110,11 +110,11 @@ pub struct AnyDbConfig {
   pub resource_group_internal: String,
   /// Retry and reconnect backoff policy.
   pub backoff_cfg: BackoffCfg,
-  /// Creation-time template for `CREATE TENANT`; zero means unlimited.
+  /// Creation-time template for `CREATE ORG`; zero means unlimited.
   ///
   /// This is never a runtime hard cap: every session resolves its timeouts
-  /// from the tenant, database, role and session layers.
-  pub default_tenant_timeout: TimeoutCeiling,
+  /// from the org, database, role and session layers.
+  pub default_org_timeout: TimeoutCeiling,
   /// Auto-increment cache tuning.
   pub autoid: AutoIdCfg,
   /// Allocate an identity only after the conflict probe found no match.
@@ -160,7 +160,7 @@ impl Default for AnyDbConfig {
       resource_group_external: String::from("anydb_external"),
       resource_group_internal: String::from("anydb_internal"),
       backoff_cfg: BackoffCfg::default(),
-      default_tenant_timeout: TimeoutCeiling::default(),
+      default_org_timeout: TimeoutCeiling::default(),
       autoid: AutoIdCfg::default(),
       on_conflict_defer_autoid: true,
       tls_mode: TlsMode::Disabled,

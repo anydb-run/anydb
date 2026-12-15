@@ -7,7 +7,7 @@
 //! network's masked prefix. Matching is ASCII case-insensitive, mirroring the
 //! server's host comparison.
 //!
-//! The listener and the tenant auth plane already share
+//! The listener and the org auth plane already share
 //! [`anydb_base::host_match`], so this module re-exports it instead of keeping
 //! a second CIDR or glob implementation.
 

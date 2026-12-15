@@ -43,7 +43,7 @@ pub(crate) fn run<B: KvClient>(
         let (name, account_host) = account_of(user);
         engine
           .acl_mut()
-          .drop_user(session.identity.tenant_id, name, account_host, *if_exists)?;
+          .drop_user(session.identity.org_id, name, account_host, *if_exists)?;
       }
     }
     DdlAction::Grant {
@@ -58,7 +58,7 @@ pub(crate) fn run<B: KvClient>(
       for user in user_li {
         let (name, account_host) = account_of(user);
         engine.acl_mut().grant(
-          session.identity.tenant_id,
+          session.identity.org_id,
           name,
           account_host,
           GrantReq {
@@ -81,7 +81,7 @@ pub(crate) fn run<B: KvClient>(
         let (name, account_host) = account_of(user);
         engine
           .acl_mut()
-          .revoke(session.identity.tenant_id, name, account_host, &scope, flag);
+          .revoke(session.identity.org_id, name, account_host, &scope, flag);
       }
     }
     DdlAction::FlushPrivileges => {
@@ -107,7 +107,7 @@ fn create<B: KvClient>(
 ) -> Result<()> {
   let host = user.host.as_deref().unwrap_or("%");
   engine.acl_mut().create_user(
-    session.identity.tenant_id,
+    session.identity.org_id,
     user.user.as_str(),
     host,
     user.password.as_deref(),
@@ -124,7 +124,7 @@ fn alter<B: KvClient>(
 ) -> Result<()> {
   let host = user.host.as_deref().unwrap_or("%");
   engine.acl_mut().alter_user(
-    session.identity.tenant_id,
+    session.identity.org_id,
     user.user.as_str(),
     host,
     user.password.as_deref(),

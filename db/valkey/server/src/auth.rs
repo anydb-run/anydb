@@ -1,24 +1,23 @@
-//! Multi-tenant Valkey login resolution and connection-slot leases.
+//! Multi-org Valkey login resolution and connection-slot leases.
 //!
-//! [`ValkeyAuth`] reuses the frozen [`anydb_tenant::TenantPlane`] for
+//! [`ValkeyAuth`] reuses the frozen [`anydb_org::OrgPlane`] for
 //! `<prefix>_sys` role metadata, `EngineKind::Valkey`, credentials, TLS policy
 //! and `SYS_CONN_LEASE` accounting. Runtime ACL users and RBAC roles live only
-//! in `SYS_TENANT_ACL_DOC`; the in-memory maps are a pure cache of those
+//! in `SYS_ORG_ACL_DOC`; the in-memory maps are a pure cache of those
 //! authoritative documents, never a second storage track.
 
 use core::{cell::RefCell, fmt, result::Result as CoreResult};
 use std::rc::Rc;
 
 use anydb_base::{
-  AuthCredential, BoundedLru, DatabaseId, EngineKind, Error as BaseError, LeaseOwnerId, RoleId,
-  RoleScope, TenantId, TimeoutBudget, TimeoutCeiling,
+  AuthCredential, BoundedLru, DatabaseId, EngineKind, Error as BaseError, LeaseOwnerId, OrgId,
+  RoleId, RoleScope, TimeoutBudget, TimeoutCeiling,
   crypto::{ct_eq, sha256 as crypto_sha256},
 };
 use anydb_engine_spi::{EngineLoginReq, SessionIdentity};
 use anydb_kv::{KvClient, TiKvClient};
-use anydb_tenant::{
-  AuthLookup, ConnLeaseStore, TenantLoader, TenantMeta, TenantPlane, TenantRole, TenantSnapshot,
-  TiKvTenantStore,
+use anydb_org::{
+  AuthLookup, ConnLeaseStore, OrgLoader, OrgMeta, OrgPlane, OrgRole, OrgSnapshot, TiKvOrgStore,
 };
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
@@ -29,12 +28,12 @@ mod resolve;
 mod snapshot;
 
 pub(crate) use clause::apply_user_clause_li;
-use resolve::{runtime_tenant_role, upsert_snapshot_role};
+use resolve::{runtime_org_role, upsert_snapshot_role};
 
 use crate::{acl::AclPolicy, error::Error, login_reply::verify_credential};
 
-/// Resident tenants one core keeps of each tenant-scoped auth cache.
-const AUTH_TENANT_CACHE_CAP: usize = 4_096;
+/// Resident orgs one core keeps of each org-scoped auth cache.
+const AUTH_ORG_CACHE_CAP: usize = 4_096;
 
 /// SHA-256 digest of one plaintext password.
 #[must_use]
@@ -51,7 +50,7 @@ pub fn constant_time_eq(left: &[u8; 32], right: &[u8; 32]) -> bool {
 /// Resolved ACL user bound to one login attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValkeyAclUser {
-  /// Tenant, database, role and timeout metadata resolved from `<prefix>_sys`.
+  /// Org, database, role and timeout metadata resolved from `<prefix>_sys`.
   pub auth: AuthLookup,
   /// Compiled effective policy: user selectors plus granted role selectors.
   pub policy: AclPolicy,
@@ -62,11 +61,11 @@ pub struct ValkeyAclUser {
 }
 
 impl ValkeyAclUser {
-  /// Tenant owning the ACL user.
+  /// Org owning the ACL user.
   #[inline]
   #[must_use]
-  pub fn tenant_id(&self) -> TenantId {
-    self.auth.identity.tenant_id
+  pub fn org_id(&self) -> OrgId {
+    self.auth.identity.org_id
   }
 
   /// Selected logical database.
@@ -104,9 +103,9 @@ impl ValkeyAclUser {
 /// One runtime ACL user created by `ACL SETUSER`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AclUserRecord {
-  /// Tenant the user belongs to.
-  pub tenant_name: LocalHipStr<'static>,
-  /// User name inside the tenant.
+  /// Org the user belongs to.
+  pub org_name: LocalHipStr<'static>,
+  /// User name inside the org.
   pub name: LocalHipStr<'static>,
   /// Whether the user may log in.
   pub enabled: bool,
@@ -119,12 +118,12 @@ pub struct AclUserRecord {
   pub pass_reset: bool,
   /// Accepted password verifiers.
   pub verifier_li: Vec<AuthCredential>,
-  /// Whether this user owns a runtime-only `SYS_TENANT_ROLE` row.
+  /// Whether this user owns a runtime-only `SYS_ORG_ROLE` row.
   ///
   /// The flag is persisted in the ACL document, so every peer and every
   /// restart knows whether `ACL SETUSER` may create or alter that role row.
   /// A runtime user created by `ACL SETUSER` is `true`; an override of a
-  /// resident tenant role is `false`.
+  /// resident org role is `false`.
   pub is_runtime_role: bool,
   /// Stable role identifier used by usage slices and connection leases.
   pub role_id: RoleId,
@@ -137,18 +136,18 @@ pub struct AclUserRecord {
 /// One runtime RBAC role created by `ACL SETROLE`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AclRoleRecord {
-  /// Tenant the role belongs to.
-  pub(crate) tenant_name: LocalHipStr<'static>,
-  /// Role name inside the tenant.
+  /// Org the role belongs to.
+  pub(crate) org_name: LocalHipStr<'static>,
+  /// Role name inside the org.
   pub(crate) name: LocalHipStr<'static>,
   /// Role selectors.
   pub(crate) policy: AclPolicy,
 }
 
-/// Key of one runtime ACL user: tenant name and user name.
+/// Key of one runtime ACL user: org name and user name.
 type UserKey = (LocalHipStr<'static>, LocalHipStr<'static>);
 
-/// Key of one resident role: tenant name and role name.
+/// Key of one resident role: org name and role name.
 type RoleKey = (LocalHipStr<'static>, LocalHipStr<'static>);
 
 /// Runtime ACL users of one core.
@@ -157,10 +156,10 @@ type UserMap = HashMap<UserKey, AclUserRecord>;
 /// Runtime RBAC roles of one core.
 type RoleMap = HashMap<RoleKey, AclRoleRecord>;
 
-/// Tenant name to tenant identifier index populated from snapshots.
-type TenantIdMap = BoundedLru<LocalHipStr<'static>, TenantId>;
+/// Org name to org identifier index populated from snapshots.
+type OrgIdMap = BoundedLru<LocalHipStr<'static>, OrgId>;
 
-/// Resident credential and login flag of one tenant role.
+/// Resident credential and login flag of one org role.
 #[derive(Debug, Clone)]
 struct ResidentRoleInfo {
   /// Protocol verifier persisted in `<prefix>_sys`.
@@ -169,24 +168,24 @@ struct ResidentRoleInfo {
   can_login: bool,
 }
 
-/// Resident credential index of every tenant role.
+/// Resident credential index of every org role.
 type RoleInfoMap = HashMap<RoleKey, ResidentRoleInfo>;
 
-/// Shared compiled policy of every resident tenant role.
-type PolicyMap = BoundedLru<(TenantId, RoleId), Rc<AclPolicy>>;
+/// Shared compiled policy of every resident org role.
+type PolicyMap = BoundedLru<(OrgId, RoleId), Rc<AclPolicy>>;
 
-/// Tenant metadata captured from the authoritative `<prefix>_sys` snapshot.
+/// Org metadata captured from the authoritative `<prefix>_sys` snapshot.
 #[derive(Debug, Clone)]
-pub(crate) struct TenantMetaInfo {
-  /// Tenant metadata.
-  pub(crate) meta: TenantMeta,
-  /// Valkey engine connection cap; zero inherits the tenant cap.
+pub(crate) struct OrgMetaInfo {
+  /// Org metadata.
+  pub(crate) meta: OrgMeta,
+  /// Valkey engine connection cap; zero inherits the org cap.
   pub(crate) valkey_cap: u32,
 }
 
-impl TenantMetaInfo {
+impl OrgMetaInfo {
   /// Captures the routing-relevant fields of one snapshot.
-  fn from_snapshot(snapshot: &TenantSnapshot) -> Self {
+  fn from_snapshot(snapshot: &OrgSnapshot) -> Self {
     let valkey_cap = snapshot
       .allocation_li
       .iter()
@@ -199,27 +198,27 @@ impl TenantMetaInfo {
   }
 }
 
-/// Tenant loader and quota store bound to the shared KV backend.
-pub type ValkeyTenantStore<B = TiKvClient> = TiKvTenantStore<B>;
+/// Org loader and quota store bound to the shared KV backend.
+pub type ValkeyOrgStore<B = TiKvClient> = TiKvOrgStore<B>;
 
 /// Login plane bound to one static backend.
-pub type ValkeyAuthPlane<B = TiKvClient> = ValkeyAuth<ValkeyTenantStore<B>, ValkeyTenantStore<B>>;
+pub type ValkeyAuthPlane<B = TiKvClient> = ValkeyAuth<ValkeyOrgStore<B>, ValkeyOrgStore<B>>;
 
 /// Valkey login resolver and connection-slot accounting.
-pub struct ValkeyAuth<L = ValkeyTenantStore, S = ValkeyTenantStore> {
-  plane: TenantPlane<L, S>,
+pub struct ValkeyAuth<L = ValkeyOrgStore, S = ValkeyOrgStore> {
+  plane: OrgPlane<L, S>,
   loader: L,
   role_id_map: RefCell<HashMap<RoleKey, RoleId>>,
   role_info_map: RefCell<RoleInfoMap>,
   user_map: RefCell<UserMap>,
   role_map: RefCell<RoleMap>,
-  tenant_map: RefCell<TenantIdMap>,
-  tenant_meta_map: RefCell<BoundedLru<LocalHipStr<'static>, TenantMetaInfo>>,
-  tenant_snapshot_map: RefCell<BoundedLru<TenantId, TenantSnapshot>>,
-  runtime_role_set: RefCell<HashSet<(TenantId, RoleId)>>,
-  /// Shared compiled policy of every resident tenant role.
+  org_map: RefCell<OrgIdMap>,
+  org_meta_map: RefCell<BoundedLru<LocalHipStr<'static>, OrgMetaInfo>>,
+  org_snapshot_map: RefCell<BoundedLru<OrgId, OrgSnapshot>>,
+  runtime_role_set: RefCell<HashSet<(OrgId, RoleId)>>,
+  /// Shared compiled policy of every resident org role.
   policy_map: RefCell<PolicyMap>,
-  default_tenant: Option<LocalHipStr<'static>>,
+  default_org: Option<LocalHipStr<'static>>,
 }
 
 impl<L, S> fmt::Debug for ValkeyAuth<L, S> {
@@ -233,8 +232,8 @@ impl<L, S> fmt::Debug for ValkeyAuth<L, S> {
   }
 }
 
-impl<B: KvClient + 'static> ValkeyAuth<TiKvTenantStore<B>, TiKvTenantStore<B>> {
-  /// Creates a plane over one shared TiKV-backed tenant store with a per-worker identity.
+impl<B: KvClient + 'static> ValkeyAuth<TiKvOrgStore<B>, TiKvOrgStore<B>> {
+  /// Creates a plane over one shared TiKV-backed org store with a per-worker identity.
   ///
   /// `cluster_node_id` is assigned once per compute node and `core_id` must be
   /// unique within the process, so two worker cores never share one
@@ -242,15 +241,15 @@ impl<B: KvClient + 'static> ValkeyAuth<TiKvTenantStore<B>, TiKvTenantStore<B>> {
   ///
   /// # Errors
   ///
-  /// Returns the tenant cache or worker identity construction failure.
+  /// Returns the org cache or worker identity construction failure.
   pub fn with_tikv_node(
     cap: usize,
-    store: ValkeyTenantStore<B>,
+    store: ValkeyOrgStore<B>,
     cluster_node_id: u32,
     core_id: u32,
   ) -> CoreResult<Self, Error> {
     let loader = store.clone();
-    let plane = TenantPlane::with_node(
+    let plane = OrgPlane::with_node(
       cap,
       store.clone(),
       store,
@@ -263,8 +262,8 @@ impl<B: KvClient + 'static> ValkeyAuth<TiKvTenantStore<B>, TiKvTenantStore<B>> {
   }
 }
 
-impl<B: KvClient + 'static> ValkeyAuth<TiKvTenantStore<B>, TiKvTenantStore<B>> {
-  /// Writes the authoritative `SYS_TENANT_ROLE` row of one runtime ACL user.
+impl<B: KvClient + 'static> ValkeyAuth<TiKvOrgStore<B>, TiKvOrgStore<B>> {
+  /// Writes the authoritative `SYS_ORG_ROLE` row of one runtime ACL user.
   ///
   /// The row is written without touching the in-memory snapshot, so the caller
   /// can run this inside the ACL guard critical section and install the result
@@ -279,23 +278,23 @@ impl<B: KvClient + 'static> ValkeyAuth<TiKvTenantStore<B>, TiKvTenantStore<B>> {
   pub(crate) async fn persist_runtime_role(
     &self,
     record: &AclUserRecord,
-    tenant_id: TenantId,
-  ) -> CoreResult<Option<TenantRole>, Error> {
+    org_id: OrgId,
+  ) -> CoreResult<Option<OrgRole>, Error> {
     if !record.is_runtime_role {
       return Ok(None);
     }
     let budget = TimeoutBudget::empty();
     let existing = self
       .loader
-      .get_role(tenant_id, EngineKind::Valkey, record.role_id, budget)
+      .get_role(org_id, EngineKind::Valkey, record.role_id, budget)
       .await
       .map_err(|err| Error::Base(err.to_base()))?;
-    let role = runtime_tenant_role(record, tenant_id, existing.as_ref());
-    // A tenant persisted in `<prefix>_sys` also receives the role row, so a
+    let role = runtime_org_role(record, org_id, existing.as_ref());
+    // An org persisted in `<prefix>_sys` also receives the role row, so a
     // peer or a restart resolves it from the authoritative snapshot.
     if self
       .loader
-      .load_by_id(tenant_id, budget)
+      .load_by_id(org_id, budget)
       .await
       .map_err(|err| Error::Base(err.to_base()))?
       .is_some()
@@ -322,21 +321,21 @@ impl<B: KvClient + 'static> ValkeyAuth<TiKvTenantStore<B>, TiKvTenantStore<B>> {
   /// # Errors
   ///
   /// Returns the snapshot validation failure without touching the role table.
-  pub(crate) fn install_runtime_role(&self, role: TenantRole) -> CoreResult<(), Error> {
-    let tenant_id = role.tenant_id;
-    let snapshot = self.tenant_snapshot_map.borrow().get(&tenant_id);
+  pub(crate) fn install_runtime_role(&self, role: OrgRole) -> CoreResult<(), Error> {
+    let org_id = role.org_id;
+    let snapshot = self.org_snapshot_map.borrow().get(&org_id);
     let Some(mut snapshot) = snapshot else {
-      return Err(Error::Protocol("valkey tenant snapshot is not resident"));
+      return Err(Error::Protocol("valkey org snapshot is not resident"));
     };
     upsert_snapshot_role(&mut snapshot, role.clone());
     self
       .runtime_role_set
       .borrow_mut()
-      .insert((tenant_id, role.role_id));
+      .insert((org_id, role.role_id));
     self.install_snapshot(snapshot)
   }
 
-  /// Drops the authoritative `SYS_TENANT_ROLE` row of one removed runtime user.
+  /// Drops the authoritative `SYS_ORG_ROLE` row of one removed runtime user.
   ///
   /// The row is dropped without touching the in-memory snapshot, so the caller
   /// can run this inside the ACL guard critical section.
@@ -346,20 +345,20 @@ impl<B: KvClient + 'static> ValkeyAuth<TiKvTenantStore<B>, TiKvTenantStore<B>> {
   /// Returns a control-plane failure; the caller keeps its previous state.
   pub(crate) async fn persist_drop_runtime_role(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     role_id: RoleId,
   ) -> CoreResult<(), Error> {
     let budget = TimeoutBudget::empty();
     if self
       .loader
-      .load_by_id(tenant_id, budget)
+      .load_by_id(org_id, budget)
       .await
       .map_err(|err| Error::Base(err.to_base()))?
       .is_some()
     {
       self
         .loader
-        .drop_role(tenant_id, EngineKind::Valkey, role_id, budget)
+        .drop_role(org_id, EngineKind::Valkey, role_id, budget)
         .await
         .map_err(|err| Error::Base(err.to_base()))?;
     }
@@ -374,14 +373,14 @@ impl<B: KvClient + 'static> ValkeyAuth<TiKvTenantStore<B>, TiKvTenantStore<B>> {
   /// Returns the snapshot validation failure without touching the role table.
   pub(crate) fn install_drop_runtime_role(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     role_id: RoleId,
   ) -> CoreResult<(), Error> {
     self
       .runtime_role_set
       .borrow_mut()
-      .remove(&(tenant_id, role_id));
-    let snapshot = self.tenant_snapshot_map.borrow().get(&tenant_id);
+      .remove(&(org_id, role_id));
+    let snapshot = self.org_snapshot_map.borrow().get(&org_id);
     if let Some(mut snapshot) = snapshot {
       snapshot
         .role_li
@@ -392,8 +391,8 @@ impl<B: KvClient + 'static> ValkeyAuth<TiKvTenantStore<B>, TiKvTenantStore<B>> {
   }
 }
 
-impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
-  /// Reloads one tenant snapshot only when the loader owns a persisted tenant.
+impl<L: OrgLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
+  /// Reloads one org snapshot only when the loader owns a persisted org.
   ///
   /// A purely in-memory snapshot (the deterministic fixture) has no persisted
   /// row, so the resident cache stays authoritative for that core.
@@ -401,14 +400,14 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
   /// # Errors
   ///
   /// Returns a storage or validation failure from the loader.
-  pub(crate) async fn refresh_tenant_if_present(
+  pub(crate) async fn refresh_org_if_present(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     timeout: TimeoutBudget,
   ) -> CoreResult<(), Error> {
     if let Some(snapshot) = self
       .loader
-      .load_by_id(tenant_id, timeout)
+      .load_by_id(org_id, timeout)
       .await
       .map_err(|err| Error::Base(err.to_base()))?
     {
@@ -417,28 +416,25 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
     Ok(())
   }
 
-  /// Whether `name` is a resident role of the tenant snapshot.
+  /// Whether `name` is a resident role of the org snapshot.
   #[must_use]
-  pub(crate) fn is_resident_role(&self, tenant_name: &str, name: &str) -> bool {
+  pub(crate) fn is_resident_role(&self, org_name: &str, name: &str) -> bool {
     let key = (
-      LocalHipStr::from(tenant_name.to_owned()),
+      LocalHipStr::from(org_name.to_owned()),
       LocalHipStr::from(name.to_owned()),
     );
     let Some(role_id) = self.role_id_map.borrow().get(&key).copied() else {
       return false;
     };
-    let Some(tenant_id) = self.tenant_map.borrow().get(tenant_name) else {
+    let Some(org_id) = self.org_map.borrow().get(org_name) else {
       return false;
     };
-    !self
-      .runtime_role_set
-      .borrow()
-      .contains(&(tenant_id, role_id))
+    !self.runtime_role_set.borrow().contains(&(org_id, role_id))
   }
 
-  /// Binds the resolver to one per-core tenant plane and its authoritative loader.
+  /// Binds the resolver to one per-core org plane and its authoritative loader.
   #[must_use]
-  pub fn new(plane: TenantPlane<L, S>, loader: L) -> Self {
+  pub fn new(plane: OrgPlane<L, S>, loader: L) -> Self {
     Self {
       plane,
       loader,
@@ -446,31 +442,31 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
       role_info_map: RefCell::new(HashMap::new()),
       user_map: RefCell::new(UserMap::new()),
       role_map: RefCell::new(RoleMap::new()),
-      tenant_map: RefCell::new(TenantIdMap::with_const_cap::<AUTH_TENANT_CACHE_CAP>()),
-      tenant_meta_map: RefCell::new(BoundedLru::with_const_cap::<AUTH_TENANT_CACHE_CAP>()),
-      tenant_snapshot_map: RefCell::new(BoundedLru::with_const_cap::<AUTH_TENANT_CACHE_CAP>()),
+      org_map: RefCell::new(OrgIdMap::with_const_cap::<AUTH_ORG_CACHE_CAP>()),
+      org_meta_map: RefCell::new(BoundedLru::with_const_cap::<AUTH_ORG_CACHE_CAP>()),
+      org_snapshot_map: RefCell::new(BoundedLru::with_const_cap::<AUTH_ORG_CACHE_CAP>()),
       runtime_role_set: RefCell::new(HashSet::new()),
-      policy_map: RefCell::new(PolicyMap::with_const_cap::<AUTH_TENANT_CACHE_CAP>()),
-      default_tenant: None,
+      policy_map: RefCell::new(PolicyMap::with_const_cap::<AUTH_ORG_CACHE_CAP>()),
+      default_org: None,
     }
   }
 
-  /// Replaces the runtime ACL user overrides for `tenant_name` with `record_li`.
+  /// Replaces the runtime ACL user overrides for `org_name` with `record_li`.
   ///
   /// # Errors
   ///
   /// Returns the snapshot validation failure without touching the user table,
   /// so a malformed ACL document can never half-apply.
-  pub(crate) fn replace_tenant_user_li(
+  pub(crate) fn replace_org_user_li(
     &self,
-    tenant_name: &str,
+    org_name: &str,
     record_li: Vec<AclUserRecord>,
   ) -> CoreResult<(), Error> {
-    let tenant_id = self.tenant_map.borrow().get(tenant_name);
-    if let Some(tenant_id) = tenant_id {
-      let snapshot = self.tenant_snapshot_map.borrow().get(&tenant_id);
+    let org_id = self.org_map.borrow().get(org_name);
+    if let Some(org_id) = org_id {
+      let snapshot = self.org_snapshot_map.borrow().get(&org_id);
       if let Some(mut snapshot) = snapshot {
-        // A runtime user owns a `SYS_TENANT_ROLE` row. Its persisted flag is
+        // A runtime user owns a `SYS_ORG_ROLE` row. Its persisted flag is
         // authoritative, so a peer or a restart restores both the local role
         // row and the runtime index instead of trusting process memory.
         let runtime_li: Vec<&AclUserRecord> = record_li
@@ -487,7 +483,7 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
                 && role.name == record.name
             })
             .cloned();
-          let role = runtime_tenant_role(record, tenant_id, existing.as_ref());
+          let role = runtime_org_role(record, org_id, existing.as_ref());
           upsert_snapshot_role(&mut snapshot, role);
         }
         // A deleted runtime user must lose the role row that backed its
@@ -496,8 +492,8 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
           let set = self.runtime_role_set.borrow();
           set
             .iter()
-            .filter(|(tenant, role_id)| {
-              *tenant == tenant_id && !runtime_li.iter().any(|record| record.role_id == *role_id)
+            .filter(|(org, role_id)| {
+              *org == org_id && !runtime_li.iter().any(|record| record.role_id == *role_id)
             })
             .map(|(_, role_id)| *role_id)
             .collect()
@@ -509,115 +505,115 @@ impl<L: TenantLoader, S: ConnLeaseStore> ValkeyAuth<L, S> {
         }
         self.install_snapshot(snapshot)?;
         let mut set = self.runtime_role_set.borrow_mut();
-        set.retain(|(tenant, _)| *tenant != tenant_id);
+        set.retain(|(org, _)| *org != org_id);
         for record in &runtime_li {
-          set.insert((tenant_id, record.role_id));
+          set.insert((org_id, record.role_id));
         }
       }
     }
     let mut map = self.user_map.borrow_mut();
-    map.retain(|(tenant, _), _| tenant.as_str() != tenant_name);
+    map.retain(|(org, _), _| org.as_str() != org_name);
     for record in record_li {
-      let key = (record.tenant_name.clone(), record.name.clone());
+      let key = (record.org_name.clone(), record.name.clone());
       map.insert(key, record);
     }
     Ok(())
   }
 
-  /// Replaces the runtime RBAC roles of `tenant_name` with `role_li`.
-  pub(crate) fn replace_tenant_role_li(&self, tenant_name: &str, role_li: Vec<AclRoleRecord>) {
+  /// Replaces the runtime RBAC roles of `org_name` with `role_li`.
+  pub(crate) fn replace_org_role_li(&self, org_name: &str, role_li: Vec<AclRoleRecord>) {
     let mut map = self.role_map.borrow_mut();
-    map.retain(|(tenant, _), _| tenant.as_str() != tenant_name);
+    map.retain(|(org, _), _| org.as_str() != org_name);
     for role in role_li {
-      let key = (role.tenant_name.clone(), role.name.clone());
+      let key = (role.org_name.clone(), role.name.clone());
       map.insert(key, role);
     }
   }
 
   /// Inserts or replaces one runtime ACL user record in memory.
   pub(crate) fn upsert_user(&self, record: AclUserRecord) {
-    let key = (record.tenant_name.clone(), record.name.clone());
+    let key = (record.org_name.clone(), record.name.clone());
     self.user_map.borrow_mut().insert(key, record);
   }
 
   /// Inserts or replaces one runtime RBAC role record in memory.
   pub(crate) fn upsert_role(&self, role: AclRoleRecord) {
-    let key = (role.tenant_name.clone(), role.name.clone());
+    let key = (role.org_name.clone(), role.name.clone());
     self.role_map.borrow_mut().insert(key, role);
   }
 
-  /// Returns the shared policy handle of one resident tenant role.
+  /// Returns the shared policy handle of one resident org role.
   pub(crate) fn shared_policy(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     role_id: RoleId,
-    tenant_name: &str,
+    org_name: &str,
     role_name: &str,
     policy: &AclPolicy,
   ) -> Rc<AclPolicy> {
     let covered = self.user_map.borrow().contains_key(&(
-      LocalHipStr::from(tenant_name.to_owned()),
+      LocalHipStr::from(org_name.to_owned()),
       LocalHipStr::from(role_name.to_owned()),
     ));
     if covered {
       return Rc::new(policy.clone());
     }
     let map = self.policy_map.borrow_mut();
-    if let Some(shared) = map.get(&(tenant_id, role_id)) {
+    if let Some(shared) = map.get(&(org_id, role_id)) {
       return shared;
     }
     let shared = Rc::new(policy.clone());
-    let _ = map.insert((tenant_id, role_id), Rc::clone(&shared));
+    let _ = map.insert((org_id, role_id), Rc::clone(&shared));
     shared
   }
 
-  /// Tenant plane shared with the other listeners of this core.
+  /// Org plane shared with the other listeners of this core.
   #[inline]
   #[must_use]
-  pub fn plane(&self) -> &TenantPlane<L, S> {
+  pub fn plane(&self) -> &OrgPlane<L, S> {
     &self.plane
   }
 
-  /// Binds a deployment tenant used when no routing hint is present.
+  /// Binds a deployment org used when no routing hint is present.
   #[must_use]
-  pub fn with_default_tenant(mut self, tenant: impl Into<LocalHipStr<'static>>) -> Self {
-    self.default_tenant = Some(tenant.into());
+  pub fn with_default_org(mut self, org: impl Into<LocalHipStr<'static>>) -> Self {
+    self.default_org = Some(org.into());
     self
   }
 
-  /// Deployment default tenant, when configured.
+  /// Deployment default org, when configured.
   #[inline]
   #[must_use]
-  pub fn default_tenant(&self) -> Option<&str> {
-    self.default_tenant.as_ref().map(LocalHipStr::as_str)
+  pub fn default_org(&self) -> Option<&str> {
+    self.default_org.as_ref().map(LocalHipStr::as_str)
   }
 
-  /// Routing name of one resident tenant identifier.
+  /// Routing name of one resident org identifier.
   #[must_use]
-  pub(crate) fn tenant_name_of(&self, tenant_id: TenantId) -> Option<String> {
+  pub(crate) fn org_name_of(&self, org_id: OrgId) -> Option<String> {
     let mut name = None;
-    self.tenant_meta_map.borrow().for_each(|_, info| {
-      if name.is_none() && info.meta.tenant_id == tenant_id {
+    self.org_meta_map.borrow().for_each(|_, info| {
+      if name.is_none() && info.meta.org_id == org_id {
         name = Some(info.meta.name.as_str().to_owned());
       }
     });
     name
   }
 
-  /// Identifiers of every tenant resident on this core, sorted and deduplicated.
+  /// Identifiers of every org resident on this core, sorted and deduplicated.
   #[must_use]
-  pub fn tenant_id_li(&self) -> Vec<TenantId> {
+  pub fn org_id_li(&self) -> Vec<OrgId> {
     let mut id_li = Vec::new();
-    self.tenant_map.borrow().for_each(|_, id| id_li.push(*id));
+    self.org_map.borrow().for_each(|_, id| id_li.push(*id));
     id_li.sort_unstable_by_key(|id| id.get());
     id_li.dedup();
     id_li
   }
 
-  /// Builds the routing request with the deployment default tenant filled in.
+  /// Builds the routing request with the deployment default org filled in.
   fn effective_req<'a>(&'a self, req: &'a EngineLoginReq<'a>) -> EngineLoginReq<'a> {
     EngineLoginReq {
-      default_tenant: req.default_tenant.or(self.default_tenant()),
+      default_org: req.default_org.or(self.default_org()),
       ..*req
     }
   }
@@ -642,9 +638,9 @@ fn validate_clause_li(clause_li: &[Vec<u8>]) -> CoreResult<(), Error> {
 }
 
 /// Effective identity of one runtime-only user, built from the authoritative
-/// tenant snapshot and the user ACL document.
+/// org snapshot and the user ACL document.
 fn runtime_lookup(
-  meta: &TenantMetaInfo,
+  meta: &OrgMetaInfo,
   req: &EngineLoginReq<'_>,
   record: &AclUserRecord,
 ) -> AuthLookup {
@@ -657,8 +653,8 @@ fn runtime_lookup(
     identity: SessionIdentity {
       user_id: None,
       engine: EngineKind::Valkey,
-      tenant_id: meta.meta.tenant_id,
-      tenant_name: meta.meta.name.clone(),
+      org_id: meta.meta.org_id,
+      org_name: meta.meta.name.clone(),
       db_id,
       db_name: LocalHipStr::from(req.database_name.to_owned()),
       role_id,
@@ -667,7 +663,7 @@ fn runtime_lookup(
       is_superuser: false,
       can_replicate: false,
       require_tls: meta.meta.require_tls,
-      tenant_ceiling: meta.meta.timeout_ceiling,
+      org_ceiling: meta.meta.timeout_ceiling,
       db_ceiling: TimeoutCeiling::default(),
       role_ceiling: TimeoutCeiling::default(),
     },
@@ -682,7 +678,7 @@ fn runtime_lookup(
         .unwrap_or(AuthCredential::None)
     },
     bypass_rls: false,
-    tenant_cap: meta.meta.max_conn,
+    org_cap: meta.meta.max_conn,
     engine_cap: meta.valkey_cap,
     db_cap: 0,
     role_conn_limit: -1,

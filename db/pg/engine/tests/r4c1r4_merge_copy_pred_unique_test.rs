@@ -82,7 +82,7 @@ async fn own_session(inst: &MockInstance) -> Result<OwnSession, String> {
 
 async fn spi_session() -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error::Error>> {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-  let (tenant, database, role) = engine
+  let (org, database, role) = engine
     .seed(
       "r4c1r4",
       "r4c1r4_db",
@@ -90,7 +90,7 @@ async fn spi_session() -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error:
       TimeoutCeiling::default(),
     )
     .await?;
-  let auth = auth_lookup(tenant, database, role).identity.clone();
+  let auth = auth_lookup(org, database, role).identity.clone();
   Ok(EmbedSqlSession::new(engine, auth))
 }
 

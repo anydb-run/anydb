@@ -2,27 +2,26 @@
 
 use std::{cell::RefCell, env::var, net::SocketAddr, rc::Rc};
 
-use anydb_base::{AuthCredential, EngineKind, KeyspaceId, RoleScope, TenantId, TimeoutCeiling};
+use anydb_base::{AuthCredential, EngineKind, KeyspaceId, OrgId, RoleScope, TimeoutCeiling};
 use anydb_kv::KeyspaceCodec;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_net::{CoreServer, CoreStat as ServerStat, Shutdown, TlsMode};
+use anydb_org::{DEFAULT_ORG, DEFAULT_ROLE_OID, EngineBootstrapReq, TiKvOrgStore};
 use anydb_srv::{
   config::DaemonCfg,
   error::{Error, Result},
   net_tune::listener_cfg,
   server::{ListenerHandle, spawn_lease_renew_task, tls_acceptor},
 };
-use anydb_tenant::{DEFAULT_ROLE_OID, DEFAULT_TENANT, EngineBootstrapReq, TiKvTenantStore};
 use anydb_valkey_server::{
-  ActiveSessionTable, ValkeyAuth, ValkeyAuthPlane, ValkeyServer, ValkeyTenantStore, core_cfg,
-  sha256,
+  ActiveSessionTable, ValkeyAuth, ValkeyAuthPlane, ValkeyOrgStore, ValkeyServer, core_cfg, sha256,
 };
 use anydb_valkey_store::ValkeyKeyspace;
 
 use crate::module::{MockListenerCtx, bind_core_listener, mock_keyspace_codec, serve_core_li};
 
-/// Resident tenants one worker core keeps for Valkey logins.
-const AUTH_TENANT_CAP: usize = 64;
+/// Resident orgs one worker core keeps for Valkey logins.
+const AUTH_ORG_CAP: usize = 64;
 
 /// Shared simulator view of one Valkey listener set.
 struct MockValkey {
@@ -84,7 +83,7 @@ impl SharedValkeySlot {
       return Ok(shared);
     }
     let prefix = if cfg.engine.keyspace.is_empty() {
-      DEFAULT_TENANT
+      DEFAULT_ORG
     } else {
       cfg.engine.keyspace.as_str()
     };
@@ -92,7 +91,7 @@ impl SharedValkeySlot {
     let passwd = var("ANYDB_VALKEY_PASSWORD").ok();
     let auth = Rc::new(seeded_auth(
       &mock,
-      DEFAULT_TENANT,
+      DEFAULT_ORG,
       passwd.as_deref(),
       cluster_node_id,
       lease_slot,
@@ -108,40 +107,40 @@ impl SharedValkeySlot {
   }
 }
 
-/// Seeds one in-memory tenant with a `default` Valkey role.
+/// Seeds one in-memory org with a `default` Valkey role.
 ///
 /// A deterministic listener has no `<prefix>_sys` control plane, so the mock
 /// daemon owns this snapshot instead of the production server crate.
 fn seeded_auth(
   mock: &MockValkey,
-  tenant: &str,
+  org: &str,
   password: Option<&str>,
   cluster_node_id: u32,
   lease_slot: u32,
 ) -> Result<ValkeyAuthPlane<MockTiKvClient>> {
-  let store: ValkeyTenantStore<MockTiKvClient> = TiKvTenantStore::new(mock.client());
-  let auth = ValkeyAuth::with_tikv_node(AUTH_TENANT_CAP, store, cluster_node_id, lease_slot)
+  let store: ValkeyOrgStore<MockTiKvClient> = TiKvOrgStore::new(mock.client());
+  let auth = ValkeyAuth::with_tikv_node(AUTH_ORG_CAP, store, cluster_node_id, lease_slot)
     .map_err(|err| Error::Server(err.to_string()))?
-    .with_default_tenant(tenant.to_owned());
-  let tenant_id = TenantId::new(1);
+    .with_default_org(org.to_owned());
+  let org_id = OrgId::new(1);
   let credential = match password {
     Some(pw) if !pw.is_empty() => AuthCredential::ValkeySha256(sha256(pw.as_bytes())),
     _ => AuthCredential::None,
   };
   let req = EngineBootstrapReq {
     engine: EngineKind::Valkey,
-    tenant_name: tenant,
+    org_name: org,
     keyspace_id: mock.codec.id(),
     role_name: "default",
     role_oid: DEFAULT_ROLE_OID,
-    role_scope: RoleScope::TenantAdmin,
+    role_scope: RoleScope::OrgAdmin,
     credential,
     can_create_db: false,
     can_create_role: false,
     timeout_ceiling: TimeoutCeiling::default(),
   };
   auth
-    .install_snapshot(req.into_snapshot(tenant_id))
+    .install_snapshot(req.into_snapshot(org_id))
     .map_err(|err| Error::Server(err.to_string()))?;
   Ok(auth)
 }

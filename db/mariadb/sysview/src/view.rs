@@ -38,7 +38,7 @@ pub const SYSTEM_VIEW_LI: [&str; 35] = [
   "user_privileges",
   "schema_privileges",
   "processlist",
-  "anydb_tenant_usage",
+  "anydb_org_usage",
   "anydb_database_usage",
   "user",
   "global_priv",
@@ -55,7 +55,7 @@ pub const SYSTEM_VIEW_LI: [&str; 35] = [
 ];
 
 pub use anydb_sql_dialect::{BILLING_VIEW_BEGIN, BILLING_VIEW_END};
-use anydb_sql_dialect::{SYSTEM_ID_BEGIN, SYSTEM_ID_END, TENANT_VIEW_END};
+use anydb_sql_dialect::{ORG_VIEW_END, SYSTEM_ID_BEGIN, SYSTEM_ID_END};
 
 /// Zero-sized MariaDB system-view provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -106,8 +106,8 @@ impl MariaDbSysView {
     (BILLING_VIEW_BEGIN..=BILLING_VIEW_END).contains(&view_id)
   }
 
-  pub fn is_tenant_scope_view(view_id: u32) -> bool {
-    (BILLING_VIEW_BEGIN..=TENANT_VIEW_END).contains(&view_id)
+  pub fn is_org_scope_view(view_id: u32) -> bool {
+    (BILLING_VIEW_BEGIN..=ORG_VIEW_END).contains(&view_id)
   }
 
   pub fn is_readonly_system_id(id: u32) -> bool {

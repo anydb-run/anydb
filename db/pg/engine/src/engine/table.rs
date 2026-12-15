@@ -6,7 +6,7 @@ impl<B: KvClient> EngineCtx<B> {
   /// Registers one table descriptor with optional embedded extensions under `budget`.
   pub(crate) async fn create_table_with_ext(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     spec: CreateTableSpec,
     ext: TableExt<'_>,
@@ -44,11 +44,11 @@ impl<B: KvClient> EngineCtx<B> {
     let pg_oid = self
       .catalog
       .sys_id
-      .next_oid(tenant_id, db_id, now, budget)
+      .next_oid(org_id, db_id, now, budget)
       .await
       .map_err(Error::from)?;
     let meta = TableMeta {
-      tenant_id,
+      org_id,
       db_id,
       schema_id,
       table_id,
@@ -77,7 +77,7 @@ impl<B: KvClient> EngineCtx<B> {
     // A live descriptor never carries epoch zero, which the invalidation
     // stream reserves for a deleted table, so a cold or not-yet-loaded
     // database starts at one.
-    let catalog_epoch = self.db_epoch(tenant_id, db_id).max(1);
+    let catalog_epoch = self.db_epoch(org_id, db_id).max(1);
     self
       .catalog
       .kv
@@ -93,13 +93,13 @@ impl<B: KvClient> EngineCtx<B> {
   /// Returns the catalog write failure.
   pub async fn create_table(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     spec: CreateTableSpec,
   ) -> Result<TableMeta> {
     self
       .create_table_with_ext(
-        tenant_id,
+        org_id,
         db_id,
         spec,
         TableExt {

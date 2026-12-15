@@ -13,10 +13,10 @@ fn extended_query_parameter_binds_text_value() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-    let (tenant, database, role) = engine
+    let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(tenant, database, role).identity.clone();
+    let auth = auth_lookup(org, database, role).identity.clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
     let abort = AbortSource::new();
     sql(

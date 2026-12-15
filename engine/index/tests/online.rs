@@ -1,7 +1,7 @@
 //! Online backfill, reorg batching and admin reconciliation tests.
 use std::error;
 
-use anydb_base::{ColId, IndexId, KeyBound, OwnedDatum, TenantId, TimeoutBudget};
+use anydb_base::{ColId, IndexId, KeyBound, OrgId, OwnedDatum, TimeoutBudget};
 use anydb_catalog::IndexState;
 use anydb_index::{Error, Handle, IndexSpec, KvMutation, Maintainer, Row, write_reorg_batch};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
@@ -111,7 +111,7 @@ fn reorg_batch_one_pc_skips_the_commit_rpc() -> TestResult {
     let codec = cluster.codec("anydb")?;
     let kv = MockTiKvClient::new(cluster.clone(), codec.clone());
     let spec = IndexSpec::new(
-      TenantId::new(1),
+      OrgId::new(1),
       1024,
       None,
       IndexId::new(7),
@@ -154,7 +154,7 @@ fn online_backfill_and_admin_check_agree_against_mock_cluster() -> TestResult {
     }
 
     let spec = IndexSpec::new(
-      TenantId::new(1),
+      OrgId::new(1),
       4096,
       None,
       IndexId::new(9),

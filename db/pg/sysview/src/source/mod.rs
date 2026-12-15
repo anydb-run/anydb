@@ -5,16 +5,16 @@
 //! [`MetaSource`] whose OID lookup is backed by `SYS_META_OID`. A database
 //! scoped session therefore cannot widen its scan by crafting a predicate.
 //!
-//! Every metadata accessor is keyed by `(tenant, database)` so a session never
+//! Every metadata accessor is keyed by `(org, database)` so a session never
 //! sees sibling databases and a multi-database scan emits each object once.
 
 use core::ops::Range;
 
-use anydb_base::{DatabaseId, RoleId, RoleScope, SchemaId, TableId, TenantId};
+use anydb_base::{DatabaseId, OrgId, RoleId, RoleScope, SchemaId, TableId};
 use anydb_catalog::{DatabaseMeta, EnumTypeMeta};
+use anydb_org::OrgRole;
 use anydb_pg_gen::{TriggerEvent, TriggerTiming};
 use anydb_plan::{SchemaMeta, SchemaSnapshot, SequenceMeta, TableSnapshot, ViewMeta};
-use anydb_tenant::TenantRole;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use crate::error::{Error, Result};

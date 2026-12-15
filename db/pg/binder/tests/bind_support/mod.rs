@@ -1,6 +1,6 @@
 //! Shared fixtures for the binder integration tests.
 
-use anydb_base::{ColId, DatabaseId, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId};
+use anydb_base::{ColId, DatabaseId, OrgId, RoleId, SchemaId, ScopeId, SqlType, TableId};
 use anydb_catalog::{FkAction, FkMatch};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{
@@ -12,12 +12,7 @@ use hipstr::LocalHipStr;
 use super::support::{SharedTableSpec, shared_table};
 
 pub fn ctx() -> BindContext<PgDialect> {
-  BindContext::<PgDialect>::new(
-    TenantId::new(1),
-    DatabaseId::new(1),
-    OFFLINE_DB_NAME,
-    "alice",
-  )
+  BindContext::<PgDialect>::new(OrgId::new(1), DatabaseId::new(1), OFFLINE_DB_NAME, "alice")
 }
 
 pub fn role() -> RoleContext {
@@ -55,12 +50,12 @@ pub fn schema() -> Result<SchemaSnapshot, Error> {
 }
 
 pub fn mode_a_schema() -> Result<SchemaSnapshot, Error> {
-  let tenant = TenantId::new(1);
+  let org = OrgId::new(1);
   let db = DatabaseId::new(1);
   let schema_id = SchemaId::new(1);
   let mut snapshot = SchemaSnapshot::from_ddl("")?;
   let shared = shared_table(SharedTableSpec {
-    tenant_id: tenant,
+    org_id: org,
     db_id: db,
     schema_id,
     table_id: TableId::new(100),
@@ -70,7 +65,7 @@ pub fn mode_a_schema() -> Result<SchemaSnapshot, Error> {
     col_li: &[("id", SqlType::Int8), ("v", SqlType::Int8)],
   });
   let mut child = shared_table(SharedTableSpec {
-    tenant_id: tenant,
+    org_id: org,
     db_id: db,
     schema_id,
     table_id: TableId::new(101),

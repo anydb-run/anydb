@@ -1,7 +1,7 @@
 //! Top-down column pruning tests across `Scan`, `Filter`, `Project`, `Aggregate`, `Join`,
 //! `Distinct`, `Sort`, `Limit`, and unprunable barriers.
 
-use anydb_base::{ColId, DatabaseId, RoleId, TenantId};
+use anydb_base::{ColId, DatabaseId, OrgId, RoleId};
 use anydb_expr::ExprNode;
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{
@@ -11,12 +11,7 @@ use anydb_plan::{
 use anydb_sql_dialect::PgDialect;
 
 fn ctx() -> BindContext<PgDialect> {
-  BindContext::<PgDialect>::new(
-    TenantId::new(1),
-    DatabaseId::new(1),
-    OFFLINE_DB_NAME,
-    "alice",
-  )
+  BindContext::<PgDialect>::new(OrgId::new(1), DatabaseId::new(1), OFFLINE_DB_NAME, "alice")
 }
 
 fn role() -> RoleContext {

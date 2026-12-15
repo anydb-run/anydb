@@ -6,7 +6,7 @@ mod support;
 
 use std::{error, rc::Rc};
 
-use anydb_base::{DatabaseId, TenantId, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::TableMeta;
 use anydb_exec::{
   AnalyzeColumnResp, AnalyzeResp, TABLE_STAT_COL, encode_analyze_resp, stats_key,
@@ -32,7 +32,7 @@ fn diag(err: Box<PgDiag>) -> Box<dyn error::Error> {
 struct TestDb {
   engine: Rc<EngineCtx<MockTiKvClient>>,
   session: EmbedSqlSession<MockTiKvClient>,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
 }
 
@@ -55,17 +55,17 @@ impl TestDb {
       engine.install_copr_client(Rc::new(CoprClient::new(client)));
     }
     let engine = Rc::new(engine);
-    let (tenant, database, role) = engine
+    let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let tenant_id = tenant.tenant_id;
+    let org_id = org.org_id;
     let db_id = database.db_id;
-    let lookup = auth_lookup(tenant, database, role);
+    let lookup = auth_lookup(org, database, role);
     let session = EmbedSqlSession::new(Rc::clone(&engine), lookup.identity);
     Ok(Self {
       engine,
       session,
-      tenant_id,
+      org_id,
       db_id,
     })
   }
@@ -76,7 +76,7 @@ impl TestDb {
       .probe()
       .dir
       .borrow()
-      .table(self.tenant_id, self.db_id, name)
+      .table(self.org_id, self.db_id, name)
       .map(|entry| entry.meta.clone())
       .ok_or_else(|| format!("missing table {name}").into())
   }
@@ -152,7 +152,7 @@ impl TestDb {
         })
         .collect(),
     };
-    let key = stats_key(self.tenant_id, self.db_id, meta.phys_table_id, TABLE_STAT_COL);
+    let key = stats_key(self.org_id, self.db_id, meta.phys_table_id, TABLE_STAT_COL);
     let mut txn = self.engine.begin_aux_txn(TimeoutBudget::empty()).await?;
     txn.put(&key, &encode_analyze_resp(&resp))?;
     txn.commit().await?;
@@ -503,7 +503,7 @@ fn missing_and_corrupt_sys_stats_fall_back_to_default_estimates() -> TestResult 
 
     // Corrupt SYS_STATS row on m1 must not break planning or execution.
     let meta = db.table_meta("m1")?;
-    let key = stats_key(db.tenant_id, db.db_id, meta.phys_table_id, TABLE_STAT_COL);
+    let key = stats_key(db.org_id, db.db_id, meta.phys_table_id, TABLE_STAT_COL);
     let mut txn = db.engine.begin_aux_txn(TimeoutBudget::empty()).await?;
     txn.put(&key, b"BAD_PAYLOAD")?;
     txn.commit().await?;

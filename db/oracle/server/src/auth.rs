@@ -1,21 +1,21 @@
 //! Oracle TNS login resolution and connection-slot leases.
 
-use anydb_base::{AuthCredential, DatabaseId, EngineKind, Error, RoleId, TenantId, TimeoutBudget};
+use anydb_base::{AuthCredential, DatabaseId, EngineKind, Error, OrgId, RoleId, TimeoutBudget};
 use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq};
 use hio_sync::AbortToken;
 
 use crate::error::Error as OracleError;
 
-/// Oracle tenant authentication is not wired to a real role store yet.
-const AUTH_UNSUPPORTED: &str = "oracle tenant authentication";
-/// Oracle connection-slot leases require a resolved tenant role.
+/// Oracle org authentication is not wired to a real role store yet.
+const AUTH_UNSUPPORTED: &str = "oracle org authentication";
+/// Oracle connection-slot leases require a resolved org role.
 const LEASE_UNSUPPORTED: &str = "oracle connection lease";
 
 /// Resolved Oracle user bound to one login attempt.
 #[derive(Debug, Clone, Default)]
 pub struct OracleUser {
-  /// Tenant owning the user.
-  pub tenant_id: TenantId,
+  /// Org owning the user.
+  pub org_id: OrgId,
   /// Selected pluggable database.
   pub db_id: DatabaseId,
   /// Oracle user identifier.
@@ -45,7 +45,7 @@ impl EngineAuthSpi for OracleAuth {
     if login.role_name.is_empty() {
       return Err(Error::Auth);
     }
-    // Oracle tenant authentication is not wired yet, so every lookup is
+    // Oracle org authentication is not wired yet, so every lookup is
     // rejected explicitly instead of fabricating a default role.
     Err(Error::Unsupported(AUTH_UNSUPPORTED))
   }

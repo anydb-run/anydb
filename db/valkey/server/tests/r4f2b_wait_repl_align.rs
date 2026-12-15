@@ -25,7 +25,7 @@ use hio_buf::LocalBufMut;
 use hio_sync::AbortSource;
 use support::{
   join2,
-  snapshot::{DEFAULT_USER, MockAuthPlane, TENANT, auth, snapshot},
+  snapshot::{DEFAULT_USER, MockAuthPlane, ORG, auth, snapshot},
 };
 
 const NODE_ID: u32 = 1;
@@ -34,7 +34,7 @@ const CORE_ID: u32 = 0;
 type ServerHandle = Rc<ValkeyServer<MockTiKvClient, NoopWake, MockCluster>>;
 
 fn auth_default_nopass() -> MockAuthPlane {
-  let auth_plane = auth(&[]).with_default_tenant(TENANT);
+  let auth_plane = auth(&[]).with_default_org(ORG);
   let mut snap = snapshot(&[]);
   if let Some(role) = snap
     .role_li
@@ -66,8 +66,10 @@ fn build_mesh_pair(stop: &Shutdown) -> (ServerHandle, ServerHandle) {
 
   let (client_a, keyspace_a) = support::snapshot::data_backend("valkey");
   let pd_a = client_a.cluster().clone();
-  let (backend_a, server_mesh_a) =
-    mesh_a.bind_runtime(ValkeyBackend::new_with_pd(client_a, keyspace_a, 1_024, pd_a), stop);
+  let (backend_a, server_mesh_a) = mesh_a.bind_runtime(
+    ValkeyBackend::new_with_pd(client_a, keyspace_a, 1_024, pd_a),
+    stop,
+  );
   let server_a = Rc::new(
     ValkeyServer::with_backend(Rc::new(auth_default_nopass()), backend_a)
       .with_core_id(0)
@@ -76,8 +78,10 @@ fn build_mesh_pair(stop: &Shutdown) -> (ServerHandle, ServerHandle) {
 
   let (client_b, keyspace_b) = support::snapshot::data_backend("valkey");
   let pd_b = client_b.cluster().clone();
-  let (backend_b, server_mesh_b) =
-    mesh_b.bind_runtime(ValkeyBackend::new_with_pd(client_b, keyspace_b, 1_024, pd_b), stop);
+  let (backend_b, server_mesh_b) = mesh_b.bind_runtime(
+    ValkeyBackend::new_with_pd(client_b, keyspace_b, 1_024, pd_b),
+    stop,
+  );
   let server_b = Rc::new(
     ValkeyServer::with_backend(Rc::new(auth_default_nopass()), backend_b)
       .with_core_id(1)
@@ -200,8 +204,10 @@ async fn same_core_tls_and_plain_share_outbound_without_double_counting() {
 
   let (client_a, keyspace_a) = support::snapshot::data_backend("valkey");
   let pd_a = client_a.cluster().clone();
-  let (backend_a, server_mesh_a) =
-    mesh_a.bind_runtime(ValkeyBackend::new_with_pd(client_a, keyspace_a, 1_024, pd_a), &stop);
+  let (backend_a, server_mesh_a) = mesh_a.bind_runtime(
+    ValkeyBackend::new_with_pd(client_a, keyspace_a, 1_024, pd_a),
+    &stop,
+  );
   let auth_a = Rc::new(auth_default_nopass());
   let plain_a = Rc::new(
     ValkeyServer::with_backend(Rc::clone(&auth_a), Rc::clone(&backend_a))
@@ -218,8 +224,10 @@ async fn same_core_tls_and_plain_share_outbound_without_double_counting() {
 
   let (client_b, keyspace_b) = support::snapshot::data_backend("valkey");
   let pd_b = client_b.cluster().clone();
-  let (backend_b, server_mesh_b) =
-    mesh_b.bind_runtime(ValkeyBackend::new_with_pd(client_b, keyspace_b, 1_024, pd_b), &stop);
+  let (backend_b, server_mesh_b) = mesh_b.bind_runtime(
+    ValkeyBackend::new_with_pd(client_b, keyspace_b, 1_024, pd_b),
+    &stop,
+  );
   let server_b = Rc::new(
     ValkeyServer::with_backend(Rc::new(auth_default_nopass()), backend_b)
       .with_core_id(1)
@@ -261,12 +269,12 @@ fn build_shared_mesh_pair(stop: &Shutdown) -> (MockCluster, ServerHandle, Server
   let codec = cluster.codec("valkey").expect("valkey codec");
   let auth_plane = ValkeyAuth::with_tikv_node(
     8,
-    support::cluster::tenant_store(&cluster, "valkey"),
+    support::cluster::org_store(&cluster, "valkey"),
     NODE_ID,
     CORE_ID,
   )
   .expect("auth plane")
-  .with_default_tenant(TENANT);
+  .with_default_org(ORG);
   let mut snap = snapshot(&[]);
   if let Some(role) = snap
     .role_li

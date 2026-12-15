@@ -33,32 +33,32 @@ impl<B: KvClient> Tier2State<B> {
     super::trigger::forget_session(session);
   }
 
-  /// Evicts every Tier-2 entry owned by one `(tenant, database)` pair.
+  /// Evicts every Tier-2 entry owned by one `(org, database)` pair.
   ///
   /// `DROP DATABASE` removes the stored rows first; this clears the compiled
   /// routine and partition caches so a recreated database with the same name
   /// never observes stale in-memory definitions.
-  pub fn drop_db_state(&self, tenant_id: TenantId, db_id: DatabaseId) {
+  pub fn drop_db_state(&self, org_id: OrgId, db_id: DatabaseId) {
     self
       .func_map
       .borrow_mut()
-      .retain(|(tid, db, _), _| !(*tid == tenant_id && *db == db_id));
+      .retain(|(tid, db, _), _| !(*tid == org_id && *db == db_id));
     self
       .func_src_map
       .borrow_mut()
-      .retain(|(tid, db, _), _| !(*tid == tenant_id && *db == db_id));
+      .retain(|(tid, db, _), _| !(*tid == org_id && *db == db_id));
     self
       .sql_func_map
       .borrow_mut()
-      .retain(|(tid, db, _), _| !(*tid == tenant_id && *db == db_id));
+      .retain(|(tid, db, _), _| !(*tid == org_id && *db == db_id));
     self
       .routine_meta_map
       .borrow_mut()
-      .retain(|(tid, db, _), _| !(*tid == tenant_id && *db == db_id));
+      .retain(|(tid, db, _), _| !(*tid == org_id && *db == db_id));
     self
       .part_map
       .borrow_mut()
-      .retain(|(tid, db, _), _| !(*tid == tenant_id && *db == db_id));
+      .retain(|(tid, db, _), _| !(*tid == org_id && *db == db_id));
   }
 
   /// Number of live sessions with Tier-2 state.
@@ -75,14 +75,14 @@ impl<B: KvClient> Tier2State<B> {
   pub fn listen(
     &self,
     session: u64,
-    tenant: TenantId,
+    org: OrgId,
     db: DatabaseId,
     channel: &str,
   ) -> Result<(), String> {
     Notification::validate_channel(channel).map_err(|err| err.to_string())?;
     let mut map = self.session_map.borrow_mut();
     let state = map.entry(session).or_default();
-    let key = (tenant, db, channel.into());
+    let key = (org, db, channel.into());
     if !state.listen.contains(&key) {
       state.listen.push(key);
     }
@@ -97,7 +97,7 @@ impl<B: KvClient> Tier2State<B> {
   pub fn unlisten(
     &self,
     session: u64,
-    tenant: TenantId,
+    org: OrgId,
     db: DatabaseId,
     channel: Option<&str>,
   ) -> Result<(), String> {
@@ -108,25 +108,25 @@ impl<B: KvClient> Tier2State<B> {
         Notification::validate_channel(channel).map_err(|err| err.to_string())?;
         state
           .listen
-          .retain(|(listen_tenant, listen_db, listen_channel)| {
-            *listen_tenant != tenant || *listen_db != db || listen_channel.as_ref() != channel
+          .retain(|(listen_org, listen_db, listen_channel)| {
+            *listen_org != org || *listen_db != db || listen_channel.as_ref() != channel
           });
       }
       None => state
         .listen
-        .retain(|(listen_tenant, listen_db, _)| *listen_tenant != tenant || *listen_db != db),
+        .retain(|(listen_org, listen_db, _)| *listen_org != org || *listen_db != db),
     }
     Ok(())
   }
 
-  /// Fans committed notifications of `(tenant, db)` out to matching listeners.
+  /// Fans committed notifications of `(org, db)` out to matching listeners.
   ///
-  /// A session listening on the same channel name in a different tenant or
+  /// A session listening on the same channel name in a different org or
   /// database never receives the row.
   pub fn deliver_from(
     &self,
     pid: u32,
-    tenant: TenantId,
+    org: OrgId,
     db: DatabaseId,
     notification_li: &[Notification],
   ) {
@@ -139,8 +139,8 @@ impl<B: KvClient> Tier2State<B> {
         if state
           .listen
           .iter()
-          .any(|(listen_tenant, listen_db, listen_channel)| {
-            *listen_tenant == tenant
+          .any(|(listen_org, listen_db, listen_channel)| {
+            *listen_org == org
               && *listen_db == db
               && listen_channel.as_ref() == notification.channel()
           })
@@ -156,16 +156,11 @@ impl<B: KvClient> Tier2State<B> {
     }
   }
 
-  /// Active `LISTEN` channels of one session in `(tenant, db)`, in registration order.
+  /// Active `LISTEN` channels of one session in `(org, db)`, in registration order.
   ///
   /// The session view exposes the list through `pg_listening_channels()`, so a
   /// statement cannot observe another session's or database's subscriptions.
-  pub fn listening_channel_li(
-    &self,
-    session: u64,
-    tenant: TenantId,
-    db: DatabaseId,
-  ) -> Vec<String> {
+  pub fn listening_channel_li(&self, session: u64, org: OrgId, db: DatabaseId) -> Vec<String> {
     self
       .session_map
       .borrow()
@@ -174,7 +169,7 @@ impl<B: KvClient> Tier2State<B> {
         state
           .listen
           .iter()
-          .filter(|(listen_tenant, listen_db, _)| *listen_tenant == tenant && *listen_db == db)
+          .filter(|(listen_org, listen_db, _)| *listen_org == org && *listen_db == db)
           .map(|(_, _, channel)| channel.as_ref().to_owned())
           .collect()
       })

@@ -278,7 +278,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
     let tz = self.effective_time_zone();
     let bind_ctx = BindContext::new(
-      self.identity.auth.tenant_id,
+      self.identity.auth.org_id,
       self.identity.auth.db_id,
       self.identity.auth.db_name.as_str(),
       self.identity.auth.role_name.as_str(),
@@ -341,7 +341,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       .eval_routine_arg_li(text, param_li, budget, abort)
       .await?;
     let Some(routine) = self.engine.tier2.resolve_sql_call(
-      self.identity.auth.tenant_id,
+      self.identity.auth.org_id,
       self.identity.auth.db_id,
       name,
       search_path,
@@ -422,11 +422,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
       drop(eval_guard);
       if let Some(diag) = exec_err {
         if host.ddl_changed {
-          self.engine.bump_catalog_epoch(
-            self.identity.auth.tenant_id,
-            self.identity.auth.db_id,
-            None,
-          );
+          self
+            .engine
+            .bump_catalog_epoch(self.identity.auth.org_id, self.identity.auth.db_id, None);
           self.plan.cached_catalog = None;
         }
         if explicit {
@@ -464,7 +462,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
           let committed = self.txn.notify_buf.commit();
           self.engine.tier2.deliver_from(
             u32::try_from(self.backend_pid()).unwrap_or(0),
-            self.identity.auth.tenant_id,
+            self.identity.auth.org_id,
             self.identity.auth.db_id,
             &committed,
           );
@@ -659,7 +657,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     if host.ddl_changed {
       self
         .engine
-        .bump_catalog_epoch(self.identity.auth.tenant_id, self.identity.auth.db_id, None);
+        .bump_catalog_epoch(self.identity.auth.org_id, self.identity.auth.db_id, None);
       self.plan.cached_catalog = None;
     }
     let effect = take(&mut *host.effect.borrow_mut());
@@ -764,7 +762,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       .unwrap_or(0);
     let col_label = name.rsplit('.').next().unwrap_or(&name).to_owned();
     let cand_li = self.engine.tier2.pl_call_candidate_li(
-      self.identity.auth.tenant_id,
+      self.identity.auth.org_id,
       self.identity.auth.db_id,
       &name,
       &search_path,

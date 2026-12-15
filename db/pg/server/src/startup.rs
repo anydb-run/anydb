@@ -3,7 +3,7 @@
 //! PostgreSQL clients may send `StartupMessage`, `SSLRequest`, a direct TLS
 //! `ClientHello` or a `CancelRequest` before any typed frame. The listener owns
 //! the byte-level negotiation; this module turns the resulting parameters into
-//! the login request the tenant router consumes.
+//! the login request the org router consumes.
 
 use core::{iter::from_fn, str::from_utf8, time::Duration};
 
@@ -21,8 +21,8 @@ pub struct ServerCfg {
   pub node_id: u32,
   /// Transport security the server enforces after negotiation.
   pub tls_mode: TlsMode,
-  /// Tenant used when the client names none.
-  pub default_tenant: Option<LocalHipStr<'static>>,
+  /// Org used when the client names none.
+  pub default_org: Option<LocalHipStr<'static>>,
   /// Coarse interval of the idle-connection sweep.
   pub idle_sweep: Duration,
   /// Idle time after which metadata moves to a cold page arena.
@@ -57,7 +57,7 @@ impl Default for ServerCfg {
       // override this with their configured identifier.
       node_id: 1,
       tls_mode: TlsMode::Allow,
-      default_tenant: None,
+      default_org: None,
       idle_sweep: Duration::from_secs(1),
       deep_idle: Duration::from_secs(60),
       idle_batch: 16,
@@ -160,10 +160,10 @@ impl<'a> StartupParam<'a> {
     self.get("options")
   }
 
-  /// Explicit tenant startup parameter.
+  /// Explicit org startup parameter.
   #[inline]
-  pub fn tenant(&self) -> Option<&'a str> {
-    self.get("tenant")
+  pub fn org(&self) -> Option<&'a str> {
+    self.get("org")
   }
 
   /// Replication mode requested by `pg_recvlogical` or a logical worker.
@@ -176,8 +176,8 @@ impl<'a> StartupParam<'a> {
 /// Settings extracted from the libpq `options` string.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StartupOption<'a> {
-  /// Tenant selected with `-c tenant=...` or `-c anydb.tenant=...`.
-  pub tenant: Option<&'a str>,
+  /// Org selected with `-c org=...` or `-c anydb.org=...`.
+  pub org: Option<&'a str>,
   /// `session_replication_role`, preserved for the executor.
   pub session_replication_role: Option<&'a str>,
   /// Every other `-c key=value` assignment forwarded as a session GUC.
@@ -216,8 +216,8 @@ fn apply_assignment<'a>(assign: &'a str, out: &mut StartupOption<'a>) {
     return;
   };
   let value = strip_quote(value);
-  if key.eq_ignore_ascii_case("tenant") || key.eq_ignore_ascii_case("anydb.tenant") {
-    out.tenant = Some(value);
+  if key.eq_ignore_ascii_case("org") || key.eq_ignore_ascii_case("anydb.org") {
+    out.org = Some(value);
   } else if key.eq_ignore_ascii_case("session_replication_role") {
     out.session_replication_role = Some(value);
   } else {
@@ -372,14 +372,14 @@ impl<'a> StartupReq<'a> {
     }
   }
 
-  /// Tenant hinted by a startup parameter or an option assignment.
+  /// Org hinted by a startup parameter or an option assignment.
   #[inline]
-  pub fn tenant_hint(&self) -> Option<&'a str> {
+  pub fn org_hint(&self) -> Option<&'a str> {
     self
       .param
-      .tenant()
-      .filter(|tenant| !tenant.is_empty())
-      .or(self.opt.tenant.filter(|tenant| !tenant.is_empty()))
+      .org()
+      .filter(|org| !org.is_empty())
+      .or(self.opt.org.filter(|org| !org.is_empty()))
   }
 
   /// Whether logical replication is requested on this connection.

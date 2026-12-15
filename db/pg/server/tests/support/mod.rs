@@ -1,9 +1,9 @@
 //! Shared mocks and loopback client used by the integration tests.
 
-/// Login role of the mock tenant.
+/// Login role of the mock org.
 pub const USER: &str = "alice";
-/// Tenant of the mock catalog.
-pub const TENANT: &str = "acme";
+/// Org of the mock catalog.
+pub const ORG: &str = "acme";
 /// Database of the mock catalog.
 pub const DATABASE: &str = "appdb";
 /// Password of the mock role.

@@ -268,25 +268,21 @@ fn directory_exists<B: KvClient>(
 ) -> bool {
   let dir = engine.catalog.dir.borrow();
   if kind == DdlObject::Schema {
-    return dir.schema(auth.tenant_id, auth.db_id, name).is_some();
+    return dir.schema(auth.org_id, auth.db_id, name).is_some();
   }
-  let Some(schema) = dir.schema(auth.tenant_id, auth.db_id, schema) else {
+  let Some(schema) = dir.schema(auth.org_id, auth.db_id, schema) else {
     return false;
   };
-  let (tenant_id, db_id) = (auth.tenant_id, auth.db_id);
+  let (org_id, db_id) = (auth.org_id, auth.db_id);
   match kind {
     DdlObject::Table => dir
-      .table_in(tenant_id, db_id, schema.schema_id, name)
+      .table_in(org_id, db_id, schema.schema_id, name)
       .is_some(),
     DdlObject::Sequence => dir
-      .sequence_in(tenant_id, db_id, schema.schema_id, name)
+      .sequence_in(org_id, db_id, schema.schema_id, name)
       .is_some(),
-    DdlObject::View => dir
-      .view_in(tenant_id, db_id, schema.schema_id, name)
-      .is_some(),
-    DdlObject::Type => dir
-      .enum_in(tenant_id, db_id, schema.schema_id, name)
-      .is_some(),
+    DdlObject::View => dir.view_in(org_id, db_id, schema.schema_id, name).is_some(),
+    DdlObject::Type => dir.enum_in(org_id, db_id, schema.schema_id, name).is_some(),
     DdlObject::Schema => false,
   }
 }
@@ -343,24 +339,20 @@ fn grant_target_exists<B: KvClient>(
     return true;
   }
   let dir = engine.catalog.dir.borrow();
-  let (tenant_id, db_id) = (auth.tenant_id, auth.db_id);
+  let (org_id, db_id) = (auth.org_id, auth.db_id);
   schema_name_li.iter().any(|schema_name| {
-    let Some(schema) = dir.schema(tenant_id, db_id, schema_name) else {
+    let Some(schema) = dir.schema(org_id, db_id, schema_name) else {
       return false;
     };
     match kind {
       DdlObject::Table => dir
-        .table_in(tenant_id, db_id, schema.schema_id, name)
+        .table_in(org_id, db_id, schema.schema_id, name)
         .is_some(),
       DdlObject::Sequence => dir
-        .sequence_in(tenant_id, db_id, schema.schema_id, name)
+        .sequence_in(org_id, db_id, schema.schema_id, name)
         .is_some(),
-      DdlObject::View => dir
-        .view_in(tenant_id, db_id, schema.schema_id, name)
-        .is_some(),
-      DdlObject::Type => dir
-        .enum_in(tenant_id, db_id, schema.schema_id, name)
-        .is_some(),
+      DdlObject::View => dir.view_in(org_id, db_id, schema.schema_id, name).is_some(),
+      DdlObject::Type => dir.enum_in(org_id, db_id, schema.schema_id, name).is_some(),
       DdlObject::Schema => false,
     }
   })

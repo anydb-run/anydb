@@ -1,16 +1,16 @@
-//! Tenant-role fixture shared by role catalog tests.
+//! Org-role fixture shared by role catalog tests.
 
-use anydb_base::{AuthCredential, EngineKind, RoleId, RoleScope, TenantId, TimeoutCeiling};
-use anydb_tenant::TenantRole;
+use anydb_base::{AuthCredential, EngineKind, OrgId, RoleId, RoleScope, TimeoutCeiling};
+use anydb_org::OrgRole;
 
-pub fn role(role_id: u64, pg_oid: u32, name: &str) -> TenantRole {
-  TenantRole {
+pub fn role(role_id: u64, pg_oid: u32, name: &str) -> OrgRole {
+  OrgRole {
     user_id: None,
     role_id: RoleId::new(role_id),
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     pg_oid,
     name: name.into(),
-    scope: RoleScope::TenantAdmin,
+    scope: RoleScope::OrgAdmin,
     allowed_db_id: None,
     can_login: true,
     can_create_db: false,

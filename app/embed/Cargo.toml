@@ -3,7 +3,7 @@ name = "anydb"
 description = "Embedded anydb engine API and per-core runtime assembly"
 keywords = ["database", "postgresql", "tikv", "embedded", "thread-per-core"]
 categories = ["database", "asynchronous"]
-version.workspace = true
+version = "0.1.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -66,7 +66,7 @@ anydb_mariadb_proto.workspace = true
 anydb_net.workspace = true
 anydb_partition.workspace = true
 anydb_sql_dialect.workspace = true
-anydb_tenant.workspace = true
+anydb_org.workspace = true
 hio = { workspace = true, features = ["mock", "net", "tcp", "sync"] }
 
 # The configuration surface is protocol-agnostic, so this suite builds under

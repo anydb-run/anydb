@@ -58,11 +58,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
       Ok(cnt) => cnt,
       Err(err) => {
         if host.ddl_changed {
-          self.engine.bump_catalog_epoch(
-            self.identity.auth.tenant_id,
-            self.identity.auth.db_id,
-            None,
-          );
+          self
+            .engine
+            .bump_catalog_epoch(self.identity.auth.org_id, self.identity.auth.db_id, None);
           self.plan.cached_catalog = None;
         }
         if !explicit {
@@ -91,7 +89,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
         let committed = self.txn.notify_buf.commit();
         self.engine.tier2.deliver_from(
           u32::try_from(self.backend_pid()).unwrap_or(0),
-          self.identity.auth.tenant_id,
+          self.identity.auth.org_id,
           self.identity.auth.db_id,
           &committed,
         );

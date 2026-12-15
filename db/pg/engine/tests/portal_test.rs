@@ -66,10 +66,10 @@ fn portal_stream_errors_and_extension_spi_keep_txn_clean() -> TestResult {
       .build_mock()
       .await?;
     let engine = instance.engine_handle();
-    let (tenant, database, role) = engine
+    let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(tenant, database, role).identity.clone();
+    let auth = auth_lookup(org, database, role).identity.clone();
     let mut session = EmbedSqlSession::new(engine, auth);
     let token = AbortSource::new().token();
 
@@ -236,10 +236,10 @@ fn zero_max_row_means_unlimited_not_empty() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-    let (tenant, database, role) = engine
+    let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(tenant, database, role).identity.clone();
+    let auth = auth_lookup(org, database, role).identity.clone();
     let mut session = EmbedSqlSession::new(engine, auth);
     sql(
       session
@@ -287,10 +287,10 @@ fn command_after_select_does_not_reuse_columns() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-    let (tenant, database, role) = engine
+    let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(tenant, database, role).identity.clone();
+    let auth = auth_lookup(org, database, role).identity.clone();
     let mut session = EmbedSqlSession::new(engine, auth);
     let abort = AbortSource::new();
     let token = abort.token();
@@ -320,10 +320,10 @@ fn portal_streams_incrementally_and_sync_respects_explicit_txn() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-    let (tenant, database, role) = engine
+    let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(tenant, database, role).identity.clone();
+    let auth = auth_lookup(org, database, role).identity.clone();
     let mut session = EmbedSqlSession::new(engine, auth);
     let abort = AbortSource::new();
     let token = abort.token();

@@ -94,23 +94,23 @@ impl AutoIdStore for GatedStore {
 
   async fn remove_table(
     &self,
-    tenant_id: u64,
+    org_id: u64,
     db_id: u64,
     table_id: u64,
     budget: TimeoutBudget,
   ) -> AutoResult<()> {
     self
       .inner
-      .remove_table(tenant_id, db_id, table_id, budget)
+      .remove_table(org_id, db_id, table_id, budget)
       .await
   }
 
-  async fn remove_tenant(&self, tenant_id: u64, budget: TimeoutBudget) -> AutoResult<()> {
-    self.inner.remove_tenant(tenant_id, budget).await
+  async fn remove_org(&self, org_id: u64, budget: TimeoutBudget) -> AutoResult<()> {
+    self.inner.remove_org(org_id, budget).await
   }
 
-  async fn remove_db(&self, tenant_id: u64, db_id: u64, budget: TimeoutBudget) -> AutoResult<()> {
-    self.inner.remove_db(tenant_id, db_id, budget).await
+  async fn remove_db(&self, org_id: u64, db_id: u64, budget: TimeoutBudget) -> AutoResult<()> {
+    self.inner.remove_db(org_id, db_id, budget).await
   }
 }
 

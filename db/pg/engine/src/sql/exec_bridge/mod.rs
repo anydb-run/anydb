@@ -12,8 +12,8 @@ pub(super) type LeafOuter<'a> = Option<&'a OuterRowCell>;
 
 use anydb_base::{
   ColId, DatabaseId, Error, IndexId, KeyBound, KeyRange, LockStrength as AstLockStrength,
-  LockStrength as StoreLockStrength, LockWait as AstLockWait, LockWait, OwnedDatum, RoleScope,
-  SqlDiag, SqlType, TableId, TenantId, TierPolicy, TimeoutBudget, now_us, strinc,
+  LockStrength as StoreLockStrength, LockWait as AstLockWait, LockWait, OrgId, OwnedDatum,
+  RoleScope, SqlDiag, SqlType, TableId, TierPolicy, TimeoutBudget, now_us, strinc,
 };
 use anydb_catalog::{ConstraintKind, IndexMeta, TableMeta};
 use anydb_engine_spi::SessionIdentity;

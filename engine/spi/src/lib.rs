@@ -14,8 +14,8 @@ mod server;
 mod session;
 
 pub use auth::{
-  ConnLease, EngineAuthSpi, EngineLoginReq, LeaseRenewSpi, ResolvedLogin, SessionIdentity,
-  TenantPlaneHost,
+  ConnLease, EngineAuthSpi, EngineLoginReq, LeaseRenewSpi, OrgPlaneHost, ResolvedLogin,
+  SessionIdentity,
 };
 pub use cdc::{
   CdcOrigin, ChangeOp, DdlStatement, LogicalBatch, LogicalMutation, MutationChange, ReplDdlSpi,

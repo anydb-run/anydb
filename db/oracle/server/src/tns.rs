@@ -1,7 +1,7 @@
 //! Oracle Net (TNS) handshake and minimal TTC session loop.
 //!
 //! The connect packet is decoded with [`anydb_oracle_proto`], the selected
-//! service name drives tenant routing in the caller and the session answers
+//! service name drives org routing in the caller and the session answers
 //! liveness probes and logoff frames. Statement execution is delivered through
 //! the shared engine session once the executor wiring is available; until then
 //! a request that needs the executor is answered with an end-of-response so the

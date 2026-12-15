@@ -15,7 +15,7 @@ mod schema;
 mod table;
 pub(crate) mod util;
 
-pub use database::{DatabaseMeta, TenantPolicy};
+pub use database::{DatabaseMeta, OrgPolicy};
 pub use ext::{EnumOidExt, MariaDbTableExt, OracleTableExt, PgTableExt, TableExt, TableExtList};
 pub use foreign::{FkAction, FkMatch, ForeignKeyMeta};
 pub use index::{IndexKeyAttr, IndexKind, IndexMeta, IndexState};

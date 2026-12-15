@@ -7,7 +7,7 @@
 use core::result::Result as StdResult;
 use std::borrow::Cow;
 
-use anydb_base::{DatabaseId, SQLSTATE_FEATURE_NOT_SUPPORTED, SqlDiag, TenantId};
+use anydb_base::{DatabaseId, OrgId, SQLSTATE_FEATURE_NOT_SUPPORTED, SqlDiag};
 use hio_sync::AbortToken;
 use ihash::HashMap;
 
@@ -52,7 +52,7 @@ pub trait PluginHost {
   /// `true` result becomes `query_canceled`.
   fn is_aborted(&self) -> bool;
 
-  /// Active `(tenant, database, generation)` scope of the calling session.
+  /// Active `(org, database, generation)` scope of the calling session.
   fn scope(&self) -> PluginScope {
     PluginScope::default()
   }
@@ -78,7 +78,7 @@ impl<'a> LocalPluginCallCtx<'a> {
     Self {
       guc_map,
       abort,
-      scope: PluginScope::new(TenantId::new(0), DatabaseId::new(0)),
+      scope: PluginScope::new(OrgId::new(0), DatabaseId::new(0)),
     }
   }
 

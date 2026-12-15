@@ -7,7 +7,7 @@ use std::{rc::Rc, str::from_utf8, thread::Builder};
 use anydb_base::{EngineKind, RoleScope, TimeoutBudget, TimeoutCeiling};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_kv_mock::MockTiKvClient;
-use anydb_pg_engine::{EmbedSqlSession, PgTenantAuth};
+use anydb_pg_engine::{EmbedSqlSession, PgOrgAuth};
 use anydb_pg_proto::{ExecOutput, PgResult, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -87,8 +87,8 @@ fn cell_str(row_li: &[RawRow], row: usize, col: usize) -> Option<String> {
 }
 
 async fn login_check(
-  auth: &PgTenantAuth<MockTiKvClient>,
-  tenant: &str,
+  auth: &PgOrgAuth<MockTiKvClient>,
+  org: &str,
   role: &str,
   db: &str,
 ) -> Result<anydb_engine_spi::SessionIdentity, String> {
@@ -98,10 +98,10 @@ async fn login_check(
     engine: EngineKind::Pg,
     role_name: role,
     database_name: db,
-    tenant_hint: Some(tenant),
+    org_hint: Some(org),
     sni_host: None,
     is_tls: false,
-    default_tenant: Some(tenant),
+    default_org: Some(org),
   };
   auth
     .resolve_auth(&req, TimeoutBudget::empty(), &token)
@@ -116,12 +116,12 @@ fn base0_pg_control_and_site_lifecycle_e2e() -> TestResult {
     let rt = MockRuntime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default()).map_err(|e| e.to_string())?);
-    let (_tenant, _db, superuser) = engine
+    let (_org, _db, superuser) = engine
       .seed("base0", "postgres", "postgres", TimeoutCeiling::default())
       .await
       .map_err(|e| e.to_string())?;
 
-    let auth = PgTenantAuth::new(Rc::clone(&engine), 0, Some("base0"))
+    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some("base0"))
       .map_err(|e| e.to_string())?;
     let admin_id = login_check(&auth, "base0", &superuser.name, "postgres").await?;
     let mut ctrl = EmbedSqlSession::new(Rc::clone(&engine), admin_id.clone());
@@ -270,7 +270,7 @@ fn base0_pg_control_and_site_lifecycle_e2e() -> TestResult {
     .await?;
     assert!(login_check(&auth, "base0", "postgres", "site$tpl").await.is_ok());
 
-    // 3. Provision tenant site$1 from template + owner + read-only group + db_acl + db_init.
+    // 3. Provision org site$1 from template + owner + read-only group + db_acl + db_init.
     exec_all(
       &mut site0,
       r#"
@@ -498,16 +498,16 @@ fn pg_stateless_peer_ha_acl_seq_template_e2e() -> TestResult {
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
       let node_a = Rc::new(support::mock_engine(&cfg).map_err(|e| e.to_string())?);
-      let (_tenant, _db, superuser) = node_a
+      let (_org, _db, superuser) = node_a
         .seed("ha_pg", "postgres", "postgres", TimeoutCeiling::default())
         .await
         .map_err(|e| e.to_string())?;
       let node_b = Rc::new(node_a.clone_core(&cfg).map_err(|e| e.to_string())?);
 
       let auth_a =
-        PgTenantAuth::new(Rc::clone(&node_a), 0, Some("ha_pg")).map_err(|e| e.to_string())?;
+        PgOrgAuth::new(Rc::clone(&node_a), 0, Some("ha_pg")).map_err(|e| e.to_string())?;
       let auth_b =
-        PgTenantAuth::new(Rc::clone(&node_b), 1, Some("ha_pg")).map_err(|e| e.to_string())?;
+        PgOrgAuth::new(Rc::clone(&node_b), 1, Some("ha_pg")).map_err(|e| e.to_string())?;
       let admin_a_id = login_check(&auth_a, "ha_pg", &superuser.name, "postgres").await?;
       let mut admin_a = EmbedSqlSession::new(Rc::clone(&node_a), admin_a_id);
 
@@ -577,7 +577,7 @@ fn pg_stateless_peer_ha_acl_seq_template_e2e() -> TestResult {
       // 3. Peer Node B lazily loads the database and observes ACL, default
       // role, cloned routines, and sequence reset.
       node_b
-        .ensure_db_loaded(_tenant.tenant_id, _db.db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(_org.org_id, _db.db_id, TimeoutBudget::empty())
         .await
         .map_err(|e| e.to_string())?;
       let dev_b_id = login_check(&auth_b, "ha_pg", "site$5$dev", "site$5").await?;

@@ -16,7 +16,7 @@ PostgreSQL's execution stack is far larger than the wire protocol itself. Mixing
 
 This crate retains only the PostgreSQL engine portion:
 
-- Catalog persistence, tenant catalog, and descriptor cache
+- Catalog persistence, org catalog, and descriptor cache
 - Session execution: the full `parser -> plan -> exec -> sysview -> gen` pipeline
 - DDL, DML, partitioning, indexes, triggers, and PL/pgSQL routines
 - Second-tier state (HNSW, GIN, full-text search, spill)
@@ -33,7 +33,7 @@ use anydb_pg_engine::PgModule;
 assert_eq!(PgModule::KIND, anydb_base::EngineKind::Pg);
 ```
 
-`PgModule` wires up real tenant authentication, inbound replication, `pgoutput` outbound, and wire-protocol server types; the application layer registers it directly—no placeholder stubs required.
+`PgModule` wires up real org authentication, inbound replication, `pgoutput` outbound, and wire-protocol server types; the application layer registers it directly—no placeholder stubs required.
 
 ## Features
 

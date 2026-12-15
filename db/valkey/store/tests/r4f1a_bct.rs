@@ -7,7 +7,7 @@
 
 use core::{cell::Cell, future::Future};
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
   ValkeyKeyspace, ValkeyStore, ZAddCfg, ZItem, ZRangeBy, ZRangeCfg, zset_sortable_encode,
@@ -31,8 +31,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   })
 }
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn db() -> DatabaseId {
@@ -48,7 +48,7 @@ fn fixture() -> Fixture {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster, codec);
-  let store = ValkeyStore::new(client, keyspace, tenant(), db())
+  let store = ValkeyStore::new(client, keyspace, org(), db())
     .unwrap()
     .with_clock(now_ms);
   Fixture { store }

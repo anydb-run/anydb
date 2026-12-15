@@ -26,7 +26,7 @@ pub struct WireCancel {
 /// One node-level notification fan-out listener.
 ///
 /// The listener owns the node-level fan-out and delivers each matching
-/// notification to the sessions subscribed to its `(tenant, database, channel)`.
+/// notification to the sessions subscribed to its `(org, database, channel)`.
 pub trait NotifyListenerSpi {
   /// Polls one ordered change batch and enqueues every matching frame.
   ///

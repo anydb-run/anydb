@@ -181,14 +181,14 @@ impl FnCache {
   }
 }
 
-/// Cache key for one catalog function of a tenant/database generation.
+/// Cache key for one catalog function of an org/database generation.
 ///
-/// Function OIDs are only unique inside one database, so the tenant, database
+/// Function OIDs are only unique inside one database, so the org, database
 /// and catalog version are mixed in; otherwise two databases of the same
 /// cluster could serve each other's compiled body.
-pub fn key_for_oid(tenant_id: u32, db_id: u32, oid: u32, ver: u32) -> u64 {
+pub fn key_for_oid(org_id: u32, db_id: u32, oid: u32, ver: u32) -> u64 {
   let mut raw = [0u8; 16];
-  raw[..4].copy_from_slice(&tenant_id.to_be_bytes());
+  raw[..4].copy_from_slice(&org_id.to_be_bytes());
   raw[4..8].copy_from_slice(&db_id.to_be_bytes());
   raw[8..12].copy_from_slice(&oid.to_be_bytes());
   raw[12..].copy_from_slice(&ver.to_be_bytes());
@@ -199,9 +199,9 @@ pub fn key_for_oid(tenant_id: u32, db_id: u32, oid: u32, ver: u32) -> u64 {
 ///
 /// The body hash is scoped like [`key_for_oid`], so identical bodies in two
 /// databases never share an entry.
-pub fn key_for_source(tenant_id: u32, db_id: u32, src: &str) -> u64 {
+pub fn key_for_source(org_id: u32, db_id: u32, src: &str) -> u64 {
   let mut raw = [0u8; 16];
-  raw[..4].copy_from_slice(&tenant_id.to_be_bytes());
+  raw[..4].copy_from_slice(&org_id.to_be_bytes());
   raw[4..8].copy_from_slice(&db_id.to_be_bytes());
   raw[8..].copy_from_slice(&ihash::hash64(src.as_bytes()).to_be_bytes());
   ihash::hash64(&raw)

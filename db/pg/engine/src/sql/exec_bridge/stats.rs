@@ -43,7 +43,7 @@ pub(super) async fn load_stats_catalog<B: KvClient>(
       .iter()
       .filter_map(|&tid| {
         dir
-          .table_by_id(ctx.auth.tenant_id, ctx.auth.db_id, tid)
+          .table_by_id(ctx.auth.org_id, ctx.auth.db_id, tid)
           .map(|entry| entry.meta.clone())
       })
       .collect()
@@ -54,7 +54,7 @@ pub(super) async fn load_stats_catalog<B: KvClient>(
 
   let table_key_li: Vec<Vec<u8>> = meta_li
     .iter()
-    .map(|meta| stats_key(meta.tenant_id, meta.db_id, meta.phys_table_id, TABLE_STAT_COL))
+    .map(|meta| stats_key(meta.org_id, meta.db_id, meta.phys_table_id, TABLE_STAT_COL))
     .collect();
   let val_li = {
     let mut txn = ctx.txn.lock().await;
@@ -79,7 +79,7 @@ pub(super) async fn load_stats_catalog<B: KvClient>(
       for col in meta.column_li.iter().filter(|c| !c.dropped) {
         if catalog.col_stat(meta.table_id, col.col_id).is_none() {
           let key = stats_key(
-            meta.tenant_id,
+            meta.org_id,
             meta.db_id,
             meta.phys_table_id,
             i64::from(col.col_id.get()),

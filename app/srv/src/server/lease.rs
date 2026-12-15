@@ -1,6 +1,6 @@
 //! Shared durable connection-lease renewal for every engine auth plane.
 //!
-//! PostgreSQL, MariaDB and Valkey each own a per-core [`TenantPlane`], but the
+//! PostgreSQL, MariaDB and Valkey each own a per-core [`OrgPlane`], but the
 //! renewal contract is identical: extend every live quota slice close to
 //! expiry, re-fence an expired one, and expire disconnect-grace rows even when
 //! no active lease remains. The engine auth types expose that plane through
@@ -17,7 +17,7 @@ use std::{rc::Rc, time::Instant};
 
 use anydb_base::TimeoutBudget;
 use anydb_net::Shutdown;
-use anydb_tenant::{LEASE_RENEW_MARGIN_MS, Result as TenantResult};
+use anydb_org::{LEASE_RENEW_MARGIN_MS, Result as OrgResult};
 use hio::{
   Either, select, spawn_local,
   sync::{AbortSource, AbortToken},
@@ -42,14 +42,14 @@ pub trait LeaseAuth {
     &self,
     budget: TimeoutBudget,
     abort: &AbortToken,
-  ) -> impl Future<Output = TenantResult<usize>>;
+  ) -> impl Future<Output = OrgResult<usize>>;
 
   /// Releases every idle slice whose disconnect grace has elapsed.
   fn flush_grace(
     &self,
     budget: TimeoutBudget,
     abort: &AbortToken,
-  ) -> impl Future<Output = TenantResult<usize>>;
+  ) -> impl Future<Output = OrgResult<usize>>;
 }
 
 /// Renews the durable connection slices of one engine core until `stop` latches.
@@ -107,7 +107,7 @@ pub fn spawn_lease_renew_task<A: LeaseAuth + 'static>(
 }
 
 #[cfg(feature = "pg")]
-impl<B: anydb_kv::KvClient> LeaseAuth for anydb::PgTenantAuth<B> {
+impl<B: anydb_kv::KvClient> LeaseAuth for anydb::PgOrgAuth<B> {
   #[inline]
   fn lease_cnt(&self) -> usize {
     self.active_lease_cnt()
@@ -118,7 +118,7 @@ impl<B: anydb_kv::KvClient> LeaseAuth for anydb::PgTenantAuth<B> {
     &self,
     budget: TimeoutBudget,
     abort: &AbortToken,
-  ) -> impl Future<Output = TenantResult<usize>> {
+  ) -> impl Future<Output = OrgResult<usize>> {
     self.renew_active_lease_li(budget, abort)
   }
 
@@ -127,7 +127,7 @@ impl<B: anydb_kv::KvClient> LeaseAuth for anydb::PgTenantAuth<B> {
     &self,
     budget: TimeoutBudget,
     abort: &AbortToken,
-  ) -> impl Future<Output = TenantResult<usize>> {
+  ) -> impl Future<Output = OrgResult<usize>> {
     self.flush_disconnect_grace(budget, abort)
   }
 }
@@ -135,8 +135,8 @@ impl<B: anydb_kv::KvClient> LeaseAuth for anydb::PgTenantAuth<B> {
 #[cfg(feature = "mariadb")]
 impl<L, S> LeaseAuth for anydb_mariadb_server::MariaDbAuth<L, S>
 where
-  L: anydb_tenant::TenantLoader,
-  S: anydb_tenant::ConnLeaseStore,
+  L: anydb_org::OrgLoader,
+  S: anydb_org::ConnLeaseStore,
 {
   #[inline]
   fn lease_cnt(&self) -> usize {
@@ -148,7 +148,7 @@ where
     &self,
     budget: TimeoutBudget,
     abort: &AbortToken,
-  ) -> impl Future<Output = TenantResult<usize>> {
+  ) -> impl Future<Output = OrgResult<usize>> {
     self.plane().renew_active_lease_li(budget, abort)
   }
 
@@ -157,7 +157,7 @@ where
     &self,
     budget: TimeoutBudget,
     abort: &AbortToken,
-  ) -> impl Future<Output = TenantResult<usize>> {
+  ) -> impl Future<Output = OrgResult<usize>> {
     self.plane().flush_disconnect_grace(budget, abort)
   }
 }
@@ -165,8 +165,8 @@ where
 #[cfg(feature = "valkey")]
 impl<L, S> LeaseAuth for anydb_valkey_server::ValkeyAuth<L, S>
 where
-  L: anydb_tenant::TenantLoader,
-  S: anydb_tenant::ConnLeaseStore,
+  L: anydb_org::OrgLoader,
+  S: anydb_org::ConnLeaseStore,
 {
   #[inline]
   fn lease_cnt(&self) -> usize {
@@ -178,7 +178,7 @@ where
     &self,
     budget: TimeoutBudget,
     abort: &AbortToken,
-  ) -> impl Future<Output = TenantResult<usize>> {
+  ) -> impl Future<Output = OrgResult<usize>> {
     self.plane().renew_active_lease_li(budget, abort)
   }
 
@@ -187,7 +187,7 @@ where
     &self,
     budget: TimeoutBudget,
     abort: &AbortToken,
-  ) -> impl Future<Output = TenantResult<usize>> {
+  ) -> impl Future<Output = OrgResult<usize>> {
     self.plane().flush_disconnect_grace(budget, abort)
   }
 }

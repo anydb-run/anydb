@@ -2,7 +2,7 @@
 //!
 //! Every virtual relation is described once here. The planner turns a spec into
 //! a detached table snapshot and the executor renders its rows on demand, so the
-//! catalog never stores a per-tenant copy of these definitions.
+//! catalog never stores a per-org copy of these definitions.
 
 use anydb_base::SqlType;
 
@@ -488,10 +488,10 @@ pub static RELATION_LI: &[VirtualRelation] = &[
   ),
   rel!(
     INFORMATION_SCHEMA,
-    "anydb_tenant_usage",
+    "anydb_org_usage",
     0x8000,
     [
-      ("TENANT_ID", Uint8, false),
+      ("ORG_ID", Uint8, false),
       ("ENGINE", Text, false),
       ("WINDOW_START_MS", Uint8, false),
       ("NET_BYTE_CNT", Uint8, false),
@@ -509,7 +509,7 @@ pub static RELATION_LI: &[VirtualRelation] = &[
     "anydb_database_usage",
     0x8800,
     [
-      ("TENANT_ID", Uint8, false),
+      ("ORG_ID", Uint8, false),
       ("DATABASE_ID", Uint8, false),
       ("DATABASE_NAME", Text, false),
       ("ENGINE", Text, false),

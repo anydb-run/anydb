@@ -23,7 +23,7 @@ use crate::{CatalogInvalidation, Error, Result, SchemaFence, lease::NodeLease, m
 /// Maximum per-table fence proofs retained inside one core's validator.
 ///
 /// The cache evicts its least recently used proof once it is full, so a
-/// multi-tenant cluster with far more tables never drops every proof at once.
+/// multi-org cluster with far more tables never drops every proof at once.
 const MAX_TABLE_PROOF_CNT: usize = 16_384;
 
 /// One node's local, lease-backed schema version proof.
@@ -124,12 +124,7 @@ impl SchemaValidator {
     if owner_id != self.owner_id || expire_ts_ms <= now_ms || !self.lease_live(now_ms) {
       return false;
     }
-    let key = TableKey::new(
-      fence.tenant_id,
-      fence.db_id,
-      fence.schema_id,
-      fence.table_id,
-    );
+    let key = TableKey::new(fence.org_id, fence.db_id, fence.schema_id, fence.table_id);
     self.table_ver.insert(key, fence.version);
     true
   }
@@ -159,7 +154,7 @@ impl SchemaValidator {
         self.expire_lease();
       }
       CatalogInvalidation::Table {
-        tenant_id,
+        org_id,
         db_id,
         schema_id,
         table_id,
@@ -168,14 +163,14 @@ impl SchemaValidator {
         let next = self.epoch_floor.get().max(new_epoch);
         self.epoch_floor.set(next);
         self.table_ver.remove(&TableKey {
-          tenant_id,
+          org_id,
           db_id,
           schema_id,
           table_id,
         });
       }
       CatalogInvalidation::Schema {
-        tenant_id,
+        org_id,
         db_id,
         schema_id,
       } => {
@@ -183,24 +178,22 @@ impl SchemaValidator {
           .epoch_floor
           .set(self.epoch_floor.get().saturating_add(1));
         let _ = self.table_ver.remove_where(|key, _| {
-          key.tenant_id == tenant_id && key.db_id == db_id && key.schema_id == schema_id
+          key.org_id == org_id && key.db_id == db_id && key.schema_id == schema_id
         });
       }
-      CatalogInvalidation::Database { tenant_id, db_id } => {
+      CatalogInvalidation::Database { org_id, db_id } => {
         self
           .epoch_floor
           .set(self.epoch_floor.get().saturating_add(1));
         let _ = self
           .table_ver
-          .remove_where(|key, _| key.tenant_id == tenant_id && key.db_id == db_id);
+          .remove_where(|key, _| key.org_id == org_id && key.db_id == db_id);
       }
-      CatalogInvalidation::Tenant { tenant_id } => {
+      CatalogInvalidation::Org { org_id } => {
         self
           .epoch_floor
           .set(self.epoch_floor.get().saturating_add(1));
-        let _ = self
-          .table_ver
-          .remove_where(|key, _| key.tenant_id == tenant_id);
+        let _ = self.table_ver.remove_where(|key, _| key.org_id == org_id);
       }
     }
   }
@@ -228,12 +221,7 @@ impl SchemaValidator {
         node_id: self.node_id.get(),
       });
     }
-    let key = TableKey::new(
-      fence.tenant_id,
-      fence.db_id,
-      fence.schema_id,
-      fence.table_id,
-    );
+    let key = TableKey::new(fence.org_id, fence.db_id, fence.schema_id, fence.table_id);
     if let Some(ver) = self.table_ver.get(&key) {
       if fence.version == ver {
         return Ok(());

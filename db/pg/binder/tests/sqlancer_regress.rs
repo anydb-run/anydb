@@ -1,6 +1,6 @@
 //! SQLancer `IN (subquery)` coercion regressions.
 
-use anydb_base::{DatabaseId, RoleId, TenantId};
+use anydb_base::{DatabaseId, OrgId, RoleId};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{
   BindContext, Error, OFFLINE_DB_NAME, PlanIr, RoleContext, SchemaSnapshot, Slot, SubqueryKind,
@@ -8,12 +8,7 @@ use anydb_plan::{
 use anydb_sql_dialect::PgDialect;
 
 fn ctx() -> BindContext<PgDialect> {
-  BindContext::<PgDialect>::new(
-    TenantId::new(1),
-    DatabaseId::new(1),
-    OFFLINE_DB_NAME,
-    "alice",
-  )
+  BindContext::<PgDialect>::new(OrgId::new(1), DatabaseId::new(1), OFFLINE_DB_NAME, "alice")
 }
 
 fn schema() -> Result<SchemaSnapshot, Error> {

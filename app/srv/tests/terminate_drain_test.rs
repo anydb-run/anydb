@@ -18,7 +18,7 @@ use std::{
 };
 
 use anydb::{AnyDbConfig, cluster::LocalAbortHook};
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_net::{CancelRegistry, Shutdown};
 use anydb_pg_server::{CancelSecret, IdleCancel, IdleCancelMap, IdleSweepSlot, idle_cancel_map};
 use anydb_srv::server::pg::wait_local_db_sessions_zero;
@@ -43,7 +43,7 @@ const DRAIN_FLOOR: Duration = Duration::from_millis(100);
 /// Fabricates parked sessions of one database on the shared idle map.
 fn attach_idle_sessions(
   idle_cancel: &IdleCancelMap,
-  tenant_id: TenantId,
+  org_id: OrgId,
   db_id: DatabaseId,
   pid_li: impl IntoIterator<Item = u32>,
 ) {
@@ -54,7 +54,7 @@ fn attach_idle_sessions(
       IdleCancel {
         source: AbortSource::new(),
         secret: CancelSecret::Mac([7; 4]),
-        tenant_id,
+        org_id,
         db_id,
       },
     );
@@ -87,18 +87,18 @@ fn terminate_drain_resolves_on_session_close_events() -> TestResult {
       0,
       LocalAbortHook::new(registry, Rc::clone(&idle_cancel), IdleSweepSlot::default()),
     );
-    let tenant_id = TenantId::new(11);
+    let org_id = OrgId::new(11);
     let db_id = DatabaseId::new(7);
     // The idle-cancel map is process-global and keyed by pid, so each test owns
     // a distinct pid range or a parallel test's close removes its sessions.
-    attach_idle_sessions(&idle_cancel, tenant_id, db_id, [1, 2]);
+    attach_idle_sessions(&idle_cancel, org_id, db_id, [1, 2]);
     let _stop = Shutdown::new();
 
     let closer = spawn_local(close_sessions(Rc::clone(&idle_cancel)));
     let started = Instant::now();
     timeout(
       Duration::from_millis(5_000),
-      wait_local_db_sessions_zero(&engine, tenant_id, db_id),
+      wait_local_db_sessions_zero(&engine, org_id, db_id),
     )
     .await
     .map_err(|_| "the wake-driven drain never resolved after the last close")?;
@@ -110,7 +110,7 @@ fn terminate_drain_resolves_on_session_close_events() -> TestResult {
       elapsed >= DRAIN_FLOOR,
       "the drain resolved at {elapsed:?}, before the sessions closed"
     );
-    assert_eq!(engine.local_db_session_cnt(tenant_id, db_id), 0);
+    assert_eq!(engine.local_db_session_cnt(org_id, db_id), 0);
     Ok::<(), TestError>(())
   })?;
   Ok(())
@@ -129,13 +129,13 @@ fn terminate_drain_bounded_by_one_deadline() -> TestResult {
       0,
       LocalAbortHook::new(registry, Rc::clone(&idle_cancel), IdleSweepSlot::default()),
     );
-    let tenant_id = TenantId::new(12);
+    let org_id = OrgId::new(12);
     let db_id = DatabaseId::new(9);
-    attach_idle_sessions(&idle_cancel, tenant_id, db_id, [3]);
+    attach_idle_sessions(&idle_cancel, org_id, db_id, [3]);
     let started = Instant::now();
     timeout(
       Duration::from_millis(5_000),
-      wait_local_db_sessions_zero(&engine, tenant_id, db_id),
+      wait_local_db_sessions_zero(&engine, org_id, db_id),
     )
     .await
     .map_err(|_| "the deadline drain never resolved")?;

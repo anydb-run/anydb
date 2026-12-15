@@ -19,8 +19,8 @@ pub struct CreateStmt {
 /// Created object.
 #[derive(Debug, Clone)]
 pub enum CreateObject {
-  /// Tenant.
-  Tenant(TenantDef),
+  /// Org.
+  Org(OrgDef),
   /// Database.
   Database(DatabaseDef),
   /// Schema.
@@ -70,10 +70,10 @@ pub struct CreateExtensionDef {
   pub span: Span,
 }
 
-/// `CREATE TENANT` body.
+/// `CREATE ORG` body.
 #[derive(Debug, Clone)]
-pub struct TenantDef {
-  /// Tenant name.
+pub struct OrgDef {
+  /// Org name.
   pub name: NodeList,
   /// Whether `IF NOT EXISTS` was present.
   pub if_not_exists: bool,

@@ -5,9 +5,9 @@ use crate::support;
 fn full_ddl_views_matviews_comments_sysviews_and_txn_abort() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
-    let (engine, lookup, tenant, database, _role) = new_seeded_engine().await?;
+    let (engine, lookup, org, database, _role) = new_seeded_engine().await?;
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), lookup.identity.clone());
-    let epoch0 = engine.db_epoch(tenant.tenant_id, database.db_id);
+    let epoch0 = engine.db_epoch(org.org_id, database.db_id);
 
     // strip_comments with nested block & line comments.
     let c_rows = run_rows(
@@ -33,7 +33,7 @@ fn full_ddl_views_matviews_comments_sysviews_and_txn_abort() -> TestResult {
       "CREATE INDEX idx_widgets_label ON widgets (label)",
     )
     .await?;
-    assert!(engine.db_epoch(tenant.tenant_id, database.db_id) > epoch0);
+    assert!(engine.db_epoch(org.org_id, database.db_id) > epoch0);
 
     exec_ok(
       &mut session,
@@ -102,17 +102,17 @@ fn full_ddl_views_matviews_comments_sysviews_and_txn_abort() -> TestResult {
     );
     let bob_role = engine
       .create_role(
-        tenant.tenant_id,
+        org.org_id,
         database.db_id,
         "billing_reader",
         RoleScope::DatabaseScoped,
         None,
       )
       .await?;
-    let bob_lookup = auth_lookup(tenant.clone(), database.clone(), bob_role);
+    let bob_lookup = auth_lookup(org.clone(), database.clone(), bob_role);
     let mut bob_session = EmbedSqlSession::new(Rc::clone(&engine), bob_lookup.identity);
     assert_eq!(
-      diag_code(exec_err(&mut bob_session, "SELECT * FROM pg_stat_tenant_usage").await),
+      diag_code(exec_err(&mut bob_session, "SELECT * FROM pg_stat_org_usage").await),
       "42501"
     );
     assert_eq!(
@@ -122,7 +122,7 @@ fn full_ddl_views_matviews_comments_sysviews_and_txn_abort() -> TestResult {
 
     let mut admin_session = EmbedSqlSession::new(Rc::clone(&engine), lookup.identity);
     assert!(
-      !run_rows(&mut admin_session, "SELECT * FROM pg_stat_tenant_usage")
+      !run_rows(&mut admin_session, "SELECT * FROM pg_stat_org_usage")
         .await?
         .is_empty()
     );

@@ -69,7 +69,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     for key in &key_li {
       self
         .keyspace
-        .guard_user_key(self.tenant_id, self.phys_db.get(), key)?;
+        .guard_user_key(self.org_id, self.phys_db.get(), key)?;
     }
     self.view_get_raw(view, key_li).await
   }

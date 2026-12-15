@@ -8,7 +8,7 @@
 use anydb_base::SchemaId;
 use anydb_catalog::MetaKind;
 use anydb_sql_dialect::{
-  SysViewProviderSpi, is_billing_view_id, is_readonly_system_id, is_tenant_scope_view_id,
+  SysViewProviderSpi, is_billing_view_id, is_org_scope_view_id, is_readonly_system_id,
 };
 use anydb_usage::{SYS_USAGE_ENGINE_DAILY, SYS_USAGE_ENGINE_HOURLY};
 
@@ -96,7 +96,7 @@ pub enum ViewFamily {
   User,
   /// Objects the caller schema owns or was granted.
   All,
-  /// Every object of the caller tenant; requires the DBA privilege.
+  /// Every object of the caller org; requires the DBA privilege.
   Dba,
 }
 
@@ -242,8 +242,8 @@ impl SysViewProviderSpi for OracleSysView {
     is_billing_view_id(view_id)
   }
 
-  fn is_tenant_scope_view(view_id: u32) -> bool {
-    is_tenant_scope_view_id(view_id)
+  fn is_org_scope_view(view_id: u32) -> bool {
+    is_org_scope_view_id(view_id)
   }
 
   fn is_readonly_system_id(id: u32) -> bool {

@@ -559,19 +559,19 @@ pub struct ConnectData<'a> {
   pub sid: Option<&'a str>,
   /// Server mode such as `DEDICATED` or `SHARED`.
   pub server: Option<&'a str>,
-  /// Tenant prefix of `<tenant>/<pdb>`.
-  pub tenant: Option<&'a str>,
-  /// Pluggable database suffix of `<tenant>/<pdb>`.
+  /// Org prefix of `<org>/<pdb>`.
+  pub org: Option<&'a str>,
+  /// Pluggable database suffix of `<org>/<pdb>`.
   pub pdb: Option<&'a str>,
 }
 
 impl<'a> ConnectData<'a> {
   pub(crate) fn from_node(node: &SexpNode<'a>) -> Self {
     let service_name = field(node, "SERVICE_NAME");
-    let (tenant, pdb) = match service_name {
+    let (org, pdb) = match service_name {
       Some(name) => {
-        let (tenant, pdb) = split_service_name(name);
-        (Some(tenant), pdb)
+        let (org, pdb) = split_service_name(name);
+        (Some(org), pdb)
       }
       None => (None, None),
     };
@@ -579,57 +579,57 @@ impl<'a> ConnectData<'a> {
       service_name,
       sid: field(node, "SID"),
       server: field(node, "SERVER"),
-      tenant,
+      org,
       pdb,
     }
   }
 }
 
-/// Splits `<tenant>/<pdb>` into its tenant and optional database.
+/// Splits `<org>/<pdb>` into its org and optional database.
 #[inline]
 #[must_use]
 pub fn split_service_name(name: &str) -> (&str, Option<&str>) {
   match name.split_once('/') {
-    Some((tenant, pdb)) if !tenant.is_empty() && !pdb.is_empty() => (tenant, Some(pdb)),
+    Some((org, pdb)) if !org.is_empty() && !pdb.is_empty() => (org, Some(pdb)),
     _ => (name, None),
   }
 }
 
-/// Login name split into its user and optional tenant.
+/// Login name split into its user and optional org.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UserAtTenant<'a> {
+pub struct UserAtOrg<'a> {
   /// Oracle user.
   pub user: &'a str,
-  /// Tenant suffix, absent for a deployment-default login.
-  pub tenant: Option<&'a str>,
+  /// Org suffix, absent for a deployment-default login.
+  pub org: Option<&'a str>,
 }
 
-/// Parses `user@tenant` without allocating.
+/// Parses `user@org` without allocating.
 ///
 /// # Errors
 ///
-/// Returns [`Error::BadLogin`] for an empty user or tenant component.
-pub fn parse_user_at_tenant(raw: &str) -> Result<UserAtTenant<'_>> {
+/// Returns [`Error::BadLogin`] for an empty user or org component.
+pub fn parse_user_at_org(raw: &str) -> Result<UserAtOrg<'_>> {
   let raw = raw.trim();
   if raw.is_empty() {
     return Err(Error::BadLogin("empty login name"));
   }
   match raw.rsplit_once('@') {
-    Some((user, tenant)) => {
+    Some((user, org)) => {
       if user.is_empty() {
         return Err(Error::BadLogin("empty user"));
       }
-      if tenant.is_empty() {
-        return Err(Error::BadLogin("empty tenant"));
+      if org.is_empty() {
+        return Err(Error::BadLogin("empty org"));
       }
-      Ok(UserAtTenant {
+      Ok(UserAtOrg {
         user,
-        tenant: Some(tenant),
+        org: Some(org),
       })
     }
-    None => Ok(UserAtTenant {
+    None => Ok(UserAtOrg {
       user: raw,
-      tenant: None,
+      org: None,
     }),
   }
 }

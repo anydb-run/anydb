@@ -3,7 +3,7 @@
 use core::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 
-use anydb_base::{TenantId, Tso};
+use anydb_base::{OrgId, Tso};
 use hio::{
   select,
   sync::{AbortSource, AbortToken},
@@ -18,8 +18,8 @@ const KILL_SIGNAL_SEEN_MAX: usize = 256;
 
 /// Live connection identity and kill handle tracked per worker core.
 pub(crate) struct ActiveSession {
-  pub(crate) tenant_id: TenantId,
-  pub(crate) tenant_name: LocalHipStr<'static>,
+  pub(crate) org_id: OrgId,
+  pub(crate) org_name: LocalHipStr<'static>,
   pub(crate) user: LocalHipStr<'static>,
   /// Snapshot TSO of the ACL scan that produced this session's policy.
   pub(crate) acl_sync_tso: Tso,
@@ -63,12 +63,12 @@ impl ActiveSessionTable {
 
   /// Registers one active connection's kill handle.
   pub(crate) fn register(&self, session: &ValkeySession, abort: AbortSource) {
-    let (tenant_name, user) = active_identity(session);
+    let (org_name, user) = active_identity(session);
     self.session.borrow_mut().insert(
       session.client_id,
       ActiveSession {
-        tenant_id: session.tenant_id(),
-        tenant_name,
+        org_id: session.org_id(),
+        org_name,
         user,
         acl_sync_tso: active_acl_sync_tso(session),
         abort,
@@ -76,12 +76,12 @@ impl ActiveSessionTable {
     );
   }
 
-  /// Refreshes tracked tenant/user metadata after `AUTH` or `HELLO AUTH`.
+  /// Refreshes tracked org/user metadata after `AUTH` or `HELLO AUTH`.
   pub(crate) fn sync(&self, session: &ValkeySession) {
     if let Some(entry) = self.session.borrow_mut().get_mut(&session.client_id) {
-      let (tenant_name, user) = active_identity(session);
-      entry.tenant_id = session.tenant_id();
-      entry.tenant_name = tenant_name;
+      let (org_name, user) = active_identity(session);
+      entry.org_id = session.org_id();
+      entry.org_name = org_name;
       entry.user = user;
       entry.acl_sync_tso = active_acl_sync_tso(session);
     }
@@ -92,16 +92,16 @@ impl ActiveSessionTable {
     self.session.borrow_mut().remove(&client_id);
   }
 
-  /// Kills one active connection by wire `client_id` inside `tenant_id`.
+  /// Kills one active connection by wire `client_id` inside `org_id`.
   ///
-  /// The tenant must match the registered session, so a forged or colliding
-  /// identifier from another tenant can never abort this connection even if it
+  /// The org must match the registered session, so a forged or colliding
+  /// identifier from another org can never abort this connection even if it
   /// reaches the owning core.
-  pub(crate) fn kill_by_id(&self, tenant_id: TenantId, client_id: u64) -> u64 {
+  pub(crate) fn kill_by_id(&self, org_id: OrgId, client_id: u64) -> u64 {
     let mut map = self.session.borrow_mut();
     let matches = map
       .get(&client_id)
-      .is_some_and(|entry| entry.tenant_id == tenant_id);
+      .is_some_and(|entry| entry.org_id == org_id);
     if !matches {
       return 0;
     }
@@ -113,10 +113,10 @@ impl ActiveSessionTable {
     }
   }
 
-  /// Kills every active connection in `tenant_name` authenticated as `user`.
+  /// Kills every active connection in `org_name` authenticated as `user`.
   pub(crate) fn kill_by_user(
     &self,
-    tenant_name: &str,
+    org_name: &str,
     user: &str,
     skip_client_id: Option<u64>,
   ) -> u64 {
@@ -124,7 +124,7 @@ impl ActiveSessionTable {
     let mut killed = 0_u64;
     map.retain(|&id, entry| {
       if Some(id) != skip_client_id
-        && entry.tenant_name.as_str() == tenant_name
+        && entry.org_name.as_str() == org_name
         && entry.user.as_str() == user
       {
         entry.abort.abort();
@@ -137,17 +137,17 @@ impl ActiveSessionTable {
     killed
   }
 
-  /// Kills every active connection of `tenant_id` authenticated as `user`.
-  pub(crate) fn kill_user_in_tenant(
+  /// Kills every active connection of `org_id` authenticated as `user`.
+  pub(crate) fn kill_user_in_org(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     user: &str,
     skip_client_id: Option<u64>,
   ) -> u64 {
     let mut map = self.session.borrow_mut();
     let mut killed = 0_u64;
     map.retain(|&id, entry| {
-      if Some(id) != skip_client_id && entry.tenant_id == tenant_id && entry.user.as_str() == user {
+      if Some(id) != skip_client_id && entry.org_id == org_id && entry.user.as_str() == user {
         entry.abort.abort();
         killed = killed.saturating_add(1);
         false
@@ -162,7 +162,7 @@ impl ActiveSessionTable {
   pub(crate) fn kill_user_once(
     &self,
     origin: [u8; 16],
-    tenant_id: TenantId,
+    org_id: OrgId,
     user: &str,
     skip_client_id: Option<u64>,
   ) -> u64 {
@@ -176,18 +176,18 @@ impl ActiveSessionTable {
       }
       seen.push_back(origin);
     }
-    self.kill_user_in_tenant(tenant_id, user, skip_client_id)
+    self.kill_user_in_org(org_id, user, skip_client_id)
   }
 
-  /// Kills the active connections of one tenant whose ACL snapshot predates
+  /// Kills the active connections of one org whose ACL snapshot predates
   /// `commit_tso`.
   ///
   /// A session that synced its ACL after the commit already carries the new
   /// document, so an in-flight CDC notification for that commit must not
   /// disconnect it.
-  pub(crate) fn kill_stale_user_in_tenant(
+  pub(crate) fn kill_stale_user_in_org(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     user: &str,
     commit_tso: Tso,
     skip_client_id: Option<u64>,
@@ -196,7 +196,7 @@ impl ActiveSessionTable {
     let mut killed = 0_u64;
     map.retain(|&id, entry| {
       if Some(id) != skip_client_id
-        && entry.tenant_id == tenant_id
+        && entry.org_id == org_id
         && entry.user.as_str() == user
         && entry.acl_sync_tso < commit_tso
       {
@@ -228,19 +228,19 @@ pub(crate) async fn await_either_abort(abort: &AbortToken, kill: &AbortToken) {
   let _ = select(abort.aborted(), kill.aborted()).await;
 }
 
-/// ACL watermark of one session, zero before its identity tenant synced.
+/// ACL watermark of one session, zero before its identity org synced.
 fn active_acl_sync_tso(session: &ValkeySession) -> Tso {
-  let tenant_id = session.tenant_id();
+  let org_id = session.org_id();
   session
     .acl_sync
     .watermark
-    .filter(|(synced_tenant, _)| *synced_tenant == tenant_id)
+    .filter(|(synced_org, _)| *synced_org == org_id)
     .map_or(Tso::ZERO, |(_, tso)| tso)
 }
 
 fn active_identity(session: &ValkeySession) -> (LocalHipStr<'static>, LocalHipStr<'static>) {
   match &session.identity {
-    Some(id) => (id.tenant_name.clone(), id.role_name.clone()),
+    Some(id) => (id.org_name.clone(), id.role_name.clone()),
     None => (LocalHipStr::from(""), LocalHipStr::from("")),
   }
 }

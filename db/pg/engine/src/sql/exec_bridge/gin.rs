@@ -49,7 +49,7 @@ pub(super) async fn build_gin_pushdown<B: KvClient>(
   let table_map: HashMap<TableId, TableMeta> = {
     let dir = ctx.engine.catalog.dir.borrow();
     dir
-      .table_li(ctx.auth.tenant_id, ctx.auth.db_id)
+      .table_li(ctx.auth.org_id, ctx.auth.db_id)
       .filter(|(_, embed)| ref_table_id_li.contains(&embed.meta.table_id))
       .map(|(_, embed)| (embed.meta.table_id, embed.meta.clone()))
       .collect()
@@ -71,7 +71,7 @@ pub(super) async fn build_gin_pushdown<B: KvClient>(
     };
     // A partitioned scan keeps the predicate: its leaf path does not consume
     // GIN candidates.
-    if tier2.is_partitioned(meta.tenant_id, meta.db_id, meta.name.as_str()) {
+    if tier2.is_partitioned(meta.org_id, meta.db_id, meta.name.as_str()) {
       continue;
     }
     let scan_id = PlanId(u32::try_from(idx).unwrap_or(u32::MAX));

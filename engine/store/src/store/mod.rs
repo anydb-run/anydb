@@ -415,7 +415,7 @@ fn compile_index_spec(
   }
   Ok(Some(
     IndexSpec::from_meta(
-      meta.tenant_id,
+      meta.org_id,
       meta.phys_table_id,
       meta.scope_id,
       index,

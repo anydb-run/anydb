@@ -18,7 +18,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
   pub(super) fn type_is_visible(&self, oid: u32) -> bool {
     dict::type_by_oid(oid).is_some()
       || self
-        .find_in_scope(|tenant, db| self.source.enum_by_oid(tenant, db, oid))
+        .find_in_scope(|org, db| self.source.enum_by_oid(org, db, oid))
         .is_some()
   }
 
@@ -27,7 +27,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     dict::proc_by_oid(oid).is_some()
       || self
         .source
-        .routine_li(self.tenant(), self.db())
+        .routine_li(self.org(), self.db())
         .iter()
         .any(|routine| routine.oid == oid)
   }
@@ -42,7 +42,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
           .or_else(|| {
             self
               .source
-              .routine_li(self.tenant(), self.db())
+              .routine_li(self.org(), self.db())
               .iter()
               .find(|routine| routine.oid == oid)
               .map(|routine| routine.name.to_string())
@@ -51,7 +51,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       ),
       SqlType::Regrole => Ok(
         self
-          .find_in_scope(|tenant, _| self.source.role_by_oid(tenant, oid))
+          .find_in_scope(|org, _| self.source.role_by_oid(org, oid))
           .map_or_else(|| oid.to_string(), |role| role.name.to_string()),
       ),
       SqlType::Regclass => Ok(self.render_relation_name(oid)),
@@ -65,24 +65,24 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     if let Some(spec) = relation_by_oid(oid) {
       return String::from(spec.name);
     }
-    let tenant = self.tenant();
+    let org = self.org();
     let db = self.db();
     let mut table_index = 0;
-    while let Some(table) = self.source.table_at(tenant, db, table_index) {
+    while let Some(table) = self.source.table_at(org, db, table_index) {
       if table.meta.pg_oid == oid {
         return table.meta.name.to_string();
       }
       table_index += 1;
     }
     let mut view_index = 0;
-    while let Some(view) = self.source.view_at(tenant, db, view_index) {
+    while let Some(view) = self.source.view_at(org, db, view_index) {
       if view.view_id == oid {
         return view.name.to_string();
       }
       view_index += 1;
     }
     let mut sequence_index = 0;
-    while let Some(sequence) = self.source.sequence_at(tenant, db, sequence_index) {
+    while let Some(sequence) = self.source.sequence_at(org, db, sequence_index) {
       if sequence.pg_oid.get() == oid {
         return sequence.name.to_string();
       }
@@ -100,7 +100,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       return String::from(INFORMATION_SCHEMA);
     }
     let mut index = 0;
-    while let Some(schema) = self.source.schema_at(self.tenant(), self.db(), index) {
+    while let Some(schema) = self.source.schema_at(self.org(), self.db(), index) {
       if schema_pg_oid(schema.schema_id) == oid {
         return schema.name.to_string();
       }
@@ -209,7 +209,7 @@ pub(super) fn role_is_member_multi(
   false
 }
 
-/// Whether `user` reaches `target` through the tenant role membership graph.
+/// Whether `user` reaches `target` through the org role membership graph.
 pub(super) fn role_is_member(pair_li: &[(String, String)], user: &str, target: &str) -> bool {
   // Unquoted identifiers fold to lower case and the catalog stores role names
   // canonically, so membership comparison follows PostgreSQL's case rules.
@@ -384,10 +384,10 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     if subject_super {
       return Ok(OwnedDatum::Bool(true));
     }
-    let tenant = self.tenant();
+    let org = self.org();
     let is_member = role_is_member_multi(
       &self.ctx.role_member_li,
-      self.source.role_member_li(tenant),
+      self.source.role_member_li(org),
       &subject_name,
       &target_name,
     );
@@ -431,12 +431,12 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
   }
 
   fn resolve_role_identity(&self, arg: &OwnedDatum) -> Option<(String, bool)> {
-    let tenant = self.tenant();
+    let org = self.org();
     if let OwnedDatum::Text(name) = arg {
       let raw = name.as_str();
       return self
         .source
-        .role_li(tenant)
+        .role_li(org)
         .iter()
         .find(|role| role.name.as_str().eq_ignore_ascii_case(raw))
         .map(|role| {
@@ -447,7 +447,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         });
     }
     let oid = datum::as_i64(arg).and_then(|raw| u32::try_from(raw).ok())?;
-    let role = self.source.role_by_oid(tenant, oid)?;
+    let role = self.source.role_by_oid(org, oid)?;
     Some((
       role.name.as_str().to_owned(),
       role.scope == RoleScope::ClusterSuperuser,

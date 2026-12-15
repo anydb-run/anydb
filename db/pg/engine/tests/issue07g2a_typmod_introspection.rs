@@ -67,11 +67,11 @@ async fn text_li(
 async fn session_of(
   engine: &Rc<EngineCtx<MockTiKvClient>>,
 ) -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error::Error>> {
-  let (tenant, database, role) = engine
+  let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", Default::default())
     .await
     .map_err(boxed)?;
-  let auth = auth_lookup(tenant, database, role).identity.clone();
+  let auth = auth_lookup(org, database, role).identity.clone();
   Ok(EmbedSqlSession::new(Rc::clone(engine), auth))
 }
 

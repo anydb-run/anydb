@@ -3,8 +3,8 @@
 use std::error;
 
 use anydb_base::{
-  ColId, DatabaseId, LockStrength, LockWait, OwnedDatum, RoleId, SchemaId, SqlType, TableId,
-  TenantId, TierPolicy,
+  ColId, DatabaseId, LockStrength, LockWait, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId,
+  TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_index::Handle;
@@ -17,7 +17,7 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 
 fn table_meta() -> TableMeta {
   TableMeta {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(2),
     schema_id: SchemaId::new(3),
     table_id: TableId::new(4),

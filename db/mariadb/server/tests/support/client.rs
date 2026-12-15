@@ -57,8 +57,8 @@ pub struct LoginOpt<'a> {
   pub claim: Option<AuthPlugin>,
   /// Raw plugin name sent to the server; overrides [`Self::claim`] on the wire.
   pub claim_name: Option<&'a str>,
-  /// Explicit tenant carried in `CLIENT_CONNECT_ATTRS`.
-  pub tenant_attr: Option<&'a str>,
+  /// Explicit org carried in `CLIENT_CONNECT_ATTRS`.
+  pub org_attr: Option<&'a str>,
   /// Whether the transport is already protected by TLS.
   pub is_tls: bool,
 }
@@ -187,7 +187,7 @@ impl<S: AsyncReadRent + AsyncWriteRent> Client<S> {
     let claim_name = opt.claim_name.unwrap_or_else(|| plugin.name());
     let response = auth_response(identity, plugin, &scramble, opt.password)?;
     let capability = client_capability(opt.is_tls);
-    let attr_payload = connect_attr_payload(opt.tenant_attr);
+    let attr_payload = connect_attr_payload(opt.org_attr);
     let mut message =
       HandshakeResponse41::new(capability, MAX_PACKET, CHARSET, opt.user, &response);
     message.database = Some(opt.db);
@@ -497,12 +497,12 @@ fn client_capability(is_tls: bool) -> u32 {
   capability
 }
 
-/// Encodes the `CLIENT_CONNECT_ATTRS` payload of one tenant hint.
-fn connect_attr_payload(tenant: Option<&str>) -> Vec<u8> {
+/// Encodes the `CLIENT_CONNECT_ATTRS` payload of one org hint.
+fn connect_attr_payload(org: Option<&str>) -> Vec<u8> {
   let mut out = Vec::new();
-  if let Some(tenant) = tenant {
-    push_lenenc(&mut out, b"_tenant");
-    push_lenenc(&mut out, tenant.as_bytes());
+  if let Some(org) = org {
+    push_lenenc(&mut out, b"_org");
+    push_lenenc(&mut out, org.as_bytes());
   }
   out
 }

@@ -10,7 +10,7 @@ use std::{
 };
 
 use anydb_autoid::{AutoIdCfg, BoundedAutoIdCache, TiKvAutoIdStore};
-use anydb_base::{DatabaseId, IndexId, TenantId, TimeoutBudget};
+use anydb_base::{DatabaseId, IndexId, OrgId, TimeoutBudget};
 use anydb_fts::{
   Error as GinError,
   gin::{
@@ -47,7 +47,7 @@ fn handle(index: usize) -> Handle {
 }
 
 fn write_at(now_ms: u64, budget: TimeoutBudget) -> GinWriteKey {
-  GinWriteKey::new(GinDocKey::new(TenantId(1), DatabaseId(1)), now_ms, budget)
+  GinWriteKey::new(GinDocKey::new(OrgId(1), DatabaseId(1)), now_ms, budget)
 }
 
 fn generation_start(generation: u32) -> u64 {

@@ -5,7 +5,7 @@ mod support;
 use core::net::{Ipv4Addr, SocketAddr};
 use std::rc::Rc;
 
-use anydb_base::{Error as BaseError, TenantId};
+use anydb_base::{Error as BaseError, OrgId};
 use anydb_engine_spi::{IdleTls, InlineOutcome, ProtocolServerSpi, RawConn, ResumedConn};
 use anydb_net::{ListenerCfg, NetListener};
 use anydb_valkey_proto::RespVersion;
@@ -244,15 +244,15 @@ async fn resync_baseline_rejects_every_parked_session_after_one_reload() {
   let cdc = server_b.cdc_handle();
   cdc.mark_resync();
   // A fresh login performs the only post-reconnect reload. Its snapshot
-  // becomes the tenant baseline that every session parked earlier must clear.
+  // becomes the org baseline that every session parked earlier must clear.
   let mut fresh = session(54);
   assert_eq!(
     run_async(&server_b, &mut fresh, &["AUTH", "alice@acme", "secret"]).await,
     b"+OK\r\n"
   );
   assert!(
-    cdc.acl_resync_tso(TenantId::new(7)).is_some(),
-    "the first reload after a reconnect must record the tenant baseline"
+    cdc.acl_resync_tso(OrgId::new(7)).is_some(),
+    "the first reload after a reconnect must record the org baseline"
   );
 
   for (idx, idle) in [&mut gone_idle, &mut repw_idle].into_iter().enumerate() {

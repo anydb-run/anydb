@@ -6,7 +6,7 @@
 
 PostgreSQL 19 SQL frontend: single-pass DFA lexer, flat `AstArena`, and recursive descent parser.
 
-Covers queries, DML, DDL, privileges, transactions, diagnostic statements, multi-tenant extensions, and logical replication commands, with extended integer types from `i8`..`u128` and `$n` / `:name` parameters.
+Covers queries, DML, DDL, privileges, transactions, diagnostic statements, multi-org extensions, and logical replication commands, with extended integer types from `i8`..`u128` and `$n` / `:name` parameters.
 
 Identifiers and literals are borrowed directly from source; keywords are classified via a compile-time `phf` table. Statement, expression, and clause nodes reside in a contiguous node pool addressed by `StmtId`, `ExprAstId`, and `NodeList`; no individual node allocates a `Box` or nested `Vec`.
 
@@ -95,7 +95,7 @@ Queries and data manipulation:
 
 DDL and privileges:
 
-- `CREATE/ALTER/DROP TENANT`, `USE TENANT`, and session parameters such as `tenant` via `SET`/`SHOW`/`RESET`.
+- `CREATE/ALTER/DROP ORG`, `USE ORG`, and session parameters such as `org` via `SET`/`SHOW`/`RESET`.
 - `CREATE/ALTER/DROP DATABASE`, `SCHEMA`, `TABLE`, `INDEX`, `VIEW`, `MATERIALIZED VIEW`, `SEQUENCE`, `TYPE`, `DOMAIN`, `ROLE`, `USER`.
 - Column constraints, table constraints, primary/foreign keys, `CHECK`, `DEFAULT`, `GENERATED ... AS (...)` with `STORED`/`VIRTUAL`, `UNIQUE NULLS [NOT] DISTINCT`, and identity columns.
 - `INDEX` with `UNIQUE`, `CONCURRENTLY`, `INCLUDE`, partial indexes, and access methods, including the `vector_l2_ops`, `vector_cosine_ops`, and `vector_ip_ops` operator classes for `hnsw`/`ivfflat`.
@@ -133,7 +133,7 @@ The walsender text replication protocol is parsed through a dedicated entry poin
 - `AstArena`: A single node pool and sub-node link pool; `push`, `push_expr`, `push_stmt`, `push_list`.
 - `StmtId`, `ExprAstId`, `NodeId`: `u32` index handles; `Span` records a byte range.
 - `NodeList`: A contiguous sub-node range; `list_slice` and `list_iter` require no allocation.
-- `Stmt`: `Select`, `Insert`, `Update`, `Delete`, `Merge`, `Copy`, `Create`, `Alter`, `Drop`, `Grant`, `Truncate`, `Comment`, `Transaction`, `Prepare`, `Execute`, `Deallocate`, `Set`, `Show`, `Reset`, `Explain`, `Do`, `UseTenant`, `Vacuum`, `Analyze`, `Call`, `RefreshMaterializedView`, `Unlisten`, `Discard`, `Listen`, `Notify`, and `Generic`.
+- `Stmt`: `Select`, `Insert`, `Update`, `Delete`, `Merge`, `Copy`, `Create`, `Alter`, `Drop`, `Grant`, `Truncate`, `Comment`, `Transaction`, `Prepare`, `Execute`, `Deallocate`, `Set`, `Show`, `Reset`, `Explain`, `Do`, `UseOrg`, `Vacuum`, `Analyze`, `Call`, `RefreshMaterializedView`, `Unlisten`, `Discard`, `Listen`, `Notify`, and `Generic`.
 
 ### Expressions
 

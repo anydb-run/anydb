@@ -5,7 +5,7 @@ mod support;
 use std::error;
 
 use anydb::AnyDbConfig;
-use anydb_base::{DatabaseId, EngineKind, RoleId, TenantId, UsageSlice};
+use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, UsageSlice};
 use anydb_srv::admin::{
   CoreStatReport, MetricsSnapshot, route, route_with_health, route_with_usage,
 };
@@ -29,7 +29,7 @@ fn snapshot() -> MetricsSnapshot {
     lock_resolve_cnt: 1,
     region_retry_cnt: 4,
     replication_lag_ms: 8,
-    default_tenant_timeout_ms: Some(500),
+    default_org_timeout_ms: Some(500),
     uptime_s: 77,
   }
 }
@@ -52,7 +52,7 @@ fn metrics_export_the_expected_family() {
     "anydb_lock_resolve_total 1",
     "anydb_region_retry_total 4",
     "anydb_replication_lag_ms 8",
-    "anydb_default_tenant_timeout_ms 500",
+    "anydb_default_org_timeout_ms 500",
     "anydb_uptime_seconds 77",
   ] {
     assert!(text.contains(needle), "missing `{needle}` in:\n{text}");
@@ -60,9 +60,9 @@ fn metrics_export_the_expected_family() {
 }
 
 #[test]
-fn unlimited_tenant_template_is_not_exported() {
+fn unlimited_org_template_is_not_exported() {
   let snap = MetricsSnapshot::default();
-  assert!(!snap.render().contains("default_tenant_timeout"));
+  assert!(!snap.render().contains("default_org_timeout"));
 }
 
 #[test]
@@ -109,7 +109,7 @@ fn usage_endpoint_renders_filtered_json_and_metrics() {
   let mut slice = UsageSlice::new(
     EngineKind::Pg,
     7,
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(2),
     RoleId::new(3),
   );
@@ -121,7 +121,7 @@ fn usage_endpoint_renders_filtered_json_and_metrics() {
   let mut internal = UsageSlice::new(
     EngineKind::Pg,
     7,
-    TenantId::new(0),
+    OrgId::new(0),
     DatabaseId::new(2),
     RoleId::new(3),
   )
@@ -131,7 +131,7 @@ fn usage_endpoint_renders_filtered_json_and_metrics() {
   rollup.ingest(internal);
 
   let response = route_with_usage(
-    "/v1/usage?tenant_id=1&engine=pg&db_id=2",
+    "/v1/usage?org_id=1&engine=pg&db_id=2",
     &snapshot(),
     true,
     Some(&rollup),
@@ -139,18 +139,18 @@ fn usage_endpoint_renders_filtered_json_and_metrics() {
   assert_eq!(response.status, 200);
   assert_eq!(response.content_type, "application/json; charset=utf-8");
   assert!(response.body.contains("\"engine\":\"pg\""));
-  assert!(response.body.contains("\"tenant_id\":1"));
+  assert!(response.body.contains("\"org_id\":1"));
   assert!(response.body.contains("\"sql_cpu_us\":42"));
   assert!(response.body.contains("\"tikv_cpu_us\":7"));
 
-  let filtered = route_with_usage("/v1/usage?tenant_id=9", &snapshot(), true, Some(&rollup));
+  let filtered = route_with_usage("/v1/usage?org_id=9", &snapshot(), true, Some(&rollup));
   assert_eq!(filtered.body, "{\"hourly\":[],\"daily\":[]}");
 
   let metrics = route_with_usage("/metrics", &snapshot(), true, Some(&rollup));
   assert!(metrics.body.contains("anydb_usage_sql_cpu_us_total"));
   assert!(metrics.body.contains("anydb_usage_read_op_total"));
   // Non-billable internal work is exported as its own family and never leaks
-  // into the billable tenant report.
+  // into the billable org report.
   assert!(
     metrics
       .body
@@ -164,7 +164,7 @@ fn usage_endpoint_renders_filtered_json_and_metrics() {
   assert_eq!(empty.body, "{\"hourly\":[],\"daily\":[]}");
 
   let invalid = route_with_usage(
-    "/v1/usage?tenant_id=not-a-number",
+    "/v1/usage?org_id=not-a-number",
     &snapshot(),
     true,
     Some(&rollup),
@@ -172,7 +172,7 @@ fn usage_endpoint_renders_filtered_json_and_metrics() {
   assert_eq!(invalid.status, 400);
   assert_eq!(
     invalid.body,
-    "{\"error\":\"usage query parameter `tenant_id` is not a valid integer\"}"
+    "{\"error\":\"usage query parameter `org_id` is not a valid integer\"}"
   );
   assert!(!invalid.body.contains("not-a-number"));
 }

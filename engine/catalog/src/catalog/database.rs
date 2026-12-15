@@ -1,4 +1,4 @@
-//! Tenant, database and schema-version API.
+//! Org, database and schema-version API.
 
 use anydb_base::Tso;
 
@@ -7,29 +7,29 @@ use super::*;
 /// Inputs for an atomic database rename.
 #[derive(Clone, Copy)]
 pub struct RenameDatabaseReq<'a> {
-  /// Tenant owning the database.
-  pub tenant_id: TenantId,
+  /// Org owning the database.
+  pub org_id: OrgId,
   /// Logical database identifier.
   pub db_id: DatabaseId,
   /// New display name persisted in `DatabaseMeta`.
   pub new_name: &'a str,
   /// Dialect-normalized name encoded in `db_name_key`.
   pub new_normalized_name: &'a str,
-  /// Tenant limits enforced on the updated descriptor.
-  pub tenant_policy: Option<TenantPolicy>,
+  /// Org limits enforced on the updated descriptor.
+  pub org_policy: Option<OrgPolicy>,
 }
 
 /// Maximum number of dependent rows deleted by one bounded transaction.
 const DELETE_CHUNK: usize = 512;
 
 impl<B: KvClient> Catalog<B> {
-  /// Lists every database descriptor belonging to `tenant_id`.
+  /// Lists every database descriptor belonging to `org_id`.
   pub async fn list_database_li(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     budget: TimeoutBudget,
   ) -> Result<Vec<DatabaseMeta>> {
-    let begin = db_tenant_prefix(tenant_id.get());
+    let begin = db_org_prefix(org_id.get());
     let end = strinc(&begin).ok_or(Error::CorruptKey)?;
     let pair_li = self.scan_raw(begin, end, budget).await?;
     let mut db_li = Vec::with_capacity(pair_li.len());
@@ -48,14 +48,14 @@ impl<B: KvClient> Catalog<B> {
   /// that install arbitrary historical versions may use this seed.
   pub async fn put_schema_ver(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     ver: SchemaVer,
     budget: TimeoutBudget,
   ) -> Result<()> {
     self
       .put_raw(
-        &schema_ver_key(tenant_id.get(), db_id.get()),
+        &schema_ver_key(org_id.get(), db_id.get()),
         &ver.encode(),
         budget,
       )
@@ -65,12 +65,12 @@ impl<B: KvClient> Catalog<B> {
   /// Loads one per-database schema version fence.
   pub async fn get_schema_ver(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     budget: TimeoutBudget,
   ) -> Result<Option<SchemaVer>> {
     let raw = self
-      .get_raw(&schema_ver_key(tenant_id.get(), db_id.get()), budget)
+      .get_raw(&schema_ver_key(org_id.get(), db_id.get()), budget)
       .await?;
     raw.map(|raw| SchemaVer::decode(&raw)).transpose()
   }
@@ -88,17 +88,17 @@ impl<B: KvClient> Catalog<B> {
   }
   /// Publishes one database descriptor.
   ///
-  /// `DatabaseId(0)` is rejected because the tenant row lives in the same
+  /// `DatabaseId(0)` is rejected because the org row lives in the same
   /// system table with its own marker and must never be overwritten.
   pub async fn register_database(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     meta: &DatabaseMeta,
-    tenant_policy: Option<TenantPolicy>,
+    org_policy: Option<OrgPolicy>,
     budget: TimeoutBudget,
   ) -> Result<()> {
     self
-      .register_database_ts(tenant_id, meta, tenant_policy, budget)
+      .register_database_ts(org_id, meta, org_policy, budget)
       .await
       .map(|_| ())
   }
@@ -106,38 +106,38 @@ impl<B: KvClient> Catalog<B> {
   /// Publishes one database descriptor and returns its commit timestamp.
   pub async fn register_database_ts(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     meta: &DatabaseMeta,
-    tenant_policy: Option<TenantPolicy>,
+    org_policy: Option<OrgPolicy>,
     budget: TimeoutBudget,
   ) -> Result<Tso> {
     self
-      .register_database_named_ts(tenant_id, meta, meta.name.as_str(), tenant_policy, budget)
+      .register_database_named_ts(org_id, meta, meta.name.as_str(), org_policy, budget)
       .await
   }
 
   /// Publishes one database descriptor together with its dialect-normalized
-  /// unique name key `(tenant_id, normalized_name)` and returns the commit
+  /// unique name key `(org_id, normalized_name)` and returns the commit
   /// timestamp.
   pub async fn register_database_named_ts(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     meta: &DatabaseMeta,
     normalized_name: &str,
-    tenant_policy: Option<TenantPolicy>,
+    org_policy: Option<OrgPolicy>,
     budget: TimeoutBudget,
   ) -> Result<Tso> {
     reject_reserved_db(meta.db_id)?;
-    validate_db_policy(meta, tenant_policy)?;
-    let db_row_key = db_key(tenant_id.get(), meta.db_id.get());
-    let name_key = db_name_key(tenant_id.get(), normalized_name);
+    validate_db_policy(meta, org_policy)?;
+    let db_row_key = db_key(org_id.get(), meta.db_id.get());
+    let name_key = db_name_key(org_id.get(), normalized_name);
     let mut mutation_li = vec![
       MutationEntry::put(&db_row_key, &meta.encode()?).with_assertion(Assertion::NotExist),
       MutationEntry::put(&name_key, &meta.db_id.get().to_be_bytes())
         .with_assertion(Assertion::NotExist),
     ];
     if normalized_name != meta.name.as_str() {
-      let norm_key = db_norm_key(tenant_id.get(), meta.db_id.get());
+      let norm_key = db_norm_key(org_id.get(), meta.db_id.get());
       mutation_li.push(
         MutationEntry::put(&norm_key, normalized_name.as_bytes())
           .with_assertion(Assertion::NotExist),
@@ -148,7 +148,7 @@ impl<B: KvClient> Catalog<B> {
       Err(Error::Kv(err)) if is_cas_conflict(&err) => {
         if self.probe_name_exists(&name_key, budget).await? {
           return Err(Error::DatabaseExists {
-            tenant_id,
+            org_id,
             name: meta.name.to_string(),
           });
         }
@@ -161,24 +161,24 @@ impl<B: KvClient> Catalog<B> {
   /// Loads one database descriptor.
   pub async fn get_database(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     budget: TimeoutBudget,
   ) -> Result<Option<DatabaseMeta>> {
-    Ok(self.get_database_with_ts(tenant_id, db_id, budget).await?.0)
+    Ok(self.get_database_with_ts(org_id, db_id, budget).await?.0)
   }
 
   /// Loads one database descriptor together with the storage snapshot timestamp.
   pub async fn get_database_with_ts(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     budget: TimeoutBudget,
   ) -> Result<(Option<DatabaseMeta>, Tso)> {
     reject_reserved_db(db_id)?;
     let ts = self.backend.tso().await?;
     let raw = self
-      .get_at(&db_key(tenant_id.get(), db_id.get()), ts, budget)
+      .get_at(&db_key(org_id.get(), db_id.get()), ts, budget)
       .await?;
     let meta = raw.map(|raw| DatabaseMeta::decode(&raw)).transpose()?;
     Ok((meta, Tso::new(ts)))
@@ -187,16 +187,16 @@ impl<B: KvClient> Catalog<B> {
   /// Loads one database descriptor by its dialect-normalized name.
   ///
   /// Executes at most two point lookups inside a single snapshot: first
-  /// `db_name_key(tenant, normalized_name)`, then `db_key(tenant, db_id)`.
+  /// `db_name_key(org, normalized_name)`, then `db_key(org, db_id)`.
   pub async fn get_database_by_name(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     normalized_name: &str,
     budget: TimeoutBudget,
   ) -> Result<Option<DatabaseMeta>> {
     Ok(
       self
-        .get_database_by_name_with_ts(tenant_id, normalized_name, budget)
+        .get_database_by_name_with_ts(org_id, normalized_name, budget)
         .await?
         .0,
     )
@@ -206,19 +206,19 @@ impl<B: KvClient> Catalog<B> {
   /// the storage snapshot timestamp, performing at most two point lookups.
   pub async fn get_database_by_name_with_ts(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     normalized_name: &str,
     budget: TimeoutBudget,
   ) -> Result<(Option<DatabaseMeta>, Tso)> {
     let ts = self.backend.tso().await?;
-    let name_key = db_name_key(tenant_id.get(), normalized_name);
+    let name_key = db_name_key(org_id.get(), normalized_name);
     let Some(id_raw) = self.get_at(&name_key, ts, budget).await? else {
       return Ok((None, Tso::new(ts)));
     };
     let db_id = DatabaseId::new(decode_u64_be(&id_raw)?);
     reject_reserved_db(db_id)?;
     let raw = self
-      .get_at(&db_key(tenant_id.get(), db_id.get()), ts, budget)
+      .get_at(&db_key(org_id.get(), db_id.get()), ts, budget)
       .await?;
     let meta = raw.map(|raw| DatabaseMeta::decode(&raw)).transpose()?;
     Ok((meta, Tso::new(ts)))
@@ -232,12 +232,12 @@ impl<B: KvClient> Catalog<B> {
   /// giant snapshot read.
   pub async fn delete_database(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     budget: TimeoutBudget,
   ) -> Result<()> {
     self
-      .delete_database_ts(tenant_id, db_id, budget)
+      .delete_database_ts(org_id, db_id, budget)
       .await
       .map(|_| ())
   }
@@ -254,17 +254,17 @@ impl<B: KvClient> Catalog<B> {
   /// objects instead of being erased by the tail of the previous deletion.
   pub async fn delete_database_ts(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     budget: TimeoutBudget,
   ) -> Result<Tso> {
     reject_reserved_db(db_id)?;
-    let db_row_key = db_key(tenant_id.get(), db_id.get());
-    let norm_key = db_norm_key(tenant_id.get(), db_id.get());
-    let ver_key = schema_ver_key(tenant_id.get(), db_id.get());
+    let db_row_key = db_key(org_id.get(), db_id.get());
+    let norm_key = db_norm_key(org_id.get(), db_id.get());
+    let ver_key = schema_ver_key(org_id.get(), db_id.get());
     let start_ts = self.backend.tso().await?;
     let mut present = self.get_at(&db_row_key, start_ts, budget).await?.is_some();
-    let prefix_li = db_child_prefix_li(tenant_id, db_id);
+    let prefix_li = db_child_prefix_li(org_id, db_id);
     let mut drop_start_ts = start_ts;
     let mut norm_raw = None;
     let mut meta_raw = None;
@@ -296,7 +296,7 @@ impl<B: KvClient> Catalog<B> {
     let mutation_li = if let Some(raw) = meta_raw {
       let meta = DatabaseMeta::decode(&raw)?;
       let normalized_name = decode_norm_name(norm_raw.as_deref(), meta.name.as_str())?;
-      let name_key = db_name_key(tenant_id.get(), &normalized_name);
+      let name_key = db_name_key(org_id.get(), &normalized_name);
       let mut list = vec![
         MutationEntry::delete(&db_row_key).with_assertion(Assertion::Exist),
         MutationEntry::delete(&ver_key),
@@ -331,7 +331,7 @@ impl<B: KvClient> Catalog<B> {
         .delete_prefix_chunked_fenced(begin, &db_row_key, false, budget)
         .await?;
     }
-    self.cache.remove_db(tenant_id.get(), db_id.get());
+    self.cache.remove_db(org_id.get(), db_id.get());
     Ok(drop_ts)
   }
 
@@ -430,24 +430,24 @@ impl<B: KvClient> Catalog<B> {
     budget: TimeoutBudget,
   ) -> Result<(DatabaseMeta, Tso)> {
     let RenameDatabaseReq {
-      tenant_id,
+      org_id,
       db_id,
       new_name,
       new_normalized_name,
-      tenant_policy,
+      org_policy,
     } = req;
     reject_reserved_db(db_id)?;
-    let db_row_key = db_key(tenant_id.get(), db_id.get());
-    let norm_key = db_norm_key(tenant_id.get(), db_id.get());
+    let db_row_key = db_key(org_id.get(), db_id.get());
+    let norm_key = db_norm_key(org_id.get(), db_id.get());
     let start_ts = self.backend.tso().await?;
     let pair_li = self
       .get_li_at(&[&db_row_key, &norm_key], start_ts, budget)
       .await?;
     let Some(raw) = pair_li.first().and_then(Option::as_ref) else {
-      return Err(Error::DatabaseNotFound { tenant_id, db_id });
+      return Err(Error::DatabaseNotFound { org_id, db_id });
     };
     let old_meta = DatabaseMeta::decode(raw)?;
-    validate_db_policy(&old_meta, tenant_policy)?;
+    validate_db_policy(&old_meta, org_policy)?;
     let norm_raw = pair_li.get(1).and_then(Option::as_ref).map(Vec::as_slice);
     let old_normalized_name = decode_norm_name(norm_raw, old_meta.name.as_str())?;
     if old_normalized_name == new_normalized_name && old_meta.name.as_str() == new_name {
@@ -459,7 +459,7 @@ impl<B: KvClient> Catalog<B> {
       .commit_database_update_at(
         DbUpdateReq {
           start_ts,
-          tenant_id,
+          org_id,
           meta: &next_meta,
           old_normalized_name: &old_normalized_name,
           new_normalized_name,
@@ -471,26 +471,26 @@ impl<B: KvClient> Catalog<B> {
     Ok((next_meta, Tso::new(ts)))
   }
 
-  /// Publishes one database descriptor after checking it against its tenant
+  /// Publishes one database descriptor after checking it against its org
   /// policy.
   pub async fn update_database(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     meta: &DatabaseMeta,
-    tenant_policy: Option<TenantPolicy>,
+    org_policy: Option<OrgPolicy>,
     budget: TimeoutBudget,
   ) -> Result<()> {
     reject_reserved_db(meta.db_id)?;
-    validate_db_policy(meta, tenant_policy)?;
-    let db_row_key = db_key(tenant_id.get(), meta.db_id.get());
-    let norm_key = db_norm_key(tenant_id.get(), meta.db_id.get());
+    validate_db_policy(meta, org_policy)?;
+    let db_row_key = db_key(org_id.get(), meta.db_id.get());
+    let norm_key = db_norm_key(org_id.get(), meta.db_id.get());
     let start_ts = self.backend.tso().await?;
     let pair_li = self
       .get_li_at(&[&db_row_key, &norm_key], start_ts, budget)
       .await?;
     let Some(raw) = pair_li.first().and_then(Option::as_ref) else {
       return Err(Error::DatabaseNotFound {
-        tenant_id,
+        org_id,
         db_id: meta.db_id,
       });
     };
@@ -509,7 +509,7 @@ impl<B: KvClient> Catalog<B> {
         .commit_database_update_at(
           DbUpdateReq {
             start_ts,
-            tenant_id,
+            org_id,
             meta,
             old_normalized_name: &old_normalized_name,
             new_normalized_name: meta.name.as_str(),
@@ -531,25 +531,25 @@ impl<B: KvClient> Catalog<B> {
   ) -> Result<u64> {
     let DbUpdateReq {
       start_ts,
-      tenant_id,
+      org_id,
       meta,
       old_normalized_name,
       new_normalized_name,
       has_norm_row,
     } = req;
-    let db_row_key = db_key(tenant_id.get(), meta.db_id.get());
-    let norm_key = db_norm_key(tenant_id.get(), meta.db_id.get());
+    let db_row_key = db_key(org_id.get(), meta.db_id.get());
+    let norm_key = db_norm_key(org_id.get(), meta.db_id.get());
     let mut mutation_li =
       vec![MutationEntry::put(&db_row_key, &meta.encode()?).with_assertion(Assertion::Exist)];
     if old_normalized_name != new_normalized_name {
-      let old_name_key = db_name_key(tenant_id.get(), old_normalized_name);
-      let new_name_key = db_name_key(tenant_id.get(), new_normalized_name);
+      let old_name_key = db_name_key(org_id.get(), old_normalized_name);
+      let new_name_key = db_name_key(org_id.get(), new_normalized_name);
       let pair_li = self
         .get_li_at(&[&old_name_key, &new_name_key], start_ts, budget)
         .await?;
       if pair_li.get(1).and_then(Option::as_ref).is_some() {
         return Err(Error::DatabaseExists {
-          tenant_id,
+          org_id,
           name: meta.name.to_string(),
         });
       }
@@ -577,15 +577,15 @@ impl<B: KvClient> Catalog<B> {
       Err(Error::Kv(err)) if is_cas_conflict(&err) => {
         if self.get_raw(&db_row_key, budget).await?.is_none() {
           return Err(Error::DatabaseNotFound {
-            tenant_id,
+            org_id,
             db_id: meta.db_id,
           });
         }
         if old_normalized_name != new_normalized_name {
-          let new_name_key = db_name_key(tenant_id.get(), new_normalized_name);
+          let new_name_key = db_name_key(org_id.get(), new_normalized_name);
           if self.probe_name_exists(&new_name_key, budget).await? {
             return Err(Error::DatabaseExists {
-              tenant_id,
+              org_id,
               name: meta.name.to_string(),
             });
           }
@@ -616,21 +616,20 @@ impl<B: KvClient> Catalog<B> {
 /// Inputs for an atomic database descriptor and name-key update.
 struct DbUpdateReq<'a> {
   start_ts: u64,
-  tenant_id: TenantId,
+  org_id: OrgId,
   meta: &'a DatabaseMeta,
   old_normalized_name: &'a str,
   new_normalized_name: &'a str,
   has_norm_row: bool,
 }
 
-/// Validates a database descriptor against its tenant ceiling and connection cap.
-fn validate_db_policy(meta: &DatabaseMeta, tenant_policy: Option<TenantPolicy>) -> Result<()> {
-  let (tenant_ceiling, tenant_max_conn) = tenant_policy
-    .map_or((TimeoutCeiling::default(), 0), |policy| {
-      (policy.timeout_ceiling, policy.max_conn)
-    });
-  check_ceiling(meta.timeout_ceiling, tenant_ceiling)?;
-  check_conn_limit(meta.max_conn, tenant_max_conn)
+/// Validates a database descriptor against its org ceiling and connection cap.
+fn validate_db_policy(meta: &DatabaseMeta, org_policy: Option<OrgPolicy>) -> Result<()> {
+  let (org_ceiling, org_max_conn) = org_policy.map_or((TimeoutCeiling::default(), 0), |policy| {
+    (policy.timeout_ceiling, policy.max_conn)
+  });
+  check_ceiling(meta.timeout_ceiling, org_ceiling)?;
+  check_conn_limit(meta.max_conn, org_max_conn)
 }
 
 /// Decodes an optional reverse normalized-name payload, falling back to `fallback`.
@@ -648,18 +647,18 @@ fn decode_u64_be(raw: &[u8]) -> Result<u64> {
 }
 
 /// Every child key range owned by one database generation.
-fn db_child_prefix_li(tenant_id: TenantId, db_id: DatabaseId) -> Vec<Vec<u8>> {
+fn db_child_prefix_li(org_id: OrgId, db_id: DatabaseId) -> Vec<Vec<u8>> {
   let mut prefix_li = vec![
-    schema_db_prefix(tenant_id.get(), db_id.get()),
-    obj_db_prefix(tenant_id.get(), db_id.get()),
-    oid_db_prefix(tenant_id.get(), db_id.get()),
-    repl_slot_prefix(tenant_id.get(), db_id.get()),
-    repl_snapshot_prefix(tenant_id.get(), db_id.get()),
-    schema_diff_db_prefix(tenant_id.get(), db_id.get()),
+    schema_db_prefix(org_id.get(), db_id.get()),
+    obj_db_prefix(org_id.get(), db_id.get()),
+    oid_db_prefix(org_id.get(), db_id.get()),
+    repl_slot_prefix(org_id.get(), db_id.get()),
+    repl_snapshot_prefix(org_id.get(), db_id.get()),
+    schema_diff_db_prefix(org_id.get(), db_id.get()),
   ];
   prefix_li.extend(
     (SYS_META_VIEW..META_OBJECT_TABLE_END)
-      .map(|table_id| meta_object_db_prefix(table_id, tenant_id.get(), db_id.get())),
+      .map(|table_id| meta_object_db_prefix(table_id, org_id.get(), db_id.get())),
   );
   prefix_li
 }

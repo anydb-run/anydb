@@ -55,7 +55,7 @@ pub const GUC_OFF: &str = "off";
 /// Builds the wire store seeded with the PostgreSQL 19 defaults and login facts.
 #[must_use]
 pub fn store_new(auth: &SessionIdentity) -> SessionVarStore<PgDialect> {
-  let mut store = SessionVarStore::new(auth.tenant_id, auth.db_id);
+  let mut store = SessionVarStore::new(auth.org_id, auth.db_id);
   for &(_, key) in &PARAM_STATUS_KEY_LI {
     store.set_global(key, default_parameter(auth, key));
   }

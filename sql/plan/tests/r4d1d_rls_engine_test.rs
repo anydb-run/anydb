@@ -9,7 +9,7 @@
 
 mod support;
 
-use anydb_base::{DatabaseId, RoleId, SchemaId, ScopeId, SqlType, TableId, TenantId};
+use anydb_base::{DatabaseId, OrgId, RoleId, SchemaId, ScopeId, SqlType, TableId};
 use anydb_plan::{
   PolicyMeta, PolicyRequest, PolicySet, PolicyState, SecurityMode, TableSnapshot, evaluate_policy,
   rls::{Cmd, PolicyCmd, RlsExpr, RlsPlanner, RlsPolicy, RlsRequest, RlsRow},
@@ -32,7 +32,7 @@ const CHECK_ONLY_ALL: u64 = 4;
 
 fn table(policy_li: Vec<PolicyMeta>) -> TableSnapshot {
   let mut snapshot = shared_table(SharedTableSpec {
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     db_id: DatabaseId::new(1),
     schema_id: SchemaId::new(1),
     table_id: TableId::new(TABLE_ID),

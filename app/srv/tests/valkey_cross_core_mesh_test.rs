@@ -16,18 +16,16 @@ use std::{
 };
 
 use anydb_base::{
-  AuthCredential, EngineKind, Error as BaseError, KeyspaceId, RoleId, RoleScope, TenantId,
+  AuthCredential, EngineKind, Error as BaseError, KeyspaceId, OrgId, RoleId, RoleScope,
   TimeoutCeiling, Tso,
 };
 use anydb_kv::KeyspaceCodec;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_net::{CoreServer, ListenerCfg, NetListener, Shutdown};
+use anydb_org::{EnabledEngineSet, EngineAllocation, OrgMeta, OrgRole, OrgSnapshot, TiKvOrgStore};
 use anydb_srv::server::{
   mesh::{placed_core_cnt, resolve_wake_mesh, ring_li},
   valkey_server,
-};
-use anydb_tenant::{
-  EnabledEngineSet, EngineAllocation, TenantMeta, TenantRole, TenantSnapshot, TiKvTenantStore,
 };
 use anydb_usage::channel_pair;
 use anydb_valkey_server::{
@@ -178,12 +176,12 @@ async fn dial(addr: SocketAddr) -> TestResult<TcpStream> {
     .map_err(io_error)
 }
 
-fn tenant_snapshot(tenant_id: TenantId, name: &str) -> TenantSnapshot {
+fn org_snapshot(org_id: OrgId, name: &str) -> OrgSnapshot {
   let mut enabled = EnabledEngineSet::NONE;
   enabled.insert(EngineKind::Valkey);
-  TenantSnapshot {
-    meta: TenantMeta {
-      tenant_id,
+  OrgSnapshot {
+    meta: OrgMeta {
+      org_id,
       name: name.into(),
       timeout_ceiling: TimeoutCeiling::default(),
       max_conn: 0,
@@ -191,15 +189,15 @@ fn tenant_snapshot(tenant_id: TenantId, name: &str) -> TenantSnapshot {
       enabled_engine_set: enabled,
     },
     commit_ts: Tso::ZERO,
-    allocation_li: vec![EngineAllocation::new(tenant_id, EngineKind::Valkey, 1, 0)],
-    role_li: vec![TenantRole {
+    allocation_li: vec![EngineAllocation::new(org_id, EngineKind::Valkey, 1, 0)],
+    role_li: vec![OrgRole {
       user_id: None,
-      tenant_id,
+      org_id,
       engine: EngineKind::Valkey,
       role_id: RoleId::new(1),
       pg_oid: 10,
       name: "default".into(),
-      scope: RoleScope::TenantAdmin,
+      scope: RoleScope::OrgAdmin,
       allowed_db_id: None,
       can_create_db: false,
       can_create_role: false,
@@ -222,15 +220,15 @@ fn seeded_auth(
   node_id: u32,
   core_id: u32,
 ) -> Rc<ValkeyAuthPlane<MockTiKvClient>> {
-  let store = TiKvTenantStore::new(MockTiKvClient::new(
+  let store = TiKvOrgStore::new(MockTiKvClient::new(
     cluster.clone(),
     KeyspaceCodec::new(keyspace_id, "valkey"),
   ));
   let auth = ValkeyAuth::with_tikv_node(16, store, node_id, core_id)
     .expect("valkey auth plane")
-    .with_default_tenant("acme");
+    .with_default_org("acme");
   auth
-    .install_snapshot(tenant_snapshot(TenantId::new(1), "acme"))
+    .install_snapshot(org_snapshot(OrgId::new(1), "acme"))
     .expect("acme snapshot");
   Rc::new(auth)
 }

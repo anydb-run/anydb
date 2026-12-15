@@ -96,9 +96,9 @@ fn watermark_and_timestamp_invariant_is_rejected() {
   ));
 }
 
-fn ddl(tenant_id: u64, db_id: u64, commit_scn: u64, sql: &str) -> InboundChange<'_> {
+fn ddl(org_id: u64, db_id: u64, commit_scn: u64, sql: &str) -> InboundChange<'_> {
   InboundChange::Ddl(DdlStatement {
-    tenant_id,
+    org_id,
     db_id,
     commit_scn,
     sql,
@@ -107,7 +107,7 @@ fn ddl(tenant_id: u64, db_id: u64, commit_scn: u64, sql: &str) -> InboundChange<
 
 fn group<'a>(change_li: &'a [InboundChange<'a>], resolved: u64) -> InboundGroup<'a> {
   InboundGroup {
-    tenant_id: 1,
+    org_id: 1,
     db_id: 2,
     resolved_ts: Tso::new(resolved),
     change_li,
@@ -152,7 +152,7 @@ fn empty_and_foreign_ddl_are_rejected() {
   assert!(matches!(
     validate_inbound_group(&group(&foreign, 7)),
     Err(Error::InboundDdlScopeMismatch {
-      tenant_id: 1,
+      org_id: 1,
       db_id: 3
     })
   ));

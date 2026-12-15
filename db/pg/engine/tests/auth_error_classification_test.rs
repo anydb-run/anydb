@@ -1,30 +1,28 @@
 //! Login must not report a failover-window storage failure as a bad password.
 
-use anydb_base::{DatabaseId, Error as BaseError, TenantId, TimeoutKind};
+use anydb_base::{DatabaseId, Error as BaseError, OrgId, TimeoutKind};
 use anydb_catalog::Error as CatalogError;
 use anydb_kv::KvError;
+use anydb_org::Error as OrgError;
 use anydb_pg_engine::auth::resolve_auth_error;
 use anydb_runtime::Error as RuntimeError;
-use anydb_tenant::Error as TenantError;
 
 type TestResult = Result<(), String>;
 
 #[test]
 fn missing_identity_maps_to_auth() {
   assert!(matches!(
-    resolve_auth_error(RuntimeError::Tenant(Box::new(TenantError::UnknownTenant))),
+    resolve_auth_error(RuntimeError::Org(Box::new(OrgError::UnknownOrg))),
     BaseError::Auth
   ));
   assert!(matches!(
-    resolve_auth_error(RuntimeError::Tenant(Box::new(
-      TenantError::RoleNotAuthorized
-    ))),
+    resolve_auth_error(RuntimeError::Org(Box::new(OrgError::RoleNotAuthorized))),
     BaseError::Auth
   ));
   assert!(matches!(
     resolve_auth_error(RuntimeError::Catalog(Box::new(
       CatalogError::DatabaseNotFound {
-        tenant_id: TenantId::new(1),
+        org_id: OrgId::new(1),
         db_id: DatabaseId::new(2),
       }
     ))),
@@ -34,15 +32,15 @@ fn missing_identity_maps_to_auth() {
 
 #[test]
 fn transient_storage_failures_keep_their_semantics() -> TestResult {
-  let timeout = resolve_auth_error(RuntimeError::Tenant(Box::new(TenantError::Timeout(
+  let timeout = resolve_auth_error(RuntimeError::Org(Box::new(OrgError::Timeout(
     TimeoutKind::Statement,
   ))));
   assert!(
     matches!(timeout, BaseError::Timeout(TimeoutKind::Statement)),
-    "a tenant read deadline must stay a timeout"
+    "an org read deadline must stay a timeout"
   );
   assert!(matches!(
-    resolve_auth_error(RuntimeError::Tenant(Box::new(TenantError::Canceled))),
+    resolve_auth_error(RuntimeError::Org(Box::new(OrgError::Canceled))),
     BaseError::Canceled
   ));
   assert!(matches!(
@@ -57,9 +55,7 @@ fn transient_storage_failures_keep_their_semantics() -> TestResult {
   ));
   assert!(
     matches!(
-      resolve_auth_error(RuntimeError::Tenant(Box::new(
-        TenantError::TenantNotResident
-      ))),
+      resolve_auth_error(RuntimeError::Org(Box::new(OrgError::OrgNotResident))),
       BaseError::Protocol(_)
     ),
     "a local cache miss is not an authentication failure"

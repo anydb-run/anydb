@@ -24,7 +24,7 @@ use anydb_valkey_search::{
   vector_distance,
 };
 use anydb_valkey_store::DbMapEntry;
-use common::{Fixture, block_on, db, phys, tenant};
+use common::{Fixture, block_on, db, org, phys};
 
 #[derive(Default)]
 struct ReadStat {
@@ -207,7 +207,7 @@ fn counting_engine(fixture: &Fixture) -> (CountingClient, SearchEngine<CountingC
   let engine = SearchEngine::with_scope(
     client.clone(),
     fixture.keyspace.clone(),
-    tenant(),
+    org(),
     db().get(),
     DbMapEntry {
       phys: phys(),

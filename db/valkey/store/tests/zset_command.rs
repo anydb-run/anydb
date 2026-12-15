@@ -1,6 +1,6 @@
 use core::{cell::Cell, future::Future};
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
   Error, GcDrain, GcTask, KeyValue, PhysDb, SetCfg, SubTag, ValkeyKeyspace, ValkeyMeta,
@@ -31,8 +31,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   })
 }
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn db() -> DatabaseId {
@@ -54,7 +54,7 @@ fn fixture() -> Fixture {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster.clone(), codec);
-  let store = ValkeyStore::new(client, keyspace.clone(), tenant(), db())
+  let store = ValkeyStore::new(client, keyspace.clone(), org(), db())
     .unwrap()
     .with_clock(now_ms);
   Fixture {
@@ -66,7 +66,7 @@ fn fixture() -> Fixture {
 
 impl Fixture {
   fn meta(&self, key: &[u8]) -> Option<ValkeyMeta> {
-    let physical = self.keyspace.pack(&meta_key(tenant(), phys(), key));
+    let physical = self.keyspace.pack(&meta_key(org(), phys(), key));
     self
       .cluster
       .get_value(&physical, self.cluster.tso_one())
@@ -74,8 +74,8 @@ impl Fixture {
   }
 
   fn tag_pair_li(&self, version: u64, tag: SubTag) -> Vec<KeyValue> {
-    let begin = sub_key(tenant(), phys(), version, tag, b"");
-    let end = version_end(tenant(), phys(), version);
+    let begin = sub_key(org(), phys(), version, tag, b"");
+    let end = version_end(org(), phys(), version);
     let physical_begin = self.keyspace.pack(&begin);
     let physical_end = self.keyspace.pack(&end);
     self
@@ -457,7 +457,7 @@ fn full_range_removal_drops_the_container_in_one_step() {
   let raw = fixture
     .cluster
     .get_value(
-      &fixture.keyspace.pack(&meta_key(tenant(), phys(), b"z")),
+      &fixture.keyspace.pack(&meta_key(org(), phys(), b"z")),
       fixture.cluster.tso_one(),
     )
     .unwrap();
@@ -467,8 +467,8 @@ fn full_range_removal_drops_the_container_in_one_step() {
     200
   );
   assert_eq!(block_on(s.zcard(b"z")).unwrap(), 0);
-  let begin = fixture.keyspace.pack(&gc_queue_prefix(tenant(), phys()));
-  let end = fixture.keyspace.pack(&gc_queue_end(tenant(), phys()));
+  let begin = fixture.keyspace.pack(&gc_queue_prefix(org(), phys()));
+  let end = fixture.keyspace.pack(&gc_queue_end(org(), phys()));
   let task_li: Vec<GcTask> = fixture
     .cluster
     .scan_range(&begin, &end, fixture.cluster.tso_one(), 16)

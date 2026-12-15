@@ -1,7 +1,7 @@
 //! PostgreSQL 19 system function evaluation.
 
 use anydb_base::{
-  AuthCredential, DatabaseId, EngineKind, OwnedDatum, RoleId, RoleScope, TenantId, TimeoutCeiling,
+  AuthCredential, DatabaseId, EngineKind, OrgId, OwnedDatum, RoleId, RoleScope, TimeoutCeiling,
 };
 use anydb_pg_binder::SchemaSnapshotExt;
 use anydb_pg_err::OidMap;
@@ -25,11 +25,11 @@ fn setup() -> (SnapshotSource, SysContext) {
   let snapshot = SchemaSnapshot::from_ddl(DDL).expect("snapshot");
   let source = SnapshotSource::from_snapshot(&snapshot);
   let session = SessionAuth::database_scoped(
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(1),
     RoleId::new(10),
     "anydb",
-    "tenant_a",
+    "org_a",
     "alice",
   );
   (source, SysContext::new(session, 1_700_000_000, 4242))
@@ -37,7 +37,7 @@ fn setup() -> (SnapshotSource, SysContext) {
 
 fn table_oid(source: &SnapshotSource) -> u32 {
   source
-    .table_at(TenantId::new(1), DatabaseId::new(1), 0)
+    .table_at(OrgId::new(1), DatabaseId::new(1), 0)
     .expect("table")
     .meta
     .pg_oid
@@ -73,10 +73,7 @@ fn version_and_database_identity() {
     panic!("current_schemas must return an array");
   };
   assert_eq!(without_implicit.to_string(), "{public}");
-  assert_eq!(
-    eval.eval("current_tenant", &[]).expect("tenant"),
-    text("tenant_a")
-  );
+  assert_eq!(eval.eval("current_org", &[]).expect("org"), text("org_a"));
   assert_eq!(
     eval.eval("pg_backend_pid", &[]).expect("pid"),
     OwnedDatum::Int4(4242)
@@ -210,7 +207,7 @@ fn deparse_and_quoting_function() {
 fn size_privilege_and_publication_helper() {
   let (mut source, ctx) = setup();
   let table_id = source
-    .table_at(TenantId::new(1), DatabaseId::new(1), 0)
+    .table_at(OrgId::new(1), DatabaseId::new(1), 0)
     .expect("table")
     .meta
     .table_id;
@@ -275,12 +272,11 @@ fn catalog_definition_function_delegate_to_gen() {
   )
   .expect("snapshot");
   let source = SnapshotSource::from_snapshot(&snapshot);
-  let tenant = TenantId::new(1);
+  let org = OrgId::new(1);
   let db = DatabaseId::new(1);
-  let table = source.table_at(tenant, db, 0).expect("table");
+  let table = source.table_at(org, db, 0).expect("table");
   let index_oid = table.meta.index_li.first().expect("index").pg_oid;
-  let session =
-    SessionAuth::database_scoped(tenant, db, RoleId::new(10), "anydb", "tenant_a", "alice");
+  let session = SessionAuth::database_scoped(org, db, RoleId::new(10), "anydb", "org_a", "alice");
   let ctx = SysContext::new(session, 1_700_000_000, 4242);
   let constraint_oid = table
     .meta
@@ -367,7 +363,7 @@ fn pg_database_size_searches_visible_databases_and_handles_missing() {
   let (source, mut ctx) = setup();
   ctx.usage = UsageSnapshot {
     current_li: vec![UsageCounter {
-      tenant_id: TenantId::new(1),
+      org_id: OrgId::new(1),
       db_id: DatabaseId::new(1),
       storage_byte: 1_000,
       index_byte: 200,
@@ -400,11 +396,11 @@ fn current_schema_resolves_first_existing_entry_in_search_path() {
     SchemaSnapshot::from_ddl("CREATE SCHEMA s1; CREATE TABLE s1.t (id int8);").expect("snapshot");
   let source = SnapshotSource::from_snapshot(&snapshot);
   let session = SessionAuth::database_scoped(
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(1),
     RoleId::new(10),
     "anydb",
-    "tenant_a",
+    "org_a",
     "alice",
   );
   let mut ctx = SysContext::new(session, 1_700_000_000, 4242);
@@ -595,10 +591,10 @@ fn pg_proc_and_functiondef_reflect_routine_meta() {
 #[test]
 fn pg_get_userbyid_resolves_catalog_roles() {
   let (source, ctx) = setup();
-  let source = source.with_role_li(vec![anydb_tenant::TenantRole {
+  let source = source.with_role_li(vec![anydb_org::OrgRole {
     user_id: None,
     role_id: RoleId::new(10),
-    tenant_id: TenantId::new(1),
+    org_id: OrgId::new(1),
     pg_oid: 1_010,
     name: "alice".into(),
     scope: RoleScope::DatabaseScoped,
@@ -630,27 +626,27 @@ fn pg_get_userbyid_resolves_catalog_roles() {
 }
 
 #[test]
-fn advisory_locks_are_namespaced_by_tenant_and_database() {
+fn advisory_locks_are_namespaced_by_org_and_database() {
   use std::{cell::RefCell, rc::Rc};
 
   let (source, mut ctx1) = setup();
   let (_, mut ctx2) = setup();
   let (_, mut ctx3) = setup();
-  // Same globally unique session id, isolated by database and tenant scope.
+  // Same globally unique session id, isolated by database and org scope.
   ctx2.session = SessionAuth::database_scoped(
-    TenantId::new(1),
+    OrgId::new(1),
     DatabaseId::new(2),
     RoleId::new(10),
     "other",
-    "tenant_a",
+    "org_a",
     "alice",
   );
   ctx3.session = SessionAuth::database_scoped(
-    TenantId::new(2),
+    OrgId::new(2),
     DatabaseId::new(1),
     RoleId::new(10),
     "anydb",
-    "tenant_b",
+    "org_b",
     "bob",
   );
   let shared = Rc::new(RefCell::new(AdvisoryLockState::new()));
@@ -675,7 +671,7 @@ fn advisory_locks_are_namespaced_by_tenant_and_database() {
   assert_eq!(
     eval3
       .eval("pg_try_advisory_lock", &[int(7)])
-      .expect("sibling tenant"),
+      .expect("sibling org"),
     OwnedDatum::Bool(true)
   );
 }

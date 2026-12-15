@@ -38,10 +38,10 @@ pub enum Error {
   /// The sub-key tag is unknown.
   #[error("unknown valkey sub-key tag: {0:#04x}")]
   SubTag(u8),
-  /// The tenant identifier is the reserved system value.
-  #[error("valkey operations require a non-zero tenant id")]
-  ZeroTenant,
-  /// A key or range left the tenant/database namespace.
+  /// The org identifier is the reserved system value.
+  #[error("valkey operations require a non-zero org id")]
+  ZeroOrg,
+  /// A key or range left the org/database namespace.
   #[error("key or range leaves the valkey namespace")]
   Namespace,
   /// The command does not apply to the stored container type.

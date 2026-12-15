@@ -5,7 +5,7 @@ use core::{
   task::{Context, Poll, Waker},
 };
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_queue::{
   AddId, CONSUMER_INACTIVE_NONE, Error, GroupReadId, GroupStart, QueueCfg, StreamId, StreamReadId,
@@ -38,8 +38,8 @@ fn block_on<F: Future>(fut: F) -> F::Output {
   }
 }
 
-fn tenant() -> TenantId {
-  TenantId::new(1)
+fn org() -> OrgId {
+  OrgId::new(1)
 }
 
 fn db() -> DatabaseId {
@@ -61,15 +61,9 @@ fn setup() -> Fixture {
   let codec = cluster.codec("anydb").unwrap();
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
   let client = MockTiKvClient::new(cluster.clone(), codec);
-  let queue = ValkeyQueue::new(
-    client,
-    keyspace.clone(),
-    tenant(),
-    db(),
-    QueueCfg::default(),
-  )
-  .unwrap()
-  .with_clock(now_ms);
+  let queue = ValkeyQueue::new(client, keyspace.clone(), org(), db(), QueueCfg::default())
+    .unwrap()
+    .with_clock(now_ms);
   Fixture {
     queue,
     cluster,
@@ -80,14 +74,14 @@ fn setup() -> Fixture {
 fn store_for(fixture: &Fixture) -> ValkeyStore<MockTiKvClient> {
   let codec = fixture.cluster.codec("anydb").unwrap();
   let client = MockTiKvClient::new(fixture.cluster.clone(), codec);
-  ValkeyStore::new(client, fixture.keyspace.clone(), tenant(), db())
+  ValkeyStore::new(client, fixture.keyspace.clone(), org(), db())
     .unwrap()
     .with_clock(now_ms)
 }
 
 fn gc_task_li(fixture: &Fixture) -> Vec<GcTask> {
-  let begin = fixture.keyspace.pack(&gc_queue_prefix(tenant(), phys()));
-  let end = fixture.keyspace.pack(&gc_queue_end(tenant(), phys()));
+  let begin = fixture.keyspace.pack(&gc_queue_prefix(org(), phys()));
+  let end = fixture.keyspace.pack(&gc_queue_end(org(), phys()));
   fixture
     .cluster
     .scan_range(&begin, &end, fixture.cluster.tso_one(), 64)
@@ -99,10 +93,8 @@ fn gc_task_li(fixture: &Fixture) -> Vec<GcTask> {
 fn version_row_cnt(fixture: &Fixture, version: u64) -> usize {
   let begin = fixture
     .keyspace
-    .pack(&version_start(tenant(), phys(), version));
-  let end = fixture
-    .keyspace
-    .pack(&version_end(tenant(), phys(), version));
+    .pack(&version_start(org(), phys(), version));
+  let end = fixture.keyspace.pack(&version_end(org(), phys(), version));
   fixture
     .cluster
     .scan_range(&begin, &end, fixture.cluster.tso_one(), 256)

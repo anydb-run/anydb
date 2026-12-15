@@ -3,7 +3,7 @@
 use anydb_parser::{
   AlterActionKind, AlterObject, AlterStmt, AlterTable, CommentStmt, Constraint, CreateObject,
   DropBehavior, DropKind, DropStmt, Expr, ExprAstId, FunctionArg, IndexElem, Literal, Node,
-  NodeList, TableConstraint, TenantAction, TriggerTiming, TruncateStmt,
+  NodeList, OrgAction, TableConstraint, TriggerTiming, TruncateStmt,
 };
 use anydb_sql_ir::{NullOrder, SortDir};
 
@@ -95,20 +95,20 @@ pub(crate) fn write_alter_at(
       write_name_part_li(arena, db.name, out, depth.saturating_add(1))?;
       Ok(())
     }
-    AlterObject::Tenant(tenant) => {
-      out.push_str("TENANT ");
-      write_name_part_li(arena, tenant.name, out, depth.saturating_add(1))?;
-      match tenant.action {
-        TenantAction::Rename => {
+    AlterObject::Org(org) => {
+      out.push_str("ORG ");
+      write_name_part_li(arena, org.name, out, depth.saturating_add(1))?;
+      match org.action {
+        OrgAction::Rename => {
           out.push_str(" RENAME TO ");
-          if let Some(new_name) = tenant.new_name {
+          if let Some(new_name) = org.new_name {
             write_name_part_li(arena, new_name, out, depth.saturating_add(1))?;
           }
           Ok(())
         }
-        TenantAction::Set | TenantAction::Generic => Err(Error::Parse(String::from(
-          "unsupported alter tenant action",
-        ))),
+        OrgAction::Set | OrgAction::Generic => {
+          Err(Error::Parse(String::from("unsupported alter org action")))
+        }
       }
     }
     _ => Err(Error::Parse(String::from("unsupported alter object"))),
@@ -206,7 +206,7 @@ pub(crate) fn write_drop(
 ) -> Result<()> {
   check_depth(depth)?;
   let kind = match drop.kind {
-    DropKind::Tenant => "TENANT",
+    DropKind::Org => "ORG",
     DropKind::Database => "DATABASE",
     DropKind::Schema => "SCHEMA",
     DropKind::Table => "TABLE",

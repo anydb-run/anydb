@@ -35,8 +35,8 @@ use core::{
 use std::{borrow::Cow, rc::Rc, time::Instant};
 
 use anydb_base::{
-  ColId, DatabaseId, Datum, EffectiveTimeout, EngineKind, Oid, OwnedDatum, RoleId, RoleScope,
-  SchemaId, SqlType, TenantId, TimeoutBudget, TimeoutCeiling, TimeoutCfg, TimeoutKind, Tso,
+  ColId, DatabaseId, Datum, EffectiveTimeout, EngineKind, Oid, OrgId, OwnedDatum, RoleId,
+  RoleScope, SchemaId, SqlType, TimeoutBudget, TimeoutCeiling, TimeoutCfg, TimeoutKind, Tso,
   UsageSlice,
   cpu::{self, CpuMeter},
   now_us,
@@ -105,7 +105,7 @@ use self::{
   repl_pub::try_exec_repl_pub_query,
 };
 use crate::{
-  engine::{EmbedCatalog, EngineCtx, SequenceEvalGuard, TenantCatalog},
+  engine::{EmbedCatalog, EngineCtx, OrgCatalog, SequenceEvalGuard},
   plugin_txn::{DbUndoOp, PluginTxnState},
   tier2::{GinDocAllocator, GinOp, GinPending, GinWriteCtx, Tier2Error},
 };
@@ -394,7 +394,7 @@ fn plan_schema_fence_li(plan: &PlanIr, catalog: &impl CatalogView) -> Vec<Schema
       continue;
     };
     let fence = SchemaFence {
-      tenant_id: meta.tenant_id,
+      org_id: meta.org_id,
       db_id: meta.db_id,
       schema_id: meta.schema_id,
       table_id,
@@ -618,14 +618,14 @@ impl<B: KvClient> Drop for EmbedSqlSession<B> {
     self.engine.unregister_session(pid);
     let advisory = Rc::clone(&self.engine.cluster.advisory);
     let wake = Rc::clone(&self.engine.cluster.lock_wake);
-    let tenant = self.identity.auth.tenant_id;
+    let org = self.identity.auth.org_id;
     let db = self.identity.auth.db_id;
     let session = self.advisory_session();
     // Clear the local counts synchronously so a reconnecting client cannot
     // observe the disconnected session's leases; the durable rows are flushed
     // before the next advisory operation or on the reactor that owns this
     // session.
-    advisory.stage_release_all(tenant.get(), db.get(), session);
+    advisory.stage_release_all(org.get(), db.get(), session);
     // A disconnect can clear the last lease, so let the renewal loop park.
     self.engine.cluster.advisory_activity.notify_one();
     if try_current_driver().is_some() {
@@ -653,14 +653,14 @@ impl<B: KvClient> Drop for EmbedSqlSession<B> {
     } else {
       let owner = u32::try_from(self.advisory_session()).unwrap_or(0);
       if owner != 0 {
-        let tenant_id = self.identity.auth.tenant_id;
+        let org_id = self.identity.auth.org_id;
         let db_id = self.identity.auth.db_id;
         self
           .engine
           .catalog
           .dir
           .borrow_mut()
-          .remove_temp_table_li(tenant_id, db_id, owner);
+          .remove_temp_table_li(org_id, db_id, owner);
       }
     }
   }

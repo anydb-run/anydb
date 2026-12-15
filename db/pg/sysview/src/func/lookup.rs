@@ -6,9 +6,9 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
   /// Finds an index by its PostgreSQL OID across every visible scope.
   pub(super) fn find_index(&self, oid: u32) -> Option<(String, TableMeta, IndexMeta)> {
     let oid_map = cached_oid_map(self.ctx, self.source);
-    for (tenant, db) in self.ctx.scope_li(self.source) {
+    for (org, db) in self.ctx.scope_li(self.source) {
       let mut index = 0;
-      while let Some(table) = self.source.table_at(tenant, db, index) {
+      while let Some(table) = self.source.table_at(org, db, index) {
         let found = effective_index_li(&table, &oid_map)
           .into_iter()
           .find(|(item, _)| item.pg_oid == oid)
@@ -16,7 +16,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         if let Some(found) = found {
           let schema = self
             .source
-            .schema_by_id(tenant, db, table.meta.schema_id)
+            .schema_by_id(org, db, table.meta.schema_id)
             .map_or_else(|| String::from("public"), |schema| schema.name.to_string());
           return Some((schema, table.meta, found));
         }
@@ -34,9 +34,9 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     &self,
     oid: u32,
   ) -> Option<(String, TableSnapshot, ConstraintMeta)> {
-    for (tenant, db) in self.ctx.scope_li(self.source) {
+    for (org, db) in self.ctx.scope_li(self.source) {
       let mut index = 0;
-      while let Some(table) = self.source.table_at(tenant, db, index) {
+      while let Some(table) = self.source.table_at(org, db, index) {
         let found = table
           .meta
           .constraint_li
@@ -46,7 +46,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         if let Some(found) = found {
           let schema = self
             .source
-            .schema_by_id(tenant, db, table.meta.schema_id)
+            .schema_by_id(org, db, table.meta.schema_id)
             .map_or_else(|| String::from("public"), |schema| schema.name.to_string());
           return Some((schema, table, found));
         }
@@ -134,10 +134,10 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       .ctx
       .scope_li(self.source)
       .into_iter()
-      .find_map(|(tenant, db)| {
+      .find_map(|(org, db)| {
         self
           .source
-          .routine_li(tenant, db)
+          .routine_li(org, db)
           .into_iter()
           .find(|routine| routine.oid == oid)
       })

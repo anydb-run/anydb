@@ -5,7 +5,7 @@
 //! affected in-memory schemes instead of rebuilding them synchronously, so the
 //! next statement reloads the authoritative descriptor from the catalog.
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_kv::KvClient;
 
 use super::Tier2State;
@@ -14,14 +14,14 @@ impl<B: KvClient> Tier2State<B> {
   /// Drops every scheme rooted at `table_id` and every parent referencing it.
   pub fn invalidate_partition_table(
     &self,
-    tenant_id: TenantId,
+    org_id: OrgId,
     db_id: DatabaseId,
     table_id: u64,
   ) -> usize {
     let mut map = self.part_map.borrow_mut();
     let before = map.len();
-    map.retain(|(tenant, db, _), entry| {
-      if *tenant != tenant_id || *db != db_id {
+    map.retain(|(org, db, _), entry| {
+      if *org != org_id || *db != db_id {
         return true;
       }
       entry.root_table_id != table_id
@@ -33,19 +33,19 @@ impl<B: KvClient> Tier2State<B> {
     before - map.len()
   }
 
-  /// Drops every partition scheme of one `(tenant, database)` pair.
-  pub fn invalidate_partition_db(&self, tenant_id: TenantId, db_id: DatabaseId) -> usize {
+  /// Drops every partition scheme of one `(org, database)` pair.
+  pub fn invalidate_partition_db(&self, org_id: OrgId, db_id: DatabaseId) -> usize {
     let mut map = self.part_map.borrow_mut();
     let before = map.len();
-    map.retain(|(tenant, db, _), _| *tenant != tenant_id || *db != db_id);
+    map.retain(|(org, db, _), _| *org != org_id || *db != db_id);
     before - map.len()
   }
 
-  /// Drops every partition scheme of one tenant.
-  pub fn invalidate_partition_tenant(&self, tenant_id: TenantId) -> usize {
+  /// Drops every partition scheme of one org.
+  pub fn invalidate_partition_org(&self, org_id: OrgId) -> usize {
     let mut map = self.part_map.borrow_mut();
     let before = map.len();
-    map.retain(|(tenant, ..), _| *tenant != tenant_id);
+    map.retain(|(org, ..), _| *org != org_id);
     before - map.len()
   }
 

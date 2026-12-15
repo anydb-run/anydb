@@ -5,7 +5,7 @@ use std::rc::Rc;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_mariadb_proto::{AuthPlugin, ErrPacket, OkPacket, SERVER_STATUS_MORE_RESULTS_EXISTS};
 use anydb_mariadb_server::{MariaDbServer, engine::MariaDbEngine};
-use anydb_tenant::TiKvTenantStore;
+use anydb_org::TiKvOrgStore;
 
 use crate::support::{
   client::{Client, LoginOpt, result_row},
@@ -21,7 +21,7 @@ fn opt() -> LoginOpt<'static> {
     password: PASSWORD,
     claim: None,
     claim_name: None,
-    tenant_attr: Some("acme"),
+    org_attr: Some("acme"),
     is_tls: false,
   }
 }
@@ -187,7 +187,7 @@ async fn views_and_triggers_persist_and_drop() {
 /// Builds one storage engine over a shared cluster.
 fn engine_on(cluster: &MockCluster) -> Rc<MariaDbEngine<MockTiKvClient>> {
   let codec = cluster.codec("anydb").expect("keyspace");
-  let sys = TiKvTenantStore::new(MockTiKvClient::new(cluster.clone(), codec.clone()));
+  let sys = TiKvOrgStore::new(MockTiKvClient::new(cluster.clone(), codec.clone()));
   Rc::new(
     MariaDbEngine::try_from_backend(
       MockTiKvClient::new(cluster.clone(), codec.clone()),

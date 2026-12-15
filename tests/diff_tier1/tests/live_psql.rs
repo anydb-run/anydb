@@ -20,7 +20,7 @@ use std::{
   time::Duration,
 };
 
-use anydb::{AnyDbConfig, PgTenantAuth};
+use anydb::{AnyDbConfig, PgOrgAuth};
 use anydb_base::TimeoutBudget;
 use anydb_net::{Shutdown, TlsAcceptorSlot, TlsMode, TlsSource};
 use anydb_pg_net::{Listener, NetCfg};
@@ -302,16 +302,16 @@ async fn start_server(
 ) -> Result<(u16, Shutdown, test_support::MockInstance), TestError> {
   let (instance, cluster) = test_support::new_instance(AnyDbConfig::default()).await?;
   let engine = instance.engine_handle();
-  let tenant_id = engine
+  let org_id = engine
     .probe()
     .dir
     .borrow()
-    .tenant("anydb")
-    .ok_or("default tenant missing")?;
+    .org("anydb")
+    .ok_or("default org missing")?;
   let mut role = engine
-    .tenant_store()
+    .org_store()
     .map_err(|err| err.to_string())?
-    .get_role_by_name(tenant_id, EngineKind::Pg, "anydb", TimeoutBudget::empty())
+    .get_role_by_name(org_id, EngineKind::Pg, "anydb", TimeoutBudget::empty())
     .await?
     .ok_or("default role missing")?;
   let secret = ServerSecret::from_password(b"secret", b"anydb-salt", 4096)?;
@@ -334,8 +334,7 @@ async fn start_server(
   let addr = listener.tcp_addr()?;
   let stop = Shutdown::new();
   let server_stop = stop.clone();
-  let auth =
-    PgTenantAuth::new(Rc::clone(&engine), 0, Some("anydb")).map_err(|err| err.to_string())?;
+  let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some("anydb")).map_err(|err| err.to_string())?;
   let server = test_support::MockServer::new(
     server_cfg,
     auth,

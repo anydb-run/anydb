@@ -17,7 +17,7 @@
 //! [`RlsExpr::split_pushdown`] keeps them above the security barrier, so a
 //! division-by-zero in a user qualifier cannot observe a row the policy hides.
 //! The Mode A `_scope_id` predicate is leakproof and stays below `BYPASSRLS`,
-//! because bypassing row policies never crosses a tenant boundary.
+//! because bypassing row policies never crosses an org boundary.
 
 use core::result::Result as CoreResult;
 

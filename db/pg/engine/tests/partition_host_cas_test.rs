@@ -4,7 +4,7 @@
 mod support;
 use std::{error, rc::Rc};
 
-use anydb_base::{ColId, DatabaseId, SqlType, TenantId, TimeoutBudget};
+use anydb_base::{ColId, DatabaseId, OrgId, SqlType, TimeoutBudget};
 use anydb_catalog::{ColumnMeta, TableExtList};
 use anydb_kv_mock::MockTiKvClient;
 use anydb_partition::{
@@ -27,20 +27,20 @@ async fn new_session() -> Result<
   (
     Rc<EngineCtx<MockTiKvClient>>,
     EmbedSqlSession<MockTiKvClient>,
-    TenantId,
+    OrgId,
     DatabaseId,
   ),
   Box<dyn error::Error>,
 > {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-  let (tenant, database, role) = engine
+  let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", Default::default())
     .await?;
-  let tenant_id = tenant.tenant_id;
+  let org_id = org.org_id;
   let db_id = database.db_id;
-  let auth = auth_lookup(tenant, database, role).identity.clone();
+  let auth = auth_lookup(org, database, role).identity.clone();
   let session = EmbedSqlSession::new(Rc::clone(&engine), auth);
-  Ok((engine, session, tenant_id, db_id))
+  Ok((engine, session, org_id, db_id))
 }
 
 async fn run(
@@ -71,7 +71,7 @@ fn cell(out: &QueryOutcome, row: usize, col: usize) -> String {
 fn partition_host_rejects_stale_cas_missing_bound_and_preserves_reload() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (engine, mut session, tenant, db) = new_session().await?;
+    let (engine, mut session, org, db) = new_session().await?;
     run(
       &mut session,
       "CREATE TABLE prt (k int8) PARTITION BY RANGE (k)",
@@ -88,7 +88,7 @@ fn partition_host_rejects_stale_cas_missing_bound_and_preserves_reload() -> Test
       .probe()
       .dir
       .borrow()
-      .table(tenant, db, "prt")
+      .table(org, db, "prt")
       .ok_or("root missing")?
       .meta
       .clone();
@@ -96,7 +96,7 @@ fn partition_host_rejects_stale_cas_missing_bound_and_preserves_reload() -> Test
       .probe()
       .dir
       .borrow()
-      .table(tenant, db, "prt_p1")
+      .table(org, db, "prt_p1")
       .ok_or("p1 missing")?
       .meta
       .clone();
@@ -104,12 +104,12 @@ fn partition_host_rejects_stale_cas_missing_bound_and_preserves_reload() -> Test
       .probe()
       .dir
       .borrow()
-      .table(tenant, db, "prt_p2")
+      .table(org, db, "prt_p2")
       .ok_or("p2 missing")?
       .meta
       .clone();
 
-    let mut host = EmbedPartitionHost::new(&engine, tenant.get(), db.get(), root.table_id.get());
+    let mut host = EmbedPartitionHost::new(&engine, org.get(), db.get(), root.table_id.get());
 
     // 1. New child without explicit routing bound must be rejected (no silent Default fallback).
     let err = host
@@ -117,7 +117,7 @@ fn partition_host_rejects_stale_cas_missing_bound_and_preserves_reload() -> Test
         PartitionCatalogReq {
           path: &[1],
           state: PartitionState::Attached,
-          tenant_id: tenant.get(),
+          org_id: org.get(),
           db_id: db.get(),
           root_table_id: root.table_id.get(),
           schema_epoch: 1,
@@ -142,7 +142,7 @@ fn partition_host_rejects_stale_cas_missing_bound_and_preserves_reload() -> Test
         PartitionCatalogReq {
           path: &[0],
           state: PartitionState::PendingDetach { fence_ts: 77 },
-          tenant_id: tenant.get(),
+          org_id: org.get(),
           db_id: db.get(),
           root_table_id: root.table_id.get(),
           schema_epoch: 2,
@@ -177,7 +177,7 @@ fn partition_host_rejects_stale_cas_missing_bound_and_preserves_reload() -> Test
         PartitionCatalogReq {
           path: &[0],
           state: PartitionState::PendingDetach { fence_ts: 77 },
-          tenant_id: tenant.get(),
+          org_id: org.get(),
           db_id: db.get(),
           root_table_id: root.table_id.get(),
           schema_epoch: 1,
@@ -197,11 +197,11 @@ fn partition_host_rejects_stale_cas_missing_bound_and_preserves_reload() -> Test
       )
       .await?;
 
-    engine.mark_db_stale(tenant, db, 0, None);
+    engine.mark_db_stale(org, db, 0, None);
     engine
-      .ensure_db_loaded(tenant, db, TimeoutBudget::empty())
+      .ensure_db_loaded(org, db, TimeoutBudget::empty())
       .await?;
-    let mut host = EmbedPartitionHost::new(&engine, tenant.get(), db.get(), root.table_id.get());
+    let mut host = EmbedPartitionHost::new(&engine, org.get(), db.get(), root.table_id.get());
 
     // After reload, schema_epoch must still be 1 (expected 0 must fail with actual: 1).
     let err = host
@@ -209,7 +209,7 @@ fn partition_host_rejects_stale_cas_missing_bound_and_preserves_reload() -> Test
         PartitionCatalogReq {
           path: &[0],
           state: PartitionState::Attached,
-          tenant_id: tenant.get(),
+          org_id: org.get(),
           db_id: db.get(),
           root_table_id: root.table_id.get(),
           schema_epoch: 2,
@@ -252,7 +252,7 @@ fn partition_host_rejects_stale_cas_missing_bound_and_preserves_reload() -> Test
       .probe()
       .dir
       .borrow()
-      .table(tenant, db, "prt")
+      .table(org, db, "prt")
       .ok_or("root missing")?
       .meta
       .clone();
@@ -262,7 +262,7 @@ fn partition_host_rejects_stale_cas_missing_bound_and_preserves_reload() -> Test
       .kv
       .put_table_with_ext(
         &competing,
-        engine.db_epoch(tenant, db),
+        engine.db_epoch(org, db),
         &TableExtList::default(),
         TimeoutBudget::empty(),
       )
@@ -274,7 +274,7 @@ fn partition_host_rejects_stale_cas_missing_bound_and_preserves_reload() -> Test
         PartitionCatalogReq {
           path: &[0],
           state: PartitionState::Attached,
-          tenant_id: tenant.get(),
+          org_id: org.get(),
           db_id: db.get(),
           root_table_id: root.table_id.get(),
           schema_epoch: 2,
@@ -301,7 +301,7 @@ fn partition_host_rejects_stale_cas_missing_bound_and_preserves_reload() -> Test
 fn scan_window_and_paginated_default_partition_attach_validation() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (engine, mut session, tenant, db) = new_session().await?;
+    let (engine, mut session, org, db) = new_session().await?;
     run(
       &mut session,
       "CREATE TABLE pdef (k int8 PRIMARY KEY, v int8) PARTITION BY RANGE (k)",
@@ -340,7 +340,7 @@ fn scan_window_and_paginated_default_partition_attach_validation() -> TestResult
       .probe()
       .dir
       .borrow()
-      .table(tenant, db, "pdef")
+      .table(org, db, "pdef")
       .ok_or("root")?
       .meta
       .clone();
@@ -348,7 +348,7 @@ fn scan_window_and_paginated_default_partition_attach_validation() -> TestResult
       .probe()
       .dir
       .borrow()
-      .table(tenant, db, "pdef_1")
+      .table(org, db, "pdef_1")
       .ok_or("pdef_1")?
       .meta
       .clone();
@@ -356,11 +356,11 @@ fn scan_window_and_paginated_default_partition_attach_validation() -> TestResult
       .probe()
       .dir
       .borrow()
-      .table(tenant, db, "pdef_def")
+      .table(org, db, "pdef_def")
       .ok_or("pdef_def")?
       .meta
       .clone();
-    let host = EmbedPartitionHost::new(&engine, tenant.get(), db.get(), root.table_id.get());
+    let host = EmbedPartitionHost::new(&engine, org.get(), db.get(), root.table_id.get());
     let out_li = host
       .scan_window(
         vec![
@@ -410,7 +410,7 @@ fn scan_window_and_paginated_default_partition_attach_validation() -> TestResult
 fn move_host_cross_partition_update_rollback_and_typed_keys() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (engine, mut session, tenant, db) = new_session().await?;
+    let (engine, mut session, org, db) = new_session().await?;
     // 1. Multi-row cross-partition UPDATE + unique violation rollback + secondary index move.
     run(
       &mut session,
@@ -541,7 +541,7 @@ fn move_host_cross_partition_update_rollback_and_typed_keys() -> TestResult {
     let mut bad_meta = engine
       .probe().dir
       .borrow()
-      .table(tenant, db, "mv")
+      .table(org, db, "mv")
       .ok_or("mv missing")?
       .meta
       .clone();

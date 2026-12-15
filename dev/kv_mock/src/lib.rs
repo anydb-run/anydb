@@ -1,7 +1,7 @@
 //! Deterministic in-memory TiKV 9, PD, keyspace and CDC simulator.
 //!
 //! Multiple [`MockTiKvClient`] instances with different API v2 keyspaces can
-//! share one cluster, so multi-tenant isolation is exercised end to end. The
+//! share one cluster, so multi-org isolation is exercised end to end. The
 //! simulator keeps real MVCC versions, pessimistic locks, V2 safe points and a
 //! committed-change log for CDC.
 

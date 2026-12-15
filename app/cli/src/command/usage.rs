@@ -4,7 +4,7 @@ use std::io::Write;
 
 use clap_args::clap::ArgMatches;
 
-use super::{connect, query_and_write, subcommand, tenant_filter};
+use super::{connect, org_filter, query_and_write, subcommand};
 use crate::{
   cfg::{GlobalCfg, Target},
   error::{Error, Result},
@@ -32,10 +32,10 @@ async fn usage_cmd<W: Write>(
   client: &mut PgClient,
   out: &mut W,
 ) -> Result<()> {
-  let filter = tenant_filter(matches)?;
+  let filter = org_filter(matches)?;
   let sql = match kind {
-    "tenant" => {
-      format!("SELECT * FROM pg_stat_tenant_usage{filter} ORDER BY storage_byte_sec DESC")
+    "org" => {
+      format!("SELECT * FROM pg_stat_org_usage{filter} ORDER BY storage_byte_sec DESC")
     }
     "database" => {
       format!("SELECT * FROM pg_stat_database_usage{filter} ORDER BY storage_byte_sec DESC")

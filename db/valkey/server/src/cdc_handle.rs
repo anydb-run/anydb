@@ -6,11 +6,11 @@ use core::{
 };
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, EngineKind, TenantId, tso_physical_ms};
+use anydb_base::{DatabaseId, EngineKind, OrgId, tso_physical_ms};
 use anydb_catalog::{CancelAuth, CancelReason, CancelSignal, cancel_signal_prefix};
 use anydb_cdc::{CdcChange, WatchEvent, WatchKind};
 use anydb_kv::{GcPd, KvClient};
-use anydb_tenant::AclDocKind;
+use anydb_org::AclDocKind;
 use anydb_valkey_lua::{FunctionRegistry, ScriptStore};
 use anydb_valkey_store::ValkeyType;
 use ihash::HashMap;
@@ -18,7 +18,7 @@ use ihash::HashMap;
 use crate::{
   acl::{AclSyncState, advance_acl_user_change_tso},
   auth::ValkeyAuthPlane,
-  backend::{TenantLuaState, TiKvClient, ValkeyBackend},
+  backend::{OrgLuaState, TiKvClient, ValkeyBackend},
   cdc_consumer::PhysScope,
   error::Result,
   gc::ProductionGcPd,
@@ -38,13 +38,16 @@ use crate::{
 /// shared `Rc`, so applying a change reaches the exact sessions, subscribers
 /// and waiters the listener serves.
 #[derive(Clone)]
-pub struct ValkeyCdcHandle<B: KvClient + 'static = TiKvClient, P: GcPd + Clone + 'static = ProductionGcPd> {
+pub struct ValkeyCdcHandle<
+  B: KvClient + 'static = TiKvClient,
+  P: GcPd + Clone + 'static = ProductionGcPd,
+> {
   pub(crate) pubsub: Rc<RefCell<PubSubHub>>,
-  pub(crate) script_epoch: Rc<RefCell<HashMap<TenantId, u64>>>,
+  pub(crate) script_epoch: Rc<RefCell<HashMap<OrgId, u64>>>,
   pub(crate) watch: Rc<RefCell<WatchStore>>,
   pub(crate) active: Rc<ActiveSessionTable>,
   pub(crate) backend: Rc<ValkeyBackend<B, P>>,
-  pub(crate) lua: Rc<RefCell<HashMap<TenantId, TenantLuaState>>>,
+  pub(crate) lua: Rc<RefCell<HashMap<OrgId, OrgLuaState>>>,
   /// Consolidated ACL invalidation state shared with the listener.
   pub(crate) acl_sync: Rc<RefCell<AclSyncState>>,
   /// Authoritative ACL cache used to revalidate role members.
@@ -63,24 +66,24 @@ impl<B: KvClient + 'static, P: GcPd + Clone + 'static> ValkeyCdcHandle<B, P> {
     self.node_id
   }
 
-  /// Monotonic ACL resync baseline TSO of one tenant, when one exists.
+  /// Monotonic ACL resync baseline TSO of one org, when one exists.
   ///
   /// A parked session scanned before this TSO must never resume from its
   /// cached policy, because the reconnect gap may have hidden an ACL commit.
   #[must_use]
-  pub fn acl_resync_tso(&self, tenant_id: TenantId) -> Option<u64> {
-    self.acl_sync.borrow().resync_tso.get(&tenant_id).copied()
+  pub fn acl_resync_tso(&self, org_id: OrgId) -> Option<u64> {
+    self.acl_sync.borrow().resync_tso.get(&org_id).copied()
   }
 
   /// Physical scopes holding at least one blocked consumer on this core.
   #[inline]
   #[must_use]
-  pub fn blocked_scope_li(&self) -> Vec<(TenantId, PhysScope)> {
+  pub fn blocked_scope_li(&self) -> Vec<(OrgId, PhysScope)> {
     self
       .backend
       .blocked_scope_li()
       .into_iter()
-      .map(|(tenant_id, phys_db)| (tenant_id, PhysScope::new(phys_db)))
+      .map(|(org_id, phys_db)| (org_id, PhysScope::new(phys_db)))
       .collect()
   }
 
@@ -89,10 +92,10 @@ impl<B: KvClient + 'static, P: GcPd + Clone + 'static> ValkeyCdcHandle<B, P> {
   /// A metadata feed opened after a waiter parked may start at a TSO newer
   /// than the commit the waiter missed, so one explicit wake after the feed
   /// opens closes that window.
-  pub fn wake_scope(&self, tenant_id: TenantId, scope: PhysScope) -> usize {
+  pub fn wake_scope(&self, org_id: OrgId, scope: PhysScope) -> usize {
     self
       .backend
-      .get_cached_queue_phys(tenant_id, scope.phys_db())
+      .get_cached_queue_phys(org_id, scope.phys_db())
       .map_or(0, |queue| queue.wake_all_blocked())
   }
 
@@ -101,7 +104,7 @@ impl<B: KvClient + 'static, P: GcPd + Clone + 'static> ValkeyCdcHandle<B, P> {
   /// A reconnect may have skipped rows the feed could not deliver, so the next
   /// access reloads the function registry, script cache and ACL documents from
   /// the control plane instead of trusting the cached epoch. The ACL generation
-  /// bumps for every loaded tenant, including pure key-value/ACL tenants that
+  /// bumps for every loaded org, including pure key-value/ACL orgs that
   /// never executed a script.
   pub fn mark_resync(&self) {
     // A skipped map row would leave every cached physical binding stale, so
@@ -117,7 +120,7 @@ impl<B: KvClient + 'static, P: GcPd + Clone + 'static> ValkeyCdcHandle<B, P> {
     // Watched-key stamps built before the reconnect may describe a physical
     // range that no longer exists, so every open transaction must abort.
     self.watch.borrow_mut().clear();
-    // A reconnect may have skipped a tenant or credential commit, so no
+    // A reconnect may have skipped an org or credential commit, so no
     // cached snapshot is trusted again and the next login reloads it.
     self.auth.plane().clear();
     let mut sync = self.acl_sync.borrow_mut();
@@ -132,7 +135,7 @@ impl<B: KvClient + 'static, P: GcPd + Clone + 'static> ValkeyCdcHandle<B, P> {
     let Some(key) = event.key() else {
       return Ok(0);
     };
-    let Some((tenant_id, phys_db)) = user_key_scope(key) else {
+    let Some((org_id, phys_db)) = user_key_scope(key) else {
       return Ok(0);
     };
     let Some(logical) = cdc_logical_key(key) else {
@@ -145,8 +148,8 @@ impl<B: KvClient + 'static, P: GcPd + Clone + 'static> ValkeyCdcHandle<B, P> {
     self
       .watch
       .borrow_mut()
-      .touch_event(tenant_id, phys_db, logical);
-    let Some(queue) = self.backend.get_cached_queue_phys(tenant_id, phys_db) else {
+      .touch_event(org_id, phys_db, logical);
+    let Some(queue) = self.backend.get_cached_queue_phys(org_id, phys_db) else {
       return Ok(0);
     };
     if queue.blocked_cnt() == 0 {
@@ -166,45 +169,44 @@ impl<B: KvClient + 'static, P: GcPd + Clone + 'static> ValkeyCdcHandle<B, P> {
   /// A catalog `SYS_CANCEL_SIGNAL` row addressed to this node carries a
   /// cross-node `CLIENT KILL`; a `SYS_VALKEY_PUBSUB` row carries a peer
   /// publication; a `SYS_VALKEY_FUNC` or epoch-key `SYS_VALKEY_SCRIPT` row
-  /// invalidates exactly one tenant's registry; a metadata row change wakes the
+  /// invalidates exactly one org's registry; a metadata row change wakes the
   /// blocked queues with the kind implied by its persisted container type.
   pub fn apply_cdc_change(&self, change: &CdcChange) -> Result<usize> {
     let key = change.key.as_slice();
-    if let Some((tenant_id, engine, kind, name)) = anydb_tenant::parse_acl_doc_key(key)
+    if let Some((org_id, engine, kind, name)) = anydb_org::parse_acl_doc_key(key)
       && engine == EngineKind::Valkey
     {
       {
         let mut sync = self.acl_sync.borrow_mut();
-        sync.dirty.insert(tenant_id);
-        let slot = sync.change_tso.entry(tenant_id).or_insert(0);
+        sync.dirty.insert(org_id);
+        let slot = sync.change_tso.entry(org_id).or_insert(0);
         *slot = (*slot).max(change.commit_ts.get());
       }
       match AclDocKind::from_u8(kind) {
         Some(AclDocKind::User) => {
           advance_acl_user_change_tso(
             &mut self.acl_sync.borrow_mut().user_change_tso,
-            tenant_id,
+            org_id,
             name,
             change.commit_ts.get(),
           );
-          let _killed =
-            self
-              .active
-              .kill_stale_user_in_tenant(tenant_id, name, change.commit_ts, None);
+          let _killed = self
+            .active
+            .kill_stale_user_in_org(org_id, name, change.commit_ts, None);
         }
         Some(AclDocKind::Role) => {
-          if let Some(tenant_name) = self.auth.tenant_name_of(tenant_id) {
-            for user in self.auth.user_name_li_with_role(&tenant_name, name) {
+          if let Some(org_name) = self.auth.org_name_of(org_id) {
+            for user in self.auth.user_name_li_with_role(&org_name, name) {
               advance_acl_user_change_tso(
                 &mut self.acl_sync.borrow_mut().user_change_tso,
-                tenant_id,
+                org_id,
                 &user,
                 change.commit_ts.get(),
               );
               let _killed =
                 self
                   .active
-                  .kill_stale_user_in_tenant(tenant_id, &user, change.commit_ts, None);
+                  .kill_stale_user_in_org(org_id, &user, change.commit_ts, None);
             }
           }
         }
@@ -213,22 +215,22 @@ impl<B: KvClient + 'static, P: GcPd + Clone + 'static> ValkeyCdcHandle<B, P> {
       return Ok(1);
     }
     if key.starts_with(anydb_valkey_store::SYS_VALKEY_DB_MAP) {
-      let Some((tenant_id, logical_db_id)) = anydb_valkey_store::parse_db_map_key(key) else {
+      let Some((org_id, logical_db_id)) = anydb_valkey_store::parse_db_map_key(key) else {
         return Ok(0);
       };
       // A rotation moved the whole logical database onto another physical
       // range. Every cached engine and `WATCH` snapshot of this core must be
       // dropped before the next command can read the old range.
       let db_id = DatabaseId::new(logical_db_id);
-      self.backend.invalidate_db(tenant_id, db_id);
-      self.watch.borrow_mut().touch_db(tenant_id, db_id);
+      self.backend.invalidate_db(org_id, db_id);
+      self.watch.borrow_mut().touch_db(org_id, db_id);
       return Ok(1);
     }
     if key.starts_with(&cancel_signal_prefix(self.node_id)) {
       let Some(value) = change.value.as_deref() else {
         return Ok(0);
       };
-      let Ok((tenant_id, client_id)) = decode_cancel_signal_tail(self.node_id, key) else {
+      let Ok((org_id, client_id)) = decode_cancel_signal_tail(self.node_id, key) else {
         return Ok(0);
       };
       if client_core_id(client_id) != self.core_id {
@@ -245,15 +247,13 @@ impl<B: KvClient + 'static, P: GcPd + Clone + 'static> ValkeyCdcHandle<B, P> {
       {
         return Ok(0);
       }
-      return Ok(usize::from(
-        self.active.kill_by_id(tenant_id, client_id) > 0,
-      ));
+      return Ok(usize::from(self.active.kill_by_id(org_id, client_id) > 0));
     }
     if key.starts_with(&cancel_signal_prefix(BROADCAST_NODE_ID)) {
       let Some(value) = change.value.as_deref() else {
         return Ok(0);
       };
-      let Ok((tenant_id, skip_client_id, raw_user)) = decode_user_kill_signal_tail(key) else {
+      let Ok((org_id, skip_client_id, raw_user)) = decode_user_kill_signal_tail(key) else {
         return Ok(0);
       };
       let Ok(signal) = CancelSignal::decode(value) else {
@@ -273,7 +273,7 @@ impl<B: KvClient + 'static, P: GcPd + Clone + 'static> ValkeyCdcHandle<B, P> {
       return Ok(usize::from(
         self
           .active
-          .kill_user_once(signal.origin_id.get(), tenant_id, user, skip)
+          .kill_user_once(signal.origin_id.get(), org_id, user, skip)
           > 0,
       ));
     }
@@ -281,7 +281,7 @@ impl<B: KvClient + 'static, P: GcPd + Clone + 'static> ValkeyCdcHandle<B, P> {
       let Some(value) = change.value.as_deref() else {
         return Ok(0);
       };
-      let Ok((tenant_id, is_shard, channel)) = pubsub_row_parts(key) else {
+      let Ok((org_id, is_shard, channel)) = pubsub_row_parts(key) else {
         return Ok(0);
       };
       let Ok((origin_node, origin_core, payload)) = decode_pubsub_value(value) else {
@@ -300,25 +300,25 @@ impl<B: KvClient + 'static, P: GcPd + Clone + 'static> ValkeyCdcHandle<B, P> {
         self
           .pubsub
           .borrow_mut()
-          .deliver_local(tenant_id, is_shard, &channel, payload),
+          .deliver_local(org_id, is_shard, &channel, payload),
       );
     }
-    if let Some(tenant_id) =
-      anydb_valkey_store::system_key_tenant(anydb_valkey_store::SYS_VALKEY_FUNC, key)
+    if let Some(org_id) =
+      anydb_valkey_store::system_key_org(anydb_valkey_store::SYS_VALKEY_FUNC, key)
     {
-      if let Some(state) = self.lua.borrow_mut().get_mut(&tenant_id) {
+      if let Some(state) = self.lua.borrow_mut().get_mut(&org_id) {
         state.registry = Rc::new(FunctionRegistry::new());
         state.func_epoch = 0;
         state.last_sync_ms = 0;
       }
       return Ok(1);
     }
-    if let Some(tenant_id) =
-      anydb_valkey_store::system_key_tenant(anydb_valkey_store::SYS_VALKEY_SCRIPT, key)
+    if let Some(org_id) =
+      anydb_valkey_store::system_key_org(anydb_valkey_store::SYS_VALKEY_SCRIPT, key)
     {
       // Only the flush epoch row invalidates the cache; a `SCRIPT LOAD` row
-      // must not self-clear, and another tenant must never be touched.
-      if key != script_epoch_key(tenant_id).as_slice() {
+      // must not self-clear, and another org must never be touched.
+      if key != script_epoch_key(org_id).as_slice() {
         return Ok(0);
       }
       let mut map = self.script_epoch.borrow_mut();
@@ -330,13 +330,13 @@ impl<B: KvClient + 'static, P: GcPd + Clone + 'static> ValkeyCdcHandle<B, P> {
       };
       // A delayed event may carry an older flush epoch. Accepting it would
       // clear a cache that a newer local or peer flush already refreshed.
-      let slot = map.entry(tenant_id).or_insert(0);
+      let slot = map.entry(org_id).or_insert(0);
       if epoch <= *slot {
         return Ok(1);
       }
       *slot = epoch;
       drop(map);
-      if let Some(state) = self.lua.borrow_mut().get_mut(&tenant_id) {
+      if let Some(state) = self.lua.borrow_mut().get_mut(&org_id) {
         state.script_store = Rc::new(ScriptStore::new());
       }
       return Ok(1);
@@ -344,7 +344,7 @@ impl<B: KvClient + 'static, P: GcPd + Clone + 'static> ValkeyCdcHandle<B, P> {
     let Some(value) = change.value.as_deref() else {
       return Ok(0);
     };
-    // One physical-row parse yields the tenant, database and logical key all at
+    // One physical-row parse yields the org, database and logical key all at
     // once, so the watch bump and the blocked-queue lookup never re-decode.
     let Some(meta) = anydb_valkey_store::parse_meta_key(key) else {
       return Ok(0);
@@ -352,7 +352,7 @@ impl<B: KvClient + 'static, P: GcPd + Clone + 'static> ValkeyCdcHandle<B, P> {
     self
       .watch
       .borrow_mut()
-      .touch_event(meta.tenant_id, meta.phys_db, meta.key);
+      .touch_event(meta.org_id, meta.phys_db, meta.key);
     let Ok(decoded) = anydb_valkey_store::decode_meta(value) else {
       return Ok(0);
     };
@@ -363,7 +363,7 @@ impl<B: KvClient + 'static, P: GcPd + Clone + 'static> ValkeyCdcHandle<B, P> {
     };
     let Some(queue) = self
       .backend
-      .get_cached_queue_phys(meta.tenant_id, meta.phys_db)
+      .get_cached_queue_phys(meta.org_id, meta.phys_db)
     else {
       return Ok(0);
     };

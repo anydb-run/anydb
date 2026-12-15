@@ -8,7 +8,7 @@
 
 use core::mem::take;
 
-use anydb_base::{DatabaseId, TenantId, cpu};
+use anydb_base::{DatabaseId, OrgId, cpu};
 use anydb_kv::{GcPd, KvClient};
 use anydb_valkey_proto::{
   CmdArg, CmdArgLi, CoreCmd, Error as ProtoError, RespVersion, SelectDb, put_array_len,
@@ -198,29 +198,26 @@ impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServ
     }
     // `dispatch_command` evaluated the full ACL of this `WATCH` invocation
     // before it reached this handler.
-    let tenant_id = session
+    let org_id = session
       .identity
       .as_ref()
-      .map_or(TenantId::new(0), |identity| identity.tenant_id);
+      .map_or(OrgId::new(0), |identity| identity.org_id);
     let owned_li: Vec<Vec<u8>> = key_li.iter().map(|key| key.as_bytes().to_vec()).collect();
     // Prime the physical map before the snapshot so the observed versions come
     // from the same physical database a later `EXEC` will read. The reserved
-    // system tenant owns no data keyspace and has no map row to resolve.
-    let entry = if tenant_id.get() != 0 {
-      self
-        .backend
-        .ensure_db(tenant_id, session.db_id, false)
-        .await?
+    // system org owns no data keyspace and has no map row to resolve.
+    let entry = if org_id.get() != 0 {
+      self.backend.ensure_db(org_id, session.db_id, false).await?
     } else {
       DbMapEntry::identity(session.db_id.get())
     };
     let version_li = self
-      .load_key_version_li(tenant_id, session.db_id, &owned_li)
+      .load_key_version_li(org_id, session.db_id, &owned_li)
       .await?;
     for (key, version) in owned_li.iter().zip(version_li) {
       session
         .txn
-        .watch(tenant_id, session.db_id, key, version, entry);
+        .watch(org_id, session.db_id, key, version, entry);
     }
     put_ok(out)?;
     Ok(SessionControl::Continue)

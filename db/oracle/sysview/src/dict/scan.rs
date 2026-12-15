@@ -19,7 +19,7 @@ use crate::{
 pub struct DictScan<'a> {
   /// Shared catalog snapshot, never copied per query.
   pub cat: &'a DictCatalog,
-  /// Caller whose tenant, database and privileges clamp every row.
+  /// Caller whose org, database and privileges clamp every row.
   pub session: &'a DictSession,
 }
 

@@ -133,7 +133,7 @@ fn resolve_keyspace_layout_resolves_slot_and_rejects_missing_when_disabled() -> 
   let rt = MockRuntime::new().map_err(|_| KvError::RegionError("runtime init failed"))?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let layout = KeyspaceLayout::new("tenant_a")?;
+    let layout = KeyspaceLayout::new("org_a")?;
     let slot_li = [
       KeyspaceSlot::Sys,
       KeyspaceSlot::Engine(EngineKind::Pg),
@@ -148,11 +148,11 @@ fn resolve_keyspace_layout_resolves_slot_and_rejects_missing_when_disabled() -> 
     let resolved_li = cluster.resolve_layout(&layout, &slot_li, true).await?;
     assert_eq!(resolved_li.len(), 3);
     assert_eq!(resolved_li[0].0, KeyspaceSlot::Sys);
-    assert_eq!(resolved_li[0].1.name(), "tenant_a_sys");
+    assert_eq!(resolved_li[0].1.name(), "org_a_sys");
     assert_eq!(resolved_li[1].0, KeyspaceSlot::Engine(EngineKind::Pg));
-    assert_eq!(resolved_li[1].1.name(), "tenant_a_pg");
+    assert_eq!(resolved_li[1].1.name(), "org_a_pg");
     assert_eq!(resolved_li[2].0, KeyspaceSlot::Engine(EngineKind::Valkey));
-    assert_eq!(resolved_li[2].1.name(), "tenant_a_valkey");
+    assert_eq!(resolved_li[2].1.name(), "org_a_valkey");
 
     // Re-resolving with auto_create = false now succeeds and matches IDs.
     let reloaded_li = resolve_keyspace_layout(&cluster, &layout, &slot_li, false).await?;

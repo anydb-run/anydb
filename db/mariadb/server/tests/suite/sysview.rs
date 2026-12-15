@@ -11,14 +11,14 @@ use crate::support::{
 };
 
 /// Builds one login option.
-fn opt(user: &'static str, tenant: &'static str, db: &'static str) -> LoginOpt<'static> {
+fn opt(user: &'static str, org: &'static str, db: &'static str) -> LoginOpt<'static> {
   LoginOpt {
     user,
     db,
     password: PASSWORD,
     claim: None,
     claim_name: None,
-    tenant_attr: Some(tenant),
+    org_attr: Some(org),
     is_tls: false,
   }
 }
@@ -265,7 +265,7 @@ async fn session_variables_answer_and_accept_assignment() {
 }
 
 #[hio::test]
-async fn information_schema_queries_see_the_tenant_catalog() {
+async fn information_schema_queries_see_the_org_catalog() {
   let (server, mut client) = spawn_alice().await;
   client
     .query("CREATE TABLE users (id INT PRIMARY KEY, name VARCHAR(20), UNIQUE KEY uniq_name (name))")
@@ -405,7 +405,7 @@ async fn information_schema_queries_see_the_tenant_catalog() {
   assert_eq!(
     first_col(
       client
-        .query("SELECT tenant_id FROM information_schema.anydb_database_usage")
+        .query("SELECT org_id FROM information_schema.anydb_database_usage")
         .await
         .expect("usage")
     )
@@ -436,7 +436,7 @@ async fn every_virtual_relation_renders_its_columns() {
 }
 
 #[hio::test]
-async fn grants_require_admin_and_stay_inside_one_tenant() {
+async fn grants_require_admin_and_stay_inside_one_org() {
   let (server, mut client) = spawn_alice().await;
   assert_eq!(
     errno(
@@ -457,7 +457,7 @@ async fn grants_require_admin_and_stay_inside_one_tenant() {
     "acme",
     "alice",
     7,
-    RoleScope::TenantAdmin,
+    RoleScope::OrgAdmin,
   ));
   auth.install_snapshot(snapshot_for(
     &identity,
@@ -552,23 +552,23 @@ async fn grants_require_admin_and_stay_inside_one_tenant() {
     Some(1141)
   );
 
-  let mut tenant = Client::dial(server.addr).await.expect("dial tenant");
-  tenant
+  let mut org = Client::dial(server.addr).await.expect("dial org");
+  org
     .login(&identity, &opt("bob", "beta", "betadb"))
     .await
-    .expect("login tenant");
+    .expect("login org");
   assert_eq!(
     errno(
-      &tenant
+      &org
         .query("SHOW GRANTS FOR 'shared'@'%'")
         .await
-        .expect("cross tenant grants")
+        .expect("cross org grants")
     ),
     Some(1142)
   );
   assert_eq!(
     first_col(
-      tenant
+      org
         .query("SELECT user FROM mysql.user")
         .await
         .expect("users")
@@ -577,7 +577,7 @@ async fn grants_require_admin_and_stay_inside_one_tenant() {
   );
   assert_eq!(
     errno(
-      &tenant
+      &org
         .query("CREATE USER 'mallory'@'%'")
         .await
         .expect("create user")

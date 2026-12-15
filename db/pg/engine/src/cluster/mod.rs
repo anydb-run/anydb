@@ -15,7 +15,7 @@ use core::{future::Future, marker::PhantomData, slice::from_ref};
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{
-  DatabaseId, EngineKind, LeaseOwnerId, NodeId, TenantId, TimeoutBudget, Tso, now_ms, strinc,
+  DatabaseId, EngineKind, LeaseOwnerId, NodeId, OrgId, TimeoutBudget, Tso, now_ms, strinc,
   tso_physical_ms,
 };
 use anydb_catalog::{
@@ -94,8 +94,8 @@ pub struct ClusterViewState {
 /// One local backend registered in the activity view.
 #[derive(Debug, Clone)]
 pub struct SessionActivity {
-  /// Tenant owning the backend.
-  pub tenant_id: TenantId,
+  /// Org owning the backend.
+  pub org_id: OrgId,
   /// Database owning the backend.
   pub db_id: DatabaseId,
   /// Database OID visible in `pg_stat_activity`.
@@ -277,14 +277,14 @@ impl<B: KvClient> EngineCtx<B> {
       .await?;
     let mut slot_li = Vec::with_capacity(pair_li.len());
     for (key, raw) in pair_li {
-      let Some((tenant_id, db_id, _)) = parse_repl_slot_key(&key) else {
+      let Some((org_id, db_id, _)) = parse_repl_slot_key(&key) else {
         continue;
       };
       let Ok(slot) = SlotState::decode(&raw) else {
         continue;
       };
       if slot.is_live(now_ms) {
-        slot_li.push((tenant_id, db_id, slot));
+        slot_li.push((org_id, db_id, slot));
       }
     }
     *self.cluster.cluster_view.borrow_mut() = ClusterViewState {
@@ -294,30 +294,30 @@ impl<B: KvClient> EngineCtx<B> {
     Ok(())
   }
 
-  /// Business activity rows visible to `(tenant, db)`.
+  /// Business activity rows visible to `(org, db)`.
   ///
-  /// Only real backend sessions belong to a tenant scope; cluster compute-node
-  /// rows are not tenant data and are deliberately excluded, so a caller can
+  /// Only real backend sessions belong to an org scope; cluster compute-node
+  /// rows are not org data and are deliberately excluded, so a caller can
   /// never treat a node broadcast pid as one of its own backends. The ACL-aware
   /// system view uses [`Self::cluster_activity_all_li`] instead.
-  pub fn cluster_activity_li(&self, tenant: TenantId, db: DatabaseId) -> Vec<ActivityMeta> {
-    self.activity_scope_li(Some((tenant, db)))
+  pub fn cluster_activity_li(&self, org: OrgId, db: DatabaseId) -> Vec<ActivityMeta> {
+    self.activity_scope_li(Some((org, db)))
   }
 
   /// Activity rows of every scope, filtered later by the session clamp.
   ///
-  /// Node rows carry the reserved system scope `(TenantId(0), DatabaseId(0))`
+  /// Node rows carry the reserved system scope `(OrgId(0), DatabaseId(0))`
   /// so the view's `admits` rule decides their visibility exactly as it does
   /// for local backends.
   pub fn cluster_activity_all_li(&self) -> Vec<ActivityMeta> {
     self.activity_scope_li(None)
   }
 
-  /// Collects activity rows under an optional exact `(tenant, db)` scope.
+  /// Collects activity rows under an optional exact `(org, db)` scope.
   ///
   /// Node rows only appear in the unscoped cluster-wide view; a scoped caller
-  /// receives its own business sessions and nothing that is not tenant data.
-  fn activity_scope_li(&self, scope: Option<(TenantId, DatabaseId)>) -> Vec<ActivityMeta> {
+  /// receives its own business sessions and nothing that is not org data.
+  fn activity_scope_li(&self, scope: Option<(OrgId, DatabaseId)>) -> Vec<ActivityMeta> {
     let mut row_li: Vec<ActivityMeta> = Vec::new();
     if scope.is_none() {
       row_li.extend(
@@ -327,20 +327,19 @@ impl<B: KvClient> EngineCtx<B> {
           .borrow()
           .node_lease_li
           .iter()
-          .map(|lease| node_activity(lease, TenantId::new(0), DatabaseId::new(0))),
+          .map(|lease| node_activity(lease, OrgId::new(0), DatabaseId::new(0))),
       );
     }
-    // Parked wire sessions keep their pid, tenant and quota, so they must stay
+    // Parked wire sessions keep their pid, org and quota, so they must stay
     // visible even though their executor was dehydrated.
-    for (pid, tenant_id, db_id) in self.parked_session_li() {
-      if scope.is_none_or(|(tenant, db)| tenant_id == tenant && db_id == db) {
-        row_li.push(parked_activity(pid, tenant_id, db_id));
+    for (pid, org_id, db_id) in self.parked_session_li() {
+      if scope.is_none_or(|(org, db)| org_id == org && db_id == db) {
+        row_li.push(parked_activity(pid, org_id, db_id));
       }
     }
     let reg = self.cluster.activity_map.borrow();
     for (pid, activity) in reg.iter() {
-      let visible =
-        scope.is_none_or(|(tenant, db)| activity.tenant_id == tenant && activity.db_id == db);
+      let visible = scope.is_none_or(|(org, db)| activity.org_id == org && activity.db_id == db);
       if visible {
         row_li.push(local_activity(*pid, activity));
       }
@@ -356,7 +355,7 @@ impl<B: KvClient> EngineCtx<B> {
       .borrow()
       .slot_li
       .iter()
-      .map(|(tenant_id, _, slot)| replication_row(*tenant_id, slot))
+      .map(|(org_id, _, slot)| replication_row(*org_id, slot))
       .collect()
   }
 
@@ -546,11 +545,11 @@ impl<B: KvClient> EngineCtx<B> {
 /// One `pg_stat_activity` row per live compute node.
 ///
 /// Node rows are cluster-wide, so they are rendered in the scope that asks for
-/// them instead of whichever tenant happened to refresh the view first.
-fn node_activity(lease: &NodeLease, tenant: TenantId, db: DatabaseId) -> ActivityMeta {
+/// them instead of whichever org happened to refresh the view first.
+fn node_activity(lease: &NodeLease, org: OrgId, db: DatabaseId) -> ActivityMeta {
   let pid = node_pid_of(lease.node_id);
   ActivityMeta {
-    tenant_id: tenant,
+    org_id: org,
     db_id: db,
     datid: 0,
     datname: String::new(),
@@ -581,9 +580,9 @@ fn node_activity(lease: &NodeLease, tenant: TenantId, db: DatabaseId) -> Activit
 }
 
 /// One `pg_stat_activity` row for a dehydrated wire backend.
-fn parked_activity(pid: u32, tenant_id: TenantId, db_id: DatabaseId) -> ActivityMeta {
+fn parked_activity(pid: u32, org_id: OrgId, db_id: DatabaseId) -> ActivityMeta {
   ActivityMeta {
-    tenant_id,
+    org_id,
     db_id,
     // The OID view is a display field; saturating the raw identifier keeps the
     // conversion exact for every representable `u32` without a lossy fallback.
@@ -615,7 +614,7 @@ fn parked_activity(pid: u32, tenant_id: TenantId, db_id: DatabaseId) -> Activity
 /// One `pg_stat_activity` row for a local backend.
 fn local_activity(pid: u32, activity: &SessionActivity) -> ActivityMeta {
   ActivityMeta {
-    tenant_id: activity.tenant_id,
+    org_id: activity.org_id,
     db_id: activity.db_id,
     datid: activity.datid,
     datname: activity.datname.clone(),
@@ -645,9 +644,9 @@ fn local_activity(pid: u32, activity: &SessionActivity) -> ActivityMeta {
 }
 
 /// One `pg_stat_replication` row per live slot lease.
-fn replication_row(tenant_id: u64, slot: &SlotState) -> ReplicationMeta {
+fn replication_row(org_id: u64, slot: &SlotState) -> ReplicationMeta {
   ReplicationMeta {
-    tenant_id: TenantId::new(tenant_id),
+    org_id: OrgId::new(org_id),
     pid: i32::try_from(slot.slot_id & 0x7fff_ffff)
       .unwrap_or(i32::MAX)
       .max(1),
@@ -673,17 +672,17 @@ fn replication_row(tenant_id: u64, slot: &SlotState) -> ReplicationMeta {
   }
 }
 
-/// Parses one `SYS_REPL_SLOT` key into `(tenant, database, slot)`.
+/// Parses one `SYS_REPL_SLOT` key into `(org, database, slot)`.
 fn parse_repl_slot_key(key: &[u8]) -> Option<(u64, u64, u64)> {
   let prefix = table_prefix_with(SYS_REPL_SLOT, 0);
   let tail = key.strip_prefix(prefix.as_slice())?;
   if tail.len() != 24 {
     return None;
   }
-  let tenant = u64::from_be_bytes(tail.get(..8)?.try_into().ok()?);
+  let org = u64::from_be_bytes(tail.get(..8)?.try_into().ok()?);
   let db = u64::from_be_bytes(tail.get(8..16)?.try_into().ok()?);
   let slot = u64::from_be_bytes(tail.get(16..24)?.try_into().ok()?);
-  Some((tenant, db, slot))
+  Some((org, db, slot))
 }
 
 /// Node-level cluster hook assembled from the embedded engine.

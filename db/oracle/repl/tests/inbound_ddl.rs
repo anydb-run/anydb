@@ -12,7 +12,7 @@ use anydb_store::{SqlTxn, SqlTxnCfg};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
-const TENANT: u64 = 1;
+const ORG: u64 = 1;
 const DB: u64 = 2;
 const ROW_KEY: &[u8] = b"row-1";
 const AUDIT_KEY: &[u8] = b"ddl-audit";
@@ -91,7 +91,7 @@ fn source_with_hook(
 ) -> OracleReplSource<MockTiKvClient, RecordingDdl> {
   OracleReplSource::with_ddl_hook(
     client(cluster),
-    TENANT,
+    ORG,
     DB,
     INBOUND_SLOT_ID,
     OracleScn::ZERO,
@@ -100,7 +100,7 @@ fn source_with_hook(
 }
 
 fn mixed_batch(scn: u64) -> OracleChangeBatch {
-  let mut batch = OracleChangeBatch::new(TENANT, DB, OracleScn::new(scn));
+  let mut batch = OracleChangeBatch::new(ORG, DB, OracleScn::new(scn));
   batch.push(OracleChange::ddl(
     "CREATE TABLE HR.EMP (ID NUMBER)",
     Tso::new(scn - 5),
@@ -202,7 +202,7 @@ fn ddl_hook_failure_rolls_back_rows_and_checkpoint() -> Result<(), Box<dyn StdEr
 }
 
 #[test]
-fn foreign_tenant_batch_is_rejected_before_the_ddl_hook() -> Result<(), Box<dyn StdError>> {
+fn foreign_org_batch_is_rejected_before_the_ddl_hook() -> Result<(), Box<dyn StdError>> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -210,7 +210,7 @@ fn foreign_tenant_batch_is_rejected_before_the_ddl_hook() -> Result<(), Box<dyn 
     let abort = abort_source.token();
     let mut applier = source_with_hook(&cluster, RecordingDdl::new(false));
     let mut batch = mixed_batch(45);
-    batch.tenant_id = TENANT + 1;
+    batch.org_id = ORG + 1;
 
     assert!(applier.apply_batch(&batch, &abort).await.is_err());
     assert!(applier.ddl_hook().calls.is_empty());
@@ -230,7 +230,7 @@ fn empty_ddl_text_fails_before_the_transaction() -> Result<(), Box<dyn StdError>
     let abort_source = AbortSource::new();
     let abort = abort_source.token();
     let mut applier = source_with_hook(&cluster, RecordingDdl::new(false));
-    let mut batch = OracleChangeBatch::new(TENANT, DB, OracleScn::new(30));
+    let mut batch = OracleChangeBatch::new(ORG, DB, OracleScn::new(30));
     batch.push(OracleChange::insert(
       ROW_KEY.to_vec(),
       b"alpha".to_vec(),
@@ -255,16 +255,11 @@ fn default_hook_rejects_ddl_without_writes() -> Result<(), Box<dyn StdError>> {
     let cluster = MockCluster::new();
     let abort_source = AbortSource::new();
     let abort = abort_source.token();
-    let mut applier = OracleReplSource::new(
-      client(&cluster),
-      TENANT,
-      DB,
-      INBOUND_SLOT_ID,
-      OracleScn::ZERO,
-    );
+    let mut applier =
+      OracleReplSource::new(client(&cluster), ORG, DB, INBOUND_SLOT_ID, OracleScn::ZERO);
     assert_eq!(source_tag().get(), 3);
 
-    let mut batch = OracleChangeBatch::new(TENANT, DB, OracleScn::new(20));
+    let mut batch = OracleChangeBatch::new(ORG, DB, OracleScn::new(20));
     batch.push(OracleChange::insert(
       ROW_KEY.to_vec(),
       b"alpha".to_vec(),
@@ -296,7 +291,7 @@ fn ddl_above_the_batch_scn_is_rejected() -> Result<(), Box<dyn StdError>> {
     let abort_source = AbortSource::new();
     let abort = abort_source.token();
     let mut applier = source_with_hook(&cluster, RecordingDdl::new(false));
-    let mut batch = OracleChangeBatch::new(TENANT, DB, OracleScn::new(40));
+    let mut batch = OracleChangeBatch::new(ORG, DB, OracleScn::new(40));
     batch.push(OracleChange::ddl(
       "CREATE TABLE T (ID NUMBER)",
       Tso::new(41),
