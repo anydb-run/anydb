@@ -684,7 +684,10 @@ fn lost_commit_reply_verifies_primary_and_reads_back() -> TestResult {
               let value = map.get(&call.key);
               BatchResp {
                 cmd: Some(batch_resp::Cmd::Get(GetResponse {
-                  value: value.cloned().unwrap_or_default(),
+                  value: match value {
+                    Some(value) => value.clone(),
+                    None => Vec::new(),
+                  },
                   not_found: value.is_none(),
                   ..GetResponse::default()
                 })),

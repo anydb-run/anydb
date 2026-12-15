@@ -187,7 +187,7 @@ impl Harness {
   pub fn cache_has(&self, key_li: &[Vec<u8>]) -> bool {
     let cache = self.client.cache().borrow();
     key_li.iter().enumerate().all(|(idx, key)| {
-      let region_id = u64::try_from(idx + 1).unwrap_or(1);
+      let region_id = (idx + 1) as u64;
       cache
         .by_id(region_id)
         .is_some_and(|meta| meta.contains(&self.codec.pack_key(key)))
@@ -208,8 +208,9 @@ impl Harness {
 
   /// Stops the mock peers and bootstrap channel.
   pub async fn shutdown(self) {
-    let _ = self.boot_stop.send(());
-    let _ = self.boot_task.await;
+    // Shutdown is best-effort; the peer or bootstrap task may already be gone.
+    let _stop_sent = self.boot_stop.send(());
+    let _task_joined = self.boot_task.await;
     self.pd.shutdown().await;
     self.store.shutdown().await;
   }

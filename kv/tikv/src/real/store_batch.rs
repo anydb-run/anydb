@@ -453,7 +453,10 @@ impl TiKvClient {
     state.attempt.set(attempt.saturating_add(1));
     *state.remaining.borrow_mut() = next_remaining_li;
     let class = retry_class.unwrap_or(RetryClass::ServerIsBusy { backoff_ms: 0 });
-    let error = last_err.unwrap_or_else(|| terminal_region_error(class));
+    let error = match last_err {
+      Some(error) => error,
+      None => terminal_region_error(class),
+    };
     Err((class, error))
   }
 
