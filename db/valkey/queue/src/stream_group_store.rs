@@ -19,8 +19,44 @@ use crate::{
     consumer_key, consumer_name_of_key, consumer_pel_key, consumer_pel_range_for, consumer_range,
     group_meta_key, group_meta_range, group_name_of_meta_key, id_of_pending_key, pel_key,
   },
-  stream_meta::STREAM_SWEEP_PAGE,
+  stream_meta::{STREAM_SWEEP_PAGE, STREAM_SWEEP_PAGE_USIZE},
 };
+
+/// Maximum pending rows fetched in one `BatchGet`.
+pub(crate) const PEL_BATCH_ROW: usize = STREAM_SWEEP_PAGE_USIZE;
+/// Soft byte budget of one pending `BatchGet`.
+pub(crate) const PEL_BATCH_BYTE: usize = 1 << 20;
+
+/// Adaptive batching cursor for `BatchGet` over group pending rows.
+pub(crate) struct PelBatch<'a> {
+  group_version: u64,
+  group: &'a [u8],
+  id_li: &'a [StreamId],
+  offset: usize,
+  val_hint: usize,
+  seen_row: usize,
+  seen_byte: usize,
+}
+
+impl<'a> PelBatch<'a> {
+  /// Starts one row-and-byte bounded batch reader over `id_li`.
+  pub(crate) fn new(
+    group_version: u64,
+    group: &'a [u8],
+    id_li: &'a [StreamId],
+    val_hint: usize,
+  ) -> Self {
+    Self {
+      group_version,
+      group,
+      id_li,
+      offset: 0,
+      val_hint,
+      seen_row: 0,
+      seen_byte: 0,
+    }
+  }
+}
 
 /// Borrowed identity of one group inside one stream version.
 #[derive(Debug, Clone, Copy)]
@@ -329,7 +365,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     Ok(out)
   }
 
-  /// Reads a batch of pending rows in one `BatchGet`.
+  /// Reads a batch of pending rows in row-and-byte bounded `BatchGet` calls.
   pub(crate) async fn pel_li(
     &self,
     ctx: &mut TxnCtx<'_, B>,
@@ -340,24 +376,66 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyQueue<B, W> {
     if id_li.is_empty() {
       return Ok(Vec::new());
     }
-    let mut key_li = Vec::with_capacity(id_li.len());
-    for id in id_li {
-      key_li.push(pel_key(
+    let mut batch = PelBatch::new(version, group, id_li, 64);
+    let mut out = Vec::with_capacity(id_li.len());
+    while let Some((_, value_li)) = self.pel_batch_next(ctx, &mut batch).await? {
+      for raw in value_li {
+        out.push(match raw {
+          Some(raw) => Some(PendingMeta::decode(&raw)?),
+          None => None,
+        });
+      }
+    }
+    Ok(out)
+  }
+
+  /// Fetches the next row-and-byte bounded batch of raw group pending rows.
+  pub(crate) async fn pel_batch_next(
+    &self,
+    ctx: &mut TxnCtx<'_, B>,
+    batch: &mut PelBatch<'_>,
+  ) -> Result<Option<(Vec<StreamId>, Vec<Option<Vec<u8>>>)>> {
+    if batch.offset >= batch.id_li.len() {
+      return Ok(None);
+    }
+    let row_cap = batch
+      .seen_byte
+      .checked_div(batch.seen_row)
+      .map_or(PEL_BATCH_ROW, |avg| {
+        (PEL_BATCH_BYTE / avg.max(1)).clamp(1, PEL_BATCH_ROW)
+      });
+    let cap = (batch.id_li.len() - batch.offset).min(row_cap);
+    let mut id_chunk = Vec::with_capacity(cap);
+    let mut key_li = Vec::with_capacity(cap);
+    let mut req_byte = 0_usize;
+    while batch.offset < batch.id_li.len() && key_li.len() < row_cap {
+      let id = batch.id_li[batch.offset];
+      let key = pel_key(
         self.tenant_id(),
         self.phys_db(),
-        version,
-        group,
-        *id,
-      )?);
+        batch.group_version,
+        batch.group,
+        id,
+      )?;
+      let est = key.len().saturating_add(batch.val_hint);
+      if !key_li.is_empty() && req_byte.saturating_add(est) > PEL_BATCH_BYTE {
+        break;
+      }
+      req_byte = req_byte.saturating_add(est);
+      key_li.push(key);
+      id_chunk.push(id);
+      batch.offset += 1;
     }
+    let key_len = key_li.first().map_or(0, Vec::len);
     let value_li = self.store.view_get_li(&ctx.view(), key_li).await?;
-    value_li
-      .into_iter()
-      .map(|raw| match raw {
-        Some(raw) => Ok(Some(PendingMeta::decode(&raw)?)),
-        None => Ok(None),
-      })
-      .collect()
+    for raw in &value_li {
+      batch.seen_row = batch.seen_row.saturating_add(1);
+      batch.seen_byte = batch
+        .seen_byte
+        .saturating_add(key_len)
+        .saturating_add(raw.as_ref().map_or(0, Vec::len));
+    }
+    Ok(Some((id_chunk, value_li)))
   }
 
   /// Writes one group-wide pending row together with its consumer index.
