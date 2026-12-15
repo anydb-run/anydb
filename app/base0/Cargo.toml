@@ -25,5 +25,4 @@ hivk = { version = "0.2.0", default-features = false, features = [
   "script",
   "bin"
 ] }
-hivk_site = { version = "0.2.0", package = "hivk", default-features = false, features = ["standalone", "acl", "script", "bin", "tls"] }
 site_db = { path = "../../../../db/base0/site_db", default-features = false, features = ["kv"] }
