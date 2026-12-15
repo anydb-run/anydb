@@ -33,7 +33,7 @@ pub fn recover_region_error(
   error: &errorpb::Error,
 ) -> RegionRecovery {
   if let Some(not_leader) = error.not_leader.as_ref() {
-    match not_leader.leader.as_ref() {
+    match not_leader.leader.as_ref().filter(|peer| peer.store_id != 0) {
       Some(leader) => {
         cache.set_leader(meta.id, leader);
         RegionRecovery::LeaderChanged
@@ -50,24 +50,36 @@ pub fn recover_region_error(
     }
     let mut insert_li = Vec::with_capacity(epoch.current_region_li.len());
     for region in &epoch.current_region_li {
-      // Never route to a witness or learner replica: neither serves reads or
-      // writes. Preserve the peer role instead of flattening it to voter.
+      // Never route to a witness, learner, or zero-store replica: none serves
+      // reads or writes. Preserve the peer role instead of flattening to voter.
       let leader = region
         .peer_li
         .iter()
-        .filter(|peer| !peer.is_witness && peer.role != metapb::PeerRole::Learner as i32)
+        .filter(|peer| {
+          peer.store_id != 0 && !peer.is_witness && peer.role != metapb::PeerRole::Learner as i32
+        })
         .find(|peer| peer.store_id == meta.store_id)
         .or_else(|| {
-          region
-            .peer_li
-            .iter()
-            .find(|peer| !peer.is_witness && peer.role != metapb::PeerRole::Learner as i32)
+          region.peer_li.iter().find(|peer| {
+            peer.store_id != 0 && !peer.is_witness && peer.role != metapb::PeerRole::Learner as i32
+          })
         })
         .copied();
+      let start_key = decode_region_key(&region.start_key);
+      let end_key = decode_region_key(&region.end_key);
+      if leader.is_none() {
+        cache.invalidate_range(&start_key, &end_key);
+        cache.invalidate(region.id);
+        continue;
+      }
       let mut next = RegionMeta::from_pd(region, leader.as_ref());
-      next.start_key = decode_region_key(&region.start_key);
-      next.end_key = decode_region_key(&region.end_key);
+      next.start_key = start_key;
+      next.end_key = end_key;
       insert_li.push(next);
+    }
+    if insert_li.is_empty() {
+      cache.invalidate(meta.id);
+      return RegionRecovery::Invalidated;
     }
     cache.insert_li(insert_li);
     RegionRecovery::EpochChanged

@@ -1,6 +1,10 @@
 //! Transactional writes: prewrite, commit, rollback and pipelined flushing.
 
-use std::{cell::RefCell, rc::Rc, time::Instant};
+use std::{
+  cell::{Cell, RefCell},
+  rc::Rc,
+  time::Instant,
+};
 
 use anydb_base::TimeoutBudget;
 use anydb_kv_proto::{kvrpcpb, tikvpb};
@@ -12,7 +16,7 @@ use super::{
     FanoutLabel, map_fanout_err, mutation_byte_cnt, remaining_mutation_li, run_key_regroup,
     should_drain_err, take_sent_li,
   },
-  retry::{PrewriteRegionOutcome, PrewriteShared, combined_min_commit_ts},
+  retry::{PrewriteRegionOutcome, PrewriteShared, WriteRegionError, combined_min_commit_ts},
   retry_mode::RequestRound,
   route::{KvRoute, pick_batch_rollback, pick_flush, pick_pessimistic_rollback, pick_resolve_lock},
   step_regroup,
@@ -102,7 +106,7 @@ impl TiKvClient {
       // attempts would otherwise replay stale batches or resend succeeded keys.
       let group_li = if done_set.is_empty() {
         self
-          .group_mutation_li(&shared.req.mutation_li, &physical_li)
+          .group_mutation_li_with(&shared.req.mutation_li, &physical_li, shared.req.budget)
           .await?
       } else {
         let (remaining, remaining_phys_li) =
@@ -112,13 +116,13 @@ impl TiKvClient {
           return Ok(out);
         }
         self
-          .group_mutation_li(&remaining, &remaining_phys_li)
+          .group_mutation_li_with(&remaining, &remaining_phys_li, shared.req.budget)
           .await?
       };
       // Multi-region batches (including splits discovered after regrouping)
       // must use 2PC rather than trying 1PC on only one sub-region.
       let try_one_pc = shared.req.try_one_pc && done_set.is_empty() && group_li.len() == 1;
-      let mut failure = None;
+      let mut failure: Option<WriteRegionError> = None;
       if group_li.len() <= 1 {
         for (meta, mutation_li) in group_li {
           let sent_li: Vec<Vec<u8>> = mutation_li.iter().map(|m| m.key.clone()).collect();
@@ -186,8 +190,13 @@ impl TiKvClient {
                 FanoutStep::Abort
               }
               Err(error) => {
+                let first_regroup = error.is_regroup();
                 failure.get_or_insert(error);
-                if out.one_pc_commit_ts == 0 && should_drain_err(&failure, regrouped) {
+                if out.one_pc_commit_ts == 0
+                  && first_regroup
+                  && failure.as_ref().is_some_and(WriteRegionError::is_regroup)
+                  && regrouped < super::REGION_REGROUP_MAX
+                {
                   FanoutStep::StopAdmit
                 } else {
                   FanoutStep::Abort
@@ -208,7 +217,7 @@ impl TiKvClient {
       if self.should_retry_prewrite(&out, &error, &mut regrouped) {
         continue;
       }
-      return Err(error);
+      return Err(error.into_kv());
     }
   }
 
@@ -220,7 +229,7 @@ impl TiKvClient {
       .collect();
     let start_ts = req.start_ts;
     let budget = req.budget;
-    run_key_regroup(self, physical_li, ROLLBACK_LABEL, |meta, key_li| {
+    run_key_regroup(self, physical_li, budget, ROLLBACK_LABEL, |meta, key_li| {
       let client = self.clone();
       async move {
         client
@@ -284,6 +293,7 @@ impl TiKvClient {
     run_key_regroup(
       self,
       physical_li,
+      budget,
       PESSIMISTIC_ROLLBACK_LABEL,
       |meta, key_li| {
         let client = self.clone();
@@ -365,7 +375,7 @@ impl TiKvClient {
       if remaining.is_empty() {
         return Ok(());
       }
-      let group = self.group_by_region(remaining).await?;
+      let group = self.group_by_region_with(remaining, req.budget).await?;
       for (_, (meta, key_li)) in group {
         let sent_li = key_li.clone();
         let resolve_primary = !lite && key_li.contains(&req.primary);
@@ -446,7 +456,7 @@ impl TiKvClient {
     loop {
       let group_li = if done_set.is_empty() {
         self
-          .group_mutation_li(req.mutation_li.as_slice(), &physical_li)
+          .group_mutation_li_with(req.mutation_li.as_slice(), &physical_li, budget)
           .await?
       } else {
         let (remaining, remaining_phys_li) =
@@ -455,7 +465,7 @@ impl TiKvClient {
           return Ok(());
         }
         self
-          .group_mutation_li(&remaining, &remaining_phys_li)
+          .group_mutation_li_with(&remaining, &remaining_phys_li, budget)
           .await?
       };
       if group_li.len() <= 1 {
@@ -473,7 +483,10 @@ impl TiKvClient {
           }
         }
         if let Some(error) = failure {
-          step_regroup(error, &mut regrouped)?;
+          match error {
+            WriteRegionError::Regroup(err) => step_regroup(err, &mut regrouped)?,
+            WriteRegionError::Fatal(err) => return Err(err),
+          }
           continue;
         }
         return Ok(());
@@ -483,6 +496,7 @@ impl TiKvClient {
         .map(|(_, mutation_li)| mutation_li.iter().map(|m| m.key.clone()).collect())
         .collect();
       let mut failure = None;
+      let fatal_flag = Rc::new(Cell::new(false));
       self
         .fanout_ctx()
         .run(
@@ -491,10 +505,18 @@ impl TiKvClient {
           |_, (meta, mutation_li)| {
             let client = self.clone();
             let task_cfg = cfg.clone();
+            let flag = Rc::clone(&fatal_flag);
             async move {
               client
                 .flush_region(&meta, mutation_li, &task_cfg, budget)
                 .await
+                .map_err(|err| match err {
+                  WriteRegionError::Regroup(err) => err,
+                  WriteRegionError::Fatal(err) => {
+                    flag.set(true);
+                    err
+                  }
+                })
             }
           },
           |idx, result| match result {
@@ -504,7 +526,7 @@ impl TiKvClient {
             }
             Err(error) => {
               failure.get_or_insert(error);
-              if should_drain_err(&failure, regrouped) {
+              if !fatal_flag.get() && should_drain_err(&failure, regrouped) {
                 FanoutStep::StopAdmit
               } else {
                 FanoutStep::Abort
@@ -515,6 +537,9 @@ impl TiKvClient {
         .await
         .map_err(|err| map_fanout_err(err, FLUSH_LABEL))?;
       if let Some(error) = failure {
+        if fatal_flag.get() {
+          return Err(error);
+        }
         step_regroup(error, &mut regrouped)?;
         continue;
       }
@@ -529,7 +554,7 @@ impl TiKvClient {
     mutation_li: Vec<kvrpcpb::Mutation>,
     cfg: &FlushCfg,
     budget: TimeoutBudget,
-  ) -> KvResult<()> {
+  ) -> Result<(), WriteRegionError> {
     let lock_cache = RefCell::new(ResolvedLockCache::new());
     let call = kvrpcpb::FlushRequest {
       context: None,
@@ -561,9 +586,15 @@ impl TiKvClient {
           pick_flush,
           &lock_cache,
         )
-        .await?;
+        .await
+        .map_err(WriteRegionError::from_kv)?;
       if let Some(error) = resp.region_error {
-        return Err(self.region_error(meta, error));
+        if error.undetermined_result.is_some() {
+          return Err(WriteRegionError::Fatal(KvError::RegionError(
+            "transaction flush result is undetermined",
+          )));
+        }
+        return Err(WriteRegionError::from_kv(self.region_error(meta, error)));
       }
       match resp.error_li.into_iter().next() {
         Some(error) => match Self::key_error(error) {
@@ -573,13 +604,14 @@ impl TiKvClient {
             let lock = *locked;
             self
               .resolve_locked(&lock_cache, &lock, budget, Instant::now())
-              .await?;
+              .await
+              .map_err(WriteRegionError::Fatal)?;
             if !round.advance() {
-              return Err(KvError::KeyLocked(Box::new(lock)));
+              return Err(WriteRegionError::Fatal(KvError::KeyLocked(Box::new(lock))));
             }
-            round.pause().await?;
+            round.pause().await.map_err(WriteRegionError::Fatal)?;
           }
-          other => return Err(other),
+          other => return Err(WriteRegionError::Fatal(other)),
         },
         None => return Ok(()),
       }

@@ -3,7 +3,7 @@
 use core::{future::Future, mem::take};
 use std::rc::Rc;
 
-use anydb_base::FlowError;
+use anydb_base::{FlowError, TimeoutBudget};
 use anydb_kv_proto::kvrpcpb;
 use ihash::{HashSet, HashSetExt};
 
@@ -125,6 +125,7 @@ where
 pub(super) async fn run_key_regroup<Spawn, Fut>(
   client: &TiKvClient,
   physical_li: Vec<Vec<u8>>,
+  budget: TimeoutBudget,
   label: FanoutLabel,
   mut run_region: Spawn,
 ) -> KvResult<()>
@@ -147,7 +148,7 @@ where
     if remaining.is_empty() {
       return Ok(());
     }
-    let group_li = client.group_by_region_li(remaining).await?;
+    let group_li = client.group_by_region_li_with(remaining, budget).await?;
     let failure = run_key_unit_fanout(
       client,
       group_li,

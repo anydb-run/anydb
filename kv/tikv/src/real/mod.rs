@@ -14,6 +14,7 @@ mod read;
 mod retry;
 mod retry_mode;
 mod route;
+mod route_refresh;
 mod scan_lock;
 mod store_batch;
 mod support;
@@ -30,7 +31,6 @@ use std::{
 use anydb_base::{AdaptiveWindow, KeyspaceId, KeyspaceSlot, TimeoutBudget};
 use anydb_grpc::{GrpcChannel, H2Cfg, sched::OLTP_GROUP};
 use anydb_kv_proto::{errorpb, kvrpcpb};
-use anydb_tuple::encode_memcmp;
 use hio::sync::{AbortSource, AbortToken};
 use ihash::{HashMap, HashSet, HashSetExt};
 pub(super) use support::{copr_wire_range_li, decode_region_bound, empty_copr_batch};
@@ -50,9 +50,7 @@ use crate::{
   join::{FanoutCfg, FanoutCtx},
   keyspace::{ContextCfg, KeyspaceCodec},
   lock::{ResolveCtx, ResolveOutcome, ResolvedLockCache, TxnStatusCache, resolve_with_cache},
-  region::{
-    LocalRegionCache, PREFETCH_REGION_CNT, RegionMeta, RegionRecovery, recover_region_error,
-  },
+  region::{LocalRegionCache, RegionMeta, RegionRecovery, recover_region_error},
   retry::{RetryCfg, RetryClass},
   transport::TiKvTransport,
   txn::{TiKvTxn, TxnCfg},
@@ -124,6 +122,8 @@ pub struct TiKvClient {
   retry_cfg: RetryCfg,
   /// Concurrency and in-flight byte budget for write/cleanup region fan-out.
   fanout_cfg: FanoutCfg,
+  /// Optional sink receiving sanitized route-refresh diagnostic lines.
+  route_diag: Option<Rc<RefCell<Vec<String>>>>,
 }
 
 impl TiKvClient {
@@ -146,7 +146,16 @@ impl TiKvClient {
         Self::WRITE_REGION_CONCURRENCY,
         Self::WRITE_INFLIGHT_BYTE_LIMIT,
       ),
+      route_diag: None,
     }
+  }
+
+  /// Attaches a sink capturing sanitized route-refresh diagnostic lines.
+  #[doc(hidden)]
+  #[must_use]
+  pub fn with_route_diag(mut self, diag: Rc<RefCell<Vec<String>>>) -> Self {
+    self.route_diag = Some(diag);
+    self
   }
 
   /// Configures the concurrency and in-flight byte bounds of write and cleanup fan-out.
@@ -347,55 +356,20 @@ impl TiKvClient {
 
   /// Resolves the region serving one physical key, refreshing from PD on a miss.
   async fn region_for_async(&self, key: &[u8]) -> KvResult<Rc<RegionMeta>> {
-    if let Some(meta) = self.transport.cache().borrow().find(key) {
-      return Ok(meta);
-    }
-    // Only the leader refreshes from PD; followers wait and re-read the cache
-    // the leader just filled. The leader guard wakes them on cancellation too.
-    let flight_key = key.to_vec();
-    let Some(_lead) = self.transport.flight().enter(flight_key.clone()) else {
-      self.transport.flight().wait(&flight_key).await;
-      return self
-        .transport
-        .cache()
-        .borrow()
-        .find(key)
-        .ok_or(KvError::RegionError("region refresh failed"));
-    };
-    self.refresh_region(key).await
+    self
+      .region_for_async_with(key, TimeoutBudget::empty())
+      .await
   }
 
-  /// Fetches up to [`PREFETCH_REGION_CNT`] adjacent regions from PD.
-  async fn refresh_region(&self, key: &[u8]) -> KvResult<Rc<RegionMeta>> {
-    let pd = self.transport.pd();
-    let (mce_start, mce_end) = self.keyspace.mce_bound();
-    let mut key_bound = Vec::with_capacity(key.len() + 16);
-    encode_memcmp(key, &mut key_bound);
-    let mut scan_start = if key_bound.as_slice() < mce_start.as_slice() {
-      mce_start.clone()
-    } else {
-      key_bound
-    };
-    if scan_start.as_slice() >= mce_end.as_slice() {
-      scan_start = mce_start.clone();
-    }
-    let region_li = pd
-      .scan_region(&scan_start, &mce_end, PREFETCH_REGION_CNT)
-      .await?;
-    let mut cache = self.cache().borrow_mut();
-    let mut covering = None;
-    // Keep the requested region resident for single-flight waiters even
-    // when the cache is smaller than the adjacent-region prefetch.
-    for entry in region_li.into_iter().rev() {
-      let Some(meta) = batch_route::decode_route(entry)? else {
-        continue;
-      };
-      let meta = cache.insert_route(meta);
-      if meta.contains(key) {
-        covering = Some(meta);
-      }
-    }
-    covering.ok_or(KvError::RegionError("region refresh did not cover the key"))
+  /// Resolves the region serving one physical key under the caller's budget.
+  pub(super) async fn region_for_async_with(
+    &self,
+    key: &[u8],
+    budget: TimeoutBudget,
+  ) -> KvResult<Rc<RegionMeta>> {
+    self
+      .region_for_async_bounded(key, budget, self.retry_cfg.max_attempt)
+      .await
   }
 
   /// Warms at most `max_region` contiguous regions from `start`.

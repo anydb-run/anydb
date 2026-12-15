@@ -46,7 +46,7 @@ impl TiKvClient {
     let lock_cache = RefCell::new(ResolvedLockCache::new());
     let mut regrouped = 0_u32;
     loop {
-      let meta = self.region_for_async(&range.start).await?;
+      let meta = self.region_for_async_with(&range.start, req.budget).await?;
       let clamped = clamp_region_end(&meta.end_key, &range.end);
       if clamped <= range.start {
         return Ok(ScanLockResp {
