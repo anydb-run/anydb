@@ -719,7 +719,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
         Self::finish_execution(&engine, session_pid, timeout).await;
         let outcome = self.finish_cpu(&meter, before, Ok(Err(diag)));
         if meter.check().is_err() {
-          let _ = self.close_portal(portal).await;
+          if let Err(err) = self.close_portal(portal).await {
+            log::debug!("portal close after CPU limit failed: {err:?}");
+          }
         } else if resumed && let Some(bound) = self.plan.portal.get_mut(portal) {
           // A retry of the same suspended cursor keeps its original budget.
           bound.cpu = Some(meter);
