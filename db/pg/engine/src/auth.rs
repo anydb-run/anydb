@@ -242,14 +242,13 @@ impl<B: KvClient> EngineCtx<B> {
       .enumerate()
       .map(|(index, db)| (db.db_id, index))
       .collect();
-    let role_pos_by_id =
-      role_li
-        .iter()
-        .enumerate()
-        .fold(HashMap::default(), |mut map, (index, role)| {
-          map.entry(role.role_id).or_insert(index);
-          map
-        });
+    // Role IDs are local to an engine, even in a shared tenant snapshot.
+    let role_pos_by_id = role_li
+      .iter()
+      .enumerate()
+      .filter(|(_, role)| role.engine == EngineKind::Pg)
+      .map(|(index, role)| (role.role_id, index))
+      .collect();
     let pg_edge_map = role_member_li.iter().fold(
       HashMap::default(),
       |mut map: HashMap<RoleId, Vec<RoleId>>, member| {

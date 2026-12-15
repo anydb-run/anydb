@@ -649,22 +649,22 @@ fn explicit_user_binding_survives_reload_but_not_login_recreation() -> TestResul
     store.create_role(&vk, budget).await?;
     let pg_login = (EngineKind::Pg, vk.role_id);
     let vk_login = (EngineKind::Valkey, vk.role_id);
-    let owner = store.bind_user(tenant, pg_login, None, budget).await?;
+    let (owner, commit) = store.bind_user(tenant, pg_login, None, budget).await?;
+    assert!(commit.is_some());
     assert_eq!(
       store.bind_user(tenant, pg_login, None, budget).await?,
-      owner
+      (owner, None)
     );
     let reload = |engine| store.load_identity("acme", engine, "app", budget);
     assert_eq!(
       reload(EngineKind::Valkey).await?.unwrap().role_li[0].user_id,
       None
     );
-    assert_eq!(
-      store
-        .bind_user(tenant, vk_login, Some(pg_login), budget)
-        .await?,
-      owner
-    );
+    let (linked, commit) = store
+      .bind_user(tenant, vk_login, Some(pg_login), budget)
+      .await?;
+    assert!(commit.is_some());
+    assert_eq!(linked, owner);
     for engine in [EngineKind::Pg, EngineKind::Valkey] {
       assert_eq!(
         reload(engine).await?.unwrap().role_li[0].user_id,
@@ -682,7 +682,7 @@ fn explicit_user_binding_survives_reload_but_not_login_recreation() -> TestResul
       .drop_role(tenant, vk.engine, vk.role_id, budget)
       .await?;
     store.create_role(&vk, budget).await?;
-    let next = store.bind_user(tenant, vk_login, None, budget).await?;
+    let (next, _) = store.bind_user(tenant, vk_login, None, budget).await?;
     assert_ne!(owner, next);
     assert!(
       store
