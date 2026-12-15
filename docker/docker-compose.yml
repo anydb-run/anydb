@@ -24,6 +24,8 @@ x-pd-common: &pd-common
 
 x-tikv-common: &tikv-common
   image: ${TIKV_IMAGE:?set TIKV_IMAGE in docker/.env}
+  security_opt:
+    - seccomp=./seccomp/tikv.json
   environment:
     - ANYDB_TIKV_IO_URING
     - ANYDB_TIKV_SCAN_READAHEAD
