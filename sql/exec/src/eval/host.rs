@@ -462,11 +462,7 @@ impl<P: SysViewHostSpi> PluginHost for ExecPluginCallCtx<'_, P> {
   }
 
   fn is_aborted(&self) -> bool {
-    self
-      .host
-      .abort
-      .as_ref()
-      .is_some_and(AbortToken::is_aborted)
+    self.host.abort.as_ref().is_some_and(AbortToken::is_aborted)
   }
 
   fn exec_sql(
@@ -476,6 +472,15 @@ impl<P: SysViewHostSpi> PluginHost for ExecPluginCallCtx<'_, P> {
     max_row: u64,
   ) -> PluginResult<PluginSqlResult> {
     self.host.provider.exec_spi(sql, read_only, max_row)
+  }
+
+  fn scope(&self) -> anydb_plugin_spi::PluginScope {
+    use anydb_plugin_spi::PluginScope;
+    self
+      .host
+      .plugin_reg
+      .as_ref()
+      .map_or_else(PluginScope::default, |reg| reg.borrow().active_scope())
   }
 }
 

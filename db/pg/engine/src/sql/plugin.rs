@@ -8,17 +8,16 @@ use crate::plugin_txn::{revert_plugin_undo, revert_plugin_undo_mem};
 impl<B: KvClient> EmbedSqlSession<B> {
   /// Database scope owned by this authenticated session.
   pub(super) fn plugin_scope(&self) -> PluginScope {
-    PluginScope::new(self.identity.auth.org_id, self.identity.auth.db_id)
+    self
+      .engine
+      .plugin_scope(self.identity.auth.org_id, self.identity.auth.db_id)
   }
 
   /// Selects this session's database view for scope-less registry lookups.
   pub(super) fn sync_plugin_scope(&self) {
-    self
-      .engine
-      .plugin
-      .reg
-      .borrow_mut()
-      .set_scope(self.plugin_scope());
+    let scope = self.plugin_scope();
+    self.engine.plugin.reg.borrow_mut().set_scope(scope);
+    self.engine.plugin.host.set_active_scope(scope);
   }
 
   /// Ensures an explicit transaction owns a plugin undo log.
@@ -43,7 +42,16 @@ impl<B: KvClient> EmbedSqlSession<B> {
       let mut state = state_rc.borrow_mut();
       (state.scope(), state.rollback_to(mark))
     };
-    revert_plugin_undo(&self.engine, scope, undo_li, budget).await
+    let result = revert_plugin_undo(&self.engine, scope, undo_li, budget).await;
+    if result.is_ok() && mark == 0 {
+      let mut reg = self.engine.plugin.reg.borrow_mut();
+      self
+        .engine
+        .plugin
+        .host
+        .unload_scope_if_idle(scope, &mut reg);
+    }
+    result
   }
 
   /// Reverts the whole plugin transaction without awaiting catalog cleanup.
@@ -55,11 +63,25 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let scope = state.scope();
     let undo_li = state.take_all();
     revert_plugin_undo_mem(&self.engine, scope, undo_li);
+    let mut reg = self.engine.plugin.reg.borrow_mut();
+    self
+      .engine
+      .plugin
+      .host
+      .unload_scope_if_idle(scope, &mut reg);
   }
 
   /// Commits the plugin transaction, dropping its undo log.
   pub(super) fn commit_plugin_txn(&mut self) {
-    self.txn.plugin_txn = None;
+    if self.txn.plugin_txn.take().is_some() {
+      let scope = self.plugin_scope();
+      let mut reg = self.engine.plugin.reg.borrow_mut();
+      self
+        .engine
+        .plugin
+        .host
+        .unload_scope_if_idle(scope, &mut reg);
+    }
     self.txn.plugin_savepoint_li.clear();
   }
 

@@ -1,6 +1,7 @@
 //! Extension drop ordering and scope teardown.
 
 use anydb_kv::KvClient;
+use anydb_plugin_spi::LocalPluginCallCtx;
 
 use super::prelude::*;
 
@@ -48,7 +49,7 @@ pub(super) fn persisted_ext_record<B: KvClient>(
     .plugin
     .reg
     .borrow()
-    .installed_in(PluginScope::new(auth.org_id, auth.db_id), name)
+    .installed_in(engine.plugin_scope(auth.org_id, auth.db_id), name)
     .map(|ext| PersistedExtension {
       name: ext.name.clone(),
       schema: ext.schema.clone(),
@@ -72,7 +73,7 @@ pub(super) async fn drop_extension_scope<B: KvClient>(
   cascade: bool,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  let scope = PluginScope::new(auth.org_id, auth.db_id);
+  let scope = engine.plugin_scope(auth.org_id, auth.db_id);
   let mut order_li = Vec::new();
   {
     let registry = engine.plugin.reg.borrow();
@@ -97,6 +98,7 @@ pub(super) async fn drop_extension_scope<B: KvClient>(
       (key.clone(), prev)
     })
     .collect();
+  let mut host = LocalPluginCallCtx::new(None, None).with_scope(scope);
   match plugin_txn {
     Some(state_rc) => {
       let mut delta = PluginDelta::new(scope);
@@ -104,7 +106,7 @@ pub(super) async fn drop_extension_scope<B: KvClient>(
         .plugin
         .reg
         .borrow_mut()
-        .drop_extension_recorded(name, true, cascade, None, &mut delta)
+        .drop_extension_recorded(name, true, cascade, Some(&mut host), &mut delta)
         .map_err(|err| *err)?;
       let mut state = state_rc.borrow_mut();
       for op in delta.into_op_li() {
@@ -116,7 +118,7 @@ pub(super) async fn drop_extension_scope<B: KvClient>(
         .plugin
         .reg
         .borrow_mut()
-        .drop_extension_cascade_in(scope, name, true, None, cascade)
+        .drop_extension_cascade_in(scope, name, true, Some(&mut host), cascade)
         .map_err(|err| *err)?;
     }
   }
@@ -149,6 +151,10 @@ pub(super) async fn drop_extension_scope<B: KvClient>(
       .plugin
       .host
       .take_ext_record(auth.org_id, auth.db_id, &key);
+  }
+  if plugin_txn.is_none() {
+    let mut reg = engine.plugin.reg.borrow_mut();
+    engine.plugin.host.unload_scope_if_idle(scope, &mut reg);
   }
   Ok(())
 }

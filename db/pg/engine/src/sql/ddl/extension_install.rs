@@ -142,10 +142,9 @@ pub(super) async fn install_named_extension<B: KvClient>(req: ExtNameReq<'_, B>)
   let plugin_txn = if let Some(txn) = plugin_txn {
     txn
   } else {
-    owned_txn = Rc::new(RefCell::new(PluginTxnState::new(PluginScope::new(
-      auth.org_id,
-      auth.db_id,
-    ))));
+    owned_txn = Rc::new(RefCell::new(PluginTxnState::new(
+      engine.plugin_scope(auth.org_id, auth.db_id),
+    )));
     &owned_txn
   };
   let result: PgResult<()> = async {
@@ -163,7 +162,7 @@ pub(super) async fn install_named_extension<B: KvClient>(req: ExtNameReq<'_, B>)
     };
     // Run the install script before writing the catalog row so a failing native
     // extension never shows up as installed in `SYS_META_EXT`.
-    let scope = PluginScope::new(auth.org_id, auth.db_id);
+    let scope = engine.plugin_scope(auth.org_id, auth.db_id);
     let needs_script = !engine.plugin.reg.borrow().is_installed_in(scope, name);
     if needs_script {
       run_extension_script_li(
@@ -343,27 +342,14 @@ pub(super) async fn exec_alter_extension<B: KvClient>(args: ExtAlterReq<'_, B>) 
         from_native_abi: existing.from_native_abi,
       };
       persist_extension_record(engine, auth, &pext, plugin_txn, budget).await?;
-      if engine
-        .plugin
-        .reg
-        .borrow()
-        .is_installed_in(PluginScope::new(auth.org_id, auth.db_id), &name)
-      {
-        record_extension_snapshot(
-          engine,
-          PluginScope::new(auth.org_id, auth.db_id),
-          plugin_txn,
-          &name,
-        );
+      let scope = engine.plugin_scope(auth.org_id, auth.db_id);
+      if engine.plugin.reg.borrow().is_installed_in(scope, &name) {
+        record_extension_snapshot(engine, scope, plugin_txn, &name);
         engine
           .plugin
           .reg
           .borrow_mut()
-          .rename_extension_schema_in(
-            PluginScope::new(auth.org_id, auth.db_id),
-            &name,
-            &new_schema,
-          )
+          .rename_extension_schema_in(scope, &name, &new_schema)
           .map_err(|err| *err)?;
       }
     }
@@ -402,23 +388,14 @@ pub(super) async fn exec_alter_extension<B: KvClient>(args: ExtAlterReq<'_, B>) 
           from_native_abi: existing.from_native_abi,
         };
         persist_extension_record(engine, auth, &pext, plugin_txn, budget).await?;
-        if engine
-          .plugin
-          .reg
-          .borrow()
-          .is_installed_in(PluginScope::new(auth.org_id, auth.db_id), &name)
-        {
-          record_extension_snapshot(
-            engine,
-            PluginScope::new(auth.org_id, auth.db_id),
-            plugin_txn,
-            &name,
-          );
+        let scope = engine.plugin_scope(auth.org_id, auth.db_id);
+        if engine.plugin.reg.borrow().is_installed_in(scope, &name) {
+          record_extension_snapshot(engine, scope, plugin_txn, &name);
           engine
             .plugin
             .reg
             .borrow_mut()
-            .update_extension_version_in(PluginScope::new(auth.org_id, auth.db_id), &name, &dest)
+            .update_extension_version_in(scope, &name, &dest)
             .map_err(|err| *err)?;
         }
         return Ok(());
@@ -435,23 +412,14 @@ pub(super) async fn exec_alter_extension<B: KvClient>(args: ExtAlterReq<'_, B>) 
           from_native_abi: existing.from_native_abi,
         };
         persist_extension_record(engine, auth, &pext, plugin_txn, budget).await?;
-        if engine
-          .plugin
-          .reg
-          .borrow()
-          .is_installed_in(PluginScope::new(auth.org_id, auth.db_id), &name)
-        {
-          record_extension_snapshot(
-            engine,
-            PluginScope::new(auth.org_id, auth.db_id),
-            plugin_txn,
-            &name,
-          );
+        let scope = engine.plugin_scope(auth.org_id, auth.db_id);
+        if engine.plugin.reg.borrow().is_installed_in(scope, &name) {
+          record_extension_snapshot(engine, scope, plugin_txn, &name);
           engine
             .plugin
             .reg
             .borrow_mut()
-            .update_extension_version_in(PluginScope::new(auth.org_id, auth.db_id), &name, &dest)
+            .update_extension_version_in(scope, &name, &dest)
             .map_err(|err| *err)?;
         }
       }

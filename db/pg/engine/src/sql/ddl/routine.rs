@@ -408,7 +408,7 @@ pub(super) async fn exec_drop_function<B: KvClient>(
         .take_routine_meta(auth.org_id, auth.db_id, &sig_text);
     }
     if let Some(prev_meta) = c_func {
-      let scope = PluginScope::new(auth.org_id, auth.db_id);
+      let scope = engine.plugin_scope(auth.org_id, auth.db_id);
       let prev_loaded = engine
         .plugin
         .host
@@ -452,6 +452,10 @@ pub(super) async fn exec_drop_function<B: KvClient>(
         .plugin
         .host
         .take_c_func_meta(auth.org_id, auth.db_id, name);
+      if plugin_txn.is_none() {
+        let mut reg = engine.plugin.reg.borrow_mut();
+        engine.plugin.host.unload_scope_if_idle(scope, &mut reg);
+      }
     }
   }
   Ok(())
@@ -664,7 +668,7 @@ pub(super) async fn exec_create_c_function<B: KvClient>(
     .plugin
     .host
     .c_func_record_of(auth.org_id, auth.db_id, &persisted.name);
-  let scope = PluginScope::new(auth.org_id, auth.db_id);
+  let scope = engine.plugin_scope(auth.org_id, auth.db_id);
   let prev_func = prev_c_func.as_ref().and_then(|record| {
     engine
       .plugin
@@ -697,9 +701,9 @@ pub(super) async fn exec_create_c_function<B: KvClient>(
         strict: def.strict,
         returns_set: def.returns_set,
         volatility: def.volatility,
-        db_scope: PluginScope::new(auth.org_id, auth.db_id),
+        db_scope: scope,
         #[cfg(feature = "pg_abi")]
-        scope: AbiScope::new(auth.org_id, auth.db_id),
+        scope: AbiScope::from_plugin(scope),
       },
       &mut reg,
       true,
