@@ -165,6 +165,11 @@ impl Publisher {
 }
 
 impl Reader {
+  /// The upstream organization bound to this authenticated reader.
+  pub const fn org_id(&self) -> u64 {
+    self.id
+  }
+
   pub async fn connect(conf: Conf, id: u64, password: &[u8]) -> Result<Self> {
     Ok(Self {
       client: connect(conf, &reader_login(id), password).await?,

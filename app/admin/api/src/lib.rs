@@ -119,7 +119,7 @@ impl Admin {
   pub async fn set_reader_password(&self, id: u64, password: &[u8]) -> Result<()> {
     let mut spec = Self::account(password)?;
     spec
-      .key(&(prefix("usage:", id) + ":*"))
+      .key_read(&(prefix("usage:", id) + ":*"))
       .allow_cmd("hget")
       .allow_cmd("hscan");
     self.install(reader_login(id), spec).await

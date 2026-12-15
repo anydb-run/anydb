@@ -2,7 +2,7 @@ cargo-features = ["panic-immediate-abort"]
 
 [workspace]
 resolver = "3"
-exclude = ["app/admin"]
+exclude = ["app/admin", "app/base0"]
 members = [
   "core/int",
   "core/base",

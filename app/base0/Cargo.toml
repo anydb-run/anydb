@@ -1,0 +1,28 @@
+[package]
+name = "anydb_base0"
+version = "0.1.0"
+edition = "2024"
+description = "Import scoped AnyDB metering snapshots into a base0 billing site"
+license = "MulanPSL-2.0"
+repository = "https://atomgit.com/anydb/anydb"
+keywords = ["anydb", "base0", "metering", "billing"]
+
+[workspace]
+resolver = "3"
+
+[dependencies]
+anydb_admin = { version = "0.1.0", path = "../admin/api" }
+base0_trait = { version = "0.1.0", path = "../../../../db/base0/trait" }
+ihash = "0.2.5"
+site_db = { version = "0.1.0", path = "../../../../db/base0/site_db", default-features = false }
+thiserror = "2"
+
+[dev-dependencies]
+hio = { version = "0.2.0", features = ["macro"] }
+hivk = { version = "0.1.6", default-features = false, features = [
+  "standalone",
+  "acl",
+  "script",
+  "bin"
+] }
+site_db = { path = "../../../../db/base0/site_db", default-features = false, features = ["kv"] }
