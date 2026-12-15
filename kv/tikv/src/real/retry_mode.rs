@@ -97,6 +97,22 @@ pub(super) enum RegionAttemptError {
   Fatal(KvError),
 }
 
+/// Error surfaced once a route-preserving region rejection stops retrying.
+///
+/// It must not be a [`KvError::RegionError`]: outer regroup loops infer a stale
+/// region topology from that variant and would replay an overloaded request
+/// up to `REGION_REGROUP_MAX` more rounds.
+pub(super) fn terminal_region_error(class: RetryClass) -> KvError {
+  match class {
+    RetryClass::DataIsNotReady => KvError::DataNotReady,
+    RetryClass::ServerIsBusy { .. }
+    | RetryClass::MaxTimestampNotSynced
+    | RetryClass::ReadIndexNotReady
+    | RetryClass::DiskFull { .. } => KvError::Flow(FlowError::RetryExhausted),
+    _ => KvError::RegionError("tikv region error"),
+  }
+}
+
 /// Maps a transport failure onto Fatal or Transient.
 ///
 /// Only idempotent reads may be replayed after the connection disappeared;
@@ -293,11 +309,16 @@ where
           if !class.is_retryable() {
             return Err(RetryFailure::new(
               RetryClass::Fatal,
-              KvError::RegionError("region error"),
+              terminal_region_error(class),
             ));
           }
           let is_split = error.epoch_not_match.is_some() || error.key_not_in_region.is_some();
           let recovery = recover_region_error(&mut cache.borrow_mut(), &meta_now, &error);
+          if recovery == RegionRecovery::Overloaded {
+            // The cached route is still valid: retry the same region without
+            // evicting it or paying a PD refresh.
+            return Err(RetryFailure::new(class, terminal_region_error(class)));
+          }
           if recovery == RegionRecovery::Unrecovered {
             // The server supplied no inline recovery data, so the stale route
             // cannot be trusted: evict it and resolve the region from PD.
@@ -314,10 +335,7 @@ where
                   KvError::RegionError("region split needs regroup"),
                 ));
               }
-              Err(RetryFailure::new(
-                class,
-                KvError::RegionError("tikv region error"),
-              ))
+              Err(RetryFailure::new(class, terminal_region_error(class)))
             }
             NextRoute::RetryLater {
               class: refresh_class,

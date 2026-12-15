@@ -17,7 +17,7 @@ use super::{
   REGION_WARM_MAX, TiKvClient, copr_wire_range_li, empty_copr_batch,
   read::{record_window, response_rtt, sample_rtt},
   retry::AttemptUsage,
-  retry_mode::map_retry_error,
+  retry_mode::{map_retry_error, terminal_region_error},
   route::{ReadRoute, classify_region_error},
 };
 use crate::{
@@ -439,9 +439,8 @@ impl TiKvClient {
         }
         next_remaining_li.push((entry.2.clone(), entry.3));
         retry_class.get_or_insert(RetryClass::ServerIsBusy { backoff_ms: 0 });
-        last_err.get_or_insert(KvError::RegionError(
-          "tikv store batch omitted task response",
-        ));
+        last_err
+          .get_or_insert_with(|| terminal_region_error(RetryClass::ServerIsBusy { backoff_ms: 0 }));
       }
       attempt_usage.accept(&mut out.usage);
       self.add_usage(attempt_usage.value());
@@ -454,7 +453,7 @@ impl TiKvClient {
     state.attempt.set(attempt.saturating_add(1));
     *state.remaining.borrow_mut() = next_remaining_li;
     let class = retry_class.unwrap_or(RetryClass::ServerIsBusy { backoff_ms: 0 });
-    let error = last_err.unwrap_or(KvError::RegionError("tikv store batch retry exhausted"));
+    let error = last_err.unwrap_or_else(|| terminal_region_error(class));
     Err((class, error))
   }
 
