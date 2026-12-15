@@ -262,6 +262,11 @@ impl<B: KvClient> EmbedSqlSession<B> {
         return Err(store_error_diag(err));
       }
     };
+    if let Err(err) = cpu::checkpoint() {
+      let _ = txn.rollback().await;
+      self.gin_discard();
+      return Err(diag::cpu_diag(err));
+    }
     let commit_res = txn.commit().await;
     drop(txn);
     let outcome = match commit_res {

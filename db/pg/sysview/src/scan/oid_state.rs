@@ -288,7 +288,12 @@ pub(super) fn namespace_row<S: MetaSource>(source: &S, scope: Scope, schema: &Sc
       scope.tenant,
       schema.owner_role_id,
       AclBitKind::Schema,
-      source.obj_acl_grant_li(scope.tenant, scope.db, OBJ_ACL_SCHEMA, schema.schema_id.get()),
+      source.obj_acl_grant_li(
+        scope.tenant,
+        scope.db,
+        OBJ_ACL_SCHEMA,
+        schema.schema_id.get(),
+      ),
       true,
     ),
   ]
@@ -321,7 +326,12 @@ pub(super) fn default_acl_row_li<S: MetaSource>(source: &S, scope_li: &[Scope]) 
         && entry_li[idx].schema_id == head.schema_id
         && entry_li[idx].obj_kind == head.obj_kind
       {
-        grant_li.push((entry_li[idx].grantee_id, entry_li[idx].bits, 0, head.owner_id));
+        grant_li.push((
+          entry_li[idx].grantee_id,
+          entry_li[idx].bits,
+          0,
+          head.owner_id,
+        ));
         idx += 1;
       }
       let (bit_kind, obj_type) = match head.obj_kind {

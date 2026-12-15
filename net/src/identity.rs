@@ -192,6 +192,7 @@ fn identity_hash(identity: &SessionIdentity) -> u128 {
   identity.db_id.hash(&mut hasher);
   identity.db_name.as_str().hash(&mut hasher);
   identity.role_id.hash(&mut hasher);
+  identity.user_id.hash(&mut hasher);
   identity.role_name.as_str().hash(&mut hasher);
   identity.scope.hash(&mut hasher);
   hasher.write_u8(u8::from(identity.is_superuser));

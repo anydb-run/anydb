@@ -20,6 +20,7 @@ fn setup() -> (SnapshotSource, SysContext) {
   let snapshot = SchemaSnapshot::from_ddl(DDL).expect("snapshot");
   let source = SnapshotSource::from_snapshot(&snapshot).with_role_li(vec![
     anydb_tenant::TenantRole {
+      user_id: None,
       tenant_id: TenantId::new(1),
       role_id: RoleId::new(1),
       pg_oid: 1_001,
@@ -38,6 +39,7 @@ fn setup() -> (SnapshotSource, SysContext) {
       timeout_ceiling: TimeoutCeiling::default(),
     },
     anydb_tenant::TenantRole {
+      user_id: None,
       tenant_id: TenantId::new(1),
       role_id: RoleId::new(10),
       pg_oid: 1_010,

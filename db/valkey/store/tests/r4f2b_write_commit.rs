@@ -3,7 +3,7 @@
 use core::future::Future;
 
 use anydb_base::{DatabaseId, TenantId};
-use anydb_kv_mock::MockCluster;
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_valkey_store::{
   SetCfg, SetOutcome, ValkeyKeyspace, ValkeyStore, WriteCommitLog, track_write_commit,
 };
@@ -26,7 +26,7 @@ fn new_store(
   cluster.add_keyspace("valkey");
   let codec = cluster.codec("valkey").expect("valkey codec");
   let keyspace = ValkeyKeyspace::new(codec.id(), codec.name());
-  let client = anydb_kv_mock::MockTiKvClient::new(cluster, codec);
+  let client = MockTiKvClient::new(cluster, codec);
   let store = ValkeyStore::new(
     client.clone(),
     keyspace.clone(),

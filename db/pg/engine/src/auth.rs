@@ -426,6 +426,7 @@ pub fn session_identity(
   role: &TenantRole,
 ) -> SessionIdentity {
   SessionIdentity {
+    user_id: role.user_id,
     engine: EngineKind::Pg,
     tenant_id: tenant.tenant_id,
     tenant_name: tenant.name.clone(),

@@ -30,6 +30,8 @@ pub mod lease;
 pub mod mesh;
 #[cfg(feature = "pg")]
 pub mod pg;
+#[cfg(any(feature = "pg", feature = "valkey"))]
+mod policy;
 pub mod scope;
 pub mod stat;
 #[cfg(any(feature = "pg", feature = "valkey", feature = "mariadb"))]

@@ -189,7 +189,7 @@ impl SqlDialect for MariaDbDialect {
         vendor_errno: 1192,
         message: "Operation cannot execute inside an active transaction",
       },
-      Error::Canceled => DialectDiag {
+      Error::CpuLimit | Error::Canceled => DialectDiag {
         code: "70100",
         vendor_errno: 1317,
         message: "Query execution was interrupted",

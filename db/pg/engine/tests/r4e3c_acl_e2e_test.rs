@@ -43,7 +43,13 @@ async fn login(auth: &PgTenantAuth<MockTiKvClient>, role: &str) -> Result<Sessio
     .map_err(|err| format!("{err:?}"))
 }
 
-async fn setup_session() -> Result<(Rc<EngineCtx<MockTiKvClient>>, EmbedSqlSession<MockTiKvClient>), String> {
+async fn setup_session() -> Result<
+  (
+    Rc<EngineCtx<MockTiKvClient>>,
+    EmbedSqlSession<MockTiKvClient>,
+  ),
+  String,
+> {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default()).map_err(|e| e.to_string())?);
   engine
     .seed(TENANT, "main_db", "admin", TimeoutCeiling::default())
@@ -74,11 +80,7 @@ async fn query_row_li(
     let mut cell_li = Vec::with_capacity(row.len());
     for cell in row.iter() {
       let parsed = match cell {
-        Some(raw) => Some(
-          from_utf8(raw)
-            .map_err(|err| err.to_string())?
-            .to_owned(),
-        ),
+        Some(raw) => Some(from_utf8(raw).map_err(|err| err.to_string())?.to_owned()),
         None => None,
       };
       cell_li.push(parsed);

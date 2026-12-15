@@ -188,8 +188,8 @@ impl<B: KvClient, A: AdvisoryCall + 'static, Q: SequenceRefill + 'static> SysVie
 {
   fn eval_builtin(&self, name: &str, arg_li: &[OwnedDatum]) -> anydb_exec::Result<OwnedDatum> {
     if name.eq_ignore_ascii_case("aclexplode") {
-      let row_li = eval_aclexplode(&self.inner.ctx, &self.inner.source, arg_li)
-        .map_err(to_exec_error)?;
+      let row_li =
+        eval_aclexplode(&self.inner.ctx, &self.inner.source, arg_li).map_err(to_exec_error)?;
       let mut record_li = Vec::with_capacity(row_li.len());
       for row in row_li {
         let encoded = self.encode_record(&[
@@ -320,7 +320,9 @@ impl<B: KvClient, A: AdvisoryCall + 'static, Q: SequenceRefill + 'static> SysVie
       return Ok(OwnedDatum::Null);
     };
     let mut decode_buf = DecodeBuf::new();
-    let datum = decode_buf.decode_binary(target_ty, raw).map_err(record_error)?;
+    let datum = decode_buf
+      .decode_binary(target_ty, raw)
+      .map_err(record_error)?;
     Ok(OwnedDatum::from(datum))
   }
 

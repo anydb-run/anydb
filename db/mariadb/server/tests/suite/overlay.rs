@@ -8,6 +8,7 @@ use hipstr::LocalHipStr;
 /// Builds one database-scoped session identity.
 fn identity() -> SessionIdentity {
   SessionIdentity {
+    user_id: None,
     engine: EngineKind::MariaDb,
     tenant_id: TenantId::new(1),
     tenant_name: LocalHipStr::from("acme"),

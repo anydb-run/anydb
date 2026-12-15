@@ -38,6 +38,9 @@ use crate::{
   sched::OLTP_GROUP,
 };
 
+/// Initial HPACK capacity for the request fields besides the path.
+const HEAD_RESERVE: usize = 256;
+
 /// Bound on how long a closing connection waits for its writer to drain.
 const WRITER_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 
@@ -115,7 +118,10 @@ impl H2Shared {
     path: &str,
     extra_li: &[(&str, &str)],
   ) -> Result<Rc<StreamSlot>, GrpcError> {
-    let mut block = LocalBufMut::with_shared_cap(256 + path.len());
+    let mut block = HEAD_RESERVE
+      .checked_add(path.len())
+      .and_then(|cap| LocalBufMut::try_with_shared_cap(cap).ok())
+      .ok_or(GrpcError::Protocol("request headers too large"))?;
     let slot = {
       let mut st = self.state.borrow_mut();
       if st.closed || st.goaway {

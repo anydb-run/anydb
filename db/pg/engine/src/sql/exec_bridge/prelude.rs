@@ -10,6 +10,9 @@ pub(super) use super::{
   explain::{collect_expr_col, compute_scan_used_slot_li, unique_plan_parent},
   gin::{GinPushdown, build_gin_pushdown, plan_has_tsvector_match},
   host::{build_sys_host_if_needed_with_pl, plan_uses_ext},
+  index_scan::{
+    SecondaryIndexExecCfg, annotate_explain_index_scans, build_secondary_index_exec, scan_lock_of,
+  },
   leaf::{LeafPlan, make_leaf_fn},
   leaf_sub::{
     SubLeafCfg, SysScanCfg, build_sub_leaf, build_sys_scan_exec, collect_conjunct_li,

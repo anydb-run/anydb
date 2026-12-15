@@ -33,6 +33,9 @@ use crate::{
 /// Length of the gRPC length prefix.
 const PREFIX_LEN: usize = 5;
 
+/// The framed buffer or its wire length exceeds the supported size.
+const TXT_MSG_TOO_LARGE: &str = "message too large";
+
 /// gRPC frame flag for an uncompressed message.
 const FLAG_IDENTITY: u8 = 0x00;
 
@@ -390,25 +393,16 @@ fn decode_one<M: Message + Default>(
   )
 }
 
-/// Largest body a five-byte prefix can describe without overflowing a `u32`.
-fn frame_cap(body_len: usize) -> Result<usize, GrpcError> {
-  let total = PREFIX_LEN
-    .checked_add(body_len)
-    .ok_or(GrpcError::Protocol("message too large"))?;
-  if u32::try_from(total).is_err() {
-    return Err(GrpcError::Protocol("message too large"));
-  }
-  Ok(total)
-}
-
 /// Encodes one message into a prefixed buffer exactly once.
 ///
 /// Both the identity and the compressed paths reuse this helper, so the
 /// payload is never encoded twice.
 fn encode_prefixed<M: Message>(msg: &M) -> Result<(LocalBufMut, usize), GrpcError> {
   let body_len = msg.encoded_len();
-  let total = frame_cap(body_len)?;
-  let mut out = LocalBufMut::with_shared_cap(total);
+  let mut out = PREFIX_LEN
+    .checked_add(body_len)
+    .and_then(|cap| LocalBufMut::try_with_shared_cap(cap).ok())
+    .ok_or(GrpcError::Protocol(TXT_MSG_TOO_LARGE))?;
   out.put_slice(&[0u8; PREFIX_LEN]);
   {
     let mut writer = ProstBuf { buf: &mut out };
@@ -419,7 +413,7 @@ fn encode_prefixed<M: Message>(msg: &M) -> Result<(LocalBufMut, usize), GrpcErro
 
 /// Stamps the five-byte prefix of an already encoded identity frame.
 fn finish_identity(mut out: LocalBufMut, body_len: usize) -> Result<LocalBuf, GrpcError> {
-  let sent = u32::try_from(body_len).map_err(|_| GrpcError::Protocol("message too large"))?;
+  let sent = u32::try_from(body_len).map_err(|_| GrpcError::Protocol(TXT_MSG_TOO_LARGE))?;
   out.as_mut_slice()[1..PREFIX_LEN].copy_from_slice(&sent.to_be_bytes());
   Ok(out.freeze())
 }
@@ -464,7 +458,7 @@ pub(crate) fn encode_msg_with<M: Message>(
     return finish_identity(raw, body_len);
   }
   compressed[0] = FLAG_COMPRESSED;
-  let sent = u32::try_from(compressed_len).map_err(|_| GrpcError::Protocol("message too large"))?;
+  let sent = u32::try_from(compressed_len).map_err(|_| GrpcError::Protocol(TXT_MSG_TOO_LARGE))?;
   compressed[1..PREFIX_LEN].copy_from_slice(&sent.to_be_bytes());
   Ok(LocalBuf::from_vec(compressed))
 }

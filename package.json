@@ -7,7 +7,7 @@
     "@1-/mdt": "^0.1.14",
     "@3-/cargo_upgrade": "^0.1.4",
     "husky": "^9.1.7",
-    "pgsql-parser": "^18.4.10",
+    "pgsql-parser": "^18.4.11",
     "yargs": "^18.2.1"
   },
   "dependencies": {

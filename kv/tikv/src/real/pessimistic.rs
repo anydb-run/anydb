@@ -9,7 +9,7 @@
 use std::{cell::RefCell, mem::take, rc::Rc, time::Instant};
 
 use anydb_base::TimeoutBudget;
-use anydb_grpc::sched::{BACKGROUND_GROUP, OLTP_GROUP};
+use anydb_grpc::sched::BACKGROUND_GROUP;
 use anydb_kv_proto::{kvrpcpb, tikvpb};
 use hio::try_spawn_local_in;
 use hipstr::LocalHipStr;
@@ -17,6 +17,7 @@ use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use super::{
   TiKvClient,
+  fanout::{FanoutLabel, key_byte_cnt, map_fanout_err},
   retry_mode::RequestRound,
   route::{KvRoute, pick_pessimistic_lock, with_source},
   step_regroup,
@@ -24,10 +25,15 @@ use super::{
 use crate::{
   backend::{ForceLockResult, PessimisticReq, PessimisticResp, RollbackReq},
   error::{KvError, KvResult},
-  join::JoinGuard,
+  join::FanoutStep,
   lock::ResolvedLockCache,
   region::RegionMeta,
   txn::ReadMode,
+};
+
+const PESSIMISTIC_LABEL: FanoutLabel = FanoutLabel {
+  spawn_msg: "pessimistic lock task spawn failed",
+  task_msg: "pessimistic lock task failed",
 };
 
 /// Scalar request fields one region task needs; the key list stays per region.
@@ -391,10 +397,10 @@ impl TiKvClient {
       if remaining.is_empty() {
         break;
       }
-      let group = self.group_by_region(remaining).await?;
+      let group_li = self.group_by_region_li(remaining).await?;
       // A single region keeps the direct call: no task, no scheduling.
-      if group.len() == 1 {
-        for (_, (meta, key_li)) in group {
+      if group_li.len() == 1 {
+        for (meta, key_li) in group_li {
           match self
             .pessimistic_region(&meta, key_li, &cfg, force, &locked_li)
             .await
@@ -406,102 +412,96 @@ impl TiKvClient {
               if step_regroup(err, &mut regrouped).is_ok() {
                 continue 'regroup;
               }
-              let locked = locked_snapshot(&locked_li);
-              let error = self
-                .abort_lock(
-                  KvError::RegionError("pessimistic lock region error"),
-                  &locked,
-                  req.start_ts,
-                  req.for_update_ts,
-                )
-                .await;
-              cleanup.disarm();
-              return Err(error);
+              return Err(
+                self
+                  .abort_pessimistic_lock(
+                    KvError::RegionError("pessimistic lock region error"),
+                    &locked_li,
+                    &mut cleanup,
+                    &req,
+                  )
+                  .await,
+              );
             }
             Err(RegionLockError::Fatal(err)) => {
-              let locked = locked_snapshot(&locked_li);
-              let error = self
-                .abort_lock(err, &locked, req.start_ts, req.for_update_ts)
-                .await;
-              cleanup.disarm();
-              return Err(error);
+              return Err(
+                self
+                  .abort_pessimistic_lock(err, &locked_li, &mut cleanup, &req)
+                  .await,
+              );
             }
           }
         }
         break;
       }
-      let mut handle_li = JoinGuard::new();
-      for (_, (meta, key_li)) in group {
-        let client = self.clone();
-        let task_cfg = cfg.clone();
-        let meta_rc = Rc::new(meta);
-        let task_locked = Rc::clone(&locked_li);
-        let handle = match try_spawn_local_in(OLTP_GROUP, async move {
-          client
-            .pessimistic_region(&meta_rc, key_li, &task_cfg, force, &task_locked)
-            .await
-        }) {
-          Ok(handle) => handle,
-          Err(_) => {
-            let locked = locked_snapshot(&locked_li);
-            let error = self
-              .abort_lock(
-                KvError::RegionError("pessimistic lock task spawn failed"),
-                &locked,
-                req.start_ts,
-                req.for_update_ts,
-              )
-              .await;
-            cleanup.disarm();
-            return Err(error);
-          }
-        };
-        handle_li.push(handle);
-      }
-      // Join every task even after a failure: a sibling may already hold locks
-      // that `abort_lock` has to release, and dropping the guard discards tasks
-      // whose RPCs are still in flight.
+      // Join already in-flight siblings on failure so any region that locked on
+      // the server still registers in `locked_li`, while stopping new admissions.
       let mut fatal = None;
       let mut regroup_err = None;
-      while let Some(joined) = handle_li.join_next().await {
-        match joined {
-          Ok(Ok(outcome)) => {
-            apply_region(outcome, &mut val_map, &mut force_li, &mut done_set);
-          }
-          Ok(Err(RegionLockError::Regroup(err))) => {
-            regroup_err.get_or_insert(err);
-          }
-          Ok(Err(RegionLockError::Fatal(err))) => {
-            fatal.get_or_insert(err);
-          }
-          Err(_) => {
-            fatal.get_or_insert(KvError::RegionError("pessimistic lock task failed"));
-          }
-        }
+      if let Err(err) = self
+        .fanout_ctx()
+        .run(
+          group_li,
+          |(_, key_li)| key_byte_cnt(key_li),
+          |_, (meta, key_li)| {
+            let client = self.clone();
+            let task_cfg = cfg.clone();
+            let task_locked = Rc::clone(&locked_li);
+            async move {
+              client
+                .pessimistic_region(&meta, key_li, &task_cfg, force, &task_locked)
+                .await
+            }
+          },
+          |_, result| match result {
+            Ok(outcome) => {
+              apply_region(outcome, &mut val_map, &mut force_li, &mut done_set);
+              FanoutStep::Continue
+            }
+            Err(RegionLockError::Regroup(err)) => {
+              regroup_err.get_or_insert(err);
+              FanoutStep::StopAdmit
+            }
+            Err(RegionLockError::Fatal(err)) => {
+              fatal.get_or_insert(err);
+              FanoutStep::StopAdmit
+            }
+          },
+        )
+        .await
+      {
+        return Err(
+          self
+            .abort_pessimistic_lock(
+              map_fanout_err(err, PESSIMISTIC_LABEL),
+              &locked_li,
+              &mut cleanup,
+              &req,
+            )
+            .await,
+        );
       }
       if let Some(err) = fatal {
-        let locked = locked_snapshot(&locked_li);
-        let error = self
-          .abort_lock(err, &locked, req.start_ts, req.for_update_ts)
-          .await;
-        cleanup.disarm();
-        return Err(error);
+        return Err(
+          self
+            .abort_pessimistic_lock(err, &locked_li, &mut cleanup, &req)
+            .await,
+        );
       }
       if let Some(err) = regroup_err {
         if step_regroup(err, &mut regrouped).is_ok() {
           continue 'regroup;
         }
-        let locked = locked_snapshot(&locked_li);
-        let error = self
-          .abort_lock(
-            KvError::RegionError("pessimistic lock region error"),
-            &locked,
-            req.start_ts,
-            req.for_update_ts,
-          )
-          .await;
-        cleanup.disarm();
-        return Err(error);
+        return Err(
+          self
+            .abort_pessimistic_lock(
+              KvError::RegionError("pessimistic lock region error"),
+              &locked_li,
+              &mut cleanup,
+              &req,
+            )
+            .await,
+        );
       }
       break;
     }
@@ -517,6 +517,22 @@ impl TiKvClient {
       conflict_li: Vec::new(),
       force_li,
     })
+  }
+
+  /// Releases registered locks and disarms the cancellation guard on failure.
+  async fn abort_pessimistic_lock(
+    &self,
+    err: KvError,
+    locked_li: &LockedKeyCell,
+    cleanup: &mut LockCleanup,
+    req: &PessimisticReq,
+  ) -> KvError {
+    let locked = locked_snapshot(locked_li);
+    let out = self
+      .abort_lock(err, &locked, req.start_ts, req.for_update_ts)
+      .await;
+    cleanup.disarm();
+    out
   }
 }
 

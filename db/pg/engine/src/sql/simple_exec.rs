@@ -13,51 +13,52 @@ impl<B: KvClient> EmbedSqlSession<B> {
     abort: &AbortToken,
   ) -> PgResult<Vec<ExecOutput<'s>>> {
     Box::pin(async move {
-      let stmt_li = split_statement(sql);
+      // The splitter may parse the whole input. Charge this work once to the first
+      // statement, including when parsing itself exhausts the request budget.
+      let mut first = self.cpu_meter().await?;
+      let stmt_li = match first.run(async { split_statement(sql) }).await {
+        Ok(items) => items,
+        Err(err) => return self.finish_cpu(&first, 0, Err(err)),
+      };
+      let mut first = Some(first);
       self.output.multi_out.clear();
       self.output.multi_out.reserve(stmt_li.len().max(1));
       for text in stmt_li {
+        let mut meter = match first.take() {
+          Some(meter) => meter,
+          None => self.cpu_meter().await?,
+        };
         self.reset_output();
         if abort.is_aborted() || self.cancel_token().is_some_and(|token| token.is_aborted()) {
           let _ = pinned(|| self.abort_statement()).await;
-          return Err(self.remote_cancel_diag());
+          return self.finish_cpu(&meter, 0, Ok(Err(self.remote_cancel_diag())));
         }
         let budget = self.statement_budget(timeout);
-        let result = match self.cancel_token() {
-          Some(token) => {
-            match select(
-              Box::pin(self.dispatch(DispatchReq {
-                sql: text,
-                budget,
-                abort,
-                max_row: None,
-                param_li: Vec::new(),
-                result_fmt_li: &[],
-              })),
-              token.aborted(),
-            )
-            .await
-            {
-              Either::Left(result) => result,
-              Either::Right(()) => {
-                let _ = pinned(|| self.abort_statement()).await;
-                return Err(self.remote_cancel_diag());
-              }
-            }
-          }
-          None => {
-            Box::pin(self.dispatch(DispatchReq {
+        let result = meter
+          .track(async {
+            let cancel = self.cancel_token();
+            let dispatch = Box::pin(self.dispatch(DispatchReq {
               sql: text,
               budget,
               abort,
               max_row: None,
               param_li: Vec::new(),
               result_fmt_li: &[],
-            }))
-            .await
-          }
-        };
-        result?;
+            }));
+            if let Some(token) = cancel {
+              match select(dispatch, token.aborted()).await {
+                Either::Left(outcome) => outcome,
+                Either::Right(()) => {
+                  let _ = pinned(|| self.abort_statement()).await;
+                  Err(self.remote_cancel_diag())
+                }
+              }
+            } else {
+              dispatch.await
+            }
+          })
+          .await;
+        self.finish_cpu(&meter, 0, result)?;
         let out = MultiOut {
           col_name_li: take(&mut self.output.col_name_li),
           col_ty_li: take(&mut self.output.col_ty_li),
@@ -74,7 +75,6 @@ impl<B: KvClient> EmbedSqlSession<B> {
         };
         self.output.multi_out.push(out);
       }
-      self.flush_usage();
       Ok(
         self
           .output

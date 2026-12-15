@@ -84,7 +84,8 @@ fn select_aclexplode_field_and_star_split_two_projects() -> Result<(), Error> {
 
 #[test]
 fn from_and_lateral_aclexplode_expose_four_columns() -> Result<(), Error> {
-  let standalone = bind_plain("SELECT grantor, grantee, privilege_type, is_grantable FROM aclexplode(NULL)")?;
+  let standalone =
+    bind_plain("SELECT grantor, grantee, privilege_type, is_grantable FROM aclexplode(NULL)")?;
   let ty_li: Vec<SqlType> = standalone.output_li().iter().map(|c| c.sql_type).collect();
   assert_eq!(
     ty_li,

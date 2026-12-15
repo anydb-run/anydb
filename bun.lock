@@ -11,7 +11,7 @@
         "@1-/mdt": "^0.1.14",
         "@3-/cargo_upgrade": "^0.1.4",
         "husky": "^9.1.7",
-        "pgsql-parser": "^18.4.10",
+        "pgsql-parser": "^18.4.11",
         "yargs": "^18.2.1",
       },
     },
@@ -55,9 +55,9 @@
 
     "libpg-query": ["libpg-query@18.3.0", "", { "dependencies": { "@pgsql/types": "^18.0.0" } }, "sha512-JHoTTsuDC85VBQj74iUo61+k74dNU/ef/s3nTPnld7wX+jPUq8oNrAPi1g+CNtj0TK8YoRTQn9ROPGN4/RGVsQ=="],
 
-    "pgsql-deparser": ["pgsql-deparser@18.5.10", "", { "dependencies": { "@pgsql/quotes": "18.2.7", "@pgsql/types": "^18.0.0" } }, "sha512-hHkpP7n22TMLy8r6DjGcuih4CEF6OQyhR20GrjtGYxfutf0CAoIPuHkGHnMpwlV1CqkAv6SbmzyxLbVSj5tHGw=="],
+    "pgsql-deparser": ["pgsql-deparser@18.5.11", "", { "dependencies": { "@pgsql/quotes": "18.2.7", "@pgsql/types": "^18.0.0" } }, "sha512-OJ0gICyCqv/FLtdBsJf9vxUt8ntaRMaJDJ8MMquRfIlsa6e/ULQ0ureAPLVQnjFLyrfc6HKfVForfymEY67Y3Q=="],
 
-    "pgsql-parser": ["pgsql-parser@18.4.10", "", { "dependencies": { "@pgsql/types": "^18.0.0", "libpg-query": "18.3.0", "pgsql-deparser": "18.5.10" } }, "sha512-LilZh0ExCS6A1mq/XcDjsEpkvn+WaIcUS7KUI2DVP2j2Wj53WhFjryumOk4au5wHt4QA5Xf7hDhGfibkttFuSg=="],
+    "pgsql-parser": ["pgsql-parser@18.4.11", "", { "dependencies": { "@pgsql/types": "^18.0.0", "libpg-query": "18.3.0", "pgsql-deparser": "18.5.11" } }, "sha512-UfuAIL86Yja/CXWVshvf9OladBLC5qUYAF9EfawSJVJQl+lOlvUnFnvFeAjemXa3B5LPHSI54HaLYJ4q502Piw=="],
 
     "string-width": ["string-width@8.3.0", "", { "dependencies": { "get-east-asian-width": "^1.5.0", "strip-ansi": "^7.1.2" } }, "sha512-ZbmZM0JCihQN91dWnxoipT2KOEyHqEyfRXUyjuRhW8b/xnqPDoq4gWEVApTVa9db2wN8mmoikgFBbjh71+cGeQ=="],
 

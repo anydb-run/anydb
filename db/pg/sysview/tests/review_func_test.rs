@@ -36,6 +36,7 @@ fn int(value: i64) -> OwnedDatum {
 
 fn role(id: u64, name: &str, scope: RoleScope) -> anydb_tenant::TenantRole {
   anydb_tenant::TenantRole {
+    user_id: None,
     tenant_id: TenantId::new(1),
     role_id: RoleId::new(id),
     engine: EngineKind::Pg,

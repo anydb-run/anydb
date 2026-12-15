@@ -6,7 +6,9 @@ use core::{
 };
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{DatabaseId, EngineKind, Error as BaseError, KeyspaceId, TenantId, TimeoutBudget};
+use anydb_base::{
+  DatabaseId, EngineKind, Error as BaseError, KeyspaceId, TenantId, TimeoutBudget, cpu::GroupPolicy,
+};
 use anydb_engine_spi::{
   ConnLease, EngineAuthSpi, EngineLoginReq, IdleParkReq, RawConn, RunOutcome,
 };
@@ -78,6 +80,7 @@ pub struct ValkeyServer<B: KvClient + 'static = TiKvClient, W: RemoteWake = Noop
   tls: Option<TlsAcceptorSlot>,
   /// Deployment default tenant used when no routing hint is present.
   default_tenant: Option<LocalHipStr<'static>>,
+  pub(crate) cpu_policy: GroupPolicy,
   /// Billing ring shared with the Infra core.
   pub(crate) usage: Option<UsageSender>,
   /// Per-core pub/sub subscriber registry.
@@ -321,6 +324,7 @@ impl<B: KvClient + 'static> ValkeyServer<B, NoopWake> {
       cancel: Rc::new(RefCell::new(HashMap::new())),
       tls: None,
       default_tenant,
+      cpu_policy: GroupPolicy::default(),
       usage: None,
       pubsub: Rc::new(RefCell::new(PubSubHub::new())),
       mesh_peer: Rc::new(RefCell::new(MeshFanout::new())),
@@ -358,12 +362,17 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
   ///
   /// The raw frame is forwarded as owned bytes; only a slow command pays the
   /// argument-view materialization inside the slow log.
-  pub(crate) fn record_command(&self, session: &ValkeySession, arg_li: &[Vec<u8>], cpu_us: u64) {
+  pub(crate) fn record_command(
+    &self,
+    session: &ValkeySession,
+    arg_li: &[Vec<u8>],
+    elapsed_us: u64,
+  ) {
     self.total_cmd.set(self.total_cmd.get().saturating_add(1));
-    if cpu_us < SLOWLOG_THRESHOLD_US {
+    if elapsed_us < SLOWLOG_THRESHOLD_US {
       return;
     }
-    self.slowlog_record(session, arg_li, cpu_us);
+    self.slowlog_record(session, arg_li, elapsed_us);
   }
   /// Connections accepted by this core since start.
   #[inline]
@@ -398,6 +407,11 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     self.default_tenant = Some(tenant.into());
     self
   }
+  /// Group bindings come from the trusted administration service.
+  pub fn cpu_policy(&self) -> &GroupPolicy {
+    &self.cpu_policy
+  }
+
   /// Attaches the billing ring of the owning worker core.
   #[must_use]
   pub fn with_usage(mut self, sender: UsageSender) -> Self {

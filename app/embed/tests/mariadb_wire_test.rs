@@ -66,6 +66,7 @@ fn snapshot() -> TenantSnapshot {
     commit_ts: Tso::ZERO,
     allocation_li: vec![EngineAllocation::new(tenant_id, EngineKind::MariaDb, 7, 0)],
     role_li: vec![TenantRole {
+      user_id: None,
       tenant_id,
       role_id,
       engine: EngineKind::MariaDb,

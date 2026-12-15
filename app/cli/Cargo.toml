@@ -37,4 +37,4 @@ thiserror = "2.0.21"
 ihash = "0.2.5"
 anydb_net.workspace = true
 hio_req.workspace = true
-hio_cert = "0.1.2"
+hio_cert = "0.2.0"

@@ -88,6 +88,7 @@ impl SqlDialect for PgDialect {
       Error::Deadlock => "deadlock detected",
       Error::Unsupported(_) => "feature not supported",
       Error::ActiveTxn => "cannot run inside a transaction block",
+      Error::CpuLimit => "query CPU time limit exceeded",
       Error::Canceled => "canceling statement due to user request",
       Error::Internal(_) => "internal error",
       Error::Io(_) => "input/output error",

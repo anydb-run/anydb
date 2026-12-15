@@ -2,6 +2,10 @@
 
 use super::*;
 
+pub(crate) fn cpu_diag(err: anydb_base::Error) -> Box<PgDiag> {
+  pg_error(err.sqlstate(), err.to_string())
+}
+
 pub(super) fn deadline(ms: u64, now: Instant) -> Option<Instant> {
   (ms != 0)
     .then(|| Duration::from_millis(ms))

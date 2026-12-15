@@ -649,6 +649,7 @@ fn runtime_lookup(
   let role_id = record.role_id;
   AuthLookup {
     identity: SessionIdentity {
+      user_id: None,
       engine: EngineKind::Valkey,
       tenant_id: meta.meta.tenant_id,
       tenant_name: meta.meta.name.clone(),

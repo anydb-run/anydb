@@ -256,7 +256,6 @@ impl<B: KvClient + 'static, W: RemoteWake> ProtocolServerSpi for ValkeyServer<B,
       conn.out.clear();
       let mut control;
       let mut request_byte = 0_u64;
-      let mut cpu_total = 0_u64;
       // One absorbed `GET` run shares one storage round trip and one reply
       // window; frames the fast path drops replay through the normal path.
       let mut pending: VecDeque<Vec<Vec<u8>>> = VecDeque::new();
@@ -276,6 +275,9 @@ impl<B: KvClient + 'static, W: RemoteWake> ProtocolServerSpi for ValkeyServer<B,
         // non-empty queue every frame replays through the dispatcher, which
         // keeps the reply stream in wire order.
         if pending.is_empty()
+          // A fused read has no per-command interruption boundary.
+          && self.usage.is_none()
+          && self.group_ms(&conn.session).is_none()
           && CoreReadBatcher::claims(&conn.session, &conn.arg_buf)
           && squash.has_room()
         {
@@ -321,7 +323,6 @@ impl<B: KvClient + 'static, W: RemoteWake> ProtocolServerSpi for ValkeyServer<B,
             request_byte = frame.iter().fold(request_byte, |acc, arg| {
               acc.saturating_add(u64::try_from(arg.len()).unwrap_or(u64::MAX))
             });
-            cpu_total = cpu_total.saturating_add(per_frame_us);
             self.record_command(&conn.session, frame, per_frame_us);
           }
           for frame in batcher.take_rest(outcome.replied) {
@@ -333,18 +334,18 @@ impl<B: KvClient + 'static, W: RemoteWake> ProtocolServerSpi for ValkeyServer<B,
           // the run left unanswered sits in `pending` and the loop below
           // replays them one by one in wire order.
         } else {
-          control = match select(
-            await_either_abort(&abort, &kill_tok),
-            self.execute(&mut conn.session, &conn.arg_buf, &mut conn.out, &kill_tok),
-          )
-          .await
+          control = match self
+            .execute_until(
+              &mut conn.session,
+              &conn.arg_buf,
+              &mut conn.out,
+              &kill_tok,
+              await_either_abort(&abort, &kill_tok),
+            )
+            .await
           {
-            Either::Left(()) => {
-              self.close_conn(conn).await;
-              return RunOutcome::Closed;
-            }
-            Either::Right(Ok(control)) => control,
-            Either::Right(Err(_)) => {
+            Ok(control) => control,
+            Err(_) => {
               self.close_conn(conn).await;
               return RunOutcome::Closed;
             }
@@ -352,9 +353,8 @@ impl<B: KvClient + 'static, W: RemoteWake> ProtocolServerSpi for ValkeyServer<B,
           request_byte = conn.arg_buf.iter().fold(request_byte, |acc, arg| {
             acc.saturating_add(u64::try_from(arg.len()).unwrap_or(u64::MAX))
           });
-          let cpu_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-          cpu_total = cpu_total.saturating_add(cpu_us);
-          self.record_command(&conn.session, &conn.arg_buf, cpu_us);
+          let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+          self.record_command(&conn.session, &conn.arg_buf, elapsed_us);
           self.active.sync(&conn.session);
         }
         if let Some(lease) = conn.session.lease.take() {
@@ -393,7 +393,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ProtocolServerSpi for ValkeyServer<B,
       let reply_byte = conn.wire.take_tx_byte();
       conn
         .session
-        .add_usage(request_byte.saturating_add(reply_byte), 0, 0, cpu_total);
+        .add_usage(request_byte.saturating_add(reply_byte), 0, 0, 0);
       if write.is_err() || control == SessionControl::Close {
         self.close_conn(conn).await;
         return RunOutcome::Closed;
@@ -455,6 +455,14 @@ impl<B: KvClient + 'static, W: RemoteWake> ProtocolServerSpi for ValkeyServer<B,
     let Some(identity) = slot.identity.as_deref() else {
       return InlineOutcome::Unpark;
     };
+    if self.usage.is_some()
+      || self
+        .cpu_policy
+        .limit(identity.tenant_id, identity.role_id)
+        .is_some()
+    {
+      return InlineOutcome::Unpark;
+    }
     // A dirty tenant or an ACL commit newer than the parked scan forces the
     // full resume path, where the policy is re-synced and revalidated before
     // the socket can serve even an inline `PING`.

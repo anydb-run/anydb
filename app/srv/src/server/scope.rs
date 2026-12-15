@@ -8,15 +8,22 @@
 //! the scope at the end of a run releases the acceptor reload watch and every
 //! gRPC connection, so a later run on the same thread starts from clean state.
 
-#[cfg(any(feature = "mariadb", feature = "valkey", feature = "oracle"))]
+#[cfg(any(
+  feature = "pg",
+  feature = "mariadb",
+  feature = "valkey",
+  feature = "oracle"
+))]
 use core::cell::RefCell;
-#[cfg(any(feature = "mariadb", feature = "valkey"))]
+#[cfg(any(feature = "pg", feature = "mariadb", feature = "valkey"))]
 use std::rc::Rc;
 
 #[cfg(any(feature = "mariadb", feature = "valkey"))]
 use anydb::CoreClusterRuntime;
 #[cfg(feature = "valkey")]
 use anydb_base::KeyspaceId;
+#[cfg(any(feature = "pg", feature = "valkey"))]
+use anydb_base::cpu::GroupCache;
 #[cfg(feature = "mariadb")]
 use anydb_mariadb_server::{MariaDbAuthPlane, engine::MariaDbEngine};
 #[cfg(any(feature = "mariadb", feature = "valkey", feature = "oracle"))]
@@ -30,6 +37,9 @@ use hio::sync::Mutex;
 
 /// Lifecycle scope shared by the listeners of one event loop.
 pub struct ModuleScope {
+  /// One policy reader for all engines and listeners on this worker.
+  #[cfg(any(feature = "pg", feature = "valkey"))]
+  pub(super) group_cache: RefCell<Option<Rc<GroupCache>>>,
   /// Certificate material loaded once and hot-reloaded once per scope.
   #[cfg(any(feature = "mariadb", feature = "valkey", feature = "oracle"))]
   pub(crate) tls_slot: RefCell<Option<TlsAcceptorSlot>>,
@@ -67,6 +77,8 @@ impl ModuleScope {
   /// Creates an empty scope.
   pub const fn new() -> Self {
     Self {
+      #[cfg(any(feature = "pg", feature = "valkey"))]
+      group_cache: RefCell::new(None),
       #[cfg(any(feature = "mariadb", feature = "valkey", feature = "oracle"))]
       tls_slot: RefCell::new(None),
       #[cfg(feature = "mariadb")]

@@ -1,5 +1,6 @@
 //! TCP pipelined batch and real replica-disconnect regression for `WAIT`/`WAITAOF`.
 
+use hio::Either;
 mod support;
 
 use core::time::Duration;
@@ -143,11 +144,11 @@ async fn drain_rep_offset(rep_io: &mut TcpStream, mut offset: u64) -> u64 {
     let chunk_buf = vec![0_u8; 4096];
     let recv = rep_io.read(chunk_buf);
     match hio::select(recv, deadline).await {
-      hio::Either::Left((Ok(cnt), returned)) if cnt > 0 => {
+      Either::Left((Ok(cnt), returned)) if cnt > 0 => {
         offset = offset.saturating_add(cnt as u64);
         let _ = &returned[..cnt];
       }
-      hio::Either::Left(_) | hio::Either::Right(()) => return offset,
+      Either::Left(_) | Either::Right(()) => return offset,
     }
   }
 }

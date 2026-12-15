@@ -154,6 +154,7 @@ pub fn snapshot_with_roles(
     role_li: role_li
       .iter()
       .map(|(user, role_id, scope)| TenantRole {
+        user_id: None,
         tenant_id,
         role_id: RoleId::new(*role_id),
         engine: EngineKind::MariaDb,
@@ -203,6 +204,7 @@ fn snapshot_with_policy(
     commit_ts: Tso::ZERO,
     allocation_li: vec![EngineAllocation::new(tenant_id, EngineKind::MariaDb, 7, 0)],
     role_li: vec![TenantRole {
+      user_id: None,
       tenant_id,
       role_id,
       engine: EngineKind::MariaDb,
@@ -260,6 +262,7 @@ pub fn snapshot_for(
     commit_ts: Tso::ZERO,
     allocation_li: vec![EngineAllocation::new(tenant_id, EngineKind::MariaDb, 7, 0)],
     role_li: vec![TenantRole {
+      user_id: None,
       tenant_id,
       role_id,
       engine: EngineKind::MariaDb,

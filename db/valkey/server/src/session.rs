@@ -132,6 +132,7 @@ pub struct ValkeySession {
   pub effective: EffectiveTimeout,
   /// Accumulated billing counters of this session window.
   pub usage: UsageSlice,
+  cpu_remainder_ns: u16,
   /// Shared per-core usage ring.
   pub usage_sink: Option<UsageSink>,
   /// Whether a multi/exec transaction is open.
@@ -203,6 +204,7 @@ impl ValkeySession {
       is_tls: false,
       effective: EffectiveTimeout::default(),
       usage,
+      cpu_remainder_ns: 0,
       usage_sink: None,
       in_multi: false,
       transaction_start_db_id: None,
@@ -326,6 +328,7 @@ impl ValkeySession {
       identity.db_ceiling,
       identity.role_ceiling,
     );
+    self.cpu_remainder_ns = 0;
     self.reset_usage(identity.tenant_id, identity.db_id, identity.role_id);
     self.identity = Some(identity);
     self.policy = lookup.policy;
@@ -336,6 +339,7 @@ impl ValkeySession {
   pub fn select(&mut self, db: u64) {
     // Attribute every pending operation to the database that served it.
     self.flush_usage();
+    self.cpu_remainder_ns = 0;
     self.db_id = DatabaseId::new(db);
     let mut buf = ItoaBuffer::new();
     self.db_name = LocalHipStr::from(buf.format(db));
@@ -347,6 +351,41 @@ impl ValkeySession {
   #[inline]
   pub fn set_version(&mut self, version: RespVersion) {
     self.version = version;
+  }
+
+  /// Capture the owner before a command can switch logins or logical databases.
+  pub(crate) fn cpu_owner(&self) -> (u64, u64, u64, u64) {
+    (
+      self.usage.tenant_id,
+      self.usage.db_id,
+      self.usage.role_id,
+      self.usage.window_start_ms,
+    )
+  }
+
+  pub(crate) fn record_cpu(&mut self, owner: (u64, u64, u64, u64), ns: u64) {
+    let (tenant, db, role, window) = owner;
+    if tenant == 0 {
+      return;
+    }
+    if (tenant, db, role) == (self.usage.tenant_id, self.usage.db_id, self.usage.role_id) {
+      let ns = ns.saturating_add(u64::from(self.cpu_remainder_ns));
+      self.cpu_remainder_ns = (ns % 1000) as u16;
+      self.add_usage(0, 0, 0, ns / 1000);
+    } else if let Some(sink) = &self.usage_sink
+      && ns >= 1000
+    {
+      let mut slice = UsageSlice::new(
+        EngineKind::Valkey,
+        self.node_id,
+        TenantId::new(tenant),
+        DatabaseId::new(db),
+        RoleId::new(role),
+      );
+      slice.window_start_ms = window;
+      slice.sql_cpu_us = ns / 1000;
+      let _ = sink.record_slice(slice);
+    }
   }
 
   /// Records one command in the usage window.

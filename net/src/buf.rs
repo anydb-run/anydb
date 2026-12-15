@@ -1,9 +1,10 @@
 //! Pool-backed receive and write buffer shared across protocol transports.
 
 use hio::{
-  IoError, IoResult,
+  IoResult,
   buf::{
-    AsyncReadRent, AsyncWriteRent, AsyncWriteRentVec, BufPool, PooledBuf, Slice, WriteRentExt,
+    AsyncReadRent, AsyncWriteRent, AsyncWriteRentVec, BufPool, BufResult, IoBufMut, PooledBuf,
+    Slice, WriteRentExt,
   },
 };
 
@@ -163,49 +164,38 @@ impl RecvBuf {
 
   /// Reads into `start..end` of this buffer and hands ownership back.
   ///
-  /// The caller proves the span lies within `start <= len`, `start <= end`,
-  /// `end <= cap` and the driver's `u32` offset limit. An out-of-bounds span
-  /// returns the original buffer unchanged; a slice-construction failure that
-  /// contradicts those checks returns an error and an empty heap block.
+  /// Invalid windows return the original buffer unchanged. No I/O is
+  /// submitted until the slice has passed the driver's bounds checks.
   pub async fn read_into<S: AsyncReadRent>(
     self,
     io: &mut S,
     start: usize,
     end: usize,
   ) -> (IoResult<usize>, Self) {
-    let len = self.len();
-    let cap = self.cap();
-    if start > len || start > end || end > cap || end > u32::MAX as usize {
-      return (
-        Err(IoError::invalid_input("receive window out of bounds")),
-        self,
-      );
-    }
     match self {
-      Self::Pooled(inner) => {
-        let Ok(view) = Slice::new_mut(inner, start, end) else {
-          return (
-            // The pre-checks above already reject every invalid span, so this
-            // branch only guards against a library-side mismatch.
-            Err(IoError::invalid_input("invalid receive slice")),
-            Self::Heap(Vec::new()),
-          );
-        };
-        let (res, view) = io.read(view).await;
-        (res, Self::Pooled(view.into_inner()))
+      Self::Pooled(buf) => {
+        let (res, buf) = read_window(io, buf, start, end).await;
+        (res, Self::Pooled(buf))
       }
-      Self::Heap(vec) => {
-        let Ok(view) = Slice::new_mut(vec, start, end) else {
-          return (
-            // The pre-checks above already reject every invalid span, so this
-            // branch only guards against a library-side mismatch.
-            Err(IoError::invalid_input("invalid receive slice")),
-            Self::Heap(Vec::new()),
-          );
-        };
-        let (res, view) = io.read(view).await;
-        (res, Self::Heap(view.into_inner()))
+      Self::Heap(buf) => {
+        let (res, buf) = read_window(io, buf, start, end).await;
+        (res, Self::Heap(buf))
       }
     }
   }
+}
+
+/// Let the slice constructor validate both the initialized prefix and capacity.
+async fn read_window<S: AsyncReadRent, B: IoBufMut>(
+  io: &mut S,
+  buf: B,
+  start: usize,
+  end: usize,
+) -> BufResult<usize, B> {
+  let view = match Slice::new_mut_keep(buf, start, end) {
+    Ok(view) => view,
+    Err((err, buf)) => return (Err(err.into()), buf),
+  };
+  let (res, view) = io.read(view).await;
+  (res, view.into_inner())
 }

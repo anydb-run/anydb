@@ -264,6 +264,11 @@ impl<B: KvClient> EngineCtx<B> {
     }
   }
 
+  /// Worker-local group cache. Only the trusted login service updates bindings.
+  pub fn cpu_policy(&self) -> &GroupPolicy {
+    &self.runtime.cpu_policy
+  }
+
   /// Installs the worker usage sink bound to the Infra collector ring.
   pub fn set_usage_sink(&self, sink: UsageSink) {
     *self.runtime.usage_sink.borrow_mut() = Some(sink);
@@ -551,6 +556,7 @@ impl<B: KvClient> EngineCtx<B> {
     } = spec;
     let role_id = RoleId::new(seed_id(&format!("{}.role", tenant_id.get()), name));
     let meta = TenantRole {
+      user_id: None,
       tenant_id,
       role_id,
       engine: EngineKind::Pg,

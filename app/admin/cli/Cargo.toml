@@ -1,0 +1,22 @@
+[package]
+name = "anydb-admin"
+version = "0.1.0"
+edition = "2024"
+description = "Manage AnyDB tenant CPU groups and inspect database usage"
+keywords = ["anydb", "valkey", "tenant", "cli"]
+license = "MulanPSL-2.0"
+repository = "https://atomgit.com/anydb/anydb"
+
+[dependencies]
+anydb_admin = { version = "0.1.0", path = "../api" }
+clap_args = { version = "0.1.9", features = ["macro"] }
+hio = { version = "0.2.0", features = ["macro", "tls"] }
+hivk = "0.1.6"
+rustls = { version = "0.23.49", default-features = false, features = [
+  "std",
+  "tls12"
+] }
+rustls-graviola = "0.4.6"
+sonic-rs = "0.5.12"
+thiserror = "2.0.21"
+webpki-roots = "1.0.12"

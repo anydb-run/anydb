@@ -10,11 +10,17 @@
 //! `EXEC` replays them, and a subscribed RESP2 session is restricted to the
 //! pub/sub and connection commands the dialect allows.
 
-use core::result::Result as CoreResult;
+use core::{
+  future::{Future, pending},
+  num::NonZeroU32,
+  result::Result as CoreResult,
+};
 use std::rc::Rc;
 
 use anydb_base::{
-  DatabaseId, Error as BaseError, GuardedError, TimeoutBudget, guarded, guarded_wait, now_ms,
+  DatabaseId, Error as BaseError, GuardedError, TimeoutBudget,
+  cpu::{self, CpuMeter},
+  guarded, guarded_wait, now_ms,
 };
 use anydb_kv::KvClient;
 use anydb_valkey_proto::{
@@ -23,7 +29,7 @@ use anydb_valkey_proto::{
   put_reply_frame,
 };
 use anydb_valkey_store::{Error as StoreError, WriteCommitLog, track_write_commit};
-use hio::r#trait::RemoteWake;
+use hio::{Either, select, r#trait::RemoteWake};
 use hio_buf::LocalBufMut;
 use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
@@ -108,6 +114,11 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     Ok(true)
   }
 
+  pub(crate) fn group_ms(&self, session: &ValkeySession) -> Option<NonZeroU32> {
+    let login = session.identity.as_ref()?;
+    self.cpu_policy.limit(login.tenant_id, login.role_id)
+  }
+
   /// Serves one decoded command argument list.
   ///
   /// # Errors
@@ -115,6 +126,60 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
   /// Returns a fatal transport or reply-encoding failure; every command-level
   /// rejection is written as a RESP error and keeps the connection open.
   pub async fn execute(
+    &self,
+    session: &mut ValkeySession,
+    arg_li: &[Vec<u8>],
+    out: &mut LocalBufMut,
+    abort: &AbortToken,
+  ) -> Result<SessionControl> {
+    self
+      .execute_until(session, arg_li, out, abort, pending())
+      .await
+  }
+
+  pub(crate) async fn execute_until(
+    &self,
+    session: &mut ValkeySession,
+    arg_li: &[Vec<u8>],
+    out: &mut LocalBufMut,
+    abort: &AbortToken,
+    stop: impl Future<Output = ()>,
+  ) -> Result<SessionControl> {
+    let owner = session.cpu_owner();
+    let limit = if let Some(login) = &session.identity {
+      match self
+        .cpu_policy
+        .resolve(login.tenant_id, login.role_id, login.user_id)
+        .await
+      {
+        Ok(limit) => limit,
+        Err(_) => {
+          if session.in_multi {
+            session.txn.dirty = true;
+          }
+          put_err_msg(out, b"CPU group policy unavailable")?;
+          return Ok(SessionControl::Continue);
+        }
+      }
+    } else {
+      None
+    };
+    let mut meter = CpuMeter::new(limit);
+    // Cancel inside the meter so a disconnected client still pays for completed polls.
+    let result = meter
+      .track(select(
+        stop,
+        self.execute_inner(session, arg_li, out, abort),
+      ))
+      .await;
+    session.record_cpu(owner, meter.used_ns());
+    match result? {
+      Either::Left(()) => Err(Error::Base(BaseError::Canceled)),
+      Either::Right(outcome) => outcome,
+    }
+  }
+
+  async fn execute_inner(
     &self,
     session: &mut ValkeySession,
     arg_li: &[Vec<u8>],
@@ -172,6 +237,10 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     let sub_ok = route.is_some_and(|route| route.flag.contains(RouteFlag::SUB_OK));
     if version == RespVersion::Resp2 && session.subscribed && !sub_ok {
       put_subscribed_error(out, name)?;
+      return Ok(SessionControl::Continue);
+    }
+    if let Err(err) = cpu::checkpoint() {
+      put_err_msg(out, err.to_string().as_bytes())?;
       return Ok(SessionControl::Continue);
     }
     if session.in_multi {
@@ -253,7 +322,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     let read_op = u64::from(cat.contains(AclCatFlags::READ));
     let write_op =
       u64::from(cat.contains(AclCatFlags::WRITE) || cat.contains(AclCatFlags::DANGEROUS));
-    // CPU time is measured once by the driver around the whole command.
+    // CPU time belongs to the outer command, including script subcalls.
     session.add_usage(0, read_op, write_op, 0);
     let version = session.version;
     session.pubsub.drain(version, out)?;
@@ -562,6 +631,10 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     let mut conflict_attempt = 0_u32;
     let write_log = is_write.then(WriteCommitLog::new);
     let handled = loop {
+      if let Err(err) = cpu::checkpoint() {
+        put_err_msg(out, err.to_string().as_bytes())?;
+        return Ok(SessionControl::Continue);
+      }
       if let Some(log) = &write_log {
         log.clear();
       }
@@ -587,8 +660,22 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       };
       match result {
         Ok(handled) => {
+          if !is_write && let Err(err) = cpu::checkpoint() {
+            sink.rollback(mark);
+            drop(sink);
+            put_err_msg(out, err.to_string().as_bytes())?;
+            break true;
+          }
           drop(sink);
           break handled;
+        }
+        Err(GuardedError::Inner(
+          Error::Base(BaseError::CpuLimit) | Error::Store(StoreError::Base(BaseError::CpuLimit)),
+        )) => {
+          sink.rollback(mark);
+          drop(sink);
+          put_err_msg(out, BaseError::CpuLimit.to_string().as_bytes())?;
+          break true;
         }
         Err(GuardedError::Inner(Error::Store(StoreError::DbEpochMismatch)))
           if epoch_attempt < DB_EPOCH_RETRY =>

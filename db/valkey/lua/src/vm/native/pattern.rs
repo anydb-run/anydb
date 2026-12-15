@@ -1,5 +1,12 @@
 //! Lua 5.1 pattern engine over raw bytes.
 
+use anydb_base::cpu;
+
+use crate::{Error, Result};
+
+const CHECK_STRIDE: usize = 256;
+const MAX_DEPTH: usize = 200;
+
 /// One finished capture.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum Capture {
@@ -21,7 +28,7 @@ pub(super) struct Match {
 }
 
 /// Runs an unanchored search starting at `init`.
-pub(super) fn find(src: &[u8], pat: &[u8], init: usize, plain: bool) -> Option<Match> {
+pub(super) fn find(src: &[u8], pat: &[u8], init: usize, plain: bool) -> Result<Option<Match>> {
   if plain {
     return plain_find(src, pat, init);
   }
@@ -34,45 +41,73 @@ pub(super) fn find(src: &[u8], pat: &[u8], init: usize, plain: bool) -> Option<M
     src,
     pat,
     capture_li: Vec::new(),
+    step_cnt: 0,
+    depth: 0,
+    failure: None,
   };
-  if anchored {
-    return state.do_match(start, 0).map(|end| state.finish(start, end));
-  }
-  for at in start..=src.len() {
+  let last = if anchored { start } else { src.len() };
+  for at in start..=last {
     state.capture_li.clear();
-    if let Some(end) = state.do_match(at, 0) {
-      return Some(state.finish(at, end));
+    let end = state.do_match(at, 0);
+    if let Some(err) = state.failure.take() {
+      return Err(err);
+    }
+    if let Some(end) = end {
+      return Ok(Some(state.finish(at, end)));
     }
   }
-  None
+  Ok(None)
 }
 
-fn plain_find(src: &[u8], pat: &[u8], init: usize) -> Option<Match> {
+fn plain_find(src: &[u8], pat: &[u8], init: usize) -> Result<Option<Match>> {
   let start = init.min(src.len());
   if pat.is_empty() {
-    return Some(Match {
+    return Ok(Some(Match {
       start,
       end: start,
       capture_li: Vec::new(),
-    });
+    }));
   }
-  let hay = src.get(start..)?;
-  let at = hay.windows(pat.len()).position(|window| window == pat)?;
-  let begin = start + at;
-  Some(Match {
-    start: begin,
-    end: begin + pat.len(),
-    capture_li: Vec::new(),
-  })
+  for (at, window) in src[start..].windows(pat.len()).enumerate() {
+    if at.is_multiple_of(CHECK_STRIDE) {
+      cpu::checkpoint()?;
+    }
+    if window == pat {
+      return Ok(Some(Match {
+        start: start + at,
+        end: start + at + pat.len(),
+        capture_li: Vec::new(),
+      }));
+    }
+  }
+  Ok(None)
 }
 
 struct State<'a> {
   src: &'a [u8],
   pat: &'a [u8],
   capture_li: Vec<Capture>,
+  step_cnt: usize,
+  depth: usize,
+  failure: Option<Error>,
 }
 
 impl State<'_> {
+  // Backtracking runs inside one VM instruction. Unwind every alternative on timeout.
+  fn tick(&mut self) -> Option<()> {
+    if self.failure.is_some() {
+      return None;
+    }
+    self.step_cnt = self.step_cnt.wrapping_add(1);
+    if self.step_cnt.is_multiple_of(CHECK_STRIDE)
+      && let Err(err) = cpu::checkpoint()
+    {
+      self.failure = Some(err.into());
+      return None;
+    }
+    Some(())
+  }
+
   fn finish(&self, start: usize, end: usize) -> Match {
     Match {
       start,
@@ -82,8 +117,36 @@ impl State<'_> {
   }
 
   fn do_match(&mut self, s: usize, p: usize) -> Option<usize> {
-    let Some(&ch) = self.pat.get(p) else {
-      return Some(s);
+    self.tick()?;
+    if self.depth >= MAX_DEPTH {
+      self.failure = Some(Error::Runtime("pattern too complex"));
+      return None;
+    }
+    self.depth += 1;
+    let result = self.match_item(s, p);
+    self.depth -= 1;
+    result
+  }
+
+  fn match_item(&mut self, mut s: usize, mut p: usize) -> Option<usize> {
+    // A run of deterministic items needs no backtracking frames, even for long strings.
+    let ch = loop {
+      let Some(&ch) = self.pat.get(p) else {
+        return Some(s);
+      };
+      if matches!(ch, b'(' | b')')
+        || (ch == b'$' && p + 1 == self.pat.len())
+        || (ch == b'%' && matches!(self.pat.get(p + 1), Some(b'b' | b'f' | b'0'..=b'9')))
+      {
+        break ch;
+      }
+      let end = self.item_end(p)?;
+      if matches!(self.pat.get(end), Some(b'?' | b'*' | b'+' | b'-')) {
+        return self.do_item(s, p, end);
+      }
+      s = self.single(s, p, end)?;
+      p = end;
+      self.tick()?;
     };
     match ch {
       b'(' => {
@@ -119,7 +182,7 @@ impl State<'_> {
       }
       b'$' if p + 1 == self.pat.len() => (s == self.src.len()).then_some(s),
       b'%' => self.do_percent(s, p),
-      _ => self.do_item(s, p),
+      _ => None,
     }
   }
 
@@ -134,6 +197,7 @@ impl State<'_> {
         let mut depth = 1usize;
         let mut at = s + 1;
         while at < self.src.len() {
+          self.tick()?;
           let byte = *self.src.get(at)?;
           if byte == close {
             depth -= 1;
@@ -171,12 +235,11 @@ impl State<'_> {
         }
         self.do_match(s + len, p + 2)
       }
-      _ => self.do_item(s, p),
+      _ => None,
     }
   }
 
-  fn do_item(&mut self, s: usize, p: usize) -> Option<usize> {
-    let item_end = self.item_end(p)?;
+  fn do_item(&mut self, s: usize, p: usize, item_end: usize) -> Option<usize> {
     match self.pat.get(item_end).copied() {
       Some(b'?') => {
         let saved = self.capture_li.clone();
@@ -194,19 +257,18 @@ impl State<'_> {
         self.max_expand(next, p, item_end, item_end + 1)
       }
       Some(b'-') => self.min_expand(s, p, item_end, item_end + 1),
-      _ => {
-        let next = self.single(s, p, item_end)?;
-        self.do_match(next, item_end)
-      }
+      _ => None,
     }
   }
 
   fn max_expand(&mut self, s: usize, p: usize, item_end: usize, rest: usize) -> Option<usize> {
     let mut count = 0usize;
     while self.single(s + count, p, item_end).is_some() {
+      self.tick()?;
       count += 1;
     }
     loop {
+      self.tick()?;
       let saved = self.capture_li.clone();
       if let Some(end) = self.do_match(s + count, rest) {
         return Some(end);
@@ -221,6 +283,7 @@ impl State<'_> {
 
   fn min_expand(&mut self, mut s: usize, p: usize, item_end: usize, rest: usize) -> Option<usize> {
     loop {
+      self.tick()?;
       let saved = self.capture_li.clone();
       if let Some(end) = self.do_match(s, rest) {
         return Some(end);

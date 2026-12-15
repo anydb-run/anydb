@@ -95,6 +95,7 @@ log_init = "0.1.40"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_nt = "0.2.3"
 thiserror = "2.0.21"
+anydb_admin = { version = "0.1.0", path = "../admin/api" }
 
 [dev-dependencies]
 anydb_cli.workspace = true

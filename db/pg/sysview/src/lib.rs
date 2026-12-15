@@ -52,10 +52,10 @@ pub use scan::{
 pub use sequence::{SequenceRequest, SequenceState, SetvalRequest};
 pub use source::{
   ActivityMeta, AvailableExtensionMeta, BackendSignal, BackendSignalKind, DefaultAclMeta,
-  ExtensionMeta,
-  MetaSource, PRIV_ALL, PRIV_COLUMN_ALL, PRIV_DELETE, PRIV_INSERT, PRIV_REFERENCES, PRIV_SELECT,
-  PRIV_TRIGGER, PRIV_TRUNCATE, PRIV_UPDATE, PhysicalClamp, PublicationMeta, PublicationTableMeta,
-  ReplicationMeta, ReplicationSlotMeta, RoutineMeta, SessionAuth, SnapshotSource, SubscriptionMeta,
-  TableAclEntry, TableUsage, TriggerMeta, UsageBucket, UsageCounter, UsageSnapshot, schema_pg_oid,
+  ExtensionMeta, MetaSource, PRIV_ALL, PRIV_COLUMN_ALL, PRIV_DELETE, PRIV_INSERT, PRIV_REFERENCES,
+  PRIV_SELECT, PRIV_TRIGGER, PRIV_TRUNCATE, PRIV_UPDATE, PhysicalClamp, PublicationMeta,
+  PublicationTableMeta, ReplicationMeta, ReplicationSlotMeta, RoutineMeta, SessionAuth,
+  SnapshotSource, SubscriptionMeta, TableAclEntry, TableUsage, TriggerMeta, UsageBucket,
+  UsageCounter, UsageSnapshot, schema_pg_oid,
 };
 pub use usage::{carried_byte_sec, pg_size_pretty};

@@ -6,7 +6,7 @@ use core::pin::Pin;
 use core::{cell::RefCell, future::Future, marker::PhantomData, mem::take};
 use std::{path::PathBuf, rc::Rc, time::Instant};
 
-use anydb_base::{DatabaseId, OwnedDatum, TenantId, TimeoutBudget, TimeoutKind, now_us};
+use anydb_base::{DatabaseId, OwnedDatum, TenantId, TimeoutBudget, TimeoutKind, cpu, now_us};
 use anydb_expr::{EvalEffect, EvalPolicy};
 use anydb_kv::{KvClient, RpcUsage, TiKvClient};
 use anydb_plan::opt::DagRuntimeStat;
@@ -71,12 +71,20 @@ impl UsageDelta {
 pub struct UsageAccumulator {
   bucket: HashMap<(TenantId, DatabaseId), UsageDelta>,
   pending: UsageDelta,
+  cpu_remainder_ns: u16,
 }
 
 impl UsageAccumulator {
   /// Creates an empty accumulator.
   pub fn new() -> Self {
     Self::default()
+  }
+
+  /// Keep sub-microsecond work across statements and window flushes.
+  pub fn record_sql_cpu_ns(&mut self, ns: u64) {
+    let ns = ns.saturating_add(u64::from(self.cpu_remainder_ns));
+    self.cpu_remainder_ns = (ns % 1000) as u16;
+    self.record_sql_cpu(ns / 1000);
   }
 
   /// Records one SQL CPU slice.
@@ -357,6 +365,7 @@ impl<D: SqlDialect, P: SysViewHostSpi, B: KvClient> ExecContext<D, P, B> {
     {
       return Err(Error::Canceled);
     }
+    cpu::checkpoint()?;
     if let Some(kind) = self.budget.expired_kind(Instant::now()) {
       return Err(Error::Timeout(kind));
     }

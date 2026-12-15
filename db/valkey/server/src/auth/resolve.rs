@@ -279,6 +279,7 @@ pub(super) fn runtime_tenant_role(
     },
   );
   TenantRole {
+    user_id: existing.and_then(|role| role.user_id),
     tenant_id,
     role_id: record.role_id,
     engine: EngineKind::Valkey,

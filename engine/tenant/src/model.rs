@@ -9,7 +9,7 @@ use core::fmt;
 
 use anydb_base::{
   AuthCredential, DatabaseId, EffectiveTimeout, EngineKind, LeaseOwnerId, NodeId, RoleId,
-  RoleScope, TenantId, TimeoutCeiling, TimeoutCfg, Tso, resolve_conn_limit,
+  RoleScope, TenantId, TimeoutCeiling, TimeoutCfg, Tso, UserId, resolve_conn_limit,
 };
 use hipstr::LocalHipStr;
 
@@ -220,6 +220,8 @@ pub struct TenantRole {
   pub tenant_id: TenantId,
   /// Logical role identifier.
   pub role_id: RoleId,
+  /// Explicit cross-engine owner. Legacy and system roles have no implicit mapping.
+  pub user_id: Option<UserId>,
   /// Protocol engine this credential verifies.
   pub engine: EngineKind,
   /// PostgreSQL OID exposed on the wire.
@@ -257,6 +259,7 @@ impl fmt::Debug for TenantRole {
     f.debug_struct("TenantRole")
       .field("tenant_id", &self.tenant_id)
       .field("role_id", &self.role_id)
+      .field("user_id", &self.user_id)
       .field("engine", &self.engine)
       .field("pg_oid", &self.pg_oid)
       .field("name", &self.name)

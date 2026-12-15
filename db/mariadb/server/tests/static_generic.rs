@@ -24,6 +24,7 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 /// Builds one session identity with administrative privileges.
 fn identity() -> SessionIdentity {
   SessionIdentity {
+    user_id: None,
     engine: EngineKind::MariaDb,
     tenant_id: TenantId::new(1),
     tenant_name: LocalHipStr::from("acme"),

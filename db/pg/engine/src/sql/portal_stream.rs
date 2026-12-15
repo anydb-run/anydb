@@ -148,7 +148,6 @@ impl<B: KvClient> EmbedSqlSession<B> {
       }
     };
     let gin_pushdown_ok = !explicit && self.engine.tier2.gin_snapshot_ready(stmt_read_ts);
-    let started = Instant::now();
     let backend_pid = self.backend_pid();
     let pending_sql_cpu_us = self.usage.accum.pending().sql_cpu_us;
     let eval_effect = Rc::new(RefCell::new(EvalEffect::default()));
@@ -204,7 +203,6 @@ impl<B: KvClient> EmbedSqlSession<B> {
           col_name_li: name_li,
           col_ty_li: ty_li,
           col_tymod_li: mod_li,
-          started,
         },
       )
       .await;
@@ -276,6 +274,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
         }
       }
     }
+    cpu::checkpoint().map_err(diag::cpu_diag)?;
     let row_cnt: usize = chunk_li.iter().map(DataChunk::row_len).sum();
     stream.row_cnt = stream.row_cnt.saturating_add(row_cnt);
     Ok(StreamPull {
@@ -297,7 +296,6 @@ impl<B: KvClient> EmbedSqlSession<B> {
       schema_fence,
       fence_armed,
       row_cnt,
-      started,
       ..
     } = stream;
     drop(exec);
@@ -305,10 +303,6 @@ impl<B: KvClient> EmbedSqlSession<B> {
     if let Some(txn_rc_end) = self.txn.shared.as_ref() {
       txn_rc_end.lock().await.end_stmt_snapshot();
     }
-    self
-      .usage
-      .accum
-      .record_sql_cpu(u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX));
     let (staged, sleep_sec) = {
       let effect = eval_effect.borrow();
       (self.stage_eval_notify(&effect), effect.sleep_sec)

@@ -9,7 +9,7 @@ use ihash::{HashMap, HashMapExt};
 use prost::Message;
 
 use super::{
-  RegionKeyMap, RegionMutationMap, TiKvClient, clamp_region_end,
+  RegionGroupLi, RegionKeyLi, RegionKeyMap, RegionMutationLi, TiKvClient, clamp_region_end,
   retry_mode::{
     RegionAttemptError, RegionErrorView, RetryTarget, region_attempt_error, run_region_retry_mode,
   },
@@ -255,16 +255,27 @@ impl TiKvClient {
     Ok(out)
   }
 
-  /// Groups mutations by region reusing already-packed physical keys.
-  pub(super) async fn group_mutation_packed(
+  /// Groups physical keys by region in input first-appearance order.
+  pub(super) async fn group_by_region_li(&self, key_li: Vec<Vec<u8>>) -> KvResult<RegionKeyLi> {
+    let route_li = self.resolve_batch(&key_li).await?;
+    let mut index_map: HashMap<u64, usize> = HashMap::new();
+    let mut out: RegionKeyLi = Vec::new();
+    for (key, meta) in key_li.into_iter().zip(route_li) {
+      push_region_item(&mut index_map, &mut out, meta?, key);
+    }
+    Ok(out)
+  }
+
+  /// Groups mutations by region in input order reusing already-packed physical keys.
+  pub(super) async fn group_mutation_li(
     &self,
     mutation_li: &[MutationEntry],
     key_li: &[Vec<u8>],
-  ) -> KvResult<RegionMutationMap> {
+  ) -> KvResult<RegionMutationLi> {
     let route_li = self.resolve_batch(key_li).await?;
-    let mut out: RegionMutationMap = HashMap::new();
+    let mut index_map: HashMap<u64, usize> = HashMap::new();
+    let mut out: RegionMutationLi = Vec::new();
     for ((entry, key), meta) in mutation_li.iter().zip(key_li).zip(route_li) {
-      let meta = meta?;
       let mutation = kvrpcpb::Mutation {
         op: match entry.op {
           MutOp::Put => kvrpcpb::Op::Put as i32,
@@ -276,11 +287,7 @@ impl TiKvClient {
         value: entry.value.clone(),
         assertion: entry.assertion.map_or(0, |assertion| assertion as i32),
       };
-      out
-        .entry(meta.id)
-        .or_insert_with(|| (meta, Vec::new()))
-        .1
-        .push(mutation);
+      push_region_item(&mut index_map, &mut out, meta?, mutation);
     }
     Ok(out)
   }
@@ -365,6 +372,24 @@ impl TiKvClient {
     }
     out
   }
+}
+
+/// Appends one key or mutation into an order-preserving region bucket list.
+fn push_region_item<T>(
+  index_map: &mut HashMap<u64, usize>,
+  out: &mut RegionGroupLi<T>,
+  meta: Rc<RegionMeta>,
+  item: T,
+) {
+  if let Some(&pos) = index_map.get(&meta.id)
+    && let Some((_, bucket)) = out.get_mut(pos)
+  {
+    bucket.push(item);
+    return;
+  }
+  let pos = out.len();
+  index_map.insert(meta.id, pos);
+  out.push((meta, vec![item]));
 }
 
 /// Rejects a multiplexed response of the wrong kind.

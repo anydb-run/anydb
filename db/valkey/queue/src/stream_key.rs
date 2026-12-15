@@ -171,6 +171,26 @@ pub(crate) fn pel_range(
   Ok((begin, end))
 }
 
+/// Inclusive and exclusive bounds of one group-wide pending range inside an
+/// identifier interval.
+pub(crate) fn pel_bound_range(
+  tenant_id: TenantId,
+  phys: PhysDb,
+  version: u64,
+  group: &[u8],
+  range: (IdBound, IdBound),
+) -> Result<ByteRange> {
+  let (start, end) = range;
+  let (prefix, prefix_end) = pel_range(tenant_id, phys, version, group)?;
+  let low = pel_endpoint(&prefix, &prefix_end, start, false, |id| {
+    pel_key(tenant_id, phys, version, group, id)
+  })?;
+  let high = pel_endpoint(&prefix, &prefix_end, end, true, |id| {
+    pel_key(tenant_id, phys, version, group, id)
+  })?;
+  Ok((low, high))
+}
+
 /// Consumer-scoped pending index key of one identifier.
 pub(crate) fn consumer_pel_key(
   tenant_id: TenantId,
@@ -184,6 +204,55 @@ pub(crate) fn consumer_pel_key(
   push_name(&mut payload, consumer)?;
   payload.extend_from_slice(&encode_id(id));
   Ok(sub_key(tenant_id, phys, version, SubTag::Group, &payload))
+}
+
+/// Inclusive and exclusive bounds of one consumer pending index inside an
+/// identifier interval.
+pub(crate) fn consumer_pel_range(
+  tenant_id: TenantId,
+  phys: PhysDb,
+  version: u64,
+  group: &[u8],
+  consumer: &[u8],
+  range: (IdBound, IdBound),
+) -> Result<ByteRange> {
+  let (start, end) = range;
+  let mut payload = group_payload(GROUP_CONSUMER_PEL_TAG, group)?;
+  push_name(&mut payload, consumer)?;
+  let prefix = sub_key(tenant_id, phys, version, SubTag::Group, &payload);
+  let prefix_end = prefix_end_or_empty(&prefix);
+  let make_key = |id: StreamId| {
+    let mut key_payload = payload.clone();
+    key_payload.extend_from_slice(&encode_id(id));
+    Ok(sub_key(
+      tenant_id,
+      phys,
+      version,
+      SubTag::Group,
+      &key_payload,
+    ))
+  };
+  let low = pel_endpoint(&prefix, &prefix_end, start, false, make_key)?;
+  let high = pel_endpoint(&prefix, &prefix_end, end, true, make_key)?;
+  Ok((low, high))
+}
+
+fn pel_endpoint(
+  prefix: &[u8],
+  prefix_end: &[u8],
+  bound: IdBound,
+  is_high: bool,
+  make_key: impl FnOnce(StreamId) -> Result<Vec<u8>>,
+) -> Result<Vec<u8>> {
+  match (bound, is_high) {
+    (IdBound::Minus, _) => Ok(prefix.to_vec()),
+    (IdBound::Plus, _) => Ok(prefix_end.to_vec()),
+    (IdBound::Included(id), false) | (IdBound::Excluded(id), true) => make_key(id),
+    (IdBound::Excluded(id), false) | (IdBound::Included(id), true) => match id.succ() {
+      Some(next) => make_key(next),
+      None => Ok(prefix_end.to_vec()),
+    },
+  }
 }
 
 /// Inclusive and exclusive bounds of one consumer pending index, optionally

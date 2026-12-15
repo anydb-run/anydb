@@ -15,6 +15,7 @@ mod checksum;
 mod clock;
 mod cold;
 mod column_view;
+pub mod cpu;
 mod credential;
 pub mod crypto;
 mod datum;
@@ -77,7 +78,7 @@ pub use hash::{
 };
 pub use id::{
   ColId, DatabaseId, HandleKind, IndexId, Oid, PhysExtent, PrivFlag, RoleId, RoleScope, SchemaId,
-  ScopeId, StorageEpoch, TableId, TenantId, TenantScope, UserTenantId,
+  ScopeId, StorageEpoch, TableId, TenantId, TenantScope, UserId, UserTenantId,
 };
 pub use identity::{LeaseOwnerId, NodeId};
 pub use json::{
