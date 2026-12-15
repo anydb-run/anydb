@@ -192,24 +192,7 @@ pub(super) fn make_leaf_fn<B: KvClient>(
         });
         let child_meta_li = part_child_map.get(&scan.table_id);
         let is_partitioned = child_meta_li.is_some();
-        let scan_lock = plan
-          .lock_li
-          .iter()
-          .find(|spec| spec.plan == id)
-          .map(|spec| {
-            let strength = match spec.strength {
-              AstLockStrength::Update => StoreLockStrength::Update,
-              AstLockStrength::NoKeyUpdate => StoreLockStrength::NoKeyUpdate,
-              AstLockStrength::Share => StoreLockStrength::Share,
-              AstLockStrength::KeyShare => StoreLockStrength::KeyShare,
-            };
-            let policy = match spec.wait {
-              AstLockWait::Block => LockWait::Block,
-              AstLockWait::NoWait => LockWait::NoWait,
-              AstLockWait::SkipLocked => LockWait::SkipLocked,
-            };
-            (strength, policy)
-          });
+        let scan_lock = scan_lock_of(plan, id);
 
         // 1. GIN candidate pushdown when a `to_tsvector(col) @@ query` or stored `tsvector @@ query` predicate matched.
         if !is_partitioned && let Some(cand_li) = gin_cand_map.get(&id) {
@@ -275,12 +258,18 @@ pub(super) fn make_leaf_fn<B: KvClient>(
           })));
         }
 
+        let used_slot_li = compute_scan_used_slot_li(
+          plan,
+          id,
+          projection.len().saturating_add(scan.sys_col_li.len()),
+        );
         let hint_ctx = ScanHintCtx {
           plan,
           scan_id: id,
           pred_ctx: &pred_ctx,
           meta: &meta,
           projection: &projection,
+          used_slot_li: used_slot_li.as_deref(),
           slot: &eval_slot,
           now_micro: Some(stmt_now_micro),
         };
@@ -296,38 +285,31 @@ pub(super) fn make_leaf_fn<B: KvClient>(
           )))));
         }
 
-        // 3. Transactional secondary index lookup; the index side streams from
-        // TiKV through the shared coprocessor client when one exists.
+        // 3. Transactional secondary index scan (covering or two-stage lookup).
         if !is_partitioned
           && scan.sys_col_li.is_empty()
           && scan_lock.is_none()
           && let Some(idx_pick) = select_best_secondary_index(&hint_ctx, &range_hint)
         {
-          let mut lookup = IndexLookUpExec::from_index(
-            store,
-            Rc::clone(&txn),
-            idx_pick.index,
-            projection,
-            out_ty,
-          )?;
-          if let Some(shared_copr) = &copr_client {
-            lookup = lookup.with_copr(Rc::clone(shared_copr));
-          }
           // `pushdown.range_li` holds primary-key bound derived from the scan
           // key slot, not bound of this locally chosen secondary index.
-          lookup = lookup.with_range(idx_pick.start, idx_pick.stop);
-          if idx_pick.reverse {
-            lookup = lookup.with_reverse(true);
-          }
-          if let Some(lim) = idx_pick.limit {
-            lookup = lookup.with_limit(lim);
-          }
-          if let Some(pred) = residual {
-            lookup = lookup.with_residual(pred);
-          }
-          return Ok(Some(Box::new(PhysExec::Scan(Box::new(
-            ScanExec::IndexLookUp(lookup),
-          )))));
+          return Ok(Some(build_secondary_index_exec(SecondaryIndexExecCfg {
+            store,
+            txn: Rc::clone(&txn),
+            copr_client: copr_client.as_ref(),
+            meta: &meta,
+            index: idx_pick.index.clone(),
+            scan_scope_id: scan.scope_id,
+            projection,
+            used_slot_li: used_slot_li.as_deref(),
+            out_ty,
+            sys_col_li: &scan.sys_col_li,
+            has_lock: false,
+            allow_covering: true,
+            pushdown_range: None,
+            hint: Some(idx_pick),
+            residual,
+          })?));
         }
 
         // 4. Real TiKV coprocessor DAG compiled once from the splitter output.
@@ -417,11 +399,8 @@ pub(super) fn make_leaf_fn<B: KvClient>(
         if let Some((strength, policy)) = scan_lock {
           table_scan = table_scan.with_lock(strength, policy);
         }
-        if let Some(used_slot_li) = compute_scan_used_slot_li(
-          plan,
-          id,
-          projection.len().saturating_add(scan.sys_col_li.len()),
-        ) && used_slot_li.len() < projection.len().saturating_add(scan.sys_col_li.len())
+        if let Some(used_slot_li) = used_slot_li
+          && used_slot_li.len() < projection.len().saturating_add(scan.sys_col_li.len())
         {
           table_scan = table_scan.with_decode_slot_li(used_slot_li);
         }
@@ -475,7 +454,7 @@ pub(super) fn make_leaf_fn<B: KvClient>(
         let handle = handle_col(&meta);
         let store = TableStore::new(meta.clone(), handle).map_err(ExecError::from)?;
         let projection = extract_col_ref_li(plan, scan.col_li.clone())?;
-        let out_ty: Vec<SqlType> = projection
+        let mut out_ty: Vec<SqlType> = projection
           .iter()
           .map(|cid| {
             meta
@@ -483,6 +462,9 @@ pub(super) fn make_leaf_fn<B: KvClient>(
               .map_or(SqlType::Unknown, |col| col.pg_type)
           })
           .collect();
+        for sys in &scan.sys_col_li {
+          out_ty.push(sys.sql_type());
+        }
         let residual = scan.filter.map(|expr| {
           Predicate::Bound(ScalarExpr::Bound(Box::new(anydb_exec::BoundScalar {
             plan: Rc::clone(&plan_for_leaf),
@@ -493,11 +475,14 @@ pub(super) fn make_leaf_fn<B: KvClient>(
             }),
           })))
         });
-        if let Some(index) = meta
-          .index_li
-          .iter()
-          .find(|item| item.index_id == scan.index_id)
-          .cloned()
+        let scan_lock = scan_lock_of(plan, id);
+        if scan.sys_col_li.is_empty()
+          && scan_lock.is_none()
+          && let Some(index) = meta
+            .index_li
+            .iter()
+            .find(|item| item.index_id == scan.index_id)
+            .cloned()
         {
           let eval_slot = SlotValue {
             param_li: param_owned.clone(),
@@ -513,51 +498,51 @@ pub(super) fn make_leaf_fn<B: KvClient>(
             slot: &eval_slot,
             now_micro: Some(stmt_now_micro),
           });
-          let mut lookup = IndexLookUpExec::from_index(
-            store,
-            Rc::clone(&txn),
-            index.clone(),
-            projection.clone(),
-            out_ty,
-          )?;
-          if let Some(shared_copr) = &copr_client {
-            lookup = lookup.with_copr(Rc::clone(shared_copr));
-          }
-          let pushdown_range_li = pushdown_map
-            .get(&id)
-            .map_or(&[][..], |pushdown| pushdown.range_li.as_slice());
-          if let Some((start, stop)) = pushdown_index_range(&meta, &index, pushdown_range_li) {
-            lookup = lookup.with_range(start, stop);
-          }
+          let pushdown_range = pushdown_index_range(
+            &meta,
+            &index,
+            pushdown_map
+              .get(&id)
+              .map_or(&[][..], |pushdown| pushdown.range_li.as_slice()),
+          );
+          let used_slot_li = compute_scan_used_slot_li(plan, id, projection.len());
           let hint_ctx = ScanHintCtx {
             plan,
             scan_id: id,
             pred_ctx: &pred_ctx,
             meta: &meta,
             projection: &projection,
+            used_slot_li: used_slot_li.as_deref(),
             slot: &eval_slot,
             now_micro: Some(stmt_now_micro),
           };
-          if is_plain_btree(&index)
-            && let Some(idx_hint) = build_index_lookup_hint(&hint_ctx, &index)
-          {
-            lookup = lookup.with_range(idx_hint.start, idx_hint.stop);
-            if idx_hint.reverse {
-              lookup = lookup.with_reverse(true);
-            }
-            if let Some(lim) = idx_hint.limit {
-              lookup = lookup.with_limit(lim);
-            }
-          }
-          if let Some(pred) = residual {
-            lookup = lookup.with_residual(pred);
-          }
-          return Ok(Some(Box::new(PhysExec::Scan(Box::new(
-            ScanExec::IndexLookUp(lookup),
-          )))));
+          let hint = is_plain_btree(&index)
+            .then(|| build_index_lookup_hint(&hint_ctx, &index))
+            .flatten();
+          return Ok(Some(build_secondary_index_exec(SecondaryIndexExecCfg {
+            store,
+            txn: Rc::clone(&txn),
+            copr_client: copr_client.as_ref(),
+            meta: &meta,
+            index,
+            scan_scope_id: scan.scope_id,
+            projection,
+            used_slot_li: used_slot_li.as_deref(),
+            out_ty,
+            sys_col_li: &scan.sys_col_li,
+            has_lock: false,
+            allow_covering: scan.index_only,
+            pushdown_range,
+            hint,
+            residual,
+          })?));
         }
         let proj_len = projection.len();
-        let mut table_scan = TableScanExec::new(store, Rc::clone(&txn), projection, out_ty);
+        let mut table_scan = TableScanExec::new(store, Rc::clone(&txn), projection, out_ty)
+          .with_sys_col_li(scan.sys_col_li.clone());
+        if let Some((strength, policy)) = scan_lock {
+          table_scan = table_scan.with_lock(strength, policy);
+        }
         if let Some(pred) = residual {
           table_scan = table_scan.with_residual(pred);
           if let Some(filter_expr) = scan.filter {

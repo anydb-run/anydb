@@ -25,6 +25,20 @@ pub(crate) async fn execute_explain<B: KvClient>(
 
     check_billing_privilege(plan, ctx.auth)?;
     let mut inner_plan = plan.clone().with_root(inner_root);
+    if !matches!(
+      inner_plan.node(inner_root),
+      Some(
+        PlanNode::Insert(_)
+          | PlanNode::Update(_)
+          | PlanNode::Delete(_)
+          | PlanNode::Merge(_)
+          | PlanNode::Copy(_)
+          | PlanNode::Ddl(_)
+          | PlanNode::Explain(_)
+      )
+    ) {
+      inner_plan.stmt_kind = StmtKind::Select;
+    }
     let _ = prune_columns(&mut inner_plan);
     let inner_ref = PlanIr::as_ref(&inner_plan);
     let split_ctx = build_splitter_ctx_for_leaf(ctx, &inner_ref, inner_root);
@@ -34,7 +48,10 @@ pub(crate) async fn execute_explain<B: KvClient>(
     let dag_stat =
       (option.analyze && option.tikv).then(|| Rc::new(RefCell::new(DagRuntimeStat::default())));
 
-    let cost_li = estimate_cost_li(&inner_ref, inner_root);
+    let mut explain_plan = inner_plan.clone();
+    annotate_explain_index_scans(ctx, &mut explain_plan, &param_li);
+    let explain_ref = PlanIr::as_ref(&explain_plan);
+    let cost_li = estimate_cost_li(&explain_ref, inner_root);
     let stat_src = if option.analyze {
       // `ANALYZE` actually runs the statement, including any data-modifying
       // CTE, so table privileges are enforced before the first write.
@@ -70,9 +87,8 @@ pub(crate) async fn execute_explain<B: KvClient>(
     let stat_guard = dag_stat.as_ref().map(|stat| stat.borrow());
     let tikv_dag = TiKvDag::from_pushdown(&pushdown, stat_guard.as_deref());
     let name_src = build_explain_name_src(ctx.engine, ctx.auth);
-    let plan_ref = PlanIr::as_ref(plan);
     explain(
-      &plan_ref,
+      &explain_ref,
       &option,
       &name_src,
       &stat_src,
@@ -88,27 +104,31 @@ pub(super) fn build_explain_name_src<B: KvClient>(
   auth: &SessionIdentity,
 ) -> ExplainNameSrc {
   let dir = engine.catalog.dir.borrow();
-  let relation_li = dir
-    .table_li(auth.tenant_id, auth.db_id)
-    .map(|(name, table)| {
-      let schema = dir
-        .schema_by_id(auth.tenant_id, auth.db_id, table.meta.schema_id)
-        .map_or("public", |schema| schema.name.as_str());
-      (table.meta.table_id, RelationName::new(schema, name))
-    })
-    .collect();
+  let mut relation_li = HashMap::new();
+  let mut index_li = HashMap::new();
+  for (name, table) in dir.table_li(auth.tenant_id, auth.db_id) {
+    let schema = dir
+      .schema_by_id(auth.tenant_id, auth.db_id, table.meta.schema_id)
+      .map_or("public", |schema| schema.name.as_str());
+    relation_li.insert(table.meta.table_id, RelationName::new(schema, name));
+    for index in &table.meta.index_li {
+      index_li.insert(index.index_id, index.name.as_str().to_owned());
+    }
+  }
   let view_li = RELATION_LI
     .iter()
     .map(|spec| (spec.oid, RelationName::new(spec.schema, spec.name)))
     .collect();
   ExplainNameSrc {
     relation_li,
+    index_li,
     view_li,
   }
 }
 
 pub(super) struct ExplainNameSrc {
   pub(super) relation_li: HashMap<TableId, RelationName>,
+  pub(super) index_li: HashMap<IndexId, String>,
   pub(super) view_li: HashMap<u32, RelationName>,
 }
 
@@ -117,8 +137,8 @@ impl ExplainName for ExplainNameSrc {
     self.relation_li.get(&table_id)
   }
 
-  fn index_name(&self, _index_id: IndexId) -> Option<&str> {
-    None
+  fn index_name(&self, index_id: IndexId) -> Option<&str> {
+    self.index_li.get(&index_id).map(String::as_str)
   }
 
   fn view(&self, view_id: u32) -> Option<&RelationName> {

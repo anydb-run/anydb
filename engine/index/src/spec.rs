@@ -12,17 +12,18 @@ use core::cell::OnceCell;
 
 use anydb_base::{ColId, Datum, HandleKind, IndexId, KeyRange, ScopeId, SqlType, TenantId};
 use anydb_catalog::{FIRST_USER_PHYS_TABLE_ID, IndexKeyAttr, IndexMeta, IndexState};
-use anydb_tuple::{INT_TAG, NON_UNIQUE_INDEX_VALUE, decode_i64};
+use anydb_tuple::{NON_UNIQUE_INDEX_VALUE, decode_i64};
 
 use crate::{
   error::{Error, Result},
   expr::ExprPlan,
   global::{decode_global_index_value, encode_global_index_value, is_global_index_value},
   key::{
-    Handle, INDEX_INT_HANDLE_LEN, IndexEntry, IndexKeyBuf, LOCAL_INCLUDE_TAG,
-    LOCAL_UNIQUE_INCLUDE_TAG, ScalarValue, decode_index_tail, decode_key_datum_li,
-    decode_unique_value, decode_value_datum_li, encode_key_col_into, encode_unique_value,
-    encode_value_datum, index_prefix, index_range, validate_layout,
+    Handle, IndexEntry, IndexKeyBuf, LOCAL_INCLUDE_TAG, LOCAL_UNIQUE_INCLUDE_TAG, ScalarValue,
+    covering_include_raw, decode_covering_key_into, decode_covering_value_into, decode_index_tail,
+    decode_key_datum_li, decode_unique_value, decode_value_datum_li, encode_key_col_into,
+    encode_unique_value, encode_value_datum, index_prefix, index_range, split_local_unique_include,
+    validate_index_tail, validate_layout,
   },
   row::RowView,
 };
@@ -585,40 +586,22 @@ impl IndexSpec {
       Some(handle)
     };
     let has_include = !self.include_col_li.is_empty();
-    let first = value.first().copied();
-
-    let (handle, include_li) = if self.unique {
-      match (tail_handle, has_include) {
-        (Some(handle), true) => {
-          if first != Some(LOCAL_INCLUDE_TAG) {
-            return Err(Error::CorruptEntry(
-              "demoted unique entry has no include tag",
-            ));
-          }
-          (handle, decode_include(self, &value[1..])?)
-        }
-        (Some(handle), false) => {
-          require_marker(value)?;
-          (handle, Vec::new())
-        }
-        (None, true) => {
-          if first != Some(LOCAL_UNIQUE_INCLUDE_TAG) {
-            return Err(Error::CorruptEntry("unique include entry has no tag"));
-          }
-          decode_local_unique_include(self, value)?
-        }
-        (None, false) => (decode_unique_value(value, self.handle_kind)?, Vec::new()),
+    let (handle, include_li) = match (self.unique, tail_handle, has_include) {
+      (true, Some(handle), _) => {
+        let include_raw = covering_include_raw(true, has_include, self.handle_kind, value, true)?;
+        let include_li = include_raw.map_or_else(|| Ok(Vec::new()), |raw| decode_include(self, raw))?;
+        (handle, include_li)
       }
-    } else {
-      let handle = tail_handle.ok_or(Error::CorruptEntry("non-unique entry has no handle tail"))?;
-      if has_include {
-        if first != Some(LOCAL_INCLUDE_TAG) {
-          return Err(Error::CorruptEntry("covered entry has no include tag"));
-        }
-        (handle, decode_include(self, &value[1..])?)
-      } else {
-        require_marker(value)?;
-        (handle, Vec::new())
+      (true, None, true) => {
+        let _ = covering_include_raw(true, true, self.handle_kind, value, false)?;
+        decode_local_unique_include(self, value)?
+      }
+      (true, None, false) => (decode_unique_value(value, self.handle_kind)?, Vec::new()),
+      (false, None, _) => return Err(Error::CorruptEntry("non-unique entry has no handle tail")),
+      (false, Some(handle), _) => {
+        let include_raw = covering_include_raw(false, has_include, self.handle_kind, value, true)?;
+        let include_li = include_raw.map_or_else(|| Ok(Vec::new()), |raw| decode_include(self, raw))?;
+        (handle, include_li)
       }
     };
     Ok(DecodedIndexEntry {
@@ -627,6 +610,53 @@ impl IndexSpec {
       handle,
       partition_phys_table_id,
     })
+  }
+
+  /// Decodes only requested `(key_pos_li, include_pos_li)` from raw KV bytes.
+  ///
+  /// Unrequested columns and handles are structurally validated without
+  /// allocating payloads or `Handle` buffers.
+  pub fn decode_covering_bytes_into(
+    &self,
+    key: &[u8],
+    value: &[u8],
+    need_pos: (&[usize], &[usize]),
+    out_key_li: &mut Vec<ScalarValue>,
+    out_include_li: &mut Vec<ScalarValue>,
+  ) -> Result<()> {
+    let (need_key_pos_li, need_include_pos_li) = need_pos;
+    if !self.key_attr_li.is_empty() && self.key_attr_li.len() != self.key_col_li.len() {
+      return Err(Error::InvalidSpec("index key attribute count does not match key columns"));
+    }
+    let body = key.strip_prefix(self.cached_prefix()?)
+      .ok_or(Error::CorruptEntry("entry is outside the index prefix"))?;
+    let (any_null, tail) =
+      decode_covering_key_into(body, self.key_column_cnt(), need_key_pos_li, out_key_li)?;
+    let has_tail = !tail.is_empty();
+    if has_tail {
+      validate_index_tail(tail, self.handle_kind)?;
+      if self.unique && (self.nulls_not_distinct || !any_null) {
+        return Err(Error::CorruptEntry("unique entry carries an unexpected handle tail"));
+      }
+    }
+    let payload = self.split_value(value)?.payload;
+    if let Some(include_raw) = covering_include_raw(
+      self.unique,
+      !self.include_col_li.is_empty(),
+      self.handle_kind,
+      payload,
+      has_tail,
+    )? {
+      decode_covering_value_into(
+        include_raw,
+        self.include_col_li.len(),
+        need_include_pos_li,
+        out_include_li,
+      )?;
+    } else {
+      out_include_li.clear();
+    }
+    Ok(())
   }
 
   /// Strips the partition frame of a global index value.
@@ -664,15 +694,6 @@ struct SplitValue<'a> {
   payload: &'a [u8],
 }
 
-/// Rejects a value that is not the non-unique marker.
-fn require_marker(value: &[u8]) -> Result<()> {
-  if value == NON_UNIQUE_INDEX_VALUE.as_slice() {
-    Ok(())
-  } else {
-    Err(Error::CorruptEntry("unexpected non-unique index value"))
-  }
-}
-
 /// Decodes an `INCLUDE` payload and validates the declared column count.
 fn decode_include(spec: &IndexSpec, raw: &[u8]) -> Result<Vec<ScalarValue>> {
   let include_li = decode_value_datum_li(raw)?;
@@ -687,34 +708,11 @@ fn decode_local_unique_include(
   spec: &IndexSpec,
   value: &[u8],
 ) -> Result<(Handle, Vec<ScalarValue>)> {
-  let common = match value.get(1) {
-    Some(0) => false,
-    Some(1) => true,
-    Some(_) => return Err(Error::CorruptEntry("local unique include flag")),
-    None => return Err(Error::CorruptEntry("local unique include header")),
-  };
-  let len_raw = value
-    .get(2..4)
-    .ok_or(Error::CorruptEntry("local unique include header"))?;
-  let mut len_buf = [0_u8; 2];
-  len_buf.copy_from_slice(len_raw);
-  let len = usize::from(u16::from_le_bytes(len_buf));
-  let handle_byte = value
-    .get(4..4 + len)
-    .ok_or(Error::CorruptEntry("local unique include handle"))?;
-  let include_raw = value
-    .get(4 + len..)
-    .ok_or(Error::CorruptEntry("local unique include payload"))?;
+  let (common, handle_byte, include_raw) = split_local_unique_include(value)?;
   let include_li = decode_include(spec, include_raw)?;
   let handle = if common {
-    if handle_byte.is_empty() {
-      return Err(Error::CorruptEntry("empty common handle"));
-    }
     Handle::Common(handle_byte.to_vec())
   } else {
-    if handle_byte.len() != INDEX_INT_HANDLE_LEN || handle_byte.first() != Some(&INT_TAG) {
-      return Err(Error::CorruptEntry("local unique integer handle width"));
-    }
     Handle::Int(decode_i64(&handle_byte[1..])?)
   };
   Ok((handle, include_li))

@@ -9,8 +9,11 @@
 
 use core::mem::size_of;
 
-use anydb_base::ColId;
+use anydb_base::{ColId, ScopeId, SqlType};
 use anydb_catalog::{ConstraintKind, IndexKeyAttr, IndexMeta, TableMeta};
+use anydb_index::ScalarValue;
+
+use crate::ir::{CoveringColSpec, CoveringScanPlan, CoveringSource, SystemColumn};
 
 /// Predicate class one column exposes to index matching.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,7 +139,7 @@ pub fn score_index_li<'a>(meta: &'a TableMeta, probe: &IndexProbe<'_>) -> Vec<In
     .map(|index| {
       let eq_prefix_len = equality_prefix_len(index, probe.pred_li);
       let range_after_prefix = range_after_prefix(index, probe.pred_li, eq_prefix_len);
-      let covering = index_covers(index, probe.projection_li);
+      let covering = index_covers(meta, index, probe.projection_li);
       let ordered = index_orders(index, probe.order_col_li, eq_prefix_len);
       IndexChoice {
         index,
@@ -206,16 +209,141 @@ fn range_after_prefix(index: &IndexMeta, pred_li: &[IndexPredicate], prefix: usi
   })
 }
 
-/// Whether the index alone supplies every projected column.
+/// Inputs for deciding whether an index scan can read the index without
+/// fetching base-table rows.
+#[derive(Debug, Clone, Copy)]
+pub struct CoveringCheck<'a> {
+  /// Base table catalog metadata.
+  pub table: &'a TableMeta,
+  /// Candidate secondary index metadata.
+  pub index: &'a IndexMeta,
+  /// Isolation scope bound on the scan node.
+  pub scan_scope_id: Option<ScopeId>,
+  /// Columns in scan projection order.
+  pub projection_li: &'a [ColId],
+  /// Optional subset of scan slots actually read by enclosing operators.
+  pub used_slot_li: Option<&'a [usize]>,
+  /// Implicit system columns requested by the scan node.
+  pub sys_col_li: &'a [SystemColumn],
+  /// Whether the scan acquires pessimistic row locks.
+  pub has_lock: bool,
+}
+
+/// Resolves where one column can be reconstructed losslessly from `index`.
+fn covering_source(
+  table: &TableMeta,
+  index: &IndexMeta,
+  col_id: ColId,
+) -> Option<(SqlType, usize, bool)> {
+  let col = table.column(col_id)?;
+  if col.dropped {
+    return None;
+  }
+  if ScalarValue::is_covering_key_type(col.pg_type)
+    && let Some(pos) = index.key_col_li.iter().position(|cid| *cid == col_id)
+  {
+    return Some((col.pg_type, pos, true));
+  }
+  if ScalarValue::is_covering_include_type(col.pg_type)
+    && let Some(pos) = index.include_col_li.iter().position(|cid| *cid == col_id)
+  {
+    return Some((col.pg_type, pos, false));
+  }
+  None
+}
+
+/// Builds the shared covering-scan descriptor when every required column is
+/// losslessly reconstructible from `index` without base-table lookup.
+pub fn build_covering_scan_plan(req: &CoveringCheck<'_>) -> Option<CoveringScanPlan> {
+  if !is_plain_btree(req.index) || req.has_lock || req.scan_scope_id != req.table.scope_id {
+    return None;
+  }
+  let used_slot_li = match req.used_slot_li {
+    Some(slot_li) => {
+      if slot_li.iter().any(|&slot| slot >= req.projection_li.len()) {
+        return None;
+      }
+      Some(slot_li)
+    }
+    None => {
+      if !req.sys_col_li.is_empty() {
+        return None;
+      }
+      None
+    }
+  };
+  type RawCoveringSlot = (ColId, SqlType, Option<(usize, bool)>);
+  let mut raw_li: Vec<RawCoveringSlot> = Vec::with_capacity(req.projection_li.len());
+  let mut need_key_pos_li: Vec<usize> = Vec::new();
+  let mut need_include_pos_li: Vec<usize> = Vec::new();
+  for (slot, &col_id) in req.projection_li.iter().enumerate() {
+    if used_slot_li.is_some_and(|slot_li| !slot_li.contains(&slot)) {
+      let sql_type = req
+        .table
+        .column(col_id)
+        .map_or(SqlType::Unknown, |col| col.pg_type);
+      raw_li.push((col_id, sql_type, None));
+      continue;
+    }
+    let (sql_type, pos, is_key) = covering_source(req.table, req.index, col_id)?;
+    if is_key {
+      need_key_pos_li.push(pos);
+    } else {
+      need_include_pos_li.push(pos);
+    }
+    raw_li.push((col_id, sql_type, Some((pos, is_key))));
+  }
+  need_key_pos_li.sort_unstable();
+  need_key_pos_li.dedup();
+  need_include_pos_li.sort_unstable();
+  need_include_pos_li.dedup();
+  let mut col_li = Vec::with_capacity(raw_li.len());
+  for (col_id, sql_type, src_opt) in raw_li {
+    let source = src_opt.and_then(|(pos, is_key)| {
+      if is_key {
+        need_key_pos_li
+          .binary_search(&pos)
+          .ok()
+          .map(|buf_pos| CoveringSource::Key {
+            key_pos: pos,
+            buf_pos,
+          })
+      } else {
+        need_include_pos_li
+          .binary_search(&pos)
+          .ok()
+          .map(|buf_pos| CoveringSource::Include {
+            include_pos: pos,
+            buf_pos,
+          })
+      }
+    });
+    col_li.push(CoveringColSpec {
+      col_id,
+      sql_type,
+      source,
+    });
+  }
+  let needs_include = !need_include_pos_li.is_empty();
+  Some(CoveringScanPlan {
+    col_li,
+    need_key_pos_li,
+    need_include_pos_li,
+    needs_include,
+  })
+}
+
+/// Whether the index alone supplies every projected column losslessly.
 ///
 /// An empty projection such as `COUNT(*)` has no covering demand. Treating it
 /// as covered would give every index the covering bonus and let an unrelated
 /// index win with no predicate behind it, so an empty projection never covers.
-fn index_covers(index: &IndexMeta, projection_li: &[ColId]) -> bool {
+fn index_covers(meta: &TableMeta, index: &IndexMeta, projection_li: &[ColId]) -> bool {
   !projection_li.is_empty()
+    && is_plain_btree(index)
     && projection_li
       .iter()
-      .all(|col_id| index.key_col_li.contains(col_id) || index.include_col_li.contains(col_id))
+      .all(|col_id| covering_source(meta, index, *col_id).is_some())
 }
 
 /// Whether the index key order after the equality prefix matches the sort.

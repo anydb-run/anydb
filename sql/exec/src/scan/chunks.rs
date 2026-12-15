@@ -140,7 +140,13 @@ impl<B: KvClient> ExecutorMeta for ScanExec<B> {
       Self::Dag(_) => "TiKvDag",
       Self::Table(_) => "TableScan",
       Self::Point(_) => "PointGet",
-      Self::IndexLookUp(_) => "IndexLookUp",
+      Self::IndexLookUp(exec) => {
+        if exec.is_covering() {
+          "IndexOnly"
+        } else {
+          "IndexLookUp"
+        }
+      }
       Self::Sample(_) => "TableSample",
       Self::Virtual(_) => "VirtualSys",
       Self::Chunk(_) => "SysViewChunk",
