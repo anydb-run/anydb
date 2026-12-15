@@ -359,12 +359,13 @@ impl<B: KvClient> EngineCtx<B> {
     if self.catalog.dir.borrow().tenant_dbs_loaded(tenant_id) {
       return Ok(false);
     }
+    let observed_pg = self.inval.tenant_cache.borrow().observe_pg(tenant_id, 0);
     let db_li = self.catalog.kv.list_database_li(tenant_id, budget).await?;
-    self
-      .catalog
-      .dir
-      .borrow_mut()
-      .apply_tenant_dbs(tenant_id, db_li);
+    let mut dir = self.catalog.dir.borrow_mut();
+    dir.apply_tenant_dbs(tenant_id, db_li);
+    if !self.inval.tenant_cache.borrow().is_pg_db_fresh(observed_pg) {
+      dir.clear_tenant_dbs_loaded(tenant_id);
+    }
     Ok(true)
   }
 

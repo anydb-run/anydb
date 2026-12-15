@@ -2,6 +2,7 @@
 
 mod acl;
 mod acl_types;
+mod auth_lookup;
 mod catalog_view;
 mod database;
 mod directory;
@@ -16,6 +17,7 @@ mod sequence;
 mod subscription;
 mod table;
 mod tenant;
+mod tenant_cache;
 mod util;
 
 use core::cell::{Cell, RefCell};
@@ -79,12 +81,18 @@ use hio::chan::{MAsyncTx, mpmc};
 use hio_sync::{AbortSource, AbortToken, Notify};
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashSet, hash64};
+pub(crate) use auth_lookup::{
+  DbLookupKey, StartupRoleReject, TenantSnapshot, role_can_access_db, role_member_pair_li,
+  startup_role_diag, validate_startup_role,
+};
 pub use invalidation::RuntimeInvalidation;
+pub use tenant_cache::TenantCacheStat;
+pub(crate) use tenant_cache::{PgDbAuth, PgRoleDefault};
 pub use util::{normalize_db_name, seed_id};
 pub(crate) use util::{overload_match_score, seed_oid};
 
 use crate::{
-  auth::{EmbedTenantPlane, TenantSnapshot},
+  auth::EmbedTenantPlane,
   catalog_store::{self, LoadedDb},
   cluster::{ClusterViewState, LocalAbortHook, PeerDbHook, SessionActivity},
   plugin_host::EmbedPluginHost,
@@ -407,8 +415,6 @@ pub(crate) use sequence::{SequenceEvalGuard, SequenceRuntime};
 
 /// One core's engine handles.
 type UsageBucketMap = BTreeMap<(u64, u64), UsageSlice>;
-/// Cached login snapshot of one tenant.
-type TenantSnapshotMap = HashMap<TenantId, Rc<TenantSnapshot>>;
 /// Local DDL invalidation producer forwarded to the Infra core.
 type InvalidationTx = MAsyncTx<mpmc::Ring<CatalogInvalidation>>;
 /// Lazy load state of every database a session touched.

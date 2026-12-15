@@ -221,6 +221,16 @@ impl<B: KvClient> EngineCtx<B> {
           db_id.get(),
           schema_id.get(),
         ));
+        if db_id.get() == 0 && schema_id.get() == 0 {
+          // Tenant-wide database ACLs and startup role defaults live under
+          // `(tenant_id, 0, 0)` in `SYS_META_EXT`.
+          self
+            .catalog
+            .acl
+            .borrow_mut()
+            .clear_tenant_role_default(tenant_id);
+          self.invalidate_pg_tenant_cache(tenant_id);
+        }
         // A schema change is a superset of its objects, so the whole database
         // is reloaded at the next entry point while every resident object stays
         // readable meanwhile.
@@ -234,7 +244,7 @@ impl<B: KvClient> EngineCtx<B> {
         // reload or `apply_tenant_dbs` replaces them.
         self.apply_catalog_invalidation(CatalogInvalidation::tenant(tenant_id.get()));
         self.catalog.dir.borrow_mut().evict_tenant(tenant_id);
-        self.invalidate_tenant_cache(tenant_id);
+        self.invalidate_sys_tenant_cache(tenant_id);
         let db_li: Vec<DatabaseId> = self
           .inval
           .db_state
@@ -296,10 +306,12 @@ impl<B: KvClient> EngineCtx<B> {
   fn apply_catalog_invalidation(&self, msg: CatalogInvalidation) {
     self.catalog.kv.cache().apply_invalidation(msg);
     self.observe_schema_invalidation(msg);
-    if let CatalogInvalidation::Database { tenant_id, .. } = msg {
-      // A database row change also changes the tenant's login snapshot and
-      // database list, so a peer login observes it immediately.
-      self.invalidate_tenant_cache(TenantId::new(tenant_id));
+    if let CatalogInvalidation::Database { tenant_id, db_id } = msg {
+      // A database row change invalidates that database's `_pg` login entry and
+      // the tenant's complete-list residency mark without dropping `_sys` roles.
+      let tenant = TenantId::new(tenant_id);
+      self.invalidate_pg_db_cache(tenant, DatabaseId::new(db_id));
+      self.catalog.dir.borrow_mut().clear_tenant_dbs_loaded(tenant);
     }
     self.cluster.lock_wake.signal();
   }
@@ -321,7 +333,7 @@ impl<B: KvClient> EngineCtx<B> {
     for (tenant_id, db_id) in db_li {
       self.mark_db_stale(tenant_id, db_id, new_epoch, None);
     }
-    self.inval.tenant_cache.borrow_mut().clear();
+    self.inval.tenant_cache.borrow_mut().clear_all();
     self.catalog.dir.borrow_mut().clear_all_tenant_dbs_loaded();
     self.invalidate_tenant_plane_li(TenantInvalidation::all(commit_ts));
     self.clear_auto_id();

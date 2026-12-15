@@ -84,12 +84,18 @@ impl<B: KvClient> EngineCtx<B> {
       )
       .await?;
     }
+    let db_id = meta.db_id;
     self
       .catalog
       .dir
       .borrow_mut()
       .insert_database_meta(tenant_id, meta.clone());
-    self.invalidate_tenant_cache(tenant_id);
+    self.invalidate_pg_db_cache(tenant_id, db_id);
+    self
+      .catalog
+      .dir
+      .borrow_mut()
+      .clear_tenant_dbs_loaded(tenant_id);
     Ok(meta)
   }
 
@@ -199,8 +205,9 @@ impl<B: KvClient> EngineCtx<B> {
       let mut dir = self.catalog.dir.borrow_mut();
       dir.insert_database_meta(tenant_id, meta.clone());
       dir.insert_schema(tenant_id, public_schema);
+      dir.clear_tenant_dbs_loaded(tenant_id);
     }
-    self.invalidate_tenant_cache(tenant_id);
+    self.invalidate_pg_db_cache(tenant_id, db_id);
     let _ = self.bump_catalog_epoch(tenant_id, db_id, None);
     Ok(meta)
   }
@@ -237,12 +244,12 @@ impl<B: KvClient> EngineCtx<B> {
         budget,
       )
       .await?;
-    self
-      .catalog
-      .dir
-      .borrow_mut()
-      .rename_database(tenant_id, updated.clone());
-    self.invalidate_tenant_cache(tenant_id);
+    {
+      let mut dir = self.catalog.dir.borrow_mut();
+      dir.rename_database(tenant_id, updated.clone());
+      dir.clear_tenant_dbs_loaded(tenant_id);
+    }
+    self.invalidate_pg_db_cache(tenant_id, db_id);
     let _ = self.bump_catalog_epoch(tenant_id, db_id, None);
     Ok(updated)
   }

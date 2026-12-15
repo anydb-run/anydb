@@ -194,8 +194,9 @@ impl TenantCatalog {
   }
 
   /// Whether the complete database list of one tenant is already resident.
+  #[doc(hidden)]
   #[inline]
-  pub(crate) fn tenant_dbs_loaded(&self, tenant_id: TenantId) -> bool {
+  pub fn tenant_dbs_loaded(&self, tenant_id: TenantId) -> bool {
     self.tenant_dbs_loaded.contains(&tenant_id)
   }
 

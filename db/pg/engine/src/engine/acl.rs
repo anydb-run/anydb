@@ -16,6 +16,7 @@ type ObjOwnerMap = HashMap<(TenantId, DatabaseId, ObjAclKind, u64), RoleId>;
 type DefaultAclMap = HashMap<(TenantId, DatabaseId, RoleId, SchemaId, u8, RoleId), u16>;
 type RoleDefaultMap =
   HashMap<(TenantId, RoleId, Option<DatabaseId>), (RoleId, LocalHipStr<'static>)>;
+type RoleDefaultGenMap = HashMap<TenantId, u64>;
 
 /// Per-core ACL, object-owner, default-privilege, and default-role table.
 #[derive(Debug, Default)]
@@ -27,6 +28,7 @@ pub struct PgAclState {
   obj_owner: ObjOwnerMap,
   default_acl: DefaultAclMap,
   role_default_role: RoleDefaultMap,
+  role_default_gen: RoleDefaultGenMap,
 }
 
 impl PgAclState {
@@ -464,6 +466,17 @@ impl PgAclState {
       .collect()
   }
 
+  /// Advances the local startup-role generation of `tenant_id`.
+  fn bump_role_default_gen(&mut self, tenant_id: TenantId) {
+    let epoch = self.role_default_gen.entry(tenant_id).or_default();
+    *epoch = epoch.saturating_add(1);
+  }
+
+  /// Current local startup-role generation of `tenant_id`.
+  pub(crate) fn role_default_gen(&self, tenant_id: TenantId) -> u64 {
+    self.role_default_gen.get(&tenant_id).copied().unwrap_or(0)
+  }
+
   /// Sets the persisted startup `SET role` target of `role_id`.
   pub(crate) fn set_role_default_role(
     &mut self,
@@ -473,6 +486,7 @@ impl PgAclState {
     target_role_id: RoleId,
     target_name: impl Into<LocalHipStr<'static>>,
   ) {
+    self.bump_role_default_gen(tenant_id);
     self.role_default_role.insert(
       (tenant_id, role_id, db_id),
       (target_role_id, target_name.into()),
@@ -486,7 +500,33 @@ impl PgAclState {
     role_id: RoleId,
     db_id: Option<DatabaseId>,
   ) {
+    self.bump_role_default_gen(tenant_id);
     self.role_default_role.remove(&(tenant_id, role_id, db_id));
+  }
+
+  /// Synchronizes one startup `SET role` entry loaded from storage without
+  /// bumping the local DDL mutation generation.
+  pub(crate) fn sync_role_default_role(
+    &mut self,
+    tenant_id: TenantId,
+    role_id: RoleId,
+    db_id: Option<DatabaseId>,
+    target: Option<(RoleId, LocalHipStr<'static>)>,
+  ) {
+    match target {
+      Some(val) => {
+        self.role_default_role.insert((tenant_id, role_id, db_id), val);
+      }
+      None => {
+        self.role_default_role.remove(&(tenant_id, role_id, db_id));
+      }
+    }
+  }
+
+  /// Drops every cached startup `SET role` entry of `tenant_id`.
+  pub(crate) fn clear_tenant_role_default(&mut self, tenant_id: TenantId) {
+    self.bump_role_default_gen(tenant_id);
+    self.role_default_role.retain(|(tid, ..), _| *tid != tenant_id);
   }
 
   /// Returns the persisted startup `SET role` target of `role_id` in `db_id`.
@@ -524,6 +564,7 @@ impl PgAclState {
     self
       .role_default_role
       .retain(|(tid, _, scope_db), _| !(*tid == tenant_id && *scope_db == Some(db_id)));
+    self.bump_role_default_gen(tenant_id);
   }
 
   /// Replaces one database's ACL state from a scoped lazy load.
@@ -611,6 +652,7 @@ impl PgAclState {
     self
       .role_default_role
       .retain(|(tid, ..), _| *tid != tenant_id);
+    self.bump_role_default_gen(tenant_id);
     for (tid, item) in &loaded.role_default_li {
       self.role_default_role.insert(
         (*tid, item.role_id, item.db_id),
