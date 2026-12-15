@@ -45,6 +45,7 @@ fn db_meta(db: u64, ceiling: TimeoutCeiling, max_conn: u32) -> DatabaseMeta {
 
 fn role_meta(tenant: u64, role: u64, name: &str, ceiling: TimeoutCeiling) -> TenantRole {
   TenantRole {
+    user_id: None,
     tenant_id: TenantId::new(tenant),
     role_id: RoleId::new(role),
     engine: EngineKind::Pg,

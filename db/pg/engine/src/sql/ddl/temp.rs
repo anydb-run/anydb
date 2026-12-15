@@ -114,6 +114,7 @@ pub(crate) async fn sweep_stale_temp_tables<B: KvClient>(
 /// Internal identity used to reclaim objects no live session owns any more.
 fn cleanup_identity(tenant_id: TenantId, db_id: DatabaseId, role_id: RoleId) -> SessionIdentity {
   SessionIdentity {
+    user_id: None,
     engine: EngineKind::Pg,
     tenant_id,
     tenant_name: LocalHipStr::from(""),

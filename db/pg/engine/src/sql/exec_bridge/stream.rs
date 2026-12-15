@@ -30,7 +30,6 @@ pub(crate) struct PortalStream<B: KvClient> {
   pub(crate) col_ty_li: Rc<Vec<SqlType>>,
   pub(crate) col_tymod_li: Rc<Vec<i32>>,
   pub(crate) row_cnt: usize,
-  pub(crate) started: Instant,
 }
 
 /// Result of one incremental portal pull.
@@ -53,7 +52,6 @@ pub(crate) struct StreamInit {
   pub(crate) col_name_li: Rc<Vec<String>>,
   pub(crate) col_ty_li: Rc<Vec<SqlType>>,
   pub(crate) col_tymod_li: Rc<Vec<i32>>,
-  pub(crate) started: Instant,
 }
 
 /// Compiles a query plan into an incremental [`PortalStream<B>`] without pulling rows yet.
@@ -125,6 +123,5 @@ pub(crate) async fn prepare_query_stream_rc<B: KvClient>(
     col_ty_li: init.col_ty_li,
     col_tymod_li: init.col_tymod_li,
     row_cnt: 0,
-    started: init.started,
   })
 }

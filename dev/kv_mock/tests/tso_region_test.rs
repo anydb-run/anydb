@@ -487,6 +487,20 @@ impl<Rx: AsyncReadRent, Tx: AsyncWriteRent> H2Server<Rx, Tx> {
       .await
   }
 
+  async fn send_unavailable(&mut self, id: u32) -> IoResult<()> {
+    let mut trailer = Vec::new();
+    encode_hpack_literal(&mut trailer, b"grpc-status", b"14");
+    encode_hpack_literal(&mut trailer, b"grpc-message", b"not leader");
+    self
+      .write_raw(&Self::frame(
+        FRAME_HEADERS,
+        FLAG_END_HEADERS | FLAG_END_STREAM,
+        id,
+        &trailer,
+      ))
+      .await
+  }
+
   async fn send_msg<M: Message>(&mut self, id: u32, msg: &M) -> IoResult<()> {
     let body = msg.encode_to_vec();
     let mut payload = Vec::with_capacity(5 + body.len());
@@ -702,8 +716,8 @@ fn pd_rpc_retries_after_a_leader_redirect() -> TestResult {
     let stale_addr = stale_listener
       .local_addr()
       .map_err(|_| KvError::RegionError("pd address unavailable"))?;
-    // The stale member rejects the first call with an unknown header error and
-    // then points at the real leader.
+    // Send gRPC UNAVAILABLE to trigger rediscovery. A PD header error is a
+    // business rejection, even when its message happens to say "not leader".
     let redirect = redirect_addr.clone();
     let (stale_stop_tx, stale_stop_rx) = oneshot::channel::<()>();
     let stale = hio::try_spawn_local(async move {
@@ -712,19 +726,8 @@ fn pd_rpc_retries_after_a_leader_redirect() -> TestResult {
       let mut srv = H2Server::new(rx, tx);
       srv.handshake().await?;
       let (stream_id, _raw) = srv.next_grpc_msg().await?;
-      let rejected = pdpb::GetAllStoresResponse {
-        header: Some(pdpb::ResponseHeader {
-          cluster_id: 21,
-          error: Some(pdpb::Error {
-            r#type: pdpb::ErrorType::Unknown as i32,
-            message: String::from("not leader"),
-          }),
-        }),
-        store_li: Vec::new(),
-      };
       srv.send_head(stream_id, false).await?;
-      srv.send_msg(stream_id, &rejected).await?;
-      srv.send_head(stream_id, true).await?;
+      srv.send_unavailable(stream_id).await?;
       let (stream_id, _raw) = srv.next_grpc_msg().await?;
       srv.send_head(stream_id, false).await?;
       srv.send_msg(stream_id, &member_msg(&redirect)).await?;

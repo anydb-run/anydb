@@ -21,7 +21,9 @@ impl<B: KvClient> EngineCtx<B> {
       .get_database_by_name_with_ts(tenant_id, normalized, TimeoutBudget::empty())
       .await?;
     if let Some(meta) = meta_opt {
-      return self.restore_existing_database(tenant_id, meta, read_ts).await;
+      return self
+        .restore_existing_database(tenant_id, meta, read_ts)
+        .await;
     }
     match self
       .create_database(tenant_id, normalized, owner_role_id)
@@ -37,7 +39,9 @@ impl<B: KvClient> EngineCtx<B> {
         let Some(meta) = meta_opt else {
           return Err(Error::Catalog(cat));
         };
-        self.restore_existing_database(tenant_id, meta, read_ts).await
+        self
+          .restore_existing_database(tenant_id, meta, read_ts)
+          .await
       }
       Err(err) => Err(err),
     }
@@ -156,7 +160,11 @@ impl<B: KvClient> EngineCtx<B> {
           .await?
           .is_some()
         {
-          db_id = self.catalog.sys_id.next_database_id(now_ms(), budget).await?;
+          db_id = self
+            .catalog
+            .sys_id
+            .next_database_id(now_ms(), budget)
+            .await?;
           meta.db_id = db_id;
           self
             .catalog

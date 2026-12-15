@@ -539,6 +539,7 @@ fn half_closed_sender_keeps_receiver_alive() -> TestResult {
           request_id: req.request_id,
         }),
       };
+      s.send_head(id, &[(":status", "103")], false).await?;
       s.send_head(id, &[(":status", "200")], false).await?;
       s.send_data(id, &grpc_payload(&event), false).await?;
       s.send_head(id, &[("grpc-status", "0")], true).await?;
@@ -631,6 +632,55 @@ fn interrupted_transport_read_is_retried() -> TestResult {
 }
 
 #[test]
+fn malformed_response_or_trailer_closes_connection() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let status = (":status", "200");
+    let ok = ("grpc-status", "0");
+    for (trailing, field_li) in [
+      (false, [(":status", "101"), ok]),
+      (false, [(":status", "2x0"), status]),
+      (false, [status, ("te", "trailers")]),
+      (false, [status, ("grpc-message", " leading")]),
+      (true, [("content-length", "0"), ok]),
+      (true, [status, ok]),
+    ] {
+      let (client, server_io) = pair(&rt)?;
+      let (release_tx, release_rx) = oneshot::channel();
+      let srv = hio::try_spawn_local(async move {
+        let mut s = Server::new(server_io);
+        s.handshake().await?;
+        let (id, _) = s.next_head().await?;
+        if trailing {
+          s.send_head(id, &[status, ("content-length", "0")], false)
+            .await?;
+        }
+        if field_li[0].1 == "101" {
+          s.send_head(id, &field_li, false).await?;
+          s.send_head(id, &[status, ok], true).await?;
+        } else {
+          s.send_head(id, &field_li, true).await?;
+        }
+        let _ = release_rx.await;
+        Ok::<(), hio::IoError>(())
+      })?;
+      let channel = GrpcChannel::from_split("test", client.clone(), client, H2Cfg::default())?;
+      let (_sender, mut receiver) = channel.bidi_stream(path::cdc::EVENT_FEED_V2, &[])?;
+      let result = receiver.recv_msg::<ChangeDataEvent>().await;
+      assert!(
+        matches!(result, Err(GrpcError::Closed)),
+        "{field_li:?}: {result:?}"
+      );
+      assert!(!channel.is_usable(), "{field_li:?}");
+      let _ = release_tx.send(());
+      srv.await??;
+    }
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
 fn end_without_valid_grpc_status_is_protocol_error() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
@@ -639,9 +689,11 @@ fn end_without_valid_grpc_status_is_protocol_error() -> TestResult {
     let srv = hio::try_spawn_local(async move {
       let mut s = Server::new(server_io);
       s.handshake().await?;
-      // Trailers-only response without any `grpc-status`.
+      // A valid informational and final head still require a gRPC status.
       let (id, _) = s.next_head().await?;
-      s.send_head(id, &[(":status", "200")], true).await?;
+      s.send_head(id, &[(":status", "103")], false).await?;
+      s.send_head(id, &[(":status", "200"), ("content-length", "0")], true)
+        .await?;
       // Trailers-only response whose `grpc-status` is not an integer.
       let (id, _) = s.next_head().await?;
       s.send_head(id, &[(":status", "200"), ("grpc-status", "abc")], true)

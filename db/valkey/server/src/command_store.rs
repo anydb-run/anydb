@@ -122,6 +122,9 @@ pub(crate) fn syntax_err(sink: &mut ReplySink<'_>) -> Result<bool> {
 /// A rotation conflict is propagated instead of rendered, so the caller can
 /// refresh its map cache and retry the whole command.
 pub(crate) fn store_err(sink: &mut ReplySink<'_>, err: StoreError) -> Result<bool> {
+  if matches!(err, StoreError::Base(BaseError::CpuLimit)) {
+    return Err(Error::Base(BaseError::CpuLimit));
+  }
   if store_conflict(&err) {
     // A race leaves no committed effect, so the dispatcher replays the whole
     // command instead of exposing an internal conflict on the wire.

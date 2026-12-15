@@ -1,6 +1,8 @@
 //! SaaS usage accumulation and billing-ring emission of one Valkey session.
 
 mod support;
+use std::{cell::Cell, num::NonZeroU32, rc::Rc};
+
 use anydb_base::{DatabaseId, EngineKind, RoleId, TenantId};
 use anydb_usage::channel;
 use anydb_valkey_proto::RespVersion;
@@ -9,7 +11,7 @@ use hio_buf::LocalBufMut;
 use hio_sync::AbortSource;
 use support::{
   block_on,
-  snapshot::{auth, server_with_store},
+  snapshot::{MockServer, auth, server_with_store},
 };
 
 fn session() -> ValkeySession {
@@ -71,4 +73,77 @@ fn execute_counts_the_served_command() {
   let slice = session.take_usage_slice(0).expect("usage slice");
   assert_eq!(slice.read_op_cnt, 1);
   assert_eq!(slice.engine(), Some(EngineKind::Valkey));
+}
+
+fn command(server: &MockServer, session: &mut ValkeySession, raw: &[&[u8]]) -> String {
+  let source = AbortSource::new();
+  let mut out = LocalBufMut::new();
+  let arg_li = raw.iter().map(|arg| arg.to_vec()).collect::<Vec<_>>();
+  block_on(server.execute(session, &arg_li, &mut out, &source.token())).unwrap();
+  String::from_utf8_lossy(out.as_slice()).into_owned()
+}
+
+#[test]
+fn script_cpu_timeout_returns_resp_and_allows_the_next_command() {
+  let server = support::snapshot::server_from(auth(&["+@all", "~*"]));
+  server.cpu_policy().set_default(NonZeroU32::new(1).unwrap());
+  let mut session = session();
+  let run = |session: &mut ValkeySession, raw: &[&[u8]]| command(&server, session, raw);
+  assert_eq!(
+    run(&mut session, &[b"AUTH", b"alice@acme", b"secret"]),
+    "+OK\r\n"
+  );
+  let reply = run(
+    &mut session,
+    &[
+      b"EVAL",
+      b"return pcall(function() while true do end end)",
+      b"0",
+    ],
+  );
+  assert!(reply.contains("CPU time limit exceeded"), "{reply}");
+  assert!(session.usage.sql_cpu_us >= 1000);
+  assert_eq!(run(&mut session, &[b"PING"]), "+PONG\r\n");
+}
+
+#[test]
+fn exec_stops_after_script_timeout_and_select_keeps_old_cpu_owner() {
+  let server = support::snapshot::server_from(auth(&["+@all", "~*"]));
+  let mut session = session();
+  let mut run = |raw: &[&[u8]]| command(&server, &mut session, raw);
+  assert_eq!(run(&[b"AUTH", b"alice@acme", b"secret"]), "+OK\r\n");
+  let group = Rc::new(Cell::new(NonZeroU32::new(100).unwrap()));
+  server
+    .cpu_policy()
+    .bind(TenantId::new(7), RoleId::new(11), Some(Rc::clone(&group)));
+  assert_eq!(run(&[b"MULTI"]), "+OK\r\n");
+  assert_eq!(run(&[b"EVAL", b"while true do end", b"0"]), "+QUEUED\r\n");
+  assert_eq!(run(&[b"SET", b"later", b"no"]), "+QUEUED\r\n");
+  group.set(NonZeroU32::new(1).unwrap());
+  let reply = run(&[b"EXEC"]);
+  assert!(reply.starts_with("*2\r\n"), "{reply}");
+  assert_eq!(
+    reply.matches("CPU time limit exceeded").count(),
+    2,
+    "{reply}"
+  );
+  group.set(NonZeroU32::new(100).unwrap());
+  assert_eq!(run(&[b"GET", b"later"]), "$-1\r\n");
+
+  let (sink, mut collector) = channel(8);
+  session.usage_sink = Some(sink);
+  let before = session.usage.sql_cpu_us;
+  assert!(before >= 1000);
+  assert_eq!(
+    command(&server, &mut session, &[b"SELECT", b"1"]),
+    "+OK\r\n"
+  );
+  assert_eq!(session.usage.db_id, 1);
+  assert_eq!(session.usage.sql_cpu_us, 0);
+  let mut old_us = 0;
+  collector.drain_limit_with(8, |slice| {
+    assert_eq!((slice.tenant_id, slice.role_id, slice.db_id), (7, 11, 0));
+    old_us += slice.sql_cpu_us;
+  });
+  assert!(old_us >= before);
 }

@@ -12,6 +12,7 @@ pub(crate) fn build_usage_snapshot<B: KvClient>(
   pending_cpu_us: u64,
 ) -> UsageSnapshot {
   let committed = engine.committed_usage(tenant_id, db_id);
+  let cpu_us = committed.sql_cpu_us.saturating_add(pending_cpu_us);
   UsageSnapshot {
     current_li: vec![UsageCounter {
       tenant_id,
@@ -23,8 +24,8 @@ pub(crate) fn build_usage_snapshot<B: KvClient>(
       storage_byte: 0,
       index_byte: 0,
       storage_byte_sec: 0,
-      cpu_ms: (committed.sql_cpu_us + committed.tikv_cpu_us + pending_cpu_us) as f64 / 1000.0,
-      active_ms: (committed.sql_cpu_us + pending_cpu_us) / 1000,
+      cpu_ms: cpu_us as f64 / 1000.0,
+      active_ms: cpu_us / 1000,
       query_cnt: committed.read_op_cnt.saturating_add(committed.write_op_cnt),
       txn_commit_cnt: 0,
       txn_rollback_cnt: 0,

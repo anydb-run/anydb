@@ -36,7 +36,8 @@ hio = { workspace = true, default-features = false, features = [
   "ext",
   "idle"
 ] }
-hio_cert = "0.1.2"
+hio_cert = "0.2.0"
+hio_tls.workspace = true
 hipstr.workspace = true
 ihash.workspace = true
 log.workspace = true

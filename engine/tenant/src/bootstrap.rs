@@ -96,6 +96,7 @@ impl EngineBootstrapReq<'_> {
   /// Builds the [`TenantRole`] descriptor for `tenant_id` and `role_id`.
   fn role(&self, tenant_id: TenantId, role_id: RoleId) -> TenantRole {
     TenantRole {
+      user_id: None,
       tenant_id,
       role_id,
       engine: self.engine,

@@ -13,7 +13,7 @@ mod protect;
 use core::{cell::RefCell, marker::PhantomData, mem::take};
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{Error as BaseError, TimeoutBudget};
+use anydb_base::{Error as BaseError, TimeoutBudget, cpu};
 use anydb_valkey_proto::RespVersion;
 use hio_sync::AbortToken;
 
@@ -102,6 +102,7 @@ impl<H: LuaHost> Ctx<'_, H> {
   }
 
   fn check_timeout(&mut self) -> Result<()> {
+    cpu::checkpoint().map_err(Error::Base)?;
     match self.timeout.expired_kind(Instant::now()) {
       Some(kind) => Err(Error::Base(BaseError::Timeout(kind))),
       None => Ok(()),

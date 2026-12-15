@@ -191,7 +191,12 @@ pub(super) fn view_class_row<S: MetaSource>(
       scope.tenant,
       fallback_owner,
       AclBitKind::Relation,
-      source.obj_acl_grant_li(scope.tenant, scope.db, OBJ_ACL_VIEW, u64::from(view.view_id)),
+      source.obj_acl_grant_li(
+        scope.tenant,
+        scope.db,
+        OBJ_ACL_VIEW,
+        u64::from(view.view_id),
+      ),
       true,
     ),
   })

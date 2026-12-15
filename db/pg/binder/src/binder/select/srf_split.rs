@@ -70,7 +70,9 @@ impl<C: CatalogView> Binder<'_, C> {
     let Some(node) = self.plan.expr_node_li.get(id.index()).cloned() else {
       return false;
     };
-    self.expr_child_li(&node).any(|child| self.expr_contains_srf(child))
+    self
+      .expr_child_li(&node)
+      .any(|child| self.expr_contains_srf(child))
   }
 
   fn expr_reads_column(&self, id: ExprId) -> bool {
@@ -80,7 +82,9 @@ impl<C: CatalogView> Binder<'_, C> {
     if matches!(node, ExprNode::Column(_)) {
       return true;
     }
-    self.expr_child_li(&node).any(|child| self.expr_reads_column(child))
+    self
+      .expr_child_li(&node)
+      .any(|child| self.expr_reads_column(child))
   }
 
   fn expr_child_li(&self, node: &ExprNode) -> impl Iterator<Item = ExprId> {

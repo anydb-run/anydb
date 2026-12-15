@@ -27,7 +27,10 @@ impl<B: KvClient> MariaDbEngine<B> {
       .await
       .map_err(catalog_err)?;
     if let Some(ref found) = meta {
-      self.dir.borrow_mut().ingest_database(tenant_id, found.clone());
+      self
+        .dir
+        .borrow_mut()
+        .ingest_database(tenant_id, found.clone());
     }
     Ok(meta)
   }

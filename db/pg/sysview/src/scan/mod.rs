@@ -15,8 +15,8 @@ use core::{
 use std::rc::Rc;
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, OwnedDatum, RoleId, RoleScope, SchemaId, SqlArray, SqlType,
-  TenantId, TimeoutCeiling,
+  ColId, DatabaseId, IndexId, OwnedDatum, RoleId, RoleScope, SchemaId, SqlArray, SqlType, TenantId,
+  TimeoutCeiling,
 };
 use anydb_catalog::{
   ConstraintKind, ConstraintMeta, EnumTypeMeta, FkAction, FkMatch, GeneratedKind, IndexKind,
@@ -44,8 +44,8 @@ use crate::{
   },
   source::{
     ActivityMeta, DefaultAclMeta, ExtensionMeta, MetaSource, OBJ_ACL_DB, OBJ_ACL_SCHEMA,
-    OBJ_ACL_SEQUENCE, OBJ_ACL_VIEW, ReplicationMeta, RoutineMeta, SessionAuth,
-    TriggerMeta, UsageBucket, UsageCounter, UsageSnapshot, schema_pg_oid,
+    OBJ_ACL_SEQUENCE, OBJ_ACL_VIEW, ReplicationMeta, RoutineMeta, SessionAuth, TriggerMeta,
+    UsageBucket, UsageCounter, UsageSnapshot, schema_pg_oid,
   },
   usage,
 };

@@ -144,6 +144,7 @@ mod billing {
         commit_ts: Tso::ZERO,
         allocation_li: vec![EngineAllocation::new(tenant_id, EngineKind::Valkey, 1, 0)],
         role_li: vec![TenantRole {
+          user_id: None,
           tenant_id,
           engine: EngineKind::Valkey,
           role_id: RoleId::new(1),

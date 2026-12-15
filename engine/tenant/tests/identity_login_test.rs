@@ -37,6 +37,7 @@ fn snapshot() -> TenantSnapshot {
       .map(|engine| EngineAllocation::new(tenant_id, engine, engine as u32 + 1, 16))
       .collect(),
     role_li: vec![TenantRole {
+      user_id: None,
       tenant_id,
       role_id: RoleId::new(3),
       engine: EngineKind::Pg,

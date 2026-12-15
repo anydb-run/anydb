@@ -640,6 +640,6 @@ mod util;
 pub use dir::{Directory, RESIDENT_TENANT_CAP, TenantCatalog};
 pub(crate) use process::{COMMAND_QUERY, COMMAND_SLEEP, ProcessRegistry, ProcessRow};
 pub use status::ServerStatus;
-pub use util::{MARIADB_LOWER_CASE_TABLE_NAMES, normalize_db_name, normalize_db_name_with_mode};
 pub(crate) use util::object_name_tail;
 use util::*;
+pub use util::{MARIADB_LOWER_CASE_TABLE_NAMES, normalize_db_name, normalize_db_name_with_mode};

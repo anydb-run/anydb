@@ -174,6 +174,7 @@ fn config() -> ReplConfig {
 
 fn session(can_replicate: bool) -> SessionIdentity {
   SessionIdentity {
+    user_id: None,
     engine: EngineKind::Pg,
     tenant_id: TenantId::new(1),
     tenant_name: "tenant".into(),

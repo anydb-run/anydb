@@ -8,7 +8,7 @@
 
 use core::mem::take;
 
-use anydb_base::{DatabaseId, TenantId};
+use anydb_base::{DatabaseId, TenantId, cpu};
 use anydb_kv::KvClient;
 use anydb_valkey_proto::{
   CmdArg, CmdArgLi, CoreCmd, Error as ProtoError, RespVersion, SelectDb, put_array_len,
@@ -142,7 +142,14 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     session.txn.clear();
     put_array_len(out, Some(queue_li.len()))?;
     let mut close = false;
-    for owned in &queue_li {
+    for (index, owned) in queue_li.iter().enumerate() {
+      if let Err(err) = cpu::checkpoint() {
+        let message = err.to_string();
+        for _ in index..queue_li.len() {
+          put_err_msg(out, message.as_bytes())?;
+        }
+        break;
+      }
       if self.dispatch_owned(session, owned, out, abort).await? == SessionControl::Close {
         close = true;
       }

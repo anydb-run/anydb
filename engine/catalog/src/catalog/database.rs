@@ -112,13 +112,7 @@ impl<B: KvClient> Catalog<B> {
     budget: TimeoutBudget,
   ) -> Result<Tso> {
     self
-      .register_database_named_ts(
-        tenant_id,
-        meta,
-        meta.name.as_str(),
-        tenant_policy,
-        budget,
-      )
+      .register_database_named_ts(tenant_id, meta, meta.name.as_str(), tenant_policy, budget)
       .await
   }
 
@@ -568,7 +562,10 @@ impl<B: KvClient> Catalog<B> {
       );
     }
     if new_normalized_name != meta.name.as_str() {
-      mutation_li.push(MutationEntry::put(&norm_key, new_normalized_name.as_bytes()));
+      mutation_li.push(MutationEntry::put(
+        &norm_key,
+        new_normalized_name.as_bytes(),
+      ));
     } else if has_norm_row {
       mutation_li.push(MutationEntry::delete(&norm_key));
     }

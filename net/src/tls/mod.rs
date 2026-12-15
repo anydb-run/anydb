@@ -18,7 +18,7 @@ use core::{
   future::{Future, ready},
   result::Result as CoreResult,
 };
-use std::{fs, rc::Rc};
+use std::{borrow::Cow, fs, rc::Rc};
 
 use hio::{
   buf::BufPool,
@@ -26,10 +26,14 @@ use hio::{
   current_net_core,
   signal::{SignalError, SignalWatch, watch_reload_with},
   sync::mpsc,
-  tls::TlsAcceptor,
   try_current_driver,
 };
-use hio_cert::{ExecClock, bundle::build_ktls_server_cfg};
+use hio_cert::{
+  ExecClock,
+  bundle::build_ktls_server_cfg,
+  host::{norm_host, wildcard_suffix},
+};
+use hio_tls::{SniFuture, SniResolve, TlsAcceptor};
 use hipstr::HipStr;
 use ihash::HashMap;
 use sweep::SweepTask;
@@ -90,12 +94,20 @@ impl TlsSource {
 /// A host registered as `*.example.com` answers every single-label child, an
 /// exact host answers itself, and the optional default source answers a client
 /// that presents no SNI or names an unknown host. The table is shared through
-/// [`Clone`], so inserting a renewed certificate is visible to the running
-/// store without rebuilding the listener.
+/// [`Clone`]. Use [`TlsAcceptorSlot::insert`] for live updates or call
+/// [`TlsAcceptorSlot::reload`] after changing the table directly.
 #[derive(Clone, Default)]
 pub struct TlsSourceTable {
   /// Shared table state.
   inner: Rc<TableInner>,
+}
+
+/// A wildcard shares one registration key across all matching children.
+struct WildSource {
+  /// Certificate material for every matching child.
+  source: TlsSource,
+  /// Full normalized pattern including the leading wildcard.
+  key: HipStr<'static>,
 }
 
 /// State shared by every clone of one source table.
@@ -103,8 +115,8 @@ pub struct TlsSourceTable {
 struct TableInner {
   /// Exact host entries.
   exact: RefCell<HashMap<HipStr<'static>, TlsSource>>,
-  /// Wildcard entries keyed by their suffix without the leading `*.`.
-  wild: RefCell<HashMap<HipStr<'static>, TlsSource>>,
+  /// Wildcards indexed by suffix.
+  wild: RefCell<HashMap<HipStr<'static>, WildSource>>,
   /// Fallback source of a host-less or unknown request.
   default: RefCell<Option<TlsSource>>,
   /// Certificate loads served so far.
@@ -119,22 +131,21 @@ impl TlsSourceTable {
     Self::default()
   }
 
-  /// Registers one host source.
-  ///
-  /// A host that starts with `*.` becomes a wildcard entry for its suffix.
+  /// Registers an ASCII case-insensitive host or a single-label wildcard.
   pub fn insert(&self, host: impl Into<HipStr<'static>>, source: TlsSource) {
-    let host = host.into();
-    match host.strip_prefix("*.") {
-      Some(suffix) => {
-        self
-          .inner
-          .wild
-          .borrow_mut()
-          .insert(HipStr::from(suffix), source);
-      }
-      None => {
-        self.inner.exact.borrow_mut().insert(host, source);
-      }
+    self.insert_key(host_key(host.into()), source);
+  }
+
+  /// Keeps the backing storage of a normalized host, including long suffixes.
+  fn insert_key(&self, host: HipStr<'static>, source: TlsSource) {
+    if let Some(suffix) = host.strip_prefix("*.") {
+      self
+        .inner
+        .wild
+        .borrow_mut()
+        .insert(suffix, WildSource { source, key: host });
+    } else {
+      self.inner.exact.borrow_mut().insert(host, source);
     }
   }
 
@@ -156,14 +167,14 @@ impl TlsSourceTable {
   /// being rejected before the fallback can run.
   fn source_of(&self, host: Option<&str>) -> Option<(TlsSource, Option<CertScope>)> {
     if let Some(host) = host {
-      if let Some(source) = self.inner.exact.borrow().get(host) {
+      let host = norm_host(Some(host));
+      if let Some(source) = self.inner.exact.borrow().get(host.as_ref()) {
         return Some((source.clone(), None));
       }
-      if let Some(suffix) = host.split_once('.').map(|(_, suffix)| suffix)
-        && suffix.contains('.')
-        && let Some(source) = self.inner.wild.borrow().get(suffix)
+      if let Some(suffix) = wildcard_suffix(&host)
+        && let Some(entry) = self.inner.wild.borrow().get(suffix)
       {
-        return Some((source.clone(), Some(CertScope::Wildcard)));
+        return Some((entry.source.clone(), Some(CertScope::Wildcard)));
       }
     }
     self
@@ -186,6 +197,14 @@ impl TlsSourceTable {
       // wake loses no work.
       let _ = wake.try_send(());
     }
+  }
+}
+
+/// Reuse a lowercase key without copying its bytes.
+fn host_key(host: HipStr<'static>) -> HipStr<'static> {
+  match norm_host(Some(&host)) {
+    Cow::Borrowed(_) => host,
+    Cow::Owned(key) => key.into(),
   }
 }
 
@@ -281,7 +300,33 @@ enum SniState {
 }
 
 /// Concrete store type of an SNI slot.
-type SniStore = CertStore<TlsSourceTable, ExecClock>;
+type SniStore = CertStore<SlotLoader, ExecClock>;
+
+/// Reserved internal registration key, never a DNS server name.
+const DEFAULT_KEY: &str = "*";
+
+/// Cache each registration exactly once. The resolver has already selected
+/// the most specific matching pattern before the store sees the key.
+struct SlotLoader(TlsSourceTable);
+
+impl CertLoader for SlotLoader {
+  type Err = Error;
+
+  async fn load(&self, key: Option<&str>) -> CoreResult<Option<CertBundle>, Self::Err> {
+    let host = key.filter(|key| *key != DEFAULT_KEY);
+    Ok(
+      self
+        .0
+        .load(host)
+        .await?
+        .map(|bundle| bundle.with_scope(CertScope::Exact)),
+    )
+  }
+
+  fn remove(&self, cert: &ExpiredCert<'_>) -> impl Future<Output = CoreResult<(), Self::Err>> {
+    self.0.remove(cert)
+  }
+}
 
 impl SlotInner {
   /// Re-reads the material and installs a fresh acceptor.
@@ -509,6 +554,9 @@ impl TlsAcceptorSlot {
 
   /// Registers one host in an SNI slot and invalidates its cached answer.
   ///
+  /// A wildcard rebuilds the store because negative answers are keyed by
+  /// individual children, not by the shared suffix.
+  ///
   /// # Errors
   ///
   /// Returns [`Error::State`] when the slot serves a single certificate.
@@ -517,8 +565,12 @@ impl TlsAcceptorSlot {
     let SlotSource::Sni { table, .. } = &*source_ref else {
       return Err(Error::State("slot is not SNI driven"));
     };
-    let host = host.into();
-    table.insert(host.clone(), source);
+    let host = host_key(host.into());
+    if host.starts_with("*.") {
+      table.insert_key(host, source);
+      return self.reload();
+    }
+    table.insert_key(host.clone(), source);
     if let SniState::Sni { store, .. } = &*self.inner.sni.borrow() {
       store.invalidate(&host);
     }
@@ -614,10 +666,45 @@ struct StoreBuild {
   sni: SniState,
 }
 
+/// Select the registration before cache lookup so neither a warm wildcard
+/// nor the default can mask an exact host that has not been loaded yet.
+struct SlotResolver {
+  /// Registered names and their certificate sources.
+  table: TlsSourceTable,
+  /// Shared cache, including negative answers for unmatched hosts.
+  store: SniStore,
+}
+
+impl SniResolve for SlotResolver {
+  fn resolve<'a>(&'a self, sni: Option<&'a str>) -> SniFuture<'a> {
+    let inner = &self.table.inner;
+    if let Some(host) = sni {
+      let key = norm_host(Some(host));
+      if inner.exact.borrow().contains_key(key.as_ref()) {
+        return self.store.resolve(sni);
+      }
+      if let Some(suffix) = wildcard_suffix(&key)
+        && let Some(entry) = inner.wild.borrow().get(suffix)
+      {
+        let pattern = entry.key.clone();
+        return Box::pin(async move { self.store.resolve_tcp(Some(&pattern)).await });
+      }
+    }
+    if inner.default.borrow().is_some() {
+      return self.store.resolve(Some(DEFAULT_KEY));
+    }
+    self.store.resolve(sni)
+  }
+}
+
 /// Builds a store, its acceptor and a lazy sweep when a runtime exists.
 fn build_store(table: &TlsSourceTable, cfg: &CertStoreCfg, pool: &Rc<BufPool>) -> StoreBuild {
-  let store = CertStore::new(table.clone(), ExecClock, cfg.clone());
-  let acceptor = Rc::new(TlsAcceptor::with_resolver(store.clone(), Rc::clone(pool)));
+  let store = CertStore::new(SlotLoader(table.clone()), ExecClock, cfg.clone());
+  let resolver = SlotResolver {
+    table: table.clone(),
+    store: store.clone(),
+  };
+  let acceptor = Rc::new(TlsAcceptor::with_resolver(resolver, Rc::clone(pool)));
   // A constructor may run before the core driver exists; the store still
   // expires entries lazily on access, so the sweep is an optimisation.
   let sweep = SweepTask::arm(store.clone(), table);

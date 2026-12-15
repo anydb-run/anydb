@@ -84,6 +84,7 @@ pub(super) fn invoke<H: LuaHost>(
     Native::StringGmatchStep => gmatch_step(arg_li)?,
     _ => return Ok(None),
   };
+  ctx.check_timeout()?;
   Ok(Some(out))
 }
 
@@ -101,11 +102,7 @@ fn repeat(arg_li: &[Value]) -> Result<Value> {
   if total > 1_048_576 {
     return Err(Error::Runtime("repeated string is too large"));
   }
-  let mut out = Vec::with_capacity(total);
-  for _ in 0..cnt {
-    out.extend_from_slice(&raw);
-  }
-  Ok(string_value(out))
+  Ok(string_value(raw.repeat(cnt)))
 }
 
 fn sub(arg_li: &[Value]) -> Result<Value> {
@@ -184,7 +181,7 @@ fn find(arg_li: &[Value]) -> Result<Vec<Value>> {
     return Ok(vec![Value::Nil]);
   }
   let plain = arg_li.get(3).is_some_and(Value::truthy);
-  let Some(found) = pattern::find(&src, &pat, init, plain) else {
+  let Some(found) = pattern::find(&src, &pat, init, plain)? else {
     return Ok(vec![Value::Nil]);
   };
   let mut out = vec![
@@ -202,7 +199,7 @@ fn match_value(arg_li: &[Value]) -> Result<Vec<Value>> {
   if init > src.len() {
     return Ok(vec![Value::Nil]);
   }
-  let Some(found) = pattern::find(&src, &pat, init, false) else {
+  let Some(found) = pattern::find(&src, &pat, init, false)? else {
     return Ok(vec![Value::Nil]);
   };
   let mut out = Vec::new();
@@ -263,7 +260,7 @@ fn gsub<H: LuaHost>(
   let mut count = 0u32;
   while count < max_n {
     ctx.charge()?;
-    let Some(found) = pattern::find(&src, &pat, pos, false) else {
+    let Some(found) = pattern::find(&src, &pat, pos, false)? else {
       break;
     };
     if found.start > pos {
@@ -406,7 +403,7 @@ fn gmatch_step(arg_li: &[Value]) -> Result<Vec<Value>> {
   if pos > src.len() {
     return Ok(vec![Value::Nil]);
   }
-  let Some(found) = pattern::find(&src, &pat, pos, false) else {
+  let Some(found) = pattern::find(&src, &pat, pos, false)? else {
     iter.borrow_mut().raw_set(
       Key::Str(Rc::from(b"__pos".as_slice())),
       Value::Number((src.len() + 1) as f64),

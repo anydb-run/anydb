@@ -139,11 +139,7 @@ impl MetaSource for CountingSource {
     self.inner.obj_owner_id(tenant, db, kind, obj_id)
   }
 
-  fn default_acl_li(
-    &self,
-    tenant: TenantId,
-    db: DatabaseId,
-  ) -> &[anydb_sysview::DefaultAclMeta] {
+  fn default_acl_li(&self, tenant: TenantId, db: DatabaseId) -> &[anydb_sysview::DefaultAclMeta] {
     self.inner.default_acl_li(tenant, db)
   }
 

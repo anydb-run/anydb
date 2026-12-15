@@ -71,6 +71,7 @@ impl MockAuth {
       allow_connections: true,
     };
     let role = TenantRole {
+      user_id: None,
       role_id: RoleId::new(3),
       tenant_id: TenantId::new(7),
       engine: EngineKind::Pg,
@@ -191,6 +192,7 @@ pub fn mock_identity(
   role: &TenantRole,
 ) -> SessionIdentity {
   SessionIdentity {
+    user_id: None,
     engine: EngineKind::Pg,
     tenant_id: tenant.tenant_id,
     tenant_name: tenant.name.clone(),

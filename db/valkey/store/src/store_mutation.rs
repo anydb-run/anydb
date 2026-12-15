@@ -8,7 +8,7 @@
 
 use core::{result::Result as CoreResult, slice};
 
-use anydb_base::DatabaseId;
+use anydb_base::{DatabaseId, cpu};
 use anydb_kv::{KvClient, MutOp, MutationEntry, ReadMode, TiKvTxn};
 
 use crate::{
@@ -443,6 +443,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       .record_mutation_li(mutation_li, &primary)
       .map_err(Error::from)?;
     let flush_li = hook.attach(&mut txn, key_li).await?;
+    cpu::checkpoint().map_err(Error::from)?;
     let outcome = txn.commit().await.map_err(Error::from)?;
     self.observe_commit_ts(outcome.commit_ts);
     for &db_id in scope.write_db_li {

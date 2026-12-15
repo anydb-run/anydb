@@ -1,5 +1,5 @@
 mod r6s5_batch_test {
-  use anydb_index::{IndexKeyBuf, IndexSpec, index_prefix_into};
+  use anydb_index::{IndexKeyBuf, IndexSpec, Row, index_prefix_into};
   use ihash::{HashSet, HashSetExt};
 
   use super::*;
@@ -302,7 +302,7 @@ mod r6s5_batch_test {
       let row_key = codec.pack_key(&store.row_key(&Handle::Int(id)));
       let _ = cluster.split_region(&row_key);
       let tag = format!("u1-{idx:06}");
-      let mut idx_row = anydb_index::Row::new()
+      let mut idx_row = Row::new()
         .with_field(ColId::new(1), int(id))
         .with_field(ColId::new(2), text(&tag))
         .with_field(ColId::new(3), int(id.saturating_mul(10)));

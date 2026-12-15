@@ -21,6 +21,7 @@ fn snapshot() -> TenantSnapshot {
     commit_ts: Tso::new(1_000),
     allocation_li: vec![EngineAllocation::new(tenant_id, EngineKind::Pg, 11, 16)],
     role_li: vec![TenantRole {
+      user_id: None,
       tenant_id,
       role_id: RoleId::new(3),
       engine: EngineKind::Pg,

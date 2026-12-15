@@ -499,7 +499,9 @@ impl<C: CatalogView> Binder<'_, C> {
     if self.plan.as_ref().is_set_returning(scalar_expr) && record_key != 0 {
       let field_li = self
         .record_field_li(record_key)
-        .ok_or(Error::Internal("record fields missing for set-returning function"))?
+        .ok_or(Error::Internal(
+          "record fields missing for set-returning function",
+        ))?
         .to_vec();
       let col_ref = self.make_expr(
         ExprNode::Column(0),

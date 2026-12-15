@@ -11,7 +11,7 @@
 use std::time::Instant;
 
 use anydb_base::{
-  EngineKind, PrefixRange, RoleId, TenantId, TimeoutBudget, TimeoutCeiling, Tso, next_key,
+  EngineKind, PrefixRange, RoleId, TenantId, TimeoutBudget, TimeoutCeiling, Tso, UserId, next_key,
 };
 use anydb_catalog::is_cas_conflict;
 use anydb_kv::{MutationEntry, ReadMode, ScanReq};
@@ -198,8 +198,75 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvTenantStore<B> {
     Ok(Some(Tso::new(commit_ts)))
   }
 
+  /// Allocate a stable ID for a legacy login or link it to an existing login of this tenant.
+  /// Never resolve an owner by name, and never reassign an already bound login.
+  pub async fn bind_user(
+    &self,
+    tenant: TenantId,
+    login: (EngineKind, RoleId),
+    source: Option<(EngineKind, RoleId)>,
+    budget: TimeoutBudget,
+  ) -> Result<UserId> {
+    let start = self.backend.tso().await?;
+    let tenant_row = tenant_key(tenant);
+    if self.get_one(&tenant_row, start, budget).await?.is_none() {
+      return Err(Error::UnknownTenant);
+    }
+    let key = tenant_role_key(tenant, login.0, login.1);
+    let mut target = self.login_at(tenant, login, start, budget).await?;
+    let mut mutation_li = vec![MutationEntry::lock(&tenant_row).with_assertion(Assertion::Exist)];
+    let owner = if let Some(other) = source {
+      let source_role = self.login_at(tenant, other, start, budget).await?;
+      if other != login {
+        let source_key = tenant_role_key(tenant, other.0, other.1);
+        mutation_li.push(MutationEntry::lock(&source_key).with_assertion(Assertion::Exist));
+      }
+      source_role.user_id.ok_or(Error::RoleNotAuthorized)?
+    } else {
+      target.user_id.unwrap_or(UserId::new(start))
+    };
+    if let Some(existing) = target.user_id {
+      return (existing == owner)
+        .then_some(existing)
+        .ok_or(Error::RoleNotAuthorized);
+    }
+    target.user_id = Some(owner);
+    mutation_li.push(MutationEntry::put(&key, &target.encode()?).with_assertion(Assertion::Exist));
+    self.mutate(start, mutation_li, &key, budget).await?;
+    Ok(owner)
+  }
+
+  async fn login_at(
+    &self,
+    tenant: TenantId,
+    login: (EngineKind, RoleId),
+    start: u64,
+    budget: TimeoutBudget,
+  ) -> Result<TenantRole> {
+    let (engine, role_id) = login;
+    let key = tenant_role_key(tenant, engine, role_id);
+    let raw = self
+      .get_one(&key, start, budget)
+      .await?
+      .ok_or(Error::RoleNotFound {
+        tenant_id: tenant,
+        role_id,
+      })?;
+    let role = TenantRole::decode(&raw)?;
+    if role.tenant_id != tenant || role.engine != engine || role.role_id != role_id {
+      return Err(Error::CorruptValue);
+    }
+    if !role.can_login {
+      return Err(Error::RoleNotAuthorized);
+    }
+    Ok(role)
+  }
+
   /// Creates one role primary row and its name index atomically.
   pub async fn create_role(&self, role: &TenantRole, budget: TimeoutBudget) -> Result<Tso> {
+    if role.user_id.is_some() {
+      return Err(Error::RoleNotAuthorized);
+    }
     let start_ts = self.backend.tso().await?;
     let tenant_row_key = tenant_key(role.tenant_id);
     let Some(tenant) = self
@@ -248,6 +315,9 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvTenantStore<B> {
     else {
       return Err(Error::UnknownTenant);
     };
+    if old.user_id != role.user_id {
+      return Err(Error::RoleNotAuthorized);
+    }
     validate_role_limit(role, Some(&tenant))?;
     let mut mutation_li = vec![
       MutationEntry::lock(&tenant_row_key).with_assertion(Assertion::Exist),

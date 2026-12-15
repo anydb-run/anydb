@@ -6,6 +6,43 @@ use super::{prelude::*, *};
 use crate::{auth::role_member_pair_li, engine::temp_schema_name};
 
 impl<B: KvClient> EmbedSqlSession<B> {
+  pub(super) async fn cpu_meter(&mut self) -> PgResult<CpuMeter> {
+    let login = &self.identity.login_auth;
+    let limit = self
+      .engine
+      .cpu_policy()
+      .resolve(login.tenant_id, login.role_id, login.user_id)
+      .await;
+    match limit {
+      Ok(ms) => Ok(CpuMeter::new(ms)),
+      Err(err) => {
+        if self.txn.state == TransactionStatus::InTransaction {
+          self.txn.state = TransactionStatus::FailedTransaction;
+        }
+        Err(diag::cpu_diag(err))
+      }
+    }
+  }
+
+  /// Attribute failed statements too. Explicit transactions retain their savepoints.
+  pub(super) fn finish_cpu<T>(
+    &mut self,
+    meter: &CpuMeter,
+    before: u64,
+    result: anydb_base::Result<PgResult<T>>,
+  ) -> PgResult<T> {
+    self.usage.accum.record_sql_cpu_ns(meter.used_ns() - before);
+    let outcome = result.map_err(diag::cpu_diag).and_then(|inner| inner);
+    self.flush_usage();
+    if outcome.is_err()
+      && meter.check().is_err()
+      && self.txn.state == TransactionStatus::InTransaction
+    {
+      self.txn.state = TransactionStatus::FailedTransaction;
+    }
+    outcome
+  }
+
   /// Current invalidation epoch of the session's database.
   #[inline]
   pub(super) fn catalog_epoch(&self) -> u64 {
@@ -496,7 +533,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       node_id,
       self.identity.auth.tenant_id,
       self.identity.auth.db_id,
-      self.identity.auth.role_id,
+      self.identity.login_auth.role_id,
     );
     slice.sql_cpu_us = delta.sql_cpu_us;
     slice.tikv_cpu_us = delta.tikv_cpu_us;

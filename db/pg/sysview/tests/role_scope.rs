@@ -87,6 +87,7 @@ fn role_metadata_drives_pg_role_and_db_role_setting() {
   )
   .with_role_li(vec![
     TenantRole {
+      user_id: None,
       role_id: RoleId::new(10),
       tenant_id: tenant,
       pg_oid: 1_010,
@@ -108,6 +109,7 @@ fn role_metadata_drives_pg_role_and_db_role_setting() {
       },
     },
     TenantRole {
+      user_id: None,
       role_id: RoleId::new(11),
       tenant_id: tenant,
       pg_oid: 1_011,
@@ -182,6 +184,7 @@ fn role_metadata_drives_pg_role_and_db_role_setting() {
 fn role_oid_lookup_miss_does_not_fabricate_row() {
   let tenant = TenantId::new(1);
   let source = multi_db_source().with_role_li(vec![TenantRole {
+    user_id: None,
     role_id: RoleId::new(10),
     tenant_id: tenant,
     pg_oid: 1_010,
@@ -222,6 +225,7 @@ fn role_of_another_tenant_is_dropped() {
   let source = multi_db_source().with_role_li(vec![
     role(10, 1_010, "alice"),
     TenantRole {
+      user_id: None,
       role_id: RoleId::new(20),
       tenant_id: TenantId::new(2),
       pg_oid: 2_020,

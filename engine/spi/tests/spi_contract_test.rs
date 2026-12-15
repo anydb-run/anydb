@@ -355,6 +355,7 @@ fn module_auth_session_repl_and_metering_compose_statically() {
     slice_li: RefCell::new(Vec::new()),
   };
   let identity = SessionIdentity {
+    user_id: None,
     engine: EngineKind::Valkey,
     tenant_id: TenantId::new(10),
     tenant_name: LocalHipStr::borrowed("acme"),

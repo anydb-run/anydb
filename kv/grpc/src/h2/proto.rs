@@ -13,7 +13,7 @@ use hio_h2::{
   hpack::HpackField,
   mux::conn::{Fail, Role, TXT_WINDOW_OVER},
 };
-use hio_http_base::grammar::{is_hop_field, parse_status_code};
+use hio_http_base::grammar::{h2_response_field_ok, h2_trailer_field_ok, parse_status_code};
 
 use super::{
   EndStatus, H2Event, MAX_HEADER_FIELD_CNT,
@@ -240,55 +240,53 @@ fn finish_head(
   field_li: &[HpackField],
   end_stream: bool,
 ) -> Result<(), u32> {
-  let trailing = slot.extra.head_seen();
-  let mut grpc_status = StatusCode::Absent;
-  let mut grpc_message: Option<String> = None;
-  let mut status_code: Option<u16> = None;
-  let mut wire = WireEncoding::Identity;
-  let mut regular_seen = false;
-  for field in field_li {
-    let name = field.name.as_slice();
-    if name.is_empty() || is_hop_field(name) {
+  let mut field_iter = field_li.iter();
+  let status = if slot.extra.head_seen() {
+    if !end_stream {
       return Err(CODE_PROTOCOL);
     }
-    if name.starts_with(b":") {
-      // Pseudo-headers must precede every regular field, and a response only
-      // carries `:status`.
-      if trailing || regular_seen || name != b":status" || status_code.is_some() {
-        return Err(CODE_PROTOCOL);
-      }
-      status_code = parse_status_code(field.val.as_slice());
-      continue;
+    None
+  } else {
+    // A response starts with its only pseudo-header. Trailers have none.
+    let first = field_iter
+      .next()
+      .filter(|field| field.name.as_slice() == b":status")
+      .ok_or(CODE_PROTOCOL)?;
+    Some(parse_status_code(first.val.as_slice()).ok_or(CODE_PROTOCOL)?)
+  };
+  let mut grpc_status = StatusCode::Absent;
+  let mut grpc_message = None;
+  let mut wire = WireEncoding::Identity;
+  for field in field_iter {
+    let name = field.name.as_slice();
+    let val = field.val.as_slice();
+    let valid = if status.is_some() {
+      h2_response_field_ok(name, val)
+    } else {
+      h2_trailer_field_ok(name, val)
+    };
+    if !valid {
+      return Err(CODE_PROTOCOL);
     }
-    regular_seen = true;
     match name {
-      b"te" if field.val.as_slice() != b"trailers" => return Err(CODE_PROTOCOL),
-      b"grpc-status" => grpc_status = StatusCode::parse(field.val.as_slice()),
-      b"grpc-message" => grpc_message = Some(percent_decode(field.val.as_slice())),
-      b"grpc-encoding" if !trailing => {
-        wire = str::from_utf8(field.val.as_slice())
-          .map_or(WireEncoding::Unsupported, WireEncoding::from_header);
+      b"grpc-status" => grpc_status = StatusCode::parse(val),
+      b"grpc-message" => grpc_message = Some(percent_decode(val)),
+      b"grpc-encoding" if status.is_some() => {
+        wire = str::from_utf8(val).map_or(WireEncoding::Unsupported, WireEncoding::from_header);
       }
       _ => {}
     }
   }
-  if trailing {
-    if !end_stream {
-      return Err(CODE_PROTOCOL);
+  if let Some(http_status) = status {
+    if (100..200).contains(&http_status) {
+      // HTTP/2 cannot switch protocols on an established connection.
+      if http_status == 101 || end_stream || !slot.extra.bump_info() {
+        return Err(CODE_PROTOCOL);
+      }
+      return Ok(());
     }
-    slot
-      .extra
-      .push_event(H2Event::End(end_status(grpc_status, grpc_message)));
-    return Ok(());
+    slot.extra.accept_head(wire, http_status);
   }
-  let http_status = status_code.ok_or(CODE_PROTOCOL)?;
-  if (100..200).contains(&http_status) {
-    if end_stream || !slot.extra.bump_info() {
-      return Err(CODE_PROTOCOL);
-    }
-    return Ok(());
-  }
-  slot.extra.accept_head(wire, http_status);
   if end_stream {
     slot
       .extra

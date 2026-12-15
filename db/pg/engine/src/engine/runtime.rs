@@ -265,6 +265,7 @@ impl<B: KvClient> EngineCtx<B> {
       default_tenant_timeout: cfg.default_tenant_timeout,
       on_conflict_defer_autoid: cfg.on_conflict_defer_autoid,
       enable_rc_check_ts: cfg.enable_rc_check_ts,
+      cpu_policy: GroupPolicy::default(),
       usage_sink: RefCell::new(None),
       usage_committed: RefCell::new(BTreeMap::new()),
       gc_queue: RefCell::new(GcQueue::new()),

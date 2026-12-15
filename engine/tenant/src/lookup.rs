@@ -210,6 +210,7 @@ pub(crate) fn build_lookup(
     .binding(req.engine, role.role_id)
     .map_or(role.scope, |binding| binding.scope.min(role.scope));
   let identity = SessionIdentity {
+    user_id: role.user_id,
     engine: req.engine,
     tenant_id: meta.tenant_id,
     tenant_name: meta.name.clone(),

@@ -37,7 +37,9 @@ use std::{borrow::Cow, rc::Rc, time::Instant};
 use anydb_base::{
   ColId, DatabaseId, Datum, EffectiveTimeout, EngineKind, Oid, OwnedDatum, RoleId, RoleScope,
   SchemaId, SqlType, TenantId, TimeoutBudget, TimeoutCeiling, TimeoutCfg, TimeoutKind, Tso,
-  UsageSlice, now_us,
+  UsageSlice,
+  cpu::{self, CpuMeter},
+  now_us,
 };
 use anydb_catalog::{SchemaFence, TableMeta};
 use anydb_engine_spi::{SessionIdentity, UsageSinkSpi};
@@ -198,6 +200,7 @@ struct Portal<B: KvClient = TiKvClient> {
   param_span_li: Vec<Option<(u32, u32)>>,
   result_format_li: Vec<FormatCode>,
   row_off: usize,
+  cpu: Option<CpuMeter>,
   /// Active incremental query stream when pulling batches via `pull_portal`.
   stream: Option<PortalStream<B>>,
   /// Materialized result batch of the latest `Execute`.
@@ -213,6 +216,7 @@ impl<B: KvClient> Default for Portal<B> {
       param_span_li: Vec::new(),
       result_format_li: Vec::new(),
       row_off: 0,
+      cpu: None,
       stream: None,
       cache: None,
     }

@@ -37,6 +37,7 @@ fn tenant_meta() -> TenantMeta {
 
 fn role(credential: AuthCredential) -> TenantRole {
   TenantRole {
+    user_id: None,
     tenant_id: TenantId::new(7),
     role_id: RoleId::new(11),
     engine: EngineKind::Pg,

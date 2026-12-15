@@ -502,6 +502,7 @@ fn duplicate_base_error(error: &BaseError) -> BaseError {
     BaseError::Sql(msg) => BaseError::Sql(msg),
     BaseError::Auth => BaseError::Auth,
     BaseError::Timeout(kind) => BaseError::Timeout(*kind),
+    BaseError::CpuLimit => BaseError::CpuLimit,
     BaseError::Canceled => BaseError::Canceled,
     BaseError::Internal(msg) => BaseError::Internal(msg),
     BaseError::FailedTxn => BaseError::FailedTxn,

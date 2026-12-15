@@ -31,6 +31,7 @@ thiserror = "2.0.21"
 itoa = "1.0.19"
 zmij = "1.0.23"
 uuid = "1.29.3"
+libc = "0.2.191"
 
 [dev-dependencies]
 hio = { workspace = true, features = ["mock", "sync"] }
