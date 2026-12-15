@@ -5,8 +5,7 @@ pub mod usage;
 
 use std::path::Path;
 
-pub use hivk::Conf;
-use hivk::{AclExec, AclSelector, AclUserSpec, Client, Exec};
+use hivk::{AclExec, AclSelector, AclUserSpec, Client, Conf, Exec};
 use itoa::Buffer;
 use sha2::{Digest, Sha256};
 

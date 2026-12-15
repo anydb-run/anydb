@@ -404,7 +404,7 @@ version = "0.2.0"
 version = "0.2.0"
 
 [workspace.dependencies.hio_req]
-version = "0.2.0"
+version = "0.2.1"
 
 [workspace.dependencies.hio_slab]
 version = "0.2.0"
@@ -425,7 +425,7 @@ version = "0.2.0"
 version = "2.0.21"
 
 [workspace.dependencies.hipstr]
-version = "0.8.2"
+version = "0.9.0"
 
 [workspace.dependencies.ihash]
 version = "0.2.5"

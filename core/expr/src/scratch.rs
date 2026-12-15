@@ -219,10 +219,7 @@ impl Scratch {
   pub(crate) fn alloc_jsonb_owned(&self, doc: JsonbDoc) -> Result<JsonbRef<'_>> {
     let len = doc.as_bytes().len();
     let raw = if len > BYTE_CHUNK {
-      match doc.into_bytes().into_vec() {
-        Ok(owned) => self.alloc_raw_owned(owned),
-        Err(stored) => self.alloc_raw(stored.as_slice()),
-      }
+      self.alloc_raw_owned(doc.into_bytes().into_vec())
     } else {
       self.alloc_raw(doc.as_bytes())
     };

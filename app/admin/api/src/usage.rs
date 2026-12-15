@@ -1,7 +1,8 @@
 //! Read models published by the trusted ledger, never additive billing events.
 use std::{slice::from_ref, sync::LazyLock};
 
-use hivk::{Client, Conf, Exec, Pipe, ScanOpt, Script};
+use hio::buf::LocalBuf;
+use hivk::{Client, Conf, Exec, FromVal, Json, JsonVal, Key3, Pipe, ScanOpt, Script, ToArg, Val};
 use itoa::Buffer;
 use jiff::{
   Timestamp,
@@ -21,7 +22,9 @@ static PUBLISH: LazyLock<Script> = LazyLock::new(|| {
   Script::new(
     r#"
 local old = redis.call('HGET', KEYS[1], ARGV[1])
-if (old or '') ~= ARGV[2] then return 0 end
+-- HGET returns false for a missing field. Empty bytes are not a valid snapshot.
+local expected = ARGV[2] ~= '' and ARGV[2]
+if old ~= expected then return 0 end
 redis.call('HSET', KEYS[1], ARGV[1], ARGV[3])
 return 1
 "#,
@@ -41,24 +44,43 @@ pub struct Scope {
 /// One database reading for a scope.
 #[derive(Clone, Copy, Debug)]
 pub struct Query<'a> {
-  pub scope: Scope,
-  pub engine: &'a str,
-  pub db: u64,
+  scope: Scope,
+  engine: &'a str,
+  db: u64,
 }
 
 impl Scope {
+  /// Select a database for publishing or reading a monthly snapshot.
+  pub const fn query(self, engine: &str, db: u64) -> Query<'_> {
+    Query {
+      scope: self,
+      engine,
+      db,
+    }
+  }
+
   fn key(self, id: u64) -> Result<String> {
     if !(100001..=999912).contains(&self.month) || !(1..=12).contains(&(self.month % 100)) {
       return Err(Error::Snapshot);
     }
-    let mut key = prefix("usage:", id);
-    key.push(':');
-    key.push_str(Buffer::new().format(self.month));
-    if let Some(user) = self.user {
-      key.push_str(":user:");
-      key.push_str(Buffer::new().format(user));
-    }
-    Ok(key)
+    let mut org = Buffer::new();
+    let mut month = Buffer::new();
+    let mut user = Buffer::new();
+    let (tag, uid) = match self.user {
+      Some(id) => (":user:", user.format(id)),
+      None => ("", ""),
+    };
+    Ok(
+      [
+        "usage:",
+        org.format(id),
+        ":",
+        month.format(self.month),
+        tag,
+        uid,
+      ]
+      .concat(),
+    )
   }
 }
 
@@ -76,6 +98,12 @@ pub struct Usage {
 pub struct Database {
   pub name: String,
   pub usage: Option<Usage>,
+}
+
+impl FromVal for Database {
+  fn from_val(val: Val) -> hivk::Result<Self> {
+    Json::<Self>::from_val(val).map(Json::into_inner)
+  }
 }
 
 impl Usage {
@@ -98,11 +126,14 @@ impl Usage {
   }
 }
 
-fn field(engine: &str, db: u64) -> Result<String> {
-  if engine.is_empty() || engine.contains(':') {
-    return Err(Error::Snapshot);
+impl Query<'_> {
+  fn address(self, id: u64) -> Result<(String, impl ToArg + Copy)> {
+    let Self { scope, engine, db } = self;
+    if engine.is_empty() || engine.contains(':') {
+      return Err(Error::Snapshot);
+    }
+    Ok((scope.key(id)?, Key3(engine, ":", db)))
   }
-  Ok([engine, ":", Buffer::new().format(db)].concat())
 }
 
 pub struct Publisher {
@@ -127,28 +158,20 @@ impl Publisher {
 
   /// Register a database as pending with None. Never overwrite published data.
   /// Returns false for duplicate or out-of-order snapshots.
-  pub async fn publish(
-    &self,
-    id: u64,
-    scope: Scope,
-    engine: &str,
-    db: u64,
-    row: &Database,
-  ) -> Result<bool> {
+  pub async fn publish(&self, id: u64, query: Query<'_>, row: &Database) -> Result<bool> {
     if row.name.is_empty() {
       return Err(Error::Snapshot);
     }
-    let key = scope.key(id)?;
-    let field = field(engine, db)?;
-    let value = sonic_rs::to_string(row)?;
+    let (key, field) = query.address(id)?;
+    let value = JsonVal::encode(row)?;
     let Some(usage) = row.usage else {
       return Ok(self.client.hset_nx(key, field, value).await?);
     };
-    usage.check_month(scope.month)?;
+    usage.check_month(query.scope.month)?;
     loop {
-      let old = self.client.hget::<String>(&key, &field).await?;
-      if let Some(raw) = old.as_deref() {
-        let prior: Database = sonic_rs::from_str(raw)?;
+      let old = self.client.hget::<LocalBuf>(&key, &field).await?;
+      if let Some(raw) = &old {
+        let prior = Database::from_val(Val::Bulk(raw.clone()))?;
         if let Some(prev) = prior.usage {
           if prev.as_of_ms > usage.as_of_ms || &prior == row {
             return Ok(false);
@@ -165,7 +188,7 @@ impl Publisher {
         .exec(
           &self.client,
           from_ref(&key),
-          (&field, old.as_deref().unwrap_or_default(), &value),
+          (field, old.unwrap_or_default(), &value),
         )
         .await?;
       if changed == 1 {
@@ -188,38 +211,33 @@ impl Reader {
     })
   }
 
-  pub async fn usage(&self, scope: Scope, engine: &str, db: u64) -> Result<Option<Database>> {
-    let value = self
-      .client
-      .hget::<String>(scope.key(self.id)?, field(engine, db)?)
-      .await?;
-    Ok(value.as_deref().map(sonic_rs::from_str).transpose()?)
+  pub async fn usage(&self, query: Query<'_>) -> Result<Option<Database>> {
+    let (key, field) = query.address(self.id)?;
+    Ok(self.client.hget(key, field).await?)
   }
 
-  /// Read many point values with bounded pipelines. Query order is preserved.
-  pub async fn usage_li(&self, query_li: &[Query<'_>]) -> Result<Vec<Option<Database>>> {
-    let mut out = Vec::with_capacity(query_li.len());
-    for chunk in query_li.chunks(BATCH) {
-      let mut pair_li = Vec::with_capacity(chunk.len());
-      for query in chunk {
-        pair_li.push((query.scope.key(self.id)?, field(query.engine, query.db)?));
+  /// Read in order, including missing and repeated keys, with at most BATCH commands in flight.
+  pub async fn usage_li<'a>(
+    &self,
+    query_li: impl IntoIterator<Item = Query<'a>>,
+  ) -> Result<Vec<Option<Database>>> {
+    let mut iter = query_li.into_iter().fuse();
+    let len = iter.size_hint().0;
+    let mut out = Vec::with_capacity(len);
+    let mut pipe = Pipe::with_cap(len.min(BATCH));
+    loop {
+      for query in iter.by_ref().take(BATCH) {
+        let (key, field) = query.address(self.id)?;
+        pipe.hget(key, field);
       }
-      let mut pipe = Pipe::with_cap(chunk.len());
-      for (key, field) in &pair_li {
-        pipe.hget(key.as_str(), field.as_str());
+      if pipe.is_empty() {
+        return Ok(out);
       }
-      let raw_li: Vec<Option<String>> = pipe.query(&self.client).await?;
-      if raw_li.len() != chunk.len() {
-        return Err(Error::Snapshot);
+      for val in pipe.raw(&self.client).await? {
+        out.push(Option::<Database>::from_val(val)?);
       }
-      for raw in raw_li {
-        out.push(match raw.as_deref() {
-          Some(text) => Some(sonic_rs::from_str(text)?),
-          None => None,
-        });
-      }
+      pipe.clear();
     }
-    Ok(out)
   }
 
   /// Start at zero and stop on a zero reply cursor. Fields are engine:database.
@@ -228,14 +246,11 @@ impl Reader {
     scope: Scope,
     cursor: u64,
   ) -> Result<(u64, Vec<(String, Database)>)> {
-    let (next, page) = self
-      .client
-      .hscan::<String, String>(scope.key(self.id)?, cursor, ScanOpt::new().count(BATCH))
-      .await?;
-    let row_li = page
-      .into_iter()
-      .map(|(key, value)| Ok((key, sonic_rs::from_str(&value)?)))
-      .collect::<Result<_>>()?;
-    Ok((next, row_li))
+    Ok(
+      self
+        .client
+        .hscan(scope.key(self.id)?, cursor, ScanOpt::new().count(BATCH))
+        .await?,
+    )
   }
 }

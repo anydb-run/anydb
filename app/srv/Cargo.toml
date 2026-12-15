@@ -95,7 +95,7 @@ log_init = "0.1.40"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_nt = "0.2.3"
 thiserror = "2.0.21"
-anydb_admin = { version = "0.1.0", path = "../admin/api" }
+anydb_admin = { version = "0.2.0", path = "../admin/api" }
 
 [dev-dependencies]
 anydb_cli.workspace = true
@@ -106,6 +106,9 @@ anydb_pg_proto.workspace = true
 anydb_pg_repl.workspace = true
 anydb_runtime_mock.workspace = true
 hio = { workspace = true, features = ["mock"] }
+hivk = { version = "0.2.1", default-features = false, features = [
+  "standalone"
+] }
 
 # These suites drive the PostgreSQL wire stack, the embedded engine and the
 # admin endpoint, which only exist behind the `pg` feature.

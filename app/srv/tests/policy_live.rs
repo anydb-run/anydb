@@ -3,10 +3,11 @@
 
 use std::{env, path::Path, time::Duration};
 
-use anydb_admin::{Conf, Org};
+use anydb_admin::Org;
 use anydb_base::{OrgId, RoleId, UserId, cpu::GroupPolicy};
 use anydb_srv::server::ModuleScope;
 use hio::time::sleep;
+use hivk::Conf;
 
 #[hio::test]
 #[ignore = "run app/admin/test.sh --policy on a disposable Valkey"]

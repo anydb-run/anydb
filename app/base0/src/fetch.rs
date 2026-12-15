@@ -1,5 +1,5 @@
 //! Bounded reads of one database total and its database-user shares.
-use anydb_admin::usage::{BATCH, Query, Reader, Scope, Usage as Reading};
+use anydb_admin::usage::{BATCH, Reader, Scope, Usage as Reading};
 use site_db::bill::{
   Resource, Usage,
   sync::{Share, Snapshot},
@@ -22,10 +22,8 @@ pub(crate) async fn snapshot(
   r: Resource<'_>,
   detail: Detail<'_>,
 ) -> Result<Snapshot, Error> {
-  let total = reader
-    .usage(Scope { month, user: None }, r.engine, r.db_id)
-    .await?
-    .ok_or(Error::Missing)?;
+  let query = |user| Scope { month, user }.query(r.engine, r.db_id);
+  let total = reader.usage(query(None)).await?.ok_or(Error::Missing)?;
   let label = total.name;
   let total = usage(total.usage.ok_or(Error::Pending)?);
   let mut share_li = Vec::new();
@@ -35,18 +33,9 @@ pub(crate) async fn snapshot(
     }
     share_li.reserve_exact(user_li.len());
     for chunk in user_li.chunks(BATCH) {
-      let query_li = chunk
-        .iter()
-        .map(|&user_id| Query {
-          scope: Scope {
-            month,
-            user: Some(user_id),
-          },
-          engine: r.engine,
-          db: r.db_id,
-        })
-        .collect::<Vec<_>>();
-      let row_li = reader.usage_li(&query_li).await?;
+      let row_li = reader
+        .usage_li(chunk.iter().map(|&id| query(Some(id))))
+        .await?;
       for (&user_id, row) in chunk.iter().zip(row_li) {
         let row = row.ok_or(Error::Missing)?;
         let part = usage(row.usage.ok_or(Error::Pending)?);

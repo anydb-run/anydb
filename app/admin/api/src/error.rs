@@ -8,8 +8,6 @@ pub enum Error {
   Io(#[from] io::Error),
   #[error(transparent)]
   Valkey(#[from] hivk::Error),
-  #[error(transparent)]
-  Json(#[from] sonic_rs::Error),
   #[error("a username and password are required")]
   Credential,
   #[error("unknown or invalid CPU group")]

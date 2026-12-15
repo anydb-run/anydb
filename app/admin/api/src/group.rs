@@ -1,4 +1,4 @@
-use hivk::{Client, Cmd, Exec};
+use hivk::{Client, Cmd, Exec, Pipe};
 use itoa::Buffer;
 
 use crate::{
@@ -37,7 +37,7 @@ return limits
 
 pub(super) async fn read_policy(client: &Client, owner: Option<(u64, u64)>) -> Result<u32> {
   let Some((org, user)) = owner else {
-    return max_limit([client.hget::<u32>(GROUP, FREE).await?]);
+    return group_cpu_ms(client, FREE).await;
   };
   let cmd = Cmd::new("EVAL_RO")
     .arg(POLICY)
@@ -47,6 +47,10 @@ pub(super) async fn read_policy(client: &Client, owner: Option<(u64, u64)>) -> R
     .key(user_key(org, user))
     .arg(FREE);
   max_limit(client.exec::<Vec<Option<u32>>>(cmd).await?)
+}
+
+async fn group_cpu_ms(client: &Client, name: &str) -> Result<u32> {
+  max_limit([client.hget::<u32>(GROUP, name).await?])
 }
 
 fn max_limit(values: impl IntoIterator<Item = Option<u32>>) -> Result<u32> {
@@ -67,9 +71,11 @@ fn max_limit(values: impl IntoIterator<Item = Option<u32>>) -> Result<u32> {
 impl Admin {
   /// Seed missing groups without resetting operator changes.
   pub async fn init(&self) -> Result<()> {
+    let mut pipe = Pipe::with_cap(DEFAULT.len());
     for (name, ms) in DEFAULT {
-      self.client.hset_nx(GROUP, name, ms).await?;
+      pipe.cmd(Cmd::new("HSETNX").key(GROUP).arg(name).arg(ms));
     }
+    pipe.exec(&self.client).await?;
     Ok(())
   }
 
@@ -85,7 +91,7 @@ impl Admin {
   }
 
   pub async fn grant_group(&self, id: u64, name: &str) -> Result<bool> {
-    self.org(id).group_cpu_ms(name).await?;
+    group_cpu_ms(&self.client, name).await?;
     Ok(self.client.sadd(grant_key(id), name).await? != 0)
   }
 
@@ -97,7 +103,7 @@ impl Admin {
 
 impl Org {
   pub async fn group_cpu_ms(&self, name: &str) -> Result<u32> {
-    max_limit([self.client.hget::<u32>(GROUP, name).await?])
+    group_cpu_ms(&self.client, name).await
   }
 
   pub async fn group_li(&self) -> Result<Vec<String>> {

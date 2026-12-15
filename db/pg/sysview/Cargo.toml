@@ -39,4 +39,4 @@ jiff = "1.1.1"
 
 [dev-dependencies]
 anydb_pg_binder.workspace = true
-hipstr = "0.8.2"
+hipstr = "0.9.0"

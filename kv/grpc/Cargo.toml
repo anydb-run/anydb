@@ -21,7 +21,7 @@ anydb_kv_proto.workspace = true
 prost = "0.14.6"
 thiserror.workspace = true
 hio_h2 = "0.2.0"
-hio_http_base = { version = "0.2.0", default-features = false }
+hio_http_base = { version = "0.2.1", default-features = false }
 hio_compress = { version = "0.2.0", default-features = false, features = [
   "gzip",
   "deflate"

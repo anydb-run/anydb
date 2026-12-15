@@ -1,6 +1,6 @@
 [package]
 name = "anydb_admin"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 description = "Manage AnyDB organization CPU groups and read usage snapshots through Valkey"
 keywords = ["anydb", "valkey", "org", "metering"]
@@ -18,12 +18,11 @@ default = ["hio/uring"]
 [dependencies]
 hex = "0.4.3"
 hio = { version = "0.2.0", default-features = false }
-hivk = { version = "0.2.0", features = ["acl", "script", "tls"] }
+hivk = { version = "0.2.1", features = ["acl", "dns", "json", "script", "standalone", "tls"], default-features = false }
 itoa = "1.0.19"
 jiff = { version = "1.1.1", default-features = false }
 serde = { version = "1.0.230", features = ["derive"] }
 sha2 = "0.11.3"
-sonic-rs = "0.5.12"
 thiserror = "2.0.21"
 
 [dev-dependencies]

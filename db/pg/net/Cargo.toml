@@ -23,7 +23,7 @@ hio = { workspace = true, default-features = false, features = [
   "tls",
   "ext"
 ] }
-hipstr = "0.8.2"
+hipstr = "0.9.0"
 log = "0.4.35"
 anydb_base.workspace = true
 anydb_engine_spi = { workspace = true, features = ["server"] }

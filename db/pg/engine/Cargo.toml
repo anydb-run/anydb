@@ -48,7 +48,7 @@ hio = { workspace = true, default-features = false, features = [
 ] }
 hio_mesh.workspace = true
 hio_sync.workspace = true
-hipstr = "0.8.2"
+hipstr = "0.9.0"
 ihash = "0.2.5"
 itoa = "1.0.19"
 log = "0.4.35"

@@ -24,4 +24,4 @@ server = ["dep:hio"]
 anydb_base.workspace = true
 hio = { workspace = true, default-features = false, features = ["tcp", "uds", "tls"], optional = true }
 hio_sync.workspace = true
-hipstr = "0.8.2"
+hipstr = "0.9.0"

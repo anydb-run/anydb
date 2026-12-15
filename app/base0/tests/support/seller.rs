@@ -12,14 +12,14 @@ use super::*;
 #[hio::test]
 #[ignore = "requires disposable Valkey 9.1+ instances from ./test.sh"]
 async fn seller_isolation() {
-  let admin = Admin::connect(admin_conf("usage.sock"), "platform", b"fixture")
+  let admin = Admin::connect(conf("usage.sock"), "platform", b"fixture")
     .await
     .unwrap();
   admin.set_reader_password(UPSTREAM, b"read").await.unwrap();
-  let reader = Reader::connect(admin_conf("usage.sock"), UPSTREAM, b"read")
+  let reader = Reader::connect(conf("usage.sock"), UPSTREAM, b"read")
     .await
     .unwrap();
-  let p = Publisher::connect(admin_conf("usage.sock"), "publisher", b"feed")
+  let p = Publisher::connect(conf("usage.sock"), "publisher", b"feed")
     .await
     .unwrap();
   let source = AnyDbSource {

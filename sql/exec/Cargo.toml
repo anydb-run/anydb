@@ -25,7 +25,7 @@ hio = { workspace = true, features = ["fs", "sync"] }
 hio_buf.workspace = true
 bigdecimal = "0.4.11"
 enum_dispatch = "0.3.13"
-hipstr = "0.8.2"
+hipstr = "0.9.0"
 ihash = "0.2.5"
 jiff = "1.1.1"
 anydb_autoid.workspace = true

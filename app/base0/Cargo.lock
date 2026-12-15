@@ -24,7 +24,7 @@ checksum = "c2fb6cfd47bf496ff64095c20eaba0c201404ee38714d4142fcfa1dc334fcc7a"
 
 [[package]]
 name = "anydb_admin"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "hex",
  "hio",
@@ -33,7 +33,6 @@ dependencies = [
  "jiff",
  "serde",
  "sha2",
- "sonic-rs",
  "thiserror",
 ]
 
@@ -48,6 +47,55 @@ dependencies = [
  "ihash",
  "site_db",
  "thiserror",
+]
+
+[[package]]
+name = "base0_audit_raw"
+version = "0.1.0"
+dependencies = [
+ "base0_trait",
+]
+
+[[package]]
+name = "base0_bill_raw"
+version = "0.1.0"
+dependencies = [
+ "base0_trait",
+]
+
+[[package]]
+name = "base0_fx_raw"
+version = "0.1.0"
+dependencies = [
+ "base0_trait",
+]
+
+[[package]]
+name = "base0_iam_raw"
+version = "0.1.0"
+dependencies = [
+ "base0_trait",
+]
+
+[[package]]
+name = "base0_mig_raw"
+version = "0.1.0"
+dependencies = [
+ "base0_trait",
+]
+
+[[package]]
+name = "base0_org_raw"
+version = "0.1.0"
+dependencies = [
+ "base0_trait",
+]
+
+[[package]]
+name = "base0_report_raw"
+version = "0.1.0"
+dependencies = [
+ "base0_trait",
 ]
 
 [[package]]
@@ -446,9 +494,9 @@ dependencies = [
 
 [[package]]
 name = "hio_http_base"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7ceac125f14421ebd2b8c5bf241339740cacfbaaad195f71c9a0ee126a099ab"
+checksum = "54b75b2ad581bda334dd97863d253e7266a021e56622965479fed6116a104d10"
 dependencies = [
  "fearless_simd",
  "hio_buf",
@@ -551,9 +599,9 @@ dependencies = [
 
 [[package]]
 name = "hio_req"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a993e2e7809b7b22a8c8fec35e4294882e215c88c8179d65af7547dfe24c3e48"
+checksum = "4e136457c57766d4721f9c0dfaf9520cd1569bf9350818733e72bb3356087085"
 dependencies = [
  "hio_buf",
  "hio_compress",
@@ -678,9 +726,9 @@ dependencies = [
 
 [[package]]
 name = "hipeer"
-version = "0.1.4"
+version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d055d792d9c837934a71ab384d4c0988aa37cbbfa09c202624f51fa5c38a140c"
+checksum = "fe0ee2d9170ec9a80ae00127061638eacdf2a9f75bd64da40315686d3c34d944"
 dependencies = [
  "hio",
  "thiserror",
@@ -688,9 +736,9 @@ dependencies = [
 
 [[package]]
 name = "hivk"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "55973cf9af7f3e203843a9652fc41d68a7c14ec8affe9e5a1670084222af4bac"
+checksum = "2b6659de7b59a8f258b4b38dd6cd6f3ba25e86c3f8a027fe18ead1dc26582f62"
 dependencies = [
  "hio",
  "hipeer",
@@ -698,6 +746,8 @@ dependencies = [
  "itoa",
  "log",
  "memchr",
+ "serde",
+ "sonic-rs",
  "thiserror",
  "zmij",
 ]
@@ -1092,8 +1142,16 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 name = "site_db"
 version = "0.1.0"
 dependencies = [
+ "base0_audit_raw",
+ "base0_bill_raw",
+ "base0_fx_raw",
+ "base0_iam_raw",
+ "base0_mig_raw",
+ "base0_org_raw",
+ "base0_report_raw",
  "base0_trait",
  "getrandom 0.4.4",
+ "hio",
  "hivk",
  "ihash",
  "jiff",

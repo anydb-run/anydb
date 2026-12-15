@@ -1,5 +1,6 @@
 use std::{
   env, fs,
+  iter::from_fn,
   path::{Path, PathBuf},
   thread::sleep,
   time::Duration,
@@ -8,7 +9,7 @@ use std::{
 use anydb_admin::{
   Admin, Org,
   error::Error,
-  usage::{Database, Publisher, Query, Reader, Scope, Usage},
+  usage::{BATCH, Database, Publisher, Reader, Scope, Usage},
 };
 use hio::{
   current_driver,
@@ -230,15 +231,20 @@ async fn usage_by_database_and_user() {
     usage,
   };
   let pending = snapshot(None);
-  assert_eq!(org.usage(scope, "pg", 1).await.unwrap(), None);
-  assert!(admin.publish(42, scope, "pg", 1, &pending).await.unwrap());
+  assert_eq!(org.usage(scope.query("pg", 1)).await.unwrap(), None);
+  assert!(
+    admin
+      .publish(42, scope.query("pg", 1), &pending)
+      .await
+      .unwrap()
+  );
   assert_eq!(
-    org.usage(scope, "pg", 1).await.unwrap(),
+    org.usage(scope.query("pg", 1)).await.unwrap(),
     Some(snapshot(None))
   );
   assert!(
     admin
-      .publish(42, scope, "pg", 1, &snapshot(Some(pg)))
+      .publish(42, scope.query("pg", 1), &snapshot(Some(pg)))
       .await
       .unwrap()
   );
@@ -257,7 +263,7 @@ async fn usage_by_database_and_user() {
       ..next
     }));
     assert!(matches!(
-      admin.publish(42, scope, "pg", 1, &bad).await,
+      admin.publish(42, scope.query("pg", 1), &bad).await,
       Err(Error::Regression)
     ));
   }
@@ -269,22 +275,27 @@ async fn usage_by_database_and_user() {
     admin
       .publish(
         42,
-        epoch,
-        "pg",
-        1,
+        epoch.query("pg", 1),
         &snapshot(Some(Usage { as_of_ms: 0, ..pg }))
       )
       .await,
     Err(Error::Snapshot)
   ));
-  assert!(!admin.publish(42, scope, "pg", 1, &pending).await.unwrap());
+  assert!(
+    !admin
+      .publish(42, scope.query("pg", 1), &pending)
+      .await
+      .unwrap()
+  );
   assert!(matches!(
-    admin.publish(42, scope, "pg", 1, &snapshot(Some(vk))).await,
+    admin
+      .publish(42, scope.query("pg", 1), &snapshot(Some(vk)))
+      .await,
     Err(Error::Conflict)
   ));
   assert!(
     !admin
-      .publish(42, scope, "pg", 1, &snapshot(Some(pg)))
+      .publish(42, scope.query("pg", 1), &snapshot(Some(pg)))
       .await
       .unwrap()
   );
@@ -292,9 +303,7 @@ async fn usage_by_database_and_user() {
     !admin
       .publish(
         42,
-        scope,
-        "pg",
-        1,
+        scope.query("pg", 1),
         &snapshot(Some(Usage {
           as_of_ms: pg.as_of_ms - 1,
           ..vk
@@ -304,27 +313,27 @@ async fn usage_by_database_and_user() {
       .unwrap()
   );
   admin
-    .publish(42, scope, "valkey", 1, &snapshot(Some(vk)))
+    .publish(42, scope.query("valkey", 1), &snapshot(Some(vk)))
     .await
     .unwrap();
   admin
-    .publish(42, user, "pg", 1, &snapshot(Some(vk)))
+    .publish(42, user.query("pg", 1), &snapshot(Some(vk)))
     .await
     .unwrap();
   admin
-    .publish(420, scope, "pg", 1, &snapshot(Some(vk)))
+    .publish(420, scope.query("pg", 1), &snapshot(Some(vk)))
     .await
     .unwrap();
   assert_eq!(
-    org.usage(scope, "pg", 1).await.unwrap(),
+    org.usage(scope.query("pg", 1)).await.unwrap(),
     Some(snapshot(Some(pg)))
   );
   assert_eq!(
-    org.usage(user, "pg", 1).await.unwrap(),
+    org.usage(user.query("pg", 1)).await.unwrap(),
     Some(snapshot(Some(vk)))
   );
   assert_eq!(
-    org.usage(scope, "valkey", 1).await.unwrap(),
+    org.usage(scope.query("valkey", 1)).await.unwrap(),
     Some(snapshot(Some(vk)))
   );
   let idle = Database {
@@ -336,7 +345,10 @@ async fn usage_by_database_and_user() {
       ..pg
     }),
   };
-  admin.publish(42, scope, "pg", 2, &idle).await.unwrap();
+  admin
+    .publish(42, scope.query("pg", 2), &idle)
+    .await
+    .unwrap();
   let (cursor, row_li) = org.usage_page(scope, 0).await.unwrap();
   assert_eq!(cursor, 0);
   assert_eq!(row_li.len(), 3);
@@ -347,9 +359,8 @@ async fn usage_by_database_and_user() {
         Scope {
           month: 202613,
           ..scope
-        },
-        "pg",
-        1
+        }
+        .query("pg", 1)
       )
       .await
       .is_err()
@@ -431,8 +442,9 @@ async fn usage_batch_is_bounded_and_ordered() {
     month: 202612,
     user: None,
   };
-  let total = 70u64;
-  for db in 1..=total {
+  let total = BATCH + 1;
+  let count = u64::try_from(total).unwrap();
+  for db in 1..=count {
     let usage = Usage {
       as_of_ms: 1_797_000_000_000,
       cpu_ns: u128::from(db),
@@ -442,9 +454,7 @@ async fn usage_batch_is_bounded_and_ordered() {
     publisher
       .publish(
         42,
-        scope,
-        "pg",
-        db,
+        scope.query("pg", db),
         &Database {
           name: "orders".into(),
           usage: Some(usage),
@@ -453,45 +463,79 @@ async fn usage_batch_is_bounded_and_ordered() {
       .await
       .unwrap();
   }
-  let mut query_li = (1..=total)
-    .map(|db| Query {
-      scope,
-      engine: "pg",
-      db,
-    })
-    .collect::<Vec<_>>();
-  query_li.push(Query {
-    scope,
-    engine: "pg",
-    db: total + 1,
-  });
-  let row_li = reader.usage_li(&query_li).await.unwrap();
-  assert_eq!(row_li.len(), query_li.len());
-  for (db, row) in (1..=total).zip(&row_li) {
+  assert!(reader.usage_li([]).await.unwrap().is_empty());
+  let query_li = (1..=count)
+    .chain([count + 1, 1])
+    .map(|db| scope.query("pg", db));
+  let row_li = reader.usage_li(query_li).await.unwrap();
+  assert_eq!(row_li.len(), total + 2);
+  for (db, row) in (1..=count).zip(&row_li) {
     assert_eq!(row.as_ref().unwrap().usage.unwrap().cpu_ns, u128::from(db));
   }
-  assert!(row_li.last().unwrap().is_none());
-  assert!(matches!(
-    reader
-      .usage_li(&[Query {
-        scope: Scope {
-          month: 202613,
-          ..scope
-        },
-        engine: "pg",
-        db: 1,
-      }])
-      .await,
-    Err(Error::Snapshot)
-  ));
-  assert!(matches!(
-    reader
-      .usage_li(&[Query {
-        scope,
-        engine: "pg:1",
-        db: 1,
-      }])
-      .await,
-    Err(Error::Snapshot)
-  ));
+  assert!(row_li[total].is_none());
+  assert_eq!(row_li[total + 1], row_li[0]);
+
+  let mut step = [Some(scope.query("pg", 1)), None, Some(scope.query("pg", 2))].into_iter();
+  let once = from_fn(|| step.next().flatten());
+  assert_eq!(reader.usage_li(once).await.unwrap(), row_li[..1]);
+  let invalid = Scope {
+    month: 202613,
+    ..scope
+  };
+  for query in [invalid.query("pg", 1), scope.query("pg:1", 1)] {
+    assert!(matches!(
+      reader.usage_li([query]).await,
+      Err(Error::Snapshot)
+    ));
+  }
+}
+
+#[hio::test]
+async fn corrupt_snapshot_is_never_overwritten() {
+  let server = Server::start();
+  let admin = Admin::connect(server.conf(), "platform", b"local-only")
+    .await
+    .unwrap();
+  admin.set_reader_password(42, b"read-only").await.unwrap();
+  let client = server
+    .conf()
+    .user("platform")
+    .passwd(b"local-only")
+    .connect()
+    .await
+    .unwrap();
+  let reader = Reader::connect(server.conf(), 42, b"read-only")
+    .await
+    .unwrap();
+  let publisher = Publisher::connect(server.conf(), "publisher", b"publish")
+    .await
+    .unwrap();
+  let scope = Scope {
+    month: 202612,
+    user: None,
+  };
+  let query = scope.query("pg", 1);
+  let key = "usage:42:202612";
+  client.hset(key, "pg:1", "{").await.unwrap();
+  let row = Database {
+    name: "orders".into(),
+    usage: Some(Usage {
+      as_of_ms: 1_797_000_000_000,
+      cpu_ns: 1,
+      storage_byte: 0,
+      storage_byte_sec: 0,
+    }),
+  };
+  for err in [
+    reader.usage(query).await.unwrap_err(),
+    reader.usage_li([query]).await.unwrap_err(),
+    reader.usage_page(scope, 0).await.unwrap_err(),
+    publisher.publish(42, query, &row).await.unwrap_err(),
+  ] {
+    assert!(matches!(err, Error::Valkey(ValkeyError::Json(_))));
+  }
+  assert_eq!(
+    client.hget::<String>(key, "pg:1").await.unwrap().as_deref(),
+    Some("{")
+  );
 }

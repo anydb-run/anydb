@@ -14,7 +14,7 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
-hipstr = "0.8.2"
+hipstr = "0.9.0"
 log = "0.4.35"
 hio = { workspace = true, features = ["sync"] }
 anydb_base.workspace = true

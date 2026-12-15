@@ -11,7 +11,7 @@ keywords = ["anydb", "base0", "metering", "billing"]
 resolver = "3"
 
 [dependencies]
-anydb_admin = { version = "0.1.0", path = "../admin/api" }
+anydb_admin = { version = "0.2.0", path = "../admin/api" }
 base0_trait = { version = "0.1.0", path = "../../../../db/base0/trait" }
 ihash = "0.2.5"
 site_db = { version = "0.1.0", path = "../../../../db/base0/site_db", default-features = false }
@@ -19,7 +19,7 @@ thiserror = "2"
 
 [dev-dependencies]
 hio = { version = "0.2.0", features = ["macro"] }
-hivk = { version = "0.2.0", default-features = false, features = [
+hivk = { version = "0.2.1", default-features = false, features = [
   "standalone",
   "acl",
   "script",

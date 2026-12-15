@@ -8,11 +8,11 @@ use super::*;
 #[ignore = "requires disposable Valkey 9.1+ instances from ./test.sh"]
 async fn receipt_binds_project_and_survives_rotation() {
   const R: u64 = 43;
-  let admin = Admin::connect(admin_conf("usage.sock"), "platform", b"fixture")
+  let admin = Admin::connect(conf("usage.sock"), "platform", b"fixture")
     .await
     .unwrap();
   admin.set_reader_password(R, b"read").await.unwrap();
-  let reader = Reader::connect(admin_conf("usage.sock"), R, b"read")
+  let reader = Reader::connect(conf("usage.sock"), R, b"read")
     .await
     .unwrap();
   let source = AnyDbSource {
@@ -129,12 +129,12 @@ async fn receipt_binds_project_and_survives_rotation() {
       .is_err()
   );
 
-  let p = Publisher::connect(admin_conf("usage.sock"), "publisher", b"feed")
+  let p = Publisher::connect(conf("usage.sock"), "publisher", b"feed")
     .await
     .unwrap();
   publish_u(&p, R, PG, None, Some(1), END).await;
   admin.set_reader_password(R, b"rotated").await.unwrap();
-  let reader = Reader::connect(admin_conf("usage.sock"), R, b"rotated")
+  let reader = Reader::connect(conf("usage.sock"), R, b"rotated")
     .await
     .unwrap();
   let source = AnyDbSource {

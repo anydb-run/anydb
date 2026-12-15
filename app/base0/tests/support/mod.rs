@@ -1,9 +1,6 @@
 use std::{env, path::PathBuf};
 
-use anydb_admin::{
-  Conf as AdminConf,
-  usage::{Database, Publisher, Scope, Usage},
-};
+use anydb_admin::usage::{Database, Publisher, Scope, Usage};
 use anydb_base0::receipt::Receipt;
 use base0_trait::router::Route;
 use hivk::Conf;
@@ -42,12 +39,6 @@ fn conf(name: &str) -> Conf {
   c
 }
 
-fn admin_conf(name: &str) -> AdminConf {
-  let mut c = AdminConf::new();
-  c.unix(socket(name));
-  c
-}
-
 async fn db(id: u32, user: &str, pass: &[u8]) -> KvSiteDb {
   SiteDb::kv(
     conf("site.sock")
@@ -82,9 +73,8 @@ async fn publish_usage_u(
     Scope {
       month: PERIOD,
       user,
-    },
-    r.engine,
-    r.db_id,
+    }
+    .query(r.engine, r.db_id),
     &Database {
       name: name.into(),
       usage,

@@ -77,28 +77,31 @@ fn get<'a, T: Clone + Send + Sync + 'static>(m: &'a ArgMatches, key: &str) -> Re
   m.get_one(key).ok_or(Error::Argument)
 }
 
+fn scope(m: &ArgMatches) -> Result<Scope> {
+  Ok(Scope {
+    month: *get(m, "month")?,
+    user: m.get_one("user").copied(),
+  })
+}
+
 async fn publish(conf: Conf, id: u64, m: &ArgMatches) -> Result<()> {
   let publisher =
     Publisher::connect(conf, "publisher", password(PUBLISHER_PASS)?.as_bytes()).await?;
   let engine = get::<String>(m, "engine")?;
   let db = *get(m, "db")?;
-  let scope = Scope {
-    month: *get(m, "month")?,
-    user: m.get_one("user").copied(),
-  };
+  let scope = scope(m)?;
   let snapshot: Database = sonic_rs::from_slice(&fs::read(get::<String>(m, "file")?)?)?;
-  let changed = publisher.publish(id, scope, engine, db, &snapshot).await?;
+  let changed = publisher
+    .publish(id, scope.query(engine, db), &snapshot)
+    .await?;
   writeln!(stdout(), "{changed}")?;
   Ok(())
 }
 
 async fn usage(reader: Reader, m: &ArgMatches) -> Result<()> {
-  let scope = Scope {
-    month: *get(m, "month")?,
-    user: m.get_one("user").copied(),
-  };
+  let scope = scope(m)?;
   if let Some(engine) = m.get_one::<String>("engine") {
-    let row = reader.usage(scope, engine, *get(m, "db")?).await?;
+    let row = reader.usage(scope.query(engine, *get(m, "db")?)).await?;
     writeln!(stdout(), "{}", sonic_rs::to_string(&row)?)?;
     return Ok(());
   }

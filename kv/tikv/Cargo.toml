@@ -20,7 +20,7 @@ default = []
 fastrand = "2.5.0"
 hio = { workspace = true, features = ["sync", "tcp", "dns", "chan"] }
 hio_req.workspace = true
-hipstr = "0.8.2"
+hipstr = "0.9.0"
 ihash = "0.2.5"
 anydb_base.workspace = true
 anydb_grpc.workspace = true

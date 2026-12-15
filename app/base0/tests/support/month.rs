@@ -9,14 +9,14 @@ use super::*;
 #[ignore = "requires disposable Valkey 9.1+ instances from ./test.sh"]
 async fn month_fills_catalog_and_reconciles_history() {
   const M: u64 = 44;
-  let admin = Admin::connect(admin_conf("usage.sock"), "platform", b"fixture")
+  let admin = Admin::connect(conf("usage.sock"), "platform", b"fixture")
     .await
     .unwrap();
   admin.set_reader_password(M, b"read").await.unwrap();
-  let reader = Reader::connect(admin_conf("usage.sock"), M, b"read")
+  let reader = Reader::connect(conf("usage.sock"), M, b"read")
     .await
     .unwrap();
-  let p = Publisher::connect(admin_conf("usage.sock"), "publisher", b"feed")
+  let p = Publisher::connect(conf("usage.sock"), "publisher", b"feed")
     .await
     .unwrap();
   let source = AnyDbSource {
@@ -145,14 +145,14 @@ async fn month_fills_catalog_and_reconciles_history() {
 #[ignore = "requires disposable Valkey 9.1+ instances from ./test.sh"]
 async fn month_batches_shares_and_recovers_partial_sync() {
   const B: u64 = 45;
-  let admin = Admin::connect(admin_conf("usage.sock"), "platform", b"fixture")
+  let admin = Admin::connect(conf("usage.sock"), "platform", b"fixture")
     .await
     .unwrap();
   admin.set_reader_password(B, b"read").await.unwrap();
-  let reader = Reader::connect(admin_conf("usage.sock"), B, b"read")
+  let reader = Reader::connect(conf("usage.sock"), B, b"read")
     .await
     .unwrap();
-  let p = Publisher::connect(admin_conf("usage.sock"), "publisher", b"feed")
+  let p = Publisher::connect(conf("usage.sock"), "publisher", b"feed")
     .await
     .unwrap();
   let source = AnyDbSource {

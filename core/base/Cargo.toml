@@ -19,7 +19,7 @@ crc32fast = "1.5.6"
 fastrand = "2.5.0"
 getrandom = "0.4.4"
 hashbrown = "0.17.2"
-hipstr = "0.8.2"
+hipstr = "0.9.0"
 hio = { workspace = true, features = ["sync"] }
 ihash = "0.2.5"
 ipnet = "2.12.3"

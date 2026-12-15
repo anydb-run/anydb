@@ -17,7 +17,7 @@ workspace = true
 default = []
 
 [dependencies]
-hipstr = "0.8.2"
+hipstr = "0.9.0"
 ihash = "0.2.5"
 ipnet = "2.12.3"
 jiff = "1.1.1"

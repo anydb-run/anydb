@@ -16,6 +16,6 @@ workspace = true
 [dependencies]
 anydb_base.workspace = true
 anydb_sql_dialect.workspace = true
-hipstr = "0.8.2"
+hipstr = "0.9.0"
 hio = { workspace = true, features = ["sync"] }
 thiserror = "2.0.21"
