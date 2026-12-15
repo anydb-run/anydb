@@ -8,7 +8,7 @@ use std::{
 use anydb_admin::{
   Admin, Org,
   error::Error,
-  usage::{Database, Publisher, Reader, Scope, Usage},
+  usage::{Database, Publisher, Query, Reader, Scope, Usage},
 };
 use hio::{
   current_driver,
@@ -412,4 +412,86 @@ async fn daemon_can_only_read_granted_cpu_limits() {
     ));
   }
   assert_eq!(reader.cpu_ms(None).await.unwrap(), 11);
+}
+
+#[hio::test]
+async fn usage_batch_is_bounded_and_ordered() {
+  let server = Server::start();
+  let admin = Admin::connect(server.conf(), "platform", b"local-only")
+    .await
+    .unwrap();
+  admin.set_reader_password(42, b"read-only").await.unwrap();
+  let publisher = Publisher::connect(server.conf(), "publisher", b"publish")
+    .await
+    .unwrap();
+  let reader = Reader::connect(server.conf(), 42, b"read-only")
+    .await
+    .unwrap();
+  let scope = Scope {
+    month: 202612,
+    user: None,
+  };
+  let total = 70u64;
+  for db in 1..=total {
+    let usage = Usage {
+      as_of_ms: 1_797_000_000_000,
+      cpu_ns: u128::from(db),
+      storage_byte: db,
+      storage_byte_sec: u128::from(db) * 3600,
+    };
+    publisher
+      .publish(
+        42,
+        scope,
+        "pg",
+        db,
+        &Database {
+          name: "orders".into(),
+          usage: Some(usage),
+        },
+      )
+      .await
+      .unwrap();
+  }
+  let mut query_li = (1..=total)
+    .map(|db| Query {
+      scope,
+      engine: "pg",
+      db,
+    })
+    .collect::<Vec<_>>();
+  query_li.push(Query {
+    scope,
+    engine: "pg",
+    db: total + 1,
+  });
+  let row_li = reader.usage_li(&query_li).await.unwrap();
+  assert_eq!(row_li.len(), query_li.len());
+  for (db, row) in (1..=total).zip(&row_li) {
+    assert_eq!(row.as_ref().unwrap().usage.unwrap().cpu_ns, u128::from(db));
+  }
+  assert!(row_li.last().unwrap().is_none());
+  assert!(matches!(
+    reader
+      .usage_li(&[Query {
+        scope: Scope {
+          month: 202613,
+          ..scope
+        },
+        engine: "pg",
+        db: 1,
+      }])
+      .await,
+    Err(Error::Snapshot)
+  ));
+  assert!(matches!(
+    reader
+      .usage_li(&[Query {
+        scope,
+        engine: "pg:1",
+        db: 1,
+      }])
+      .await,
+    Err(Error::Snapshot)
+  ));
 }
