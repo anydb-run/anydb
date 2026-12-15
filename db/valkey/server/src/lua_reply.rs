@@ -1,12 +1,16 @@
 //! Reply encoders and argument codecs shared by the Lua command dispatch.
 
-use core::{fmt::Write, result::Result as CoreResult};
+use core::{
+  fmt::Write,
+  future::{Future, ready},
+  result::Result as CoreResult,
+};
 
 use anydb_valkey_lua::{
-  Error as LuaError, FunctionInfo, LuaValue, Result as LuaResult, ScriptReply, clean_line,
+  Error as LuaError, FunctionInfo, LuaHost, LuaValue, Result as LuaResult, ScriptReply, clean_line,
   error_table,
 };
-use anydb_valkey_proto::{RespVersion, SelectDb, parse_select_db};
+use anydb_valkey_proto::{MAX_DEPTH, RespVersion, SelectDb, parse_select_db};
 use itoa::Buffer as ItoaBuffer;
 use zmij::Buffer as ZmijBuffer;
 
@@ -19,6 +23,75 @@ pub(crate) fn arity_err_reply(name: &[u8]) -> ScriptReply {
 /// Builds the syntax error reply of one Lua command.
 pub(crate) fn syntax_err_reply() -> ScriptReply {
   ScriptReply::error(b"ERR syntax error")
+}
+
+/// Host used while loading a function library.
+///
+/// A library body only registers callbacks, so an engine call there is a script
+/// error rather than a storage request.
+pub(crate) struct FunctionLoadHost;
+
+impl LuaHost for FunctionLoadHost {
+  fn call(
+    &mut self,
+    _cmd: &[u8],
+    _arg_li: &[LuaValue],
+  ) -> impl Future<Output = LuaResult<LuaValue>> + '_ {
+    ready(Err(LuaError::Runtime(
+      "redis.call is not available during library load",
+    )))
+  }
+
+  fn pcall(
+    &mut self,
+    _cmd: &[u8],
+    _arg_li: &[LuaValue],
+  ) -> impl Future<Output = LuaResult<LuaValue>> + '_ {
+    ready(Err(LuaError::Runtime(
+      "redis.pcall is not available during library load",
+    )))
+  }
+
+  fn log(&mut self, _level: i32, _msg: &[u8]) {}
+}
+
+/// Rewrites every RESP2 null shape into the single RESP3 null reply.
+///
+/// A default script keeps RESP2 value semantics, so a `false` result arrives as
+/// `NullBulk`; the wire dialect still has to emit `_` when the client negotiated
+/// RESP3, which removed both the null bulk and the null array frame.
+fn resp3_null_upgrade(reply: &mut ScriptReply, depth: usize) {
+  if depth > MAX_DEPTH {
+    return;
+  }
+  match reply {
+    ScriptReply::NullBulk | ScriptReply::NullArray => *reply = ScriptReply::Null,
+    ScriptReply::Array(item_li) | ScriptReply::Set(item_li) => {
+      for item in item_li {
+        resp3_null_upgrade(item, depth + 1);
+      }
+    }
+    ScriptReply::Map(pair_li) => {
+      for (key, value) in pair_li {
+        resp3_null_upgrade(key, depth + 1);
+        resp3_null_upgrade(value, depth + 1);
+      }
+    }
+    _ => {}
+  }
+}
+
+/// Projects one script result with the script dialect, then the session dialect.
+pub(crate) fn script_reply(
+  value: &LuaValue,
+  script_ver: RespVersion,
+  session_ver: RespVersion,
+) -> ScriptReply {
+  let mut reply = value.to_reply(script_ver);
+  if session_ver == RespVersion::Resp3 {
+    resp3_null_upgrade(&mut reply, 0);
+  }
+  reply
 }
 pub(crate) type SplitKeyArg<'a> = (&'a [Vec<u8>], &'a [Vec<u8>]);
 pub(crate) type LibGroup<'a> = (&'a [u8], Vec<&'a FunctionInfo>);

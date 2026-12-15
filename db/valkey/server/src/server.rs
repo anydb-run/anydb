@@ -83,7 +83,7 @@ pub struct ValkeyServer<B: KvClient + 'static = TiKvClient, W: RemoteWake = Noop
   /// Per-core pub/sub subscriber registry.
   pub(crate) pubsub: Rc<RefCell<PubSubHub>>,
   /// Typed cross-core fan-out targets of this worker core.
-  pub(crate) mesh_peer: RefCell<MeshFanout<W>>,
+  pub(crate) mesh_peer: Rc<RefCell<MeshFanout<W>>>,
   /// Last observed `SCRIPT FLUSH` epoch per tenant.
   pub(crate) script_epoch: Rc<RefCell<HashMap<TenantId, u64>>>,
   /// Cross-core publish inbox of this worker core.
@@ -323,7 +323,7 @@ impl<B: KvClient + 'static> ValkeyServer<B, NoopWake> {
       default_tenant,
       usage: None,
       pubsub: Rc::new(RefCell::new(PubSubHub::new())),
-      mesh_peer: RefCell::new(MeshFanout::new()),
+      mesh_peer: Rc::new(RefCell::new(MeshFanout::new())),
       script_epoch: Rc::new(RefCell::new(HashMap::new())),
       mesh_in: Rc::new(RefCell::new(mesh_in)),
       mesh_notify: Rc::new(Notify::new()),

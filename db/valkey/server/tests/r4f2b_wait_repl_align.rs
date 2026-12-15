@@ -11,12 +11,13 @@ mod support;
 use core::time::Duration;
 use std::rc::Rc;
 
-use anydb_base::AuthCredential;
-use anydb_kv_mock::MockTiKvClient;
+use anydb_base::{AuthCredential, EngineKind, Tso};
+use anydb_cdc::{CdcPipeline, PipelineCfg};
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_net::Shutdown;
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_server::{
-  SessionControl, ValkeyBackend, ValkeyServer, ValkeySession, ValkeyWakeMesh,
+  SessionControl, ValkeyAuth, ValkeyBackend, ValkeyServer, ValkeySession, ValkeyWakeMesh,
 };
 use hio::{time::sleep, r#trait::IoDriver as _, try_current_driver, yield_now};
 use hio_buf::LocalBufMut;
@@ -25,6 +26,9 @@ use support::{
   join2,
   snapshot::{DEFAULT_USER, MockAuthPlane, TENANT, auth, snapshot},
 };
+
+const NODE_ID: u32 = 1;
+const CORE_ID: u32 = 0;
 
 type ServerHandle = Rc<ValkeyServer<MockTiKvClient>>;
 
@@ -231,5 +235,239 @@ async fn same_core_tls_and_plain_share_outbound_without_double_counting() {
   sleep(Duration::from_millis(10)).await;
   let (out, _) = run_async(&tls_a, &mut waiter_tls, &["WAIT", "3", "30"]).await;
   assert_eq!(out, ":2\r\n");
+  stop.trigger();
+}
+
+fn build_shared_mesh_pair(stop: &Shutdown) -> (MockCluster, ServerHandle, ServerHandle) {
+  let wake = try_current_driver()
+    .map(|driver| driver.local_wake())
+    .expect("active hio driver");
+  let mesh_a = ValkeyWakeMesh::new(wake.clone());
+  let mesh_b = ValkeyWakeMesh::new(wake);
+  let peer_a = mesh_a.peer();
+  let peer_b = mesh_b.peer();
+  let mesh_a = mesh_a.with_peer_li(vec![peer_b]);
+  let mesh_b = mesh_b.with_peer_li(vec![peer_a]);
+
+  let cluster = support::cluster::new_cluster();
+  let codec = cluster.codec("valkey").expect("valkey codec");
+  let auth_plane = ValkeyAuth::with_tikv_node(
+    8,
+    support::cluster::tenant_store(&cluster, "valkey"),
+    NODE_ID,
+    CORE_ID,
+  )
+  .expect("auth plane")
+  .with_default_tenant(TENANT);
+  let mut snap = snapshot(&[]);
+  if let Some(role) = snap
+    .role_li
+    .iter_mut()
+    .find(|role| role.name.as_str() == DEFAULT_USER)
+  {
+    role.credential = AuthCredential::None;
+  }
+  auth_plane
+    .install_snapshot(snap)
+    .expect("valid ACL snapshot");
+  let auth_rc = Rc::new(auth_plane);
+
+  let (backend_a, server_mesh_a) = mesh_a.bind_runtime(
+    ValkeyBackend::new(
+      support::cluster::data_client(&cluster, "valkey"),
+      anydb_valkey_store::ValkeyKeyspace::new(codec.id(), "valkey"),
+      1_024,
+    ),
+    stop,
+  );
+  let server_a = Rc::new(
+    ValkeyServer::with_backend(Rc::clone(&auth_rc), backend_a)
+      .with_core_id(0)
+      .with_core_mesh(server_mesh_a),
+  );
+
+  let (backend_b, server_mesh_b) = mesh_b.bind_runtime(
+    ValkeyBackend::new(
+      support::cluster::data_client(&cluster, "valkey"),
+      anydb_valkey_store::ValkeyKeyspace::new(codec.id(), "valkey"),
+      1_024,
+    ),
+    stop,
+  );
+  let server_b = Rc::new(
+    ValkeyServer::with_backend(auth_rc, backend_b)
+      .with_core_id(1)
+      .with_core_mesh(server_mesh_b),
+  );
+  (cluster, server_a, server_b)
+}
+
+async fn master_offset(server: &ValkeyServer<MockTiKvClient>, admin: &mut ValkeySession) -> u64 {
+  let (info, _) = run_async(server, admin, &["INFO", "replication"]).await;
+  info
+    .lines()
+    .find_map(|line| line.strip_prefix("master_repl_offset:"))
+    .expect("master_repl_offset")
+    .trim()
+    .parse::<u64>()
+    .expect("decimal offset")
+}
+
+#[hio::test]
+async fn cross_core_wait_and_waitaof_require_write_ts_not_byte_offset() {
+  let stop = Shutdown::new();
+  let (cluster, server_a, server_b) = build_shared_mesh_pair(&stop);
+  let codec = cluster.codec("valkey").expect("valkey codec");
+  let tap_a = server_a.outbound_tap();
+  let mut pipeline = CdcPipeline::new(
+    cluster,
+    codec,
+    PipelineCfg::new(EngineKind::Valkey, Tso::ZERO),
+  );
+
+  let mut replica_a = session(61);
+  let mut admin_a = session(62);
+  let mut writer_a = session(63);
+  let mut writer_b = session(64);
+  attach_stream_async(&server_a, &mut replica_a).await;
+  assert_eq!(
+    run_async(&server_a, &mut admin_a, &["AUTH", "alice@acme", "secret"])
+      .await
+      .0,
+    "+OK\r\n"
+  );
+  assert_eq!(
+    run_async(&server_a, &mut writer_a, &["AUTH", "alice@acme", "secret"])
+      .await
+      .0,
+    "+OK\r\n"
+  );
+  assert_eq!(
+    run_async(&server_b, &mut writer_b, &["AUTH", "alice@acme", "secret"])
+      .await
+      .0,
+    "+OK\r\n"
+  );
+
+  // Give core A prior stream traffic and ack it so core A byte offset exceeds core B's.
+  assert_eq!(
+    run_async(
+      &server_a,
+      &mut writer_a,
+      &["SET", "cross:pre1", "alpha_value"]
+    )
+    .await
+    .0,
+    "+OK\r\n"
+  );
+  assert_eq!(
+    run_async(
+      &server_a,
+      &mut writer_a,
+      &["SET", "cross:pre2", "beta_value"]
+    )
+    .await
+    .0,
+    "+OK\r\n"
+  );
+  loop {
+    let batch = pipeline.poll().await.expect("poll");
+    let done = batch.is_empty();
+    tap_a(&batch.change_li, batch.resolved_ts.get()).expect("tap_a");
+    if done {
+      break;
+    }
+  }
+  let off_pre = master_offset(&server_a, &mut admin_a).await;
+  assert!(off_pre > 0);
+  run_async(
+    &server_a,
+    &mut replica_a,
+    &["REPLCONF", "ACK", &off_pre.to_string()],
+  )
+  .await;
+  yield_now().await;
+
+  // Core B writes while core A's projection is frozen at `cross:pre2`.
+  assert_eq!(
+    run_async(&server_b, &mut writer_b, &["SET", "cross:new", "gamma"])
+      .await
+      .0,
+    "+OK\r\n"
+  );
+  assert_eq!(
+    run_async(&server_b, &mut writer_b, &["WAIT", "1", "25"])
+      .await
+      .0,
+    ":0\r\n"
+  );
+  assert_eq!(
+    run_async(&server_b, &mut writer_b, &["WAITAOF", "0", "1", "25"])
+      .await
+      .0,
+    "*2\r\n:1\r\n:0\r\n"
+  );
+
+  // Resume core A projection without ACKing the new end offset: still returns 0.
+  loop {
+    let batch = pipeline.poll().await.expect("poll");
+    let done = batch.is_empty();
+    tap_a(&batch.change_li, batch.resolved_ts.get()).expect("tap_a");
+    if done {
+      break;
+    }
+  }
+  let off_new = master_offset(&server_a, &mut admin_a).await;
+  assert!(off_new > off_pre);
+  yield_now().await;
+  assert_eq!(
+    run_async(&server_b, &mut writer_b, &["WAIT", "1", "25"])
+      .await
+      .0,
+    ":0\r\n"
+  );
+  assert_eq!(
+    run_async(&server_b, &mut writer_b, &["WAITAOF", "0", "1", "25"])
+      .await
+      .0,
+    "*2\r\n:1\r\n:0\r\n"
+  );
+
+  // Partial ACK one byte shy on core A still returns 0 on core B.
+  run_async(
+    &server_a,
+    &mut replica_a,
+    &["REPLCONF", "ACK", &(off_new - 1).to_string()],
+  )
+  .await;
+  yield_now().await;
+  assert_eq!(
+    run_async(&server_b, &mut writer_b, &["WAIT", "1", "25"])
+      .await
+      .0,
+    ":0\r\n"
+  );
+
+  // Parked WAIT on core B wakes immediately once core A ACKs `off_new`.
+  let ((wait_out, _), _) = join2(
+    run_async(&server_b, &mut writer_b, &["WAIT", "1", "2000"]),
+    async {
+      sleep(Duration::from_millis(10)).await;
+      run_async(
+        &server_a,
+        &mut replica_a,
+        &["REPLCONF", "ACK", &off_new.to_string()],
+      )
+      .await;
+    },
+  )
+  .await;
+  assert_eq!(wait_out, ":1\r\n");
+  assert_eq!(
+    run_async(&server_b, &mut writer_b, &["WAITAOF", "0", "1", "25"])
+      .await
+      .0,
+    "*2\r\n:1\r\n:1\r\n"
+  );
   stop.trigger();
 }

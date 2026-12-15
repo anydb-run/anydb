@@ -61,6 +61,8 @@ pub struct ReplProg {
   /// mid-stream offset from projecting the stream maximum onto replicas that
   /// have not reached it yet.
   pub ack_offset_li: Vec<u64>,
+  /// Highest commit timestamp acknowledged by each replica attached to the sender.
+  pub ack_ts_li: Vec<u64>,
   /// Projection watermark the sender's stream reached.
   pub resolved_ts: u64,
 }
@@ -453,39 +455,31 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     Ok(local)
   }
 
-  /// Replicas of every sibling core that acknowledged at least `offset`.
+  /// Replicas of every sibling core that acknowledged at least `target_ts`.
   ///
   /// Each summary counts one attachment per sending core, so two cores with
   /// one replica each report two replicas, not the maximum of one, and every
-  /// attachment counts only through its own acknowledged offset.
+  /// attachment counts only when its own projected stream reached and confirmed
+  /// `target_ts`.
   #[must_use]
-  pub(crate) fn peer_acked(&self, tenant_id: u64, db_id: u64, offset: u64) -> usize {
+  pub(crate) fn peer_acked_ts(&self, tenant_id: u64, db_id: u64, target_ts: u64) -> usize {
     self
       .peer_repl
       .borrow()
       .values()
       .filter(|prog| prog.scope == (tenant_id, db_id))
       .map(|prog| {
-        prog
-          .ack_offset_li
-          .iter()
-          .filter(|ack| **ack >= offset)
-          .count()
+        if target_ts == 0 {
+          prog.ack_ts_li.len()
+        } else {
+          prog
+            .ack_ts_li
+            .iter()
+            .filter(|ack_ts| **ack_ts >= target_ts)
+            .count()
+        }
       })
       .sum()
-  }
-
-  /// Newest projection watermark any sibling reported for one scope.
-  #[must_use]
-  pub(crate) fn peer_resolved_max(&self, tenant_id: u64, db_id: u64) -> u64 {
-    self
-      .peer_repl
-      .borrow()
-      .values()
-      .filter(|prog| prog.scope == (tenant_id, db_id))
-      .map(|prog| prog.resolved_ts)
-      .max()
-      .unwrap_or(0)
   }
 
   /// Broadcasts this core's replication progress to every linked core.
@@ -497,12 +491,14 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     &self,
     scope: (u64, u64),
     ack_offset_li: Vec<u64>,
+    ack_ts_li: Vec<u64>,
     resolved_ts: u64,
   ) -> Result<()> {
     let event = MeshEvent::Repl(ReplProg {
       scope,
       from_core: self.core_id(),
       ack_offset_li,
+      ack_ts_li,
       resolved_ts,
     });
     self.mesh_peer.borrow().publish(&event)

@@ -44,6 +44,7 @@ use crate::{
   error::{Error, Result},
   idle::ValkeyConn,
   login_reply::clamp_i64,
+  pubsub_hub::{MeshEvent, ReplProg},
   repl_parse::{bytes_len, repl_error, replica_ack_offset, replica_host, replica_port},
   server::ValkeyServer,
   session::{ReplAttach, ReplLink, ValkeySession},
@@ -106,10 +107,15 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       .iter()
       .map(|replica| replica.ack_offset)
       .collect();
+    let ack_ts_li = plane.replica_ack_ts_li(scope);
     let resolved_ts = plane.resolved_ts(scope).unwrap_or(0);
     drop(plane);
-    let _ =
-      self.broadcast_repl_progress((tenant_id.get(), db_id.get()), ack_offset_li, resolved_ts);
+    let _ = self.broadcast_repl_progress(
+      (tenant_id.get(), db_id.get()),
+      ack_offset_li,
+      ack_ts_li,
+      resolved_ts,
+    );
   }
 
   /// Serves `REPLICAOF <host> <port>`, `REPLICAOF NO ONE` and `SLAVEOF`.
@@ -269,14 +275,28 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       }
     };
     let control = match reply {
-      ReplReply::None => SessionControl::Continue,
+      ReplReply::None => {
+        if link.attach.is_some()
+          && arg_li.len() == 3
+          && arg_li[0].eq_ignore_ascii_case(b"REPLCONF")
+          && arg_li[1].eq_ignore_ascii_case(b"ACK")
+          && self
+            .outbound
+            .borrow_mut()
+            .ack_client(session.client_id, link.session.ack_offset)
+        {
+          self.broadcast_repl_scope(scope.tenant_id, scope.db_id);
+        }
+        SessionControl::Continue
+      }
       ReplReply::Bytes(bytes) => {
         out.put_slice(&bytes);
         SessionControl::Continue
       }
       ReplReply::Wait(plan) => {
+        let target_ts = session.last_write_ts(tenant_id, db_id);
         let acked = self
-          .await_replica_ack(scope, plan.want, plan.timeout_ms, plan.offset, abort)
+          .await_replica_ack(scope, plan.want, plan.timeout_ms, target_ts, abort)
           .await;
         put_integer(out, i64::try_from(acked).unwrap_or(i64::MAX))?;
         SessionControl::Continue
@@ -284,8 +304,9 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       ReplReply::WaitAof(plan) => {
         let local_ok =
           i64::from(plan.local == 0 || self.outbound.borrow().aof_fsync(scope).unwrap_or(false));
+        let target_ts = session.last_write_ts(tenant_id, db_id);
         let acked = self
-          .await_replica_ack(scope, plan.want, plan.timeout_ms, plan.offset, abort)
+          .await_replica_ack(scope, plan.want, plan.timeout_ms, target_ts, abort)
           .await;
         put_array_len(out, Some(2))?;
         put_integer(out, local_ok)?;
@@ -355,11 +376,37 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     &self,
   ) -> impl Fn(&[anydb_cdc::CdcChange], u64) -> anydb_base::Result<usize> + 'static {
     let plane = Rc::clone(&self.outbound);
+    let mesh_peer = Rc::clone(&self.mesh_peer);
+    let core_id = self.core_id();
     move |change_li, resolved_ts| {
-      plane
+      let (applied, changed_scope_li) = plane
         .borrow_mut()
-        .append_batch(resolved_ts, change_li)
-        .map_err(|_| BaseError::InvalidParameter("valkey outbound replication projection"))
+        .append_batch_prog(resolved_ts, change_li)
+        .map_err(|_| BaseError::InvalidParameter("valkey outbound replication projection"))?;
+      if !changed_scope_li.is_empty() {
+        let prog_li: Vec<ReplProg> = {
+          let plane = plane.borrow();
+          changed_scope_li
+            .into_iter()
+            .map(|scope| ReplProg {
+              scope: (scope.tenant_id.get(), scope.db_id.get()),
+              from_core: core_id,
+              ack_offset_li: plane
+                .replica_li(scope)
+                .iter()
+                .map(|replica| replica.ack_offset)
+                .collect(),
+              ack_ts_li: plane.replica_ack_ts_li(scope),
+              resolved_ts: plane.resolved_ts(scope).unwrap_or(0),
+            })
+            .collect()
+        };
+        let peer = mesh_peer.borrow();
+        for prog in prog_li {
+          let _ = peer.publish(&MeshEvent::Repl(prog));
+        }
+      }
+      Ok(applied)
     }
   }
 

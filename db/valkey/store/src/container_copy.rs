@@ -20,6 +20,7 @@ use crate::{
   hash_meta::hash_all_expired,
   key::meta_key,
   store::{View, is_expired},
+  store_mutation::CommitScope,
 };
 
 /// Metadata deletes of expired containers plus the keys actually dropped.
@@ -464,9 +465,14 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       let dst_meta_key = meta_key(self.tenant_id, dst_phys, dst);
       mutation_li.push(MutationEntry::put(&dst_meta_key, &encode_meta(&copied)?));
       // Only a commit failure leaves the pre-committed rows unreachable.
+      let fence_li = [src_fence, dst_fence];
+      let write_db_li = [dst_db];
       let flush_li = match self
-        .commit_txn_fenced_with_hook(
-          &[src_fence, dst_fence],
+        .commit_txn_fenced_for_db(
+          CommitScope {
+            fence_li: &fence_li,
+            write_db_li: &write_db_li,
+          },
           commit_txn,
           mutation_li,
           &[dst],
@@ -506,8 +512,19 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     mutation_li.push(MutationEntry::put(&dst_meta_key, &encode_meta(&copied)?));
     // An inline source owns no external rows, so a failed commit leaves
     // nothing to reclaim.
+    let fence_li = [src_fence, dst_fence];
+    let write_db_li = [dst_db];
     let flush_li = self
-      .commit_txn_fenced_with_hook(&[src_fence, dst_fence], txn, mutation_li, &[dst], hook)
+      .commit_txn_fenced_for_db(
+        CommitScope {
+          fence_li: &fence_li,
+          write_db_li: &write_db_li,
+        },
+        txn,
+        mutation_li,
+        &[dst],
+        hook,
+      )
       .await?;
     hook.after_commit(&flush_li).await?;
     Ok(true)

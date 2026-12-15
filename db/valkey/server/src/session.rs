@@ -12,6 +12,7 @@ use anydb_usage::UsageSink;
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_repl::ReplSession;
 use hipstr::LocalHipStr;
+use ihash::{HashMap, HashMapExt};
 use itoa::Buffer as ItoaBuffer;
 
 use crate::{
@@ -157,6 +158,8 @@ pub struct ValkeySession {
   pub(crate) acl_sync: AclSyncClock,
   /// Outbound replication handshake and attachment of this connection.
   pub(crate) repl_link: Option<ReplLink>,
+  /// Highest committed write timestamp per `(tenant, database)` on this session.
+  write_ts_map: HashMap<(TenantId, DatabaseId), u64>,
   /// Monotonic start of the pipeline batch currently being served.
   ///
   /// Every statement budget of the batch reuses this one reading instead of
@@ -213,6 +216,7 @@ impl ValkeySession {
       lease: None,
       acl_sync: AclSyncClock::default(),
       repl_link: None,
+      write_ts_map: HashMap::new(),
       batch_now: Instant::now(),
     }
   }
@@ -231,6 +235,36 @@ impl ValkeySession {
   #[must_use]
   pub const fn batch_now(&self) -> Instant {
     self.batch_now
+  }
+
+  /// Records one committed write timestamp for `(tenant_id, db_id)`.
+  #[inline]
+  pub(crate) fn record_write_ts(&mut self, tenant_id: TenantId, db_id: DatabaseId, commit_ts: u64) {
+    if commit_ts == 0 {
+      return;
+    }
+    let slot = self.write_ts_map.entry((tenant_id, db_id)).or_insert(0);
+    if commit_ts > *slot {
+      *slot = commit_ts;
+    }
+  }
+
+  /// Records every `(tenant_id, db_id, commit_ts)` write observed during one command.
+  pub(crate) fn record_write_li(&mut self, entry_li: &[(TenantId, DatabaseId, u64)]) {
+    for &(tenant_id, db_id, commit_ts) in entry_li {
+      self.record_write_ts(tenant_id, db_id, commit_ts);
+    }
+  }
+
+  /// Highest committed write timestamp recorded by this session for `(tenant_id, db_id)`.
+  #[inline]
+  #[must_use]
+  pub(crate) fn last_write_ts(&self, tenant_id: TenantId, db_id: DatabaseId) -> u64 {
+    self
+      .write_ts_map
+      .get(&(tenant_id, db_id))
+      .copied()
+      .unwrap_or(0)
   }
 
   /// Whether the session completed a login.
@@ -452,6 +486,13 @@ impl ValkeySession {
       let raw = ver.as_str().as_bytes();
       out.extend_from_slice(&raw[..lib_ver_len.min(raw.len())]);
     }
+    let write_cnt = u32::try_from(self.write_ts_map.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&write_cnt.to_le_bytes());
+    for (&(tenant_id, db_id), &ts) in self.write_ts_map.iter().take(write_cnt as usize) {
+      out.extend_from_slice(&tenant_id.get().to_le_bytes());
+      out.extend_from_slice(&db_id.get().to_le_bytes());
+      out.extend_from_slice(&ts.to_le_bytes());
+    }
     out
   }
 
@@ -488,6 +529,9 @@ impl ValkeySession {
     session.effective = state.effective;
     session.usage.db_id = state.db_id.get();
     session.acl_sync = state.acl_sync;
+    for (tenant_id, db_id, ts) in state.write_ts_li {
+      session.record_write_ts(tenant_id, db_id, ts);
+    }
     session.sync_identity_db();
     session
   }
@@ -555,6 +599,8 @@ pub(crate) struct IdleOverlay {
   pub is_tls: bool,
   /// Handshake dedup stamp and policy scan watermark.
   pub acl_sync: AclSyncClock,
+  /// Committed write timestamps per `(tenant, database)` preserved across idle parking.
+  pub write_ts_li: Vec<(TenantId, DatabaseId, u64)>,
 }
 
 /// Decodes one idle overlay produced by [`ValkeySession::encode_idle_overlay`].
@@ -619,7 +665,18 @@ pub(crate) fn decode_idle_overlay(payload: &[u8]) -> Result<IdleOverlay> {
   let (lib_name, next) = read_text(payload, pos)?;
   pos = next;
   let (lib_ver, next) = read_text(payload, pos)?;
-  if next != payload.len() {
+  pos = next;
+  let write_cnt = read_u32(payload, pos)? as usize;
+  pos += 4;
+  let mut write_ts_li = Vec::with_capacity(write_cnt.min(64));
+  for _ in 0..write_cnt {
+    let tenant_id = TenantId::new(read_u64(payload, pos)?);
+    let db_id = DatabaseId::new(read_u64(payload, pos + 8)?);
+    let ts = read_u64(payload, pos + 16)?;
+    pos += 24;
+    write_ts_li.push((tenant_id, db_id, ts));
+  }
+  if pos != payload.len() {
     return Err(Error::Protocol("trailing session overlay bytes"));
   }
   Ok(IdleOverlay {
@@ -637,7 +694,18 @@ pub(crate) fn decode_idle_overlay(payload: &[u8]) -> Result<IdleOverlay> {
     auth_required: flags & IDLE_FLAG_AUTH_REQUIRED != 0,
     is_tls: flags & IDLE_FLAG_TLS != 0,
     acl_sync: AclSyncClock { stamp, watermark },
+    write_ts_li,
   })
+}
+
+/// Reads one little-endian `u32` at `offset`.
+fn read_u32(payload: &[u8], offset: usize) -> Result<u32> {
+  let raw: [u8; 4] = payload
+    .get(offset..offset + 4)
+    .ok_or(Error::Protocol("truncated session overlay"))?
+    .try_into()
+    .map_err(|_| Error::Protocol("truncated session overlay"))?;
+  Ok(u32::from_le_bytes(raw))
 }
 
 /// Reads one little-endian `u64` at `offset`.

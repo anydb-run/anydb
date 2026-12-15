@@ -72,7 +72,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       }
       let txn = self.begin_txn().await?;
       self
-        .finish_txn_fenced(&[dst_fence], txn, mutation_li)
+        .finish_txn_fenced_precommit(&[dst_fence], txn, mutation_li)
         .await?;
       if page_len < COPY_SCAN_BATCH as usize {
         break;
