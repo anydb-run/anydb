@@ -21,10 +21,12 @@ use anydb_kv_proto::{
   },
   metapb::{Peer, Region, RegionEpoch, Store, StoreState},
   pdpb::{
-    BatchScanRegionsRequest, BatchScanRegionsResponse, GetStoreRequest, GetStoreResponse,
-    PdRegion, ResponseHeader,
+    BatchScanRegionsRequest, BatchScanRegionsResponse, GetStoreRequest, GetStoreResponse, PdRegion,
+    ResponseHeader,
   },
-  tikvpb::{BatchCommandsRequest, BatchCommandsResponse, BatchReq, BatchResp, batch_req, batch_resp},
+  tikvpb::{
+    BatchCommandsRequest, BatchCommandsResponse, BatchReq, BatchResp, batch_req, batch_resp,
+  },
 };
 use hio::{
   Either, IoError, IoResult, JoinHandle,
@@ -155,7 +157,9 @@ pub fn inspect_batch_req(req: &BatchReq) -> BatchReqInfo {
     batch_req::Cmd::Prewrite(call) => {
       let ctx = call.context.as_ref();
       let byte_cnt = call.mutation_li.iter().fold(0_usize, |acc, m| {
-        acc.saturating_add(m.key.len()).saturating_add(m.value.len())
+        acc
+          .saturating_add(m.key.len())
+          .saturating_add(m.value.len())
       });
       let key_li = call.mutation_li.iter().map(|m| m.key.clone()).collect();
       BatchReqInfo {
@@ -169,7 +173,9 @@ pub fn inspect_batch_req(req: &BatchReq) -> BatchReqInfo {
     batch_req::Cmd::Flush(call) => {
       let ctx = call.context.as_ref();
       let byte_cnt = call.mutation_li.iter().fold(0_usize, |acc, m| {
-        acc.saturating_add(m.key.len()).saturating_add(m.value.len())
+        acc
+          .saturating_add(m.key.len())
+          .saturating_add(m.value.len())
       });
       let key_li = call.mutation_li.iter().map(|m| m.key.clone()).collect();
       BatchReqInfo {
@@ -491,11 +497,16 @@ pub fn spawn_batch_store(handler: StoreHandler) -> Result<MockBatchStore, Box<dy
               {
                 let info = inspect_batch_req(&req);
                 let byte_cnt = info.byte_cnt;
-                stat_ref.req_cnt.set(stat_ref.req_cnt.get().saturating_add(1));
+                stat_ref
+                  .req_cnt
+                  .set(stat_ref.req_cnt.get().saturating_add(1));
                 stat_ref.region_li.borrow_mut().push(info.region_id);
                 stat_ref.key_li.borrow_mut().extend(info.key_li);
                 stat_ref.cmd_li.borrow_mut().push(info.cmd_name);
-                stat_ref.disk_full_opt_li.borrow_mut().push(info.disk_full_opt);
+                stat_ref
+                  .disk_full_opt_li
+                  .borrow_mut()
+                  .push(info.disk_full_opt);
                 stat_ref.enter(byte_cnt);
                 let stat_done = Rc::clone(&stat_ref);
                 let handler = Rc::clone(&handler);
@@ -604,7 +615,11 @@ pub async fn spawn_batch_pd(
               });
               let mut head = vec![0x88];
               encode_hpack_literal(&mut head, b"content-type", b"application/grpc");
-              write_raw(&mut h2_tx, &h2_frame(FRAME_HEADERS, FLAG_END_HEADERS, id, &head)).await?;
+              write_raw(
+                &mut h2_tx,
+                &h2_frame(FRAME_HEADERS, FLAG_END_HEADERS, id, &head),
+              )
+              .await?;
               // Distinguish `GetStore` vs `BatchScanRegions`: `BatchScanRegions` has `range_li` (field 3)
               // or `need_bucket` (field 2), while `GetStoreRequest` has `store_id` (field 2 varint).
               // Decoding as `BatchScanRegionsRequest` when `range_li` is non-empty handles both cleanly.

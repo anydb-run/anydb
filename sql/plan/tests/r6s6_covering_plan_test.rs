@@ -102,7 +102,12 @@ fn covering_plan_rejects_normalized_keys_sys_col_lock_scope_and_dropped() {
   let idx_flt = IndexMeta::new(IndexId::new(13), "idx_flt", 0, vec![ColId::new(6)]);
   let mut idx_num_inc = IndexMeta::new(IndexId::new(14), "idx_num_inc", 0, vec![ColId::new(2)]);
   idx_num_inc.include_col_li = vec![ColId::new(5)];
-  snap.meta.index_li = vec![idx_k.clone(), idx_num.clone(), idx_flt.clone(), idx_num_inc.clone()];
+  snap.meta.index_li = vec![
+    idx_k.clone(),
+    idx_num.clone(),
+    idx_flt.clone(),
+    idx_num_inc.clone(),
+  ];
 
   // Normalized key columns fall back to lookup.
   assert!(

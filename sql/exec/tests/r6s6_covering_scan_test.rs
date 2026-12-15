@@ -17,8 +17,8 @@ use anydb_exec::{
 };
 use anydb_index::{Handle, IndexSpec, Row};
 use anydb_kv::{
-  CoprBatch, CoprClient, CoprReq, DestroyReq, ExecNode, GetReq, KeyspaceCodec, KvClient,
-  KvIdentity, KvResult, Route, ScanReq,
+  CoprBatch, CoprClient, CoprReq, CoprRow, CoprValue, DestroyReq, ExecNode, GetReq, KeyspaceCodec,
+  KvClient, KvIdentity, KvResult, Route, ScanReq,
   rpc::{
     BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
     CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
@@ -383,7 +383,10 @@ fn local_covering_scan_reads_zero_base_rows_across_sizes_and_duplicates() -> Tes
       .with_covering(cov_plan),
     )));
     let rows_cov = collect_rows(&mut exec_cov).await?;
-    assert_eq!(rows_cov, vec![vec![OwnedDatum::Int8(64), OwnedDatum::Int4(2560)]]);
+    assert_eq!(
+      rows_cov,
+      vec![vec![OwnedDatum::Int8(64), OwnedDatum::Int4(2560)]]
+    );
     exec_cov.reset()?;
     let rows_cov_reopen = collect_rows(&mut exec_cov).await?;
     assert_eq!(rows_cov_reopen, rows_cov);
@@ -461,9 +464,9 @@ fn dag_covering_scan_merges_r5s2_overlay_without_base_lookup() -> TestResult {
         .with_field(ColId::new(1), OwnedDatum::Int8(id))
         .with_field(ColId::new(2), OwnedDatum::Int8(k));
       let entry = spec.entry(&idx_row, &Handle::Int(id))?.ok_or("entry")?;
-      copr_row_li.push(anydb_kv::CoprRow::new(
+      copr_row_li.push(CoprRow::new(
         entry.key,
-        vec![anydb_kv::CoprValue::Int(k), anydb_kv::CoprValue::Int(id)],
+        vec![CoprValue::Int(k), CoprValue::Int(id)],
       ));
     }
     writer.commit().await?;

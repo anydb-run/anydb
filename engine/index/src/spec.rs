@@ -589,7 +589,8 @@ impl IndexSpec {
     let (handle, include_li) = match (self.unique, tail_handle, has_include) {
       (true, Some(handle), _) => {
         let include_raw = covering_include_raw(true, has_include, self.handle_kind, value, true)?;
-        let include_li = include_raw.map_or_else(|| Ok(Vec::new()), |raw| decode_include(self, raw))?;
+        let include_li =
+          include_raw.map_or_else(|| Ok(Vec::new()), |raw| decode_include(self, raw))?;
         (handle, include_li)
       }
       (true, None, true) => {
@@ -600,7 +601,8 @@ impl IndexSpec {
       (false, None, _) => return Err(Error::CorruptEntry("non-unique entry has no handle tail")),
       (false, Some(handle), _) => {
         let include_raw = covering_include_raw(false, has_include, self.handle_kind, value, true)?;
-        let include_li = include_raw.map_or_else(|| Ok(Vec::new()), |raw| decode_include(self, raw))?;
+        let include_li =
+          include_raw.map_or_else(|| Ok(Vec::new()), |raw| decode_include(self, raw))?;
         (handle, include_li)
       }
     };
@@ -626,9 +628,12 @@ impl IndexSpec {
   ) -> Result<()> {
     let (need_key_pos_li, need_include_pos_li) = need_pos;
     if !self.key_attr_li.is_empty() && self.key_attr_li.len() != self.key_col_li.len() {
-      return Err(Error::InvalidSpec("index key attribute count does not match key columns"));
+      return Err(Error::InvalidSpec(
+        "index key attribute count does not match key columns",
+      ));
     }
-    let body = key.strip_prefix(self.cached_prefix()?)
+    let body = key
+      .strip_prefix(self.cached_prefix()?)
       .ok_or(Error::CorruptEntry("entry is outside the index prefix"))?;
     let (any_null, tail) =
       decode_covering_key_into(body, self.key_column_cnt(), need_key_pos_li, out_key_li)?;
@@ -636,7 +641,9 @@ impl IndexSpec {
     if has_tail {
       validate_index_tail(tail, self.handle_kind)?;
       if self.unique && (self.nulls_not_distinct || !any_null) {
-        return Err(Error::CorruptEntry("unique entry carries an unexpected handle tail"));
+        return Err(Error::CorruptEntry(
+          "unique entry carries an unexpected handle tail",
+        ));
       }
     }
     let payload = self.split_value(value)?.payload;

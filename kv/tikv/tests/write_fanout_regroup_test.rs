@@ -107,13 +107,7 @@ fn region_err_batch_resp(req: &BatchReq, region_error: RegionError) -> BatchResp
   BatchResp { cmd: Some(cmd) }
 }
 
-fn pd_region(
-  id: u64,
-  start_phys: &[u8],
-  end_phys: &[u8],
-  store_id: u64,
-  version: u64,
-) -> PdRegion {
+fn pd_region(id: u64, start_phys: &[u8], end_phys: &[u8], store_id: u64, version: u64) -> PdRegion {
   let mut start_key = Vec::new();
   if !start_phys.is_empty() {
     encode_memcmp(start_phys, &mut start_key);
@@ -176,7 +170,12 @@ impl RegroupHarness {
   }
 
   fn seed(&self, key_li: &[Vec<u8>]) {
-    seed_region_cache(&mut self.client.cache().borrow_mut(), &self.codec, key_li, 1);
+    seed_region_cache(
+      &mut self.client.cache().borrow_mut(),
+      &self.codec,
+      key_li,
+      1,
+    );
   }
 
   async fn shutdown(self) {
@@ -243,10 +242,19 @@ fn error_before_success_regroup_skips_succeeded_keys() -> TestResult {
       let sent = stat.key_li.borrow();
       let cnt_k2 = sent.iter().filter(|k| *k == &phys_li[2]).count();
       let cnt_k3 = sent.iter().filter(|k| *k == &phys_li[3]).count();
-      assert_eq!(cnt_k2, 1, "{label}: succeeded sibling key k2 must not be resent");
-      assert_eq!(cnt_k3, 1, "{label}: succeeded sibling key k3 must not be resent");
+      assert_eq!(
+        cnt_k2, 1,
+        "{label}: succeeded sibling key k2 must not be resent"
+      );
+      assert_eq!(
+        cnt_k3, 1,
+        "{label}: succeeded sibling key k3 must not be resent"
+      );
       let cnt_k1 = sent.iter().filter(|k| *k == &phys_li[1]).count();
-      assert_eq!(cnt_k1, 2, "{label}: failed region key k1 must retry once after split");
+      assert_eq!(
+        cnt_k1, 2,
+        "{label}: failed region key k1 must retry once after split"
+      );
     };
 
     // 1. Commit (k0 primary commits first; k1/k2/k3 are secondaries).
@@ -395,9 +403,10 @@ fn cancel_spawn_failure_and_split_regroup_leave_no_orphan_tasks() -> TestResult 
   {
     let rt = Runtime::new()?;
     let client = rt.block_on(async {
-      let harness =
-        RegroupHarness::start(Rc::new(|_, req| Box::pin(async move { ok_batch_resp(&req) })))
-          .await?;
+      let harness = RegroupHarness::start(Rc::new(|_, req| {
+        Box::pin(async move { ok_batch_resp(&req) })
+      }))
+      .await?;
       let key_li = make_key_li(4);
       harness.seed(&key_li);
       let client = harness.client.clone();
@@ -416,7 +425,10 @@ fn cancel_spawn_failure_and_split_regroup_leave_no_orphan_tasks() -> TestResult 
     let mut cx = Context::from_waker(waker);
     match fut.as_mut().poll(&mut cx) {
       Poll::Ready(Err(KvError::RegionError(msg))) => {
-        assert!(msg.contains("spawn failed"), "got unexpected message: {msg}");
+        assert!(
+          msg.contains("spawn failed"),
+          "got unexpected message: {msg}"
+        );
       }
       other => return Err(format!("expected spawn failure outside runtime, got {other:?}").into()),
     }
@@ -478,7 +490,9 @@ fn cancel_spawn_failure_and_split_regroup_leave_no_orphan_tasks() -> TestResult 
       yield_now().await;
     }
     abort_src.abort();
-    let cancel_res = rollback_task.await.map_err(|_| KvError::RegionError("join"))?;
+    let cancel_res = rollback_task
+      .await
+      .map_err(|_| KvError::RegionError("join"))?;
     assert!(cancel_res.is_err());
     // Pending W..W+4 must never have been admitted.
     assert_eq!(harness.store.stat.req_cnt.get(), w);
@@ -518,7 +532,10 @@ fn cancel_spawn_failure_and_split_regroup_leave_no_orphan_tasks() -> TestResult 
       // so region 1 registers `k0` in `locked_li` before cancellation drops `lock_fut`.
       sleep(Duration::from_millis(5)).await;
     };
-    assert!(matches!(select(lock_fut, wait_inflight).await, Either::Right(())));
+    assert!(matches!(
+      select(lock_fut, wait_inflight).await,
+      Either::Right(())
+    ));
     let mut rolled_back = false;
     for _ in 0..64 {
       if harness
@@ -533,7 +550,10 @@ fn cancel_spawn_failure_and_split_regroup_leave_no_orphan_tasks() -> TestResult 
       }
       yield_now().await;
     }
-    assert!(rolled_back, "cancelled pessimistic_lock must roll back acquired locks");
+    assert!(
+      rolled_back,
+      "cancelled pessimistic_lock must roll back acquired locks"
+    );
     gate_open.set(true);
     gate.notify_waiter_li();
     for _ in 0..8 {

@@ -344,10 +344,7 @@ fn diag(err: Box<anydb_pg_err::PgDiag>) -> Box<dyn error::Error> {
   format!("{} ({})", err.message, err.sqlstate).into()
 }
 
-async fn exec_ok(
-  session: &mut EmbedSqlSession<RecordingClient>,
-  sql: &str,
-) -> TestResult {
+async fn exec_ok(session: &mut EmbedSqlSession<RecordingClient>, sql: &str) -> TestResult {
   let abort = AbortSource::new();
   session
     .execute_simple(sql, TimeoutBudget::empty(), &abort.token())
@@ -503,7 +500,8 @@ fn three_way_comparison_and_explain_plan() -> TestResult {
     .await?;
     let snap_key = f.log.snap();
     rows_key.sort();
-    let expected_key: Vec<Vec<Option<String>>> = seq_all.iter().map(|r| vec![r[0].clone()]).collect();
+    let expected_key: Vec<Vec<Option<String>>> =
+      seq_all.iter().map(|r| vec![r[0].clone()]).collect();
     assert_eq!(rows_key, expected_key);
     assert_zero_base(snap_key, "key_only");
     assert!(snap_key.index_scan_cnt > 0 || snap_key.copr_index_rpc_cnt > 0);
@@ -554,7 +552,9 @@ fn cardinalities_hotspot_interleaved_regions_reverse_residual_limit() -> TestRes
     ] {
       exec_ok(
         &mut f.session_a,
-        &format!("CREATE TABLE {name} (id bigint PRIMARY KEY, k bigint NOT NULL, x int, body text)"),
+        &format!(
+          "CREATE TABLE {name} (id bigint PRIMARY KEY, k bigint NOT NULL, x int, body text)"
+        ),
       )
       .await?;
       exec_ok(
@@ -567,12 +567,19 @@ fn cardinalities_hotspot_interleaved_regions_reverse_residual_limit() -> TestRes
       f.split_collected_regions();
 
       // Forward + residual filter.
-      let expected_all = exec_rows(&mut f.session_a, &format!("SELECT id, k, x FROM {name}")).await?;
+      let expected_all =
+        exec_rows(&mut f.session_a, &format!("SELECT id, k, x FROM {name}")).await?;
       let mut expected_filt: Vec<Vec<Option<String>>> = expected_all
         .iter()
         .filter(|row| {
-          let k = row[1].as_deref().and_then(|s| s.parse::<i64>().ok()).unwrap_or(-1);
-          let x = row[2].as_deref().and_then(|s| s.parse::<i64>().ok()).unwrap_or(-1);
+          let k = row[1]
+            .as_deref()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(-1);
+          let x = row[2]
+            .as_deref()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(-1);
           (0..10).contains(&k) && x % 2 == 0
         })
         .map(|row| vec![row[1].clone(), row[2].clone()])

@@ -73,13 +73,8 @@ pub(super) fn build_secondary_index_exec<B: KvClient>(
     })
   });
   let covering = covering.flatten();
-  let mut lookup = IndexLookUpExec::from_index(
-    cfg.store,
-    cfg.txn,
-    cfg.index,
-    cfg.projection,
-    cfg.out_ty,
-  )?;
+  let mut lookup =
+    IndexLookUpExec::from_index(cfg.store, cfg.txn, cfg.index, cfg.projection, cfg.out_ty)?;
   if let Some(shared_copr) = cfg.copr_client {
     lookup = lookup.with_copr(Rc::clone(shared_copr));
   }
@@ -101,9 +96,9 @@ pub(super) fn build_secondary_index_exec<B: KvClient>(
   if let Some(cov) = covering {
     lookup = lookup.with_covering(cov);
   }
-  Ok(Box::new(PhysExec::Scan(Box::new(
-    ScanExec::IndexLookUp(lookup),
-  ))))
+  Ok(Box::new(PhysExec::Scan(Box::new(ScanExec::IndexLookUp(
+    lookup,
+  )))))
 }
 
 /// Annotates `plan` with the secondary-index and covering-scan choices that
@@ -134,10 +129,7 @@ pub(super) fn annotate_explain_index_scans<B: KvClient>(
     let id = PlanId(raw_id);
     match snapshot.node(id) {
       Some(PlanNode::Scan(scan)) => {
-        if gin_active
-          || !scan.sys_col_li.is_empty()
-          || scan_lock_of(&plan_ref, id).is_some()
-        {
+        if gin_active || !scan.sys_col_li.is_empty() || scan_lock_of(&plan_ref, id).is_some() {
           continue;
         }
         let Ok(meta) = ctx.table_meta(scan.table_id) else {
