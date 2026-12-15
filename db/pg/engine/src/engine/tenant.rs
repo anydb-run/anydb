@@ -347,7 +347,7 @@ impl<B: KvClient> EngineCtx<B> {
       .dir
       .borrow_mut()
       .insert_tenant(meta.name.as_str(), meta.tenant_id);
-    self.invalidate_tenant_cache(meta.tenant_id);
+    self.invalidate_sys_tenant_cache(meta.tenant_id);
     self.invalidate_tenant_plane_li(TenantInvalidation::tenant(meta.tenant_id, commit_ts));
     self.forward_tenant_invalidation(meta.tenant_id);
     Ok(())
@@ -361,7 +361,7 @@ impl<B: KvClient> EngineCtx<B> {
   pub async fn register_role(&self, meta: &TenantRole) -> Result<()> {
     let store = self.tenant_store()?;
     let commit_ts = store.create_role(meta, TimeoutBudget::empty()).await?;
-    self.invalidate_tenant_cache(meta.tenant_id);
+    self.invalidate_sys_tenant_cache(meta.tenant_id);
     self.invalidate_tenant_plane_li(TenantInvalidation::tenant(meta.tenant_id, commit_ts));
     self.forward_tenant_invalidation(meta.tenant_id);
     Ok(())
@@ -381,7 +381,7 @@ impl<B: KvClient> EngineCtx<B> {
       .bind_user(tenant, login, source, budget)
       .await?;
     if let Some(ts) = commit {
-      self.invalidate_tenant_cache(tenant);
+      self.invalidate_sys_tenant_cache(tenant);
       self.invalidate_tenant_plane_li(TenantInvalidation::tenant(tenant, ts));
       self.forward_tenant_invalidation(tenant);
     }
@@ -401,7 +401,7 @@ impl<B: KvClient> EngineCtx<B> {
   pub async fn alter_role_budget(&self, meta: &TenantRole, budget: TimeoutBudget) -> Result<()> {
     let store = self.tenant_store()?;
     let commit_ts = store.alter_role(meta, budget).await?;
-    self.invalidate_tenant_cache(meta.tenant_id);
+    self.invalidate_sys_tenant_cache(meta.tenant_id);
     self.invalidate_tenant_plane_li(TenantInvalidation::tenant(meta.tenant_id, commit_ts));
     self.forward_tenant_invalidation(meta.tenant_id);
     Ok(())
@@ -429,7 +429,7 @@ impl<B: KvClient> EngineCtx<B> {
     let commit_ts = store
       .drop_role(tenant_id, EngineKind::Pg, role_id, budget)
       .await?;
-    self.invalidate_tenant_cache(tenant_id);
+    self.invalidate_sys_tenant_cache(tenant_id);
     self.invalidate_tenant_plane_li(TenantInvalidation::tenant(tenant_id, commit_ts));
     self.forward_tenant_invalidation(tenant_id);
     Ok(())
@@ -443,7 +443,7 @@ impl<B: KvClient> EngineCtx<B> {
   pub async fn grant_role_member(&self, member: &RoleMember, budget: TimeoutBudget) -> Result<()> {
     let store = self.tenant_store()?;
     let commit_ts = store.grant_role_member(member, budget).await?;
-    self.invalidate_tenant_cache(member.tenant_id);
+    self.invalidate_sys_tenant_cache(member.tenant_id);
     self.invalidate_tenant_plane_li(TenantInvalidation::tenant(member.tenant_id, commit_ts));
     self.forward_tenant_invalidation(member.tenant_id);
     Ok(())
@@ -465,7 +465,7 @@ impl<B: KvClient> EngineCtx<B> {
     let commit_ts = store
       .revoke_role_member(tenant_id, EngineKind::Pg, role_id, member_id, budget)
       .await?;
-    self.invalidate_tenant_cache(tenant_id);
+    self.invalidate_sys_tenant_cache(tenant_id);
     self.invalidate_tenant_plane_li(TenantInvalidation::tenant(tenant_id, commit_ts));
     self.forward_tenant_invalidation(tenant_id);
     Ok(())
@@ -483,7 +483,7 @@ impl<B: KvClient> EngineCtx<B> {
       .ensure_allocation(&allocation, TimeoutBudget::empty())
       .await?
     {
-      self.invalidate_tenant_cache(tenant_id);
+      self.invalidate_sys_tenant_cache(tenant_id);
       self.invalidate_tenant_plane_li(TenantInvalidation::tenant(tenant_id, commit_ts));
       self.forward_tenant_invalidation(tenant_id);
     }
@@ -520,7 +520,7 @@ impl<B: KvClient> EngineCtx<B> {
     let store = self.tenant_store()?;
     let commit_ts = store.upsert_tenant(&meta, budget).await?;
     self.catalog.dir.borrow_mut().insert_tenant(name, tenant_id);
-    self.invalidate_tenant_cache(tenant_id);
+    self.invalidate_sys_tenant_cache(tenant_id);
     self.invalidate_tenant_plane_li(TenantInvalidation::tenant(tenant_id, commit_ts));
     self.forward_tenant_invalidation(tenant_id);
     self.ensure_pg_allocation(tenant_id).await?;
@@ -599,7 +599,7 @@ impl<B: KvClient> EngineCtx<B> {
     };
     let store = self.tenant_store()?;
     let commit_ts = store.create_role(&meta, budget).await?;
-    self.invalidate_tenant_cache(tenant_id);
+    self.invalidate_sys_tenant_cache(tenant_id);
     self.invalidate_tenant_plane_li(TenantInvalidation::tenant(tenant_id, commit_ts));
     self.forward_tenant_invalidation(tenant_id);
     Ok(meta)

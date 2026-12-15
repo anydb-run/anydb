@@ -151,8 +151,8 @@ pub(crate) struct InvalPlane<B: KvClient> {
   pub(crate) inv_overflow: Cell<bool>,
   /// Per-database lazy load state and invalidation epochs.
   pub(crate) db_state: RefCell<DbStateMap>,
-  /// Per-tenant role, membership and database snapshot used by login.
-  pub(crate) tenant_cache: RefCell<TenantSnapshotMap>,
+  /// Bounded dual-limit cache for `_sys` role graphs and `_pg` single-database auth entries.
+  pub(crate) tenant_cache: RefCell<tenant_cache::TenantAuthCache>,
   /// Weak handles of every tenant plane registered on this core.
   pub(crate) tenant_plane_li: RefCell<Vec<Weak<EmbedTenantPlane<B>>>>,
   /// Monotonic id generator for inbound subscription worker registrations.

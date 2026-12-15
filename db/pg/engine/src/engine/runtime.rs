@@ -283,7 +283,7 @@ impl<B: KvClient> EngineCtx<B> {
       inv_tx: RefCell::new(None),
       inv_overflow: Cell::new(false),
       db_state: RefCell::new(HashMap::default()),
-      tenant_cache: RefCell::new(HashMap::default()),
+      tenant_cache: RefCell::new(tenant_cache::TenantAuthCache::default()),
       tenant_plane_li: RefCell::new(Vec::new()),
       next_sub_id: Cell::new(0),
     };

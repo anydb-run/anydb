@@ -88,6 +88,7 @@ impl<B: KvClient> EngineCtx<B> {
     let table_id_li = self.catalog.dir.borrow().table_id_li(tenant_id, db_id);
     self.catalog.dir.borrow_mut().evict_db(tenant_id, db_id);
     self.catalog.acl.borrow_mut().clear_db(tenant_id, db_id);
+    self.invalidate_pg_db_cache(tenant_id, db_id);
     {
       let mut store = self.catalog.table_store.borrow_mut();
       for table_id in &table_id_li {
@@ -136,6 +137,21 @@ impl<B: KvClient> EngineCtx<B> {
       entry.loaded = false;
     }
     self.trim_db_tombstone();
+  }
+
+  /// Whether a known `DatabaseDropped` tombstone at or after `read_ts` fences this scope.
+  pub(crate) fn is_db_dropped_at_or_after(
+    &self,
+    tenant_id: TenantId,
+    db_id: DatabaseId,
+    read_ts: Tso,
+  ) -> bool {
+    self
+      .inval
+      .db_state
+      .borrow()
+      .get(&(tenant_id, db_id))
+      .is_some_and(|state| state.dropped_ts != Tso::ZERO && read_ts <= state.dropped_ts)
   }
 
   /// Number of inactive drop tombstones retained for causal fencing.
