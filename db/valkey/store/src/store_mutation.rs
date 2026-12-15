@@ -8,6 +8,7 @@
 
 use core::{result::Result as CoreResult, slice};
 
+use anydb_base::DatabaseId;
 use anydb_kv::{KvClient, MutOp, MutationEntry, ReadMode, TiKvTxn};
 
 use crate::{
@@ -26,7 +27,14 @@ use crate::{
   system_key::{
     db_dir_decode, db_dir_encode, db_dir_key, db_map_decode, db_map_encode, db_map_key,
   },
+  write_commit::record_write_commit,
 };
+
+/// Fence rows and write-attribution databases of one fenced transaction commit.
+pub(crate) struct CommitScope<'a> {
+  pub(crate) fence_li: &'a [DbFence],
+  pub(crate) write_db_li: &'a [DatabaseId],
+}
 
 impl<B: KvClient + 'static> ValkeyStore<B> {
   /// Acquires the [`DbMapLease`] of the bound logical database.
@@ -301,6 +309,31 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       .await
   }
 
+  /// Commits one fenced pre-commit page without publishing a session write timestamp.
+  pub(crate) async fn finish_txn_fenced_precommit(
+    &self,
+    fence_li: &[DbFence],
+    txn: TiKvTxn<B>,
+    mutation_li: Vec<MutationEntry>,
+  ) -> Result<()> {
+    if mutation_li.is_empty() {
+      return Ok(());
+    }
+    let _ = self
+      .commit_txn_fenced_inner(
+        CommitScope {
+          fence_li,
+          write_db_li: &[],
+        },
+        txn,
+        mutation_li,
+        &[],
+        &NoHook,
+      )
+      .await?;
+    Ok(())
+  }
+
   /// Commits one fenced mutation batch after running `hook` in `txn`.
   pub(crate) async fn finish_txn_fenced_with_hook<H>(
     &self,
@@ -334,6 +367,59 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   pub(crate) async fn commit_txn_fenced_with_hook<H>(
     &self,
     fence_li: &[DbFence],
+    txn: TiKvTxn<B>,
+    mutation_li: Vec<MutationEntry>,
+    key_li: &[&[u8]],
+    hook: &H,
+  ) -> CoreResult<Vec<Box<str>>, H::Error>
+  where
+    H: TxnHook<B>,
+    H::Error: From<Error>,
+  {
+    let db_li: Vec<DatabaseId> = if fence_li.is_empty() {
+      vec![self.db_id]
+    } else {
+      fence_li
+        .iter()
+        .map(|fence| DatabaseId::new(fence.logical_db_id))
+        .collect()
+    };
+    self
+      .commit_txn_fenced_inner(
+        CommitScope {
+          fence_li,
+          write_db_li: &db_li,
+        },
+        txn,
+        mutation_li,
+        key_li,
+        hook,
+      )
+      .await
+  }
+
+  /// Commits one fenced mutation batch and attributes its timestamp to `scope.write_db_li`.
+  pub(crate) async fn commit_txn_fenced_for_db<H>(
+    &self,
+    scope: CommitScope<'_>,
+    txn: TiKvTxn<B>,
+    mutation_li: Vec<MutationEntry>,
+    key_li: &[&[u8]],
+    hook: &H,
+  ) -> CoreResult<Vec<Box<str>>, H::Error>
+  where
+    H: TxnHook<B>,
+    H::Error: From<Error>,
+  {
+    self
+      .commit_txn_fenced_inner(scope, txn, mutation_li, key_li, hook)
+      .await
+  }
+
+  /// Shared fenced commit path with explicit write-attribution databases.
+  async fn commit_txn_fenced_inner<H>(
+    &self,
+    scope: CommitScope<'_>,
     mut txn: TiKvTxn<B>,
     mut mutation_li: Vec<MutationEntry>,
     key_li: &[&[u8]],
@@ -347,7 +433,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       return Ok(Vec::new());
     }
     self.validate_mutation_li(&mutation_li)?;
-    self.fence_db_map(&txn, fence_li, &mut mutation_li).await?;
+    self
+      .fence_db_map(&txn, scope.fence_li, &mut mutation_li)
+      .await?;
     let Some(primary) = mutation_li.first().map(|entry| entry.key.clone()) else {
       return Ok(Vec::new());
     };
@@ -357,6 +445,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     let flush_li = hook.attach(&mut txn, key_li).await?;
     let outcome = txn.commit().await.map_err(Error::from)?;
     self.observe_commit_ts(outcome.commit_ts);
+    for &db_id in scope.write_db_li {
+      record_write_commit(self.tenant_id, db_id, outcome.commit_ts);
+    }
     Ok(flush_li)
   }
 

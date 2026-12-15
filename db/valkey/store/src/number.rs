@@ -4,7 +4,7 @@ use core::str;
 
 use zmij::Buffer as ZmijBuffer;
 
-use crate::{Error, Result};
+use crate::{Error, Result, ValkeyMeta, meta::STRING_INT64_BYTES};
 
 /// Parses one canonical signed 64-bit integer.
 ///
@@ -56,4 +56,22 @@ pub(crate) fn format_float(value: f64) -> String {
   } else {
     ZmijBuffer::new().format_finite(value).to_owned()
   }
+}
+
+/// Decimal text of one inline `STRING_ENC_INT64` value.
+pub(crate) fn int64_text(meta: &ValkeyMeta) -> Result<String> {
+  Ok(int64_value(meta)?.to_string())
+}
+
+/// Decoded value of one inline `STRING_ENC_INT64` metadata row.
+///
+/// The eight big-endian header bytes are decoded in place, so an integer read
+/// does not allocate an intermediate `String` or parse it back.
+pub fn int64_value(meta: &ValkeyMeta) -> Result<i64> {
+  let raw: [u8; STRING_INT64_BYTES] = meta
+    .ext_header
+    .as_slice()
+    .try_into()
+    .map_err(|_| Error::CorruptMeta)?;
+  Ok(i64::from_be_bytes(raw))
 }

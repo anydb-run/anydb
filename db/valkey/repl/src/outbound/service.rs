@@ -11,7 +11,7 @@ use std::{
   rc::Rc,
 };
 
-use anydb_base::{EngineKind, Tso};
+use anydb_base::{DatabaseId, EngineKind, TenantId, Tso};
 use anydb_cdc::CdcChange;
 use anydb_engine_spi::{LogicalBatch, LogicalMutation};
 use anydb_valkey_proto::RespVersion;
@@ -97,7 +97,13 @@ impl OutboundStream {
   ///
   /// Forwards the first projection or offset failure without publishing any
   /// frame of the batch.
-  fn append_change_li(&mut self, change_li: &[CdcChange], resolved_ts: u64) -> Result<usize> {
+  fn append_change_li(
+    &mut self,
+    change_li: &[CdcChange],
+    resolved_ts: u64,
+  ) -> Result<(usize, bool)> {
+    let prev_resolved = self.resolved_ts;
+    let prev_commit = self.last_commit_ts;
     let mut trial = self.sink.clone();
     let mut frame_li = Vec::new();
     let mut last_commit_ts = self.last_commit_ts;
@@ -143,7 +149,14 @@ impl OutboundStream {
     }
     self.prune();
     self.resolved_ts = self.resolved_ts.max(resolved_ts);
-    Ok(applied)
+    let progressed = self.resolved_ts > prev_resolved || self.last_commit_ts > prev_commit;
+    if progressed {
+      // Wake any parked `WAIT` caller that was waiting for projection to cover
+      // its session write timestamp.
+      self.ack_notify.notify_waiter_li();
+      self.ack_notify.notify_one();
+    }
+    Ok((applied, progressed))
   }
 
   /// Drops segment boundaries the backlog no longer retains.
@@ -170,6 +183,48 @@ impl OutboundStream {
       offset = *end;
     }
     self.repl.identity().offset()
+  }
+
+  /// Target log end offset for `target_ts`, or `None` when not projected yet.
+  fn target_offset_for_ts(&self, target_ts: u64) -> Option<u64> {
+    if target_ts == 0 {
+      return Some(0);
+    }
+    if self.resolved_ts < target_ts && self.last_commit_ts < target_ts {
+      return None;
+    }
+    Some(self.snapshot_offset(target_ts))
+  }
+
+  /// Replicas that acknowledged at least the end offset of `target_ts`.
+  fn count_acked_at_ts(&self, target_ts: u64) -> usize {
+    let Some(offset) = self.target_offset_for_ts(target_ts) else {
+      return 0;
+    };
+    self.repl.count_acked_at(offset)
+  }
+
+  /// Highest commit timestamp fully acknowledged by a replica at `ack_offset`.
+  fn acked_ts(&self, ack_offset: u64) -> u64 {
+    if ack_offset < self.base_offset {
+      return 0;
+    }
+    for &(end, commit_ts) in &self.segment_li {
+      if end > ack_offset {
+        return commit_ts.saturating_sub(1);
+      }
+    }
+    self.resolved_ts.max(self.last_commit_ts)
+  }
+
+  /// Highest acknowledged commit timestamp of every attached replica.
+  fn ack_ts_li(&self) -> Vec<u64> {
+    self
+      .repl
+      .replica_li()
+      .iter()
+      .map(|replica| self.acked_ts(replica.ack_offset))
+      .collect()
   }
 
   /// Registers one replica transport and returns the backlog replica id.
@@ -289,20 +344,44 @@ impl OutboundPlane {
   ///
   /// Returns the first projection or offset failure instead of dropping rows.
   pub fn append_batch(&mut self, resolved_ts: u64, change_li: &[CdcChange]) -> Result<usize> {
+    let (applied, _) = self.append_batch_prog(resolved_ts, change_li)?;
+    Ok(applied)
+  }
+
+  /// Appends ordered CDC rows and returns `(applied, changed_scope_li)` for replica broadcasts.
+  ///
+  /// Only scopes with attached replicas whose watermark or commit timestamp
+  /// advanced are included in `changed_scope_li`.
+  ///
+  /// # Errors
+  ///
+  /// Returns the first projection or offset failure instead of dropping rows.
+  pub fn append_batch_prog(
+    &mut self,
+    resolved_ts: u64,
+    change_li: &[CdcChange],
+  ) -> Result<(usize, Vec<ReplScope>)> {
     if self.stream_map.is_empty() {
-      return Ok(0);
+      return Ok((0, Vec::new()));
     }
     let mut applied = 0_usize;
-    for stream in self.stream_map.values_mut() {
-      let stream_applied = stream.append_change_li(change_li, resolved_ts)?;
+    let mut changed_scope_li = Vec::new();
+    for (&(tenant_id, db_id), stream) in &mut self.stream_map {
+      let (stream_applied, progressed) = stream.append_change_li(change_li, resolved_ts)?;
       applied = applied.saturating_add(stream_applied);
       // A sibling scope that already published this batch must wake its
       // replicas even when a later scope fails and the caller retries.
       if stream_applied > 0 {
         stream.wake_link_li();
       }
+      if progressed && !stream.repl.replica_li().is_empty() {
+        changed_scope_li.push(ReplScope::new(
+          TenantId::new(tenant_id),
+          DatabaseId::new(db_id),
+        ));
+      }
     }
-    Ok(applied)
+    Ok((applied, changed_scope_li))
   }
 
   /// Registers one replica transport on the exported stream of `scope`.
@@ -359,6 +438,33 @@ impl OutboundPlane {
       .stream_map
       .get(&(scope.tenant_id.get(), scope.db_id.get()))
       .map(|stream| stream.repl.count_acked_at(offset))
+  }
+
+  /// Target log end offset for `target_ts`, or `None` when projection has not reached it.
+  #[must_use]
+  pub fn target_offset_for_ts(&self, scope: ReplScope, target_ts: u64) -> Option<u64> {
+    self
+      .stream_map
+      .get(&(scope.tenant_id.get(), scope.db_id.get()))
+      .and_then(|stream| stream.target_offset_for_ts(target_ts))
+  }
+
+  /// Replicas of `scope` that acknowledged at least the projected end offset of `target_ts`.
+  #[must_use]
+  pub fn count_acked_at_ts(&self, scope: ReplScope, target_ts: u64) -> Option<usize> {
+    self
+      .stream_map
+      .get(&(scope.tenant_id.get(), scope.db_id.get()))
+      .map(|stream| stream.count_acked_at_ts(target_ts))
+  }
+
+  /// Highest acknowledged commit timestamp of every replica attached to `scope`.
+  #[must_use]
+  pub fn replica_ack_ts_li(&self, scope: ReplScope) -> Vec<u64> {
+    self
+      .stream_map
+      .get(&(scope.tenant_id.get(), scope.db_id.get()))
+      .map_or_else(Vec::new, OutboundStream::ack_ts_li)
   }
 
   /// Whether the local AOF of `scope` is configured as fsynced.

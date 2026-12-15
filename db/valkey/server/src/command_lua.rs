@@ -1,9 +1,5 @@
 //! Lua `FUNCTION`, `FCALL`, `EVAL`, `EVALSHA` and `SCRIPT` command dispatch.
-use core::{
-  cell::Cell,
-  future::{Future, ready},
-  result::Result as CoreResult,
-};
+use core::{cell::Cell, future::Future, result::Result as CoreResult};
 use std::rc::Rc;
 
 use anydb_base::{
@@ -14,8 +10,8 @@ use anydb_valkey_lua::{
   Error as LuaError, FcallArgs, FunctionRegistry, LuaHost, LuaValue, LuaVm, Result as LuaResult,
   ScriptReply, ScriptStore, bind_args, error_table,
 };
-use anydb_valkey_proto::{CmdArg, MAX_DEPTH, RespVersion};
-use anydb_valkey_store::Error as StoreError;
+use anydb_valkey_proto::{CmdArg, RespVersion};
+use anydb_valkey_store::{Error as StoreError, WriteCommitLog, track_write_commit};
 use hio::{sync::AbortToken, r#trait::RemoteWake};
 
 use crate::{
@@ -28,7 +24,7 @@ use crate::{
   function_restore::FunctionRestoreMode,
   lua_reply::{
     arg_bytes_li, arity_err_reply, format_function_list, hex_sha1, lua_cmd_err, lua_err_reply,
-    parse_lua_select, split_key_arg_li, syntax_err_reply,
+    parse_lua_select, script_reply, split_key_arg_li, syntax_err_reply,
   },
   meta_kv::META_CAS_MAX_RETRY,
   reply::ReplySink,
@@ -36,71 +32,6 @@ use crate::{
   session::ValkeySession,
   store_ctx::StoreCtx,
 };
-/// Host used while loading a function library.
-///
-/// A library body only registers callbacks, so an engine call there is a script
-/// error rather than a storage request.
-pub(crate) struct FunctionLoadHost;
-impl LuaHost for FunctionLoadHost {
-  fn call(
-    &mut self,
-    _cmd: &[u8],
-    _arg_li: &[LuaValue],
-  ) -> impl Future<Output = LuaResult<LuaValue>> + '_ {
-    ready(Err(LuaError::Runtime(
-      "redis.call is not available during library load",
-    )))
-  }
-  fn pcall(
-    &mut self,
-    _cmd: &[u8],
-    _arg_li: &[LuaValue],
-  ) -> impl Future<Output = LuaResult<LuaValue>> + '_ {
-    ready(Err(LuaError::Runtime(
-      "redis.pcall is not available during library load",
-    )))
-  }
-  fn log(&mut self, _level: i32, _msg: &[u8]) {}
-}
-/// Rewrites every RESP2 null shape into the single RESP3 null reply.
-///
-/// A default script keeps RESP2 value semantics, so a `false` result arrives as
-/// `NullBulk`; the wire dialect still has to emit `_` when the client negotiated
-/// RESP3, which removed both the null bulk and the null array frame.
-fn resp3_null_upgrade(reply: &mut ScriptReply, depth: usize) {
-  if depth > MAX_DEPTH {
-    return;
-  }
-  match reply {
-    ScriptReply::NullBulk | ScriptReply::NullArray => *reply = ScriptReply::Null,
-    ScriptReply::Array(item_li) | ScriptReply::Set(item_li) => {
-      for item in item_li {
-        resp3_null_upgrade(item, depth + 1);
-      }
-    }
-    ScriptReply::Map(pair_li) => {
-      for (key, value) in pair_li {
-        resp3_null_upgrade(key, depth + 1);
-        resp3_null_upgrade(value, depth + 1);
-      }
-    }
-    _ => {}
-  }
-}
-
-/// Projects one script result with the script dialect, then the session dialect.
-fn script_reply(
-  value: &LuaValue,
-  script_ver: RespVersion,
-  session_ver: RespVersion,
-) -> ScriptReply {
-  let mut reply = value.to_reply(script_ver);
-  if session_ver == RespVersion::Resp3 {
-    resp3_null_upgrade(&mut reply, 0);
-  }
-  reply
-}
-
 /// Async host bridge exposing [`ValkeyServer`]'s store to Lua scripts.
 struct ServerLuaHost<'a, B: KvClient + 'static, W: RemoteWake> {
   server: &'a ValkeyServer<B, W>,
@@ -117,6 +48,8 @@ struct ServerLuaHost<'a, B: KvClient + 'static, W: RemoteWake> {
   client_id: u64,
   /// Logical payload bytes accumulated by the script's commands.
   logical_byte: &'a Cell<i64>,
+  /// Committed write timestamps collected across script write commands.
+  write_log: Option<Rc<WriteCommitLog>>,
 }
 impl<B: KvClient + 'static, W: RemoteWake> ServerLuaHost<'_, B, W> {
   async fn run_cmd(
@@ -224,7 +157,11 @@ impl<B: KvClient + 'static, W: RemoteWake> ServerLuaHost<'_, B, W> {
     let is_write = !is_read_only_cmd(&cmd_upper, &raw_arg_li);
     let mut epoch_attempt = 0_u32;
     let mut conflict_attempt = 0_u32;
+    let attempt_log = is_write.then(WriteCommitLog::new);
     loop {
+      if let Some(log) = &attempt_log {
+        log.clear();
+      }
       if !is_db_independent_cmd(&cmd_upper) && self.tenant_id.get() != 0 {
         self
           .server
@@ -242,19 +179,38 @@ impl<B: KvClient + 'static, W: RemoteWake> ServerLuaHost<'_, B, W> {
       );
       let mut sink = ReplySink::lua(self.version);
       let logical_before = self.logical_byte.get();
-      let result = guarded(
-        exec_data_cmd(
-          &ctx,
-          &cmd_upper,
-          &raw_arg_li,
-          &mut sink,
+      let result = if let Some(log) = &attempt_log {
+        guarded(
+          track_write_commit(
+            Rc::clone(log),
+            exec_data_cmd(
+              &ctx,
+              &cmd_upper,
+              &raw_arg_li,
+              &mut sink,
+              self.budget,
+              self.abort,
+            ),
+          ),
           self.budget,
           self.abort,
-        ),
-        self.budget,
-        self.abort,
-      )
-      .await;
+        )
+        .await
+      } else {
+        guarded(
+          exec_data_cmd(
+            &ctx,
+            &cmd_upper,
+            &raw_arg_li,
+            &mut sink,
+            self.budget,
+            self.abort,
+          ),
+          self.budget,
+          self.abort,
+        )
+        .await
+      };
       // A script can issue many commands, so the payload delta accumulates
       // across all of them and is recorded once when the script completes.
       self
@@ -308,6 +264,11 @@ impl<B: KvClient + 'static, W: RemoteWake> ServerLuaHost<'_, B, W> {
       };
       if !handled {
         return lua_cmd_err(is_pcall, b"Unknown Redis command called from script");
+      }
+      if let (Some(attempt), Some(target)) = (&attempt_log, &self.write_log) {
+        for (tenant_id, db_id, commit_ts) in attempt.take() {
+          target.record(tenant_id, db_id, commit_ts);
+        }
       }
       return match sink.into_reply() {
         ScriptReply::Error(msg) => lua_cmd_err(is_pcall, &msg),
@@ -533,6 +494,32 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       "valkey script epoch reconciliation retry exhausted",
     ))
   }
+  fn lua_host<'a>(
+    &'a self,
+    session: &'a ValkeySession,
+    read_only: bool,
+    abort: &'a AbortToken,
+    logical_byte: &'a Cell<i64>,
+    write_log: Option<Rc<WriteCommitLog>>,
+  ) -> ServerLuaHost<'a, B, W> {
+    ServerLuaHost {
+      server: self,
+      tenant_id: session.tenant_id(),
+      db_id: session.db_id,
+      policy: &session.policy,
+      version: RespVersion::Resp2,
+      read_only,
+      budget: session.statement_budget(session.batch_now()),
+      abort,
+      username: session
+        .identity
+        .as_ref()
+        .map_or("default", |identity| identity.role_name.as_str()),
+      client_id: session.client_id,
+      logical_byte,
+      write_log,
+    }
+  }
   async fn cmd_fcall(
     &self,
     session: &mut ValkeySession,
@@ -559,22 +546,8 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     let registry = self.registry_rc(tenant_id);
     let budget = session.statement_budget(session.batch_now());
     let logical_byte = Cell::new(0_i64);
-    let host = ServerLuaHost {
-      server: self,
-      tenant_id,
-      db_id: session.db_id,
-      policy: &session.policy,
-      version: RespVersion::Resp2,
-      read_only,
-      budget,
-      abort,
-      username: session
-        .identity
-        .as_ref()
-        .map_or("default", |identity| identity.role_name.as_str()),
-      client_id: session.client_id,
-      logical_byte: &logical_byte,
-    };
+    let write_log = (!read_only).then(WriteCommitLog::new);
+    let host = self.lua_host(session, read_only, abort, &logical_byte, write_log.clone());
     let mut vm = LuaVm::with_shared_env(&self.lua_env, host);
     vm.set_timeout(budget);
     let reply = match Box::pin(vm.fcall(
@@ -593,6 +566,9 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       Err(err) => lua_err_reply(&err),
     };
     session.add_logical_byte(logical_byte.get());
+    if let Some(log) = &write_log {
+      session.record_write_li(&log.take());
+    }
     reply
   }
   async fn cmd_eval(
@@ -624,22 +600,8 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     }
     let budget = session.statement_budget(session.batch_now());
     let logical_byte = Cell::new(0_i64);
-    let host = ServerLuaHost {
-      server: self,
-      tenant_id,
-      db_id: session.db_id,
-      policy: &session.policy,
-      version: RespVersion::Resp2,
-      read_only,
-      budget,
-      abort,
-      username: session
-        .identity
-        .as_ref()
-        .map_or("default", |identity| identity.role_name.as_str()),
-      client_id: session.client_id,
-      logical_byte: &logical_byte,
-    };
+    let write_log = (!read_only).then(WriteCommitLog::new);
+    let host = self.lua_host(session, read_only, abort, &logical_byte, write_log.clone());
     let mut vm = LuaVm::with_shared_env(&self.lua_env, host);
     vm.set_timeout(budget);
     // Compile first and install the local cache only after the KV write
@@ -709,6 +671,9 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       Err(err) => lua_err_reply(&err),
     };
     session.add_logical_byte(logical_byte.get());
+    if let Some(log) = &write_log {
+      session.record_write_li(&log.take());
+    }
     reply
   }
   async fn cmd_script(&self, session: &ValkeySession, arg_li: &[Vec<u8>]) -> ScriptReply {

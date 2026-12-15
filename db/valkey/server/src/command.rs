@@ -11,6 +11,7 @@
 //! pub/sub and connection commands the dialect allows.
 
 use core::result::Result as CoreResult;
+use std::rc::Rc;
 
 use anydb_base::{
   DatabaseId, Error as BaseError, GuardedError, TimeoutBudget, guarded, guarded_wait, now_ms,
@@ -21,7 +22,7 @@ use anydb_valkey_proto::{
   command_spec_sub, put_bulk, put_err_msg, put_noauth, put_ok, put_pong, put_push_len,
   put_reply_frame,
 };
-use anydb_valkey_store::Error as StoreError;
+use anydb_valkey_store::{Error as StoreError, WriteCommitLog, track_write_commit};
 use hio::r#trait::RemoteWake;
 use hio_buf::LocalBufMut;
 use hio_sync::AbortToken;
@@ -559,15 +560,31 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     );
     let mut epoch_attempt = 0_u32;
     let mut conflict_attempt = 0_u32;
+    let write_log = is_write.then(WriteCommitLog::new);
     let handled = loop {
+      if let Some(log) = &write_log {
+        log.clear();
+      }
       let mut sink = ReplySink::wire(out, session.version);
       let mark = sink.mark();
-      let result = guarded(
-        exec_data_cmd(&ctx, name, arg_li, &mut sink, run_budget, abort),
-        run_budget,
-        abort,
-      )
-      .await;
+      let result = if let Some(log) = &write_log {
+        guarded(
+          track_write_commit(
+            Rc::clone(log),
+            exec_data_cmd(&ctx, name, arg_li, &mut sink, run_budget, abort),
+          ),
+          run_budget,
+          abort,
+        )
+        .await
+      } else {
+        guarded(
+          exec_data_cmd(&ctx, name, arg_li, &mut sink, run_budget, abort),
+          run_budget,
+          abort,
+        )
+        .await
+      };
       match result {
         Ok(handled) => {
           drop(sink);
@@ -625,6 +642,9 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       }
     };
     session.add_logical_byte(ctx.take_logical());
+    if let Some(log) = &write_log {
+      session.record_write_li(&log.take());
+    }
     if !handled {
       put_err_msg(out, b"unknown command")?;
     }

@@ -2,7 +2,7 @@
 
 use core::slice;
 
-use anydb_base::{TimeoutBudget, cas_backoff_wait};
+use anydb_base::{DatabaseId, TimeoutBudget, cas_backoff_wait};
 use anydb_kv::{KvClient, KvError, MutationEntry, TiKvTxn};
 
 use crate::{
@@ -13,6 +13,7 @@ use crate::{
   phys_db::PhysDb,
   store::{View, is_expired},
   system_key::{DB_MAP_VALUE_LEN, parse_db_map_key},
+  write_commit::record_write_commit,
 };
 
 /// Rows read per page while computing the keyspace statistics.
@@ -160,7 +161,11 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         .flatten();
       let dir_epoch = db_dir_decode(dir_raw.as_deref())?.saturating_add(1);
       mutation_li.push(MutationEntry::put(&dir_key, &db_dir_encode(dir_epoch)));
-      match self.commit_rotation(txn, mutation_li).await {
+      let rotated_db_li: Vec<DatabaseId> = row_li
+        .iter()
+        .map(|(logical_db_id, _)| DatabaseId::new(*logical_db_id))
+        .collect();
+      match self.commit_rotation(txn, mutation_li, &rotated_db_li).await {
         RotationCommit::Done => {
           self.apply_rotation(&row_li, &rotation_li);
           return Ok(rotation_li);
@@ -290,7 +295,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       mutation_li.push(MutationEntry::put(&map_key, &db_map_encode(next)));
       let enqueued_ts = self.gc_enqueue_ts();
       self.push_gc_task_db(entry.phys, 0, enqueued_ts, &mut mutation_li)?;
-      match self.commit_rotation(txn, mutation_li).await {
+      match self.commit_rotation(txn, mutation_li, &[self.db_id]).await {
         RotationCommit::Done => {
           self.phys_db.set(new_phys);
           self.db_epoch.set(next.db_epoch);
@@ -354,6 +359,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     &self,
     mut txn: TiKvTxn<B>,
     mutation_li: Vec<MutationEntry>,
+    write_db_li: &[DatabaseId],
   ) -> RotationCommit {
     if let Err(err) = self.validate_mutation_li(&mutation_li) {
       return RotationCommit::Fatal(err);
@@ -370,6 +376,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         // from the moment the map row committed, so the engine must observe
         // the commit timestamp before stamping anything behind it.
         self.observe_commit_ts(outcome.commit_ts);
+        for &db_id in write_db_li {
+          record_write_commit(self.tenant_id, db_id, outcome.commit_ts);
+        }
         RotationCommit::Done
       }
       Err(err) => rotation_kv_commit(err),

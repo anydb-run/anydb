@@ -67,6 +67,7 @@ mod string_read;
 mod system_key;
 mod txn_read;
 mod view;
+mod write_commit;
 mod zset;
 mod zset_algebra;
 mod zset_bct;
@@ -146,6 +147,7 @@ pub use system_key::{
   gc_queue_end, gc_tenant_range, parse_db_map_key, parse_pubsub_key, pubsub_end, pubsub_expired,
   pubsub_key, pubsub_key_ts, pubsub_prefix, script_key, system_key_tenant,
 };
+pub use write_commit::{WriteCommitFuture, WriteCommitLog, track_write_commit};
 pub use zset::{
   ZAddCfg, ZAddOutcome, ZAggregate, ZItem, ZLexBound, ZRandMember, ZRangeBy, ZRangeCfg,
   ZRankOutcome, ZSET_BCT_LEAF_MAX, ZSET_BCT_LEAF_MIN, ZSET_BCT_LEVEL_LEAF, ZSET_BCT_LEVEL_ROOT,

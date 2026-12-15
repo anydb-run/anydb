@@ -22,7 +22,8 @@ use crate::{
     CONTAINER_INLINE_MAX_BYTES, KEY_HASH_LEN, KeyValue, META_TAG, STRING_CHUNK_BYTES, db_prefix,
     meta_key, meta_key_hashed,
   },
-  meta::{STRING_ENC_CHUNKED, STRING_ENC_INLINE, STRING_ENC_INT64, STRING_INT64_BYTES},
+  meta::{STRING_ENC_CHUNKED, STRING_ENC_INLINE, STRING_ENC_INT64},
+  number::int64_text,
   phys_db::PhysDb,
   store_ctx::{DeferredExpire, ExpiredEntry, ExpiredLi, MetaLoad, VersionSeq},
   system_key::{DbMapEntry, db_map_key},
@@ -55,6 +56,8 @@ pub struct ValkeyStore<B> {
   /// Latest PD TSO observed by this engine, used to stamp GC enqueue times
   /// and as the cached snapshot of a checked point read.
   pub(crate) last_ts: Cell<u64>,
+  /// Latest write commit timestamp observed by this engine.
+  pub(crate) last_write_ts: Cell<u64>,
   /// Monotonic local seed of the sampling commands.
   ///
   /// A per-engine counter keeps `RANDOMKEY` varied without spending a TSO round
@@ -142,6 +145,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       db_epoch: Cell::new(0),
       clock: None,
       last_ts: Cell::new(0),
+      last_write_ts: Cell::new(0),
       sample_seed: Cell::new(SAMPLE_SEED_STEP),
       inline_max_byte: STRING_CHUNK_BYTES,
       txn_source: 0,
@@ -305,6 +309,13 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     self.last_ts.get()
   }
 
+  /// Latest write commit timestamp observed by this engine.
+  #[inline]
+  #[must_use]
+  pub fn last_write_ts(&self) -> u64 {
+    self.last_write_ts.get()
+  }
+
   /// Records the commit timestamp of a write that just succeeded.
   ///
   /// A later point read can start from this timestamp instead of allocating a
@@ -313,6 +324,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   #[inline]
   pub(crate) fn observe_commit_ts(&self, commit_ts: u64) {
     self.last_ts.set(commit_ts);
+    self.last_write_ts.set(commit_ts);
   }
 
   /// Refreshes the observed TSO without allocating a container version.
@@ -478,7 +490,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         MutationEntry::put(&key1, &db_map_encode(next1)),
         MutationEntry::put(&key2, &db_map_encode(next2)),
       ];
-      match self.commit_rotation(txn, mutation_li).await {
+      match self.commit_rotation(txn, mutation_li, &[db1, db2]).await {
         RotationCommit::Done => {
           if self.db_id == db1 {
             self.phys_db.set(next1.phys);
@@ -774,20 +786,4 @@ pub(crate) fn is_expired(meta: &ValkeyMeta, now_ms: u64) -> bool {
   meta.expire_at_ms != 0 && meta.expire_at_ms <= now_ms
 }
 
-/// Decimal text of one inline `STRING_ENC_INT64` value.
-pub(crate) fn int64_text(meta: &ValkeyMeta) -> Result<String> {
-  Ok(int64_value(meta)?.to_string())
-}
-
-/// Decoded value of one inline `STRING_ENC_INT64` metadata row.
-///
-/// The eight big-endian header bytes are decoded in place, so an integer read
-/// does not allocate an intermediate `String` or parse it back.
-pub fn int64_value(meta: &ValkeyMeta) -> Result<i64> {
-  let raw: [u8; STRING_INT64_BYTES] = meta
-    .ext_header
-    .as_slice()
-    .try_into()
-    .map_err(|_| Error::CorruptMeta)?;
-  Ok(i64::from_be_bytes(raw))
-}
+pub use crate::number::int64_value;

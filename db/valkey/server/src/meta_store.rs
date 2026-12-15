@@ -13,9 +13,9 @@ use ihash::{HashSet, HashSetExt};
 
 use crate::{
   auth::ValkeyAclUser,
-  command_lua::FunctionLoadHost,
   error::{Error, Result},
   function_restore::{FunctionRestoreMode, decode_function_restore},
+  lua_reply::FunctionLoadHost,
   meta_codec::{
     decode_epoch, func_entry_key, func_entry_name, func_epoch_key, func_range, script_entry_key,
     script_epoch_key, script_range,

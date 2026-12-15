@@ -10,24 +10,23 @@ use hio_sync::AbortToken;
 use crate::server::ValkeyServer;
 
 impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
-  /// Parks until `want` replicas acknowledge `offset`, the caller timeout
+  /// Parks until `want` replicas acknowledge `target_ts`, the caller timeout
   /// expires, or the connection is aborted.
   ///
-  /// The wait is event-driven and never polls: a local acknowledgement fires
-  /// the stream wake, and a peer-core summary fires the mesh notify. Every
-  /// iteration drains the mesh inbox through
-  /// [`crate::pubsub_hub::ValkeyServer::pump_mesh`] before it re-reads the
-  /// projection, so a summary that arrives while parked counts in this wait
-  /// instead of idling until the next command boundary. Before any peer
-  /// replica is counted, the local projection must have caught up with the
-  /// newest peer watermark, so an acknowledgement can never precede the
-  /// commits it is supposed to cover. A zero timeout blocks until an abort.
+  /// The wait is event-driven and never polls: a local acknowledgement or
+  /// projection advance fires the stream wake, and a peer-core summary fires
+  /// the mesh notify. Every iteration drains the mesh inbox through
+  /// [`crate::pubsub_hub::ValkeyServer::pump_mesh`] before rechecking, so a
+  /// summary that arrives while parked counts in this wait instead of idling
+  /// until the next command boundary. Each replica only counts once the stream
+  /// owning it has projected `target_ts` and the replica has acknowledged the
+  /// resulting log end offset. A zero timeout blocks until an abort.
   pub(crate) async fn await_replica_ack(
     &self,
     scope: ReplScope,
     want: usize,
     timeout_ms: u64,
-    offset: u64,
+    target_ts: u64,
     abort: &AbortToken,
   ) -> usize {
     let deadline = (timeout_ms != 0).then(|| Instant::now() + Duration::from_millis(timeout_ms));
@@ -35,24 +34,15 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       // A summary may sit in the inbox from before the park or from a wake
       // that raced the previous recheck; apply it before the projection reads.
       self.pump_mesh();
-      let (acked, wake, local_resolved, peer_ack, peer_resolved) = {
+      let (acked, wake, peer_ack) = {
         let plane = self.outbound.borrow();
         (
-          plane.count_acked(scope, offset).unwrap_or(0),
+          plane.count_acked_at_ts(scope, target_ts).unwrap_or(0),
           plane.ack_wait(scope),
-          plane.resolved_ts(scope).unwrap_or(0),
-          self.peer_acked(scope.tenant_id.get(), scope.db_id.get(), offset),
-          self.peer_resolved_max(scope.tenant_id.get(), scope.db_id.get()),
+          self.peer_acked_ts(scope.tenant_id.get(), scope.db_id.get(), target_ts),
         )
       };
-      // The projection gate: peer summaries announce commits this core's feed
-      // may not have replayed yet, so those replicas only count once the
-      // local projection covers the same watermark.
-      let total = if local_resolved >= peer_resolved {
-        acked.saturating_add(peer_ack)
-      } else {
-        acked
-      };
+      let total = acked.saturating_add(peer_ack);
       if total >= want {
         return total;
       }
