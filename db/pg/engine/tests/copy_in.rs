@@ -6,7 +6,7 @@ use std::{error, rc::Rc, thread::Builder};
 use anydb_base::{Oid, TimeoutBudget, TimeoutCeiling};
 use anydb_kv_mock::MockTiKvClient;
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
-use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, SqlSessionSpi};
+use anydb_pg_proto::{BindReq, CopyOutStep, ExecOutput, FormatCode, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -297,6 +297,145 @@ fn pg_sleep_and_pg_notify_wire_paths() -> TestResult {
         return Err("row set expected".into());
       };
       assert_eq!(batch.col_li[0].type_oid.get(), 2278);
+      Ok::<(), Box<dyn error::Error>>(())
+    })
+    .map_err(|err| err.to_string())?;
+    Ok(())
+  })
+}
+
+#[test]
+fn copy_in_keeps_one_cpu_budget_across_data_frames() -> TestResult {
+  use std::num::NonZeroU32;
+  on_worker(|| {
+    let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+    rt.block_on(async {
+      let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
+      let (org, database, role) = engine
+        .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
+        .await?;
+      let auth = auth_lookup(org, database, role).identity.clone();
+      let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
+      let budget = TimeoutBudget::empty();
+      let abort = AbortSource::new();
+      session
+        .execute_simple(
+          "create table cp_cpu (id int, txt text)",
+          budget,
+          &abort.token(),
+        )
+        .await
+        .map_err(diag)?;
+      engine.cpu_policy().set_default(NonZeroU32::new(1).unwrap());
+      let out = session
+        .execute_simple("copy cp_cpu from stdin", budget, &abort.token())
+        .await
+        .map_err(diag)?;
+      assert!(matches!(out.as_slice(), [ExecOutput::CopyIn { .. }]));
+      let mut payload = Vec::new();
+      for i in 0..200 {
+        payload.extend_from_slice(format!("{i}\tpayload-{i:04}\n").as_bytes());
+      }
+      let mut limit = None;
+      for _ in 0..50_000 {
+        match session
+          .copy_in_data(
+            &payload,
+            TimeoutBudget::empty(),
+            &AbortSource::new().token(),
+          )
+          .await
+        {
+          Ok(()) => {}
+          Err(err) => {
+            limit = Some(err);
+            break;
+          }
+        }
+      }
+      let err = limit.ok_or("expected COPY FROM CPU limit")?;
+      assert_eq!(err.sqlstate, "57014", "{err:?}");
+      assert!(err.message.contains("CPU"), "{err:?}");
+      assert!(session.take_usage(1).sql_cpu_us >= 1_000);
+      engine
+        .cpu_policy()
+        .set_default(NonZeroU32::new(100).unwrap());
+      let out = session
+        .execute_simple("select count(*) from cp_cpu", budget, &abort.token())
+        .await
+        .map_err(diag)?;
+      let [ExecOutput::RowSet(batch)] = out.as_slice() else {
+        return Err("row set expected".into());
+      };
+      assert_eq!(batch.row_li[0][0], Some(b"0".as_slice()));
+      Ok::<(), Box<dyn error::Error>>(())
+    })
+    .map_err(|err| err.to_string())?;
+    Ok(())
+  })
+}
+
+#[test]
+fn copy_out_keeps_one_cpu_budget_across_chunk_fetches() -> TestResult {
+  use std::num::NonZeroU32;
+  on_worker(|| {
+    let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+    rt.block_on(async {
+      let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
+      let (org, database, role) = engine
+        .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
+        .await?;
+      let auth = auth_lookup(org, database, role).identity.clone();
+      let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
+      let budget = TimeoutBudget::empty();
+      let abort = AbortSource::new();
+      session
+        .execute_simple(
+          "create table cp_out_cpu (id int, txt text)",
+          budget,
+          &abort.token(),
+        )
+        .await
+        .map_err(diag)?;
+      session
+        .execute_simple(
+          "insert into cp_out_cpu select i, repeat('x', 120) from generate_series(1, 3000) t(i)",
+          budget,
+          &abort.token(),
+        )
+        .await
+        .map_err(diag)?;
+      engine
+        .cpu_policy()
+        .set_default(NonZeroU32::new(40).unwrap());
+      let out = session
+        .execute_simple("copy cp_out_cpu to stdout", budget, &abort.token())
+        .await
+        .map_err(diag)?;
+      assert!(matches!(out.as_slice(), [ExecOutput::CopyOut(_)]));
+      let mut chunks = 0usize;
+      let mut limit = None;
+      for _ in 0..100_000 {
+        match session
+          .next_copy_out(TimeoutBudget::empty(), &AbortSource::new().token())
+          .await
+        {
+          Ok(CopyOutStep::Chunk(_)) => chunks += 1,
+          Ok(CopyOutStep::Done(_)) => break,
+          Err(err) => {
+            limit = Some(err);
+            break;
+          }
+        }
+      }
+      assert!(
+        chunks > 1,
+        "COPY OUT must stream multiple chunks: chunks={chunks}, limit={limit:?}"
+      );
+      let err = limit.ok_or("expected COPY TO CPU limit")?;
+      assert_eq!(err.sqlstate, "57014", "{err:?}");
+      assert!(err.message.contains("CPU"), "{err:?}");
+      assert!(session.take_usage(1).sql_cpu_us >= 40_000);
       Ok::<(), Box<dyn error::Error>>(())
     })
     .map_err(|err| err.to_string())?;

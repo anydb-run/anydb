@@ -32,7 +32,10 @@ impl<B: KvClient> EmbedSqlSession<B> {
     before: u64,
     result: anydb_base::Result<PgResult<T>>,
   ) -> PgResult<T> {
-    self.usage.accum.record_sql_cpu_ns(meter.used_ns() - before);
+    self
+      .usage
+      .accum
+      .record_sql_cpu_ns(meter.used_ns().saturating_sub(before));
     let outcome = result.map_err(diag::cpu_diag).and_then(|inner| inner);
     self.flush_usage();
     if outcome.is_err()

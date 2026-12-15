@@ -129,6 +129,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
               col_tymod_li,
               result_fmt_li,
             )?;
+            cpu::checkpoint().map_err(diag::cpu_diag)?;
             self.output.out_tag = command_tag("SELECT", row_cnt);
             if let Some(limit) = max_row {
               self.apply_portal_limit(limit);
@@ -474,6 +475,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
             self.output.copy_out_stream = Some(copy.stream);
             self.output.out_copy = Some(copy.payload);
             self.output.out_tag = tag;
+            cpu::checkpoint().map_err(diag::cpu_diag)?;
             return Ok(());
           }
           if let Some(copy) = copy_in {
@@ -487,6 +489,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
               payload: copy.clone(),
             });
             self.output.out_copy_in = Some(copy);
+            cpu::checkpoint().map_err(diag::cpu_diag)?;
             return Ok(());
           }
           if let Some(text) = explain_text {
@@ -532,6 +535,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
               col_tymod_li,
               result_fmt_li,
             )?;
+            cpu::checkpoint().map_err(diag::cpu_diag)?;
           } else {
             self.output.out_row_li.clear();
             self.output.col_tymod_li.clear();
@@ -548,6 +552,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
           if let Some(limit) = max_row {
             self.apply_portal_limit(limit);
           }
+          cpu::checkpoint().map_err(diag::cpu_diag)?;
           Ok(())
         }
         Err(diag) => {

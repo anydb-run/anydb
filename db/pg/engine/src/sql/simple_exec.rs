@@ -11,11 +11,12 @@ impl<B: KvClient> EmbedSqlSession<B> {
     sql: &str,
     timeout: TimeoutBudget,
     abort: &AbortToken,
+    first_meter: CpuMeter,
   ) -> PgResult<Vec<ExecOutput<'s>>> {
     Box::pin(async move {
       // The splitter may parse the whole input. Charge this work once to the first
       // statement, including when parsing itself exhausts the request budget.
-      let mut first = self.cpu_meter().await?;
+      let mut first = first_meter;
       let stmt_li = match first.run(async { split_statement(sql) }).await {
         Ok(items) => items,
         Err(err) => return self.finish_cpu(&first, 0, Err(err)),
@@ -73,7 +74,13 @@ impl<B: KvClient> EmbedSqlSession<B> {
           copy_out: take(&mut self.output.out_copy),
           copy_in: take(&mut self.output.out_copy_in),
         };
+        let copy_pending = out.copy_out.is_some() || out.copy_in.is_some();
         self.output.multi_out.push(out);
+        if copy_pending {
+          // The COPY stream continues across later protocol frames under the
+          // statement's existing CPU budget instead of issuing a fresh one.
+          self.store_copy_meter(meter);
+        }
       }
       Ok(
         self
@@ -85,5 +92,31 @@ impl<B: KvClient> EmbedSqlSession<B> {
       )
     })
     .await
+  }
+}
+
+thread_local! {
+  /// Statement CPU meter of each session's open COPY stream.
+  ///
+  /// COPY spans several protocol frames, so the meter travels with the session
+  /// rather than with the portal or the statement's local stack frame.
+  static COPY_METER: RefCell<HashMap<u64, CpuMeter>> = RefCell::new(HashMap::default());
+}
+
+impl<B: KvClient> EmbedSqlSession<B> {
+  pub(super) fn take_copy_meter(&self) -> Option<CpuMeter> {
+    COPY_METER.with(|map| map.borrow_mut().remove(&self.advisory_session()))
+  }
+
+  pub(super) fn store_copy_meter(&self, meter: CpuMeter) {
+    COPY_METER.with(|map| {
+      map.borrow_mut().insert(self.advisory_session(), meter);
+    });
+  }
+
+  pub(super) fn drop_copy_meter(&self) {
+    COPY_METER.with(|map| {
+      map.borrow_mut().remove(&self.advisory_session());
+    });
   }
 }

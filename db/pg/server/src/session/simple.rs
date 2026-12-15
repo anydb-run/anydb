@@ -2,24 +2,39 @@
 
 use super::{wire_mode::WireMode, *};
 
+/// Outcome of opening the implicit transaction of a simple batch.
+enum BatchStart {
+  /// The transaction was opened and the batch may run.
+  Started,
+  /// The failure was reported and the simple query must stop.
+  Stop,
+  /// A fatal timeout requires closing the connection.
+  Close,
+}
+
 impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   /// Executes one `SimpleQuery` message.
   pub(super) async fn simple_query(&mut self, sql: &str) -> Result<Control> {
     self.mode = WireMode::Idle;
-    let frag_li = match query::split_simple(sql) {
-      Ok(frag_li) => frag_li,
-      Err(diag) => {
-        if self.txn != TransactionStatus::Idle {
-          self.mark_failed().await;
-        }
-        encode::send_error(&mut self.conn, &diag)?;
-        self.sync_txn();
-        encode::send_ready(&mut self.conn, self.txn)?;
-        return Ok(Control::StopBatch);
-      }
+    let mut split = query::SimpleSplitter::new(sql);
+    let first = match split.next_fragment() {
+      Ok(frag) => frag,
+      Err(diag) => return self.split_error(diag).await,
     };
-    if self.repl.is_some() && frag_li.len() == 1 && R::is_repl_cmd(frag_li[0].text) {
-      let control = self.repl_query(frag_li[0].text).await?;
+    let Some(first) = first else {
+      encode::send_be(&mut self.conn, &BeMessage::EmptyQueryResponse)?;
+      self.sync_txn();
+      encode::send_ready(&mut self.conn, self.txn)?;
+      return Ok(Control::StopBatch);
+    };
+    // One lookahead distinguishes a lone replication command without parsing
+    // the rest of a long multi-statement batch up front.
+    let second = match split.next_fragment() {
+      Ok(frag) => frag,
+      Err(diag) => return self.split_error(diag).await,
+    };
+    if second.is_none() && self.repl.is_some() && R::is_repl_cmd(first.text) {
+      let control = self.repl_query(first.text).await?;
       if matches!(control, Control::Close) {
         return Ok(Control::Close);
       }
@@ -27,110 +42,149 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       encode::send_ready(&mut self.conn, self.txn)?;
       return Ok(Control::StopBatch);
     }
-    // A multi-statement simple query runs in one implicit transaction, so a
-    // later failure rolls back the earlier writes instead of auto-committing
-    // them independently.
-    if frag_li.len() > 1
-      && self.txn == TransactionStatus::Idle
-      && frag_li.iter().all(|frag| {
-        sql_is_batchable(frag.text)
-          && !(self.repl.is_some() && R::is_repl_cmd(frag.text))
-          && guc::detect_guc_cmd(frag.text).is_none()
-      })
-    {
-      let budget = self.timeout.statement_budget_now();
-      let abort = self.cancel.token.clone();
-      match timeout::race(
-        self.session.begin_simple_batch(budget, &abort),
-        budget,
-        &abort,
-      )
-      .await
-      {
-        timeout::Race::Done(Ok(())) => {}
-        timeout::Race::Done(Err(diag)) => {
+    let multi = second.is_some();
+    let mut batch_possible = multi && self.txn == TransactionStatus::Idle;
+    let mut batch_open = false;
+    let mut commit = true;
+    let mut pending = Some(first);
+    let mut lookahead = second;
+    while let Some(frag) = pending.take() {
+      let eligible = self.batch_eligible(frag);
+      if batch_open && !eligible {
+        // A later transaction-control, COPY or GUC statement ends the implicit
+        // prefix transaction before it runs, matching a non-batched query.
+        if let Err(diag) = self.session.end_simple_batch(true).await {
           encode::send_error(&mut self.conn, &diag)?;
           self.sync_txn();
           encode::send_ready(&mut self.conn, self.txn)?;
           return Ok(Control::StopBatch);
         }
-        timeout::Race::Abort => {
-          if self.shutdown_terminate().await? {
-            return Ok(Control::Close);
+        batch_open = false;
+        batch_possible = false;
+      } else if !batch_open && batch_possible {
+        if !eligible {
+          batch_possible = false;
+        } else {
+          match self.open_simple_batch().await? {
+            BatchStart::Started => batch_open = true,
+            BatchStart::Stop => return Ok(Control::StopBatch),
+            BatchStart::Close => return Ok(Control::Close),
           }
-          self.rearm_cancel();
-          encode::send_error(&mut self.conn, &timeout::cancel_diag())?;
-          self.sync_txn();
-          encode::send_ready(&mut self.conn, self.txn)?;
-          return Ok(Control::StopBatch);
-        }
-        timeout::Race::Timeout(kind) => {
-          self.registry.abort(self.pid);
-          if kind.is_fatal() {
-            // A fatal deadline (idle-in-transaction/session) ends the
-            // connection; continuing the batch would keep a doomed session
-            // alive after the executor already aborted it.
-            self.rollback().await;
-            encode::send_diag(
-              &mut self.conn,
-              &timeout::timeout_diag(kind),
-              timeout::timeout_severity(kind),
-            )?;
-            return Ok(Control::Close);
-          }
-          self.mark_failed().await;
-          encode::send_diag(
-            &mut self.conn,
-            &timeout::timeout_diag(kind),
-            timeout::timeout_severity(kind),
-          )?;
-          self.rearm_cancel();
-          self.sync_txn();
-          encode::send_ready(&mut self.conn, self.txn)?;
-          return Ok(Control::StopBatch);
         }
       }
-      let mut commit = true;
-      for frag in frag_li {
-        match self.run_fragment(frag.text, frag.char_base).await? {
-          Control::Continue => {}
-          Control::StopBatch => {
-            commit = false;
-            break;
+      match self.run_fragment(frag.text, frag.char_base).await? {
+        Control::Continue => {}
+        Control::StopBatch => {
+          commit = false;
+          break;
+        }
+        Control::Close => {
+          if batch_open && let Err(diag) = self.session.end_simple_batch(false).await {
+            log::debug!("anydb_pg_server: simple batch rollback failed: {diag:?}");
           }
-          Control::Close => {
-            let _ = self.session.end_simple_batch(false).await;
-            return Ok(Control::Close);
-          }
+          return Ok(Control::Close);
         }
       }
       if self.mode.copy_in_extended().is_some() {
         return Ok(Control::StopBatch);
       }
-      if let Err(diag) = self.session.end_simple_batch(commit).await {
-        encode::send_error(&mut self.conn, &diag)?;
-      }
-      self.sync_txn();
-      encode::send_ready(&mut self.conn, self.txn)?;
-      return Ok(Control::StopBatch);
-    }
-    if frag_li.is_empty() {
-      encode::send_be(&mut self.conn, &BeMessage::EmptyQueryResponse)?;
-    } else {
-      for frag in frag_li {
-        match self.run_fragment(frag.text, frag.char_base).await? {
-          Control::Continue => {}
-          Control::StopBatch => break,
-          Control::Close => return Ok(Control::Close),
-        }
+      pending = match lookahead.take() {
+        Some(frag) => Some(frag),
+        None => match split.next_fragment() {
+          Ok(frag) => frag,
+          Err(diag) => {
+            if batch_open && let Err(err) = self.session.end_simple_batch(false).await {
+              log::debug!("anydb_pg_server: simple batch rollback failed: {err:?}");
+            }
+            return self.split_error(diag).await;
+          }
+        },
+      };
+      if pending.is_none() {
+        break;
       }
     }
     if self.mode.copy_in_extended().is_some() {
       return Ok(Control::StopBatch);
     }
+    if batch_open && let Err(diag) = self.session.end_simple_batch(commit).await {
+      encode::send_error(&mut self.conn, &diag)?;
+    }
     self.sync_txn();
     encode::send_ready(&mut self.conn, self.txn)?;
     Ok(Control::StopBatch)
+  }
+
+  /// Whether a fragment may share the implicit transaction of a simple batch.
+  fn batch_eligible(&self, frag: query::Fragment<'_>) -> bool {
+    sql_is_batchable(frag.text)
+      && !(self.repl.is_some() && R::is_repl_cmd(frag.text))
+      && guc::detect_guc_cmd(frag.text).is_none()
+  }
+
+  /// Reports a splitting failure before any fragment of the query ran.
+  async fn split_error(&mut self, diag: Box<PgDiag>) -> Result<Control> {
+    if self.txn != TransactionStatus::Idle {
+      self.mark_failed().await;
+    }
+    encode::send_error(&mut self.conn, &diag)?;
+    self.sync_txn();
+    encode::send_ready(&mut self.conn, self.txn)?;
+    Ok(Control::StopBatch)
+  }
+
+  /// Opens the implicit transaction that carries a multi-statement batch.
+  async fn open_simple_batch(&mut self) -> Result<BatchStart> {
+    let budget = self.timeout.statement_budget_now();
+    let abort = self.cancel.token.clone();
+    match timeout::race(
+      self.session.begin_simple_batch(budget, &abort),
+      budget,
+      &abort,
+    )
+    .await
+    {
+      timeout::Race::Done(Ok(())) => Ok(BatchStart::Started),
+      timeout::Race::Done(Err(diag)) => {
+        encode::send_error(&mut self.conn, &diag)?;
+        self.sync_txn();
+        encode::send_ready(&mut self.conn, self.txn)?;
+        Ok(BatchStart::Stop)
+      }
+      timeout::Race::Abort => {
+        if self.shutdown_terminate().await? {
+          return Ok(BatchStart::Close);
+        }
+        self.mark_failed().await;
+        self.rearm_cancel();
+        encode::send_error(&mut self.conn, &timeout::cancel_diag())?;
+        self.sync_txn();
+        encode::send_ready(&mut self.conn, self.txn)?;
+        Ok(BatchStart::Stop)
+      }
+      timeout::Race::Timeout(kind) => {
+        self.registry.abort(self.pid);
+        if kind.is_fatal() {
+          self.rollback().await;
+          encode::send_diag(
+            &mut self.conn,
+            &timeout::timeout_diag(kind),
+            timeout::timeout_severity(kind),
+          )?;
+          return Ok(BatchStart::Close);
+        }
+        self.mark_failed().await;
+        encode::send_diag(
+          &mut self.conn,
+          &timeout::timeout_diag(kind),
+          timeout::timeout_severity(kind),
+        )?;
+        self.rearm_cancel();
+        self.sync_txn();
+        encode::send_ready(&mut self.conn, self.txn)?;
+        Ok(BatchStart::Stop)
+      }
+    }
   }
 
   /// Runs one fragment of a simple query.
