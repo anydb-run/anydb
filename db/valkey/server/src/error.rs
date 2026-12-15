@@ -4,6 +4,7 @@ use core::result::Result as CoreResult;
 use std::io::Error as IoError;
 
 use anydb_base::Error as BaseError;
+use anydb_kv::KvError;
 use anydb_valkey_proto::Error as RespError;
 use anydb_valkey_queue::Error as QueueError;
 use anydb_valkey_search::Error as SearchError;
@@ -28,6 +29,9 @@ pub enum Error {
   /// The Valkey search engine failed.
   #[error(transparent)]
   Search(#[from] SearchError),
+  /// The control catalog coordination operation failed.
+  #[error(transparent)]
+  Catalog(#[from] anydb_catalog::Error),
   /// The listener received a login for another engine.
   #[error("valkey listener received a foreign engine login")]
   ForeignEngine,
@@ -50,6 +54,13 @@ pub enum Error {
 
 /// Result alias for Valkey server operations.
 pub type Result<T> = CoreResult<T, Error>;
+
+impl From<KvError> for Error {
+  /// Maps a storage client failure through the store error variant.
+  fn from(err: KvError) -> Self {
+    Self::Store(err.into())
+  }
+}
 
 impl From<QueueError> for Error {
   /// Carries a queue boundary failure, including a lost cross-core wake.
@@ -81,6 +92,7 @@ impl From<Error> for BaseError {
         SearchError::Kv(kv) => Self::from(kv),
         other => Self::Io(IoError::other(other.to_string())),
       },
+      Error::Catalog(err) => Self::Io(IoError::other(err.to_string())),
       Error::ForeignEngine => Self::Protocol("valkey listener received a foreign engine login"),
       Error::Uds => Self::Unsupported("valkey UDS transport is not wired yet"),
       Error::Resume => Self::Unsupported("valkey idle resumption is not wired yet"),

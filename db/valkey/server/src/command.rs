@@ -16,7 +16,7 @@ use std::rc::Rc;
 use anydb_base::{
   DatabaseId, Error as BaseError, GuardedError, TimeoutBudget, guarded, guarded_wait, now_ms,
 };
-use anydb_kv::KvClient;
+use anydb_kv::{GcPd, KvClient};
 use anydb_valkey_proto::{
   AclCatFlags, CmdArg, CmdArgLi, CoreCmd, Error as ProtoError, RespVersion, SelectDb,
   command_spec_sub, put_bulk, put_err_msg, put_noauth, put_ok, put_pong, put_push_len,
@@ -34,7 +34,8 @@ use crate::{
   command_acl::{Access, access, put_deny_reply, put_parse_error},
   command_list::is_blocking_cmd,
   command_store::{
-    CMD_CONFLICT_RETRY, conflict_backoff, conflict_retryable, exec_data_cmd, is_read_only_cmd,
+    CMD_CONFLICT_RETRY, DataCmdReq, conflict_backoff, conflict_retryable, exec_data_cmd,
+    is_read_only_cmd,
   },
   error::{Error, Result},
   pubsub_command::put_subscribed_error,
@@ -72,7 +73,7 @@ pub(crate) struct Parsed<'a> {
   pub(crate) route: Option<CmdRoute>,
 }
 
-impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
+impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServer<B, W, P> {
   /// Evaluates the unified ACL check of one invocation.
   ///
   /// Returns `true` after writing the denial, so the caller stops before any
@@ -552,7 +553,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       budget
     };
     let ctx = StoreCtx::new(
-      backend,
+      &backend.core,
       session.tenant_id(),
       session.db_id,
       &session.policy,
@@ -567,11 +568,17 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       }
       let mut sink = ReplySink::wire(out, session.version);
       let mark = sink.mark();
+      let req = DataCmdReq {
+        name,
+        arg_li,
+        budget: run_budget,
+        abort,
+      };
       let result = if let Some(log) = &write_log {
         guarded(
           track_write_commit(
             Rc::clone(log),
-            exec_data_cmd(&ctx, name, arg_li, &mut sink, run_budget, abort),
+            exec_data_cmd(&ctx, backend.gc_pd(), req, &mut sink),
           ),
           run_budget,
           abort,
@@ -579,7 +586,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
         .await
       } else {
         guarded(
-          exec_data_cmd(&ctx, name, arg_li, &mut sink, run_budget, abort),
+          exec_data_cmd(&ctx, backend.gc_pd(), req, &mut sink),
           run_budget,
           abort,
         )

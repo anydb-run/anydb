@@ -34,8 +34,8 @@ use anydb_net::{CoreCfg, CoreServer, ListenerCfg, NetListener, Shutdown};
 use anydb_tenant::TiKvTenantStore;
 use anydb_valkey_proto::{Error as RespError, RespDecoder};
 use anydb_valkey_repl::DEFAULT_RDB_CHUNK_BYTES;
-use anydb_valkey_server::{ValkeyAuth, ValkeyAuthPlane, ValkeyServer};
-use anydb_valkey_store::ValkeyKeyspace;
+use anydb_valkey_server::{ValkeyAuth, ValkeyAuthPlane, ValkeyBackend, ValkeyServer};
+use anydb_valkey_store::{STRING_CHUNK_BYTES, ValkeyKeyspace};
 use hio::{
   buf::{AsyncReadRent, AsyncWriteRent, WriteRentExt},
   current_net_core, spawn_local,
@@ -263,14 +263,16 @@ fn spawn_server() -> io::Result<(ServerHandle, Rc<ReadCount>)> {
   let raw = cluster.add_keyspace("valkey").id.unwrap_or(1).max(1);
   let keyspace_id = KeyspaceId::new(raw.min(0x00FF_FFFF)).unwrap_or_default();
   let client = CountingClient::new(
-    MockTiKvClient::new(cluster, KeyspaceCodec::new(keyspace_id, "valkey")),
+    MockTiKvClient::new(cluster.clone(), KeyspaceCodec::new(keyspace_id, "valkey")),
     Rc::clone(&count),
   );
-  let server = ValkeyServer::new(
-    Rc::new(auth),
+  let backend = Rc::new(ValkeyBackend::new_with_pd(
     client,
     ValkeyKeyspace::new(keyspace_id, "valkey"),
-  );
+    STRING_CHUNK_BYTES,
+    cluster,
+  ));
+  let server = ValkeyServer::with_backend(Rc::new(auth), backend);
   let hook = server.hook();
   let core = CoreServer::build(listener, server, hook, CoreCfg::default(), stop.clone())
     .map_err(io::Error::other)?;

@@ -14,16 +14,16 @@ mod plane;
 use core::cell::Cell;
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, Error as BaseError, TenantId, Tso};
-use anydb_kv::KvClient;
+use anydb_base::{DatabaseId, Error as BaseError, TenantId};
+use anydb_kv::{GcPd, KvClient};
 use anydb_valkey_proto::{
   CmdArgLi, DEFAULT_PORT, put_array_len, put_bulk, put_err_msg, put_integer, put_ok,
 };
 use anydb_valkey_queue::{QueueCfg, ValkeyQueue};
 use anydb_valkey_repl::{
   DEFAULT_RDB_CHUNK_BYTES, Error as ReplError, RdbVersion, RdbWriter, ReplIdentity, ReplReply,
-  ReplScope, ReplSession, ReplicaCfg, ReplicaState, SNAPSHOT_PAGE_CNT, SnapshotBarrier,
-  StoreSnapshotCursor, ValkeyStoreApply, is_repl_id, replica_connect, replicaof_run,
+  ReplScope, ReplSession, ReplicaCfg, ReplicaState, SNAPSHOT_PAGE_CNT, StoreSnapshotCursor,
+  ValkeyStoreApply, is_repl_id, replica_connect, replicaof_run,
 };
 use anydb_valkey_store::{STRING_CHUNK_BYTES, ValkeyStore, View};
 use hio::{
@@ -35,8 +35,8 @@ use hio::{
 use hio_buf::LocalBufMut;
 use itoa::Buffer as ItoaBuffer;
 pub(crate) use plane::{
-  REPL_PROTOCOL_ERR, REPLICA_DIAL_ERR, REPLICA_DIAL_WAIT, RESOLVE_WAIT, ReplPlane, Upstream,
-  UpstreamApply, ZERO_REPL_ID,
+  REPL_PROTOCOL_ERR, REPLICA_DIAL_ERR, REPLICA_DIAL_WAIT, RESOLVE_WAIT, ReplBarrierLease,
+  ReplPlane, Upstream, UpstreamApply, ZERO_REPL_ID,
 };
 
 use crate::{
@@ -50,6 +50,13 @@ use crate::{
   session::{ReplAttach, ReplLink, ValkeySession},
   wire::ValkeyWire,
 };
+
+/// Parameters of one full-resync snapshot transfer.
+struct FullResyncReq {
+  scope: ReplScope,
+  eof_cap: bool,
+  announce: bool,
+}
 
 /// Store scope and watermark of one streamed snapshot.
 struct SnapshotScope {
@@ -90,7 +97,7 @@ impl SnapshotSink<'_> {
   }
 }
 
-impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
+impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServer<B, W, P> {
   /// Broadcasts this core's per-scope replica summary to every linked core.
   ///
   /// The summary feeds the `WAIT` projection gate and the cross-core replica
@@ -444,35 +451,31 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     let client_id = conn.session.client_id;
     let mut offset = attach.offset;
     if attach.full {
-      self
-        .await_outbound_resolved(scope, client_id, attach.snapshot_ts, abort, kill)
-        .await?;
-      let (start, repl_id) = {
-        let plane = self.outbound.borrow();
-        (
-          plane
-            .snapshot_offset(scope, attach.snapshot_ts)
-            .ok_or(Error::Protocol("outbound stream disappeared"))?,
-          plane
-            .identity(scope)
-            .map(|(_, repl_id)| repl_id)
-            .ok_or(Error::Protocol("outbound stream disappeared"))?,
-        )
+      // Pin the snapshot barrier and local read floor BEFORE awaiting CDC
+      // resolution so GC cannot reclaim versions in the gap.
+      let barrier_ttl_s = self.gc_state.borrow().barrier_ttl_s;
+      let mut lease = ReplBarrierLease::pin(
+        &self.backend,
+        client_id,
+        self.node_id(),
+        attach.snapshot_ts,
+        barrier_ttl_s,
+      )
+      .await?;
+      let resync = FullResyncReq {
+        scope,
+        eof_cap: link.session.eof_cap,
+        announce: attach.announce,
       };
-      if attach.announce {
-        let mut line = Vec::with_capacity(64);
-        line.extend_from_slice(b"+FULLRESYNC ");
-        line.extend_from_slice(&repl_id);
-        line.push(b' ');
-        let mut text = ItoaBuffer::new();
-        line.extend_from_slice(text.format(start).as_bytes());
-        line.extend_from_slice(b"\r\n");
-        conn.wire.write_raw(line).await?;
-      }
-      self
-        .stream_replica_snapshot(conn, attach.snapshot_ts, link.session.eof_cap, abort, kill)
-        .await?;
-      offset = start;
+      let body = self
+        .stream_full_resync(conn, &resync, &mut lease, abort, kill)
+        .await;
+      let released = lease.release(self.backend.gc_pd()).await;
+      offset = match (body, released) {
+        (Ok(start), Ok(())) => start,
+        (Err(err), _) => return Err(err),
+        (Ok(_), Err(err)) => return Err(err),
+      };
     }
     loop {
       let chunk = self
@@ -548,50 +551,53 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     }
   }
 
-  /// Streams one RDB snapshot to an attached replica.
-  async fn stream_replica_snapshot(
+  /// Runs full-resync CDC wait, announcement, and RDB streaming under `lease`.
+  async fn stream_full_resync(
     &self,
     conn: &mut ValkeyConn,
-    snapshot_ts: u64,
-    eof_cap: bool,
+    req: &FullResyncReq,
+    lease: &mut ReplBarrierLease,
     abort: &AbortToken,
     kill: &AbortToken,
-  ) -> Result<()> {
-    let mut barrier = SnapshotBarrier::new(
-      self.backend.keyspace(),
-      conn.session.client_id,
-      conn.session.db_id.get(),
-      Tso::new(snapshot_ts),
-    )
-    .map_err(repl_error)?;
-    // The RDB cursor reads the versions below the snapshot watermark, so GC
-    // must not advance past it while the transfer streams. The barrier is
-    // released on every exit path, including a cancelled replica.
-    barrier
-      .pin_pd(self.backend.gc_pd())
-      .await
-      .map_err(repl_error)?;
-    let body = self
-      .stream_snapshot_body(conn, snapshot_ts, eof_cap, abort, kill)
-      .await;
-    let released = barrier
-      .release_pd(self.backend.gc_pd())
-      .await
-      .map_err(repl_error);
-    // A failed transfer keeps its own error; a completed one must not report a
-    // leaked barrier as success.
-    if body.is_ok() {
-      released.map(|_| ())
-    } else {
-      body
+  ) -> Result<u64> {
+    let client_id = conn.session.client_id;
+    self
+      .await_outbound_resolved(req.scope, client_id, lease.snapshot_ts(), abort, kill)
+      .await?;
+    lease.maybe_renew(self.backend.gc_pd()).await?;
+    let (start, repl_id) = {
+      let plane = self.outbound.borrow();
+      (
+        plane
+          .snapshot_offset(req.scope, lease.snapshot_ts())
+          .ok_or(Error::Protocol("outbound stream disappeared"))?,
+        plane
+          .identity(req.scope)
+          .map(|(_, repl_id)| repl_id)
+          .ok_or(Error::Protocol("outbound stream disappeared"))?,
+      )
+    };
+    if req.announce {
+      let mut line = Vec::with_capacity(64);
+      line.extend_from_slice(b"+FULLRESYNC ");
+      line.extend_from_slice(&repl_id);
+      line.push(b' ');
+      let mut text = ItoaBuffer::new();
+      line.extend_from_slice(text.format(start).as_bytes());
+      line.extend_from_slice(b"\r\n");
+      conn.wire.write_raw(line).await?;
     }
+    self
+      .stream_snapshot_body(conn, lease, req.eof_cap, abort, kill)
+      .await?;
+    Ok(start)
   }
 
   /// Streams the RDB body under an already pinned snapshot barrier.
   async fn stream_snapshot_body(
     &self,
     conn: &mut ValkeyConn,
-    snapshot_ts: u64,
+    lease: &mut ReplBarrierLease,
     eof_cap: bool,
     abort: &AbortToken,
     kill: &AbortToken,
@@ -602,7 +608,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     let scope = SnapshotScope {
       tenant_id,
       db_id,
-      snapshot_ts,
+      snapshot_ts: lease.snapshot_ts(),
     };
     if eof_cap {
       let marker = *ReplIdentity::generate().map_err(repl_error)?.repl_id();
@@ -612,20 +618,17 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       conn.wire.write_raw(head).await?;
       let mut pass = SnapshotSink::Send(&mut conn.wire);
       self
-        .run_snapshot_pass(&scope, &mut pass, abort, kill)
+        .run_snapshot_pass(&scope, lease, &mut pass, abort, kill)
         .await?;
       conn.wire.write_raw(marker.to_vec()).await?;
       return Ok(());
     }
     // A replica without the EOF capability reads one length-prefixed bulk
-    // string, so the exact body length must precede the body. The counting
-    // pass walks the same pinned snapshot and encodes it once more instead of
-    // buffering the whole database, so memory stays bounded by one chunk
-    // regardless of the row count.
+    // string, so the exact body length must precede the body.
     let total = {
       let mut count = SnapshotSink::Count;
       self
-        .run_snapshot_pass(&scope, &mut count, abort, kill)
+        .run_snapshot_pass(&scope, lease, &mut count, abort, kill)
         .await?
     };
     let total = usize::try_from(total).map_err(|_| Error::Protocol("snapshot length overflows"))?;
@@ -637,20 +640,17 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
     conn.wire.write_raw(header).await?;
     let mut pass = SnapshotSink::Send(&mut conn.wire);
     self
-      .run_snapshot_pass(&scope, &mut pass, abort, kill)
+      .run_snapshot_pass(&scope, lease, &mut pass, abort, kill)
       .await?;
     Ok(())
   }
 
   /// Drives one whole snapshot pass at `snapshot_ts` into `sink` and returns
-  /// the exact encoded body length.
-  ///
-  /// Both passes of a non-EOF transfer replay the identical writer operation
-  /// sequence on the same pinned snapshot, so the counted length and the
-  /// streamed length agree byte for byte.
+  /// the exact encoded body length while periodically renewing the barrier.
   async fn run_snapshot_pass(
     &self,
     scope: &SnapshotScope,
+    lease: &mut ReplBarrierLease,
     sink: &mut SnapshotSink<'_>,
     abort: &AbortToken,
     kill: &AbortToken,
@@ -670,6 +670,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
       if abort.is_aborted() || kill.is_aborted() {
         return Err(Error::Base(BaseError::Canceled));
       }
+      lease.maybe_renew(self.backend.gc_pd()).await?;
       let Some(entry) = cursor.next_entry().await.map_err(repl_error)? else {
         break;
       };

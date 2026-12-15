@@ -14,18 +14,24 @@
 use core::cell::RefCell;
 use std::rc::{Rc, Weak};
 
-use anydb_kv::KvClient;
+use anydb_kv::{GcPd, KvClient};
 use anydb_net::Shutdown;
 use anydb_valkey_queue::{KeyWakeHandle, KeyWakeInbox};
 use hio::{Either, IoResult, rt::PlatWake, select, spawn_local};
 use hio_sync::Notify;
 
 use crate::{
-  backend::ValkeyBackend,
+  backend::{ValkeyBackend, ValkeyCoreBackend},
   pubsub_hub::{PubSubHub, apply_mesh_event_li},
   pubsub_inbox::{PubSubInbox, PubSubPushHandle},
   server::PeerReplMap,
 };
+
+/// Backend, queue pump handle, and server mesh returned by [`ValkeyWakeMesh::into_parts`].
+pub type MeshParts<B, P> = (ValkeyBackend<B, P>, WakePumpRx, Rc<ValkeyServerMesh>);
+
+/// Shared backend and server mesh returned by [`ValkeyWakeMesh::bind_runtime`].
+pub type BoundMesh<B, P> = (Rc<ValkeyBackend<B, P>>, Rc<ValkeyServerMesh>);
 
 /// Producer handles of one worker core's key-wake and server-mesh inboxes.
 ///
@@ -83,10 +89,10 @@ impl ValkeyWakeMesh {
   }
 
   /// Binds this mesh to one backend and returns the queue pump and server mesh.
-  pub fn into_parts<B: KvClient + 'static>(
+  pub fn into_parts<B: KvClient + 'static, P: GcPd + Clone + 'static>(
     self,
-    backend: ValkeyBackend<B>,
-  ) -> (ValkeyBackend<B>, WakePumpRx, Rc<ValkeyServerMesh>) {
+    backend: ValkeyBackend<B, P>,
+  ) -> MeshParts<B, P> {
     let mut queue_fanout = Vec::with_capacity(self.fanout.len());
     let mut server_fanout = Vec::with_capacity(self.fanout.len());
     for peer in self.fanout {
@@ -108,11 +114,11 @@ impl ValkeyWakeMesh {
   ///
   /// Both pump tasks park on channel receivers with zero timers and zero
   /// polling, and exit cleanly when `stop` fires.
-  pub fn bind_runtime<B: KvClient + 'static>(
+  pub fn bind_runtime<B: KvClient + 'static, P: GcPd + Clone + 'static>(
     self,
-    backend: ValkeyBackend<B>,
+    backend: ValkeyBackend<B, P>,
     stop: &Shutdown,
-  ) -> (Rc<ValkeyBackend<B>>, Rc<ValkeyServerMesh>) {
+  ) -> BoundMesh<B, P> {
     let (backend, wake_pump, server_mesh) = self.into_parts(backend);
     let backend = Rc::new(backend);
     let pump_backend = Rc::clone(&backend);
@@ -246,7 +252,7 @@ impl ValkeyServerMesh {
 /// Each notification carries `(tenant_id, phys_db)` so it routes directly to
 /// the matching pinned queue instead of broadcasting across unrelated tenants
 /// or database generations. Returns the number of notifications drained.
-pub(crate) fn pump_queue_wake<B: KvClient + 'static>(backend: &ValkeyBackend<B>) -> usize {
+pub(crate) fn pump_queue_wake<B: KvClient + 'static>(backend: &ValkeyCoreBackend<B>) -> usize {
   let Some(inbox) = &backend.wake_inbox else {
     return 0;
   };

@@ -5,15 +5,26 @@
 //! handshake state into the shared cells [`ROLE` and `INFO`] read.
 
 use core::cell::Cell;
-use std::{collections::BTreeMap, rc::Rc, time::Duration};
+use std::{
+  collections::BTreeMap,
+  rc::Rc,
+  time::{Duration, Instant},
+};
 
-use anydb_base::TenantId;
-use anydb_kv::KvClient;
+use anydb_base::{TenantId, Tso};
+use anydb_kv::{GcPd, KvClient};
 use anydb_valkey_repl::{
   REPL_ID_LEN, ReplPos, ReplicaAction, ReplicaApply, ReplicaState, Result as ReplResult,
-  ValkeyStoreApply, is_repl_id,
+  SnapshotBarrier, ValkeyStoreApply, is_repl_id,
 };
+use anydb_valkey_store::ReadTsGuard;
 use hio::sync::AbortSource;
+
+use crate::{
+  backend::ValkeyBackend,
+  error::Result,
+  repl_parse::repl_error,
+};
 
 /// Identifier reported before the primary hands out a real one.
 pub(crate) const ZERO_REPL_ID: &str = "0000000000000000000000000000000000000000";
@@ -186,5 +197,73 @@ impl<B: KvClient + 'static> ReplicaApply for UpstreamApply<B> {
   fn advance(&mut self, offset: u64) {
     self.offset.set(self.offset.get().max(offset));
     ReplicaApply::advance(&mut self.inner, offset);
+  }
+}
+
+/// Active replication snapshot lease combining a PD [`SnapshotBarrier`], a
+/// local [`ReadTsGuard`], and periodic TTL renewal.
+pub(crate) struct ReplBarrierLease {
+  barrier: SnapshotBarrier,
+  _read_guard: Option<ReadTsGuard>,
+  snapshot_ts: u64,
+  ttl_s: i64,
+  renew_interval: Duration,
+  last_renew: Instant,
+}
+
+impl ReplBarrierLease {
+  /// Pins both the local active-read floor and the distributed PD barrier at `snapshot_ts`.
+  pub(crate) async fn pin<B: KvClient + 'static, P: GcPd + Clone + 'static>(
+    backend: &ValkeyBackend<B, P>,
+    client_id: u64,
+    node_id: u64,
+    snapshot_ts: u64,
+    ttl_s: i64,
+  ) -> Result<Self> {
+    let clamped_ttl_s = ttl_s.max(1);
+    let mut barrier = SnapshotBarrier::new(
+      backend.keyspace(),
+      client_id,
+      node_id,
+      Tso::new(snapshot_ts),
+    )
+    .map_err(repl_error)?;
+    let read_guard = backend.pin_active_read(snapshot_ts);
+    barrier
+      .pin_pd_with_ttl(backend.gc_pd(), clamped_ttl_s)
+      .await
+      .map_err(repl_error)?;
+    let renew_ms = (u64::try_from(clamped_ttl_s).unwrap_or(1).saturating_mul(1_000) / 5).max(50);
+    Ok(Self {
+      barrier,
+      _read_guard: read_guard,
+      snapshot_ts,
+      ttl_s: clamped_ttl_s,
+      renew_interval: Duration::from_millis(renew_ms),
+      last_renew: Instant::now(),
+    })
+  }
+
+  /// Snapshot TSO protected by this lease.
+  #[inline]
+  pub(crate) const fn snapshot_ts(&self) -> u64 {
+    self.snapshot_ts
+  }
+
+  /// Renews the PD barrier when a third of its TTL has elapsed; fails closed on error.
+  pub(crate) async fn maybe_renew<P: GcPd>(&mut self, pd: &P) -> Result<()> {
+    if self.last_renew.elapsed() < self.renew_interval {
+      return Ok(());
+    }
+    self.barrier.renew_pd_with_ttl(pd, self.ttl_s).await.map_err(repl_error)?;
+    self.last_renew = Instant::now();
+    Ok(())
+  }
+
+  /// Removes the PD barrier and releases the local active-read guard.
+  pub(crate) async fn release<P: GcPd>(mut self, pd: &P) -> Result<()> {
+    let released = self.barrier.release_pd(pd).await.map_err(repl_error);
+    drop(self._read_guard);
+    released.map(|_| ())
   }
 }

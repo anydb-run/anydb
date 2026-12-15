@@ -3,7 +3,7 @@
 use core::str::from_utf8;
 
 use anydb_base::{AuthCredential, TenantId};
-use anydb_kv::KvClient;
+use anydb_kv::{GcPd, KvClient};
 use anydb_valkey_proto::{
   CmdArg, RespFrame, RespVersion, SubArg, command_spec, command_spec_sub, encode, put_array_len,
   put_bulk, put_double, put_err_msg, put_integer, put_map_len, put_noauth, put_ok, put_set_len,
@@ -29,7 +29,7 @@ use crate::{
 /// Default number of `ACL LOG` entries.
 const ACL_LOG_DEFAULT_CNT: usize = 10;
 
-impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
+impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServer<B, W, P> {
   /// Serves every `ACL` subcommand with the upstream arity contract.
   pub(crate) async fn cmd_acl(
     &self,

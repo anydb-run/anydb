@@ -14,15 +14,16 @@ use std::time::Instant;
 
 use anydb_base::{TSO_LOGICAL_BIT, TenantId, TimeoutBudget};
 use anydb_kv::{
-  KvClient, MIN_PHYSICAL_TABLE_ID, MutationEntry, ReadMode, ScanReq, unsafe_destroy_range,
+  GcPd, KvClient, MIN_PHYSICAL_TABLE_ID, MutationEntry, ReadMode, ScanReq, unsafe_destroy_range,
 };
-use ihash::{HashSet, HashSetExt};
 use zerocopy::{
   FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, byteorder::big_endian::U64,
 };
 
 use crate::{
   Error, Result, ValkeyStore,
+  gc_permit::{GcDenyReason, GcPermit, GcPermitCtx, UnattachedGcPd},
+  gc_stamp::GcRepairOutcome,
   key::{
     ByteRange, GcKeyTail, KeyValue, SYS_VALKEY_GC, db_end, db_prefix, gc_key, gc_queue_end,
     gc_queue_prefix,
@@ -154,54 +155,97 @@ pub struct GcDrain {
   pub task_cnt: usize,
 }
 
+/// Detailed counters and deferral reasons reported by one bounded GC drain.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GcDrainReport {
+  /// Tasks whose version interval was fully removed.
+  pub task_cnt: usize,
+  /// Pending commit stamps repaired with a conservative TSO upper bound.
+  pub repaired_cnt: usize,
+  /// Tasks retained in the queue because physical deletion was not permitted.
+  pub deferred_cnt: usize,
+  /// Distinct permission-denial reasons observed during this pass.
+  pub deny_reason_li: Vec<GcDenyReason>,
+}
+
+/// Records one deferral reason without duplicating entries.
+fn record_deny(report: &mut GcDrainReport, reason: GcDenyReason) {
+  report.deferred_cnt = report.deferred_cnt.saturating_add(1);
+  if !report.deny_reason_li.contains(&reason) {
+    report.deny_reason_li.push(reason);
+  }
+}
+
 impl<B: KvClient + 'static> ValkeyStore<B> {
-  /// Processes at most `max_task` queued versions.
-  ///
-  /// Every version past its grace window is reclaimed by one O(1) range
-  /// destroy, regardless of its row count. A version inside the window is
-  /// skipped without consuming the budget of the versions behind it.
+  /// Processes at most `max_task` queued versions in standalone unattached mode.
   pub async fn drain_gc(&self, max_task: usize) -> Result<GcDrain> {
+    let report = self
+      .drain_gc_with_pd(max_task, &GcPermitCtx::<UnattachedGcPd>::unattached())
+      .await?;
+    Ok(GcDrain {
+      task_cnt: report.task_cnt,
+    })
+  }
+
+  /// Processes at most `max_task` queued versions gated by the unified
+  /// permission check over `ctx`.
+  pub async fn drain_gc_with_pd<P: GcPd>(
+    &self,
+    max_task: usize,
+    ctx: &GcPermitCtx<'_, P>,
+  ) -> Result<GcDrainReport> {
     let max_task = max_task.min(GC_DRAIN_TASK_MAX);
-    let drain = self.drain_scope_gc(max_task).await?;
+    let report = self.drain_scope_gc_with_pd(max_task, ctx).await?;
     if max_task == 0 {
-      return Ok(drain);
+      return Ok(report);
     }
     // The pub/sub registry keeps a short retention window; sweep a bounded page
     // on every drain so a disconnected channel is reclaimed automatically.
     self.drain_pubsub_gc(PUBSUB_SWEEP_PAGE as usize).await?;
-    Ok(drain)
+    Ok(report)
   }
 
-  /// Processes at most `max_task` queued versions of this physical scope.
-  ///
-  /// Unlike [`Self::drain_gc`], this pass never scans the tenant-level
-  /// `SYS_VALKEY_PUBSUB` registry. A tenant drain serves several logical and
-  /// physical scopes, so it sweeps the registry once after the loops instead of
-  /// repeating the same tenant-wide scan for every scope.
+  /// Processes at most `max_task` queued versions of this physical scope in
+  /// standalone unattached mode.
   pub async fn drain_scope_gc(&self, max_task: usize) -> Result<GcDrain> {
+    let report = self
+      .drain_scope_gc_with_pd(max_task, &GcPermitCtx::<UnattachedGcPd>::unattached())
+      .await?;
+    Ok(GcDrain {
+      task_cnt: report.task_cnt,
+    })
+  }
+
+  /// Processes at most `max_task` queued versions of this physical scope gated
+  /// by `ctx`.
+  pub async fn drain_scope_gc_with_pd<P: GcPd>(
+    &self,
+    max_task: usize,
+    ctx: &GcPermitCtx<'_, P>,
+  ) -> Result<GcDrainReport> {
     let max_task = max_task.min(GC_DRAIN_TASK_MAX);
     if max_task == 0 {
-      return Ok(GcDrain::default());
+      return Ok(GcDrainReport::default());
     }
     // Flush deferred expiry first: those commits enqueue their GC tasks, and the
     // TSO observed afterwards is the first snapshot that can see every task.
     self.flush_deferred_expire().await?;
     self.observe_tso().await?;
-    self.drain_local_gc(max_task).await
+    self.drain_local_gc_with_permit(max_task, ctx).await
   }
 
-  /// Drains the tenant/database queue written by foreground mutations.
-  ///
-  /// The queue key orders tasks by enqueue timestamp, so the scan always meets
-  /// the oldest task first. The first task that is still inside its lease
-  /// window therefore ends the pass: every task behind it is younger and
-  /// equally unready, and scanning further would only burn the budget of a
-  /// backlog that no ready task can hide behind.
-  async fn drain_local_gc(&self, max_task: usize) -> Result<GcDrain> {
-    let mut drain = GcDrain::default();
+  /// Drains the tenant/database queue, recovering unfinalised commit stamps
+  /// conservatively before checking physical destruction permission.
+  async fn drain_local_gc_with_permit<P: GcPd>(
+    &self,
+    max_task: usize,
+    ctx: &GcPermitCtx<'_, P>,
+  ) -> Result<GcDrainReport> {
+    let mut report = GcDrainReport::default();
     let mut begin = None;
     let mut scanned = 0_usize;
-    'scan: while drain.task_cnt < max_task && scanned < GC_QUEUE_SCAN_MAX {
+    let obs_ts = self.last_ts();
+    'scan: while report.task_cnt < max_task && scanned < GC_QUEUE_SCAN_MAX {
       let pair_li = self.scan_gc(begin.as_deref(), GC_QUEUE_SCAN_PAGE).await?;
       let page_len = pair_li.len();
       if page_len == 0 {
@@ -213,6 +257,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         next.push(0);
         next
       });
+      let mut decoded_li = Vec::with_capacity(page_len);
       for (queue_key, value) in pair_li {
         let task = GcTask::decode(&value)?;
         // The ordered key and the value describe the same task; a mismatch
@@ -229,20 +274,65 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         {
           return Err(Error::CorruptMeta);
         }
-        // One time-ordered pass: the first unready task bounds the whole pass.
-        if !self.gc_ready(task.enqueued_ts.get()) {
+        decoded_li.push((queue_key, task));
+      }
+      let mut stamp_map = self.load_gc_stamp_map(&decoded_li, obs_ts).await?;
+      for (queue_key, task) in decoded_li {
+        let phys = task.phys_db()?;
+        let version = task.version.get();
+        let (drop_ts, just_repaired, current_queue_key) =
+          match stamp_map.remove(&(phys, version)) {
+            Some(stamp) if !stamp.is_finalized() => {
+              match self
+                .repair_gc_stamp_at(obs_ts, &queue_key, &task, &stamp)
+                .await?
+              {
+                GcRepairOutcome::Gone => continue,
+                GcRepairOutcome::Retry => {
+                  record_deny(&mut report, GcDenyReason::UnfinalisedCommitBound);
+                  continue;
+                }
+                GcRepairOutcome::Finalized {
+                  drop_ts,
+                  queue_key_updated,
+                } => {
+                  report.repaired_cnt = report.repaired_cnt.saturating_add(1);
+                  let key = if queue_key_updated {
+                    gc_key(self.tenant_id, phys, drop_ts, version)
+                  } else {
+                    queue_key
+                  };
+                  (drop_ts, true, key)
+                }
+              }
+            }
+            Some(stamp) => (
+              stamp.commit_ts.get().max(task.enqueued_ts.get()),
+              false,
+              queue_key,
+            ),
+            None => (task.enqueued_ts.get(), false, queue_key),
+          };
+        if !self.gc_ready(drop_ts) {
+          record_deny(&mut report, GcDenyReason::GraceWindow);
+          if just_repaired {
+            continue;
+          }
           break 'scan;
         }
-        if !self
-          .destroy_version(task.version.get(), task.enqueued_ts.get())
-          .await?
-        {
-          continue;
-        }
-        self.delete_task(&queue_key).await?;
-        drain.task_cnt += 1;
-        if drain.task_cnt >= max_task {
-          break 'scan;
+        match self.destroy_version_with_permit(version, drop_ts, ctx).await? {
+          GcPermit::Allow => {
+            self
+              .delete_task_and_stamp(&current_queue_key, phys, version)
+              .await?;
+            report.task_cnt = report.task_cnt.saturating_add(1);
+            if report.task_cnt >= max_task {
+              break 'scan;
+            }
+          }
+          GcPermit::Deny(reason) => {
+            record_deny(&mut report, reason);
+          }
         }
       }
       begin = next_begin;
@@ -250,7 +340,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         break;
       }
     }
-    Ok(drain)
+    Ok(report)
   }
 
   /// Reclaims expired `SYS_VALKEY_PUBSUB` registry rows.
@@ -317,23 +407,23 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     self.last_ts().saturating_sub(enqueued_ts) >= DB_MAP_LEASE_TSO
   }
 
-  /// Destroys one version interval once the resolved safe point passed its
-  /// enqueue snapshot.
-  ///
-  /// Version zero is the reserved whole-database marker written by
-  /// `FLUSHDB`/`FLUSHALL`; it destroys `[v{tid}{phys}, v{tid}{phys + 1})`,
-  /// covering the metadata rows, every version interval and the search rows in
-  /// one call. Returns `false` without destroying when the cluster safe point
-  /// still lags the enqueue snapshot, so an active reader can never observe a
-  /// half-reclaimed version.
-  async fn destroy_version(&self, version: u64, enqueued_ts: u64) -> Result<bool> {
+  /// Destroys one version interval once the unified permission check allows it.
+  async fn destroy_version_with_permit<P: GcPd>(
+    &self,
+    version: u64,
+    drop_ts: u64,
+    ctx: &GcPermitCtx<'_, P>,
+  ) -> Result<GcPermit> {
     let (version_begin, end) = if version == 0 {
       self.db_range()?
     } else {
       self.version_range(version)?
     };
-    if !self.gc_safe(&version_begin, &end, enqueued_ts).await? {
-      return Ok(false);
+    let permit = self
+      .check_destroy_permit(&version_begin, &end, drop_ts, ctx)
+      .await?;
+    if permit != GcPermit::Allow {
+      return Ok(permit);
     }
     unsafe_destroy_range(
       &self.backend,
@@ -344,64 +434,25 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       Instant::now(),
     )
     .await?;
-    Ok(true)
+    Ok(GcPermit::Allow)
   }
 
-  /// Whether every store covering `[begin, end)` resolved past `enqueued_ts`.
-  ///
-  /// The per-store resolved safe timestamp is the PD-maintained GC safe point of
-  /// the covering regions: no transaction older than it can still read the
-  /// discarded version. An unwarmed route is resolved once before the check; an
-  /// interval that still has no route is never destroyed blindly.
-  async fn gc_safe(&self, begin: &[u8], end: &[u8], enqueued_ts: u64) -> Result<bool> {
-    let mut route_li = self.backend.route(begin, end);
-    if route_li.is_empty() {
-      self.backend.warm_prefix(begin, end, 1).await?;
-      route_li = self.backend.route(begin, end);
-      if route_li.is_empty() {
-        return Ok(false);
-      }
-    }
-    let mut seen = HashSet::with_capacity(route_li.len());
-    let mut safe_ts = u64::MAX;
-    for route in route_li {
-      if !seen.insert(route.store_id) {
-        continue;
-      }
-      let ts = self
-        .backend
-        .get_store_safe_ts(
-          route.store_id,
-          &route.start,
-          &route.end,
-          TimeoutBudget::empty(),
-          Instant::now(),
-        )
-        .await?;
-      safe_ts = safe_ts.min(ts);
-    }
-    if safe_ts == u64::MAX {
-      return Ok(false);
-    }
-    // Full-TSO comparison: the safe point must resolve every transaction up to
-    // the exact enqueue stamp, not merely up to the same physical millisecond.
-    Ok(safe_ts >= enqueued_ts)
-  }
-
-  /// Destroys one whole physical database range immediately.
-  ///
-  /// The caller must have committed a rotation that no longer references
-  /// `phys`, so no concurrent writer can recreate a row inside the range. The
-  /// per-store safe point must also have passed `enqueued_ts`, otherwise the
-  /// range is left intact and [`Error::GcSafePoint`] is reported.
-  pub(crate) async fn destroy_phys_now(&self, phys: PhysDb, enqueued_ts: u64) -> Result<()> {
+  /// Destroys one whole physical database range once permitted by the unified
+  /// permission check, returning `GcPermit::Allow` or `GcPermit::Deny`.
+  pub(crate) async fn destroy_phys_now_with_permit<P: GcPd>(
+    &self,
+    phys: PhysDb,
+    drop_ts: u64,
+    ctx: &GcPermitCtx<'_, P>,
+  ) -> Result<GcPermit> {
     let begin = db_prefix(self.tenant_id, phys);
     let end = db_end(self.tenant_id, phys);
     self
       .keyspace
       .guard_user_range(self.tenant_id, phys, &begin, &end)?;
-    if !self.gc_safe(&begin, &end, enqueued_ts).await? {
-      return Err(Error::GcSafePoint);
+    let permit = self.check_destroy_permit(&begin, &end, drop_ts, ctx).await?;
+    if permit != GcPermit::Allow {
+      return Ok(permit);
     }
     unsafe_destroy_range(
       &self.backend,
@@ -412,7 +463,7 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       Instant::now(),
     )
     .await?;
-    Ok(())
+    Ok(GcPermit::Allow)
   }
 
   /// Range of one whole physical database of the bound tenant.
@@ -473,10 +524,5 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         })
         .await?,
     )
-  }
-
-  /// Deletes one completed queue task.
-  async fn delete_task(&self, queue_key: &[u8]) -> Result<()> {
-    self.commit(vec![MutationEntry::delete(queue_key)]).await
   }
 }

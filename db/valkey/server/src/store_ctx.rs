@@ -13,7 +13,7 @@ use anydb_valkey_store::{Result as StoreResult, ValkeyStore};
 
 use crate::{
   acl::AclPolicy,
-  backend::{JsonHandle, PhysKey, QueueHandle, SearchHandle, StoreKey, ValkeyBackend},
+  backend::{JsonHandle, PhysKey, QueueHandle, SearchHandle, StoreKey, ValkeyCoreBackend},
   search_hook::SearchHook,
   txn::WatchStore,
 };
@@ -24,7 +24,7 @@ use crate::{
 /// the argument bound and makes the backend handoff uniform.
 pub(crate) struct StoreCtx<'a, B: KvClient + 'static> {
   /// Storage backend of the owning worker core.
-  pub(crate) backend: &'a ValkeyBackend<B>,
+  pub(crate) backend: &'a ValkeyCoreBackend<B>,
   /// Tenant owning the accessed keys.
   pub(crate) tenant_id: TenantId,
   /// Selected logical database.
@@ -47,7 +47,7 @@ impl<'a, B: KvClient + 'static> StoreCtx<'a, B> {
   /// Binds one command to its backend, tenant, logical database and ACL policy.
   #[inline]
   pub(crate) const fn new(
-    backend: &'a ValkeyBackend<B>,
+    backend: &'a ValkeyCoreBackend<B>,
     tenant_id: TenantId,
     db_id: DatabaseId,
     policy: &'a AclPolicy,
@@ -222,7 +222,7 @@ impl<'a, B: KvClient + 'static> StoreCtx<'a, B> {
 /// queue up by and the physical scope the engine is bound to, so a rotation
 /// that moves the logical database never leaves a stale pin behind.
 pub(crate) struct BlockedGuard<'a, B: KvClient + 'static> {
-  pub(crate) backend: &'a ValkeyBackend<B>,
+  pub(crate) backend: &'a ValkeyCoreBackend<B>,
   pub(crate) logical_key: StoreKey,
   pub(crate) phys_key: PhysKey,
   /// Exact engine that took the pin, so a swapped-in engine keeps its own pin.

@@ -5,8 +5,9 @@
 //! selected-database check of the data-command gate.
 
 use anydb_base::DatabaseId;
-use anydb_kv::KvClient;
+use anydb_kv::{GcPd, KvClient};
 use anydb_valkey_proto::{SelectDb, parse_select_db};
+use anydb_valkey_store::GcPermitCtx;
 
 use crate::{
   command_store::{DB_INDEX_RANGE, arity_err, store_err, syntax_err},
@@ -47,17 +48,18 @@ fn parse_db_arg(raw: &[u8]) -> DbArg {
 }
 
 /// Executes one multi-database command or returns `false` when `name` is not one.
-pub(crate) async fn exec_db_cmd<B: KvClient + 'static>(
+pub(crate) async fn exec_db_cmd<B: KvClient + 'static, P: GcPd>(
   ctx: &StoreCtx<'_, B>,
+  pd: &P,
   name: &[u8],
   arg_li: &[Vec<u8>],
   sink: &mut ReplySink<'_>,
 ) -> Result<bool> {
   if name.eq_ignore_ascii_case(b"FLUSHDB") {
-    return cmd_flushdb(ctx, arg_li, sink).await;
+    return cmd_flushdb(ctx, pd, arg_li, sink).await;
   }
   if name.eq_ignore_ascii_case(b"FLUSHALL") {
-    return cmd_flushall(ctx, arg_li, sink).await;
+    return cmd_flushall(ctx, pd, arg_li, sink).await;
   }
   if name.eq_ignore_ascii_case(b"SWAPDB") {
     return cmd_swapdb(ctx, arg_li, sink).await;
@@ -79,8 +81,9 @@ fn flush_sync(raw: Option<&Vec<u8>>, sink: &mut ReplySink<'_>) -> Result<Option<
 }
 
 /// Serves `FLUSHDB [ASYNC | SYNC]`.
-async fn cmd_flushdb<B: KvClient + 'static>(
+async fn cmd_flushdb<B: KvClient + 'static, P: GcPd>(
   ctx: &StoreCtx<'_, B>,
+  pd: &P,
   arg_li: &[Vec<u8>],
   sink: &mut ReplySink<'_>,
 ) -> Result<bool> {
@@ -94,8 +97,14 @@ async fn cmd_flushdb<B: KvClient + 'static>(
     Ok(handle) => handle,
     Err(err) => return store_err(sink, err),
   };
+  let permit_ctx = GcPermitCtx {
+    pd: Some(pd),
+    remote_read_floor: None,
+    lock_proof: None,
+    require_proof: false,
+  };
   let result = if sync {
-    handle.flush_db_sync().await
+    handle.flush_db_sync_with_pd(&permit_ctx).await
   } else {
     handle.flush_db().await
   };
@@ -115,8 +124,9 @@ async fn cmd_flushdb<B: KvClient + 'static>(
 ///
 /// The whole tenant rotates in one transaction, so the background or
 /// synchronous destroy covers every registered database at once.
-async fn cmd_flushall<B: KvClient + 'static>(
+async fn cmd_flushall<B: KvClient + 'static, P: GcPd>(
   ctx: &StoreCtx<'_, B>,
+  pd: &P,
   arg_li: &[Vec<u8>],
   sink: &mut ReplySink<'_>,
 ) -> Result<bool> {
@@ -130,8 +140,14 @@ async fn cmd_flushall<B: KvClient + 'static>(
     Ok(handle) => handle,
     Err(err) => return store_err(sink, err),
   };
+  let permit_ctx = GcPermitCtx {
+    pd: Some(pd),
+    remote_read_floor: None,
+    lock_proof: None,
+    require_proof: false,
+  };
   let result = if sync {
-    handle.flush_all_db_sync().await.map(|_| ())
+    handle.flush_all_db_sync_with_pd(&permit_ctx).await.map(|_| ())
   } else {
     handle.flush_all_db().await.map(|_| ())
   };

@@ -7,7 +7,7 @@
 //! RESP2 array from the same call.
 
 use anydb_base::TenantId;
-use anydb_kv::KvClient;
+use anydb_kv::{GcPd, KvClient};
 use anydb_valkey_proto::{
   CmdArg, CmdArgLi, Error as ProtoError, RespVersion, put_array_len, put_bulk, put_err_msg,
   put_integer, put_null, put_push_len,
@@ -40,7 +40,7 @@ pub(crate) fn put_subscribed_error(out: &mut LocalBufMut, name: &[u8]) -> Result
   Ok(())
 }
 
-impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
+impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServer<B, W, P> {
   /// Serves one pub/sub command.
   pub(crate) async fn cmd_pubsub(
     &self,

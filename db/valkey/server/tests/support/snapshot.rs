@@ -71,8 +71,10 @@ pub fn seeded_auth(
     .expect("seeded snapshot");
   auth
 }
-use anydb_valkey_server::{ValkeyAuth, ValkeyAuthPlane, ValkeyServer, ValkeyTenantStore, sha256};
-use anydb_valkey_store::ValkeyKeyspace;
+use anydb_valkey_server::{
+  NoopWake, ValkeyAuth, ValkeyAuthPlane, ValkeyBackend, ValkeyServer, ValkeyTenantStore, sha256,
+};
+use anydb_valkey_store::{STRING_CHUNK_BYTES, ValkeyKeyspace};
 use hipstr::LocalHipStr;
 
 /// Cluster node identifier of the fixture auth plane.
@@ -86,8 +88,8 @@ pub type MockTenantStore = ValkeyTenantStore<MockTiKvClient>;
 /// Login plane bound to the simulator client.
 pub type MockAuthPlane = ValkeyAuthPlane<MockTiKvClient>;
 
-/// Server over the simulator client.
-pub type MockServer = ValkeyServer<MockTiKvClient>;
+/// Server over the simulator client and mock keyspace PD.
+pub type MockServer = ValkeyServer<MockTiKvClient, NoopWake, MockCluster>;
 
 /// Builds one mock-backed tenant control-plane store.
 #[must_use]
@@ -128,7 +130,14 @@ pub fn server_from(auth: MockAuthPlane) -> MockServer {
 #[must_use]
 pub fn server_shared(auth: Rc<MockAuthPlane>) -> MockServer {
   let (client, keyspace) = data_backend("valkey");
-  ValkeyServer::new(auth, client, keyspace)
+  let cluster = client.cluster().clone();
+  let backend = Rc::new(ValkeyBackend::new_with_pd(
+    client,
+    keyspace,
+    STRING_CHUNK_BYTES,
+    cluster,
+  ));
+  ValkeyServer::with_backend(auth, backend)
 }
 
 /// Builds a server over one auth plane, client and keyspace.
@@ -138,7 +147,14 @@ pub fn server_data(
   client: MockTiKvClient,
   keyspace: ValkeyKeyspace,
 ) -> MockServer {
-  ValkeyServer::new(Rc::new(auth), client, keyspace)
+  let cluster = client.cluster().clone();
+  let backend = Rc::new(ValkeyBackend::new_with_pd(
+    client,
+    keyspace,
+    STRING_CHUNK_BYTES,
+    cluster,
+  ));
+  ValkeyServer::with_backend(Rc::new(auth), backend)
 }
 
 /// Builds a fully initialized server over a fresh per-core auth plane.

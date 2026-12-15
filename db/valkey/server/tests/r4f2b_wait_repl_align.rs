@@ -17,7 +17,7 @@ use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_net::Shutdown;
 use anydb_valkey_proto::RespVersion;
 use anydb_valkey_server::{
-  SessionControl, ValkeyAuth, ValkeyBackend, ValkeyServer, ValkeySession, ValkeyWakeMesh,
+  NoopWake, SessionControl, ValkeyAuth, ValkeyBackend, ValkeyServer, ValkeySession, ValkeyWakeMesh,
 };
 use hio::{time::sleep, r#trait::IoDriver as _, try_current_driver, yield_now};
 use hio_buf::LocalBufMut;
@@ -30,7 +30,7 @@ use support::{
 const NODE_ID: u32 = 1;
 const CORE_ID: u32 = 0;
 
-type ServerHandle = Rc<ValkeyServer<MockTiKvClient>>;
+type ServerHandle = Rc<ValkeyServer<MockTiKvClient, NoopWake, MockCluster>>;
 
 fn auth_default_nopass() -> MockAuthPlane {
   let auth_plane = auth(&[]).with_default_tenant(TENANT);
@@ -64,8 +64,9 @@ fn build_mesh_pair(stop: &Shutdown) -> (ServerHandle, ServerHandle) {
   let mesh_b = mesh_b.with_peer_li(vec![peer_a]);
 
   let (client_a, keyspace_a) = support::snapshot::data_backend("valkey");
+  let pd_a = client_a.cluster().clone();
   let (backend_a, server_mesh_a) =
-    mesh_a.bind_runtime(ValkeyBackend::new(client_a, keyspace_a, 1_024), stop);
+    mesh_a.bind_runtime(ValkeyBackend::new_with_pd(client_a, keyspace_a, 1_024, pd_a), stop);
   let server_a = Rc::new(
     ValkeyServer::with_backend(Rc::new(auth_default_nopass()), backend_a)
       .with_core_id(0)
@@ -73,8 +74,9 @@ fn build_mesh_pair(stop: &Shutdown) -> (ServerHandle, ServerHandle) {
   );
 
   let (client_b, keyspace_b) = support::snapshot::data_backend("valkey");
+  let pd_b = client_b.cluster().clone();
   let (backend_b, server_mesh_b) =
-    mesh_b.bind_runtime(ValkeyBackend::new(client_b, keyspace_b, 1_024), stop);
+    mesh_b.bind_runtime(ValkeyBackend::new_with_pd(client_b, keyspace_b, 1_024, pd_b), stop);
   let server_b = Rc::new(
     ValkeyServer::with_backend(Rc::new(auth_default_nopass()), backend_b)
       .with_core_id(1)
@@ -84,7 +86,7 @@ fn build_mesh_pair(stop: &Shutdown) -> (ServerHandle, ServerHandle) {
 }
 
 async fn run_async(
-  server: &ValkeyServer<MockTiKvClient>,
+  server: &ValkeyServer<MockTiKvClient, NoopWake, MockCluster>,
   session: &mut ValkeySession,
   arg_li: &[&str],
 ) -> (String, SessionControl) {
@@ -102,7 +104,10 @@ async fn run_async(
 }
 
 /// Logs one session in and opens its exported stream with a fake replica.
-async fn attach_stream_async(server: &ValkeyServer<MockTiKvClient>, session: &mut ValkeySession) {
+async fn attach_stream_async(
+  server: &ValkeyServer<MockTiKvClient, NoopWake, MockCluster>,
+  session: &mut ValkeySession,
+) {
   let (out, _) = run_async(server, session, &["AUTH", "alice@acme", "secret"]).await;
   assert_eq!(out, "+OK\r\n");
   let (out, _) = run_async(server, session, &["REPLCONF", "listening-port", "6380"]).await;
@@ -193,8 +198,9 @@ async fn same_core_tls_and_plain_share_outbound_without_double_counting() {
   let mesh_b = mesh_b.with_peer_li(vec![peer_a]);
 
   let (client_a, keyspace_a) = support::snapshot::data_backend("valkey");
+  let pd_a = client_a.cluster().clone();
   let (backend_a, server_mesh_a) =
-    mesh_a.bind_runtime(ValkeyBackend::new(client_a, keyspace_a, 1_024), &stop);
+    mesh_a.bind_runtime(ValkeyBackend::new_with_pd(client_a, keyspace_a, 1_024, pd_a), &stop);
   let auth_a = Rc::new(auth_default_nopass());
   let plain_a = Rc::new(
     ValkeyServer::with_backend(Rc::clone(&auth_a), Rc::clone(&backend_a))
@@ -210,8 +216,9 @@ async fn same_core_tls_and_plain_share_outbound_without_double_counting() {
   plain_a.link_mesh(&tls_a);
 
   let (client_b, keyspace_b) = support::snapshot::data_backend("valkey");
+  let pd_b = client_b.cluster().clone();
   let (backend_b, server_mesh_b) =
-    mesh_b.bind_runtime(ValkeyBackend::new(client_b, keyspace_b, 1_024), &stop);
+    mesh_b.bind_runtime(ValkeyBackend::new_with_pd(client_b, keyspace_b, 1_024, pd_b), &stop);
   let server_b = Rc::new(
     ValkeyServer::with_backend(Rc::new(auth_default_nopass()), backend_b)
       .with_core_id(1)
@@ -273,10 +280,11 @@ fn build_shared_mesh_pair(stop: &Shutdown) -> (MockCluster, ServerHandle, Server
   let auth_rc = Rc::new(auth_plane);
 
   let (backend_a, server_mesh_a) = mesh_a.bind_runtime(
-    ValkeyBackend::new(
+    ValkeyBackend::new_with_pd(
       support::cluster::data_client(&cluster, "valkey"),
       anydb_valkey_store::ValkeyKeyspace::new(codec.id(), "valkey"),
       1_024,
+      cluster.clone(),
     ),
     stop,
   );
@@ -287,10 +295,11 @@ fn build_shared_mesh_pair(stop: &Shutdown) -> (MockCluster, ServerHandle, Server
   );
 
   let (backend_b, server_mesh_b) = mesh_b.bind_runtime(
-    ValkeyBackend::new(
+    ValkeyBackend::new_with_pd(
       support::cluster::data_client(&cluster, "valkey"),
       anydb_valkey_store::ValkeyKeyspace::new(codec.id(), "valkey"),
       1_024,
+      cluster.clone(),
     ),
     stop,
   );
@@ -302,7 +311,10 @@ fn build_shared_mesh_pair(stop: &Shutdown) -> (MockCluster, ServerHandle, Server
   (cluster, server_a, server_b)
 }
 
-async fn master_offset(server: &ValkeyServer<MockTiKvClient>, admin: &mut ValkeySession) -> u64 {
+async fn master_offset(
+  server: &ValkeyServer<MockTiKvClient, NoopWake, MockCluster>,
+  admin: &mut ValkeySession,
+) -> u64 {
   let (info, _) = run_async(server, admin, &["INFO", "replication"]).await;
   info
     .lines()

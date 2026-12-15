@@ -10,7 +10,7 @@ use core::future::Future;
 use anydb_base::{Result as BaseResult, TenantId, Tso};
 use anydb_cdc::CdcChange;
 use anydb_engine_spi::{CdcOrigin, ChangeOp};
-use anydb_kv::KvClient;
+use anydb_kv::{GcPd, KvClient};
 use anydb_net::Shutdown;
 use anydb_valkey_store::{DbSpace, PhysDb};
 use hio::{Either, select};
@@ -126,8 +126,8 @@ pub enum CdcDrainOutcome {
 /// # Errors
 ///
 /// Returns the first cross-core wake failure instead of dropping it.
-pub fn apply_cdc_batch<B: KvClient + 'static>(
-  handle_li: &[ValkeyCdcHandle<B>],
+pub fn apply_cdc_batch<B: KvClient + 'static, P: GcPd + Clone + 'static>(
+  handle_li: &[ValkeyCdcHandle<B, P>],
   batch: &CdcBatch,
 ) -> BaseResult<usize> {
   let mut applied = 0_usize;
@@ -162,9 +162,9 @@ pub fn apply_cdc_batch<B: KvClient + 'static>(
 /// # Errors
 ///
 /// Returns the first cross-core wake failure raised while applying a batch.
-pub async fn consume_cdc_row_feed<F: CdcRowFeed, B: KvClient + 'static>(
+pub async fn consume_cdc_row_feed<F: CdcRowFeed, B: KvClient + 'static, P: GcPd + Clone + 'static>(
   feed: &mut F,
-  handle_li: &[ValkeyCdcHandle<B>],
+  handle_li: &[ValkeyCdcHandle<B, P>],
   stop: &Shutdown,
   resume_ts: &mut Tso,
 ) -> BaseResult<CdcDrainOutcome> {

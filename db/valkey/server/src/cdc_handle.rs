@@ -9,7 +9,7 @@ use std::rc::Rc;
 use anydb_base::{DatabaseId, EngineKind, TenantId, tso_physical_ms};
 use anydb_catalog::{CancelAuth, CancelReason, CancelSignal, cancel_signal_prefix};
 use anydb_cdc::{CdcChange, WatchEvent, WatchKind};
-use anydb_kv::KvClient;
+use anydb_kv::{GcPd, KvClient};
 use anydb_tenant::AclDocKind;
 use anydb_valkey_lua::{FunctionRegistry, ScriptStore};
 use anydb_valkey_store::ValkeyType;
@@ -21,6 +21,7 @@ use crate::{
   backend::{TenantLuaState, TiKvClient, ValkeyBackend},
   cdc_consumer::PhysScope,
   error::Result,
+  gc::ProductionGcPd,
   meta_codec::{
     BROADCAST_NODE_ID, cdc_logical_key, client_core_id, decode_cancel_signal_tail, decode_epoch,
     decode_pubsub_value, decode_user_kill_signal_tail, pubsub_row_parts, script_epoch_key,
@@ -37,12 +38,12 @@ use crate::{
 /// shared `Rc`, so applying a change reaches the exact sessions, subscribers
 /// and waiters the listener serves.
 #[derive(Clone)]
-pub struct ValkeyCdcHandle<B: KvClient + 'static = TiKvClient> {
+pub struct ValkeyCdcHandle<B: KvClient + 'static = TiKvClient, P: GcPd + Clone + 'static = ProductionGcPd> {
   pub(crate) pubsub: Rc<RefCell<PubSubHub>>,
   pub(crate) script_epoch: Rc<RefCell<HashMap<TenantId, u64>>>,
   pub(crate) watch: Rc<RefCell<WatchStore>>,
   pub(crate) active: Rc<ActiveSessionTable>,
-  pub(crate) backend: Rc<ValkeyBackend<B>>,
+  pub(crate) backend: Rc<ValkeyBackend<B, P>>,
   pub(crate) lua: Rc<RefCell<HashMap<TenantId, TenantLuaState>>>,
   /// Consolidated ACL invalidation state shared with the listener.
   pub(crate) acl_sync: Rc<RefCell<AclSyncState>>,
@@ -54,7 +55,7 @@ pub struct ValkeyCdcHandle<B: KvClient + 'static = TiKvClient> {
   pub(crate) core_id: u32,
 }
 
-impl<B: KvClient + 'static> ValkeyCdcHandle<B> {
+impl<B: KvClient + 'static, P: GcPd + Clone + 'static> ValkeyCdcHandle<B, P> {
   /// Compute node identifier owning this handle.
   #[inline]
   #[must_use]

@@ -13,8 +13,8 @@ use anydb_base::EngineKind;
 use anydb_net::Shutdown;
 use anydb_tenant::DEFAULT_TENANT;
 use anydb_valkey_server::{
-  ActiveSessionTable, ValkeyAuth, ValkeyBackend, ValkeyBootstrapReq, ValkeyServerMesh,
-  ValkeyTenantStore, ValkeyWakeMesh, bootstrap_default_valkey,
+  ActiveSessionTable, ProductionGcPd, ValkeyAuth, ValkeyBackend, ValkeyBootstrapReq,
+  ValkeyServerMesh, ValkeyTenantStore, ValkeyWakeMesh, bootstrap_default_valkey,
 };
 
 use super::{
@@ -89,11 +89,13 @@ pub(super) async fn shared_valkey_runtime(
   // mesh driven by its real event-loop wake handle, so producers on sibling
   // cores reach blocked waiters, `WAIT` barriers and subscribers without
   // polling or waiting on the CDC resolved-timestamp cadence.
-  let backend = ValkeyBackend::from_parts(
+  let pd = ProductionGcPd::attached(plane_set.data.client.transport().pd());
+  let backend = ValkeyBackend::from_parts_with_pd(
     plane_set.data.client.clone(),
     plane_set.data.keyspace_id,
     &plane_set.data.prefix,
     cfg.valkey.inline_value_max_byte,
+    pd,
   )
   .with_max_databases(cfg.valkey.max_databases);
   let (backend, server_mesh) = match wake_mesh {

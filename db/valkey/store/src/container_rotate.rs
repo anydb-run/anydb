@@ -3,13 +3,15 @@
 use core::slice;
 
 use anydb_base::{DatabaseId, TimeoutBudget, cas_backoff_wait};
-use anydb_kv::{KvClient, KvError, MutationEntry, TiKvTxn};
+use anydb_kv::{GcPd, KvClient, KvError, MutationEntry, TiKvTxn};
 
 use crate::{
   DbMapEntry, Error, Result, ValkeyStore, db_dir_decode, db_dir_encode, db_dir_key, db_map_decode,
   db_map_encode, db_map_key, db_map_tenant_range, decode_meta,
+  gc_permit::{GcPermit, GcPermitCtx, UnattachedGcPd},
+  gc_stamp::ensure_sync_stamp_finalised,
   hash_meta::hash_all_expired,
-  key::{SYS_VALKEY_DB_MAP, gc_key, meta_db_end, meta_db_prefix},
+  key::{SYS_VALKEY_DB_MAP, meta_db_end, meta_db_prefix},
   phys_db::PhysDb,
   store::{View, is_expired},
   system_key::{DB_MAP_VALUE_LEN, parse_db_map_key},
@@ -52,8 +54,8 @@ const DB_MAP_SCAN_PAGE: u32 = 256;
 
 /// Outcome of one map rotation commit, keeping conflicts retryable.
 pub(crate) enum RotationCommit {
-  /// The transaction committed.
-  Done,
+  /// The transaction committed, carrying the durable GC stamp TSO when finalised.
+  Done(Option<u64>),
   /// A concurrent writer won; the whole rotation may be retried.
   Retry,
   /// The transaction failed and must be reported.
@@ -91,20 +93,25 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
     self.rotate_db().await.map(|_| ())
   }
 
-  /// `FLUSHDB SYNC`: rotates and waits for the old range to be destroyed.
-  ///
-  /// The synchronous form destroys the retired range immediately only when the
-  /// grace window and cluster safe point already passed it. Otherwise the
-  /// queued GC task stays behind and the background drain finishes the job, so
-  /// the command never sleeps in the foreground.
+  /// `FLUSHDB SYNC`: rotates and destroys the old range when permitted by the
+  /// standalone unattached permission check.
   pub async fn flush_db_sync(&self) -> Result<()> {
+    self
+      .flush_db_sync_with_pd(&GcPermitCtx::<UnattachedGcPd>::unattached())
+      .await
+  }
+
+  /// `FLUSHDB SYNC` gated by the unified synchronous/asynchronous permission check.
+  pub async fn flush_db_sync_with_pd<P: GcPd>(&self, ctx: &GcPermitCtx<'_, P>) -> Result<()> {
     let rotation = self.rotate_db().await?;
     let enqueued_ts = rotation.enqueued_ts;
-    if self.destroy_rotated(rotation.old, enqueued_ts).await? {
-      // The queued task is named by the same enqueue stamp the rotation
-      // recorded, so the delete addresses exactly one row.
-      let task_key = gc_key(self.tenant_id, rotation.old, enqueued_ts, 0);
-      self.commit(vec![MutationEntry::delete(&task_key)]).await?;
+    if self
+      .destroy_rotated_with_permit(rotation.old, enqueued_ts, ctx)
+      .await?
+    {
+      self
+        .delete_rotation_task_li(&[(rotation.old, enqueued_ts)])
+        .await?;
     }
     Ok(())
   }
@@ -166,7 +173,12 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         .map(|(logical_db_id, _)| DatabaseId::new(*logical_db_id))
         .collect();
       match self.commit_rotation(txn, mutation_li, &rotated_db_li).await {
-        RotationCommit::Done => {
+        RotationCommit::Done(final_ts) => {
+          if let Some(commit_ts) = final_ts {
+            for rotation in &mut rotation_li {
+              rotation.enqueued_ts = commit_ts;
+            }
+          }
           self.apply_rotation(&row_li, &rotation_li);
           return Ok(rotation_li);
         }
@@ -181,48 +193,49 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   }
 
   /// `FLUSHALL SYNC`: rotates every registered database and destroys every old
-  /// range that is already outside the grace window.
-  ///
-  /// Every retired range of one attempt shares the enqueue stamp that attempt
-  /// captured, so the safety window is observed once per stamp and the task
-  /// removals are merged into one batch commit instead of one round trip per
-  /// database. The delete names each task by the exact stamp the rotation
-  /// recorded, exactly like [`Self::flush_db_sync`].
+  /// range that passes the standalone unattached permission check.
   pub async fn flush_all_db_sync(&self) -> Result<Vec<DbRotation>> {
+    self
+      .flush_all_db_sync_with_pd(&GcPermitCtx::<UnattachedGcPd>::unattached())
+      .await
+  }
+
+  /// `FLUSHALL SYNC` gated by the unified synchronous/asynchronous permission check.
+  pub async fn flush_all_db_sync_with_pd<P: GcPd>(
+    &self,
+    ctx: &GcPermitCtx<'_, P>,
+  ) -> Result<Vec<DbRotation>> {
     let rotation_li = self.flush_all_db().await?;
-    let mut task_key_li = Vec::with_capacity(rotation_li.len());
+    let mut retired_li = Vec::with_capacity(rotation_li.len());
     for rotation in &rotation_li {
       if self
-        .destroy_rotated(rotation.old, rotation.enqueued_ts)
+        .destroy_rotated_with_permit(rotation.old, rotation.enqueued_ts, ctx)
         .await?
       {
-        task_key_li.push(MutationEntry::delete(&gc_key(
-          self.tenant_id,
-          rotation.old,
-          rotation.enqueued_ts,
-          0,
-        )));
+        retired_li.push((rotation.old, rotation.enqueued_ts));
       }
     }
-    if !task_key_li.is_empty() {
-      self.commit(task_key_li).await?;
-    }
+    self.delete_rotation_task_li(&retired_li).await?;
     Ok(rotation_li)
   }
 
-  /// Destroys one retired range when the safe point already passed it.
-  ///
-  /// The grace window is only an earliest execution time owned by the
-  /// background `SYS_VALKEY_GC` queue, so a foreground `SYNC` flush never
-  /// sleeps: when the range is not ready yet the queued task stays behind for
-  /// the drain instead of blocking the command.
-  async fn destroy_rotated(&self, old: PhysDb, enqueued_ts: u64) -> Result<bool> {
-    if !self.gc_ready(enqueued_ts) {
+  /// Destroys one retired range when its commit bound is persisted and the
+  /// unified permission check allows it; otherwise keeps the task queued.
+  async fn destroy_rotated_with_permit<P: GcPd>(
+    &self,
+    old: PhysDb,
+    enqueued_ts: u64,
+    ctx: &GcPermitCtx<'_, P>,
+  ) -> Result<bool> {
+    let Some(drop_ts) = ensure_sync_stamp_finalised(self, old, enqueued_ts).await? else {
+      return Ok(false);
+    };
+    if !self.gc_ready(drop_ts) {
       return Ok(false);
     }
-    match self.destroy_phys_now(old, enqueued_ts).await {
-      Ok(()) => Ok(true),
-      Err(Error::GcSafePoint) => Ok(false),
+    match self.destroy_phys_now_with_permit(old, drop_ts, ctx).await {
+      Ok(GcPermit::Allow) => Ok(true),
+      Ok(GcPermit::Deny(_)) | Err(Error::GcSafePoint) => Ok(false),
       Err(err) => Err(err),
     }
   }
@@ -296,13 +309,13 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
       let enqueued_ts = self.gc_enqueue_ts();
       self.push_gc_task_db(entry.phys, 0, enqueued_ts, &mut mutation_li)?;
       match self.commit_rotation(txn, mutation_li, &[self.db_id]).await {
-        RotationCommit::Done => {
+        RotationCommit::Done(final_ts) => {
           self.phys_db.set(new_phys);
           self.db_epoch.set(next.db_epoch);
           return Ok(DbRotation {
             old: entry.phys,
             new: new_phys,
-            enqueued_ts,
+            enqueued_ts: final_ts.unwrap_or(enqueued_ts),
           });
         }
         RotationCommit::Retry if attempt + 1 < DB_MAP_CAS_RETRY => {
@@ -358,12 +371,16 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
   pub(crate) async fn commit_rotation(
     &self,
     mut txn: TiKvTxn<B>,
-    mutation_li: Vec<MutationEntry>,
+    mut mutation_li: Vec<MutationEntry>,
     write_db_li: &[DatabaseId],
   ) -> RotationCommit {
     if let Err(err) = self.validate_mutation_li(&mutation_li) {
       return RotationCommit::Fatal(err);
     }
+    let staged_li = match self.prepare_gc_stamps(txn.start_ts(), &mut mutation_li) {
+      Ok(staged_li) => staged_li,
+      Err(err) => return RotationCommit::Fatal(err),
+    };
     let Some(primary) = mutation_li.first().map(|entry| entry.key.clone()) else {
       return RotationCommit::Fatal(Error::CorruptMeta);
     };
@@ -379,7 +396,10 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         for &db_id in write_db_li {
           record_write_commit(self.tenant_id, db_id, outcome.commit_ts);
         }
-        RotationCommit::Done
+        let finalised = self
+          .finalise_gc_commit_li(&staged_li, outcome.commit_ts)
+          .await;
+        RotationCommit::Done(finalised.then_some(outcome.commit_ts))
       }
       Err(err) => rotation_kv_commit(err),
     }

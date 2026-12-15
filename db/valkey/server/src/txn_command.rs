@@ -9,7 +9,7 @@
 use core::mem::take;
 
 use anydb_base::{DatabaseId, TenantId};
-use anydb_kv::KvClient;
+use anydb_kv::{GcPd, KvClient};
 use anydb_valkey_proto::{
   CmdArg, CmdArgLi, CoreCmd, Error as ProtoError, RespVersion, SelectDb, put_array_len,
   put_err_code, put_err_msg, put_null, put_ok, put_queued, put_simple,
@@ -34,7 +34,7 @@ const MULTI_QUEUE_MAX_CMD: usize = 1_024;
 /// Hard bound on argument bytes one `MULTI` transaction may queue.
 const MULTI_QUEUE_MAX_BYTE: usize = 16 * 1024 * 1024;
 
-impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
+impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServer<B, W, P> {
   /// Rejects or queues one command received inside `MULTI`.
   pub(crate) fn cmd_queue(
     &self,

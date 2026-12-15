@@ -550,9 +550,9 @@ impl<B: KvClient + 'static> ValkeyStore<B> {
         Err(Error::Kv(err)) if err.is_retryable() => continue,
         Err(_) => return,
       };
-      let now = self.now_ms(&View::Txn(&txn));
+      let start_ts = txn.start_ts();
       let mut li = Vec::new();
-      if self.push_gc_task(version, now, &mut li).is_err() {
+      if self.push_gc_task(version, start_ts, &mut li).is_err() {
         return;
       }
       match self.finish_txn(txn, li).await {

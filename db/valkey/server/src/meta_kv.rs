@@ -8,7 +8,7 @@ use anydb_base::{
   tso_physical_ms,
 };
 use anydb_catalog::{CancelAuth, CancelReason, CancelSignal, cancel_signal_prefix};
-use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode, ScanReq, TiKvTxn, TxnCfg};
+use anydb_kv::{GcPd, GetReq, KvClient, KvError, MutationEntry, ReadMode, ScanReq, TiKvTxn, TxnCfg};
 use anydb_valkey_store::{
   Error as StoreError, PhysDb, Result as StoreResult, SYS_VALKEY_GC, SYS_VALKEY_GC_END,
   gc_queue_end, parse_gc_key,
@@ -17,7 +17,7 @@ use hio::r#trait::RemoteWake;
 use ihash::{HashSet, HashSetExt};
 
 use crate::{
-  backend::ValkeyBackend,
+  backend::ValkeyCoreBackend,
   error::{Error, Result},
   meta_codec::{
     BROADCAST_NODE_ID, cancel_signal_row_key, client_core_id, db_map_logical_id, db_map_range,
@@ -217,7 +217,7 @@ async fn txn_scan_prefix<B: KvClient + 'static>(
   Ok(out)
 }
 
-impl<B: KvClient + 'static> ValkeyBackend<B> {
+impl<B: KvClient + 'static> ValkeyCoreBackend<B> {
   /// Scans every raw row of one tenant table if `remote_epoch != local_epoch`.
   ///
   /// The caller owns the entry-prefix layout and strips the name from each raw
@@ -482,7 +482,7 @@ impl<B: KvClient + 'static> ValkeyBackend<B> {
   }
 }
 
-impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
+impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServer<B, W, P> {
   /// Consumes every catalog cancel signal addressed to this node and reclaims
   /// the rows.
   ///

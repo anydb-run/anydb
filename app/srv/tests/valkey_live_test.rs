@@ -174,11 +174,12 @@ mod billing {
     let raw_id = cluster.add_keyspace("valkey").id.unwrap_or(1).max(1);
     let keyspace_id = KeyspaceId::new(raw_id.min(0x00FF_FFFF)).expect("keyspace id");
     let auth = seeded_auth(&cluster, keyspace_id);
-    let backend = Rc::new(ValkeyBackend::from_parts(
+    let backend = Rc::new(ValkeyBackend::from_parts_with_pd(
       MockTiKvClient::new(cluster.clone(), KeyspaceCodec::new(keyspace_id, "valkey")),
       keyspace_id,
       "valkey",
       1_024,
+      cluster.clone(),
     ));
     let (usage, receiver) = channel_pair(8);
     let mut collector = receiver.into_collector(1, 0);
@@ -241,11 +242,12 @@ mod billing {
     let raw_id = cluster.add_keyspace("valkey").id.unwrap_or(1).max(1);
     let keyspace_id = KeyspaceId::new(raw_id.min(0x00FF_FFFF)).expect("keyspace id");
     let auth = seeded_auth(&cluster, keyspace_id);
-    let backend = Rc::new(ValkeyBackend::from_parts(
+    let backend = Rc::new(ValkeyBackend::from_parts_with_pd(
       MockTiKvClient::new(cluster.clone(), KeyspaceCodec::new(keyspace_id, "valkey")),
       keyspace_id,
       "valkey",
       1_024,
+      cluster.clone(),
     ));
     let runtime = Runtime::new().expect("hio runtime");
     runtime.block_on(async move {

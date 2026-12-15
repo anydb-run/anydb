@@ -31,10 +31,11 @@ fn auth_default_nopass() -> MockAuthPlane {
 
 fn server_with_max(max_databases: u64) -> MockServer {
   let cluster = MockCluster::new();
-  let keyspace_id = KeyspaceId::new(1).expect("ks");
-  let client = MockTiKvClient::new(cluster, KeyspaceCodec::new(keyspace_id, "valkey"));
+  let raw = cluster.add_keyspace("valkey").id.unwrap_or(1).max(1);
+  let keyspace_id = KeyspaceId::new(raw.min(0x00FF_FFFF)).expect("ks");
+  let client = MockTiKvClient::new(cluster.clone(), KeyspaceCodec::new(keyspace_id, "valkey"));
   let backend = Rc::new(
-    ValkeyBackend::from_parts(client, keyspace_id, "valkey", 1_024)
+    ValkeyBackend::from_parts_with_pd(client, keyspace_id, "valkey", 1_024, cluster)
       .with_max_databases(max_databases),
   );
   let auth = Rc::new(auth_default_nopass());
@@ -43,7 +44,8 @@ fn server_with_max(max_databases: u64) -> MockServer {
 
 fn mock_server() -> MockServer {
   let cluster = MockCluster::new();
-  let keyspace_id = KeyspaceId::new(1).expect("ks");
+  let raw = cluster.add_keyspace("valkey").id.unwrap_or(1).max(1);
+  let keyspace_id = KeyspaceId::new(raw.min(0x00FF_FFFF)).expect("ks");
   let client = MockTiKvClient::new(cluster, KeyspaceCodec::new(keyspace_id, "valkey"));
   let keyspace = ValkeyKeyspace::new(keyspace_id, "valkey");
   support::snapshot::server_data(auth_default_nopass(), client, keyspace)

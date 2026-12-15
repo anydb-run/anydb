@@ -15,7 +15,7 @@ use std::{
 
 use anydb_base::{TenantId, Tso};
 use anydb_cdc::{WatchEvent, WatchKind, WatchPayload};
-use anydb_kv_mock::MockCluster;
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_net::{CoreServer, ListenerCfg, NetListener, Shutdown};
 use anydb_valkey_proto::{Error as RespError, RespDecoder};
 use anydb_valkey_server::{ActiveSessionTable, ValkeyCdcHandle, core_cfg};
@@ -79,7 +79,7 @@ fn spawn_peer(
 ) -> (
   SocketAddr,
   Shutdown,
-  ValkeyCdcHandle<anydb_kv_mock::MockTiKvClient>,
+  ValkeyCdcHandle<MockTiKvClient, MockCluster>,
 ) {
   let core = current_net_core();
   let listener = NetListener::bind_tcp(core, (Ipv4Addr::LOCALHOST, 0), ListenerCfg::default())

@@ -11,6 +11,7 @@ use core::cell::RefCell;
 use std::{collections::VecDeque, rc::Rc};
 
 use anydb_base::TenantId;
+use anydb_kv::{GcPd, KvClient};
 use anydb_valkey_proto::{CmdArg, CmdFlags, command_spec, command_spec_sub, put_ok, put_simple};
 use hio::r#trait::RemoteWake;
 use hio_buf::LocalBufMut;
@@ -174,7 +175,7 @@ impl MonitorHub {
   }
 }
 
-impl<B: anydb_kv::KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
+impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServer<B, W, P> {
   /// Serves `MONITOR`.
   pub(crate) fn cmd_monitor(
     &self,

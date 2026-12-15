@@ -19,7 +19,7 @@ use std::{cell::RefCell, rc::Rc};
 
 use anydb_base::{TenantId, glob_match};
 use anydb_cdc::{CdcChange, WatchEvent, WatchKind};
-use anydb_kv::KvClient;
+use anydb_kv::{GcPd, KvClient};
 use anydb_valkey_queue::NoopWake;
 use hio::{select, r#trait::RemoteWake};
 use hio_buf::LocalBufMut;
@@ -370,7 +370,9 @@ fn matching_name_li(
     .collect()
 }
 
-impl<B: KvClient + 'static, W: RemoteWake + Clone> ValkeyServer<B, W> {
+impl<B: KvClient + 'static, W: RemoteWake + Clone, P: GcPd + Clone + 'static>
+  ValkeyServer<B, W, P>
+{
   /// Thread-safe producer handle of this core's mesh inbox.
   ///
   /// A topology launcher hands the handle to every sibling core before the
@@ -382,7 +384,7 @@ impl<B: KvClient + 'static, W: RemoteWake + Clone> ValkeyServer<B, W> {
   }
 }
 
-impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
+impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServer<B, W, P> {
   /// Registers one remote worker core as a target of published messages.
   ///
   /// The handle owns its queue sender and stays valid for the process
@@ -563,7 +565,7 @@ impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
   ///
   /// The handle clones only shared `Rc` state, so a daemon CDC consumer can
   /// keep it while the listener owns the server itself.
-  pub fn cdc_handle(&self) -> ValkeyCdcHandle<B> {
+  pub fn cdc_handle(&self) -> ValkeyCdcHandle<B, P> {
     ValkeyCdcHandle {
       pubsub: Rc::clone(&self.pubsub),
       script_epoch: Rc::clone(&self.script_epoch),

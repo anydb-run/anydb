@@ -11,6 +11,7 @@
 mod acl;
 mod auth;
 mod backend;
+mod backend_core;
 mod bootstrap;
 mod cdc_consumer;
 mod cdc_handle;
@@ -43,7 +44,9 @@ mod command_zset_more;
 mod db_command;
 mod error;
 mod function_restore;
+mod gc;
 mod idle;
+mod json_store;
 mod key_meta;
 mod login_reply;
 mod lua_reply;
@@ -75,6 +78,7 @@ mod wire;
 #[doc(hidden)]
 pub use acl::HostMatcher;
 pub use acl::{ACL_FLAG_ALLOW, ACL_FLAG_DB, AclPolicy};
+pub use anydb_valkey_queue::NoopWake;
 pub use auth::{
   AclUserRecord, ValkeyAclUser, ValkeyAuth, ValkeyAuthPlane, ValkeyTenantStore, constant_time_eq,
   sha256,
@@ -88,6 +92,7 @@ pub use cdc_consumer::{
 pub use cdc_handle::ValkeyCdcHandle;
 pub use command::SessionControl;
 pub use error::{Error, Result};
+pub use gc::{ProductionGcPd, ValkeyGcReport, ValkeyReadBarrier};
 pub use idle::{ValkeyConn, ValkeyIdle};
 pub use module::{LISTEN_PORT, ValkeyModule};
 pub use pubsub_hub::{MeshEvent, MeshPub, ReplProg};

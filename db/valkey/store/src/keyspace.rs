@@ -14,6 +14,7 @@ use zerocopy::{FromBytes, IntoBytes, byteorder::big_endian::U64};
 
 use crate::{
   Error, Result,
+  gc_stamp::{SYS_VALKEY_DROP_TS, SYS_VALKEY_DROP_TS_END},
   key::{
     ByteRange, KEYSPACE_HEAD_LEN, KeyspaceHead, SYS_VALKEY_DB_DIR, SYS_VALKEY_DB_DIR_END,
     SYS_VALKEY_DB_MAP, SYS_VALKEY_DB_MAP_END, SYS_VALKEY_FUNC, SYS_VALKEY_FUNC_END, SYS_VALKEY_GC,
@@ -32,6 +33,7 @@ type SystemRange = (&'static [u8], &'static [u8]);
 fn system_prefix_of(logical: &[u8]) -> Option<SystemRange> {
   let pair_li = [
     (SYS_VALKEY_GC, SYS_VALKEY_GC_END),
+    (SYS_VALKEY_DROP_TS, SYS_VALKEY_DROP_TS_END),
     (SYS_VALKEY_SCRIPT, SYS_VALKEY_SCRIPT_END),
     (SYS_VALKEY_FUNC, SYS_VALKEY_FUNC_END),
     (SYS_VALKEY_PUBSUB, SYS_VALKEY_PUBSUB_END),
@@ -131,7 +133,7 @@ impl ValkeyKeyspace {
     self.validate_tenant(tenant_id)?;
     let (prefix, end) = system_prefix_of(logical).ok_or(Error::Namespace)?;
     let raw = logical.get(prefix.len()..).ok_or(Error::Namespace)?;
-    let owner = (if prefix == SYS_VALKEY_GC {
+    let owner = (if prefix == SYS_VALKEY_GC || prefix == SYS_VALKEY_DROP_TS {
       TenantDbHead::ref_from_prefix(raw)
         .map(|(head, _)| head.tenant_id.get())
         .ok()

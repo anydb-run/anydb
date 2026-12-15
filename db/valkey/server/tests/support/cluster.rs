@@ -6,8 +6,8 @@ use anydb_base::KeyspaceId;
 use anydb_kv::KeyspaceCodec;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_tenant::TiKvTenantStore;
-use anydb_valkey_server::{ValkeyAuthPlane, ValkeyServer, ValkeyTenantStore};
-use anydb_valkey_store::ValkeyKeyspace;
+use anydb_valkey_server::{NoopWake, ValkeyAuthPlane, ValkeyBackend, ValkeyServer, ValkeyTenantStore};
+use anydb_valkey_store::{STRING_CHUNK_BYTES, ValkeyKeyspace};
 
 /// Keyspace name every shared fixture adds to its fresh cluster.
 const KEYSPACE_NAME: &str = "valkey";
@@ -53,13 +53,15 @@ pub fn attach(
   cluster: &MockCluster,
   auth: Rc<ValkeyAuthPlane<MockTiKvClient>>,
   prefix: &str,
-) -> ValkeyServer<MockTiKvClient> {
-  ValkeyServer::new(
-    auth,
+) -> ValkeyServer<MockTiKvClient, NoopWake, MockCluster> {
+  let backend = Rc::new(ValkeyBackend::new_with_pd(
     MockTiKvClient::new(
       cluster.clone(),
       KeyspaceCodec::new(keyspace_id(cluster), prefix),
     ),
     ValkeyKeyspace::new(keyspace_id(cluster), prefix),
-  )
+    STRING_CHUNK_BYTES,
+    cluster.clone(),
+  ));
+  ValkeyServer::with_backend(auth, backend)
 }

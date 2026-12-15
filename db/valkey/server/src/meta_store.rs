@@ -5,7 +5,7 @@ use std::{rc::Rc, time::Instant};
 
 use anydb_base::{Error as BaseError, TenantId, TimeoutBudget, cas_backoff_wait, now_ms};
 use anydb_engine_spi::EngineLoginReq;
-use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode, TiKvTxn, TxnCfg, TxnMode};
+use anydb_kv::{GcPd, GetReq, KvClient, KvError, MutationEntry, ReadMode, TiKvTxn, TxnCfg, TxnMode};
 use anydb_valkey_lua::{Error as LuaError, FunctionRegistry, LuaVm, ScriptStore};
 use anydb_valkey_store::SHA1_LEN;
 use hio::{sync::AbortToken, r#trait::RemoteWake};
@@ -41,7 +41,7 @@ pub(crate) struct AuthRefreshCtx<'a> {
   pub(crate) tenant_name: &'a str,
 }
 
-impl<B: KvClient + 'static, W: RemoteWake> ValkeyServer<B, W> {
+impl<B: KvClient + 'static, W: RemoteWake, P: GcPd + Clone + 'static> ValkeyServer<B, W, P> {
   /// Synchronizes `tenant_id`'s local [`FunctionRegistry`] from KV if its epoch changed.
   ///
   /// # Errors

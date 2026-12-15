@@ -10,13 +10,11 @@ use anydb_valkey_store::ValkeyKeyspace;
 
 use crate::error::{Error, Result};
 
-/// In-process PD 9 barrier registry of one worker core.
+/// Test-only in-process PD 9 barrier mock.
 ///
-/// A full resync pins its snapshot watermark here for the lifetime of the RDB
-/// transfer, so the same core's GC drain observes the barrier and never
-/// destroys a version the streaming replica still reads. The registration
-/// identifier is the PD namespace, so a deployment that later installs the
-/// same barrier on real PD keeps one naming scheme.
+/// Production code uses the real keyspace PD (`PdClient` / `GcPd`); this mock
+/// exists solely for isolated unit tests that have no cluster control plane.
+#[doc(hidden)]
 #[derive(Debug, Clone, Default)]
 pub struct LocalBarrierPd {
   state: Rc<RefCell<LocalBarrierState>>,
@@ -178,7 +176,7 @@ impl SnapshotBarrier {
     })
   }
 
-  /// Installs the barrier at the snapshot watermark on PD.
+  /// Installs the barrier at the snapshot watermark on PD with default TTL.
   ///
   /// Returns the timestamp PD recorded for the barrier.
   ///
@@ -192,6 +190,44 @@ impl SnapshotBarrier {
     let armed = self.registration.arm_default(pd, self.pinned_ts).await?;
     self.state = BarrierState::Pinned;
     Ok(armed)
+  }
+
+  /// Installs the barrier at the snapshot watermark on PD with an explicit TTL.
+  ///
+  /// # Errors
+  ///
+  /// Rejects a second install of the same barrier and forwards a PD failure.
+  pub async fn pin_pd_with_ttl<P: GcPd>(&mut self, pd: &P, ttl_s: i64) -> Result<Tso> {
+    if self.state != BarrierState::Idle {
+      return Err(Error::Barrier("snapshot barrier is already armed"));
+    }
+    let armed = self.registration.arm(pd, self.pinned_ts, ttl_s).await?;
+    self.state = BarrierState::Pinned;
+    Ok(armed)
+  }
+
+  /// Renews the active PD barrier lease at its current watermark with `ttl_s`.
+  ///
+  /// # Errors
+  ///
+  /// Rejects an unarmed barrier and forwards a PD renewal failure.
+  pub async fn renew_pd_with_ttl<P: GcPd>(&mut self, pd: &P, ttl_s: i64) -> Result<Tso> {
+    if self.state != BarrierState::Pinned {
+      return Err(Error::Barrier("snapshot barrier is not armed"));
+    }
+    self.registration.arm(pd, self.pinned_ts, ttl_s).await.map_err(Error::from)
+  }
+
+  /// Renews the active PD barrier lease with the default TTL.
+  ///
+  /// # Errors
+  ///
+  /// Rejects an unarmed barrier and forwards a PD renewal failure.
+  pub async fn renew_pd<P: GcPd>(&mut self, pd: &P) -> Result<Tso> {
+    if self.state != BarrierState::Pinned {
+      return Err(Error::Barrier("snapshot barrier is not armed"));
+    }
+    self.registration.arm_default(pd, self.pinned_ts).await.map_err(Error::from)
   }
 
   /// Raises the protected watermark on PD while the snapshot still trails.
