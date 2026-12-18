@@ -22,7 +22,7 @@ use anydb_base::{
   EngineKind, LeaseOwnerId, NodeId, OrgId, PrefixRange, RoleId, TimeoutBudget, Tso,
   cas_backoff_wait, next_key, tso_physical_ms,
 };
-use anydb_catalog::{NodeLease, commit_mutation_li_at, is_cas_conflict, node_lease_key};
+use anydb_catalog::{commit_mutation_li_at, is_cas_conflict};
 use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
 pub use directory::{DB_RESOURCE_PAGE_MAX, DbRename};
@@ -42,7 +42,7 @@ use crate::{
     user_org_prefix,
   },
   lookup::OrgLoader,
-  model::{ConnLeaseSlice, OrgMetaRow, OrgRole, OrgSnapshot, UserRecord},
+  model::{ConnLeaseSlice, EngineAllocation, OrgMetaRow, OrgRole, OrgSnapshot, UserRecord},
 };
 
 /// Metrics label of every internal org-control-plane request.
@@ -54,6 +54,79 @@ const SCAN_LIMIT: u32 = 512;
 
 /// Rows read by one identity-closure ACL scan round trip.
 const IDENTITY_SCAN_LIMIT: u32 = 128;
+/// Byte length of one scope fence row: generation followed by the scope cap.
+const FENCE_ROW_LEN: usize = 16;
+/// Fence cap sentinel recording an unlimited scope.
+const FENCE_CAP_UNLIMITED: u64 = u64::MAX;
+
+/// Shared scope fence serializing reservations and renewals.
+///
+/// The generation is bumped by every writer that changes any slice of the
+/// scope, so a concurrent reservation and renewal conflict on this row instead
+/// of overwriting each other's capacity computation. The cap remembers the
+/// last cluster cap applied to the scope, which is the only cap source for a
+/// database layer that has no persisted control-plane row.
+#[derive(Debug, Clone, Copy)]
+struct FenceRow {
+  /// Monotonic write generation.
+  generation: u64,
+  /// Last cap applied to the scope; `None` means the scope was unlimited.
+  cap: Option<u32>,
+}
+
+impl FenceRow {
+  /// Decodes one durable fence row.
+  fn decode(raw: &[u8]) -> Result<Self> {
+    let raw: [u8; FENCE_ROW_LEN] = raw.try_into().map_err(|_| Error::CorruptValue)?;
+    let generation = u64::from_be_bytes(
+      raw[..8]
+        .try_into()
+        .map_err(|_| Error::CorruptValue)?,
+    );
+    let cap_raw = u64::from_be_bytes(
+      raw[8..]
+        .try_into()
+        .map_err(|_| Error::CorruptValue)?,
+    );
+    let cap = match cap_raw {
+      FENCE_CAP_UNLIMITED => None,
+      value if value <= u64::from(u32::MAX) => Some(value as u32),
+      _ => return Err(Error::CorruptValue),
+    };
+    Ok(Self { generation, cap })
+  }
+
+  /// Encodes one durable fence row.
+  fn encode(&self) -> [u8; FENCE_ROW_LEN] {
+    let mut out = [0_u8; FENCE_ROW_LEN];
+    out[..8].copy_from_slice(&self.generation.to_be_bytes());
+    let cap_raw = self.cap.map_or(FENCE_CAP_UNLIMITED, u64::from);
+    out[8..].copy_from_slice(&cap_raw.to_be_bytes());
+    out
+  }
+}
+
+/// Effective cluster cap of one quota scope resolved from the control plane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScopeCap {
+  /// The control plane bounds the scope at a finite count.
+  Capped(u32),
+  /// The control plane leaves the scope unlimited.
+  Unlimited,
+  /// The control plane cannot supply this layer; use the fence-recorded cap.
+  Unknown,
+}
+
+impl ScopeCap {
+  /// Maps a persisted zero-means-unlimited cap onto [`ScopeCap`].
+  fn of_limit(limit: u32) -> Self {
+    if limit == 0 {
+      Self::Unlimited
+    } else {
+      Self::Capped(limit)
+    }
+  }
+}
 
 /// One connection-quota reservation request.
 #[derive(Debug, Clone, Copy)]
@@ -236,6 +309,70 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
       )
       .await?,
     )
+  }
+
+  /// Resolves the current cluster cap of one quota scope at `ts`.
+  ///
+  /// The org row owns the org layer, the engine allocation row owns the engine
+  /// layer and the role row owns the role layer. A database cap is a login
+  /// policy that is never persisted in the control plane, and a raw node test
+  /// may omit the org rows altogether, so both report [`ScopeCap::Unknown`] and
+  /// renewal falls back to the fence-recorded cap.
+  async fn scope_cap_at(
+    &self,
+    scope: ConnLeaseScope,
+    ts: u64,
+    budget: TimeoutBudget,
+  ) -> Result<ScopeCap> {
+    if matches!(scope, ConnLeaseScope::Database { .. }) {
+      return Ok(ScopeCap::Unknown);
+    }
+    let org_id = scope.org_id();
+    let Some(org_raw) = self.get_one(&org_key(org_id), ts, budget).await? else {
+      return Ok(ScopeCap::Unknown);
+    };
+    let meta_row = OrgMetaRow::decode(&org_raw)?;
+    if meta_row.meta.org_id != org_id {
+      return Err(Error::CorruptKey);
+    }
+    match scope {
+      ConnLeaseScope::Org { .. } => Ok(ScopeCap::of_limit(meta_row.meta.max_conn)),
+      ConnLeaseScope::Engine { engine, .. } => {
+        let Some(raw) = self
+          .get_one(&engine_alloc_key(org_id, engine), ts, budget)
+          .await?
+        else {
+          return Ok(ScopeCap::Unknown);
+        };
+        let allocation = EngineAllocation::decode(&raw)?;
+        if allocation.org_id != org_id || allocation.engine != engine {
+          return Err(Error::CorruptKey);
+        }
+        Ok(ScopeCap::of_limit(allocation.max_conn))
+      }
+      ConnLeaseScope::Role {
+        engine, role_id, ..
+      } => {
+        let Some(raw) = self
+          .get_one(&org_role_key(org_id, engine, role_id), ts, budget)
+          .await?
+        else {
+          return Ok(ScopeCap::Unknown);
+        };
+        let role = OrgRole::decode(&raw)?;
+        if role.org_id != org_id || role.engine != engine || role.role_id != role_id {
+          return Err(Error::CorruptKey);
+        }
+        Ok(match role.conn_limit {
+          0 => ScopeCap::Capped(0),
+          limit if limit > 0 => {
+            ScopeCap::Capped(u32::try_from(limit).map_err(|_| Error::CorruptValue)?)
+          }
+          _ => ScopeCap::Unlimited,
+        })
+      }
+      ConnLeaseScope::Database { .. } => Ok(ScopeCap::Unknown),
+    }
   }
 
   /// Current PD TSO physical time in microseconds.
@@ -507,7 +644,7 @@ impl<B: KvClient + Clone + 'static> ConnLeaseStore for TiKvOrgStore<B> {
       let start_ts = self.backend.tso().await?;
       let now_ms = tso_physical_ms(start_ts);
       let pair_li = self.scan_all(begin.clone(), start_ts, budget).await?;
-      let mut fence: Option<u64> = None;
+      let mut fence: Option<FenceRow> = None;
       let mut peer_li: Vec<PeerSlice> = Vec::new();
       let mut other_live_sum = 0_u32;
       let mut self_slice: Option<ConnLeaseSlice> = None;
@@ -515,7 +652,7 @@ impl<B: KvClient + Clone + 'static> ConnLeaseStore for TiKvOrgStore<B> {
       let mut mutation_li = Vec::new();
       for (key, value) in pair_li {
         if key == fence_key {
-          fence = Some(decode_u64_be(&value)?);
+          fence = Some(FenceRow::decode(&value)?);
           continue;
         }
         let Some((row_scope, row)) = parse_conn_lease_key(&key) else {
@@ -589,7 +726,13 @@ impl<B: KvClient + Clone + 'static> ConnLeaseStore for TiKvOrgStore<B> {
       };
       mutation_li
         .push(MutationEntry::put(&slice_key, &slice.encode()?).with_assertion(slice_assertion));
-      let fence_value = fence.unwrap_or(0).saturating_add(1).to_be_bytes();
+      let fence_value = FenceRow {
+        generation: fence
+          .map_or(0, |row| row.generation)
+          .saturating_add(1),
+        cap: Some(req.global_cap),
+      }
+      .encode();
       let fence_assertion = if fence.is_some() {
         Assertion::Exist
       } else {
@@ -620,52 +763,105 @@ impl<B: KvClient + Clone + 'static> ConnLeaseStore for TiKvOrgStore<B> {
     if ttl_ms == 0 {
       return Err(Error::InvalidLeaseTtl);
     }
-    let key = conn_lease_key(slice.scope, slice.node_id);
+    let scope = slice.scope;
+    let begin = conn_lease_scope_prefix(scope);
+    let fence_key = conn_lease_fence_key(scope);
+    let key = conn_lease_key(scope, slice.node_id);
     for attempt in 0..MAX_CAS_ROUND {
       check_budget(&budget)?;
       let start_ts = self.backend.tso().await?;
-      let Some(raw) = self.get_one(&key, start_ts, budget).await? else {
+      let now_ms = tso_physical_ms(start_ts);
+      let pair_li = self.scan_all(begin.clone(), start_ts, budget).await?;
+      let mut fence: Option<FenceRow> = None;
+      let mut current: Option<ConnLeaseSlice> = None;
+      let mut peer_li: Vec<(NodeId, ConnLeaseSlice)> = Vec::new();
+      for (row_key, value) in pair_li {
+        if row_key == fence_key {
+          fence = Some(FenceRow::decode(&value)?);
+          continue;
+        }
+        let Some((row_scope, row)) = parse_conn_lease_key(&row_key) else {
+          continue;
+        };
+        if row_scope != scope {
+          continue;
+        }
+        let ConnLeaseRow::Slice(node_id) = row else {
+          continue;
+        };
+        let stored = ConnLeaseSlice::decode(&value)?;
+        if stored.scope != scope || stored.node_id != node_id {
+          return Err(Error::CorruptKey);
+        }
+        if node_id == slice.node_id {
+          // An expired or re-fenced slice must re-run the cross-node fence
+          // instead of being extended in place: another node may already have
+          // resold its quota.
+          if stored.owner_id != slice.owner_id || !stored.is_live(now_ms) {
+            return Err(Error::LeaseLost);
+          }
+          current = Some(stored);
+          continue;
+        }
+        peer_li.push((node_id, stored));
+      }
+      let Some(current) = current else {
         return Err(Error::LeaseLost);
       };
-      let current = ConnLeaseSlice::decode(&raw)?;
-      let now_ms = tso_physical_ms(start_ts);
-      // An expired slice must re-run the cross-node fence instead of being
-      // extended in place: another node may already have resold its quota.
-      if current.owner_id != slice.owner_id || !current.is_live(now_ms) {
+      // A slice whose owning node heartbeat expired can never be extended; the
+      // node must reserve under a fresh lease identity. Peers whose host lease
+      // expired are no longer live and must not pin the scope cap.
+      let mut owner_li: Vec<NodeId> = peer_li.iter().map(|(node_id, _)| *node_id).collect();
+      owner_li.push(slice.node_id);
+      let node_expire = self.node_expire_slot(&owner_li, start_ts, budget).await?;
+      if node_expire_of(&node_expire, slice.node_id).is_some_and(|expire| expire <= now_ms) {
         return Err(Error::LeaseLost);
       }
-      // A slice whose owning node heartbeat expired can never be extended; the
-      // node must reserve under a fresh lease identity. This is one point read:
-      // a full node-lease scan would be O(nodes) on every renewal.
-      // A missing row means the node never registered a lease, which is not
-      // proof of death; only an explicit expired lease blocks the renewal.
-      let mut lease_raw = self
-        .get_one(
-          &node_lease_key(host_node_id(slice.node_id)),
-          start_ts,
-          budget,
-        )
-        .await?;
-      if lease_raw.is_none() {
-        // A plane built with an explicit raw `NodeId` has no worker pack to
-        // decode, so its heartbeat is keyed by the identifier itself.
-        let raw_key = node_lease_key(slice.node_id.get());
-        if raw_key != node_lease_key(host_node_id(slice.node_id)) {
-          lease_raw = self.get_one(&raw_key, start_ts, budget).await?;
+      let mut other_live_sum = 0_u32;
+      for (node_id, peer) in peer_li {
+        let dead_node =
+          node_expire_of(&node_expire, node_id).is_some_and(|expire| expire <= now_ms);
+        if !peer.is_live(now_ms) || dead_node {
+          continue;
         }
+        other_live_sum = other_live_sum.saturating_add(peer.granted);
       }
-      if let Some(lease_raw) = lease_raw {
-        let lease = NodeLease::decode(&lease_raw).map_err(|_| Error::CorruptValue)?;
-        if lease.expire_ts_ms <= now_ms {
-          return Err(Error::LeaseLost);
+      let (cap, fence_cap) = match self.scope_cap_at(scope, start_ts, budget).await? {
+        ScopeCap::Capped(cap) => (Some(cap), Some(cap)),
+        ScopeCap::Unlimited => (None, None),
+        ScopeCap::Unknown => {
+          let cap = fence.and_then(|row| row.cap);
+          (cap, cap)
         }
-      }
+      };
+      let granted = match cap {
+        Some(cap) => current
+          .granted
+          .min(cap.saturating_sub(other_live_sum)),
+        None => current.granted,
+      };
       let renewed = ConnLeaseSlice {
+        granted,
         expires_at_ms: now_ms.saturating_add(ttl_ms),
         ..current
       };
-      let mutation = MutationEntry::put(&key, &renewed.encode()?).with_assertion(Assertion::Exist);
-      match self.mutate(start_ts, vec![mutation], &key, budget).await {
+      let fence_value = FenceRow {
+        generation: fence
+          .map_or(0, |row| row.generation)
+          .saturating_add(1),
+        cap: fence_cap,
+      }
+      .encode();
+      let fence_assertion = if fence.is_some() {
+        Assertion::Exist
+      } else {
+        Assertion::NotExist
+      };
+      let mutation_li = vec![
+        MutationEntry::put(&key, &renewed.encode()?).with_assertion(Assertion::Exist),
+        MutationEntry::put(&fence_key, &fence_value).with_assertion(fence_assertion),
+      ];
+      match self.mutate(start_ts, mutation_li, &key, budget).await {
         Ok(_) => return Ok(renewed),
         Err(error) if is_lease_conflict(&error) && attempt + 1 < MAX_CAS_ROUND => {
           cas_backoff_wait(attempt, budget).await?;
