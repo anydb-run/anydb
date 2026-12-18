@@ -3,7 +3,7 @@
 //! Conflicting reads retry at a fresh timestamp within a bounded count; a
 //! paged scan restarts from its begin key so one statement keeps one snapshot.
 
-use core::ops::Bound;
+use core::{mem, ops::Bound};
 use std::time::Instant;
 
 use anydb_base::next_key;
@@ -15,7 +15,8 @@ use hipstr::LocalHipStr;
 use super::{
   SqlTxn,
   merge::{
-    self, MergeOut, PairLi, fill_value_li, key_sub_li, next_window_cap, pick_key_li, scan_limit,
+    self, FLUSHED_WINDOW_BYTE, MergeOut, PairLi, WindowPlan, fill_value_li, key_sub_li,
+    pick_key_li, scan_limit,
   },
   types::{MutationOverlay, OverlayEntry, RC_RETRY_MAX, TxnLifecycle},
 };
@@ -607,54 +608,109 @@ impl<B: KvClient> SqlTxn<B> {
     }
     out
   }
+  /// Builds the overlay of one bounded window and returns the key where a
+  /// cumulative byte cut stopped the window short, if any.
   async fn window_overlay(
     &mut self,
     low: &[u8],
     high: Option<&[u8]>,
-  ) -> Result<(MutationOverlay, usize, usize)> {
-    let mut overlay = self.local_overlay_window(low, high);
-    let mut cnt = 0_usize;
-    let mut byte = 0_usize;
-    for (key, stack) in &overlay {
-      if let Some(last) = stack.last() {
-        cnt = cnt.saturating_add(1);
-        byte = byte
-          .saturating_add(key.len())
-          .saturating_add(last.value.as_ref().map_or(0, Vec::len));
-      }
-    }
-    let fetch_li: Vec<Vec<u8>> = {
+    reverse: bool,
+    plan: &mut WindowPlan,
+  ) -> Result<(MutationOverlay, Option<Vec<u8>>)> {
+    let local_window = self.local_overlay_window(low, high);
+    let flushed_key_li: Vec<KeyBuf> = {
       let state = self.txn.state();
       let (start, stop) = state.flushed_sorted_range(low, high.unwrap_or(&[]));
-      (start..stop)
+      let mut pos_li: Vec<usize> = (start..stop).collect();
+      if reverse {
+        pos_li.reverse();
+      }
+      pos_li
+        .into_iter()
         .filter_map(|pos| state.flushed_sorted_key(pos))
-        .filter(|key| !overlay.contains_key(*key))
-        .map(<[u8]>::to_vec)
+        .filter(|key| !local_window.contains_key(*key))
+        .map(KeyBuf::from_slice)
         .collect()
     };
-    if !fetch_li.is_empty() {
+    let mut local_li: Vec<(KeyBuf, Vec<OverlayEntry>)> = local_window.into_iter().collect();
+    if reverse {
+      local_li.reverse();
+    }
+    let fetch_li: Vec<Vec<u8>> = flushed_key_li
+      .iter()
+      .map(|key| key.as_slice().to_vec())
+      .collect();
+    let value_li = if fetch_li.is_empty() {
+      Vec::new()
+    } else {
       let result = self
         .txn
         .buffer_batch_get(&fetch_li)
         .await
         .map_err(Error::from);
-      let value_li = self.settle(result)?;
-      for (key, value) in fetch_li.into_iter().zip(value_li) {
-        cnt = cnt.saturating_add(1);
-        byte = byte
-          .saturating_add(key.len())
-          .saturating_add(value.as_ref().map_or(0, Vec::len));
+      self.settle(result)?
+    };
+    let mut value_iter = value_li.into_iter();
+    let mut overlay = MutationOverlay::new();
+    let mut row_cnt = 0_usize;
+    let mut byte_cnt = 0_usize;
+    let mut local_pos = 0_usize;
+    let mut flushed_pos = 0_usize;
+    let mut cut = None;
+    while local_pos < local_li.len() || flushed_pos < flushed_key_li.len() {
+      let take_local = match (local_li.get(local_pos), flushed_key_li.get(flushed_pos)) {
+        (None, None) => break,
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (Some((local_key, _)), Some(flushed_key)) => {
+          if reverse {
+            local_key.as_slice() > flushed_key.as_slice()
+          } else {
+            local_key.as_slice() < flushed_key.as_slice()
+          }
+        }
+      };
+      if take_local {
+        let row_byte = {
+          let (key, stack) = &local_li[local_pos];
+          stack
+            .last()
+            .and_then(|entry| entry.value.as_ref())
+            .map_or(key.len(), |value| key.len().saturating_add(value.len()))
+        };
+        plan.observe(row_byte);
+        if row_cnt > 0 && byte_cnt.saturating_add(row_byte) > FLUSHED_WINDOW_BYTE {
+          cut = Some(local_li[local_pos].0.to_vec());
+          break;
+        }
+        byte_cnt = byte_cnt.saturating_add(row_byte);
+        row_cnt += 1;
+        let (key, stack) = &mut local_li[local_pos];
+        overlay.insert(key.clone(), mem::take(stack));
+        local_pos += 1;
+      } else {
+        let key = flushed_key_li[flushed_pos].clone();
+        let value = value_iter.next().flatten();
+        let row_byte = key.len().saturating_add(value.as_ref().map_or(0, Vec::len));
+        plan.observe(row_byte);
+        if row_cnt > 0 && byte_cnt.saturating_add(row_byte) > FLUSHED_WINDOW_BYTE {
+          cut = Some(key.to_vec());
+          break;
+        }
+        byte_cnt = byte_cnt.saturating_add(row_byte);
+        row_cnt += 1;
         overlay.insert(
-          KeyBuf::from_slice(&key),
+          key,
           vec![OverlayEntry {
             depth: 0,
             value,
             assertion: None,
           }],
         );
+        flushed_pos += 1;
       }
     }
-    Ok((overlay, cnt, byte))
+    Ok((overlay, cut))
   }
   async fn scan_forward_window(
     &mut self,
@@ -665,12 +721,13 @@ impl<B: KvClient> SqlTxn<B> {
   ) -> Result<PairLi> {
     let (cap, page) = cap_page;
     let mut out = MergeOut::new(cap);
-    let mut key_cap = 1_usize;
+    let mut plan = WindowPlan::new();
     let mut start = begin.to_vec();
     loop {
+      let key_cap = plan.key_cap();
       let flushed_bound = self.flushed_bound(&start, end, key_cap, false);
       let local_bound = self.local_bound(&start, end, key_cap, false);
-      let window_end = [
+      let candidate_end = [
         flushed_bound,
         local_bound,
         (!end.is_empty()).then(|| end.to_vec()),
@@ -678,11 +735,14 @@ impl<B: KvClient> SqlTxn<B> {
       .into_iter()
       .flatten()
       .min();
+      let (overlay, cut) = self
+        .window_overlay(&start, candidate_end.as_deref(), false, &mut plan)
+        .await?;
+      let window_end = cut.or(candidate_end);
       let bound = match window_end.as_deref() {
         Some(bound) => bound,
         None => end,
       };
-      let (overlay, cnt, byte) = self.window_overlay(&start, window_end.as_deref()).await?;
       let overlay_opt = (!overlay.is_empty()).then_some(&overlay);
       let mut overlay_cursor = None;
       let mut cursor = start.clone();
@@ -719,10 +779,10 @@ impl<B: KvClient> SqlTxn<B> {
       if out.is_full() {
         return Ok(out.finish());
       }
-      key_cap = next_window_cap(cnt, byte).max(1);
       let Some(end_key) = window_end else {
         break;
       };
+      plan.advance();
       start = end_key;
       if !end.is_empty() && start.as_slice() >= end {
         break;
@@ -739,16 +799,23 @@ impl<B: KvClient> SqlTxn<B> {
   ) -> Result<PairLi> {
     let (cap, page) = cap_page;
     let mut out = MergeOut::new(cap);
-    let mut key_cap = 1_usize;
+    let mut plan = WindowPlan::new();
     let mut high = end.to_vec();
     loop {
+      let key_cap = plan.key_cap();
       let flushed_bound = self.flushed_bound(begin, &high, key_cap, true);
       let local_bound = self.local_bound(begin, &high, key_cap, true);
-      let window_low = match [flushed_bound, local_bound].into_iter().flatten().max() {
+      let candidate_low = match [flushed_bound, local_bound].into_iter().flatten().max() {
         Some(low) if low.as_slice() > begin => low,
         _ => begin.to_vec(),
       };
-      let (overlay, cnt, byte) = self.window_overlay(&window_low, Some(&high)).await?;
+      let (overlay, cut) = self
+        .window_overlay(&candidate_low, Some(&high), true, &mut plan)
+        .await?;
+      let window_low = match cut {
+        Some(key) => next_key(&key),
+        None => candidate_low,
+      };
       let overlay_opt = (!overlay.is_empty()).then_some(&overlay);
       let mut overlay_cursor = None;
       let mut cursor = high.clone();
@@ -784,7 +851,7 @@ impl<B: KvClient> SqlTxn<B> {
       if out.is_full() {
         return Ok(out.finish());
       }
-      key_cap = next_window_cap(cnt, byte).max(1);
+      plan.advance();
       if window_low.as_slice() <= begin {
         break;
       }

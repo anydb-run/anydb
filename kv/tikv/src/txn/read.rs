@@ -178,6 +178,11 @@ impl LocalPos {
 }
 
 /// Adaptive key count of one flushed-value fetch batch.
+///
+/// The first batch probes a single row. Later batches may at most double the
+/// key count and never exceed the count that the largest row seen so far fits
+/// into `LOCAL_WINDOW_BYTE`, so small leading rows cannot amplify the next
+/// batch into many large rows.
 struct WindowPlan {
   key_cap: usize,
   max_row_byte: usize,
@@ -199,7 +204,8 @@ impl WindowPlan {
 
   fn advance(&mut self) {
     let fit = LOCAL_WINDOW_BYTE / self.max_row_byte.max(1);
-    self.key_cap = fit.clamp(1, LOCAL_WINDOW_MAX);
+    let probe = self.key_cap.saturating_mul(2).min(LOCAL_WINDOW_MAX);
+    self.key_cap = fit.clamp(1, LOCAL_WINDOW_MAX).min(probe.max(1));
   }
 }
 

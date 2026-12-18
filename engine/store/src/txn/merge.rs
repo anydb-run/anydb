@@ -319,9 +319,42 @@ pub(super) fn scan_limit(limit: u32) -> (usize, u32) {
   (cap, cap.min(SCAN_PAGE_MAX as usize).max(1) as u32)
 }
 
-pub(super) fn next_window_cap(cnt: usize, byte: usize) -> usize {
-  if cnt == 0 {
-    return 1;
+/// Adaptive key count of one flushed/local overlay window.
+///
+/// The first window probes a single key. Later windows may at most double the
+/// key count and never exceed the count that the largest row seen so far fits
+/// into `FLUSHED_WINDOW_BYTE`. A small leading row therefore cannot amplify the
+/// next window into many large rows.
+pub(super) struct WindowPlan {
+  key_cap: usize,
+  max_row_byte: usize,
+}
+
+impl WindowPlan {
+  /// Starts with the single-key probe window.
+  pub(super) const fn new() -> Self {
+    Self {
+      key_cap: 1,
+      max_row_byte: 0,
+    }
   }
-  (FLUSHED_WINDOW_BYTE / (byte / cnt).max(1)).clamp(1, FLUSHED_WINDOW_MAX)
+
+  /// Current window key cap.
+  pub(super) const fn key_cap(&self) -> usize {
+    self.key_cap
+  }
+
+  /// Records one observed key plus value byte length.
+  pub(super) fn observe(&mut self, row_byte: usize) {
+    if row_byte > self.max_row_byte {
+      self.max_row_byte = row_byte;
+    }
+  }
+
+  /// Plans the next window after one window finished.
+  pub(super) fn advance(&mut self) {
+    let fit = FLUSHED_WINDOW_BYTE / self.max_row_byte.max(1);
+    let probe = self.key_cap.saturating_mul(2).min(FLUSHED_WINDOW_MAX);
+    self.key_cap = fit.clamp(1, FLUSHED_WINDOW_MAX).min(probe.max(1));
+  }
 }
