@@ -4,7 +4,7 @@ use core::{future::Future, result::Result as StdResult};
 use std::{convert::Infallible, rc::Rc, time::Instant};
 
 use anydb_base::{TSO_LOGICAL_BIT, TimeoutBudget};
-use anydb_kv_proto::kvrpcpb::PessimisticAction;
+use anydb_kv_proto::kvrpcpb::{Action, PessimisticAction};
 
 use super::{
   CommitKind, CommitOutcome, CommitPlan, MutOp, MutationEntry, TiKvTxn, TxnMode, TxnPhase,
@@ -13,7 +13,8 @@ use super::{
 };
 use crate::{
   backend::{
-    CheckTxnStatusReq, CommitReq, KvClient, PrewriteReq, PrewriteResp, RollbackReq, boxed_fut,
+    CheckTxnStatusReq, CheckTxnStatusResp, CommitReq, KvClient, PrewriteReq, PrewriteResp,
+    RollbackReq, boxed_fut,
   },
   error::{KvError, KvResult},
 };
@@ -80,6 +81,23 @@ enum PrimaryProbe {
   NotCommitted,
   /// The probe could not reach a decision.
   Unknown,
+}
+
+/// Whether one `CheckTxnStatus` reply proves the transaction rolled back.
+///
+/// Only a zero commit timestamp, an absent or zero-ttl lock and an outcome that
+/// left a rollback record can prove the primary never committed. A live lock, a
+/// `LockNotExistDoNothing` reply, a pessimistic-only rollback without a
+/// tombstone or an unrecognized action may still be racing with an in-flight
+/// prewrite or commit and must stay undetermined.
+fn is_proven_rollback(status: &CheckTxnStatusResp) -> bool {
+  if status.commit_ts != 0 || status.lock_ttl != 0 || status.lock.is_some() {
+    return false;
+  }
+  matches!(
+    Action::try_from(status.action),
+    Ok(Action::NoAction | Action::TtlExpireRollback | Action::LockNotExistRollback)
+  )
 }
 
 /// Error returned by [`TiKvTxn::commit_in_place_checked`].
@@ -394,6 +412,14 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
               }
             }
           }
+          if matches!(err, KvError::Undetermined) {
+            // A prewrite whose outcome is undetermined may still acquire locks
+            // or have committed through 1PC; never return the transaction to
+            // the active phase and let `Drop` roll it back.
+            self.state.mark_undetermined();
+            self.stop_heartbeat();
+            return Err(err.into());
+          }
           // A deterministic prewrite failure never reached phase two.
           self.state.cancel_commit_attempt();
           self.restore_pending(pending);
@@ -619,7 +645,8 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
     .await;
     match status {
       Ok(status) if status.commit_ts != 0 => PrimaryProbe::Committed(status.commit_ts),
-      Ok(_) => PrimaryProbe::NotCommitted,
+      Ok(status) if is_proven_rollback(&status) => PrimaryProbe::NotCommitted,
+      Ok(_) => PrimaryProbe::Unknown,
       Err(_) => PrimaryProbe::Unknown,
     }
   }

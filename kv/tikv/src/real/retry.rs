@@ -309,25 +309,18 @@ impl TiKvClient {
         .map_err(WriteRegionError::from_kv)?;
       if let Some(error) = resp.region_error {
         if error.undetermined_result.is_some() {
-          let status = match self
+          // Only a positive primary commit timestamp proves the write landed.
+          // A missing lock, a rollback-shaped reply or a failed probe cannot
+          // prove the prewrite did not apply, so it stays undetermined.
+          if let Ok(status) = self
             .verify_primary(ctx.primary.to_vec(), req.start_ts, req.budget, req.now)
             .await
+            && status.commit_ts != 0
           {
-            Ok(status) => status,
-            // A primary with no lock and no commit record is uncommitted; the
-            // prewrite must surface as a conflict, never a region error.
-            Err(KvError::TxnNotFound | KvError::TxnLockNotFound) => {
-              return Err(WriteRegionError::Fatal(KvError::Conflict));
-            }
-            // Primary verification failed (e.g. region error or timeout):
-            // keep it fatal so the caller never regroups/replays blindly.
-            Err(error) => return Err(WriteRegionError::Fatal(error)),
-          };
-          if status.commit_ts != 0 {
             return Ok(PrewriteRegionOutcome::AlreadyCommitted(status.commit_ts));
           }
           // Uncommitted undetermined prewrite must never trigger region regroup/replay.
-          return Err(WriteRegionError::Fatal(KvError::Conflict));
+          return Err(WriteRegionError::Fatal(KvError::Undetermined));
         }
         return Err(WriteRegionError::from_kv(self.region_error(meta, error)));
       }
@@ -403,23 +396,19 @@ impl TiKvClient {
       .map_err(WriteRegionError::from_kv)?;
     if let Some(error) = resp.region_error {
       if error.undetermined_result.is_some() {
-        let status = match self
+        // As with prewrite, only a proved commit timestamp resolves the
+        // outcome; everything else must surface as undetermined.
+        if let Ok(status) = self
           .verify_primary(primary, req.start_ts, req.budget, req.now)
           .await
+          && status.commit_ts != 0
         {
-          Ok(status) => status,
-          Err(KvError::TxnNotFound | KvError::TxnLockNotFound) => {
-            return Err(WriteRegionError::Fatal(KvError::Conflict));
-          }
-          Err(error) => return Err(WriteRegionError::Fatal(error)),
-        };
-        if status.commit_ts != 0 {
           // The primary proves this region's write is durable; committing the
           // remaining regions stays safe.
           return Ok(());
         }
         // Uncommitted undetermined commit must not trigger outer regroup/replay.
-        return Err(WriteRegionError::Fatal(KvError::Conflict));
+        return Err(WriteRegionError::Fatal(KvError::Undetermined));
       }
       return Err(WriteRegionError::from_kv(self.region_error(meta, error)));
     }

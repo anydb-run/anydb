@@ -260,6 +260,100 @@ fn reset_rewrites_the_watermark_downward() -> TestResult {
 }
 
 #[test]
+fn empty_slot_refill_follows_a_downward_remote_reset() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cfg = AutoIdCfg {
+      min_step: 2_000,
+      max_step: 2_000,
+      ..AutoIdCfg::default()
+    };
+    let cache = BoundedAutoIdCache::new(MockStore::new(), cfg)?;
+    let hot = key(23);
+    for expected in 1..=2_000 {
+      assert_eq!(
+        cache
+          .alloc_one_budget(hot, AutoIdKind::Int8, 0, TimeoutBudget::empty())
+          .await?,
+        expected
+      );
+    }
+    assert_eq!(cache.store().fetch_cnt(), 1);
+    // Another node truncates with RESTART IDENTITY and no invalidation message
+    // reaches this node. The exhausted slot must adopt the authoritative
+    // `[1, 2000]` window instead of clamping it against the stale `end`.
+    cache
+      .store()
+      .reset(hot, 0, i64::MAX, TimeoutBudget::empty())
+      .await?;
+    let fetched = cache.store().fetch_cnt();
+    assert_eq!(
+      cache
+        .alloc_one_budget(hot, AutoIdKind::Int8, 0, TimeoutBudget::empty())
+        .await?,
+      1
+    );
+    assert_eq!(cache.store().fetch_cnt(), fetched + 1);
+    let slot = cache.slot_of(hot).ok_or(AutoIdErr::Config {
+      reason: "slot must stay resident",
+    })?;
+    assert!(slot.has_batch);
+    assert_eq!((slot.next, slot.end), (2, 2_000));
+    assert_eq!(
+      cache
+        .alloc_one_budget(hot, AutoIdKind::Int8, 0, TimeoutBudget::empty())
+        .await?,
+      2
+    );
+    assert_eq!(cache.store().fetch_cnt(), fetched + 1);
+    Ok::<(), AutoIdErr>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn empty_slot_headroom_ignores_stale_end_after_downward_remote_reset() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cfg = AutoIdCfg {
+      min_step: 4,
+      max_step: 4,
+      max_step_i32: 4,
+      ..AutoIdCfg::default()
+    };
+    let cache = BoundedAutoIdCache::new(MockStore::new(), cfg)?;
+    let hot = key(24);
+    let max = i32::MAX as i64;
+    cache
+      .store()
+      .reset(hot, max - 4, i64::MAX, TimeoutBudget::empty())
+      .await?;
+    assert_eq!(
+      cache
+        .alloc_one_budget(hot, AutoIdKind::Int8, 0, TimeoutBudget::empty())
+        .await?,
+      max - 3
+    );
+    // A remote downward reset lands before the type switch is observed.
+    cache
+      .store()
+      .reset(hot, 0, i64::MAX, TimeoutBudget::empty())
+      .await?;
+    // The type switch marks the slot empty while its stale end sits at the
+    // Int4 ceiling; that boundary must not zero out the next reservation's
+    // headroom.
+    assert_eq!(
+      cache
+        .alloc_one_budget(hot, AutoIdKind::Int4, 0, TimeoutBudget::empty())
+        .await?,
+      1
+    );
+    Ok::<(), AutoIdErr>(())
+  })?;
+  Ok(())
+}
+
+#[test]
 fn force_rebase_never_lowers_a_reserved_watermark() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {

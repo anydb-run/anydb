@@ -23,6 +23,8 @@ mod org_role_limit_test;
 mod r1f2_consistency_test;
 mod r1p1_handle_kind_test;
 mod r5c3_database_name_test;
+mod r9k5_table_lock_owner_test;
+mod r9k15_schema_diff_prune;
 mod system_zone_test;
 mod table_codec_test;
 mod table_lock_test;

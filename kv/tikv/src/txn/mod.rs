@@ -59,39 +59,17 @@ pub struct CommitPlan {
 }
 
 impl CommitPlan {
-  /// Selects the strongest safe shape.
-  ///
-  /// A pipelined transaction already persisted its locks, and a shared
-  /// lock (`FOR KEY SHARE`) cannot be fused into one-phase commit or carry an
-  /// async-commit secondary list, so both cases fall back to two-phase commit.
-  /// Otherwise a single-region transaction within the count and byte ceilings
-  /// takes 1PC, and a bounded transaction whose secondary keys fit
-  /// [`ASYNC_COMMIT_MAX_SECONDARY_KEY_BYTE`] takes async commit.
-  ///
-  /// This count-only form is for callers that cannot estimate the mutation
-  /// bytes; the commit path uses [`Self::select_bounded`].
-  pub const fn select(
-    flushed: bool,
-    region_cnt: Option<usize>,
-    total: usize,
-    shared_lock: bool,
-    secondary_key_byte: usize,
-  ) -> Self {
-    Self::select_bounded(
-      flushed,
-      region_cnt,
-      total,
-      0,
-      shared_lock,
-      secondary_key_byte,
-    )
-  }
-
   /// Selects the strongest safe shape from the mutation count and byte size.
   ///
   /// TiKV 9 fuses one region in one-phase commit, so the byte ceiling is the
   /// real guard against an oversized request; the count ceiling only keeps the
-  /// per-region mutation list bounded.
+  /// per-region mutation list bounded. A pipelined transaction already
+  /// persisted its locks, and a shared lock (`FOR KEY SHARE`) cannot be fused
+  /// into one-phase commit or carry an async-commit secondary list, so both
+  /// cases fall back to two-phase commit. Otherwise a single-region
+  /// transaction within the count and byte ceilings takes 1PC, and a bounded
+  /// transaction whose secondary keys fit [`ASYNC_COMMIT_MAX_SECONDARY_KEY_BYTE`]
+  /// takes async commit.
   pub const fn select_bounded(
     flushed: bool,
     region_cnt: Option<usize>,

@@ -284,26 +284,15 @@ const ENCODE_STACK_CAP: usize = 32;
 /// Payload span of one non-null encoded column.
 type EncodeSpan = (i64, usize, usize);
 
-/// Row v2 header flag marking the presence of a trailing metadata/checksum word.
-const ROW_FLAG_CHECKSUM: u8 = 0x02;
-
-/// Nine-byte trailer header (`version = 1 | has_extra = 0b1000`) for `xmin`-only rows.
-///
-/// Hot DML paths write `xmin` without computing an unconsumed CRC32 trailer;
-/// readers that request checksum verification still check version-0 trailers
-/// written by [`encode_row_checked`].
-pub(super) const XMIN_TRAILER_HEADER: u8 = 0b1001;
-
-/// Encodes one row in Row Format v2 without a checksum trailer, reserving
-/// `extra_cap` trailing bytes for an optional trailer.
-fn encode_row_into_plain(value_li: &[(ColId, OwnedDatum)], extra_cap: usize) -> Result<Vec<u8>> {
+/// Encodes one row in Row Format v2 without a checksum trailer.
+fn encode_row_into_plain(value_li: &[(ColId, OwnedDatum)]) -> Result<Vec<u8>> {
   let mut sorted: SmallVec<[(u32, &OwnedDatum); ENCODE_STACK_CAP]> =
     SmallVec::with_capacity(value_li.len());
   sorted.extend(value_li.iter().map(|(col_id, value)| (col_id.get(), value)));
   if !sorted.is_sorted_by_key(|(col_id, _)| *col_id) {
     sorted.sort_unstable_by_key(|(col_id, _)| *col_id);
   }
-  let mut out = Vec::with_capacity(value_li.len().saturating_mul(16).saturating_add(extra_cap));
+  let mut out = Vec::with_capacity(value_li.len().saturating_mul(16));
   let mut field_li: SmallVec<[RowFieldLen; ENCODE_STACK_CAP]> =
     SmallVec::with_capacity(sorted.len());
   for &(col_id, value) in &sorted {
@@ -328,41 +317,24 @@ fn encode_row_into_plain(value_li: &[(ColId, OwnedDatum)], extra_cap: usize) -> 
 /// tuple codec, so a column above `255` selects the big-row layout
 /// automatically. Values are encoded once into their final buffer.
 pub fn encode_row(value_li: &[(ColId, OwnedDatum)]) -> Result<Vec<u8>> {
-  encode_row_into_plain(value_li, 0)
+  encode_row_into_plain(value_li)
 }
 
 /// Encodes one row with a five-byte CRC32 trailer.
 ///
-/// Checksums are opt-in: every ordinary DML write uses [`encode_row_xmin`], so
-/// this form is reserved for callers that explicitly want TiKV's row-level
-/// integrity trailer.
+/// This form matches TiKV's plain checksummed row and is reserved for callers
+/// that do not need the writing transaction id; DML writes use
+/// [`encode_row_xmin`], which extends the same trailer with `xmin`.
 pub fn encode_row_checked(value_li: &[(ColId, OwnedDatum)]) -> Result<Vec<u8>> {
   encode_row_meta(value_li, RowChecksumSpec::new(0, None))
 }
 
 /// Encodes one row with the writing transaction id in the extra metadata word.
 ///
-/// Streams the row layout into a single buffer and appends the nine-byte `xmin`
-/// trailer directly, without a second row copy, per-column binary search, or
-/// unconsumed CRC32 calculation.
+/// The nine-byte TiKV Row v2 trailer carries the real CRC32 over the canonical
+/// column stream followed by the `xmin` word in the extended trailer word.
 pub fn encode_row_xmin(value_li: &[(ColId, OwnedDatum)], xmin: u32) -> Result<Vec<u8>> {
-  let mut out = encode_row_into_plain(value_li, 9)?;
-  if let Some(flag) = out.get_mut(1) {
-    *flag |= ROW_FLAG_CHECKSUM;
-  }
-  let xmin_bytes = xmin.to_le_bytes();
-  out.extend_from_slice(&[
-    XMIN_TRAILER_HEADER,
-    0,
-    0,
-    0,
-    0,
-    xmin_bytes[0],
-    xmin_bytes[1],
-    xmin_bytes[2],
-    xmin_bytes[3],
-  ]);
-  Ok(out)
+  encode_row_meta(value_li, RowChecksumSpec::new(0, Some(xmin)))
 }
 
 /// Decodes the writing transaction id stored beside a row's CRC32 trailer.

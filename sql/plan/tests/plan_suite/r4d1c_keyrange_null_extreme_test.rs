@@ -1,11 +1,11 @@
 //! r4d1c regressions: `NULL` literals never prune a scan and extreme integer
 //! encodings keep finite, scope-clamped key ranges that statistics can sample.
 
-use anydb_base::{CompactU128, KeyBound, KeyRange, ScopeId, SqlType, strinc};
+use anydb_base::{CompactU128, KeyBound, KeyRange, ScopeId, SqlType};
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
 use anydb_plan::{
   ExprTy, PlanIr,
-  opt::{literal_key_bytes, prune_scan, scope_prefix},
+  opt::{literal_key_bytes, prune_scan, scope_prefix, scope_range},
 };
 
 fn expr(plan: &mut PlanIr, node: ExprNode, sql_type: SqlType) -> ExprId {
@@ -64,11 +64,18 @@ fn extreme_integer_equality_ranges_stay_finite_and_clamped() {
     // The eq range starts exactly at the scope-scoped encoded key.
     let mut begin = prefix.clone();
     begin.extend_from_slice(&literal_key_bytes(&plan.as_ref(), SqlType::Int8, bound).expect("key"));
-    // The upper end is a finite excluded successor, never unbounded.
-    let successor = strinc(&begin).expect("finite successor");
-    assert!(successor.as_slice() > begin.as_slice());
-    assert_eq!(range.begin, KeyBound::Included(begin.clone()));
-    assert_eq!(range.end, KeyBound::Excluded(successor));
+    // The upper end is the next logical value, never a truncated key.
+    assert_eq!(range.begin, KeyBound::Included(begin));
+    if literal == i64::MAX {
+      assert_eq!(range.end, scope_range(scope).end);
+    } else {
+      let next = expr(&mut plan, ExprNode::Int8(literal + 1), SqlType::Int8);
+      let mut end = prefix.clone();
+      end.extend_from_slice(
+        &literal_key_bytes(&plan.as_ref(), SqlType::Int8, next).expect("next key"),
+      );
+      assert_eq!(range.end, KeyBound::Excluded(end));
+    }
   }
 }
 
@@ -103,26 +110,16 @@ fn uint128_max_equality_range_keeps_a_finite_bound() {
 }
 
 #[test]
-fn greater_than_the_max_value_starts_above_the_whole_key_domain() {
-  // Every `int8` row key starts with the int datum tag, and the successor of
-  // the maximal encoded key sorts above that domain, so `> i64::MAX` keeps a
-  // range that no row of the scan can enter.
+fn greater_than_the_max_value_is_empty() {
+  // No int8 row exceeds `i64::MAX`, so the logical interval is empty instead
+  // of a truncated tagged-key successor.
   let mut plan = PlanIr::new();
   let col = column(&mut plan, SqlType::Int8);
   let bound = expr(&mut plan, ExprNode::Int8(i64::MAX), SqlType::Int8);
-  let key = literal_key_bytes(&plan.as_ref(), SqlType::Int8, bound).expect("key");
-  let successor = strinc(&key).expect("finite successor");
   let pred = compare(&mut plan, BinaryOp::Gt, col, bound);
   let pruned = prune_scan(&plan.as_ref(), Some(pred), 0, None).expect("prune");
   assert!(pruned.full);
-  assert!(key.as_slice() < successor.as_slice());
-  assert_eq!(
-    pruned.range_li,
-    vec![KeyRange::with_bound(
-      KeyBound::Included(successor),
-      KeyBound::Unbounded
-    )]
-  );
+  assert!(pruned.range_li.iter().all(KeyRange::is_empty));
 }
 
 #[test]

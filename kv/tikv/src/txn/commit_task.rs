@@ -17,6 +17,7 @@ pub(super) fn commit_outcome_unknown(err: &KvError) -> bool {
     err,
     KvError::Timeout(_)
       | KvError::RegionError(_)
+      | KvError::Undetermined
       | KvError::Grpc(_)
       | KvError::Flow(_)
       | KvError::Base(_)

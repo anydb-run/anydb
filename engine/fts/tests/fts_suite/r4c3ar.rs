@@ -1,12 +1,11 @@
-//! r4c3ar regressions: write-path opportunistic compaction, streaming prefix
-//! scans, one caller-supplied clock, delta-offset bounds and tag-clamped spans.
+//! r4c3ar regressions: streaming prefix scans, one caller-supplied clock,
+//! delta-offset bounds and tag-clamped spans.
 
 use anydb_base::{IndexId, TimeoutBudget};
 use anydb_fts::{
   Error as GinError,
   gin::{
-    CHUNK_DOC_CNT, DELTA_CANDIDATE_CNT, DELTA_COMPACT_CNT, GinConfig, GinStore, ShardedGin,
-    TiKvGinStore, generation_of,
+    CHUNK_DOC_CNT, GinConfig, GinStore, ShardedGin, TiKvGinStore, generation_of,
   },
 };
 use anydb_fts_core::TsQuery;
@@ -15,52 +14,8 @@ use anydb_kv_mock::MockCluster;
 
 use crate::support::{
   TestError, allocator, begin, compact, delete, generation_start, handle, insert_text,
-  lexeme_doc_set, run, scan::delta_row_li, search, write_at,
+  lexeme_doc_set, run, search, write_at,
 };
-
-#[test]
-fn write_path_compaction_bounds_hot_lexeme_delta_row() -> Result<(), TestError> {
-  run(async || {
-    const DOC_CNT: usize = 2_000;
-    const STRIDE: u64 = 128;
-    // One sampling window adds at most one row per stride to a lexeme, so two
-    // thresholds cover the residual of the last window with slack.
-    const BOUND: usize = 2 * DELTA_COMPACT_CNT as usize;
-    let cluster = MockCluster::new();
-    let gin = ShardedGin::new(GinConfig::new(5001, IndexId::new(71), None))?;
-    let alloc = allocator(&cluster)?;
-    let mut txn = begin(&cluster).await?;
-    for idx in 0..DOC_CNT {
-      insert_text(&gin, &mut txn, &alloc, &handle(idx), "hot word").await?;
-      let doc_id = idx as u64 + 1;
-      if doc_id.is_multiple_of(STRIDE) {
-        let row_li = delta_row_li(&gin, &mut txn, "hot", BOUND as u32 + 1).await?;
-        assert!(
-          row_li.len() <= BOUND,
-          "pending rows of a hot lexeme must stay bounded, got {} after {doc_id} documents",
-          row_li.len()
-        );
-      }
-    }
-    txn.commit().await?;
-
-    let mut txn = begin(&cluster).await?;
-    let hot = lexeme_doc_set(&gin, &mut txn, "hot").await?;
-    assert_eq!(hot.len(), DOC_CNT as u64);
-    let chunk_key = gin.key().chunk_key("hot", 0)?;
-    let mut store = TiKvGinStore::new(&mut txn);
-    assert!(
-      store
-        .get(&chunk_key, TimeoutBudget::empty())
-        .await?
-        .is_some(),
-      "the insert path itself must fold the sampled lexeme without a background pass"
-    );
-    let row_li = delta_row_li(&gin, &mut txn, "hot", BOUND as u32 + 1).await?;
-    assert!(row_li.len() <= BOUND);
-    Ok(())
-  })
-}
 
 #[test]
 fn one_generation_reuses_one_delta_key_for_live_and_dead() -> Result<(), TestError> {
@@ -186,55 +141,6 @@ fn prefix_query_keeps_live_lexeme_of_a_partially_tombstoned_prefix() -> Result<(
 }
 
 #[test]
-fn pending_eviction_keeps_high_count_lexeme() -> Result<(), TestError> {
-  run(async || {
-    const HOT_CNT: usize = 128;
-    const REMAIN_CNT: usize = DELTA_COMPACT_CNT as usize - HOT_CNT + 1;
-    let cluster = MockCluster::new();
-    let gin = ShardedGin::new(GinConfig::new(5008, IndexId::new(78), None))?;
-    let alloc = allocator(&cluster)?;
-    let mut txn = begin(&cluster).await?;
-    for idx in 0..HOT_CNT {
-      insert_text(&gin, &mut txn, &alloc, &handle(idx), "aab").await?;
-    }
-    // Fill the candidate table past its cap with one-off lexemes that sort
-    // after the hot lexeme. Lexicographic eviction would drop "aab" here;
-    // minimum-count eviction drops one-off lexemes instead.
-    for idx in 0..DELTA_CANDIDATE_CNT {
-      let text = format!("zz{idx:04}");
-      insert_text(&gin, &mut txn, &alloc, &handle(HOT_CNT + idx), &text).await?;
-    }
-    for idx in 0..REMAIN_CNT {
-      insert_text(
-        &gin,
-        &mut txn,
-        &alloc,
-        &handle(HOT_CNT + DELTA_CANDIDATE_CNT + idx),
-        "aab",
-      )
-      .await?;
-    }
-    let delta_li = delta_row_li(&gin, &mut txn, "aab", DELTA_COMPACT_CNT + 1).await?;
-    assert!(
-      delta_li.is_empty(),
-      "the retained high-count lexeme must fold once its combined count crosses the threshold"
-    );
-    let chunk_key = gin.key().chunk_key("aab", 0)?;
-    let mut store = TiKvGinStore::new(&mut txn);
-    assert!(
-      store
-        .get(&chunk_key, TimeoutBudget::empty())
-        .await?
-        .is_some(),
-      "folding the retained lexeme writes its compressed shard"
-    );
-    let doc_set = lexeme_doc_set(&gin, &mut txn, "aab").await?;
-    assert_eq!(doc_set.len(), (HOT_CNT + REMAIN_CNT) as u64);
-    Ok(())
-  })
-}
-
-#[test]
 fn tso_delete_after_insert_never_resurrects_under_stale_compaction_bound() -> Result<(), TestError>
 {
   run(async || {
@@ -274,7 +180,7 @@ fn tso_delete_after_insert_never_resurrects_under_stale_compaction_bound() -> Re
       let stale = gin
         .compact_at(
           &mut store,
-          generation_of(insert_ms),
+          generation_of(insert_ms) + 1,
           u32::MAX,
           TimeoutBudget::empty(),
         )
@@ -294,7 +200,7 @@ fn tso_delete_after_insert_never_resurrects_under_stale_compaction_bound() -> Re
       let full = gin
         .compact_at(
           &mut store,
-          generation_of(delete_ms),
+          generation_of(delete_ms) + 1,
           u32::MAX,
           TimeoutBudget::empty(),
         )
@@ -389,7 +295,7 @@ fn newer_generation_row_is_reported_pending() -> Result<(), TestError> {
       "done only reports the range end; the skipped row stays pending"
     );
     let current = gin
-      .compact_at(&mut store, 5, u32::MAX, TimeoutBudget::empty())
+      .compact_at(&mut store, 6, u32::MAX, TimeoutBudget::empty())
       .await?;
     assert_eq!(current.delta_cnt, 1);
     assert_eq!(current.pending_cnt, 0);

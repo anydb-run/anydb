@@ -16,8 +16,8 @@ use anydb_kv::{
 use anydb_kv_proto::{
   errorpb::{Error as RegionError, NotLeader, RegionNotFound, UndeterminedResult},
   kvrpcpb::{
-    CheckTxnStatusResponse, CommitResponse, FlushResponse, GetResponse, PessimisticLockResponse,
-    PrewriteResponse,
+    Action, CheckTxnStatusResponse, CommitResponse, FlushResponse, GetResponse, KeyError,
+    PessimisticLockResponse, PrewriteResponse, TxnNotFound,
   },
   tikvpb::{BatchReq, BatchResp, batch_req, batch_resp},
 };
@@ -338,7 +338,7 @@ fn undetermined_prewrite_commit_flush_and_lock_never_regroup_or_replay() -> Test
       .commit_in_place()
       .await
       .expect_err("undetermined 1PC prewrite with failed primary probe must fail");
-    assert!(matches!(pw_err, KvError::RegionError(_)));
+    assert!(matches!(pw_err, KvError::Undetermined));
     assert_eq!(
       prewrite_cnt.get(),
       1,
@@ -367,7 +367,7 @@ fn undetermined_prewrite_commit_flush_and_lock_never_regroup_or_replay() -> Test
       })
       .await
       .expect_err("undetermined secondary commit must surface error");
-    assert!(matches!(cm_err, KvError::RegionError(_)));
+    assert!(matches!(cm_err, KvError::Undetermined));
     assert_eq!(
       commit_sec_cnt.get(),
       1,
@@ -448,6 +448,146 @@ fn undetermined_prewrite_commit_flush_and_lock_never_regroup_or_replay() -> Test
 
     let _ = phys_k1;
     let _ = phys_k2;
+    pd.shutdown().await;
+    Ok::<(), Box<dyn Error>>(())
+  })
+}
+
+#[test]
+fn undetermined_reply_with_uncommitted_probe_is_never_conflict() -> TestResult {
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let codec = test_codec();
+    let prewrite_cnt = Rc::new(Cell::new(0_usize));
+    let commit_cnt = Rc::new(Cell::new(0_usize));
+    let status_mode = Rc::new(Cell::new(0_u8));
+
+    let pw_h = Rc::clone(&prewrite_cnt);
+    let cm_h = Rc::clone(&commit_cnt);
+    let sm_h = Rc::clone(&status_mode);
+    let store = spawn_batch_store(Rc::new(move |_, req| {
+      let pw_h = Rc::clone(&pw_h);
+      let cm_h = Rc::clone(&cm_h);
+      let sm_h = Rc::clone(&sm_h);
+      Box::pin(async move {
+        match req.cmd {
+          Some(batch_req::Cmd::Prewrite(_)) => {
+            pw_h.set(pw_h.get().saturating_add(1));
+            BatchResp {
+              cmd: Some(batch_resp::Cmd::Prewrite(PrewriteResponse {
+                region_error: undetermined_err(),
+                ..PrewriteResponse::default()
+              })),
+            }
+          }
+          Some(batch_req::Cmd::Commit(_)) => {
+            cm_h.set(cm_h.get().saturating_add(1));
+            BatchResp {
+              cmd: Some(batch_resp::Cmd::Commit(CommitResponse {
+                region_error: undetermined_err(),
+                ..CommitResponse::default()
+              })),
+            }
+          }
+          Some(batch_req::Cmd::CheckTxnStatus(_)) => {
+            let response = if sm_h.get() == 0 {
+              CheckTxnStatusResponse {
+                action: Action::LockNotExistDoNothing as i32,
+                ..CheckTxnStatusResponse::default()
+              }
+            } else {
+              CheckTxnStatusResponse {
+                error: Some(Box::new(KeyError {
+                  txn_not_found: Some(Box::new(TxnNotFound::default())),
+                  ..KeyError::default()
+                })),
+                ..CheckTxnStatusResponse::default()
+              }
+            };
+            BatchResp {
+              cmd: Some(batch_resp::Cmd::CheckTxnStatus(response)),
+            }
+          }
+          _ => ok_batch_resp(&req),
+        }
+      })
+    }))?;
+
+    let pd = spawn_scripted_pd(
+      store,
+      Rc::new(|_, _| Box::pin(async { vec![ready_pd_region(1, &[], &[], 1)] })),
+    )
+    .await?;
+
+    let client = pd
+      .transport
+      .client_for(codec.clone())
+      .with_retry_cfg(fast_retry_cfg(4, 8));
+    let key = b"u_single".to_vec();
+    let key_li = [key.clone()];
+    let reset_cache = |c: &TiKvClient| {
+      let mut cache = c.cache().borrow_mut();
+      *cache = LocalRegionCache::new(64);
+      seed_region_cache(&mut cache, &codec, &key_li, 1);
+    };
+    reset_cache(&client);
+
+    let mutation_li = Rc::new(vec![MutationEntry::put(&key, b"v")]);
+    let prewrite_req = ||
+      PrewriteReq {
+        mutation_li: Rc::clone(&mutation_li),
+        primary: key.clone(),
+        secondary_li: Vec::new(),
+        start_ts: 900,
+        lock_ttl: 3_000,
+        txn_size: 1,
+        min_commit_ts: 0,
+        try_one_pc: true,
+        use_async_commit: false,
+        max_commit_ts: 0,
+        for_update_ts: 0,
+        txn_source: 0,
+        budget: TimeoutBudget::empty(),
+        now: Instant::now(),
+        request_source: None,
+      };
+    let commit_req = || CommitReq {
+      key_li: vec![key.clone()],
+      start_ts: 900,
+      commit_ts: 901,
+      primary: key.clone(),
+      budget: TimeoutBudget::empty(),
+      now: Instant::now(),
+      request_source: None,
+    };
+
+    for mode in [0_u8, 1_u8] {
+      status_mode.set(mode);
+      prewrite_cnt.set(0);
+      commit_cnt.set(0);
+      let pw_err = client
+        .prewrite(prewrite_req())
+        .await
+        .expect_err("uncommitted undetermined prewrite must fail");
+      assert!(
+        matches!(pw_err, KvError::Undetermined),
+        "mode {mode}: expected undetermined, got {pw_err:?}"
+      );
+      assert!(!pw_err.is_retryable());
+      assert_eq!(prewrite_cnt.get(), 1, "prewrite must never be replayed");
+
+      let cm_err = client
+        .commit(commit_req())
+        .await
+        .expect_err("uncommitted undetermined commit must fail");
+      assert!(
+        matches!(cm_err, KvError::Undetermined),
+        "mode {mode}: expected undetermined, got {cm_err:?}"
+      );
+      assert!(!cm_err.is_retryable());
+      assert_eq!(commit_cnt.get(), 1, "commit must never be replayed");
+    }
+
     pd.shutdown().await;
     Ok::<(), Box<dyn Error>>(())
   })

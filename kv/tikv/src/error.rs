@@ -71,6 +71,12 @@ pub enum KvError {
   /// A write-write, read-set or scan conflict; retrying is safe.
   #[error("transaction conflict")]
   Conflict,
+  /// A write may already have been applied and its outcome cannot be proven.
+  ///
+  /// Replaying the request or rolling back a secondary key could tear a
+  /// committed transaction apart, so the failure is never retryable.
+  #[error("transaction result is undetermined")]
+  Undetermined,
   /// A write conflict that reports the commit timestamp of the newer version.
   ///
   /// A pessimistic transaction advances `for_update_ts` to this timestamp and
@@ -219,6 +225,7 @@ impl KvError {
     match self {
       Self::Timeout(kind) => Self::Timeout(*kind),
       Self::Conflict => Self::Conflict,
+      Self::Undetermined => Self::Undetermined,
       Self::WriteConflict { conflict_ts } => Self::WriteConflict {
         conflict_ts: *conflict_ts,
       },
@@ -289,6 +296,7 @@ impl KvError {
       | Self::UnsafeDestroyRejected(_) => SQLSTATE_INSUFFICIENT_PRIVILEGE,
       Self::PdError { .. }
       | Self::RegionError(_)
+      | Self::Undetermined
       | Self::DataNotReady
       | Self::Coprocessor(_)
       | Self::Cdc(_)
@@ -330,6 +338,7 @@ impl KvError {
           | io::ErrorKind::BrokenPipe
       ),
       Self::AlreadyExist
+      | Self::Undetermined
       | Self::SharedLockLost
       | Self::IncompatibleRequest(_)
       | Self::PdError { .. }
@@ -399,6 +408,7 @@ impl From<KvError> for BaseError {
         "pd error type {error_type}: {message}"
       ))),
       KvError::RegionError(msg) => Self::Io(io::Error::other(msg)),
+      KvError::Undetermined => Self::Io(io::Error::other("transaction result is undetermined")),
       KvError::DataNotReady => Self::Io(io::Error::other("replica data is not ready")),
       KvError::InvalidKeyspace(_)
       | KvError::KeyspaceCreateRejected { .. }

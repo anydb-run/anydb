@@ -607,46 +607,57 @@ fn lock_and_fetch_shared_returns_value_and_coexists() -> TestResult {
 
 #[test]
 fn commit_plan_prefers_one_pc_then_async_commit() {
-  let one_pc = CommitPlan::select(false, Some(1), 1, false, 0);
+  let one_pc = CommitPlan::select_bounded(false, Some(1), 1, 0, false, 0);
   assert!(one_pc.one_pc && !one_pc.async_commit && one_pc.is_fast());
   assert_eq!(
-    CommitPlan::select(false, Some(1), ONE_PC_MAX_MUTATION_CNT, false, 0),
+    CommitPlan::select_bounded(false, Some(1), ONE_PC_MAX_MUTATION_CNT, 0, false, 0),
     one_pc
   );
   // One extra region with a key count inside the async bound moves to async.
-  let async_commit = CommitPlan::select(false, Some(2), ASYNC_COMMIT_MAX_MUTATION_CNT, false, 0);
+  let async_commit =
+    CommitPlan::select_bounded(false, Some(2), ASYNC_COMMIT_MAX_MUTATION_CNT, 0, false, 0);
   assert!(!async_commit.one_pc && async_commit.async_commit);
   // Beyond the one-phase bound without a second region is classic two-phase.
-  let beyond_one_pc = CommitPlan::select(false, Some(1), ONE_PC_MAX_MUTATION_CNT + 1, false, 0);
+  let beyond_one_pc =
+    CommitPlan::select_bounded(false, Some(1), ONE_PC_MAX_MUTATION_CNT + 1, 0, false, 0);
   assert!(!beyond_one_pc.one_pc && !beyond_one_pc.async_commit && !beyond_one_pc.is_fast());
   assert_eq!(
-    CommitPlan::select(false, Some(2), 1, false, 0),
+    CommitPlan::select_bounded(false, Some(2), 1, 0, false, 0),
     CommitPlan {
       one_pc: false,
       async_commit: true,
     }
   );
-  let slow = CommitPlan::select(false, Some(2), ASYNC_COMMIT_MAX_MUTATION_CNT + 1, false, 0);
+  let slow = CommitPlan::select_bounded(
+    false,
+    Some(2),
+    ASYNC_COMMIT_MAX_MUTATION_CNT + 1,
+    0,
+    false,
+    0,
+  );
   assert!(!slow.one_pc && !slow.async_commit && !slow.is_fast());
   // A pipelined transaction already persisted locks, so both fast shapes stop.
-  let flushed = CommitPlan::select(true, Some(1), 1, false, 0);
+  let flushed = CommitPlan::select_bounded(true, Some(1), 1, 0, false, 0);
   assert!(!flushed.one_pc && !flushed.async_commit);
   // A TiKV 9 shared lock forbids both one-phase and async commit.
-  let shared = CommitPlan::select(false, Some(1), 1, true, 0);
+  let shared = CommitPlan::select_bounded(false, Some(1), 1, 0, true, 0);
   assert!(!shared.one_pc && !shared.async_commit && !shared.is_fast());
   // Async commit is bounded by secondary-key bytes as well as key count.
-  let wide = CommitPlan::select(
+  let wide = CommitPlan::select_bounded(
     false,
     Some(2),
     2,
+    0,
     false,
     ASYNC_COMMIT_MAX_SECONDARY_KEY_BYTE + 1,
   );
   assert!(!wide.one_pc && !wide.async_commit);
-  let exact = CommitPlan::select(
+  let exact = CommitPlan::select_bounded(
     false,
     Some(2),
     2,
+    0,
     false,
     ASYNC_COMMIT_MAX_SECONDARY_KEY_BYTE,
   );

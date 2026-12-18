@@ -1,5 +1,6 @@
-//! Cluster-global schema epoch regressions: DDL of different orgs
-//! continues one sequence, and the convergence wait compares the bare epoch.
+//! Per-database schema version shards: DDL of different orgs advances
+//! independent sequences and the convergence wait compares the published
+//! version with the node watermark.
 
 use std::time::{Duration, Instant};
 
@@ -27,7 +28,7 @@ async fn ver_row(
 }
 
 #[test]
-fn ddl_publishes_one_cluster_epoch_across_orgs() -> TestResult {
+fn ddl_shards_schema_versions_by_org_and_database() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -40,36 +41,38 @@ fn ddl_publishes_one_cluster_epoch_across_orgs() -> TestResult {
     executor
       .create_table(&table_meta(1, 4, 1024, None), budget)
       .await?;
-    let epoch_a = ver_row(&catalog, &schema_epoch_key(), budget).await?;
     let ver_a = ver_row(&catalog, &schema_ver_key(1, DB_ID), budget).await?;
-    assert_eq!(epoch_a.version, 1);
-    assert_eq!(
-      ver_a.version, epoch_a.version,
-      "the per-database row mirrors the cluster epoch"
-    );
+    assert_eq!(ver_a.version, 1);
 
-    // A second org publishes through the same cluster row: its own version
-    // row continues the global sequence instead of restarting at one, so the
-    // two changes can never share an epoch number.
+    // A second org publishes through its own version row instead of
+    // contending on or advancing the first org's sequence.
     executor
       .create_table(&table_meta(2, 5, 1025, None), budget)
       .await?;
-    let epoch_b = ver_row(&catalog, &schema_epoch_key(), budget).await?;
     let ver_b = ver_row(&catalog, &schema_ver_key(2, DB_ID), budget).await?;
+    assert_eq!(ver_b.version, 1);
+
+    // A follow-up DDL of org A only advances org A's database row.
+    executor
+      .create_table(&table_meta(1, 6, 1026, None), budget)
+      .await?;
+    let ver_a2 = ver_row(&catalog, &schema_ver_key(1, DB_ID), budget).await?;
+    assert_eq!(ver_a2.version, 2);
+    let ver_b2 = ver_row(&catalog, &schema_ver_key(2, DB_ID), budget).await?;
+    assert_eq!(ver_b2.version, 1);
     assert!(
-      epoch_b.version > epoch_a.version,
-      "the cluster epoch must advance across orgs"
-    );
-    assert_eq!(
-      ver_b.version, epoch_b.version,
-      "the second database row mirrors the same cluster epoch"
+      catalog
+        .get_raw(&schema_epoch_key(), budget)
+        .await?
+        .is_none(),
+      "DDL must not publish a cluster-global epoch row"
     );
     Ok(())
   })
 }
 
 #[test]
-fn barrier_compares_only_the_cluster_epoch() -> TestResult {
+fn barrier_compares_only_the_published_version() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -93,12 +96,11 @@ fn barrier_compares_only_the_cluster_epoch() -> TestResult {
     let abort = abort_token();
     let budget = TimeoutBudget::new(Some(Instant::now() + Duration::from_secs(5)), None, None);
 
-    // The change was published for a foreign org and database; the org
-    // and database fields are diagnostics and the wait compares the bare
-    // cluster epoch with the reported watermark.
+    // The published version names its org and database; the wait compares the
+    // scalar version with the node watermark.
     let fence = SchemaEpoch {
-      org_id: OrgId::new(7),
-      db_id: DatabaseId::new(9),
+      org_id: OrgId::new(1),
+      db_id: DatabaseId::new(2),
       epoch: 5,
     };
     let barrier = executor.schema_barrier(fence, budget, &abort);

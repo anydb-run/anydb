@@ -258,6 +258,16 @@ fn scope_at(key: &[u8], offset: usize) -> Option<ScopeId> {
   Some(ScopeId::new(u64::from_be_bytes(buf)))
 }
 
+/// Encodes one unique serializable epoch token.
+///
+/// A writer stamps every epoch key it touches with its own transaction
+/// `start_ts`, so a key recreated after garbage collection can never collide
+/// with the token an in-flight transaction recorded earlier.
+#[inline]
+pub fn encode_epoch(epoch: u64) -> [u8; 8] {
+  epoch.to_be_bytes()
+}
+
 /// Decodes an epoch row value, treating a missing row as generation zero.
 ///
 /// A non-empty payload of any width other than eight is corruption, not

@@ -152,7 +152,6 @@ fn valid_default_vector_decodes() -> TestResult {
   assert_eq!(row.col_li, [CoprValue::Vector(vec![1.5, -2.0])]);
   Ok(())
 }
-
 /// One variable-width text column holding two non-UTF-8 bytes.
 fn non_utf8_text_chunk() -> Vec<u8> {
   let mut row_data = Vec::new();

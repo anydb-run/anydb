@@ -7,11 +7,12 @@ use std::{net::Ipv4Addr, rc::Rc, time::Instant};
 
 use anydb_base::{KeyspaceId, TimeoutBudget};
 use anydb_grpc::{GrpcChannel, H2Cfg};
-use anydb_kv::{KeyspaceCodec, KvClient, KvError, PdClient, ScanLockReq, TiKvTransport, table_key};
+use anydb_kv::{KeyspaceCodec, KvClient, KvError, PdClient, ScanLockReq, TiKvTransport};
 use anydb_kv_proto::{
   errorpb, kvrpcpb, metapb,
   tikvpb::{BatchCommandsRequest, BatchCommandsResponse, BatchResp, batch_req, batch_resp},
 };
+use anydb_tuple::encode_i64;
 use hio::{ErrorKind, IoError, Runtime, chan::oneshot, tcp::listen};
 use hipstr::LocalHipStr;
 use prost::Message;
@@ -29,6 +30,13 @@ fn build_scan_lock_info(key: Vec<u8>, lock_ts: u64, primary: Vec<u8>) -> kvrpcpb
     lock_type: kvrpcpb::Op::Put as i32,
     ..Default::default()
   }
+}
+
+fn logical_table_key(table_id: i64, suffix: &[u8]) -> Vec<u8> {
+  let mut out = vec![b't'];
+  out.extend_from_slice(&encode_i64(table_id));
+  out.extend_from_slice(suffix);
+  out
 }
 
 fn split_epoch_region(
@@ -62,22 +70,13 @@ fn scan_lock_round_trips_regroups_on_epoch_mismatch_and_validates_keyspace() -> 
   let rt = Runtime::new().map_err(|_| KvError::RegionError("runtime init failed"))?;
   rt.block_on(async {
     let codec = KeyspaceCodec::new(KeyspaceId::new(7).expect("keyspace"), "ks_7");
-    let start_logical = codec
-      .strip_key(&table_key(&codec, 1024, b"a"))
-      .expect("strip start")
-      .to_vec();
-    let mid_logical = codec
-      .strip_key(&table_key(&codec, 1024, b"m"))
-      .expect("strip mid")
-      .to_vec();
-    let end_logical = codec
-      .strip_key(&table_key(&codec, 1024, b"z"))
-      .expect("strip end")
-      .to_vec();
+    let start_logical = logical_table_key(1024, b"a");
+    let mid_logical = logical_table_key(1024, b"m");
+    let end_logical = logical_table_key(1024, b"z");
     let packed_start = codec.pack_key(&start_logical);
     let packed_mid = codec.pack_key(&mid_logical);
     let packed_end = codec.pack_key(&end_logical);
-    let packed_key = codec.pack_key(&table_key(&codec, 1024, b"b")[codec.prefix().len()..]);
+    let packed_key = codec.pack_key(&logical_table_key(1024, b"b"));
     let foreign_codec = KeyspaceCodec::new(KeyspaceId::new(9).expect("keyspace 9"), "ks_9");
     let foreign_key = foreign_codec.pack_key(b"bad_foreign");
 

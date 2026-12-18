@@ -1,12 +1,9 @@
-//! Schema epoch fence, node lease observation and convergence waits.
+//! Per-database schema version fences, node lease observation and waits.
 //!
-//! Every catalog mutation of the cluster is stamped with one cluster-global
-//! monotonic schema epoch published through [`anydb_catalog::schema_publish_li`].
-//! The epoch row carries no org or database dimension, so one sequence
-//! orders every descriptor change of the cluster and two writers can never
-//! publish the same number. A convergence wait compares the epoch of the change
-//! it published with the scalar a node reports, which makes the comparison
-//! exact: a high-version org can no longer mask a lagging one.
+//! Every `(org_id, db_id)` advances its own monotonic schema version through
+//! [`anydb_catalog::schema_publish_li`], so unrelated databases never publish
+//! through one global version key. A convergence wait compares the version of
+//! the published change with the scalar a node reports.
 
 use core::{
   future::Future,
@@ -18,8 +15,7 @@ use std::time::{Duration, Instant};
 use anydb_base::{TimeoutBudget, TimeoutKind, Tso, strinc, tso_physical_ms};
 use anydb_catalog::{
   NodeLease, NodeLeaseState, NodeLeaseWatch, SchemaDiffKind, SchemaPublishReq, SchemaVerState,
-  TableMeta, node_lease_key, node_lease_prefix, schema_epoch_key, schema_publish_li,
-  schema_ver_key,
+  TableMeta, node_lease_key, node_lease_prefix, schema_publish_li, schema_ver_key,
 };
 use anydb_cdc::CdcChange;
 use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
@@ -41,11 +37,11 @@ const SCHEMA_CAS_RETRY_CNT: u32 = 8;
 impl<B: KvClient> DdlExecutor<B> {
   /// Publishes a schema epoch bump and its incremental diff atomically.
   ///
-  /// The per-database version, the cluster epoch and the diff advance in the
-  /// same transaction through the catalog's single publish entry, and the
-  /// epoch row is the CAS arbitration point: two schema mutations of different
-  /// databases or orgs conflict there and retry instead of publishing
-  /// overlapping epochs.
+  /// The database version and the diff advance in the same transaction through
+  /// the catalog's single publish entry. The per-database version row is the
+  /// CAS arbitration point: two concurrent mutations of the same database
+  /// conflict there and retry, while mutations of different orgs or databases
+  /// never touch the same key.
   pub(super) async fn schema_mutation_li(
     &self,
     meta: &TableMeta,
@@ -56,10 +52,7 @@ impl<B: KvClient> DdlExecutor<B> {
     let raw_li = self
       .backend
       .get(GetReq {
-        key_li: vec![
-          schema_ver_key(meta.org_id.get(), meta.db_id.get()),
-          schema_epoch_key(),
-        ],
+        key_li: vec![schema_ver_key(meta.org_id.get(), meta.db_id.get())],
         ts: start_ts,
         mode: ReadMode::Leader,
         budget,
@@ -67,10 +60,8 @@ impl<B: KvClient> DdlExecutor<B> {
         request_source: Some(crate::INTERNAL_DDL_SOURCE),
       })
       .await?;
-    let mut raw_iter = raw_li.into_iter();
-    let db_raw = raw_iter.next().flatten();
-    let epoch_raw = raw_iter.next().flatten();
-    let state = SchemaVerState::decode(db_raw.as_deref(), epoch_raw.as_deref())?;
+    let db_raw = raw_li.into_iter().next().flatten();
+    let state = SchemaVerState::decode(db_raw.as_deref())?;
     let publish = schema_publish_li(SchemaPublishReq {
       org_id: meta.org_id,
       db_id: meta.db_id,
@@ -244,10 +235,10 @@ impl<B: KvClient> DdlExecutor<B> {
 
   /// Retries one transaction whose snapshot read included `SYS_SCHEMA_VER`.
   ///
-  /// The schema-version row is keyspace-global, so every concurrent catalog
-  /// mutation contends on the same key. A CAS loss is transient: the caller
-  /// re-reads the current descriptor at a fresh `start_ts` and rebuilds the
-  /// whole mutation batch instead of surfacing a serialization failure.
+  /// Concurrent mutations of the same database contend on its own version row,
+  /// while other databases advance independently. A CAS loss is transient: the
+  /// caller re-reads the current descriptor at a fresh `start_ts` and rebuilds
+  /// the whole mutation batch instead of surfacing a serialization failure.
   pub(super) async fn retry_schema_cas<T, F, Fut>(
     &self,
     budget: TimeoutBudget,

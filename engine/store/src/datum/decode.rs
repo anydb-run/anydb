@@ -16,7 +16,7 @@ use jiff::Timestamp;
 use smallvec::SmallVec;
 use uuid::Uuid;
 
-use super::{XMIN_TRAILER_HEADER, decode_v2_col, default_value};
+use super::{decode_v2_col, default_value};
 use crate::error::{Error, Result};
 
 /// Interprets a signed datum through the declared type.
@@ -280,9 +280,7 @@ pub fn parse_prepared_row<'a>(
   verify_checksum: bool,
 ) -> Result<PreparedRow<'a>> {
   let row = RowV2::parse(raw)?;
-  let xmin_only =
-    row.extra().is_some() && raw.len() >= 9 && raw.get(raw.len() - 9) == Some(&XMIN_TRAILER_HEADER);
-  if verify_checksum && !xmin_only {
+  if verify_checksum {
     row.verify_checksum_stream(|id, value, sink| {
       let pg_type = checksum_col_type(ctx.meta, ctx.col_type_by_id, id)?;
       push_checksum_stream_v2(value, pg_type, sink)

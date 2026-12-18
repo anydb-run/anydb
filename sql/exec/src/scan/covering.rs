@@ -148,6 +148,14 @@ impl<B: KvClient> IndexLookUpExec<B> {
     {
       return Ok(None);
     }
+    if let Some(index) = self.index.as_mut() {
+      if index.range_is_empty() {
+        index.done = true;
+      }
+      if index.done {
+        return Ok(None);
+      }
+    }
     if self
       .index
       .as_ref()
@@ -289,50 +297,53 @@ impl<B: KvClient> IndexLookUpExec<B> {
         (true, false) => spec_stop.as_slice(),
         (false, false) => index.origin_stop.as_slice().min(spec_stop.as_slice()),
       };
-      let end_bound = if stop.is_empty() {
-        Bound::Unbounded
-      } else {
-        Bound::Excluded(stop)
-      };
-      for (key_buf, stack) in overlay.range::<[u8], _>((Bound::Included(start), end_bound)) {
-        let key_bytes = key_buf.as_slice();
-        if !key_bytes.starts_with(&prefix) {
-          continue;
-        }
-        let Some(last) = stack.last() else {
-          continue;
+      // Never hand reversed bounds to `BTreeMap::range`; an empty range has no overlay entries.
+      if stop.is_empty() || start < stop {
+        let end_bound = if stop.is_empty() {
+          Bound::Unbounded
+        } else {
+          Bound::Excluded(stop)
         };
-        match &last.value {
-          Some(val) => {
-            let handle_key = if index.dedupe {
-              let entry = IndexEntry {
+        for (key_buf, stack) in overlay.range::<[u8], _>((Bound::Included(start), end_bound)) {
+          let key_bytes = key_buf.as_slice();
+          if !key_bytes.starts_with(&prefix) {
+            continue;
+          }
+          let Some(last) = stack.last() else {
+            continue;
+          };
+          match &last.value {
+            Some(val) => {
+              let handle_key = if index.dedupe {
+                let entry = IndexEntry {
+                  key: key_bytes.to_vec(),
+                  value: val.clone(),
+                };
+                index.spec.decode(&entry)?.handle.encode_handle()
+              } else {
+                index.spec.decode_covering_bytes_into(
+                  key_bytes,
+                  val,
+                  (&cov.plan.need_key_pos_li, &cov.plan.need_include_pos_li),
+                  &mut cov.key_buf,
+                  &mut cov.include_buf,
+                )?;
+                Vec::new()
+              };
+              cov.local_add_li.push(CoveringLocalAdd {
                 key: key_bytes.to_vec(),
                 value: val.clone(),
-              };
-              index.spec.decode(&entry)?.handle.encode_handle()
-            } else {
-              index.spec.decode_covering_bytes_into(
-                key_bytes,
-                val,
-                (&cov.plan.need_key_pos_li, &cov.plan.need_include_pos_li),
-                &mut cov.key_buf,
-                &mut cov.include_buf,
-              )?;
-              Vec::new()
-            };
-            cov.local_add_li.push(CoveringLocalAdd {
-              key: key_bytes.to_vec(),
-              value: val.clone(),
-              handle_key,
-            });
-          }
-          None => {
-            index.local_del_li.insert(key_bytes.to_vec());
+                handle_key,
+              });
+            }
+            None => {
+              index.local_del_li.insert(key_bytes.to_vec());
+            }
           }
         }
-      }
-      if index.reverse {
-        cov.local_add_li.reverse();
+        if index.reverse {
+          cov.local_add_li.reverse();
+        }
       }
     }
     if !cov.local_add_li.is_empty() || !index.local_del_li.is_empty() {
@@ -346,6 +357,14 @@ impl<B: KvClient> IndexLookUpExec<B> {
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
+    if let Some(index) = self.index.as_mut() {
+      if index.range_is_empty() {
+        index.done = true;
+      }
+      if index.done {
+        return Ok(None);
+      }
+    }
     self.prepare_covering_local(ctx).await?;
     ctx.checkpoint().await?;
     if let Some(limit) = self.limit

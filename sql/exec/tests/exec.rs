@@ -174,6 +174,8 @@ mod r7e5k_hash_join_spill;
 mod r7e5l_correlated_local_filter;
 #[path = "exec/r7e5n_exists_prefix_lookup.rs"]
 mod r7e5n_exists_prefix_lookup;
+#[path = "exec/r9p3_covering_empty_range_test.rs"]
+mod r9p3_covering_empty_range_test;
 #[path = "exec/runtime_filter.rs"]
 mod runtime_filter;
 #[path = "exec/sparse_pipeline.rs"]

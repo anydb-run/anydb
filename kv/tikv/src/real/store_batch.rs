@@ -477,18 +477,17 @@ impl TiKvClient {
       let task_index = usize::try_from(batch_resp.task_id)
         .ok()
         .filter(|&idx| idx > 0);
+      let Some(entry) = task_index.and_then(|idx| entry_li.get(idx)) else {
+        return Err((RetryClass::Fatal, KvError::RegionError("region batch miss")));
+      };
       if let Some(handled) = task_index.and_then(|idx| handled_li.get_mut(idx)) {
         *handled = true;
       }
-      let entry = task_index.and_then(|idx| entry_li.get(idx));
       if let Some(error) = batch_resp.region_error {
-        let failing = entry
-          .map(|entry| Rc::clone(&entry.meta))
-          .or_else(|| self.transport.cache().borrow().by_id(batch_resp.task_id))
-          .ok_or((RetryClass::Fatal, KvError::RegionError("region batch miss")))?;
+        let failing = Rc::clone(&entry.meta);
         let class = classify_region_error(&error);
         let mapped = self.region_error(&failing, error);
-        let stale_switch = entry.is_some_and(|e| e.mode.is_stale())
+        let stale_switch = entry.mode.is_stale()
           && class == RetryClass::DataIsNotReady
           && attempt_next < u32::try_from(failing.peer_li.len().max(1)).unwrap_or(u32::MAX);
         if !class.is_retryable() && !stale_switch {
@@ -528,9 +527,6 @@ impl TiKvClient {
           KvError::Coprocessor("tikv store batch task failed"),
         ));
       }
-      let Some(entry) = entry else {
-        return Err((RetryClass::Fatal, KvError::RegionError("region batch miss")));
-      };
       let detail = batch_resp.exec_detail_v2.as_deref();
       attempt_usage.accumulate(source, detail);
       attempt_rtt = attempt_rtt.max(response_rtt(detail));

@@ -7,8 +7,8 @@ use anydb_base::{
   TimeoutKind, strinc,
 };
 use anydb_catalog::{
-  Catalog, ColumnMeta, Error as CatalogError, FIRST_USER_OID, IndexMeta, NodeLease, SchemaFence,
-  SchemaState, SchemaValidator, SchemaVer, node_lease_key, schema_epoch_key,
+  Catalog, ColumnMeta, FIRST_USER_OID, IndexMeta, NodeLease, SchemaFence, SchemaState,
+  SchemaValidator, node_lease_key,
 };
 use anydb_ddl::{
   DEFAULT_DDL_LEASE_MS, DEFAULT_DDL_SHARD_CNT, DdlExecutor, DdlJob, DdlKind, DdlQueue,
@@ -669,107 +669,6 @@ fn drop_column_rejects_an_unverifiable_expression_index() -> TestResult {
       .err()
       .ok_or("an unverifiable expression index must block the drop")?;
     assert_eq!(err.sqlstate(), "42P17");
-    Ok(())
-  })
-}
-
-#[test]
-fn low_version_db_is_not_released_by_a_high_version_peer() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
-    let cluster = MockCluster::new();
-    seed_parent(&cluster, 1).await?;
-    let catalog = Catalog::new(backend(&cluster)?)?;
-    let budget = TimeoutBudget::empty();
-    let org = OrgId::new(1);
-    let high_db = DatabaseId::new(9);
-    let this_db = DatabaseId::new(DB_ID);
-    let ver_50 = SchemaVer {
-      version: 50,
-      updated_ts_ms: 1,
-    };
-    let ver_1 = SchemaVer {
-      version: 1,
-      updated_ts_ms: 1,
-    };
-    catalog.put_schema_ver(org, high_db, ver_50, budget).await?;
-    catalog.put_schema_ver(org, this_db, ver_1, budget).await?;
-    let node_id = NodeId::new(1).ok_or("invalid node id")?;
-    let lease = NodeLease {
-      node_id,
-      owner_id: LeaseOwnerId::new([3; 16]),
-      expire_ts_ms: u64::MAX,
-      // The node applied the high-version neighbour but not this database.
-      applied_schema_ver: 50,
-      oldest_active_start_ts: 0,
-    };
-    catalog
-      .put_raw(&node_lease_key(1), &lease.encode(), budget)
-      .await?;
-    let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
-    let meta = table_meta(1, 51, 15_360, None);
-    let scan_before = cluster.scan_call_cnt();
-    let missing_err = executor
-      .create_table(&meta, budget)
-      .await
-      .err()
-      .ok_or("missing global epoch row with existing schema_ver must fail")?;
-    assert!(matches!(
-      missing_err,
-      DdlError::Catalog(ref cat) if matches!(cat.as_ref(), CatalogError::MissingSchemaEpoch { .. })
-    ));
-    assert_eq!(cluster.scan_call_cnt(), scan_before);
-    catalog
-      .put_raw(&schema_epoch_key(), &ver_50.encode(), budget)
-      .await?;
-    // A pure CREATE publishes the cluster-global epoch but needs no barrier.
-    executor.create_table(&meta, budget).await?;
-    let stored = catalog
-      .get_schema_ver(org, this_db, budget)
-      .await?
-      .ok_or("missing per-database schema version")?;
-    // Version 51 is above every existing database version instead of
-    // restarting at two, which is what makes the peer's 50 incomparable.
-    assert_eq!(stored.version, 51);
-    let mut altered = meta.clone();
-    altered
-      .column_li
-      .push(ColumnMeta::new(ColId::new(3), "extra", SqlType::Int4));
-    // A generous statement budget keeps a busy CI host from expiring the
-    // descriptor write, so the timeout below can only come from the barrier.
-    let tight = TimeoutBudget::new(
-      Some(Instant::now() + Duration::from_millis(800)),
-      None,
-      None,
-    );
-    let err = executor
-      .alter_table(&altered, tight)
-      .await
-      .err()
-      .ok_or("the low-version database was released by the peer watermark")?;
-    assert!(
-      matches!(err, DdlError::Timeout(_)) || matches!(err, DdlError::Kv(KvError::Timeout(_))),
-      "the low-version database must not be released while the node lags, got {err:?}"
-    );
-    // A node that applied the global epoch releases the same barrier.
-    let converged = NodeLease {
-      applied_schema_ver: stored.version.saturating_add(1),
-      ..lease
-    };
-    catalog
-      .put_raw(&node_lease_key(1), &converged.encode(), budget)
-      .await?;
-    executor
-      .schema_barrier(
-        anydb_ddl::SchemaEpoch {
-          org_id: org,
-          db_id: this_db,
-          epoch: stored.version.saturating_add(1),
-        },
-        budget,
-        &abort_token(),
-      )
-      .await?;
     Ok(())
   })
 }

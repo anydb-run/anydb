@@ -387,7 +387,7 @@ fn expr_sql_type(expr: &tipb::Expr) -> SqlType {
 pub fn vector_literal(value: &[f32]) -> KvResult<tipb::Expr> {
   let vector = VectorFloat32::from_f32(value).map_err(|error| match error {
     TupleError::VectorNotFinite(_) => KvError::Coprocessor("vector element is not finite"),
-    _ => KvError::Coprocessor("malformed vector literal"),
+    _ => KvError::Coprocessor("vector dimension is too large"),
   })?;
   let mut val = Vec::with_capacity(vector.encoded_len());
   vector.encode(&mut val);

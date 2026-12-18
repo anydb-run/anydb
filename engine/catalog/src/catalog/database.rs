@@ -87,6 +87,113 @@ impl<B: KvClient> Catalog<B> {
     }
     Ok(diff_li)
   }
+
+  /// Returns the minimum schema version applied by every live compute node.
+  ///
+  /// An expired or missing node lease does not lower the watermark: only live
+  /// nodes can still be in flight. Returns `None` when no node is live, so the
+  /// caller has no proof that any history is safe to drop.
+  pub async fn schema_diff_watermark(
+    &self,
+    budget: TimeoutBudget,
+  ) -> Result<Option<u64>> {
+    let ts = self.backend.tso().await?;
+    let now_ms = tso_physical_ms(ts);
+    let mut watermark: Option<u64> = None;
+    for lease in self.list_node_lease_li(budget).await? {
+      if lease.is_live(now_ms) {
+        watermark = Some(
+          watermark.map_or(lease.applied_schema_ver, |current| {
+            current.min(lease.applied_schema_ver)
+          }),
+        );
+      }
+    }
+    Ok(watermark)
+  }
+
+  /// Truncates schema diffs below the cluster-wide applied watermark.
+  ///
+  /// The watermark is the minimum `applied_schema_ver` across live node leases.
+  /// A diff at the watermark or newer stays durable so an in-flight node can
+  /// still observe its last version, while every older diff is deleted in
+  /// bounded transactions. Without a live node the call is a no-op instead of
+  /// guessing that no node still needs history.
+  pub async fn truncate_schema_diff(&self, budget: TimeoutBudget) -> Result<usize> {
+    let Some(watermark) = self.schema_diff_watermark(budget).await? else {
+      return Ok(0);
+    };
+    if watermark == 0 {
+      return Ok(0);
+    }
+    self.delete_schema_diff_below(watermark, budget).await
+  }
+
+  /// Deletes every schema diff row whose version is below `watermark`.
+  async fn delete_schema_diff_below(
+    &self,
+    watermark: u64,
+    budget: TimeoutBudget,
+  ) -> Result<usize> {
+    let begin = schema_diff_prefix();
+    let end = strinc(&begin).ok_or(Error::CorruptKey)?;
+    let mut cursor = begin;
+    let mut removed = 0_usize;
+    let mut attempt = 0_u32;
+    loop {
+      let ts = self.backend.tso().await?;
+      let pair_li = self
+        .scan_page_at(
+          cursor.clone(),
+          end.clone(),
+          ts,
+          DELETE_CHUNK as u32,
+          budget,
+        )
+        .await?;
+      let cnt = pair_li.len();
+      let Some(last_key) = pair_li.last().map(|(key, _)| key.clone()) else {
+        break;
+      };
+      let mut delete_key_li = Vec::new();
+      for (key, _) in pair_li {
+        let (_, _, version) =
+          crate::key::parse_schema_diff_key(&key).ok_or(Error::CorruptKey)?;
+        if version < watermark {
+          delete_key_li.push(key);
+        }
+      }
+      if !delete_key_li.is_empty() {
+        let primary = delete_key_li.first().ok_or(Error::CorruptKey)?;
+        let mutation_li: Vec<MutationEntry> = delete_key_li
+          .iter()
+          .map(|key| MutationEntry::delete(key))
+          .collect();
+        match self.mutate_at(ts, mutation_li, primary, budget).await {
+          Ok(_) => removed = removed.saturating_add(delete_key_li.len()),
+          Err(Error::Kv(err)) if is_cas_conflict(&err) => {
+            if attempt >= UPDATE_CONFLICT_RETRY_MAX {
+              return Err(Error::Kv(err));
+            }
+            attempt = attempt.saturating_add(1);
+            hio::maybe_yield().await;
+            continue;
+          }
+          Err(err) => return Err(err),
+        }
+      }
+      attempt = 0;
+      if cnt < DELETE_CHUNK {
+        break;
+      }
+      cursor = next_key(&last_key);
+      if cursor >= end {
+        break;
+      }
+    }
+    Ok(removed)
+  }
+
   /// Publishes one database descriptor.
   ///
   /// `DatabaseId(0)` is rejected because the org row lives in the same

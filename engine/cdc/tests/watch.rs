@@ -848,7 +848,7 @@ fn global_fence_preserves_the_latest_revocation_per_organization() -> TestResult
     .ok_or("worker")?;
   let revoke = InvalidationKey::OrgRevoked {
     org_id: OrgId::new(7),
-    engine: EngineKind::Pg,
+    engine: EngineKind::Valkey,
   };
   for (key, ts) in [
     (InvalidationKey::All, 1),

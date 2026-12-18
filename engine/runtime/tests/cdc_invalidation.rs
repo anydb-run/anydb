@@ -72,15 +72,14 @@ fn missing_org_meta_row_revokes_every_engine() {
     from_ref(&CdcChange::delete(org_key(org), Tso::ZERO, ts)),
     &mut out,
   );
-  assert_eq!(out.len(), EngineKind::ALL.len());
-  for (idx, engine) in EngineKind::ALL.into_iter().enumerate() {
-    assert!(
-      matches!(out[idx].0, InvalidationKey::OrgRevoked { org_id, engine: got } if org_id == org && got == engine),
-      "a deleted primary org row must revoke every engine: {:?}",
-      out[idx].0
-    );
-    assert_eq!(out[idx].1, ts);
-  }
+  let expected_li: Vec<(InvalidationKey, Tso)> = EngineKind::ALL
+    .into_iter()
+    .map(|engine| (InvalidationKey::OrgRevoked { org_id: org, engine }, ts))
+    .collect();
+  assert_eq!(
+    out, expected_li,
+    "a deleted primary org row must revoke every engine"
+  );
 }
 
 #[test]

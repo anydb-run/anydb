@@ -367,8 +367,14 @@ fn comparison_range(
   let Some(begin) = encode_value(scope_id, col_ty, &value)? else {
     return Ok(None);
   };
+  let successor = int_successor(col_ty, &value);
+  let next = match successor {
+    IntSuccessor::NotInteger => next_key(&begin),
+    IntSuccessor::Value(next) => encode_value(scope_id, col_ty, &next)?,
+    IntSuccessor::Overflow => None,
+  };
   let (range, full) = match op {
-    BinaryOp::Eq => match next_key(&begin) {
+    BinaryOp::Eq => match next {
       Some(end) => (
         KeyRange::with_bound(KeyBound::Included(begin), KeyBound::Excluded(end)),
         true,
@@ -382,22 +388,19 @@ fn comparison_range(
       KeyRange::with_bound(KeyBound::Unbounded, KeyBound::Excluded(begin)),
       true,
     ),
-    BinaryOp::Le => match next_key(&begin) {
+    BinaryOp::Le => match next {
       Some(end) => (
         KeyRange::with_bound(KeyBound::Unbounded, KeyBound::Excluded(end)),
         true,
       ),
       None => (KeyRange::all(), true),
     },
-    BinaryOp::Gt => match next_key(&begin) {
+    BinaryOp::Gt => match next {
       Some(start) => (
         KeyRange::with_bound(KeyBound::Included(start), KeyBound::Unbounded),
         true,
       ),
-      None => (
-        KeyRange::with_bound(KeyBound::Included(begin.clone()), KeyBound::Excluded(begin)),
-        true,
-      ),
+      None => (empty_range(), true),
     },
     BinaryOp::Ge => (
       KeyRange::with_bound(KeyBound::Included(begin), KeyBound::Unbounded),
@@ -430,13 +433,7 @@ fn comparison_range(
   let Some(range) = bind_scope(range, scope_id) else {
     // The literal lies outside the scan scope: the predicate can never match,
     // so an empty range prunes the whole scan.
-    return Ok(Some((
-      KeyRange::with_bound(
-        KeyBound::Included(Vec::new()),
-        KeyBound::Excluded(Vec::new()),
-      ),
-      full,
-    )));
+    return Ok(Some((empty_range(), full)));
   };
   Ok(Some((range, full)))
 }
@@ -492,6 +489,88 @@ enum RangeValue {
   Uint(u128),
   Float(f64),
   Raw(Vec<u8>),
+}
+
+/// Typed successor of an integer bound.
+///
+/// Integer keys are advanced in their logical domain and re-encoded, so a
+/// tagged key whose payload ends in `0xFF` is never truncated by `strinc`.
+enum IntSuccessor {
+  NotInteger,
+  Value(RangeValue),
+  Overflow,
+}
+
+/// Computes the next logical value for integer key types.
+fn int_successor(col_ty: SqlType, value: &RangeValue) -> IntSuccessor {
+  match (col_ty, value) {
+    (ty, RangeValue::Int(value)) if is_int_type(ty) => {
+      let Some(max) = signed_max(ty) else {
+        return IntSuccessor::NotInteger;
+      };
+      if *value >= max {
+        return IntSuccessor::Overflow;
+      }
+      i64::try_from(*value)
+        .ok()
+        .and_then(|value| value.checked_add(1))
+        .map_or(IntSuccessor::Overflow, |next| {
+          IntSuccessor::Value(RangeValue::Int(i128::from(next)))
+        })
+    }
+    (ty, RangeValue::Uint(value)) if is_int_type(ty) => {
+      let Some(max) = signed_max(ty) else {
+        return IntSuccessor::NotInteger;
+      };
+      let fits = u128::try_from(max).is_ok_and(|max| *value < max);
+      if !fits {
+        return IntSuccessor::Overflow;
+      }
+      i64::try_from(*value)
+        .ok()
+        .and_then(|value| value.checked_add(1))
+        .map_or(IntSuccessor::Overflow, |next| {
+          IntSuccessor::Value(RangeValue::Int(i128::from(next)))
+        })
+    }
+    (ty, RangeValue::Uint(value)) if is_uint_type(ty) => {
+      let Some(max) = unsigned_max(ty) else {
+        return IntSuccessor::NotInteger;
+      };
+      if *value >= max {
+        return IntSuccessor::Overflow;
+      }
+      u64::try_from(*value)
+        .ok()
+        .and_then(|value| value.checked_add(1))
+        .map_or(IntSuccessor::Overflow, |next| {
+          IntSuccessor::Value(RangeValue::Uint(u128::from(next)))
+        })
+    }
+    (ty, RangeValue::Int(value)) if is_uint_type(ty) => {
+      let Some(max) = unsigned_max(ty) else {
+        return IntSuccessor::NotInteger;
+      };
+      if *value < 0 || u128::try_from(*value).is_ok_and(|value| value >= max) {
+        return IntSuccessor::Overflow;
+      }
+      u64::try_from(*value)
+        .ok()
+        .and_then(|value| value.checked_add(1))
+        .map_or(IntSuccessor::Overflow, |next| {
+          IntSuccessor::Value(RangeValue::Uint(u128::from(next)))
+        })
+    }
+    _ => IntSuccessor::NotInteger,
+  }
+}
+
+/// Canonical empty range produced when an integer bound overflows its domain.
+fn empty_range() -> KeyRange {
+  KeyRange::with_bound(
+    KeyBound::Included(Vec::new()),
+    KeyBound::Excluded(Vec::new()),
+  )
 }
 
 impl RangeValue {

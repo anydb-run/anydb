@@ -13,14 +13,11 @@ mod query;
 mod scan;
 mod write;
 
-use std::cell::RefCell;
-
 use anydb_base::KeyRange;
 use anydb_fts_core::TsConfig;
 pub use query::EvalOp;
-use write::PendingCounter;
 pub use write::{
-  CompactReport, DELTA_CANDIDATE_CNT, DELTA_COMPACT_CNT, DELTA_GEN_BITS, generation_of,
+  CompactReport, DELTA_COMPACT_CNT, DELTA_GEN_BITS, generation_of,
 };
 
 use crate::error::Result;
@@ -36,16 +33,6 @@ pub struct ShardedGin {
   key: GinKeySpace,
   /// Tokenizer applied by [`Self::insert_text`].
   tokenizer: TsConfig,
-  /// Delta rows appended per lexeme since its last fold, in escaped form.
-  ///
-  /// The write path increments the counter of every lexeme it touched and
-  /// folds a lexeme once the counter passes [`DELTA_COMPACT_CNT`]. The counter
-  /// keeps folding deterministic without one range scan per write and without
-  /// depending on the document number, so a reused or direct-int document id
-  /// gets the same coverage. The structure is capped: past the cap the
-  /// lowest-count lexemes are dropped, and an evicted lexeme simply restarts
-  /// counting, which only delays a fold and never skips one for good.
-  pending: RefCell<PendingCounter>,
 }
 
 impl ShardedGin {
@@ -54,7 +41,6 @@ impl ShardedGin {
     Ok(Self {
       key: GinKeySpace::new(cfg)?,
       tokenizer: cfg.tokenizer,
-      pending: RefCell::new(PendingCounter::default()),
     })
   }
 
@@ -66,7 +52,6 @@ impl ShardedGin {
     Ok(Self {
       key: GinKeySpace::with_prefix(cfg, prefix)?,
       tokenizer: cfg.tokenizer,
-      pending: RefCell::new(PendingCounter::default()),
     })
   }
 

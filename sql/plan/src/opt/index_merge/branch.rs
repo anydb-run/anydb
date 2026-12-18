@@ -1,5 +1,18 @@
 use super::{predicate::*, *};
 
+/// Result of deriving the static key ranges of one `OR` branch.
+enum BranchBuild {
+  /// Ranges were derived; emit the branch.
+  Branch(IndexMergeBranch),
+  /// The branch predicate is contradictory (empty key range); prune the branch.
+  Empty,
+}
+
+/// Wraps one derived range, reporting a contradictory predicate as empty.
+fn non_empty_range_li(range: KeyRange) -> Option<Vec<KeyRange>> {
+  (!range.is_empty()).then(|| vec![range])
+}
+
 pub(super) struct OrPlanCtx<'a> {
   pub(super) plan: &'a PlanRef<'a>,
   pub(super) scan: &'a ScanNode,
@@ -105,7 +118,9 @@ pub(super) fn try_plan_or_expr(ctx: &OrPlanCtx<'_>, or_expr: ExprId) -> Option<I
       IndexMergeBranchChoice::Index(idx_choice) => build_secondary_branch(&req, idx_choice.index)?,
       IndexMergeBranchChoice::PrimaryKey { .. } => build_pk_branch(&req)?,
     };
-    branch_li.push(branch);
+    if let BranchBuild::Branch(branch) = branch {
+      branch_li.push(branch);
+    }
   }
 
   Some(IndexMergePlan {
@@ -116,7 +131,10 @@ pub(super) fn try_plan_or_expr(ctx: &OrPlanCtx<'_>, or_expr: ExprId) -> Option<I
   })
 }
 
-fn build_secondary_branch(req: &BranchBuildReq<'_>, index: &IndexMeta) -> Option<IndexMergeBranch> {
+fn build_secondary_branch(
+  req: &BranchBuildReq<'_>,
+  index: &IndexMeta,
+) -> Option<BranchBuild> {
   let BranchBuildReq {
     plan,
     meta,
@@ -160,24 +178,22 @@ fn build_secondary_branch(req: &BranchBuildReq<'_>, index: &IndexMeta) -> Option
       upper = tighter_upper(upper, cand_hi);
     }
 
-    let range = KeyRange::with_bound(lower, upper);
-    if range.is_empty() {
-      Vec::new()
-    } else {
-      vec![range]
-    }
+    let Some(range_li) = non_empty_range_li(KeyRange::with_bound(lower, upper)) else {
+      return Some(BranchBuild::Empty);
+    };
+    range_li
   };
 
-  Some(IndexMergeBranch {
+  Some(BranchBuild::Branch(IndexMergeBranch {
     index_id: Some(index.index_id),
     key_col_li,
     filter: Some(filter),
     range_li,
     selectivity,
-  })
+  }))
 }
 
-fn build_pk_branch(req: &BranchBuildReq<'_>) -> Option<IndexMergeBranch> {
+fn build_pk_branch(req: &BranchBuildReq<'_>) -> Option<BranchBuild> {
   let BranchBuildReq {
     plan,
     meta,
@@ -207,13 +223,13 @@ fn build_pk_branch(req: &BranchBuildReq<'_>) -> Option<IndexMergeBranch> {
       let val = datum_as_i64(&datum)?;
       let start = encode_i64(val).to_vec();
       let stop = strinc(&start).map_or(KeyBound::Unbounded, KeyBound::Excluded);
-      return Some(IndexMergeBranch {
+      return Some(BranchBuild::Branch(IndexMergeBranch {
         index_id: None,
         key_col_li,
         filter: Some(filter),
         range_li: vec![KeyRange::with_bound(KeyBound::Included(start), stop)],
         selectivity,
-      });
+      }));
     }
     let range_col = pk_cols[0];
     let mut lower = KeyBound::Unbounded;
@@ -242,19 +258,16 @@ fn build_pk_branch(req: &BranchBuildReq<'_>) -> Option<IndexMergeBranch> {
         _ => return None,
       }
     }
-    let range = KeyRange::with_bound(lower, upper);
-    let range_li = if range.is_empty() {
-      Vec::new()
-    } else {
-      vec![range]
+    let Some(range_li) = non_empty_range_li(KeyRange::with_bound(lower, upper)) else {
+      return Some(BranchBuild::Empty);
     };
-    return Some(IndexMergeBranch {
+    return Some(BranchBuild::Branch(IndexMergeBranch {
       index_id: None,
       key_col_li,
       filter: Some(filter),
       range_li,
       selectivity,
-    });
+    }));
   }
 
   let mut prefix_buf = IndexKeyBuf::new();
@@ -291,19 +304,17 @@ fn build_pk_branch(req: &BranchBuildReq<'_>) -> Option<IndexMergeBranch> {
       lower = tighter_lower(lower, cand_lo);
       upper = tighter_upper(upper, cand_hi);
     }
-    let range = KeyRange::with_bound(lower, upper);
-    if range.is_empty() {
-      Vec::new()
-    } else {
-      vec![range]
-    }
+    let Some(range_li) = non_empty_range_li(KeyRange::with_bound(lower, upper)) else {
+      return Some(BranchBuild::Empty);
+    };
+    range_li
   };
 
-  Some(IndexMergeBranch {
+  Some(BranchBuild::Branch(IndexMergeBranch {
     index_id: None,
     key_col_li,
     filter: Some(filter),
     range_li,
     selectivity,
-  })
+  }))
 }

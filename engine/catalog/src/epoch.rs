@@ -1,27 +1,21 @@
-//! Cluster-global schema epoch sequence and its single write entry point.
+//! Per-database schema version sequence and its single write entry point.
 //!
-//! Every descriptor change of the cluster is stamped with one monotonically
-//! increasing epoch stored in a single `SYS_SCHEMA_VER` row. The row carries no
-//! org or database dimension, so two writers acting on different databases
-//! or different orgs can never publish the same epoch number. Each
-//! per-database `SYS_SCHEMA_VER` row receives that same number, which keeps
-//! per-database readers monotonic and lets the node watermark
-//! (`SYS_NODE_LEASE.applied_schema_ver`) be compared byte for byte with the
-//! epoch a convergence barrier waits for.
+//! Every `(org_id, db_id)` owns an independent monotonically increasing version
+//! stored in its own `SYS_SCHEMA_VER` row. Writers touching different databases
+//! or orgs therefore never contend on one global key.
 //!
 //! A schema change must be published through [`schema_publish_li`]: the batch it
-//! returns writes the per-database version, the cluster epoch and the diff
-//! journal in one transaction. Writing a per-database version without the epoch
-//! CAS would let two unrelated changes share one epoch and break the barrier,
-//! so no production writer bypasses this function.
+//! returns writes the database version and the diff journal in one transaction.
+//! The per-database version CAS arbitrates concurrent changes of that same
+//! database, while unrelated databases advance independently.
 
 use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, tso_physical_ms};
 use anydb_kv::MutationEntry;
 use anydb_kv_proto::kvrpcpb::Assertion;
 
 use crate::{
-  error::{Error, Result},
-  key::{schema_diff_key, schema_epoch_key, schema_ver_key},
+  error::Result,
+  key::{schema_diff_key, schema_ver_key},
   model::{SchemaDiff, SchemaDiffKind, SchemaVer},
 };
 
@@ -30,30 +24,27 @@ use crate::{
 pub struct SchemaVerState {
   /// Per-database row of the database being changed.
   pub db_ver: Option<SchemaVer>,
-  /// Cluster-global epoch row.
-  pub epoch: Option<SchemaVer>,
 }
 
 impl SchemaVerState {
-  /// Decodes the two version rows read at one snapshot.
+  /// Decodes the per-database version row read at one snapshot.
   ///
   /// # Errors
   ///
   /// Returns [`crate::Error::CorruptValue`] for a malformed row.
-  pub fn decode(db_raw: Option<&[u8]>, epoch_raw: Option<&[u8]>) -> Result<Self> {
+  pub fn decode(db_raw: Option<&[u8]>) -> Result<Self> {
     Ok(Self {
       db_ver: db_raw.map(SchemaVer::decode).transpose()?,
-      epoch: epoch_raw.map(SchemaVer::decode).transpose()?,
     })
   }
 }
 
-/// One planned publish of the cluster-global schema epoch.
+/// One planned publish of one per-database schema version.
 #[derive(Debug, Clone)]
 pub struct SchemaPublish {
-  /// Epoch the change installs.
+  /// Version the change installs.
   pub version: u64,
-  /// Mutations that publish the per-database version, the epoch and the diff.
+  /// Mutations that publish the per-database version and the diff.
   pub mutation_li: Vec<MutationEntry>,
 }
 
@@ -78,17 +69,14 @@ pub struct SchemaPublishReq {
 
 /// Plans the single atomic publish of one schema change.
 ///
-/// When both the cluster epoch row and the per-database row are absent, this
-/// initializes the cluster epoch sequence at `1` with `Assertion::NotExist` on
-/// both rows, so concurrent initializers are arbitrated by the single global
-/// epoch key without any prefix scan. If a per-database `SYS_SCHEMA_VER` row
-/// already exists while the cluster epoch row is missing, this returns
-/// [`Error::MissingSchemaEpoch`] instead of scanning the keyspace.
+/// When the per-database row is absent, this initializes its sequence at `1`
+/// with `Assertion::NotExist`, so concurrent initializers of the same database
+/// are arbitrated by its own version key without any prefix scan. An existing
+/// row advances the version by exactly one.
 ///
 /// # Errors
 ///
-/// Returns [`Error::MissingSchemaEpoch`] when a per-database version row is
-/// present without the cluster epoch row, or the diff encoding failure.
+/// Returns the diff encoding failure.
 pub fn schema_publish_li(req: SchemaPublishReq) -> Result<SchemaPublish> {
   let SchemaPublishReq {
     org_id,
@@ -99,20 +87,9 @@ pub fn schema_publish_li(req: SchemaPublishReq) -> Result<SchemaPublish> {
     start_ts,
     state,
   } = req;
-  let version = match (state.epoch, state.db_ver) {
-    (Some(epoch), db_ver) => epoch
-      .version
-      .max(db_ver.map_or(0, |ver| ver.version))
-      .saturating_add(1),
-    (None, None) => 1,
-    (None, Some(db_ver)) => {
-      return Err(Error::MissingSchemaEpoch {
-        org_id,
-        db_id,
-        db_version: db_ver.version,
-      });
-    }
-  };
+  let version = state
+    .db_ver
+    .map_or(1, |db_ver| db_ver.version.saturating_add(1));
   let value = SchemaVer {
     version,
     updated_ts_ms: tso_physical_ms(start_ts),
@@ -131,8 +108,6 @@ pub fn schema_publish_li(req: SchemaPublishReq) -> Result<SchemaPublish> {
   let mutation_li = vec![
     MutationEntry::put(&schema_ver_key(org_id.get(), db_id.get()), &value.encode())
       .with_assertion(presence(state.db_ver.is_some())),
-    MutationEntry::put(&schema_epoch_key(), &value.encode())
-      .with_assertion(presence(state.epoch.is_some())),
     MutationEntry::put(
       &schema_diff_key(org_id.get(), db_id.get(), version),
       &diff.encode()?,
