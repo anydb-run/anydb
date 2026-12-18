@@ -109,11 +109,7 @@ impl<B: KvClient> IndexMergeExec<B> {
             .find(|item| item.index_id == index_id)
             .cloned()
             .ok_or(Error::Invalid("index merge branch references missing index"))?;
-          let range_li: Vec<KeyPair> = if branch.range_li.is_empty() {
-            vec![key_range_bounds(&exec.store.index_range(&index)?)]
-          } else {
-            branch.range_li.iter().map(key_range_bounds).collect()
-          };
+          let range_li: Vec<KeyPair> = branch.range_li.iter().map(key_range_bounds).collect();
           exec = exec.with_branch_index(index, range_li)?;
         }
         None => {
@@ -125,12 +121,18 @@ impl<B: KvClient> IndexMergeExec<B> {
     Ok(exec)
   }
 
-  /// Appends a secondary-index branch scanning `range_li` (full index prefix if empty).
+  /// Appends a secondary-index branch scanning `range_li`.
+  ///
+  /// An empty `range_li` is a pruned branch and adds no scan; an unbounded
+  /// full-index scan must carry an explicit range such as `KeyRange::all()`.
   pub fn with_branch_index(
     mut self,
     index: IndexMeta,
-    mut range_li: Vec<KeyPair>,
+    range_li: Vec<KeyPair>,
   ) -> Result<Self> {
+    if range_li.is_empty() {
+      return Ok(self);
+    }
     let meta = self.store.meta();
     let slot_col_li = self.store.full_projection();
     let pred = index
@@ -152,9 +154,6 @@ impl<B: KvClient> IndexMergeExec<B> {
       expr,
     )?
     .with_handle_kind(meta.handle_kind());
-    if range_li.is_empty() {
-      range_li.push(key_range_bounds(&self.store.index_range(&index)?));
-    }
     self
       .branch_li
       .push(IndexMergeBranchExec::Secondary {
@@ -167,15 +166,14 @@ impl<B: KvClient> IndexMergeExec<B> {
   /// Appends a primary-key handle-range branch scanning `range_li`.
   ///
   /// `TableStore::row_span` already prepends `cached_row_prefix` (including any
-  /// Mode A scope prefix), so an empty range list maps to `(None, None)`
-  /// instead of an explicit `scope_range`.
-  pub fn with_branch_pk(mut self, mut range_li: Vec<KeyPair>) -> Self {
-    if range_li.is_empty() {
-      range_li.push((Vec::new(), Vec::new()));
+  /// Mode A scope prefix), so a full scan uses `KeyRange::all()` bounds
+  /// `(Vec::new(), Vec::new())` and an empty `range_li` adds no scan.
+  pub fn with_branch_pk(mut self, range_li: Vec<KeyPair>) -> Self {
+    if !range_li.is_empty() {
+      self
+        .branch_li
+        .push(IndexMergeBranchExec::PrimaryKey { range_li });
     }
-    self
-      .branch_li
-      .push(IndexMergeBranchExec::PrimaryKey { range_li });
     self
   }
 

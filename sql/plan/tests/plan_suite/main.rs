@@ -41,6 +41,8 @@ mod r7d23_outer_agg_test;
 mod r7d24_limit_pushdown_test;
 mod r7d25_predicate_pushdown_test;
 mod r7e5o_temporal_fold_test;
+mod r9p11_index_merge_test;
+mod r9p1_keyrange_successor_test;
 mod read_strategy_test;
 mod residual_elision_test;
 mod rls;

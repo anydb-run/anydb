@@ -91,6 +91,8 @@ mod r5p2_plugin_srf;
 mod r7a2c_json_table_func_test;
 #[path = "query/r7d19_index_merge.rs"]
 mod r7d19_index_merge;
+#[path = "query/r9p11_index_merge.rs"]
+mod r9p11_index_merge;
 #[path = "query/r7d20_decorrelate.rs"]
 mod r7d20_decorrelate;
 #[path = "query/r7d23_outer_agg.rs"]

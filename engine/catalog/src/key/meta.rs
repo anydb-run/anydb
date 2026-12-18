@@ -226,6 +226,19 @@ pub fn schema_diff_db_prefix(org_id: u64, db_id: u64) -> Vec<u8> {
   out
 }
 
+/// Parses one schema diff key into `(org_id, db_id, version)`.
+pub fn parse_schema_diff_key(key: &[u8]) -> Option<(u64, u64, u64)> {
+  let raw = strip_table_prefix(key, SYS_SCHEMA_DIFF)?;
+  if raw.len() != ID_LEN * 3 {
+    return None;
+  }
+  Some((
+    read_u64(raw.get(..8)?)?,
+    read_u64(raw.get(8..16)?)?,
+    read_u64(raw.get(16..24)?)?,
+  ))
+}
+
 /// Prefix covering every schema diff record.
 pub fn schema_diff_prefix() -> Vec<u8> {
   table_prefix(SYS_SCHEMA_DIFF)

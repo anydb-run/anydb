@@ -11,6 +11,11 @@
 //! hold predicate ranges prewrite in 2PC and re-validate their tracked intervals
 //! (both live locks and committed epoch keys) before sending phase-two `Commit`.
 //!
+//! Historical epoch keys are reclaimed in batches below the oldest active
+//! serializable snapshot. A writer stamps its epoch keys with its own
+//! `start_ts`, so recreating a collected key still differs from every token an
+//! in-flight transaction could have recorded.
+//!
 //! A primary-key equality probe needs no epoch at all: `get`, `batch_get` and
 //! their locking variants record every probed row key in the read set, and
 //! commit locks and re-validates exactly those keys, so a phantom row can only
@@ -20,7 +25,7 @@
 use std::{borrow::Cow, time::Instant};
 
 use anydb_base::{ScopeId, TimeoutBudget, next_key};
-use anydb_catalog::FIRST_USER_PHYS_TABLE_ID;
+use anydb_catalog::{FIRST_USER_PHYS_TABLE_ID, commit_mutation_li_at, is_cas_conflict};
 use anydb_kv::{KvClient, KvError, MutationEntry, ReadMode, ScanLockReq, ScanReq};
 use anydb_kv_proto::kvrpcpb::{Op, PessimisticAction};
 use anydb_tuple::KeyBuf;
@@ -38,10 +43,16 @@ type KeyBoundPair<'a> = (Cow<'a, [u8]>, Cow<'a, [u8]>);
 use crate::{
   error::{Error, Result},
   scope::{
-    decode_epoch, scope_of, ssi_range_bounds, ssi_scope_range, ssi_table_range, ssi_write_key,
-    table_of,
+    decode_epoch, encode_epoch, scope_of, ssi_range_bounds, ssi_scope_range, ssi_table_range,
+    ssi_write_key, table_of,
   },
 };
+
+/// Epoch keys examined and deleted per SSI cleanup batch.
+const SSI_GC_PAGE: u32 = 256;
+
+/// Request source label of SSI epoch cleanup commits.
+const SSI_GC_SOURCE: &str = "internal_ssi_gc";
 
 impl<B: KvClient> SqlTxn<B> {
   /// Reads the predicate epochs inside `[begin, end)` of one table or scope at
@@ -355,19 +366,16 @@ impl<B: KvClient> SqlTxn<B> {
     if state.epoch_write_li.is_empty() {
       return Ok(());
     }
+    let token = encode_epoch(self.start_ts());
     let key_li: Vec<Vec<u8>> = state
       .epoch_write_li
       .keys()
       .map(|key| key.to_vec())
       .collect();
-    let raw_li = self
-      .snapshot_batch_get(&key_li, self.start_ts(), ReadMode::Leader)
-      .await?;
     let mut mutation_li = Vec::with_capacity(key_li.len());
-    for (key, raw) in key_li.iter().zip(raw_li) {
-      let next = decode_epoch(raw.as_deref())?.saturating_add(1);
+    for key in &key_li {
       mutation_li.push(
-        MutationEntry::put(key, &next.to_be_bytes())
+        MutationEntry::put(key, &token)
           .with_pessimistic_action(PessimisticAction::DoConstraintCheck),
       );
     }
@@ -380,6 +388,132 @@ impl<B: KvClient> SqlTxn<B> {
       .ok_or_else(|| Error::Serialization("epoch write has no primary key"))?;
     self.txn.record_mutation_li(mutation_li, &primary)?;
     Ok(())
+  }
+
+  /// Reclaims historical `_s` predicate-epoch keys of one table or scope in
+  /// batches below the serializable safety watermark.
+  ///
+  /// `oldest_active_start_ts` is the oldest `start_ts` among active
+  /// serializable transactions; `None` or zero means no serializable
+  /// transaction is in flight. An epoch key is historical only when its value
+  /// at that watermark equals its latest committed value: its last update
+  /// committed before every active serializable snapshot, so removing it can
+  /// never hide a later write from an in-flight transaction. Keys created or
+  /// changed after the watermark stay intact. Returns the number of deleted
+  /// epoch keys.
+  pub async fn gc_ssi_epoch(
+    &self,
+    phys_table_id: i64,
+    scope_id: Option<ScopeId>,
+    oldest_active_start_ts: Option<u64>,
+  ) -> Result<usize> {
+    let (begin, end) = match scope_id {
+      Some(scope) => ssi_scope_range(phys_table_id, Some(scope)).to_kv_bounds(),
+      None => ssi_table_range(phys_table_id).to_kv_bounds(),
+    };
+    let source = self
+      .request_source
+      .clone()
+      .unwrap_or_else(|| LocalHipStr::from(SSI_GC_SOURCE));
+    let mut cursor = begin;
+    let mut deleted = 0_usize;
+    loop {
+      let start_ts = self.backend.tso().await?;
+      let watermark_ts = oldest_active_start_ts
+        .filter(|&ts| ts != 0)
+        .map_or(start_ts, |ts| ts.min(start_ts));
+      let pair_li = self
+        .backend
+        .scan(ScanReq {
+          begin: cursor.clone(),
+          end: end.clone(),
+          limit: SSI_GC_PAGE,
+          ts: start_ts,
+          mode: ReadMode::Leader,
+          busy_threshold_ms: 0,
+          not_fill_cache: true,
+          request_source: source.clone(),
+          budget: self.budget,
+          now: Instant::now(),
+        })
+        .await?;
+      let full_page = pair_li.len() == SSI_GC_PAGE as usize;
+      let last_key = pair_li.last().map(|(key, _)| key.clone());
+      if pair_li.is_empty() {
+        break;
+      }
+      let key_li: Vec<Vec<u8>> = pair_li.iter().map(|(key, _)| key.clone()).collect();
+      let watermark_raw_li = self
+        .snapshot_batch_get(&key_li, watermark_ts, ReadMode::Leader)
+        .await?;
+      let historical_li: Vec<Vec<u8>> = pair_li
+        .iter()
+        .zip(watermark_raw_li)
+        .filter(|((_, latest), before)| before.as_deref() == Some(latest.as_slice()))
+        .map(|((key, _), _)| key.clone())
+        .collect();
+      if !historical_li.is_empty() {
+        deleted += self
+          .delete_epoch_batch(historical_li, start_ts)
+          .await?;
+      }
+      if !full_page {
+        break;
+      }
+      let Some(last_key) = last_key else {
+        break;
+      };
+      let next = next_key(&last_key);
+      if (!end.is_empty() && next.as_slice() >= end.as_slice()) || next <= cursor {
+        break;
+      }
+      cursor = next;
+    }
+    Ok(deleted)
+  }
+
+  /// Deletes one historical epoch batch, falling back to per-key deletes when
+  /// a concurrent write locks or changes one key of the batch.
+  async fn delete_epoch_batch(&self, key_li: Vec<Vec<u8>>, start_ts: u64) -> Result<usize> {
+    let Some(primary) = key_li.first().cloned() else {
+      return Ok(0);
+    };
+    let mutation_li: Vec<MutationEntry> =
+      key_li.iter().map(|key| MutationEntry::delete(key)).collect();
+    match commit_mutation_li_at(
+      &self.backend,
+      start_ts,
+      mutation_li,
+      &primary,
+      self.budget,
+      SSI_GC_SOURCE,
+    )
+    .await
+    {
+      Ok(_) => Ok(key_li.len()),
+      Err(err) if is_cas_conflict(&err) => {
+        let mut deleted = 0_usize;
+        for key in key_li {
+          let mutation_li = vec![MutationEntry::delete(&key)];
+          match commit_mutation_li_at(
+            &self.backend,
+            start_ts,
+            mutation_li,
+            &key,
+            self.budget,
+            SSI_GC_SOURCE,
+          )
+          .await
+          {
+            Ok(_) => deleted += 1,
+            Err(err) if is_cas_conflict(&err) => {}
+            Err(err) => return Err(err.into()),
+          }
+        }
+        Ok(deleted)
+      }
+      Err(err) => Err(err.into()),
+    }
   }
 }
 
