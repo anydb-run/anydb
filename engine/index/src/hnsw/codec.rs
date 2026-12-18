@@ -15,7 +15,7 @@ use crate::{
     MAX_LEVEL_CAP,
     graph::level_of,
     metric::{VectorMetric, validate_vector},
-    quant::{QuantKind, QuantVector},
+    quant::QuantKind,
   },
 };
 
@@ -113,19 +113,6 @@ pub fn encode_adjacency(neighbor_li: &[u64]) -> Vec<u8> {
 /// Decodes one adjacency row.
 pub fn decode_adjacency(raw: &[u8]) -> Result<Vec<u64>> {
   Ok(decode_node_row(raw)?.neighbor_li)
-}
-
-/// Encodes one adjacency row from the legacy call shape.
-///
-/// The deletion flag and vector payload are accepted only for source
-/// compatibility with existing writers and are intentionally dropped: an
-/// adjacency row stores neither.
-pub(crate) fn encode_node_row(
-  neighbor_li: &[u64],
-  _deleted: bool,
-  _quant: Option<&QuantVector>,
-) -> Vec<u8> {
-  encode_adjacency(neighbor_li)
 }
 
 /// Decodes one adjacency row.

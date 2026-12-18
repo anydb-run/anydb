@@ -23,7 +23,6 @@ use crate::{
       STATE_TAG, TOMBSTONE_TAG, VECTOR_TAG, decode_adjacency, decode_vector,
     },
     metric::VectorMetric,
-    quant::{QuantKind, QuantVector},
   },
   key::Handle,
 };
@@ -61,28 +60,12 @@ type AdjMap = HashMap<AdjKey, NodeAdj>;
 pub(super) struct NodeAdj {
   /// Sorted neighbors of this level.
   pub(super) neighbor_li: Vec<u64>,
-  /// Legacy vector slot kept for the merge call shape; always `None`.
-  pub(super) quant: Option<QuantVector>,
 }
 
 impl NodeAdj {
-  /// Stages one adjacency row, ignoring the legacy vector payload.
-  ///
-  /// Adjacency rows no longer carry a compressed vector, so the kind and
-  /// vector arguments are kept only for source compatibility with writers.
-  pub(super) fn with_vector(_kind: QuantKind, neighbor_li: Vec<u64>, _vector: &[f32]) -> Self {
-    Self {
-      neighbor_li,
-      quant: None,
-    }
-  }
-
   /// Stages one row without a vector payload.
   pub(super) fn plain(neighbor_li: Vec<u64>) -> Self {
-    Self {
-      neighbor_li,
-      quant: None,
-    }
+    Self { neighbor_li }
   }
 }
 

@@ -195,10 +195,7 @@ impl<B: KvClient> KvHnswIndex<B> {
       }
       let ts = self.backend.tso().await?;
       let handle_key = self.handle_key(candidate);
-      match self
-        .get_row_at(&handle_key, ts, budget)
-        .await?
-      {
+      match self.get_row_at(&handle_key, ts, budget).await? {
         Some(stored) => {
           let (existing_space, existing) = decode_forward(&stored)?;
           if existing_space == space && existing == raw {
@@ -229,8 +226,8 @@ impl<B: KvClient> KvHnswIndex<B> {
       } else {
         Assertion::NotExist
       };
-      let mutation = MutationEntry::put(&key, &(candidate as i64).to_be_bytes())
-        .with_assertion(assertion);
+      let mutation =
+        MutationEntry::put(&key, &(candidate as i64).to_be_bytes()).with_assertion(assertion);
       match commit_mutation_li_at(
         &self.backend,
         start_ts,
@@ -595,10 +592,12 @@ impl<B: KvClient> KvHnswIndex<B> {
 
 /// Sleeps one retry delay for a conflicting internal write.
 pub(super) async fn wait_retry(attempt: u32, budget: TimeoutBudget) -> Result<()> {
-  cas_backoff_wait(attempt, budget).await.map_err(|err| match err {
-    anydb_base::Error::Timeout(kind) => Error::Kv(KvError::Timeout(kind)),
-    _ => Error::Kv(KvError::Conflict),
-  })
+  cas_backoff_wait(attempt, budget)
+    .await
+    .map_err(|err| match err {
+      anydb_base::Error::Timeout(kind) => Error::Kv(KvError::Timeout(kind)),
+      _ => Error::Kv(KvError::Conflict),
+    })
 }
 
 /// Splits one forward mapping row into its space byte and handle bytes.

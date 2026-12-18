@@ -13,14 +13,14 @@ mod merge;
 
 use super::{
   AdjKey, AdjMap, DEFAULT_HNSW_MAX_LEVEL, KvHnswIndex, NodeAdj, NodeData, REQUEST_SOURCE, ReadCtx,
+  mapping::wait_retry,
 };
-use super::mapping::wait_retry;
 use crate::{
   error::{Error, Result},
   hnsw::{
     codec::{
       ADJACENCY_TAG, HnswConfig, HnswState, KvHnsw, MARKER_VALUE, decode_node_row,
-      encode_node_row, encode_vector,
+      encode_adjacency, encode_vector,
     },
     graph::{degree_of, level_of},
     metric::{ord_distance, validate_vector},
@@ -116,8 +116,7 @@ impl<B: KvClient> KvHnswIndex<B> {
           .load_existing_adjacency(start_ts, &[node], config, budget)
           .await?;
         let mut mutation_li = Vec::with_capacity(6);
-        let level0_li =
-          self.stage_node_batch(&write_li, &existing, config, &mut mutation_li)?;
+        let level0_li = self.stage_node_batch(&write_li, &existing, config, &mut mutation_li)?;
         self
           .stage_pending_mapping_li(&[node], start_ts, budget, &mut mutation_li)
           .await?;
@@ -176,15 +175,12 @@ impl<B: KvClient> KvHnswIndex<B> {
     let (config, level0_li) = loop {
       let result: WriteStaged = async {
         let start_ts = self.backend.tso().await?;
-        let (config_missing, config) = self
-          .config_for_write(start_ts, dim, budget)
-          .await?;
+        let (config_missing, config) = self.config_for_write(start_ts, dim, budget).await?;
         let existing = self
           .load_existing_adjacency(start_ts, &node_id_li, config, budget)
           .await?;
         let mut mutation_li = Vec::with_capacity(node_li.len() * 6 + 1);
-        let level0_li =
-          self.stage_node_batch(node_li, &existing, config, &mut mutation_li)?;
+        let level0_li = self.stage_node_batch(node_li, &existing, config, &mut mutation_li)?;
         for write in node_li {
           mutation_li.push(MutationEntry::put(
             &self.delta_key(write.node),
@@ -277,8 +273,7 @@ impl<B: KvClient> KvHnswIndex<B> {
   /// Stages vector, adjacency and tombstone mutations for a batch of nodes.
   ///
   /// A rewrite keeps the persisted neighbor lists so the merge can relink the
-  /// node, while every existing adjacency row is re-encoded with the new
-  /// quantized vector so no stale higher-level payload survives.
+  /// node.
   fn stage_node_batch(
     &self,
     node_li: &[NodeWrite<'_>],
@@ -288,7 +283,6 @@ impl<B: KvClient> KvHnswIndex<B> {
   ) -> Result<Vec<Vec<u64>>> {
     let mut level0_li = Vec::with_capacity(node_li.len());
     for write in node_li {
-      let quant = config.quant_kind.quantize(write.vector)?;
       mutation_li.push(MutationEntry::put(
         &self.vector_key(write.node),
         &encode_vector(write.vector)?,
@@ -302,7 +296,7 @@ impl<B: KvClient> KvHnswIndex<B> {
       neighbor_li.dedup();
       mutation_li.push(MutationEntry::put(
         &self.adjacency_key(0, write.node),
-        &encode_node_row(&neighbor_li, false, Some(&quant)),
+        &encode_adjacency(&neighbor_li),
       ));
       let level = level_of(write.node, config.m, config.max_level);
       for layer in 1..=level {
@@ -312,7 +306,7 @@ impl<B: KvClient> KvHnswIndex<B> {
         };
         mutation_li.push(MutationEntry::put(
           &self.adjacency_key(layer_u8, write.node),
-          &encode_node_row(old_neighbor_li, false, Some(&quant)),
+          &encode_adjacency(old_neighbor_li),
         ));
       }
       mutation_li.push(MutationEntry::delete(&self.tombstone_key(write.node)));
@@ -395,10 +389,8 @@ impl<B: KvClient> KvHnswIndex<B> {
     if config.dim != vector.len() {
       return Err(Error::InvalidVector);
     }
-    let quant = config.quant_kind.quantize(vector)?;
-    // Preserve every persisted level of an existing node, refreshing its
-    // quantized payload so a rewrite cannot strip the upper-layer rows that
-    // keep the graph connected above level 0.
+    // Preserve every persisted level of an existing node so a rewrite cannot
+    // strip the upper-layer rows that keep the graph connected above level 0.
     let level = level_of(node, config.m, config.max_level);
     let level0_key = self.adjacency_key(0, node);
     let mut level0_neighbor_li = if neighbor_li.is_empty() {
@@ -426,7 +418,7 @@ impl<B: KvClient> KvHnswIndex<B> {
     for (layer_u8, neighbor_li) in adj_li {
       txn.put(
         &self.adjacency_key(layer_u8, node),
-        &encode_node_row(&neighbor_li, false, Some(&quant)),
+        &encode_adjacency(&neighbor_li),
       )?;
     }
     txn.put(&self.delta_key(node), &MARKER_VALUE)?;

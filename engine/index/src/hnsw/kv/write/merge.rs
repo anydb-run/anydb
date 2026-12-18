@@ -147,10 +147,7 @@ impl<B: KvClient> KvHnswIndex<B> {
         None => {
           for layer in 0..=level {
             let layer = u8::try_from(layer).map_err(|_| Error::IdOverflow)?;
-            overlay.insert(
-              (layer, *node),
-              NodeAdj::with_vector(config.quant_kind, Vec::new(), &vector),
-            );
+            overlay.insert((layer, *node), NodeAdj::plain(Vec::new()));
           }
           current = Some((*node, level));
         }
@@ -206,11 +203,7 @@ impl<B: KvClient> KvHnswIndex<B> {
             .copied()
             .filter(|id| !cleanup_set.contains(id))
             .collect();
-          let row = match data.vector.as_deref() {
-            Some(vector) => NodeAdj::with_vector(config.quant_kind, kept, vector),
-            None => NodeAdj::plain(kept),
-          };
-          edge_write_li.push(((layer_u8, neighbor), row));
+          edge_write_li.push(((layer_u8, neighbor), NodeAdj::plain(kept)));
         }
       }
     }
@@ -226,7 +219,7 @@ impl<B: KvClient> KvHnswIndex<B> {
     for ((level, node), row) in &overlay {
       mutation_li.push(MutationEntry::put(
         &self.adjacency_key(*level, *node),
-        &encode_node_row(&row.neighbor_li, false, row.quant.as_ref()),
+        &encode_adjacency(&row.neighbor_li),
       ));
     }
     // A cleaned node leaves no mapping behind: the merge drops both mapping
@@ -380,10 +373,7 @@ impl<B: KvClient> KvHnswIndex<B> {
         .find_map(|(selected_layer, list)| (*selected_layer == layer_u8).then(|| list.clone()))
         .unwrap_or_default();
       // Empty rows still record that the node occupies this level.
-      write_li.push((
-        (layer_u8, node),
-        NodeAdj::with_vector(config.quant_kind, selected.clone(), vector),
-      ));
+      write_li.push(((layer_u8, node), NodeAdj::plain(selected.clone())));
       if selected.is_empty() {
         continue;
       }
@@ -417,11 +407,7 @@ impl<B: KvClient> KvHnswIndex<B> {
       };
       for (neighbor, list, neighbor_vector) in pending {
         let list = self.prune_list(neighbor_vector.as_deref(), list, degree, &prune_data);
-        let row = match neighbor_vector.as_deref() {
-          Some(value) => NodeAdj::with_vector(config.quant_kind, list, value),
-          None => NodeAdj::plain(list),
-        };
-        write_li.push(((layer_u8, neighbor), row));
+        write_li.push(((layer_u8, neighbor), NodeAdj::plain(list)));
       }
     }
     for (key, row) in write_li {
