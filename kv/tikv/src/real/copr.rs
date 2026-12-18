@@ -179,26 +179,30 @@ impl TiKvClient {
     } else {
       task.range.start.clone()
     };
+    if desc && cursor <= task.range.start {
+      return Ok(());
+    }
     let mut ramp = PagingRamp::new(req.paging_size, MAX_PAGING_SIZE);
     let mut round = RequestRound::new(req.budget, self.abort());
     loop {
+      if desc && cursor <= task.range.start {
+        break;
+      }
       // A page boundary or region split may land in a new region. Ascending
       // scans resolve the region holding the lower bound; a descending scan
       // resolves the region just below its current upper bound.
       let meta = if desc {
-        let Some(meta) = self
+        self
           .region_before_async_with(&cursor, &task.range.start, req.budget)
           .await?
-        else {
-          break;
-        };
-        meta
       } else {
         self.region_for_async_with(&cursor, req.budget).await?
       };
       let region_lower = task.range.start.clone().max(meta.start_key.clone());
       let upper = if desc {
-        clamp_region_end(&meta.end_key, &cursor)
+        // Route metadata may cross the keyspace bounds; the read itself stays
+        // clipped to the requested range.
+        cursor.clone()
       } else {
         clamp_region_end(&meta.end_key, &task.range.end)
       };
@@ -383,16 +387,15 @@ impl TiKvClient {
     } else {
       task.range.start.clone()
     };
+    if desc && cursor <= task.range.start {
+      return Ok(());
+    }
     let mut round = RequestRound::new(req.budget, self.abort());
     loop {
       let meta = if desc {
-        let Some(meta) = self
+        self
           .region_before_async_with(&cursor, &task.range.start, req.budget)
           .await?
-        else {
-          return Ok(());
-        };
-        meta
       } else {
         self.region_for_async_with(&cursor, req.budget).await?
       };
@@ -402,12 +405,16 @@ impl TiKvClient {
         cursor.clone()
       };
       let region_end = if desc {
-        clamp_region_end(&meta.end_key, &cursor)
+        // Route metadata may cross the keyspace bounds; the read itself stays
+        // clipped to the requested range.
+        cursor.clone()
       } else {
         clamp_region_end(&meta.end_key, &task.range.end)
       };
       if region_end <= region_lower {
-        return Ok(());
+        return Err(KvError::RegionError(
+          "descending coprocessor region does not cover upper bound",
+        ));
       }
       let window = self.window(meta.store_id);
       let at = Instant::now();

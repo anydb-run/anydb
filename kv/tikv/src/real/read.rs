@@ -595,21 +595,17 @@ impl TiKvClient {
       if out.len() >= req.limit as usize {
         break;
       }
-      let Some(meta) = self
+      let meta = self
         .region_before_async_with(&upper, &range.start, req.budget)
-        .await?
-      else {
-        break;
-      };
+        .await?;
       let region_lower = meta.start_key.clone().max(range.start.clone());
-      let effective_upper = if meta.end_key.is_empty() || upper <= meta.end_key {
-        upper.clone()
-      } else {
-        meta.end_key.clone()
-      };
-      let mut region_upper = effective_upper.clone();
+      // Route metadata may cross the keyspace bounds; the read itself stays
+      // clipped to the requested keyspace range.
+      let mut region_upper = upper.clone();
       if region_upper <= region_lower {
-        break;
+        return Err(KvError::RegionError(
+          "reverse scan region does not cover upper bound",
+        ));
       }
       loop {
         let taken = u32::try_from(out.len()).unwrap_or(u32::MAX);

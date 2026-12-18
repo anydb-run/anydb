@@ -466,9 +466,7 @@ impl TiKvClient {
     let mut cursor = upper_key;
     let mut walked = 0_usize;
     while lower < cursor.as_slice() && walked < limit {
-      let Some(meta) = self.region_before_async(&cursor, lower).await? else {
-        break;
-      };
+      let meta = self.region_before_async(&cursor, lower).await?;
       let next = if meta.start_key.is_empty() {
         lower.to_vec()
       } else {

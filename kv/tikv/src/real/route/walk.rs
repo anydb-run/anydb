@@ -69,45 +69,39 @@ impl TiKvClient {
     &self,
     upper: &[u8],
     lower: &[u8],
-  ) -> KvResult<Option<Rc<RegionMeta>>> {
+  ) -> KvResult<Rc<RegionMeta>> {
     self
       .region_before_async_with(upper, lower, TimeoutBudget::empty())
       .await
   }
 
-  /// Resolves the region holding keys below `upper` under `budget`.
-  ///
-  /// A resident region answers immediately. Otherwise PD resolves the region
-  /// containing `upper`; when `upper` is exactly a region start, PD's
-  /// predecessor lookup returns the region below it. Both are single RPCs, so
-  /// a descending scan over an arbitrarily large keyspace locates its next
-  /// region in O(1) instead of the previous bounded backward walk, which
-  /// silently returned zero rows once the range spanned more regions than the
-  /// warm limit.
-  pub(in crate::real) async fn region_before_async_with(
-    &self,
-    upper: &[u8],
-    _lower: &[u8],
-    budget: TimeoutBudget,
-  ) -> KvResult<Option<Rc<RegionMeta>>> {
-    if let Some(meta) = self
+  /// Resident region spanning the exclusive boundary `upper` with a leader.
+  fn cached_before_upper(&self, upper: &[u8]) -> Option<Rc<RegionMeta>> {
+    self
       .transport
       .cache()
       .borrow()
       .find_before(upper)
       .filter(|meta| meta.has_leader())
-    {
-      return Ok(Some(meta));
-    }
-    // An exclusive upper bound outside the keyspace has no containing region
-    // here, so the predecessor lookup below is the only valid path for it.
-    if upper < self.keyspace.end_key() {
-      let covering = self.region_for_async_with(upper, budget).await?;
-      // The region containing `upper` also holds every key below it, which is
-      // the common case for a cursor inside a region.
-      if covering.start_key.as_slice() < upper {
-        return Ok(Some(covering));
-      }
+  }
+
+  /// Resolves the region serving the keys below `upper` under `budget`.
+  ///
+  /// Every returned region proves `start < upper <= end`, where an empty end
+  /// key is the protocol's infinite upper bound. PD `GetRegion` distinguishes
+  /// an upper bound inside a region (including a region crossing the keyspace
+  /// end) from an exact region boundary; only the boundary case asks for the
+  /// adjacent predecessor. A missing, leaderless or non-adjacent route is
+  /// retried under the caller's original budget and fails explicitly once the
+  /// retry policy or budget is exhausted instead of completing a partial scan.
+  pub(in crate::real) async fn region_before_async_with(
+    &self,
+    upper: &[u8],
+    _lower: &[u8],
+    budget: TimeoutBudget,
+  ) -> KvResult<Rc<RegionMeta>> {
+    if let Some(meta) = self.cached_before_upper(upper) {
+      return Ok(meta);
     }
     if self.retry_cfg.max_attempt == 0 {
       return Err(KvError::Flow(FlowError::RetryExhausted));
@@ -118,8 +112,11 @@ impl TiKvClient {
     let mut attempt = 0_u32;
     loop {
       precheck(budget, Instant::now(), Some(&self.abort)).map_err(map_flow_error)?;
+      if let Some(meta) = self.cached_before_upper(upper) {
+        return Ok(meta);
+      }
       let entry_res = with_budget(
-        pd.get_prev_region(&bound),
+        pd.get_region(&bound),
         budget,
         Instant::now(),
         Some(&self.abort),
@@ -128,7 +125,27 @@ impl TiKvClient {
       .map_err(map_flow_error)?;
       let entry = match entry_res {
         Ok(Some(entry)) => entry,
-        Ok(None) => return Ok(None),
+        Ok(None) => {
+          attempt = attempt.saturating_add(1);
+          self.emit_route_diag(RouteDiagEvent {
+            event: "get_region_empty_retry",
+            key: Some(upper),
+            region_id: 0,
+            version: 0,
+            has_leader: false,
+            attempt,
+          });
+          wait_retry_step(
+            self.retry_cfg,
+            RetryClass::RegionStale,
+            attempt,
+            budget,
+            &self.abort,
+            KvError::RegionError("pd returned no region covering upper bound"),
+          )
+          .await?;
+          continue;
+        }
         Err(error) => {
           attempt = attempt.saturating_add(1);
           let class = classify_refresh_error(&error);
@@ -136,38 +153,17 @@ impl TiKvClient {
           continue;
         }
       };
-      match decode_route(entry)? {
-        DecodedRoute::Ready(meta) => {
-          // A predecessor that stops below `upper` leaves an uncached interval
-          // between them; report the miss instead of skipping that interval.
-          if !meta.end_key.is_empty() && meta.end_key.as_slice() < upper {
-            return Ok(None);
-          }
-          let _ = self.transport.cache().borrow_mut().insert_route(meta);
-          if let Some(found) = self
-            .transport
-            .cache()
-            .borrow()
-            .find_before(upper)
-            .filter(|found| found.has_leader())
-          {
-            return Ok(Some(found));
-          }
-          attempt = attempt.saturating_add(1);
-          wait_retry_step(
-            self.retry_cfg,
-            RetryClass::RegionStale,
-            attempt,
-            budget,
-            &self.abort,
-            KvError::RegionError("predecessor did not cover upper bound"),
-          )
-          .await?;
-        }
-        DecodedRoute::Leaderless(meta) => {
+      let (meta, leader_ready) = match decode_route(entry)? {
+        DecodedRoute::Ready(meta) => (meta, true),
+        DecodedRoute::Leaderless(meta) => (meta, false),
+      };
+      let starts_before = meta.start_key.as_slice() < upper;
+      let covers_upper = meta.end_key.is_empty() || upper <= meta.end_key.as_slice();
+      if starts_before && covers_upper {
+        if !leader_ready {
           attempt = attempt.saturating_add(1);
           self.emit_route_diag(RouteDiagEvent {
-            event: "predecessor_leaderless",
+            event: "region_before_leaderless",
             key: Some(upper),
             region_id: meta.id,
             version: meta.epoch.version,
@@ -180,11 +176,151 @@ impl TiKvClient {
             attempt,
             budget,
             &self.abort,
-            KvError::RegionError("predecessor has no leader"),
+            KvError::RegionError("region before upper bound has no leader"),
           )
           .await?;
+          continue;
+        }
+        let _ = self.transport.cache().borrow_mut().insert_route(meta);
+        if let Some(found) = self.cached_before_upper(upper) {
+          return Ok(found);
+        }
+        attempt = attempt.saturating_add(1);
+        wait_retry_step(
+          self.retry_cfg,
+          RetryClass::RegionStale,
+          attempt,
+          budget,
+          &self.abort,
+          KvError::RegionError("region cache did not retain the upper bound route"),
+        )
+        .await?;
+        continue;
+      }
+      if meta.start_key.as_slice() == upper {
+        // `upper` is exactly this region's start key, so the region holding
+        // the keys below it is the adjacent predecessor PD exposes only at an
+        // exact boundary.
+        let prev_res = with_budget(
+          pd.get_prev_region(&bound),
+          budget,
+          Instant::now(),
+          Some(&self.abort),
+        )
+        .await
+        .map_err(map_flow_error)?;
+        let prev = match prev_res {
+          Ok(Some(entry)) => entry,
+          Ok(None) => {
+            attempt = attempt.saturating_add(1);
+            self.emit_route_diag(RouteDiagEvent {
+              event: "get_prev_region_empty_retry",
+              key: Some(upper),
+              region_id: meta.id,
+              version: meta.epoch.version,
+              has_leader: leader_ready,
+              attempt,
+            });
+            wait_retry_step(
+              self.retry_cfg,
+              RetryClass::RegionStale,
+              attempt,
+              budget,
+              &self.abort,
+              KvError::RegionError("pd returned no predecessor at region boundary"),
+            )
+            .await?;
+            continue;
+          }
+          Err(error) => {
+            attempt = attempt.saturating_add(1);
+            let class = classify_refresh_error(&error);
+            wait_retry_step(self.retry_cfg, class, attempt, budget, &self.abort, error).await?;
+            continue;
+          }
+        };
+        match decode_route(prev)? {
+          DecodedRoute::Ready(prev) => {
+            let prev_starts_before = prev.start_key.as_slice() < upper;
+            let prev_covers = prev.end_key.is_empty() || upper <= prev.end_key.as_slice();
+            if !prev_starts_before || !prev_covers {
+              attempt = attempt.saturating_add(1);
+              self.emit_route_diag(RouteDiagEvent {
+                event: "predecessor_not_adjacent_retry",
+                key: Some(upper),
+                region_id: prev.id,
+                version: prev.epoch.version,
+                has_leader: true,
+                attempt,
+              });
+              wait_retry_step(
+                self.retry_cfg,
+                RetryClass::RegionStale,
+                attempt,
+                budget,
+                &self.abort,
+                KvError::RegionError("predecessor does not cover the upper bound"),
+              )
+              .await?;
+              continue;
+            }
+            let _ = self.transport.cache().borrow_mut().insert_route(prev);
+            if let Some(found) = self.cached_before_upper(upper) {
+              return Ok(found);
+            }
+            attempt = attempt.saturating_add(1);
+            wait_retry_step(
+              self.retry_cfg,
+              RetryClass::RegionStale,
+              attempt,
+              budget,
+              &self.abort,
+              KvError::RegionError("region cache did not retain the predecessor route"),
+            )
+            .await?;
+            continue;
+          }
+          DecodedRoute::Leaderless(prev) => {
+            attempt = attempt.saturating_add(1);
+            self.emit_route_diag(RouteDiagEvent {
+              event: "predecessor_leaderless",
+              key: Some(upper),
+              region_id: prev.id,
+              version: prev.epoch.version,
+              has_leader: false,
+              attempt,
+            });
+            wait_retry_step(
+              self.retry_cfg,
+              RetryClass::LeaderChanged,
+              attempt,
+              budget,
+              &self.abort,
+              KvError::RegionError("predecessor has no leader"),
+            )
+            .await?;
+            continue;
+          }
         }
       }
+      attempt = attempt.saturating_add(1);
+      self.emit_route_diag(RouteDiagEvent {
+        event: "region_before_uncovered_retry",
+        key: Some(upper),
+        region_id: meta.id,
+        version: meta.epoch.version,
+        has_leader: leader_ready,
+        attempt,
+      });
+      wait_retry_step(
+        self.retry_cfg,
+        RetryClass::RegionStale,
+        attempt,
+        budget,
+        &self.abort,
+        KvError::RegionError("pd region does not cover the upper bound"),
+      )
+      .await?;
     }
   }
 

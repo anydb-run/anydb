@@ -364,13 +364,10 @@ impl TiKvClient {
     if let Some(next) = cached {
       return Ok((*next).clone());
     }
-    match self
+    let next = self
       .region_before_async_with(request_end, request_start, budget)
-      .await?
-    {
-      Some(next) => Ok((*next).clone()),
-      None => Err(KvError::RegionError("region before upper bound not found")),
-    }
+      .await?;
+    Ok((*next).clone())
   }
 }
 
