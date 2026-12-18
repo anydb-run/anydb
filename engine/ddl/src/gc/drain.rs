@@ -10,16 +10,18 @@ use core::slice;
 use std::time::Instant;
 
 use anydb_base::{TimeoutBudget, TimeoutKind, next_key, strinc};
-use anydb_catalog::{commit_mutation_li, gc_task_prefix, is_cas_conflict};
+use anydb_catalog::{commit_mutation_li, gc_task_key, gc_task_prefix, is_cas_conflict};
 use anydb_kv::{
   GcBound, GcCoordinator, GcDestroyTask, GcPd, KvClient, KvError, MutationEntry, ReadMode, ScanReq,
 };
 use anydb_kv_proto::kvrpcpb::Assertion;
-use anydb_tuple::TABLE_PREFIX;
+use anydb_tuple::{ID_LEN, PREFIX_LEN, TABLE_PREFIX};
 use hio_sync::AbortToken;
 use log::warn;
 
-use super::{GC_TASK_PAGE, GcDrain, GcPrefix, GcQueue, GcRoute, GcTask, NoGcPd, validate_task};
+use super::{
+  GC_TASK_PAGE, GcDrain, GcPrefix, GcQueue, GcRoute, GcTarget, GcTask, NoGcPd, validate_task,
+};
 use crate::error::{Error, Result};
 
 /// Largest SQL range retired as ordinary MVCC tombstones instead of a range
@@ -27,6 +29,14 @@ use crate::error::{Error, Result};
 const GC_SMALL_RANGE_KEYS: usize = 1_024;
 /// Deletions committed by one small-range MVCC batch.
 const GC_DELETE_BATCH: usize = 256;
+/// Suffix of a quarantined task key below the `SYS_GC_TASK` table prefix.
+///
+/// A live task key is exactly `org_id` plus `task_id` wide, so the extra byte
+/// keeps quarantined rows out of the active scan while leaving them visible to
+/// `pending_li` and manual inspection or deletion.
+const GC_QUARANTINE_TAG: u8 = b'q';
+/// Width of one live `SYS_GC_TASK(org_id, task_id)` key.
+const LIVE_TASK_KEY_LEN: usize = PREFIX_LEN + ID_LEN * 2;
 
 impl GcQueue {
   /// Retires every task of the scanning keyspace the safe point passed.
@@ -95,7 +105,8 @@ impl GcQueue {
     }
     self.last_safe_point = self.last_safe_point.max(safe_point.gc_safe_point);
     let scan_keyspace = backend.keyspace().id().get();
-    let (mut task_li, poison_key_li) = self.drain_task_li(backend, budget).await?;
+    let (mut task_li, quarantine_li, poison_key_li) =
+      self.drain_task_li(backend, budget).await?;
     // A malformed or invalid row can never become drainable, so retire the dead
     // letter immediately instead of rewriting it on every round.
     if !poison_key_li.is_empty() {
@@ -110,36 +121,20 @@ impl GcQueue {
       if abort.is_aborted() {
         break;
       }
-      let (task_backend, task_coordinator, task_keyspace) =
-        if task.keyspace_id == 0 || task.keyspace_id == scan_keyspace {
-          (backend, coordinator, scan_keyspace)
-        } else if let Some(target) = target_li.iter().find(|target| target.matches(&task)) {
-          (
-            target.backend,
-            &target.coordinator,
-            target.backend.keyspace().id().get(),
-          )
-        } else {
-          // Another runtime owns this keyspace; this scan must not destroy it.
-          continue;
-        };
-      let bound = if task_keyspace == scan_keyspace {
-        safe_point
-      } else {
-        match bound_cache
-          .iter()
-          .find(|(id, _)| *id == task_keyspace)
-          .copied()
-        {
-          Some((_, cached)) => cached,
-          None => {
-            let observed =
-              GcBound::from_state(&pd.get_gc_state(task_keyspace).await.map_err(Error::from)?);
-            bound_cache.push((task_keyspace, observed));
-            observed
-          }
-        }
+      let Some((task_backend, task_coordinator, task_keyspace)) =
+        select_task_target(target_li, backend, coordinator, scan_keyspace, &task)
+      else {
+        // Another runtime owns this keyspace; this scan must not destroy it.
+        continue;
       };
+      let bound = task_bound(
+        pd,
+        safe_point,
+        scan_keyspace,
+        task_keyspace,
+        &mut bound_cache,
+      )
+      .await?;
       // A task of another keyspace is only destroyable once that keyspace's own
       // safe point passed its drop timestamp.
       if !bound.allows_destroy(task.drop_ts) {
@@ -165,14 +160,66 @@ impl GcQueue {
           if !permanent_destroy_rejection(kv) {
             return Err(err);
           }
-          // The safety guard will reject this range forever, so retire the
-          // dead letter instead of pinning every later org task behind
-          // it.
+          // The safety guard will keep rejecting this range, but deleting the
+          // row would erase the only record of data that still needs cleanup.
+          // Move it to the quarantine namespace so later tasks keep moving
+          // while the row stays inspectable, retryable and removable.
           warn!(
             "quarantining GC task {} after a permanent rejection: {err}",
             task.task_id
           );
+          Self::quarantine_task(backend, &key, &task, budget).await?;
+        }
+      }
+    }
+    for (key, task) in quarantine_li {
+      if abort.is_aborted() {
+        break;
+      }
+      let Some((task_backend, task_coordinator, task_keyspace)) =
+        select_task_target(target_li, backend, coordinator, scan_keyspace, &task)
+      else {
+        continue;
+      };
+      let bound = task_bound(
+        pd,
+        safe_point,
+        scan_keyspace,
+        task_keyspace,
+        &mut bound_cache,
+      )
+      .await?;
+      if !bound.allows_destroy(task.drop_ts) {
+        continue;
+      }
+      let retire = RetireTask {
+        coordinator: task_coordinator,
+        backend: task_backend,
+        safe_point: bound,
+        task: &task,
+        budget,
+        abort,
+      };
+      match self.retire_task(&retire).await {
+        Ok(()) => {
+          done = done.saturating_add(task.range_li.len());
           Self::delete_task_li(backend, vec![key], budget).await?;
+          warn!(
+            "retired quarantined GC task {} after retry",
+            task.task_id
+          );
+        }
+        Err(err) => {
+          let Error::Kv(kv) = &err else {
+            return Err(err);
+          };
+          if permanent_destroy_rejection(kv) {
+            warn!("GC task {} remains quarantined: {err}", task.task_id);
+          } else {
+            // A transient retry failure must not stall the live queue; the
+            // quarantined row survives for the next round.
+            warn!("quarantined GC task {} retry failed: {err}", task.task_id);
+          }
         }
       }
     }
@@ -184,11 +231,16 @@ impl GcQueue {
     &self,
     backend: &B,
     budget: TimeoutBudget,
-  ) -> Result<(Vec<(Vec<u8>, GcTask)>, Vec<Vec<u8>>)> {
+  ) -> Result<(
+    Vec<(Vec<u8>, GcTask)>,
+    Vec<(Vec<u8>, GcTask)>,
+    Vec<Vec<u8>>,
+  )> {
     let begin = gc_task_prefix();
     let end = strinc(&begin).unwrap_or_else(|| vec![TABLE_PREFIX + 1]);
     let mut cursor = begin;
     let mut out = Vec::new();
+    let mut quarantine = Vec::new();
     let mut poison_key_li = Vec::new();
     // One TSO pins the whole listing, so every page reads the same snapshot and
     // `repair_at` validates against the timestamp that produced the task list.
@@ -213,6 +265,24 @@ impl GcQueue {
       };
       let full_page = pair_li.len() == GC_TASK_PAGE as usize;
       for (key, raw) in pair_li {
+        if is_quarantine_key(&key) {
+          match GcTask::decode(&raw) {
+            Ok(task) if task.is_finalised() => {
+              if let Err(err) = validate_task(&task) {
+                warn!(
+                  "leaving invalid quarantined SYS_GC_TASK row for manual repair: {err}"
+                );
+              } else {
+                quarantine.push((key, task));
+              }
+            }
+            Ok(_) => warn!("leaving unfinalised quarantined SYS_GC_TASK row untouched"),
+            Err(err) => {
+              warn!("leaving malformed quarantined SYS_GC_TASK row for manual repair: {err}");
+            }
+          }
+          continue;
+        }
         let mut task = match GcTask::decode(&raw) {
           Ok(task) => task,
           Err(err) => {
@@ -246,7 +316,7 @@ impl GcQueue {
         break;
       }
     }
-    Ok((out, poison_key_li))
+    Ok((out, quarantine, poison_key_li))
   }
 
   /// Retires every range of one task through its own GC track.
@@ -370,6 +440,29 @@ impl GcQueue {
       Err(err) => Err(Error::from(err)),
     }
   }
+
+  /// Moves one permanently rejected task into the quarantine namespace.
+  ///
+  /// The move is atomic, so an observer sees either the original live row or
+  /// the quarantined copy. A lost CAS means another node already retired or
+  /// quarantined the row.
+  async fn quarantine_task<B: KvClient>(
+    backend: &B,
+    key: &[u8],
+    task: &GcTask,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    let quarantine_key = quarantine_key(task);
+    let mutation_li = vec![
+      MutationEntry::delete(key).with_assertion(Assertion::Exist),
+      MutationEntry::put(&quarantine_key, &task.encode()?),
+    ];
+    match commit_mutation_li(backend, mutation_li, key, budget, "internal_ddl").await {
+      Ok(_) => Ok(()),
+      Err(err) if is_cas_conflict(&err) => Ok(()),
+      Err(err) => Err(Error::from(err)),
+    }
+  }
 }
 
 /// One task retirement bound to its coordinator, safe point and deadline.
@@ -391,4 +484,60 @@ fn permanent_destroy_rejection(err: &KvError) -> bool {
     err,
     KvError::UnsafeDestroyRejected(_) | KvError::InvalidKeyspace(_)
   )
+}
+
+/// Key of a quarantined task row.
+fn quarantine_key(task: &GcTask) -> Vec<u8> {
+  let mut out = gc_task_key(task.org_id, task.task_id);
+  out.push(GC_QUARANTINE_TAG);
+  out
+}
+
+/// Whether `key` names a quarantined task row rather than a live task.
+fn is_quarantine_key(key: &[u8]) -> bool {
+  key.len() == LIVE_TASK_KEY_LEN + 1 && key.last() == Some(&GC_QUARANTINE_TAG)
+}
+
+/// Resolves the backend, coordinator and keyspace that own one task.
+fn select_task_target<'a, B: KvClient>(
+  target_li: &'a [GcTarget<'a, B>],
+  backend: &'a B,
+  coordinator: &'a GcCoordinator,
+  scan_keyspace: u32,
+  task: &GcTask,
+) -> Option<(&'a B, &'a GcCoordinator, u32)> {
+  if task.keyspace_id == 0 || task.keyspace_id == scan_keyspace {
+    Some((backend, coordinator, scan_keyspace))
+  } else {
+    target_li.iter().find(|target| target.matches(task)).map(|target| {
+      (
+        target.backend,
+        &target.coordinator,
+        target.backend.keyspace().id().get(),
+      )
+    })
+  }
+}
+
+/// Reads and caches the GC bound of a task keyspace.
+async fn task_bound<P: GcPd>(
+  pd: &P,
+  safe_point: GcBound,
+  scan_keyspace: u32,
+  task_keyspace: u32,
+  bound_cache: &mut Vec<(u32, GcBound)>,
+) -> Result<GcBound> {
+  if task_keyspace == scan_keyspace {
+    return Ok(safe_point);
+  }
+  if let Some((_, cached)) = bound_cache
+    .iter()
+    .find(|(id, _)| *id == task_keyspace)
+    .copied()
+  {
+    return Ok(cached);
+  }
+  let observed = GcBound::from_state(&pd.get_gc_state(task_keyspace).await.map_err(Error::from)?);
+  bound_cache.push((task_keyspace, observed));
+  Ok(observed)
 }
