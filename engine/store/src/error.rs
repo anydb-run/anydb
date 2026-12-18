@@ -92,10 +92,6 @@ pub enum Error {
   #[error("feature not supported: {0}")]
   Unsupported(&'static str),
 
-  /// An index identifier does not fit the signed key encoding.
-  #[error("index id {0} exceeds the signed key range")]
-  IndexIdOverflow(u64),
-
   /// The table's tier policy rejects every write.
   #[error("cannot execute write on a read-only tier")]
   ReadOnlyTier,
@@ -124,7 +120,6 @@ impl Error {
       Self::NotActive => SQLSTATE_ACTIVE_SQL_TXN,
       Self::MissingSavepoint => SQLSTATE_UNDEFINED_SAVEPOINT,
       Self::Unsupported(_) => SQLSTATE_FEATURE_NOT_SUPPORTED,
-      Self::IndexIdOverflow(_) => SQLSTATE_DATA_EXCEPTION,
       Self::ReadOnlyTier => SQLSTATE_READ_ONLY_TXN,
     }
   }
