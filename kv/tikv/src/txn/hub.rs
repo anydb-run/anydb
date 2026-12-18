@@ -49,12 +49,21 @@ struct HubEntry {
 /// One queued lease re-registration: start timestamp and delay.
 type PendingLease = (u64, Duration);
 
+/// Clears the started flag when the driver task exits or is cancelled.
+struct DriverGuard(Rc<Cell<bool>>);
+
+impl Drop for DriverGuard {
+  fn drop(&mut self) {
+    self.0.set(false);
+  }
+}
+
 /// Per-core registry and single timer for transaction lease renewal.
 pub struct TxnHeartbeatHub<C: KvClient + Clone + 'static> {
   entry_map: Rc<RefCell<HashMap<u64, HubEntry>>>,
   pending: Rc<RefCell<Vec<PendingLease>>>,
   notify: Rc<Notify>,
-  driver_started: Cell<bool>,
+  driver_started: Rc<Cell<bool>>,
   client: C,
 }
 
@@ -65,7 +74,7 @@ impl<C: KvClient + Clone + 'static> TxnHeartbeatHub<C> {
       entry_map: Rc::new(RefCell::new(HashMap::new())),
       pending: Rc::new(RefCell::new(Vec::new())),
       notify: Rc::new(Notify::new()),
-      driver_started: Cell::new(false),
+      driver_started: Rc::new(Cell::new(false)),
       client,
     })
   }
@@ -85,7 +94,9 @@ impl<C: KvClient + Clone + 'static> TxnHeartbeatHub<C> {
     let driver_pending = Rc::clone(&self.pending);
     let driver_notify = Rc::clone(&self.notify);
     let driver_client = self.client.clone();
+    let guard = DriverGuard(Rc::clone(&self.driver_started));
     try_spawn_local_in(OLTP_GROUP, async move {
+      let _guard = guard;
       drive(
         driver_client,
         scheduler,
