@@ -4,8 +4,7 @@ use core::result;
 
 use anydb_base::{
   ColId, IndexId, SQLSTATE_DATA_EXCEPTION, SQLSTATE_INTERNAL_ERROR,
-  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_SYNTAX_ERROR,
-  SQLSTATE_UNIQUE_VIOLATION, SqlDiag,
+  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_SYNTAX_ERROR, SQLSTATE_UNIQUE_VIOLATION, SqlDiag,
 };
 use anydb_catalog::IndexState;
 use thiserror::Error;
@@ -55,17 +54,6 @@ pub enum Error {
   #[error("vector index node id collides with another handle mapping")]
   NodeCollision,
 
-  /// Every probe candidate of one common handle was already claimed.
-  ///
-  /// Unlike [`Self::NodeCollision`] this failure is recoverable: the occupied
-  /// candidates were claimed by other rows, so a later retry after those rows
-  /// are repaired or moved can still succeed.
-  #[error("vector index node probe space exhausted after {probe_n} attempts")]
-  NodeProbeExhausted {
-    /// Number of probe candidates that were tried.
-    probe_n: u64,
-  },
-
   /// A unique index build found two rows with the same key.
   #[error("duplicate key value violates unique constraint on index {0:?}")]
   UniqueViolation(IndexId),
@@ -98,7 +86,6 @@ impl Error {
       Self::Kv(error) => error.sqlstate(),
       Self::UniqueViolation(_) => SQLSTATE_UNIQUE_VIOLATION,
       Self::InvalidVector => SQLSTATE_INVALID_PARAMETER_VALUE,
-      Self::NodeProbeExhausted { .. } => SQLSTATE_SERIALIZATION_FAILURE,
       Self::Tuple(_) | Self::CorruptEntry(_) => SQLSTATE_DATA_EXCEPTION,
       Self::InvalidState { .. } | Self::IdOverflow | Self::NodeCollision => SQLSTATE_INTERNAL_ERROR,
       Self::MissingColumn(_) => anydb_base::SQLSTATE_UNDEFINED_COLUMN,

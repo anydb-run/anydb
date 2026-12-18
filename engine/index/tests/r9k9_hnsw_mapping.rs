@@ -4,8 +4,8 @@ use std::error;
 
 use anydb_base::{IndexId, TimeoutBudget};
 use anydb_index::{
-  Error, HANDLE_TAG, Handle, KvHnsw, KvHnswIndex, NODE_PROBE_MAX, NodeWrite, REVERSE_TAG,
-  VectorMetric, probe_node_id,
+  Error, HANDLE_TAG, Handle, KvHnsw, KvHnswIndex, NodeWrite, REVERSE_TAG, VectorMetric,
+  hnsw_node_id,
 };
 use anydb_kv::TxnCfg;
 use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
@@ -19,6 +19,21 @@ fn spec(index_id: u64) -> KvHnsw {
     index_id: IndexId::new(index_id),
     scope_id: None,
   }
+}
+
+/// Candidate count of the retired bounded probe, for collision testing.
+const RETIRED_PROBE_MAX: u64 = 32;
+
+/// Reproduces one retired probe candidate locally.
+fn retired_probe_node_id(handle: &Handle, salt: u64) -> u64 {
+  let base = hnsw_node_id(handle);
+  if salt == 0 {
+    return base;
+  }
+  let mut seed = [0_u8; 16];
+  seed[..8].copy_from_slice(&base.to_be_bytes());
+  seed[8..].copy_from_slice(&salt.to_be_bytes());
+  ihash::hash64(&seed)
 }
 
 fn handle_key(spec: &KvHnsw, node: u64) -> Result<Vec<u8>, Error> {
@@ -212,16 +227,16 @@ fn r9k9_monotonic_autoid_replaces_bounded_probe() -> TestResult {
     let budget = TimeoutBudget::empty();
     let handle = Handle::Common(vec![0x80, 0, 0, 0, 0, 0, 0, 0x43]);
     // Occupy every candidate the old bounded probe would have tried.
-    for salt in 0..NODE_PROBE_MAX {
-      let node = probe_node_id(&handle, salt);
+    for salt in 0..RETIRED_PROBE_MAX {
+      let node = retired_probe_node_id(&handle, salt);
       index
         .put_handle(node, &Handle::Int(node as i64), budget)
         .await?;
     }
     let first = index.bind_node(&handle, budget).await?;
     assert!(
-      !(0..NODE_PROBE_MAX).any(|salt| probe_node_id(&handle, salt) == first),
-      "the bound node reused one of the occupied legacy probe candidates"
+      !(0..RETIRED_PROBE_MAX).any(|salt| retired_probe_node_id(&handle, salt) == first),
+      "the bound node reused one of the occupied retired probe candidates"
     );
     let other = Handle::Common(vec![0x80, 0, 0, 0, 0, 0, 0, 0x44]);
     let second = index.bind_node(&other, budget).await?;

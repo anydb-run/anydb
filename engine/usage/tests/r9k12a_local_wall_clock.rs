@@ -1,6 +1,7 @@
 //! Billing hour boundaries follow the PD TSO physical clock, never a node clock.
 
-mod support;
+#[path = "support/clock_client.rs"]
+mod clock_client;
 
 use anydb_base::{
   DatabaseId, EngineKind, OrgId, RoleId, TimeoutBudget, UsageSlice,
@@ -12,7 +13,7 @@ use anydb_usage::{
 };
 use hio::{MockRuntime, time::try_set_wall_clock_us};
 use hio_sync::{AbortSource, AbortToken};
-use support::clock_client::{ClockClient, clock_hour};
+use clock_client::{ClockClient, clock_hour};
 
 fn client(cluster: &MockCluster, name: &str) -> ClockClient {
   if cluster.codec(name).is_err() {

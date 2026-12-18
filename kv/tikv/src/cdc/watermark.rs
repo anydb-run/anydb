@@ -61,20 +61,25 @@ impl Default for OldValueCache {
   }
 }
 
-/// One heap entry ordered by `(resolved_ts, region_id)`.
-type ResolvedEntry = (u64, u64);
+/// One tracked region's resolved timestamp and its heap position.
+#[derive(Debug)]
+struct Node {
+  ts: u64,
+  region_id: u64,
+  pos: usize,
+}
 
 /// Per-region resolved timestamp watermark.
 ///
-/// `heap` is a min-heap of one entry per tracked region and `latest` maps each
-/// region to its current `(resolved_ts, heap_index)`. Updating a region rewrites
-/// its entry in place and restores the heap, so the entry count always equals
-/// the tracked region count and a pinned minimum cannot let superseded entries
-/// accumulate.
+/// `heap` is a min-heap of node slots ordered by resolved timestamp and `latest`
+/// maps each region to its node slot. Updating a region rewrites its node in
+/// place and restores the heap, so the entry count always equals the tracked
+/// region count and a pinned minimum cannot let superseded entries accumulate.
 #[derive(Debug, Default)]
 pub struct ResolvedWatermark {
-  heap: Vec<ResolvedEntry>,
-  latest: HashMap<u64, (u64, usize)>,
+  heap: Vec<u32>,
+  node_li: Vec<Node>,
+  latest: HashMap<u64, u32>,
 }
 
 impl ResolvedWatermark {
@@ -82,47 +87,56 @@ impl ResolvedWatermark {
   pub fn new() -> Self {
     Self {
       heap: Vec::new(),
+      node_li: Vec::new(),
       latest: HashMap::new(),
     }
   }
 
   /// Records the resolved timestamp of one region.
   pub fn observe(&mut self, region_id: u64, ts: u64) {
-    let Some((current, pos)) = self.latest.get_mut(&region_id) else {
+    let Some(&slot) = self.latest.get(&region_id) else {
       self.push(region_id, ts);
       return;
     };
-    if ts <= *current {
+    let node = &mut self.node_li[slot as usize];
+    if ts <= node.ts {
       return;
     }
-    let pos = *pos;
-    *current = ts;
-    self.heap[pos] = (ts, region_id);
+    node.ts = ts;
+    let pos = node.pos;
     self.sift_down(pos);
   }
 
   /// Appends one new entry and restores the heap order.
   fn push(&mut self, region_id: u64, ts: u64) {
+    let slot = self.node_li.len() as u32;
     let pos = self.heap.len();
-    self.heap.push((ts, region_id));
-    self.latest.insert(region_id, (ts, pos));
+    self.node_li.push(Node {
+      ts,
+      region_id,
+      pos,
+    });
+    self.heap.push(slot);
+    self.latest.insert(region_id, slot);
     self.sift_up(pos);
   }
 
-  /// Swaps two heap entries and keeps their stored positions in sync.
+  /// Swaps two heap entries and keeps their node positions in sync.
   fn swap(&mut self, left: usize, right: usize) {
     self.heap.swap(left, right);
-    let left_region = self.heap[left].1;
-    let right_region = self.heap[right].1;
-    self.latest.get_mut(&left_region).expect("heap entry tracked").1 = left;
-    self.latest.get_mut(&right_region).expect("heap entry tracked").1 = right;
+    let left_slot = self.heap[left] as usize;
+    let right_slot = self.heap[right] as usize;
+    self.node_li[left_slot].pos = left;
+    self.node_li[right_slot].pos = right;
   }
 
   /// Moves one entry toward the root until the parent is not greater.
   fn sift_up(&mut self, mut pos: usize) {
     while pos > 0 {
       let parent = (pos - 1) / 2;
-      if self.heap[parent] <= self.heap[pos] {
+      let parent_ts = self.node_li[self.heap[parent] as usize].ts;
+      let pos_ts = self.node_li[self.heap[pos] as usize].ts;
+      if parent_ts <= pos_ts {
         break;
       }
       self.swap(parent, pos);
@@ -139,12 +153,17 @@ impl ResolvedWatermark {
         break;
       }
       let right = left + 1;
-      let child = if right < len && self.heap[right] < self.heap[left] {
-        right
-      } else {
-        left
-      };
-      if self.heap[pos] <= self.heap[child] {
+      let pos_ts = self.node_li[self.heap[pos] as usize].ts;
+      let mut child = left;
+      let mut child_ts = self.node_li[self.heap[left] as usize].ts;
+      if right < len {
+        let right_ts = self.node_li[self.heap[right] as usize].ts;
+        if right_ts < child_ts {
+          child = right;
+          child_ts = right_ts;
+        }
+      }
+      if pos_ts <= child_ts {
         break;
       }
       self.swap(pos, child);
@@ -154,11 +173,16 @@ impl ResolvedWatermark {
 
   /// Restores heap order around one index after an arbitrary key change.
   fn fix(&mut self, pos: usize) {
-    if pos > 0 && self.heap[pos] < self.heap[(pos - 1) / 2] {
-      self.sift_up(pos);
-    } else {
-      self.sift_down(pos);
+    if pos > 0 {
+      let parent = (pos - 1) / 2;
+      let parent_ts = self.node_li[self.heap[parent] as usize].ts;
+      let pos_ts = self.node_li[self.heap[pos] as usize].ts;
+      if pos_ts < parent_ts {
+        self.sift_up(pos);
+        return;
+      }
     }
+    self.sift_down(pos);
   }
 
   /// Records the resolved timestamp of a region only while it stays active.
@@ -188,19 +212,32 @@ impl ResolvedWatermark {
 
   /// Earliest resolved timestamp across every observed region.
   pub fn min_resolved(&self) -> Option<u64> {
-    self.heap.first().map(|&(ts, _)| ts)
+    self.heap.first().map(|&slot| self.node_li[slot as usize].ts)
   }
 
   /// Drops one region whose feed disappeared.
   pub fn prune(&mut self, region_id: u64) {
-    let Some((_, pos)) = self.latest.remove(&region_id) else {
+    let Some(slot) = self.latest.remove(&region_id) else {
       return;
     };
+    let slot = slot as usize;
+    let pos = self.node_li[slot].pos;
     self.heap.swap_remove(pos);
     if pos < self.heap.len() {
-      let moved_region = self.heap[pos].1;
-      self.latest.get_mut(&moved_region).expect("heap entry tracked").1 = pos;
+      let moved_slot = self.heap[pos] as usize;
+      self.node_li[moved_slot].pos = pos;
       self.fix(pos);
+    }
+    let last = self.node_li.len() - 1;
+    if slot != last {
+      let moved = self.node_li.pop().expect("node slot exists");
+      let moved_heap_pos = moved.pos;
+      let moved_region_id = moved.region_id;
+      self.node_li[slot] = moved;
+      self.heap[moved_heap_pos] = slot as u32;
+      self.latest.insert(moved_region_id, slot as u32);
+    } else {
+      self.node_li.pop();
     }
   }
 

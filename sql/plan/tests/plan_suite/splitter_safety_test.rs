@@ -536,3 +536,214 @@ fn top_n_accepts_any_null_placement_only_for_a_not_null_key() -> Result<(), Erro
   }
   Ok(())
 }
+
+fn cast_predicate(
+  from: SqlType,
+  to: SqlType,
+  right_node: ExprNode,
+  right_ty: SqlType,
+) -> Result<PlanIr, Error> {
+  let mut plan = PlanIr::new();
+  let col = expr(&mut plan, ExprNode::Column(0), from)?;
+  let cast = expr(
+    &mut plan,
+    ExprNode::Cast {
+      arg: col,
+      to,
+      type_mod: -1,
+    },
+    to,
+  )?;
+  let right = expr(&mut plan, right_node, right_ty)?;
+  let filter = expr(
+    &mut plan,
+    ExprNode::Binary {
+      op: BinaryOp::Gt,
+      left: cast,
+      right,
+    },
+    SqlType::Bool,
+  )?;
+  let scan = build_scan(&mut plan, 1, Some(filter))?;
+  Ok(plan.with_root(scan))
+}
+
+fn assert_local_filter(plan: &PlanIr, hint: ColumnHint) -> Result<(), Error> {
+  let split = split_plan(
+    plan,
+    SplitterCtx {
+      col_hint_li: vec![hint],
+      ..SplitterCtx::default()
+    },
+  )?;
+  assert!(!split.has_exec(|exec| matches!(exec, TiKvExec::Selection { .. })));
+  assert!(split.has_local(|local| matches!(local, LocalExec::LocalFilter { .. })));
+  Ok(())
+}
+
+#[test]
+fn r9p5a_cast_to_float_numeric_and_error_targets_stay_local() -> Result<(), Error> {
+  // A cast to float8 produces a derived float that can carry infinity/NaN.
+  let float_plan = cast_predicate(
+    SqlType::Int4,
+    SqlType::Float8,
+    ExprNode::Float8(5.0),
+    SqlType::Float8,
+  )?;
+  assert_local_filter(&float_plan, ColumnHint::new(SqlType::Int4))?;
+
+  // A cast to numeric has no declared precision and may exceed MyDecimal.
+  let numeric_plan = cast_predicate(
+    SqlType::Int4,
+    SqlType::Numeric,
+    ExprNode::Int8(5),
+    SqlType::Int8,
+  )?;
+  assert_local_filter(&numeric_plan, ColumnHint::new(SqlType::Int4))?;
+
+  // Date and uuid conversions parse text and can raise at run time.
+  let date_plan = cast_predicate(
+    SqlType::Int4,
+    SqlType::Date,
+    ExprNode::Text("2024-01-01"),
+    SqlType::Date,
+  )?;
+  assert_local_filter(&date_plan, ColumnHint::new(SqlType::Int4))?;
+
+  let uuid_plan = cast_predicate(
+    SqlType::Int4,
+    SqlType::Uuid,
+    ExprNode::Text("00000000-0000-0000-0000-000000000000"),
+    SqlType::Uuid,
+  )?;
+  assert_local_filter(&uuid_plan, ColumnHint::new(SqlType::Int4))?;
+  Ok(())
+}
+
+#[test]
+fn r9p5a_derived_float_and_numeric_predicates_stay_local() -> Result<(), Error> {
+  // A CASE expression whose output type is float8 requires the finite guard
+  // even when every branch is a finite literal.
+  let mut plan = PlanIr::new();
+  let cond = expr(&mut plan, ExprNode::Column(0), SqlType::Bool)?;
+  let one = expr(&mut plan, ExprNode::Float8(1.0), SqlType::Float8)?;
+  let two = expr(&mut plan, ExprNode::Float8(2.0), SqlType::Float8)?;
+  let arg_start = plan.mark_expr_arg();
+  plan.push_expr_arg(cond)?;
+  plan.push_expr_arg(one)?;
+  let when_li = plan.expr_arg_range_tail(arg_start)?;
+  let derived_float = expr(
+    &mut plan,
+    ExprNode::Case {
+      when_li,
+      default: two,
+    },
+    SqlType::Float8,
+  )?;
+  let bound = expr(&mut plan, ExprNode::Float8(1.5), SqlType::Float8)?;
+  let filter = expr(
+    &mut plan,
+    ExprNode::Binary {
+      op: BinaryOp::Gt,
+      left: derived_float,
+      right: bound,
+    },
+    SqlType::Bool,
+  )?;
+  let scan = build_scan(&mut plan, 1, Some(filter))?;
+  let plan = plan.with_root(scan);
+  assert_local_filter(&plan, ColumnHint::new(SqlType::Bool))?;
+
+  // A cast-derived numeric operand nested in arithmetic still reaches the
+  // unsafe numeric guard.
+  let mut plan = PlanIr::new();
+  let col = expr(&mut plan, ExprNode::Column(0), SqlType::Int4)?;
+  let cast = expr(
+    &mut plan,
+    ExprNode::Cast {
+      arg: col,
+      to: SqlType::Numeric,
+      type_mod: -1,
+    },
+    SqlType::Numeric,
+  )?;
+  let one = expr(&mut plan, ExprNode::Int4(1), SqlType::Int4)?;
+  let derived_numeric = expr(
+    &mut plan,
+    ExprNode::Binary {
+      op: BinaryOp::Add,
+      left: cast,
+      right: one,
+    },
+    SqlType::Numeric,
+  )?;
+  let bound = expr(&mut plan, ExprNode::Int8(5), SqlType::Int8)?;
+  let filter = expr(
+    &mut plan,
+    ExprNode::Binary {
+      op: BinaryOp::Gt,
+      left: derived_numeric,
+      right: bound,
+    },
+    SqlType::Bool,
+  )?;
+  let scan = build_scan(&mut plan, 1, Some(filter))?;
+  let plan = plan.with_root(scan);
+  assert_local_filter(&plan, ColumnHint::new(SqlType::Int4))?;
+  Ok(())
+}
+
+#[test]
+fn r9p5a_safe_widening_and_literals_still_push() -> Result<(), Error> {
+  // Widening integer casts keep pushing.
+  let widening = cast_filter(SqlType::Int1, SqlType::Int8)?;
+  let split = split_plan(
+    &widening,
+    SplitterCtx {
+      col_hint_li: vec![ColumnHint::new(SqlType::Int1)],
+      ..SplitterCtx::default()
+    },
+  )?;
+  assert!(split.has_exec(|exec| matches!(exec, TiKvExec::Selection { .. })));
+
+  // Comparing an integer column with a finite float literal stays exact.
+  let mut plan = PlanIr::new();
+  let col = expr(&mut plan, ExprNode::Column(0), SqlType::Int4)?;
+  let literal = expr(&mut plan, ExprNode::Float8(1.5), SqlType::Float8)?;
+  let filter = expr(
+    &mut plan,
+    ExprNode::Binary {
+      op: BinaryOp::Gt,
+      left: col,
+      right: literal,
+    },
+    SqlType::Bool,
+  )?;
+  let scan = build_scan(&mut plan, 1, Some(filter))?;
+  let plan = plan.with_root(scan);
+  let split = split_plan(
+    &plan,
+    SplitterCtx {
+      col_hint_li: vec![ColumnHint::new(SqlType::Int4)],
+      ..SplitterCtx::default()
+    },
+  )?;
+  assert!(split.has_exec(|exec| matches!(exec, TiKvExec::Selection { .. })));
+
+  // Rendering an integer as text is total and keeps pushing.
+  let text_cast = cast_predicate(
+    SqlType::Int4,
+    SqlType::Text,
+    ExprNode::Text("5"),
+    SqlType::Text,
+  )?;
+  let split = split_plan(
+    &text_cast,
+    SplitterCtx {
+      col_hint_li: vec![ColumnHint::new(SqlType::Int4)],
+      ..SplitterCtx::default()
+    },
+  )?;
+  assert!(split.has_exec(|exec| matches!(exec, TiKvExec::Selection { .. })));
+  Ok(())
+}

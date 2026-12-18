@@ -1,4 +1,4 @@
-//! Generic ACL document and legacy ACL records.
+//! Generic ACL documents and their protocol records.
 
 use core::fmt;
 

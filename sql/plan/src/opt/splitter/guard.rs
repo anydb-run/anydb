@@ -180,17 +180,33 @@ pub(crate) fn expr_has_arith(plan: &PlanRef<'_>, root: ExprId) -> bool {
 /// widths but different signedness still overflow (`uint8 -> int8`), and any
 /// float or non-numeric source may produce a non-finite or out-of-range value.
 fn cast_may_overflow(plan: &PlanRef<'_>, arg: ExprId, to: SqlType) -> bool {
+  let from = plan.expr_ty(arg).sql_type;
+  if from == to {
+    return false;
+  }
   if matches!(to, SqlType::Float4 | SqlType::Float8) {
     return true;
   }
-  let from = plan.expr_ty(arg).sql_type;
   match (int_domain(from), int_domain(to)) {
     (Some(from), Some(to)) => !domain_contains(to, from),
     // Text, numeric and float sources may be out of range for an integer
     // target, and text may not parse at all.
     (None, Some(_)) => true,
-    (_, None) => false,
+    // Every non-integer target except a total text rendering may raise:
+    // numeric can exceed `MyDecimal`, date/time/uuid/etc. can fail to parse,
+    // and structured targets validate their input.
+    (_, None) => {
+      !(is_text_type(to) && (int_domain(from).is_some() || is_text_type(from)))
+    }
   }
+}
+
+/// Whether `ty` is one of the text storage classes.
+const fn is_text_type(ty: SqlType) -> bool {
+  matches!(
+    ty,
+    SqlType::Text | SqlType::Varchar | SqlType::Bpchar | SqlType::Char | SqlType::Name
+  )
 }
 
 /// Inclusive integer domain of one SQL type.
@@ -254,17 +270,43 @@ fn domain_contains(target: IntDomain, source: IntDomain) -> bool {
 
 pub(crate) fn expr_has_float(plan: &PlanRef<'_>, root: ExprId, hint: &SchemaHint<'_>) -> bool {
   let mut has_float = false;
-  visit_expr(plan, root, &mut |_id, node| {
+  visit_expr(plan, root, &mut |id, node| {
     // A non-finite literal cannot become NULL inside TiKV, and a column or
-    // parameter of a float type can carry a runtime NaN.
-    let float = match node {
-      ExprNode::Column(slot) => hint.column(*slot).map(|item| item.kind),
-      ExprNode::Param(slot) => hint.param(*slot).map(|item| item.kind),
-      ExprNode::Float4(value) => (!value.is_finite()).then_some(SqlType::Float4),
-      ExprNode::Float8(value) => (!value.is_finite()).then_some(SqlType::Float8),
-      _ => None,
+    // parameter of a float type can carry a runtime NaN. A derived expression
+    // whose output is float (a cast, arithmetic, or function call) can also
+    // produce `NaN` or infinity at run time.
+    let is_float_type = |ty: Option<SqlType>| {
+      matches!(ty, Some(SqlType::Float4 | SqlType::Float8))
     };
-    if matches!(float, Some(SqlType::Float4 | SqlType::Float8)) {
+    let float = match node {
+      ExprNode::Column(slot) => {
+        is_float_type(hint.column(*slot).map(|item| item.kind))
+          || is_float_type(Some(plan.expr_ty(id).sql_type))
+      }
+      ExprNode::Param(slot) => {
+        is_float_type(hint.param(*slot).map(|item| item.kind))
+          || is_float_type(Some(plan.expr_ty(id).sql_type))
+      }
+      ExprNode::Float4(value) => !value.is_finite(),
+      ExprNode::Float8(value) => !value.is_finite(),
+      ExprNode::Null
+      | ExprNode::Bool(_)
+      | ExprNode::Int1(_)
+      | ExprNode::Uint1(_)
+      | ExprNode::Int2(_)
+      | ExprNode::Uint2(_)
+      | ExprNode::Int4(_)
+      | ExprNode::Uint4(_)
+      | ExprNode::Int8(_)
+      | ExprNode::Uint8(_)
+      | ExprNode::Int128(_)
+      | ExprNode::Uint128(_)
+      | ExprNode::Text(_)
+      | ExprNode::Bytea(_)
+      | ExprNode::Uuid(_) => false,
+      _ => is_float_type(Some(plan.expr_ty(id).sql_type)),
+    };
+    if float {
       has_float = true;
     }
   });
@@ -292,7 +334,32 @@ pub(crate) fn expr_has_unsafe_numeric(
       Some(item) => unsafe_numeric |= !item.is_numeric_pushable(),
       None => unsafe_numeric |= plan.expr_ty(id).sql_type == SqlType::Numeric,
     },
-    _ => {}
+    // A cast to `numeric` carries no declared precision, so its result cannot
+    // be proven inside the TiKV `MyDecimal` domain.
+    ExprNode::Cast { .. } => {
+      unsafe_numeric |= plan.expr_ty(id).sql_type == SqlType::Numeric;
+    }
+    // Binary arithmetic, unary negation/abs and branch merges propagate their
+    // operand bounds, and the pushdown policy already rejects results that do
+    // not fit `MyDecimal`.
+    ExprNode::Binary {
+      op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul,
+      ..
+    }
+    | ExprNode::Unary {
+      op: UnaryOp::Neg | UnaryOp::Abs,
+      ..
+    }
+    | ExprNode::Case { .. }
+    | ExprNode::Coalesce(_)
+    | ExprNode::NullIf(..) => {}
+    // Any other derived `numeric` value has no declared precision.
+    ExprNode::FuncCall {
+      id: FuncId::Abs | FuncId::Mod,
+      ..
+    } => {}
+    // Any other derived `numeric` value has no declared precision.
+    _ => unsafe_numeric |= plan.expr_ty(id).sql_type == SqlType::Numeric,
   });
   unsafe_numeric
 }

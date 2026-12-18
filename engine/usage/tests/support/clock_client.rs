@@ -18,13 +18,15 @@ use anydb_kv_mock::MockTiKvClient;
 use anydb_usage::HOUR_MS;
 
 thread_local! {
-  /// Synthetic `(physical_ms, logical)` pair of the current test thread.
-  static CLOCK: Cell<(u64, u64)> = const { Cell::new((1_000_000, 0)) };
+  /// Synthetic TSO physical millisecond of the current test thread.
+  static CLOCK: Cell<u64> = const { Cell::new(1_000_000) };
+  /// Number of live clients sharing [`CLOCK`] in the current test.
+  static LIVE: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Restores the synthetic TSO clock to a fresh cluster default.
 pub fn reset_clock() {
-  CLOCK.with(|clock| clock.set((1_000_000, 0)));
+  CLOCK.with(|clock| clock.set(1_000_000));
 }
 
 /// Moves the synthetic PD TSO clock to the given hour, never backwards.
@@ -33,33 +35,47 @@ pub fn reset_clock() {
 /// `try_set_wall_clock_us` to exercise a skewed node clock.
 pub fn clock_hour(hour: u64) {
   CLOCK.with(|clock| {
-    let (physical, logical) = clock.get();
     let target = hour.saturating_mul(HOUR_MS);
-    clock.set((physical.max(target), logical));
+    clock.set(clock.get().max(target));
   });
+  let _ = hio::time::try_set_wall_clock_us(hour.saturating_mul(HOUR_MS).saturating_mul(1_000));
 }
 
-fn next_tso() -> u64 {
-  CLOCK.with(|clock| {
-    let (physical, logical) = clock.get();
-    let next = logical.saturating_add(1);
-    clock.set((physical, next));
-    Tso::compose(physical, next)
-      .map(Tso::get)
-      .unwrap_or_else(|_| (physical << TSO_LOGICAL_BIT) | next)
-  })
+fn compose_tso(physical: u64, logical: u64) -> u64 {
+  Tso::compose(physical, logical)
+    .map(Tso::get)
+    .unwrap_or_else(|_| (physical << TSO_LOGICAL_BIT) | logical)
 }
 
 /// Mock client that allocates TSO from the synthetic test clock.
-#[derive(Clone)]
 pub struct ClockClient {
   inner: MockTiKvClient,
 }
 
+impl Clone for ClockClient {
+  fn clone(&self) -> Self {
+    LIVE.with(|live| live.set(live.get().saturating_add(1)));
+    Self {
+      inner: self.inner.clone(),
+    }
+  }
+}
+
+impl Drop for ClockClient {
+  fn drop(&mut self) {
+    LIVE.with(|live| live.set(live.get().saturating_sub(1)));
+  }
+}
+
 impl ClockClient {
-  /// Binds a clock-controlled client to one keyspace and resets the test clock.
+  /// Binds a clock-controlled client to one keyspace and resets a fresh test clock.
   pub fn new(cluster: anydb_kv_mock::MockCluster, codec: KeyspaceCodec) -> Self {
-    reset_clock();
+    LIVE.with(|live| {
+      if live.get() == 0 {
+        reset_clock();
+      }
+      live.set(live.get().saturating_add(1));
+    });
     Self {
       inner: MockTiKvClient::new(cluster, codec),
     }
@@ -78,7 +94,12 @@ impl KvIdentity for ClockClient {
 
 impl KvClient for ClockClient {
   async fn tso(&self) -> KvResult<u64> {
-    Ok(next_tso())
+    // Advance the simulator's shared logical counter so client and server
+    // timestamps never collide, then replace only the physical component.
+    let cluster_ts = self.inner.tso().await?;
+    let logical = cluster_ts & ((1_u64 << TSO_LOGICAL_BIT) - 1);
+    let physical = CLOCK.with(Cell::get);
+    Ok(compose_tso(physical, logical))
   }
 
   async fn get(&self, req: GetReq) -> KvResult<Vec<Option<Vec<u8>>>> {

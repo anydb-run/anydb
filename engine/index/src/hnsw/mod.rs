@@ -24,7 +24,7 @@ pub use codec::{
 };
 pub use kv::{
   DEFAULT_HNSW_EF_CONSTRUCTION, DEFAULT_HNSW_M, DEFAULT_HNSW_MAX_LEVEL, HandleSpace, KvHnswIndex,
-  NODE_PROBE_MAX, NodeWrite, UpperLayerCache, probe_node_id,
+  NodeWrite, UpperLayerCache,
 };
 pub use metric::VectorMetric;
 pub use quant::QuantKind;

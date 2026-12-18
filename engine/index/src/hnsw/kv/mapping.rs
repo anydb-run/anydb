@@ -30,11 +30,9 @@ use ihash::{HashMap, HashMapExt};
 use super::{KvHnswIndex, REQUEST_SOURCE, ReadCtx};
 use crate::{
   error::{Error, Result},
-  key::{Handle, hnsw_node_id},
+  key::Handle,
 };
 
-/// Legacy probe candidate count kept for the exported symbol.
-pub const NODE_PROBE_MAX: u64 = 32;
 /// Auto-id domain reserved for HNSW graph node identifiers.
 const HNSW_NODE_KIND: u8 = 0xF0;
 /// Conditional-update attempts before a node-id conflict is reported.
@@ -79,16 +77,6 @@ pub(super) fn space_of(handle: &Handle) -> HandleSpace {
     Handle::Int(_) => HandleSpace::Int,
     Handle::Common(_) => HandleSpace::Common,
   }
-}
-
-/// Candidate node id of one handle at one probe salt.
-///
-/// Salt zero is the plain [`hnsw_node_id`] hint. Every later salt is a salted
-/// hash of the same hint and therefore a deterministic, reproducible
-/// alternative.
-#[inline]
-pub fn probe_node_id(handle: &Handle, salt: u64) -> u64 {
-  probe_id(hnsw_node_id(handle), salt)
 }
 
 /// Identity of one index namespace for process-local pending bindings.
@@ -643,16 +631,4 @@ fn decode_seq(raw: &[u8]) -> Result<u64> {
     .map_err(|_| Error::CorruptEntry("hnsw node sequence width"))?;
   let value = i64::from_be_bytes(bytes);
   u64::try_from(value).map_err(|_| Error::CorruptEntry("hnsw node sequence negative"))
-}
-
-/// Salted node-id candidate of one hash hint.
-#[inline]
-fn probe_id(base: u64, salt: u64) -> u64 {
-  if salt == 0 {
-    return base;
-  }
-  let mut seed = [0_u8; 16];
-  seed[..8].copy_from_slice(&base.to_be_bytes());
-  seed[8..].copy_from_slice(&salt.to_be_bytes());
-  ihash::hash64(&seed)
 }

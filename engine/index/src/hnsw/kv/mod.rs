@@ -33,7 +33,7 @@ mod search;
 mod write;
 
 use mapping::space_of;
-pub use mapping::{HandleSpace, NODE_PROBE_MAX, probe_node_id};
+pub use mapping::HandleSpace;
 pub use write::NodeWrite;
 
 /// Default graph degree when the index has no persisted metadata yet.
@@ -165,8 +165,6 @@ pub struct KvHnswIndex<B: KvClient> {
   config: Cell<Option<HnswConfig>>,
   /// Nodes this handle committed to the queue and has not drained yet.
   pending: HashSet<u64>,
-  /// Cumulative count of exhausted common-handle probe attempts.
-  probe_exhausted_n: Cell<u64>,
 }
 
 /// One read snapshot plus the in-batch adjacency overlay of a merge.
@@ -216,7 +214,6 @@ impl<B: KvClient> KvHnswIndex<B> {
       ef_construction: DEFAULT_HNSW_EF_CONSTRUCTION,
       config: Cell::new(None),
       pending: HashSet::new(),
-      probe_exhausted_n: Cell::new(0),
     })
   }
 
@@ -421,17 +418,6 @@ impl<B: KvClient> KvHnswIndex<B> {
   #[inline]
   pub fn delta_len(&self) -> usize {
     self.pending.len()
-  }
-
-  /// Cumulative number of common-handle bind attempts that exhausted every
-  /// probe candidate.
-  ///
-  /// A non-zero value means some rows are still addressed by a node another
-  /// handle claimed first; every such event returns a recoverable
-  /// [`Error::NodeProbeExhausted`] instead of stealing the node.
-  #[inline]
-  pub fn probe_exhausted_n(&self) -> u64 {
-    self.probe_exhausted_n.get()
   }
 
   /// Read-only snapshot of the configuration row and mutable state.

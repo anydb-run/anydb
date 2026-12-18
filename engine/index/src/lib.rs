@@ -35,9 +35,9 @@ pub use global::{
 };
 pub use hnsw::{
   ADJACENCY_TAG, DEFAULT_HNSW_EF_CONSTRUCTION, DEFAULT_HNSW_M, DEFAULT_HNSW_MAX_LEVEL, DELTA_TAG,
-  HANDLE_TAG, HandleSpace, KvHnsw, KvHnswIndex, META_TAG, NODE_PROBE_MAX, NodeWrite, QuantKind,
-  REVERSE_TAG, TOMBSTONE_TAG, UpperLayerCache, VECTOR_TAG, VectorMetric, decode_adjacency,
-  decode_vector, encode_adjacency, encode_vector, probe_node_id,
+  HANDLE_TAG, HandleSpace, KvHnsw, KvHnswIndex, META_TAG, NodeWrite, QuantKind, REVERSE_TAG,
+  TOMBSTONE_TAG, UpperLayerCache, VECTOR_TAG, VectorMetric, decode_adjacency, decode_vector,
+  encode_adjacency, encode_vector,
 };
 pub use join::{IndexJoinRow, IndexNestedLoopJoin};
 pub use key::{

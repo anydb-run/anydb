@@ -6,8 +6,8 @@ use std::error;
 use anydb_base::{IndexId, TimeoutBudget};
 use anydb_catalog::commit_mutation_li;
 use anydb_index::{
-  Error, Handle, KvHnsw, KvHnswIndex, NODE_PROBE_MAX, QuantKind, REVERSE_TAG, VectorMetric,
-  encode_adjacency, encode_vector, hnsw_node_id, probe_node_id,
+  Error, Handle, KvHnsw, KvHnswIndex, QuantKind, REVERSE_TAG, VectorMetric, encode_adjacency,
+  encode_vector, hnsw_node_id,
 };
 use anydb_kv::{KeyspaceCodec, MutationEntry};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
@@ -21,6 +21,21 @@ fn spec(index_id: u64) -> KvHnsw {
     index_id: IndexId::new(index_id),
     scope_id: None,
   }
+}
+
+/// Candidate count of the retired bounded probe, for collision testing.
+const RETIRED_PROBE_MAX: u64 = 32;
+
+/// Reproduces one retired probe candidate locally.
+fn retired_probe_node_id(handle: &Handle, salt: u64) -> u64 {
+  let base = hnsw_node_id(handle);
+  if salt == 0 {
+    return base;
+  }
+  let mut seed = [0_u8; 16];
+  seed[..8].copy_from_slice(&base.to_be_bytes());
+  seed[8..].copy_from_slice(&salt.to_be_bytes());
+  ihash::hash64(&seed)
 }
 
 /// Reads the persisted entry point of one graph.
@@ -181,7 +196,7 @@ fn common_binding_skips_a_node_claimed_by_an_integer_handle() -> TestResult {
     let mut index = KvHnswIndex::new(kv, spec(55), VectorMetric::L2, 16)?;
     let budget = TimeoutBudget::empty();
     let handle = Handle::Common(vec![0x80, 0, 0, 0, 0, 0, 0, 9]);
-    let occupied = probe_node_id(&handle, 0);
+    let occupied = hnsw_node_id(&handle);
     // An integer handle owns its primary-key bit pattern forever, so the common
     // handle must receive a different monotonic node.
     index
@@ -197,7 +212,7 @@ fn common_binding_skips_a_node_claimed_by_an_integer_handle() -> TestResult {
 }
 
 #[test]
-fn occupied_legacy_probe_candidates_do_not_exhaust_monotonic_binding() -> TestResult {
+fn occupied_retired_probe_candidates_do_not_exhaust_monotonic_binding() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -206,20 +221,19 @@ fn occupied_legacy_probe_candidates_do_not_exhaust_monotonic_binding() -> TestRe
     let mut index = KvHnswIndex::new(kv, spec(56), VectorMetric::L2, 16)?;
     let budget = TimeoutBudget::empty();
     let handle = Handle::Common(vec![0x80, 0, 0, 0, 0, 0, 0, 11]);
-    for salt in 0..NODE_PROBE_MAX {
-      let node = probe_node_id(&handle, salt);
+    for salt in 0..RETIRED_PROBE_MAX {
+      let node = retired_probe_node_id(&handle, salt);
       index
         .put_handle(node, &Handle::Int(node as i64), budget)
         .await?;
     }
     let node = index.bind_node(&handle, budget).await?;
     assert!(
-      !(0..NODE_PROBE_MAX).any(|salt| probe_node_id(&handle, salt) == node),
-      "the monotonic node reused an occupied legacy probe candidate"
+      !(0..RETIRED_PROBE_MAX).any(|salt| retired_probe_node_id(&handle, salt) == node),
+      "the monotonic node reused an occupied retired probe candidate"
     );
     index.put_node(node, &[0.0, 0.0], &[], budget).await?;
     assert_eq!(index.node_of_handle(&handle, budget).await?, Some(node));
-    assert_eq!(index.probe_exhausted_n(), 0);
     Ok::<(), Error>(())
   })?;
   Ok(())
