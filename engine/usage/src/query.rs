@@ -161,7 +161,7 @@ impl UsageRollup {
     for def in &METRIC_LI {
       push_metric_header(&mut out, def);
       for ((engine, node_id), counter) in &node_li {
-        push_billable_sample(&mut out, def, *engine, *node_id, counter);
+        push_node_sample(&mut out, def, *engine, *node_id, counter);
       }
     }
     let mut internal_li = self.internal_li();
@@ -169,7 +169,7 @@ impl UsageRollup {
     for def in &INTERNAL_METRIC_LI {
       push_metric_header(&mut out, def);
       for ((engine, node_id), counter) in &internal_li {
-        push_internal_sample(&mut out, def, *engine, *node_id, counter);
+        push_node_sample(&mut out, def, *engine, *node_id, counter);
       }
     }
     out
@@ -291,21 +291,8 @@ fn push_metric_header(out: &mut String, def: &MetricDef) {
   out.push_str(" counter\n");
 }
 
-/// Appends one billable sample labeled by engine and node.
-fn push_billable_sample(
-  out: &mut String,
-  def: &MetricDef,
-  engine: EngineKind,
-  node_id: u64,
-  counter: &UsageCounter,
-) {
-  out.push_str(def.name);
-  push_node_label_set(out, engine, node_id);
-  push_sample_value(out, def, counter);
-}
-
-/// Appends one non-billable internal sample labeled by engine and node.
-fn push_internal_sample(
+/// Appends one sample labeled by engine and node.
+fn push_node_sample(
   out: &mut String,
   def: &MetricDef,
   engine: EngineKind,

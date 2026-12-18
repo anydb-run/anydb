@@ -15,9 +15,9 @@ use anydb_usage::{
   UsageRow, UsageStore, UsageTarget, decode_engine_key, decode_flush_state, decode_value,
   encode_value, engine_hourly_key, flush_seq_key, table_range,
 };
+use clock_client::{ClockClient, clock_hour};
 use hio::MockRuntime;
 use hio_sync::{AbortSource, AbortToken};
-use clock_client::{ClockClient, clock_hour};
 
 fn pg_client(cluster: &MockCluster) -> ClockClient {
   cluster.add_keyspace("anydb_pg");
@@ -577,21 +577,16 @@ fn takeover_during_recovery_rejects_stale_repair_and_old_worker() -> anydb_usage
       operator: OperatorId::new(77)?,
       evidence: evidence.clone(),
     };
-    let baseline = cluster.prewrite_call_cnt();
-    let (repair, takeover) = hio::join(store.recover_gap(&recovery, budget, &abort), async {
-      for _ in 0..64 {
-        if cluster.prewrite_call_cnt() > baseline {
-          break;
+    let repair = store
+      .recover_gap_with_hook(&recovery, budget, &abort, async |chunk_idx| {
+        if chunk_idx == 1 {
+          let _newer = store
+            .register_writer(EngineKind::Pg, 1, budget, &abort)
+            .await?;
         }
-        hio::yield_now().await;
-      }
-      let _newer = store
-        .register_writer(EngineKind::Pg, 1, budget, &abort)
-        .await?;
-      Ok::<(), Error>(())
-    })
-    .await;
-    takeover?;
+        Ok(())
+      })
+      .await;
     assert!(matches!(repair, Err(Error::StaleWriter)));
     let after = store
       .source_progress(EngineKind::Pg, budget, &abort)
@@ -672,27 +667,22 @@ fn cancellation_preserves_gap_and_retry_finishes_missing_chunk() -> anydb_usage:
     // persists only that chunk.
     let cancel = AbortSource::new();
     let token = cancel.token();
-    let baseline = cluster.prewrite_call_cnt();
-    let (result, ()) = hio::join(
-      store.recover_gap(
+    let result = store
+      .recover_gap_with_hook(
         &GapRecovery {
           operator: OperatorId::new(77)?,
           evidence: evidence.clone(),
         },
         budget,
         &token,
-      ),
-      async {
-        for _ in 0..64 {
-          if cluster.prewrite_call_cnt() > baseline {
-            break;
+        async |chunk_idx| {
+          if chunk_idx == 1 {
+            cancel.abort();
           }
-          hio::yield_now().await;
-        }
-        cancel.abort();
-      },
-    )
-    .await;
+          Ok(())
+        },
+      )
+      .await;
     assert!(matches!(result, Err(Error::Canceled)));
     let source_li = store
       .source_progress(EngineKind::Pg, budget, &AbortSource::new().token())

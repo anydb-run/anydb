@@ -561,6 +561,10 @@ impl<B: KvClient> RecoveryTx<'_, B> {
   }
 }
 
+async fn noop_chunk_hook(_chunk_idx: u32) -> Result<()> {
+  Ok(())
+}
+
 impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
   /// Reconciles one interrupted source from authorized original-batch
   /// evidence. Missing chunks are supplemented in the same keyspace as the
@@ -575,6 +579,26 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
     recovery: &GapRecovery,
     budget: TimeoutBudget,
     abort: &AbortToken,
+  ) -> Result<RecoveryReport> {
+    self
+      .recover_gap_with_hook(recovery, budget, abort, noop_chunk_hook)
+      .await
+  }
+
+  /// Reconciles one interrupted source and invokes `on_chunk` after each chunk
+  /// step of the bounded loop.
+  ///
+  /// The hook is the deterministic scheduling boundary for tests and embedded
+  /// callers that need to interleave takeover or cancellation between chunks.
+  ///
+  /// # Errors
+  /// Propagates hook errors together with the failures of [`Self::recover_gap`].
+  pub async fn recover_gap_with_hook(
+    &self,
+    recovery: &GapRecovery,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+    mut on_chunk: impl AsyncFnMut(u32) -> Result<()>,
   ) -> Result<RecoveryReport> {
     let Prepared {
       evidence,
@@ -628,8 +652,7 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
       if tx.commit_chunk(idx, chunk).await? {
         recovered_chunk_cnt = recovered_chunk_cnt.saturating_add(1);
       }
-      // Allow a concurrent authorized takeover to win the next CAS.
-      hio::yield_now().await;
+      on_chunk(idx).await?;
     }
     ensure_live(budget, abort)?;
     let audit = tx.confirm().await?;

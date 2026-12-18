@@ -15,7 +15,7 @@
 
 use core::mem::size_of;
 
-use anydb_base::{EngineKind, KeyBound, KeyRange, splitmix64};
+use anydb_base::{EngineKind, KeyBound, KeyRange, WireReader, WireWriter, splitmix64};
 use anydb_catalog::{ZONE_USAGE_BEGIN, ZONE_USAGE_END, table_id_of};
 use anydb_tuple::{ID_LEN, KeyBuf, PREFIX_LEN, RECORD_PREFIX_SEP, push_record_prefix};
 use zerocopy::{
@@ -573,15 +573,14 @@ impl FlushState {
   /// optional interrupted or recovery records.
   #[must_use]
   pub fn encode(&self) -> Vec<u8> {
-    let mut out = Vec::with_capacity(FLUSH_STATE_HEADER_LEN + self.chunk_mask.len() + 1 + 96);
-    out.extend_from_slice(&FLUSH_STATE_MAGIC);
-    out.extend_from_slice(&self.boot_epoch.to_be_bytes());
-    out.extend_from_slice(&self.seq.to_be_bytes());
-    out.extend_from_slice(&self.chunk_cnt.to_be_bytes());
+    let mut wire = WireWriter::new(&FLUSH_STATE_MAGIC);
+    wire.u64(self.boot_epoch);
+    wire.u64(self.seq);
+    wire.u32(self.chunk_cnt);
     let (status, hour) = self.progress.encode();
-    out.push(status);
-    out.extend_from_slice(&hour.to_be_bytes());
-    out.extend_from_slice(&self.chunk_mask);
+    wire.u8(status);
+    wire.u64(hour);
+    wire.buf.extend_from_slice(&self.chunk_mask);
     let mut flags = 0_u8;
     if self.interrupted.is_some() {
       flags |= FLAG_INTERRUPTED;
@@ -589,53 +588,38 @@ impl FlushState {
     if self.recovery.is_some() {
       flags |= FLAG_RECOVERY;
     }
-    out.push(flags);
+    wire.u8(flags);
     if let Some(batch) = &self.interrupted {
-      out.extend_from_slice(&batch.boot_epoch.to_be_bytes());
-      out.extend_from_slice(&batch.seq.to_be_bytes());
-      out.extend_from_slice(&batch.chunk_cnt.to_be_bytes());
-      out.extend_from_slice(&batch.chunk_mask);
+      wire.u64(batch.boot_epoch);
+      wire.u64(batch.seq);
+      wire.u32(batch.chunk_cnt);
+      wire.buf.extend_from_slice(&batch.chunk_mask);
     }
     if let Some(audit) = &self.recovery {
-      out.extend_from_slice(&audit.operator.to_be_bytes());
-      out.extend_from_slice(&audit.node_id.to_be_bytes());
-      out.extend_from_slice(&audit.boot_epoch.to_be_bytes());
-      out.extend_from_slice(&audit.seq.to_be_bytes());
-      out.extend_from_slice(&audit.chunk_cnt.to_be_bytes());
-      out.extend_from_slice(&audit.evidence_hash);
+      wire.u64(audit.operator);
+      wire.u64(audit.node_id);
+      wire.u64(audit.boot_epoch);
+      wire.u64(audit.seq);
+      wire.u32(audit.chunk_cnt);
+      wire.buf.extend_from_slice(&audit.evidence_hash);
       let (before_status, before_hour) = audit.before.encode();
-      out.push(before_status);
-      out.extend_from_slice(&before_hour.to_be_bytes());
+      wire.u8(before_status);
+      wire.u64(before_hour);
       let (after_status, after_hour) = audit.after.encode();
-      out.push(after_status);
-      out.extend_from_slice(&after_hour.to_be_bytes());
+      wire.u8(after_status);
+      wire.u64(after_hour);
     }
-    out
+    wire.buf
   }
 }
 
-fn read_u64(raw: &[u8], offset: &mut usize) -> Result<u64> {
-  let end = offset.checked_add(8).ok_or(Error::CorruptValue)?;
-  let bytes = raw.get(*offset..end).ok_or(Error::CorruptValue)?;
-  *offset = end;
-  Ok(u64::from_be_bytes(
-    bytes.try_into().map_err(|_| Error::CorruptValue)?,
-  ))
+fn corrupt<T>(result: anydb_base::Result<T>) -> Result<T> {
+  result.map_err(|_| Error::CorruptValue)
 }
 
-fn read_u32(raw: &[u8], offset: &mut usize) -> Result<u32> {
-  let end = offset.checked_add(4).ok_or(Error::CorruptValue)?;
-  let bytes = raw.get(*offset..end).ok_or(Error::CorruptValue)?;
-  *offset = end;
-  Ok(u32::from_be_bytes(
-    bytes.try_into().map_err(|_| Error::CorruptValue)?,
-  ))
-}
-
-fn read_progress(raw: &[u8], offset: &mut usize) -> Result<Progress> {
-  let status = *raw.get(*offset).ok_or(Error::CorruptValue)?;
-  *offset += 1;
-  Progress::decode(status, read_u64(raw, offset)?)
+fn read_progress(reader: &mut WireReader<'_>) -> Result<Progress> {
+  let status = corrupt(reader.u8())?;
+  Progress::decode(status, corrupt(reader.u64())?)
 }
 
 /// Decodes one flush state value. Older formats without the current magic and
@@ -645,37 +629,29 @@ fn read_progress(raw: &[u8], offset: &mut usize) -> Result<Progress> {
 ///
 /// Returns [`Error::CorruptValue`] for a truncated, trailing or mismatched record.
 pub fn decode_flush_state(raw: &[u8]) -> Result<FlushState> {
-  if raw.len() < FLUSH_STATE_HEADER_LEN || raw.get(..4) != Some(FLUSH_STATE_MAGIC.as_slice()) {
+  if raw.len() < FLUSH_STATE_HEADER_LEN {
     return Err(Error::CorruptValue);
   }
-  let mut offset = 4;
-  let boot_epoch = read_u64(raw, &mut offset)?;
-  let seq = read_u64(raw, &mut offset)?;
-  let chunk_cnt = read_u32(raw, &mut offset)?;
-  let status = *raw.get(offset).ok_or(Error::CorruptValue)?;
-  offset += 1;
-  let hour = read_u64(raw, &mut offset)?;
-  let progress = Progress::decode(status, hour)?;
+  let mut reader = WireReader::new(raw);
+  if corrupt(reader.take(FLUSH_STATE_MAGIC.len()))? != FLUSH_STATE_MAGIC.as_slice() {
+    return Err(Error::CorruptValue);
+  }
+  let boot_epoch = corrupt(reader.u64())?;
+  let seq = corrupt(reader.u64())?;
+  let chunk_cnt = corrupt(reader.u32())?;
+  let progress = read_progress(&mut reader)?;
   let mask_len = FlushState::mask_len(chunk_cnt);
-  let mask_end = offset.checked_add(mask_len).ok_or(Error::CorruptValue)?;
-  let chunk_mask = raw
-    .get(offset..mask_end)
-    .ok_or(Error::CorruptValue)?
-    .to_vec();
-  offset = mask_end;
-  let flags = *raw.get(offset).ok_or(Error::CorruptValue)?;
-  offset += 1;
+  let chunk_mask = corrupt(reader.take(mask_len))?.to_vec();
+  let flags = corrupt(reader.u8())?;
   if flags & !(FLAG_INTERRUPTED | FLAG_RECOVERY) != 0 {
     return Err(Error::CorruptValue);
   }
   let interrupted = if flags & FLAG_INTERRUPTED != 0 {
-    let boot_epoch = read_u64(raw, &mut offset)?;
-    let seq = read_u64(raw, &mut offset)?;
-    let chunk_cnt = read_u32(raw, &mut offset)?;
+    let boot_epoch = corrupt(reader.u64())?;
+    let seq = corrupt(reader.u64())?;
+    let chunk_cnt = corrupt(reader.u32())?;
     let len = FlushState::mask_len(chunk_cnt);
-    let end = offset.checked_add(len).ok_or(Error::CorruptValue)?;
-    let chunk_mask = raw.get(offset..end).ok_or(Error::CorruptValue)?.to_vec();
-    offset = end;
+    let chunk_mask = corrupt(reader.take(len))?.to_vec();
     Some(InterruptedBatch {
       boot_epoch,
       seq,
@@ -686,17 +662,15 @@ pub fn decode_flush_state(raw: &[u8]) -> Result<FlushState> {
     None
   };
   let recovery = if flags & FLAG_RECOVERY != 0 {
-    let operator = read_u64(raw, &mut offset)?;
-    let node_id = read_u64(raw, &mut offset)?;
-    let boot_epoch = read_u64(raw, &mut offset)?;
-    let seq = read_u64(raw, &mut offset)?;
-    let chunk_cnt = read_u32(raw, &mut offset)?;
-    let hash_end = offset.checked_add(32).ok_or(Error::CorruptValue)?;
-    let hash_bytes = raw.get(offset..hash_end).ok_or(Error::CorruptValue)?;
-    offset = hash_end;
+    let operator = corrupt(reader.u64())?;
+    let node_id = corrupt(reader.u64())?;
+    let boot_epoch = corrupt(reader.u64())?;
+    let seq = corrupt(reader.u64())?;
+    let chunk_cnt = corrupt(reader.u32())?;
+    let hash_bytes = corrupt(reader.take(32))?;
     let evidence_hash: [u8; 32] = hash_bytes.try_into().map_err(|_| Error::CorruptValue)?;
-    let before = read_progress(raw, &mut offset)?;
-    let after = read_progress(raw, &mut offset)?;
+    let before = read_progress(&mut reader)?;
+    let after = read_progress(&mut reader)?;
     Some(RecoveryAudit {
       operator,
       node_id,
@@ -710,7 +684,7 @@ pub fn decode_flush_state(raw: &[u8]) -> Result<FlushState> {
   } else {
     None
   };
-  if offset != raw.len() {
+  if !reader.is_empty() {
     return Err(Error::CorruptValue);
   }
   Ok(FlushState {
