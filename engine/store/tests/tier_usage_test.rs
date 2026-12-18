@@ -355,8 +355,19 @@ fn backfill_adds_exact_entry_bytes_to_row_holder() -> TestResult {
     let entry_byte = index_entry_byte(&meta, "alpha")?;
 
     base.insert(&mut txn, &handle, &row_a())?;
+    let projection = spec.referenced_col_li();
+    let row = row_a();
+    let value_li = projection
+      .iter()
+      .map(|col_id| {
+        row
+          .iter()
+          .find_map(|(cid, value)| (cid == col_id).then(|| value.clone()))
+          .unwrap_or(OwnedDatum::Null)
+      })
+      .collect();
     indexed
-      .backfill_index_entry(&mut txn, &spec, &handle, &row_a())
+      .backfill_index_page(&mut txn, &spec, &projection, vec![(handle.clone(), value_li)])
       .await?;
     assert_eq!(
       txn.usage_pending(),

@@ -7,10 +7,12 @@
 use anydb_base::{ColId, LockStrength, LockWait, OwnedDatum};
 use anydb_catalog::IndexMeta;
 use anydb_index::{
-  Handle, IndexEntry, IndexSpec, KvMutation, Maintainer, Row, diff_entry_mutation_li,
+  Error as IndexError, Handle, IndexEntry, IndexSpec, KvMutation, Maintainer, Row,
+  diff_entry_mutation_li,
 };
 use anydb_kv::KvClient;
 use anydb_kv_proto::kvrpcpb::Assertion;
+use ihash::HashSet;
 use smallvec::SmallVec;
 
 use super::{MUTATION_INLINE, TableStore, byte_len};
@@ -348,39 +350,97 @@ impl TableStore {
     ))
   }
 
-  /// Backfills one index entry and adds its bytes to the row owner record.
-  pub async fn backfill_index_entry<B: KvClient>(
+  /// Backfills one bounded page of rows into an index.
+  ///
+  /// Each row is encoded once from its projected values, strict unique
+  /// entries are checked against the transaction write set so duplicates
+  /// spanning earlier pages are rejected, and every row usage owner record is
+  /// fetched in one batch before the page is written.
+  pub async fn backfill_index_page<B: KvClient>(
     &self,
     txn: &mut SqlTxn<B>,
     spec: &IndexSpec,
-    handle: &Handle,
-    value_li: &[(ColId, OwnedDatum)],
+    projection: &[ColId],
+    row_li: Vec<(Handle, Vec<OwnedDatum>)>,
   ) -> Result<()> {
-    let row = self.build_row(value_li);
-    let Some(entry) = spec.entry(&row, handle)? else {
+    if row_li.is_empty() {
       return Ok(());
+    }
+    let mut item_li = Vec::with_capacity(row_li.len());
+    for (handle, value_li) in row_li {
+      let field_li: Vec<(ColId, OwnedDatum)> = projection
+        .iter()
+        .copied()
+        .zip(value_li)
+        .collect();
+      let row = Row::from_field_li(field_li);
+      let Some(entry) = spec.entry(&row, &handle)? else {
+        continue;
+      };
+      item_li.push((self.row_key(&handle), entry));
+    }
+    if item_li.is_empty() {
+      return Ok(());
+    }
+    if spec.unique {
+      let mut page_key_set: HashSet<&[u8]> = HashSet::default();
+      for (_, entry) in &item_li {
+        if !spec.value_is_strict_unique(&entry.value)? {
+          continue;
+        }
+        let duplicate = page_key_set.contains(entry.key.as_slice())
+          || txn.overlay().is_some_and(|overlay| {
+            overlay
+              .get(entry.key.as_slice())
+              .and_then(|stack| stack.last())
+              .is_some_and(|last| last.value.is_some())
+          });
+        if duplicate {
+          return Err(Error::Index(IndexError::UniqueViolation(spec.index_id)));
+        }
+        page_key_set.insert(entry.key.as_slice());
+      }
+    }
+    let owner_key_li: Vec<Vec<u8>> = item_li
+      .iter()
+      .map(|(row_key, _)| usage_owner_key(row_key))
+      .collect();
+    let raw_li = if txn.is_optimistic() {
+      txn.batch_get(&owner_key_li).await?
+    } else {
+      txn
+        .batch_get_for_update(&owner_key_li, LockStrength::Update, LockWait::Block)
+        .await?
     };
-    let row_key = self.row_key(handle);
-    let Some(before) = load_usage_holder(txn, &row_key).await? else {
-      return Err(Error::CorruptRow("missing usage owner record"));
-    };
-    let entry_bytes = len_u64(entry.key.len()).saturating_add(len_u64(entry.value.len()));
-    let after = UsageHolder {
-      owner: before.owner,
-      byte: before.byte.saturating_add(entry_bytes),
-    };
-    txn.put(&entry.key, &entry.value)?;
-    txn.put(
-      &usage_owner_key(&row_key),
-      &encode_usage_owner(after.owner, after.byte),
-    )?;
-    txn.record_usage(UsageDelta {
-      object_li: vec![UsageObject {
+    let mut holder_li = Vec::with_capacity(raw_li.len());
+    for raw_opt in raw_li {
+      let Some(raw) = raw_opt else {
+        return Err(Error::CorruptRow("missing usage owner record"));
+      };
+      let Some(holder) = decode_usage_owner(&raw) else {
+        return Err(Error::CorruptRow("usage owner record"));
+      };
+      holder_li.push(holder);
+    }
+    let mut object_li = Vec::with_capacity(item_li.len());
+    for ((row_key, entry), before) in item_li.into_iter().zip(holder_li) {
+      let entry_bytes = len_u64(entry.key.len()).saturating_add(len_u64(entry.value.len()));
+      let after = UsageHolder {
+        owner: before.owner,
+        byte: before.byte.saturating_add(entry_bytes),
+      };
+      txn.put(&entry.key, &entry.value)?;
+      txn.put(
+        &usage_owner_key(&row_key),
+        &encode_usage_owner(after.owner, after.byte),
+      )?;
+      object_li.push(UsageObject {
         key: row_key,
         before: Some(before),
         after: Some(after),
-      }],
-    });
+      });
+    }
+    txn.record_usage(UsageDelta { object_li });
     Ok(())
   }
 
