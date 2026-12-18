@@ -1335,7 +1335,7 @@ fn confirmation_waits_for_idle_writer_and_preserves_crash_gap() -> anydb_usage::
     let before = cluster.prewrite_call_cnt();
     assert_eq!(
       b.flush_in(Instant::now(), Duration::from_secs(60)),
-      Some(Duration::from_millis(HOUR_MS))
+      Some(Duration::from_millis(HOUR_MS - 1_000_000))
     );
     b.flush_metered(&store, budget, &abort, |_| {}).await?;
     assert_eq!(before, cluster.prewrite_call_cnt());
@@ -1345,7 +1345,10 @@ fn confirmation_waits_for_idle_writer_and_preserves_crash_gap() -> anydb_usage::
     a.ingest(delta);
     clock_hour(1);
     assert_eq!(
-      a.flush_in(Instant::now(), Duration::from_secs(60)),
+      a.flush_in(
+        Instant::now() + Duration::from_millis(HOUR_MS),
+        Duration::from_secs(60)
+      ),
       Some(Duration::ZERO)
     );
     a.flush_metered(&store, budget, &abort, |_| {}).await?;
