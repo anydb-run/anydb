@@ -18,7 +18,7 @@ use anydb_exec::{
 use anydb_index::{Handle, IndexSpec, Row};
 use anydb_kv::{
   CoprBatch, CoprClient, CoprReq, CoprValue, DestroyReq, ExecNode, GetReq, KeyspaceCodec, KvClient,
-  KvIdentity, KvResult, Route, ScanReq,
+  KvIdentity, KvResult, Route, ScanLockReq, ScanLockResp, ScanReq,
   rpc::{
     BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
     CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
@@ -164,6 +164,10 @@ impl KvClient for CountingClient {
         .set(self.counter.base_scan_cnt.get().saturating_add(1));
     }
     self.inner.scan_reverse(req).await
+  }
+
+  async fn scan_lock(&self, req: ScanLockReq) -> KvResult<ScanLockResp> {
+    self.inner.scan_lock(req).await
   }
 
   async fn get_store_safe_ts(
