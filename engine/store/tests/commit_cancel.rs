@@ -31,8 +31,6 @@ struct PendCommitClient {
   inner: MockTiKvClient,
   pend_check_ts: Rc<Cell<bool>>,
   entered_check_ts: Rc<Cell<bool>>,
-  pend_leader_get: Rc<Cell<bool>>,
-  entered_leader_get: Rc<Cell<bool>>,
   pend_prewrite: Rc<Cell<bool>>,
   entered_prewrite: Rc<Cell<bool>>,
   prewrite_before_pend: Rc<Cell<bool>>,
@@ -47,8 +45,6 @@ impl PendCommitClient {
       inner: MockTiKvClient::new(cluster.clone(), codec),
       pend_check_ts: Rc::new(Cell::new(false)),
       entered_check_ts: Rc::new(Cell::new(false)),
-      pend_leader_get: Rc::new(Cell::new(false)),
-      entered_leader_get: Rc::new(Cell::new(false)),
       pend_prewrite: Rc::new(Cell::new(false)),
       entered_prewrite: Rc::new(Cell::new(false)),
       prewrite_before_pend: Rc::new(Cell::new(false)),
@@ -134,10 +130,6 @@ impl KvClient for PendCommitClient {
   async fn get(&self, req: GetReq) -> KvResult<ValueLi> {
     if req.mode == ReadMode::RcCheckTs && self.pend_check_ts.get() {
       self.entered_check_ts.set(true);
-      pending::<()>().await;
-    }
-    if req.mode == ReadMode::Leader && self.pend_leader_get.get() {
-      self.entered_leader_get.set(true);
       pending::<()>().await;
     }
     self.inner.get(req).await
@@ -274,8 +266,8 @@ fn cancel_during_stage_ssi_write_forbids_read_only_fallback_and_write() -> TestR
   rt.block_on(async {
     let cluster = MockCluster::new();
     let client = PendCommitClient::new(&cluster)?;
-    let pend = Rc::clone(&client.pend_leader_get);
-    let entered = Rc::clone(&client.entered_leader_get);
+    let pend = Rc::clone(&client.pend_prewrite);
+    let entered = Rc::clone(&client.entered_prewrite);
     let mut txn = SqlTxn::begin(client, two_pc_serial_cfg()).await?;
     let start_ts = txn.start_ts();
     txn.put(b"k-ssi", b"v-ssi")?;
@@ -314,8 +306,8 @@ fn cancel_during_stage_ssi_write_resumes_ddl_post_commit() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     let client = PendCommitClient::new(&cluster)?;
-    let pend = Rc::clone(&client.pend_leader_get);
-    let entered = Rc::clone(&client.entered_leader_get);
+    let pend = Rc::clone(&client.pend_prewrite);
+    let entered = Rc::clone(&client.entered_prewrite);
     let mut txn = SqlTxn::begin(client, two_pc_serial_cfg()).await?;
     let start_ts = txn.start_ts();
     txn.put(b"ddl-k", b"ddl-v")?;
@@ -359,8 +351,8 @@ fn cancel_during_stage_ssi_write_rollback_clears_lock_and_notice() -> TestResult
   rt.block_on(async {
     let cluster = MockCluster::new();
     let client = PendCommitClient::new(&cluster)?;
-    let pend = Rc::clone(&client.pend_leader_get);
-    let entered = Rc::clone(&client.entered_leader_get);
+    let pend = Rc::clone(&client.pend_prewrite);
+    let entered = Rc::clone(&client.entered_prewrite);
     let cfg = two_pc_serial_cfg().pessimistic();
     let mut txn = SqlTxn::begin(client, cfg).await?;
     txn
@@ -554,8 +546,8 @@ fn cancel_during_stage_ssi_write_detects_concurrent_read_conflict() -> TestResul
   rt.block_on(async {
     let cluster = MockCluster::new();
     let client = PendCommitClient::new(&cluster)?;
-    let pend = Rc::clone(&client.pend_leader_get);
-    let entered = Rc::clone(&client.entered_leader_get);
+    let pend = Rc::clone(&client.pend_prewrite);
+    let entered = Rc::clone(&client.entered_prewrite);
     let mut txn = SqlTxn::begin(client, two_pc_serial_cfg()).await?;
     let _ = txn.get(b"rk").await?;
     txn.put(b"wk", b"wv")?;
@@ -633,8 +625,8 @@ fn cancel_during_flushed_prewrite_retries_and_rolls_back() -> TestResult {
     // Flushed-only serializable transaction cancelled during `stage_ssi_write`
     // must still commit its flushed chunk instead of falling back to read-only.
     let client_ssi = PendCommitClient::new(&cluster)?;
-    let pend_ssi = Rc::clone(&client_ssi.pend_leader_get);
-    let entered_ssi = Rc::clone(&client_ssi.entered_leader_get);
+    let pend_ssi = Rc::clone(&client_ssi.pend_prewrite);
+    let entered_ssi = Rc::clone(&client_ssi.entered_prewrite);
     let mut txn_ssi = SqlTxn::begin(client_ssi, two_pc_serial_cfg()).await?;
     let ssi_start_ts = txn_ssi.start_ts();
     txn_ssi.put(b"fl-ssi", b"ssi-v")?;
