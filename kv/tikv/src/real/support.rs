@@ -13,7 +13,7 @@ use hio::{Either, select, sync::AbortToken, time::sleep};
 use crate::{
   backend::CoprReq,
   copr::{CoprBatch, REQ_TYPE_ANALYZE, decode_select},
-  error::{KvError, KvResult},
+  error::KvResult,
   region::RegionMeta,
   transport::TiKvTransport,
   usage::RpcUsage,

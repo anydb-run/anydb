@@ -38,7 +38,7 @@ pub fn recover_region_error(
   error: &errorpb::Error,
 ) -> KvResult<RegionRecovery> {
   if let Some(not_leader) = error.not_leader.as_ref() {
-    return Ok(match not_leader.leader.as_ref().filter(|peer| peer.store_id != 0) {
+    Ok(match not_leader.leader.as_ref().filter(|peer| peer.store_id != 0) {
       Some(leader) => {
         cache.set_leader(meta.id, leader);
         RegionRecovery::LeaderChanged
@@ -47,7 +47,7 @@ pub fn recover_region_error(
         cache.invalidate(meta.id);
         RegionRecovery::Invalidated
       }
-    });
+    })
   } else if let Some(epoch) = error.epoch_not_match.as_ref() {
     if epoch.current_region_li.is_empty() {
       cache.invalidate(meta.id);
