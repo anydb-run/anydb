@@ -24,7 +24,7 @@ use anydb_kv::{
 };
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_store::{index_scope_range, row_scope_range, ssi_scope_range};
-use anydb_tuple::{TABLE_PREFIX, decode_i64, encode_i64};
+use anydb_tuple::{ID_LEN, TABLE_PREFIX, decode_i64, encode_i64, sql_range_end, table_end};
 use hio_sync::AbortToken;
 use log::warn;
 
@@ -139,16 +139,17 @@ pub struct GcRoute<'a, B: KvClient, P: GcPd> {
   pub pd: &'a P,
 }
 
-/// Range `[b't' || encode_i64(table_id), prefix_next(...))` of one table.
+/// Range `[b't' || encode_i64(table_id), table_end(table_id))` of one table.
 ///
 /// The range covers records and every secondary index because both live below
-/// the same table prefix. The last possible table ends at `b'u'`.
+/// the same table prefix. The upper bound is the next full table id instead of
+/// a truncated prefix successor, so it always names a complete table id even
+/// when the last encoded byte is `0xFF`; the last possible table ends at `b'u'`.
 pub fn table_range(phys_table_id: i64) -> GcRange {
-  let mut start = Vec::with_capacity(9);
+  let mut start = Vec::with_capacity(1 + ID_LEN);
   start.push(TABLE_PREFIX);
   start.extend_from_slice(&encode_i64(phys_table_id));
-  let end = strinc(&start).unwrap_or_else(|| vec![TABLE_PREFIX + 1]);
-  (start, end)
+  (start, table_end(phys_table_id))
 }
 
 /// Row, index and SSI range-epoch ranges of one Mode A scope.
@@ -186,6 +187,12 @@ pub fn validate_range(start: &[u8], end: &[u8], min_phys_table_id: i64) -> Resul
   let table = decode_i64(raw).map_err(|_| Error::UnsafeRange("malformed table key"))?;
   if table < min_phys_table_id {
     return Err(Error::UnsafeRange("range touches a reserved table"));
+  }
+  let expected = sql_range_end(start).ok_or(Error::UnsafeRange("malformed table range"))?;
+  if end != expected.as_slice() {
+    return Err(Error::UnsafeRange(
+      "range end does not match the table interval",
+    ));
   }
   Ok(())
 }

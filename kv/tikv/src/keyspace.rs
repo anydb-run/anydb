@@ -17,7 +17,7 @@ use anydb_kv_proto::{
   keyspacepb::{KeyspaceMeta, KeyspaceState},
   kvrpcpb,
 };
-use anydb_tuple::{ID_LEN, TABLE_PREFIX, decode_i64, encode_memcmp};
+use anydb_tuple::{ID_LEN, TABLE_PREFIX, decode_i64, encode_memcmp, sql_range_end};
 use hio::time::{sleep, timeout_at};
 use hipstr::LocalHipStr;
 
@@ -213,18 +213,19 @@ impl KeyspaceCodec {
         "range touches a system or reserved table",
       ));
     }
-    // An explicit SQL range must end at the keyspace bound or at a later user
-    // table; a lower end would silently re-sweep data below the start.
-    if end != self.end_key.as_slice() {
-      let end_logical = self.strip_key(end).map_err(|_| {
-        KvError::UnsafeDestroyRejected("sql range end is outside the configured keyspace")
-      })?;
-      let end_table = sql_table_id(end_logical)?;
-      if end_table < min_phys_table_id || end_table < table {
-        return Err(KvError::UnsafeDestroyRejected(
-          "sql range end crosses a system or earlier table",
-        ));
-      }
+    // A SQL range must end at the unique bound derived from its start, so a
+    // tampered endpoint can never widen the destruction into a later table or
+    // the keyspace edge. The bound is produced by the same shared rule as the
+    // GC task producer and stays inside the owning table or scope interval.
+    let expected_end =
+      sql_range_end(logical).ok_or(KvError::UnsafeDestroyRejected("malformed sql range start"))?;
+    let end_logical = self.strip_key(end).map_err(|_| {
+      KvError::UnsafeDestroyRejected("sql range end is outside the configured keyspace")
+    })?;
+    if end_logical != expected_end.as_slice() {
+      return Err(KvError::UnsafeDestroyRejected(
+        "sql range end does not match the table interval",
+      ));
     }
     Ok(())
   }

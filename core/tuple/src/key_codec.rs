@@ -4,7 +4,7 @@
 //! carries the API v2 keyspace prefix: the single prefix choke point is
 //! `kv/tikv`, which reuses [`anydb_base::KeyspaceId`].
 
-use anydb_base::{KeyBound, KeyRange};
+use anydb_base::{KeyBound, KeyRange, strinc};
 use smallvec::{Array, SmallVec};
 
 use crate::{
@@ -228,6 +228,84 @@ fn scope_end(scope_id: u64) -> SmallVec<[u8; 1 + ID_LEN]> {
   } else {
     SmallVec::from_buf(encode_scope_datum(scope_id + 1))
   }
+}
+
+/// Exclusive upper bound of one physical table namespace.
+///
+/// The range of table `table_id` ends at the full prefix of the next table id.
+/// The last `i64` table has no successor, so its exclusive end is `b'u'`, the
+/// byte immediately above the table namespace marker.
+pub fn table_end(table_id: i64) -> Vec<u8> {
+  match table_id.checked_add(1) {
+    Some(next) => {
+      let mut out = Vec::with_capacity(1 + ID_LEN);
+      out.push(TABLE_PREFIX);
+      out.extend_from_slice(&encode_i64(next));
+      out
+    }
+    None => vec![TABLE_PREFIX + 1],
+  }
+}
+
+/// Parses one `[UINT_TAG, u64_be(scope_id)]` scope datum.
+fn parse_scope_datum(raw: &[u8]) -> Option<u64> {
+  if raw.len() != 1 + ID_LEN || raw[0] != UINT_TAG {
+    return None;
+  }
+  let value: [u8; ID_LEN] = raw[1..].try_into().ok()?;
+  Some(u64::from_be_bytes(value))
+}
+
+/// Replaces the trailing scope datum of `start` with its exclusive successor.
+fn scope_range_end(start: &[u8], scope_id: u64) -> Vec<u8> {
+  let head_len = start.len() - (1 + ID_LEN);
+  let scope_tail = scope_end(scope_id);
+  let mut end = Vec::with_capacity(head_len + scope_tail.len());
+  end.extend_from_slice(&start[..head_len]);
+  end.extend_from_slice(&scope_tail);
+  end
+}
+
+/// Derives the unique exclusive upper bound of one SQL destroy range.
+///
+/// The rule is shared with every producer of table, row, index and SSI ranges:
+/// - a bare table boundary `t{id}` ends at [`table_end`];
+/// - a row or index prefix ends at the successor of its own scope datum or
+///   prefix;
+/// - an SSI prefix ends at its lexicographic successor.
+///
+/// Returns `None` for a malformed or unrecognised start, so a tampered bound
+/// can never widen a destruction beyond its own table or domain interval.
+pub fn sql_range_end(start: &[u8]) -> Option<Vec<u8>> {
+  let raw = start.strip_prefix(&[TABLE_PREFIX])?;
+  let (id_raw, tail) = raw.split_at_checked(ID_LEN)?;
+  let table_id = decode_i64(id_raw).ok()?;
+  if tail.is_empty() {
+    return Some(table_end(table_id));
+  }
+  let (sep, rest) = tail.split_at_checked(2)?;
+  if sep == RECORD_PREFIX_SEP {
+    return if rest.is_empty() {
+      strinc(start)
+    } else {
+      let scope_id = parse_scope_datum(rest)?;
+      Some(scope_range_end(start, scope_id))
+    };
+  }
+  if sep == INDEX_PREFIX_SEP {
+    let (index_raw, after_index) = rest.split_at_checked(ID_LEN)?;
+    decode_i64(index_raw).ok()?;
+    return if after_index.is_empty() {
+      strinc(start)
+    } else {
+      let scope_id = parse_scope_datum(after_index)?;
+      Some(scope_range_end(start, scope_id))
+    };
+  }
+  if sep == *b"_s" {
+    return strinc(start);
+  }
+  None
 }
 
 /// Row range for one Mode A scope: every `t{table}_r[0x04, scope]` key.

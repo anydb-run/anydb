@@ -428,6 +428,19 @@ impl GcCoordinator {
     if !task.safe_point.allows_destroy(task.drop_ts) {
       return Ok(0);
     }
+    // Validate every bound of the batch before the first request leaves the
+    // process, so a tampered later range cannot follow an already committed
+    // destruction.
+    let codec = backend.keyspace();
+    for (start, end) in task.range_li {
+      let physical_start = codec.pack_key(start);
+      let physical_end = if end.is_empty() {
+        codec.end_key().to_vec()
+      } else {
+        codec.pack_key(end)
+      };
+      codec.validate_unsafe_destroy_range(&physical_start, &physical_end, MIN_PHYSICAL_TABLE_ID)?;
+    }
     let mut done = 0;
     for (start, end) in task.range_li {
       if abort.is_some_and(AbortToken::is_aborted) {

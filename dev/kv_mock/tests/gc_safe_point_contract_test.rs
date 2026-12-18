@@ -26,6 +26,21 @@ fn row_key(table: i64, suffix: &[u8]) -> Vec<u8> {
   key
 }
 
+/// Full half-open range of one physical table: next complete table id, or `u`.
+fn table_range(table: i64) -> (Vec<u8>, Vec<u8>) {
+  let mut start = vec![b't'];
+  start.extend_from_slice(&encode_i64(table));
+  let end = match table.checked_add(1) {
+    Some(next) => {
+      let mut end = vec![b't'];
+      end.extend_from_slice(&encode_i64(next));
+      end
+    }
+    None => vec![b't' + 1],
+  };
+  (start, end)
+}
+
 struct ToggleLeaseGuard {
   allow: Rc<Cell<bool>>,
 }
@@ -146,14 +161,14 @@ fn dual_keyspace_global_barrier_and_slow_replica_isolation() -> TestResult {
     assert_eq!(cluster.lock_ts_li(beta.prefix()).len(), 1);
 
     // Verified destroy removes alpha's range while beta's data and lock survive.
-    let range_a = row_key(1024, b"");
+    let range_a = table_range(1024);
     let destroyed = coord_a
       .drain_destroy_verified(
         &cluster,
         &client_a,
         GcDestroyVerifiedReq {
           drop_ts: 140,
-          range_li: &[(range_a, Vec::new())],
+          range_li: &[range_a],
           budget,
           abort: None,
         },
@@ -563,7 +578,7 @@ fn crash_after_lock_resolution_ack_lost_timeout_and_reentrant_takeover() -> Test
         .is_err()
     );
     assert_eq!(cluster.gc_safe_point(ks), 0);
-    let range = row_key(1024, b"");
+    let range = table_range(1024);
     assert_eq!(
       coord
         .drain_destroy_verified(
@@ -571,7 +586,7 @@ fn crash_after_lock_resolution_ack_lost_timeout_and_reentrant_takeover() -> Test
           &client,
           GcDestroyVerifiedReq {
             drop_ts: 140,
-            range_li: &[(range.clone(), Vec::new())],
+            range_li: &[range.clone()],
             budget,
             abort: None,
           },
@@ -738,7 +753,7 @@ fn crash_after_lock_resolution_ack_lost_timeout_and_reentrant_takeover() -> Test
           &client,
           GcDestroyVerifiedReq {
             drop_ts: 140,
-            range_li: &[(range, Vec::new())],
+            range_li: &[range.clone()],
             budget,
             abort: None,
           },

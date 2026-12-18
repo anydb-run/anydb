@@ -439,8 +439,8 @@ fn destroy_range_carries_client_and_per_request_resource_group() -> TestResult {
       .client_for(codec.clone())
       .with_resource_group("anydb_internal");
 
-    let start = table_key(1024, b"_a");
-    let end = table_key(1024, b"_z");
+    let start = table_key(1024, b"");
+    let end = table_key(1025, b"");
     unsafe_destroy_range(
       &client,
       &start,

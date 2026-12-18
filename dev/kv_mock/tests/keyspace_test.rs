@@ -25,6 +25,21 @@ fn row_key(table: i64, handle: &[u8]) -> Vec<u8> {
   key
 }
 
+/// Full half-open range of one physical table: next complete table id, or `u`.
+fn table_range(table: i64) -> (Vec<u8>, Vec<u8>) {
+  let mut start = vec![b't'];
+  start.extend_from_slice(&encode_i64(table));
+  let end = match table.checked_add(1) {
+    Some(next) => {
+      let mut end = vec![b't'];
+      end.extend_from_slice(&encode_i64(next));
+      end
+    }
+    None => vec![b't' + 1],
+  };
+  (start, end)
+}
+
 #[test]
 fn resolve_enforces_enabled_state_and_auto_create() -> TestResult {
   let rt = MockRuntime::new()?;
@@ -156,11 +171,11 @@ fn destroy_range_is_guarded_and_stays_inside_one_keyspace() -> TestResult {
       txn.commit().await?;
     }
 
-    let start = row_key(1024, b"");
+    let (start, end) = table_range(1024);
     unsafe_destroy_range(
       &alpha_client,
       &start,
-      b"",
+      &end,
       MIN_PHYSICAL_TABLE_ID,
       TimeoutBudget::empty(),
       Instant::now(),
@@ -182,10 +197,11 @@ fn destroy_range_is_guarded_and_stays_inside_one_keyspace() -> TestResult {
       alpha.validate_unsafe_destroy_range(&system_start, alpha.end_key(), 1024),
       Err(KvError::UnsafeDestroyRejected(_))
     ));
+    let (beta_start, beta_end) = table_range(2048);
     unsafe_destroy_range(
       &beta_client,
-      &row_key(2048, b"x"),
-      b"",
+      &beta_start,
+      &beta_end,
       1024,
       TimeoutBudget::empty(),
       Instant::now(),
@@ -232,14 +248,14 @@ fn gc_coordinator_isolates_service_and_gates_destroy() -> TestResult {
       gc_safe_point: 100,
       txn_safe_point: 90,
     };
-    let range = row_key(1024, b"");
+    let range = table_range(1024);
     let done = coordinator
       .drain_destroy(
         &client,
         GcDestroyTask {
           safe_point: blocked,
           drop_ts: 100,
-          range_li: &[(range.clone(), Vec::new())],
+          range_li: &[range.clone()],
         },
         TimeoutBudget::empty(),
         None,
@@ -259,7 +275,7 @@ fn gc_coordinator_isolates_service_and_gates_destroy() -> TestResult {
         GcDestroyTask {
           safe_point: eligible,
           drop_ts: 100,
-          range_li: &[(range, Vec::new())],
+          range_li: &[range.clone()],
         },
         TimeoutBudget::empty(),
         None,
@@ -339,26 +355,36 @@ fn destroy_range_validates_both_sql_table_bounds() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
-    let start = codec.pack_key(&row_key(1024, b""));
-    codec.validate_unsafe_destroy_range(
-      &start,
-      &codec.pack_key(&row_key(2048, b"")),
-      MIN_PHYSICAL_TABLE_ID,
-    )?;
-    // An end bound below the start would silently re-sweep earlier data.
+    let (start, end) = table_range(1024);
+    let start = codec.pack_key(&start);
+    codec.validate_unsafe_destroy_range(&start, &codec.pack_key(&end), MIN_PHYSICAL_TABLE_ID)?;
+    // An endpoint skipping the next table would destroy a later table too.
+    let (_, skip_end) = table_range(1025);
     assert!(matches!(
       codec.validate_unsafe_destroy_range(
         &start,
-        &codec.pack_key(&row_key(1000, b"")),
+        &codec.pack_key(&skip_end),
         MIN_PHYSICAL_TABLE_ID,
       ),
       Err(KvError::UnsafeDestroyRejected(_))
     ));
-    // An end inside a system table is rejected just like a system start.
+    // An end bound below the start would silently re-sweep earlier data.
+    let (_, lower_end) = table_range(1000);
     assert!(matches!(
       codec.validate_unsafe_destroy_range(
         &start,
-        &codec.pack_key(&row_key(5, b"")),
+        &codec.pack_key(&lower_end),
+        MIN_PHYSICAL_TABLE_ID,
+      ),
+      Err(KvError::UnsafeDestroyRejected(_))
+    ));
+    // A system table start is rejected before its end is considered.
+    let (system_start, _) = table_range(5);
+    let (_, system_end) = table_range(5);
+    assert!(matches!(
+      codec.validate_unsafe_destroy_range(
+        &codec.pack_key(&system_start),
+        &codec.pack_key(&system_end),
         MIN_PHYSICAL_TABLE_ID,
       ),
       Err(KvError::UnsafeDestroyRejected(_))

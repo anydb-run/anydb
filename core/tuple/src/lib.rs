@@ -33,6 +33,7 @@ pub use key_codec::{
   RECORD_PREFIX_SEP, SIGN_MARK, TABLE_PREFIX, TupleBuf, decode_i64, decode_memcmp,
   encode_common_handle_index_value, encode_i64, encode_index_key, encode_memcmp,
   encode_scope_datum, push_index_prefix, push_record_prefix, scope_index_range, scope_range,
+  sql_range_end, table_end,
 };
 pub use row_v2::{
   ChecksumSink, RowCell, RowChecksumSpec, RowColumn, RowFieldLen, RowV2, encode_row,

@@ -1,0 +1,266 @@
+//! r8k2: trailing-0xFF table ids must not truncate the GC range bound.
+
+use anydb_base::{ColId, TimeoutBudget, strinc};
+use anydb_catalog::TableMeta;
+use anydb_ddl::{
+  DEFAULT_DDL_SHARD_CNT, DdlExecutor, GcQueue, GcRoute, load_table, table_range, validate_range,
+};
+use anydb_index::Handle;
+use anydb_kv::{GcBound, GcCoordinator, GcDestroyTask, KeyspaceCodec, KvError};
+use anydb_kv_mock::MockCluster;
+use anydb_store::TableStore;
+use hio::MockRuntime;
+
+use super::common::{
+  DB_ID, SCHEMA_ID, TestResult, abort_token, advance_gc, backend, begin, drain_run, row_n,
+  seed_parent, table_meta,
+};
+
+/// Inserts `count` rows into one physical table and returns its first key.
+async fn fill_rows(cluster: &MockCluster, meta: &TableMeta, count: i64) -> TestResult<Vec<u8>> {
+  let store = TableStore::new(meta.clone(), ColId::new(1))?;
+  let mut txn = begin(cluster).await?;
+  for handle in 0..count {
+    store.insert(&mut txn, &Handle::Int(handle), &row_n(handle, "row"))?;
+  }
+  txn.commit().await?;
+  Ok(store.row_key(&Handle::Int(0)))
+}
+
+/// Whether any live row of one physical table is visible at `ts`.
+fn table_visible(cluster: &MockCluster, codec: &KeyspaceCodec, phys: i64, ts: u64) -> bool {
+  let (start, end) = table_range(phys);
+  let physical_start = codec.pack_key(&start);
+  let physical_end = codec.pack_key(&end);
+  !cluster
+    .scan_range(&physical_start, &physical_end, ts, u32::MAX)
+    .is_empty()
+}
+
+/// Drains one finalised task through a freshly built queue (simulated restart).
+async fn drain_after_restart(
+  cluster: &MockCluster,
+  codec: &KeyspaceCodec,
+  safe_point: GcBound,
+) -> TestResult<usize> {
+  let kv = backend(cluster)?;
+  let mut queue = GcQueue::new();
+  let coordinator = GcCoordinator::new(codec, 0);
+  let abort = abort_token();
+  let done = queue
+    .drain_routed(
+      GcRoute {
+        target_li: &[],
+        pd: cluster,
+      },
+      &coordinator,
+      &kv,
+      safe_point,
+      drain_run(true, &abort),
+    )
+    .await?;
+  Ok(done)
+}
+
+async fn truncate_case(count: i64) -> TestResult {
+  let cluster = MockCluster::new();
+  seed_parent(&cluster, 1).await?;
+  let codec = cluster.codec("anydb")?;
+  let budget = TimeoutBudget::empty();
+  let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
+  let old_meta = table_meta(1, 10, 1279, None);
+  let mut adj_meta = table_meta(1, 11, 1280, None);
+  adj_meta.name = "adj".into();
+  executor.create_table(&old_meta, budget).await?;
+  executor.create_table(&adj_meta, budget).await?;
+  let old_key = fill_rows(&cluster, &old_meta, count).await?;
+  let adj_key = fill_rows(&cluster, &adj_meta, 2).await?;
+  let old_physical = codec.pack_key(&old_key);
+  let adj_physical = codec.pack_key(&adj_key);
+  let snapshot_ts = cluster.tso_one();
+  assert!(
+    cluster.get_value(&old_physical, snapshot_ts).is_some(),
+    "old snapshot must see the table before truncation"
+  );
+
+  let outcome = executor.truncate_table(&old_meta, budget).await?;
+  let updated = load_table(&backend(&cluster)?, 1, DB_ID, SCHEMA_ID, 10, budget)
+    .await?
+    .ok_or("missing truncated table")?;
+  assert_ne!(updated.phys_table_id, 1279);
+  assert!(
+    cluster.get_value(&old_physical, snapshot_ts).is_some(),
+    "the old snapshot must stay readable until GC runs"
+  );
+  let new_key = fill_rows(&cluster, &updated, 2).await?;
+  let new_physical = codec.pack_key(&new_key);
+  assert!(cluster.get_value(&new_physical, u64::MAX).is_some());
+
+  let coordinator = GcCoordinator::new(&codec, 0);
+  let abort = abort_token();
+  let early = advance_gc(
+    &cluster,
+    &coordinator,
+    outcome.commit_ts.saturating_sub(1),
+    &abort,
+  )
+  .await?;
+  assert_eq!(drain_after_restart(&cluster, &codec, early).await?, 0);
+  assert!(cluster.get_value(&old_physical, u64::MAX).is_some());
+  assert!(cluster.destroy_li().is_empty());
+
+  let safe = advance_gc(&cluster, &coordinator, outcome.commit_ts, &abort).await?;
+  assert_eq!(drain_after_restart(&cluster, &codec, safe).await?, 1);
+  if count > 1_024 {
+    let destroy_li = cluster.destroy_li();
+    assert_eq!(destroy_li.len(), 1);
+    let (start, end) = table_range(1279);
+    assert_eq!(
+      destroy_li[0],
+      (codec.pack_key(&start), codec.pack_key(&end)),
+      "a trailing-0xFF table must destroy its own complete boundary"
+    );
+  } else {
+    assert!(
+      cluster.destroy_li().is_empty(),
+      "a table of at most 1024 rows stays on the MVCC track"
+    );
+  }
+  assert!(!table_visible(&cluster, &codec, 1279, u64::MAX));
+  assert!(cluster.get_value(&old_physical, u64::MAX).is_none());
+  assert!(cluster.get_value(&adj_physical, u64::MAX).is_some());
+  assert!(table_visible(&cluster, &codec, 1280, u64::MAX));
+  assert!(cluster.get_value(&new_physical, u64::MAX).is_some());
+  assert!(table_visible(
+    &cluster,
+    &codec,
+    updated.phys_table_id,
+    u64::MAX
+  ));
+  let kv = backend(&cluster)?;
+  let check_queue = GcQueue::new();
+  assert!(check_queue.pending_li(&kv, budget).await?.is_empty());
+  Ok(())
+}
+
+#[test]
+fn r8k2_truncate_clears_trailing_ff_table_at_1024_and_1025_keys() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    truncate_case(1_024).await?;
+    truncate_case(1_025).await?;
+    Ok(())
+  })
+}
+
+async fn drop_recreate_case(count: i64) -> TestResult {
+  let cluster = MockCluster::new();
+  seed_parent(&cluster, 1).await?;
+  let codec = cluster.codec("anydb")?;
+  let budget = TimeoutBudget::empty();
+  let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
+  let old_meta = table_meta(1, 10, 1279, None);
+  let mut adj_meta = table_meta(1, 11, 1280, None);
+  adj_meta.name = "adj".into();
+  executor.create_table(&old_meta, budget).await?;
+  executor.create_table(&adj_meta, budget).await?;
+  let old_key = fill_rows(&cluster, &old_meta, count).await?;
+  let adj_key = fill_rows(&cluster, &adj_meta, 2).await?;
+  let old_physical = codec.pack_key(&old_key);
+  let adj_physical = codec.pack_key(&adj_key);
+  let snapshot_ts = cluster.tso_one();
+  assert!(cluster.get_value(&old_physical, snapshot_ts).is_some());
+
+  let drop = executor.drop_table(&old_meta, budget).await?;
+  assert!(drop.gc_task_id.is_some());
+  let new_meta = table_meta(1, 10, 1400, None);
+  executor.create_table(&new_meta, budget).await?;
+  let new_key = fill_rows(&cluster, &new_meta, 2).await?;
+  let new_physical = codec.pack_key(&new_key);
+  assert!(cluster.get_value(&new_physical, u64::MAX).is_some());
+  assert!(
+    cluster.get_value(&old_physical, snapshot_ts).is_some(),
+    "the old snapshot must stay readable until the drop task drains"
+  );
+
+  let coordinator = GcCoordinator::new(&codec, 0);
+  let abort = abort_token();
+  let safe = advance_gc(&cluster, &coordinator, drop.commit_ts, &abort).await?;
+  assert_eq!(drain_after_restart(&cluster, &codec, safe).await?, 1);
+  if count > 1_024 {
+    let destroy_li = cluster.destroy_li();
+    assert_eq!(destroy_li.len(), 1);
+    let (start, end) = table_range(1279);
+    assert_eq!(
+      destroy_li[0],
+      (codec.pack_key(&start), codec.pack_key(&end))
+    );
+  }
+  assert!(!table_visible(&cluster, &codec, 1279, u64::MAX));
+  assert!(cluster.get_value(&old_physical, u64::MAX).is_none());
+  assert!(cluster.get_value(&adj_physical, u64::MAX).is_some());
+  assert!(table_visible(&cluster, &codec, 1280, u64::MAX));
+  assert!(cluster.get_value(&new_physical, u64::MAX).is_some());
+  assert!(table_visible(&cluster, &codec, 1400, u64::MAX));
+  let loaded = load_table(&backend(&cluster)?, 1, DB_ID, SCHEMA_ID, 10, budget)
+    .await?
+    .ok_or("recreated table is missing")?;
+  assert_eq!(loaded.phys_table_id, 1400);
+  let kv = backend(&cluster)?;
+  let check_queue = GcQueue::new();
+  assert!(check_queue.pending_li(&kv, budget).await?.is_empty());
+  Ok(())
+}
+
+#[test]
+fn r8k2_drop_recreate_same_name_at_1024_and_1025_keys() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    drop_recreate_case(1_024).await?;
+    drop_recreate_case(1_025).await?;
+    Ok(())
+  })
+}
+
+#[test]
+fn r8k2_tampered_gc_bounds_fail_before_any_destroy_request() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let kv = backend(&cluster)?;
+    let budget = TimeoutBudget::empty();
+    let meta = table_meta(1, 10, 1279, None);
+    let key = fill_rows(&cluster, &meta, 1_025).await?;
+    let physical = codec.pack_key(&key);
+    let ts = cluster.tso_one();
+    let (start, end) = table_range(1279);
+    let truncated = strinc(&start).ok_or("trailing 0xFF has no strinc")?;
+    assert!(validate_range(&start, &truncated, 1024).is_err());
+    assert!(validate_range(&start, &[b'u'], 1024).is_err());
+    let coordinator = GcCoordinator::new(&codec, 0);
+    let safe = advance_gc(&cluster, &coordinator, ts, &abort_token()).await?;
+    let range_li = [(start, end), (table_range(1278).0, truncated)];
+    let err = coordinator
+      .drain_destroy(
+        &kv,
+        GcDestroyTask {
+          safe_point: safe,
+          drop_ts: ts,
+          range_li: &range_li,
+        },
+        budget,
+        None,
+      )
+      .await
+      .err()
+      .ok_or("a tampered second range must be rejected before the first request")?;
+    assert!(matches!(err, KvError::UnsafeDestroyRejected(_)));
+    assert!(
+      cluster.destroy_li().is_empty(),
+      "preflight must reject the batch before any request leaves"
+    );
+    assert!(cluster.get_value(&physical, u64::MAX).is_some());
+    Ok(())
+  })
+}

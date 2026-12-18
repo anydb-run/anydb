@@ -3,8 +3,8 @@
 use std::time::{Duration, Instant};
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, LeaseOwnerId, NodeId, OrgId, OwnedDatum, SqlType, TimeoutBudget,
-  TimeoutKind, strinc,
+  ColId, DatabaseId, IndexId, KeyspaceId, LeaseOwnerId, NodeId, OrgId, OwnedDatum, SqlType,
+  TimeoutBudget, TimeoutKind, strinc,
 };
 use anydb_catalog::{
   Catalog, ColumnMeta, FIRST_USER_OID, IndexMeta, NodeLease, SchemaFence, SchemaState,
@@ -15,7 +15,7 @@ use anydb_ddl::{
   Error as DdlError, load_table, shard_of, table_range, validate_range,
 };
 use anydb_index::Handle;
-use anydb_kv::{CdcPollReq, CdcSource, KvError};
+use anydb_kv::{CdcPollReq, CdcSource, KeyspaceCodec, KvError, MIN_PHYSICAL_TABLE_ID};
 use anydb_kv_mock::MockCluster;
 use anydb_store::TableStore;
 use hio::MockRuntime;
@@ -88,6 +88,70 @@ fn prefix_next_and_table_range_are_overflow_free() -> TestResult {
   bad[0] = b'x';
   assert!(validate_range(&bad, &end, 1024).is_err());
   assert!(validate_range(&start, b"v", 1024).is_err());
+  Ok(())
+}
+
+#[test]
+fn r8k2_table_range_bounds_pass_the_real_keyspace_codec() -> TestResult {
+  let codec = KeyspaceCodec::new(
+    KeyspaceId::new(7).map_err(|err| format!("keyspace id: {err}"))?,
+    "ks_7",
+  );
+  // 1278/1279 straddle the first last-byte 0xFF table id; 0xFFFF and
+  // 0xFF_FFFF_FFFF carry consecutive trailing 0xFF bytes; 1_073_742_079 is the
+  // largest bounded sharded auto-id; i64::MAX has no successor table.
+  let id_li = [
+    1278_i64,
+    1279,
+    0xFFFF,
+    0xFF_FFFF_FFFF,
+    1_073_742_079,
+    i64::MAX,
+  ];
+  for id in id_li {
+    let (start, end) = table_range(id);
+    assert!(start < end, "empty table range for {id}");
+    assert!(
+      validate_range(&start, &end, 1024).is_ok(),
+      "producer range rejected for {id}"
+    );
+    let physical_start = codec.pack_key(&start);
+    let physical_end = codec.pack_key(&end);
+    codec
+      .validate_unsafe_destroy_range(&physical_start, &physical_end, MIN_PHYSICAL_TABLE_ID)
+      .map_err(|err| format!("keyspace guard rejected table {id}: {err}"))?;
+  }
+  let (start_1278, _) = table_range(1278);
+  let (_, end_1280) = table_range(1279);
+  let physical_start = codec.pack_key(&start_1278);
+  let physical_later = codec.pack_key(&end_1280);
+  assert!(
+    codec
+      .validate_unsafe_destroy_range(&physical_start, &physical_later, MIN_PHYSICAL_TABLE_ID)
+      .is_err(),
+    "a bound skipping the next table must fail"
+  );
+  let (start_1279, _) = table_range(1279);
+  let truncated_end = strinc(&start_1279).ok_or("trailing 0xFF has no strinc")?;
+  assert_ne!(truncated_end, table_range(1279).1);
+  assert!(
+    validate_range(&start_1279, &truncated_end, 1024).is_err(),
+    "the historical truncated end must be rejected"
+  );
+  let physical_1279 = codec.pack_key(&start_1279);
+  let physical_truncated = codec.pack_key(&truncated_end);
+  assert!(
+    codec
+      .validate_unsafe_destroy_range(&physical_1279, &physical_truncated, MIN_PHYSICAL_TABLE_ID)
+      .is_err(),
+    "the keyspace guard must reject a truncated trailing table id"
+  );
+  assert!(
+    codec
+      .validate_unsafe_destroy_range(&physical_1279, codec.end_key(), MIN_PHYSICAL_TABLE_ID,)
+      .is_err(),
+    "the keyspace edge must not widen a SQL destroy range"
+  );
   Ok(())
 }
 

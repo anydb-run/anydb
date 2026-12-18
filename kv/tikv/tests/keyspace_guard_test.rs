@@ -3,7 +3,7 @@
 use std::error::Error;
 
 use anydb_base::{
-  KeyspaceId, OrgId, unbiject64, valkey_db_bounds, valkey_org_bounds, valkey_version_bounds,
+  KeyspaceId, OrgId, strinc, unbiject64, valkey_db_bounds, valkey_org_bounds, valkey_version_bounds,
 };
 use anydb_kv::KeyspaceCodec;
 
@@ -99,4 +99,105 @@ fn destroy_rejects_a_range_outside_the_keyspace() -> TestResult {
     "a foreign keyspace prefix must be rejected before any byte leaves"
   );
   Ok(())
+}
+
+/// Builds the full boundary of one physical table exactly as the GC producer
+/// now emits it: the next complete table id, or `u` after `i64::MAX`.
+fn sql_table_range(table_id: i64) -> (Vec<u8>, Vec<u8>) {
+  use anydb_tuple::{TABLE_PREFIX, encode_i64};
+  let mut start = vec![TABLE_PREFIX];
+  start.extend_from_slice(&encode_i64(table_id));
+  let end = match table_id.checked_add(1) {
+    Some(next) => {
+      let mut end = vec![TABLE_PREFIX];
+      end.extend_from_slice(&encode_i64(next));
+      end
+    }
+    None => vec![TABLE_PREFIX + 1],
+  };
+  (start, end)
+}
+
+#[test]
+fn r8k2_sql_guard_accepts_next_table_bounds_and_rejects_tampering() {
+  let codec = codec();
+  for id in [
+    1278_i64,
+    1279,
+    0xFFFF,
+    0xFF_FFFF_FFFF,
+    1_073_742_079,
+    i64::MAX,
+  ] {
+    let (start, end) = sql_table_range(id);
+    let (start, end) = physical_range(&codec, &start, &end);
+    codec
+      .validate_unsafe_destroy_range(&start, &end, MIN_PHYSICAL_TABLE_ID)
+      .unwrap_or_else(|err| panic!("table {id} rejected: {err}"));
+  }
+
+  let (start, _) = sql_table_range(1279);
+  let (_, later_table) = sql_table_range(1280);
+  let (physical_start, physical_later) = physical_range(&codec, &start, &later_table);
+  assert!(
+    codec
+      .validate_unsafe_destroy_range(&physical_start, &physical_later, MIN_PHYSICAL_TABLE_ID)
+      .is_err(),
+    "a bound skipping the next table must fail"
+  );
+
+  let truncated = strinc(&start).expect("trailing 0xFF still has successor");
+  let (physical_start, physical_truncated) = physical_range(&codec, &start, &truncated);
+  assert!(
+    codec
+      .validate_unsafe_destroy_range(&physical_start, &physical_truncated, MIN_PHYSICAL_TABLE_ID)
+      .is_err(),
+    "the truncated trailing table id must fail"
+  );
+  let physical_start = codec.pack_key(&start);
+  assert!(
+    codec
+      .validate_unsafe_destroy_range(&physical_start, codec.end_key(), MIN_PHYSICAL_TABLE_ID)
+      .is_err(),
+    "the keyspace edge must not widen a SQL destroy range"
+  );
+  let (_, physical_edge) = physical_range(&codec, &start, &[b'u']);
+  assert!(
+    codec
+      .validate_unsafe_destroy_range(&physical_start, &physical_edge, MIN_PHYSICAL_TABLE_ID)
+      .is_err(),
+    "a non-maximum table cannot end at the table namespace edge"
+  );
+}
+
+#[test]
+fn r8k2_sql_guard_limits_scope_and_index_ranges_to_their_own_interval() {
+  use anydb_tuple::{scope_index_range, scope_range};
+  let codec = codec();
+  for range in [
+    scope_range(1279, 7).to_kv_bounds(),
+    scope_index_range(1279, 9, 7).to_kv_bounds(),
+  ] {
+    let (start, end) = physical_range(&codec, &range.0, &range.1);
+    codec
+      .validate_unsafe_destroy_range(&start, &end, MIN_PHYSICAL_TABLE_ID)
+      .expect("a produced scope or index interval stays valid");
+  }
+  let (start, _) = scope_range(1279, 7).to_kv_bounds();
+  let (_, wide_end) = scope_range(1279, 8).to_kv_bounds();
+  let (physical_start, physical_wide) = physical_range(&codec, &start, &wide_end);
+  assert!(
+    codec
+      .validate_unsafe_destroy_range(&physical_start, &physical_wide, MIN_PHYSICAL_TABLE_ID)
+      .is_err(),
+    "a scope interval must not widen into the next scope"
+  );
+  let (_, table_end) = sql_table_range(1279);
+  let (_, physical_table_end) = physical_range(&codec, &start, &table_end);
+  assert!(
+    codec
+      .validate_unsafe_destroy_range(&physical_start, &physical_table_end, MIN_PHYSICAL_TABLE_ID,)
+      .is_err(),
+    "a scope interval must not widen into the whole table"
+  );
 }
