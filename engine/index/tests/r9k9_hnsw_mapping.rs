@@ -1,0 +1,235 @@
+//! HNSW mapping atomicity, monotonic node allocation and ghost-node regression tests.
+
+use std::error;
+
+use anydb_base::{IndexId, TimeoutBudget};
+use anydb_index::{
+  Error, HANDLE_TAG, Handle, KvHnsw, KvHnswIndex, NODE_PROBE_MAX, NodeWrite, REVERSE_TAG,
+  VectorMetric, probe_node_id,
+};
+use anydb_kv::TxnCfg;
+use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
+use hio::MockRuntime;
+
+type TestResult = Result<(), Box<dyn error::Error>>;
+
+fn spec(index_id: u64) -> KvHnsw {
+  KvHnsw {
+    phys_table_id: 1024,
+    index_id: IndexId::new(index_id),
+    scope_id: None,
+  }
+}
+
+fn handle_key(spec: &KvHnsw, node: u64) -> Result<Vec<u8>, Error> {
+  let mut key = spec.base_prefix()?;
+  key.push(HANDLE_TAG);
+  key.extend_from_slice(&KvHnsw::scatter(node).to_be_bytes());
+  Ok(key)
+}
+
+fn reverse_key(spec: &KvHnsw, handle: &Handle) -> Result<Vec<u8>, Error> {
+  let mut key = spec.base_prefix()?;
+  key.push(REVERSE_TAG);
+  key.push(1);
+  key.extend_from_slice(&handle.encode_handle());
+  Ok(key)
+}
+
+#[test]
+fn r9k9_bind_and_txn_rollback_leave_no_mapping_key() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let kv = MockTiKvClient::new(cluster.clone(), codec.clone());
+    let spec = spec(9101);
+    let mut index = KvHnswIndex::new(kv, spec.clone(), VectorMetric::L2, 16)?;
+    let budget = TimeoutBudget::empty();
+    let handle = Handle::Common(vec![0x80, 0, 0, 0, 0, 0, 0, 0x41]);
+    let handle_raw = handle.encode_handle();
+
+    let node = index.bind_node(&handle, budget).await?;
+    assert_eq!(index.node_of_handle(&handle, budget).await?, None);
+    assert_eq!(index.handle_of_node(node, budget).await?, None);
+
+    let mut txn = begin_mock(
+      cluster.clone(),
+      codec.clone(),
+      TxnCfg::default(),
+      budget,
+    )
+    .await?;
+    index
+      .put_node_in_txn(&mut txn, node, &[0.0, 0.0], &[], budget)
+      .await?;
+    txn.rollback().await?;
+    let ts = cluster.tso_one();
+    assert_eq!(index.node_of_handle(&handle, budget).await?, None);
+    assert_eq!(index.handle_of_node(node, budget).await?, None);
+    assert!(
+      cluster
+        .get_value(&codec.pack_key(&handle_key(&spec, node)?), ts)
+        .is_none(),
+      "a rolled-back write leaked its forward mapping row"
+    );
+    assert!(
+      cluster
+        .get_value(&codec.pack_key(&reverse_key(&spec, &handle)?), ts)
+        .is_none(),
+      "a rolled-back write leaked its reverse mapping row"
+    );
+    assert!(
+      cluster
+        .get_value(&codec.pack_key(&spec.vector_key(node)?), ts)
+        .is_none()
+    );
+    assert!(
+      cluster
+        .get_value(&codec.pack_key(&spec.delta_key(node)?), ts)
+        .is_none()
+    );
+
+    let mut txn = begin_mock(
+      cluster.clone(),
+      codec.clone(),
+      TxnCfg::default(),
+      budget,
+    )
+    .await?;
+    index
+      .put_node_in_txn(&mut txn, node, &[0.0, 0.0], &[], budget)
+      .await?;
+    txn.commit().await?;
+    let ts = cluster.tso_one();
+    assert_eq!(
+      index.handle_of_node(node, budget).await?.as_deref(),
+      Some(handle_raw.as_slice())
+    );
+    assert_eq!(index.node_of_handle(&handle, budget).await?, Some(node));
+    assert!(
+      cluster
+        .get_value(&codec.pack_key(&spec.vector_key(node)?), ts)
+        .is_some()
+    );
+    assert!(
+      cluster
+        .get_value(&codec.pack_key(&spec.delta_key(node)?), ts)
+        .is_some()
+    );
+    Ok::<(), Error>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn r9k9_concurrent_cleanup_and_rebind_has_no_ghost_node() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let kv = MockTiKvClient::new(cluster.clone(), codec.clone());
+    let spec = spec(9102);
+    let mut index = KvHnswIndex::new(kv, spec.clone(), VectorMetric::L2, 16)?;
+    let budget = TimeoutBudget::empty();
+    let handle = Handle::Common(vec![0x80, 0, 0, 0, 0, 0, 0, 0x42]);
+    let old_vector = [0.0_f32, 0.0];
+
+    let node = index.bind_node(&handle, budget).await?;
+    let write = [NodeWrite {
+      node,
+      vector: &old_vector,
+      neighbor_li: &[],
+    }];
+    index.put_and_enqueue_batch(&write, budget).await?;
+    while index.flush_delta(16, budget).await? > 0 {}
+
+    index.mark_tombstone(node, budget).await?;
+    // The reinsert reads the reverse mapping before the merge cleans it, so it
+    // holds the old node id while the merge deletes the mapping pair.
+    assert_eq!(index.bind_node(&handle, budget).await?, node);
+    assert_eq!(index.flush_delta(16, budget).await?, 1);
+    assert_eq!(index.node_of_handle(&handle, budget).await?, None);
+    assert_eq!(index.handle_of_node(node, budget).await?, None);
+
+    let new_vector = [3.0_f32, 4.0];
+    let write = [NodeWrite {
+      node,
+      vector: &new_vector,
+      neighbor_li: &[],
+    }];
+    let txn_before = cluster.prewrite_call_cnt();
+    index.put_and_enqueue_batch(&write, budget).await?;
+    assert_eq!(
+      cluster.prewrite_call_cnt() - txn_before,
+      1,
+      "mapping, vector and delta must commit in one transaction"
+    );
+    let ts = cluster.tso_one();
+    assert!(
+      cluster
+        .get_value(&codec.pack_key(&handle_key(&spec, node)?), ts)
+        .is_some(),
+      "the reinsert did not restore its forward mapping"
+    );
+    assert!(
+      cluster
+        .get_value(&codec.pack_key(&reverse_key(&spec, &handle)?), ts)
+        .is_some()
+    );
+    assert!(
+      cluster
+        .get_value(&codec.pack_key(&spec.vector_key(node)?), ts)
+        .is_some()
+    );
+    assert!(
+      cluster
+        .get_value(&codec.pack_key(&spec.delta_key(node)?), ts)
+        .is_some()
+    );
+
+    while index.flush_delta(16, budget).await? > 0 {}
+    assert_eq!(index.node_of_handle(&handle, budget).await?, Some(node));
+    assert_eq!(
+      index.handle_of_node(node, budget).await?,
+      Some(handle.encode_handle())
+    );
+    let found = index.search(&new_vector, 1, 8, budget).await?;
+    assert_eq!(found.first().map(|(item, _)| *item), Some(node));
+    Ok::<(), Error>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn r9k9_monotonic_autoid_replaces_bounded_probe() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let kv = MockTiKvClient::new(cluster, codec);
+    let mut index = KvHnswIndex::new(kv, spec(9103), VectorMetric::L2, 16)?;
+    let budget = TimeoutBudget::empty();
+    let handle = Handle::Common(vec![0x80, 0, 0, 0, 0, 0, 0, 0x43]);
+    // Occupy every candidate the old bounded probe would have tried.
+    for salt in 0..NODE_PROBE_MAX {
+      let node = probe_node_id(&handle, salt);
+      index
+        .put_handle(node, &Handle::Int(node as i64), budget)
+        .await?;
+    }
+    let first = index.bind_node(&handle, budget).await?;
+    assert!(
+      !(0..NODE_PROBE_MAX).any(|salt| probe_node_id(&handle, salt) == first),
+      "the bound node reused one of the occupied legacy probe candidates"
+    );
+    let other = Handle::Common(vec![0x80, 0, 0, 0, 0, 0, 0, 0x44]);
+    let second = index.bind_node(&other, budget).await?;
+    assert!(
+      second > first,
+      "common-handle node allocation must be monotonic: {first} then {second}"
+    );
+    Ok::<(), Error>(())
+  })?;
+  Ok(())
+}

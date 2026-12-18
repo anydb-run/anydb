@@ -3,6 +3,7 @@
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::TimeoutBudget;
+use anydb_catalog::is_cas_conflict;
 use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, TiKvTxn};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use hipstr::LocalHipStr;
@@ -13,6 +14,7 @@ mod merge;
 use super::{
   AdjKey, AdjMap, DEFAULT_HNSW_MAX_LEVEL, KvHnswIndex, NodeAdj, NodeData, REQUEST_SOURCE, ReadCtx,
 };
+use super::mapping::wait_retry;
 use crate::{
   error::{Error, Result},
   hnsw::{
@@ -23,6 +25,17 @@ use crate::{
     metric::{ord_distance, validate_vector},
   },
 };
+
+/// Conditional-update attempts before a write conflict is reported.
+const WRITE_RETRY_MAX: u32 = 16;
+
+/// Whether one failure means another writer won the optimistic validation.
+fn is_conflict(err: &Error) -> bool {
+  matches!(err, Error::Kv(inner) if is_cas_conflict(inner))
+}
+
+/// Staged result of one write attempt: the config and each node's level-0 list.
+type WriteStaged = Result<(HnswConfig, Vec<Vec<u64>>)>;
 
 /// One adjacency row staged for a two-pass prune.
 type PendingRow = (u64, Vec<u64>, Option<Vec<f32>>);
@@ -86,33 +99,54 @@ impl<B: KvClient> KvHnswIndex<B> {
     budget: TimeoutBudget,
   ) -> Result<()> {
     validate_vector(vector)?;
-    let start_ts = self.backend.tso().await?;
-    let (config_missing, config) = self
-      .config_for_write(start_ts, vector.len(), budget)
-      .await?;
     let write_li = [NodeWrite {
       node,
       vector,
       neighbor_li,
     }];
-    let existing = self
-      .load_existing_adjacency(start_ts, &[node], config, budget)
-      .await?;
-    let mut mutation_li = Vec::with_capacity(4);
-    let level0_li = self.stage_node_batch(&write_li, &existing, config, &mut mutation_li)?;
-    if config_missing {
-      mutation_li.push(
-        MutationEntry::put(&self.meta_key(), &config.encode()?).with_assertion(Assertion::NotExist),
-      );
-    }
-    let primary = self.vector_key(node);
-    self
-      .commit_at(mutation_li, &primary, ReadCtx::read(start_ts, budget))
-      .await?;
+    let mut attempt = 0_u32;
+    let (config, level0_li) = loop {
+      let result: WriteStaged = async {
+        let start_ts = self.backend.tso().await?;
+        let (config_missing, config) = self
+          .config_for_write(start_ts, vector.len(), budget)
+          .await?;
+        let existing = self
+          .load_existing_adjacency(start_ts, &[node], config, budget)
+          .await?;
+        let mut mutation_li = Vec::with_capacity(6);
+        let level0_li =
+          self.stage_node_batch(&write_li, &existing, config, &mut mutation_li)?;
+        self
+          .stage_pending_mapping_li(&[node], start_ts, budget, &mut mutation_li)
+          .await?;
+        if config_missing {
+          mutation_li.push(
+            MutationEntry::put(&self.meta_key(), &config.encode()?)
+              .with_assertion(Assertion::NotExist),
+          );
+        }
+        let primary = self.vector_key(node);
+        self
+          .commit_at(mutation_li, &primary, ReadCtx::read(start_ts, budget))
+          .await?;
+        Ok((config, level0_li))
+      }
+      .await;
+      match result {
+        Ok(out) => break out,
+        Err(err) if is_conflict(&err) && attempt + 1 < WRITE_RETRY_MAX => {
+          wait_retry(attempt, budget).await?;
+          attempt += 1;
+        }
+        Err(err) => return Err(err),
+      }
+    };
     self.vector_cache.insert(node, Rc::from(vector));
     self.upper.remove_node(node, config.max_level);
     let chosen = level0_li.into_iter().next().unwrap_or_default();
     self.upper.insert(0, node, Rc::from(chosen));
+    self.clear_pending_node_li(&[node]);
     Ok(())
   }
 
@@ -136,38 +170,61 @@ impl<B: KvClient> KvHnswIndex<B> {
         return Err(Error::InvalidVector);
       }
     }
-    let start_ts = self.backend.tso().await?;
-    let (config_missing, config) = self.config_for_write(start_ts, dim, budget).await?;
     let node_id_li: Vec<u64> = node_li.iter().map(|write| write.node).collect();
-    let existing = self
-      .load_existing_adjacency(start_ts, &node_id_li, config, budget)
-      .await?;
-    let mut mutation_li = Vec::with_capacity(node_li.len() * 4 + 1);
-    let level0_li = self.stage_node_batch(node_li, &existing, config, &mut mutation_li)?;
-    for write in node_li {
-      mutation_li.push(MutationEntry::put(
-        &self.delta_key(write.node),
-        &MARKER_VALUE,
-      ));
-    }
-    if config_missing {
-      mutation_li.push(
-        MutationEntry::put(&self.meta_key(), &config.encode()?).with_assertion(Assertion::NotExist),
-      );
-    }
-    let primary = mutation_li
-      .first()
-      .map(|mutation| mutation.key.clone())
-      .ok_or(Error::InvalidSpec("batch has no mutation"))?;
-    self
-      .commit_at(mutation_li, &primary, ReadCtx::read(start_ts, budget))
-      .await?;
+    let mut attempt = 0_u32;
+    let (config, level0_li) = loop {
+      let result: WriteStaged = async {
+        let start_ts = self.backend.tso().await?;
+        let (config_missing, config) = self
+          .config_for_write(start_ts, dim, budget)
+          .await?;
+        let existing = self
+          .load_existing_adjacency(start_ts, &node_id_li, config, budget)
+          .await?;
+        let mut mutation_li = Vec::with_capacity(node_li.len() * 6 + 1);
+        let level0_li =
+          self.stage_node_batch(node_li, &existing, config, &mut mutation_li)?;
+        for write in node_li {
+          mutation_li.push(MutationEntry::put(
+            &self.delta_key(write.node),
+            &MARKER_VALUE,
+          ));
+        }
+        self
+          .stage_pending_mapping_li(&node_id_li, start_ts, budget, &mut mutation_li)
+          .await?;
+        if config_missing {
+          mutation_li.push(
+            MutationEntry::put(&self.meta_key(), &config.encode()?)
+              .with_assertion(Assertion::NotExist),
+          );
+        }
+        let primary = mutation_li
+          .first()
+          .map(|mutation| mutation.key.clone())
+          .ok_or(Error::InvalidSpec("batch has no mutation"))?;
+        self
+          .commit_at(mutation_li, &primary, ReadCtx::read(start_ts, budget))
+          .await?;
+        Ok((config, level0_li))
+      }
+      .await;
+      match result {
+        Ok(out) => break out,
+        Err(err) if is_conflict(&err) && attempt + 1 < WRITE_RETRY_MAX => {
+          wait_retry(attempt, budget).await?;
+          attempt += 1;
+        }
+        Err(err) => return Err(err),
+      }
+    };
     for (write, neighbor_li) in node_li.iter().zip(level0_li) {
       self.vector_cache.insert(write.node, Rc::from(write.vector));
       self.upper.remove_node(write.node, config.max_level);
       self.upper.insert(0, write.node, Rc::from(neighbor_li));
       self.pending.insert(write.node);
     }
+    self.clear_pending_node_li(&node_id_li);
     Ok(())
   }
 
@@ -335,11 +392,13 @@ impl<B: KvClient> KvHnswIndex<B> {
       return Err(Error::InvalidVector);
     }
     let quant = config.quant_kind.quantize(vector)?;
+    self.stage_pending_mapping_in_txn(txn, node).await?;
     txn.put(&self.vector_key(node), &encode_vector(vector)?)?;
     txn.put(
       &self.adjacency_key(0, node),
       &encode_node_row(neighbor_li, false, Some(&quant)),
     )?;
+    txn.put(&self.delta_key(node), &MARKER_VALUE)?;
     txn.delete(&self.tombstone_key(node))?;
     if config_row.is_none() {
       txn.put_with_assertion(&config_key, &config.encode()?, Some(Assertion::NotExist))?;

@@ -3,7 +3,7 @@
 
 use std::error;
 
-use anydb_base::{IndexId, SQLSTATE_SERIALIZATION_FAILURE, TimeoutBudget};
+use anydb_base::{IndexId, TimeoutBudget};
 use anydb_catalog::commit_mutation_li;
 use anydb_index::{
   Error, Handle, KvHnsw, KvHnswIndex, NODE_PROBE_MAX, QuantKind, REVERSE_TAG, VectorMetric,
@@ -94,6 +94,9 @@ fn common_handle_binding_never_steals_another_row_node() -> TestResult {
 
     let node_b = index.bind_node(&handle_b, budget).await?;
     assert_ne!(node_b, hint_b, "the colliding hint was reused");
+    index
+      .put_node(node_b, &[0.0, 0.0], &[], budget)
+      .await?;
     assert_eq!(
       index.handle_of_node(node_b, budget).await?,
       Some(handle_b.encode_handle())
@@ -140,6 +143,10 @@ fn integer_and_common_handle_space_never_alias_one_node() -> TestResult {
       common_node, 7,
       "the integer node was reused for a common row"
     );
+    index.put_node(7, &[0.0, 0.0], &[], budget).await?;
+    index
+      .put_node(common_node, &[0.0, 0.0], &[], budget)
+      .await?;
     assert_eq!(index.node_of_handle(&int_handle, budget).await?, Some(7));
     assert_eq!(
       index.node_of_handle(&common_handle, budget).await?,
@@ -165,7 +172,7 @@ fn integer_and_common_handle_space_never_alias_one_node() -> TestResult {
 }
 
 #[test]
-fn common_probe_skips_a_node_claimed_by_an_integer_handle() -> TestResult {
+fn common_binding_skips_a_node_claimed_by_an_integer_handle() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -174,22 +181,23 @@ fn common_probe_skips_a_node_claimed_by_an_integer_handle() -> TestResult {
     let mut index = KvHnswIndex::new(kv, spec(55), VectorMetric::L2, 16)?;
     let budget = TimeoutBudget::empty();
     let handle = Handle::Common(vec![0x80, 0, 0, 0, 0, 0, 0, 9]);
-    let first = probe_node_id(&handle, 0);
-    let second = probe_node_id(&handle, 1);
-    assert_ne!(first, second);
-    // The first candidate is the bit pattern of an integer row, which can never
-    // be re-hashed, so the common handle must move to its next salt.
+    let occupied = probe_node_id(&handle, 0);
+    // An integer handle owns its primary-key bit pattern forever, so the common
+    // handle must receive a different monotonic node.
     index
-      .put_handle(first, &Handle::Int(first as i64), budget)
+      .put_handle(occupied, &Handle::Int(occupied as i64), budget)
       .await?;
-    assert_eq!(index.bind_node(&handle, budget).await?, second);
+    let node = index.bind_node(&handle, budget).await?;
+    assert_ne!(node, occupied);
+    index.put_node(node, &[0.0, 0.0], &[], budget).await?;
+    assert_eq!(index.node_of_handle(&handle, budget).await?, Some(node));
     Ok::<(), Error>(())
   })?;
   Ok(())
 }
 
 #[test]
-fn probe_exhaustion_is_recoverable_and_counted() -> TestResult {
+fn occupied_legacy_probe_candidates_do_not_exhaust_monotonic_binding() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -204,16 +212,14 @@ fn probe_exhaustion_is_recoverable_and_counted() -> TestResult {
         .put_handle(node, &Handle::Int(node as i64), budget)
         .await?;
     }
-    let err = index
-      .bind_node(&handle, budget)
-      .await
-      .expect_err("every probe candidate was claimed");
-    assert_eq!(err.sqlstate(), SQLSTATE_SERIALIZATION_FAILURE);
-    assert!(matches!(
-      err,
-      Error::NodeProbeExhausted { probe_n } if probe_n == NODE_PROBE_MAX
-    ));
-    assert_eq!(index.probe_exhausted_n(), 1);
+    let node = index.bind_node(&handle, budget).await?;
+    assert!(
+      !(0..NODE_PROBE_MAX).any(|salt| probe_node_id(&handle, salt) == node),
+      "the monotonic node reused an occupied legacy probe candidate"
+    );
+    index.put_node(node, &[0.0, 0.0], &[], budget).await?;
+    assert_eq!(index.node_of_handle(&handle, budget).await?, Some(node));
+    assert_eq!(index.probe_exhausted_n(), 0);
     Ok::<(), Error>(())
   })?;
   Ok(())
@@ -264,6 +270,7 @@ fn bind_repairs_a_half_written_pair_and_rejects_a_foreign_forward_row() -> TestR
     )
     .await?;
     assert_eq!(index.bind_node(&handle_c, budget).await?, 8);
+    index.put_node(8, &[0.0, 0.0], &[], budget).await?;
     assert_eq!(
       index.handle_of_node(8, budget).await?,
       Some(handle_c.encode_handle())
