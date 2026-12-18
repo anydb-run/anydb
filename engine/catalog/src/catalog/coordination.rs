@@ -1,4 +1,4 @@
-use anydb_base::{next_key, tso_physical_ms};
+use anydb_base::tso_physical_ms;
 
 use super::*;
 use crate::{ADVISORY_LOCK_LEN, DDL_LEASE_LEN, GC_LEASE_LEN, NODE_LEASE_LEN, SUB_LEASE_LEN};
@@ -480,12 +480,41 @@ impl<B: KvClient> Catalog<B> {
 
   /// Lists every live-or-stale compute node lease.
   pub async fn list_node_lease_li(&self, budget: TimeoutBudget) -> Result<Vec<NodeLease>> {
+    let ts = self.backend.tso().await?;
+    self.list_node_lease_li_at(ts, budget).await
+  }
+
+  /// Lists every live-or-stale compute node lease at an existing snapshot.
+  pub async fn list_node_lease_li_at(
+    &self,
+    ts: u64,
+    budget: TimeoutBudget,
+  ) -> Result<Vec<NodeLease>> {
     let begin = node_lease_prefix();
     let end = strinc(&begin).ok_or(Error::CorruptKey)?;
-    let pair_li = self.scan_raw(begin, end, budget).await?;
-    let mut lease_li = Vec::with_capacity(pair_li.len());
-    for (_, raw) in pair_li {
-      lease_li.push(NodeLease::decode(&raw)?);
+    let mut lease_li = Vec::new();
+    let mut cursor = begin;
+    loop {
+      let (pair_li, next) = self
+        .scan_page_at(
+          cursor,
+          end.clone(),
+          ts,
+          CATALOG_SCAN_PAGE_ROW_MAX,
+          budget,
+        )
+        .await?;
+      for (_, raw) in pair_li {
+        lease_li.push(NodeLease::decode(&raw)?);
+      }
+      let Some(next) = next else {
+        break;
+      };
+      cursor = next;
+      if let Some(kind) = budget.expired_kind(Instant::now()) {
+        return Err(Error::Kv(KvError::Base(AnydbBaseError::Timeout(kind))));
+      }
+      hio::maybe_yield().await;
     }
     Ok(lease_li)
   }
@@ -698,8 +727,7 @@ impl<B: KvClient> Catalog<B> {
     let begin = cursor.map_or_else(advisory_lock_table_prefix, <[u8]>::to_vec);
     let end = strinc(&advisory_lock_table_prefix()).ok_or(Error::CorruptKey)?;
     let ts = self.backend.tso().await?;
-    let pair_li = self.scan_page_at(begin, end, ts, limit, budget).await?;
-    let done = pair_li.len() < limit as usize;
+    let (pair_li, next) = self.scan_page_at(begin, end, ts, limit, budget).await?;
     let mut lock_li = Vec::with_capacity(pair_li.len());
     for (key, raw) in &pair_li {
       // Table-lock rows share the advisory table prefix for wakeups.
@@ -708,11 +736,6 @@ impl<B: KvClient> Catalog<B> {
       };
       lock_li.push((org_id, db_id, id, AdvisoryLock::decode(raw)?));
     }
-    let next = if done {
-      None
-    } else {
-      pair_li.last().map(|(key, _)| next_key(key))
-    };
     Ok((lock_li, next))
   }
 

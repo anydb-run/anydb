@@ -45,13 +45,63 @@ use crate::{
 
 /// Default number of tables kept resident by one core.
 pub const DEFAULT_CACHE_CAP: usize = 8192;
-/// Bounded page size of one catalog range scan.
-const CATALOG_SCAN_BATCH: u32 = 1_024;
+/// Largest row count of one catalog range scan page.
+pub const CATALOG_SCAN_PAGE_ROW_MAX: u32 = 1_024;
+/// Key and value byte budget of one catalog range scan page.
+pub const CATALOG_SCAN_PAGE_BYTE_MAX: usize = 256 * 1_024;
 /// Bounded retries when a concurrent writer wins the single-key CAS.
 const UPDATE_CONFLICT_RETRY_MAX: u32 = 16;
 
 /// One logical key/value pair committed by the catalog.
 pub type RawPair = (Vec<u8>, Vec<u8>);
+
+/// Scans one bounded page of a logical range at a fixed snapshot timestamp.
+///
+/// Both row count and payload bytes are bounded independently of the caller's
+/// logical result size. Because the byte budget may stop a page before its row
+/// cap, a non-empty page always carries the successor of its last key; only an
+/// empty follow-up page ends the stream.
+pub async fn scan_range_page<B: KvClient>(
+  backend: &B,
+  begin: Vec<u8>,
+  end: Vec<u8>,
+  ts: u64,
+  limit: u32,
+  budget: TimeoutBudget,
+) -> Result<(Vec<RawPair>, Option<Vec<u8>>)> {
+  scan_range_page_req(
+    backend,
+    ScanReq {
+      begin,
+      end,
+      limit,
+      ts,
+      mode: ReadMode::Leader,
+      busy_threshold_ms: 0,
+      not_fill_cache: true,
+      request_source: REQUEST_SOURCE.into(),
+      budget,
+      now: Instant::now(),
+    },
+  )
+  .await
+}
+
+/// Scans one bounded page from a prepared request.
+///
+/// The row and byte bounds override the caller's logical limit while keeping
+/// the request's snapshot and routing fixed.
+pub async fn scan_range_page_req<B: KvClient>(
+  backend: &B,
+  mut req: ScanReq,
+) -> Result<(Vec<RawPair>, Option<Vec<u8>>)> {
+  req.limit = req.limit.clamp(1, CATALOG_SCAN_PAGE_ROW_MAX);
+  let pair_li = backend
+    .scan_byte(req, CATALOG_SCAN_PAGE_BYTE_MAX)
+    .await?;
+  let next = pair_li.last().map(|(key, _)| next_key(key));
+  Ok((pair_li, next))
+}
 
 /// Transactional catalog handle bound to one TiKV backend.
 pub struct Catalog<B: KvClient> {
@@ -272,18 +322,20 @@ impl<B: KvClient> Catalog<B> {
     let mut out = Vec::new();
     let mut cursor = begin.to_vec();
     loop {
-      let pair_li = self
-        .scan_page_at(cursor.clone(), end.to_vec(), ts, CATALOG_SCAN_BATCH, budget)
+      let (pair_li, next) = self
+        .scan_page_at(
+          cursor,
+          end.to_vec(),
+          ts,
+          CATALOG_SCAN_PAGE_ROW_MAX,
+          budget,
+        )
         .await?;
-      let cnt = pair_li.len();
-      let Some((last_key, _)) = pair_li.last() else {
+      out.extend(pair_li);
+      let Some(next) = next else {
         break;
       };
-      cursor = next_key(last_key);
-      out.extend(pair_li);
-      if cnt < CATALOG_SCAN_BATCH as usize {
-        break;
-      }
+      cursor = next;
       if let Some(kind) = budget.expired_kind(Instant::now()) {
         return Err(Error::Kv(KvError::Base(AnydbBaseError::Timeout(kind))));
       }
@@ -293,31 +345,18 @@ impl<B: KvClient> Catalog<B> {
   }
 
   /// Scans at most `limit` rows of one logical range at an existing snapshot.
-  async fn scan_page_at(
+  ///
+  /// Returns the page and its next cursor; `None` means the range is
+  /// exhausted. The page is bounded in rows and payload bytes.
+  pub async fn scan_page_at(
     &self,
     begin: Vec<u8>,
     end: Vec<u8>,
     ts: u64,
     limit: u32,
     budget: TimeoutBudget,
-  ) -> Result<Vec<RawPair>> {
-    Ok(
-      self
-        .backend
-        .scan(ScanReq {
-          begin,
-          end,
-          limit,
-          ts,
-          mode: ReadMode::Leader,
-          busy_threshold_ms: 0,
-          not_fill_cache: true,
-          request_source: REQUEST_SOURCE.into(),
-          budget,
-          now: Instant::now(),
-        })
-        .await?,
-    )
+  ) -> Result<(Vec<RawPair>, Option<Vec<u8>>)> {
+    scan_range_page(&self.backend, begin, end, ts, limit, budget).await
   }
 
   /// Evicts one table after a DDL invalidation.

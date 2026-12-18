@@ -27,7 +27,10 @@ pub mod wire;
 
 pub use advisory::{AdvisoryLockManager, LockMode, LockReq, LockWake, MeshLockWake};
 pub use cache::{CachedTable, CatalogCache, CatalogInvalidation};
-pub use catalog::{Catalog, DEFAULT_CACHE_CAP, RawPair, RenameDatabaseReq};
+pub use catalog::{
+  CATALOG_SCAN_PAGE_BYTE_MAX, CATALOG_SCAN_PAGE_ROW_MAX, Catalog, DEFAULT_CACHE_CAP, RawPair,
+  RenameDatabaseReq, scan_range_page, scan_range_page_req,
+};
 pub use epoch::{SchemaPublish, SchemaPublishReq, SchemaVerState, schema_publish_li};
 pub use error::{Error, Result};
 pub use fence::{SchemaFence, check_schema_fence};

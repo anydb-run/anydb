@@ -142,7 +142,7 @@ impl<B: KvClient> Catalog<B> {
     let mut attempt = 0_u32;
     loop {
       let ts = self.backend.tso().await?;
-      let pair_li = self
+      let (pair_li, next) = self
         .scan_page_at(
           cursor.clone(),
           end.clone(),
@@ -151,10 +151,9 @@ impl<B: KvClient> Catalog<B> {
           budget,
         )
         .await?;
-      let cnt = pair_li.len();
-      let Some(last_key) = pair_li.last().map(|(key, _)| key.clone()) else {
+      if pair_li.is_empty() {
         break;
-      };
+      }
       let mut delete_key_li = Vec::new();
       for (key, _) in pair_li {
         let (_, _, version) = parse_schema_diff_key(&key).ok_or(Error::CorruptKey)?;
@@ -182,10 +181,10 @@ impl<B: KvClient> Catalog<B> {
         }
       }
       attempt = 0;
-      if cnt < DELETE_CHUNK {
+      let Some(next) = next else {
         break;
-      }
-      cursor = next_key(&last_key);
+      };
+      cursor = next;
       if cursor >= end {
         break;
       }
@@ -584,23 +583,10 @@ impl<B: KvClient> Catalog<B> {
       if present != expect_present {
         break;
       }
-      let pair_li = self
-        .backend
-        .scan(ScanReq {
-          begin: begin.clone(),
-          end: end.clone(),
-          limit: DELETE_CHUNK as u32,
-          ts,
-          mode: ReadMode::Leader,
-          busy_threshold_ms: 0,
-          not_fill_cache: true,
-          request_source: REQUEST_SOURCE.into(),
-          budget,
-          now: Instant::now(),
-        })
+      let (pair_li, next) = self
+        .scan_page_at(begin.clone(), end.clone(), ts, DELETE_CHUNK as u32, budget)
         .await?;
-      let cnt = pair_li.len();
-      if cnt == 0 {
+      if pair_li.is_empty() {
         break;
       }
       let mut mutation_li: Vec<MutationEntry> = pair_li
@@ -629,7 +615,7 @@ impl<B: KvClient> Catalog<B> {
         }
         Err(err) => return Err(err),
       }
-      if cnt < DELETE_CHUNK {
+      if next.is_none() {
         break;
       }
     }

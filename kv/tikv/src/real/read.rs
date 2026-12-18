@@ -32,6 +32,45 @@ use crate::{
 /// Key/value pairs returned by one region read.
 type RegionPairLi = Vec<(Vec<u8>, Vec<u8>)>;
 
+/// Largest number of rows issued by one region scan request.
+///
+/// The caller's `ScanReq::limit` is the logical result size; one region RPC
+/// must stay bounded independently so an unbounded directory request never
+/// asks a single region for billions of slots.
+const SCAN_REQ_ROW_MAX: u32 = 256;
+/// Key and value byte budget observed by one region scan request.
+const SCAN_REQ_BYTE_MAX: usize = 1_usize << 20;
+
+/// Per-scan budget planner for one region RPC.
+///
+/// The first request is capped by the row bound. After observing real row
+/// sizes, the next request shrinks to the remaining byte budget divided by the
+/// largest observed row, so a wide value row never turns a later page into an
+/// oversized response.
+struct ScanPageBudget {
+  max_row_byte: usize,
+}
+
+impl ScanPageBudget {
+  const fn new() -> Self {
+    Self { max_row_byte: 0 }
+  }
+
+  /// Row limit of the next request within the logical `remaining` rows.
+  fn limit(&self, remaining: u32) -> u32 {
+    let row_cap = SCAN_REQ_BYTE_MAX
+      .checked_div(self.max_row_byte)
+      .and_then(|fit| u32::try_from(fit).ok())
+      .map_or(SCAN_REQ_ROW_MAX, |cnt| cnt.clamp(1, SCAN_REQ_ROW_MAX));
+    remaining.min(row_cap).max(1)
+  }
+
+  /// Records one observed key and value size.
+  fn observe(&mut self, row_byte: usize) {
+    self.max_row_byte = self.max_row_byte.max(row_byte);
+  }
+}
+
 /// One concurrent region read of a multi-region `BatchGet`.
 struct BatchGetTask {
   /// Region serving the keys.
@@ -456,6 +495,7 @@ impl TiKvClient {
     let lock_cache = RefCell::new(ResolvedLockCache::new());
     let mut regrouped = 0_u32;
     let mut round = RequestRound::new(req.budget, self.abort());
+    let mut page_budget = ScanPageBudget::new();
     'region: while cursor < range.end {
       if out.len() >= req.limit as usize {
         break;
@@ -472,6 +512,7 @@ impl TiKvClient {
         if remaining_limit == 0 {
           break 'region;
         }
+        let issued_limit = page_budget.limit(remaining_limit);
         let resp: kvrpcpb::ScanResponse = match self
           .kv_retry(
             KvRoute::new(&meta, req.ts, mode)
@@ -487,7 +528,7 @@ impl TiKvClient {
               tikvpb::batch_req::Cmd::Scan(kvrpcpb::ScanRequest {
                 context: Some(ctx),
                 start_key: region_cursor.clone(),
-                limit: remaining_limit,
+                limit: issued_limit,
                 version: req.ts,
                 key_only: false,
                 reverse: false,
@@ -553,6 +594,7 @@ impl TiKvClient {
               other => return Err(other),
             }
           }
+          page_budget.observe(pair.key.len().saturating_add(pair.value.len()));
           region_cursor = next_key(&pair.key);
           out.push((self.keyspace.strip_key(&pair.key)?.to_vec(), pair.value));
         }
@@ -562,7 +604,7 @@ impl TiKvClient {
         if out.len() >= req.limit as usize {
           break 'region;
         }
-        if (pair_cnt as u32) < remaining_limit || region_cursor >= region_end {
+        if (pair_cnt as u32) < issued_limit || region_cursor >= region_end {
           break;
         }
       }
@@ -591,6 +633,7 @@ impl TiKvClient {
     let lock_cache = RefCell::new(ResolvedLockCache::new());
     let mut regrouped = 0_u32;
     let mut round = RequestRound::new(req.budget, self.abort());
+    let mut page_budget = ScanPageBudget::new();
     'region: while range.start < upper {
       if out.len() >= req.limit as usize {
         break;
@@ -613,6 +656,7 @@ impl TiKvClient {
         if remaining_limit == 0 {
           break 'region;
         }
+        let issued_limit = page_budget.limit(remaining_limit);
         let resp: kvrpcpb::ScanResponse = match self
           .kv_retry(
             KvRoute::new(&meta, req.ts, mode)
@@ -631,7 +675,7 @@ impl TiKvClient {
               tikvpb::batch_req::Cmd::Scan(kvrpcpb::ScanRequest {
                 context: Some(ctx),
                 start_key: region_upper.clone(),
-                limit: remaining_limit,
+                limit: issued_limit,
                 version: req.ts,
                 key_only: false,
                 reverse: true,
@@ -696,6 +740,7 @@ impl TiKvClient {
               other => return Err(other),
             }
           }
+          page_budget.observe(pair.key.len().saturating_add(pair.value.len()));
           region_upper = pair.key.to_vec();
           out.push((self.keyspace.strip_key(&pair.key)?.to_vec(), pair.value));
         }
@@ -705,7 +750,7 @@ impl TiKvClient {
         if out.len() >= req.limit as usize {
           break 'region;
         }
-        if (pair_cnt as u32) < remaining_limit || region_upper <= region_lower {
+        if (pair_cnt as u32) < issued_limit || region_upper <= region_lower {
           break;
         }
       }
