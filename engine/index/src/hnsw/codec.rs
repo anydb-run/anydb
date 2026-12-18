@@ -1,8 +1,7 @@
 //! Wire codecs and key layout for the KV-backed HNSW index.
 //!
-//! A node owns one colocated row per level: the row carries a compressed
-//! vector and the sorted, delta-varint adjacency list, so a search hop costs a
-//! single read instead of one row per role. Node identifiers are scattered
+//! A node owns one adjacency row per level: the row stores only the sorted,
+//! delta-varint neighbor list, so a search hop stays compact. Node identifiers are scattered
 //! through [`anydb_base::biject64`] on the key, which is a full-domain
 //! bijection: unlike a hash it can never collide, so a reverse lookup always
 //! identifies exactly one node.
@@ -42,13 +41,9 @@ pub(crate) const MARKER_VALUE: [u8; 1] = [1];
 const CONFIG_VERSION: u8 = 3;
 /// Version of the mutable graph state row.
 const STATE_VERSION: u8 = 2;
-/// Version of one colocated node row.
-const NODE_VERSION: u8 = 1;
-/// Node row flag: the node is tombstoned.
-const NODE_FLAG_DELETED: u8 = 1;
-/// Node row flag: a compressed vector follows the flags.
-const NODE_FLAG_QUANT: u8 = 2;
-/// Largest adjacency count one node row may declare.
+/// Version of one adjacency row.
+const NODE_VERSION: u8 = 2;
+/// Largest adjacency count one row may declare.
 const MAX_ROW_DEGREE: usize = 1 << 16;
 
 /// Encodes one vector in TiKV `VectorFloat32` wire form.
@@ -87,58 +82,24 @@ pub fn decode_vector(raw: &[u8]) -> Result<Vec<f32>> {
   )
 }
 
-/// Decoded parts of one colocated node row.
-pub type NodeRowParts = (Vec<u64>, bool, Option<Vec<f32>>);
-
-/// One decoded colocated node row.
-#[derive(Debug, Clone, PartialEq)]
+/// One decoded adjacency row.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NodeRow {
   /// Sorted, deduplicated neighbors of this level.
   pub neighbor_li: Vec<u64>,
-  /// Whether the node is marked deleted inside the row itself.
-  pub deleted: bool,
-  /// Compressed vector expanded back to `f32` elements.
-  pub vector: Option<Vec<f32>>,
 }
 
-/// Encodes one adjacency row without a vector or deletion marker.
-pub fn encode_adjacency(neighbor_li: &[u64]) -> Vec<u8> {
-  encode_node_row(neighbor_li, false, None)
-}
-
-/// Decodes one adjacency row.
-pub fn decode_adjacency(raw: &[u8]) -> Result<Vec<u64>> {
-  Ok(decode_node_row(raw)?.neighbor_li)
-}
-
-/// Encodes one colocated node row.
+/// Encodes one adjacency row.
 ///
 /// Neighbors are sorted and deduplicated, then stored as one absolute varint
 /// followed by non-negative deltas, so the default degree stays well inside
-/// the TiKV short-value inline limit even with a compressed vector attached.
-pub(crate) fn encode_node_row(
-  neighbor_li: &[u64],
-  deleted: bool,
-  quant: Option<&QuantVector>,
-) -> Vec<u8> {
+/// the TiKV short-value inline limit.
+pub fn encode_adjacency(neighbor_li: &[u64]) -> Vec<u8> {
   let mut sorted = neighbor_li.to_vec();
   sorted.sort_unstable();
   sorted.dedup();
-  let mut out = Vec::with_capacity(2 + sorted.len() * 2 + quant.map_or(0, |item| item.data.len()));
+  let mut out = Vec::with_capacity(2 + sorted.len() * 2);
   out.push(NODE_VERSION);
-  let mut flags = 0_u8;
-  if deleted {
-    flags |= NODE_FLAG_DELETED;
-  }
-  if quant.is_some() {
-    flags |= NODE_FLAG_QUANT;
-  }
-  out.push(flags);
-  if let Some(quant) = quant {
-    out.push(quant.kind.code());
-    put_varint(quant.dim as u64, &mut out);
-    out.extend_from_slice(&quant.data);
-  }
   put_varint(sorted.len() as u64, &mut out);
   let mut prev = 0_u64;
   for (index, node) in sorted.iter().copied().enumerate() {
@@ -149,40 +110,32 @@ pub(crate) fn encode_node_row(
   out
 }
 
-/// Decodes one colocated node row.
+/// Decodes one adjacency row.
+pub fn decode_adjacency(raw: &[u8]) -> Result<Vec<u64>> {
+  Ok(decode_node_row(raw)?.neighbor_li)
+}
+
+/// Encodes one adjacency row from the legacy call shape.
+///
+/// The deletion flag and vector payload are accepted only for source
+/// compatibility with existing writers and are intentionally dropped: an
+/// adjacency row stores neither.
+pub(crate) fn encode_node_row(
+  neighbor_li: &[u64],
+  _deleted: bool,
+  _quant: Option<&QuantVector>,
+) -> Vec<u8> {
+  encode_adjacency(neighbor_li)
+}
+
+/// Decodes one adjacency row.
 pub(crate) fn decode_node_row(raw: &[u8]) -> Result<NodeRow> {
   if raw.first() != Some(&NODE_VERSION) {
     return Err(Error::CorruptEntry("hnsw node row version"));
   }
-  let flags = *raw
-    .get(1)
-    .ok_or(Error::CorruptEntry("hnsw node row flags"))?;
-  if flags & !(NODE_FLAG_DELETED | NODE_FLAG_QUANT) != 0 {
-    return Err(Error::CorruptEntry("hnsw node row flags"));
-  }
   let mut rest = raw
-    .get(2..)
-    .ok_or(Error::CorruptEntry("hnsw node row flags"))?;
-  let vector = if flags & NODE_FLAG_QUANT != 0 {
-    let kind = QuantKind::from_code(
-      *rest
-        .first()
-        .ok_or(Error::CorruptEntry("hnsw node row codec"))?,
-    )
-    .ok_or(Error::CorruptEntry("hnsw node row codec"))?;
-    rest = &rest[1..];
-    let (dim, used) = take_varint(rest)?;
-    rest = &rest[used..];
-    let dim = usize::try_from(dim).map_err(|_| Error::CorruptEntry("hnsw quant width"))?;
-    let width = quant_width(kind, dim)?;
-    let payload = rest
-      .get(..width)
-      .ok_or(Error::CorruptEntry("hnsw quant width"))?;
-    rest = &rest[width..];
-    Some(kind.dequantize(payload, dim)?)
-  } else {
-    None
-  };
+    .get(1..)
+    .ok_or(Error::CorruptEntry("hnsw node row degree"))?;
   let (count, used) = take_varint(rest)?;
   rest = &rest[used..];
   let count = usize::try_from(count).map_err(|_| Error::CorruptEntry("hnsw row degree"))?;
@@ -207,22 +160,7 @@ pub(crate) fn decode_node_row(raw: &[u8]) -> Result<NodeRow> {
   if !rest.is_empty() {
     return Err(Error::CorruptEntry("hnsw node row trailing bytes"));
   }
-  Ok(NodeRow {
-    neighbor_li,
-    deleted: flags & NODE_FLAG_DELETED != 0,
-    vector,
-  })
-}
-
-/// Byte width of one quantized payload.
-fn quant_width(kind: QuantKind, dim: usize) -> Result<usize> {
-  let width = match kind {
-    QuantKind::F32 => dim.checked_mul(4),
-    QuantKind::F16 => dim.checked_mul(2),
-    QuantKind::Sq8 => dim.checked_add(4),
-    QuantKind::Bq => dim.div_ceil(8).checked_add(4),
-  };
-  width.ok_or(Error::CorruptEntry("hnsw quant width"))
+  Ok(NodeRow { neighbor_li })
 }
 
 /// Writes one unsigned LEB128 varint.
@@ -268,8 +206,8 @@ pub(crate) struct HnswConfig {
 impl HnswConfig {
   /// Builds a configuration with normalized build parameters.
   ///
-  /// `SQ8` is the default row codec: it keeps the colocated payload small
-  /// while preserving direction and magnitude within one code step.
+  /// `SQ8` stays recorded as the default codec code in the persisted
+  /// configuration; adjacency rows themselves store no vector payload.
   pub(crate) fn new(
     metric: VectorMetric,
     m: usize,
@@ -467,39 +405,6 @@ impl KvHnsw {
   #[inline]
   pub fn node_level(node: u64, m: usize, max_level: usize) -> usize {
     level_of(node, m, max_level)
-  }
-
-  /// Decodes one colocated node row into its neighbors, deletion bit and
-  /// compressed vector.
-  pub fn node_row(raw: &[u8]) -> Result<NodeRowParts> {
-    let row = decode_node_row(raw)?;
-    Ok((row.neighbor_li, row.deleted, row.vector))
-  }
-
-  /// Encodes one colocated node row carrying an `SQ8` vector.
-  pub fn node_row_with_vector(
-    neighbor_li: &[u64],
-    deleted: bool,
-    vector: &[f32],
-  ) -> Result<Vec<u8>> {
-    Self::node_row_with_quant(QuantKind::Sq8, neighbor_li, deleted, vector)
-  }
-
-  /// Encodes one colocated node row with `vector` compressed by `kind`.
-  ///
-  /// The codec is persisted inside the row, so a reader never has to guess how
-  /// the payload was produced.
-  pub fn node_row_with_quant(
-    kind: QuantKind,
-    neighbor_li: &[u64],
-    deleted: bool,
-    vector: &[f32],
-  ) -> Result<Vec<u8>> {
-    Ok(encode_node_row(
-      neighbor_li,
-      deleted,
-      Some(&kind.quantize(vector)?),
-    ))
   }
 
   /// Builds the shared `t{phys}_i{index}{scope?}` prefix.

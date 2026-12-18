@@ -859,12 +859,11 @@ fn entry_overwrite_relinks_and_refreshes_higher_levels() -> TestResult {
       let raw = cluster
         .get_value(&codec.pack_key(&spec.adjacency_key(layer_u8, entry)?), ts)
         .ok_or(Error::CorruptEntry("entry upper row vanished"))?;
-      let (_, deleted, vector) = KvHnsw::node_row(&raw)?;
-      assert!(!deleted);
-      let vector = vector.ok_or(Error::CorruptEntry("entry upper row lost vector"))?;
-      assert!(
-        (vector[0] - new_vector[0]).abs() < 0.1,
-        "stale upper-level vector at layer {layer}: {vector:?}"
+      let neighbor_li = decode_adjacency(&raw)?;
+      assert_eq!(
+        raw,
+        encode_adjacency(&neighbor_li),
+        "upper-level row at layer {layer} must store adjacency only"
       );
     }
     let cached = index
@@ -899,9 +898,12 @@ fn entry_overwrite_relinks_and_refreshes_higher_levels() -> TestResult {
       let raw = cluster
         .get_value(&codec.pack_key(&spec.adjacency_key(layer_u8, entry)?), ts)
         .ok_or(Error::CorruptEntry("entry upper row vanished after merge"))?;
-      let (_, _, vector) = KvHnsw::node_row(&raw)?;
-      let vector = vector.ok_or(Error::CorruptEntry("entry upper row lost vector"))?;
-      assert!((vector[0] - new_vector[0]).abs() < 0.1);
+      let neighbor_li = decode_adjacency(&raw)?;
+      assert_eq!(
+        raw,
+        encode_adjacency(&neighbor_li),
+        "merged upper-level row at layer {layer} must store adjacency only"
+      );
     }
     let found = index.search(&new_vector, 4, 32, budget).await?;
     assert_eq!(found.first().map(|(id, _)| *id), Some(entry));
@@ -940,9 +942,12 @@ fn entry_overwrite_relinks_and_refreshes_higher_levels() -> TestResult {
         .ok_or(Error::CorruptEntry(
           "entry upper row vanished after put_node",
         ))?;
-      let (_, _, vector) = KvHnsw::node_row(&raw)?;
-      let vector = vector.ok_or(Error::CorruptEntry("entry upper row lost vector"))?;
-      assert!((vector[1] - third_vector[1]).abs() < 0.1);
+      let neighbor_li = decode_adjacency(&raw)?;
+      assert_eq!(
+        raw,
+        encode_adjacency(&neighbor_li),
+        "put_node upper-level row at layer {layer} must store adjacency only"
+      );
     }
     index.enqueue(entry, budget).await?;
     assert_eq!(index.flush_delta(64, budget).await?, 1);

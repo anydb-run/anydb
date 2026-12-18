@@ -58,27 +58,6 @@ fn delta_varint_adjacency_stays_inline() -> TestResult {
 }
 
 #[test]
-fn node_row_carries_quant_vector_and_delete_flag() -> TestResult {
-  let vector = [0.0_f32, 1.5, -2.0, 0.25];
-  let raw = KvHnsw::node_row_with_vector(&[4, 2, 4], true, &vector)?;
-  assert!(raw.len() < 255);
-  let (neighbor_li, deleted, decoded) = KvHnsw::node_row(&raw)?;
-  assert_eq!(neighbor_li, vec![2, 4]);
-  assert!(deleted);
-  let Some(decoded) = decoded else {
-    return Err("missing quantized vector".into());
-  };
-  assert_eq!(decoded.len(), vector.len());
-  for (approx, exact) in decoded.iter().zip(&vector) {
-    assert!(
-      (approx - exact).abs() < 0.02,
-      "sq8 error too wide: {approx} vs {exact}"
-    );
-  }
-  Ok(())
-}
-
-#[test]
 fn config_v3_and_state_v2_are_persisted() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {

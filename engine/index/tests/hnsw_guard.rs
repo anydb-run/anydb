@@ -6,8 +6,8 @@ use std::error;
 use anydb_base::{IndexId, TimeoutBudget};
 use anydb_catalog::commit_mutation_li;
 use anydb_index::{
-  Error, Handle, KvHnsw, KvHnswIndex, QuantKind, REVERSE_TAG, VectorMetric, encode_adjacency,
-  encode_vector, hnsw_node_id,
+  Error, Handle, KvHnsw, KvHnswIndex, REVERSE_TAG, VectorMetric, encode_adjacency, encode_vector,
+  hnsw_node_id,
 };
 use anydb_kv::{KeyspaceCodec, MutationEntry};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
@@ -69,17 +69,6 @@ fn state_row(entry: u64) -> Vec<u8> {
   state
 }
 
-/// Reads the leading `f32` scale of a quantized node row of three elements.
-///
-/// Layout: version, flags, codec code, one-byte dimension, then the scale.
-fn row_scale(raw: &[u8]) -> Result<f32, Error> {
-  let scale = raw
-    .get(4..8)
-    .and_then(|chunk| <[u8; 4]>::try_from(chunk).ok())
-    .ok_or(Error::CorruptEntry("quant scale offset"))?;
-  Ok(f32::from_le_bytes(scale))
-}
-
 /// Builds one reverse-mapping row key for a common handle.
 fn reverse_key(spec: &KvHnsw, handle: &Handle) -> Result<Vec<u8>, Error> {
   let mut key = spec.base_prefix()?;
@@ -109,9 +98,7 @@ fn common_handle_binding_never_steals_another_row_node() -> TestResult {
 
     let node_b = index.bind_node(&handle_b, budget).await?;
     assert_ne!(node_b, hint_b, "the colliding hint was reused");
-    index
-      .put_node(node_b, &[0.0, 0.0], &[], budget)
-      .await?;
+    index.put_node(node_b, &[0.0, 0.0], &[], budget).await?;
     assert_eq!(
       index.handle_of_node(node_b, budget).await?,
       Some(handle_b.encode_handle())
@@ -296,50 +283,18 @@ fn bind_repairs_a_half_written_pair_and_rejects_a_foreign_forward_row() -> TestR
 }
 
 #[test]
-fn tiny_nonzero_vector_keeps_a_positive_scale() -> TestResult {
+fn tiny_nonzero_vector_stays_searchable() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    // Largest magnitude below 8.9e-44, so `max / 127.0` underflows to zero and
-    // only the clamp keeps the persisted scale positive.
     let tiny = [1.0e-44_f32, -2.0e-44, 0.0];
-    let max = tiny.iter().fold(0.0_f32, |acc, item| acc.max(item.abs()));
-    assert!(max < 8.9e-44);
-    assert_eq!(max / 127.0, 0.0);
-
-    for kind in [QuantKind::Sq8, QuantKind::Bq] {
-      let raw = KvHnsw::node_row_with_quant(kind, &[1, 2], false, &tiny)?;
-      // The clamp is observable: the persisted scale is the smallest positive
-      // normal, not the zero a plain division would have written.
-      assert_eq!(row_scale(&raw)?, f32::MIN_POSITIVE);
-      let (neighbor_li, deleted, vector) = KvHnsw::node_row(&raw)?;
-      assert_eq!(neighbor_li, vec![1, 2]);
-      assert!(!deleted);
-      let vector = vector.ok_or(Error::CorruptEntry("missing quantized vector"))?;
-      assert_eq!(vector.len(), tiny.len());
-      assert!(vector.iter().all(|value| value.is_finite()));
-    }
-
-    // The unclamped payload the clamp protects against is rejected forever.
-    let mut broken = vec![1_u8, 2, 2, tiny.len() as u8];
-    broken.extend_from_slice(&0.0_f32.to_le_bytes());
-    broken.extend_from_slice(&[0, 0, 0]);
-    broken.push(0);
-    assert!(matches!(
-      KvHnsw::node_row(&broken),
-      Err(Error::CorruptEntry(_))
-    ));
-
-    // A non-finite element is rejected before anything reaches TiKV.
-    let err = KvHnsw::node_row_with_quant(QuantKind::Bq, &[], false, &[f32::NAN])
-      .expect_err("NaN must not be quantized");
-    assert!(matches!(err, Error::InvalidVector));
-
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
     let kv = MockTiKvClient::new(cluster.clone(), codec.clone());
     let spec = spec(52);
     let mut index = KvHnswIndex::new(kv, spec.clone(), VectorMetric::L2, 16)?;
     let budget = TimeoutBudget::empty();
+
+    // A non-finite element is rejected before anything reaches TiKV.
     let err = index
       .put_node(9, &[f32::NAN, 1.0], &[], budget)
       .await
@@ -352,7 +307,7 @@ fn tiny_nonzero_vector_keeps_a_positive_scale() -> TestResult {
       "rejected vector was persisted"
     );
 
-    // The persisted `SQ8` row of a tiny vector stays readable end to end.
+    // A tiny but finite vector is still persisted and searchable end to end.
     index.put_node(7, &tiny, &[], budget).await?;
     index.enqueue(7, budget).await?;
     while index.flush_delta(8, budget).await? > 0 {}

@@ -1,23 +1,18 @@
-//! Secondary-index equality probes and the ordered nested-loop join.
+//! Secondary-index equality probes and ordered equality-key ranges.
 
 use std::error;
 
 use anydb_base::{ColId, Datum, IndexId, KeyBound, OrgId, OwnedDatum, TimeoutBudget};
 use anydb_catalog::IndexState;
 use anydb_index::{
-  Error, Handle, IndexEntry, IndexJoinRow, IndexNestedLoopJoin, IndexSpec, Maintainer, Row,
-  ScalarValue, write_reorg_batch,
+  Error, Handle, IndexEntry, IndexSpec, Maintainer, Row, ScalarValue, write_reorg_batch,
 };
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use hio::MockRuntime;
 
-mod support;
-
-use support::{row, unique_spec};
-
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-/// Two-column non-unique index used by the join tests.
+/// Two-column non-unique index used by the equality tests.
 fn composite_spec() -> IndexSpec {
   IndexSpec::new(
     OrgId::new(1),
@@ -33,19 +28,6 @@ fn composite_row(id: i64, name: &'static str) -> Row {
   Row::new()
     .with_field(ColId::new(1), OwnedDatum::Int8(id))
     .with_field(ColId::new(2), OwnedDatum::Text(name.into()))
-}
-
-/// Encodes one row of `spec` as an inner join row.
-fn join_row(
-  spec: &IndexSpec,
-  id: i64,
-  name: &'static str,
-  handle: i64,
-) -> Result<IndexJoinRow, Box<dyn error::Error>> {
-  let entry = spec
-    .entry(&composite_row(id, name), &Handle::Int(handle))?
-    .ok_or("missing entry")?;
-  Ok(IndexJoinRow::from_entry(spec, entry)?)
 }
 
 #[test]
@@ -99,71 +81,6 @@ fn equality_probe_rejects_empty_width_and_returns_none_for_null() -> TestResult 
       .is_none()
   );
   Ok(())
-}
-
-#[test]
-fn nested_loop_join_probes_only_matching_handles() -> TestResult {
-  let spec = composite_spec();
-  // Insertion order is deliberately different from key order.
-  let row_li = vec![
-    join_row(&spec, 8, "alpha", 3)?,
-    join_row(&spec, 7, "beta", 2)?,
-    join_row(&spec, 7, "alpha", 1)?,
-  ];
-  let join = IndexNestedLoopJoin::new(&spec, row_li)?;
-
-  let matched = join.probe(&[Datum::Int8(7), Datum::Text("alpha")])?;
-  assert_eq!(matched.len(), 1);
-  assert_eq!(matched[0].handle, Handle::Int(1));
-
-  let seven = join.handle_li(&[Datum::Int8(7)])?;
-  assert_eq!(seven, [&Handle::Int(1), &Handle::Int(2)]);
-  assert!(join.probe(&[Datum::Int8(99)])?.is_empty());
-  assert!(join.probe(&[Datum::Null])?.is_empty());
-  assert!(join.probe(&[]).is_err());
-
-  let outer_li = vec![
-    vec![OwnedDatum::Int8(7)],
-    vec![OwnedDatum::Int8(8)],
-    vec![OwnedDatum::Null],
-  ];
-  let paired = join.join(&outer_li)?;
-  assert_eq!(
-    paired.iter().map(|(outer, _)| *outer).collect::<Vec<_>>(),
-    vec![0, 0, 1]
-  );
-  assert_eq!(paired[0].1, &Handle::Int(1));
-  assert_eq!(paired[1].1, &Handle::Int(2));
-  assert_eq!(paired[2].1, &Handle::Int(3));
-  Ok(())
-}
-
-#[test]
-fn unique_equality_point_lookup_returns_one_handle() -> TestResult {
-  let spec = unique_spec(false);
-  let first = spec
-    .entry(&row(b"pk", 10, "a"), &Handle::Int(10))?
-    .ok_or("missing entry")?;
-  let second = spec
-    .entry(&row(b"pk", 11, "b"), &Handle::Int(11))?
-    .ok_or("missing entry")?;
-  let row_li = vec![
-    IndexJoinRow::from_entry(&spec, first)?,
-    IndexJoinRow::from_entry(&spec, second)?,
-  ];
-  let join = IndexNestedLoopJoin::new(&spec, row_li)?;
-  let matched = join.probe(&[Datum::Int8(10)])?;
-  assert_eq!(matched.len(), 1);
-  assert_eq!(matched[0].handle, Handle::Int(10));
-  assert!(join.probe(&[Datum::Int8(12)])?.is_empty());
-  Ok(())
-}
-
-#[test]
-fn join_rejects_rows_outside_the_index_prefix() {
-  let spec = composite_spec();
-  let row_li = vec![IndexJoinRow::new(vec![0xff], Handle::Int(1))];
-  assert!(IndexNestedLoopJoin::new(&spec, row_li).is_err());
 }
 
 #[test]

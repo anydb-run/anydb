@@ -18,7 +18,6 @@ mod expr_codec;
 mod expr_sql;
 mod global;
 mod hnsw;
-mod join;
 mod key;
 mod online;
 mod row;
@@ -39,7 +38,6 @@ pub use hnsw::{
   TOMBSTONE_TAG, UpperLayerCache, VECTOR_TAG, VectorMetric, decode_adjacency, decode_vector,
   encode_adjacency, encode_vector,
 };
-pub use join::{IndexJoinRow, IndexNestedLoopJoin};
 pub use key::{
   CLUSTERED_VALUE_HEAD_LEN, DecodedKeyTail, Handle, INDEX_INT_HANDLE_LEN, IndexEntry, IndexKeyBuf,
   LOCAL_INCLUDE_TAG, LOCAL_UNIQUE_INCLUDE_TAG, MAX_OLD_ENCODED_VALUE_LEN, ScalarValue,

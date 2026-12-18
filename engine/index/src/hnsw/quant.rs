@@ -1,17 +1,11 @@
-//! Quantization codecs co-located with the HNSW node rows.
+//! Vector quantization codecs used by the HNSW write path.
 //!
-//! Every node row carries a compressed copy of its vector so a search can
-//! filter candidates from the row it already fetched, and only pay a
-//! full-precision read for the final rerank. The codec byte travels with the
-//! payload, so an index may evolve from `F32` to `F16`, `SQ8` or `BQ` without
-//! rewriting the immutable configuration.
+//! Adjacency rows store only the neighbor list; the immutable configuration
+//! still records the default codec code for compatibility.
 
-use crate::{
-  error::{Error, Result},
-  hnsw::metric::validate_vector,
-};
+use crate::{error::Result, hnsw::metric::validate_vector};
 
-/// Quantization codec of one node-row vector payload.
+/// Quantization codec of one vector payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum QuantKind {
   /// Raw little-endian `f32` elements.
@@ -97,69 +91,6 @@ impl QuantKind {
       data,
     })
   }
-
-  /// Expands a persisted payload back into `f32` elements.
-  pub(crate) fn dequantize(self, data: &[u8], dim: usize) -> Result<Vec<f32>> {
-    match self {
-      Self::F32 => {
-        if data.len() != dim * 4 {
-          return Err(Error::CorruptEntry("f32 quant width"));
-        }
-        Ok(
-          data
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|chunk| f32::from_le_bytes(*chunk))
-            .collect(),
-        )
-      }
-      Self::F16 => {
-        if data.len() != dim * 2 {
-          return Err(Error::CorruptEntry("f16 quant width"));
-        }
-        Ok(
-          data
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|chunk| f16_to_f32(u16::from_le_bytes(*chunk)))
-            .collect(),
-        )
-      }
-      Self::Sq8 => {
-        if data.len() != dim + 4 {
-          return Err(Error::CorruptEntry("sq8 quant width"));
-        }
-        let scale = scale_at(data)?;
-        Ok(
-          data[4..]
-            .iter()
-            .map(|code| f32::from(*code as i8) * scale)
-            .collect(),
-        )
-      }
-      Self::Bq => {
-        if data.len() != dim.div_ceil(8) + 4 {
-          return Err(Error::CorruptEntry("bq quant width"));
-        }
-        let scale = scale_at(data)?;
-        Ok(
-          (0..dim)
-            .map(|index| {
-              let code = data[4 + index / 8];
-              let sign = if code & (1 << (index % 8)) == 0 {
-                1.0
-              } else {
-                -1.0
-              };
-              sign * scale
-            })
-            .collect(),
-        )
-      }
-    }
-  }
 }
 
 /// One compressed vector bound to its codec.
@@ -176,9 +107,8 @@ pub struct QuantVector {
 /// Lower bound of one symmetric quantization scale.
 ///
 /// `max / 127.0` underflows to zero for a vector whose largest magnitude is
-/// below `f32::MIN_POSITIVE * 127.0`. A persisted zero scale is rejected
-/// forever by [`scale_at`], so the write side clamps instead of storing a
-/// payload every later read would call corrupt.
+/// below `f32::MIN_POSITIVE * 127.0`, so the write side clamps instead of
+/// storing a zero scale.
 const MIN_QUANT_SCALE: f32 = f32::MIN_POSITIVE;
 
 /// Symmetric positive scale that keeps every element inside the codec range.
@@ -189,16 +119,6 @@ fn scale_of(value: &[f32]) -> f32 {
   } else {
     (max / 127.0).max(MIN_QUANT_SCALE)
   }
-}
-
-/// Reads the leading `f32` scale of an `SQ8` or `BQ` payload.
-fn scale_at(data: &[u8]) -> Result<f32> {
-  data
-    .get(..4)
-    .and_then(|chunk| <[u8; 4]>::try_from(chunk).ok())
-    .map(f32::from_le_bytes)
-    .filter(|scale| scale.is_finite() && *scale > 0.0)
-    .ok_or(Error::CorruptEntry("quant scale"))
 }
 
 /// Converts one `f32` to IEEE 754 binary16 with round-to-nearest-even.
@@ -235,24 +155,4 @@ fn f32_to_f16(value: f32) -> u16 {
     half = half.wrapping_add(1);
   }
   sign | half
-}
-
-/// Converts one IEEE 754 binary16 back to `f32`.
-fn f16_to_f32(bits: u16) -> f32 {
-  let sign = (u32::from(bits) & 0x8000) << 16;
-  let exponent = (bits >> 10) & 0x1F;
-  let mantissa = u32::from(bits & 0x03FF);
-  let raw = match exponent {
-    0 => {
-      if mantissa == 0 {
-        sign
-      } else {
-        let value = (mantissa as f32) / 16_777_216.0;
-        return if sign == 0 { value } else { -value };
-      }
-    }
-    0x1F => sign | 0x7F80_0000 | (mantissa << 13),
-    _ => sign | ((u32::from(exponent) + 127 - 15) << 23) | (mantissa << 13),
-  };
-  f32::from_bits(raw)
 }

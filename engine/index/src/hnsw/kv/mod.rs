@@ -20,7 +20,7 @@ use crate::{
   hnsw::{
     codec::{
       ADJACENCY_TAG, DELTA_TAG, HANDLE_TAG, HnswConfig, HnswState, KvHnsw, META_TAG, REVERSE_TAG,
-      STATE_TAG, TOMBSTONE_TAG, VECTOR_TAG, decode_node_row, decode_vector,
+      STATE_TAG, TOMBSTONE_TAG, VECTOR_TAG, decode_adjacency, decode_vector,
     },
     metric::VectorMetric,
     quant::{QuantKind, QuantVector},
@@ -32,8 +32,8 @@ mod mapping;
 mod search;
 mod write;
 
-use mapping::space_of;
 pub use mapping::HandleSpace;
+use mapping::space_of;
 pub use write::NodeWrite;
 
 /// Default graph degree when the index has no persisted metadata yet.
@@ -61,16 +61,19 @@ type AdjMap = HashMap<AdjKey, NodeAdj>;
 pub(super) struct NodeAdj {
   /// Sorted neighbors of this level.
   pub(super) neighbor_li: Vec<u64>,
-  /// Compressed vector co-located with the row, when the writer knows it.
+  /// Legacy vector slot kept for the merge call shape; always `None`.
   pub(super) quant: Option<QuantVector>,
 }
 
 impl NodeAdj {
-  /// Stages one row with its vector quantized by `kind`.
-  pub(super) fn with_vector(kind: QuantKind, neighbor_li: Vec<u64>, vector: &[f32]) -> Self {
+  /// Stages one adjacency row, ignoring the legacy vector payload.
+  ///
+  /// Adjacency rows no longer carry a compressed vector, so the kind and
+  /// vector arguments are kept only for source compatibility with writers.
+  pub(super) fn with_vector(_kind: QuantKind, neighbor_li: Vec<u64>, _vector: &[f32]) -> Self {
     Self {
       neighbor_li,
-      quant: kind.quantize(vector).ok(),
+      quant: None,
     }
   }
 
@@ -503,7 +506,7 @@ impl<B: KvClient> KvHnswIndex<B> {
       let Some(raw) = raw else {
         continue;
       };
-      let neighbor_li: Rc<[u64]> = Rc::from(decode_node_row(&raw)?.neighbor_li);
+      let neighbor_li: Rc<[u64]> = Rc::from(decode_adjacency(&raw)?);
       if !ctx.refresh {
         self.upper.insert(level, node, Rc::clone(&neighbor_li));
       }
@@ -608,7 +611,7 @@ impl<B: KvClient> KvHnswIndex<B> {
         }
         KeyKind::Adjacency => {
           if let Some(raw) = raw {
-            let neighbor_li: Rc<[u64]> = Rc::from(decode_node_row(&raw)?.neighbor_li);
+            let neighbor_li: Rc<[u64]> = Rc::from(decode_adjacency(&raw)?);
             slot.neighbor_li = Some(Rc::clone(&neighbor_li));
             if !ctx.refresh {
               self.upper.insert(level, id, neighbor_li);
