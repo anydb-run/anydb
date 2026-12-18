@@ -10,7 +10,7 @@
 //! single-region table writes keep 1PC while range scans validate only the
 //! exact `[begin, end)` interval they covered.
 
-use anydb_base::{KeyBound, KeyRange, ScopeId, strinc};
+use anydb_base::{KeyRange, ScopeId};
 use anydb_tuple::{
   ID_LEN, INDEX_PREFIX_SEP, PREFIX_LEN, RECORD_PREFIX_SEP, TABLE_PREFIX, UINT_TAG, decode_i64,
   encode_i64, encode_scope_datum, push_index_prefix, push_record_prefix, scope_index_range,
@@ -95,16 +95,7 @@ pub fn ssi_scope_prefix(phys_table_id: i64, scope_id: Option<ScopeId>) -> Vec<u8
 
 /// Half-open range covering every SSI epoch key of one table and scope.
 pub fn ssi_scope_range(phys_table_id: i64, scope_id: Option<ScopeId>) -> KeyRange {
-  let begin = ssi_scope_prefix(phys_table_id, scope_id);
-  let end = strinc(&begin).unwrap_or_else(|| {
-    let mut fallback = Vec::with_capacity(PREFIX_LEN);
-    push_ssi_prefix(&mut fallback, phys_table_id);
-    if let Some(last) = fallback.last_mut() {
-      *last = last.saturating_add(1);
-    }
-    fallback
-  });
-  KeyRange::with_bound(KeyBound::Included(begin), KeyBound::Excluded(end))
+  KeyRange::prefix_range(&ssi_scope_prefix(phys_table_id, scope_id))
 }
 
 /// Half-open range covering every SSI epoch key of one physical table.

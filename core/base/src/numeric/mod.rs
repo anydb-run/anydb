@@ -142,9 +142,7 @@ fn floor_log2_ratio(numer: &BigInt, denom: &BigInt) -> i64 {
 fn round_div_even(numer: &BigInt, denom: &BigInt) -> u64 {
   let quotient = numer / denom;
   let remainder = numer % denom;
-  let mut rounded = quotient
-    .to_u64()
-    .expect("scaled f64 mantissa fits in u64");
+  let mut rounded = quotient.to_u64().expect("scaled f64 mantissa fits in u64");
   let twice = remainder << 1u8;
   match twice.cmp(denom) {
     Ordering::Greater => rounded += 1,

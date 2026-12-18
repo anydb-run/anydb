@@ -90,7 +90,9 @@ pub use json::{
   jsonb_build_object, jsonb_from_datum, jsonb_insert, jsonb_set, jsonb_strip_nulls,
   write_datum_json,
 };
-pub use key::{KeyBound, KeyRange, PrefixRange, next_key, prefix_end_or_empty, strinc};
+pub use key::{
+  KeyBound, KeyRange, PrefixRange, next_key, prefix_end_or_empty, strinc, strinc_in_place,
+};
 pub use lock::{LockStrength, LockWait};
 pub use lru::BoundedLru;
 pub use numeric::{

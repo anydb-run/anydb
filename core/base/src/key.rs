@@ -151,15 +151,36 @@ impl Default for KeyRange {
   }
 }
 
+/// Position of the last non-`0xFF` byte that a strict prefix successor bumps.
+#[inline]
+fn strinc_pos(prefix: &[u8]) -> Option<usize> {
+  prefix.iter().rposition(|&byte| byte != u8::MAX)
+}
+
 /// Smallest key strictly above every key starting with `prefix`.
 ///
 /// Returns `None` when the prefix is empty or consists only of `0xFF` bytes,
 /// because no finite successor exists at the end of the keyspace.
 pub fn strinc(prefix: &[u8]) -> Option<Vec<u8>> {
-  let pos = prefix.iter().rposition(|&byte| byte != u8::MAX)?;
-  let mut next = prefix[..=pos].to_vec();
+  let pos = strinc_pos(prefix)?;
+  let mut next = Vec::with_capacity(pos + 1);
+  next.extend_from_slice(&prefix[..=pos]);
   next[pos] += 1;
   Some(next)
+}
+
+/// Replaces `prefix` with its strict successor in place.
+///
+/// Returns `false` and leaves `prefix` unchanged when no finite successor
+/// exists (empty or all-`0xFF`), matching [`strinc`]. The operation allocates
+/// nothing and only shrinks the length.
+pub fn strinc_in_place(prefix: &mut Vec<u8>) -> bool {
+  let Some(pos) = strinc_pos(prefix) else {
+    return false;
+  };
+  prefix[pos] += 1;
+  prefix.truncate(pos + 1);
+  true
 }
 
 /// Exclusive upper bound of one prefix, or an empty key at the keyspace edge.

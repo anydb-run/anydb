@@ -37,6 +37,7 @@ mod numeric_test;
 mod r9k17b_numeric_f64_rounding_test;
 mod r4d1b_lru_touch_test;
 mod r5v4_key_layout_test;
+mod r8k5_key_successor_test;
 mod rate_test;
 mod sched_test;
 mod scope_test;

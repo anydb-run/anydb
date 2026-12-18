@@ -14,7 +14,7 @@ use crate::{
   error::{Error, Result},
   hash::{biject64, unbiject64},
   id::OrgId,
-  key::strinc,
+  key::{strinc, strinc_in_place},
 };
 
 /// API v2 keyspace marker byte defined by TiKV (`components/api_version`).
@@ -368,15 +368,6 @@ pub enum ValkeyDestroyScope {
   },
 }
 
-/// Strict prefix successor (`strinc`) mutated in place on a Valkey prefix.
-#[inline]
-fn strinc_valkey_in_place(buf: &mut Vec<u8>) {
-  if let Some(pos) = buf.iter().rposition(|&byte| byte != u8::MAX) {
-    buf[pos] += 1;
-    buf.truncate(pos + 1);
-  }
-}
-
 /// Builds the `v{org}` prefix of one org namespace.
 pub fn valkey_org_prefix(org_id: OrgId) -> Vec<u8> {
   let mut out = Vec::with_capacity(VALKEY_ORG_PREFIX_LEN);
@@ -388,7 +379,7 @@ pub fn valkey_org_prefix(org_id: OrgId) -> Vec<u8> {
 /// Builds the strict exclusive end of one org namespace.
 pub fn valkey_org_end(org_id: OrgId) -> Vec<u8> {
   let mut out = valkey_org_prefix(org_id);
-  strinc_valkey_in_place(&mut out);
+  strinc_in_place(&mut out);
   out
 }
 
@@ -396,7 +387,7 @@ pub fn valkey_org_end(org_id: OrgId) -> Vec<u8> {
 pub fn valkey_org_bounds(org_id: OrgId) -> (Vec<u8>, Vec<u8>) {
   let start = valkey_org_prefix(org_id);
   let mut end = start.clone();
-  strinc_valkey_in_place(&mut end);
+  strinc_in_place(&mut end);
   (start, end)
 }
 
@@ -412,7 +403,7 @@ pub fn valkey_gen_prefix(org_id: OrgId, org_gen: u64) -> Vec<u8> {
 /// Builds the strict exclusive end of one org generation.
 pub fn valkey_gen_end(org_id: OrgId, org_gen: u64) -> Vec<u8> {
   let mut out = valkey_gen_prefix(org_id, org_gen);
-  strinc_valkey_in_place(&mut out);
+  strinc_in_place(&mut out);
   out
 }
 
@@ -420,7 +411,7 @@ pub fn valkey_gen_end(org_id: OrgId, org_gen: u64) -> Vec<u8> {
 pub fn valkey_gen_range(org_id: OrgId, org_gen: u64) -> (Vec<u8>, Vec<u8>) {
   let start = valkey_gen_prefix(org_id, org_gen);
   let mut end = start.clone();
-  strinc_valkey_in_place(&mut end);
+  strinc_in_place(&mut end);
   (start, end)
 }
 
@@ -435,7 +426,7 @@ pub fn valkey_db_head(org_id: OrgId, org_gen: u64, space: u8, db_id: u64) -> Vec
 /// Builds the strict exclusive end of one physical database.
 pub fn valkey_db_end(org_id: OrgId, org_gen: u64, space: u8, db_id: u64) -> Vec<u8> {
   let mut out = valkey_db_head(org_id, org_gen, space, db_id);
-  strinc_valkey_in_place(&mut out);
+  strinc_in_place(&mut out);
   out
 }
 
@@ -443,7 +434,7 @@ pub fn valkey_db_end(org_id: OrgId, org_gen: u64, space: u8, db_id: u64) -> Vec<
 pub fn valkey_db_bounds(org_id: OrgId, org_gen: u64, space: u8, db_id: u64) -> (Vec<u8>, Vec<u8>) {
   let start = valkey_db_head(org_id, org_gen, space, db_id);
   let mut end = start.clone();
-  strinc_valkey_in_place(&mut end);
+  strinc_in_place(&mut end);
   (start, end)
 }
 
@@ -498,7 +489,7 @@ pub fn valkey_version_end(
   version: u64,
 ) -> Vec<u8> {
   let mut out = valkey_version_start(org_id, org_gen, space, db_id, version);
-  strinc_valkey_in_place(&mut out);
+  strinc_in_place(&mut out);
   out
 }
 
@@ -516,7 +507,7 @@ pub fn valkey_version_bounds(
 ) -> (Vec<u8>, Vec<u8>) {
   let start = valkey_version_start(org_id, org_gen, space, db_id, version);
   let mut end = start.clone();
-  strinc_valkey_in_place(&mut end);
+  strinc_in_place(&mut end);
   (start, end)
 }
 
@@ -533,7 +524,7 @@ pub fn valkey_sub_prefix(head: ValkeyDbHead, version: u64, sub_tag: u8) -> Vec<u
 /// Builds the strict exclusive end of one sub-key family prefix.
 pub fn valkey_sub_end(head: ValkeyDbHead, version: u64, sub_tag: u8) -> Vec<u8> {
   let mut out = valkey_sub_prefix(head, version, sub_tag);
-  strinc_valkey_in_place(&mut out);
+  strinc_in_place(&mut out);
   out
 }
 
