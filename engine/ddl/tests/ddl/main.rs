@@ -22,4 +22,7 @@ mod r9k7_column_barrier;
 mod r9k15_schema_shard_concurrent;
 mod r9k5a_lease_renew_liveness;
 mod r9k7a_table_name_atomic;
+mod r9k7b_identity_reset_yield;
+mod r9k8_index_backfill;
+mod r9k8a_flashback_write_mutex;
 mod table;

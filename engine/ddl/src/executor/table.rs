@@ -2,27 +2,67 @@
 
 use std::time::Instant;
 
-use anydb_autoid::{AutoIdKey, AutoIdKind};
-use anydb_base::{ScopeId, SqlType, TimeoutBudget, next_key, tso_physical_ms};
+use anydb_autoid::AutoIdKey;
+use anydb_base::{OwnedDatum, ScopeId, TimeoutBudget, next_key, tso_physical_ms};
 use anydb_catalog::{
-  CatalogNameKind, FIRST_USER_OID, SchemaDiffKind, TableExtList, TableMeta, db_key, gc_task_key,
-  meta_name_key, obj_key, oid_key, schema_key,
+  AUTOID_KIND_COLUMN, CatalogNameKind, ColumnMeta, FIRST_USER_OID, SchemaDiffKind, TableExtList,
+  TableMeta, autoid_key, db_key, gc_task_key, meta_name_key, obj_key, oid_key, schema_key,
 };
 use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_store::{ssi_scope_range, ssi_table_range};
+use hio::maybe_yield;
 use hio_sync::AbortToken;
 use log::warn;
 
 use super::{
-  DdlExecutor, ResetTableByte, SchemaEpoch, detached_abort, index_id_li, table_pair_li,
-  validate_column_li, validate_same_identity, validate_table,
+  DdlExecutor, ResetTableByte, SchemaEpoch, detached_abort, index_id_li, is_retryable_write,
+  table_pair_li, validate_column_li, validate_same_identity, validate_table,
 };
 use crate::{
   error::{Error, Result},
   gc::{GcTask, physical_range_li, scope_range_li},
   job::{TableLease, commit_mutation_li_at},
 };
+
+/// Retries a batch watermark reset before surfacing the conflict.
+const IDENTITY_RESET_RETRY_CNT: u32 = 8;
+
+/// Whether one column owns a distributed auto-increment watermark.
+fn is_auto_increment_column(meta: &TableMeta, column: &ColumnMeta) -> bool {
+  if column.dropped {
+    return false;
+  }
+  if meta.identity_col == Some(column.col_id) {
+    return true;
+  }
+  matches!(
+    &column.default_val,
+    Some(OwnedDatum::Text(expr)) if is_nextval_default(expr.as_str())
+  )
+}
+
+/// Whether a default expression calls `nextval(...)`.
+fn is_nextval_default(expr: &str) -> bool {
+  let bytes = expr.as_bytes();
+  const NAME: &[u8] = b"nextval";
+  let mut cursor = 0;
+  while let Some(offset) = bytes.get(cursor..).and_then(|tail| {
+    tail
+      .windows(NAME.len())
+      .position(|item| item.eq_ignore_ascii_case(NAME))
+  }) {
+    let mut pos = cursor.saturating_add(offset).saturating_add(NAME.len());
+    while bytes.get(pos).is_some_and(u8::is_ascii_whitespace) {
+      pos = pos.saturating_add(1);
+    }
+    if bytes.get(pos) == Some(&b'(') {
+      return true;
+    }
+    cursor = pos;
+  }
+  false
+}
 
 impl<B: KvClient> DdlExecutor<B> {
   /// Publishes one table descriptor and its reverse OID row atomically.
@@ -509,17 +549,78 @@ impl<B: KvClient> DdlExecutor<B> {
   }
 
   /// Resets every auto-increment column of one table to restart at one.
+  ///
+  /// Only identity columns and columns with a `nextval` default own a column
+  /// watermark. All of them are rewritten in one conditional transaction, and
+  /// a table without such a column writes no `SYS_AUTOID` row at all.
   pub async fn restart_identity(&self, meta: &TableMeta, budget: TimeoutBudget) -> Result<()> {
     validate_table(meta)?;
     let (org_id, db_id, table_id) = (meta.org_id.get(), meta.db_id.get(), meta.table_id.get());
-    for col in &meta.column_li {
-      let kind = match col.pg_type {
-        SqlType::Int2 => AutoIdKind::Int2,
-        SqlType::Int4 => AutoIdKind::Int4,
-        _ => AutoIdKind::Int8,
-      };
-      let key = AutoIdKey::column(org_id, db_id, table_id, col.col_id.get());
-      self.alloc.reset(key, kind, 0, budget).await?;
+    let key_li: Vec<Vec<u8>> = meta
+      .column_li
+      .iter()
+      .filter(|column| is_auto_increment_column(meta, column))
+      .map(|column| {
+        autoid_key(
+          org_id,
+          db_id,
+          AUTOID_KIND_COLUMN,
+          table_id,
+          u64::from(column.col_id.get()),
+        )
+      })
+      .collect();
+    if key_li.is_empty() {
+      return Ok(());
+    }
+    let zero = 0_i64.to_be_bytes();
+    let mut retry = 0_u32;
+    loop {
+      if let Some(kind) = budget.expired_kind(Instant::now()) {
+        return Err(Error::Timeout(kind));
+      }
+      let start_ts = self.backend.tso().await?;
+      let seen_li = self
+        .backend
+        .get(GetReq {
+          key_li: key_li.clone(),
+          ts: start_ts,
+          mode: ReadMode::Leader,
+          budget,
+          now: Instant::now(),
+          request_source: Some(crate::INTERNAL_DDL_SOURCE),
+        })
+        .await?;
+      let mutation_li: Vec<MutationEntry> = key_li
+        .iter()
+        .zip(seen_li.iter())
+        .map(|(key, seen)| {
+          let assertion = if seen.is_some() {
+            Assertion::Exist
+          } else {
+            Assertion::NotExist
+          };
+          MutationEntry::put(key, &zero).with_assertion(assertion)
+        })
+        .collect();
+      match commit_mutation_li_at(&self.backend, mutation_li, start_ts, budget).await {
+        Ok(_) => break,
+        Err(err) if is_retryable_write(&err) && retry < IDENTITY_RESET_RETRY_CNT => {
+          retry = retry.saturating_add(1);
+          maybe_yield().await;
+        }
+        Err(err) => return Err(err),
+      }
+    }
+    for column in &meta.column_li {
+      if is_auto_increment_column(meta, column) {
+        self.alloc.invalidate(AutoIdKey::column(
+          org_id,
+          db_id,
+          table_id,
+          column.col_id.get(),
+        ));
+      }
     }
     Ok(())
   }

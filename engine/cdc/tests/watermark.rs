@@ -14,6 +14,7 @@ use hio_sync::AbortToken;
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 /// Source that reports a resolved watermark with one fully filtered row.
+#[derive(Clone)]
 struct WatermarkSource {
   keyspace: KeyspaceCodec,
 }

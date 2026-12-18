@@ -19,7 +19,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
       // A backend without a hub has no cross-transaction lease to renew.
       return;
     };
-    hub.register(HeartbeatLease {
+    let registered = hub.register(HeartbeatLease {
       primary_cell: self.primary_cell.clone(),
       start_ts: self.state.start_ts,
       ttl_ms: self.state.lock_ttl_ms,
@@ -29,7 +29,11 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
       // TiKV's `lock.ts.physical() + lock.ttl` expiry check.
       started: self.state.started_at,
     });
-    self.heartbeat = Some(hub);
+    if registered.is_ok() {
+      self.heartbeat = Some(hub);
+    }
+    // A failed start means no executor was entered on this core; leaving the
+    // lease unregistered lets the next lock or flush retry the driver start.
   }
 
   /// Removes the lease from the heartbeat hub.

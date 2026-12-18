@@ -37,7 +37,11 @@ pub(super) fn decode_route(entry: PdRegion) -> KvResult<DecodedRoute> {
   let mut meta = RegionMeta::from_pd_owned(region, leader);
   meta.start_key = decode_region_bound(&meta.start_key)?;
   meta.end_key = decode_region_bound(&meta.end_key)?;
-  meta.bucket = entry.bucket.as_ref().map(BucketMeta::from_pd);
+  meta.bucket = entry
+    .bucket
+    .as_ref()
+    .map(BucketMeta::from_pd)
+    .transpose()?;
   if has_leader {
     Ok(DecodedRoute::Ready(meta))
   } else {

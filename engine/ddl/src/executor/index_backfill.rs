@@ -11,7 +11,9 @@ use std::time::Instant;
 
 use anydb_base::{ColId, Error as BaseError, TimeoutBudget, TimeoutKind, next_key};
 use anydb_catalog::IndexMeta;
-use anydb_index::{Error as IndexError, IndexSpec, KvMutation, Maintainer, Row, write_reorg_batch};
+use anydb_index::{
+  Error as IndexError, IndexEntry, IndexSpec, KvMutation, Maintainer, Row, write_reorg_batch,
+};
 use anydb_kv::{GcPd, GetReq, KvClient, KvError, ReadMode, ScanReq};
 use anydb_store::{TableStore, unique_value_is_strict};
 use hio::maybe_yield;
@@ -23,6 +25,7 @@ use super::{
   decode_projected,
   index_build::{BackfillCtx, BackfillRun},
   is_retryable_write,
+  safepoint::BackfillBarrier,
 };
 use crate::{
   error::{Error, Result},
@@ -119,8 +122,18 @@ impl<B: KvClient> DdlExecutor<B> {
       batch,
       budget,
       abort,
-      pd: _,
+      pd,
     } = run;
+    // One snapshot timestamp protects every paginated read; the optional PD
+    // barrier pins history at that timestamp until the build finishes.
+    let read_ts = self.backend().tso().await?;
+    let mut barrier = match pd {
+      Some(pd) => {
+        let nonce = self.next_task_id(read_ts, budget).await?;
+        Some(BackfillBarrier::arm(pd, self.backend().keyspace(), read_ts, nonce).await?)
+      }
+      None => None,
+    };
     let checkpoint = job.checkpoint()?;
     let start_cursor = checkpoint.cursor;
     let mut applied_n = checkpoint.applied_n;
@@ -138,6 +151,7 @@ impl<B: KvClient> DdlExecutor<B> {
       for group in task_li.chunks(concurrency) {
         let mut attempt_batch = batch;
         let mut unit_retry = 0_u8;
+        let mut reconcile = false;
         loop {
           if abort.is_aborted() {
             return Err(Error::Timeout(TimeoutKind::Statement));
@@ -145,13 +159,15 @@ impl<B: KvClient> DdlExecutor<B> {
           if let Some(kind) = budget.expired_kind(Instant::now()) {
             return Err(Error::Timeout(kind));
           }
-          let ts = self.backend().tso().await?;
+          if let Some(barrier) = barrier.as_mut() {
+            barrier.renew_if_due().await?;
+          }
           let mut sorter = BackfillSorter::new(sort_byte);
           let group_scan = self
             .scan_group(GroupReq {
               ctx: &ctx,
               range_li: group,
-              ts,
+              ts: read_ts,
               batch: attempt_batch,
               budget,
               abort,
@@ -164,7 +180,14 @@ impl<B: KvClient> DdlExecutor<B> {
             .finish()
             .map_err(|err| map_sort_error(err, ctx.index))?;
           match self
-            .import_entries(&ctx, ts, stream, DdlCall { budget, abort }, lease)
+            .import_entries(
+              &ctx,
+              read_ts,
+              stream,
+              DdlCall { budget, abort },
+              lease,
+              reconcile,
+            )
             .await
           {
             Ok(()) => {
@@ -191,6 +214,7 @@ impl<B: KvClient> DdlExecutor<B> {
                 attempt_batch /= 2;
               } else if unit_retry < UNIT_RETRY_MAX {
                 unit_retry = unit_retry.saturating_add(1);
+                reconcile = true;
               } else {
                 return Err(err);
               }
@@ -201,16 +225,16 @@ impl<B: KvClient> DdlExecutor<B> {
         }
       }
       if dirty {
-        // Expose the committed backfill with its checkpoint still in memory.
-        for _ in 0..64 {
-          hio::yield_now().await;
-        }
         self.queue.checkpoint(job, lease, budget).await?;
         dirty = false;
       }
       Ok(scanned)
     }
     .await;
+    let released = match barrier {
+      Some(barrier) => barrier.release().await,
+      None => Ok(()),
+    };
     if result.is_err()
       && dirty
       && let Err(err) = self
@@ -220,7 +244,11 @@ impl<B: KvClient> DdlExecutor<B> {
     {
       log::warn!("index backfill checkpoint of committed groups failed: {err}");
     }
-    result
+    match (result, released) {
+      (Ok(scanned), Ok(())) => Ok(scanned),
+      (Ok(_), Err(err)) => Err(err),
+      (Err(err), _) => Err(err),
+    }
   }
 
   /// Scans one group of region ranges concurrently into `sorter`.
@@ -341,6 +369,7 @@ impl<B: KvClient> DdlExecutor<B> {
     mut stream: SortedEntryStream,
     call: DdlCall<'_>,
     lease: &TableLease<'_, B>,
+    reconcile: bool,
   ) -> Result<()> {
     let DdlCall { budget, abort } = call;
     let mut chunk = Vec::new();
@@ -364,7 +393,7 @@ impl<B: KvClient> DdlExecutor<B> {
           || chunk_byte.saturating_add(entry_byte) >= IMPORT_BYTE_CNT)
       {
         self
-          .write_chunk(ctx, ts, take(&mut chunk), call, lease)
+          .write_chunk(ctx, ts, take(&mut chunk), call, lease, reconcile)
           .await?;
         chunk_byte = 0;
         maybe_yield().await;
@@ -373,7 +402,9 @@ impl<B: KvClient> DdlExecutor<B> {
       chunk.push(KvMutation::put(key, value));
     }
     if !chunk.is_empty() {
-      self.write_chunk(ctx, ts, chunk, call, lease).await?;
+      self
+        .write_chunk(ctx, ts, chunk, call, lease, reconcile)
+        .await?;
     }
     Ok(())
   }
@@ -387,26 +418,107 @@ impl<B: KvClient> DdlExecutor<B> {
     chunk: Vec<KvMutation>,
     call: DdlCall<'_>,
     lease: &TableLease<'_, B>,
+    reconcile: bool,
   ) -> Result<()> {
     if chunk.is_empty() {
       return Ok(());
     }
     let DdlCall { budget, .. } = call;
     lease.renew(budget).await?;
-    match write_reorg_batch(self.backend(), ts, &chunk, ctx.spec, budget).await {
+    // A conflict merge validates the entry against the current main-table row
+    // at a fresh snapshot, so a stale snapshot entry is dropped instead of
+    // overwriting a concurrent update or delete.
+    let write_ts = if reconcile {
+      self.backend().tso().await?
+    } else {
+      ts
+    };
+    let write_li = if reconcile {
+      let kept = self.reconcile_chunk(ctx, write_ts, chunk, budget).await?;
+      if kept.is_empty() {
+        return Ok(());
+      }
+      kept
+    } else {
+      chunk
+    };
+    match write_reorg_batch(self.backend(), write_ts, &write_li, ctx.spec, budget).await {
       Ok(_) => Ok(()),
       Err(err) if is_already_exist(&err) => {
-        let keep_li = self.filter_existing_unique(ctx, ts, chunk, budget).await?;
+        let keep_li = self
+          .filter_existing_unique(ctx, write_ts, write_li, budget)
+          .await?;
         if keep_li.is_empty() {
           return Ok(());
         }
-        match write_reorg_batch(self.backend(), ts, &keep_li, ctx.spec, budget).await {
+        match write_reorg_batch(self.backend(), write_ts, &keep_li, ctx.spec, budget).await {
           Ok(_) => Ok(()),
           Err(err) => Err(map_index_error(err, ctx.index.index_id.get())),
         }
       }
       Err(err) => Err(map_index_error(err, ctx.index.index_id.get())),
     }
+  }
+
+  /// Keeps only backfill entries that still match the current main-table row.
+  ///
+  /// Both the main row and the index write are read and committed at `ts`, so
+  /// a later concurrent change forces another conflict retry instead of being
+  /// overwritten by the snapshot writer.
+  async fn reconcile_chunk(
+    &self,
+    ctx: &BackfillCtx<'_>,
+    ts: u64,
+    chunk: Vec<KvMutation>,
+    budget: TimeoutBudget,
+  ) -> Result<Vec<KvMutation>> {
+    if chunk.is_empty() {
+      return Ok(chunk);
+    }
+    let mut handle_li = Vec::with_capacity(chunk.len());
+    for mutation in &chunk {
+      let Some(value) = mutation.value.as_deref() else {
+        return Err(Error::InvalidTable(
+          "backfill produced a delete mutation for a put-only path",
+        ));
+      };
+      let entry = IndexEntry {
+        key: mutation.key.clone(),
+        value: value.to_vec(),
+      };
+      handle_li.push(ctx.spec.decode(&entry)?.handle);
+    }
+    let key_li: Vec<Vec<u8>> = handle_li
+      .iter()
+      .map(|handle| ctx.store.row_key(handle))
+      .collect();
+    let raw_li = self
+      .backend()
+      .get(GetReq {
+        key_li,
+        ts,
+        mode: ReadMode::Leader,
+        budget,
+        now: Instant::now(),
+        request_source: Some(crate::INTERNAL_DDL_SOURCE),
+      })
+      .await?;
+    let mut keep_li = Vec::with_capacity(chunk.len());
+    for ((mutation, handle), raw) in chunk.into_iter().zip(handle_li).zip(raw_li) {
+      let Some(raw) = raw else {
+        continue;
+      };
+      let value_li = decode_projected(ctx.store, &raw, ctx.projection)?;
+      let row = Row::from_field_li(value_li);
+      let Some(current) = ctx.spec.entry(&row, &handle)? else {
+        continue;
+      };
+      if mutation.key == current.key && mutation.value.as_deref() == Some(current.value.as_slice())
+      {
+        keep_li.push(mutation);
+      }
+    }
+    Ok(keep_li)
   }
 
   /// Removes strict unique puts whose committed value is already identical.

@@ -1,0 +1,280 @@
+//! Shared flashback write mutex, SSI epoch and auto-increment watermark restore.
+
+use core::cell::RefCell;
+
+use anydb_base::{ColId, LeaseOwnerId, TimeoutBudget};
+use anydb_catalog::{
+  AUTOID_KIND_COLUMN, Catalog, TableLockAcquire, TableLockHolderId, TableLockScope, autoid_key,
+};
+use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor};
+use anydb_index::Handle;
+use anydb_kv::{GcBarrier, GcPd, GcState, KvResult, TxnSafePointAdvance};
+use anydb_kv_mock::MockCluster;
+use anydb_store::{TableStore, ssi_write_key};
+use hio::{
+  MockRuntime,
+  chan::{OneshotRx, OneshotTx, oneshot},
+  join,
+};
+
+use super::common::{
+  DB_ID, TestError, TestResult, abort_token, backend, begin, call, row_a, row_n, seed_parent,
+  table_meta,
+};
+
+/// PD double that parks the flashback on its first GC-state read.
+struct PausingPd<'a> {
+  inner: &'a MockCluster,
+  entered: RefCell<Option<OneshotTx<()>>>,
+  release: RefCell<Option<OneshotRx<()>>>,
+}
+
+impl PausingPd<'_> {
+  /// Signals entry and waits for the test to resume the flashback.
+  async fn gate(&self) {
+    if let Some(tx) = self.entered.borrow_mut().take() {
+      let _ = tx.send(());
+    }
+    if let Some(rx) = self.release.borrow_mut().take() {
+      let _ = rx.await;
+    }
+  }
+}
+
+impl GcPd for PausingPd<'_> {
+  async fn get_gc_state(&self, keyspace_id: u32) -> KvResult<GcState> {
+    self.gate().await;
+    self.inner.get_gc_state(keyspace_id).await
+  }
+
+  async fn advance_txn_safe_point(
+    &self,
+    keyspace_id: u32,
+    target: u64,
+  ) -> KvResult<TxnSafePointAdvance> {
+    self.inner.advance_txn_safe_point(keyspace_id, target).await
+  }
+
+  async fn set_gc_barrier(
+    &self,
+    keyspace_id: u32,
+    barrier_id: &str,
+    barrier_ts: u64,
+    ttl_second: i64,
+  ) -> KvResult<GcBarrier> {
+    self
+      .inner
+      .set_gc_barrier(keyspace_id, barrier_id, barrier_ts, ttl_second)
+      .await
+  }
+
+  async fn delete_gc_barrier(&self, keyspace_id: u32, barrier_id: &str) -> KvResult<()> {
+    self.inner.delete_gc_barrier(keyspace_id, barrier_id).await
+  }
+}
+
+#[test]
+fn r9k8a_flashback_holds_exclusive_table_lock_and_releases_it() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    seed_parent(&cluster, 1).await?;
+    let meta = table_meta(1, 40, 40_960, Some(4));
+    let store = TableStore::new(meta.clone(), ColId::new(1))?;
+    let abort = abort_token();
+    let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
+    let budget = TimeoutBudget::empty();
+    executor.create_table(&meta, budget).await?;
+
+    let mut txn = begin(&cluster).await?;
+    store.insert(&mut txn, &Handle::Int(1), &row_a())?;
+    txn.commit().await?;
+    let target_ts = cluster.tso_one();
+    let mut txn = begin(&cluster).await?;
+    store
+      .update(&mut txn, &Handle::Int(1), &row_n(1, "beta"))
+      .await?;
+    txn.commit().await?;
+
+    let (entered_tx, entered_rx) = oneshot::channel::<()>();
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let pd = PausingPd {
+      inner: &cluster,
+      entered: RefCell::new(Some(entered_tx)),
+      release: RefCell::new(Some(release_rx)),
+    };
+    let probe_catalog = Catalog::new(backend(&cluster)?)?;
+    let scope = TableLockScope {
+      org_id: 1,
+      db_id: DB_ID,
+      table_id: 40,
+    };
+    let dml_holder = TableLockHolderId {
+      holder_id: 7,
+      owner_id: LeaseOwnerId::new([7; 16]),
+    };
+
+    let flashback = executor.flashback_shared(&pd, &meta, target_ts, call(&abort));
+    let probe = async {
+      let _ = entered_rx.await;
+      // A concurrent DML statement requesting ROW EXCLUSIVE (rank 2) must
+      // conflict with the flashback's ACCESS EXCLUSIVE holder.
+      assert_eq!(
+        probe_catalog
+          .check_table_lock_conflict(scope, dml_holder, 2, budget)
+          .await?,
+        TableLockAcquire::Conflict
+      );
+      assert_eq!(
+        probe_catalog
+          .acquire_table_lock(scope, dml_holder, 2, budget)
+          .await?,
+        TableLockAcquire::Conflict
+      );
+      let _ = release_tx.send(());
+      Ok::<(), TestError>(())
+    };
+    let (outcome, probe_result) = join(flashback, probe).await;
+    probe_result?;
+    let outcome = outcome?;
+    assert_eq!(outcome.applied_n, 1);
+    assert_eq!(outcome.deleted_n, 0);
+
+    // The lock must be released after the flashback returns.
+    assert_eq!(
+      probe_catalog
+        .check_table_lock_conflict(scope, dml_holder, 2, budget)
+        .await?,
+      TableLockAcquire::Acquired
+    );
+    assert_eq!(
+      probe_catalog
+        .acquire_table_lock(scope, dml_holder, 2, budget)
+        .await?,
+      TableLockAcquire::Acquired
+    );
+    assert!(
+      probe_catalog
+        .release_table_lock(scope, dml_holder, 2, budget)
+        .await?
+    );
+
+    let mut txn = begin(&cluster).await?;
+    let restored = store
+      .get(&mut txn, &Handle::Int(1), &[ColId::new(2)])
+      .await?
+      .ok_or("missing restored row")?;
+    assert_eq!(restored[0].1, anydb_base::OwnedDatum::Text("alpha".into()));
+    txn.rollback().await?;
+
+    // A write accepted after the lock release must persist, not be overwritten.
+    let mut txn = begin(&cluster).await?;
+    store
+      .update(&mut txn, &Handle::Int(1), &row_n(1, "gamma"))
+      .await?;
+    txn.commit().await?;
+    let mut txn = begin(&cluster).await?;
+    let latest = store
+      .get(&mut txn, &Handle::Int(1), &[ColId::new(2)])
+      .await?
+      .ok_or("missing post-flashback row")?;
+    assert_eq!(latest[0].1, anydb_base::OwnedDatum::Text("gamma".into()));
+    txn.rollback().await?;
+    Ok(())
+  })
+}
+
+#[test]
+fn r9k8a_flashback_restores_ssi_epochs_and_autoid_watermarks() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    seed_parent(&cluster, 1).await?;
+    let meta = table_meta(1, 41, 41_984, Some(5));
+    let store = TableStore::new(meta.clone(), ColId::new(1))?;
+    let catalog = Catalog::new(backend(&cluster)?)?;
+    let budget = TimeoutBudget::empty();
+    let abort = abort_token();
+    let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
+    executor.create_table(&meta, budget).await?;
+
+    let mut txn = begin(&cluster).await?;
+    store.insert(&mut txn, &Handle::Int(1), &row_a())?;
+    txn.commit().await?;
+    let ssi_key = ssi_write_key(
+      meta.phys_table_id,
+      meta.scope_id,
+      &store.row_key(&Handle::Int(1)),
+    );
+    let raw_ssi_key = ssi_write_key(meta.phys_table_id, meta.scope_id, b"raw-epoch");
+    let auto_a = autoid_key(1, DB_ID, AUTOID_KIND_COLUMN, meta.table_id.get(), 1);
+    let auto_b = autoid_key(1, DB_ID, AUTOID_KIND_COLUMN, meta.table_id.get(), 2);
+    let auto_c = autoid_key(1, DB_ID, AUTOID_KIND_COLUMN, meta.table_id.get(), 3);
+    let auto_peer = autoid_key(1, DB_ID, AUTOID_KIND_COLUMN, meta.table_id.get() + 1, 1);
+    catalog
+      .put_raw_li(
+        &[
+          (ssi_key.clone(), 11_u64.to_be_bytes().to_vec()),
+          (raw_ssi_key.clone(), 12_u64.to_be_bytes().to_vec()),
+          (auto_a.clone(), 5_i64.to_be_bytes().to_vec()),
+          (auto_b.clone(), 9_i64.to_be_bytes().to_vec()),
+          (auto_peer.clone(), 77_i64.to_be_bytes().to_vec()),
+        ],
+        budget,
+      )
+      .await?;
+    let target_ts = cluster.tso_one();
+
+    let extra_ssi_key = ssi_write_key(meta.phys_table_id, meta.scope_id, b"after-target");
+    catalog
+      .put_raw_li(
+        &[
+          (ssi_key.clone(), 21_u64.to_be_bytes().to_vec()),
+          (extra_ssi_key.clone(), 22_u64.to_be_bytes().to_vec()),
+          (auto_a.clone(), 15_i64.to_be_bytes().to_vec()),
+          (auto_c.clone(), 30_i64.to_be_bytes().to_vec()),
+          (auto_peer.clone(), 88_i64.to_be_bytes().to_vec()),
+        ],
+        budget,
+      )
+      .await?;
+    catalog
+      .delete_raw_li(&[raw_ssi_key.clone(), auto_b.clone()], budget)
+      .await?;
+
+    executor
+      .flashback_shared(&cluster, &meta, target_ts, call(&abort))
+      .await?;
+
+    assert_eq!(
+      catalog.get_raw(&ssi_key, budget).await?,
+      Some(11_u64.to_be_bytes().to_vec())
+    );
+    assert_eq!(
+      catalog.get_raw(&raw_ssi_key, budget).await?,
+      Some(12_u64.to_be_bytes().to_vec())
+    );
+    assert!(
+      catalog.get_raw(&extra_ssi_key, budget).await?.is_none(),
+      "an SSI epoch created after the target must be removed"
+    );
+    assert_eq!(
+      catalog.get_raw(&auto_a, budget).await?,
+      Some(5_i64.to_be_bytes().to_vec())
+    );
+    assert_eq!(
+      catalog.get_raw(&auto_b, budget).await?,
+      Some(9_i64.to_be_bytes().to_vec())
+    );
+    assert!(
+      catalog.get_raw(&auto_c, budget).await?.is_none(),
+      "an auto-increment watermark created after the target must be removed"
+    );
+    assert_eq!(
+      catalog.get_raw(&auto_peer, budget).await?,
+      Some(88_i64.to_be_bytes().to_vec()),
+      "another table's auto-increment watermark must stay untouched"
+    );
+    Ok(())
+  })
+}

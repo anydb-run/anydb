@@ -19,7 +19,7 @@ use anydb_base::{EngineKind, KeyRange, TimeoutBudget, cas_backoff_wait, next_key
 use anydb_catalog::{commit_mutation_li_at, is_cas_conflict};
 use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
-use anydb_tuple::KeyBuf;
+use anydb_tuple::{ID_LEN, KeyBuf, PREFIX_LEN};
 use hio_sync::AbortToken;
 use ihash::{HashSet, HashSetExt};
 
@@ -33,9 +33,9 @@ use crate::{
     ACTIVE_SHARD_CNT, FlushState, SYS_USAGE_ENGINE_DAILY, SYS_USAGE_ENGINE_HOURLY,
     SYS_USAGE_ORG_DAILY, SYS_USAGE_ORG_HOURLY, SYS_USAGE_STORAGE_GAP, SYS_USAGE_STORAGE_HOURLY,
     active_shard_range, decode_active_key, decode_flush_state, flush_seq_key, org_retention_range,
-    record_table_id,
+    prefix_with, record_table_id,
   },
-  owner::usage_hour,
+  owner::{TAIL_LEN, usage_hour},
   progress::{Checkpoint, MeterWriter, Progress},
   storage,
   store::{FlushToken, UsageStore, merge_value},
@@ -191,11 +191,33 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
     budget: TimeoutBudget,
     abort: &AbortToken,
   ) -> Result<()> {
+    self
+      .delete_bounded_filtered(target, range, |_| Ok(true), budget, abort)
+      .await
+      .map(|_| ())
+  }
+
+  /// Deletes only matching rows of one keyspace page by page.
+  ///
+  /// Every page transaction stays bounded to one scan page and retries its
+  /// own page at a fresh snapshot on a CAS conflict.
+  async fn delete_bounded_filtered<F>(
+    &self,
+    target: UsageTarget,
+    range: &KeyRange,
+    mut include: F,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> Result<usize>
+  where
+    F: FnMut(&[u8]) -> Result<bool>,
+  {
     let backend = self.client(target)?;
     if range.is_empty() {
-      return Ok(());
+      return Ok(0);
     }
     let (mut cursor, end) = range.to_kv_bounds();
+    let mut removed = 0_usize;
     loop {
       ensure_live(budget, abort)?;
       if !end.is_empty() && cursor.as_slice() >= end.as_slice() {
@@ -204,7 +226,7 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
       // A page transaction may lose a CAS race with a concurrent flush; retry
       // the same page at a fresh snapshot before advancing the cursor.
       let mut round = 0_u32;
-      let (page_cnt, last_key) = loop {
+      let (page_cnt, last_key, deleted_cnt) = loop {
         ensure_live(budget, abort)?;
         let ts = backend.tso().await?;
         let pair_li = cold_fut(|| {
@@ -223,21 +245,29 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
         })
         .await?;
         if pair_li.is_empty() {
-          return Ok(());
+          return Ok(removed);
         }
         let page_cnt = pair_li.len();
         let mut mutation_li = Vec::with_capacity(page_cnt);
         let mut last_key = Vec::new();
+        let mut primary = Vec::new();
         for (key, _) in pair_li {
-          last_key = key.clone();
-          mutation_li.push(MutationEntry::delete(&key));
+          last_key = key;
+          if include(&last_key)? {
+            primary = last_key.clone();
+            mutation_li.push(MutationEntry::delete(&last_key));
+          }
+        }
+        let deleted_cnt = mutation_li.len();
+        if mutation_li.is_empty() {
+          break (page_cnt, last_key, 0);
         }
         match cold_fut(|| {
-          commit_mutation_li_at(backend, ts, mutation_li, &last_key, budget, REQUEST_SOURCE)
+          commit_mutation_li_at(backend, ts, mutation_li, &primary, budget, REQUEST_SOURCE)
         })
         .await
         {
-          Ok(_) => break (page_cnt, last_key),
+          Ok(_) => break (page_cnt, last_key, deleted_cnt),
           Err(err) if is_cas_conflict(&err) && round + 1 < MAX_CAS_ROUND => {
             round = round.saturating_add(1);
             cold_fut(|| cas_backoff_wait(round, budget)).await?;
@@ -250,13 +280,71 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
           Err(err) => return Err(err.into()),
         }
       };
+      removed = removed.saturating_add(deleted_cnt);
       cursor = next_key(&last_key);
       if page_cnt < SCAN_PAGE_CNT as usize {
         break;
       }
       hio::yield_now().await;
     }
-    Ok(())
+    Ok(removed)
+  }
+
+  /// Inserts one row only when the key is still absent.
+  pub(crate) async fn put_absent(
+    &self,
+    target: UsageTarget,
+    key: &[u8],
+    value: &[u8],
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> Result<bool> {
+    let backend = self.client(target)?;
+    cold_fut(|| {
+      race(budget, abort, async {
+        for round in 0..MAX_CAS_ROUND {
+          ensure_live(budget, abort)?;
+          let start_ts = cold_fut(|| backend.tso()).await?;
+          let value_li = cold_fut(|| {
+            backend.get(GetReq {
+              key_li: vec![key.to_vec()],
+              ts: start_ts,
+              mode: ReadMode::Leader,
+              budget,
+              now: Instant::now(),
+              request_source: Some(REQUEST_SOURCE.into()),
+            })
+          })
+          .await?;
+          if value_li.first().is_some_and(Option::is_some) {
+            return Ok(false);
+          }
+          let mutation_li = vec![
+            MutationEntry::put(key, value).with_assertion(Assertion::NotExist),
+          ];
+          match cold_fut(|| {
+            commit_mutation_li_at(backend, start_ts, mutation_li, key, budget, REQUEST_SOURCE)
+          })
+          .await
+          {
+            Ok(_) => return Ok(true),
+            Err(err) if is_cas_conflict(&err) && round + 1 < MAX_CAS_ROUND => {
+              cold_fut(|| cas_backoff_wait(round.saturating_add(1), budget)).await?;
+            }
+            Err(err) if is_cas_conflict(&err) => {
+              return Err(Error::Conflict {
+                attempt: MAX_CAS_ROUND,
+              });
+            }
+            Err(err) => return Err(err.into()),
+          }
+        }
+        Err(Error::Conflict {
+          attempt: MAX_CAS_ROUND,
+        })
+      })
+    })
+    .await?
   }
 }
 
@@ -328,6 +416,87 @@ impl<B: KvClient> Snapshot<'_, B> {
       hio::yield_now().await;
     }
     Ok(())
+  }
+
+  /// Reads one bounded page starting at `cursor` and advances it when full.
+  pub(crate) async fn scan_page_from(
+    &self,
+    range: &KeyRange,
+    cursor: &mut Vec<u8>,
+  ) -> Result<(Vec<UsageRow>, bool)> {
+    ensure_live(self.budget, self.abort)?;
+    let (_, end) = range.to_kv_bounds();
+    if !end.is_empty() && cursor.as_slice() >= end.as_slice() {
+      return Ok((Vec::new(), false));
+    }
+    let Self {
+      backend,
+      ts,
+      target,
+      budget,
+      abort: _,
+    } = *self;
+    let begin = cursor.clone();
+    let pair_li = cold_fut(|| {
+      backend.scan(ScanReq {
+        begin,
+        end: end.clone(),
+        limit: SCAN_PAGE_CNT,
+        ts,
+        mode: ReadMode::Leader,
+        busy_threshold_ms: 0,
+        not_fill_cache: true,
+        request_source: REQUEST_SOURCE.into(),
+        budget,
+        now: Instant::now(),
+      })
+    })
+    .await?;
+    let more = pair_li.len() == SCAN_PAGE_CNT as usize;
+    let last_key = pair_li.last().map(|(key, _)| key.clone());
+    let mut row_li = Vec::with_capacity(pair_li.len());
+    for (key, value) in pair_li {
+      row_li.push(row_of(target, key, value)?);
+    }
+    if more && let Some(last_key) = last_key {
+      *cursor = next_key(&last_key);
+    }
+    Ok((row_li, more))
+  }
+
+  /// Reads the highest key of one range at this snapshot.
+  pub(crate) async fn scan_reverse_one(&self, range: &KeyRange) -> Result<Option<UsageRow>> {
+    ensure_live(self.budget, self.abort)?;
+    if range.is_empty() {
+      return Ok(None);
+    }
+    let (begin, end) = range.to_kv_bounds();
+    let Self {
+      backend,
+      ts,
+      target,
+      budget,
+      abort: _,
+    } = *self;
+    let pair_li = cold_fut(|| {
+      backend.scan_reverse(ScanReq {
+        begin,
+        end,
+        limit: 1,
+        ts,
+        mode: ReadMode::Leader,
+        busy_threshold_ms: 0,
+        not_fill_cache: true,
+        request_source: REQUEST_SOURCE.into(),
+        budget,
+        now: Instant::now(),
+      })
+    })
+    .await?;
+    let Some((key, value)) = pair_li.into_iter().next() else {
+      return Ok(None);
+    };
+    Ok(Some(row_of(target, key, value)?))
   }
 }
 
@@ -688,6 +857,18 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
   ) -> Result<usize> {
     let daily_end = end_bucket.saturating_mul(HOUR_MS) / DAY_MS;
     let target_li: Vec<UsageTarget> = target_li.into_iter().collect();
+    let mut ledger_cutoff_li = Vec::with_capacity(target_li.len());
+    for target in &target_li {
+      let cutoff = match target {
+        UsageTarget::Sys => 0,
+        UsageTarget::Engine(_) => {
+          let snapshot = self.snapshot(*target, budget, abort).await?;
+          let confirmed = snapshot.confirmed_hour_opt().await?.unwrap_or(0);
+          end_bucket.min(confirmed)
+        }
+      };
+      ledger_cutoff_li.push(cutoff);
+    }
     let org_li = self
       .active_org_li(begin_bucket, end_bucket, budget, abort)
       .await?;
@@ -699,7 +880,7 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
       if !seen.insert(org_id) {
         continue;
       }
-      for target in &target_li {
+      for (target, &ledger_cutoff) in target_li.iter().zip(&ledger_cutoff_li) {
         // Every row leads with the org, so one retention range per resolution
         // covers the whole expired window.
         let (hourly_table, daily_table) = match target {
@@ -710,6 +891,36 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
         let daily = org_retention_range(daily_table, org_id, daily_end);
         cold_fut(|| self.delete_bounded(*target, &hourly, budget, abort)).await?;
         cold_fut(|| self.delete_bounded(*target, &daily, budget, abort)).await?;
+        if matches!(target, UsageTarget::Engine(_)) && ledger_cutoff > 0 {
+          let storage_range = ledger_org_range(SYS_USAGE_STORAGE_HOURLY, org_id);
+          cold_fut(|| {
+            self.checkpoint_storage(
+              *target,
+              &storage_range,
+              ledger_cutoff,
+              budget,
+              abort,
+            )
+          })
+          .await?;
+          for table in [
+            SYS_USAGE_STORAGE_HOURLY,
+            SYS_USAGE_CPU_HOURLY,
+            SYS_USAGE_STORAGE_GAP,
+          ] {
+            let range = ledger_org_range(table, org_id);
+            cold_fut(|| {
+              self.delete_bounded_filtered(
+                *target,
+                &range,
+                |key| Ok(ledger_hour(key, table)? < ledger_cutoff),
+                budget,
+                abort,
+              )
+            })
+            .await?;
+          }
+        }
       }
       removed = removed.saturating_add(1);
     }
@@ -732,4 +943,27 @@ fn row_of(target: UsageTarget, key: Vec<u8>, value: Vec<u8>) -> Result<UsageRow>
     key: key_buf,
     value: value_buf,
   })
+}
+
+/// Half-open key range of every ledger row belonging to one org.
+fn ledger_org_range(table: i64, org_id: u64) -> KeyRange {
+  let mut prefix = prefix_with(table, ID_LEN);
+  prefix.extend_from_slice(&org_id.to_be_bytes());
+  KeyRange::prefix_range(&prefix)
+}
+
+/// Decodes the UTC hour embedded in one production ledger key.
+fn ledger_hour(key: &[u8], table: i64) -> Result<u64> {
+  if key.len() != PREFIX_LEN + TAIL_LEN {
+    return Err(Error::CorruptValue);
+  }
+  let offset = if table == SYS_USAGE_CPU_HOURLY {
+    PREFIX_LEN + TAIL_LEN - 2 * ID_LEN
+  } else {
+    PREFIX_LEN + TAIL_LEN - ID_LEN
+  };
+  let bytes = key.get(offset..offset + ID_LEN).ok_or(Error::CorruptValue)?;
+  Ok(u64::from_be_bytes(
+    bytes.try_into().map_err(|_| Error::CorruptValue)?,
+  ))
 }

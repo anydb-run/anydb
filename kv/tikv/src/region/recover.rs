@@ -4,6 +4,7 @@ use anydb_kv_proto::{errorpb, metapb};
 use anydb_tuple::decode_memcmp;
 
 use super::{LocalRegionCache, RegionMeta};
+use crate::error::{KvError, KvResult};
 
 /// What one region error recovered from the routing cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,9 +36,9 @@ pub fn recover_region_error(
   cache: &mut LocalRegionCache,
   meta: &RegionMeta,
   error: &errorpb::Error,
-) -> RegionRecovery {
+) -> KvResult<RegionRecovery> {
   if let Some(not_leader) = error.not_leader.as_ref() {
-    match not_leader.leader.as_ref().filter(|peer| peer.store_id != 0) {
+    return Ok(match not_leader.leader.as_ref().filter(|peer| peer.store_id != 0) {
       Some(leader) => {
         cache.set_leader(meta.id, leader);
         RegionRecovery::LeaderChanged
@@ -46,14 +47,26 @@ pub fn recover_region_error(
         cache.invalidate(meta.id);
         RegionRecovery::Invalidated
       }
-    }
+    });
   } else if let Some(epoch) = error.epoch_not_match.as_ref() {
     if epoch.current_region_li.is_empty() {
       cache.invalidate(meta.id);
-      return RegionRecovery::Invalidated;
+      return Ok(RegionRecovery::Invalidated);
     }
+    // Decode every boundary before touching the cache so one malformed bound
+    // rejects the whole response without inserting a partial route.
+    let bound_li = epoch
+      .current_region_li
+      .iter()
+      .map(|region| {
+        Ok((
+          decode_region_bound(&region.start_key)?,
+          decode_region_bound(&region.end_key)?,
+        ))
+      })
+      .collect::<KvResult<Vec<_>>>()?;
     let mut insert_li = Vec::with_capacity(epoch.current_region_li.len());
-    for region in &epoch.current_region_li {
+    for (region, (start_key, end_key)) in epoch.current_region_li.iter().zip(bound_li) {
       // Never route to a witness, learner, or zero-store replica: none serves
       // reads or writes. Preserve the peer role instead of flattening to voter.
       let leader = region
@@ -69,8 +82,6 @@ pub fn recover_region_error(
           })
         })
         .copied();
-      let start_key = decode_region_key(&region.start_key);
-      let end_key = decode_region_key(&region.end_key);
       if leader.is_none() {
         cache.invalidate_range(&start_key, &end_key);
         cache.invalidate(region.id);
@@ -83,20 +94,20 @@ pub fn recover_region_error(
     }
     if insert_li.is_empty() {
       cache.invalidate(meta.id);
-      return RegionRecovery::Invalidated;
+      return Ok(RegionRecovery::Invalidated);
     }
     cache.insert_li(insert_li);
-    RegionRecovery::EpochChanged
+    Ok(RegionRecovery::EpochChanged)
   } else if let Some(bucket) = error.bucket_version_not_match.as_ref() {
     let key_li = bucket
       .key_li
       .iter()
-      .map(|raw| decode_region_key(raw))
-      .collect();
+      .map(|raw| decode_region_bound(raw))
+      .collect::<KvResult<Vec<_>>>()?;
     cache.set_bucket(meta.id, bucket.version, key_li);
-    RegionRecovery::BucketChanged
+    Ok(RegionRecovery::BucketChanged)
   } else if error.data_is_not_ready.is_some() {
-    RegionRecovery::DataNotReady
+    Ok(RegionRecovery::DataNotReady)
   } else if error.server_is_busy.is_some()
     || error.max_timestamp_not_synced.is_some()
     || error.read_index_not_ready.is_some()
@@ -105,7 +116,7 @@ pub fn recover_region_error(
     // Store-side backpressure and readiness signals prove nothing about the
     // region mapping. Evicting the healthy route would force a PD refresh on
     // every overloaded reply and multiply load during a busy period.
-    RegionRecovery::Overloaded
+    Ok(RegionRecovery::Overloaded)
   } else if error.region_not_found.is_some()
     || error.key_not_in_region.is_some()
     || error.store_not_match.is_some()
@@ -115,9 +126,9 @@ pub fn recover_region_error(
     // These errors prove the cached store/peer mapping is stale; keeping the
     // entry would route the retry to the same wrong replica forever.
     cache.invalidate(meta.id);
-    RegionRecovery::Invalidated
+    Ok(RegionRecovery::Invalidated)
   } else {
-    RegionRecovery::Unrecovered
+    Ok(RegionRecovery::Unrecovered)
   }
 }
 
@@ -128,16 +139,19 @@ pub(super) fn epoch_older(next: &metapb::RegionEpoch, current: &metapb::RegionEp
     || (next.version == current.version && next.conf_ver < current.conf_ver)
 }
 
-/// Decodes one keyspace response key, tolerating plain physical keys.
+/// Decodes one region or bucket bound, requiring a whole memcmp-encoded key.
 ///
-/// An empty slice stays empty, and a memcomparable frame is only trusted when
-/// it consumes the whole input; otherwise the raw bytes are a plain key.
-pub(super) fn decode_region_key(raw: &[u8]) -> Vec<u8> {
+/// An empty bound is the unbounded end of the last region. Anything else must
+/// be one complete memcmp group: a partial or plain key would silently shift
+/// the routing cache onto the wrong interval.
+pub(crate) fn decode_region_bound(raw: &[u8]) -> KvResult<Vec<u8>> {
   if raw.is_empty() {
-    return Vec::new();
+    return Ok(Vec::new());
   }
-  match decode_memcmp(raw) {
-    Ok((decoded, consumed)) if consumed == raw.len() => decoded,
-    _ => raw.to_vec(),
+  let (decoded, consumed) =
+    decode_memcmp(raw).map_err(|_| KvError::RegionError("malformed region bound key"))?;
+  if consumed != raw.len() {
+    return Err(KvError::RegionError("trailing bytes in region bound key"));
   }
+  Ok(decoded)
 }

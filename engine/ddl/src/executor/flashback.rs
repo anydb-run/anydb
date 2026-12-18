@@ -3,12 +3,15 @@
 use core::{cmp::Ordering, mem::take};
 use std::time::Instant;
 
-use anydb_base::{KeyspaceSlot, ScopeId, TimeoutBudget, TimeoutKind, Tso};
-use anydb_catalog::{TableMeta, obj_key};
+use anydb_base::{KeyRange, KeyspaceSlot, LeaseOwnerId, ScopeId, TimeoutBudget, TimeoutKind, Tso};
+use anydb_catalog::{
+  Catalog, TableLockAcquire, TableLockHolderId, TableLockScope, TableMeta, autoid_table_end,
+  autoid_table_prefix, obj_key,
+};
 use anydb_cdc::{SafePointLease, SafePointRegistration};
 use anydb_kv::{GcBound, GcPd, GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
-use anydb_store::row_scope_range;
+use anydb_store::{row_scope_range, ssi_scope_range};
 use hio::maybe_yield;
 use hio_sync::AbortToken;
 use log::warn;
@@ -26,12 +29,17 @@ use crate::{
 const FLASHBACK_BARRIER_TTL_SEC: i64 = 600;
 /// Age at which a running flashback renews its GC barrier.
 const FLASHBACK_BARRIER_RENEW_SEC: u64 = 300;
+/// Access-exclusive table-lock rank that fences concurrent DML and DDL.
+const FLASHBACK_TABLE_LOCK_MODE: u8 = 7;
+/// Holder identifier of the single flashback table-lock owner.
+const FLASHBACK_TABLE_LOCK_HOLDER: u64 = 0;
 
 impl<B: KvClient> DdlExecutor<B> {
   /// Restores one shared (Mode A) table with a bounded transactional diff.
   ///
-  /// A unique per-call PD GC barrier pins the transaction safe point at
-  /// `target_ts`, and the state is re-read to prove the barrier took effect
+  /// An exclusive durable table lock fences concurrent DML while the diff
+  /// runs, and a unique per-call PD GC barrier pins the transaction safe point
+  /// at `target_ts`; the state is re-read to prove the barrier took effect
   /// before any history is touched. The descriptor row is locked in every
   /// batch, so a concurrent DDL conflicts instead of tearing the restored
   /// schema. Mutations commit in bounded batches instead of one unbounded
@@ -46,15 +54,49 @@ impl<B: KvClient> DdlExecutor<B> {
     let DdlCall { budget, abort } = call;
     validate_table(meta)?;
     super::validate_column_li(meta)?;
-    let scope = meta.scope_id.ok_or(Error::FlashbackRejected(
+    meta.scope_id.ok_or(Error::FlashbackRejected(
       "shared flashback requires a Mode A table",
     ))?;
-    let current_ts = self.backend().tso().await?;
     if target_ts == 0 {
       return Err(Error::FlashbackRejected(
         "target timestamp must be non-zero",
       ));
     }
+    // Acquire the table lock before reading the current snapshot, so every
+    // write committed under the lock is either observed by the diff or
+    // rejected until the restore finishes.
+    let lock = SharedTableLock::acquire(self.backend().clone(), meta, budget, abort).await?;
+    let result = self
+      .run_shared_flashback(pd, meta, target_ts, budget, abort)
+      .await;
+    // Release with an unbounded budget so a cancelled statement cannot leave
+    // the durable lock behind.
+    let release_result = lock.release(TimeoutBudget::empty()).await;
+    match (result, release_result) {
+      (Ok(outcome), Ok(())) => Ok(outcome),
+      (Ok(_), Err(err)) => Err(err),
+      (Err(err), release_result) => {
+        if let Err(release_err) = release_result {
+          warn!("flashback table lock release failed: {release_err}");
+        }
+        Err(err)
+      }
+    }
+  }
+
+  /// Runs the barrier and diff while the shared table lock is held.
+  async fn run_shared_flashback<P: GcPd>(
+    &self,
+    pd: &P,
+    meta: &TableMeta,
+    target_ts: u64,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> Result<FlashbackOutcome> {
+    let scope = meta.scope_id.ok_or(Error::FlashbackRejected(
+      "shared flashback requires a Mode A table",
+    ))?;
+    let current_ts = self.backend().tso().await?;
     if target_ts >= current_ts {
       return Err(Error::FlashbackRejected(
         "target timestamp is not in the past",
@@ -185,6 +227,11 @@ impl<B: KvClient> DdlExecutor<B> {
     let mut writer = DiffWriter::new(self.backend(), current_ts, budget, obj, meta.table_version);
     let mut range_li = vec![row_scope_range(meta.phys_table_id, Some(scope))];
     range_li.extend(index_range_li(meta, scope)?);
+    range_li.push(ssi_scope_range(meta.phys_table_id, Some(scope)));
+    range_li.push(KeyRange::new(
+      autoid_table_prefix(meta.org_id.get(), meta.db_id.get(), meta.table_id.get()),
+      autoid_table_end(meta.org_id.get(), meta.db_id.get(), meta.table_id.get()),
+    ));
     let mut applied_n = 0;
     let mut deleted_n = 0;
     for range in &range_li {
@@ -328,6 +375,64 @@ impl<B: KvClient> DdlExecutor<B> {
         })
         .await?,
     )
+  }
+}
+
+/// Exclusive durable table lock held for one shared flashback.
+struct SharedTableLock<B: KvClient> {
+  catalog: Catalog<B>,
+  scope: TableLockScope,
+  holder: TableLockHolderId,
+}
+
+impl<B: KvClient> SharedTableLock<B> {
+  /// Acquires the access-exclusive table lock, waiting out conflicting DML.
+  async fn acquire(
+    backend: B,
+    meta: &TableMeta,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> Result<Self> {
+    let catalog = Catalog::new(backend)?;
+    let scope = TableLockScope {
+      org_id: meta.org_id.get(),
+      db_id: meta.db_id.get(),
+      table_id: meta.table_id.get(),
+    };
+    let holder = TableLockHolderId {
+      holder_id: FLASHBACK_TABLE_LOCK_HOLDER,
+      owner_id: LeaseOwnerId::generate()?,
+    };
+    loop {
+      if abort.is_aborted() {
+        return Err(Error::Timeout(TimeoutKind::Statement));
+      }
+      if let Some(kind) = budget.expired_kind(Instant::now()) {
+        return Err(Error::Timeout(kind));
+      }
+      match catalog
+        .acquire_table_lock(scope, holder, FLASHBACK_TABLE_LOCK_MODE, budget)
+        .await?
+      {
+        TableLockAcquire::Acquired => {
+          return Ok(Self {
+            catalog,
+            scope,
+            holder,
+          });
+        }
+        TableLockAcquire::Conflict => maybe_yield().await,
+      }
+    }
+  }
+
+  /// Releases the table lock and its guard row.
+  async fn release(self, budget: TimeoutBudget) -> Result<()> {
+    self
+      .catalog
+      .release_table_lock(self.scope, self.holder, FLASHBACK_TABLE_LOCK_MODE, budget)
+      .await?;
+    Ok(())
   }
 }
 

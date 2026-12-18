@@ -2,10 +2,11 @@
 
 use std::time::Instant;
 
-use anydb_base::{ColId, OwnedDatum, SqlType, TimeoutKind};
+use anydb_base::{ColId, OwnedDatum, SqlType, TimeoutBudget, TimeoutKind};
 use anydb_catalog::{IndexMeta, TableMeta};
-use anydb_index::{KvHnsw, KvHnswIndex, NodeWrite, VectorMetric};
-use anydb_kv::{GcPd, KvClient, ReadMode, ScanReq};
+use anydb_index::{Handle, KvHnsw, KvHnswIndex, NodeWrite, VectorMetric};
+use anydb_kv::{GcPd, GetReq, KvClient, ReadMode, ScanReq};
+use anydb_store::TableStore;
 use hio::maybe_yield;
 
 use super::{
@@ -43,11 +44,13 @@ impl<B: KvClient + Clone> DdlExecutor<B> {
       abort,
       pd,
     } = run;
+    // Every page reads the same snapshot timestamp; the optional barrier pins
+    // history there until the build finishes.
+    let read_ts = self.backend().tso().await?;
     let mut barrier = match pd {
       Some(pd) => {
-        let start_ts = self.backend().tso().await?;
-        let nonce = self.next_task_id(start_ts, budget).await?;
-        Some(BackfillBarrier::arm(pd, self.backend().keyspace(), start_ts, nonce).await?)
+        let nonce = self.next_task_id(read_ts, budget).await?;
+        Some(BackfillBarrier::arm(pd, self.backend().keyspace(), read_ts, nonce).await?)
       }
       None => None,
     };
@@ -92,7 +95,6 @@ impl<B: KvClient + Clone> DdlExecutor<B> {
           if let Some(kind) = budget.expired_kind(Instant::now()) {
             return Err(Error::Timeout(kind));
           }
-          let ts = self.backend().tso().await?;
           let used = effective;
           let pair_li = self
             .backend()
@@ -100,7 +102,7 @@ impl<B: KvClient + Clone> DdlExecutor<B> {
               begin: cursor.clone(),
               end: task_end.clone(),
               limit: used,
-              ts,
+              ts: read_ts,
               mode: ReadMode::Leader,
               busy_threshold_ms: super::BACKFILL_BUSY_THRESHOLD_MS,
               not_fill_cache: true,
@@ -130,6 +132,11 @@ impl<B: KvClient + Clone> DdlExecutor<B> {
             let handle = store.decode_row_handle(key)?;
             row_li.push((handle, vector));
           }
+          // Drop rows updated or deleted after the snapshot so a stale vector
+          // never overwrites a concurrent DML write or resurrects a deleted row.
+          let row_li = self
+            .current_hnsw_row_li(store, col_id, row_li, budget)
+            .await?;
           let mut node_li = Vec::with_capacity(row_li.len());
           for (handle, vector) in row_li {
             // The bind writes the persisted mapping pair, so the graph node is
@@ -211,6 +218,51 @@ impl<B: KvClient + Clone> DdlExecutor<B> {
       (Ok(_), Err(err)) => Err(err),
       (Err(err), _) => Err(err),
     }
+  }
+
+  /// Keeps snapshot rows whose current main-table row still carries the vector.
+  ///
+  /// The current rows are read at a fresh snapshot before the graph write, so
+  /// a concurrent update or delete observed there is removed from the batch.
+  async fn current_hnsw_row_li(
+    &self,
+    store: &TableStore,
+    col_id: ColId,
+    row_li: Vec<(Handle, Vec<f32>)>,
+    budget: TimeoutBudget,
+  ) -> Result<Vec<(Handle, Vec<f32>)>> {
+    if row_li.is_empty() {
+      return Ok(row_li);
+    }
+    let ts = self.backend().tso().await?;
+    let key_li: Vec<Vec<u8>> = row_li
+      .iter()
+      .map(|(handle, _)| store.row_key(handle))
+      .collect();
+    let raw_li = self
+      .backend()
+      .get(GetReq {
+        key_li,
+        ts,
+        mode: ReadMode::Leader,
+        budget,
+        now: Instant::now(),
+        request_source: Some(crate::INTERNAL_DDL_SOURCE),
+      })
+      .await?;
+    let mut keep_li = Vec::with_capacity(row_li.len());
+    for ((handle, vector), raw) in row_li.into_iter().zip(raw_li) {
+      let Some(raw) = raw else {
+        continue;
+      };
+      let value_li = store.decode_projected(&raw, &[col_id])?;
+      if let Some(OwnedDatum::Vector(current)) = value_li.into_iter().next()
+        && current == vector
+      {
+        keep_li.push((handle, vector));
+      }
+    }
+    Ok(keep_li)
   }
 }
 

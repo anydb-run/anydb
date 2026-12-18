@@ -83,7 +83,7 @@ fn recover_overload_preserves_route_but_stale_topology_evicts() {
   ];
   for error in &overload_li {
     assert_eq!(
-      recover_region_error(&mut cache, &meta, error),
+      recover_region_error(&mut cache, &meta, error).expect("overload recovery"),
       RegionRecovery::Overloaded
     );
     assert!(
@@ -102,7 +102,7 @@ fn recover_overload_preserves_route_but_stale_topology_evicts() {
     ..RegionError::default()
   };
   assert_eq!(
-    recover_region_error(&mut cache, &meta, &stale),
+    recover_region_error(&mut cache, &meta, &stale).expect("stale recovery"),
     RegionRecovery::Invalidated
   );
   assert!(cache.by_id(1).is_none());
@@ -125,7 +125,7 @@ fn recover_overload_preserves_route_but_stale_topology_evicts() {
     ..RegionError::default()
   };
   assert_eq!(
-    recover_region_error(&mut fresh, &fresh_meta, &moved),
+    recover_region_error(&mut fresh, &fresh_meta, &moved).expect("leader recovery"),
     RegionRecovery::LeaderChanged
   );
   let cached = fresh.by_id(1).expect("route still cached");

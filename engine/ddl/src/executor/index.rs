@@ -157,9 +157,6 @@ impl<B: KvClient> DdlExecutor<B> {
       {
         Ok(mut report) => {
           job.state = DdlJobState::Done;
-          for _ in 0..64 {
-            hio::yield_now().await;
-          }
           self.queue.archive(job, &lease, budget).await?;
           report.job_id = job.job_id;
           report.shard = shard;

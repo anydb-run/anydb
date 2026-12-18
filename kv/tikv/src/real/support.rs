@@ -8,7 +8,6 @@ use anydb_kv_proto::{
   coprocessor,
   metapb::{Peer, PeerRole},
 };
-use anydb_tuple::decode_memcmp;
 use hio::{Either, select, sync::AbortToken, time::sleep};
 
 use crate::{
@@ -250,19 +249,4 @@ pub(crate) fn copr_wire_range_li(start: Vec<u8>, end: Vec<u8>) -> Vec<coprocesso
   vec![coprocessor::KeyRange { start, end }]
 }
 
-/// Decodes one PD region bound, requiring a whole memcmp-encoded key.
-///
-/// An empty bound is the unbounded end of the last region. Anything else must
-/// be one complete memcmp group: a partial or plain key would silently shift
-/// the routing cache onto the wrong interval.
-pub(crate) fn decode_region_bound(raw: &[u8]) -> KvResult<Vec<u8>> {
-  if raw.is_empty() {
-    return Ok(Vec::new());
-  }
-  let (decoded, consumed) =
-    decode_memcmp(raw).map_err(|_| KvError::RegionError("malformed region bound key"))?;
-  if consumed != raw.len() {
-    return Err(KvError::RegionError("trailing bytes in region bound key"));
-  }
-  Ok(decoded)
-}
+pub(crate) use crate::region::decode_region_bound;

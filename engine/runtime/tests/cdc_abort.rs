@@ -17,6 +17,7 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 ///
 /// The background poller therefore keeps producing ready batches until the
 /// four-slot ring is full and it parks inside the send.
+#[derive(Clone)]
 struct EndlessSource;
 
 impl CdcSource for EndlessSource {
@@ -30,6 +31,7 @@ impl CdcSource for EndlessSource {
 }
 
 /// Feed source that yields one empty batch and then a terminal failure.
+#[derive(Clone)]
 struct FailAfterFirstSource {
   poll_cnt: Cell<usize>,
 }

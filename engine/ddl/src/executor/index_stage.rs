@@ -219,11 +219,6 @@ impl<B: KvClient> DdlExecutor<B> {
     self
       .write_table_cas_fenced(&mut stage.meta, lease, budget, abort)
       .await?;
-    // A recovery owner may take over between the first descriptor commit and
-    // the next stage.
-    for _ in 0..64 {
-      hio::yield_now().await;
-    }
     Ok(IndexBuildStage::resume(stage.meta, stage.index_id))
   }
 
@@ -336,11 +331,6 @@ where
     return Err(Error::InvalidTable("index build stage mismatch"));
   }
   set_index_state(&mut meta, stage.index_id, N::STATE)?;
-  // Let a recovery owner observe the previous persisted stage before this
-  // transition commits.
-  for _ in 0..64 {
-    hio::yield_now().await;
-  }
   executor
     .write_table_cas_fenced(&mut meta, lease, budget, abort)
     .await?;

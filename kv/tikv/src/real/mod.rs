@@ -641,7 +641,12 @@ impl TiKvClient {
     if let Some(incompatible) = error.incompatible_request.as_ref() {
       return KvError::incompatible(incompatible);
     }
-    match recover_region_error(&mut self.transport.cache().borrow_mut(), meta, error) {
+    let recovery = match recover_region_error(&mut self.transport.cache().borrow_mut(), meta, error)
+    {
+      Ok(recovery) => recovery,
+      Err(error) => return error,
+    };
+    match recovery {
       RegionRecovery::DataNotReady => KvError::DataNotReady,
       // Overload rejection keeps the route intact and is not a topology
       // failure, so outer regroup loops must not replay it as a stale region.

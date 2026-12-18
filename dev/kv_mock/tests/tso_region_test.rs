@@ -109,7 +109,7 @@ fn not_leader_updates_the_cache_without_pd() -> TestResult {
       ..Default::default()
     };
     assert_eq!(
-      recover_region_error(&mut cache, &meta, &error),
+      recover_region_error(&mut cache, &meta, &error).expect("leader recovery"),
       RegionRecovery::LeaderChanged
     );
     let Some(next) = cache.find(&key) else {
@@ -164,7 +164,7 @@ fn epoch_not_match_inserts_current_region_inline() -> TestResult {
       ..Default::default()
     };
     assert_eq!(
-      recover_region_error(&mut cache, &meta, &error),
+      recover_region_error(&mut cache, &meta, &error).expect("epoch recovery"),
       RegionRecovery::EpochChanged
     );
     let Some(next) = cache.find(&codec.pack_key(b"a")) else {
@@ -199,7 +199,7 @@ fn bucket_version_not_match_updates_boundary_and_split() -> TestResult {
       ..Default::default()
     };
     assert_eq!(
-      recover_region_error(&mut cache, &meta, &error),
+      recover_region_error(&mut cache, &meta, &error).expect("bucket recovery"),
       RegionRecovery::BucketChanged
     );
     let Some(next) = cache.by_id(meta.id) else {

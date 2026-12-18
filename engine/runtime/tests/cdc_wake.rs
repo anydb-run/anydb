@@ -12,6 +12,7 @@ use hio::{Runtime, sync::Notify, time::timeout};
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 /// Feed source that produces one empty batch only after its gate is released.
+#[derive(Clone)]
 struct GateSource {
   gate: Rc<Notify>,
   released: Cell<bool>,
@@ -31,6 +32,7 @@ impl CdcSource for GateSource {
 }
 
 /// Feed source that returns one idle batch and then parks forever.
+#[derive(Clone)]
 struct IdleSource {
   first: Cell<bool>,
 }

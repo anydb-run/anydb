@@ -389,11 +389,6 @@ impl<B: KvClient> DdlExecutor<B> {
       })?;
       job.state = DdlJobState::Running;
       self.queue.submit(&job, &lease, budget).await?;
-      // Let a recovery scan observe the durable job before the first
-      // descriptor commit.
-      for _ in 0..64 {
-        hio::yield_now().await;
-      }
       match self
         .run_index_job(
           IndexBuild {
@@ -413,10 +408,6 @@ impl<B: KvClient> DdlExecutor<B> {
       {
         Ok(mut report) => {
           job.state = DdlJobState::Done;
-          // Expose the published-but-unarchived state to a recovery worker.
-          for _ in 0..64 {
-            hio::yield_now().await;
-          }
           self.queue.archive(&job, &lease, budget).await?;
           report.job_id = job.job_id;
           report.shard = shard;

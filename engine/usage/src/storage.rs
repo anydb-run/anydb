@@ -2,7 +2,7 @@
 //! UTC hour. Both components are additive across writers and partial flushes.
 use core::mem::swap;
 
-use anydb_base::{KeyRange, TimeoutBudget, UserId};
+use anydb_base::{KeyBound, KeyRange, TimeoutBudget, UserId};
 use anydb_kv::KvClient;
 use anydb_tuple::{ID_LEN, KeyBuf, PREFIX_LEN};
 use hio_sync::AbortToken;
@@ -14,7 +14,7 @@ use zerocopy::{
 use crate::{
   Error, HOUR_MS, Result, TiKvUsageStore, UsagePeriod, UsageRow, UsageTarget,
   cancel::{cold_fut, race},
-  key::{SYS_USAGE_STORAGE_GAP, SYS_USAGE_STORAGE_HOURLY},
+  key::{SYS_USAGE_STORAGE_GAP, SYS_USAGE_STORAGE_HOURLY, prefix_with},
   owner::{TAIL_LEN, UsageOwner, Window, append, validate_row},
   rollup::DEFAULT_USAGE_CAP,
   tikv::Snapshot,
@@ -75,6 +75,65 @@ pub(crate) fn merge(row: &UsageRow, existing: Option<&[u8]>) -> Result<KeyBuf> {
     .unwrap_or_default();
   let merged = base.add(delta.net.get(), delta.weighted.get())?;
   Ok(KeyBuf::from_slice(merged.as_bytes()))
+}
+
+/// Confirmed opening storage balance checkpoint per holder and UTC hour.
+const SYS_USAGE_STORAGE_CHECKPOINT: i64 = 201;
+const _: () = assert!(
+  SYS_USAGE_STORAGE_CHECKPOINT >= anydb_catalog::ZONE_USAGE_BEGIN
+    && SYS_USAGE_STORAGE_CHECKPOINT < anydb_catalog::ZONE_USAGE_END
+);
+/// Encoded owner prefix width inside a storage ledger key: org, engine, db, user.
+const OWNER_BYTES_LEN: usize = TAIL_LEN - ID_LEN;
+
+fn owner_bytes_of(owner: UsageOwner) -> [u8; OWNER_BYTES_LEN] {
+  let mut out = [0_u8; OWNER_BYTES_LEN];
+  out[..ID_LEN].copy_from_slice(&owner.org_id.get().to_be_bytes());
+  out[ID_LEN] = owner.engine as u8;
+  out[ID_LEN + 1..ID_LEN + 1 + ID_LEN]
+    .copy_from_slice(&owner.db_id.get().to_be_bytes());
+  out[ID_LEN + 1 + ID_LEN..]
+    .copy_from_slice(&owner.user_id.map_or(0, UserId::get).to_be_bytes());
+  out
+}
+
+fn row_owner_bytes(key: &[u8]) -> Result<&[u8]> {
+  key
+    .get(PREFIX_LEN..PREFIX_LEN + OWNER_BYTES_LEN)
+    .ok_or(Error::CorruptValue)
+}
+
+fn checkpoint_key(owner_bytes: &[u8], hour: u64) -> Result<KeyBuf> {
+  if owner_bytes.len() != OWNER_BYTES_LEN {
+    return Err(Error::CorruptValue);
+  }
+  let mut key = prefix_with(SYS_USAGE_STORAGE_CHECKPOINT, TAIL_LEN);
+  key.extend_from_slice(owner_bytes);
+  key.extend_from_slice(&hour.to_be_bytes());
+  Ok(key)
+}
+
+fn checkpoint_range(owner_bytes: &[u8], begin_hour: u64, end_hour: u64) -> Result<KeyRange> {
+  Ok(KeyRange::with_bound(
+    KeyBound::Included(checkpoint_key(owner_bytes, begin_hour)?.to_vec()),
+    KeyBound::Excluded(checkpoint_key(owner_bytes, end_hour)?.to_vec()),
+  ))
+}
+
+fn decode_checkpoint(value: &[u8]) -> Result<u64> {
+  Ok(u64::from_be_bytes(
+    value.try_into().map_err(|_| Error::CorruptValue)?,
+  ))
+}
+
+enum PendingCheckpoint {
+  Active {
+    owner: KeyBuf,
+    base_hour: u64,
+    opening: u64,
+    delta: i128,
+  },
+  Done,
 }
 
 /// Billing holder and encoded logical bytes of one object state.

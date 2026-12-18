@@ -227,6 +227,7 @@ fn batch_never_splits_a_transaction_that_fits() -> TestResult {
 }
 
 /// Source that always reports a zero resolved watermark and no rows.
+#[derive(Clone)]
 struct EmptySource;
 
 impl CdcSource for EmptySource {
@@ -257,6 +258,7 @@ fn a_zero_first_frame_is_not_a_resolved_ts_regression() -> TestResult {
 }
 
 /// Source that sends the active list first and region resolutions afterwards.
+#[derive(Clone)]
 struct LateRegionResolvedSource {
   keyspace: anydb_kv::KeyspaceCodec,
   poll_cnt: Cell<u8>,
@@ -421,6 +423,7 @@ fn from_txn_source_reads_only_the_low_txn_source_byte() {
 }
 
 /// Source that omits the wire `OldValue`, forcing the point-lookup fallback.
+#[derive(Clone)]
 struct ColdSource {
   keyspace: anydb_kv::KeyspaceCodec,
   read_cnt: Rc<Cell<usize>>,

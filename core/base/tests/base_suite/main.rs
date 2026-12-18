@@ -34,6 +34,7 @@ mod lru_traverse_test;
 mod multi_engine_test;
 mod numeric_edge_test;
 mod numeric_test;
+mod r9k17b_numeric_f64_rounding_test;
 mod r4d1b_lru_touch_test;
 mod r5v4_key_layout_test;
 mod rate_test;

@@ -254,47 +254,36 @@ impl CdcChangeBatch {
 
 /// Ordered change pipeline for one API v2 keyspace.
 pub struct CdcPipeline<S> {
-  client: CdcClient<S>,
+  client_li: Vec<CdcClient<S>>,
   keyspace: KeyspaceCodec,
   slot: KeyspaceSlot,
   filter_loop: bool,
   batch_max: usize,
   spill_li: VecDeque<CdcChange>,
   key_range_li: Vec<CdcKeyRange>,
+  client_resolved_li: Vec<Tso>,
+  round_event_li: Vec<CdcEvent>,
+  round_done_cnt: usize,
   source_resolved_ts: Tso,
   emitted_ts: Tso,
   abort: AbortSource,
 }
 
 impl<S: CdcSource> CdcPipeline<S> {
-  /// Subscribes `source` to `keyspace`.
-  pub fn new(source: S, keyspace: KeyspaceCodec, cfg: PipelineCfg) -> Self {
-    let batch_max = cfg.batch_max.max(1);
-    let client = match (cfg.key_range_li.first(), cfg.key_range_li.last()) {
-      (Some(first), Some(last)) => CdcClient::subscribe_range(
-        source,
-        keyspace.clone(),
-        cfg.start_ts.get(),
-        cfg.filter_loop,
-        cfg.old_value,
-        (&first.0, &last.1),
-      ),
-      _ => CdcClient::subscribe(
-        source,
-        keyspace.clone(),
-        cfg.start_ts.get(),
-        cfg.filter_loop,
-        cfg.old_value,
-      ),
-    };
+  /// Builds one pipeline around already constructed per-range clients.
+  fn from_clients(client_li: Vec<CdcClient<S>>, keyspace: KeyspaceCodec, cfg: PipelineCfg) -> Self {
+    let client_resolved_li = vec![cfg.start_ts; client_li.len()];
     Self {
-      client,
+      client_li,
       keyspace,
       slot: cfg.slot,
       filter_loop: cfg.filter_loop,
-      batch_max,
+      batch_max: cfg.batch_max.max(1),
       spill_li: VecDeque::new(),
       key_range_li: cfg.key_range_li,
+      client_resolved_li,
+      round_event_li: Vec::new(),
+      round_done_cnt: 0,
       source_resolved_ts: cfg.start_ts,
       emitted_ts: cfg.start_ts,
       abort: AbortSource::new(),
@@ -329,10 +318,15 @@ impl<S: CdcSource> CdcPipeline<S> {
     self.emitted_ts
   }
 
-  /// Last commit timestamp delivered by the underlying client.
+  /// Last commit timestamp delivered by the underlying clients.
   #[inline]
-  pub const fn checkpoint_ts(&self) -> Tso {
-    Tso::new(self.client.checkpoint_ts())
+  pub fn checkpoint_ts(&self) -> Tso {
+    self
+      .client_li
+      .iter()
+      .map(|client| Tso::new(client.checkpoint_ts()))
+      .min()
+      .unwrap_or(self.emitted_ts)
   }
 
   /// Number of changes waiting in the ordered spill buffer.
@@ -360,7 +354,53 @@ impl<S: CdcSource> CdcPipeline<S> {
   /// Number of cached old-value fallback entries.
   #[inline]
   pub fn old_value_cache_len(&self) -> usize {
-    self.client.old_value_cache().len()
+    self
+      .client_li
+      .iter()
+      .map(|client| client.old_value_cache().len())
+      .sum()
+  }
+
+  /// Subscribes `source` to `keyspace`.
+  pub fn new(source: S, keyspace: KeyspaceCodec, cfg: PipelineCfg) -> Self
+  where
+    S: Clone,
+  {
+    let client_li = if cfg.key_range_li.is_empty() {
+      vec![CdcClient::subscribe(
+        source,
+        keyspace.clone(),
+        cfg.start_ts.get(),
+        cfg.filter_loop,
+        cfg.old_value,
+      )]
+    } else if cfg.key_range_li.len() == 1 {
+      let (start, end) = &cfg.key_range_li[0];
+      vec![CdcClient::subscribe_range(
+        source,
+        keyspace.clone(),
+        cfg.start_ts.get(),
+        cfg.filter_loop,
+        cfg.old_value,
+        (start, end),
+      )]
+    } else {
+      cfg
+        .key_range_li
+        .iter()
+        .map(|(start, end)| {
+          CdcClient::subscribe_range(
+            source.clone(),
+            keyspace.clone(),
+            cfg.start_ts.get(),
+            cfg.filter_loop,
+            cfg.old_value,
+            (start, end),
+          )
+        })
+        .collect()
+    };
+    Self::from_clients(client_li, keyspace, cfg)
   }
 
   /// Cancellation token handed to a replication sink.
@@ -410,27 +450,40 @@ impl<S: CdcSource> CdcPipeline<S> {
       return Err(Error::Aborted);
     }
     let abort = self.abort.token();
-    let inner = select(self.client.poll(), abort.aborted());
-    let mut raw = match external {
-      Some(external) => match select(inner, external.aborted()).await {
-        Either::Left(Either::Left(result)) => result?,
-        Either::Left(Either::Right(())) | Either::Right(()) => {
-          return Err(Error::Aborted);
-        }
-      },
-      None => match inner.await {
-        Either::Left(result) => result?,
-        Either::Right(()) => return Err(Error::Aborted),
-      },
-    };
+    let client_cnt = self.client_li.len();
+    // Poll every per-range client to the same round before releasing any
+    // change, so a cancellation mid-round keeps already polled events in
+    // `round_event_li` instead of advancing a single range ahead of the rest.
+    while self.round_done_cnt < client_cnt {
+      let idx = self.round_done_cnt;
+      let inner = select(self.client_li[idx].poll(), abort.aborted());
+      let batch = match external {
+        Some(external) => match select(inner, external.aborted()).await {
+          Either::Left(Either::Left(result)) => result?,
+          Either::Left(Either::Right(())) | Either::Right(()) => {
+            return Err(Error::Aborted);
+          }
+        },
+        None => match inner.await {
+          Either::Left(result) => result?,
+          Either::Right(()) => return Err(Error::Aborted),
+        },
+      };
+      self.client_resolved_li[idx] =
+        self.client_resolved_li[idx].max(Tso::new(batch.resolved_ts));
+      self.round_event_li.extend(batch.event_li);
+      self.round_done_cnt = idx + 1;
+    }
+    let mut event_li = std::mem::take(&mut self.round_event_li);
+    self.round_done_cnt = 0;
     // Drop the coordination tables that share the source range with the
     // metadata prefix before they can reach ordering or invalidation logic.
     if !self.key_range_li.is_empty() {
-      raw.event_li.retain(|event| self.accepts(&event.key));
+      event_li.retain(|event| self.accepts(&event.key));
     }
     // Reject the whole frame before consuming it: a change below the emitted
     // watermark would break monotonicity.
-    for event in &raw.event_li {
+    for event in &event_li {
       if event.commit_ts < self.emitted_ts.get() {
         return Err(Error::ResolvedTsRegressed {
           prev: self.emitted_ts.get(),
@@ -441,22 +494,26 @@ impl<S: CdcSource> CdcPipeline<S> {
     // A frame is always accepted, so the declared spill capacity can never
     // reject it. A transaction above `batch_max` is streamed in slices by
     // [`Self::plan_batch`], which keeps memory bounded by one source frame.
-    // Zero means the frame carried no watermark hint, not a regression.
-    if raw.resolved_ts != 0 {
-      self.source_resolved_ts = self.source_resolved_ts.max(Tso::new(raw.resolved_ts));
-    }
+    // A multi-range round can only advance to the slowest client's watermark.
+    let resolved_ts = self
+      .client_resolved_li
+      .iter()
+      .copied()
+      .min()
+      .unwrap_or(self.source_resolved_ts);
+    self.source_resolved_ts = self.source_resolved_ts.max(resolved_ts);
     // Reorder each transaction by physical key in place. Metadata rows sort
     // before their versioned sub-rows, so no slice can expose a sub-row before
     // its container metadata arrives and slicing a large transaction needs no
     // value buffering downstream. The reorder stays bounded by this frame.
     cpu::checkpoint()?;
-    raw.event_li.sort_by(|left, right| {
+    event_li.sort_by(|left, right| {
       (left.commit_ts, left.start_ts)
         .cmp(&(right.commit_ts, right.start_ts))
         .then_with(|| left.key.cmp(&right.key))
     });
     cpu::checkpoint()?;
-    for event in raw.event_li {
+    for event in event_li {
       let change = change_of(event);
       if self.filter_loop && change.origin.is_replica() {
         continue;
@@ -669,7 +726,31 @@ impl CdcPipeline<GrpcCdcSource> {
     if let Some(slot) = client.slot() {
       cfg.slot = slot;
     }
-    Self::new(client.cdc_source(), keyspace, cfg)
+    let client_li = if cfg.key_range_li.is_empty() {
+      vec![CdcClient::subscribe(
+        client.cdc_source(),
+        keyspace.clone(),
+        cfg.start_ts.get(),
+        cfg.filter_loop,
+        cfg.old_value,
+      )]
+    } else {
+      cfg
+        .key_range_li
+        .iter()
+        .map(|(start, end)| {
+          CdcClient::subscribe_range(
+            client.cdc_source(),
+            keyspace.clone(),
+            cfg.start_ts.get(),
+            cfg.filter_loop,
+            cfg.old_value,
+            (start, end),
+          )
+        })
+        .collect()
+    };
+    Self::from_clients(client_li, keyspace, cfg)
   }
 }
 

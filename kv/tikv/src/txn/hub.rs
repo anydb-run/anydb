@@ -6,7 +6,7 @@
 //! empty, so the core holds no timer and wakes for no heartbeat at all.
 
 use std::{
-  cell::RefCell,
+  cell::{Cell, RefCell},
   rc::Rc,
   time::{Duration, Instant},
 };
@@ -19,7 +19,7 @@ use ihash::{HashMap, HashMapExt};
 
 use crate::{
   backend::{HeartbeatReq, KvClient},
-  error::KvError,
+  error::{KvError, KvResult},
 };
 
 /// Consecutive transient failures a heartbeat tolerates before it stops.
@@ -54,48 +54,59 @@ pub struct TxnHeartbeatHub<C: KvClient + Clone + 'static> {
   entry_map: Rc<RefCell<HashMap<u64, HubEntry>>>,
   pending: Rc<RefCell<Vec<PendingLease>>>,
   notify: Rc<Notify>,
+  driver_started: Cell<bool>,
   client: C,
 }
 
 impl<C: KvClient + Clone + 'static> TxnHeartbeatHub<C> {
-  /// Creates one hub and spawns its driver on the OLTP scheduling group.
+  /// Creates one hub; its driver starts on the first registration.
   pub fn spawn(client: C) -> Rc<Self> {
+    Rc::new(Self {
+      entry_map: Rc::new(RefCell::new(HashMap::new())),
+      pending: Rc::new(RefCell::new(Vec::new())),
+      notify: Rc::new(Notify::new()),
+      driver_started: Cell::new(false),
+      client,
+    })
+  }
+
+  /// Spawns the driver task on the OLTP scheduling group once.
+  ///
+  /// The driver owns the scheduler, so a failed spawn drops it and leaves the
+  /// hub unstarted for the next registration to retry. Outside an entered
+  /// executor the spawn fails instead of silently yielding a dead hub.
+  fn ensure_driver(&self) -> KvResult<()> {
+    if self.driver_started.get() {
+      return Ok(());
+    }
     let scheduler = TicklessScheduler::new();
     let handle = scheduler.handle();
-    let entry_map = Rc::new(RefCell::new(HashMap::new()));
-    let pending = Rc::new(RefCell::new(Vec::new()));
-    let notify = Rc::new(Notify::new());
-    let driver_map = Rc::clone(&entry_map);
-    let driver_pending = Rc::clone(&pending);
-    let driver_notify = Rc::clone(&notify);
-    let driver_handle = handle.clone();
-    let driver_client = client.clone();
-    if try_spawn_local_in(OLTP_GROUP, async move {
+    let driver_map = Rc::clone(&self.entry_map);
+    let driver_pending = Rc::clone(&self.pending);
+    let driver_notify = Rc::clone(&self.notify);
+    let driver_client = self.client.clone();
+    try_spawn_local_in(OLTP_GROUP, async move {
       drive(
         driver_client,
         scheduler,
         driver_map,
-        driver_handle,
+        handle,
         driver_pending,
         driver_notify,
       )
       .await;
     })
-    .is_err()
-    {
-      // A core without a running executor still returns a usable hub; the
-      // first registration retries the spawn through the same entry point.
-    }
-    Rc::new(Self {
-      entry_map,
-      pending,
-      notify,
-      client,
-    })
+    .map_err(|_| KvError::RegionError("heartbeat driver task failed to spawn"))?;
+    self.driver_started.set(true);
+    Ok(())
   }
 
   /// Registers one transaction primary and arms its first renewal.
-  pub fn register(&self, lease: HeartbeatLease) {
+  ///
+  /// Returns an error when no executor is entered to run the shared driver;
+  /// the lease is not recorded in that case, so the caller may retry.
+  pub fn register(&self, lease: HeartbeatLease) -> KvResult<()> {
+    self.ensure_driver()?;
     let HeartbeatLease {
       primary_cell,
       start_ts,
@@ -121,12 +132,13 @@ impl<C: KvClient + Clone + 'static> TxnHeartbeatHub<C> {
     if replaced {
       // A duplicate registration supersedes the queued deadline; the extra
       // heap entry is skipped because the transaction is already registered.
-      return;
+      return Ok(());
     }
     // Arming a timer needs the executor that owns the wheel, so the caller
     // hands the deadline to the driver instead of scheduling it here.
     self.pending.borrow_mut().push((start_ts, period));
     self.notify.notify_one();
+    Ok(())
   }
 
   /// Removes one transaction lease, leaving no timer when it was the last one.

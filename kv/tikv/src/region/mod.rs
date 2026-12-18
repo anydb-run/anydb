@@ -19,8 +19,10 @@ use ihash::{HashMap, HashMapExt};
 mod recover;
 
 pub use recover::{RegionRecovery, recover_region_error};
-use recover::{decode_region_key, epoch_older};
+pub(crate) use recover::decode_region_bound;
+use recover::epoch_older;
 
+use crate::error::KvResult;
 use crate::txn::ReadMode;
 
 /// Key/value pairs of one bucket split.
@@ -66,15 +68,15 @@ impl BucketMeta {
   ///
   /// PD encodes every boundary with MemComparable order, so each key is
   /// decoded back into a plain physical key.
-  pub fn from_pd(bucket: &metapb::Buckets) -> Self {
-    Self {
+  pub fn from_pd(bucket: &metapb::Buckets) -> KvResult<Self> {
+    Ok(Self {
       version: bucket.version,
       key_li: bucket
         .key_li
         .iter()
-        .map(|raw| decode_region_key(raw))
-        .collect(),
-    }
+        .map(|raw| decode_region_bound(raw))
+        .collect::<KvResult<Vec<_>>>()?,
+    })
   }
 
   /// Splits `[start, end)` at the bucket boundaries, clamped to the region.

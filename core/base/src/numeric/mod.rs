@@ -11,7 +11,10 @@ mod small;
 use core::{cmp::Ordering, fmt};
 
 use arith::{special_add, special_mul, special_sub};
-use bigdecimal::{BigDecimal, RoundingMode, Signed, ToPrimitive, Zero, num_bigint::BigInt};
+use bigdecimal::{
+  BigDecimal, RoundingMode, Signed, ToPrimitive, Zero,
+  num_bigint::{BigInt, Sign},
+};
 pub use small::{CompactI128, CompactU128, MAX_SMALL_SCALE, SmallDecimal};
 use small::{
   POW10, VecTextSink, align_small, cmp_small, fmt_small_text, round_half_away, try_small_exact_div,
@@ -57,6 +60,98 @@ pub enum SqlDecimal {
   Small(SmallDecimal),
   /// Heap-backed arbitrary-precision decimal outside the [`Self::Small`] range.
   Big(Box<BigDecimal>),
+}
+
+/// Converts `unscaled * 10^(-scale)` to `f64` with a single correctly rounded
+/// step, avoiding the double rounding of float division.
+fn decimal_to_f64(unscaled: &BigInt, scale: i64) -> f64 {
+  let sign = unscaled.sign();
+  if sign == Sign::NoSign {
+    return 0.0;
+  }
+  let sign_bits = if sign == Sign::Minus { 1u64 << 63 } else { 0 };
+  let mut numer = unscaled.abs();
+  let mut denom = BigInt::from(1u8);
+  if scale > 0 {
+    let Ok(exp) = u32::try_from(scale) else {
+      return f64::from_bits(sign_bits);
+    };
+    denom = ten_pow(exp);
+  } else if scale < 0 {
+    let Ok(exp) = u32::try_from(scale.unsigned_abs()) else {
+      return f64::from_bits(sign_bits | 0x7ff0_0000_0000_0000);
+    };
+    numer *= ten_pow(exp);
+  }
+
+  let exponent = floor_log2_ratio(&numer, &denom);
+  if exponent > 1023 {
+    return f64::from_bits(sign_bits | 0x7ff0_0000_0000_0000);
+  }
+  if exponent < -1075 {
+    return f64::from_bits(sign_bits);
+  }
+
+  let quantum = (exponent - 52).max(-1074);
+  let mut mantissa = if quantum >= 0 {
+    round_div_even(&numer, &(denom << (quantum as usize)))
+  } else {
+    round_div_even(&(numer << ((-quantum) as usize)), &denom)
+  };
+
+  let bits = if exponent < -1022 {
+    // Subnormal values share the fixed 2^-1074 quantum.
+    mantissa
+  } else {
+    let mut exp = exponent;
+    if mantissa == 1u64 << 53 {
+      mantissa >>= 1;
+      exp += 1;
+    }
+    if exp > 1023 {
+      return f64::from_bits(sign_bits | 0x7ff0_0000_0000_0000);
+    }
+    let exp_field = (exp + 1023) as u64;
+    (exp_field << 52) | (mantissa & ((1u64 << 52) - 1))
+  };
+  f64::from_bits(sign_bits | bits)
+}
+
+fn ten_pow(exp: u32) -> BigInt {
+  if let Ok(idx) = usize::try_from(exp)
+    && let Some(&value) = POW10.get(idx)
+  {
+    return BigInt::from(value);
+  }
+  BigInt::from(10u8).pow(exp)
+}
+
+fn floor_log2_ratio(numer: &BigInt, denom: &BigInt) -> i64 {
+  let mut exp = numer.bits() as i64 - denom.bits() as i64;
+  let ge = if exp >= 0 {
+    numer >= &(denom << (exp as usize))
+  } else {
+    &(numer << ((-exp) as usize)) >= denom
+  };
+  if !ge {
+    exp -= 1;
+  }
+  exp
+}
+
+fn round_div_even(numer: &BigInt, denom: &BigInt) -> u64 {
+  let quotient = numer / denom;
+  let remainder = numer % denom;
+  let mut rounded = quotient
+    .to_u64()
+    .expect("scaled f64 mantissa fits in u64");
+  let twice = remainder << 1u8;
+  match twice.cmp(denom) {
+    Ordering::Greater => rounded += 1,
+    Ordering::Equal if rounded & 1 == 1 => rounded += 1,
+    _ => {}
+  }
+  rounded
 }
 
 impl SqlDecimal {
@@ -239,16 +334,16 @@ impl SqlDecimal {
         let coef = small.coef();
         let scale = small.scale();
         if scale == 0 {
+          // Integer to float conversion is already correctly rounded.
           Some(coef as f64)
-        } else if let Ok(s) = usize::try_from(scale)
-          && let Some(&div) = POW10.get(s)
-        {
-          Some((coef as f64) / (div as f64))
         } else {
-          self.to_big_decimal().and_then(|d| d.to_f64())
+          Some(decimal_to_f64(&BigInt::from(coef), i64::from(scale)))
         }
       }
-      Self::Big(value) => value.to_f64(),
+      Self::Big(value) => {
+        let (unscaled, scale) = value.as_bigint_and_exponent();
+        Some(decimal_to_f64(&unscaled, scale))
+      }
       Self::NaN => Some(f64::NAN),
       Self::Infinity => Some(f64::INFINITY),
       Self::NegInfinity => Some(f64::NEG_INFINITY),

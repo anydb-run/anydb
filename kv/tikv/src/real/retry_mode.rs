@@ -313,7 +313,10 @@ where
             ));
           }
           let is_split = error.epoch_not_match.is_some() || error.key_not_in_region.is_some();
-          let recovery = recover_region_error(&mut cache.borrow_mut(), &meta_now, &error);
+          let recovery = match recover_region_error(&mut cache.borrow_mut(), &meta_now, &error) {
+            Ok(recovery) => recovery,
+            Err(error) => return Err(RetryFailure::new(RetryClass::Fatal, error)),
+          };
           if recovery == RegionRecovery::Overloaded {
             // The cached route is still valid: retry the same region without
             // evicting it or paying a PD refresh.
