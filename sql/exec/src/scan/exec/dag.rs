@@ -88,11 +88,6 @@ impl<B: KvClient> TiKvDagExec<B> {
     self
   }
 
-  /// Keeps the builder slot for TiKV coprocessor caching; disabled until a client `CoprCache` is wired.
-  pub const fn with_cop_cache(self, _enabled: bool) -> Self {
-    self
-  }
-
   /// Sets the TiKV read routing mode forwarded in [`CoprOpt`].
   pub const fn with_read_mode(mut self, mode: ReadMode) -> Self {
     self.read_mode = mode;
