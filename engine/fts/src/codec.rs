@@ -5,8 +5,6 @@
 //! therefore never has to guess how a row was produced and can reject an
 //! unknown encoding instead of mis-decoding it.
 
-use std::io::Cursor;
-
 use anydb_fts_core::TsVector;
 use anydb_index::Handle;
 use roaring::RoaringBitmap;
@@ -109,99 +107,34 @@ pub fn doc_len(vector: &TsVector) -> u32 {
   })
 }
 
-/// Live and dead document offsets carried by one delta row.
+/// Delta value byte marking a live posting.
+pub const DELTA_INSERT: u8 = 0x01;
+/// Delta value byte marking a tombstoned posting.
+pub const DELTA_DELETE: u8 = 0x00;
+
+/// Encodes one delta row value.
 ///
-/// A delta row belongs to exactly one `(generation, lexeme, shard)`, so the
-/// key already names those coordinates and the value holds only the two offset
-/// bitmaps that row contributes.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct DeltaChunk {
-  /// Document offsets inserted by this delta.
-  pub live: RoaringBitmap,
-  /// Document offsets tombstoned by this delta.
-  pub dead: RoaringBitmap,
+/// The generation, lexeme, shard and shard-local offset already live in the
+/// delta key, so the value carries only the single operation byte.
+pub fn encode_delta(op: i8) -> Vec<u8> {
+  vec![if op == DELTA_LIVE {
+    DELTA_INSERT
+  } else {
+    DELTA_DELETE
+  }]
 }
 
-impl DeltaChunk {
-  /// Records one live or dead document offset.
-  ///
-  /// The opposite set is cleared so a re-inserted direct document number is
-  /// not shadowed by its earlier tombstone in the same generation.
-  pub fn record(&mut self, op: i8, offset: u32) {
-    if op == DELTA_LIVE {
-      self.dead.remove(offset);
-      self.live.insert(offset);
-    } else {
-      self.live.remove(offset);
-      self.dead.insert(offset);
-    }
+/// Decodes one delta row value into whether it inserts a live posting.
+///
+/// The value must be exactly one known operation byte; a missing, trailing or
+/// unknown byte is rejected instead of being guessed.
+pub fn decode_delta(raw: &[u8]) -> Result<bool> {
+  match raw {
+    [DELTA_INSERT] => Ok(true),
+    [DELTA_DELETE] => Ok(false),
+    [_] => Err(Error::CorruptRow("delta operation")),
+    _ => Err(Error::CorruptRow("delta value length")),
   }
-
-  /// Overlays the delta onto one shard bitmap; a tombstone always wins.
-  pub fn apply(&self, bitmap: &mut RoaringBitmap) {
-    *bitmap |= &self.live;
-    *bitmap -= &self.dead;
-  }
-
-  /// Merges a newer generation of the same key into this one.
-  ///
-  /// A newer live offset resurrects an older tombstone and a newer tombstone
-  /// kills an older live offset, so a delete followed by a re-insert of the
-  /// same direct document number resolves to the newest operation.
-  pub fn merge(&mut self, newer: &Self) {
-    self.live |= &newer.live;
-    self.live -= &newer.dead;
-    self.dead |= &newer.dead;
-    self.dead -= &newer.live;
-  }
-
-  /// Encodes `version | u32_le(live_len) | live | dead`.
-  pub fn encode(&self) -> Result<Vec<u8>> {
-    let live_len = u32::try_from(self.live.serialized_size())
-      .map_err(|_| Error::CorruptRow("delta live length"))?;
-    let mut out = Vec::with_capacity(5 + self.live.serialized_size() + self.dead.serialized_size());
-    out.push(ROW_VERSION);
-    out.extend_from_slice(&live_len.to_le_bytes());
-    self.live.serialize_into(&mut out)?;
-    self.dead.serialize_into(&mut out)?;
-    Ok(out)
-  }
-
-  /// Decodes one delta value.
-  ///
-  /// The live bitmap carries its own byte length, so an out-of-range length and
-  /// a trailing byte after the dead bitmap are both rejected instead of being
-  /// silently truncated.
-  pub fn decode(raw: &[u8]) -> Result<Self> {
-    let (&version, rest) = raw.split_first().ok_or(Error::CorruptRow("delta value"))?;
-    if version != ROW_VERSION {
-      return Err(Error::CorruptRow("delta value version"));
-    }
-    let len_raw: [u8; 4] = rest
-      .get(..4)
-      .and_then(|slice| slice.try_into().ok())
-      .ok_or(Error::CorruptRow("delta live length"))?;
-    let live_len = usize::try_from(u32::from_le_bytes(len_raw))
-      .map_err(|_| Error::CorruptRow("delta live length"))?;
-    let body = rest.get(4..).ok_or(Error::CorruptRow("delta body"))?;
-    let (live_raw, dead_raw) = body
-      .split_at_checked(live_len)
-      .ok_or(Error::CorruptRow("delta live length"))?;
-    Ok(Self {
-      live: decode_bitmap(live_raw, "delta live bitmap")?,
-      dead: decode_bitmap(dead_raw, "delta dead bitmap")?,
-    })
-  }
-}
-
-/// Decodes one bitmap that must consume its slice exactly.
-fn decode_bitmap(raw: &[u8], row: &'static str) -> Result<RoaringBitmap> {
-  let mut cursor = Cursor::new(raw);
-  let bitmap = RoaringBitmap::deserialize_from(&mut cursor)?;
-  if cursor.position() != raw.len() as u64 {
-    return Err(Error::CorruptRow(row));
-  }
-  Ok(bitmap)
 }
 
 /// Splits one versioned value into its codec tag and payload.

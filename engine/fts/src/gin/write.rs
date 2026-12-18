@@ -16,13 +16,13 @@ use roaring::RoaringBitmap;
 
 use super::{
   ShardedGin,
-  scan::{DeltaMap, merge_map_delta},
+  scan::{DeltaMap, DeltaOverlay, merge_map_delta},
 };
 use crate::{
   KvPair,
   codec::{
-    DeltaChunk, decode_chunk, decode_doc, decode_vector, doc_len, encode_chunk, encode_doc,
-    encode_vector,
+    decode_chunk, decode_delta, decode_doc, decode_vector, doc_len, encode_chunk, encode_delta,
+    encode_doc, encode_vector,
   },
   error::{Error, Result},
   key::{
@@ -73,7 +73,7 @@ struct DeltaGroup {
   /// Shard owning every document of the group.
   chunk: u64,
   /// Merged live and dead offsets.
-  delta: DeltaChunk,
+  delta: DeltaOverlay,
 }
 
 /// Generation stamped by one caller timestamp millisecond.
@@ -465,9 +465,7 @@ fn stage_delta(
   let chunk = doc_id >> CHUNK_BITS;
   let offset = (doc_id & CHUNK_MASK) as u32;
   let key = gin.key.delta_key(generation, lexeme, chunk, offset)?;
-  let mut delta = DeltaChunk::default();
-  delta.record(op, offset);
-  write_li.push((key, delta.encode()?));
+  write_li.push((key, encode_delta(op)));
   Ok(())
 }
 
@@ -488,13 +486,13 @@ fn group_page(
 ) -> Result<Vec<DeltaGroup>> {
   let mut merged: DeltaMap = BTreeMap::new();
   for (raw_key, raw_value) in page {
-    let (row_generation, escaped, chunk, _) = key.parse_delta(raw_key)?;
+    let (row_generation, escaped, chunk, offset) = key.parse_delta(raw_key)?;
     if row_generation >= current_gen {
       *pending_cnt += 1;
       continue;
     }
-    let delta = DeltaChunk::decode(raw_value)?;
-    merge_map_delta(&mut merged, escaped, chunk, delta);
+    let live = decode_delta(raw_value)?;
+    merge_map_delta(&mut merged, escaped, chunk, offset, live);
     merged_key_li.push(raw_key.clone());
   }
   let mut out = Vec::new();

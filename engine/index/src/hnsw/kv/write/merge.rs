@@ -260,14 +260,14 @@ impl<B: KvClient> KvHnswIndex<B> {
         MutationEntry::put(&self.meta_key(), &config.encode()?).with_assertion(Assertion::NotExist),
       );
     }
-    // `current` is `None` only when this batch merged no live vector at all, so
-    // there is no live node to publish. Every entry migration that a batch of
-    // live pending nodes can repair sets `current` to the first such node above,
-    // and `cleanup_set` only holds nodes already tombstoned in this snapshot, so
-    // a tombstoned node can never be `current`. A separate fallback over the
-    // batch would therefore only re-pick a node `current` already names, which
-    // is why it was removed instead of being kept behind an unreachable guard.
-    let next_entry = current;
+    // `current` being `None` only means this batch added no live entry. The
+    // graph may still hold live vectors whose entry was cleaned in this batch,
+    // so the state row must not be cleared while any live vector remains; a
+    // paged scan recovers one, and only an empty graph persists `None`.
+    let next_entry = match current {
+      Some(entry) => Some(entry),
+      None => self.entry_fallback(config, ctx).await?,
+    };
     let next_state = HnswState {
       entry: next_entry.map(|(entry, _)| entry),
       top_level: next_entry.map_or(0, |(_, top)| top),

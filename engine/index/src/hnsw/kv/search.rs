@@ -3,22 +3,20 @@
 use core::cmp::Reverse;
 use std::{collections::BinaryHeap, rc::Rc};
 
-use anydb_base::TimeoutBudget;
+use anydb_base::{TimeoutBudget, next_key, strinc};
 use anydb_kv::KvClient;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
-use super::{KvHnswIndex, NodeData, ReadCtx};
+use super::{KvHnswIndex, NodeData, ReadCtx, SCAN_PAGE};
 use crate::{
   error::{Error, Result},
   hnsw::{
-    codec::HnswConfig,
+    codec::{HnswConfig, KvHnsw, VECTOR_TAG},
     graph::level_of,
     metric::{Candidate, ord_distance, validate_vector},
   },
 };
 
-/// Bound on nodes visited while recovering a live entry through tombstones.
-const ENTRY_FALLBACK_CAP: usize = 256;
 /// Bound on nodes visited by the bounded search fallback.
 const SEARCH_FALLBACK_CAP: usize = 1_024;
 
@@ -83,15 +81,22 @@ impl<B: KvClient> KvHnswIndex<B> {
     // A partially merged graph may yield fewer live neighbours than the
     // caller asked for; a bounded walk from the live entry recovers them
     // without materializing the whole vector stream.
+    let mut seen: HashSet<u64> = out.iter().map(|(id, _)| *id).collect();
     if out.len() < k
       && let Some(entry) = start
     {
       let fallback = self.fallback_at(query, entry, k, ctx).await?;
-      let mut seen: HashSet<u64> = out.iter().map(|(id, _)| *id).collect();
       for (id, dist) in fallback {
         if seen.insert(id) {
           out.push((id, dist));
         }
+      }
+    }
+    // Unflushed nodes live only in the pending-merge queue, so the scan is
+    // merged into the result to make a fresh insert searchable immediately.
+    for (id, dist) in self.pending_live_at(query, config, ctx).await? {
+      if seen.insert(id) {
+        out.push((id, dist));
       }
     }
     out.sort_by(|left, right| ord_distance(left.1).total_cmp(&ord_distance(right.1)));
@@ -326,7 +331,6 @@ impl<B: KvClient> KvHnswIndex<B> {
     config: HnswConfig,
     ctx: ReadCtx<'_>,
   ) -> Result<Option<(u64, usize)>> {
-    let merge_path = reference.is_none();
     let entry_level = level_of(entry, config.m, config.max_level);
     let top = top_level.min(config.max_level).max(entry_level);
     let data = self
@@ -393,38 +397,46 @@ impl<B: KvClient> KvHnswIndex<B> {
         }
       }
     }
-    if best.is_none() && merge_path {
-      return self.entry_fallback(entry, config, ctx).await;
+    if best.is_none() {
+      return self.entry_fallback(config, ctx).await;
     }
     Ok(best.map(|(neighbor, level, _)| (neighbor, level)))
   }
 
-  /// Recovers a live entry reachable through tombstoned nodes.
+  /// Recovers a live entry by paging over persisted vector rows.
   ///
-  /// Tombstoned nodes keep their adjacency rows until the merge cleanup
-  /// deletes them, so a bounded breadth-first walk can reach a live node two
-  /// or more hops away. The highest live level wins, then the smallest
-  /// identifier, mirroring the direct-neighbor choice.
-  async fn entry_fallback(
+  /// Tombstoned rows may linger until a merge cleans them, so each page is
+  /// validated against the snapshot before accepting a candidate. The highest
+  /// live level wins, then the smallest identifier, mirroring the direct
+  /// neighbour choice. Paging bounds memory instead of dropping the entry once
+  /// a fixed number of tombstones has been visited.
+  pub(super) async fn entry_fallback(
     &self,
-    entry: u64,
     config: HnswConfig,
     ctx: ReadCtx<'_>,
   ) -> Result<Option<(u64, usize)>> {
-    let mut visited: HashSet<u64> = HashSet::new();
-    visited.insert(entry);
-    let mut frontier = vec![entry];
-    let mut visited_n = 0_usize;
-    while !frontier.is_empty() && visited_n < ENTRY_FALLBACK_CAP {
-      let data_li = self.load_node_li(0, &frontier, ctx).await?;
-      let mut next = Vec::new();
-      let mut best: Option<(u64, usize)> = None;
-      for node in frontier.drain(..) {
-        visited_n += 1;
-        let Some(data) = data_li.get(&node) else {
-          continue;
-        };
-        if !data.tombstone && usable_vector(data.vector.as_deref(), config.dim) {
+    let prefix = self.tag_key(VECTOR_TAG);
+    let end = strinc(&prefix).unwrap_or_default();
+    let mut cursor = prefix.clone();
+    loop {
+      let pair_li = self
+        .scan_page(cursor.clone(), end.clone(), SCAN_PAGE, ctx)
+        .await?;
+      let exhausted = pair_li.len() < SCAN_PAGE as usize;
+      if !pair_li.is_empty() {
+        let mut node_li = Vec::with_capacity(pair_li.len());
+        for (key, _) in &pair_li {
+          node_li.push(KvHnsw::node_of(&prefix, key)?);
+        }
+        let data_li = self.load_node_li(0, &node_li, ctx).await?;
+        let mut best: Option<(u64, usize)> = None;
+        for node in node_li {
+          let Some(data) = data_li.get(&node) else {
+            continue;
+          };
+          if data.tombstone || !usable_vector(data.vector.as_deref(), config.dim) {
+            continue;
+          }
           let level = level_of(node, config.m, config.max_level);
           let replace = match best {
             None => true,
@@ -436,24 +448,65 @@ impl<B: KvClient> KvHnswIndex<B> {
             best = Some((node, level));
           }
         }
-        let Some(neighbor_li) = &data.neighbor_li else {
-          continue;
-        };
-        for neighbor in neighbor_li.iter() {
-          if visited_n + next.len() >= ENTRY_FALLBACK_CAP {
-            break;
-          }
-          if visited.insert(*neighbor) {
-            next.push(*neighbor);
-          }
+        if let Some(best) = best {
+          return Ok(Some(best));
         }
       }
-      if let Some(best) = best {
-        return Ok(Some(best));
+      if exhausted {
+        return Ok(None);
       }
-      frontier = next;
+      let Some(last) = pair_li.last().map(|(key, _)| key.clone()) else {
+        return Ok(None);
+      };
+      let next = next_key(&last);
+      if next <= cursor {
+        return Ok(None);
+      }
+      cursor = next;
     }
-    Ok(None)
+  }
+
+  /// Loads live vectors still queued for merge and scores them against `query`.
+  ///
+  /// Pending nodes are not linked into the graph yet, so scanning the queue is
+  /// what makes a freshly persisted insert immediately searchable.
+  async fn pending_live_at(
+    &self,
+    query: &[f32],
+    config: HnswConfig,
+    ctx: ReadCtx<'_>,
+  ) -> Result<Vec<(u64, f64)>> {
+    let prefix = self.delta_prefix();
+    let raw_li = self.scan_prefix(&prefix, u32::MAX, ctx).await?;
+    if raw_li.is_empty() {
+      return Ok(Vec::new());
+    }
+    let mut node_li = Vec::with_capacity(raw_li.len());
+    let mut seen: HashSet<u64> = HashSet::with_capacity(raw_li.len());
+    for (key, _) in &raw_li {
+      let node = KvHnsw::node_of(&prefix, key)?;
+      if seen.insert(node) {
+        node_li.push(node);
+      }
+    }
+    let data_li = self.load_node_li(0, &node_li, ctx).await?;
+    let mut out = Vec::with_capacity(node_li.len());
+    for node in node_li {
+      let Some(data) = data_li.get(&node) else {
+        continue;
+      };
+      if data.tombstone {
+        continue;
+      }
+      let Some(vector) = data.vector.as_deref() else {
+        continue;
+      };
+      if !usable_vector(Some(vector), config.dim) {
+        continue;
+      }
+      out.push((node, self.metric.distance(query, vector)));
+    }
+    Ok(out)
   }
 }
 

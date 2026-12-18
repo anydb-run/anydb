@@ -8,8 +8,7 @@ use std::{
 
 use anydb_base::{IndexId, TimeoutBudget};
 use anydb_fts::{
-  Error as GinError, KvPair,
-  codec::DeltaChunk,
+  KvPair,
   gin::{GinConfig, GinStore, ShardedGin, TiKvGinStore},
 };
 use anydb_fts_core::TsQuery;
@@ -393,32 +392,6 @@ fn delete_and_insert_share_the_tso_generation() -> Result<(), TestError> {
     Ok::<(), TestError>(())
   })?;
   Ok(())
-}
-
-#[test]
-fn delta_chunk_rejects_out_of_range_length_and_trailing_bytes() {
-  let mut delta = DeltaChunk::default();
-  delta.record(1, 7);
-  let raw = delta.encode().expect("encode delta");
-  let mut trailing = raw.clone();
-  trailing.push(0);
-  assert!(
-    matches!(
-      DeltaChunk::decode(&trailing),
-      Err(GinError::CorruptRow("delta dead bitmap"))
-    ),
-    "a trailing byte after the dead bitmap must be rejected"
-  );
-  let mut over = raw;
-  let live_len = u32::try_from(over.len() - 4).expect("value body length");
-  over[1..5].copy_from_slice(&live_len.to_le_bytes());
-  assert!(
-    matches!(
-      DeltaChunk::decode(&over),
-      Err(GinError::CorruptRow("delta live length"))
-    ),
-    "a live length beyond the value body must be rejected"
-  );
 }
 
 #[test]
