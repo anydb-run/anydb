@@ -320,17 +320,9 @@ impl TableStore {
   ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     let index_range = self.index_range(index)?;
     let (index_start, index_stop) = index_range.to_kv_bounds();
-    let start = match range.0 {
-      Some(begin) if begin > index_start.as_slice() => begin.to_vec(),
-      _ => index_start,
-    };
-    let stop = match range.1 {
-      Some(end) if !index_stop.is_empty() && end < index_stop.as_slice() => end.to_vec(),
-      _ => index_stop,
-    };
-    if !stop.is_empty() && start >= stop {
+    let Some((start, stop)) = clamp_index_bounds(index_start, index_stop, range) else {
       return Ok(Vec::new());
-    }
+    };
     txn
       .scan_scoped(
         (self.meta.phys_table_id, self.meta.scope_id),
@@ -339,5 +331,87 @@ impl TableStore {
         reverse,
       )
       .await
+  }
+}
+
+/// Owned half-open key interval produced by one clamped scan.
+type OwnedScanBound = (Vec<u8>, Vec<u8>);
+
+/// Clamps a caller range to the index prefix bounds.
+///
+/// An empty `index_stop` is the wire convention for an unbounded upper edge,
+/// so the caller's own end bound must still apply. Returns `None` when the
+/// clamped half-open interval is empty.
+fn clamp_index_bounds(
+  index_start: Vec<u8>,
+  index_stop: Vec<u8>,
+  range: ScanBound<'_>,
+) -> Option<OwnedScanBound> {
+  let start = match range.0 {
+    Some(begin) if begin > index_start.as_slice() => begin.to_vec(),
+    _ => index_start,
+  };
+  let stop = match range.1 {
+    Some(end) if index_stop.is_empty() || end < index_stop.as_slice() => end.to_vec(),
+    _ => index_stop,
+  };
+  let empty = !stop.is_empty() && start >= stop;
+  (!empty).then_some((start, stop))
+}
+
+#[cfg(test)]
+mod r9k11a_test {
+  use super::clamp_index_bounds;
+
+  fn clamp(range: (Option<&[u8]>, Option<&[u8]>)) -> Option<super::OwnedScanBound> {
+    clamp_index_bounds(b"idx_a".to_vec(), b"idx_b".to_vec(), range)
+  }
+
+  #[test]
+  fn r9k11a_empty_index_stop_applies_caller_end() {
+    let bounds = clamp_index_bounds(b"idx_a".to_vec(), Vec::new(), (None, Some(b"idx_z")))
+      .expect("non-empty range");
+    assert_eq!(bounds, (b"idx_a".to_vec(), b"idx_z".to_vec()));
+
+    let bounds = clamp_index_bounds(
+      b"idx_a".to_vec(),
+      Vec::new(),
+      (Some(b"idx_b"), Some(b"idx_c")),
+    )
+    .expect("non-empty range");
+    assert_eq!(bounds, (b"idx_b".to_vec(), b"idx_c".to_vec()));
+  }
+
+  #[test]
+  fn r9k11a_empty_index_stop_without_end_stays_unbounded() {
+    let bounds = clamp_index_bounds(b"idx_a".to_vec(), Vec::new(), (None, None))
+      .expect("non-empty range");
+    assert_eq!(bounds, (b"idx_a".to_vec(), Vec::new()));
+  }
+
+  #[test]
+  fn r9k11a_index_stop_clamps_inner_end() {
+    assert_eq!(
+      clamp((Some(b"idx_a"), Some(b"idx_a1"))),
+      Some((b"idx_a".to_vec(), b"idx_a1".to_vec()))
+    );
+    assert_eq!(
+      clamp((Some(b"idx_a"), Some(b"idx_c"))),
+      Some((b"idx_a".to_vec(), b"idx_b".to_vec()))
+    );
+    assert_eq!(
+      clamp((Some(b"a"), Some(b"idx_z"))),
+      Some((b"idx_a".to_vec(), b"idx_b".to_vec()))
+    );
+  }
+
+  #[test]
+  fn r9k11a_empty_range_yields_none() {
+    assert_eq!(clamp((Some(b"idx_c"), Some(b"idx_b"))), None);
+    assert_eq!(clamp((Some(b"idx_b"), Some(b"idx_b"))), None);
+    assert_eq!(
+      clamp_index_bounds(b"idx_a".to_vec(), Vec::new(), (Some(b"idx_b"), Some(b"idx_b"))),
+      None
+    );
   }
 }
