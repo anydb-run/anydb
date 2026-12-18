@@ -3,6 +3,7 @@
 use core::mem::swap;
 
 use anydb_base::{KeyBound, KeyRange, TimeoutBudget, UserId};
+use anydb_catalog::{ZONE_USAGE_BEGIN, ZONE_USAGE_END};
 use anydb_kv::KvClient;
 use anydb_tuple::{ID_LEN, KeyBuf, PREFIX_LEN};
 use hio_sync::AbortToken;
@@ -80,8 +81,7 @@ pub(crate) fn merge(row: &UsageRow, existing: Option<&[u8]>) -> Result<KeyBuf> {
 /// Confirmed opening storage balance checkpoint per holder and UTC hour.
 const SYS_USAGE_STORAGE_CHECKPOINT: i64 = 201;
 const _: () = assert!(
-  SYS_USAGE_STORAGE_CHECKPOINT >= anydb_catalog::ZONE_USAGE_BEGIN
-    && SYS_USAGE_STORAGE_CHECKPOINT < anydb_catalog::ZONE_USAGE_END
+  SYS_USAGE_STORAGE_CHECKPOINT >= ZONE_USAGE_BEGIN && SYS_USAGE_STORAGE_CHECKPOINT < ZONE_USAGE_END
 );
 /// Encoded owner prefix width inside a storage ledger key: org, engine, db, user.
 const OWNER_BYTES_LEN: usize = TAIL_LEN - ID_LEN;
@@ -90,10 +90,8 @@ fn owner_bytes_of(owner: UsageOwner) -> [u8; OWNER_BYTES_LEN] {
   let mut out = [0_u8; OWNER_BYTES_LEN];
   out[..ID_LEN].copy_from_slice(&owner.org_id.get().to_be_bytes());
   out[ID_LEN] = owner.engine as u8;
-  out[ID_LEN + 1..ID_LEN + 1 + ID_LEN]
-    .copy_from_slice(&owner.db_id.get().to_be_bytes());
-  out[ID_LEN + 1 + ID_LEN..]
-    .copy_from_slice(&owner.user_id.map_or(0, UserId::get).to_be_bytes());
+  out[ID_LEN + 1..ID_LEN + 1 + ID_LEN].copy_from_slice(&owner.db_id.get().to_be_bytes());
+  out[ID_LEN + 1 + ID_LEN..].copy_from_slice(&owner.user_id.map_or(0, UserId::get).to_be_bytes());
   out
 }
 
@@ -541,6 +539,125 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
     .await?
   }
 
+  /// Persist confirmed opening balance checkpoints for every holder in `range`.
+  ///
+  /// The scan is page bounded and only touches rows older than `cutoff_hour`.
+  /// A checkpoint is written before its holder's expired ledger rows may be
+  /// deleted, and an already present checkpoint at `cutoff_hour` is kept.
+  pub(crate) async fn checkpoint_storage(
+    &self,
+    target: UsageTarget,
+    range: &KeyRange,
+    cutoff_hour: u64,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> Result<()> {
+    if cutoff_hour == 0 || range.is_empty() {
+      return Ok(());
+    }
+    cold_fut(|| {
+      race(budget, abort, async {
+        let snapshot = self.snapshot(target, budget, abort).await?;
+        let (mut cursor, _) = range.to_kv_bounds();
+        let mut seen: Option<KeyBuf> = None;
+        let mut pending: Option<PendingCheckpoint> = None;
+        loop {
+          let (row_li, more) = snapshot.scan_page_from(range, &mut cursor).await?;
+          if row_li.is_empty() {
+            break;
+          }
+          for row in row_li {
+            validate_row(&row, SYS_USAGE_STORAGE_HOURLY)?;
+            let owner = row_owner_bytes(&row.key)?;
+            if seen.as_ref().is_none_or(|prev| prev.as_slice() != owner) {
+              if let Some(finish) = pending.take() {
+                self
+                  .finish_checkpoint(target, finish, cutoff_hour, budget, abort)
+                  .await?;
+              }
+              seen = Some(KeyBuf::from_slice(owner));
+            }
+            let hour = row_hour(&row)?;
+            if hour >= cutoff_hour {
+              continue;
+            }
+            if pending.is_none() {
+              let latest = snapshot
+                .latest_checkpoint_from(owner, cutoff_hour.saturating_add(1))
+                .await?;
+              pending = Some(match latest {
+                Some((cp_hour, _)) if cp_hour == cutoff_hour => PendingCheckpoint::Done,
+                Some((cp_hour, opening)) => PendingCheckpoint::Active {
+                  owner: KeyBuf::from_slice(owner),
+                  base_hour: cp_hour,
+                  opening,
+                  delta: 0,
+                },
+                None => PendingCheckpoint::Active {
+                  owner: KeyBuf::from_slice(owner),
+                  base_hour: 0,
+                  opening: 0,
+                  delta: 0,
+                },
+              });
+            }
+            if let Some(PendingCheckpoint::Active {
+              base_hour, delta, ..
+            }) = pending.as_mut()
+              && hour >= *base_hour
+            {
+              let change = Change::decode(&row.value)?;
+              *delta = delta
+                .checked_add(change.net.get())
+                .ok_or(Error::CorruptValue)?;
+            }
+          }
+          if !more {
+            break;
+          }
+        }
+        if let Some(finish) = pending.take() {
+          self
+            .finish_checkpoint(target, finish, cutoff_hour, budget, abort)
+            .await?;
+        }
+        Ok(())
+      })
+    })
+    .await?
+  }
+
+  async fn finish_checkpoint(
+    &self,
+    target: UsageTarget,
+    pending: PendingCheckpoint,
+    cutoff_hour: u64,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> Result<()> {
+    let PendingCheckpoint::Active {
+      owner,
+      opening,
+      delta,
+      ..
+    } = pending
+    else {
+      return Ok(());
+    };
+    if delta == 0 {
+      return Ok(());
+    }
+    let byte = i128::from(opening)
+      .checked_add(delta)
+      .ok_or(Error::CorruptValue)?;
+    let byte = u64::try_from(byte).map_err(|_| Error::CorruptValue)?;
+    let key = checkpoint_key(owner.as_slice(), cutoff_hour)?;
+    self
+      .put_absent(target, key.as_slice(), &byte.to_be_bytes(), budget, abort)
+      .await?;
+    Ok(())
+  }
+
   /// Read all executors and holders using a single MVCC timestamp. Only
   /// storage needs pre-period rows, to reconstruct idle opening balances.
   ///
@@ -602,6 +719,34 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
 }
 
 impl<B: KvClient> Snapshot<'_, B> {
+  async fn latest_checkpoint_from(
+    &self,
+    owner_bytes: &[u8],
+    end_hour: u64,
+  ) -> Result<Option<(u64, u64)>> {
+    if end_hour == 0 {
+      return Ok(None);
+    }
+    let range = checkpoint_range(owner_bytes, 0, end_hour)?;
+    let Some(row) = self.scan_reverse_one(&range).await? else {
+      return Ok(None);
+    };
+    validate_row(&row, SYS_USAGE_STORAGE_CHECKPOINT)?;
+    let hour = row_hour(&row)?;
+    let opening = decode_checkpoint(&row.value)?;
+    Ok(Some((hour, opening)))
+  }
+
+  pub(crate) async fn latest_checkpoint(
+    &self,
+    owner: UsageOwner,
+    end_hour: u64,
+  ) -> Result<Option<(u64, u64)>> {
+    self
+      .latest_checkpoint_from(&owner_bytes_of(owner), end_hour)
+      .await
+  }
+
   async fn read_usage(
     &self,
     period: UsagePeriod,
@@ -615,58 +760,117 @@ impl<B: KvClient> Snapshot<'_, B> {
         Ok(())
       })
       .await?;
-    let gap_range = KeyRange::prefix_range(&owner.storage_gap_key(0)[..HOLDER_OFFSET]);
+    let gap_db_range = KeyRange::prefix_range(&owner.storage_gap_key(0)[..HOLDER_OFFSET]);
+    let (gap_db_begin, gap_db_end) = gap_db_range.to_kv_bounds();
+    let mut gap_next_begin = gap_db_begin;
     let mut gap_user = HashSet::<Option<UserId>>::default();
-    self
-      .scan(&gap_range, |row| {
-        validate_row(&row, SYS_USAGE_STORAGE_GAP)?;
-        let hour = row_hour(&row)?;
-        if hour >= period.end_hour {
-          return Ok(());
-        }
-        decode_gap(&row.value)?;
-        let raw = u64::from_be_bytes(
-          row.key[HOLDER_OFFSET..HOLDER_OFFSET + ID_LEN]
-            .try_into()
-            .map_err(|_| Error::CorruptValue)?,
-        );
-        let user = (raw != 0).then_some(UserId::new(raw));
-        gap_user.insert(user);
-        Ok(())
-      })
-      .await?;
-    let range = KeyRange::prefix_range(&owner.storage_key(0)[..HOLDER_OFFSET]);
-    // Holder-major order permits streaming one balance across page boundaries.
-    let mut current = None;
-    let mut save = |user, balance: Balance| -> Result<()> {
+    loop {
+      let seek_range = KeyRange::with_bound(
+        KeyBound::Included(gap_next_begin.clone()),
+        if gap_db_end.is_empty() {
+          KeyBound::Unbounded
+        } else {
+          KeyBound::Excluded(gap_db_end.clone())
+        },
+      );
+      let Some(row) = self.scan_forward_one(&seek_range).await? else {
+        break;
+      };
+      let raw = u64::from_be_bytes(
+        row
+          .key
+          .get(HOLDER_OFFSET..HOLDER_OFFSET + ID_LEN)
+          .ok_or(Error::CorruptValue)?
+          .try_into()
+          .map_err(|_| Error::CorruptValue)?,
+      );
+      let user = (raw != 0).then_some(UserId::new(raw));
+      let user_owner = UsageOwner {
+        user_id: user,
+        ..owner
+      };
+      let cp_hour = self
+        .latest_checkpoint(user_owner, period.end_hour.saturating_add(1))
+        .await?
+        .map_or(0, |(hour, _)| hour);
+      let gap_range = KeyRange::with_bound(
+        KeyBound::Included(user_owner.storage_gap_key(cp_hour).to_vec()),
+        KeyBound::Excluded(user_owner.storage_gap_key(period.end_hour).to_vec()),
+      );
+      self
+        .scan(&gap_range, |row| {
+          validate_row(&row, SYS_USAGE_STORAGE_GAP)?;
+          decode_gap(&row.value)?;
+          gap_user.insert(user);
+          Ok(())
+        })
+        .await?;
+      if raw == u64::MAX {
+        break;
+      }
+      let next_raw = raw + 1;
+      let next_owner = UsageOwner {
+        user_id: Some(UserId::new(next_raw)),
+        ..owner
+      };
+      gap_next_begin = next_owner.storage_gap_key(0).to_vec();
+    }
+    let db_range = KeyRange::prefix_range(&owner.storage_key(0)[..HOLDER_OFFSET]);
+    let (db_begin, db_end) = db_range.to_kv_bounds();
+    let mut next_begin = db_begin;
+    loop {
+      let seek_range = KeyRange::with_bound(
+        KeyBound::Included(next_begin.clone()),
+        if db_end.is_empty() {
+          KeyBound::Unbounded
+        } else {
+          KeyBound::Excluded(db_end.clone())
+        },
+      );
+      let Some(row) = self.scan_forward_one(&seek_range).await? else {
+        break;
+      };
+      let raw = u64::from_be_bytes(
+        row
+          .key
+          .get(HOLDER_OFFSET..HOLDER_OFFSET + ID_LEN)
+          .ok_or(Error::CorruptValue)?
+          .try_into()
+          .map_err(|_| Error::CorruptValue)?,
+      );
+      let user = (raw != 0).then_some(UserId::new(raw));
+      let user_owner = UsageOwner {
+        user_id: user,
+        ..owner
+      };
+      let (cp_hour, opening) = self
+        .latest_checkpoint(user_owner, period.begin_hour.saturating_add(1))
+        .await?
+        .unwrap_or((0, 0));
+      let range = KeyRange::with_bound(
+        KeyBound::Included(user_owner.storage_key(cp_hour).to_vec()),
+        KeyBound::Excluded(user_owner.storage_key(period.end_hour).to_vec()),
+      );
+      let mut balance = Balance::new(period.begin_hour, opening);
+      self
+        .scan(&range, |row| {
+          validate_row(&row, SYS_USAGE_STORAGE_HOURLY)?;
+          balance.apply(row_hour(&row)?, Change::decode(&row.value)?)
+        })
+        .await?;
       let storage = balance.finish(period.end_hour)?;
       if storage != StorageUsage::default() {
         share.entry(user).or_default().storage = storage;
       }
-      Ok(())
-    };
-    self
-      .scan(&range, |row| {
-        let hour = row_hour(&row)?;
-        if hour >= period.end_hour {
-          return Ok(());
-        }
-        let raw = u64::from_be_bytes(
-          row.key[HOLDER_OFFSET..HOLDER_OFFSET + ID_LEN]
-            .try_into()
-            .map_err(|_| Error::CorruptValue)?,
-        );
-        let user = (raw != 0).then_some(UserId::new(raw));
-        if let Some((prev, balance)) = current.take_if(|(id, _)| *id != user) {
-          save(prev, balance)?;
-        }
-        let (_, balance) =
-          current.get_or_insert_with(|| (user, Balance::new(period.begin_hour, 0)));
-        balance.apply(hour, Change::decode(&row.value)?)
-      })
-      .await?;
-    if let Some((user, balance)) = current {
-      save(user, balance)?;
+      if raw == u64::MAX {
+        break;
+      }
+      let next_raw = raw + 1;
+      let next_owner = UsageOwner {
+        user_id: Some(UserId::new(next_raw)),
+        ..owner
+      };
+      next_begin = next_owner.storage_key(0).to_vec();
     }
     for user in gap_user {
       let entry = share.entry(user).or_default();

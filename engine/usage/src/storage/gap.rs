@@ -193,7 +193,11 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
           .await?;
         let opening_byte = snapshot.opening_byte(owner, begin_hour).await?;
         let confirmed_until_hour = snapshot.confirmed_hour_opt().await?.unwrap_or(0);
-        let gap_li = snapshot.scan_gap_li(owner, 0, end_hour).await?;
+        let gap_begin = snapshot
+          .latest_checkpoint(owner, end_hour.saturating_add(1))
+          .await?
+          .map_or(0, |(hour, _)| hour);
+        let gap_li = snapshot.scan_gap_li(owner, gap_begin, end_hour).await?;
         let usage = snapshot
           .read_storage(owner, begin_hour, end_hour, opening_byte)
           .await?;
@@ -270,11 +274,15 @@ impl<B: KvClient> Snapshot<'_, B> {
     if begin_hour == 0 {
       return Ok(0);
     }
+    let (base_hour, opening) = self
+      .latest_checkpoint(owner, begin_hour.saturating_add(1))
+      .await?
+      .unwrap_or((0, 0));
     let range = KeyRange::with_bound(
-      KeyBound::Included(owner.storage_key(0).to_vec()),
+      KeyBound::Included(owner.storage_key(base_hour).to_vec()),
       KeyBound::Excluded(owner.storage_key(begin_hour).to_vec()),
     );
-    let mut balance = Balance::new(0, 0);
+    let mut balance = Balance::new(base_hour, opening);
     self
       .scan(&range, |row| {
         validate_row(&row, SYS_USAGE_STORAGE_HOURLY)?;

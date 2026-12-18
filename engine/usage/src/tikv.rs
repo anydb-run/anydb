@@ -319,9 +319,8 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
           if value_li.first().is_some_and(Option::is_some) {
             return Ok(false);
           }
-          let mutation_li = vec![
-            MutationEntry::put(key, value).with_assertion(Assertion::NotExist),
-          ];
+          let mutation_li =
+            vec![MutationEntry::put(key, value).with_assertion(Assertion::NotExist)];
           match cold_fut(|| {
             commit_mutation_li_at(backend, start_ts, mutation_li, key, budget, REQUEST_SOURCE)
           })
@@ -480,6 +479,41 @@ impl<B: KvClient> Snapshot<'_, B> {
     } = *self;
     let pair_li = cold_fut(|| {
       backend.scan_reverse(ScanReq {
+        begin,
+        end,
+        limit: 1,
+        ts,
+        mode: ReadMode::Leader,
+        busy_threshold_ms: 0,
+        not_fill_cache: true,
+        request_source: REQUEST_SOURCE.into(),
+        budget,
+        now: Instant::now(),
+      })
+    })
+    .await?;
+    let Some((key, value)) = pair_li.into_iter().next() else {
+      return Ok(None);
+    };
+    Ok(Some(row_of(target, key, value)?))
+  }
+
+  /// Reads the lowest key of one range at this snapshot.
+  pub(crate) async fn scan_forward_one(&self, range: &KeyRange) -> Result<Option<UsageRow>> {
+    ensure_live(self.budget, self.abort)?;
+    if range.is_empty() {
+      return Ok(None);
+    }
+    let (begin, end) = range.to_kv_bounds();
+    let Self {
+      backend,
+      ts,
+      target,
+      budget,
+      abort: _,
+    } = *self;
+    let pair_li = cold_fut(|| {
+      backend.scan(ScanReq {
         begin,
         end,
         limit: 1,
@@ -894,13 +928,7 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
         if matches!(target, UsageTarget::Engine(_)) && ledger_cutoff > 0 {
           let storage_range = ledger_org_range(SYS_USAGE_STORAGE_HOURLY, org_id);
           cold_fut(|| {
-            self.checkpoint_storage(
-              *target,
-              &storage_range,
-              ledger_cutoff,
-              budget,
-              abort,
-            )
+            self.checkpoint_storage(*target, &storage_range, ledger_cutoff, budget, abort)
           })
           .await?;
           for table in [
@@ -962,7 +990,9 @@ fn ledger_hour(key: &[u8], table: i64) -> Result<u64> {
   } else {
     PREFIX_LEN + TAIL_LEN - ID_LEN
   };
-  let bytes = key.get(offset..offset + ID_LEN).ok_or(Error::CorruptValue)?;
+  let bytes = key
+    .get(offset..offset + ID_LEN)
+    .ok_or(Error::CorruptValue)?;
   Ok(u64::from_be_bytes(
     bytes.try_into().map_err(|_| Error::CorruptValue)?,
   ))
