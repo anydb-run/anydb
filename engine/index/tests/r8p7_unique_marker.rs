@@ -8,10 +8,7 @@ use std::error;
 
 use anydb_base::{ColId, HandleKind, IndexId, OrgId, OwnedDatum, TimeoutBudget};
 use anydb_catalog::IndexState;
-use anydb_index::{
-  Error, Handle, IndexSpec, KvMutation, Maintainer, Row, encode_global_index_value,
-  write_reorg_batch,
-};
+use anydb_index::{Error, Handle, IndexSpec, KvMutation, Maintainer, Row, write_reorg_batch};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use hio::MockRuntime;
 
@@ -35,8 +32,6 @@ fn two_col_row(id: i64, name: OwnedDatum) -> Row {
 fn r8p7_unique_value_first_byte_matrix_is_strict() -> TestResult {
   let base = unique_spec(false);
   let covered = base.clone().with_include(vec![ColId::new(2)]);
-  let global = base.clone().with_global_partition(true);
-  let global_covered = covered.clone().with_global_partition(true);
   let not_distinct = unique_spec(true);
   let not_distinct_covered = not_distinct.clone().with_include(vec![ColId::new(2)]);
   let r = row(b"pk", 5, "payload");
@@ -63,15 +58,6 @@ fn r8p7_unique_value_first_byte_matrix_is_strict() -> TestResult {
       Some(strict_covered.key.as_slice())
     );
 
-    let strict_global = global
-      .entry_for_partition(&r, &handle, 1102)?
-      .ok_or(Error::CorruptEntry("missing global entry"))?;
-    assert!(global.value_is_strict_unique(&strict_global.value)?);
-    let strict_global_covered = global_covered
-      .entry_for_partition(&r, &handle, 1102)?
-      .ok_or(Error::CorruptEntry("missing global covered entry"))?;
-    assert!(global_covered.value_is_strict_unique(&strict_global_covered.value)?);
-
     for spec in [&not_distinct, &not_distinct_covered] {
       let entry = spec
         .entry(&r, &handle)?
@@ -80,22 +66,14 @@ fn r8p7_unique_value_first_byte_matrix_is_strict() -> TestResult {
     }
   }
 
-  for spec in [
-    base.clone(),
-    covered.clone(),
-    global.clone(),
-    global_covered.clone(),
-  ] {
+  for spec in [base.clone(), covered.clone()] {
     let null_row = Row::new()
       .with_field(ColId::new(1), OwnedDatum::Null)
       .with_field(ColId::new(2), OwnedDatum::Int8(5));
     let handle = int_handle(0x02);
-    let entry = if spec.global_partition {
-      spec.entry_for_partition(&null_row, &handle, 1102)?
-    } else {
-      spec.entry(&null_row, &handle)?
-    }
-    .ok_or(Error::CorruptEntry("missing demoted entry"))?;
+    let entry = spec
+      .entry(&null_row, &handle)?
+      .ok_or(Error::CorruptEntry("missing demoted entry"))?;
     assert!(!spec.value_is_strict_unique(&entry.value)?);
     assert_eq!(
       spec.key_of(&null_row, &handle)?.as_deref(),
@@ -172,14 +150,9 @@ fn r8p7_persisted_value_layout_is_validated_not_guessed() -> TestResult {
   truncated.truncate(4);
   assert!(covered.value_is_strict_unique(&truncated).is_err());
 
-  let global = spec.clone().with_global_partition(true);
-  let framed = encode_global_index_value(1102, &[0x02; 8]);
-  assert!(global.value_is_strict_unique(&framed)?);
-  assert!(global.value_is_strict_unique(&[0x02; 8]).is_err());
+  // A legacy partition-framed value is never guessed back into a local layout.
+  let framed = [vec![1_u8, 126], vec![0x02; 8]].concat();
   assert!(spec.value_is_strict_unique(&framed).is_err());
-  let mut broken = framed.clone();
-  broken.truncate(1);
-  assert!(global.value_is_strict_unique(&broken).is_err());
   Ok(())
 }
 

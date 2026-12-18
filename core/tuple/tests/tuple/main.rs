@@ -5,7 +5,6 @@ mod datum_len;
 mod decimal;
 mod decimal_binary;
 mod error;
-mod global_index;
 mod key_codec;
 mod layout;
 mod r8k9_row_structure;

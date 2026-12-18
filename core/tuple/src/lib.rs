@@ -7,7 +7,6 @@
 mod datum_codec;
 mod decimal;
 mod error;
-mod global_index;
 mod key_codec;
 mod row_v2;
 mod time;
@@ -23,11 +22,6 @@ pub use decimal::{
   decode_numeric, encode_decimal, encode_decimal_value, encode_numeric_key_into,
 };
 pub use error::Error;
-pub use global_index::{
-  GLOBAL_INDEX_VALUE_FRAME_LEN, GLOBAL_INDEX_VALUE_VERSION, GlobalIndexValue,
-  GlobalIndexValueError, GlobalIndexValueResult, PARTITION_ID_FLAG, decode_global_index_value,
-  encode_global_index_value, encode_partition_id, is_global_index_value, rebind_global_index_value,
-};
 pub use key_codec::{
   ID_LEN, INDEX_PREFIX_SEP, INT_HANDLE_LEN, KeyBuf, NON_UNIQUE_INDEX_VALUE, PREFIX_LEN,
   RECORD_PREFIX_SEP, SIGN_MARK, TABLE_PREFIX, TupleBuf, decode_i64, decode_memcmp,

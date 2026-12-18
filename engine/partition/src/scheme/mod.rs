@@ -11,7 +11,6 @@
 
 mod bound;
 mod directory;
-mod global;
 mod index;
 mod prune;
 
@@ -23,10 +22,6 @@ pub use bound::{
   PublicationIdentity, SchemeCfg, TierPlacement,
 };
 pub use directory::{IndexScope, PartitionDirectory};
-pub use global::{
-  GLOBAL_INDEX_VALUE_LEN, GLOBAL_INDEX_VALUE_VERSION, GlobalIndexCleanup, PARTITION_ID_FLAG,
-  decode_partition_id, encode_partition_id, rebind_partition_id,
-};
 use hipstr::LocalHipStr;
 use ihash::{HashSet, HashSetExt};
 

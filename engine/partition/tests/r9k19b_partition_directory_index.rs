@@ -1,4 +1,4 @@
-//! Ordered physical-table index for global-index point lookups.
+//! Ordered physical-table index integrity for the partition directory.
 
 use core::future::Future;
 use std::error::Error as StdError;
@@ -9,7 +9,7 @@ use anydb_base::{ColId, TimeoutBudget};
 use anydb_partition::{
   BoundValue, Error as PartError, PartBound, PartValue, Partition, PartitionDirectory,
   PartitionMeta, PartitionScheme, PartitionStrategy, Result as PartResult, SchemeCfg, ValueKind,
-  begin_detach, drop_partition, encode_partition_id, poll_detach,
+  begin_detach, drop_partition, poll_detach,
 };
 use hio::MockRuntime;
 use support::MemHost;
@@ -48,7 +48,7 @@ fn range_scheme(part_li: Vec<Partition>) -> PartResult<PartitionScheme> {
 }
 
 #[test]
-fn r9k19b_global_index_point_lookup_matches_path_enumeration_across_1000_leaves() -> TestResult {
+fn r9k19b_phys_index_tracks_all_leaf_paths_across_1000_leaves() -> TestResult {
   let part_li = (0..1000)
     .map(|idx| {
       let lower = i64::from(idx);
@@ -74,19 +74,8 @@ fn r9k19b_global_index_point_lookup_matches_path_enumeration_across_1000_leaves(
   assert_eq!(enumerated.len(), 1000);
 
   for (idx, phys) in enumerated {
-    let value = dir.global_index_value(&[idx])?;
     assert_eq!(dir.phys_path(phys), Some(vec![idx]));
-    let routed = dir.route_global_index(&value)?;
-    assert_eq!(routed.path, vec![idx]);
-    assert_eq!(routed.phys_table_id, phys);
-    assert_eq!(routed.name.as_str(), format!("p{idx}"));
   }
-
-  let missing = encode_partition_id(99_999);
-  assert!(matches!(
-    dir.route_global_index(&missing),
-    Err(PartError::GlobalIndexTargetMissing(99_999))
-  ));
   Ok(())
 }
 
@@ -105,10 +94,6 @@ fn r9k19b_attach_and_detach_keep_physical_index_synchronized() -> TestResult {
     TimeoutBudget::empty(),
   ))?;
   assert_eq!(dir.phys_path(1103), Some(vec![2]));
-  assert_eq!(
-    dir.route_global_index(&dir.global_index_value(&[2])?)?.path,
-    vec![2]
-  );
   dir.check_phys_index()?;
 
   let nested_sub = PartitionScheme::new(
@@ -125,12 +110,6 @@ fn r9k19b_attach_and_detach_keep_physical_index_synchronized() -> TestResult {
   let nested = range_part("p4", 14, 2100, 30, 40).with_sub(nested_sub);
   block_on(dir.attach(&mut host, &[], nested, TimeoutBudget::empty()))?;
   assert_eq!(dir.phys_path(2101), Some(vec![3, 0]));
-  assert_eq!(
-    dir
-      .route_global_index(&dir.global_index_value(&[3, 0])?)?
-      .path,
-    vec![3, 0]
-  );
   dir.check_phys_index()?;
 
   // Reusing an indexed physical table must fail before the catalog commit.
@@ -154,13 +133,8 @@ fn r9k19b_attach_and_detach_keep_physical_index_synchronized() -> TestResult {
     TimeoutBudget::empty(),
   ))?;
   assert_eq!(dir.phys_path(2101), None);
-  assert!(matches!(
-    dir.route_global_index(&encode_partition_id(2101)),
-    Err(PartError::GlobalIndexTargetMissing(2101))
-  ));
   dir.check_phys_index()?;
 
-  let draining_value = dir.global_index_value(&[1])?;
   let mut fsm = block_on(begin_detach(
     &mut host,
     &mut dir,
@@ -168,11 +142,6 @@ fn r9k19b_attach_and_detach_keep_physical_index_synchronized() -> TestResult {
     7,
     TimeoutBudget::empty(),
   ))?;
-  assert_eq!(
-    dir.route_global_index(&draining_value)?.path,
-    vec![1],
-    "a draining leaf remains readable through the index"
-  );
   host.drain_cnt.set(0);
   block_on(poll_detach(
     &mut host,
@@ -181,10 +150,6 @@ fn r9k19b_attach_and_detach_keep_physical_index_synchronized() -> TestResult {
     TimeoutBudget::empty(),
   ))?;
   assert_eq!(dir.phys_path(1102), None);
-  assert!(matches!(
-    dir.route_global_index(&encode_partition_id(1102)),
-    Err(PartError::GlobalIndexTargetMissing(1102))
-  ));
   assert_eq!(dir.phys_path(1101), Some(vec![0]));
   assert_eq!(dir.phys_path(1103), Some(vec![2]));
   dir.check_phys_index()?;
@@ -203,18 +168,6 @@ fn r9k19b_duplicate_leaf_physical_table_reports_conflict() -> TestResult {
     Err(PartError::DuplicatePhysTable(1150))
   ));
   assert_eq!(dir.phys_path(1150), None);
-  assert!(matches!(
-    dir.route_global_index(&encode_partition_id(1150)),
-    Err(PartError::DuplicatePhysTable(1150))
-  ));
   assert_eq!(dir.phys_path(1103), Some(vec![2]));
-  assert_eq!(
-    dir.route_global_index(&encode_partition_id(1103))?.path,
-    vec![2]
-  );
-  assert!(matches!(
-    dir.route_global_index(&encode_partition_id(77)),
-    Err(PartError::GlobalIndexTargetMissing(77))
-  ));
   Ok(())
 }

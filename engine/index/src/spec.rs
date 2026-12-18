@@ -11,13 +11,12 @@
 use core::cell::OnceCell;
 
 use anydb_base::{ColId, Datum, HandleKind, IndexId, KeyRange, OrgId, ScopeId, SqlType};
-use anydb_catalog::{FIRST_USER_PHYS_TABLE_ID, IndexKeyAttr, IndexMeta, IndexState};
+use anydb_catalog::{IndexKeyAttr, IndexMeta, IndexState};
 use anydb_tuple::{NON_UNIQUE_INDEX_VALUE, decode_i64};
 
 use crate::{
   error::{Error, Result},
   expr::ExprPlan,
-  global::{decode_global_index_value, encode_global_index_value, is_global_index_value},
   key::{
     Handle, IndexEntry, IndexKeyBuf, LOCAL_INCLUDE_TAG, LOCAL_UNIQUE_INCLUDE_TAG, ScalarValue,
     covering_include_raw, decode_covering_key_into, decode_covering_value_into, decode_index_tail,
@@ -37,8 +36,6 @@ pub struct DecodedIndexEntry {
   pub include_li: Vec<ScalarValue>,
   /// Physical handle.
   pub handle: Handle,
-  /// Target leaf of a global partition index value, `None` for a local index.
-  pub partition_phys_table_id: Option<i64>,
 }
 
 /// Everything maintenance needs to know about one index.
@@ -71,13 +68,6 @@ pub struct IndexSpec {
   pub pred: Option<ExprPlan>,
   /// Compiled expression key.
   pub expr: Option<ExprPlan>,
-  /// Whether this index is a global partition index whose values carry the
-  /// `PartitionIDFlag` routing frame.
-  ///
-  /// [`Self::from_meta`] always starts `false` because the catalog descriptor
-  /// has no partition scope; a persisted global index needs a metadata
-  /// extension before it can be rebuilt from catalog rows alone.
-  pub global_partition: bool,
   /// Lazily materialized shared key prefix, so every entry and decode reuses
   /// one layout validation and one encoded prefix.
   prefix: OnceCell<Vec<u8>>,
@@ -98,7 +88,6 @@ impl PartialEq for IndexSpec {
       && self.state == other.state
       && self.pred == other.pred
       && self.expr == other.expr
-      && self.global_partition == other.global_partition
   }
 }
 
@@ -127,7 +116,6 @@ impl IndexSpec {
       state: IndexState::Public,
       pred: None,
       expr: None,
-      global_partition: false,
       prefix: OnceCell::new(),
     }
   }
@@ -147,11 +135,7 @@ impl IndexSpec {
 
   /// Builds a specification from catalog metadata and compiled expressions.
   ///
-  /// `IndexMeta` carries every B-tree attribute but no partition scope, so a
-  /// rebuild always starts as a local index. A catalog descriptor that records
-  /// the global flag is a prerequisite for rebuilding a persisted global index
-  /// after restart; until then the flag must be restored by the caller with
-  /// [`Self::with_global_partition`] from DDL or the partition directory.
+  /// `IndexMeta` carries every B-tree attribute the local index codec needs.
   pub fn from_meta(
     org_id: OrgId,
     phys_table_id: i64,
@@ -183,7 +167,6 @@ impl IndexSpec {
       state: meta.state,
       pred,
       expr,
-      global_partition: false,
       prefix: OnceCell::new(),
     };
     spec.validate()?;
@@ -236,14 +219,6 @@ impl IndexSpec {
   #[inline]
   pub fn with_expression(mut self, expr: ExprPlan) -> Self {
     self.expr = Some(expr);
-    self
-  }
-
-  /// Declares this index as a global partition index.
-  #[must_use]
-  #[inline]
-  pub const fn with_global_partition(mut self, value: bool) -> Self {
-    self.global_partition = value;
     self
   }
 
@@ -451,53 +426,17 @@ impl IndexSpec {
   }
 
   /// Encodes one index entry, or `None` when the partial predicate rejects it.
-  ///
-  /// A global partition index must name its target leaf, so this form refuses
-  /// it instead of writing a value the partition directory cannot route.
   pub fn entry(&self, row: &impl RowView, handle: &Handle) -> Result<Option<IndexEntry>> {
-    if self.global_partition {
-      return Err(Error::InvalidSpec(
-        "a global index entry requires its target partition id",
-      ));
-    }
-    self.encode_entry(row, handle, None)
+    self.encode_entry(row, handle)
   }
 
-  /// Encodes one entry of a global partition index for `part_phys_table_id`.
-  ///
-  /// The value starts with the `PartitionIDFlag` frame, so
-  /// `PartitionDirectory::route_global_index` and
-  /// `PartitionDirectory::rebind_partition_id` read and rewrite exactly the
-  /// bytes written here while every `INCLUDE` column stays behind the frame.
-  pub fn entry_for_partition(
-    &self,
-    row: &impl RowView,
-    handle: &Handle,
-    part_phys_table_id: i64,
-  ) -> Result<Option<IndexEntry>> {
-    if !self.global_partition {
-      return Err(Error::InvalidSpec("index is not a global partition index"));
-    }
-    if part_phys_table_id < FIRST_USER_PHYS_TABLE_ID {
-      return Err(Error::InvalidSpec(
-        "global index target partition id must be a user physical table id",
-      ));
-    }
-    self.encode_entry(row, handle, Some(part_phys_table_id))
-  }
-
-  /// Encodes one entry, framing the value when a target partition is given.
-  fn encode_entry(
-    &self,
-    row: &impl RowView,
-    handle: &Handle,
-    part_phys_table_id: Option<i64>,
-  ) -> Result<Option<IndexEntry>> {
+  /// Encodes one index entry.
+  fn encode_entry(&self, row: &impl RowView, handle: &Handle) -> Result<Option<IndexEntry>> {
     let Some((key_buf, layout)) = self.encode_key(row, handle)? else {
       return Ok(None);
     };
     let has_include = !self.include_col_li.is_empty();
-    let mut value = if layout.strict_unique {
+    let value = if layout.strict_unique {
       if has_include {
         let handle_byte = handle.encode_index_tail();
         let len = u16::try_from(handle_byte.len()).map_err(|_| Error::IdOverflow)?;
@@ -519,9 +458,6 @@ impl IndexSpec {
     } else {
       NON_UNIQUE_INDEX_VALUE.to_vec()
     };
-    if let Some(part_phys_table_id) = part_phys_table_id {
-      value = encode_global_index_value(part_phys_table_id, &value);
-    }
     Ok(Some(IndexEntry {
       key: key_buf.into_vec(),
       value,
@@ -575,18 +511,17 @@ impl IndexSpec {
   /// Whether one persisted entry value still enforces uniqueness.
   ///
   /// The declared layout selects the expected encoding before any byte is
-  /// compared: a global partition frame is stripped only for a global spec, a
-  /// unique entry with `INCLUDE` is strict only behind
+  /// compared: a unique entry with `INCLUDE` is strict only behind
   /// `LOCAL_UNIQUE_INCLUDE_TAG`, and a unique entry without `INCLUDE` is
   /// strict only when it validates as a unique handle value. A demoted
   /// `NULLS DISTINCT` entry must match the non-unique value layout. The first
-  /// byte never selects the format, and a frame decode failure is never
-  /// retried as a local value.
+  /// byte never selects the format, and a legacy partition frame is never
+  /// decoded as another layout.
   pub fn value_is_strict_unique(&self, value: &[u8]) -> Result<bool> {
     if !self.unique {
       return Ok(false);
     }
-    let payload = self.split_value(value)?.payload;
+    let payload = value;
     let has_include = !self.include_col_li.is_empty();
     if self.nulls_not_distinct {
       let include_raw = covering_include_raw(true, has_include, self.handle_kind, payload, false)?;
@@ -623,9 +558,7 @@ impl IndexSpec {
       .strip_prefix(self.cached_prefix()?)
       .ok_or(Error::CorruptEntry("entry is outside the index prefix"))?;
     let (key_li, tail) = decode_key_datum_li(body, self.key_column_cnt())?;
-    let split = self.split_value(&entry.value)?;
-    let partition_phys_table_id = split.part_phys_table_id;
-    let value = split.payload;
+    let value = entry.value.as_slice();
     let tail_handle = if tail.is_empty() {
       None
     } else {
@@ -669,7 +602,6 @@ impl IndexSpec {
       key_li,
       include_li,
       handle,
-      partition_phys_table_id,
     })
   }
 
@@ -705,7 +637,7 @@ impl IndexSpec {
         ));
       }
     }
-    let payload = self.split_value(value)?.payload;
+    let payload = value;
     if let Some(include_raw) = covering_include_raw(
       self.unique,
       !self.include_col_li.is_empty(),
@@ -724,40 +656,6 @@ impl IndexSpec {
     }
     Ok(())
   }
-
-  /// Strips the partition frame of a global index value.
-  ///
-  /// A framed value in a local index and an unframed value in a global index
-  /// are both rejected, so a mixed layout can never be read as the other one.
-  fn split_value<'a>(&self, value: &'a [u8]) -> Result<SplitValue<'a>> {
-    match (self.global_partition, is_global_index_value(value)) {
-      (false, false) => Ok(SplitValue {
-        part_phys_table_id: None,
-        payload: value,
-      }),
-      (true, true) => {
-        let frame = decode_global_index_value(value)?;
-        Ok(SplitValue {
-          part_phys_table_id: Some(frame.part_phys_table_id),
-          payload: frame.payload,
-        })
-      }
-      (false, true) => Err(Error::CorruptEntry(
-        "partition frame in a local index value",
-      )),
-      (true, false) => Err(Error::CorruptEntry(
-        "global index value has no partition frame",
-      )),
-    }
-  }
-}
-
-/// One value split into its optional partition frame and local payload.
-struct SplitValue<'a> {
-  /// Target leaf of a global index value.
-  part_phys_table_id: Option<i64>,
-  /// Local payload behind the frame.
-  payload: &'a [u8],
 }
 
 /// Key tail and uniqueness decisions of one encoded entry.

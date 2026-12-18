@@ -12,7 +12,6 @@ use crate::{
   scheme::{
     PartPred, Partition, PartitionScheme, PartitionState, PartitionStrategy, PrunedPart,
     PublicationIdentity, TierPlacement,
-    global::{GlobalIndexCleanup, decode_partition_id, encode_partition_id},
   },
   value::PartValue,
 };
@@ -30,8 +29,6 @@ pub enum IndexScope {
   Leaf,
   /// Unique across the whole table; must include every partition key column.
   Table,
-  /// One index table under the root physical table, addressed by partition id.
-  Global,
 }
 
 /// Root of a partition tree.
@@ -194,9 +191,8 @@ impl PartitionDirectory {
   /// Validates that a table-wide unique index includes every partition key
   /// column of every level leading to `path`.
   ///
-  /// A [`IndexScope::Leaf`] index is unique per leaf and a
-  /// [`IndexScope::Global`] index resolves rows through the root physical
-  /// table, so neither needs a partition key column.
+  /// A [`IndexScope::Leaf`] index is unique per leaf, so it needs no
+  /// partition key column.
   pub fn validate_index(
     &self,
     path: &[usize],
@@ -231,7 +227,7 @@ impl PartitionDirectory {
     }
   }
 
-  /// Root physical table that owns every global index entry.
+  /// Root physical table of the partition scheme.
   #[inline]
   pub const fn root_phys_table_id(&self) -> i64 {
     self.root.root_phys_table_id
@@ -247,27 +243,6 @@ impl PartitionDirectory {
     }
   }
 
-  /// Resolves one global index value to the leaf partition it addresses.
-  ///
-  /// This is the single point lookup that replaces a fan-out over every
-  /// partition: the value carries the target physical table, and the directory
-  /// maps that table back to its leaf path.
-  pub fn route_global_index(&self, value: &[u8]) -> Result<PrunedPart> {
-    let target = decode_partition_id(value)?;
-    let path = self.resolve_phys_path(target)?;
-    let part = self.part(&path).ok_or(Error::InvalidPartitionPath)?;
-    if !part.meta.state.is_readable() {
-      return Err(Error::NotAttached(part.meta.name.clone()));
-    }
-    Ok(PrunedPart {
-      path,
-      table_id: part.meta.table_id,
-      phys_table_id: target,
-      name: part.meta.name.clone(),
-      state: part.meta.state,
-    })
-  }
-
   /// Verifies that the physical-table index still matches the partition tree.
   pub fn check_phys_index(&self) -> Result<()> {
     let expected = build_phys_index(&self.root);
@@ -278,7 +253,7 @@ impl PartitionDirectory {
       match self.phys_index.get(phys_table_id) {
         Some(stored) if stored == paths => {}
         Some(_) => return Err(Error::InvalidPartitionPath),
-        None => return Err(Error::GlobalIndexTargetMissing(*phys_table_id)),
+        None => return Err(Error::InvalidPartitionPath),
       }
     }
     for phys_table_id in self.phys_index.keys() {
@@ -287,43 +262,6 @@ impl PartitionDirectory {
       }
     }
     Ok(())
-  }
-
-  /// Resolves a physical table through the ordered index without traversing
-  /// the partition tree.
-  fn resolve_phys_path(&self, phys_table_id: i64) -> Result<Vec<usize>> {
-    let Some(paths) = self.phys_index.get(&phys_table_id) else {
-      return Err(Error::GlobalIndexTargetMissing(phys_table_id));
-    };
-    if paths.len() != 1 {
-      return Err(Error::DuplicatePhysTable(phys_table_id));
-    }
-    let path = paths[0].clone();
-    let part = self.part(&path).ok_or(Error::InvalidPartitionPath)?;
-    if part.sub.is_some() || part.meta.phys_table_id != phys_table_id {
-      return Err(Error::InvalidPartitionPath);
-    }
-    Ok(path)
-  }
-
-  /// Encodes the global index value of one attached leaf.
-  pub fn global_index_value(&self, path: &[usize]) -> Result<Vec<u8>> {
-    let part = self.part(path).ok_or(Error::InvalidPartitionPath)?;
-    if part.sub.is_some() {
-      return Err(Error::InvalidPartitionPath);
-    }
-    if !part.meta.state.accepts_write() {
-      return Err(Error::NotAttached(part.meta.name.clone()));
-    }
-    Ok(encode_partition_id(part.meta.phys_table_id).to_vec())
-  }
-
-  /// Global index entries a `DROP PARTITION` must delete.
-  pub fn global_index_cleanup(&self, path: &[usize]) -> Result<GlobalIndexCleanup> {
-    Ok(GlobalIndexCleanup::new(
-      self.root.root_phys_table_id,
-      self.phys_subtree(path)?,
-    ))
   }
 
   /// Every attached leaf physical table, including nested sub-partitions.

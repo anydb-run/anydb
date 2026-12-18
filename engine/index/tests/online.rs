@@ -45,64 +45,6 @@ fn nulls_distinct_backfill_never_asserts_the_demoted_key() -> TestResult {
 }
 
 #[test]
-fn global_frame_does_not_hide_nulls_distinct_demotion() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let kv = MockTiKvClient::new(cluster.clone(), codec);
-    let budget = TimeoutBudget::empty();
-    let global = unique_spec(false)
-      .with_state(IndexState::WriteReorg)
-      .with_global_partition(true);
-
-    // A strict unique framed entry keeps its `NotExist` assertion.
-    let strict_row = row(b"pk", 5, "strict");
-    let strict = global
-      .entry_for_partition(&strict_row, &Handle::Int(5), 1102)?
-      .ok_or(Error::CorruptEntry("missing strict entry"))?;
-    let strict_li = vec![KvMutation::put(strict.key, strict.value)];
-    let start_ts = cluster.tso_one();
-    write_reorg_batch(&kv, start_ts, &strict_li, &global, budget).await?;
-    let later_ts = cluster.tso_one();
-    let err = write_reorg_batch(&kv, later_ts, &strict_li, &global, budget)
-      .await
-      .expect_err("a framed strict unique entry was replayed without an assertion");
-    assert!(matches!(err, Error::Kv(_)));
-
-    // A demoted `NULLS DISTINCT` entry is framed too, but the frame version
-    // byte must never be mistaken for the uniqueness marker: replaying it is
-    // not a constraint violation.
-    let null_row = Row::new().with_field(ColId::new(1), OwnedDatum::Null);
-    let demoted = global
-      .entry_for_partition(&null_row, &Handle::Int(1), 1102)?
-      .ok_or(Error::CorruptEntry("missing demoted entry"))?;
-    let demoted_li = vec![KvMutation::put(demoted.key, demoted.value)];
-    for _ in 0..2 {
-      let start_ts = cluster.tso_one();
-      write_reorg_batch(&kv, start_ts, &demoted_li, &global, budget).await?;
-    }
-
-    // The covered demoted layout frames a non-unique include payload and is
-    // equally replayable.
-    let covered = global.clone().with_include(vec![ColId::new(2)]);
-    let null_row = Row::new()
-      .with_field(ColId::new(1), OwnedDatum::Null)
-      .with_field(ColId::new(2), OwnedDatum::Text("n".into()));
-    let demoted = covered
-      .entry_for_partition(&null_row, &Handle::Int(2), 1102)?
-      .ok_or(Error::CorruptEntry("missing covered demoted entry"))?;
-    let demoted_li = vec![KvMutation::put(demoted.key, demoted.value)];
-    for _ in 0..2 {
-      let start_ts = cluster.tso_one();
-      write_reorg_batch(&kv, start_ts, &demoted_li, &covered, budget).await?;
-    }
-    Ok::<(), Error>(())
-  })?;
-  Ok(())
-}
-
-#[test]
 fn reorg_batch_one_pc_skips_the_commit_rpc() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {

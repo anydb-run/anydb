@@ -16,7 +16,6 @@ mod error;
 mod expr;
 mod expr_codec;
 mod expr_sql;
-mod global;
 mod hnsw;
 mod key;
 mod online;
@@ -27,11 +26,6 @@ pub use error::{Error, Result};
 pub use expr::{ExprPlan, compile_expr};
 pub use expr_codec::{EXPR_MAGIC, EXPR_VERSION, encode_expr, encode_expr_with_params};
 pub use expr_sql::{deparse_expr, remap_expr_slots};
-pub use global::{
-  GLOBAL_INDEX_VALUE_FRAME_LEN, GLOBAL_INDEX_VALUE_VERSION, GlobalIndexValue, PARTITION_ID_FLAG,
-  decode_global_index_value, encode_global_index_value, is_global_index_value,
-  rebind_global_index_value,
-};
 pub use hnsw::{
   ADJACENCY_TAG, DEFAULT_HNSW_EF_CONSTRUCTION, DEFAULT_HNSW_M, DEFAULT_HNSW_MAX_LEVEL, DELTA_TAG,
   HANDLE_TAG, HandleSpace, KvHnsw, KvHnswIndex, META_TAG, NodeWrite, QuantKind, REVERSE_TAG,

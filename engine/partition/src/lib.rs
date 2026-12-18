@@ -39,10 +39,8 @@ pub use host::{
   OrderCol, PartitionCatalogReq, PartitionHost, ScanOrder, ScanPartOutcome, ScanReq, ScanRow,
 };
 pub use scheme::{
-  GLOBAL_INDEX_VALUE_LEN, GLOBAL_INDEX_VALUE_VERSION, GlobalIndexCleanup, IndexScope,
-  PARTITION_ID_FLAG, PartBound, PartPred, Partition, PartitionDirectory, PartitionMeta,
-  PartitionScheme, PartitionState, PartitionStrategy, PrunedPart, PublicationIdentity, SchemeCfg,
-  TierPlacement, decode_partition_id, encode_partition_id, rebind_partition_id,
+  IndexScope, PartBound, PartPred, Partition, PartitionDirectory, PartitionMeta, PartitionScheme,
+  PartitionState, PartitionStrategy, PrunedPart, PublicationIdentity, SchemeCfg, TierPlacement,
 };
 pub use value::{
   BoundValue, DecimalKey, FloatKey, NullRoute, PartValue, ValueKind, hash_remainder,

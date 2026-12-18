@@ -5,7 +5,7 @@
 
 use anydb_base::{ColId, IndexId, OwnedDatum};
 use anydb_catalog::{FIRST_USER_OID, IndexMeta};
-use anydb_index::{Handle, IndexSpec, encode_global_index_value};
+use anydb_index::{Handle, IndexSpec};
 use anydb_kv::KvError;
 use anydb_kv_mock::MockCluster;
 use anydb_store::{Error, SqlTxnCfg, TableStore, unique_value_is_strict};
@@ -51,18 +51,11 @@ fn r8p7_unique_value_first_byte_is_not_a_demotion_marker() {
     assert!(unique_value_is_strict(&spec, &[first; 8]));
   }
   assert!(!unique_value_is_strict(&spec, &[0x01]));
+  // A legacy partition-framed value is rejected, never guessed as local.
   assert!(!unique_value_is_strict(
     &spec,
-    &encode_global_index_value(1102, &[0x02; 8])
+    &[vec![1_u8, 126], vec![0x02; 8]].concat()
   ));
-
-  let global = spec.clone().with_global_partition(true);
-  assert!(unique_value_is_strict(
-    &global,
-    &encode_global_index_value(1102, &[0x02; 8])
-  ));
-  // A broken frame is rejected instead of falling back to local decoding.
-  assert!(!unique_value_is_strict(&global, &[0x02; 8]));
 }
 
 #[test]

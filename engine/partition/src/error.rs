@@ -81,14 +81,6 @@ pub enum Error {
   #[error("physical table {0} lies outside the database physical extent")]
   PhysOutsideExtent(i64),
 
-  /// A global index entry names a physical table that no leaf owns.
-  #[error("global index entry targets unknown physical table {0}")]
-  GlobalIndexTargetMissing(i64),
-
-  /// A global index value is not a versioned partition-id frame.
-  #[error("malformed global index value: {0}")]
-  MalformedGlobalIndexValue(&'static str),
-
   /// Hash partitions of one scheme must share their modulus.
   #[error("hash partition modulus {actual} does not match scheme modulus {expected}")]
   HashModulusMismatch {
@@ -204,8 +196,6 @@ impl Error {
       Self::DuplicatePhysTable(_) | Self::PhysOutsideExtent(_) => {
         SQLSTATE_INVALID_OBJECT_DEFINITION
       }
-      Self::GlobalIndexTargetMissing(_) => SQLSTATE_UNDEFINED_OBJECT,
-      Self::MalformedGlobalIndexValue(_) => SQLSTATE_DATA_EXCEPTION,
       Self::UniqueViolation(_) => SQLSTATE_UNIQUE_VIOLATION,
       Self::SourceRowMissing | Self::SourceRowChanged | Self::CatalogEpochChanged { .. } => {
         SQLSTATE_SERIALIZATION_FAILURE
