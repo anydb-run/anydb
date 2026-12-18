@@ -320,9 +320,9 @@ impl<B: KvClient> KvHnswIndex<B> {
   /// nearest live neighbor.
   ///
   /// `reference` is the query vector for a search and `None` for a merge,
-  /// which falls back to the stored entry vector. A merge also recovers an
-  /// entry that is more than one hop away when every direct neighbor is
-  /// tombstoned, so resetting the state row can never strand a live graph.
+  /// which falls back to the stored entry vector. When every direct neighbor
+  /// is tombstoned, a paged scan recovers a live entry anywhere in the graph,
+  /// so a deleted neighborhood can never strand a live graph.
   pub(super) async fn entry_live(
     &self,
     reference: Option<&[f32]>,
