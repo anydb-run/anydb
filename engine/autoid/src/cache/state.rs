@@ -248,12 +248,19 @@ impl CacheState {
     } = window;
     let eff = self.eff_step(kind);
     let updated = self.entry.with_mut(&key, |slot| {
-      // A newer reservation must never move `next` backward, and an
-      // out-of-order concurrent reservation must never shrink the window.
-      let start = start.max(slot.next);
+      // Only a live window owns disjoint identifiers; an empty slot is
+      // replaced by the authoritative store window so a remote downward reset
+      // is not clamped by stale boundaries and cannot spin refills.
+      let (start, end) = if slot.has_batch {
+        // A newer reservation must never move `next` backward, and an
+        // out-of-order concurrent reservation must never shrink the window.
+        (start.max(slot.next), slot.end.max(end))
+      } else {
+        (start, end)
+      };
       slot.kind = kind;
       slot.next = start;
-      slot.end = slot.end.max(end);
+      slot.end = end;
       slot.batch_start = start;
       slot.step = slot.step.max(step).min(eff);
       slot.fetched_at_ms = now_ms;
@@ -477,10 +484,12 @@ impl CacheState {
   fn refill_step(&self, key: AutoIdKey, kind: AutoIdKind) -> (u64, u64, i64) {
     let type_max = kind.max_val();
     let eff = self.eff_step(kind);
-    let (step, end) = self
-      .entry
-      .peek(&key)
-      .map_or((self.min_step, 0), |slot| (slot.step.min(eff), slot.end));
+    let (step, end) = self.entry.peek(&key).map_or((self.min_step, 0), |slot| {
+      // An empty slot has no authoritative end; its stale boundary must not
+      // cap the headroom of the next reservation.
+      let end = if slot.has_batch { slot.end } else { 0 };
+      (slot.step.min(eff), end)
+    });
     let end = end.clamp(0, type_max);
     let headroom = u64::try_from(type_max - end).unwrap_or(u64::MAX);
     (step, headroom, type_max)
