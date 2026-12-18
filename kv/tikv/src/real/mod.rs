@@ -40,8 +40,8 @@ pub(super) use support::{copr_wire_range_li, decode_region_bound, empty_copr_bat
 use self::{retry::verify_primary_with, route::ReadRoute};
 use crate::{
   backend::{
-    CheckTxnStatusResp, CoprReq, DestroyReq, GetReq, KvClient, KvIdentity, PairLi, Route,
-    ScanLockReq, ScanLockResp, ScanReq, ValueLi, boxed_fut,
+    CheckTxnStatusResp, CoprReq, DestroyReq, GetReq, KeyLi, KeyPage, KvClient, KvIdentity,
+    PairLi, Route, ScanLockReq, ScanLockResp, ScanReq, ValueLi, boxed_fut,
   },
   cdc::GrpcCdcSource,
   copr::CoprBatch,
@@ -686,6 +686,18 @@ impl KvClient for TiKvClient {
 
   async fn scan_reverse(&self, req: ScanReq) -> KvResult<PairLi> {
     TiKvClient::scan_reverse(self, req).await
+  }
+
+  async fn scan_key(&self, req: ScanReq) -> KvResult<KeyLi> {
+    TiKvClient::scan_key(self, req).await
+  }
+
+  async fn scan_key_reverse(&self, req: ScanReq) -> KvResult<KeyLi> {
+    TiKvClient::scan_key_reverse(self, req).await
+  }
+
+  async fn scan_key_byte(&self, req: ScanReq, byte_max: usize) -> KvResult<KeyPage> {
+    TiKvClient::scan_key_byte(self, req, byte_max).await
   }
 
   async fn scan_byte(&self, req: ScanReq, byte_max: usize) -> KvResult<PairLi> {

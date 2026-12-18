@@ -10,7 +10,7 @@ use anydb_base::{AdaptiveWindow, TSO_LOGICAL_BIT, TimeoutBudget, WindowCfg};
 use anydb_kv::{
   CoprBatch, CoprReq, DEFAULT_REGION_CAPACITY, DestroyReq, GetReq, KeyspaceCodec, KvClient,
   KvError, KvIdentity, KvResult, LocalRegionCache, LockedKey, MIN_PHYSICAL_TABLE_ID, ReadMode,
-  Route, ScanLockReq, ScanLockResp, ScanReq, TxnHeartbeatHub, bound_scan_byte,
+  KeyLi, KeyPage, Route, ScanLockReq, ScanLockResp, ScanReq, TxnHeartbeatHub, bound_scan_byte,
   rpc::{ForceLockResult, PessimisticReq, PessimisticResp},
 };
 use anydb_kv_proto::{coprocessor, kvrpcpb};
@@ -18,6 +18,7 @@ use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use super::{
   MOCK_LOG_CAP, MockCluster, MockCoprCall, MockLock, PairLi, ValueLi, compose, insert_holder,
+  cluster::ScanRangeReq,
   route_util::{push_route_li, route_li_from_split},
 };
 
@@ -183,7 +184,8 @@ impl MockTiKvClient {
     mode: ReadMode,
     reverse: bool,
     byte_max: usize,
-  ) -> KvResult<PairLi> {
+    key_only: bool,
+  ) -> KvResult<(PairLi, bool)> {
     if let Some(kind) = req.budget.expired_kind(req.now) {
       return Err(KvError::Timeout(kind));
     }
@@ -197,6 +199,10 @@ impl MockTiKvClient {
         state.scan_limit_li.drain(..MOCK_LOG_CAP / 2);
       }
       state.scan_limit_li.push(req.limit);
+      if state.scan_key_only_li.len() >= MOCK_LOG_CAP {
+        state.scan_key_only_li.drain(..MOCK_LOG_CAP / 2);
+      }
+      state.scan_key_only_li.push(key_only);
       if req.not_fill_cache && req.request_source.as_str() == "internal_ddl" {
         state.internal_ddl_scan_cnt = state.internal_ddl_scan_cnt.saturating_add(1);
       }
@@ -205,20 +211,42 @@ impl MockTiKvClient {
       return Err(KvError::DataNotReady);
     }
     let range = self.keyspace.pack_range(&req.begin, &req.end);
-    let pair_li = if reverse {
-      self
-        .cluster
-        .scan_range_byte_reverse(&range.start, &range.end, req.ts, req.limit, byte_max)
-    } else {
-      self
-        .cluster
-        .scan_range_byte(&range.start, &range.end, req.ts, req.limit, byte_max)
-    };
+    let (pair_li, has_more) = self.cluster.scan_range_page(ScanRangeReq {
+      start: &range.start,
+      end: &range.end,
+      ts: req.ts,
+      limit: req.limit,
+      reverse,
+      byte_max,
+      key_only,
+    });
     let mut out = Vec::with_capacity(pair_li.len());
     for (physical, value) in pair_li {
       out.push((self.keyspace.strip_key(&physical)?.to_vec(), value));
     }
-    Ok(out)
+    Ok((out, has_more))
+  }
+
+  /// Runs one scan with the mock's leader fallback on an unready replica.
+  async fn scan_with_fallback(
+    &self,
+    req: &ScanReq,
+    reverse: bool,
+    byte_max: usize,
+    key_only: bool,
+  ) -> KvResult<(PairLi, bool)> {
+    match self
+      .scan_mode(req, req.mode, reverse, byte_max, key_only)
+      .await
+    {
+      Err(KvError::DataNotReady) => {
+        self.cluster.record_stale_fallback();
+        self
+          .scan_mode(req, ReadMode::Leader, reverse, byte_max, key_only)
+          .await
+      }
+      other => other,
+    }
   }
 }
 
@@ -247,36 +275,34 @@ impl KvClient for MockTiKvClient {
   }
 
   async fn scan(&self, req: ScanReq) -> KvResult<PairLi> {
-    match self.scan_mode(&req, req.mode, false, 0).await {
-      Err(KvError::DataNotReady) => {
-        self.cluster.record_stale_fallback();
-        self.scan_mode(&req, ReadMode::Leader, false, 0).await
-      }
-      other => other,
-    }
+    Ok(self.scan_with_fallback(&req, false, 0, false).await?.0)
   }
 
   async fn scan_reverse(&self, req: ScanReq) -> KvResult<PairLi> {
-    match self.scan_mode(&req, req.mode, true, 0).await {
-      Err(KvError::DataNotReady) => {
-        self.cluster.record_stale_fallback();
-        self.scan_mode(&req, ReadMode::Leader, true, 0).await
-      }
-      other => other,
-    }
+    Ok(self.scan_with_fallback(&req, true, 0, false).await?.0)
   }
 
   async fn scan_byte(&self, req: ScanReq, byte_max: usize) -> KvResult<PairLi> {
-    let pair_li = match self.scan_mode(&req, req.mode, false, byte_max).await {
-      Err(KvError::DataNotReady) => {
-        self.cluster.record_stale_fallback();
-        self
-          .scan_mode(&req, ReadMode::Leader, false, byte_max)
-          .await
-      }
-      other => other,
-    }?;
+    let pair_li = self.scan_with_fallback(&req, false, byte_max, false).await?.0;
     Ok(bound_scan_byte(pair_li, byte_max))
+  }
+
+  async fn scan_key(&self, req: ScanReq) -> KvResult<KeyLi> {
+    let pair_li = self.scan_with_fallback(&req, false, 0, true).await?.0;
+    Ok(pair_li.into_iter().map(|(key, _)| key).collect())
+  }
+
+  async fn scan_key_reverse(&self, req: ScanReq) -> KvResult<KeyLi> {
+    let pair_li = self.scan_with_fallback(&req, true, 0, true).await?.0;
+    Ok(pair_li.into_iter().map(|(key, _)| key).collect())
+  }
+
+  async fn scan_key_byte(&self, req: ScanReq, byte_max: usize) -> KvResult<KeyPage> {
+    let (pair_li, has_more) = self.scan_with_fallback(&req, false, byte_max, true).await?;
+    Ok(KeyPage {
+      key_li: pair_li.into_iter().map(|(key, _)| key).collect(),
+      has_more,
+    })
   }
 
   async fn scan_lock(&self, req: ScanLockReq) -> KvResult<ScanLockResp> {

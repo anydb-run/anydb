@@ -358,6 +358,7 @@ struct ClusterState {
   gc_state_fault_li: VecDeque<MockGcStateFault>,
   internal_ddl_scan_cnt: u64,
   scan_limit_li: Vec<u32>,
+  scan_key_only_li: Vec<bool>,
   one_pc_enabled: bool,
   conflict_once: bool,
   /// Retryable failures consumed by the next prewrite calls.

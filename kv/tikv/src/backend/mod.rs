@@ -22,6 +22,21 @@ use crate::{
 /// Encoded key/value pair list.
 pub type PairLi = Vec<(Vec<u8>, Vec<u8>)>;
 
+/// Keys returned by a key-only scan.
+///
+/// Keeping a distinct type from [`PairLi`] makes a projected key impossible to
+/// confuse with a stored empty value.
+pub type KeyLi = Vec<Vec<u8>>;
+
+/// One key-only scan page bounded by row count and key bytes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeyPage {
+  /// Logical keys in scan order.
+  pub key_li: KeyLi,
+  /// Whether the range may hold another row past this page.
+  pub has_more: bool,
+}
+
 /// Optional value list aligned with a key list.
 pub type ValueLi = Vec<Option<Vec<u8>>>;
 
@@ -46,6 +61,28 @@ pub fn bound_scan_byte(mut pair_li: PairLi, byte_max: usize) -> PairLi {
   }
   pair_li.truncate(keep);
   pair_li
+}
+
+/// Trims one key-only scan page so its key bytes stay within `byte_max`.
+///
+/// Zero `byte_max` disables the cap. The first key is always kept so a single
+/// oversized row can still make progress.
+#[must_use]
+fn bound_key_byte(mut key_li: KeyLi, byte_max: usize) -> KeyLi {
+  if byte_max == 0 {
+    return key_li;
+  }
+  let mut byte_cnt = 0_usize;
+  let mut keep = 0_usize;
+  for key in &key_li {
+    if keep > 0 && byte_cnt.saturating_add(key.len()) > byte_max {
+      break;
+    }
+    byte_cnt = byte_cnt.saturating_add(key.len());
+    keep += 1;
+  }
+  key_li.truncate(keep);
+  key_li
 }
 
 /// Appends the routes of one region piece, split at its bucket boundaries.
@@ -162,6 +199,60 @@ pub trait KvClient: KvIdentity + KvTxnRpc {
 
   /// Scans one range in descending key order.
   fn scan_reverse(&self, req: ScanReq) -> impl Future<Output = KvResult<PairLi>>;
+
+  /// Scans one range returning only keys.
+  ///
+  /// A key-only result is typed separately from [`PairLi`], so a projected key
+  /// cannot be mistaken for a stored empty value.
+  fn scan_key(&self, req: ScanReq) -> impl Future<Output = KvResult<KeyLi>> {
+    async move {
+      Ok(
+        self
+          .scan(req)
+          .await?
+          .into_iter()
+          .map(|(key, _)| key)
+          .collect(),
+      )
+    }
+  }
+
+  /// Scans one range in descending key order returning only keys.
+  fn scan_key_reverse(&self, req: ScanReq) -> impl Future<Output = KvResult<KeyLi>> {
+    async move {
+      Ok(
+        self
+          .scan_reverse(req)
+          .await?
+          .into_iter()
+          .map(|(key, _)| key)
+          .collect(),
+      )
+    }
+  }
+
+  /// Scans keys within both the row count and key byte bounds.
+  ///
+  /// Zero `byte_max` disables the byte cap. `KeyPage::has_more` is true when
+  /// the byte cap or `req.limit` stopped the scan before the range ended.
+  fn scan_key_byte(
+    &self,
+    req: ScanReq,
+    byte_max: usize,
+  ) -> impl Future<Output = KvResult<KeyPage>> {
+    async move {
+      let limit = usize::try_from(req.limit).unwrap_or(usize::MAX);
+      let fetched = self.scan_key(req).await?;
+      let fetched_cnt = fetched.len();
+      let key_li = bound_key_byte(fetched, byte_max);
+      let byte_stopped = key_li.len() < fetched_cnt;
+      let row_stopped = limit > 0 && fetched_cnt >= limit;
+      Ok(KeyPage {
+        key_li,
+        has_more: byte_stopped || row_stopped,
+      })
+    }
+  }
 
   /// Scans one range carrying at most `byte_max` key and value bytes.
   ///

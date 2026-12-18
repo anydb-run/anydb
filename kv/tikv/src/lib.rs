@@ -25,9 +25,9 @@ mod txn;
 mod usage;
 
 pub use backend::{
-  ClusterBackend, CoprReq, CoprTask, DestroyReq, GetReq, KvClient, KvIdentity, Route, ScanLockPage,
-  ScanLockReq, ScanLockResp, ScanReq, TikvCluster, bound_scan_byte, filter_lock_max_version,
-  locked_key_byte, locked_key_entry_cnt,
+  ClusterBackend, CoprReq, CoprTask, DestroyReq, GetReq, KeyLi, KeyPage, KvClient, KvIdentity,
+  Route, ScanLockPage, ScanLockReq, ScanLockResp, ScanReq, TikvCluster, bound_scan_byte,
+  filter_lock_max_version, locked_key_byte, locked_key_entry_cnt,
 };
 pub use cdc::{
   CdcBatch, CdcClient, CdcEvent, CdcOp, CdcPollReq, CdcPollResp, CdcSource, GrpcCdcSource,

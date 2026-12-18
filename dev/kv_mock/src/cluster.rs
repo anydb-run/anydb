@@ -21,13 +21,14 @@ use super::{
 };
 
 /// One in-memory physical range scan request.
-struct ScanRangeReq<'a> {
-  start: &'a [u8],
-  end: &'a [u8],
-  ts: u64,
-  limit: u32,
-  reverse: bool,
-  byte_max: usize,
+pub(super) struct ScanRangeReq<'a> {
+  pub(super) start: &'a [u8],
+  pub(super) end: &'a [u8],
+  pub(super) ts: u64,
+  pub(super) limit: u32,
+  pub(super) reverse: bool,
+  pub(super) byte_max: usize,
+  pub(super) key_only: bool,
 }
 
 impl MockCluster {
@@ -99,6 +100,7 @@ impl MockCluster {
         gc_state_fault_li: VecDeque::new(),
         internal_ddl_scan_cnt: 0,
         scan_limit_li: Vec::new(),
+        scan_key_only_li: Vec::new(),
         one_pc_enabled: true,
         conflict_once: false,
         prewrite_error_li: Vec::new(),
@@ -220,26 +222,32 @@ impl MockCluster {
 
   /// Scans physical keys in `[start, end)` at `ts`.
   pub fn scan_range(&self, start: &[u8], end: &[u8], ts: u64, limit: u32) -> PairLi {
-    self.scan_range_dir(ScanRangeReq {
-      start,
-      end,
-      ts,
-      limit,
-      reverse: false,
-      byte_max: 0,
-    })
+    self
+      .scan_range_dir(ScanRangeReq {
+        start,
+        end,
+        ts,
+        limit,
+        reverse: false,
+        byte_max: 0,
+        key_only: false,
+      })
+      .0
   }
 
   /// Scans physical keys in `[start, end)` in descending order at `ts`.
   pub fn scan_range_reverse(&self, start: &[u8], end: &[u8], ts: u64, limit: u32) -> PairLi {
-    self.scan_range_dir(ScanRangeReq {
-      start,
-      end,
-      ts,
-      limit,
-      reverse: true,
-      byte_max: 0,
-    })
+    self
+      .scan_range_dir(ScanRangeReq {
+        start,
+        end,
+        ts,
+        limit,
+        reverse: true,
+        byte_max: 0,
+        key_only: false,
+      })
+      .0
   }
 
   /// Scans physical keys in `[start, end)` stopping at a byte budget.
@@ -251,14 +259,17 @@ impl MockCluster {
     limit: u32,
     byte_max: usize,
   ) -> PairLi {
-    self.scan_range_dir(ScanRangeReq {
-      start,
-      end,
-      ts,
-      limit,
-      reverse: false,
-      byte_max,
-    })
+    self
+      .scan_range_dir(ScanRangeReq {
+        start,
+        end,
+        ts,
+        limit,
+        reverse: false,
+        byte_max,
+        key_only: false,
+      })
+      .0
   }
 
   /// Scans physical keys in `[start, end)` descending while stopping at a byte
@@ -271,17 +282,24 @@ impl MockCluster {
     limit: u32,
     byte_max: usize,
   ) -> PairLi {
-    self.scan_range_dir(ScanRangeReq {
-      start,
-      end,
-      ts,
-      limit,
-      reverse: true,
-      byte_max,
-    })
+    self
+      .scan_range_dir(ScanRangeReq {
+        start,
+        end,
+        ts,
+        limit,
+        reverse: true,
+        byte_max,
+        key_only: false,
+      })
+      .0
   }
 
-  fn scan_range_dir(&self, req: ScanRangeReq<'_>) -> PairLi {
+  pub(super) fn scan_range_page(&self, req: ScanRangeReq<'_>) -> (PairLi, bool) {
+    self.scan_range_dir(req)
+  }
+
+  fn scan_range_dir(&self, req: ScanRangeReq<'_>) -> (PairLi, bool) {
     let ScanRangeReq {
       start,
       end,
@@ -289,15 +307,24 @@ impl MockCluster {
       limit,
       reverse,
       byte_max,
+      key_only,
     } = req;
     let state = self.state.borrow();
     let mut out = Vec::new();
     let mut byte_cnt = 0_usize;
+    let mut has_more = false;
+    let row_byte = |key: &[u8], value: &[u8]| -> usize {
+      if key_only {
+        key.len()
+      } else {
+        key.len().saturating_add(value.len())
+      }
+    };
     let fits = |out_len: usize, byte_cnt: usize, key: &[u8], value: &[u8]| -> bool {
       if out_len >= limit as usize {
         return false;
       }
-      byte_max == 0 || out_len == 0 || byte_cnt.saturating_add(key.len() + value.len()) <= byte_max
+      byte_max == 0 || out_len == 0 || byte_cnt.saturating_add(row_byte(key, value)) <= byte_max
     };
     // Pending async commits are rare and short-lived; keep the common path a
     // plain committed-version scan.
@@ -319,30 +346,28 @@ impl MockCluster {
         for (key, version_li) in range.rev() {
           if let Some(value) = version_li.latest_at(ts) {
             if !fits(out.len(), byte_cnt, key, value) {
+              has_more = true;
               break;
             }
-            byte_cnt = byte_cnt.saturating_add(key.len() + value.len());
-            out.push((key.clone(), value.clone()));
-            if byte_max > 0 && byte_cnt >= byte_max {
-              break;
-            }
+            byte_cnt = byte_cnt.saturating_add(row_byte(key, value));
+            let value = if key_only { Vec::new() } else { value.clone() };
+            out.push((key.clone(), value));
           }
         }
       } else {
         for (key, version_li) in range {
           if let Some(value) = version_li.latest_at(ts) {
             if !fits(out.len(), byte_cnt, key, value) {
+              has_more = true;
               break;
             }
-            byte_cnt = byte_cnt.saturating_add(key.len() + value.len());
-            out.push((key.clone(), value.clone()));
-            if byte_max > 0 && byte_cnt >= byte_max {
-              break;
-            }
+            byte_cnt = byte_cnt.saturating_add(row_byte(key, value));
+            let value = if key_only { Vec::new() } else { value.clone() };
+            out.push((key.clone(), value));
           }
         }
       }
-      return out;
+      return (out, has_more);
     }
     // Async-commit mutations may still be locks, so the visible key set is the
     // union of committed versions and decided async-commit holders.
@@ -360,30 +385,28 @@ impl MockCluster {
       for key in key_li.keys().rev() {
         if let Some(value) = visible_value_at(&state, key, ts) {
           if !fits(out.len(), byte_cnt, key, &value) {
+            has_more = true;
             break;
           }
-          byte_cnt = byte_cnt.saturating_add(key.len() + value.len());
+          byte_cnt = byte_cnt.saturating_add(row_byte(key, &value));
+          let value = if key_only { Vec::new() } else { value };
           out.push((key.to_vec(), value));
-          if byte_max > 0 && byte_cnt >= byte_max {
-            break;
-          }
         }
       }
     } else {
       for key in key_li.keys() {
         if let Some(value) = visible_value_at(&state, key, ts) {
           if !fits(out.len(), byte_cnt, key, &value) {
+            has_more = true;
             break;
           }
-          byte_cnt = byte_cnt.saturating_add(key.len() + value.len());
+          byte_cnt = byte_cnt.saturating_add(row_byte(key, &value));
+          let value = if key_only { Vec::new() } else { value };
           out.push((key.to_vec(), value));
-          if byte_max > 0 && byte_cnt >= byte_max {
-            break;
-          }
         }
       }
     }
-    out
+    (out, has_more)
   }
 
   /// Live lock that a `RcCheckTs` read at `ts` must resolve, if any.
@@ -592,6 +615,11 @@ impl MockCluster {
   /// Limits of every scan observed, in call order.
   pub fn scan_limit_li(&self) -> Vec<u32> {
     self.state.borrow().scan_limit_li.clone()
+  }
+
+  /// Whether each observed scan used the key-only projection, in call order.
+  pub fn scan_key_only_li(&self) -> Vec<bool> {
+    self.state.borrow().scan_key_only_li.clone()
   }
 
   /// Commit timestamp of one already committed transaction.

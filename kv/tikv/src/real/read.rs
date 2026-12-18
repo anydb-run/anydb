@@ -19,10 +19,11 @@ use super::{
   step_regroup,
 };
 use crate::{
-  backend::{BufferGetReq, GetReq, HeartbeatReq, PairLi, ScanReq, ValueLi},
+  backend::{BufferGetReq, GetReq, HeartbeatReq, KeyLi, PairLi, ScanReq, ValueLi},
   copr::CoprBatch,
   error::{KvError, KvResult, LockedKey},
   join::JoinGuard,
+  keyspace::KeyspaceCodec,
   lock::ResolvedLockCache,
   region::RegionMeta,
   transport::is_conn_gone,
@@ -31,6 +32,78 @@ use crate::{
 
 /// Key/value pairs returned by one region read.
 type RegionPairLi = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// Output projection of one scan row.
+///
+/// The projection controls the wire `key_only` flag and converts each raw
+/// physical row, so key-only and value scans share routing, retry, accounting
+/// and boundary advancement without sharing a result type.
+pub(super) trait ScanProjection {
+  /// Wire `key_only` request flag.
+  const KEY_ONLY: bool;
+  /// One projected row.
+  type Out;
+
+  /// Key and value bytes counted against the per-request page budget.
+  fn row_byte(key: &[u8], value: &[u8]) -> usize;
+
+  /// Converts one physical row into its logical output.
+  fn convert(keyspace: &KeyspaceCodec, key: &[u8], value: Vec<u8>) -> KvResult<Self::Out>;
+
+  /// Logical key of one projected row.
+  fn out_key(out: &Self::Out) -> &[u8];
+
+  /// Payload bytes of one projected row.
+  fn out_byte(out: &Self::Out) -> usize;
+}
+
+/// Projection keeping full values, where an empty vector is a stored value.
+pub(super) struct PairProj;
+
+impl ScanProjection for PairProj {
+  const KEY_ONLY: bool = false;
+  type Out = (Vec<u8>, Vec<u8>);
+
+  fn row_byte(key: &[u8], value: &[u8]) -> usize {
+    key.len().saturating_add(value.len())
+  }
+
+  fn convert(keyspace: &KeyspaceCodec, key: &[u8], value: Vec<u8>) -> KvResult<Self::Out> {
+    Ok((keyspace.strip_key(key)?.to_vec(), value))
+  }
+
+  fn out_key(out: &Self::Out) -> &[u8] {
+    &out.0
+  }
+
+  fn out_byte(out: &Self::Out) -> usize {
+    out.0.len().saturating_add(out.1.len())
+  }
+}
+
+/// Projection keeping only keys.
+pub(super) struct KeyProj;
+
+impl ScanProjection for KeyProj {
+  const KEY_ONLY: bool = true;
+  type Out = Vec<u8>;
+
+  fn row_byte(key: &[u8], _value: &[u8]) -> usize {
+    key.len()
+  }
+
+  fn convert(keyspace: &KeyspaceCodec, key: &[u8], _value: Vec<u8>) -> KvResult<Self::Out> {
+    Ok(keyspace.strip_key(key)?.to_vec())
+  }
+
+  fn out_key(out: &Self::Out) -> &[u8] {
+    out
+  }
+
+  fn out_byte(out: &Self::Out) -> usize {
+    out.len()
+  }
+}
 
 /// Largest number of rows issued by one region scan request.
 ///
@@ -102,14 +175,24 @@ impl TiKvClient {
   ///
   /// An unready replica is propagated instead of being retried on the leader.
   pub(super) async fn scan(&self, req: ScanReq) -> KvResult<PairLi> {
-    self.scan_mode(&req, req.mode).await
+    self.scan_mode::<PairProj>(&req, req.mode).await
   }
 
   /// Scans one range in descending order in the caller-selected routing mode.
   ///
   /// An unready replica is propagated instead of being retried on the leader.
   pub(super) async fn scan_reverse(&self, req: ScanReq) -> KvResult<PairLi> {
-    self.scan_mode_reverse(&req, req.mode).await
+    self.scan_mode_reverse::<PairProj>(&req, req.mode).await
+  }
+
+  /// Scans one range returning only keys in the caller-selected routing mode.
+  pub(super) async fn scan_key(&self, req: ScanReq) -> KvResult<KeyLi> {
+    self.scan_mode::<KeyProj>(&req, req.mode).await
+  }
+
+  /// Scans one descending range returning only keys.
+  pub(super) async fn scan_key_reverse(&self, req: ScanReq) -> KvResult<KeyLi> {
+    self.scan_mode_reverse::<KeyProj>(&req, req.mode).await
   }
 
   /// Reads one region's key batch, resolving blocking locks.
@@ -485,7 +568,11 @@ impl TiKvClient {
   /// Regions are resolved one at a time from the cursor, so a range spanning
   /// more regions than the cache capacity still completes instead of failing
   /// the `split_range` whole-range check.
-  pub(super) async fn scan_mode(&self, req: &ScanReq, mode: ReadMode) -> KvResult<PairLi> {
+  pub(super) async fn scan_mode<P: ScanProjection>(
+    &self,
+    req: &ScanReq,
+    mode: ReadMode,
+  ) -> KvResult<Vec<P::Out>> {
     if req.limit == 0 {
       return Ok(Vec::new());
     }
@@ -530,7 +617,7 @@ impl TiKvClient {
                 start_key: region_cursor.clone(),
                 limit: issued_limit,
                 version: req.ts,
-                key_only: false,
+                key_only: P::KEY_ONLY,
                 reverse: false,
                 end_key: region_end.clone(),
                 sample_step: 0,
@@ -594,9 +681,9 @@ impl TiKvClient {
               other => return Err(other),
             }
           }
-          page_budget.observe(pair.key.len().saturating_add(pair.value.len()));
+          page_budget.observe(P::row_byte(&pair.key, &pair.value));
           region_cursor = next_key(&pair.key);
-          out.push((self.keyspace.strip_key(&pair.key)?.to_vec(), pair.value));
+          out.push(P::convert(&self.keyspace, &pair.key, pair.value)?);
         }
         if retry {
           continue;
@@ -620,7 +707,11 @@ impl TiKvClient {
   ///
   /// The upper region is located through `find_before` and every following
   /// step walks one region down, keeping only one region resident at a time.
-  pub(super) async fn scan_mode_reverse(&self, req: &ScanReq, mode: ReadMode) -> KvResult<PairLi> {
+  pub(super) async fn scan_mode_reverse<P: ScanProjection>(
+    &self,
+    req: &ScanReq,
+    mode: ReadMode,
+  ) -> KvResult<Vec<P::Out>> {
     if req.limit == 0 {
       return Ok(Vec::new());
     }
@@ -677,7 +768,7 @@ impl TiKvClient {
                 start_key: region_upper.clone(),
                 limit: issued_limit,
                 version: req.ts,
-                key_only: false,
+                key_only: P::KEY_ONLY,
                 reverse: true,
                 end_key: region_lower.clone(),
                 sample_step: 0,
@@ -740,9 +831,9 @@ impl TiKvClient {
               other => return Err(other),
             }
           }
-          page_budget.observe(pair.key.len().saturating_add(pair.value.len()));
+          page_budget.observe(P::row_byte(&pair.key, &pair.value));
           region_upper = pair.key.to_vec();
-          out.push((self.keyspace.strip_key(&pair.key)?.to_vec(), pair.value));
+          out.push(P::convert(&self.keyspace, &pair.key, pair.value)?);
         }
         if retry {
           continue;

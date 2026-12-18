@@ -2,9 +2,12 @@
 
 use core::future::Future;
 
-use super::TiKvClient;
+use super::{
+  TiKvClient,
+  read::{KeyProj, PairProj, ScanProjection},
+};
 use crate::{
-  backend::{PairLi, ScanReq, bound_scan_byte},
+  backend::{KeyPage, PairLi, ScanReq},
   error::KvResult,
 };
 
@@ -59,16 +62,25 @@ impl ScanByteChunk {
 }
 
 /// Runs one byte-bounded ascending scan through a caller-supplied raw fetch.
-async fn scan_byte_chunked<F, Fut>(req: ScanReq, byte_max: usize, mut fetch: F) -> KvResult<PairLi>
+///
+/// Returns the projected rows and whether the byte or row cap stopped the scan
+/// before the range ended.
+async fn scan_byte_chunked<P, F, Fut>(
+  req: ScanReq,
+  byte_max: usize,
+  mut fetch: F,
+) -> KvResult<(Vec<P::Out>, bool)>
 where
+  P: ScanProjection,
   F: FnMut(ScanReq) -> Fut,
-  Fut: Future<Output = KvResult<PairLi>>,
+  Fut: Future<Output = KvResult<Vec<P::Out>>>,
 {
   let mut out = Vec::new();
   let mut cursor = req.begin.clone();
   let mut byte_cnt = 0_usize;
   let mut row_left = req.limit;
   let mut chunk = ScanByteChunk::new();
+  let mut truncated = false;
   while row_left > 0 {
     let mut sub = req.clone();
     sub.begin = cursor.clone();
@@ -80,29 +92,35 @@ where
     }
     let fetch_cnt = pair_li.len();
     let mut stop = false;
-    for (key, value) in pair_li {
-      let row_byte = key.len().saturating_add(value.len());
+    for item in pair_li {
+      let row_byte = P::out_byte(&item);
       if !out.is_empty() && byte_cnt.saturating_add(row_byte) > byte_max {
         stop = true;
         break;
       }
       byte_cnt = byte_cnt.saturating_add(row_byte);
       chunk.observe(row_byte);
-      cursor = key.clone();
+      cursor.clear();
+      cursor.extend_from_slice(P::out_key(&item));
       cursor.push(0);
       row_left = row_left.saturating_sub(1);
-      out.push((key, value));
+      out.push(item);
     }
-    if stop || byte_cnt >= byte_max {
+    if stop {
+      truncated = true;
       break;
     }
     let fetch_u32 = u32::try_from(fetch_cnt).map_or(chunk_limit, |cnt| cnt.min(chunk_limit));
     if fetch_u32 < chunk_limit {
       break;
     }
+    if byte_cnt >= byte_max || row_left == 0 {
+      truncated = true;
+      break;
+    }
     chunk.plan_next(byte_max.saturating_sub(byte_cnt));
   }
-  Ok(bound_scan_byte(out, byte_max))
+  Ok((out, truncated))
 }
 
 impl TiKvClient {
@@ -113,13 +131,35 @@ impl TiKvClient {
   /// unbounded response.
   pub(super) async fn scan_byte(&self, req: ScanReq, byte_max: usize) -> KvResult<PairLi> {
     if byte_max == 0 {
-      return self.scan_mode(&req, req.mode).await;
+      return self.scan_mode::<PairProj>(&req, req.mode).await;
     }
     let mode = req.mode;
-    scan_byte_chunked(req, byte_max, |sub| async move {
-      self.scan_mode(&sub, mode).await
-    })
-    .await
+    let (pair_li, _) =
+      scan_byte_chunked::<PairProj, _, _>(req, byte_max, |sub| async move {
+        self.scan_mode::<PairProj>(&sub, mode).await
+      })
+      .await?;
+    Ok(pair_li)
+  }
+
+  /// Scans one ascending range returning keys within count and key byte bounds.
+  pub(super) async fn scan_key_byte(&self, req: ScanReq, byte_max: usize) -> KvResult<KeyPage> {
+    if req.limit == 0 {
+      return Ok(KeyPage::default());
+    }
+    if byte_max == 0 {
+      let key_li = self.scan_mode::<KeyProj>(&req, req.mode).await?;
+      let has_more =
+        u32::try_from(key_li.len()).unwrap_or(u32::MAX) >= req.limit && req.limit > 0;
+      return Ok(KeyPage { key_li, has_more });
+    }
+    let mode = req.mode;
+    let (key_li, has_more) =
+      scan_byte_chunked::<KeyProj, _, _>(req, byte_max, |sub| async move {
+        self.scan_mode::<KeyProj>(&sub, mode).await
+      })
+      .await?;
+    Ok(KeyPage { key_li, has_more })
   }
 }
 
@@ -132,7 +172,7 @@ mod test {
   use hio::MockRuntime;
   use hipstr::LocalHipStr;
 
-  use super::{SCAN_BYTE_CHUNK_MAX, scan_byte_chunked};
+  use super::{SCAN_BYTE_CHUNK_MAX, PairProj, scan_byte_chunked};
   use crate::{
     backend::{PairLi, ScanReq},
     error::KvResult,
@@ -158,7 +198,7 @@ mod test {
     let limit_li = Rc::new(RefCell::new(Vec::new()));
     let record = Rc::clone(&limit_li);
     let runtime = MockRuntime::new().expect("mock runtime");
-    let out = runtime.block_on(scan_byte_chunked(req, byte_max, move |sub| {
+    let out = runtime.block_on(scan_byte_chunked::<PairProj, _, _>(req, byte_max, move |sub| {
       record.borrow_mut().push(sub.limit);
       let mut page = Vec::new();
       for (key, value) in &pair_li {
@@ -178,7 +218,7 @@ mod test {
         result
       }
     }));
-    let out = out.expect("scan result");
+    let (out, _) = out.expect("scan result");
     let limit_li = limit_li.borrow().clone();
     (out, limit_li)
   }
