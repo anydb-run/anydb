@@ -7,41 +7,6 @@ use bigdecimal::BigDecimal;
 
 include!("covering_codec.rs");
 
-/// Maximum handles remembered by the streamed index dedupe window.
-const INDEX_DEDUPE_CAP: usize = 4096;
-
-/// Bounded first-seen dedupe for streamed index handles.
-struct BoundedDedupe {
-  seen: HashSet<Vec<u8>>,
-  order: VecDeque<Vec<u8>>,
-  cap: usize,
-}
-
-impl BoundedDedupe {
-  /// Creates a window holding at most `cap` handles.
-  fn new(cap: usize) -> Self {
-    Self {
-      seen: HashSet::default(),
-      order: VecDeque::new(),
-      cap: cap.max(1),
-    }
-  }
-
-  /// Records one handle and reports whether it was new inside the window.
-  fn insert(&mut self, key: Vec<u8>) -> bool {
-    if !self.seen.insert(key.clone()) {
-      return false;
-    }
-    self.order.push_back(key);
-    if self.order.len() > self.cap
-      && let Some(evicted) = self.order.pop_front()
-    {
-      self.seen.remove(&evicted);
-    }
-    true
-  }
-}
-
 /// Builds a storage handle from the typed key values of one index row.
 fn typed_handle(ty_li: &[SqlType], val_li: &[OwnedDatum]) -> Option<Handle> {
   if let ([ty], [val]) = (ty_li, val_li) {
@@ -73,13 +38,15 @@ fn index_supports_copr(table: &TableMeta, index: &IndexMeta) -> bool {
 struct CoveringLocalAdd {
   key: Vec<u8>,
   value: Vec<u8>,
-  handle_key: Vec<u8>,
+  /// Handle of a non-unique index entry, retained for exact dedupe.
+  handle: Option<Handle>,
 }
 
 /// Buffered DAG index entry with already reconstructed covering columns.
 struct CoveringDagRow {
   key: Vec<u8>,
-  handle_key: Vec<u8>,
+  /// Handle of a non-unique index entry, retained for exact dedupe.
+  handle: Option<Handle>,
   row_val: Vec<OwnedDatum>,
 }
 
@@ -322,12 +289,12 @@ impl<B: KvClient> IndexLookUpExec<B> {
           };
           match &last.value {
             Some(val) => {
-              let handle_key = if index.dedupe {
+              let handle = if index.dedupe {
                 let entry = IndexEntry {
                   key: key_bytes.to_vec(),
                   value: val.clone(),
                 };
-                index.spec.decode(&entry)?.handle.encode_handle()
+                Some(index.spec.decode(&entry)?.handle)
               } else {
                 index.spec.decode_covering_bytes_into(
                   key_bytes,
@@ -336,12 +303,12 @@ impl<B: KvClient> IndexLookUpExec<B> {
                   &mut cov.key_buf,
                   &mut cov.include_buf,
                 )?;
-                Vec::new()
+                None
               };
               cov.local_add_li.push(CoveringLocalAdd {
                 key: key_bytes.to_vec(),
                 value: val.clone(),
-                handle_key,
+                handle,
               });
               index.local_put = true;
             }
@@ -546,15 +513,11 @@ impl<B: KvClient> IndexLookUpExec<B> {
                 continue;
               };
               let key = index.row_index_key(&row, &handle)?;
-              let handle_key = if index.dedupe {
-                handle.encode_handle()
-              } else {
-                Vec::new()
-              };
+              let handle = index.dedupe.then_some(handle);
               materialize_copr_covering_row(&cov.plan.col_li, &row, &mut cov.row_buf)?;
               cov.dag_buf.push_back(CoveringDagRow {
                 key,
-                handle_key,
+                handle,
                 row_val: cov.row_buf.clone(),
               });
             }
@@ -608,7 +571,9 @@ impl<B: KvClient> IndexLookUpExec<B> {
             break;
           };
           cov.local_pos = cov.local_pos.saturating_add(1);
-          if index.dedupe && !index.seen.insert(local.handle_key.clone()) {
+          if let Some(handle) = &local.handle
+            && !index.seen.insert(handle.clone())
+          {
             continue;
           }
           index.spec.decode_covering_bytes_into(
@@ -644,7 +609,9 @@ impl<B: KvClient> IndexLookUpExec<B> {
         if index.local_del_li.contains(&dag_row.key) {
           continue;
         }
-        if index.dedupe && !index.seen.insert(dag_row.handle_key) {
+        if let Some(handle) = dag_row.handle
+          && !index.seen.insert(handle)
+        {
           continue;
         }
         if let Some(residual) = &self.residual

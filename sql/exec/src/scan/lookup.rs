@@ -19,7 +19,8 @@ struct IndexSide<B: KvClient = TiKvClient> {
   origin_stop: Vec<u8>,
   reverse: bool,
   dedupe: bool,
-  seen: BoundedDedupe,
+  /// Exact set of handles already emitted by this index side.
+  seen: HashSet<Handle>,
   page_size: usize,
   max_page_size: usize,
   done: bool,
@@ -308,9 +309,10 @@ impl<B: KvClient> IndexSide<B> {
 /// Two-stage index lookup: sorted handles feed a bounded `batch_get`.
 ///
 /// The index side can either receive an already materialized handle list or
-/// stream key-only index pages itself. Streamed pages ramp their size, dedupe
-/// handles in a bounded window and yield one bounded table batch per pull, so a
-/// large index never materializes every handle before the first row appears.
+/// stream key-only index pages itself. Streamed pages ramp their size and keep
+/// an exact seen-handle set for non-unique indexes, yielding one bounded table
+/// batch per pull so a large index never materializes every handle before the
+/// first row appears.
 pub struct IndexLookUpExec<B: KvClient = TiKvClient> {
   store: Box<TableStore>,
   txn: Rc<Mutex<SqlTxn<B>>>,
@@ -394,7 +396,7 @@ impl<B: KvClient> IndexLookUpExec<B> {
       stop,
       reverse: false,
       dedupe: !index.unique,
-      seen: BoundedDedupe::new(INDEX_DEDUPE_CAP),
+      seen: HashSet::default(),
       page_size: 64,
       max_page_size: 1024,
       done: false,
@@ -521,8 +523,8 @@ impl<B: KvClient> IndexLookUpExec<B> {
   ///
   /// The compiled index side survives: a correlated or `LATERAL` re-execution
   /// resets the operator per outer row and must stream its range again, so
-  /// only the pagination range, the exhausted stream and the streamed dedupe
-  /// window restart.
+  /// only the pagination range, the exhausted stream and the exact seen-handle
+  /// set restart.
   pub fn reset(&mut self) {
     self.emitted = 0;
     self.cursor = 0;
@@ -532,7 +534,7 @@ impl<B: KvClient> IndexLookUpExec<B> {
       index.stop = index.origin_stop.clone();
       index.done = index.range_is_empty();
       index.stream = None;
-      index.seen = BoundedDedupe::new(INDEX_DEDUPE_CAP);
+      index.seen.clear();
       index.reset_local();
     }
     if let Some(cov) = &mut self.covering {
@@ -669,7 +671,7 @@ impl<B: KvClient> IndexLookUpExec<B> {
         let entry = IndexEntry { key, value };
         let decoded = index.spec.decode(&entry)?;
         let handle = decoded.handle;
-        if !index.dedupe || index.seen.insert(handle.encode_handle()) {
+        if !index.dedupe || index.seen.insert(handle.clone()) {
           self.pending.push(handle);
         }
       }
@@ -731,7 +733,7 @@ impl<B: KvClient> IndexLookUpExec<B> {
         };
         let handle = handle.clone();
         index.local_pos = index.local_pos.saturating_add(1);
-        if !index.dedupe || index.seen.insert(handle.encode_handle()) {
+        if !index.dedupe || index.seen.insert(handle.clone()) {
           self.pending.push(handle);
         }
         continue;
@@ -745,7 +747,7 @@ impl<B: KvClient> IndexLookUpExec<B> {
       if key.is_some_and(|key| index.local_del_li.contains(&key)) {
         continue;
       }
-      if !index.dedupe || index.seen.insert(handle.encode_handle()) {
+      if !index.dedupe || index.seen.insert(handle.clone()) {
         self.pending.push(handle);
       }
     }
