@@ -8,6 +8,7 @@ mod error;
 mod global_index;
 mod key_codec;
 mod layout;
+mod r8k9_row_structure;
 mod row_v2;
 mod time;
 mod varint;

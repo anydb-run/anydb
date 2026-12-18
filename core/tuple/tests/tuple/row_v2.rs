@@ -250,13 +250,13 @@ fn rejects_truncated_and_bad_version() {
 }
 
 #[test]
-fn overlap_survives_the_o1_parse() -> TestResult {
+fn r8k9_overlap_is_rejected_by_parse() {
   // version | flag | non-null cnt | null cnt | value id | null id | offset | value
   let malformed = [0x80, 0, 1, 0, 1, 0, 1, 1, 1, 0, 7];
-  let row = RowV2::parse(&malformed)?;
-  assert_eq!(row.get(1)?, Some(&[7_u8][..]));
-  assert!(row.is_null(1));
-  Ok(())
+  assert!(matches!(
+    RowV2::parse(&malformed),
+    Err(Error::ColumnOrder(1))
+  ));
 }
 
 #[test]

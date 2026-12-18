@@ -11,10 +11,12 @@ use super::{
 use crate::error::{Error, Result};
 
 impl<'a> RowV2<'a> {
-  /// Splits the header in constant time.
+  /// Splits the frame and validates the column structure once.
   ///
-  /// Structural order, offset monotonicity and identifier disjointness are not
-  /// checked here so point lookups stay `O(1)`.
+  /// Validation is a single `O(C)` pass over the identifiers and offsets. It
+  /// rejects unsorted or duplicated identifiers, non-null/null overlap,
+  /// regressing offsets and a payload endpoint that disagrees with the frame
+  /// before any accessor may trust the lists for binary search.
   pub fn parse(origin: &'a [u8]) -> Result<Self> {
     let (header, mut cursor) =
       RowV2Header::ref_from_prefix(origin).map_err(|_| Error::UnexpectedEof("row v2 header"))?;
@@ -105,7 +107,7 @@ impl<'a> RowV2<'a> {
       (cursor, None, 0, false)
     };
 
-    Ok(Self {
+    let row = Self {
       big,
       non_null_cnt,
       non_null_id,
@@ -115,7 +117,69 @@ impl<'a> RowV2<'a> {
       checksum,
       extra,
       has_extra,
-    })
+    };
+    row.validate_structure()?;
+    Ok(row)
+  }
+
+  /// Verifies both sorted identifier lists, their disjointness, offset
+  /// monotonicity and the payload endpoint in one merged walk.
+  fn validate_structure(&self) -> Result<()> {
+    let null_cnt = null_cnt_of(self.null_id, self.big);
+    let mut non_null_pos = 0_usize;
+    let mut null_pos = 0_usize;
+    let mut prev_non_null_id = 0_i64;
+    let mut prev_null_id = 0_i64;
+    let mut prev_offset = 0_usize;
+    while non_null_pos < self.non_null_cnt || null_pos < null_cnt {
+      let non_null_id = (non_null_pos < self.non_null_cnt).then(|| self.id_at(non_null_pos));
+      let null_id = (null_pos < null_cnt).then(|| self.null_id_at(null_pos));
+      let step = match (non_null_id, null_id) {
+        (Some(left), Some(right)) if left == right => return Err(Error::ColumnOrder(left)),
+        (Some(left), Some(right)) if left < right => Some((true, left)),
+        (Some(_), Some(right)) => Some((false, right)),
+        (Some(left), None) => Some((true, left)),
+        (None, Some(right)) => Some((false, right)),
+        (None, None) => None,
+      };
+      let Some((is_non_null, id)) = step else {
+        break;
+      };
+      if id < ID_MIN {
+        return Err(Error::InvalidColumnId(id));
+      }
+      if is_non_null {
+        if non_null_pos > 0 && id <= prev_non_null_id {
+          return Err(Error::ColumnOrder(id));
+        }
+        let offset = self.offset_at(non_null_pos).ok_or(Error::InvalidLength {
+          kind: "row offset",
+          actual: non_null_pos,
+        })?;
+        if offset < prev_offset {
+          return Err(Error::InvalidLength {
+            kind: "row offset",
+            actual: offset,
+          });
+        }
+        prev_offset = offset;
+        prev_non_null_id = id;
+        non_null_pos += 1;
+      } else {
+        if null_pos > 0 && id <= prev_null_id {
+          return Err(Error::ColumnOrder(id));
+        }
+        prev_null_id = id;
+        null_pos += 1;
+      }
+    }
+    if prev_offset != self.value.len() {
+      return Err(Error::InvalidLength {
+        kind: "row payload",
+        actual: self.value.len(),
+      });
+    }
+    Ok(())
   }
 
   /// Reads one non-null identifier.
@@ -194,6 +258,7 @@ impl<'a> RowV2<'a> {
     F: FnMut(i64, RowCell<'a>) -> CoreResult<(), E>,
     E: From<Error>,
   {
+    let null_cnt = null_cnt_of(self.null_id, self.big);
     let mut non_null_pos = 0_usize;
     let mut null_pos = 0_usize;
     for &column_id in id_li {
@@ -205,11 +270,10 @@ impl<'a> RowV2<'a> {
         visit(column_id, RowCell::Value(value))?;
         continue;
       }
-      while null_pos < null_cnt_of(self.null_id, self.big) && self.null_id_at(null_pos) < column_id
-      {
+      while null_pos < null_cnt && self.null_id_at(null_pos) < column_id {
         null_pos += 1;
       }
-      if null_pos < null_cnt_of(self.null_id, self.big) && self.null_id_at(null_pos) == column_id {
+      if null_pos < null_cnt && self.null_id_at(null_pos) == column_id {
         visit(column_id, RowCell::Null)?;
       } else {
         visit(column_id, RowCell::Absent)?;
