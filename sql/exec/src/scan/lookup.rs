@@ -85,6 +85,11 @@ impl<B: KvClient> IndexSide<B> {
     !self.local_add_li.is_empty() || !self.local_del_li.is_empty()
   }
 
+  /// Whether the current half-open scan range is empty.
+  fn range_is_empty(&self) -> bool {
+    !self.stop.is_empty() && self.start >= self.stop
+  }
+
   /// Restarts the local merge state for a new execution.
   fn reset_local(&mut self) {
     self.local_ready = false;
@@ -452,8 +457,10 @@ impl<B: KvClient> IndexLookUpExec<B> {
       if !stop.is_empty() && (index.stop.is_empty() || stop < index.stop) {
         index.stop = stop;
       }
-      if !index.stop.is_empty() && index.start >= index.stop {
+      if index.range_is_empty() {
         index.done = true;
+        // Collapse to a degenerate range so overlay scans never see reversed bounds.
+        index.start = index.stop.clone();
       }
       index.stream = None;
       index.plan = None;
@@ -515,7 +522,7 @@ impl<B: KvClient> IndexLookUpExec<B> {
     if let Some(index) = &mut self.index {
       index.start = index.origin_start.clone();
       index.stop = index.origin_stop.clone();
-      index.done = false;
+      index.done = index.range_is_empty();
       index.stream = None;
       index.seen = BoundedDedupe::new(INDEX_DEDUPE_CAP);
       index.reset_local();
