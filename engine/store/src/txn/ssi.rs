@@ -453,9 +453,7 @@ impl<B: KvClient> SqlTxn<B> {
         .map(|((key, _), _)| key.clone())
         .collect();
       if !historical_li.is_empty() {
-        deleted += self
-          .delete_epoch_batch(historical_li, start_ts)
-          .await?;
+        deleted += self.delete_epoch_batch(historical_li, start_ts).await?;
       }
       if !full_page {
         break;
@@ -478,8 +476,10 @@ impl<B: KvClient> SqlTxn<B> {
     let Some(primary) = key_li.first().cloned() else {
       return Ok(0);
     };
-    let mutation_li: Vec<MutationEntry> =
-      key_li.iter().map(|key| MutationEntry::delete(key)).collect();
+    let mutation_li: Vec<MutationEntry> = key_li
+      .iter()
+      .map(|key| MutationEntry::delete(key))
+      .collect();
     match commit_mutation_li_at(
       &self.backend,
       start_ts,
@@ -575,7 +575,6 @@ async fn check_range_locks<B: KvClient>(
       .await
     {
       Ok(resp) => resp,
-      Err(KvError::RegionError("scan_lock is not supported")) => return Ok(()),
       Err(err) => return Err(Error::from(err)),
     };
     for lock in &resp.lock_li {
