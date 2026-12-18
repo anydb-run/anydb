@@ -6,7 +6,7 @@
 //! dispatch, keeping all execution strictly `!Send` inside one `hio` worker or
 //! infra core.
 
-use core::future::Future;
+use core::{future::Future, num::NonZeroU32};
 
 use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, TimeoutBudget, UserId};
 use anydb_org::{DbEngine, DbReceipt, DbRequest};
@@ -321,6 +321,22 @@ pub trait GroupAdminSpi {
     owner: Option<(OrgId, UserId)>,
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<u32>>;
+
+  /// Sets the platform-authorized relative scheduling weight of an organization.
+  fn set_org_weight(
+    &self,
+    identity: &AdminIdentity,
+    org_id: OrgId,
+    weight: u32,
+    budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<bool>>;
+
+  /// Reads the effective relative scheduling weight of `org_id`.
+  fn effective_org_weight(
+    &self,
+    org_id: OrgId,
+    budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<NonZeroU32>>;
 }
 
 /// Management account freeze marker operations.

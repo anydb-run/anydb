@@ -9,9 +9,13 @@ use core::{
   pin::Pin,
   task::{Context, Poll},
 };
-use std::{path::PathBuf, rc::Rc, time::Instant};
+use std::{
+  path::PathBuf,
+  rc::Rc,
+  time::{Duration, Instant},
+};
 
-use anydb_base::{DatabaseId, OrgId, OwnedDatum, TimeoutBudget, TimeoutKind, now_us};
+use anydb_base::{DatabaseId, OrgId, OwnedDatum, TimeoutBudget, TimeoutKind, cpu, now_us};
 use anydb_expr::{EvalEffect, EvalPolicy};
 use anydb_kv::{KvClient, RpcUsage, TiKvClient};
 use anydb_plan::opt::DagRuntimeStat;
@@ -22,7 +26,7 @@ use hio::{
   Either,
   rt::tuning::SchedGroup,
   sync::{AbortFut, AbortToken},
-  time::{Sleep, sleep_until, timeout_at},
+  time::{Sleep, sleep, sleep_until, timeout_at},
 };
 use ihash::HashMap;
 
@@ -226,12 +230,15 @@ impl<D: SqlDialect, P: SysViewHostSpi, B: KvClient> ExecContext<D, P, B> {
   /// Builds a context for an explicit dialect and provider.
   pub fn new_in(budget: TimeoutBudget) -> Self {
     let ambient = AmbientState::new(budget, None);
+    let org = cpu::current_org();
+    let org_id = org.unwrap_or(OrgId::new(0));
+    let group = org.and_then(cpu::org_sched_group).unwrap_or_default();
     Self {
       budget,
       abort: None,
-      group: SchedGroup::default(),
+      group,
       work_mem: 64 * 1024 * 1024,
-      org_id: OrgId::new(0),
+      org_id,
       db_id: DatabaseId::new(0),
       usage: UsageAccumulator::new(),
       max_row: None,
@@ -358,10 +365,13 @@ impl<D: SqlDialect, P: SysViewHostSpi, B: KvClient> ExecContext<D, P, B> {
     }
   }
 
-  /// Binds the billing identity.
-  pub const fn with_identity(mut self, org: OrgId, db: DatabaseId) -> Self {
+  /// Binds the billing identity and the organization scheduling group.
+  pub fn with_identity(mut self, org: OrgId, db: DatabaseId) -> Self {
     self.org_id = org;
     self.db_id = db;
+    if let Some(group) = cpu::org_sched_group(org) {
+      self.group = group;
+    }
     self
   }
 
@@ -407,6 +417,12 @@ impl<D: SqlDialect, P: SysViewHostSpi, B: KvClient> ExecContext<D, P, B> {
   /// once so a large query cannot starve its core.
   pub async fn checkpoint(&mut self) -> Result<()> {
     self.checkpoint_sync()?;
+    if self.org_id.get() != 0 {
+      let pause = cpu::org_pause(self.org_id);
+      if pause != 0 {
+        sleep(Duration::from_nanos(pause)).await;
+      }
+    }
     if hio::need_preempt() {
       hio::maybe_yield().await;
     }

@@ -1,6 +1,6 @@
 //! Reserved `<prefix>_sys` admin table IDs and byte-ordered key codecs.
 //!
-//! Every row uses `b't' || encode_i64(table_id) || b"_r"` in `[208, 215)` inside
+//! Every row uses `b't' || encode_i64(table_id) || b"_r"` in `[208, 216)` inside
 //! `ZONE_USAGE` (`[192, 256)`), sitting well above `META_STREAM_END` so admin
 //! writes never trigger metadata CDC invalidations and never collide with any
 //! business engine keyspace.
@@ -27,6 +27,8 @@ pub const SYS_ADMIN_USAGE_PUB: i64 = 212;
 pub const SYS_ADMIN_BILL: i64 = 213;
 /// Published monthly payment table: `org_id (8B) || month (4B) || tx_id -> payment JSON`.
 pub const SYS_ADMIN_PAYMENT: i64 = 214;
+/// Organization scheduling weight table: `org_id (u64 BE) -> weight (u32 BE)`.
+pub const SYS_ADMIN_ORG_WEIGHT: i64 = 215;
 
 const _: () = assert!(in_zone(SYS_ADMIN_GROUP, SystemZone::Usage));
 const _: () = assert!(in_zone(SYS_ADMIN_GROUP_ORG, SystemZone::Usage));
@@ -35,7 +37,9 @@ const _: () = assert!(in_zone(SYS_ADMIN_ACCOUNT_FROZEN, SystemZone::Usage));
 const _: () = assert!(in_zone(SYS_ADMIN_USAGE_PUB, SystemZone::Usage));
 const _: () = assert!(in_zone(SYS_ADMIN_BILL, SystemZone::Usage));
 const _: () = assert!(in_zone(SYS_ADMIN_PAYMENT, SystemZone::Usage));
+const _: () = assert!(in_zone(SYS_ADMIN_ORG_WEIGHT, SystemZone::Usage));
 const _: () = assert!(SYS_ADMIN_GROUP > anydb_usage::SYS_USAGE_STORAGE_GAP);
+const _: () = assert!(SYS_ADMIN_ORG_WEIGHT > SYS_ADMIN_PAYMENT);
 
 const TAG_USAGE_MANIFEST: u8 = b'm';
 const TAG_USAGE_DETAIL: u8 = b'u';
@@ -155,6 +159,22 @@ pub fn parse_group_user_key(key: &[u8]) -> Option<(u64, u64, u32)> {
     u64::from_be_bytes(uid_buf),
     u32::from_be_bytes(grp_buf),
   ))
+}
+
+#[inline]
+pub fn org_weight_key(org_id: u64) -> Vec<u8> {
+  let mut out = table_prefix_with(SYS_ADMIN_ORG_WEIGHT, 8);
+  out.extend_from_slice(&org_id.to_be_bytes());
+  out
+}
+
+#[inline]
+pub fn parse_org_weight_key(key: &[u8]) -> Option<u64> {
+  if key.len() != PREFIX_LEN + 8 {
+    return None;
+  }
+  let org_buf: [u8; 8] = key[PREFIX_LEN..].try_into().ok()?;
+  Some(u64::from_be_bytes(org_buf))
 }
 
 #[inline]

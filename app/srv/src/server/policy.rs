@@ -5,7 +5,7 @@ use std::{num::NonZeroU32, rc::Rc, time::Duration};
 use anydb_admin_core::{GroupAdminSpi as _, TiKvAdminPlane};
 use anydb_base::{
   TimeoutBudget,
-  cpu::{GroupCache, GroupPolicy},
+  cpu::{GroupCache, GroupPolicy, ORG_WEIGHT_DEFAULT},
 };
 use anydb_kv::KvClient;
 use hio::{spawn_local, time::timeout};
@@ -44,7 +44,18 @@ impl ModuleScope {
           .ok()
           .and_then(|res| res.ok())
           .and_then(NonZeroU32::new);
-        request.complete(limit);
+        let weight = if limit.is_some()
+          && let Some(remaining) = LOOKUP_TIMEOUT.checked_sub(request.started.elapsed())
+        {
+          timeout(remaining, plane.effective_org_weight(request.org, budget))
+            .await
+            .ok()
+            .and_then(|res| res.ok())
+            .unwrap_or(ORG_WEIGHT_DEFAULT)
+        } else {
+          ORG_WEIGHT_DEFAULT
+        };
+        request.complete_with_weight(limit, weight);
       }
     });
     Ok(())

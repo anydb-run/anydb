@@ -9,6 +9,7 @@
 
 use core::num::NonZeroU32;
 
+use anydb_base::cpu::{current_org, org_sched_group};
 use hio::rt::tuning::{DEFAULT_SHARE, SchedGroup, try_group_share, try_set_group_share};
 
 /// Raw identifier of the foreground OLTP scheduling group.
@@ -53,10 +54,17 @@ pub enum SchedClass {
 
 impl SchedClass {
   /// Scheduling group carrying this class.
+  ///
+  /// Foreground work of an authenticated organization uses that organization's
+  /// WFQ group when one is assigned, so extra connections inside the same
+  /// organization share one group instead of multiplying its foreground share.
+  /// Background maintenance always stays in its separate group.
   #[inline]
-  pub const fn group(self) -> SchedGroup {
+  pub fn group(self) -> SchedGroup {
     match self {
-      Self::Oltp => OLTP_GROUP,
+      Self::Oltp => current_org()
+        .and_then(org_sched_group)
+        .unwrap_or(OLTP_GROUP),
       Self::Background => BACKGROUND_GROUP,
     }
   }

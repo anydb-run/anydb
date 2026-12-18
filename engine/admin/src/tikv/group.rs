@@ -1,9 +1,9 @@
 //! CPU group definition, org authorization, and user selection on TiKV.
 
-use core::slice::from_ref;
+use core::{num::NonZeroU32, slice::from_ref};
 use std::collections::BTreeSet;
 
-use anydb_base::{OrgId, TimeoutBudget, UserId};
+use anydb_base::{OrgId, TimeoutBudget, UserId, cpu::ORG_WEIGHT_DEFAULT};
 use anydb_kv::KvClient;
 use anydb_org::Error as OrgError;
 
@@ -13,7 +13,8 @@ use crate::{
   key::{
     group_key, group_org_all_prefix, group_org_key, group_org_prefix, group_prefix,
     group_user_all_prefix, group_user_key, group_user_org_prefix, group_user_prefix,
-    parse_group_key, parse_group_org_key, parse_group_user_key, prefix_range, scan_range_from,
+    org_weight_key, parse_group_key, parse_group_org_key, parse_group_user_key, prefix_range,
+    scan_range_from,
   },
   model::{AdminIdentity, CpuGroup, OrgCpuGroup, Page, UserCpuGroup},
   rule::{DEFAULT_GROUP, DEFAULT_GROUP_LI},
@@ -427,5 +428,50 @@ impl<B: KvClient + Clone + 'static> GroupAdminSpi for TiKvAdminPlane<B> {
       return Err(Error::GroupNotFound);
     }
     Ok(max_ms)
+  }
+
+  async fn set_org_weight(
+    &self,
+    identity: &AdminIdentity,
+    org_id: OrgId,
+    weight: u32,
+    budget: TimeoutBudget,
+  ) -> Result<bool> {
+    identity.require_platform()?;
+    if org_id.get() == 0 {
+      return Err(OrgError::UnknownOrg.into());
+    }
+    let weight = NonZeroU32::new(weight).ok_or(Error::InvalidInput(
+      "organization scheduling weight must be positive",
+    ))?;
+    if self.org.get_org(org_id, budget).await?.is_none() {
+      return Err(OrgError::UnknownOrg.into());
+    }
+    let key = org_weight_key(org_id.get());
+    let encoded = weight.get().to_be_bytes();
+    let mut txn = self.begin_optimistic(budget).await?;
+    let existing = txn.get(&key).await?;
+    if existing.as_deref() == Some(encoded.as_slice()) {
+      txn.rollback().await?;
+      return Ok(false);
+    }
+    txn.put(&key, &encoded)?;
+    txn.commit().await?;
+    Ok(existing.is_none())
+  }
+
+  async fn effective_org_weight(&self, org_id: OrgId, budget: TimeoutBudget) -> Result<NonZeroU32> {
+    Self::check_budget(budget)?;
+    if org_id.get() == 0 {
+      return Err(OrgError::UnknownOrg.into());
+    }
+    let ts = self.control.tso().await?;
+    let Some(raw) = self
+      .get_at(org_weight_key(org_id.get()), ts, budget)
+      .await?
+    else {
+      return Ok(ORG_WEIGHT_DEFAULT);
+    };
+    NonZeroU32::new(decode_cpu_ms(&raw)?).ok_or(Error::Corrupt)
   }
 }
