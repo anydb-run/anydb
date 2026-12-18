@@ -24,7 +24,7 @@ use crate::{
   txn::types::{MutationOverlay, UsageDelta, UsageHolder, UsageObject},
   usage::{
     USAGE_SIDECAR_MARKER_VALUE, decode_usage_owner, encode_usage_owner, is_gin_sidecar_key,
-    sidecar_object_byte, usage_owner_key, usage_sidecar_marker_key,
+    is_hnsw_sidecar_key, sidecar_object_byte, usage_owner_key, usage_sidecar_marker_key,
   },
 };
 
@@ -33,6 +33,9 @@ pub const SIDECAR_CALIBRATION_SHARD_MAX: u32 = 1_024;
 
 /// One physical sidecar key and its encoded value.
 type SidecarPair = (Vec<u8>, Vec<u8>);
+
+/// Predicate selecting one sidecar family's keys under a prefix.
+type SidecarKeyMatch = fn(&[u8], &[u8]) -> bool;
 
 impl<B: KvClient> SqlTxn<B> {
   /// Registers one physical sidecar key prefix for commit-time object owner accounting.
@@ -96,8 +99,8 @@ impl<B: KvClient> SqlTxn<B> {
   /// row this transaction touched, in the same transaction.
   ///
   /// The commit path is strictly keyset-bounded: it never scans a prefix and
-  /// reads marker and owner records at the transaction's `start_ts`, matching
-  /// the snapshot its writes commit against.
+  /// reads only the owner records of the touched keys at the transaction's
+  /// `start_ts`, matching the snapshot its writes commit against.
   pub(super) async fn finalize_sidecar_usage(&mut self) -> Result<()> {
     if self.sidecar_prefix_li.is_empty() {
       return Ok(());
@@ -170,7 +173,7 @@ impl<B: KvClient> SqlTxn<B> {
     after: Option<&[u8]>,
   ) -> Result<Option<Vec<u8>>> {
     self
-      .calibrate_sidecar_shard(prefix, SidecarFilter::All, after)
+      .calibrate_sidecar_shard(prefix, |prefix, key| key.starts_with(prefix), after)
       .await
   }
 
@@ -181,14 +184,25 @@ impl<B: KvClient> SqlTxn<B> {
     after: Option<&[u8]>,
   ) -> Result<Option<Vec<u8>>> {
     self
-      .calibrate_sidecar_shard(prefix, SidecarFilter::Gin, after)
+      .calibrate_sidecar_shard(prefix, is_gin_sidecar_key, after)
+      .await
+  }
+
+  /// HNSW-family variant of [`Self::calibrate_sidecar_prefix_shard`].
+  pub async fn calibrate_hnsw_sidecar_prefix_shard(
+    &mut self,
+    prefix: &[u8],
+    after: Option<&[u8]>,
+  ) -> Result<Option<Vec<u8>>> {
+    self
+      .calibrate_sidecar_shard(prefix, is_hnsw_sidecar_key, after)
       .await
   }
 
   async fn calibrate_sidecar_shard(
     &mut self,
     prefix: &[u8],
-    filter: SidecarFilter,
+    matches: SidecarKeyMatch,
     after: Option<&[u8]>,
   ) -> Result<Option<Vec<u8>>> {
     if prefix.is_empty() {
@@ -233,10 +247,7 @@ impl<B: KvClient> SqlTxn<B> {
     };
     let sidecar_li: Vec<SidecarPair> = page
       .into_iter()
-      .filter(|(key, _)| match filter {
-        SidecarFilter::All => key.starts_with(prefix),
-        SidecarFilter::Gin => is_gin_sidecar_key(prefix, key),
-      })
+      .filter(|(key, _)| matches(prefix, key))
       .collect();
     if !sidecar_li.is_empty() {
       self.assign_sidecar_owner_li(&sidecar_li, start_ts).await?;

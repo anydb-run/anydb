@@ -15,10 +15,11 @@
 //! contribution disappears the original holder emits a `before -> None`
 //! transition and the owner record is removed.
 //!
-//! Sidecar prefixes written before owner tracking are calibrated once: the
-//! first committed write of a prefix scans the existing sidecar rows, assigns
-//! every missing owner record to the current executor, and records a durable
-//! calibration marker. Later writes update only the keys they touch.
+//! Newly created sidecar prefixes start with a zero-baseline calibration marker
+//! written by the creation transaction, so the first committed write only
+//! accounts the keys it touches. Legacy prefixes missing that marker are
+//! calibrated outside user commit by bounded background shards whose scan,
+//! owner read and owner write share one transaction `start_ts`.
 
 use crate::txn::types::UsageHolder;
 
@@ -98,6 +99,21 @@ pub fn is_gin_sidecar_key(prefix: &[u8], key: &[u8]) -> bool {
     0x04 => rest.len() >= 16 && rest[0] == 1 && rest[rest.len() - 15] == 0x01,
     _ => false,
   }
+}
+
+/// Whether `key` is one physical HNSW sidecar row under `prefix`.
+///
+/// Graph adjacency, vectors, tombstones, pending queue, metadata, state,
+/// handle mapping and reverse mapping share the index prefix with regular
+/// secondary entries, so the family tags are checked here as well.
+#[must_use]
+pub fn is_hnsw_sidecar_key(prefix: &[u8], key: &[u8]) -> bool {
+  let Some(body) = key.strip_prefix(prefix) else {
+    return false;
+  };
+  body
+    .first()
+    .is_some_and(|tag| matches!(tag, b'a' | b'v' | b'd' | b'q' | b'm' | b's' | b'h' | b'r'))
 }
 
 /// Encodes one owner record. Zero owner means the unassigned holder.
