@@ -91,13 +91,15 @@ fn async_commit_secondary_resolves_through_check_secondary_lock() -> TestResult 
       .lock(&[primary.clone(), secondary.clone()], false)
       .await?;
     let start_ts = owner.start_ts();
-    let Some(mut locked) = cluster.txn_lock_li(start_ts).into_iter().next() else {
+    cluster.mark_async_commit(
+      start_ts,
+      vec![codec.pack_key(&secondary)],
+      start_ts + 7,
+      2,
+    );
+    let Some(locked) = cluster.txn_lock_li(start_ts).into_iter().next() else {
       return Err(KvError::RegionError("missing lock"));
     };
-    locked.use_async_commit = true;
-    locked.secondary_li = vec![codec.pack_key(&secondary)];
-    locked.min_commit_ts = start_ts + 7;
-    locked.txn_size = 2;
     // The primary must be expired before secondaries may be probed.
     cluster.expire_lock(start_ts);
 
@@ -196,12 +198,15 @@ fn active_async_commit_lock_is_never_probed_or_rolled_back() -> TestResult {
       .lock(&[primary.clone(), secondary.clone()], false)
       .await?;
     let start_ts = owner.start_ts();
-    let Some(mut locked) = cluster.txn_lock_li(start_ts).into_iter().next() else {
+    cluster.mark_async_commit(
+      start_ts,
+      vec![codec.pack_key(&secondary)],
+      start_ts + 7,
+      2,
+    );
+    let Some(locked) = cluster.txn_lock_li(start_ts).into_iter().next() else {
       return Err(KvError::RegionError("missing lock"));
     };
-    locked.use_async_commit = true;
-    locked.secondary_li = vec![codec.pack_key(&secondary)];
-    locked.min_commit_ts = start_ts + 7;
     let before = cluster.lock_cnt();
 
     let client = MockTiKvClient::new(cluster.clone(), codec);
@@ -252,12 +257,15 @@ fn async_commit_with_a_missing_secondary_rolls_back() -> TestResult {
       .lock(&[primary.clone(), secondary.clone()], false)
       .await?;
     let start_ts = owner.start_ts();
-    let Some(mut locked) = cluster.txn_lock_li(start_ts).into_iter().next() else {
+    cluster.mark_async_commit(
+      start_ts,
+      vec![codec.pack_key(&secondary), codec.pack_key(&missing)],
+      start_ts + 7,
+      2,
+    );
+    let Some(locked) = cluster.txn_lock_li(start_ts).into_iter().next() else {
       return Err(KvError::RegionError("missing lock"));
     };
-    locked.use_async_commit = true;
-    locked.secondary_li = vec![codec.pack_key(&secondary), codec.pack_key(&missing)];
-    locked.min_commit_ts = start_ts + 7;
     cluster.expire_lock(start_ts);
 
     let client = MockTiKvClient::new(cluster.clone(), codec);

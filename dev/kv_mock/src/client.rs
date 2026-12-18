@@ -689,6 +689,27 @@ impl MockCluster {
     }
   }
 
+  /// Marks every live lock of one transaction as async commit metadata.
+  pub fn mark_async_commit(
+    &self,
+    start_ts: u64,
+    secondary_li: Vec<Vec<u8>>,
+    min_commit_ts: u64,
+    txn_size: u64,
+  ) {
+    let mut state = self.state.borrow_mut();
+    for holder_li in state.lock.values_mut() {
+      for lock in holder_li {
+        if lock.start_ts == start_ts {
+          lock.use_async_commit = true;
+          lock.secondary_li = secondary_li.clone();
+          lock.min_commit_ts = min_commit_ts;
+          lock.txn_size = txn_size;
+        }
+      }
+    }
+  }
+
   /// Reports the status of one transaction through its primary key.
   ///
   /// Returns the `kvrpcpb::Action`, the commit timestamp when already

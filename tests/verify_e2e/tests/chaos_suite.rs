@@ -260,13 +260,15 @@ async fn resolve_async_secondary(
     .lock(&[primary.clone(), secondary.clone()], false)
     .await?;
   let start_ts = owner.start_ts();
-  let Some(mut locked) = cluster.txn_lock_li(start_ts).into_iter().next() else {
+  cluster.mark_async_commit(
+    start_ts,
+    vec![codec.pack_key(&secondary)],
+    start_ts + 7,
+    2,
+  );
+  let Some(locked) = cluster.txn_lock_li(start_ts).into_iter().next() else {
     return Err(message("missing async lock"));
   };
-  locked.use_async_commit = true;
-  locked.secondary_li = vec![codec.pack_key(&secondary)];
-  locked.min_commit_ts = start_ts + 7;
-  locked.txn_size = 2;
   cluster.expire_lock(start_ts);
   let client = MockTiKvClient::new(cluster.clone(), codec.clone());
   let resolver = LockResolver::new(client);
