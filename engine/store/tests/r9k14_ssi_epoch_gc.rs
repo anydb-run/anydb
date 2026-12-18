@@ -3,12 +3,10 @@
 use std::{error, time::Instant};
 
 use anydb_base::{ColId, OwnedDatum, TimeoutBudget};
+use anydb_index::Handle;
 use anydb_kv::{GetReq, KvClient, ReadMode};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_store::{
-  IsolationLevel, SqlTxnCfg, TableStore, ssi_write_key,
-};
-use anydb_index::Handle;
+use anydb_store::{IsolationLevel, SqlTxnCfg, TableStore, ssi_write_key};
 use hio::MockRuntime;
 
 mod support;
@@ -61,7 +59,7 @@ fn r9k14_historical_epoch_keys_reclaimed_in_batches_after_watermark() -> TestRes
     let cfg = serializable_cfg();
 
     // An older serializable snapshot pins every row written after it.
-    let early_reader = begin(&cluster, cfg.clone()).await?;
+    let mut early_reader = begin(&cluster, cfg.clone()).await?;
     let early_watermark = early_reader.start_ts();
 
     for batch in 0..(BATCH_ROWS / ROW_PER_TXN) {
@@ -105,7 +103,8 @@ fn r9k14_historical_epoch_keys_reclaimed_in_batches_after_watermark() -> TestRes
       BATCH_ROWS as usize
     );
     assert!(
-      cluster.prewrite_call_cnt() >= prewrites_before + (BATCH_ROWS / ROW_PER_TXN),
+      cluster.prewrite_call_cnt()
+        >= prewrites_before + (BATCH_ROWS / ROW_PER_TXN) as u64,
       "reclamation must commit in bounded pages instead of one unbounded transaction"
     );
     for key in &key_li {
