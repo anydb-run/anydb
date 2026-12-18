@@ -26,9 +26,12 @@ pub use decorrelate::decorrelate_subqueries;
 pub use elide::elide_conjunct;
 pub use fold::{fold_constants, fold_constants_with_policy};
 pub use index::{
-  AccessCost, AccessPath, AccessProbe, IndexChoice, IndexMergeBranchChoice, IndexMergeChoice,
-  IndexPredicate, IndexProbe, OrBranchProbe, PredClass, is_plain_btree, pk_point_col_li,
-  primary_key_col_li, score_index_li, select_access_path, select_index, select_index_merge_path,
+  AccessBound, AccessChoice, AccessCost, AccessPath, AccessProbe, AccessSource, BoundCount,
+  BoundSource, IndexChoice, IndexMergeBranchChoice, IndexMergeChoice, IndexPredicate, IndexProbe,
+  MissingInfo, OrBranchProbe, PredClass, index_choice_li, index_choice_li_with_limit,
+  is_plain_btree, pk_point_col_li,
+  primary_key_col_li, select_access_path, select_index, select_index_merge_path,
+  select_scan_access, select_scan_access_with_limit,
 };
 pub use index_merge::{TableMetaLookup, plan_index_merge};
 pub use join::{JoinEdge, JoinKindPlan, JoinPlan, RelStat, ReorderAlgorithm, reorder};

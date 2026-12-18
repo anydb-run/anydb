@@ -2,10 +2,10 @@
 
 use core::mem::size_of;
 
-use anydb_base::ColId;
 use anydb_catalog::TableMeta;
 
 use super::*;
+use crate::opt::index::{AccessSource, select_scan_access};
 
 /// Physical access path the executor can build for one scan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,8 +149,8 @@ pub fn select_access_path<'a>(
   let mut best_path = AccessPath::TableScan;
   let mut best_choice = None;
   let mut best_cost = cost_table_scan(probe);
-  for choice in score_index_li(meta, &probe.probe) {
-    if choice.score == 0 {
+  for choice in index_choice_li(meta, &probe.probe) {
+    if !choice.is_match() {
       continue;
     }
     let (index_only, lookup) = cost_index(&choice, probe);
@@ -209,76 +209,47 @@ pub struct IndexMergeChoice<'a> {
   pub cost: AccessCost,
 }
 
-fn key_prefix_match(key_col_li: &[ColId], pred_li: &[IndexPredicate]) -> (usize, bool) {
-  let eq_prefix_len = key_col_li
-    .iter()
-    .take_while(|col_id| {
-      pred_li
-        .iter()
-        .any(|pred| pred.col_id == **col_id && pred.class == PredClass::Eq)
-    })
-    .count();
-  let range_after = key_col_li.get(eq_prefix_len).is_some_and(|col_id| {
-    pred_li
-      .iter()
-      .any(|pred| pred.col_id == *col_id && pred.class == PredClass::Range)
-  });
-  (eq_prefix_len, range_after)
-}
-
 fn select_or_branch<'a>(
   meta: &'a TableMeta,
   pred_li: &[IndexPredicate],
 ) -> Option<(IndexMergeBranchChoice<'a>, usize)> {
-  let sec_choice = select_index(
-    meta,
-    &IndexProbe {
-      pred_li,
-      projection_li: &[],
-      order_col_li: &[],
-      ..IndexProbe::default()
-    },
-  )
-  .filter(|choice| choice.eq_prefix_len > 0 || choice.range_after_prefix);
-
-  let pk_match = primary_key_col_li(meta).and_then(|pk_cols| {
-    let (eq_prefix_len, range_after_prefix) = key_prefix_match(pk_cols, pred_li);
-    (eq_prefix_len > 0 || range_after_prefix).then_some((
-      pk_cols.len(),
-      eq_prefix_len,
-      range_after_prefix,
-    ))
-  });
-
-  match (sec_choice, pk_match) {
-    (Some(sec), Some((pk_len, pk_eq, pk_range))) => {
-      let sec_rank = (sec.eq_prefix_len, sec.range_after_prefix);
-      let pk_rank = (pk_eq, pk_range);
-      if pk_rank >= sec_rank {
-        Some((
-          IndexMergeBranchChoice::PrimaryKey {
-            eq_prefix_len: pk_eq,
-            range_after_prefix: pk_range,
-          },
-          pk_len,
-        ))
-      } else {
-        let width = sec.index.key_col_li.len() + sec.index.include_col_li.len();
-        Some((IndexMergeBranchChoice::Index(sec), width))
+  let probe = IndexProbe {
+    pred_li,
+    ..IndexProbe::default()
+  };
+  let choice = select_scan_access(meta, &probe)?;
+  match choice.source {
+    AccessSource::Index(index) => {
+      if choice.eq_prefix_len == 0 && !choice.range_after_prefix {
+        return None;
       }
+      let width = index.key_col_li.len() + index.include_col_li.len();
+      Some((
+        IndexMergeBranchChoice::Index(IndexChoice {
+          index,
+          eq_prefix_len: choice.eq_prefix_len,
+          range_after_prefix: choice.range_after_prefix,
+          covering: choice.covering,
+          ordered: choice.ordered,
+          bound: choice.bound,
+        }),
+        width,
+      ))
     }
-    (Some(sec), None) => {
-      let width = sec.index.key_col_li.len() + sec.index.include_col_li.len();
-      Some((IndexMergeBranchChoice::Index(sec), width))
+    AccessSource::PrimaryKey => {
+      if choice.eq_prefix_len == 0 && !choice.range_after_prefix {
+        return None;
+      }
+      let pk_len = primary_key_col_li(meta)?.len();
+      Some((
+        IndexMergeBranchChoice::PrimaryKey {
+          eq_prefix_len: choice.eq_prefix_len,
+          range_after_prefix: choice.range_after_prefix,
+        },
+        pk_len,
+      ))
     }
-    (None, Some((pk_len, pk_eq, pk_range))) => Some((
-      IndexMergeBranchChoice::PrimaryKey {
-        eq_prefix_len: pk_eq,
-        range_after_prefix: pk_range,
-      },
-      pk_len,
-    )),
-    (None, None) => None,
+    AccessSource::TableScan => None,
   }
 }
 

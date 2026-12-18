@@ -18,7 +18,10 @@ use crate::{
   opt::{
     decorrelate::decorrelate_subqueries,
     factor_or_predicates, fold,
-    index::{IndexChoice, IndexPredicate, IndexProbe, pk_point_col_li, select_index},
+    index::{
+      AccessChoice, IndexChoice, IndexPredicate, IndexProbe, pk_point_col_li, select_index,
+      select_scan_access, select_scan_access_with_limit,
+    },
     index_merge::{TableMetaLookup, plan_index_merge},
     join::JoinKindPlan,
     keyrange::{PruneResult, prune_scan},
@@ -66,9 +69,27 @@ impl OptimizerPipeline {
     pk_point_col_li(meta, pred_li)
   }
 
-  /// Chooses the cheapest usable secondary index for one scan.
+  /// Chooses the dominating usable secondary index for one scan.
   pub fn select_index<'m>(meta: &'m TableMeta, probe: &IndexProbe<'_>) -> Option<IndexChoice<'m>> {
     select_index(meta, probe)
+  }
+
+  /// Chooses the dominating access path across the primary-key and secondary
+  /// index candidates.
+  pub fn select_scan_access<'m>(
+    meta: &'m TableMeta,
+    probe: &IndexProbe<'_>,
+  ) -> Option<AccessChoice<'m>> {
+    select_scan_access(meta, probe)
+  }
+
+  /// Chooses the dominating access path with an explicit scan limit bound.
+  pub fn select_scan_access_with_limit<'m>(
+    meta: &'m TableMeta,
+    probe: &IndexProbe<'_>,
+    limit: Option<u64>,
+  ) -> Option<AccessChoice<'m>> {
+    select_scan_access_with_limit(meta, probe, limit)
   }
 
   /// Reorders inner/cross join components in `plan` using `SYS_STATS` statistics.

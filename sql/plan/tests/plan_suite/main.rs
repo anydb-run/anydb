@@ -45,6 +45,7 @@ mod r9p11_index_merge_test;
 mod r8k5a_scope_boundary_test;
 mod r8p1_order_contract_test;
 mod r8p3_like_range_test;
+mod r8p5_access_cost_test;
 mod r9p1_keyrange_successor_test;
 mod r9p4_cast_keyrange_test;
 mod r9p4a_jsonb_order_test;
