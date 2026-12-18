@@ -11,10 +11,7 @@ use anydb_expr::{BinaryOp, ExprId, ExprNode};
 use anydb_index::index_prefix;
 use anydb_plan::{
   Error, PlanId, PlanIr, PlanNode, ScanNode, StatsCatalog, TableSnapshot,
-  opt::{
-    ColumnStat, OptimizerPipeline, TableStat, keyrange,
-    literal_key_bytes, prune_scan,
-  },
+  opt::{ColumnStat, OptimizerPipeline, TableStat, keyrange, literal_key_bytes, prune_scan},
 };
 
 use crate::support::{SharedTableSpec, expr, index, shared_table};
@@ -150,15 +147,13 @@ fn r9p4b_like_prefix_matches_shared_bounds() {
     b"abc" => Some(lower.clone()),
     b"abd" => Some(upper.clone()),
     _ => None,
-  })
-  .expect("direct bounds");
+  });
   assert_eq!(
-    (direct.0, direct.1, direct.2),
-    (
-      KeyBound::Included(lower),
-      KeyBound::Excluded(upper),
-      true
-    )
+    direct,
+    keyrange::LikeRange::Exact {
+      begin: KeyBound::Included(lower),
+      end: KeyBound::Excluded(upper),
+    }
   );
 }
 

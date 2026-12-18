@@ -2,8 +2,9 @@ use anydb_index::index_key_order_preserving;
 
 use super::*;
 use crate::opt::keyrange::{
-  ColumnRange, comparison_column_range, is_lossless_text_cast, is_text_cast_type,
-  like_column_range, literal_text, prefix_bound, strip_lossless_cast,
+  ColumnRange, LikeRange, commute_comparison, comparison_column_range, is_lossless_text_cast,
+  is_text_cast_type, is_text_type, like_column_range, literal_text, prefix_bound,
+  strip_lossless_cast,
 };
 
 pub(super) fn encode_range_pred(
@@ -36,11 +37,14 @@ pub(super) fn encode_range_pred(
 
   if pred.op == BinaryOp::Like {
     let text = literal_text(plan, pred.lit_expr)?;
-    let (lo, hi, _exact) = like_column_range(text, |raw| {
+    let (lo, hi) = match like_column_range(text, |raw| {
       let mut buf = IndexKeyBuf::new();
       encode_key_col_into(Datum::Bytea(raw), &mut buf).ok()?;
       Some(buf.to_vec())
-    })?;
+    }) {
+      LikeRange::Exact { begin, end } | LikeRange::Necessary { begin, end } => (begin, end),
+      LikeRange::Unprunable => return None,
+    };
     let lo = place(lo, default_lower());
     let hi = place(hi, default_upper());
     return Some((lo, hi));
@@ -62,10 +66,7 @@ pub(super) fn encode_range_pred(
       KeyBound::Excluded(Vec::new()),
     ));
   };
-  Some((
-    place(begin, default_lower()),
-    place(end, default_upper()),
-  ))
+  Some((place(begin, default_lower()), place(end, default_upper())))
 }
 
 pub(super) fn collect_and_conjuncts(plan: &PlanRef<'_>, root: ExprId, out: &mut Vec<ExprId>) {
@@ -110,13 +111,14 @@ pub(super) fn extract_col_pred(
     (*op, slot, *right)
   } else {
     let slot = unwrap_col_slot(plan, *right)?;
-    (mirror_op(*op), slot, *left)
+    (commute_comparison(*op)?, slot, *left)
   };
   let col_id = *scan_col_li.get(col_slot)?;
   let col_ty = meta.column(col_id).map_or(SqlType::Unknown, |c| c.pg_type);
   let class = match norm_op {
     BinaryOp::Eq => PredClass::Eq,
-    BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge | BinaryOp::Like => PredClass::Range,
+    BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => PredClass::Range,
+    BinaryOp::Like if is_text_type(col_ty) => PredClass::Range,
     _ => return None,
   };
   let datum = literal_datum(plan, lit_expr, col_ty)?;
@@ -169,16 +171,6 @@ pub(super) fn unwrap_col_slot(plan: &PlanRef<'_>, expr: ExprId) -> Option<usize>
   match plan.expr.node(strip_lossless_cast(plan, expr)?)? {
     ExprNode::Column(slot) => usize::try_from(*slot).ok(),
     _ => None,
-  }
-}
-
-pub(super) const fn mirror_op(op: BinaryOp) -> BinaryOp {
-  match op {
-    BinaryOp::Lt => BinaryOp::Gt,
-    BinaryOp::Le => BinaryOp::Ge,
-    BinaryOp::Gt => BinaryOp::Lt,
-    BinaryOp::Ge => BinaryOp::Le,
-    other => other,
   }
 }
 

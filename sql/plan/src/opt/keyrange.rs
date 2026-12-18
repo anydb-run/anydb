@@ -559,7 +559,10 @@ fn comparison_range(
   let (op, column, literal) = if is_column(plan, left, key_slot) {
     (op, left, right)
   } else if is_column(plan, right, key_slot) {
-    (mirror(op), right, left)
+    let Some(op) = commute_comparison(op) else {
+      return Ok(None);
+    };
+    (op, right, left)
   } else {
     return Ok(None);
   };
@@ -574,12 +577,14 @@ fn comparison_range(
     let Some(pattern) = value.as_text() else {
       return Ok(None);
     };
-    let Some((begin, end, exact)) = like_column_range(pattern, |raw| {
+    let (begin, end, exact) = match like_column_range(pattern, |raw| {
       encode_col(col_ty, &RangeValue::Raw(raw.to_vec()))
         .ok()
         .flatten()
-    }) else {
-      return Ok(None);
+    }) {
+      LikeRange::Exact { begin, end } => (begin, end, true),
+      LikeRange::Necessary { begin, end } => (begin, end, false),
+      LikeRange::Unprunable => return Ok(None),
     };
     let range = scoped_range(scope_id, begin, end);
     let Some(range) = bind_scope(range, scope_id) else {
@@ -611,55 +616,133 @@ fn bind_scope(range: KeyRange, scope_id: Option<ScopeId>) -> Option<KeyRange> {
   }
 }
 
-/// Extracts the literal prefix of a `LIKE` pattern and whether the resulting
-/// range describes the pattern exactly.
+/// Relationship between a `LIKE` pattern's literal prefix and its match set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LikePrefix<'a> {
+  /// A literal prefix followed by one trailing `%`; its range is exact.
+  Exact(Cow<'a, str>),
+  /// A literal prefix whose range is a necessary condition only.
+  Necessary(Cow<'a, str>),
+  /// No safe literal prefix can be derived from the pattern.
+  Unprunable,
+}
+
+/// Key bounds derived from one `LIKE` pattern and how tight they are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LikeRange {
+  /// The bounds admit exactly the strings matching the pattern.
+  Exact {
+    /// Inclusive lower endpoint.
+    begin: KeyBound,
+    /// Exclusive upper endpoint.
+    end: KeyBound,
+  },
+  /// Every match lies inside the bounds, but extra keys may too.
+  Necessary {
+    /// Inclusive lower endpoint.
+    begin: KeyBound,
+    /// Exclusive upper endpoint.
+    end: KeyBound,
+  },
+  /// The pattern cannot yield a safe key range.
+  Unprunable,
+}
+
+/// Extracts the literal prefix of a `LIKE` pattern, honouring `\` escapes,
+/// and reports whether the prefix captures the match set exactly.
 ///
 /// A trailing `%` after the literal prefix is the only wildcard form whose
-/// key range is exact; any other wildcard position only bounds a superset, so
-/// the caller must keep the original predicate.
-pub fn like_prefix(pattern: &str) -> Option<(&str, bool)> {
-  if pattern.contains('\\') {
-    return None;
+/// key range is exact; any other pattern only bounds a superset, so the caller
+/// must keep the original predicate. A pattern without a literal prefix or
+/// with a dangling escape cannot be pruned.
+pub fn like_prefix(pattern: &str) -> LikePrefix<'_> {
+  let mut owned: Option<String> = None;
+  let mut chars = pattern.char_indices().peekable();
+  while let Some((index, ch)) = chars.next() {
+    if ch == '\\' {
+      let Some((_, escaped)) = chars.next() else {
+        return LikePrefix::Unprunable;
+      };
+      if owned.is_none() {
+        let mut out = String::with_capacity(pattern.len());
+        out.push_str(&pattern[..index]);
+        owned = Some(out);
+      }
+      if let Some(out) = owned.as_mut() {
+        out.push(escaped);
+      }
+      continue;
+    }
+    if ch == '%' || ch == '_' {
+      let exact = ch == '%' && chars.peek().is_none();
+      let prefix = match owned {
+        Some(out) => Cow::Owned(out),
+        None => Cow::Borrowed(&pattern[..index]),
+      };
+      if prefix.is_empty() {
+        return LikePrefix::Unprunable;
+      }
+      return if exact {
+        LikePrefix::Exact(prefix)
+      } else {
+        LikePrefix::Necessary(prefix)
+      };
+    }
+    if let Some(out) = owned.as_mut() {
+      out.push(ch);
+    }
   }
-  let end = pattern.find(['%', '_']).unwrap_or(pattern.len());
-  if end == 0 {
-    return None;
+  let prefix = match owned {
+    Some(out) => Cow::Owned(out),
+    None => Cow::Borrowed(pattern),
+  };
+  if prefix.is_empty() {
+    LikePrefix::Unprunable
+  } else {
+    LikePrefix::Necessary(prefix)
   }
-  // Only a single trailing `%` makes the prefix range exactly the match set.
-  // A literal without wildcards still admits longer keys in `[p, p++)`, so it
-  // bounds a superset and the filter must stay.
-  let exact = end + 1 == pattern.len() && pattern.as_bytes()[end] == b'%';
-  Some((&pattern[..end], exact))
 }
 
 /// Builds canonical `LIKE` prefix bounds by mapping raw text bytes through
 /// `encode` into one key column.
-pub fn like_column_range(
-  pattern: &str,
-  encode: impl Fn(&[u8]) -> Option<Vec<u8>>,
-) -> Option<(KeyBound, KeyBound, bool)> {
-  let (prefix, exact) = like_prefix(pattern)?;
-  let lower = encode(prefix.as_bytes())?;
+pub fn like_column_range(pattern: &str, encode: impl Fn(&[u8]) -> Option<Vec<u8>>) -> LikeRange {
+  let (prefix, exact) = match like_prefix(pattern) {
+    LikePrefix::Exact(prefix) => (prefix, true),
+    LikePrefix::Necessary(prefix) => (prefix, false),
+    LikePrefix::Unprunable => return LikeRange::Unprunable,
+  };
+  let Some(lower) = encode(prefix.as_bytes()) else {
+    return LikeRange::Unprunable;
+  };
   let upper = strinc(prefix.as_bytes()).and_then(|next| encode(&next));
-  Some((
-    KeyBound::Included(lower),
-    upper.map_or(KeyBound::Unbounded, KeyBound::Excluded),
-    exact,
-  ))
+  let exact = exact && upper.is_some();
+  let begin = KeyBound::Included(lower);
+  let end = upper.map_or(KeyBound::Unbounded, KeyBound::Excluded);
+  if exact {
+    LikeRange::Exact { begin, end }
+  } else {
+    LikeRange::Necessary { begin, end }
+  }
 }
 
 fn is_column(plan: &PlanRef<'_>, id: ExprId, slot: u32) -> bool {
   matches!(plan.expr.node(id), Some(ExprNode::Column(value)) if *value == slot)
 }
 
-fn mirror(op: BinaryOp) -> BinaryOp {
-  match op {
+/// Returns the equivalent operator after swapping operands, or `None` when
+/// the operator is not commutative.
+///
+/// `LIKE` is deliberately absent: `pattern LIKE column` is not the same
+/// predicate as `column LIKE pattern`.
+pub const fn commute_comparison(op: BinaryOp) -> Option<BinaryOp> {
+  Some(match op {
+    BinaryOp::Eq => BinaryOp::Eq,
     BinaryOp::Lt => BinaryOp::Gt,
     BinaryOp::Le => BinaryOp::Ge,
     BinaryOp::Gt => BinaryOp::Lt,
     BinaryOp::Ge => BinaryOp::Le,
-    other => other,
-  }
+    _ => return None,
+  })
 }
 
 /// A typed literal used to build a memcomparable key bound.
@@ -933,7 +1016,8 @@ const fn is_float_type(ty: SqlType) -> bool {
   matches!(ty, SqlType::Float4 | SqlType::Float8)
 }
 
-const fn is_text_type(ty: SqlType) -> bool {
+/// Whether `ty` is a text or bytea column type whose keys preserve LIKE prefixes.
+pub const fn is_text_type(ty: SqlType) -> bool {
   matches!(
     ty,
     SqlType::Text
