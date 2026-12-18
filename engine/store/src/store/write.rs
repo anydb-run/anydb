@@ -7,12 +7,10 @@
 use anydb_base::{ColId, LockStrength, LockWait, OwnedDatum};
 use anydb_catalog::IndexMeta;
 use anydb_index::{
-  Handle, IndexEntry, IndexSpec, KvMutation, LOCAL_INCLUDE_TAG, Maintainer, Row,
-  decode_global_index_value, diff_entry_mutation_li,
+  Handle, IndexEntry, IndexSpec, KvMutation, Maintainer, Row, diff_entry_mutation_li,
 };
 use anydb_kv::KvClient;
 use anydb_kv_proto::kvrpcpb::Assertion;
-use anydb_tuple::NON_UNIQUE_INDEX_VALUE;
 use smallvec::SmallVec;
 
 use super::{MUTATION_INLINE, TableStore, byte_len};
@@ -86,7 +84,7 @@ impl TableStore {
         continue;
       };
       index_byte_total = index_byte_total.saturating_add(mutation_byte_size(&mutation));
-      let assertion = strict_unique_assertion(spec, mutation.value.as_deref())
+      let assertion = strict_unique_assertion(spec, mutation.value.as_deref())?
         .filter(|_| !prior_delete(txn, &mutation.key));
       assertion_li.push(assertion);
       mutation_li.push(mutation);
@@ -281,10 +279,12 @@ impl TableStore {
       for mutation in diff_entry_mutation_li(old_entry, new_entry) {
         let new_key =
           mutation.value.is_some() && old_key.as_deref() != Some(mutation.key.as_slice());
-        let assertion = new_key
-          .then(|| strict_unique_assertion(spec, mutation.value.as_deref()))
-          .flatten()
-          .filter(|_| !prior_delete(txn, &mutation.key));
+        let assertion = if new_key {
+          strict_unique_assertion(spec, mutation.value.as_deref())?
+        } else {
+          None
+        };
+        let assertion = assertion.filter(|_| !prior_delete(txn, &mutation.key));
         mutation_li.push(mutation);
         assertion_li.push(assertion);
       }
@@ -434,34 +434,28 @@ fn prior_delete<B: KvClient>(txn: &SqlTxn<B>, key: &[u8]) -> bool {
 
 /// Assertion for one freshly built unique index entry.
 ///
-/// A demoted entry (non-unique value or `INCLUDE`-tagged non-unique payload)
-/// does not enforce uniqueness, so it must not reject a second `NULL` row. A
-/// global partition index prefixes the local payload with the fixed-width
-/// `[version | PARTITION_ID_FLAG | partition id]` frame, so the frame is
-/// stripped before the demotion bytes are compared; the frame layout itself is
-/// owned by `anydb_index::global` and only decoded here.
-fn strict_unique_assertion(spec: &IndexSpec, value: Option<&[u8]>) -> Option<Assertion> {
-  if !spec.unique {
-    return None;
-  }
-  let value = value?;
-  let payload = decode_global_index_value(value).map_or(value, |frame| frame.payload);
-  let demoted = if spec.include_col_li.is_empty() {
-    payload == NON_UNIQUE_INDEX_VALUE
-  } else {
-    payload.first() == Some(&LOCAL_INCLUDE_TAG)
+/// The specification owns the declared value layout: a demoted `NULLS DISTINCT`
+/// entry does not enforce uniqueness, so it must not reject a second `NULL`
+/// row. Framing and layout validation are delegated to the same decision that
+/// online backfill and DDL use, so no decode failure or first-byte guess can
+/// turn a strict entry into a demoted one.
+fn strict_unique_assertion(spec: &IndexSpec, value: Option<&[u8]>) -> Result<Option<Assertion>> {
+  let Some(value) = value else {
+    return Ok(None);
   };
-  (!demoted).then_some(Assertion::NotExist)
+  Ok(
+    spec
+      .value_is_strict_unique(value)?
+      .then_some(Assertion::NotExist),
+  )
 }
 
 /// Whether one encoded unique index value still enforces uniqueness.
 ///
-/// A partition write path that builds global index values itself must reach the
-/// same decision as store DML: a value prefixed with the global partition frame
-/// is demoted exactly when its local payload says so, so the frame is stripped
-/// before the marker bytes are compared.
+/// The specification validates the declared layout before deciding; a corrupt
+/// value never becomes an unchecked write.
 pub fn unique_value_is_strict(spec: &IndexSpec, value: &[u8]) -> bool {
-  strict_unique_assertion(spec, Some(value)).is_some()
+  spec.value_is_strict_unique(value).unwrap_or(false)
 }
 
 /// Applies one index mutation with an optional prewrite assertion.

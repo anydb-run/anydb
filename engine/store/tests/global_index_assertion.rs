@@ -19,15 +19,18 @@ fn unique_spec() -> IndexSpec {
 
 #[test]
 fn framed_demoted_unique_entry_is_not_strict() {
-  let spec = unique_spec();
-  // A `NULLS DISTINCT` demotion writes the local non-unique marker, either bare
-  // or behind the fixed-width global partition frame. Both must stay demoted,
-  // otherwise the insert would add a `NotExist` assertion and reject a second
-  // legitimate `NULL` row.
-  assert!(!unique_value_is_strict(&spec, &NON_UNIQUE_INDEX_VALUE));
+  let local = unique_spec();
+  // A `NULLS DISTINCT` demotion writes the local non-unique marker, bare for a
+  // local index and behind the fixed-width global partition frame for a global
+  // index. Both layouts must stay demoted, otherwise the insert would add a
+  // `NotExist` assertion and reject a second legitimate `NULL` row.
+  assert!(!unique_value_is_strict(&local, &NON_UNIQUE_INDEX_VALUE));
   let framed = encode_global_index_value(1102, &NON_UNIQUE_INDEX_VALUE);
-  assert!(!unique_value_is_strict(&spec, &framed));
+  // A local declaration never decodes a global frame.
+  assert!(!unique_value_is_strict(&local, &framed));
   // A non-null global entry still enforces uniqueness behind the same frame.
+  let global = unique_spec().with_global_partition(true);
+  assert!(!unique_value_is_strict(&global, &framed));
   let strict = encode_global_index_value(1102, &7_i64.to_be_bytes());
-  assert!(unique_value_is_strict(&spec, &strict));
+  assert!(unique_value_is_strict(&global, &strict));
 }

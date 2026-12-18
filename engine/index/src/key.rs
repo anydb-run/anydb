@@ -526,6 +526,20 @@ pub fn decode_value_datum_li(raw: &[u8]) -> Result<Vec<ScalarValue>> {
   Ok(out)
 }
 
+/// Validates the declared number of `INCLUDE` datums without allocating.
+pub(crate) fn validate_include_value(raw: &[u8], expected_len: usize) -> Result<()> {
+  let mut data = raw;
+  let mut count = 0usize;
+  while !data.is_empty() {
+    let _ = decode(&mut data)?;
+    count += 1;
+  }
+  if count != expected_len {
+    return Err(Error::CorruptEntry("include column count mismatch"));
+  }
+  Ok(())
+}
+
 /// Skips one encoded datum without allocating after rejecting sentinel tags.
 fn skip_entry_datum(data: &[u8]) -> Result<&[u8]> {
   if data.first() == Some(&MAX_TAG) || (data.len() == 1 && data[0] == BYTEA_TAG) {

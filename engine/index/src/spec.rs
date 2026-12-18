@@ -23,7 +23,7 @@ use crate::{
     covering_include_raw, decode_covering_key_into, decode_covering_value_into, decode_index_tail,
     decode_key_datum_li, decode_unique_value, decode_value_datum_li, encode_key_col_into,
     encode_unique_value, encode_value_datum, index_prefix, index_range, split_local_unique_include,
-    validate_index_tail, validate_layout,
+    validate_include_value, validate_index_tail, validate_layout,
   },
   row::RowView,
 };
@@ -493,18 +493,11 @@ impl IndexSpec {
     handle: &Handle,
     part_phys_table_id: Option<i64>,
   ) -> Result<Option<IndexEntry>> {
-    if !self.admits(row)? {
+    let Some((key_buf, layout)) = self.encode_key(row, handle)? else {
       return Ok(None);
-    }
-    let mut key_buf = IndexKeyBuf::new();
-    key_buf.extend_from_slice(self.cached_prefix()?);
-    let any_null = self.encode_key_col_li(row, &mut key_buf)?;
-    let append_handle = !self.unique || (any_null && !self.nulls_not_distinct);
-    if append_handle {
-      handle.write_index_tail(&mut key_buf);
-    }
+    };
     let has_include = !self.include_col_li.is_empty();
-    let mut value = if self.unique && !append_handle {
+    let mut value = if layout.strict_unique {
       if has_include {
         let handle_byte = handle.encode_index_tail();
         let len = u16::try_from(handle_byte.len()).map_err(|_| Error::IdOverflow)?;
@@ -540,16 +533,82 @@ impl IndexSpec {
   /// A covering index therefore never requires the `INCLUDE` columns to be
   /// present when only the key is needed (for example a delete).
   pub fn key_of(&self, row: &impl RowView, handle: &Handle) -> Result<Option<Vec<u8>>> {
+    Ok(
+      self
+        .encode_key(row, handle)?
+        .map(|(key_buf, _)| key_buf.into_vec()),
+    )
+  }
+
+  /// Decides whether one entry appends the handle tail and whether its value
+  /// enforces uniqueness.
+  ///
+  /// Both decisions come from the same declaration and the same key `NULL`
+  /// observation, so the key and value encoders can never drift apart.
+  fn entry_layout(&self, any_null: bool) -> EntryLayout {
+    let demoted = any_null && !self.nulls_not_distinct;
+    EntryLayout {
+      append_handle: !self.unique || demoted,
+      strict_unique: self.unique && !demoted,
+    }
+  }
+
+  /// Encodes the shared key body and its layout for one row.
+  fn encode_key(
+    &self,
+    row: &impl RowView,
+    handle: &Handle,
+  ) -> Result<Option<(IndexKeyBuf, EntryLayout)>> {
     if !self.admits(row)? {
       return Ok(None);
     }
     let mut key_buf = IndexKeyBuf::new();
     key_buf.extend_from_slice(self.cached_prefix()?);
     let any_null = self.encode_key_col_li(row, &mut key_buf)?;
-    if !self.unique || (any_null && !self.nulls_not_distinct) {
+    let layout = self.entry_layout(any_null);
+    if layout.append_handle {
       handle.write_index_tail(&mut key_buf);
     }
-    Ok(Some(key_buf.into_vec()))
+    Ok(Some((key_buf, layout)))
+  }
+
+  /// Whether one persisted entry value still enforces uniqueness.
+  ///
+  /// The declared layout selects the expected encoding before any byte is
+  /// compared: a global partition frame is stripped only for a global spec, a
+  /// unique entry with `INCLUDE` is strict only behind
+  /// `LOCAL_UNIQUE_INCLUDE_TAG`, and a unique entry without `INCLUDE` is
+  /// strict only when it validates as a unique handle value. A demoted
+  /// `NULLS DISTINCT` entry must match the non-unique value layout. The first
+  /// byte never selects the format, and a frame decode failure is never
+  /// retried as a local value.
+  pub fn value_is_strict_unique(&self, value: &[u8]) -> Result<bool> {
+    if !self.unique {
+      return Ok(false);
+    }
+    let payload = self.split_value(value)?.payload;
+    let has_include = !self.include_col_li.is_empty();
+    if self.nulls_not_distinct {
+      let include_raw = covering_include_raw(true, has_include, self.handle_kind, payload, false)?;
+      if let Some(raw) = include_raw {
+        validate_include_value(raw, self.include_col_li.len())?;
+      }
+      return Ok(true);
+    }
+    let demoted = if has_include {
+      match payload.first().copied() {
+        Some(LOCAL_UNIQUE_INCLUDE_TAG) => false,
+        Some(LOCAL_INCLUDE_TAG) => true,
+        _ => return Err(Error::CorruptEntry("unique include value tag")),
+      }
+    } else {
+      payload == NON_UNIQUE_INDEX_VALUE.as_slice()
+    };
+    let include_raw = covering_include_raw(true, has_include, self.handle_kind, payload, demoted)?;
+    if let Some(raw) = include_raw {
+      validate_include_value(raw, self.include_col_li.len())?;
+    }
+    Ok(!demoted)
   }
 
   /// Decodes one entry into key columns, `INCLUDE` columns and its handle.
@@ -699,6 +758,15 @@ struct SplitValue<'a> {
   part_phys_table_id: Option<i64>,
   /// Local payload behind the frame.
   payload: &'a [u8],
+}
+
+/// Key tail and uniqueness decisions of one encoded entry.
+#[derive(Debug, Clone, Copy)]
+struct EntryLayout {
+  /// Whether the key appends the handle tail.
+  append_handle: bool,
+  /// Whether the value enforces uniqueness.
+  strict_unique: bool,
 }
 
 /// Decodes an `INCLUDE` payload and validates the declared column count.

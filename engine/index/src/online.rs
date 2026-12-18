@@ -9,14 +9,12 @@ use anydb_base::TimeoutBudget;
 use anydb_catalog::{IndexState, commit_mutation_li_at};
 use anydb_kv::{KvClient, MutationEntry};
 use anydb_kv_proto::kvrpcpb::Assertion;
-use anydb_tuple::NON_UNIQUE_INDEX_VALUE;
 use ihash::{HashMap, HashMapExt};
 use smallvec::SmallVec;
 
 use crate::{
   error::{Error, Result},
-  global::decode_global_index_value,
-  key::{Handle, LOCAL_INCLUDE_TAG},
+  key::Handle,
   row::RowView,
   spec::IndexSpec,
 };
@@ -205,7 +203,7 @@ pub async fn write_reorg_batch<B: KvClient>(
       Ok(match &mutation.value {
         Some(value) => {
           let entry = MutationEntry::put(&mutation.key, value);
-          if strict_unique(spec, value)? {
+          if spec.value_is_strict_unique(value)? {
             entry.with_assertion(Assertion::NotExist)
           } else {
             entry
@@ -226,34 +224,6 @@ pub async fn write_reorg_batch<B: KvClient>(
   )
   .await?;
   Ok(written)
-}
-
-/// Whether one unique entry still enforces uniqueness.
-///
-/// `NULLS DISTINCT` demotes a `NULL`-bearing entry to a non-unique key with a
-/// handle tail, so the backfill must not add `NotExist` to it: two `NULL` rows
-/// legitimately own two different keys, and a demoted entry that already
-/// exists is not a unique violation.
-///
-/// A global partition index prefixes every value with the fixed-width
-/// partition frame, so the demotion marker lives behind that frame. Comparing
-/// the raw value would read the frame version byte instead and turn every
-/// demoted global entry into a strict one.
-fn strict_unique(spec: &IndexSpec, value: &[u8]) -> Result<bool> {
-  if !spec.unique {
-    return Ok(false);
-  }
-  let value = if spec.global_partition {
-    decode_global_index_value(value)?.payload
-  } else {
-    value
-  };
-  let demoted = if spec.include_col_li.is_empty() {
-    value == NON_UNIQUE_INDEX_VALUE.as_slice()
-  } else {
-    value.first() == Some(&LOCAL_INCLUDE_TAG)
-  };
-  Ok(!demoted)
 }
 
 /// Previous value of one key inside a backfill batch.
