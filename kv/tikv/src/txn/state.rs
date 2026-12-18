@@ -1,6 +1,7 @@
 //! Transaction state shared by every transaction client.
 
 use core::mem::{size_of, take};
+use std::time::Instant;
 
 use ihash::{HashMap, HashSet};
 use smallvec::SmallVec;
@@ -164,6 +165,8 @@ pub struct LockEntry {
 pub struct TxnState {
   /// Transaction start timestamp.
   pub(crate) start_ts: u64,
+  /// Monotonic instant the transaction opened; lease deadlines start here.
+  pub(crate) started_at: Instant,
   /// Concurrency mode.
   pub mode: TxnMode,
   /// Read routing mode.
@@ -233,6 +236,7 @@ impl TxnState {
   pub fn new(start_ts: u64, cfg: TxnCfg) -> Self {
     Self {
       start_ts,
+      started_at: Instant::now(),
       mode: cfg.mode,
       read_mode: cfg.read_mode,
       primary: None,
@@ -257,6 +261,13 @@ impl TxnState {
   #[inline]
   pub const fn for_update_ts(&self) -> u64 {
     self.for_update_ts
+  }
+
+  /// Lock lease covering the whole lifetime since the transaction opened.
+  #[inline]
+  pub(crate) fn lock_ttl(&self) -> u64 {
+    let elapsed = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+    self.lock_ttl_ms.saturating_add(elapsed)
   }
 
   /// Pessimistically locked keys and the strength of each lock.

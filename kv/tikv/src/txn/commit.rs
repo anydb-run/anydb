@@ -354,7 +354,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
       PrewriteResp::default()
     } else {
       let start_ts = self.state.start_ts;
-      let lock_ttl = self.state.lock_ttl_ms;
+      let lock_ttl = self.state.lock_ttl();
       let txn_source = self.state.txn_source;
       let budget = self.budget;
       let client = &self.client;

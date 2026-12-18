@@ -176,7 +176,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
         held_key_li: held_key_li.clone(),
         primary: primary.clone(),
         start_ts: self.state.start_ts,
-        lock_ttl: self.state.lock_ttl_ms,
+        lock_ttl: self.state.lock_ttl(),
         for_update_ts: self.state.for_update_ts,
         wait_timeout,
         force_single,

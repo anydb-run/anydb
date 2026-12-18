@@ -100,7 +100,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
       start_ts: self.state.start_ts,
       generation,
       min_commit_ts: 0,
-      lock_ttl: self.state.lock_ttl_ms,
+      lock_ttl: self.state.lock_ttl(),
       budget: self.budget,
       now: Instant::now(),
       request_source: self.request_source.clone(),

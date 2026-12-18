@@ -25,7 +25,9 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
       ttl_ms: self.state.lock_ttl_ms,
       budget: self.budget,
       request_source: self.request_source.clone(),
-      started: Instant::now(),
+      // Renewals measure the lease from the transaction start, matching
+      // TiKV's `lock.ts.physical() + lock.ttl` expiry check.
+      started: self.state.started_at,
     });
     self.heartbeat = Some(hub);
   }
