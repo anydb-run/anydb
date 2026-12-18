@@ -53,8 +53,10 @@ fn ddl_shards_schema_versions_by_org_and_database() -> TestResult {
     assert_eq!(ver_b.version, 1);
 
     // A follow-up DDL of org A only advances org A's database row.
+    let mut third = table_meta(1, 6, 1026, None);
+    third.name = "u".into();
     executor
-      .create_table(&table_meta(1, 6, 1026, None), budget)
+      .create_table(&third, budget)
       .await?;
     let ver_a2 = ver_row(&catalog, &schema_ver_key(1, DB_ID), budget).await?;
     assert_eq!(ver_a2.version, 2);

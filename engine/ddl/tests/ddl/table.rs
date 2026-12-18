@@ -286,7 +286,8 @@ fn constant_default_is_zero_rewrite_and_volatile_default_backfills() -> TestResu
     txn.rollback().await?;
 
     // Volatile default: one distinct value per existing row.
-    let volatile_meta = table_meta(1, 12, 2048, None);
+    let mut volatile_meta = table_meta(1, 12, 2048, None);
+    volatile_meta.name = "t_volatile".into();
     let volatile_store = TableStore::new(volatile_meta.clone(), ColId::new(1))?;
     let mut txn = begin(&cluster).await?;
     for handle in 1..=3 {

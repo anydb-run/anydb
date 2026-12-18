@@ -982,7 +982,8 @@ fn partition_scoped_tables_backfill_without_cross_talk() -> TestResult {
     seed_parent(&cluster, 1).await?;
     let phys_table_id = 100_352;
     let left_meta = table_meta(1, 98, phys_table_id, Some(11));
-    let right_meta = table_meta(1, 99, phys_table_id, Some(12));
+    let mut right_meta = table_meta(1, 99, phys_table_id, Some(12));
+    right_meta.name = "t_right".into();
     let left_row_li = vec![
       (1_i64, named_row(1, "a")),
       (2, named_row(2, "b")),

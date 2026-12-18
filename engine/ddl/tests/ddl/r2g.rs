@@ -156,7 +156,8 @@ fn dropping_a_table_removes_every_ssi_range_epoch() -> TestResult {
       .await?;
 
     for (table_id, phys_table_id, scope) in [(30, 4096, None), (31, 4097, Some(9))] {
-      let meta = table_meta(1, table_id, phys_table_id, scope);
+      let mut meta = table_meta(1, table_id, phys_table_id, scope);
+      meta.name = format!("t{table_id}").into();
       executor.create_table(&meta, budget).await?;
       let scope_id = meta.scope_id;
       let mut key_li = Vec::new();
