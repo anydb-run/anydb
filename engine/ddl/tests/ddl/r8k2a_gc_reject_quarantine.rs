@@ -67,7 +67,7 @@ fn r8k2a_permanent_rejection_is_quarantined_and_can_resume() -> TestResult {
     let catalog = Catalog::new(backend(&cluster)?)?;
     assert!(
       catalog
-        .get_raw(&gc_task_key(1, 1), budget)
+        .get_raw(&gc_task_key(codec.id().get(), 1_000, 1, 1), budget)
         .await?
         .is_none(),
       "the rejected task left the active key namespace"

@@ -496,13 +496,7 @@ impl<B: KvClient> Catalog<B> {
     let mut cursor = begin;
     loop {
       let (pair_li, next) = self
-        .scan_page_at(
-          cursor,
-          end.clone(),
-          ts,
-          CATALOG_SCAN_PAGE_ROW_MAX,
-          budget,
-        )
+        .scan_page_at(cursor, end.clone(), ts, CATALOG_SCAN_PAGE_ROW_MAX, budget)
         .await?;
       for (_, raw) in pair_li {
         lease_li.push(NodeLease::decode(&raw)?);

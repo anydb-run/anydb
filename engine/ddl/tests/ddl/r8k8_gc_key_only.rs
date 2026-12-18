@@ -85,14 +85,21 @@ fn r8k8_gc_probe_is_key_only_and_preserves_read_semantics() -> TestResult {
         )
         .await?;
       assert_eq!(done, 1);
-      assert!(cluster.destroy_li().is_empty(), "small range stays on MVCC track");
+      assert!(
+        cluster.destroy_li().is_empty(),
+        "small range stays on MVCC track"
+      );
       let flag_li = cluster.scan_key_only_li();
       assert!(
         flag_li[scan_before..].iter().any(|key_only| *key_only),
         "the small-range probe must request the key-only projection"
       );
       for key in &rows {
-        assert_eq!(cluster.get_value(key, u64::MAX), None, "row must be deleted");
+        assert_eq!(
+          cluster.get_value(key, u64::MAX),
+          None,
+          "row must be deleted"
+        );
       }
       assert!(queue.pending_li(&kv, budget).await?.is_empty());
     }
@@ -149,10 +156,17 @@ fn r8k8_gc_probe_stops_at_count_threshold_sides() -> TestResult {
           "probe must stop at the split limit"
         );
       } else {
-        assert!(cluster.destroy_li().is_empty(), "1024 keys stay on MVCC track");
+        assert!(
+          cluster.destroy_li().is_empty(),
+          "1024 keys stay on MVCC track"
+        );
       }
       for key in &rows {
-        assert_eq!(cluster.get_value(key, u64::MAX), None, "row must be removed");
+        assert_eq!(
+          cluster.get_value(key, u64::MAX),
+          None,
+          "row must be removed"
+        );
       }
       assert!(queue.pending_li(&kv, budget).await?.is_empty());
     }
@@ -205,10 +219,17 @@ fn r8k8_gc_probe_bounds_long_keys_by_bytes_and_count() -> TestResult {
           "long keys over the byte bound must move to range destruction"
         );
       } else {
-        assert!(cluster.destroy_li().is_empty(), "few long keys stay on MVCC track");
+        assert!(
+          cluster.destroy_li().is_empty(),
+          "few long keys stay on MVCC track"
+        );
       }
       for key in &rows {
-        assert_eq!(cluster.get_value(key, u64::MAX), None, "row must be removed");
+        assert_eq!(
+          cluster.get_value(key, u64::MAX),
+          None,
+          "row must be removed"
+        );
       }
       assert!(queue.pending_li(&kv, budget).await?.is_empty());
     }

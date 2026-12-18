@@ -16,7 +16,8 @@ use anydb_base::{
 };
 use anydb_catalog::{
   Catalog, FIRST_USER_PHYS_TABLE_ID, GcLease, NodeLease, SYS_GC_LEASE_TABLE, commit_mutation_li,
-  commit_mutation_li_at, gc_task_key, gc_task_prefix, is_cas_conflict, node_lease_prefix,
+  commit_mutation_li_at, gc_task_done_key, gc_task_final_prefix, gc_task_key, gc_task_open_key,
+  gc_task_open_prefix, gc_task_quarantine_prefix, is_cas_conflict, node_lease_prefix,
 };
 use anydb_kv::{
   GcBarrier, GcCoordinator, GcLockProof, GcPd, GcSafePointAdvance, GcState, GetReq, KvClient,
@@ -199,6 +200,8 @@ pub fn validate_range(start: &[u8], end: &[u8], min_phys_table_id: i64) -> Resul
 
 /// Fixed number of tasks read per `SYS_GC_TASK` page.
 pub(super) const GC_TASK_PAGE: u32 = 256;
+/// Payload of one GC task completion marker row.
+const GC_TASK_DONE_VALUE: u8 = 1;
 /// Rejects a task whose ranges escape its verified safe prefix.
 ///
 /// A SQL task may destroy sub-ranges of its own physical table. A Valkey task
@@ -290,56 +293,62 @@ impl GcQueue {
     backend: &B,
     budget: TimeoutBudget,
   ) -> Result<Vec<GcTask>> {
-    let begin = gc_task_prefix();
-    let end = strinc(&begin).unwrap_or_else(|| vec![TABLE_PREFIX + 1]);
-    let mut cursor = begin;
     let mut out = Vec::new();
     // One TSO pins every page of the listing to the same snapshot, so a task
     // committed between two pages cannot be skipped by the cursor.
     let ts = backend.tso().await?;
-    loop {
-      let pair_li = backend
-        .scan(ScanReq {
-          begin: cursor.clone(),
-          end: end.clone(),
-          limit: GC_TASK_PAGE,
-          ts,
-          mode: ReadMode::Leader,
-          busy_threshold_ms: 0,
-          not_fill_cache: true,
-          request_source: crate::INTERNAL_DDL_SOURCE,
-          budget,
-          now: Instant::now(),
-        })
-        .await?;
-      let Some(last) = pair_li.last().map(|(key, _)| key.clone()) else {
-        break;
-      };
-      let full_page = pair_li.len() == GC_TASK_PAGE as usize;
-      for (_, raw) in pair_li {
-        match GcTask::decode(&raw) {
-          Ok(mut task) => {
-            if !task.is_finalised() {
-              task.drop_ts = ts.max(task.drop_start_ts);
-              match Self::repair_at(backend, &task, ts, budget).await {
-                Ok(()) => {}
-                // Another node finalised or drained the row between the scan
-                // and the repair; never resurrect it from this stale view.
-                Err(Error::Kv(err)) if is_cas_conflict(&err) => continue,
-                Err(err) => return Err(err),
-              }
+    for (begin, open) in [
+      (gc_task_final_prefix(), false),
+      (gc_task_open_prefix(), true),
+      (gc_task_quarantine_prefix(), false),
+    ] {
+      let end = strinc(&begin).unwrap_or_else(|| vec![TABLE_PREFIX + 1]);
+      let mut cursor = begin;
+      loop {
+        let pair_li = backend
+          .scan(ScanReq {
+            begin: cursor.clone(),
+            end: end.clone(),
+            limit: GC_TASK_PAGE,
+            ts,
+            mode: ReadMode::Leader,
+            busy_threshold_ms: 0,
+            not_fill_cache: true,
+            request_source: crate::INTERNAL_DDL_SOURCE,
+            budget,
+            now: Instant::now(),
+          })
+          .await?;
+        let Some(last) = pair_li.last().map(|(key, _)| key.clone()) else {
+          break;
+        };
+        let full_page = pair_li.len() == GC_TASK_PAGE as usize;
+        for (_, raw) in pair_li {
+          match GcTask::decode(&raw) {
+            Ok(task) => {
+              let task = if open && !task.is_finalised() {
+                match Self::repair_at(backend, task, ts, budget).await {
+                  Ok(task) => task,
+                  // Another node finalised or drained the row between the scan
+                  // and the repair; never resurrect it from this stale view.
+                  Err(Error::Kv(err)) if is_cas_conflict(&err) => continue,
+                  Err(err) => return Err(err),
+                }
+              } else {
+                task
+              };
+              out.push(task);
             }
-            out.push(task);
+            Err(err) => warn!("skipping malformed SYS_GC_TASK row: {err}"),
           }
-          Err(err) => warn!("skipping malformed SYS_GC_TASK row: {err}"),
         }
-      }
-      if !full_page {
-        break;
-      }
-      cursor = next_key(&last);
-      if cursor >= end {
-        break;
+        if !full_page {
+          break;
+        }
+        cursor = next_key(&last);
+        if cursor >= end {
+          break;
+        }
       }
     }
     Ok(out)
@@ -355,7 +364,16 @@ impl GcQueue {
     let mut stamped = task.clone();
     stamped.stamp_keyspace(backend.keyspace());
     validate_task(&stamped)?;
-    let key = gc_task_key(stamped.org_id, stamped.task_id);
+    let key = if stamped.is_finalised() {
+      gc_task_key(
+        stamped.keyspace_id,
+        stamped.drop_ts,
+        stamped.org_id,
+        stamped.task_id,
+      )
+    } else {
+      gc_task_open_key(stamped.keyspace_id, stamped.org_id, stamped.task_id)
+    };
     commit_mutation_li(
       backend,
       vec![MutationEntry::put(&key, &stamped.encode()?)],
@@ -369,10 +387,10 @@ impl GcQueue {
 
   /// Finalises one open task without resurrecting a destroyed row.
   ///
-  /// The existence check and the write share one `start_ts`, and the write
-  /// carries `Assertion::Exist`, so a slow DDL writer whose task was already
-  /// repaired and drained by another node cannot put the row back. An already
-  /// finalised row is left untouched, which makes the call idempotent.
+  /// The existence check and the atomic key switch share one `start_ts`, so a
+  /// slow DDL writer whose task was already repaired and drained by another
+  /// node cannot put the row back. The completion marker keeps a repeated
+  /// finalisation idempotent after the open row is gone.
   pub async fn finalise<B: KvClient>(
     &self,
     backend: &B,
@@ -385,11 +403,18 @@ impl GcQueue {
         "finalising a task requires a drop timestamp",
       ));
     }
-    let key = gc_task_key(task.org_id, task.task_id);
+    let keyspace_id = if task.keyspace_id == 0 {
+      backend.keyspace().id().get()
+    } else {
+      task.keyspace_id
+    };
+    let open_key = gc_task_open_key(keyspace_id, task.org_id, task.task_id);
+    let done_key = gc_task_done_key(keyspace_id, task.org_id, task.task_id);
+    let lookup_final_key = gc_task_key(keyspace_id, task.drop_ts, task.org_id, task.task_id);
     let start_ts = backend.tso().await?;
-    let raw = backend
+    let mut raw_li = backend
       .get(GetReq {
-        key_li: vec![key.clone()],
+        key_li: vec![open_key.clone(), done_key.clone(), lookup_final_key],
         ts: start_ts,
         mode: ReadMode::Leader,
         budget,
@@ -397,10 +422,14 @@ impl GcQueue {
         request_source: Some(crate::INTERNAL_DDL_SOURCE),
       })
       .await?
-      .into_iter()
-      .next()
-      .flatten();
-    let Some(raw) = raw else {
+      .into_iter();
+    let open_raw = raw_li.next().flatten();
+    let done_raw = raw_li.next().flatten();
+    let final_raw = raw_li.next().flatten();
+    if done_raw.is_some() || final_raw.is_some() {
+      return Ok(());
+    }
+    let Some(raw) = open_raw else {
       return Err(Error::InvalidJob("GC task disappeared before finalisation"));
     };
     let current = GcTask::decode(&raw)?;
@@ -412,11 +441,23 @@ impl GcQueue {
       finalised.stamp_keyspace(backend.keyspace());
     }
     finalised.drop_ts = task.drop_ts.max(finalised.drop_start_ts);
+    validate_task(&finalised)?;
+    let final_key = gc_task_key(
+      finalised.keyspace_id,
+      finalised.drop_ts,
+      finalised.org_id,
+      finalised.task_id,
+    );
+    let done_key = gc_task_done_key(finalised.keyspace_id, finalised.org_id, finalised.task_id);
     commit_mutation_li_at(
       backend,
       start_ts,
-      vec![MutationEntry::put(&key, &finalised.encode()?).with_assertion(Assertion::Exist)],
-      &key,
+      vec![
+        MutationEntry::delete(&open_key).with_assertion(Assertion::Exist),
+        MutationEntry::put(&final_key, &finalised.encode()?).with_assertion(Assertion::NotExist),
+        MutationEntry::put(&done_key, &[GC_TASK_DONE_VALUE]).with_assertion(Assertion::NotExist),
+      ],
+      &open_key,
       budget,
       "internal_ddl",
     )
@@ -427,29 +468,36 @@ impl GcQueue {
   /// Finalises an open task that the caller observed at `start_ts`.
   ///
   /// The scan that produced `task` ran at `start_ts`, so committing at the same
-  /// timestamp validates existence and the unfinalised state in one snapshot.
+  /// timestamp validates existence and atomically moves the open row into the
+  /// finalised queue with a completion marker.
   async fn repair_at<B: KvClient>(
     backend: &B,
-    task: &GcTask,
+    mut task: GcTask,
     start_ts: u64,
     budget: TimeoutBudget,
-  ) -> Result<()> {
-    validate_task(task)?;
-    let key = gc_task_key(task.org_id, task.task_id);
-    let mut stamped = task.clone();
-    if stamped.keyspace_id == 0 {
-      stamped.stamp_keyspace(backend.keyspace());
+  ) -> Result<GcTask> {
+    task.drop_ts = task.drop_ts.max(task.drop_start_ts).max(start_ts);
+    if task.keyspace_id == 0 {
+      task.stamp_keyspace(backend.keyspace());
     }
+    validate_task(&task)?;
+    let open_key = gc_task_open_key(task.keyspace_id, task.org_id, task.task_id);
+    let final_key = gc_task_key(task.keyspace_id, task.drop_ts, task.org_id, task.task_id);
+    let done_key = gc_task_done_key(task.keyspace_id, task.org_id, task.task_id);
     commit_mutation_li_at(
       backend,
       start_ts,
-      vec![MutationEntry::put(&key, &stamped.encode()?).with_assertion(Assertion::Exist)],
-      &key,
+      vec![
+        MutationEntry::delete(&open_key).with_assertion(Assertion::Exist),
+        MutationEntry::put(&final_key, &task.encode()?).with_assertion(Assertion::NotExist),
+        MutationEntry::put(&done_key, &[GC_TASK_DONE_VALUE]).with_assertion(Assertion::NotExist),
+      ],
+      &open_key,
       budget,
       "internal_ddl",
     )
     .await?;
-    Ok(())
+    Ok(task)
   }
 
   /// Oldest active transaction start timestamp across live nodes.

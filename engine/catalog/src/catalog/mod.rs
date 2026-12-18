@@ -96,9 +96,7 @@ pub async fn scan_range_page_req<B: KvClient>(
   mut req: ScanReq,
 ) -> Result<(Vec<RawPair>, Option<Vec<u8>>)> {
   req.limit = req.limit.clamp(1, CATALOG_SCAN_PAGE_ROW_MAX);
-  let pair_li = backend
-    .scan_byte(req, CATALOG_SCAN_PAGE_BYTE_MAX)
-    .await?;
+  let pair_li = backend.scan_byte(req, CATALOG_SCAN_PAGE_BYTE_MAX).await?;
   let next = pair_li.last().map(|(key, _)| next_key(key));
   Ok((pair_li, next))
 }
@@ -323,13 +321,7 @@ impl<B: KvClient> Catalog<B> {
     let mut cursor = begin.to_vec();
     loop {
       let (pair_li, next) = self
-        .scan_page_at(
-          cursor,
-          end.to_vec(),
-          ts,
-          CATALOG_SCAN_PAGE_ROW_MAX,
-          budget,
-        )
+        .scan_page_at(cursor, end.to_vec(), ts, CATALOG_SCAN_PAGE_ROW_MAX, budget)
         .await?;
       out.extend(pair_li);
       let Some(next) = next else {

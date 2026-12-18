@@ -6,7 +6,7 @@ use anydb_autoid::AutoIdKey;
 use anydb_base::{OwnedDatum, ScopeId, TimeoutBudget, next_key, tso_physical_ms};
 use anydb_catalog::{
   AUTOID_KIND_COLUMN, CatalogNameKind, ColumnMeta, FIRST_USER_OID, SchemaDiffKind, TableExtList,
-  TableMeta, autoid_key, db_key, gc_task_key, meta_name_key, obj_key, oid_key, schema_key,
+  TableMeta, autoid_key, db_key, gc_task_open_key, meta_name_key, obj_key, oid_key, schema_key,
 };
 use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
@@ -252,7 +252,7 @@ impl<B: KvClient> DdlExecutor<B> {
           )
           .with_assertion(Assertion::Exist),
         );
-        let gc_key = gc_task_key(task.org_id, task.task_id);
+        let gc_key = gc_task_open_key(task.keyspace_id, task.org_id, task.task_id);
         mutation_li
           .push(MutationEntry::put(&gc_key, &task.encode()?).with_assertion(Assertion::NotExist));
         let commit_ts = self.commit_schema_li(start_ts, mutation_li, budget).await?;
@@ -351,7 +351,7 @@ impl<B: KvClient> DdlExecutor<B> {
           let oid = oid_key(current.org_id.get(), current.db_id.get(), current.pg_oid);
           mutation_li.push(MutationEntry::delete(&oid).with_assertion(Assertion::Exist));
         }
-        let gc_key = gc_task_key(task.org_id, task.task_id);
+        let gc_key = gc_task_open_key(task.keyspace_id, task.org_id, task.task_id);
         mutation_li
           .push(MutationEntry::put(&gc_key, &task.encode()?).with_assertion(Assertion::NotExist));
         let commit_ts = self.commit_schema_li(start_ts, mutation_li, budget).await?;

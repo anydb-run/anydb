@@ -295,7 +295,7 @@ fn poison_task_is_quarantined_without_blocking_later_tasks() -> TestResult {
     let kv = backend(&cluster)?;
     let budget = TimeoutBudget::empty();
     let mut queue = GcQueue::new();
-    let poison_key = gc_task_key(1, 1);
+    let poison_key = gc_task_key(codec.id().get(), 1_000, 1, 1);
     commit_mutation_li(
       &kv,
       vec![MutationEntry::put(&poison_key, b"not-a-gc-task")],
@@ -478,7 +478,13 @@ fn gc_drain_quarantines_a_corrupted_finalised_row() -> TestResult {
     let (corrupt_start, corrupt_end) = table_range(2048);
     let mut corrupt = GcTask::new(1, 1, 1_000, 1024, None, vec![(corrupt_start, corrupt_end)]);
     corrupt.drop_ts = 1_000;
-    let corrupt_key = gc_task_key(corrupt.org_id, corrupt.task_id);
+    corrupt.stamp_keyspace(&codec);
+    let corrupt_key = gc_task_key(
+      corrupt.keyspace_id,
+      corrupt.drop_ts,
+      corrupt.org_id,
+      corrupt.task_id,
+    );
     commit_mutation_li(
       &kv,
       vec![MutationEntry::put(&corrupt_key, &corrupt.encode()?)],

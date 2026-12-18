@@ -3,7 +3,7 @@
 use std::error::Error as StdError;
 
 use anydb_base::{ColId, TimeoutBudget};
-use anydb_catalog::{Catalog, gc_task_key};
+use anydb_catalog::{Catalog, gc_task_open_key};
 use anydb_engine_spi::DestroyHost;
 use anydb_kv::KeyspaceCodec;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
@@ -83,7 +83,7 @@ impl DestroyHost for StoreHost {
   ) -> PartResult<()> {
     let mut txn = self.begin().await?;
     txn
-      .put(&gc_task_key(0, phys_table_id as u64), b"drop")
+      .put(&gc_task_open_key(0, 0, phys_table_id as u64), b"drop")
       .map_err(map_store_error)?;
     txn.commit().await.map_err(map_store_error)?;
     Ok(())
@@ -136,7 +136,7 @@ impl PartitionHost for StoreHost {
       .map_err(map_store_error)?;
     for phys in &req.destroy_phys_li {
       txn
-        .put(&gc_task_key(req.org_id, *phys as u64), b"drop")
+        .put(&gc_task_open_key(0, req.org_id, *phys as u64), b"drop")
         .map_err(map_store_error)?;
     }
     txn.commit().await.map_err(map_store_error)?;
@@ -200,7 +200,7 @@ fn attach_and_drop_commit_catalogue_and_destroy_rows_together() -> TestResult {
       .expect("drop rewrites the catalogue row");
     assert_eq!(detached[0], state_tag(PartitionState::Detached));
     assert_eq!(
-      catalog.get_raw(&gc_task_key(0, 101), budget).await?,
+      catalog.get_raw(&gc_task_open_key(0, 0, 101), budget).await?,
       Some(b"drop".to_vec()),
       "the destroy task commits in the same transaction"
     );

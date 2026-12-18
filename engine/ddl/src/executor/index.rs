@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use anydb_base::{ColId, IndexId, ScopeId, TimeoutBudget, tso_physical_ms};
-use anydb_catalog::{IndexKind, IndexState, SchemaDiffKind, TableMeta, gc_task_key, obj_key};
+use anydb_catalog::{IndexKind, IndexState, SchemaDiffKind, TableMeta, gc_task_open_key, obj_key};
 use anydb_kv::{GcPd, KvClient, MutationEntry};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_store::index_scope_range;
@@ -523,7 +523,7 @@ impl<B: KvClient> DdlExecutor<B> {
           .with_assertion(Assertion::Exist),
         );
         mutation_li.extend(lease.fence_mutation_li(start_ts, true, budget).await?);
-        let gc_key = gc_task_key(task.org_id, task.task_id);
+        let gc_key = gc_task_open_key(task.keyspace_id, task.org_id, task.task_id);
         mutation_li
           .push(MutationEntry::put(&gc_key, &task.encode()?).with_assertion(Assertion::NotExist));
         let commit_ts = self.commit_schema_li(start_ts, mutation_li, budget).await?;

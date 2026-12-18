@@ -93,20 +93,15 @@ impl<B: KvClient> Catalog<B> {
   /// An expired or missing node lease does not lower the watermark: only live
   /// nodes can still be in flight. Returns `None` when no node is live, so the
   /// caller has no proof that any history is safe to drop.
-  pub async fn schema_diff_watermark(
-    &self,
-    budget: TimeoutBudget,
-  ) -> Result<Option<u64>> {
+  pub async fn schema_diff_watermark(&self, budget: TimeoutBudget) -> Result<Option<u64>> {
     let ts = self.backend.tso().await?;
     let now_ms = tso_physical_ms(ts);
     let mut watermark: Option<u64> = None;
     for lease in self.list_node_lease_li(budget).await? {
       if lease.is_live(now_ms) {
-        watermark = Some(
-          watermark.map_or(lease.applied_schema_ver, |current| {
-            current.min(lease.applied_schema_ver)
-          }),
-        );
+        watermark = Some(watermark.map_or(lease.applied_schema_ver, |current| {
+          current.min(lease.applied_schema_ver)
+        }));
       }
     }
     Ok(watermark)
@@ -130,11 +125,7 @@ impl<B: KvClient> Catalog<B> {
   }
 
   /// Deletes every schema diff row whose version is below `watermark`.
-  async fn delete_schema_diff_below(
-    &self,
-    watermark: u64,
-    budget: TimeoutBudget,
-  ) -> Result<usize> {
+  async fn delete_schema_diff_below(&self, watermark: u64, budget: TimeoutBudget) -> Result<usize> {
     let begin = schema_diff_prefix();
     let end = strinc(&begin).ok_or(Error::CorruptKey)?;
     let mut cursor = begin;
@@ -143,13 +134,7 @@ impl<B: KvClient> Catalog<B> {
     loop {
       let ts = self.backend.tso().await?;
       let (pair_li, next) = self
-        .scan_page_at(
-          cursor.clone(),
-          end.clone(),
-          ts,
-          DELETE_CHUNK as u32,
-          budget,
-        )
+        .scan_page_at(cursor.clone(), end.clone(), ts, DELETE_CHUNK as u32, budget)
         .await?;
       if pair_li.is_empty() {
         break;

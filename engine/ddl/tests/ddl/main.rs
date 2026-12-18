@@ -20,6 +20,7 @@ mod r3f2;
 mod r6s4_archive_order;
 mod r8k2_table_gc_bound;
 mod r8k2a_gc_reject_quarantine;
+mod r8k4_gc_queue_order;
 mod r8k8_gc_key_only;
 mod r9k15_schema_shard_concurrent;
 mod r9k5a_lease_renew_liveness;

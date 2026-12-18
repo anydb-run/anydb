@@ -4,8 +4,9 @@
 //! heartbeats, status updates or counter ticks and must never clear the per-core
 //! metadata cache.
 
-use super::*;
 use anydb_base::LeaseOwnerId;
+
+use super::*;
 use crate::lease::{AdvisoryKind, AdvisoryLockId};
 
 /// Key of one cluster-wide compute node lease.
@@ -291,21 +292,114 @@ pub fn repl_snapshot_key(org_id: u64, db_id: u64, snapshot_id: u64) -> Vec<u8> {
   out
 }
 
+/// Tag of a quarantined `SYS_GC_TASK` row.
+const GC_TASK_QUARANTINE_TAG: u8 = b'q';
+/// Tag of a finalised `SYS_GC_TASK` row sorted by keyspace and drop time.
+const GC_TASK_FINAL_TAG: u8 = b'f';
+/// Tag of an unfinalised `SYS_GC_TASK` row.
+const GC_TASK_OPEN_TAG: u8 = b'o';
+/// Tag of the marker proving that a task row was finalised.
+const GC_TASK_DONE_TAG: u8 = b'd';
+/// Width of the keyspace field shared by every GC task key.
+const GC_TASK_KEYSPACE_LEN: usize = 4;
+/// Width of the variable field count of a GC task key.
+const GC_TASK_TAGGED_LEN: usize = 1 + GC_TASK_KEYSPACE_LEN;
+
 /// Prefix covering every durable GC task.
 pub fn gc_task_prefix() -> Vec<u8> {
   table_prefix(SYS_GC_TASK)
 }
 
-/// Prefix covering every durable GC task owned by `org_id`.
-pub fn gc_task_org_prefix(org_id: u64) -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_GC_TASK, ID_LEN);
-  push_u64(&mut out, org_id);
+/// Builds one GC task namespace prefix without a keyspace suffix.
+fn gc_task_tag_prefix(tag: u8) -> Vec<u8> {
+  let mut out = table_prefix_with(SYS_GC_TASK, 1);
+  out.push(tag);
   out
 }
 
-/// Key of one durable GC task: `SYS_GC_TASK(org_id, task_id)`.
-pub fn gc_task_key(org_id: u64, task_id: u64) -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_GC_TASK, ID_LEN * 2);
+/// Builds one GC task namespace prefix scoped to `keyspace_id`.
+fn gc_task_keyspace_prefix(tag: u8, keyspace_id: u32) -> Vec<u8> {
+  let mut out = table_prefix_with(SYS_GC_TASK, GC_TASK_TAGGED_LEN);
+  out.push(tag);
+  push_u32(&mut out, keyspace_id);
+  out
+}
+
+/// Prefix covering every finalised GC task.
+pub fn gc_task_final_prefix() -> Vec<u8> {
+  gc_task_tag_prefix(GC_TASK_FINAL_TAG)
+}
+
+/// Prefix covering every finalised GC task of one target keyspace.
+pub fn gc_task_final_keyspace_prefix(keyspace_id: u32) -> Vec<u8> {
+  gc_task_keyspace_prefix(GC_TASK_FINAL_TAG, keyspace_id)
+}
+
+/// Key of one finalised GC task:
+/// `SYS_GC_TASK('f', keyspace_id, drop_ts, org_id, task_id)`.
+pub fn gc_task_key(keyspace_id: u32, drop_ts: u64, org_id: u64, task_id: u64) -> Vec<u8> {
+  let mut out = table_prefix_with(SYS_GC_TASK, GC_TASK_TAGGED_LEN + ID_LEN * 3);
+  out.push(GC_TASK_FINAL_TAG);
+  push_u32(&mut out, keyspace_id);
+  push_u64(&mut out, drop_ts);
+  push_u64(&mut out, org_id);
+  push_u64(&mut out, task_id);
+  out
+}
+
+/// Prefix covering every unfinalised GC task.
+pub fn gc_task_open_prefix() -> Vec<u8> {
+  gc_task_tag_prefix(GC_TASK_OPEN_TAG)
+}
+
+/// Prefix covering every unfinalised GC task of one target keyspace.
+pub fn gc_task_open_keyspace_prefix(keyspace_id: u32) -> Vec<u8> {
+  gc_task_keyspace_prefix(GC_TASK_OPEN_TAG, keyspace_id)
+}
+
+/// Key of one unfinalised GC task:
+/// `SYS_GC_TASK('o', keyspace_id, org_id, task_id)`.
+pub fn gc_task_open_key(keyspace_id: u32, org_id: u64, task_id: u64) -> Vec<u8> {
+  let mut out = table_prefix_with(SYS_GC_TASK, GC_TASK_TAGGED_LEN + ID_LEN * 2);
+  out.push(GC_TASK_OPEN_TAG);
+  push_u32(&mut out, keyspace_id);
+  push_u64(&mut out, org_id);
+  push_u64(&mut out, task_id);
+  out
+}
+
+/// Key of the durable completion marker of one finalised GC task.
+pub fn gc_task_done_key(keyspace_id: u32, org_id: u64, task_id: u64) -> Vec<u8> {
+  let mut out = table_prefix_with(SYS_GC_TASK, GC_TASK_TAGGED_LEN + ID_LEN * 2);
+  out.push(GC_TASK_DONE_TAG);
+  push_u32(&mut out, keyspace_id);
+  push_u64(&mut out, org_id);
+  push_u64(&mut out, task_id);
+  out
+}
+
+/// Prefix covering every quarantined GC task.
+pub fn gc_task_quarantine_prefix() -> Vec<u8> {
+  gc_task_tag_prefix(GC_TASK_QUARANTINE_TAG)
+}
+
+/// Prefix covering every quarantined GC task of one target keyspace.
+pub fn gc_task_quarantine_keyspace_prefix(keyspace_id: u32) -> Vec<u8> {
+  gc_task_keyspace_prefix(GC_TASK_QUARANTINE_TAG, keyspace_id)
+}
+
+/// Key of one quarantined GC task:
+/// `SYS_GC_TASK('q', keyspace_id, drop_ts, org_id, task_id)`.
+pub fn gc_task_quarantine_key(
+  keyspace_id: u32,
+  drop_ts: u64,
+  org_id: u64,
+  task_id: u64,
+) -> Vec<u8> {
+  let mut out = table_prefix_with(SYS_GC_TASK, GC_TASK_TAGGED_LEN + ID_LEN * 3);
+  out.push(GC_TASK_QUARANTINE_TAG);
+  push_u32(&mut out, keyspace_id);
+  push_u64(&mut out, drop_ts);
   push_u64(&mut out, org_id);
   push_u64(&mut out, task_id);
   out
