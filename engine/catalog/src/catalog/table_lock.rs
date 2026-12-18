@@ -431,11 +431,15 @@ impl<B: KvClient> Catalog<B> {
         .await
       {
         Ok(_) => {
+          // Read fresh physical time so a weak lock that expired during the
+          // commit does not report a false conflict, and propagate any
+          // rollback release failure instead of leaking the durable holder.
+          let check_now_ms = tso_physical_ms(self.backend.tso().await?);
           if self
-            .table_lock_active_conflict(scope, mode, now_ms, budget)
+            .table_lock_active_conflict(scope, mode, check_now_ms, budget)
             .await?
           {
-            let _ = self.release_table_lock(scope, holder, mode, budget).await;
+            self.release_table_lock(scope, holder, mode, budget).await?;
             return Ok(TableLockAcquire::Conflict);
           }
           return Ok(TableLockAcquire::Acquired);
