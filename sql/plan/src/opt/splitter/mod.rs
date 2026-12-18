@@ -17,7 +17,7 @@ use crate::{
   context::resolve_null_order,
   ir::{
     AggFunc, AggItem, AggregateNode, BoundValue, IndexScanNode, PlanId, PlanNode, PlanRef,
-    ScanNode, ScanRoute, Slot, SortKey, StmtKind, WindowItem,
+    ScanNode, ScanRoute, Slot, SortKey, StmtKind, WindowItem, WindowNode,
   },
   opt::{
     analyze::{REQ_TYPE_DAG, output_offset_li},
@@ -243,6 +243,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
           && state.agg.is_none();
         if let Some(topn) = detect_partition_top_n(&self.plan, window, k)
           && topn_ok
+          && self.partition_top_n_safe(&state, window, &topn)
         {
           paging_size = 0;
           exec_li.push(TiKvExec::TopN {
@@ -283,10 +284,11 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         && !state.distinct;
       if let Some(limit) = row_limit
         && topn_input_ok
+        && !self.ctx.hnsw_index
+        && self.sort_pushdown_safe(&state)
       {
         if state.sort_cnt == 1
           && let Some(vector) = detect_vector_top_n(&self.plan, &state.sort_key_li, Some(limit))
-          && !self.ctx.hnsw_index
         {
           paging_size = 0;
           exec_li.push(TiKvExec::TopN {
@@ -296,7 +298,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
             paging_size: 0,
             vector_metric: Some(vector.metric),
           });
-        } else if !self.ctx.hnsw_index && self.sort_pushdown_safe(&state) {
+        } else {
           paging_size = 0;
           exec_li.push(TiKvExec::TopN {
             k: limit,
@@ -462,7 +464,61 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
   fn sort_pushdown_safe(&self, state: &WalkState) -> bool {
     let (col_hint_li, param_hint_li, param_value_li) = self.schema_hint();
     let hint = SchemaHint::with_param_value(&col_hint_li, &param_hint_li, &param_value_li);
-    state.sort_key_li.iter().all(|key| {
+    self.sort_key_li_safe(state, &state.sort_key_li, &hint)
+  }
+
+  /// Whether a window partition top-N may be pushed into TiKV.
+  ///
+  /// The window input must be the scan row itself, every partition column must
+  /// be a pushable scan column, and the partition order keys must pass the
+  /// same null-placement, pushability and leakproof checks as a plain top-N.
+  fn partition_top_n_safe(
+    &self,
+    state: &WalkState,
+    window: &WindowNode,
+    topn: &PartitionTopN,
+  ) -> bool {
+    if state.project_cnt != 0 || window.input_col_len != state.scan_col_cnt {
+      return false;
+    }
+    let Some(window_ref) = self
+      .plan
+      .window_ref_li
+      .get(window.window_li.start as usize)
+    else {
+      return false;
+    };
+    let Some(item) = self.plan.window_item_li.get(*window_ref as usize) else {
+      return false;
+    };
+    if item.partition_li.end.saturating_sub(item.partition_li.start)
+      != u32::try_from(topn.partition_by.len()).unwrap_or(u32::MAX)
+    {
+      return false;
+    }
+    let (col_hint_li, param_hint_li, param_value_li) = self.schema_hint();
+    let hint = SchemaHint::with_param_value(&col_hint_li, &param_hint_li, &param_value_li);
+    let partition_ok = (item.partition_li.start..item.partition_li.end).all(|index| {
+      let Some(&expr) = self.plan.expr_ref_li.get(index as usize) else {
+        return false;
+      };
+      matches!(
+        self.plan.expr.node(expr),
+        Some(ExprNode::Column(slot)) if *slot < window.input_col_len
+      ) && self.pushable_expr(expr, &hint, state.rls)
+    });
+    partition_ok && self.sort_key_li_safe(state, &topn.order_li, &hint)
+  }
+
+  /// Whether every key in `key_li` is exactly ordered the way TiKV's top-N
+  /// sorts and may cross into TiKV.
+  fn sort_key_li_safe(
+    &self,
+    state: &WalkState,
+    key_li: &[SortKey],
+    hint: &SchemaHint<'_>,
+  ) -> bool {
+    key_li.iter().all(|key| {
       let null_ok = resolve_null_order::<D>(key.dir, key.null_order) == natural_scan_null(key.dir)
         || (state.project_cnt == 0
           && matches!(
@@ -470,7 +526,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
             Some(ExprNode::Column(slot))
               if hint.column(*slot).is_some_and(|col| col.not_null)
           ));
-      null_ok && self.pushable_expr(key.expr, &hint, state.rls)
+      null_ok && self.pushable_expr(key.expr, hint, state.rls)
     })
   }
 
