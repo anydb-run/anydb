@@ -4,7 +4,7 @@ use std::{cell::RefCell, error, rc::Rc};
 
 use anydb_base::{EngineKind, TimeoutBudget, Tso};
 use anydb_cdc::{CdcPipeline, PipelineCfg};
-use anydb_kv::{CdcPollReq, CdcPollResp, CdcSource, KeyspaceCodec, KvError, TxnCfg};
+use anydb_kv::{CdcPollReq, CdcPollResp, CdcSource, KvError, TxnCfg};
 use anydb_kv_mock::{MockCluster, begin_mock};
 use anydb_tuple::encode_i64;
 use hio::MockRuntime;
@@ -95,9 +95,9 @@ fn r9k13c_disjoint_ranges_subscribe_exact_source_bounds() -> TestResult {
 
     let frames = log.borrow();
     assert!(
-      frames
+      frames.iter().all(|(start, end, _)| expected_li
         .iter()
-        .all(|(start, end, _)| expected_li.iter().any(|pair| pair == &(start.clone(), end.clone()))),
+        .any(|pair| pair == &(start.clone(), end.clone()))),
       "a source subscription must match one exact target range: {frames:?}"
     );
     assert!(

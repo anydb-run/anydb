@@ -24,7 +24,7 @@
 //! before they can reach a `ReplSinkSpi`, so an inbound `ReplSourceSpi` apply
 //! can never echo back through the outbound replication stream.
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, mem::take};
 
 use anydb_base::{EngineKind, KeyspaceSlot, TimeoutBudget, Tso, cpu};
 use anydb_engine_spi::{
@@ -469,12 +469,11 @@ impl<S: CdcSource> CdcPipeline<S> {
           Either::Right(()) => return Err(Error::Aborted),
         },
       };
-      self.client_resolved_li[idx] =
-        self.client_resolved_li[idx].max(Tso::new(batch.resolved_ts));
+      self.client_resolved_li[idx] = self.client_resolved_li[idx].max(Tso::new(batch.resolved_ts));
       self.round_event_li.extend(batch.event_li);
       self.round_done_cnt = idx + 1;
     }
-    let mut event_li = std::mem::take(&mut self.round_event_li);
+    let mut event_li = take(&mut self.round_event_li);
     self.round_done_cnt = 0;
     // Drop the coordination tables that share the source range with the
     // metadata prefix before they can reach ordering or invalidation logic.
