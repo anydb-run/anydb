@@ -8,16 +8,21 @@
 //! removed. ACL writes touch only the row they own, and the commit timestamp
 //! they return is what the CDC stream publishes to invalidate cached snapshots.
 
-use anydb_base::{EngineKind, OrgId, RoleId, TimeoutBudget, Tso, cas_backoff_wait};
+use std::time::Instant;
+
+use anydb_base::{
+  EngineKind, OrgId, PrefixRange, RoleId, TimeoutBudget, Tso, cas_backoff_wait, next_key,
+};
 use anydb_catalog::is_cas_conflict;
-use anydb_kv::{KvClient, MutationEntry};
+use anydb_kv::{KvClient, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
+use anydb_tuple::ID_LEN;
 
 use super::{MAX_CAS_ROUND, TiKvOrgStore};
 use crate::{
   Error,
   destroy::{finish_org_destroy, has_org_destroy_hook, prepare_org_destroy},
-  error::Result,
+  error::{Result, check_budget},
   key::{
     acl_doc_key, acl_doc_org_prefix, acl_doc_prefix, acl_key, acl_prefix, conn_lease_org_prefix,
     db_install_org_prefix, db_name_org_prefix, db_org_index_key, db_request_org_prefix,
@@ -33,9 +38,135 @@ use crate::{
   },
 };
 
+/// Maximum source rows removed by one org-directory cleanup round.
+const DESTROY_BATCH_ROWS: u32 = 64;
+/// Number of cleanup stages before the final directory transaction.
+const DESTROY_STAGE_CNT: u32 = 15;
+/// Cleanup stage that removes reversed org source bindings.
+const DESTROY_STAGE_BINDING: u32 = 13;
+/// Cleanup stage that turns database tickets into tombstones.
+const DESTROY_STAGE_REQUEST: u32 = 14;
+/// Trailing tag of the resumable org-destroy cleanup progress row.
+const DESTROY_PROGRESS_TAG: u8 = b'p';
+/// Format byte of the org-destroy cleanup progress payload.
+const DESTROY_PROGRESS_FORMAT: u8 = 1;
+
 /// Whether one store error is an optimistic conflict that can be retried.
 fn is_cas_conflict_err(error: &crate::Error) -> bool {
   matches!(error, Error::Kv(err) if is_cas_conflict(err))
+}
+
+/// Key of the cleanup progress row of one org-destroy task.
+///
+/// The row lives in the same task table as its durable task and is ignored by
+/// the task listing parser, so progress commits atomically with each batch.
+fn org_destroy_progress_key(org_id: OrgId) -> Vec<u8> {
+  let mut key = org_destroy_key(org_id);
+  key.push(DESTROY_PROGRESS_TAG);
+  key
+}
+
+/// Parses one org-destroy progress key into its org id.
+fn parse_org_destroy_progress_key(key: &[u8]) -> Option<OrgId> {
+  let prefix = org_destroy_all_prefix();
+  if key.len() != prefix.len() + ID_LEN + 1 || !key.starts_with(&prefix) {
+    return None;
+  }
+  if *key.last()? != DESTROY_PROGRESS_TAG {
+    return None;
+  }
+  let raw: [u8; ID_LEN] = key
+    .get(prefix.len()..prefix.len() + ID_LEN)?
+    .try_into()
+    .ok()?;
+  Some(OrgId::new(u64::from_be_bytes(raw)))
+}
+
+/// Encodes one org-destroy cleanup progress payload.
+fn encode_destroy_progress(stage: u32, cursor: &[u8]) -> Vec<u8> {
+  let mut out = Vec::with_capacity(1 + 4 + cursor.len());
+  out.push(DESTROY_PROGRESS_FORMAT);
+  out.extend_from_slice(&stage.to_be_bytes());
+  out.extend_from_slice(cursor);
+  out
+}
+
+/// Decodes one org-destroy cleanup progress payload.
+fn decode_destroy_progress(raw: &[u8]) -> Result<(u32, Vec<u8>)> {
+  if raw.len() < 5 || raw[0] != DESTROY_PROGRESS_FORMAT {
+    return Err(Error::CorruptValue);
+  }
+  let stage_raw: [u8; 4] = raw[1..5].try_into().map_err(|_| Error::CorruptValue)?;
+  let stage = u32::from_be_bytes(stage_raw);
+  if stage > DESTROY_STAGE_CNT {
+    return Err(Error::CorruptValue);
+  }
+  Ok((stage, raw[5..].to_vec()))
+}
+
+/// Prefix scanned by one cleanup stage of an org deletion.
+fn destroy_stage_prefix(stage: u32, org_id: OrgId) -> Result<Vec<u8>> {
+  let prefix = match stage {
+    0 => org_role_prefix(org_id),
+    1 => acl_prefix(org_id),
+    2 => platform_binding_prefix(org_id),
+    3 => acl_doc_org_prefix(org_id),
+    4 => conn_lease_org_prefix(org_id),
+    5 => db_install_org_prefix(org_id),
+    6 => db_name_org_prefix(org_id),
+    7 => user_org_prefix(org_id),
+    8 => user_name_org_prefix(org_id),
+    9 => grant_org_prefix(org_id),
+    10 => grant_rev_org_prefix(org_id),
+    11 => db_resource_prefix(org_id),
+    12 => db_retire_prefix(org_id),
+    DESTROY_STAGE_BINDING => org_binding_org_prefix(org_id),
+    DESTROY_STAGE_REQUEST => db_request_org_prefix(org_id),
+    _ => return Err(Error::CorruptValue),
+  };
+  Ok(prefix)
+}
+
+/// Builds the bounded mutations of one scanned row in a cleanup stage.
+fn push_destroy_stage_mutation(
+  stage: u32,
+  org_id: OrgId,
+  key: &[u8],
+  raw: &[u8],
+  mutation_li: &mut Vec<MutationEntry>,
+) -> Result<()> {
+  if stage == DESTROY_STAGE_REQUEST {
+    // Keep one tombstone per ticket row so an old ticket can never match a
+    // later resource with the same org identifier.
+    if raw != [0] {
+      mutation_li.push(MutationEntry::put(key, &[0]).with_assertion(Assertion::Exist));
+    }
+    return Ok(());
+  }
+  if stage == DESTROY_STAGE_BINDING {
+    let Some((owner, source, binding)) = parse_org_binding_org_key(key) else {
+      return Err(Error::CorruptKey);
+    };
+    if owner != org_id {
+      return Err(Error::CorruptKey);
+    }
+    mutation_li.push(MutationEntry::delete(key));
+    mutation_li.push(MutationEntry::delete(&org_binding_key(source, binding)));
+    return Ok(());
+  }
+  // Derived reverse indexes go with their owning directory row, so one
+  // bounded mutation list never leaves an index pointing at a removed row.
+  if let Some((owner, db_id)) = parse_db_resource_key(key)
+    && owner == org_id
+  {
+    mutation_li.push(MutationEntry::delete(&db_org_index_key(db_id)));
+  } else if let Some((owner, user_id)) = parse_user_key(key)
+    && owner == org_id
+  {
+    mutation_li.push(MutationEntry::delete(&user_org_index_key(user_id)));
+  }
+  mutation_li.push(MutationEntry::delete(key));
+  Ok(())
 }
 
 /// Rejects duplicate engine steps in one durable org-destroy task.
@@ -352,6 +483,7 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
     step_li: Vec<OrgDestroyStep>,
     budget: TimeoutBudget,
   ) -> Result<()> {
+    self.cleanup_org_directory_batches(org_id, budget).await?;
     let ts = self.backend.tso().await?;
     let main_key = org_key(org_id);
     let Some(main_raw) = self.get_one(&main_key, ts, budget).await? else {
@@ -381,59 +513,6 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
       org_rbac_fence_key(org_id),
     ];
     key_li.extend(alloc_pair.into_iter().map(|(key, _)| key));
-    // Remove every source binding owned by this org so an old binding can never
-    // resolve to a later organization that reuses the same identifier.
-    for (key, _) in self
-      .scan_all(org_binding_org_prefix(org_id), ts, budget)
-      .await?
-    {
-      let Some((owner, source, binding)) = parse_org_binding_org_key(&key) else {
-        return Err(Error::CorruptKey);
-      };
-      if owner != org_id {
-        return Err(Error::CorruptKey);
-      }
-      key_li.push(key);
-      key_li.push(org_binding_key(source, binding));
-    }
-    for begin in [
-      org_role_prefix(org_id),
-      acl_prefix(org_id),
-      platform_binding_prefix(org_id),
-      acl_doc_org_prefix(org_id),
-      conn_lease_org_prefix(org_id),
-      db_install_org_prefix(org_id),
-      db_name_org_prefix(org_id),
-      user_org_prefix(org_id),
-      user_name_org_prefix(org_id),
-      grant_org_prefix(org_id),
-      grant_rev_org_prefix(org_id),
-      db_resource_prefix(org_id),
-      db_retire_prefix(org_id),
-    ] {
-      let pair_li = self.scan_all(begin, ts, budget).await?;
-      for (key, _) in pair_li {
-        if let Some((owner, db_id)) = parse_db_resource_key(&key)
-          && owner == org_id
-        {
-          key_li.push(db_org_index_key(db_id));
-        } else if let Some((owner, user_id)) = parse_user_key(&key)
-          && owner == org_id
-        {
-          key_li.push(user_org_index_key(user_id));
-        }
-        key_li.push(key);
-      }
-    }
-    let mut tombstone_li = Vec::new();
-    for (key, raw) in self
-      .scan_all(db_request_org_prefix(org_id), ts, budget)
-      .await?
-    {
-      if raw != [0] {
-        tombstone_li.push(key);
-      }
-    }
     let primary = key_li[0].clone();
     let mut mutation_li: Vec<MutationEntry> = key_li
       .iter()
@@ -447,9 +526,7 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
         }
       })
       .collect();
-    for key in tombstone_li {
-      mutation_li.push(MutationEntry::put(&key, &[0]).with_assertion(Assertion::Exist));
-    }
+    mutation_li.push(MutationEntry::delete(&org_destroy_progress_key(org_id)));
     let mut next_task = task;
     next_task.phase = OrgDestroyPhase::DirectoryDeleted;
     next_task.step_li = step_li;
@@ -460,6 +537,111 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
     self
       .finish_org_destroy_task(org_id, next_task, budget)
       .await
+  }
+
+  /// Removes every child directory row in bounded, resumable transactions.
+  ///
+  /// Each round scans one fixed-snapshot page of the current stage and commits
+  /// its deletions together with the advanced progress row, so a crash resumes
+  /// from the last committed cursor instead of rescanning the whole org.
+  async fn cleanup_org_directory_batches(
+    &self,
+    org_id: OrgId,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    let progress_key = org_destroy_progress_key(org_id);
+    let mut attempt = 0_u32;
+    'round: loop {
+      check_budget(&budget)?;
+      let ts = self.backend.tso().await?;
+      let progress_raw = self.get_one(&progress_key, ts, budget).await?;
+      let progress_present = progress_raw.is_some();
+      let (mut stage, mut cursor) = match progress_raw {
+        Some(raw) => decode_destroy_progress(&raw)?,
+        None => (0_u32, Vec::new()),
+      };
+      while stage < DESTROY_STAGE_CNT {
+        let prefix = destroy_stage_prefix(stage, org_id)?;
+        let end = PrefixRange::new(&prefix)
+          .end()
+          .map(<[u8]>::to_vec)
+          .ok_or(Error::CorruptKey)?;
+        let begin = if cursor.is_empty() {
+          prefix.clone()
+        } else {
+          cursor.clone()
+        };
+        if !begin.starts_with(&prefix) || begin >= end {
+          return Err(Error::CorruptKey);
+        }
+        let pair_li = self
+          .backend
+          .scan(ScanReq {
+            begin,
+            end,
+            limit: DESTROY_BATCH_ROWS,
+            ts,
+            mode: ReadMode::Leader,
+            busy_threshold_ms: 0,
+            not_fill_cache: true,
+            request_source: super::REQUEST_SOURCE.into(),
+            budget,
+            now: Instant::now(),
+          })
+          .await?;
+        if pair_li.is_empty() {
+          stage += 1;
+          cursor.clear();
+          continue;
+        }
+        let full = pair_li.len() == DESTROY_BATCH_ROWS as usize;
+        let next_stage = if full { stage } else { stage + 1 };
+        let next_cursor = if full {
+          pair_li
+            .last()
+            .map(|(key, _)| next_key(key))
+            .ok_or(Error::CorruptKey)?
+        } else {
+          Vec::new()
+        };
+        let mut mutation_li = Vec::with_capacity(pair_li.len() * 2 + 2);
+        if progress_present {
+          mutation_li.push(MutationEntry::lock(&progress_key).with_assertion(Assertion::Exist));
+        }
+        mutation_li.push(
+          MutationEntry::put(
+            &progress_key,
+            &encode_destroy_progress(next_stage, &next_cursor),
+          )
+          .with_assertion(if progress_present {
+            Assertion::Exist
+          } else {
+            Assertion::NotExist
+          }),
+        );
+        for (key, raw) in &pair_li {
+          push_destroy_stage_mutation(stage, org_id, key, raw, &mut mutation_li)?;
+        }
+        match self.mutate(ts, mutation_li, &progress_key, budget).await {
+          Ok(_) => {
+            attempt = 0;
+            continue 'round;
+          }
+          Err(err) if is_cas_conflict_err(&err) && attempt + 1 < MAX_CAS_ROUND => {
+            cas_backoff_wait(attempt, budget).await?;
+            attempt = attempt.saturating_add(1);
+            continue 'round;
+          }
+          Err(err) if is_cas_conflict_err(&err) => {
+            return Err(Error::Conflict {
+              attempt: MAX_CAS_ROUND,
+            });
+          }
+          Err(err) => return Err(err),
+        }
+      }
+      return Ok(());
+    }
   }
 
   /// Finishes every captured engine step and removes the task only on success.
@@ -503,6 +685,9 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
       .await?;
     let mut task_li = Vec::with_capacity(pair_li.len());
     for (key, raw) in pair_li {
+      if parse_org_destroy_progress_key(&key).is_some() {
+        continue;
+      }
       let Some(org_id) = parse_org_destroy_key(&key) else {
         return Err(Error::CorruptKey);
       };
@@ -556,9 +741,18 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
   /// Removes one completed org-destroy task.
   async fn delete_org_destroy_task(&self, org_id: OrgId, budget: TimeoutBudget) -> Result<()> {
     let key = org_destroy_key(org_id);
+    let progress_key = org_destroy_progress_key(org_id);
     let start_ts = self.backend.tso().await?;
     self
-      .mutate(start_ts, vec![MutationEntry::delete(&key)], &key, budget)
+      .mutate(
+        start_ts,
+        vec![
+          MutationEntry::delete(&key),
+          MutationEntry::delete(&progress_key),
+        ],
+        &key,
+        budget,
+      )
       .await?;
     Ok(())
   }
