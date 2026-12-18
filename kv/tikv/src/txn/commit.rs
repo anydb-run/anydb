@@ -638,6 +638,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
         rollback_if_not_exist: false,
         resolving_pessimistic_lock: self.state.for_update_ts != 0,
         verify_is_primary: true,
+        force_sync_commit: false,
         budget,
         now,
       })

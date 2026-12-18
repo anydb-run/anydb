@@ -385,6 +385,9 @@ pub struct CheckTxnStatusReq {
   pub resolving_pessimistic_lock: bool,
   /// Verify that the found lock really is the primary.
   pub verify_is_primary: bool,
+  /// Resolve the primary as a synchronous 2PC transaction, ignoring any
+  /// async-commit metadata still present on its lock.
+  pub force_sync_commit: bool,
   /// Remaining statement budget.
   pub budget: TimeoutBudget,
   /// Monotonic reading of the budget.

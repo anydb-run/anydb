@@ -41,6 +41,7 @@ fn check_txn_status_req(primary: Vec<u8>, lock_ts: u64) -> CheckTxnStatusReq {
     rollback_if_not_exist: false,
     resolving_pessimistic_lock: false,
     verify_is_primary: true,
+    force_sync_commit: false,
     budget: TimeoutBudget::empty(),
     now: Instant::now(),
   }

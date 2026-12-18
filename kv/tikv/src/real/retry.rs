@@ -164,6 +164,7 @@ pub(super) async fn verify_primary_with<B: KvClient>(
       rollback_if_not_exist: false,
       resolving_pessimistic_lock: false,
       verify_is_primary: true,
+      force_sync_commit: false,
       budget,
       now,
     })
@@ -713,7 +714,7 @@ impl TiKvClient {
       caller_start_ts: req.caller_start_ts,
       current_ts: req.current_ts,
       rollback_if_not_exist: req.rollback_if_not_exist,
-      force_sync_commit: false,
+      force_sync_commit: req.force_sync_commit,
       resolving_pessimistic_lock: req.resolving_pessimistic_lock,
       verify_is_primary: req.verify_is_primary,
       is_txn_file: false,

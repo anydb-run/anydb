@@ -362,6 +362,9 @@ pub(crate) async fn resolve_with_cache<B: KvClient>(
   let mut use_async_commit = lock.use_async_commit;
   let mut secondary_li = lock.secondary_li.clone();
   let mut min_commit_ts = lock.min_commit_ts;
+  // A secondary that fell back to 2PC downgrades the whole transaction, so
+  // the primary is re-checked as a synchronous transaction from then on.
+  let mut force_sync_commit = false;
   let mut round = 0_u32;
   loop {
     let at = Instant::now();
@@ -406,6 +409,7 @@ pub(crate) async fn resolve_with_cache<B: KvClient>(
           rollback_if_not_exist: true,
           resolving_pessimistic_lock: lock.for_update_ts != 0,
           verify_is_primary: true,
+          force_sync_commit,
           budget,
           now: at,
         }),
@@ -421,9 +425,11 @@ pub(crate) async fn resolve_with_cache<B: KvClient>(
       // from the primary lock returned by `CheckTxnStatus`. TiKV 9 keeps a
       // non-zero TTL even for an expired async-commit lock, so hydration must
       // not be gated on `lock_ttl == 0`.
-      use_async_commit |= primary_lock.use_async_commit;
-      if secondary_li.is_empty() && !primary_lock.secondary_li.is_empty() {
-        secondary_li = primary_lock.secondary_li.clone();
+      if !force_sync_commit {
+        use_async_commit |= primary_lock.use_async_commit;
+        if secondary_li.is_empty() && !primary_lock.secondary_li.is_empty() {
+          secondary_li = primary_lock.secondary_li.clone();
+        }
       }
       min_commit_ts = min_commit_ts.max(primary_lock.min_commit_ts);
     }
@@ -450,7 +456,7 @@ pub(crate) async fn resolve_with_cache<B: KvClient>(
     // Async-commit recovery runs only after the primary lock expired. Probing
     // secondaries while the owner is alive writes rollback records and aborts
     // healthy transactions.
-    if use_async_commit && !secondary_li.is_empty() && lock_expired {
+    if !force_sync_commit && use_async_commit && !secondary_li.is_empty() && lock_expired {
       let probe = boxed_fut(|| {
         with_budget(
           backend.check_secondary_lock(CheckSecondaryReq {
@@ -484,6 +490,20 @@ pub(crate) async fn resolve_with_cache<B: KvClient>(
         cache.borrow_mut().insert(lock.lock_ts, outcome);
         status.borrow_mut().insert(lock.lock_ts, outcome);
         return Ok(outcome);
+      }
+      // A secondary lock marked as synchronous proves the transaction fell
+      // back to 2PC. TiKV still returns that lock, so committing it at the
+      // async-commit timestamp would tear a snapshot; re-check the primary
+      // with `force_sync_commit` and let the normal 2PC path decide.
+      if probe
+        .lock_li
+        .iter()
+        .any(|secondary| !secondary.use_async_commit)
+      {
+        force_sync_commit = true;
+        use_async_commit = false;
+        secondary_li.clear();
+        continue;
       }
       // Commit only when every secondary lock still exists; otherwise the
       // transaction never reached async-commit quorum and must be rolled

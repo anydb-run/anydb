@@ -383,6 +383,7 @@ fn undetermined_write_is_verified_through_the_primary() -> TestResult {
         rollback_if_not_exist: false,
         resolving_pessimistic_lock: false,
         verify_is_primary: true,
+        force_sync_commit: false,
         budget: TimeoutBudget::empty(),
         now: Instant::now(),
       })
