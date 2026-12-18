@@ -18,7 +18,7 @@ use anydb_engine_spi::DestroyHost;
 
 use crate::{
   error::Result,
-  scheme::{IndexScope, PartBound, PartitionMeta, PartitionState},
+  scheme::{PartBound, PartitionMeta, PartitionState},
 };
 
 /// Direction a host must apply while scanning a partition.
@@ -85,95 +85,6 @@ pub struct ScanPartOutcome {
   pub row_li: Vec<ScanRow>,
   /// Whether the scan reached the end of its range.
   pub exhausted: bool,
-}
-
-/// One secondary-index entry of a row image.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IndexKey {
-  /// Index identifier.
-  pub index_id: i64,
-  /// Partition scope of this entry.
-  ///
-  /// A global entry lives under the root physical table and carries its target
-  /// leaf in the value, while a leaf or table entry lives under the row's own
-  /// partition.
-  pub scope: IndexScope,
-  /// Fully encoded physical index key.
-  pub key: Vec<u8>,
-  /// Encoded index value moved with the key.
-  pub value: Vec<u8>,
-  /// Whether any key column is SQL `NULL`.
-  ///
-  /// A `NULLS DISTINCT` unique index never asserts `NotExist` for such a key,
-  /// because every `NULL` tuple is distinct from every other one.
-  pub has_null: bool,
-}
-
-/// One row plus every index entry that must move with it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RowImage {
-  /// Physical row key.
-  pub key: Vec<u8>,
-  /// Encoded Row v2 payload.
-  pub value: Vec<u8>,
-  /// Secondary-index entries of this row.
-  pub index_li: Vec<IndexKey>,
-}
-
-/// A unique or primary key that the destination partition must re-check.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UniqueIndexSpec {
-  /// Index identifier.
-  pub index_id: i64,
-  /// Key columns in index order.
-  pub key_col_li: Vec<ColId>,
-  /// Whether SQL `NULL`s compare equal in this index.
-  pub nulls_not_distinct: bool,
-  /// Partition-key coverage this unique index requires.
-  pub scope: IndexScope,
-}
-
-/// One pessimistic row-key lock of a batch move.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RowLock<'a> {
-  /// Physical table holding the row.
-  pub phys_table_id: i64,
-  /// Physical row key.
-  pub key: &'a [u8],
-}
-
-/// Row-trigger event emitted by a cross-partition move.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TriggerKind {
-  /// `BEFORE UPDATE` for the old row.
-  BeforeUpdate,
-  /// `BEFORE DELETE` for the old row.
-  BeforeDelete,
-  /// `AFTER DELETE` for the old row.
-  AfterDelete,
-  /// `BEFORE INSERT` for the new row.
-  BeforeInsert,
-  /// `AFTER INSERT` for the new row.
-  AfterInsert,
-  /// `AFTER UPDATE` for a same-partition update.
-  AfterUpdate,
-  /// `RETURNING` output row.
-  Returning,
-}
-
-/// One trigger event borrowing the row it observes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TriggerEvent<'a> {
-  /// Event kind.
-  pub kind: TriggerKind,
-  /// Physical table the row belongs to.
-  pub phys_table_id: i64,
-  /// Physical row key.
-  pub key: &'a [u8],
-  /// Encoded Row v2 payload.
-  pub value: &'a [u8],
-  /// Proposed new value of a `BEFORE UPDATE` event.
-  pub new_value: Option<&'a [u8]>,
 }
 
 /// Catalogue transition of one partition level.

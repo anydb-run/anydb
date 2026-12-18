@@ -2,8 +2,8 @@
 
 use anydb_base::ColId;
 use anydb_partition::{
-  BoundValue, IndexKey, IndexScope, PartBound, PartValue, Partition, PartitionMeta,
-  PartitionScheme, PartitionStrategy, Result, RowImage, SchemeCfg, ValueKind,
+  BoundValue, PartBound, PartValue, Partition, PartitionMeta, PartitionScheme, PartitionStrategy,
+  Result, SchemeCfg, ValueKind,
 };
 
 /// Builds one range partition.
@@ -24,25 +24,4 @@ pub fn range_scheme(part_li: Vec<Partition>) -> Result<PartitionScheme> {
       .with_key_kind_li(vec![ValueKind::Int; 1]),
     part_li,
   )
-}
-
-/// One `(index id, key, value)` triple of a row image.
-pub type IndexTriple<'a> = (i64, &'a [u8], &'a [u8]);
-
-/// One row image with one index entry.
-pub fn row_image(key: &[u8], value: &[u8], index_li: &[IndexTriple<'_>]) -> RowImage {
-  RowImage {
-    key: key.to_vec(),
-    value: value.to_vec(),
-    index_li: index_li
-      .iter()
-      .map(|(index_id, key, value)| IndexKey {
-        index_id: *index_id,
-        scope: IndexScope::Leaf,
-        key: key.to_vec(),
-        value: value.to_vec(),
-        has_null: false,
-      })
-      .collect(),
-  }
 }

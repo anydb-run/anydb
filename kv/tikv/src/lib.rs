@@ -42,7 +42,7 @@ pub use copr::{
 pub use error::{IncompatibleInfo, KvError, KvResult, LockedKey};
 pub use keyspace::{
   ContextCfg, DEFAULT_RESOURCE_GROUP, KeyspaceCodec, KeyspaceSource, MIN_PHYSICAL_TABLE_ID,
-  resolve_keyspace, resolve_keyspace_layout, table_key, unsafe_destroy_range,
+  resolve_keyspace, resolve_keyspace_layout, unsafe_destroy_range,
 };
 pub use lock::{
   LockResolver, RESOLVED_LOCK_CACHE_CAP, ResolveOutcome, ResolvedLockCache, TXN_STATUS_CACHE_CAP,

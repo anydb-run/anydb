@@ -36,8 +36,7 @@ pub use fanout::{
   AppendOutcome, AppendPlan, FanoutBudget, OrderedAppendOutcome, OrderedAppendPlan,
 };
 pub use host::{
-  IndexKey, OrderCol, PartitionCatalogReq, PartitionHost, RowImage, RowLock, ScanOrder,
-  ScanPartOutcome, ScanReq, ScanRow, TriggerEvent, TriggerKind, UniqueIndexSpec,
+  OrderCol, PartitionCatalogReq, PartitionHost, ScanOrder, ScanPartOutcome, ScanReq, ScanRow,
 };
 pub use scheme::{
   GLOBAL_INDEX_VALUE_LEN, GLOBAL_INDEX_VALUE_VERSION, GlobalIndexCleanup, IndexScope,

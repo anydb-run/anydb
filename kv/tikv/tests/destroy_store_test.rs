@@ -12,8 +12,9 @@ use std::{
 };
 
 use anydb_base::{FlowError, KeyspaceId, TimeoutBudget, TimeoutKind};
-use anydb_kv::{KeyspaceCodec, KvError, TiKvClient, table_key, unsafe_destroy_range};
+use anydb_kv::{KeyspaceCodec, KvError, TiKvClient, unsafe_destroy_range};
 use anydb_kv_proto::{kvrpcpb::DiskFullOpt, metapb::StoreState};
+use anydb_tuple::encode_i64;
 use destroy_h2::{StoreReply, make_store, spawn_mock_pd, spawn_mock_store};
 use hio::{Runtime, sync::AbortSource, time::sleep};
 use support::TestResult;
@@ -37,17 +38,15 @@ async fn destroy(client: &TiKvClient, start: &[u8], end: &[u8]) -> TestResult {
   .await
 }
 
+fn logical_table_key(table_id: i64, suffix: &[u8]) -> Vec<u8> {
+  let mut out = vec![b't'];
+  out.extend_from_slice(&encode_i64(table_id));
+  out.extend_from_slice(suffix);
+  out
+}
+
 fn logical_range() -> (Vec<u8>, Vec<u8>) {
-  let codec = KeyspaceCodec::new(KeyspaceId::new(1).expect("id"), "tmp");
-  let start = codec
-    .strip_key(&table_key(&codec, 1024, b""))
-    .expect("strip")
-    .to_vec();
-  let end = codec
-    .strip_key(&table_key(&codec, 1025, b""))
-    .expect("strip")
-    .to_vec();
-  (start, end)
+  (logical_table_key(1024, b""), logical_table_key(1025, b""))
 }
 
 #[test]

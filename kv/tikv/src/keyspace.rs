@@ -17,7 +17,7 @@ use anydb_kv_proto::{
   keyspacepb::{KeyspaceMeta, KeyspaceState},
   kvrpcpb,
 };
-use anydb_tuple::{ID_LEN, TABLE_PREFIX, decode_i64, encode_i64, encode_memcmp};
+use anydb_tuple::{ID_LEN, TABLE_PREFIX, decode_i64, encode_memcmp};
 use hio::time::{sleep, timeout_at};
 use hipstr::LocalHipStr;
 
@@ -518,16 +518,4 @@ pub async fn unsafe_destroy_range<B: KvClient>(
   codec.validate_unsafe_destroy_range(&physical_start, &physical_end, min_phys_table_id)?;
   let req = DestroyReq::new(physical_start, physical_end, budget, now)?;
   backend.destroy_range(req).await
-}
-
-/// Builds the physical key of `table` plus `handle`.
-pub fn table_key(codec: &KeyspaceCodec, table: i64, handle: &[u8]) -> Vec<u8> {
-  // Build the physical key in one allocation instead of a logical buffer plus
-  // a second keyspace-prefix copy.
-  let mut key = Vec::with_capacity(codec.prefix().len() + 1 + ID_LEN + handle.len());
-  key.extend_from_slice(codec.prefix().as_slice());
-  key.push(TABLE_PREFIX);
-  key.extend_from_slice(&encode_i64(table));
-  key.extend_from_slice(handle);
-  key
 }
