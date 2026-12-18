@@ -1,0 +1,34 @@
+//! Catalog namespace, allocator, cache and CDC integration test suite.
+
+mod advisory_node_id_test;
+mod advisory_race_test;
+mod cache_fence_test;
+mod catalog;
+mod coordination_table_test;
+mod coordination_test;
+mod database_drop_fence_test;
+mod datum_codec_test;
+mod enum_tlv_test;
+mod epoch_proof_test;
+mod epoch_publish_test;
+mod error_test;
+mod f1_local_test;
+mod lease_wire;
+mod mesh_lock_wake;
+mod meta_object_test;
+mod name_lookup_test;
+mod node_watch;
+mod oid_window_test;
+mod org_role_limit_test;
+mod r1f2_consistency_test;
+mod r1p1_handle_kind_test;
+mod r5c3_database_name_test;
+mod system_zone_test;
+mod table_codec_test;
+mod table_lock_test;
+mod table_lookup;
+mod table_tlv_test;
+mod tier_test;
+mod tlv_critical_test;
+mod validator_proof_cache;
+mod wire_delegate;

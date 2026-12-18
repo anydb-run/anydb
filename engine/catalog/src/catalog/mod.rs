@@ -1,0 +1,441 @@
+//! Point-lookup API over the reserved metadata tables.
+//!
+//! The catalog is a thin transactional wrapper: it never enumerates the whole
+//! namespace, so a deployment with billions of objects still performs O(1)
+//! point reads for a cold table and serves hot tables from [`CatalogCache`].
+//! Every compound write validates and mutates at one `start_ts`, so TiKV
+//! optimistic conflict detection covers the keys it read.
+
+use core::result::Result as CoreResult;
+use std::{rc::Rc, time::Instant};
+
+use anydb_base::{
+  DatabaseId, Error as AnydbBaseError, LeaseOwnerId, OrgId, SchemaId, ScopeId, TableId,
+  TimeoutBudget, TimeoutCeiling, Tso, cold_stack, next_key, strinc, tso_physical_ms,
+};
+use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode, ScanReq};
+use anydb_kv_proto::kvrpcpb::Assertion;
+use hipstr::LocalHipStr;
+
+use crate::{
+  cache::{CachedTable, CatalogCache, CatalogInvalidation},
+  error::{Error, Result},
+  key::{
+    CatalogNameKind, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, META_OBJECT_TABLE_END, SYS_META_EXT,
+    SYS_META_VIEW, advisory_lock_key, advisory_lock_prefix, advisory_lock_table_prefix,
+    cancel_signal_key, cancel_signal_prefix, db_key, db_name_key, db_norm_key, db_org_prefix,
+    ddl_shard_lease_key, gc_lease_key, is_user_oid, meta_name_db_prefix, meta_name_key,
+    meta_name_schema_prefix, meta_object_db_prefix, meta_object_key, meta_object_schema_prefix,
+    node_lease_key, node_lease_prefix, obj_db_prefix, obj_key, oid_db_prefix, oid_key, oid_value,
+    parse_advisory_lock_key, parse_cancel_signal_key, parse_meta_object_key, parse_schema_key,
+    parse_table_lock_holder_key, repl_slot_prefix, repl_snapshot_prefix, schema_db_prefix,
+    schema_diff_db_prefix, schema_diff_prefix, schema_key, schema_ver_key, sub_lease_key,
+    table_lock_guard_key, table_lock_holder_key, table_lock_holder_prefix, table_scoped_name,
+  },
+  lease::{
+    AdvisoryLock, AdvisoryLockId, CancelSignal, DdlLease, GcLease, NodeLease, SubLease,
+    advisory_owner_node,
+  },
+  model::{
+    DatabaseMeta, MetaKind, MetaObject, MetaObjectKey, OrgPolicy, SchemaDiff, SchemaVer,
+    TableExtList, TableKey, TableMeta,
+  },
+  txn::{REQUEST_SOURCE, commit_mutation_li, commit_mutation_li_at, is_cas_conflict},
+};
+
+/// Default number of tables kept resident by one core.
+pub const DEFAULT_CACHE_CAP: usize = 8192;
+/// Bounded page size of one catalog range scan.
+const CATALOG_SCAN_BATCH: u32 = 1_024;
+/// Bounded retries when a concurrent writer wins the single-key CAS.
+const UPDATE_CONFLICT_RETRY_MAX: u32 = 16;
+
+/// One logical key/value pair committed by the catalog.
+pub type RawPair = (Vec<u8>, Vec<u8>);
+
+/// Transactional catalog handle bound to one TiKV backend.
+pub struct Catalog<B: KvClient> {
+  backend: B,
+  cache: CatalogCache,
+  /// Per-instance scopes verified to have neither guard nor holder rows.
+  table_lock_empty: table_lock::TableLockEmptyCache,
+}
+
+pub use database::RenameDatabaseReq;
+mod cancel;
+mod coordination;
+mod database;
+mod meta;
+mod table;
+mod table_lock;
+
+impl<B: KvClient> Catalog<B> {
+  /// Creates a catalog over `backend` with the default cache capacity.
+  pub fn new(backend: B) -> Result<Self> {
+    Self::with_capacity(backend, DEFAULT_CACHE_CAP)
+  }
+
+  /// Creates a catalog over `backend` with an explicit cache capacity.
+  pub fn with_capacity(backend: B, cap: usize) -> Result<Self> {
+    Ok(Self {
+      backend,
+      cache: CatalogCache::new(cap)?,
+      table_lock_empty: table_lock::TableLockEmptyCache::default(),
+    })
+  }
+
+  /// Borrows the storage backend.
+  #[inline]
+  pub fn backend(&self) -> &B {
+    &self.backend
+  }
+
+  /// Borrows the per-core cache.
+  #[inline]
+  pub fn cache(&self) -> &CatalogCache {
+    &self.cache
+  }
+
+  /// Reads one logical key at a fresh snapshot.
+  pub async fn get_raw(&self, key: &[u8], budget: TimeoutBudget) -> Result<Option<Vec<u8>>> {
+    let ts = self.backend.tso().await?;
+    self.get_at(key, ts, budget).await
+  }
+
+  /// Reads one logical key at an existing snapshot.
+  async fn get_at(&self, key: &[u8], ts: u64, budget: TimeoutBudget) -> Result<Option<Vec<u8>>> {
+    let got = self.get_li_at(&[key], ts, budget).await?;
+    Ok(got.into_iter().next().flatten())
+  }
+
+  /// Batch-reads a slice of logical keys at one existing snapshot.
+  async fn get_li_at(
+    &self,
+    key_li: &[&[u8]],
+    ts: u64,
+    budget: TimeoutBudget,
+  ) -> Result<Vec<Option<Vec<u8>>>> {
+    let raw_key_li = key_li.iter().map(|key| (*key).to_vec()).collect();
+    Ok(
+      self
+        .backend
+        .get(GetReq {
+          key_li: raw_key_li,
+          ts,
+          mode: ReadMode::Leader,
+          budget,
+          now: Instant::now(),
+          request_source: Some(REQUEST_SOURCE.into()),
+        })
+        .await?,
+    )
+  }
+
+  /// Writes one logical key through a one-key TiKV transaction.
+  pub async fn put_raw(&self, key: &[u8], value: &[u8], budget: TimeoutBudget) -> Result<()> {
+    self
+      .put_raw_li(&[(key.to_vec(), value.to_vec())], budget)
+      .await
+  }
+
+  /// Writes a batch of logical keys in one TiKV transaction.
+  pub async fn put_raw_li(&self, pair_li: &[RawPair], budget: TimeoutBudget) -> Result<()> {
+    let Some((primary, _)) = pair_li.first() else {
+      return Ok(());
+    };
+    let mutation_li = pair_li
+      .iter()
+      .map(|(key, value)| MutationEntry::put(key, value))
+      .collect();
+    self.mutate(mutation_li, primary, budget).await.map(|_| ())
+  }
+
+  /// Deletes a batch of logical keys in one TiKV transaction.
+  pub async fn delete_raw_li(&self, key_li: &[Vec<u8>], budget: TimeoutBudget) -> Result<()> {
+    let Some(primary) = key_li.first() else {
+      return Ok(());
+    };
+    let mutation_li = key_li
+      .iter()
+      .map(|key| MutationEntry::delete(key))
+      .collect();
+    self.mutate(mutation_li, primary, budget).await.map(|_| ())
+  }
+
+  /// Atomically applies one read-modify-write to a single logical key.
+  ///
+  /// The read and the conditional write share one `start_ts`, so TiKV
+  /// optimistic conflict detection fences a concurrent writer instead of
+  /// letting this caller overwrite a newer value. `update` maps the observed
+  /// value to the next one (`None` deletes the key); a bounded retry loop
+  /// replays it after an optimistic conflict.
+  pub async fn update_raw_with_retry<E, F>(
+    &self,
+    key: &[u8],
+    budget: TimeoutBudget,
+    mut update: F,
+  ) -> CoreResult<(), E>
+  where
+    E: From<Error>,
+    F: FnMut(Option<&[u8]>) -> CoreResult<Option<Vec<u8>>, E>,
+  {
+    let mut attempt = 0_u32;
+    loop {
+      // A conflict retry must consume the caller's deadline instead of
+      // issuing another round trip after the statement already expired.
+      if let Some(kind) = budget.expired_kind(Instant::now()) {
+        return Err(E::from(Error::Kv(KvError::Base(AnydbBaseError::Timeout(
+          kind,
+        )))));
+      }
+      let start_ts = self
+        .backend
+        .tso()
+        .await
+        .map_err(Error::from)
+        .map_err(E::from)?;
+      let current = self.get_at(key, start_ts, budget).await.map_err(E::from)?;
+      let next = update(current.as_deref())?;
+      if next.as_deref() == current.as_deref() {
+        return Ok(());
+      }
+      let entry = match &next {
+        Some(value) => MutationEntry::put(key, value),
+        None => MutationEntry::delete(key),
+      };
+      let entry = if current.is_some() {
+        entry.with_assertion(Assertion::Exist)
+      } else {
+        entry.with_assertion(Assertion::NotExist)
+      };
+      match self.mutate_at(start_ts, vec![entry], key, budget).await {
+        Ok(_) => return Ok(()),
+        Err(Error::Kv(err)) if is_cas_conflict(&err) && attempt < UPDATE_CONFLICT_RETRY_MAX => {
+          attempt = attempt.saturating_add(1);
+          hio::maybe_yield().await;
+        }
+        Err(err) => return Err(E::from(err)),
+      }
+    }
+  }
+
+  /// Commits one buffered mutation batch through the shared commit kernel.
+  async fn mutate(
+    &self,
+    mutation_li: Vec<MutationEntry>,
+    primary: &[u8],
+    budget: TimeoutBudget,
+  ) -> Result<u64> {
+    let fut = commit_mutation_li(&self.backend, mutation_li, primary, budget, REQUEST_SOURCE);
+    Ok(cold_stack(fut).await?)
+  }
+
+  /// Commits mutations read at `start_ts`.
+  async fn mutate_at(
+    &self,
+    start_ts: u64,
+    mutation_li: Vec<MutationEntry>,
+    primary: &[u8],
+    budget: TimeoutBudget,
+  ) -> Result<u64> {
+    let fut = commit_mutation_li_at(
+      &self.backend,
+      start_ts,
+      mutation_li,
+      primary,
+      budget,
+      REQUEST_SOURCE,
+    );
+    Ok(cold_stack(fut).await?)
+  }
+
+  /// Scans one logical range at a fresh snapshot.
+  async fn scan_raw(
+    &self,
+    begin: Vec<u8>,
+    end: Vec<u8>,
+    budget: TimeoutBudget,
+  ) -> Result<Vec<RawPair>> {
+    let ts = self.backend.tso().await?;
+    self.scan_at(&begin, &end, ts, budget).await
+  }
+
+  /// Scans one logical range at an existing snapshot, paging by a bounded
+  /// batch so a large directory is never silently truncated.
+  async fn scan_at(
+    &self,
+    begin: &[u8],
+    end: &[u8],
+    ts: u64,
+    budget: TimeoutBudget,
+  ) -> Result<Vec<RawPair>> {
+    let mut out = Vec::new();
+    let mut cursor = begin.to_vec();
+    loop {
+      let pair_li = self
+        .scan_page_at(cursor.clone(), end.to_vec(), ts, CATALOG_SCAN_BATCH, budget)
+        .await?;
+      let cnt = pair_li.len();
+      let Some((last_key, _)) = pair_li.last() else {
+        break;
+      };
+      cursor = next_key(last_key);
+      out.extend(pair_li);
+      if cnt < CATALOG_SCAN_BATCH as usize {
+        break;
+      }
+      if let Some(kind) = budget.expired_kind(Instant::now()) {
+        return Err(Error::Kv(KvError::Base(AnydbBaseError::Timeout(kind))));
+      }
+      hio::maybe_yield().await;
+    }
+    Ok(out)
+  }
+
+  /// Scans at most `limit` rows of one logical range at an existing snapshot.
+  async fn scan_page_at(
+    &self,
+    begin: Vec<u8>,
+    end: Vec<u8>,
+    ts: u64,
+    limit: u32,
+    budget: TimeoutBudget,
+  ) -> Result<Vec<RawPair>> {
+    Ok(
+      self
+        .backend
+        .scan(ScanReq {
+          begin,
+          end,
+          limit,
+          ts,
+          mode: ReadMode::Leader,
+          busy_threshold_ms: 0,
+          not_fill_cache: true,
+          request_source: REQUEST_SOURCE.into(),
+          budget,
+          now: Instant::now(),
+        })
+        .await?,
+    )
+  }
+
+  /// Evicts one table after a DDL invalidation.
+  #[inline]
+  pub fn invalidate(&self, msg: CatalogInvalidation) -> Option<Rc<CachedTable>> {
+    self.cache.apply_invalidation(msg)
+  }
+
+  /// Requires the parent schema of one object at `start_ts`.
+  ///
+  /// The success path reads only the schema row, so object creation never
+  /// serializes on the database row. Only a missing schema pays the extra
+  /// database read needed to distinguish a missing database from a missing
+  /// schema.
+  async fn require_parent_schema(
+    &self,
+    org_id: OrgId,
+    db_id: DatabaseId,
+    schema_id: SchemaId,
+    start_ts: u64,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    let schema_row = schema_key(org_id.get(), db_id.get(), schema_id.get());
+    if self.get_at(&schema_row, start_ts, budget).await?.is_some() {
+      return Ok(());
+    }
+    if self
+      .get_at(&db_key(org_id.get(), db_id.get()), start_ts, budget)
+      .await?
+      .is_none()
+    {
+      return Err(Error::DatabaseNotFound { org_id, db_id });
+    }
+    Err(Error::SchemaNotFound {
+      org_id,
+      db_id,
+      schema_id,
+    })
+  }
+}
+
+/// Rejects a non-positive coordination lease TTL.
+#[inline]
+fn check_ttl(ttl_ms: u64) -> Result<()> {
+  if ttl_ms == 0 {
+    Err(Error::InvalidLeaseTtl { ttl_ms })
+  } else {
+    Ok(())
+  }
+}
+
+/// Rejects the reserved `DatabaseId(0)` org-row slot.
+#[inline]
+fn reject_reserved_db(db_id: DatabaseId) -> Result<()> {
+  if db_id.get() == 0 {
+    Err(Error::ReservedDatabaseId)
+  } else {
+    Ok(())
+  }
+}
+
+/// Rejects a child timeout ceiling wider than its org ceiling.
+fn check_ceiling(child: TimeoutCeiling, org: TimeoutCeiling) -> Result<()> {
+  child
+    .validate_child(org)
+    .map_err(|kind| Error::LimitExceedsOrg {
+      kind,
+      requested_ms: child.limit(kind),
+      org_max_ms: org.limit(kind),
+    })
+}
+
+/// Rejects a child connection cap wider than its org cap.
+#[inline]
+fn check_conn_limit(requested: u32, org_max: u32) -> Result<()> {
+  if org_max > 0 && requested > org_max {
+    Err(Error::ConnLimitExceedsOrg { requested, org_max })
+  } else {
+    Ok(())
+  }
+}
+
+/// Rejects descriptors that violate the Mode A/B layout or column ordering.
+fn validate_table(meta: &TableMeta) -> Result<()> {
+  if meta.column_li.iter().any(|col| col.col_id.get() < 1) {
+    return Err(Error::InvalidTable {
+      reason: "column ids must be >= 1",
+    });
+  }
+  if !meta
+    .column_li
+    .windows(2)
+    .all(|pair| pair[0].col_id < pair[1].col_id)
+  {
+    return Err(Error::InvalidTable {
+      reason: "columns must be strictly ordered by ascending column id",
+    });
+  }
+  for index in &meta.index_li {
+    if !index.key_attr_li.is_empty() && index.key_attr_li.len() != index.key_col_li.len() {
+      return Err(Error::InvalidTable {
+        reason: "index key attributes must align with key columns",
+      });
+    }
+  }
+  if meta.pg_oid != 0 && meta.pg_oid < FIRST_USER_OID {
+    return Err(Error::ReservedOid { oid: meta.pg_oid });
+  }
+  match meta.scope_id {
+    Some(ScopeId(0)) => Err(Error::InvalidTable {
+      reason: "Mode A scope id must be non-zero",
+    }),
+    Some(_) if meta.phys_table_id < FIRST_USER_PHYS_TABLE_ID => Err(Error::InvalidTable {
+      reason: "Mode A shared template id must be >= 1024",
+    }),
+    None if meta.phys_table_id < FIRST_USER_PHYS_TABLE_ID => Err(Error::InvalidTable {
+      reason: "Mode B needs a physical table id >= 1024",
+    }),
+    _ => Ok(()),
+  }
+}

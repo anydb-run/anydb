@@ -1,0 +1,118 @@
+//! Shared expression helpers: literals, CASE and predicate expansion.
+
+use super::*;
+
+impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D, S> {
+  pub(super) fn literal(&mut self, node: ExprNode, sql_type: SqlType) -> Result<(ExprId, ExprTy)> {
+    let ty = ExprTy {
+      sql_type,
+      nullable: false,
+    };
+    Ok((self.plan.push_expr(node, ty)?, ty))
+  }
+
+  pub(super) fn lower_int(&mut self, value: i128) -> Result<(ExprId, ExprTy)> {
+    if let Ok(value) = i32::try_from(value) {
+      return self.literal(ExprNode::Int4(value), SqlType::Int4);
+    }
+    if let Ok(value) = i64::try_from(value) {
+      return self.literal(ExprNode::Int8(value), SqlType::Int8);
+    }
+    self.literal(ExprNode::Int128(value.into()), SqlType::Int128)
+  }
+
+  pub(super) fn lower_uint(&mut self, value: u128) -> Result<(ExprId, ExprTy)> {
+    if let Ok(value) = u64::try_from(value) {
+      return self.literal(ExprNode::Uint8(value), SqlType::Uint8);
+    }
+    self.literal(ExprNode::Uint128(value.into()), SqlType::Uint128)
+  }
+
+  pub(super) fn lower_text(&mut self, value: &str) -> Result<(ExprId, ExprTy)> {
+    let ty = ExprTy {
+      sql_type: SqlType::Text,
+      nullable: true,
+    };
+    // Oracle folds the empty string to `NULL`.
+    if D::is_empty_str_null(value) {
+      return Ok((self.plan.push_expr(ExprNode::Null, ty)?, ty));
+    }
+    let slot = self
+      .plan
+      .push_slot(Slot::Literal(BoundValue::Text(String::from(value))))?;
+    let ty = ExprTy {
+      sql_type: SqlType::Text,
+      nullable: false,
+    };
+    Ok((self.plan.push_expr(ExprNode::Param(slot), ty)?, ty))
+  }
+
+  pub(super) fn push_arg_range(&mut self, arg_expr_li: &[ExprId]) -> Result<Range<u32>> {
+    let start = self.plan.mark_expr_arg();
+    for &arg in arg_expr_li {
+      self.plan.push_expr_arg(arg)?;
+    }
+    self.plan.expr_arg_range_tail(start)
+  }
+
+  pub(super) fn lower_coalesce(&mut self, arg_expr_li: &[ExprId]) -> Result<(ExprId, ExprTy)> {
+    let mut result = SqlType::Unknown;
+    for &arg in arg_expr_li {
+      result = common_numeric_type(result, self.plan.expr_ty(arg).sql_type);
+    }
+    if result == SqlType::Unknown {
+      result = SqlType::Text;
+    }
+    let arg_range = self.push_arg_range(arg_expr_li)?;
+    let ty = ExprTy {
+      sql_type: result,
+      nullable: true,
+    };
+    let id = self.plan.push_expr(ExprNode::Coalesce(arg_range), ty)?;
+    Ok((id, ty))
+  }
+
+  pub(super) fn finish_if_call(&mut self, bound: &[ExprId]) -> Result<(ExprId, ExprTy)> {
+    let cond = bound[0];
+    let then_id = bound[1];
+    let else_id = bound[2];
+    let then_ty = self.plan.expr_ty(then_id);
+    let else_ty = self.plan.expr_ty(else_id);
+    let mut result = common_numeric_type(then_ty.sql_type, else_ty.sql_type);
+    if result == SqlType::Unknown {
+      result = SqlType::Text;
+    }
+    let when_li = self.push_arg_range(&[cond, then_id])?;
+    let ty = ExprTy {
+      sql_type: result,
+      nullable: true,
+    };
+    let id = self.plan.push_expr(
+      ExprNode::Case {
+        when_li,
+        default: else_id,
+      },
+      ty,
+    )?;
+    Ok((id, ty))
+  }
+
+  pub(super) fn finish_case(
+    &mut self,
+    pair_li: &[ExprId],
+    default: ExprId,
+    default_ty: ExprTy,
+    mut result: SqlType,
+  ) -> Result<(ExprId, ExprTy)> {
+    result = common_numeric_type(result, default_ty.sql_type);
+    if result == SqlType::Unknown {
+      result = SqlType::Text;
+    }
+    let ty = ExprTy {
+      sql_type: result,
+      nullable: true,
+    };
+    let id = emit_case(self, pair_li, default, result)?;
+    Ok((id, ty))
+  }
+}

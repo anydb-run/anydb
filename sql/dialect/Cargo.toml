@@ -1,0 +1,18 @@
+[package]
+name = "anydb_sql_dialect"
+description = "Zero-cost compile-time SQL dialect policy traits for PostgreSQL, MariaDB and Oracle"
+keywords = ["database", "sql", "dialect", "postgresql", "mariadb"]
+categories = ["database", "compilers"]
+version = "0.1.2"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_base.workspace = true
+phf = { workspace = true, features = ["macros"] }

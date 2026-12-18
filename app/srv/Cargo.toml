@@ -1,0 +1,110 @@
+[package]
+name = "anydb_srv"
+description = "anydb per-core shared-nothing server daemon"
+keywords = ["database", "postgresql", "server", "daemon", "thread-per-core"]
+categories = ["database", "command-line-utilities"]
+version = "0.1.1"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["builtin_all", "pg_abi"]
+all = ["builtin_all", "pg_abi"]
+builtin_all = [
+  "pg_trgm",
+  "pgcrypto",
+  "uuid_ossp",
+  "citext",
+  "unaccent",
+  "fuzzystrmatch",
+  "pgvector",
+  "hstore",
+  "pgext"
+]
+pg_abi = ["anydb/pg_abi", "anydb_plugin/pg_abi"]
+pg_trgm = ["anydb/pg_trgm", "anydb_plugin/pg_trgm"]
+pgcrypto = ["anydb/pgcrypto", "anydb_plugin/pgcrypto"]
+uuid_ossp = ["anydb/uuid_ossp", "anydb_plugin/uuid_ossp"]
+citext = ["anydb/citext", "anydb_plugin/citext"]
+unaccent = ["anydb/unaccent", "anydb_plugin/unaccent"]
+fuzzystrmatch = ["anydb/fuzzystrmatch", "anydb_plugin/fuzzystrmatch"]
+pgvector = ["anydb/pgvector", "anydb_plugin/pgvector"]
+hstore = ["anydb/hstore", "anydb_plugin/hstore"]
+pgext = ["anydb/pgext", "anydb_plugin/pgext"]
+
+[[bin]]
+name = "anydbd"
+path = "src/main.rs"
+
+[[example]]
+name = "custom_plugin"
+path = "examples/custom_plugin.rs"
+
+[dependencies]
+# `hio_time` has no standalone crate: the facade exposes the clock and timers
+# as `hio::time`.
+hio = { workspace = true, features = [
+  "net",
+  "signal",
+  "sync",
+  "chan",
+  "ext",
+  "http1",
+  "srv"
+] }
+clap_args.workspace = true
+log.workspace = true
+anydb = { workspace = true, default-features = false }
+anydb_admin_core.workspace = true
+anydb_base.workspace = true
+anydb_catalog.workspace = true
+anydb_engine_spi = { workspace = true, features = ["server"] }
+anydb_kv.workspace = true
+anydb_net.workspace = true
+anydb_usage.workspace = true
+anydb_pg_net.workspace = true
+anydb_pg_server.workspace = true
+anydb_org.workspace = true
+anydb_plugin = { workspace = true, default-features = false }
+anydb_plugin_spi.workspace = true
+log_init.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_nt.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+anydb_cli.workspace = true
+anydb_engine_spi = { workspace = true, features = ["server"] }
+anydb_kv.workspace = true
+anydb_kv_mock.workspace = true
+anydb_pg_proto.workspace = true
+anydb_pg_repl.workspace = true
+anydb_runtime_mock.workspace = true
+hio = { workspace = true, features = ["mock", "proc"] }
+hio_trait.workspace = true
+
+[[test]]
+name = "admin_test"
+path = "tests/admin_test.rs"
+
+[[test]]
+name = "pg_opener_test"
+path = "tests/pg_opener_test.rs"
+
+[[test]]
+name = "server_test"
+path = "tests/server_test.rs"
+
+[[test]]
+name = "tls_test"
+path = "tests/tls_test.rs"
+
+[[test]]
+name = "wire_test"
+path = "tests/wire_test.rs"

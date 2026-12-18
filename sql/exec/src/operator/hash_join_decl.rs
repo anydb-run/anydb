@@ -1,0 +1,67 @@
+// Shared join kind and hash join operator state.
+
+/// Join kind of the executor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinKind {
+  /// Inner join.
+  Inner,
+  /// Left outer join.
+  Left,
+  /// Right outer join.
+  Right,
+  /// Full outer join.
+  Full,
+  /// Semi join.
+  Semi,
+  /// Anti join (`NOT EXISTS` semantics: unmatched left rows pass even if build has `NULL`).
+  Anti,
+  /// Anti join with `NOT IN` three-valued semantics.
+  AntiNullAware,
+  /// Cross product.
+  Cross,
+}
+
+/// Empty sentinel inside intrusive hash-join chains.
+const EMPTY_CHAIN: u32 = u32::MAX;
+
+/// Hash join with build/probe swap, runtime filter and exact bucket probing.
+///
+/// Build rows stay resident while they fit in `work_mem`. Beyond that the
+/// operator switches to Grace hash partitioning: both sides are partitioned
+/// on the canonical join hash, each partition is probed independently, and a
+/// partition whose build side still exceeds `work_mem` falls back to a block
+/// nested loop instead of recursively spilling without bound.
+pub struct HashJoinExec<B: KvClient = TiKvClient> {
+  out_ty: Vec<SqlType>,
+  build: Box<PhysExec<B>>,
+  probe: Box<PhysExec<B>>,
+  build_key_li: Vec<ScalarExpr>,
+  probe_key_li: Vec<ScalarExpr>,
+  kind: JoinKind,
+  build_width: usize,
+  probe_width: usize,
+  key_ty_li: Vec<SqlType>,
+  residual: Option<Box<Predicate>>,
+  collation_is_binary: bool,
+  work_mem: usize,
+  build_chunk_li: Vec<DataChunk>,
+  build_handle_li: Vec<RowHandle>,
+  bucket: FlatHashTable,
+  /// Hash integer keys exactly when build and probe share an integer domain.
+  exact_int_hash: bool,
+  filter: Option<Box<RuntimeFilter>>,
+  matched: Vec<bool>,
+  initialized: bool,
+  emitted_unmatched: bool,
+  /// Scan cursor of the bounded unmatched-build tail batches.
+  unmatched_emit_idx: usize,
+  /// Monotonic chain walk counter shared across probe rows.
+  chain_tick: usize,
+  build_has_null: bool,
+  /// Build rows whose key contains SQL `NULL`.
+  null_build_idx_li: Vec<u32>,
+  /// Boxed Grace spilling state keeps the enum variant small.
+  grace_state: Box<GraceState>,
+  spill: Option<SpillManager<SpillBackend>>,
+  probe_spill: Option<SpillManager<SpillBackend>>,
+}

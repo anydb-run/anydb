@@ -1,0 +1,348 @@
+//! Generic frame channel tests: coalesced vectored writes, split reads, limits and preludes.
+
+use std::{
+  io,
+  net::{Ipv4Addr, SocketAddr},
+  rc::Rc,
+  time::Duration,
+};
+
+use anydb_net::{
+  Error, FRAME_HEAD_MAX, FrameCfg, FrameCodec, FrameHead, FramedStream, IoStream, ListenerCfg,
+  NetListener, RecvBuf, Result as NetResult,
+};
+use hio::{
+  ErrorKind,
+  buf::{AsyncReadRent, AsyncWriteRent, BufPool, BufResult, IoBufMut, WriteRentExt},
+  current_net_core,
+  tcp::TcpStream,
+  time::{sleep, timeout},
+};
+
+/// PostgreSQL-shaped typed frame: one tag byte and a four-byte length that
+/// includes the length field itself.
+struct TagLen;
+
+impl FrameCodec for TagLen {
+  const HEAD_LEN: usize = 5;
+
+  fn parse(head: &[u8], max_frame: usize) -> NetResult<FrameHead> {
+    let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+    if len < 4 {
+      return Err(Error::FrameLength { len, min: 4 });
+    }
+    let total = len + 1;
+    if total > max_frame {
+      return Err(Error::FrameTooLarge {
+        len: total,
+        limit: max_frame,
+      });
+    }
+    Ok(FrameHead {
+      tag: head[0],
+      total,
+      body_at: 5,
+    })
+  }
+
+  fn encode(tag: u8, body_len: usize, head: &mut [u8; FRAME_HEAD_MAX]) {
+    head[0] = tag;
+    let len = u32::try_from(body_len.saturating_add(4)).unwrap_or(u32::MAX);
+    head[1..5].copy_from_slice(&len.to_be_bytes());
+  }
+}
+
+fn cfg(read_chunk: usize, flush_threshold: usize, max_frame: usize) -> FrameCfg {
+  FrameCfg {
+    read_chunk,
+    flush_threshold,
+    max_frame,
+    idle_timeout: None,
+  }
+}
+
+#[ctor::ctor(unsafe)]
+fn init() {
+  log_init::init();
+}
+
+async fn listener() -> io::Result<(NetListener, SocketAddr)> {
+  let listener = NetListener::bind_tcp(
+    current_net_core(),
+    (Ipv4Addr::LOCALHOST, 0),
+    ListenerCfg::default(),
+  )
+  .map_err(io::Error::other)?;
+  let addr = listener.tcp_addr().map_err(io::Error::other)?;
+  Ok((listener, addr))
+}
+
+#[hio::test]
+async fn frame_coalesce_into_vectored_write_and_grow_across_read() -> io::Result<()> {
+  let (listener, addr) = listener().await?;
+  let stream_cfg = cfg(1024, 1 << 20, 1 << 20);
+  let server = async move {
+    let conn = listener.accept_plain().await.map_err(io::Error::other)?;
+    let mut stream =
+      FramedStream::<_, TagLen>::with_pool(conn.io, stream_cfg, Rc::clone(&conn.pool));
+    stream
+      .push_frame(b'A', &[1_u8; 40])
+      .map_err(io::Error::other)?;
+    // The first 1 KiB segment already holds the small frame, so this body opens
+    // a second segment and both drain through one vectored submission.
+    let big = vec![2_u8; 2048];
+    stream.push_frame(b'B', &big).map_err(io::Error::other)?;
+    assert_eq!(stream.write_segment_cnt(), 2);
+    stream.flush().await.map_err(io::Error::other)?;
+    assert_eq!(stream.pending_out(), 0);
+    Ok::<(), io::Error>(())
+  };
+  let client = async move {
+    let raw = TcpStream::connect(current_net_core(), addr).await?;
+    let mut stream = FramedStream::<_, TagLen>::new(IoStream::Tcp(raw), stream_cfg);
+    let first = stream
+      .read_frame()
+      .await
+      .map_err(io::Error::other)?
+      .ok_or_else(|| io::Error::other("missing first frame"))?;
+    assert_eq!(first.tag, b'A');
+    assert_eq!(first.body, &[1_u8; 40]);
+    let second = stream
+      .read_frame()
+      .await
+      .map_err(io::Error::other)?
+      .ok_or_else(|| io::Error::other("missing second frame"))?;
+    assert_eq!(second.tag, b'B');
+    assert_eq!(second.body, &vec![2_u8; 2048]);
+    assert!(
+      stream
+        .read_frame()
+        .await
+        .map_err(io::Error::other)?
+        .is_none(),
+      "clean half-close must end the stream"
+    );
+    Ok::<(), io::Error>(())
+  };
+  timeout(Duration::from_secs(10), async {
+    hio::try_join(server, client).await
+  })
+  .await
+  .map_err(|_| io::Error::other("timeout"))?
+  .map(|_| ())
+}
+
+#[hio::test]
+async fn batched_frame_stream_round_trip() -> io::Result<()> {
+  const FRAME_CNT: usize = 1_000;
+  const BODY_SIZE_LI: [usize; 6] = [0, 1, 7, 64, 1024, 2048];
+
+  let (listener, addr) = listener().await?;
+  let stream_cfg = cfg(2048, 8192, 64 * 1024);
+  let server = async move {
+    let conn = listener.accept_plain().await.map_err(io::Error::other)?;
+    let mut stream =
+      FramedStream::<_, TagLen>::with_pool(conn.io, stream_cfg, Rc::clone(&conn.pool));
+    for idx in 0..FRAME_CNT {
+      let body = vec![idx as u8; BODY_SIZE_LI[idx % BODY_SIZE_LI.len()]];
+      stream
+        .write_frame((idx % 251) as u8, &body)
+        .await
+        .map_err(io::Error::other)?;
+    }
+    stream.flush().await.map_err(io::Error::other)?;
+    stream.shutdown().await.map_err(io::Error::other)?;
+    Ok::<(), io::Error>(())
+  };
+  let client = async move {
+    let raw = TcpStream::connect(current_net_core(), addr).await?;
+    let mut stream = FramedStream::<_, TagLen>::new(IoStream::Tcp(raw), stream_cfg);
+    for idx in 0..FRAME_CNT {
+      let frame = stream
+        .read_frame()
+        .await
+        .map_err(io::Error::other)?
+        .ok_or_else(|| io::Error::other("stream ended before the last frame"))?;
+      assert_eq!(frame.tag, (idx % 251) as u8);
+      let expected = BODY_SIZE_LI[idx % BODY_SIZE_LI.len()];
+      assert_eq!(frame.body.len(), expected);
+      assert!(
+        frame.body.iter().all(|&byte| byte == idx as u8),
+        "frame {idx} body was corrupted"
+      );
+    }
+    Ok::<(), io::Error>(())
+  };
+  timeout(Duration::from_secs(30), async {
+    hio::try_join(server, client).await
+  })
+  .await
+  .map_err(|_| io::Error::other("timeout"))?
+  .map(|_| ())
+}
+
+#[hio::test]
+async fn prelude_and_limit_enforced_without_read() -> io::Result<()> {
+  let (listener, addr) = listener().await?;
+  let stream_cfg = cfg(64, 256, 64);
+  let server = async move {
+    let _conn = listener.accept_plain().await.map_err(io::Error::other)?;
+    // Hold the transport open until the client finished decoding its prelude.
+    sleep(Duration::from_millis(50)).await;
+    Ok::<(), io::Error>(())
+  };
+  let client = async move {
+    let raw = TcpStream::connect(current_net_core(), addr).await?;
+    let pool = current_net_core().shared_pool();
+    let mut prelude = vec![b'P'];
+    prelude.extend_from_slice(&(4_u32 + 3).to_be_bytes());
+    prelude.extend_from_slice(b"abc");
+    let mut stream =
+      FramedStream::<_, TagLen>::with_prelude(IoStream::Tcp(raw), stream_cfg, pool, &prelude);
+    let frame = stream
+      .read_frame()
+      .await
+      .map_err(io::Error::other)?
+      .ok_or_else(|| io::Error::other("missing prelude frame"))?;
+    assert_eq!(frame.tag, b'P');
+    assert_eq!(frame.body, b"abc");
+
+    let err = stream
+      .push_frame(b'X', &[0_u8; 128])
+      .err()
+      .ok_or_else(|| io::Error::other("oversized frame was accepted"))?;
+    assert!(matches!(err, Error::FrameTooLarge { limit: 64, .. }));
+    Ok::<(), io::Error>(())
+  };
+  timeout(Duration::from_secs(10), async {
+    hio::try_join(server, client).await
+  })
+  .await
+  .map_err(|_| io::Error::other("timeout"))?
+  .map(|_| ())
+}
+
+#[hio::test]
+async fn idle_state_survives_a_park_and_resume() -> io::Result<()> {
+  let (listener, addr) = listener().await?;
+  let stream_cfg = cfg(1024, 4096, 8192);
+  let server = async move {
+    let conn = listener.accept_plain().await.map_err(io::Error::other)?;
+    let stream = FramedStream::<_, TagLen>::with_pool(conn.io, stream_cfg, Rc::clone(&conn.pool));
+    let idle = stream.into_idle().map_err(io::Error::other)?;
+    let mut restored = FramedStream::<_, TagLen>::from_idle(idle);
+    let frame = restored
+      .read_frame()
+      .await
+      .map_err(io::Error::other)?
+      .ok_or_else(|| io::Error::other("missing restored frame"))?;
+    assert_eq!(frame.tag, b'Z');
+    assert_eq!(frame.body, b"resumed");
+    Ok::<(), io::Error>(())
+  };
+  let client = async move {
+    let mut raw = TcpStream::connect(current_net_core(), addr).await?;
+    let mut out = vec![b'Z'];
+    out.extend_from_slice(&(4_u32 + 7).to_be_bytes());
+    out.extend_from_slice(b"resumed");
+    raw.write_all(out).await.0?;
+    raw.flush().await?;
+    Ok::<(), io::Error>(())
+  };
+  timeout(Duration::from_secs(10), async {
+    hio::try_join(server, client).await
+  })
+  .await
+  .map_err(|_| io::Error::other("timeout"))?
+  .map(|_| ())
+}
+
+#[hio::test]
+async fn runtime_max_frame_switch_accepts_a_formerly_rejected_frame() -> io::Result<()> {
+  let (listener, addr) = listener().await?;
+  let stream_cfg = cfg(1024, 1 << 20, 1 << 20);
+  let server = async move {
+    let conn = listener.accept_plain().await.map_err(io::Error::other)?;
+    let mut stream =
+      FramedStream::<_, TagLen>::with_pool(conn.io, stream_cfg, Rc::clone(&conn.pool));
+    // Lower the ceiling before the peer frames arrive: the authenticated
+    // phase starts with the small pre-auth limit and grows afterwards.
+    stream.set_max_frame(16);
+    let err = stream
+      .read_frame()
+      .await
+      .err()
+      .ok_or_else(|| io::Error::other("oversized frame must be rejected"))?;
+    assert!(matches!(err, Error::FrameTooLarge { .. }));
+    stream.set_max_frame(1 << 20);
+    let frame = stream
+      .read_frame()
+      .await
+      .map_err(io::Error::other)?
+      .ok_or_else(|| io::Error::other("missing frame after raise"))?;
+    assert_eq!(frame.tag, b'C');
+    assert_eq!(frame.body, &[9_u8; 64]);
+    Ok::<(), io::Error>(())
+  };
+  let client = async move {
+    let raw = TcpStream::connect(current_net_core(), addr).await?;
+    let mut stream = FramedStream::<_, TagLen>::new(IoStream::Tcp(raw), stream_cfg);
+    stream
+      .push_frame(b'C', &[9_u8; 64])
+      .map_err(io::Error::other)?;
+    stream.flush().await.map_err(io::Error::other)?;
+    Ok::<(), io::Error>(())
+  };
+  let (server, client) = hio::join(server, client).await;
+  server?;
+  client
+}
+
+#[test]
+fn length_field_decoding_reports_a_missing_buffer() {
+  // The defensive branch must fail loudly: a silent zero would desynchronize
+  // every later length-prefixed field of the same channel.
+  let err = anydb_net::decode_be_u32(None, 0).expect_err("no receive block");
+  assert!(matches!(err, Error::State(_)));
+  let err = anydb_net::decode_be_u32(Some(&[0, 1]), 0).expect_err("short field");
+  assert!(matches!(err, Error::State(_)));
+  assert_eq!(
+    anydb_net::decode_be_u32(Some(&[0, 0, 1, 2]), 0).expect("four bytes"),
+    0x0102
+  );
+}
+
+#[hio::test]
+async fn invalid_windows_keep_the_original_pool_block_or_heap_allocation() {
+  struct NoRead;
+
+  impl AsyncReadRent for NoRead {
+    async fn read<B: IoBufMut>(&mut self, _: B) -> BufResult<usize, B> {
+      unreachable!("an invalid receive window must not reach the reader")
+    }
+  }
+
+  let pool = BufPool::new();
+  for mut buf in [
+    RecvBuf::alloc(&pool, 16),
+    RecvBuf::Heap(Vec::with_capacity(16)),
+  ] {
+    buf.push(b"abc");
+    let pooled = matches!(buf, RecvBuf::Pooled(_));
+    let ptr = buf.as_slice().as_ptr();
+    let cap = buf.cap();
+    for (start, end) in [(4, 5), (2, 1), (0, cap + 1), (0, usize::MAX)] {
+      let (res, returned) = buf.read_into(&mut NoRead, start, end).await;
+      assert_eq!(
+        res.expect_err("invalid window").kind(),
+        ErrorKind::InvalidInput
+      );
+      assert_eq!(matches!(returned, RecvBuf::Pooled(_)), pooled);
+      assert_eq!(returned.as_slice().as_ptr(), ptr);
+      assert_eq!(returned.as_slice(), b"abc");
+      assert_eq!(returned.cap(), cap);
+      buf = returned;
+    }
+  }
+  assert_eq!(pool.total_live_block_cnt(), 0);
+}

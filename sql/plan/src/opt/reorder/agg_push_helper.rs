@@ -1,0 +1,414 @@
+//! Placement and safety helpers for eager partial aggregation pushdown.
+
+use anydb_base::SqlType;
+use anydb_expr::{BinaryOp, ExprId, ExprNode, FuncId};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
+
+use super::{
+  ReorderContext,
+  agg_pushdown::{PendingAgg, PushedSubtree},
+  cost::{col_source_li, estimate_group_cnt, estimate_subtree_row_cnt},
+  null_check::is_lossless_cast,
+  tree::node_width,
+};
+use crate::{
+  catalog::StatsCatalogSpi,
+  ir::{AggFunc, AggItem, AggregateNode, ExprTy, PlanId, PlanIr, PlanNode, PlanRef, Slot},
+  opt::splitter::visit_expr,
+};
+
+pub(super) fn try_place_partial_agg(
+  plan: &mut PlanIr,
+  target_id: PlanId,
+  req_gby_cols: &[u32],
+  agg_items: &[PendingAgg],
+  slot_ty: &HashMap<u32, ExprTy>,
+  ctx: &ReorderContext<'_>,
+) -> Option<PushedSubtree> {
+  if ctx.dml_cte_set.contains(&target_id)
+    || plan.sequence_of(target_id).is_some()
+    || plan.hierarchy_of(target_id).is_some()
+    || subtree_has_lock(plan, target_id)
+  {
+    return None;
+  }
+
+  let orig_width = {
+    let plan_ref = plan.as_ref();
+    let child_rows = estimate_subtree_row_cnt(&plan_ref, target_id, ctx.stats);
+    let min_rows = if req_gby_cols.is_empty() { 2.0 } else { 4.0 };
+    if child_rows < min_rows {
+      return None;
+    }
+    if req_gby_cols.is_empty() {
+      if !subtree_has_table_stat(&plan_ref, target_id, ctx.stats) {
+        return None;
+      }
+    } else {
+      let mut src_memo = HashMap::new();
+      let src_li = col_source_li(&plan_ref, target_id, &mut src_memo);
+      let slot_usize: Vec<usize> = req_gby_cols.iter().map(|&s| s as usize).collect();
+      let est_groups = estimate_group_cnt(child_rows, &slot_usize, &src_li, ctx.stats)?;
+      if est_groups > child_rows * 0.5 {
+        return None;
+      }
+    }
+    node_width(&plan_ref, target_id)?
+  };
+
+  let group_start = plan.mark_expr_ref();
+  if req_gby_cols.is_empty() {
+    // A dummy constant `GROUP BY 0` ensures an empty input yields 0 rows instead
+    // of a single synthetic default row.
+    let zero = plan
+      .push_expr(
+        ExprNode::Int8(0),
+        ExprTy {
+          sql_type: SqlType::Int8,
+          nullable: false,
+        },
+      )
+      .ok()?;
+    plan.push_expr_ref(zero).ok()?;
+  } else {
+    for &slot in req_gby_cols {
+      let ty = slot_ty.get(&slot).copied().unwrap_or(ExprTy::UNKNOWN);
+      let col = plan.push_expr(ExprNode::Column(slot), ty).ok()?;
+      plan.push_expr_ref(col).ok()?;
+    }
+  }
+  let group_li = plan.range_tail(group_start).ok()?;
+  let group_out_cnt = if req_gby_cols.is_empty() {
+    1
+  } else {
+    req_gby_cols.len()
+  };
+
+  let mut partial_agg_slot = HashMap::new();
+  let agg_ref_start = plan.mark_agg_ref();
+  for (idx, item) in agg_items.iter().enumerate() {
+    let agg_idx = plan
+      .push_agg_item(AggItem {
+        func: item.func,
+        arg: item.arg,
+        delim: None,
+        distinct: false,
+        filter: None,
+        order_li: 0..0,
+        within_group_dir: None,
+      })
+      .ok()?;
+    plan.push_agg_ref(agg_idx).ok()?;
+    partial_agg_slot.insert(item.orig_pos, u32::try_from(group_out_cnt + idx).ok()?);
+  }
+  let agg_li = plan.agg_range_tail(agg_ref_start).ok()?;
+
+  let partial_id = plan
+    .push_node(PlanNode::Aggregate(Box::new(AggregateNode {
+      input: target_id,
+      group_li,
+      agg_li,
+      having: None,
+      grouping_set_li: Vec::new(),
+    })))
+    .ok()?;
+
+  let mut gby_slot_map = vec![0u32; orig_width];
+  for (pos, &slot) in req_gby_cols.iter().enumerate() {
+    if let Some(dst) = gby_slot_map.get_mut(slot as usize) {
+      *dst = u32::try_from(pos).ok()?;
+    }
+  }
+
+  Some(PushedSubtree {
+    new_root: partial_id,
+    new_width: group_out_cnt + agg_items.len(),
+    gby_slot_map,
+    partial_agg_slot,
+  })
+}
+
+pub(super) fn push_sided_slot(s: u32, lw: u32, left_gby: &mut Vec<u32>, right_gby: &mut Vec<u32>) {
+  if s < lw {
+    if !left_gby.contains(&s) {
+      left_gby.push(s);
+    }
+  } else {
+    let rel = s - lw;
+    if !right_gby.contains(&rel) {
+      right_gby.push(rel);
+    }
+  }
+}
+
+pub(super) fn is_decomposable_agg(plan: &PlanRef<'_>, item: &AggItem) -> bool {
+  if item.distinct
+    || item.filter.is_some()
+    || !item.order_li.is_empty()
+    || item.within_group_dir.is_some()
+    || item.delim.is_some()
+  {
+    return false;
+  }
+  if !matches!(
+    item.func,
+    AggFunc::Count | AggFunc::Sum | AggFunc::Min | AggFunc::Max
+  ) {
+    return false;
+  }
+  item.arg.is_none_or(|arg| expr_agg_pushable(plan, arg))
+}
+
+fn expr_agg_pushable(plan: &PlanRef<'_>, root: ExprId) -> bool {
+  let mut ok = true;
+  visit_expr(plan, root, &mut |id, node| {
+    if !ok {
+      return;
+    }
+    match node {
+      ExprNode::Param(slot) => {
+        if matches!(
+          plan.slot_li.get(*slot as usize),
+          Some(Slot::Subquery(_) | Slot::OuterRef(_) | Slot::Aggregate(_) | Slot::Window(_))
+        ) {
+          ok = false;
+        }
+      }
+      ExprNode::SqlUdf(_) => ok = false,
+      ExprNode::FuncCall { id: func_id, .. }
+        if func_id.is_volatile() || *func_id == FuncId::ExtFunc =>
+      {
+        ok = false;
+      }
+      ExprNode::Binary {
+        op: BinaryOp::Div | BinaryOp::Mod,
+        ..
+      } => ok = false,
+      ExprNode::Cast { arg, to, .. } if !is_lossless_cast(plan.expr_ty(*arg).sql_type, *to) => {
+        ok = false;
+      }
+      _ => {}
+    }
+    if plan.is_set_returning(id) {
+      ok = false;
+    }
+  });
+  ok
+}
+
+pub(super) fn expr_is_pure_no_volatile(plan: &PlanRef<'_>, root: ExprId) -> bool {
+  let mut ok = true;
+  visit_expr(plan, root, &mut |id, node| {
+    if !ok {
+      return;
+    }
+    match node {
+      ExprNode::Param(slot) => {
+        if matches!(
+          plan.slot_li.get(*slot as usize),
+          Some(Slot::Subquery(_) | Slot::OuterRef(_) | Slot::Aggregate(_) | Slot::Window(_))
+        ) {
+          ok = false;
+        }
+      }
+      ExprNode::SqlUdf(_) => ok = false,
+      ExprNode::FuncCall { id: func_id, .. }
+        if func_id.is_volatile() || *func_id == FuncId::ExtFunc =>
+      {
+        ok = false;
+      }
+      _ => {}
+    }
+    if plan.is_set_returning(id) {
+      ok = false;
+    }
+  });
+  ok
+}
+
+pub(super) fn is_safe_passthrough_expr(plan: &PlanRef<'_>, root: ExprId) -> bool {
+  let mut ok = true;
+  visit_expr(plan, root, &mut |id, node| {
+    if !ok {
+      return;
+    }
+    if plan.is_set_returning(id) {
+      ok = false;
+      return;
+    }
+    match node {
+      ExprNode::Column(_)
+      | ExprNode::Null
+      | ExprNode::Bool(_)
+      | ExprNode::Int1(_)
+      | ExprNode::Uint1(_)
+      | ExprNode::Int2(_)
+      | ExprNode::Uint2(_)
+      | ExprNode::Int4(_)
+      | ExprNode::Uint4(_)
+      | ExprNode::Int8(_)
+      | ExprNode::Uint8(_)
+      | ExprNode::Int128(_)
+      | ExprNode::Uint128(_)
+      | ExprNode::Float4(_)
+      | ExprNode::Float8(_)
+      | ExprNode::Text(_)
+      | ExprNode::Bytea(_)
+      | ExprNode::Uuid(_)
+      | ExprNode::Coalesce(_) => {}
+      ExprNode::Cast { arg, to, .. } if !is_lossless_cast(plan.expr_ty(*arg).sql_type, *to) => {
+        ok = false;
+      }
+      ExprNode::Param(slot) => {
+        if !matches!(
+          plan.slot_li.get(*slot as usize),
+          Some(Slot::Literal(_) | Slot::Param(_))
+        ) {
+          ok = false;
+        }
+      }
+      _ => ok = false,
+    }
+  });
+  ok
+}
+
+pub(super) fn is_plain_col(plan: &PlanRef<'_>, expr: ExprId) -> bool {
+  matches!(plan.expr.node(expr), Some(ExprNode::Column(_)))
+}
+
+pub(super) fn agg_items_all_plain_col(plan: &PlanRef<'_>, items: &[PendingAgg]) -> bool {
+  items
+    .iter()
+    .all(|item| item.arg.is_some_and(|arg| is_plain_col(plan, arg)))
+}
+
+pub(super) fn has_count_or_sum(items: &[PendingAgg]) -> bool {
+  items
+    .iter()
+    .any(|item| matches!(item.func, AggFunc::Count | AggFunc::Sum))
+}
+
+pub(super) fn collect_expr_cols(
+  plan: &PlanRef<'_>,
+  root: ExprId,
+  cols: &mut Vec<u32>,
+  slot_ty: &mut HashMap<u32, ExprTy>,
+) {
+  visit_expr(plan, root, &mut |id, node| {
+    if let ExprNode::Column(slot) = node {
+      if !cols.contains(slot) {
+        cols.push(*slot);
+      }
+      slot_ty.entry(*slot).or_insert_with(|| plan.expr_ty(id));
+    }
+  });
+}
+
+fn subtree_has_lock(plan: &PlanIr, root: PlanId) -> bool {
+  if plan.lock_li.is_empty() {
+    return false;
+  }
+  let mut visited = HashSet::new();
+  let mut stack = vec![root];
+  while let Some(id) = stack.pop() {
+    if !visited.insert(id) {
+      continue;
+    }
+    if plan.lock_li.iter().any(|lock| lock.plan == id) {
+      return true;
+    }
+    match plan.node(id) {
+      Some(
+        PlanNode::Filter { input, .. }
+        | PlanNode::Project { input, .. }
+        | PlanNode::Sort { input, .. }
+        | PlanNode::Limit { input, .. }
+        | PlanNode::Distinct { input, .. }
+        | PlanNode::Lateral { input, .. }
+        | PlanNode::CteRef(input),
+      ) => stack.push(*input),
+      Some(PlanNode::Aggregate(agg)) => stack.push(agg.input),
+      Some(PlanNode::Window(win)) => stack.push(win.input),
+      Some(PlanNode::Join(join)) => {
+        stack.push(join.left);
+        stack.push(join.right);
+      }
+      Some(PlanNode::SetOp { left, right, .. }) => {
+        stack.push(*left);
+        stack.push(*right);
+      }
+      _ => {}
+    }
+  }
+  false
+}
+
+fn subtree_has_table_stat(plan: &PlanRef<'_>, root: PlanId, stats: &dyn StatsCatalogSpi) -> bool {
+  let mut visited = HashSet::new();
+  let mut stack = vec![root];
+  while let Some(id) = stack.pop() {
+    if !visited.insert(id) {
+      continue;
+    }
+    match plan.node(id) {
+      Some(PlanNode::Scan(scan)) => {
+        if stats.table_stat(scan.table_id).is_some() {
+          return true;
+        }
+      }
+      Some(PlanNode::IndexScan(scan)) => {
+        if stats.table_stat(scan.table_id).is_some() {
+          return true;
+        }
+      }
+      Some(
+        PlanNode::Filter { input, .. }
+        | PlanNode::Project { input, .. }
+        | PlanNode::Sort { input, .. }
+        | PlanNode::Limit { input, .. }
+        | PlanNode::Distinct { input, .. }
+        | PlanNode::Lateral { input, .. }
+        | PlanNode::CteRef(input),
+      ) => stack.push(*input),
+      Some(PlanNode::Aggregate(agg)) => stack.push(agg.input),
+      Some(PlanNode::Window(win)) => stack.push(win.input),
+      Some(PlanNode::Join(join)) => {
+        stack.push(join.left);
+        stack.push(join.right);
+      }
+      Some(PlanNode::SetOp { left, right, .. }) => {
+        stack.push(*left);
+        stack.push(*right);
+      }
+      _ => {}
+    }
+  }
+  false
+}
+
+pub(super) const fn agg_out_ty(func: AggFunc, arg_ty: Option<SqlType>) -> SqlType {
+  let arg = match arg_ty {
+    Some(ty) => ty,
+    None => SqlType::Int8,
+  };
+  match func {
+    AggFunc::Count => SqlType::Int8,
+    AggFunc::Sum => match arg {
+      SqlType::Int1
+      | SqlType::Uint1
+      | SqlType::Int2
+      | SqlType::Uint2
+      | SqlType::Int4
+      | SqlType::Uint4 => SqlType::Int8,
+      SqlType::Float4 => SqlType::Float4,
+      SqlType::Float8 => SqlType::Float8,
+      _ => SqlType::Numeric,
+    },
+    AggFunc::Min | AggFunc::Max => match arg {
+      SqlType::Unknown => SqlType::Text,
+      other => other,
+    },
+    _ => SqlType::Numeric,
+  }
+}

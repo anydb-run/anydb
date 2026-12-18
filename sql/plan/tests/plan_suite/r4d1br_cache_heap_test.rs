@@ -1,0 +1,217 @@
+//! Heap-byte accounting completeness and repeated-insert byte deduction.
+
+use core::{mem::size_of, num::NonZeroU32};
+use std::rc::Rc;
+
+use anydb_base::SchemaId;
+use anydb_expr::ExprId;
+use anydb_plan::{
+  AggregateNode, BoundValue, DdlKind, DdlNode, DmlSequencePlan, ExplainNode, HierarchyPath,
+  HierarchyPlan, Name, PlanCache, PlanId, PlanIr, PlanNode, SequenceCall, SequenceCallKind,
+  SequencePlan, Slot, SortKey, plan_cache::plan_ir_heap_bytes,
+};
+use anydb_sql_ir::{NullOrder, SortDir};
+
+use crate::support::cache_key as key;
+
+/// A plan holding one `len`-byte literal body.
+fn literal_plan(len: usize) -> Rc<PlanIr> {
+  let mut plan = PlanIr::new();
+  plan.slot_li = vec![Slot::Literal(BoundValue::Text("x".repeat(len)))];
+  Rc::new(plan)
+}
+
+#[test]
+fn slot_literal_body_charges_heap_bytes() {
+  let plain = PlanIr::new();
+  let mut loaded = PlanIr::new();
+  let text_len = 4096;
+  let bytea_len = 2048;
+  loaded.slot_li = vec![
+    Slot::Literal(BoundValue::Text("x".repeat(text_len))),
+    Slot::Literal(BoundValue::Bytea(vec![7_u8; bytea_len])),
+  ];
+  let grown = plan_ir_heap_bytes(&loaded) - plan_ir_heap_bytes(&plain);
+  assert!(
+    grown >= text_len + bytea_len,
+    "literal bodies must be charged: {grown}"
+  );
+}
+
+#[test]
+fn boxed_node_payload_charges_heap_bytes() {
+  let plain = PlanIr::new();
+  let mut grouped = PlanIr::new();
+  grouped.node_li = vec![PlanNode::Aggregate(Box::new(AggregateNode {
+    input: PlanId(0),
+    group_li: 0..0,
+    agg_li: 0..0,
+    having: None,
+    grouping_set_li: vec![vec![1_u32, 2, 3], vec![4_u32, 5, 6]],
+  }))];
+  let grown = plan_ir_heap_bytes(&grouped) - plan_ir_heap_bytes(&plain);
+  assert!(
+    grown >= size_of::<AggregateNode>() + 6 * size_of::<u32>(),
+    "boxed payload and its group sets must be charged: {grown}"
+  );
+}
+
+#[test]
+fn ddl_and_explain_names_charge_heap_bytes() {
+  let plain = PlanIr::new();
+  let relation = "r".repeat(512);
+  let mut ddl = PlanIr::new();
+  ddl.node_li = vec![PlanNode::Ddl(Box::new(DdlNode {
+    kind: DdlKind::CreatePublication,
+    name: Box::from(relation.as_str()),
+    relation_name_li: vec![Box::from(relation.as_str())],
+  }))];
+  let value = "v".repeat(256);
+  let mut explain = PlanIr::new();
+  explain.node_li = vec![PlanNode::Explain(Box::new(ExplainNode {
+    input: PlanId(0),
+    option_li: vec![(Box::from("format"), Box::from(value.as_str()))],
+  }))];
+  assert!(
+    plan_ir_heap_bytes(&ddl) - plan_ir_heap_bytes(&plain) >= relation.len() * 2,
+    "owned DDL names must be charged"
+  );
+  assert!(
+    plan_ir_heap_bytes(&explain) - plan_ir_heap_bytes(&plain) >= value.len(),
+    "explain option text must be charged"
+  );
+}
+
+#[test]
+fn owned_names_charge_heap_payload() {
+  let plain = PlanIr::new();
+  let long = "n".repeat(600);
+  let mut named = PlanIr::new();
+  named.name_li = vec![Name::from(long.as_str())];
+  named.func_name_li = vec![Name::from(long.as_str())];
+  let grown = plan_ir_heap_bytes(&named) - plan_ir_heap_bytes(&plain);
+  assert!(
+    grown >= long.len() * 2,
+    "name table payloads must be charged: {grown}"
+  );
+}
+
+#[test]
+fn hierarchy_carrier_charges_sibling_keys_and_separators() {
+  let plain = PlanIr::new();
+  let mut hierarchy = PlanIr::new();
+  hierarchy.hierarchy_li = vec![(
+    PlanId(0),
+    HierarchyPlan {
+      input: PlanId(0),
+      base_width: 1,
+      start_with: None,
+      connect_by: ExprId(0),
+      nocycle: false,
+      path_li: vec![HierarchyPath {
+        col_slot: 1,
+        sep: "/".to_owned(),
+      }],
+      sibling_key_li: vec![
+        SortKey {
+          expr: ExprId(0),
+          dir: SortDir::Asc,
+          null_order: NullOrder::Default,
+        },
+        SortKey {
+          expr: ExprId(1),
+          dir: SortDir::Desc,
+          null_order: NullOrder::First,
+        },
+      ],
+      max_depth: 8,
+      uses_prior: true,
+    },
+  )];
+  let grown = plan_ir_heap_bytes(&hierarchy) - plan_ir_heap_bytes(&plain);
+  assert!(
+    grown >= size_of::<SortKey>() * 2,
+    "sibling keys and separators must be charged: {grown}"
+  );
+}
+
+#[test]
+fn sequence_carriers_charge_call_and_meta_names() {
+  let plain = PlanIr::new();
+  let name = "s".repeat(300);
+  let mut sequence = PlanIr::new();
+  sequence.sequence_li = vec![(
+    PlanId(0),
+    SequencePlan {
+      input: PlanId(0),
+      call_li: vec![SequenceCall {
+        kind: SequenceCallKind::NextVal,
+        name: name.clone(),
+      }],
+      meta_li: vec![Some(anydb_plan::SequenceMeta {
+        pg_oid: NonZeroU32::MIN,
+        schema_id: SchemaId::new(1),
+        name: Name::from(name.as_str()),
+        start: 1,
+        increment: 1,
+        min_value: 1,
+        max_value: 10,
+        cycle: false,
+      })],
+    },
+  )];
+  sequence.dml_sequence_li = vec![(
+    PlanId(0),
+    DmlSequencePlan {
+      base: 1,
+      call_li: vec![SequenceCall {
+        kind: SequenceCallKind::CurrVal,
+        name: name.clone(),
+      }],
+    },
+  )];
+  let grown = plan_ir_heap_bytes(&sequence) - plan_ir_heap_bytes(&plain);
+  assert!(
+    grown >= name.len() * 3,
+    "call and meta names must be charged: {grown}"
+  );
+}
+
+#[test]
+fn repeated_insert_of_same_key_retires_old_bytes() {
+  let mut cache = PlanCache::<PlanIr>::new_bytes(usize::MAX, plan_ir_heap_bytes);
+  cache.insert(key("p"), literal_plan(512));
+  cache.insert(key("p"), literal_plan(2048));
+  assert_eq!(cache.len(), 1);
+
+  // The byte count must match a cache that only ever held the newest plan.
+  let mut single = PlanCache::<PlanIr>::new_bytes(usize::MAX, plan_ir_heap_bytes);
+  single.insert(key("p"), literal_plan(2048));
+  assert_eq!(cache.size_bytes(), single.size_bytes());
+
+  // Repeating the same insert never accumulates stale charges.
+  for _ in 0..8 {
+    cache.insert(key("p"), literal_plan(128));
+  }
+  let mut smallest = PlanCache::<PlanIr>::new_bytes(usize::MAX, plan_ir_heap_bytes);
+  smallest.insert(key("p"), literal_plan(128));
+  assert_eq!(cache.size_bytes(), smallest.size_bytes());
+  assert!(cache.get(&key("p")).is_some());
+}
+
+#[test]
+fn oversized_literal_plan_respects_byte_budget() {
+  let mut probe = PlanCache::<PlanIr>::new_bytes(usize::MAX, plan_ir_heap_bytes);
+  probe.insert(key("b"), literal_plan(4096));
+  let entry_bytes = probe.size_bytes();
+
+  // A budget of exactly one entry keeps the literal plan resident and trims
+  // back to one entry when a second one arrives.
+  let mut cache = PlanCache::<PlanIr>::new_bytes(entry_bytes, plan_ir_heap_bytes);
+  cache.insert(key("b"), literal_plan(4096));
+  assert_eq!(cache.len(), 1);
+  cache.insert(key("c"), literal_plan(4096));
+  assert_eq!(cache.len(), 1);
+  assert!(cache.get(&key("c")).is_some(), "the newest plan survives");
+  assert!(cache.get(&key("b")).is_none(), "the budget trims the tail");
+}

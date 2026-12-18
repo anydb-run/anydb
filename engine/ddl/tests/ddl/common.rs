@@ -1,0 +1,297 @@
+//! Shared fixtures of the DDL integration tests.
+
+use core::{cell::RefCell, fmt};
+use std::io::Error as IoError;
+
+use anydb_base::{
+  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TableId, TierPolicy,
+  TimeoutBudget,
+};
+use anydb_catalog::{
+  Catalog, ColumnMeta, Error as CatalogError, FIRST_USER_OID, ReplicaIdentity, TableMeta, db_key,
+  schema_key,
+};
+use anydb_ddl::{
+  DdlCall, Error as DdlError, GcAdvance, GcDrain, GcQueue, GcRoute, GcRun, GcTask, table_range,
+};
+use anydb_index::Error as IndexError;
+use anydb_kv::{
+  GcBarrier, GcBound, GcCoordinator, GcPd, GcState, KvError, KvResult, TxnSafePointAdvance,
+};
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_store::{Error as StoreError, SqlTxn, SqlTxnCfg};
+use hio_sync::{AbortSource, AbortToken};
+
+/// Database every fixture table belongs to.
+pub const DB_ID: u64 = 2;
+/// Schema every fixture table belongs to.
+pub const SCHEMA_ID: u64 = 3;
+
+/// Concrete test failure without a dynamic error object.
+#[derive(Debug)]
+pub struct TestError(String);
+
+impl fmt::Display for TestError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(&self.0)
+  }
+}
+
+impl From<&str> for TestError {
+  fn from(value: &str) -> Self {
+    Self(value.to_owned())
+  }
+}
+
+impl From<String> for TestError {
+  fn from(value: String) -> Self {
+    Self(value)
+  }
+}
+
+impl From<DdlError> for TestError {
+  fn from(value: DdlError) -> Self {
+    Self(value.to_string())
+  }
+}
+
+impl From<StoreError> for TestError {
+  fn from(value: StoreError) -> Self {
+    Self(value.to_string())
+  }
+}
+
+impl From<KvError> for TestError {
+  fn from(value: KvError) -> Self {
+    Self(value.to_string())
+  }
+}
+
+impl From<CatalogError> for TestError {
+  fn from(value: CatalogError) -> Self {
+    Self(value.to_string())
+  }
+}
+
+impl From<IndexError> for TestError {
+  fn from(value: IndexError) -> Self {
+    Self(value.to_string())
+  }
+}
+
+impl From<IoError> for TestError {
+  fn from(value: IoError) -> Self {
+    Self(value.to_string())
+  }
+}
+
+/// Failure type shared by the DDL suite.
+pub type TestResult<T = ()> = Result<T, TestError>;
+
+/// Fresh never-aborted token for one test.
+pub fn abort_token() -> AbortToken {
+  AbortSource::new().token()
+}
+
+pub fn call(abort: &AbortToken) -> DdlCall<'_> {
+  DdlCall {
+    budget: TimeoutBudget::empty(),
+    abort,
+  }
+}
+
+pub fn gc_run(lease_held: bool, abort: &AbortToken) -> GcRun<'_> {
+  GcRun {
+    policy: GcAdvance {
+      lease_held,
+      candidate: 0,
+      ttl: 600,
+    },
+    budget: TimeoutBudget::empty(),
+    abort,
+  }
+}
+
+pub fn drain_run(lease_held: bool, abort: &AbortToken) -> GcDrain<'_> {
+  GcDrain {
+    lease_held,
+    budget: TimeoutBudget::empty(),
+    abort,
+  }
+}
+
+/// A finalized SQL task covering its own physical table.
+pub fn table_gc_task(id: u64, phys: i64, drop_ts: u64) -> GcTask {
+  let mut task = GcTask::new(id, 1, 1_000, phys, None, vec![table_range(phys)]);
+  task.drop_ts = drop_ts;
+  task
+}
+
+/// Publish both safe points for a mock keyspace, respecting the transaction bound.
+pub async fn advance_gc(
+  cluster: &MockCluster,
+  coordinator: &GcCoordinator,
+  target: u64,
+  abort: &AbortToken,
+) -> TestResult<GcBound> {
+  let mut bound = coordinator
+    .advance(cluster, target, 600, TimeoutBudget::empty(), Some(abort))
+    .await?;
+  bound.gc_safe_point =
+    cluster.advance_gc_safe_point(coordinator.keyspace().id().get(), bound.txn_safe_point)?;
+  Ok(bound)
+}
+
+/// Drains the queue at `safe_point` as the lease holder with the empty
+/// routing and returns the count of retired tasks.
+pub async fn drained(
+  queue: &mut GcQueue,
+  coordinator: &GcCoordinator,
+  cluster: &MockCluster,
+  kv: &MockTiKvClient,
+  safe_point: GcBound,
+  abort: &AbortToken,
+) -> TestResult<usize> {
+  let destroyed = queue
+    .drain_routed(
+      GcRoute {
+        target_li: &[],
+        pd: cluster,
+      },
+      coordinator,
+      kv,
+      safe_point,
+      drain_run(true, abort),
+    )
+    .await?;
+  Ok(destroyed)
+}
+
+/// Descriptor shared by most fixtures.
+pub fn table_meta(org: u64, table_id: u64, phys: i64, scope: Option<u64>) -> TableMeta {
+  TableMeta {
+    org_id: OrgId::new(org),
+    db_id: DatabaseId::new(DB_ID),
+    schema_id: SchemaId::new(SCHEMA_ID),
+    table_id: TableId::new(table_id),
+    name: "t".into(),
+    pg_oid: FIRST_USER_OID + u32::try_from(table_id).unwrap_or(u32::MAX),
+    phys_table_id: phys,
+    scope_id: scope.map(ScopeId::new),
+    temporary: false,
+    unlogged: false,
+    replica_identity: ReplicaIdentity::Default,
+    relallfrozen: 0,
+    table_version: 1,
+    identity_col: None,
+    column_li: vec![
+      ColumnMeta::new(ColId::new(1), "id", SqlType::Int8),
+      ColumnMeta::new(ColId::new(2), "name", SqlType::Text),
+    ],
+    constraint_li: Vec::new(),
+    foreign_key_li: Vec::new(),
+    index_li: Vec::new(),
+    tier_policy: TierPolicy::HOT_ONLY,
+    rls: false,
+    force_rls: false,
+    owner: RoleId::new(1),
+  }
+}
+
+/// One row with an `alpha` name.
+pub fn row_a() -> Vec<(ColId, OwnedDatum)> {
+  row_n(1, "alpha")
+}
+
+/// One row with the requested handle and name.
+pub fn row_n(handle: i64, name: &'static str) -> Vec<(ColId, OwnedDatum)> {
+  vec![
+    (ColId::new(1), OwnedDatum::Int8(handle)),
+    (ColId::new(2), OwnedDatum::Text(name.into())),
+  ]
+}
+
+/// Starts one mock transaction.
+pub async fn begin(cluster: &MockCluster) -> TestResult<SqlTxn<MockTiKvClient>> {
+  Ok(SqlTxn::begin(backend(cluster)?, SqlTxnCfg::new()).await?)
+}
+
+/// Builds one mock storage client.
+pub fn backend(cluster: &MockCluster) -> TestResult<MockTiKvClient> {
+  Ok(MockTiKvClient::new(
+    cluster.clone(),
+    cluster.codec("anydb")?,
+  ))
+}
+
+/// Publishes the parent database and schema rows of one org.
+///
+/// The executor locks both rows when it creates a table, so every fixture must
+/// make them visible first.
+pub async fn seed_parent(cluster: &MockCluster, org: u64) -> TestResult {
+  let catalog = Catalog::new(backend(cluster)?)?;
+  let budget = TimeoutBudget::empty();
+  catalog.put_raw(&db_key(org, DB_ID), b"db", budget).await?;
+  catalog
+    .put_raw(&schema_key(org, DB_ID, SCHEMA_ID), b"schema", budget)
+    .await?;
+  Ok(())
+}
+
+/// GC control plane that records every barrier install and removal.
+pub struct RecordingPd<'a> {
+  inner: &'a MockCluster,
+  pub set_li: RefCell<Vec<String>>,
+  pub del_li: RefCell<Vec<String>>,
+}
+
+impl<'a> RecordingPd<'a> {
+  pub fn new(inner: &'a MockCluster) -> Self {
+    Self {
+      inner,
+      set_li: RefCell::new(Vec::new()),
+      del_li: RefCell::new(Vec::new()),
+    }
+  }
+
+  pub fn armed(&self) -> bool {
+    !self.set_li.borrow().is_empty()
+  }
+
+  pub fn released(&self) -> bool {
+    !self.del_li.borrow().is_empty()
+  }
+}
+
+impl GcPd for RecordingPd<'_> {
+  async fn get_gc_state(&self, keyspace_id: u32) -> KvResult<GcState> {
+    self.inner.get_gc_state(keyspace_id).await
+  }
+
+  async fn advance_txn_safe_point(
+    &self,
+    keyspace_id: u32,
+    target: u64,
+  ) -> KvResult<TxnSafePointAdvance> {
+    self.inner.advance_txn_safe_point(keyspace_id, target).await
+  }
+
+  async fn set_gc_barrier(
+    &self,
+    keyspace_id: u32,
+    barrier_id: &str,
+    barrier_ts: u64,
+    ttl_second: i64,
+  ) -> KvResult<GcBarrier> {
+    self.set_li.borrow_mut().push(barrier_id.to_owned());
+    self
+      .inner
+      .set_gc_barrier(keyspace_id, barrier_id, barrier_ts, ttl_second)
+      .await
+  }
+
+  async fn delete_gc_barrier(&self, keyspace_id: u32, barrier_id: &str) -> KvResult<()> {
+    self.del_li.borrow_mut().push(barrier_id.to_owned());
+    self.inner.delete_gc_barrier(keyspace_id, barrier_id).await
+  }
+}

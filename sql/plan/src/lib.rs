@@ -1,0 +1,55 @@
+//! Dialect-generic SQL binder and TiKV 9 cost-based optimizer.
+//!
+//! [`IrBinder<D>`] lowers [`anydb_sql_ir::IrStmt`] into the flat plan IR and
+//! resolves names through the four-level namespace
+//! (`OrgId -> DatabaseId -> SchemaId -> TableId`), applying `D::fold_ident`,
+//! the dialect namespace model and its default null ordering. The PostgreSQL
+//! AST binder lives in `anydb_pg_binder`. The optimizer prunes key ranges,
+//! clamps them inside the Mode A scope, and splits a logical pipeline into a
+//! TiKV coprocessor DAG plus the operators that must stay on the coordinator.
+
+pub mod catalog;
+mod context;
+mod error;
+pub mod ir;
+mod ir_binder;
+pub mod opt;
+pub mod plan_cache;
+pub mod rls;
+
+pub use catalog::{
+  CatalogSnapshotView, CatalogView, DefaultValue, ForeignKey, NoStatsCatalog, OFFLINE_DB_ID,
+  OFFLINE_DB_NAME, OFFLINE_ORG_ID, PUBLIC_SCHEMA, PolicyMeta, SchemaMeta, SchemaSnapshot,
+  SchemaSnapshotContent, SequenceMeta, StatsCatalog, StatsCatalogSpi, SysCatalogProvider,
+  TableSnapshot, ViewColumn, ViewMeta, column_hint, numeric_bounds, resolve_role_member,
+};
+pub use context::{BindContext, RoleContext};
+pub use error::{
+  ConstraintNotFoundError, Error, InsufficientPrivilegeError, Result, TypeMismatchError,
+  UndefinedFunctionError,
+};
+pub use ir::{
+  AggFunc, AggItem, AggregateNode, Assignment, BoundValue, ConflictAction, CopyNode, DdlKind,
+  DdlNode, DeferredAutoIdCol, DeleteNode, DmlSequencePlan, ExplainNode, ExprTy, FkScan,
+  FrameBoundKind, HierarchyPath, HierarchyPlan, IndexMergeBranch, IndexMergePlan, IndexScanNode,
+  InsertNode, JoinNode, LockSpec, MergeActionPlan, MergeNode, MergeWhenPlan, Name, OnConflictPlan,
+  OuterRef, OutputCol, ParamInfo, PlanId, PlanIr, PlanNode, PlanRef, ProjectItem, ReturningOldNew,
+  ScanNode, ScanRoute, SequenceCall, SequenceCallKind, SequencePlan, Slot, SortKey, SourceRef,
+  StmtKind, SubqueryKind, SubqueryRef, SysViewScanNode, SystemColumn, TableFunc, TableFuncNode,
+  UpdateNode, ValuesNode, ViewScanNode, WindowFrame, WindowFunc, WindowItem, WindowNode,
+};
+pub use ir_binder::{
+  IrBinder, shared,
+  shared::{
+    agg_result_type, common_numeric_type, common_type, conflict_constraint, window_func,
+    window_result_type,
+  },
+};
+pub use plan_cache::{
+  NormalizedSql, PlanCache, PlanKey, PlanKeyRef, PlanScope, PlanScopeRef, SharedPlanCache,
+  normalize_sql, shared_plan_cache,
+};
+pub use rls::{
+  PolicyRequest, PolicySelection, PolicySet, PolicyState, SecurityMode, evaluate_policy,
+  policy_applies, select_check_policy, select_policy, select_using_policy,
+};

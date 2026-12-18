@@ -1,0 +1,402 @@
+//! Factoring deterministic conjuncts shared by every branch of an `OR`.
+//!
+//! Predicates such as `(a AND b) OR (a AND c)` are equivalent to
+//! `a AND (b OR c)`. Pulling `a` out exposes join equalities that were buried
+//! inside disjuncts, allowing predicate pushdown and join reordering to use
+//! them for hash joins instead of falling back to a cross product.
+
+use core::ops::Range;
+
+use anydb_base::SqlType;
+use anydb_expr::{BinaryOp, ExprId, ExprNode, UnaryOp};
+
+use crate::{
+  Result,
+  ir::{ExprTy, PlanId, PlanIr, PlanNode, PlanRef, Slot},
+  opt::{reorder::is_lossless_cast, splitter::conjunct_li},
+};
+
+const BOOL_TY: ExprTy = ExprTy {
+  sql_type: SqlType::Bool,
+  nullable: true,
+};
+
+const MAX_EXPR_DEPTH: u32 = 128;
+
+/// Factors common deterministic conjuncts out of disjunctions in every
+/// predicate owned by the plan nodes. Returns whether any expression changed.
+pub fn factor_or_predicates(plan: &mut PlanIr) -> bool {
+  let mut changed = false;
+  for index in 0..plan.node_li.len() {
+    let node_id = PlanId(index as u32);
+    let pred_opt = match plan.node(node_id) {
+      Some(PlanNode::Filter { pred, .. }) => Some(*pred),
+      Some(PlanNode::Scan(scan)) => scan.filter,
+      Some(PlanNode::IndexScan(scan)) => scan.filter,
+      Some(PlanNode::Join(join)) => join.on,
+      Some(PlanNode::Aggregate(agg)) => agg.having,
+      Some(PlanNode::Window(window)) => window.qualify,
+      _ => None,
+    };
+    let Some(pred) = pred_opt else {
+      continue;
+    };
+    let Ok(rewritten) = rewrite_expr(plan, pred, &mut changed) else {
+      continue;
+    };
+    if rewritten == pred {
+      continue;
+    }
+    match plan.node_mut(node_id) {
+      Some(PlanNode::Filter { pred, .. }) => *pred = rewritten,
+      Some(PlanNode::Scan(scan)) => scan.filter = Some(rewritten),
+      Some(PlanNode::IndexScan(scan)) => scan.filter = Some(rewritten),
+      Some(PlanNode::Join(join)) => join.on = Some(rewritten),
+      Some(PlanNode::Aggregate(agg)) => agg.having = Some(rewritten),
+      Some(PlanNode::Window(window)) => window.qualify = Some(rewritten),
+      _ => {}
+    }
+  }
+  changed
+}
+
+/// Rewrites a boolean predicate, descending through conjunctions and
+/// factoring every disjunction with shared deterministic conjuncts.
+fn rewrite_expr(plan: &mut PlanIr, id: ExprId, changed: &mut bool) -> Result<ExprId> {
+  let Some(node) = plan.expr_ir().node(id).cloned() else {
+    return Ok(id);
+  };
+  match node {
+    ExprNode::And(left, right) => {
+      let new_left = rewrite_expr(plan, left, changed)?;
+      let new_right = rewrite_expr(plan, right, changed)?;
+      if new_left == left && new_right == right {
+        Ok(id)
+      } else {
+        *changed = true;
+        plan.push_expr(ExprNode::And(new_left, new_right), BOOL_TY)
+      }
+    }
+    ExprNode::Or(..) => {
+      let (factored, did_change) = factor_or_tree(plan, id)?;
+      if !did_change {
+        return Ok(id);
+      }
+      *changed = true;
+      rewrite_expr(plan, factored, changed)
+    }
+    _ => Ok(id),
+  }
+}
+
+/// Flattens an `OR` tree, intersects its branch conjuncts, and rewrites the
+/// shared part outside a smaller disjunction.
+fn factor_or_tree(plan: &mut PlanIr, root: ExprId) -> Result<(ExprId, bool)> {
+  let (common, remaining) = {
+    let plan_ref = plan.as_ref();
+    let branch_li = flatten_or(&plan_ref, root);
+    if branch_li.len() < 2 {
+      return Ok((root, false));
+    }
+    let conj_li: Vec<Vec<ExprId>> = branch_li
+      .iter()
+      .map(|&branch| conjunct_li(&plan_ref, branch))
+      .collect();
+    let first = &conj_li[0];
+    let mut common = Vec::new();
+    for &candidate in first {
+      if !is_factor_candidate(&plan_ref, candidate)
+        || common
+          .iter()
+          .any(|&existing| expr_equal(&plan_ref, existing, candidate, 0))
+      {
+        continue;
+      }
+      if conj_li[1..].iter().all(|branch| {
+        branch
+          .iter()
+          .any(|&term| expr_equal(&plan_ref, candidate, term, 0))
+      }) {
+        common.push(candidate);
+      }
+    }
+    if common.is_empty() {
+      return Ok((root, false));
+    }
+    let remaining: Vec<Vec<ExprId>> = conj_li
+      .iter()
+      .map(|branch| {
+        branch
+          .iter()
+          .copied()
+          .filter(|&term| {
+            !common
+              .iter()
+              .any(|&shared| expr_equal(&plan_ref, shared, term, 0))
+          })
+          .collect()
+      })
+      .collect();
+    (common, remaining)
+  };
+  let Some(common_expr) = and_li(plan, &common)? else {
+    return Ok((root, false));
+  };
+  if remaining.iter().any(Vec::is_empty) {
+    return Ok((common_expr, true));
+  }
+  let mut rest_or = None;
+  for branch in &remaining {
+    let Some(branch_expr) = and_li(plan, branch)? else {
+      continue;
+    };
+    rest_or = Some(match rest_or {
+      None => branch_expr,
+      Some(prev) => plan.push_expr(ExprNode::Or(prev, branch_expr), BOOL_TY)?,
+    });
+  }
+  let Some(rest_or) = rest_or else {
+    return Ok((common_expr, true));
+  };
+  let rewritten = plan.push_expr(ExprNode::And(common_expr, rest_or), BOOL_TY)?;
+  Ok((rewritten, true))
+}
+
+fn flatten_or(plan: &PlanRef<'_>, root: ExprId) -> Vec<ExprId> {
+  let mut out = Vec::new();
+  let mut stack = vec![root];
+  while let Some(id) = stack.pop() {
+    match plan.expr.node(id) {
+      Some(ExprNode::Or(left, right)) => {
+        stack.push(*right);
+        stack.push(*left);
+      }
+      Some(_) => out.push(id),
+      None => {}
+    }
+  }
+  out.reverse();
+  out
+}
+
+fn and_li(plan: &mut PlanIr, li: &[ExprId]) -> Result<Option<ExprId>> {
+  let [first, rest @ ..] = li else {
+    return Ok(None);
+  };
+  let mut acc = *first;
+  for &term in rest {
+    acc = plan.push_expr(ExprNode::And(acc, term), BOOL_TY)?;
+  }
+  Ok(Some(acc))
+}
+
+/// Only deterministic, non-throwing, side-effect-free expression subtrees are
+/// factored, so volatile calls, subqueries and error-prone expressions keep
+/// their original evaluation positions.
+fn is_factor_candidate(plan: &PlanRef<'_>, id: ExprId) -> bool {
+  is_safe_expr(plan, id, 0)
+}
+
+fn is_safe_expr(plan: &PlanRef<'_>, id: ExprId, depth: u32) -> bool {
+  if depth >= MAX_EXPR_DEPTH || plan.is_set_returning(id) {
+    return false;
+  }
+  let Some(node) = plan.expr.node(id) else {
+    return false;
+  };
+  let child_safe = |child| is_safe_expr(plan, child, depth + 1);
+  match node {
+    ExprNode::Null
+    | ExprNode::Bool(_)
+    | ExprNode::Int1(_)
+    | ExprNode::Uint1(_)
+    | ExprNode::Int2(_)
+    | ExprNode::Uint2(_)
+    | ExprNode::Int4(_)
+    | ExprNode::Uint4(_)
+    | ExprNode::Int8(_)
+    | ExprNode::Uint8(_)
+    | ExprNode::Int128(_)
+    | ExprNode::Uint128(_)
+    | ExprNode::Float4(_)
+    | ExprNode::Float8(_)
+    | ExprNode::Text(_)
+    | ExprNode::Bytea(_)
+    | ExprNode::Uuid(_)
+    | ExprNode::Column(_) => true,
+    ExprNode::Param(slot) => matches!(
+      plan.slot_li.get(*slot as usize),
+      Some(
+        Slot::Literal(_)
+          | Slot::Param(_)
+          | Slot::OuterRef(_)
+          | Slot::Aggregate(_)
+          | Slot::Window(_)
+      )
+    ),
+    ExprNode::Unary { op, arg } => {
+      matches!(
+        op,
+        UnaryOp::Not
+          | UnaryOp::IsNull
+          | UnaryOp::IsNotNull
+          | UnaryOp::IsTrue
+          | UnaryOp::IsFalse
+          | UnaryOp::IsUnknown
+          | UnaryOp::BitNot
+      ) && child_safe(*arg)
+    }
+    ExprNode::Binary { op, left, right } => {
+      matches!(
+        op,
+        BinaryOp::Eq
+          | BinaryOp::Ne
+          | BinaryOp::Lt
+          | BinaryOp::Le
+          | BinaryOp::Gt
+          | BinaryOp::Ge
+          | BinaryOp::Like
+          | BinaryOp::LikeInsensitive
+          | BinaryOp::BitAnd
+          | BinaryOp::BitOr
+          | BinaryOp::BitXor
+      ) && child_safe(*left)
+        && child_safe(*right)
+    }
+    ExprNode::And(left, right) | ExprNode::Or(left, right) => {
+      child_safe(*left) && child_safe(*right)
+    }
+    ExprNode::Not(arg) => child_safe(*arg),
+    ExprNode::IsDistinct { left, right, .. } => child_safe(*left) && child_safe(*right),
+    ExprNode::Cast { arg, to, type_mod } => {
+      *type_mod < 0 && is_safe_cast(plan.expr_ty(*arg).sql_type, *to) && child_safe(*arg)
+    }
+    ExprNode::Case { .. }
+    | ExprNode::Coalesce(_)
+    | ExprNode::NullIf(..)
+    | ExprNode::FuncCall { .. }
+    | ExprNode::SqlUdf(_) => false,
+  }
+}
+
+/// Structural equality over plan expressions. Column slots are compared by
+/// position and parameter slots by identity; bound literal slots are compared
+/// by value because the binder allocates a fresh slot per occurrence.
+fn expr_equal(plan: &PlanRef<'_>, left: ExprId, right: ExprId, depth: u32) -> bool {
+  if left == right {
+    return true;
+  }
+  if depth >= MAX_EXPR_DEPTH {
+    return false;
+  }
+  let (Some(ln), Some(rn)) = (plan.expr.node(left), plan.expr.node(right)) else {
+    return false;
+  };
+  match (ln, rn) {
+    (ExprNode::Unary { op: lo, arg: la }, ExprNode::Unary { op: ro, arg: ra }) => {
+      lo == ro && expr_equal(plan, *la, *ra, depth + 1)
+    }
+    (
+      ExprNode::Binary {
+        op: lo,
+        left: ll,
+        right: lr,
+      },
+      ExprNode::Binary {
+        op: ro,
+        left: rl,
+        right: rr,
+      },
+    ) => lo == ro && expr_equal(plan, *ll, *rl, depth + 1) && expr_equal(plan, *lr, *rr, depth + 1),
+    (ExprNode::And(ll, lr), ExprNode::And(rl, rr))
+    | (ExprNode::Or(ll, lr), ExprNode::Or(rl, rr)) => {
+      expr_equal(plan, *ll, *rl, depth + 1) && expr_equal(plan, *lr, *rr, depth + 1)
+    }
+    (ExprNode::Not(la), ExprNode::Not(ra)) => expr_equal(plan, *la, *ra, depth + 1),
+    (
+      ExprNode::IsDistinct {
+        left: ll,
+        right: lr,
+        negated: ln,
+      },
+      ExprNode::IsDistinct {
+        left: rl,
+        right: rr,
+        negated: rn,
+      },
+    ) => ln == rn && expr_equal(plan, *ll, *rl, depth + 1) && expr_equal(plan, *lr, *rr, depth + 1),
+    (
+      ExprNode::Case {
+        when_li: lw,
+        default: ld,
+      },
+      ExprNode::Case {
+        when_li: rw,
+        default: rd,
+      },
+    ) => arg_equal(plan, lw, rw, depth + 1) && expr_equal(plan, *ld, *rd, depth + 1),
+    (ExprNode::Coalesce(lr), ExprNode::Coalesce(rr)) => arg_equal(plan, lr, rr, depth + 1),
+    (ExprNode::NullIf(ll, lr), ExprNode::NullIf(rl, rr)) => {
+      expr_equal(plan, *ll, *rl, depth + 1) && expr_equal(plan, *lr, *rr, depth + 1)
+    }
+    (
+      ExprNode::Cast {
+        arg: la,
+        to: lt,
+        type_mod: lm,
+      },
+      ExprNode::Cast {
+        arg: ra,
+        to: rt,
+        type_mod: rm,
+      },
+    ) => lm == rm && lt == rt && expr_equal(plan, *la, *ra, depth + 1),
+    (ExprNode::Param(ls), ExprNode::Param(rs)) => param_equal(plan, *ls, *rs),
+    (ExprNode::FuncCall { id: lf, arg_li: la }, ExprNode::FuncCall { id: rf, arg_li: ra }) => {
+      lf == rf && arg_equal(plan, la, ra, depth + 1)
+    }
+    _ => ln == rn,
+  }
+}
+
+fn arg_equal(plan: &PlanRef<'_>, left: &Range<u32>, right: &Range<u32>, depth: u32) -> bool {
+  let (Some(la), Some(ra)) = (
+    plan.expr.arg_slice(left.clone()),
+    plan.expr.arg_slice(right.clone()),
+  ) else {
+    return left == right;
+  };
+  la.len() == ra.len()
+    && la
+      .iter()
+      .zip(ra)
+      .all(|(&l, &r)| expr_equal(plan, l, r, depth))
+}
+
+/// Compares parameter slots by identity, except bound literals that the binder
+/// allocates afresh for every occurrence and that must match by value.
+fn param_equal(plan: &PlanRef<'_>, left: u32, right: u32) -> bool {
+  if left == right {
+    return true;
+  }
+  matches!(
+    (
+      plan.slot_li.get(left as usize),
+      plan.slot_li.get(right as usize)
+    ),
+    (Some(Slot::Literal(l)), Some(Slot::Literal(r))) if l == r
+  )
+}
+
+/// Widening casts and character-family conversions are deterministic and do
+/// not raise runtime errors; numeric and temporal conversions may throw.
+fn is_safe_cast(from: SqlType, to: SqlType) -> bool {
+  is_lossless_cast(from, to) || (is_char_family(from) && is_char_family(to))
+}
+
+const fn is_char_family(ty: SqlType) -> bool {
+  matches!(
+    ty,
+    SqlType::Text | SqlType::Varchar | SqlType::Char | SqlType::Bpchar | SqlType::Name
+  )
+}

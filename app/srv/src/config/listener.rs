@@ -1,0 +1,189 @@
+//! Protocol engine listener resolution and validation.
+
+use std::net::SocketAddr;
+
+use anydb::AnyDbConfig;
+use anydb_base::EngineKind;
+use anydb_net::TlsMode;
+use clap_args::clap::ArgMatches;
+
+use super::{
+  EngineCfg, EngineFileCfg, FileCfg, ValkeyFileCfg,
+  cli::{parse_addr, parse_bool, text},
+};
+use crate::error::{Error, Result};
+
+/// Returns the listener configuration of `kind`.
+#[must_use]
+pub fn engine_cfg_of(engine_li: &[EngineCfg], kind: EngineKind) -> Option<&EngineCfg> {
+  engine_li.iter().find(|cfg| cfg.kind == kind)
+}
+
+/// Resolves every protocol engine listener with CLI > file section > default.
+///
+/// Every listener is resolved from its engine-scoped flag and section only, so
+/// a `.nt` file can never override the command line through a legacy alias.
+pub(super) fn build_engine_li(matches: &ArgMatches, file: &FileCfg) -> Result<Vec<EngineCfg>> {
+  let mut engine_li = Vec::with_capacity(EngineKind::ALL.len());
+  for kind in EngineKind::ALL {
+    let section = engine_section(file, kind);
+    let arg = engine_arg_name(kind);
+    let enabled = match text(matches, arg.enabled) {
+      Some(raw) => parse_bool(&raw, arg.enabled)?,
+      // Oracle has no wire server yet, so an unset section stays off; an
+      // explicit `enabled: true` still binds the refusing placeholder.
+      None => section
+        .and_then(|cfg| cfg.enabled)
+        .unwrap_or(kind != EngineKind::Oracle),
+    };
+    let plain_raw = text(matches, arg.plain_listen)
+      .or_else(|| section.and_then(|cfg| cfg.plain_listen).map(str::to_owned))
+      .unwrap_or_else(|| format!("127.0.0.1:{}", kind.default_port()));
+    let plain_listen = parse_addr(plain_raw, arg.plain_listen)?;
+    let tls_raw = text(matches, arg.tls_listen)
+      .or_else(|| section.and_then(|cfg| cfg.tls_listen).map(str::to_owned));
+    let tls_listen = match tls_raw {
+      Some(raw) => Some(parse_addr(raw, arg.tls_listen)?),
+      None => None,
+    };
+    engine_li.push(EngineCfg {
+      kind,
+      enabled,
+      plain_listen,
+      tls_listen,
+    });
+  }
+  Ok(engine_li)
+}
+
+/// Engine-scoped command-line argument names of one protocol engine.
+struct EngineArg {
+  /// `--<engine>-enabled`.
+  enabled: &'static str,
+  /// `--<engine>-plain-listen`.
+  plain_listen: &'static str,
+  /// `--<engine>-tls-listen`.
+  tls_listen: &'static str,
+}
+
+/// Returns the engine-scoped argument names without building them at runtime.
+const fn engine_arg_name(kind: EngineKind) -> EngineArg {
+  match kind {
+    EngineKind::Pg => EngineArg {
+      enabled: "pg-enabled",
+      plain_listen: "pg-plain-listen",
+      tls_listen: "pg-tls-listen",
+    },
+    EngineKind::MariaDb => EngineArg {
+      enabled: "mariadb-enabled",
+      plain_listen: "mariadb-plain-listen",
+      tls_listen: "mariadb-tls-listen",
+    },
+    EngineKind::Oracle => EngineArg {
+      enabled: "oracle-enabled",
+      plain_listen: "oracle-plain-listen",
+      tls_listen: "oracle-tls-listen",
+    },
+    EngineKind::Valkey => EngineArg {
+      enabled: "valkey-enabled",
+      plain_listen: "valkey-plain-listen",
+      tls_listen: "valkey-tls-listen",
+    },
+  }
+}
+
+/// Rejects TLS listeners without material and duplicate listener ports.
+pub(super) fn validate_listener_li(
+  engine_li: &[EngineCfg],
+  admin_listen: SocketAddr,
+  engine: &AnyDbConfig,
+) -> Result<()> {
+  if engine.tls_mode == TlsMode::Require && (engine.tls_cert.is_none() || engine.tls_key.is_none())
+  {
+    return Err(Error::Invalid(String::from(
+      "tls_mode require needs tls_cert and tls_key",
+    )));
+  }
+  let tls_listener = engine_li
+    .iter()
+    .any(|cfg| cfg.enabled && cfg.tls_listen.is_some());
+  if tls_listener {
+    if engine.tls_cert.is_none() || engine.tls_key.is_none() {
+      return Err(Error::Invalid(String::from(
+        "tls_listen requires tls_cert and tls_key",
+      )));
+    }
+    if engine.tls_mode == TlsMode::Disabled {
+      return Err(Error::Invalid(String::from(
+        "tls_listen requires tls_mode allow or require",
+      )));
+    }
+  }
+  let mut port_li: Vec<(u16, &'static str)> = Vec::with_capacity(engine_li.len() * 2 + 1);
+  for cfg in engine_li.iter().filter(|cfg| cfg.enabled) {
+    for (name, addr) in [("plain", Some(cfg.plain_listen)), ("tls", cfg.tls_listen)] {
+      let Some(addr) = addr else {
+        continue;
+      };
+      if addr.port() == 0 {
+        continue;
+      }
+      if port_li.iter().any(|(port, _)| *port == addr.port()) {
+        return Err(Error::Invalid(format!(
+          "{} {} listener port {} conflicts with another listener",
+          cfg.kind.as_str(),
+          name,
+          addr.port()
+        )));
+      }
+      port_li.push((addr.port(), name));
+    }
+  }
+  if admin_listen.port() != 0 && port_li.iter().any(|(port, _)| *port == admin_listen.port()) {
+    return Err(Error::Invalid(format!(
+      "admin listener port {} conflicts with an engine listener",
+      admin_listen.port()
+    )));
+  }
+  Ok(())
+}
+
+/// Borrowed listener keys shared by every engine section.
+#[derive(Clone, Copy)]
+struct EngineSection<'a> {
+  /// Whether the listener is enabled.
+  enabled: Option<bool>,
+  /// Plaintext listener address.
+  plain_listen: Option<&'a str>,
+  /// Dedicated TLS listener address.
+  tls_listen: Option<&'a str>,
+}
+
+impl<'a> From<&'a EngineFileCfg> for EngineSection<'a> {
+  fn from(cfg: &'a EngineFileCfg) -> Self {
+    Self {
+      enabled: cfg.enabled,
+      plain_listen: cfg.plain_listen.as_deref(),
+      tls_listen: cfg.tls_listen.as_deref(),
+    }
+  }
+}
+
+impl<'a> From<&'a ValkeyFileCfg> for EngineSection<'a> {
+  fn from(cfg: &'a ValkeyFileCfg) -> Self {
+    Self {
+      enabled: cfg.enabled,
+      plain_listen: cfg.plain_listen.as_deref(),
+      tls_listen: cfg.tls_listen.as_deref(),
+    }
+  }
+}
+
+fn engine_section(file: &FileCfg, kind: EngineKind) -> Option<EngineSection<'_>> {
+  match kind {
+    EngineKind::Pg => file.pg.as_ref().map(EngineSection::from),
+    EngineKind::MariaDb => file.mariadb.as_ref().map(EngineSection::from),
+    EngineKind::Oracle => file.oracle.as_ref().map(EngineSection::from),
+    EngineKind::Valkey => file.valkey.as_ref().map(EngineSection::from),
+  }
+}

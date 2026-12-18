@@ -1,0 +1,78 @@
+[package]
+name = "anydb"
+description = "Embedded anydb engine API and per-core runtime assembly"
+keywords = ["database", "postgresql", "tikv", "embedded", "thread-per-core"]
+categories = ["database", "asynchronous"]
+version = "0.1.1"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["builtin_all", "pg_abi"]
+all = ["builtin_all", "pg_abi"]
+builtin_all = [
+  "pg_trgm",
+  "pgcrypto",
+  "uuid_ossp",
+  "citext",
+  "unaccent",
+  "fuzzystrmatch",
+  "pgvector",
+  "hstore",
+  "pgext"
+]
+pg_abi = ["anydb_pg_engine/pg_abi"]
+pg_trgm = ["anydb_pg_engine/pg_trgm"]
+pgcrypto = ["anydb_pg_engine/pgcrypto"]
+uuid_ossp = ["anydb_pg_engine/uuid_ossp"]
+citext = ["anydb_pg_engine/citext"]
+unaccent = ["anydb_pg_engine/unaccent"]
+fuzzystrmatch = ["anydb_pg_engine/fuzzystrmatch"]
+pgvector = ["anydb_pg_engine/pgvector"]
+hstore = ["anydb_pg_engine/hstore"]
+pgext = ["anydb_pg_engine/pgext"]
+
+[dependencies]
+anydb_base.workspace = true
+anydb_kv.workspace = true
+anydb_engine_spi = { workspace = true, features = ["server"] }
+anydb_runtime.workspace = true
+anydb_pg_engine = { workspace = true, default-features = false }
+
+[dev-dependencies]
+anydb_autoid.workspace = true
+anydb_catalog.workspace = true
+anydb_cdc.workspace = true
+anydb_ddl.workspace = true
+anydb_kv_mock.workspace = true
+anydb_runtime_mock.workspace = true
+anydb_kv_proto.workspace = true
+anydb_net.workspace = true
+anydb_org.workspace = true
+hio = { workspace = true, features = ["mock", "net", "tcp", "sync"] }
+
+# The configuration surface is protocol-agnostic, so this suite builds under
+# every feature combination.
+[[test]]
+name = "config_test"
+path = "tests/config_test.rs"
+
+# Protocol-neutral cluster runtime: no PostgreSQL (or any engine) feature is
+# required, so the same suite must build under valkey and pg.
+[[test]]
+name = "core_cluster_runtime_test"
+path = "tests/core_cluster_runtime_test.rs"
+
+[[test]]
+name = "engine_module_test"
+path = "tests/engine_module_test.rs"
+
+[[test]]
+name = "static_generic_test"
+path = "tests/static_generic_test.rs"

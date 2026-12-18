@@ -1,0 +1,1369 @@
+use anydb_expr::FuncId;
+
+use super::*;
+use crate::aggregate::feed_group_row_opt;
+
+async fn encode_inner_key_into<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  key_li: &[ScalarExpr],
+  row: &[OwnedDatum],
+  out: &mut Vec<u8>,
+  ctx: &mut ExecContext<D, P, B>,
+) -> Result<bool> {
+  out.clear();
+  for key in key_li {
+    let value = eval_row_async(ctx, |ctx| key.eval_in(row, ctx)).await?;
+    if value.is_null() {
+      return Ok(false);
+    }
+    append_canonical_key(&value, out);
+  }
+  Ok(true)
+}
+
+pub(super) async fn encode_outer_key_into<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  key_li: &[OuterKeyExpr],
+  row: &[OwnedDatum],
+  out: &mut Vec<u8>,
+  ctx: &mut ExecContext<D, P, B>,
+) -> Result<bool> {
+  out.clear();
+  for key in key_li {
+    match key {
+      OuterKeyExpr::Col(idx) => {
+        let value = row.get(*idx).unwrap_or(&OwnedDatum::Null);
+        if value.is_null() {
+          return Ok(false);
+        }
+        append_canonical_key(value, out);
+      }
+      OuterKeyExpr::Expr(expr) => {
+        let value = eval_row_async(ctx, |ctx| expr.eval_in(row, ctx)).await?;
+        if value.is_null() {
+          return Ok(false);
+        }
+        append_canonical_key(&value, out);
+      }
+    }
+  }
+  Ok(true)
+}
+
+/// Maximum expression nesting inspected for host-retryable calls.
+const KEY_EXPR_DEPTH_LIMIT: usize = 512;
+
+/// Whether an expression node subtree contains a host-backed call that may
+/// return `AdvisoryLockWait` or `SequenceRefill` and therefore requires the
+/// replay-capable async evaluation path.
+fn expr_node_may_signal(plan: &PlanRef<'_>, id: ExprId, depth: usize) -> bool {
+  if depth > KEY_EXPR_DEPTH_LIMIT {
+    return false;
+  }
+  let Some(node) = plan.expr.node(id) else {
+    return false;
+  };
+  if matches!(node, ExprNode::FuncCall { id, .. } if id.is_sys_func()) {
+    return true;
+  }
+  let next = depth.saturating_add(1);
+  match node {
+    ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg) => {
+      expr_node_may_signal(plan, *arg, next)
+    }
+    ExprNode::Binary { left, right, .. }
+    | ExprNode::And(left, right)
+    | ExprNode::Or(left, right)
+    | ExprNode::IsDistinct { left, right, .. }
+    | ExprNode::NullIf(left, right) => {
+      expr_node_may_signal(plan, *left, next) || expr_node_may_signal(plan, *right, next)
+    }
+    ExprNode::Case { when_li, default } => {
+      plan.expr.arg_slice(when_li.clone()).is_some_and(|arg_li| {
+        arg_li
+          .iter()
+          .any(|child| expr_node_may_signal(plan, *child, next))
+      }) || expr_node_may_signal(plan, *default, next)
+    }
+    ExprNode::Coalesce(range) | ExprNode::FuncCall { arg_li: range, .. } => {
+      plan.expr.arg_slice(range.clone()).is_some_and(|arg_li| {
+        arg_li
+          .iter()
+          .any(|child| expr_node_may_signal(plan, *child, next))
+      })
+    }
+    _ => false,
+  }
+}
+
+/// Whether evaluating `expr` may return a cooperative wait signal.
+pub(super) fn scalar_expr_may_signal(expr: &ScalarExpr) -> bool {
+  match expr {
+    ScalarExpr::Bound(bound) => {
+      let plan_ref = PlanIr::as_ref(&bound.plan);
+      expr_node_may_signal(&plan_ref, bound.expr, 0)
+    }
+    ScalarExpr::ColOffset { inner, .. } | ScalarExpr::Unnest(inner) => {
+      scalar_expr_may_signal(inner)
+    }
+    ScalarExpr::LaneBound(lane) => scalar_expr_may_signal(&lane.inner),
+    ScalarExpr::Const(_) | ScalarExpr::Col(_) => false,
+  }
+}
+
+/// Whether evaluating `pred` may return a cooperative wait signal.
+pub(super) fn predicate_may_signal(pred: &Predicate) -> bool {
+  match pred {
+    Predicate::Always(_) => false,
+    Predicate::IsNull(expr) | Predicate::IsNotNull(expr) | Predicate::Bound(expr) => {
+      scalar_expr_may_signal(expr)
+    }
+    Predicate::Eq(left, right)
+    | Predicate::Ne(left, right)
+    | Predicate::Lt(left, right)
+    | Predicate::Le(left, right)
+    | Predicate::Gt(left, right)
+    | Predicate::Ge(left, right) => scalar_expr_may_signal(left) || scalar_expr_may_signal(right),
+    Predicate::In { expr, value_li, .. } => {
+      scalar_expr_may_signal(expr) || value_li.iter().any(scalar_expr_may_signal)
+    }
+    Predicate::And(li) | Predicate::Or(li) => li.iter().any(predicate_may_signal),
+    Predicate::Not(inner) => predicate_may_signal(inner),
+  }
+}
+
+/// Appends one length-prefixed canonical key segment straight into the
+/// reusable key buffer, avoiding the intermediate scratch buffer.
+#[inline]
+fn append_scalar_key_datum(value: Datum<'_>, out: &mut ScalarAggKey) {
+  let len_pos = out.len();
+  out.extend_from_slice(&0_u32.to_le_bytes());
+  let payload_start = out.len();
+  if exact_encode_datum_into(value, out).is_none() {
+    out.truncate(payload_start);
+  }
+  let raw_len = (out.len() - payload_start) as u32;
+  out[len_pos..payload_start].copy_from_slice(&raw_len.to_le_bytes());
+  out.push(u8::from(value.is_null()));
+}
+
+/// Appends one owning key segment.
+#[inline]
+fn append_scalar_key(value: &OwnedDatum, out: &mut ScalarAggKey) {
+  append_scalar_key_datum(value.as_datum(), out);
+}
+
+/// Encodes one inner correlation key directly from borrowed column lanes.
+/// Only called when every key expression is a direct column slot.
+fn encode_inner_key_col_li(
+  key_li: &[ScalarExpr],
+  col_li: &[Datum<'_>],
+  out: &mut ScalarAggKey,
+) -> Result<bool> {
+  out.clear();
+  for key in key_li {
+    let Some(col) = direct_col_slot(key) else {
+      return Err(Error::Invalid("inner key is not a direct column"));
+    };
+    let value = col_li
+      .get(col)
+      .copied()
+      .ok_or(Error::UnresolvedSlot("column"))?;
+    if value.is_null() {
+      return Ok(false);
+    }
+    append_scalar_key_datum(value, out);
+  }
+  Ok(true)
+}
+
+/// Encodes one inner key directly from chunk columns without materializing a
+/// row or evaluating a plan expression.
+fn encode_inner_key_slot_li(
+  chunk: &DataChunk,
+  row_index: usize,
+  col_li: &[usize],
+  out: &mut ScalarAggKey,
+) -> Result<bool> {
+  out.clear();
+  for &col in col_li {
+    let value = chunk
+      .datum(row_index, col)
+      .ok_or(Error::UnresolvedSlot("column"))?;
+    if value.is_null() {
+      return Ok(false);
+    }
+    append_scalar_key_datum(value, out);
+  }
+  Ok(true)
+}
+
+/// Copies a reusable key buffer into map-owned inline storage.
+#[inline]
+fn exists_key_from_buf(key: &ScalarAggKey) -> ExistsKey {
+  ExistsKey::from_slice(key.as_slice())
+}
+
+/// Adds a new non-null correlation key to the plain existence set.
+fn insert_exists_set(set: &mut HashSet<ExistsKey>, key: &ScalarAggKey) {
+  if !set.contains(key.as_slice()) {
+    set.insert(exists_key_from_buf(key));
+  }
+}
+
+/// Inserts one payload row into the generic flat-arena table, deduplicating
+/// only inside the same correlation key.
+fn insert_exists_generic(table: &mut ExistsGeneric, key: &ScalarAggKey, payload: &[OwnedDatum]) {
+  let width = table.width;
+  if width == 0 {
+    return;
+  }
+  if let Some(group) = table.group_map.get_mut(key.as_slice()) {
+    let duplicate = group.row_li.iter().any(|&row| {
+      let start = row.saturating_mul(width);
+      table
+        .payload
+        .get(start..start.saturating_add(width))
+        .is_some_and(|saved| saved == payload)
+    });
+    if !duplicate {
+      let row = table.payload.len() / width;
+      table.payload.extend_from_slice(payload);
+      group.row_li.push(row);
+    }
+  } else {
+    let row = table.payload.len() / width;
+    table.payload.extend_from_slice(payload);
+    let mut row_li = SmallVec::new();
+    row_li.push(row);
+    table
+      .group_map
+      .insert(exists_key_from_buf(key), ExistsGroup { row_li });
+  }
+}
+
+/// Compares a borrowed lane value with a stored summary value, avoiding a
+/// clone for the fixed-width and string types that stay on the fast path.
+#[inline]
+fn cmp_lane_datum(value: Datum<'_>, stored: &OwnedDatum) -> Ordering {
+  match (value, stored) {
+    (Datum::Bool(a), OwnedDatum::Bool(b)) => a.cmp(b),
+    (Datum::Int1(a), OwnedDatum::Int1(b)) => a.cmp(b),
+    (Datum::Uint1(a), OwnedDatum::Uint1(b)) => a.cmp(b),
+    (Datum::Int2(a), OwnedDatum::Int2(b)) => a.cmp(b),
+    (Datum::Uint2(a), OwnedDatum::Uint2(b)) => a.cmp(b),
+    (Datum::Int4(a), OwnedDatum::Int4(b)) => a.cmp(b),
+    (Datum::Uint4(a), OwnedDatum::Uint4(b)) => a.cmp(b),
+    (Datum::Int8(a), OwnedDatum::Int8(b)) => a.cmp(b),
+    (Datum::Uint8(a), OwnedDatum::Uint8(b)) => a.cmp(b),
+    (Datum::Int128(a), OwnedDatum::Int128(b)) => a.cmp(b),
+    (Datum::Uint128(a), OwnedDatum::Uint128(b)) => a.cmp(b),
+    (Datum::Text(a), OwnedDatum::Text(b)) => a.cmp(b.as_str()),
+    (Datum::Bytea(a), OwnedDatum::Bytea(b)) => a.cmp(b.as_slice()),
+    (Datum::Uuid(a), OwnedDatum::Uuid(b)) => a.cmp(b),
+    (Datum::Timestamp(a), OwnedDatum::Timestamp(b)) => a.cmp(b),
+    (Datum::Date(a), OwnedDatum::Date(b)) => a.cmp(b),
+    (Datum::Time(a), OwnedDatum::Time(b)) => a.cmp(b),
+    (Datum::Oid(a), OwnedDatum::Oid(b)) => a.cmp(b),
+    _ => cmp_datum(&value.into_owned(), stored),
+  }
+}
+
+/// Updates a single-column comparison summary from a borrowed lane value.
+fn insert_summary_datum(
+  group_map: &mut HashMap<ExistsKey, ExistsSummaryGroup>,
+  key: &ScalarAggKey,
+  kind: ExistsSummaryKind,
+  value: Datum<'_>,
+) {
+  if value.is_null() {
+    return;
+  }
+  if let Some(group) = group_map.get_mut(key.as_slice()) {
+    match kind {
+      ExistsSummaryKind::Min => {
+        if cmp_lane_datum(value, &group.first) == Ordering::Less {
+          group.first = value.into_owned();
+        }
+      }
+      ExistsSummaryKind::Max => {
+        if cmp_lane_datum(value, &group.first) == Ordering::Greater {
+          group.first = value.into_owned();
+        }
+      }
+      ExistsSummaryKind::TwoDistinct => {
+        if cmp_lane_datum(value, &group.first) == Ordering::Equal {
+          return;
+        }
+        if group.second.is_none() {
+          group.second = Some(value.into_owned());
+        }
+      }
+    }
+  } else {
+    group_map.insert(
+      exists_key_from_buf(key),
+      ExistsSummaryGroup {
+        first: value.into_owned(),
+        second: None,
+      },
+    );
+  }
+}
+
+/// Updates a single-column comparison summary from an owned value.
+fn insert_summary_owned(
+  group_map: &mut HashMap<ExistsKey, ExistsSummaryGroup>,
+  key: &ScalarAggKey,
+  kind: ExistsSummaryKind,
+  value: OwnedDatum,
+) {
+  if value.is_null() {
+    return;
+  }
+  if let Some(group) = group_map.get_mut(key.as_slice()) {
+    match kind {
+      ExistsSummaryKind::Min => {
+        if cmp_datum(&value, &group.first) == Ordering::Less {
+          group.first = value;
+        }
+      }
+      ExistsSummaryKind::Max => {
+        if cmp_datum(&value, &group.first) == Ordering::Greater {
+          group.first = value;
+        }
+      }
+      ExistsSummaryKind::TwoDistinct => {
+        if cmp_datum(&value, &group.first) == Ordering::Equal {
+          return;
+        }
+        if group.second.is_none() {
+          group.second = Some(value);
+        }
+      }
+    }
+  } else {
+    group_map.insert(
+      exists_key_from_buf(key),
+      ExistsSummaryGroup {
+        first: value,
+        second: None,
+      },
+    );
+  }
+}
+
+/// Whether an expression subtree reads any inner column.
+fn expr_has_column(plan: &PlanRef<'_>, id: ExprId, depth: usize) -> bool {
+  if depth > KEY_EXPR_DEPTH_LIMIT {
+    return true;
+  }
+  let Some(node) = plan.expr.node(id) else {
+    return true;
+  };
+  let next = depth.saturating_add(1);
+  match node {
+    ExprNode::Column(_) => true,
+    ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg) => {
+      expr_has_column(plan, *arg, next)
+    }
+    ExprNode::Binary { left, right, .. }
+    | ExprNode::And(left, right)
+    | ExprNode::Or(left, right)
+    | ExprNode::IsDistinct { left, right, .. }
+    | ExprNode::NullIf(left, right) => {
+      expr_has_column(plan, *left, next) || expr_has_column(plan, *right, next)
+    }
+    ExprNode::Case { when_li, default } => {
+      plan.expr.arg_slice(when_li.clone()).is_none_or(|arg_li| {
+        arg_li
+          .iter()
+          .any(|child| expr_has_column(plan, *child, next))
+      }) || expr_has_column(plan, *default, next)
+    }
+    ExprNode::Coalesce(range) | ExprNode::FuncCall { arg_li: range, .. } => {
+      plan.expr.arg_slice(range.clone()).is_none_or(|arg_li| {
+        arg_li
+          .iter()
+          .any(|child| expr_has_column(plan, *child, next))
+      })
+    }
+    _ => false,
+  }
+}
+
+/// Whether an expression is constant for one outer row and safe to compress
+/// into a per-key value summary. Volatile functions, system calls, user
+/// routines and subqueries must keep their per-candidate evaluation path.
+fn expr_summary_deterministic(plan: &PlanRef<'_>, id: ExprId, depth: usize) -> bool {
+  if depth > KEY_EXPR_DEPTH_LIMIT {
+    return false;
+  }
+  let Some(node) = plan.expr.node(id) else {
+    return false;
+  };
+  let next = depth.saturating_add(1);
+  match node {
+    ExprNode::Null
+    | ExprNode::Bool(_)
+    | ExprNode::Int1(_)
+    | ExprNode::Uint1(_)
+    | ExprNode::Int2(_)
+    | ExprNode::Uint2(_)
+    | ExprNode::Int4(_)
+    | ExprNode::Uint4(_)
+    | ExprNode::Int8(_)
+    | ExprNode::Uint8(_)
+    | ExprNode::Int128(_)
+    | ExprNode::Uint128(_)
+    | ExprNode::Float4(_)
+    | ExprNode::Float8(_)
+    | ExprNode::Text(_)
+    | ExprNode::Bytea(_)
+    | ExprNode::Uuid(_) => true,
+    ExprNode::Column(_) => false,
+    ExprNode::Param(slot) => matches!(
+      plan.slot_li.get(*slot as usize),
+      Some(
+        Slot::Literal(_)
+          | Slot::Param(_)
+          | Slot::OuterRef(_)
+          | Slot::Aggregate(_)
+          | Slot::Window(_)
+      )
+    ),
+    ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg) => {
+      expr_summary_deterministic(plan, *arg, next)
+    }
+    ExprNode::Binary { left, right, .. }
+    | ExprNode::And(left, right)
+    | ExprNode::Or(left, right)
+    | ExprNode::IsDistinct { left, right, .. }
+    | ExprNode::NullIf(left, right) => {
+      expr_summary_deterministic(plan, *left, next)
+        && expr_summary_deterministic(plan, *right, next)
+    }
+    ExprNode::Case { when_li, default } => {
+      plan.expr.arg_slice(when_li.clone()).is_some_and(|arg_li| {
+        arg_li
+          .iter()
+          .all(|child| expr_summary_deterministic(plan, *child, next))
+      }) && expr_summary_deterministic(plan, *default, next)
+    }
+    ExprNode::Coalesce(range) => plan.expr.arg_slice(range.clone()).is_some_and(|arg_li| {
+      arg_li
+        .iter()
+        .all(|child| expr_summary_deterministic(plan, *child, next))
+    }),
+    ExprNode::FuncCall { id: func, arg_li } => {
+      !func.is_volatile()
+        && !func.is_sys_func()
+        && !matches!(func, FuncId::ExtFunc | FuncId::SqlUdf(_))
+        && plan.expr.arg_slice(arg_li.clone()).is_some_and(|arg_li| {
+          arg_li
+            .iter()
+            .all(|child| expr_summary_deterministic(plan, *child, next))
+        })
+    }
+    ExprNode::SqlUdf(_) => false,
+  }
+}
+
+/// Whether an expression is a direct read of the single compact payload column.
+fn is_inner_payload_col(plan: &PlanRef<'_>, id: ExprId, col_map: &[u32]) -> bool {
+  let Some(ExprNode::Column(col)) = plan.expr.node(id) else {
+    return false;
+  };
+  col_map.get(*col as usize).copied() == Some(0)
+}
+
+/// Recognizes a single-column comparison residual that can be answered from a
+/// compact per-key summary instead of retaining every distinct payload row.
+fn exists_summary_kind(residual: &Predicate, payload_width: usize) -> Option<ExistsSummaryKind> {
+  if payload_width != 1 {
+    return None;
+  }
+  let Predicate::Bound(ScalarExpr::Bound(bound)) = residual else {
+    return None;
+  };
+  let col_map = bound.slot.col_map.as_ref()?;
+  let col_map = col_map.as_slice();
+  let plan_ref = PlanIr::as_ref(&bound.plan);
+  let ExprNode::Binary { op, left, right } = plan_ref.expr.node(bound.expr)? else {
+    return None;
+  };
+  if !matches!(
+    op,
+    BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
+  ) {
+    return None;
+  }
+  let left_ty = plan_ref.expr_ty(*left).sql_type;
+  let right_ty = plan_ref.expr_ty(*right).sql_type;
+  if left_ty == SqlType::Unknown || left_ty != right_ty {
+    return None;
+  }
+  let left_inner = is_inner_payload_col(&plan_ref, *left, col_map);
+  let right_inner = is_inner_payload_col(&plan_ref, *right, col_map);
+  let (inner_left, other) = if left_inner {
+    (true, *right)
+  } else if right_inner {
+    (false, *left)
+  } else {
+    return None;
+  };
+  if expr_has_column(&plan_ref, other, 0) || !expr_summary_deterministic(&plan_ref, other, 0) {
+    return None;
+  }
+  Some(match op {
+    BinaryOp::Ne => ExistsSummaryKind::TwoDistinct,
+    BinaryOp::Lt | BinaryOp::Le if inner_left => ExistsSummaryKind::Min,
+    BinaryOp::Gt | BinaryOp::Ge if inner_left => ExistsSummaryKind::Max,
+    BinaryOp::Lt | BinaryOp::Le => ExistsSummaryKind::Max,
+    BinaryOp::Gt | BinaryOp::Ge => ExistsSummaryKind::Min,
+    _ => return None,
+  })
+}
+
+/// Probes one encoded outer key against a residual `EXISTS` payload table.
+pub(super) fn exists_residual_match<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  table: &ExistsTable,
+  key: &[u8],
+  residual: &Predicate,
+  ctx: &ExecContext<D, P, B>,
+) -> Result<bool> {
+  match table {
+    ExistsTable::Generic(generic) => {
+      let Some(group) = generic.group_map.get(key) else {
+        return Ok(false);
+      };
+      let width = generic.width;
+      if width == 0 {
+        return Ok(false);
+      }
+      for &row in &group.row_li {
+        let start = row.saturating_mul(width);
+        let Some(candidate) = generic.payload.get(start..start.saturating_add(width)) else {
+          return Ok(false);
+        };
+        ctx.tick(0)?;
+        if residual.matches_in(candidate, ctx)? {
+          return Ok(true);
+        }
+      }
+      Ok(false)
+    }
+    ExistsTable::Summary(summary) => {
+      let Some(group) = summary.group_map.get(key) else {
+        return Ok(false);
+      };
+      ctx.tick(0)?;
+      if residual.matches_in(slice::from_ref(&group.first), ctx)? {
+        return Ok(true);
+      }
+      if let Some(second) = &group.second {
+        ctx.tick(0)?;
+        if residual.matches_in(slice::from_ref(second), ctx)? {
+          return Ok(true);
+        }
+      }
+      Ok(false)
+    }
+  }
+}
+
+/// Copies direct grouping columns from borrowed lanes for a new group.
+fn copy_group_col_li(
+  expr_li: &[ScalarExpr],
+  col_li: &[Datum<'_>],
+  out: &mut Vec<OwnedDatum>,
+) -> Result<()> {
+  out.clear();
+  for expr in expr_li {
+    let ScalarExpr::Col(col) = expr else {
+      return Err(Error::Invalid("grouping expression is not a direct column"));
+    };
+    let value = col_li
+      .get(*col)
+      .copied()
+      .ok_or(Error::UnresolvedSlot("column"))?;
+    out.push(value.into_owned());
+  }
+  Ok(())
+}
+
+/// Evaluates one correlation key expression synchronously, reading direct
+/// column projections without building a full expression evaluation context.
+#[inline]
+fn eval_key_expr_sync<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  expr: &ScalarExpr,
+  row: &[OwnedDatum],
+  ctx: &ExecContext<D, P, B>,
+) -> Result<OwnedDatum> {
+  match expr {
+    ScalarExpr::Col(col) => row
+      .get(*col)
+      .cloned()
+      .ok_or(Error::UnresolvedSlot("column")),
+    ScalarExpr::Bound(bound) => {
+      let plan_ref = PlanIr::as_ref(&bound.plan);
+      if let Some(ExprNode::Column(col)) = plan_ref.expr.node(bound.expr) {
+        return row
+          .get(*col as usize)
+          .cloned()
+          .ok_or(Error::UnresolvedSlot("column"));
+      }
+      expr.eval_in(row, ctx)
+    }
+    _ => expr.eval_in(row, ctx),
+  }
+}
+
+/// Encodes one inner correlation key synchronously. Only called when none of
+/// the key expressions can return a cooperative wait signal.
+fn encode_inner_key_sync<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  key_li: &[ScalarExpr],
+  row: &[OwnedDatum],
+  out: &mut ScalarAggKey,
+  ctx: &ExecContext<D, P, B>,
+) -> Result<bool> {
+  out.clear();
+  for key in key_li {
+    let value = eval_key_expr_sync(key, row, ctx)?;
+    if value.is_null() {
+      return Ok(false);
+    }
+    append_scalar_key(&value, out);
+  }
+  Ok(true)
+}
+
+/// Encodes one inner correlation key through the replay-capable async path.
+async fn encode_inner_key_into_agg<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  key_li: &[ScalarExpr],
+  row: &[OwnedDatum],
+  out: &mut ScalarAggKey,
+  ctx: &mut ExecContext<D, P, B>,
+) -> Result<bool> {
+  out.clear();
+  for key in key_li {
+    let value = eval_row_async(ctx, |ctx| key.eval_in(row, ctx)).await?;
+    if value.is_null() {
+      return Ok(false);
+    }
+    append_scalar_key(&value, out);
+  }
+  Ok(true)
+}
+
+/// Encodes an outer key made only of direct outer column references.
+/// Returns `false` when any key is `NULL`; the caller only uses this for
+/// `fast_probe` plans whose keys were verified to be direct columns.
+pub(super) fn encode_outer_col_key_into(
+  key_li: &[OuterKeyExpr],
+  row: &[OwnedDatum],
+  out: &mut ScalarAggKey,
+) -> bool {
+  out.clear();
+  for key in key_li {
+    let OuterKeyExpr::Col(idx) = key else {
+      return false;
+    };
+    let Some(value) = row.get(*idx) else {
+      return false;
+    };
+    if value.is_null() {
+      return false;
+    }
+    append_scalar_key(value, out);
+  }
+  true
+}
+
+/// Whether the scalar aggregate inner scan can evaluate keys and grouping
+/// columns synchronously without losing cooperative wait replay semantics.
+fn scalar_agg_inner_sync_safe<B: KvClient>(agg: &DecorrelatedScalarAgg<B>) -> bool {
+  agg
+    .inner_key_li
+    .iter()
+    .all(|expr| !scalar_expr_may_signal(expr))
+    && agg
+      .group_expr_li
+      .iter()
+      .all(|expr| !scalar_expr_may_signal(expr))
+}
+
+/// Whether all key and grouping expressions read direct column slots.
+fn scalar_agg_inner_lane_safe<B: KvClient>(agg: &DecorrelatedScalarAgg<B>) -> bool {
+  agg
+    .inner_key_li
+    .iter()
+    .all(|expr| matches!(expr, ScalarExpr::Col(_)))
+    && agg
+      .group_expr_li
+      .iter()
+      .all(|expr| matches!(expr, ScalarExpr::Col(_)))
+}
+
+pub(super) async fn init_decorrelated_exists<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  exists: &mut DecorrelatedExists<B>,
+  ctx: &mut ExecContext<D, P, B>,
+) -> Result<()> {
+  if exists.set.is_some() || exists.row_map.is_some() {
+    return Ok(());
+  }
+  let payload_mode = exists.residual.is_some();
+  let payload_width = exists.payload_li.len();
+  let summary_kind = exists
+    .residual
+    .as_ref()
+    .and_then(|residual| exists_summary_kind(residual, payload_width));
+  let key_col_li = exists
+    .inner_key_li
+    .iter()
+    .map(direct_col_slot)
+    .collect::<Option<Vec<_>>>();
+  let payload_col_li = if payload_mode {
+    exists
+      .payload_li
+      .iter()
+      .map(direct_col_slot)
+      .collect::<Option<Vec<_>>>()
+  } else {
+    Some(Vec::new())
+  };
+  let sync_inner = exists
+    .inner_key_li
+    .iter()
+    .all(|expr| !scalar_expr_may_signal(expr))
+    && exists
+      .payload_li
+      .iter()
+      .all(|expr| !scalar_expr_may_signal(expr));
+  let mut set = (!payload_mode).then(HashSet::default);
+  let mut generic = (payload_mode && summary_kind.is_none()).then(|| ExistsGeneric {
+    width: payload_width,
+    group_map: HashMap::default(),
+    payload: Vec::new(),
+  });
+  let mut summary = summary_kind.map(|_| ExistsSummary {
+    group_map: HashMap::default(),
+  });
+  let mut key_buf = ScalarAggKey::new();
+  let mut payload_buf = Vec::with_capacity(payload_width);
+  if let Some(inner) = exists.inner.as_mut() {
+    let mut row_buf = DataRow::new();
+    while let Some(chunk) = next_boxed(inner, ctx).await? {
+      ctx.checkpoint().await?;
+      if let Some((key_col_li, payload_col_li)) =
+        key_col_li.as_deref().zip(payload_col_li.as_deref())
+      {
+        for row_index in 0..chunk.row_len() {
+          ctx.tick(row_index)?;
+          if !encode_inner_key_slot_li(&chunk, row_index, key_col_li, &mut key_buf)? {
+            continue;
+          }
+          if let Some(kind) = summary_kind {
+            let col = payload_col_li
+              .first()
+              .copied()
+              .ok_or(Error::UnresolvedSlot("column"))?;
+            let value = chunk
+              .datum(row_index, col)
+              .ok_or(Error::UnresolvedSlot("column"))?;
+            let Some(table) = summary.as_mut() else {
+              return Err(Error::Invalid("missing exists summary"));
+            };
+            insert_summary_datum(&mut table.group_map, &key_buf, kind, value);
+          } else if let Some(table) = generic.as_mut() {
+            payload_buf.clear();
+            for &col in payload_col_li {
+              let value = chunk
+                .datum(row_index, col)
+                .ok_or(Error::UnresolvedSlot("column"))?;
+              payload_buf.push(value.into_owned());
+            }
+            insert_exists_generic(table, &key_buf, &payload_buf);
+          } else if let Some(set) = set.as_mut() {
+            insert_exists_set(set, &key_buf);
+          }
+        }
+      } else {
+        for row_index in 0..chunk.row_len() {
+          ctx.tick(row_index)?;
+          chunk.fill_row(row_index, &mut row_buf);
+          let key_ok = if sync_inner {
+            encode_inner_key_sync(&exists.inner_key_li, &row_buf, &mut key_buf, ctx)?
+          } else {
+            encode_inner_key_into_agg(&exists.inner_key_li, &row_buf, &mut key_buf, ctx).await?
+          };
+          if !key_ok {
+            continue;
+          }
+          if let Some(kind) = summary_kind {
+            let payload_expr = exists
+              .payload_li
+              .first()
+              .ok_or(Error::UnresolvedSlot("column"))?;
+            let value = if sync_inner {
+              eval_key_expr_sync(payload_expr, &row_buf, ctx)?
+            } else {
+              eval_row_async(ctx, |ctx| payload_expr.eval_in(&row_buf, ctx)).await?
+            };
+            let Some(table) = summary.as_mut() else {
+              return Err(Error::Invalid("missing exists summary"));
+            };
+            insert_summary_owned(&mut table.group_map, &key_buf, kind, value);
+          } else if let Some(table) = generic.as_mut() {
+            payload_buf.clear();
+            if sync_inner {
+              for expr in &exists.payload_li {
+                payload_buf.push(eval_key_expr_sync(expr, &row_buf, ctx)?);
+              }
+            } else {
+              for expr in &exists.payload_li {
+                payload_buf.push(eval_row_async(ctx, |ctx| expr.eval_in(&row_buf, ctx)).await?);
+              }
+            }
+            insert_exists_generic(table, &key_buf, &payload_buf);
+          } else if let Some(set) = set.as_mut() {
+            insert_exists_set(set, &key_buf);
+          }
+        }
+      }
+    }
+  }
+  if payload_mode {
+    exists.row_map = match (generic, summary) {
+      (Some(table), _) => Some(ExistsTable::Generic(table)),
+      (_, Some(table)) => Some(ExistsTable::Summary(table)),
+      _ => None,
+    };
+  } else {
+    exists.set = set;
+  }
+  Ok(())
+}
+
+pub(super) fn eval_agg_scalar<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  agg_row: &[OwnedDatum],
+  top_project: Option<&ScalarExpr>,
+  ctx: &ExecContext<D, P, B>,
+) -> Result<OwnedDatum> {
+  match top_project {
+    Some(expr) => expr.eval_in(agg_row, ctx),
+    None => Ok(agg_row.first().cloned().unwrap_or(OwnedDatum::Null)),
+  }
+}
+
+pub(super) async fn init_decorrelated_scalar_agg<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  agg: &mut DecorrelatedScalarAgg<B>,
+  ctx: &mut ExecContext<D, P, B>,
+) -> Result<()> {
+  if agg.result_map.is_some() || agg.result_agg_map.is_some() {
+    return Ok(());
+  }
+  let mut agg_row = Vec::with_capacity(agg.agg_li.len());
+  let mut full_row = Vec::with_capacity(agg.group_expr_li.len() + agg.agg_li.len());
+
+  if agg.group_expr_li.is_empty() {
+    let mut empty_state = new_group_state(&agg.agg_li);
+    init_empty_percentile(&agg.agg_li, &mut empty_state, ctx)?;
+    finalize_group_agg(
+      &agg.agg_li,
+      &agg.agg_out_ty,
+      &empty_state,
+      &mut agg_row,
+      ctx,
+    )?;
+    let empty_passes = match &agg.having {
+      Some(having) => having.matches_in(&agg_row, ctx)?,
+      None => true,
+    };
+    if empty_passes {
+      if agg.top_project_uses_outer {
+        agg.empty_agg_row = Some(agg_row.clone());
+      } else {
+        agg.empty_value = eval_agg_scalar(&agg_row, agg.top_project.as_ref(), ctx)?;
+      }
+    } else {
+      agg.empty_agg_row = None;
+      agg.empty_value = OwnedDatum::Null;
+    }
+  } else {
+    // Explicit `GROUP BY` emits zero rows on an empty group, so a scalar
+    // subquery yields `NULL` even for `COUNT(*)`.
+    agg.empty_agg_row = None;
+    agg.empty_value = OwnedDatum::Null;
+  }
+
+  let mut state_map: GroupAggStateMap = HashMap::default();
+  let mut key_buf = ScalarAggKey::new();
+  let mut distinct_key_buf = SmallVec::<[u8; 32]>::new();
+  let lane_inner = scalar_agg_inner_lane_safe(agg);
+  let sync_inner = scalar_agg_inner_sync_safe(agg);
+  if let Some(inner) = agg.inner.as_mut() {
+    let mut row_buf = DataRow::new();
+    while let Some(chunk) = next_boxed(inner, ctx).await? {
+      ctx.checkpoint().await?;
+      if lane_inner {
+        let mut col_buf: Vec<Datum<'_>> = Vec::with_capacity(chunk.col_len());
+        for row_index in 0..chunk.row_len() {
+          ctx.tick(row_index)?;
+          chunk.datum_li_into(row_index, &mut col_buf)?;
+          if !encode_inner_key_col_li(&agg.inner_key_li, &col_buf, &mut key_buf)? {
+            continue;
+          }
+          if let Some((_, state)) = state_map.get_mut(key_buf.as_slice()) {
+            feed_group_row_opt(&agg.agg_li, &col_buf, state, &mut distinct_key_buf, ctx)?;
+          } else {
+            let mut group_vals = Vec::with_capacity(agg.group_expr_li.len());
+            copy_group_col_li(&agg.group_expr_li, &col_buf, &mut group_vals)?;
+            let mut state = new_group_state(&agg.agg_li);
+            feed_group_row_opt(
+              &agg.agg_li,
+              &col_buf,
+              &mut state,
+              &mut distinct_key_buf,
+              ctx,
+            )?;
+            state_map.insert(key_buf.clone(), (group_vals, state));
+          }
+        }
+      } else if sync_inner {
+        for row_index in 0..chunk.row_len() {
+          ctx.tick(row_index)?;
+          chunk.fill_row(row_index, &mut row_buf);
+          if !encode_inner_key_sync(&agg.inner_key_li, &row_buf, &mut key_buf, ctx)? {
+            continue;
+          }
+          if let Some((_, state)) = state_map.get_mut(key_buf.as_slice()) {
+            feed_group_row(&agg.agg_li, &row_buf, state, &mut distinct_key_buf, ctx)?;
+          } else {
+            let mut group_vals = Vec::with_capacity(agg.group_expr_li.len());
+            for expr in &agg.group_expr_li {
+              group_vals.push(eval_key_expr_sync(expr, &row_buf, ctx)?);
+            }
+            let mut state = new_group_state(&agg.agg_li);
+            feed_group_row(
+              &agg.agg_li,
+              &row_buf,
+              &mut state,
+              &mut distinct_key_buf,
+              ctx,
+            )?;
+            state_map.insert(key_buf.clone(), (group_vals, state));
+          }
+        }
+      } else {
+        for row_index in 0..chunk.row_len() {
+          ctx.tick(row_index)?;
+          chunk.fill_row(row_index, &mut row_buf);
+          if !encode_inner_key_into_agg(&agg.inner_key_li, &row_buf, &mut key_buf, ctx).await? {
+            continue;
+          }
+          if let Some((_, state)) = state_map.get_mut(key_buf.as_slice()) {
+            feed_group_row(&agg.agg_li, &row_buf, state, &mut distinct_key_buf, ctx)?;
+          } else {
+            let mut group_vals = Vec::with_capacity(agg.group_expr_li.len());
+            for expr in &agg.group_expr_li {
+              group_vals.push(eval_row_async(ctx, |ctx| expr.eval_in(&row_buf, ctx)).await?);
+            }
+            let mut state = new_group_state(&agg.agg_li);
+            feed_group_row(
+              &agg.agg_li,
+              &row_buf,
+              &mut state,
+              &mut distinct_key_buf,
+              ctx,
+            )?;
+            state_map.insert(key_buf.clone(), (group_vals, state));
+          }
+        }
+      }
+    }
+  }
+
+  if agg.top_project_uses_outer {
+    let mut out_map = HashMap::with_capacity(state_map.len());
+    for (index, (key, (group_vals, state))) in state_map.into_iter().enumerate() {
+      ctx.tick(index)?;
+      agg_row.clear();
+      finalize_group_agg(&agg.agg_li, &agg.agg_out_ty, &state, &mut agg_row, ctx)?;
+      full_row.clear();
+      full_row.extend_from_slice(&group_vals);
+      full_row.extend_from_slice(&agg_row);
+      let passes = match &agg.having {
+        Some(having) => having.matches_in(&full_row, ctx)?,
+        None => true,
+      };
+      out_map.insert(key, passes.then(|| full_row.clone()));
+    }
+    agg.result_agg_map = Some(out_map);
+  } else {
+    let mut out_map = HashMap::with_capacity(state_map.len());
+    for (index, (key, (group_vals, state))) in state_map.into_iter().enumerate() {
+      ctx.tick(index)?;
+      agg_row.clear();
+      finalize_group_agg(&agg.agg_li, &agg.agg_out_ty, &state, &mut agg_row, ctx)?;
+      full_row.clear();
+      full_row.extend_from_slice(&group_vals);
+      full_row.extend_from_slice(&agg_row);
+      let passes = match &agg.having {
+        Some(having) => having.matches_in(&full_row, ctx)?,
+        None => true,
+      };
+      let value = if passes {
+        eval_agg_scalar(&full_row, agg.top_project.as_ref(), ctx)?
+      } else {
+        OwnedDatum::Null
+      };
+      out_map.insert(key, value);
+    }
+    agg.result_map = Some(out_map);
+  }
+  Ok(())
+}
+
+fn quantified_code_to_binary(code: i32) -> Result<(BinaryOp, bool)> {
+  Ok(match code {
+    0 => (BinaryOp::Eq, false),
+    1 => (BinaryOp::Ne, false),
+    2 => (BinaryOp::Lt, false),
+    3 => (BinaryOp::Le, false),
+    4 => (BinaryOp::Gt, false),
+    5 => (BinaryOp::Ge, false),
+    6 => (BinaryOp::Like, false),
+    7 => (BinaryOp::LikeInsensitive, false),
+    8 => (BinaryOp::Like, true),
+    9 => (BinaryOp::LikeInsensitive, true),
+    10 => (BinaryOp::RegexMatch, false),
+    11 => (BinaryOp::RegexMatchInsensitive, false),
+    12 => (BinaryOp::RegexMatch, true),
+    13 => (BinaryOp::RegexMatchInsensitive, true),
+    _ => return Err(Error::Invalid("quantified comparison operator")),
+  })
+}
+
+fn cast_datum_to_elem<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  val: &OwnedDatum,
+  elem_ty: SqlType,
+  ctx: &ExecContext<D, P, B>,
+) -> Result<OwnedDatum> {
+  if val.is_null() || elem_ty == SqlType::Unknown {
+    return Ok(val.clone());
+  }
+  let eval_ctx = EvalCtx::new(&[], &[]).with_policy(ctx.policy());
+  let casted = cast_datum(val.as_datum(), elem_ty, &eval_ctx).map_err(Error::from)?;
+  Ok(OwnedDatum::from(casted))
+}
+
+fn eval_quantified_pair<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  left: &OwnedDatum,
+  right: &OwnedDatum,
+  op: BinaryOp,
+  negated: bool,
+  elem_ty: SqlType,
+  ctx: &ExecContext<D, P, B>,
+) -> Result<Option<bool>> {
+  if left.is_null() || right.is_null() {
+    return Ok(None);
+  }
+  let eval_ctx_cast = EvalCtx::new(&[], &[]).with_policy(ctx.policy());
+  let right_datum = if elem_ty == SqlType::Unknown {
+    right.as_datum()
+  } else {
+    cast_datum(right.as_datum(), elem_ty, &eval_ctx_cast).map_err(Error::from)?
+  };
+  let col_li = [left.as_datum(), right_datum];
+  let nodes = [
+    ExprNode::Column(0),
+    ExprNode::Column(1),
+    ExprNode::Binary {
+      op,
+      left: ExprId(0),
+      right: ExprId(1),
+    },
+  ];
+  let ir = ExprIr::new(&nodes, &[]);
+  let eval_ctx = EvalCtx::new(&col_li, &[]).with_policy(ctx.policy());
+  let outcome = eval_row(&ir, ExprId(2), &eval_ctx).map_err(Error::from)?;
+  match outcome {
+    Datum::Bool(b) => Ok(Some(if negated { !b } else { b })),
+    Datum::Null => Ok(None),
+    _ => Err(Error::Invalid("quantified comparison did not return bool")),
+  }
+}
+
+pub(super) async fn init_decorrelated_quantified<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  q: &mut DecorrelatedQuantified<B>,
+  ctx: &mut ExecContext<D, P, B>,
+) -> Result<()> {
+  if q.state.is_some() {
+    return Ok(());
+  }
+  let budget = q.work_mem.min(ctx.spill_budget()).max(1);
+  let mut used_byte = 0usize;
+  let mut strategy = match (q.op_code, q.all) {
+    (2..=5, _) => QuantifiedStrategy::Extreme(HashMap::default()),
+    (0, true) | (1, false) => QuantifiedStrategy::TwoDistinct(HashMap::default()),
+    (0, false) | (1, true) | (6..=13, _) => QuantifiedStrategy::Pattern(HashMap::default()),
+    _ => return Err(Error::Invalid("quantified comparison operator")),
+  };
+  let mut key_buf = Vec::new();
+  if let Some(inner) = q.inner.as_mut() {
+    while let Some(chunk) = next_boxed(inner, ctx).await? {
+      ctx.checkpoint().await?;
+      for (row_index, row) in chunk.row_iter().enumerate() {
+        ctx.tick(row_index)?;
+        if !q.inner_corr_key_li.is_empty()
+          && !encode_inner_key_into(&q.inner_corr_key_li, &row, &mut key_buf, ctx).await?
+        {
+          continue;
+        }
+        let raw_val = eval_row_async(ctx, |ctx| q.inner_val.eval_in(&row, ctx)).await?;
+        let val = cast_datum_to_elem(&raw_val, q.elem_ty, ctx)?;
+        match &mut strategy {
+          QuantifiedStrategy::Extreme(map) => {
+            let group = if let Some(existing) = map.get_mut(key_buf.as_slice()) {
+              existing
+            } else {
+              used_byte = used_byte
+                .saturating_add(key_buf.len())
+                .saturating_add(size_of::<ExtremeGroup>() + 32);
+              if used_byte > budget {
+                return Err(Error::WorkMemExceeded);
+              }
+              map.entry(key_buf.clone()).or_default()
+            };
+            if val.is_null() {
+              group.has_null = true;
+            } else {
+              if group
+                .min
+                .as_ref()
+                .is_none_or(|cur| cmp_datum(&val, cur) == Ordering::Less)
+              {
+                used_byte = used_byte.saturating_add(row_work_mem_byte(slice::from_ref(&val)));
+                group.min = Some(val.clone());
+              }
+              if group
+                .max
+                .as_ref()
+                .is_none_or(|cur| cmp_datum(&val, cur) == Ordering::Greater)
+              {
+                used_byte = used_byte.saturating_add(row_work_mem_byte(slice::from_ref(&val)));
+                group.max = Some(val);
+              }
+              if used_byte > budget {
+                return Err(Error::WorkMemExceeded);
+              }
+            }
+          }
+          QuantifiedStrategy::TwoDistinct(map) => {
+            let group = if let Some(existing) = map.get_mut(key_buf.as_slice()) {
+              existing
+            } else {
+              used_byte = used_byte
+                .saturating_add(key_buf.len())
+                .saturating_add(size_of::<DistinctTwoGroup>() + 32);
+              if used_byte > budget {
+                return Err(Error::WorkMemExceeded);
+              }
+              map.entry(key_buf.clone()).or_default()
+            };
+            if val.is_null() {
+              group.has_null = true;
+            } else if group.first.is_none() {
+              used_byte = used_byte.saturating_add(row_work_mem_byte(slice::from_ref(&val)));
+              group.first = Some(val);
+            } else if group.second.is_none()
+              && group
+                .first
+                .as_ref()
+                .is_some_and(|first| cmp_datum(&val, first) != Ordering::Equal)
+            {
+              used_byte = used_byte.saturating_add(row_work_mem_byte(slice::from_ref(&val)));
+              group.second = Some(val);
+            }
+            if used_byte > budget {
+              return Err(Error::WorkMemExceeded);
+            }
+          }
+          QuantifiedStrategy::Pattern(map) => {
+            let group = if let Some(existing) = map.get_mut(key_buf.as_slice()) {
+              existing
+            } else {
+              used_byte = used_byte
+                .saturating_add(key_buf.len())
+                .saturating_add(size_of::<PatternGroup>() + 32);
+              if used_byte > budget {
+                return Err(Error::WorkMemExceeded);
+              }
+              map.entry(key_buf.clone()).or_default()
+            };
+            if val.is_null() {
+              group.has_null = true;
+            } else if !group
+              .val_li
+              .iter()
+              .any(|existing| cmp_datum(existing, &val) == Ordering::Equal)
+            {
+              used_byte = used_byte.saturating_add(row_work_mem_byte(slice::from_ref(&val)));
+              if used_byte > budget {
+                return Err(Error::WorkMemExceeded);
+              }
+              group.val_li.push(val);
+            }
+          }
+        }
+      }
+    }
+  }
+  q.state = Some(Box::new(DecorrelatedQuantifiedState { strategy }));
+  Ok(())
+}
+
+pub(super) fn probe_decorrelated_quantified<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  q: &DecorrelatedQuantified<B>,
+  key: &[u8],
+  left: &OwnedDatum,
+  ctx: &ExecContext<D, P, B>,
+) -> Result<OwnedDatum> {
+  let Some(state) = q.state.as_ref() else {
+    return Ok(OwnedDatum::Bool(q.all));
+  };
+  let (op, negated) = quantified_code_to_binary(q.op_code)?;
+  match &state.strategy {
+    QuantifiedStrategy::Extreme(map) => {
+      let Some(group) = map.get(key) else {
+        return Ok(OwnedDatum::Bool(q.all));
+      };
+      if left.is_null() {
+        return Ok(OwnedDatum::Null);
+      }
+      // For `ANY`: `>`/`>=` check `min`; `<`/`<=` check `max`.
+      // For `ALL`: `>`/`>=` check `max`; `<`/`<=` check `min`.
+      let target = match (q.op_code, q.all) {
+        (4 | 5, false) | (2 | 3, true) => group.min.as_ref(),
+        (2 | 3, false) | (4 | 5, true) => group.max.as_ref(),
+        _ => None,
+      };
+      let Some(bound) = target else {
+        return Ok(OwnedDatum::Null);
+      };
+      let matched = eval_quantified_pair(left, bound, op, negated, SqlType::Unknown, ctx)?;
+      match matched {
+        Some(true) => Ok(if q.all {
+          if group.has_null {
+            OwnedDatum::Null
+          } else {
+            OwnedDatum::Bool(true)
+          }
+        } else {
+          OwnedDatum::Bool(true)
+        }),
+        Some(false) => Ok(if q.all {
+          OwnedDatum::Bool(false)
+        } else if group.has_null {
+          OwnedDatum::Null
+        } else {
+          OwnedDatum::Bool(false)
+        }),
+        None => Ok(OwnedDatum::Null),
+      }
+    }
+    QuantifiedStrategy::TwoDistinct(map) => {
+      let Some(group) = map.get(key) else {
+        return Ok(OwnedDatum::Bool(q.all));
+      };
+      if left.is_null() {
+        return Ok(OwnedDatum::Null);
+      }
+      let Some(first) = group.first.as_ref() else {
+        return Ok(OwnedDatum::Null);
+      };
+      if group.second.is_some() {
+        // With at least two distinct non-null values in S:
+        // `= ALL` is always FALSE, `<> ANY` is always TRUE,
+        // `= ANY` (if routed here) would need full set, `<> ALL` would need full set;
+        // `= ANY` / `<> ALL` normally route to `DecorrelatedIn`.
+        return match (q.op_code, q.all) {
+          (0, true) => Ok(OwnedDatum::Bool(false)),
+          (1, false) => Ok(OwnedDatum::Bool(true)),
+          _ => Err(Error::Invalid(
+            "unexpected equality quantifier in TwoDistinct",
+          )),
+        };
+      }
+      let eq = eval_quantified_pair(left, first, BinaryOp::Eq, false, SqlType::Unknown, ctx)?;
+      match (q.op_code, q.all, eq) {
+        (0, true, Some(true)) => Ok(if group.has_null {
+          OwnedDatum::Null
+        } else {
+          OwnedDatum::Bool(true)
+        }),
+        (0, true, Some(false)) => Ok(OwnedDatum::Bool(false)),
+        (1, false, Some(true)) => Ok(if group.has_null {
+          OwnedDatum::Null
+        } else {
+          OwnedDatum::Bool(false)
+        }),
+        (1, false, Some(false)) => Ok(OwnedDatum::Bool(true)),
+        _ => Ok(OwnedDatum::Null),
+      }
+    }
+    QuantifiedStrategy::Pattern(map) => {
+      let Some(group) = map.get(key) else {
+        return Ok(OwnedDatum::Bool(q.all));
+      };
+      if left.is_null() {
+        return Ok(OwnedDatum::Null);
+      }
+      let mut saw_null = group.has_null;
+      for (step, cand) in group.val_li.iter().enumerate() {
+        ctx.tick(step)?;
+        match eval_quantified_pair(left, cand, op, negated, SqlType::Unknown, ctx)? {
+          Some(true) if !q.all => return Ok(OwnedDatum::Bool(true)),
+          Some(false) if q.all => return Ok(OwnedDatum::Bool(false)),
+          Some(_) => {}
+          None => saw_null = true,
+        }
+      }
+      if saw_null {
+        Ok(OwnedDatum::Null)
+      } else {
+        Ok(OwnedDatum::Bool(q.all))
+      }
+    }
+  }
+}
+
+/// Evaluates `left <op> ANY/ALL (subquery)` row by row in bounded memory.
+pub(crate) async fn quantified_probe_async<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  left: &OwnedDatum,
+  op_code: i32,
+  all: bool,
+  elem_ty: SqlType,
+  child: &mut PhysExec<B>,
+  ctx: &mut ExecContext<D, P, B>,
+) -> Result<OwnedDatum> {
+  let (op, negated) = quantified_code_to_binary(op_code)?;
+  let mut saw_null = false;
+  while let Some(chunk) = next_boxed(child, ctx).await? {
+    ctx.checkpoint().await?;
+    for (row_index, row) in chunk.row_iter().enumerate() {
+      ctx.tick(row_index)?;
+      let cand = row.first().unwrap_or(&OwnedDatum::Null);
+      match eval_quantified_pair(left, cand, op, negated, elem_ty, ctx)? {
+        Some(true) if !all => return Ok(OwnedDatum::Bool(true)),
+        Some(false) if all => return Ok(OwnedDatum::Bool(false)),
+        Some(_) => {}
+        None => saw_null = true,
+      }
+    }
+  }
+  if saw_null {
+    Ok(OwnedDatum::Null)
+  } else {
+    Ok(OwnedDatum::Bool(all))
+  }
+}
