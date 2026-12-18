@@ -324,12 +324,11 @@ fn hidden_pk_col_li<D: SqlDialect>(table: &TableSnapshot) -> Vec<&ColumnMeta> {
   }
   table
     .meta
-    .constraint_li
-    .iter()
-    .find(|constraint| constraint.kind == ConstraintKind::PrimaryKey)
-    .map(|constraint| {
-      constraint
-        .col_li
+    .pk_col_li()
+    .ok()
+    .flatten()
+    .map(|pk_li| {
+      pk_li
         .iter()
         .filter_map(|col_id| table.meta.column(*col_id))
         .filter(|col| !col.dropped && !col.state.is_public())

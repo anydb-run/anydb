@@ -1,16 +1,10 @@
-/// Extracts active declared primary-key column identifiers from `meta`.
+/// Active declared primary-key column identifiers from `meta`.
+///
+/// Optimizer and lookup paths treat a malformed descriptor as an unavailable
+/// key and decline the optimization. Write paths call [`TableMeta::pk_col_li`]
+/// directly so a missing or dropped key column fails explicitly.
 pub fn pk_col_li(meta: &TableMeta) -> Option<&[ColId]> {
-  meta
-    .constraint_li
-    .iter()
-    .find(|constraint| constraint.kind == ConstraintKind::PrimaryKey)
-    .map(|constraint| constraint.col_li.as_slice())
-    .filter(|col_li| {
-      !col_li.is_empty()
-        && col_li
-          .iter()
-          .all(|cid| meta.column(*cid).is_some_and(|col| !col.dropped))
-    })
+  meta.pk_col_li().ok().flatten()
 }
 
 /// Converts any integer [`OwnedDatum`] into signed 64-bit integer when exact.
@@ -219,33 +213,84 @@ pub fn encode_pk_col_bytes(val: &OwnedDatum, col_ty: SqlType, out: &mut IndexKey
 /// carries its own `pk_col_li` never depends on the catalog constraint list.
 /// A single component keeps TiKV's native `IntHandle` for signed integers;
 /// every multi-column key and every non-signed component is memcomparable.
+/// Empty column lists, missing or dropped columns, NULL components and
+/// unsupported types are errors rather than a missing handle.
 pub fn encode_pk_handle_for_col_li(
   meta: &TableMeta,
   pk_col_li: &[ColId],
   val_li: &[&OwnedDatum],
-) -> Option<Handle> {
+) -> Result<Handle> {
   if pk_col_li.is_empty() || val_li.len() != pk_col_li.len() {
-    return None;
+    return Err(Error::Invalid(
+      "primary key column list does not match the value list",
+    ));
+  }
+  if val_li.iter().any(|value| value.is_null()) {
+    return Err(Error::Invalid("row has no primary key"));
   }
   if let [single] = val_li {
-    let col_ty = meta
-      .column(pk_col_li[0])
-      .map_or(SqlType::Unknown, |col| col.pg_type);
-    return pk_handle_of_value(single, col_ty).ok();
+    let col_ty = pk_col_type(meta, pk_col_li[0])?;
+    return pk_handle_of_value(single, col_ty);
   }
   let mut buf = IndexKeyBuf::with_capacity(pk_col_li.len() * 12);
   for (&cid, &val) in pk_col_li.iter().zip(val_li) {
-    let col_ty = meta.column(cid).map_or(SqlType::Unknown, |col| col.pg_type);
-    encode_pk_col_bytes(val, col_ty, &mut buf)?;
+    let col_ty = pk_col_type(meta, cid)?;
+    encode_pk_col_bytes(val, col_ty, &mut buf)
+      .ok_or(Error::Invalid("unsupported primary key type"))?;
   }
-  Some(Handle::Common(buf.into_vec()))
+  Ok(Handle::Common(buf.into_vec()))
 }
 
-/// Encodes an already-ordered primary-key tuple (aligning 1-to-1 with `pk_col_li(meta)`)
-/// into a storage [`Handle`], or `None` if `meta` has no primary key or any component is invalid.
-pub fn encode_pk_handle_ordered(meta: &TableMeta, val_li: &[&OwnedDatum]) -> Option<Handle> {
-  let pk_li = pk_col_li(meta)?;
-  encode_pk_handle_for_col_li(meta, pk_li, val_li)
+/// Declared type of one primary-key column, rejecting missing or dropped slots.
+fn pk_col_type(meta: &TableMeta, col_id: ColId) -> Result<SqlType> {
+  match meta.column(col_id) {
+    Some(column) if !column.dropped => Ok(column.pg_type),
+    _ => Err(Error::Invalid("primary key column is missing from the table")),
+  }
+}
+
+/// Encodes an already-ordered primary-key tuple into a storage [`Handle`].
+///
+/// The tuple aligns 1-to-1 with [`TableMeta::pk_col_li`]. `Ok(None)` is
+/// returned only when the table declares no primary key; a malformed
+/// descriptor, mismatched value count, missing key column, NULL component or
+/// unsupported type is an error.
+pub fn encode_pk_handle_ordered(
+  meta: &TableMeta,
+  val_li: &[&OwnedDatum],
+) -> Result<Option<Handle>> {
+  let Some(pk_li) = meta.pk_col_li()? else {
+    return Ok(None);
+  };
+  if val_li.len() != pk_li.len() {
+    return Err(Error::Invalid(
+      "primary key value count does not match the table key",
+    ));
+  }
+  encode_pk_handle_for_col_li(meta, pk_li, val_li).map(Some)
+}
+
+/// Encodes the declared primary key from column-keyed borrowed row values.
+///
+/// `Ok(None)` is returned only when `meta` declares no primary key. A missing
+/// key value, NULL, malformed descriptor or unsupported type is an error.
+pub fn encode_pk_handle_row(
+  meta: &TableMeta,
+  row: &[(ColId, OwnedDatum)],
+) -> Result<Option<Handle>> {
+  let Some(pk_li) = meta.pk_col_li()? else {
+    return Ok(None);
+  };
+  let mut val_li = Vec::with_capacity(pk_li.len());
+  for &cid in pk_li {
+    let Some((_, value)) = row.iter().find(|(id, _)| *id == cid) else {
+      return Err(Error::Invalid(
+        "primary key column is missing from the row",
+      ));
+    };
+    val_li.push(value);
+  }
+  encode_pk_handle_for_col_li(meta, pk_li, &val_li).map(Some)
 }
 
 /// Encodes a non-empty strict prefix of a composite primary key into the
@@ -258,17 +303,23 @@ pub fn encode_pk_handle_ordered(meta: &TableMeta, val_li: &[&OwnedDatum]) -> Opt
 pub(crate) fn encode_pk_prefix_ordered(
   meta: &TableMeta,
   val_li: &[&OwnedDatum],
-) -> Option<Vec<u8>> {
-  let pk_li = pk_col_li(meta)?;
+) -> Result<Option<Vec<u8>>> {
+  let Some(pk_li) = meta.pk_col_li()? else {
+    return Ok(None);
+  };
   if val_li.is_empty() || val_li.len() >= pk_li.len() {
-    return None;
+    return Ok(None);
+  }
+  if val_li.iter().any(|value| value.is_null()) {
+    return Err(Error::Invalid("row has no primary key"));
   }
   let mut buf = IndexKeyBuf::with_capacity(val_li.len() * 12);
   for (&cid, &val) in pk_li.iter().zip(val_li) {
-    let col_ty = meta.column(cid).map_or(SqlType::Unknown, |col| col.pg_type);
-    encode_pk_col_bytes(val, col_ty, &mut buf)?;
+    let col_ty = pk_col_type(meta, cid)?;
+    encode_pk_col_bytes(val, col_ty, &mut buf)
+      .ok_or(Error::Invalid("unsupported primary key type"))?;
   }
-  Some(buf.into_vec())
+  Ok(Some(buf.into_vec()))
 }
 
 /// Declared type of one pushed key or output column.

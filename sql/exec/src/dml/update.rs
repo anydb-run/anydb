@@ -1,6 +1,11 @@
 /// Primary-key columns of a store, falling back to its handle column.
-pub(crate) fn declared_pk_col_li(store: &TableStore) -> Vec<ColId> {
-  pk_col_li(store.meta()).map_or_else(|| vec![store.handle_col()], <[ColId]>::to_vec)
+pub(crate) fn declared_pk_col_li(store: &TableStore) -> Result<Vec<ColId>> {
+  Ok(
+    store
+      .meta()
+      .pk_col_li()?
+      .map_or_else(|| vec![store.handle_col()], <[ColId]>::to_vec),
+  )
 }
 
 /// Static schema of one `UPDATE` target.
@@ -18,13 +23,13 @@ pub struct UpdateCfg {
 
 impl UpdateCfg {
   /// Builds a configuration over the full table projection.
-  pub fn full(store: &TableStore, out_ty: Vec<SqlType>) -> Self {
-    Self {
+  pub fn full(store: &TableStore, out_ty: Vec<SqlType>) -> Result<Self> {
+    Ok(Self {
       projection: store.full_projection(),
-      pk_col_li: declared_pk_col_li(store),
+      pk_col_li: declared_pk_col_li(store)?,
       out_ty,
       where_pred: None,
-    }
+    })
   }
 }
 

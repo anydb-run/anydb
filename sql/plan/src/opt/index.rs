@@ -8,7 +8,7 @@
 //! without importing a storage or wire crate.
 
 use anydb_base::{ColId, OwnedDatum, ScopeId, SqlType};
-use anydb_catalog::{ConstraintKind, IndexKeyAttr, IndexMeta, TableMeta};
+use anydb_catalog::{IndexKeyAttr, IndexMeta, TableMeta};
 use anydb_expr::{BinaryOp, ExprId, ExprIr, UnaryOp};
 use anydb_index::ScalarValue;
 
@@ -139,17 +139,7 @@ pub struct IndexChoice<'a> {
 /// Returns `None` when the table has no primary key or one of its columns was
 /// dropped, because such a handle can no longer address a stored row.
 pub fn primary_key_col_li(meta: &TableMeta) -> Option<&[ColId]> {
-  meta
-    .constraint_li
-    .iter()
-    .find(|constraint| constraint.kind == ConstraintKind::PrimaryKey)
-    .map(|constraint| constraint.col_li.as_slice())
-    .filter(|col_li| {
-      !col_li.is_empty()
-        && col_li
-          .iter()
-          .all(|col_id| meta.column(*col_id).is_some_and(|column| !column.dropped))
-    })
+  meta.pk_col_li().ok().flatten()
 }
 
 /// Whether `pred_li` pins every primary-key column to one equality value.

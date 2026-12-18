@@ -13,13 +13,13 @@ pub struct DeleteCfg {
 
 impl DeleteCfg {
   /// Builds a configuration over the full table projection.
-  pub fn full(store: &TableStore, out_ty: Vec<SqlType>) -> Self {
-    Self {
+  pub fn full(store: &TableStore, out_ty: Vec<SqlType>) -> Result<Self> {
+    Ok(Self {
       projection: store.full_projection(),
-      pk_col_li: declared_pk_col_li(store),
+      pk_col_li: declared_pk_col_li(store)?,
       out_ty,
       where_pred: None,
-    }
+    })
   }
 }
 

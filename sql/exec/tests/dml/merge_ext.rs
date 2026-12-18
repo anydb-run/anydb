@@ -410,8 +410,8 @@ fn reordered_merge_host(
   TestDmlHost::new(meta)
     .with_fixed_partition(
       target,
-      ColId::new(11),
-      Some(vec![ColId::new(11), ColId::new(12), ColId::new(13)]),
+      ColId::new(14),
+      Some(vec![ColId::new(14), ColId::new(15), ColId::new(13)]),
     )
     .on_validate_fk(move |_, _, new_row, _| {
       validate_fk_li.borrow_mut().push(new_row.to_vec());
@@ -443,10 +443,10 @@ fn merge_insert_remaps_a_reordered_child_pk_and_hook_rows() -> TestResult {
     child_meta.phys_table_id = 2048;
     child_meta.column_li = vec![
       ColumnMeta::new(ColId::new(13), "seq", SqlType::Int8),
-      ColumnMeta::new(ColId::new(11), "id", SqlType::Int8),
-      ColumnMeta::new(ColId::new(12), "name", SqlType::Text),
+      ColumnMeta::new(ColId::new(14), "id", SqlType::Int8),
+      ColumnMeta::new(ColId::new(15), "name", SqlType::Text),
     ];
-    let child_store = TableStore::new(child_meta.clone(), ColId::new(11))?;
+    let child_store = TableStore::new(child_meta.clone(), ColId::new(14))?;
     let target = Box::new(PhysExec::Values(ValuesExec::new(
       vec![SqlType::Int8, SqlType::Text, SqlType::Int8],
       Vec::new(),
@@ -529,7 +529,7 @@ fn merge_insert_remaps_a_reordered_child_pk_and_hook_rows() -> TestResult {
       .get_projected_row(
         &mut guard,
         &Handle::Int(42),
-        &[ColId::new(11), ColId::new(12), ColId::new(13)],
+        &[ColId::new(14), ColId::new(15), ColId::new(13)],
       )
       .await?
       .ok_or("the child must own the merged row under the seq handle")?;

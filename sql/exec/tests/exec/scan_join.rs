@@ -252,7 +252,7 @@ fn insert_lineitem(
     OwnedDatum::Int8(quantity),
   ];
   let ref_li = [&val_li[0], &val_li[1]];
-  let handle = anydb_exec::encode_pk_handle_ordered(store.meta(), &ref_li)
+  let handle = anydb_exec::encode_pk_handle_ordered(store.meta(), &ref_li)?
     .ok_or(Error::Invalid("invalid lineitem key"))?;
   store.insert(
     txn,
@@ -279,7 +279,7 @@ fn insert_partsupp(
     OwnedDatum::Int8(availqty),
   ];
   let ref_li = [&val_li[0], &val_li[1]];
-  let handle = anydb_exec::encode_pk_handle_ordered(store.meta(), &ref_li)
+  let handle = anydb_exec::encode_pk_handle_ordered(store.meta(), &ref_li)?
     .ok_or(Error::Invalid("invalid partsupp key"))?;
   store.insert(
     txn,

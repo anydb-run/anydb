@@ -259,7 +259,7 @@ impl<B: KvClient> PkLookupJoinExec<B> {
             continue;
           }
           let key_idx = if point_key {
-            let Some(handle) = encode_pk_handle_ordered(meta, &key_val_li) else {
+            let Some(handle) = encode_pk_handle_ordered(meta, &key_val_li)? else {
               row_slot_li.push(None);
               continue;
             };
@@ -273,7 +273,7 @@ impl<B: KvClient> PkLookupJoinExec<B> {
               Some(idx)
             }
           } else {
-            let Some(prefix) = encode_pk_prefix_ordered(meta, &key_val_li) else {
+            let Some(prefix) = encode_pk_prefix_ordered(meta, &key_val_li)? else {
               row_slot_li.push(None);
               continue;
             };

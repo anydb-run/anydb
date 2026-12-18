@@ -69,7 +69,6 @@ impl<B: KvClient> DmlHostSpi<B> for BaseHost<B> {
       );
     }
     anydb_exec::encode_pk_handle_for_col_li(store.meta(), pk_col_li, &val_li)
-      .ok_or(Error::Invalid("unsupported primary key type"))
   }
 
   fn coerce_value(

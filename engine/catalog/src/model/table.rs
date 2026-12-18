@@ -423,6 +423,43 @@ pub struct TableMeta {
 }
 
 impl TableMeta {
+  /// Declared primary-key columns in declaration order.
+  ///
+  /// `Ok(None)` is returned only when the table declares no primary key. A
+  /// malformed primary-key constraint (empty or referencing a missing or
+  /// dropped column) is an error so callers never confuse it with a
+  /// primary-key-less table.
+  pub fn pk_col_li(&self) -> Result<Option<&[ColId]>> {
+    let Some(constraint) = self
+      .constraint_li
+      .iter()
+      .find(|constraint| constraint.kind == ConstraintKind::PrimaryKey)
+    else {
+      return Ok(None);
+    };
+    if constraint.col_li.is_empty() {
+      return Err(Error::InvalidTable {
+        reason: "primary key constraint has no columns",
+      });
+    }
+    for &col_id in &constraint.col_li {
+      match self.column(col_id) {
+        Some(column) if !column.dropped => {}
+        Some(_) => {
+          return Err(Error::InvalidTable {
+            reason: "primary key references a dropped column",
+          });
+        }
+        None => {
+          return Err(Error::InvalidTable {
+            reason: "primary key references a missing column",
+          });
+        }
+      }
+    }
+    Ok(Some(constraint.col_li.as_slice()))
+  }
+
   /// Whether this table uses a Mode A shared physical template.
   #[inline]
   pub fn is_shared(&self) -> bool {
@@ -438,22 +475,10 @@ impl TableMeta {
   /// integer handle in the row-key suffix. The primary-key constraint is
   /// persisted with the descriptor, so the kind survives every reload.
   pub fn handle_kind(&self) -> HandleKind {
-    let Some(pk) = self
-      .constraint_li
-      .iter()
-      .find(|constraint| constraint.kind == ConstraintKind::PrimaryKey)
-    else {
+    let Ok(Some(pk_col_li)) = self.pk_col_li() else {
       return HandleKind::IntHandle;
     };
-    let usable = !pk.col_li.is_empty()
-      && pk
-        .col_li
-        .iter()
-        .all(|col_id| self.column(*col_id).is_some_and(|column| !column.dropped));
-    if !usable {
-      return HandleKind::IntHandle;
-    }
-    if let [single] = pk.col_li.as_slice()
+    if let [single] = pk_col_li
       && let Some(column) = self.column(*single)
       && is_int_handle_type(column.pg_type)
     {

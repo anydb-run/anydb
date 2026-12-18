@@ -6,7 +6,7 @@
 //! [`crate::opt::OptimizerPipeline`] through [`StatsCatalogSpi`].
 
 use anydb_base::{ColId, SqlType, TableId};
-use anydb_catalog::{ColumnMeta, ConstraintKind, TableMeta};
+use anydb_catalog::{ColumnMeta, TableMeta};
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
@@ -148,12 +148,9 @@ impl StatsCatalog {
       return Ok(false);
     };
 
-    let lead_pk = meta.and_then(|m| {
-      m.constraint_li
-        .iter()
-        .find(|c| c.kind == ConstraintKind::PrimaryKey)
-        .and_then(|c| c.col_li.first().copied())
-    });
+    let lead_pk = meta
+      .and_then(|m| m.pk_col_li().ok().flatten())
+      .and_then(|pk| pk.first().copied());
 
     // Order columns according to catalog active columns when `meta` is known,
     // appending any extra analyzed column ids in decode order.

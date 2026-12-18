@@ -254,6 +254,12 @@ impl From<AnyDbStoreError> for Error {
   }
 }
 
+impl From<CatalogError> for Error {
+  fn from(error: CatalogError) -> Self {
+    Self::Base(Box::new(AnydbBaseError::from(error)))
+  }
+}
+
 impl From<anydb_kv::KvError> for Error {
   fn from(error: anydb_kv::KvError) -> Self {
     Self::Kv(Box::new(error))

@@ -121,7 +121,7 @@ fn insert_lineitem(
     .iter()
     .map(|cid| &val_li[cid.get().saturating_sub(1) as usize])
     .collect();
-  let handle = anydb_exec::encode_pk_handle_ordered(store.meta(), &ref_li)
+  let handle = anydb_exec::encode_pk_handle_ordered(store.meta(), &ref_li)?
     .ok_or(ExecError::Invalid("invalid lineitem key"))?;
   store.insert(
     txn,

@@ -34,7 +34,7 @@ use crate::{
   expr::{Predicate, ScalarExpr, as_bool},
   operator::{ExecutorMeta, PhysExec, collect_work_mem_async},
   runtime_filter::canonical_encode,
-  scan::{datum_to_i64, encode_pk_handle_for_col_li, pk_col_li, project_row},
+  scan::{datum_to_i64, encode_pk_handle_for_col_li, project_row},
 };
 
 include!("dml/host.rs");

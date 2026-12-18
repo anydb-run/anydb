@@ -41,8 +41,7 @@ fn composite_primary_key_addresses_every_key_part() -> TestResult {
 
     let meta = composite_meta();
     let pk_li = [ColId::new(1), ColId::new(2)];
-    let first = encode_pk_handle_for_col_li(&meta, &pk_li, &[&int(1), &text("b")])
-      .ok_or("composite handle")?;
+    let first = encode_pk_handle_for_col_li(&meta, &pk_li, &[&int(1), &text("b")])?;
     assert!(first.is_common());
     let read_store = TableStore::new(composite_meta(), ColId::new(1))?;
     let mut txn = txn.lock().await;
@@ -56,8 +55,7 @@ fn composite_primary_key_addresses_every_key_part() -> TestResult {
       .ok_or("composite row missing")?;
     assert_eq!(row[2].1, int(11));
 
-    let second = encode_pk_handle_for_col_li(&meta, &pk_li, &[&int(2), &text("a")])
-      .ok_or("composite handle")?;
+    let second = encode_pk_handle_for_col_li(&meta, &pk_li, &[&int(2), &text("a")])?;
     assert_ne!(first, second);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -92,8 +90,7 @@ fn point_lookup_coerces_a_constant_to_the_column_type() -> TestResult {
   let from_int = pk_handle_of_value(&OwnedDatum::Uint4(7), col_ty)?;
   let from_uint = pk_handle_of_value(&OwnedDatum::Uint8(7), col_ty)?;
   assert_eq!(from_int, from_uint);
-  let text = encode_pk_handle_for_col_li(&table_meta(), &[ColId::new(2)], &[&text("a")])
-    .ok_or("text handle")?;
+  let text = encode_pk_handle_for_col_li(&table_meta(), &[ColId::new(2)], &[&text("a")])?;
   assert!(matches!(text, Handle::Common(_)));
   Ok(())
 }

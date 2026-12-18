@@ -112,13 +112,13 @@ async fn encode_prefix_key<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     ref_li.extend(owned_li.iter());
   }
   if point_key {
-    let Some(handle) = encode_pk_handle_ordered(meta, &ref_li) else {
+    let Some(handle) = encode_pk_handle_ordered(meta, &ref_li)? else {
       return Ok(None);
     };
     let bytes = handle.encode_handle();
     Ok(Some((bytes, Some(handle))))
   } else {
-    let Some(prefix) = encode_pk_prefix_ordered(meta, &ref_li) else {
+    let Some(prefix) = encode_pk_prefix_ordered(meta, &ref_li)? else {
       return Ok(None);
     };
     Ok(Some((prefix, None)))

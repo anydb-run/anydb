@@ -20,7 +20,7 @@ use anydb_base::{
   ColId, Datum, KeyBound, KeyRange, LockStrength, LockWait, OwnedDatum, SqlDecimal, SqlType,
   TableId, TimeoutBudget, cold_stack, strinc,
 };
-use anydb_catalog::{ConstraintKind, IndexMeta, TableMeta};
+use anydb_catalog::{IndexMeta, TableMeta};
 use anydb_index::{
   Handle, IndexEntry, IndexKeyBuf, IndexSpec, compile_expr, encode_key_col_into,
   supports_tikv_index_pushdown_type_li,

@@ -332,7 +332,6 @@ pub(crate) fn handle_of_row(
     );
   }
   encode_pk_handle_for_col_li(store.meta(), pk_col_li, &val_li)
-    .ok_or(Error::Invalid("unsupported primary key type"))
 }
 
 /// Builds the storage handle of one scanned row.
