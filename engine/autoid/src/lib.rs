@@ -19,20 +19,14 @@
 mod cache;
 mod error;
 mod model;
-mod pool;
 mod store;
 mod sysid;
 
 pub use cache::{AutoIdSlot, BoundedAutoIdCache};
 pub use error::{AutoIdErr, Result};
 pub use model::{
-  AutoIdCfg, AutoIdKey, AutoIdKind, DEFAULT_AUTO_RANDOM_BITS, DEFAULT_SHARD_ROW_ID_BITS,
-  GLOBAL_SHARD_BITS, GLOBAL_SHARD_CNT, MAX_SHARD_BITS, PHYS_EXTENT_BAND_END, PHYS_TABLE_BAND_BASE,
-  ShardIdCfg, bounded_sharded_id, global_id, global_split, scatter_seq,
-};
-pub use pool::{
-  AutoIdPoolClient, AutoIdPoolServer, DEFAULT_POOL_CAP, PoolAbandon, pool_channel,
-  pool_channel_with_cap,
+  AutoIdCfg, AutoIdKey, AutoIdKind, GLOBAL_SHARD_BITS, GLOBAL_SHARD_CNT, PHYS_EXTENT_BAND_END,
+  PHYS_TABLE_BAND_BASE, bounded_sharded_id, global_id, global_split, scatter_seq,
 };
 pub use store::{AutoIdStore, FetchReq, TiKvAutoIdStore};
 pub use sysid::SysIdAllocator;

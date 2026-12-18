@@ -1,6 +1,6 @@
 //! Configuration, cache key and identifier domains of the auto-increment layer.
 
-use anydb_base::{EngineKind, biject64};
+use anydb_base::EngineKind;
 use anydb_catalog::AUTOID_KIND_COLUMN;
 
 use crate::error::{AutoIdErr, Result};
@@ -323,110 +323,6 @@ impl AutoIdKind {
   #[inline]
   pub(crate) const fn is_32bit(self) -> bool {
     matches!(self, Self::Int2 | Self::Int4 | Self::Oid)
-  }
-}
-
-/// Default shard width of `SHARD_ROW_ID_BITS`.
-pub const DEFAULT_SHARD_ROW_ID_BITS: u8 = 4;
-/// Default shard width of `AUTO_RANDOM`.
-pub const DEFAULT_AUTO_RANDOM_BITS: u8 = 5;
-/// Largest supported shard width.
-///
-/// Six bits leave a 57-bit non-negative sequence, so every encoded identifier
-/// stays below `i64::MAX` and keeps the sign bit clear as TiDB requires.
-pub const MAX_SHARD_BITS: u8 = 6;
-
-/// Shard width of one `SHARD_ROW_ID_BITS` or `AUTO_RANDOM` column.
-///
-/// The encoding is `0 | seq(63 - bits) | shard(bits)`, identical to TiDB, so a
-/// row id never turns negative and a leading shard prefix spreads concurrent
-/// inserts across `2^bits` key ranges. The shard width is a pure column
-/// property: enabling it never schedules a `SplitRegion`, so a small table
-/// stays on one Region and keeps 1PC writes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ShardIdCfg {
-  bits: u8,
-}
-
-impl ShardIdCfg {
-  /// Builds the `SHARD_ROW_ID_BITS` configuration of one column.
-  ///
-  /// # Errors
-  ///
-  /// Returns [`AutoIdErr::Config`] when `bits` exceeds [`MAX_SHARD_BITS`].
-  #[inline]
-  pub const fn shard_row_id(bits: u8) -> Result<Self> {
-    Self::new(bits)
-  }
-
-  /// Builds the `AUTO_RANDOM(shard_bits)` configuration of one column.
-  ///
-  /// `AUTO_RANDOM` shares the row-id layout: the allocator supplies `seq` and
-  /// the storage layer fills the shard field, so the two primitives cannot
-  /// diverge.
-  ///
-  /// # Errors
-  ///
-  /// Returns [`AutoIdErr::Config`] when `bits` exceeds [`MAX_SHARD_BITS`].
-  #[inline]
-  pub const fn auto_random(bits: u8) -> Result<Self> {
-    Self::new(bits)
-  }
-
-  const fn new(bits: u8) -> Result<Self> {
-    if bits > MAX_SHARD_BITS {
-      return Err(AutoIdErr::Config {
-        reason: "shard bits exceed the supported 57-bit sequence",
-      });
-    }
-    Ok(Self { bits })
-  }
-
-  /// Number of shard bits.
-  #[inline]
-  pub const fn bits(self) -> u8 {
-    self.bits
-  }
-
-  /// Number of distinct shards.
-  #[inline]
-  pub const fn shard_cnt(self) -> u64 {
-    1_u64 << self.bits
-  }
-
-  /// Largest sequence that still fits beside the shard field.
-  #[inline]
-  pub const fn seq_max(self) -> i64 {
-    i64::MAX >> self.bits
-  }
-
-  /// Picks a shard from an arbitrary tag such as a core id or a hash.
-  #[inline]
-  pub const fn shard_for(self, tag: u64) -> u64 {
-    biject64(tag) & (self.shard_cnt() - 1)
-  }
-
-  /// Encodes one `(seq, shard)` pair as a non-negative row id.
-  ///
-  /// # Errors
-  ///
-  /// Returns [`AutoIdErr::Overflow`] when either field does not fit.
-  pub const fn encode(self, seq: i64, shard: u64) -> Result<i64> {
-    if seq < 0 || seq > self.seq_max() || shard >= self.shard_cnt() {
-      return Err(AutoIdErr::Overflow {
-        max: self.seq_max(),
-      });
-    }
-    Ok((seq << self.bits) | shard as i64)
-  }
-
-  /// Splits one row id back into `(seq, shard)`, rejecting a negative value.
-  #[inline]
-  pub const fn decode(self, id: i64) -> Option<(i64, u64)> {
-    if id < 0 {
-      return None;
-    }
-    Some((id >> self.bits, id as u64 & (self.shard_cnt() - 1)))
   }
 }
 

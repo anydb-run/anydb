@@ -59,10 +59,6 @@ pub enum AutoIdErr {
     attempt: u32,
   },
 
-  /// The cross-core pool channel closed before a reply arrived.
-  #[error("auto-id pool channel closed")]
-  ChannelClosed,
-
   /// The storage layer failed.
   #[error(transparent)]
   Kv(#[from] anydb_kv::KvError),
@@ -108,7 +104,6 @@ impl From<AutoIdErr> for anydb_base::Error {
       AutoIdErr::EmptyBatch => Self::InvalidParameter("auto-id batch must cover at least one row"),
       AutoIdErr::CorruptWatermark => Self::Codec("auto-id watermark"),
       AutoIdErr::Conflict { .. } => Self::Conflict,
-      AutoIdErr::ChannelClosed => Self::Internal("auto-id pool channel closed"),
       AutoIdErr::Kv(err) => err.into(),
     }
   }
@@ -116,7 +111,7 @@ impl From<AutoIdErr> for anydb_base::Error {
 
 /// Fails fast when the caller statement budget already expired.
 ///
-/// One helper is shared by the cache, pool and store, so every allocation path
+/// One helper is shared by the cache, allocator and store, so every allocation path
 /// reports the same timeout kind.
 pub(crate) fn check_budget(budget: &TimeoutBudget) -> Result<()> {
   if let Some(kind) = budget.expired_kind(Instant::now()) {

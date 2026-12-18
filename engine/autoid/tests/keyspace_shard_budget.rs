@@ -1,20 +1,16 @@
-//! Role keyspace isolation, 64-shard global meta domains, physical extent
-//! separation and budget-bounded pool waits.
+//! Role keyspace isolation, 64-shard global meta domains and physical extent
+//! separation.
 
 pub mod support;
 
-use std::{
-  error,
-  time::{Duration, Instant},
-};
+use std::error;
 
 use anydb_autoid::{
   AutoIdCfg, AutoIdErr, AutoIdKey, AutoIdKind, GLOBAL_SHARD_CNT, PHYS_EXTENT_BAND_END,
-  PHYS_TABLE_BAND_BASE, SysIdAllocator, bounded_sharded_id, global_split, pool_channel,
+  PHYS_TABLE_BAND_BASE, SysIdAllocator, bounded_sharded_id, global_split,
 };
-use anydb_base::{EngineKind, OrgId, TimeoutBudget, TimeoutKind};
+use anydb_base::{EngineKind, OrgId, TimeoutBudget};
 use anydb_catalog::FIRST_USER_PHYS_TABLE_ID;
-use anydb_kv::KvError;
 use hio::MockRuntime;
 use ihash::{HashSet, HashSetExt};
 use support::MemAutoIdStore;
@@ -23,16 +19,6 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 
 fn allocator() -> Result<SysIdAllocator<MemAutoIdStore>, AutoIdErr> {
   SysIdAllocator::new(MemAutoIdStore::new(), AutoIdCfg::default())
-}
-
-/// Statement budget that lets one immediate ring send through but expires
-/// before a reply that nobody serves.
-fn short_budget() -> TimeoutBudget {
-  TimeoutBudget::new(Some(Instant::now() + Duration::from_millis(5)), None, None)
-}
-
-fn timed_out(err: &AutoIdErr) -> bool {
-  matches!(err, AutoIdErr::Kv(KvError::Timeout(TimeoutKind::Statement)))
 }
 
 #[test]
@@ -168,45 +154,6 @@ fn physical_extents_stay_below_sharded_table_ids() -> TestResult {
       let col_key = AutoIdKey::column(1, 1, phys as u64, 1);
       assert_eq!(col_key.column_table_id(), phys as u64);
     }
-    Ok::<(), Box<dyn error::Error>>(())
-  })?;
-  Ok(())
-}
-
-#[test]
-fn pool_client_stops_at_the_statement_budget_and_server_records_abandonment() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
-    let alloc = allocator()?;
-    let (mut server, client) = pool_channel(alloc);
-    let key = AutoIdKey::system(AutoIdKind::Int8, 7, 0);
-
-    let acquire = client
-      .acquire(key, AutoIdKind::Int8, 4, short_budget())
-      .await;
-    assert!(
-      acquire.as_ref().is_err_and(timed_out),
-      "client must stop at its budget: {acquire:?}"
-    );
-    assert_eq!(server.abandoned_cnt(), 0);
-    assert!(server.serve_one(0, TimeoutBudget::empty()).await?);
-    assert_eq!(server.abandoned_cnt(), 1);
-    let acquire_diag = server.last_abandon().ok_or("missing acquire abandon")?;
-    assert_eq!(acquire_diag.key, key);
-    assert_eq!(acquire_diag.kind, AutoIdKind::Int8);
-    assert_eq!(acquire_diag.lost, 4);
-
-    let reset = client
-      .reset(key, AutoIdKind::Int8, 100, short_budget())
-      .await;
-    assert!(
-      reset.as_ref().is_err_and(timed_out),
-      "reset must stop at its budget: {reset:?}"
-    );
-    assert!(server.serve_one(0, TimeoutBudget::empty()).await?);
-    assert_eq!(server.abandoned_cnt(), 2);
-    let reset_diag = server.last_abandon().ok_or("missing reset abandon")?;
-    assert_eq!(reset_diag.lost, 0);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

@@ -1,14 +1,13 @@
-//! Five-tuple gap closure primitives: sharded globals, role domains, physical
-//! extents, the cross-core pool and shard-width row ids.
+//! Five-tuple gap closure primitives: sharded globals, role domains and
+//! physical extents.
 
 pub mod support;
 
 use std::error;
 
 use anydb_autoid::{
-  AutoIdCfg, AutoIdErr, AutoIdKey, AutoIdKind, DEFAULT_AUTO_RANDOM_BITS, DEFAULT_SHARD_ROW_ID_BITS,
-  GLOBAL_SHARD_CNT, MAX_SHARD_BITS, ShardIdCfg, SysIdAllocator, global_id, global_split,
-  pool_channel, scatter_seq,
+  AutoIdCfg, AutoIdErr, AutoIdKey, GLOBAL_SHARD_CNT, SysIdAllocator, global_id, global_split,
+  scatter_seq,
 };
 use anydb_base::{EngineKind, OrgId, TimeoutBudget};
 use anydb_catalog::FIRST_USER_PHYS_TABLE_ID;
@@ -19,43 +18,6 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 
 fn allocator() -> Result<SysIdAllocator<MemAutoIdStore>, AutoIdErr> {
   SysIdAllocator::new(MemAutoIdStore::new(), AutoIdCfg::default())
-}
-
-#[test]
-fn shard_row_id_and_auto_random_share_a_non_negative_layout() -> TestResult {
-  assert_eq!(DEFAULT_SHARD_ROW_ID_BITS, 4);
-  assert_eq!(DEFAULT_AUTO_RANDOM_BITS, 5);
-
-  let shard = ShardIdCfg::shard_row_id(DEFAULT_SHARD_ROW_ID_BITS)?;
-  assert_eq!(shard.shard_cnt(), 16);
-  let id = shard.encode(5, 3)?;
-  assert_eq!(id, 5 << 4 | 3);
-  assert!(id >= 0);
-  assert_eq!(shard.decode(id), Some((5, 3)));
-
-  let random = ShardIdCfg::auto_random(DEFAULT_AUTO_RANDOM_BITS)?;
-  assert_eq!(random.shard_cnt(), 32);
-  let encoded = random.encode(random.seq_max(), 31)?;
-  assert!(encoded >= 0);
-  assert_eq!(random.decode(encoded), Some((random.seq_max(), 31)));
-
-  assert!(matches!(
-    ShardIdCfg::shard_row_id(MAX_SHARD_BITS + 1),
-    Err(AutoIdErr::Config { .. })
-  ));
-  assert!(matches!(
-    shard.encode(shard.seq_max() + 1, 0),
-    Err(AutoIdErr::Overflow { .. })
-  ));
-  assert!(matches!(
-    shard.encode(1, shard.shard_cnt()),
-    Err(AutoIdErr::Overflow { .. })
-  ));
-  // A shard tag always lands inside the configured width.
-  for tag in 0..64 {
-    assert!(shard.shard_for(tag) < shard.shard_cnt());
-  }
-  Ok(())
 }
 
 #[test]
@@ -172,47 +134,14 @@ fn physical_extents_are_lazy_and_grow_exponentially() -> TestResult {
 }
 
 #[test]
-fn pool_client_receives_disjoint_segments_from_one_server() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
-    let alloc = allocator()?;
-    let (mut server, client) = pool_channel(alloc);
-    let budget = TimeoutBudget::empty();
-    let key = AutoIdKey::system(AutoIdKind::Int8, 7, 0);
-
-    let (first, served) = hio::join(client.acquire(key, AutoIdKind::Int8, 4, budget), async {
-      let served = server.serve_one(0, budget).await?;
-      Ok::<bool, AutoIdErr>(served)
-    })
-    .await;
-    assert!(served?);
-    let first = first?;
-    assert_eq!(first, 1..=4);
-
-    let (second, served) = hio::join(client.acquire(key, AutoIdKind::Int8, 4, budget), async {
-      let served = server.serve_one(0, budget).await?;
-      Ok::<bool, AutoIdErr>(served)
-    })
-    .await;
-    assert!(served?);
-    assert_eq!(second?, 5..=8);
-
-    let (reset, served) = hio::join(client.reset(key, AutoIdKind::Int8, 100, budget), async {
-      let served = server.serve_one(0, budget).await?;
-      Ok::<bool, AutoIdErr>(served)
-    })
-    .await;
-    assert!(served?);
-    assert_eq!(reset?, 100);
-
-    let (after, served) = hio::join(client.acquire(key, AutoIdKind::Int8, 2, budget), async {
-      let served = server.serve_one(0, budget).await?;
-      Ok::<bool, AutoIdErr>(served)
-    })
-    .await;
-    assert!(served?);
-    assert_eq!(after?, 101..=102);
-    Ok::<(), Box<dyn error::Error>>(())
-  })?;
+fn r9k6a_global_shard_ids_keep_positive_high_layout() -> TestResult {
+  for shard in [0, 1, GLOBAL_SHARD_CNT - 1] {
+    let id = global_id(7, shard).ok_or("global id overflow")?;
+    assert!(id >= 0);
+    assert_eq!(id as u64 & (GLOBAL_SHARD_CNT - 1), shard);
+    assert_eq!(global_split(id), Some((scatter_seq(7), shard)));
+  }
+  let max = global_id(1_u64 << 57, 0);
+  assert_eq!(max, None);
   Ok(())
 }
