@@ -52,7 +52,6 @@ fn r9k17b_big_precision_and_extremes_match_parse() {
     "-1e-400",
   ];
   for text in cases {
-    let numeric = SqlDecimal::from_str(text).expect("numeric literal");
     assert_matches_parse(text);
   }
 }
