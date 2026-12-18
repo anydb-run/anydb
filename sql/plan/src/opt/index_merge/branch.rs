@@ -1,6 +1,7 @@
 use anydb_index::index_key_order_preserving;
 
 use super::{predicate::*, *};
+use crate::opt::keyrange::{int_handle_successor, max_lower, min_upper};
 
 /// Result of deriving the static key ranges of one `OR` branch.
 enum BranchBuild {
@@ -182,8 +183,8 @@ fn build_secondary_branch(req: &BranchBuildReq<'_>, index: &IndexMeta) -> Option
       .filter(|p| p.col_id == range_col && p.class == PredClass::Range)
     {
       let (cand_lo, cand_hi) = encode_range_pred(plan, pred, &prefix_vec, false)?;
-      lower = tighter_lower(lower, cand_lo);
-      upper = tighter_upper(upper, cand_hi);
+      lower = max_lower(lower, cand_lo);
+      upper = min_upper(upper, cand_hi);
     }
 
     let Some(range_li) = non_empty_range_li(KeyRange::with_bound(lower, upper)) else {
@@ -250,18 +251,15 @@ fn build_pk_branch(req: &BranchBuildReq<'_>) -> Option<BranchBuild> {
       let val = datum_as_i64(&datum)?;
       let raw = encode_i64(val).to_vec();
       match pred.op {
-        BinaryOp::Gt => {
-          let lo = match strinc(&raw) {
-            Some(next) => KeyBound::Included(next),
-            None => KeyBound::Excluded(raw),
-          };
-          lower = tighter_lower(lower, lo);
-        }
-        BinaryOp::Ge => lower = tighter_lower(lower, KeyBound::Included(raw)),
-        BinaryOp::Lt => upper = tighter_upper(upper, KeyBound::Excluded(raw)),
+        BinaryOp::Gt => match int_handle_successor(&raw) {
+          Some(next) => lower = max_lower(lower, KeyBound::Included(next)),
+          None => return Some(BranchBuild::Empty),
+        },
+        BinaryOp::Ge => lower = max_lower(lower, KeyBound::Included(raw)),
+        BinaryOp::Lt => upper = min_upper(upper, KeyBound::Excluded(raw)),
         BinaryOp::Le => {
-          let hi = strinc(&raw).map_or(KeyBound::Unbounded, KeyBound::Excluded);
-          upper = tighter_upper(upper, hi);
+          let hi = int_handle_successor(&raw).map_or(KeyBound::Unbounded, KeyBound::Excluded);
+          upper = min_upper(upper, hi);
         }
         _ => return None,
       }
@@ -312,8 +310,8 @@ fn build_pk_branch(req: &BranchBuildReq<'_>) -> Option<BranchBuild> {
       .filter(|p| p.col_id == range_col && p.class == PredClass::Range)
     {
       let (cand_lo, cand_hi) = encode_range_pred(plan, pred, &prefix_vec, true)?;
-      lower = tighter_lower(lower, cand_lo);
-      upper = tighter_upper(upper, cand_hi);
+      lower = max_lower(lower, cand_lo);
+      upper = min_upper(upper, cand_hi);
     }
     let Some(range_li) = non_empty_range_li(KeyRange::with_bound(lower, upper)) else {
       return Some(BranchBuild::Empty);

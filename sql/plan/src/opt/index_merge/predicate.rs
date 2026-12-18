@@ -1,7 +1,10 @@
 use anydb_index::index_key_order_preserving;
 
 use super::*;
-use crate::opt::keyrange::{is_lossless_text_cast, is_lossless_widening_cast, is_text_cast_type};
+use crate::opt::keyrange::{
+  ColumnRange, comparison_column_range, is_lossless_text_cast, is_text_cast_type,
+  like_column_range, literal_text, prefix_bound, strip_lossless_cast,
+};
 
 pub(super) fn encode_range_pred(
   plan: &PlanRef<'_>,
@@ -26,88 +29,43 @@ pub(super) fn encode_range_pred(
       strinc(prefix).map_or(KeyBound::Unbounded, KeyBound::Excluded)
     }
   };
+  let place = |bound: KeyBound, default: KeyBound| match bound {
+    KeyBound::Unbounded => default,
+    _ => prefix_bound(prefix, bound),
+  };
 
   if pred.op == BinaryOp::Like {
     let text = literal_text(plan, pred.lit_expr)?;
-    if text.contains('\\') {
-      return None;
-    }
-    let end = text.find(['%', '_']).unwrap_or(text.len());
-    if end == 0 {
-      return None;
-    }
-    let prefix_str = &text[..end];
-    let mut lo_buf = IndexKeyBuf::from_slice(prefix);
-    encode_key_col_into(Datum::Text(prefix_str), &mut lo_buf).ok()?;
-    let lo = KeyBound::Included(lo_buf.to_vec());
-    let hi = match strinc(prefix_str.as_bytes()) {
-      Some(next_str_bytes) => {
-        let mut hi_buf = IndexKeyBuf::from_slice(prefix);
-        encode_key_col_into(Datum::Bytea(&next_str_bytes), &mut hi_buf).ok()?;
-        KeyBound::Excluded(hi_buf.to_vec())
-      }
-      None => default_upper(),
-    };
+    let (lo, hi, _exact) = like_column_range(text, |raw| {
+      let mut buf = IndexKeyBuf::new();
+      encode_key_col_into(Datum::Bytea(raw), &mut buf).ok()?;
+      Some(buf.to_vec())
+    })?;
+    let lo = place(lo, default_lower());
+    let hi = place(hi, default_upper());
     return Some((lo, hi));
+  }
+  if !matches!(
+    pred.op,
+    BinaryOp::Gt | BinaryOp::Ge | BinaryOp::Lt | BinaryOp::Le
+  ) {
+    return None;
   }
 
   let datum = literal_datum(plan, pred.lit_expr, pred.col_ty)?;
-  let mut bound_buf = IndexKeyBuf::from_slice(prefix);
-  encode_key_col_into(datum.as_datum(), &mut bound_buf).ok()?;
-  let bound = bound_buf.to_vec();
-
-  match pred.op {
-    BinaryOp::Gt => {
-      let lo = match strinc(&bound) {
-        Some(next) => KeyBound::Included(next),
-        None => KeyBound::Excluded(bound),
-      };
-      Some((lo, default_upper()))
-    }
-    BinaryOp::Ge => Some((KeyBound::Included(bound), default_upper())),
-    BinaryOp::Lt => Some((default_lower(), KeyBound::Excluded(bound))),
-    BinaryOp::Le => {
-      let hi = strinc(&bound).map_or_else(default_upper, KeyBound::Excluded);
-      Some((default_lower(), hi))
-    }
-    _ => None,
-  }
-}
-
-pub(super) fn tighter_lower(left: KeyBound, right: KeyBound) -> KeyBound {
-  match (left.as_key(), right.as_key()) {
-    (None, _) => right,
-    (_, None) => left,
-    (Some(lk), Some(rk)) => {
-      if lk > rk {
-        left
-      } else if rk > lk {
-        right
-      } else if matches!(left, KeyBound::Excluded(_)) {
-        left
-      } else {
-        right
-      }
-    }
-  }
-}
-
-pub(super) fn tighter_upper(left: KeyBound, right: KeyBound) -> KeyBound {
-  match (left.as_key(), right.as_key()) {
-    (None, _) => right,
-    (_, None) => left,
-    (Some(lk), Some(rk)) => {
-      if lk < rk {
-        left
-      } else if rk < lk {
-        right
-      } else if matches!(left, KeyBound::Excluded(_)) {
-        left
-      } else {
-        right
-      }
-    }
-  }
+  let mut col_key = IndexKeyBuf::new();
+  encode_key_col_into(datum.as_datum(), &mut col_key).ok()?;
+  let range = comparison_column_range(pred.col_ty, &col_key, pred.op)?;
+  let ColumnRange::Bounds { begin, end } = range else {
+    return Some((
+      KeyBound::Included(Vec::new()),
+      KeyBound::Excluded(Vec::new()),
+    ));
+  };
+  Some((
+    place(begin, default_lower()),
+    place(end, default_upper()),
+  ))
 }
 
 pub(super) fn collect_and_conjuncts(plan: &PlanRef<'_>, root: ExprId, out: &mut Vec<ExprId>) {
@@ -207,22 +165,11 @@ pub(super) const fn is_text_family(ty: SqlType) -> bool {
   matches!(ty, SqlType::Text | SqlType::Varchar | SqlType::Char)
 }
 
-pub(super) fn unwrap_col_slot(plan: &PlanRef<'_>, mut expr: ExprId) -> Option<usize> {
-  while let Some(node) = plan.expr.node(expr) {
-    match node {
-      ExprNode::Column(slot) => return Some(*slot as usize),
-      ExprNode::Cast { arg, to, type_mod } => {
-        let from_ty = plan.expr_ty(*arg).sql_type;
-        if is_lossless_widening_cast(from_ty, *to, *type_mod) {
-          expr = *arg;
-        } else {
-          return None;
-        }
-      }
-      _ => return None,
-    }
+pub(super) fn unwrap_col_slot(plan: &PlanRef<'_>, expr: ExprId) -> Option<usize> {
+  match plan.expr.node(strip_lossless_cast(plan, expr)?)? {
+    ExprNode::Column(slot) => usize::try_from(*slot).ok(),
+    _ => None,
   }
-  None
 }
 
 pub(super) const fn mirror_op(op: BinaryOp) -> BinaryOp {
@@ -232,27 +179,6 @@ pub(super) const fn mirror_op(op: BinaryOp) -> BinaryOp {
     BinaryOp::Gt => BinaryOp::Lt,
     BinaryOp::Ge => BinaryOp::Le,
     other => other,
-  }
-}
-
-pub(super) fn literal_text<'a>(plan: &'a PlanRef<'_>, mut expr: ExprId) -> Option<&'a str> {
-  loop {
-    match plan.expr.node(expr)? {
-      ExprNode::Text(s) => return Some(s),
-      ExprNode::Param(slot) => match plan.slot_li.get(*slot as usize)? {
-        Slot::Literal(BoundValue::Text(s)) => return Some(s.as_str()),
-        _ => return None,
-      },
-      ExprNode::Cast { arg, to, type_mod } => {
-        let from_ty = plan.expr_ty(*arg).sql_type;
-        if is_lossless_text_cast(from_ty, *to, *type_mod) {
-          expr = *arg;
-        } else {
-          return None;
-        }
-      }
-      _ => return None,
-    }
   }
 }
 

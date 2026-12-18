@@ -5,12 +5,12 @@
 //! prefix, and register the virtual `SCOPE_COL_ID` as the first handle column
 //! so TiKV's `DecodeCommonHandle` never shifts it onto a user column.
 
-use core::cmp::Ordering;
+use core::{cmp::Ordering, mem};
 use std::{borrow::Cow, str};
 
 use anydb_base::{ColId, KeyBound, KeyRange, ScopeId, SqlType, strinc};
 use anydb_expr::{BinaryOp, ExprId, ExprNode, ParamValue, UnaryOp};
-use anydb_tuple::{KeyDatum, encode_key};
+use anydb_tuple::{INT_TAG, KeyDatum, UINT_TAG, decode_i64, encode_i64, encode_key};
 
 use crate::{
   Error, Result,
@@ -26,6 +26,8 @@ pub const SCOPE_KEY_PREFIX: u8 = 0x04;
 pub const SCOPE_UPPER_TAG: u8 = 0x05;
 /// An `IN` list at or above this many `OR` leaves becomes a runtime Bloom hint.
 const OR_CHAIN_LIMIT: usize = 128;
+/// Width of one tagged fixed-width key column: one tag byte plus `u64`.
+const FIXED_KEY_LEN: usize = 1 + mem::size_of::<u64>();
 
 /// Encoded prefix shared by every row of one Mode A scope.
 pub fn scope_prefix(scope_id: ScopeId) -> Vec<u8> {
@@ -55,7 +57,8 @@ pub fn clamp_range(range: &KeyRange, scope_id: ScopeId) -> Option<KeyRange> {
   (!clamped.is_empty()).then_some(clamped)
 }
 
-fn max_lower(left: KeyBound, right: KeyBound) -> KeyBound {
+/// Orders two lower bounds and returns the tighter endpoint.
+pub fn max_lower(left: KeyBound, right: KeyBound) -> KeyBound {
   match (left.as_key(), right.as_key()) {
     (None, _) => right,
     (_, None) => left,
@@ -71,7 +74,8 @@ fn max_lower(left: KeyBound, right: KeyBound) -> KeyBound {
   }
 }
 
-fn min_upper(left: KeyBound, right: KeyBound) -> KeyBound {
+/// Orders two upper bounds and returns the tighter endpoint.
+pub fn min_upper(left: KeyBound, right: KeyBound) -> KeyBound {
   match (left.as_key(), right.as_key()) {
     (None, _) => right,
     (_, None) => left,
@@ -92,6 +96,83 @@ fn tighter(left: KeyBound, right: KeyBound) -> KeyBound {
     (KeyBound::Excluded(key), _) | (_, KeyBound::Excluded(key)) => KeyBound::Excluded(key),
     (KeyBound::Included(key), _) | (_, KeyBound::Included(key)) => KeyBound::Included(key),
     (KeyBound::Unbounded, _) => KeyBound::Unbounded,
+  }
+}
+
+/// Prepends an enclosing key prefix to one raw key fragment.
+pub fn prefix_key(prefix: &[u8], key: &[u8]) -> Vec<u8> {
+  let mut out = Vec::with_capacity(prefix.len().saturating_add(key.len()));
+  out.extend_from_slice(prefix);
+  out.extend_from_slice(key);
+  out
+}
+
+/// Prepends an enclosing key prefix to one bounded endpoint.
+pub fn prefix_bound(prefix: &[u8], bound: KeyBound) -> KeyBound {
+  match bound {
+    KeyBound::Unbounded => KeyBound::Unbounded,
+    KeyBound::Included(key) => KeyBound::Included(prefix_key(prefix, &key)),
+    KeyBound::Excluded(key) => KeyBound::Excluded(prefix_key(prefix, &key)),
+  }
+}
+
+/// Whether two types share the family whose equality is value-preserving.
+pub fn same_type_family(left: SqlType, right: SqlType) -> bool {
+  if left == right {
+    return true;
+  }
+  let int_pair = matches!(
+    left,
+    SqlType::Int1 | SqlType::Int2 | SqlType::Int4 | SqlType::Int8 | SqlType::Int128
+  ) && matches!(
+    right,
+    SqlType::Int1 | SqlType::Int2 | SqlType::Int4 | SqlType::Int8 | SqlType::Int128
+  );
+  let text_pair = matches!(left, SqlType::Text | SqlType::Varchar | SqlType::Name)
+    && matches!(right, SqlType::Text | SqlType::Varchar | SqlType::Name);
+  int_pair || text_pair
+}
+
+/// Peels a chain of value- and order-preserving casts from a column expression.
+///
+/// Returns the innermost non-cast expression, or `None` when a cast could
+/// change value or ordering.
+pub fn strip_lossless_cast(plan: &PlanRef<'_>, mut expr: ExprId) -> Option<ExprId> {
+  while let Some(node) = plan.expr.node(expr) {
+    match node {
+      ExprNode::Cast { arg, to, type_mod } => {
+        let from_ty = plan.expr_ty(*arg).sql_type;
+        if is_lossless_widening_cast(from_ty, *to, *type_mod) {
+          expr = *arg;
+        } else {
+          return None;
+        }
+      }
+      _ => return Some(expr),
+    }
+  }
+  None
+}
+
+/// Extracts a text literal through only byte-preserving text casts.
+pub fn literal_text<'a>(plan: &'a PlanRef<'_>, mut expr: ExprId) -> Option<&'a str> {
+  loop {
+    match plan.expr.node(expr)? {
+      ExprNode::Text(text) => return Some(text),
+      ExprNode::Param(slot) => match plan.slot_li.get(*slot as usize)? {
+        Slot::Literal(BoundValue::Text(text)) => return Some(text.as_str()),
+        _ => return None,
+      },
+      ExprNode::Cast { arg, to, type_mod } => {
+        let from_ty = plan.expr_ty(*arg).sql_type;
+        if is_lossless_text_cast(from_ty, *to, *type_mod) {
+          expr = *arg;
+        } else {
+          return None;
+        }
+      }
+      _ => return None,
+    }
   }
 }
 
@@ -344,6 +425,128 @@ fn intersect_range(left: &KeyRange, right: &KeyRange) -> Option<KeyRange> {
   (!range.is_empty()).then_some(range)
 }
 
+/// Bounds of one comparison predicate in column-key space.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ColumnRange {
+  /// The predicate is unsatisfiable (a strict bound at the domain maximum).
+  Empty,
+  /// Column-local endpoints before any enclosing prefix is applied.
+  Bounds { begin: KeyBound, end: KeyBound },
+}
+
+/// Advances one encoded key column the way a strict endpoint must.
+///
+/// Integer columns advance in their logical domain and re-encode, so a tagged
+/// key whose payload ends in `0xFF` is never truncated by `strinc`. Other
+/// key-column encodings advance to their memcomparable prefix successor.
+pub fn key_successor(col_ty: SqlType, key: &[u8]) -> Option<Vec<u8>> {
+  if is_int_type(col_ty) {
+    if key.len() != FIXED_KEY_LEN || key.first() != Some(&INT_TAG) {
+      return None;
+    }
+    let value = decode_i64(&key[1..]).ok()?;
+    if i128::from(value) >= signed_max(col_ty)? {
+      return None;
+    }
+    let next = value.checked_add(1)?;
+    let mut out = Vec::with_capacity(FIXED_KEY_LEN);
+    out.push(INT_TAG);
+    out.extend_from_slice(&encode_i64(next));
+    return Some(out);
+  }
+  if is_uint_type(col_ty) {
+    if key.len() != FIXED_KEY_LEN || key.first() != Some(&UINT_TAG) {
+      return None;
+    }
+    let value = u64::from_be_bytes(key[1..].try_into().ok()?);
+    if u128::from(value) >= unsigned_max(col_ty)? {
+      return None;
+    }
+    let next = value.checked_add(1)?;
+    let mut out = Vec::with_capacity(FIXED_KEY_LEN);
+    out.push(UINT_TAG);
+    out.extend_from_slice(&next.to_be_bytes());
+    return Some(out);
+  }
+  if is_fixed_tail_type(col_ty) {
+    return (key.len() == FIXED_KEY_LEN)
+      .then(|| next_fixed_tail_key(key))
+      .flatten();
+  }
+  strinc(key)
+}
+
+/// Advances one fixed-width tagged key without truncating a `0xFF` tail.
+fn next_fixed_tail_key(key: &[u8]) -> Option<Vec<u8>> {
+  let split = key.len().checked_sub(mem::size_of::<u64>())?;
+  let (head, tail) = key.split_at(split);
+  let value = u64::from_be_bytes(tail.try_into().ok()?);
+  let next = value.checked_add(1)?;
+  let mut out = Vec::with_capacity(key.len());
+  out.extend_from_slice(head);
+  out.extend_from_slice(&next.to_be_bytes());
+  Some(out)
+}
+
+/// Builds the canonical bounds of one comparison over an already-encoded key
+/// column, without any enclosing prefix.
+///
+/// Returns `None` when `op` is not one of `=`, `<`, `<=`, `>`, `>=`.
+pub fn comparison_column_range(
+  col_ty: SqlType,
+  encoded_col: &[u8],
+  op: BinaryOp,
+) -> Option<ColumnRange> {
+  let successor = || key_successor(col_ty, encoded_col);
+  Some(match op {
+    BinaryOp::Eq => ColumnRange::Bounds {
+      begin: KeyBound::Included(encoded_col.to_vec()),
+      end: successor().map_or(KeyBound::Unbounded, KeyBound::Excluded),
+    },
+    BinaryOp::Lt => ColumnRange::Bounds {
+      begin: KeyBound::Unbounded,
+      end: KeyBound::Excluded(encoded_col.to_vec()),
+    },
+    BinaryOp::Le => ColumnRange::Bounds {
+      begin: KeyBound::Unbounded,
+      end: successor().map_or(KeyBound::Unbounded, KeyBound::Excluded),
+    },
+    BinaryOp::Gt => match successor() {
+      Some(next) => ColumnRange::Bounds {
+        begin: KeyBound::Included(next),
+        end: KeyBound::Unbounded,
+      },
+      None => ColumnRange::Empty,
+    },
+    BinaryOp::Ge => ColumnRange::Bounds {
+      begin: KeyBound::Included(encoded_col.to_vec()),
+      end: KeyBound::Unbounded,
+    },
+    _ => return None,
+  })
+}
+
+/// Advances one raw `IntHandle` key (big-endian `encode_i64`) by one value.
+pub fn int_handle_successor(key: &[u8]) -> Option<Vec<u8>> {
+  if key.len() != mem::size_of::<u64>() {
+    return None;
+  }
+  let value = decode_i64(key).ok()?;
+  let next = value.checked_add(1)?;
+  Some(encode_i64(next).to_vec())
+}
+
+/// Applies the optional Mode A scope prefix to one column-local range.
+fn scoped_range(scope_id: Option<ScopeId>, begin: KeyBound, end: KeyBound) -> KeyRange {
+  match scope_id {
+    Some(scope) => {
+      let prefix = scope_prefix(scope);
+      KeyRange::with_bound(prefix_bound(&prefix, begin), prefix_bound(&prefix, end))
+    }
+    None => KeyRange::with_bound(begin, end),
+  }
+}
+
 fn comparison_range(
   plan: &PlanRef<'_>,
   op: BinaryOp,
@@ -364,78 +567,40 @@ fn comparison_range(
   let Some(value) = literal_value(plan, literal, param_value_li) else {
     return Ok(None);
   };
-  let Some(begin) = encode_value(scope_id, col_ty, &value)? else {
+  if op == BinaryOp::Like {
+    if !is_text_type(col_ty) {
+      return Ok(None);
+    }
+    let Some(pattern) = value.as_text() else {
+      return Ok(None);
+    };
+    let Some((begin, end, exact)) = like_column_range(pattern, |raw| {
+      encode_col(col_ty, &RangeValue::Raw(raw.to_vec()))
+        .ok()
+        .flatten()
+    }) else {
+      return Ok(None);
+    };
+    let range = scoped_range(scope_id, begin, end);
+    let Some(range) = bind_scope(range, scope_id) else {
+      return Ok(Some((empty_range(), exact)));
+    };
+    return Ok(Some((range, exact)));
+  }
+  let Some(col_key) = encode_col(col_ty, &value)? else {
     return Ok(None);
   };
-  let successor = int_successor(col_ty, &value);
-  let next = match successor {
-    IntSuccessor::NotInteger => next_key(&begin),
-    IntSuccessor::Value(next) => encode_value(scope_id, col_ty, &next)?,
-    IntSuccessor::Overflow => None,
-  };
-  let (range, full) = match op {
-    BinaryOp::Eq => match next {
-      Some(end) => (
-        KeyRange::with_bound(KeyBound::Included(begin), KeyBound::Excluded(end)),
-        true,
-      ),
-      None => (
-        KeyRange::with_bound(KeyBound::Included(begin), KeyBound::Unbounded),
-        true,
-      ),
-    },
-    BinaryOp::Lt => (
-      KeyRange::with_bound(KeyBound::Unbounded, KeyBound::Excluded(begin)),
-      true,
-    ),
-    BinaryOp::Le => match next {
-      Some(end) => (
-        KeyRange::with_bound(KeyBound::Unbounded, KeyBound::Excluded(end)),
-        true,
-      ),
-      None => (KeyRange::all(), true),
-    },
-    BinaryOp::Gt => match next {
-      Some(start) => (
-        KeyRange::with_bound(KeyBound::Included(start), KeyBound::Unbounded),
-        true,
-      ),
-      None => (empty_range(), true),
-    },
-    BinaryOp::Ge => (
-      KeyRange::with_bound(KeyBound::Included(begin), KeyBound::Unbounded),
-      true,
-    ),
-    BinaryOp::Like => {
-      if !is_text_type(col_ty) {
-        return Ok(None);
-      }
-      let Some(pattern) = value.as_text() else {
-        return Ok(None);
-      };
-      let Some((prefix, exact)) = like_prefix(pattern) else {
-        return Ok(None);
-      };
-      let prefix_value = RangeValue::Raw(Vec::from(prefix.as_bytes()));
-      let Some(lower) = encode_value(scope_id, col_ty, &prefix_value)? else {
-        return Ok(None);
-      };
-      let end = strinc(prefix.as_bytes()).and_then(|next| {
-        encode_value(scope_id, col_ty, &RangeValue::Raw(next))
-          .ok()
-          .flatten()
-      });
-      let end = end.map_or(KeyBound::Unbounded, KeyBound::Excluded);
-      (KeyRange::with_bound(KeyBound::Included(lower), end), exact)
-    }
-    _ => return Ok(None),
+  let range = match comparison_column_range(col_ty, &col_key, op) {
+    None => return Ok(None),
+    Some(ColumnRange::Empty) => return Ok(Some((empty_range(), true))),
+    Some(ColumnRange::Bounds { begin, end }) => scoped_range(scope_id, begin, end),
   };
   let Some(range) = bind_scope(range, scope_id) else {
     // The literal lies outside the scan scope: the predicate can never match,
     // so an empty range prunes the whole scan.
-    return Ok(Some((empty_range(), full)));
+    return Ok(Some((empty_range(), true)));
   };
-  Ok(Some((range, full)))
+  Ok(Some((range, true)))
 }
 
 /// Restricts one range to the Mode A scope and reports an empty intersection.
@@ -452,7 +617,7 @@ fn bind_scope(range: KeyRange, scope_id: Option<ScopeId>) -> Option<KeyRange> {
 /// A trailing `%` after the literal prefix is the only wildcard form whose
 /// key range is exact; any other wildcard position only bounds a superset, so
 /// the caller must keep the original predicate.
-fn like_prefix(pattern: &str) -> Option<(&str, bool)> {
+pub fn like_prefix(pattern: &str) -> Option<(&str, bool)> {
   if pattern.contains('\\') {
     return None;
   }
@@ -465,6 +630,22 @@ fn like_prefix(pattern: &str) -> Option<(&str, bool)> {
   // bounds a superset and the filter must stay.
   let exact = end + 1 == pattern.len() && pattern.as_bytes()[end] == b'%';
   Some((&pattern[..end], exact))
+}
+
+/// Builds canonical `LIKE` prefix bounds by mapping raw text bytes through
+/// `encode` into one key column.
+pub fn like_column_range(
+  pattern: &str,
+  encode: impl Fn(&[u8]) -> Option<Vec<u8>>,
+) -> Option<(KeyBound, KeyBound, bool)> {
+  let (prefix, exact) = like_prefix(pattern)?;
+  let lower = encode(prefix.as_bytes())?;
+  let upper = strinc(prefix.as_bytes()).and_then(|next| encode(&next));
+  Some((
+    KeyBound::Included(lower),
+    upper.map_or(KeyBound::Unbounded, KeyBound::Excluded),
+    exact,
+  ))
 }
 
 fn is_column(plan: &PlanRef<'_>, id: ExprId, slot: u32) -> bool {
@@ -489,80 +670,6 @@ enum RangeValue {
   Uint(u128),
   Float(f64),
   Raw(Vec<u8>),
-}
-
-/// Typed successor of an integer bound.
-///
-/// Integer keys are advanced in their logical domain and re-encoded, so a
-/// tagged key whose payload ends in `0xFF` is never truncated by `strinc`.
-enum IntSuccessor {
-  NotInteger,
-  Value(RangeValue),
-  Overflow,
-}
-
-/// Computes the next logical value for integer key types.
-fn int_successor(col_ty: SqlType, value: &RangeValue) -> IntSuccessor {
-  match (col_ty, value) {
-    (ty, RangeValue::Int(value)) if is_int_type(ty) => {
-      let Some(max) = signed_max(ty) else {
-        return IntSuccessor::NotInteger;
-      };
-      if *value >= max {
-        return IntSuccessor::Overflow;
-      }
-      i64::try_from(*value)
-        .ok()
-        .and_then(|value| value.checked_add(1))
-        .map_or(IntSuccessor::Overflow, |next| {
-          IntSuccessor::Value(RangeValue::Int(i128::from(next)))
-        })
-    }
-    (ty, RangeValue::Uint(value)) if is_int_type(ty) => {
-      let Some(max) = signed_max(ty) else {
-        return IntSuccessor::NotInteger;
-      };
-      let fits = u128::try_from(max).is_ok_and(|max| *value < max);
-      if !fits {
-        return IntSuccessor::Overflow;
-      }
-      i64::try_from(*value)
-        .ok()
-        .and_then(|value| value.checked_add(1))
-        .map_or(IntSuccessor::Overflow, |next| {
-          IntSuccessor::Value(RangeValue::Int(i128::from(next)))
-        })
-    }
-    (ty, RangeValue::Uint(value)) if is_uint_type(ty) => {
-      let Some(max) = unsigned_max(ty) else {
-        return IntSuccessor::NotInteger;
-      };
-      if *value >= max {
-        return IntSuccessor::Overflow;
-      }
-      u64::try_from(*value)
-        .ok()
-        .and_then(|value| value.checked_add(1))
-        .map_or(IntSuccessor::Overflow, |next| {
-          IntSuccessor::Value(RangeValue::Uint(u128::from(next)))
-        })
-    }
-    (ty, RangeValue::Int(value)) if is_uint_type(ty) => {
-      let Some(max) = unsigned_max(ty) else {
-        return IntSuccessor::NotInteger;
-      };
-      if *value < 0 || u128::try_from(*value).is_ok_and(|value| value >= max) {
-        return IntSuccessor::Overflow;
-      }
-      u64::try_from(*value)
-        .ok()
-        .and_then(|value| value.checked_add(1))
-        .map_or(IntSuccessor::Overflow, |next| {
-          IntSuccessor::Value(RangeValue::Uint(u128::from(next)))
-        })
-    }
-    _ => IntSuccessor::NotInteger,
-  }
 }
 
 /// Canonical empty range produced when an integer bound overflows its domain.
@@ -753,18 +860,12 @@ pub fn literal_key_bytes(plan: &PlanRef<'_>, col_ty: SqlType, literal: ExprId) -
   Some(out)
 }
 
-fn encode_value(
-  scope_id: Option<ScopeId>,
-  col_ty: SqlType,
-  value: &RangeValue,
-) -> Result<Option<Vec<u8>>> {
+/// Encodes one literal as a memcomparable key column without any prefix.
+fn encode_col(col_ty: SqlType, value: &RangeValue) -> Result<Option<Vec<u8>>> {
   let Some(datum) = key_datum(col_ty, value) else {
     return Ok(None);
   };
-  let mut out = match scope_id {
-    Some(scope) => scope_prefix(scope),
-    None => Vec::new(),
-  };
+  let mut out = Vec::new();
   encode_key(&datum, &mut out).map_err(|_| Error::Internal("memcomparable key encoding"))?;
   Ok(Some(out))
 }
@@ -844,6 +945,21 @@ const fn is_text_type(ty: SqlType) -> bool {
   )
 }
 
+/// Whether one key column encodes as a tag byte plus one ordered 64-bit tail.
+const fn is_fixed_tail_type(ty: SqlType) -> bool {
+  matches!(
+    ty,
+    SqlType::Bool
+      | SqlType::Float4
+      | SqlType::Float8
+      | SqlType::Date
+      | SqlType::Time
+      | SqlType::Timestamp
+      | SqlType::TimestampTz
+      | SqlType::Year
+  )
+}
+
 /// Whether `ty` is a character-string type whose casts can change stored bytes.
 pub fn is_text_cast_type(ty: SqlType) -> bool {
   matches!(
@@ -912,10 +1028,6 @@ pub fn is_lossless_widening_cast(from: SqlType, to: SqlType, type_mod: i32) -> b
     return from_rank < to_rank;
   }
   is_lossless_text_cast(from, to, type_mod)
-}
-
-fn next_key(key: &[u8]) -> Option<Vec<u8>> {
-  strinc(key)
 }
 
 /// Sorts and merges ranges into a non-overlapping sequence.
