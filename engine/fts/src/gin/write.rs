@@ -2,15 +2,11 @@
 //!
 //! A live or dead posting is appended as its own delta sub-key. The shard-local
 //! document offset ends every delta key, so two writers that touch the same
-//! hot lexeme and shard never contend for one row. The write path folds a
-//! lexeme's sub-keys back into its compressed posting once enough of them
-//! accumulate, and [`ShardedGin::compact_page_li`] remains the bounded pass a
-//! background job can drive over the whole delta range.
+//! hot lexeme and shard never contend for one row. Only a background job folds
+//! closed generations back into compressed postings through
+//! [`ShardedGin::compact_page_li`]; user DML never rewrites a shard row.
 
-use std::{
-  collections::{BTreeMap, BTreeSet},
-  time::Instant,
-};
+use std::collections::BTreeMap;
 
 use anydb_base::{TimeoutBudget, next_key};
 use anydb_fts_core::TsVector;
@@ -29,7 +25,7 @@ use crate::{
   },
   error::{Error, Result},
   key::{
-    CHUNK_BITS, CHUNK_MASK, DELTA_LIVE, GinKeySpace, ScanSpan, past_end, push_lexeme, read_u64,
+    CHUNK_BITS, CHUNK_MASK, DELTA_LIVE, GinKeySpace, ScanSpan, past_end, read_u64,
   },
   store::{GinDocAlloc, GinStore, GinWriteKey, SCAN_PAGE, batch_get_page, check_budget, put_page},
 };
@@ -41,35 +37,12 @@ use crate::{
 /// newer rows, so concurrent writers never need a shared counter.
 pub const DELTA_GEN_BITS: u32 = 20;
 
-/// Pending delta rows of one lexeme above which the write path folds it.
+/// Pending delta rows of one lexeme above which a background pass should fold
+/// it.
 ///
-/// A write checks every lexeme it touched, so a hot lexeme never waits for a
-/// document-id sample and a direct-int index that reuses one document number
-/// gets the same coverage as one with allocated numbers. The fold reduces the
-/// lexeme below this threshold, which bounds its pending rows by
-/// `DELTA_COMPACT_CNT + rows added by the current write` regardless of how many
-/// documents the index holds.
+/// The write path never folds inline, so this threshold only guides the
+/// background compaction schedule; pending rows stay append-only until then.
 pub const DELTA_COMPACT_CNT: u32 = 256;
-
-/// Upper bound of lexeme counters kept between writes.
-///
-/// The counters are a schedule, not state: an evicted lexeme restarts at zero
-/// on its next write, so the cap trades a later fold for bounded memory.
-pub const DELTA_CANDIDATE_CNT: usize = 4096;
-
-/// Wall-clock milliseconds charged against the caller budget per folded page.
-///
-/// One page costs one bounded range scan, one batched shard read and one shard
-/// write. The write path derives its page allowance from the remaining
-/// statement budget instead of a fixed page count, so a short statement never
-/// overspends while a longer one may drain a larger backlog.
-const DELTA_PAGE_COST_MS: u64 = 200;
-
-/// Upper bound of pages one opportunistic fold may run.
-///
-/// The allowance is derived from the budget; this cap only bounds the case of
-/// an unbounded budget, which has no remaining time to divide.
-const DELTA_PAGE_CAP: u32 = 8;
 
 /// Statistics of one compaction pass.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -106,76 +79,6 @@ struct DeltaGroup {
 #[inline]
 pub const fn generation_of(now_ms: u64) -> u32 {
   (now_ms >> DELTA_GEN_BITS) as u32
-}
-
-/// Per-lexeme pending delta counters bounded to [`DELTA_CANDIDATE_CNT`] entries.
-///
-/// The counter map answers updates by lexeme, while the second map groups
-/// lexemes by count so eviction always removes the lowest counter in O(log n)
-/// without scanning the whole vocabulary. Equal counters evict in lexeme byte
-/// order, which keeps eviction deterministic.
-#[derive(Default)]
-pub(super) struct PendingCounter {
-  /// Latest pending row count per escaped lexeme.
-  count: BTreeMap<Vec<u8>, u32>,
-  /// Escaped lexemes grouped by pending count.
-  by_count: BTreeMap<u32, BTreeSet<Vec<u8>>>,
-}
-
-impl PendingCounter {
-  /// Adds `row_cnt` rows to `escaped` and returns the lexeme once it crosses
-  /// the fold threshold, resetting its counter to zero.
-  fn bump(&mut self, escaped: Vec<u8>, row_cnt: u32) -> Option<Vec<u8>> {
-    let old = self.count.get(escaped.as_slice()).copied();
-    if let Some(old) = old
-      && let Some(bucket) = self.by_count.get_mut(&old)
-    {
-      bucket.remove(escaped.as_slice());
-      if bucket.is_empty() {
-        self.by_count.remove(&old);
-      }
-    }
-    let next = old.unwrap_or(0).saturating_add(row_cnt);
-    if next <= DELTA_COMPACT_CNT {
-      self.count.insert(escaped.clone(), next);
-      self.by_count.entry(next).or_default().insert(escaped);
-      return None;
-    }
-    self.count.insert(escaped.clone(), 0);
-    self.by_count.entry(0).or_default().insert(escaped.clone());
-    Some(escaped)
-  }
-
-  /// Drops the lowest-count lexemes until at most `max` entries remain.
-  fn cap(&mut self, max: usize) {
-    while self.count.len() > max {
-      let Some(mut first) = self.by_count.first_entry() else {
-        break;
-      };
-      let Some(escaped) = first.get_mut().pop_first() else {
-        first.remove();
-        continue;
-      };
-      if first.get().is_empty() {
-        first.remove();
-      }
-      self.count.remove(&escaped);
-    }
-  }
-}
-
-/// Compaction pages one opportunistic fold may run under `budget`.
-///
-/// The allowance is the remaining statement budget divided by
-/// [`DELTA_PAGE_COST_MS`], capped at [`DELTA_PAGE_CAP`]. A budget without a
-/// deadline yields the cap; a budget with less than one page of time left
-/// yields zero, which makes the write path skip the fold instead of failing.
-fn compact_page_cnt(budget: TimeoutBudget) -> u32 {
-  let Some(remaining) = budget.remaining_ms(Instant::now()) else {
-    return DELTA_PAGE_CAP;
-  };
-  let page_cnt = remaining / DELTA_PAGE_COST_MS;
-  u32::try_from(page_cnt.min(u64::from(DELTA_PAGE_CAP))).unwrap_or(DELTA_PAGE_CAP)
 }
 
 impl ShardedGin {
@@ -220,19 +123,17 @@ impl ShardedGin {
     };
     let generation = generation_of(write.now_ms);
     let mut write_li = Vec::new();
-    let old_vector = if cfg.direct_int_doc_id {
+    if cfg.direct_int_doc_id {
       // A direct document number may be re-indexed, so its old rows are
       // always probed: the batched read is a no-op for a fresh document.
       self
         .stage_tombstone(store, doc_id, generation, &mut write_li, budget)
-        .await?
+        .await?;
     } else if let Some(old_doc) = self.doc_of_handle(store, handle, budget).await? {
       self
         .stage_tombstone(store, old_doc, generation, &mut write_li, budget)
-        .await?
-    } else {
-      None
-    };
+        .await?;
+    }
     let row_handle = if cfg.direct_int_doc_id {
       None
     } else {
@@ -257,114 +158,7 @@ impl ShardedGin {
       )?;
     }
     put_page(store, &write_li, budget).await?;
-    self
-      .maybe_compact(store, generation, Some(vector), old_vector.as_ref(), budget)
-      .await?;
     Ok(doc_id)
-  }
-
-  /// Folds the pending deltas of every lexeme this write touched.
-  ///
-  /// Coverage is deterministic without one range scan per write: every write
-  /// increments the per-lexeme counter of the rows it appended, and a lexeme
-  /// is folded once its counter passes [`DELTA_COMPACT_CNT`]. The counter does
-  /// not depend on the document number, so a reused or direct-int document id
-  /// gets the same coverage as an allocated one, and a hot lexeme keeps at most
-  /// [`DELTA_COMPACT_CNT`] plus the rows of the current write pending.
-  ///
-  /// Maintenance never turns into a user failure: the scan capability and the
-  /// budget-derived page allowance are checked before the first read, and a
-  /// counter that fired is re-validated against the store so a lexeme already
-  /// folded by another transaction merely resets. Once the first fold starts
-  /// its reads and writes are part of the caller transaction, so a failure from
-  /// that point propagates and aborts the statement instead of committing a
-  /// half-applied rewrite; that path is not recoverable here.
-  async fn maybe_compact(
-    &self,
-    store: &mut impl GinStore,
-    generation: u32,
-    live: Option<&TsVector>,
-    dead: Option<&TsVector>,
-    budget: TimeoutBudget,
-  ) -> Result<()> {
-    // One row per lexeme occurrence: a replaced vector adds its tombstone on
-    // top of the new vector, so an update charges two rows per shared lexeme.
-    let mut added: BTreeMap<&str, u32> = BTreeMap::new();
-    for vector in [live, dead].into_iter().flatten() {
-      for lexeme in vector.lexeme_li() {
-        *added.entry(lexeme.text()).or_insert(0) += 1;
-      }
-    }
-    if added.is_empty() {
-      return Ok(());
-    }
-    let mut over_li: Vec<Vec<u8>> = Vec::new();
-    {
-      let mut pending = self.pending.borrow_mut();
-      for (lexeme, row_cnt) in added {
-        let mut escaped = Vec::with_capacity(lexeme.len());
-        push_lexeme(&mut escaped, lexeme);
-        if let Some(over) = pending.bump(escaped, row_cnt) {
-          over_li.push(over);
-        }
-      }
-      pending.cap(DELTA_CANDIDATE_CNT);
-    }
-    if over_li.is_empty() {
-      return Ok(());
-    }
-    if !store.scan_supported() {
-      log::debug!(
-        lexeme_cnt = over_li.len();
-        "gin opportunistic compaction skipped: range scan unsupported"
-      );
-      return Ok(());
-    }
-    let page_cnt = compact_page_cnt(budget);
-    if page_cnt == 0 {
-      log::debug!(
-        lexeme_cnt = over_li.len();
-        "gin opportunistic compaction skipped: budget exhausted"
-      );
-      return Ok(());
-    }
-    let mut folded = false;
-    for escaped in over_li {
-      let span = self.key.delta_escaped_span(&escaped);
-      let row_cnt = match store
-        .scan(
-          &span.begin,
-          span.end.as_deref(),
-          DELTA_COMPACT_CNT.saturating_add(1),
-          budget,
-        )
-        .await
-      {
-        Ok(page) => page.len(),
-        // Nothing has been folded yet, so the maintenance read is dropped and
-        // the user statement continues.
-        Err(err) if !folded => {
-          log::debug!(error:% = err; "gin opportunistic compaction skipped: scan failed");
-          return Ok(());
-        }
-        Err(err) => return Err(err),
-      };
-      if row_cnt <= DELTA_COMPACT_CNT as usize {
-        continue;
-      }
-      folded = true;
-      let report = self
-        .compact_span(store, span, generation, page_cnt, budget)
-        .await?;
-      log::debug!(
-        "gin opportunistic compaction folded a lexeme: lexeme_bytes = {}, delta = {}, pending = {}, chunk_write = {}",
-        escaped.len(),
-        report.delta_cnt,
-        report.pending_cnt,
-        report.chunk_write_cnt
-      );
-    }
-    Ok(())
   }
 
   /// Removes the document indexed for `handle` at the caller's PD TSO.
@@ -387,15 +181,10 @@ impl ShardedGin {
     }
     let mut write_li = Vec::new();
     let generation = generation_of(now_ms);
-    let vector_opt = self
+    self
       .stage_tombstone(store, doc_id, generation, &mut write_li, budget)
       .await?;
     put_page(store, &write_li, budget).await?;
-    if let Some(vector) = vector_opt {
-      self
-        .maybe_compact(store, generation, None, Some(&vector), budget)
-        .await?;
-    }
     Ok(Some(doc_id))
   }
 
@@ -405,8 +194,7 @@ impl ShardedGin {
   /// multi-lexeme document costs one read regardless of its vocabulary size.
   /// The document row is removed even when the stored vector is already gone,
   /// so a `Not` query never keeps a ghost document that no longer has an exact
-  /// vector to recheck. The decoded vector is returned so a caller may reuse it
-  /// for the opportunistic fold instead of reading it again.
+  /// vector to recheck.
   async fn stage_tombstone(
     &self,
     store: &mut impl GinStore,
@@ -414,11 +202,10 @@ impl ShardedGin {
     generation: u32,
     write_li: &mut Vec<KvPair>,
     budget: TimeoutBudget,
-  ) -> Result<Option<TsVector>> {
+  ) -> Result<()> {
     let doc_key = self.key.doc_key(doc_id);
     let vector_key = self.key.doc_vector_key(doc_id);
     let raw_li = batch_get_page(store, &[doc_key.clone(), vector_key.clone()], budget).await?;
-    let mut found = None;
     // The vector row follows the document row in the batched result order.
     if let Some(raw) = raw_li.get(1).and_then(Option::as_deref) {
       let vector = decode_vector(raw)?;
@@ -432,11 +219,10 @@ impl ShardedGin {
           write_li,
         )?;
       }
-      found = Some(vector);
     }
     store.delete(&vector_key, budget).await?;
     store.delete(&doc_key, budget).await?;
-    Ok(found)
+    Ok(())
   }
 
   /// Document number currently mapped to `handle`.
@@ -485,10 +271,12 @@ impl ShardedGin {
     Ok(Some(decode_doc(&raw)?.0))
   }
 
-  /// Merges every pending delta into compressed shards in one pass.
+  /// Merges every closed delta generation into compressed shards in one pass.
   ///
   /// Callers that must respect a TiKV transaction size or timeout bound use
-  /// [`Self::compact_page_li`] and commit each bounded batch instead.
+  /// [`Self::compact_page_li`] and commit each bounded batch instead. The
+  /// caller's own generation stays active, so its rows remain in the delta
+  /// buffer.
   pub async fn compact(
     &self,
     store: &mut impl GinStore,
@@ -500,14 +288,15 @@ impl ShardedGin {
       .await
   }
 
-  /// Merges pending deltas into compressed shards in at most `max_page` pages.
+  /// Merges closed deltas into compressed shards in at most `max_page` pages.
   ///
   /// One page holds at most [`SCAN_PAGE`] delta keys. Returning after
   /// `max_page` pages keeps a single invocation inside the caller's transaction
   /// size and timeout bounds. A caller loops while a pass reaches the end of
   /// its range and makes progress between passes; [`CompactReport::done`] only
-  /// reports the range end, and a pass that skipped newer generations reports
-  /// zero merged rows with [`CompactReport::pending_cnt`] rows left behind.
+  /// reports the range end, and a pass that skipped the active or newer
+  /// generations reports zero merged rows with [`CompactReport::pending_cnt`]
+  /// rows left behind.
   pub async fn compact_page_li(
     &self,
     store: &mut impl GinStore,
@@ -520,35 +309,35 @@ impl ShardedGin {
       .await
   }
 
-  /// Merges every delta generation not newer than `generation`.
+  /// Merges every delta generation strictly older than `current_gen`.
   ///
   /// Delta rows are keyed by lexeme first, so this pass walks the whole delta
-  /// range and skips (but never deletes) a row of a newer generation. A writer
-  /// that already selected a newer generation therefore keeps its row for the
-  /// next pass. The skipped rows are reported so a caller never mistakes an
-  /// empty merge for a drained range.
+  /// range and skips (but never deletes) a row of the active or a newer
+  /// generation. A generation is closed only once `current_gen` has advanced
+  /// past it, so concurrent writers of the active generation keep their rows
+  /// for the next pass. The skipped rows are reported so a caller never
+  /// mistakes an empty merge for a drained range.
   pub async fn compact_at(
     &self,
     store: &mut impl GinStore,
-    generation: u32,
+    current_gen: u32,
     max_page: u32,
     budget: TimeoutBudget,
   ) -> Result<CompactReport> {
     self
-      .compact_span(store, self.key.delta_range(), generation, max_page, budget)
+      .compact_span(store, self.key.delta_range(), current_gen, max_page, budget)
       .await
   }
 
   /// Merges the delta rows of one span into compressed shards.
   ///
-  /// The write path passes the exact range of one lexeme; the public passes
-  /// pass the whole delta range. Both share this merge, so a foreground and a
-  /// background fold can never diverge in semantics.
+  /// Only a background job drives this merge; user DML appends private delta
+  /// rows and never rewrites a shared shard.
   async fn compact_span(
     &self,
     store: &mut impl GinStore,
     span: ScanSpan,
-    generation: u32,
+    current_gen: u32,
     max_page: u32,
     budget: TimeoutBudget,
   ) -> Result<CompactReport> {
@@ -574,7 +363,7 @@ impl ShardedGin {
       let group_li = group_page(
         &self.key,
         &page,
-        generation,
+        current_gen,
         &mut merged_key_li,
         &mut report.pending_cnt,
       )?;
@@ -659,19 +448,20 @@ fn stage_delta(
 /// Keys are scanned in ascending generation order, so every merge folds a newer
 /// generation over an older one. Merging per page keeps one `BatchGet` result
 /// per shard, so a later group can never apply a stale pre-page shard. Only the
-/// rows of generations not newer than `generation` are merged and recorded in
-/// `merged_key_li` for deletion; `pending_cnt` counts the skipped newer rows.
+/// rows of generations strictly older than `current_gen` are merged and
+/// recorded in `merged_key_li` for deletion; `pending_cnt` counts the skipped
+/// active and newer rows.
 fn group_page(
   key: &GinKeySpace,
   page: &[KvPair],
-  generation: u32,
+  current_gen: u32,
   merged_key_li: &mut Vec<Vec<u8>>,
   pending_cnt: &mut usize,
 ) -> Result<Vec<DeltaGroup>> {
   let mut merged: DeltaMap = BTreeMap::new();
   for (raw_key, raw_value) in page {
     let (row_generation, escaped, chunk, _) = key.parse_delta(raw_key)?;
-    if row_generation > generation {
+    if row_generation >= current_gen {
       *pending_cnt += 1;
       continue;
     }

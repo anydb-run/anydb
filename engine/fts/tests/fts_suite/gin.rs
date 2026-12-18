@@ -39,8 +39,8 @@ fn every_utf8_lexeme_is_indexable() -> Result<(), TestError> {
 
 #[test]
 fn compaction_preserves_postings_across_the_shard_boundary() -> Result<(), TestError> {
-  // Populate both sides of a real shard boundary, exceeding the automatic
-  // compaction threshold and leaving a short tail for the manual drain.
+  // Populate both sides of a real shard boundary, exceeding the background
+  // compaction threshold before draining the closed generation.
   const BATCH: usize = DELTA_COMPACT_CNT as usize + 2;
   const DOC_CNT: usize = BATCH * 2;
   const FIRST: u64 = CHUNK_DOC_CNT - BATCH as u64;
@@ -78,8 +78,7 @@ fn compaction_preserves_postings_across_the_shard_boundary() -> Result<(), TestE
     assert_eq!(even_li.len(), DOC_CNT / 2);
     assert!(even_li.iter().all(|doc| (doc - FIRST).is_multiple_of(2)));
 
-    // The write path already folded most rows; the caller-bounded loop drains
-    // whatever the last sampling window left behind.
+    // The caller-bounded loop drains every delta row committed by the writers.
     let mut delta_cnt = 0;
     let mut chunk_cnt = 0;
     loop {
