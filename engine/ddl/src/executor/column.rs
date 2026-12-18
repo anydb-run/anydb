@@ -13,8 +13,8 @@ use anydb_kv::KvClient;
 use hio_sync::AbortToken;
 
 use super::{
-  AddColumnReport, BackfillJob, DdlCall, DdlExecutor, DropColumnReport, SchemaEpoch,
-  index::cleanup_budget, validate_column_li, validate_same_identity, validate_table,
+  AddColumnReport, BackfillJob, DdlCall, DdlExecutor, DropColumnReport, index::cleanup_budget,
+  validate_column_li, validate_same_identity, validate_table,
 };
 use crate::{
   error::{Error, Result},
@@ -162,7 +162,6 @@ impl<B: KvClient> DdlExecutor<B> {
     let mut next = current.clone();
     let mut state_li = Vec::new();
     let mut commit_ts = start_ts;
-    let mut fence: Option<SchemaEpoch> = None;
     let mut state = match existing {
       Some(found) => {
         if found.dropped || found.state == SchemaState::Absent {
@@ -189,11 +188,9 @@ impl<B: KvClient> DdlExecutor<B> {
         next.column_li.push(column.clone());
         next.column_li.sort_by_key(|item| item.col_id.get());
         validate_column_li(&next)?;
-        let (phase_ts, phase_fence) = self
-          .write_table_cas_fenced_phase(&mut next, lease, budget)
+        commit_ts = self
+          .write_table_cas_fenced(&mut next, lease, budget, abort)
           .await?;
-        commit_ts = phase_ts;
-        fence = Some(phase_fence);
         state_li.push(SchemaState::DeleteOnly);
         SchemaState::DeleteOnly
       }
@@ -212,30 +209,19 @@ impl<B: KvClient> DdlExecutor<B> {
         continue;
       }
       set_column_state(&mut next, column.col_id, stage)?;
-      let (phase_ts, phase_fence) = self
-        .write_table_cas_fenced_phase(&mut next, lease, budget)
+      commit_ts = self
+        .write_table_cas_fenced(&mut next, lease, budget, abort)
         .await?;
-      commit_ts = phase_ts;
-      fence = Some(phase_fence);
       state_li.push(stage);
       state = stage;
     }
     if !volatile && state != SchemaState::Public {
       set_column_state(&mut next, column.col_id, SchemaState::Public)?;
-      let (phase_ts, phase_fence) = self
-        .write_table_cas_fenced_phase(&mut next, lease, budget)
+      commit_ts = self
+        .write_table_cas_fenced(&mut next, lease, budget, abort)
         .await?;
-      commit_ts = phase_ts;
-      fence = Some(phase_fence);
       state_li.push(SchemaState::Public);
       state = SchemaState::Public;
-    }
-    // Intermediate phases are invisible to the planner; only publication of the
-    // final visible state needs the F1 convergence barrier.
-    if state == SchemaState::Public
-      && let Some(fence) = fence
-    {
-      self.wait_schema_convergence(fence, budget, abort).await?;
     }
     let backfill = (volatile && state == SchemaState::WriteReorg).then(|| BackfillJob {
       table: next.clone(),
@@ -304,14 +290,11 @@ impl<B: KvClient> DdlExecutor<B> {
     let mut state_li = Vec::new();
     let mut state = column.state;
     let mut commit_ts = start_ts;
-    let mut fence: Option<SchemaEpoch> = None;
     if state == SchemaState::Absent {
       set_column_state(&mut next, col_id, SchemaState::DeleteOnly)?;
-      let (phase_ts, phase_fence) = self
-        .write_table_cas_fenced_phase(&mut next, lease, budget)
+      commit_ts = self
+        .write_table_cas_fenced(&mut next, lease, budget, abort)
         .await?;
-      commit_ts = phase_ts;
-      fence = Some(phase_fence);
       state_li.push(SchemaState::DeleteOnly);
       state = SchemaState::DeleteOnly;
     }
@@ -331,18 +314,11 @@ impl<B: KvClient> DdlExecutor<B> {
       if stage == SchemaState::Absent && next.identity_col == Some(col_id) {
         next.identity_col = None;
       }
-      let (phase_ts, phase_fence) = self
-        .write_table_cas_fenced_phase(&mut next, lease, budget)
+      commit_ts = self
+        .write_table_cas_fenced(&mut next, lease, budget, abort)
         .await?;
-      commit_ts = phase_ts;
-      fence = Some(phase_fence);
       state_li.push(stage);
       state = stage;
-    }
-    // Only the terminal absent descriptor is planner-visible, so the reverse
-    // chain waits for convergence exactly once.
-    if let Some(fence) = fence {
-      self.wait_schema_convergence(fence, budget, abort).await?;
     }
     let key = AutoIdKey::column(
       next.org_id.get(),

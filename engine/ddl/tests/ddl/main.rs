@@ -18,4 +18,5 @@ mod lease_expiry;
 mod r2g;
 mod r3f2;
 mod r6s4_archive_order;
+mod r9k7_column_barrier;
 mod table;

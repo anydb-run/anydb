@@ -548,20 +548,6 @@ impl<B: KvClient> DdlExecutor<B> {
     Ok(commit_ts)
   }
 
-  /// Publishes one descriptor phase without waiting for schema convergence.
-  ///
-  /// Intermediate online phases are invisible to the planner, so only the
-  /// terminal public publication needs a barrier. The caller waits once on the
-  /// returned fence after committing its last phase.
-  pub(super) async fn write_table_cas_fenced_phase(
-    &self,
-    meta: &mut TableMeta,
-    lease: &TableLease<'_, B>,
-    budget: TimeoutBudget,
-  ) -> Result<(u64, SchemaEpoch)> {
-    self.write_table_cas_inner(meta, Some(lease), budget).await
-  }
-
   /// Shared implementation of the fenced and unfenced descriptor CAS write.
   async fn write_table_cas_inner(
     &self,
