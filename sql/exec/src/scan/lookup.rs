@@ -39,6 +39,11 @@ struct IndexSide<B: KvClient = TiKvClient> {
   local_ready: bool,
   /// Live local index entries, sorted in scan direction.
   local_add_li: Vec<LocalIndexRow>,
+  /// Whether the scan range contains local index puts.
+  ///
+  /// Covering scans keep their richer local puts in `CoveringExecState`, so
+  /// this mirrors both storage forms for DAG admission.
+  local_put: bool,
   /// Local index entries deleted after the snapshot.
   local_del_li: HashSet<Vec<u8>>,
   /// Next local entry to merge.
@@ -70,19 +75,20 @@ impl<B: KvClient> IndexSide<B> {
     if self.reverse {
       self.local_add_li.reverse();
     }
+    self.local_put = !self.local_add_li.is_empty();
     Ok(())
   }
 
   /// Whether a pushed DAG can serve this side with the local write set.
   fn can_use_dag(&self) -> bool {
     self.copr.is_some()
-      && (self.local_add_li.is_empty() && self.local_del_li.is_empty()
+      && (!self.local_put && self.local_del_li.is_empty()
         || (self.meta.expr_raw.is_none() && self.meta.pred_raw.is_none()))
   }
 
   /// Whether the merge needs the DAG index key of each row.
   fn needs_dag_key(&self) -> bool {
-    !self.local_add_li.is_empty() || !self.local_del_li.is_empty()
+    self.local_put || !self.local_del_li.is_empty()
   }
 
   /// Whether the current half-open scan range is empty.
@@ -94,6 +100,7 @@ impl<B: KvClient> IndexSide<B> {
   fn reset_local(&mut self) {
     self.local_ready = false;
     self.local_add_li.clear();
+    self.local_put = false;
     self.local_del_li.clear();
     self.local_pos = 0;
     self.dag_buf.clear();
@@ -399,6 +406,7 @@ impl<B: KvClient> IndexLookUpExec<B> {
       key_cnt: 0,
       local_ready: false,
       local_add_li: Vec::new(),
+      local_put: false,
       local_del_li: HashSet::default(),
       local_pos: 0,
       dag_buf: VecDeque::new(),

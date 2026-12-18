@@ -161,7 +161,14 @@ impl<B: KvClient> IndexLookUpExec<B> {
       .as_ref()
       .is_some_and(|index| index.copr.is_some())
     {
-      return self.next_covering_dag_chunk(ctx).await;
+      self.prepare_covering_local(ctx).await?;
+      if self
+        .index
+        .as_ref()
+        .is_some_and(|index| index.can_use_dag())
+      {
+        return self.next_covering_dag_chunk(ctx).await;
+      }
     }
     self.next_covering_local_chunk(ctx).await
   }
@@ -285,6 +292,7 @@ impl<B: KvClient> IndexLookUpExec<B> {
       return Ok(());
     };
     index.local_ready = true;
+    index.local_put = false;
     cov.local_add_li.clear();
     cov.local_pos = 0;
     if let Some(overlay) = txn.overlay() {
@@ -335,6 +343,7 @@ impl<B: KvClient> IndexLookUpExec<B> {
                 value: val.clone(),
                 handle_key,
               });
+              index.local_put = true;
             }
             None => {
               index.local_del_li.insert(key_bytes.to_vec());
