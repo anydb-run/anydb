@@ -10,4 +10,5 @@ mod r4c3a;
 mod r4c3ar;
 mod r4c3ar2;
 mod r9k10;
+mod r9k10a;
 mod support;

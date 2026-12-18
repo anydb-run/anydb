@@ -10,7 +10,7 @@ use std::time::Instant;
 use anydb_autoid::{AutoIdKey, AutoIdKind, AutoIdStore, BoundedAutoIdCache};
 use anydb_base::{DatabaseId, Error as AnydbBaseError, IndexId, OrgId, TimeoutBudget, TimeoutKind};
 use anydb_kv::{KvClient, TiKvClient};
-use anydb_store::SqlTxn;
+use anydb_store::{Assertion, SqlTxn};
 
 use crate::{
   KvPair,
@@ -183,8 +183,31 @@ pub trait GinStore {
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<()>>;
 
+  /// Stores one key while asserting whether the key existed at prewrite.
+  ///
+  /// A mutable mapping row such as the non-direct handle row is read before
+  /// it is replaced. Carrying the observed existence into the prewrite makes
+  /// the replace fail instead of resurrecting a row a concurrent deletion
+  /// removed; the per-key write conflict still rejects a concurrent value
+  /// change at the same commit point.
+  fn put_with_assertion(
+    &mut self,
+    key: &[u8],
+    value: &[u8],
+    assertion: Assertion,
+    budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<()>>;
+
   /// Removes one key.
   fn delete(&mut self, key: &[u8], budget: TimeoutBudget) -> impl Future<Output = Result<()>>;
+
+  /// Removes one key while asserting that the row exists at prewrite.
+  fn delete_with_assertion(
+    &mut self,
+    key: &[u8],
+    assertion: Assertion,
+    budget: TimeoutBudget,
+  ) -> impl Future<Output = Result<()>>;
 
   /// Scans at most `limit` pairs of the half-open range starting at `begin`.
   ///
@@ -259,9 +282,36 @@ impl<B: KvClient> GinStore for TiKvGinStore<'_, B> {
     self.txn.put(key, value).map_err(Error::from)
   }
 
+  async fn put_with_assertion(
+    &mut self,
+    key: &[u8],
+    value: &[u8],
+    assertion: Assertion,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    self.arm(budget)?;
+    self
+      .txn
+      .put_with_assertion(key, value, assertion)
+      .map_err(Error::from)
+  }
+
   async fn delete(&mut self, key: &[u8], budget: TimeoutBudget) -> Result<()> {
     self.arm(budget)?;
     self.txn.delete(key).map_err(Error::from)
+  }
+
+  async fn delete_with_assertion(
+    &mut self,
+    key: &[u8],
+    assertion: Assertion,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    self.arm(budget)?;
+    self
+      .txn
+      .delete_with_assertion(key, assertion)
+      .map_err(Error::from)
   }
 
   async fn scan(

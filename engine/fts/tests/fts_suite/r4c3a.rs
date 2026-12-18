@@ -15,7 +15,7 @@ use anydb_fts::{
 use anydb_fts_core::TsQuery;
 use anydb_index::Handle;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_store::SqlTxn;
+use anydb_store::{Assertion, SqlTxn};
 use hio::MockRuntime;
 
 use crate::support::{TestError, allocator, begin, generation_start, handle, write, write_at};
@@ -126,8 +126,28 @@ impl GinStore for ProbeStore<'_> {
     self.inner.put(key, value, budget).await
   }
 
+  async fn put_with_assertion(
+    &mut self,
+    key: &[u8],
+    value: &[u8],
+    assertion: Assertion,
+    budget: TimeoutBudget,
+  ) -> anydb_fts::Result<()> {
+    self.probe.put_key_li.borrow_mut().push(key.to_vec());
+    self.inner.put_with_assertion(key, value, assertion, budget).await
+  }
+
   async fn delete(&mut self, key: &[u8], budget: TimeoutBudget) -> anydb_fts::Result<()> {
     self.inner.delete(key, budget).await
+  }
+
+  async fn delete_with_assertion(
+    &mut self,
+    key: &[u8],
+    assertion: Assertion,
+    budget: TimeoutBudget,
+  ) -> anydb_fts::Result<()> {
+    self.inner.delete_with_assertion(key, assertion, budget).await
   }
 
   async fn scan(

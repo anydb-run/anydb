@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use anydb_base::{TimeoutBudget, next_key};
 use anydb_fts_core::TsVector;
 use anydb_index::Handle;
+use anydb_store::Assertion;
 use roaring::RoaringBitmap;
 
 use super::{
@@ -103,8 +104,9 @@ impl ShardedGin {
   /// reuses the non-negative integer handle itself as the document number.
   ///
   /// The previous document row and its vector are read with one batched read,
-  /// and every row of the update is aggregated before one bounded commit pass,
-  /// so a multi-lexeme write never issues one round trip per lexeme.
+  /// every document row of the update is aggregated before one bounded commit
+  /// pass, and a non-direct handle row is asserted against the existence
+  /// observed by the lookup so concurrent updates cannot orphan a document.
   pub async fn insert<A: GinDocAlloc>(
     &self,
     store: &mut impl GinStore,
@@ -123,17 +125,22 @@ impl ShardedGin {
     };
     let generation = generation_of(write.now_ms);
     let mut write_li = Vec::new();
-    if cfg.direct_int_doc_id {
+    let old_doc = if cfg.direct_int_doc_id {
       // A direct document number may be re-indexed, so its old rows are
       // always probed: the batched read is a no-op for a fresh document.
       self
         .stage_tombstone(store, doc_id, generation, &mut write_li, budget)
         .await?;
-    } else if let Some(old_doc) = self.doc_of_handle(store, handle, budget).await? {
-      self
-        .stage_tombstone(store, old_doc, generation, &mut write_li, budget)
-        .await?;
-    }
+      None
+    } else {
+      let old_doc = self.doc_of_handle(store, handle, budget).await?;
+      if let Some(old_doc) = old_doc {
+        self
+          .stage_tombstone(store, old_doc, generation, &mut write_li, budget)
+          .await?;
+      }
+      old_doc
+    };
     let row_handle = if cfg.direct_int_doc_id {
       None
     } else {
@@ -143,9 +150,6 @@ impl ShardedGin {
       self.key.doc_key(doc_id),
       encode_doc(doc_len(vector), row_handle),
     ));
-    if !cfg.direct_int_doc_id {
-      write_li.push((self.key.handle_key(handle), doc_id.to_be_bytes().to_vec()));
-    }
     write_li.push((self.key.doc_vector_key(doc_id), encode_vector(vector)?));
     for lexeme in vector.lexeme_li() {
       stage_delta(
@@ -158,6 +162,24 @@ impl ShardedGin {
       )?;
     }
     put_page(store, &write_li, budget).await?;
+    if !cfg.direct_int_doc_id {
+      // The handle row is the mutable root of the non-direct mapping. Assert
+      // the existence observed before the read-modify-write so a concurrent
+      // create or delete cannot be overwritten into an unreferenced document.
+      let assertion = if old_doc.is_some() {
+        Assertion::Exist
+      } else {
+        Assertion::NotExist
+      };
+      store
+        .put_with_assertion(
+          &self.key.handle_key(handle),
+          &doc_id.to_be_bytes(),
+          assertion,
+          budget,
+        )
+        .await?;
+    }
     Ok(doc_id)
   }
 
@@ -177,7 +199,13 @@ impl ShardedGin {
       return Ok(None);
     };
     if !self.key.config().direct_int_doc_id {
-      store.delete(&self.key.handle_key(handle), budget).await?;
+      store
+        .delete_with_assertion(
+          &self.key.handle_key(handle),
+          Assertion::Exist,
+          budget,
+        )
+        .await?;
     }
     let mut write_li = Vec::new();
     let generation = generation_of(now_ms);
