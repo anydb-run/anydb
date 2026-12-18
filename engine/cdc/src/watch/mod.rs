@@ -28,7 +28,7 @@
 
 use core::{cell::Cell, marker::PhantomData, result::Result as CoreResult};
 
-use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, Tso};
+use anydb_base::{DatabaseId, EngineKind, OrgId, SchemaId, TableId, Tso};
 use hio::chan::{MAsyncRx, MAsyncTx, RecvErr, mpmc};
 
 mod deliver;
@@ -115,6 +115,8 @@ pub enum InvalidationKey {
   OrgRevoked {
     /// Organization that lost access.
     org_id: OrgId,
+    /// Engine whose access was revoked.
+    engine: EngineKind,
   },
   /// One routing-name index row of the org control plane changed.
   OrgName {
@@ -153,6 +155,12 @@ pub enum InvalidationKey {
 }
 
 impl InvalidationKey {
+  /// Whether this key revokes organization access for one engine.
+  #[inline]
+  pub(crate) const fn is_org_revoked(self) -> bool {
+    matches!(self, Self::OrgRevoked { .. })
+  }
+
   /// Org and database that own this invalidation, when it has one.
   ///
   /// Only database-scoped keys report a bucket. An org, name, advisory or

@@ -8,7 +8,7 @@ use core::{
 };
 use std::{error, io, thread_local};
 
-use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, Tso};
+use anydb_base::{DatabaseId, EngineKind, OrgId, SchemaId, TableId, Tso};
 use anydb_cdc::{
   ChangeWatcher, DEFAULT_PENDING_CAP, Error, InvalidationKey, WatchEvent, WatchKind, WatchScope,
   WatchSourceEvent, WatchWorker,
@@ -791,6 +791,53 @@ fn sys_meta_invalidation_succeeds_when_key_retry_queue_is_saturated() -> TestRes
 }
 
 #[test]
+fn distinct_engine_revocations_are_preserved_across_global_fence() -> TestResult {
+  let watcher = ChangeWatcher::new(0, vec![TestWake; 2], 2)?;
+  let (mut router, workers) = watcher.split()?;
+  router.watch_sys_meta(1, b"sys/".to_vec())?;
+  let worker = workers
+    .iter()
+    .find(|worker| worker.core() == 1)
+    .ok_or("worker")?;
+  let org_id = OrgId::new(7);
+  let pg_revoke = InvalidationKey::OrgRevoked {
+    org_id,
+    engine: EngineKind::Pg,
+  };
+  let valkey_revoke = InvalidationKey::OrgRevoked {
+    org_id,
+    engine: EngineKind::Valkey,
+  };
+  for (key, ts) in [
+    (InvalidationKey::All, 1),
+    (InvalidationKey::All, 2),
+    (pg_revoke, 4),
+    (valkey_revoke, 3),
+    (InvalidationKey::All, 5),
+  ] {
+    let _ = router.publish_invalidation(key, Tso::new(ts));
+  }
+  let mut events = Vec::new();
+  for _ in 0..8 {
+    let mut batch = Vec::new();
+    worker.drain(&mut batch, 2);
+    events.extend(batch);
+    if !router.has_pending() {
+      break;
+    }
+    let _ = router.pump(2);
+  }
+  assert_eq!(events.len(), 5);
+  assert_eq!(events[2].invalidation(), Some(pg_revoke));
+  assert_eq!(events[2].resolved_ts, Tso::new(4));
+  assert_eq!(events[3].invalidation(), Some(valkey_revoke));
+  assert_eq!(events[3].resolved_ts, Tso::new(3));
+  assert_eq!(events[4].invalidation(), Some(InvalidationKey::All));
+  assert_eq!(events[4].resolved_ts, Tso::new(5));
+  Ok(())
+}
+
+#[test]
 fn global_fence_preserves_the_latest_revocation_per_organization() -> TestResult {
   let watcher = ChangeWatcher::new(0, vec![TestWake; 2], 2)?;
   let (mut router, workers) = watcher.split()?;
@@ -801,6 +848,7 @@ fn global_fence_preserves_the_latest_revocation_per_organization() -> TestResult
     .ok_or("worker")?;
   let revoke = InvalidationKey::OrgRevoked {
     org_id: OrgId::new(7),
+    engine: EngineKind::Pg,
   };
   for (key, ts) in [
     (InvalidationKey::All, 1),
