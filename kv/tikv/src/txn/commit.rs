@@ -277,10 +277,8 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
     // key. A single-key transaction has an empty secondary list, so TiKV
     // would leave an async-commit primary lock that no secondary probe can
     // ever recover; keep it on the regular 2PC path when 1PC is forbidden.
-    let async_commit = !force_two_pc
-      && plan.async_commit
-      && !self.state.forbid_async_commit
-      && total > 1;
+    let async_commit =
+      !force_two_pc && plan.async_commit && !self.state.forbid_async_commit && total > 1;
     let secondary_li: Vec<Vec<u8>> = if async_commit {
       key_li
         .iter()
@@ -398,7 +396,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
                 self.state.mark_committed(commit_ts);
                 self.stop_heartbeat();
                 self
-                  .release_unmutated_in_background(&unmutated_lock_li)
+                  .release_unmutated_in_background(unmutated_lock_li)
                   .await;
                 return Ok(CommitOutcome {
                   commit_ts,
@@ -439,7 +437,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
       self.stop_heartbeat();
       if one_pc {
         self
-          .release_unmutated_in_background(&unmutated_lock_li)
+          .release_unmutated_in_background(unmutated_lock_li)
           .await;
       } else {
         boxed_fut(|| self.release_unmutated_lock_li(&unmutated_lock_li)).await;
@@ -457,7 +455,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
       self.state.mark_committed(resp.one_pc_commit_ts);
       self.stop_heartbeat();
       self
-        .release_unmutated_in_background(&unmutated_lock_li)
+        .release_unmutated_in_background(unmutated_lock_li)
         .await;
       return Ok(CommitOutcome {
         commit_ts: resp.one_pc_commit_ts,
@@ -613,13 +611,13 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
   ///
   /// A fused commit already answered the caller; waiting for a cross-region
   /// cleanup would add a second round trip to the fast path.
-  async fn release_unmutated_in_background(&self, key_li: &[Vec<u8>]) {
+  async fn release_unmutated_in_background(&self, key_li: Vec<Vec<u8>>) {
     if key_li.is_empty() {
       return;
     }
     spawn_pessimistic_rollback(
       self.client.clone(),
-      key_li.to_vec(),
+      key_li,
       self.state.start_ts,
       self.state.for_update_ts,
     )
