@@ -496,6 +496,7 @@ impl TiKvClient {
     lock_cache: &RefCell<ResolvedLockCache>,
   ) -> KvResult<kvrpcpb::Context> {
     let cache = lock_cache.borrow();
+    cache.set_read_ts(route.read_ts);
     let resolved_lock_li = cache.bypass_start_li(route.read_ts);
     let committed_lock_li = cache.access_start_li(route.read_ts);
     let resource_group = route
@@ -537,10 +538,11 @@ impl TiKvClient {
     budget: TimeoutBudget,
     now: Instant,
   ) -> KvResult<ResolveOutcome> {
+    let caller_read_ts = lock_cache.borrow().read_ts();
     let ctx = ResolveCtx {
       cache: lock_cache,
       status: &self.status_cache,
-      caller_read_ts: 0,
+      caller_read_ts,
       budget,
       now,
       abort: Some(self.abort()),

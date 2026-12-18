@@ -7,7 +7,7 @@
 //! [`TimeoutBudget`] instead of spinning without a bound.
 
 use std::{
-  cell::RefCell,
+  cell::{Cell, RefCell},
   rc::Rc,
   time::{Duration, Instant},
 };
@@ -65,6 +65,8 @@ struct ResolvePlan<'a> {
 /// snapshot. A hint never decides the transaction status.
 pub struct ResolvedLockCache {
   inner: BoundedLru<u64, CacheEntry>,
+  /// Snapshot timestamp of the request-local read owning this cache.
+  read_ts: Cell<u64>,
 }
 
 /// One entry of [`ResolvedLockCache`].
@@ -92,7 +94,20 @@ impl ResolvedLockCache {
   pub fn with_capacity(capacity: usize) -> Self {
     Self {
       inner: BoundedLru::with_capacity_clamped(capacity),
+      read_ts: Cell::new(0),
     }
+  }
+
+  /// Records the snapshot timestamp of the request using this cache.
+  #[inline]
+  pub(crate) fn set_read_ts(&self, read_ts: u64) {
+    self.read_ts.set(read_ts);
+  }
+
+  /// Snapshot timestamp of the request using this cache; zero for writes.
+  #[inline]
+  pub(crate) fn read_ts(&self) -> u64 {
+    self.read_ts.get()
   }
 
   /// Cached outcome of one transaction.
@@ -386,7 +401,7 @@ pub(crate) async fn resolve_with_cache<B: KvClient>(
     .await?;
     return Ok(outcome);
   }
-  let mut last_ts = 0_u64;
+  let mut last_ts = caller_read_ts;
   let mut use_async_commit = lock.use_async_commit;
   let mut secondary_li = lock.secondary_li.clone();
   let mut min_commit_ts = lock.min_commit_ts;
@@ -406,22 +421,18 @@ pub(crate) async fn resolve_with_cache<B: KvClient>(
         budget.expired_kind_or_default(at, TimeoutKind::Lock),
       ));
     }
-    // A caller that already holds a read timestamp needs no TSO round trip;
-    // a write-path caller (read_ts == 0) still asks PD for the physical time
-    // TiKV compares lock expiry against. A TSO outage must not fail the whole
-    // read: keeping the last known timestamp is conservative, because it can
-    // never make a healthy lock look expired.
-    let current_ts = if caller_read_ts != 0 {
-      caller_read_ts.max(lock.lock_ts.saturating_add(1))
-    } else {
-      if let Ok(ts) = with_budget(backend.tso(), budget, at, abort)
-        .await
-        .map_err(flow_error)?
-      {
-        last_ts = last_ts.max(ts);
-      }
-      last_ts.max(lock.lock_ts.saturating_add(1))
-    };
+    // Always ask PD for a fresh physical timestamp: lock expiry is compared
+    // against the current physical clock, never a reader's frozen snapshot
+    // timestamp. A TSO outage must not fail the whole read: falling back to
+    // the last known timestamp is conservative, because it can never make a
+    // healthy lock look expired.
+    if let Ok(ts) = with_budget(backend.tso(), budget, at, abort)
+      .await
+      .map_err(flow_error)?
+    {
+      last_ts = last_ts.max(ts);
+    }
+    let current_ts = last_ts.max(lock.lock_ts.saturating_add(1));
     let caller_start_ts = if caller_read_ts != 0 {
       caller_read_ts
     } else {
@@ -479,6 +490,18 @@ pub(crate) async fn resolve_with_cache<B: KvClient>(
       cache.borrow_mut().insert(lock.lock_ts, outcome);
       status.borrow_mut().insert(lock.lock_ts, outcome);
       return Ok(outcome);
+    }
+    // TiKV advances the primary lock's `min_commit_ts` past the caller's
+    // snapshot and reports `MinCommitTsPushed` when the lock cannot block this
+    // read. Bypass it immediately with a hint instead of waiting for expiry.
+    if caller_read_ts != 0
+      && matches!(Action::try_from(resp.action), Ok(Action::MinCommitTsPushed))
+      && min_commit_ts > caller_read_ts
+    {
+      cache
+        .borrow_mut()
+        .insert_bypass_hint(lock.lock_ts, min_commit_ts);
+      return Ok(ResolveOutcome::Committed(min_commit_ts));
     }
     let lock_expired = lock_expired_of(&resp, current_ts);
     // Async-commit recovery runs only after the primary lock expired. Probing

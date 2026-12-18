@@ -125,7 +125,7 @@ impl KvTxnRpc for ScriptedBackend {
     Ok(CheckTxnStatusResp {
       lock_ttl: TTL_MS,
       commit_ts: 0,
-      action: Action::MinCommitTsPushed as i32,
+      action: Action::NoAction as i32,
       lock: Some(primary),
     })
   }
