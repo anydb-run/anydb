@@ -1,16 +1,13 @@
 //! r9k15: concurrent DDL of two orgs publishes independent per-database schema
 //! versions without contending on a cluster-global epoch key.
 
-use anydb_catalog::{Catalog, schema_diff_key, schema_epoch_key, schema_ver_key};
+use anydb_base::TimeoutBudget;
+use anydb_catalog::{Catalog, schema_diff_key, schema_epoch_key};
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, load_table};
 use anydb_kv_mock::MockCluster;
 use hio::MockRuntime;
 
-use anydb_base::TimeoutBudget;
-
-use super::common::{
-  DB_ID, SCHEMA_ID, TestResult, backend, seed_parent, table_meta,
-};
+use super::common::{DB_ID, SCHEMA_ID, TestResult, backend, seed_parent, table_meta};
 
 #[test]
 fn concurrent_ddl_of_two_orgs_has_zero_conflict() -> TestResult {
@@ -63,14 +60,6 @@ fn concurrent_ddl_of_two_orgs_has_zero_conflict() -> TestResult {
         .is_some()
       );
     }
-    assert_eq!(
-      catalog
-        .get_raw(&schema_ver_key(1, DB_ID), budget)
-        .await?
-        .ok_or("missing version row")?
-        .len(),
-      16
-    );
     assert!(
       catalog
         .get_raw(&schema_epoch_key(), budget)

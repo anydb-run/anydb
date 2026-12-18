@@ -3,7 +3,7 @@
 use anydb_base::Tso;
 
 use super::*;
-use crate::key::db_generation_key;
+use crate::key::{db_generation_key, parse_schema_diff_key};
 
 /// Inputs for an atomic database rename.
 #[derive(Clone, Copy)]
@@ -157,8 +157,7 @@ impl<B: KvClient> Catalog<B> {
       };
       let mut delete_key_li = Vec::new();
       for (key, _) in pair_li {
-        let (_, _, version) =
-          crate::key::parse_schema_diff_key(&key).ok_or(Error::CorruptKey)?;
+        let (_, _, version) = parse_schema_diff_key(&key).ok_or(Error::CorruptKey)?;
         if version < watermark {
           delete_key_li.push(key);
         }

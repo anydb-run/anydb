@@ -35,7 +35,7 @@ const NODE_LEASE_PAGE: u32 = 256;
 const SCHEMA_CAS_RETRY_CNT: u32 = 8;
 
 impl<B: KvClient> DdlExecutor<B> {
-  /// Publishes a schema epoch bump and its incremental diff atomically.
+  /// Publishes a schema version bump and its incremental diff atomically.
   ///
   /// The database version and the diff advance in the same transaction through
   /// the catalog's single publish entry. The per-database version row is the
