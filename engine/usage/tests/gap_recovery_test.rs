@@ -1,35 +1,39 @@
 //! Gap reconciliation: trusted evidence, partial chunks, replay and takeover.
 
+#[path = "support/clock_client.rs"]
+mod clock_client;
+
 use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, TimeoutBudget, UsageSlice};
 use anydb_catalog::commit_mutation_li_at;
 use anydb_kv::{KvClient, MutationEntry};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::MockCluster;
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_tuple::{KeyBuf, PREFIX_LEN, push_record_prefix};
 use anydb_usage::{
-  Error, FlushState, FlushToken, GapEvidence, GapRecovery, HOUR_MS, OperatorId, Progress,
+  Error, FlushState, FlushToken, GapEvidence, GapRecovery, OperatorId, Progress,
   SYS_USAGE_CPU_HOURLY, SYS_USAGE_FLUSH_SEQ, SourceProgress, TiKvUsageStore, UsageKey, UsageOwner,
   UsageRow, UsageStore, UsageTarget, decode_engine_key, decode_flush_state, decode_value,
   encode_value, engine_hourly_key, flush_seq_key, table_range,
 };
-use hio::{MockRuntime, time::try_set_wall_clock_us};
+use hio::MockRuntime;
 use hio_sync::{AbortSource, AbortToken};
+use clock_client::{ClockClient, clock_hour};
 
-fn pg_client(cluster: &MockCluster) -> MockTiKvClient {
+fn pg_client(cluster: &MockCluster) -> ClockClient {
   cluster.add_keyspace("anydb_pg");
   let codec = cluster.codec("anydb_pg").expect("pg codec");
-  MockTiKvClient::new(cluster.clone(), codec)
+  ClockClient::new(cluster.clone(), codec)
 }
 
-fn vk_client(cluster: &MockCluster) -> MockTiKvClient {
+fn vk_client(cluster: &MockCluster) -> ClockClient {
   cluster.add_keyspace("anydb_vk");
   let codec = cluster.codec("anydb_vk").expect("vk codec");
-  MockTiKvClient::new(cluster.clone(), codec)
+  ClockClient::new(cluster.clone(), codec)
 }
 
-fn store_with(cluster: &MockCluster) -> (TiKvUsageStore<MockTiKvClient>, MockTiKvClient) {
+fn store_with(cluster: &MockCluster) -> (TiKvUsageStore<ClockClient>, ClockClient) {
   cluster.add_keyspace("anydb_sys");
-  let sys = MockTiKvClient::new(
+  let sys = ClockClient::new(
     cluster.clone(),
     cluster.codec("anydb_sys").expect("sys codec"),
   );
@@ -44,10 +48,6 @@ fn store_with(cluster: &MockCluster) -> (TiKvUsageStore<MockTiKvClient>, MockTiK
 
 fn budget_and_abort() -> (TimeoutBudget, AbortToken) {
   (TimeoutBudget::empty(), AbortSource::new().token())
-}
-
-fn clock_hour(hour: u64) {
-  try_set_wall_clock_us(hour * HOUR_MS * 1000).expect("clock");
 }
 
 fn engine_row(db: u64, cpu_us: u64) -> UsageRow {
@@ -90,7 +90,7 @@ fn cpu_row(db: u64, hour: u64, ns: u128) -> UsageRow {
 }
 
 async fn flush_state(
-  store: &TiKvUsageStore<MockTiKvClient>,
+  store: &TiKvUsageStore<ClockClient>,
   target: UsageTarget,
   node_id: u64,
 ) -> FlushState {
@@ -108,7 +108,7 @@ async fn flush_state(
 }
 
 async fn overwrite_state(
-  client: &MockTiKvClient,
+  client: &ClockClient,
   target: UsageTarget,
   node_id: u64,
   state: &FlushState,
@@ -123,7 +123,7 @@ async fn overwrite_state(
     .expect("overwrite state");
 }
 
-async fn engine_rows(store: &TiKvUsageStore<MockTiKvClient>) -> Vec<UsageRow> {
+async fn engine_rows(store: &TiKvUsageStore<ClockClient>) -> Vec<UsageRow> {
   let (budget, abort) = budget_and_abort();
   store
     .scan_range(
@@ -146,8 +146,8 @@ fn find_source(source_li: &[SourceProgress], node: u64) -> &SourceProgress {
 /// Builds a gap whose interrupted original batch has two chunks and only the
 /// first chunk committed.
 async fn partial_gap(
-  store: &TiKvUsageStore<MockTiKvClient>,
-  pg: &MockTiKvClient,
+  store: &TiKvUsageStore<ClockClient>,
+  pg: &ClockClient,
 ) -> (Vec<UsageRow>, u64) {
   let target = UsageTarget::Engine(EngineKind::Pg);
   let (budget, abort) = budget_and_abort();
@@ -195,7 +195,7 @@ async fn partial_gap(
 }
 
 async fn recover(
-  store: &TiKvUsageStore<MockTiKvClient>,
+  store: &TiKvUsageStore<ClockClient>,
   operator: u64,
   evidence: GapEvidence,
 ) -> anydb_usage::Result<anydb_usage::RecoveryReport> {

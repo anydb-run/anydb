@@ -188,7 +188,8 @@ impl<B: KvClient> Catalog<B> {
       MutationEntry::delete(&old_name_key),
       MutationEntry::put(&new_obj, &meta.encode_with_ext(next_epoch, ext_li)?)
         .with_assertion(Assertion::NotExist),
-      MutationEntry::put(&new_name_key, &meta.table_id.get().to_be_bytes()),
+      MutationEntry::put(&new_name_key, &meta.table_id.get().to_be_bytes())
+        .with_assertion(Assertion::NotExist),
     ];
     if meta.pg_oid != 0 {
       mutation_li.push(MutationEntry::put(
@@ -236,10 +237,10 @@ impl<B: KvClient> Catalog<B> {
           &scoped_name,
         );
         mutation_li.push(MutationEntry::delete(&old_child_name));
-        mutation_li.push(MutationEntry::put(
-          &new_child_name,
-          &obj.object_id.to_be_bytes(),
-        ));
+        mutation_li.push(
+          MutationEntry::put(&new_child_name, &obj.object_id.to_be_bytes())
+            .with_assertion(Assertion::NotExist),
+        );
       }
     }
     self
@@ -369,31 +370,9 @@ impl<B: KvClient> Catalog<B> {
       meta.name.as_str(),
     );
     let mut old_name_to_delete = None;
-    let mut assert_name_absent = false;
+    let mut write_name = true;
     let next_epoch = match assertion {
-      Some(Assertion::NotExist) => {
-        if let Some(existing_id_raw) = self.get_at(&name_key, start_ts, budget).await? {
-          let existing_id = decode_u64_be(&existing_id_raw)?;
-          let existing_obj = obj_key(
-            meta.org_id.get(),
-            meta.db_id.get(),
-            meta.schema_id.get(),
-            existing_id,
-          );
-          if self
-            .get_at(&existing_obj, start_ts, budget)
-            .await?
-            .is_some()
-          {
-            return Err(Error::InvalidTable {
-              reason: "table name already exists in schema",
-            });
-          }
-        } else {
-          assert_name_absent = true;
-        }
-        catalog_epoch.max(1)
-      }
+      Some(Assertion::NotExist) => catalog_epoch.max(1),
       _ => {
         let old_raw = self.get_at(&obj, start_ts, budget).await?;
         let mut prior_epoch = 0_u64;
@@ -408,6 +387,10 @@ impl<B: KvClient> Catalog<B> {
               CatalogNameKind::Table,
               old_meta.name.as_str(),
             ));
+          } else {
+            // The name key already points at this descriptor; rewriting it
+            // would collide with its own `NotExist` assertion.
+            write_name = false;
           }
         }
         catalog_epoch.max(prior_epoch).max(1)
@@ -422,13 +405,13 @@ impl<B: KvClient> Catalog<B> {
       Some(assertion) => put_obj.with_assertion(assertion),
       None => put_obj,
     };
-    let put_name = MutationEntry::put(&name_key, &meta.table_id.get().to_be_bytes());
-    let name_entry = if assert_name_absent {
-      put_name.with_assertion(Assertion::NotExist)
-    } else {
-      put_name
-    };
-    let mut mutation_li = vec![MutationEntry::lock(&parent_schema), entry, name_entry];
+    let mut mutation_li = vec![MutationEntry::lock(&parent_schema), entry];
+    if write_name {
+      mutation_li.push(
+        MutationEntry::put(&name_key, &meta.table_id.get().to_be_bytes())
+          .with_assertion(Assertion::NotExist),
+      );
+    }
     if let Some(old_name_key) = old_name_to_delete {
       mutation_li.push(MutationEntry::delete(&old_name_key));
     }

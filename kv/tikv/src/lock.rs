@@ -59,8 +59,21 @@ struct ResolvePlan<'a> {
 }
 
 /// Fixed-capacity LRU cache of already resolved transactions.
+///
+/// Entries are either a confirmed terminal outcome (from a primary status
+/// query) or a read-only bypass hint for an async-commit lock invisible to a
+/// snapshot. A hint never decides the transaction status.
 pub struct ResolvedLockCache {
-  inner: BoundedLru<u64, ResolveOutcome>,
+  inner: BoundedLru<u64, CacheEntry>,
+}
+
+/// One entry of [`ResolvedLockCache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CacheEntry {
+  /// Terminal status confirmed through the primary lock.
+  Resolved(ResolveOutcome),
+  /// Async-commit lock invisible at timestamps below this commit timestamp.
+  BypassHint(u64),
 }
 
 impl Default for ResolvedLockCache {
@@ -85,13 +98,25 @@ impl ResolvedLockCache {
   /// Cached outcome of one transaction.
   #[inline]
   pub fn get(&self, start_ts: u64) -> Option<ResolveOutcome> {
-    self.inner.get(&start_ts)
+    match self.inner.get(&start_ts)? {
+      CacheEntry::Resolved(outcome) => Some(outcome),
+      CacheEntry::BypassHint(_) => None,
+    }
   }
 
   /// Remembers one outcome, evicting the least recently used transaction.
   #[inline]
   pub fn insert(&mut self, start_ts: u64, outcome: ResolveOutcome) {
-    self.inner.insert(start_ts, outcome);
+    self.inner.insert(start_ts, CacheEntry::Resolved(outcome));
+  }
+
+  /// Records a read-only bypass hint for one async-commit transaction.
+  ///
+  /// The hint only feeds `Context.resolved_lock_li`; it is not a terminal
+  /// commit result and must never drive `ResolveLock`.
+  #[inline]
+  fn insert_bypass_hint(&mut self, start_ts: u64, min_commit_ts: u64) {
+    self.inner.insert(start_ts, CacheEntry::BypassHint(min_commit_ts));
   }
 
   /// Number of cached transactions.
@@ -117,8 +142,9 @@ impl ResolvedLockCache {
     let mut out = Vec::new();
     self.inner.for_each(|start_ts, outcome| {
       let bypass = match outcome {
-        ResolveOutcome::RolledBack => true,
-        ResolveOutcome::Committed(commit_ts) => *commit_ts > read_ts,
+        CacheEntry::Resolved(ResolveOutcome::RolledBack) => true,
+        CacheEntry::Resolved(ResolveOutcome::Committed(commit_ts)) => *commit_ts > read_ts,
+        CacheEntry::BypassHint(min_commit_ts) => *min_commit_ts > read_ts,
       };
       if bypass {
         out.push(*start_ts);
@@ -138,7 +164,7 @@ impl ResolvedLockCache {
     }
     let mut out = Vec::new();
     self.inner.for_each(|start_ts, outcome| {
-      if let ResolveOutcome::Committed(commit_ts) = outcome
+      if let CacheEntry::Resolved(ResolveOutcome::Committed(commit_ts)) = outcome
         && *commit_ts <= read_ts
       {
         out.push(*start_ts);
@@ -322,11 +348,13 @@ pub(crate) async fn resolve_with_cache<B: KvClient>(
     return Ok(outcome);
   }
   // An async-commit lock with `min_commit_ts > read_ts` is invisible to this
-  // read: no `CheckTxnStatus` round trip is needed, only a bypass hint.
+  // read: no `CheckTxnStatus` round trip is needed. Record only a bypass hint
+  // for `Context.resolved_lock_li`, never a fabricated terminal commit result.
   if caller_read_ts != 0 && lock.use_async_commit && lock.min_commit_ts > caller_read_ts {
-    let outcome = ResolveOutcome::Committed(lock.min_commit_ts);
-    cache.borrow_mut().insert(lock.lock_ts, outcome);
-    return Ok(outcome);
+    cache
+      .borrow_mut()
+      .insert_bypass_hint(lock.lock_ts, lock.min_commit_ts);
+    return Ok(ResolveOutcome::Committed(lock.min_commit_ts));
   }
   let cached = status
     .borrow()

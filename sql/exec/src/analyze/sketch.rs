@@ -132,7 +132,7 @@ pub struct AnalyzeResp {
 pub struct AnalyzeExec<B: KvClient = TiKvClient> {
   store: Box<TableStore>,
   txn: Rc<Mutex<SqlTxn<B>>>,
-  copr: CoprClient<B>,
+  copr: Rc<CoprClient<B>>,
   plan: AnalyzePlan,
   out_ty: Vec<SqlType>,
   done: bool,
@@ -148,13 +148,13 @@ impl<B: KvClient> AnalyzeExec<B> {
   pub fn new(
     store: TableStore,
     txn: Rc<Mutex<SqlTxn<B>>>,
-    copr: CoprClient<B>,
+    copr: impl Into<Rc<CoprClient<B>>>,
     plan: AnalyzePlan,
   ) -> Self {
     Self {
       store: Box::new(store),
       txn,
-      copr,
+      copr: copr.into(),
       plan,
       out_ty: Vec::new(),
       done: false,

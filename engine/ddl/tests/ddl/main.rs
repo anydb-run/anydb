@@ -20,4 +20,6 @@ mod r3f2;
 mod r6s4_archive_order;
 mod r9k7_column_barrier;
 mod r9k15_schema_shard_concurrent;
+mod r9k5a_lease_renew_liveness;
+mod r9k7a_table_name_atomic;
 mod table;

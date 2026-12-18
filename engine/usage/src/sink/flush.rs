@@ -189,7 +189,7 @@ impl UsageCollector {
     let Some(writer) = &self.writer else {
       return self.flush_with(store, budget, abort, on_slice).await;
     };
-    let hour = (now_ms() / HOUR_MS).max(self.floor_hour);
+    let hour = (store.physical_now_ms(budget, abort).await? / HOUR_MS).max(self.floor_hour);
     let due = hour > writer.hour || self.closing.is_some();
     if due {
       // Bound the cut to messages already queued. Never let producers

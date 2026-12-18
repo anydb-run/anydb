@@ -1,7 +1,5 @@
 //! Bounded old-value cache and per-region resolved watermark.
 
-use std::{cmp::Reverse, collections::BinaryHeap};
-
 use anydb_base::BoundedLru;
 use ihash::{HashMap, HashMapExt, HashSet};
 
@@ -63,54 +61,104 @@ impl Default for OldValueCache {
   }
 }
 
-/// One heap entry: resolved timestamp, observation version and region id.
-type ResolvedEntry = (u64, u64, u64);
-
-/// Lazy-deletion min-heap of resolved timestamps.
-type WatermarkHeap = BinaryHeap<Reverse<ResolvedEntry>>;
+/// One heap entry ordered by `(resolved_ts, region_id)`.
+type ResolvedEntry = (u64, u64);
 
 /// Per-region resolved timestamp watermark.
 ///
-/// Every observation carries a monotonically increasing version for its region,
-/// so a superseded heap entry is dropped lazily by `min_resolved` instead of
-/// rebuilding the heap. Adding, pruning and retaining regions therefore cost one
-/// map update each, which keeps a keyspace with millions of regions from paying
-/// an `O(R log R)` rebuild on every poll.
+/// `heap` is a min-heap of one entry per tracked region and `latest` maps each
+/// region to its current `(resolved_ts, heap_index)`. Updating a region rewrites
+/// its entry in place and restores the heap, so the entry count always equals
+/// the tracked region count and a pinned minimum cannot let superseded entries
+/// accumulate.
 #[derive(Debug, Default)]
 pub struct ResolvedWatermark {
-  heap: WatermarkHeap,
-  latest: HashMap<u64, (u64, u64)>,
-  version: u64,
+  heap: Vec<ResolvedEntry>,
+  latest: HashMap<u64, (u64, usize)>,
 }
 
 impl ResolvedWatermark {
   /// Creates an empty watermark.
   pub fn new() -> Self {
     Self {
-      heap: BinaryHeap::new(),
+      heap: Vec::new(),
       latest: HashMap::new(),
-      version: 0,
     }
-  }
-
-  /// Allocates the version of one new observation.
-  fn next_version(&mut self) -> u64 {
-    self.version = self.version.saturating_add(1);
-    self.version
   }
 
   /// Records the resolved timestamp of one region.
   pub fn observe(&mut self, region_id: u64, ts: u64) {
-    let current = self
-      .latest
-      .get(&region_id)
-      .map_or(0, |(current, _)| *current);
-    if ts <= current {
+    let Some((current, pos)) = self.latest.get_mut(&region_id) else {
+      self.push(region_id, ts);
+      return;
+    };
+    if ts <= *current {
       return;
     }
-    let version = self.next_version();
-    self.latest.insert(region_id, (ts, version));
-    self.heap.push(Reverse((ts, version, region_id)));
+    let pos = *pos;
+    *current = ts;
+    self.heap[pos] = (ts, region_id);
+    self.sift_down(pos);
+  }
+
+  /// Appends one new entry and restores the heap order.
+  fn push(&mut self, region_id: u64, ts: u64) {
+    let pos = self.heap.len();
+    self.heap.push((ts, region_id));
+    self.latest.insert(region_id, (ts, pos));
+    self.sift_up(pos);
+  }
+
+  /// Swaps two heap entries and keeps their stored positions in sync.
+  fn swap(&mut self, left: usize, right: usize) {
+    self.heap.swap(left, right);
+    let left_region = self.heap[left].1;
+    let right_region = self.heap[right].1;
+    self.latest.get_mut(&left_region).expect("heap entry tracked").1 = left;
+    self.latest.get_mut(&right_region).expect("heap entry tracked").1 = right;
+  }
+
+  /// Moves one entry toward the root until the parent is not greater.
+  fn sift_up(&mut self, mut pos: usize) {
+    while pos > 0 {
+      let parent = (pos - 1) / 2;
+      if self.heap[parent] <= self.heap[pos] {
+        break;
+      }
+      self.swap(parent, pos);
+      pos = parent;
+    }
+  }
+
+  /// Moves one entry away from the root until both children are not smaller.
+  fn sift_down(&mut self, mut pos: usize) {
+    let len = self.heap.len();
+    loop {
+      let left = pos * 2 + 1;
+      if left >= len {
+        break;
+      }
+      let right = left + 1;
+      let child = if right < len && self.heap[right] < self.heap[left] {
+        right
+      } else {
+        left
+      };
+      if self.heap[pos] <= self.heap[child] {
+        break;
+      }
+      self.swap(pos, child);
+      pos = child;
+    }
+  }
+
+  /// Restores heap order around one index after an arbitrary key change.
+  fn fix(&mut self, pos: usize) {
+    if pos > 0 && self.heap[pos] < self.heap[(pos - 1) / 2] {
+      self.sift_up(pos);
+    } else {
+      self.sift_down(pos);
+    }
   }
 
   /// Records the resolved timestamp of a region only while it stays active.
@@ -135,48 +183,55 @@ impl ResolvedWatermark {
     if self.latest.contains_key(&region_id) {
       return;
     }
-    let version = self.next_version();
-    self.latest.insert(region_id, (ts, version));
-    self.heap.push(Reverse((ts, version, region_id)));
+    self.push(region_id, ts);
   }
 
   /// Earliest resolved timestamp across every observed region.
-  ///
-  /// A heap entry is stale when the region was updated again, pruned or
-  /// retained away; those entries are popped lazily, so no periodic rebuild is
-  /// needed and the heap cannot stay pinned to an initial value.
-  pub fn min_resolved(&mut self) -> Option<u64> {
-    while let Some(Reverse((ts, version, region_id))) = self.heap.peek().copied() {
-      if self
-        .latest
-        .get(&region_id)
-        .is_some_and(|(_, current)| *current == version)
-      {
-        return Some(ts);
-      }
-      self.heap.pop();
-    }
-    None
+  pub fn min_resolved(&self) -> Option<u64> {
+    self.heap.first().map(|&(ts, _)| ts)
   }
 
   /// Drops one region whose feed disappeared.
   pub fn prune(&mut self, region_id: u64) {
-    self.latest.remove(&region_id);
+    let Some((_, pos)) = self.latest.remove(&region_id) else {
+      return;
+    };
+    self.heap.swap_remove(pos);
+    if pos < self.heap.len() {
+      let moved_region = self.heap[pos].1;
+      self.latest.get_mut(&moved_region).expect("heap entry tracked").1 = pos;
+      self.fix(pos);
+    }
   }
 
   /// Keeps only regions that are still registered.
   ///
   /// A split or merge retires the old `region_id`; without pruning, its last
   /// observation would pin `min_resolved()` forever and stall event delivery.
-  /// Retired entries stay in the heap as tombstones and are skipped lazily.
   pub fn retain(&mut self, region_li: &[u64]) {
     let keep: HashSet<u64> = region_li.iter().copied().collect();
-    self.latest.retain(|region_id, _| keep.contains(region_id));
+    let retired_li: Vec<u64> = self
+      .latest
+      .keys()
+      .copied()
+      .filter(|region_id| !keep.contains(region_id))
+      .collect();
+    for region_id in retired_li {
+      self.prune(region_id);
+    }
   }
 
   /// Number of tracked regions.
   pub fn len(&self) -> usize {
     self.latest.len()
+  }
+
+  /// Number of stored heap entries.
+  ///
+  /// Equals `len()` when superseded entries are updated in place.
+  #[inline]
+  pub fn entry_cnt(&self) -> usize {
+    self.heap.len()
   }
 
   /// Whether no region was observed.

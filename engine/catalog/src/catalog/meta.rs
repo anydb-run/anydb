@@ -113,6 +113,7 @@ impl<B: KvClient> Catalog<B> {
       meta.object_id,
     );
     let mut old_name_to_delete = None;
+    let mut write_name = true;
     let name_kind = direct_name_kind(kind);
     if assertion != Some(Assertion::NotExist)
       && let Some(nk) = name_kind
@@ -127,6 +128,10 @@ impl<B: KvClient> Catalog<B> {
           nk,
           old_meta.name.as_str(),
         ));
+      } else {
+        // The name key already points at this row; keep its `NotExist`
+        // contract instead of rewriting an existing entry.
+        write_name = false;
       }
     }
     let put = MutationEntry::put(&key, &meta.encode()?);
@@ -138,7 +143,9 @@ impl<B: KvClient> Catalog<B> {
     // write instead of leaving a dangling object row; the database row is not
     // touched so independent object creations never serialize on it.
     let mut mutation_li = vec![MutationEntry::lock(&parent_schema_key), entry];
-    if let Some(nk) = name_kind {
+    if let Some(nk) = name_kind
+      && write_name
+    {
       let name_key = meta_name_key(
         meta.org_id.get(),
         meta.db_id.get(),
@@ -146,7 +153,8 @@ impl<B: KvClient> Catalog<B> {
         nk,
         meta.name.as_str(),
       );
-      let put_name = MutationEntry::put(&name_key, &meta.object_id.to_be_bytes());
+      let put_name = MutationEntry::put(&name_key, &meta.object_id.to_be_bytes())
+        .with_assertion(Assertion::NotExist);
       mutation_li.push(put_name);
       if let Some(old_name_key) = old_name_to_delete {
         mutation_li.push(MutationEntry::delete(&old_name_key));
@@ -213,16 +221,19 @@ impl<B: KvClient> Catalog<B> {
       MutationEntry::put(&new_key, &meta.encode()?),
     ];
     if let Some(nk) = name_kind {
-      mutation_li.push(MutationEntry::put(
-        &meta_name_key(
-          meta.org_id.get(),
-          meta.db_id.get(),
-          meta.schema_id.get(),
-          nk,
-          meta.name.as_str(),
-        ),
-        &meta.object_id.to_be_bytes(),
-      ));
+      mutation_li.push(
+        MutationEntry::put(
+          &meta_name_key(
+            meta.org_id.get(),
+            meta.db_id.get(),
+            meta.schema_id.get(),
+            nk,
+            meta.name.as_str(),
+          ),
+          &meta.object_id.to_be_bytes(),
+        )
+        .with_assertion(Assertion::NotExist),
+      );
       if let Some(old_name_key) = old_name_to_delete {
         mutation_li.push(MutationEntry::delete(&old_name_key));
       }

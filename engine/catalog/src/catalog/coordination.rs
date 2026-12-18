@@ -118,7 +118,10 @@ impl<B: KvClient> Catalog<B> {
     let Some(current) = current_raw.as_deref().map(GcLease::decode).transpose()? else {
       return Ok(None);
     };
-    if current.owner_id != owner_id || current.lease_epoch != lease_epoch {
+    if !current.is_live(now_ms)
+      || current.owner_id != owner_id
+      || current.lease_epoch != lease_epoch
+    {
       return Ok(None);
     }
     let next = GcLease {
@@ -246,7 +249,7 @@ impl<B: KvClient> Catalog<B> {
     let Some(current) = current_raw.as_deref().map(NodeLease::decode).transpose()? else {
       return Ok(None);
     };
-    if current.owner_id != owner_id {
+    if !current.is_live(now_ms) || current.owner_id != owner_id {
       return Ok(None);
     }
     let next = NodeLease {
@@ -360,7 +363,10 @@ impl<B: KvClient> Catalog<B> {
     let Some(current) = current_raw.as_deref().map(DdlLease::decode).transpose()? else {
       return Ok(None);
     };
-    if current.owner_id != template.owner_id || current.lease_epoch != template.lease_epoch {
+    if !current.is_live(now_ms)
+      || current.owner_id != template.owner_id
+      || current.lease_epoch != template.lease_epoch
+    {
       return Ok(None);
     }
     let next = DdlLease {
@@ -508,7 +514,7 @@ impl<B: KvClient> Catalog<B> {
     else {
       return Ok(None);
     };
-    if current.owner_id != owner_id {
+    if !current.is_live(now_ms) || current.owner_id != owner_id {
       return Ok(None);
     }
     let next = AdvisoryLock {
@@ -714,7 +720,7 @@ impl<B: KvClient> Catalog<B> {
     let Some(current) = current_raw.as_deref().map(SubLease::decode).transpose()? else {
       return Ok(None);
     };
-    if current.owner_id != owner_id {
+    if !current.is_live(now_ms) || current.owner_id != owner_id {
       return Ok(None);
     }
     let next = SubLease {

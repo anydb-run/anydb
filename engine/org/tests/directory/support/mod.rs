@@ -1,5 +1,6 @@
 //! Shared org fixtures and the gated quota store of the deterministic race tests.
 
+pub mod clock_client;
 pub mod login;
 pub mod recording_client;
 pub mod sync_client;

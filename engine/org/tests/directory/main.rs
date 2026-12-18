@@ -14,6 +14,7 @@ mod lifecycle;
 mod org_destroy;
 mod org_plane;
 mod provision;
+mod r9k12a_credential_clock;
 mod resource_group;
 mod security;
 mod snapshot_lease;

@@ -5,8 +5,8 @@ use std::time::Instant;
 use anydb_autoid::{AutoIdKey, AutoIdKind};
 use anydb_base::{ScopeId, SqlType, TimeoutBudget, next_key, tso_physical_ms};
 use anydb_catalog::{
-  FIRST_USER_OID, SchemaDiffKind, TableExtList, TableMeta, db_key, gc_task_key, obj_key, oid_key,
-  schema_key,
+  CatalogNameKind, FIRST_USER_OID, SchemaDiffKind, TableExtList, TableMeta, db_key, gc_task_key,
+  meta_name_key, obj_key, oid_key, schema_key,
 };
 use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
@@ -299,6 +299,14 @@ impl<B: KvClient> DdlExecutor<B> {
           current.table_id.get(),
         );
         mutation_li.push(MutationEntry::delete(&obj).with_assertion(Assertion::Exist));
+        let name = meta_name_key(
+          current.org_id.get(),
+          current.db_id.get(),
+          current.schema_id.get(),
+          CatalogNameKind::Table,
+          current.name.as_str(),
+        );
+        mutation_li.push(MutationEntry::delete(&name).with_assertion(Assertion::Exist));
         if current.pg_oid >= FIRST_USER_OID {
           let oid = oid_key(current.org_id.get(), current.db_id.get(), current.pg_oid);
           mutation_li.push(MutationEntry::delete(&oid).with_assertion(Assertion::Exist));

@@ -4,10 +4,12 @@ use std::time::{Duration, Instant};
 
 use anydb_base::{ColId, DatabaseId, KeyRange, OrgId, ScopeId, TableId, TimeoutBudget};
 use anydb_catalog::{
-  ColumnMeta, ConstraintKind, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, IndexMeta, IndexState,
-  SchemaState, TableExtList, TableMeta, obj_key, oid_key, oid_value,
+  CatalogNameKind, ColumnMeta, ConstraintKind, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID,
+  IndexMeta, IndexState, SchemaState, TableExtList, TableMeta, meta_name_key, obj_key, oid_key,
+  oid_value,
 };
 use anydb_kv::{GcPd, GetReq, KvClient, KvError, MutationEntry, ReadMode};
+use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_store::{decode_row, index_scope_range};
 use anydb_tuple::RowV2;
 use hio_sync::{AbortSource, AbortToken};
@@ -446,6 +448,17 @@ pub(crate) fn table_pair_li(
   );
   let value = meta.encode_with_ext(catalog_epoch, ext_li)?;
   let mut out = vec![MutationEntry::put(&obj, &value)];
+  let name = meta_name_key(
+    meta.org_id.get(),
+    meta.db_id.get(),
+    meta.schema_id.get(),
+    CatalogNameKind::Table,
+    meta.name.as_str(),
+  );
+  out.push(
+    MutationEntry::put(&name, &meta.table_id.get().to_be_bytes())
+      .with_assertion(Assertion::NotExist),
+  );
   if meta.pg_oid >= FIRST_USER_OID {
     let oid = oid_key(meta.org_id.get(), meta.db_id.get(), meta.pg_oid);
     let oid_body = oid_value(

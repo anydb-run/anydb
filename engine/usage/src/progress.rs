@@ -1,6 +1,6 @@
 //! One source watermark per engine writer. Retain the last safe boundary
 //! across an unclean takeover, even if later batches continue to arrive.
-use anydb_base::{EngineKind, TimeoutBudget, now_ms};
+use anydb_base::{EngineKind, TimeoutBudget, tso_physical_ms};
 use anydb_kv::KvClient;
 use hio_sync::AbortToken;
 
@@ -265,6 +265,26 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
     publishable_hour_from(&source_li)
   }
 
+  /// Current PD TSO physical millisecond for billing hour boundaries.
+  ///
+  /// # Errors
+  /// Returns a missing backend, timeout, cancellation or backend failure.
+  pub(crate) async fn physical_now_ms(
+    &self,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> Result<u64> {
+    let backend = self.client(UsageTarget::Sys)?;
+    let ts = cold_fut(|| {
+      race(budget, abort, async {
+        let ts = backend.tso().await?;
+        Ok::<u64, Error>(ts)
+      })
+    })
+    .await??;
+    Ok(tso_physical_ms(ts))
+  }
+
   /// Register before serving requests. A replacement fences the old writer
   /// and preserves a gap unless the previous process closed cleanly.
   ///
@@ -278,11 +298,11 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
     abort: &AbortToken,
   ) -> Result<MeterWriter> {
     boxed_fut(|| async move {
-      let hour = now_ms() / HOUR_MS;
       race(budget, abort, async {
         let epoch = cold_fut(|| self.snapshot(UsageTarget::Engine(engine), budget, abort))
           .await?
           .ts;
+        let hour = tso_physical_ms(epoch) / HOUR_MS;
         let mut writer = MeterWriter {
           engine,
           node_id,

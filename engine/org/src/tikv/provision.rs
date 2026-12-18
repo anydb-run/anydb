@@ -5,7 +5,7 @@ use std::{future::Future, pin::Pin};
 
 use anydb_base::{
   AuthCredential, DatabaseId, EngineKind, RoleId, RoleScope, SHA256_LEN, TimeoutBudget,
-  TimeoutCeiling, UserId, cas_backoff_wait, ct_eq, now_us, sha256,
+  TimeoutCeiling, UserId, cas_backoff_wait, ct_eq, sha256, tso_physical_ms,
 };
 use anydb_catalog::{FIRST_USER_OID, is_cas_conflict};
 use anydb_kv::{KvClient, MutationEntry};
@@ -513,7 +513,7 @@ impl<B: KvClient + 'static> TiKvOrgStore<B> {
         || role.conn_limit == 0
         || role
           .valid_until_us
-          .is_some_and(|t| t <= u64::try_from(now_us()).unwrap_or(0))
+          .is_some_and(|t| t <= tso_physical_ms(ts).saturating_mul(1_000))
         || !h.adapter.valid_login(&role.credential)
         || self.get_one(&user_name, ts, h.budget).await?.as_deref()
           != Some(&job.user_id.get().to_be_bytes())

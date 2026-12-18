@@ -341,7 +341,10 @@ impl<B: KvClient> DdlQueue<B> {
     let Some(current) = self.read_table_lock(&key, ts, budget).await? else {
       return Err(Error::LeaseLost);
     };
-    if current.owner_id != self.owner_id || current.epoch != lease.lease_epoch {
+    if !current.is_live(now_ms)
+      || current.owner_id != self.owner_id
+      || current.epoch != lease.lease_epoch
+    {
       return Err(Error::LeaseLost);
     }
     if renew && current.expire_ts_ms.saturating_sub(now_ms) <= self.lease_ttl_ms / 2 {
@@ -369,10 +372,14 @@ impl<B: KvClient> DdlQueue<B> {
     }
     let key = table_lock_key(lease.org_id, lease.db_id, lease.table_id);
     let ts = self.backend.tso().await?;
+    let now_ms = tso_physical_ms(ts);
     let Some(current) = self.read_table_lock(&key, ts, budget).await? else {
       return Err(Error::LeaseLost);
     };
-    if current.owner_id != self.owner_id || current.epoch != lease.lease_epoch {
+    if !current.is_live(now_ms)
+      || current.owner_id != self.owner_id
+      || current.epoch != lease.lease_epoch
+    {
       return Err(Error::LeaseLost);
     }
     Ok(())
@@ -389,7 +396,10 @@ impl<B: KvClient> DdlQueue<B> {
     let Some(current) = self.read_table_lock(&key, ts, budget).await? else {
       return Err(Error::LeaseLost);
     };
-    if current.owner_id != self.owner_id || current.epoch != lease.lease_epoch {
+    if !current.is_live(now_ms)
+      || current.owner_id != self.owner_id
+      || current.epoch != lease.lease_epoch
+    {
       return Err(Error::LeaseLost);
     }
     if current.expire_ts_ms.saturating_sub(now_ms) > self.lease_ttl_ms / 2 {

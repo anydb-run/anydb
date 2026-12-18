@@ -1,5 +1,7 @@
 //! In-core usage store and liveness helpers shared by the integration tests.
 
+pub mod clock_client;
+
 use core::cell::RefCell;
 use std::time::Instant;
 

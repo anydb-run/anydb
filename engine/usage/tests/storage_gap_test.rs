@@ -1,26 +1,30 @@
 //! Durable storage gap evidence, trusted opening progress and repair replay.
 
+#[path = "support/clock_client.rs"]
+mod clock_client;
+
 use anydb_base::{DatabaseId, EngineKind, OrgId, TimeoutBudget, UserId};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::MockCluster;
 use anydb_usage::{
   Error, HOUR_MS, OperatorId, Progress, Result, SYS_USAGE_STORAGE_GAP, StorageGap, StorageGapKind,
   StorageObject, StoragePeriod, StorageState, StorageTransition, StorageUsage, TiKvUsageStore,
   UsageOwner, UsageStore, UsageTarget, channel_pair, table_range,
 };
-use hio::{MockRuntime, time::try_set_wall_clock_us};
+use hio::MockRuntime;
 use hio_sync::{AbortSource, AbortToken};
+use clock_client::{ClockClient, clock_hour};
 
 const GIB: u64 = 1_000_000_000;
 
-fn client(cluster: &MockCluster, name: &str) -> MockTiKvClient {
+fn client(cluster: &MockCluster, name: &str) -> ClockClient {
   if cluster.codec(name).is_err() {
     cluster.add_keyspace(name);
   }
   let codec = cluster.codec(name).expect("keyspace codec");
-  MockTiKvClient::new(cluster.clone(), codec)
+  ClockClient::new(cluster.clone(), codec)
 }
 
-fn tikv_store(cluster: &MockCluster) -> TiKvUsageStore<MockTiKvClient> {
+fn tikv_store(cluster: &MockCluster) -> TiKvUsageStore<ClockClient> {
   TiKvUsageStore::new(client(cluster, "anydb_sys"))
     .with_engine(EngineKind::Pg, client(cluster, "anydb_pg"))
 }
@@ -37,10 +41,6 @@ fn holder(id: u64) -> UsageOwner {
     db_id: DatabaseId::new(6),
     user_id: Some(UserId::new(id)),
   }
-}
-
-fn clock_hour(hour: u64) {
-  try_set_wall_clock_us(hour * HOUR_MS * 1000).expect("clock");
 }
 
 fn create(owner: UsageOwner, at_ms: u64, byte: u64) -> StorageTransition {

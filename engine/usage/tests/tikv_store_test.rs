@@ -10,7 +10,7 @@ use anydb_base::{
 use anydb_catalog::commit_mutation_li_at;
 use anydb_engine_spi::UsageSinkSpi;
 use anydb_kv::{KvClient, MutationEntry};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::MockCluster;
 use anydb_tuple::KeyBuf;
 use anydb_usage::{
   Error, FlushToken, HOUR_MS, Progress, STORAGE_THRESHOLD, SYS_USAGE_ENGINE_HOURLY,
@@ -20,17 +20,18 @@ use anydb_usage::{
   channel_pair, channel_with_id, decode_total_value, decode_value, encode_total_value,
   encode_value, engine_hourly_key, flush_seq_key, org_hourly_key, table_range,
 };
-use hio::{MockRuntime, time::try_set_wall_clock_us};
+use hio::MockRuntime;
 use hio_sync::{AbortSource, AbortToken};
 use support::MemoryUsageStore;
+use support::clock_client::{ClockClient, clock_hour};
 
-fn client(cluster: &MockCluster, name: &str) -> MockTiKvClient {
+fn client(cluster: &MockCluster, name: &str) -> ClockClient {
   cluster.add_keyspace(name);
   let codec = cluster.codec(name).expect("keyspace codec");
-  MockTiKvClient::new(cluster.clone(), codec)
+  ClockClient::new(cluster.clone(), codec)
 }
 
-fn tikv_store() -> TiKvUsageStore<MockTiKvClient> {
+fn tikv_store() -> TiKvUsageStore<ClockClient> {
   let cluster = MockCluster::new();
   let sys = client(&cluster, "anydb_sys");
   let pg = client(&cluster, "anydb_pg");
@@ -88,7 +89,7 @@ fn sys_row(bucket: u64, cpu_us: u64) -> UsageRow {
   }
 }
 
-async fn org_hourly_cpu(store: &TiKvUsageStore<MockTiKvClient>, bucket: u64) -> Option<u64> {
+async fn org_hourly_cpu(store: &TiKvUsageStore<ClockClient>, bucket: u64) -> Option<u64> {
   let (budget, abort) = budget_and_abort();
   let row_li = store
     .scan_range(
@@ -110,7 +111,7 @@ async fn org_hourly_cpu(store: &TiKvUsageStore<MockTiKvClient>, bucket: u64) -> 
     .map(|total| total.sql_cpu_us)
 }
 
-async fn hourly_cpu(store: &TiKvUsageStore<MockTiKvClient>, bucket: u64) -> Option<u64> {
+async fn hourly_cpu(store: &TiKvUsageStore<ClockClient>, bucket: u64) -> Option<u64> {
   let (budget, abort) = budget_and_abort();
   let row_li = store
     .scan_range(
@@ -1242,10 +1243,6 @@ fn database_usage_carries_idle_holders_across_periods_without_writes() -> anydb_
     assert_eq!(before, cluster.prewrite_call_cnt());
     Ok(())
   })
-}
-
-fn clock_hour(hour: u64) {
-  try_set_wall_clock_us(hour * HOUR_MS * 1000).expect("clock");
 }
 
 #[test]
