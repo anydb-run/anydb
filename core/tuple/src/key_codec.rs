@@ -119,7 +119,7 @@ pub const NON_UNIQUE_INDEX_VALUE: [u8; 1] = [0x01];
 
 /// Tag immediately above the comparable `u64` tag, used as the exclusive upper
 /// bound when the scope identifier is `u64::MAX`.
-const SCOPE_UPPER_TAG: u8 = 0x05;
+pub const SCOPE_UPPER_TAG: u8 = 0x05;
 
 /// Bytes per memcomparable group.
 pub(crate) const ENC_GROUP_SIZE: usize = 8;
@@ -247,8 +247,9 @@ pub fn table_end(table_id: i64) -> Vec<u8> {
   }
 }
 
-/// Parses one `[UINT_TAG, u64_be(scope_id)]` scope datum.
-fn parse_scope_datum(raw: &[u8]) -> Option<u64> {
+/// Decodes one `[UINT_TAG, u64_be(scope_id)]` scope datum.
+#[inline]
+pub fn decode_scope_datum(raw: &[u8]) -> Option<u64> {
   if raw.len() != 1 + ID_LEN || raw[0] != UINT_TAG {
     return None;
   }
@@ -288,7 +289,7 @@ pub fn sql_range_end(start: &[u8]) -> Option<Vec<u8>> {
     return if rest.is_empty() {
       strinc(start)
     } else {
-      let scope_id = parse_scope_datum(rest)?;
+      let scope_id = decode_scope_datum(rest)?;
       Some(scope_range_end(start, scope_id))
     };
   }
@@ -298,7 +299,7 @@ pub fn sql_range_end(start: &[u8]) -> Option<Vec<u8>> {
     return if after_index.is_empty() {
       strinc(start)
     } else {
-      let scope_id = parse_scope_datum(after_index)?;
+      let scope_id = decode_scope_datum(after_index)?;
       Some(scope_range_end(start, scope_id))
     };
   }
@@ -308,33 +309,52 @@ pub fn sql_range_end(start: &[u8]) -> Option<Vec<u8>> {
   None
 }
 
-/// Row range for one Mode A scope: every `t{table}_r[0x04, scope]` key.
-pub fn scope_range(table_id: i64, scope_id: u64) -> KeyRange {
-  // Build both bounds directly in their final heap buffer: routing through a
-  // stack `SmallVec` and then copying it into a `Vec` would allocate twice.
-  let mut begin = Vec::with_capacity(PREFIX_LEN + 1 + ID_LEN);
-  push_record_prefix(&mut begin, table_id);
+/// Builds one scope range from a fixed-width prefix writer.
+///
+/// Both bounds are written directly into their final heap buffers so routing
+/// through a stack `SmallVec` never allocates twice.
+fn scoped_range(
+  prefix_capacity: usize,
+  write_prefix: impl Fn(&mut Vec<u8>),
+  scope_id: u64,
+) -> KeyRange {
+  let capacity = prefix_capacity + 1 + ID_LEN;
+  let mut begin = Vec::with_capacity(capacity);
+  write_prefix(&mut begin);
   begin.extend_from_slice(&encode_scope_datum(scope_id));
 
-  let mut end = Vec::with_capacity(PREFIX_LEN + 1 + ID_LEN);
-  push_record_prefix(&mut end, table_id);
+  let mut end = Vec::with_capacity(capacity);
+  write_prefix(&mut end);
   end.extend_from_slice(&scope_end(scope_id));
 
   KeyRange::with_bound(KeyBound::Included(begin), KeyBound::Excluded(end))
 }
 
+/// Prefix-only range of one Mode A scope: `[0x04, scope]` and its successor.
+///
+/// The endpoints exclude any table or index prefix so plan-side key ranges can
+/// clamp column-local bounds before a record or index key is assembled.
+pub fn scope_prefix_range(scope_id: u64) -> KeyRange {
+  scoped_range(0, |_| {}, scope_id)
+}
+
+/// Row range for one Mode A scope: every `t{table}_r[0x04, scope]` key.
+pub fn scope_range(table_id: i64, scope_id: u64) -> KeyRange {
+  scoped_range(
+    PREFIX_LEN,
+    |out| push_record_prefix(out, table_id),
+    scope_id,
+  )
+}
+
 /// Index range for one Mode A scope: every
 /// `t{table}_i{index}[0x04, scope]` key.
 pub fn scope_index_range(table_id: i64, index_id: i64, scope_id: u64) -> KeyRange {
-  let mut begin = Vec::with_capacity(PREFIX_LEN + ID_LEN + 1 + ID_LEN);
-  push_index_prefix(&mut begin, table_id, index_id);
-  begin.extend_from_slice(&encode_scope_datum(scope_id));
-
-  let mut end = Vec::with_capacity(PREFIX_LEN + ID_LEN + 1 + ID_LEN);
-  push_index_prefix(&mut end, table_id, index_id);
-  end.extend_from_slice(&scope_end(scope_id));
-
-  KeyRange::with_bound(KeyBound::Included(begin), KeyBound::Excluded(end))
+  scoped_range(
+    PREFIX_LEN + ID_LEN,
+    |out| push_index_prefix(out, table_id, index_id),
+    scope_id,
+  )
 }
 
 /// Writes the memcomparable (ascending) encoding of `raw`.

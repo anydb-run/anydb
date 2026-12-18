@@ -10,7 +10,11 @@ use std::{borrow::Cow, str};
 
 use anydb_base::{ColId, KeyBound, KeyRange, ScopeId, SqlType, strinc};
 use anydb_expr::{BinaryOp, ExprId, ExprNode, ParamValue, UnaryOp};
-use anydb_tuple::{INT_TAG, KeyDatum, UINT_TAG, decode_i64, encode_i64, encode_key};
+use anydb_tuple::{
+  INT_TAG, KeyDatum, UINT_TAG, decode_i64, encode_i64, encode_key, encode_scope_datum,
+  scope_prefix_range,
+};
+pub use anydb_tuple::{SCOPE_UPPER_TAG, UINT_TAG as SCOPE_KEY_PREFIX};
 
 use crate::{
   Error, Result,
@@ -20,10 +24,6 @@ use crate::{
 /// Virtual column carrying the Mode A scope in a decoded common handle.
 pub const SCOPE_COL_ID: ColId = ColId(0);
 
-/// First byte of a Mode A scope key.
-pub const SCOPE_KEY_PREFIX: u8 = 0x04;
-/// First byte above every Mode A scope.
-pub const SCOPE_UPPER_TAG: u8 = 0x05;
 /// An `IN` list at or above this many `OR` leaves becomes a runtime Bloom hint.
 const OR_CHAIN_LIMIT: usize = 128;
 /// Width of one tagged fixed-width key column: one tag byte plus `u64`.
@@ -31,21 +31,12 @@ const FIXED_KEY_LEN: usize = 1 + mem::size_of::<u64>();
 
 /// Encoded prefix shared by every row of one Mode A scope.
 pub fn scope_prefix(scope_id: ScopeId) -> Vec<u8> {
-  let mut out = Vec::with_capacity(9);
-  out.push(SCOPE_KEY_PREFIX);
-  out.extend_from_slice(&scope_id.get().to_be_bytes());
-  out
+  encode_scope_datum(scope_id.get()).to_vec()
 }
 
 /// Half-open key range holding every row of one Mode A scope.
 pub fn scope_range(scope_id: ScopeId) -> KeyRange {
-  let begin = KeyBound::Included(scope_prefix(scope_id));
-  let next = scope_id.get().checked_add(1);
-  let end = match next {
-    Some(next) => KeyBound::Excluded(scope_prefix(ScopeId::new(next))),
-    None => KeyBound::Excluded(vec![SCOPE_UPPER_TAG]),
-  };
-  KeyRange { begin, end }
+  scope_prefix_range(scope_id.get())
 }
 
 /// Intersects one range with the Mode A scope, dropping empty results.

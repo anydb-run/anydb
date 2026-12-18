@@ -42,6 +42,7 @@ mod r7d24_limit_pushdown_test;
 mod r7d25_predicate_pushdown_test;
 mod r7e5o_temporal_fold_test;
 mod r9p11_index_merge_test;
+mod r8k5a_scope_boundary_test;
 mod r8p1_order_contract_test;
 mod r8p3_like_range_test;
 mod r9p1_keyrange_successor_test;

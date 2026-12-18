@@ -7,6 +7,7 @@ mod decimal_binary;
 mod error;
 mod key_codec;
 mod layout;
+mod r8k5a_scope_codec;
 mod r8k9_row_structure;
 mod r8p2_vector_key;
 mod row_v2;
