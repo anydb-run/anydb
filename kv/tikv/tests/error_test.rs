@@ -21,6 +21,7 @@ fn error_classification_is_lossless_for_every_layer() {
     (KvError::Timeout(TimeoutKind::Statement), "57014"),
     (KvError::Timeout(TimeoutKind::Lock), "55P03"),
     (KvError::Conflict, "40001"),
+    (KvError::Undetermined, "58030"),
     (KvError::Deadlock, "40P01"),
     (KvError::CommitTsExpired, "40001"),
     (KvError::TxnNotFound, "40001"),
@@ -93,6 +94,7 @@ fn error_classification_is_lossless_for_every_layer() {
     (KvError::Base(BaseError::Deadlock), true),
     (KvError::LockUpgradeConflict, true),
     (KvError::SharedLockLost, false),
+    (KvError::Undetermined, false),
     (
       KvError::IncompatibleRequest(Box::new(anydb_kv::IncompatibleInfo {
         reason: 1,
@@ -147,6 +149,7 @@ fn retry_and_timeout_kind_follow_the_recovery_class() {
     KvError::InvalidKeyspace("missing"),
     KvError::Coprocessor("failed"),
     KvError::AlreadyExist,
+    KvError::Undetermined,
   ] {
     assert!(!error.is_retryable());
   }

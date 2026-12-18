@@ -9,22 +9,25 @@ use core::future::pending;
 use std::{
   cell::{Cell, RefCell},
   collections::VecDeque,
-  error,
+  error, io,
   rc::Rc,
   time::{Duration, Instant},
 };
 
-use anydb_base::{AdaptiveWindow, KeyspaceId, TSO_LOGICAL_BIT, TimeoutBudget, WindowCfg};
+use anydb_base::{
+  AdaptiveWindow, KeyspaceId, TSO_LOGICAL_BIT, TimeoutBudget, TimeoutKind, WindowCfg,
+};
 use anydb_kv::{
-  ApproxNow, CommitPlan, CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvError,
-  KvIdentity, KvResult, ONE_PC_MAX_MUTATION_BYTE, ONE_PC_MAX_MUTATION_CNT, Route, ScanReq, TiKvTxn,
-  TxnCfg,
+  ApproxNow, CommitCheckErr, CommitPlan, CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec,
+  KvClient, KvError, KvIdentity, KvResult, LockedKey, ONE_PC_MAX_MUTATION_BYTE,
+  ONE_PC_MAX_MUTATION_CNT, Route, ScanReq, TiKvTxn, TxnCfg, TxnPhase,
   rpc::{
     BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
     CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
     PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
   },
 };
+use anydb_kv_proto::kvrpcpb::Action;
 use hio::{Either, MockRuntime};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -41,8 +44,11 @@ struct FinalityBackend {
   keyspace: KeyspaceCodec,
   window: Rc<AdaptiveWindow>,
   stored_value: Option<Vec<u8>>,
+  prewrite_result_li: Rc<RefCell<VecDeque<KvResult<PrewriteResp>>>>,
   commit_result_li: Rc<RefCell<VecDeque<KvResult<CommitResp>>>>,
   status_commit_ts: Rc<Cell<u64>>,
+  status_resp_li: Rc<RefCell<VecDeque<KvResult<CheckTxnStatusResp>>>>,
+  status_req_li: Rc<RefCell<Vec<CheckTxnStatusReq>>>,
   status_cnt: Rc<Cell<u32>>,
   rollback_li: RollbackLog,
   pessimistic_entered: Rc<Cell<bool>>,
@@ -58,8 +64,11 @@ impl FinalityBackend {
       keyspace: KeyspaceCodec::new(KeyspaceId::new(1).expect("keyspace id"), "txn_finality"),
       window: Rc::new(AdaptiveWindow::new(WindowCfg::default())),
       stored_value,
+      prewrite_result_li: Rc::new(RefCell::new(VecDeque::new())),
       commit_result_li: Rc::new(RefCell::new(VecDeque::new())),
       status_commit_ts: Rc::new(Cell::new(0)),
+      status_resp_li: Rc::new(RefCell::new(VecDeque::new())),
+      status_req_li: Rc::new(RefCell::new(Vec::new())),
       status_cnt: Rc::new(Cell::new(0)),
       rollback_li: Rc::new(RefCell::new(Vec::new())),
       pessimistic_entered: Rc::new(Cell::new(false)),
@@ -84,7 +93,10 @@ impl KvIdentity for FinalityBackend {
 impl KvTxnRpc for FinalityBackend {
   async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
     let _ = req;
-    Ok(PrewriteResp::default())
+    match self.prewrite_result_li.borrow_mut().pop_front() {
+      Some(result) => result,
+      None => Ok(PrewriteResp::default()),
+    }
   }
 
   async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
@@ -125,8 +137,11 @@ impl KvTxnRpc for FinalityBackend {
   }
 
   async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
-    let _ = req;
+    self.status_req_li.borrow_mut().push(req);
     self.status_cnt.set(self.status_cnt.get().saturating_add(1));
+    if let Some(result) = self.status_resp_li.borrow_mut().pop_front() {
+      return result;
+    }
     Ok(CheckTxnStatusResp {
       commit_ts: self.status_commit_ts.get(),
       ..CheckTxnStatusResp::default()
@@ -253,6 +268,22 @@ async fn wait_flag(flag: Rc<Cell<bool>>) {
   }
 }
 
+fn locked_view() -> LockedKey {
+  LockedKey {
+    key: b"a".to_vec(),
+    lock_ts: 90,
+    primary: b"a".to_vec(),
+    ttl: 3_000,
+    lock_type: 0,
+    min_commit_ts: 0,
+    use_async_commit: false,
+    secondary_li: Vec::new(),
+    txn_size: 0,
+    for_update_ts: 0,
+    shared_lock_li: Vec::new(),
+  }
+}
+
 #[test]
 fn secondary_commit_failure_keeps_primary_decision() -> TestResult {
   let rt = MockRuntime::new()?;
@@ -280,6 +311,216 @@ fn secondary_commit_failure_keeps_primary_decision() -> TestResult {
       "the primary status decides the outcome"
     );
     Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn two_phase_live_primary_lock_stays_undetermined() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let backend = FinalityBackend::new(None);
+    backend
+      .commit_result_li
+      .borrow_mut()
+      .push_back(Err(KvError::Timeout(TimeoutKind::Statement)));
+    backend
+      .status_resp_li
+      .borrow_mut()
+      .push_back(Ok(CheckTxnStatusResp {
+        lock_ttl: 3_000,
+        commit_ts: 0,
+        action: Action::NoAction as i32,
+        lock: Some(locked_view()),
+      }));
+    let mut txn = txn_with(backend.clone()).await?;
+    txn.put(b"a", b"1")?;
+    txn.put(b"b", b"2")?;
+    let out = txn
+      .commit_in_place_checked(true, || async { Ok::<(), ()>(()) })
+      .await;
+    match out {
+      Err(CommitCheckErr::Kv(KvError::Timeout(TimeoutKind::Statement))) => {}
+      _ => return Err(io::Error::other("commit timeout must surface").into()),
+    }
+    assert!(
+      matches!(txn.state().phase(), TxnPhase::Undetermined),
+      "a live primary lock cannot prove the transaction rolled back"
+    );
+    assert_eq!(backend.status_cnt.get(), 1);
+    assert!(
+      !backend.status_req_li.borrow()[0].rollback_if_not_exist,
+      "probing must stay read-only"
+    );
+    let second = txn
+      .commit_in_place()
+      .await
+      .expect_err("an undetermined transaction must never become active");
+    assert!(!matches!(second, KvError::Conflict));
+    drop(txn);
+    hio::yield_now().await;
+    assert!(
+      backend.rollback_li.borrow().is_empty(),
+      "an undetermined commit must never roll back secondary locks"
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn one_phase_prewrite_timeout_without_tombstone_stays_undetermined() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let backend = FinalityBackend::new(None);
+    backend
+      .prewrite_result_li
+      .borrow_mut()
+      .push_back(Err(KvError::Timeout(TimeoutKind::Statement)));
+    backend
+      .status_resp_li
+      .borrow_mut()
+      .push_back(Ok(CheckTxnStatusResp {
+        lock_ttl: 0,
+        commit_ts: 0,
+        action: Action::LockNotExistDoNothing as i32,
+        lock: None,
+      }));
+    let mut txn = txn_with(backend.clone()).await?;
+    txn.put(b"a", b"1")?;
+    let err = txn
+      .commit_in_place()
+      .await
+      .expect_err("1PC prewrite timeout must stay undetermined");
+    assert!(matches!(err, KvError::Timeout(TimeoutKind::Statement)));
+    assert!(
+      matches!(txn.state().phase(), TxnPhase::Undetermined),
+      "a missing lock without a rollback tombstone proves nothing"
+    );
+    let second = txn
+      .commit_in_place()
+      .await
+      .expect_err("an undetermined transaction must never become active");
+    assert!(!matches!(second, KvError::Conflict));
+    drop(txn);
+    hio::yield_now().await;
+    assert!(
+      backend.rollback_li.borrow().is_empty(),
+      "an in-flight 1PC commit must not be rolled back"
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn two_phase_prewrite_undetermined_stays_undetermined() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let backend = FinalityBackend::new(None);
+    backend
+      .prewrite_result_li
+      .borrow_mut()
+      .push_back(Err(KvError::Undetermined));
+    let mut txn = txn_with(backend.clone()).await?;
+    txn.put(b"a", b"1")?;
+    let err = txn
+      .commit_in_place_checked(true, || async { Ok::<(), ()>(()) })
+      .await
+      .expect_err("undetermined two-phase prewrite must fail");
+    assert!(matches!(err, CommitCheckErr::Kv(KvError::Undetermined)));
+    assert!(
+      matches!(txn.state().phase(), TxnPhase::Undetermined),
+      "an undetermined two-phase prewrite must never become active"
+    );
+    assert!(txn.commit_in_place().await.is_err());
+    drop(txn);
+    hio::yield_now().await;
+    assert!(
+      backend.rollback_li.borrow().is_empty(),
+      "an undetermined prewrite must not trigger a secondary rollback"
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn pessimistic_rollback_probe_stays_undetermined() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let backend = FinalityBackend::new(None);
+    backend
+      .prewrite_result_li
+      .borrow_mut()
+      .push_back(Err(KvError::Timeout(TimeoutKind::Statement)));
+    backend
+      .status_resp_li
+      .borrow_mut()
+      .push_back(Ok(CheckTxnStatusResp {
+        lock_ttl: 0,
+        commit_ts: 0,
+        action: Action::TtlExpirePessimisticRollback as i32,
+        lock: None,
+      }));
+    let mut txn = txn_with(backend.clone()).await?;
+    txn.put(b"a", b"1")?;
+    let err = txn
+      .commit_in_place()
+      .await
+      .expect_err("pessimistic rollback without a tombstone proves nothing");
+    assert!(matches!(err, KvError::Timeout(TimeoutKind::Statement)));
+    assert!(
+      matches!(txn.state().phase(), TxnPhase::Undetermined),
+      "a pessimistic-only rollback must not prove the commit did not land"
+    );
+    drop(txn);
+    hio::yield_now().await;
+    assert!(backend.rollback_li.borrow().is_empty());
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn proven_rollback_still_cleans_up_secondary_locks() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let backend = FinalityBackend::new(None);
+    backend
+      .commit_result_li
+      .borrow_mut()
+      .push_back(Err(KvError::TxnLockNotFound));
+    backend
+      .status_resp_li
+      .borrow_mut()
+      .push_back(Ok(CheckTxnStatusResp {
+        lock_ttl: 0,
+        commit_ts: 0,
+        action: Action::LockNotExistRollback as i32,
+        lock: None,
+      }));
+    let mut txn = txn_with(backend.clone()).await?;
+    txn.put(b"a", b"1")?;
+    txn.put(b"b", b"2")?;
+    let out = txn
+      .commit_in_place_checked(true, || async { Ok::<(), ()>(()) })
+      .await;
+    assert!(matches!(
+      out,
+      Err(CommitCheckErr::Kv(KvError::TxnLockNotFound))
+    ));
+    assert!(matches!(txn.state().phase(), TxnPhase::RolledBack));
+    for _ in 0..64 {
+      if !backend.rollback_li.borrow().is_empty() {
+        break;
+      }
+      hio::yield_now().await;
+    }
+    let rolled: Vec<Vec<u8>> = backend.rollback_li.borrow().iter().flatten().cloned().collect();
+    assert!(rolled.contains(&b"a".to_vec()));
+    assert!(rolled.contains(&b"b".to_vec()));
+    Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
 }
