@@ -20,12 +20,15 @@ use zerocopy::{
 use crate::{
   error::{Error, Result},
   key_codec::TupleBuf,
+  varint::{decode_var_u64, encode_var_u64},
 };
 
 /// Largest precision the TiKV nine-word buffer can represent.
 const DECIMAL_MAX_PRECISION: u8 = 81;
 /// Largest fractional digit count a MySQL `DECIMAL` column accepts.
 const DECIMAL_MAX_FRACTION: u8 = 30;
+/// Marker byte for a lossless extended payload outside the TiKV 9 domain.
+const DECIMAL_EXTENDED: u8 = DECIMAL_MAX_PRECISION + 1;
 /// Width of the `precision | fraction` header.
 const DECIMAL_HEAD_LEN: usize = 2;
 /// Decimal digits stored in one word.
@@ -279,11 +282,8 @@ pub fn encode_decimal<B: TupleBuf>(text: &[u8], out: &mut B) -> Result<()> {
   }
   let mut cursor = int_left;
   for _ in 0..int_word {
-    let value = group_value(if int_digit_li.is_empty() {
-      b"000000000"
-    } else {
-      &int_digit_li[cursor..cursor + DIGIT_PER_WORD]
-    });
+    // `int_word > 0` implies at least one full nine-digit integer group.
+    let value = group_value(&int_digit_li[cursor..cursor + DIGIT_PER_WORD]);
     write_word(out, value, WORD_SIZE, mask, &mut written);
     cursor += DIGIT_PER_WORD;
   }
@@ -311,10 +311,12 @@ pub const DECIMAL_NAN: u8 = 0xFF;
 /// Encodes every `numeric` value into one self-describing datum payload.
 ///
 /// A finite value keeps the exact TiKV `MyDecimal` bytes, whose first byte is
-/// always a precision in `1..=81`. The three non-finite values use marker bytes
-/// outside that precision range, so a decoder classifies the payload from its
-/// first byte alone and no text fallback or side tag is needed. The marker order
-/// preserves `-Infinity < finite < Infinity < NaN`.
+/// always a precision in `1..=81`, whenever it fits the TiKV nine-word domain.
+/// Values outside that domain use marker `82`, a LEB128 byte length and the
+/// canonical plain text, so any PostgreSQL `numeric` survives unchanged. The
+/// three non-finite values use marker bytes outside that precision range, so a
+/// decoder classifies the payload from its first byte alone and no side tag is
+/// needed. The marker order preserves `-Infinity < finite < Infinity < NaN`.
 pub fn encode_decimal_value<B: TupleBuf>(value: &SqlDecimal, out: &mut B) -> Result<()> {
   out.clear();
   match value {
@@ -333,23 +335,51 @@ pub fn encode_decimal_value<B: TupleBuf>(value: &SqlDecimal, out: &mut B) -> Res
     SqlDecimal::Small(_) | SqlDecimal::Big(_) => {
       let mut text = Vec::with_capacity(96);
       value.write_text_bytes(&mut text);
-      encode_decimal(&text, out)
+      if encode_decimal(&text, out).is_ok() {
+        return Ok(());
+      }
+      out.clear();
+      out.push(DECIMAL_EXTENDED);
+      let len = u64::try_from(text.len()).map_err(|_| Error::Decimal)?;
+      encode_var_u64(len, out);
+      out.extend_from_slice(&text);
+      Ok(())
     }
   }
 }
 
 /// Decodes one self-describing datum payload produced by [`encode_decimal_value`].
 ///
-/// A marker byte must be the complete payload. A finite payload must consume the
-/// whole slice, so a truncated or trailing byte is rejected instead of being
-/// silently ignored.
+/// The three non-finite markers must be the complete payload. A compact or
+/// extended finite payload must consume the whole slice, so a truncated or
+/// trailing byte is rejected instead of being silently ignored.
 pub fn decode_decimal(raw: &[u8]) -> Result<SqlDecimal> {
   match raw {
     [DECIMAL_NEG_INFINITY] => Ok(SqlDecimal::NegInfinity),
     [DECIMAL_INFINITY] => Ok(SqlDecimal::Infinity),
     [DECIMAL_NAN] => Ok(SqlDecimal::NaN),
+    [DECIMAL_EXTENDED, rest @ ..] => decode_extended(rest),
     _ => decode_numeric(raw),
   }
+}
+
+/// Decodes the length-prefixed canonical text of an extended numeric payload.
+fn decode_extended(raw: &[u8]) -> Result<SqlDecimal> {
+  let (len, used) = decode_var_u64(raw).map_err(|_| Error::Decimal)?;
+  let len = usize::try_from(len).map_err(|_| Error::Decimal)?;
+  let end = used.checked_add(len).ok_or(Error::Decimal)?;
+  if end != raw.len() {
+    return Err(Error::Decimal);
+  }
+  let text = raw.get(used..end).ok_or(Error::Decimal)?;
+  let value = from_utf8(text)
+    .map_err(|_| Error::Decimal)?
+    .parse::<SqlDecimal>()
+    .map_err(|_| Error::Decimal)?;
+  if !value.is_finite() {
+    return Err(Error::Decimal);
+  }
+  Ok(value)
 }
 
 /// Decodes a `MyDecimal` payload into a [`SqlDecimal`] without re-parsing text

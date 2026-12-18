@@ -3,7 +3,7 @@
 use anydb_base::SqlDecimal;
 use anydb_tuple::{
   DECIMAL_INFINITY, DECIMAL_NAN, DECIMAL_NEG_INFINITY, Error, decode_decimal, encode_decimal,
-  encode_decimal_value,
+  decode_numeric, encode_decimal_value,
 };
 
 use super::TestResult;
@@ -67,5 +67,37 @@ fn wide_precision_round_trips() -> TestResult {
       assert!(!decoded.is_negative());
     }
   }
+  Ok(())
+}
+
+#[test]
+fn r9k17_extended_numeric_survives_and_stays_out_of_the_compact_path() -> TestResult {
+  let wide_int = format!("1{}", "0".repeat(85));
+  let long_frac = format!("0.{}", "12345678901234567890123456789012345");
+  for text in [wide_int.as_str(), long_frac.as_str()] {
+    let value: SqlDecimal = text.parse().expect("decimal");
+    let mut raw = Vec::new();
+    encode_decimal_value(&value, &mut raw)?;
+    // Marker 82 is outside the 1..=81 compact precision range.
+    assert_eq!(raw[0], 82, "{text}");
+    assert_eq!(decode_decimal(&raw)?, value, "{text}");
+    assert!(decode_numeric(&raw).is_err(), "{text}");
+    let mut compact = Vec::new();
+    assert!(encode_decimal(text.as_bytes(), &mut compact).is_err(), "{text}");
+
+    let mut truncated = raw.clone();
+    truncated.pop();
+    assert!(decode_decimal(&truncated).is_err(), "{text}");
+  }
+
+  // Values inside the TiKV MyDecimal domain keep the exact compact bytes.
+  let compact_text = format!("{}.123", "1234567890".repeat(7));
+  let compact_value: SqlDecimal = compact_text.parse().expect("decimal");
+  let mut value_raw = Vec::new();
+  encode_decimal_value(&compact_value, &mut value_raw)?;
+  let mut expected = Vec::new();
+  encode_decimal(compact_text.as_bytes(), &mut expected)?;
+  assert_eq!(value_raw, expected);
+  assert_eq!(decode_numeric(&value_raw)?, compact_value);
   Ok(())
 }

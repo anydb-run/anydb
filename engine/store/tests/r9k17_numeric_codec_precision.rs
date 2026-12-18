@@ -1,0 +1,54 @@
+//! Row storage keeps full PostgreSQL numeric precision beyond TiKV `MyDecimal`.
+
+use std::error;
+
+use anydb_base::{
+  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlDecimal, SqlType, TableId,
+  TierPolicy,
+};
+use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
+use anydb_store::{decode_row, encode_row};
+
+type TestResult = Result<(), Box<dyn error::Error>>;
+
+fn table_meta() -> TableMeta {
+  TableMeta {
+    org_id: OrgId::new(1),
+    db_id: DatabaseId::new(2),
+    schema_id: SchemaId::new(3),
+    table_id: TableId::new(4),
+    name: "numeric".into(),
+    pg_oid: FIRST_USER_OID,
+    phys_table_id: 1024,
+    scope_id: None,
+    temporary: false,
+    unlogged: false,
+    replica_identity: ReplicaIdentity::Default,
+    relallfrozen: 0,
+    table_version: 1,
+    identity_col: None,
+    column_li: vec![ColumnMeta::new(ColId::new(1), "n", SqlType::Numeric)],
+    constraint_li: Vec::new(),
+    foreign_key_li: Vec::new(),
+    index_li: Vec::new(),
+    tier_policy: TierPolicy::HOT_ONLY,
+    rls: false,
+    force_rls: false,
+    owner: RoleId::new(1),
+  }
+}
+
+#[test]
+fn r9k17_numeric_row_round_trips_wide_integer_and_long_fraction() -> TestResult {
+  let meta = table_meta();
+  let wide_int: SqlDecimal = format!("1{}", "0".repeat(85)).parse()?;
+  let long_frac: SqlDecimal = format!("0.{}", "12345678901234567890123456789012345").parse()?;
+  let compact: SqlDecimal = "123.4500".parse()?;
+  for value in [wide_int, long_frac, compact] {
+    let row = vec![(ColId::new(1), OwnedDatum::Numeric(value))];
+    let raw = encode_row(&row)?;
+    let decoded = decode_row(&raw, &[ColId::new(1)], &meta)?;
+    assert_eq!(decoded, row);
+  }
+  Ok(())
+}
