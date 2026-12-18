@@ -117,16 +117,17 @@ impl KeyspaceCodec {
   }
 
   /// Packs a logical half-open range, always producing two non-empty bounds.
+  ///
+  /// A non-empty end is prefixed with this keyspace prefix, so it always sorts
+  /// below the next keyspace prefix (and below `b'y'` for the last keyspace);
+  /// only an empty end needs the precomputed keyspace upper bound.
   pub fn pack_range(&self, begin: &[u8], end: &[u8]) -> coprocessor::KeyRange {
     let start = self.pack_key(begin);
-    let mut end = if end.is_empty() {
+    let end = if end.is_empty() {
       self.end_key.to_vec()
     } else {
       self.pack_key(end)
     };
-    if end.as_slice() > self.end_key.as_slice() {
-      end = self.end_key.to_vec();
-    }
     coprocessor::KeyRange { start, end }
   }
 
@@ -147,16 +148,11 @@ impl KeyspaceCodec {
   /// [`Self::pack_range`]; encoding it as the bare prefix would invert the
   /// interval and produce a range that never covers a row.
   pub fn mce_range(&self, start: &[u8], end: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    let physical_start = self.pack_key(start);
-    let physical_end = if end.is_empty() {
-      self.end_key.to_vec()
-    } else {
-      self.pack_key(end)
-    };
-    let mut mce_start = Vec::with_capacity(physical_start.len() + 16);
-    let mut mce_end = Vec::with_capacity(physical_end.len() + 16);
-    encode_memcmp(&physical_start, &mut mce_start);
-    encode_memcmp(&physical_end, &mut mce_end);
+    let range = self.pack_range(start, end);
+    let mut mce_start = Vec::with_capacity(range.start.len() + 16);
+    let mut mce_end = Vec::with_capacity(range.end.len() + 16);
+    encode_memcmp(&range.start, &mut mce_start);
+    encode_memcmp(&range.end, &mut mce_end);
     (mce_start, mce_end)
   }
 

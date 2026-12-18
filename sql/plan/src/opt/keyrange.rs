@@ -1192,16 +1192,3 @@ fn upper_extends(candidate: &KeyBound, current: &KeyBound) -> bool {
     }
   }
 }
-
-/// Rejects a scan whose predicates cannot be pruned safely.
-pub fn checked_scan_range(scope_id: Option<ScopeId>) -> Result<KeyRange> {
-  let range = match scope_id {
-    Some(scope) => scope_range(scope),
-    None => KeyRange::all(),
-  };
-  if range.is_empty() {
-    Err(Error::InvalidPlan("empty scope range"))
-  } else {
-    Ok(range)
-  }
-}
