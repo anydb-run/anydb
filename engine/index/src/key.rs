@@ -27,6 +27,16 @@ use smallvec::SmallVec;
 
 use crate::error::{Error, Result};
 
+/// Whether the comparable index key encoding preserves PostgreSQL ordering.
+///
+/// JSONB keys use canonical text, which is exact for equality but not for
+/// PostgreSQL's structural ordering, so range bounds and ordered scans must
+/// not rely on the index for it.
+#[inline]
+pub const fn index_key_order_preserving(ty: SqlType) -> bool {
+  !matches!(ty, SqlType::Jsonb)
+}
+
 /// Local value tag of a non-unique index that carries `INCLUDE` columns.
 pub const LOCAL_INCLUDE_TAG: u8 = 0x02;
 /// Local value tag of a unique index that carries `INCLUDE` columns.

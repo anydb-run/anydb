@@ -1,3 +1,5 @@
+use anydb_index::index_key_order_preserving;
+
 use super::*;
 use crate::opt::keyrange::{is_lossless_text_cast, is_lossless_widening_cast, is_text_cast_type};
 
@@ -7,6 +9,9 @@ pub(super) fn encode_range_pred(
   prefix: &[u8],
   allow_unbounded_upper: bool,
 ) -> Option<(KeyBound, KeyBound)> {
+  if !index_key_order_preserving(pred.col_ty) {
+    return None;
+  }
   let default_lower = || {
     if allow_unbounded_upper && prefix.is_empty() {
       KeyBound::Unbounded

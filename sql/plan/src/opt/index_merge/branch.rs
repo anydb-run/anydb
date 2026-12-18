@@ -1,3 +1,5 @@
+use anydb_index::index_key_order_preserving;
+
 use super::{predicate::*, *};
 
 /// Result of deriving the static key ranges of one `OR` branch.
@@ -11,6 +13,12 @@ enum BranchBuild {
 /// Wraps one derived range, reporting a contradictory predicate as empty.
 fn non_empty_range_li(range: KeyRange) -> Option<Vec<KeyRange>> {
   (!range.is_empty()).then(|| vec![range])
+}
+
+fn range_col_order_preserving(meta: &TableMeta, range_col: ColId) -> bool {
+  meta
+    .column(range_col)
+    .is_none_or(|col| index_key_order_preserving(col.pg_type))
 }
 
 pub(super) struct OrPlanCtx<'a> {
@@ -162,6 +170,9 @@ fn build_secondary_branch(req: &BranchBuildReq<'_>, index: &IndexMeta) -> Option
     vec![KeyRange::with_bound(KeyBound::Included(start), stop)]
   } else {
     let range_col = *index.key_col_li.get(eq_prefix_len)?;
+    if !range_col_order_preserving(meta, range_col) {
+      return None;
+    }
     let prefix_vec = prefix_buf.to_vec();
     let mut lower = KeyBound::Included(prefix_vec.clone());
     let mut upper = strinc(&prefix_vec).map_or(KeyBound::Unbounded, KeyBound::Excluded);
@@ -282,6 +293,9 @@ fn build_pk_branch(req: &BranchBuildReq<'_>) -> Option<BranchBuild> {
     vec![KeyRange::with_bound(KeyBound::Included(start), stop)]
   } else {
     let range_col = *pk_cols.get(eq_prefix_len)?;
+    if !range_col_order_preserving(meta, range_col) {
+      return None;
+    }
     let prefix_vec = prefix_buf.to_vec();
     let mut lower = if prefix_vec.is_empty() {
       KeyBound::Unbounded

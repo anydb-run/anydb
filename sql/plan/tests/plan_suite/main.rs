@@ -44,6 +44,7 @@ mod r7e5o_temporal_fold_test;
 mod r9p11_index_merge_test;
 mod r9p1_keyrange_successor_test;
 mod r9p4_cast_keyrange_test;
+mod r9p4a_jsonb_order_test;
 mod r9p5_topn_guard_test;
 mod read_strategy_test;
 mod residual_elision_test;
