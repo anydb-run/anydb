@@ -1,12 +1,14 @@
 //! r7e5k: spilled hash-join regressions for duplicate keys, NULLs and residuals.
 
-use std::{env, error, fs, process};
+use std::{env, error, fs, process, rc::Rc};
 
 use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
 use anydb_exec::{
-  DataRow, Error, ExecContext, HashJoinExec, HioSpillDevice, JoinKind, PhysExec, Predicate,
-  ScalarExpr, SpillBackend, SpillManager, ValuesExec,
+  BoundScalar, DataRow, Error, ExecContext, HashJoinExec, HioSpillDevice, JoinKind, PhysExec,
+  Predicate, ScalarExpr, SlotValue, SpillBackend, SpillManager, ValuesExec,
 };
+use anydb_expr::ExprNode;
+use anydb_plan::{ExprTy, PlanIr};
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use hio::MockRuntime;
 
@@ -213,6 +215,136 @@ fn hash_join_rejects_tight_work_mem_without_a_spill_device() -> TestResult {
       matches!(err, Error::WorkMemExceeded),
       "missing spill device reports the memory limit: {err:?}"
     );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn build_projection_drops_unreferenced_wide_column_before_spill_decision() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let payload = "w".repeat(128);
+    let build_row_li: Vec<DataRow> = (0..64)
+      .map(|value| vec![int(value), text(&payload)])
+      .collect();
+    let probe_row_li: Vec<DataRow> = (0..64).map(|value| vec![int(value)]).collect();
+    let exec = HashJoinExec::new(
+      values(vec![SqlType::Int8, SqlType::Text], build_row_li),
+      values(vec![SqlType::Int8], probe_row_li),
+      vec![ScalarExpr::Col(0)],
+      vec![ScalarExpr::Col(0)],
+      JoinKind::Inner,
+      vec![SqlType::Int8, SqlType::Int8, SqlType::Text],
+    )
+    .with_work_mem(4_096)
+    .with_build_output_col_li(vec![0]);
+    let mut exec = PhysExec::HashJoin(Box::new(exec));
+    let row_li = collect(&mut exec).await?;
+    assert_eq!(row_li.len(), 64);
+    for row in &row_li {
+      assert_eq!(row[0], row[1]);
+      assert_eq!(row[2], OwnedDatum::Null);
+    }
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn build_projection_keeps_residual_columns_across_grace_spill() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let payload = "p".repeat(128);
+    let build_row_li = vec![
+      vec![int(1), text("keep"), text(&payload)],
+      vec![int(1), text("skip"), text(&payload)],
+      vec![int(2), text("keep"), text(&payload)],
+      vec![OwnedDatum::Null, text("keep"), text(&payload)],
+    ];
+    let probe_row_li = vec![vec![int(1)], vec![int(2)], vec![int(3)]];
+    let exec = HashJoinExec::new(
+      values(vec![SqlType::Int8, SqlType::Text, SqlType::Text], build_row_li),
+      values(vec![SqlType::Int8], probe_row_li),
+      vec![ScalarExpr::Col(0)],
+      vec![ScalarExpr::Col(0)],
+      JoinKind::Inner,
+      vec![
+        SqlType::Int8,
+        SqlType::Int8,
+        SqlType::Text,
+        SqlType::Text,
+      ],
+    )
+    .with_work_mem(128)
+    .with_spill(hio_spill(128))
+    .with_probe_spill(hio_spill(128))
+    .with_build_output_col_li(vec![0])
+    .with_residual(Predicate::Ne(
+      ScalarExpr::Col(2),
+      ScalarExpr::Const(text("skip")),
+    ));
+    let mut exec = PhysExec::HashJoin(Box::new(exec));
+    let row_li = collect(&mut exec).await?;
+    assert_eq!(row_li.len(), 2);
+    assert!(
+      row_li
+        .iter()
+        .all(|row| row[2] == text("keep") && row[3] == OwnedDatum::Null)
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+fn column_bound_key() -> Result<ScalarExpr, Box<dyn error::Error>> {
+  let mut plan = PlanIr::new();
+  let expr = plan.push_expr(
+    ExprNode::Column(0),
+    ExprTy {
+      sql_type: SqlType::Int8,
+      nullable: true,
+    },
+  )?;
+  Ok(ScalarExpr::Bound(Box::new(BoundScalar {
+    plan: Rc::new(plan),
+    expr,
+    slot: Rc::new(SlotValue::default()),
+  })))
+}
+
+#[test]
+fn expression_join_keys_match_in_resident_and_grace_paths() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let build_row_li = vec![
+      vec![int(1), text("a")],
+      vec![int(1), text("b")],
+      vec![int(2), text("c")],
+      vec![OwnedDatum::Null, text("d")],
+    ];
+    let probe_row_li = vec![vec![int(1)], vec![int(2)], vec![int(3)]];
+    for spill in [false, true] {
+      let build_key = column_bound_key()?;
+      let probe_key = column_bound_key()?;
+      let mut exec = HashJoinExec::new(
+        values(vec![SqlType::Int8, SqlType::Text], build_row_li.clone()),
+        values(vec![SqlType::Int8], probe_row_li.clone()),
+        vec![build_key],
+        vec![probe_key],
+        JoinKind::Inner,
+        vec![SqlType::Int8, SqlType::Int8, SqlType::Text],
+      );
+      if spill {
+        exec = exec
+          .with_work_mem(1)
+          .with_spill(hio_spill(1))
+          .with_probe_spill(hio_spill(1));
+      }
+      let mut exec = PhysExec::HashJoin(Box::new(exec));
+      let row_li = collect(&mut exec).await?;
+      assert_eq!(row_li.len(), 3, "spill={spill}");
+    }
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

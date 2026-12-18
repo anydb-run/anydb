@@ -10,6 +10,8 @@ impl<B: KvClient> HashJoinExec<B> {
   ) -> Self {
     let build_width = build.schema().len();
     let probe_width = probe.schema().len();
+    let build_proj_ty = build.schema().to_vec();
+    let build_col_map = (0..build_width).map(Some).collect();
     let key_ty_li = key_type_li(&build_key_li, build.schema());
     let probe_ty_li = key_type_li(&probe_key_li, probe.schema());
     let exact_int_hash = !key_ty_li.is_empty()
@@ -26,6 +28,11 @@ impl<B: KvClient> HashJoinExec<B> {
       kind,
       build_width,
       probe_width,
+      build_keep_col_li: (0..build_width).collect(),
+      build_col_map,
+      build_proj_ty,
+      build_out_col_li: None,
+      build_proj_ready: false,
       key_ty_li,
       residual: None,
       collation_is_binary: true,
@@ -79,13 +86,12 @@ impl<B: KvClient> HashJoinExec<B> {
     }
     while let Some(chunk) = next_boxed(&mut self.probe, ctx).await? {
       ctx.checkpoint().await?;
+      let hash_li = self.hash_batch(&chunk, &self.probe_key_li, ctx).await?;
       let mut out = DataChunk::with_lane_capacity(self.out_ty.clone(), chunk.row_len());
       let mut out_row_cnt = 0usize;
       for probe_row in 0..chunk.row_len() {
         ctx.tick(probe_row)?;
-        let hash = self
-          .hash_of_chunk(&chunk, probe_row, &self.probe_key_li, ctx)
-          .await?;
+        let hash = hash_li.get(probe_row).copied().flatten();
         let Some(hash) = hash else {
           let null_ok = self.kind != JoinKind::AntiNullAware
             || !self
@@ -279,7 +285,9 @@ impl<B: KvClient> HashJoinExec<B> {
     }
     for col in 0..self.build_width {
       let value = match build {
-        Some((chunk, row)) => chunk.datum(row, col).ok_or(Error::RowWidth)?,
+        Some((chunk, row)) => self
+          .build_datum(chunk, row, col)
+          .unwrap_or(Datum::Null),
         None => Datum::Null,
       };
       out.push_cell(self.probe_width.saturating_add(col), value)?;
@@ -312,7 +320,9 @@ impl<B: KvClient> HashJoinExec<B> {
       out.push_cell(col, Datum::Null)?;
     }
     for col in 0..self.build_width {
-      let value = build_chunk.datum(build_row, col).ok_or(Error::RowWidth)?;
+      let value = self
+        .build_datum(build_chunk, build_row, col)
+        .unwrap_or(Datum::Null);
       out.push_cell(self.probe_width.saturating_add(col), value)?;
     }
     Ok(())
@@ -331,7 +341,11 @@ impl<B: KvClient> HashJoinExec<B> {
       out.push(probe_chunk.owned(probe_row, col).ok_or(Error::RowWidth)?);
     }
     for col in 0..self.build_width {
-      out.push(build_chunk.owned(build_row, col).ok_or(Error::RowWidth)?);
+      out.push(
+        self
+          .build_owned(build_chunk, build_row, col)
+          .unwrap_or(OwnedDatum::Null),
+      );
     }
     Ok(out)
   }
@@ -461,14 +475,14 @@ impl<B: KvClient> HashJoinExec<B> {
   }
 
   /// Materializes one joined row for the row-based Grace spill path.
-  fn join_row(&self, probe_row: &[OwnedDatum], build_row: Option<&DataRow>) -> DataRow {
+  fn join_row(&self, probe_row: &[OwnedDatum], build_row: Option<&[OwnedDatum]>) -> Result<DataRow> {
     let mut out = Vec::with_capacity(probe_row.len().saturating_add(self.build_width));
     out.extend_from_slice(probe_row);
     match build_row {
-      Some(row) => out.extend(row.iter().cloned()),
+      Some(row) => self.extend_build_row(&mut out, row)?,
       None => out.extend(repeat_n(OwnedDatum::Null, self.build_width)),
     }
-    out
+    Ok(out)
   }
 
   async fn key_eq<D: SqlDialect, P: SysViewHostSpi>(

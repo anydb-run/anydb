@@ -61,6 +61,159 @@ fn key_li_is_col(key_li: &[ScalarExpr]) -> bool {
   key_li.iter().all(|key| matches!(key, ScalarExpr::Col(_)))
 }
 
+/// Marks every build column read by a join key expression.
+///
+/// Returns `false` when the expression shape needs the full build row layout,
+/// which disables build column projection.
+fn mark_key_build_col(key: &ScalarExpr, mark: &mut [bool]) -> bool {
+  match key {
+    ScalarExpr::Const(_) => true,
+    ScalarExpr::Col(col) => match mark.get_mut(*col) {
+      Some(slot) => {
+        *slot = true;
+        true
+      }
+      None => false,
+    },
+    _ => false,
+  }
+}
+
+/// Marks every build column read by a residual predicate.
+///
+/// The predicate evaluates on `probe || build`, so build slots start at
+/// `probe_width`. Returns `false` when the expression cannot be inspected and
+/// the caller must keep every build column.
+fn mark_pred_build_col(probe_width: usize, pred: &Predicate, mark: &mut [bool]) -> bool {
+  match pred {
+    Predicate::Always(_) => true,
+    Predicate::IsNull(expr) | Predicate::IsNotNull(expr) => {
+      mark_expr_build_col(probe_width, expr, mark)
+    }
+    Predicate::Eq(left, right)
+    | Predicate::Ne(left, right)
+    | Predicate::Lt(left, right)
+    | Predicate::Le(left, right)
+    | Predicate::Gt(left, right)
+    | Predicate::Ge(left, right) => {
+      mark_expr_build_col(probe_width, left, mark)
+        && mark_expr_build_col(probe_width, right, mark)
+    }
+    Predicate::In {
+      expr, value_li, ..
+    } => {
+      mark_expr_build_col(probe_width, expr, mark)
+        && value_li
+          .iter()
+          .all(|value| mark_expr_build_col(probe_width, value, mark))
+    }
+    Predicate::And(pred_li) | Predicate::Or(pred_li) => pred_li
+      .iter()
+      .all(|pred| mark_pred_build_col(probe_width, pred, mark)),
+    Predicate::Not(pred) => mark_pred_build_col(probe_width, pred, mark),
+    Predicate::Bound(expr) => mark_expr_build_col(probe_width, expr, mark),
+  }
+}
+
+/// Marks every build column read by one residual scalar expression.
+fn mark_expr_build_col(probe_width: usize, expr: &ScalarExpr, mark: &mut [bool]) -> bool {
+  match expr {
+    ScalarExpr::Const(_) => true,
+    ScalarExpr::Col(col) => {
+      if *col < probe_width {
+        return true;
+      }
+      match mark.get_mut(*col - probe_width) {
+        Some(slot) => {
+          *slot = true;
+          true
+        }
+        None => false,
+      }
+    }
+    ScalarExpr::Bound(bound) => {
+      let plan = anydb_plan::PlanIr::as_ref(&bound.plan);
+      mark_plan_expr_build_col(&plan, bound.expr, probe_width, mark)
+    }
+    ScalarExpr::ColOffset { .. } | ScalarExpr::LaneBound(_) | ScalarExpr::Unnest(_) => false,
+  }
+}
+
+/// Marks build columns of a bound plan expression evaluated on `probe || build`.
+fn mark_plan_expr_build_col(
+  plan: &anydb_plan::PlanRef<'_>,
+  root: ExprId,
+  probe_width: usize,
+  mark: &mut [bool],
+) -> bool {
+  let mut stack = vec![root];
+  while let Some(id) = stack.pop() {
+    let Some(node) = plan.expr.node(id) else {
+      return false;
+    };
+    match node {
+      ExprNode::Column(col) => {
+        let col = *col as usize;
+        if col >= probe_width {
+          match mark.get_mut(col - probe_width) {
+            Some(slot) => *slot = true,
+            None => return false,
+          }
+        }
+      }
+      ExprNode::Param(slot) => {
+        if matches!(
+          plan.slot_li.get(*slot as usize),
+          Some(anydb_plan::Slot::Subquery(_))
+        ) {
+          return false;
+        }
+      }
+      ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg) => {
+        stack.push(*arg);
+      }
+      ExprNode::Binary { left, right, .. }
+      | ExprNode::And(left, right)
+      | ExprNode::Or(left, right)
+      | ExprNode::IsDistinct { left, right, .. }
+      | ExprNode::NullIf(left, right) => {
+        stack.push(*left);
+        stack.push(*right);
+      }
+      ExprNode::Case { when_li, default } => {
+        stack.push(*default);
+        if let Some(args) = plan.expr.arg_slice(when_li.clone()) {
+          stack.extend_from_slice(args);
+        }
+      }
+      ExprNode::Coalesce(range) | ExprNode::FuncCall { arg_li: range, .. } => {
+        if let Some(args) = plan.expr.arg_slice(range.clone()) {
+          stack.extend_from_slice(args);
+        }
+      }
+      ExprNode::Null
+      | ExprNode::Bool(_)
+      | ExprNode::Int1(_)
+      | ExprNode::Uint1(_)
+      | ExprNode::Int2(_)
+      | ExprNode::Uint2(_)
+      | ExprNode::Int4(_)
+      | ExprNode::Uint4(_)
+      | ExprNode::Int8(_)
+      | ExprNode::Uint8(_)
+      | ExprNode::Int128(_)
+      | ExprNode::Uint128(_)
+      | ExprNode::Float4(_)
+      | ExprNode::Float8(_)
+      | ExprNode::Text(_)
+      | ExprNode::Bytea(_)
+      | ExprNode::Uuid(_)
+      | ExprNode::SqlUdf(_) => {}
+    }
+  }
+  true
+}
+
 /// Join-key equality on borrowed lanes with a same-type fast path.
 ///
 /// Text, integer, timestamp and numeric keys compare without owning a copy;

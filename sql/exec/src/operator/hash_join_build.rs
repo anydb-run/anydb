@@ -33,16 +33,142 @@ impl<B: KvClient> HashJoinExec<B> {
     self
   }
 
+  /// Limits the build columns exposed in the join output to `col_li`.
+  ///
+  /// Build columns read by join keys or the residual predicate stay resident
+  /// for evaluation, while unreferenced payload columns are dropped before
+  /// hashing and Grace partitioning.
+  pub fn with_build_output_col_li(mut self, col_li: Vec<usize>) -> Self {
+    self.build_out_col_li = Some(col_li);
+    self
+  }
+
+  /// Sets the build output columns demanded by the parent operator.
+  pub fn set_build_output_col_li(&mut self, col_li: Vec<usize>) {
+    self.build_out_col_li = Some(col_li);
+  }
+
+  /// Whether the resident build chunks omit at least one original column.
+  fn build_proj_active(&self) -> bool {
+    self.build_keep_col_li.len() != self.build_width
+  }
+
+  /// Computes the subset of build columns retained in memory and spills.
+  fn prepare_build_proj(&mut self) -> Result<()> {
+    self.build_proj_ready = true;
+    let Some(out_col_li) = self.build_out_col_li.as_ref() else {
+      return Ok(());
+    };
+    let build_width = self.build_width;
+    let mut mark = vec![false; build_width];
+    for &col in out_col_li {
+      if let Some(slot) = mark.get_mut(col) {
+        *slot = true;
+      }
+    }
+    // Expressions that need the original row layout keep every build column.
+    if !self
+      .build_key_li
+      .iter()
+      .all(|key| mark_key_build_col(key, &mut mark))
+    {
+      return Ok(());
+    }
+    if let Some(residual) = &self.residual
+      && !mark_pred_build_col(self.probe_width, residual, &mut mark)
+    {
+      mark.fill(true);
+    }
+    let keep_col_li: Vec<usize> = mark
+      .iter()
+      .enumerate()
+      .filter_map(|(col, keep)| keep.then_some(col))
+      .collect();
+    if keep_col_li.len() == build_width {
+      return Ok(());
+    }
+    let build_ty_li = self.build.schema().to_vec();
+    let mut col_map = vec![None; build_width];
+    let mut proj_ty_li = Vec::with_capacity(keep_col_li.len());
+    for (stored, &orig) in keep_col_li.iter().enumerate() {
+      col_map[orig] = Some(stored);
+      proj_ty_li.push(build_ty_li.get(orig).copied().unwrap_or(SqlType::Unknown));
+    }
+    for key in &mut self.build_key_li {
+      if let ScalarExpr::Col(col) = key {
+        *col = col_map
+          .get(*col)
+          .copied()
+          .flatten()
+          .ok_or(Error::RowWidth)?;
+      }
+    }
+    self.build_keep_col_li = keep_col_li;
+    self.build_col_map = col_map;
+    self.build_proj_ty = proj_ty_li;
+    Ok(())
+  }
+
+  /// Projects one incoming build batch onto the retained build columns.
+  fn project_build_chunk(&self, chunk: DataChunk) -> Result<DataChunk> {
+    if !self.build_proj_active() {
+      return Ok(chunk);
+    }
+    let row_len = chunk.row_len();
+    let mut col_li = Vec::with_capacity(self.build_keep_col_li.len());
+    for &orig in &self.build_keep_col_li {
+      let mut values = Vec::with_capacity(row_len);
+      for row in 0..row_len {
+        values.push(chunk.owned(row, orig).ok_or(Error::RowWidth)?);
+      }
+      col_li.push(values);
+    }
+    DataChunk::from_column(self.build_proj_ty.clone(), col_li)
+  }
+
+  /// Borrows one original build column value from a stored build chunk.
+  fn build_datum<'a>(
+    &self,
+    chunk: &'a DataChunk,
+    row: usize,
+    col: usize,
+  ) -> Option<Datum<'a>> {
+    let stored = (*self.build_col_map.get(col)?)?;
+    chunk.datum(row, stored)
+  }
+
+  /// Copies one original build column value from a stored build chunk.
+  fn build_owned(&self, chunk: &DataChunk, row: usize, col: usize) -> Option<OwnedDatum> {
+    let stored = (*self.build_col_map.get(col)?)?;
+    chunk.owned(row, stored)
+  }
+
+  /// Appends one full-width build row into join output layout.
+  fn extend_build_row(&self, out: &mut DataRow, build_row: &[OwnedDatum]) -> Result<()> {
+    for col in 0..self.build_width {
+      let value = match self.build_col_map.get(col).copied().flatten() {
+        Some(stored) => build_row.get(stored).cloned().ok_or(Error::RowWidth)?,
+        None => OwnedDatum::Null,
+      };
+      out.push(value);
+    }
+    Ok(())
+  }
+
   async fn initialize<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
+    if !self.build_proj_ready {
+      self.prepare_build_proj()?;
+    }
     let work_mem = self.work_mem.min(ctx.work_mem).max(1);
     self.work_mem = work_mem;
     let mut build_byte = 0usize;
     let mut grace_build: Option<SpillManager<SpillBackend>> = None;
     while let Some(chunk) = next_boxed(&mut self.build, ctx).await? {
       ctx.checkpoint().await?;
+      let chunk = self.project_build_chunk(chunk)?;
       let incoming_byte = estimate_chunk_byte(&chunk);
       if grace_build.is_none() {
         if build_byte.saturating_add(incoming_byte) <= work_mem {
@@ -102,14 +228,15 @@ impl<B: KvClient> HashJoinExec<B> {
       }
       Some(key) => {
         let mut key_li = Vec::with_capacity(self.build_handle_li.len());
+        let mut row_buf = DataRow::new();
         for (index, handle) in self.build_handle_li.iter().enumerate() {
           ctx.tick(index)?;
           let chunk = self
             .build_chunk_li
             .get(handle.chunk as usize)
             .ok_or(Error::RowWidth)?;
-          let row = owned_row(chunk, handle.row as usize)?;
-          let value = eval_row_async(ctx, |ctx| key.eval_in(&row, ctx)).await?;
+          chunk.fill_row(handle.row as usize, &mut row_buf);
+          let value = eval_row_async(ctx, |ctx| key.eval_in(&row_buf, ctx)).await?;
           if !value.is_null() {
             key_li.push(value);
           }
@@ -152,37 +279,18 @@ impl<B: KvClient> HashJoinExec<B> {
     let row_len = chunk.row_len();
     let handle_base =
       u32::try_from(self.build_handle_li.len()).map_err(|_| Error::WorkMemExceeded)?;
-    if key_li_is_col(&self.build_key_li) {
-      let hash_li = self.hash_batch_col(&chunk, &self.build_key_li)?;
-      for (row, hash) in hash_li.iter().enumerate() {
-        ctx.tick(row)?;
-        if hash.is_none() {
-          self.build_has_null = true;
-          let idx = handle_base
-            .checked_add(u32::try_from(row).map_err(|_| Error::WorkMemExceeded)?)
-            .ok_or(Error::WorkMemExceeded)?;
-          self.null_build_idx_li.push(idx);
-        }
+    let hash_li = self.hash_batch(&chunk, &self.build_key_li, ctx).await?;
+    for (row, hash) in hash_li.iter().enumerate() {
+      ctx.tick(row)?;
+      if hash.is_none() {
+        self.build_has_null = true;
+        let idx = handle_base
+          .checked_add(u32::try_from(row).map_err(|_| Error::WorkMemExceeded)?)
+          .ok_or(Error::WorkMemExceeded)?;
+        self.null_build_idx_li.push(idx);
       }
-      self.bucket.push_many(&hash_li);
-    } else {
-      let mut hash_li = Vec::with_capacity(row_len);
-      for row in 0..row_len {
-        ctx.tick(row)?;
-        let hash = self
-          .hash_of_chunk(&chunk, row, &self.build_key_li, ctx)
-          .await?;
-        if hash.is_none() {
-          self.build_has_null = true;
-          let idx = handle_base
-            .checked_add(u32::try_from(row).map_err(|_| Error::WorkMemExceeded)?)
-            .ok_or(Error::WorkMemExceeded)?;
-          self.null_build_idx_li.push(idx);
-        }
-        hash_li.push(hash);
-      }
-      self.bucket.push_many(&hash_li);
     }
+    self.bucket.push_many(&hash_li);
     self.build_handle_li.reserve(row_len);
     for row in 0..row_len {
       self.build_handle_li.push(RowHandle {
@@ -202,37 +310,18 @@ impl<B: KvClient> HashJoinExec<B> {
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
     let mut part_li: Vec<Vec<usize>> = vec![Vec::new(); usize::from(GRACE_PART_CNT) + 1];
-    if key_li_is_col(&self.build_key_li) {
-      let hash_li = self.hash_batch_col(chunk, &self.build_key_li)?;
-      for (index, hash) in hash_li.iter().enumerate() {
-        ctx.tick(index)?;
-        let part = match hash {
-          Some(hash) => (hash % u64::from(GRACE_PART_CNT)) as u16,
-          None => {
-            self.build_has_null = true;
-            GRACE_NULL_PART
-          }
-        };
-        if let Some(slot) = part_li.get_mut(usize::from(part)) {
-          slot.push(index);
+    let hash_li = self.hash_batch(chunk, &self.build_key_li, ctx).await?;
+    for (index, hash) in hash_li.iter().enumerate() {
+      ctx.tick(index)?;
+      let part = match hash {
+        Some(hash) => (hash % u64::from(GRACE_PART_CNT)) as u16,
+        None => {
+          self.build_has_null = true;
+          GRACE_NULL_PART
         }
-      }
-    } else {
-      for index in 0..chunk.row_len() {
-        ctx.tick(index)?;
-        let part = match self
-          .hash_of_chunk(chunk, index, &self.build_key_li, ctx)
-          .await?
-        {
-          Some(hash) => (hash % u64::from(GRACE_PART_CNT)) as u16,
-          None => {
-            self.build_has_null = true;
-            GRACE_NULL_PART
-          }
-        };
-        if let Some(slot) = part_li.get_mut(usize::from(part)) {
-          slot.push(index);
-        }
+      };
+      if let Some(slot) = part_li.get_mut(usize::from(part)) {
+        slot.push(index);
       }
     }
     for (part, row_li) in part_li.iter().enumerate() {
@@ -262,31 +351,15 @@ impl<B: KvClient> HashJoinExec<B> {
     while let Some(chunk) = next_boxed(&mut self.probe, ctx).await? {
       ctx.checkpoint().await?;
       let mut part_li: Vec<Vec<usize>> = vec![Vec::new(); usize::from(GRACE_PART_CNT) + 1];
-      if key_li_is_col(&self.probe_key_li) {
-        let hash_li = self.hash_batch_col(&chunk, &self.probe_key_li)?;
-        for (index, hash) in hash_li.iter().enumerate() {
-          ctx.tick(index)?;
-          let part = match hash {
-            Some(hash) => (hash % u64::from(GRACE_PART_CNT)) as u16,
-            None => GRACE_NULL_PART,
-          };
-          if let Some(slot) = part_li.get_mut(usize::from(part)) {
-            slot.push(index);
-          }
-        }
-      } else {
-        for index in 0..chunk.row_len() {
-          ctx.tick(index)?;
-          let part = match self
-            .hash_of_chunk(&chunk, index, &self.probe_key_li, ctx)
-            .await?
-          {
-            Some(hash) => (hash % u64::from(GRACE_PART_CNT)) as u16,
-            None => GRACE_NULL_PART,
-          };
-          if let Some(slot) = part_li.get_mut(usize::from(part)) {
-            slot.push(index);
-          }
+      let hash_li = self.hash_batch(&chunk, &self.probe_key_li, ctx).await?;
+      for (index, hash) in hash_li.iter().enumerate() {
+        ctx.tick(index)?;
+        let part = match hash {
+          Some(hash) => (hash % u64::from(GRACE_PART_CNT)) as u16,
+          None => GRACE_NULL_PART,
+        };
+        if let Some(slot) = part_li.get_mut(usize::from(part)) {
+          slot.push(index);
         }
       }
       for (part, row_li) in part_li.iter().enumerate() {
@@ -306,67 +379,99 @@ impl<B: KvClient> HashJoinExec<B> {
     Ok(())
   }
 
-  /// Evaluates the join key of one selected row directly from its lanes.
-  async fn hash_of_chunk<D: SqlDialect, P: SysViewHostSpi>(
+  /// Hashes a whole batch, reusing one row buffer for expression keys.
+  async fn hash_batch<D: SqlDialect, P: SysViewHostSpi>(
     &self,
     chunk: &DataChunk,
-    row: usize,
     key_li: &[ScalarExpr],
     ctx: &mut ExecContext<D, P, B>,
-  ) -> Result<Option<u64>> {
+  ) -> Result<Vec<Option<u64>>> {
     if key_li_is_col(key_li) {
-      return self.hash_of_col_row(chunk, row, key_li);
+      return self.hash_batch_col(chunk, key_li);
     }
-    let mut out: SmallVec<[u8; 64]> = SmallVec::new();
-    if !self
-      .encode_key_chunk(chunk, row, key_li, ctx, &mut out)
-      .await?
-    {
-      return Ok(None);
-    }
-    Ok(Some(hash_key_bytes(&out)))
-  }
-
-  /// Hashes one row whose join keys are all plain columns.
-  fn hash_of_col_row(
-    &self,
-    chunk: &DataChunk,
-    row: usize,
-    key_li: &[ScalarExpr],
-  ) -> Result<Option<u64>> {
+    let mut hash_li = Vec::with_capacity(chunk.row_len());
     if key_li.is_empty() {
-      return Ok(Some(hash_key_bytes(&[])));
+      let hash = hash_key_bytes(&[]);
+      hash_li.resize(chunk.row_len(), Some(hash));
+      return Ok(hash_li);
     }
-    if let [ScalarExpr::Col(col)] = key_li {
+    if let [key] = key_li {
       let key_ty = self.key_ty_li.first().copied().unwrap_or(SqlType::Unknown);
-      let value = chunk.datum(row, *col).ok_or(Error::RowWidth)?;
-      return Ok(if self.exact_int_hash {
-        canonical_hash_datum_exact(value, key_ty)
-      } else {
-        canonical_hash_datum(value, key_ty)
-      });
+      let mut row_buf: DataRow = vec![OwnedDatum::Null; chunk.col_len()];
+      for row in 0..chunk.row_len() {
+        ctx.tick(row)?;
+        let hash = match key {
+          ScalarExpr::Col(col) => {
+            let value = chunk.datum(row, *col).ok_or(Error::RowWidth)?;
+            if self.exact_int_hash {
+              canonical_hash_datum_exact(value, key_ty)
+            } else {
+              canonical_hash_datum(value, key_ty)
+            }
+          }
+          _ => {
+            chunk.fill_row(row, &mut row_buf);
+            let value = eval_row_async(ctx, |ctx| key.eval_in(&row_buf, ctx)).await?;
+            if self.exact_int_hash {
+              canonical_hash_datum_exact(value.as_datum(), key_ty)
+            } else {
+              canonical_hash_datum(value.as_datum(), key_ty)
+            }
+          }
+        };
+        hash_li.push(hash);
+      }
+      return Ok(hash_li);
     }
     let mut out: SmallVec<[u8; 64]> = SmallVec::new();
     let mut raw: SmallVec<[u8; 64]> = SmallVec::new();
-    for (idx, key) in key_li.iter().enumerate() {
-      let ScalarExpr::Col(col) = key else {
-        return Err(Error::RowWidth);
-      };
-      let key_ty = self.key_ty_li.get(idx).copied().unwrap_or(SqlType::Unknown);
-      raw.clear();
-      let value = chunk.datum(row, *col).ok_or(Error::RowWidth)?;
-      let encoded = if self.exact_int_hash {
-        canonical_encode_datum_into_exact(value, key_ty, &mut raw)
-      } else {
-        canonical_encode_datum_into(value, key_ty, &mut raw)
-      };
-      if encoded.is_none() {
-        return Ok(None);
+    let mut row_buf: DataRow = vec![OwnedDatum::Null; chunk.col_len()];
+    for row in 0..chunk.row_len() {
+      ctx.tick(row)?;
+      out.clear();
+      let mut is_null = false;
+      let mut row_ready = false;
+      for (idx, key) in key_li.iter().enumerate() {
+        let key_ty = self.key_ty_li.get(idx).copied().unwrap_or(SqlType::Unknown);
+        raw.clear();
+        let encoded = match key {
+          ScalarExpr::Col(col) => {
+            let value = chunk.datum(row, *col).ok_or(Error::RowWidth)?;
+            if self.exact_int_hash {
+              canonical_encode_datum_into_exact(value, key_ty, &mut raw)
+            } else {
+              canonical_encode_datum_into(value, key_ty, &mut raw)
+            }
+          }
+          _ => {
+            if !row_ready {
+              chunk.fill_row(row, &mut row_buf);
+              row_ready = true;
+            }
+            let value = eval_row_async(ctx, |ctx| key.eval_in(&row_buf, ctx)).await?;
+            if self.exact_int_hash {
+              canonical_encode_into_exact(&value, key_ty, &mut raw)
+            } else {
+              canonical_encode_into(&value, key_ty, &mut raw)
+            }
+          }
+        };
+        if encoded.is_none() {
+          is_null = true;
+          break;
+        }
+        if key_li.len() > 1 {
+          out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        }
+        out.extend_from_slice(&raw);
       }
-      out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-      out.extend_from_slice(&raw);
+      hash_li.push(if is_null {
+        None
+      } else {
+        Some(hash_key_bytes(&out))
+      });
     }
-    Ok(Some(hash_key_bytes(&out)))
+    Ok(hash_li)
   }
 
   /// Hashes a whole column-keyed batch with reused encode buffers.
@@ -459,56 +564,6 @@ impl<B: KvClient> HashJoinExec<B> {
     Ok(Some(hash_key_bytes(&out)))
   }
 
-  /// Encodes one join key from the column lanes into `out`.
-  async fn encode_key_chunk<D: SqlDialect, P: SysViewHostSpi>(
-    &self,
-    chunk: &DataChunk,
-    row: usize,
-    key_li: &[ScalarExpr],
-    ctx: &mut ExecContext<D, P, B>,
-    out: &mut SmallVec<[u8; 64]>,
-  ) -> Result<bool> {
-    let mut raw: SmallVec<[u8; 64]> = SmallVec::new();
-    let mut row_buf: Option<DataRow> = None;
-    for (idx, key) in key_li.iter().enumerate() {
-      let key_ty = self.key_ty_li.get(idx).copied().unwrap_or(SqlType::Unknown);
-      raw.clear();
-      match key {
-        ScalarExpr::Col(col) => {
-          let value = chunk.datum(row, *col).ok_or(Error::RowWidth)?;
-          let encoded = if self.exact_int_hash {
-            canonical_encode_datum_into_exact(value, key_ty, &mut raw)
-          } else {
-            canonical_encode_datum_into(value, key_ty, &mut raw)
-          };
-          if encoded.is_none() {
-            return Ok(false);
-          }
-        }
-        _ => {
-          if row_buf.is_none() {
-            row_buf = Some(owned_row(chunk, row)?);
-          }
-          let row = row_buf.as_ref().ok_or(Error::RowWidth)?;
-          let value = eval_row_async(ctx, |ctx| key.eval_in(row, ctx)).await?;
-          let encoded = if self.exact_int_hash {
-            canonical_encode_into_exact(&value, key_ty, &mut raw)
-          } else {
-            canonical_encode_into(&value, key_ty, &mut raw)
-          };
-          if encoded.is_none() {
-            return Ok(false);
-          }
-        }
-      }
-      if key_li.len() > 1 {
-        out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-      }
-      out.extend_from_slice(&raw);
-    }
-    Ok(true)
-  }
-
   /// Hashes the join key of one materialized row.
   async fn hash_of<D: SqlDialect, P: SysViewHostSpi>(
     &self,
@@ -518,6 +573,18 @@ impl<B: KvClient> HashJoinExec<B> {
   ) -> Result<Option<u64>> {
     if key_li_is_col(key_li) {
       return self.hash_of_col_slice(row, key_li);
+    }
+    if let [key] = key_li {
+      let value = eval_row_async(ctx, |ctx| key.eval_in(row, ctx)).await?;
+      if value.is_null() {
+        return Ok(None);
+      }
+      let key_ty = self.key_ty_li.first().copied().unwrap_or(SqlType::Unknown);
+      return Ok(if self.exact_int_hash {
+        canonical_hash_datum_exact(value.as_datum(), key_ty)
+      } else {
+        canonical_hash_datum(value.as_datum(), key_ty)
+      });
     }
     let mut out: SmallVec<[u8; 64]> = SmallVec::new();
     let mut raw: SmallVec<[u8; 64]> = SmallVec::new();

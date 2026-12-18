@@ -40,6 +40,17 @@ pub struct HashJoinExec<B: KvClient = TiKvClient> {
   kind: JoinKind,
   build_width: usize,
   probe_width: usize,
+  /// Original build columns kept in memory, in stored lane order.
+  build_keep_col_li: Vec<usize>,
+  /// Maps one original build column to its stored lane, or `None` when the
+  /// join output no longer needs its value.
+  build_col_map: Vec<Option<usize>>,
+  /// Schema of the projected build chunks.
+  build_proj_ty: Vec<SqlType>,
+  /// Build columns demanded by the parent operator.
+  build_out_col_li: Option<Vec<usize>>,
+  /// Whether the build projection was computed.
+  build_proj_ready: bool,
   key_ty_li: Vec<SqlType>,
   residual: Option<Box<Predicate>>,
   collation_is_binary: bool,

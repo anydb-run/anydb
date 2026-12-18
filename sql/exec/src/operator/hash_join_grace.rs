@@ -18,7 +18,8 @@ impl<B: KvClient> HashJoinExec<B> {
     let budget = self.work_mem.max(1);
     let mut fits = part != GRACE_NULL_PART && build_spill.part_byte(part) <= budget;
     let min_row_byte = self
-      .build_width
+      .build_keep_col_li
+      .len()
       .saturating_mul(size_of::<OwnedDatum>())
       .saturating_add(24);
     if fits && build_spill.part_row_cnt(part).saturating_mul(min_row_byte) > budget {
@@ -43,7 +44,7 @@ impl<B: KvClient> HashJoinExec<B> {
     self.grace_state.grace_out_li.clear();
     self.grace_state.grace_out_cursor = 0;
     if fits {
-      let schema = self.build.schema().to_vec();
+      let schema = self.build_proj_ty.clone();
       let mut reader_li = build_spill.part_reader_li(part, &schema, None, ctx).await?;
       let mut decompressed_byte = 0usize;
       for reader in &mut reader_li {
@@ -139,7 +140,7 @@ impl<B: KvClient> HashJoinExec<B> {
         !self.anti_probe_excluded_spilled(probe_row, ctx).await?
       };
       match self.kind {
-        JoinKind::Left | JoinKind::Full => out.push(self.join_row(probe_row, None)),
+        JoinKind::Left | JoinKind::Full => out.push(self.join_row(probe_row, None)?),
         JoinKind::Anti => out.push(probe_row.to_vec()),
         JoinKind::AntiNullAware if null_ok => out.push(probe_row.to_vec()),
         _ => {}
@@ -160,7 +161,7 @@ impl<B: KvClient> HashJoinExec<B> {
         if !self.key_eq(probe_row, build_row, ctx).await? {
           continue;
         }
-        let row = self.join_row(probe_row, Some(build_row));
+        let row = self.join_row(probe_row, Some(build_row))?;
         // `eval_row_async` matches the non-grace path: a residual that
         // triggers `SequenceRefill` or `AdvisoryLockWait` refills the token
         // or waits and replays instead of surfacing the wait as an error.
@@ -191,7 +192,7 @@ impl<B: KvClient> HashJoinExec<B> {
         }
       }
       JoinKind::Left | JoinKind::Full if !found => {
-        out.push(self.join_row(probe_row, None));
+        out.push(self.join_row(probe_row, None)?);
       }
       _ => {}
     }
@@ -253,7 +254,7 @@ impl<B: KvClient> HashJoinExec<B> {
             }
             if let Some(build_row) = self.grace_state.grace_build_row_li.get(index) {
               let mut row = vec![OwnedDatum::Null; self.probe_width];
-              row.extend(build_row.iter().cloned());
+              self.extend_build_row(&mut row, build_row)?;
               out.push(row);
             }
           }
@@ -346,7 +347,7 @@ impl<B: KvClient> HashJoinExec<B> {
         if !self.key_eq(probe_row, build_row, ctx).await? {
           None
         } else {
-          let joined = self.join_row(probe_row, Some(build_row));
+          let joined = self.join_row(probe_row, Some(build_row))?;
           let keep = match &self.residual {
             // Same replay semantics as the resident path above.
             Some(residual) => eval_row_async(ctx, |ctx| residual.matches_in(&joined, ctx)).await?,
@@ -414,7 +415,7 @@ impl<B: KvClient> HashJoinExec<B> {
     self.grace_state.grace_build_reader_li.clear();
     self.grace_state.grace_build_reader_cursor = 0;
     let part = self.grace_state.grace_active_part;
-    let schema = self.build.schema().to_vec();
+    let schema = self.build_proj_ty.clone();
     if let Some(manager) = self.grace_state.grace_build.as_mut() {
       self.grace_state.grace_build_reader_li =
         manager.part_reader_li(part, &schema, None, ctx).await?;
@@ -489,10 +490,8 @@ impl<B: KvClient> HashJoinExec<B> {
           }
         }
         JoinKind::Left | JoinKind::Full if !hit => {
-          self
-            .grace_state
-            .grace_out_li
-            .push(self.join_row(&probe_row, None));
+          let row = self.join_row(&probe_row, None)?;
+          self.grace_state.grace_out_li.push(row);
         }
         _ => {}
       }
@@ -525,7 +524,7 @@ impl<B: KvClient> HashJoinExec<B> {
         continue;
       }
       let mut row = vec![OwnedDatum::Null; self.probe_width];
-      row.extend(build_row);
+      self.extend_build_row(&mut row, &build_row)?;
       self.grace_state.grace_out_li.push(row);
       if self.grace_state.grace_out_li.len() >= DEFAULT_CHUNK_ROW_CNT {
         let Some(chunk) = self.grace_take_out()? else {
@@ -610,7 +609,7 @@ impl<B: KvClient> HashJoinExec<B> {
     probe_row: &[OwnedDatum],
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<bool> {
-    let schema = self.build.schema().to_vec();
+    let schema = self.build_proj_ty.clone();
     let mut scan_step = 0usize;
     for part in 0..=GRACE_NULL_PART {
       let mut reader_li = build_spill.part_reader_li(part, &schema, None, ctx).await?;
