@@ -182,6 +182,34 @@ impl InvalidationKey {
       | Self::Advisory => None,
     }
   }
+
+  /// Stable identity used to deduplicate a deferred invalidation mark.
+  ///
+  /// Every auto-id allocation advances the watermark, but all updates of one
+  /// auto-id object invalidate the same cached entry. Ignoring the watermark
+  /// here lets repeated updates merge while the retained message keeps the
+  /// newest watermark for delivery.
+  #[inline]
+  pub(crate) const fn dirty_identity(self) -> Self {
+    match self {
+      Self::AutoId {
+        org_id,
+        db_id,
+        kind,
+        object_id,
+        sub_id,
+        ..
+      } => Self::AutoId {
+        org_id,
+        db_id,
+        kind,
+        object_id,
+        sub_id,
+        watermark: None,
+      },
+      other => other,
+    }
+  }
 }
 
 /// Payload routed to one subscribed core.

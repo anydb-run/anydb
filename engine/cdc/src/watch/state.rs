@@ -36,11 +36,19 @@ impl DirtyMeta {
       self.collapse_all(resolved_ts);
       return;
     }
-    if let Some((_, pending_ts)) = self
+    let identity = key.dirty_identity();
+    if let Some((pending, pending_ts)) = self
       .entry_li
       .iter_mut()
-      .find(|(pending, _)| *pending == key)
+      .find(|(pending, _)| pending.dirty_identity() == identity)
     {
+      // Keep the newest concrete message while coalescing by stable identity.
+      if let InvalidationKey::AutoId {
+        watermark: Some(_), ..
+      } = key
+      {
+        *pending = key;
+      }
       *pending_ts = (*pending_ts).max(resolved_ts);
       return;
     }
@@ -85,8 +93,12 @@ impl DirtyMeta {
 
   /// Fail publication before dropping a distinct organization revocation.
   pub(super) fn full_for(&self, key: InvalidationKey) -> bool {
+    let identity = key.dirty_identity();
     self.entry_li.len() >= DIRTY_META_CAP
-      && !self.entry_li.iter().any(|(pending, _)| *pending == key)
+      && !self
+        .entry_li
+        .iter()
+        .any(|(pending, _)| pending.dirty_identity() == identity)
       && self
         .entry_li
         .iter()
@@ -256,5 +268,68 @@ impl WatchState {
     }
     self.sub_slot_li.push(Some(sub));
     self.sub_slot_li.len() - 1
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::DirtyMeta;
+  use crate::watch::InvalidationKey;
+  use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, Tso};
+
+  fn autoid(object_id: u64, watermark: i64) -> InvalidationKey {
+    InvalidationKey::AutoId {
+      org_id: OrgId::new(7),
+      db_id: DatabaseId::new(1),
+      kind: 1,
+      object_id,
+      sub_id: 0,
+      watermark: Some(watermark),
+    }
+  }
+
+  fn table() -> InvalidationKey {
+    InvalidationKey::Table {
+      org_id: OrgId::new(7),
+      db_id: DatabaseId::new(1),
+      schema_id: SchemaId::new(2),
+      table_id: TableId::new(3),
+      new_epoch: 9,
+    }
+  }
+
+  #[test]
+  fn r9k13d_autoid_watermarks_coalesce_into_one_mark() {
+    let mut dirty = DirtyMeta::default();
+    for watermark in 1..=1000_i64 {
+      dirty.merge(autoid(1, watermark), Tso::new(watermark.cast_unsigned()));
+    }
+    assert_eq!(dirty.entry_li.len(), 1);
+    assert_eq!(dirty.entry_li[0].0, autoid(1, 1000));
+    assert_eq!(dirty.entry_li[0].1, Tso::new(1000));
+    assert!(
+      !dirty
+        .entry_li
+        .iter()
+        .any(|(key, _)| *key == InvalidationKey::All)
+    );
+  }
+
+  #[test]
+  fn r9k13d_distinct_objects_and_tables_stay_separate() {
+    let mut dirty = DirtyMeta::default();
+    dirty.merge(autoid(1, 10), Tso::new(10));
+    dirty.merge(autoid(1, 15), Tso::new(12));
+    dirty.merge(autoid(2, 20), Tso::new(20));
+    dirty.merge(table(), Tso::new(30));
+    assert_eq!(dirty.entry_li.len(), 3);
+    assert_eq!(
+      dirty.entry_li.iter().copied().collect::<Vec<_>>(),
+      vec![
+        (autoid(1, 15), Tso::new(12)),
+        (autoid(2, 20), Tso::new(20)),
+        (table(), Tso::new(30)),
+      ]
+    );
   }
 }
