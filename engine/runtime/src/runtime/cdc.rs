@@ -340,12 +340,22 @@ pub(crate) fn push_change_invalidation_li(change: &CdcChange, out_li: &mut Vec<I
     return;
   }
   if let Some(msg) = OrgStream::invalidation(key, change.commit_ts) {
-    // A resume in the same batch must not coalesce away a revocation.
+    // A resume in the same batch must not coalesce away a revocation, so each
+    // revoked engine projects to its own distinct key.
     if let Some(org_id) = parse_org_key(key)
       && is_org_meta_row_key(key)
-      && OrgMetaRow::revokes(key, change.value.as_deref(), org_id, EngineKind::Pg)
     {
-      out_li.push(InvalidationKey::OrgRevoked { org_id });
+      let raw = change.value.as_deref();
+      let mut revoked = false;
+      for engine in EngineKind::ALL {
+        if OrgMetaRow::revokes(key, raw, org_id, engine) {
+          out_li.push(InvalidationKey::OrgRevoked { org_id, engine });
+          revoked = true;
+        }
+      }
+      if !revoked {
+        out_li.push(org_key(msg));
+      }
     } else {
       out_li.push(org_key(msg));
     }

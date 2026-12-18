@@ -2,7 +2,7 @@
 
 use core::slice::from_ref;
 
-use anydb_base::{DatabaseId, OrgId, Tso, UserId};
+use anydb_base::{DatabaseId, EngineKind, OrgId, Tso, UserId};
 use anydb_cdc::{CdcChange, InvalidationKey};
 use anydb_org::{grant_key, grant_rev_key, org_key, user_key, user_name_key};
 use anydb_runtime::runtime::coalesce_batch_invalidation_li;
@@ -56,10 +56,12 @@ fn missing_org_meta_row_projects_org_revoked() {
     from_ref(&CdcChange::delete(org_key(org), Tso::ZERO, ts)),
     &mut out,
   );
-  assert_eq!(out.len(), 1);
-  assert!(
-    matches!(out[0].0, InvalidationKey::OrgRevoked { org_id } if org_id == org),
-    "a deleted primary org row must revoke the org: {:?}",
-    out[0].0
+  let expected_li: Vec<(InvalidationKey, Tso)> = EngineKind::ALL
+    .into_iter()
+    .map(|engine| (InvalidationKey::OrgRevoked { org_id: org, engine }, ts))
+    .collect();
+  assert_eq!(
+    out, expected_li,
+    "a deleted primary org row must revoke every engine"
   );
 }

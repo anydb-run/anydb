@@ -8,7 +8,7 @@ use core::{
 };
 use std::{error, io, thread_local};
 
-use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, Tso};
+use anydb_base::{DatabaseId, EngineKind, OrgId, SchemaId, TableId, Tso};
 use anydb_cdc::{
   ChangeWatcher, DEFAULT_PENDING_CAP, Error, InvalidationKey, WatchEvent, WatchKind, WatchScope,
   WatchSourceEvent, WatchWorker,
@@ -801,6 +801,7 @@ fn global_fence_preserves_the_latest_revocation_per_organization() -> TestResult
     .ok_or("worker")?;
   let revoke = InvalidationKey::OrgRevoked {
     org_id: OrgId::new(7),
+    engine: EngineKind::Valkey,
   };
   for (key, ts) in [
     (InvalidationKey::All, 1),
