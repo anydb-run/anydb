@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 
 use anydb_kv::CoprValue;
 use anydb_kv_proto::tipb;
-use anydb_tuple::{decode_comparable_f64, decode_i64};
+use anydb_tuple::{VectorFloat32Ref, decode_comparable_f64, decode_i64};
 
 use super::CoprRow;
 
@@ -104,12 +104,12 @@ pub(super) fn eval_expression(expr: &tipb::Expr, row: &CoprRow) -> CoprValue {
     });
   }
   if tp == ExprType::TiDbvectorFloat32 as i32 {
-    return CoprValue::Vector(decode_vector(&expr.val));
+    return decode_vector(&expr.val).map_or(CoprValue::Null, CoprValue::Vector);
   }
   if tp == ExprType::String as i32 || tp == ExprType::Bytes as i32 {
     if let Some(field) = expr.field_type.as_ref() {
       if field.array {
-        return CoprValue::Vector(decode_vector(&expr.val));
+        return decode_vector(&expr.val).map_or(CoprValue::Null, CoprValue::Vector);
       }
       // A `BLOB`/`bytea` literal is binary; decoding it as text would corrupt
       // non-UTF-8 bytes.
@@ -276,20 +276,22 @@ fn vector_negative_ip(left: &[f32], right: &[f32]) -> Option<f64> {
   )
 }
 
-/// Decodes one `u32_le(dim) || f32_le[]` vector literal.
-fn decode_vector(raw: &[u8]) -> Vec<f32> {
-  let dim = raw
-    .get(..4)
-    .and_then(|cell| cell.try_into().ok())
-    .map_or(0, u32::from_le_bytes) as usize;
-  let body = raw.get(4..).unwrap_or(&[]);
-  body
-    .as_chunks::<4>()
-    .0
-    .iter()
-    .take(dim)
-    .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-    .collect()
+/// Decodes one complete `VectorFloat32` wire literal.
+fn decode_vector(raw: &[u8]) -> Option<Vec<f32>> {
+  let mut cursor = raw;
+  let vector = VectorFloat32Ref::decode(&mut cursor).ok()?;
+  if !cursor.is_empty() {
+    return None;
+  }
+  Some(
+    vector
+      .as_raw()
+      .as_chunks::<4>()
+      .0
+      .iter()
+      .map(|chunk| f32::from_le_bytes(*chunk))
+      .collect(),
+  )
 }
 
 /// Reads one TiKV comparable signed integer.

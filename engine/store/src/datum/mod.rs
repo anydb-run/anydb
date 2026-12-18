@@ -22,8 +22,9 @@ use anydb_base::{ColId, OwnedDatum, SqlArray, SqlDecimal, SqlType};
 use anydb_catalog::ColumnMeta;
 use anydb_tuple::{
   Error as AnyDbTupleError, RowChecksumSpec, RowColumn, RowFieldLen, RowV2, TupleBuf,
-  decode_comparable_f64, decode_v2_i64, decode_v2_u64, encode_decimal_value, encode_row_layout,
-  encode_row_with_checksum_stream, encode_v2_i64, encode_v2_u64, encode_value_f64,
+  VectorFloat32, VectorFloat32Ref, decode_comparable_f64, decode_v2_i64, decode_v2_u64,
+  encode_decimal_value, encode_row_layout, encode_row_with_checksum_stream, encode_v2_i64,
+  encode_v2_u64, encode_value_f64,
 };
 pub use decode::{
   DecodedRowXmin, DecodedValueXmin, PreparedRow, RowDecodeCtx, decode_row, decode_row_projected,
@@ -89,12 +90,7 @@ pub fn encode_v2_col(value: &OwnedDatum, out: &mut Vec<u8>) -> Result<()> {
       out.extend_from_slice(&value.micro.to_be_bytes());
     }
     OwnedDatum::Vector(value) => {
-      let dim = u32::try_from(value.len())
-        .map_err(|_| Error::Unsupported("vector dimension is too large"))?;
-      out.extend_from_slice(&dim.to_le_bytes());
-      for element in value {
-        out.extend_from_slice(&element.to_le_bytes());
-      }
+      VectorFloat32::from_f32(value)?.encode(out);
     }
     OwnedDatum::Jsonb(value) => out.extend_from_slice(value.as_bytes()),
     OwnedDatum::Inet(value) => {
@@ -148,20 +144,19 @@ pub fn decode_v2_col(raw: &[u8], pg_type: SqlType) -> Result<OwnedDatum> {
     }
     SqlType::Time => OwnedDatum::Time(decode_v2_i64(raw)?),
     SqlType::Vector => {
-      let dim = raw
-        .get(..4)
-        .and_then(|chunk| <[u8; 4]>::try_from(chunk).ok())
-        .map(u32::from_le_bytes)
-        .ok_or(Error::CorruptRow("vector dimension"))? as usize;
-      let data = raw.get(4..).ok_or(Error::CorruptRow("vector payload"))?;
-      if data.len() != dim.saturating_mul(4) {
-        return Err(Error::CorruptRow("vector length mismatch"));
+      let mut cursor = raw;
+      let vector = VectorFloat32Ref::decode(&mut cursor)?;
+      if !cursor.is_empty() {
+        return Err(Error::CorruptRow("vector trailing bytes"));
       }
-      let mut out = Vec::with_capacity(dim);
-      for chunk in data.as_chunks::<4>().0 {
-        out.push(f32::from_le_bytes(*chunk));
-      }
-      OwnedDatum::Vector(out)
+      let value_li = vector
+        .as_raw()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| f32::from_le_bytes(*chunk))
+        .collect();
+      OwnedDatum::Vector(value_li)
     }
     SqlType::Int128 => {
       let chunk: [u8; 16] = raw

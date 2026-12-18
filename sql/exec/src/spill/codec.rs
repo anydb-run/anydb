@@ -1,3 +1,6 @@
+use anydb_base::Error as BaseError;
+use anydb_tuple::{Error as TupleError, VectorFloat32, VectorFloat32Ref};
+
 /// Encodes a row range of one columnar chunk without transposing it.
 pub fn encode_chunk_range(
   col_ty: &[SqlType],
@@ -166,12 +169,9 @@ fn encode_value(value: Datum<'_>, out: &mut Vec<u8>) -> Result<()> {
     }
     Datum::Vector(v) => {
       out.push(TAG_VECTOR);
-      let dim =
-        u32::try_from(v.len()).map_err(|_| Error::CorruptSpill("vector length overflow"))?;
-      out.extend_from_slice(&dim.to_le_bytes());
-      for element in v {
-        out.extend_from_slice(&element.to_bits().to_le_bytes());
-      }
+      VectorFloat32::from_f32(v)
+        .map_err(|error| Error::from(BaseError::from(error)))?
+        .encode(out);
     }
     Datum::Oid(v) => {
       out.push(TAG_OID);
@@ -291,20 +291,22 @@ fn decode_value(raw: &[u8], offset: usize) -> Result<(OwnedDatum, usize)> {
       )
     }
     TAG_VECTOR => {
-      let dim = read_u32(raw, body)? as usize;
-      let start = body.checked_add(4).ok_or(Error::CorruptSpill("vector"))?;
-      let max_elem = raw.len().saturating_sub(start) / 4;
-      let mut value = Vec::with_capacity(dim.min(max_elem));
-      let mut cursor = start;
-      for _ in 0..dim {
-        value.push(f32::from_bits(read_u32(raw, cursor)?));
-        cursor = cursor.checked_add(4).ok_or(Error::CorruptSpill("vector"))?;
-      }
-      let used = dim
-        .checked_mul(4)
-        .and_then(|byte| byte.checked_add(4))
-        .ok_or(Error::CorruptSpill("vector"))?;
-      (OwnedDatum::Vector(value), used)
+      let rest = raw.get(body..).ok_or(Error::CorruptSpill("vector"))?;
+      let mut cursor = rest;
+      let vector = VectorFloat32Ref::decode(&mut cursor).map_err(|error| match error {
+        TupleError::VectorNotFinite(_) => {
+          Error::CorruptSpill("vector element is not finite")
+        }
+        _ => Error::CorruptSpill("malformed vector payload"),
+      })?;
+      let value = vector
+        .as_raw()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| f32::from_le_bytes(*chunk))
+        .collect();
+      (OwnedDatum::Vector(value), rest.len() - cursor.len())
     }
     TAG_OID => (OwnedDatum::Oid(read_u32(raw, body)?), 4),
     TAG_JSONB => {
