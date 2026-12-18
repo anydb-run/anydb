@@ -68,6 +68,13 @@ struct PageReq {
   limit: u32,
 }
 
+/// Snapshot timestamp and conflict-merge mode of one import pass.
+#[derive(Clone, Copy)]
+struct ImportMode {
+  ts: u64,
+  reconcile: bool,
+}
+
 /// Entries and progress of one scanned main-table page.
 #[derive(Default)]
 struct PageResult {
@@ -182,11 +189,13 @@ impl<B: KvClient> DdlExecutor<B> {
           match self
             .import_entries(
               &ctx,
-              read_ts,
               stream,
               DdlCall { budget, abort },
               lease,
-              reconcile,
+              ImportMode {
+                ts: read_ts,
+                reconcile,
+              },
             )
             .await
           {
@@ -365,11 +374,10 @@ impl<B: KvClient> DdlExecutor<B> {
   async fn import_entries(
     &self,
     ctx: &BackfillCtx<'_>,
-    ts: u64,
     mut stream: SortedEntryStream,
     call: DdlCall<'_>,
     lease: &TableLease<'_, B>,
-    reconcile: bool,
+    mode: ImportMode,
   ) -> Result<()> {
     let DdlCall { budget, abort } = call;
     let mut chunk = Vec::new();
@@ -393,7 +401,7 @@ impl<B: KvClient> DdlExecutor<B> {
           || chunk_byte.saturating_add(entry_byte) >= IMPORT_BYTE_CNT)
       {
         self
-          .write_chunk(ctx, ts, take(&mut chunk), call, lease, reconcile)
+          .write_chunk(ctx, take(&mut chunk), call, lease, mode)
           .await?;
         chunk_byte = 0;
         maybe_yield().await;
@@ -402,9 +410,7 @@ impl<B: KvClient> DdlExecutor<B> {
       chunk.push(KvMutation::put(key, value));
     }
     if !chunk.is_empty() {
-      self
-        .write_chunk(ctx, ts, chunk, call, lease, reconcile)
-        .await?;
+      self.write_chunk(ctx, chunk, call, lease, mode).await?;
     }
     Ok(())
   }
@@ -414,11 +420,10 @@ impl<B: KvClient> DdlExecutor<B> {
   async fn write_chunk(
     &self,
     ctx: &BackfillCtx<'_>,
-    ts: u64,
     chunk: Vec<KvMutation>,
     call: DdlCall<'_>,
     lease: &TableLease<'_, B>,
-    reconcile: bool,
+    mode: ImportMode,
   ) -> Result<()> {
     if chunk.is_empty() {
       return Ok(());
@@ -428,12 +433,12 @@ impl<B: KvClient> DdlExecutor<B> {
     // A conflict merge validates the entry against the current main-table row
     // at a fresh snapshot, so a stale snapshot entry is dropped instead of
     // overwriting a concurrent update or delete.
-    let write_ts = if reconcile {
+    let write_ts = if mode.reconcile {
       self.backend().tso().await?
     } else {
-      ts
+      mode.ts
     };
-    let write_li = if reconcile {
+    let write_li = if mode.reconcile {
       let kept = self.reconcile_chunk(ctx, write_ts, chunk, budget).await?;
       if kept.is_empty() {
         return Ok(());
