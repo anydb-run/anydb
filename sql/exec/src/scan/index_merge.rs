@@ -125,11 +125,7 @@ impl<B: KvClient> IndexMergeExec<B> {
   ///
   /// An empty `range_li` is a pruned branch and adds no scan; an unbounded
   /// full-index scan must carry an explicit range such as `KeyRange::all()`.
-  pub fn with_branch_index(
-    mut self,
-    index: IndexMeta,
-    range_li: Vec<KeyPair>,
-  ) -> Result<Self> {
+  pub fn with_branch_index(mut self, index: IndexMeta, range_li: Vec<KeyPair>) -> Result<Self> {
     if range_li.is_empty() {
       return Ok(self);
     }
@@ -154,12 +150,10 @@ impl<B: KvClient> IndexMergeExec<B> {
       expr,
     )?
     .with_handle_kind(meta.handle_kind());
-    self
-      .branch_li
-      .push(IndexMergeBranchExec::Secondary {
-        spec: Box::new(spec),
-        range_li,
-      });
+    self.branch_li.push(IndexMergeBranchExec::Secondary {
+      spec: Box::new(spec),
+      range_li,
+    });
     Ok(self)
   }
 

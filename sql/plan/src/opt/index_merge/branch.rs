@@ -131,10 +131,7 @@ pub(super) fn try_plan_or_expr(ctx: &OrPlanCtx<'_>, or_expr: ExprId) -> Option<I
   })
 }
 
-fn build_secondary_branch(
-  req: &BranchBuildReq<'_>,
-  index: &IndexMeta,
-) -> Option<BranchBuild> {
+fn build_secondary_branch(req: &BranchBuildReq<'_>, index: &IndexMeta) -> Option<BranchBuild> {
   let BranchBuildReq {
     plan,
     meta,

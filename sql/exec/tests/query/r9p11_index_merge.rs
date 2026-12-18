@@ -18,8 +18,8 @@ use anydb_expr::{BinaryOp, ExprNode};
 use anydb_index::{Handle, IndexKeyBuf, encode_key_col_into};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_plan::{
-  ExprTy, IndexMergeBranch, IndexMergePlan, OutputCol, PlanId, PlanIr, PlanNode, PlanRef,
-  ScanNode, StatsCatalog, TableSnapshot,
+  ExprTy, IndexMergeBranch, IndexMergePlan, OutputCol, PlanId, PlanIr, PlanNode, PlanRef, ScanNode,
+  StatsCatalog, TableSnapshot,
   opt::{ByteHistogram, ColumnStat, OptimizerPipeline, TableStat},
 };
 use anydb_sql_dialect::{NoSysView, PgDialect};
@@ -225,9 +225,9 @@ impl LeafBuilder<MockTiKvClient> for StoreLeaf {
       .collect();
     let store = TableStore::new(self.meta.clone(), ColId::new(1))?;
     let exec = TableScanExec::new(store, Rc::clone(&self.txn), projection, out_ty);
-    Ok(Some(Box::new(PhysExec::Scan(Box::new(
-      ScanExec::Table(exec),
-    )))))
+    Ok(Some(Box::new(PhysExec::Scan(Box::new(ScanExec::Table(
+      exec,
+    ))))))
   }
 }
 
@@ -329,10 +329,7 @@ async fn collect_rows(
   Ok(out)
 }
 
-async fn seed_rows(
-  store: &TableStore,
-  txn: &mut SqlTxn<MockTiKvClient>,
-) -> TestResult {
+async fn seed_rows(store: &TableStore, txn: &mut SqlTxn<MockTiKvClient>) -> TestResult {
   for (id, a, b, tag) in [
     (1_i64, 1_i64, 10_i64, "pk_hit"),
     (2, 100, 2, "a_hi"),

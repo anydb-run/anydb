@@ -66,12 +66,7 @@ fn stats_with_rows(table_id: TableId, row_cnt: u64, ndv: u64) -> StatsCatalog {
     table_id,
     TableStat {
       row_cnt,
-      col_li: vec![
-        col_stat(1.0),
-        col_stat(0.0),
-        col_stat(0.0),
-        col_stat(0.0),
-      ],
+      col_li: vec![col_stat(1.0), col_stat(0.0), col_stat(0.0), col_stat(0.0)],
     },
   );
   stats
@@ -127,7 +122,11 @@ fn build_range_or_plan(
     SqlType::Bool,
   )?;
 
-  let or_pred = expr(&mut plan, ExprNode::Or(contradiction, eq_pred), SqlType::Bool)?;
+  let or_pred = expr(
+    &mut plan,
+    ExprNode::Or(contradiction, eq_pred),
+    SqlType::Bool,
+  )?;
   let scan_id = plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: table.meta.table_id,
     schema_sig: 1,
@@ -155,7 +154,10 @@ fn assert_single_non_full_range(branch: &IndexMergeBranch, expected_index: Optio
   assert_eq!(branch.index_id, expected_index);
   assert_eq!(branch.range_li.len(), 1);
   let range = &branch.range_li[0];
-  assert!(!range.is_empty(), "pruned branch must not carry an empty range");
+  assert!(
+    !range.is_empty(),
+    "pruned branch must not carry an empty range"
+  );
   assert!(
     !matches!(
       (&range.begin, &range.end),
