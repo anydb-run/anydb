@@ -136,18 +136,15 @@ fn datum_value(datum: &KeyDatum<'_>, field: Option<&FieldType>) -> KvResult<Copr
       // JSON travels as binary bytes like a blob, so a UTF-8 conversion would
       // corrupt it before the target type decodes it.
       Some(TP_BLOB | TP_JSON) => Ok(CoprValue::Bytea(LocalHipByt::from(&value[..]))),
-      Some(TP_VECTOR_FLOAT32) => decode_vector_raw(value).map(CoprValue::Vector),
+      Some(TP_VECTOR_FLOAT32) => decode_vector(
+        value,
+        "malformed vector datum",
+        "trailing bytes in vector datum",
+      )
+      .map(CoprValue::Vector),
       _ => text_value(value),
     },
-    KeyDatum::Vector(vector) => Ok(CoprValue::Vector(
-      vector
-        .as_raw()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-        .collect(),
-    )),
+    KeyDatum::Vector(vector) => Ok(CoprValue::Vector(vector_element_li(*vector))),
     KeyDatum::Decimal(value) => decode_numeric(value)
       .map(CoprValue::Decimal)
       .map_err(|_| KvError::Coprocessor("invalid decimal datum")),
@@ -385,54 +382,39 @@ fn decode_variable_cell(field: &FieldType, raw: &[u8]) -> KvResult<CoprValue> {
     TP_BLOB => Ok(CoprValue::Bytea(LocalHipByt::from(raw))),
     // TiDB stores JSON in its own binary representation, not UTF-8 text.
     TP_JSON => Ok(CoprValue::Bytea(LocalHipByt::from(raw))),
-    TP_VECTOR_FLOAT32 => {
-      let mut slice = raw;
-      let vector = VectorFloat32Ref::decode(&mut slice)
-        .map_err(|_| KvError::Coprocessor("malformed vector chunk cell"))?;
-      if !slice.is_empty() {
-        return Err(KvError::Coprocessor("trailing bytes in vector chunk cell"));
-      }
-      Ok(CoprValue::Vector(
-        vector
-          .as_raw()
-          .as_chunks::<4>()
-          .0
-          .iter()
-          .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-          .collect(),
-      ))
-    }
+    TP_VECTOR_FLOAT32 => decode_vector(
+      raw,
+      "malformed vector chunk cell",
+      "trailing bytes in vector chunk cell",
+    )
+    .map(CoprValue::Vector),
     _ => text_value(raw),
   }
 }
 
 /// Decodes one `u32_le(dim) || f32_le[]` vector payload.
-fn decode_vector_raw(raw: &[u8]) -> KvResult<Vec<f32>> {
-  let dim_raw = raw
-    .get(..4)
-    .ok_or(KvError::Coprocessor("truncated vector datum"))?;
-  let dim_cell: [u8; 4] = dim_raw
-    .try_into()
-    .map_err(|_| KvError::Coprocessor("truncated vector dimension"))?;
-  let dim = usize::try_from(u32::from_le_bytes(dim_cell))
-    .map_err(|_| KvError::Coprocessor("vector dimension overflow"))?;
-  let expected = dim
-    .checked_mul(4)
-    .ok_or(KvError::Coprocessor("vector payload length overflow"))?;
-  let payload = raw
-    .get(4..)
-    .ok_or(KvError::Coprocessor("truncated vector datum"))?;
-  if payload.len() != expected {
-    return Err(KvError::Coprocessor("vector payload length mismatch"));
+fn decode_vector(
+  raw: &[u8],
+  malformed: &'static str,
+  trailing: &'static str,
+) -> KvResult<Vec<f32>> {
+  let mut slice = raw;
+  let vector = VectorFloat32Ref::decode(&mut slice).map_err(|_| KvError::Coprocessor(malformed))?;
+  if !slice.is_empty() {
+    return Err(KvError::Coprocessor(trailing));
   }
-  Ok(
-    payload
-      .as_chunks::<4>()
-      .0
-      .iter()
-      .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-      .collect(),
-  )
+  Ok(vector_element_li(vector))
+}
+
+/// Converts a validated vector payload into native elements.
+fn vector_element_li(vector: VectorFloat32Ref<'_>) -> Vec<f32> {
+  vector
+    .as_raw()
+    .as_chunks::<FIXED_CELL_LEN_4>()
+    .0
+    .iter()
+    .map(|chunk| f32::from_le_bytes(*chunk))
+    .collect()
 }
 
 /// Reads one little-endian `u32`.

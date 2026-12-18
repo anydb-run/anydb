@@ -1,7 +1,7 @@
 //! Malformed coprocessor responses must be rejected instead of decoded as
 //! empty or lossy values.
 
-use std::error;
+use std::{borrow::Cow, error};
 
 use anydb_base::SqlType;
 use anydb_kv::{CoprBatch, KvError, decode_select, field_type};
@@ -96,6 +96,34 @@ fn valid_default_row_still_decodes_after_strictness() -> TestResult {
   let mut out = CoprBatch::default();
   decode_select(&mut out, &encode_response(&resp), &[text_field()])?;
   assert_eq!(out.row_cnt(), 1);
+  Ok(())
+}
+
+#[test]
+fn non_finite_default_vector_datum_is_rejected() -> TestResult {
+  for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&1_u32.to_le_bytes());
+    raw.extend_from_slice(&bad.to_le_bytes());
+    let mut row_data = Vec::new();
+    encode_value(&KeyDatum::Bytea(Cow::Owned(raw)), &mut row_data)?;
+    let resp = SelectResponse {
+      encode_type: EncodeType::TypeDefault as i32,
+      chunk_li: vec![Chunk {
+        row_data,
+        ..Chunk::default()
+      }],
+      ..SelectResponse::default()
+    };
+    let mut out = CoprBatch::default();
+    let err = decode_select(
+      &mut out,
+      &encode_response(&resp),
+      &[field_type(SqlType::Vector)],
+    )
+    .expect_err("a non-finite vector element must be rejected");
+    assert!(matches!(err, KvError::Coprocessor(_)));
+  }
   Ok(())
 }
 

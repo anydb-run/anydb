@@ -15,7 +15,9 @@ use anydb_kv::{
 use anydb_kv_proto::tipb::{
   self, ColumnInfo, EncodeType, ExprType, FieldType, RowMeta, ScalarFuncSig,
 };
-use anydb_tuple::{KeyDatum, encode_decimal, encode_i64, encode_value, encode_value_f64};
+use anydb_tuple::{
+  KeyDatum, VectorFloat32Ref, encode_decimal, encode_i64, encode_value, encode_value_f64,
+};
 use prost::Message;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -369,6 +371,31 @@ fn decode_default_row_inside_chunk_data() -> TestResult {
     row_li[0].col_li,
     vec![CoprValue::Int(5), CoprValue::Text("x".into())]
   );
+  Ok(())
+}
+
+#[test]
+fn decode_default_decodes_vector_datum() -> TestResult {
+  let mut raw = Vec::new();
+  raw.extend_from_slice(&2_u32.to_le_bytes());
+  raw.extend_from_slice(&1.0_f32.to_le_bytes());
+  raw.extend_from_slice(&(-2.0_f32).to_le_bytes());
+  let vector = VectorFloat32Ref::from_f32(&[3.0, 4.0])?;
+  let mut row_data = Vec::new();
+  encode_value(&KeyDatum::Bytea(Cow::Owned(raw)), &mut row_data)?;
+  encode_value(&KeyDatum::Vector(vector), &mut row_data)?;
+  let resp = tipb::SelectResponse {
+    chunk_li: vec![tipb::Chunk {
+      row_data,
+      row_meta_li: Vec::new(),
+    }],
+    encode_type: EncodeType::TypeDefault as i32,
+    ..Default::default()
+  };
+  let row_li = decode_row_li(&resp.encode_to_vec(), &[field_type(SqlType::Vector)])?;
+  assert_eq!(row_li.len(), 2);
+  assert_eq!(row_li[0].col_li, vec![CoprValue::Vector(vec![1.0, -2.0])]);
+  assert_eq!(row_li[1].col_li, vec![CoprValue::Vector(vec![3.0, 4.0])]);
   Ok(())
 }
 
