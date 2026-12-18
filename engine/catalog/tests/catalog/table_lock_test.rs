@@ -79,7 +79,8 @@ fn missing_guard_with_live_holder_conflicts_on_both_paths() -> TestResult {
     let catalog = catalog(&cluster)?;
     let budget = TimeoutBudget::empty();
     let scope = scope();
-    let holder_key = table_lock_holder_key(scope.org_id, scope.db_id, scope.table_id, 21, 7);
+    let holder_key =
+      table_lock_holder_key(scope.org_id, scope.db_id, scope.table_id, owner(2), 21, 7);
     let row = TableLockHolder {
       owner_id: owner(2),
       mode: 7,
@@ -193,7 +194,8 @@ fn probe_empty_then_release(
     let budget = TimeoutBudget::empty();
     let scope = scope();
     if seed_holder {
-      let holder_key = table_lock_holder_key(scope.org_id, scope.db_id, scope.table_id, 51, 7);
+      let holder_key =
+        table_lock_holder_key(scope.org_id, scope.db_id, scope.table_id, owner(2), 51, 7);
       let row = TableLockHolder {
         owner_id: owner(2),
         mode: 7,

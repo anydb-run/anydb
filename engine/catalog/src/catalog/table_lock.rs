@@ -341,7 +341,7 @@ impl<B: KvClient> Catalog<B> {
     let guard_key = table_lock_guard_key(org_id, db_id, table_id);
     let prefix = table_lock_holder_prefix(org_id, db_id, table_id);
     let end = strinc(&prefix).ok_or(Error::CorruptKey)?;
-    let next_key = table_lock_holder_key(org_id, db_id, table_id, holder_id, mode);
+    let next_key = table_lock_holder_key(org_id, db_id, table_id, owner_id, holder_id, mode);
     let mut cas_attempt = 0_u32;
     loop {
       if let Some(kind) = budget.expired_kind(Instant::now()) {
@@ -367,25 +367,16 @@ impl<B: KvClient> Catalog<B> {
         if *key == next_key {
           next_key_exists = true;
         }
-        let Some((_, _, _, row_holder, row_mode)) = parse_table_lock_holder_key(key) else {
+        let Some((_, _, _, row_owner, row_holder, row_mode)) = parse_table_lock_holder_key(key)
+        else {
           continue;
         };
         let Ok(holder) = TableLockHolder::decode(raw) else {
           continue;
         };
-        if row_holder == holder_id {
-          if holder.owner_id == owner_id {
-            own_mode = Some(own_mode.map_or(row_mode, |cur| cur.max(row_mode)));
-            own_key_li.push(key.clone());
-          } else if self
-            .table_lock_owner_gone(holder.owner_id, now_ms, budget)
-            .await?
-          {
-            stale_key_li.push(key.clone());
-          } else {
-            conflict = true;
-            break;
-          }
+        if row_owner == owner_id && row_holder == holder_id {
+          own_mode = Some(own_mode.map_or(row_mode, |cur| cur.max(row_mode)));
+          own_key_li.push(key.clone());
           continue;
         }
         if table_lock_mode_conflict(holder.mode, mode) {
@@ -422,7 +413,7 @@ impl<B: KvClient> Catalog<B> {
         if *key == next_key || own_key_li.contains(key) || stale_key_li.contains(key) {
           continue;
         }
-        if let Some((_, _, _, _, row_mode)) = parse_table_lock_holder_key(key) {
+        if let Some((_, _, _, _, _, row_mode)) = parse_table_lock_holder_key(key) {
           mode_mask |= 1_u16 << row_mode;
         }
       }
@@ -495,10 +486,10 @@ impl<B: KvClient> Catalog<B> {
     }
     let pair_li = self.scan_at(&prefix, &end, start_ts, budget).await?;
     for (key, raw) in &pair_li {
-      let Some((_, _, _, row_holder, _)) = parse_table_lock_holder_key(key) else {
+      let Some((_, _, _, row_owner, row_holder, _)) = parse_table_lock_holder_key(key) else {
         continue;
       };
-      if row_holder == holder.holder_id {
+      if row_owner == holder.owner_id && row_holder == holder.holder_id {
         continue;
       }
       let Ok(existing) = TableLockHolder::decode(raw) else {
@@ -547,8 +538,8 @@ impl<B: KvClient> Catalog<B> {
     let guard_key = table_lock_guard_key(org_id, db_id, table_id);
     let prefix = table_lock_holder_prefix(org_id, db_id, table_id);
     let end = strinc(&prefix).ok_or(Error::CorruptKey)?;
-    let old_key = table_lock_holder_key(org_id, db_id, table_id, holder_id, from_mode);
-    let new_key = table_lock_holder_key(org_id, db_id, table_id, holder_id, to_mode);
+    let old_key = table_lock_holder_key(org_id, db_id, table_id, owner_id, holder_id, from_mode);
+    let new_key = table_lock_holder_key(org_id, db_id, table_id, owner_id, holder_id, to_mode);
     let mut cas_attempt = 0_u32;
     loop {
       if let Some(kind) = budget.expired_kind(Instant::now()) {
@@ -572,7 +563,7 @@ impl<B: KvClient> Catalog<B> {
         if *key == old_key || *key == new_key {
           continue;
         }
-        if let Some((_, _, _, _, row_mode)) = parse_table_lock_holder_key(key) {
+        if let Some((_, _, _, _, _, row_mode)) = parse_table_lock_holder_key(key) {
           mode_mask |= 1_u16 << row_mode;
         }
       }
@@ -616,7 +607,7 @@ impl<B: KvClient> Catalog<B> {
       holder_id,
       owner_id,
     } = holder;
-    let holder_key = table_lock_holder_key(org_id, db_id, table_id, holder_id, mode);
+    let holder_key = table_lock_holder_key(org_id, db_id, table_id, owner_id, holder_id, mode);
     let guard_key = table_lock_guard_key(org_id, db_id, table_id);
     let prefix = table_lock_holder_prefix(org_id, db_id, table_id);
     let end = strinc(&prefix).ok_or(Error::CorruptKey)?;
@@ -645,7 +636,7 @@ impl<B: KvClient> Catalog<B> {
           continue;
         }
         other_exists = true;
-        if let Some((_, _, _, _, row_mode)) = parse_table_lock_holder_key(key) {
+        if let Some((_, _, _, _, _, row_mode)) = parse_table_lock_holder_key(key) {
           mode_mask |= 1_u16 << row_mode;
         }
       }
