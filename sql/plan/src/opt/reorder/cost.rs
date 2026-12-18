@@ -12,7 +12,7 @@ use crate::{
   ir::{BoundValue, PlanId, PlanNode, PlanRef, Slot},
   opt::{
     join::JoinKindPlan,
-    pipeline::DEFAULT_POINT_SELECTIVITY,
+    pipeline::{DEFAULT_POINT_SELECTIVITY, DEFAULT_ROW_CNT},
     splitter::{PlanCost, conjunct_li},
     stat::ColumnStat,
   },
@@ -136,23 +136,38 @@ impl CostEstimator<'_> {
         }
       }
       PlanNode::IndexScan(scan) => {
-        let rows = if self.stats.table_stat(scan.table_id).is_some() {
-          let base = self.stats.table_row_cnt(scan.table_id);
-          let src_li = col_source_li(self.plan, id, &mut self.src_memo);
-          scan.filter.map_or_else(
-            || (base * DEFAULT_POINT_SELECTIVITY).max(1.0),
-            |pred| {
-              (base * estimate_pred_selectivity(self.plan, pred, &src_li, self.stats)).max(1.0)
-            },
-          )
-        } else {
-          100.0
-        };
+        let base = self.stats.table_row_cnt(scan.table_id);
+        let src_li = col_source_li(self.plan, id, &mut self.src_memo);
+        let rows = scan.filter.map_or_else(
+          || (base * DEFAULT_POINT_SELECTIVITY).max(1.0),
+          |pred| (base * estimate_pred_selectivity(self.plan, pred, &src_li, self.stats)).max(1.0),
+        );
         let width = f64::from(scan.col_li.end.saturating_sub(scan.col_li.start).max(1)) * 8.0;
         (rows, rows.mul_add(0.01, 0.1), width)
       }
-      PlanNode::ViewScan(_) | PlanNode::SysViewScan(_) => (100.0, 1.1, 8.0),
-      PlanNode::TableFunc(tf) => (100.0, 1.1, f64::from(tf.col_len.max(1)) * 8.0),
+      PlanNode::ViewScan(view) => {
+        let src_li = col_source_li(self.plan, id, &mut self.src_memo);
+        let rows = fallback_scan_rows(self.plan, view.filter, &src_li, self.stats);
+        (
+          rows,
+          rows.mul_add(0.01, 0.1),
+          f64::from(view.col_len.max(1)) * 8.0,
+        )
+      }
+      PlanNode::SysViewScan(view) => {
+        let src_li = col_source_li(self.plan, id, &mut self.src_memo);
+        let rows = fallback_scan_rows(self.plan, view.filter, &src_li, self.stats);
+        (
+          rows,
+          rows.mul_add(0.01, 0.1),
+          f64::from(view.col_len.max(1)) * 8.0,
+        )
+      }
+      PlanNode::TableFunc(tf) => (
+        DEFAULT_ROW_CNT,
+        DEFAULT_ROW_CNT.mul_add(0.01, 0.1),
+        f64::from(tf.col_len.max(1)) * 8.0,
+      ),
       PlanNode::Filter { input, pred } => {
         let src_li = col_source_li(self.plan, *input, &mut self.src_memo);
         let sel = estimate_pred_selectivity(self.plan, *pred, &src_li, self.stats);
@@ -175,21 +190,7 @@ impl CostEstimator<'_> {
             .expr_ref_li
             .get(range_usize(agg.group_li.clone()))
             .unwrap_or(&[]);
-          let mut slot_li = Vec::with_capacity(group_slice.len());
-          let all_cols = group_slice.iter().all(|&expr| {
-            if let Some((slot, _)) = unwrap_col_slot(self.plan, expr) {
-              slot_li.push(slot);
-              true
-            } else {
-              false
-            }
-          });
-          if all_cols {
-            estimate_group_cnt(child_row, &slot_li, &src_li, self.stats)
-              .unwrap_or_else(|| (child_row * 0.1).max(1.0))
-          } else {
-            (child_row * 0.1).max(1.0)
-          }
+          estimate_group_expr_rows(self.plan, child_row, group_slice, &src_li, self.stats)
         };
         (rows, rows.mul_add(0.01, 0.1), 8.0)
       }
@@ -197,12 +198,29 @@ impl CostEstimator<'_> {
       | PlanNode::Window(_)
       | PlanNode::Lateral { .. }
       | PlanNode::CteRef(_) => (child_row, child_row.mul_add(0.01, 0.1), 8.0),
-      PlanNode::Limit { .. } => {
-        let rows = child_row.clamp(1.0, 100.0);
+      PlanNode::Limit { limit, offset, .. } => {
+        let rows = estimate_limit_rows(self.plan, *limit, *offset, child_row);
         (rows, rows.mul_add(0.01, 0.1), 8.0)
       }
-      PlanNode::Distinct { .. } => {
-        let rows = (child_row * 0.5).max(1.0);
+      PlanNode::Distinct { input, on_li } => {
+        let src_li = col_source_li(self.plan, *input, &mut self.src_memo);
+        let rows = if on_li.start == on_li.end {
+          // Plain `DISTINCT` deduplicates the full input row.
+          if src_li.is_empty() {
+            child_row.max(1.0)
+          } else {
+            let slot_li: Vec<usize> = (0..src_li.len()).collect();
+            estimate_group_cnt(child_row, &slot_li, &src_li, self.stats)
+              .unwrap_or_else(|| child_row.max(1.0))
+          }
+        } else {
+          let on_slice = self
+            .plan
+            .expr_ref_li
+            .get(range_usize(on_li.clone()))
+            .unwrap_or(&[]);
+          estimate_group_expr_rows(self.plan, child_row, on_slice, &src_li, self.stats)
+        };
         (rows, rows.mul_add(0.01, 0.1), 8.0)
       }
       PlanNode::Join(join) => {
@@ -282,6 +300,67 @@ pub(super) fn has_equi_conjunct(plan: &PlanRef<'_>, on: ExprId, left_width: usiz
     };
     (l_slot < left_width) != (r_slot < left_width)
   })
+}
+
+fn fallback_scan_rows(
+  plan: &PlanRef<'_>,
+  filter: Option<ExprId>,
+  src_li: &[ColSource],
+  stats: &dyn StatsCatalogSpi,
+) -> f64 {
+  filter.map_or(DEFAULT_ROW_CNT, |pred| {
+    (DEFAULT_ROW_CNT * estimate_pred_selectivity(plan, pred, src_li, stats)).max(1.0)
+  })
+}
+
+/// Estimates grouped output rows from expression references, falling back to
+/// the conservative child count when a group key has no usable statistics.
+fn estimate_group_expr_rows(
+  plan: &PlanRef<'_>,
+  child_rows: f64,
+  expr_li: &[ExprId],
+  src_li: &[ColSource],
+  stats: &dyn StatsCatalogSpi,
+) -> f64 {
+  if expr_li.is_empty() || src_li.is_empty() {
+    return child_rows.max(1.0);
+  }
+  let mut slot_li = Vec::with_capacity(expr_li.len());
+  for &expr in expr_li {
+    let Some((slot, _)) = unwrap_col_slot(plan, expr) else {
+      return child_rows.max(1.0);
+    };
+    slot_li.push(slot);
+  }
+  estimate_group_cnt(child_rows, &slot_li, src_li, stats).unwrap_or_else(|| child_rows.max(1.0))
+}
+
+/// Estimates `Limit` output rows by folding constant `LIMIT`/`OFFSET`.
+///
+/// A non-constant or invalid bound leaves the child count unchanged so the
+/// estimate stays conservative instead of clamping to an arbitrary ceiling.
+fn estimate_limit_rows(
+  plan: &PlanRef<'_>,
+  limit: Option<ExprId>,
+  offset: Option<ExprId>,
+  child_rows: f64,
+) -> f64 {
+  let Some(limit) = limit.and_then(|expr| const_limit_bound(plan, expr)) else {
+    return child_rows.max(1.0);
+  };
+  let offset = match offset {
+    None => 0.0,
+    Some(expr) => match const_limit_bound(plan, expr) {
+      Some(offset) => offset,
+      None => return child_rows.max(1.0),
+    },
+  };
+  (child_rows - offset).clamp(1.0, limit.max(1.0))
+}
+
+fn const_limit_bound(plan: &PlanRef<'_>, expr: ExprId) -> Option<f64> {
+  let value = const_f64(plan, expr)?;
+  (value.is_finite() && value >= 0.0).then(|| value.floor())
 }
 
 /// Estimates distinct group count for `group_slot_li` over an input of `child_rows`.

@@ -1047,3 +1047,205 @@ fn join_tree_has_pair(plan: &PlanIr, id: PlanId, left_table: u64, right_table: u
   join_tree_has_pair(plan, join.left, left_table, right_table)
     || join_tree_has_pair(plan, join.right, left_table, right_table)
 }
+
+const INT4_TY: ExprTy = ExprTy {
+  sql_type: SqlType::Int4,
+  nullable: false,
+};
+
+enum R9p11bLimit {
+  Const(i64),
+  CastInt4(i32),
+  Dynamic,
+}
+
+fn r9p11b_limit_join_plan(
+  plan: &mut PlanIr,
+  limit: R9p11bLimit,
+) -> Result<(PlanId, PlanId), Box<dyn error::Error>> {
+  let base = push_scan(plan, 1, 2)?;
+  let limited = push_scan(plan, 2, 2)?;
+  let limit_expr = match limit {
+    R9p11bLimit::Const(value) => plan.push_expr(ExprNode::Int8(value), INT_TY)?,
+    R9p11bLimit::CastInt4(value) => {
+      let arg = plan.push_expr(ExprNode::Int4(value), INT4_TY)?;
+      plan.push_expr(
+        ExprNode::Cast {
+          arg,
+          to: SqlType::Int8,
+          type_mod: -1,
+        },
+        INT_TY,
+      )?
+    }
+    R9p11bLimit::Dynamic => plan.push_expr(ExprNode::Column(0), INT_TY)?,
+  };
+  let limit_id = plan.push_node(PlanNode::Limit {
+    input: limited,
+    limit: Some(limit_expr),
+    offset: None,
+    ties: None,
+  })?;
+  let on = eq_col(plan, 0, 2)?;
+  let join = join_node(plan, JoinKind::Inner, base, limit_id, Some(on))?;
+  plan.root = join;
+  Ok((join, limit_id))
+}
+
+fn r9p11b_limit_stats() -> Result<StatsCatalog, Box<dyn error::Error>> {
+  let mut stats = StatsCatalog::new();
+  stats.decode_sys_stats(
+    TableId::new(1),
+    None,
+    &[&encode_pst0_table(1, 5_000, &[(1, 5_000, 0, 5_000, &[])])],
+  )?;
+  stats.decode_sys_stats(
+    TableId::new(2),
+    None,
+    &[&encode_pst0_table(
+      2,
+      100_000,
+      &[(1, 100_000, 0, 100_000, &[])],
+    )],
+  )?;
+  Ok(stats)
+}
+
+#[test]
+fn r9p11b_limit_const_and_cast_fold_to_exact_rows_and_join_order() -> TestResult {
+  for (limit, expected_rows, expected_order) in [
+    // Probe stays on the left, smaller build input on the right.
+    (R9p11bLimit::Const(1), 1.0, vec![1_u64, 2]),
+    (R9p11bLimit::CastInt4(10_000), 10_000.0, vec![2_u64, 1]),
+  ] {
+    let mut plan = PlanIr::new();
+    plan.stmt_kind = StmtKind::Select;
+    let (_join_id, limit_id) = r9p11b_limit_join_plan(&mut plan, limit)?;
+    let stats = r9p11b_limit_stats()?;
+    let cost_map = OptimizerPipeline::estimate_cost(&plan.as_ref(), plan.root, &stats, None);
+    let rows = cost_map
+      .get(&limit_id)
+      .map(|cost| cost.row_cnt)
+      .ok_or("missing limit cost")?;
+    assert!(
+      (rows - expected_rows).abs() < 1e-9,
+      "limit rows must fold to {expected_rows}, got {rows}"
+    );
+
+    let report = OptimizerPipeline::reorder_join(&mut plan, &stats);
+    assert!(report.changed, "join with limit leaf must be reordered");
+    assert_eq!(
+      leaf_order_table_ids(&plan, plan.root),
+      expected_order,
+      "limit cardinality must drive the build/probe side choice"
+    );
+  }
+  Ok(())
+}
+
+#[test]
+fn r9p11b_non_const_limit_stays_conservative() -> TestResult {
+  let mut plan = PlanIr::new();
+  plan.stmt_kind = StmtKind::Select;
+  let (_join_id, limit_id) = r9p11b_limit_join_plan(&mut plan, R9p11bLimit::Dynamic)?;
+  let stats = r9p11b_limit_stats()?;
+  let cost_map = OptimizerPipeline::estimate_cost(&plan.as_ref(), plan.root, &stats, None);
+  let rows = cost_map
+    .get(&limit_id)
+    .map(|cost| cost.row_cnt)
+    .ok_or("missing limit cost")?;
+  assert_eq!(
+    rows, 100_000.0,
+    "non-constant limit must keep the child row count"
+  );
+  let report = OptimizerPipeline::reorder_join(&mut plan, &stats);
+  assert!(report.changed, "join with limit leaf must be reordered");
+  assert_eq!(
+    leaf_order_table_ids(&plan, plan.root),
+    vec![2, 1],
+    "unbounded dynamic limit must stay the larger probe side"
+  );
+  Ok(())
+}
+
+#[test]
+fn r9p11b_distinct_aggregate_and_opaque_fallback_estimates() -> TestResult {
+  let mut stats = StatsCatalog::new();
+  stats.decode_sys_stats(
+    TableId::new(1),
+    None,
+    &[&encode_pst0_table(1, 100_000, &[(1, 100_000, 0, 10, &[])])],
+  )?;
+
+  // Plain DISTINCT uses column NDV instead of a fixed 0.5 multiplier.
+  let mut distinct_plan = PlanIr::new();
+  distinct_plan.stmt_kind = StmtKind::Select;
+  let scan = push_scan(&mut distinct_plan, 1, 1)?;
+  let distinct = distinct_plan.push_node(PlanNode::Distinct {
+    input: scan,
+    on_li: 0..0,
+  })?;
+  distinct_plan.root = distinct;
+  let cost_map =
+    OptimizerPipeline::estimate_cost(&distinct_plan.as_ref(), distinct_plan.root, &stats, None);
+  assert_eq!(
+    cost_map.get(&distinct).map(|cost| cost.row_cnt),
+    Some(10.0),
+    "distinct rows must follow NDV"
+  );
+  let no_stats = OptimizerPipeline::estimate_cost(
+    &distinct_plan.as_ref(),
+    distinct_plan.root,
+    &NoStatsCatalog,
+    None,
+  );
+  assert_eq!(
+    no_stats.get(&distinct).map(|cost| cost.row_cnt),
+    Some(DEFAULT_ROW_CNT),
+    "distinct without stats must stay at the conservative child count"
+  );
+
+  // Grouped aggregate follows the same conservative fallback.
+  let mut agg_plan = PlanIr::new();
+  agg_plan.stmt_kind = StmtKind::Select;
+  let scan = push_scan(&mut agg_plan, 1, 1)?;
+  let group_expr = agg_plan.push_expr(ExprNode::Column(0), INT_TY)?;
+  let group_ref = agg_plan.push_expr_ref(group_expr)?;
+  let agg = agg_plan.push_node(PlanNode::Aggregate(Box::new(AggregateNode {
+    input: scan,
+    group_li: group_ref..group_ref.saturating_add(1),
+    agg_li: 0..0,
+    having: None,
+    grouping_set_li: Vec::new(),
+  })))?;
+  agg_plan.root = agg;
+  let cost_map = OptimizerPipeline::estimate_cost(&agg_plan.as_ref(), agg_plan.root, &stats, None);
+  assert_eq!(
+    cost_map.get(&agg).map(|cost| cost.row_cnt),
+    Some(10.0),
+    "grouped aggregate rows must follow NDV"
+  );
+  let no_stats =
+    OptimizerPipeline::estimate_cost(&agg_plan.as_ref(), agg_plan.root, &NoStatsCatalog, None);
+  assert_eq!(
+    no_stats.get(&agg).map(|cost| cost.row_cnt),
+    Some(DEFAULT_ROW_CNT),
+    "grouped aggregate without stats must keep the conservative child count"
+  );
+
+  // Opaque scans share the missing-stats default instead of a fixed 100 rows.
+  let mut view_plan = PlanIr::new();
+  view_plan.stmt_kind = StmtKind::Select;
+  let view = view_plan.push_node(PlanNode::ViewScan(ViewScanNode {
+    view_id: 7,
+    col_len: 2,
+    filter: None,
+  }))?;
+  view_plan.root = view;
+  let cost_map =
+    OptimizerPipeline::estimate_cost(&view_plan.as_ref(), view_plan.root, &stats, None);
+  let view_cost = cost_map.get(&view).ok_or("missing view cost")?;
+  assert_eq!(view_cost.row_cnt, DEFAULT_ROW_CNT);
+  assert_eq!(view_cost.width, 16.0);
+  Ok(())
+}
