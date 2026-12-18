@@ -20,7 +20,7 @@ use anydb_kv::{
   field_type, storage_field_type, wider_sql_type,
 };
 use anydb_kv_proto::tipb::{self, ExprType, ScalarFuncSig};
-use anydb_tuple::{encode_i64, encode_value_f64};
+use anydb_tuple::{Error as TupleError, VectorFloat32, encode_i64, encode_value_f64};
 pub use expr_ir::compile_expr_ir;
 use expr_ir::{binary_sig, func_expr, func_ret_kind};
 
@@ -385,19 +385,15 @@ fn expr_sql_type(expr: &tipb::Expr) -> SqlType {
 
 /// Builds a `VectorFloat32` literal from native elements.
 pub fn vector_literal(value: &[f32]) -> KvResult<tipb::Expr> {
-  let dim = u32::try_from(value.len())
-    .map_err(|_| KvError::Coprocessor("vector dimension is too large"))?;
-  let mut raw = Vec::with_capacity(4 + value.len() * 4);
-  raw.extend_from_slice(&dim.to_le_bytes());
-  for element in value {
-    if !element.is_finite() {
-      return Err(KvError::Coprocessor("vector element is not finite"));
-    }
-    raw.extend_from_slice(&element.to_le_bytes());
-  }
+  let vector = VectorFloat32::from_f32(value).map_err(|error| match error {
+    TupleError::VectorNotFinite(_) => KvError::Coprocessor("vector element is not finite"),
+    _ => KvError::Coprocessor("malformed vector literal"),
+  })?;
+  let mut val = Vec::with_capacity(vector.encoded_len());
+  vector.encode(&mut val);
   Ok(tipb::Expr {
     tp: ExprType::TiDbvectorFloat32 as i32,
-    val: raw,
+    val,
     child_li: Vec::new(),
     sig: 0,
     field_type: Some(field_type(SqlType::Vector)),
