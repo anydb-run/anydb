@@ -1,18 +1,426 @@
 //! Snapshot reads layered over the write buffer and flushed chunks.
 
-use std::time::Instant;
+use core::cmp::Ordering;
+use std::{collections::VecDeque, time::Instant};
 
+use anydb_base::next_key;
 use hipstr::LocalHipStr;
-use ihash::HashSet;
 
 use super::{MutOp, MutationEntry, TiKvTxn};
 use crate::{
-  backend::{BufferGetReq, GetReq, KvClient, ScanReq, bound_scan_byte},
+  backend::{BufferGetReq, GetReq, KvClient, ScanReq},
   error::KvResult,
 };
 
+/// One scanned key/value pair.
+type Pair = (Vec<u8>, Vec<u8>);
+
+/// One locally buffered or flushed key/value pair.
+type LocalPair = (Vec<u8>, Option<Vec<u8>>);
+
 /// A page of scanned logical rows.
-pub(super) type PairLi = Vec<(Vec<u8>, Vec<u8>)>;
+pub(super) type PairLi = Vec<Pair>;
+
+/// Largest number of local flushed keys fetched in one value batch.
+const LOCAL_WINDOW_MAX: usize = 1_024;
+/// Target byte size of one local flushed value batch.
+const LOCAL_WINDOW_BYTE: usize = 1 << 20;
+/// Largest remote row page fetched during one merge.
+const REMOTE_PAGE_MAX: u32 = 1_024;
+
+/// One local mutation before flushed values are resolved.
+enum LocalRaw {
+  /// Persisted key whose value is read from the KV write buffer.
+  Flushed(Vec<u8>),
+  /// Buffered write or delete that overrides flushed and snapshot rows.
+  Buffered(Vec<u8>, Option<Vec<u8>>),
+}
+
+/// Traversal positions over the key-sorted flushed and buffered write sets.
+struct LocalPos {
+  fl_pos: usize,
+  fl_end: usize,
+  buf_pos: usize,
+  buf_end: usize,
+  reverse: bool,
+  pending: Option<LocalRaw>,
+}
+
+impl LocalPos {
+  fn new<C: KvClient + Clone + 'static>(
+    txn: &TiKvTxn<C>,
+    begin: &[u8],
+    end: &[u8],
+    reverse: bool,
+  ) -> Self {
+    let state = txn.state();
+    let (fl_start, fl_stop) = state.flushed_sorted_range(begin, end);
+    let (buf_start, buf_stop) = state.buffer_sorted_range(begin, end);
+    let (fl_pos, fl_end, buf_pos, buf_end) = if reverse {
+      (fl_stop, fl_start, buf_stop, buf_start)
+    } else {
+      (fl_start, fl_stop, buf_start, buf_stop)
+    };
+    Self {
+      fl_pos,
+      fl_end,
+      buf_pos,
+      buf_end,
+      reverse,
+      pending: None,
+    }
+  }
+
+  fn ensure<C: KvClient + Clone + 'static>(&mut self, txn: &TiKvTxn<C>) {
+    if self.pending.is_some() {
+      return;
+    }
+    let state = txn.state();
+    loop {
+      let fl_key = if self.reverse {
+        (self.fl_pos > self.fl_end)
+          .then(|| state.flushed_sorted_key(self.fl_pos - 1))
+          .flatten()
+      } else {
+        (self.fl_pos < self.fl_end)
+          .then(|| state.flushed_sorted_key(self.fl_pos))
+          .flatten()
+      };
+      let buf_entry = if self.reverse {
+        (self.buf_pos > self.buf_end)
+          .then(|| state.buffer_sorted_entry(self.buf_pos - 1))
+          .flatten()
+      } else {
+        (self.buf_pos < self.buf_end)
+          .then(|| state.buffer_sorted_entry(self.buf_pos))
+          .flatten()
+      };
+      if let Some(entry) = buf_entry
+        && !matches!(entry.op, MutOp::Put | MutOp::Delete)
+      {
+        self.advance_buf();
+        continue;
+      }
+      match (buf_entry, fl_key) {
+        (None, None) => return,
+        (Some(entry), None) => {
+          let key = entry.key.clone();
+          let value = match entry.op {
+            MutOp::Put => Some(entry.value.clone()),
+            MutOp::Delete => None,
+            MutOp::Lock | MutOp::SharedLock => None,
+          };
+          self.advance_buf();
+          self.pending = Some(LocalRaw::Buffered(key, value));
+          return;
+        }
+        (None, Some(key)) => {
+          let key = key.to_vec();
+          self.advance_fl();
+          self.pending = Some(LocalRaw::Flushed(key));
+          return;
+        }
+        (Some(entry), Some(key)) => {
+          let buf_first = if self.reverse {
+            entry.key.as_slice() >= key
+          } else {
+            entry.key.as_slice() <= key
+          };
+          if buf_first {
+            let equal = entry.key.as_slice() == key;
+            let buf_key = entry.key.clone();
+            let value = match entry.op {
+              MutOp::Put => Some(entry.value.clone()),
+              MutOp::Delete => None,
+              MutOp::Lock | MutOp::SharedLock => None,
+            };
+            self.advance_buf();
+            if equal {
+              self.advance_fl();
+            }
+            self.pending = Some(LocalRaw::Buffered(buf_key, value));
+          } else {
+            let key = key.to_vec();
+            self.advance_fl();
+            self.pending = Some(LocalRaw::Flushed(key));
+          }
+          return;
+        }
+      }
+    }
+  }
+
+  fn advance_fl(&mut self) {
+    if self.reverse {
+      self.fl_pos -= 1;
+    } else {
+      self.fl_pos += 1;
+    }
+  }
+
+  fn advance_buf(&mut self) {
+    if self.reverse {
+      self.buf_pos -= 1;
+    } else {
+      self.buf_pos += 1;
+    }
+  }
+
+  fn pending_key(&self) -> Option<&[u8]> {
+    self.pending.as_ref().map(|raw| match raw {
+      LocalRaw::Flushed(key) | LocalRaw::Buffered(key, _) => key.as_slice(),
+    })
+  }
+
+  fn take_pending(&mut self) -> Option<LocalRaw> {
+    self.pending.take()
+  }
+}
+
+/// Adaptive key count of one flushed-value fetch batch.
+struct WindowPlan {
+  key_cap: usize,
+  max_row_byte: usize,
+}
+
+impl WindowPlan {
+  const fn new() -> Self {
+    Self {
+      key_cap: 1,
+      max_row_byte: 0,
+    }
+  }
+
+  fn observe(&mut self, row_byte: usize) {
+    if row_byte > self.max_row_byte {
+      self.max_row_byte = row_byte;
+    }
+  }
+
+  fn advance(&mut self) {
+    let fit = LOCAL_WINDOW_BYTE / self.max_row_byte.max(1);
+    self.key_cap = fit.clamp(1, LOCAL_WINDOW_MAX);
+  }
+}
+
+/// Ordered local write stream with batched flushed-value reads.
+struct LocalStream<'a, C: KvClient + Clone + 'static> {
+  txn: &'a TiKvTxn<C>,
+  pos: LocalPos,
+  pending_li: VecDeque<LocalPair>,
+  plan: WindowPlan,
+}
+
+impl<'a, C: KvClient + Clone + 'static> LocalStream<'a, C> {
+  fn new(txn: &'a TiKvTxn<C>, begin: &[u8], end: &[u8], reverse: bool) -> Self {
+    Self {
+      txn,
+      pos: LocalPos::new(txn, begin, end, reverse),
+      pending_li: VecDeque::new(),
+      plan: WindowPlan::new(),
+    }
+  }
+
+  /// Refills the next batch of local writes when the buffer is empty.
+  async fn ensure(&mut self, max_keys: usize) -> KvResult<()> {
+    if !self.pending_li.is_empty() {
+      return Ok(());
+    }
+    let key_cap = self.plan.key_cap.min(max_keys.max(1)).max(1);
+    let mut raw_li: Vec<LocalRaw> = Vec::with_capacity(key_cap);
+    let mut fetch_li: Vec<Vec<u8>> = Vec::new();
+    let mut fetch_pos_li: Vec<usize> = Vec::new();
+    while raw_li.len() < key_cap {
+      self.pos.ensure(self.txn);
+      if self.pos.pending_key().is_none() {
+        break;
+      }
+      let Some(raw) = self.pos.take_pending() else {
+        break;
+      };
+      match raw {
+        LocalRaw::Flushed(key) => {
+          fetch_pos_li.push(raw_li.len());
+          fetch_li.push(key.clone());
+          raw_li.push(LocalRaw::Flushed(key));
+        }
+        LocalRaw::Buffered(key, value) => {
+          let row_byte = key.len().saturating_add(value.as_ref().map_or(0, Vec::len));
+          self.plan.observe(row_byte);
+          raw_li.push(LocalRaw::Buffered(key, value));
+        }
+      }
+    }
+    let value_li = if fetch_li.is_empty() {
+      Vec::new()
+    } else {
+      self
+        .txn
+        .client
+        .buffer_get(BufferGetReq {
+          key_li: fetch_li,
+          start_ts: self.txn.state.start_ts,
+          budget: self.txn.budget,
+          now: Instant::now(),
+          request_source: self.txn.request_source.clone(),
+        })
+        .await?
+    };
+    let mut fetch_iter = value_li.into_iter();
+    let mut pos_iter = fetch_pos_li.into_iter();
+    let mut next_pos = pos_iter.next();
+    for (index, raw) in raw_li.into_iter().enumerate() {
+      match raw {
+        LocalRaw::Flushed(key) => {
+          debug_assert_eq!(next_pos, Some(index));
+          let value = fetch_iter.next().flatten();
+          let row_byte = key.len().saturating_add(value.as_ref().map_or(0, Vec::len));
+          self.plan.observe(row_byte);
+          self.pending_li.push_back((key, value));
+          next_pos = pos_iter.next();
+        }
+        LocalRaw::Buffered(key, value) => self.pending_li.push_back((key, value)),
+      }
+    }
+    self.plan.advance();
+    Ok(())
+  }
+
+  fn peek_key(&self) -> Option<&[u8]> {
+    self.pending_li.front().map(|(key, _)| key.as_slice())
+  }
+
+  fn pop(&mut self) -> Option<LocalPair> {
+    self.pending_li.pop_front()
+  }
+}
+
+/// One merged output page with optional row and byte bounds.
+struct ScanOut {
+  pair_li: PairLi,
+  cap: usize,
+  byte_max: usize,
+  byte_cnt: usize,
+  stop: bool,
+}
+
+impl ScanOut {
+  fn new(limit: u32, byte_max: usize) -> Self {
+    Self {
+      pair_li: Vec::new(),
+      cap: usize::try_from(limit).unwrap_or(usize::MAX),
+      byte_max,
+      byte_cnt: 0,
+      stop: false,
+    }
+  }
+
+  fn can_offer(&self) -> bool {
+    !self.stop
+      && self.pair_li.len() < self.cap
+      && (self.byte_max == 0 || self.byte_cnt < self.byte_max)
+  }
+
+  fn remaining(&self) -> usize {
+    self.cap.saturating_sub(self.pair_li.len())
+  }
+
+  fn offer(&mut self, key: Vec<u8>, value: Vec<u8>) -> bool {
+    if !self.can_offer() {
+      self.stop = true;
+      return false;
+    }
+    let row_byte = key.len().saturating_add(value.len());
+    if self.byte_max > 0
+      && !self.pair_li.is_empty()
+      && self.byte_cnt.saturating_add(row_byte) > self.byte_max
+    {
+      self.stop = true;
+      return false;
+    }
+    self.byte_cnt = self.byte_cnt.saturating_add(row_byte);
+    self.pair_li.push((key, value));
+    if self.pair_li.len() >= self.cap || (self.byte_max > 0 && self.byte_cnt >= self.byte_max) {
+      self.stop = true;
+    }
+    !self.stop
+  }
+}
+
+/// Lazily paged remote snapshot stream for one scan direction.
+struct RemoteStream<'a, C: KvClient + Clone + 'static> {
+  txn: &'a TiKvTxn<C>,
+  begin: Vec<u8>,
+  end: Vec<u8>,
+  reverse: bool,
+  cursor: Vec<u8>,
+  page: VecDeque<Pair>,
+  page_cap: u32,
+  done: bool,
+}
+
+impl<'a, C: KvClient + Clone + 'static> RemoteStream<'a, C> {
+  fn new(txn: &'a TiKvTxn<C>, begin: &[u8], end: &[u8], reverse: bool, page_cap: u32) -> Self {
+    Self {
+      txn,
+      begin: begin.to_vec(),
+      end: end.to_vec(),
+      reverse,
+      cursor: if reverse {
+        end.to_vec()
+      } else {
+        begin.to_vec()
+      },
+      page: VecDeque::new(),
+      page_cap: page_cap.clamp(1, REMOTE_PAGE_MAX),
+      done: false,
+    }
+  }
+
+  async fn ensure(&mut self) -> KvResult<()> {
+    if !self.page.is_empty() || self.done {
+      return Ok(());
+    }
+    let pair_li = if self.reverse {
+      self
+        .txn
+        .remote_page(&self.begin, &self.cursor, self.page_cap, true)
+        .await?
+    } else {
+      self
+        .txn
+        .remote_page(&self.cursor, &self.end, self.page_cap, false)
+        .await?
+    };
+    if pair_li.is_empty() {
+      self.done = true;
+      return Ok(());
+    }
+    let full = pair_li.len() >= self.page_cap as usize;
+    if let Some((last_key, _)) = pair_li.last() {
+      if self.reverse {
+        self.cursor = last_key.clone();
+      } else {
+        self.cursor = next_key(last_key);
+      }
+    }
+    if !full {
+      self.done = true;
+    } else if self.page_cap < REMOTE_PAGE_MAX {
+      self.page_cap = self.page_cap.saturating_mul(2).min(REMOTE_PAGE_MAX);
+    }
+    self.page.extend(pair_li);
+    Ok(())
+  }
+
+  fn peek_key(&self) -> Option<&[u8]> {
+    self.page.front().map(|(key, _)| key.as_slice())
+  }
+
+  fn pop(&mut self) -> Option<Pair> {
+    self.page.pop_front()
+  }
+}
 
 impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
   /// Reads one key, layering the write buffer and flushed chunk over the snapshot.
@@ -157,183 +565,129 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
       return Ok(Vec::new());
     }
     self.settle_flush().await?;
-    let mut overlay_li: Vec<&MutationEntry> = self
-      .state
-      .buffer
-      .iter()
-      .filter(|entry| {
-        entry.key.as_slice() >= begin
-          && (end.is_empty() || entry.key.as_slice() < end)
-          && matches!(entry.op, MutOp::Put | MutOp::Delete)
-      })
-      .collect();
-    overlay_li.sort_unstable_by(|left, right| left.key.cmp(&right.key));
-    let mut flushed_li: Vec<&[u8]> = if self.state.is_flushed() {
-      self
-        .state
-        .flushed_key_li()
-        .iter()
-        .filter(|key| key.as_slice() >= begin && (end.is_empty() || key.as_slice() < end))
-        .map(Vec::as_slice)
-        .collect()
-    } else {
-      Vec::new()
-    };
-    flushed_li.sort_unstable();
-    let request_source = match self.request_source.as_ref() {
-      Some(source) => source.clone(),
-      None => LocalHipStr::from("external"),
-    };
-    let not_fill_cache = self
-      .request_source
-      .as_ref()
-      .is_some_and(|source| source.as_str() == "internal_valkey_gc");
-    let limit_usize = usize::try_from(limit).unwrap_or(usize::MAX);
+    if !self.has_local_write(begin, end) {
+      return self.remote_byte_page(begin, end, limit, byte_max).await;
+    }
+    let mut out = ScanOut::new(limit, byte_max);
+    let mut local = LocalStream::new(self, begin, end, false);
     let mut cursor = begin.to_vec();
-    let mut overlay_pos = 0_usize;
-    let mut flushed_pos = 0_usize;
     loop {
-      while overlay_pos < overlay_li.len()
-        && overlay_li[overlay_pos].key.as_slice() < cursor.as_slice()
-      {
-        overlay_pos += 1;
+      if !out.can_offer() || (!end.is_empty() && cursor.as_slice() >= end) {
+        break;
       }
-      while flushed_pos < flushed_li.len() && flushed_li[flushed_pos] < cursor.as_slice() {
-        flushed_pos += 1;
-      }
-      let rem_overlay = &overlay_li[overlay_pos..];
-      let rem_flushed = &flushed_li[flushed_pos..];
-      let fetch_limit = u32::try_from(rem_overlay.len().saturating_add(rem_flushed.len()))
-        .map_or(u32::MAX, |cnt| limit.saturating_add(cnt));
-      let req = ScanReq {
-        begin: cursor.clone(),
-        end: end.to_vec(),
-        limit: fetch_limit,
-        ts: self.state.start_ts,
-        mode: self.state.read_mode,
-        busy_threshold_ms: 0,
-        not_fill_cache,
-        request_source: request_source.clone(),
-        budget: self.budget,
-        now: Instant::now(),
-      };
-      let mut pair_li = self.client.scan_byte(req, byte_max).await?;
-      let last_remote_key = pair_li.last().map(|(key, _)| key.clone());
-      // When the backend stops before `end` due to `byte_max` or `fetch_limit`,
-      // only local mutations at or below `last_remote_key` may enter this page;
-      // otherwise a trailing small `Put` would advance the caller's cursor past
-      // unscanned remote rows.
-      let (overlay_slice, flushed_slice) = match last_remote_key.as_deref() {
-        Some(last_key) => {
-          let overlay_end = rem_overlay.partition_point(|entry| entry.key.as_slice() <= last_key);
-          let flushed_end = rem_flushed.partition_point(|key| *key <= last_key);
-          (&rem_overlay[..overlay_end], &rem_flushed[..flushed_end])
-        }
-        None => (rem_overlay, rem_flushed),
-      };
-      let overlay_touched: HashSet<&[u8]> = overlay_slice
-        .iter()
-        .map(|entry| entry.key.as_slice())
-        .collect();
-      if !flushed_slice.is_empty() {
-        let flushed_touched: HashSet<&[u8]> = flushed_slice.iter().copied().collect();
-        pair_li.retain(|(key, _)| {
-          !flushed_touched.contains(key.as_slice()) && !overlay_touched.contains(key.as_slice())
-        });
-        let flushed_key_li: Vec<Vec<u8>> = flushed_slice.iter().map(|key| key.to_vec()).collect();
-        let value_li = self
-          .client
-          .buffer_get(BufferGetReq {
-            key_li: flushed_key_li,
-            start_ts: self.state.start_ts,
-            budget: self.budget,
-            now: Instant::now(),
-            request_source: self.request_source.clone(),
-          })
-          .await?;
-        for (&key, value) in flushed_slice.iter().zip(value_li) {
-          if !overlay_touched.contains(key)
-            && let Some(value) = value
-          {
-            pair_li.push((key.to_vec(), value));
+      let remaining = u32::try_from(out.remaining()).unwrap_or(u32::MAX).max(1);
+      let page_li = self
+        .remote_byte_page(&cursor, end, remaining, byte_max)
+        .await?;
+      if page_li.is_empty() {
+        loop {
+          if !out.can_offer() {
+            break;
+          }
+          local.ensure(out.remaining()).await?;
+          if local.peek_key().is_none() {
+            break;
+          }
+          let Some((key, value)) = local.pop() else {
+            break;
+          };
+          if let Some(value) = value {
+            out.offer(key, value);
           }
         }
-      } else if !overlay_touched.is_empty() {
-        pair_li.retain(|(key, _)| !overlay_touched.contains(key.as_slice()));
+        break;
       }
-      for &entry in overlay_slice {
-        if entry.op == MutOp::Put {
-          pair_li.push((entry.key.clone(), entry.value.clone()));
+      let page_last_key = page_li
+        .last()
+        .map(|(key, _)| key.clone())
+        .unwrap_or_default();
+      let mut page: VecDeque<Pair> = page_li.into();
+      while out.can_offer() {
+        local.ensure(out.remaining()).await?;
+        let cmp = match (local.peek_key(), page.front()) {
+          (Some(left), Some((right, _))) => match left.cmp(right.as_slice()) {
+            Ordering::Less => 0,
+            Ordering::Equal => 2,
+            Ordering::Greater => 1,
+          },
+          (Some(_), None) => 3,
+          (None, Some(_)) => 1,
+          (None, None) => 3,
+        };
+        match cmp {
+          0 => {
+            let Some((key, value)) = local.pop() else {
+              break;
+            };
+            if let Some(value) = value
+              && !out.offer(key, value)
+            {
+              break;
+            }
+          }
+          2 => {
+            let Some((key, value)) = local.pop() else {
+              break;
+            };
+            page.pop_front();
+            if let Some(value) = value
+              && !out.offer(key, value)
+            {
+              break;
+            }
+          }
+          1 => {
+            let Some((key, value)) = page.pop_front() else {
+              break;
+            };
+            if !out.offer(key, value) {
+              break;
+            }
+          }
+          _ => break,
         }
       }
-      pair_li.sort_by(|left, right| left.0.cmp(&right.0));
-      let keep_n = limit_usize.min(pair_li.len());
-      pair_li.truncate(keep_n);
-      pair_li = bound_scan_byte(pair_li, byte_max);
-      if !pair_li.is_empty() {
-        return Ok(pair_li);
+      if !out.pair_li.is_empty() {
+        return Ok(out.pair_li);
       }
-      let Some(mut next) = last_remote_key else {
-        return Ok(Vec::new());
-      };
-      // Local deletes emptied this remote page while remote keys may remain past
-      // `next`; advance past `next` so the caller does not mistake an empty page
-      // for EOF.
-      next.push(0);
+      let next = next_key(&page_last_key);
       if !end.is_empty() && next.as_slice() >= end {
         return Ok(Vec::new());
       }
       cursor = next;
     }
+    Ok(out.pair_li)
   }
 
-  async fn scan_dir(
+  /// Whether the transaction holds any local put/delete inside `[begin, end)`.
+  fn has_local_write(&self, begin: &[u8], end: &[u8]) -> bool {
+    let state = self.state();
+    let (fl_start, fl_stop) = state.flushed_sorted_range(begin, end);
+    if fl_start < fl_stop {
+      return true;
+    }
+    let (buf_start, buf_stop) = state.buffer_sorted_range(begin, end);
+    (buf_start..buf_stop).any(|pos| {
+      state
+        .buffer_sorted_entry(pos)
+        .is_some_and(|entry| matches!(entry.op, MutOp::Put | MutOp::Delete))
+    })
+  }
+
+  async fn remote_page(
     &self,
     begin: &[u8],
     end: &[u8],
     limit: u32,
     reverse: bool,
   ) -> KvResult<PairLi> {
-    if limit == 0 {
-      return Ok(Vec::new());
-    }
-    self.settle_flush().await?;
-    // Read-your-writes: layer the buffer; an empty `end` is unbounded.
-    let overlay_li: Vec<&MutationEntry> = self
-      .state
-      .buffer
-      .iter()
-      .filter(|entry| {
-        entry.key.as_slice() >= begin
-          && (end.is_empty() || entry.key.as_slice() < end)
-          && matches!(entry.op, MutOp::Put | MutOp::Delete)
-      })
-      .collect();
-    // Flushed writes are invisible at `start_ts`, so their keys are replaced
-    // through `buffer_get` after the snapshot scan. A flushed delete has no
-    // buffered value and removes the snapshot row instead.
-    let flushed_li: Vec<Vec<u8>> = if self.state.is_flushed() {
-      self
-        .state
-        .flushed_key_li()
-        .iter()
-        .filter(|key| key.as_slice() >= begin && (end.is_empty() || key.as_slice() < end))
-        .cloned()
-        .collect()
-    } else {
-      Vec::new()
-    };
-    let fetch_limit = u32::try_from(overlay_li.len().saturating_add(flushed_li.len()))
-      .map_or(u32::MAX, |cnt| limit.saturating_add(cnt));
     let req = ScanReq {
       begin: begin.to_vec(),
       end: end.to_vec(),
-      limit: fetch_limit,
+      limit,
       ts: self.state.start_ts,
       mode: self.state.read_mode,
       busy_threshold_ms: 0,
-      // A background GC sweep must not evict live user rows from the block
-      // cache; every foreground scan keeps filling it.
       not_fill_cache: self
         .request_source
         .as_ref()
@@ -345,55 +699,108 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
       budget: self.budget,
       now: Instant::now(),
     };
-    // The scan keeps the requested routing mode: a replica that is not ready
-    // surfaces its error instead of being replaced by a leader scan.
-    let mut pair_li = if reverse {
-      self.client.scan_reverse(req).await?
+    if reverse {
+      self.client.scan_reverse(req).await
     } else {
-      self.client.scan(req).await?
+      self.client.scan(req).await
+    }
+  }
+
+  async fn remote_byte_page(
+    &self,
+    begin: &[u8],
+    end: &[u8],
+    limit: u32,
+    byte_max: usize,
+  ) -> KvResult<PairLi> {
+    let req = ScanReq {
+      begin: begin.to_vec(),
+      end: end.to_vec(),
+      limit,
+      ts: self.state.start_ts,
+      mode: self.state.read_mode,
+      busy_threshold_ms: 0,
+      not_fill_cache: self
+        .request_source
+        .as_ref()
+        .is_some_and(|source| source.as_str() == "internal_valkey_gc"),
+      request_source: match self.request_source.as_ref() {
+        Some(source) => source.clone(),
+        None => LocalHipStr::from("external"),
+      },
+      budget: self.budget,
+      now: Instant::now(),
     };
-    let overlay_touched: HashSet<&[u8]> = overlay_li
-      .iter()
-      .map(|entry| entry.key.as_slice())
-      .collect();
-    if !flushed_li.is_empty() {
-      let flushed_touched: HashSet<&[u8]> = flushed_li.iter().map(Vec::as_slice).collect();
-      pair_li.retain(|(key, _)| {
-        !flushed_touched.contains(key.as_slice()) && !overlay_touched.contains(key.as_slice())
-      });
-      let value_li = self
-        .client
-        .buffer_get(BufferGetReq {
-          key_li: flushed_li.clone(),
-          start_ts: self.state.start_ts,
-          budget: self.budget,
-          now: Instant::now(),
-          request_source: self.request_source.clone(),
-        })
-        .await?;
-      for (key, value) in flushed_li.into_iter().zip(value_li) {
-        if !overlay_touched.contains(key.as_slice())
-          && let Some(value) = value
-        {
-          pair_li.push((key, value));
+    self.client.scan_byte(req, byte_max).await
+  }
+
+  async fn scan_dir(
+    &self,
+    begin: &[u8],
+    end: &[u8],
+    limit: u32,
+    reverse: bool,
+  ) -> KvResult<PairLi> {
+    if limit == 0 || (!end.is_empty() && begin >= end) {
+      return Ok(Vec::new());
+    }
+    self.settle_flush().await?;
+    if !self.has_local_write(begin, end) {
+      return self.remote_page(begin, end, limit, reverse).await;
+    }
+    let mut out = ScanOut::new(limit, 0);
+    let mut local = LocalStream::new(self, begin, end, reverse);
+    let page_cap = u32::try_from(out.remaining())
+      .unwrap_or(u32::MAX)
+      .clamp(1, REMOTE_PAGE_MAX);
+    let mut remote = RemoteStream::new(self, begin, end, reverse, page_cap);
+    loop {
+      if !out.can_offer() {
+        break;
+      }
+      local.ensure(out.remaining()).await?;
+      remote.ensure().await?;
+      let ord = match (local.peek_key(), remote.peek_key()) {
+        (None, None) => break,
+        (Some(_), None) => 0,
+        (None, Some(_)) => 1,
+        (Some(left), Some(right)) => {
+          if left == right {
+            2
+          } else if (left < right) != reverse {
+            0
+          } else {
+            1
+          }
+        }
+      };
+      match ord {
+        0 => {
+          let Some((key, value)) = local.pop() else {
+            break;
+          };
+          if let Some(value) = value {
+            out.offer(key, value);
+          }
+        }
+        1 => {
+          let Some((key, value)) = remote.pop() else {
+            break;
+          };
+          out.offer(key, value);
+        }
+        _ => {
+          let Some((key, value)) = local.pop() else {
+            break;
+          };
+          remote.pop();
+          if let Some(value) = value {
+            out.offer(key, value);
+          }
         }
       }
-    } else {
-      pair_li.retain(|(key, _)| !overlay_touched.contains(key.as_slice()));
     }
-    for &entry in &overlay_li {
-      if entry.op == MutOp::Put {
-        pair_li.push((entry.key.clone(), entry.value.clone()));
-      }
-    }
-    if reverse {
-      pair_li.sort_by(|left, right| right.0.cmp(&left.0));
-    } else {
-      pair_li.sort_by(|left, right| left.0.cmp(&right.0));
-    }
-    let limit_usize = usize::try_from(limit).map_or(pair_li.len(), |cnt| cnt.min(pair_li.len()));
-    pair_li.truncate(limit_usize);
-    Ok(pair_li)
+    Ok(out.pair_li)
   }
 
   /// Reads values already flushed by this transaction.

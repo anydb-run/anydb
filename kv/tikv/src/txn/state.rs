@@ -23,6 +23,8 @@ pub(crate) struct FlushedKeySet {
   key_li: Vec<Vec<u8>>,
   /// Reference count of each key, parallel to `key_li`.
   ref_cnt_li: Vec<u32>,
+  /// Indices into `key_li` sorted by key bytes for range scans.
+  sort_idx_li: Vec<u32>,
   idx_map: KeyIdxMap,
 }
 
@@ -32,18 +34,49 @@ impl FlushedKeySet {
     Self::default()
   }
 
-  /// Records one persisted key, adding one reference to the first occurrence.
-  pub fn insert(&mut self, key: Vec<u8>) {
-    let hash = ihash::hash64(&key);
-    if let Some(idx) = self.find_idx(hash, &key) {
-      self.ref_cnt_li[idx] = self.ref_cnt_li[idx].saturating_add(1);
+  /// Records one chunk of persisted keys, merging its new keys into the
+  /// sorted index in one linear pass instead of shifting the index per key.
+  pub fn insert_li(&mut self, key_li: &[Vec<u8>]) {
+    let mut new_li = Vec::new();
+    for key in key_li {
+      let hash = ihash::hash64(key);
+      if let Some(idx) = self.find_idx(hash, key) {
+        self.ref_cnt_li[idx] = self.ref_cnt_li[idx].saturating_add(1);
+        continue;
+      }
+      let idx = self.key_li.len();
+      let idx = u32::try_from(idx).unwrap_or(u32::MAX);
+      self.idx_map.entry(hash).or_default().push(idx);
+      self.key_li.push(key.clone());
+      self.ref_cnt_li.push(1);
+      new_li.push(idx);
+    }
+    if new_li.is_empty() {
       return;
     }
-    let idx = self.key_li.len();
-    let idx = u32::try_from(idx).unwrap_or(u32::MAX);
-    self.idx_map.entry(hash).or_default().push(idx);
-    self.key_li.push(key);
-    self.ref_cnt_li.push(1);
+    let key_ref = &self.key_li;
+    new_li.sort_unstable_by(|&left, &right| key_ref[left as usize].cmp(&key_ref[right as usize]));
+    if self.sort_idx_li.is_empty() {
+      self.sort_idx_li = new_li;
+      return;
+    }
+    let old_li = take(&mut self.sort_idx_li);
+    let mut merged = Vec::with_capacity(old_li.len().saturating_add(new_li.len()));
+    let (mut old_pos, mut new_pos) = (0_usize, 0_usize);
+    while old_pos < old_li.len() && new_pos < new_li.len() {
+      let old_idx = old_li[old_pos];
+      let new_idx = new_li[new_pos];
+      if key_ref[old_idx as usize] <= key_ref[new_idx as usize] {
+        merged.push(old_idx);
+        old_pos += 1;
+      } else {
+        merged.push(new_idx);
+        new_pos += 1;
+      }
+    }
+    merged.extend_from_slice(&old_li[old_pos..]);
+    merged.extend_from_slice(&new_li[new_pos..]);
+    self.sort_idx_li = merged;
   }
 
   /// Offset of `key`, confirmed against the original bytes.
@@ -80,7 +113,36 @@ impl FlushedKeySet {
   pub fn clear(&mut self) {
     self.key_li.clear();
     self.ref_cnt_li.clear();
+    self.sort_idx_li.clear();
     self.idx_map.clear();
+  }
+
+  /// Key offset at `pos` in ascending key order.
+  #[inline]
+  pub fn sorted_key(&self, pos: usize) -> Option<&[u8]> {
+    let idx = *self.sort_idx_li.get(pos)? as usize;
+    self.key_li.get(idx).map(Vec::as_slice)
+  }
+
+  /// Number of sorted flushed keys.
+  #[inline]
+  pub fn sorted_len(&self) -> usize {
+    self.sort_idx_li.len()
+  }
+
+  /// Sorted positions covering `[begin, end)`.
+  pub fn sorted_range(&self, begin: &[u8], end: &[u8]) -> (usize, usize) {
+    let start = self
+      .sort_idx_li
+      .partition_point(|&idx| self.key_li[idx as usize].as_slice() < begin);
+    let stop = if end.is_empty() {
+      self.sort_idx_li.len()
+    } else {
+      self
+        .sort_idx_li
+        .partition_point(|&idx| self.key_li[idx as usize].as_slice() < end)
+    };
+    (start, stop)
   }
 
   /// Releases one reference of every key written by one failed flush chunk.
@@ -116,6 +178,11 @@ impl FlushedKeySet {
     for (idx, key) in self.key_li.iter().enumerate() {
       idx_push(&mut self.idx_map, key, idx);
     }
+    let mut sort_idx_li: Vec<u32> = (0..self.key_li.len() as u32).collect();
+    let key_li = &self.key_li;
+    sort_idx_li
+      .sort_unstable_by(|&left, &right| key_li[left as usize].cmp(&key_li[right as usize]));
+    self.sort_idx_li = sort_idx_li;
   }
 }
 
@@ -177,6 +244,8 @@ pub struct TxnState {
   pub(crate) buffer: Vec<MutationEntry>,
   /// Latest buffer index per logical key for O(1) RYOW lookup.
   buffer_idx: KeyIdxMap,
+  /// Offsets into `buffer` sorted by key bytes for range scans.
+  buffer_order_li: Vec<u32>,
   /// Logical keys pessimistically locked by this transaction.
   pub(crate) lock_li: Vec<LockEntry>,
   /// Offsets of `lock_li` by key hash for O(1) lock deduplication.
@@ -242,6 +311,7 @@ impl TxnState {
       primary: None,
       buffer: Vec::new(),
       buffer_idx: HashMap::default(),
+      buffer_order_li: Vec::new(),
       lock_li: Vec::new(),
       lock_idx: HashMap::default(),
       flushed_key_li: FlushedKeySet::new(),
@@ -292,6 +362,58 @@ impl TxnState {
   #[inline]
   pub fn flushed_key_li(&self) -> &[Vec<u8>] {
     &self.flushed_key_li.key_li
+  }
+
+  /// Number of persisted flushed keys in key-sorted order.
+  #[inline]
+  pub fn flushed_sorted_len(&self) -> usize {
+    if self.is_flushed() {
+      self.flushed_key_li.sorted_len()
+    } else {
+      0
+    }
+  }
+
+  /// Flushed key at one position in ascending key order.
+  #[inline]
+  pub fn flushed_sorted_key(&self, pos: usize) -> Option<&[u8]> {
+    if self.is_flushed() {
+      self.flushed_key_li.sorted_key(pos)
+    } else {
+      None
+    }
+  }
+
+  /// Sorted positions of flushed keys in `[begin, end)`.
+  #[inline]
+  pub fn flushed_sorted_range(&self, begin: &[u8], end: &[u8]) -> (usize, usize) {
+    if self.is_flushed() {
+      self.flushed_key_li.sorted_range(begin, end)
+    } else {
+      (0, 0)
+    }
+  }
+
+  /// Buffered entry at one position in ascending key order.
+  #[inline]
+  pub(crate) fn buffer_sorted_entry(&self, pos: usize) -> Option<&MutationEntry> {
+    let idx = *self.buffer_order_li.get(pos)? as usize;
+    self.buffer.get(idx)
+  }
+
+  /// Buffered positions covering `[begin, end)`.
+  pub(crate) fn buffer_sorted_range(&self, begin: &[u8], end: &[u8]) -> (usize, usize) {
+    let start = self
+      .buffer_order_li
+      .partition_point(|&idx| self.buffer[idx as usize].key.as_slice() < begin);
+    let stop = if end.is_empty() {
+      self.buffer_order_li.len()
+    } else {
+      self
+        .buffer_order_li
+        .partition_point(|&idx| self.buffer[idx as usize].key.as_slice() < end)
+    };
+    (start, stop)
   }
 
   /// Heap bytes retained by buffered mutations.
@@ -367,9 +489,7 @@ impl TxnState {
   pub fn begin_flush_chunk(&mut self, key_li: &[Vec<u8>]) {
     self.flush_active = self.flush_active.saturating_add(1);
     self.set_flushed();
-    for key in key_li {
-      self.flushed_key_li.insert(key.clone());
-    }
+    self.flushed_key_li.insert_li(key_li);
   }
 
   /// Records that one flush chunk completed successfully.
@@ -543,9 +663,15 @@ impl TxnState {
       slot.for_update_ts_constraint = for_update_ts_constraint;
       return Ok(());
     }
+    let pos = self
+      .buffer_order_li
+      .partition_point(|&idx| self.buffer[idx as usize].key.as_slice() < entry.key.as_slice());
     let idx = self.buffer.len();
     idx_push(&mut self.buffer_idx, &entry.key, idx);
     self.buffer.push(entry);
+    self
+      .buffer_order_li
+      .insert(pos, u32::try_from(idx).unwrap_or(u32::MAX));
     Ok(())
   }
 
@@ -559,14 +685,23 @@ impl TxnState {
 
   pub(crate) fn take_buffer(&mut self) -> Vec<MutationEntry> {
     self.buffer_idx.clear();
+    self.buffer_order_li.clear();
     take(&mut self.buffer)
   }
 
   pub(crate) fn restore_buffer(&mut self, buffer: Vec<MutationEntry>) {
     self.buffer_idx.clear();
+    self.buffer_order_li.clear();
+    self.buffer_order_li.extend(0..buffer.len() as u32);
     for (idx, entry) in buffer.iter().enumerate() {
       idx_push(&mut self.buffer_idx, &entry.key, idx);
     }
+    let key_buffer = &buffer;
+    self.buffer_order_li.sort_unstable_by(|&left, &right| {
+      key_buffer[left as usize]
+        .key
+        .cmp(&key_buffer[right as usize].key)
+    });
     self.buffer = buffer;
   }
 
@@ -591,6 +726,7 @@ impl TxnState {
   pub(crate) fn clear_state(&mut self) {
     self.buffer.clear();
     self.buffer_idx.clear();
+    self.buffer_order_li.clear();
     self.flushed_key_li.clear();
     self.flush_active = 0;
     self.flush_committed = 0;

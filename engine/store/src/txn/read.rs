@@ -15,8 +15,7 @@ use hipstr::LocalHipStr;
 use super::{
   SqlTxn,
   merge::{
-    self, MergeOut, PairLi, fill_value_li, flushed_key, key_sub_li, next_window_cap, pick_key_li,
-    scan_limit,
+    self, MergeOut, PairLi, fill_value_li, key_sub_li, next_window_cap, pick_key_li, scan_limit,
   },
   types::{MutationOverlay, OverlayEntry, RC_RETRY_MAX, TxnLifecycle},
 };
@@ -432,7 +431,6 @@ impl<B: KvClient> SqlTxn<B> {
     page: u32,
     reverse: bool,
   ) -> Result<PairLi> {
-    let idx_li = self.flushed_index(begin, end)?;
     let mut ts = if self.isolation.is_read_committed() {
       Some(self.read_ts().await?)
     } else {
@@ -440,14 +438,19 @@ impl<B: KvClient> SqlTxn<B> {
     };
     let mut attempt = 0;
     loop {
-      let result = if reverse {
-        self
-          .scan_reverse_window(begin, end, (cap, page), ts, &idx_li)
-          .await
-      } else {
-        self
-          .scan_forward_window(begin, end, (cap, page), ts, &idx_li)
-          .await
+      let result = match ts {
+        None => self.scan_plain(begin, end, (cap, page), reverse).await,
+        Some(stmt_ts) => {
+          if reverse {
+            self
+              .scan_reverse_window(begin, end, (cap, page), stmt_ts)
+              .await
+          } else {
+            self
+              .scan_forward_window(begin, end, (cap, page), stmt_ts)
+              .await
+          }
+        }
       };
       match result {
         Err(Error::Kv(KvError::Conflict)) if ts.is_some() && self.can_rc_retry(attempt) => {
@@ -459,45 +462,103 @@ impl<B: KvClient> SqlTxn<B> {
       }
     }
   }
-  fn flushed_index(&self, begin: &[u8], end: &[u8]) -> Result<Vec<u32>> {
-    let key_li = self.txn.state().flushed_key_li();
-    let mut idx_li = Vec::new();
-    for (index, key) in key_li.iter().enumerate() {
-      if key.as_slice() < begin || (!end.is_empty() && key.as_slice() >= end) {
-        continue;
-      }
-      let idx =
-        u32::try_from(index).map_err(|_| Error::CorruptRow("flushed key index overflow"))?;
-      idx_li.push(idx);
-    }
-    idx_li
-      .sort_unstable_by(|&left, &right| flushed_key(key_li, left).cmp(flushed_key(key_li, right)));
-    Ok(idx_li)
-  }
-  fn flushed_bound(
-    &self,
-    idx_li: &[u32],
-    low: &[u8],
-    high: &[u8],
-    cap: usize,
+
+  /// Streams snapshot pages and merges the local overlay without partitioning
+  /// flushed keys: the KV transaction already merges its flushed write set.
+  async fn scan_plain(
+    &mut self,
+    begin: &[u8],
+    end: &[u8],
+    cap_page: (usize, u32),
     reverse: bool,
-  ) -> Option<Vec<u8>> {
-    let key_li = self.txn.state().flushed_key_li();
-    let start = idx_li.partition_point(|&idx| flushed_key(key_li, idx) < low);
-    let stop = if high.is_empty() {
-      idx_li.len()
+  ) -> Result<PairLi> {
+    let (cap, page) = cap_page;
+    let mut out = MergeOut::new(cap);
+    let mut overlay_cursor = None;
+    let mut cursor = if reverse {
+      end.to_vec()
     } else {
-      idx_li.partition_point(|&idx| flushed_key(key_li, idx) < high)
+      begin.to_vec()
     };
+    loop {
+      if out.is_full() {
+        return Ok(out.finish());
+      }
+      let base = if reverse {
+        self.base_scan(begin, &cursor, page, None, true).await?
+      } else {
+        self.base_scan(&cursor, end, page, None, false).await?
+      };
+      let exhausted = base.len() < page as usize;
+      let last = base.last().map(|(key, _)| key.clone());
+      let overlay_opt = self.overlay().filter(|overlay| !overlay.is_empty());
+      let full = if reverse {
+        merge::merge_reverse(
+          overlay_opt,
+          &mut out,
+          base,
+          begin,
+          &mut overlay_cursor,
+          &cursor,
+        )
+      } else {
+        merge::merge_forward(
+          overlay_opt,
+          &mut out,
+          base,
+          &cursor,
+          &mut overlay_cursor,
+          end,
+        )
+      };
+      if full {
+        return Ok(out.finish());
+      }
+      if exhausted {
+        let overlay_opt = self.overlay().filter(|overlay| !overlay.is_empty());
+        if reverse {
+          merge::drain_reverse(overlay_opt, &mut out, begin, &overlay_cursor, &cursor);
+        } else {
+          merge::drain_forward(overlay_opt, &mut out, &cursor, &overlay_cursor, end);
+        }
+        return Ok(out.finish());
+      }
+      let Some(last) = last else {
+        break;
+      };
+      if reverse {
+        if last.as_slice() <= begin || last.as_slice() >= cursor.as_slice() {
+          break;
+        }
+        cursor = last;
+      } else {
+        let next = next_key(&last);
+        if (!end.is_empty() && next.as_slice() >= end) || next <= cursor {
+          break;
+        }
+        cursor = next;
+      }
+    }
+    let overlay_opt = self.overlay().filter(|overlay| !overlay.is_empty());
+    if reverse {
+      merge::drain_reverse(overlay_opt, &mut out, begin, &overlay_cursor, &cursor);
+    } else {
+      merge::drain_forward(overlay_opt, &mut out, &cursor, &overlay_cursor, end);
+    }
+    Ok(out.finish())
+  }
+  fn flushed_bound(&self, low: &[u8], high: &[u8], cap: usize, reverse: bool) -> Option<Vec<u8>> {
+    let state = self.txn.state();
+    let (start, stop) = state.flushed_sorted_range(low, high);
     if stop.saturating_sub(start) <= cap {
       return None;
     }
     if reverse {
-      let kth = idx_li.get(stop.saturating_sub(cap))?;
-      Some(flushed_key(key_li, *kth).to_vec())
+      let pos = stop.saturating_sub(cap);
+      state.flushed_sorted_key(pos).map(<[u8]>::to_vec)
     } else {
-      let kth = idx_li.get(start.saturating_add(cap).saturating_sub(1))?;
-      Some(next_key(flushed_key(key_li, *kth)))
+      let pos = start.saturating_add(cap).saturating_sub(1);
+      state.flushed_sorted_key(pos).map(next_key)
     }
   }
   fn local_bound(&self, low: &[u8], high: &[u8], cap: usize, reverse: bool) -> Option<Vec<u8>> {
@@ -550,8 +611,6 @@ impl<B: KvClient> SqlTxn<B> {
     &mut self,
     low: &[u8],
     high: Option<&[u8]>,
-    ts: Option<u64>,
-    idx_li: &[u32],
   ) -> Result<(MutationOverlay, usize, usize)> {
     let mut overlay = self.local_overlay_window(low, high);
     let mut cnt = 0_usize;
@@ -564,23 +623,15 @@ impl<B: KvClient> SqlTxn<B> {
           .saturating_add(last.value.as_ref().map_or(0, Vec::len));
       }
     }
-    if ts.is_none() {
-      return Ok((overlay, cnt, byte));
-    }
-    let key_li = self.txn.state().flushed_key_li();
-    let start = idx_li.partition_point(|&idx| flushed_key(key_li, idx) < low);
-    let stop = match high {
-      Some(high) => idx_li.partition_point(|&idx| flushed_key(key_li, idx) < high),
-      None => idx_li.len(),
+    let fetch_li: Vec<Vec<u8>> = {
+      let state = self.txn.state();
+      let (start, stop) = state.flushed_sorted_range(low, high.unwrap_or(&[]));
+      (start..stop)
+        .filter_map(|pos| state.flushed_sorted_key(pos))
+        .filter(|key| !overlay.contains_key(*key))
+        .map(<[u8]>::to_vec)
+        .collect()
     };
-    let fetch_li: Vec<Vec<u8>> = idx_li
-      .get(start..stop)
-      .map_or(&[][..], |slice| slice)
-      .iter()
-      .map(|&idx| flushed_key(key_li, idx))
-      .filter(|key| !overlay.contains_key(*key))
-      .map(<[u8]>::to_vec)
-      .collect();
     if !fetch_li.is_empty() {
       let result = self
         .txn
@@ -610,15 +661,14 @@ impl<B: KvClient> SqlTxn<B> {
     begin: &[u8],
     end: &[u8],
     cap_page: (usize, u32),
-    ts: Option<u64>,
-    idx_li: &[u32],
+    ts: u64,
   ) -> Result<PairLi> {
     let (cap, page) = cap_page;
     let mut out = MergeOut::new(cap);
     let mut key_cap = 1_usize;
     let mut start = begin.to_vec();
     loop {
-      let flushed_bound = self.flushed_bound(idx_li, &start, end, key_cap, false);
+      let flushed_bound = self.flushed_bound(&start, end, key_cap, false);
       let local_bound = self.local_bound(&start, end, key_cap, false);
       let window_end = [
         flushed_bound,
@@ -632,14 +682,14 @@ impl<B: KvClient> SqlTxn<B> {
         Some(bound) => bound,
         None => end,
       };
-      let (overlay, cnt, byte) = self
-        .window_overlay(&start, window_end.as_deref(), ts, idx_li)
-        .await?;
+      let (overlay, cnt, byte) = self.window_overlay(&start, window_end.as_deref()).await?;
       let overlay_opt = (!overlay.is_empty()).then_some(&overlay);
       let mut overlay_cursor = None;
       let mut cursor = start.clone();
       loop {
-        let base = self.base_scan(&cursor, bound, page, ts, false).await?;
+        let base = self
+          .base_scan(&cursor, bound, page, Some(ts), false)
+          .await?;
         let exhausted = base.len() < page as usize;
         let last = base.last().map(|(key, _)| key.clone());
         let full = merge::merge_forward(
@@ -685,28 +735,27 @@ impl<B: KvClient> SqlTxn<B> {
     begin: &[u8],
     end: &[u8],
     cap_page: (usize, u32),
-    ts: Option<u64>,
-    idx_li: &[u32],
+    ts: u64,
   ) -> Result<PairLi> {
     let (cap, page) = cap_page;
     let mut out = MergeOut::new(cap);
     let mut key_cap = 1_usize;
     let mut high = end.to_vec();
     loop {
-      let flushed_bound = self.flushed_bound(idx_li, begin, &high, key_cap, true);
+      let flushed_bound = self.flushed_bound(begin, &high, key_cap, true);
       let local_bound = self.local_bound(begin, &high, key_cap, true);
       let window_low = match [flushed_bound, local_bound].into_iter().flatten().max() {
         Some(low) if low.as_slice() > begin => low,
         _ => begin.to_vec(),
       };
-      let (overlay, cnt, byte) = self
-        .window_overlay(&window_low, Some(&high), ts, idx_li)
-        .await?;
+      let (overlay, cnt, byte) = self.window_overlay(&window_low, Some(&high)).await?;
       let overlay_opt = (!overlay.is_empty()).then_some(&overlay);
       let mut overlay_cursor = None;
       let mut cursor = high.clone();
       loop {
-        let base = self.base_scan(&window_low, &cursor, page, ts, true).await?;
+        let base = self
+          .base_scan(&window_low, &cursor, page, Some(ts), true)
+          .await?;
         let exhausted = base.len() < page as usize;
         let last = base.last().map(|(key, _)| key.clone());
         let full = merge::merge_reverse(

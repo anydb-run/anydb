@@ -319,10 +319,6 @@ pub(super) fn scan_limit(limit: u32) -> (usize, u32) {
   (cap, cap.min(SCAN_PAGE_MAX as usize).max(1) as u32)
 }
 
-pub(super) fn flushed_key(key_li: &[Vec<u8>], idx: u32) -> &[u8] {
-  key_li.get(idx as usize).map_or(&[][..], Vec::as_slice)
-}
-
 pub(super) fn next_window_cap(cnt: usize, byte: usize) -> usize {
   if cnt == 0 {
     return 1;
