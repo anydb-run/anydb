@@ -65,6 +65,48 @@ fn row_a() -> Vec<(ColId, OwnedDatum)> {
 }
 
 #[test]
+fn encode_row_xmin_writes_real_crc32_and_detects_any_payload_bit_flip() -> TestResult {
+  let mut meta = table_meta();
+  meta.column_li = vec![ColumnMeta::new(ColId::new(1), "text", SqlType::Text)];
+  let value_li = vec![(ColId::new(1), OwnedDatum::Text("alpha".into()))];
+  let xmin = 0x1234_5678;
+  let tagged = encode_row_xmin(&value_li, xmin)?;
+
+  // Layout: 6-byte header, one id byte, one u16 offset, 5 payload bytes,
+  // then the nine-byte trailer `header | crc32_le | xmin_le`.
+  let payload_end = tagged.len() - 9;
+  let payload_start = payload_end - 5;
+  assert_eq!(payload_start, 9);
+  let trailer = &tagged[payload_end..];
+  assert_eq!(trailer[0], 0b1000);
+  let mut hasher = Hasher::new();
+  hasher.update(&5_u32.to_le_bytes());
+  hasher.update(b"alpha");
+  assert_eq!(
+    u32::from_le_bytes([trailer[1], trailer[2], trailer[3], trailer[4]]),
+    hasher.finalize()
+  );
+  assert_eq!(
+    u32::from_le_bytes([trailer[5], trailer[6], trailer[7], trailer[8]]),
+    xmin
+  );
+
+  let projection = [ColId::new(1)];
+  assert_eq!(decode_row(&tagged, &projection, &meta)?, value_li);
+  for position in payload_start..payload_end {
+    for bit in 0..8_u8 {
+      let mut corrupt = tagged.clone();
+      corrupt[position] ^= 1 << bit;
+      assert!(
+        decode_row(&corrupt, &projection, &meta).is_err(),
+        "bit {bit} of payload byte {position} was not detected"
+      );
+    }
+  }
+  Ok(())
+}
+
+#[test]
 fn default_rows_carry_no_trailer_and_explicit_forms_do() -> TestResult {
   let plain = encode_row(&row_a())?;
   assert_eq!(plain[1] & 0x02, 0);
