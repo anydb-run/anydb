@@ -343,9 +343,18 @@ pub(crate) fn push_change_invalidation_li(change: &CdcChange, out_li: &mut Vec<I
     // A resume in the same batch must not coalesce away a revocation.
     if let Some(org_id) = parse_org_key(key)
       && is_org_meta_row_key(key)
-      && OrgMetaRow::revokes(key, change.value.as_deref(), org_id, EngineKind::Pg)
     {
-      out_li.push(InvalidationKey::OrgRevoked { org_id });
+      let raw = change.value.as_deref();
+      let mut revoked = false;
+      for engine in EngineKind::ALL {
+        if OrgMetaRow::revokes(key, raw, org_id, engine) {
+          revoked = true;
+          out_li.push(InvalidationKey::OrgRevoked { org_id, engine });
+        }
+      }
+      if !revoked {
+        out_li.push(org_key(msg));
+      }
     } else {
       out_li.push(org_key(msg));
     }

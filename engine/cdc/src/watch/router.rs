@@ -286,7 +286,7 @@ impl<W: RemoteWake> WatchRouter<W> {
     let mut report = WatchReport::default();
     let error = self.flush_sys_dirty(&mut report);
     if matched > 0 {
-      if matches!(key, InvalidationKey::OrgRevoked { .. })
+      if key.is_org_revoked()
         && let Some(&(core, _)) = self.state.scratch_target.iter().find(|(core, _)| {
           self.state.sys_meta_dirty[*core]
             .as_ref()
