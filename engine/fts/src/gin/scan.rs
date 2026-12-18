@@ -417,12 +417,7 @@ fn merge_run(out: &mut DocSet, run: BTreeMap<u64, RoaringBitmap>) {
 ///
 /// The scan visits delta keys in ascending generation order, so recording
 /// each key's `(offset, operation)` leaves the newest operation per offset.
-fn merge_chunk_delta(
-  out: &mut BTreeMap<u64, DeltaOverlay>,
-  chunk: u64,
-  offset: u32,
-  live: bool,
-) {
+fn merge_chunk_delta(out: &mut BTreeMap<u64, DeltaOverlay>, chunk: u64, offset: u32, live: bool) {
   out.entry(chunk).or_default().record(offset, live);
 }
 
@@ -434,7 +429,12 @@ pub(crate) fn merge_map_delta(
   offset: u32,
   live: bool,
 ) {
-  merge_chunk_delta(out.entry(escaped.to_vec()).or_default(), chunk, offset, live);
+  merge_chunk_delta(
+    out.entry(escaped.to_vec()).or_default(),
+    chunk,
+    offset,
+    live,
+  );
 }
 
 /// Escapes one lexeme into its key form.

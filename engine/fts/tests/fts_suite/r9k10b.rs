@@ -12,7 +12,7 @@ use anydb_index::Handle;
 use anydb_kv_mock::MockCluster;
 
 use crate::support::{
-  TestError, allocator, begin, compact, generation_start, run, search, scan::page_li, write_at,
+  TestError, allocator, begin, compact, generation_start, run, scan::page_li, search, write_at,
 };
 
 fn direct_gin(phys: i64, index: u64) -> Result<ShardedGin, TestError> {
@@ -212,9 +212,10 @@ fn r9k10b_same_generation_same_shard_multi_offset_merge() -> Result<(), TestErro
       report.chunk_write_cnt, 1,
       "three same-generation offsets of one shard merge into one chunk write"
     );
-    assert_eq!(search(&gin, &mut txn, &TsQuery::lexeme("merge")).await?, [
-      10, 11, 12
-    ]);
+    assert_eq!(
+      search(&gin, &mut txn, &TsQuery::lexeme("merge")).await?,
+      [10, 11, 12]
+    );
 
     // Same generation overwrites the same key with a tombstone.
     {
@@ -228,15 +229,17 @@ fn r9k10b_same_generation_same_shard_multi_offset_merge() -> Result<(), TestErro
         )
         .await?;
     }
-    assert_eq!(search(&gin, &mut txn, &TsQuery::lexeme("merge")).await?, [
-      10, 12
-    ]);
+    assert_eq!(
+      search(&gin, &mut txn, &TsQuery::lexeme("merge")).await?,
+      [10, 12]
+    );
     let report = compact(&gin, &mut txn).await?;
     assert_eq!(report.delta_cnt, 1);
     assert_eq!(report.chunk_write_cnt, 1);
-    assert_eq!(search(&gin, &mut txn, &TsQuery::lexeme("merge")).await?, [
-      10, 12
-    ]);
+    assert_eq!(
+      search(&gin, &mut txn, &TsQuery::lexeme("merge")).await?,
+      [10, 12]
+    );
     Ok(())
   })
 }
@@ -263,9 +266,7 @@ fn r9k10b_invalid_delta_value_is_rejected() -> Result<(), TestError> {
     let key = gin.key().delta_key(0, "alpha", 0, 1)?;
     {
       let mut store = TiKvGinStore::new(&mut txn);
-      store
-        .put(&key, &[0x02], TimeoutBudget::empty())
-        .await?;
+      store.put(&key, &[0x02], TimeoutBudget::empty()).await?;
     }
     assert!(matches!(
       search(&gin, &mut txn, &TsQuery::lexeme("alpha")).await,
