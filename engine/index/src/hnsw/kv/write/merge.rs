@@ -160,13 +160,12 @@ impl<B: KvClient> KvHnswIndex<B> {
     // edge that the deleted node never reports as its own neighbor, so each
     // affected level is scanned for rows that still reference any cleaned node.
     let cleanup_set: HashSet<u64> = cleanup_li.iter().copied().collect();
+    let mut edge_write_li: Vec<(AdjKey, NodeAdj)> = Vec::new();
     let max_layer = cleanup_li
       .iter()
       .map(|node| level_of(*node, config.m, config.max_level))
-      .max()
-      .unwrap_or(0);
-    let mut edge_write_li: Vec<(AdjKey, NodeAdj)> = Vec::new();
-    for layer in 0..=max_layer {
+      .max();
+    for layer in max_layer.into_iter().flat_map(|max| 0..=max) {
       let layer_u8 = u8::try_from(layer).map_err(|_| Error::IdOverflow)?;
       let mut level_prefix = self.tag_key(ADJACENCY_TAG);
       level_prefix.push(layer_u8);
