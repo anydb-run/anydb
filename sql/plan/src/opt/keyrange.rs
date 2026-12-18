@@ -630,7 +630,20 @@ fn literal_value(
     ExprNode::Text(value) => Some(RangeValue::Raw(Vec::from(value.as_bytes()))),
     // A cast is only peeled when it does not reinterpret the literal; a
     // `CAST('5' AS int8)` must keep its integer key encoding or stay unpruned.
-    ExprNode::Cast { arg, to, .. } => cast_value(literal_value(plan, *arg, param_value_li)?, *to),
+    ExprNode::Cast { arg, to, type_mod } => {
+      if *type_mod >= 0 {
+        return None;
+      }
+      let from_ty = plan.expr_ty(*arg).sql_type;
+      let value = literal_value(plan, *arg, param_value_li)?;
+      if is_text_cast_type(from_ty)
+        && is_text_cast_type(*to)
+        && !is_lossless_text_cast(from_ty, *to, *type_mod)
+      {
+        return None;
+      }
+      cast_value(value, *to)
+    }
     ExprNode::Unary {
       op: UnaryOp::Neg,
       arg,
@@ -829,6 +842,76 @@ const fn is_text_type(ty: SqlType) -> bool {
       | SqlType::Name
       | SqlType::Bytea
   )
+}
+
+/// Whether `ty` is a character-string type whose casts can change stored bytes.
+pub fn is_text_cast_type(ty: SqlType) -> bool {
+  matches!(
+    ty,
+    SqlType::Text | SqlType::Varchar | SqlType::Char | SqlType::Bpchar | SqlType::Name
+  )
+}
+
+/// Whether a text cast leaves every string byte-for-byte unchanged.
+///
+/// Fixed-width `char`/`bpchar` values pad and trim trailing spaces, and `name`
+/// truncates values above its limit, so only unmodified casts among `text`,
+/// `varchar`, and `name` (and never a length-modified type) stay exact.
+pub fn is_lossless_text_cast(from: SqlType, to: SqlType, type_mod: i32) -> bool {
+  if type_mod >= 0 || !is_text_cast_type(from) || !is_text_cast_type(to) {
+    return false;
+  }
+  from == to
+    || matches!(
+      (from, to),
+      (
+        SqlType::Text | SqlType::Varchar | SqlType::Name,
+        SqlType::Text | SqlType::Varchar
+      )
+    )
+}
+
+const fn signed_int_rank(ty: SqlType) -> Option<u8> {
+  match ty {
+    SqlType::Int1 => Some(1),
+    SqlType::Int2 => Some(2),
+    SqlType::Int4 => Some(3),
+    SqlType::Int8 => Some(4),
+    SqlType::Int128 => Some(5),
+    _ => None,
+  }
+}
+
+const fn unsigned_int_rank(ty: SqlType) -> Option<u8> {
+  match ty {
+    SqlType::Uint1 => Some(1),
+    SqlType::Uint2 => Some(2),
+    SqlType::Uint4 | SqlType::Oid => Some(3),
+    SqlType::Uint8 => Some(4),
+    SqlType::Uint128 => Some(5),
+    _ => None,
+  }
+}
+
+/// Whether a column-side cast preserves every value and its sort order.
+///
+/// Only unspecified-width widening between same-signedness integer types and
+/// byte-identical text widening qualify; narrowing casts and the trailing-space
+/// semantics of `char`/`bpchar` must keep the cast in the residual filter.
+pub fn is_lossless_widening_cast(from: SqlType, to: SqlType, type_mod: i32) -> bool {
+  if from == SqlType::Unknown || type_mod >= 0 {
+    return false;
+  }
+  if from == to {
+    return true;
+  }
+  if let (Some(from_rank), Some(to_rank)) = (signed_int_rank(from), signed_int_rank(to)) {
+    return from_rank < to_rank;
+  }
+  if let (Some(from_rank), Some(to_rank)) = (unsigned_int_rank(from), unsigned_int_rank(to)) {
+    return from_rank < to_rank;
+  }
+  is_lossless_text_cast(from, to, type_mod)
 }
 
 fn next_key(key: &[u8]) -> Option<Vec<u8>> {

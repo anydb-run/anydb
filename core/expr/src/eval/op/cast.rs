@@ -1,6 +1,6 @@
 //! One slice of the scalar operator kernel.
 
-use core::str::FromStr;
+use core::{iter::repeat_n, str::FromStr};
 use std::{
   borrow::Cow,
   net::{Ipv4Addr, Ipv6Addr},
@@ -46,6 +46,7 @@ pub(crate) fn cast_value_mod<'a>(
   if value.is_null() {
     return Ok(Datum::Null);
   }
+  let text_mod = type_mod >= 0 && is_character_type(to);
   // `Datum::Array` reports the generic `anyarray` tag; resolve the concrete
   // array type from the element tag so the element pair drives the matrix.
   let from = match value {
@@ -84,7 +85,7 @@ pub(crate) fn cast_value_mod<'a>(
       wall.to_zoned_datetime(ctx.time_zone())?.timestamp(),
     ));
   }
-  if from == to {
+  if from == to && !text_mod {
     return Ok(value);
   }
   // A catalog vector is an array with zero-based subscripts; widening it to a
@@ -145,7 +146,12 @@ pub(crate) fn cast_value_mod<'a>(
           from: from.name(),
           to: to.name(),
         })))?;
-      Ok(Datum::Text(ctx.alloc_text_owned(rendered)))
+      let text = Datum::Text(ctx.alloc_text_owned(rendered));
+      if text_mod {
+        apply_text_type_mod(text, to, type_mod, ctx)
+      } else {
+        Ok(text)
+      }
     }
     SqlType::Bytea | SqlType::Raw | SqlType::Blob => cast_to_bytea(value, ctx),
     SqlType::Set64 => cast_to_integer(value, SqlType::Uint8),
@@ -187,6 +193,47 @@ pub(crate) fn cast_value_mod<'a>(
       to: to.name(),
     }))),
   }
+}
+
+/// Whether `ty` is a SQL character type carrying a length modifier.
+const fn is_character_type(ty: SqlType) -> bool {
+  matches!(ty, SqlType::Varchar | SqlType::Bpchar | SqlType::Char)
+}
+
+/// Applies PostgreSQL's character type-modifier rule.
+///
+/// The modifier packs the declared width with a four-byte header, so the width
+/// is `type_mod - 4`. `varchar(n)` truncates overlong input to `n` characters,
+/// while `char(n)` also pads shorter input with spaces to exactly `n`
+/// characters. Both operations count Unicode scalar values, matching the
+/// database encoding rather than UTF-8 bytes.
+fn apply_text_type_mod<'a>(
+  value: Datum<'a>,
+  to: SqlType,
+  type_mod: i32,
+  ctx: &'a EvalCtx<'a>,
+) -> Result<Datum<'a>> {
+  let width = usize::try_from(type_mod - 4)
+    .ok()
+    .filter(|width| *width > 0);
+  let (Some(width), Datum::Text(raw)) = (width, value) else {
+    return Ok(value);
+  };
+  let char_cnt = raw.chars().count();
+  if char_cnt <= width {
+    if to == SqlType::Varchar {
+      return Ok(Datum::Text(raw));
+    }
+    let mut padded = String::with_capacity(raw.len() + (width - char_cnt));
+    padded.push_str(raw);
+    padded.extend(repeat_n(' ', width - char_cnt));
+    return Ok(Datum::Text(ctx.alloc_text_owned(padded)));
+  }
+  let end = raw
+    .char_indices()
+    .nth(width)
+    .map_or(raw.len(), |(index, _)| index);
+  Ok(Datum::Text(ctx.alloc_text_owned(raw[..end].to_owned())))
 }
 
 /// Casts to one zero-based catalog vector (`int2vector` or `oidvector`).

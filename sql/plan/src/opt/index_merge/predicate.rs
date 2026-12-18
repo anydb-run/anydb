@@ -1,4 +1,5 @@
 use super::*;
+use crate::opt::keyrange::{is_lossless_text_cast, is_lossless_widening_cast, is_text_cast_type};
 
 pub(super) fn encode_range_pred(
   plan: &PlanRef<'_>,
@@ -197,55 +198,17 @@ pub(super) fn extract_col_pred(
   })
 }
 
-pub(super) const fn signed_int_rank(ty: SqlType) -> Option<u8> {
-  match ty {
-    SqlType::Int1 => Some(1),
-    SqlType::Int2 => Some(2),
-    SqlType::Int4 => Some(3),
-    SqlType::Int8 => Some(4),
-    SqlType::Int128 => Some(5),
-    _ => None,
-  }
-}
-
-pub(super) const fn unsigned_int_rank(ty: SqlType) -> Option<u8> {
-  match ty {
-    SqlType::Uint1 => Some(1),
-    SqlType::Uint2 => Some(2),
-    SqlType::Uint4 | SqlType::Oid => Some(3),
-    SqlType::Uint8 => Some(4),
-    SqlType::Uint128 => Some(5),
-    _ => None,
-  }
-}
-
 pub(super) const fn is_text_family(ty: SqlType) -> bool {
   matches!(ty, SqlType::Text | SqlType::Varchar | SqlType::Char)
-}
-
-pub(super) fn is_safe_col_cast(from_ty: SqlType, to_ty: SqlType) -> bool {
-  if from_ty == SqlType::Unknown {
-    return false;
-  }
-  if from_ty == to_ty {
-    return true;
-  }
-  if let (Some(from_rank), Some(to_rank)) = (signed_int_rank(from_ty), signed_int_rank(to_ty)) {
-    return from_rank <= to_rank;
-  }
-  if let (Some(from_rank), Some(to_rank)) = (unsigned_int_rank(from_ty), unsigned_int_rank(to_ty)) {
-    return from_rank <= to_rank;
-  }
-  is_text_family(from_ty) && is_text_family(to_ty)
 }
 
 pub(super) fn unwrap_col_slot(plan: &PlanRef<'_>, mut expr: ExprId) -> Option<usize> {
   while let Some(node) = plan.expr.node(expr) {
     match node {
       ExprNode::Column(slot) => return Some(*slot as usize),
-      ExprNode::Cast { arg, to, .. } => {
+      ExprNode::Cast { arg, to, type_mod } => {
         let from_ty = plan.expr_ty(*arg).sql_type;
-        if is_safe_col_cast(from_ty, *to) {
+        if is_lossless_widening_cast(from_ty, *to, *type_mod) {
           expr = *arg;
         } else {
           return None;
@@ -275,9 +238,9 @@ pub(super) fn literal_text<'a>(plan: &'a PlanRef<'_>, mut expr: ExprId) -> Optio
         Slot::Literal(BoundValue::Text(s)) => return Some(s.as_str()),
         _ => return None,
       },
-      ExprNode::Cast { arg, to, .. } => {
+      ExprNode::Cast { arg, to, type_mod } => {
         let from_ty = plan.expr_ty(*arg).sql_type;
-        if is_text_family(from_ty) && is_text_family(*to) {
+        if is_lossless_text_cast(from_ty, *to, *type_mod) {
           expr = *arg;
         } else {
           return None;
@@ -379,8 +342,17 @@ pub(super) fn eval_literal_datum(
         _ => None,
       }
     }
-    ExprNode::Cast { arg, to, .. } => {
+    ExprNode::Cast { arg, to, type_mod } => {
+      if *type_mod >= 0 {
+        return None;
+      }
       let (inner, inner_ty) = eval_literal_datum(plan, *arg)?;
+      if is_text_cast_type(inner_ty)
+        && is_text_cast_type(*to)
+        && !is_lossless_text_cast(inner_ty, *to, *type_mod)
+      {
+        return None;
+      }
       // Timezone-dependent `timestamptz` casts rely on the session timezone,
       // which the stateless planner does not carry.
       if *to == SqlType::TimestampTz && inner_ty != SqlType::TimestampTz {
