@@ -5,9 +5,7 @@ use core::cell::RefCell;
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{AdaptiveWindow, ColId, IndexId, OwnedDatum, TimeoutBudget};
-use anydb_catalog::{
-  ColumnMeta, FIRST_USER_OID, IndexKind, IndexMeta, IndexState, TableMeta,
-};
+use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexKind, IndexMeta, IndexState, TableMeta};
 use anydb_ddl::{
   DEFAULT_DDL_SHARD_CNT, DdlExecutor, GinBackfillHost, GinPage, HnswBuildCall, HnswBuildTarget,
   SafePointReq,
@@ -330,12 +328,18 @@ fn r9k8_btree_backfill_merges_concurrent_update_and_delete() -> TestResult {
         index.clone(),
         ColId::new(1),
         1,
-        SafePointReq { pd: &pd, req: call(&abort) },
+        SafePointReq {
+          pd: &pd,
+          req: call(&abort),
+        },
       )
       .await?;
     assert_eq!(report.backfilled_n, 6);
     assert!(pd.armed(), "B-tree backfill never armed a GC barrier");
-    assert!(pd.released(), "B-tree backfill never released its GC barrier");
+    assert!(
+      pd.released(),
+      "B-tree backfill never released its GC barrier"
+    );
     {
       let state = hook.state.borrow();
       assert!(state.hook_err.is_none(), "{:?}", state.hook_err);
@@ -358,13 +362,7 @@ fn r9k8_btree_backfill_merges_concurrent_update_and_delete() -> TestResult {
       .clone();
     let spec = read_store.prepare_backfill(&index_meta)?;
     let mut expected = Vec::new();
-    for (handle, name) in [
-      (1_i64, "a2"),
-      (3, "c"),
-      (4, "d"),
-      (5, "e"),
-      (6, "f"),
-    ] {
+    for (handle, name) in [(1_i64, "a2"), (3, "c"), (4, "d"), (5, "e"), (6, "f")] {
       let row = Row::from_field_li(row_text(handle, name));
       if let Some(entry) = spec.entry(&row, &Handle::Int(handle))? {
         expected.push((entry.key, entry.value));
@@ -473,9 +471,11 @@ fn r9k8_hnsw_backfill_drops_concurrently_updated_and_deleted_rows() -> TestResul
     let cluster = MockCluster::new();
     seed_parent(&cluster, 1).await?;
     let mut meta = table_meta(1, 202, 206_848, None);
-    meta
-      .column_li
-      .push(ColumnMeta::new(ColId::new(3), "embedding", anydb_base::SqlType::Vector));
+    meta.column_li.push(ColumnMeta::new(
+      ColId::new(3),
+      "embedding",
+      anydb_base::SqlType::Vector,
+    ));
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut writer = begin(&cluster).await?;
     for (handle, vector) in [
@@ -483,7 +483,11 @@ fn r9k8_hnsw_backfill_drops_concurrently_updated_and_deleted_rows() -> TestResul
       (2, [0.0, 1.0, 0.0]),
       (3, [0.0, 0.0, 1.0]),
     ] {
-      store.insert(&mut writer, &Handle::Int(handle), &row_vector(handle, vector))?;
+      store.insert(
+        &mut writer,
+        &Handle::Int(handle),
+        &row_vector(handle, vector),
+      )?;
     }
     writer.commit().await?;
 

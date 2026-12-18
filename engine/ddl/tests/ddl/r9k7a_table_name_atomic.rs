@@ -20,20 +20,19 @@ async fn name_rows(
   let kv = backend(cluster)?;
   let ts = kv.tso().await?;
   Ok(
-    kv
-      .scan(ScanReq {
-        begin,
-        end,
-        limit: 64,
-        ts,
-        mode: ReadMode::Leader,
-        busy_threshold_ms: 0,
-        not_fill_cache: true,
-        request_source: "test".into(),
-        budget,
-        now: Instant::now(),
-      })
-      .await?,
+    kv.scan(ScanReq {
+      begin,
+      end,
+      limit: 64,
+      ts,
+      mode: ReadMode::Leader,
+      busy_threshold_ms: 0,
+      not_fill_cache: true,
+      request_source: "test".into(),
+      budget,
+      now: Instant::now(),
+    })
+    .await?,
   )
 }
 
@@ -53,7 +52,13 @@ fn r9k7a_create_drop_and_name_key_share_one_transaction() -> TestResult {
     executor.create_table(&meta, budget).await?;
     assert!(
       catalog
-        .table_exists_by_name(org_id, DatabaseId::new(DB_ID), SchemaId::new(SCHEMA_ID), "ORDERS", budget)
+        .table_exists_by_name(
+          org_id,
+          DatabaseId::new(DB_ID),
+          SchemaId::new(SCHEMA_ID),
+          "ORDERS",
+          budget
+        )
         .await?
     );
     assert_eq!(
@@ -123,7 +128,12 @@ fn r9k7a_create_drop_and_name_key_share_one_transaction() -> TestResult {
     // Drop requires the name key to exist: a missing index row aborts the drop.
     catalog
       .delete_table_name_entry(
-        TableKey::new(org_id, DatabaseId::new(DB_ID), SchemaId::new(SCHEMA_ID), next.table_id),
+        TableKey::new(
+          org_id,
+          DatabaseId::new(DB_ID),
+          SchemaId::new(SCHEMA_ID),
+          next.table_id,
+        ),
         "orders",
         budget,
       )
@@ -164,7 +174,11 @@ fn r9k7a_concurrent_same_name_create_has_one_winner() -> TestResult {
     .await;
     let ok_cnt = usize::from(res_a.is_ok()) + usize::from(res_b.is_ok());
     assert_eq!(ok_cnt, 1, "exactly one concurrent create must succeed");
-    let (winner, loser) = if res_a.is_ok() { (50_u64, 51_u64) } else { (51_u64, 50_u64) };
+    let (winner, loser) = if res_a.is_ok() {
+      (50_u64, 51_u64)
+    } else {
+      (51_u64, 50_u64)
+    };
 
     let org_id = OrgId::new(1);
     let db_id = DatabaseId::new(DB_ID);

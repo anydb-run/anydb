@@ -48,16 +48,9 @@ fn concurrent_ddl_of_two_orgs_has_zero_conflict() -> TestResult {
           .is_some()
       );
       assert!(
-        load_table(
-          &backend(&cluster)?,
-          org,
-          DB_ID,
-          SCHEMA_ID,
-          table_id,
-          budget,
-        )
-        .await?
-        .is_some()
+        load_table(&backend(&cluster)?, org, DB_ID, SCHEMA_ID, table_id, budget,)
+          .await?
+          .is_some()
       );
     }
     assert!(
