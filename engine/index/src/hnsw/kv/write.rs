@@ -19,7 +19,8 @@ use crate::{
   error::{Error, Result},
   hnsw::{
     codec::{
-      HnswConfig, HnswState, KvHnsw, MARKER_VALUE, decode_node_row, encode_node_row, encode_vector,
+      ADJACENCY_TAG, HnswConfig, HnswState, KvHnsw, MARKER_VALUE, decode_node_row,
+      encode_node_row, encode_vector,
     },
     graph::{degree_of, level_of},
     metric::{ord_distance, validate_vector},
@@ -360,7 +361,10 @@ impl<B: KvClient> KvHnswIndex<B> {
     Ok((config_row.is_none(), config))
   }
 
-  /// Persists one vector and its level-0 adjacency inside a caller transaction.
+  /// Persists one vector and its per-level adjacency inside a caller transaction.
+  ///
+  /// A rewrite keeps every persisted level of an existing node and refreshes
+  /// its quantized payload instead of overwriting only level 0.
   pub async fn put_node_in_txn<C: KvClient + Clone + 'static>(
     &mut self,
     txn: &mut TiKvTxn<C>,
@@ -392,12 +396,39 @@ impl<B: KvClient> KvHnswIndex<B> {
       return Err(Error::InvalidVector);
     }
     let quant = config.quant_kind.quantize(vector)?;
+    // Preserve every persisted level of an existing node, refreshing its
+    // quantized payload so a rewrite cannot strip the upper-layer rows that
+    // keep the graph connected above level 0.
+    let level = level_of(node, config.m, config.max_level);
+    let level0_key = self.adjacency_key(0, node);
+    let mut level0_neighbor_li = if neighbor_li.is_empty() {
+      match txn.get(&level0_key).await? {
+        Some(raw) => decode_node_row(&raw)?.neighbor_li,
+        None => Vec::new(),
+      }
+    } else {
+      neighbor_li.to_vec()
+    };
+    level0_neighbor_li.sort_unstable();
+    level0_neighbor_li.dedup();
+    let mut adj_li: Vec<(u8, Vec<u64>)> = Vec::with_capacity(level + 1);
+    adj_li.push((0, level0_neighbor_li));
+    for layer in 1..=level {
+      let layer_u8 = u8::try_from(layer).map_err(|_| Error::IdOverflow)?;
+      let key = self.adjacency_key(layer_u8, node);
+      let Some(raw) = txn.get(&key).await? else {
+        continue;
+      };
+      adj_li.push((layer_u8, decode_node_row(&raw)?.neighbor_li));
+    }
     self.stage_pending_mapping_in_txn(txn, node).await?;
     txn.put(&self.vector_key(node), &encode_vector(vector)?)?;
-    txn.put(
-      &self.adjacency_key(0, node),
-      &encode_node_row(neighbor_li, false, Some(&quant)),
-    )?;
+    for (layer_u8, neighbor_li) in adj_li {
+      txn.put(
+        &self.adjacency_key(layer_u8, node),
+        &encode_node_row(&neighbor_li, false, Some(&quant)),
+      )?;
+    }
     txn.put(&self.delta_key(node), &MARKER_VALUE)?;
     txn.delete(&self.tombstone_key(node))?;
     if config_row.is_none() {
