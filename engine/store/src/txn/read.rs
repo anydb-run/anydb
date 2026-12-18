@@ -1,0 +1,785 @@
+//! Snapshot reads and the bounded `READ COMMITTED` retry loop.
+//!
+//! Conflicting reads retry at a fresh timestamp within a bounded count; a
+//! paged scan restarts from its begin key so one statement keeps one snapshot.
+
+use core::ops::Bound;
+use std::time::Instant;
+
+use anydb_base::next_key;
+use anydb_kv::{GetReq, KvClient, KvError, ReadMode, ScanReq};
+use anydb_kv_proto::kvrpcpb::Assertion;
+use anydb_tuple::KeyBuf;
+use hipstr::LocalHipStr;
+
+use super::{
+  SqlTxn,
+  merge::{
+    self, MergeOut, PairLi, fill_value_li, flushed_key, key_sub_li, next_window_cap, pick_key_li,
+    scan_limit,
+  },
+  types::{MutationOverlay, OverlayEntry, RC_RETRY_MAX, TxnLifecycle},
+};
+use crate::error::{Error, Result};
+
+impl<B: KvClient> SqlTxn<B> {
+  /// Whether a pipelined flush already persisted `key` in the KV write buffer.
+  #[inline]
+  pub fn is_flushed_key(&self, key: &[u8]) -> bool {
+    self.txn.state().is_flushed_key(key)
+  }
+
+  /// Begins the snapshot of one statement.
+  pub async fn begin_stmt_snapshot(&mut self) -> Result<()> {
+    if !self.isolation.is_read_committed() {
+      return Ok(());
+    }
+    self.guard()?;
+    let ts = self.backend.tso().await?.max(self.start_ts());
+    self.observe_clock_ts(ts);
+    self.stmt_ts = Some(ts);
+    Ok(())
+  }
+  /// Ends the snapshot pinned by [`Self::begin_stmt_snapshot`].
+  #[inline]
+  pub fn end_stmt_snapshot(&mut self) {
+    self.stmt_ts = None;
+  }
+  /// Snapshot timestamp pinned for the current statement.
+  #[inline]
+  pub fn stmt_read_ts(&self) -> u64 {
+    self.stmt_ts.unwrap_or_else(|| self.start_ts())
+  }
+  /// Pins the snapshot of an autocommit statement to its transaction start.
+  pub fn pin_autocommit_snapshot(&mut self) -> Result<()> {
+    if !self.isolation.is_read_committed() {
+      return Ok(());
+    }
+    self.guard()?;
+    self.stmt_ts = Some(self.start_ts());
+    Ok(())
+  }
+  /// Whether an autocommit statement left no storage state to finish.
+  pub fn is_autocommit_read_pristine(&self) -> bool {
+    self.lifecycle == TxnLifecycle::Active
+      && self.isolation.is_read_committed()
+      && self
+        .write_ref()
+        .is_none_or(|state| state.overlay.is_empty() && state.lock_mode.is_empty())
+      && !self.txn.state().is_flushed()
+      && self.notice_li.is_empty()
+  }
+  async fn read_ts(&self) -> Result<u64> {
+    if !self.isolation.is_read_committed() {
+      return Ok(self.start_ts());
+    }
+    match self.stmt_ts {
+      Some(ts) => Ok(ts),
+      None => Ok(self.backend.tso().await?.max(self.start_ts())),
+    }
+  }
+  async fn refresh_read_ts(&mut self) -> Result<u64> {
+    let ts = self.backend.tso().await?.max(self.start_ts());
+    self.observe_clock_ts(ts);
+    if self.stmt_ts.is_some() {
+      self.stmt_ts = Some(ts);
+    }
+    Ok(ts)
+  }
+  #[inline]
+  const fn stmt_read_mode(&self) -> ReadMode {
+    if self.enable_rc_check_ts {
+      ReadMode::RcCheckTs
+    } else {
+      ReadMode::Leader
+    }
+  }
+  #[inline]
+  fn key_read_mode(&self, key: &[u8]) -> ReadMode {
+    if self
+      .write_ref()
+      .is_some_and(|state| state.lock_mode.contains_key(key))
+    {
+      ReadMode::Leader
+    } else {
+      self.stmt_read_mode()
+    }
+  }
+  fn scan_read_mode(&self, begin: &[u8], end: &[u8]) -> ReadMode {
+    if self.stmt_read_mode() != ReadMode::RcCheckTs {
+      return self.stmt_read_mode();
+    }
+    let locked = self.write_ref().is_some_and(|state| {
+      state.lock_mode.keys().any(|key| {
+        let key = key.as_slice();
+        key >= begin && (end.is_empty() || key < end)
+      })
+    });
+    if locked {
+      ReadMode::Leader
+    } else {
+      ReadMode::RcCheckTs
+    }
+  }
+  fn split_locked_pos(&self, key_li: &[Vec<u8>]) -> (Vec<usize>, Vec<usize>) {
+    let mut locked_pos_li = Vec::new();
+    let mut free_pos_li = Vec::new();
+    for (position, key) in key_li.iter().enumerate() {
+      if self
+        .write_ref()
+        .is_some_and(|state| state.lock_mode.contains_key(key.as_slice()))
+      {
+        locked_pos_li.push(position);
+      } else {
+        free_pos_li.push(position);
+      }
+    }
+    (locked_pos_li, free_pos_li)
+  }
+  fn check_retry_budget(&self) -> Result<()> {
+    self
+      .budget
+      .expired_kind(Instant::now())
+      .map_or(Ok(()), |kind| Err(Error::Timeout(kind)))
+  }
+  #[inline]
+  fn can_rc_retry(&self, attempt: u32) -> bool {
+    self.enable_rc_check_ts && attempt < RC_RETRY_MAX
+  }
+  async fn snapshot_get(&self, key: &[u8], ts: u64, mode: ReadMode) -> Result<Option<Vec<u8>>> {
+    let value_li = self
+      .backend
+      .get(GetReq {
+        key_li: vec![key.to_vec()],
+        ts,
+        mode,
+        budget: self.budget,
+        now: Instant::now(),
+        request_source: self.request_source.clone(),
+      })
+      .await?;
+    Ok(value_li.into_iter().next().flatten())
+  }
+  /// Reads a key batch directly from storage at a statement snapshot.
+  pub(super) async fn snapshot_batch_get(
+    &self,
+    key_li: &[Vec<u8>],
+    ts: u64,
+    mode: ReadMode,
+  ) -> Result<Vec<Option<Vec<u8>>>> {
+    Ok(
+      self
+        .backend
+        .get(GetReq {
+          key_li: key_li.to_vec(),
+          ts,
+          mode,
+          budget: self.budget,
+          now: Instant::now(),
+          request_source: self.request_source.clone(),
+        })
+        .await?,
+    )
+  }
+  /// Reads one key through the overlay and the transaction snapshot.
+  pub async fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+    self.guard()?;
+    if let Some(stack) = self.write_ref().and_then(|state| state.overlay.get(key))
+      && let Some(last) = stack.last()
+    {
+      return Ok(last.value.clone());
+    }
+    let flushed_key = self.txn.state().is_flushed_key(key);
+    let value = if self.isolation.is_read_committed() && !flushed_key {
+      let result = self.rc_get(key).await;
+      self.settle(result)?
+    } else {
+      let result = self.txn.get(key).await.map_err(Error::from);
+      self.settle(result)?
+    };
+    if self.isolation.is_serializable() {
+      self.write().read_key_li.insert(KeyBuf::from_slice(key));
+    }
+    Ok(value)
+  }
+  /// Verifies every pending `NotExist`/`Exist` assertion against committed
+  /// storage at the current statement snapshot.
+  pub async fn verify_pending_assertion(&mut self) -> Result<()> {
+    self.guard()?;
+    let mut key_li = Vec::new();
+    let mut not_exist_flag_li = Vec::new();
+    if let Some(state) = self.write_ref() {
+      for (key, stack) in &state.overlay {
+        let Some(last) = stack.last() else {
+          continue;
+        };
+        let assertion = state
+          .base_assertion
+          .get(key)
+          .and_then(|(_, assertion)| *assertion)
+          .or(last.assertion);
+        let Some(assertion @ (Assertion::NotExist | Assertion::Exist)) = assertion else {
+          continue;
+        };
+        key_li.push(key.as_slice().to_vec());
+        not_exist_flag_li.push(assertion == Assertion::NotExist);
+      }
+    }
+    if key_li.is_empty() {
+      return Ok(());
+    }
+    let rc = self.isolation.is_read_committed();
+    let (mut ts, mode) = if rc {
+      (self.read_ts().await?, self.stmt_read_mode())
+    } else {
+      (self.start_ts(), self.kv_cfg.read_mode)
+    };
+    let mut attempt = 0;
+    let value_li = loop {
+      match self.snapshot_batch_get(&key_li, ts, mode).await {
+        Err(Error::Kv(KvError::Conflict)) if rc && self.can_rc_retry(attempt) => {
+          self.check_retry_budget()?;
+          attempt += 1;
+          ts = self.refresh_read_ts().await?;
+        }
+        other => break self.settle(other)?,
+      }
+    };
+    for (flag, value) in not_exist_flag_li.into_iter().zip(value_li) {
+      if flag == value.is_some() {
+        let err = if flag {
+          KvError::AlreadyExist
+        } else {
+          KvError::Conflict
+        };
+        return Err(Error::Kv(err));
+      }
+    }
+    Ok(())
+  }
+  async fn rc_get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+    let mode = self.key_read_mode(key);
+    let mut ts = self.read_ts().await?;
+    let mut attempt = 0;
+    loop {
+      match self.snapshot_get(key, ts, mode).await {
+        Err(Error::Kv(KvError::Conflict)) if self.can_rc_retry(attempt) => {
+          self.check_retry_budget()?;
+          attempt += 1;
+          ts = self.refresh_read_ts().await?;
+        }
+        other => return other,
+      }
+    }
+  }
+  /// Reads a batch of keys through the overlay and the transaction snapshot.
+  pub async fn batch_get(&mut self, key_li: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
+    self.guard()?;
+    let mut out: Vec<Option<Vec<u8>>> = Vec::with_capacity(key_li.len());
+    let mut missing_pos_li = Vec::with_capacity(key_li.len());
+    for (position, key) in key_li.iter().enumerate() {
+      match self
+        .write_ref()
+        .and_then(|state| state.overlay.get(key.as_slice()))
+      {
+        Some(stack) => out.push(stack.last().and_then(|entry| entry.value.clone())),
+        None => {
+          out.push(None);
+          missing_pos_li.push(position);
+        }
+      }
+    }
+    if missing_pos_li.is_empty() {
+      return Ok(out);
+    }
+    let value_li = if self.isolation.is_read_committed() {
+      // Flushed keys stay on the transaction snapshot while the rest of a
+      // `READ COMMITTED` statement reads at its own timestamp.
+      let mut rc_idx_li = Vec::new();
+      let mut txn_idx_li = Vec::new();
+      for (index, &position) in missing_pos_li.iter().enumerate() {
+        if self.txn.state().is_flushed_key(&key_li[position]) {
+          txn_idx_li.push(index);
+        } else {
+          rc_idx_li.push(index);
+        }
+      }
+      let mut value_li = vec![None; missing_pos_li.len()];
+      if !txn_idx_li.is_empty() {
+        let sub_li = key_sub_li(key_li, &missing_pos_li, &txn_idx_li);
+        let result = self.txn.batch_get(&sub_li).await.map_err(Error::from);
+        let fetched = self.settle(result)?;
+        fill_value_li(&mut value_li, &txn_idx_li, fetched);
+      }
+      if !rc_idx_li.is_empty() {
+        let sub_li = key_sub_li(key_li, &missing_pos_li, &rc_idx_li);
+        let result = self.rc_batch_get(sub_li).await;
+        fill_value_li(&mut value_li, &rc_idx_li, self.settle(result)?);
+      }
+      value_li
+    } else {
+      let sub_li: Vec<Vec<u8>> = missing_pos_li
+        .iter()
+        .map(|&position| key_li[position].clone())
+        .collect();
+      let result = self.txn.batch_get(&sub_li).await.map_err(Error::from);
+      self.settle(result)?
+    };
+    fill_value_li(&mut out, &missing_pos_li, value_li);
+    if self.isolation.is_serializable() {
+      for &position in &missing_pos_li {
+        self
+          .write()
+          .read_key_li
+          .insert(KeyBuf::from_slice(&key_li[position]));
+      }
+    }
+    Ok(out)
+  }
+  async fn rc_batch_get(&mut self, key_li: Vec<Vec<u8>>) -> Result<Vec<Option<Vec<u8>>>> {
+    let (locked_pos_li, free_pos_li) = self.split_locked_pos(&key_li);
+    let mut ts = self.read_ts().await?;
+    let mut attempt = 0;
+    loop {
+      let mut value_li = vec![None; key_li.len()];
+      if !locked_pos_li.is_empty() {
+        let sub_li = pick_key_li(&key_li, &locked_pos_li);
+        let result = self.snapshot_batch_get(&sub_li, ts, ReadMode::Leader).await;
+        fill_value_li(&mut value_li, &locked_pos_li, self.settle(result)?);
+      }
+      if free_pos_li.is_empty() {
+        return Ok(value_li);
+      }
+      let sub_li = pick_key_li(&key_li, &free_pos_li);
+      let result = self
+        .snapshot_batch_get(&sub_li, ts, self.stmt_read_mode())
+        .await;
+      match result {
+        Err(Error::Kv(KvError::Conflict)) if self.can_rc_retry(attempt) => {
+          self.check_retry_budget()?;
+          attempt += 1;
+          ts = self.refresh_read_ts().await?;
+        }
+        other => {
+          fill_value_li(&mut value_li, &free_pos_li, self.settle(other)?);
+          return Ok(value_li);
+        }
+      }
+    }
+  }
+  /// Scans a logical range, merging the local overlay over the snapshot.
+  pub async fn scan(
+    &mut self,
+    begin: &[u8],
+    end: &[u8],
+    limit: u32,
+  ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    self.scan_dir(begin, end, limit, false).await
+  }
+  /// Scans a logical range in descending key order, merging the local overlay
+  pub async fn scan_reverse(
+    &mut self,
+    begin: &[u8],
+    end: &[u8],
+    limit: u32,
+  ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    self.scan_dir(begin, end, limit, true).await
+  }
+  async fn scan_dir(
+    &mut self,
+    begin: &[u8],
+    end: &[u8],
+    limit: u32,
+    reverse: bool,
+  ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let pair_li = self.scan_untracked(begin, end, limit, reverse).await?;
+    if !end.is_empty() && begin >= end {
+      return Ok(pair_li);
+    }
+    if self.isolation.is_serializable() {
+      let (eff_begin, eff_end) =
+        super::ssi::effective_scan_bounds(begin, end, limit, reverse, &pair_li);
+      let tracked = self.track_scan_epoch(&eff_begin, &eff_end).await;
+      self.settle(tracked)?;
+    }
+    Ok(pair_li)
+  }
+
+  /// Executes a snapshot scan without registering SSI predicate ranges.
+  pub(super) async fn scan_untracked(
+    &mut self,
+    begin: &[u8],
+    end: &[u8],
+    limit: u32,
+    reverse: bool,
+  ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    self.guard()?;
+    if reverse && end.is_empty() {
+      return self.settle(Err(Error::Unsupported("unbounded reverse scan")));
+    }
+    if !end.is_empty() && begin >= end {
+      return Ok(Vec::new());
+    }
+    let (cap, page) = scan_limit(limit);
+    let result = self.scan_retry(begin, end, cap, page, reverse).await;
+    self.settle(result)
+  }
+  async fn scan_retry(
+    &mut self,
+    begin: &[u8],
+    end: &[u8],
+    cap: usize,
+    page: u32,
+    reverse: bool,
+  ) -> Result<PairLi> {
+    let idx_li = self.flushed_index(begin, end)?;
+    let mut ts = if self.isolation.is_read_committed() {
+      Some(self.read_ts().await?)
+    } else {
+      None
+    };
+    let mut attempt = 0;
+    loop {
+      let result = if reverse {
+        self
+          .scan_reverse_window(begin, end, (cap, page), ts, &idx_li)
+          .await
+      } else {
+        self
+          .scan_forward_window(begin, end, (cap, page), ts, &idx_li)
+          .await
+      };
+      match result {
+        Err(Error::Kv(KvError::Conflict)) if ts.is_some() && self.can_rc_retry(attempt) => {
+          self.check_retry_budget()?;
+          attempt += 1;
+          ts = Some(self.refresh_read_ts().await?);
+        }
+        other => return other,
+      }
+    }
+  }
+  fn flushed_index(&self, begin: &[u8], end: &[u8]) -> Result<Vec<u32>> {
+    let key_li = self.txn.state().flushed_key_li();
+    let mut idx_li = Vec::new();
+    for (index, key) in key_li.iter().enumerate() {
+      if key.as_slice() < begin || (!end.is_empty() && key.as_slice() >= end) {
+        continue;
+      }
+      let idx =
+        u32::try_from(index).map_err(|_| Error::CorruptRow("flushed key index overflow"))?;
+      idx_li.push(idx);
+    }
+    idx_li
+      .sort_unstable_by(|&left, &right| flushed_key(key_li, left).cmp(flushed_key(key_li, right)));
+    Ok(idx_li)
+  }
+  fn flushed_bound(
+    &self,
+    idx_li: &[u32],
+    low: &[u8],
+    high: &[u8],
+    cap: usize,
+    reverse: bool,
+  ) -> Option<Vec<u8>> {
+    let key_li = self.txn.state().flushed_key_li();
+    let start = idx_li.partition_point(|&idx| flushed_key(key_li, idx) < low);
+    let stop = if high.is_empty() {
+      idx_li.len()
+    } else {
+      idx_li.partition_point(|&idx| flushed_key(key_li, idx) < high)
+    };
+    if stop.saturating_sub(start) <= cap {
+      return None;
+    }
+    if reverse {
+      let kth = idx_li.get(stop.saturating_sub(cap))?;
+      Some(flushed_key(key_li, *kth).to_vec())
+    } else {
+      let kth = idx_li.get(start.saturating_add(cap).saturating_sub(1))?;
+      Some(next_key(flushed_key(key_li, *kth)))
+    }
+  }
+  fn local_bound(&self, low: &[u8], high: &[u8], cap: usize, reverse: bool) -> Option<Vec<u8>> {
+    let overlay = self.overlay()?;
+    let stop = if high.is_empty() {
+      Bound::Unbounded
+    } else {
+      Bound::Excluded(high)
+    };
+    let mut kth = None;
+    let range = overlay.range::<[u8], _>((Bound::Included(low), stop));
+    if reverse {
+      for (index, (key, _)) in range.rev().enumerate() {
+        if index == cap {
+          return kth.map(|value: &[u8]| value.to_vec());
+        }
+        kth = Some(key.as_slice());
+      }
+    } else {
+      for (index, (key, _)) in range.enumerate() {
+        if index == cap {
+          return kth.map(next_key);
+        }
+        kth = Some(key.as_slice());
+      }
+    }
+    None
+  }
+  fn local_overlay_window(&self, low: &[u8], high: Option<&[u8]>) -> MutationOverlay {
+    let mut out = MutationOverlay::new();
+    let Some(overlay) = self.overlay() else {
+      return out;
+    };
+    let stop = high.map_or(Bound::Unbounded, Bound::Excluded);
+    for (key, stack) in overlay.range::<[u8], _>((Bound::Included(low), stop)) {
+      if let Some(last) = stack.last() {
+        out.insert(
+          key.clone(),
+          vec![OverlayEntry {
+            depth: last.depth,
+            value: last.value.clone(),
+            assertion: last.assertion,
+          }],
+        );
+      }
+    }
+    out
+  }
+  async fn window_overlay(
+    &mut self,
+    low: &[u8],
+    high: Option<&[u8]>,
+    ts: Option<u64>,
+    idx_li: &[u32],
+  ) -> Result<(MutationOverlay, usize, usize)> {
+    let mut overlay = self.local_overlay_window(low, high);
+    let mut cnt = 0_usize;
+    let mut byte = 0_usize;
+    for (key, stack) in &overlay {
+      if let Some(last) = stack.last() {
+        cnt = cnt.saturating_add(1);
+        byte = byte
+          .saturating_add(key.len())
+          .saturating_add(last.value.as_ref().map_or(0, Vec::len));
+      }
+    }
+    if ts.is_none() {
+      return Ok((overlay, cnt, byte));
+    }
+    let key_li = self.txn.state().flushed_key_li();
+    let start = idx_li.partition_point(|&idx| flushed_key(key_li, idx) < low);
+    let stop = match high {
+      Some(high) => idx_li.partition_point(|&idx| flushed_key(key_li, idx) < high),
+      None => idx_li.len(),
+    };
+    let fetch_li: Vec<Vec<u8>> = idx_li
+      .get(start..stop)
+      .map_or(&[][..], |slice| slice)
+      .iter()
+      .map(|&idx| flushed_key(key_li, idx))
+      .filter(|key| !overlay.contains_key(*key))
+      .map(<[u8]>::to_vec)
+      .collect();
+    if !fetch_li.is_empty() {
+      let result = self
+        .txn
+        .buffer_batch_get(&fetch_li)
+        .await
+        .map_err(Error::from);
+      let value_li = self.settle(result)?;
+      for (key, value) in fetch_li.into_iter().zip(value_li) {
+        cnt = cnt.saturating_add(1);
+        byte = byte
+          .saturating_add(key.len())
+          .saturating_add(value.as_ref().map_or(0, Vec::len));
+        overlay.insert(
+          KeyBuf::from_slice(&key),
+          vec![OverlayEntry {
+            depth: 0,
+            value,
+            assertion: None,
+          }],
+        );
+      }
+    }
+    Ok((overlay, cnt, byte))
+  }
+  async fn scan_forward_window(
+    &mut self,
+    begin: &[u8],
+    end: &[u8],
+    cap_page: (usize, u32),
+    ts: Option<u64>,
+    idx_li: &[u32],
+  ) -> Result<PairLi> {
+    let (cap, page) = cap_page;
+    let mut out = MergeOut::new(cap);
+    let mut key_cap = 1_usize;
+    let mut start = begin.to_vec();
+    loop {
+      let flushed_bound = self.flushed_bound(idx_li, &start, end, key_cap, false);
+      let local_bound = self.local_bound(&start, end, key_cap, false);
+      let window_end = [
+        flushed_bound,
+        local_bound,
+        (!end.is_empty()).then(|| end.to_vec()),
+      ]
+      .into_iter()
+      .flatten()
+      .min();
+      let bound = match window_end.as_deref() {
+        Some(bound) => bound,
+        None => end,
+      };
+      let (overlay, cnt, byte) = self
+        .window_overlay(&start, window_end.as_deref(), ts, idx_li)
+        .await?;
+      let overlay_opt = (!overlay.is_empty()).then_some(&overlay);
+      let mut overlay_cursor = None;
+      let mut cursor = start.clone();
+      loop {
+        let base = self.base_scan(&cursor, bound, page, ts, false).await?;
+        let exhausted = base.len() < page as usize;
+        let last = base.last().map(|(key, _)| key.clone());
+        let full = merge::merge_forward(
+          overlay_opt,
+          &mut out,
+          base,
+          &start,
+          &mut overlay_cursor,
+          bound,
+        );
+        if full {
+          return Ok(out.finish());
+        }
+        if exhausted {
+          break;
+        }
+        let Some(last) = last else {
+          break;
+        };
+        let next = next_key(&last);
+        if (!bound.is_empty() && next.as_slice() >= bound) || next <= cursor {
+          break;
+        }
+        cursor = next;
+      }
+      merge::drain_forward(overlay_opt, &mut out, &start, &overlay_cursor, bound);
+      if out.is_full() {
+        return Ok(out.finish());
+      }
+      key_cap = next_window_cap(cnt, byte).max(1);
+      let Some(end_key) = window_end else {
+        break;
+      };
+      start = end_key;
+      if !end.is_empty() && start.as_slice() >= end {
+        break;
+      }
+    }
+    Ok(out.finish())
+  }
+  async fn scan_reverse_window(
+    &mut self,
+    begin: &[u8],
+    end: &[u8],
+    cap_page: (usize, u32),
+    ts: Option<u64>,
+    idx_li: &[u32],
+  ) -> Result<PairLi> {
+    let (cap, page) = cap_page;
+    let mut out = MergeOut::new(cap);
+    let mut key_cap = 1_usize;
+    let mut high = end.to_vec();
+    loop {
+      let flushed_bound = self.flushed_bound(idx_li, begin, &high, key_cap, true);
+      let local_bound = self.local_bound(begin, &high, key_cap, true);
+      let window_low = match [flushed_bound, local_bound].into_iter().flatten().max() {
+        Some(low) if low.as_slice() > begin => low,
+        _ => begin.to_vec(),
+      };
+      let (overlay, cnt, byte) = self
+        .window_overlay(&window_low, Some(&high), ts, idx_li)
+        .await?;
+      let overlay_opt = (!overlay.is_empty()).then_some(&overlay);
+      let mut overlay_cursor = None;
+      let mut cursor = high.clone();
+      loop {
+        let base = self.base_scan(&window_low, &cursor, page, ts, true).await?;
+        let exhausted = base.len() < page as usize;
+        let last = base.last().map(|(key, _)| key.clone());
+        let full = merge::merge_reverse(
+          overlay_opt,
+          &mut out,
+          base,
+          &window_low,
+          &mut overlay_cursor,
+          &high,
+        );
+        if full {
+          return Ok(out.finish());
+        }
+        if exhausted {
+          break;
+        }
+        let Some(last) = last else {
+          break;
+        };
+        if last.as_slice() <= window_low.as_slice() || last.as_slice() >= cursor.as_slice() {
+          break;
+        }
+        cursor = last;
+      }
+      merge::drain_reverse(overlay_opt, &mut out, &window_low, &overlay_cursor, &high);
+      if out.is_full() {
+        return Ok(out.finish());
+      }
+      key_cap = next_window_cap(cnt, byte).max(1);
+      if window_low.as_slice() <= begin {
+        break;
+      }
+      high = window_low;
+    }
+    Ok(out.finish())
+  }
+  async fn base_scan(
+    &mut self,
+    begin: &[u8],
+    end: &[u8],
+    page: u32,
+    base_ts: Option<u64>,
+    reverse: bool,
+  ) -> Result<PairLi> {
+    if let Some(ts) = base_ts {
+      let req = ScanReq {
+        begin: begin.to_vec(),
+        end: end.to_vec(),
+        limit: page,
+        ts,
+        mode: self.scan_read_mode(begin, end),
+        busy_threshold_ms: 0,
+        not_fill_cache: false,
+        request_source: self
+          .request_source
+          .clone()
+          .unwrap_or_else(|| LocalHipStr::from("internal_sql")),
+        budget: self.budget,
+        now: Instant::now(),
+      };
+      Ok(if reverse {
+        self.backend.scan_reverse(req).await?
+      } else {
+        self.backend.scan(req).await?
+      })
+    } else {
+      let result = if reverse {
+        self.txn.scan_reverse(begin, end, page).await
+      } else {
+        self.txn.scan(begin, end, page).await
+      }
+      .map_err(Error::from);
+      self.settle(result)
+    }
+  }
+}

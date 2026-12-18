@@ -1,0 +1,21 @@
+//! DDL lifecycle, recovery, lease and garbage collection tests.
+
+mod barrier;
+mod column_resume;
+mod common;
+mod epoch_sequence;
+mod flashback;
+mod gc;
+mod gc_lock_contract;
+mod gc_route;
+mod gc_valkey;
+mod gc_watermark;
+mod gin_resume;
+mod index;
+mod index_family;
+mod index_merge;
+mod lease_expiry;
+mod r2g;
+mod r3f2;
+mod r6s4_archive_order;
+mod table;

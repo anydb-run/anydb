@@ -1,0 +1,615 @@
+//! Distributed serializable validation, predicate range epochs and read-set locks.
+//!
+//! A serializable writer stages `Op::Lock` for every key it only read and
+//! prewrites it with [`PessimisticAction::DoConstraintCheck`]. TiKV 9 otherwise
+//! skips the version conflict check of a lock-only prewrite, which would let
+//! two concurrent transactions commit a write skew.
+//!
+//! Predicate epochs live under the table's own `_s` domain ordered by scope and
+//! key, so single-region table writes stay 1PC while range scans track only
+//! the exact `[begin, end)` interval they read. Read-write transactions that
+//! hold predicate ranges prewrite in 2PC and re-validate their tracked intervals
+//! (both live locks and committed epoch keys) before sending phase-two `Commit`.
+//!
+//! A primary-key equality probe needs no epoch at all: `get`, `batch_get` and
+//! their locking variants record every probed row key in the read set, and
+//! commit locks and re-validates exactly those keys, so a phantom row can only
+//! appear in a key the probe already covers. [`SqlTxn::track_read`] makes that
+//! read shape explicit instead of letting a layer infer it from key bytes.
+
+use std::{borrow::Cow, time::Instant};
+
+use anydb_base::{ScopeId, TimeoutBudget, next_key};
+use anydb_catalog::FIRST_USER_PHYS_TABLE_ID;
+use anydb_kv::{KvClient, KvError, MutationEntry, ReadMode, ScanLockReq, ScanReq};
+use anydb_kv_proto::kvrpcpb::{Op, PessimisticAction};
+use anydb_tuple::KeyBuf;
+use hipstr::LocalHipStr;
+use ihash::HashSet;
+
+use super::{
+  SqlTxn,
+  merge::PairLi,
+  overlay::TxnWriteState,
+  types::{ReadShape, SCAN_PAGE_MAX, SsiRange},
+};
+
+type KeyBoundPair<'a> = (Cow<'a, [u8]>, Cow<'a, [u8]>);
+use crate::{
+  error::{Error, Result},
+  scope::{
+    decode_epoch, scope_of, ssi_range_bounds, ssi_scope_range, ssi_table_range, ssi_write_key,
+    table_of,
+  },
+};
+
+impl<B: KvClient> SqlTxn<B> {
+  /// Reads the predicate epochs inside `[begin, end)` of one table or scope at
+  /// the transaction snapshot.
+  ///
+  /// An empty `(begin, end)` pair covers the entire table or scope. Overlapping
+  /// or repeated calls only scan the uncovered sub-intervals.
+  pub async fn track_range_epoch(
+    &mut self,
+    phys_table_id: i64,
+    scope_id: Option<ScopeId>,
+    begin: &[u8],
+    end: &[u8],
+  ) -> Result<u64> {
+    self.guard()?;
+    if !self.isolation.is_serializable() {
+      return Ok(0);
+    }
+    let (ssi_begin, ssi_end) = ssi_range_bounds(phys_table_id, scope_id, begin, end);
+    if ssi_begin >= ssi_end {
+      return Ok(0);
+    }
+    let missing_li = self.write_ref().map_or_else(
+      || vec![(ssi_begin.clone(), ssi_end.clone())],
+      |state| uncovered_intervals(&state.range_epoch_li, &ssi_begin, &ssi_end),
+    );
+    let start_ts = self.start_ts();
+    for (sub_begin, sub_end) in missing_li {
+      let pair_li = self.snapshot_scan_all(&sub_begin, &sub_end, start_ts).await;
+      let pair_li = self.settle(pair_li)?;
+      let mut decoded_li = Vec::with_capacity(pair_li.len());
+      for (key, raw) in pair_li {
+        let epoch = decode_epoch(Some(&raw))?;
+        decoded_li.push((key, epoch));
+      }
+      let state = self.write();
+      for (key, epoch) in decoded_li {
+        state
+          .epoch_read_li
+          .entry(KeyBuf::from_slice(&key))
+          .or_insert(epoch);
+      }
+      insert_interval(&mut state.range_epoch_li, sub_begin, sub_end);
+    }
+    Ok(self.write_ref().map_or(0, |state| {
+      max_epoch_in_range(&state.epoch_read_li, &ssi_begin, &ssi_end)
+    }))
+  }
+
+  /// Tracks the predicate epochs a serializable read depends on.
+  ///
+  /// The read shape is a typed flag so no layer has to guess it: a primary-key
+  /// equality probe relies on the row keys it recorded in the read set, while a
+  /// predicate candidate list has no bounded key range and tracks the whole
+  /// table scope. A caller that passes [`ReadShape::Point`] therefore costs no
+  /// extra coordination read and no extra prewrite lock.
+  pub async fn track_read(
+    &mut self,
+    shape: ReadShape,
+    phys_table_id: i64,
+    scope_id: Option<ScopeId>,
+  ) -> Result<()> {
+    match shape {
+      ReadShape::Point => {
+        self.guard()?;
+        Ok(())
+      }
+      ReadShape::Predicate => {
+        self
+          .track_range_epoch(phys_table_id, scope_id, &[], &[])
+          .await?;
+        Ok(())
+      }
+    }
+  }
+
+  /// Scans `[range.0, range.1)` and tracks the exact effective SSI predicate
+  /// interval for `(target.0, target.1)`.
+  pub async fn scan_scoped(
+    &mut self,
+    target: (i64, Option<ScopeId>),
+    range: (&[u8], &[u8]),
+    limit: u32,
+    reverse: bool,
+  ) -> Result<PairLi> {
+    let (phys_table_id, scope_id) = target;
+    let (begin, end) = range;
+    let pair_li = self.scan_untracked(begin, end, limit, reverse).await?;
+    if !end.is_empty() && begin >= end {
+      return Ok(pair_li);
+    }
+    if self.isolation.is_serializable() {
+      let (eff_begin, eff_end) = effective_scan_bounds(begin, end, limit, reverse, &pair_li);
+      self
+        .track_range_epoch(phys_table_id, scope_id, &eff_begin, &eff_end)
+        .await?;
+    }
+    Ok(pair_li)
+  }
+
+  /// Registers the predicate epochs a directly invoked scan depends on.
+  ///
+  /// `SqlTxn::scan*` callers may not own a `TableStore`, but the range prefix
+  /// still encodes the physical table, so the router recovers the table and
+  /// tracks only `[begin, end)`. When a caller already resolved the table scope
+  /// (a `TableStore` or executor read) the speculative shape is skipped.
+  pub(super) async fn track_scan_epoch(&mut self, begin: &[u8], end: &[u8]) -> Result<()> {
+    if !self.isolation.is_serializable() {
+      return Ok(());
+    }
+    let Some(table_id) = table_of(begin).or_else(|| table_of(end)) else {
+      return Ok(());
+    };
+    if table_id < FIRST_USER_PHYS_TABLE_ID {
+      return Ok(());
+    }
+    self.guard()?;
+    let (unscoped_resolved, scoped_resolved) = self.table_scope_tracked(table_id);
+    // Once a table has any unscoped tracking (Mode B), every subsequent direct
+    // scan must keep registering its unscoped range even if a `0x04`-prefixed
+    // handle earlier caused a candidate scoped interval to be registered too.
+    if !scoped_resolved || unscoped_resolved {
+      self.track_range_epoch(table_id, None, begin, end).await?;
+    }
+    if let Some(scope) = scope_of(begin).or_else(|| scope_of(end))
+      && (scoped_resolved || !unscoped_resolved)
+    {
+      self
+        .track_range_epoch(table_id, Some(scope), begin, end)
+        .await?;
+    }
+    Ok(())
+  }
+
+  /// Reports `(unscoped_tracked, scoped_tracked)` for `phys_table_id`.
+  fn table_scope_tracked(&self, phys_table_id: i64) -> (bool, bool) {
+    let Some(state) = self.write_ref() else {
+      return (false, false);
+    };
+    let unscoped = ssi_scope_range(phys_table_id, None).to_kv_bounds();
+    let table_end = ssi_table_range(phys_table_id).to_kv_bounds().1;
+    let has_unscoped = state
+      .range_epoch_li
+      .iter()
+      .any(|(b, e)| b.as_slice() < unscoped.1.as_slice() && e.as_slice() > unscoped.0.as_slice());
+    let has_scoped = state
+      .range_epoch_li
+      .iter()
+      .any(|(b, e)| b.as_slice() < table_end.as_slice() && e.as_slice() > unscoped.1.as_slice());
+    (has_unscoped, has_scoped)
+  }
+
+  /// Scans all SSI epoch entries inside `[begin, end)` at `ts`.
+  async fn snapshot_scan_all(
+    &self,
+    begin: &[u8],
+    end: &[u8],
+    ts: u64,
+  ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    snapshot_scan_range(
+      &self.backend,
+      begin,
+      end,
+      ts,
+      self.budget,
+      &self.request_source,
+    )
+    .await
+  }
+
+  /// Records that this transaction wrote one key of a table or scope.
+  ///
+  /// The epoch key preserves `(scope, domain, key)` ordering inside the table's
+  /// `_s` prefix, so single-region writes stay 1PC and disjoint ranges never
+  /// collide.
+  pub fn note_table_write(
+    &mut self,
+    phys_table_id: i64,
+    scope_id: Option<ScopeId>,
+    row_key: &[u8],
+  ) {
+    if self.isolation.is_serializable() {
+      let depth = self.depth;
+      let key = ssi_write_key(phys_table_id, scope_id, row_key);
+      self
+        .write()
+        .epoch_write_li
+        .entry(KeyBuf::from_slice(&key))
+        .or_insert(depth);
+    }
+  }
+
+  /// Buffers a constraint-checked `Op::Lock` for every unprotected read key.
+  pub(super) fn lock_read_set(&mut self, written_li: &HashSet<KeyBuf>) -> Result<()> {
+    let Some(state) = self.write_ref() else {
+      return Ok(());
+    };
+    let mut read_li: Vec<KeyBuf> = state
+      .read_key_li
+      .iter()
+      .chain(state.epoch_read_li.keys())
+      .filter(|key| {
+        !written_li.contains(*key)
+          && !state.epoch_write_li.contains_key(*key)
+          && !state.lock_mode.contains_key(*key)
+      })
+      .cloned()
+      .collect();
+    read_li.sort();
+    read_li.dedup();
+    if read_li.is_empty() {
+      return Ok(());
+    }
+    let primary = self
+      .txn
+      .state()
+      .primary
+      .clone()
+      .or_else(|| read_li.first().map(|key| key.as_slice().to_vec()))
+      .ok_or_else(|| Error::Serialization("read-set lock has no primary key"))?;
+    let mutation_li: Vec<MutationEntry> = read_li
+      .iter()
+      .map(|key| {
+        MutationEntry::lock(key.as_slice())
+          .with_pessimistic_action(PessimisticAction::DoConstraintCheck)
+      })
+      .collect();
+    self.txn.record_mutation_li(mutation_li, &primary)?;
+    Ok(())
+  }
+
+  /// Validates the predicate epochs and the point-read set against fresh data.
+  pub(super) async fn validate_ssi(&self, start_ts: u64) -> Result<()> {
+    if self.read_conflict(start_ts).await? {
+      return Err(Error::Serialization("read set changed"));
+    }
+    if let Some(state) = self.write_ref()
+      && !state.range_epoch_li.is_empty()
+    {
+      validate_range_epochs(
+        &self.backend,
+        state,
+        start_ts,
+        self.budget,
+        &self.request_source,
+      )
+      .await?;
+    }
+    Ok(())
+  }
+
+  /// Whether any unprotected read-set key changed after `start_ts`.
+  async fn read_conflict(&self, start_ts: u64) -> Result<bool> {
+    let Some(state) = self.write_ref() else {
+      return Ok(false);
+    };
+    let key_li: Vec<&[u8]> = state
+      .read_key_li
+      .iter()
+      .chain(state.epoch_read_li.keys())
+      .map(KeyBuf::as_slice)
+      .filter(|key| {
+        !state.overlay.contains_key(*key)
+          && !state.epoch_write_li.contains_key(*key)
+          && !state.lock_mode.contains_key(*key)
+          && !self.txn.state().is_flushed_key(key)
+      })
+      .collect();
+    if key_li.is_empty() {
+      return Ok(false);
+    }
+    let key_li: Vec<Vec<u8>> = key_li.into_iter().map(<[u8]>::to_vec).collect();
+    match self
+      .snapshot_batch_get(&key_li, start_ts, ReadMode::RcCheckTs)
+      .await
+    {
+      Ok(_) => Ok(false),
+      Err(Error::Kv(KvError::Conflict | KvError::KeyLocked(_))) => Ok(true),
+      Err(err) => Err(err),
+    }
+  }
+
+  /// Epoch keys the serializable read set currently protects.
+  pub fn epoch_read_key_li(&self) -> impl Iterator<Item = &[u8]> {
+    self
+      .write_ref()
+      .into_iter()
+      .flat_map(|state| state.epoch_read_li.keys().map(KeyBuf::as_slice))
+  }
+
+  /// Tracked SSI range intervals `(begin, end)` in `_s` key space.
+  pub fn range_epoch_li(&self) -> &[SsiRange] {
+    self
+      .write_ref()
+      .map_or(&[][..], |state| state.range_epoch_li.as_slice())
+  }
+
+  /// Epoch keys this transaction will bump at commit.
+  pub fn epoch_write_key_li(&self) -> impl Iterator<Item = &[u8]> {
+    self
+      .write_ref()
+      .into_iter()
+      .flat_map(|state| state.epoch_write_li.keys().map(KeyBuf::as_slice))
+  }
+
+  /// Bumps every epoch row a serializable writer touched.
+  pub(super) async fn stage_ssi_write(&mut self) -> Result<()> {
+    let Some(state) = self.write_ref() else {
+      return Ok(());
+    };
+    if state.epoch_write_li.is_empty() {
+      return Ok(());
+    }
+    let key_li: Vec<Vec<u8>> = state
+      .epoch_write_li
+      .keys()
+      .map(|key| key.to_vec())
+      .collect();
+    let raw_li = self
+      .snapshot_batch_get(&key_li, self.start_ts(), ReadMode::Leader)
+      .await?;
+    let mut mutation_li = Vec::with_capacity(key_li.len());
+    for (key, raw) in key_li.iter().zip(raw_li) {
+      let next = decode_epoch(raw.as_deref())?.saturating_add(1);
+      mutation_li.push(
+        MutationEntry::put(key, &next.to_be_bytes())
+          .with_pessimistic_action(PessimisticAction::DoConstraintCheck),
+      );
+    }
+    let primary = self
+      .txn
+      .state()
+      .primary
+      .clone()
+      .or_else(|| key_li.first().cloned())
+      .ok_or_else(|| Error::Serialization("epoch write has no primary key"))?;
+    self.txn.record_mutation_li(mutation_li, &primary)?;
+    Ok(())
+  }
+}
+
+/// Checks every tracked SSI interval for live locks or newly committed epoch
+/// keys since `start_ts`.
+pub(super) async fn validate_range_epochs<B: KvClient>(
+  backend: &B,
+  state: &TxnWriteState,
+  start_ts: u64,
+  budget: TimeoutBudget,
+  request_source: &Option<LocalHipStr<'static>>,
+) -> Result<()> {
+  if state.range_epoch_li.is_empty() {
+    return Ok(());
+  }
+  for (begin, end) in &state.range_epoch_li {
+    check_range_locks(backend, begin, end, start_ts, budget, request_source).await?;
+  }
+  let latest_ts = backend.tso().await?;
+  for (begin, end) in &state.range_epoch_li {
+    let pair_li =
+      snapshot_scan_range(backend, begin, end, latest_ts, budget, request_source).await?;
+    for (key, raw) in pair_li {
+      match state.epoch_read_li.get(key.as_slice()) {
+        None => return Err(Error::Serialization("predicate range changed")),
+        Some(&snap_epoch) => {
+          if decode_epoch(Some(&raw))? != snap_epoch {
+            return Err(Error::Serialization("predicate range changed"));
+          }
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+/// Scans live locks inside `[begin, end)` to detect concurrent prewrite intents.
+async fn check_range_locks<B: KvClient>(
+  backend: &B,
+  begin: &[u8],
+  end: &[u8],
+  start_ts: u64,
+  budget: TimeoutBudget,
+  request_source: &Option<LocalHipStr<'static>>,
+) -> Result<()> {
+  let mut cursor = begin.to_vec();
+  loop {
+    let resp = match backend
+      .scan_lock(ScanLockReq {
+        start: cursor,
+        end: end.to_vec(),
+        max_version: u64::MAX,
+        limit: SCAN_PAGE_MAX,
+        max_byte: 0,
+        budget,
+        now: Instant::now(),
+        request_source: request_source.clone(),
+      })
+      .await
+    {
+      Ok(resp) => resp,
+      Err(KvError::RegionError("scan_lock is not supported")) => return Ok(()),
+      Err(err) => return Err(Error::from(err)),
+    };
+    for lock in &resp.lock_li {
+      if lock.lock_ts == start_ts {
+        continue;
+      }
+      if lock.lock_type == Op::SharedLock as i32 && lock.shared_lock_li.is_empty() {
+        continue;
+      }
+      // `min_commit_ts` on an async-commit lock is only a lower bound; the
+      // writer could resolve a `commit_ts > latest_ts` before cleanup, so any
+      // pending async-commit lock inside the scanned predicate interval conflicts.
+      let _logical = backend.keyspace().strip_key(&lock.key)?;
+      return Err(Error::Serialization("predicate range locked"));
+    }
+    let Some(next_start) = resp.next_start else {
+      break;
+    };
+    if !end.is_empty() && next_start.as_slice() >= end {
+      break;
+    }
+    cursor = next_start;
+  }
+  Ok(())
+}
+
+/// Pages `[begin, end)` at `ts` on the region leader.
+async fn snapshot_scan_range<B: KvClient>(
+  backend: &B,
+  begin: &[u8],
+  end: &[u8],
+  ts: u64,
+  budget: TimeoutBudget,
+  request_source: &Option<LocalHipStr<'static>>,
+) -> Result<PairLi> {
+  let mut out = Vec::new();
+  let mut cursor = begin.to_vec();
+  let source = request_source
+    .clone()
+    .unwrap_or_else(|| LocalHipStr::from("internal_sql"));
+  loop {
+    let page = backend
+      .scan(ScanReq {
+        begin: cursor.clone(),
+        end: end.to_vec(),
+        limit: SCAN_PAGE_MAX,
+        ts,
+        mode: ReadMode::Leader,
+        busy_threshold_ms: 0,
+        not_fill_cache: false,
+        request_source: source.clone(),
+        budget,
+        now: Instant::now(),
+      })
+      .await?;
+    let full_page = page.len() == SCAN_PAGE_MAX as usize;
+    let last_key = page.last().map(|(k, _)| k.clone());
+    out.extend(page);
+    if !full_page {
+      break;
+    }
+    let Some(last) = last_key else {
+      break;
+    };
+    let next = next_key(&last);
+    if (!end.is_empty() && next.as_slice() >= end) || next <= cursor {
+      break;
+    }
+    cursor = next;
+  }
+  Ok(out)
+}
+
+/// Subtracts sorted, disjoint `existing` intervals from `[begin, end)`.
+fn uncovered_intervals(existing: &[SsiRange], begin: &[u8], end: &[u8]) -> Vec<SsiRange> {
+  if begin >= end {
+    return Vec::new();
+  }
+  let mut out = Vec::new();
+  let mut cursor = begin;
+  for (iv_begin, iv_end) in existing {
+    if iv_end.as_slice() <= cursor {
+      continue;
+    }
+    if iv_begin.as_slice() >= end {
+      break;
+    }
+    if iv_begin.as_slice() > cursor {
+      out.push((cursor.to_vec(), iv_begin.clone()));
+    }
+    if iv_end.as_slice() > cursor {
+      cursor = iv_end.as_slice();
+    }
+    if cursor >= end {
+      break;
+    }
+  }
+  if cursor < end {
+    out.push((cursor.to_vec(), end.to_vec()));
+  }
+  out
+}
+
+/// Inserts `[begin, end)` and coalesces overlapping or adjacent intervals.
+fn insert_interval(existing: &mut Vec<SsiRange>, begin: Vec<u8>, end: Vec<u8>) {
+  if begin >= end {
+    return;
+  }
+  existing.push((begin, end));
+  existing.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+  let mut write_idx = 0_usize;
+  for idx in 1..existing.len() {
+    if existing[idx].0 <= existing[write_idx].1 {
+      if existing[idx].1 > existing[write_idx].1 {
+        existing[write_idx].1 = existing[idx].1.clone();
+      }
+    } else {
+      write_idx += 1;
+      if write_idx != idx {
+        existing.swap(write_idx, idx);
+      }
+    }
+  }
+  existing.truncate(write_idx + 1);
+}
+
+/// Maximum observed epoch inside `[begin, end)`.
+fn max_epoch_in_range(
+  epoch_read_li: &ihash::HashMap<KeyBuf, u64>,
+  begin: &[u8],
+  end: &[u8],
+) -> u64 {
+  epoch_read_li
+    .iter()
+    .filter(|(k, _)| k.as_slice() >= begin && k.as_slice() < end)
+    .map(|(_, &epoch)| epoch)
+    .max()
+    .unwrap_or(0)
+}
+
+/// Tightens `[begin, end)` to the exact key span covered by a limit-bounded scan.
+pub(super) fn effective_scan_bounds<'a>(
+  begin: &'a [u8],
+  end: &'a [u8],
+  limit: u32,
+  reverse: bool,
+  pair_li: &[SsiRange],
+) -> KeyBoundPair<'a> {
+  if limit == 0 || pair_li.len() < limit as usize {
+    return (Cow::Borrowed(begin), Cow::Borrowed(end));
+  }
+  let Some((last_key, _)) = pair_li.last() else {
+    return (Cow::Borrowed(begin), Cow::Borrowed(end));
+  };
+  if reverse {
+    let eff_begin = if last_key.as_slice() > begin {
+      Cow::Owned(last_key.clone())
+    } else {
+      Cow::Borrowed(begin)
+    };
+    (eff_begin, Cow::Borrowed(end))
+  } else {
+    let next = next_key(last_key);
+    let eff_end = if end.is_empty() || next.as_slice() < end {
+      Cow::Owned(next)
+    } else {
+      Cow::Borrowed(end)
+    };
+    (Cow::Borrowed(begin), eff_end)
+  }
+}

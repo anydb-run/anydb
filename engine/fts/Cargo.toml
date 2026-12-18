@@ -1,0 +1,29 @@
+[package]
+name = "anydb_fts"
+description = "Stateless sharded GIN full-text search over TiKV-compatible index keys"
+keywords = ["database", "full-text", "gin", "tikv", "search"]
+categories = ["database"]
+version = "0.1.2"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+log = { workspace = true, features = ["kv"] }
+anydb_autoid.workspace = true
+anydb_base.workspace = true
+anydb_fts_core.workspace = true
+anydb_index.workspace = true
+anydb_kv.workspace = true
+anydb_store.workspace = true
+roaring.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+anydb_kv_mock.workspace = true
+hio = { workspace = true, features = ["mock"] }

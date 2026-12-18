@@ -1,0 +1,5 @@
+comment = 'fixed-width signed and unsigned integer types'
+default_version = '0.1.0'
+module_pathname = '$libdir/anydb_pgext'
+relocatable = false
+superuser = true

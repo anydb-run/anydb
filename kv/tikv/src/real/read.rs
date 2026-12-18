@@ -1,0 +1,789 @@
+//! Point and range reads, scans, lock probes, heartbeats and safe-ts queries.
+
+use std::{cell::RefCell, rc::Rc, time::Instant};
+
+use anydb_base::{AdaptiveWindow, TimeoutBudget, next_key};
+use anydb_grpc::sched::OLTP_GROUP;
+use anydb_kv_proto::{kvrpcpb, path, tikvpb};
+use hio::try_spawn_local_in;
+use hipstr::LocalHipStr;
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
+
+use super::{
+  BATCH_GET_REGION_CONCURRENCY, TiKvClient, clamp_region_end,
+  retry_mode::RequestRound,
+  route::{
+    KvRoute, pick_batch_get, pick_buffer_batch_get, pick_get, pick_scan, pick_txn_heartbeat,
+    with_source,
+  },
+  step_regroup,
+};
+use crate::{
+  backend::{BufferGetReq, GetReq, HeartbeatReq, PairLi, ScanReq, ValueLi},
+  copr::CoprBatch,
+  error::{KvError, KvResult, LockedKey},
+  join::JoinGuard,
+  lock::ResolvedLockCache,
+  region::RegionMeta,
+  transport::is_conn_gone,
+  txn::ReadMode,
+};
+
+/// Key/value pairs returned by one region read.
+type RegionPairLi = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// One concurrent region read of a multi-region `BatchGet`.
+struct BatchGetTask {
+  /// Region serving the keys.
+  meta: Rc<RegionMeta>,
+  /// Physical keys of the region.
+  key_li: Vec<Vec<u8>>,
+  /// Snapshot timestamp.
+  ts: u64,
+  /// Read routing mode.
+  mode: ReadMode,
+  /// Remaining statement budget.
+  budget: TimeoutBudget,
+  /// Metrics label of the request source.
+  request_source: Option<LocalHipStr<'static>>,
+}
+
+impl TiKvClient {
+  /// Reads one batch of keys in the caller-selected routing mode.
+  ///
+  /// A replica that is not ready surfaces [`KvError::DataNotReady`] to the
+  /// caller; the read never silently changes its mode to the leader, because
+  /// that would turn a configured follower or `RcCheckTs` read into an
+  /// unrelated consistency level.
+  pub(super) async fn get(&self, req: GetReq) -> KvResult<ValueLi> {
+    self.get_mode(&req, req.mode).await
+  }
+
+  /// Scans one range in the caller-selected routing mode.
+  ///
+  /// An unready replica is propagated instead of being retried on the leader.
+  pub(super) async fn scan(&self, req: ScanReq) -> KvResult<PairLi> {
+    self.scan_mode(&req, req.mode).await
+  }
+
+  /// Scans one range in descending order in the caller-selected routing mode.
+  ///
+  /// An unready replica is propagated instead of being retried on the leader.
+  pub(super) async fn scan_reverse(&self, req: ScanReq) -> KvResult<PairLi> {
+    self.scan_mode_reverse(&req, req.mode).await
+  }
+
+  /// Reads one region's key batch, resolving blocking locks.
+  async fn batch_get_region(&self, task: &BatchGetTask) -> KvResult<RegionPairLi> {
+    let meta = Rc::clone(&task.meta);
+    let key_li = &task.key_li;
+    let ts = task.ts;
+    let mode = task.mode;
+    let budget = task.budget;
+    let request_source = task.request_source.as_deref();
+    let lock_cache = RefCell::new(ResolvedLockCache::new());
+    let mut round = RequestRound::new(task.budget, self.abort());
+    loop {
+      let resp: kvrpcpb::BatchGetResponse = self
+        .kv_retry(
+          KvRoute::new(&meta, ts, mode)
+            .regroup()
+            .at(key_li.first().map_or(&[][..], |k| k.as_slice())),
+          budget,
+          |ctx| {
+            let req = kvrpcpb::BatchGetRequest {
+              context: Some(with_source(ctx, request_source)),
+              key_li: key_li.clone(),
+              version: ts,
+            };
+            tikvpb::batch_req::Cmd::BatchGet(req)
+          },
+          pick_batch_get,
+          &lock_cache,
+        )
+        .await?;
+      if let Some(error) = resp.region_error {
+        return Err(self.region_error(&meta, error));
+      }
+      self.record_usage(request_source, resp.exec_detail_v2.as_deref());
+      // One round resolves every locked key of the reply before the batch is
+      // reissued, instead of resolving one key and resending for each.
+      let mut resolve_li: Vec<LockedKey> = Vec::new();
+      if let Some(error) = resp.error {
+        match Self::key_error(error) {
+          KvError::KeyLocked(lock) => resolve_li.push(*lock),
+          other => return Err(other),
+        }
+      }
+      let mut pair_li = Vec::with_capacity(resp.pair_li.len());
+      if resolve_li.is_empty() {
+        for pair in resp.pair_li {
+          let kvrpcpb::KvPair { error, key, value } = pair;
+          if let Some(error) = error {
+            match Self::key_error(error) {
+              KvError::KeyLocked(lock) => resolve_li.push(*lock),
+              other => return Err(other),
+            }
+            continue;
+          }
+          pair_li.push((key, value));
+        }
+      }
+      if resolve_li.is_empty() {
+        return Ok(pair_li);
+      }
+      for lock in &resolve_li {
+        self
+          .resolve_locked(&lock_cache, lock, budget, Instant::now())
+          .await?;
+      }
+      let Some(first_lock) = resolve_li.first() else {
+        return Ok(pair_li);
+      };
+      if !round.advance() {
+        return Err(KvError::KeyLocked(Box::new(first_lock.clone())));
+      }
+      round.pause().await?;
+    }
+  }
+
+  /// Runs one read round with the requested routing mode.
+  pub(super) async fn get_mode(&self, req: &GetReq, mode: ReadMode) -> KvResult<ValueLi> {
+    match req.key_li.as_slice() {
+      [] => Ok(Vec::new()),
+      [key] => Ok(vec![self.get_one(key, req, mode).await?]),
+      key_li => self.get_many(key_li, req, mode).await,
+    }
+  }
+
+  /// Reads one logical key without the batch bookkeeping of the multi-key path.
+  ///
+  /// A hot primary-key point read packs one physical key and sends one `Get`;
+  /// the multi-key grouping map and the done set are never allocated.
+  pub(super) async fn get_one(
+    &self,
+    logical_key: &[u8],
+    req: &GetReq,
+    mode: ReadMode,
+  ) -> KvResult<Option<Vec<u8>>> {
+    let key = self.keyspace.pack_key(logical_key);
+    let lock_cache = RefCell::new(ResolvedLockCache::new());
+    let mut regrouped = 0_u32;
+    let mut round = RequestRound::new(req.budget, self.abort());
+    'regroup: loop {
+      let meta = self.region_for_async_with(&key, req.budget).await?;
+      loop {
+        let resp: kvrpcpb::GetResponse = match self
+          .kv_retry(
+            KvRoute::new(&meta, req.ts, mode).regroup().at(&key),
+            req.budget,
+            |ctx| {
+              let attempt = kvrpcpb::GetRequest {
+                context: Some(with_source(ctx, req.request_source.as_deref())),
+                key: key.clone(),
+                version: req.ts,
+              };
+              tikvpb::batch_req::Cmd::Get(attempt)
+            },
+            pick_get,
+            &lock_cache,
+          )
+          .await
+        {
+          Ok(resp) => resp,
+          Err(error) => {
+            step_regroup(error, &mut regrouped)?;
+            continue 'regroup;
+          }
+        };
+        if let Some(error) = resp.region_error {
+          step_regroup(self.region_error(&meta, error), &mut regrouped)?;
+          continue 'regroup;
+        }
+        if let Some(error) = resp.error {
+          match Self::key_error(error) {
+            KvError::KeyLocked(lock) => {
+              let lock = *lock;
+              self
+                .resolve_locked(&lock_cache, &lock, req.budget, Instant::now())
+                .await?;
+              if !round.advance() {
+                return Err(KvError::KeyLocked(Box::new(lock)));
+              }
+              round.pause().await?;
+              continue;
+            }
+            other => return Err(other),
+          }
+        }
+        self.record_usage(
+          req.request_source.as_deref(),
+          resp.exec_detail_v2.as_deref(),
+        );
+        return Ok((!resp.not_found).then_some(resp.value));
+      }
+    }
+  }
+
+  /// Reads several logical keys, resolving every key once and fanning the
+  /// resulting `BatchGet` requests out per region concurrently.
+  pub(super) async fn get_many(
+    &self,
+    logical_li: &[Vec<u8>],
+    req: &GetReq,
+    mode: ReadMode,
+  ) -> KvResult<ValueLi> {
+    let physical_li: Vec<Vec<u8>> = logical_li
+      .iter()
+      .map(|key| self.keyspace.pack_key(key))
+      .collect();
+    let mut value_by_key: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    let mut done_set: HashSet<Vec<u8>> = HashSet::with_capacity(physical_li.len());
+    let mut regrouped = 0_u32;
+    'regroup: loop {
+      let remaining: Vec<Vec<u8>> = physical_li
+        .iter()
+        .filter(|key| !done_set.contains(*key))
+        .cloned()
+        .collect();
+      if remaining.is_empty() {
+        break;
+      }
+      let region_map = self.group_by_region_with(remaining, req.budget).await?;
+      let mut task_li: Vec<Rc<BatchGetTask>> = Vec::with_capacity(region_map.len());
+      for (_, (meta, key_li)) in region_map {
+        task_li.push(Rc::new(BatchGetTask {
+          meta,
+          key_li,
+          ts: req.ts,
+          mode,
+          budget: req.budget,
+          request_source: req.request_source.clone(),
+        }));
+      }
+      let mut region_err = None;
+      // Bound the number of regions in flight at once. A wide multi-key read
+      // over thousands of regions would otherwise spawn one local task per
+      // region and exhaust the executor's queue, so each window is drained
+      // before the next one is admitted.
+      'window: for (window_idx, window) in task_li.chunks(BATCH_GET_REGION_CONCURRENCY).enumerate()
+      {
+        let mut handle_li = JoinGuard::<(usize, KvResult<RegionPairLi>)>::new();
+        let mut result_li: Vec<(usize, KvResult<RegionPairLi>)> = Vec::with_capacity(window.len());
+        for (offset, task) in window.iter().enumerate() {
+          let position = window_idx
+            .saturating_mul(BATCH_GET_REGION_CONCURRENCY)
+            .saturating_add(offset);
+          let client = self.clone();
+          let spawn_task = Rc::clone(task);
+          match try_spawn_local_in(OLTP_GROUP, async move {
+            (position, client.batch_get_region(&spawn_task).await)
+          }) {
+            Ok(handle) => handle_li.push(handle),
+            // No local executor: run this region on the calling task.
+            Err(_) => result_li.push((position, self.batch_get_region(task).await)),
+          }
+        }
+        // Every still-pending handle is aborted on an early return.
+        while let Some(joined) = handle_li.join_next().await {
+          match joined {
+            Ok(completed) => result_li.push(completed),
+            Err(_) => result_li.push((
+              usize::MAX,
+              Err(KvError::RegionError("batch get task failed")),
+            )),
+          }
+        }
+        for (position, result) in result_li {
+          match result {
+            Ok(pair_li) => {
+              for (key, value) in pair_li {
+                value_by_key.insert(key, value);
+              }
+              if let Some(task) = task_li.get(position) {
+                done_set.extend(task.key_li.iter().cloned());
+              }
+            }
+            Err(error @ KvError::RegionError(_)) if region_err.is_none() => {
+              // A split invalidates the region map of every later window, so
+              // regroup before admitting another one.
+              region_err = Some(error);
+              break 'window;
+            }
+            Err(error) => return Err(error),
+          }
+        }
+      }
+      if let Some(error) = region_err {
+        step_regroup(error, &mut regrouped)?;
+        continue 'regroup;
+      }
+      break;
+    }
+    Ok(
+      physical_li
+        .iter()
+        .map(|key| value_by_key.get(key).cloned())
+        .collect(),
+    )
+  }
+
+  pub(super) async fn buffer_get(&self, req: BufferGetReq) -> KvResult<ValueLi> {
+    let physical_li: Vec<Vec<u8>> = req
+      .key_li
+      .iter()
+      .map(|key| self.keyspace.pack_key(key))
+      .collect();
+    let mut value_by_key: HashMap<Vec<u8>, Vec<u8>> = HashMap::new();
+    let mut done_set: HashSet<Vec<u8>> = HashSet::with_capacity(physical_li.len());
+    let mut regrouped = 0_u32;
+    let lock_cache = RefCell::new(ResolvedLockCache::new());
+    'regroup: loop {
+      let remaining: Vec<Vec<u8>> = physical_li
+        .iter()
+        .filter(|key| !done_set.contains(*key))
+        .cloned()
+        .collect();
+      if remaining.is_empty() {
+        break;
+      }
+      let group = self.group_by_region_with(remaining, req.budget).await?;
+      for (_, (meta, key_li)) in group {
+        let sent_li = key_li.clone();
+        let call = kvrpcpb::BufferBatchGetRequest {
+          context: None,
+          key_li,
+          version: req.start_ts,
+        };
+        let resp: kvrpcpb::BufferBatchGetResponse = match self
+          .kv_retry(
+            KvRoute::new(&meta, req.start_ts, ReadMode::Leader)
+              .regroup()
+              .at(sent_li.first().map_or(&[][..], |k| k.as_slice())),
+            req.budget,
+            |ctx| {
+              let mut attempt = call.clone();
+              attempt.context = Some(with_source(ctx, req.request_source.as_deref()));
+              tikvpb::batch_req::Cmd::BufferBatchGet(attempt)
+            },
+            pick_buffer_batch_get,
+            &lock_cache,
+          )
+          .await
+        {
+          Ok(resp) => resp,
+          Err(error) => {
+            step_regroup(error, &mut regrouped)?;
+            continue 'regroup;
+          }
+        };
+        if let Some(error) = resp.region_error {
+          step_regroup(self.region_error(&meta, error), &mut regrouped)?;
+          continue 'regroup;
+        }
+        if let Some(error) = resp.error {
+          return Err(Self::key_error(error));
+        }
+        self.record_usage(
+          req.request_source.as_deref(),
+          resp.exec_detail_v2.as_deref(),
+        );
+        for pair in resp.pair_li {
+          if let Some(error) = pair.error {
+            return Err(Self::key_error(error));
+          }
+          let logical = self.keyspace.strip_key(&pair.key)?;
+          value_by_key.insert(logical.to_vec(), pair.value);
+        }
+        done_set.extend(sent_li);
+      }
+      break;
+    }
+    Ok(
+      req
+        .key_li
+        .iter()
+        .map(|key| value_by_key.get(key).cloned())
+        .collect(),
+    )
+  }
+
+  pub(super) async fn get_store_safe_ts(
+    &self,
+    store_id: u64,
+    start: &[u8],
+    end: &[u8],
+    budget: TimeoutBudget,
+    now: Instant,
+  ) -> KvResult<u64> {
+    let conn = self.transport.store_conn_within(store_id, budget).await?;
+    // Always scope the query to the caller's keyspace: an unbounded safe-ts
+    // request would leak the cross-keyspace minimum into this handle.
+    let packed = self.keyspace.pack_range(start, end);
+    let range = Some(kvrpcpb::KeyRange {
+      start_key: packed.start,
+      end_key: packed.end,
+    });
+    let req = kvrpcpb::StoreSafeTsRequest { key_range: range };
+    let resp: kvrpcpb::StoreSafeTsResponse = match conn
+      .channel
+      .unary(path::tikv::GET_STORE_SAFE_TS, &req, budget, now)
+      .await
+    {
+      Ok(resp) => resp,
+      Err(error) => {
+        if is_conn_gone(&error) {
+          self.transport.evict_store(store_id);
+        }
+        return Err(error.into());
+      }
+    };
+    Ok(resp.safe_ts)
+  }
+
+  /// Scans one range under an explicit routing mode.
+  ///
+  /// Regions are resolved one at a time from the cursor, so a range spanning
+  /// more regions than the cache capacity still completes instead of failing
+  /// the `split_range` whole-range check.
+  pub(super) async fn scan_mode(&self, req: &ScanReq, mode: ReadMode) -> KvResult<PairLi> {
+    if req.limit == 0 {
+      return Ok(Vec::new());
+    }
+    let range = self.keyspace.pack_range(&req.begin, &req.end);
+    let mut out = Vec::new();
+    let mut cursor = range.start.clone();
+    let lock_cache = RefCell::new(ResolvedLockCache::new());
+    let mut regrouped = 0_u32;
+    let mut round = RequestRound::new(req.budget, self.abort());
+    'region: while cursor < range.end {
+      if out.len() >= req.limit as usize {
+        break;
+      }
+      let meta = self.region_for_async_with(&cursor, req.budget).await?;
+      let region_end = clamp_region_end(&meta.end_key, &range.end);
+      if region_end <= cursor {
+        break;
+      }
+      let mut region_cursor = cursor.clone();
+      loop {
+        let taken = u32::try_from(out.len()).unwrap_or(u32::MAX);
+        let remaining_limit = req.limit.saturating_sub(taken);
+        if remaining_limit == 0 {
+          break 'region;
+        }
+        let resp: kvrpcpb::ScanResponse = match self
+          .kv_retry(
+            KvRoute::new(&meta, req.ts, mode)
+              .regroup()
+              .at(&region_cursor)
+              .busy_threshold_ms(req.busy_threshold_ms),
+            req.budget,
+            |ctx| {
+              let mut ctx = ctx;
+              ctx.busy_threshold_ms = req.busy_threshold_ms;
+              ctx.not_fill_cache = req.not_fill_cache;
+              ctx.request_source = req.request_source.to_string();
+              tikvpb::batch_req::Cmd::Scan(kvrpcpb::ScanRequest {
+                context: Some(ctx),
+                start_key: region_cursor.clone(),
+                limit: remaining_limit,
+                version: req.ts,
+                key_only: false,
+                reverse: false,
+                end_key: region_end.clone(),
+                sample_step: 0,
+              })
+            },
+            pick_scan,
+            &lock_cache,
+          )
+          .await
+        {
+          Ok(resp) => resp,
+          Err(error) => {
+            step_regroup(error, &mut regrouped)?;
+            // Keep the rows already read: restart from the last scanned key
+            // instead of rescanning the whole region head.
+            cursor = region_cursor.clone();
+            continue 'region;
+          }
+        };
+        if let Some(error) = resp.region_error {
+          step_regroup(self.region_error(&meta, error), &mut regrouped)?;
+          cursor = region_cursor.clone();
+          continue 'region;
+        }
+        if let Some(error) = resp.error {
+          match Self::key_error(error) {
+            KvError::KeyLocked(lock) => {
+              let lock = *lock;
+              self
+                .resolve_locked(&lock_cache, &lock, req.budget, Instant::now())
+                .await?;
+              if !round.advance() {
+                return Err(KvError::KeyLocked(Box::new(lock)));
+              }
+              round.pause().await?;
+              continue;
+            }
+            other => return Err(other),
+          }
+        }
+        // `ScanResponse` carries no execution details in the TiKV 9 KV
+        // protocol, so a scan only contributes its request source.
+        self.record_usage(Some(req.request_source.as_str()), None);
+        let mut retry = false;
+        let pair_cnt = resp.pair_li.len();
+        for pair in resp.pair_li {
+          if let Some(error) = pair.error {
+            match Self::key_error(error) {
+              KvError::KeyLocked(lock) => {
+                let lock = *lock;
+                self
+                  .resolve_locked(&lock_cache, &lock, req.budget, Instant::now())
+                  .await?;
+                if !round.advance() {
+                  return Err(KvError::KeyLocked(Box::new(lock)));
+                }
+                round.pause().await?;
+                retry = true;
+                break;
+              }
+              other => return Err(other),
+            }
+          }
+          region_cursor = next_key(&pair.key);
+          out.push((self.keyspace.strip_key(&pair.key)?.to_vec(), pair.value));
+        }
+        if retry {
+          continue;
+        }
+        if out.len() >= req.limit as usize {
+          break 'region;
+        }
+        if (pair_cnt as u32) < remaining_limit || region_cursor >= region_end {
+          break;
+        }
+      }
+      if region_end >= range.end {
+        break;
+      }
+      cursor = region_end;
+    }
+    Ok(out)
+  }
+
+  /// Scans one range in descending key order under an explicit routing mode.
+  ///
+  /// The upper region is located through `find_before` and every following
+  /// step walks one region down, keeping only one region resident at a time.
+  pub(super) async fn scan_mode_reverse(&self, req: &ScanReq, mode: ReadMode) -> KvResult<PairLi> {
+    if req.limit == 0 {
+      return Ok(Vec::new());
+    }
+    let range = self.keyspace.pack_range(&req.begin, &req.end);
+    if range.start >= range.end {
+      return Ok(Vec::new());
+    }
+    let mut upper = range.end.clone();
+    let mut out = Vec::new();
+    let lock_cache = RefCell::new(ResolvedLockCache::new());
+    let mut regrouped = 0_u32;
+    let mut round = RequestRound::new(req.budget, self.abort());
+    'region: while range.start < upper {
+      if out.len() >= req.limit as usize {
+        break;
+      }
+      let Some(meta) = self
+        .region_before_async_with(&upper, &range.start, req.budget)
+        .await?
+      else {
+        break;
+      };
+      let region_lower = meta.start_key.clone().max(range.start.clone());
+      let effective_upper = if meta.end_key.is_empty() || upper <= meta.end_key {
+        upper.clone()
+      } else {
+        meta.end_key.clone()
+      };
+      let mut region_upper = effective_upper.clone();
+      if region_upper <= region_lower {
+        break;
+      }
+      loop {
+        let taken = u32::try_from(out.len()).unwrap_or(u32::MAX);
+        let remaining_limit = req.limit.saturating_sub(taken);
+        if remaining_limit == 0 {
+          break 'region;
+        }
+        let resp: kvrpcpb::ScanResponse = match self
+          .kv_retry(
+            KvRoute::new(&meta, req.ts, mode)
+              .regroup()
+              // `region_upper` is exclusive and may equal the next region's
+              // start; route by an in-range key so a split retry lands on the
+              // region actually holding the requested rows.
+              .at(&region_lower)
+              .busy_threshold_ms(req.busy_threshold_ms),
+            req.budget,
+            |ctx| {
+              let mut ctx = ctx;
+              ctx.busy_threshold_ms = req.busy_threshold_ms;
+              ctx.not_fill_cache = req.not_fill_cache;
+              ctx.request_source = req.request_source.to_string();
+              tikvpb::batch_req::Cmd::Scan(kvrpcpb::ScanRequest {
+                context: Some(ctx),
+                start_key: region_upper.clone(),
+                limit: remaining_limit,
+                version: req.ts,
+                key_only: false,
+                reverse: true,
+                end_key: region_lower.clone(),
+                sample_step: 0,
+              })
+            },
+            pick_scan,
+            &lock_cache,
+          )
+          .await
+        {
+          Ok(resp) => resp,
+          Err(error) => {
+            step_regroup(error, &mut regrouped)?;
+            // Descending scan: the next attempt resumes below the last row.
+            upper = region_upper.clone();
+            continue 'region;
+          }
+        };
+        if let Some(error) = resp.region_error {
+          step_regroup(self.region_error(&meta, error), &mut regrouped)?;
+          upper = region_upper.clone();
+          continue 'region;
+        }
+        if let Some(error) = resp.error {
+          match Self::key_error(error) {
+            KvError::KeyLocked(lock) => {
+              let lock = *lock;
+              self
+                .resolve_locked(&lock_cache, &lock, req.budget, Instant::now())
+                .await?;
+              if !round.advance() {
+                return Err(KvError::KeyLocked(Box::new(lock)));
+              }
+              round.pause().await?;
+              continue;
+            }
+            other => return Err(other),
+          }
+        }
+        // `ScanResponse` carries no execution details in the TiKV 9 KV
+        // protocol, so a scan only contributes its request source.
+        self.record_usage(Some(req.request_source.as_str()), None);
+        let mut retry = false;
+        let pair_cnt = resp.pair_li.len();
+        for pair in resp.pair_li {
+          if let Some(error) = pair.error {
+            match Self::key_error(error) {
+              KvError::KeyLocked(lock) => {
+                let lock = *lock;
+                self
+                  .resolve_locked(&lock_cache, &lock, req.budget, Instant::now())
+                  .await?;
+                if !round.advance() {
+                  return Err(KvError::KeyLocked(Box::new(lock)));
+                }
+                round.pause().await?;
+                retry = true;
+                break;
+              }
+              other => return Err(other),
+            }
+          }
+          region_upper = pair.key.to_vec();
+          out.push((self.keyspace.strip_key(&pair.key)?.to_vec(), pair.value));
+        }
+        if retry {
+          continue;
+        }
+        if out.len() >= req.limit as usize {
+          break 'region;
+        }
+        if (pair_cnt as u32) < remaining_limit || region_upper <= region_lower {
+          break;
+        }
+      }
+      upper = region_lower;
+    }
+    Ok(out)
+  }
+
+  pub(super) async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
+    let primary = self.keyspace.pack_key(&req.primary);
+    let meta = self.region_for_async_with(&primary, req.budget).await?;
+    let lock_cache = RefCell::new(ResolvedLockCache::new());
+    let call = kvrpcpb::TxnHeartBeatRequest {
+      context: None,
+      primary_lock: primary,
+      start_version: req.start_ts,
+      advise_lock_ttl: req.ttl,
+      min_commit_ts: 0,
+      is_txn_file: false,
+    };
+    let resp: kvrpcpb::TxnHeartBeatResponse = self
+      .kv_retry(
+        KvRoute::new(&meta, 0, ReadMode::Leader).at(&call.primary_lock),
+        req.budget,
+        |ctx| {
+          let mut attempt = call.clone();
+          attempt.context = Some(ctx);
+          tikvpb::batch_req::Cmd::TxnHeartBeat(attempt)
+        },
+        pick_txn_heartbeat,
+        &lock_cache,
+      )
+      .await?;
+    if let Some(error) = resp.region_error {
+      return Err(self.region_error(&meta, error));
+    }
+    if let Some(error) = resp.error {
+      return Err(Self::key_error(error));
+    }
+    Ok(resp.lock_ttl)
+  }
+}
+
+/// Copies RTT and usage counters from one response.
+pub(super) fn sample_detail(
+  out: &mut CoprBatch,
+  detail: Option<&kvrpcpb::ExecDetailsV2>,
+  request_source: Option<&str>,
+) {
+  let Some(detail) = detail else {
+    return;
+  };
+  out.usage.accumulate(request_source, Some(detail));
+  sample_rtt(out, Some(detail));
+}
+
+/// Copies only the RTT hint, leaving usage to a caller-managed accumulator.
+pub(super) fn sample_rtt(out: &mut CoprBatch, detail: Option<&kvrpcpb::ExecDetailsV2>) {
+  out.rtt_us = out.rtt_us.max(response_rtt(detail));
+}
+
+/// Measured wall-clock round trip of one response, in microseconds.
+pub(super) fn response_rtt(detail: Option<&kvrpcpb::ExecDetailsV2>) -> u64 {
+  detail
+    .and_then(|detail| detail.time_detail_v2.as_ref())
+    .map_or(0, |time| time.total_rpc_wall_time_ns / 1_000)
+}
+
+/// Applies one RTT sample from the response details.
+///
+/// Slow-node backoff is driven by `BatchCmdMux` health feedback alone, so the
+/// coprocessor path never replays a cached slow score into the window. The
+/// sample is the latency of the RPC that just completed, not the cumulative
+/// maximum of the whole dispatch.
+pub(super) fn record_window(window: &AdaptiveWindow, rtt_us: u64) {
+  window.record_feedback(None, 1, rtt_us);
+}
