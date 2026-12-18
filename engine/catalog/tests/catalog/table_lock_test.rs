@@ -2,12 +2,13 @@
 
 use std::error;
 
-use anydb_base::{LeaseOwnerId, TimeoutBudget};
+use anydb_base::{LeaseOwnerId, TSO_LOGICAL_BIT, TimeoutBudget};
 use anydb_catalog::{
   Catalog, Error, TableLockAcquire, TableLockHolder, TableLockHolderId, TableLockScope,
   table_lock_guard_key, table_lock_holder_key,
 };
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_proto::kvrpcpb::Op;
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -222,5 +223,73 @@ fn reused_address_catalog_rescans_actual_holders() -> TestResult {
   assert_eq!(verdict, TableLockAcquire::Conflict);
   drop(second);
   drop(first);
+  Ok(())
+}
+
+/// Active-statement lock key for one weak mode.
+fn active_key(scope: TableLockScope, mode: u8) -> Vec<u8> {
+  let mut key = table_lock_guard_key(scope.org_id, scope.db_id, scope.table_id);
+  key.push(0xA2);
+  key.push(mode);
+  key
+}
+
+#[test]
+fn r9k5c_active_weak_lock_uses_explicit_tso_clock() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let client = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
+    let seed_client = client.clone();
+    let catalog = Catalog::new(client)?;
+    let budget = TimeoutBudget::empty();
+    let scope = scope();
+    let active = active_key(scope, 0);
+    let low_ts = 500_000_u64 << TSO_LOGICAL_BIT;
+    // A low physical timestamp must not bypass expiry: at clock 1_000_000ms a
+    // 60s lease seeded at 500_000ms is already expired.
+    seed_client.seed_lock(&active, &active, low_ts, 60_000, Op::SharedLock);
+    let exclusive = holder(91, 9);
+    assert_eq!(
+      catalog
+        .acquire_table_lock(scope, exclusive, 7, budget)
+        .await?,
+      TableLockAcquire::Acquired
+    );
+    assert!(
+      catalog
+        .release_table_lock(scope, exclusive, 7, budget)
+        .await?
+    );
+
+    // The same low-clock seed stays live only while its expiry is ahead of the
+    // injected cluster clock, and expires exactly when the clock reaches it.
+    let live_scope = TableLockScope {
+      table_id: 5,
+      ..scope
+    };
+    let live_active = active_key(live_scope, 0);
+    seed_client.seed_lock(&live_active, &live_active, low_ts, 600_000, Op::SharedLock);
+    let contention = holder(92, 9);
+    assert_eq!(
+      catalog
+        .acquire_table_lock(live_scope, contention, 7, budget)
+        .await?,
+      TableLockAcquire::Conflict
+    );
+    cluster.advance_physical_ms(100_000);
+    assert_eq!(
+      catalog
+        .acquire_table_lock(live_scope, contention, 7, budget)
+        .await?,
+      TableLockAcquire::Acquired
+    );
+    assert!(
+      catalog
+        .release_table_lock(live_scope, contention, 7, budget)
+        .await?
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
   Ok(())
 }

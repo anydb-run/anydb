@@ -149,8 +149,7 @@ fn active_lock_live(lock: &LockedKey, now_ms: u64) -> bool {
   if lock.ttl == 0 {
     return false;
   }
-  let start_ms = tso_physical_ms(lock.lock_ts);
-  start_ms < 1_000_000 || start_ms.saturating_add(lock.ttl) > now_ms
+  tso_physical_ms(lock.lock_ts).saturating_add(lock.ttl) > now_ms
 }
 
 /// Key of one ephemeral active-statement lock for a table and mode.

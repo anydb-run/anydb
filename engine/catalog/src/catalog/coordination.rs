@@ -1,8 +1,260 @@
-//! Distributed coordination leases.
-
-use anydb_base::{NodeId, next_key};
+use anydb_base::{next_key, tso_physical_ms};
 
 use super::*;
+use crate::{ADVISORY_LOCK_LEN, DDL_LEASE_LEN, GC_LEASE_LEN, NODE_LEASE_LEN, SUB_LEASE_LEN};
+
+/// One fixed-width coordination lease record.
+///
+/// All coordination leases share the same read, CAS-write, expiry and delete
+/// protocol; only the record fields and the epoch fence differ.
+trait LeaseState: Copy {
+  /// Encoded fixed-width wire value.
+  type Raw: AsRef<[u8]>;
+
+  /// Decodes one stored record.
+  fn decode(raw: &[u8]) -> Result<Self>;
+  /// Encodes the record into its fixed-width wire value.
+  fn encode(&self) -> Self::Raw;
+  /// Owner nonce stored in the record.
+  fn owner_id(&self) -> LeaseOwnerId;
+  /// Monotonic fence generation, or `None` for owner-only leases.
+  fn lease_epoch(&self) -> Option<u64> {
+    None
+  }
+  /// Next record for an acquire or takeover of `template`.
+  fn acquire_next(current: Option<Self>, template: Self, now_ms: u64, ttl_ms: u64) -> Option<Self>;
+  /// Next record for a renewal, or `None` when the caller lost the lease.
+  fn renew_next(&self, template: Self, now_ms: u64, ttl_ms: u64) -> Option<Self>;
+}
+
+impl LeaseState for GcLease {
+  type Raw = [u8; GC_LEASE_LEN];
+
+  fn decode(raw: &[u8]) -> Result<Self> {
+    GcLease::decode(raw)
+  }
+
+  fn encode(&self) -> Self::Raw {
+    GcLease::encode(self)
+  }
+
+  fn owner_id(&self) -> LeaseOwnerId {
+    self.owner_id
+  }
+
+  fn lease_epoch(&self) -> Option<u64> {
+    Some(self.lease_epoch)
+  }
+
+  fn acquire_next(current: Option<Self>, template: Self, now_ms: u64, ttl_ms: u64) -> Option<Self> {
+    let lease_epoch = match current {
+      Some(lease) if lease.is_live(now_ms) && lease.owner_id != template.owner_id => {
+        return None;
+      }
+      Some(lease) => lease
+        .lease_epoch
+        .max(template.lease_epoch)
+        .saturating_add(1),
+      None => template.lease_epoch.max(1),
+    };
+    Some(Self {
+      owner_id: template.owner_id,
+      lease_epoch,
+      expire_ts_ms: now_ms.saturating_add(ttl_ms),
+    })
+  }
+
+  fn renew_next(&self, template: Self, now_ms: u64, ttl_ms: u64) -> Option<Self> {
+    if !self.is_live(now_ms)
+      || self.owner_id != template.owner_id
+      || self.lease_epoch != template.lease_epoch
+    {
+      return None;
+    }
+    Some(Self {
+      expire_ts_ms: now_ms.saturating_add(ttl_ms),
+      ..*self
+    })
+  }
+}
+
+impl LeaseState for NodeLease {
+  type Raw = [u8; NODE_LEASE_LEN];
+
+  fn decode(raw: &[u8]) -> Result<Self> {
+    NodeLease::decode(raw)
+  }
+
+  fn encode(&self) -> Self::Raw {
+    NodeLease::encode(self)
+  }
+
+  fn owner_id(&self) -> LeaseOwnerId {
+    self.owner_id
+  }
+
+  fn acquire_next(current: Option<Self>, template: Self, now_ms: u64, ttl_ms: u64) -> Option<Self> {
+    if let Some(lease) = current
+      && lease.is_live(now_ms)
+      && lease.owner_id != template.owner_id
+    {
+      return None;
+    }
+    Some(Self {
+      node_id: template.node_id,
+      owner_id: template.owner_id,
+      expire_ts_ms: now_ms.saturating_add(ttl_ms),
+      applied_schema_ver: template.applied_schema_ver,
+      oldest_active_start_ts: template.oldest_active_start_ts,
+    })
+  }
+
+  fn renew_next(&self, template: Self, now_ms: u64, ttl_ms: u64) -> Option<Self> {
+    if !self.is_live(now_ms) || self.owner_id != template.owner_id {
+      return None;
+    }
+    Some(Self {
+      expire_ts_ms: now_ms.saturating_add(ttl_ms),
+      applied_schema_ver: template.applied_schema_ver,
+      oldest_active_start_ts: template.oldest_active_start_ts,
+      ..*self
+    })
+  }
+}
+
+impl LeaseState for DdlLease {
+  type Raw = [u8; DDL_LEASE_LEN];
+
+  fn decode(raw: &[u8]) -> Result<Self> {
+    DdlLease::decode(raw)
+  }
+
+  fn encode(&self) -> Self::Raw {
+    DdlLease::encode(self)
+  }
+
+  fn owner_id(&self) -> LeaseOwnerId {
+    self.owner_id
+  }
+
+  fn lease_epoch(&self) -> Option<u64> {
+    Some(self.lease_epoch)
+  }
+
+  fn acquire_next(current: Option<Self>, template: Self, now_ms: u64, ttl_ms: u64) -> Option<Self> {
+    let lease_epoch = match current {
+      Some(lease) if lease.is_live(now_ms) && lease.owner_id != template.owner_id => {
+        return None;
+      }
+      Some(lease) => lease
+        .lease_epoch
+        .max(template.lease_epoch)
+        .saturating_add(1),
+      None => template.lease_epoch.max(1),
+    };
+    Some(Self {
+      owner_id: template.owner_id,
+      lease_epoch,
+      expire_ts_ms: now_ms.saturating_add(ttl_ms),
+      job_id: template.job_id,
+    })
+  }
+
+  fn renew_next(&self, template: Self, now_ms: u64, ttl_ms: u64) -> Option<Self> {
+    if !self.is_live(now_ms)
+      || self.owner_id != template.owner_id
+      || self.lease_epoch != template.lease_epoch
+    {
+      return None;
+    }
+    Some(Self {
+      expire_ts_ms: now_ms.saturating_add(ttl_ms),
+      job_id: template.job_id,
+      ..*self
+    })
+  }
+}
+
+impl LeaseState for AdvisoryLock {
+  type Raw = [u8; ADVISORY_LOCK_LEN];
+
+  fn decode(raw: &[u8]) -> Result<Self> {
+    AdvisoryLock::decode(raw)
+  }
+
+  fn encode(&self) -> Self::Raw {
+    AdvisoryLock::encode(self)
+  }
+
+  fn owner_id(&self) -> LeaseOwnerId {
+    self.owner_id
+  }
+
+  fn acquire_next(current: Option<Self>, template: Self, now_ms: u64, ttl_ms: u64) -> Option<Self> {
+    if let Some(lock) = current
+      && lock.is_live(now_ms)
+      && lock.owner_id != template.owner_id
+    {
+      return None;
+    }
+    Some(Self {
+      owner_id: template.owner_id,
+      expire_ts_ms: now_ms.saturating_add(ttl_ms),
+      kind: template.kind,
+      lock_id: template.lock_id,
+    })
+  }
+
+  fn renew_next(&self, template: Self, now_ms: u64, ttl_ms: u64) -> Option<Self> {
+    if !self.is_live(now_ms) || self.owner_id != template.owner_id {
+      return None;
+    }
+    Some(Self {
+      expire_ts_ms: now_ms.saturating_add(ttl_ms),
+      ..*self
+    })
+  }
+}
+
+impl LeaseState for SubLease {
+  type Raw = [u8; SUB_LEASE_LEN];
+
+  fn decode(raw: &[u8]) -> Result<Self> {
+    SubLease::decode(raw)
+  }
+
+  fn encode(&self) -> Self::Raw {
+    SubLease::encode(self)
+  }
+
+  fn owner_id(&self) -> LeaseOwnerId {
+    self.owner_id
+  }
+
+  fn acquire_next(current: Option<Self>, template: Self, now_ms: u64, ttl_ms: u64) -> Option<Self> {
+    if let Some(lease) = current
+      && lease.is_live(now_ms)
+      && lease.owner_id != template.owner_id
+    {
+      return None;
+    }
+    Some(Self {
+      owner_id: template.owner_id,
+      expire_ts_ms: now_ms.saturating_add(ttl_ms),
+      slot_id: template.slot_id,
+    })
+  }
+
+  fn renew_next(&self, template: Self, now_ms: u64, ttl_ms: u64) -> Option<Self> {
+    if !self.is_live(now_ms) || self.owner_id != template.owner_id {
+      return None;
+    }
+    Some(Self {
+      expire_ts_ms: now_ms.saturating_add(ttl_ms),
+      ..*self
+    })
+  }
+}
 
 impl<B: KvClient> Catalog<B> {
   /// Writes one raw value with the assertion implied by `observed`.
@@ -48,14 +300,106 @@ impl<B: KvClient> Catalog<B> {
     }
   }
 
+  /// Loads one fixed-width coordination lease at a fresh snapshot.
+  async fn lease_get<T: LeaseState>(&self, key: &[u8], budget: TimeoutBudget) -> Result<Option<T>> {
+    let raw = self.get_raw(key, budget).await?;
+    raw.as_deref().map(T::decode).transpose()
+  }
+
+  /// Acquires or takes over one lease with one CAS write.
+  async fn lease_acquire<T: LeaseState>(
+    &self,
+    key: &[u8],
+    template: T,
+    ttl_ms: u64,
+    budget: TimeoutBudget,
+  ) -> Result<Option<T>> {
+    check_ttl(ttl_ms)?;
+    let start_ts = self.backend.tso().await?;
+    let now_ms = tso_physical_ms(start_ts);
+    let current_raw = self.get_at(key, start_ts, budget).await?;
+    let current = current_raw.as_deref().map(T::decode).transpose()?;
+    let Some(next) = T::acquire_next(current, template, now_ms, ttl_ms) else {
+      return Ok(None);
+    };
+    let next_raw = next.encode();
+    if !self
+      .cas_put_observed(
+        start_ts,
+        key,
+        current_raw.as_deref(),
+        next_raw.as_ref(),
+        budget,
+      )
+      .await?
+    {
+      return Ok(None);
+    }
+    Ok(Some(next))
+  }
+
+  /// Renews one live lease owned by the caller with one CAS write.
+  async fn lease_renew<T: LeaseState>(
+    &self,
+    key: &[u8],
+    template: T,
+    ttl_ms: u64,
+    budget: TimeoutBudget,
+  ) -> Result<Option<T>> {
+    check_ttl(ttl_ms)?;
+    let start_ts = self.backend.tso().await?;
+    let now_ms = tso_physical_ms(start_ts);
+    let current_raw = self.get_at(key, start_ts, budget).await?;
+    let Some(current) = current_raw.as_deref().map(T::decode).transpose()? else {
+      return Ok(None);
+    };
+    let Some(next) = current.renew_next(template, now_ms, ttl_ms) else {
+      return Ok(None);
+    };
+    let next_raw = next.encode();
+    if !self
+      .cas_put_observed(
+        start_ts,
+        key,
+        current_raw.as_deref(),
+        next_raw.as_ref(),
+        budget,
+      )
+      .await?
+    {
+      return Ok(None);
+    }
+    Ok(Some(next))
+  }
+
+  /// Releases one lease matching `owner_id` and optional epoch fence.
+  async fn lease_release<T: LeaseState>(
+    &self,
+    key: &[u8],
+    owner_id: LeaseOwnerId,
+    lease_epoch: Option<u64>,
+    budget: TimeoutBudget,
+  ) -> Result<bool> {
+    let start_ts = self.backend.tso().await?;
+    let current_raw = self.get_at(key, start_ts, budget).await?;
+    let Some(current) = current_raw.as_deref().map(T::decode).transpose()? else {
+      return Ok(false);
+    };
+    if current.owner_id() != owner_id
+      || lease_epoch.is_some_and(|epoch| current.lease_epoch() != Some(epoch))
+    {
+      return Ok(false);
+    }
+    self.cas_delete_observed(start_ts, key, budget).await
+  }
+
   /// Loads one per-keyspace GC coordinator lease.
   pub async fn get_gc_lease(
     &self,
     keyspace_id: u32,
     budget: TimeoutBudget,
   ) -> Result<Option<GcLease>> {
-    let raw = self.get_raw(&gc_lease_key(keyspace_id), budget).await?;
-    raw.map(|raw| GcLease::decode(&raw)).transpose()
+    self.lease_get(&gc_lease_key(keyspace_id), budget).await
   }
 
   /// Acquires or takes over one GC lease using the PD TSO physical clock.
@@ -70,35 +414,18 @@ impl<B: KvClient> Catalog<B> {
     ttl_ms: u64,
     budget: TimeoutBudget,
   ) -> Result<Option<GcLease>> {
-    check_ttl(ttl_ms)?;
-    let start_ts = self.backend.tso().await?;
-    let now_ms = tso_physical_ms(start_ts);
-    let key = gc_lease_key(keyspace_id);
-    let current_raw = self.get_at(&key, start_ts, budget).await?;
-    let current = current_raw.as_deref().map(GcLease::decode).transpose()?;
-    let next_epoch = match current {
-      Some(lease) if lease.is_live(now_ms) && lease.owner_id != owner_id => return Ok(None),
-      Some(lease) => lease.lease_epoch.max(lease_epoch).saturating_add(1),
-      None => lease_epoch.max(1),
-    };
-    let next = GcLease {
-      owner_id,
-      lease_epoch: next_epoch,
-      expire_ts_ms: now_ms.saturating_add(ttl_ms),
-    };
-    if !self
-      .cas_put_observed(
-        start_ts,
-        &key,
-        current_raw.as_deref(),
-        &next.encode(),
+    self
+      .lease_acquire(
+        &gc_lease_key(keyspace_id),
+        GcLease {
+          owner_id,
+          lease_epoch,
+          expire_ts_ms: 0,
+        },
+        ttl_ms,
         budget,
       )
-      .await?
-    {
-      return Ok(None);
-    }
-    Ok(Some(next))
+      .await
   }
 
   /// Renews one live GC lease owned by `owner_id`.
@@ -110,37 +437,18 @@ impl<B: KvClient> Catalog<B> {
     ttl_ms: u64,
     budget: TimeoutBudget,
   ) -> Result<Option<GcLease>> {
-    check_ttl(ttl_ms)?;
-    let start_ts = self.backend.tso().await?;
-    let now_ms = tso_physical_ms(start_ts);
-    let key = gc_lease_key(keyspace_id);
-    let current_raw = self.get_at(&key, start_ts, budget).await?;
-    let Some(current) = current_raw.as_deref().map(GcLease::decode).transpose()? else {
-      return Ok(None);
-    };
-    if !current.is_live(now_ms)
-      || current.owner_id != owner_id
-      || current.lease_epoch != lease_epoch
-    {
-      return Ok(None);
-    }
-    let next = GcLease {
-      expire_ts_ms: now_ms.saturating_add(ttl_ms),
-      ..current
-    };
-    if !self
-      .cas_put_observed(
-        start_ts,
-        &key,
-        current_raw.as_deref(),
-        &next.encode(),
+    self
+      .lease_renew(
+        &gc_lease_key(keyspace_id),
+        GcLease {
+          owner_id,
+          lease_epoch,
+          expire_ts_ms: 0,
+        },
+        ttl_ms,
         budget,
       )
-      .await?
-    {
-      return Ok(None);
-    }
-    Ok(Some(next))
+      .await
   }
 
   /// Releases one GC lease owned by `owner_id`.
@@ -151,16 +459,14 @@ impl<B: KvClient> Catalog<B> {
     lease_epoch: u64,
     budget: TimeoutBudget,
   ) -> Result<bool> {
-    let start_ts = self.backend.tso().await?;
-    let key = gc_lease_key(keyspace_id);
-    let current_raw = self.get_at(&key, start_ts, budget).await?;
-    let Some(current) = current_raw.as_deref().map(GcLease::decode).transpose()? else {
-      return Ok(false);
-    };
-    if current.owner_id != owner_id || current.lease_epoch != lease_epoch {
-      return Ok(false);
-    }
-    self.cas_delete_observed(start_ts, &key, budget).await
+    self
+      .lease_release::<GcLease>(
+        &gc_lease_key(keyspace_id),
+        owner_id,
+        Some(lease_epoch),
+        budget,
+      )
+      .await
   }
 
   /// Loads one compute node lease.
@@ -169,8 +475,7 @@ impl<B: KvClient> Catalog<B> {
     node_id: u64,
     budget: TimeoutBudget,
   ) -> Result<Option<NodeLease>> {
-    let raw = self.get_raw(&node_lease_key(node_id), budget).await?;
-    raw.map(|raw| NodeLease::decode(&raw)).transpose()
+    self.lease_get(&node_lease_key(node_id), budget).await
   }
 
   /// Lists every live-or-stale compute node lease.
@@ -192,42 +497,14 @@ impl<B: KvClient> Catalog<B> {
     ttl_ms: u64,
     budget: TimeoutBudget,
   ) -> Result<Option<NodeLease>> {
-    check_ttl(ttl_ms)?;
-    let node_id = template.node_id.get();
-    let owner_id = template.owner_id;
-    let applied_schema_ver = template.applied_schema_ver;
-    let oldest_active_start_ts = template.oldest_active_start_ts;
-    let start_ts = self.backend.tso().await?;
-    let now_ms = tso_physical_ms(start_ts);
-    let key = node_lease_key(node_id);
-    let current_raw = self.get_at(&key, start_ts, budget).await?;
-    let current = current_raw.as_deref().map(NodeLease::decode).transpose()?;
-    if let Some(lease) = current
-      && lease.is_live(now_ms)
-      && lease.owner_id != owner_id
-    {
-      return Ok(None);
-    }
-    let next = NodeLease {
-      node_id: NodeId::new(node_id).ok_or(Error::CorruptValue)?,
-      owner_id,
-      expire_ts_ms: now_ms.saturating_add(ttl_ms),
-      applied_schema_ver,
-      oldest_active_start_ts,
-    };
-    if !self
-      .cas_put_observed(
-        start_ts,
-        &key,
-        current_raw.as_deref(),
-        &next.encode(),
+    self
+      .lease_acquire(
+        &node_lease_key(template.node_id.get()),
+        template,
+        ttl_ms,
         budget,
       )
-      .await?
-    {
-      return Ok(None);
-    }
-    Ok(Some(next))
+      .await
   }
 
   /// Renews one compute node heartbeat owned by `owner_id`.
@@ -237,40 +514,14 @@ impl<B: KvClient> Catalog<B> {
     ttl_ms: u64,
     budget: TimeoutBudget,
   ) -> Result<Option<NodeLease>> {
-    check_ttl(ttl_ms)?;
-    let node_id = template.node_id.get();
-    let owner_id = template.owner_id;
-    let applied_schema_ver = template.applied_schema_ver;
-    let oldest_active_start_ts = template.oldest_active_start_ts;
-    let start_ts = self.backend.tso().await?;
-    let now_ms = tso_physical_ms(start_ts);
-    let key = node_lease_key(node_id);
-    let current_raw = self.get_at(&key, start_ts, budget).await?;
-    let Some(current) = current_raw.as_deref().map(NodeLease::decode).transpose()? else {
-      return Ok(None);
-    };
-    if !current.is_live(now_ms) || current.owner_id != owner_id {
-      return Ok(None);
-    }
-    let next = NodeLease {
-      expire_ts_ms: now_ms.saturating_add(ttl_ms),
-      applied_schema_ver,
-      oldest_active_start_ts,
-      ..current
-    };
-    if !self
-      .cas_put_observed(
-        start_ts,
-        &key,
-        current_raw.as_deref(),
-        &next.encode(),
+    self
+      .lease_renew(
+        &node_lease_key(template.node_id.get()),
+        template,
+        ttl_ms,
         budget,
       )
-      .await?
-    {
-      return Ok(None);
-    }
-    Ok(Some(next))
+      .await
   }
 
   /// Releases one compute node heartbeat owned by `owner_id`.
@@ -280,16 +531,9 @@ impl<B: KvClient> Catalog<B> {
     owner_id: LeaseOwnerId,
     budget: TimeoutBudget,
   ) -> Result<bool> {
-    let start_ts = self.backend.tso().await?;
-    let key = node_lease_key(node_id);
-    let current_raw = self.get_at(&key, start_ts, budget).await?;
-    let Some(current) = current_raw.as_deref().map(NodeLease::decode).transpose()? else {
-      return Ok(false);
-    };
-    if current.owner_id != owner_id {
-      return Ok(false);
-    }
-    self.cas_delete_observed(start_ts, &key, budget).await
+    self
+      .lease_release::<NodeLease>(&node_lease_key(node_id), owner_id, None, budget)
+      .await
   }
 
   /// Loads one online DDL shard lease.
@@ -298,8 +542,7 @@ impl<B: KvClient> Catalog<B> {
     shard: u16,
     budget: TimeoutBudget,
   ) -> Result<Option<DdlLease>> {
-    let raw = self.get_raw(&ddl_shard_lease_key(shard), budget).await?;
-    raw.map(|raw| DdlLease::decode(&raw)).transpose()
+    self.lease_get(&ddl_shard_lease_key(shard), budget).await
   }
 
   /// Acquires or takes over one online DDL shard lease.
@@ -310,41 +553,9 @@ impl<B: KvClient> Catalog<B> {
     ttl_ms: u64,
     budget: TimeoutBudget,
   ) -> Result<Option<DdlLease>> {
-    check_ttl(ttl_ms)?;
-    let owner_id = template.owner_id;
-    let job_id = template.job_id;
-    let start_ts = self.backend.tso().await?;
-    let now_ms = tso_physical_ms(start_ts);
-    let key = ddl_shard_lease_key(shard);
-    let current_raw = self.get_at(&key, start_ts, budget).await?;
-    let current = current_raw.as_deref().map(DdlLease::decode).transpose()?;
-    let next_epoch = match current {
-      Some(lease) if lease.is_live(now_ms) && lease.owner_id != owner_id => return Ok(None),
-      Some(lease) => lease
-        .lease_epoch
-        .max(template.lease_epoch)
-        .saturating_add(1),
-      None => template.lease_epoch.max(1),
-    };
-    let next = DdlLease {
-      owner_id,
-      lease_epoch: next_epoch,
-      expire_ts_ms: now_ms.saturating_add(ttl_ms),
-      job_id,
-    };
-    if !self
-      .cas_put_observed(
-        start_ts,
-        &key,
-        current_raw.as_deref(),
-        &next.encode(),
-        budget,
-      )
-      .await?
-    {
-      return Ok(None);
-    }
-    Ok(Some(next))
+    self
+      .lease_acquire(&ddl_shard_lease_key(shard), template, ttl_ms, budget)
+      .await
   }
 
   /// Renews one online DDL shard lease held by `template`.
@@ -355,38 +566,9 @@ impl<B: KvClient> Catalog<B> {
     ttl_ms: u64,
     budget: TimeoutBudget,
   ) -> Result<Option<DdlLease>> {
-    check_ttl(ttl_ms)?;
-    let start_ts = self.backend.tso().await?;
-    let now_ms = tso_physical_ms(start_ts);
-    let key = ddl_shard_lease_key(shard);
-    let current_raw = self.get_at(&key, start_ts, budget).await?;
-    let Some(current) = current_raw.as_deref().map(DdlLease::decode).transpose()? else {
-      return Ok(None);
-    };
-    if !current.is_live(now_ms)
-      || current.owner_id != template.owner_id
-      || current.lease_epoch != template.lease_epoch
-    {
-      return Ok(None);
-    }
-    let next = DdlLease {
-      expire_ts_ms: now_ms.saturating_add(ttl_ms),
-      job_id: template.job_id,
-      ..current
-    };
-    if !self
-      .cas_put_observed(
-        start_ts,
-        &key,
-        current_raw.as_deref(),
-        &next.encode(),
-        budget,
-      )
-      .await?
-    {
-      return Ok(None);
-    }
-    Ok(Some(next))
+    self
+      .lease_renew(&ddl_shard_lease_key(shard), template, ttl_ms, budget)
+      .await
   }
 
   /// Releases one online DDL shard lease held by `owner_id` at `lease_epoch`.
@@ -397,16 +579,14 @@ impl<B: KvClient> Catalog<B> {
     lease_epoch: u64,
     budget: TimeoutBudget,
   ) -> Result<bool> {
-    let start_ts = self.backend.tso().await?;
-    let key = ddl_shard_lease_key(shard);
-    let current_raw = self.get_at(&key, start_ts, budget).await?;
-    let Some(current) = current_raw.as_deref().map(DdlLease::decode).transpose()? else {
-      return Ok(false);
-    };
-    if current.owner_id != owner_id || current.lease_epoch != lease_epoch {
-      return Ok(false);
-    }
-    self.cas_delete_observed(start_ts, &key, budget).await
+    self
+      .lease_release::<DdlLease>(
+        &ddl_shard_lease_key(shard),
+        owner_id,
+        Some(lease_epoch),
+        budget,
+      )
+      .await
   }
 
   /// Loads one advisory lock lease.
@@ -417,10 +597,9 @@ impl<B: KvClient> Catalog<B> {
     id: AdvisoryLockId,
     budget: TimeoutBudget,
   ) -> Result<Option<AdvisoryLock>> {
-    let raw = self
-      .get_raw(&advisory_lock_key(org_id, db_id, id), budget)
-      .await?;
-    raw.map(|raw| AdvisoryLock::decode(&raw)).transpose()
+    self
+      .lease_get(&advisory_lock_key(org_id, db_id, id), budget)
+      .await
   }
 
   /// Lists every advisory lock of one database.
@@ -453,42 +632,14 @@ impl<B: KvClient> Catalog<B> {
     ttl_ms: u64,
     budget: TimeoutBudget,
   ) -> Result<Option<AdvisoryLock>> {
-    check_ttl(ttl_ms)?;
-    let id = template.id();
-    let owner_id = template.owner_id;
-    let start_ts = self.backend.tso().await?;
-    let now_ms = tso_physical_ms(start_ts);
-    let key = advisory_lock_key(org_id, db_id, id);
-    let current_raw = self.get_at(&key, start_ts, budget).await?;
-    let current = current_raw
-      .as_deref()
-      .map(AdvisoryLock::decode)
-      .transpose()?;
-    if let Some(lock) = current
-      && lock.is_live(now_ms)
-      && lock.owner_id != owner_id
-    {
-      return Ok(None);
-    }
-    let next = AdvisoryLock {
-      owner_id,
-      expire_ts_ms: now_ms.saturating_add(ttl_ms),
-      kind: id.kind,
-      lock_id: id.value,
-    };
-    if !self
-      .cas_put_observed(
-        start_ts,
-        &key,
-        current_raw.as_deref(),
-        &next.encode(),
+    self
+      .lease_acquire(
+        &advisory_lock_key(org_id, db_id, template.id()),
+        template,
+        ttl_ms,
         budget,
       )
-      .await?
-    {
-      return Ok(None);
-    }
-    Ok(Some(next))
+      .await
   }
 
   /// Renews one advisory lock lease owned by `owner_id`.
@@ -500,40 +651,14 @@ impl<B: KvClient> Catalog<B> {
     ttl_ms: u64,
     budget: TimeoutBudget,
   ) -> Result<Option<AdvisoryLock>> {
-    check_ttl(ttl_ms)?;
-    let id = template.id();
-    let owner_id = template.owner_id;
-    let start_ts = self.backend.tso().await?;
-    let now_ms = tso_physical_ms(start_ts);
-    let key = advisory_lock_key(org_id, db_id, id);
-    let current_raw = self.get_at(&key, start_ts, budget).await?;
-    let Some(current) = current_raw
-      .as_deref()
-      .map(AdvisoryLock::decode)
-      .transpose()?
-    else {
-      return Ok(None);
-    };
-    if !current.is_live(now_ms) || current.owner_id != owner_id {
-      return Ok(None);
-    }
-    let next = AdvisoryLock {
-      expire_ts_ms: now_ms.saturating_add(ttl_ms),
-      ..current
-    };
-    if !self
-      .cas_put_observed(
-        start_ts,
-        &key,
-        current_raw.as_deref(),
-        &next.encode(),
+    self
+      .lease_renew(
+        &advisory_lock_key(org_id, db_id, template.id()),
+        template,
+        ttl_ms,
         budget,
       )
-      .await?
-    {
-      return Ok(None);
-    }
-    Ok(Some(next))
+      .await
   }
 
   /// Releases one advisory lock lease owned by `owner_id`.
@@ -545,20 +670,14 @@ impl<B: KvClient> Catalog<B> {
     owner_id: LeaseOwnerId,
     budget: TimeoutBudget,
   ) -> Result<bool> {
-    let start_ts = self.backend.tso().await?;
-    let key = advisory_lock_key(org_id, db_id, id);
-    let current_raw = self.get_at(&key, start_ts, budget).await?;
-    let Some(current) = current_raw
-      .as_deref()
-      .map(AdvisoryLock::decode)
-      .transpose()?
-    else {
-      return Ok(false);
-    };
-    if current.owner_id != owner_id {
-      return Ok(false);
-    }
-    self.cas_delete_observed(start_ts, &key, budget).await
+    self
+      .lease_release::<AdvisoryLock>(
+        &advisory_lock_key(org_id, db_id, id),
+        owner_id,
+        None,
+        budget,
+      )
+      .await
   }
 
   /// Lists at most `limit` advisory locks after `cursor`.
@@ -611,20 +730,14 @@ impl<B: KvClient> Catalog<B> {
     owner_id: LeaseOwnerId,
     budget: TimeoutBudget,
   ) -> Result<bool> {
-    let start_ts = self.backend.tso().await?;
-    let key = advisory_lock_key(org_id, db_id, id);
-    let current_raw = self.get_at(&key, start_ts, budget).await?;
-    let Some(current) = current_raw
-      .as_deref()
-      .map(AdvisoryLock::decode)
-      .transpose()?
-    else {
-      return Ok(false);
-    };
-    if current.owner_id != owner_id {
-      return Ok(false);
-    }
-    self.cas_delete_observed(start_ts, &key, budget).await
+    self
+      .lease_release::<AdvisoryLock>(
+        &advisory_lock_key(org_id, db_id, id),
+        owner_id,
+        None,
+        budget,
+      )
+      .await
   }
 
   /// Deletes one advisory lock regardless of its owner.
@@ -652,10 +765,9 @@ impl<B: KvClient> Catalog<B> {
     slot_id: u64,
     budget: TimeoutBudget,
   ) -> Result<Option<SubLease>> {
-    let raw = self
-      .get_raw(&sub_lease_key(org_id, db_id, slot_id), budget)
-      .await?;
-    raw.map(|raw| SubLease::decode(&raw)).transpose()
+    self
+      .lease_get(&sub_lease_key(org_id, db_id, slot_id), budget)
+      .await
   }
 
   /// Acquires or takes over one inbound subscription lease.
@@ -667,38 +779,14 @@ impl<B: KvClient> Catalog<B> {
     ttl_ms: u64,
     budget: TimeoutBudget,
   ) -> Result<Option<SubLease>> {
-    check_ttl(ttl_ms)?;
-    let slot_id = template.slot_id;
-    let owner_id = template.owner_id;
-    let start_ts = self.backend.tso().await?;
-    let now_ms = tso_physical_ms(start_ts);
-    let key = sub_lease_key(org_id, db_id, slot_id);
-    let current_raw = self.get_at(&key, start_ts, budget).await?;
-    let current = current_raw.as_deref().map(SubLease::decode).transpose()?;
-    if let Some(lease) = current
-      && lease.is_live(now_ms)
-      && lease.owner_id != owner_id
-    {
-      return Ok(None);
-    }
-    let next = SubLease {
-      owner_id,
-      expire_ts_ms: now_ms.saturating_add(ttl_ms),
-      slot_id,
-    };
-    if !self
-      .cas_put_observed(
-        start_ts,
-        &key,
-        current_raw.as_deref(),
-        &next.encode(),
+    self
+      .lease_acquire(
+        &sub_lease_key(org_id, db_id, template.slot_id),
+        template,
+        ttl_ms,
         budget,
       )
-      .await?
-    {
-      return Ok(None);
-    }
-    Ok(Some(next))
+      .await
   }
 
   /// Renews one inbound subscription lease owned by `owner_id`.
@@ -710,36 +798,14 @@ impl<B: KvClient> Catalog<B> {
     ttl_ms: u64,
     budget: TimeoutBudget,
   ) -> Result<Option<SubLease>> {
-    check_ttl(ttl_ms)?;
-    let slot_id = template.slot_id;
-    let owner_id = template.owner_id;
-    let start_ts = self.backend.tso().await?;
-    let now_ms = tso_physical_ms(start_ts);
-    let key = sub_lease_key(org_id, db_id, slot_id);
-    let current_raw = self.get_at(&key, start_ts, budget).await?;
-    let Some(current) = current_raw.as_deref().map(SubLease::decode).transpose()? else {
-      return Ok(None);
-    };
-    if !current.is_live(now_ms) || current.owner_id != owner_id {
-      return Ok(None);
-    }
-    let next = SubLease {
-      expire_ts_ms: now_ms.saturating_add(ttl_ms),
-      ..current
-    };
-    if !self
-      .cas_put_observed(
-        start_ts,
-        &key,
-        current_raw.as_deref(),
-        &next.encode(),
+    self
+      .lease_renew(
+        &sub_lease_key(org_id, db_id, template.slot_id),
+        template,
+        ttl_ms,
         budget,
       )
-      .await?
-    {
-      return Ok(None);
-    }
-    Ok(Some(next))
+      .await
   }
 
   /// Releases one inbound subscription lease owned by `owner_id`.
@@ -751,15 +817,13 @@ impl<B: KvClient> Catalog<B> {
     owner_id: LeaseOwnerId,
     budget: TimeoutBudget,
   ) -> Result<bool> {
-    let start_ts = self.backend.tso().await?;
-    let key = sub_lease_key(org_id, db_id, slot_id);
-    let current_raw = self.get_at(&key, start_ts, budget).await?;
-    let Some(current) = current_raw.as_deref().map(SubLease::decode).transpose()? else {
-      return Ok(false);
-    };
-    if current.owner_id != owner_id {
-      return Ok(false);
-    }
-    self.cas_delete_observed(start_ts, &key, budget).await
+    self
+      .lease_release::<SubLease>(
+        &sub_lease_key(org_id, db_id, slot_id),
+        owner_id,
+        None,
+        budget,
+      )
+      .await
   }
 }
