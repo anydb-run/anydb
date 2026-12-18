@@ -31,7 +31,8 @@ use crate::error::{Error, Result};
 ///
 /// JSONB keys use canonical text, which is exact for equality but not for
 /// PostgreSQL's structural ordering, so range bounds and ordered scans must
-/// not rely on the index for it.
+/// not rely on the index for it. Vector keys use the order-preserving
+/// comparable encoding, so they keep element order and canonical equality.
 #[inline]
 pub const fn index_key_order_preserving(ty: SqlType) -> bool {
   !matches!(ty, SqlType::Jsonb)

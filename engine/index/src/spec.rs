@@ -708,10 +708,10 @@ pub(crate) fn supports_tikv_index_pushdown(meta: &IndexMeta) -> bool {
 /// Whether TiKV can decode this index given the key column types.
 ///
 /// Only types whose datum encoding matches the TiKV 9 `FieldType` wire format
-/// are admitted; temporal, decimal, JSON, network, wide-integer and container
-/// keys stay on the local scan path. The type list must cover exactly one type
-/// per key column, so a truncated or empty list is rejected instead of being
-/// treated as a column-less index.
+/// are admitted; temporal, decimal, JSON, network, wide-integer, vector and
+/// container keys stay on the local scan path. The type list must cover exactly
+/// one type per key column, so a truncated or empty list is rejected instead of
+/// being treated as a column-less index.
 pub fn supports_tikv_index_pushdown_type_li(meta: &IndexMeta, key_type_li: &[SqlType]) -> bool {
   key_type_li.len() == meta.key_col_li.len()
     && supports_tikv_index_pushdown(meta)
@@ -742,6 +742,5 @@ pub const fn is_tikv_index_wire(kind: SqlType) -> bool {
       | SqlType::Unknown
       | SqlType::Bytea
       | SqlType::Uuid
-      | SqlType::Vector
   )
 }

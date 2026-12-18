@@ -10,7 +10,7 @@ use crate::{
   error::{Error, Result},
   key_codec::{TupleBuf, decode_i64, decode_memcmp, encode_i64, encode_memcmp, memcmp_span},
   varint::{decode_var_i64, decode_var_u64, encode_var_i64, encode_var_u64},
-  vector::VectorFloat32Ref,
+  vector::{self, VectorFloat32Ref},
 };
 
 /// SQL `NULL`.
@@ -37,6 +37,8 @@ const VAR_UINT_TAG: u8 = 0x09;
 const JSON_TAG: u8 = 0x0A;
 /// `VectorFloat32` payload.
 const VECTOR_FLOAT32_TAG: u8 = 0x14;
+/// Order-preserving comparable `VectorFloat32` key payload.
+const VECTOR_KEY_TAG: u8 = 0x15;
 /// Upper sentinel above every value.
 pub const MAX_TAG: u8 = 0xFA;
 
@@ -164,8 +166,13 @@ fn encode<B: TupleBuf>(value: &KeyDatum<'_>, comparable: bool, out: &mut B) -> R
       out.extend_from_slice(raw);
     }
     KeyDatum::Vector(vector) => {
-      out.push(VECTOR_FLOAT32_TAG);
-      vector.encode(out);
+      if comparable {
+        out.push(VECTOR_KEY_TAG);
+        vector.encode_order(out);
+      } else {
+        out.push(VECTOR_FLOAT32_TAG);
+        vector.encode(out);
+      }
     }
   }
   Ok(())
@@ -252,6 +259,10 @@ pub fn decode<'a>(data: &mut &'a [u8]) -> Result<KeyDatum<'a>> {
       let used = rest.len() - tail.len();
       (KeyDatum::Vector(vector), used)
     }
+    VECTOR_KEY_TAG => {
+      let (vector, used) = vector::decode_order_key(rest)?;
+      (KeyDatum::Vector(vector), used)
+    }
     MAX_TAG => (KeyDatum::Max, 0),
     other => return Err(Error::InvalidTag(other)),
   };
@@ -303,6 +314,7 @@ pub fn datum_len(raw: &[u8]) -> Result<usize> {
       VectorFloat32Ref::decode(&mut tail)?;
       rest.len() - tail.len()
     }
+    VECTOR_KEY_TAG => VectorFloat32Ref::order_key_len(rest)?,
     other => return Err(Error::InvalidTag(other)),
   };
   Ok(1 + width)

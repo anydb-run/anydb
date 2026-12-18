@@ -22,6 +22,7 @@ const VAR_INT_TAG: u8 = 0x08;
 const VAR_UINT_TAG: u8 = 0x09;
 const JSON_TAG: u8 = 0x0A;
 const VECTOR_FLOAT32_TAG: u8 = 0x14;
+const VECTOR_KEY_TAG: u8 = 0x15;
 const MAX_TAG: u8 = 0xFA;
 
 #[test]
@@ -38,7 +39,7 @@ fn wire_tag_golden() -> TestResult {
     (KeyDatum::Decimal(&decimal), DECIMAL_TAG),
     (KeyDatum::Duration(1), DURATION_TAG),
     (KeyDatum::Json(&json), JSON_TAG),
-    (KeyDatum::Vector(vector), VECTOR_FLOAT32_TAG),
+    (KeyDatum::Vector(vector), VECTOR_KEY_TAG),
     (KeyDatum::Max, MAX_TAG),
   ];
   for (value, tag) in value_li {
@@ -58,6 +59,14 @@ fn wire_tag_golden() -> TestResult {
     encode_value(&value, &mut out)?;
     assert_eq!(out[0], tag, "{value:?}");
   }
+
+  let value_vector = KeyDatum::Vector(VectorFloat32Ref::from_f32(&[1.0])?);
+  let mut value_out = Vec::new();
+  encode_value(&value_vector, &mut value_out)?;
+  assert_eq!(value_out[0], VECTOR_FLOAT32_TAG);
+  let mut value_cursor = value_out.as_slice();
+  assert_eq!(decode(&mut value_cursor)?, value_vector);
+  assert!(value_cursor.is_empty());
   Ok(())
 }
 

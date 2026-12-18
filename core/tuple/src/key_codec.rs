@@ -122,11 +122,11 @@ pub const NON_UNIQUE_INDEX_VALUE: [u8; 1] = [0x01];
 const SCOPE_UPPER_TAG: u8 = 0x05;
 
 /// Bytes per memcomparable group.
-const ENC_GROUP_SIZE: usize = 8;
+pub(crate) const ENC_GROUP_SIZE: usize = 8;
 /// Marker stored after a full memcomparable group.
-const ENC_MARKER: u8 = 0xFF;
+pub(crate) const ENC_MARKER: u8 = 0xFF;
 /// Width of one memcomparable group including its marker.
-const ENC_GROUP_LEN: usize = ENC_GROUP_SIZE + 1;
+pub(crate) const ENC_GROUP_LEN: usize = ENC_GROUP_SIZE + 1;
 
 /// Encodes a signed integer in TiKV comparable form: the sign bit is flipped
 /// and the result is big-endian.

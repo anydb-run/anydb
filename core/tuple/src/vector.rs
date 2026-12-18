@@ -7,13 +7,102 @@
 
 use crate::{
   error::{Error, Result},
-  key_codec::TupleBuf,
+  key_codec::{ENC_GROUP_LEN, ENC_GROUP_SIZE, ENC_MARKER, TupleBuf, memcmp_span},
 };
 
 /// Width of one `f32` element.
 const F32_LEN: usize = 4;
 /// Width of the dimension header.
 const DIM_LEN: usize = 4;
+
+/// Maps one finite `f32` to a big-endian sortable `u32` ordering value.
+///
+/// `-0.0` collapses to `+0.0` so numerically equal elements share one key,
+/// matching the SQL vector comparator.
+#[inline]
+fn order_bits(value: f32) -> u32 {
+  const SIGN_MARK: u32 = 1 << 31;
+  let bits = if value == 0.0 { 0 } else { value.to_bits() };
+  if bits & SIGN_MARK == 0 {
+    bits | SIGN_MARK
+  } else {
+    !bits
+  }
+}
+
+/// Reverses [`order_bits`].
+#[inline]
+fn order_bits_to_f32(bits: u32) -> f32 {
+  const SIGN_MARK: u32 = 1 << 31;
+  let raw = if bits & SIGN_MARK != 0 {
+    bits & !SIGN_MARK
+  } else {
+    !bits
+  };
+  f32::from_bits(raw)
+}
+
+/// Decodes an order-preserving vector key and returns its canonical payload.
+///
+/// The framed order section must be followed by a matching canonical
+/// little-endian payload of the decoded dimension; the returned reference
+/// borrows that payload and the cursor advances past both sections.
+pub(crate) fn decode_order_key(data: &[u8]) -> Result<(VectorFloat32Ref<'_>, usize)> {
+  let span = memcmp_span(data)?;
+  if !span.exact.is_multiple_of(F32_LEN) {
+    return Err(Error::VectorLength(span.exact));
+  }
+  let dim = span.exact / F32_LEN;
+  if u32::try_from(dim).is_err() {
+    return Err(Error::VectorDimTooLarge(dim));
+  }
+  let raw_end = span
+    .total
+    .checked_add(span.exact)
+    .ok_or(Error::VectorLength(span.exact))?;
+  let raw = data
+    .get(span.total..raw_end)
+    .ok_or(Error::UnexpectedEof("vector payload"))?;
+  let vector = VectorFloat32Ref::new(raw)?;
+  validate_order_matches_raw(&data[..span.total], raw, dim)?;
+  Ok((vector, raw_end))
+}
+
+/// Ensures the framed order section and canonical payload describe one vector.
+fn validate_order_matches_raw(order: &[u8], raw: &[u8], dim: usize) -> Result<()> {
+  let mut elem_idx = 0usize;
+  for group in order.as_chunks::<ENC_GROUP_LEN>().0 {
+    let marker = group[ENC_GROUP_SIZE];
+    let pad = usize::from(ENC_MARKER - marker);
+    let keep = if pad == 0 {
+      ENC_GROUP_SIZE
+    } else {
+      ENC_GROUP_SIZE - pad
+    };
+    for chunk in group[..keep].as_chunks::<F32_LEN>().0 {
+      let value = order_bits_to_f32(u32::from_be_bytes(*chunk));
+      let canonical = if value == 0.0 { 0.0_f32 } else { value };
+      let start = elem_idx * F32_LEN;
+      let expected = raw
+        .get(start..start + F32_LEN)
+        .ok_or(Error::VectorLength(raw.len()))?;
+      if canonical.to_le_bytes() != expected {
+        return Err(Error::InvalidLength {
+          kind: "vector key payload",
+          actual: raw.len(),
+        });
+      }
+      elem_idx += 1;
+    }
+    if pad > 0 {
+      break;
+    }
+  }
+  if elem_idx != dim {
+    return Err(Error::VectorLength(raw.len()));
+  }
+  Ok(())
+}
 
 /// A borrowed, validated vector payload without its dimension header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -141,6 +230,43 @@ impl<'a> VectorFloat32Ref<'a> {
     out.reserve(self.encoded_len());
     out.extend_from_slice(&(self.dim() as u32).to_le_bytes());
     out.extend_from_slice(self.raw);
+  }
+
+  /// Writes an order-preserving memcomparable key payload.
+  ///
+  /// Each element maps to a big-endian sortable `u32` after `-0.0` collapses to
+  /// `+0.0`, matching the SQL comparator. The transformed bytes then go through
+  /// the same memcomparable framing as byte keys, so lexicographic key order
+  /// follows element order and a shorter matching prefix sorts first. The
+  /// canonical little-endian payload follows the framed order section, which is
+  /// order-inert because memcomparable frames are prefix-free and lets decoding
+  /// stay zero-copy.
+  pub(crate) fn encode_order<B: TupleBuf>(&self, out: &mut B) {
+    let elem_li = self.chunk_li();
+    let (pair_li, tail_li) = elem_li.as_chunks::<2>();
+    out.reserve((pair_li.len() + 1) * ENC_GROUP_LEN + elem_li.len() * F32_LEN);
+    for pair in pair_li {
+      out.extend_from_slice(&order_bits(f32::from_le_bytes(pair[0])).to_be_bytes());
+      out.extend_from_slice(&order_bits(f32::from_le_bytes(pair[1])).to_be_bytes());
+      out.push(ENC_MARKER);
+    }
+    let mut tail = [0_u8; ENC_GROUP_SIZE];
+    if let Some(elem) = tail_li.first() {
+      tail[..F32_LEN].copy_from_slice(&order_bits(f32::from_le_bytes(*elem)).to_be_bytes());
+    }
+    let pad = ENC_GROUP_SIZE - tail_li.len() * F32_LEN;
+    out.extend_from_slice(&tail);
+    out.push(ENC_MARKER - pad as u8);
+    for chunk in elem_li {
+      let value = f32::from_le_bytes(*chunk);
+      let canonical = if value == 0.0 { 0.0_f32 } else { value };
+      out.extend_from_slice(&canonical.to_le_bytes());
+    }
+  }
+
+  /// Validates an order-preserving key payload without allocating.
+  pub(crate) fn order_key_len(data: &[u8]) -> Result<usize> {
+    Ok(decode_order_key(data)?.1)
   }
 
   /// Ensures both vectors have the same dimension.
