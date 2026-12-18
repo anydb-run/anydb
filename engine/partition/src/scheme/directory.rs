@@ -1,6 +1,7 @@
 //! Root directory of a partition tree and its durable DDL transitions.
 
 use core::slice;
+use std::collections::BTreeMap;
 
 use anydb_base::{ColId, PhysExtent, TierPolicy, TimeoutBudget};
 use ihash::{HashSet, HashSetExt};
@@ -15,6 +16,12 @@ use crate::{
   },
   value::PartValue,
 };
+
+/// Ordered physical-table index mapping each physical table to its leaf paths.
+type PhysIndex = BTreeMap<i64, Vec<Vec<usize>>>;
+
+/// One physical table entry used while attaching a candidate sub-tree.
+type PhysEntry = (i64, Vec<usize>);
 
 /// Partition-key coverage a secondary index requires.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,12 +42,19 @@ pub enum IndexScope {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PartitionDirectory {
   root: PartitionScheme,
+  /// Ordered `phys_table_id -> leaf paths` mapping.
+  ///
+  /// A unique path means one readable leaf owns the physical table. More than
+  /// one path records a duplicate owner so lookups can reject it explicitly
+  /// instead of silently picking one leaf.
+  phys_index: PhysIndex,
 }
 
 impl PartitionDirectory {
   /// Builds a directory from a validated root scheme.
   pub fn new(root: PartitionScheme) -> Self {
-    Self { root }
+    let phys_index = build_phys_index(&root);
+    Self { root, phys_index }
   }
 
   /// Root scheme.
@@ -225,8 +239,12 @@ impl PartitionDirectory {
 
   /// Leaf partition path that owns one physical table.
   pub fn phys_path(&self, phys_table_id: i64) -> Option<Vec<usize>> {
-    let mut path = Vec::new();
-    find_phys(&self.root, phys_table_id, &mut path)
+    let paths = self.phys_index.get(&phys_table_id)?;
+    if paths.len() == 1 {
+      paths.first().cloned()
+    } else {
+      None
+    }
   }
 
   /// Resolves one global index value to the leaf partition it addresses.
@@ -236,9 +254,7 @@ impl PartitionDirectory {
   /// maps that table back to its leaf path.
   pub fn route_global_index(&self, value: &[u8]) -> Result<PrunedPart> {
     let target = decode_partition_id(value)?;
-    let path = self
-      .phys_path(target)
-      .ok_or(Error::GlobalIndexTargetMissing(target))?;
+    let path = self.resolve_phys_path(target)?;
     let part = self.part(&path).ok_or(Error::InvalidPartitionPath)?;
     if !part.meta.state.is_readable() {
       return Err(Error::NotAttached(part.meta.name.clone()));
@@ -250,6 +266,44 @@ impl PartitionDirectory {
       name: part.meta.name.clone(),
       state: part.meta.state,
     })
+  }
+
+  /// Verifies that the physical-table index still matches the partition tree.
+  pub fn check_phys_index(&self) -> Result<()> {
+    let expected = build_phys_index(&self.root);
+    for (phys_table_id, paths) in &expected {
+      if paths.len() > 1 {
+        return Err(Error::DuplicatePhysTable(*phys_table_id));
+      }
+      match self.phys_index.get(phys_table_id) {
+        Some(stored) if stored == paths => {}
+        Some(_) => return Err(Error::InvalidPartitionPath),
+        None => return Err(Error::GlobalIndexTargetMissing(*phys_table_id)),
+      }
+    }
+    for phys_table_id in self.phys_index.keys() {
+      if !expected.contains_key(phys_table_id) {
+        return Err(Error::InvalidPartitionPath);
+      }
+    }
+    Ok(())
+  }
+
+  /// Resolves a physical table through the ordered index without traversing
+  /// the partition tree.
+  fn resolve_phys_path(&self, phys_table_id: i64) -> Result<Vec<usize>> {
+    let Some(paths) = self.phys_index.get(&phys_table_id) else {
+      return Err(Error::GlobalIndexTargetMissing(phys_table_id));
+    };
+    if paths.len() != 1 {
+      return Err(Error::DuplicatePhysTable(phys_table_id));
+    }
+    let path = paths[0].clone();
+    let part = self.part(&path).ok_or(Error::InvalidPartitionPath)?;
+    if part.sub.is_some() || part.meta.phys_table_id != phys_table_id {
+      return Err(Error::InvalidPartitionPath);
+    }
+    Ok(path)
   }
 
   /// Encodes the global index value of one attached leaf.
@@ -310,7 +364,9 @@ impl PartitionDirectory {
     self
       .scheme_mut(parent)
       .ok_or(Error::InvalidPartitionPath)?
-      .finish_detach(last)
+      .finish_detach(last)?;
+    self.retire_phys_prefix(path);
+    Ok(())
   }
 
   /// Every leaf physical table of one partition without mutating the directory.
@@ -328,7 +384,45 @@ impl PartitionDirectory {
     self
       .scheme_mut(parent)
       .ok_or(Error::InvalidPartitionPath)?
-      .mark_subtree_detached(last)
+      .mark_subtree_detached(last)?;
+    self.retire_phys_prefix(path);
+    Ok(())
+  }
+
+  /// Drops every indexed leaf path beneath `prefix`.
+  fn retire_phys_prefix(&mut self, prefix: &[usize]) {
+    self.phys_index.retain(|_, paths| {
+      paths.retain(|path| !path.starts_with(prefix));
+      !paths.is_empty()
+    });
+  }
+
+  /// Rejects a candidate whose leaves reuse an indexed or repeated physical
+  /// table, returning the conflicting physical table id.
+  fn prepare_attach_entries(
+    &self,
+    parent: &[usize],
+    next_idx: usize,
+    candidate: &Partition,
+  ) -> Result<Vec<PhysEntry>> {
+    let mut path = parent.to_vec();
+    path.push(next_idx);
+    let mut entries = Vec::new();
+    collect_part_phys_entries(candidate, &mut path, &mut entries);
+    let mut seen: HashSet<i64> = HashSet::with_capacity(entries.len());
+    for (phys_table_id, _) in &entries {
+      if !seen.insert(*phys_table_id) || self.phys_index.contains_key(phys_table_id) {
+        return Err(Error::DuplicatePhysTable(*phys_table_id));
+      }
+    }
+    Ok(entries)
+  }
+
+  /// Inserts leaves prepared by [`Self::prepare_attach_entries`].
+  fn insert_phys_entries(&mut self, entries: Vec<PhysEntry>) {
+    for (phys_table_id, path) in entries {
+      self.phys_index.entry(phys_table_id).or_default().push(path);
+    }
   }
 
   /// Rejects a candidate whose physical range was already queued for GC.
@@ -348,7 +442,7 @@ impl PartitionDirectory {
     if candidate.bound.is_default() {
       return self.create_default(host, parent, candidate, budget).await;
     }
-    let (default, epoch, epoch_before, org_id, db_id, root_table_id) = {
+    let (default, epoch, epoch_before, next_idx, org_id, db_id, root_table_id) = {
       let scheme = self.scheme(parent).ok_or(Error::InvalidPartitionPath)?;
       scheme.validate_candidate(&candidate)?;
       (
@@ -357,11 +451,13 @@ impl PartitionDirectory {
           .map(|part| (part.meta.phys_table_id, part.meta.name.clone())),
         scheme.schema_epoch.saturating_add(1),
         scheme.schema_epoch,
+        scheme.part_li.len(),
         scheme.org_id,
         scheme.db_id,
         scheme.root_table_id,
       )
     };
+    let entries = self.prepare_attach_entries(parent, next_idx, &candidate)?;
     if let Some((phys_table_id, name)) = default
       && host
         .scan_matching_any(phys_table_id, slice::from_ref(&candidate.bound), budget)
@@ -376,7 +472,7 @@ impl PartitionDirectory {
     // Persist the new level before exposing it locally, so a concurrent node
     // sees the same schema epoch.
     let mut path = parent.to_vec();
-    path.push(self.scheme(parent).map_or(0, |scheme| scheme.part_li.len()));
+    path.push(next_idx);
     host
       .commit_catalog(
         PartitionCatalogReq {
@@ -397,6 +493,7 @@ impl PartitionDirectory {
     let scheme = self.scheme_mut(parent).ok_or(Error::InvalidPartitionPath)?;
     scheme.append_validated(candidate)?;
     scheme.schema_epoch = epoch;
+    self.insert_phys_entries(entries);
     Ok(())
   }
 
@@ -444,6 +541,7 @@ impl PartitionDirectory {
         scheme.root_table_id,
       )
     };
+    let entries = self.prepare_attach_entries(parent, next_idx, &candidate)?;
     if !bound_li.is_empty()
       && host
         .scan_matching_any(candidate.meta.phys_table_id, &bound_li, budget)
@@ -477,6 +575,7 @@ impl PartitionDirectory {
     let scheme = self.scheme_mut(parent).ok_or(Error::InvalidPartitionPath)?;
     scheme.append_validated(candidate)?;
     scheme.schema_epoch = epoch;
+    self.insert_phys_entries(entries);
     Ok(())
   }
 }
@@ -501,27 +600,51 @@ fn covers(required: &[ColId], wanted: &[ColId]) -> bool {
   required.iter().all(|column| wanted.contains(column))
 }
 
-/// Depth-first search for the readable leaf owning one physical table.
-fn find_phys(
+/// Builds the ordered `phys_table_id -> leaf paths` index for one tree.
+fn build_phys_index(scheme: &PartitionScheme) -> PhysIndex {
+  let mut index = BTreeMap::new();
+  let mut path = Vec::new();
+  collect_scheme_phys_paths(scheme, &mut path, &mut index);
+  index
+}
+
+/// Collects readable leaf paths of one scheme level into the index.
+fn collect_scheme_phys_paths(
   scheme: &PartitionScheme,
-  phys_table_id: i64,
   path: &mut Vec<usize>,
-) -> Option<Vec<usize>> {
+  index: &mut PhysIndex,
+) {
   for (idx, part) in scheme.part_li.iter().enumerate() {
     if !part.meta.state.is_readable() {
       continue;
     }
     path.push(idx);
-    if let Some(sub) = part.sub.as_deref() {
-      if let Some(found) = find_phys(sub, phys_table_id, path) {
-        return Some(found);
-      }
-    } else if part.meta.phys_table_id == phys_table_id {
-      return Some(path.clone());
+    match part.sub.as_deref() {
+      Some(sub) => collect_scheme_phys_paths(sub, path, index),
+      None => index
+        .entry(part.meta.phys_table_id)
+        .or_default()
+        .push(path.clone()),
     }
     path.pop();
   }
-  None
+}
+
+/// Collects readable leaf entries beneath one candidate partition.
+fn collect_part_phys_entries(part: &Partition, path: &mut Vec<usize>, out: &mut Vec<PhysEntry>) {
+  if !part.meta.state.is_readable() {
+    return;
+  }
+  match part.sub.as_deref() {
+    Some(sub) => {
+      for (idx, child) in sub.part_li.iter().enumerate() {
+        path.push(idx);
+        collect_part_phys_entries(child, path, out);
+        path.pop();
+      }
+    }
+    None => out.push((part.meta.phys_table_id, path.clone())),
+  }
 }
 
 /// Collects the physical table of every attached leaf.
