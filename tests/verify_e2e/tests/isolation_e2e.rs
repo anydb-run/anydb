@@ -28,6 +28,7 @@ use anydb_plan::{
   SysViewScanNode,
 };
 use anydb_sql_dialect::PgDialect;
+use anydb_tuple::sql_range_end;
 use anydb_verify_e2e::{TestResult, VerifyError, message, mock_runtime, row_key};
 use hio::sync::AbortSource;
 
@@ -563,10 +564,13 @@ fn dual_keyspace_data_gc_and_destroy_range_stay_isolated() -> TestResult {
       alpha.validate_unsafe_destroy_range(&foreign_start, beta.end_key(), MIN_PHYSICAL_TABLE_ID),
       Err(KvError::UnsafeDestroyRejected(_))
     ));
+    let destroy_start = row_key(1024, b"");
+    let destroy_end =
+      sql_range_end(&destroy_start).ok_or_else(|| message("malformed destroy start"))?;
     unsafe_destroy_range(
       &alpha_client,
-      &row_key(1024, b""),
-      b"",
+      &destroy_start,
+      &destroy_end,
       MIN_PHYSICAL_TABLE_ID,
       TimeoutBudget::empty(),
       Instant::now(),

@@ -160,8 +160,8 @@ fn scan_lock_round_trips_regroups_on_epoch_mismatch_and_validates_keyspace() -> 
                 region_error: Some(Box::new(errorpb::Error {
                   epoch_not_match: Some(Box::new(errorpb::EpochNotMatch {
                     current_region_li: vec![
-                      split_epoch_region(11, srv_start.clone(), srv_mid.clone(), 1, 2),
-                      split_epoch_region(12, srv_mid.clone(), srv_end.clone(), 1, 2),
+                      split_epoch_region(11, encode(&srv_start), encode(&srv_mid), 1, 2),
+                      split_epoch_region(12, encode(&srv_mid), encode(&srv_end), 1, 2),
                     ],
                   })),
                   ..Default::default()
