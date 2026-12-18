@@ -38,7 +38,8 @@ use hio::{
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn clock(hour: u64) {
+fn clock(cluster: &MockCluster, hour: u64) {
+  cluster.set_physical_ms(hour * HOUR_MS);
   try_set_wall_clock_us(hour * HOUR_MS * 1000).expect("clock");
 }
 
@@ -585,7 +586,7 @@ fn scheduler_reads_live_engine_directory_receipts() -> TestResult {
       user_id: None,
     };
     let hour = JAN + 1;
-    clock(hour - 1);
+    clock(&cluster, hour - 1);
     let (_tx, rx) = channel_pair(8);
     let mut collector = rx.into_metered(
       store
@@ -597,7 +598,7 @@ fn scheduler_reads_live_engine_directory_receipts() -> TestResult {
     slice.cpu_ns = 4_000;
     slice.window_start_ms = JAN * HOUR_MS;
     collector.ingest(slice);
-    clock(hour);
+    clock(&cluster, hour);
     collector
       .flush_metered(&store, budget, &abort, |_| {})
       .await?;
@@ -627,15 +628,15 @@ const FEB: u64 = JAN + 31 * 24;
 fn directory_pages_deduplicate_and_register_pending_before_publish() -> TestResult {
   let runtime = MockRuntime::new()?;
   runtime.block_on(async {
-    let (_cluster, store) = mock_store();
+    let (cluster, store) = mock_store();
     let (budget, abort) = budget_abort().await;
     let hour = JAN + 5;
-    clock(hour - 1);
+    clock(&cluster, hour - 1);
     for (engine, node) in [(EngineKind::Pg, 1), (EngineKind::Valkey, 2)] {
       let (_tx, rx) = channel_pair(8);
       let mut collector =
         rx.into_metered(store.register_writer(engine, node, budget, &abort).await?);
-      clock(hour);
+      clock(&cluster, hour);
       collector
         .flush_metered(&store, budget, &abort, |_| {})
         .await?;
@@ -709,7 +710,7 @@ fn directory_pages_deduplicate_and_register_pending_before_publish() -> TestResu
 fn idle_storage_carries_across_month_without_new_rows_or_double_count() -> TestResult {
   let runtime = MockRuntime::new()?;
   runtime.block_on(async {
-    let (_cluster, store) = mock_store();
+    let (cluster, store) = mock_store();
     let (budget, abort) = budget_abort().await;
     let owner = UsageOwner {
       org_id: OrgId::new(42),
@@ -718,7 +719,7 @@ fn idle_storage_carries_across_month_without_new_rows_or_double_count() -> TestR
       user_id: None,
     };
     let size = 1_000_000_000_u64;
-    clock(JAN - 1);
+    clock(&cluster, JAN - 1);
     let (_tx, rx) = channel_pair(8);
     let mut collector = rx.into_metered(
       store
@@ -733,7 +734,7 @@ fn idle_storage_carries_across_month_without_new_rows_or_double_count() -> TestR
     collector
       .storage
       .record(resize(owner, (JAN - 1) * HOUR_MS, 0, size))?;
-    clock(JAN + 1);
+    clock(&cluster, JAN + 1);
     collector
       .flush_metered(&store, budget, &abort, |_| {})
       .await?;
@@ -762,7 +763,7 @@ fn idle_storage_carries_across_month_without_new_rows_or_double_count() -> TestR
     assert_eq!(storage_row_cnt(&store).await?, 1);
 
     // Idle hours advance the opening balance without writing new detail rows.
-    clock(JAN + 3);
+    clock(&cluster, JAN + 3);
     collector
       .flush_metered(&store, budget, &abort, |_| {})
       .await?;
@@ -781,7 +782,7 @@ fn idle_storage_carries_across_month_without_new_rows_or_double_count() -> TestR
 
     // Close the month at the exclusive boundary, then start the next month
     // from the carried opening balance with zero new CPU.
-    clock(FEB);
+    clock(&cluster, FEB);
     collector
       .flush_metered(&store, budget, &abort, |_| {})
       .await?;
@@ -797,7 +798,7 @@ fn idle_storage_carries_across_month_without_new_rows_or_double_count() -> TestR
     assert_eq!(jan_close.cpu_us, 5);
     assert_eq!(jan_close.storage_byte, size);
 
-    clock(FEB + 1);
+    clock(&cluster, FEB + 1);
     collector
       .flush_metered(&store, budget, &abort, |_| {})
       .await?;
@@ -842,17 +843,17 @@ fn idle_storage_carries_across_month_without_new_rows_or_double_count() -> TestR
 fn publication_failure_pauses_and_retries_the_original_batch_first() -> TestResult {
   let runtime = MockRuntime::new()?;
   runtime.block_on(async {
-    let (_cluster, store) = mock_store();
+    let (cluster, store) = mock_store();
     let (budget, abort) = budget_abort().await;
     let first_hour = JAN + 2;
-    clock(first_hour - 1);
+    clock(&cluster, first_hour - 1);
     let (_tx, rx) = channel_pair(8);
     let mut collector = rx.into_metered(
       store
         .register_writer(EngineKind::Pg, 1, budget, &abort)
         .await?,
     );
-    clock(first_hour);
+    clock(&cluster, first_hour);
     collector
       .flush_metered(&store, budget, &abort, |_| {})
       .await?;
@@ -887,7 +888,7 @@ fn publication_failure_pauses_and_retries_the_original_batch_first() -> TestResu
 
     // Persisted progress and previously confirmed snapshots survive the pause.
     let second_hour = JAN + 4;
-    clock(second_hour);
+    clock(&cluster, second_hour);
     collector
       .flush_metered(&store, budget, &abort, |_| {})
       .await?;
@@ -924,9 +925,9 @@ fn publication_failure_pauses_and_retries_the_original_batch_first() -> TestResu
 fn missing_source_registers_pending_without_publishing_zero() -> TestResult {
   let runtime = MockRuntime::new()?;
   runtime.block_on(async {
-    let (_cluster, store) = mock_store();
+    let (cluster, store) = mock_store();
     let (budget, abort) = budget_abort().await;
-    clock(JAN + 1);
+    clock(&cluster, JAN + 1);
     let directory = TestDirectory::new(
       vec![resource(ResourceSpec::new(42, 9, "pg", "shop").ticket(3))],
       8,
@@ -948,14 +949,14 @@ fn missing_source_registers_pending_without_publishing_zero() -> TestResult {
     // Once a writer registers and confirms, zero is published only for the
     // confirmed interval.
     let hour = JAN + 2;
-    clock(hour - 1);
+    clock(&cluster, hour - 1);
     let (_tx, rx) = channel_pair(8);
     let mut collector = rx.into_metered(
       store
         .register_writer(EngineKind::Pg, 1, budget, &abort)
         .await?,
     );
-    clock(hour);
+    clock(&cluster, hour);
     collector
       .flush_metered(&store, budget, &abort, |_| {})
       .await?;
@@ -976,7 +977,7 @@ fn missing_source_registers_pending_without_publishing_zero() -> TestResult {
 fn rename_rebuild_and_retirement_keep_separate_database_history() -> TestResult {
   let runtime = MockRuntime::new()?;
   runtime.block_on(async {
-    let (_cluster, store) = mock_store();
+    let (cluster, store) = mock_store();
     let (budget, abort) = budget_abort().await;
     let owner = UsageOwner {
       org_id: OrgId::new(42),
@@ -985,7 +986,7 @@ fn rename_rebuild_and_retirement_keep_separate_database_history() -> TestResult 
       user_id: None,
     };
     let first_hour = JAN + 1;
-    clock(first_hour - 1);
+    clock(&cluster, first_hour - 1);
     let (_tx, rx) = channel_pair(8);
     let mut collector = rx.into_metered(
       store
@@ -997,7 +998,7 @@ fn rename_rebuild_and_retirement_keep_separate_database_history() -> TestResult 
     slice.cpu_ns = 9_000;
     slice.window_start_ms = JAN * HOUR_MS;
     collector.ingest(slice);
-    clock(first_hour);
+    clock(&cluster, first_hour);
     collector
       .flush_metered(&store, budget, &abort, |_| {})
       .await?;
@@ -1023,7 +1024,7 @@ fn rename_rebuild_and_retirement_keep_separate_database_history() -> TestResult 
 
     // Rename keeps the database id and cumulative usage.
     let second_hour = JAN + 2;
-    clock(second_hour);
+    clock(&cluster, second_hour);
     collector
       .flush_metered(&store, budget, &abort, |_| {})
       .await?;
@@ -1099,10 +1100,10 @@ fn rename_rebuild_and_retirement_keep_separate_database_history() -> TestResult 
 fn lua_engine_usage_reads_same_confirmed_hour() -> TestResult {
   let runtime = MockRuntime::new()?;
   runtime.block_on(async {
-    let (_cluster, store) = mock_store();
+    let (cluster, store) = mock_store();
     let (budget, abort) = budget_abort().await;
     let hour = FEB + 4;
-    clock(hour - 1);
+    clock(&cluster, hour - 1);
     let owner = UsageOwner {
       org_id: OrgId::new(42),
       engine: EngineKind::Valkey,
@@ -1129,7 +1130,7 @@ fn lua_engine_usage_reads_same_confirmed_hour() -> TestResult {
     collector
       .storage
       .record(resize(owner, (hour - 1) * HOUR_MS, 0, 1_024))?;
-    clock(hour);
+    clock(&cluster, hour);
     collector
       .flush_metered(&store, budget, &abort, |_| {})
       .await?;
@@ -1160,20 +1161,20 @@ fn lua_engine_usage_reads_same_confirmed_hour() -> TestResult {
 fn gap_pauses_scheduler_after_pending_registration() -> TestResult {
   let runtime = MockRuntime::new()?;
   runtime.block_on(async {
-    let (_cluster, store) = mock_store();
+    let (cluster, store) = mock_store();
     let (budget, abort) = budget_abort().await;
     let hour = JAN + 2;
-    clock(hour - 1);
+    clock(&cluster, hour - 1);
     let (_tx, rx) = channel_pair(8);
     let mut first = rx.into_metered(
       store
         .register_writer(EngineKind::Pg, 1, budget, &abort)
         .await?,
     );
-    clock(hour);
+    clock(&cluster, hour);
     first.flush_metered(&store, budget, &abort, |_| {}).await?;
     // A takeover while the previous writer is still active leaves a gap.
-    clock(hour + 1);
+    clock(&cluster, hour + 1);
     let (_tx, _rx) = channel_pair(8);
     let _replacement = store
       .register_writer(EngineKind::Pg, 1, budget, &abort)
@@ -1203,17 +1204,17 @@ fn gap_pauses_scheduler_after_pending_registration() -> TestResult {
 fn retry_discards_batch_when_directory_resource_is_removed() -> TestResult {
   let runtime = MockRuntime::new()?;
   runtime.block_on(async {
-    let (_cluster, store) = mock_store();
+    let (cluster, store) = mock_store();
     let (budget, abort) = budget_abort().await;
     let first_hour = JAN + 2;
-    clock(first_hour - 1);
+    clock(&cluster, first_hour - 1);
     let (_tx, rx) = channel_pair(8);
     let mut collector = rx.into_metered(
       store
         .register_writer(EngineKind::Pg, 1, budget, &abort)
         .await?,
     );
-    clock(first_hour);
+    clock(&cluster, first_hour);
     collector
       .flush_metered(&store, budget, &abort, |_| {})
       .await?;
@@ -1263,17 +1264,17 @@ fn retry_discards_batch_when_directory_binding_changes() -> TestResult {
   let runtime = MockRuntime::new()?;
   runtime.block_on(async {
     for (idx, remove_binding) in [false, true].into_iter().enumerate() {
-      let (_cluster, store) = mock_store();
+      let (cluster, store) = mock_store();
       let (budget, abort) = budget_abort().await;
       let hour = JAN + 10 + idx as u64;
-      clock(hour - 1);
+      clock(&cluster, hour - 1);
       let (_tx, rx) = channel_pair(8);
       let mut collector = rx.into_metered(
         store
           .register_writer(EngineKind::Pg, 1, budget, &abort)
           .await?,
       );
-      clock(hour);
+      clock(&cluster, hour);
       collector
         .flush_metered(&store, budget, &abort, |_| {})
         .await?;
@@ -1319,17 +1320,17 @@ fn retry_discards_batch_when_directory_binding_changes() -> TestResult {
 fn rename_same_hour_retry_updates_name_without_blocking() -> TestResult {
   let runtime = MockRuntime::new()?;
   runtime.block_on(async {
-    let (_cluster, store) = mock_store();
+    let (cluster, store) = mock_store();
     let (budget, abort) = budget_abort().await;
     let hour = JAN + 20;
-    clock(hour - 1);
+    clock(&cluster, hour - 1);
     let (_tx, rx) = channel_pair(8);
     let mut collector = rx.into_metered(
       store
         .register_writer(EngineKind::Pg, 1, budget, &abort)
         .await?,
     );
-    clock(hour);
+    clock(&cluster, hour);
     collector
       .flush_metered(&store, budget, &abort, |_| {})
       .await?;
@@ -1387,10 +1388,10 @@ fn rename_same_hour_retry_updates_name_without_blocking() -> TestResult {
 fn rename_retry_revalidates_directory_and_never_reverts_name() -> TestResult {
   let runtime = MockRuntime::new()?;
   runtime.block_on(async {
-    let (_cluster, store) = mock_store();
+    let (cluster, store) = mock_store();
     let (budget, abort) = budget_abort().await;
     let hour = JAN + 30;
-    clock(hour - 1);
+    clock(&cluster, hour - 1);
     let (_tx, rx) = channel_pair(8);
     let mut collector = rx.into_metered(
       store
@@ -1408,7 +1409,7 @@ fn rename_retry_revalidates_directory_and_never_reverts_name() -> TestResult {
     slice.cpu_ns = 9_000;
     slice.window_start_ms = JAN * HOUR_MS;
     collector.ingest(slice);
-    clock(hour);
+    clock(&cluster, hour);
     collector
       .flush_metered(&store, budget, &abort, |_| {})
       .await?;
@@ -1492,10 +1493,10 @@ fn directory_rejects_receipts_without_trusted_binding() -> TestResult {
 fn gap_recovery_unblocks_pg_while_valkey_keeps_publishing() -> TestResult {
   let runtime = MockRuntime::new()?;
   runtime.block_on(async {
-    let (_cluster, store) = mock_store();
+    let (cluster, store) = mock_store();
     let (budget, abort) = budget_abort().await;
     let hour = JAN + 2;
-    clock(hour - 1);
+    clock(&cluster, hour - 1);
     let (_pg_tx, pg_rx) = channel_pair(8);
     let mut pg = pg_rx.into_metered(
       store
@@ -1530,7 +1531,7 @@ fn gap_recovery_unblocks_pg_while_valkey_keeps_publishing() -> TestResult {
     vk_slice.cpu_ns = 7_000;
     vk_slice.window_start_ms = (hour - 1) * HOUR_MS;
     vk.ingest(vk_slice);
-    clock(hour);
+    clock(&cluster, hour);
     pg.flush_metered(&store, budget, &abort, |_| {}).await?;
     vk.flush_metered(&store, budget, &abort, |_| {}).await?;
     let directory = TestDirectory::new(
@@ -1559,7 +1560,7 @@ fn gap_recovery_unblocks_pg_while_valkey_keeps_publishing() -> TestResult {
     assert_eq!(vk_before.cpu_us, 7);
 
     // Pg takeover leaves an unreconciled gap; Valkey keeps its writer.
-    clock(hour + 1);
+    clock(&cluster, hour + 1);
     let (_pg_new_tx, _pg_new_rx) = channel_pair(8);
     let _pg_replacement = store
       .register_writer(EngineKind::Pg, 1, budget, &abort)
@@ -1575,7 +1576,7 @@ fn gap_recovery_unblocks_pg_while_valkey_keeps_publishing() -> TestResult {
     vk_next.cpu_ns = 3_000;
     vk_next.window_start_ms = hour * HOUR_MS;
     vk.ingest(vk_next);
-    clock(hour + 2);
+    clock(&cluster, hour + 2);
     vk.flush_metered(&store, budget, &abort, |_| {}).await?;
 
     // The gap pauses Pg without blocking the unaffected engine.
@@ -1656,7 +1657,7 @@ fn gap_recovery_unblocks_pg_while_valkey_keeps_publishing() -> TestResult {
     );
 
     // A fresh Pg writer after reconciliation publishes later hours.
-    clock(hour + 3);
+    clock(&cluster, hour + 3);
     let (_tx, rx) = channel_pair(8);
     let mut next = rx.into_metered(
       store
@@ -1674,7 +1675,7 @@ fn gap_recovery_unblocks_pg_while_valkey_keeps_publishing() -> TestResult {
     slice.cpu_ns = 1_000;
     slice.window_start_ms = (hour + 2) * HOUR_MS;
     next.ingest(slice);
-    clock(hour + 4);
+    clock(&cluster, hour + 4);
     next.flush_metered(&store, budget, &abort, |_| {}).await?;
     scheduler
       .run(&store, &directory, &publisher, budget, &abort)
@@ -1694,10 +1695,10 @@ fn gap_recovery_unblocks_pg_while_valkey_keeps_publishing() -> TestResult {
 fn gap_recovery_entry_rejects_unauthorized_operator_and_is_idempotent() -> TestResult {
   let runtime = MockRuntime::new()?;
   runtime.block_on(async {
-    let (_cluster, store) = mock_store();
+    let (cluster, store) = mock_store();
     let (budget, abort) = budget_abort().await;
     let hour = JAN + 1;
-    clock(hour - 1);
+    clock(&cluster, hour - 1);
     let (_tx, rx) = channel_pair(8);
     let mut writer = rx.into_metered(
       store
@@ -1715,11 +1716,11 @@ fn gap_recovery_entry_rejects_unauthorized_operator_and_is_idempotent() -> TestR
     slice.cpu_ns = 4_000;
     slice.window_start_ms = (hour - 1) * HOUR_MS;
     writer.ingest(slice);
-    clock(hour);
+    clock(&cluster, hour);
     writer.flush_metered(&store, budget, &abort, |_| {}).await?;
 
     // A takeover turns the interrupted source into a gap.
-    clock(hour + 1);
+    clock(&cluster, hour + 1);
     let (_new_tx, _new_rx) = channel_pair(8);
     let _replacement = store
       .register_writer(EngineKind::Pg, 1, budget, &abort)
@@ -1839,7 +1840,7 @@ fn gap_recovery_entry_rejects_unauthorized_operator_and_is_idempotent() -> TestR
 fn storage_gap_rejects_zero_and_publishes_nonzero_status() -> TestResult {
   let runtime = MockRuntime::new()?;
   runtime.block_on(async {
-    let (_cluster, store) = mock_store();
+    let (cluster, store) = mock_store();
     let (budget, abort) = budget_abort().await;
     let owner = UsageOwner {
       org_id: OrgId::new(42),
@@ -1851,7 +1852,7 @@ fn storage_gap_rejects_zero_and_publishes_nonzero_status() -> TestResult {
       db_id: DatabaseId::new(10),
       ..owner
     };
-    clock(JAN);
+    clock(&cluster, JAN);
     let (_tx, rx) = channel_pair(8);
     let mut collector = rx.into_metered(
       store
@@ -1863,11 +1864,11 @@ fn storage_gap_rejects_zero_and_publishes_nonzero_status() -> TestResult {
       before: None,
       after: Some(StorageObject { owner, byte: 1_024 }),
     })?;
-    clock(JAN + 1);
+    clock(&cluster, JAN + 1);
     collector
       .flush_metered(&store, budget, &abort, |_| {})
       .await?;
-    clock(JAN + 3);
+    clock(&cluster, JAN + 3);
     collector
       .flush_metered(&store, budget, &abort, |_| {})
       .await?;

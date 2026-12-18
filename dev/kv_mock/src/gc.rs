@@ -202,6 +202,17 @@ impl MockCluster {
     state.physical_ms
   }
 
+  /// Sets simulated PD physical time in milliseconds for tests that drive a
+  /// wall-clock helper across billing hours.
+  pub fn set_physical_ms(&self, physical_ms: u64) -> u64 {
+    let mut state = self.state.borrow_mut();
+    if physical_ms > state.physical_ms {
+      state.physical_ms = physical_ms;
+      state.logical = 0;
+    }
+    state.physical_ms
+  }
+
   /// Current `txn_safe_point` of `keyspace_id`.
   pub fn txn_safe_point(&self, keyspace_id: u32) -> u64 {
     self
