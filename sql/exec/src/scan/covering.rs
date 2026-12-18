@@ -104,6 +104,16 @@ impl<B: KvClient> IndexLookUpExec<B> {
     self.covering.is_some()
   }
 
+  /// Physical output order of the streaming index side.
+  ///
+  /// Covering, two-stage lookup and concurrent batch refill all keep the index
+  /// order; only an expression index, whose key is not modelled by the shared
+  /// column order contract, and a materialized handle list expose none.
+  pub fn scan_order(&self) -> Option<ScanOrder> {
+    let index = self.index.as_ref()?;
+    index_scan_order(self.store.meta(), &index.meta, index.reverse)
+  }
+
   /// Pulls one covering chunk from either the pushed DAG or local KV scan.
   async fn next_covering_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,

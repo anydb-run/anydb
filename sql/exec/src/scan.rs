@@ -31,7 +31,14 @@ use anydb_kv::{
   storage_field_type,
 };
 use anydb_kv_proto::tipb::{ColumnInfo, FieldType};
-use anydb_plan::{IndexMergePlan, SystemColumn, opt::SCOPE_COL_ID};
+use anydb_plan::{
+  IndexMergePlan, SystemColumn,
+  ir::ScanOrder,
+  opt::{
+    SCOPE_COL_ID,
+    order::{index_scan_order, pk_scan_order},
+  },
+};
 use anydb_sql_dialect::{SqlDialect, SysViewProviderSpi};
 use anydb_store::{SqlTxn, TableStore};
 use hio::sync::Mutex;

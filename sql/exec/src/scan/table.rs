@@ -99,15 +99,28 @@ impl<B: KvClient> TableScanExec<B> {
   }
 
   /// Configures multiple disjoint or prefix handle ranges to scan sequentially.
+  ///
+  /// Ranges are emitted in ascending bound order; when `reverse` is set the
+  /// cursor starts from the last range so the concatenated stream stays
+  /// globally ordered.
   pub fn with_range_li(mut self, range_li: TableRangeLi) -> Self {
+    self.range_idx = if self.reverse {
+      range_li.len().saturating_sub(1)
+    } else {
+      0
+    };
     self.range_li = range_li;
-    self.range_idx = 0;
     self
   }
 
   /// Scans each range in descending handle order when `reverse` is true.
-  pub const fn with_reverse(mut self, reverse: bool) -> Self {
+  pub fn with_reverse(mut self, reverse: bool) -> Self {
     self.reverse = reverse;
+    self.range_idx = if reverse {
+      self.range_li.len().saturating_sub(1)
+    } else {
+      0
+    };
     self
   }
 
@@ -150,6 +163,17 @@ impl<B: KvClient> TableScanExec<B> {
     }
   }
 
+  /// Physical output order of one unpartitioned table scan.
+  ///
+  /// Partition unions walk child stores in route order and expose no order.
+  /// Disjoint key ranges are visited in ascending bound order, or in reverse
+  /// when the scan is reversed, so the concatenated stream keeps the primary
+  /// key order of `reverse`.
+  pub fn scan_order(&self) -> Option<ScanOrder> {
+    let meta = self.single_meta()?;
+    pk_scan_order(meta, self.reverse)
+  }
+
   /// Projected column identifiers of this scan.
   pub fn projection(&self) -> &[ColId] {
     &self.projection
@@ -179,12 +203,21 @@ impl<B: KvClient> TableScanExec<B> {
 
   fn advance_cursor(&mut self) {
     let range_cnt = self.range_li.len().max(1);
-    self.range_idx = self.range_idx.saturating_add(1);
-    self.page_cursor = None;
-    if self.range_idx >= range_cnt {
-      self.range_idx = 0;
-      self.store_idx = self.store_idx.saturating_add(1);
+    if self.reverse {
+      if self.range_idx == 0 {
+        self.range_idx = range_cnt.saturating_sub(1);
+        self.store_idx = self.store_idx.saturating_add(1);
+      } else {
+        self.range_idx = self.range_idx.saturating_sub(1);
+      }
+    } else {
+      self.range_idx = self.range_idx.saturating_add(1);
+      if self.range_idx >= range_cnt {
+        self.range_idx = 0;
+        self.store_idx = self.store_idx.saturating_add(1);
+      }
     }
+    self.page_cursor = None;
     if self.store_idx >= self.store_li.len() {
       self.done = true;
     }
@@ -231,7 +264,11 @@ impl<B: KvClient> TableScanExec<B> {
   /// Restarts the scan from the first range and store.
   pub fn reset(&mut self) {
     self.store_idx = 0;
-    self.range_idx = 0;
+    self.range_idx = if self.reverse {
+      self.range_li.len().saturating_sub(1)
+    } else {
+      0
+    };
     self.emitted = 0;
     self.pending = DataChunk::new(self.out_ty.clone());
     self.page_cursor = None;

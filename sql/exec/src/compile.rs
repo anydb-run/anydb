@@ -20,7 +20,12 @@ use anydb_plan::{
   AggFunc, AggregateNode, ConflictAction, FrameBoundKind, HierarchyPlan, JoinNode, MergeActionPlan,
   PlanId, PlanIr, PlanNode, PlanRef, SequencePlan, Slot, SortKey, SubqueryKind, SubqueryRef,
   WindowFrame, WindowFunc, WindowItem, WindowNode,
-  opt::{DagRuntimeStat, decorrelate_subqueries, splitter::conjunct_li},
+  ir::ScanOrder,
+  opt::{
+    DagRuntimeStat, decorrelate_subqueries,
+    order::{SortContract, resolve_sort},
+    splitter::conjunct_li,
+  },
 };
 use anydb_sql_dialect::SqlDialect;
 use anydb_sql_ir::{JoinKind as AstJoinKind, NullOrder, SetOpKind};

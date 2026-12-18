@@ -21,6 +21,7 @@ pub use cost::{
   AccessCost, AccessPath, AccessProbe, IndexMergeBranchChoice, IndexMergeChoice, OrBranchProbe,
   select_access_path, select_index_merge_path,
 };
+use super::order::index_order_col_li;
 pub use expr::index_expression_matches;
 use expr::{PlanExprView, compile_index_expr, expr_equal, query_entails_pred};
 
@@ -249,10 +250,11 @@ fn score_index<'a>(
         )
     }
     None => {
+      let order_col_li = index_order_col_li(meta, index)?;
       if probe.sort_key_li.is_empty() {
-        index_orders(index, probe.order_col_li, eq_prefix_len)
+        index_orders(&order_col_li, probe.order_col_li, eq_prefix_len)
       } else {
-        index_orders_rich(index, probe.sort_key_li, eq_prefix_len)
+        index_orders_rich(&order_col_li, probe.sort_key_li, eq_prefix_len)
       }
     }
   };
@@ -473,17 +475,17 @@ fn index_covers(
 }
 
 /// Whether the index key order after the equality prefix matches the sort.
-fn index_orders(index: &IndexMeta, order_col_li: &[ColId], prefix: usize) -> bool {
+fn index_orders(order_key_li: &[ColId], order_col_li: &[ColId], prefix: usize) -> bool {
   if order_col_li.is_empty() {
     return false;
   }
-  let fixed_li = &index.key_col_li[..prefix.min(index.key_col_li.len())];
+  let fixed_li = &order_key_li[..prefix.min(order_key_li.len())];
   let mut expected = prefix;
   for col_id in order_col_li {
     if fixed_li.contains(col_id) {
       continue;
     }
-    if index.key_col_li.get(expected) != Some(col_id) {
+    if order_key_li.get(expected) != Some(col_id) {
       return false;
     }
     expected = expected.saturating_add(1);
@@ -492,18 +494,18 @@ fn index_orders(index: &IndexMeta, order_col_li: &[ColId], prefix: usize) -> boo
 }
 
 /// Matches resolved sort keys, honoring equality prefix, direction and nulls.
-fn index_orders_rich(index: &IndexMeta, sort_li: &[IndexSortKey], prefix: usize) -> bool {
+fn index_orders_rich(order_key_li: &[ColId], sort_li: &[IndexSortKey], prefix: usize) -> bool {
   if sort_li.is_empty() {
     return false;
   }
-  let fixed_li = &index.key_col_li[..prefix.min(index.key_col_li.len())];
+  let fixed_li = &order_key_li[..prefix.min(order_key_li.len())];
   let mut expected = prefix;
   let mut dir_opt: Option<bool> = None;
   for key in sort_li {
     if fixed_li.contains(&key.col_id) {
       continue;
     }
-    if index.key_col_li.get(expected) != Some(&key.col_id) {
+    if order_key_li.get(expected) != Some(&key.col_id) {
       return false;
     }
     match dir_opt {

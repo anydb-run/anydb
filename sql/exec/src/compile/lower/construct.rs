@@ -349,48 +349,40 @@ where
     )))
   }
 
-  fn exec_is_runtime_ordered(exec: &PhysExec<B>) -> bool {
-    match exec {
-      PhysExec::Scan(scan) => match &**scan {
-        ScanExec::Table(table) => table.single_meta().is_some(),
-        ScanExec::IndexLookUp(_) => true,
-        _ => false,
-      },
-      _ => false,
+  /// Physical output order of a built scan leaf, when it is one of the
+  /// ordered scan shapes. Partition unions, DAG rewrites, point lookups and
+  /// materialized chunks expose no guaranteed order.
+  fn exec_scan_order(exec: &PhysExec<B>) -> Option<ScanOrder> {
+    let PhysExec::Scan(scan) = exec else {
+      return None;
+    };
+    match &**scan {
+      ScanExec::Table(table) => table.scan_order(),
+      ScanExec::IndexLookUp(lookup) => lookup.scan_order(),
+      _ => None,
     }
   }
 
-  /// Verifies that a claimed ordered scan really emits a single ordered stream.
+  /// Verifies that the actual built physical path produces the requested
+  /// order before lowering removes a blocking sort or a top-N heap.
   ///
-  /// A partitioned table scan advertises its parent key orders, but execution
-  /// walks child partitions in route order instead of merging them. Building
-  /// the leaf here lets lowering fall back to a blocking sort unless the leaf
-  /// is a single-table scan or an index lookup.
-  fn runtime_ordered_input(&mut self, input: PlanId) -> Result<bool> {
-    let leaf = {
-      let plan = PlanIr::as_ref(&self.plan);
-      let mut cur = input;
-      let mut depth = 0usize;
-      loop {
-        match plan.node(cur) {
-          Some(PlanNode::Project { input, .. }) | Some(PlanNode::Filter { input, .. }) => {
-            cur = *input;
-          }
-          Some(PlanNode::Scan(_) | PlanNode::IndexScan(_)) => break cur,
-          Some(_) => return Ok(true),
-          None => return Ok(false),
-        }
-        depth += 1;
-        if depth > 256 {
-          return Ok(false);
-        }
-      }
-    };
+  /// The leaf builder may choose a secondary index while building the scan,
+  /// so the order claim checked here is the one of the path that was actually
+  /// built, bound to the resolved sort contract of the plan chain.
+  fn runtime_ordered_input(&mut self, contract: &SortContract) -> Result<bool> {
+    let leaf = contract.leaf();
+    // An index-merge plan wraps the leaf only on its normal lowering path, so
+    // prebuilding the raw scan here would also drop the merge wrapper.
+    if self.plan.index_merge_of(leaf).is_some() {
+      return Ok(false);
+    }
     if let Some(built) = self.prebuilt_leaf.get(&leaf) {
-      return Ok(Self::exec_is_runtime_ordered(built));
+      return Ok(
+        Self::exec_scan_order(built).is_some_and(|order| contract.accepts(&order)),
+      );
     }
     let built = self.build_raw(leaf)?;
-    let ordered = Self::exec_is_runtime_ordered(&built);
+    let ordered = Self::exec_scan_order(&built).is_some_and(|order| contract.accepts(&order));
     self.prebuilt_leaf.insert(leaf, built);
     Ok(ordered)
   }

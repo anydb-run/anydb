@@ -1,6 +1,5 @@
 // Plan node lowering into physical operators.
 
-use anydb_plan::opt::order::input_sorted;
 
 impl<D: SqlDialect, P: SysViewHostSpi, L, B: KvClient> Compiler<D, P, L, B>
 where
@@ -277,13 +276,15 @@ where
             .get(key_li.start as usize..key_li.end as usize)
             .ok_or(Error::Invalid("sort range is out of range"))?
             .to_vec();
-          let sorted = {
+          let contract = {
             let plan_ref = PlanIr::as_ref(&self.plan);
-            input_sorted(&plan_ref, sort_input, &key_slice, &|dir| {
+            resolve_sort(&plan_ref, sort_input, &key_slice, &|dir| {
               default_null_order::<D>(dir)
             })
           };
-          if sorted && self.runtime_ordered_input(sort_input)? {
+          if let Some(contract) = contract
+            && self.runtime_ordered_input(&contract)?
+          {
             let child = self.build(sort_input)?;
             let out_ty = child.schema().to_vec();
             return Ok(PhysExec::<B>::Limit(LimitExec::new(
@@ -344,13 +345,15 @@ where
           .get(key_li.start as usize..key_li.end as usize)
           .ok_or(Error::Invalid("sort range is out of range"))?
           .to_vec();
-        let sorted = {
+        let contract = {
           let plan_ref = PlanIr::as_ref(&self.plan);
-          input_sorted(&plan_ref, input, &key_slice, &|dir| {
+          resolve_sort(&plan_ref, input, &key_slice, &|dir| {
             default_null_order::<D>(dir)
           })
         };
-        if sorted && self.runtime_ordered_input(input)? {
+        if let Some(contract) = contract
+          && self.runtime_ordered_input(&contract)?
+        {
           return self.build(input);
         }
         let child = self.build(input)?;

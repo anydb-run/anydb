@@ -13,38 +13,68 @@ use anydb_sql_ir::{NullOrder, SortDir};
 
 use crate::{
   ir::{PlanId, PlanIr, PlanNode, PlanRef, ScanOrder, ScanOrderKey, SortKey},
-  opt::index::{is_plain_btree, primary_key_col_li},
+  opt::index::primary_key_col_li,
 };
 
-/// Available physical orderings of one table scan.
+/// Available physical orderings of one base-table scan.
+///
+/// A base-table scan walks the clustered handle, so only the declared primary
+/// key order is guaranteed. Secondary indexes are separate physical paths and
+/// must not be advertised by the table scan node.
 pub fn table_order_li(meta: &TableMeta) -> Vec<ScanOrder> {
-  let mut out = Vec::new();
+  let Some(forward) = pk_scan_order(meta, false) else {
+    return Vec::new();
+  };
+  let reverse = reverse_order(&forward);
+  vec![forward, reverse]
+}
+
+/// Physical order of a base-table scan in the requested direction.
+pub fn pk_scan_order(meta: &TableMeta, reverse: bool) -> Option<ScanOrder> {
+  let pk_li = primary_key_col_li(meta)?;
+  let order = build_order(meta, pk_li)?;
+  Some(orient_order(order, reverse))
+}
+
+/// Physical order of one secondary index path in the requested direction.
+pub fn index_scan_order(
+  meta: &TableMeta,
+  index: &IndexMeta,
+  reverse: bool,
+) -> Option<ScanOrder> {
+  let col_li = index_order_col_li(meta, index)?;
+  let order = build_order(meta, &col_li)?;
+  Some(orient_order(order, reverse))
+}
+
+/// Key columns that define the physical order of one secondary index scan.
+///
+/// Non-unique index keys append the row handle, which is the primary-key tuple
+/// for a keyed table, so the handle columns participate in tie-breaking. A
+/// table without a primary key has an opaque synthetic handle and appends
+/// nothing.
+pub fn index_order_col_li(meta: &TableMeta, index: &IndexMeta) -> Option<Vec<ColId>> {
+  if index.expr_raw.is_some() || index.key_col_li.is_empty() {
+    return None;
+  }
+  let mut col_li = index.key_col_li.clone();
   if let Some(pk_li) = primary_key_col_li(meta)
-    && let Some(order) = build_order(meta, pk_li)
+    && pk_li
+      .iter()
+      .all(|col_id| meta.column(*col_id).is_some_and(|col| col.pg_type != SqlType::Jsonb))
   {
-    push_order_pair(&mut out, order);
+    col_li.extend_from_slice(pk_li);
   }
-  for index in &meta.index_li {
-    if is_plain_btree(index)
-      && !index.key_col_li.is_empty()
-      && let Some(order) = build_order(meta, &index.key_col_li)
-    {
-      push_order_pair(&mut out, order);
-    }
-  }
-  out
+  Some(col_li)
 }
 
 /// Available physical orderings of one secondary index scan.
 pub fn index_order_li(meta: &TableMeta, index: &IndexMeta) -> Vec<ScanOrder> {
-  let mut out = Vec::new();
-  if index.expr_raw.is_none()
-    && !index.key_col_li.is_empty()
-    && let Some(order) = build_order(meta, &index.key_col_li)
-  {
-    push_order_pair(&mut out, order);
-  }
-  out
+  let Some(forward) = index_scan_order(meta, index, false) else {
+    return Vec::new();
+  };
+  let reverse = reverse_order(&forward);
+  vec![forward, reverse]
 }
 
 fn build_order(meta: &TableMeta, key_col_li: &[ColId]) -> Option<ScanOrder> {
@@ -69,8 +99,8 @@ fn build_order(meta: &TableMeta, key_col_li: &[ColId]) -> Option<ScanOrder> {
   })
 }
 
-fn push_order_pair(out: &mut Vec<ScanOrder>, forward: ScanOrder) {
-  let reverse = ScanOrder {
+fn reverse_order(forward: &ScanOrder) -> ScanOrder {
+  ScanOrder {
     key_li: forward
       .key_li
       .iter()
@@ -80,9 +110,15 @@ fn push_order_pair(out: &mut Vec<ScanOrder>, forward: ScanOrder) {
         ..*key
       })
       .collect(),
-  };
-  out.push(forward);
-  out.push(reverse);
+  }
+}
+
+fn orient_order(forward: ScanOrder, reverse: bool) -> ScanOrder {
+  if reverse {
+    reverse_order(&forward)
+  } else {
+    forward
+  }
 }
 
 /// One resolved sort key after default null placement is applied.
@@ -98,37 +134,46 @@ pub struct SortKeyQuery {
   pub nullable: bool,
 }
 
-/// Whether `input` produces rows already ordered by `sort_key_li`.
-///
-/// The walker only crosses `Filter` and `Project` chains down to a `Scan` or
-/// `IndexScan`. Any other operator blocks elimination.
-pub fn input_sorted(
-  plan: &PlanRef<'_>,
-  input: PlanId,
-  sort_key_li: &[SortKey],
-  resolve_null: &impl Fn(SortDir) -> NullOrder,
-) -> bool {
-  if sort_key_li.is_empty() {
-    return false;
-  }
-  let Some((orders, fixed_li, query_li)) =
-    resolve_sort_contract(plan, input, sort_key_li, resolve_null)
-  else {
-    return false;
-  };
-  orders
-    .iter()
-    .any(|order| order_satisfies(order, &query_li, &fixed_li))
+/// Resolved sort requirement over one physical scan leaf.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SortContract {
+  leaf: PlanId,
+  fixed_li: Vec<ColId>,
+  query_li: Vec<SortKeyQuery>,
 }
 
-type SortContract = (Vec<ScanOrder>, Vec<ColId>, Vec<SortKeyQuery>);
+impl SortContract {
+  /// Plan leaf that must produce the ordered rows.
+  pub const fn leaf(&self) -> PlanId {
+    self.leaf
+  }
 
-fn resolve_sort_contract(
+  /// Whether `order` implies every sort key of this contract.
+  pub fn accepts(&self, order: &ScanOrder) -> bool {
+    order_satisfies(order, &self.query_li, &self.fixed_li)
+  }
+
+  /// Whether any physical order in `orders` implies this contract.
+  pub fn accepts_any(&self, orders: &[ScanOrder]) -> bool {
+    orders.iter().any(|order| self.accepts(order))
+  }
+}
+
+/// Resolves the sort requirement of `input` down to one scan leaf.
+///
+/// The walker only crosses `Filter` and `Project` chains down to a `Scan` or
+/// `IndexScan`. Any other operator blocks elimination. The returned contract
+/// carries the base-column mapping and equality-fixed columns, but not the
+/// leaf's order claim: callers bind the actual physical path after selection.
+pub fn resolve_sort(
   plan: &PlanRef<'_>,
   input: PlanId,
   sort_key_li: &[SortKey],
   resolve_null: &impl Fn(SortDir) -> NullOrder,
 ) -> Option<SortContract> {
+  if sort_key_li.is_empty() {
+    return None;
+  }
   let mut chain = Vec::new();
   let mut cur = input;
   loop {
@@ -143,14 +188,6 @@ fn resolve_sort_contract(
     }
   }
   let leaf = *chain.last()?;
-  let orders = match plan.node(leaf)? {
-    PlanNode::Scan(scan) => scan.order_li.clone(),
-    PlanNode::IndexScan(scan) => scan.order_li.clone(),
-    _ => return None,
-  };
-  if orders.is_empty() {
-    return None;
-  }
   let col_range = match plan.node(leaf)? {
     PlanNode::Scan(scan) => scan.col_li.clone(),
     PlanNode::IndexScan(scan) => scan.col_li.clone(),
@@ -161,10 +198,18 @@ fn resolve_sort_contract(
     .get(col_range.start as usize..col_range.end as usize)
     .map(|slice| slice.iter().copied().map(Some).collect())?;
   let mut fixed_li = Vec::new();
-  if let PlanNode::Scan(scan) = plan.node(leaf)?
-    && let Some(pred) = scan.filter
-  {
-    collect_eq_fixed(plan, pred, &map, &mut fixed_li);
+  match plan.node(leaf)? {
+    PlanNode::Scan(scan) => {
+      if let Some(pred) = scan.filter {
+        collect_eq_fixed(plan, pred, &map, &mut fixed_li);
+      }
+    }
+    PlanNode::IndexScan(scan) => {
+      if let Some(pred) = scan.filter {
+        collect_eq_fixed(plan, pred, &map, &mut fixed_li);
+      }
+    }
+    _ => return None,
   }
   for node_id in chain.iter().rev().skip(1) {
     match plan.node(*node_id)? {
@@ -206,7 +251,38 @@ fn resolve_sort_contract(
       nullable,
     });
   }
-  Some((orders, fixed_li, query_li))
+  Some(SortContract {
+    leaf,
+    fixed_li,
+    query_li,
+  })
+}
+
+fn leaf_order_li(plan: &PlanRef<'_>, leaf: PlanId) -> Option<Vec<ScanOrder>> {
+  match plan.node(leaf)? {
+    PlanNode::Scan(scan) => Some(scan.order_li.clone()),
+    PlanNode::IndexScan(scan) => Some(scan.order_li.clone()),
+    _ => None,
+  }
+}
+
+/// Whether `input` produces rows already ordered by `sort_key_li`.
+///
+/// Uses the order declared by the plan leaf. Execution lowering binds the
+/// actual built path through [`resolve_sort`] and [`SortContract::accepts`].
+pub fn input_sorted(
+  plan: &PlanRef<'_>,
+  input: PlanId,
+  sort_key_li: &[SortKey],
+  resolve_null: &impl Fn(SortDir) -> NullOrder,
+) -> bool {
+  let Some(contract) = resolve_sort(plan, input, sort_key_li, resolve_null) else {
+    return false;
+  };
+  let Some(orders) = leaf_order_li(plan, contract.leaf()) else {
+    return false;
+  };
+  contract.accepts_any(&orders)
 }
 
 fn order_satisfies(order: &ScanOrder, query_li: &[SortKeyQuery], fixed_li: &[ColId]) -> bool {
