@@ -155,6 +155,12 @@ pub enum InvalidationKey {
 }
 
 impl InvalidationKey {
+  /// Whether this key revokes organization access for one engine.
+  #[inline]
+  pub(crate) const fn is_org_revoked(self) -> bool {
+    matches!(self, Self::OrgRevoked { .. })
+  }
+
   /// Org and database that own this invalidation, when it has one.
   ///
   /// Only database-scoped keys report a bucket. An org, name, advisory or

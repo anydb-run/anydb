@@ -1,10 +1,10 @@
 //! Malformed coprocessor responses must be rejected instead of decoded as
 //! empty or lossy values.
 
-use std::{borrow::Cow, error};
+use std::error;
 
 use anydb_base::SqlType;
-use anydb_kv::{CoprBatch, KvError, decode_select, field_type};
+use anydb_kv::{CoprBatch, CoprValue, KvError, decode_select, field_type};
 use anydb_kv_proto::tipb::{Chunk, EncodeType, FieldType, SelectResponse};
 use anydb_tuple::{KeyDatum, encode_value};
 use prost::Message;
@@ -17,6 +17,36 @@ fn encode_response(resp: &SelectResponse) -> Vec<u8> {
 
 fn text_field() -> FieldType {
   field_type(SqlType::Text)
+}
+
+fn vector_field() -> FieldType {
+  field_type(SqlType::Vector)
+}
+
+/// Builds a complete `VectorFloat32` wire payload from native elements.
+fn vector_wire(value_li: &[f32]) -> Vec<u8> {
+  let mut raw = (value_li.len() as u32).to_le_bytes().to_vec();
+  for value in value_li {
+    raw.extend_from_slice(&value.to_le_bytes());
+  }
+  raw
+}
+
+/// Encodes one `TypeDefault` response whose single row holds `raw` as `bytea`.
+fn default_vector_response(raw: Vec<u8>) -> Result<Vec<u8>, Box<dyn error::Error>> {
+  let mut row_data = Vec::new();
+  encode_value(&KeyDatum::Bytea(raw.into()), &mut row_data)?;
+  Ok(
+    SelectResponse {
+      encode_type: EncodeType::TypeDefault as i32,
+      chunk_li: vec![Chunk {
+        row_data,
+        ..Chunk::default()
+      }],
+      ..SelectResponse::default()
+    }
+    .encode_to_vec(),
+  )
 }
 
 #[test]
@@ -100,33 +130,28 @@ fn valid_default_row_still_decodes_after_strictness() -> TestResult {
 }
 
 #[test]
-fn non_finite_default_vector_datum_is_rejected() -> TestResult {
-  for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-    let mut raw = Vec::new();
-    raw.extend_from_slice(&1_u32.to_le_bytes());
-    raw.extend_from_slice(&bad.to_le_bytes());
-    let mut row_data = Vec::new();
-    encode_value(&KeyDatum::Bytea(Cow::Owned(raw)), &mut row_data)?;
-    let resp = SelectResponse {
-      encode_type: EncodeType::TypeDefault as i32,
-      chunk_li: vec![Chunk {
-        row_data,
-        ..Chunk::default()
-      }],
-      ..SelectResponse::default()
-    };
+fn non_finite_default_vector_is_rejected() -> TestResult {
+  for element in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+    let response = default_vector_response(vector_wire(&[1.0, element]))?;
     let mut out = CoprBatch::default();
-    let err = decode_select(
-      &mut out,
-      &encode_response(&resp),
-      &[field_type(SqlType::Vector)],
-    )
-    .expect_err("a non-finite vector element must be rejected");
+    let err = decode_select(&mut out, &response, &[vector_field()])
+      .expect_err("a non-finite vector element must not decode");
     assert!(matches!(err, KvError::Coprocessor(_)));
   }
   Ok(())
 }
 
+#[test]
+fn valid_default_vector_decodes() -> TestResult {
+  let response = default_vector_response(vector_wire(&[1.5, -2.0]))?;
+  let mut out = CoprBatch::default();
+  decode_select(&mut out, &response, &[vector_field()])?;
+  let Some(row) = out.row_li_iter().next() else {
+    return Err("decoded row is missing".into());
+  };
+  assert_eq!(row.col_li, [CoprValue::Vector(vec![1.5, -2.0])]);
+  Ok(())
+}
 /// One variable-width text column holding two non-UTF-8 bytes.
 fn non_utf8_text_chunk() -> Vec<u8> {
   let mut row_data = Vec::new();

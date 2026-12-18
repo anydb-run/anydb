@@ -44,7 +44,7 @@ impl DirtyMeta {
       *pending_ts = (*pending_ts).max(resolved_ts);
       return;
     }
-    if self.entry_li.len() < DIRTY_META_CAP || matches!(key, InvalidationKey::OrgRevoked { .. }) {
+    if self.entry_li.len() < DIRTY_META_CAP || key.is_org_revoked() {
       self.entry_li.push_back((key, resolved_ts));
       return;
     }
@@ -90,7 +90,7 @@ impl DirtyMeta {
       && self
         .entry_li
         .iter()
-        .filter(|(pending, _)| matches!(pending, InvalidationKey::OrgRevoked { .. }))
+        .filter(|(pending, _)| pending.is_org_revoked())
         .count()
         >= DIRTY_META_CAP
   }
@@ -99,7 +99,7 @@ impl DirtyMeta {
   fn collapse_all(&mut self, resolved_ts: Tso) {
     let mut merged_ts = resolved_ts;
     self.entry_li.retain(|(key, pending_ts)| {
-      if matches!(key, InvalidationKey::OrgRevoked { .. }) {
+      if key.is_org_revoked() {
         return true;
       }
       merged_ts = merged_ts.max(*pending_ts);

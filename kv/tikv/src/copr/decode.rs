@@ -4,7 +4,8 @@ use core::{iter::repeat_n, mem::replace};
 
 use anydb_kv_proto::tipb::{self, FieldType};
 use anydb_tuple::{
-  KeyDatum, MyTime, NANO_PER_MICRO, VectorFloat32Ref, decode, decode_chunk_decimal, decode_numeric,
+  Error as TupleError, KeyDatum, MyTime, NANO_PER_MICRO, VectorFloat32Ref, decode,
+  decode_chunk_decimal, decode_numeric,
 };
 use hipstr::LocalHipByt;
 use prost::Message;
@@ -136,15 +137,10 @@ fn datum_value(datum: &KeyDatum<'_>, field: Option<&FieldType>) -> KvResult<Copr
       // JSON travels as binary bytes like a blob, so a UTF-8 conversion would
       // corrupt it before the target type decodes it.
       Some(TP_BLOB | TP_JSON) => Ok(CoprValue::Bytea(LocalHipByt::from(&value[..]))),
-      Some(TP_VECTOR_FLOAT32) => decode_vector(
-        value,
-        "malformed vector datum",
-        "trailing bytes in vector datum",
-      )
-      .map(CoprValue::Vector),
+      Some(TP_VECTOR_FLOAT32) => decode_vector(value),
       _ => text_value(value),
     },
-    KeyDatum::Vector(vector) => Ok(CoprValue::Vector(vector_element_li(*vector))),
+    KeyDatum::Vector(vector) => Ok(vector_value(*vector)),
     KeyDatum::Decimal(value) => decode_numeric(value)
       .map(CoprValue::Decimal)
       .map_err(|_| KvError::Coprocessor("invalid decimal datum")),
@@ -382,39 +378,40 @@ fn decode_variable_cell(field: &FieldType, raw: &[u8]) -> KvResult<CoprValue> {
     TP_BLOB => Ok(CoprValue::Bytea(LocalHipByt::from(raw))),
     // TiDB stores JSON in its own binary representation, not UTF-8 text.
     TP_JSON => Ok(CoprValue::Bytea(LocalHipByt::from(raw))),
-    TP_VECTOR_FLOAT32 => decode_vector(
-      raw,
-      "malformed vector chunk cell",
-      "trailing bytes in vector chunk cell",
-    )
-    .map(CoprValue::Vector),
+    TP_VECTOR_FLOAT32 => decode_vector(raw),
     _ => text_value(raw),
   }
 }
 
-/// Decodes one `u32_le(dim) || f32_le[]` vector payload.
-fn decode_vector(
-  raw: &[u8],
-  malformed: &'static str,
-  trailing: &'static str,
-) -> KvResult<Vec<f32>> {
+/// Decodes one complete `VectorFloat32` wire payload into coprocessor elements.
+fn decode_vector(raw: &[u8]) -> KvResult<CoprValue> {
   let mut slice = raw;
-  let vector = VectorFloat32Ref::decode(&mut slice).map_err(|_| KvError::Coprocessor(malformed))?;
+  let vector = VectorFloat32Ref::decode(&mut slice).map_err(vector_error)?;
   if !slice.is_empty() {
-    return Err(KvError::Coprocessor(trailing));
+    return Err(KvError::Coprocessor("trailing bytes in vector payload"));
   }
-  Ok(vector_element_li(vector))
+  Ok(vector_value(vector))
 }
 
-/// Converts a validated vector payload into native elements.
-fn vector_element_li(vector: VectorFloat32Ref<'_>) -> Vec<f32> {
-  vector
-    .as_raw()
-    .as_chunks::<FIXED_CELL_LEN_4>()
-    .0
-    .iter()
-    .map(|chunk| f32::from_le_bytes(*chunk))
-    .collect()
+/// Collects the validated little-endian elements of one vector.
+fn vector_value(vector: VectorFloat32Ref<'_>) -> CoprValue {
+  CoprValue::Vector(
+    vector
+      .as_raw()
+      .as_chunks::<FIXED_CELL_LEN_4>()
+      .0
+      .iter()
+      .map(|chunk| f32::from_le_bytes(*chunk))
+      .collect(),
+  )
+}
+
+/// Maps a tuple codec failure onto a coprocessor error.
+fn vector_error(error: TupleError) -> KvError {
+  match error {
+    TupleError::VectorNotFinite(_) => KvError::Coprocessor("vector element is not finite"),
+    _ => KvError::Coprocessor("malformed vector payload"),
+  }
 }
 
 /// Reads one little-endian `u32`.
