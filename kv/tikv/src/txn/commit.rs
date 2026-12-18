@@ -273,7 +273,14 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
       secondary_key_byte,
     );
     let one_pc = !force_two_pc && plan.one_pc;
-    let async_commit = !force_two_pc && plan.async_commit && !self.state.forbid_async_commit;
+    // Async commit is only meaningful when there is at least one secondary
+    // key. A single-key transaction has an empty secondary list, so TiKV
+    // would leave an async-commit primary lock that no secondary probe can
+    // ever recover; keep it on the regular 2PC path when 1PC is forbidden.
+    let async_commit = !force_two_pc
+      && plan.async_commit
+      && !self.state.forbid_async_commit
+      && total > 1;
     let secondary_li: Vec<Vec<u8>> = if async_commit {
       key_li
         .iter()

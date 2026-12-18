@@ -456,7 +456,29 @@ pub(crate) async fn resolve_with_cache<B: KvClient>(
     // Async-commit recovery runs only after the primary lock expired. Probing
     // secondaries while the owner is alive writes rollback records and aborts
     // healthy transactions.
-    if !force_sync_commit && use_async_commit && !secondary_li.is_empty() && lock_expired {
+    if !force_sync_commit && use_async_commit && lock_expired && secondary_li.is_empty() {
+      // A primary-only async-commit lock has no secondaries to probe. Resolve
+      // the primary with a protected rollback tombstone instead of waiting for
+      // an empty secondary probe that no lock can ever satisfy.
+      resolve_key_li_with(
+        backend,
+        lock,
+        ResolvePlan {
+          use_async_commit: false,
+          secondary_li: &secondary_li,
+          commit_ts: 0,
+          budget,
+          now: at,
+        },
+        abort,
+      )
+      .await?;
+      let outcome = ResolveOutcome::RolledBack;
+      cache.borrow_mut().insert(lock.lock_ts, outcome);
+      status.borrow_mut().insert(lock.lock_ts, outcome);
+      return Ok(outcome);
+    }
+    if !force_sync_commit && use_async_commit && lock_expired {
       let probe = boxed_fut(|| {
         with_budget(
           backend.check_secondary_lock(CheckSecondaryReq {
@@ -595,9 +617,7 @@ async fn resolve_key_li_with<B: KvClient>(
   abort: Option<&AbortToken>,
 ) -> KvResult<()> {
   let key_li = if plan.use_async_commit {
-    if !plan.secondary_li.is_empty()
-      && plan.secondary_li.len() < RESOLVE_LOCK_LITE_MAX_TXN_SIZE as usize
-    {
+    if plan.secondary_li.len() < RESOLVE_LOCK_LITE_MAX_TXN_SIZE as usize {
       let mut all = Vec::with_capacity(1 + plan.secondary_li.len());
       all.push(lock.primary.clone());
       all.extend(plan.secondary_li.iter().cloned());
