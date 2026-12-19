@@ -3,8 +3,8 @@
 
 use anydb_base::{ColId, IndexId, SqlType};
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta};
-use anydb_index::{EXPR_MAGIC, EXPR_VERSION};
-use anydb_store::TableStore;
+use anydb_index::{EXPR_MAGIC, EXPR_VERSION, Error as IndexError};
+use anydb_store::{Error as StoreError, TableStore};
 use hio::MockRuntime;
 
 mod support;
@@ -86,5 +86,22 @@ fn dropped_prefix_column_keeps_index_expression_slots_stable() -> TestResult {
     TableStore::new(meta, ColId::new(1)).is_err(),
     "an index expression referencing a dropped column must be rejected"
   );
+  Ok(())
+}
+
+#[test]
+fn legacy_expression_version_is_rejected_at_table_open() -> TestResult {
+  let _rt = MockRuntime::new()?;
+  let mut meta = dropped_prefix_meta();
+  let mut raw = pred_bytes(3);
+  raw[2] = 2;
+  meta.index_li[0].pred_raw = Some(raw);
+  let err = TableStore::new(meta, ColId::new(1))
+    .err()
+    .ok_or("an old expression version must fail the store")?;
+  assert!(matches!(
+    err,
+    StoreError::Index(IndexError::BadExprRaw)
+  ));
   Ok(())
 }
