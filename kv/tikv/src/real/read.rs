@@ -19,6 +19,10 @@ use super::{
   step_regroup,
   support::select_stale_peer_pair,
 };
+#[path = "scan/mod.rs"]
+mod scan;
+
+use scan::ScanOversize;
 use crate::{
   backend::{BufferGetReq, GetReq, HeartbeatReq, KeyLi, PairLi, ScanReq, ValueLi},
   copr::CoprBatch,
@@ -982,7 +986,7 @@ impl TiKvClient {
     let lock_cache = RefCell::new(ResolvedLockCache::new());
     let mut regrouped = 0_u32;
     let mut round = RequestRound::new(req.budget, self.abort());
-    let mut row_cap = SCAN_REQ_ROW_MAX;
+    let mut oversize = ScanOversize::new();
     'region: while cursor < range.end {
       if out.len() >= req.limit as usize {
         break;
@@ -1000,7 +1004,8 @@ impl TiKvClient {
         if remaining_limit == 0 {
           break 'region;
         }
-        let issued_limit = scan_req_limit::<P>(remaining_limit, SCAN_REQ_BYTE_MAX).min(row_cap);
+        let issued_limit =
+          oversize.capped(scan_req_limit::<P>(remaining_limit, SCAN_REQ_BYTE_MAX));
         let resp: kvrpcpb::ScanResponse = match self
           .kv_retry(
             KvRoute::new(&meta, req.ts, mode)
@@ -1031,11 +1036,7 @@ impl TiKvClient {
         {
           Ok(resp) => resp,
           Err(error) => {
-            if is_message_too_large(&error) {
-              if issued_limit <= 1 {
-                return Err(scan_response_too_large());
-              }
-              row_cap = (issued_limit / 2).max(1);
+            if oversize.retry(&error, issued_limit)? {
               continue;
             }
             step_regroup(error, &mut regrouped)?;
@@ -1138,7 +1139,7 @@ impl TiKvClient {
     let lock_cache = RefCell::new(ResolvedLockCache::new());
     let mut regrouped = 0_u32;
     let mut round = RequestRound::new(req.budget, self.abort());
-    let mut row_cap = SCAN_REQ_ROW_MAX;
+    let mut oversize = ScanOversize::new();
     'region: while range.start < upper {
       if out.len() >= req.limit as usize {
         break;
@@ -1162,7 +1163,8 @@ impl TiKvClient {
         if remaining_limit == 0 {
           break 'region;
         }
-        let issued_limit = scan_req_limit::<P>(remaining_limit, SCAN_REQ_BYTE_MAX).min(row_cap);
+        let issued_limit =
+          oversize.capped(scan_req_limit::<P>(remaining_limit, SCAN_REQ_BYTE_MAX));
         let resp: kvrpcpb::ScanResponse = match self
           .kv_retry(
             KvRoute::new(&meta, req.ts, mode)
@@ -1196,11 +1198,7 @@ impl TiKvClient {
         {
           Ok(resp) => resp,
           Err(error) => {
-            if is_message_too_large(&error) {
-              if issued_limit <= 1 {
-                return Err(scan_response_too_large());
-              }
-              row_cap = (issued_limit / 2).max(1);
+            if oversize.retry(&error, issued_limit)? {
               continue;
             }
             step_regroup(error, &mut regrouped)?;
