@@ -13,6 +13,7 @@ use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use hio::MockRuntime;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+type RawPair = (Vec<u8>, Vec<u8>);
 
 fn catalog(cluster: &MockCluster) -> TestResult<Catalog<MockTiKvClient>> {
   Ok(Catalog::new(MockTiKvClient::new(
@@ -31,7 +32,7 @@ fn lease(node: u64, applied_control_ts: u64, expire_ts_ms: u64) -> TestResult<No
   })
 }
 
-fn diff(org: u64, db: u64, version: u64) -> TestResult<(Vec<u8>, Vec<u8>)> {
+fn diff(org: u64, db: u64, version: u64) -> TestResult<RawPair> {
   let diff = SchemaDiff {
     version,
     kind: SchemaDiffKind::Create,

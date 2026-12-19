@@ -24,6 +24,8 @@ const OP_DELETE: i32 = 2;
 
 type FrameLog = Rc<RefCell<Vec<(Vec<u8>, Vec<u8>, Vec<Vec<u8>>)>>>;
 
+type ExpectedRange = (Vec<u8>, Vec<u8>, Vec<RowSpec>);
+
 #[derive(Clone)]
 struct RowSpec {
   key: Vec<u8>,
@@ -34,7 +36,7 @@ struct RowSpec {
 #[derive(Clone)]
 struct ProbeSource {
   keyspace: KeyspaceCodec,
-  expected_li: Vec<(Vec<u8>, Vec<u8>, Vec<RowSpec>)>,
+  expected_li: Vec<ExpectedRange>,
   all_li: Vec<RowSpec>,
   log: FrameLog,
 }

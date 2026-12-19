@@ -1,6 +1,6 @@
 //! API v2 keyspace resolution, prefix isolation and destroy-range guards.
 
-use std::{error, time::Instant};
+use std::{error, slice, time::Instant};
 
 use anydb_base::{
   OrgId, RootScope, TimeoutBudget, VALKEY_SPACE_IDENTITY, valkey_db_end, valkey_db_head,
@@ -255,7 +255,7 @@ fn gc_coordinator_isolates_service_and_gates_destroy() -> TestResult {
         GcDestroyTask {
           safe_point: blocked,
           drop_ts: 100,
-          range_li: std::slice::from_ref(&range),
+          range_li: slice::from_ref(&range),
         },
         TimeoutBudget::empty(),
         None,
@@ -275,7 +275,7 @@ fn gc_coordinator_isolates_service_and_gates_destroy() -> TestResult {
         GcDestroyTask {
           safe_point: eligible,
           drop_ts: 100,
-          range_li: std::slice::from_ref(&range),
+          range_li: slice::from_ref(&range),
         },
         TimeoutBudget::empty(),
         None,

@@ -425,6 +425,7 @@ fn is_safe_cast(from: SqlType, to: SqlType, type_mod: i32) -> bool {
 
 #[cfg(test)]
 mod tests {
+  use core::result::Result as StdResult;
   use std::error;
 
   use anydb_base::SqlType;
@@ -433,7 +434,7 @@ mod tests {
   use super::*;
   use crate::ir::{BoundValue, PlanIr, PlanNode, Slot};
 
-  type TestResult = std::result::Result<(), Box<dyn error::Error>>;
+  type TestResult<T = ()> = StdResult<T, Box<dyn error::Error>>;
 
   const BOOL_TY: ExprTy = ExprTy {
     sql_type: SqlType::Bool,
@@ -448,11 +449,11 @@ mod tests {
     nullable: true,
   };
 
-  fn col(plan: &mut PlanIr, slot: u32, ty: ExprTy) -> std::result::Result<ExprId, Box<dyn error::Error>> {
+  fn col(plan: &mut PlanIr, slot: u32, ty: ExprTy) -> TestResult<ExprId> {
     Ok(plan.push_expr(ExprNode::Column(slot), ty)?)
   }
 
-  fn text_literal(plan: &mut PlanIr, value: &str) -> std::result::Result<ExprId, Box<dyn error::Error>> {
+  fn text_literal(plan: &mut PlanIr, value: &str) -> TestResult<ExprId> {
     let slot = plan.push_slot(Slot::Literal(BoundValue::Text(String::from(value))))?;
     Ok(plan.push_expr(ExprNode::Param(slot), TEXT_TY)?)
   }
@@ -462,7 +463,7 @@ mod tests {
     id: FuncId,
     arg_li: &[ExprId],
     ty: ExprTy,
-  ) -> std::result::Result<ExprId, Box<dyn error::Error>> {
+  ) -> TestResult<ExprId> {
     let start = plan.mark_expr_arg();
     for &arg in arg_li {
       plan.push_expr_arg(arg)?;
@@ -471,7 +472,7 @@ mod tests {
     Ok(plan.push_expr(ExprNode::FuncCall { id, arg_li }, ty)?)
   }
 
-  fn rtrim(plan: &mut PlanIr, arg: ExprId) -> std::result::Result<ExprId, Box<dyn error::Error>> {
+  fn rtrim(plan: &mut PlanIr, arg: ExprId) -> TestResult<ExprId> {
     call(plan, FuncId::Rtrim, &[arg], TEXT_TY)
   }
 
@@ -480,15 +481,15 @@ mod tests {
     op: BinaryOp,
     left: ExprId,
     right: ExprId,
-  ) -> std::result::Result<ExprId, Box<dyn error::Error>> {
+  ) -> TestResult<ExprId> {
     Ok(plan.push_expr(ExprNode::Binary { op, left, right }, BOOL_TY)?)
   }
 
-  fn and(plan: &mut PlanIr, left: ExprId, right: ExprId) -> std::result::Result<ExprId, Box<dyn error::Error>> {
+  fn and(plan: &mut PlanIr, left: ExprId, right: ExprId) -> TestResult<ExprId> {
     Ok(plan.push_expr(ExprNode::And(left, right), BOOL_TY)?)
   }
 
-  fn or(plan: &mut PlanIr, left: ExprId, right: ExprId) -> std::result::Result<ExprId, Box<dyn error::Error>> {
+  fn or(plan: &mut PlanIr, left: ExprId, right: ExprId) -> TestResult<ExprId> {
     Ok(plan.push_expr(ExprNode::Or(left, right), BOOL_TY)?)
   }
 
@@ -496,26 +497,26 @@ mod tests {
     plan: &mut PlanIr,
     slot: u32,
     value: &str,
-  ) -> std::result::Result<ExprId, Box<dyn error::Error>> {
+  ) -> TestResult<ExprId> {
     let col = col(plan, slot, TEXT_TY)?;
     let col = rtrim(plan, col)?;
     let lit = text_literal(plan, value)?;
     binary(plan, BinaryOp::Eq, col, lit)
   }
 
-  fn rtrim_in_air(plan: &mut PlanIr, slot: u32) -> std::result::Result<ExprId, Box<dyn error::Error>> {
+  fn rtrim_in_air(plan: &mut PlanIr, slot: u32) -> TestResult<ExprId> {
     let air = rtrim_col_eq(plan, slot, "AIR")?;
     let air_reg = rtrim_col_eq(plan, slot, "AIR REG")?;
     or(plan, air, air_reg)
   }
 
-  fn gt(plan: &mut PlanIr, slot: u32, value: i32) -> std::result::Result<ExprId, Box<dyn error::Error>> {
+  fn gt(plan: &mut PlanIr, slot: u32, value: i32) -> TestResult<ExprId> {
     let left = col(plan, slot, INT4_TY)?;
     let right = plan.push_expr(ExprNode::Int4(value), INT4_TY)?;
     binary(plan, BinaryOp::Gt, left, right)
   }
 
-  fn cmp_lt(plan: &mut PlanIr, slot: u32, value: i32) -> std::result::Result<ExprId, Box<dyn error::Error>> {
+  fn cmp_lt(plan: &mut PlanIr, slot: u32, value: i32) -> TestResult<ExprId> {
     let left = col(plan, slot, INT4_TY)?;
     let right = plan.push_expr(ExprNode::Int4(value), INT4_TY)?;
     binary(plan, BinaryOp::Lt, left, right)
@@ -562,14 +563,14 @@ mod tests {
     cnt
   }
 
-  fn root_pred(plan: &PlanIr) -> std::result::Result<ExprId, Box<dyn error::Error>> {
+  fn root_pred(plan: &PlanIr) -> TestResult<ExprId> {
     let PlanNode::Filter { pred, .. } = plan.node(plan.root).ok_or("root is not a filter")? else {
       return Err("root is not a filter".into());
     };
     Ok(*pred)
   }
 
-  fn build_root(plan: &mut PlanIr, pred: ExprId) -> std::result::Result<(), Box<dyn error::Error>> {
+  fn build_root(plan: &mut PlanIr, pred: ExprId) -> TestResult<()> {
     let input = plan.push_node(PlanNode::SingleRow)?;
     let root = plan.push_node(PlanNode::Filter { input, pred })?;
     plan.root = root;
@@ -586,7 +587,7 @@ mod tests {
       sql_type: SqlType::Unknown,
       nullable: true,
     };
-    let build = |plan: &mut PlanIr, value: &str| -> std::result::Result<ExprId, Box<dyn error::Error>> {
+    let build = |plan: &mut PlanIr, value: &str| -> TestResult<ExprId> {
       let col = col(plan, 0, TEXT_TY)?;
       let col = rtrim(plan, col)?;
       let slot = plan.push_slot(Slot::Literal(BoundValue::Text(String::from(value))))?;
