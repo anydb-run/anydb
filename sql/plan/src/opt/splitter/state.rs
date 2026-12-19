@@ -101,6 +101,8 @@ pub(crate) struct WalkState {
   pub(crate) filter_above_sort: bool,
   pub(crate) sort_key_li: Vec<SortKey>,
   pub(crate) sort_cnt: u32,
+  /// Whether every sort key expression was resolved to scan slots.
+  pub(crate) sort_slots_resolved: bool,
   pub(crate) limit: Option<u64>,
   pub(crate) offset: Option<u64>,
   pub(crate) offset_non_const: bool,
@@ -108,6 +110,8 @@ pub(crate) struct WalkState {
   pub(crate) project_cnt: u32,
   /// Whether the outermost projection reads scan columns directly.
   pub(crate) project_direct: bool,
+  /// Whether the projection emits scan slots in their original order.
+  pub(crate) project_identity: bool,
   pub(crate) project_item_li: Vec<ExprId>,
   pub(crate) key_slot: Option<u32>,
   pub(crate) has_join: bool,

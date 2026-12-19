@@ -225,3 +225,90 @@ fn r9p5_vector_top_n_checks_null_order_and_rls() -> Result<(), Error> {
   assert!(!has_topn(&split));
   Ok(())
 }
+
+
+fn project_top_n_plan(null_order: NullOrder, swap: bool) -> Result<PlanIr, Error> {
+  use anydb_plan::ProjectItem;
+  let mut plan = PlanIr::new();
+  let col0 = expr(&mut plan, ExprNode::Column(0), SqlType::Int8)?;
+  let col1 = expr(&mut plan, ExprNode::Column(1), SqlType::Int8)?;
+  let scan = build_scan(&mut plan, 2, None)?;
+  let item_start = plan.mark_project_item();
+  if swap {
+    plan.push_project_item(ProjectItem {
+      expr: col1,
+      name_id: 0,
+    })?;
+    plan.push_project_item(ProjectItem {
+      expr: col0,
+      name_id: 0,
+    })?;
+  } else {
+    plan.push_project_item(ProjectItem {
+      expr: col0,
+      name_id: 0,
+    })?;
+    plan.push_project_item(ProjectItem {
+      expr: col1,
+      name_id: 0,
+    })?;
+  }
+  let item_li = plan.project_range_tail(item_start)?;
+  let project = plan.push_node(PlanNode::Project {
+    input: scan,
+    item_li,
+  })?;
+  let key = plan.push_sort_key(SortKey {
+    expr: col0,
+    dir: SortDir::Asc,
+    null_order,
+  })?;
+  let sort = plan.push_node(PlanNode::Sort {
+    input: project,
+    key_li: key..key.saturating_add(1),
+  })?;
+  let limit = expr(&mut plan, ExprNode::Int8(3), SqlType::Int8)?;
+  let root = plan.push_node(PlanNode::Limit {
+    input: sort,
+    limit: Some(limit),
+    offset: None,
+    ties: None,
+  })?;
+  Ok(plan.with_root(root))
+}
+
+#[test]
+fn identity_projection_keeps_not_null_top_n_pushdown() -> Result<(), Error> {
+  let plan = project_top_n_plan(NullOrder::Last, false)?;
+  let split = split_plan(
+    &plan,
+    SplitterCtx {
+      col_hint_li: vec![
+        ColumnHint::new(SqlType::Int8).with_not_null(),
+        ColumnHint::new(SqlType::Int8),
+      ],
+      ..SplitterCtx::default()
+    },
+  )?;
+  assert!(has_topn(&split), "{:?}", split.exec_li);
+
+  let plan = project_top_n_plan(NullOrder::Last, false)?;
+  let split = split_plan(&plan, SplitterCtx::default())?;
+  assert!(!has_topn(&split));
+
+  // A direct reordering projection resolves the key to scan slot 1, so the
+  // NOT NULL hint of the underlying scan column still applies.
+  let plan = project_top_n_plan(NullOrder::Last, true)?;
+  let split = split_plan(
+    &plan,
+    SplitterCtx {
+      col_hint_li: vec![
+        ColumnHint::new(SqlType::Int8),
+        ColumnHint::new(SqlType::Int8).with_not_null(),
+      ],
+      ..SplitterCtx::default()
+    },
+  )?;
+  assert!(has_topn(&split), "{:?}", split.exec_li);
+  Ok(())
+}

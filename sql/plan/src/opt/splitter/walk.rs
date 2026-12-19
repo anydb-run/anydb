@@ -212,6 +212,16 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         } else {
           0
         };
+        state.project_identity = state.project_direct
+          && state.project_cnt == state.scan.row_width()
+          && (item_li.start..item_li.end).enumerate().all(|(slot, index)| {
+            self.plan.project_item_li.get(index as usize).is_some_and(|item| {
+              matches!(
+                self.plan.expr.node(item.expr),
+                Some(ExprNode::Column(inner)) if u32::try_from(slot).ok() == Some(*inner)
+              )
+            })
+          });
         state.project_item_li.clear();
         // The outermost projection defines the result schema; a later
         // post-order visit overwrites an inner projection's metadata.
@@ -244,6 +254,10 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         // The new sort sits above every filter already merged, so only later
         // filters can block a top-N.
         state.filter_above_sort = false;
+        let direct_project =
+          matches!(self.plan.node(*input), Some(PlanNode::Project { .. }));
+        state.sort_slots_resolved = state.project_identity
+          || (direct_project && state.project_direct);
         state.sort_key_li.clear();
         for index in key_li.start..key_li.end {
           if let Some(key) = self.plan.sort_key_li.get(index as usize) {

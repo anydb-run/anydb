@@ -562,3 +562,107 @@ fn filter_below_aggregate_still_pushes_partial_after_selection() -> Result<(), E
   assert!(split.has_local(|local| matches!(local, LocalExec::FinalAgg)));
   Ok(())
 }
+
+/// `SUM(arg)` over one `int8` scan column with the given hint.
+fn int_agg_plan(
+  func: AggFunc,
+  build: impl FnOnce(&mut PlanIr) -> Result<ExprId, Error>,
+) -> Result<PlanIr, Error> {
+  let mut plan = PlanIr::new();
+  let arg = build(&mut plan)?;
+  let scan = build_scan(&mut plan, 1, None)?;
+  let item = plan.push_agg_item(AggItem {
+    func,
+    arg: Some(arg),
+    delim: None,
+    distinct: false,
+    filter: None,
+    order_li: 0..0,
+    within_group_dir: None,
+  })?;
+  let agg_ref = plan.push_agg_ref(item)?;
+  let agg = plan.push_node(PlanNode::Aggregate(Box::new(AggregateNode {
+    input: scan,
+    group_li: 0..0,
+    agg_li: agg_ref..agg_ref.saturating_add(1),
+    having: None,
+    grouping_set_li: Vec::new(),
+  })))?;
+  Ok(plan.with_root(agg))
+}
+
+#[test]
+fn bounded_integer_addition_pushes_partial_aggregate() -> Result<(), Error> {
+  let hint = ColumnHint::new(SqlType::Int2).with_not_null();
+  let plan = int_agg_plan(AggFunc::Sum, |plan| {
+    let col = expr(plan, ExprNode::Column(0), SqlType::Int2)?;
+    let offset = expr(plan, ExprNode::Int4(89), SqlType::Int4)?;
+    expr(
+      plan,
+      ExprNode::Binary {
+        op: BinaryOp::Add,
+        left: col,
+        right: offset,
+      },
+      SqlType::Int4,
+    )
+  })?;
+  let split = split_plan(
+    &plan,
+    SplitterCtx {
+      col_hint_li: vec![hint],
+      ..SplitterCtx::default()
+    },
+  )?;
+  assert!(has_partial_agg(&split), "{:?}", split.exec_li);
+  Ok(())
+}
+
+#[test]
+fn unbounded_integer_arithmetic_stays_local() -> Result<(), Error> {
+  let hint = ColumnHint::new(SqlType::Int4);
+  let plan = int_agg_plan(AggFunc::Sum, |plan| {
+    let col = expr(plan, ExprNode::Column(0), SqlType::Int4)?;
+    let offset = expr(plan, ExprNode::Int4(1), SqlType::Int4)?;
+    expr(
+      plan,
+      ExprNode::Binary {
+        op: BinaryOp::Add,
+        left: col,
+        right: offset,
+      },
+      SqlType::Int4,
+    )
+  })?;
+  let split = split_plan(
+    &plan,
+    SplitterCtx {
+      col_hint_li: vec![hint],
+      ..SplitterCtx::default()
+    },
+  )?;
+  assert!(!has_partial_agg(&split), "{:?}", split.exec_li);
+
+  let plan = int_agg_plan(AggFunc::Sum, |plan| {
+    let col = expr(plan, ExprNode::Column(0), SqlType::Int4)?;
+    let divisor = expr(plan, ExprNode::Int4(0), SqlType::Int4)?;
+    expr(
+      plan,
+      ExprNode::Binary {
+        op: BinaryOp::Div,
+        left: col,
+        right: divisor,
+      },
+      SqlType::Int4,
+    )
+  })?;
+  let split = split_plan(
+    &plan,
+    SplitterCtx {
+      col_hint_li: vec![hint],
+      ..SplitterCtx::default()
+    },
+  )?;
+  assert!(!has_partial_agg(&split), "{:?}", split.exec_li);
+  Ok(())
+}

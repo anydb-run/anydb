@@ -513,8 +513,9 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
   /// sorts and may cross into TiKV.
   fn sort_key_li_safe(&self, state: &WalkState, key_li: &[SortKey], hint: &SchemaHint<'_>) -> bool {
     key_li.iter().all(|key| {
+      let slots_are_scan = state.project_cnt == 0 || state.sort_slots_resolved;
       let null_ok = resolve_null_order::<D>(key.dir, key.null_order) == natural_scan_null(key.dir)
-        || (state.project_cnt == 0
+        || (slots_are_scan
           && matches!(
             self.plan.expr.node(key.expr),
             Some(ExprNode::Column(slot))
