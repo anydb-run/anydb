@@ -37,6 +37,12 @@ impl<B: KvClient> PgOrgDestroy<B> {
       .await
       .map_err(OrgDestroyError::new)?
       .ok_or_else(|| OrgDestroyError::new("pg org destroy task is missing"))?;
+    self
+      .engine
+      .admin_plane()
+      .purge_org_admin_rows(org_id, budget)
+      .await
+      .map_err(OrgDestroyError::new)?;
     if task.dbs_cleared {
       return Ok(());
     }

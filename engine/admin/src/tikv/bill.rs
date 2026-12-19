@@ -117,12 +117,25 @@ impl<B: KvClient + Clone + 'static> BillAdminSpi for TiKvAdminPlane<B> {
     }
     let target = identity.resolve_org(org_id)?;
     let field = build_field(engine, db_id)?;
+    let m_key = usage_manifest_key(target.get(), month, field.as_bytes());
     let b_key = bill_key(target.get(), month, field.as_bytes());
-    let Some(raw) = self.get_one(b_key, budget).await? else {
+    let ts = self.control.tso().await?;
+    let mut val_li = self.batch_get_at(vec![m_key, b_key], ts, budget).await?;
+    let bill_raw = val_li.pop().flatten();
+    let manifest_raw = val_li.pop().flatten();
+    let Some(raw) = bill_raw else {
       return Ok(None);
     };
     let bill: Bill = sonic_rs::from_slice(&raw)?;
     bill.check(target.get(), month)?;
+    let Some(manifest_raw) = manifest_raw else {
+      return Err(Error::Conflict("bill references missing usage manifest"));
+    };
+    let manifest: UsageManifest = sonic_rs::from_slice(&manifest_raw)?;
+    let version = manifest_confirmed_version(&manifest, target.get(), month)?;
+    if version != bill.usage_version {
+      return Err(Error::Conflict("bill usage_version mismatch"));
+    }
     Ok(Some(bill))
   }
 
@@ -165,8 +178,10 @@ impl<B: KvClient + Clone + 'static> BillAdminSpi for TiKvAdminPlane<B> {
       }
       let exhausted = pair_li.len() < chunk_limit as usize;
       let mut last_suffix = None;
+      let mut cand_li = Vec::with_capacity(pair_li.len());
       for (key, raw) in pair_li {
-        last_suffix = Some(key[prefix.len()..].to_vec());
+        let suffix = key[prefix.len()..].to_vec();
+        last_suffix = Some(suffix.clone());
         let part = parse_bill_key(&key).ok_or(Error::Corrupt)?;
         let (row_org, row_month, field_raw) = (part.org_id, part.month, part.field);
         if let Some(filter_month) = month
@@ -180,7 +195,25 @@ impl<B: KvClient + Clone + 'static> BillAdminSpi for TiKvAdminPlane<B> {
         }
         let bill: Bill = sonic_rs::from_slice(&raw)?;
         bill.check(row_org, row_month)?;
-        cursor_li.push(key[prefix.len()..].to_vec());
+        let manifest_key = usage_manifest_key(row_org, row_month, field_raw);
+        cand_li.push((suffix, row_org, row_month, field, bill, manifest_key));
+      }
+      let manifest_key_li: Vec<Vec<u8>> = cand_li
+        .iter()
+        .map(|cand| cand.5.clone())
+        .collect();
+      let manifest_raw_li = self.batch_get_at(manifest_key_li, ts, budget).await?;
+      for (cand, manifest_raw) in cand_li.into_iter().zip(manifest_raw_li) {
+        let (suffix, row_org, row_month, field, bill, _) = cand;
+        let Some(manifest_raw) = manifest_raw else {
+          return Err(Error::Conflict("bill references missing usage manifest"));
+        };
+        let manifest: UsageManifest = sonic_rs::from_slice(&manifest_raw)?;
+        let version = manifest_confirmed_version(&manifest, row_org, row_month)?;
+        if version != bill.usage_version {
+          return Err(Error::Conflict("bill usage_version mismatch"));
+        }
+        cursor_li.push(suffix);
         item_li.push(BillEntryRow {
           org_id: row_org,
           month: row_month,

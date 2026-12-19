@@ -12,6 +12,7 @@ use super::TiKvAdminPlane;
 use crate::{
   error::{Error, Result},
   key::{
+    frozen_org_prefix, group_org_prefix, group_user_org_prefix, org_weight_key,
     parse_usage_detail_key, parse_usage_manifest_key, scan_range_from, usage_detail_all_prefix,
     usage_detail_key, usage_detail_org_prefix, usage_detail_prefix, usage_manifest_all_prefix,
     usage_manifest_key, usage_manifest_org_prefix, usage_manifest_prefix,
@@ -87,6 +88,56 @@ impl<B: KvClient + Clone + 'static> TiKvAdminPlane<B> {
       return Err(Error::InvalidInput("incomplete database receipt"));
     }
     Ok(())
+  }
+
+  /// Deletes every organization-scoped admin row of tables 209, 210, 211 and 215.
+  ///
+  /// Usage, bill and payment archives are intentionally retained. Repeated calls
+  /// are idempotent so a resumed org destroy can retry safely.
+  pub async fn purge_org_admin_rows(&self, org_id: OrgId, budget: TimeoutBudget) -> Result<()> {
+    let org_raw = org_id.get();
+    if org_raw == 0 {
+      return Err(Error::InvalidInput("organization id must be positive"));
+    }
+    for prefix in [
+      group_org_prefix(org_raw),
+      group_user_org_prefix(org_raw),
+      frozen_org_prefix(org_raw),
+    ] {
+      self.purge_prefix(&prefix, budget).await?;
+    }
+    let weight_key = org_weight_key(org_raw);
+    let mut txn = self.begin_optimistic(budget).await?;
+    if txn.get(&weight_key).await?.is_some() {
+      txn.delete(&weight_key)?;
+      txn.commit().await?;
+    } else {
+      txn.rollback().await?;
+    }
+    Ok(())
+  }
+
+  async fn purge_prefix(&self, prefix: &[u8], budget: TimeoutBudget) -> Result<()> {
+    const BATCH_ROWS: u32 = 256;
+    loop {
+      Self::check_budget(budget)?;
+      let ts = self.control.tso().await?;
+      let pair_li = self
+        .scan_range_at(scan_range_from(prefix, None), BATCH_ROWS, ts, budget)
+        .await?;
+      if pair_li.is_empty() {
+        return Ok(());
+      }
+      let full = pair_li.len() == BATCH_ROWS as usize;
+      let mut txn = self.begin_optimistic(budget).await?;
+      for (key, _) in &pair_li {
+        txn.delete(key)?;
+      }
+      txn.commit().await?;
+      if !full {
+        return Ok(());
+      }
+    }
   }
 }
 
@@ -193,6 +244,8 @@ impl<B: KvClient + Clone + 'static> UsageAdminSpi for TiKvAdminPlane<B> {
       revision: 0,
     };
     let mut sealed = false;
+    let mut rename_only = false;
+    let mut rename_closed = false;
     if let Some(raw) = &old_raw {
       let prior = decode_manifest(raw, month)?;
       if prior.source != source {
@@ -224,23 +277,16 @@ impl<B: KvClient + Clone + 'static> UsageAdminSpi for TiKvAdminPlane<B> {
             return Err(Error::Conflict("usage reading mismatch at same timestamp"));
           }
           if prior.name != db_name {
-            if prev.closes_month(month)? {
-              txn.rollback().await?;
-              return Ok(false);
-            }
-            let renamed = UsageManifest {
-              name: db_name.to_owned(),
-              usage: Some(total),
-              user_li: prior.user_li.clone(),
-              source: prior.source,
-              revision: prior.revision + 1,
-            };
-            let encoded = sonic_rs::to_vec(&renamed)?;
-            txn.put(&manifest_key, &encoded)?;
-            txn.commit().await?;
-            return Ok(true);
+            rename_only = true;
+            rename_closed = prev.closes_month(month)?;
           }
-          manifest = prior;
+          manifest = UsageManifest {
+            name: db_name.to_owned(),
+            usage: Some(total),
+            user_li: prior.user_li,
+            source: prior.source,
+            revision: prior.revision + 1,
+          };
           sealed = true;
         } else if total.cpu_us < prev.cpu_us || total.storage_byte_day < prev.storage_byte_day {
           txn.rollback().await?;
@@ -273,8 +319,14 @@ impl<B: KvClient + Clone + 'static> UsageAdminSpi for TiKvAdminPlane<B> {
       txn.put(key, &encoded)?;
     }
     if sealed {
-      txn.rollback().await?;
-      return Ok(false);
+      if !rename_only || rename_closed {
+        txn.rollback().await?;
+        return Ok(false);
+      }
+      let encoded = sonic_rs::to_vec(&manifest)?;
+      txn.put(&manifest_key, &encoded)?;
+      txn.commit().await?;
+      return Ok(true);
     }
     let encoded_manifest = sonic_rs::to_vec(&manifest)?;
     txn.put(&manifest_key, &encoded_manifest)?;
@@ -467,6 +519,12 @@ impl<B: KvClient + Clone + 'static> UsageAdminSpi for TiKvAdminPlane<B> {
       let target = identity.resolve_org(org_id)?;
       match (month, user_id) {
         (Some(m), Some(uid)) => usage_detail_prefix(target.get(), m, uid.get()),
+        (Some(m), None) => {
+          // Extend the org prefix with the month so the scan stays inside one period.
+          let mut out = usage_detail_org_prefix(target.get());
+          out.extend_from_slice(&m.to_be_bytes());
+          out
+        }
         _ => usage_detail_org_prefix(target.get()),
       }
     };
@@ -484,8 +542,10 @@ impl<B: KvClient + Clone + 'static> UsageAdminSpi for TiKvAdminPlane<B> {
       }
       let exhausted = pair_li.len() < chunk_limit as usize;
       let mut last_suffix = None;
+      let mut cand_li = Vec::with_capacity(pair_li.len());
       for (key, raw) in pair_li {
-        last_suffix = Some(key[prefix.len()..].to_vec());
+        let suffix = key[prefix.len()..].to_vec();
+        last_suffix = Some(suffix.clone());
         let part = parse_usage_detail_key(&key).ok_or(Error::Corrupt)?;
         let (row_org, row_month, row_user, field_raw) =
           (part.org_id, part.month, part.user_id, part.field);
@@ -505,16 +565,52 @@ impl<B: KvClient + Clone + 'static> UsageAdminSpi for TiKvAdminPlane<B> {
         }
         let detail: UsageDetail = sonic_rs::from_slice(&raw)?;
         detail.usage.check_month(row_month)?;
-        cursor_li.push(key[prefix.len()..].to_vec());
-        item_li.push(UsageDetailRow {
-          org_id: row_org,
-          month: row_month,
-          user_id: row_user,
+        let manifest_key = usage_manifest_key(row_org, row_month, field_raw);
+        cand_li.push((
+          suffix,
+          row_org,
+          row_month,
+          row_user,
           field,
           detail,
-        });
-        if item_li.len() > limit {
-          break;
+          manifest_key,
+        ));
+      }
+      let manifest_key_li: Vec<Vec<u8>> = cand_li
+        .iter()
+        .map(|cand| cand.6.clone())
+        .collect();
+      let manifest_raw_li = self.batch_get_at(manifest_key_li, ts, budget).await?;
+      for (cand, manifest_raw) in cand_li.into_iter().zip(manifest_raw_li) {
+        let (suffix, row_org, row_month, row_user, field, detail, _) = cand;
+        let manifest = manifest_raw
+          .map(|raw| decode_manifest(&raw, row_month))
+          .transpose()?;
+        match resolve_user(
+          manifest.as_ref().map(UsageManifest::view),
+          row_user,
+          Some(detail.view()),
+        ) {
+          View::Missing | View::Pending => continue,
+          View::Confirmed(watermark) => {
+            let mut aligned = detail;
+            aligned.usage.as_of_ms = watermark;
+            cursor_li.push(suffix);
+            item_li.push(UsageDetailRow {
+              org_id: row_org,
+              month: row_month,
+              user_id: row_user,
+              field,
+              detail: aligned,
+            });
+            if item_li.len() > limit {
+              break;
+            }
+          }
+          View::Conflict => {
+            return Err(Error::Conflict("user usage detail conflicts with manifest"));
+          }
+          View::Invalid => return Err(Error::Snapshot),
         }
       }
       if item_li.len() > limit || exhausted {

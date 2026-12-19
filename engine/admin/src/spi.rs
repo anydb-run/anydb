@@ -438,6 +438,9 @@ pub trait UsageAdminSpi {
   ) -> impl Future<Output = Result<Page<UsageManifestRow>>>;
 
   /// Scans published user usage details matching optional filters.
+  ///
+  /// Details whose manifest is missing, pending or omits the user are
+  /// filtered out; conflicting details fail with `Error::Conflict`.
   fn scan_usage_detail(
     &self,
     identity: &AdminIdentity,
@@ -484,6 +487,9 @@ pub trait BillAdminSpi {
   ) -> impl Future<Output = Result<bool>>;
 
   /// Reads and validates one bill against its referenced usage manifest.
+  ///
+  /// Returns `Error::Conflict` when the referenced manifest is missing,
+  /// unconfirmed or its version differs from the bill reference.
   fn get_bill(
     &self,
     identity: &AdminIdentity,
@@ -495,6 +501,9 @@ pub trait BillAdminSpi {
   ) -> impl Future<Output = Result<Option<Bill>>>;
 
   /// Scans and validates bill rows visible to `identity`.
+  ///
+  /// Every returned row is checked against its referenced manifest in the same
+  /// snapshot; missing or mismatched manifests fail with `Error::Conflict`.
   fn scan_bill_page(
     &self,
     identity: &AdminIdentity,

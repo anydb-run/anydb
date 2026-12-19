@@ -1,6 +1,6 @@
 //! Protocol-neutral control-plane data models and authorization identity.
 
-use core::{fmt, result};
+use core::{cmp::Ordering, fmt, result};
 use std::iter::repeat_n;
 
 use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, RoleScope, Tso, UserId};
@@ -549,7 +549,7 @@ impl UsageField {
 }
 
 /// Lossless non-negative fixed-point decimal rendered without exponent.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Decimal(String);
 
 impl Decimal {
@@ -610,6 +610,31 @@ impl Decimal {
 impl fmt::Display for Decimal {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.write_str(&self.0)
+  }
+}
+
+impl Decimal {
+  /// Compares two canonical fixed-point decimals by numeric value.
+  fn cmp_numeric(&self, other: &Self) -> Ordering {
+    let (a_int, a_frac) = self.0.split_once('.').unwrap_or((&self.0, ""));
+    let (b_int, b_frac) = other.0.split_once('.').unwrap_or((&other.0, ""));
+    a_int
+      .len()
+      .cmp(&b_int.len())
+      .then_with(|| a_int.as_bytes().cmp(b_int.as_bytes()))
+      .then_with(|| a_frac.as_bytes().cmp(b_frac.as_bytes()))
+  }
+}
+
+impl Ord for Decimal {
+  fn cmp(&self, other: &Self) -> Ordering {
+    self.cmp_numeric(other)
+  }
+}
+
+impl PartialOrd for Decimal {
+  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+    Some(Ord::cmp(self, other))
   }
 }
 

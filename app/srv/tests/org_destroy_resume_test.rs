@@ -10,7 +10,13 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{DatabaseId, EngineKind, OrgId, TimeoutBudget, Tso};
+use anydb_admin_core::{
+  AdminIdentity, FrozenAdminSpi as _, GroupAdminSpi as _, UserAdminSpi as _,
+};
+use anydb_base::{
+  DatabaseId, EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget, Tso,
+  cpu::ORG_WEIGHT_DEFAULT,
+};
 use anydb_kv::KvError;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_net::Shutdown;
@@ -443,13 +449,45 @@ fn pg_startup_resumes_pending_destroy_task_and_drops_databases() -> TestResult {
     let cfg = config::build_cfg(&matches, config::FileCfg::default())?;
     let (instance, cluster) = support::new_instance(cfg.engine.clone()).await?;
     let engine = instance.engine_handle();
-    let (_admin_org, _admin_db, _admin_role) = engine
+    let (admin_org, _admin_db, _admin_role) = engine
       .seed("org_admin", "admin_db", "admin", Default::default())
       .await?;
     let (victim, victim_db, _victim_role) = engine
       .seed("org_victim", "victim_db", "victim", Default::default())
       .await?;
     let budget = TimeoutBudget::empty();
+    let plane = engine.admin_plane();
+    let plat = AdminIdentity {
+      org_id: admin_org.org_id,
+      org_name: String::from("sys"),
+      role_id: RoleId::new(1),
+      role_name: String::from("root"),
+      user_id: None,
+      scope: RoleScope::ClusterSuperuser,
+      platform: true,
+    };
+    plane.set_group(&plat, 9001, 5_000, budget).await?;
+    assert!(
+      plane
+        .grant_org_group(&plat, victim.org_id, 9001, budget)
+        .await?
+    );
+    let (uid, _) = plane
+      .user_create(&plat, Some(victim.org_id), "victim_user", None, budget)
+      .await?;
+    assert!(
+      plane
+        .add_user_group(&plat, Some(victim.org_id), uid, 9001, budget)
+        .await?
+    );
+    assert!(
+      plane
+        .freeze_account(&plat, "victim_login", victim.org_id, budget)
+        .await?
+    );
+    plane
+      .set_org_weight(&plat, victim.org_id, 2_000, budget)
+      .await?;
     let store = engine.org_store()?;
     store.begin_org_destroy(victim.org_id, budget).await?;
     assert!(
@@ -497,6 +535,31 @@ fn pg_startup_resumes_pending_destroy_task_and_drops_databases() -> TestResult {
       "PG startup recovery must drop the victim databases"
     );
     assert!(store.pending_destroy_li(budget).await?.is_empty());
+    assert!(
+      plane
+        .list_org_group(&plat, Some(victim.org_id), budget)
+        .await?
+        .is_empty()
+    );
+    assert!(
+      plane
+        .list_user_group(&plat, Some(victim.org_id), None, budget)
+        .await?
+        .is_empty()
+    );
+    assert_eq!(
+      plane
+        .get_frozen_org(&plat, "victim_login", budget)
+        .await?,
+      None
+    );
+    assert_eq!(
+      plane
+        .effective_org_weight(victim.org_id, budget)
+        .await?
+        .get(),
+      ORG_WEIGHT_DEFAULT.get()
+    );
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
