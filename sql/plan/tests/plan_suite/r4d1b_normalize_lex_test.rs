@@ -49,10 +49,13 @@ fn type_modifier_integer_stays_literal() {
   assert_eq!(normalized.text, "SELECT BIT VARYING(8)");
   assert!(normalized.param_type_li.is_empty());
 
-  // Numeric literals remain in the statement text.
+  // A comparison numeric literal parameterizes while modifier literals stay.
   let normalized = normalize_sql("SELECT count(*), VARCHAR(64) FROM t WHERE id = 7");
-  assert_eq!(normalized.text, "SELECT count(*), VARCHAR(64) FROM t WHERE id = 7");
-  assert!(normalized.param_type_li.is_empty());
+  assert_eq!(
+    normalized.text,
+    "SELECT count(*), VARCHAR(64) FROM t WHERE id = $1"
+  );
+  assert_eq!(normalized.param_type_li, [SqlType::Int8]);
 }
 
 #[test]

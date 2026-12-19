@@ -2,23 +2,26 @@
 
 use anydb_base::SqlType;
 
-/// SQL text with string literals replaced by positional placeholders.
+/// SQL text with safe literals replaced by positional placeholders.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NormalizedSql {
-  /// Statement text with every extracted string literal replaced by `$n`.
+  /// Statement text with every extracted literal replaced by `$n`.
   pub text: String,
   /// Type of each extracted placeholder in placeholder order.
   pub param_type_li: Vec<SqlType>,
   /// Value text of each extracted literal in placeholder order.
   ///
-  /// Strings are unquoted and unescaped. A statement with existing
+  /// Strings are unquoted and unescaped; numbers keep their source spelling.
+  /// A statement with existing
   /// placeholders leaves this list empty.
   pub param_text_li: Vec<String>,
 }
 
-/// Replaces string literals with bind placeholders.
+/// Replaces string literals and safe comparison numbers with bind placeholders.
 ///
-/// Numeric literals stay in the SQL because replacing them changes inferred
+/// Only a numeric literal immediately following a comparison operator is
+/// parameterized, so equality and range filters share one cached plan. Other
+/// numeric literals stay in the SQL because replacing them changes inferred
 /// operand types (`smallint + 1` would become `smallint + $1`) and hides
 /// constant limits from pushdown planning. A statement that already carries
 /// `$n` placeholders is returned unchanged, so a prepared statement never
@@ -28,6 +31,7 @@ pub fn normalize_sql(sql: &str) -> NormalizedSql {
   let mut out = String::with_capacity(sql.len());
   let mut param_type_li = Vec::new();
   let mut param_text_li = Vec::new();
+  let mut prev_significant = None;
   let mut i = 0usize;
   while i < bytes.len() {
     let byte = bytes[i];
@@ -55,12 +59,14 @@ pub fn normalize_sql(sql: &str) -> NormalizedSql {
       push_param_number(&mut out, param_type_li.len() + 1);
       param_type_li.push(SqlType::Text);
       param_text_li.push(decode_string_literal(sql, bytes, i, end, false));
+      prev_significant = Some(b'\'');
       i = end;
       continue;
     }
     if byte == b'"' {
       let end = scan_quoted(bytes, i, b'"');
       out.push_str(&sql[i..end]);
+      prev_significant = Some(b'"');
       i = end;
       continue;
     }
@@ -97,16 +103,37 @@ pub fn normalize_sql(sql: &str) -> NormalizedSql {
         push_param_number(&mut out, param_type_li.len() + 1);
         param_type_li.push(SqlType::Text);
         param_text_li.push(decode_string_literal(sql, bytes, i, end, escape_prefix));
+        prev_significant = Some(b'\'');
         i = end;
         continue;
       }
       out.push_str(token);
+      prev_significant = token.as_bytes().last().copied();
+      continue;
+    }
+    if byte.is_ascii_digit() {
+      let (ty, end) = scan_number(bytes, i);
+      let comparison_operand =
+        prev_significant.is_some_and(|last| matches!(last, b'=' | b'<' | b'>' | b'!'));
+      if comparison_operand {
+        out.push('$');
+        push_param_number(&mut out, param_type_li.len() + 1);
+        param_type_li.push(ty);
+        param_text_li.push(sql[i..end].to_owned());
+      } else {
+        out.push_str(&sql[i..end]);
+      }
+      prev_significant = Some(b'0');
+      i = end;
       continue;
     }
     let mut chars = sql[i..].chars();
     match chars.next() {
       Some(ch) => {
         out.push(ch);
+        if !ch.is_whitespace() {
+          prev_significant = Some(ch as u8);
+        }
         i += ch.len_utf8();
       }
       None => break,
@@ -179,6 +206,45 @@ fn is_ident_start(byte: u8) -> bool {
 /// Whether `byte` can continue an unquoted identifier.
 fn is_ident_body(byte: u8) -> bool {
   byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
+}
+
+/// Scans a numeric literal and infers its bind type.
+fn scan_number(bytes: &[u8], start: usize) -> (SqlType, usize) {
+  let mut i = start;
+  let mut float = false;
+  while let Some(byte) = bytes.get(i) {
+    match byte {
+      b'0'..=b'9' => i += 1,
+      b'.' if bytes.get(i + 1).is_some_and(u8::is_ascii_digit) => {
+        float = true;
+        i += 1;
+      }
+      b'e' | b'E' => {
+        let mut next = i + 1;
+        if bytes
+          .get(next)
+          .is_some_and(|byte| matches!(byte, b'+' | b'-'))
+        {
+          next += 1;
+        }
+        if bytes.get(next).is_some_and(u8::is_ascii_digit) {
+          float = true;
+          i = next;
+        } else {
+          break;
+        }
+      }
+      _ => break,
+    }
+  }
+  (
+    if float {
+      SqlType::Float8
+    } else {
+      SqlType::Int8
+    },
+    i,
+  )
 }
 
 /// Scans a single-quoted string, honouring doubled quotes and `E''` escapes.
