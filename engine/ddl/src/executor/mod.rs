@@ -88,6 +88,9 @@ pub struct DdlExecutor<B: KvClient> {
   backfill_concurrency: usize,
   /// In-memory byte budget of one local index backfill sort run.
   backfill_sort_byte: usize,
+  /// Node that owns this executor; its own schema changes are already applied
+  /// locally and must not stall its own convergence barrier.
+  local_node_id: Option<u64>,
 }
 
 impl<B: KvClient> DdlExecutor<B> {
@@ -116,6 +119,7 @@ impl<B: KvClient> DdlExecutor<B> {
       node_watch_li: RefCell::new(BTreeMap::new()),
       backfill_concurrency: DEFAULT_BACKFILL_CONCURRENCY,
       backfill_sort_byte: DEFAULT_BACKFILL_SORT_BYTE,
+      local_node_id: None,
     })
   }
 
@@ -193,6 +197,13 @@ impl<B: KvClient> DdlExecutor<B> {
   #[inline]
   pub fn sys_backend(&self) -> &B {
     &self.sys_backend
+  }
+
+  /// Records the node that owns this executor so convergence barriers skip
+  /// its own lease: a node has already applied the schema change it committed.
+  pub fn with_local_node_id(mut self, node_id: u64) -> Self {
+    self.local_node_id = Some(node_id);
+    self
   }
 
   /// Shared DDL shard count.

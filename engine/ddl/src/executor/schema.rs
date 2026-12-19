@@ -129,6 +129,9 @@ impl<B: KvClient> DdlExecutor<B> {
           continue;
         }
         live_id_li.insert(lease.node_id.get());
+        if self.local_node_id == Some(lease.node_id.get()) {
+          continue;
+        }
         let state = self.observe_node_lease(&lease, ts)?;
         let applied = state
           .lease
