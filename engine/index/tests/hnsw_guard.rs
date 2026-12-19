@@ -6,8 +6,8 @@ use std::error;
 use anydb_base::{IndexId, TimeoutBudget};
 use anydb_catalog::commit_mutation_li;
 use anydb_index::{
-  Error, Handle, KvHnsw, KvHnswIndex, REVERSE_TAG, VectorMetric, encode_adjacency, encode_vector,
-  hnsw_node_id,
+  Error, HANDLE_TAG, Handle, KvHnsw, KvHnswIndex, REVERSE_TAG, VectorMetric, encode_adjacency,
+  encode_vector, hnsw_node_id,
 };
 use anydb_kv::{KeyspaceCodec, MutationEntry};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
@@ -21,6 +21,44 @@ fn spec(index_id: u64) -> KvHnsw {
     index_id: IndexId::new(index_id),
     scope_id: None,
   }
+}
+
+/// Persists one mapping pair as an earlier writer would have left it.
+async fn seed_mapping(
+  index: &KvHnswIndex<MockTiKvClient>,
+  node: u64,
+  handle: &Handle,
+  budget: TimeoutBudget,
+) -> Result<(), Error> {
+  let spec = index.spec();
+  let raw = handle.encode_handle();
+  let space = match handle {
+    Handle::Int(_) => 0_u8,
+    Handle::Common(_) => 1_u8,
+  };
+  let mut handle_key = spec.base_prefix()?;
+  handle_key.push(HANDLE_TAG);
+  handle_key.extend_from_slice(&KvHnsw::scatter(node).to_be_bytes());
+  let mut reverse_key = spec.base_prefix()?;
+  reverse_key.push(REVERSE_TAG);
+  reverse_key.push(space);
+  reverse_key.extend_from_slice(&raw);
+  let mut value = vec![space];
+  value.extend_from_slice(&raw);
+  let primary = handle_key.clone();
+  let kv = index.backend().clone();
+  commit_mutation_li(
+    &kv,
+    vec![
+      MutationEntry::put(&handle_key, &value),
+      MutationEntry::put(&reverse_key, &node.to_be_bytes()),
+    ],
+    &primary,
+    budget,
+    "test",
+  )
+  .await?;
+  Ok(())
 }
 
 /// Candidate count of the retired bounded probe, for collision testing.
@@ -94,7 +132,7 @@ fn common_handle_binding_never_steals_another_row_node() -> TestResult {
     // Pin handle A on the hash hint handle B would derive, which is exactly the
     // collision a bare 64-bit hash produces for two real rows.
     let hint_b = hnsw_node_id(&handle_b);
-    index.put_handle(hint_b, &handle_a, budget).await?;
+    seed_mapping(&index, hint_b, &handle_a, budget).await?;
 
     let node_b = index.bind_node(&handle_b, budget).await?;
     assert_ne!(node_b, hint_b, "the colliding hint was reused");
@@ -115,11 +153,6 @@ fn common_handle_binding_never_steals_another_row_node() -> TestResult {
     // An integer handle keeps its primary-key bit pattern.
     assert_eq!(index.bind_node(&Handle::Int(42), budget).await?, 42);
 
-    let err = index
-      .put_handle(node_b, &handle_a, budget)
-      .await
-      .expect_err("a mapping write must not steal another handle's node");
-    assert!(matches!(err, Error::NodeCollision));
     Ok::<(), Error>(())
   })?;
   Ok(())
@@ -162,12 +195,6 @@ fn integer_and_common_handle_space_never_alias_one_node() -> TestResult {
       index.handle_of_node(common_node, budget).await?,
       Some(int_handle.encode_handle())
     );
-    // The two rows share bytes but not nodes; stealing either is refused.
-    let err = index
-      .put_handle(7, &common_handle, budget)
-      .await
-      .expect_err("a common handle must not claim an integer node");
-    assert!(matches!(err, Error::NodeCollision));
     Ok::<(), Error>(())
   })?;
   Ok(())
@@ -186,9 +213,7 @@ fn common_binding_skips_a_node_claimed_by_an_integer_handle() -> TestResult {
     let occupied = hnsw_node_id(&handle);
     // An integer handle owns its primary-key bit pattern forever, so the common
     // handle must receive a different monotonic node.
-    index
-      .put_handle(occupied, &Handle::Int(occupied as i64), budget)
-      .await?;
+    seed_mapping(&index, occupied, &Handle::Int(occupied as i64), budget).await?;
     let node = index.bind_node(&handle, budget).await?;
     assert_ne!(node, occupied);
     index.put_node(node, &[0.0, 0.0], &[], budget).await?;
@@ -210,9 +235,7 @@ fn occupied_retired_probe_candidates_do_not_exhaust_monotonic_binding() -> TestR
     let handle = Handle::Common(vec![0x80, 0, 0, 0, 0, 0, 0, 11]);
     for salt in 0..RETIRED_PROBE_MAX {
       let node = retired_probe_node_id(&handle, salt);
-      index
-        .put_handle(node, &Handle::Int(node as i64), budget)
-        .await?;
+      seed_mapping(&index, node, &Handle::Int(node as i64), budget).await?;
     }
     let node = index.bind_node(&handle, budget).await?;
     assert!(
@@ -239,7 +262,7 @@ fn bind_repairs_a_half_written_pair_and_rejects_a_foreign_forward_row() -> TestR
     let handle_a = Handle::Common(vec![0x80, 0, 0, 0, 0, 0, 0, 0x21]);
     let handle_b = Handle::Common(vec![0x80, 0, 0, 0, 0, 0, 0, 0x22]);
     let handle_c = Handle::Common(vec![0x80, 0, 0, 0, 0, 0, 0, 0x23]);
-    index.put_handle(7, &handle_a, budget).await?;
+    seed_mapping(&index, 7, &handle_a, budget).await?;
 
     // A reverse row that names node 7 while node 7 already belongs to handle A
     // is a genuine conflict and must not be overwritten.

@@ -18,16 +18,16 @@
 //! common handle uses the same comparable `i64` form as an integer handle, so
 //! the space byte is what keeps their identities apart.
 
-use std::{cell::RefCell, time::Instant};
+use std::time::Instant;
 
 use anydb_base::{Error as AnydbBaseError, TimeoutBudget, cas_backoff_wait};
 use anydb_catalog::{autoid_key, commit_mutation_li_at, is_cas_conflict};
-use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode, TiKvTxn};
+use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt};
 
-use super::{KvHnswIndex, REQUEST_SOURCE, ReadCtx};
+use super::{KvHnswIndex, REQUEST_SOURCE};
 use crate::{
   error::{Error, Result},
   key::Handle,
@@ -79,29 +79,6 @@ pub(super) fn space_of(handle: &Handle) -> HandleSpace {
   }
 }
 
-/// Identity of one index namespace for process-local pending bindings.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct PendingScope {
-  cluster_id: u64,
-  keyspace_id: u32,
-  prefix: Vec<u8>,
-}
-
-/// Process-local key of one handle awaiting its atomic vector write.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct PendingHandleKey {
-  scope: PendingScope,
-  space: u8,
-  raw: Vec<u8>,
-}
-
-/// Process-local key of one node awaiting its atomic mapping write.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct PendingNodeKey {
-  scope: PendingScope,
-  node: u64,
-}
-
 /// One node mapping staged for a write: `(node, space, raw handle bytes)`.
 type MappingPair = (u64, HandleSpace, Vec<u8>);
 
@@ -111,17 +88,73 @@ type SeenNodeMap<'a> = HashMap<u64, (HandleSpace, &'a [u8])>;
 /// Reverse mapping rows already seen while staging one batch.
 type SeenHandleMap<'a> = HashMap<(u8, &'a [u8]), u64>;
 
-/// Pending handle bindings of one thread.
+/// Handle bindings staged by [`KvHnswIndex::bind_node`] for the next write.
+///
+/// The table lives on the index rather than in thread-local storage, and every
+/// committed vector write clears its own nodes, so a dropped index releases
+/// every uncommitted binding and no binding can outlive its index.
 #[derive(Default)]
-struct PendingTable {
-  by_handle: HashMap<PendingHandleKey, u64>,
-  by_node: HashMap<PendingNodeKey, (HandleSpace, Vec<u8>)>,
+pub(super) struct PendingBind {
+  by_handle: HashMap<(u8, Vec<u8>), u64>,
+  by_node: HashMap<u64, (HandleSpace, Vec<u8>)>,
 }
 
-thread_local! {
-  /// Bindings staged by [`KvHnswIndex::bind_node`] and not yet committed with a
-  /// vector write. A binding is never persisted on its own.
-  static PENDING_BIND: RefCell<PendingTable> = RefCell::new(PendingTable::default());
+impl PendingBind {
+  /// Records one binding, removing any stale reverse entry it replaces.
+  fn insert(&mut self, node: u64, space: HandleSpace, raw: Vec<u8>) {
+    let handle_key = (space.code(), raw.clone());
+    if let Some(old_node) = self.by_handle.insert(handle_key.clone(), node)
+      && old_node != node
+      && self
+        .by_node
+        .get(&old_node)
+        .is_some_and(|(old_space, old_raw)| old_space.code() == handle_key.0 && old_raw == &raw)
+    {
+      self.by_node.remove(&old_node);
+    }
+    if let Some((old_space, old_raw)) = self.by_node.insert(node, (space, raw))
+      && (old_space != space || old_raw != handle_key.1)
+    {
+      let old_key = (old_space.code(), old_raw);
+      if self.by_handle.get(&old_key) == Some(&node) {
+        self.by_handle.remove(&old_key);
+      }
+    }
+  }
+
+  /// Pending node of one handle, when this index has bound it but not written.
+  fn node_of_handle(&self, space: HandleSpace, raw: &[u8]) -> Option<u64> {
+    self.by_handle.get(&(space.code(), raw.to_vec())).copied()
+  }
+
+  /// Pending bindings for a batch of nodes.
+  fn handle_li(&self, node_li: &[u64]) -> Vec<MappingPair> {
+    node_li
+      .iter()
+      .filter_map(|&node| {
+        self
+          .by_node
+          .get(&node)
+          .map(|(space, raw)| (node, *space, raw.clone()))
+      })
+      .collect()
+  }
+
+  /// Whether one node already has an in-flight binding.
+  fn node_exists(&self, node: u64) -> bool {
+    self.by_node.contains_key(&node)
+  }
+
+  /// Drops the bindings whose nodes were committed by this writer.
+  fn clear_node_li(&mut self, node_li: &[u64]) {
+    for &node in node_li {
+      if let Some((space, raw)) = self.by_node.remove(&node)
+        && self.by_handle.get(&(space.code(), raw.clone())) == Some(&node)
+      {
+        self.by_handle.remove(&(space.code(), raw));
+      }
+    }
+  }
 }
 
 impl<B: KvClient> KvHnswIndex<B> {
@@ -141,17 +174,17 @@ impl<B: KvClient> KvHnswIndex<B> {
     let space = space_of(handle);
     if let Some(node) = self.node_of_handle(handle, budget).await? {
       let node = self.confirm_binding(node, handle, &raw, budget).await?;
-      self.pending_bind(node, space, raw);
+      self.pending_bind.insert(node, space, raw);
       return Ok(node);
     }
-    if let Some(node) = self.pending_node_of_handle(space, &raw) {
+    if let Some(node) = self.pending_bind.node_of_handle(space, &raw) {
       return Ok(node);
     }
     let node = match handle {
       Handle::Int(value) => *value as u64,
       Handle::Common(_) => self.alloc_common_node(space, &raw, budget).await?,
     };
-    self.pending_bind(node, space, raw);
+    self.pending_bind.insert(node, space, raw);
     Ok(node)
   }
 
@@ -190,7 +223,7 @@ impl<B: KvClient> KvHnswIndex<B> {
   ) -> Result<u64> {
     loop {
       let candidate = self.alloc_node_seq(budget).await?;
-      if self.pending_node_exists(candidate) {
+      if self.pending_bind.node_exists(candidate) {
         continue;
       }
       let ts = self.backend.tso().await?;
@@ -248,34 +281,6 @@ impl<B: KvClient> KvHnswIndex<B> {
     Err(Error::Kv(KvError::Conflict))
   }
 
-  /// Persists the node-to-handle and handle-to-node mapping pair.
-  ///
-  /// A node that already names another handle, and a handle that already names
-  /// another node, are both rejected: silently rewriting either row would let
-  /// one row's inserts overwrite or delete another row's graph node.
-  pub async fn put_handle(
-    &mut self,
-    node: u64,
-    handle: &Handle,
-    budget: TimeoutBudget,
-  ) -> Result<()> {
-    let raw = handle.encode_handle();
-    if raw.is_empty() {
-      return Err(Error::InvalidSpec("empty handle mapping"));
-    }
-    let ts = self.backend.tso().await?;
-    let mut mutation_li = Vec::with_capacity(2);
-    let pair_li = [(node, space_of(handle), raw)];
-    self
-      .stage_mapping_li(&pair_li, ts, budget, &mut mutation_li)
-      .await?;
-    let handle_key = self.handle_key(node);
-    self
-      .commit_at(mutation_li, &handle_key, ReadCtx::read(ts, budget))
-      .await?;
-    Ok(())
-  }
-
   /// Stages both mapping rows of every pending node into a vector write.
   ///
   /// The rows are validated at the same snapshot timestamp as the rest of the
@@ -288,43 +293,10 @@ impl<B: KvClient> KvHnswIndex<B> {
     budget: TimeoutBudget,
     mutation_li: &mut Vec<MutationEntry>,
   ) -> Result<()> {
-    let pair_li = self.pending_handle_li(node_li);
+    let pair_li = self.pending_bind.handle_li(node_li);
     self
       .stage_mapping_li(&pair_li, ts, budget, mutation_li)
       .await
-  }
-
-  /// Stages pending mapping writes inside a caller-owned transaction.
-  pub(super) async fn stage_pending_mapping_in_txn<C: KvClient + Clone + 'static>(
-    &self,
-    txn: &mut TiKvTxn<C>,
-    node: u64,
-  ) -> Result<()> {
-    let Some((space, raw)) = self.pending_handle_of_node(node) else {
-      return Ok(());
-    };
-    let handle_key = self.handle_key(node);
-    let reverse_key = self.reverse_key_raw(space, &raw);
-    let forward = match txn.get(&handle_key).await? {
-      Some(stored) => Some(decode_forward(&stored)?),
-      None => None,
-    };
-    if forward
-      .as_ref()
-      .is_some_and(|(existing_space, existing)| *existing_space != space || existing != &raw)
-    {
-      return Err(Error::NodeCollision);
-    }
-    let reverse = decode_node(txn.get(&reverse_key).await?)?;
-    if reverse.is_some_and(|existing| existing != node) {
-      return Err(Error::NodeCollision);
-    }
-    let mut forward_value = Vec::with_capacity(1 + raw.len());
-    forward_value.push(space.code());
-    forward_value.extend_from_slice(&raw);
-    txn.put(&handle_key, &forward_value)?;
-    txn.put(&reverse_key, &node.to_be_bytes())?;
-    Ok(())
   }
 
   /// Stages mapping mutations for explicit `(node, space, raw)` pairs.
@@ -470,123 +442,8 @@ impl<B: KvClient> KvHnswIndex<B> {
   }
 
   /// Clears pending bindings whose nodes were committed by this writer.
-  pub(super) fn clear_pending_node_li(&self, node_li: &[u64]) {
-    let scope = self.pending_scope();
-    PENDING_BIND.with(|cell| {
-      let mut table = cell.borrow_mut();
-      for &node in node_li {
-        let node_key = PendingNodeKey {
-          scope: scope.clone(),
-          node,
-        };
-        if let Some((space, raw)) = table.by_node.remove(&node_key) {
-          let handle_key = PendingHandleKey {
-            scope: scope.clone(),
-            space: space.code(),
-            raw,
-          };
-          if table.by_handle.get(&handle_key) == Some(&node) {
-            table.by_handle.remove(&handle_key);
-          }
-        }
-      }
-    });
-  }
-
-  /// Scope identity shared by every pending entry of this index.
-  fn pending_scope(&self) -> PendingScope {
-    PendingScope {
-      cluster_id: self.backend.cluster_id(),
-      keyspace_id: self.backend.keyspace().id().get(),
-      prefix: self.prefix.clone(),
-    }
-  }
-
-  /// Records one pending handle binding on this thread.
-  fn pending_bind(&self, node: u64, space: HandleSpace, raw: Vec<u8>) {
-    let scope = self.pending_scope();
-    let handle_key = PendingHandleKey {
-      scope: scope.clone(),
-      space: space.code(),
-      raw: raw.clone(),
-    };
-    let node_key = PendingNodeKey { scope, node };
-    PENDING_BIND.with(|cell| {
-      let mut table = cell.borrow_mut();
-      if let Some(old_node) = table.by_handle.insert(handle_key.clone(), node)
-        && old_node != node
-      {
-        let old_key = PendingNodeKey {
-          scope: handle_key.scope.clone(),
-          node: old_node,
-        };
-        if table
-          .by_node
-          .get(&old_key)
-          .is_some_and(|(s, r)| s.code() == handle_key.space && r == &handle_key.raw)
-        {
-          table.by_node.remove(&old_key);
-        }
-      }
-      if let Some((old_space, old_raw)) = table.by_node.insert(node_key, (space, raw))
-        && (old_space != space || old_raw != handle_key.raw)
-      {
-        let old_key = PendingHandleKey {
-          scope: handle_key.scope.clone(),
-          space: old_space.code(),
-          raw: old_raw,
-        };
-        if table.by_handle.get(&old_key) == Some(&node) {
-          table.by_handle.remove(&old_key);
-        }
-      }
-    });
-  }
-
-  /// Pending node of one handle, when this thread has bound it but not written.
-  fn pending_node_of_handle(&self, space: HandleSpace, raw: &[u8]) -> Option<u64> {
-    let scope = self.pending_scope();
-    let key = PendingHandleKey {
-      scope,
-      space: space.code(),
-      raw: raw.to_vec(),
-    };
-    PENDING_BIND.with(|cell| cell.borrow().by_handle.get(&key).copied())
-  }
-
-  /// Pending `(space, handle)` of one node.
-  fn pending_handle_of_node(&self, node: u64) -> Option<(HandleSpace, Vec<u8>)> {
-    let scope = self.pending_scope();
-    let key = PendingNodeKey { scope, node };
-    PENDING_BIND.with(|cell| cell.borrow().by_node.get(&key).cloned())
-  }
-
-  /// Pending bindings for a batch of nodes.
-  fn pending_handle_li(&self, node_li: &[u64]) -> Vec<MappingPair> {
-    let scope = self.pending_scope();
-    PENDING_BIND.with(|cell| {
-      let table = cell.borrow();
-      node_li
-        .iter()
-        .filter_map(|&node| {
-          let key = PendingNodeKey {
-            scope: scope.clone(),
-            node,
-          };
-          table
-            .by_node
-            .get(&key)
-            .map(|(space, raw)| (node, *space, raw.clone()))
-        })
-        .collect()
-    })
-  }
-
-  /// Whether one node already has an in-flight binding on this thread.
-  fn pending_node_exists(&self, node: u64) -> bool {
-    let scope = self.pending_scope();
-    let key = PendingNodeKey { scope, node };
-    PENDING_BIND.with(|cell| cell.borrow().by_node.contains_key(&key))
+  pub(super) fn clear_pending_node_li(&mut self, node_li: &[u64]) {
+    self.pending_bind.clear_node_li(node_li);
   }
 }
 

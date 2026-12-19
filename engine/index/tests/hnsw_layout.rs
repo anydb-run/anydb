@@ -3,9 +3,12 @@
 use std::error;
 
 use anydb_base::{IndexId, TimeoutBudget, biject64, unbiject64};
+use anydb_catalog::commit_mutation_li;
 use anydb_index::{
-  Error, Handle, KvHnsw, KvHnswIndex, VectorMetric, decode_adjacency, encode_adjacency,
+  Error, HANDLE_TAG, Handle, KvHnsw, KvHnswIndex, REVERSE_TAG, VectorMetric, decode_adjacency,
+  encode_adjacency,
 };
+use anydb_kv::MutationEntry;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use hio::MockRuntime;
 use ihash::HashSet;
@@ -18,6 +21,44 @@ fn spec(index_id: u64) -> KvHnsw {
     index_id: IndexId::new(index_id),
     scope_id: None,
   }
+}
+
+/// Persists one mapping pair as an earlier writer would have left it.
+async fn seed_mapping(
+  index: &KvHnswIndex<MockTiKvClient>,
+  node: u64,
+  handle: &Handle,
+  budget: TimeoutBudget,
+) -> Result<(), Error> {
+  let spec = index.spec();
+  let raw = handle.encode_handle();
+  let space = match handle {
+    Handle::Int(_) => 0_u8,
+    Handle::Common(_) => 1_u8,
+  };
+  let mut handle_key = spec.base_prefix()?;
+  handle_key.push(HANDLE_TAG);
+  handle_key.extend_from_slice(&KvHnsw::scatter(node).to_be_bytes());
+  let mut reverse_key = spec.base_prefix()?;
+  reverse_key.push(REVERSE_TAG);
+  reverse_key.push(space);
+  reverse_key.extend_from_slice(&raw);
+  let mut value = vec![space];
+  value.extend_from_slice(&raw);
+  let primary = handle_key.clone();
+  let kv = index.backend().clone();
+  commit_mutation_li(
+    &kv,
+    vec![
+      MutationEntry::put(&handle_key, &value),
+      MutationEntry::put(&reverse_key, &node.to_be_bytes()),
+    ],
+    &primary,
+    budget,
+    "test",
+  )
+  .await?;
+  Ok(())
 }
 
 #[test]
@@ -118,7 +159,7 @@ fn handle_mapping_round_trips_both_ways() -> TestResult {
     let mut index = KvHnswIndex::new(kv, spec(102), VectorMetric::L2, 8)?;
     let budget = TimeoutBudget::empty();
     let handle = Handle::Common(vec![0x80_u8, 0x00, 0x01, 0x2A]);
-    index.put_handle(7, &handle, budget).await?;
+    seed_mapping(&index, 7, &handle, budget).await?;
     assert_eq!(
       index.handle_of_node(7, budget).await?,
       Some(handle.encode_handle())

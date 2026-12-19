@@ -8,8 +8,8 @@ use anydb_index::{
   DEFAULT_HNSW_M, DEFAULT_HNSW_MAX_LEVEL, Error, KvHnsw, KvHnswIndex, NodeWrite, VectorMetric,
   decode_adjacency, decode_vector, encode_adjacency, encode_vector,
 };
-use anydb_kv::{KeyspaceCodec, KvError, MutationEntry, TxnCfg};
-use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
+use anydb_kv::{KeyspaceCodec, KvError, MutationEntry};
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -512,7 +512,7 @@ fn injectable_prefix_isolates_row_and_applies_build_params() -> TestResult {
 }
 
 #[test]
-fn tombstone_cleanup_removes_dangling_back_edge() -> TestResult {
+fn tombstone_cleanup_hides_removed_node_without_full_level_scan() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -540,21 +540,28 @@ fn tombstone_cleanup_removes_dangling_back_edge() -> TestResult {
     index
       .mark_tombstone(removed, TimeoutBudget::empty())
       .await?;
+    let scan_before = cluster.scan_limit_li().len();
     index.flush_delta(16, TimeoutBudget::empty()).await?;
+    let scan_li = cluster.scan_limit_li()[scan_before..].to_vec();
+    assert!(
+      scan_li.iter().all(|&limit| limit <= 16),
+      "cleanup scanned beyond its delta batch: {scan_li:?}"
+    );
     let ts = cluster.tso_one();
-    for node in [0_u64, 2, 3] {
-      for level in 0..=4 {
-        let key = spec.adjacency_key(level, node)?;
-        let Some(raw) = cluster.get_value(&codec.pack_key(&key), ts) else {
-          continue;
-        };
-        let neighbor_li = decode_adjacency(&raw)?;
-        assert!(
-          !neighbor_li.contains(&removed),
-          "dangling back-edge in node {node} level {level}: {neighbor_li:?}"
-        );
-      }
-    }
+    assert!(
+      cluster
+        .get_value(&codec.pack_key(&spec.adjacency_key(0, removed)?), ts)
+        .is_none(),
+      "the removed node kept its adjacency row"
+    );
+    let found = index
+      .search(&[removed as f32, 0.0], 4, 8, TimeoutBudget::empty())
+      .await?;
+    assert!(
+      !found.iter().any(|(id, _)| *id == removed),
+      "the removed node stayed visible"
+    );
+    assert!(found.iter().any(|(id, _)| *id != removed));
     Ok::<(), Error>(())
   })?;
   Ok(())
@@ -614,7 +621,7 @@ fn cached_rows_observe_a_cross_instance_tombstone() -> TestResult {
 }
 
 #[test]
-fn uncommitted_tombstone_is_invisible_and_leaves_the_queue_unchanged() -> TestResult {
+fn tombstone_is_invisible_and_queued_until_flush() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -643,38 +650,16 @@ fn uncommitted_tombstone_is_invisible_and_leaves_the_queue_unchanged() -> TestRe
       .await?;
     assert!(found.iter().any(|(id, _)| *id == 1));
 
-    let mut txn = begin_mock(
-      cluster.clone(),
-      codec.clone(),
-      TxnCfg::default(),
-      TimeoutBudget::empty(),
-    )
-    .await?;
-    index.mark_tombstone_in_txn(&mut txn, 1)?;
-    // The caller may still roll back, so the local queue view must not move.
-    assert_eq!(index.delta_len(), 0);
-    txn.rollback().await?;
-    let found = index
-      .search(&[0.0, 0.0], 3, 8, TimeoutBudget::empty())
-      .await?;
-    assert!(found.iter().any(|(id, _)| *id == 1));
-
-    let mut txn = begin_mock(
-      cluster.clone(),
-      codec.clone(),
-      TxnCfg::default(),
-      TimeoutBudget::empty(),
-    )
-    .await?;
-    index.mark_tombstone_in_txn(&mut txn, 1)?;
-    txn.commit().await?;
+    index.mark_tombstone(1, TimeoutBudget::empty()).await?;
+    assert_eq!(index.delta_len(), 1);
     let found = index
       .search(&[0.0, 0.0], 3, 8, TimeoutBudget::empty())
       .await?;
     assert!(
       !found.iter().any(|(id, _)| *id == 1),
-      "a committed in-txn tombstone stayed hidden behind the vector cache"
+      "a tombstoned node stayed visible behind the vector cache"
     );
+    assert_eq!(index.flush_delta(16, TimeoutBudget::empty()).await?, 1);
     assert_eq!(index.delta_len(), 0);
     Ok::<(), Error>(())
   })?;

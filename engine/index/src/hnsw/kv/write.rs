@@ -4,7 +4,7 @@ use std::{rc::Rc, time::Instant};
 
 use anydb_base::TimeoutBudget;
 use anydb_catalog::is_cas_conflict;
-use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, TiKvTxn};
+use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
@@ -19,8 +19,8 @@ use crate::{
   error::{Error, Result},
   hnsw::{
     codec::{
-      ADJACENCY_TAG, HnswConfig, HnswState, KvHnsw, MARKER_VALUE, decode_node_row,
-      encode_adjacency, encode_vector,
+      HnswConfig, HnswState, KvHnsw, MARKER_VALUE, decode_node_row, encode_adjacency,
+      encode_vector,
     },
     graph::{degree_of, level_of},
     metric::{ord_distance, validate_vector},
@@ -72,19 +72,6 @@ impl<B: KvClient> KvHnswIndex<B> {
       .commit_fresh(vec![MutationEntry::put(&key, &MARKER_VALUE)], &key, budget)
       .await?;
     self.pending.insert(node);
-    Ok(())
-  }
-
-  /// Queues one node inside a caller-owned transaction.
-  ///
-  /// The local queue view is not touched before the caller commits: a rolled
-  /// back transaction must not leave a permanent phantom entry behind.
-  pub fn enqueue_in_txn<C: KvClient + Clone + 'static>(
-    &mut self,
-    txn: &mut TiKvTxn<C>,
-    node: u64,
-  ) -> Result<()> {
-    txn.put(&self.delta_key(node), &MARKER_VALUE)?;
     Ok(())
   }
 
@@ -355,80 +342,6 @@ impl<B: KvClient> KvHnswIndex<B> {
     Ok((config_row.is_none(), config))
   }
 
-  /// Persists one vector and its per-level adjacency inside a caller transaction.
-  ///
-  /// A rewrite keeps every persisted level of an existing node and refreshes
-  /// its quantized payload instead of overwriting only level 0.
-  pub async fn put_node_in_txn<C: KvClient + Clone + 'static>(
-    &mut self,
-    txn: &mut TiKvTxn<C>,
-    node: u64,
-    vector: &[f32],
-    neighbor_li: &[u64],
-    budget: TimeoutBudget,
-  ) -> Result<()> {
-    validate_vector(vector)?;
-    txn.set_budget(budget);
-    let config_key = self.meta_key();
-    let config_row = match txn.get(&config_key).await? {
-      Some(raw) => Some(HnswConfig::decode(&raw)?),
-      None => None,
-    };
-    let config = match config_row {
-      Some(config) => {
-        if config.metric != self.metric {
-          return Err(Error::InvalidSpec(
-            "persisted hnsw metric differs from this index",
-          ));
-        }
-        self.config.set(Some(config));
-        config
-      }
-      None => self.config_of(vector.len()),
-    };
-    if config.dim != vector.len() {
-      return Err(Error::InvalidVector);
-    }
-    // Preserve every persisted level of an existing node so a rewrite cannot
-    // strip the upper-layer rows that keep the graph connected above level 0.
-    let level = level_of(node, config.m, config.max_level);
-    let level0_key = self.adjacency_key(0, node);
-    let mut level0_neighbor_li = if neighbor_li.is_empty() {
-      match txn.get(&level0_key).await? {
-        Some(raw) => decode_node_row(&raw)?.neighbor_li,
-        None => Vec::new(),
-      }
-    } else {
-      neighbor_li.to_vec()
-    };
-    level0_neighbor_li.sort_unstable();
-    level0_neighbor_li.dedup();
-    let mut adj_li: Vec<(u8, Vec<u64>)> = Vec::with_capacity(level + 1);
-    adj_li.push((0, level0_neighbor_li));
-    for layer in 1..=level {
-      let layer_u8 = u8::try_from(layer).map_err(|_| Error::IdOverflow)?;
-      let key = self.adjacency_key(layer_u8, node);
-      let Some(raw) = txn.get(&key).await? else {
-        continue;
-      };
-      adj_li.push((layer_u8, decode_node_row(&raw)?.neighbor_li));
-    }
-    self.stage_pending_mapping_in_txn(txn, node).await?;
-    txn.put(&self.vector_key(node), &encode_vector(vector)?)?;
-    for (layer_u8, neighbor_li) in adj_li {
-      txn.put(
-        &self.adjacency_key(layer_u8, node),
-        &encode_adjacency(&neighbor_li),
-      )?;
-    }
-    txn.put(&self.delta_key(node), &MARKER_VALUE)?;
-    txn.delete(&self.tombstone_key(node))?;
-    if config_row.is_none() {
-      txn.put_with_assertion(&config_key, &config.encode()?, Some(Assertion::NotExist))?;
-    }
-    Ok(())
-  }
-
   /// Persists a tombstone and its merge row under `budget`.
   ///
   /// The tombstone value is the deletion epoch, which is exactly the commit
@@ -455,20 +368,6 @@ impl<B: KvClient> KvHnswIndex<B> {
       .get()
       .map_or(DEFAULT_HNSW_MAX_LEVEL, |config| config.max_level);
     self.upper.remove_node(node, max_level);
-    Ok(())
-  }
-
-  /// Persists a tombstone and its merge row inside a caller transaction.
-  ///
-  /// The caller owns the commit, so neither the local queue view nor any
-  /// process-local cache is touched here.
-  pub fn mark_tombstone_in_txn<C: KvClient + Clone + 'static>(
-    &mut self,
-    txn: &mut TiKvTxn<C>,
-    node: u64,
-  ) -> Result<()> {
-    txn.put(&self.tombstone_key(node), &txn.start_ts().to_be_bytes())?;
-    txn.put(&self.delta_key(node), &MARKER_VALUE)?;
     Ok(())
   }
 }

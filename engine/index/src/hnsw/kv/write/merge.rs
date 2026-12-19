@@ -154,61 +154,9 @@ impl<B: KvClient> KvHnswIndex<B> {
       }
     }
 
-    // Remove every edge into a cleaned tombstone, otherwise a row keeps
-    // pointing at an adjacency row this same commit deletes. Adjacency is only
-    // stored forward, and a historical asymmetric write can leave an incoming
-    // edge that the deleted node never reports as its own neighbor, so each
-    // affected level is scanned for rows that still reference any cleaned node.
+    // Deleted neighbors are skipped lazily by search and pruned on the next
+    // rewrite, so a merge never scans another node's incoming adjacency.
     let cleanup_set: HashSet<u64> = cleanup_li.iter().copied().collect();
-    let mut edge_write_li: Vec<(AdjKey, NodeAdj)> = Vec::new();
-    let max_layer = cleanup_li
-      .iter()
-      .map(|node| level_of(*node, config.m, config.max_level))
-      .max();
-    for layer in max_layer.into_iter().flat_map(|max| 0..=max) {
-      let layer_u8 = u8::try_from(layer).map_err(|_| Error::IdOverflow)?;
-      let mut level_prefix = self.tag_key(ADJACENCY_TAG);
-      level_prefix.push(layer_u8);
-      let row_li = self.scan_prefix(&level_prefix, u32::MAX, ctx).await?;
-      let mut neighbor_set: HashSet<u64> = HashSet::new();
-      for (key, raw) in &row_li {
-        let node = KvHnsw::node_of(&level_prefix, key)?;
-        if cleanup_set.contains(&node) || overlay.contains_key(&(layer_u8, node)) {
-          continue;
-        }
-        if decode_node_row(raw)?
-          .neighbor_li
-          .iter()
-          .any(|id| cleanup_set.contains(id))
-        {
-          neighbor_set.insert(node);
-        }
-      }
-      if neighbor_set.is_empty() {
-        continue;
-      }
-      let neighbor_li: Vec<u64> = neighbor_set.into_iter().collect();
-      let neighbor_data = self.load_node_li(layer, &neighbor_li, ctx).await?;
-      for neighbor in neighbor_li {
-        let Some(data) = neighbor_data.get(&neighbor) else {
-          continue;
-        };
-        let Some(list) = data.neighbor_li.as_deref() else {
-          continue;
-        };
-        if list.iter().any(|id| cleanup_set.contains(id)) {
-          let kept: Vec<u64> = list
-            .iter()
-            .copied()
-            .filter(|id| !cleanup_set.contains(id))
-            .collect();
-          edge_write_li.push(((layer_u8, neighbor), NodeAdj::plain(kept)));
-        }
-      }
-    }
-    for (key, row) in edge_write_li {
-      overlay.insert(key, row);
-    }
     for row in overlay.values_mut() {
       row.neighbor_li.retain(|id| !cleanup_set.contains(id));
     }

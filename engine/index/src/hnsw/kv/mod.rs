@@ -151,6 +151,8 @@ pub struct KvHnswIndex<B: KvClient> {
   config: Cell<Option<HnswConfig>>,
   /// Nodes this handle committed to the queue and has not drained yet.
   pending: HashSet<u64>,
+  /// Handle bindings staged for the next vector write.
+  pending_bind: mapping::PendingBind,
 }
 
 /// One read snapshot plus the in-batch adjacency overlay of a merge.
@@ -200,6 +202,7 @@ impl<B: KvClient> KvHnswIndex<B> {
       ef_construction: DEFAULT_HNSW_EF_CONSTRUCTION,
       config: Cell::new(None),
       pending: HashSet::new(),
+      pending_bind: mapping::PendingBind::default(),
     })
   }
 

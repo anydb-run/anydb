@@ -3,12 +3,13 @@
 use std::error;
 
 use anydb_base::{IndexId, TimeoutBudget};
+use anydb_catalog::commit_mutation_li;
 use anydb_index::{
   Error, HANDLE_TAG, Handle, KvHnsw, KvHnswIndex, NodeWrite, REVERSE_TAG, VectorMetric,
   hnsw_node_id,
 };
-use anydb_kv::TxnCfg;
-use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
+use anydb_kv::MutationEntry;
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -51,8 +52,44 @@ fn reverse_key(spec: &KvHnsw, handle: &Handle) -> Result<Vec<u8>, Error> {
   Ok(key)
 }
 
+/// Persists one mapping pair as an earlier writer would have left it.
+async fn seed_mapping(
+  index: &KvHnswIndex<MockTiKvClient>,
+  node: u64,
+  handle: &Handle,
+  budget: TimeoutBudget,
+) -> Result<(), Error> {
+  let spec = index.spec();
+  let raw = handle.encode_handle();
+  let space = match handle {
+    Handle::Int(_) => 0_u8,
+    Handle::Common(_) => 1_u8,
+  };
+  let forward_key = handle_key(spec, node)?;
+  let mut reverse_key = spec.base_prefix()?;
+  reverse_key.push(REVERSE_TAG);
+  reverse_key.push(space);
+  reverse_key.extend_from_slice(&raw);
+  let mut value = vec![space];
+  value.extend_from_slice(&raw);
+  let primary = forward_key.clone();
+  let kv = index.backend().clone();
+  commit_mutation_li(
+    &kv,
+    vec![
+      MutationEntry::put(&forward_key, &value),
+      MutationEntry::put(&reverse_key, &node.to_be_bytes()),
+    ],
+    &primary,
+    budget,
+    "test",
+  )
+  .await?;
+  Ok(())
+}
+
 #[test]
-fn r9k9_bind_and_txn_rollback_leave_no_mapping_key() -> TestResult {
+fn r9k9_bind_stages_mapping_until_atomic_write() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -67,43 +104,27 @@ fn r9k9_bind_and_txn_rollback_leave_no_mapping_key() -> TestResult {
     let node = index.bind_node(&handle, budget).await?;
     assert_eq!(index.node_of_handle(&handle, budget).await?, None);
     assert_eq!(index.handle_of_node(node, budget).await?, None);
-
-    let mut txn = begin_mock(cluster.clone(), codec.clone(), TxnCfg::default(), budget).await?;
-    index
-      .put_node_in_txn(&mut txn, node, &[0.0, 0.0], &[], budget)
-      .await?;
-    txn.rollback().await?;
     let ts = cluster.tso_one();
-    assert_eq!(index.node_of_handle(&handle, budget).await?, None);
-    assert_eq!(index.handle_of_node(node, budget).await?, None);
     assert!(
       cluster
         .get_value(&codec.pack_key(&handle_key(&spec, node)?), ts)
         .is_none(),
-      "a rolled-back write leaked its forward mapping row"
+      "bind alone must not persist its forward mapping row"
     );
     assert!(
       cluster
         .get_value(&codec.pack_key(&reverse_key(&spec, &handle)?), ts)
         .is_none(),
-      "a rolled-back write leaked its reverse mapping row"
-    );
-    assert!(
-      cluster
-        .get_value(&codec.pack_key(&spec.vector_key(node)?), ts)
-        .is_none()
-    );
-    assert!(
-      cluster
-        .get_value(&codec.pack_key(&spec.delta_key(node)?), ts)
-        .is_none()
+      "bind alone must not persist its reverse mapping row"
     );
 
-    let mut txn = begin_mock(cluster.clone(), codec.clone(), TxnCfg::default(), budget).await?;
-    index
-      .put_node_in_txn(&mut txn, node, &[0.0, 0.0], &[], budget)
-      .await?;
-    txn.commit().await?;
+    let vector = [0.0_f32, 0.0];
+    let write = [NodeWrite {
+      node,
+      vector: &vector,
+      neighbor_li: &[],
+    }];
+    index.put_and_enqueue_batch(&write, budget).await?;
     let ts = cluster.tso_one();
     assert_eq!(
       index.handle_of_node(node, budget).await?.as_deref(),
@@ -217,9 +238,7 @@ fn r9k9_monotonic_autoid_replaces_bounded_probe() -> TestResult {
     // Occupy every candidate the old bounded probe would have tried.
     for salt in 0..RETIRED_PROBE_MAX {
       let node = retired_probe_node_id(&handle, salt);
-      index
-        .put_handle(node, &Handle::Int(node as i64), budget)
-        .await?;
+      seed_mapping(&index, node, &Handle::Int(node as i64), budget).await?;
     }
     let first = index.bind_node(&handle, budget).await?;
     assert!(

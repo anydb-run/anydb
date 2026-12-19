@@ -61,8 +61,7 @@ impl<B: KvClient> KvHnswIndex<B> {
       return Err(Error::InvalidVector);
     }
     let ef = ef_search.max(k);
-    let pending_li = self.pending_node_li(ctx).await?;
-    let pending_set: HashSet<u64> = pending_li.iter().copied().collect();
+    let (pending_set, pending_live_li) = self.pending_live_at(query, k, config, ctx).await?;
     let mut out = Vec::new();
     let mut start = state.entry;
     if let Some(entry) = state.entry {
@@ -94,12 +93,9 @@ impl<B: KvClient> KvHnswIndex<B> {
         }
       }
     }
-    // Unflushed nodes live only in the pending-merge queue, so the scan is
-    // merged into the result to make a fresh insert searchable immediately.
-    for (id, dist) in self
-      .pending_live_at(query, &pending_li, config, ctx)
-      .await?
-    {
+    // Unflushed nodes live only in the pending-merge queue, so the paged scan
+    // is merged into the result to make a fresh insert searchable immediately.
+    for (id, dist) in pending_live_li {
       if seen.insert(id) {
         out.push((id, dist));
       }
@@ -476,56 +472,85 @@ impl<B: KvClient> KvHnswIndex<B> {
     }
   }
 
-  /// Loads live vectors still queued for merge and scores them against `query`.
+  /// Scans live vectors still queued for merge and keeps the `k` closest.
   ///
-  /// Pending nodes are not linked into the graph yet, so scanning the queue is
-  /// what makes a freshly persisted insert immediately searchable.
+  /// The queue is read one [`SCAN_PAGE`] at a time and each page is batch
+  /// loaded, so memory stays bounded by the page size plus a top-k heap even
+  /// when the pending queue is large. The returned set names every pending node
+  /// so entry recovery can prefer merged nodes without re-scanning the queue.
   async fn pending_live_at(
     &self,
     query: &[f32],
-    node_li: &[u64],
+    k: usize,
     config: HnswConfig,
     ctx: ReadCtx<'_>,
-  ) -> Result<Vec<(u64, f64)>> {
-    if node_li.is_empty() {
-      return Ok(Vec::new());
-    }
-    let data_li = self.load_node_li(0, node_li, ctx).await?;
-    let mut out = Vec::with_capacity(node_li.len());
-    for node in node_li {
-      let Some(data) = data_li.get(node) else {
-        continue;
-      };
-      if data.tombstone {
-        continue;
-      }
-      let Some(vector) = data.vector.as_deref() else {
-        continue;
-      };
-      if !usable_vector(Some(vector), config.dim) {
-        continue;
-      }
-      out.push((*node, self.metric.distance(query, vector)));
-    }
-    Ok(out)
-  }
-
-  /// Collects the distinct nodes queued for merge at this snapshot.
-  async fn pending_node_li(&self, ctx: ReadCtx<'_>) -> Result<Vec<u64>> {
+  ) -> Result<(HashSet<u64>, Vec<(u64, f64)>)> {
     let prefix = self.delta_prefix();
-    let raw_li = self.scan_prefix(&prefix, u32::MAX, ctx).await?;
-    if raw_li.is_empty() {
-      return Ok(Vec::new());
-    }
-    let mut node_li = Vec::with_capacity(raw_li.len());
-    let mut seen: HashSet<u64> = HashSet::with_capacity(raw_li.len());
-    for (key, _) in &raw_li {
-      let node = KvHnsw::node_of(&prefix, key)?;
-      if seen.insert(node) {
-        node_li.push(node);
+    let end = strinc(&prefix).unwrap_or_default();
+    let mut cursor = prefix.clone();
+    let mut pending_set: HashSet<u64> = HashSet::new();
+    let mut best: BinaryHeap<Candidate> = BinaryHeap::with_capacity(k.saturating_add(1));
+    loop {
+      let pair_li = self
+        .scan_page(cursor.clone(), end.clone(), SCAN_PAGE, ctx)
+        .await?;
+      let exhausted = pair_li.len() < SCAN_PAGE as usize;
+      if !pair_li.is_empty() {
+        let mut node_li = Vec::with_capacity(pair_li.len());
+        for (key, _) in &pair_li {
+          let node = KvHnsw::node_of(&prefix, key)?;
+          if pending_set.insert(node) {
+            node_li.push(node);
+          }
+        }
+        let data_li = self.load_node_li(0, &node_li, ctx).await?;
+        for node in node_li {
+          let Some(data) = data_li.get(&node) else {
+            continue;
+          };
+          if data.tombstone {
+            continue;
+          }
+          let Some(vector) = data.vector.as_deref() else {
+            continue;
+          };
+          if !usable_vector(Some(vector), config.dim) {
+            continue;
+          }
+          let candidate = Candidate {
+            dist: self.metric.distance(query, vector),
+            id: node,
+          };
+          if best.len() < k {
+            best.push(candidate);
+          } else if let Some(worst) = best.peek()
+            && candidate < *worst
+          {
+            best.pop();
+            best.push(candidate);
+          }
+        }
       }
+      if exhausted {
+        break;
+      }
+      let Some(last) = pair_li.last().map(|(key, _)| key.clone()) else {
+        break;
+      };
+      let next = next_key(&last);
+      if next <= cursor {
+        break;
+      }
+      cursor = next;
     }
-    Ok(node_li)
+    Ok((
+      pending_set,
+      best
+        .into_sorted_vec()
+        .into_iter()
+        .map(|candidate| (candidate.id, candidate.dist))
+        .collect(),
+    ))
   }
 }
 
