@@ -41,11 +41,11 @@ type RegionPairLi = Vec<(Vec<u8>, Vec<u8>)>;
 pub(super) trait ScanProjection {
   /// Wire `key_only` request flag.
   const KEY_ONLY: bool;
+  /// Proven upper bound of one physical row width, or `None` when the
+  /// projection carries unbounded values.
+  const ROW_BYTE_MAX: Option<usize>;
   /// One projected row.
   type Out;
-
-  /// Key and value bytes counted against the per-request page budget.
-  fn row_byte(key: &[u8], value: &[u8]) -> usize;
 
   /// Converts one physical row into its logical output.
   fn convert(keyspace: &KeyspaceCodec, key: &[u8], value: Vec<u8>) -> KvResult<Self::Out>;
@@ -62,11 +62,8 @@ pub(super) struct PairProj;
 
 impl ScanProjection for PairProj {
   const KEY_ONLY: bool = false;
+  const ROW_BYTE_MAX: Option<usize> = None;
   type Out = (Vec<u8>, Vec<u8>);
-
-  fn row_byte(key: &[u8], value: &[u8]) -> usize {
-    key.len().saturating_add(value.len())
-  }
 
   fn convert(keyspace: &KeyspaceCodec, key: &[u8], value: Vec<u8>) -> KvResult<Self::Out> {
     Ok((keyspace.strip_key(key)?.to_vec(), value))
@@ -86,11 +83,8 @@ pub(super) struct KeyProj;
 
 impl ScanProjection for KeyProj {
   const KEY_ONLY: bool = true;
+  const ROW_BYTE_MAX: Option<usize> = Some(SCAN_KEY_BYTE_MAX);
   type Out = Vec<u8>;
-
-  fn row_byte(key: &[u8], _value: &[u8]) -> usize {
-    key.len()
-  }
 
   fn convert(keyspace: &KeyspaceCodec, key: &[u8], _value: Vec<u8>) -> KvResult<Self::Out> {
     Ok(keyspace.strip_key(key)?.to_vec())
@@ -112,36 +106,33 @@ impl ScanProjection for KeyProj {
 /// asks a single region for billions of slots.
 const SCAN_REQ_ROW_MAX: u32 = 256;
 /// Key and value byte budget observed by one region scan request.
-const SCAN_REQ_BYTE_MAX: usize = 1_usize << 20;
+pub(super) const SCAN_REQ_BYTE_MAX: usize = 1_usize << 20;
+/// TiKV's default `storage.max_key_size`, the proven physical key width
+/// ceiling enforced on every stored key.
+const SCAN_KEY_BYTE_MAX: usize = 8 * 1024;
+/// Conservative framing bytes reserved for the response envelope itself.
+const SCAN_RESP_PROTO_OVERHEAD: usize = 4 * 1024;
+/// Conservative protobuf framing bytes per key/value row.
+const SCAN_ROW_PROTO_OVERHEAD: usize = 64;
 
-/// Per-scan budget planner for one region RPC.
+/// Computes the row count of one region scan request within `byte_max` bytes.
 ///
-/// The first request is capped by the row bound. After observing real row
-/// sizes, the next request shrinks to the remaining byte budget divided by the
-/// largest observed row, so a wide value row never turns a later page into an
-/// oversized response.
-struct ScanPageBudget {
-  max_row_byte: usize,
-}
-
-impl ScanPageBudget {
-  const fn new() -> Self {
-    Self { max_row_byte: 0 }
-  }
-
-  /// Row limit of the next request within the logical `remaining` rows.
-  fn limit(&self, remaining: u32) -> u32 {
-    let row_cap = SCAN_REQ_BYTE_MAX
-      .checked_div(self.max_row_byte)
-      .and_then(|fit| u32::try_from(fit).ok())
-      .map_or(SCAN_REQ_ROW_MAX, |cnt| cnt.clamp(1, SCAN_REQ_ROW_MAX));
-    remaining.min(row_cap).max(1)
-  }
-
-  /// Records one observed key and value size.
-  fn observe(&mut self, row_byte: usize) {
-    self.max_row_byte = self.max_row_byte.max(row_byte);
-  }
+/// The count comes from the projection's proven row width ceiling plus fixed
+/// protocol overhead, never from previously observed rows. A projection with
+/// an unbounded value has one row per request: that row is the explicit
+/// oversized-row contract, so a single row may exceed `byte_max` while no
+/// request ever batches two unbounded values.
+pub(super) fn scan_req_limit<P: ScanProjection>(remaining: u32, byte_max: usize) -> u32 {
+  let row_cap = match P::ROW_BYTE_MAX {
+    None => 1,
+    Some(row_byte_max) => {
+      let usable = byte_max.min(SCAN_REQ_BYTE_MAX).saturating_sub(SCAN_RESP_PROTO_OVERHEAD);
+      let row_byte = row_byte_max.saturating_add(SCAN_ROW_PROTO_OVERHEAD);
+      let fit = usable / row_byte.max(1);
+      u32::try_from(fit).map_or(SCAN_REQ_ROW_MAX, |cnt| cnt.min(SCAN_REQ_ROW_MAX))
+    }
+  };
+  remaining.min(row_cap).max(1)
 }
 
 /// One concurrent region read of a multi-region `BatchGet`.
@@ -582,7 +573,6 @@ impl TiKvClient {
     let lock_cache = RefCell::new(ResolvedLockCache::new());
     let mut regrouped = 0_u32;
     let mut round = RequestRound::new(req.budget, self.abort());
-    let mut page_budget = ScanPageBudget::new();
     'region: while cursor < range.end {
       if out.len() >= req.limit as usize {
         break;
@@ -600,7 +590,7 @@ impl TiKvClient {
         if remaining_limit == 0 {
           break 'region;
         }
-        let issued_limit = page_budget.limit(remaining_limit);
+        let issued_limit = scan_req_limit::<P>(remaining_limit, SCAN_REQ_BYTE_MAX);
         let resp: kvrpcpb::ScanResponse = match self
           .kv_retry(
             KvRoute::new(&meta, req.ts, mode)
@@ -682,7 +672,6 @@ impl TiKvClient {
               other => return Err(other),
             }
           }
-          page_budget.observe(P::row_byte(&pair.key, &pair.value));
           region_cursor = next_key(&pair.key);
           out.push(P::convert(&self.keyspace, &pair.key, pair.value)?);
           progressed = true;
@@ -732,7 +721,6 @@ impl TiKvClient {
     let lock_cache = RefCell::new(ResolvedLockCache::new());
     let mut regrouped = 0_u32;
     let mut round = RequestRound::new(req.budget, self.abort());
-    let mut page_budget = ScanPageBudget::new();
     'region: while range.start < upper {
       if out.len() >= req.limit as usize {
         break;
@@ -756,7 +744,7 @@ impl TiKvClient {
         if remaining_limit == 0 {
           break 'region;
         }
-        let issued_limit = page_budget.limit(remaining_limit);
+        let issued_limit = scan_req_limit::<P>(remaining_limit, SCAN_REQ_BYTE_MAX);
         let resp: kvrpcpb::ScanResponse = match self
           .kv_retry(
             KvRoute::new(&meta, req.ts, mode)
@@ -840,7 +828,6 @@ impl TiKvClient {
               other => return Err(other),
             }
           }
-          page_budget.observe(P::row_byte(&pair.key, &pair.value));
           region_upper = pair.key.to_vec();
           out.push(P::convert(&self.keyspace, &pair.key, pair.value)?);
           progressed = true;

@@ -4,64 +4,22 @@ use core::future::Future;
 
 use super::{
   TiKvClient,
-  read::{KeyProj, PairProj, ScanProjection},
+  read::{KeyProj, PairProj, ScanProjection, scan_req_limit},
 };
 use crate::{
   backend::{KeyPage, PairLi, ScanReq},
   error::KvResult,
 };
 
-/// Smallest row count of one inner scan chunk.
-const SCAN_BYTE_CHUNK_MIN: u32 = 1;
-/// Largest row count of one inner scan chunk issued by a byte-bounded scan.
-const SCAN_BYTE_CHUNK_MAX: u32 = 128;
-
-/// Adaptive chunk size of one byte-bounded scan.
-///
-/// The first chunk reads a single row to observe a real row size, and growth
-/// is capped to doubling per chunk so every larger chunk is itself a probe
-/// before the next increase. A larger observed row shrinks the next chunk to
-/// the remaining budget divided by that row size.
-struct ScanByteChunk {
-  row_cnt: u32,
-  max_row_byte: usize,
-}
-
-impl ScanByteChunk {
-  /// Starts with the single-row probe chunk.
-  fn new() -> Self {
-    Self {
-      row_cnt: SCAN_BYTE_CHUNK_MIN,
-      max_row_byte: 0,
-    }
-  }
-
-  /// Row cap of the next chunk within `row_left`.
-  fn limit(&self, row_left: u32) -> u32 {
-    row_left.min(self.row_cnt).max(SCAN_BYTE_CHUNK_MIN)
-  }
-
-  /// Records one observed row size.
-  fn observe(&mut self, row_byte: usize) {
-    self.max_row_byte = self.max_row_byte.max(row_byte);
-  }
-
-  /// Plans the next chunk after a full chunk left `remaining_byte`.
-  fn plan_next(&mut self, remaining_byte: usize) {
-    let fit = remaining_byte / self.max_row_byte.max(1);
-    let fit_u32 =
-      u32::try_from(fit).map_or(SCAN_BYTE_CHUNK_MAX, |cnt| cnt.min(SCAN_BYTE_CHUNK_MAX));
-    let probe_cap = match self.row_cnt.checked_mul(2) {
-      Some(cnt) => cnt,
-      None => SCAN_BYTE_CHUNK_MAX,
-    };
-    self.row_cnt = fit_u32
-      .clamp(SCAN_BYTE_CHUNK_MIN, SCAN_BYTE_CHUNK_MAX)
-      .min(probe_cap.max(SCAN_BYTE_CHUNK_MIN));
-  }
-}
-
 /// Runs one byte-bounded ascending scan through a caller-supplied raw fetch.
+///
+/// Each request row count is derived from the projection's proven row width
+/// ceiling and the byte budget still free in this page; a projection with an
+/// unbounded value issues one row per request. Received rows release bytes
+/// from the page and the next request continues with what remains. A single
+/// row wider than the page is the explicit oversized-row contract: it is
+/// returned alone and the next page resumes after it, while a later oversized
+/// row is left unread for the next page until that page has room.
 ///
 /// Returns the projected rows and whether the byte or row cap stopped the scan
 /// before the range ended.
@@ -79,12 +37,12 @@ where
   let mut cursor = req.begin.clone();
   let mut byte_cnt = 0_usize;
   let mut row_left = req.limit;
-  let mut chunk = ScanByteChunk::new();
   let mut truncated = false;
   while row_left > 0 {
+    let remaining_byte = byte_max.saturating_sub(byte_cnt);
+    let chunk_limit = scan_req_limit::<P>(row_left, remaining_byte);
     let mut sub = req.clone();
     sub.begin = cursor.clone();
-    let chunk_limit = chunk.limit(row_left);
     sub.limit = chunk_limit;
     let pair_li = fetch(sub).await?;
     if pair_li.is_empty() {
@@ -99,7 +57,6 @@ where
         break;
       }
       byte_cnt = byte_cnt.saturating_add(row_byte);
-      chunk.observe(row_byte);
       cursor.clear();
       cursor.extend_from_slice(P::out_key(&item));
       cursor.push(0);
@@ -114,11 +71,10 @@ where
     if fetch_u32 < chunk_limit {
       break;
     }
-    if byte_cnt >= byte_max || row_left == 0 {
+    if row_left == 0 || byte_cnt >= byte_max {
       truncated = true;
       break;
     }
-    chunk.plan_next(byte_max.saturating_sub(byte_cnt));
   }
   Ok((out, truncated))
 }
@@ -169,7 +125,8 @@ mod test {
   use hio::MockRuntime;
   use hipstr::LocalHipStr;
 
-  use super::{PairProj, SCAN_BYTE_CHUNK_MAX, scan_byte_chunked};
+  use super::{KeyProj, PairProj, scan_byte_chunked, scan_req_limit};
+  use super::super::read::SCAN_REQ_BYTE_MAX;
   use crate::{
     backend::{PairLi, ScanReq},
     error::KvResult,
@@ -229,12 +186,41 @@ mod test {
     (key, vec![b'v'; byte_len])
   }
 
+  fn run_key_scan(key_li: Vec<Vec<u8>>, req: ScanReq, byte_max: usize) -> (Vec<Vec<u8>>, Vec<u32>) {
+    let limit_li = Rc::new(RefCell::new(Vec::new()));
+    let record = Rc::clone(&limit_li);
+    let runtime = MockRuntime::new().expect("mock runtime");
+    let out = runtime.block_on(scan_byte_chunked::<KeyProj, _, _>(
+      req,
+      byte_max,
+      move |sub| {
+        record.borrow_mut().push(sub.limit);
+        let page: Vec<Vec<u8>> = key_li
+          .iter()
+          .filter(|key| {
+            key.as_slice() >= sub.begin.as_slice()
+              && (sub.end.is_empty() || key.as_slice() < sub.end.as_slice())
+          })
+          .take(sub.limit as usize)
+          .cloned()
+          .collect();
+        async move {
+          let result: KvResult<Vec<Vec<u8>>> = Ok(page);
+          result
+        }
+      },
+    ));
+    let (out, _) = out.expect("scan result");
+    let limit_li = limit_li.borrow().clone();
+    (out, limit_li)
+  }
+
   #[test]
-  fn chunk_starts_at_one_row_and_grows_by_probing() {
+  fn pair_scan_requests_one_row_and_releases_received_bytes() {
     let pair_li: Vec<_> = (0..100).map(|idx| row(idx, 100)).collect();
     let byte_max = 108 * 10;
     let (out, limit_li) = run_scan(pair_li, scan_req(100), byte_max);
-    assert_eq!(limit_li, vec![1, 2, 4, 3]);
+    assert_eq!(limit_li, vec![1; 10]);
     assert_eq!(out.len(), 10);
     assert!(
       out
@@ -244,12 +230,11 @@ mod test {
   }
 
   #[test]
-  fn larger_tail_row_shrinks_the_next_chunk() {
+  fn narrow_then_wide_rows_stay_in_single_row_requests() {
     let mut pair_li = vec![row(0, 2)];
     pair_li.extend((1..20).map(|idx| row(idx, 1_000)));
-    let byte_max = 2_500;
-    let (out, limit_li) = run_scan(pair_li, scan_req(100), byte_max);
-    assert_eq!(limit_li, vec![1, 2, 1]);
+    let (out, limit_li) = run_scan(pair_li, scan_req(100), 2_500);
+    assert_eq!(limit_li, vec![1; 4]);
     assert_eq!(out.len(), 3);
     assert_eq!(out[0].1.len(), 2);
     assert_eq!(out[1].1.len(), 1_000);
@@ -257,27 +242,7 @@ mod test {
   }
 
   #[test]
-  fn sudden_oversized_row_after_observation_is_clipped_to_byte_max() {
-    let mut pair_li = vec![row(0, 100)];
-    pair_li.push(row(1, 100_000));
-    pair_li.push(row(2, 10));
-    let byte_max = 1_000;
-    let (out, limit_li) = run_scan(pair_li, scan_req(100), byte_max);
-    assert_eq!(limit_li, vec![1, 2]);
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].0, row(0, 0).0);
-    let byte_cnt: usize = out
-      .iter()
-      .map(|(key, value)| key.len().saturating_add(value.len()))
-      .sum();
-    assert!(
-      byte_cnt <= byte_max,
-      "returned row carried {byte_cnt} bytes over byte_max {byte_max}"
-    );
-  }
-
-  #[test]
-  fn first_oversized_row_is_kept_within_one_chunk() {
+  fn first_oversized_row_is_returned_alone() {
     let pair_li = vec![row(0, 4_000), row(1, 10)];
     let (out, limit_li) = run_scan(pair_li, scan_req(100), 1_000);
     assert_eq!(limit_li, vec![1]);
@@ -286,10 +251,53 @@ mod test {
   }
 
   #[test]
-  fn chunk_count_never_exceeds_the_hard_ceiling() {
-    let pair_li: Vec<_> = (0..400).map(|idx| row(idx, 1)).collect();
-    let (out, limit_li) = run_scan(pair_li, scan_req(400), 10_000);
-    assert!(limit_li.iter().all(|limit| *limit <= SCAN_BYTE_CHUNK_MAX));
-    assert_eq!(out.len(), 400);
+  fn later_oversized_row_is_left_for_the_next_page() {
+    let pair_li = vec![row(0, 100), row(1, 100_000), row(2, 10)];
+    let (page1, limit1) = run_scan(pair_li.clone(), scan_req(100), 1_000);
+    assert_eq!(limit1, vec![1, 1]);
+    assert_eq!(page1.len(), 1);
+    assert_eq!(page1[0].0, row(0, 0).0);
+
+    let mut req2 = scan_req(100);
+    req2.begin = page1[0].0.clone();
+    req2.begin.push(0);
+    let (page2, limit2) = run_scan(pair_li.clone(), req2, 1_000);
+    assert_eq!(limit2, vec![1]);
+    assert_eq!(page2.len(), 1);
+    assert_eq!(page2[0].0, row(1, 0).0);
+    assert_eq!(page2[0].1.len(), 100_000);
+
+    let mut req3 = scan_req(100);
+    req3.begin = page2[0].0.clone();
+    req3.begin.push(0);
+    let (page3, _) = run_scan(pair_li, req3, 1_000);
+    assert_eq!(page3, vec![row(2, 10)]);
+  }
+
+  #[test]
+  fn key_scan_uses_proven_key_width_bound_not_observed_rows() {
+    let max_key_row = 8 * 1024;
+    let expected_limit = u32::try_from((SCAN_REQ_BYTE_MAX - 4 * 1024) / (max_key_row + 64))
+      .expect("limit fits u32");
+    assert_eq!(
+      scan_req_limit::<KeyProj>(u32::MAX, SCAN_REQ_BYTE_MAX),
+      expected_limit
+    );
+    assert_eq!(scan_req_limit::<PairProj>(u32::MAX, SCAN_REQ_BYTE_MAX), 1);
+
+    let mut key_li: Vec<Vec<u8>> = (0..200)
+      .map(|idx| format!("{idx:08}").into_bytes())
+      .collect();
+    key_li.extend((200..300).map(|idx| {
+      let mut key = format!("{idx:08}").into_bytes();
+      key.resize(max_key_row, b'k');
+      key
+    }));
+    let (out, limit_li) = run_key_scan(key_li.clone(), scan_req(300), SCAN_REQ_BYTE_MAX);
+    assert_eq!(limit_li[0], expected_limit);
+    assert!(limit_li.iter().all(|limit| *limit <= expected_limit));
+    assert_eq!(out.len(), key_li.len());
+    let byte_cnt: usize = out.iter().map(Vec::len).sum();
+    assert!(byte_cnt <= SCAN_REQ_BYTE_MAX);
   }
 }

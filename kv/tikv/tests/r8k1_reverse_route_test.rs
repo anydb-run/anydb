@@ -498,9 +498,13 @@ fn r8k1_reverse_single_region_crossing_keyspace_matches_forward_and_warms() -> T
     );
     {
       let log = scan_log.borrow();
-      assert_eq!(log.len(), 1);
+      assert_eq!(log.len(), keys.len() + 1);
       assert_eq!(log[0].0, codec.end_key().to_vec());
-      assert_eq!(log[0].1, codec.prefix().to_vec());
+      assert!(log.iter().all(|(_, end)| end == codec.prefix()));
+      assert!(
+        log.windows(2).all(|pair| pair[1].0 < pair[0].0),
+        "each single-row reverse request must lower its exclusive upper"
+      );
     }
 
     let warm = client
@@ -613,11 +617,15 @@ fn r8k1_reverse_boundary_aligned_keyspace_end_and_upper_strictly_decreases() -> 
     );
     {
       let log = scan_log.borrow();
-      assert_eq!(log.len(), 2, "one scan RPC per crossed region");
+      assert_eq!(
+        log.len(),
+        keys.len() + 1,
+        "single-row value scans cover every row across both regions"
+      );
       assert_eq!(log[0].0, end);
-      assert_eq!(log[1].0, mid);
+      assert_eq!(*log.last().map(|entry| &entry.0).expect("log nonempty"), mid);
       assert!(
-        log[1].0 < log[0].0,
+        log.windows(2).all(|pair| pair[1].0 < pair[0].0),
         "each region step must strictly lower upper"
       );
     }
@@ -631,8 +639,8 @@ fn r8k1_reverse_boundary_aligned_keyspace_end_and_upper_strictly_decreases() -> 
     {
       let log = scan_log.borrow();
       let warm_log = &log[log_before..];
-      assert_eq!(warm_log.len(), 2);
-      assert!(warm_log[1].0 < warm_log[0].0);
+      assert_eq!(warm_log.len(), 6);
+      assert!(warm_log.windows(2).all(|pair| pair[1].0 < pair[0].0));
     }
 
     *client.cache().borrow_mut() = LocalRegionCache::new(64);
@@ -715,8 +723,8 @@ fn r8k1_reverse_gap_fails_instead_of_returning_partial_tail() -> TestResult {
     );
     assert_eq!(
       scan_log.borrow().len(),
-      1,
-      "tail region was read before the gap"
+      5,
+      "tail region rows were read before the gap"
     );
 
     store.shutdown().await;
@@ -781,8 +789,8 @@ fn r8k1_reverse_second_region_timeout_fails_not_partial() -> TestResult {
     );
     assert_eq!(
       scan_log.borrow().len(),
-      1,
-      "tail region read before timeout"
+      2,
+      "tail region rows read before timeout"
     );
 
     store.shutdown().await;
