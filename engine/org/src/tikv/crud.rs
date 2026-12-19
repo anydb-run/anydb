@@ -17,7 +17,8 @@ use anydb_base::{
 use anydb_catalog::is_cas_conflict;
 use anydb_kv::{MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
-use ihash::{HashSet, HashSetExt};
+use anydb_tuple::ID_LEN;
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use super::{MAX_CAS_ROUND, REQUEST_SOURCE, TiKvOrgStore};
 
@@ -398,6 +399,113 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
       org_li.push(meta);
     }
     Ok(org_li)
+  }
+
+  /// Lists one cursor page of org primary rows together with each org's
+  /// source binding, read from one snapshot in O(page) scan rows.
+  ///
+  /// The binding rows are sorted by org id inside their tag prefix, so one
+  /// bounded range scan starting at the first org of the page covers every
+  /// binding of the returned page without per-org round trips.
+  pub async fn org_page(
+    &self,
+    after: Option<OrgId>,
+    limit: u32,
+    budget: TimeoutBudget,
+  ) -> Result<(Vec<(OrgMeta, Option<(u64, u64)>)>, Option<OrgId>)> {
+    let limit = usize::try_from(limit.max(1)).unwrap_or(usize::MAX);
+    let ts = self.backend.tso().await?;
+    let prefix = org_main_prefix();
+    let begin = after.map_or_else(|| prefix.clone(), |id| next_key(&org_key(id)));
+    let end = PrefixRange::new(&prefix)
+      .end()
+      .map(<[u8]>::to_vec)
+      .unwrap_or_default();
+    if begin >= end {
+      return Ok((Vec::new(), None));
+    }
+    let pair_li = self
+      .backend
+      .scan(ScanReq {
+        begin,
+        end,
+        limit: u32::try_from(limit + 1).unwrap_or(u32::MAX),
+        ts,
+        mode: ReadMode::Leader,
+        busy_threshold_ms: 0,
+        not_fill_cache: true,
+        request_source: REQUEST_SOURCE.into(),
+        budget,
+        now: Instant::now(),
+      })
+      .await?;
+    let has_more = pair_li.len() > limit;
+    let mut meta_li = Vec::with_capacity(limit.min(pair_li.len()));
+    for (key, raw) in pair_li.into_iter().take(limit) {
+      let meta = OrgMetaRow::decode(&raw)?.meta;
+      if parse_org_key(&key) != Some(meta.org_id) {
+        return Err(Error::CorruptKey);
+      }
+      meta_li.push(meta);
+    }
+    let Some(last_org) = meta_li.last().map(|meta| meta.org_id) else {
+      return Ok((Vec::new(), None));
+    };
+    let next = has_more.then_some(last_org);
+    let mut binding_map: HashMap<OrgId, (u64, u64)> = HashMap::with_capacity(meta_li.len());
+    let binding_all = {
+      let mut all = org_binding_org_prefix(OrgId::new(0));
+      all.truncate(all.len().saturating_sub(ID_LEN));
+      all
+    };
+    let bind_end = PrefixRange::new(&binding_all)
+      .end()
+      .map(<[u8]>::to_vec)
+      .unwrap_or_default();
+    let bind_begin = org_binding_org_prefix(meta_li[0].org_id);
+    if bind_begin < bind_end {
+      let bind_pair_li = self
+        .backend
+        .scan(ScanReq {
+          begin: bind_begin,
+          end: bind_end,
+          limit: u32::try_from(meta_li.len() + 1).unwrap_or(u32::MAX),
+          ts,
+          mode: ReadMode::Leader,
+          busy_threshold_ms: 0,
+          not_fill_cache: true,
+          request_source: REQUEST_SOURCE.into(),
+          budget,
+          now: Instant::now(),
+        })
+        .await?;
+      for (key, _) in bind_pair_li {
+        let Some((owner, source, binding)) = parse_org_binding_org_key(&key) else {
+          return Err(Error::CorruptKey);
+        };
+        if source == 0 || binding == 0 {
+          return Err(Error::CorruptKey);
+        }
+        if owner > last_org {
+          break;
+        }
+        if meta_li
+          .binary_search_by_key(&owner, |meta| meta.org_id)
+          .is_ok()
+          && binding_map.insert(owner, (source, binding)).is_some()
+        {
+          return Err(Error::CorruptKey);
+        }
+      }
+    }
+    let out = meta_li
+      .into_iter()
+      .map(|meta| {
+        let binding = binding_map.get(&meta.org_id).copied();
+        (meta, binding)
+      })
+      .collect();
+    Ok((out, next))
   }
 
   /// Inserts one engine allocation only when the row does not exist yet.

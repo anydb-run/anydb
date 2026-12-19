@@ -353,6 +353,69 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
     self.list_users_at(org_id, read_ts, budget).await
   }
 
+  /// Lists one cursor page of org users and the org's roles from one snapshot.
+  ///
+  /// The page scan advances strictly by the sorted `(org, user_id)` primary
+  /// key, so both key reads and returned rows stay O(page_size) while the
+  /// role list is decoded once for all users on the page.
+  pub async fn user_page_with_role(
+    &self,
+    org_id: OrgId,
+    after: Option<UserId>,
+    limit: u32,
+    budget: TimeoutBudget,
+  ) -> Result<(Option<OrgMeta>, Vec<UserRecord>, Vec<OrgRole>, Option<UserId>)> {
+    let limit = usize::try_from(limit.max(1)).unwrap_or(usize::MAX);
+    let ts = self.backend.tso().await?;
+    let prefix = user_org_prefix(org_id);
+    let begin = after.map_or_else(|| prefix.clone(), |uid| next_key(&user_key(org_id, uid)));
+    let end = PrefixRange::new(&prefix)
+      .end()
+      .map(<[u8]>::to_vec)
+      .unwrap_or_default();
+    if begin >= end {
+      return Ok((None, Vec::new(), Vec::new(), None));
+    }
+    let pair_li = self
+      .backend
+      .scan(ScanReq {
+        begin,
+        end,
+        limit: u32::try_from(limit + 1).unwrap_or(u32::MAX),
+        ts,
+        mode: ReadMode::Leader,
+        busy_threshold_ms: 0,
+        not_fill_cache: true,
+        request_source: REQUEST_SOURCE.into(),
+        budget,
+        now: Instant::now(),
+      })
+      .await?;
+    let has_more = pair_li.len() > limit;
+    let mut user_li = Vec::with_capacity(limit.min(pair_li.len()));
+    for (key, raw) in pair_li.into_iter().take(limit) {
+      let Some((key_org, user_id)) = parse_user_key(&key) else {
+        return Err(Error::CorruptKey);
+      };
+      let user = UserRecord::decode(&raw)?;
+      if key_org != org_id || user.org_id != org_id || user.user_id != user_id {
+        return Err(Error::CorruptKey);
+      }
+      user_li.push(user);
+    }
+    if user_li.is_empty() {
+      return Ok((None, user_li, Vec::new(), None));
+    }
+    let meta = self.org_at(org_id, ts, budget).await?;
+    let role_li = self.list_roles_at(org_id, ts, budget).await?;
+    let next = if has_more {
+      user_li.last().map(|user| user.user_id)
+    } else {
+      None
+    };
+    Ok((meta, user_li, role_li, next))
+  }
+
   /// Binds one login role to an existing user of the same organization.
   ///
   /// The user id must come from the trusted directory; binding never infers an

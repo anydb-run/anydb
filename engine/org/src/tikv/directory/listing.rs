@@ -3,7 +3,9 @@
 use core::slice::from_ref;
 use std::time::Instant;
 
-use anydb_base::{DatabaseId, OrgId, PrefixRange, TimeoutBudget, next_key, tso_physical_ms};
+use anydb_base::{
+  DatabaseId, OrgId, PrefixRange, TimeoutBudget, UserId, next_key, tso_physical_ms,
+};
 use anydb_kv::{GetReq, ReadMode, ScanReq};
 
 use super::{
@@ -83,6 +85,64 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
     }
     let state = self.db_resource_state(&meta, &resource, ts, budget).await?;
     Ok(Some(DbResourceEntry { resource, state }))
+  }
+
+  /// Resolves the dedicated default user of each resource in one snapshot.
+  ///
+  /// Every resource's install locator supplies the candidate user id, then one
+  /// batched user read confirms that the user still owns the database. Both
+  /// batches are point reads proportional to the supplied page, never a full
+  /// org user scan.
+  pub async fn default_user_li(
+    &self,
+    entry_li: &[DbResourceEntry],
+    budget: TimeoutBudget,
+  ) -> Result<Vec<Option<UserId>>> {
+    check_budget(&budget)?;
+    let mut out = vec![None; entry_li.len()];
+    if entry_li.is_empty() {
+      return Ok(out);
+    }
+    let ts = self.backend.tso().await?;
+    let mut install_idx_li = Vec::with_capacity(entry_li.len());
+    let mut install_key_li = Vec::with_capacity(entry_li.len());
+    for (idx, entry) in entry_li.iter().enumerate() {
+      install_idx_li.push(idx);
+      install_key_li.push(db_install_key(entry.resource.org_id, entry.resource.generation));
+    }
+    let install_raw_li = self.get_many(&install_key_li, ts, budget).await?;
+    let mut user_li = Vec::with_capacity(entry_li.len());
+    let mut user_key_li = Vec::with_capacity(entry_li.len());
+    for (idx, install_raw) in install_idx_li.into_iter().zip(install_raw_li) {
+      let Some(install_raw) = install_raw else {
+        continue;
+      };
+      let locator = parse_install_locator(&install_raw)?;
+      let resource = &entry_li[idx].resource;
+      if locator.db_id != resource.db_id {
+        return Err(Error::CorruptValue);
+      }
+      if !locator.ready {
+        continue;
+      }
+      user_key_li.push(user_key(resource.org_id, locator.user_id));
+      user_li.push((idx, locator.user_id));
+    }
+    let user_raw_li = self.get_many(&user_key_li, ts, budget).await?;
+    for ((idx, user_id), user_raw) in user_li.into_iter().zip(user_raw_li) {
+      let Some(user_raw) = user_raw else {
+        continue;
+      };
+      let resource = &entry_li[idx].resource;
+      let user = UserRecord::decode(&user_raw)?;
+      if user.org_id != resource.org_id || user.user_id != user_id {
+        return Err(Error::CorruptValue);
+      }
+      if user.dedicated_db_id == Some(resource.db_id) {
+        out[idx] = Some(user_id);
+      }
+    }
+    Ok(out)
   }
 
   /// Looks up one resource record directly by organization and database id.
