@@ -11,11 +11,11 @@ use core::cell::RefCell;
 
 use anydb_base::SqlType;
 use anydb_expr::{BinaryOp, ExprId, ExprIr, ExprNode, FuncId, SchemaHint, UnaryOp};
-use anydb_kv::{storage_field_type, wider_sql_type};
+use anydb_kv::{KvError, KvResult, storage_field_type, wider_sql_type};
 use anydb_kv_proto::tipb::{self, ExprType, ScalarFuncSig};
-use anydb_tuple::encode_i64;
+use anydb_tuple::{Error as TupleError, VectorFloat32, encode_i64};
 pub use expr_ir::compile_expr_ir;
-use expr_ir::func_ret_kind;
+use expr_ir::{func_expr, func_ret_kind};
 
 type KindMemo = RefCell<Vec<Option<SqlType>>>;
 
@@ -249,6 +249,27 @@ fn infer_kind(ir: &ExprIr<'_>, id: ExprId, schema: &SchemaHint<'_>, memo: &KindM
 /// Builds an integer literal.
 pub fn int_literal(value: i64) -> tipb::Expr {
   literal(ExprType::Int64, encode_i64(value).to_vec(), SqlType::Int8)
+}
+
+/// Builds a `VectorFloat32` literal from native elements.
+pub fn vector_literal(value: &[f32]) -> KvResult<tipb::Expr> {
+  let vector = VectorFloat32::from_f32(value).map_err(|error| match error {
+    TupleError::VectorNotFinite(_) => KvError::Coprocessor("vector element is not finite"),
+    _ => KvError::Coprocessor("vector dimension is too large"),
+  })?;
+  let mut val = Vec::with_capacity(vector.encoded_len());
+  vector.encode(&mut val);
+  Ok(literal(ExprType::TiDbvectorFloat32, val, SqlType::Vector))
+}
+
+/// Builds a scalar predicate calling a vector distance function.
+pub fn vector_distance(func: FuncId, left: tipb::Expr, right: tipb::Expr) -> KvResult<tipb::Expr> {
+  func_expr(
+    func,
+    Kind::Vector,
+    func_ret_kind(func, SqlType::Vector),
+    vec![left, right],
+  )
 }
 
 /// Builds a typed `NULL` literal.
