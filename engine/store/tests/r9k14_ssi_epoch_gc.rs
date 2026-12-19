@@ -229,3 +229,111 @@ fn r9k14_keys_newer_than_active_watermark_are_kept_and_still_conflict() -> TestR
     Ok(())
   })
 }
+
+#[test]
+fn r10k12_gc_historical_epoch_does_not_abort_serializable_reader() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    for read_write in [false, true] {
+      let cluster = MockCluster::new();
+      let codec = cluster.codec("anydb")?;
+      let client = MockTiKvClient::new(cluster.clone(), codec);
+      let store = TableStore::new(table_meta(None), ColId::new(1))?;
+      let cfg = serializable_cfg();
+
+      let mut setup = begin(&cluster, cfg.clone()).await?;
+      store.insert(&mut setup, &Handle::Int(5), &row(5, "five"))?;
+      setup.commit().await?;
+
+      let lo = Handle::Int(1).encode_handle();
+      let hi = Handle::Int(11).encode_handle();
+      let mut reader = begin(&cluster, cfg.clone()).await?;
+      let _ = store
+        .scan_raw_dir(&mut reader, (Some(&lo), Some(&hi)), 16, false)
+        .await?;
+
+      let old_key = ssi_write_key(PHYS_TABLE, None, &store.row_key(&Handle::Int(5)));
+      let gc = begin(&cluster, SqlTxnCfg::new()).await?;
+      assert!(
+        gc.gc_ssi_epoch(PHYS_TABLE, None, Some(reader.start_ts()))
+          .await?
+          >= 1,
+        "historical epoch key must be reclaimed"
+      );
+      assert!(raw_get(&client, &old_key).await?.is_none());
+
+      if read_write {
+        // A write outside the scanned interval exercises the read-set lock
+        // path without introducing a real predicate conflict.
+        store.insert(&mut reader, &Handle::Int(100), &row(100, "out"))?;
+      }
+      reader.commit().await.map_err(|err| {
+        format!("reader must commit after epoch GC (read_write={read_write}): {err}")
+      })?;
+    }
+    Ok(())
+  })
+}
+
+#[test]
+fn r10k12_gc_still_detects_concurrent_predicate_write() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    for read_write in [false, true] {
+      for op in ["insert", "update"] {
+        let cluster = MockCluster::new();
+        let codec = cluster.codec("anydb")?;
+        let client = MockTiKvClient::new(cluster.clone(), codec);
+        let store = TableStore::new(table_meta(None), ColId::new(1))?;
+        let cfg = serializable_cfg();
+
+        let mut setup = begin(&cluster, cfg.clone()).await?;
+        store.insert(&mut setup, &Handle::Int(5), &row(5, "five"))?;
+        setup.commit().await?;
+
+        let lo = Handle::Int(1).encode_handle();
+        let hi = Handle::Int(11).encode_handle();
+        let mut reader = begin(&cluster, cfg.clone()).await?;
+        let _ = store
+          .scan_raw_dir(&mut reader, (Some(&lo), Some(&hi)), 16, false)
+          .await?;
+
+        let old_key = ssi_write_key(PHYS_TABLE, None, &store.row_key(&Handle::Int(5)));
+        let gc = begin(&cluster, SqlTxnCfg::new()).await?;
+        assert!(
+          gc.gc_ssi_epoch(PHYS_TABLE, None, Some(reader.start_ts()))
+            .await?
+            >= 1
+        );
+        assert!(raw_get(&client, &old_key).await?.is_none());
+
+        // A concurrent writer commits inside the scanned interval after the
+        // historical epoch key was reclaimed, so validation must still fail.
+        let mut writer = begin(&cluster, cfg.clone()).await?;
+        match op {
+          "insert" => store.insert(&mut writer, &Handle::Int(6), &row(6, "six"))?,
+          "update" => {
+            store
+              .update(&mut writer, &Handle::Int(5), &row(5, "five-new"))
+              .await?;
+          }
+          _ => unreachable!(),
+        }
+        writer.commit().await?;
+
+        if read_write {
+          store.insert(&mut reader, &Handle::Int(100), &row(100, "out"))?;
+        }
+        let err = reader.commit().await.err().ok_or_else(|| {
+          format!("expected conflict after epoch GC (read_write={read_write}, op={op})")
+        })?;
+        assert_eq!(
+          err.sqlstate(),
+          "40001",
+          "wrong conflict (read_write={read_write}, op={op})"
+        );
+      }
+    }
+    Ok(())
+  })
+}

@@ -253,7 +253,6 @@ impl<B: KvClient> SqlTxn<B> {
     let mut read_li: Vec<KeyBuf> = state
       .read_key_li
       .iter()
-      .chain(state.epoch_read_li.keys())
       .filter(|key| {
         !written_li.contains(*key)
           && !state.epoch_write_li.contains_key(*key)
@@ -312,7 +311,6 @@ impl<B: KvClient> SqlTxn<B> {
     let key_li: Vec<&[u8]> = state
       .read_key_li
       .iter()
-      .chain(state.epoch_read_li.keys())
       .map(KeyBuf::as_slice)
       .filter(|key| {
         !state.overlay.contains_key(*key)
