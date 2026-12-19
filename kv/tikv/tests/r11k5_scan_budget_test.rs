@@ -1,42 +1,34 @@
 //! r11k5: region scan packets stay within the byte budget, compute request
 //! rows from proven key width, and expose a single-row oversized contract.
 
-use hio::{Runtime, tcp::listen};
 #[path = "support/batch_h2.rs"]
 pub mod batch_h2;
 pub mod support;
+
+#[path = "r11k5_scan_budget_test/route.rs"]
+mod route;
+#[path = "r11k5_scan_budget_test/store.rs"]
+mod store;
 
 use std::{
   cell::{Cell, RefCell},
   collections::BTreeSet,
   error::Error,
-  future::Future,
-  net::Ipv4Addr,
-  pin::Pin,
   rc::Rc,
   time::{Duration, Instant},
 };
 
 use anydb_base::{KeyspaceId, TimeoutBudget};
-use anydb_grpc::{GrpcChannel, H2Cfg};
-use anydb_kv::{
-  KeyspaceCodec, KvClient, PdClient, ReadMode, RetryCfg, ScanReq, TiKvClient, TiKvTransport,
-};
-use anydb_kv_proto::{
-  errorpb,
-  kvrpcpb::{self, KeyError, LockInfo, ScanResponse},
-  metapb::{Peer, Region, RegionEpoch, Store, StoreState},
-  pdpb::{
-    BatchScanRegionsRequest, BatchScanRegionsResponse, GetRegionRequest, GetRegionResponse,
-    GetStoreRequest, GetStoreResponse, PdRegion,
-  },
-  tikvpb::{BatchResp, batch_req, batch_resp},
-};
-use batch_h2::{MockBatchStore, ok_batch_resp, spawn_batch_store};
-use hio::{Either, IoResult, JoinHandle, chan::oneshot, select, try_spawn_local};
+use anydb_kv::{KeyspaceCodec, KvClient, ReadMode, RetryCfg, ScanReq, TiKvClient};
+use hio::Runtime;
 use hipstr::LocalHipStr;
-use prost::Message;
-use support::{H2Server, bootstrap_channel, encode, ok_header, send_unary};
+
+use route::{PdReply, PdRequest, pb_region, pd_region, single_region_client, spawn_route_pd};
+use store::{
+  spawn_lock_retry_store, spawn_row_capped_scan_store, spawn_split_retry_store,
+  spawn_scan_store,
+};
+use support::encode;
 
 type TestResult = Result<(), Box<dyn Error>>;
 type PairLi = Vec<(Vec<u8>, Vec<u8>)>;
@@ -82,178 +74,11 @@ impl ScanLog {
   }
 }
 
-type PdFuture = Pin<Box<dyn Future<Output = PdReply>>>;
-type PdHandler = Rc<dyn Fn(PdRequest) -> PdFuture>;
-
-enum PdRequest {
-  Region(GetRegionRequest),
-  Scan,
-}
-
-enum PdReply {
-  Region(Option<Box<PdRegion>>),
-  Scan(Vec<PdRegion>),
-}
-
-struct RoutePd {
-  transport: TiKvTransport,
-  stop: Option<oneshot::OneshotTx<()>>,
-  task: JoinHandle<IoResult<()>>,
-  boot_stop: oneshot::OneshotTx<()>,
-  boot_task: JoinHandle<IoResult<()>>,
-}
-
-impl RoutePd {
-  async fn shutdown(mut self) {
-    if let Some(stop) = self.stop.take() {
-      let _ = stop.send(());
-    }
-    let _ = self.task.await;
-    let _ = self.boot_stop.send(());
-    let _ = self.boot_task.await;
-  }
-}
-
-async fn spawn_route_pd(store_addr: String, handler: PdHandler) -> Result<RoutePd, Box<dyn Error>> {
-  let listener = listen((Ipv4Addr::LOCALHOST, 0))?;
-  let sock_addr = listener.local_addr()?;
-  let (stop_tx, stop_rx) = oneshot::channel::<()>();
-  let task = try_spawn_local(async move {
-    let mut stop_rx = stop_rx;
-    let (stream, _) = match select(listener.accept(), &mut stop_rx).await {
-      Either::Left(Ok(pair)) => pair,
-      Either::Left(Err(err)) => return Err(err),
-      Either::Right(_) => return Ok(()),
-    };
-    let (rx, tx) = stream.into_split();
-    let mut srv = H2Server::new(rx, tx);
-    srv.handshake().await?;
-    loop {
-      let (id, raw) = match select(srv.next_grpc_msg(), &mut stop_rx).await {
-        Either::Left(Ok(pair)) => pair,
-        Either::Left(Err(_)) | Either::Right(_) => break,
-      };
-      let header = Some(ok_header());
-      if let Ok(scan) = BatchScanRegionsRequest::decode(raw.as_slice())
-        && !scan.range_li.is_empty()
-      {
-        let region_li = match handler(PdRequest::Scan).await {
-          PdReply::Scan(region_li) => region_li,
-          PdReply::Region(_) => Vec::new(),
-        };
-        let resp = BatchScanRegionsResponse { header, region_li };
-        send_unary(&mut srv, id, &resp).await?;
-      } else if let Ok(req) = GetRegionRequest::decode(raw.as_slice()) {
-        let pd_region = match handler(PdRequest::Region(req)).await {
-          PdReply::Region(region) => region.map(|region| *region),
-          PdReply::Scan(_) => None,
-        };
-        let (region, leader) = match pd_region {
-          Some(region) => (region.region, region.leader),
-          None => (None, None),
-        };
-        let resp = GetRegionResponse {
-          header,
-          region,
-          leader,
-          ..GetRegionResponse::default()
-        };
-        send_unary(&mut srv, id, &resp).await?;
-      } else if let Ok(req) = GetStoreRequest::decode(raw.as_slice()) {
-        let resp = GetStoreResponse {
-          header,
-          store: Some(Store {
-            id: req.store_id,
-            address: store_addr.clone(),
-            state: StoreState::Up as i32,
-            ..Store::default()
-          }),
-        };
-        send_unary(&mut srv, id, &resp).await?;
-      }
-    }
-    Ok(())
-  })
-  .map_err(|_| "spawn route pd failed")?;
-  let channel = GrpcChannel::connect("127.0.0.1", sock_addr.port(), H2Cfg::default()).await?;
-  let pd = PdClient::with_channel(channel, 9, sock_addr.to_string());
-  let (boot_ch, boot_stop, boot_task) = bootstrap_channel().await?;
-  let transport = TiKvTransport::from_pd(Rc::new(pd), Rc::new(boot_ch), None);
-  Ok(RoutePd {
-    transport,
-    stop: Some(stop_tx),
-    task,
-    boot_stop,
-    boot_task,
-  })
-}
-
 fn test_codec(id: u32) -> KeyspaceCodec {
   KeyspaceCodec::new(
     KeyspaceId::new(id).expect("valid keyspace id"),
     &format!("ks_r11k5_{id}"),
   )
-}
-
-fn pd_peer() -> Peer {
-  Peer {
-    id: 1,
-    store_id: 1,
-    role: 0,
-    is_witness: false,
-  }
-}
-
-fn pd_region(id: u64, start_phys: &[u8], end_phys: &[u8], version: u64) -> PdRegion {
-  let start_key = if start_phys.is_empty() {
-    Vec::new()
-  } else {
-    encode(start_phys)
-  };
-  let end_key = if end_phys.is_empty() {
-    Vec::new()
-  } else {
-    encode(end_phys)
-  };
-  PdRegion {
-    region: Some(Region {
-      id,
-      start_key,
-      end_key,
-      region_epoch: Some(RegionEpoch {
-        conf_ver: 1,
-        version,
-      }),
-      peer_li: vec![pd_peer()],
-      ..Region::default()
-    }),
-    leader: Some(pd_peer()),
-    ..PdRegion::default()
-  }
-}
-
-fn pb_region(id: u64, start_phys: &[u8], end_phys: &[u8], version: u64) -> Region {
-  let start_key = if start_phys.is_empty() {
-    Vec::new()
-  } else {
-    encode(start_phys)
-  };
-  let end_key = if end_phys.is_empty() {
-    Vec::new()
-  } else {
-    encode(end_phys)
-  };
-  Region {
-    id,
-    start_key,
-    end_key,
-    region_epoch: Some(RegionEpoch {
-      conf_ver: 1,
-      version,
-    }),
-    peer_li: vec![pd_peer()],
-    ..Region::default()
-  }
 }
 
 fn scan_req(begin: &[u8], end: &[u8], limit: u32) -> ScanReq {
@@ -278,227 +103,6 @@ fn fast_retry_cfg(max_attempt: u32) -> RetryCfg {
     max_attempt,
     jitter_pct: 0,
   }
-}
-
-fn scan_rows(dataset: &PairLi, scan: &kvrpcpb::ScanRequest) -> Vec<kvrpcpb::KvPair> {
-  let mut rows: Vec<_> = dataset
-    .iter()
-    .filter(|(key, _)| {
-      if scan.reverse {
-        (scan.end_key.is_empty() || key.as_slice() >= scan.end_key.as_slice())
-          && (scan.start_key.is_empty() || key.as_slice() < scan.start_key.as_slice())
-      } else {
-        key.as_slice() >= scan.start_key.as_slice()
-          && (scan.end_key.is_empty() || key.as_slice() < scan.end_key.as_slice())
-      }
-    })
-    .cloned()
-    .collect();
-  if scan.reverse {
-    rows.sort_by(|left, right| right.0.cmp(&left.0));
-  } else {
-    rows.sort_by(|left, right| left.0.cmp(&right.0));
-  }
-  rows.truncate(scan.limit as usize);
-  rows
-    .into_iter()
-    .map(|(key, value)| kvrpcpb::KvPair {
-      key,
-      value: if scan.key_only { Vec::new() } else { value },
-      ..kvrpcpb::KvPair::default()
-    })
-    .collect()
-}
-
-fn record_scan_resp(
-  log: &Rc<ScanLog>,
-  scan: &kvrpcpb::ScanRequest,
-  resp: ScanResponse,
-) -> BatchResp {
-  let row_byte = resp
-    .pair_li
-    .iter()
-    .map(|pair| pair.key.len().saturating_add(pair.value.len()))
-    .sum();
-  let resp_byte = resp.encoded_len();
-  log.push(ScanPacket {
-    region_id: scan.context.as_ref().map_or(0, |ctx| ctx.region_id),
-    limit: scan.limit,
-    key_only: scan.key_only,
-    reverse: scan.reverse,
-    row_cnt: resp.pair_li.len(),
-    row_byte,
-    resp_byte,
-  });
-  BatchResp {
-    cmd: Some(batch_resp::Cmd::Scan(resp)),
-  }
-}
-
-fn spawn_scan_store(
-  dataset: Rc<PairLi>,
-  log: Rc<ScanLog>,
-) -> Result<MockBatchStore, Box<dyn Error>> {
-  spawn_batch_store(Rc::new(move |_, req| {
-    let dataset = Rc::clone(&dataset);
-    let log = Rc::clone(&log);
-    Box::pin(async move {
-      let Some(batch_req::Cmd::Scan(scan)) = req.cmd.as_ref() else {
-        return ok_batch_resp(&req);
-      };
-      let pair_li = scan_rows(&dataset, scan);
-      let resp = ScanResponse {
-        pair_li,
-        ..ScanResponse::default()
-      };
-      record_scan_resp(&log, scan, resp)
-    })
-  }))
-}
-
-fn spawn_row_capped_scan_store(
-  dataset: Rc<PairLi>,
-  log: Rc<ScanLog>,
-  row_max: usize,
-) -> Result<MockBatchStore, Box<dyn Error>> {
-  spawn_batch_store(Rc::new(move |_, req| {
-    let dataset = Rc::clone(&dataset);
-    let log = Rc::clone(&log);
-    Box::pin(async move {
-      let Some(batch_req::Cmd::Scan(scan)) = req.cmd.as_ref() else {
-        return ok_batch_resp(&req);
-      };
-      let mut pair_li = scan_rows(&dataset, scan);
-      pair_li.truncate(row_max);
-      let resp = ScanResponse {
-        pair_li,
-        ..ScanResponse::default()
-      };
-      record_scan_resp(&log, scan, resp)
-    })
-  }))
-}
-
-fn spawn_split_retry_store(
-  dataset: Rc<PairLi>,
-  log: Rc<ScanLog>,
-  current_region_li: Vec<Region>,
-) -> Result<MockBatchStore, Box<dyn Error>> {
-  let first = Rc::new(Cell::new(true));
-  spawn_batch_store(Rc::new(move |_, req| {
-    let dataset = Rc::clone(&dataset);
-    let log = Rc::clone(&log);
-    let first = Rc::clone(&first);
-    let current_region_li = current_region_li.clone();
-    Box::pin(async move {
-      let Some(batch_req::Cmd::Scan(scan)) = req.cmd.as_ref() else {
-        return ok_batch_resp(&req);
-      };
-      if first.replace(false) {
-        let resp = ScanResponse {
-          region_error: Some(Box::new(errorpb::Error {
-            epoch_not_match: Some(Box::new(errorpb::EpochNotMatch {
-              current_region_li,
-            })),
-            ..errorpb::Error::default()
-          })),
-          ..ScanResponse::default()
-        };
-        return record_scan_resp(&log, scan, resp);
-      }
-      let pair_li = scan_rows(&dataset, scan);
-      let resp = ScanResponse {
-        pair_li,
-        ..ScanResponse::default()
-      };
-      record_scan_resp(&log, scan, resp)
-    })
-  }))
-}
-
-fn spawn_lock_retry_store(
-  dataset: Rc<PairLi>,
-  log: Rc<ScanLog>,
-) -> Result<MockBatchStore, Box<dyn Error>> {
-  let first = Rc::new(Cell::new(true));
-  spawn_batch_store(Rc::new(move |_, req| {
-    let dataset = Rc::clone(&dataset);
-    let log = Rc::clone(&log);
-    let first = Rc::clone(&first);
-    Box::pin(async move {
-      let Some(batch_req::Cmd::Scan(scan)) = req.cmd.as_ref() else {
-        return ok_batch_resp(&req);
-      };
-      if first.replace(false) {
-        let mut rows = scan_rows(&dataset, scan);
-        let key = rows.first().map_or_else(Vec::new, |row| row.key.clone());
-        let lock = kvrpcpb::KvPair {
-          key: key.clone(),
-          error: Some(Box::new(KeyError {
-            locked: Some(Box::new(LockInfo {
-              primary_lock: key.clone(),
-              lock_version: 5,
-              key,
-              lock_ttl: 1_000,
-              txn_size: 1,
-              lock_type: 0,
-              lock_for_update_ts: 0,
-              use_async_commit: true,
-              min_commit_ts: 100,
-              secondary_li: Vec::new(),
-              duration_to_last_update_ms: 0,
-              shared_lock_li: Vec::new(),
-              is_txn_file: false,
-            })),
-            ..KeyError::default()
-          })),
-          ..kvrpcpb::KvPair::default()
-        };
-        rows.clear();
-        return record_scan_resp(
-          &log,
-          scan,
-          ScanResponse {
-            pair_li: vec![lock],
-            ..ScanResponse::default()
-          },
-        );
-      }
-      let pair_li = scan_rows(&dataset, scan);
-      record_scan_resp(
-        &log,
-        scan,
-        ScanResponse {
-          pair_li,
-          ..ScanResponse::default()
-        },
-      )
-    })
-  }))
-}
-
-async fn single_region_client(
-  codec: KeyspaceCodec,
-  store: MockBatchStore,
-  region_id: u64,
-) -> Result<(TiKvClient, RoutePd, MockBatchStore), Box<dyn Error>> {
-  let region = pd_region(region_id, &[], &[], 1);
-  let pd = spawn_route_pd(
-    store.addr.clone(),
-    Rc::new(move |req| {
-      let region = region.clone();
-      match req {
-        PdRequest::Region(_) => Box::pin(async move { PdReply::Region(Some(Box::new(region))) }),
-        PdRequest::Scan => Box::pin(async move { PdReply::Scan(vec![region]) }),
-      }
-    }),
-  )
-  .await?;
-  let client = pd
-    .transport
-    .client_for(codec)
-    .with_retry_cfg(fast_retry_cfg(3));
-  Ok((client, pd, store))
 }
 
 fn pair_byte(pair_li: &PairLi) -> usize {
