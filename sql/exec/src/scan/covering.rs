@@ -343,15 +343,6 @@ impl<B: KvClient> IndexLookUpExec<B> {
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<DataChunk>> {
-    if let Some(index) = self.index.as_mut() {
-      if index.range_is_empty() {
-        index.done = true;
-      }
-      if index.done {
-        return Ok(None);
-      }
-    }
-    self.prepare_covering_local(ctx).await?;
     ctx.checkpoint().await?;
     if let Some(limit) = self.limit
       && self.emitted >= limit as usize

@@ -194,23 +194,23 @@ impl<B: KvClient> IndexSide<B> {
     need_handle: bool,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<Option<CoprBatch>> {
-    if self.done {
+    if self.dag_done {
       return Ok(None);
     }
     if self.plan.is_none() {
       let Some(plan) = self.dag_plan_with(table, need_handle)? else {
-        self.done = true;
+        self.dag_done = true;
         return Ok(None);
       };
       self.plan = Some(plan);
     }
     if self.stream.is_none() {
       let Some(copr) = self.copr.as_ref().map(Rc::clone) else {
-        self.done = true;
+        self.dag_done = true;
         return Ok(None);
       };
       let Some(plan) = self.plan.as_ref() else {
-        self.done = true;
+        self.dag_done = true;
         return Ok(None);
       };
       // Record the exact index range predicate epoch once when the stream
@@ -246,7 +246,7 @@ impl<B: KvClient> IndexSide<B> {
       self.stream = Some(copr.open_stream(run));
     }
     let Some(stream) = self.stream.as_mut() else {
-      self.done = true;
+      self.dag_done = true;
       return Ok(None);
     };
     let page = ctx
@@ -255,7 +255,7 @@ impl<B: KvClient> IndexSide<B> {
       .map_err(Error::from)?;
     let Some(batch) = page else {
       self.stream = None;
-      self.done = true;
+      self.dag_done = true;
       return Ok(None);
     };
     ctx.usage.record_rpc(batch.usage, Some("external"));
