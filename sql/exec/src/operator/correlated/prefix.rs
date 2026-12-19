@@ -130,34 +130,45 @@ struct ProbeKey {
   handle: Option<Handle>,
 }
 
-/// Evaluates one residual predicate over cached payload rows for every outer
-/// row sharing one correlation key.
-fn apply_residual_hits<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
-  group_row_li: &[usize],
-  rows: &[DataRow],
-  payload_rows: &[DataRow],
-  residual: &Predicate,
-  outer: Option<&OuterRowCell>,
-  parent_outer: Option<&OuterRowCell>,
-  hits: &mut [bool],
-  ctx: &ExecContext<D, P, B>,
-) -> Result<()> {
-  if payload_rows.is_empty() {
-    return Ok(());
-  }
-  for &row_index in group_row_li {
-    fill_outer_stack(outer, parent_outer, &rows[row_index]);
-    let mut hit = false;
-    for (step, payload) in payload_rows.iter().enumerate() {
-      ctx.tick(step)?;
-      if residual.matches_in(payload, ctx)? {
-        hit = true;
-        break;
-      }
+/// Shared row context for evaluating one residual predicate over payloads.
+struct ProbeResidual<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient> {
+  rows: &'a [DataRow],
+  residual: &'a Predicate,
+  outer: Option<&'a OuterRowCell>,
+  parent_outer: Option<&'a OuterRowCell>,
+  ctx: &'a ExecContext<D, P, B>,
+}
+
+impl<D: SqlDialect, P: SysViewHostSpi, B: KvClient> ProbeResidual<'_, D, P, B> {
+  /// Evaluates one residual predicate over payload rows for every outer row
+  /// sharing one correlation key.
+  fn apply(
+    &self,
+    group_row_li: &[usize],
+    payload_rows: &[DataRow],
+    hits: &mut [bool],
+  ) -> Result<()> {
+    if payload_rows.is_empty() {
+      return Ok(());
     }
-    hits[row_index] = hit;
+    for &row_index in group_row_li {
+      fill_outer_stack(
+        self.outer,
+        self.parent_outer,
+        &self.rows[row_index],
+      );
+      let mut hit = false;
+      for (step, payload) in payload_rows.iter().enumerate() {
+        self.ctx.tick(step)?;
+        if self.residual.matches_in(payload, self.ctx)? {
+          hit = true;
+          break;
+        }
+      }
+      hits[row_index] = hit;
+    }
+    Ok(())
   }
-  Ok(())
 }
 
 impl<B: KvClient> DecorrelatedExists<B> {
@@ -254,16 +265,14 @@ impl<B: KvClient> DecorrelatedExists<B> {
           return Ok(None);
         };
         if let Some(payload_rows) = payload_cache.get(&key.bytes) {
-          apply_residual_hits(
-            &group_li[idx],
+          ProbeResidual {
             rows,
-            payload_rows,
             residual,
             outer,
             parent_outer,
-            &mut hits,
-            ctx,
-          )?;
+            ctx: &*ctx,
+          }
+          .apply(&group_li[idx], payload_rows, &mut hits)?;
         } else {
           uncached_idx_li.push(idx);
         }
@@ -342,16 +351,14 @@ impl<B: KvClient> DecorrelatedExists<B> {
               }
               payload_rows.push(payload);
             }
-            apply_residual_hits(
-              &group_li[key_idx],
+            ProbeResidual {
               rows,
-              &payload_rows,
               residual,
               outer,
               parent_outer,
-              &mut hits,
-              ctx,
-            )?;
+              ctx: &*ctx,
+            }
+            .apply(&group_li[key_idx], &payload_rows, &mut hits)?;
             payload_cache.insert(key_bytes, payload_rows);
           } else {
             let hit = !kept.is_empty();
