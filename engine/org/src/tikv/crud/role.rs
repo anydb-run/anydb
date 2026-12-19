@@ -105,26 +105,53 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
     else {
       return Ok(Tso::ZERO);
     };
+    if role.org_id != org_id || role.engine != engine || role.role_id != role_id {
+      return Err(Error::CorruptValue);
+    }
     self
       .ensure_admin_role_remains(&org, &role, None, start_ts, budget)
       .await?;
+    let mut mutation_li = vec![
+      MutationEntry::lock(&org_key(org_id)).with_assertion(Assertion::Exist),
+      MutationEntry::put(&org_rbac_fence_key(org_id), &start_ts.to_be_bytes()),
+    ];
+    self
+      .append_role_delete_mutations(&role, start_ts, budget, &mut mutation_li)
+      .await?;
+    let commit_ts = self
+      .mutate(start_ts, mutation_li, &role_row_key, budget)
+      .await?;
+    Ok(Tso::new(commit_ts))
+  }
+
+  /// Appends deletions of one role primary row, its name index, ACL rows,
+  /// platform binding and both directions of every membership edge.
+  ///
+  /// Callers add the org lock and RBAC fence so the cleanup serializes with
+  /// every other role transition of the same organization.
+  pub(crate) async fn append_role_delete_mutations(
+    &self,
+    role: &OrgRole,
+    ts: u64,
+    budget: TimeoutBudget,
+    mutation_li: &mut Vec<MutationEntry>,
+  ) -> Result<()> {
+    let org_id = role.org_id;
+    let engine = role.engine;
+    let role_id = role.role_id;
+    mutation_li.push(MutationEntry::delete(&org_role_key(org_id, engine, role_id)));
     let name_key = org_role_name_key(org_id, engine, role.name.as_str());
     let owns_name = self
-      .get_one(&name_key, start_ts, budget)
+      .get_one(&name_key, ts, budget)
       .await?
       .map(|raw| decode_u64_be(&raw))
       .transpose()?
       == Some(role_id.get());
-    let mut mutation_li = vec![
-      MutationEntry::lock(&org_key(org_id)).with_assertion(Assertion::Exist),
-      MutationEntry::put(&org_rbac_fence_key(org_id), &start_ts.to_be_bytes()),
-      MutationEntry::delete(&role_row_key),
-    ];
     if owns_name {
       mutation_li.push(MutationEntry::delete(&name_key));
     }
     let acl_begin = acl_key(org_id, engine, role_id, "");
-    for (key, _) in self.scan_prefix(acl_begin, start_ts, budget).await? {
+    for (key, _) in self.scan_prefix(acl_begin, ts, budget).await? {
       let Some((key_org, key_engine, key_role, _)) = parse_acl_key(&key) else {
         return Err(Error::CorruptKey);
       };
@@ -134,7 +161,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
       mutation_li.push(MutationEntry::delete(&key));
     }
     let binding_key = platform_binding_key(org_id, engine, role_id);
-    if self.get_one(&binding_key, start_ts, budget).await?.is_some() {
+    if self.get_one(&binding_key, ts, budget).await?.is_some() {
       mutation_li.push(MutationEntry::delete(&binding_key));
     }
     let mut edge_key = HashSet::with_capacity(16);
@@ -142,7 +169,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
       org_role_member_prefix(org_id, engine, role_id),
       org_role_member_rev_prefix(org_id, engine, role_id),
     ] {
-      let pair_li = self.scan_prefix(prefix, start_ts, budget).await?;
+      let pair_li = self.scan_prefix(prefix, ts, budget).await?;
       for (key, _) in pair_li {
         // Both directions must go: deleting only the scanned side would leave
         // the paired index row pointing at a role that no longer exists.
@@ -160,10 +187,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
     for key in edge_key {
       mutation_li.push(MutationEntry::delete(&key));
     }
-    let commit_ts = self
-      .mutate(start_ts, mutation_li, &role_row_key, budget)
-      .await?;
-    Ok(Tso::new(commit_ts))
+    Ok(())
   }
 
   /// Loads one role by identifier.

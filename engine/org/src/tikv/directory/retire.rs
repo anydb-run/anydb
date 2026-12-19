@@ -17,7 +17,7 @@ use crate::{
   key::{
     db_install_key, db_name_key, db_org_index_key, db_request_org_prefix, db_resource_key,
     db_retire_all_prefix, db_retire_key, decode_u64_be, grant_db_prefix, grant_key, grant_rev_key,
-    grant_user_prefix, org_key, org_role_key, org_role_name_key, parse_db_retire_key,
+    grant_user_prefix, org_key, org_rbac_fence_key, org_role_key, parse_db_retire_key,
     parse_grant_key, parse_grant_rev_key, user_key, user_name_key, user_org_index_key,
   },
   model::{DbResource, DbRetirePhase, UserRecord},
@@ -620,6 +620,10 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
             if self.get_one(&org_key(org_id), ts, budget).await?.is_some() {
               mutation_li
                 .push(MutationEntry::lock(&org_key(org_id)).with_assertion(Assertion::Exist));
+              mutation_li.push(MutationEntry::put(
+                &org_rbac_fence_key(org_id),
+                &ts.to_be_bytes(),
+              ));
             }
             let name_key =
               db_name_key(org_id, resource.namespace, engine, resource.name.as_str());
@@ -645,14 +649,9 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
                 {
                   return Err(Error::CorruptValue);
                 }
-                mutation_li.push(MutationEntry::delete(&role_key).with_assertion(Assertion::Exist));
-                let role_name_key = org_role_name_key(org_id, engine, role.name.as_str());
-                if let Some(raw) = self.get_one(&role_name_key, ts, budget).await?
-                  && decode_u64_be(&raw)? == role.role_id.get()
-                {
-                  mutation_li
-                    .push(MutationEntry::delete(&role_name_key).with_assertion(Assertion::Exist));
-                }
+                self
+                  .append_role_delete_mutations(&role, ts, budget, &mut mutation_li)
+                  .await?;
               }
               let user_key = user_key(org_id, locator.user_id);
               if let Some(raw) = self.get_one(&user_key, ts, budget).await?
