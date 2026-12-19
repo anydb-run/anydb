@@ -217,7 +217,7 @@ impl<B: KvClient> SqlTxn<B> {
         begin = cursor;
       }
     }
-    let page = if begin >= end {
+    let page = if !end.is_empty() && begin >= end {
       Vec::new()
     } else {
       self
@@ -238,9 +238,9 @@ impl<B: KvClient> SqlTxn<B> {
     };
     let page_full = page.len() >= SIDECAR_CALIBRATION_SHARD_MAX as usize;
     let next_cursor = if page_full {
-      page.last().map(|(key, _)| next_key(key)).filter(|next| {
+      page.last().map(|(key, _)| key.clone()).filter(|next| {
         let next = next.as_slice();
-        next < end.as_slice() && next > begin.as_slice()
+        (end.is_empty() || next < end.as_slice()) && next > begin.as_slice()
       })
     } else {
       None
