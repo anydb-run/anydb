@@ -1,5 +1,3 @@
-#![allow(clippy::too_many_arguments)]
-
 //! TiKV implementation of the protocol-agnostic admin control plane.
 
 use core::array::from_fn;

@@ -11,6 +11,9 @@ use anydb_admin_core::{
   UsageManifest, UsageManifestDetail, UsageManifestRow, UsageReading,
   rule::usage::scope_through_hour,
 };
+use anydb_admin_core::spi::{
+  AdminScanReq, UsageDetailReq, UsageDetailScanReq, UsageKeyReq, UsagePendingReq,
+};
 use anydb_base::{
   AuthCredential, DatabaseId, EngineKind, KeyspaceId, OrgId, RoleId, RoleScope, TimeoutBudget,
   UsageSlice, UserId,
@@ -320,15 +323,18 @@ impl MemoryPublisher {
 impl UsageAdminSpi for MemoryPublisher {
   async fn publish_pending_usage(
     &self,
-    identity: &AdminIdentity,
-    org_id: OrgId,
-    month: u32,
-    engine: EngineKind,
-    db_id: DatabaseId,
-    name: &str,
-    source: u64,
-    _budget: TimeoutBudget,
+    req: UsagePendingReq<'_>,
   ) -> Result<bool, AdminError> {
+    let UsagePendingReq {
+      identity,
+      org_id,
+      month,
+      engine,
+      db_id,
+      name,
+      source,
+      budget: _,
+    } = req;
     identity.require_platform()?;
     let key = (org_id.get(), month, engine.as_str().to_owned(), db_id.get());
     self.events.borrow_mut().push(format!(
@@ -446,50 +452,28 @@ impl UsageAdminSpi for MemoryPublisher {
 
   async fn get_usage_manifest(
     &self,
-    _identity: &AdminIdentity,
-    _org_id: Option<OrgId>,
-    _month: u32,
-    _engine: EngineKind,
-    _db_id: DatabaseId,
-    _budget: TimeoutBudget,
+    _req: UsageKeyReq<'_>,
   ) -> Result<Option<UsageManifest>, AdminError> {
     unreachable!("not used by MemoryPublisher")
   }
 
   async fn get_usage_detail(
     &self,
-    _identity: &AdminIdentity,
-    _org_id: Option<OrgId>,
-    _month: u32,
-    _user_id: UserId,
-    _engine: EngineKind,
-    _db_id: DatabaseId,
-    _budget: TimeoutBudget,
+    _req: UsageDetailReq<'_>,
   ) -> Result<Option<UsageManifestDetail>, AdminError> {
     unreachable!("not used by MemoryPublisher")
   }
 
   async fn scan_usage_manifest(
     &self,
-    _identity: &AdminIdentity,
-    _org_id: Option<OrgId>,
-    _month: Option<u32>,
-    _after: Option<&[u8]>,
-    _limit: usize,
-    _budget: TimeoutBudget,
+    _req: AdminScanReq<'_>,
   ) -> Result<Page<UsageManifestRow>, AdminError> {
     unreachable!("not used by MemoryPublisher")
   }
 
   async fn scan_usage_detail(
     &self,
-    _identity: &AdminIdentity,
-    _org_id: Option<OrgId>,
-    _month: Option<u32>,
-    _user_id: Option<UserId>,
-    _after: Option<&[u8]>,
-    _limit: usize,
-    _budget: TimeoutBudget,
+    _req: UsageDetailScanReq<'_>,
   ) -> Result<Page<UsageDetailRow>, AdminError> {
     unreachable!("not used by MemoryPublisher")
   }

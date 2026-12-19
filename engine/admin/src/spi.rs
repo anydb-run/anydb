@@ -1,5 +1,3 @@
-#![allow(clippy::too_many_arguments)]
-
 //! Static-dispatch control-plane traits shared across database engines.
 //!
 //! Every trait uses RPITIT (`impl Future<Output = ...>`) with zero `dyn`
@@ -22,6 +20,111 @@ use crate::{
     UserView,
   },
 };
+
+/// Request to provision a database and its default user from a request ticket.
+pub struct DbCreateReq<'a, E: DbEngine> {
+  pub identity: &'a AdminIdentity,
+  pub req: DbRequest,
+  pub engine: &'a E,
+  pub name: &'a str,
+  pub verifier: &'a [u8],
+  pub budget: TimeoutBudget,
+}
+
+/// Request to bind an existing login role to an organization user.
+pub struct UserBindReq<'a> {
+  pub identity: &'a AdminIdentity,
+  pub org_id: Option<OrgId>,
+  pub user_id: UserId,
+  pub engine: EngineKind,
+  pub role_id: RoleId,
+  pub budget: TimeoutBudget,
+}
+
+/// Request to rotate the credential of an existing login role.
+pub struct UserRotateReq<'a, E: DbEngine> {
+  pub identity: &'a AdminIdentity,
+  pub org_id: Option<OrgId>,
+  pub engine: &'a E,
+  pub role_id: RoleId,
+  pub verifier: &'a [u8],
+  pub budget: TimeoutBudget,
+}
+
+/// Request to register a pending monthly usage manifest.
+pub struct UsagePendingReq<'a> {
+  pub identity: &'a AdminIdentity,
+  pub org_id: OrgId,
+  pub month: u32,
+  pub engine: EngineKind,
+  pub db_id: DatabaseId,
+  pub name: &'a str,
+  pub source: u64,
+  pub budget: TimeoutBudget,
+}
+
+/// Request to read or validate one confirmed usage key.
+pub struct UsageKeyReq<'a> {
+  pub identity: &'a AdminIdentity,
+  pub org_id: Option<OrgId>,
+  pub month: u32,
+  pub engine: EngineKind,
+  pub db_id: DatabaseId,
+  pub budget: TimeoutBudget,
+}
+
+/// Request to read one published user usage detail.
+pub struct UsageDetailReq<'a> {
+  pub identity: &'a AdminIdentity,
+  pub org_id: Option<OrgId>,
+  pub month: u32,
+  pub user_id: UserId,
+  pub engine: EngineKind,
+  pub db_id: DatabaseId,
+  pub budget: TimeoutBudget,
+}
+
+/// Request to scan published usage rows with an optional cursor page.
+pub struct AdminScanReq<'a> {
+  pub identity: &'a AdminIdentity,
+  pub org_id: Option<OrgId>,
+  pub month: Option<u32>,
+  pub after: Option<&'a [u8]>,
+  pub limit: usize,
+  pub budget: TimeoutBudget,
+}
+
+/// Request to scan published user usage details with optional filters.
+pub struct UsageDetailScanReq<'a> {
+  pub identity: &'a AdminIdentity,
+  pub org_id: Option<OrgId>,
+  pub month: Option<u32>,
+  pub user_id: Option<UserId>,
+  pub after: Option<&'a [u8]>,
+  pub limit: usize,
+  pub budget: TimeoutBudget,
+}
+
+/// Request to publish or update one database bill.
+pub struct BillPublishReq<'a> {
+  pub identity: &'a AdminIdentity,
+  pub org_id: OrgId,
+  pub month: u32,
+  pub engine: EngineKind,
+  pub db_id: DatabaseId,
+  pub bill: &'a Bill,
+  pub budget: TimeoutBudget,
+}
+
+/// Request to read the confirmed usage version stamp for one database.
+pub struct UsageVersionReq<'a> {
+  pub identity: &'a AdminIdentity,
+  pub org_id: OrgId,
+  pub month: u32,
+  pub engine: EngineKind,
+  pub db_id: DatabaseId,
+  pub budget: TimeoutBudget,
+}
 
 /// Organization and database directory operations.
 pub trait OrgAdminSpi {
@@ -73,12 +176,7 @@ pub trait OrgAdminSpi {
   /// Provisions a database and its default user from a request ticket.
   fn db_create<E: DbEngine>(
     &self,
-    identity: &AdminIdentity,
-    req: DbRequest,
-    engine: &E,
-    name: &str,
-    verifier: &[u8],
-    budget: TimeoutBudget,
+    req: DbCreateReq<'_, E>,
   ) -> impl Future<Output = Result<DbReceipt>>;
 
   /// Looks up an existing database creation receipt.
@@ -143,23 +241,13 @@ pub trait UserAdminSpi {
   /// Binds an existing login role to an organization user.
   fn user_bind(
     &self,
-    identity: &AdminIdentity,
-    org_id: Option<OrgId>,
-    user_id: UserId,
-    engine: EngineKind,
-    role_id: RoleId,
-    budget: TimeoutBudget,
+    req: UserBindReq<'_>,
   ) -> impl Future<Output = Result<MutationCommit>>;
 
   /// Rotates the credential of an existing login role.
   fn user_rotate<E: DbEngine>(
     &self,
-    identity: &AdminIdentity,
-    org_id: Option<OrgId>,
-    engine: &E,
-    role_id: RoleId,
-    verifier: &[u8],
-    budget: TimeoutBudget,
+    req: UserRotateReq<'_, E>,
   ) -> impl Future<Output = Result<MutationCommit>>;
 
   /// Enables or disables an organization user.
@@ -383,14 +471,7 @@ pub trait UsageAdminSpi {
   /// Idempotently registers a pending monthly manifest row (platform only).
   fn publish_pending_usage(
     &self,
-    identity: &AdminIdentity,
-    org_id: OrgId,
-    month: u32,
-    engine: EngineKind,
-    db_id: DatabaseId,
-    name: &str,
-    source: u64,
-    budget: TimeoutBudget,
+    req: UsagePendingReq<'_>,
   ) -> impl Future<Output = Result<bool>>;
 
   /// Atomically publishes user details and the whole-database manifest in one transaction (platform only).
@@ -406,35 +487,19 @@ pub trait UsageAdminSpi {
   /// Reads and validates one published database manifest.
   fn get_usage_manifest(
     &self,
-    identity: &AdminIdentity,
-    org_id: Option<OrgId>,
-    month: u32,
-    engine: EngineKind,
-    db_id: DatabaseId,
-    budget: TimeoutBudget,
+    req: UsageKeyReq<'_>,
   ) -> impl Future<Output = Result<Option<UsageManifest>>>;
 
   /// Reads and validates one published user detail against its manifest watermark.
   fn get_usage_detail(
     &self,
-    identity: &AdminIdentity,
-    org_id: Option<OrgId>,
-    month: u32,
-    user_id: UserId,
-    engine: EngineKind,
-    db_id: DatabaseId,
-    budget: TimeoutBudget,
+    req: UsageDetailReq<'_>,
   ) -> impl Future<Output = Result<Option<UsageManifestDetail>>>;
 
   /// Scans published database usage manifests matching optional filters.
   fn scan_usage_manifest(
     &self,
-    identity: &AdminIdentity,
-    org_id: Option<OrgId>,
-    month: Option<u32>,
-    after: Option<&[u8]>,
-    limit: usize,
-    budget: TimeoutBudget,
+    req: AdminScanReq<'_>,
   ) -> impl Future<Output = Result<Page<UsageManifestRow>>>;
 
   /// Scans published user usage details matching optional filters.
@@ -443,13 +508,7 @@ pub trait UsageAdminSpi {
   /// filtered out; conflicting details fail with `Error::Conflict`.
   fn scan_usage_detail(
     &self,
-    identity: &AdminIdentity,
-    org_id: Option<OrgId>,
-    month: Option<u32>,
-    user_id: Option<UserId>,
-    after: Option<&[u8]>,
-    limit: usize,
-    budget: TimeoutBudget,
+    req: UsageDetailScanReq<'_>,
   ) -> impl Future<Output = Result<Page<UsageDetailRow>>>;
 
   /// Reconciles one interrupted usage source from verified original evidence (platform only).
@@ -477,13 +536,7 @@ pub trait BillAdminSpi {
   /// Atomically publishes or updates a database bill after checking confirmed usage (platform only).
   fn publish_bill(
     &self,
-    identity: &AdminIdentity,
-    org_id: OrgId,
-    month: u32,
-    engine: EngineKind,
-    db_id: DatabaseId,
-    bill: &Bill,
-    budget: TimeoutBudget,
+    req: BillPublishReq<'_>,
   ) -> impl Future<Output = Result<bool>>;
 
   /// Reads and validates one bill against its referenced usage manifest.
@@ -492,12 +545,7 @@ pub trait BillAdminSpi {
   /// unconfirmed or its version differs from the bill reference.
   fn get_bill(
     &self,
-    identity: &AdminIdentity,
-    org_id: Option<OrgId>,
-    month: u32,
-    engine: EngineKind,
-    db_id: DatabaseId,
-    budget: TimeoutBudget,
+    req: UsageKeyReq<'_>,
   ) -> impl Future<Output = Result<Option<Bill>>>;
 
   /// Scans and validates bill rows visible to `identity`.
@@ -506,12 +554,7 @@ pub trait BillAdminSpi {
   /// snapshot; missing or mismatched manifests fail with `Error::Conflict`.
   fn scan_bill_page(
     &self,
-    identity: &AdminIdentity,
-    org_id: Option<OrgId>,
-    month: Option<u32>,
-    after: Option<&[u8]>,
-    limit: usize,
-    budget: TimeoutBudget,
+    req: AdminScanReq<'_>,
   ) -> impl Future<Output = Result<Page<BillEntryRow>>>;
 
   /// Atomically publishes an idempotent payment record (platform only).
@@ -537,23 +580,13 @@ pub trait BillAdminSpi {
   /// Scans payment rows visible to `identity`.
   fn scan_payment_page(
     &self,
-    identity: &AdminIdentity,
-    org_id: Option<OrgId>,
-    month: Option<u32>,
-    after: Option<&[u8]>,
-    limit: usize,
-    budget: TimeoutBudget,
+    req: AdminScanReq<'_>,
   ) -> impl Future<Output = Result<Page<PaymentEntryRow>>>;
 
   /// Reads the confirmed usage version stamp for `(org_id, month, engine, db_id)`.
   fn confirmed_usage_version(
     &self,
-    identity: &AdminIdentity,
-    org_id: OrgId,
-    month: u32,
-    engine: EngineKind,
-    db_id: DatabaseId,
-    budget: TimeoutBudget,
+    req: UsageVersionReq<'_>,
   ) -> impl Future<Output = Result<UsageVersion>>;
 }
 

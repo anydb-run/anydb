@@ -25,7 +25,10 @@ use crate::{
     bill::valid_month,
     usage::{View, resolve_total, resolve_user},
   },
-  spi::{UsageAdminSpi, UsageManifestDetail},
+  spi::{
+    AdminScanReq, UsageAdminSpi, UsageDetailReq, UsageDetailScanReq, UsageKeyReq,
+    UsageManifestDetail, UsagePendingReq,
+  },
 };
 
 fn build_field(engine: EngineKind, db_id: DatabaseId) -> Result<String> {
@@ -144,15 +147,18 @@ impl<B: KvClient + Clone + 'static> TiKvAdminPlane<B> {
 impl<B: KvClient + Clone + 'static> UsageAdminSpi for TiKvAdminPlane<B> {
   async fn publish_pending_usage(
     &self,
-    identity: &AdminIdentity,
-    org_id: OrgId,
-    month: u32,
-    engine: EngineKind,
-    db_id: DatabaseId,
-    name: &str,
-    source: u64,
-    budget: TimeoutBudget,
+    req: UsagePendingReq<'_>,
   ) -> Result<bool> {
+    let UsagePendingReq {
+      identity,
+      org_id,
+      month,
+      engine,
+      db_id,
+      name,
+      source,
+      budget,
+    } = req;
     identity.require_platform()?;
     if org_id.get() == 0 || source == 0 || name.is_empty() || !valid_month(month) {
       return Err(Error::Snapshot);
@@ -336,13 +342,16 @@ impl<B: KvClient + Clone + 'static> UsageAdminSpi for TiKvAdminPlane<B> {
 
   async fn get_usage_manifest(
     &self,
-    identity: &AdminIdentity,
-    org_id: Option<OrgId>,
-    month: u32,
-    engine: EngineKind,
-    db_id: DatabaseId,
-    budget: TimeoutBudget,
+    req: UsageKeyReq<'_>,
   ) -> Result<Option<UsageManifest>> {
+    let UsageKeyReq {
+      identity,
+      org_id,
+      month,
+      engine,
+      db_id,
+      budget,
+    } = req;
     identity.require_viewer()?;
     if !valid_month(month) {
       return Err(Error::Snapshot);
@@ -362,14 +371,17 @@ impl<B: KvClient + Clone + 'static> UsageAdminSpi for TiKvAdminPlane<B> {
 
   async fn get_usage_detail(
     &self,
-    identity: &AdminIdentity,
-    org_id: Option<OrgId>,
-    month: u32,
-    user_id: UserId,
-    engine: EngineKind,
-    db_id: DatabaseId,
-    budget: TimeoutBudget,
+    req: UsageDetailReq<'_>,
   ) -> Result<Option<UsageManifestDetail>> {
+    let UsageDetailReq {
+      identity,
+      org_id,
+      month,
+      user_id,
+      engine,
+      db_id,
+      budget,
+    } = req;
     identity.require_viewer()?;
     if !valid_month(month) || user_id.get() == 0 {
       return Err(Error::Snapshot);
@@ -416,13 +428,16 @@ impl<B: KvClient + Clone + 'static> UsageAdminSpi for TiKvAdminPlane<B> {
 
   async fn scan_usage_manifest(
     &self,
-    identity: &AdminIdentity,
-    org_id: Option<OrgId>,
-    month: Option<u32>,
-    after: Option<&[u8]>,
-    limit: usize,
-    budget: TimeoutBudget,
+    req: AdminScanReq<'_>,
   ) -> Result<Page<UsageManifestRow>> {
+    let AdminScanReq {
+      identity,
+      org_id,
+      month,
+      after,
+      limit,
+      budget,
+    } = req;
     identity.require_viewer()?;
     if let Some(m) = month
       && !valid_month(m)
@@ -493,14 +508,17 @@ impl<B: KvClient + Clone + 'static> UsageAdminSpi for TiKvAdminPlane<B> {
 
   async fn scan_usage_detail(
     &self,
-    identity: &AdminIdentity,
-    org_id: Option<OrgId>,
-    month: Option<u32>,
-    user_id: Option<UserId>,
-    after: Option<&[u8]>,
-    limit: usize,
-    budget: TimeoutBudget,
+    req: UsageDetailScanReq<'_>,
   ) -> Result<Page<UsageDetailRow>> {
+    let UsageDetailScanReq {
+      identity,
+      org_id,
+      month,
+      user_id,
+      after,
+      limit,
+      budget,
+    } = req;
     identity.require_viewer()?;
     if let Some(m) = month
       && !valid_month(m)

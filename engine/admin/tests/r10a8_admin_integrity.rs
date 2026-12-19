@@ -5,6 +5,9 @@ use anydb_admin_core::{
   OrgAdminSpi, TiKvAdminPlane, UsageAdminSpi, UsageDetail, UsageManifest, UsageReading,
   UsageVersion, UserAdminSpi, key::{usage_detail_key, usage_manifest_key},
 };
+use anydb_admin_core::spi::{
+  AdminScanReq, BillPublishReq, DbCreateReq, UsageDetailScanReq, UsageKeyReq, UsageVersionReq,
+};
 use anydb_base::{
   AuthCredential, EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget, cpu::ORG_WEIGHT_DEFAULT,
 };
@@ -92,19 +95,19 @@ fn same_timestamp_rename_rejects_tampered_shares() {
     let org_id = plane.org_ensure(&plat, 30, 1, budget()).await.expect("org");
     let tenant = tenant_identity(org_id.get());
     let mut receipt = plane
-      .db_create(
-        &tenant,
-        DbRequest {
+      .db_create(DbCreateReq {
+        identity: &tenant,
+        req: DbRequest {
           source: 30,
           binding: 1,
           namespace: 1,
           ticket: 7101,
         },
-        &MockPgEngine,
-        "prod_db",
-        b"SCRAM-SHA-256:v1",
-        budget(),
-      )
+        engine: &MockPgEngine,
+        name: "prod_db",
+        verifier: b"SCRAM-SHA-256:v1",
+        budget: budget(),
+      })
       .await
       .expect("create db");
     let month = 202503_u32;
@@ -154,19 +157,19 @@ fn scan_detail_uses_month_prefix_and_filters_orphans() {
     let org_id = plane.org_ensure(&plat, 30, 2, budget()).await.expect("org");
     let tenant = tenant_identity(org_id.get());
     let receipt = plane
-      .db_create(
-        &tenant,
-        DbRequest {
+      .db_create(DbCreateReq {
+        identity: &tenant,
+        req: DbRequest {
           source: 30,
           binding: 2,
           namespace: 1,
           ticket: 7102,
         },
-        &MockPgEngine,
-        "prod_db",
-        b"SCRAM-SHA-256:v1",
-        budget(),
-      )
+        engine: &MockPgEngine,
+        name: "prod_db",
+        verifier: b"SCRAM-SHA-256:v1",
+        budget: budget(),
+      })
       .await
       .expect("create db");
     let db_id = receipt.resource.db_id;
@@ -231,7 +234,15 @@ fn scan_detail_uses_month_prefix_and_filters_orphans() {
     );
 
     let feb_page = plane
-      .scan_usage_detail(&tenant, None, Some(202502), None, None, 10, budget())
+      .scan_usage_detail(UsageDetailScanReq {
+        identity: &tenant,
+        org_id: None,
+        month: Some(202502),
+        user_id: None,
+        after: None,
+        limit: 10,
+        budget: budget(),
+      })
       .await
       .expect("scan feb");
     assert_eq!(feb_page.item_li.len(), 2, "orphan detail must be filtered");
@@ -239,7 +250,15 @@ fn scan_detail_uses_month_prefix_and_filters_orphans() {
 
     let scan_before = cluster.scan_call_cnt();
     let mar_page = plane
-      .scan_usage_detail(&tenant, None, Some(202503), None, None, 2, budget())
+      .scan_usage_detail(UsageDetailScanReq {
+        identity: &tenant,
+        org_id: None,
+        month: Some(202503),
+        user_id: None,
+        after: None,
+        limit: 2,
+        budget: budget(),
+      })
       .await
       .expect("scan mar");
     assert_eq!(mar_page.item_li.len(), 2);
@@ -261,7 +280,15 @@ fn scan_detail_uses_month_prefix_and_filters_orphans() {
     );
     assert!(matches!(
       plane
-        .scan_usage_detail(&tenant, None, Some(202502), None, None, 10, budget())
+        .scan_usage_detail(UsageDetailScanReq {
+          identity: &tenant,
+          org_id: None,
+          month: Some(202502),
+          user_id: None,
+          after: None,
+          limit: 10,
+          budget: budget(),
+        })
         .await,
       Err(Error::Conflict(_))
     ));
@@ -279,19 +306,19 @@ fn bill_reads_reject_missing_or_mismatched_usage_manifest() {
     let org_id = plane.org_ensure(&plat, 30, 3, budget()).await.expect("org");
     let tenant = tenant_identity(org_id.get());
     let receipt = plane
-      .db_create(
-        &tenant,
-        DbRequest {
+      .db_create(DbCreateReq {
+        identity: &tenant,
+        req: DbRequest {
           source: 30,
           binding: 3,
           namespace: 1,
           ticket: 7103,
         },
-        &MockPgEngine,
-        "prod_db",
-        b"SCRAM-SHA-256:v1",
-        budget(),
-      )
+        engine: &MockPgEngine,
+        name: "prod_db",
+        verifier: b"SCRAM-SHA-256:v1",
+        budget: budget(),
+      })
       .await
       .expect("create db");
     let month = 202503_u32;
@@ -306,7 +333,14 @@ fn bill_reads_reject_missing_or_mismatched_usage_manifest() {
         .expect("publish usage")
     );
     let version: UsageVersion = plane
-      .confirmed_usage_version(&tenant, org_id, month, EngineKind::Pg, db_id, budget())
+      .confirmed_usage_version(UsageVersionReq {
+        identity: &tenant,
+        org_id,
+        month,
+        engine: EngineKind::Pg,
+        db_id,
+        budget: budget(),
+      })
       .await
       .expect("version");
     let bill = Bill {
@@ -322,13 +356,28 @@ fn bill_reads_reject_missing_or_mismatched_usage_manifest() {
     };
     assert!(
       plane
-        .publish_bill(&plat, org_id, month, EngineKind::Pg, db_id, &bill, budget())
+        .publish_bill(BillPublishReq {
+          identity: &plat,
+          org_id,
+          month,
+          engine: EngineKind::Pg,
+          db_id,
+          bill: &bill,
+          budget: budget(),
+        })
         .await
         .expect("publish bill")
     );
     assert!(
       plane
-        .get_bill(&tenant, None, month, EngineKind::Pg, db_id, budget())
+        .get_bill(UsageKeyReq {
+          identity: &tenant,
+          org_id: None,
+          month,
+          engine: EngineKind::Pg,
+          db_id,
+          budget: budget(),
+        })
         .await
         .expect("bill read")
         .is_some()
@@ -345,13 +394,27 @@ fn bill_reads_reject_missing_or_mismatched_usage_manifest() {
     );
     assert!(matches!(
       plane
-        .get_bill(&tenant, None, month, EngineKind::Pg, db_id, budget())
+        .get_bill(UsageKeyReq {
+          identity: &tenant,
+          org_id: None,
+          month,
+          engine: EngineKind::Pg,
+          db_id,
+          budget: budget(),
+        })
         .await,
       Err(Error::Conflict(_))
     ));
     assert!(matches!(
       plane
-        .scan_bill_page(&tenant, None, Some(month), None, 10, budget())
+        .scan_bill_page(AdminScanReq {
+          identity: &tenant,
+          org_id: None,
+          month: Some(month),
+          after: None,
+          limit: 10,
+          budget: budget(),
+        })
         .await,
       Err(Error::Conflict(_))
     ));
@@ -366,7 +429,14 @@ fn bill_reads_reject_missing_or_mismatched_usage_manifest() {
     raw_write(&cluster, &manifest_key, None);
     assert!(matches!(
       plane
-        .get_bill(&tenant, None, month, EngineKind::Pg, db_id, budget())
+        .get_bill(UsageKeyReq {
+          identity: &tenant,
+          org_id: None,
+          month,
+          engine: EngineKind::Pg,
+          db_id,
+          budget: budget(),
+        })
         .await,
       Err(Error::Conflict(_))
     ));

@@ -5,6 +5,10 @@ use anydb_admin_core::{
   OrgAdminSpi, Payment, TiKvAdminPlane, UsageAdminSpi, UsageManifestDetail, UsageReading,
   UsageVersion, UserAdminSpi, UserBill,
 };
+use anydb_admin_core::spi::{
+  AdminScanReq, BillPublishReq, DbCreateReq, UsageDetailReq, UsageKeyReq, UsagePendingReq,
+  UsageVersionReq,
+};
 use anydb_base::{AuthCredential, EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_org::{DbEngine, DbInstall, DbRequest, InstallFuture, Result as OrgResult};
@@ -134,14 +138,14 @@ fn org_db_user_and_grant_flow() {
       ticket: 5001,
     };
     let receipt = plane
-      .db_create(
-        &tenant_a,
+      .db_create(DbCreateReq {
+        identity: &tenant_a,
         req,
-        &MockPgEngine,
-        "app_db",
-        b"SCRAM-SHA-256:v1",
-        budget(),
-      )
+        engine: &MockPgEngine,
+        name: "app_db",
+        verifier: b"SCRAM-SHA-256:v1",
+        budget: budget(),
+      })
       .await
       .expect("create db");
     assert_eq!(receipt.resource.reservation.org_id, org_a);
@@ -410,14 +414,14 @@ fn usage_bill_and_payment_atomicity() {
       ticket: 7001,
     };
     let mut receipt = plane
-      .db_create(
-        &tenant,
+      .db_create(DbCreateReq {
+        identity: &tenant,
         req,
-        &MockPgEngine,
-        "prod_db",
-        b"SCRAM-SHA-256:v1",
-        budget(),
-      )
+        engine: &MockPgEngine,
+        name: "prod_db",
+        verifier: b"SCRAM-SHA-256:v1",
+        budget: budget(),
+      })
       .await
       .expect("create db");
     let month = 202503_u32;
@@ -427,30 +431,30 @@ fn usage_bill_and_payment_atomicity() {
     // Pending usage manifest.
     assert!(
       plane
-        .publish_pending_usage(
-          &plat,
+        .publish_pending_usage(UsagePendingReq {
+          identity: &plat,
           org_id,
           month,
-          EngineKind::Pg,
+          engine: EngineKind::Pg,
           db_id,
-          "prod_db",
-          30,
-          budget(),
-        )
+          name: "prod_db",
+          source: 30,
+          budget: budget(),
+        })
         .await
         .expect("pending")
     );
     assert!(matches!(
       plane
-        .get_usage_detail(
-          &tenant,
-          None,
+        .get_usage_detail(UsageDetailReq {
+          identity: &tenant,
+          org_id: None,
           month,
-          default_uid,
-          EngineKind::Pg,
+          user_id: default_uid,
+          engine: EngineKind::Pg,
           db_id,
-          budget()
-        )
+          budget: budget(),
+        })
         .await
         .expect("pending detail"),
       Some(UsageManifestDetail::Pending)
@@ -509,7 +513,14 @@ fn usage_bill_and_payment_atomicity() {
         .expect("rename manifest")
     );
     let manifest = plane
-      .get_usage_manifest(&tenant, None, month, EngineKind::Pg, db_id, budget())
+      .get_usage_manifest(UsageKeyReq {
+        identity: &tenant,
+        org_id: None,
+        month,
+        engine: EngineKind::Pg,
+        db_id,
+        budget: budget(),
+      })
       .await
       .expect("get manifest")
       .expect("manifest exists");
@@ -517,7 +528,14 @@ fn usage_bill_and_payment_atomicity() {
 
     // Bill verified against confirmed usage version.
     let version: UsageVersion = plane
-      .confirmed_usage_version(&tenant, org_id, month, EngineKind::Pg, db_id, budget())
+      .confirmed_usage_version(UsageVersionReq {
+        identity: &tenant,
+        org_id,
+        month,
+        engine: EngineKind::Pg,
+        db_id,
+        budget: budget(),
+      })
       .await
       .expect("confirmed version");
     let bill = Bill {
@@ -537,12 +555,27 @@ fn usage_bill_and_payment_atomicity() {
     };
     assert!(
       plane
-        .publish_bill(&plat, org_id, month, EngineKind::Pg, db_id, &bill, budget())
+        .publish_bill(BillPublishReq {
+          identity: &plat,
+          org_id,
+          month,
+          engine: EngineKind::Pg,
+          db_id,
+          bill: &bill,
+          budget: budget(),
+        })
         .await
         .expect("publish bill")
     );
     let bill_page = plane
-      .scan_bill_page(&tenant, None, Some(month), None, 10, budget())
+      .scan_bill_page(AdminScanReq {
+        identity: &tenant,
+        org_id: None,
+        month: Some(month),
+        after: None,
+        limit: 10,
+        budget: budget(),
+      })
       .await
       .expect("scan bills");
     assert_eq!(bill_page.item_li.len(), 1);
@@ -579,7 +612,14 @@ fn usage_bill_and_payment_atomicity() {
     ));
 
     let pay_page = plane
-      .scan_payment_page(&tenant, None, Some(month), None, 10, budget())
+      .scan_payment_page(AdminScanReq {
+        identity: &tenant,
+        org_id: None,
+        month: Some(month),
+        after: None,
+        limit: 10,
+        budget: budget(),
+      })
       .await
       .expect("scan payments");
     assert_eq!(pay_page.item_li.len(), 1);

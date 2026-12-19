@@ -18,7 +18,7 @@ use crate::{
     UsageVersion,
   },
   rule::bill::{valid_month, valid_transaction},
-  spi::BillAdminSpi,
+  spi::{AdminScanReq, BillAdminSpi, BillPublishReq, UsageKeyReq, UsageVersionReq},
 };
 
 fn build_field(engine: EngineKind, db_id: DatabaseId) -> Result<String> {
@@ -51,14 +51,17 @@ fn manifest_confirmed_version(
 impl<B: KvClient + Clone + 'static> BillAdminSpi for TiKvAdminPlane<B> {
   async fn publish_bill(
     &self,
-    identity: &AdminIdentity,
-    org_id: OrgId,
-    month: u32,
-    engine: EngineKind,
-    db_id: DatabaseId,
-    bill: &Bill,
-    budget: TimeoutBudget,
+    req: BillPublishReq<'_>,
   ) -> Result<bool> {
+    let BillPublishReq {
+      identity,
+      org_id,
+      month,
+      engine,
+      db_id,
+      bill,
+      budget,
+    } = req;
     identity.require_platform()?;
     bill.check(org_id.get(), month)?;
     let field = build_field(engine, db_id)?;
@@ -104,13 +107,16 @@ impl<B: KvClient + Clone + 'static> BillAdminSpi for TiKvAdminPlane<B> {
 
   async fn get_bill(
     &self,
-    identity: &AdminIdentity,
-    org_id: Option<OrgId>,
-    month: u32,
-    engine: EngineKind,
-    db_id: DatabaseId,
-    budget: TimeoutBudget,
+    req: UsageKeyReq<'_>,
   ) -> Result<Option<Bill>> {
+    let UsageKeyReq {
+      identity,
+      org_id,
+      month,
+      engine,
+      db_id,
+      budget,
+    } = req;
     identity.require_viewer()?;
     if !valid_month(month) {
       return Err(Error::Snapshot);
@@ -141,13 +147,16 @@ impl<B: KvClient + Clone + 'static> BillAdminSpi for TiKvAdminPlane<B> {
 
   async fn scan_bill_page(
     &self,
-    identity: &AdminIdentity,
-    org_id: Option<OrgId>,
-    month: Option<u32>,
-    after: Option<&[u8]>,
-    limit: usize,
-    budget: TimeoutBudget,
+    req: AdminScanReq<'_>,
   ) -> Result<Page<BillEntryRow>> {
+    let AdminScanReq {
+      identity,
+      org_id,
+      month,
+      after,
+      limit,
+      budget,
+    } = req;
     identity.require_viewer()?;
     if let Some(m) = month
       && !valid_month(m)
@@ -292,13 +301,16 @@ impl<B: KvClient + Clone + 'static> BillAdminSpi for TiKvAdminPlane<B> {
 
   async fn scan_payment_page(
     &self,
-    identity: &AdminIdentity,
-    org_id: Option<OrgId>,
-    month: Option<u32>,
-    after: Option<&[u8]>,
-    limit: usize,
-    budget: TimeoutBudget,
+    req: AdminScanReq<'_>,
   ) -> Result<Page<PaymentEntryRow>> {
+    let AdminScanReq {
+      identity,
+      org_id,
+      month,
+      after,
+      limit,
+      budget,
+    } = req;
     identity.require_viewer()?;
     if let Some(m) = month
       && !valid_month(m)
@@ -368,13 +380,16 @@ impl<B: KvClient + Clone + 'static> BillAdminSpi for TiKvAdminPlane<B> {
 
   async fn confirmed_usage_version(
     &self,
-    identity: &AdminIdentity,
-    org_id: OrgId,
-    month: u32,
-    engine: EngineKind,
-    db_id: DatabaseId,
-    budget: TimeoutBudget,
+    req: UsageVersionReq<'_>,
   ) -> Result<UsageVersion> {
+    let UsageVersionReq {
+      identity,
+      org_id,
+      month,
+      engine,
+      db_id,
+      budget,
+    } = req;
     identity.require_viewer()?;
     if !valid_month(month) {
       return Err(Error::Snapshot);

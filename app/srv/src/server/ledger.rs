@@ -7,6 +7,7 @@ use anydb_admin_core::{
   AdminIdentity, Error as AdminError, UsageAdminSpi, UsageGapStatus, UsageReading,
   rule::usage::scope_through_hour,
 };
+use anydb_admin_core::spi::UsagePendingReq;
 use anydb_base::{
   DatabaseId, EngineKind, GuardedError, OrgId, RoleId, RoleScope, TimeoutBudget, UserId, guarded,
   tso_physical_ms,
@@ -592,16 +593,16 @@ impl UsagePublisher {
       let receipt = verified.receipt();
       let res = &receipt.resource.reservation;
       if publisher
-        .publish_pending_usage(
-          &identity,
-          res.org_id,
-          *month,
-          res.engine,
-          receipt.resource.db_id,
-          res.name.as_str(),
-          res.source,
+        .publish_pending_usage(UsagePendingReq {
+          identity: &identity,
+          org_id: res.org_id,
+          month: *month,
+          engine: res.engine,
+          db_id: receipt.resource.db_id,
+          name: res.name.as_str(),
+          source: res.source,
           budget,
-        )
+        })
         .await?
       {
         report.pending_cnt += 1;

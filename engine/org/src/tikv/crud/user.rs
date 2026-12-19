@@ -19,8 +19,8 @@ use crate::{
   tikv::MAX_CAS_ROUND,
 };
 
-/// Largest user display name accepted by the directory.
-const USER_NAME_MAX_BYTE: usize = 128;
+mod helper;
+use helper::{effective_scope, role_live_at, validate_user_name};
 
 async fn retry_cas(attempt: &mut u32, err: Error, budget: TimeoutBudget) -> Result<()> {
   match err {
@@ -32,37 +32,6 @@ async fn retry_cas(attempt: &mut u32, err: Error, budget: TimeoutBudget) -> Resu
     Error::Kv(kv) if is_cas_conflict(&kv) => Err(Error::Conflict { attempt: *attempt }),
     other => Err(other),
   }
-}
-
-fn role_live_at(role: &OrgRole, meta: &OrgMeta, now_us: u64) -> bool {
-  !meta.suspended
-    && meta.enabled_engine_set.contains(role.engine)
-    && role.can_login
-    && role.conn_limit != 0
-    && role.valid_until_us.is_none_or(|until| until > now_us)
-}
-
-fn effective_scope(role: &OrgRole, binding_li: &[PlatformRoleBinding]) -> RoleScope {
-  binding_li
-    .iter()
-    .find(|binding| {
-      binding.enabled && binding.engine == role.engine && binding.role_id == role.role_id
-    })
-    .map_or(role.scope, |binding| binding.scope.min(role.scope))
-}
-
-fn validate_user_name(name: &str) -> Result<()> {
-  if name.is_empty()
-    || name.len() > USER_NAME_MAX_BYTE
-    || name.trim() != name
-    || name.contains('@')
-    || name.chars().any(char::is_control)
-  {
-    return Err(Error::InvalidUser {
-      reason: "invalid user name",
-    });
-  }
-  Ok(())
 }
 
 impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {

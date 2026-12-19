@@ -2,7 +2,7 @@
 
 use core::slice::from_ref;
 
-use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, TimeoutBudget, UserId};
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget, UserId};
 use anydb_kv::KvClient;
 use anydb_org::{
   DbEngine, DbReceipt, DbRequest, DbResourceVisibility, Error as OrgError, OrgMeta, OrgRole,
@@ -17,7 +17,7 @@ use crate::{
   model::{
     AccountFrozen, AdminIdentity, DbGrantView, DbView, MutationCommit, OrgView, Page, UserView,
   },
-  spi::{OrgAdminSpi, UserAdminSpi},
+  spi::{DbCreateReq, OrgAdminSpi, UserAdminSpi, UserBindReq, UserRotateReq},
 };
 
 fn role_map(role_li: &[OrgRole]) -> HashMap<u64, Vec<&OrgRole>> {
@@ -275,13 +275,16 @@ impl<B: KvClient + Clone + 'static> OrgAdminSpi for TiKvAdminPlane<B> {
 
   async fn db_create<E: DbEngine>(
     &self,
-    identity: &AdminIdentity,
-    req: DbRequest,
-    engine: &E,
-    name: &str,
-    verifier: &[u8],
-    budget: TimeoutBudget,
+    req: DbCreateReq<'_, E>,
   ) -> Result<DbReceipt> {
+    let DbCreateReq {
+      identity,
+      req,
+      engine,
+      name,
+      verifier,
+      budget,
+    } = req;
     identity.require_org_admin()?;
     if !identity.is_platform_admin()
       && self
@@ -516,13 +519,16 @@ impl<B: KvClient + Clone + 'static> UserAdminSpi for TiKvAdminPlane<B> {
 
   async fn user_bind(
     &self,
-    identity: &AdminIdentity,
-    org_id: Option<OrgId>,
-    user_id: UserId,
-    engine: EngineKind,
-    role_id: RoleId,
-    budget: TimeoutBudget,
+    req: UserBindReq<'_>,
   ) -> Result<MutationCommit> {
+    let UserBindReq {
+      identity,
+      org_id,
+      user_id,
+      engine,
+      role_id,
+      budget,
+    } = req;
     identity.require_org_admin()?;
     let target = identity.resolve_org(org_id)?;
     let commit_ts = self
@@ -537,13 +543,16 @@ impl<B: KvClient + Clone + 'static> UserAdminSpi for TiKvAdminPlane<B> {
 
   async fn user_rotate<E: DbEngine>(
     &self,
-    identity: &AdminIdentity,
-    org_id: Option<OrgId>,
-    engine: &E,
-    role_id: RoleId,
-    verifier: &[u8],
-    budget: TimeoutBudget,
+    req: UserRotateReq<'_, E>,
   ) -> Result<MutationCommit> {
+    let UserRotateReq {
+      identity,
+      org_id,
+      engine,
+      role_id,
+      verifier,
+      budget,
+    } = req;
     identity.require_org_admin()?;
     let target = identity.resolve_org(org_id)?;
     let credential = engine.credential(verifier)?;
