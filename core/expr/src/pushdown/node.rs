@@ -172,7 +172,9 @@ pub(super) fn evaluate(
         tail_escape: true,
       }
     }
-    ExprNode::FuncCall { id, arg_li } => func_info(*id, arg_li.clone(), ir, memo, eval_policy),
+    ExprNode::FuncCall { id, arg_li } => {
+      func_info(*id, arg_li.clone(), ir, memo, hint, eval_policy)
+    }
     // A user routine runs in the local engine: its body is not available to
     // the coprocessor, so the whole subtree stays local.
     ExprNode::SqlUdf(_) => NodeInfo::leaf(None, TiKvPushdownPolicy::LocalOnly),

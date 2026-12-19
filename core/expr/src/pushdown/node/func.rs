@@ -7,10 +7,10 @@ use smallvec::SmallVec;
 
 use super::{
   super::{
-    CollationHint, PushdownGuard, TiKvPushdownPolicy,
+    CollationHint, ParamValue, PushdownGuard, SchemaHint, TiKvPushdownPolicy,
     kind::{
-      comparison_class, is_float, is_integer, is_text, merge_bound, merge_collation, merge_kind,
-      same_integer_sign,
+      comparison_class, is_float, is_integer, is_signed_integer, is_text, is_unsigned_integer,
+      merge_bound, merge_collation, merge_kind, same_integer_sign,
     },
   },
   NodeInfo, child_info, neg_abs_policy,
@@ -27,6 +27,7 @@ pub(super) fn func_info(
   arg_li: Range<u32>,
   ir: &ExprIr<'_>,
   memo: &[Option<NodeInfo>],
+  hint: &SchemaHint<'_>,
   eval_policy: EvalPolicy,
 ) -> NodeInfo {
   let mut base = TiKvPushdownPolicy::ExactPushable;
@@ -51,18 +52,20 @@ pub(super) fn func_info(
       );
     }
   }
-  let substring_ok = !matches!(id, FuncId::Substr | FuncId::Substring)
-    || substring_args_exact(&arg_info_li, eval_policy, ir, arg_li.clone());
-  let regexp_replace_ok = !matches!(id, FuncId::RegexpReplace)
-    || regexp_replace_args_exact(ir, arg_li);
+  let literal_ok = match id {
+    FuncId::Substr | FuncId::Substring => {
+      substring_args_exact(&arg_info_li, eval_policy, ir, hint, arg_li.clone())
+    }
+    FuncId::RegexpReplace => regexp_replace_args_exact(ir, hint, eval_policy, arg_li),
+    _ => true,
+  };
   let (policy, kind) = func_class(
     id,
     &arg_info_li,
     base,
     collation,
     eval_policy,
-    substring_ok,
-    regexp_replace_ok,
+    literal_ok,
   );
   NodeInfo {
     policy,
@@ -83,8 +86,7 @@ fn func_class(
   base: TiKvPushdownPolicy,
   collation: CollationHint,
   eval_policy: EvalPolicy,
-  substring_ok: bool,
-  regexp_replace_ok: bool,
+  literal_ok: bool,
 ) -> (TiKvPushdownPolicy, SqlType) {
   let local = TiKvPushdownPolicy::LocalOnly;
   if is_vector_func(id) {
@@ -151,6 +153,15 @@ fn func_class(
         && !eval_policy.empty_str_is_null;
       (if safe { base } else { local }, SqlType::Text)
     }
+    // TiKV's `Rtrim` removes only trailing ASCII spaces and propagates NULL,
+    // which matches PostgreSQL's single-argument `rtrim` under the C collation.
+    FuncId::Rtrim => {
+      let safe = arg_li.len() == 1
+        && arg_li.first().is_some_and(|info| is_text(info.kind))
+        && collation == CollationHint::C
+        && !eval_policy.empty_str_is_null;
+      (if safe { base } else { local }, SqlType::Text)
+    }
     // `length` and its aliases count characters, matching TiKV's UTF-8
     // `CharLengthUtf8`; an empty string cannot become `NULL`.
     FuncId::Length | FuncId::CharLength | FuncId::CharacterLength => {
@@ -170,7 +181,7 @@ fn func_class(
     }
     // PostgreSQL clamps a negative start differently from MySQL, so only a
     // positive literal start with a non-negative literal length is exact.
-    FuncId::Substr | FuncId::Substring => (if substring_ok { base } else { local }, SqlType::Text),
+    FuncId::Substr | FuncId::Substring => (if literal_ok { base } else { local }, SqlType::Text),
     // `position` and `strpos` locate a byte substring under the C collation.
     FuncId::Position | FuncId::Strpos => {
       let safe = arg_li.len() == 2
@@ -187,7 +198,7 @@ fn func_class(
         && arg_li.iter().all(|info| is_text(info.kind))
         && collation == CollationHint::C
         && !eval_policy.empty_str_is_null
-        && regexp_replace_ok;
+        && literal_ok;
       (if safe { base } else { local }, SqlType::Text)
     }
     // `crc32` hashes the same bytes, but TiKV returns a signed 64-bit value
@@ -217,6 +228,7 @@ fn substring_args_exact(
   arg_li: &[NodeInfo],
   eval_policy: EvalPolicy,
   ir: &ExprIr<'_>,
+  hint: &SchemaHint<'_>,
   arg_range: Range<u32>,
 ) -> bool {
   if eval_policy.empty_str_is_null
@@ -228,39 +240,69 @@ fn substring_args_exact(
   let Some(arg_id_li) = ir.arg_slice(arg_range) else {
     return false;
   };
-  let Some(start) = arg_id_li.get(1).and_then(|id| int_literal_value(ir, *id)) else {
+  let Some(start) = arg_id_li
+    .get(1)
+    .and_then(|id| int_literal_value(ir, *id, hint))
+  else {
     return false;
   };
   if start < 1 {
     return false;
   }
   match arg_id_li.get(2) {
-    Some(len_id) => int_literal_value(ir, *len_id).is_some_and(|len| len >= 0),
+    Some(len_id) => int_literal_value(ir, *len_id, hint).is_some_and(|len| len >= 0),
     None => true,
   }
 }
 
 /// Whether `regexp_replace` literals have identical TiKV and PostgreSQL semantics.
-fn regexp_replace_args_exact(ir: &ExprIr<'_>, arg_range: Range<u32>) -> bool {
+fn regexp_replace_args_exact(
+  ir: &ExprIr<'_>,
+  hint: &SchemaHint<'_>,
+  eval_policy: EvalPolicy,
+  arg_range: Range<u32>,
+) -> bool {
   let Some(arg_id_li) = ir.arg_slice(arg_range) else {
     return false;
   };
   if arg_id_li.len() != 3 {
     return false;
   }
-  let Some(pattern) = text_literal_value(ir, arg_id_li[1]) else {
+  let Some(pattern) = text_literal_value(ir, arg_id_li[1], hint, eval_policy) else {
     return false;
   };
-  let Some(replacement) = text_literal_value(ir, arg_id_li[2]) else {
+  let Some(replacement) = text_literal_value(ir, arg_id_li[2], hint, eval_policy) else {
     return false;
   };
   regexp_replace_literal_safe(pattern, replacement)
 }
 
-/// Reads a text literal by expression identifier.
-fn text_literal_value<'a>(ir: &'a ExprIr<'_>, id: ExprId) -> Option<&'a str> {
+/// Reads a text literal from a direct node or a bound parameter slot.
+///
+/// A parameter value is accepted only when its declared hint is a text type
+/// and its bound value is exactly `ParamValue::Text`; runtime parameters,
+/// mistyped values and Oracle-style empty-string folding stay local.
+fn text_literal_value<'a>(
+  ir: &ExprIr<'a>,
+  id: ExprId,
+  hint: &SchemaHint<'a>,
+  eval_policy: EvalPolicy,
+) -> Option<&'a str> {
   match ir.node(id)? {
     ExprNode::Text(text) => Some(text),
+    ExprNode::Param(slot) => {
+      let param_hint = hint.param(*slot)?;
+      if !is_text(Some(param_hint.kind)) {
+        return None;
+      }
+      let ParamValue::Text(text) = hint.param_value(*slot)? else {
+        return None;
+      };
+      if eval_policy.empty_str_is_null && text.is_empty() {
+        return None;
+      }
+      Some(text)
+    }
     _ => None,
   }
 }
@@ -333,8 +375,14 @@ fn pattern_flags_safe(pattern: &str) -> bool {
 
 /// Whether the pattern's sole capture group always participates in a match.
 fn capture_group_mandatory(pattern: &str) -> bool {
+  struct CaptureGroup {
+    end: usize,
+    noncapturing: bool,
+    parent: Option<usize>,
+    optional: bool,
+  }
   let bytes = pattern.as_bytes();
-  let mut group_li: Vec<(usize, bool, Option<usize>, bool)> = Vec::new();
+  let mut group_li: Vec<CaptureGroup> = Vec::new();
   let mut stack: Vec<usize> = Vec::new();
   let mut capture_index = None;
   let mut index = 0;
@@ -358,7 +406,12 @@ fn capture_group_mandatory(pattern: &str) -> bool {
           capture_index = Some(group_li.len());
         }
         let parent = stack.last().copied();
-        group_li.push((index, noncapturing, parent, false));
+        group_li.push(CaptureGroup {
+          end: index,
+          noncapturing,
+          parent,
+          optional: false,
+        });
         stack.push(group_li.len() - 1);
         index += if noncapturing { 3 } else { 1 };
       }
@@ -373,9 +426,9 @@ fn capture_group_mandatory(pattern: &str) -> bool {
                 .map(|end| &after[1..end])
                 .and_then(|inner| inner.split(|byte| *byte == b',').next())
                 .is_some_and(|min| min.trim_ascii() == b"0".as_slice()));
-          let group_tuple = &mut group_li[group];
-          group_tuple.0 = index;
-          group_tuple.3 = optional;
+          let capture_group = &mut group_li[group];
+          capture_group.end = index;
+          capture_group.optional = optional;
         }
         index += 1;
       }
@@ -385,12 +438,20 @@ fn capture_group_mandatory(pattern: &str) -> bool {
   let Some(capture) = capture_index else {
     return false;
   };
-  if capture >= group_li.len() || group_li[capture].1 || group_li[capture].3 {
+  if capture >= group_li.len()
+    || group_li[capture].noncapturing
+    || group_li[capture].optional
+  {
     return false;
   }
-  let mut parent = group_li[capture].2;
+  let mut parent = group_li[capture].parent;
   while let Some(group) = parent {
-    let (_end, _noncapturing, next_parent, optional) = group_li[group];
+    let CaptureGroup {
+      end: _,
+      noncapturing: _,
+      parent: next_parent,
+      optional,
+    } = group_li[group];
     if optional {
       return false;
     }
@@ -399,8 +460,12 @@ fn capture_group_mandatory(pattern: &str) -> bool {
   true
 }
 
-/// Integer value of a literal node, looking through a widening cast.
-fn int_literal_value(ir: &ExprIr<'_>, id: ExprId) -> Option<i64> {
+/// Integer value of a literal node or a bound integer parameter slot,
+/// looking through a widening cast.
+///
+/// A parameter value must match its declared integer family exactly; decimal
+/// strings and mismatched families are rejected instead of being parsed.
+fn int_literal_value(ir: &ExprIr<'_>, id: ExprId, hint: &SchemaHint<'_>) -> Option<i64> {
   match ir.node(id)? {
     ExprNode::Int1(value) => Some(i64::from(*value)),
     ExprNode::Int2(value) => Some(i64::from(*value)),
@@ -410,7 +475,20 @@ fn int_literal_value(ir: &ExprIr<'_>, id: ExprId) -> Option<i64> {
     ExprNode::Uint2(value) => Some(i64::from(*value)),
     ExprNode::Uint4(value) => Some(i64::from(*value)),
     ExprNode::Uint8(value) => i64::try_from(*value).ok(),
-    ExprNode::Cast { arg, .. } => int_literal_value(ir, *arg),
+    ExprNode::Cast { arg, .. } => int_literal_value(ir, *arg, hint),
+    ExprNode::Param(slot) => {
+      let param_hint = hint.param(*slot)?;
+      if !param_hint.is_numeric_pushable() {
+        return None;
+      }
+      match hint.param_value(*slot)? {
+        ParamValue::Int(value) if is_signed_integer(Some(param_hint.kind)) => Some(value),
+        ParamValue::Uint(value) if is_unsigned_integer(Some(param_hint.kind)) => {
+          i64::try_from(value).ok()
+        }
+        _ => None,
+      }
+    }
     _ => None,
   }
 }

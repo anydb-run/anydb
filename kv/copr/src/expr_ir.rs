@@ -812,6 +812,9 @@ pub(super) fn func_expr(
     // collation; locale-aware case folding stays local.
     FuncId::Lower => Ok(scalar(ScalarFuncSig::Lower, SqlType::Text, arg_expr_li)),
     FuncId::Upper => Ok(scalar(ScalarFuncSig::Upper, SqlType::Text, arg_expr_li)),
+    // TiKV removes trailing ASCII spaces and propagates NULL, matching the
+    // single-argument PostgreSQL `rtrim` under the C collation.
+    FuncId::Rtrim => Ok(scalar(ScalarFuncSig::Rtrim, SqlType::Text, arg_expr_li)),
     // `length` and its aliases count characters in PostgreSQL, so they use the
     // UTF-8 variant instead of the byte-counting `Length`.
     FuncId::Length | FuncId::CharLength | FuncId::CharacterLength => Ok(scalar(
