@@ -182,6 +182,7 @@ impl GcCoordinator {
         &cursor,
         &progress.range_end,
         cfg.region_concurrency,
+        req.budget,
       )
       .await?;
 
@@ -475,6 +476,7 @@ async fn next_region_window<B: KvClient>(
   cursor: &[u8],
   range_end: &[u8],
   max_region: usize,
+  budget: TimeoutBudget,
 ) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
   let codec = backend.keyspace();
   let packed_cursor = codec.pack_key(cursor);
@@ -484,7 +486,7 @@ async fn next_region_window<B: KvClient>(
     codec.pack_key(range_end)
   };
   backend
-    .warm_prefix(&packed_cursor, &packed_end, max_region)
+    .warm_prefix(&packed_cursor, &packed_end, max_region, budget)
     .await?;
   let route_li = backend.route_prefix(&packed_cursor, &packed_end, max_region);
   let mut coalesced: Vec<Route> = Vec::with_capacity(route_li.len());

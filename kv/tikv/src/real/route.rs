@@ -550,6 +550,7 @@ impl TiKvClient {
     &self,
     start: &[u8],
     end: &[u8],
+    budget: TimeoutBudget,
   ) -> KvResult<Vec<(Rc<RegionMeta>, Vec<u8>, Vec<u8>)>> {
     let end_bound = if end.is_empty() {
       self.keyspace.end_key().to_vec()
@@ -559,7 +560,8 @@ impl TiKvClient {
     let mut piece_li = Vec::new();
     let mut cursor = start.to_vec();
     while cursor.as_slice() < end_bound.as_slice() {
-      let meta = self.region_for_async(&cursor).await?;
+      precheck(budget, Instant::now(), Some(self.abort())).map_err(map_flow_error)?;
+      let meta = self.region_for_async_with(&cursor, budget).await?;
       let piece_end = clamp_region_end(&meta.end_key, &end_bound);
       // A containing region always advances past the cursor; a non-advancing
       // bound is the only termination case, so no walk cap can truncate.

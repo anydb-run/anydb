@@ -2,14 +2,37 @@
 
 use std::{error, time::Instant};
 
-use anydb_base::TimeoutBudget;
-use anydb_copr::vector_literal;
-use anydb_kv::{CoprBatch, CoprClient, CoprOpt, CoprRun, CoprValue, DagPlan, KvClient, KvError};
+use anydb_base::{SqlType, TimeoutBudget};
+use anydb_kv::{
+  CoprBatch, CoprClient, CoprOpt, CoprRun, CoprValue, DagPlan, KvClient, KvError, field_type,
+};
 use anydb_kv_mock::{CoprRow, MockCluster, MockTiKvClient};
 use anydb_kv_proto::tipb::{self, ExprType};
+use anydb_tuple::{Error as TupleError, VectorFloat32};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
+
+/// Builds one test-local vector literal expression.
+fn vector_expr(value_li: &[f32]) -> Result<tipb::Expr, KvError> {
+  let vector = VectorFloat32::from_f32(value_li).map_err(|error| match error {
+    TupleError::VectorNotFinite(_) => KvError::Coprocessor("vector element is not finite"),
+    _ => KvError::Coprocessor("vector dimension is too large"),
+  })?;
+  let mut val = Vec::with_capacity(vector.encoded_len());
+  vector.encode(&mut val);
+  Ok(tipb::Expr {
+    tp: ExprType::TiDbvectorFloat32 as i32,
+    val,
+    child_li: Vec::new(),
+    sig: 0,
+    field_type: Some(field_type(SqlType::Vector)),
+    rpn_arg_len: 0,
+    has_distinct: false,
+    order_by_li: Vec::new(),
+    agg_func_mode: 0,
+  })
+}
 
 fn run<'a>(plan: &'a DagPlan) -> CoprRun<'a> {
   CoprRun {
@@ -68,9 +91,9 @@ fn project(expr: tipb::Expr) -> Result<CoprValue, Box<dyn error::Error>> {
 
 #[test]
 fn r9k18c_mock_vector_literal_round_trips() -> TestResult {
-  let expr = vector_literal(&[1.5_f32, -2.5_f32])?;
+  let expr = vector_expr(&[1.5_f32, -2.5_f32])?;
   assert_eq!(project(expr)?, CoprValue::Vector(vec![1.5_f32, -2.5_f32]));
-  let mut array_expr = vector_literal(&[2.0_f32])?;
+  let mut array_expr = vector_expr(&[2.0_f32])?;
   array_expr.tp = ExprType::String as i32;
   if let Some(field) = array_expr.field_type.as_mut() {
     field.array = true;
@@ -90,11 +113,11 @@ fn r9k18c_mock_vector_literal_rejects_malformed_encodings() -> TestResult {
   trailing.extend_from_slice(&2.0_f32.to_le_bytes());
 
   for bad in [nan, truncated, trailing, vec![1_u8, 0]] {
-    let mut expr = vector_literal(&[1.0_f32])?;
+    let mut expr = vector_expr(&[1.0_f32])?;
     expr.val = bad.clone();
     assert_eq!(project(expr)?, CoprValue::Null, "wire {bad:?}");
 
-    let mut array_expr = vector_literal(&[1.0_f32])?;
+    let mut array_expr = vector_expr(&[1.0_f32])?;
     array_expr.tp = ExprType::String as i32;
     array_expr.val = bad.clone();
     if let Some(field) = array_expr.field_type.as_mut() {

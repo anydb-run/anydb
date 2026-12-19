@@ -202,11 +202,11 @@ impl KvClient for ScriptedBackend {
     Vec::new()
   }
 
-  async fn warm_prefix(&self, _start: &[u8], _end: &[u8], _max_region: usize) -> KvResult<()> {
+  async fn warm_prefix(&self, _start: &[u8], _end: &[u8], _max_region: usize, __budget: TimeoutBudget) -> KvResult<()> {
     unused()
   }
 
-  async fn warm_suffix(&self, _lower: &[u8], _upper: &[u8], _max_region: usize) -> KvResult<()> {
+  async fn warm_suffix(&self, _lower: &[u8], _upper: &[u8], _max_region: usize, __budget: TimeoutBudget) -> KvResult<()> {
     unused()
   }
 

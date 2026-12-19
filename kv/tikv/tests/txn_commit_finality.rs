@@ -236,12 +236,12 @@ impl KvClient for FinalityBackend {
     Vec::new()
   }
 
-  async fn warm_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> KvResult<()> {
+  async fn warm_prefix(&self, start: &[u8], end: &[u8], max_region: usize, __budget: TimeoutBudget) -> KvResult<()> {
     let _ = (start, end, max_region);
     unused()
   }
 
-  async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> KvResult<()> {
+  async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize, __budget: TimeoutBudget) -> KvResult<()> {
     let _ = (lower, upper, max_region);
     unused()
   }

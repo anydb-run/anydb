@@ -274,13 +274,13 @@ impl KvClient for FanOutClient {
     self.inner.window(store_id)
   }
 
-  async fn warm_prefix(&self, _start: &[u8], _end: &[u8], _max_region: usize) -> KvResult<()> {
+  async fn warm_prefix(&self, _start: &[u8], _end: &[u8], _max_region: usize, _budget: TimeoutBudget) -> KvResult<()> {
     pending::<()>().await;
     Ok(())
   }
 
-  async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> KvResult<()> {
-    self.inner.warm_suffix(lower, upper, max_region).await
+  async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> {
+    self.inner.warm_suffix(lower, upper, max_region, budget).await
   }
 
   fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {

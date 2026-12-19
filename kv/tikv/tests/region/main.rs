@@ -12,6 +12,7 @@ mod cdc_region_leader;
 mod cdc_resilience;
 mod cdc_source;
 mod cdc_source_failure;
+mod r10k4_route_budget;
 mod r7k5_region_refresh;
 mod r7k5_retry_undetermined;
 mod script;

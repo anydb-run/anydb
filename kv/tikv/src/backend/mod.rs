@@ -305,6 +305,7 @@ pub trait KvClient: KvIdentity + KvTxnRpc {
     start: &[u8],
     end: &[u8],
     max_region: usize,
+    budget: TimeoutBudget,
   ) -> impl Future<Output = KvResult<()>>;
 
   /// Warms routing metadata for the covered suffix of `[lower, upper)`.
@@ -313,6 +314,7 @@ pub trait KvClient: KvIdentity + KvTxnRpc {
     lower: &[u8],
     upper: &[u8],
     max_region: usize,
+    budget: TimeoutBudget,
   ) -> impl Future<Output = KvResult<()>>;
 
   /// Number of distinct regions covering the routing probe, or `None` when

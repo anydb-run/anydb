@@ -11,7 +11,7 @@ use std::{
 use anydb_grpc::GrpcError;
 use anydb_kv_proto::{
   coprocessor,
-  metapb::{Peer, PeerRole},
+  metapb::Peer,
   path,
 };
 use hio::try_spawn_local_in;
@@ -194,7 +194,12 @@ impl TiKvClient {
             .is_none();
           if missing {
             self
-              .warm_prefix_async(&range.start, &range.end, REGION_WARM_MAX as usize)
+              .warm_prefix_async(
+                &range.start,
+                &range.end,
+                REGION_WARM_MAX as usize,
+                req.budget,
+              )
               .await
               .map_err(|error| (RetryClass::Fatal, error))?;
           }
@@ -208,7 +213,7 @@ impl TiKvClient {
             // The cache still cannot split the range after warming it; walk the
             // remaining interval region by region instead of truncating it.
             _ => self
-              .copr_piece_li(&range.start, &range.end)
+              .copr_piece_li(&range.start, &range.end, req.budget)
               .await
               .map_err(|error| (RetryClass::Fatal, error))?,
           };
@@ -725,20 +730,18 @@ fn find_stale_backup_batch(
   primary_store_id: u64,
 ) -> Option<(u64, Vec<Peer>)> {
   let head = entry_li.first()?;
-  let is_routable =
-    |peer: &Peer| peer.store_id != 0 && !peer.is_witness && peer.role != PeerRole::Learner as i32;
   let leader_id = head.meta.leader.as_ref().map(|peer| peer.id);
   let mut candidate_li: Vec<Peer> = head
     .meta
     .peer_li
     .iter()
     .copied()
-    .filter(|peer| is_routable(peer) && peer.store_id != primary_store_id)
+    .filter(|peer| RegionMeta::is_routable_voter(peer) && peer.store_id != primary_store_id)
     .collect();
   if let Some(leader) = head
     .meta
     .leader
-    .filter(|peer| is_routable(peer) && peer.store_id != primary_store_id)
+    .filter(|peer| RegionMeta::is_routable_voter(peer) && peer.store_id != primary_store_id)
     && !candidate_li
       .iter()
       .any(|peer| peer.store_id == leader.store_id)
@@ -761,12 +764,12 @@ fn find_stale_backup_batch(
         .peer_li
         .iter()
         .copied()
-        .find(|peer| is_routable(peer) && peer.store_id == target_store)
+        .find(|peer| RegionMeta::is_routable_voter(peer) && peer.store_id == target_store)
         .or_else(|| {
           entry
             .meta
             .leader
-            .filter(|peer| is_routable(peer) && peer.store_id == target_store)
+            .filter(|peer| RegionMeta::is_routable_voter(peer) && peer.store_id == target_store)
         });
       let Some(peer) = matched else {
         all_covered = false;

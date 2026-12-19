@@ -8,7 +8,7 @@
 
 use std::{cell::RefCell, mem::take, rc::Rc, time::Instant};
 
-use anydb_base::TimeoutBudget;
+use anydb_base::{FlowError, TimeoutBudget};
 use anydb_grpc::sched::BACKGROUND_GROUP;
 use anydb_kv_proto::{kvrpcpb, tikvpb};
 use hio::try_spawn_local_in;
@@ -194,8 +194,8 @@ fn register_locked(locked_li: &LockedKeyCell, logical_li: &[Vec<u8>], held_set: 
 fn lock_result_uncertain(err: &KvError) -> bool {
   matches!(
     err,
-    KvError::Timeout(_) | KvError::Grpc(_) | KvError::Flow(_) | KvError::Undetermined
-  )
+    KvError::Timeout(_) | KvError::Grpc(_) | KvError::Undetermined
+  ) || matches!(err, KvError::Flow(kind) if !matches!(kind, FlowError::RetryExhausted))
 }
 
 impl TiKvClient {

@@ -55,6 +55,7 @@ impl<B: KvClient + 'static> CoprClient<B> {
         &cursor,
         &range.end,
         COPR_CHUNK_REGION_CNT,
+        run.budget,
       )
       .await?;
       let Some(next) = route_li.last().map(|route| route.end.clone()) else {

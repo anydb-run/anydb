@@ -11,18 +11,11 @@ use core::cell::RefCell;
 
 use anydb_base::SqlType;
 use anydb_expr::{BinaryOp, ExprId, ExprIr, ExprNode, FuncId, SchemaHint, UnaryOp};
-use anydb_kv::{
-  KvError, KvResult,
-  field_tp::{
-    TP_BLOB, TP_DATE, TP_DATETIME, TP_DOUBLE, TP_DURATION, TP_FLOAT, TP_JSON, TP_LONG_LONG,
-    TP_NEW_DECIMAL, TP_TIMESTAMP, TP_VAR_STRING, TP_VECTOR_FLOAT32, UNSIGNED_FLAG,
-  },
-  field_type, storage_field_type, wider_sql_type,
-};
+use anydb_kv::{storage_field_type, wider_sql_type};
 use anydb_kv_proto::tipb::{self, ExprType, ScalarFuncSig};
-use anydb_tuple::{Error as TupleError, VectorFloat32, encode_i64, encode_value_f64};
+use anydb_tuple::encode_i64;
 pub use expr_ir::compile_expr_ir;
-use expr_ir::{binary_sig, func_expr, func_ret_kind};
+use expr_ir::func_ret_kind;
 
 type KindMemo = RefCell<Vec<Option<SqlType>>>;
 
@@ -258,29 +251,6 @@ pub fn int_literal(value: i64) -> tipb::Expr {
   literal(ExprType::Int64, encode_i64(value).to_vec(), SqlType::Int8)
 }
 
-/// Builds an unsigned integer literal.
-pub fn uint_literal(value: u64) -> tipb::Expr {
-  literal(
-    ExprType::Uint64,
-    value.to_be_bytes().to_vec(),
-    SqlType::Uint8,
-  )
-}
-
-/// Builds a float literal.
-pub fn float_literal(value: f64) -> tipb::Expr {
-  literal(
-    ExprType::Float64,
-    encode_value_f64(value).to_be_bytes().to_vec(),
-    SqlType::Float8,
-  )
-}
-
-/// Builds a text literal.
-pub fn text_literal(value: &str) -> tipb::Expr {
-  literal(ExprType::String, value.as_bytes().to_vec(), SqlType::Text)
-}
-
 /// Builds a typed `NULL` literal.
 fn null_expr(kind: SqlType) -> tipb::Expr {
   literal(ExprType::Null, Vec::new(), kind)
@@ -335,105 +305,6 @@ pub fn column_ref(slot: u32, kind: SqlType) -> tipb::Expr {
     field_type: Some(storage_field_type(kind)),
     rpn_arg_len: 0,
     has_distinct: false,
-    order_by_li: Vec::new(),
-    agg_func_mode: 0,
-  }
-}
-
-/// Builds a predicate comparing two expressions.
-pub fn compare(op: BinaryOp, left: tipb::Expr, right: tipb::Expr) -> KvResult<tipb::Expr> {
-  let kind = wire_kind(expr_sql_type(&left));
-  Ok(scalar(
-    binary_sig(op, kind)?,
-    SqlType::Bool,
-    vec![left, right],
-  ))
-}
-
-/// Recovers a coarse SQL type from one encoded expression.
-fn expr_sql_type(expr: &tipb::Expr) -> SqlType {
-  let field = expr.field_type.as_ref();
-  match field.map(|field| field.tp) {
-    Some(TP_LONG_LONG) => {
-      if field.is_some_and(|field| field.flag & UNSIGNED_FLAG != 0) {
-        SqlType::Uint8
-      } else {
-        SqlType::Int8
-      }
-    }
-    Some(TP_DATE) => SqlType::Date,
-    Some(TP_TIMESTAMP) => SqlType::Timestamp,
-    Some(TP_DURATION) => SqlType::Time,
-    Some(TP_DATETIME) => SqlType::Timestamp,
-    Some(TP_FLOAT) | Some(TP_DOUBLE) => SqlType::Float8,
-    Some(TP_NEW_DECIMAL) => SqlType::Numeric,
-    Some(TP_VECTOR_FLOAT32) => SqlType::Vector,
-    Some(TP_BLOB) => SqlType::Bytea,
-    Some(TP_JSON) => SqlType::Json,
-    Some(TP_VAR_STRING) => SqlType::Text,
-    _ => match ExprType::try_from(expr.tp) {
-      Ok(ExprType::Int64) => SqlType::Int8,
-      Ok(ExprType::Uint64) => SqlType::Uint8,
-      Ok(ExprType::Float64) => SqlType::Float8,
-      Ok(ExprType::TiDbvectorFloat32) => SqlType::Vector,
-      Ok(ExprType::String) => SqlType::Text,
-      Ok(ExprType::Bytes) => SqlType::Bytea,
-      _ => SqlType::Unknown,
-    },
-  }
-}
-
-/// Builds a `VectorFloat32` literal from native elements.
-pub fn vector_literal(value: &[f32]) -> KvResult<tipb::Expr> {
-  let vector = VectorFloat32::from_f32(value).map_err(|error| match error {
-    TupleError::VectorNotFinite(_) => KvError::Coprocessor("vector element is not finite"),
-    _ => KvError::Coprocessor("vector dimension is too large"),
-  })?;
-  let mut val = Vec::with_capacity(vector.encoded_len());
-  vector.encode(&mut val);
-  Ok(tipb::Expr {
-    tp: ExprType::TiDbvectorFloat32 as i32,
-    val,
-    child_li: Vec::new(),
-    sig: 0,
-    field_type: Some(field_type(SqlType::Vector)),
-    rpn_arg_len: 0,
-    has_distinct: false,
-    order_by_li: Vec::new(),
-    agg_func_mode: 0,
-  })
-}
-
-/// Builds a predicate calling a vector distance function.
-pub fn vector_distance(func: FuncId, left: tipb::Expr, right: tipb::Expr) -> KvResult<tipb::Expr> {
-  func_expr(
-    func,
-    Kind::Vector,
-    func_ret_kind(func, SqlType::Vector),
-    vec![left, right],
-  )
-}
-
-/// Builds an aggregate expression such as `count`, `sum`, `avg` or `var`.
-pub fn aggregate(tp: ExprType, child: tipb::Expr, distinct: bool) -> tipb::Expr {
-  let ret_field = match tp {
-    ExprType::Count => field_type(SqlType::Int8),
-    ExprType::Avg | ExprType::Sum => field_type(SqlType::Float8),
-    // `MIN`/`MAX`/`FIRST`/`LAST` keep the child type; forcing float would
-    // misdeclare a string, decimal or timestamp aggregate.
-    _ => child
-      .field_type
-      .clone()
-      .unwrap_or_else(|| field_type(SqlType::Float8)),
-  };
-  tipb::Expr {
-    tp: tp as i32,
-    val: Vec::new(),
-    child_li: vec![child],
-    sig: 0,
-    field_type: Some(ret_field),
-    rpn_arg_len: 0,
-    has_distinct: distinct,
     order_by_li: Vec::new(),
     agg_func_mode: 0,
   }

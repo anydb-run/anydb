@@ -168,12 +168,12 @@ impl KvClient for GateClient {
     self.inner.window(store_id)
   }
 
-  async fn warm_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> KvResult<()> {
-    self.inner.warm_prefix(start, end, max_region).await
+  async fn warm_prefix(&self, start: &[u8], end: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> {
+    self.inner.warm_prefix(start, end, max_region, budget).await
   }
 
-  async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> KvResult<()> {
-    self.inner.warm_suffix(lower, upper, max_region).await
+  async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> {
+    self.inner.warm_suffix(lower, upper, max_region, budget).await
   }
 
   fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
@@ -234,7 +234,7 @@ fn add_user_group_rejects_revoked_grant_after_old_start_ts() {
   rt.block_on(async {
     let cluster = MockCluster::new();
     let (client, (armed, entered, resume)) = gated_client(&cluster, true, Vec::new());
-    let plane = TiKvAdminPlane::new(client);
+    let plane = TiKvAdminPlane::new(client, OrgId::new(1), "sys");
     let plat = platform_identity();
 
     plane
@@ -293,7 +293,7 @@ fn delete_group_serializes_with_concurrent_grant() {
     let cluster = MockCluster::new();
     let probe = group_key(3);
     let (client, (armed, entered, resume)) = gated_client(&cluster, false, probe);
-    let plane = TiKvAdminPlane::new(client);
+    let plane = TiKvAdminPlane::new(client, OrgId::new(1), "sys");
     let plat = platform_identity();
 
     plane
@@ -355,7 +355,7 @@ fn delete_group_blocks_concurrent_grant_when_delete_wins() {
     let cluster = MockCluster::new();
     let probe = group_key(3);
     let (client, (armed, entered, resume)) = gated_client(&cluster, false, probe);
-    let plane = TiKvAdminPlane::new(client);
+    let plane = TiKvAdminPlane::new(client, OrgId::new(1), "sys");
     let plat = platform_identity();
 
     plane
@@ -415,7 +415,7 @@ fn group_referential_integrity_and_status_semantics() {
   rt.block_on(async {
     let cluster = MockCluster::new();
     let (client, _) = gated_client(&cluster, false, Vec::new());
-    let plane = TiKvAdminPlane::new(client);
+    let plane = TiKvAdminPlane::new(client, OrgId::new(1), "sys");
     let plat = platform_identity();
 
     plane
@@ -539,7 +539,7 @@ fn platform_user_filter_resolves_owner_org() {
   rt.block_on(async {
     let cluster = MockCluster::new();
     let (client, _) = gated_client(&cluster, false, Vec::new());
-    let plane = TiKvAdminPlane::new(client);
+    let plane = TiKvAdminPlane::new(client, OrgId::new(1), "sys");
     let plat = platform_identity();
 
     plane

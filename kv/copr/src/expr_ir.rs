@@ -9,13 +9,35 @@ use anydb_expr::{
 };
 use anydb_kv::{KvError, KvResult, numeric_field_type, wider_sql_type};
 use anydb_kv_proto::tipb::{self, ExprType, ScalarFuncSig};
-use anydb_tuple::{encode_decimal, encode_i64};
+use anydb_tuple::{encode_decimal, encode_i64, encode_value_f64};
 
 use crate::{
-  Kind, KindMemo, column_ref, family_type, float_literal, infer_kind, int_literal, literal,
-  needs_cast, null_expr, resolve_null_kind, scalar, scalar_with_field, text_literal, uint_literal,
-  wire_kind,
+  Kind, KindMemo, column_ref, family_type, infer_kind, int_literal, literal, needs_cast, null_expr,
+  resolve_null_kind, scalar, scalar_with_field, wire_kind,
 };
+
+/// Builds an unsigned integer literal.
+fn uint_literal(value: u64) -> tipb::Expr {
+  literal(
+    ExprType::Uint64,
+    value.to_be_bytes().to_vec(),
+    SqlType::Uint8,
+  )
+}
+
+/// Builds a float literal.
+fn float_literal(value: f64) -> tipb::Expr {
+  literal(
+    ExprType::Float64,
+    encode_value_f64(value).to_be_bytes().to_vec(),
+    SqlType::Float8,
+  )
+}
+
+/// Builds a text literal.
+fn text_literal(value: &str) -> tipb::Expr {
+  literal(ExprType::String, value.as_bytes().to_vec(), SqlType::Text)
+}
 
 /// Compiles one `ExprIr` subtree into a pushable TiPB expression.
 pub fn compile_expr_ir(

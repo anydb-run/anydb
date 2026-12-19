@@ -302,8 +302,8 @@ where
           let class = classify_region_error(&error);
           if class == RetryClass::UndeterminedResult {
             return Err(RetryFailure::new(
-              RetryClass::UndeterminedResult,
-              KvError::Conflict,
+              RetryClass::Fatal,
+              KvError::Undetermined,
             ));
           }
           if !class.is_retryable() {
@@ -366,5 +366,75 @@ pub(super) fn map_retry_error(error: KvError) -> KvError {
   match error {
     KvError::Flow(FlowError::Timeout(kind)) => KvError::Timeout(kind),
     other => other,
+  }
+}
+
+#[cfg(test)]
+mod test {
+  use std::cell::RefCell;
+
+  use anydb_base::TimeoutBudget;
+  use anydb_kv_proto::{
+    errorpb,
+    metapb::{Peer, RegionEpoch},
+  };
+  use hio::MockRuntime;
+
+  use super::{RegionAttemptError, RetryTarget, run_region_retry_mode};
+  use crate::{
+    error::KvError,
+    region::{LocalRegionCache, RegionMeta},
+    retry::RetryCfg,
+    real::route_refresh::RefreshOutcome,
+  };
+
+  #[test]
+  fn undetermined_result_maps_to_kv_undetermined() {
+    let rt = MockRuntime::new().expect("runtime");
+    rt.block_on(async {
+      let cache = RefCell::new(LocalRegionCache::new(8));
+      let leader = Peer {
+        id: 1,
+        store_id: 1,
+        role: 0,
+        is_witness: false,
+      };
+      let meta = RegionMeta {
+        id: 1,
+        start_key: Vec::new(),
+        end_key: Vec::new(),
+        epoch: RegionEpoch {
+          conf_ver: 1,
+          version: 1,
+        },
+        leader: Some(leader),
+        peer_li: vec![leader],
+        term: 0,
+        store_id: 1,
+        bucket: None,
+      };
+      let target = RetryTarget {
+        meta: &meta,
+        budget: TimeoutBudget::empty(),
+        regroup_on_split: false,
+        retry_key: None,
+        cfg: RetryCfg::default(),
+      };
+      let error = run_region_retry_mode::<(), _, _, _, _>(
+        &cache,
+        target,
+        None,
+        |_meta| async {
+          Err(RegionAttemptError::Region(Box::new(errorpb::Error {
+            undetermined_result: Some(Box::default()),
+            ..errorpb::Error::default()
+          })))
+        },
+        |_key, _round| async { Ok::<_, KvError>(RefreshOutcome::Uncovered) },
+      )
+      .await
+      .expect_err("undetermined result must not be retried");
+      assert!(matches!(error, KvError::Undetermined));
+    });
   }
 }

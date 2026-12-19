@@ -29,7 +29,9 @@ use std::{
   time::Instant,
 };
 
-use anydb_base::{AdaptiveWindow, FlowError, KeyspaceId, KeyspaceSlot, TimeoutBudget};
+use anydb_base::{
+  AdaptiveWindow, FlowError, KeyspaceId, KeyspaceSlot, TimeoutBudget, precheck,
+};
 use anydb_grpc::{GrpcChannel, H2Cfg, sched::OLTP_GROUP};
 use anydb_kv_proto::{errorpb, kvrpcpb};
 use hio::sync::{AbortSource, AbortToken};
@@ -37,7 +39,7 @@ use hipstr::LocalHipStr;
 use ihash::{HashMap, HashSet, HashSetExt};
 pub(super) use support::{copr_wire_range_li, decode_region_bound, empty_copr_batch};
 
-use self::{retry::verify_primary_with, route::ReadRoute};
+use self::{retry::verify_primary_with, route::ReadRoute, route_refresh::map_flow_error};
 use crate::{
   backend::{
     CheckTxnStatusResp, CoprReq, DestroyReq, GetReq, KeyLi, KeyPage, KvClient, KvIdentity, PairLi,
@@ -393,13 +395,6 @@ impl TiKvClient {
     Ok(id_set.len().max(1))
   }
 
-  /// Resolves the region serving one physical key, refreshing from PD on a miss.
-  async fn region_for_async(&self, key: &[u8]) -> KvResult<Rc<RegionMeta>> {
-    self
-      .region_for_async_with(key, TimeoutBudget::empty())
-      .await
-  }
-
   /// Resolves the region serving one physical key under the caller's budget.
   pub(super) async fn region_for_async_with(
     &self,
@@ -422,6 +417,7 @@ impl TiKvClient {
     start: &[u8],
     end: &[u8],
     max_region: usize,
+    budget: TimeoutBudget,
   ) -> KvResult<()> {
     let end_key = if end.is_empty() {
       self.keyspace.end_key().to_vec()
@@ -432,7 +428,8 @@ impl TiKvClient {
     let mut cursor = start.to_vec();
     let mut walked = 0_usize;
     while cursor.as_slice() < end_key.as_slice() && walked < limit {
-      let meta = self.region_for_async(&cursor).await?;
+      precheck(budget, Instant::now(), Some(&self.abort)).map_err(map_flow_error)?;
+      let meta = self.region_for_async_with(&cursor, budget).await?;
       let next = if meta.end_key.is_empty() {
         end_key.clone()
       } else {
@@ -456,6 +453,7 @@ impl TiKvClient {
     lower: &[u8],
     upper: &[u8],
     max_region: usize,
+    budget: TimeoutBudget,
   ) -> KvResult<()> {
     let upper_key = if upper.is_empty() {
       self.keyspace.end_key().to_vec()
@@ -466,7 +464,10 @@ impl TiKvClient {
     let mut cursor = upper_key;
     let mut walked = 0_usize;
     while lower < cursor.as_slice() && walked < limit {
-      let meta = self.region_before_async(&cursor, lower).await?;
+      precheck(budget, Instant::now(), Some(&self.abort)).map_err(map_flow_error)?;
+      let meta = self
+        .region_before_async_with(&cursor, lower, budget)
+        .await?;
       let next = if meta.start_key.is_empty() {
         lower.to_vec()
       } else {
@@ -739,12 +740,28 @@ impl KvClient for TiKvClient {
     TiKvClient::route_suffix(self, lower, upper, max_region)
   }
 
-  async fn warm_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> KvResult<()> {
-    self.warm_prefix_async(start, end, max_region).await
+  async fn warm_prefix(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    max_region: usize,
+    budget: TimeoutBudget,
+  ) -> KvResult<()> {
+    self
+      .warm_prefix_async(start, end, max_region, budget)
+      .await
   }
 
-  async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> KvResult<()> {
-    self.warm_suffix_async(lower, upper, max_region).await
+  async fn warm_suffix(
+    &self,
+    lower: &[u8],
+    upper: &[u8],
+    max_region: usize,
+    budget: TimeoutBudget,
+  ) -> KvResult<()> {
+    self
+      .warm_suffix_async(lower, upper, max_region, budget)
+      .await
   }
 
   fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {

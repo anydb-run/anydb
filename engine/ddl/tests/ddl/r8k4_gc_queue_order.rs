@@ -18,7 +18,7 @@ use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
-use super::common::{TestResult, abort_token, backend, drain_run};
+use super::common::{TestResult, abort_token, arm_gc_lease, backend, drain_run};
 
 const PAGE: usize = 256;
 
@@ -63,6 +63,7 @@ async fn bounded_case(extra: usize) -> TestResult<(usize, u64, usize)> {
     queue.persist(&kv, &mk_task(id, org, 1_001), budget).await?;
   }
   let coordinator = GcCoordinator::new(&codec, 0);
+  let stamp = arm_gc_lease(&kv, codec.id().get()).await?;
   let abort = abort_token();
   let before = cluster.scan_call_cnt();
   let mut queue = queue;
@@ -75,7 +76,7 @@ async fn bounded_case(extra: usize) -> TestResult<(usize, u64, usize)> {
       &coordinator,
       &kv,
       bound(1_000),
-      drain_run(true, &abort),
+      drain_run(stamp, &abort),
     )
     .await?;
   let scan_cnt = cluster.scan_call_cnt() - before;
@@ -123,6 +124,7 @@ fn r8k4_same_time_and_exact_safe_point_retire_once() -> TestResult {
     }
     queue.persist(&kv, &mk_task(4, 1, 1_001), budget).await?;
     let coordinator = GcCoordinator::new(&codec, 0);
+    let stamp = arm_gc_lease(&kv, codec.id().get()).await?;
     let abort = abort_token();
     let done = queue
       .drain_routed(
@@ -133,7 +135,7 @@ fn r8k4_same_time_and_exact_safe_point_retire_once() -> TestResult {
         &coordinator,
         &kv,
         bound(1_000),
-        drain_run(true, &abort),
+        drain_run(stamp, &abort),
       )
       .await?;
     assert_eq!(
@@ -152,7 +154,7 @@ fn r8k4_same_time_and_exact_safe_point_retire_once() -> TestResult {
         &coordinator,
         &kv,
         bound(1_001),
-        drain_run(true, &abort),
+        drain_run(stamp, &abort),
       )
       .await?;
     assert_eq!(done, 1);
@@ -200,6 +202,7 @@ fn r8k4_cross_keyspace_progress_is_gated_per_keyspace() -> TestResult {
       GcTarget::new(KeyspaceSlot::Engine(EngineKind::Pg), &pg_kv),
     ];
     let coordinator = GcCoordinator::new(&sys_codec, 0);
+    let stamp = arm_gc_lease(&sys_kv, sys_codec.id().get()).await?;
     let abort = abort_token();
     let done = queue
       .drain_routed(
@@ -210,7 +213,7 @@ fn r8k4_cross_keyspace_progress_is_gated_per_keyspace() -> TestResult {
         &coordinator,
         &sys_kv,
         bound(1_000),
-        drain_run(true, &abort),
+        drain_run(stamp, &abort),
       )
       .await?;
     assert_eq!(done, 1, "only the keyspace past its safe point may retire");
@@ -229,7 +232,7 @@ fn r8k4_cross_keyspace_progress_is_gated_per_keyspace() -> TestResult {
         &coordinator,
         &sys_kv,
         bound(1_000),
-        drain_run(true, &abort),
+        drain_run(stamp, &abort),
       )
       .await?;
     assert_eq!(done, 1);
@@ -250,6 +253,7 @@ fn r8k4_open_task_repair_waits_for_safe_point_and_stays_bounded() -> TestResult 
     let open = GcTask::new(7, 1, 1_000, 1024, None, vec![table_range(1024)]);
     queue.persist(&kv, &open, budget).await?;
     let coordinator = GcCoordinator::new(&codec, 0);
+    let stamp = arm_gc_lease(&kv, codec.id().get()).await?;
     let abort = abort_token();
     let done = queue
       .drain_routed(
@@ -260,7 +264,7 @@ fn r8k4_open_task_repair_waits_for_safe_point_and_stays_bounded() -> TestResult 
         &coordinator,
         &kv,
         bound(1_000),
-        drain_run(true, &abort),
+        drain_run(stamp, &abort),
       )
       .await?;
     assert_eq!(
@@ -286,7 +290,7 @@ fn r8k4_open_task_repair_waits_for_safe_point_and_stays_bounded() -> TestResult 
         &coordinator,
         &kv,
         safe,
-        drain_run(true, &abort),
+        drain_run(stamp, &abort),
       )
       .await?;
     assert_eq!(done, 1);
@@ -308,6 +312,7 @@ fn r8k4_takeover_drains_once_without_duplicate_or_residue() -> TestResult {
     let sealed = mk_task(9, 1, 1_000);
     first.persist(&kv, &sealed, budget).await?;
     let coordinator = GcCoordinator::new(&codec, 0);
+    let stamp = arm_gc_lease(&kv, codec.id().get()).await?;
     let abort = abort_token();
     let done = first
       .drain_routed(
@@ -318,7 +323,7 @@ fn r8k4_takeover_drains_once_without_duplicate_or_residue() -> TestResult {
         &coordinator,
         &kv,
         bound(1_000),
-        drain_run(true, &abort),
+        drain_run(stamp, &abort),
       )
       .await?;
     assert_eq!(done, 1);
@@ -331,7 +336,7 @@ fn r8k4_takeover_drains_once_without_duplicate_or_residue() -> TestResult {
         &coordinator,
         &kv,
         bound(1_000),
-        drain_run(true, &abort),
+        drain_run(stamp, &abort),
       )
       .await?;
     assert_eq!(
@@ -380,6 +385,7 @@ fn r8k4_isolated_task_is_left_for_its_runtime() -> TestResult {
       GcTarget::new(KeyspaceSlot::Engine(EngineKind::Pg), &pg_kv),
     ];
     let coordinator = GcCoordinator::new(&sys_codec, 0);
+    let stamp = arm_gc_lease(&sys_kv, sys_codec.id().get()).await?;
     let abort = abort_token();
     let mut queue = GcQueue::new();
     let done = queue
@@ -391,7 +397,7 @@ fn r8k4_isolated_task_is_left_for_its_runtime() -> TestResult {
         &coordinator,
         &sys_kv,
         bound(1_000),
-        drain_run(true, &abort),
+        drain_run(stamp, &abort),
       )
       .await?;
     assert_eq!(
@@ -543,12 +549,12 @@ impl KvClient for AbortAfterScan {
     self.inner.route_suffix(lower, upper, max_region)
   }
 
-  async fn warm_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> KvResult<()> {
-    self.inner.warm_prefix(start, end, max_region).await
+  async fn warm_prefix(&self, start: &[u8], end: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> {
+    self.inner.warm_prefix(start, end, max_region, budget).await
   }
 
-  async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> KvResult<()> {
-    self.inner.warm_suffix(lower, upper, max_region).await
+  async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> {
+    self.inner.warm_suffix(lower, upper, max_region, budget).await
   }
 
   fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
@@ -573,6 +579,7 @@ fn r8k4_mid_drain_cancel_stops_without_losing_the_rest() -> TestResult {
       queue.persist(&kv, &mk_task(id, 1, 1_000), budget).await?;
     }
     let coordinator = GcCoordinator::new(&codec, 0);
+    let stamp = arm_gc_lease(&kv, codec.id().get()).await?;
     let (cancel_kv, cancel_abort) = AbortAfterScan::new(kv.clone(), 3);
     let cancelled = queue
       .drain_routed(
@@ -583,7 +590,7 @@ fn r8k4_mid_drain_cancel_stops_without_losing_the_rest() -> TestResult {
         &coordinator,
         &cancel_kv,
         bound(1_000),
-        drain_run(true, &cancel_abort),
+        drain_run(stamp, &cancel_abort),
       )
       .await?;
     assert_eq!(cancelled, 1, "cancel must stop after the task in flight");
@@ -599,7 +606,7 @@ fn r8k4_mid_drain_cancel_stops_without_losing_the_rest() -> TestResult {
         &coordinator,
         &kv,
         bound(1_000),
-        drain_run(true, &abort),
+        drain_run(stamp, &abort),
       )
       .await?;
     assert_eq!(done, 3, "the remaining tasks must survive cancellation");

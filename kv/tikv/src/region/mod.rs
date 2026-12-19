@@ -120,6 +120,17 @@ pub struct RegionMeta {
 }
 
 impl RegionMeta {
+  /// Whether one peer is a routable voter replica.
+  ///
+  /// Learner replicas, witnesses and peers whose store has not been assigned
+  /// yet must never receive routed reads or writes.
+  #[inline]
+  pub(crate) const fn is_routable_voter(peer: &metapb::Peer) -> bool {
+    peer.store_id != 0
+      && !peer.is_witness
+      && peer.role != metapb::PeerRole::Learner as i32
+  }
+
   /// Builds routing metadata from one PD region and its leader.
   pub fn from_pd(region: &metapb::Region, leader: Option<&metapb::Peer>) -> Self {
     Self::from_pd_owned(region.clone(), leader.cloned())
@@ -150,13 +161,13 @@ impl RegionMeta {
       let follower_cnt = self
         .peer_li
         .iter()
-        .filter(|peer| Some(peer.id) != leader_id && !peer.is_witness)
+        .filter(|peer| Some(peer.id) != leader_id && Self::is_routable_voter(peer))
         .count();
       if follower_cnt > 0 {
         return self
           .peer_li
           .iter()
-          .filter(|peer| Some(peer.id) != leader_id && !peer.is_witness)
+          .filter(|peer| Some(peer.id) != leader_id && Self::is_routable_voter(peer))
           .nth(cursor % follower_cnt);
       }
     }

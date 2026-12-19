@@ -4,10 +4,7 @@ use core::{future::Future, pin::pin, time::Duration};
 use std::time::Instant;
 
 use anydb_base::{TimeoutBudget, strinc};
-use anydb_kv_proto::{
-  coprocessor,
-  metapb::{Peer, PeerRole},
-};
+use anydb_kv_proto::{coprocessor, metapb::Peer};
 use hio::{Either, select, sync::AbortToken, time::sleep};
 
 use crate::{
@@ -43,19 +40,17 @@ pub(super) fn select_stale_peer_pair(
   cursor: usize,
 ) -> (Option<Peer>, Option<Peer>) {
   let leader_id = meta.leader.as_ref().map(|peer| peer.id);
-  let is_routable =
-    |peer: &Peer| peer.store_id != 0 && !peer.is_witness && peer.role != PeerRole::Learner as i32;
   let mut candidate_li: Vec<Peer> = meta
     .peer_li
     .iter()
     .copied()
-    .filter(|peer| is_routable(peer) && Some(peer.id) != leader_id)
+    .filter(|peer| RegionMeta::is_routable_voter(peer) && Some(peer.id) != leader_id)
     .collect();
   if !candidate_li.is_empty() {
     let shift = cursor % candidate_li.len();
     candidate_li.rotate_left(shift);
   }
-  if let Some(leader) = meta.leader.filter(is_routable) {
+  if let Some(leader) = meta.leader.filter(RegionMeta::is_routable_voter) {
     candidate_li.push(leader);
   }
   if candidate_li.is_empty() {

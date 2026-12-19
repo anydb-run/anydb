@@ -204,7 +204,7 @@ fn local_validator_skips_the_catalog_round_trip() -> TestResult {
         node_id: node,
         owner_id: owner,
         expire_ts_ms: u64::MAX,
-        applied_schema_ver: 1,
+        applied_control_ts: 1,
         oldest_active_start_ts: 0,
       },
       1,
@@ -361,12 +361,12 @@ impl KvClient for FenceCountClient {
     self.inner.window(store_id)
   }
 
-  async fn warm_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> KvResult<()> {
-    self.inner.warm_prefix(start, end, max_region).await
+  async fn warm_prefix(&self, start: &[u8], end: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> {
+    self.inner.warm_prefix(start, end, max_region, budget).await
   }
 
-  async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> KvResult<()> {
-    self.inner.warm_suffix(lower, upper, max_region).await
+  async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> {
+    self.inner.warm_suffix(lower, upper, max_region, budget).await
   }
 
   fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {

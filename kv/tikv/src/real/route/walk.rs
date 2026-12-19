@@ -64,17 +64,6 @@ impl TiKvClient {
     Ok(out)
   }
 
-  /// Resolves the region holding keys below `upper`.
-  pub(in crate::real) async fn region_before_async(
-    &self,
-    upper: &[u8],
-    lower: &[u8],
-  ) -> KvResult<Rc<RegionMeta>> {
-    self
-      .region_before_async_with(upper, lower, TimeoutBudget::empty())
-      .await
-  }
-
   /// Resident region spanning the exclusive boundary `upper` with a leader.
   fn cached_before_upper(&self, upper: &[u8]) -> Option<Rc<RegionMeta>> {
     self

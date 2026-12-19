@@ -4,23 +4,58 @@
 use std::{borrow::Cow, error};
 
 use anydb_base::{SqlDecimal, SqlType};
-use anydb_copr::{
-  column_ref, compare, compile_expr_ir, float_literal, int_literal, uint_literal, vector_literal,
-};
+use anydb_copr::{column_ref, compile_expr_ir, int_literal};
 use anydb_expr::{BinaryOp, ColumnHint, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, SchemaHint};
 use anydb_kv::{
-  CoprBatch, CoprValue, DagPlan, ExecNode, KvResult, PagingRamp, decode_select, field_type,
-  storage_field_type,
+  CoprBatch, CoprValue, DagPlan, ExecNode, KvError, KvResult, PagingRamp, decode_select,
+  field_type, storage_field_type,
 };
 use anydb_kv_proto::tipb::{
   self, ColumnInfo, EncodeType, ExprType, FieldType, RowMeta, ScalarFuncSig,
 };
 use anydb_tuple::{
-  KeyDatum, VectorFloat32Ref, encode_decimal, encode_i64, encode_value, encode_value_f64,
+  Error as TupleError, KeyDatum, VectorFloat32, VectorFloat32Ref, encode_decimal, encode_i64,
+  encode_value, encode_value_f64,
 };
 use prost::Message;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
+
+/// Builds one test-local vector literal expression.
+fn vector_expr(value_li: &[f32]) -> KvResult<tipb::Expr> {
+  let vector = VectorFloat32::from_f32(value_li).map_err(|error| match error {
+    TupleError::VectorNotFinite(_) => KvError::Coprocessor("vector element is not finite"),
+    _ => KvError::Coprocessor("vector dimension is too large"),
+  })?;
+  let mut val = Vec::with_capacity(vector.encoded_len());
+  vector.encode(&mut val);
+  Ok(tipb::Expr {
+    tp: ExprType::TiDbvectorFloat32 as i32,
+    val,
+    child_li: Vec::new(),
+    sig: 0,
+    field_type: Some(field_type(SqlType::Vector)),
+    rpn_arg_len: 0,
+    has_distinct: false,
+    order_by_li: Vec::new(),
+    agg_func_mode: 0,
+  })
+}
+
+/// Builds one test-local AVG aggregate expression.
+fn avg_expr(child: tipb::Expr) -> tipb::Expr {
+  tipb::Expr {
+    tp: ExprType::Avg as i32,
+    val: Vec::new(),
+    child_li: vec![child],
+    sig: 0,
+    field_type: Some(storage_field_type(SqlType::Numeric)),
+    rpn_arg_len: 0,
+    has_distinct: false,
+    order_by_li: Vec::new(),
+    agg_func_mode: 0,
+  }
+}
 
 /// Local owned row view used by the wire decoding assertions in this file.
 struct WireCoprRow {
@@ -72,12 +107,25 @@ fn chunk_decimal(int_cnt: u8, frac_cnt: u8, negative: u8, word_li: &[u32]) -> [u
 
 #[test]
 fn dag_request_flatten_executor_and_populate_offset() -> TestResult {
+  let selection_li = [
+    ExprNode::Column(0),
+    ExprNode::Int8(2),
+    ExprNode::Binary {
+      op: BinaryOp::Gt,
+      left: ExprId(0),
+      right: ExprId(1),
+    },
+  ];
+  let selection_hint = [ColumnHint::new(SqlType::Int8)];
+  let selection_ir = ExprIr::from_node_li(&selection_li);
+  let selection = compile_expr_ir(
+    &selection_ir,
+    ExprId(2),
+    &SchemaHint::new(&selection_hint, &[]),
+    EvalPolicy::PG,
+  )?;
   let plan = DagPlan::table_scan(1024, vec![column(1, 8), column(2, 253)])
-    .with_selection(vec![compare(
-      BinaryOp::Gt,
-      column_ref(0, SqlType::Int8),
-      int_literal(2),
-    )?])
+    .with_selection(vec![selection])
     .with_projection(vec![column_ref(0, SqlType::Int8)]);
   let req = plan.to_dag_request();
   assert!(req.root_executor.is_none(), "root_executor is TiFlash only");
@@ -113,12 +161,26 @@ fn index_scan_encodes_primary_column_alignment() -> TestResult {
 fn literal_use_tikv_big_endian_encoding() -> TestResult {
   assert_eq!(int_literal(7).val, encode_i64(7).to_vec());
   assert_eq!(column_ref(3, SqlType::Int8).val, encode_i64(3).to_vec());
-  assert_eq!(uint_literal(9).val, 9u64.to_be_bytes().to_vec());
+  let uint_ir = ExprIr::from_node_li(&[ExprNode::Uint8(9)]);
+  let uint = compile_expr_ir(
+    &uint_ir,
+    ExprId(0),
+    &SchemaHint::empty(),
+    EvalPolicy::PG,
+  )?;
+  assert_eq!(uint.val, 9u64.to_be_bytes().to_vec());
+  let float_ir = ExprIr::from_node_li(&[ExprNode::Float8(-1.5)]);
+  let float = compile_expr_ir(
+    &float_ir,
+    ExprId(0),
+    &SchemaHint::empty(),
+    EvalPolicy::PG,
+  )?;
   assert_eq!(
-    float_literal(-1.5).val,
+    float.val,
     encode_value_f64(-1.5).to_be_bytes().to_vec()
   );
-  let vector = vector_literal(&[1.0, -2.0])?;
+  let vector = vector_expr(&[1.0, -2.0])?;
   assert_eq!(vector.tp, ExprType::TiDbvectorFloat32 as i32);
   assert_eq!(vector.val.len(), 4 + 2 * 4);
   assert_eq!(&vector.val[..4], &2u32.to_le_bytes());
@@ -403,11 +465,7 @@ fn decode_default_decodes_vector_datum() -> TestResult {
 fn avg_and_group_by_expand_output_offset() -> TestResult {
   let plan = DagPlan::table_scan(1024, vec![column(1, 8), column(2, 253)]).with_aggregation(
     vec![column_ref(1, SqlType::Text)],
-    vec![anydb_copr::aggregate(
-      ExprType::Avg,
-      column_ref(0, SqlType::Int8),
-      false,
-    )],
+    vec![avg_expr(column_ref(0, SqlType::Int8))],
     true,
   );
   let req = plan.to_dag_request();
@@ -418,7 +476,7 @@ fn avg_and_group_by_expand_output_offset() -> TestResult {
   // Aggregate outputs come first: unsigned count, then the sum.
   assert_eq!(field_li[0].tp, 8);
   assert_eq!(field_li[0].flag & 32, 32);
-  assert_eq!(field_li[1].tp, 5);
+  assert_eq!(field_li[1].tp, storage_field_type(SqlType::Numeric).tp);
   // The trailing group-by column must never be truncated.
   assert_eq!(field_li[2].tp, 253);
   Ok(())
@@ -585,10 +643,10 @@ fn temporal_field_type_and_unsigned_flag() {
 
 #[test]
 fn vector_literal_reject_non_finite_element() {
-  assert!(vector_literal(&[f32::NAN]).is_err());
-  assert!(vector_literal(&[f32::INFINITY]).is_err());
-  assert!(vector_literal(&[1.0, f32::NEG_INFINITY]).is_err());
-  assert!(vector_literal(&[1.0, 2.0]).is_ok());
+  assert!(vector_expr(&[f32::NAN]).is_err());
+  assert!(vector_expr(&[f32::INFINITY]).is_err());
+  assert!(vector_expr(&[1.0, f32::NEG_INFINITY]).is_err());
+  assert!(vector_expr(&[1.0, 2.0]).is_ok());
 }
 
 #[test]

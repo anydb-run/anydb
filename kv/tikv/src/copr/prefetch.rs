@@ -465,7 +465,7 @@ async fn pull<B: KvClient + 'static>(
       }
     };
     if need_route {
-      route_window(state).await?;
+      route_window(state, budget).await?;
     }
     dispatch_pending(state, join, budget, now).await?;
     let head = {
@@ -502,7 +502,10 @@ async fn pull<B: KvClient + 'static>(
 }
 
 /// Routes up to one prefetch window of contiguous regions from the frontier.
-async fn route_window<B: KvClient + 'static>(state: &Rc<RefCell<Prefetch<B>>>) -> KvResult<()> {
+async fn route_window<B: KvClient + 'static>(
+  state: &Rc<RefCell<Prefetch<B>>>,
+  budget: TimeoutBudget,
+) -> KvResult<()> {
   let (backend, desc, route_cursor, range_start, range_end, max_region) = {
     let st = state.borrow();
     (
@@ -515,9 +518,16 @@ async fn route_window<B: KvClient + 'static>(state: &Rc<RefCell<Prefetch<B>>>) -
     )
   };
   let route_li = if desc {
-    route_chunk_reverse(backend.as_ref(), &route_cursor, &range_start, max_region).await?
+    route_chunk_reverse(
+      backend.as_ref(),
+      &route_cursor,
+      &range_start,
+      max_region,
+      budget,
+    )
+    .await?
   } else {
-    route_chunk_forward(backend.as_ref(), &route_cursor, &range_end, max_region).await?
+    route_chunk_forward(backend.as_ref(), &route_cursor, &range_end, max_region, budget).await?
   };
   if route_li.is_empty() {
     return Err(KvError::Coprocessor("no region covers the request range"));

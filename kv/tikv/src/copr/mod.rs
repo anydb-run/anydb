@@ -13,7 +13,7 @@ mod decode;
 mod prefetch;
 mod stream;
 
-use anydb_base::SqlType;
+use anydb_base::{SqlType, TimeoutBudget};
 pub mod field_tp;
 
 use anydb_kv_proto::{
@@ -315,13 +315,14 @@ pub(super) async fn route_chunk_forward<B: KvClient + 'static>(
   start: &[u8],
   end: &[u8],
   max_region: usize,
+  budget: TimeoutBudget,
 ) -> KvResult<Vec<Route>> {
   let mut route_li = backend.route_prefix(start, end, max_region);
   if route_li
     .first()
     .is_none_or(|route| route.start.as_slice() != start)
   {
-    backend.warm_prefix(start, end, max_region).await?;
+    backend.warm_prefix(start, end, max_region, budget).await?;
     route_li = backend.route_prefix(start, end, max_region);
   }
   Ok(route_li)
@@ -334,13 +335,14 @@ pub(super) async fn route_chunk_reverse<B: KvClient + 'static>(
   upper: &[u8],
   lower: &[u8],
   max_region: usize,
+  budget: TimeoutBudget,
 ) -> KvResult<Vec<Route>> {
   let mut route_li = backend.route_suffix(lower, upper, max_region);
   if route_li
     .first()
     .is_none_or(|route| route.end.as_slice() != upper && !route.end.is_empty())
   {
-    backend.warm_suffix(lower, upper, max_region).await?;
+    backend.warm_suffix(lower, upper, max_region, budget).await?;
     route_li = backend.route_suffix(lower, upper, max_region);
   }
   Ok(route_li)

@@ -3,27 +3,76 @@
 use std::{error, rc::Rc, time::Instant};
 
 use anydb_base::{SqlType, TimeoutBudget};
-use anydb_copr::{
-  aggregate, column_ref, compare, compile_expr_ir, int_literal, order_by, vector_distance,
-  vector_literal,
-};
+use anydb_copr::{column_ref, compile_expr_ir, order_by};
 use anydb_expr::{
   BinaryOp, ColumnHint, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, SchemaHint, is_tikv_pushable,
 };
 use anydb_kv::{
   CoprBatch, CoprClient, CoprOpt, CoprReq, CoprRun, CoprTask, CoprValue, DagPlan, KvClient,
-  KvError, REQ_TYPE_DAG, ReadMode, wider_sql_type,
+  KvError, REQ_TYPE_DAG, ReadMode, field_type, wider_sql_type,
 };
 use anydb_kv_mock::{CoprRow, MockCluster, MockTiKvClient};
 use anydb_kv_proto::{
   coprocessor,
   tipb::{Expr, ExprType, ScalarFuncSig},
 };
+use anydb_tuple::{Error as TupleError, VectorFloat32};
 use hio::MockRuntime;
 use hipstr::LocalHipStr;
 use prost::Message;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
+
+/// Builds one test-local AVG aggregate expression.
+fn avg_expr(child: Expr) -> Expr {
+  Expr {
+    tp: ExprType::Avg as i32,
+    val: Vec::new(),
+    child_li: vec![child],
+    sig: 0,
+    field_type: Some(field_type(SqlType::Float8)),
+    rpn_arg_len: 0,
+    has_distinct: false,
+    order_by_li: Vec::new(),
+    agg_func_mode: 0,
+  }
+}
+
+/// Builds one test-local vector literal expression.
+fn vector_expr(value_li: &[f32]) -> Result<Expr, KvError> {
+  let vector = VectorFloat32::from_f32(value_li).map_err(|error| match error {
+    TupleError::VectorNotFinite(_) => KvError::Coprocessor("vector element is not finite"),
+    _ => KvError::Coprocessor("vector dimension is too large"),
+  })?;
+  let mut val = Vec::with_capacity(vector.encoded_len());
+  vector.encode(&mut val);
+  Ok(Expr {
+    tp: ExprType::TiDbvectorFloat32 as i32,
+    val,
+    child_li: Vec::new(),
+    sig: 0,
+    field_type: Some(field_type(SqlType::Vector)),
+    rpn_arg_len: 0,
+    has_distinct: false,
+    order_by_li: Vec::new(),
+    agg_func_mode: 0,
+  })
+}
+
+/// Builds one test-local vector distance expression.
+fn vector_distance_expr(sig: ScalarFuncSig, left: Expr, right: Expr) -> Expr {
+  Expr {
+    tp: ExprType::ScalarFunc as i32,
+    val: Vec::new(),
+    child_li: vec![left, right],
+    sig: sig as i32,
+    field_type: Some(field_type(SqlType::Float8)),
+    rpn_arg_len: 0,
+    has_distinct: false,
+    order_by_li: Vec::new(),
+    agg_func_mode: 0,
+  }
+}
 
 fn sample_row_li() -> Vec<CoprRow> {
   vec![
@@ -110,12 +159,25 @@ fn selection_projection_and_partial_aggregation() -> TestResult {
   rt.block_on(async {
     let (_cluster, client) = sample_client()?;
     let copr = CoprClient::new(client);
+    let selection_li = [
+      ExprNode::Column(0),
+      ExprNode::Int8(2),
+      ExprNode::Binary {
+        op: BinaryOp::Gt,
+        left: ExprId(0),
+        right: ExprId(1),
+      },
+    ];
+    let selection_hint = [ColumnHint::new(SqlType::Int8)];
+    let selection_ir = ExprIr::from_node_li(&selection_li);
+    let selection = compile_expr_ir(
+      &selection_ir,
+      ExprId(2),
+      &SchemaHint::new(&selection_hint, &[]),
+      EvalPolicy::PG,
+    )?;
     let plan = DagPlan::table_scan(1024, Vec::new())
-      .with_selection(vec![compare(
-        BinaryOp::Gt,
-        column_ref(0, SqlType::Int8),
-        int_literal(2),
-      )?])
+      .with_selection(vec![selection])
       .with_projection(vec![column_ref(0, SqlType::Int8)]);
     let batch = drain_batch(&copr, run(&plan, CoprOpt::new())).await?;
     let value_li: Vec<i64> = batch
@@ -126,11 +188,7 @@ fn selection_projection_and_partial_aggregation() -> TestResult {
 
     let agg_plan = DagPlan::table_scan(1024, Vec::new()).with_aggregation(
       vec![column_ref(1, SqlType::Text)],
-      vec![aggregate(
-        ExprType::Avg,
-        column_ref(0, SqlType::Int8),
-        false,
-      )],
+      vec![avg_expr(column_ref(0, SqlType::Int8))],
       true,
     );
     let batch = drain_batch(&copr, run(&agg_plan, CoprOpt::new())).await?;
@@ -249,11 +307,11 @@ fn vector_distance_top_n_picks_the_nearest_row() -> TestResult {
   rt.block_on(async {
     let (_cluster, client) = sample_client()?;
     let copr = CoprClient::new(client);
-    let distance = vector_distance(
-      FuncId::VecL2Distance,
+    let distance = vector_distance_expr(
+      ScalarFuncSig::VecL2DistanceSig,
       column_ref(2, SqlType::Vector),
-      vector_literal(&[1.0, 0.0])?,
-    )?;
+      vector_expr(&[1.0, 0.0])?,
+    );
     let plan = DagPlan::table_scan(1024, Vec::new()).with_top_n(
       vec![order_by(distance, false)],
       1,
@@ -273,11 +331,11 @@ fn cosine_top_n_uses_the_cosine_kernel() -> TestResult {
   rt.block_on(async {
     let (_cluster, client) = sample_client()?;
     let copr = CoprClient::new(client);
-    let distance = vector_distance(
-      FuncId::VecCosineDistance,
+    let distance = vector_distance_expr(
+      ScalarFuncSig::VecCosineDistanceSig,
       column_ref(2, SqlType::Vector),
-      vector_literal(&[0.0, 2.0])?,
-    )?;
+      vector_expr(&[0.0, 2.0])?,
+    );
     let plan = DagPlan::table_scan(1024, Vec::new()).with_top_n(
       vec![order_by(distance, false)],
       1,
@@ -310,11 +368,11 @@ fn top_n_tie_breaks_deterministically_by_input_order() -> TestResult {
       .collect();
     cluster.seed_table(2048, tied);
     let copr = CoprClient::new(client);
-    let distance = vector_distance(
-      FuncId::VecL2Distance,
+    let distance = vector_distance_expr(
+      ScalarFuncSig::VecL2DistanceSig,
       column_ref(2, SqlType::Vector),
-      vector_literal(&[0.0, 0.0])?,
-    )?;
+      vector_expr(&[0.0, 0.0])?,
+    );
     let plan = DagPlan::table_scan(2048, Vec::new()).with_top_n(
       vec![order_by(distance, false)],
       3,
