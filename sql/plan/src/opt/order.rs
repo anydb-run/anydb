@@ -159,8 +159,9 @@ impl SortContract {
 
 /// Resolves the sort requirement of `input` down to one scan leaf.
 ///
-/// The walker only crosses `Filter` and `Project` chains down to a `Scan` or
-/// `IndexScan`. Any other operator blocks elimination. The returned contract
+/// The walker only crosses `Filter`, `Project` and `Limit` chains down to a
+/// `Scan` or `IndexScan`. Any other operator blocks elimination. The returned
+/// contract
 /// carries the base-column mapping and equality-fixed columns, but not the
 /// leaf's order claim: callers bind the actual physical path after selection.
 pub fn resolve_sort(
@@ -177,7 +178,9 @@ pub fn resolve_sort(
   loop {
     chain.push(cur);
     match plan.node(cur)? {
-      PlanNode::Project { input, .. } | PlanNode::Filter { input, .. } => cur = *input,
+      PlanNode::Project { input, .. }
+      | PlanNode::Filter { input, .. }
+      | PlanNode::Limit { input, .. } => cur = *input,
       PlanNode::Scan(_) | PlanNode::IndexScan(_) => break,
       _ => return None,
     }
@@ -212,6 +215,7 @@ pub fn resolve_sort(
   for node_id in chain.iter().rev().skip(1) {
     match plan.node(*node_id)? {
       PlanNode::Filter { pred, .. } => collect_eq_fixed(plan, *pred, &map, &mut fixed_li),
+      PlanNode::Limit { .. } => {}
       PlanNode::Project { item_li, .. } => {
         let item_slice = plan
           .project_item_li
@@ -429,37 +433,58 @@ pub fn elide_redundant_sort(plan: &mut PlanIr, resolve_null: impl Fn(SortDir) ->
   let node_cnt = plan.node_li.len();
   let mut elided = vec![false; node_cnt];
   let mut bypass = vec![None; node_cnt];
-  {
-    let view = plan.as_ref();
-    for idx in 0..node_cnt {
-      let Some(PlanNode::Sort { input, key_li }) = view.node(PlanId(idx as u32)) else {
-        continue;
-      };
-      let Some(key_slice) = view
-        .sort_key_li
-        .get(key_li.start as usize..key_li.end as usize)
-      else {
-        continue;
-      };
-      if input_sorted(&view, *input, key_slice, &resolve_null) {
-        elided[idx] = true;
-        bypass[idx] = Some(*input);
+  loop {
+    let mut changed = false;
+    {
+      let view = plan.as_ref();
+      for idx in 0..node_cnt {
+        if elided[idx] {
+          continue;
+        }
+        let Some(PlanNode::Sort { input, key_li }) = view.node(PlanId(idx as u32)) else {
+          continue;
+        };
+        let Some(key_slice) = view
+          .sort_key_li
+          .get(key_li.start as usize..key_li.end as usize)
+        else {
+          continue;
+        };
+        if input_sorted(&view, *input, key_slice, &resolve_null) {
+          elided[idx] = true;
+          bypass[idx] = Some(*input);
+          changed = true;
+        }
       }
     }
+    if !changed {
+      break;
+    }
+    apply_sort_bypass(plan, node_cnt, &elided, &bypass);
   }
-  let canonical = |mut id: PlanId| -> PlanId {
-    for _ in 0..node_cnt.max(1) {
-      let idx = id.index();
-      if !elided.get(idx).copied().unwrap_or(false) {
-        break;
-      }
-      let Some(next) = bypass.get(idx).copied().flatten() else {
-        break;
-      };
-      id = next;
+}
+
+fn canonical_sort_id(mut id: PlanId, elided: &[bool], bypass: &[Option<PlanId>]) -> PlanId {
+  for _ in 0..elided.len().max(1) {
+    let idx = id.index();
+    if !elided.get(idx).copied().unwrap_or(false) {
+      break;
     }
-    id
-  };
+    let Some(next) = bypass.get(idx).copied().flatten() else {
+      break;
+    };
+    id = next;
+  }
+  id
+}
+
+fn apply_sort_bypass(
+  plan: &mut PlanIr,
+  node_cnt: usize,
+  elided: &[bool],
+  bypass: &[Option<PlanId>],
+) {
+  let canonical = |id: PlanId| canonical_sort_id(id, elided, bypass);
   for node in plan.node_li.iter_mut().take(node_cnt) {
     match node {
       PlanNode::Filter { input, .. }
