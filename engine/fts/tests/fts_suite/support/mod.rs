@@ -118,6 +118,25 @@ pub async fn search_handle_li(
     .await
 }
 
+pub async fn search_int_handle_li(
+  gin: &ShardedGin,
+  txn: &mut SqlTxn<MockTiKvClient>,
+  query: &TsQuery,
+) -> GinResult<Vec<i64>> {
+  let mut out = Vec::new();
+  for handle in search_handle_li(gin, txn, query).await? {
+    match handle {
+      Handle::Int(value) => out.push(value),
+      Handle::Common(_) => {
+        return Err(anydb_fts::Error::CorruptRow(
+          "expected an integer primary-key handle",
+        ));
+      }
+    }
+  }
+  Ok(out)
+}
+
 pub async fn resolve_handle_li(
   gin: &ShardedGin,
   txn: &mut SqlTxn<MockTiKvClient>,
@@ -153,7 +172,7 @@ pub async fn compact(
 ) -> GinResult<CompactReport> {
   let mut store = TiKvGinStore::new(txn);
   gin
-    .compact(&mut store, COMPACT_NOW_MS, TimeoutBudget::empty())
+    .compact_page_li(&mut store, COMPACT_NOW_MS, u32::MAX, None, TimeoutBudget::empty())
     .await
 }
 
@@ -164,7 +183,13 @@ pub async fn compact_page_li(
 ) -> GinResult<CompactReport> {
   let mut store = TiKvGinStore::new(txn);
   gin
-    .compact_page_li(&mut store, COMPACT_NOW_MS, max_page, TimeoutBudget::empty())
+    .compact_page_li(
+      &mut store,
+      COMPACT_NOW_MS,
+      max_page,
+      None,
+      TimeoutBudget::empty(),
+    )
     .await
 }
 

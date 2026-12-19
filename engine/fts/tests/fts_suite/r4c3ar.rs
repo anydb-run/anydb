@@ -12,20 +12,20 @@ use anydb_kv_mock::MockCluster;
 
 use crate::support::{
   TestError, allocator, begin, compact, delete, generation_start, handle, insert_text,
-  lexeme_doc_set, run, search, write_at,
+  lexeme_doc_set, run, search, search_int_handle_li, write_at,
 };
 
 #[test]
 fn one_generation_reuses_one_delta_key_for_live_and_dead() -> Result<(), TestError> {
   run(async || {
     let cluster = MockCluster::new();
-    let cfg = GinConfig::new(5002, IndexId::new(72), None).with_direct_int_doc_id(true);
+    let cfg = GinConfig::new(5002, IndexId::new(72), None);
     let gin = ShardedGin::new(cfg)?;
     let alloc = allocator(&cluster)?;
     let handle = Handle::Int(5);
     let now_ms = generation_start(3);
     let mut txn = begin(&cluster).await?;
-    {
+    let doc_id = {
       let mut store = TiKvGinStore::new(&mut txn);
       gin
         .insert_text(
@@ -35,10 +35,10 @@ fn one_generation_reuses_one_delta_key_for_live_and_dead() -> Result<(), TestErr
           &handle,
           "alpha beta",
         )
-        .await?;
-    }
+        .await?
+    };
     assert_eq!(
-      search(&gin, &mut txn, &TsQuery::lexeme("alpha")).await?,
+      search_int_handle_li(&gin, &mut txn, &TsQuery::lexeme("alpha")).await?,
       [5]
     );
     {
@@ -46,7 +46,7 @@ fn one_generation_reuses_one_delta_key_for_live_and_dead() -> Result<(), TestErr
       let removed = gin
         .delete_at(&mut store, &handle, now_ms, TimeoutBudget::empty())
         .await?;
-      assert_eq!(removed, Some(5));
+      assert_eq!(removed, Some(doc_id));
     }
     assert!(
       search(&gin, &mut txn, &TsQuery::lexeme("alpha"))
@@ -77,7 +77,7 @@ fn one_generation_reuses_one_delta_key_for_live_and_dead() -> Result<(), TestErr
         .await?;
     }
     assert_eq!(
-      search(&gin, &mut txn, &TsQuery::lexeme("alpha")).await?,
+      search_int_handle_li(&gin, &mut txn, &TsQuery::lexeme("alpha")).await?,
       [5],
       "a live row of the same generation overwrites the tombstone in place"
     );
@@ -180,6 +180,7 @@ fn tso_delete_after_insert_never_resurrects_under_stale_compaction_bound() -> Re
           &mut store,
           generation_of(insert_ms) + 1,
           u32::MAX,
+          None,
           TimeoutBudget::empty(),
         )
         .await?;
@@ -200,6 +201,7 @@ fn tso_delete_after_insert_never_resurrects_under_stale_compaction_bound() -> Re
           &mut store,
           generation_of(delete_ms) + 1,
           u32::MAX,
+          None,
           TimeoutBudget::empty(),
         )
         .await?;
@@ -284,7 +286,7 @@ fn newer_generation_row_is_reported_pending() -> Result<(), TestError> {
     }
     let mut store = TiKvGinStore::new(&mut txn);
     let older = gin
-      .compact_at(&mut store, 4, u32::MAX, TimeoutBudget::empty())
+      .compact_at(&mut store, 4, u32::MAX, None, TimeoutBudget::empty())
       .await?;
     assert_eq!(older.delta_cnt, 0);
     assert_eq!(older.pending_cnt, 1);
@@ -293,7 +295,7 @@ fn newer_generation_row_is_reported_pending() -> Result<(), TestError> {
       "done only reports the range end; the skipped row stays pending"
     );
     let current = gin
-      .compact_at(&mut store, 6, u32::MAX, TimeoutBudget::empty())
+      .compact_at(&mut store, 6, u32::MAX, None, TimeoutBudget::empty())
       .await?;
     assert_eq!(current.delta_cnt, 1);
     assert_eq!(current.pending_cnt, 0);

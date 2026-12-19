@@ -64,10 +64,6 @@ pub enum Error {
   #[error("unsupported GIN row codec {0}")]
   UnsupportedCodec(u8),
 
-  /// A direct-int index received a negative or non-integer handle.
-  #[error("direct GIN document ids require a non-negative integer handle")]
-  DirectDocId,
-
   /// The caller-supplied allocator adapter rejected the request.
   #[error("GIN document number allocation failed: {0}")]
   Alloc(Box<str>),
@@ -94,7 +90,6 @@ impl Error {
       | Self::DeltaOffset(_)
       | Self::DeltaKeyVersion(_)
       | Self::UnsupportedCodec(_)
-      | Self::DirectDocId
       | Self::Alloc(_) => SQLSTATE_INTERNAL_ERROR,
     }
   }

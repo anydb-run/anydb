@@ -57,6 +57,7 @@ fn range_end_reports_newer_rows_as_pending() -> Result<(), TestError> {
         &mut TiKvGinStore::new(&mut txn),
         10,
         4,
+        None,
         TimeoutBudget::empty(),
       )
       .await?;
@@ -78,6 +79,7 @@ fn range_end_reports_newer_rows_as_pending() -> Result<(), TestError> {
         &mut TiKvGinStore::new(&mut txn),
         11,
         4,
+        None,
         TimeoutBudget::empty(),
       )
       .await?;
@@ -106,6 +108,7 @@ fn full_pass_reports_done_after_draining() -> Result<(), TestError> {
         &mut TiKvGinStore::new(&mut txn),
         1,
         4,
+        None,
         TimeoutBudget::empty(),
       )
       .await?;

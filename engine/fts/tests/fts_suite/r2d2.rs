@@ -1,13 +1,9 @@
-//! r2d2 regression tests: dense document numbers, versioned rows, direct
-//! integer handles, chunk-skip intersection and generational delta cleanup.
+//! r2d2 regression tests: dense document numbers, versioned rows, chunk-skip
+//! intersection and generational delta cleanup.
 
 use anydb_base::{IndexId, TimeoutBudget};
-use anydb_fts::{
-  Error as GinError,
-  gin::{CHUNK_DOC_CNT, GinConfig, GinStore, ShardedGin, TiKvGinStore},
-};
+use anydb_fts::gin::{CHUNK_DOC_CNT, GinConfig, GinStore, ShardedGin, TiKvGinStore};
 use anydb_fts_core::{TsConfig, TsQuery, TsVector};
-use anydb_index::Handle;
 use anydb_kv_mock::MockCluster;
 use hio::MockRuntime;
 
@@ -94,62 +90,6 @@ fn rows_carry_a_version_and_inline_doc_len() -> Result<(), TestError> {
     assert!(
       stale.is_empty(),
       "0x07 DocStat rows are part of the new baseline"
-    );
-    Ok::<(), TestError>(())
-  })?;
-  Ok(())
-}
-
-#[test]
-fn direct_int_doc_id_uses_the_handle_and_rejects_negatives() -> Result<(), TestError> {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
-    let cluster = MockCluster::new();
-    let cfg = GinConfig::new(1024, IndexId::new(121), None).with_direct_int_doc_id(true);
-    let gin = ShardedGin::new(cfg)?;
-    let alloc = allocator(&cluster)?;
-    let mut txn = begin(&cluster).await?;
-    let doc = insert_text(&gin, &mut txn, &alloc, &Handle::Int(42), "alpha beta").await?;
-    assert_eq!(
-      doc, 42,
-      "a direct index reuses the handle as the document number"
-    );
-    assert_eq!(
-      search(&gin, &mut txn, &TsQuery::lexeme("alpha")).await?,
-      [42]
-    );
-    assert_eq!(
-      search_handle_li(&gin, &mut txn, &TsQuery::lexeme("beta")).await?,
-      vec![Handle::Int(42)]
-    );
-
-    let err = insert_text(&gin, &mut txn, &alloc, &Handle::Int(-1), "gamma")
-      .await
-      .expect_err("a negative direct document number has no key form");
-    assert!(matches!(err, GinError::DirectDocId));
-    let err = insert_text(
-      &gin,
-      &mut txn,
-      &alloc,
-      &Handle::Common(vec![1, 2, 3]),
-      "gamma",
-    )
-    .await
-    .expect_err("a common handle cannot be a direct document number");
-    assert!(matches!(err, GinError::DirectDocId));
-
-    // Re-indexing the same direct handle keeps its number and drops the old
-    // lexeme instead of leaving a live ghost posting.
-    let again = insert_text(&gin, &mut txn, &alloc, &Handle::Int(42), "beta gamma").await?;
-    assert_eq!(again, 42);
-    assert!(
-      search(&gin, &mut txn, &TsQuery::lexeme("alpha"))
-        .await?
-        .is_empty()
-    );
-    assert_eq!(
-      search(&gin, &mut txn, &TsQuery::lexeme("gamma")).await?,
-      [42]
     );
     Ok::<(), TestError>(())
   })?;

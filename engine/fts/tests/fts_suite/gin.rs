@@ -5,14 +5,21 @@ use std::time::{Duration, Instant};
 use anydb_base::{IndexId, PrefixRange, TimeoutBudget, TimeoutKind};
 use anydb_fts::{
   Error as GinError,
-  gin::{CHUNK_DOC_CNT, DELTA_COMPACT_CNT, GinConfig, SCAN_PAGE, ShardedGin, TiKvGinStore},
+  codec::encode_delta,
+  gin::{
+    CHUNK_DOC_CNT, DELTA_COMPACT_CNT, GinConfig, GinStore, SCAN_PAGE, ShardedGin, TiKvGinStore,
+  },
 };
 use anydb_fts_core::{TsConfig, TsQuery, TsVector, WeightMask};
 use anydb_index::Handle;
 use anydb_kv_mock::MockCluster;
 use hio::MockRuntime;
 
-use crate::support::{scan::page_li, seq::SeqAlloc, *};
+use crate::support::{
+  scan::{delta_row_li, page_li},
+  seq::SeqAlloc,
+  *,
+};
 
 #[test]
 fn every_utf8_lexeme_is_indexable() -> Result<(), TestError> {
@@ -143,6 +150,159 @@ fn compaction_preserves_postings_across_the_shard_boundary() -> Result<(), TestE
     assert!(empty.done, "a drained delta range reports completion");
     Ok::<(), TestError>(())
   })?;
+  Ok(())
+}
+
+#[test]
+fn compaction_cursor_reaches_a_closed_lexeme_behind_the_active_hotspot() -> Result<(), TestError> {
+  const ACTIVE_GEN: u32 = 8;
+  const ACTIVE_CNT: u32 = SCAN_PAGE;
+  const CLOSED_CNT: u32 = 500;
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let gin = ShardedGin::new(GinConfig::new(1024, IndexId::new(14), None))?;
+    seed_hot_and_closed_delta(&cluster, &gin, ACTIVE_GEN, ACTIVE_CNT, CLOSED_CNT).await?;
+
+    let cursor = {
+      let mut txn = begin(&cluster).await?;
+      let mut store = TiKvGinStore::new(&mut txn);
+      let first = gin
+        .compact_page_li(
+          &mut store,
+          generation_start(ACTIVE_GEN),
+          1,
+          None,
+          TimeoutBudget::empty(),
+        )
+        .await?;
+      assert_eq!(first.delta_cnt, 0);
+      assert_eq!(first.pending_cnt, ACTIVE_CNT as usize);
+      assert!(!first.done, "the first pass stopped at the page cap");
+      let cursor = first.next_cursor.expect("a bounded pass returns a cursor");
+      txn.commit().await?;
+      cursor
+    };
+
+    {
+      let mut txn = begin(&cluster).await?;
+      let mut store = TiKvGinStore::new(&mut txn);
+      let second = gin
+        .compact_page_li(
+          &mut store,
+          generation_start(ACTIVE_GEN),
+          1,
+          Some(cursor.as_slice()),
+          TimeoutBudget::empty(),
+        )
+        .await?;
+      assert_eq!(
+        second.delta_cnt, CLOSED_CNT as usize,
+        "the second pass must merge only the closed lexeme"
+      );
+      assert_eq!(second.pending_cnt, 0);
+      assert!(second.done);
+      assert!(
+        second.next_cursor.is_none(),
+        "a drained pass clears the cursor"
+      );
+      txn.commit().await?;
+    }
+
+    let mut txn = begin(&cluster).await?;
+    assert!(
+      delta_row_li(&gin, &mut txn, "z", CLOSED_CNT).await?.is_empty(),
+      "the closed lexeme deltas must be cleared"
+    );
+    assert_eq!(
+      delta_row_li(&gin, &mut txn, "a", ACTIVE_CNT + 1)
+        .await?
+        .len(),
+      ACTIVE_CNT as usize,
+      "the active lexeme rows stay pending"
+    );
+    Ok::<(), TestError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn compaction_schedule_advances_one_bounded_tick_at_a_time() -> Result<(), TestError> {
+  const ACTIVE_GEN: u32 = 8;
+  const ACTIVE_CNT: u32 = SCAN_PAGE;
+  const CLOSED_CNT: u32 = 500;
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let gin = ShardedGin::new(GinConfig::new(1024, IndexId::new(15), None))?;
+    seed_hot_and_closed_delta(&cluster, &gin, ACTIVE_GEN, ACTIVE_CNT, CLOSED_CNT).await?;
+    let mut cursor = None;
+
+    {
+      let mut txn = begin(&cluster).await?;
+      let mut store = TiKvGinStore::new(&mut txn);
+      let first = gin
+        .compact_scheduled(
+          &mut store,
+          generation_start(ACTIVE_GEN),
+          1,
+          &mut cursor,
+          TimeoutBudget::empty(),
+        )
+        .await?;
+      assert_eq!(first.delta_cnt, 0);
+      assert!(!first.done);
+      assert!(cursor.is_some(), "the schedule keeps the continuation cursor");
+      txn.commit().await?;
+    }
+
+    {
+      let mut txn = begin(&cluster).await?;
+      let mut store = TiKvGinStore::new(&mut txn);
+      let second = gin
+        .compact_scheduled(
+          &mut store,
+          generation_start(ACTIVE_GEN),
+          1,
+          &mut cursor,
+          TimeoutBudget::empty(),
+        )
+        .await?;
+      assert_eq!(second.delta_cnt, CLOSED_CNT as usize);
+      assert!(second.done);
+      assert!(
+        cursor.is_none(),
+        "a drained tick resets the schedule for the next cycle"
+      );
+      txn.commit().await?;
+    }
+    Ok::<(), TestError>(())
+  })?;
+  Ok(())
+}
+
+/// Seeds one active-generation hotspot and one closed lexeme behind it.
+async fn seed_hot_and_closed_delta(
+  cluster: &MockCluster,
+  gin: &ShardedGin,
+  active_gen: u32,
+  active_cnt: u32,
+  closed_cnt: u32,
+) -> Result<(), TestError> {
+  let live = encode_delta(1);
+  let mut txn = begin(cluster).await?;
+  {
+    let mut store = TiKvGinStore::new(&mut txn);
+    for offset in 0..active_cnt {
+      let key = gin.key().delta_key(active_gen, "a", 0, offset)?;
+      store.put(&key, &live, TimeoutBudget::empty()).await?;
+    }
+    for offset in 0..closed_cnt {
+      let key = gin.key().delta_key(active_gen - 1, "z", 0, offset)?;
+      store.put(&key, &live, TimeoutBudget::empty()).await?;
+    }
+  }
+  txn.commit().await?;
   Ok(())
 }
 

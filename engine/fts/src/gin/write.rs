@@ -44,7 +44,7 @@ pub const DELTA_GEN_BITS: u32 = 20;
 pub const DELTA_COMPACT_CNT: u32 = 256;
 
 /// Statistics of one compaction pass.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CompactReport {
   /// Delta rows merged.
   pub delta_cnt: usize,
@@ -54,6 +54,15 @@ pub struct CompactReport {
   pub chunk_delete_cnt: usize,
   /// Delta rows left behind because their generation is newer than the bound.
   pub pending_cnt: usize,
+  /// Continuation key for the next pass, or `None` when this pass reached the
+  /// end of its range.
+  ///
+  /// Pass this value back as the `cursor` argument of the next pass to resume
+  /// monotonically after the last scanned page. A pass that stops at `max_page`
+  /// returns the successor of its last scanned key, so an active-generation
+  /// hotspot cannot starve later closed generations. A drained pass returns
+  /// `None` and the next cycle restarts from the range beginning.
+  pub next_cursor: Option<Vec<u8>>,
   /// Whether the pass reached the end of its range.
   ///
   /// This says nothing about pending rows: a pass can reach the range end while
@@ -72,6 +81,16 @@ struct DeltaGroup {
   chunk: u64,
   /// Merged live and dead offsets.
   delta: DeltaOverlay,
+}
+
+/// Bounds of one bounded compaction pass.
+struct CompactPass<'a> {
+  /// Newest delta generation merged by this pass.
+  current_gen: u32,
+  /// Maximum scan pages this pass may touch.
+  max_page: u32,
+  /// Monotonic resume key, or `None` to start at the range beginning.
+  cursor: Option<&'a [u8]>,
 }
 
 /// Generation stamped by one caller timestamp millisecond.
@@ -98,8 +117,7 @@ impl ShardedGin {
   ///
   /// A new document number is allocated even when the handle already exists,
   /// so an in-place update never resurrects a tombstoned offset or collides
-  /// with a concurrent writer on another stateless node. A direct-int index
-  /// reuses the non-negative integer handle itself as the document number.
+  /// with a concurrent writer on another stateless node.
   ///
   /// The previous document row and its vector are read with one batched read,
   /// every document row of the update is aggregated before one bounded commit
@@ -115,38 +133,21 @@ impl ShardedGin {
   ) -> Result<u64> {
     let budget = write.budget;
     let cfg = self.key.config();
-    let doc_id = if cfg.direct_int_doc_id {
-      direct_doc_id(handle)?
-    } else {
+    let doc_id = {
       let key = write.doc.scope(cfg.phys_table_id, cfg.index_id);
       alloc.next_doc_id(key, write.now_ms, budget).await?
     };
     let generation = generation_of(write.now_ms);
     let mut write_li = Vec::new();
-    let old_doc = if cfg.direct_int_doc_id {
-      // A direct document number may be re-indexed, so its old rows are
-      // always probed: the batched read is a no-op for a fresh document.
+    let old_doc = self.doc_of_handle(store, handle, budget).await?;
+    if let Some(old_doc) = old_doc {
       self
-        .stage_tombstone(store, doc_id, generation, &mut write_li, budget)
+        .stage_tombstone(store, old_doc, generation, &mut write_li, budget)
         .await?;
-      None
-    } else {
-      let old_doc = self.doc_of_handle(store, handle, budget).await?;
-      if let Some(old_doc) = old_doc {
-        self
-          .stage_tombstone(store, old_doc, generation, &mut write_li, budget)
-          .await?;
-      }
-      old_doc
-    };
-    let row_handle = if cfg.direct_int_doc_id {
-      None
-    } else {
-      Some(handle)
-    };
+    }
     write_li.push((
       self.key.doc_key(doc_id),
-      encode_doc(doc_len(vector), row_handle),
+      encode_doc(doc_len(vector), Some(handle)),
     ));
     write_li.push((self.key.doc_vector_key(doc_id), encode_vector(vector)?));
     for lexeme in vector.lexeme_li() {
@@ -160,24 +161,22 @@ impl ShardedGin {
       )?;
     }
     put_page(store, &write_li, budget).await?;
-    if !cfg.direct_int_doc_id {
-      // The handle row is the mutable root of the non-direct mapping. Assert
-      // the existence observed before the read-modify-write so a concurrent
-      // create or delete cannot be overwritten into an unreferenced document.
-      let assertion = if old_doc.is_some() {
-        Assertion::Exist
-      } else {
-        Assertion::NotExist
-      };
-      store
-        .put_with_assertion(
-          &self.key.handle_key(handle),
-          &doc_id.to_be_bytes(),
-          assertion,
-          budget,
-        )
-        .await?;
-    }
+    // The handle row is the mutable root of the mapping. Assert the existence
+    // observed before the read-modify-write so a concurrent create or delete
+    // cannot be overwritten into an unreferenced document.
+    let assertion = if old_doc.is_some() {
+      Assertion::Exist
+    } else {
+      Assertion::NotExist
+    };
+    store
+      .put_with_assertion(
+        &self.key.handle_key(handle),
+        &doc_id.to_be_bytes(),
+        assertion,
+        budget,
+      )
+      .await?;
     Ok(doc_id)
   }
 
@@ -196,11 +195,9 @@ impl ShardedGin {
     let Some(doc_id) = self.doc_of_handle(store, handle, budget).await? else {
       return Ok(None);
     };
-    if !self.key.config().direct_int_doc_id {
-      store
-        .delete_with_assertion(&self.key.handle_key(handle), Assertion::Exist, budget)
-        .await?;
-    }
+    store
+      .delete_with_assertion(&self.key.handle_key(handle), Assertion::Exist, budget)
+      .await?;
     let mut write_li = Vec::new();
     let generation = generation_of(now_ms);
     self
@@ -254,11 +251,6 @@ impl ShardedGin {
     handle: &Handle,
     budget: TimeoutBudget,
   ) -> Result<Option<u64>> {
-    if self.key.config().direct_int_doc_id {
-      let doc_id = direct_doc_id(handle)?;
-      let key = self.key.doc_key(doc_id);
-      return Ok(store.get(&key, budget).await?.map(|_| doc_id));
-    }
     let Some(raw) = store.get(&self.key.handle_key(handle), budget).await? else {
       return Ok(None);
     };
@@ -293,23 +285,6 @@ impl ShardedGin {
     Ok(Some(decode_doc(&raw)?.0))
   }
 
-  /// Merges every closed delta generation into compressed shards in one pass.
-  ///
-  /// Callers that must respect a TiKV transaction size or timeout bound use
-  /// [`Self::compact_page_li`] and commit each bounded batch instead. The
-  /// caller's own generation stays active, so its rows remain in the delta
-  /// buffer.
-  pub async fn compact(
-    &self,
-    store: &mut impl GinStore,
-    now_ms: u64,
-    budget: TimeoutBudget,
-  ) -> Result<CompactReport> {
-    self
-      .compact_at(store, generation_of(now_ms), u32::MAX, budget)
-      .await
-  }
-
   /// Merges closed deltas into compressed shards in at most `max_page` pages.
   ///
   /// One page holds at most [`SCAN_PAGE`] delta keys. Returning after
@@ -318,17 +293,41 @@ impl ShardedGin {
   /// its range and makes progress between passes; [`CompactReport::done`] only
   /// reports the range end, and a pass that skipped the active or newer
   /// generations reports zero merged rows with [`CompactReport::pending_cnt`]
-  /// rows left behind.
+  /// rows left behind. Pass [`CompactReport::next_cursor`] as `cursor` to the
+  /// next pass to continue monotonically across transactions.
   pub async fn compact_page_li(
     &self,
     store: &mut impl GinStore,
     now_ms: u64,
     max_page: u32,
+    cursor: Option<&[u8]>,
     budget: TimeoutBudget,
   ) -> Result<CompactReport> {
     self
-      .compact_at(store, generation_of(now_ms), max_page, budget)
+      .compact_at(store, generation_of(now_ms), max_page, cursor, budget)
       .await
+  }
+
+  /// Runs one tick of a periodic background compaction schedule.
+  ///
+  /// `cursor` is the schedule's persistent state across ticks. The first tick
+  /// starts at the range beginning, every bounded tick writes the continuation
+  /// cursor back, and a drained tick clears it so the next cycle rescans from
+  /// the beginning. A background job only keeps this `Option<Vec<u8>>` and
+  /// calls this method on its period.
+  pub async fn compact_scheduled(
+    &self,
+    store: &mut impl GinStore,
+    now_ms: u64,
+    max_page: u32,
+    cursor: &mut Option<Vec<u8>>,
+    budget: TimeoutBudget,
+  ) -> Result<CompactReport> {
+    let report = self
+      .compact_page_li(store, now_ms, max_page, cursor.as_deref(), budget)
+      .await?;
+    *cursor = report.next_cursor.clone();
+    Ok(report)
   }
 
   /// Merges every delta generation strictly older than `current_gen`.
@@ -344,10 +343,20 @@ impl ShardedGin {
     store: &mut impl GinStore,
     current_gen: u32,
     max_page: u32,
+    cursor: Option<&[u8]>,
     budget: TimeoutBudget,
   ) -> Result<CompactReport> {
     self
-      .compact_span(store, self.key.delta_range(), current_gen, max_page, budget)
+      .compact_span(
+        store,
+        self.key.delta_range(),
+        CompactPass {
+          current_gen,
+          max_page,
+          cursor,
+        },
+        budget,
+      )
       .await
   }
 
@@ -359,19 +368,25 @@ impl ShardedGin {
     &self,
     store: &mut impl GinStore,
     span: ScanSpan,
-    current_gen: u32,
-    max_page: u32,
+    pass: CompactPass<'_>,
     budget: TimeoutBudget,
   ) -> Result<CompactReport> {
+    let CompactPass {
+      current_gen,
+      max_page,
+      cursor,
+    } = pass;
     let mut report = CompactReport::default();
-    let mut cursor = span.begin;
+    let end = span.end.as_deref();
+    let mut cursor = match cursor {
+      Some(cursor) if cursor > span.begin.as_slice() => cursor.to_vec(),
+      _ => span.begin,
+    };
     let mut page_n = 0_u32;
-    let mut drained = false;
-    while page_n < max_page && !past_end(&cursor, span.end.as_deref()) {
+    let mut drained = past_end(&cursor, end);
+    while page_n < max_page && !drained {
       check_budget(budget)?;
-      let page = store
-        .scan(&cursor, span.end.as_deref(), SCAN_PAGE, budget)
-        .await?;
+      let page = store.scan(&cursor, end, SCAN_PAGE, budget).await?;
       let Some((last_key, _)) = page.last() else {
         drained = true;
         break;
@@ -418,12 +433,13 @@ impl ShardedGin {
       for key in merged_key_li {
         store.delete(&key, budget).await?;
       }
-      if short || past_end(&cursor, span.end.as_deref()) {
+      if short || past_end(&cursor, end) {
         drained = true;
         break;
       }
     }
     report.done = drained;
+    report.next_cursor = (!drained && page_n > 0).then_some(cursor);
     log::debug!(
       delta = report.delta_cnt,
       pending = report.pending_cnt,
@@ -432,15 +448,6 @@ impl ShardedGin {
       "gin compaction finished"
     );
     Ok(report)
-  }
-}
-
-/// Document number of one direct-int handle.
-#[inline]
-fn direct_doc_id(handle: &Handle) -> Result<u64> {
-  match handle {
-    Handle::Int(value) if *value >= 0 => Ok(*value as u64),
-    _ => Err(Error::DirectDocId),
   }
 }
 

@@ -16,21 +16,24 @@ use crate::support::{
   TestError, allocator, begin, compact, handle, insert_text, run, search, write,
 };
 
+/// Shared assertion probe list.
+type AssertProbe = Rc<RefCell<Vec<(Vec<u8>, Assertion)>>>;
+
 /// One [`GinStore`] that records assertion-carrying writes before delegating.
 struct AssertProbeStore<'a> {
   /// Wrapped transaction store.
   inner: TiKvGinStore<'a, MockTiKvClient>,
   /// Assertions observed on puts.
-  put_li: Rc<RefCell<Vec<(Vec<u8>, Assertion)>>>,
+  put_li: AssertProbe,
   /// Assertions observed on deletes.
-  delete_li: Rc<RefCell<Vec<(Vec<u8>, Assertion)>>>,
+  delete_li: AssertProbe,
 }
 
 impl<'a> AssertProbeStore<'a> {
   fn new(
     txn: &'a mut SqlTxn<MockTiKvClient>,
-    put_li: Rc<RefCell<Vec<(Vec<u8>, Assertion)>>>,
-    delete_li: Rc<RefCell<Vec<(Vec<u8>, Assertion)>>>,
+    put_li: AssertProbe,
+    delete_li: AssertProbe,
   ) -> Self {
     Self {
       inner: TiKvGinStore::new(txn),
@@ -189,7 +192,7 @@ fn concurrent_non_direct_handle_update_clears_old_document() -> Result<(), TestE
           TimeoutBudget::empty()
         )
         .await?,
-      [shared.clone()]
+      [shared]
     );
     let all = gin
       .all_doc_set(&mut TiKvGinStore::new(&mut txn), TimeoutBudget::empty())
@@ -272,40 +275,25 @@ fn non_direct_handle_writes_carry_existence_assertion() -> Result<(), TestError>
 }
 
 #[test]
-fn sequential_update_and_direct_path_stay_unchanged() -> Result<(), TestError> {
+fn sequential_update_stays_unchanged() -> Result<(), TestError> {
   run(async || {
     let cluster = MockCluster::new();
     let alloc = allocator(&cluster)?;
-    let non_direct = ShardedGin::new(GinConfig::new(6103, IndexId::new(113), None))?;
+    let gin = ShardedGin::new(GinConfig::new(6103, IndexId::new(113), None))?;
     let shared = handle(11);
     let mut txn = begin(&cluster).await?;
-    let first = insert_text(&non_direct, &mut txn, &alloc, &shared, "alpha").await?;
-    let second = insert_text(&non_direct, &mut txn, &alloc, &shared, "beta").await?;
+    let first = insert_text(&gin, &mut txn, &alloc, &shared, "alpha").await?;
+    let second = insert_text(&gin, &mut txn, &alloc, &shared, "beta").await?;
     assert_ne!(first, second);
     assert_eq!(
-      search(&non_direct, &mut txn, &TsQuery::lexeme("alpha")).await?,
+      search(&gin, &mut txn, &TsQuery::lexeme("alpha")).await?,
       Vec::<u64>::new()
     );
     assert_eq!(
-      search(&non_direct, &mut txn, &TsQuery::lexeme("beta")).await?,
+      search(&gin, &mut txn, &TsQuery::lexeme("beta")).await?,
       [second]
     );
     txn.commit().await?;
-
-    let direct =
-      ShardedGin::new(GinConfig::new(6104, IndexId::new(114), None).with_direct_int_doc_id(true))?;
-    let mut txn = begin(&cluster).await?;
-    let direct_first = insert_text(&direct, &mut txn, &alloc, &shared, "alpha").await?;
-    let direct_second = insert_text(&direct, &mut txn, &alloc, &shared, "beta").await?;
-    assert_eq!(direct_first, direct_second);
-    assert_eq!(
-      search(&direct, &mut txn, &TsQuery::lexeme("alpha")).await?,
-      Vec::<u64>::new()
-    );
-    assert_eq!(
-      search(&direct, &mut txn, &TsQuery::lexeme("beta")).await?,
-      [direct_second]
-    );
     Ok(())
   })
 }

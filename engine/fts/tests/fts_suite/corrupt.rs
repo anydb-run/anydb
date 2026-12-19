@@ -159,7 +159,7 @@ fn compaction_keeps_a_corrupt_delta_row_and_reports_it() -> Result<(), TestError
     let mut txn = begin(&cluster).await?;
     let mut store = TiKvGinStore::new(&mut txn);
     let err = gin
-      .compact_page_li(&mut store, u64::MAX, 4, TimeoutBudget::empty())
+      .compact_page_li(&mut store, u64::MAX, 4, None, TimeoutBudget::empty())
       .await
       .expect_err("compaction must not drop a corrupt delta row");
     assert!(matches!(err, GinError::CorruptRow(_)));

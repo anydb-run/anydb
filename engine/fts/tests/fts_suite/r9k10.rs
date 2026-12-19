@@ -8,7 +8,7 @@ use anydb_kv_mock::MockCluster;
 
 use crate::support::{
   TestError, allocator, begin, generation_start, handle, insert_text, run, scan::delta_row_li,
-  search, write_at,
+  search, search_int_handle_li, write_at,
 };
 
 /// Concurrent transactions writing one hot lexeme above the compaction
@@ -21,7 +21,7 @@ fn concurrent_hot_lexeme_beyond_threshold_has_no_compaction_conflict() -> Result
     const LEXEME_PER_DOC: usize = 2;
     let cluster = MockCluster::new();
     let gin =
-      ShardedGin::new(GinConfig::new(6001, IndexId::new(101), None).with_direct_int_doc_id(true))?;
+      ShardedGin::new(GinConfig::new(6001, IndexId::new(101), None))?;
     let alloc = allocator(&cluster)?;
 
     let mut left = begin(&cluster).await?;
@@ -56,10 +56,10 @@ fn concurrent_hot_lexeme_beyond_threshold_has_no_compaction_conflict() -> Result
       "user DML must not rewrite a shared hot shard"
     );
 
-    let mut hit_li = search(&gin, &mut txn, &TsQuery::lexeme("hot")).await?;
+    let mut hit_li = search_int_handle_li(&gin, &mut txn, &TsQuery::lexeme("hot")).await?;
     hit_li.sort_unstable();
-    let mut expected_li: Vec<u64> = (0..PER_TXN as u64)
-      .chain(RIGHT_BASE as u64..RIGHT_BASE as u64 + PER_TXN as u64)
+    let mut expected_li: Vec<i64> = (0..PER_TXN as i64)
+      .chain(RIGHT_BASE as i64..RIGHT_BASE as i64 + PER_TXN as i64)
       .collect();
     expected_li.sort_unstable();
     assert_eq!(hit_li, expected_li);
@@ -70,6 +70,7 @@ fn concurrent_hot_lexeme_beyond_threshold_has_no_compaction_conflict() -> Result
         &mut TiKvGinStore::new(&mut txn),
         0,
         u32::MAX,
+        None,
         TimeoutBudget::empty(),
       )
       .await?;
@@ -82,6 +83,7 @@ fn concurrent_hot_lexeme_beyond_threshold_has_no_compaction_conflict() -> Result
         &mut TiKvGinStore::new(&mut txn),
         1,
         u32::MAX,
+        None,
         TimeoutBudget::empty(),
       )
       .await?;
@@ -119,6 +121,7 @@ fn compaction_skips_the_active_generation() -> Result<(), TestError> {
         &mut TiKvGinStore::new(&mut txn),
         7,
         u32::MAX,
+        None,
         TimeoutBudget::empty(),
       )
       .await?;
@@ -131,6 +134,7 @@ fn compaction_skips_the_active_generation() -> Result<(), TestError> {
         &mut TiKvGinStore::new(&mut txn),
         8,
         u32::MAX,
+        None,
         TimeoutBudget::empty(),
       )
       .await?;

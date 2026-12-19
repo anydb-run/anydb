@@ -17,7 +17,9 @@ use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_store::{Assertion, SqlTxn};
 use hio::MockRuntime;
 
-use crate::support::{TestError, allocator, begin, generation_start, handle, write, write_at};
+use crate::support::{
+  TestError, allocator, begin, generation_start, handle, search_int_handle_li, write, write_at,
+};
 
 /// One recorded scan bound.
 type ScanBound = (Vec<u8>, Option<Vec<u8>>);
@@ -301,13 +303,13 @@ fn delete_and_insert_share_the_tso_generation() -> Result<(), TestError> {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let cfg = GinConfig::new(3074, IndexId::new(63), None).with_direct_int_doc_id(true);
+    let cfg = GinConfig::new(3074, IndexId::new(63), None);
     let gin = ShardedGin::new(cfg)?;
     let alloc = allocator(&cluster)?;
     let probe = Rc::new(Probe::new(&gin));
     let handle = Handle::Int(42);
     let mut txn = begin(&cluster).await?;
-    {
+    let doc_id = {
       let mut store = ProbeStore::new(&mut txn, Rc::clone(&probe));
       gin
         .insert_text(
@@ -317,8 +319,8 @@ fn delete_and_insert_share_the_tso_generation() -> Result<(), TestError> {
           &handle,
           "alpha beta",
         )
-        .await?;
-    }
+        .await?
+    };
     probe.clear();
     {
       let mut store = ProbeStore::new(&mut txn, Rc::clone(&probe));
@@ -330,8 +332,8 @@ fn delete_and_insert_share_the_tso_generation() -> Result<(), TestError> {
           TimeoutBudget::empty(),
         )
         .await?;
-      assert_eq!(removed, Some(42));
-      let tombstone_key = gin.key().delta_key(5, "alpha", 0, 42)?;
+      assert_eq!(removed, Some(doc_id));
+      let tombstone_key = gin.key().delta_key(5, "alpha", 0, u32::try_from(doc_id)?)?;
       assert!(
         probe.put_key_li.borrow().contains(&tombstone_key),
         "the delete tombstone carries the caller's TSO generation"
@@ -349,7 +351,7 @@ fn delete_and_insert_share_the_tso_generation() -> Result<(), TestError> {
       "a tombstone of a newer generation retires the posting"
     );
     probe.clear();
-    {
+    let new_doc_id = {
       let mut store = ProbeStore::new(&mut txn, Rc::clone(&probe));
       gin
         .insert_text(
@@ -359,39 +361,29 @@ fn delete_and_insert_share_the_tso_generation() -> Result<(), TestError> {
           &handle,
           "alpha beta",
         )
-        .await?;
-    }
-    let live_key = gin.key().delta_key(6, "alpha", 0, 42)?;
+        .await?
+    };
+    let live_key = gin.key().delta_key(6, "alpha", 0, u32::try_from(new_doc_id)?)?;
     assert!(
       probe.put_key_li.borrow().contains(&live_key),
       "the re-insert carries its own newer TSO generation"
     );
     assert_eq!(
-      gin
-        .search(
-          &mut TiKvGinStore::new(&mut txn),
-          &TsQuery::lexeme("alpha"),
-          TimeoutBudget::empty(),
-        )
-        .await?,
+      search_int_handle_li(&gin, &mut txn, &TsQuery::lexeme("alpha")).await?,
       [42],
       "a re-insert at a newer TSO is never shadowed by an older tombstone"
     );
     gin
-      .compact(
+      .compact_page_li(
         &mut TiKvGinStore::new(&mut txn),
         u64::MAX,
+        u32::MAX,
+        None,
         TimeoutBudget::empty(),
       )
       .await?;
     assert_eq!(
-      gin
-        .search(
-          &mut TiKvGinStore::new(&mut txn),
-          &TsQuery::lexeme("alpha"),
-          TimeoutBudget::empty(),
-        )
-        .await?,
+      search_int_handle_li(&gin, &mut txn, &TsQuery::lexeme("alpha")).await?,
       [42],
       "compaction keeps the newest operation of one document number"
     );

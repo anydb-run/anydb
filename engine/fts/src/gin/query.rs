@@ -261,15 +261,6 @@ impl ShardedGin {
     doc_id_li: &[u64],
     budget: TimeoutBudget,
   ) -> Result<Vec<Handle>> {
-    if self.key.config().direct_int_doc_id {
-      let mut out = Vec::with_capacity(doc_id_li.len());
-      for &doc_id in doc_id_li {
-        out.push(Handle::Int(
-          i64::try_from(doc_id).map_err(|_| Error::DirectDocId)?,
-        ));
-      }
-      return Ok(out);
-    }
     let mut handle_li = Vec::with_capacity(doc_id_li.len());
     for chunk in doc_id_li.chunks(SCAN_PAGE as usize) {
       check_budget(budget)?;

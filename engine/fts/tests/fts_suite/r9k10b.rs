@@ -12,12 +12,13 @@ use anydb_index::Handle;
 use anydb_kv_mock::MockCluster;
 
 use crate::support::{
-  TestError, allocator, begin, compact, generation_start, run, scan::page_li, search, write_at,
+  TestError, allocator, begin, compact, generation_start, run, scan::page_li, search,
+  search_int_handle_li, write_at,
 };
 
-fn direct_gin(phys: i64, index: u64) -> Result<ShardedGin, TestError> {
+fn test_gin(phys: i64, index: u64) -> Result<ShardedGin, TestError> {
   Ok(ShardedGin::new(
-    GinConfig::new(phys, IndexId::new(index), None).with_direct_int_doc_id(true),
+    GinConfig::new(phys, IndexId::new(index), None),
   )?)
 }
 
@@ -25,11 +26,11 @@ fn direct_gin(phys: i64, index: u64) -> Result<ShardedGin, TestError> {
 fn r9k10b_delta_row_value_is_one_byte() -> Result<(), TestError> {
   run(async || {
     let cluster = MockCluster::new();
-    let gin = direct_gin(6201, 121)?;
+    let gin = test_gin(6201, 121)?;
     let alloc = allocator(&cluster)?;
     let key_handle = Handle::Int(42);
     let mut txn = begin(&cluster).await?;
-    {
+    let doc_id = {
       let mut store = TiKvGinStore::new(&mut txn);
       gin
         .insert_text(
@@ -39,10 +40,10 @@ fn r9k10b_delta_row_value_is_one_byte() -> Result<(), TestError> {
           &key_handle,
           "alpha beta",
         )
-        .await?;
-    }
-    let alpha_live_key = gin.key().delta_key(3, "alpha", 0, 42)?;
-    let beta_live_key = gin.key().delta_key(3, "beta", 0, 42)?;
+        .await?
+    };
+    let alpha_live_key = gin.key().delta_key(3, "alpha", 0, u32::try_from(doc_id)?)?;
+    let beta_live_key = gin.key().delta_key(3, "beta", 0, u32::try_from(doc_id)?)?;
     {
       let mut store = TiKvGinStore::new(&mut txn);
       assert_eq!(
@@ -70,9 +71,9 @@ fn r9k10b_delta_row_value_is_one_byte() -> Result<(), TestError> {
           TimeoutBudget::empty(),
         )
         .await?;
-      assert_eq!(removed, Some(42));
+      assert_eq!(removed, Some(doc_id));
     }
-    let alpha_dead_key = gin.key().delta_key(4, "alpha", 0, 42)?;
+    let alpha_dead_key = gin.key().delta_key(4, "alpha", 0, u32::try_from(doc_id)?)?;
     {
       let mut store = TiKvGinStore::new(&mut txn);
       assert_eq!(
@@ -98,7 +99,7 @@ fn r9k10b_delta_row_value_is_one_byte() -> Result<(), TestError> {
 fn r9k10b_delta_ops_match_chunk_results_across_compact() -> Result<(), TestError> {
   run(async || {
     let cluster = MockCluster::new();
-    let gin = direct_gin(6202, 122)?;
+    let gin = test_gin(6202, 122)?;
     let alloc = allocator(&cluster)?;
     let mut txn = begin(&cluster).await?;
     let first = [1, 2, 3, 65_536, 65_538];
@@ -114,11 +115,11 @@ fn r9k10b_delta_ops_match_chunk_results_across_compact() -> Result<(), TestError
         )
         .await?;
     }
-    let expected_before = [1, 2, 3, 65_536, 65_538];
-    let mut hit_li = search(&gin, &mut txn, &TsQuery::lexeme("alpha")).await?;
+    let expected_before = [1_i64, 2, 3, 65_536, 65_538];
+    let mut hit_li = search_int_handle_li(&gin, &mut txn, &TsQuery::lexeme("alpha")).await?;
     hit_li.sort_unstable();
     assert_eq!(hit_li, expected_before);
-    let mut prefix_li = search(&gin, &mut txn, &TsQuery::prefix("alp")).await?;
+    let mut prefix_li = search_int_handle_li(&gin, &mut txn, &TsQuery::prefix("alp")).await?;
     prefix_li.sort_unstable();
     assert_eq!(prefix_li, expected_before);
 
@@ -147,12 +148,12 @@ fn r9k10b_delta_ops_match_chunk_results_across_compact() -> Result<(), TestError
         )
         .await?;
     }
-    let expected_after = [1, 3, 65_536, 65_538];
-    let mut hit_li = search(&gin, &mut txn, &TsQuery::lexeme("alpha")).await?;
+    let expected_after = [1_i64, 3, 65_536, 65_538];
+    let mut hit_li = search_int_handle_li(&gin, &mut txn, &TsQuery::lexeme("alpha")).await?;
     hit_li.sort_unstable();
     assert_eq!(hit_li, expected_after);
     assert_eq!(
-      search(
+      search_int_handle_li(
         &gin,
         &mut txn,
         &TsQuery::And(vec![TsQuery::lexeme("alpha"), TsQuery::lexeme("beta")])
@@ -165,17 +166,17 @@ fn r9k10b_delta_ops_match_chunk_results_across_compact() -> Result<(), TestError
     let report = compact(&gin, &mut txn).await?;
     assert_eq!(report.pending_cnt, 0);
     assert!(report.done);
-    let mut hit_li = search(&gin, &mut txn, &TsQuery::lexeme("alpha")).await?;
+    let mut hit_li = search_int_handle_li(&gin, &mut txn, &TsQuery::lexeme("alpha")).await?;
     hit_li.sort_unstable();
     assert_eq!(
       hit_li, expected_after,
       "compaction must match the pre-compaction delta answer"
     );
-    let mut prefix_li = search(&gin, &mut txn, &TsQuery::prefix("alp")).await?;
+    let mut prefix_li = search_int_handle_li(&gin, &mut txn, &TsQuery::prefix("alp")).await?;
     prefix_li.sort_unstable();
     assert_eq!(prefix_li, expected_after);
     assert_eq!(
-      search(
+      search_int_handle_li(
         &gin,
         &mut txn,
         &TsQuery::And(vec![TsQuery::lexeme("alpha"), TsQuery::lexeme("beta")])
@@ -191,7 +192,7 @@ fn r9k10b_delta_ops_match_chunk_results_across_compact() -> Result<(), TestError
 fn r9k10b_same_generation_same_shard_multi_offset_merge() -> Result<(), TestError> {
   run(async || {
     let cluster = MockCluster::new();
-    let gin = direct_gin(6203, 123)?;
+    let gin = test_gin(6203, 123)?;
     let alloc = allocator(&cluster)?;
     let mut txn = begin(&cluster).await?;
     for doc_id in [10_i64, 11, 12] {
@@ -213,7 +214,7 @@ fn r9k10b_same_generation_same_shard_multi_offset_merge() -> Result<(), TestErro
       "three same-generation offsets of one shard merge into one chunk write"
     );
     assert_eq!(
-      search(&gin, &mut txn, &TsQuery::lexeme("merge")).await?,
+      search_int_handle_li(&gin, &mut txn, &TsQuery::lexeme("merge")).await?,
       [10, 11, 12]
     );
 
@@ -230,14 +231,14 @@ fn r9k10b_same_generation_same_shard_multi_offset_merge() -> Result<(), TestErro
         .await?;
     }
     assert_eq!(
-      search(&gin, &mut txn, &TsQuery::lexeme("merge")).await?,
+      search_int_handle_li(&gin, &mut txn, &TsQuery::lexeme("merge")).await?,
       [10, 12]
     );
     let report = compact(&gin, &mut txn).await?;
     assert_eq!(report.delta_cnt, 1);
     assert_eq!(report.chunk_write_cnt, 1);
     assert_eq!(
-      search(&gin, &mut txn, &TsQuery::lexeme("merge")).await?,
+      search_int_handle_li(&gin, &mut txn, &TsQuery::lexeme("merge")).await?,
       [10, 12]
     );
     Ok(())
@@ -261,7 +262,7 @@ fn r9k10b_invalid_delta_value_is_rejected() -> Result<(), TestError> {
 
   run(async || {
     let cluster = MockCluster::new();
-    let gin = direct_gin(6204, 124)?;
+    let gin = test_gin(6204, 124)?;
     let mut txn = begin(&cluster).await?;
     let key = gin.key().delta_key(0, "alpha", 0, 1)?;
     {

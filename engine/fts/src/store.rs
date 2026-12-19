@@ -222,15 +222,6 @@ pub trait GinStore {
     limit: u32,
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<Vec<KvPair>>>;
-
-  /// Whether a bounded forward range scan is currently available.
-  ///
-  /// The write path probes this before opportunistic maintenance so an adapter
-  /// whose transaction can no longer scan (for example after a pipelined flush)
-  /// skips compaction instead of turning a maintenance read into a user error.
-  fn scan_supported(&self) -> bool {
-    true
-  }
 }
 
 /// One TiKV SQL transaction presented as a [`GinStore`].

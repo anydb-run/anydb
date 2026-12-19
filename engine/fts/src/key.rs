@@ -86,12 +86,6 @@ pub struct GinConfig {
   pub scope_id: Option<ScopeId>,
   /// Tokenizer configuration applied by [`crate::ShardedGin::insert_text`].
   pub tokenizer: TsConfig,
-  /// Whether a new index derives document numbers from non-negative integer
-  /// handles instead of the cluster-wide sequence.
-  ///
-  /// The mode is fixed when the index is created: an existing index must never
-  /// switch between allocated and direct document numbers.
-  pub direct_int_doc_id: bool,
 }
 
 impl GinConfig {
@@ -103,7 +97,6 @@ impl GinConfig {
       index_id,
       scope_id,
       tokenizer: TsConfig::Simple,
-      direct_int_doc_id: false,
     }
   }
 
@@ -111,13 +104,6 @@ impl GinConfig {
   #[inline]
   pub const fn with_tokenizer(mut self, tokenizer: TsConfig) -> Self {
     self.tokenizer = tokenizer;
-    self
-  }
-
-  /// Enables direct integer document numbers for a freshly created index.
-  #[inline]
-  pub const fn with_direct_int_doc_id(mut self, enabled: bool) -> Self {
-    self.direct_int_doc_id = enabled;
     self
   }
 
