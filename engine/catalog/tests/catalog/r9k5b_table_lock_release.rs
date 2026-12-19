@@ -366,8 +366,8 @@ fn r9k5b_release_failure_propagates() -> TestResult {
       catalog
         .check_table_lock_conflict(scope, holder(82, 8), 7, budget)
         .await?,
-      TableLockAcquire::Conflict,
-      "the leaked durable holder is still present because release failed"
+      TableLockAcquire::Acquired,
+      "the queued cleanup removes the leaked holder on the next table-lock operation"
     );
     Ok::<(), Box<dyn error::Error>>(())
   })?;

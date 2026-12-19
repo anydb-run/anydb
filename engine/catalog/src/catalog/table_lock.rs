@@ -15,7 +15,7 @@
 //! ephemeral shared pessimistic lock per mode, which explicit `LOCK TABLE`
 //! acquisitions inspect through the lock table when their mode conflicts.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use anydb_base::{LeaseOwnerId, TimeoutBudget, tso_physical_ms};
 use anydb_kv::{
@@ -47,13 +47,38 @@ struct TableLockScopeKey {
   table_id: u64,
 }
 
-/// Per-catalog cache of scopes verified to have neither guard nor holders.
-#[derive(Default)]
-pub(super) struct TableLockEmptyCache {
-  scopes: RefCell<HashSet<TableLockScopeKey>>,
+/// Identity of one table-lock application awaiting durable confirmation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TableLockPending {
+  /// Monotonic request identity inside one catalog instance.
+  req_id: u64,
+  /// Relation scope of the lock.
+  scope: TableLockScope,
+  /// Session and owner requesting the mode.
+  holder: TableLockHolderId,
+  /// Requested mode rank.
+  mode: u8,
+  /// Modes this holder already owned before the request.
+  old_mask: u8,
+  /// Whether the owning acquisition call is still in progress.
+  active: bool,
 }
 
-impl TableLockEmptyCache {
+/// Per-catalog table-lock cache and pending-application cleanup queue.
+#[derive(Default)]
+pub(super) struct TableLockCache {
+  /// Scopes verified to have neither guard nor holder rows.
+  scopes: RefCell<HashSet<TableLockScopeKey>>,
+  /// Unconfirmed applications that must be reconciled against storage.
+  pending_li: RefCell<Vec<TableLockPending>>,
+  /// Next pending request identity.
+  next_req_id: Cell<u64>,
+}
+
+/// Historical field type name used by the catalog owner.
+pub(super) type TableLockEmptyCache = TableLockCache;
+
+impl TableLockCache {
   fn contains(&self, key: TableLockScopeKey) -> bool {
     self.scopes.borrow().contains(&key)
   }
@@ -64,6 +89,74 @@ impl TableLockEmptyCache {
       scopes.clear();
     }
     scopes.insert(key);
+  }
+
+  fn next_req_id(&self) -> u64 {
+    let req_id = self.next_req_id.get();
+    self.next_req_id.set(req_id.wrapping_add(1));
+    req_id
+  }
+
+  fn push_pending(&self, pending: TableLockPending) {
+    self.pending_li.borrow_mut().push(pending);
+  }
+
+  fn remove_pending(&self, req_id: u64) {
+    self
+      .pending_li
+      .borrow_mut()
+      .retain(|pending| pending.req_id != req_id);
+  }
+
+  fn abandon_pending(&self, req_id: u64) {
+    let mut pending_li = self.pending_li.borrow_mut();
+    if let Some(pending) = pending_li
+      .iter_mut()
+      .find(|pending| pending.req_id == req_id)
+    {
+      pending.active = false;
+    }
+  }
+
+  fn pending_snapshot(&self) -> Vec<TableLockPending> {
+    self
+      .pending_li
+      .borrow()
+      .iter()
+      .filter(|pending| !pending.active)
+      .copied()
+      .collect()
+  }
+
+  fn pending_scope_snapshot(&self, scope: TableLockScope) -> Vec<TableLockPending> {
+    self
+      .pending_li
+      .borrow()
+      .iter()
+      .filter(|pending| !pending.active && pending.scope == scope)
+      .copied()
+      .collect()
+  }
+}
+
+/// Marks an in-progress table-lock application abandoned when its future is
+/// dropped before confirmation or explicit cleanup handoff.
+struct TableLockPendingGuard<'a, B: KvClient> {
+  /// Catalog owning the pending queue.
+  catalog: &'a Catalog<B>,
+  /// Request identity to hand to the cleanup queue on drop.
+  req_id: u64,
+}
+
+impl<'a, B: KvClient> TableLockPendingGuard<'a, B> {
+  fn new(catalog: &'a Catalog<B>, req_id: u64) -> Self {
+    Self { catalog, req_id }
+  }
+}
+
+impl<B: KvClient> Drop for TableLockPendingGuard<'_, B> {
+  fn drop(&mut self) {
+    self.catalog.table_lock_empty.abandon_pending(self.req_id);
   }
 }
 
@@ -343,6 +436,9 @@ impl<B: KvClient> Catalog<B> {
     let prefix = table_lock_holder_prefix(org_id, db_id, table_id);
     let end = strinc(&prefix).ok_or(Error::CorruptKey)?;
     let next_key = table_lock_holder_key(org_id, db_id, table_id, owner_id, holder_id, mode);
+    self
+      .drain_table_lock_pending_scope(scope, budget)
+      .await?;
     let mut cas_attempt = 0_u32;
     loop {
       if let Some(kind) = budget.expired_kind(Instant::now()) {
@@ -422,32 +518,128 @@ impl<B: KvClient> Catalog<B> {
           .push(MutationEntry::put(&next_key, &next.encode()).with_assertion(next_assertion));
       }
       mutation_li.push(guard_put(&guard_key, guard, mode_mask));
+      let pending = TableLockPending {
+        req_id: self.table_lock_empty.next_req_id(),
+        scope,
+        holder,
+        mode,
+        old_mask: own_mask,
+        active: true,
+      };
+      self.table_lock_empty.push_pending(pending);
+      let pending_guard = TableLockPendingGuard::new(self, pending.req_id);
       match self
         .mutate_at(start_ts, mutation_li, &guard_key, budget)
         .await
       {
-        Ok(_) => {
-          // Read fresh physical time so a weak lock that expired during the
-          // commit does not report a false conflict, and propagate any
-          // rollback release failure instead of leaking the durable holder.
-          let check_now_ms = tso_physical_ms(self.backend.tso().await?);
-          if self
-            .table_lock_active_conflict(scope, mode, check_now_ms, budget)
-            .await?
-          {
-            if !already_owned {
-              self.release_table_lock(scope, holder, mode, budget).await?;
-            }
-            return Ok(TableLockAcquire::Conflict);
-          }
-          return Ok(TableLockAcquire::Acquired);
-        }
+        Ok(_) => return self.confirm_table_lock_pending(pending, budget).await,
         Err(Error::Kv(err)) if is_cas_conflict(&err) && cas_attempt < UPDATE_CONFLICT_RETRY_MAX => {
+          self.table_lock_empty.remove_pending(pending.req_id);
+          drop(pending_guard);
           cas_attempt = cas_attempt.saturating_add(1);
           hio::maybe_yield().await;
         }
-        Err(err) => return Err(err),
+        Err(err) => {
+          return match self.reconcile_table_lock_pending(pending, budget).await {
+            Ok(()) => Err(err),
+            Err(cleanup_err) => Err(cleanup_err),
+          };
+        }
       }
+    }
+  }
+
+  /// Confirms one committed application after the active-lock recheck.
+  ///
+  /// A recheck failure or conflict reconciles the same pending record against
+  /// storage, releasing only a mode this request added.
+  async fn confirm_table_lock_pending(
+    &self,
+    pending: TableLockPending,
+    budget: TimeoutBudget,
+  ) -> Result<TableLockAcquire> {
+    let check_ts = match self.backend.tso().await {
+      Ok(ts) => ts,
+      Err(err) => {
+        self.reconcile_table_lock_pending(pending, budget).await?;
+        return Err(Error::Kv(err));
+      }
+    };
+    let conflict = match self
+      .table_lock_active_conflict(pending.scope, pending.mode, tso_physical_ms(check_ts), budget)
+      .await
+    {
+      Ok(conflict) => conflict,
+      Err(err) => {
+        self.reconcile_table_lock_pending(pending, budget).await?;
+        return Err(err);
+      }
+    };
+    if conflict {
+      self.reconcile_table_lock_pending(pending, budget).await?;
+      return Ok(TableLockAcquire::Conflict);
+    }
+    self.table_lock_empty.remove_pending(pending.req_id);
+    Ok(TableLockAcquire::Acquired)
+  }
+
+  /// Reconciles one unconfirmed application against the durable holder rows.
+  ///
+  /// The request only added a holder row when its mode was absent from the old
+  /// mode set, so pre-existing modes of the same holder are never released.
+  /// Success proves no row from this request remains; failure leaves the
+  /// pending record for the cleanup queue to retry.
+  async fn reconcile_table_lock_pending(
+    &self,
+    pending: TableLockPending,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    if pending.old_mask & (1_u8 << pending.mode) == 0 {
+      self
+        .release_table_lock_inner(
+          pending.scope,
+          pending.holder,
+          pending.mode,
+          budget,
+        )
+        .await?;
+    }
+    self.table_lock_empty.remove_pending(pending.req_id);
+    Ok(())
+  }
+
+  /// Retries cleanup queue entries targeting `scope` before a new transition.
+  async fn drain_table_lock_pending_scope(
+    &self,
+    scope: TableLockScope,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    let pending_li = self.table_lock_empty.pending_scope_snapshot(scope);
+    for pending in pending_li {
+      self.reconcile_table_lock_pending(pending, budget).await?;
+    }
+    Ok(())
+  }
+
+  /// Retries every queued unconfirmed application until it is reconciled.
+  ///
+  /// Returns whether at least one pending record was resolved. Failed entries
+  /// stay queued for the next call.
+  pub async fn flush_table_lock_pending(&self, budget: TimeoutBudget) -> Result<bool> {
+    let pending_li = self.table_lock_empty.pending_snapshot();
+    let mut resolved = false;
+    let mut first_err = None;
+    for pending in pending_li {
+      match self.reconcile_table_lock_pending(pending, budget).await {
+        Ok(()) => resolved = true,
+        Err(err) => {
+          first_err.get_or_insert(err);
+        }
+      }
+    }
+    match first_err {
+      Some(err) => Err(err),
+      None => Ok(resolved),
     }
   }
 
@@ -472,6 +664,9 @@ impl<B: KvClient> Catalog<B> {
     let prefix = table_lock_holder_prefix(org_id, db_id, table_id);
     let end = strinc(&prefix).ok_or(Error::CorruptKey)?;
     let guard_key = table_lock_guard_key(org_id, db_id, table_id);
+    self
+      .drain_table_lock_pending_scope(scope, budget)
+      .await?;
     let start_ts = self.backend.tso().await?;
     let now_ms = tso_physical_ms(start_ts);
     let guard_raw = self.get_at(&guard_key, start_ts, budget).await?;
@@ -515,6 +710,22 @@ impl<B: KvClient> Catalog<B> {
 
   /// Releases one holder row and drops the table guard when it was the last.
   pub async fn release_table_lock(
+    &self,
+    scope: TableLockScope,
+    holder: TableLockHolderId,
+    mode: u8,
+    budget: TimeoutBudget,
+  ) -> Result<bool> {
+    self
+      .drain_table_lock_pending_scope(scope, budget)
+      .await?;
+    self
+      .release_table_lock_inner(scope, holder, mode, budget)
+      .await
+  }
+
+  /// Deletes one mode row and recomputes the guard without queue draining.
+  async fn release_table_lock_inner(
     &self,
     scope: TableLockScope,
     holder: TableLockHolderId,
