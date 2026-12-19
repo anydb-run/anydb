@@ -1,4 +1,5 @@
 use super::{util::*, *};
+use super::plan::*;
 
 impl InProbeIndex {
   pub(super) fn new(val_width: usize) -> Self {

@@ -2,6 +2,7 @@ use anydb_catalog::TableMeta;
 
 use super::*;
 use crate::scan::encode_pk_prefix_ordered;
+use super::plan::*;
 
 /// Upper bound on distinct outer keys for batched full-primary-key probes.
 pub const PREFIX_EXISTS_KEY_LIMIT: usize = 1 << 16;

@@ -1,4 +1,5 @@
 use super::*;
+use super::plan::*;
 
 #[inline]
 pub(super) fn full_mask(width: usize) -> u64 {
