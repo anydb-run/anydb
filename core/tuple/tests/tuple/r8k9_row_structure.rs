@@ -11,23 +11,16 @@ fn swap(left: &mut [u8], right: &mut [u8]) {
 }
 
 fn checked_row(col_li: &[RowColumn<'_>], extra: Option<u32>) -> TestResult<Vec<u8>> {
-  Ok(encode_row_with_checksum_stream(
-    col_li,
-    RowChecksumSpec::new(0, extra),
-    |_, value, sink| {
-      sink.update(value);
-      Ok(())
-    },
-  )?)
+  encode_row_with_checksum_stream(col_li, RowChecksumSpec::new(0, extra), |_, value, sink| {
+    sink.update(value);
+    Ok(())
+  })
 }
 
 #[test]
 fn r8k9_rejects_disordered_duplicate_and_crossed_ids() -> TestResult {
   // Small plain row: header(6) | id 1 | id 2 | offsets(4) | values(2).
-  let encoded = encode_row(&[
-    RowColumn::new(1, Some(&[1])),
-    RowColumn::new(2, Some(&[2])),
-  ])?;
+  let encoded = encode_row(&[RowColumn::new(1, Some(&[1])), RowColumn::new(2, Some(&[2]))])?;
   let mut unordered = encoded.clone();
   let (left, right) = unordered.split_at_mut(7);
   swap(&mut left[6..], &mut right[..1]);
@@ -47,10 +40,7 @@ fn r8k9_rejects_disordered_duplicate_and_crossed_ids() -> TestResult {
   let encoded = encode_row(&[RowColumn::new(1, Some(&[5])), RowColumn::new(2, None)])?;
   let mut crossed = encoded;
   crossed[7] = 1;
-  assert!(matches!(
-    RowV2::parse(&crossed),
-    Err(Error::ColumnOrder(1))
-  ));
+  assert!(matches!(RowV2::parse(&crossed), Err(Error::ColumnOrder(1))));
 
   // Big checked row with xmin: header(6) | id 300(4) | id 301(4) | offsets(8) |
   // values(2) | trailer(9).
@@ -99,14 +89,20 @@ fn r8k9_rejects_regressing_offsets_and_bad_endpoints() -> TestResult {
   regressed[11..13].copy_from_slice(&0_u16.to_le_bytes());
   assert!(matches!(
     RowV2::parse(&regressed),
-    Err(Error::InvalidLength { kind: "row offset", .. })
+    Err(Error::InvalidLength {
+      kind: "row offset",
+      ..
+    })
   ));
 
   let mut bad_end = encoded;
   bad_end[13..15].copy_from_slice(&2_u16.to_le_bytes());
   assert!(matches!(
     RowV2::parse(&bad_end),
-    Err(Error::InvalidLength { kind: "row payload", .. })
+    Err(Error::InvalidLength {
+      kind: "row payload",
+      ..
+    })
   ));
 
   // Small checked row: header(6) | three ids | three u16 offsets |
@@ -123,7 +119,10 @@ fn r8k9_rejects_regressing_offsets_and_bad_endpoints() -> TestResult {
   regressed[11..13].copy_from_slice(&0_u16.to_le_bytes());
   assert!(matches!(
     RowV2::parse(&regressed),
-    Err(Error::InvalidLength { kind: "row offset", .. })
+    Err(Error::InvalidLength {
+      kind: "row offset",
+      ..
+    })
   ));
   let mut bad_end = encoded;
   bad_end[13..15].copy_from_slice(&2_u16.to_le_bytes());
@@ -140,7 +139,10 @@ fn r8k9_rejects_regressing_offsets_and_bad_endpoints() -> TestResult {
   regressed[22..26].copy_from_slice(&0_u32.to_le_bytes());
   assert!(matches!(
     RowV2::parse(&regressed),
-    Err(Error::InvalidLength { kind: "row offset", .. })
+    Err(Error::InvalidLength {
+      kind: "row offset",
+      ..
+    })
   ));
   Ok(())
 }
@@ -155,10 +157,7 @@ fn r8k9_rejects_zero_column_ids() {
   ));
   // Big row with id zero.
   let big = [0x80, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 7];
-  assert!(matches!(
-    RowV2::parse(&big),
-    Err(Error::InvalidColumnId(0))
-  ));
+  assert!(matches!(RowV2::parse(&big), Err(Error::InvalidColumnId(0))));
 }
 
 #[test]
@@ -195,20 +194,14 @@ fn r8k9_accepts_empty_values_and_absent_columns() -> TestResult {
 #[test]
 fn r8k9_checksum_does_not_substitute_for_structure() -> TestResult {
   let encoded = checked_row(
-    &[
-      RowColumn::new(1, Some(b"a")),
-      RowColumn::new(2, Some(b"b")),
-    ],
+    &[RowColumn::new(1, Some(b"a")), RowColumn::new(2, Some(b"b"))],
     Some(7),
   )?;
   let mut swapped = encoded.clone();
   let (left, right) = swapped.split_at_mut(7);
   swap(&mut left[6..], &mut right[..1]);
   // The CRC32 still matches the value stream: only the identifier order broke.
-  assert!(matches!(
-    RowV2::parse(&swapped),
-    Err(Error::ColumnOrder(1))
-  ));
+  assert!(matches!(RowV2::parse(&swapped), Err(Error::ColumnOrder(1))));
   let row = RowV2::parse(&encoded)?;
   row.verify_checksum_stream(|_, value, sink| {
     sink.update(value);

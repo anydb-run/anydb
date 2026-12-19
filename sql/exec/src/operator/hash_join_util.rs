@@ -96,12 +96,9 @@ fn mark_pred_build_col(probe_width: usize, pred: &Predicate, mark: &mut [bool]) 
     | Predicate::Le(left, right)
     | Predicate::Gt(left, right)
     | Predicate::Ge(left, right) => {
-      mark_expr_build_col(probe_width, left, mark)
-        && mark_expr_build_col(probe_width, right, mark)
+      mark_expr_build_col(probe_width, left, mark) && mark_expr_build_col(probe_width, right, mark)
     }
-    Predicate::In {
-      expr, value_li, ..
-    } => {
+    Predicate::In { expr, value_li, .. } => {
       mark_expr_build_col(probe_width, expr, mark)
         && value_li
           .iter()
@@ -132,7 +129,7 @@ fn mark_expr_build_col(probe_width: usize, expr: &ScalarExpr, mark: &mut [bool])
       }
     }
     ScalarExpr::Bound(bound) => {
-      let plan = anydb_plan::PlanIr::as_ref(&bound.plan);
+      let plan = PlanIr::as_ref(&bound.plan);
       mark_plan_expr_build_col(&plan, bound.expr, probe_width, mark)
     }
     ScalarExpr::ColOffset { .. } | ScalarExpr::LaneBound(_) | ScalarExpr::Unnest(_) => false,
@@ -162,10 +159,7 @@ fn mark_plan_expr_build_col(
         }
       }
       ExprNode::Param(slot) => {
-        if matches!(
-          plan.slot_li.get(*slot as usize),
-          Some(anydb_plan::Slot::Subquery(_))
-        ) {
+        if matches!(plan.slot_li.get(*slot as usize), Some(Slot::Subquery(_))) {
           return false;
         }
       }

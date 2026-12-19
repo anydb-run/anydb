@@ -17,10 +17,11 @@ use anydb_kv::{
 };
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_org::{
-  DbResource, EnabledEngineSet, EngineAllocation, OrgDestroySpi, OrgMeta, TiKvOrgStore, acl_key,
-  acl_prefix, db_resource_key, db_resource_prefix, engine_alloc_prefix, org_destroy_all_prefix,
-  org_role_key, org_role_name_key, org_role_prefix, register_org_destroy_handler,
-  unregister_org_destroy_hook, user_key, user_name_key, user_name_org_prefix, user_org_prefix,
+  DbResource, EnabledEngineSet, EngineAllocation, OrgDestroyPhase, OrgDestroySpi, OrgMeta,
+  TiKvOrgStore, acl_key, acl_prefix, db_resource_key, db_resource_prefix, engine_alloc_prefix,
+  org_destroy_all_prefix, org_role_key, org_role_name_key, org_role_prefix,
+  register_org_destroy_handler, unregister_org_destroy_hook, user_key, user_name_key,
+  user_name_org_prefix, user_org_prefix,
 };
 use hio::MockRuntime;
 use hipstr::LocalHipStr;
@@ -471,7 +472,7 @@ fn r9k15b_crash_mid_batches_resumes_from_progress() -> TestResult {
       .get_org_destroy_task(org, budget)
       .await?
       .expect("intent task stays durable during cleanup");
-    assert_eq!(task.phase, anydb_org::OrgDestroyPhase::Intent);
+    assert_eq!(task.phase, OrgDestroyPhase::Intent);
     let frozen = store.get_org(org, budget).await?.expect("org stays frozen");
     assert!(frozen.suspended);
     assert_eq!(store.pending_destroy_li(budget).await?.len(), 1);

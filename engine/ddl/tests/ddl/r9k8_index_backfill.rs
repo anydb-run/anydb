@@ -4,7 +4,7 @@
 use core::cell::RefCell;
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{AdaptiveWindow, ColId, IndexId, OwnedDatum, TimeoutBudget};
+use anydb_base::{AdaptiveWindow, ColId, IndexId, OwnedDatum, SqlType, TimeoutBudget};
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexKind, IndexMeta, IndexState, TableMeta};
 use anydb_ddl::{
   DEFAULT_DDL_SHARD_CNT, DdlExecutor, GinBackfillHost, GinPage, HnswBuildCall, HnswBuildTarget,
@@ -471,11 +471,9 @@ fn r9k8_hnsw_backfill_drops_concurrently_updated_and_deleted_rows() -> TestResul
     let cluster = MockCluster::new();
     seed_parent(&cluster, 1).await?;
     let mut meta = table_meta(1, 202, 206_848, None);
-    meta.column_li.push(ColumnMeta::new(
-      ColId::new(3),
-      "embedding",
-      anydb_base::SqlType::Vector,
-    ));
+    meta
+      .column_li
+      .push(ColumnMeta::new(ColId::new(3), "embedding", SqlType::Vector));
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut writer = begin(&cluster).await?;
     for (handle, vector) in [

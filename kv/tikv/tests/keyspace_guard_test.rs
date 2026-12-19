@@ -161,7 +161,7 @@ fn r8k2_sql_guard_accepts_next_table_bounds_and_rejects_tampering() {
       .is_err(),
     "the keyspace edge must not widen a SQL destroy range"
   );
-  let (_, physical_edge) = physical_range(&codec, &start, &[b'u']);
+  let (_, physical_edge) = physical_range(&codec, &start, b"u");
   assert!(
     codec
       .validate_unsafe_destroy_range(&physical_start, &physical_edge, MIN_PHYSICAL_TABLE_ID)

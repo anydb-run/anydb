@@ -14,6 +14,7 @@ use anydb_kv::{
   },
 };
 use anydb_kv_mock::MockTiKvClient;
+use hio::time::try_set_wall_clock_us;
 const HOUR_MS: u64 = 3_600_000;
 
 thread_local! {
@@ -37,7 +38,7 @@ pub fn clock_hour(hour: u64) {
     let target = hour.saturating_mul(HOUR_MS);
     clock.set(clock.get().max(target));
   });
-  let _ = hio::time::try_set_wall_clock_us(hour.saturating_mul(HOUR_MS).saturating_mul(1_000));
+  let _ = try_set_wall_clock_us(hour.saturating_mul(HOUR_MS).saturating_mul(1_000));
 }
 
 fn compose_tso(physical: u64, logical: u64) -> u64 {

@@ -54,7 +54,11 @@ fn r8k6_cross_partition_move_removes_source_row_and_index() -> TestResult {
     insert_committed(&cluster, &source, 1, "a").await?;
 
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
-    assert!(source.delete_with_old(&mut txn, &Handle::Int(1), None).await?);
+    assert!(
+      source
+        .delete_with_old(&mut txn, &Handle::Int(1), None)
+        .await?
+    );
     target.insert(&mut txn, &Handle::Int(1), &row(1, "b"))?;
     txn.commit().await?;
 
@@ -69,7 +73,11 @@ fn r8k6_cross_partition_move_removes_source_row_and_index() -> TestResult {
     let source_entry_li = source
       .scan_index(
         &mut reader,
-        source.meta().index_li.first().ok_or("missing source index")?,
+        source
+          .meta()
+          .index_li
+          .first()
+          .ok_or("missing source index")?,
         (None, None),
         10,
         false,
@@ -87,7 +95,11 @@ fn r8k6_cross_partition_move_removes_source_row_and_index() -> TestResult {
     let target_entry_li = target
       .scan_index(
         &mut reader,
-        target.meta().index_li.first().ok_or("missing target index")?,
+        target
+          .meta()
+          .index_li
+          .first()
+          .ok_or("missing target index")?,
         (None, None),
         10,
         false,
@@ -110,7 +122,11 @@ fn r8k6_cross_partition_move_rolls_back_on_destination_unique_conflict() -> Test
     insert_committed(&cluster, &target, 2, "b").await?;
 
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
-    assert!(source.delete_with_old(&mut txn, &Handle::Int(1), None).await?);
+    assert!(
+      source
+        .delete_with_old(&mut txn, &Handle::Int(1), None)
+        .await?
+    );
     target.insert(&mut txn, &Handle::Int(1), &row(1, "b"))?;
     let err = txn
       .commit()
@@ -130,7 +146,11 @@ fn r8k6_cross_partition_move_rolls_back_on_destination_unique_conflict() -> Test
     let source_entry_li = source
       .scan_index(
         &mut reader,
-        source.meta().index_li.first().ok_or("missing source index")?,
+        source
+          .meta()
+          .index_li
+          .first()
+          .ok_or("missing source index")?,
         (None, None),
         10,
         false,

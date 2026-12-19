@@ -17,7 +17,10 @@ use anydb_expr::{BinaryOp, ExprId, ExprNode};
 use anydb_index::{Handle, IndexSpec, Row, compile_expr, encode_expr};
 use anydb_kv::{CoprClient, CoprValue};
 use anydb_kv_mock::{CoprRow, MockCluster, MockTiKvClient};
-use anydb_plan::opt::index::{CoveringCheck, build_covering_scan_plan};
+use anydb_plan::{
+  ir::CoveringScanPlan,
+  opt::index::{CoveringCheck, build_covering_scan_plan},
+};
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
 use hio::{MockRuntime, sync::Mutex};
@@ -106,7 +109,9 @@ fn copr_row(spec: &IndexSpec, id: i64, k: i64) -> Result<CoprRow, Box<dyn error:
     .with_field(ColId::new(1), OwnedDatum::Int8(id))
     .with_field(ColId::new(2), OwnedDatum::Int8(k))
     .with_field(ColId::new(3), OwnedDatum::Int8(1));
-  let entry = spec.entry(&idx_row, &Handle::Int(id))?.ok_or("missing entry")?;
+  let entry = spec
+    .entry(&idx_row, &Handle::Int(id))?
+    .ok_or("missing entry")?;
   Ok(CoprRow::new(
     entry.key,
     vec![CoprValue::Int(k), CoprValue::Int(id)],
@@ -127,7 +132,7 @@ async fn begin(cluster: &MockCluster) -> Result<SqlTxn<MockTiKvClient>, Box<dyn 
 fn covering_plan(
   meta: &TableMeta,
   proj: &[ColId],
-) -> Result<anydb_plan::ir::CoveringScanPlan, Box<dyn error::Error>> {
+) -> Result<CoveringScanPlan, Box<dyn error::Error>> {
   build_covering_scan_plan(&CoveringCheck {
     table: meta,
     index: &meta.index_li[0],
@@ -186,10 +191,7 @@ fn r9p3a_partial_covering_local_write_falls_back_to_local_scan() -> TestResult {
     insert_row(&store, &mut writer, 1, 1, 1)?;
     insert_row(&store, &mut writer, 2, 3, 1)?;
     writer.commit().await?;
-    cluster.seed_table(
-      1024,
-      vec![copr_row(&spec, 1, 1)?, copr_row(&spec, 2, 3)?],
-    );
+    cluster.seed_table(1024, vec![copr_row(&spec, 1, 1)?, copr_row(&spec, 2, 3)?]);
 
     let mut txn = begin(&cluster).await?;
     store

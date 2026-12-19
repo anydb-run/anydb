@@ -3,7 +3,9 @@
 //! Store DML must derive the prewrite assertion from the declared index layout,
 //! never from a value's first byte or a failed global-frame decode.
 
-use anydb_base::{ColId, IndexId, OwnedDatum};
+use std::error;
+
+use anydb_base::{ColId, IndexId, OrgId, OwnedDatum};
 use anydb_catalog::{FIRST_USER_OID, IndexMeta};
 use anydb_index::{Handle, IndexSpec};
 use anydb_kv::KvError;
@@ -15,7 +17,7 @@ mod support;
 
 use support::{begin, table_meta};
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+type TestResult = Result<(), Box<dyn error::Error>>;
 
 fn unique_store() -> Result<TableStore, Error> {
   let mut meta = table_meta(None);
@@ -40,7 +42,7 @@ fn row_with_name(name: &'static str) -> Vec<(ColId, OwnedDatum)> {
 #[test]
 fn r8p7_unique_value_first_byte_is_not_a_demotion_marker() {
   let spec = IndexSpec::new(
-    anydb_base::OrgId::new(1),
+    OrgId::new(1),
     1024,
     None,
     IndexId::new(7),
@@ -81,7 +83,7 @@ fn r8p7_insert_conflicting_first_byte_02_unique_key_fails() -> TestResult {
       matches!(err, Error::Kv(KvError::AlreadyExist)),
       "unexpected failure: {err}"
     );
-    Ok::<(), Box<dyn std::error::Error>>(())
+    Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
 }

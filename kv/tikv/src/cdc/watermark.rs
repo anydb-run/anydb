@@ -111,11 +111,7 @@ impl ResolvedWatermark {
   fn push(&mut self, region_id: u64, ts: u64) {
     let slot = self.node_li.len() as u32;
     let pos = self.heap.len();
-    self.node_li.push(Node {
-      ts,
-      region_id,
-      pos,
-    });
+    self.node_li.push(Node { ts, region_id, pos });
     self.heap.push(slot);
     self.latest.insert(region_id, slot);
     self.sift_up(pos);
@@ -212,7 +208,10 @@ impl ResolvedWatermark {
 
   /// Earliest resolved timestamp across every observed region.
   pub fn min_resolved(&self) -> Option<u64> {
-    self.heap.first().map(|&slot| self.node_li[slot as usize].ts)
+    self
+      .heap
+      .first()
+      .map(|&slot| self.node_li[slot as usize].ts)
   }
 
   /// Drops one region whose feed disappeared.

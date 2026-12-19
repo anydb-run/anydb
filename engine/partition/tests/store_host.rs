@@ -200,7 +200,9 @@ fn attach_and_drop_commit_catalogue_and_destroy_rows_together() -> TestResult {
       .expect("drop rewrites the catalogue row");
     assert_eq!(detached[0], state_tag(PartitionState::Detached));
     assert_eq!(
-      catalog.get_raw(&gc_task_open_key(0, 0, 101), budget).await?,
+      catalog
+        .get_raw(&gc_task_open_key(0, 0, 101), budget)
+        .await?,
       Some(b"drop".to_vec()),
       "the destroy task commits in the same transaction"
     );

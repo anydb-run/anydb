@@ -2,6 +2,7 @@
 //! result size, in empty, short-page, full-page, cross-region and lock-retry
 //! scans.
 
+use hio::{Runtime, tcp::listen};
 #[path = "support/batch_h2.rs"]
 pub mod batch_h2;
 pub mod support;
@@ -31,9 +32,7 @@ use anydb_kv_proto::{
   tikvpb::{BatchReq, BatchResp, batch_req, batch_resp},
 };
 use batch_h2::{MockBatchStore, ok_batch_resp, spawn_batch_store};
-use hio::{
-  Either, IoResult, JoinHandle, chan::oneshot, select, try_spawn_local,
-};
+use hio::{Either, IoResult, JoinHandle, chan::oneshot, select, try_spawn_local};
 use hipstr::LocalHipStr;
 use prost::Message;
 use support::{H2Server, bootstrap_channel, encode, ok_header, send_unary};
@@ -76,7 +75,7 @@ impl RoutePd {
 }
 
 async fn spawn_route_pd(store_addr: String, handler: PdHandler) -> Result<RoutePd, Box<dyn Error>> {
-  let listener = hio::tcp::listen((Ipv4Addr::LOCALHOST, 0))?;
+  let listener = listen((Ipv4Addr::LOCALHOST, 0))?;
   let sock_addr = listener.local_addr()?;
   let (stop_tx, stop_rx) = oneshot::channel::<()>();
   let task = try_spawn_local(async move {
@@ -245,10 +244,7 @@ fn scan_batch_resp(req: &BatchReq, pair_li: Vec<kvrpcpb::KvPair>) -> BatchResp {
   }
 }
 
-fn scan_rows(
-  dataset: &[(Vec<u8>, Vec<u8>)],
-  scan: &kvrpcpb::ScanRequest,
-) -> Vec<kvrpcpb::KvPair> {
+fn scan_rows(dataset: &[(Vec<u8>, Vec<u8>)], scan: &kvrpcpb::ScanRequest) -> Vec<kvrpcpb::KvPair> {
   let mut rows: Vec<_> = dataset
     .iter()
     .filter(|(key, _)| {
@@ -367,7 +363,10 @@ async fn single_region_client(
 }
 
 fn assert_bounded(limit_li: &[u32]) {
-  assert!(!limit_li.is_empty(), "at least one scan request must be recorded");
+  assert!(
+    !limit_li.is_empty(),
+    "at least one scan request must be recorded"
+  );
   assert!(
     limit_li
       .iter()
@@ -378,12 +377,11 @@ fn assert_bounded(limit_li: &[u32]) {
 
 #[test]
 fn r8k7_scan_requests_stay_bounded_for_empty_short_and_full_pages() -> TestResult {
-  let rt = hio::Runtime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
-    for (idx, (rows, want_log_cnt)) in
-      [(0_usize, 1_usize), (5, 1), (300, 2), (256, 2)]
-        .into_iter()
-        .enumerate()
+    for (idx, (rows, want_log_cnt)) in [(0_usize, 1_usize), (5, 1), (300, 2), (256, 2)]
+      .into_iter()
+      .enumerate()
     {
       let codec = test_codec(31 + idx as u32);
       let data = Rc::new(dataset(&codec, rows));
@@ -404,7 +402,7 @@ fn r8k7_scan_requests_stay_bounded_for_empty_short_and_full_pages() -> TestResul
 
 #[test]
 fn r8k7_cross_region_scan_and_reverse_scan_stay_bounded() -> TestResult {
-  let rt = hio::Runtime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let codec = test_codec(35);
     let data = Rc::new(dataset(&codec, 600));
@@ -462,7 +460,7 @@ fn r8k7_cross_region_scan_and_reverse_scan_stay_bounded() -> TestResult {
 
 #[test]
 fn r8k7_lock_retry_scan_stays_bounded_and_keeps_result() -> TestResult {
-  let rt = hio::Runtime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let codec = test_codec(36);
     let data = Rc::new(dataset(&codec, 5));
@@ -472,7 +470,11 @@ fn r8k7_lock_retry_scan_stays_bounded_and_keeps_result() -> TestResult {
     let out = client.scan(scan_req(&[], &[], u32::MAX)).await?;
     assert_eq!(out.len(), 5);
     let limit_li = limit_log.borrow().clone();
-    assert_eq!(limit_li.len(), 2, "lock retry must reissue one bounded scan");
+    assert_eq!(
+      limit_li.len(),
+      2,
+      "lock retry must reissue one bounded scan"
+    );
     assert_bounded(&limit_li);
     pd.shutdown().await;
     store.shutdown().await;

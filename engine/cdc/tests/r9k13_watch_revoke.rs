@@ -18,7 +18,10 @@ impl RemoteWake for TestWake {
 }
 
 fn org_revoke(org: OrgId, engine: EngineKind) -> InvalidationKey {
-  InvalidationKey::OrgRevoked { org_id: org, engine }
+  InvalidationKey::OrgRevoked {
+    org_id: org,
+    engine,
+  }
 }
 
 #[test]

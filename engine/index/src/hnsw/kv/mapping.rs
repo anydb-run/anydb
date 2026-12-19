@@ -20,7 +20,7 @@
 
 use std::{cell::RefCell, time::Instant};
 
-use anydb_base::{TimeoutBudget, cas_backoff_wait};
+use anydb_base::{Error as AnydbBaseError, TimeoutBudget, cas_backoff_wait};
 use anydb_catalog::{autoid_key, commit_mutation_li_at, is_cas_conflict};
 use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode, TiKvTxn};
 use anydb_kv_proto::kvrpcpb::Assertion;
@@ -595,7 +595,7 @@ pub(super) async fn wait_retry(attempt: u32, budget: TimeoutBudget) -> Result<()
   cas_backoff_wait(attempt, budget)
     .await
     .map_err(|err| match err {
-      anydb_base::Error::Timeout(kind) => Error::Kv(KvError::Timeout(kind)),
+      AnydbBaseError::Timeout(kind) => Error::Kv(KvError::Timeout(kind)),
       _ => Error::Kv(KvError::Conflict),
     })
 }

@@ -64,7 +64,10 @@ fn r8k8_key_only_projection_keeps_missing_and_empty_distinct() -> TestResult {
 
     let flag_before = cluster.scan_key_only_li().len();
     let key_li = client.scan_key(scan_req(&[], &[], 10)).await?;
-    assert_eq!(key_li, keys.iter().map(|key| key.to_vec()).collect::<Vec<_>>());
+    assert_eq!(
+      key_li,
+      keys.iter().map(|key| key.to_vec()).collect::<Vec<_>>()
+    );
     let flag_li = cluster.scan_key_only_li();
     assert_eq!(flag_li.len(), flag_before + 1);
     assert!(flag_li[flag_before], "scan_key must request key_only");
@@ -72,19 +75,35 @@ fn r8k8_key_only_projection_keeps_missing_and_empty_distinct() -> TestResult {
     let reverse = client.scan_key_reverse(scan_req(&[], &[], 10)).await?;
     assert_eq!(
       reverse,
-      keys.iter().rev().map(|key| key.to_vec()).collect::<Vec<_>>()
+      keys
+        .iter()
+        .rev()
+        .map(|key| key.to_vec())
+        .collect::<Vec<_>>()
     );
-    assert!(*cluster.scan_key_only_li().last().ok_or("missing scan flag")?);
+    assert!(
+      *cluster
+        .scan_key_only_li()
+        .last()
+        .ok_or("missing scan flag")?
+    );
 
     // Key-only byte bounds count key bytes only, while value scans include the
     // large stored value and stop after the first row.
     let byte_max = 256;
     let key_byte: usize = keys.iter().map(|key| codec.pack_key(key).len()).sum();
     assert!(key_byte <= byte_max);
-    let page = client.scan_key_byte(scan_req(&[], &[], 10), byte_max).await?;
+    let page = client
+      .scan_key_byte(scan_req(&[], &[], 10), byte_max)
+      .await?;
     assert_eq!(page.key_li.len(), 3);
     assert!(!page.has_more);
-    assert!(*cluster.scan_key_only_li().last().ok_or("missing scan flag")?);
+    assert!(
+      *cluster
+        .scan_key_only_li()
+        .last()
+        .ok_or("missing scan flag")?
+    );
     let full_byte = client.scan_byte(scan_req(&[], &[], 10), byte_max).await?;
     assert!(
       full_byte.len() < full.len(),
@@ -95,7 +114,12 @@ fn r8k8_key_only_projection_keeps_missing_and_empty_distinct() -> TestResult {
     assert_eq!(short.key_li.len(), 2);
     assert!(short.has_more);
     short.key_li.clear();
-    assert!(*cluster.scan_key_only_li().last().ok_or("missing scan flag")?);
+    assert!(
+      *cluster
+        .scan_key_only_li()
+        .last()
+        .ok_or("missing scan flag")?
+    );
     Ok(())
   })
 }

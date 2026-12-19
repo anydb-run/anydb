@@ -131,7 +131,9 @@ impl ResolvedLockCache {
   /// commit result and must never drive `ResolveLock`.
   #[inline]
   fn insert_bypass_hint(&mut self, start_ts: u64, min_commit_ts: u64) {
-    self.inner.insert(start_ts, CacheEntry::BypassHint(min_commit_ts));
+    self
+      .inner
+      .insert(start_ts, CacheEntry::BypassHint(min_commit_ts));
   }
 
   /// Number of cached transactions.

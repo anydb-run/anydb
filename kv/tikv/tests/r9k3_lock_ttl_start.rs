@@ -8,6 +8,7 @@ use std::{
   cell::RefCell,
   error,
   rc::Rc,
+  thread,
   time::{Duration, Instant},
 };
 
@@ -90,10 +91,7 @@ impl KvTxnRpc for LeaseBackend {
     Ok(())
   }
 
-  async fn check_secondary_lock(
-    &self,
-    _req: CheckSecondaryReq,
-  ) -> KvResult<CheckSecondaryResp> {
+  async fn check_secondary_lock(&self, _req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
     unused()
   }
 
@@ -210,12 +208,7 @@ fn ttl_cfg(lock_ttl_ms: u64) -> TxnCfg {
 }
 
 async fn begin_ttl(backend: LeaseBackend, lock_ttl_ms: u64) -> KvResult<TiKvTxn<LeaseBackend>> {
-  TiKvTxn::begin(
-    backend,
-    ttl_cfg(lock_ttl_ms),
-    TimeoutBudget::empty(),
-  )
-  .await
+  TiKvTxn::begin(backend, ttl_cfg(lock_ttl_ms), TimeoutBudget::empty()).await
 }
 
 /// Waits until at least one heartbeat request was recorded.
@@ -256,7 +249,7 @@ fn r9k3_lock_and_prewrite_ttl_cover_readonly_elapsed() -> TestResult {
     const READ_ONLY_MS: u64 = 75;
     let mut txn = begin_ttl(backend.clone(), BASE_TTL_MS).await?;
     // The read-only phase outlives the configured lease before any lock exists.
-    std::thread::sleep(Duration::from_millis(READ_ONLY_MS));
+    thread::sleep(Duration::from_millis(READ_ONLY_MS));
     txn.put(b"p", b"v")?;
     txn.lock(&[b"p".to_vec()], true).await?;
     let lock_ttl = backend.pessimistic_req_li.borrow()[0].lock_ttl;
@@ -283,7 +276,7 @@ fn r9k3_flush_ttl_covers_readonly_elapsed() -> TestResult {
     const BASE_TTL_MS: u64 = 60;
     const READ_ONLY_MS: u64 = 75;
     let mut txn = begin_ttl(backend.clone(), BASE_TTL_MS).await?;
-    std::thread::sleep(Duration::from_millis(READ_ONLY_MS));
+    thread::sleep(Duration::from_millis(READ_ONLY_MS));
     txn.put(b"p", b"v")?;
     txn.flush_chunk().await?;
     let flush_ttl = backend.flush_req_li.borrow()[0].lock_ttl;
@@ -306,7 +299,7 @@ fn r9k3_heartbeat_ttl_anchored_to_transaction_start() -> TestResult {
     const READ_ONLY_MS: u64 = 140;
     let mut txn = begin_ttl(backend.clone(), BASE_TTL_MS).await?;
     // Even past the base lease the first renewal must describe the whole lifetime.
-    std::thread::sleep(Duration::from_millis(READ_ONLY_MS));
+    thread::sleep(Duration::from_millis(READ_ONLY_MS));
     txn.put(b"p", b"v")?;
     wait_heartbeat(&backend).await;
     let req_li = backend.heartbeat_req_li.borrow();

@@ -3,17 +3,15 @@
 #[path = "support/clock_client.rs"]
 mod clock_client;
 
-use anydb_base::{
-  DatabaseId, EngineKind, OrgId, RoleId, TimeoutBudget, UsageSlice,
-};
+use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, TimeoutBudget, UsageSlice};
 use anydb_kv_mock::MockCluster;
 use anydb_usage::{
   Error, HOUR_MS, Progress, StorageObject, StorageTransition, TiKvUsageStore, UsageOwner,
   channel_pair,
 };
+use clock_client::{ClockClient, clock_hour};
 use hio::{MockRuntime, time::try_set_wall_clock_us};
 use hio_sync::{AbortSource, AbortToken};
-use clock_client::{ClockClient, clock_hour};
 
 fn client(cluster: &MockCluster, name: &str) -> ClockClient {
   if cluster.codec(name).is_err() {
@@ -98,9 +96,7 @@ fn r9k12a_local_wall_clock_cannot_shift_or_reject_tso_billing() -> anydb_usage::
       .record(storage_change(6 * HOUR_MS + 500, 1024))?;
     node_a.ingest(slice(6));
     node_a.finish_input(|_| {});
-    node_a
-      .flush_metered(&store, budget, &abort, |_| {})
-      .await?;
+    node_a.flush_metered(&store, budget, &abort, |_| {}).await?;
 
     // The fast wall clock must not seal or confirm the unfinished TSO hour.
     let source_li = store
@@ -127,12 +123,12 @@ fn r9k12a_local_wall_clock_cannot_shift_or_reject_tso_billing() -> anydb_usage::
         .register_writer(EngineKind::Pg, 2, budget, &abort)
         .await?,
     );
-    node_b.storage.record(storage_change(6 * HOUR_MS + 1_500, 2048))?;
+    node_b
+      .storage
+      .record(storage_change(6 * HOUR_MS + 1_500, 2048))?;
     node_b.ingest(slice(6));
     node_b.finish_input(|_| {});
-    node_b
-      .flush_metered(&store, budget, &abort, |_| {})
-      .await?;
+    node_b.flush_metered(&store, budget, &abort, |_| {}).await?;
     let source_li = store
       .source_progress(EngineKind::Pg, budget, &abort)
       .await?;
@@ -155,9 +151,7 @@ fn r9k12a_local_wall_clock_cannot_shift_or_reject_tso_billing() -> anydb_usage::
     );
     node_c.ingest(slice(7));
     node_c.finish_input(|_| {});
-    node_c
-      .flush_metered(&store, budget, &abort, |_| {})
-      .await?;
+    node_c.flush_metered(&store, budget, &abort, |_| {}).await?;
     let confirmed = store.confirmed_usage(owner, 0, 7, budget, &abort).await?;
     assert_eq!(confirmed[&None].cpu_ns, 200);
     Ok(())
@@ -187,9 +181,7 @@ fn r9k12a_normal_wall_clock_billing_is_unchanged() -> anydb_usage::Result<()> {
     clock_hour(7);
     try_set_wall_clock_us(7 * HOUR_MS * 1000).expect("wall clock");
     first.finish_input(|_| {});
-    first
-      .flush_metered(&store, budget, &abort, |_| {})
-      .await?;
+    first.flush_metered(&store, budget, &abort, |_| {}).await?;
     let confirmed = store.confirmed_usage(owner, 0, 7, budget, &abort).await?;
     assert_eq!(confirmed[&None].cpu_ns, 100);
 
@@ -207,9 +199,7 @@ fn r9k12a_normal_wall_clock_billing_is_unchanged() -> anydb_usage::Result<()> {
     clock_hour(8);
     try_set_wall_clock_us(8 * HOUR_MS * 1000).expect("wall clock");
     second.finish_input(|_| {});
-    second
-      .flush_metered(&store, budget, &abort, |_| {})
-      .await?;
+    second.flush_metered(&store, budget, &abort, |_| {}).await?;
     let confirmed = store.confirmed_usage(owner, 0, 8, budget, &abort).await?;
     assert_eq!(confirmed[&None].cpu_ns, 200);
     Ok(())

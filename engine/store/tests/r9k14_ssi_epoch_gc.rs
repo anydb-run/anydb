@@ -103,8 +103,7 @@ fn r9k14_historical_epoch_keys_reclaimed_in_batches_after_watermark() -> TestRes
       BATCH_ROWS as usize
     );
     assert!(
-      cluster.prewrite_call_cnt()
-        >= prewrites_before + (BATCH_ROWS / ROW_PER_TXN) as u64,
+      cluster.prewrite_call_cnt() >= prewrites_before + (BATCH_ROWS / ROW_PER_TXN) as u64,
       "reclamation must commit in bounded pages instead of one unbounded transaction"
     );
     for key in &key_li {
@@ -136,19 +135,22 @@ fn r9k14_in_flight_conflicts_survive_epoch_gc() -> TestResult {
       let lo = Handle::Int(1).encode_handle();
       let hi = Handle::Int(11).encode_handle();
       let mut reader = begin(&cluster, cfg.clone()).await?;
-      assert!(!store
-        .scan_raw_dir(&mut reader, (Some(&lo), Some(&hi)), 16, false)
-        .await?
-        .is_empty());
+      assert!(
+        !store
+          .scan_raw_dir(&mut reader, (Some(&lo), Some(&hi)), 16, false)
+          .await?
+          .is_empty()
+      );
 
       let old_key = ssi_write_key(PHYS_TABLE, None, &store.row_key(&Handle::Int(5)));
       assert!(raw_get(&client, &old_key).await?.is_some());
       let gc = begin(&cluster, SqlTxnCfg::new()).await?;
       // Reclaim historical epochs while the reader is still in flight.
-      assert!(gc
-        .gc_ssi_epoch(PHYS_TABLE, None, Some(reader.start_ts()))
-        .await?
-        >= 2);
+      assert!(
+        gc.gc_ssi_epoch(PHYS_TABLE, None, Some(reader.start_ts()))
+          .await?
+          >= 2
+      );
       assert!(raw_get(&client, &old_key).await?.is_none());
 
       let mut writer = begin(&cluster, cfg.clone()).await?;

@@ -53,10 +53,8 @@ fn r9k13d_autoid_watermarks_coalesce_under_full_ring() -> TestResult {
   router.publish_invalidation(sentinel, Tso::new(1))?;
 
   for watermark in 1..=1000_i64 {
-    let report = router.publish_invalidation(
-      autoid(1, watermark),
-      Tso::new(watermark.cast_unsigned()),
-    )?;
+    let report =
+      router.publish_invalidation(autoid(1, watermark), Tso::new(watermark.cast_unsigned()))?;
     assert_eq!(report.queued_core_cnt, 0);
   }
   router.publish_invalidation(autoid(2, 2000), Tso::new(2001))?;
@@ -91,9 +89,7 @@ fn r9k13d_autoid_watermarks_coalesce_under_full_ring() -> TestResult {
     ]
   );
   assert!(
-    !got
-      .iter()
-      .any(|(key, _)| *key == InvalidationKey::All),
+    !got.iter().any(|(key, _)| *key == InvalidationKey::All),
     "a watermark burst must never collapse the mark into All"
   );
   Ok(())

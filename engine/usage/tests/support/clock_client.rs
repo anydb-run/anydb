@@ -16,6 +16,7 @@ use anydb_kv::{
 };
 use anydb_kv_mock::MockTiKvClient;
 use anydb_usage::HOUR_MS;
+use hio::time::try_set_wall_clock_us;
 
 thread_local! {
   /// Synthetic TSO physical millisecond of the current test thread.
@@ -38,7 +39,7 @@ pub fn clock_hour(hour: u64) {
     let target = hour.saturating_mul(HOUR_MS);
     clock.set(clock.get().max(target));
   });
-  let _ = hio::time::try_set_wall_clock_us(hour.saturating_mul(HOUR_MS).saturating_mul(1_000));
+  let _ = try_set_wall_clock_us(hour.saturating_mul(HOUR_MS).saturating_mul(1_000));
 }
 
 fn compose_tso(physical: u64, logical: u64) -> u64 {

@@ -8,9 +8,9 @@ use std::error;
 
 use anydb_base::{ColId, IndexId, OwnedDatum, TierPolicy};
 use anydb_catalog::{FIRST_USER_OID, IndexMeta};
-use anydb_index::Handle;
+use anydb_index::{Error as AnydbIndexError, Handle};
 use anydb_kv_mock::MockCluster;
-use anydb_store::{Error, SqlTxnCfg};
+use anydb_store::{Error, SqlTxnCfg, TableStore};
 use hio::MockRuntime;
 
 #[path = "support/mod.rs"]
@@ -29,7 +29,7 @@ fn indexed_store() -> Result<(anydb_store::TableStore, IndexMeta), Box<dyn error
   ));
   meta.index_li[0].unique = true;
   let index = meta.index_li[0].clone();
-  Ok((anydb_store::TableStore::new(meta, ColId::new(1))?, index))
+  Ok((TableStore::new(meta, ColId::new(1))?, index))
 }
 
 #[test]
@@ -37,7 +37,7 @@ fn r8p8_page_rejects_duplicate_from_previous_page_through_write_set() -> TestRes
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let base = anydb_store::TableStore::new(support::table_meta(None), ColId::new(1))?;
+    let base = TableStore::new(support::table_meta(None), ColId::new(1))?;
     let (indexed, index) = indexed_store()?;
     let spec = indexed.prepare_backfill(&index)?;
     let projection = spec.referenced_col_li();
@@ -80,7 +80,7 @@ fn r8p8_page_rejects_duplicate_from_previous_page_through_write_set() -> TestRes
       .ok_or("duplicate on a later page must fail")?;
     assert!(matches!(
       err,
-      Error::Index(anydb_index::Error::UniqueViolation(_))
+      Error::Index(AnydbIndexError::UniqueViolation(_))
     ));
     assert_eq!(err.sqlstate(), "23505");
     txn.rollback().await?;
@@ -95,11 +95,15 @@ fn r8p8_flushed_uncommitted_rows_feed_page_backfill() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
-    let base = anydb_store::TableStore::new(support::table_meta(None), ColId::new(1))?;
+    let base = TableStore::new(support::table_meta(None), ColId::new(1))?;
     let (indexed, index) = indexed_store()?;
     let spec = indexed.prepare_backfill(&index)?;
     let projection = spec.referenced_col_li();
-    let mut txn = support::begin(&cluster, SqlTxnCfg::new().optimistic().with_owner(Some(101))).await?;
+    let mut txn = support::begin(
+      &cluster,
+      SqlTxnCfg::new().optimistic().with_owner(Some(101)),
+    )
+    .await?;
     for id in 1_i64..=3 {
       base.insert(
         &mut txn,
@@ -113,9 +117,7 @@ fn r8p8_flushed_uncommitted_rows_feed_page_backfill() -> TestResult {
     txn.flush_chunk().await?;
     assert!(txn.is_flushed());
 
-    let raw_li = base
-      .scan_raw_dir(&mut txn, (None, None), 16, false)
-      .await?;
+    let raw_li = base.scan_raw_dir(&mut txn, (None, None), 16, false).await?;
     assert_eq!(raw_li.len(), 3);
     let mut page_li = Vec::with_capacity(raw_li.len());
     for (raw_key, raw) in raw_li {

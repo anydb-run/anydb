@@ -7,9 +7,7 @@ use anydb_base::{
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_store::{Error, decode_row, encode_row};
-use anydb_tuple::{
-  Error as TupleError, RowColumn, RowV2, encode_row as encode_row_v2,
-};
+use anydb_tuple::{Error as TupleError, RowColumn, RowV2, encode_row as encode_row_v2};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -46,10 +44,7 @@ fn row_with_payload(payload: &[u8]) -> Result<Vec<u8>, Box<dyn error::Error>> {
 
 #[test]
 fn r9k18c_row_vector_round_trips_original_wire_bytes() -> TestResult {
-  let row = vec![(
-    ColId::new(1),
-    OwnedDatum::Vector(vec![1.5_f32, -2.5_f32]),
-  )];
+  let row = vec![(ColId::new(1), OwnedDatum::Vector(vec![1.5_f32, -2.5_f32]))];
   let raw = encode_row(&row)?;
   let parsed = RowV2::parse(&raw)?;
   let payload = parsed.get(1)?.ok_or("missing vector payload")?;
@@ -65,11 +60,8 @@ fn r9k18c_row_vector_round_trips_original_wire_bytes() -> TestResult {
 #[test]
 fn r9k18c_row_vector_encoding_rejects_non_finite() {
   for element in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-    let err = encode_row(&[(
-      ColId::new(1),
-      OwnedDatum::Vector(vec![1.0_f32, element]),
-    )])
-    .expect_err("a non-finite vector must not encode");
+    let err = encode_row(&[(ColId::new(1), OwnedDatum::Vector(vec![1.0_f32, element]))])
+      .expect_err("a non-finite vector must not encode");
     assert!(
       matches!(err, Error::Tuple(TupleError::VectorNotFinite(1))),
       "{element}: {err:?}"
@@ -104,7 +96,10 @@ fn r9k18c_row_vector_decoding_rejects_truncated_mismatched_and_trailing_payload(
   let raw = row_with_payload(&truncated)?;
   let err = decode_row(&raw, &[ColId::new(1)], &meta).expect_err("truncated vector must fail");
   assert!(
-    matches!(err, Error::Tuple(TupleError::UnexpectedEof("vector payload"))),
+    matches!(
+      err,
+      Error::Tuple(TupleError::UnexpectedEof("vector payload"))
+    ),
     "{err:?}"
   );
 

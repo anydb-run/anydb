@@ -78,16 +78,8 @@ impl FenceRow {
   /// Decodes one durable fence row.
   fn decode(raw: &[u8]) -> Result<Self> {
     let raw: [u8; FENCE_ROW_LEN] = raw.try_into().map_err(|_| Error::CorruptValue)?;
-    let generation = u64::from_be_bytes(
-      raw[..8]
-        .try_into()
-        .map_err(|_| Error::CorruptValue)?,
-    );
-    let cap_raw = u64::from_be_bytes(
-      raw[8..]
-        .try_into()
-        .map_err(|_| Error::CorruptValue)?,
-    );
+    let generation = u64::from_be_bytes(raw[..8].try_into().map_err(|_| Error::CorruptValue)?);
+    let cap_raw = u64::from_be_bytes(raw[8..].try_into().map_err(|_| Error::CorruptValue)?);
     let cap = match cap_raw {
       FENCE_CAP_UNLIMITED => None,
       value if value <= u64::from(u32::MAX) => Some(value as u32),
@@ -727,9 +719,7 @@ impl<B: KvClient + Clone + 'static> ConnLeaseStore for TiKvOrgStore<B> {
       mutation_li
         .push(MutationEntry::put(&slice_key, &slice.encode()?).with_assertion(slice_assertion));
       let fence_value = FenceRow {
-        generation: fence
-          .map_or(0, |row| row.generation)
-          .saturating_add(1),
+        generation: fence.map_or(0, |row| row.generation).saturating_add(1),
         cap: Some(req.global_cap),
       }
       .encode();
@@ -835,9 +825,7 @@ impl<B: KvClient + Clone + 'static> ConnLeaseStore for TiKvOrgStore<B> {
         }
       };
       let granted = match cap {
-        Some(cap) => current
-          .granted
-          .min(cap.saturating_sub(other_live_sum)),
+        Some(cap) => current.granted.min(cap.saturating_sub(other_live_sum)),
         None => current.granted,
       };
       let renewed = ConnLeaseSlice {
@@ -846,9 +834,7 @@ impl<B: KvClient + Clone + 'static> ConnLeaseStore for TiKvOrgStore<B> {
         ..current
       };
       let fence_value = FenceRow {
-        generation: fence
-          .map_or(0, |row| row.generation)
-          .saturating_add(1),
+        generation: fence.map_or(0, |row| row.generation).saturating_add(1),
         cap: fence_cap,
       }
       .encode();

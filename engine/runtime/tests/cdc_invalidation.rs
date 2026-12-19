@@ -74,7 +74,15 @@ fn missing_org_meta_row_revokes_every_engine() {
   );
   let expected_li: Vec<(InvalidationKey, Tso)> = EngineKind::ALL
     .into_iter()
-    .map(|engine| (InvalidationKey::OrgRevoked { org_id: org, engine }, ts))
+    .map(|engine| {
+      (
+        InvalidationKey::OrgRevoked {
+          org_id: org,
+          engine,
+        },
+        ts,
+      )
+    })
     .collect();
   assert_eq!(
     out, expected_li,

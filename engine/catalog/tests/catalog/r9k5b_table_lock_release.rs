@@ -357,7 +357,9 @@ fn r9k5b_release_failure_propagates() -> TestResult {
       return Err("release failure must propagate out of acquire_table_lock".into());
     };
     assert!(
-      err.to_string().contains("injected table-lock release failure"),
+      err
+        .to_string()
+        .contains("injected table-lock release failure"),
       "unexpected error: {err}"
     );
     assert_eq!(

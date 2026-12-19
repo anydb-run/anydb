@@ -86,10 +86,7 @@ impl KvTxnRpc for HubBackend {
     Ok(())
   }
 
-  async fn check_secondary_lock(
-    &self,
-    _req: CheckSecondaryReq,
-  ) -> KvResult<CheckSecondaryResp> {
+  async fn check_secondary_lock(&self, _req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
     unused()
   }
 
@@ -219,7 +216,11 @@ fn r9k3a_first_register_in_executor_starts_driver_and_renews() -> TestResult {
     let backend = HubBackend::new();
     let mut txn = TiKvTxn::begin(backend.clone(), ttl_cfg(30), TimeoutBudget::empty()).await?;
     txn.ensure_primary(b"p");
-    assert_eq!(backend.hub().len(), 1, "the first registration records the lease");
+    assert_eq!(
+      backend.hub().len(),
+      1,
+      "the first registration records the lease"
+    );
     // Two renewals prove the driver task was actually started by registration.
     wait_heartbeats(&backend, 2).await;
     let req_li = backend.heartbeat_req_li.borrow();

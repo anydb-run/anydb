@@ -129,11 +129,17 @@ fn r8k9_point_projection_and_backfill_agree_on_valid_rows() -> TestResult {
   assert_eq!(decode_row(&old_raw, &projection, &meta)?, expected);
   assert_eq!(
     decode_row_projected(&old_raw, &projection, ctx, false)?,
-    expected.iter().map(|(_, value)| value.clone()).collect::<Vec<_>>()
+    expected
+      .iter()
+      .map(|(_, value)| value.clone())
+      .collect::<Vec<_>>()
   );
   let prepared = parse_prepared_row(&old_raw, ctx, false)?;
   assert_eq!(prepared.decode_col(ColId::new(1))?, OwnedDatum::Int8(1));
-  assert_eq!(prepared.decode_col(ColId::new(2))?, OwnedDatum::Text("alpha".into()));
+  assert_eq!(
+    prepared.decode_col(ColId::new(2))?,
+    OwnedDatum::Text("alpha".into())
+  );
   assert_eq!(prepared.decode_col(ColId::new(3))?, OwnedDatum::Int4(42));
 
   // Checked row with xmin and an empty text value keeps the empty value distinct.
@@ -145,7 +151,10 @@ fn r8k9_point_projection_and_backfill_agree_on_valid_rows() -> TestResult {
   let raw = encode_row_xmin(&value_li, 99)?;
   assert_eq!(
     decode_row_projected(&raw, &projection, ctx, true)?,
-    value_li.iter().map(|(_, value)| value.clone()).collect::<Vec<_>>()
+    value_li
+      .iter()
+      .map(|(_, value)| value.clone())
+      .collect::<Vec<_>>()
   );
   let prepared = parse_prepared_row(&raw, ctx, true)?;
   assert_eq!(prepared.xmin(), Some(99));

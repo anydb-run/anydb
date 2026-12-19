@@ -2,8 +2,8 @@
 
 use anydb_base::SqlDecimal;
 use anydb_tuple::{
-  DECIMAL_INFINITY, DECIMAL_NAN, DECIMAL_NEG_INFINITY, Error, decode_decimal, encode_decimal,
-  decode_numeric, encode_decimal_value,
+  DECIMAL_INFINITY, DECIMAL_NAN, DECIMAL_NEG_INFINITY, Error, decode_decimal, decode_numeric,
+  encode_decimal, encode_decimal_value,
 };
 
 use super::TestResult;
@@ -83,7 +83,10 @@ fn r9k17_extended_numeric_survives_and_stays_out_of_the_compact_path() -> TestRe
     assert_eq!(decode_decimal(&raw)?, value, "{text}");
     assert!(decode_numeric(&raw).is_err(), "{text}");
     let mut compact = Vec::new();
-    assert!(encode_decimal(text.as_bytes(), &mut compact).is_err(), "{text}");
+    assert!(
+      encode_decimal(text.as_bytes(), &mut compact).is_err(),
+      "{text}"
+    );
 
     let mut truncated = raw.clone();
     truncated.pop();

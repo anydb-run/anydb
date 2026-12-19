@@ -23,9 +23,10 @@ pub use cost::{
   AccessCost, AccessPath, AccessProbe, IndexMergeBranchChoice, IndexMergeChoice, OrBranchProbe,
   select_access_path, select_index_merge_path,
 };
-use super::order::index_order_col_li;
 pub use expr::index_expression_matches;
 use expr::{PlanExprView, compile_index_expr, expr_equal, query_entails_pred};
+
+use super::order::index_order_col_li;
 
 /// Predicate class one column exposes to index matching.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -586,12 +587,7 @@ fn evaluate_candidate<'a>(
   } = spec;
   let (eq_prefix_len, range_after_prefix, full_equality, range_exact) =
     if let Some((eq, range)) = expr_match {
-      (
-        usize::from(eq),
-        range,
-        eq,
-        false,
-      )
+      (usize::from(eq), range, eq, false)
     } else {
       let eq = equality_prefix_len(key_col_li, probe.pred_li);
       let range = range_after_prefix(key_col_li, probe.pred_li, eq);
@@ -654,9 +650,7 @@ fn evaluate_candidate<'a>(
   } else {
     BoundCount::Unknown
   };
-  if !no_lookup
-    && let Some(limit) = limit_cap
-  {
+  if !no_lookup && let Some(limit) = limit_cap {
     row_source = row_source | BoundSource::LIMIT_CAP;
     row_fetch = row_fetch.min(BoundCount::AtMost(limit));
   }
@@ -743,9 +737,11 @@ pub fn select_scan_access_with_limit<'a>(
     None => (AccessSource::TableScan, &[][..], false),
   };
   let pk_ordered = !pk_col_li.is_empty()
-    && pk_col_li
-      .iter()
-      .all(|col_id| meta.column(*col_id).is_some_and(|col| col.pg_type != SqlType::Jsonb))
+    && pk_col_li.iter().all(|col_id| {
+      meta
+        .column(*col_id)
+        .is_some_and(|col| col.pg_type != SqlType::Jsonb)
+    })
     && if probe.sort_key_li.is_empty() {
       index_orders(pk_col_li, probe.order_col_li, 0)
     } else {
@@ -866,9 +862,7 @@ fn constraints_imply(a: EvalFacts<'_>, b: EvalFacts<'_>) -> bool {
       return false;
     }
     return match (a.source, b.source) {
-      (AccessSource::Index(left), AccessSource::Index(right)) => {
-        left.index_id == right.index_id
-      }
+      (AccessSource::Index(left), AccessSource::Index(right)) => left.index_id == right.index_id,
       (left, right) => left == right,
     };
   }
@@ -915,11 +909,7 @@ fn equality_prefix_len(key_col_li: &[ColId], pred_li: &[IndexPredicate]) -> usiz
 }
 
 /// Whether the key column after the equality prefix has a range predicate.
-fn range_after_prefix(
-  key_col_li: &[ColId],
-  pred_li: &[IndexPredicate],
-  prefix: usize,
-) -> bool {
+fn range_after_prefix(key_col_li: &[ColId], pred_li: &[IndexPredicate], prefix: usize) -> bool {
   key_col_li.get(prefix).is_some_and(|col_id| {
     pred_li
       .iter()
@@ -1202,4 +1192,3 @@ fn index_orders_rich(order_key_li: &[ColId], sort_li: &[IndexSortKey], prefix: u
   }
   true
 }
-

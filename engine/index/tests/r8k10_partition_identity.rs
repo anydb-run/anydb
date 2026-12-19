@@ -9,6 +9,7 @@
 use std::error;
 
 use anydb_base::{ColId, IndexId, OrgId, OwnedDatum};
+use anydb_catalog::IndexState;
 use anydb_index::{Error, Handle, IndexSpec, Maintainer, Row, ScalarValue};
 use anydb_tuple::NON_UNIQUE_INDEX_VALUE;
 
@@ -49,7 +50,7 @@ fn r8k10_non_unique_same_handle_entries_stay_partition_distinct() -> TestResult 
 
 #[test]
 fn r8k10_delete_one_handle_keeps_other_non_unique_row() -> TestResult {
-  let spec = local_spec(4096).with_state(anydb_catalog::IndexState::Public);
+  let spec = local_spec(4096).with_state(IndexState::Public);
   let maintainer = Maintainer::new(&spec);
   let value = row("value");
   let first_handle = Handle::Int(5);

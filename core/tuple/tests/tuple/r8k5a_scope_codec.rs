@@ -1,6 +1,6 @@
 //! r8k5a regressions: scope datum codec, adjacent scope boundaries and paging.
 
-use anydb_base::KeyBound;
+use anydb_base::{KeyBound, KeyRange};
 use anydb_tuple::{
   ID_LEN, SCOPE_UPPER_TAG, UINT_TAG, decode_scope_datum, encode_scope_datum, push_index_prefix,
   push_record_prefix, scope_index_range, scope_prefix_range, scope_range,
@@ -217,7 +217,7 @@ fn r8k5a_forward_and_reverse_scope_paging_has_no_gap_or_duplicate() -> TestResul
     let mut forward = Vec::new();
     let mut begin = range.begin.clone();
     loop {
-      let window = anydb_base::KeyRange::with_bound(begin.clone(), range.end.clone());
+      let window = KeyRange::with_bound(begin.clone(), range.end.clone());
       let batch: Vec<Vec<u8>> = scoped
         .iter()
         .filter(|key| window.contains(key))
@@ -235,7 +235,7 @@ fn r8k5a_forward_and_reverse_scope_paging_has_no_gap_or_duplicate() -> TestResul
     let mut reverse = Vec::new();
     let mut end = range.end.clone();
     loop {
-      let window = anydb_base::KeyRange::with_bound(range.begin.clone(), end.clone());
+      let window = KeyRange::with_bound(range.begin.clone(), end.clone());
       let batch: Vec<Vec<u8>> = scoped
         .iter()
         .rev()

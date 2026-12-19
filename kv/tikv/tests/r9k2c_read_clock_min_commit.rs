@@ -6,6 +6,7 @@
 //! lock's `min_commit_ts` past the reader's snapshot, the lock cannot block the
 //! read and must be skipped immediately with a bypass hint.
 
+use hio::{MockRuntime, Runtime};
 pub mod support;
 
 use std::{
@@ -29,9 +30,7 @@ use anydb_kv::{
   },
 };
 use anydb_kv_proto::{
-  kvrpcpb::{
-    Action, CheckTxnStatusResponse, GetResponse, KeyError, LockInfo, ResolveLockResponse,
-  },
+  kvrpcpb::{Action, CheckTxnStatusResponse, GetResponse, KeyError, LockInfo, ResolveLockResponse},
   tikvpb::{
     BatchCommandsRequest, BatchCommandsResponse, BatchReq, BatchResp, batch_req, batch_resp,
   },
@@ -258,7 +257,7 @@ fn lock_info(key: Vec<u8>, min_commit_ts: u64) -> LockInfo {
 
 #[test]
 fn r9k2c_read_resolver_uses_fresh_tso_for_expired_lock() -> TestResult {
-  let rt = hio::MockRuntime::new()?;
+  let rt = MockRuntime::new()?;
   rt.block_on(async {
     let backend = ScriptedBackend::new(Action::TtlExpireRollback, 0);
     let resolver = LockResolver::new(backend.clone());
@@ -296,7 +295,7 @@ fn r9k2c_read_resolver_uses_fresh_tso_for_expired_lock() -> TestResult {
 
 #[test]
 fn r9k2c_min_commit_ts_pushed_bypasses_without_waiting() -> TestResult {
-  let rt = hio::MockRuntime::new()?;
+  let rt = MockRuntime::new()?;
   rt.block_on(async {
     let backend = ScriptedBackend::new(Action::MinCommitTsPushed, PUSHED_TS);
     let resolver = LockResolver::new(backend.clone());
@@ -387,7 +386,9 @@ async fn spawn_pd(store_addr: String, phys_ms: i64) -> Result<MockPd, Box<dyn er
         }
         logical = logical.saturating_add(i64::from(req.count));
         tso_cnt_srv.set(tso_cnt_srv.get().saturating_add(1));
-        srv.send_msg(id, &tso_resp(req.count, phys_ms, logical)).await?;
+        srv
+          .send_msg(id, &tso_resp(req.count, phys_ms, logical))
+          .await?;
       }
     }
     Ok::<(), hio::IoError>(())
@@ -481,12 +482,14 @@ impl TestClient {
     let (boot_ch, boot_stop, boot_task) = bootstrap_channel().await?;
     let transport = TiKvTransport::from_pd(Rc::clone(&pd.pd), Rc::new(boot_ch), None);
     let codec = KeyspaceCodec::new(KeyspaceId::new(9).expect("keyspace"), "r9k2c");
-    let client = transport.client_for(codec.clone()).with_retry_cfg(RetryCfg {
-      base_delay: Duration::from_millis(1),
-      max_delay: Duration::from_millis(4),
-      max_attempt: 2,
-      jitter_pct: 0,
-    });
+    let client = transport
+      .client_for(codec.clone())
+      .with_retry_cfg(RetryCfg {
+        base_delay: Duration::from_millis(1),
+        max_delay: Duration::from_millis(4),
+        max_attempt: 2,
+        jitter_pct: 0,
+      });
     seed_region_cache(&mut client.cache().borrow_mut(), &codec, &[key.to_vec()], 1);
     Ok(Self {
       client,
@@ -518,7 +521,7 @@ fn get_req(key: &[u8], budget: TimeoutBudget) -> GetReq {
 
 #[test]
 fn r9k2c_real_read_clears_expired_lock_with_fresh_clock() -> TestResult {
-  let rt = hio::Runtime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let key = b"r9k2c-key".to_vec();
     let phys_key = {
@@ -607,7 +610,7 @@ fn r9k2c_real_read_clears_expired_lock_with_fresh_clock() -> TestResult {
 
 #[test]
 fn r9k2c_real_read_bypasses_min_commit_ts_pushed_without_waiting() -> TestResult {
-  let rt = hio::Runtime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let key = b"r9k2c-key".to_vec();
     let phys_key = {
@@ -701,7 +704,7 @@ fn r9k2c_real_read_bypasses_min_commit_ts_pushed_without_waiting() -> TestResult
 
 #[test]
 fn r9k2c_normal_read_path_has_no_regression() -> TestResult {
-  let rt = hio::Runtime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let key = b"r9k2c-key".to_vec();
     let get_log = Rc::new(RefCell::new(Vec::new()));

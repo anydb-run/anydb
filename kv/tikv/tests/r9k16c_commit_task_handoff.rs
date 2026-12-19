@@ -7,7 +7,8 @@
 use std::{
   alloc::{GlobalAlloc, Layout, System},
   cell::{Cell, RefCell},
-  error, rc::Rc,
+  error,
+  rc::Rc,
   sync::atomic::{AtomicUsize, Ordering},
   time::Instant,
 };
@@ -126,10 +127,7 @@ impl KvTxnRpc for HandoffBackend {
     Ok(())
   }
 
-  async fn check_secondary_lock(
-    &self,
-    _req: CheckSecondaryReq,
-  ) -> KvResult<CheckSecondaryResp> {
+  async fn check_secondary_lock(&self, _req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
     unused()
   }
 
@@ -259,7 +257,11 @@ fn r9k16c_async_commit_enqueue_does_not_copy_key_list() -> TestResult {
       yield_now().await;
     }
     let record_li = backend.commit_record_li.borrow();
-    assert_eq!(record_li.len(), 1, "async commit must send one phase-two request");
+    assert_eq!(
+      record_li.len(),
+      1,
+      "async commit must send one phase-two request"
+    );
     let record = &record_li[0];
     assert_eq!(record.key_cnt, KEY_CNT);
     let enqueue_byte = record

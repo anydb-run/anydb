@@ -1,7 +1,7 @@
 //! ExecContext inherits organization scheduling state during a metered poll.
 
-use core::num::NonZeroU32;
-use std::{error::Error as StdError, rc::Rc, time::Instant};
+use core::{cell::Cell, num::NonZeroU32};
+use std::{error::Error as StdError, rc::Rc, sync::OnceLock, time::Instant};
 
 use anydb_base::{
   DatabaseId, OrgId, Result as BaseResult, TimeoutBudget,
@@ -16,7 +16,7 @@ struct SteadyClock;
 
 impl CpuClock for SteadyClock {
   fn thread_ns() -> BaseResult<u64> {
-    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    static START: OnceLock<Instant> = OnceLock::new();
     Ok(START.get_or_init(Instant::now).elapsed().as_nanos() as u64)
   }
 }
@@ -28,7 +28,7 @@ fn r7a7_context_inherits_authenticated_org_and_group() -> Result<(), Box<dyn Std
     let org = OrgId::new(7_741);
     let mut meter =
       CpuMeter::with_clock::<SteadyClock>(Some(NonZeroU32::new(30).unwrap())).with_org(org);
-    let observed = Rc::new(core::cell::Cell::new(None));
+    let observed = Rc::new(Cell::new(None));
     let slot = Rc::clone(&observed);
     meter
       .track(async move {

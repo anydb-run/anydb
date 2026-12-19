@@ -1,5 +1,7 @@
 //! Per-engine revocation projection of org metadata rows.
 
+use core::slice::from_ref;
+
 use anydb_base::{EngineKind, OrgId, Tso};
 use anydb_cdc::{CdcChange, InvalidationKey};
 use anydb_org::{EnabledEngineSet, OrgMeta, OrgMetaRow, org_key};
@@ -13,12 +15,7 @@ fn engine_set_without(disabled_li: &[EngineKind]) -> EnabledEngineSet {
   EnabledEngineSet::try_from_raw(raw).expect("mask names only known engines")
 }
 
-fn org_row_change(
-  org: OrgId,
-  enabled: EnabledEngineSet,
-  suspended: bool,
-  ts: Tso,
-) -> CdcChange {
+fn org_row_change(org: OrgId, enabled: EnabledEngineSet, suspended: bool, ts: Tso) -> CdcChange {
   let row = OrgMetaRow {
     meta: OrgMeta {
       org_id: org,
@@ -39,7 +36,7 @@ fn org_row_change(
 
 fn project(change: &CdcChange) -> Vec<(InvalidationKey, Tso)> {
   let mut out = Vec::new();
-  coalesce_batch_invalidation_li(core::slice::from_ref(change), &mut out);
+  coalesce_batch_invalidation_li(from_ref(change), &mut out);
   out
 }
 
@@ -47,12 +44,7 @@ fn project(change: &CdcChange) -> Vec<(InvalidationKey, Tso)> {
 fn disabling_only_a_non_pg_engine_revokes_that_engine() {
   let org = OrgId::new(7);
   let ts = Tso::new(70);
-  let change = org_row_change(
-    org,
-    engine_set_without(&[EngineKind::Valkey]),
-    false,
-    ts,
-  );
+  let change = org_row_change(org, engine_set_without(&[EngineKind::Valkey]), false, ts);
   assert_eq!(
     project(&change),
     vec![(
@@ -73,7 +65,15 @@ fn disabling_a_subset_revokes_only_the_disabled_engines() {
   let change = org_row_change(org, engine_set_without(&disabled_li), false, ts);
   let expected_li: Vec<(InvalidationKey, Tso)> = disabled_li
     .into_iter()
-    .map(|engine| (InvalidationKey::OrgRevoked { org_id: org, engine }, ts))
+    .map(|engine| {
+      (
+        InvalidationKey::OrgRevoked {
+          org_id: org,
+          engine,
+        },
+        ts,
+      )
+    })
     .collect();
   assert_eq!(project(&change), expected_li);
 }
@@ -85,7 +85,15 @@ fn suspension_revokes_every_engine() {
   let change = org_row_change(org, EnabledEngineSet::ALL, true, ts);
   let expected_li: Vec<(InvalidationKey, Tso)> = EngineKind::ALL
     .into_iter()
-    .map(|engine| (InvalidationKey::OrgRevoked { org_id: org, engine }, ts))
+    .map(|engine| {
+      (
+        InvalidationKey::OrgRevoked {
+          org_id: org,
+          engine,
+        },
+        ts,
+      )
+    })
     .collect();
   assert_eq!(project(&change), expected_li);
 }
@@ -95,7 +103,10 @@ fn enabled_row_projects_plain_org_invalidation() {
   let org = OrgId::new(10);
   let ts = Tso::new(73);
   let change = org_row_change(org, EnabledEngineSet::ALL, false, ts);
-  assert_eq!(project(&change), vec![(InvalidationKey::Org { org_id: org }, ts)]);
+  assert_eq!(
+    project(&change),
+    vec![(InvalidationKey::Org { org_id: org }, ts)]
+  );
 }
 
 #[test]

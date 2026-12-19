@@ -4,9 +4,8 @@ use std::time::{Duration, Instant};
 
 use anydb_base::{ColId, DatabaseId, KeyRange, OrgId, ScopeId, TableId, TimeoutBudget};
 use anydb_catalog::{
-  CatalogNameKind, ColumnMeta, ConstraintKind, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID,
-  IndexMeta, IndexState, SchemaState, TableExtList, TableMeta, meta_name_key, obj_key, oid_key,
-  oid_value,
+  CatalogNameKind, ColumnMeta, ConstraintKind, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, IndexMeta,
+  IndexState, SchemaState, TableExtList, TableMeta, meta_name_key, obj_key, oid_key, oid_value,
 };
 use anydb_kv::{GcPd, GetReq, KvClient, KvError, MutationEntry, ReadMode};
 use anydb_kv_proto::kvrpcpb::Assertion;

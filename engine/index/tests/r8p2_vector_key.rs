@@ -4,11 +4,9 @@
 use core::cmp::Ordering;
 use std::error;
 
-use anydb_base::{ColId, HandleKind, IndexId, OrgId, OwnedDatum, SqlType};
-use anydb_index::{
-  Error, Handle, IndexSpec, Row, ScalarValue, is_tikv_index_wire, key_datum,
-};
-use anydb_tuple::{KeyDatum, encode_key};
+use anydb_base::{ColId, Datum, HandleKind, IndexId, OrgId, OwnedDatum, SqlType};
+use anydb_index::{Error, Handle, IndexSpec, Row, ScalarValue, is_tikv_index_wire, key_datum};
+use anydb_tuple::{KeyDatum, VectorFloat32Ref, encode_key};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 type BoxResult<T> = Result<T, Box<dyn error::Error>>;
@@ -30,7 +28,7 @@ fn vector_row(value: Vec<f32>) -> Row {
 fn encode_datum(value: &[f32]) -> BoxResult<Vec<u8>> {
   let mut out = Vec::new();
   encode_key(
-    &KeyDatum::Vector(anydb_tuple::VectorFloat32Ref::from_f32(value)?),
+    &KeyDatum::Vector(VectorFloat32Ref::from_f32(value)?),
     &mut out,
   )?;
   Ok(out)
@@ -67,9 +65,11 @@ fn r8p2_index_vector_key_order_matches_sql_comparator() -> TestResult {
       .entry(&vector_row(value.clone()), &handle)?
       .ok_or(Error::CorruptEntry("missing vector entry"))?;
     let decoded = spec.decode(&entry)?;
-    let ScalarValue::Vector(decoded_value) = decoded.key_li.first().ok_or(Error::CorruptEntry(
-      "missing vector key column",
-    ))? else {
+    let ScalarValue::Vector(decoded_value) = decoded
+      .key_li
+      .first()
+      .ok_or(Error::CorruptEntry("missing vector key column"))?
+    else {
       return Err(Error::CorruptEntry("vector key decoded as another type").into());
     };
     assert_eq!(
@@ -117,13 +117,16 @@ fn r8p2_index_vector_key_zero_equality_and_unique_probe() -> TestResult {
   let negative = spec
     .entry(&vector_row(vec![-0.0]), &handle)?
     .ok_or(Error::CorruptEntry("missing negative zero entry"))?;
-  assert_eq!(positive.key, negative.key, "zeros must share one unique key");
+  assert_eq!(
+    positive.key, negative.key,
+    "zeros must share one unique key"
+  );
 
   let probe_pos = spec
-    .equality_prefix(&[anydb_base::Datum::Vector(&[0.0])])?
+    .equality_prefix(&[Datum::Vector(&[0.0])])?
     .ok_or(Error::CorruptEntry("missing equality prefix"))?;
   let probe_neg = spec
-    .equality_prefix(&[anydb_base::Datum::Vector(&[-0.0])])?
+    .equality_prefix(&[Datum::Vector(&[-0.0])])?
     .ok_or(Error::CorruptEntry("missing equality prefix"))?;
   assert_eq!(probe_pos, probe_neg);
   assert_eq!(probe_pos, positive.key);
@@ -132,15 +135,9 @@ fn r8p2_index_vector_key_zero_equality_and_unique_probe() -> TestResult {
   let raw_neg = encode_datum(&[-0.0])?;
   assert_eq!(raw_pos, raw_neg);
   let mut datum_pos = Vec::new();
-  encode_key(
-    &key_datum(anydb_base::Datum::Vector(&[0.0]))?,
-    &mut datum_pos,
-  )?;
+  encode_key(&key_datum(Datum::Vector(&[0.0]))?, &mut datum_pos)?;
   let mut datum_neg = Vec::new();
-  encode_key(
-    &key_datum(anydb_base::Datum::Vector(&[-0.0]))?,
-    &mut datum_neg,
-  )?;
+  encode_key(&key_datum(Datum::Vector(&[-0.0]))?, &mut datum_neg)?;
   assert_eq!(datum_pos, datum_neg);
   Ok(())
 }

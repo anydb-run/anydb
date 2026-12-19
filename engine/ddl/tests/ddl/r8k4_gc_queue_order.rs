@@ -7,7 +7,7 @@ use anydb_catalog::{Catalog, gc_task_done_key, gc_task_key};
 use anydb_ddl::{GcQueue, GcRoute, GcTarget, GcTask, table_range};
 use anydb_kv::{
   CoprBatch, CoprReq, DestroyReq, GcBound, GcCoordinator, GcPd, GetReq, KeyspaceCodec, KvClient,
-  KvIdentity, KvResult, Route, ScanReq,
+  KvIdentity, KvResult, MutationEntry, Route, ScanReq,
   rpc::{
     BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
     CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
@@ -186,7 +186,7 @@ fn r8k4_cross_keyspace_progress_is_gated_per_keyspace() -> TestResult {
     );
     anydb_catalog::commit_mutation_li(
       &sys_kv,
-      vec![anydb_kv::MutationEntry::put(&pg_key, &pg_task.encode()?)],
+      vec![MutationEntry::put(&pg_key, &pg_task.encode()?)],
       &pg_key,
       budget,
       "test",
@@ -366,7 +366,7 @@ fn r8k4_isolated_task_is_left_for_its_runtime() -> TestResult {
     let key = gc_task_key(task.keyspace_id, task.drop_ts, task.org_id, task.task_id);
     anydb_catalog::commit_mutation_li(
       &sys_kv,
-      vec![anydb_kv::MutationEntry::put(&key, &task.encode()?)],
+      vec![MutationEntry::put(&key, &task.encode()?)],
       &key,
       budget,
       "test",

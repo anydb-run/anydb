@@ -368,11 +368,7 @@ impl TableStore {
     }
     let mut item_li = Vec::with_capacity(row_li.len());
     for (handle, value_li) in row_li {
-      let field_li: Vec<(ColId, OwnedDatum)> = projection
-        .iter()
-        .copied()
-        .zip(value_li)
-        .collect();
+      let field_li: Vec<(ColId, OwnedDatum)> = projection.iter().copied().zip(value_li).collect();
       let row = Row::from_field_li(field_li);
       let Some(entry) = spec.entry(&row, &handle)? else {
         continue;

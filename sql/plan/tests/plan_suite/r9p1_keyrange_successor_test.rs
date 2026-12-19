@@ -45,7 +45,11 @@ fn le_boundary_uses_the_next_encoded_value() {
     let next = literal_key_bytes(&plan.as_ref(), SqlType::Int8, next_literal).expect("next key");
     assert_eq!(key.first(), Some(&INT_TAG));
     assert_eq!(key.len(), 9, "value {value}");
-    assert_eq!(next.len(), 9, "value {value}: upper bound must not truncate");
+    assert_eq!(
+      next.len(),
+      9,
+      "value {value}: upper bound must not truncate"
+    );
     let pred = compare(&mut plan, BinaryOp::Le, col, literal);
     let pruned = prune_scan(&plan.as_ref(), Some(pred), 0, None).expect("prune");
     assert!(pruned.full);

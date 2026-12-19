@@ -264,17 +264,15 @@ fn build_projection_keeps_residual_columns_across_grace_spill() -> TestResult {
     ];
     let probe_row_li = vec![vec![int(1)], vec![int(2)], vec![int(3)]];
     let exec = HashJoinExec::new(
-      values(vec![SqlType::Int8, SqlType::Text, SqlType::Text], build_row_li),
+      values(
+        vec![SqlType::Int8, SqlType::Text, SqlType::Text],
+        build_row_li,
+      ),
       values(vec![SqlType::Int8], probe_row_li),
       vec![ScalarExpr::Col(0)],
       vec![ScalarExpr::Col(0)],
       JoinKind::Inner,
-      vec![
-        SqlType::Int8,
-        SqlType::Int8,
-        SqlType::Text,
-        SqlType::Text,
-      ],
+      vec![SqlType::Int8, SqlType::Int8, SqlType::Text, SqlType::Text],
     )
     .with_work_mem(128)
     .with_spill(hio_spill(128))

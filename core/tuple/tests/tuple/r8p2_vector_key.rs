@@ -4,7 +4,7 @@
 use core::cmp::Ordering;
 
 use anydb_tuple::{
-  KeyDatum, VectorFloat32Ref, datum_len, decode, encode_key, encode_key_li,
+  Error, KeyDatum, VectorFloat32Ref, datum_len, decode, encode_key, encode_key_li,
 };
 
 use super::TestResult;
@@ -86,7 +86,7 @@ fn r8p2_vector_key_order_and_equality_match_sql() -> TestResult {
     let mut cursor = key.as_slice();
     let decoded = decode(&mut cursor)?;
     let KeyDatum::Vector(raw) = decoded else {
-      return Err(anydb_tuple::Error::VectorLength(0));
+      return Err(Error::VectorLength(0));
     };
     assert!(cursor.is_empty(), "trailing bytes for {value:?}");
     let expect = canonical(value);
@@ -146,10 +146,7 @@ fn r8p2_vector_key_composite_following_column_order() -> TestResult {
   let mut first = Vec::new();
   encode_key_li(&[vector_key, KeyDatum::Int(5)], &mut first)?;
   let mut second = Vec::new();
-  encode_key_li(
-    &[KeyDatum::Vector(vector), KeyDatum::Int(6)],
-    &mut second,
-  )?;
+  encode_key_li(&[KeyDatum::Vector(vector), KeyDatum::Int(6)], &mut second)?;
   assert!(first < second, "trailing column must break ties");
 
   let shorter = VectorFloat32Ref::from_f32(&[1.0])?;

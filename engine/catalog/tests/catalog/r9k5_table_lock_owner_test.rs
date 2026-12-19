@@ -42,7 +42,10 @@ fn scope() -> TableLockScope {
 fn holder_key_round_trips_owner_and_rejects_old_layout() -> TestResult {
   let key = table_lock_holder_key(1, 2, 4, owner(9), 77, 3);
   assert!(is_table_lock_key(&key));
-  assert_eq!(parse_table_lock_holder_key(&key), Some((1, 2, 4, owner(9), 77, 3)));
+  assert_eq!(
+    parse_table_lock_holder_key(&key),
+    Some((1, 2, 4, owner(9), 77, 3))
+  );
   // The previous 5-field layout without owner bytes must be rejected.
   let mut old = table_lock_holder_prefix(1, 2, 4);
   old.extend_from_slice(&77_u64.to_be_bytes());
@@ -67,7 +70,9 @@ fn cross_node_same_session_cannot_bypass_exclusive_lock() -> TestResult {
       TableLockAcquire::Acquired
     );
     assert_eq!(
-      catalog.check_table_lock_conflict(scope, node_b, 7, budget).await?,
+      catalog
+        .check_table_lock_conflict(scope, node_b, 7, budget)
+        .await?,
       TableLockAcquire::Conflict
     );
     assert_eq!(
@@ -95,7 +100,9 @@ fn cross_node_same_session_compatible_shared_locks_coexist() -> TestResult {
       TableLockAcquire::Acquired
     );
     assert_eq!(
-      catalog.check_table_lock_conflict(scope, node_b, 0, budget).await?,
+      catalog
+        .check_table_lock_conflict(scope, node_b, 0, budget)
+        .await?,
       TableLockAcquire::Acquired
     );
     assert_eq!(
@@ -104,7 +111,9 @@ fn cross_node_same_session_compatible_shared_locks_coexist() -> TestResult {
     );
     assert!(catalog.release_table_lock(scope, node_a, 0, budget).await?);
     assert_eq!(
-      catalog.check_table_lock_conflict(scope, node_c, 7, budget).await?,
+      catalog
+        .check_table_lock_conflict(scope, node_c, 7, budget)
+        .await?,
       TableLockAcquire::Conflict
     );
     assert!(catalog.release_table_lock(scope, node_b, 0, budget).await?);
@@ -136,7 +145,9 @@ fn same_node_same_session_reenters_upgrades_and_releases() -> TestResult {
       TableLockAcquire::Acquired
     );
     assert_eq!(
-      catalog.check_table_lock_conflict(scope, node_b, 0, budget).await?,
+      catalog
+        .check_table_lock_conflict(scope, node_b, 0, budget)
+        .await?,
       TableLockAcquire::Conflict
     );
     assert!(catalog.release_table_lock(scope, node_a, 7, budget).await?);
@@ -163,12 +174,16 @@ fn mode_change_targets_owner_qualified_holder_row() -> TestResult {
       catalog.acquire_table_lock(scope, node_a, 7, budget).await?,
       TableLockAcquire::Acquired
     );
-    assert!(!catalog
-      .set_table_lock_mode(scope, node_b, (7, 0), budget)
-      .await?);
-    assert!(catalog
-      .set_table_lock_mode(scope, node_a, (7, 0), budget)
-      .await?);
+    assert!(
+      !catalog
+        .set_table_lock_mode(scope, node_b, (7, 0), budget)
+        .await?
+    );
+    assert!(
+      catalog
+        .set_table_lock_mode(scope, node_a, (7, 0), budget)
+        .await?
+    );
     assert_eq!(
       catalog.acquire_table_lock(scope, node_b, 0, budget).await?,
       TableLockAcquire::Acquired

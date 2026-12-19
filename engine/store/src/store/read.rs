@@ -384,8 +384,8 @@ mod r9k11a_test {
 
   #[test]
   fn r9k11a_empty_index_stop_without_end_stays_unbounded() {
-    let bounds = clamp_index_bounds(b"idx_a".to_vec(), Vec::new(), (None, None))
-      .expect("non-empty range");
+    let bounds =
+      clamp_index_bounds(b"idx_a".to_vec(), Vec::new(), (None, None)).expect("non-empty range");
     assert_eq!(bounds, (b"idx_a".to_vec(), Vec::new()));
   }
 
@@ -410,7 +410,11 @@ mod r9k11a_test {
     assert_eq!(clamp((Some(b"idx_c"), Some(b"idx_b"))), None);
     assert_eq!(clamp((Some(b"idx_b"), Some(b"idx_b"))), None);
     assert_eq!(
-      clamp_index_bounds(b"idx_a".to_vec(), Vec::new(), (Some(b"idx_b"), Some(b"idx_b"))),
+      clamp_index_bounds(
+        b"idx_a".to_vec(),
+        Vec::new(),
+        (Some(b"idx_b"), Some(b"idx_b"))
+      ),
       None
     );
   }

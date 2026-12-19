@@ -2,7 +2,7 @@
 
 use core::cell::RefCell;
 
-use anydb_base::{ColId, LeaseOwnerId, TimeoutBudget};
+use anydb_base::{ColId, LeaseOwnerId, OwnedDatum, TimeoutBudget};
 use anydb_catalog::{
   AUTOID_KIND_COLUMN, Catalog, TableLockAcquire, TableLockHolderId, TableLockScope, autoid_key,
 };
@@ -164,7 +164,7 @@ fn r9k8a_flashback_holds_exclusive_table_lock_and_releases_it() -> TestResult {
       .get(&mut txn, &Handle::Int(1), &[ColId::new(2)])
       .await?
       .ok_or("missing restored row")?;
-    assert_eq!(restored[0].1, anydb_base::OwnedDatum::Text("alpha".into()));
+    assert_eq!(restored[0].1, OwnedDatum::Text("alpha".into()));
     txn.rollback().await?;
 
     // A write accepted after the lock release must persist, not be overwritten.
@@ -178,7 +178,7 @@ fn r9k8a_flashback_holds_exclusive_table_lock_and_releases_it() -> TestResult {
       .get(&mut txn, &Handle::Int(1), &[ColId::new(2)])
       .await?
       .ok_or("missing post-flashback row")?;
-    assert_eq!(latest[0].1, anydb_base::OwnedDatum::Text("gamma".into()));
+    assert_eq!(latest[0].1, OwnedDatum::Text("gamma".into()));
     txn.rollback().await?;
     Ok(())
   })

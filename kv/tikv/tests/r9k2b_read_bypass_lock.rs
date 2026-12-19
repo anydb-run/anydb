@@ -91,10 +91,7 @@ impl KvTxnRpc for ScriptedBackend {
     unused()
   }
 
-  async fn check_secondary_lock(
-    &self,
-    _req: CheckSecondaryReq,
-  ) -> KvResult<CheckSecondaryResp> {
+  async fn check_secondary_lock(&self, _req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
     unused()
   }
 

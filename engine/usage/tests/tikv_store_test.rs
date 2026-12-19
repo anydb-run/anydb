@@ -22,8 +22,10 @@ use anydb_usage::{
 };
 use hio::MockRuntime;
 use hio_sync::{AbortSource, AbortToken};
-use support::MemoryUsageStore;
-use support::clock_client::{ClockClient, clock_hour};
+use support::{
+  MemoryUsageStore,
+  clock_client::{ClockClient, clock_hour},
+};
 
 fn client(cluster: &MockCluster, name: &str) -> ClockClient {
   cluster.add_keyspace(name);

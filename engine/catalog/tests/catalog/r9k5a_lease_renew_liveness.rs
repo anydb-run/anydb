@@ -173,10 +173,7 @@ fn r9k5a_expired_lease_renew_never_revives() -> TestResult {
     // A rejected renewal must leave the expired row untouched.
     assert_eq!(catalog.get_gc_lease(9, budget).await?, Some(gc));
     assert_eq!(catalog.get_node_lease(7, budget).await?, Some(node));
-    assert_eq!(
-      catalog.get_ddl_shard_lease(3, budget).await?,
-      Some(ddl)
-    );
+    assert_eq!(catalog.get_ddl_shard_lease(3, budget).await?, Some(ddl));
     assert_eq!(
       catalog.get_advisory_lock(1, 2, id, budget).await?,
       Some(advisory)
@@ -204,9 +201,11 @@ fn r9k5a_live_lease_renew_and_release_still_work() -> TestResult {
       .renew_gc_lease(9, owner, gc.lease_epoch, ttl_ms, budget)
       .await?
       .ok_or("live gc lease must renew")?;
-    assert!(catalog
-      .release_gc_lease(9, owner, renewed.lease_epoch, budget)
-      .await?);
+    assert!(
+      catalog
+        .release_gc_lease(9, owner, renewed.lease_epoch, budget)
+        .await?
+    );
 
     let node = catalog
       .acquire_node_lease(
@@ -238,11 +237,7 @@ fn r9k5a_live_lease_renew_and_release_still_work() -> TestResult {
         .await?
         .is_some()
     );
-    assert!(
-      catalog
-        .release_node_lease(7, owner, budget)
-        .await?
-    );
+    assert!(catalog.release_node_lease(7, owner, budget).await?);
 
     let ddl = catalog
       .acquire_ddl_shard_lease(
@@ -349,11 +344,7 @@ fn r9k5a_live_lease_renew_and_release_still_work() -> TestResult {
         .await?
         .is_some()
     );
-    assert!(
-      catalog
-        .release_sub_lease(1, 2, 5, owner, budget)
-        .await?
-    );
+    assert!(catalog.release_sub_lease(1, 2, 5, owner, budget).await?);
 
     Ok::<(), Box<dyn error::Error>>(())
   })

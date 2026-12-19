@@ -273,9 +273,10 @@ impl WatchState {
 
 #[cfg(test)]
 mod tests {
+  use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, Tso};
+
   use super::DirtyMeta;
   use crate::watch::InvalidationKey;
-  use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, Tso};
 
   fn autoid(object_id: u64, watermark: i64) -> InvalidationKey {
     InvalidationKey::AutoId {

@@ -517,7 +517,13 @@ fn proven_rollback_still_cleans_up_secondary_locks() -> TestResult {
       }
       hio::yield_now().await;
     }
-    let rolled: Vec<Vec<u8>> = backend.rollback_li.borrow().iter().flatten().cloned().collect();
+    let rolled: Vec<Vec<u8>> = backend
+      .rollback_li
+      .borrow()
+      .iter()
+      .flatten()
+      .cloned()
+      .collect();
     assert!(rolled.contains(&b"a".to_vec()));
     assert!(rolled.contains(&b"b".to_vec()));
     Ok::<(), Box<dyn error::Error>>(())

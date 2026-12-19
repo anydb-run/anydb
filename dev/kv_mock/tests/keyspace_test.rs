@@ -255,7 +255,7 @@ fn gc_coordinator_isolates_service_and_gates_destroy() -> TestResult {
         GcDestroyTask {
           safe_point: blocked,
           drop_ts: 100,
-          range_li: &[range.clone()],
+          range_li: std::slice::from_ref(&range),
         },
         TimeoutBudget::empty(),
         None,
@@ -275,7 +275,7 @@ fn gc_coordinator_isolates_service_and_gates_destroy() -> TestResult {
         GcDestroyTask {
           safe_point: eligible,
           drop_ts: 100,
-          range_li: &[range.clone()],
+          range_li: std::slice::from_ref(&range),
         },
         TimeoutBudget::empty(),
         None,

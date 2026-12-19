@@ -14,8 +14,8 @@ use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta,
 };
 use anydb_exec::{
-  encode_pk_col_bytes, encode_pk_handle_for_col_li, encode_pk_handle_ordered,
-  encode_pk_handle_row, pk_handle_of_value,
+  encode_pk_col_bytes, encode_pk_handle_for_col_li, encode_pk_handle_ordered, encode_pk_handle_row,
+  pk_handle_of_value,
 };
 use anydb_index::{Handle, IndexKeyBuf};
 
@@ -80,10 +80,7 @@ fn r8p4_descriptor_orders_pk_and_rejects_invalid_references() -> TestResult {
   dropped.column_li[0].dropped = true;
   assert!(dropped.pk_col_li().is_err(), "dropped PK column must fail");
 
-  let missing = table_meta(
-    vec![int_col()],
-    vec![pk_constraint(vec![ColId::new(9)])],
-  );
+  let missing = table_meta(vec![int_col()], vec![pk_constraint(vec![ColId::new(9)])]);
   assert!(missing.pk_col_li().is_err(), "missing PK column must fail");
 
   let empty = table_meta(vec![int_col()], vec![pk_constraint(Vec::new())]);
@@ -96,10 +93,7 @@ fn r8p4_descriptor_orders_pk_and_rejects_invalid_references() -> TestResult {
 
 #[test]
 fn r8p4_single_and_composite_handles_match_across_encoders() -> TestResult {
-  let single = table_meta(
-    vec![int_col()],
-    vec![pk_constraint(vec![ColId::new(1)])],
-  );
+  let single = table_meta(vec![int_col()], vec![pk_constraint(vec![ColId::new(1)])]);
   let id = OwnedDatum::Int8(42);
   let direct = pk_handle_of_value(&id, SqlType::Int8)?;
   assert!(matches!(direct, Handle::Int(42)));
@@ -107,7 +101,10 @@ fn r8p4_single_and_composite_handles_match_across_encoders() -> TestResult {
     encode_pk_handle_for_col_li(&single, &[ColId::new(1)], &[&id])?,
     direct
   );
-  assert_eq!(encode_pk_handle_ordered(&single, &[&id])?, Some(direct.clone()));
+  assert_eq!(
+    encode_pk_handle_ordered(&single, &[&id])?,
+    Some(direct.clone())
+  );
   assert_eq!(
     encode_pk_handle_row(&single, &[(ColId::new(1), id.clone())])?,
     Some(direct.clone())
@@ -129,14 +126,11 @@ fn r8p4_single_and_composite_handles_match_across_encoders() -> TestResult {
   let b = OwnedDatum::Text("hello".into());
   let pk_li = [ColId::new(1), ColId::new(2)];
   let for_col = encode_pk_handle_for_col_li(&composite, &pk_li, &[&a, &b])?;
-  let ordered = encode_pk_handle_ordered(&composite, &[&a, &b])?
-    .ok_or("composite key must encode")?;
+  let ordered =
+    encode_pk_handle_ordered(&composite, &[&a, &b])?.ok_or("composite key must encode")?;
   let by_row = encode_pk_handle_row(
     &composite,
-    &[
-      (ColId::new(2), b.clone()),
-      (ColId::new(1), a.clone()),
-    ],
+    &[(ColId::new(2), b.clone()), (ColId::new(1), a.clone())],
   )?
   .ok_or("composite row key must encode")?;
   assert_eq!(for_col, ordered);
@@ -170,15 +164,14 @@ fn r8p4_long_text_prefix_and_full_handle_share_bytes() -> TestResult {
   let c = OwnedDatum::Int8(9);
   let pk_li = [ColId::new(1), ColId::new(2), ColId::new(3)];
   let full = encode_pk_handle_for_col_li(&meta, &pk_li, &[&a, &b, &c])?;
-  let ordered = encode_pk_handle_ordered(&meta, &[&a, &b, &c])?
-    .ok_or("long composite key must encode")?;
+  let ordered =
+    encode_pk_handle_ordered(&meta, &[&a, &b, &c])?.ok_or("long composite key must encode")?;
   assert_eq!(full, ordered);
   // Long key bytes are copied into the contiguous handle without truncation.
   let full_bytes = full.encode_handle();
   assert!(full_bytes.len() > long.len());
   let short = OwnedDatum::Text("x".into());
-  let short_handle =
-    encode_pk_handle_for_col_li(&meta, &pk_li, &[&short, &b, &c])?;
+  let short_handle = encode_pk_handle_for_col_li(&meta, &pk_li, &[&short, &b, &c])?;
   assert!(full_bytes.len() > short_handle.encode_handle().len());
   let mut expected = IndexKeyBuf::with_capacity(full_bytes.len());
   encode_pk_col_bytes(&a, SqlType::Text, &mut expected).ok_or("encode long a")?;
@@ -201,12 +194,9 @@ fn r8p4_invalid_keys_fail_instead_of_allocating_none() -> TestResult {
   let null = OwnedDatum::Null;
   let text = OwnedDatum::Text("x".into());
   assert!(encode_pk_handle_ordered(&keyed, &[&null, &text]).is_err());
-  assert!(encode_pk_handle_for_col_li(
-    &keyed,
-    &[ColId::new(1), ColId::new(2)],
-    &[&text, &text]
-  )
-  .is_err());
+  assert!(
+    encode_pk_handle_for_col_li(&keyed, &[ColId::new(1), ColId::new(2)], &[&text, &text]).is_err()
+  );
   assert!(encode_pk_handle_row(&keyed, &[(ColId::new(1), OwnedDatum::Int8(1))]).is_err());
   assert!(encode_pk_handle_for_col_li(&keyed, &[ColId::new(9)], &[&text]).is_err());
 

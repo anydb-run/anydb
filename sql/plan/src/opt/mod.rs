@@ -29,9 +29,8 @@ pub use index::{
   AccessBound, AccessChoice, AccessCost, AccessPath, AccessProbe, AccessSource, BoundCount,
   BoundSource, IndexChoice, IndexMergeBranchChoice, IndexMergeChoice, IndexPredicate, IndexProbe,
   MissingInfo, OrBranchProbe, PredClass, index_choice_li, index_choice_li_with_limit,
-  is_plain_btree, pk_point_col_li,
-  primary_key_col_li, select_access_path, select_index, select_index_merge_path,
-  select_scan_access, select_scan_access_with_limit,
+  is_plain_btree, pk_point_col_li, primary_key_col_li, select_access_path, select_index,
+  select_index_merge_path, select_scan_access, select_scan_access_with_limit,
 };
 pub use index_merge::{TableMetaLookup, plan_index_merge};
 pub use join::{JoinEdge, JoinKindPlan, JoinPlan, RelStat, ReorderAlgorithm, reorder};

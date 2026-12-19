@@ -1,6 +1,7 @@
 //! r8k8: key-only scans carry the wire `key_only` flag, return no value bytes,
 //! and keep routing, lock retry and byte/count bounds across values and splits.
 
+use hio::{Runtime, tcp::listen};
 #[path = "support/batch_h2.rs"]
 pub mod batch_h2;
 pub mod support;
@@ -32,9 +33,7 @@ use anydb_kv_proto::{
   tikvpb::{BatchReq, BatchResp, batch_req, batch_resp},
 };
 use batch_h2::{MockBatchStore, ok_batch_resp, spawn_batch_store};
-use hio::{
-  Either, IoResult, JoinHandle, chan::oneshot, select, try_spawn_local,
-};
+use hio::{Either, IoResult, JoinHandle, chan::oneshot, select, try_spawn_local};
 use hipstr::LocalHipStr;
 use prost::Message;
 use support::{H2Server, bootstrap_channel, encode, ok_header, send_unary};
@@ -81,7 +80,7 @@ impl RoutePd {
 }
 
 async fn spawn_route_pd(store_addr: String, handler: PdHandler) -> Result<RoutePd, Box<dyn Error>> {
-  let listener = hio::tcp::listen((Ipv4Addr::LOCALHOST, 0))?;
+  let listener = listen((Ipv4Addr::LOCALHOST, 0))?;
   let sock_addr = listener.local_addr()?;
   let (stop_tx, stop_rx) = oneshot::channel::<()>();
   let task = try_spawn_local(async move {
@@ -265,10 +264,7 @@ fn scan_batch_resp(req: &BatchReq, pair_li: Vec<kvrpcpb::KvPair>) -> BatchResp {
   }
 }
 
-fn scan_rows(
-  dataset: &[(Vec<u8>, Vec<u8>)],
-  scan: &kvrpcpb::ScanRequest,
-) -> Vec<kvrpcpb::KvPair> {
+fn scan_rows(dataset: &[(Vec<u8>, Vec<u8>)], scan: &kvrpcpb::ScanRequest) -> Vec<kvrpcpb::KvPair> {
   let mut rows: Vec<_> = dataset
     .iter()
     .filter(|(key, _)| {
@@ -298,7 +294,11 @@ fn scan_rows(
     .collect()
 }
 
-fn record_call(log: &Rc<RefCell<Vec<ScanCall>>>, scan: &kvrpcpb::ScanRequest, pair_li: &[kvrpcpb::KvPair]) {
+fn record_call(
+  log: &Rc<RefCell<Vec<ScanCall>>>,
+  scan: &kvrpcpb::ScanRequest,
+  pair_li: &[kvrpcpb::KvPair],
+) {
   let response_value_byte = pair_li.iter().map(|pair| pair.value.len()).sum();
   log.borrow_mut().push(ScanCall {
     key_only: scan.key_only,
@@ -396,7 +396,10 @@ async fn single_region_client(
 }
 
 fn assert_key_only_zero_value(call_li: &[ScanCall]) {
-  assert!(!call_li.is_empty(), "at least one scan request must be recorded");
+  assert!(
+    !call_li.is_empty(),
+    "at least one scan request must be recorded"
+  );
   assert!(
     call_li.iter().all(|call| call.key_only),
     "every key-only scan request must set key_only: {call_li:?}"
@@ -409,7 +412,7 @@ fn assert_key_only_zero_value(call_li: &[ScanCall]) {
 
 #[test]
 fn r8k8_key_only_projects_empty_small_and_large_values() -> TestResult {
-  let rt = hio::Runtime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let values = [Vec::new(), b"sm".to_vec(), vec![b'L'; 65_536]];
     for (idx, value) in values.into_iter().enumerate() {
@@ -441,7 +444,7 @@ fn r8k8_key_only_projects_empty_small_and_large_values() -> TestResult {
 
 #[test]
 fn r8k8_key_only_reverse_scan_sets_flag_and_order() -> TestResult {
-  let rt = hio::Runtime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let codec = test_codec(55);
     let data = Rc::new(dataset(&codec, 7, b"payload"));
@@ -463,11 +466,12 @@ fn r8k8_key_only_reverse_scan_sets_flag_and_order() -> TestResult {
 
 #[test]
 fn r8k8_key_only_bound_stops_at_count_and_key_byte_thresholds() -> TestResult {
-  let rt = hio::Runtime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
-    for (idx, cnt, want_len, want_more) in
-      [(0_usize, 1_024_usize, 1_024_usize, false), (1, 1_025, 1_025, true)]
-    {
+    for (idx, cnt, want_len, want_more) in [
+      (0_usize, 1_024_usize, 1_024_usize, false),
+      (1, 1_025, 1_025, true),
+    ] {
       let codec = test_codec(56 + idx as u32);
       let data = Rc::new(dataset(&codec, cnt, b"value"));
       let log = Rc::new(RefCell::new(Vec::new()));
@@ -501,7 +505,10 @@ fn r8k8_key_only_bound_stops_at_count_and_key_byte_thresholds() -> TestResult {
     assert!(page.has_more, "long keys must trip the key byte bound");
     assert!(page.key_li.len() < 40);
     let total: usize = page.key_li.iter().map(Vec::len).sum();
-    assert!(total <= byte_max, "returned key bytes {total} exceed {byte_max}");
+    assert!(
+      total <= byte_max,
+      "returned key bytes {total} exceed {byte_max}"
+    );
     assert_key_only_zero_value(&log.borrow());
     pd.shutdown().await;
     store.shutdown().await;
@@ -511,19 +518,14 @@ fn r8k8_key_only_bound_stops_at_count_and_key_byte_thresholds() -> TestResult {
 
 #[test]
 fn r8k8_key_only_handles_region_split_and_lock_conflict() -> TestResult {
-  let rt = hio::Runtime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let codec = test_codec(60);
     let keys: Vec<&[u8]> = vec![b"a", b"b", b"c", b"d", b"m", b"n", b"o", b"p"];
     let data: Vec<_> = keys
       .iter()
       .enumerate()
-      .map(|(idx, key)| {
-        (
-          codec.pack_key(key),
-          format!("value{idx}").into_bytes(),
-        )
-      })
+      .map(|(idx, key)| (codec.pack_key(key), format!("value{idx}").into_bytes()))
       .collect();
     let mid = codec.pack_key(b"m");
     let r21 = pb_region(501, &[], &mid, 2);
@@ -602,7 +604,11 @@ fn r8k8_key_only_handles_region_split_and_lock_conflict() -> TestResult {
     let key_li = client.scan_key(scan_req(&[], &[], 100)).await?;
     assert_eq!(key_li.len(), 5);
     let call_li = log.borrow();
-    assert_eq!(call_li.len(), 2, "lock retry must reissue the key-only scan");
+    assert_eq!(
+      call_li.len(),
+      2,
+      "lock retry must reissue the key-only scan"
+    );
     assert_key_only_zero_value(&call_li);
     drop(call_li);
     pd.shutdown().await;

@@ -158,10 +158,7 @@ fn handle_pd_store(raw: &[u8]) -> Option<pdpb::GetStoreResponse> {
 }
 
 /// Responds with a valid main task result plus a configured batch task result.
-fn spawn_task_id_server(
-  rt: &MockRuntime,
-  unknown_task_id: bool,
-) -> TestResult<TiKvTransport> {
+fn spawn_task_id_server(rt: &MockRuntime, unknown_task_id: bool) -> TestResult<TiKvTransport> {
   let (client_io, server_io) = mock_pair(rt)?;
   let channel = GrpcChannel::from_split("mock", client_io.clone(), client_io, H2Cfg::default())?;
   let _srv = hio::try_spawn_local(async move {
@@ -221,9 +218,7 @@ fn unknown_batch_task_id_fails_without_touching_route_cache() -> TestResult {
       .borrow()
       .by_id(2)
       .expect("seeded region 2");
-    let client = transport
-      .client_for(codec)
-      .with_retry_cfg(fast_retry_cfg());
+    let client = transport.client_for(codec).with_retry_cfg(fast_retry_cfg());
 
     let err = client
       .coprocessor(make_copr_req(task_li))
@@ -252,9 +247,7 @@ fn valid_batch_task_id_maps_to_its_entry() -> TestResult {
     let codec = KeyspaceCodec::new(KeyspaceId::new(3)?, "anydb_pg");
     let transport = spawn_task_id_server(&rt, false)?;
     let task_li = seed_two_regions(&transport, &codec);
-    let client = transport
-      .client_for(codec)
-      .with_retry_cfg(fast_retry_cfg());
+    let client = transport.client_for(codec).with_retry_cfg(fast_retry_cfg());
 
     let batch = client.coprocessor(make_copr_req(task_li)).await?;
     assert_eq!(extract_i64_li(&batch), vec![1, 2]);

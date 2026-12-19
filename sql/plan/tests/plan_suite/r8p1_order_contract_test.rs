@@ -59,7 +59,12 @@ fn r8p1_table_order_excludes_secondary_indexes() -> Result<(), Error> {
     .map(|key| key.col_id)
     .collect();
   assert_eq!(key_li, vec![ColId::new(2), ColId::new(1)]);
-  assert!(index_orders[1].key_li.iter().all(|key| key.dir == SortDir::Desc));
+  assert!(
+    index_orders[1]
+      .key_li
+      .iter()
+      .all(|key| key.dir == SortDir::Desc)
+  );
   Ok(())
 }
 

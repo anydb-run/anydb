@@ -190,7 +190,10 @@ fn valid_region_and_bucket_bounds_decode_unchanged() {
   let cached = cache.by_id(2).expect("cached region");
   let bucket = cached.bucket.as_ref().expect("bucket updated");
   assert_eq!(bucket.version, 7);
-  assert_eq!(bucket.key_li, vec![b"a".to_vec(), b"m".to_vec(), b"z".to_vec()]);
+  assert_eq!(
+    bucket.key_li,
+    vec![b"a".to_vec(), b"m".to_vec(), b"z".to_vec()]
+  );
 
   let pd_bucket = metapb::Buckets {
     region_id: 1,

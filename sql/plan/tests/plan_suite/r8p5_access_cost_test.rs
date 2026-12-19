@@ -103,18 +103,42 @@ fn r8p5_distribution_and_index_id_swaps_keep_the_same_bound_sources() {
   // fixed weight or calls index numbering a cost.
   assert_eq!(bound_summary(first.bound), bound_summary(second.bound));
   assert_eq!(first.bound.key_read, BoundCount::Unknown);
-  assert!(first.bound.key_read_source.contains(BoundSource::EQUALITY_KEY_PREFIX));
-  assert!(!first.bound.key_read_source.contains(BoundSource::UNIQUE_CONSTRAINT));
+  assert!(
+    first
+      .bound
+      .key_read_source
+      .contains(BoundSource::EQUALITY_KEY_PREFIX)
+  );
+  assert!(
+    !first
+      .bound
+      .key_read_source
+      .contains(BoundSource::UNIQUE_CONSTRAINT)
+  );
   assert_eq!(first.bound.row_fetch, BoundCount::Unknown);
   assert_eq!(first.bound.serial_rounds, 2);
   assert_eq!(first.bound.sort_rows, BoundCount::AtMost(0));
-  assert!(first.bound.sort_source.contains(BoundSource::NO_ORDER_REQUESTED));
-  assert!(first.bound.missing.contains(MissingInfo::COLUMN_DISTRIBUTION));
+  assert!(
+    first
+      .bound
+      .sort_source
+      .contains(BoundSource::NO_ORDER_REQUESTED)
+  );
+  assert!(
+    first
+      .bound
+      .missing
+      .contains(MissingInfo::COLUMN_DISTRIBUTION)
+  );
 
   let enumerated = index_choice_li_with_limit(&forward.meta, &probe, None);
   assert_eq!(enumerated.len(), 2);
   assert_eq!(enumerated[0].bound, enumerated[1].bound);
-  assert!(enumerated.iter().all(|choice| choice.bound.key_read == BoundCount::Unknown));
+  assert!(
+    enumerated
+      .iter()
+      .all(|choice| choice.bound.key_read == BoundCount::Unknown)
+  );
 }
 
 #[test]
@@ -133,9 +157,19 @@ fn r8p5_unique_point_and_nullable_ranges_have_distinct_bounds() {
   };
   let point = select_index(&snapshot.meta, &eq_probe).expect("point choice");
   assert_eq!(point.bound.key_read, BoundCount::AtMost(1));
-  assert!(point.bound.key_read_source.contains(BoundSource::UNIQUE_CONSTRAINT));
+  assert!(
+    point
+      .bound
+      .key_read_source
+      .contains(BoundSource::UNIQUE_CONSTRAINT)
+  );
   assert_eq!(point.bound.row_fetch, BoundCount::AtMost(1));
-  assert!(point.bound.row_fetch_source.contains(BoundSource::UNIQUE_CONSTRAINT));
+  assert!(
+    point
+      .bound
+      .row_fetch_source
+      .contains(BoundSource::UNIQUE_CONSTRAINT)
+  );
   assert_eq!(point.bound.serial_rounds, 2);
 
   // A unique index on a nullable column can hold repeated NULLs. The range
@@ -148,8 +182,18 @@ fn r8p5_unique_point_and_nullable_ranges_have_distinct_bounds() {
   };
   let range_choice = select_index(&snapshot.meta, &range_probe).expect("range choice");
   assert_eq!(range_choice.bound.key_read, BoundCount::Unknown);
-  assert!(!range_choice.bound.key_read_source.contains(BoundSource::UNIQUE_CONSTRAINT));
-  assert!(range_choice.bound.missing.contains(MissingInfo::COLUMN_DISTRIBUTION));
+  assert!(
+    !range_choice
+      .bound
+      .key_read_source
+      .contains(BoundSource::UNIQUE_CONSTRAINT)
+  );
+  assert!(
+    range_choice
+      .bound
+      .missing
+      .contains(MissingInfo::COLUMN_DISTRIBUTION)
+  );
 }
 
 #[test]
@@ -170,18 +214,38 @@ fn r8p5_covering_and_limit_bounds_report_their_sources() {
   let covering = select_index(&snapshot.meta, &ordered_probe).expect("covering choice");
   assert!(covering.covering);
   assert_eq!(covering.bound.row_fetch, BoundCount::AtMost(0));
-  assert!(covering.bound.row_fetch_source.contains(BoundSource::COVERING_INDEX));
+  assert!(
+    covering
+      .bound
+      .row_fetch_source
+      .contains(BoundSource::COVERING_INDEX)
+  );
   assert_eq!(covering.bound.sort_rows, BoundCount::AtMost(0));
-  assert!(covering.bound.sort_source.contains(BoundSource::ORDERED_PATH));
+  assert!(
+    covering
+      .bound
+      .sort_source
+      .contains(BoundSource::ORDERED_PATH)
+  );
   assert_eq!(covering.bound.serial_rounds, 1);
 
   // Exact equality span, covering projection and resolved LIMIT cap the key
   // read even without column distribution evidence.
-  let limited = select_scan_access_with_limit(&snapshot.meta, &ordered_probe, Some(5))
-    .expect("limited choice");
+  let limited =
+    select_scan_access_with_limit(&snapshot.meta, &ordered_probe, Some(5)).expect("limited choice");
   assert_eq!(limited.bound.key_read, BoundCount::AtMost(5));
-  assert!(limited.bound.key_read_source.contains(BoundSource::LIMIT_CAP));
-  assert!(limited.bound.key_read_source.contains(BoundSource::EQUALITY_KEY_PREFIX));
+  assert!(
+    limited
+      .bound
+      .key_read_source
+      .contains(BoundSource::LIMIT_CAP)
+  );
+  assert!(
+    limited
+      .bound
+      .key_read_source
+      .contains(BoundSource::EQUALITY_KEY_PREFIX)
+  );
   assert_eq!(limited.bound.row_fetch, BoundCount::AtMost(0));
 
   // An unmatched sort blocks limit pushdown and leaves sort memory unbounded.
@@ -192,12 +256,22 @@ fn r8p5_covering_and_limit_bounds_report_their_sources() {
     order_col_li: &wrong_order,
     ..IndexProbe::default()
   };
-  let unordered = select_scan_access_with_limit(&snapshot.meta, &sorted_probe, Some(5))
-    .expect("sorted choice");
+  let unordered =
+    select_scan_access_with_limit(&snapshot.meta, &sorted_probe, Some(5)).expect("sorted choice");
   assert_eq!(unordered.bound.key_read, BoundCount::Unknown);
-  assert!(!unordered.bound.key_read_source.contains(BoundSource::LIMIT_CAP));
+  assert!(
+    !unordered
+      .bound
+      .key_read_source
+      .contains(BoundSource::LIMIT_CAP)
+  );
   assert_eq!(unordered.bound.sort_rows, BoundCount::Unknown);
-  assert!(unordered.bound.missing.contains(MissingInfo::SORT_INPUT_CARDINALITY));
+  assert!(
+    unordered
+      .bound
+      .missing
+      .contains(MissingInfo::SORT_INPUT_CARDINALITY)
+  );
 }
 
 #[test]
@@ -218,9 +292,17 @@ fn r8p5_primary_key_and_secondary_candidates_share_one_rule() {
   let pk = select_scan_access(&snapshot.meta, &pk_probe).expect("pk choice");
   assert_eq!(pk.source, AccessSource::PrimaryKey);
   assert_eq!(pk.bound.key_read, BoundCount::AtMost(1));
-  assert!(pk.bound.key_read_source.contains(BoundSource::UNIQUE_CONSTRAINT));
+  assert!(
+    pk.bound
+      .key_read_source
+      .contains(BoundSource::UNIQUE_CONSTRAINT)
+  );
   assert_eq!(pk.bound.row_fetch, BoundCount::AtMost(0));
-  assert!(pk.bound.row_fetch_source.contains(BoundSource::PRIMARY_KEY_PATH));
+  assert!(
+    pk.bound
+      .row_fetch_source
+      .contains(BoundSource::PRIMARY_KEY_PATH)
+  );
   assert_eq!(pk.bound.serial_rounds, 1);
 
   // A predicate on a non-key column narrows the index range enough to beat the
@@ -238,7 +320,12 @@ fn r8p5_primary_key_and_secondary_candidates_share_one_rule() {
   assert_eq!(index.index_id, IndexId::new(402));
   assert_eq!(chosen.bound.key_read, BoundCount::Unknown);
   assert_eq!(chosen.bound.serial_rounds, 2);
-  assert!(chosen.bound.missing.contains(MissingInfo::COLUMN_DISTRIBUTION));
+  assert!(
+    chosen
+      .bound
+      .missing
+      .contains(MissingInfo::COLUMN_DISTRIBUTION)
+  );
 }
 
 #[test]
@@ -269,7 +356,12 @@ fn r8p5_enumerated_paths_record_keys_fetches_rounds_and_sort_memory() {
   assert_eq!(unique_row.bound.key_read, BoundCount::AtMost(1));
   assert_eq!(unique_row.bound.row_fetch, BoundCount::AtMost(1));
   assert_eq!(unique_row.bound.serial_rounds, 2);
-  assert!(unique_row.bound.key_read_source.contains(BoundSource::UNIQUE_CONSTRAINT));
+  assert!(
+    unique_row
+      .bound
+      .key_read_source
+      .contains(BoundSource::UNIQUE_CONSTRAINT)
+  );
 
   let covering_row = enumerated
     .iter()
@@ -279,13 +371,28 @@ fn r8p5_enumerated_paths_record_keys_fetches_rounds_and_sort_memory() {
   assert_eq!(covering_row.bound.row_fetch, BoundCount::AtMost(0));
   assert_eq!(covering_row.bound.serial_rounds, 1);
   assert_eq!(covering_row.bound.sort_rows, BoundCount::AtMost(0));
-  assert!(covering_row.bound.key_read_source.contains(BoundSource::LIMIT_CAP));
-  assert!(covering_row.bound.row_fetch_source.contains(BoundSource::COVERING_INDEX));
+  assert!(
+    covering_row
+      .bound
+      .key_read_source
+      .contains(BoundSource::LIMIT_CAP)
+  );
+  assert!(
+    covering_row
+      .bound
+      .row_fetch_source
+      .contains(BoundSource::COVERING_INDEX)
+  );
 
   let ordered_row = enumerated
     .iter()
     .find(|choice| choice.index.index_id == IndexId::new(503))
     .expect("ordered candidate");
   assert_eq!(ordered_row.bound, covering_row.bound);
-  assert!(ordered_row.bound.sort_source.contains(BoundSource::ORDERED_PATH));
+  assert!(
+    ordered_row
+      .bound
+      .sort_source
+      .contains(BoundSource::ORDERED_PATH)
+  );
 }

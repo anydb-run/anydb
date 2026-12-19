@@ -16,9 +16,7 @@ mod write;
 use anydb_base::KeyRange;
 use anydb_fts_core::TsConfig;
 pub use query::EvalOp;
-pub use write::{
-  CompactReport, DELTA_COMPACT_CNT, DELTA_GEN_BITS, generation_of,
-};
+pub use write::{CompactReport, DELTA_COMPACT_CNT, DELTA_GEN_BITS, generation_of};
 
 use crate::error::Result;
 pub use crate::{

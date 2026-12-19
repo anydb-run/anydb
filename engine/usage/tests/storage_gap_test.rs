@@ -10,9 +10,9 @@ use anydb_usage::{
   StorageObject, StoragePeriod, StorageState, StorageTransition, StorageUsage, TiKvUsageStore,
   UsageOwner, UsageStore, UsageTarget, channel_pair, table_range,
 };
+use clock_client::{ClockClient, clock_hour};
 use hio::MockRuntime;
 use hio_sync::{AbortSource, AbortToken};
-use clock_client::{ClockClient, clock_hour};
 
 const GIB: u64 = 1_000_000_000;
 

@@ -25,9 +25,7 @@ use crate::{
     encode_doc, encode_vector,
   },
   error::{Error, Result},
-  key::{
-    CHUNK_BITS, CHUNK_MASK, DELTA_LIVE, GinKeySpace, ScanSpan, past_end, read_u64,
-  },
+  key::{CHUNK_BITS, CHUNK_MASK, DELTA_LIVE, GinKeySpace, ScanSpan, past_end, read_u64},
   store::{GinDocAlloc, GinStore, GinWriteKey, SCAN_PAGE, batch_get_page, check_budget, put_page},
 };
 
@@ -200,11 +198,7 @@ impl ShardedGin {
     };
     if !self.key.config().direct_int_doc_id {
       store
-        .delete_with_assertion(
-          &self.key.handle_key(handle),
-          Assertion::Exist,
-          budget,
-        )
+        .delete_with_assertion(&self.key.handle_key(handle), Assertion::Exist, budget)
         .await?;
     }
     let mut write_li = Vec::new();

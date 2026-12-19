@@ -40,8 +40,8 @@ pub(super) use support::{copr_wire_range_li, decode_region_bound, empty_copr_bat
 use self::{retry::verify_primary_with, route::ReadRoute};
 use crate::{
   backend::{
-    CheckTxnStatusResp, CoprReq, DestroyReq, GetReq, KeyLi, KeyPage, KvClient, KvIdentity,
-    PairLi, Route, ScanLockReq, ScanLockResp, ScanReq, ValueLi, boxed_fut,
+    CheckTxnStatusResp, CoprReq, DestroyReq, GetReq, KeyLi, KeyPage, KvClient, KvIdentity, PairLi,
+    Route, ScanLockReq, ScanLockResp, ScanReq, ValueLi, boxed_fut,
   },
   cdc::GrpcCdcSource,
   copr::CoprBatch,

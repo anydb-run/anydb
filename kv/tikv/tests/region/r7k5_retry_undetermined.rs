@@ -533,24 +533,23 @@ fn undetermined_reply_with_uncommitted_probe_is_never_conflict() -> TestResult {
     reset_cache(&client);
 
     let mutation_li = Rc::new(vec![MutationEntry::put(&key, b"v")]);
-    let prewrite_req = ||
-      PrewriteReq {
-        mutation_li: Rc::clone(&mutation_li),
-        primary: key.clone(),
-        secondary_li: Vec::new(),
-        start_ts: 900,
-        lock_ttl: 3_000,
-        txn_size: 1,
-        min_commit_ts: 0,
-        try_one_pc: true,
-        use_async_commit: false,
-        max_commit_ts: 0,
-        for_update_ts: 0,
-        txn_source: 0,
-        budget: TimeoutBudget::empty(),
-        now: Instant::now(),
-        request_source: None,
-      };
+    let prewrite_req = || PrewriteReq {
+      mutation_li: Rc::clone(&mutation_li),
+      primary: key.clone(),
+      secondary_li: Vec::new(),
+      start_ts: 900,
+      lock_ttl: 3_000,
+      txn_size: 1,
+      min_commit_ts: 0,
+      try_one_pc: true,
+      use_async_commit: false,
+      max_commit_ts: 0,
+      for_update_ts: 0,
+      txn_source: 0,
+      budget: TimeoutBudget::empty(),
+      now: Instant::now(),
+      request_source: None,
+    };
     let commit_req = || CommitReq {
       key_li: vec![key.clone()],
       start_ts: 900,

@@ -6,6 +6,8 @@
 //! second-page timeouts must fail explicitly instead of returning partial rows
 //! as a complete result.
 
+use anydb_kv::PdClient;
+use hio::{Runtime, tcp::listen};
 #[path = "support/batch_h2.rs"]
 pub mod batch_h2;
 pub mod support;
@@ -37,9 +39,7 @@ use anydb_kv_proto::{
   tikvpb::{BatchReq, BatchResp, batch_req, batch_resp},
 };
 use batch_h2::{MockBatchStore, ok_batch_resp, spawn_batch_store};
-use hio::{
-  Either, IoResult, JoinHandle, chan::oneshot, select, time::sleep, try_spawn_local,
-};
+use hio::{Either, IoResult, JoinHandle, chan::oneshot, select, time::sleep, try_spawn_local};
 use hipstr::LocalHipStr;
 use prost::Message;
 use support::{H2Server, bootstrap_channel, encode, ok_header, send_unary};
@@ -79,7 +79,7 @@ impl RoutePd {
 }
 
 async fn spawn_route_pd(store_addr: String, handler: PdHandler) -> Result<RoutePd, Box<dyn Error>> {
-  let listener = hio::tcp::listen((Ipv4Addr::LOCALHOST, 0))?;
+  let listener = listen((Ipv4Addr::LOCALHOST, 0))?;
   let sock_addr = listener.local_addr()?;
   let (stop_tx, stop_rx) = oneshot::channel::<()>();
   let task = try_spawn_local(async move {
@@ -150,7 +150,7 @@ async fn spawn_route_pd(store_addr: String, handler: PdHandler) -> Result<RouteP
   })
   .map_err(|_| "spawn route pd failed")?;
   let channel = GrpcChannel::connect("127.0.0.1", sock_addr.port(), H2Cfg::default()).await?;
-  let pd = anydb_kv::PdClient::with_channel(channel, 9, sock_addr.to_string());
+  let pd = PdClient::with_channel(channel, 9, sock_addr.to_string());
   let (boot_ch, boot_stop, boot_task) = bootstrap_channel().await?;
   let transport = TiKvTransport::from_pd(Rc::new(pd), Rc::new(boot_ch), None);
   Ok(RoutePd {
@@ -179,7 +179,7 @@ impl CoprStore {
 }
 
 async fn spawn_copr_store() -> Result<CoprStore, Box<dyn Error>> {
-  let listener = hio::tcp::listen((Ipv4Addr::LOCALHOST, 0))?;
+  let listener = listen((Ipv4Addr::LOCALHOST, 0))?;
   let addr = listener.local_addr()?.to_string();
   let range_li: Rc<RefCell<Vec<(Vec<u8>, Vec<u8>)>>> = Rc::new(RefCell::new(Vec::new()));
   let srv_range = Rc::clone(&range_li);
@@ -349,10 +349,7 @@ fn scan_batch_resp(req: &BatchReq, pair_li: Vec<kvrpcpb::KvPair>) -> BatchResp {
   }
 }
 
-fn scan_rows(
-  dataset: &[(Vec<u8>, Vec<u8>)],
-  scan: &kvrpcpb::ScanRequest,
-) -> Vec<kvrpcpb::KvPair> {
+fn scan_rows(dataset: &[(Vec<u8>, Vec<u8>)], scan: &kvrpcpb::ScanRequest) -> Vec<kvrpcpb::KvPair> {
   let mut rows: Vec<(Vec<u8>, Vec<u8>)> = dataset
     .iter()
     .filter(|(key, _)| {
@@ -454,12 +451,10 @@ fn copr_req(
 
 #[test]
 fn r8k1_reverse_single_region_crossing_keyspace_matches_forward_and_warms() -> TestResult {
-  let rt = hio::Runtime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let codec = test_codec(21);
-    let keys: Vec<&[u8]> = vec![
-      b"a", b"b", b"c", b"d", b"e", b"f", b"g", b"h", b"i", b"j",
-    ];
+    let keys: Vec<&[u8]> = vec![b"a", b"b", b"c", b"d", b"e", b"f", b"g", b"h", b"i", b"j"];
     let dataset = Rc::new(dataset(&codec, &keys));
     let scan_log = Rc::new(RefCell::new(Vec::new()));
     let store = spawn_scan_store(Rc::clone(&dataset), Rc::clone(&scan_log))?;
@@ -489,8 +484,18 @@ fn r8k1_reverse_single_region_crossing_keyspace_matches_forward_and_warms() -> T
     let cold = client
       .scan_reverse(scan_req(&[], &[], 100, TimeoutBudget::empty()))
       .await?;
-    assert_eq!(logical_rows(&cold), expected_logical(&keys).into_iter().rev().collect::<Vec<_>>());
-    assert_eq!(region_calls.get(), 1, "one GetRegion resolves the crossing region");
+    assert_eq!(
+      logical_rows(&cold),
+      expected_logical(&keys)
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+    );
+    assert_eq!(
+      region_calls.get(),
+      1,
+      "one GetRegion resolves the crossing region"
+    );
     {
       let log = scan_log.borrow();
       assert_eq!(log.len(), 1);
@@ -511,7 +516,10 @@ fn r8k1_reverse_single_region_crossing_keyspace_matches_forward_and_warms() -> T
       .scan(scan_req(&[], &[], 100, TimeoutBudget::empty()))
       .await?;
     assert_eq!(logical_rows(&forward), expected_logical(&keys));
-    assert_eq!(logical_rows(&cold), logical_rows(&forward).into_iter().rev().collect::<Vec<_>>());
+    assert_eq!(
+      logical_rows(&cold),
+      logical_rows(&forward).into_iter().rev().collect::<Vec<_>>()
+    );
 
     store.shutdown().await;
     pd.shutdown().await;
@@ -521,7 +529,7 @@ fn r8k1_reverse_single_region_crossing_keyspace_matches_forward_and_warms() -> T
 
 #[test]
 fn r8k1_reverse_boundary_aligned_keyspace_end_and_upper_strictly_decreases() -> TestResult {
-  let rt = hio::Runtime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let codec = test_codec(22);
     let keys: Vec<&[u8]> = vec![b"m", b"n", b"o", b"p", b"q"];
@@ -556,11 +564,19 @@ fn r8k1_reverse_boundary_aligned_keyspace_end_and_upper_strictly_decreases() -> 
             let reply = if req.region_key == end_key {
               let seq = pd_end_calls.get() + 1;
               pd_end_calls.set(seq);
-              if seq == 1 { Some(r3.clone()) } else { Some(r2.clone()) }
+              if seq == 1 {
+                Some(r3.clone())
+              } else {
+                Some(r2.clone())
+              }
             } else if req.region_key == mid_key {
               let seq = pd_mid_calls.get() + 1;
               pd_mid_calls.set(seq);
-              if seq == 1 { Some(r2.clone()) } else { Some(r1.clone()) }
+              if seq == 1 {
+                Some(r2.clone())
+              } else {
+                Some(r1.clone())
+              }
             } else {
               None
             };
@@ -585,15 +601,25 @@ fn r8k1_reverse_boundary_aligned_keyspace_end_and_upper_strictly_decreases() -> 
     let reverse_rows = logical_rows(&reverse);
     assert_eq!(
       reverse_rows,
-      expected_logical(&keys).into_iter().rev().collect::<Vec<_>>()
+      expected_logical(&keys)
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
     );
-    assert_eq!(region_calls.get(), 4, "two boundaries each need GetRegion + GetPrevRegion");
+    assert_eq!(
+      region_calls.get(),
+      4,
+      "two boundaries each need GetRegion + GetPrevRegion"
+    );
     {
       let log = scan_log.borrow();
       assert_eq!(log.len(), 2, "one scan RPC per crossed region");
       assert_eq!(log[0].0, end);
       assert_eq!(log[1].0, mid);
-      assert!(log[1].0 < log[0].0, "each region step must strictly lower upper");
+      assert!(
+        log[1].0 < log[0].0,
+        "each region step must strictly lower upper"
+      );
     }
 
     let log_before = scan_log.borrow().len();
@@ -627,7 +653,7 @@ fn r8k1_reverse_boundary_aligned_keyspace_end_and_upper_strictly_decreases() -> 
 
 #[test]
 fn r8k1_reverse_gap_fails_instead_of_returning_partial_tail() -> TestResult {
-  let rt = hio::Runtime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let codec = test_codec(23);
     let keys: Vec<&[u8]> = vec![b"a", b"b", b"c", b"d", b"e", b"m", b"n", b"o", b"p", b"q"];
@@ -682,8 +708,16 @@ fn r8k1_reverse_gap_fails_instead_of_returning_partial_tail() -> TestResult {
       matches!(err, KvError::RegionError(_)),
       "unexpected gap error: {err:?}"
     );
-    assert_eq!(region_calls.get(), 7, "1 covering lookup + 3 retries of 2 boundary calls");
-    assert_eq!(scan_log.borrow().len(), 1, "tail region was read before the gap");
+    assert_eq!(
+      region_calls.get(),
+      7,
+      "1 covering lookup + 3 retries of 2 boundary calls"
+    );
+    assert_eq!(
+      scan_log.borrow().len(),
+      1,
+      "tail region was read before the gap"
+    );
 
     store.shutdown().await;
     pd.shutdown().await;
@@ -693,7 +727,7 @@ fn r8k1_reverse_gap_fails_instead_of_returning_partial_tail() -> TestResult {
 
 #[test]
 fn r8k1_reverse_second_region_timeout_fails_not_partial() -> TestResult {
-  let rt = hio::Runtime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let codec = test_codec(24);
     let keys: Vec<&[u8]> = vec![b"a", b"m", b"n"];
@@ -745,7 +779,11 @@ fn r8k1_reverse_second_region_timeout_fails_not_partial() -> TestResult {
       matches!(err, KvError::Timeout(TimeoutKind::Statement)),
       "unexpected timeout error: {err:?}"
     );
-    assert_eq!(scan_log.borrow().len(), 1, "tail region read before timeout");
+    assert_eq!(
+      scan_log.borrow().len(),
+      1,
+      "tail region read before timeout"
+    );
 
     store.shutdown().await;
     pd.shutdown().await;
@@ -755,7 +793,7 @@ fn r8k1_reverse_second_region_timeout_fails_not_partial() -> TestResult {
 
 #[test]
 fn r8k1_reverse_split_recovery_replays_unread_segment() -> TestResult {
-  let rt = hio::Runtime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let codec = test_codec(25);
     let keys: Vec<&[u8]> = vec![b"a", b"b", b"c", b"d", b"m", b"n", b"o", b"p"];
@@ -829,9 +867,16 @@ fn r8k1_reverse_split_recovery_replays_unread_segment() -> TestResult {
       .await?;
     assert_eq!(
       logical_rows(&reverse),
-      expected_logical(&keys).into_iter().rev().collect::<Vec<_>>()
+      expected_logical(&keys)
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
     );
-    assert_eq!(region_calls.get(), 0, "EpochNotMatch recovery is inline and reuses the budget");
+    assert_eq!(
+      region_calls.get(),
+      0,
+      "EpochNotMatch recovery is inline and reuses the budget"
+    );
 
     store.shutdown().await;
     pd.shutdown().await;
@@ -841,7 +886,7 @@ fn r8k1_reverse_split_recovery_replays_unread_segment() -> TestResult {
 
 #[test]
 fn r8k1_desc_copr_task_gap_fails_not_partial() -> TestResult {
-  let rt = hio::Runtime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let codec = test_codec(26);
     let mid = codec.pack_key(b"m");
@@ -884,7 +929,11 @@ fn r8k1_desc_copr_task_gap_fails_not_partial() -> TestResult {
       matches!(err, KvError::RegionError(_)),
       "unexpected copr gap error: {err:?}"
     );
-    assert_eq!(store.range_li.borrow().len(), 1, "only the tail region was dispatched");
+    assert_eq!(
+      store.range_li.borrow().len(),
+      1,
+      "only the tail region was dispatched"
+    );
     let range = store.range_li.borrow()[0].clone();
     assert_eq!(range.0, mid);
     assert_eq!(range.1, end);
@@ -897,7 +946,7 @@ fn r8k1_desc_copr_task_gap_fails_not_partial() -> TestResult {
 
 #[test]
 fn r8k1_desc_copr_single_page_second_page_timeout_fails() -> TestResult {
-  let rt = hio::Runtime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let codec = test_codec(27);
     let mid = codec.pack_key(b"m");
@@ -937,7 +986,9 @@ fn r8k1_desc_copr_single_page_second_page_timeout_fails() -> TestResult {
     let first = client
       .coprocessor(copr_req(&codec, &[], &[], true, TimeoutBudget::empty()))
       .await?;
-    let next = first.next_range.expect("first page must report the unread remainder");
+    let next = first
+      .next_range
+      .expect("first page must report the unread remainder");
     assert_eq!(next.start, mid);
     assert_eq!(next.end, end);
 

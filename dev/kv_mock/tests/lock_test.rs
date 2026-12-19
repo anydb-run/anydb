@@ -91,12 +91,7 @@ fn async_commit_secondary_resolves_through_check_secondary_lock() -> TestResult 
       .lock(&[primary.clone(), secondary.clone()], false)
       .await?;
     let start_ts = owner.start_ts();
-    cluster.mark_async_commit(
-      start_ts,
-      vec![codec.pack_key(&secondary)],
-      start_ts + 7,
-      2,
-    );
+    cluster.mark_async_commit(start_ts, vec![codec.pack_key(&secondary)], start_ts + 7, 2);
     let Some(locked) = cluster.txn_lock_li(start_ts).into_iter().next() else {
       return Err(KvError::RegionError("missing lock"));
     };
@@ -198,12 +193,7 @@ fn active_async_commit_lock_is_never_probed_or_rolled_back() -> TestResult {
       .lock(&[primary.clone(), secondary.clone()], false)
       .await?;
     let start_ts = owner.start_ts();
-    cluster.mark_async_commit(
-      start_ts,
-      vec![codec.pack_key(&secondary)],
-      start_ts + 7,
-      2,
-    );
+    cluster.mark_async_commit(start_ts, vec![codec.pack_key(&secondary)], start_ts + 7, 2);
     let Some(locked) = cluster.txn_lock_li(start_ts).into_iter().next() else {
       return Err(KvError::RegionError("missing lock"));
     };

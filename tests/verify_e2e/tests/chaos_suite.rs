@@ -260,12 +260,7 @@ async fn resolve_async_secondary(
     .lock(&[primary.clone(), secondary.clone()], false)
     .await?;
   let start_ts = owner.start_ts();
-  cluster.mark_async_commit(
-    start_ts,
-    vec![codec.pack_key(&secondary)],
-    start_ts + 7,
-    2,
-  );
+  cluster.mark_async_commit(start_ts, vec![codec.pack_key(&secondary)], start_ts + 7, 2);
   let Some(locked) = cluster.txn_lock_li(start_ts).into_iter().next() else {
     return Err(message("missing async lock"));
   };

@@ -408,23 +408,13 @@ fn each_database_advances_its_own_sequence_without_scan() -> TestResult {
     let budget = TimeoutBudget::empty();
 
     let ts1 = backend.tso().await?;
-    let first = schema_publish_li(publish_req(
-      ORG_A,
-      DB_A,
-      ts1,
-      SchemaVerState::decode(None)?,
-    ))?;
+    let first = schema_publish_li(publish_req(ORG_A, DB_A, ts1, SchemaVerState::decode(None)?))?;
     assert_eq!(first.version, 1);
     commit_publish(&backend, ts1, &first, &schema_ver_key(ORG_A, DB_A), budget).await?;
 
     // Org B starts at 1 on its own row instead of advancing org A's sequence.
     let ts2 = backend.tso().await?;
-    let second = schema_publish_li(publish_req(
-      ORG_B,
-      DB_B,
-      ts2,
-      SchemaVerState::decode(None)?,
-    ))?;
+    let second = schema_publish_li(publish_req(ORG_B, DB_B, ts2, SchemaVerState::decode(None)?))?;
     assert_eq!(second.version, 1);
     commit_publish(&backend, ts2, &second, &schema_ver_key(ORG_B, DB_B), budget).await?;
 

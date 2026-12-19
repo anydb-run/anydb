@@ -1,4 +1,6 @@
 //! r9k11a index scan upper bound and range clamping.
+use std::error::Error;
+
 use anydb_base::{ColId, IndexId, OwnedDatum};
 use anydb_catalog::{FIRST_USER_OID, IndexMeta};
 use anydb_index::Handle;
@@ -18,11 +20,7 @@ fn row(id: i64, name: &str) -> Vec<(ColId, OwnedDatum)> {
   ]
 }
 
-fn idx_bound(
-  store: &TableStore,
-  index: &IndexMeta,
-  name: &str,
-) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+fn idx_bound(store: &TableStore, index: &IndexMeta, name: &str) -> Result<Vec<u8>, Box<dyn Error>> {
   let mut key = store.index_range(index)?.to_kv_bounds().0;
   encode_key(&KeyDatum::Bytea(name.as_bytes().into()), &mut key)?;
   Ok(key)
@@ -55,52 +53,39 @@ fn r9k11a_scan_index_honors_bounds_forward_reverse_and_empty() -> TestResult {
 
     let mut reader = begin(&cluster, SqlTxnCfg::new()).await?;
     let forward = store
-      .scan_index(
-        &mut reader,
-        index,
-        (Some(&lo), Some(&hi)),
-        10,
-        false,
-      )
+      .scan_index(&mut reader, index, (Some(&lo), Some(&hi)), 10, false)
       .await?;
     assert_eq!(forward.len(), 2);
     assert!(forward[0].0 < forward[1].0);
-    assert!(forward.iter().all(|(key, _)| key.as_slice() >= lo.as_slice()));
-    assert!(forward.iter().all(|(key, _)| key.as_slice() < hi.as_slice()));
+    assert!(
+      forward
+        .iter()
+        .all(|(key, _)| key.as_slice() >= lo.as_slice())
+    );
+    assert!(
+      forward
+        .iter()
+        .all(|(key, _)| key.as_slice() < hi.as_slice())
+    );
 
     let reverse = store
-      .scan_index(
-        &mut reader,
-        index,
-        (Some(&lo), Some(&hi)),
-        10,
-        true,
-      )
+      .scan_index(&mut reader, index, (Some(&lo), Some(&hi)), 10, true)
       .await?;
     let forward_key_li: Vec<&[u8]> = forward.iter().map(|(key, _)| key.as_slice()).collect();
     let reverse_key_li: Vec<&[u8]> = reverse.iter().map(|(key, _)| key.as_slice()).collect();
-    assert_eq!(reverse_key_li, forward_key_li.into_iter().rev().collect::<Vec<_>>());
+    assert_eq!(
+      reverse_key_li,
+      forward_key_li.into_iter().rev().collect::<Vec<_>>()
+    );
 
     // Empty caller ranges short-circuit in both scan directions.
     for reverse in [false, true] {
       let empty = store
-        .scan_index(
-          &mut reader,
-          index,
-          (Some(&hi), Some(&lo)),
-          10,
-          reverse,
-        )
+        .scan_index(&mut reader, index, (Some(&hi), Some(&lo)), 10, reverse)
         .await?;
       assert!(empty.is_empty());
       let touching = store
-        .scan_index(
-          &mut reader,
-          index,
-          (Some(&mid), Some(&mid)),
-          10,
-          reverse,
-        )
+        .scan_index(&mut reader, index, (Some(&mid), Some(&mid)), 10, reverse)
         .await?;
       assert!(touching.is_empty());
     }
@@ -118,7 +103,11 @@ fn r9k11a_scan_index_honors_bounds_forward_reverse_and_empty() -> TestResult {
       )
       .await?;
     assert_eq!(clamped.len(), 3);
-    assert!(clamped.iter().all(|(key, _)| key.as_slice() < index_stop.as_slice()));
+    assert!(
+      clamped
+        .iter()
+        .all(|(key, _)| key.as_slice() < index_stop.as_slice())
+    );
 
     reader.rollback().await?;
     Ok(())

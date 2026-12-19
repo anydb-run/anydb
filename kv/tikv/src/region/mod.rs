@@ -18,12 +18,11 @@ use ihash::{HashMap, HashMapExt};
 
 mod recover;
 
-pub use recover::{RegionRecovery, recover_region_error};
 pub(crate) use recover::decode_region_bound;
 use recover::epoch_older;
+pub use recover::{RegionRecovery, recover_region_error};
 
-use crate::error::KvResult;
-use crate::txn::ReadMode;
+use crate::{error::KvResult, txn::ReadMode};
 
 /// Key/value pairs of one bucket split.
 type PairLi = Vec<(Vec<u8>, Vec<u8>)>;

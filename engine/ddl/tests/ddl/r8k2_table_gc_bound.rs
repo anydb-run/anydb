@@ -237,7 +237,7 @@ fn r8k2_tampered_gc_bounds_fail_before_any_destroy_request() -> TestResult {
     let (start, end) = table_range(1279);
     let truncated = strinc(&start).ok_or("trailing 0xFF has no strinc")?;
     assert!(validate_range(&start, &truncated, 1024).is_err());
-    assert!(validate_range(&start, &[b'u'], 1024).is_err());
+    assert!(validate_range(&start, b"u", 1024).is_err());
     let coordinator = GcCoordinator::new(&codec, 0);
     let safe = advance_gc(&cluster, &coordinator, ts, &abort_token()).await?;
     let range_li = [(start, end), (table_range(1278).0, truncated)];

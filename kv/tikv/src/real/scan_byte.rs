@@ -134,11 +134,10 @@ impl TiKvClient {
       return self.scan_mode::<PairProj>(&req, req.mode).await;
     }
     let mode = req.mode;
-    let (pair_li, _) =
-      scan_byte_chunked::<PairProj, _, _>(req, byte_max, |sub| async move {
-        self.scan_mode::<PairProj>(&sub, mode).await
-      })
-      .await?;
+    let (pair_li, _) = scan_byte_chunked::<PairProj, _, _>(req, byte_max, |sub| async move {
+      self.scan_mode::<PairProj>(&sub, mode).await
+    })
+    .await?;
     Ok(pair_li)
   }
 
@@ -149,16 +148,14 @@ impl TiKvClient {
     }
     if byte_max == 0 {
       let key_li = self.scan_mode::<KeyProj>(&req, req.mode).await?;
-      let has_more =
-        u32::try_from(key_li.len()).unwrap_or(u32::MAX) >= req.limit && req.limit > 0;
+      let has_more = u32::try_from(key_li.len()).unwrap_or(u32::MAX) >= req.limit && req.limit > 0;
       return Ok(KeyPage { key_li, has_more });
     }
     let mode = req.mode;
-    let (key_li, has_more) =
-      scan_byte_chunked::<KeyProj, _, _>(req, byte_max, |sub| async move {
-        self.scan_mode::<KeyProj>(&sub, mode).await
-      })
-      .await?;
+    let (key_li, has_more) = scan_byte_chunked::<KeyProj, _, _>(req, byte_max, |sub| async move {
+      self.scan_mode::<KeyProj>(&sub, mode).await
+    })
+    .await?;
     Ok(KeyPage { key_li, has_more })
   }
 }
@@ -172,7 +169,7 @@ mod test {
   use hio::MockRuntime;
   use hipstr::LocalHipStr;
 
-  use super::{SCAN_BYTE_CHUNK_MAX, PairProj, scan_byte_chunked};
+  use super::{PairProj, SCAN_BYTE_CHUNK_MAX, scan_byte_chunked};
   use crate::{
     backend::{PairLi, ScanReq},
     error::KvResult,
@@ -198,26 +195,30 @@ mod test {
     let limit_li = Rc::new(RefCell::new(Vec::new()));
     let record = Rc::clone(&limit_li);
     let runtime = MockRuntime::new().expect("mock runtime");
-    let out = runtime.block_on(scan_byte_chunked::<PairProj, _, _>(req, byte_max, move |sub| {
-      record.borrow_mut().push(sub.limit);
-      let mut page = Vec::new();
-      for (key, value) in &pair_li {
-        if key.as_slice() < sub.begin.as_slice() {
-          continue;
+    let out = runtime.block_on(scan_byte_chunked::<PairProj, _, _>(
+      req,
+      byte_max,
+      move |sub| {
+        record.borrow_mut().push(sub.limit);
+        let mut page = Vec::new();
+        for (key, value) in &pair_li {
+          if key.as_slice() < sub.begin.as_slice() {
+            continue;
+          }
+          if !sub.end.is_empty() && key.as_slice() >= sub.end.as_slice() {
+            break;
+          }
+          page.push((key.clone(), value.clone()));
+          if page.len() >= sub.limit as usize {
+            break;
+          }
         }
-        if !sub.end.is_empty() && key.as_slice() >= sub.end.as_slice() {
-          break;
+        async move {
+          let result: KvResult<PairLi> = Ok(page);
+          result
         }
-        page.push((key.clone(), value.clone()));
-        if page.len() >= sub.limit as usize {
-          break;
-        }
-      }
-      async move {
-        let result: KvResult<PairLi> = Ok(page);
-        result
-      }
-    }));
+      },
+    ));
     let (out, _) = out.expect("scan result");
     let limit_li = limit_li.borrow().clone();
     (out, limit_li)

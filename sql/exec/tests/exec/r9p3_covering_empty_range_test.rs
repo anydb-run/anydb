@@ -11,13 +11,14 @@ use anydb_base::{
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta,
 };
-use anydb_exec::{
-  ExecContext, IndexLookUpExec, PhysExec, Result as ExecResult, ScanExec,
-};
+use anydb_exec::{ExecContext, IndexLookUpExec, PhysExec, Result as ExecResult, ScanExec};
 use anydb_index::{Handle, IndexSpec, Row};
 use anydb_kv::{CoprClient, CoprValue};
 use anydb_kv_mock::{CoprRow, MockCluster, MockTiKvClient};
-use anydb_plan::opt::index::{CoveringCheck, build_covering_scan_plan};
+use anydb_plan::{
+  ir::CoveringScanPlan,
+  opt::index::{CoveringCheck, build_covering_scan_plan},
+};
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
 use hio::{MockRuntime, sync::Mutex};
@@ -105,7 +106,7 @@ fn index_key(spec: &IndexSpec, k: i64) -> Result<Vec<u8>, Box<dyn error::Error>>
 fn covering_plan(
   meta: &TableMeta,
   proj: &[ColId],
-) -> Result<anydb_plan::ir::CoveringScanPlan, Box<dyn error::Error>> {
+) -> Result<CoveringScanPlan, Box<dyn error::Error>> {
   let idx = &meta.index_li[0];
   build_covering_scan_plan(&CoveringCheck {
     table: meta,

@@ -4,9 +4,7 @@ use std::{error, time::Instant};
 
 use anydb_base::TimeoutBudget;
 use anydb_copr::vector_literal;
-use anydb_kv::{
-  CoprBatch, CoprClient, CoprOpt, CoprRun, CoprValue, DagPlan, KvClient, KvError,
-};
+use anydb_kv::{CoprBatch, CoprClient, CoprOpt, CoprRun, CoprValue, DagPlan, KvClient, KvError};
 use anydb_kv_mock::{CoprRow, MockCluster, MockTiKvClient};
 use anydb_kv_proto::tipb::{self, ExprType};
 use hio::MockRuntime;
@@ -71,10 +69,7 @@ fn project(expr: tipb::Expr) -> Result<CoprValue, Box<dyn error::Error>> {
 #[test]
 fn r9k18c_mock_vector_literal_round_trips() -> TestResult {
   let expr = vector_literal(&[1.5_f32, -2.5_f32])?;
-  assert_eq!(
-    project(expr)?,
-    CoprValue::Vector(vec![1.5_f32, -2.5_f32])
-  );
+  assert_eq!(project(expr)?, CoprValue::Vector(vec![1.5_f32, -2.5_f32]));
   let mut array_expr = vector_literal(&[2.0_f32])?;
   array_expr.tp = ExprType::String as i32;
   if let Some(field) = array_expr.field_type.as_mut() {
@@ -105,11 +100,7 @@ fn r9k18c_mock_vector_literal_rejects_malformed_encodings() -> TestResult {
     if let Some(field) = array_expr.field_type.as_mut() {
       field.array = true;
     }
-    assert_eq!(
-      project(array_expr)?,
-      CoprValue::Null,
-      "array wire {bad:?}"
-    );
+    assert_eq!(project(array_expr)?, CoprValue::Null, "array wire {bad:?}");
   }
   Ok(())
 }

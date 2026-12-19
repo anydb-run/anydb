@@ -682,9 +682,7 @@ pub fn deferred_auto_id_col_li(
 /// Row slot of the leading primary-key column, or `None` without a primary key.
 pub fn primary_key_slot(table: &TableSnapshot) -> Option<u32> {
   let first = table.meta.pk_col_li().ok().flatten()?.first().copied()?;
-  let slot = table
-    .active_col_li()
-    .position(|col| col.col_id == first)?;
+  let slot = table.active_col_li().position(|col| col.col_id == first)?;
   u32::try_from(slot).ok()
 }
 

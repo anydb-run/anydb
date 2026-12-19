@@ -7,7 +7,8 @@
 use std::{
   cell::{Cell, RefCell},
   collections::VecDeque,
-  error, rc::Rc,
+  error,
+  rc::Rc,
   time::Instant,
 };
 
@@ -102,10 +103,7 @@ impl KvTxnRpc for FallbackBackend {
     unused()
   }
 
-  async fn check_secondary_lock(
-    &self,
-    _req: CheckSecondaryReq,
-  ) -> KvResult<CheckSecondaryResp> {
+  async fn check_secondary_lock(&self, _req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
     self
       .secondary_cnt
       .set(self.secondary_cnt.get().saturating_add(1));
@@ -339,7 +337,11 @@ fn r9k2_all_async_secondary_commits_at_max_ts() -> TestResult {
       .await?;
     assert_eq!(outcome, ResolveOutcome::Committed(SECONDARY_TS));
     let status_req_li = backend.status_req_li.borrow();
-    assert_eq!(status_req_li.len(), 1, "async commit needs one primary probe");
+    assert_eq!(
+      status_req_li.len(),
+      1,
+      "async commit needs one primary probe"
+    );
     assert!(!status_req_li[0].force_sync_commit);
     let resolve_req_li = backend.resolve_req_li.borrow();
     assert_eq!(resolve_req_li[0].commit_ts, SECONDARY_TS);

@@ -195,9 +195,7 @@ fn cast_may_overflow(plan: &PlanRef<'_>, arg: ExprId, to: SqlType) -> bool {
     // Every non-integer target except a total text rendering may raise:
     // numeric can exceed `MyDecimal`, date/time/uuid/etc. can fail to parse,
     // and structured targets validate their input.
-    (_, None) => {
-      !(is_text_type(to) && (int_domain(from).is_some() || is_text_type(from)))
-    }
+    (_, None) => !(is_text_type(to) && (int_domain(from).is_some() || is_text_type(from))),
   }
 }
 
@@ -275,9 +273,7 @@ pub(crate) fn expr_has_float(plan: &PlanRef<'_>, root: ExprId, hint: &SchemaHint
     // parameter of a float type can carry a runtime NaN. A derived expression
     // whose output is float (a cast, arithmetic, or function call) can also
     // produce `NaN` or infinity at run time.
-    let is_float_type = |ty: Option<SqlType>| {
-      matches!(ty, Some(SqlType::Float4 | SqlType::Float8))
-    };
+    let is_float_type = |ty: Option<SqlType>| matches!(ty, Some(SqlType::Float4 | SqlType::Float8));
     let float = match node {
       ExprNode::Column(slot) => {
         is_float_type(hint.column(*slot).map(|item| item.kind))

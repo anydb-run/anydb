@@ -367,7 +367,12 @@ fn backfill_adds_exact_entry_bytes_to_row_holder() -> TestResult {
       })
       .collect();
     indexed
-      .backfill_index_page(&mut txn, &spec, &projection, vec![(handle.clone(), value_li)])
+      .backfill_index_page(
+        &mut txn,
+        &spec,
+        &projection,
+        vec![(handle.clone(), value_li)],
+      )
       .await?;
     assert_eq!(
       txn.usage_pending(),

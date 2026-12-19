@@ -156,15 +156,28 @@ fn concurrent_non_direct_handle_update_clears_old_document() -> Result<(), TestE
         );
       }
     }
-    assert_eq!(search(&gin, &mut txn, &TsQuery::lexeme("alpha")).await?, Vec::<u64>::new());
-    assert_eq!(search(&gin, &mut txn, &TsQuery::lexeme("beta")).await?, [
-      first_doc
-    ]);
-    assert_eq!(search(&gin, &mut txn, &TsQuery::lexeme("gamma")).await?, Vec::<u64>::new());
     assert_eq!(
-      search(&gin, &mut txn, &TsQuery::lexeme("alpha")).await?.len()
-        + search(&gin, &mut txn, &TsQuery::lexeme("beta")).await?.len()
-        + search(&gin, &mut txn, &TsQuery::lexeme("gamma")).await?.len(),
+      search(&gin, &mut txn, &TsQuery::lexeme("alpha")).await?,
+      Vec::<u64>::new()
+    );
+    assert_eq!(
+      search(&gin, &mut txn, &TsQuery::lexeme("beta")).await?,
+      [first_doc]
+    );
+    assert_eq!(
+      search(&gin, &mut txn, &TsQuery::lexeme("gamma")).await?,
+      Vec::<u64>::new()
+    );
+    assert_eq!(
+      search(&gin, &mut txn, &TsQuery::lexeme("alpha"))
+        .await?
+        .len()
+        + search(&gin, &mut txn, &TsQuery::lexeme("beta"))
+          .await?
+          .len()
+        + search(&gin, &mut txn, &TsQuery::lexeme("gamma"))
+          .await?
+          .len(),
       1,
       "only the surviving document has live postings"
     );
@@ -185,11 +198,18 @@ fn concurrent_non_direct_handle_update_clears_old_document() -> Result<(), TestE
     assert!(all.contains(first_doc));
 
     let _ = compact(&gin, &mut txn).await?;
-    assert_eq!(search(&gin, &mut txn, &TsQuery::lexeme("alpha")).await?, Vec::<u64>::new());
-    assert_eq!(search(&gin, &mut txn, &TsQuery::lexeme("beta")).await?, [
-      first_doc
-    ]);
-    assert_eq!(search(&gin, &mut txn, &TsQuery::lexeme("gamma")).await?, Vec::<u64>::new());
+    assert_eq!(
+      search(&gin, &mut txn, &TsQuery::lexeme("alpha")).await?,
+      Vec::<u64>::new()
+    );
+    assert_eq!(
+      search(&gin, &mut txn, &TsQuery::lexeme("beta")).await?,
+      [first_doc]
+    );
+    assert_eq!(
+      search(&gin, &mut txn, &TsQuery::lexeme("gamma")).await?,
+      Vec::<u64>::new()
+    );
     Ok(())
   })
 }
@@ -207,8 +227,7 @@ fn non_direct_handle_writes_carry_existence_assertion() -> Result<(), TestError>
 
     let mut txn = begin(&cluster).await?;
     {
-      let mut store =
-        AssertProbeStore::new(&mut txn, Rc::clone(&put_li), Rc::clone(&delete_li));
+      let mut store = AssertProbeStore::new(&mut txn, Rc::clone(&put_li), Rc::clone(&delete_li));
       gin
         .insert_text(&mut store, &alloc, write(), &shared, "alpha")
         .await?;
@@ -222,8 +241,7 @@ fn non_direct_handle_writes_carry_existence_assertion() -> Result<(), TestError>
 
     let mut txn = begin(&cluster).await?;
     {
-      let mut store =
-        AssertProbeStore::new(&mut txn, Rc::clone(&put_li), Rc::clone(&delete_li));
+      let mut store = AssertProbeStore::new(&mut txn, Rc::clone(&put_li), Rc::clone(&delete_li));
       gin
         .insert_text(&mut store, &alloc, write(), &shared, "beta")
         .await?;
@@ -237,8 +255,7 @@ fn non_direct_handle_writes_carry_existence_assertion() -> Result<(), TestError>
 
     let mut txn = begin(&cluster).await?;
     {
-      let mut store =
-        AssertProbeStore::new(&mut txn, Rc::clone(&put_li), Rc::clone(&delete_li));
+      let mut store = AssertProbeStore::new(&mut txn, Rc::clone(&put_li), Rc::clone(&delete_li));
       let removed = gin
         .delete_at(&mut store, &shared, 0, TimeoutBudget::empty())
         .await?;
@@ -275,9 +292,8 @@ fn sequential_update_and_direct_path_stay_unchanged() -> Result<(), TestError> {
     );
     txn.commit().await?;
 
-    let direct = ShardedGin::new(
-      GinConfig::new(6104, IndexId::new(114), None).with_direct_int_doc_id(true),
-    )?;
+    let direct =
+      ShardedGin::new(GinConfig::new(6104, IndexId::new(114), None).with_direct_int_doc_id(true))?;
     let mut txn = begin(&cluster).await?;
     let direct_first = insert_text(&direct, &mut txn, &alloc, &shared, "alpha").await?;
     let direct_second = insert_text(&direct, &mut txn, &alloc, &shared, "beta").await?;

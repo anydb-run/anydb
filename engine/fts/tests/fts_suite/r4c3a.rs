@@ -133,7 +133,10 @@ impl GinStore for ProbeStore<'_> {
     budget: TimeoutBudget,
   ) -> anydb_fts::Result<()> {
     self.probe.put_key_li.borrow_mut().push(key.to_vec());
-    self.inner.put_with_assertion(key, value, assertion, budget).await
+    self
+      .inner
+      .put_with_assertion(key, value, assertion, budget)
+      .await
   }
 
   async fn delete(&mut self, key: &[u8], budget: TimeoutBudget) -> anydb_fts::Result<()> {
@@ -146,7 +149,10 @@ impl GinStore for ProbeStore<'_> {
     assertion: Assertion,
     budget: TimeoutBudget,
   ) -> anydb_fts::Result<()> {
-    self.inner.delete_with_assertion(key, assertion, budget).await
+    self
+      .inner
+      .delete_with_assertion(key, assertion, budget)
+      .await
   }
 
   async fn scan(

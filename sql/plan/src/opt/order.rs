@@ -37,11 +37,7 @@ pub fn pk_scan_order(meta: &TableMeta, reverse: bool) -> Option<ScanOrder> {
 }
 
 /// Physical order of one secondary index path in the requested direction.
-pub fn index_scan_order(
-  meta: &TableMeta,
-  index: &IndexMeta,
-  reverse: bool,
-) -> Option<ScanOrder> {
+pub fn index_scan_order(meta: &TableMeta, index: &IndexMeta, reverse: bool) -> Option<ScanOrder> {
   let col_li = index_order_col_li(meta, index)?;
   let order = build_order(meta, &col_li)?;
   Some(orient_order(order, reverse))
@@ -59,9 +55,11 @@ pub fn index_order_col_li(meta: &TableMeta, index: &IndexMeta) -> Option<Vec<Col
   }
   let mut col_li = index.key_col_li.clone();
   if let Some(pk_li) = primary_key_col_li(meta)
-    && pk_li
-      .iter()
-      .all(|col_id| meta.column(*col_id).is_some_and(|col| col.pg_type != SqlType::Jsonb))
+    && pk_li.iter().all(|col_id| {
+      meta
+        .column(*col_id)
+        .is_some_and(|col| col.pg_type != SqlType::Jsonb)
+    })
   {
     col_li.extend_from_slice(pk_li);
   }

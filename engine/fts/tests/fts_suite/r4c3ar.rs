@@ -4,9 +4,7 @@
 use anydb_base::{IndexId, TimeoutBudget};
 use anydb_fts::{
   Error as GinError,
-  gin::{
-    CHUNK_DOC_CNT, GinConfig, GinStore, ShardedGin, TiKvGinStore, generation_of,
-  },
+  gin::{CHUNK_DOC_CNT, GinConfig, GinStore, ShardedGin, TiKvGinStore, generation_of},
 };
 use anydb_fts_core::TsQuery;
 use anydb_index::Handle;

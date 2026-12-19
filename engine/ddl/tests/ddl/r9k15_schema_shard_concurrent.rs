@@ -1,7 +1,7 @@
 //! r9k15: concurrent DDL of two orgs publishes independent per-database schema
 //! versions without contending on a cluster-global epoch key.
 
-use anydb_base::TimeoutBudget;
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget};
 use anydb_catalog::{Catalog, schema_diff_key, schema_epoch_key};
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, load_table};
 use anydb_kv_mock::MockCluster;
@@ -33,11 +33,7 @@ fn concurrent_ddl_of_two_orgs_has_zero_conflict() -> TestResult {
 
     for (org, table_id) in [(1, 30), (2, 31)] {
       let ver = catalog
-        .get_schema_ver(
-          anydb_base::OrgId::new(org),
-          anydb_base::DatabaseId::new(DB_ID),
-          budget,
-        )
+        .get_schema_ver(OrgId::new(org), DatabaseId::new(DB_ID), budget)
         .await?
         .ok_or("missing per-database schema version")?;
       assert_eq!(ver.version, 1);

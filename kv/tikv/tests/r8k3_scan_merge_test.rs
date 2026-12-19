@@ -311,7 +311,7 @@ fn r8k3_small_limit_scan_fetches_bounded_flushed_values() -> TestResult {
     let client = MemKvClient::with_stats(base, Rc::clone(&stats));
     let mut txn = TiKvTxn::begin(client, TxnCfg::new(), TimeoutBudget::empty()).await?;
     for index in 0..512 {
-      txn.put(&key(index), &vec![b'f'; 24])?;
+      txn.put(&key(index), &[b'f'; 24])?;
     }
     txn.flush_chunk().await?;
 

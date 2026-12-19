@@ -68,13 +68,7 @@ fn r9k9_bind_and_txn_rollback_leave_no_mapping_key() -> TestResult {
     assert_eq!(index.node_of_handle(&handle, budget).await?, None);
     assert_eq!(index.handle_of_node(node, budget).await?, None);
 
-    let mut txn = begin_mock(
-      cluster.clone(),
-      codec.clone(),
-      TxnCfg::default(),
-      budget,
-    )
-    .await?;
+    let mut txn = begin_mock(cluster.clone(), codec.clone(), TxnCfg::default(), budget).await?;
     index
       .put_node_in_txn(&mut txn, node, &[0.0, 0.0], &[], budget)
       .await?;
@@ -105,13 +99,7 @@ fn r9k9_bind_and_txn_rollback_leave_no_mapping_key() -> TestResult {
         .is_none()
     );
 
-    let mut txn = begin_mock(
-      cluster.clone(),
-      codec.clone(),
-      TxnCfg::default(),
-      budget,
-    )
-    .await?;
+    let mut txn = begin_mock(cluster.clone(), codec.clone(), TxnCfg::default(), budget).await?;
     index
       .put_node_in_txn(&mut txn, node, &[0.0, 0.0], &[], budget)
       .await?;

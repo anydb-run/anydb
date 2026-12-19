@@ -1,6 +1,8 @@
 //! r9k15: schema diff truncation follows the minimum applied version of live
 //! nodes and never drops a version an in-flight node may still need.
 
+use std::error::Error;
+
 use anydb_base::{DatabaseId, LeaseOwnerId, NodeId, OrgId, SchemaId, TableId, TimeoutBudget};
 use anydb_catalog::{
   Catalog, NodeLease, SchemaDiff, SchemaDiffKind, node_lease_key, schema_diff_key,
@@ -8,7 +10,7 @@ use anydb_catalog::{
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use hio::MockRuntime;
 
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 fn catalog(cluster: &MockCluster) -> TestResult<Catalog<MockTiKvClient>> {
   Ok(Catalog::new(MockTiKvClient::new(
@@ -39,10 +41,7 @@ fn diff(org: u64, db: u64, version: u64) -> TestResult<(Vec<u8>, Vec<u8>)> {
     old_table_id: None,
     payload: Vec::new(),
   };
-  Ok((
-    schema_diff_key(org, db, version),
-    diff.encode()?.to_vec(),
-  ))
+  Ok((schema_diff_key(org, db, version), diff.encode()?.to_vec()))
 }
 
 fn ver_li(catalog_diffs: &[SchemaDiff]) -> Vec<u64> {
@@ -107,7 +106,10 @@ fn no_live_node_or_zero_watermark_keeps_history() -> TestResult {
       .await?;
     assert_eq!(catalog.schema_diff_watermark(budget).await?, Some(1));
     assert_eq!(catalog.truncate_schema_diff(budget).await?, 0);
-    assert_eq!(ver_li(&catalog.list_schema_diff_li(budget).await?), vec![1, 2]);
+    assert_eq!(
+      ver_li(&catalog.list_schema_diff_li(budget).await?),
+      vec![1, 2]
+    );
     Ok(())
   })
 }

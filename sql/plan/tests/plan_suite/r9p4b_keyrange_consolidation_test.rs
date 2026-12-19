@@ -4,7 +4,8 @@
 use core::num::NonZeroU32;
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, KeyBound, OrgId, SchemaId, ScopeId, SqlType, TableId, TierPolicy,
+  ColId, DatabaseId, IndexId, KeyBound, KeyRange, OrgId, SchemaId, ScopeId, SqlType, TableId,
+  TierPolicy,
 };
 use anydb_catalog::{ConstraintKind, ConstraintMeta, FIRST_USER_OID};
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
@@ -118,7 +119,7 @@ fn r9p4b_gt_excluded_lower_matches_logical_successor_bytes() {
     assert!(pruned.full);
     assert_eq!(
       pruned.range_li,
-      vec![anydb_base::KeyRange::with_bound(
+      vec![KeyRange::with_bound(
         KeyBound::Included(next),
         KeyBound::Unbounded,
       )],

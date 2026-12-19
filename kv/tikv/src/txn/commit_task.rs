@@ -154,8 +154,10 @@ pub(super) async fn spawn_pessimistic_rollback<C: KvClient + Clone + 'static>(
 
 #[cfg(test)]
 mod tests {
+  use core::future::Future;
   use std::{
     cell::RefCell,
+    pin::pin,
     task::{Context, Poll, Waker},
   };
 
@@ -170,6 +172,7 @@ mod tests {
       CommitResp, CoprReq, DestroyReq, FlushReq, GetReq, HeartbeatReq, KvIdentity, KvTxnRpc,
       PessimisticReq, PessimisticResp, PrewriteReq, PrewriteResp, ResolveLockReq, Route, ScanReq,
     },
+    txn::TxnHeartbeatHub,
   };
 
   #[derive(Debug, PartialEq, Eq)]
@@ -259,10 +262,7 @@ mod tests {
       Ok(())
     }
 
-    async fn check_secondary_lock(
-      &self,
-      _req: CheckSecondaryReq,
-    ) -> KvResult<CheckSecondaryResp> {
+    async fn check_secondary_lock(&self, _req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
       unused()
     }
 
@@ -355,7 +355,7 @@ mod tests {
       Ok(2)
     }
 
-    fn heartbeat_hub(&self) -> Option<Rc<crate::txn::TxnHeartbeatHub<Self>>> {
+    fn heartbeat_hub(&self) -> Option<Rc<TxnHeartbeatHub<Self>>> {
       None
     }
   }
@@ -378,8 +378,8 @@ mod tests {
     }
   }
 
-  fn poll_inline<F: core::future::Future>(fut: F) -> F::Output {
-    let mut fut = Box::pin(fut);
+  fn poll_inline<F: Future>(fut: F) -> F::Output {
+    let mut fut = pin!(fut);
     let waker = Waker::noop();
     let mut cx = Context::from_waker(waker);
     match fut.as_mut().poll(&mut cx) {
@@ -454,12 +454,7 @@ mod tests {
     let rollback_expected = KeyCapture::new(&rollback_key_li);
     let pessimistic_key_li = large_key_li();
     let pessimistic_expected = KeyCapture::new(&pessimistic_key_li);
-    poll_inline(spawn_rollback(
-      client.clone(),
-      rollback_key_li,
-      100,
-      0,
-    ));
+    poll_inline(spawn_rollback(client.clone(), rollback_key_li, 100, 0));
     poll_inline(spawn_pessimistic_rollback(
       client.clone(),
       pessimistic_key_li,

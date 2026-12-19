@@ -9,8 +9,10 @@ use core::{
 };
 
 use anydb_base::{
-  OrgId,
-  cpu::{CpuClock, CpuMeter, ORG_WEIGHT_DEFAULT, OrgScheduler, checkpoint},
+  Error, OrgId,
+  cpu::{
+    CpuClock, CpuMeter, ORG_WEIGHT_DEFAULT, OrgScheduler, checkpoint, org_set_weight, org_weight,
+  },
 };
 
 fn ready<F: Future>(f: F) -> F::Output {
@@ -138,12 +140,12 @@ fn r7a7_weight_change_keeps_billing_and_group_limit() {
     NOW.set(1_200_000);
     checkpoint()
   }));
-  assert!(matches!(result, Err(anydb_base::Error::CpuLimit)));
+  assert!(matches!(result, Err(Error::CpuLimit)));
   assert_eq!(child.used_ns(), 1_200_000);
   assert_eq!(meter.used_ns(), 0, "parent owns only its own segment");
   let weight = NonZeroU32::new(5_000).unwrap();
-  anydb_base::cpu::org_set_weight(org, weight);
-  assert_eq!(anydb_base::cpu::org_weight(org), weight);
+  org_set_weight(org, weight);
+  assert_eq!(org_weight(org), weight);
   let mut fresh = CpuMeter::with_clock::<StepClock>(NonZeroU32::new(1)).with_org(org);
   NOW.set(0);
   let result = ready(fresh.run(async {

@@ -102,10 +102,7 @@ impl KvTxnRpc for ScriptedBackend {
     Ok(())
   }
 
-  async fn check_secondary_lock(
-    &self,
-    _req: CheckSecondaryReq,
-  ) -> KvResult<CheckSecondaryResp> {
+  async fn check_secondary_lock(&self, _req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
     self
       .secondary_cnt
       .set(self.secondary_cnt.get().saturating_add(1));
@@ -317,7 +314,10 @@ fn r9k2a_expired_primary_only_async_lock_rolls_back_within_budget() -> TestResul
     assert_eq!(backend.status_req_li.borrow().len(), 1);
     let resolve_req_li = backend.resolve_req_li.borrow();
     assert_eq!(resolve_req_li.len(), 1);
-    assert_eq!(resolve_req_li[0].commit_ts, 0, "must write a rollback tombstone");
+    assert_eq!(
+      resolve_req_li[0].commit_ts, 0,
+      "must write a rollback tombstone"
+    );
     assert_eq!(resolve_req_li[0].key_li, [b"p".to_vec()]);
     Ok::<(), KvError>(())
   })?;

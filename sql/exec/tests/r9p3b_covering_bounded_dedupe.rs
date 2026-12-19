@@ -15,7 +15,10 @@ use anydb_exec::{ExecContext, IndexLookUpExec, PhysExec, Result as ExecResult, S
 use anydb_index::{Handle, IndexSpec, Row};
 use anydb_kv::{CoprClient, CoprValue};
 use anydb_kv_mock::{CoprRow, MockCluster, MockTiKvClient};
-use anydb_plan::opt::index::{CoveringCheck, build_covering_scan_plan};
+use anydb_plan::{
+  ir::CoveringScanPlan,
+  opt::index::{CoveringCheck, build_covering_scan_plan},
+};
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
 use hio::{MockRuntime, sync::Mutex};
@@ -113,7 +116,7 @@ fn insert_row(
 fn covering_plan(
   meta: &TableMeta,
   proj: &[ColId],
-) -> Result<anydb_plan::ir::CoveringScanPlan, Box<dyn error::Error>> {
+) -> Result<CoveringScanPlan, Box<dyn error::Error>> {
   build_covering_scan_plan(&CoveringCheck {
     table: meta,
     index: &meta.index_li[0],
@@ -321,7 +324,10 @@ fn r9p3b_covering_dag_exact_dedupe_after_window_eviction_point() -> TestResult {
         .with_field(ColId::new(2), OwnedDatum::Int8(id))
         .with_field(ColId::new(3), OwnedDatum::Int4(0));
       let entry = spec.entry(&idx_row, &Handle::Int(id))?.ok_or("entry")?;
-      copr_row_li.push(CoprRow::new(entry.key, vec![CoprValue::Int(id), CoprValue::Int(id)]));
+      copr_row_li.push(CoprRow::new(
+        entry.key,
+        vec![CoprValue::Int(id), CoprValue::Int(id)],
+      ));
     }
     // Same handle 0 under a later key, beyond the old window capacity.
     let stale_row = Row::new()

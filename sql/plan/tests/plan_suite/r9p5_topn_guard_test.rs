@@ -1,10 +1,10 @@
 //! r9p5: window partition and vector top-N must pass the shared pushdown guard.
 
 use anydb_base::SqlType;
-use anydb_expr::{ColumnHint, ExprNode, FuncId};
+use anydb_expr::{BinaryOp, ColumnHint, ExprNode, FuncId};
 use anydb_plan::{
   Error, PlanIr, PlanNode, SortKey, WindowFunc, WindowItem, WindowNode,
-  opt::{LocalExec, SplitterCtx, TiKvExec},
+  opt::{LocalExec, PushdownPlan, SplitterCtx, TiKvExec},
 };
 use anydb_sql_ir::{NullOrder, SortDir};
 
@@ -17,11 +17,7 @@ fn window_partition_top_n_plan(
   scan_col_cnt: u32,
 ) -> Result<PlanIr, Error> {
   let mut plan = PlanIr::new();
-  let partition_col = expr(
-    &mut plan,
-    ExprNode::Column(partition_slot),
-    SqlType::Int8,
-  )?;
+  let partition_col = expr(&mut plan, ExprNode::Column(partition_slot), SqlType::Int8)?;
   let order_col = expr(&mut plan, ExprNode::Column(0), SqlType::Int8)?;
   let scan = build_scan(&mut plan, scan_col_cnt, None)?;
   let partition = plan.push_expr_ref(partition_col)?;
@@ -52,7 +48,7 @@ fn window_partition_top_n_plan(
   let bound = expr(
     &mut plan,
     ExprNode::Binary {
-      op: anydb_expr::BinaryOp::Le,
+      op: BinaryOp::Le,
       left: rn,
       right: five,
     },
@@ -65,10 +61,7 @@ fn window_partition_top_n_plan(
   Ok(plan.with_root(root))
 }
 
-fn vector_top_n_plan(
-  null_order: NullOrder,
-  rls: bool,
-) -> Result<PlanIr, Error> {
+fn vector_top_n_plan(null_order: NullOrder, rls: bool) -> Result<PlanIr, Error> {
   let mut plan = PlanIr::new();
   let left = expr(&mut plan, ExprNode::Column(0), SqlType::Vector)?;
   let right = expr(&mut plan, ExprNode::Column(1), SqlType::Vector)?;
@@ -110,7 +103,7 @@ fn vector_top_n_plan(
   Ok(plan.with_root(root))
 }
 
-fn has_topn(split: &anydb_plan::opt::PushdownPlan) -> bool {
+fn has_topn(split: &PushdownPlan) -> bool {
   split.has_exec(|exec| matches!(exec, TiKvExec::TopN { .. }))
 }
 
@@ -164,7 +157,7 @@ fn r9p5_window_partition_top_n_rejects_unsafe_partition_and_rls_keys() -> Result
   let policy = expr(
     &mut plan,
     ExprNode::Binary {
-      op: anydb_expr::BinaryOp::Ge,
+      op: BinaryOp::Ge,
       left: order_col,
       right: zero,
     },
@@ -200,7 +193,7 @@ fn r9p5_window_partition_top_n_rejects_unsafe_partition_and_rls_keys() -> Result
   let bound = expr(
     &mut plan,
     ExprNode::Binary {
-      op: anydb_expr::BinaryOp::Le,
+      op: BinaryOp::Le,
       left: rn,
       right: five,
     },

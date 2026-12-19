@@ -1,6 +1,6 @@
 //! PD 9 independent physical `AdvanceGcSafePoint` contract and fault-injection tests (`r5k5`).
 
-use std::{cell::Cell, error, rc::Rc};
+use std::{cell::Cell, error, rc::Rc, slice::from_ref};
 
 use anydb_base::TimeoutBudget;
 use anydb_kv::{
@@ -586,7 +586,7 @@ fn crash_after_lock_resolution_ack_lost_timeout_and_reentrant_takeover() -> Test
           &client,
           GcDestroyVerifiedReq {
             drop_ts: 140,
-            range_li: &[range.clone()],
+            range_li: from_ref(&range),
             budget,
             abort: None,
           },
@@ -753,7 +753,7 @@ fn crash_after_lock_resolution_ack_lost_timeout_and_reentrant_takeover() -> Test
           &client,
           GcDestroyVerifiedReq {
             drop_ts: 140,
-            range_li: &[range.clone()],
+            range_li: from_ref(&range),
             budget,
             abort: None,
           },
