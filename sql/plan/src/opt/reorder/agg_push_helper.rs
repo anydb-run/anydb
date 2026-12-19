@@ -1,20 +1,23 @@
 //! Placement and safety helpers for eager partial aggregation pushdown.
 
 use anydb_base::SqlType;
-use anydb_expr::{BinaryOp, ExprId, ExprNode, FuncId};
+use anydb_expr::{ExprId, ExprNode, FuncId};
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use super::{
   ReorderContext,
   agg_pushdown::{PendingAgg, PushedSubtree},
   cost::{col_source_li, estimate_group_cnt, estimate_subtree_row_cnt},
-  null_check::is_lossless_cast,
   tree::node_width,
 };
 use crate::{
   catalog::StatsCatalogSpi,
   ir::{AggFunc, AggItem, AggregateNode, ExprTy, PlanId, PlanIr, PlanNode, PlanRef, Slot},
-  opt::splitter::visit_expr,
+  opt::{
+    keyrange::is_lossless_widening_cast,
+    predicate_pushdown::is_pushdown_safe_expr,
+    splitter::visit_expr,
+  },
 };
 
 pub(super) fn try_place_partial_agg(
@@ -160,40 +163,7 @@ pub(super) fn is_decomposable_agg(plan: &PlanRef<'_>, item: &AggItem) -> bool {
 }
 
 fn expr_agg_pushable(plan: &PlanRef<'_>, root: ExprId) -> bool {
-  let mut ok = true;
-  visit_expr(plan, root, &mut |id, node| {
-    if !ok {
-      return;
-    }
-    match node {
-      ExprNode::Param(slot) => {
-        if matches!(
-          plan.slot_li.get(*slot as usize),
-          Some(Slot::Subquery(_) | Slot::OuterRef(_) | Slot::Aggregate(_) | Slot::Window(_))
-        ) {
-          ok = false;
-        }
-      }
-      ExprNode::SqlUdf(_) => ok = false,
-      ExprNode::FuncCall { id: func_id, .. }
-        if func_id.is_volatile() || *func_id == FuncId::ExtFunc =>
-      {
-        ok = false;
-      }
-      ExprNode::Binary {
-        op: BinaryOp::Div | BinaryOp::Mod,
-        ..
-      } => ok = false,
-      ExprNode::Cast { arg, to, .. } if !is_lossless_cast(plan.expr_ty(*arg).sql_type, *to) => {
-        ok = false;
-      }
-      _ => {}
-    }
-    if plan.is_set_returning(id) {
-      ok = false;
-    }
-  });
-  ok
+  is_pushdown_safe_expr(plan, root)
 }
 
 pub(super) fn expr_is_pure_no_volatile(plan: &PlanRef<'_>, root: ExprId) -> bool {
@@ -256,7 +226,9 @@ pub(super) fn is_safe_passthrough_expr(plan: &PlanRef<'_>, root: ExprId) -> bool
       | ExprNode::Bytea(_)
       | ExprNode::Uuid(_)
       | ExprNode::Coalesce(_) => {}
-      ExprNode::Cast { arg, to, .. } if !is_lossless_cast(plan.expr_ty(*arg).sql_type, *to) => {
+      ExprNode::Cast { arg, to, type_mod }
+        if !is_lossless_widening_cast(plan.expr_ty(*arg).sql_type, *to, *type_mod) =>
+      {
         ok = false;
       }
       ExprNode::Param(slot) => {

@@ -13,7 +13,10 @@ use anydb_expr::{BinaryOp, ExprId, ExprNode, UnaryOp};
 use crate::{
   Result,
   ir::{ExprTy, PlanId, PlanIr, PlanNode, PlanRef, Slot},
-  opt::{reorder::is_lossless_cast, splitter::conjunct_li},
+  opt::{
+    keyrange::{is_lossless_widening_cast, is_text_cast_type},
+    splitter::conjunct_li,
+  },
 };
 
 const BOOL_TY: ExprTy = ExprTy {
@@ -269,7 +272,7 @@ fn is_safe_expr(plan: &PlanRef<'_>, id: ExprId, depth: u32) -> bool {
     ExprNode::Not(arg) => child_safe(*arg),
     ExprNode::IsDistinct { left, right, .. } => child_safe(*left) && child_safe(*right),
     ExprNode::Cast { arg, to, type_mod } => {
-      *type_mod < 0 && is_safe_cast(plan.expr_ty(*arg).sql_type, *to) && child_safe(*arg)
+      is_safe_cast(plan.expr_ty(*arg).sql_type, *to, *type_mod) && child_safe(*arg)
     }
     ExprNode::Case { .. }
     | ExprNode::Coalesce(_)
@@ -388,15 +391,10 @@ fn param_equal(plan: &PlanRef<'_>, left: u32, right: u32) -> bool {
   )
 }
 
-/// Widening casts and character-family conversions are deterministic and do
+/// Lossless widening casts and deterministic character-family conversions do
 /// not raise runtime errors; numeric and temporal conversions may throw.
-fn is_safe_cast(from: SqlType, to: SqlType) -> bool {
-  is_lossless_cast(from, to) || (is_char_family(from) && is_char_family(to))
-}
-
-const fn is_char_family(ty: SqlType) -> bool {
-  matches!(
-    ty,
-    SqlType::Text | SqlType::Varchar | SqlType::Char | SqlType::Bpchar | SqlType::Name
-  )
+fn is_safe_cast(from: SqlType, to: SqlType, type_mod: i32) -> bool {
+  type_mod < 0
+    && (is_lossless_widening_cast(from, to, type_mod)
+      || (is_text_cast_type(from) && is_text_cast_type(to)))
 }

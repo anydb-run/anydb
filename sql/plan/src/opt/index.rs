@@ -740,7 +740,7 @@ pub fn select_scan_access_with_limit<'a>(
     && pk_col_li.iter().all(|col_id| {
       meta
         .column(*col_id)
-        .is_some_and(|col| col.pg_type != SqlType::Jsonb)
+        .is_some_and(|col| index_key_order_preserving(col.pg_type))
     })
     && if probe.sort_key_li.is_empty() {
       index_orders(pk_col_li, probe.order_col_li, 0)

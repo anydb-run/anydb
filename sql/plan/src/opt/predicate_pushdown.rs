@@ -11,10 +11,8 @@ use anydb_sql_ir::SetOpKind;
 use ihash::{HashMap, HashSet};
 
 use super::{
-  reorder::{
-    is_lossless_cast,
-    remap::{ExprRemapper, and_conjunct_li},
-  },
+  keyrange::is_lossless_widening_cast,
+  reorder::remap::{ExprRemapper, and_conjunct_li},
   splitter::{conjunct_li, visit_expr},
 };
 use crate::ir::{PlanId, PlanIr, PlanNode, PlanRef, Slot, WindowNode};
@@ -555,7 +553,7 @@ fn project_item_opaque(plan: &PlanRef<'_>, root: ExprId) -> bool {
   opaque
 }
 
-fn is_pushdown_safe_expr(plan: &PlanRef<'_>, root: ExprId) -> bool {
+pub(crate) fn is_pushdown_safe_expr(plan: &PlanRef<'_>, root: ExprId) -> bool {
   let mut safe = true;
   visit_expr(plan, root, &mut |id, node| {
     if !safe {
@@ -630,7 +628,7 @@ fn is_pushdown_safe_expr(plan: &PlanRef<'_>, root: ExprId) -> bool {
         }
       }
       ExprNode::Cast { arg, to, type_mod } => {
-        if *type_mod >= 0 || !is_lossless_cast(plan.expr_ty(*arg).sql_type, *to) {
+        if !is_lossless_widening_cast(plan.expr_ty(*arg).sql_type, *to, *type_mod) {
           safe = false;
         }
       }

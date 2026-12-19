@@ -6,14 +6,15 @@
 //! mappings, so a blocking sort is only removed when the scan really produces
 //! the requested order.
 
-use anydb_base::{ColId, SqlType};
+use anydb_base::ColId;
 use anydb_catalog::{IndexMeta, TableMeta};
-use anydb_expr::{BinaryOp, ExprId, ExprNode};
+use anydb_expr::{BinaryOp, ExprId, ExprNode, FuncId};
+use anydb_index::index_key_order_preserving;
 use anydb_sql_ir::{NullOrder, SortDir};
 
 use crate::{
-  ir::{PlanId, PlanIr, PlanNode, PlanRef, ScanOrder, ScanOrderKey, SortKey},
-  opt::index::primary_key_col_li,
+  ir::{PlanId, PlanIr, PlanNode, PlanRef, ScanOrder, ScanOrderKey, Slot, SortKey},
+  opt::{index::primary_key_col_li, keyrange::strip_lossless_cast},
 };
 
 /// Available physical orderings of one base-table scan.
@@ -53,12 +54,19 @@ pub fn index_order_col_li(meta: &TableMeta, index: &IndexMeta) -> Option<Vec<Col
   if index.expr_raw.is_some() || index.key_col_li.is_empty() {
     return None;
   }
+  if !index.key_col_li.iter().all(|col_id| {
+    meta
+      .column(*col_id)
+      .is_some_and(|col| index_key_order_preserving(col.pg_type))
+  }) {
+    return None;
+  }
   let mut col_li = index.key_col_li.clone();
   if let Some(pk_li) = primary_key_col_li(meta)
     && pk_li.iter().all(|col_id| {
       meta
         .column(*col_id)
-        .is_some_and(|col| col.pg_type != SqlType::Jsonb)
+        .is_some_and(|col| index_key_order_preserving(col.pg_type))
     })
   {
     col_li.extend_from_slice(pk_li);
@@ -79,7 +87,7 @@ fn build_order(meta: &TableMeta, key_col_li: &[ColId]) -> Option<ScanOrder> {
   let mut key_li = Vec::with_capacity(key_col_li.len());
   for &col_id in key_col_li {
     let col = meta.column(col_id)?;
-    if col.pg_type == SqlType::Jsonb {
+    if !index_key_order_preserving(col.pg_type) {
       return None;
     }
     key_li.push((col_id, !col.not_null));
@@ -358,11 +366,23 @@ fn expr_is_const(plan: &PlanRef<'_>, root: ExprId) -> bool {
     if steps > 256 {
       return false;
     }
+    if plan.is_set_returning(id) {
+      return false;
+    }
     let Some(node) = plan.expr.node(id) else {
       return false;
     };
     match node {
       ExprNode::Column(_) => return false,
+      ExprNode::SqlUdf(_) => return false,
+      ExprNode::Param(slot) => {
+        if matches!(
+          plan.slot_li.get(*slot as usize),
+          Some(Slot::Subquery(_) | Slot::OuterRef(_))
+        ) {
+          return false;
+        }
+      }
       ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg) => {
         stack.push(*arg)
       }
@@ -382,7 +402,15 @@ fn expr_is_const(plan: &PlanRef<'_>, root: ExprId) -> bool {
         }
         stack.push(*default);
       }
-      ExprNode::Coalesce(range) | ExprNode::FuncCall { arg_li: range, .. } => {
+      ExprNode::FuncCall { id, arg_li } => {
+        if id.is_volatile() || *id == FuncId::ExtFunc || matches!(id, FuncId::SqlUdf(_)) {
+          return false;
+        }
+        if let Some(args) = plan.expr.arg_slice(arg_li.clone()) {
+          stack.extend(args.iter().copied());
+        }
+      }
+      ExprNode::Coalesce(range) => {
         if let Some(arg_li) = plan.expr.arg_slice(range.clone()) {
           stack.extend(arg_li.iter().copied());
         }
@@ -393,38 +421,12 @@ fn expr_is_const(plan: &PlanRef<'_>, root: ExprId) -> bool {
   true
 }
 
-fn unwrap_slot(plan: &PlanRef<'_>, mut expr: ExprId) -> Option<usize> {
-  for _ in 0..64 {
-    match plan.expr.node(expr)? {
-      ExprNode::Column(slot) => return Some(*slot as usize),
-      ExprNode::Cast { arg, to, .. } => {
-        let from = plan.expr_ty(*arg).sql_type;
-        if same_type_family(from, *to) {
-          expr = *arg;
-        } else {
-          return None;
-        }
-      }
-      _ => return None,
-    }
+fn unwrap_slot(plan: &PlanRef<'_>, expr: ExprId) -> Option<usize> {
+  let inner = strip_lossless_cast(plan, expr)?;
+  match plan.expr.node(inner)? {
+    ExprNode::Column(slot) => Some(*slot as usize),
+    _ => None,
   }
-  None
-}
-
-fn same_type_family(left: SqlType, right: SqlType) -> bool {
-  if left == right {
-    return true;
-  }
-  let int_pair = matches!(
-    left,
-    SqlType::Int1 | SqlType::Int2 | SqlType::Int4 | SqlType::Int8
-  ) && matches!(
-    right,
-    SqlType::Int1 | SqlType::Int2 | SqlType::Int4 | SqlType::Int8
-  );
-  let text_pair = matches!(left, SqlType::Text | SqlType::Varchar | SqlType::Char)
-    && matches!(right, SqlType::Text | SqlType::Varchar | SqlType::Char);
-  int_pair || text_pair
 }
 
 /// Rewrites `plan` so every `Sort` whose input already satisfies its key order

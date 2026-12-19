@@ -529,3 +529,49 @@ fn partial_agg_skips_join_with_disjunctive_residual_filter() -> TestResult {
   assert_eq!(count_agg_nodes(&plan, plan.root), 1);
   Ok(())
 }
+
+#[test]
+fn r10p3_computed_sum_expression_stays_unpushed() -> TestResult {
+  let mut stats = StatsCatalog::new();
+  stats.insert(
+    TableId::new(1),
+    TableStat::new(
+      100_000,
+      vec![col_stat(SqlType::Int8, 10), col_stat(SqlType::Int8, 500)],
+    ),
+  );
+  stats.insert(
+    TableId::new(2),
+    TableStat::new(
+      50_000,
+      vec![col_stat(SqlType::Int8, 10), col_stat(SqlType::Int8, 50)],
+    ),
+  );
+
+  let mut plan = PlanIr::default();
+  let fact = push_scan(&mut plan, 1, 2)?;
+  let dim = push_scan(&mut plan, 2, 2)?;
+  let on = eq_cols(&mut plan, 0, 2)?;
+  let join = push_join(&mut plan, JoinKind::Inner, fact, dim, Some(on))?;
+  let v = plan.push_expr(ExprNode::Column(1), INT8_TY)?;
+  let one = plan.push_expr(ExprNode::Int4(1), INT4_TY)?;
+  let plus = plan.push_expr(
+    ExprNode::Binary {
+      op: BinaryOp::Add,
+      left: v,
+      right: one,
+    },
+    INT8_TY,
+  )?;
+  let agg = push_agg_node(
+    &mut plan,
+    join,
+    &[0],
+    &[(AggFunc::Sum, Some(plus), false)],
+  )?;
+  set_select_root(&mut plan, agg);
+  OptimizerPipeline::reorder_join(&mut plan, &stats);
+  assert_eq!(count_agg_nodes(&plan, plan.root), 1);
+  assert!(!scan_has_partial_agg(&plan, plan.root, 1));
+  Ok(())
+}

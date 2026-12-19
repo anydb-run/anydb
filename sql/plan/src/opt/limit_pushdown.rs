@@ -13,7 +13,7 @@ use anydb_base::SqlType;
 use anydb_expr::{ExprId, ExprNode};
 use anydb_sql_ir::{NullOrder, SetOpKind, SortDir};
 
-use super::{reorder::is_lossless_cast, splitter::literal_u64};
+use super::{keyrange::strip_lossless_cast, splitter::literal_u64};
 use crate::ir::{ExprTy, PlanId, PlanIr, PlanNode, PlanRef, SortKey};
 
 const COUNT_TY: ExprTy = ExprTy {
@@ -418,18 +418,11 @@ fn key_sig(plan: &PlanIr, key: &SortKey) -> Option<KeySig> {
 
 /// Resolves one project item to its underlying input column when it is a
 /// simple column read or a chain of order-preserving casts over one column.
-fn passthrough_col(plan: &PlanRef<'_>, mut expr: ExprId) -> Option<(u32, ExprId)> {
-  loop {
-    match plan.expr.node(expr)? {
-      ExprNode::Column(slot) => return Some((*slot, expr)),
-      ExprNode::Cast { arg, to, .. } => {
-        if !is_lossless_cast(plan.expr_ty(*arg).sql_type, *to) {
-          return None;
-        }
-        expr = *arg;
-      }
-      _ => return None,
-    }
+fn passthrough_col(plan: &PlanRef<'_>, expr: ExprId) -> Option<(u32, ExprId)> {
+  let inner = strip_lossless_cast(plan, expr)?;
+  match plan.expr.node(inner)? {
+    ExprNode::Column(slot) => Some((*slot, inner)),
+    _ => None,
   }
 }
 

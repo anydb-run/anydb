@@ -6,6 +6,7 @@ use anydb_base::SqlType;
 use anydb_expr::{BinaryOp, ExprId, ExprNode, FuncId, UnaryOp};
 
 use crate::ir::{PlanRef, Slot};
+use crate::opt::keyrange::is_lossless_widening_cast;
 
 /// Three-valued logic proof for an expression with a nullified column range.
 #[derive(Debug, Clone, Copy, Default)]
@@ -228,7 +229,7 @@ impl NullChecker {
           may_throw: op_may_throw,
         }
       }
-      ExprNode::Cast { arg, to, .. } => {
+      ExprNode::Cast { arg, to, type_mod } => {
         let c = self.child(*arg);
         if c.may_throw {
           return NullProof {
@@ -244,7 +245,7 @@ impl NullChecker {
             may_throw: false,
           };
         }
-        let safe_cast = is_lossless_cast(plan.expr_ty(*arg).sql_type, *to);
+        let safe_cast = is_lossless_widening_cast(plan.expr_ty(*arg).sql_type, *to, *type_mod);
         NullProof {
           non_true: false,
           must_null: false,
@@ -569,52 +570,5 @@ const fn is_tolerant_func(id: FuncId) -> bool {
       | FuncId::OracleRegexpLike
       | FuncId::RegexpSubstr
       | FuncId::OracleRegexpReplace
-  )
-}
-
-pub(crate) fn is_lossless_cast(from: SqlType, to: SqlType) -> bool {
-  if from == to && from != SqlType::Unknown {
-    return true;
-  }
-  matches!(
-    (from, to),
-    (
-      SqlType::Int1,
-      SqlType::Int2
-        | SqlType::Int4
-        | SqlType::Int8
-        | SqlType::Int128
-        | SqlType::Numeric
-        | SqlType::Float8
-    ) | (
-      SqlType::Int2,
-      SqlType::Int4 | SqlType::Int8 | SqlType::Int128 | SqlType::Numeric | SqlType::Float8
-    ) | (
-      SqlType::Int4,
-      SqlType::Int8 | SqlType::Int128 | SqlType::Numeric | SqlType::Float8
-    ) | (SqlType::Int8, SqlType::Int128 | SqlType::Numeric)
-      | (
-        SqlType::Uint1,
-        SqlType::Uint2
-          | SqlType::Uint4
-          | SqlType::Uint8
-          | SqlType::Int2
-          | SqlType::Int4
-          | SqlType::Int8
-          | SqlType::Numeric
-      )
-      | (
-        SqlType::Uint2,
-        SqlType::Uint4 | SqlType::Uint8 | SqlType::Int4 | SqlType::Int8 | SqlType::Numeric
-      )
-      | (
-        SqlType::Uint4,
-        SqlType::Uint8 | SqlType::Int8 | SqlType::Numeric
-      )
-      | (SqlType::Float4, SqlType::Float8)
-      | (
-        SqlType::Varchar | SqlType::Bpchar | SqlType::Char | SqlType::Name,
-        SqlType::Text
-      )
   )
 }

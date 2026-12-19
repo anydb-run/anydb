@@ -590,6 +590,52 @@ fn guard_rejects_sort_with_non_column_key() -> TestResult {
 }
 
 #[test]
+fn r10p3_limit_does_not_cross_typemod_cast_project() -> TestResult {
+  let mut plan = PlanIr::new();
+  let input = scan(&mut plan, 2)?;
+  let k = plan.push_expr(
+    ExprNode::Column(0),
+    ExprTy {
+      sql_type: SqlType::Varchar,
+      nullable: true,
+    },
+  )?;
+  let cast = plan.push_expr(
+    ExprNode::Cast {
+      arg: k,
+      to: SqlType::Varchar,
+      type_mod: 2,
+    },
+    ExprTy {
+      sql_type: SqlType::Varchar,
+      nullable: true,
+    },
+  )?;
+  let id = col_expr(&mut plan, 1, INT8_TY)?;
+  let project_id = project(&mut plan, input, &[cast, id])?;
+  let p = plan.push_expr(
+    ExprNode::Column(0),
+    ExprTy {
+      sql_type: SqlType::Varchar,
+      nullable: true,
+    },
+  )?;
+  let id_key = col_expr(&mut plan, 1, INT8_TY)?;
+  let sort_id = sort(
+    &mut plan,
+    project_id,
+    &[(p, SortDir::Asc), (id_key, SortDir::Asc)],
+  )?;
+  let lim = int8(&mut plan, 1)?;
+  let root = limit(&mut plan, sort_id, Some(lim), None, None)?;
+  plan.root = root;
+  let before = count_nodes(&plan);
+  assert!(!OptimizerPipeline::push_limit_down(&mut plan));
+  assert_eq!(count_nodes(&plan), before);
+  Ok(())
+}
+
+#[test]
 fn guard_rejects_topn_over_unsafe_set_ops() -> TestResult {
   let mut plan = PlanIr::new();
   let left = scan(&mut plan, 1)?;

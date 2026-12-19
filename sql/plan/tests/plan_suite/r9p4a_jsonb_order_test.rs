@@ -7,7 +7,7 @@ use anydb_catalog::{ConstraintKind, ConstraintMeta, FIRST_USER_OID};
 use anydb_expr::{BinaryOp, ExprNode};
 use anydb_plan::{
   Error, PlanId, PlanIr, PlanNode, ScanNode, StatsCatalog, TableSnapshot,
-  opt::{ColumnStat, OptimizerPipeline, TableStat},
+  opt::{ColumnStat, IndexProbe, OptimizerPipeline, TableStat, order::index_order_col_li, select_index},
 };
 
 use crate::support::{SharedTableSpec, expr, index, shared_table};
@@ -149,6 +149,22 @@ fn r9p4a_jsonb_range_arm_blocks_index_merge() -> Result<(), Error> {
     &mut plan, &table, &stats
   ));
   assert!(plan.index_merge_of(scan_id).is_none());
+  Ok(())
+}
+
+#[test]
+fn r10p3_jsonb_index_is_not_marked_ordered() -> Result<(), Error> {
+  let table = jsonb_table();
+  let jsonb_index = &table.meta.index_li[1];
+  assert!(index_order_col_li(&table.meta, jsonb_index).is_none());
+  let probe = IndexProbe {
+    order_col_li: &[ColId::new(3)],
+    ..IndexProbe::default()
+  };
+  assert!(
+    select_index(&table.meta, &probe).is_none(),
+    "JSONB index must not satisfy a pure ordering probe"
+  );
   Ok(())
 }
 
