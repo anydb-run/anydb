@@ -971,6 +971,11 @@ pub(super) fn scalar_agg_full_done<B: KvClient>(agg: &DecorrelatedScalarAgg<B>) 
   scalar_agg_map_contains(agg, SCALAR_AGG_SCAN_KEY)
 }
 
+/// Whether the scalar aggregate computes results only for requested outer keys.
+pub(super) fn scalar_agg_filtered<B: KvClient>(agg: &DecorrelatedScalarAgg<B>) -> bool {
+  matches!(scalar_agg_init_state(agg), ScalarAggInitState::Filtered)
+}
+
 fn scalar_agg_init_state<B: KvClient>(agg: &DecorrelatedScalarAgg<B>) -> ScalarAggInitState {
   if agg.result_map.is_none() && agg.result_agg_map.is_none() {
     ScalarAggInitState::Uninit
