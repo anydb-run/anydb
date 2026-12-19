@@ -96,7 +96,9 @@ impl<B: KvClient> DdlExecutor<B> {
     budget: TimeoutBudget,
     abort: &AbortToken,
   ) -> Result<()> {
-    self.wait_schema_convergence_until(fence, budget, abort).await
+    self
+      .wait_schema_convergence_until(fence, None, budget, abort)
+      .await
   }
 
   /// Records a locally committed DDL phase and waits for convergence.
@@ -106,19 +108,11 @@ impl<B: KvClient> DdlExecutor<B> {
     budget: TimeoutBudget,
     abort: &AbortToken,
   ) -> Result<()> {
-    self.record_commit_watermark(fence.epoch);
-    self.wait_schema_convergence_until(fence, budget, abort).await
-  }
-
-  /// Advances this core's watermark to one commit it just published.
-  fn record_commit_watermark(&self, commit_ts: u64) {
-    if commit_ts == 0 || commit_ts <= self.commit_watermark.get() {
-      return;
-    }
-    self.commit_watermark.set(commit_ts);
-    if let Some(hook) = &self.commit_hook {
-      hook(commit_ts);
-    }
+    // The commit proves this one change for the committing core, but it must
+    // never raise the node's consumed watermark over earlier unseen changes.
+    self
+      .wait_schema_convergence_until(fence, Some(fence.epoch), budget, abort)
+      .await
   }
 
   /// Waits until every live node applied the commit timestamp of one published
@@ -134,6 +128,7 @@ impl<B: KvClient> DdlExecutor<B> {
   async fn wait_schema_convergence_until(
     &self,
     fence: SchemaEpoch,
+    local_commit: Option<u64>,
     budget: TimeoutBudget,
     abort: &AbortToken,
   ) -> Result<()> {
@@ -162,7 +157,7 @@ impl<B: KvClient> DdlExecutor<B> {
           .as_ref()
           .filter(|local| local.node_id == lease.node_id.get())
         {
-          Some(local) => (local.applied)().unwrap_or(lease.applied_control_ts),
+          Some(local) => (local.applied)(local_commit).unwrap_or(lease.applied_control_ts),
           None => {
             let state = self.observe_node_lease(&lease, ts)?;
             state
@@ -366,11 +361,7 @@ impl<B: KvClient> DdlExecutor<B> {
     mutation_li: Vec<MutationEntry>,
     budget: TimeoutBudget,
   ) -> Result<u64> {
-    let commit_ts = commit_mutation_li_at(&self.backend, mutation_li, start_ts, budget).await?;
-    // This core just committed the schema change, so its local view already
-    // includes it and the core watermark advances before any barrier runs.
-    self.record_commit_watermark(commit_ts);
-    Ok(commit_ts)
+    commit_mutation_li_at(&self.backend, mutation_li, start_ts, budget).await
   }
 }
 

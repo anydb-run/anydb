@@ -8,7 +8,7 @@
 //! convergence barrier. A user statement fences its commit through the
 //! zero-RPC [`anydb_catalog::SchemaValidator`].
 
-use core::cell::{Cell, RefCell};
+use core::cell::RefCell;
 use std::collections::BTreeMap;
 
 use anydb_autoid::{AutoIdCfg, SysIdAllocator, TiKvAutoIdStore};
@@ -55,10 +55,12 @@ type CatalogEpochLi = BoundedLru<(OrgId, DatabaseId), u64>;
 /// with hundreds of millions of them.
 const CATALOG_EPOCH_CAP: usize = 1 << 16;
 
-/// Callback invoked with the commit timestamp of a completed DDL phase.
-type CommitHook = Box<dyn Fn(u64)>;
 /// Live applied control watermark of every registered core of the local node.
-type LocalWatermark = Box<dyn Fn() -> Option<u64>>;
+///
+/// The argument carries the exact commit timestamp of the fence being waited on
+/// when this call owns that local commit; `None` asks for consumed progress
+/// only.
+type LocalWatermark = Box<dyn Fn(Option<u64>) -> Option<u64>>;
 
 /// Node that shares this process's control-plane watermark registry.
 struct LocalNode {
@@ -101,10 +103,6 @@ pub struct DdlExecutor<B: KvClient> {
   backfill_concurrency: usize,
   /// In-memory byte budget of one local index backfill sort run.
   backfill_sort_byte: usize,
-  /// Highest commit TSO this core committed as a DDL phase.
-  commit_watermark: Cell<u64>,
-  /// Hook advancing the initiating core's control watermark at wait entry.
-  commit_hook: Option<CommitHook>,
   /// Local node whose current watermark outranks the durable lease copy.
   local_node: Option<LocalNode>,
 }
@@ -135,8 +133,6 @@ impl<B: KvClient> DdlExecutor<B> {
       node_watch_li: RefCell::new(BTreeMap::new()),
       backfill_concurrency: DEFAULT_BACKFILL_CONCURRENCY,
       backfill_sort_byte: DEFAULT_BACKFILL_SORT_BYTE,
-      commit_watermark: Cell::new(0),
-      commit_hook: None,
       local_node: None,
     })
   }
@@ -217,35 +213,24 @@ impl<B: KvClient> DdlExecutor<B> {
     &self.sys_backend
   }
 
-  /// Installs the callback that advances the initiating core's control
-  /// watermark right after that core commits a DDL phase.
-  pub fn with_commit_hook(mut self, hook: impl Fn(u64) + 'static) -> Self {
-    self.commit_hook = Some(Box::new(hook));
-    self
-  }
-
   /// Installs the live watermark reader of the node running this executor.
   ///
   /// The durable lease row is refreshed by the Infra core, so a barrier in the
   /// same node would wait for a heartbeat it has already satisfied locally.
   /// Reading the in-process registry keeps every local core part of the
   /// convergence decision without depending on that publication round trip.
+  /// The `Some(commit_ts)` argument proves only the fence that this core just
+  /// committed and never advances the node's consumed watermark.
   pub fn with_local_watermark(
     mut self,
     node_id: u64,
-    applied: impl Fn() -> Option<u64> + 'static,
+    applied: impl Fn(Option<u64>) -> Option<u64> + 'static,
   ) -> Self {
     self.local_node = Some(LocalNode {
       node_id,
       applied: Box::new(applied),
     });
     self
-  }
-
-  /// Highest DDL commit TSO this executor observed on its own core.
-  #[inline]
-  pub fn local_commit_watermark(&self) -> u64 {
-    self.commit_watermark.get()
   }
 
   /// Shared DDL shard count.

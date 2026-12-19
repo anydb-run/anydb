@@ -188,21 +188,13 @@ fn lagging_node_li_wake_aggregately_and_offline_node_is_pruned() -> TestResult {
 }
 
 #[test]
-fn local_ddl_phase_advances_watermark_and_waits_for_its_own_lease() -> TestResult {
+fn local_commit_proves_only_its_own_fence() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
     seed_parent(&cluster, 1).await?;
     let catalog = Catalog::new(backend(&cluster)?)?;
-    let watermark = Rc::new(Cell::new(0_u64));
-    let hook_watermark = Rc::clone(&watermark);
-    let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?
-      .with_commit_hook(move |ts| hook_watermark.set(ts));
-    let meta = table_meta(1, 4, 1024, None);
-    executor
-      .create_table(&meta, TimeoutBudget::empty())
-      .await?;
-    let lagging = lease_of(1, 1, u64::MAX)?;
+    let lagging = lease_of(1, 80, u64::MAX)?;
     catalog
       .put_raw(
         &node_lease_key(1),
@@ -210,16 +202,41 @@ fn local_ddl_phase_advances_watermark_and_waits_for_its_own_lease() -> TestResul
         TimeoutBudget::empty(),
       )
       .await?;
-    let watermark_floor = watermark.get();
-    let budget = TimeoutBudget::new(Some(Instant::now() + Duration::from_millis(60)), None, None);
-    let result = executor.alter_table(&meta, budget).await;
+    let consumed = Rc::new(Cell::new(80_u64));
+    let reader = Rc::clone(&consumed);
+    let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?
+      .with_local_watermark(1, move |commit_ts| {
+        Some(commit_ts.map_or(reader.get(), |ts| reader.get().max(ts)))
+      });
+    let meta = table_meta(1, 4, 1024, None);
+    executor.create_table(&meta, TimeoutBudget::empty()).await?;
+    let outcome = executor.alter_table(&meta, TimeoutBudget::empty()).await?;
+    let commit_ts = outcome.commit_ts;
+    assert!(commit_ts > 80, "the local commit must advance past the old slot");
+    let mid = 80 + (commit_ts - 80) / 2;
+    let short = TimeoutBudget::new(Some(Instant::now() + Duration::from_millis(40)), None, None);
     assert!(
-      result.is_err(),
-      "a local node lease below the commit timestamp must still block the barrier"
+      executor
+        .schema_barrier(barrier_fence(mid), short, &abort_token())
+        .await
+        .is_err(),
+      "a later local commit must never satisfy an earlier change's barrier"
     );
+    // Only full consumption of the earlier change releases its barrier.
+    consumed.set(mid);
+    let wait = TimeoutBudget::new(Some(Instant::now() + Duration::from_secs(5)), None, None);
+    executor
+      .schema_barrier(barrier_fence(mid), wait, &abort_token())
+      .await?;
+    // The commit proof itself was scoped to the committing wait and did not
+    // persist as the node watermark.
+    let short = TimeoutBudget::new(Some(Instant::now() + Duration::from_millis(40)), None, None);
     assert!(
-      watermark.get() > watermark_floor,
-      "the initiating core must advance its watermark to the commit timestamp"
+      executor
+        .schema_barrier(barrier_fence(commit_ts), short, &abort_token())
+        .await
+        .is_err(),
+      "an uncommitted fence must wait for consumed progress"
     );
     Ok(())
   })
@@ -240,7 +257,7 @@ fn local_live_watermark_settles_a_stale_local_lease() -> TestResult {
       )
       .await?;
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?
-      .with_local_watermark(1, || Some(5));
+      .with_local_watermark(1, |_| Some(5));
     let budget = TimeoutBudget::new(Some(Instant::now() + Duration::from_millis(60)), None, None);
     executor
       .schema_barrier(barrier_fence(5), budget, &abort_token())
@@ -264,7 +281,7 @@ fn local_live_watermark_below_fence_keeps_the_barrier_closed() -> TestResult {
       )
       .await?;
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?
-      .with_local_watermark(1, || Some(1));
+      .with_local_watermark(1, |_| Some(1));
     let budget = TimeoutBudget::new(Some(Instant::now() + Duration::from_millis(30)), None, None);
     assert!(
       executor
