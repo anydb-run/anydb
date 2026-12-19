@@ -895,9 +895,9 @@ impl<B: KvClient> CorrelatedSubqueryExec<B> {
 
   /// Evaluates one outer batch through primary-key prefix probes.
   ///
-  /// Returns `None` when the batch cannot use the prefix path, either because
-  /// another plan shape is present or because the distinct-key threshold
-  /// disabled the probe and the caller must fall back to one inner scan.
+  /// Returns `None` when the batch cannot use the prefix path, for example
+  /// when another plan shape is present and the caller must use the generic
+  /// correlated-subquery path.
   async fn eval_prefix_batch<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     chunk: &DataChunk,

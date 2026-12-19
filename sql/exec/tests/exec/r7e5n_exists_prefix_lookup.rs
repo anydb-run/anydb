@@ -12,7 +12,7 @@ use anydb_catalog::{
 };
 use anydb_exec::{
   BoundScalar, ChunkRowsExec, DataRow, Error as ExecError, ExecContext, LeafBuilder,
-  PREFIX_EXISTS_KEY_LIMIT, PhysExec, PkScanPart, Predicate, Result as ExecResult, RowChunkSource,
+  PhysExec, PkScanPart, Predicate, Result as ExecResult, RowChunkSource,
   ScalarExpr, ScanExec, SlotValue, TableScanExec, compile_rc_as,
 };
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
@@ -499,7 +499,7 @@ fn prefix_exists_without_pk_prefix_falls_back_to_single_inner_scan() -> TestResu
 }
 
 #[test]
-fn prefix_exists_key_threshold_falls_back_to_single_inner_scan() -> TestResult {
+fn prefix_exists_large_batch_batches_prefix_probes_without_inner_scan() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -509,7 +509,7 @@ fn prefix_exists_key_threshold_falls_back_to_single_inner_scan() -> TestResult {
     insert_lineitem(&store, &mut txn, 1, 1, 10)?;
     txn.commit().await?;
     let txn = Rc::new(Mutex::new(open_txn(&cluster).await?));
-    let row_cnt = PREFIX_EXISTS_KEY_LIMIT + 1;
+    let row_cnt = 260;
     let outer_rows: Vec<DataRow> = (1..=row_cnt)
       .map(|key| {
         vec![
@@ -523,7 +523,10 @@ fn prefix_exists_key_threshold_falls_back_to_single_inner_scan() -> TestResult {
     let mut exec = compile_prefix_exists(meta, txn, outer_rows, row_cnt, None, None)?;
     let rows = drain_exec(&mut exec).await?;
     assert_eq!(rows, vec![first_row]);
-    assert_eq!(cluster.scan_call_cnt(), 1);
+    assert_eq!(
+      cluster.scan_call_cnt(),
+      u64::try_from(row_cnt).unwrap_or(u64::MAX)
+    );
     Ok(())
   })
 }

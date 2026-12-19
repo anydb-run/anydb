@@ -40,7 +40,19 @@ fn scope() -> TableLockScope {
 
 #[test]
 fn holder_key_round_trips_owner_and_rejects_old_layout() -> TestResult {
-  let key = table_lock_holder_key(1, 2, 4, owner(9), 77, 3, 42);
+  let key = table_lock_holder_key(
+    TableLockScope {
+      org_id: 1,
+      db_id: 2,
+      table_id: 4,
+    },
+    TableLockHolderId {
+      holder_id: 77,
+      owner_id: owner(9),
+    },
+    3,
+    42,
+  );
   assert!(is_table_lock_key(&key));
   assert_eq!(
     parse_table_lock_holder_key(&key),

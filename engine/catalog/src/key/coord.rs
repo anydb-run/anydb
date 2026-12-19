@@ -7,7 +7,10 @@
 use anydb_base::LeaseOwnerId;
 
 use super::*;
-use crate::lease::{AdvisoryKind, AdvisoryLockId};
+use crate::{
+  TableLockHolderId, TableLockScope,
+  lease::{AdvisoryKind, AdvisoryLockId},
+};
 
 /// Key of one cluster-wide compute node lease.
 pub fn node_lease_key(node_id: u64) -> Vec<u8> {
@@ -454,17 +457,19 @@ fn table_lock_key_prefix(org_id: u64, db_id: u64, tag: u8, table_id: u64) -> Vec
 /// The mode is part of the key so one session holds each acquired mode as a
 /// separate row and the guard mask is the union of all holder row modes.
 pub fn table_lock_holder_key(
-  org_id: u64,
-  db_id: u64,
-  table_id: u64,
-  owner_id: LeaseOwnerId,
-  holder_id: u64,
+  scope: TableLockScope,
+  holder: TableLockHolderId,
   mode: u8,
   epoch: u64,
 ) -> Vec<u8> {
+  let TableLockScope {
+    org_id,
+    db_id,
+    table_id,
+  } = scope;
   let mut out = table_lock_key_prefix(org_id, db_id, TABLE_LOCK_HOLDER_TAG, table_id);
-  out.extend_from_slice(owner_id.as_bytes());
-  push_u64(&mut out, holder_id);
+  out.extend_from_slice(holder.owner_id.as_bytes());
+  push_u64(&mut out, holder.holder_id);
   out.push(mode);
   push_u64(&mut out, epoch);
   out

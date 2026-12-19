@@ -80,7 +80,7 @@ fn missing_guard_with_live_holder_conflicts_on_both_paths() -> TestResult {
     let budget = TimeoutBudget::empty();
     let scope = scope();
     let holder_key =
-      table_lock_holder_key(scope.org_id, scope.db_id, scope.table_id, owner(2), 21, 7, 1);
+      table_lock_holder_key(scope, holder(21, 2), 7, 1);
     let row = TableLockHolder {
       owner_id: owner(2),
       mode: 7,
@@ -196,7 +196,7 @@ fn probe_empty_then_release(
     let scope = scope();
     if seed_holder {
       let holder_key =
-        table_lock_holder_key(scope.org_id, scope.db_id, scope.table_id, owner(2), 51, 7, 1);
+        table_lock_holder_key(scope, holder(51, 2), 7, 1);
       let row = TableLockHolder {
         owner_id: owner(2),
         mode: 7,
@@ -255,15 +255,7 @@ fn r11k1_multi_mode_holder_union_and_release_bitset() -> TestResult {
           .acquire_table_lock_grant(scope, first, first_mode, budget)
           .await?;
         assert_eq!(outcome, TableLockAcquire::Acquired);
-        let first_key = table_lock_holder_key(
-          scope.org_id,
-          scope.db_id,
-          table_id,
-          first.owner_id,
-          first.holder_id,
-          first_mode,
-          first_epoch,
-        );
+        let first_key = table_lock_holder_key(scope, first, first_mode, first_epoch);
         let second_epoch = if second_mode == first_mode {
           first_epoch
         } else {
@@ -273,15 +265,7 @@ fn r11k1_multi_mode_holder_union_and_release_bitset() -> TestResult {
           assert_eq!(outcome, TableLockAcquire::Acquired);
           epoch
         };
-        let second_key = table_lock_holder_key(
-          scope.org_id,
-          scope.db_id,
-          table_id,
-          first.owner_id,
-          first.holder_id,
-          second_mode,
-          second_epoch,
-        );
+        let second_key = table_lock_holder_key(scope, first, second_mode, second_epoch);
         assert!(catalog.get_raw(&first_key, budget).await?.is_some());
         assert!(catalog.get_raw(&second_key, budget).await?.is_some());
         let expected_guard = (1_u16 << first_mode) | (1_u16 << second_mode);

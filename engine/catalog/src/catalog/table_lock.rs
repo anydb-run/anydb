@@ -343,9 +343,7 @@ impl<B: KvClient> Catalog<B> {
       } else {
         start_ts
       };
-      let next_key = table_lock_holder_key(
-        org_id, db_id, table_id, owner_id, holder_id, mode, next_epoch,
-      );
+      let next_key = table_lock_holder_key(scope, holder, mode, next_epoch);
       let next = TableLockHolder {
         owner_id,
         mode,
@@ -451,16 +449,8 @@ impl<B: KvClient> Catalog<B> {
     epoch: u64,
     budget: TimeoutBudget,
   ) -> Result<bool> {
-    let TableLockScope {
-      org_id,
-      db_id,
-      table_id,
-    } = scope;
-    let TableLockHolderId {
-      holder_id,
-      owner_id,
-    } = holder;
-    let key = table_lock_holder_key(org_id, db_id, table_id, owner_id, holder_id, mode, epoch);
+    let owner_id = holder.owner_id;
+    let key = table_lock_holder_key(scope, holder, mode, epoch);
     let start_ts = self.backend.tso().await?;
     let Some(raw) = self.get_at(&key, start_ts, budget).await? else {
       return Ok(false);
