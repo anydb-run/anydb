@@ -411,7 +411,7 @@ pub(crate) fn record_table_id(key: &[u8]) -> Option<i64> {
 }
 
 /// Magic prefix of the current flush state value encoding.
-const FLUSH_STATE_MAGIC: [u8; 4] = *b"US2\0";
+const FLUSH_STATE_MAGIC: [u8; 4] = *b"US3\0";
 /// Fixed prefix width of one flush state value: magic, epoch, sequence,
 /// chunk count and progress.
 pub const FLUSH_STATE_HEADER_LEN: usize = 4 + 8 + 8 + 4 + 1 + 8;
@@ -419,6 +419,8 @@ pub const FLUSH_STATE_HEADER_LEN: usize = 4 + 8 + 8 + 4 + 1 + 8;
 const FLAG_INTERRUPTED: u8 = 1;
 /// Flag of a state carrying the latest authorized recovery audit.
 const FLAG_RECOVERY: u8 = 2;
+/// Evidence digest value before any authorized recovery binds the batch.
+pub(crate) const UNBOUND_EVIDENCE_HASH: [u8; 32] = [0; 32];
 
 /// One interrupted source batch retained across a takeover.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -431,6 +433,8 @@ pub struct InterruptedBatch {
   pub chunk_cnt: u32,
   /// Chunks present in the store, including reconciled chunks.
   pub chunk_mask: Vec<u8>,
+  /// Immutable digest of the authorized evidence bound to this batch.
+  pub evidence_hash: [u8; 32],
 }
 
 impl InterruptedBatch {
@@ -594,6 +598,7 @@ impl FlushState {
       wire.u64(batch.seq);
       wire.u32(batch.chunk_cnt);
       wire.buf.extend_from_slice(&batch.chunk_mask);
+      wire.buf.extend_from_slice(&batch.evidence_hash);
     }
     if let Some(audit) = &self.recovery {
       wire.u64(audit.operator);
@@ -622,8 +627,8 @@ fn read_progress(reader: &mut WireReader<'_>) -> Result<Progress> {
   Progress::decode(status, corrupt(reader.u64())?)
 }
 
-/// Decodes one flush state value. Older formats without the current magic and
-/// flags are rejected explicitly.
+/// Decodes one flush state value. Older formats without the current magic are
+/// rejected explicitly instead of being interpreted with the new layout.
 ///
 /// # Errors
 ///
@@ -652,11 +657,14 @@ pub fn decode_flush_state(raw: &[u8]) -> Result<FlushState> {
     let chunk_cnt = corrupt(reader.u32())?;
     let len = FlushState::mask_len(chunk_cnt);
     let chunk_mask = corrupt(reader.take(len))?.to_vec();
+    let hash_bytes = corrupt(reader.take(32))?;
+    let evidence_hash: [u8; 32] = hash_bytes.try_into().map_err(|_| Error::CorruptValue)?;
     Some(InterruptedBatch {
       boot_epoch,
       seq,
       chunk_cnt,
       chunk_mask,
+      evidence_hash,
     })
   } else {
     None

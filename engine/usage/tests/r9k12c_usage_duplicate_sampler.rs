@@ -54,6 +54,7 @@ fn full_state() -> FlushState {
       seq: 7,
       chunk_cnt: 17,
       chunk_mask: vec![0x01, 0x00, 0x01],
+      evidence_hash: [0x5A; 32],
     }),
     recovery: Some(RecoveryAudit {
       operator: 77,
@@ -68,9 +69,9 @@ fn full_state() -> FlushState {
   }
 }
 
-fn legacy_bytes(state: &FlushState) -> Vec<u8> {
+fn encoded_bytes(state: &FlushState) -> Vec<u8> {
   let mut out = Vec::new();
-  out.extend_from_slice(b"US2\0");
+  out.extend_from_slice(b"US3\0");
   push_u64(&mut out, state.boot_epoch);
   push_u64(&mut out, state.seq);
   push_u32(&mut out, state.chunk_cnt);
@@ -89,6 +90,7 @@ fn legacy_bytes(state: &FlushState) -> Vec<u8> {
     push_u64(&mut out, batch.seq);
     push_u32(&mut out, batch.chunk_cnt);
     out.extend_from_slice(&batch.chunk_mask);
+    out.extend_from_slice(&batch.evidence_hash);
   }
   if let Some(audit) = &state.recovery {
     push_u64(&mut out, audit.operator);
@@ -104,9 +106,9 @@ fn legacy_bytes(state: &FlushState) -> Vec<u8> {
 }
 
 #[test]
-fn r9k12c_flush_state_codec_stays_legacy_byte_compatible() {
+fn r9k12c_flush_state_codec_uses_us3_and_rejects_legacy() {
   let state = full_state();
-  let expected = legacy_bytes(&state);
+  let expected = encoded_bytes(&state);
   assert_eq!(state.encode(), expected);
   assert_eq!(decode_flush_state(&expected).expect("decode"), state);
 
@@ -118,10 +120,13 @@ fn r9k12c_flush_state_codec_stays_legacy_byte_compatible() {
   trailing.push(0);
   assert!(decode_flush_state(&trailing).is_err());
 
-  // A stale magic or unknown flag bit is rejected explicitly.
+  // A stale magic, including the previous US2 version, is rejected explicitly.
   let mut wrong_magic = expected.clone();
   wrong_magic[3] = b'1';
   assert!(decode_flush_state(&wrong_magic).is_err());
+  let mut legacy_magic = expected.clone();
+  legacy_magic[3] = b'2';
+  assert!(decode_flush_state(&legacy_magic).is_err());
   let mut bad_flags = expected.clone();
   bad_flags[4 + 8 + 8 + 4 + 1 + 8 + 3] |= 0x80;
   assert!(decode_flush_state(&bad_flags).is_err());
@@ -136,7 +141,7 @@ fn r9k12c_flush_state_codec_stays_legacy_byte_compatible() {
     interrupted: None,
     recovery: None,
   };
-  let plain_raw = legacy_bytes(&plain);
+  let plain_raw = encoded_bytes(&plain);
   assert_eq!(plain.encode(), plain_raw);
   assert_eq!(decode_flush_state(&plain_raw).expect("decode plain"), plain);
 }

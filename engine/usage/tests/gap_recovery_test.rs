@@ -527,27 +527,36 @@ fn gap_without_trusted_batch_keeps_last_safe_hour_and_pauses_publication() -> an
       store.confirmed_usage(owner, 0, 6, budget, &abort).await,
       Err(Error::InvalidUsage)
     ));
-    assert!(matches!(
-      recover(
-        &store,
-        77,
-        GapEvidence {
-          engine: EngineKind::Pg,
-          node_id: 1,
-          boot_epoch: old,
-          seq: 1,
-          end_hour: 6,
-          row_li: vec![engine_row(1, 10)],
-        }
-      )
-      .await,
-      Err(Error::InvalidUsage)
-    ));
+    // A gap with no interrupted batch is still recoverable from trusted
+    // evidence instead of locking the source forever.
+    let report = recover(
+      &store,
+      77,
+      GapEvidence {
+        engine: EngineKind::Pg,
+        node_id: 1,
+        boot_epoch: old,
+        seq: 1,
+        end_hour: 6,
+        row_li: vec![engine_row(1, 10)],
+      },
+    )
+    .await?;
+    assert_eq!(report.before, Progress::Gap(5));
+    assert_eq!(report.after, Progress::Closed(6));
+    assert_eq!(report.recovered_commit_chunk_cnt, 1);
+    assert_eq!(report.total_chunk_cnt, 1);
+    assert!(!report.already_confirmed);
+    assert_eq!(report.audit.before, Progress::Gap(5));
+    assert_eq!(report.audit.after, Progress::Closed(6));
     let after = store
       .source_progress(EngineKind::Pg, budget, &abort)
       .await?;
-    assert_eq!(find_source(&after, 1).progress, Progress::Gap(5));
-    assert_eq!(find_source(&after, 1).recovery, None);
+    let source = find_source(&after, 1);
+    assert_eq!(source.progress, Progress::Closed(6));
+    assert_eq!(source.interrupted, None);
+    assert_eq!(source.recovery.as_ref(), Some(&report.audit));
+    assert_eq!(engine_rows(&store).await.len(), 1);
     // Zero operator identity and mismatched evidence are rejected.
     assert!(matches!(OperatorId::new(0), Err(Error::InvalidUsage)));
     Ok(())

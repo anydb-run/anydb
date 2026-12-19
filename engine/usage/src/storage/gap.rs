@@ -194,7 +194,7 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
         let opening_byte = snapshot.opening_byte(owner, begin_hour).await?;
         let confirmed_until_hour = snapshot.confirmed_hour_opt().await?.unwrap_or(0);
         let gap_begin = snapshot
-          .latest_checkpoint(owner, end_hour.saturating_add(1))
+          .latest_checkpoint(owner, begin_hour.saturating_add(1))
           .await?
           .map_or(0, |(hour, _)| hour);
         let gap_li = snapshot.scan_gap_li(owner, gap_begin, end_hour).await?;

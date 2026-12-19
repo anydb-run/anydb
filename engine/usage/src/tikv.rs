@@ -33,7 +33,7 @@ use crate::{
     ACTIVE_SHARD_CNT, FlushState, SYS_USAGE_ENGINE_DAILY, SYS_USAGE_ENGINE_HOURLY,
     SYS_USAGE_ORG_DAILY, SYS_USAGE_ORG_HOURLY, SYS_USAGE_STORAGE_GAP, SYS_USAGE_STORAGE_HOURLY,
     active_shard_range, decode_active_key, decode_flush_state, flush_seq_key, org_retention_range,
-    prefix_with, record_table_id,
+    record_table_id,
   },
   owner::{TAIL_LEN, usage_hour},
   progress::{Checkpoint, MeterWriter, Progress},
@@ -924,9 +924,8 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
         cold_fut(|| self.delete_bounded(*target, &hourly, budget, abort)).await?;
         cold_fut(|| self.delete_bounded(*target, &daily, budget, abort)).await?;
         if matches!(target, UsageTarget::Engine(_)) && ledger_cutoff > 0 {
-          let storage_range = ledger_org_range(SYS_USAGE_STORAGE_HOURLY, org_id);
-          cold_fut(|| {
-            self.checkpoint_storage(*target, &storage_range, ledger_cutoff, budget, abort)
+          let blocked = cold_fut(|| {
+            self.checkpoint_storage(*target, org_id, ledger_cutoff, budget, abort)
           })
           .await?;
           for table in [
@@ -934,12 +933,23 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
             SYS_USAGE_CPU_HOURLY,
             SYS_USAGE_STORAGE_GAP,
           ] {
-            let range = ledger_org_range(table, org_id);
+            let range = storage::ledger_org_range(table, org_id);
             cold_fut(|| {
               self.delete_bounded_filtered(
                 *target,
                 &range,
-                |key| Ok(ledger_hour(key, table)? < ledger_cutoff),
+                |key| {
+                  if ledger_hour(key, table)? >= ledger_cutoff {
+                    return Ok(false);
+                  }
+                  if table != SYS_USAGE_CPU_HOURLY {
+                    let owner = storage::row_owner_bytes(key)?;
+                    if storage::owner_blocked(&blocked, owner) {
+                      return Ok(false);
+                    }
+                  }
+                  Ok(true)
+                },
                 budget,
                 abort,
               )
@@ -969,13 +979,6 @@ fn row_of(target: UsageTarget, key: Vec<u8>, value: Vec<u8>) -> Result<UsageRow>
     key: key_buf,
     value: value_buf,
   })
-}
-
-/// Half-open key range of every ledger row belonging to one org.
-fn ledger_org_range(table: i64, org_id: u64) -> KeyRange {
-  let mut prefix = prefix_with(table, ID_LEN);
-  prefix.extend_from_slice(&org_id.to_be_bytes());
-  KeyRange::prefix_range(&prefix)
 }
 
 /// Decodes the UTC hour embedded in one production ledger key.

@@ -22,10 +22,11 @@ use crate::{
   codec::decode_value,
   cpu,
   key::{
-    SYS_USAGE_CPU_HOURLY, SYS_USAGE_ENGINE_DAILY, SYS_USAGE_ENGINE_HOURLY, SYS_USAGE_STORAGE_GAP,
-    SYS_USAGE_STORAGE_HOURLY, decode_engine_key, flush_seq_key, record_table_id,
+    InterruptedBatch, SYS_USAGE_CPU_HOURLY, SYS_USAGE_ENGINE_DAILY, SYS_USAGE_ENGINE_HOURLY,
+    SYS_USAGE_STORAGE_GAP, SYS_USAGE_STORAGE_HOURLY, UNBOUND_EVIDENCE_HASH, decode_engine_key,
+    flush_seq_key, record_table_id,
   },
-  owner::validate_row,
+  owner::{usage_hour, validate_row},
   storage,
   tikv::{MAX_CAS_ROUND, MERGE_CHUNK_CNT, REQUEST_SOURCE, merged_row, sorted_chunks},
 };
@@ -189,6 +190,7 @@ struct StateGuard {
   seq: u64,
   chunk_cnt: u32,
   chunk_mask: Vec<u8>,
+  interrupted: Option<InterruptedBatch>,
 }
 
 impl StateGuard {
@@ -199,6 +201,7 @@ impl StateGuard {
       seq: state.seq,
       chunk_cnt: state.chunk_cnt,
       chunk_mask: state.chunk_mask.clone(),
+      interrupted: state.interrupted.clone(),
     }
   }
 
@@ -208,6 +211,7 @@ impl StateGuard {
       && self.seq == state.seq
       && self.chunk_cnt == state.chunk_cnt
       && self.chunk_mask == state.chunk_mask
+      && self.interrupted == state.interrupted
   }
 }
 
@@ -231,7 +235,7 @@ fn evidence_hash(evidence: &GapEvidence, chunk_li: &[Vec<&UsageRow>]) -> [u8; 32
   ihash::hash256(&raw)
 }
 
-fn validate_evidence_row(engine: EngineKind, row: &UsageRow) -> Result<()> {
+fn validate_evidence_row(engine: EngineKind, row: &UsageRow, end_hour: u64) -> Result<()> {
   if row.target != UsageTarget::Engine(engine) {
     return Err(Error::InvalidUsage);
   }
@@ -240,38 +244,53 @@ fn validate_evidence_row(engine: EngineKind, row: &UsageRow) -> Result<()> {
     // are not valid evidence for an engine keyspace.
     return Err(Error::InvalidUsage);
   }
-  match record_table_id(&row.key).ok_or(Error::InvalidUsage)? {
+  let table = record_table_id(&row.key).ok_or(Error::InvalidUsage)?;
+  let hour = match table {
     SYS_USAGE_ENGINE_HOURLY | SYS_USAGE_ENGINE_DAILY => {
-      let (_, key, _) = decode_engine_key(&row.key).ok_or(Error::InvalidUsage)?;
+      let (_, key, bucket) = decode_engine_key(&row.key).ok_or(Error::InvalidUsage)?;
       let value = decode_value(&row.value).map_err(|_| Error::InvalidUsage)?;
       if key.engine != engine || value.engine() != Some(engine) {
         return Err(Error::InvalidUsage);
+      }
+      if table == SYS_USAGE_ENGINE_DAILY {
+        bucket.checked_mul(24).ok_or(Error::InvalidUsage)?
+      } else {
+        bucket
       }
     }
     SYS_USAGE_CPU_HOURLY => {
       validate_row(row, SYS_USAGE_CPU_HOURLY).map_err(|_| Error::InvalidUsage)?;
       cpu::validate_value(&row.value).map_err(|_| Error::InvalidUsage)?;
+      usage_hour(row, table).map_err(|_| Error::InvalidUsage)?
     }
     SYS_USAGE_STORAGE_HOURLY => {
       validate_row(row, SYS_USAGE_STORAGE_HOURLY).map_err(|_| Error::InvalidUsage)?;
       storage::validate_value(&row.value).map_err(|_| Error::InvalidUsage)?;
+      usage_hour(row, table).map_err(|_| Error::InvalidUsage)?
     }
     SYS_USAGE_STORAGE_GAP => {
       validate_row(row, SYS_USAGE_STORAGE_GAP).map_err(|_| Error::InvalidUsage)?;
       storage::validate_gap_value(&row.value).map_err(|_| Error::InvalidUsage)?;
+      usage_hour(row, table).map_err(|_| Error::InvalidUsage)?
     }
     _ => return Err(Error::InvalidUsage),
+  };
+  if hour >= end_hour {
+    return Err(Error::InvalidUsage);
   }
   Ok(())
 }
 
-fn check_evidence(evidence: &GapEvidence) -> Result<usize> {
-  if evidence.row_li.is_empty() || evidence.end_hour > u64::MAX / HOUR_MS {
+fn check_evidence(evidence: &GapEvidence, current_hour: u64) -> Result<usize> {
+  if evidence.row_li.is_empty()
+    || evidence.end_hour > u64::MAX / HOUR_MS
+    || evidence.end_hour > current_hour
+  {
     return Err(Error::InvalidUsage);
   }
   let mut seen = HashSet::with_capacity(evidence.row_li.len());
   for row in &evidence.row_li {
-    validate_evidence_row(evidence.engine, row)?;
+    validate_evidence_row(evidence.engine, row, evidence.end_hour)?;
     if !seen.insert(row.key.as_slice()) {
       return Err(Error::InvalidUsage);
     }
@@ -287,8 +306,8 @@ struct Prepared<'a> {
 }
 
 impl<'a> Prepared<'a> {
-  fn new(evidence: &'a GapEvidence) -> Result<Self> {
-    let chunk_cnt = check_evidence(evidence)?;
+  fn new(evidence: &'a GapEvidence, current_hour: u64) -> Result<Self> {
+    let chunk_cnt = check_evidence(evidence, current_hour)?;
     let chunks = sorted_chunks(&evidence.row_li);
     if chunks.len() != chunk_cnt {
       return Err(Error::InvalidUsage);
@@ -337,15 +356,19 @@ fn check_state(
   let Progress::Gap(last_hour) = state.progress else {
     return Err(Error::InvalidUsage);
   };
-  let Some(batch) = &state.interrupted else {
+  if evidence.end_hour < last_hour {
     return Err(Error::InvalidUsage);
-  };
-  if batch.boot_epoch != evidence.boot_epoch
-    || batch.seq != evidence.seq
-    || batch.chunk_cnt != chunk_cnt
-    || evidence.end_hour < last_hour
-  {
-    return Err(Error::InvalidUsage);
+  }
+  if let Some(batch) = &state.interrupted {
+    if batch.boot_epoch != evidence.boot_epoch
+      || batch.seq != evidence.seq
+      || batch.chunk_cnt != chunk_cnt
+    {
+      return Err(Error::InvalidUsage);
+    }
+    if batch.evidence_hash != UNBOUND_EVIDENCE_HASH && batch.evidence_hash != *hash {
+      return Err(Error::Conflict { attempt: 0 });
+    }
   }
   Ok(StateCheck::Proceed)
 }
@@ -390,7 +413,7 @@ struct RecoveryTx<'a, B: KvClient> {
 }
 
 impl<B: KvClient> RecoveryTx<'_, B> {
-  async fn commit_chunk(&self, chunk_idx: u32, chunk: &[&UsageRow]) -> Result<bool> {
+  async fn commit_chunk(&mut self, chunk_idx: u32, chunk: &[&UsageRow]) -> Result<bool> {
     let seq_key = flush_seq_key(self.target, self.evidence.node_id);
     for round in 0..MAX_CAS_ROUND {
       ensure_live(self.budget, self.abort)?;
@@ -426,26 +449,46 @@ impl<B: KvClient> RecoveryTx<'_, B> {
         StateCheck::Proceed => {}
         StateCheck::Already(_) => return Ok(false),
       }
-      let batch = remote.interrupted.as_ref().ok_or(Error::InvalidUsage)?;
-      if batch.is_done(chunk_idx) {
+      let done = remote
+        .interrupted
+        .as_ref()
+        .is_some_and(|batch| batch.is_done(chunk_idx));
+      let need_bind = remote
+        .interrupted
+        .as_ref()
+        .is_none_or(|batch| batch.evidence_hash == UNBOUND_EVIDENCE_HASH);
+      if done && !need_bind {
         return Ok(false);
       }
       let mut state = remote;
       let mut mutation_li = Vec::with_capacity(chunk.len() + 1);
-      for (row_idx, row) in chunk.iter().enumerate() {
-        let existing = value_li
-          .get(row_idx + 1)
-          .ok_or(Error::CorruptValue)?
-          .as_deref();
-        if let Some(merged) = merged_row(self.target, row, existing, state.progress)? {
-          mutation_li.push(MutationEntry::put(row.key.as_slice(), &merged));
+      if !done {
+        for (row_idx, row) in chunk.iter().enumerate() {
+          let existing = value_li
+            .get(row_idx + 1)
+            .ok_or(Error::CorruptValue)?
+            .as_deref();
+          if let Some(merged) = merged_row(self.target, row, existing, state.progress)? {
+            mutation_li.push(MutationEntry::put(row.key.as_slice(), &merged));
+          }
         }
       }
-      state
-        .interrupted
-        .as_mut()
-        .ok_or(Error::InvalidUsage)?
-        .mark(chunk_idx);
+      let batch = match state.interrupted.as_mut() {
+        Some(batch) => {
+          if batch.evidence_hash == UNBOUND_EVIDENCE_HASH {
+            batch.evidence_hash = self.hash;
+          }
+          batch
+        }
+        None => state.interrupted.insert(InterruptedBatch {
+          boot_epoch: self.evidence.boot_epoch,
+          seq: self.evidence.seq,
+          chunk_cnt: self.chunk_cnt,
+          chunk_mask: vec![0; FlushState::mask_len(self.chunk_cnt)],
+          evidence_hash: self.hash,
+        }),
+      };
+      batch.mark(chunk_idx);
       mutation_li.push(
         MutationEntry::put(seq_key.as_slice(), &state.encode()).with_assertion(Assertion::Exist),
       );
@@ -461,7 +504,10 @@ impl<B: KvClient> RecoveryTx<'_, B> {
       })
       .await
       {
-        Ok(_) => return Ok(true),
+        Ok(_) => {
+          self.guard = StateGuard::of(&state);
+          return Ok(!done);
+        }
         Err(err) if is_cas_conflict(&err) && round + 1 < MAX_CAS_ROUND => {
           cold_fut(|| anydb_base::cas_backoff_wait(round.saturating_add(1), self.budget)).await?;
         }
@@ -605,7 +651,10 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
       chunks,
       chunk_cnt,
       hash,
-    } = Prepared::new(&recovery.evidence)?;
+    } = Prepared::new(&recovery.evidence, {
+      let now_ms = self.physical_now_ms(budget, abort).await?;
+      now_ms / HOUR_MS
+    })?;
     let operator = recovery.operator.get();
     let target = UsageTarget::Engine(evidence.engine);
     let backend = self.client(target)?;
@@ -634,7 +683,7 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
         });
       }
     };
-    let tx = RecoveryTx {
+    let mut tx = RecoveryTx {
       backend,
       target,
       evidence,

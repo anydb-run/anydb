@@ -89,6 +89,8 @@ const _: () = assert!(SYS_USAGE_TABLE_END <= ZONE_USAGE_END);
 const _: () = assert!(SYS_USAGE_STORAGE_GAP < SYS_USAGE_STORAGE_CHECKPOINT);
 /// Encoded owner prefix width inside a storage ledger key: org, engine, db, user.
 const OWNER_BYTES_LEN: usize = TAIL_LEN - ID_LEN;
+/// Encoded holder prefix width without the user: org, engine, db.
+const HOLDER_PREFIX_LEN: usize = OWNER_BYTES_LEN - ID_LEN;
 
 fn owner_bytes_of(owner: UsageOwner) -> [u8; OWNER_BYTES_LEN] {
   let mut out = [0_u8; OWNER_BYTES_LEN];
@@ -99,27 +101,51 @@ fn owner_bytes_of(owner: UsageOwner) -> [u8; OWNER_BYTES_LEN] {
   out
 }
 
-fn row_owner_bytes(key: &[u8]) -> Result<&[u8]> {
+pub(crate) fn row_owner_bytes(key: &[u8]) -> Result<&[u8]> {
   key
     .get(PREFIX_LEN..PREFIX_LEN + OWNER_BYTES_LEN)
     .ok_or(Error::CorruptValue)
 }
 
-fn checkpoint_key(owner_bytes: &[u8], hour: u64) -> Result<KeyBuf> {
+pub(crate) fn owner_blocked(blocked: &[KeyBuf], owner: &[u8]) -> bool {
+  blocked.iter().any(|entry| entry.as_slice() == owner)
+}
+
+/// Half-open key range of every ledger row belonging to one org.
+pub(crate) fn ledger_org_range(table: i64, org_id: u64) -> KeyRange {
+  let mut prefix = prefix_with(table, ID_LEN);
+  prefix.extend_from_slice(&org_id.to_be_bytes());
+  KeyRange::prefix_range(&prefix)
+}
+
+fn owner_hour_key(table: i64, owner_bytes: &[u8], hour: u64) -> Result<KeyBuf> {
   if owner_bytes.len() != OWNER_BYTES_LEN {
     return Err(Error::CorruptValue);
   }
-  let mut key = prefix_with(SYS_USAGE_STORAGE_CHECKPOINT, TAIL_LEN);
+  let mut key = prefix_with(table, TAIL_LEN);
   key.extend_from_slice(owner_bytes);
   key.extend_from_slice(&hour.to_be_bytes());
   Ok(key)
 }
 
-fn checkpoint_range(owner_bytes: &[u8], begin_hour: u64, end_hour: u64) -> Result<KeyRange> {
+fn checkpoint_key(owner_bytes: &[u8], hour: u64) -> Result<KeyBuf> {
+  owner_hour_key(SYS_USAGE_STORAGE_CHECKPOINT, owner_bytes, hour)
+}
+
+fn owner_hour_range(
+  table: i64,
+  owner_bytes: &[u8],
+  begin_hour: u64,
+  end_hour: u64,
+) -> Result<KeyRange> {
   Ok(KeyRange::with_bound(
-    KeyBound::Included(checkpoint_key(owner_bytes, begin_hour)?.to_vec()),
-    KeyBound::Excluded(checkpoint_key(owner_bytes, end_hour)?.to_vec()),
+    KeyBound::Included(owner_hour_key(table, owner_bytes, begin_hour)?.to_vec()),
+    KeyBound::Excluded(owner_hour_key(table, owner_bytes, end_hour)?.to_vec()),
   ))
+}
+
+fn checkpoint_range(owner_bytes: &[u8], begin_hour: u64, end_hour: u64) -> Result<KeyRange> {
+  owner_hour_range(SYS_USAGE_STORAGE_CHECKPOINT, owner_bytes, begin_hour, end_hour)
 }
 
 fn decode_checkpoint(value: &[u8]) -> Result<u64> {
@@ -548,27 +574,46 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
   /// The scan is page bounded and only touches rows older than `cutoff_hour`.
   /// A checkpoint is written before its holder's expired ledger rows may be
   /// deleted, and an already present checkpoint at `cutoff_hour` is kept.
+  /// Returns owners with an unresolved gap before `cutoff_hour`; neither their
+  /// checkpoint nor their expired ledger rows may advance.
   pub(crate) async fn checkpoint_storage(
     &self,
     target: UsageTarget,
-    range: &KeyRange,
+    org_id: u64,
     cutoff_hour: u64,
     budget: TimeoutBudget,
     abort: &AbortToken,
-  ) -> Result<()> {
+  ) -> Result<Vec<KeyBuf>> {
     if cutoff_hour == 0 {
-      return Ok(());
+      return Ok(Vec::new());
     }
-    let Some((mut cursor, _)) = range.try_to_kv_bounds() else {
-      return Ok(());
-    };
+    let range = ledger_org_range(SYS_USAGE_STORAGE_HOURLY, org_id);
+    let gap_range = ledger_org_range(SYS_USAGE_STORAGE_GAP, org_id);
     cold_fut(|| {
       race(budget, abort, async {
         let snapshot = self.snapshot(target, budget, abort).await?;
+        let mut blocked = Vec::<KeyBuf>::new();
+        snapshot
+          .scan(&gap_range, |row| {
+            validate_row(&row, SYS_USAGE_STORAGE_GAP)?;
+            if row_hour(&row)? >= cutoff_hour {
+              return Ok(());
+            }
+            decode_gap(&row.value)?;
+            let owner = row_owner_bytes(&row.key)?;
+            if !owner_blocked(&blocked, owner) {
+              blocked.push(KeyBuf::from_slice(owner));
+            }
+            Ok(())
+          })
+          .await?;
+        let Some((mut cursor, _)) = range.try_to_kv_bounds() else {
+          return Ok(blocked);
+        };
         let mut seen: Option<KeyBuf> = None;
         let mut pending: Option<PendingCheckpoint> = None;
         loop {
-          let (row_li, more) = snapshot.scan_page_from(range, &mut cursor).await?;
+          let (row_li, more) = snapshot.scan_page_from(&range, &mut cursor).await?;
           if row_li.is_empty() {
             break;
           }
@@ -588,23 +633,27 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
               continue;
             }
             if pending.is_none() {
-              let latest = snapshot
-                .latest_checkpoint_from(owner, cutoff_hour.saturating_add(1))
-                .await?;
-              pending = Some(match latest {
-                Some((cp_hour, _)) if cp_hour == cutoff_hour => PendingCheckpoint::Done,
-                Some((cp_hour, opening)) => PendingCheckpoint::Active {
-                  owner: KeyBuf::from_slice(owner),
-                  base_hour: cp_hour,
-                  opening,
-                  delta: 0,
-                },
-                None => PendingCheckpoint::Active {
-                  owner: KeyBuf::from_slice(owner),
-                  base_hour: 0,
-                  opening: 0,
-                  delta: 0,
-                },
+              pending = Some(if owner_blocked(&blocked, owner) {
+                PendingCheckpoint::Done
+              } else {
+                let latest = snapshot
+                  .latest_checkpoint_from(owner, cutoff_hour.saturating_add(1))
+                  .await?;
+                match latest {
+                  Some((cp_hour, _)) if cp_hour == cutoff_hour => PendingCheckpoint::Done,
+                  Some((cp_hour, opening)) => PendingCheckpoint::Active {
+                    owner: KeyBuf::from_slice(owner),
+                    base_hour: cp_hour,
+                    opening,
+                    delta: 0,
+                  },
+                  None => PendingCheckpoint::Active {
+                    owner: KeyBuf::from_slice(owner),
+                    base_hour: 0,
+                    opening: 0,
+                    delta: 0,
+                  },
+                }
               });
             }
             if let Some(PendingCheckpoint::Active {
@@ -627,7 +676,7 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
             .finish_checkpoint(target, finish, cutoff_hour, budget, abort)
             .await?;
         }
-        Ok(())
+        Ok(blocked)
       })
     })
     .await?
@@ -753,81 +802,17 @@ impl<B: KvClient> Snapshot<'_, B> {
       .await
   }
 
-  async fn read_usage(
-    &self,
-    period: UsagePeriod,
-    owner: UsageOwner,
-  ) -> Result<HashMap<Option<UserId>, Share>> {
-    let mut share = HashMap::<Option<UserId>, Share>::default();
-    self
-      .scan_cpu(period, owner, |user, ns| {
-        let entry = share.entry(user).or_default();
-        entry.cpu_ns = entry.cpu_ns.checked_add(ns).ok_or(Error::CorruptValue)?;
-        Ok(())
-      })
-      .await?;
-    let gap_db_range = KeyRange::prefix_range(&owner.storage_gap_key(0)[..HOLDER_OFFSET]);
-    let Some((gap_db_begin, gap_db_end)) = gap_db_range.try_to_kv_bounds() else {
-      return Ok(HashMap::default());
-    };
-    let mut gap_next_begin = gap_db_begin;
-    let mut gap_user = HashSet::<Option<UserId>>::default();
-    loop {
-      let seek_range = KeyRange::with_bound(
-        KeyBound::Included(gap_next_begin.clone()),
-        if gap_db_end.is_empty() {
-          KeyBound::Unbounded
-        } else {
-          KeyBound::Excluded(gap_db_end.clone())
-        },
-      );
-      let Some(row) = self.scan_forward_one(&seek_range).await? else {
-        break;
-      };
-      let raw = u64::from_be_bytes(
-        row
-          .key
-          .get(HOLDER_OFFSET..HOLDER_OFFSET + ID_LEN)
-          .ok_or(Error::CorruptValue)?
-          .try_into()
-          .map_err(|_| Error::CorruptValue)?,
-      );
-      let user = (raw != 0).then_some(UserId::new(raw));
-      let user_owner = UsageOwner {
-        user_id: user,
-        ..owner
-      };
-      let cp_hour = self
-        .latest_checkpoint(user_owner, period.end_hour.saturating_add(1))
-        .await?
-        .map_or(0, |(hour, _)| hour);
-      let gap_range = KeyRange::with_bound(
-        KeyBound::Included(user_owner.storage_gap_key(cp_hour).to_vec()),
-        KeyBound::Excluded(user_owner.storage_gap_key(period.end_hour).to_vec()),
-      );
-      self
-        .scan(&gap_range, |row| {
-          validate_row(&row, SYS_USAGE_STORAGE_GAP)?;
-          decode_gap(&row.value)?;
-          gap_user.insert(user);
-          Ok(())
-        })
-        .await?;
-      if raw == u64::MAX {
-        break;
-      }
-      let next_raw = raw + 1;
-      let next_owner = UsageOwner {
-        user_id: Some(UserId::new(next_raw)),
-        ..owner
-      };
-      gap_next_begin = next_owner.storage_gap_key(0).to_vec();
-    }
-    let db_range = KeyRange::prefix_range(&owner.storage_key(0)[..HOLDER_OFFSET]);
+  /// Distinct holders present in one storage ledger table under `owner`.
+  async fn holder_user_li(&self, table: i64, owner: UsageOwner) -> Result<Vec<Option<UserId>>> {
+    let bytes = owner_bytes_of(owner);
+    let mut prefix = prefix_with(table, TAIL_LEN);
+    prefix.extend_from_slice(&bytes[..HOLDER_PREFIX_LEN]);
+    let db_range = KeyRange::prefix_range(&prefix);
     let Some((db_begin, db_end)) = db_range.try_to_kv_bounds() else {
-      return Ok(HashMap::default());
+      return Ok(Vec::new());
     };
     let mut next_begin = db_begin;
+    let mut user_li = Vec::new();
     loop {
       let seek_range = KeyRange::with_bound(
         KeyBound::Included(next_begin.clone()),
@@ -848,7 +833,64 @@ impl<B: KvClient> Snapshot<'_, B> {
           .try_into()
           .map_err(|_| Error::CorruptValue)?,
       );
-      let user = (raw != 0).then_some(UserId::new(raw));
+      user_li.push((raw != 0).then_some(UserId::new(raw)));
+      if raw == u64::MAX {
+        break;
+      }
+      let next_owner = UsageOwner {
+        user_id: Some(UserId::new(raw + 1)),
+        ..owner
+      };
+      let next_bytes = owner_bytes_of(next_owner);
+      let mut next = prefix_with(table, TAIL_LEN);
+      next.extend_from_slice(&next_bytes);
+      next.extend_from_slice(&0_u64.to_be_bytes());
+      next_begin = next.to_vec();
+    }
+    Ok(user_li)
+  }
+
+  async fn read_usage(
+    &self,
+    period: UsagePeriod,
+    owner: UsageOwner,
+  ) -> Result<HashMap<Option<UserId>, Share>> {
+    let mut share = HashMap::<Option<UserId>, Share>::default();
+    self
+      .scan_cpu(period, owner, |user, ns| {
+        let entry = share.entry(user).or_default();
+        entry.cpu_ns = entry.cpu_ns.checked_add(ns).ok_or(Error::CorruptValue)?;
+        Ok(())
+      })
+      .await?;
+    let mut gap_user = HashSet::<Option<UserId>>::default();
+    for user in self.holder_user_li(SYS_USAGE_STORAGE_GAP, owner).await? {
+      let user_owner = UsageOwner {
+        user_id: user,
+        ..owner
+      };
+      let cp_hour = self
+        .latest_checkpoint(user_owner, period.begin_hour.saturating_add(1))
+        .await?
+        .map_or(0, |(hour, _)| hour);
+      let gap_range = KeyRange::with_bound(
+        KeyBound::Included(user_owner.storage_gap_key(cp_hour).to_vec()),
+        KeyBound::Excluded(user_owner.storage_gap_key(period.end_hour).to_vec()),
+      );
+      self
+        .scan(&gap_range, |row| {
+          validate_row(&row, SYS_USAGE_STORAGE_GAP)?;
+          decode_gap(&row.value)?;
+          gap_user.insert(user);
+          Ok(())
+        })
+        .await?;
+    }
+    let mut storage_user = HashSet::<Option<UserId>>::default();
+    for table in [SYS_USAGE_STORAGE_HOURLY, SYS_USAGE_STORAGE_CHECKPOINT] {
+      storage_user.extend(self.holder_user_li(table, owner).await?);
+    }
+    for user in storage_user {
       let user_owner = UsageOwner {
         user_id: user,
         ..owner
@@ -872,15 +914,6 @@ impl<B: KvClient> Snapshot<'_, B> {
       if storage != StorageUsage::default() {
         share.entry(user).or_default().storage = storage;
       }
-      if raw == u64::MAX {
-        break;
-      }
-      let next_raw = raw + 1;
-      let next_owner = UsageOwner {
-        user_id: Some(UserId::new(next_raw)),
-        ..owner
-      };
-      next_begin = next_owner.storage_key(0).to_vec();
     }
     for user in gap_user {
       let entry = share.entry(user).or_default();

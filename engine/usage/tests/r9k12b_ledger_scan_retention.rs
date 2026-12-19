@@ -220,14 +220,17 @@ fn r9k12b_retention_stops_at_confirmed_hour_and_keeps_unconfirmed_ledger() -> Re
       .await?;
 
     // The sweep requested hour ten but confirmation stopped at hour six.
+    // An unresolved gap before the cutoff blocks the storage checkpoint and
+    // keeps that holder's expired storage ledger and gap rows, while CPU
+    // retention still stops at the confirmed hour.
     assert_eq!(
       ledger_hour_li(&store, SYS_USAGE_STORAGE_HOURLY).await?,
-      vec![6]
+      vec![0, 1, 2, 3, 4, 5, 6]
     );
     assert_eq!(ledger_hour_li(&store, SYS_USAGE_CPU_HOURLY).await?, vec![6]);
     assert_eq!(
       ledger_hour_li(&store, SYS_USAGE_STORAGE_GAP).await?,
-      vec![6]
+      vec![1, 6]
     );
     let after = store.storage_report(owner, 6, 7, budget, &abort).await?;
     let after_opening = store.storage_opening(owner, 6, budget, &abort).await?;

@@ -8,7 +8,7 @@ use crate::{
   Error, FlushState, FlushToken, HOUR_MS, InterruptedBatch, RecoveryAudit, Result,
   SYS_USAGE_FLUSH_SEQ, TiKvUsageStore, UsageTarget,
   cancel::{boxed_fut, cold_fut, race},
-  key::writer_id,
+  key::{UNBOUND_EVIDENCE_HASH, writer_id},
   table_range,
   tikv::Snapshot,
 };
@@ -132,6 +132,7 @@ fn capture_batch(state: &FlushState) -> Option<InterruptedBatch> {
     seq: state.seq,
     chunk_cnt: state.chunk_cnt,
     chunk_mask: state.chunk_mask.clone(),
+    evidence_hash: UNBOUND_EVIDENCE_HASH,
   })
 }
 
