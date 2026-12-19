@@ -496,3 +496,56 @@ fn pushdown_policy_guards_arithmetic_and_cast() {
     .is_local()
   );
 }
+
+#[test]
+fn regexp_replace_pushdown_requires_exact_literals() {
+  let text_hint = [ColumnHint::new(SqlType::Text)];
+  let arg_li = [ExprId(0), ExprId(1), ExprId(2)];
+  let policy = |nodes: &[ExprNode]| {
+    is_tikv_pushable(
+      &ExprIr::new(nodes, &arg_li),
+      ExprId(3),
+      &SchemaHint::new(&text_hint, &[]),
+      EvalPolicy::PG,
+    )
+  };
+  let safe = [
+    ExprNode::Column(0),
+    ExprNode::Text(r"^https?://(?:www\.)?([^/]+)/.*$"),
+    ExprNode::Text(r"\1"),
+    call(FuncId::RegexpReplace, 3),
+  ];
+  assert!(!policy(&safe).is_local());
+
+  let unanchored = [
+    ExprNode::Column(0),
+    ExprNode::Text(r"https?://([^/]+)"),
+    ExprNode::Text(r"\1"),
+    call(FuncId::RegexpReplace, 3),
+  ];
+  assert!(policy(&unanchored).is_local());
+
+  let unsupported_template = [
+    ExprNode::Column(0),
+    ExprNode::Text(r"^(a)$"),
+    ExprNode::Text(r"\&"),
+    call(FuncId::RegexpReplace, 3),
+  ];
+  assert!(policy(&unsupported_template).is_local());
+
+  let optional_group = [
+    ExprNode::Column(0),
+    ExprNode::Text(r"^(a)?b$"),
+    ExprNode::Text(r"\1"),
+    call(FuncId::RegexpReplace, 3),
+  ];
+  assert!(policy(&optional_group).is_local());
+
+  let pattern_column = [
+    ExprNode::Column(0),
+    ExprNode::Column(1),
+    ExprNode::Text(r"x"),
+    call(FuncId::RegexpReplace, 3),
+  ];
+  assert!(policy(&pattern_column).is_local());
+}

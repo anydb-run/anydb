@@ -397,6 +397,15 @@ impl AggState {
     self.feed_ordered(value, &[])
   }
 
+  /// Counts one borrowed non-null contribution.
+  pub(crate) fn feed_count_borrowed(&mut self, is_null: bool) {
+    if !is_null
+      && let Self::Count(count) = self
+    {
+      *count = count.saturating_add(1);
+    }
+  }
+
   /// Feeds one contribution together with the aggregate-local sort key.
   pub(crate) fn feed_ordered(
     &mut self,

@@ -206,6 +206,18 @@ impl ScalarExpr {
     }
   }
 
+  /// Column slot when the expression is a plain column reference.
+  pub fn direct_column(&self) -> Option<usize> {
+    match self {
+      Self::Col(col) => Some(*col),
+      Self::Bound(bound) => match bound.plan.expr_node_li.get(bound.expr.index()) {
+        Some(ExprNode::Column(slot)) => usize::try_from(*slot).ok(),
+        _ => None,
+      },
+      Self::Const(_) | Self::ColOffset { .. } | Self::LaneBound(_) | Self::Unnest(_) => None,
+    }
+  }
+
   /// Evaluates against `ctx`'s dialect policy and system-view host.
   pub fn eval_with_col_li_in<'a, D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     &self,

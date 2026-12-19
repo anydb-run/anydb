@@ -464,7 +464,7 @@ fn partial_aggregate_compiles_over_a_zero_column_scan() -> TestResult {
     return Err("expected a table scan below the aggregation".into());
   };
   assert_eq!(column_li.len(), 1, "TiKV needs one column to count rows");
-  assert_eq!(column_li[0].column_id, 1);
+  assert_eq!(column_li[0].column_id, -1);
   assert!(column_li[0].pk_handle);
   let layout = compiled
     .partial_agg

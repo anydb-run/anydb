@@ -52,8 +52,18 @@ pub(super) fn func_info(
     }
   }
   let substring_ok = !matches!(id, FuncId::Substr | FuncId::Substring)
-    || substring_args_exact(&arg_info_li, eval_policy, ir, arg_li);
-  let (policy, kind) = func_class(id, &arg_info_li, base, collation, eval_policy, substring_ok);
+    || substring_args_exact(&arg_info_li, eval_policy, ir, arg_li.clone());
+  let regexp_replace_ok = !matches!(id, FuncId::RegexpReplace)
+    || regexp_replace_args_exact(ir, arg_li);
+  let (policy, kind) = func_class(
+    id,
+    &arg_info_li,
+    base,
+    collation,
+    eval_policy,
+    substring_ok,
+    regexp_replace_ok,
+  );
   NodeInfo {
     policy,
     kind: Some(kind),
@@ -74,6 +84,7 @@ fn func_class(
   collation: CollationHint,
   eval_policy: EvalPolicy,
   substring_ok: bool,
+  regexp_replace_ok: bool,
 ) -> (TiKvPushdownPolicy, SqlType) {
   let local = TiKvPushdownPolicy::LocalOnly;
   if is_vector_func(id) {
@@ -168,6 +179,17 @@ fn func_class(
         && !eval_policy.empty_str_is_null;
       (if safe { base } else { local }, SqlType::Int4)
     }
+    // TiKV replaces every match by default while PostgreSQL replaces the first
+    // one; an anchored pattern has at most one match, and the literal checks
+    // keep TiKV's replacement parser and capture errors equivalent.
+    FuncId::RegexpReplace => {
+      let safe = arg_li.len() == 3
+        && arg_li.iter().all(|info| is_text(info.kind))
+        && collation == CollationHint::C
+        && !eval_policy.empty_str_is_null
+        && regexp_replace_ok;
+      (if safe { base } else { local }, SqlType::Text)
+    }
     // `crc32` hashes the same bytes, but TiKV returns a signed 64-bit value
     // while the local result is `int4`, so the signatures do not match.
     FuncId::Crc32 => (local, SqlType::Int4),
@@ -216,6 +238,165 @@ fn substring_args_exact(
     Some(len_id) => int_literal_value(ir, *len_id).is_some_and(|len| len >= 0),
     None => true,
   }
+}
+
+/// Whether `regexp_replace` literals have identical TiKV and PostgreSQL semantics.
+fn regexp_replace_args_exact(ir: &ExprIr<'_>, arg_range: Range<u32>) -> bool {
+  let Some(arg_id_li) = ir.arg_slice(arg_range) else {
+    return false;
+  };
+  if arg_id_li.len() != 3 {
+    return false;
+  }
+  let Some(pattern) = text_literal_value(ir, arg_id_li[1]) else {
+    return false;
+  };
+  let Some(replacement) = text_literal_value(ir, arg_id_li[2]) else {
+    return false;
+  };
+  regexp_replace_literal_safe(pattern, replacement)
+}
+
+/// Reads a text literal by expression identifier.
+fn text_literal_value<'a>(ir: &'a ExprIr<'_>, id: ExprId) -> Option<&'a str> {
+  match ir.node(id)? {
+    ExprNode::Text(text) => Some(text),
+    _ => None,
+  }
+}
+
+/// Checks anchored patterns and simple templates across both regex engines.
+fn regexp_replace_literal_safe(pattern: &str, replacement: &str) -> bool {
+  let Ok(regex) = regex::Regex::new(pattern) else {
+    return false;
+  };
+  if !pattern.starts_with('^') || pattern.contains('\n') {
+    return false;
+  }
+  if !pattern_flags_safe(pattern) {
+    return false;
+  }
+  let mut reference_li = SmallVec::<[u8; 4]>::new();
+  let mut chars = replacement.chars();
+  while let Some(ch) = chars.next() {
+    if ch != '\\' {
+      continue;
+    }
+    match chars.next() {
+      Some('\\') => {}
+      Some(digit @ '1'..='9') => reference_li.push(digit as u8 - b'0'),
+      _ => return false,
+    }
+  }
+  let group_cnt = regex.captures_len().saturating_sub(1);
+  if reference_li
+    .iter()
+    .any(|digit| usize::from(*digit) > group_cnt)
+  {
+    return false;
+  }
+  if reference_li.is_empty() {
+    return true;
+  }
+  // TiKV errors on a non-participating capture group while PostgreSQL expands
+  // it as empty; only a single mandatory group one is proven equivalent.
+  regex.captures_len() == 2
+    && reference_li.iter().all(|digit| *digit == 1)
+    && capture_group_mandatory(pattern)
+}
+
+/// Rejects inline regex flags and lookaround groups TiKV cannot compile.
+fn pattern_flags_safe(pattern: &str) -> bool {
+  let bytes = pattern.as_bytes();
+  let mut index = 0;
+  while index + 1 < bytes.len() {
+    match bytes[index] {
+      b'\\' => index += 2,
+      b'[' => {
+        index += 1;
+        while index < bytes.len() && bytes[index] != b']' {
+          if bytes[index] == b'\\' {
+            index += 1;
+          }
+          index += 1;
+        }
+        index += 1;
+      }
+      b'(' if bytes[index + 1] == b'?' && bytes.get(index + 2) != Some(&b':') => {
+        return false;
+      }
+      _ => index += 1,
+    }
+  }
+  true
+}
+
+/// Whether the pattern's sole capture group always participates in a match.
+fn capture_group_mandatory(pattern: &str) -> bool {
+  let bytes = pattern.as_bytes();
+  let mut group_li: Vec<(usize, bool, Option<usize>, bool)> = Vec::new();
+  let mut stack: Vec<usize> = Vec::new();
+  let mut capture_index = None;
+  let mut index = 0;
+  while index < bytes.len() {
+    match bytes[index] {
+      b'\\' => index += 2,
+      b'[' => {
+        index += 1;
+        while index < bytes.len() && bytes[index] != b']' {
+          if bytes[index] == b'\\' {
+            index += 1;
+          }
+          index += 1;
+        }
+        index += 1;
+      }
+      b'(' => {
+        let noncapturing =
+          bytes.get(index + 1) == Some(&b'?') && bytes.get(index + 2) == Some(&b':');
+        if !noncapturing && capture_index.is_none() {
+          capture_index = Some(group_li.len());
+        }
+        let parent = stack.last().copied();
+        group_li.push((index, noncapturing, parent, false));
+        stack.push(group_li.len() - 1);
+        index += if noncapturing { 3 } else { 1 };
+      }
+      b')' => {
+        if let Some(group) = stack.pop() {
+          let after = &bytes[index + 1..];
+          let optional = matches!(after.first(), Some(b'?' | b'*'))
+            || (after.first() == Some(&b'{')
+              && after
+                .iter()
+                .position(|byte| *byte == b'}')
+                .map(|end| &after[1..end])
+                .and_then(|inner| inner.split(|byte| *byte == b',').next())
+                .is_some_and(|min| min.trim_ascii() == b"0".as_slice()));
+          let group_tuple = &mut group_li[group];
+          group_tuple.0 = index;
+          group_tuple.3 = optional;
+        }
+        index += 1;
+      }
+      _ => index += 1,
+    }
+  }
+  let Some(capture) = capture_index else {
+    return false;
+  };
+  if capture >= group_li.len() || group_li[capture].1 || group_li[capture].3 {
+    return false;
+  }
+  let mut parent = group_li[capture].2;
+  while let Some(group) = parent {
+    let (_end, _noncapturing, next_parent, optional) = group_li[group];
+    if optional {
+      return false;
+    }
+    parent = next_parent;
+  }
+  true
 }
 
 /// Integer value of a literal node, looking through a widening cast.

@@ -1,6 +1,6 @@
 use core::ops::Range;
 
-use anydb_base::{ColId, IndexId};
+use anydb_base::{ColId, HandleKind, IndexId};
 use anydb_catalog::{ConstraintKind, TableMeta};
 use anydb_copr::{column_ref, compile_expr_ir, int_literal, order_by};
 use anydb_expr::{ColumnHint, SchemaHint};
@@ -476,8 +476,18 @@ fn compile_dag_scan(
       let mut col_li = dag_scan_col_li(plan, scan_node.col_li.clone())?;
       // TiKV derives a batch's row count from its first output column, so a
       // zero-column table scan reports every row as absent. `COUNT(*)` prunes
-      // the scan to zero columns; keep one tiny physical column so the scan
-      // still emits its row count.
+      // the scan to zero columns; expose the synthetic integer handle when
+      // possible so TiKV stays key-only, otherwise keep one physical column.
+      if col_li.is_empty()
+        && table.handle_kind() == HandleKind::IntHandle
+      {
+        return Ok((
+          DagPlan::table_scan(table.phys_table_id, vec![synthetic_handle_column()]),
+          vec![SqlType::Int8],
+          vec![ColumnHint::new(SqlType::Int8)],
+          scan_node_col_cnt(node),
+        ));
+      }
       if col_li.is_empty()
         && let Some(fallback) = scan_fallback_col(table)
       {
@@ -524,6 +534,23 @@ fn compile_dag_scan(
       Ok((dag, row_ty, hint_li, scan_node_col_cnt(node)))
     }
     _ => Err(Error::Invalid("pushed DAG does not start with a scan")),
+  }
+}
+
+/// Synthetic TiKV column carrying the integer row handle as a key-only value.
+fn synthetic_handle_column() -> tipb::ColumnInfo {
+  let field = storage_field_type(SqlType::Int8);
+  tipb::ColumnInfo {
+    column_id: -1,
+    tp: field.tp,
+    collation: field.collate,
+    column_len: field.flen,
+    decimal: field.decimal,
+    flag: i32::try_from(field.flag).unwrap_or(0),
+    elem_li: Vec::new(),
+    default_val: Vec::new(),
+    pk_handle: true,
+    array: false,
   }
 }
 

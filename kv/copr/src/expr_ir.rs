@@ -804,6 +804,11 @@ pub(super) fn func_expr(
         arg_expr_li,
       ))
     }
+    FuncId::RegexpReplace => Ok(scalar(
+      ScalarFuncSig::RegexpReplaceSig,
+      SqlType::Text,
+      arg_expr_li,
+    )),
     _ => Err(KvError::Coprocessor("unsupported scalar function")),
   }
 }

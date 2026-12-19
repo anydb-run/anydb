@@ -167,6 +167,24 @@ pub(crate) fn feed_group_row_opt<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
       feed_partial(state, agg_index, agg.func, &partial_row, partial)?;
       continue;
     }
+    if agg.func == AggFunc::Count
+      && agg.order_li.is_empty()
+      && let Some(slot) = agg.arg.as_ref().and_then(ScalarExpr::direct_column)
+    {
+      let value = col_li.get(slot).copied().unwrap_or(Datum::Null);
+      if let Some(distinct) = state
+        .distinct_li
+        .get_mut(agg_index)
+        .and_then(Option::as_mut)
+        && !distinct.insert_datum(&value, distinct_key_buf)?
+      {
+        continue;
+      }
+      if let Some(state_slot) = state.state_li.get_mut(agg_index) {
+        state_slot.feed_count_borrowed(value.is_null());
+      }
+      continue;
+    }
     let is_object = matches!(agg.func, AggFunc::JsonbObjectAgg | AggFunc::JsonObjectAgg);
     let pair_value = if is_object {
       match &agg.delim {
