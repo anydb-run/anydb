@@ -10,9 +10,9 @@ use ipnet::IpNet;
 use jiff::Timestamp;
 use uuid::Uuid;
 
-use super::temporal::{interval_cmp_micro, time_tz_utc, time_tz_utc_micro};
+use super::temporal::interval_cmp_micro;
 use crate::{
-  datum::{Datum, OwnedDatum, SqlInterval},
+  datum::{Datum, OwnedDatum, SqlInterval, inet_cmp, timetz_cmp, timetz_utc},
   error::Error,
   json::{JsonbDoc, JsonbRef},
   numeric::{CompactI128, CompactU128, SqlDecimal},
@@ -314,6 +314,13 @@ fn decode_inet_bytes(slice: &[u8]) -> Option<IpNet> {
   }
 }
 
+/// Decodes `timetz` bytes into microseconds and the offset east of UTC.
+fn decode_time_tz(raw: &[u8]) -> Option<(i64, i32)> {
+  let micro = i64::from_le_bytes(raw.get(..8)?.try_into().ok()?);
+  let offset = i32::from_le_bytes(raw.get(8..12)?.try_into().ok()?);
+  Some((micro, offset))
+}
+
 /// Canonical equality key for one element, or `None` when the datum kind does
 /// not match the declared element type.
 pub(super) fn set_key_of_elem(ty: SqlType, item: &OwnedDatum) -> Option<Vec<u8>> {
@@ -345,7 +352,10 @@ pub(super) fn set_key_of_elem(ty: SqlType, item: &OwnedDatum) -> Option<Vec<u8>>
       Some(normalize_f64(*value).to_le_bytes().to_vec())
     }
     (SqlType::TimeTz, OwnedDatum::TimeTz(micro, offset)) => {
-      Some(time_tz_utc(*micro, *offset).to_le_bytes().to_vec())
+      let mut key = Vec::with_capacity(20);
+      key.extend_from_slice(&timetz_utc(*micro, *offset).to_le_bytes());
+      key.extend_from_slice(&offset.to_le_bytes());
+      Some(key)
     }
     (SqlType::Interval, OwnedDatum::Interval(value)) => {
       Some(value.cmp_micro().to_le_bytes().to_vec())
@@ -482,7 +492,7 @@ pub(super) fn owned_array_elem_eq(left: &OwnedDatum, right: &OwnedDatum) -> bool
       (a.is_nan() && b.is_nan()) || *a == f64::from(*b)
     }
     (OwnedDatum::TimeTz(a_micro, a_offset), OwnedDatum::TimeTz(b_micro, b_offset)) => {
-      time_tz_utc(*a_micro, *a_offset) == time_tz_utc(*b_micro, *b_offset)
+      timetz_cmp(*a_micro, *a_offset, *b_micro, *b_offset) == Ordering::Equal
     }
     (OwnedDatum::Interval(a), OwnedDatum::Interval(b)) => a.cmp_micro() == b.cmp_micro(),
     (OwnedDatum::Vector(a), OwnedDatum::Vector(b)) => {
@@ -602,13 +612,16 @@ pub(super) fn cmp_elem_slice(ty: SqlType, l: &[u8], r: &[u8]) -> Ordering {
       lv.cmp(&rv)
     }
     SqlType::TimeTz => {
-      let lv = time_tz_utc_micro(l);
-      let rv = time_tz_utc_micro(r);
-      lv.cmp(&rv)
+      match (decode_time_tz(l), decode_time_tz(r)) {
+        (Some((l_micro, l_off)), Some((r_micro, r_off))) => {
+          timetz_cmp(l_micro, l_off, r_micro, r_off)
+        }
+        _ => l.cmp(r),
+      }
     }
     SqlType::Interval => interval_cmp_micro(l).cmp(&interval_cmp_micro(r)),
     SqlType::Inet | SqlType::Cidr => match (decode_inet_bytes(l), decode_inet_bytes(r)) {
-      (Some(lv), Some(rv)) => lv.cmp(&rv),
+      (Some(lv), Some(rv)) => inet_cmp(&lv, &rv),
       _ => l.cmp(r),
     },
     SqlType::Vector => cmp_vector(l, r),

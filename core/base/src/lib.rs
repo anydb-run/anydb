@@ -67,7 +67,7 @@ pub use crypto::{
   random_fill, sha1, sha256,
 };
 pub use datum::{
-  Datum, MICRO_PER_DAY, OwnedDatum, SEC_PER_DAY, SqlInterval, inet_cmp, write_date,
+  Datum, MICRO_PER_DAY, OwnedDatum, SEC_PER_DAY, SqlInterval, inet_cmp, timetz_cmp, write_date,
   write_hex_bytea, write_time, write_time_tz, write_timestamp,
 };
 pub use diag::{PgDiag, SqlDiag};

@@ -32,6 +32,22 @@ pub fn inet_cmp(left: &IpNet, right: &IpNet) -> Ordering {
   }
 }
 
+/// Microseconds after UTC midnight for a `timetz` value and its east offset.
+#[inline]
+pub(crate) fn timetz_utc(micro: i64, offset: i32) -> i128 {
+  i128::from(micro) - i128::from(offset) * 1_000_000
+}
+
+/// Compares two `timetz` values in PostgreSQL `timetz` order.
+///
+/// Offsets are seconds east of UTC while PostgreSQL stores its zone field west
+/// of UTC, so equal UTC instants order the larger east offset first.
+pub fn timetz_cmp(a_micro: i64, a_off: i32, b_micro: i64, b_off: i32) -> Ordering {
+  timetz_utc(a_micro, a_off)
+    .cmp(&timetz_utc(b_micro, b_off))
+    .then_with(|| b_off.cmp(&a_off))
+}
+
 /// PostgreSQL order for two IPv4 networks.
 fn inet_cmp_v4(left: &Ipv4Net, right: &Ipv4Net) -> Ordering {
   let left_addr = left.addr().octets();

@@ -15,7 +15,10 @@ use super::{
   },
   text::parse_hex_bytea,
 };
-use crate::{datum::Datum, error::Error, json::JsonbDoc, numeric::SqlDecimal, sql_type::SqlType};
+use crate::{
+  datum::Datum, error::Error, json::JsonbDoc, numeric::SqlDecimal, sql_type::SqlType,
+  vector::{VectorBracket, parse_vector_text},
+};
 
 /// Builder constructing a single-allocation flat [`SqlArray`].
 pub struct SqlArrayBuilder {
@@ -335,8 +338,12 @@ impl SqlArrayBuilder {
         self.push_varlen_with(|blob| encode_inet_bytes(net, blob))?;
       }
       Datum::Vector(vec) if self.elem_ty == SqlType::Vector => {
+        if !vec.iter().all(|value| value.is_finite()) {
+          return Err(Error::NumericNotFinite);
+        }
         self.push_varlen_with(|blob| {
           for &val in vec {
+            let val = if val == 0.0 { 0.0 } else { val };
             blob.extend_from_slice(&val.to_le_bytes());
           }
         })?;
@@ -488,8 +495,7 @@ impl SqlArrayBuilder {
         self.push_fixed_bytes(&tmp)?;
       }
       SqlType::Vector => {
-        let val_li = super::temporal::parse_vector(raw.trim())
-          .ok_or(Error::InvalidText("invalid vector array element"))?;
+        let val_li = parse_vector_text(raw.trim(), VectorBracket::Square)?;
         self.push_varlen_with(|blob| {
           for value in val_li {
             blob.extend_from_slice(&value.to_le_bytes());

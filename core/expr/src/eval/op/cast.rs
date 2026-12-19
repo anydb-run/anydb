@@ -7,7 +7,8 @@ use std::{
 };
 
 use anydb_base::{
-  Datum, JsonbDoc, OwnedDatum, SqlArrayBuilder, SqlDecimal, SqlType, parse_array_text,
+  Datum, JsonbDoc, OwnedDatum, SqlArrayBuilder, SqlDecimal, SqlType, VectorBracket,
+  parse_array_text, parse_vector_text,
 };
 use anydb_fts_core::{TsConfig, parse_or_tokenize_vector, to_tsquery};
 use anydb_int::{ExtInt, ExtIntError, Int128 as Ext128, Uint128 as ExtU128};
@@ -544,31 +545,11 @@ pub(crate) fn cast_to_vector<'a>(value: Datum<'a>, ctx: &'a EvalCtx<'a>) -> Resu
       Ok(Datum::Vector(ctx.alloc_vector_owned(out)))
     }
     Datum::Text(raw) => {
-      let inner = raw
-        .trim_ascii()
-        .strip_prefix('[')
-        .and_then(|rest| rest.strip_suffix(']'))
-        .ok_or(Error::InvalidCast(Box::new(CastPairData {
-          from: "text",
-          to: "vector",
-        })))?;
-      if inner.trim_ascii().is_empty() {
+      let value_li = parse_vector_text(raw, VectorBracket::Square)?;
+      if value_li.is_empty() {
         return Ok(Datum::Vector(ctx.alloc_vector(&[])));
       }
-      let mut out = Vec::new();
-      for part in inner.split(',') {
-        let val = part.trim_ascii().parse::<f32>().map_err(|_| {
-          Error::InvalidCast(Box::new(CastPairData {
-            from: "text",
-            to: "vector",
-          }))
-        })?;
-        if !val.is_finite() {
-          return Err(Error::InvalidArgument("vector element must be finite"));
-        }
-        out.push(if val == 0.0 { 0.0 } else { val });
-      }
-      Ok(Datum::Vector(ctx.alloc_vector_owned(out)))
+      Ok(Datum::Vector(ctx.alloc_vector_owned(value_li)))
     }
     other => Err(Error::TypeMismatch(Box::new(TypeMismatchData {
       expected: "vector",

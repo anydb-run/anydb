@@ -1,7 +1,7 @@
 //! Round-two edge cases: calendar formatting, CASE tail jumps, array append,
 //! operator dispatch order and dialect policies.
 
-use anydb_base::{Datum, OwnedDatum, SqlDecimal, SqlInterval, SqlType};
+use anydb_base::{Datum, OwnedDatum, SqlArray, SqlDecimal, SqlInterval, SqlType};
 use anydb_expr::{
   BinaryOp, Error, EvalCtx, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, UnaryOp, eval_row,
 };
@@ -384,11 +384,12 @@ fn timetz_comparison_uses_i128_utc_offset() -> Result<(), Error> {
       Datum::TimeTz(i64::MAX, 0),
       BinaryOp::Gt,
     ),
-    // Equal UTC instants fall back to the raw offset.
+    // Equal UTC instants order the larger east offset first, matching
+    // PostgreSQL's west-positive zone field.
     (
       Datum::TimeTz(0, 0),
       Datum::TimeTz(3_600_000_000, 3600),
-      BinaryOp::Lt,
+      BinaryOp::Gt,
     ),
   ];
   for (left, right, op) in case_li {
@@ -408,6 +409,97 @@ fn timetz_comparison_uses_i128_utc_offset() -> Result<(), Error> {
       "{left:?} {op:?} {right:?}"
     );
   }
+  Ok(())
+}
+
+#[test]
+fn timetz_comparison_orders_equal_instants_by_offset() -> Result<(), Error> {
+  let node_li = [
+    ExprNode::Text("13:00:00+01"),
+    ExprNode::Cast {
+      arg: ExprId(0),
+      to: SqlType::TimeTz,
+      type_mod: -1,
+    },
+    ExprNode::Text("12:00:00+00"),
+    ExprNode::Cast {
+      arg: ExprId(2),
+      to: SqlType::TimeTz,
+      type_mod: -1,
+    },
+    ExprNode::Binary {
+      op: BinaryOp::Lt,
+      left: ExprId(1),
+      right: ExprId(3),
+    },
+  ];
+  assert_eq!(
+    eval(&node_li, &[], ExprId(4), &[], EvalPolicy::PG)?.as_datum(),
+    Datum::Bool(true)
+  );
+  Ok(())
+}
+
+#[test]
+fn timetz_array_operators_distinguish_offsets() -> Result<(), Error> {
+  let plus_one = SqlArray::parse_pg_text(SqlType::TimeTz, b"{13:00:00+01}")?;
+  let utc = SqlArray::parse_pg_text(SqlType::TimeTz, b"{12:00:00+00}")?;
+  let array_li = [Datum::Array(plus_one.as_ref()), Datum::Array(utc.as_ref())];
+
+  let eq_node = [
+    ExprNode::Column(0),
+    ExprNode::Column(1),
+    ExprNode::Binary {
+      op: BinaryOp::Eq,
+      left: ExprId(0),
+      right: ExprId(1),
+    },
+  ];
+  assert_eq!(
+    eval(&eq_node, &[], ExprId(2), &array_li, EvalPolicy::PG)?.as_datum(),
+    Datum::Bool(false)
+  );
+
+  let contains_node = [
+    ExprNode::Column(0),
+    ExprNode::Column(1),
+    call(FuncId::ArrayContains, 2),
+  ];
+  let func_arg_li = [ExprId(0), ExprId(1)];
+  assert_eq!(
+    eval(&contains_node, &func_arg_li, ExprId(2), &array_li, EvalPolicy::PG)?.as_datum(),
+    Datum::Bool(false)
+  );
+
+  let any_node = [
+    ExprNode::Column(0),
+    ExprNode::Column(1),
+    call(FuncId::ArrayAnyEq, 2),
+  ];
+  let plus_one_needle = [Datum::TimeTz(46_800_000_000, 3_600), array_li[1]];
+  assert_eq!(
+    eval(
+      &any_node,
+      &func_arg_li,
+      ExprId(2),
+      &plus_one_needle,
+      EvalPolicy::PG
+    )?
+    .as_datum(),
+    Datum::Bool(false)
+  );
+  let matching_needle = [Datum::TimeTz(46_800_000_000, 3_600), array_li[0]];
+  assert_eq!(
+    eval(
+      &any_node,
+      &func_arg_li,
+      ExprId(2),
+      &matching_needle,
+      EvalPolicy::PG
+    )?
+    .as_datum(),
+    Datum::Bool(true)
+  );
   Ok(())
 }
 

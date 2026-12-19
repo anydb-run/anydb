@@ -92,10 +92,7 @@ pub(crate) fn compare_datum(left: Datum<'_>, right: Datum<'_>) -> Result<Orderin
     (Datum::Date(a), Datum::Date(b)) => a.cmp(&b),
     (Datum::Time(a), Datum::Time(b)) => a.cmp(&b),
     (Datum::TimeTz(a_micro, a_off), Datum::TimeTz(b_micro, b_off)) => {
-      let utc = |micro: i64, off: i32| i128::from(micro) - i128::from(off) * 1_000_000;
-      utc(a_micro, a_off)
-        .cmp(&utc(b_micro, b_off))
-        .then(a_off.cmp(&b_off))
+      anydb_base::timetz_cmp(a_micro, a_off, b_micro, b_off)
     }
     (Datum::Interval(a), Datum::Interval(b)) => a.cmp_micro().cmp(&b.cmp_micro()),
     (Datum::Vector(a), Datum::Vector(b)) => compare_vector(a, b),

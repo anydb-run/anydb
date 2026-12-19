@@ -141,8 +141,14 @@ fn float_and_temporal_key_match_comparison() {
   let utc =
     SqlArray::from_datum_slice(SqlType::TimeTz, &[Datum::TimeTz(3_600_000_000, 3_600)]).unwrap();
   let same_instant = SqlArray::from_datum_slice(SqlType::TimeTz, &[Datum::TimeTz(0, 0)]).unwrap();
-  assert!(utc.as_ref().contains(same_instant.as_ref()));
-  assert_eq!(utc.as_ref().any_eq(Datum::TimeTz(0, 0)), Some(true));
+  // `timetz` equality includes the zone offset, not only the UTC instant.
+  assert!(!utc.as_ref().contains(same_instant.as_ref()));
+  assert_eq!(utc.as_ref().any_eq(Datum::TimeTz(0, 0)), Some(false));
+  assert!(utc.as_ref().contains(utc.as_ref()));
+  assert_eq!(
+    utc.as_ref().any_eq(Datum::TimeTz(3_600_000_000, 3_600)),
+    Some(true)
+  );
 
   let month = SqlArray::from_datum_slice(
     SqlType::Interval,
@@ -295,15 +301,13 @@ fn extreme_year_literal_is_rejected_without_overflow() {
 
 #[test]
 fn vector_element_equality_matches_postgres() {
-  let nan_payload = SqlArray::from_datum_slice(
-    SqlType::Vector,
-    &[Datum::Vector(&[f32::from_bits(0x7fc0_0001)])],
-  )
-  .unwrap();
-  assert_eq!(
-    nan_payload.as_ref().any_eq(Datum::Vector(&[f32::NAN])),
-    Some(true)
-  );
+  assert!(matches!(
+    SqlArray::from_datum_slice(
+      SqlType::Vector,
+      &[Datum::Vector(&[f32::from_bits(0x7fc0_0001)])],
+    ),
+    Err(Error::NumericNotFinite)
+  ));
 
   let zero = SqlArray::from_datum_slice(SqlType::Vector, &[Datum::Vector(&[0.0, 1.0])]).unwrap();
   assert_eq!(
@@ -315,6 +319,60 @@ fn vector_element_equality_matches_postgres() {
     zero.as_ref().any_eq(Datum::Vector(&[0.0, 2.0])),
     Some(false)
   );
+}
+
+#[test]
+fn inet_array_order_follows_network_prefix() {
+  let left = parse(SqlType::Inet, "{10.0.0.1/8}");
+  let right = parse(SqlType::Inet, "{10.0.0.0/16}");
+  assert!(left < right);
+  assert!(right > left);
+}
+
+#[test]
+fn timetz_array_equality_and_containment_include_offset() {
+  let plus_one = parse(SqlType::TimeTz, "{13:00:00+01}");
+  let utc = parse(SqlType::TimeTz, "{12:00:00+00}");
+  assert!(plus_one < utc);
+  assert_ne!(plus_one, utc);
+  assert!(!plus_one.as_ref().contains(utc.as_ref()));
+  assert!(!utc.as_ref().contains(plus_one.as_ref()));
+  assert_eq!(
+    plus_one.as_ref().any_eq(Datum::TimeTz(46_800_000_000, 3_600)),
+    Some(true)
+  );
+  assert_eq!(
+    plus_one.as_ref().any_eq(Datum::TimeTz(43_200_000_000, 0)),
+    Some(false)
+  );
+  assert_eq!(
+    utc.as_ref().any_eq(Datum::TimeTz(46_800_000_000, 3_600)),
+    Some(false)
+  );
+}
+
+#[test]
+fn vector_array_text_rejects_non_finite_and_normalizes_zero() {
+  assert!(matches!(
+    SqlArray::parse_pg_text(SqlType::Vector, b"{\"[NaN, Infinity, -0.0]\"}"),
+    Err(Error::NumericNotFinite)
+  ));
+  let normalized = parse(SqlType::Vector, r#"{"[-0.0, 1.5]"}"#);
+  let Some(OwnedDatum::Vector(value_li)) = normalized.as_ref().get_owned(0) else {
+    panic!("unexpected vector element");
+  };
+  assert_eq!(value_li, vec![0.0, 1.5]);
+  assert_eq!(value_li[0].to_bits(), 0);
+
+  let from_datum =
+    SqlArray::from_datum_slice(SqlType::Vector, &[Datum::Vector(&[-0.0, f32::INFINITY])]);
+  assert!(matches!(from_datum, Err(Error::NumericNotFinite)));
+  let normalized_datum =
+    SqlArray::from_datum_slice(SqlType::Vector, &[Datum::Vector(&[-0.0])]).unwrap();
+  let Some(OwnedDatum::Vector(value_li)) = normalized_datum.as_ref().get_owned(0) else {
+    panic!("unexpected vector element");
+  };
+  assert_eq!(value_li[0].to_bits(), 0);
 }
 
 #[test]

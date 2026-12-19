@@ -280,31 +280,6 @@ pub(super) fn parse_interval(text: &str) -> Option<SqlInterval> {
   saw_token.then_some(SqlInterval { month, day, micro })
 }
 
-/// Parses a `[1.0,2.0]` vector literal.
-pub(super) fn parse_vector(text: &str) -> Option<Vec<f32>> {
-  let inner = text.strip_prefix('[')?.strip_suffix(']')?.trim();
-  if inner.is_empty() {
-    return Some(Vec::new());
-  }
-  inner
-    .split(',')
-    .map(|item| item.trim().parse::<f32>().ok())
-    .collect()
-}
-
-/// Microseconds after UTC midnight for a `timetz` value and its offset.
-#[inline]
-pub(super) fn time_tz_utc(micro: i64, offset: i32) -> i128 {
-  i128::from(micro) - i128::from(offset) * 1_000_000
-}
-
-/// Decodes `timetz` bytes into microseconds after UTC midnight.
-pub(super) fn time_tz_utc_micro(raw: &[u8]) -> Option<i128> {
-  let micro = i64::from_le_bytes(raw.get(..8)?.try_into().ok()?);
-  let offset = i32::from_le_bytes(raw.get(8..12)?.try_into().ok()?);
-  Some(time_tz_utc(micro, offset))
-}
-
 /// Decodes `interval` bytes into PostgreSQL's comparable microsecond span.
 pub(super) fn interval_cmp_micro(raw: &[u8]) -> Option<i128> {
   let month = i32::from_le_bytes(raw.get(..4)?.try_into().ok()?);
