@@ -282,13 +282,13 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
           || state.offset_non_const
           || state.limit_non_const
         {
-          // Nested `Limit` nodes cannot safely merge pushed bounds into one scan limit.
+          // Nested `Limit` nodes cannot merge into one pushed bound, so the
+          // row count stays local. Scans, selections and partial aggregates
+          // below the limit still keep their pushdown.
           state.limit = None;
           state.offset = None;
           state.limit_non_const = true;
           state.offset_non_const = true;
-          state.filter_above = true;
-          state.barrier = true;
         } else {
           if let Some(limit) = limit {
             match literal_u64(&self.plan, *limit) {

@@ -3,8 +3,14 @@ use anydb_catalog::TableMeta;
 use super::*;
 use crate::scan::encode_pk_prefix_ordered;
 
-/// Upper bound on distinct outer keys probed before falling back to one inner scan.
+/// Upper bound on distinct outer keys for batched full-primary-key probes.
 pub const PREFIX_EXISTS_KEY_LIMIT: usize = 1 << 16;
+/// Upper bound on distinct outer keys for serialized prefix-range probes.
+///
+/// A partial primary-key probe issues one range scan per distinct outer key, so
+/// a large outer batch would serialize thousands of requests; falling back to a
+/// single inner scan is cheaper beyond a small batch.
+const PREFIX_EXISTS_RANGE_KEY_LIMIT: usize = 256;
 
 /// Outer-driven primary-key probe state for a decorrelated `EXISTS`.
 pub(crate) struct PkExistsProbe<B: KvClient = TiKvClient> {
@@ -220,7 +226,12 @@ impl<B: KvClient> DecorrelatedExists<B> {
     } else {
       hit_cache.len()
     };
-    if cached_cnt.saturating_add(uncached_cnt) > PREFIX_EXISTS_KEY_LIMIT {
+    let key_limit = if point_key {
+      PREFIX_EXISTS_KEY_LIMIT
+    } else {
+      PREFIX_EXISTS_RANGE_KEY_LIMIT
+    };
+    if cached_cnt.saturating_add(uncached_cnt) > key_limit {
       *disabled = true;
       hit_cache.clear();
       payload_cache.clear();

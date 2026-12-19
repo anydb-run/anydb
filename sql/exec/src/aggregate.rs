@@ -70,6 +70,22 @@ mod tests {
   }
 
   #[test]
+  fn distinct_byte_tracks_insert_incrementally() -> Result<()> {
+    let mut set = DistinctSet::default();
+    let mut key_buf = SmallVec::<[u8; 32]>::new();
+    let text = OwnedDatum::Text(LocalHipStr::from("abcdef"));
+    let entry = size_of::<LocalHipStr<'static>>() + 6 + 8;
+    assert!(set.insert(&text, &mut key_buf)?);
+    assert_eq!(set.byte(), entry);
+    assert!(!set.insert(&text, &mut key_buf)?);
+    assert_eq!(set.byte(), entry);
+    let other = OwnedDatum::Text(LocalHipStr::from("abcdefg"));
+    assert!(set.insert(&other, &mut key_buf)?);
+    assert_eq!(set.byte(), entry + size_of::<LocalHipStr<'static>>() + 7 + 8);
+    Ok(())
+  }
+
+  #[test]
   fn percentile_and_ordered_aggregate_fall_back_in_place_under_tight_work_mem() -> Result<()> {
     let state = AggState::Percentile {
       fraction: Some(0.5),

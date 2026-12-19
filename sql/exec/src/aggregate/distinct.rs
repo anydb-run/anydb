@@ -11,6 +11,8 @@ enum DistinctKind {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DistinctSet {
   has_null: bool,
+  /// Incrementally maintained retained-byte estimate.
+  byte: usize,
   kind: DistinctKind,
 }
 
@@ -21,6 +23,7 @@ impl DistinctSet {
         return Ok(false);
       }
       self.has_null = true;
+      self.byte = self.byte.saturating_add(1);
       return Ok(true);
     }
     if matches!(self.kind, DistinctKind::Empty) {
@@ -35,7 +38,13 @@ impl DistinctSet {
     match &mut self.kind {
       DistinctKind::Int(set) => {
         if let Some(int_val) = exact_i64(value) {
-          return Ok(set.insert(int_val));
+          if set.insert(int_val) {
+            self.byte = self
+              .byte
+              .saturating_add(size_of::<i64>().saturating_add(8));
+            return Ok(true);
+          }
+          return Ok(false);
         }
       }
       DistinctKind::Text(set) => {
@@ -43,7 +52,10 @@ impl DistinctSet {
           if set.contains(text.as_str()) {
             return Ok(false);
           }
-          return Ok(set.insert(text.clone()));
+          let added = text.len().saturating_add(size_of::<LocalHipStr<'static>>() + 8);
+          let inserted = set.insert(text.clone());
+          self.byte = self.byte.saturating_add(added);
+          return Ok(inserted);
         }
       }
       DistinctKind::General(set) => {
@@ -51,7 +63,12 @@ impl DistinctSet {
         if set.contains(key_buf.as_slice()) {
           return Ok(false);
         }
-        return Ok(set.insert(key_buf.clone()));
+        let added = key_buf
+          .len()
+          .saturating_add(size_of::<SmallVec<[u8; 32]>>() + 8);
+        let inserted = set.insert(key_buf.clone());
+        self.byte = self.byte.saturating_add(added);
+        return Ok(inserted);
       }
       DistinctKind::Empty => {}
     }
@@ -61,7 +78,12 @@ impl DistinctSet {
       if set.contains(key_buf.as_slice()) {
         return Ok(false);
       }
-      return Ok(set.insert(key_buf.clone()));
+      let added = key_buf
+        .len()
+        .saturating_add(size_of::<SmallVec<[u8; 32]>>() + 8);
+      let inserted = set.insert(key_buf.clone());
+      self.byte = self.byte.saturating_add(added);
+      return Ok(inserted);
     }
     Ok(false)
   }
@@ -81,7 +103,12 @@ impl DistinctSet {
       if set.contains(key_buf.as_slice()) {
         return Ok(false);
       }
-      return Ok(set.insert(key_buf.clone()));
+      let added = key_buf
+        .len()
+        .saturating_add(size_of::<SmallVec<[u8; 32]>>() + 8);
+      let inserted = set.insert(key_buf.clone());
+      self.byte = self.byte.saturating_add(added);
+      return Ok(inserted);
     }
     self.upgrade_to_general(key_buf)?;
     if let DistinctKind::General(set) = &mut self.kind {
@@ -89,7 +116,12 @@ impl DistinctSet {
       if set.contains(key_buf.as_slice()) {
         return Ok(false);
       }
-      return Ok(set.insert(key_buf.clone()));
+      let added = key_buf
+        .len()
+        .saturating_add(size_of::<SmallVec<[u8; 32]>>() + 8);
+      let inserted = set.insert(key_buf.clone());
+      self.byte = self.byte.saturating_add(added);
+      return Ok(inserted);
     }
     Ok(false)
   }
@@ -97,12 +129,18 @@ impl DistinctSet {
   fn upgrade_to_general(&mut self, key_buf: &mut SmallVec<[u8; 32]>) -> Result<()> {
     let prev = take(&mut self.kind);
     let mut general = HashSet::default();
+    let mut byte = usize::from(self.has_null);
     match prev {
       DistinctKind::Int(set) => {
         general.reserve(set.len());
         for val in set {
           let datum = OwnedDatum::Int8(val);
           encode_row_key_into_small(from_ref(&datum), &[0], key_buf)?;
+          byte = byte.saturating_add(
+            key_buf
+              .len()
+              .saturating_add(size_of::<SmallVec<[u8; 32]>>() + 8),
+          );
           general.insert(key_buf.clone());
         }
       }
@@ -111,6 +149,11 @@ impl DistinctSet {
         for text in set {
           let datum = OwnedDatum::Text(text);
           encode_row_key_into_small(from_ref(&datum), &[0], key_buf)?;
+          byte = byte.saturating_add(
+            key_buf
+              .len()
+              .saturating_add(size_of::<SmallVec<[u8; 32]>>() + 8),
+          );
           general.insert(key_buf.clone());
         }
       }
@@ -120,6 +163,7 @@ impl DistinctSet {
       }
       DistinctKind::Empty => {}
     }
+    self.byte = byte;
     self.kind = DistinctKind::General(general);
     Ok(())
   }
@@ -138,19 +182,7 @@ fn exact_i64(value: &OwnedDatum) -> Option<i64> {
 
 impl DistinctSet {
   /// Bytes retained by the distinct set, including heap keys.
-  fn byte(&self) -> usize {
-    let entry = match &self.kind {
-      DistinctKind::Empty => 0,
-      DistinctKind::Int(set) => set.len().saturating_mul(size_of::<i64>() + 8),
-      DistinctKind::Text(set) => set
-        .iter()
-        .map(|text| size_of::<LocalHipStr<'static>>().saturating_add(text.len() + 8))
-        .sum(),
-      DistinctKind::General(set) => set
-        .iter()
-        .map(|key| key.len().saturating_add(size_of::<SmallVec<[u8; 32]>>() + 8))
-        .sum(),
-    };
-    entry.saturating_add(usize::from(self.has_null))
+  const fn byte(&self) -> usize {
+    self.byte
   }
 }

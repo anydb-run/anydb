@@ -666,3 +666,46 @@ fn unbounded_integer_arithmetic_stays_local() -> Result<(), Error> {
   assert!(!has_partial_agg(&split), "{:?}", split.exec_li);
   Ok(())
 }
+
+#[test]
+fn nested_limit_keeps_partial_aggregate_pushdown() -> Result<(), Error> {
+  let mut plan = PlanIr::new();
+  let scan = build_scan(&mut plan, 1, None)?;
+  let item = plan.push_agg_item(AggItem {
+    func: AggFunc::Count,
+    arg: None,
+    delim: None,
+    distinct: false,
+    filter: None,
+    order_li: 0..0,
+    within_group_dir: None,
+  })?;
+  let agg_ref = plan.push_agg_ref(item)?;
+  let agg = plan.push_node(PlanNode::Aggregate(Box::new(AggregateNode {
+    input: scan,
+    group_li: 0..0,
+    agg_li: agg_ref..agg_ref.saturating_add(1),
+    having: None,
+    grouping_set_li: Vec::new(),
+  })))?;
+  let limit = expr(&mut plan, ExprNode::Int8(10), SqlType::Int8)?;
+  let inner = plan.push_node(PlanNode::Limit {
+    input: agg,
+    limit: Some(limit),
+    offset: None,
+    ties: None,
+  })?;
+  let outer = plan.push_node(PlanNode::Limit {
+    input: inner,
+    limit: Some(limit),
+    offset: None,
+    ties: None,
+  })?;
+  let plan = plan.with_root(outer);
+  let split = split_plan(&plan, SplitterCtx::default())?;
+  assert!(split.has_exec(|exec| matches!(exec, TiKvExec::TableScan { .. })));
+  assert!(has_partial_agg(&split), "{:?}", split.exec_li);
+  assert!(!split.has_exec(|exec| matches!(exec, TiKvExec::Limit { .. })));
+  assert!(split.has_local(|local| matches!(local, LocalExec::Limit)));
+  Ok(())
+}

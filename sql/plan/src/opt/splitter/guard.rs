@@ -214,7 +214,7 @@ fn push_expr_children(plan: &PlanRef<'_>, node: &ExprNode, out: &mut Vec<ExprId>
 fn binary_int_ranges(
   left: IntFacts,
   right: IntFacts,
-) -> Result<Option<(IntRange, IntRange)>, ()> {
+) -> std::result::Result<Option<(IntRange, IntRange)>, ()> {
   if matches!(left, IntFacts::Bad) || matches!(right, IntFacts::Bad) {
     return Err(());
   }

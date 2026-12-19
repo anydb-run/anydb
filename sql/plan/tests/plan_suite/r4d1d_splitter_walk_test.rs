@@ -101,7 +101,11 @@ fn a_deep_limit_chain_merges_into_one_local_limit() {
     .split(plan.root())
     .expect("split");
   assert!(
-    !split.has_tikv(),
+    split.has_exec(|exec| matches!(exec, TiKvExec::TableScan { .. })),
+    "the scan below nested limits still pushes"
+  );
+  assert!(
+    !split.has_exec(|exec| matches!(exec, TiKvExec::Limit { .. })),
     "nested limits cannot merge into one scan limit"
   );
   assert!(
