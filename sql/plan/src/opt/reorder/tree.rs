@@ -3,7 +3,7 @@
 
 use core::ops::Range;
 
-use anydb_expr::{ExprId, ExprNode};
+use anydb_expr::{ExprId, ExprNode, FuncId};
 use anydb_sql_ir::JoinKind;
 use ihash::{HashSet, HashSetExt};
 
@@ -317,6 +317,7 @@ pub(super) fn optimize_barrier_join(
     }
   }
   if join.kind == JoinKind::Left
+    && !is_lateral_right
     && let (Some(on), Some(left_w), Some(right_w)) = (join.on, left_out.width, right_out.width)
     && let Some((right_root, kept_on)) =
       push_left_join_inner_filter(plan, join.right, on, left_w, right_w, ctx)
@@ -395,9 +396,15 @@ fn push_left_join_inner_filter(
           pushable = false;
         }
       }
-      ExprNode::FuncCall { id, .. } if id.is_volatile() => pushable = false,
+      ExprNode::SqlUdf(_) => pushable = false,
+      ExprNode::FuncCall { id, .. } if id.is_volatile() || *id == FuncId::ExtFunc => {
+        pushable = false;
+      }
       _ => {}
     });
+    if plan_ref.is_set_returning(conj) {
+      pushable = false;
+    }
     if pushable && saw_col {
       pushed_li.push(conj);
     } else {

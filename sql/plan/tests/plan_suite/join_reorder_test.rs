@@ -1248,3 +1248,215 @@ fn r9p11b_distinct_aggregate_and_opaque_fallback_estimates() -> TestResult {
   assert_eq!(view_cost.width, 16.0);
   Ok(())
 }
+
+fn collect_plan_id_li(plan: &PlanIr, root: PlanId) -> Vec<PlanId> {
+  let mut out = Vec::new();
+  let mut seen = Vec::new();
+  let mut stack = vec![root];
+  while let Some(id) = stack.pop() {
+    if seen.contains(&id) {
+      continue;
+    }
+    seen.push(id);
+    out.push(id);
+    if let Some(node) = plan.node(id) {
+      match node {
+        PlanNode::Filter { input, .. }
+        | PlanNode::Project { input, .. }
+        | PlanNode::Sort { input, .. }
+        | PlanNode::Limit { input, .. }
+        | PlanNode::Distinct { input, .. }
+        | PlanNode::Lateral { input, .. } => stack.push(*input),
+        PlanNode::Aggregate(agg) => stack.push(agg.input),
+        PlanNode::Window(win) => stack.push(win.input),
+        PlanNode::Join(join) => {
+          stack.push(join.left);
+          stack.push(join.right);
+        }
+        _ => {}
+      }
+    }
+  }
+  out
+}
+
+fn expr_column_cnt(plan: &PlanIr, root: anydb_expr::ExprId) -> usize {
+  let mut cnt = 0usize;
+  let mut stack = vec![root];
+  while let Some(id) = stack.pop() {
+    let Some(node) = plan.expr_ir().node(id) else {
+      continue;
+    };
+    if matches!(node, ExprNode::Column(_)) {
+      cnt += 1;
+    }
+    match node {
+      ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg) => {
+        stack.push(*arg);
+      }
+      ExprNode::Binary { left, right, .. }
+      | ExprNode::And(left, right)
+      | ExprNode::Or(left, right)
+      | ExprNode::IsDistinct { left, right, .. }
+      | ExprNode::NullIf(left, right) => {
+        stack.push(*left);
+        stack.push(*right);
+      }
+      ExprNode::Case { when_li, default } => {
+        stack.push(*default);
+        if let Some(arg_li) = plan.expr_ir().arg_slice(when_li.clone()) {
+          stack.extend_from_slice(arg_li);
+        }
+      }
+      ExprNode::Coalesce(range) | ExprNode::FuncCall { arg_li: range, .. } => {
+        if let Some(arg_li) = plan.expr_ir().arg_slice(range.clone()) {
+          stack.extend_from_slice(arg_li);
+        }
+      }
+      _ => {}
+    }
+  }
+  cnt
+}
+
+#[test]
+fn r10p1_nested_join_on_slots_shift_into_flattened_space() -> TestResult {
+  let mut plan = PlanIr::new();
+  plan.stmt_kind = StmtKind::Select;
+  let a = push_scan(&mut plan, 10, 2)?;
+  let b = push_scan(&mut plan, 20, 1)?;
+  let c = push_scan(&mut plan, 30, 1)?;
+  // Inner join predicate is relative to the [b, c] subtree.
+  let inner_on = eq_col(&mut plan, 0, 1)?;
+  let bc = join_node(&mut plan, JoinKind::Inner, b, c, Some(inner_on))?;
+  let outer_on = eq_int_const(&mut plan, 0, 10)?;
+  let root = join_node(&mut plan, JoinKind::Inner, a, bc, Some(outer_on))?;
+  plan.root = root;
+
+  let _ = OptimizerPipeline::reorder_join(&mut plan, &NoStatsCatalog);
+
+  let mut join_eq_prov_li = Vec::new();
+  let mut scan_a = None;
+  for id in collect_plan_id_li(&plan, plan.root) {
+    match plan.node(id) {
+      Some(PlanNode::Scan(scan)) if scan.table_id.get() == 10 => scan_a = Some(id),
+      Some(PlanNode::Join(join)) => {
+        if let Some(on) = join.on
+          && let Some(ExprNode::Binary {
+            op: BinaryOp::Eq,
+            left,
+            right,
+          }) = plan.expr_ir().node(on)
+          && let (Some(ExprNode::Column(ls)), Some(ExprNode::Column(rs))) =
+            (plan.expr_ir().node(*left), plan.expr_ir().node(*right))
+          && let (Some(lp), Some(rp)) = (
+            resolve_col_provenance(&plan, id, *ls),
+            resolve_col_provenance(&plan, id, *rs),
+          )
+        {
+          let mut pair = [lp, rp];
+          pair.sort_unstable();
+          join_eq_prov_li.push(pair);
+        }
+      }
+      _ => {}
+    }
+  }
+  assert!(
+    join_eq_prov_li.contains(&[(20, 1), (30, 1)]),
+    "inner join predicate must target b.id = c.id after flattening: {join_eq_prov_li:?}"
+  );
+
+  let scan_a = scan_a.ok_or("scan a missing")?;
+  let Some(PlanNode::Scan(scan)) = plan.node(scan_a) else {
+    return Err("scan a missing".into());
+  };
+  let filter = scan.filter.ok_or("a.x = 10 filter missing")?;
+  assert_eq!(
+    expr_column_cnt(&plan, filter),
+    1,
+    "outer single-leaf filter must not become an a self-join"
+  );
+  Ok(())
+}
+
+#[test]
+fn r10p1_left_join_lateral_is_not_wrapped_by_inner_filter() -> TestResult {
+  let mut plan = PlanIr::new();
+  plan.stmt_kind = StmtKind::Select;
+  let a = push_scan(&mut plan, 10, 1)?;
+  let b = push_scan(&mut plan, 20, 1)?;
+  let lateral = plan.push_node(PlanNode::Lateral {
+    input: b,
+    depth: 1,
+  })?;
+  // References the lateral output (slot 1) only.
+  let on = eq_int_const(&mut plan, 1, 10)?;
+  let root = join_node(&mut plan, JoinKind::Left, a, lateral, Some(on))?;
+  plan.root = root;
+
+  let _ = OptimizerPipeline::reorder_join(&mut plan, &NoStatsCatalog);
+
+  let mut left_join = None;
+  for id in collect_plan_id_li(&plan, plan.root) {
+    if let Some(PlanNode::Join(join)) = plan.node(id)
+      && join.kind == JoinKind::Left
+    {
+      left_join = Some((id, join.right, join.on));
+      break;
+    }
+  }
+  let (_, right, on) = left_join.ok_or("left join missing")?;
+  assert!(
+    matches!(plan.node(right), Some(PlanNode::Lateral { .. })),
+    "LATERAL right child must stay unwrapped"
+  );
+  assert!(
+    on.is_some(),
+    "inner-only condition must remain on the left join"
+  );
+  Ok(())
+}
+
+#[test]
+fn r10p1_rls_scan_keeps_user_filter_separate() -> TestResult {
+  let mut plan = PlanIr::new();
+  plan.stmt_kind = StmtKind::Select;
+  let secret = push_scan(&mut plan, 10, 1)?;
+  let policy = eq_int_const(&mut plan, 0, 0)?;
+  if let Some(PlanNode::Scan(scan)) = plan.node_mut(secret) {
+    scan.filter = Some(policy);
+  }
+  plan.mark_rls_scan(secret);
+  let pub_scan = push_scan(&mut plan, 20, 1)?;
+  let join = join_node(&mut plan, JoinKind::Cross, secret, pub_scan, None)?;
+  let user_pred = eq_int_const(&mut plan, 0, 1)?;
+  let root = plan.push_node(PlanNode::Filter {
+    input: join,
+    pred: user_pred,
+  })?;
+  plan.root = root;
+
+  let _ = OptimizerPipeline::reorder_join(&mut plan, &NoStatsCatalog);
+
+  let Some(PlanNode::Scan(scan)) = plan.node(secret) else {
+    return Err("rls scan missing".into());
+  };
+  assert!(plan.is_rls_scan(secret));
+  assert_eq!(
+    scan.filter,
+    Some(policy),
+    "user predicate must not fuse into the RLS scan filter"
+  );
+  let separate = collect_plan_id_li(&plan, plan.root).into_iter().any(|id| {
+    matches!(
+      plan.node(id),
+      Some(PlanNode::Filter { input, pred }) if *input == secret && *pred == user_pred
+    )
+  });
+  assert!(
+    separate,
+    "user predicate must sit in a Filter node above the RLS scan"
+  );
+  Ok(())
+}

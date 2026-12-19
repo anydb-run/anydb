@@ -43,6 +43,12 @@ struct MaterializedNode {
   offset_li: Vec<(usize, usize)>,
 }
 
+struct FlattenCollector<'a> {
+  leaf_id_li: &'a mut Vec<PlanId>,
+  raw_pred_li: &'a mut Vec<ExprId>,
+  stay_pred_li: &'a mut Vec<ExprId>,
+}
+
 /// Whether `id` starts a `Filter`-chain over an `Inner`/`Cross` join tree.
 pub(super) fn is_component_entry(plan: &PlanIr, mut id: PlanId, ctx: &ReorderContext<'_>) -> bool {
   let mut saw_join = false;
@@ -100,14 +106,18 @@ pub(super) fn reorder_component(
   }
 
   let mut leaf_id_li: Vec<PlanId> = Vec::new();
+  let mut collector = FlattenCollector {
+    leaf_id_li: &mut leaf_id_li,
+    raw_pred_li: &mut raw_pred_li,
+    stay_pred_li: &mut stay_pred_li,
+  };
   flatten_join_tree(
     plan,
     cur,
     ctx,
-    &mut leaf_id_li,
-    &mut raw_pred_li,
-    &mut stay_pred_li,
-  );
+    0,
+    &mut collector,
+  )?;
   if leaf_id_li.len() < 2 {
     return None;
   }
@@ -363,30 +373,51 @@ pub(super) fn reorder_component(
 }
 
 fn flatten_join_tree(
-  plan: &PlanIr,
+  plan: &mut PlanIr,
   id: PlanId,
   ctx: &ReorderContext<'_>,
-  leaf_id_li: &mut Vec<PlanId>,
-  raw_pred_li: &mut Vec<ExprId>,
-  stay_pred_li: &mut Vec<ExprId>,
-) {
-  if ctx.parent_cnt.get(id.index()).copied().unwrap_or(0) <= 1
+  base_off: usize,
+  out: &mut FlattenCollector<'_>,
+) -> Option<()> {
+  let join = if ctx.parent_cnt.get(id.index()).copied().unwrap_or(0) <= 1
     && !ctx.dml_cte_set.contains(&id)
     && plan.sequence_of(id).is_none()
     && plan.hierarchy_of(id).is_none()
     && let Some(PlanNode::Join(join)) = plan.node(id)
     && is_flattenable_join(plan, join, ctx)
   {
-    let left = join.left;
-    let right = join.right;
-    if let Some(on) = join.on {
-      split_filter_pred(plan, on, raw_pred_li, stay_pred_li);
+    Some((join.left, join.right, join.on))
+  } else {
+    None
+  };
+  if let Some((left, right, on)) = join {
+    let left_w = node_width(&plan.as_ref(), left)?;
+    let right_w = node_width(&plan.as_ref(), right)?;
+    if let Some(on) = on {
+      // Inner join predicates are relative to their subtree slots; shift
+      // them into the flattened component coordinate space.
+      let on = if base_off == 0 {
+        on
+      } else {
+        let total_w = left_w.checked_add(right_w)?;
+        let mut col_map = Vec::with_capacity(total_w);
+        for slot in 0..total_w {
+          col_map.push(u32::try_from(slot.checked_add(base_off)?).ok()?);
+        }
+        let empty_sub = HashMap::new();
+        let mut remapper = ExprRemapper::default();
+        let mut remapped_outer = HashSet::new();
+        remapper.remap(plan, on, &col_map, &empty_sub, &mut remapped_outer)?
+      };
+      split_filter_pred(plan, on, out.raw_pred_li, out.stay_pred_li);
     }
-    flatten_join_tree(plan, left, ctx, leaf_id_li, raw_pred_li, stay_pred_li);
-    flatten_join_tree(plan, right, ctx, leaf_id_li, raw_pred_li, stay_pred_li);
-    return;
+    flatten_join_tree(plan, left, ctx, base_off, out)?;
+    let right_base = base_off.checked_add(left_w)?;
+    flatten_join_tree(plan, right, ctx, right_base, out)?;
+    return Some(());
   }
-  leaf_id_li.push(id);
+  out.leaf_id_li.push(id);
+  Some(())
 }
 
 fn split_filter_pred(
@@ -449,6 +480,7 @@ fn attach_leaf_filter(plan: &mut PlanIr, root: PlanId, pred: ExprId) -> Option<P
     PlanNode::Scan(_) | PlanNode::IndexScan(_) => {
       !expr_has_subquery(&plan.as_ref(), pred)
         && existing.is_none_or(|old| !expr_has_subquery(&plan.as_ref(), old))
+        && !plan.as_ref().is_rls_scan(root)
     }
     _ => false,
   };
