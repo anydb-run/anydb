@@ -94,7 +94,7 @@ fn first_owner_is_billed_until_another_actor_deletes() -> Result<()> {
       .storage
       .record(delete(alice, hour + 30 * MINUTE_MS, GIB))?;
     collector.storage.advance(11 * HOUR_MS)?;
-    assert_eq!(collector.flush(&store, budget, &abort).await?, 1);
+    assert_eq!(collector.flush(&store, budget, &abort).await?, 2);
     let usage = store
       .storage_usage(alice, period(10, 11, 0), budget, &abort)
       .await?;
@@ -154,7 +154,7 @@ fn another_actor_update_keeps_holder_and_transfer_moves_it() -> Result<()> {
       }),
     })?;
     collector.storage.advance(11 * HOUR_MS)?;
-    assert_eq!(collector.flush(&store, budget, &abort).await?, 2);
+    assert_eq!(collector.flush(&store, budget, &abort).await?, 3);
     let alice_ms = u128::from(first) * u128::from(HOUR_MS)
       + u128::from(GIB - first) * u128::from(HOUR_MS - 15 * MINUTE_MS)
       - u128::from(GIB) * u128::from(HOUR_MS - 30 * MINUTE_MS);
@@ -196,7 +196,7 @@ fn idle_object_adds_no_row_and_charges_a_full_day() -> Result<()> {
     let owner = holder(1);
     collector.storage.record(create(owner, 0, GIB))?;
     collector.storage.advance(HOUR_MS)?;
-    assert_eq!(collector.flush(&store, budget, &abort).await?, 1);
+    assert_eq!(collector.flush(&store, budget, &abort).await?, 2);
     collector.storage.advance(25 * HOUR_MS)?;
     assert_eq!(collector.flush(&store, budget, &abort).await?, 0);
     assert_eq!(storage_row_cnt(&store).await?, 1);
@@ -248,7 +248,7 @@ fn storage_txn_commit_applies_and_rollback_discards() -> Result<()> {
     committed.record(create(owner, 12 * HOUR_MS, GIB))?;
     committed.commit(&mut collector.storage)?;
     collector.storage.advance(13 * HOUR_MS)?;
-    assert_eq!(collector.flush(&store, budget, &abort).await?, 1);
+    assert_eq!(collector.flush(&store, budget, &abort).await?, 2);
     assert_eq!(
       store
         .storage_usage(owner, period(12, 13, 0), budget, &abort)
@@ -275,7 +275,7 @@ fn expiry_charges_until_its_effective_time() -> Result<()> {
       .storage
       .record(delete(owner, 11 * HOUR_MS + 30 * MINUTE_MS, GIB))?;
     collector.storage.advance(12 * HOUR_MS)?;
-    assert_eq!(collector.flush(&store, budget, &abort).await?, 2);
+    assert_eq!(collector.flush(&store, budget, &abort).await?, 4);
     assert_eq!(
       store
         .storage_usage(owner, period(10, 12, 0), budget, &abort)
@@ -302,7 +302,7 @@ fn month_boundary_carries_balance_without_new_rows() -> Result<()> {
       .storage
       .record(create(owner, 743 * HOUR_MS, GIB))?;
     collector.storage.advance(744 * HOUR_MS)?;
-    assert_eq!(collector.flush(&store, budget, &abort).await?, 1);
+    assert_eq!(collector.flush(&store, budget, &abort).await?, 2);
     assert_eq!(
       store
         .storage_usage(owner, period(743, 744, 0), budget, &abort)
@@ -328,7 +328,7 @@ fn month_boundary_carries_balance_without_new_rows() -> Result<()> {
       .storage
       .record(delete(owner, 756 * HOUR_MS, GIB))?;
     collector.storage.advance(757 * HOUR_MS)?;
-    assert_eq!(collector.flush(&store, budget, &abort).await?, 1);
+    assert_eq!(collector.flush(&store, budget, &abort).await?, 2);
     assert_eq!(
       store
         .storage_usage(owner, period(744, 757, GIB), budget, &abort)
@@ -365,7 +365,7 @@ fn restart_replay_keeps_the_exact_charge_once() -> Result<()> {
       recovered.storage.record(transition)?;
     }
     recovered.storage.advance(11 * HOUR_MS)?;
-    assert_eq!(recovered.flush(&store, budget, &abort).await?, 1);
+    assert_eq!(recovered.flush(&store, budget, &abort).await?, 2);
     let expected = StorageUsage {
       closing_byte: 0,
       byte_ms: u128::from(GIB) * u128::from(HOUR_MS / 2),
@@ -384,7 +384,7 @@ fn restart_replay_keeps_the_exact_charge_once() -> Result<()> {
       replay.storage.record(transition)?;
     }
     replay.storage.advance(11 * HOUR_MS)?;
-    assert_eq!(replay.flush(&store, budget, &abort).await?, 1);
+    assert_eq!(replay.flush(&store, budget, &abort).await?, 2);
     assert_eq!(cluster.prewrite_call_cnt(), prewrite);
     assert_eq!(cluster.commit_call_cnt(), commit);
     assert_eq!(

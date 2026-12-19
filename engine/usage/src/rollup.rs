@@ -14,7 +14,7 @@
 use core::hash::Hash;
 
 use anydb_base::{BoundedLru, DatabaseId, EngineKind, OrgId, OrgScope, RoleId, UsageSlice};
-use anydb_tuple::KeyBuf;
+use anydb_tuple::{ID_LEN, KeyBuf, PREFIX_LEN};
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
@@ -24,9 +24,11 @@ use crate::{
   codec::{encode_engine_value, encode_total_value},
   error::{Error, Result},
   key::{
-    SYS_USAGE_ENGINE_DAILY, SYS_USAGE_ENGINE_HOURLY, active_bucket_key, engine_daily_key,
-    engine_hourly_key, org_daily_key, org_hourly_key,
+    SYS_USAGE_CPU_HOURLY, SYS_USAGE_ENGINE_DAILY, SYS_USAGE_ENGINE_HOURLY,
+    SYS_USAGE_STORAGE_GAP, SYS_USAGE_STORAGE_HOURLY, active_bucket_key, engine_daily_key,
+    engine_hourly_key, org_daily_key, org_hourly_key, record_table_id,
   },
+  owner::usage_hour,
 };
 
 /// Default capacity of every bounded observation window.
@@ -280,6 +282,41 @@ impl UsageRollup {
     merge_counter(&self.recent_hourly, (key, bucket_hour), counter);
     merge_counter(&self.recent_daily, (key, bucket_day), counter);
     true
+  }
+
+  /// Records activity for the production ledger rows built by a flush.
+  ///
+  /// CPU and storage rows bypass the diagnostic rollup in billing-only mode,
+  /// so the active-org index is fed from the ledger keys themselves. Seen
+  /// buckets stay in the hourly LRU and emit at most one marker per org-hour.
+  pub(crate) fn note_active_row_li(
+    &mut self,
+    batch_li: &[(UsageTarget, Vec<UsageRow>)],
+  ) -> Result<()> {
+    for (target, row_li) in batch_li {
+      if !matches!(target, UsageTarget::Engine(_)) {
+        continue;
+      }
+      for row in row_li {
+        let Some(table) = record_table_id(&row.key) else {
+          continue;
+        };
+        if !matches!(
+          table,
+          SYS_USAGE_CPU_HOURLY | SYS_USAGE_STORAGE_HOURLY | SYS_USAGE_STORAGE_GAP
+        ) {
+          continue;
+        }
+        let bytes = row
+          .key
+          .get(PREFIX_LEN..PREFIX_LEN + ID_LEN)
+          .ok_or(Error::CorruptValue)?;
+        let org_id = u64::from_be_bytes(bytes.try_into().map_err(|_| Error::CorruptValue)?);
+        let bucket_hour = usage_hour(row, table)?;
+        self.announce_active(org_id, bucket_hour);
+      }
+    }
+    Ok(())
   }
 
   /// Records one org-hour in the activity directory at most once.

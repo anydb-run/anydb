@@ -989,7 +989,7 @@ fn storage_preserves_transient_occupancy_and_merges_writer_replay() -> anydb_usa
       }
       c.storage.advance(HOUR_MS)?;
       let written = c.flush(&store, budget, &abort).await?;
-      assert_eq!(written, if node == 1 { 2 } else { 1 });
+      assert_eq!(written, if node == 1 { 3 } else { 2 });
     }
     let mut window = period(0, 1, 0);
     let usage = store.storage_usage(owner, window, budget, &abort).await?;
@@ -1038,7 +1038,7 @@ fn concurrent_equal_growth_is_additive_but_lost_ack_is_idempotent() -> anydb_usa
       second.flush(&store, budget, &abort),
     )
     .await;
-    assert_eq!((left?, right?), (1, 1));
+    assert_eq!((left?, right?), (2, 2));
     // The first writer lost its reply and resends the original batch.
     let write_cnt = cluster.prewrite_call_cnt();
     let commit_cnt = cluster.commit_call_cnt();

@@ -8,6 +8,23 @@ pub(super) struct InFlightBatch {
   row_li: Vec<UsageRow>,
 }
 
+/// Appends ledger rows to the matching target batch, preserving target uniqueness.
+fn merge_batch_li(
+  target_li: &mut Vec<(UsageTarget, Vec<UsageRow>)>,
+  source_li: Vec<(UsageTarget, Vec<UsageRow>)>,
+) {
+  for (target, mut row_li) in source_li {
+    if row_li.is_empty() {
+      continue;
+    }
+    if let Some((_, existing)) = target_li.iter_mut().find(|(id, _)| *id == target) {
+      existing.append(&mut row_li);
+    } else {
+      target_li.push((target, row_li));
+    }
+  }
+}
+
 /// Targets currently in flight, in canonical engine order then `Sys`.
 ///
 /// Retrying in a deterministic order keeps a partially committed flush
@@ -115,9 +132,12 @@ impl UsageCollector {
     if self.closed || !self.pending_ack_li.is_empty() {
       self.storage.stage_pending();
     }
+    let mut ledger_batch_li = Vec::new();
+    self.storage.append(&mut ledger_batch_li);
+    self.cpu.append(&mut ledger_batch_li);
+    self.rollup.note_active_row_li(&ledger_batch_li)?;
     let mut fresh_batch_li = self.rollup.take_target_batch_li();
-    self.storage.append(&mut fresh_batch_li);
-    self.cpu.append(&mut fresh_batch_li);
+    merge_batch_li(&mut fresh_batch_li, ledger_batch_li);
     let mut fresh_target_li = Vec::new();
     for (target, row_li) in fresh_batch_li {
       // A target still in flight after a failure keeps its new deltas in the
