@@ -938,16 +938,201 @@ pub(super) fn eval_agg_scalar<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   }
 }
 
-pub(super) async fn init_decorrelated_scalar_agg<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
-  agg: &mut DecorrelatedScalarAgg<B>,
-  ctx: &mut ExecContext<D, P, B>,
-) -> Result<()> {
-  if agg.result_map.is_some() || agg.result_agg_map.is_some() {
-    return Ok(());
+/// Sentinel map key marking a completed full inner scan of a scalar aggregate.
+///
+/// Canonical correlation keys always contain at least one length-prefixed
+/// segment (five bytes), so one-byte sentinels cannot collide with real keys.
+const SCALAR_AGG_SCAN_KEY: &[u8] = &[0];
+/// Sentinel map key marking on-demand outer-key filtered aggregation.
+const SCALAR_AGG_FILTERED_KEY: &[u8] = &[1];
+
+/// Initialization state of the scalar aggregate result cache.
+enum ScalarAggInitState {
+  /// Empty aggregate values have not been computed yet.
+  Uninit,
+  /// Empty values are ready but neither scan strategy has run.
+  EmptyReady,
+  /// One full inner scan cached every group.
+  FullDone,
+  /// Results are computed only for requested outer correlation keys.
+  Filtered,
+}
+
+fn scalar_agg_map_contains<B: KvClient>(agg: &DecorrelatedScalarAgg<B>, key: &[u8]) -> bool {
+  agg.result_map.as_ref().is_some_and(|map| map.contains_key(key))
+    || agg
+      .result_agg_map
+      .as_ref()
+      .is_some_and(|map| map.contains_key(key))
+}
+
+/// Whether the scalar aggregate already cached every inner group.
+pub(super) fn scalar_agg_full_done<B: KvClient>(agg: &DecorrelatedScalarAgg<B>) -> bool {
+  scalar_agg_map_contains(agg, SCALAR_AGG_SCAN_KEY)
+}
+
+fn scalar_agg_init_state<B: KvClient>(agg: &DecorrelatedScalarAgg<B>) -> ScalarAggInitState {
+  if agg.result_map.is_none() && agg.result_agg_map.is_none() {
+    ScalarAggInitState::Uninit
+  } else if scalar_agg_full_done(agg) {
+    ScalarAggInitState::FullDone
+  } else if scalar_agg_map_contains(agg, SCALAR_AGG_FILTERED_KEY) {
+    ScalarAggInitState::Filtered
+  } else {
+    ScalarAggInitState::EmptyReady
   }
+}
+
+fn insert_scalar_agg_sentinel<B: KvClient>(
+  agg: &mut DecorrelatedScalarAgg<B>,
+  bytes: &'static [u8],
+) {
+  let key = ScalarAggKey::from_slice(bytes);
+  if let Some(map) = agg.result_map.as_mut() {
+    map.insert(key, OwnedDatum::Bool(false));
+  } else if let Some(map) = agg.result_agg_map.as_mut() {
+    map.insert(key, None);
+  }
+}
+
+fn finalize_scalar_agg_groups<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  agg: &DecorrelatedScalarAgg<B>,
+  state_map: GroupAggStateMap,
+  ctx: &ExecContext<D, P, B>,
+) -> Result<ScalarAggFinalized> {
   let mut agg_row = Vec::with_capacity(agg.agg_li.len());
   let mut full_row = Vec::with_capacity(agg.group_expr_li.len() + agg.agg_li.len());
+  if agg.top_project_uses_outer {
+    // Finalize into a flat list first so the source map is freed before the
+    // result map allocates, avoiding two full-capacity hash tables at once.
+    let mut finalized_li = Vec::with_capacity(state_map.len());
+    for (index, (key, (group_vals, state))) in state_map.into_iter().enumerate() {
+      ctx.tick(index)?;
+      agg_row.clear();
+      finalize_group_agg(&agg.agg_li, &agg.agg_out_ty, &state, &mut agg_row, ctx)?;
+      full_row.clear();
+      full_row.extend_from_slice(&group_vals);
+      full_row.extend_from_slice(&agg_row);
+      let passes = match &agg.having {
+        Some(having) => having.matches_in(&full_row, ctx)?,
+        None => true,
+      };
+      finalized_li.push((key, passes.then(|| full_row.clone())));
+    }
+    Ok(ScalarAggFinalized::AggRow(finalized_li))
+  } else {
+    let mut finalized_li = Vec::with_capacity(state_map.len());
+    for (index, (key, (group_vals, state))) in state_map.into_iter().enumerate() {
+      ctx.tick(index)?;
+      agg_row.clear();
+      finalize_group_agg(&agg.agg_li, &agg.agg_out_ty, &state, &mut agg_row, ctx)?;
+      full_row.clear();
+      full_row.extend_from_slice(&group_vals);
+      full_row.extend_from_slice(&agg_row);
+      let passes = match &agg.having {
+        Some(having) => having.matches_in(&full_row, ctx)?,
+        None => true,
+      };
+      let value = if passes {
+        eval_agg_scalar(&full_row, agg.top_project.as_ref(), ctx)?
+      } else {
+        OwnedDatum::Null
+      };
+      finalized_li.push((key, value));
+    }
+    Ok(ScalarAggFinalized::Value(finalized_li))
+  }
+}
 
+type FinalizedAggRow = (ScalarAggKey, Option<Vec<OwnedDatum>>);
+
+enum ScalarAggFinalized {
+  Value(Vec<(ScalarAggKey, OwnedDatum)>),
+  AggRow(Vec<FinalizedAggRow>),
+}
+
+fn install_full_scalar_agg<B: KvClient>(
+  agg: &mut DecorrelatedScalarAgg<B>,
+  finalized: ScalarAggFinalized,
+) {
+  let scan_key = ScalarAggKey::from_slice(SCALAR_AGG_SCAN_KEY);
+  match finalized {
+    ScalarAggFinalized::Value(li) => {
+      let mut map: HashMap<ScalarAggKey, OwnedDatum> = li.into_iter().collect();
+      map.insert(scan_key, OwnedDatum::Bool(false));
+      agg.result_map = Some(map);
+      agg.result_agg_map = None;
+    }
+    ScalarAggFinalized::AggRow(li) => {
+      let mut map: ResultAggMap = li.into_iter().collect();
+      map.insert(scan_key, None);
+      agg.result_agg_map = Some(map);
+      agg.result_map = None;
+    }
+  }
+}
+
+fn commit_filtered_scalar_agg<B: KvClient>(
+  agg: &mut DecorrelatedScalarAgg<B>,
+  batch_li: Vec<ScalarAggKey>,
+  finalized: ScalarAggFinalized,
+) -> Result<()> {
+  match finalized {
+    ScalarAggFinalized::Value(li) => {
+      let empty_value = agg.empty_value.clone();
+      let Some(map) = agg.result_map.as_mut() else {
+        return Err(Error::Invalid("missing scalar aggregate result map"));
+      };
+      for (key, value) in li {
+        map.insert(key, value);
+      }
+      for key in batch_li {
+        if !map.contains_key(key.as_slice()) {
+          map.insert(key, empty_value.clone());
+        }
+      }
+    }
+    ScalarAggFinalized::AggRow(li) => {
+      let empty_row = agg.empty_agg_row.clone();
+      let Some(map) = agg.result_agg_map.as_mut() else {
+        return Err(Error::Invalid("missing scalar aggregate result row map"));
+      };
+      for (key, value) in li {
+        map.insert(key, value);
+      }
+      for key in batch_li {
+        if !map.contains_key(key.as_slice()) {
+          map.insert(key, empty_row.clone());
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+fn scalar_agg_missing_keys<B: KvClient>(
+  agg: &DecorrelatedScalarAgg<B>,
+  needed: &[&[u8]],
+) -> Vec<ScalarAggKey> {
+  let mut seen = HashSet::default();
+  let mut missing = Vec::new();
+  for key in needed {
+    if scalar_agg_map_contains(agg, key) {
+      continue;
+    }
+    let owned = ScalarAggKey::from_slice(key);
+    if seen.insert(owned.clone()) {
+      missing.push(owned);
+    }
+  }
+  missing
+}
+
+fn init_scalar_agg_empty<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  agg: &mut DecorrelatedScalarAgg<B>,
+  ctx: &ExecContext<D, P, B>,
+) -> Result<()> {
+  let mut agg_row = Vec::with_capacity(agg.agg_li.len());
   if agg.group_expr_li.is_empty() {
     let mut empty_state = new_group_state(&agg.agg_li);
     init_empty_percentile(&agg.agg_li, &mut empty_state, ctx)?;
@@ -978,146 +1163,214 @@ pub(super) async fn init_decorrelated_scalar_agg<D: SqlDialect, P: SysViewHostSp
     agg.empty_agg_row = None;
     agg.empty_value = OwnedDatum::Null;
   }
+  if agg.top_project_uses_outer {
+    agg.result_map = None;
+    agg.result_agg_map = Some(HashMap::default());
+  } else {
+    agg.result_map = Some(HashMap::default());
+    agg.result_agg_map = None;
+  }
+  Ok(())
+}
 
+/// Scans the inner pipeline once, optionally retaining only keys in `filter`.
+///
+/// Returns `Ok(None)` when a newly created group state would exceed `budget`,
+/// so the caller can switch to bounded outer-key batch aggregation or split
+/// the key batch instead of failing on unrelated inner groups.
+async fn scan_scalar_agg_groups<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  agg: &mut DecorrelatedScalarAgg<B>,
+  filter: Option<&HashSet<ScalarAggKey>>,
+  budget: usize,
+  ctx: &mut ExecContext<D, P, B>,
+) -> Result<Option<GroupAggStateMap>> {
+  let lane_inner = scalar_agg_inner_lane_safe(agg);
+  let sync_inner = scalar_agg_inner_sync_safe(agg);
+  let DecorrelatedScalarAgg {
+    inner,
+    inner_key_li,
+    group_expr_li,
+    agg_li,
+    ..
+  } = agg;
   let mut state_map: GroupAggStateMap = HashMap::default();
-  let budget = ctx.work_mem.min(ctx.spill_budget()).max(1);
   let mut used_byte = 0usize;
   let mut key_buf = ScalarAggKey::new();
   let mut distinct_key_buf = SmallVec::<[u8; 32]>::new();
-  let lane_inner = scalar_agg_inner_lane_safe(agg);
-  let sync_inner = scalar_agg_inner_sync_safe(agg);
-  if let Some(inner) = agg.inner.as_mut() {
-    let mut row_buf = DataRow::new();
-    while let Some(chunk) = next_boxed(inner, ctx).await? {
-      ctx.checkpoint().await?;
-      if lane_inner {
-        let mut col_buf: Vec<Datum<'_>> = Vec::with_capacity(chunk.col_len());
-        for row_index in 0..chunk.row_len() {
-          ctx.tick(row_index)?;
-          chunk.datum_li_into(row_index, &mut col_buf)?;
-          if !encode_inner_key_col_li(&agg.inner_key_li, &col_buf, &mut key_buf)? {
-            continue;
-          }
-          if let Some((_, state)) = state_map.get_mut(key_buf.as_slice()) {
-            feed_group_row_opt(&agg.agg_li, &col_buf, state, &mut distinct_key_buf, ctx)?;
-          } else {
-            let mut group_vals = Vec::with_capacity(agg.group_expr_li.len());
-            copy_group_col_li(&agg.group_expr_li, &col_buf, &mut group_vals)?;
-            let mut state = new_group_state(&agg.agg_li);
-            feed_group_row_opt(
-              &agg.agg_li,
-              &col_buf,
-              &mut state,
-              &mut distinct_key_buf,
-              ctx,
-            )?;
-            used_byte = used_byte
-              .saturating_add(scalar_agg_group_byte(&key_buf, &group_vals));
-            ensure_work_mem(used_byte, budget)?;
-            state_map.insert(key_buf.clone(), (group_vals, state));
-          }
+  let Some(inner) = inner.as_mut() else {
+    return Ok(Some(state_map));
+  };
+  let mut row_buf = DataRow::new();
+  while let Some(chunk) = next_boxed(inner, ctx).await? {
+    ctx.checkpoint().await?;
+    if lane_inner {
+      let mut col_buf: Vec<Datum<'_>> = Vec::with_capacity(chunk.col_len());
+      for row_index in 0..chunk.row_len() {
+        ctx.tick(row_index)?;
+        chunk.datum_li_into(row_index, &mut col_buf)?;
+        if !encode_inner_key_col_li(inner_key_li, &col_buf, &mut key_buf)? {
+          continue;
         }
-      } else if sync_inner {
-        for row_index in 0..chunk.row_len() {
-          ctx.tick(row_index)?;
-          chunk.fill_row(row_index, &mut row_buf);
-          if !encode_inner_key_sync(&agg.inner_key_li, &row_buf, &mut key_buf, ctx)? {
-            continue;
-          }
-          if let Some((_, state)) = state_map.get_mut(key_buf.as_slice()) {
-            feed_group_row(&agg.agg_li, &row_buf, state, &mut distinct_key_buf, ctx)?;
-          } else {
-            let mut group_vals = Vec::with_capacity(agg.group_expr_li.len());
-            for expr in &agg.group_expr_li {
-              group_vals.push(eval_key_expr_sync(expr, &row_buf, ctx)?);
-            }
-            let mut state = new_group_state(&agg.agg_li);
-            feed_group_row(
-              &agg.agg_li,
-              &row_buf,
-              &mut state,
-              &mut distinct_key_buf,
-              ctx,
-            )?;
-            used_byte = used_byte
-              .saturating_add(scalar_agg_group_byte(&key_buf, &group_vals));
-            ensure_work_mem(used_byte, budget)?;
-            state_map.insert(key_buf.clone(), (group_vals, state));
-          }
+        if filter.is_some_and(|set| !set.contains(key_buf.as_slice())) {
+          continue;
         }
-      } else {
-        for row_index in 0..chunk.row_len() {
-          ctx.tick(row_index)?;
-          chunk.fill_row(row_index, &mut row_buf);
-          if !encode_inner_key_into_agg(&agg.inner_key_li, &row_buf, &mut key_buf, ctx).await? {
-            continue;
+        if let Some((_, state)) = state_map.get_mut(key_buf.as_slice()) {
+          feed_group_row_opt(agg_li, &col_buf, state, &mut distinct_key_buf, ctx)?;
+        } else {
+          let mut group_vals = Vec::with_capacity(group_expr_li.len());
+          copy_group_col_li(group_expr_li, &col_buf, &mut group_vals)?;
+          let mut state = new_group_state(agg_li);
+          feed_group_row_opt(agg_li, &col_buf, &mut state, &mut distinct_key_buf, ctx)?;
+          let add = scalar_agg_group_byte(&key_buf, &group_vals);
+          let next_used = used_byte.saturating_add(add);
+          if next_used > budget {
+            return Ok(None);
           }
-          if let Some((_, state)) = state_map.get_mut(key_buf.as_slice()) {
-            feed_group_row(&agg.agg_li, &row_buf, state, &mut distinct_key_buf, ctx)?;
-          } else {
-            let mut group_vals = Vec::with_capacity(agg.group_expr_li.len());
-            for expr in &agg.group_expr_li {
-              group_vals.push(eval_row_async(ctx, |ctx| expr.eval_in(&row_buf, ctx)).await?);
-            }
-            let mut state = new_group_state(&agg.agg_li);
-            feed_group_row(
-              &agg.agg_li,
-              &row_buf,
-              &mut state,
-              &mut distinct_key_buf,
-              ctx,
-            )?;
-            used_byte = used_byte
-              .saturating_add(scalar_agg_group_byte(&key_buf, &group_vals));
-            ensure_work_mem(used_byte, budget)?;
-            state_map.insert(key_buf.clone(), (group_vals, state));
+          used_byte = next_used;
+          state_map.insert(key_buf.clone(), (group_vals, state));
+        }
+      }
+    } else if sync_inner {
+      for row_index in 0..chunk.row_len() {
+        ctx.tick(row_index)?;
+        chunk.fill_row(row_index, &mut row_buf);
+        if !encode_inner_key_sync(inner_key_li, &row_buf, &mut key_buf, ctx)? {
+          continue;
+        }
+        if filter.is_some_and(|set| !set.contains(key_buf.as_slice())) {
+          continue;
+        }
+        if let Some((_, state)) = state_map.get_mut(key_buf.as_slice()) {
+          feed_group_row(agg_li, &row_buf, state, &mut distinct_key_buf, ctx)?;
+        } else {
+          let mut group_vals = Vec::with_capacity(group_expr_li.len());
+          for expr in group_expr_li.iter() {
+            group_vals.push(eval_key_expr_sync(expr, &row_buf, ctx)?);
           }
+          let mut state = new_group_state(agg_li);
+          feed_group_row(agg_li, &row_buf, &mut state, &mut distinct_key_buf, ctx)?;
+          let add = scalar_agg_group_byte(&key_buf, &group_vals);
+          let next_used = used_byte.saturating_add(add);
+          if next_used > budget {
+            return Ok(None);
+          }
+          used_byte = next_used;
+          state_map.insert(key_buf.clone(), (group_vals, state));
+        }
+      }
+    } else {
+      for row_index in 0..chunk.row_len() {
+        ctx.tick(row_index)?;
+        chunk.fill_row(row_index, &mut row_buf);
+        if !encode_inner_key_into_agg(inner_key_li, &row_buf, &mut key_buf, ctx).await? {
+          continue;
+        }
+        if filter.is_some_and(|set| !set.contains(key_buf.as_slice())) {
+          continue;
+        }
+        if let Some((_, state)) = state_map.get_mut(key_buf.as_slice()) {
+          feed_group_row(agg_li, &row_buf, state, &mut distinct_key_buf, ctx)?;
+        } else {
+          let mut group_vals = Vec::with_capacity(group_expr_li.len());
+          for expr in group_expr_li.iter() {
+            group_vals.push(eval_row_async(ctx, |ctx| expr.eval_in(&row_buf, ctx)).await?);
+          }
+          let mut state = new_group_state(agg_li);
+          feed_group_row(agg_li, &row_buf, &mut state, &mut distinct_key_buf, ctx)?;
+          let add = scalar_agg_group_byte(&key_buf, &group_vals);
+          let next_used = used_byte.saturating_add(add);
+          if next_used > budget {
+            return Ok(None);
+          }
+          used_byte = next_used;
+          state_map.insert(key_buf.clone(), (group_vals, state));
         }
       }
     }
   }
+  Ok(Some(state_map))
+}
 
-  if agg.top_project_uses_outer {
-    // Finalize into a flat list first so the source map is freed before the
-    // result map allocates, avoiding two full-capacity hash tables at once.
-    let mut finalized_li = Vec::with_capacity(state_map.len());
-    for (index, (key, (group_vals, state))) in state_map.into_iter().enumerate() {
-      ctx.tick(index)?;
-      agg_row.clear();
-      finalize_group_agg(&agg.agg_li, &agg.agg_out_ty, &state, &mut agg_row, ctx)?;
-      full_row.clear();
-      full_row.extend_from_slice(&group_vals);
-      full_row.extend_from_slice(&agg_row);
-      let passes = match &agg.having {
-        Some(having) => having.matches_in(&full_row, ctx)?,
-        None => true,
-      };
-      finalized_li.push((key, passes.then(|| full_row.clone())));
+async fn run_filtered_scalar_agg<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  agg: &mut DecorrelatedScalarAgg<B>,
+  missing_li: Vec<ScalarAggKey>,
+  budget: usize,
+  ctx: &mut ExecContext<D, P, B>,
+) -> Result<()> {
+  let mut pending = vec![missing_li];
+  while let Some(batch_li) = pending.pop() {
+    if batch_li.is_empty() {
+      continue;
     }
-    agg.result_agg_map = Some(finalized_li.into_iter().collect());
-  } else {
-    let mut finalized_li = Vec::with_capacity(state_map.len());
-    for (index, (key, (group_vals, state))) in state_map.into_iter().enumerate() {
-      ctx.tick(index)?;
-      agg_row.clear();
-      finalize_group_agg(&agg.agg_li, &agg.agg_out_ty, &state, &mut agg_row, ctx)?;
-      full_row.clear();
-      full_row.extend_from_slice(&group_vals);
-      full_row.extend_from_slice(&agg_row);
-      let passes = match &agg.having {
-        Some(having) => having.matches_in(&full_row, ctx)?,
-        None => true,
-      };
-      let value = if passes {
-        eval_agg_scalar(&full_row, agg.top_project.as_ref(), ctx)?
-      } else {
-        OwnedDatum::Null
-      };
-      finalized_li.push((key, value));
+    let filter: HashSet<ScalarAggKey> = batch_li.iter().cloned().collect();
+    if let Some(inner) = agg.inner.as_mut() {
+      inner.reset()?;
     }
-    agg.result_map = Some(finalized_li.into_iter().collect());
+    let scan = scan_scalar_agg_groups(agg, Some(&filter), budget, ctx).await?;
+    match scan {
+      Some(state_map) => {
+        let finalized = finalize_scalar_agg_groups(agg, state_map, ctx)?;
+        commit_filtered_scalar_agg(agg, batch_li, finalized)?;
+      }
+      None => {
+        if batch_li.len() <= 1 {
+          return Err(Error::WorkMemExceeded);
+        }
+        let mid = batch_li.len() / 2;
+        let tail = batch_li[mid..].to_vec();
+        let head = batch_li[..mid].to_vec();
+        pending.push(tail);
+        pending.push(head);
+      }
+    }
   }
   Ok(())
+}
+
+/// Ensures scalar aggregate results exist for the requested outer keys.
+///
+/// The first request attempts one full inner scan so common cases keep a
+/// single pass. If unrelated inner groups exceed `work_mem`, it resets the
+/// inner pipeline and retains only the requested outer keys, splitting key
+/// batches until each fits the memory budget.
+pub(super) async fn ensure_decorrelated_scalar_agg_keys<
+  D: SqlDialect,
+  P: SysViewHostSpi,
+  B: KvClient,
+>(
+  agg: &mut DecorrelatedScalarAgg<B>,
+  needed: &[&[u8]],
+  ctx: &mut ExecContext<D, P, B>,
+) -> Result<()> {
+  match scalar_agg_init_state(agg) {
+    ScalarAggInitState::Uninit => init_scalar_agg_empty(agg, ctx)?,
+    ScalarAggInitState::FullDone => return Ok(()),
+    ScalarAggInitState::Filtered => {
+      let missing = scalar_agg_missing_keys(agg, needed);
+      if missing.is_empty() {
+        return Ok(());
+      }
+      let budget = ctx.work_mem.min(ctx.spill_budget()).max(1);
+      return run_filtered_scalar_agg(agg, missing, budget, ctx).await;
+    }
+    ScalarAggInitState::EmptyReady => {}
+  }
+  if needed.is_empty() {
+    return Ok(());
+  }
+  let budget = ctx.work_mem.min(ctx.spill_budget()).max(1);
+  let scan = scan_scalar_agg_groups(agg, None, budget, ctx).await?;
+  if let Some(state_map) = scan {
+    let finalized = finalize_scalar_agg_groups(agg, state_map, ctx)?;
+    install_full_scalar_agg(agg, finalized);
+    return Ok(());
+  }
+  if let Some(inner) = agg.inner.as_mut() {
+    inner.reset()?;
+  }
+  insert_scalar_agg_sentinel(agg, SCALAR_AGG_FILTERED_KEY);
+  let missing = scalar_agg_missing_keys(agg, needed);
+  run_filtered_scalar_agg(agg, missing, budget, ctx).await
 }
 
 fn quantified_code_to_binary(code: i32) -> Result<(BinaryOp, bool)> {

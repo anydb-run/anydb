@@ -382,10 +382,10 @@ use in_probe::{
   row_in_probe_async,
 };
 use init::{
-  encode_outer_col_key_into, encode_outer_key_into, eval_agg_scalar, exists_residual_match,
-  init_decorrelated_exists, init_decorrelated_quantified, init_decorrelated_scalar_agg,
+  encode_outer_col_key_into, encode_outer_key_into, ensure_decorrelated_scalar_agg_keys,
+  eval_agg_scalar, exists_residual_match, init_decorrelated_exists, init_decorrelated_quantified,
   predicate_may_signal, probe_decorrelated_quantified, quantified_probe_async,
-  scalar_expr_may_signal,
+  scalar_agg_full_done, scalar_expr_may_signal,
 };
 pub use prefix::PREFIX_EXISTS_KEY_LIMIT;
 pub(crate) use prefix::PkExistsProbe;
@@ -514,9 +514,9 @@ async fn eval_correlated_plan_li_opt<D: SqlDialect, P: SysViewHostSpi, B: KvClie
         OwnedDatum::Bool(hit)
       }
       CorrelatedExecMode::HashScalarAgg(agg) => {
-        init_decorrelated_scalar_agg(agg, ctx).await?;
         if agg.fast_probe {
           if encode_outer_col_key_into(&agg.outer_key_li, row, &mut scalar_key_buf) {
+            ensure_decorrelated_scalar_agg_keys(agg, &[scalar_key_buf.as_slice()], ctx).await?;
             agg
               .result_map
               .as_ref()
@@ -524,10 +524,17 @@ async fn eval_correlated_plan_li_opt<D: SqlDialect, P: SysViewHostSpi, B: KvClie
               .cloned()
               .unwrap_or_else(|| agg.empty_value.clone())
           } else {
+            ensure_decorrelated_scalar_agg_keys(agg, &[], ctx).await?;
             agg.empty_value.clone()
           }
         } else if agg.top_project_uses_outer {
-          let row_opt = if encode_outer_key_into(&agg.outer_key_li, row, &mut key_buf, ctx).await? {
+          let key_ready = encode_outer_key_into(&agg.outer_key_li, row, &mut key_buf, ctx).await?;
+          if key_ready {
+            ensure_decorrelated_scalar_agg_keys(agg, &[key_buf.as_slice()], ctx).await?;
+          } else {
+            ensure_decorrelated_scalar_agg_keys(agg, &[], ctx).await?;
+          }
+          let row_opt = if key_ready {
             match agg
               .result_agg_map
               .as_ref()
@@ -548,15 +555,20 @@ async fn eval_correlated_plan_li_opt<D: SqlDialect, P: SysViewHostSpi, B: KvClie
             }
             None => OwnedDatum::Null,
           }
-        } else if encode_outer_key_into(&agg.outer_key_li, row, &mut key_buf, ctx).await? {
-          agg
-            .result_map
-            .as_ref()
-            .and_then(|map| map.get(key_buf.as_slice()))
-            .cloned()
-            .unwrap_or_else(|| agg.empty_value.clone())
         } else {
-          agg.empty_value.clone()
+          let key_ready = encode_outer_key_into(&agg.outer_key_li, row, &mut key_buf, ctx).await?;
+          if key_ready {
+            ensure_decorrelated_scalar_agg_keys(agg, &[key_buf.as_slice()], ctx).await?;
+            agg
+              .result_map
+              .as_ref()
+              .and_then(|map| map.get(key_buf.as_slice()))
+              .cloned()
+              .unwrap_or_else(|| agg.empty_value.clone())
+          } else {
+            ensure_decorrelated_scalar_agg_keys(agg, &[], ctx).await?;
+            agg.empty_value.clone()
+          }
         }
       }
       CorrelatedExecMode::HashIn(in_state) => {
@@ -961,6 +973,49 @@ impl<B: KvClient> CorrelatedSubqueryExec<B> {
     Ok(Some(out_li))
   }
 
+  /// Ensures scalar aggregate results for every distinct outer key in one
+  /// input batch before per-row probing, so filtered aggregation scans the
+  /// inner pipeline at batch granularity instead of once per outer row.
+  async fn prepare_scalar_agg_batch<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    chunk: &DataChunk,
+    ctx: &mut ExecContext<D, P, B>,
+  ) -> Result<()> {
+    let mut row_buf = DataRow::new();
+    let mut key_buf = ScalarAggKey::new();
+    let mut expr_key_buf = Vec::new();
+    for plan in self.plan_li.iter_mut() {
+      let CorrelatedExecMode::HashScalarAgg(agg) = &mut plan.mode else {
+        continue;
+      };
+      if scalar_agg_full_done(agg) {
+        continue;
+      }
+      let direct_outer = agg
+        .outer_key_li
+        .iter()
+        .all(|key| matches!(key, OuterKeyExpr::Col(_)));
+      let mut needed_set: HashSet<ScalarAggKey> = HashSet::default();
+      for row_index in 0..chunk.row_len() {
+        chunk.fill_row(row_index, &mut row_buf);
+        if direct_outer {
+          if encode_outer_col_key_into(&agg.outer_key_li, &row_buf, &mut key_buf) {
+            needed_set.insert(key_buf.clone());
+          }
+        } else {
+          fill_outer_stack(Some(&self.outer), self.parent_outer.as_ref(), &row_buf);
+          if encode_outer_key_into(&agg.outer_key_li, &row_buf, &mut expr_key_buf, ctx).await? {
+            needed_set.insert(ScalarAggKey::from_slice(&expr_key_buf));
+          }
+        }
+      }
+      let needed_li: Vec<ScalarAggKey> = needed_set.into_iter().collect();
+      let needed_ref_li: Vec<&[u8]> = needed_li.iter().map(|key| key.as_slice()).collect();
+      ensure_decorrelated_scalar_agg_keys(agg, &needed_ref_li, ctx).await?;
+    }
+    Ok(())
+  }
+
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
@@ -1007,6 +1062,7 @@ impl<B: KvClient> CorrelatedSubqueryExec<B> {
           }
           continue;
         }
+        self.prepare_scalar_agg_batch(&chunk, ctx).await?;
         let needs_outer_stack = !self.plan_li.iter().all(
           |plan| matches!(&plan.mode, CorrelatedExecMode::HashScalarAgg(agg) if agg.fast_probe),
         );
