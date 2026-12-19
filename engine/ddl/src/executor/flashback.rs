@@ -43,12 +43,15 @@ impl<B: KvClient> DdlExecutor<B> {
   /// before any history is touched. The descriptor row is locked in every
   /// batch, so a concurrent DDL conflicts instead of tearing the restored
   /// schema. Mutations commit in bounded batches instead of one unbounded
-  /// transaction.
+  /// transaction. `lock_owner` must be a node-owned identity encoded with
+  /// `advisory_owner_raw` so a dead node's lock can be reclaimed once its node
+  /// lease expires.
   pub async fn flashback_shared<P: GcPd>(
     &self,
     pd: &P,
     meta: &TableMeta,
     target_ts: u64,
+    lock_owner: LeaseOwnerId,
     call: DdlCall<'_>,
   ) -> Result<FlashbackOutcome> {
     let DdlCall { budget, abort } = call;
@@ -65,7 +68,8 @@ impl<B: KvClient> DdlExecutor<B> {
     // Acquire the table lock before reading the current snapshot, so every
     // write committed under the lock is either observed by the diff or
     // rejected until the restore finishes.
-    let lock = SharedTableLock::acquire(self.backend().clone(), meta, budget, abort).await?;
+    let lock =
+      SharedTableLock::acquire(self.backend().clone(), meta, lock_owner, budget, abort).await?;
     let result = self
       .run_shared_flashback(pd, meta, target_ts, budget, abort)
       .await;
@@ -390,6 +394,7 @@ impl<B: KvClient> SharedTableLock<B> {
   async fn acquire(
     backend: B,
     meta: &TableMeta,
+    lock_owner: LeaseOwnerId,
     budget: TimeoutBudget,
     abort: &AbortToken,
   ) -> Result<Self> {
@@ -401,7 +406,7 @@ impl<B: KvClient> SharedTableLock<B> {
     };
     let holder = TableLockHolderId {
       holder_id: FLASHBACK_TABLE_LOCK_HOLDER,
-      owner_id: LeaseOwnerId::generate()?,
+      owner_id: lock_owner,
     };
     loop {
       if abort.is_aborted() {

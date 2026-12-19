@@ -2,9 +2,10 @@
 
 use core::cell::RefCell;
 
-use anydb_base::{ColId, LeaseOwnerId, OwnedDatum, TimeoutBudget};
+use anydb_base::{ColId, LeaseOwnerId, NodeId, OwnedDatum, TimeoutBudget};
 use anydb_catalog::{
-  AUTOID_KIND_COLUMN, Catalog, TableLockAcquire, TableLockHolderId, TableLockScope, autoid_key,
+  AUTOID_KIND_COLUMN, Catalog, NodeLease, TableLockAcquire, TableLockHolderId, TableLockScope,
+  advisory_owner_raw, autoid_key, node_lease_key,
 };
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor};
 use anydb_index::Handle;
@@ -18,8 +19,8 @@ use hio::{
 };
 
 use super::common::{
-  DB_ID, TestError, TestResult, abort_token, backend, begin, call, row_a, row_n, seed_parent,
-  table_meta,
+  DB_ID, TestError, TestResult, abort_token, backend, begin, call, node_lock_owner, row_a, row_n,
+  seed_parent, table_meta,
 };
 
 /// PD double that parks the flashback on its first GC-state read.
@@ -35,7 +36,8 @@ impl PausingPd<'_> {
     if let Some(tx) = self.entered.borrow_mut().take() {
       let _ = tx.send(());
     }
-    if let Some(rx) = self.release.borrow_mut().take() {
+    let release = self.release.borrow_mut().take();
+    if let Some(rx) = release {
       let _ = rx.await;
     }
   }
@@ -114,7 +116,13 @@ fn r9k8a_flashback_holds_exclusive_table_lock_and_releases_it() -> TestResult {
       owner_id: LeaseOwnerId::new([7; 16]),
     };
 
-    let flashback = executor.flashback_shared(&pd, &meta, target_ts, call(&abort));
+    let flashback = executor.flashback_shared(
+      &pd,
+      &meta,
+      target_ts,
+      node_lock_owner(1)?,
+      call(&abort),
+    );
     let probe = async {
       let _ = entered_rx.await;
       // A concurrent DML statement requesting ROW EXCLUSIVE (rank 2) must
@@ -243,7 +251,7 @@ fn r9k8a_flashback_restores_ssi_epochs_and_autoid_watermarks() -> TestResult {
       .await?;
 
     executor
-      .flashback_shared(&cluster, &meta, target_ts, call(&abort))
+      .flashback_shared(&cluster, &meta, target_ts, node_lock_owner(1)?, call(&abort))
       .await?;
 
     assert_eq!(
@@ -275,6 +283,129 @@ fn r9k8a_flashback_restores_ssi_epochs_and_autoid_watermarks() -> TestResult {
       Some(88_i64.to_be_bytes().to_vec()),
       "another table's auto-increment watermark must stay untouched"
     );
+    Ok(())
+  })
+}
+
+#[test]
+fn r10k18_dead_node_flashback_lock_is_reclaimed() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    seed_parent(&cluster, 1).await?;
+    let meta = table_meta(1, 42, 43_008, Some(6));
+    let store = TableStore::new(meta.clone(), ColId::new(1))?;
+    let abort = abort_token();
+    let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
+    let budget = TimeoutBudget::empty();
+    executor.create_table(&meta, budget).await?;
+
+    let mut txn = begin(&cluster).await?;
+    store.insert(&mut txn, &Handle::Int(1), &row_a())?;
+    txn.commit().await?;
+    let target_ts = cluster.tso_one();
+    let mut txn = begin(&cluster).await?;
+    store
+      .update(&mut txn, &Handle::Int(1), &row_n(1, "beta"))
+      .await?;
+    txn.commit().await?;
+
+    let node1 = NodeId::new(1).ok_or("invalid node id")?;
+    let node2 = NodeId::new(2).ok_or("invalid node id")?;
+    let owner1 = advisory_owner_raw(node1, 0);
+    let owner2 = advisory_owner_raw(node2, 0);
+    let catalog = Catalog::new(backend(&cluster)?)?;
+    let lease_key = node_lease_key(node1.get());
+    let live_lease = NodeLease {
+      node_id: node1,
+      owner_id: owner1,
+      expire_ts_ms: u64::MAX,
+      applied_schema_ver: 0,
+      oldest_active_start_ts: 0,
+    };
+    catalog
+      .put_raw(&lease_key, &live_lease.encode(), budget)
+      .await?;
+
+    let (entered_tx, entered_rx) = oneshot::channel::<()>();
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let pd = PausingPd {
+      inner: &cluster,
+      entered: RefCell::new(Some(entered_tx)),
+      release: RefCell::new(Some(release_rx)),
+    };
+    let flashback = executor.flashback_shared(&pd, &meta, target_ts, owner1, call(&abort));
+    let probe = async {
+      let _ = entered_rx.await;
+      let scope = TableLockScope {
+        org_id: 1,
+        db_id: DB_ID,
+        table_id: 42,
+      };
+      let holder = TableLockHolderId {
+        holder_id: 9,
+        owner_id: owner2,
+      };
+      // While node 1's lease is alive, node 2 cannot take over the lock.
+      assert_eq!(
+        catalog
+          .check_table_lock_conflict(scope, holder, 2, budget)
+          .await?,
+        TableLockAcquire::Conflict
+      );
+      assert_eq!(
+        catalog
+          .acquire_table_lock(scope, holder, 2, budget)
+          .await?,
+        TableLockAcquire::Conflict
+      );
+      // Simulate node 1 crashing: its node lease expires while the lock stays.
+      let dead_lease = NodeLease {
+        expire_ts_ms: 0,
+        ..live_lease
+      };
+      catalog
+        .put_raw(&lease_key, &dead_lease.encode(), budget)
+        .await?;
+      assert_eq!(
+        catalog
+          .check_table_lock_conflict(scope, holder, 2, budget)
+          .await?,
+        TableLockAcquire::Acquired
+      );
+      assert_eq!(
+        catalog
+          .acquire_table_lock(scope, holder, 2, budget)
+          .await?,
+        TableLockAcquire::Acquired,
+        "node 2 must reclaim the orphaned flashback lock"
+      );
+      assert!(
+        catalog
+          .release_table_lock(scope, holder, 2, budget)
+          .await?,
+        "node 2 must release the reclaimed lock"
+      );
+      let _ = release_tx.send(());
+      Ok::<(), TestError>(())
+    };
+    let (outcome, probe_result) = join(flashback, probe).await;
+    probe_result?;
+    outcome?;
+
+    // The table accepts normal reads and writes after reclamation.
+    let mut txn = begin(&cluster).await?;
+    store
+      .update(&mut txn, &Handle::Int(1), &row_n(1, "gamma"))
+      .await?;
+    txn.commit().await?;
+    let mut txn = begin(&cluster).await?;
+    let latest = store
+      .get(&mut txn, &Handle::Int(1), &[ColId::new(2)])
+      .await?
+      .ok_or("missing row")?;
+    assert_eq!(latest[0].1, OwnedDatum::Text("gamma".into()));
+    txn.rollback().await?;
     Ok(())
   })
 }
