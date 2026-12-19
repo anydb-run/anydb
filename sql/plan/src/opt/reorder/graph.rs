@@ -8,8 +8,8 @@ use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 use super::{
   ReorderContext, SubtreeOut,
   cost::{
-    ColSource, EdgeEstimate, SlotEdgeInput, col_source_li, estimate_join_edge_from_slots,
-    estimate_subtree_row_cnt, unwrap_col_slot,
+    ColSource, EdgeEstimate, SlotEdgeInput, col_source_li, combine_join_selectivity,
+    estimate_join_edge_from_slots, estimate_subtree_row_cnt, unwrap_col_slot,
   },
   node_width, optimize_expr_subquery_li, optimize_subtree,
   remap::{ExprRemapper, and_conjunct_li},
@@ -242,16 +242,31 @@ pub(super) fn reorder_component(
     }
   }
 
-  // Extract `JoinEdge`s for all 2-leaf predicates.
+  // Extract one aggregated `JoinEdge` per relation pair so composite equality
+  // keys are estimated from their full column set instead of being multiplied.
   let mut edge_li: Vec<JoinEdge> = Vec::new();
   {
     let plan_ref = plan.as_ref();
+    let mut pair_li: Vec<(usize, usize)> = Vec::new();
+    let mut pair_pred_li: Vec<Vec<ExprId>> = Vec::new();
     for entry in &join_pred_li {
       if entry.leaf_set.len() != 2 {
         continue;
       }
       let a = entry.leaf_set[0];
       let b = entry.leaf_set[1];
+      let group = pair_li.iter().position(|&pair| pair == (a, b));
+      let group = match group {
+        Some(group) => group,
+        None => {
+          pair_li.push((a, b));
+          pair_pred_li.push(Vec::new());
+          pair_pred_li.len() - 1
+        }
+      };
+      pair_pred_li[group].push(entry.expr);
+    }
+    for ((a, b), pred_li) in pair_li.into_iter().zip(pair_pred_li) {
       let left_off = leaf_li[a].orig_off;
       let left_w = leaf_li[a].width;
       let right_off = leaf_li[b].orig_off;
@@ -263,44 +278,67 @@ pub(super) fn reorder_component(
       for slot in 0..right_w {
         pair_map[right_off + slot] = u32::try_from(left_w + slot).ok()?;
       }
-      let est = evaluate_edge_with_map(
-        &plan_ref,
-        entry.expr,
-        &pair_map,
-        &leaf_src_li[a],
-        &leaf_src_li[b],
-        ctx.stats,
-      );
-      let mut edge = JoinEdge::new_typed(a, b, est.selectivity, est.equi, est.key_type);
-      edge.key_nullable = est.key_nullable;
-      if let Some(ExprNode::Binary {
-        op: BinaryOp::Eq,
-        left,
-        right,
-      }) = plan_ref.expr.node(entry.expr)
-        && let (Some(left_slot), Some(right_slot)) = (
-          direct_column_slot(&plan_ref, *left),
-          direct_column_slot(&plan_ref, *right),
-        )
-      {
-        let a_start = leaf_li[a].orig_off;
-        let a_end = a_start + leaf_li[a].width;
-        let b_start = leaf_li[b].orig_off;
-        let b_end = b_start + leaf_li[b].width;
-        let (a_slot, b_slot) = if (a_start..a_end).contains(&left_slot)
-          && (b_start..b_end).contains(&right_slot)
+      let est_li: Vec<EdgeEstimate> = pred_li
+        .iter()
+        .map(|&expr| {
+          evaluate_edge_with_map(
+            &plan_ref,
+            expr,
+            &pair_map,
+            &leaf_src_li[a],
+            &leaf_src_li[b],
+            ctx.stats,
+          )
+        })
+        .collect();
+      let selectivity =
+        combine_join_selectivity(ctx.stats, &est_li, &leaf_src_li[a], &leaf_src_li[b]);
+      let first_equi = est_li.iter().find(|est| est.equi);
+      let equi = first_equi.is_some();
+      let key_type = first_equi.map_or(SqlType::Int8, |est| est.key_type);
+      let key_nullable = est_li
+        .iter()
+        .any(|est| est.equi && est.key_nullable);
+      let key_col_cnt =
+        u16::try_from(est_li.iter().filter(|est| est.equi).count()).unwrap_or(u16::MAX);
+      let mut edge = if equi {
+        JoinEdge::new_multi(a, b, selectivity, key_type, key_col_cnt)
+      } else {
+        JoinEdge::new_typed(a, b, selectivity, false, key_type)
+      };
+      edge.key_nullable = key_nullable;
+      let a_start = leaf_li[a].orig_off;
+      let a_end = a_start + leaf_li[a].width;
+      let b_start = leaf_li[b].orig_off;
+      let b_end = b_start + leaf_li[b].width;
+      for &expr in &pred_li {
+        if let Some(ExprNode::Binary {
+          op: BinaryOp::Eq,
+          left,
+          right,
+        }) = plan_ref.expr.node(expr)
+          && let (Some(left_slot), Some(right_slot)) = (
+            direct_column_slot(&plan_ref, *left),
+            direct_column_slot(&plan_ref, *right),
+          )
         {
-          (Some(left_slot - a_start), Some(right_slot - b_start))
-        } else if (a_start..a_end).contains(&right_slot) && (b_start..b_end).contains(&left_slot) {
-          (Some(right_slot - a_start), Some(left_slot - b_start))
-        } else {
-          (None, None)
-        };
-        if a_slot.is_some_and(|slot| leaf_pk_slot_li[a] == Some(slot)) {
-          edge.pk_lookup_left = true;
-        }
-        if b_slot.is_some_and(|slot| leaf_pk_slot_li[b] == Some(slot)) {
-          edge.pk_lookup_right = true;
+          let (a_slot, b_slot) = if (a_start..a_end).contains(&left_slot)
+            && (b_start..b_end).contains(&right_slot)
+          {
+            (Some(left_slot - a_start), Some(right_slot - b_start))
+          } else if (a_start..a_end).contains(&right_slot)
+            && (b_start..b_end).contains(&left_slot)
+          {
+            (Some(right_slot - a_start), Some(left_slot - b_start))
+          } else {
+            (None, None)
+          };
+          if a_slot.is_some_and(|slot| leaf_pk_slot_li[a] == Some(slot)) {
+            edge.pk_lookup_left = true;
+          }
+          if b_slot.is_some_and(|slot| leaf_pk_slot_li[b] == Some(slot)) {
+            edge.pk_lookup_right = true;
+          }
         }
       }
       edge_li.push(edge);
@@ -592,6 +630,8 @@ fn evaluate_edge_with_map(
     selectivity: 0.33,
     key_type: SqlType::Int8,
     key_nullable: false,
+    left_key: None,
+    right_key: None,
   };
   let Some(ExprNode::Binary {
     op: BinaryOp::Eq,

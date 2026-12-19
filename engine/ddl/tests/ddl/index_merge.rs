@@ -29,8 +29,8 @@ use hio::{MockRuntime, yield_now};
 use hio_sync::AbortSource;
 
 use super::common::{
-  DB_ID, SCHEMA_ID, RecordingPd, TestResult, abort_token, backend, begin, call, pd_req, seed_parent,
-  table_meta,
+  DB_ID, RecordingPd, SCHEMA_ID, TestResult, abort_token, backend, begin, call, pd_req,
+  seed_parent, table_meta,
 };
 
 type RowFieldLi = Vec<(ColId, OwnedDatum)>;
@@ -335,12 +335,27 @@ impl KvClient for ObserveBackend {
     self.inner.route_suffix(lower, upper, max_region)
   }
 
-  async fn warm_prefix(&self, start: &[u8], end: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> {
+  async fn warm_prefix(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    max_region: usize,
+    budget: TimeoutBudget,
+  ) -> KvResult<()> {
     self.inner.warm_prefix(start, end, max_region, budget).await
   }
 
-  async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> {
-    self.inner.warm_suffix(lower, upper, max_region, budget).await
+  async fn warm_suffix(
+    &self,
+    lower: &[u8],
+    upper: &[u8],
+    max_region: usize,
+    budget: TimeoutBudget,
+  ) -> KvResult<()> {
+    self
+      .inner
+      .warm_suffix(lower, upper, max_region, budget)
+      .await
   }
 
   fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
@@ -538,7 +553,13 @@ fn backfill_scans_regions_concurrently_with_configured_cap() -> TestResult {
       .with_backfill_concurrency(1)
       .with_backfill_sort_byte(64);
     let report = executor
-      .create_index(&report.meta, second, ColId::new(1), 4, pd_req(&pd, call(&abort)))
+      .create_index(
+        &report.meta,
+        second,
+        ColId::new(1),
+        4,
+        pd_req(&pd, call(&abort)),
+      )
       .await?;
     assert_eq!(report.backfilled_n, 12);
     assert_eq!(serial.peak_scan_cnt(), 1);
@@ -707,7 +728,13 @@ fn backfill_tolerates_an_entry_written_by_concurrent_dml() -> TestResult {
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
     let abort = abort_token();
     let report = executor
-      .create_index(&meta, index.clone(), ColId::new(1), 8, pd_req(&pd, call(&abort)))
+      .create_index(
+        &meta,
+        index.clone(),
+        ColId::new(1),
+        8,
+        pd_req(&pd, call(&abort)),
+      )
       .await?;
     assert_eq!(report.backfilled_n, 2);
     assert_eq!(observe.get_index_cnt(), 1);
@@ -1074,10 +1101,22 @@ fn partition_scoped_tables_backfill_without_cross_talk() -> TestResult {
       .await?;
     let abort = abort_token();
     let left_report = executor
-      .create_index(&left_meta, left_index, ColId::new(1), 2, pd_req(&pd, call(&abort)))
+      .create_index(
+        &left_meta,
+        left_index,
+        ColId::new(1),
+        2,
+        pd_req(&pd, call(&abort)),
+      )
       .await?;
     let right_report = executor
-      .create_index(&right_meta, right_index, ColId::new(1), 2, pd_req(&pd, call(&abort)))
+      .create_index(
+        &right_meta,
+        right_index,
+        ColId::new(1),
+        2,
+        pd_req(&pd, call(&abort)),
+      )
       .await?;
     assert_eq!(left_report.backfilled_n, 3);
     assert_eq!(right_report.backfilled_n, 5);
@@ -1149,7 +1188,10 @@ fn recovery_preserves_index_after_a_transient_scan_timeout() -> TestResult {
     let started = executor
       .recover_index_jobs(&pd, TimeoutBudget::empty(), &token, 1)
       .await?;
-    assert_eq!(started, 0, "the timed-out recovery must not count as started");
+    assert_eq!(
+      started, 0,
+      "the timed-out recovery must not count as started"
+    );
     let loaded = load_table(
       &backend(&cluster)?,
       1,
@@ -1178,9 +1220,10 @@ fn recovery_preserves_index_after_a_transient_scan_timeout() -> TestResult {
       .pending(shard, TimeoutBudget::empty())
       .await?;
     assert!(
-      pending
-        .iter()
-        .any(|job| job.kind == DdlKind::CreateIndex && job.checkpoint().is_ok_and(|c| c.object_id == index_id.get())),
+      pending.iter().any(|job| job.kind == DdlKind::CreateIndex
+        && job
+          .checkpoint()
+          .is_ok_and(|c| c.object_id == index_id.get())),
       "a transient recovery timeout must leave the active job row"
     );
     assert!(pd.armed(), "recovery must arm a PD GC barrier");
@@ -1243,11 +1286,7 @@ fn recovery_execution_ignores_the_scan_budget_deadline() -> TestResult {
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
     submit_index_job(&executor, 111, &index).await?;
     let token = abort_token();
-    let scan_budget = TimeoutBudget::new(
-      Some(Instant::now() + Duration::from_secs(5)),
-      None,
-      None,
-    );
+    let scan_budget = TimeoutBudget::new(Some(Instant::now() + Duration::from_secs(5)), None, None);
     let started = executor
       .recover_index_jobs(&pd, scan_budget, &token, 1)
       .await?;
@@ -1295,13 +1334,19 @@ fn backfill_retries_only_the_conflicting_chunk_without_shrinking_pages() -> Test
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let bounds = index_bounds(&meta, &index)?;
     let observe = ObserveBackend::new(backend(&cluster)?, store.row_prefix(), bounds, false);
-    let executor = DdlExecutor::new(observe.clone(), DEFAULT_DDL_SHARD_CNT, 1)?
-      .with_backfill_concurrency(1);
+    let executor =
+      DdlExecutor::new(observe.clone(), DEFAULT_DDL_SHARD_CNT, 1)?.with_backfill_concurrency(1);
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
     observe.inject_conflict_at_prewrite(2);
     let abort = abort_token();
     let report = executor
-      .create_index(&meta, index, ColId::new(1), 1_024, pd_req(&pd, call(&abort)))
+      .create_index(
+        &meta,
+        index,
+        ColId::new(1),
+        1_024,
+        pd_req(&pd, call(&abort)),
+      )
       .await?;
     assert_eq!(report.backfilled_n, 4_100);
     assert_eq!(

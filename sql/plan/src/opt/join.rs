@@ -258,6 +258,8 @@ struct EdgeStat {
   selectivity: f64,
   has_equi: bool,
   key_type: SqlType,
+  /// Number of equality key columns across all crossing equality edges.
+  key_col_cnt: u16,
   /// Any equality key column admits `NULL`, so build keys can carry nulls.
   key_nullable: bool,
   /// Every equality key column is binary-collated and therefore hashable.
@@ -278,6 +280,7 @@ impl EdgeStat {
       selectivity: 1.0,
       has_equi: false,
       key_type: SqlType::Int8,
+      key_col_cnt: 1,
       key_nullable: false,
       collation_is_binary: true,
       pk_lookup_left: false,
@@ -293,6 +296,9 @@ impl EdgeStat {
     // predicate must not force the default `Int8`.
     if !self.has_equi && edge.equi {
       self.key_type = edge.key_type;
+      self.key_col_cnt = edge.key_col_cnt;
+    } else if edge.equi {
+      self.key_col_cnt = self.key_col_cnt.saturating_add(edge.key_col_cnt);
     }
     if edge.equi {
       self.key_nullable |= edge.key_nullable;
@@ -310,7 +316,7 @@ impl EdgeStat {
       selectivity: self.selectivity,
       equi: self.has_equi,
       key_type: self.key_type,
-      key_col_cnt: 1,
+      key_col_cnt: self.key_col_cnt,
       key_nullable: self.key_nullable,
       collation_is_binary: self.collation_is_binary,
       pk_lookup_left: false,

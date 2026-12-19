@@ -32,7 +32,7 @@ use anydb_tuple::{TABLE_PREFIX, encode_i64};
 use hio::MockRuntime;
 
 use super::common::{
-  DB_ID, SCHEMA_ID, RecordingPd, TestResult, abort_token, backend, begin, call, pd_req, row_a,
+  DB_ID, RecordingPd, SCHEMA_ID, TestResult, abort_token, backend, begin, call, pd_req, row_a,
   row_n, seed_parent, table_meta,
 };
 
@@ -260,12 +260,27 @@ impl KvClient for StealBackend {
     self.inner.route_suffix(lower, upper, max_region)
   }
 
-  async fn warm_prefix(&self, start: &[u8], end: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> {
+  async fn warm_prefix(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    max_region: usize,
+    budget: TimeoutBudget,
+  ) -> KvResult<()> {
     self.inner.warm_prefix(start, end, max_region, budget).await
   }
 
-  async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> {
-    self.inner.warm_suffix(lower, upper, max_region, budget).await
+  async fn warm_suffix(
+    &self,
+    lower: &[u8],
+    upper: &[u8],
+    max_region: usize,
+    budget: TimeoutBudget,
+  ) -> KvResult<()> {
+    self
+      .inner
+      .warm_suffix(lower, upper, max_region, budget)
+      .await
   }
 
   fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {

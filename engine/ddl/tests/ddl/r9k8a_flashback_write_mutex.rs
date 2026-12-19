@@ -116,13 +116,8 @@ fn r9k8a_flashback_holds_exclusive_table_lock_and_releases_it() -> TestResult {
       owner_id: LeaseOwnerId::new([7; 16]),
     };
 
-    let flashback = executor.flashback_shared(
-      &pd,
-      &meta,
-      target_ts,
-      node_lock_owner(1)?,
-      call(&abort),
-    );
+    let flashback =
+      executor.flashback_shared(&pd, &meta, target_ts, node_lock_owner(1)?, call(&abort));
     let probe = async {
       let _ = entered_rx.await;
       // A concurrent DML statement requesting ROW EXCLUSIVE (rank 2) must
@@ -211,8 +206,8 @@ fn flashback_restores_sys_autoid_on_control_plane_keyspace() -> TestResult {
       .await?;
     let meta = table_meta(1, 41, 41_984, Some(5));
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
-    let executor = DdlExecutor::new(data.clone(), DEFAULT_DDL_SHARD_CNT, 1)?
-      .with_sys_backend(sys.clone())?;
+    let executor =
+      DdlExecutor::new(data.clone(), DEFAULT_DDL_SHARD_CNT, 1)?.with_sys_backend(sys.clone())?;
     executor.create_table(&meta, budget).await?;
 
     let mut txn = SqlTxn::begin(data.clone(), SqlTxnCfg::new()).await?;
@@ -242,7 +237,13 @@ fn flashback_restores_sys_autoid_on_control_plane_keyspace() -> TestResult {
 
     let abort = abort_token();
     executor
-      .flashback_shared(&cluster, &meta, target_ts, node_lock_owner(1)?, call(&abort))
+      .flashback_shared(
+        &cluster,
+        &meta,
+        target_ts,
+        node_lock_owner(1)?,
+        call(&abort),
+      )
       .await?;
 
     assert_eq!(
@@ -324,7 +325,13 @@ fn r9k8a_flashback_restores_ssi_epochs_and_autoid_watermarks() -> TestResult {
       .await?;
 
     executor
-      .flashback_shared(&cluster, &meta, target_ts, node_lock_owner(1)?, call(&abort))
+      .flashback_shared(
+        &cluster,
+        &meta,
+        target_ts,
+        node_lock_owner(1)?,
+        call(&abort),
+      )
       .await?;
 
     assert_eq!(
@@ -427,9 +434,7 @@ fn r10k18_dead_node_flashback_lock_is_reclaimed() -> TestResult {
         TableLockAcquire::Conflict
       );
       assert_eq!(
-        catalog
-          .acquire_table_lock(scope, holder, 2, budget)
-          .await?,
+        catalog.acquire_table_lock(scope, holder, 2, budget).await?,
         TableLockAcquire::Conflict
       );
       // Simulate node 1 crashing: its node lease expires while the lock stays.
@@ -447,16 +452,12 @@ fn r10k18_dead_node_flashback_lock_is_reclaimed() -> TestResult {
         TableLockAcquire::Acquired
       );
       assert_eq!(
-        catalog
-          .acquire_table_lock(scope, holder, 2, budget)
-          .await?,
+        catalog.acquire_table_lock(scope, holder, 2, budget).await?,
         TableLockAcquire::Acquired,
         "node 2 must reclaim the orphaned flashback lock"
       );
       assert!(
-        catalog
-          .release_table_lock(scope, holder, 2, budget)
-          .await?,
+        catalog.release_table_lock(scope, holder, 2, budget).await?,
         "node 2 must release the reclaimed lock"
       );
       let _ = release_tx.send(());

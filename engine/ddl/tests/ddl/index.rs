@@ -13,7 +13,7 @@ use anydb_store::{TableStore, index_scope_range};
 use hio::MockRuntime;
 
 use super::common::{
-  DB_ID, SCHEMA_ID, RecordingPd, TestResult, abort_token, arm_gc_lease, backend, begin, call,
+  DB_ID, RecordingPd, SCHEMA_ID, TestResult, abort_token, arm_gc_lease, backend, begin, call,
   drain_run, pd_req, row_a, row_n, seed_parent, table_meta,
 };
 
@@ -230,7 +230,13 @@ fn resume_index_continues_from_the_persisted_checkpoint() -> TestResult {
       .await?
       .ok_or("missing job")?;
     let report = executor
-      .resume_index(&meta, &mut claimed, ColId::new(1), 8, pd_req(&pd, call(&abort)))
+      .resume_index(
+        &meta,
+        &mut claimed,
+        ColId::new(1),
+        8,
+        pd_req(&pd, call(&abort)),
+      )
       .await?;
     // Only handles 3..=5 remain after the persisted cursor.
     assert_eq!(report.backfilled_n, 3);

@@ -317,10 +317,12 @@ impl<B: KvClient> Catalog<B> {
 
   /// Attempts to hold `mode` on one relation for `holder_id`.
   ///
-  /// A compatible re-entry by the same holder is a no-op; a stronger request
-  /// replaces its row. Conflicting holders whose node lease expired are
-  /// reclaimed in the same transition. Concurrent transitions retry against the
-  /// guard row until the budget expires.
+  /// Each mode is one holder row, so a session accumulates the set of modes it
+  /// acquired. Re-entering an already held mode is a no-op; any other mode adds
+  /// its row and guard bit without removing the holder's existing modes.
+  /// Conflicting holders whose node lease expired are reclaimed in the same
+  /// transition. Concurrent transitions retry against the guard row until the
+  /// budget expires.
   pub async fn acquire_table_lock(
     &self,
     scope: TableLockScope,
@@ -357,8 +359,7 @@ impl<B: KvClient> Catalog<B> {
       let guard_raw = self.get_at(&guard_key, start_ts, budget).await?;
       let guard = decode_guard(guard_raw.as_deref())?;
       let pair_li = self.scan_at(&prefix, &end, start_ts, budget).await?;
-      let mut own_mode: Option<u8> = None;
-      let mut own_key_li = Vec::new();
+      let mut own_mask = 0_u8;
       let mut conflict = false;
       let mut stale_key_li = Vec::new();
       let mut next_key_exists = false;
@@ -374,8 +375,7 @@ impl<B: KvClient> Catalog<B> {
           continue;
         };
         if row_owner == owner_id && row_holder == holder_id {
-          own_mode = Some(own_mode.map_or(row_mode, |cur| cur.max(row_mode)));
-          own_key_li.push(key.clone());
+          own_mask |= 1_u8 << row_mode;
           continue;
         }
         if table_lock_mode_conflict(holder.mode, mode) {
@@ -393,23 +393,21 @@ impl<B: KvClient> Catalog<B> {
       if conflict {
         return Ok(TableLockAcquire::Conflict);
       }
-      if own_mode.is_some_and(|own| own >= mode) && stale_key_li.is_empty() {
+      let already_owned = own_mask & (1_u8 << mode) != 0;
+      if already_owned && stale_key_li.is_empty() {
         return Ok(TableLockAcquire::Acquired);
       }
       let next = TableLockHolder { owner_id, mode };
       let mut mutation_li = Vec::with_capacity(
         2_usize
-          .saturating_add(own_key_li.len())
           .saturating_add(stale_key_li.len()),
       );
-      for key in own_key_li.iter().chain(&stale_key_li) {
-        if *key != next_key {
-          mutation_li.push(MutationEntry::delete(key).with_assertion(Assertion::Exist));
-        }
+      for key in &stale_key_li {
+        mutation_li.push(MutationEntry::delete(key).with_assertion(Assertion::Exist));
       }
       let mut mode_mask = 0_u16;
       for (key, _) in &pair_li {
-        if *key == next_key || own_key_li.contains(key) || stale_key_li.contains(key) {
+        if stale_key_li.contains(key) {
           continue;
         }
         if let Some((_, _, _, _, _, row_mode)) = parse_table_lock_holder_key(key) {
@@ -417,13 +415,15 @@ impl<B: KvClient> Catalog<B> {
         }
       }
       mode_mask |= 1_u16 << mode;
-      let next_assertion = if next_key_exists {
-        Assertion::Exist
-      } else {
-        Assertion::NotExist
-      };
-      mutation_li
-        .push(MutationEntry::put(&next_key, &next.encode()).with_assertion(next_assertion));
+      if !already_owned {
+        let next_assertion = if next_key_exists {
+          Assertion::Exist
+        } else {
+          Assertion::NotExist
+        };
+        mutation_li
+          .push(MutationEntry::put(&next_key, &next.encode()).with_assertion(next_assertion));
+      }
       mutation_li.push(guard_put(&guard_key, guard, mode_mask));
       match self
         .mutate_at(start_ts, mutation_li, &guard_key, budget)
@@ -438,7 +438,9 @@ impl<B: KvClient> Catalog<B> {
             .table_lock_active_conflict(scope, mode, check_now_ms, budget)
             .await?
           {
-            self.release_table_lock(scope, holder, mode, budget).await?;
+            if !already_owned {
+              self.release_table_lock(scope, holder, mode, budget).await?;
+            }
             return Ok(TableLockAcquire::Conflict);
           }
           return Ok(TableLockAcquire::Acquired);
@@ -512,85 +514,6 @@ impl<B: KvClient> Catalog<B> {
       table_lock_cache_empty(self, table_lock_scope_key(scope));
     }
     Ok(TableLockAcquire::Acquired)
-  }
-
-  /// Rewrites one holder row to a weaker mode after a savepoint rollback.
-  ///
-  /// The caller only downgrades a mode this holder already held, so no
-  /// compatibility scan is needed; the guard still serializes the transition.
-  pub async fn set_table_lock_mode(
-    &self,
-    scope: TableLockScope,
-    holder: TableLockHolderId,
-    mode_change: (u8, u8),
-    budget: TimeoutBudget,
-  ) -> Result<bool> {
-    let TableLockScope {
-      org_id,
-      db_id,
-      table_id,
-    } = scope;
-    let TableLockHolderId {
-      holder_id,
-      owner_id,
-    } = holder;
-    let (from_mode, to_mode) = mode_change;
-    if from_mode == to_mode {
-      return Ok(true);
-    }
-    let guard_key = table_lock_guard_key(org_id, db_id, table_id);
-    let prefix = table_lock_holder_prefix(org_id, db_id, table_id);
-    let end = strinc(&prefix).ok_or(Error::CorruptKey)?;
-    let old_key = table_lock_holder_key(org_id, db_id, table_id, owner_id, holder_id, from_mode);
-    let new_key = table_lock_holder_key(org_id, db_id, table_id, owner_id, holder_id, to_mode);
-    let mut cas_attempt = 0_u32;
-    loop {
-      if let Some(kind) = budget.expired_kind(Instant::now()) {
-        return Err(Error::Kv(KvError::Base(AnydbBaseError::Timeout(kind))));
-      }
-      let start_ts = self.backend.tso().await?;
-      let Some(raw) = self.get_at(&old_key, start_ts, budget).await? else {
-        return Ok(false);
-      };
-      let Ok(holder) = TableLockHolder::decode(&raw) else {
-        return Ok(false);
-      };
-      if holder.owner_id != owner_id {
-        return Ok(false);
-      }
-      let guard_raw = self.get_at(&guard_key, start_ts, budget).await?;
-      let guard = decode_guard(guard_raw.as_deref())?;
-      let pair_li = self.scan_at(&prefix, &end, start_ts, budget).await?;
-      let mut mode_mask = 1_u16 << to_mode;
-      for (key, _) in &pair_li {
-        if *key == old_key || *key == new_key {
-          continue;
-        }
-        if let Some((_, _, _, _, _, row_mode)) = parse_table_lock_holder_key(key) {
-          mode_mask |= 1_u16 << row_mode;
-        }
-      }
-      let next = TableLockHolder {
-        owner_id,
-        mode: to_mode,
-      };
-      let mutation_li = vec![
-        MutationEntry::delete(&old_key).with_assertion(Assertion::Exist),
-        MutationEntry::put(&new_key, &next.encode()).with_assertion(Assertion::NotExist),
-        guard_put(&guard_key, guard, mode_mask),
-      ];
-      match self
-        .mutate_at(start_ts, mutation_li, &guard_key, budget)
-        .await
-      {
-        Ok(_) => return Ok(true),
-        Err(Error::Kv(err)) if is_cas_conflict(&err) && cas_attempt < UPDATE_CONFLICT_RETRY_MAX => {
-          cas_attempt = cas_attempt.saturating_add(1);
-          hio::maybe_yield().await;
-        }
-        Err(err) => return Err(err),
-      }
-    }
   }
 
   /// Releases one holder row and drops the table guard when it was the last.

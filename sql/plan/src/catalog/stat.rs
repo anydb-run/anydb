@@ -6,7 +6,7 @@
 //! [`crate::opt::OptimizerPipeline`] through [`StatsCatalogSpi`].
 
 use anydb_base::{ColId, SqlType, TableId};
-use anydb_catalog::{ColumnMeta, TableMeta};
+use anydb_catalog::{ColumnMeta, ConstraintKind, IndexKind, TableMeta};
 use ihash::{HashMap, HashMapExt};
 
 use crate::{
@@ -39,6 +39,14 @@ pub trait StatsCatalogSpi {
     self
       .table_stat(table_id)
       .map_or(DEFAULT_ROW_CNT, |stat| (stat.row_cnt as f64).max(1.0))
+  }
+
+  /// Primary-key and unique-index column sets of one table.
+  ///
+  /// Missing metadata yields an empty slice so callers fall back to
+  /// single-column estimates.
+  fn unique_key_li(&self, _table_id: TableId) -> &[Vec<ColId>] {
+    &[]
   }
 
   /// Point equality selectivity of one column.
@@ -80,6 +88,7 @@ impl StatsCatalogSpi for NoStatsCatalog {
 pub struct StatsCatalog {
   stat_li: HashMap<TableId, TableStat>,
   col_index_li: HashMap<TableId, HashMap<ColId, usize>>,
+  unique_key_map: HashMap<TableId, Vec<Vec<ColId>>>,
 }
 
 impl StatsCatalog {
@@ -91,6 +100,7 @@ impl StatsCatalog {
   /// Stores the statistics of one table, returning the previous row.
   pub fn insert(&mut self, table_id: TableId, stat: TableStat) -> Option<TableStat> {
     self.col_index_li.remove(&table_id);
+    self.unique_key_map.remove(&table_id);
     self.stat_li.insert(table_id, stat)
   }
 
@@ -106,6 +116,7 @@ impl StatsCatalog {
       index_map.insert(col_id, pos);
     }
     self.col_index_li.insert(table_id, index_map);
+    self.unique_key_map.remove(&table_id);
     self.stat_li.insert(table_id, stat)
   }
 
@@ -185,12 +196,19 @@ impl StatsCatalog {
 
     let table_stat = TableStat::new(row_cnt, stat_col_li);
     self.insert_with_col_li(table_id, &ordered_id_li, table_stat);
+    if let Some(meta) = meta {
+      let unique_key_li = unique_key_li_from_meta(meta);
+      if !unique_key_li.is_empty() {
+        self.unique_key_map.insert(table_id, unique_key_li);
+      }
+    }
     Ok(true)
   }
 
   /// Removes one table's statistics.
   pub fn remove(&mut self, table_id: TableId) -> Option<TableStat> {
     self.col_index_li.remove(&table_id);
+    self.unique_key_map.remove(&table_id);
     self.stat_li.remove(&table_id)
   }
 
@@ -220,6 +238,47 @@ impl StatsCatalogSpi for StatsCatalog {
       .or_else(|| usize::try_from(col_id.get().checked_sub(1)?).ok())?;
     self.stat_li.get(&table_id)?.column(idx)
   }
+
+  #[inline]
+  fn unique_key_li(&self, table_id: TableId) -> &[Vec<ColId>] {
+    self
+      .unique_key_map
+      .get(&table_id)
+      .map_or(&[], Vec::as_slice)
+  }
+}
+
+fn unique_key_li_from_meta(meta: &TableMeta) -> Vec<Vec<ColId>> {
+  let is_active = |col_id: ColId| {
+    meta
+      .column(col_id)
+      .is_some_and(|column| !column.dropped)
+  };
+  let mut out = Vec::new();
+  let mut push = |key: &[ColId]| {
+    if !key.is_empty() && key.iter().all(|&col_id| is_active(col_id)) {
+      out.push(key.to_vec());
+    }
+  };
+  for constraint in &meta.constraint_li {
+    if matches!(
+      constraint.kind,
+      ConstraintKind::PrimaryKey | ConstraintKind::Unique
+    ) {
+      push(&constraint.col_li);
+    }
+  }
+  for index in &meta.index_li {
+    if index.unique
+      && index.state.is_public()
+      && matches!(index.kind, IndexKind::BTree)
+      && index.expr_raw.is_none()
+      && index.pred_raw.is_none()
+    {
+      push(&index.key_col_li);
+    }
+  }
+  out
 }
 
 struct DecodedSysTable {

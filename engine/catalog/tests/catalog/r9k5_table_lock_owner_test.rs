@@ -127,7 +127,7 @@ fn cross_node_same_session_compatible_shared_locks_coexist() -> TestResult {
 }
 
 #[test]
-fn same_node_same_session_reenters_upgrades_and_releases() -> TestResult {
+fn same_node_same_session_accumulates_modes_and_releases_each() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -152,6 +152,14 @@ fn same_node_same_session_reenters_upgrades_and_releases() -> TestResult {
     );
     assert!(catalog.release_table_lock(scope, node_a, 7, budget).await?);
     assert_eq!(
+      catalog
+        .check_table_lock_conflict(scope, node_b, 7, budget)
+        .await?,
+      TableLockAcquire::Conflict,
+      "the earlier ACCESS SHARE bit must remain after releasing ACCESS EXCLUSIVE"
+    );
+    assert!(catalog.release_table_lock(scope, node_a, 0, budget).await?);
+    assert_eq!(
       catalog.acquire_table_lock(scope, node_b, 7, budget).await?,
       TableLockAcquire::Acquired
     );
@@ -161,7 +169,7 @@ fn same_node_same_session_reenters_upgrades_and_releases() -> TestResult {
 }
 
 #[test]
-fn mode_change_targets_owner_qualified_holder_row() -> TestResult {
+fn release_targets_owner_qualified_holder_row() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -174,18 +182,16 @@ fn mode_change_targets_owner_qualified_holder_row() -> TestResult {
       catalog.acquire_table_lock(scope, node_a, 7, budget).await?,
       TableLockAcquire::Acquired
     );
-    assert!(
-      !catalog
-        .set_table_lock_mode(scope, node_b, (7, 0), budget)
-        .await?
-    );
-    assert!(
-      catalog
-        .set_table_lock_mode(scope, node_a, (7, 0), budget)
-        .await?
-    );
+    assert!(!catalog.release_table_lock(scope, node_b, 7, budget).await?);
     assert_eq!(
-      catalog.acquire_table_lock(scope, node_b, 0, budget).await?,
+      catalog
+        .check_table_lock_conflict(scope, node_b, 7, budget)
+        .await?,
+      TableLockAcquire::Conflict
+    );
+    assert!(catalog.release_table_lock(scope, node_a, 7, budget).await?);
+    assert_eq!(
+      catalog.acquire_table_lock(scope, node_b, 7, budget).await?,
       TableLockAcquire::Acquired
     );
     Ok::<(), Box<dyn error::Error>>(())

@@ -451,9 +451,8 @@ fn table_lock_key_prefix(org_id: u64, db_id: u64, tag: u8, table_id: u64) -> Vec
 
 /// Key of one session's durable table-lock holder row.
 ///
-/// The mode is part of the key so an upgrade or downgrade deletes the old row
-/// and creates a new one, which lets the existing advisory delete wakeup reach
-/// cross-core waiters when a downgrade makes a new mode compatible.
+/// The mode is part of the key so one session holds each acquired mode as a
+/// separate row and the guard mask is the union of all holder row modes.
 pub fn table_lock_holder_key(
   org_id: u64,
   db_id: u64,

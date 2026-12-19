@@ -38,7 +38,13 @@ fn shared_flashback_restores_the_stale_snapshot_without_freezing() -> TestResult
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
     let outcome = executor
-      .flashback_shared(&cluster, &meta, target_ts, node_lock_owner(1)?, call(&abort))
+      .flashback_shared(
+        &cluster,
+        &meta,
+        target_ts,
+        node_lock_owner(1)?,
+        call(&abort),
+      )
       .await?;
     assert!(!outcome.isolated);
     assert_eq!(outcome.applied_n, 1);
@@ -90,7 +96,13 @@ fn shared_flashback_restores_secondary_index() -> TestResult {
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
     executor
-      .flashback_shared(&cluster, &meta, target_ts, node_lock_owner(1)?, call(&abort))
+      .flashback_shared(
+        &cluster,
+        &meta,
+        target_ts,
+        node_lock_owner(1)?,
+        call(&abort),
+      )
       .await?;
 
     let mut txn = begin(&cluster).await?;
@@ -189,7 +201,13 @@ fn shared_flashback_rejects_a_table_altered_after_the_target() -> TestResult {
       .add_column(&meta, column, false, ColId::new(1), call(&abort))
       .await?;
     let err = executor
-      .flashback_shared(&cluster, &report.meta, target_ts, node_lock_owner(1)?, call(&abort))
+      .flashback_shared(
+        &cluster,
+        &report.meta,
+        target_ts,
+        node_lock_owner(1)?,
+        call(&abort),
+      )
       .await
       .err()
       .ok_or("a structure changed after the target must be rejected")?;

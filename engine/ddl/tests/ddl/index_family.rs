@@ -24,7 +24,7 @@ use hio::MockRuntime;
 use hio_sync::AbortToken;
 
 use super::common::{
-  DB_ID, SCHEMA_ID, RecordingPd, TestResult, abort_token, backend, begin, call, pd_req, row_a,
+  DB_ID, RecordingPd, SCHEMA_ID, TestResult, abort_token, backend, begin, call, pd_req, row_a,
   row_n, seed_parent, table_meta,
 };
 
@@ -121,7 +121,13 @@ fn index_definition_mismatch_rejects_a_different_family() -> TestResult {
     )
     .with_kind(IndexKind::Hnsw { raw: Vec::new() });
     let err = executor
-      .create_index(&meta, requested, ColId::new(1), 8, pd_req(&pd, call(&abort)))
+      .create_index(
+        &meta,
+        requested,
+        ColId::new(1),
+        8,
+        pd_req(&pd, call(&abort)),
+      )
       .await
       .expect_err("a family change must not resume the B-tree build");
     assert!(matches!(err, DdlError::InvalidTable(_)));
@@ -328,7 +334,13 @@ fn gin_build_without_a_host_is_rejected_without_btree_keys() -> TestResult {
     )
     .with_kind(IndexKind::Gin { raw: Vec::new() });
     let err = executor
-      .create_index(&meta, index.clone(), ColId::new(1), 8, pd_req(&pd, call(&abort)))
+      .create_index(
+        &meta,
+        index.clone(),
+        ColId::new(1),
+        8,
+        pd_req(&pd, call(&abort)),
+      )
       .await
       .expect_err("GIN needs a text-search host");
     assert!(matches!(err, DdlError::Unsupported(_)));

@@ -125,11 +125,7 @@ fn barrier_waits_for_database_b_commit_ts_despite_high_version_database_a() -> T
         updated_ts_ms: start_ts,
       };
       catalog
-        .put_raw(
-          &schema_ver_key(org, db),
-          &ver.encode(),
-          budget,
-        )
+        .put_raw(&schema_ver_key(org, db), &ver.encode(), budget)
         .await?;
     }
     let node_id = NodeId::new(2).ok_or("invalid node id")?;

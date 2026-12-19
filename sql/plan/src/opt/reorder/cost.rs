@@ -28,6 +28,8 @@ pub(super) struct EdgeEstimate {
   pub(super) selectivity: f64,
   pub(super) key_type: SqlType,
   pub(super) key_nullable: bool,
+  pub(super) left_key: Option<(TableId, ColId)>,
+  pub(super) right_key: Option<(TableId, ColId)>,
 }
 
 struct CostEstimator<'a> {
@@ -696,6 +698,8 @@ pub(super) fn estimate_join_edge_from_slots(input: SlotEdgeInput<'_>) -> EdgeEst
     selectivity,
     key_type,
     key_nullable,
+    left_key: l_src,
+    right_key: r_src,
   }
 }
 
@@ -712,6 +716,8 @@ pub(super) fn estimate_join_edge(
     selectivity: 0.33,
     key_type: SqlType::Int8,
     key_nullable: false,
+    left_key: None,
+    right_key: None,
   };
   let Some(ExprNode::Binary {
     op: BinaryOp::Eq,
@@ -748,31 +754,147 @@ pub(super) fn estimate_join_on_selectivity(
   stats: &dyn StatsCatalogSpi,
 ) -> f64 {
   let left_width = left_src_li.len();
-  let mut sel = 1.0_f64;
+  let mut est_li = Vec::new();
+  let mut combined_src_li: Option<Vec<ColSource>> = None;
   for conj in conjunct_li(plan, on) {
     let mut uses_left = false;
     let mut uses_right = false;
     scan_expr_sides(plan, conj, left_width, &mut uses_left, &mut uses_right);
-    let step = match (uses_left, uses_right) {
-      (true, true) => estimate_join_edge(plan, conj, left_src_li, right_src_li, stats).selectivity,
-      (true, false) => estimate_pred_selectivity(plan, conj, left_src_li, stats),
+    let est = match (uses_left, uses_right) {
+      (true, true) => estimate_join_edge(plan, conj, left_src_li, right_src_li, stats),
+      (true, false) => non_join_estimate(estimate_pred_selectivity(
+        plan,
+        conj,
+        left_src_li,
+        stats,
+      )),
       (false, true) => {
-        let mut combined = Vec::with_capacity(left_width + right_src_li.len());
-        combined.extend_from_slice(left_src_li);
-        combined.extend_from_slice(right_src_li);
-        estimate_pred_selectivity(plan, conj, &combined, stats)
+        let combined = combined_src_li.get_or_insert_with(|| {
+          let mut combined = Vec::with_capacity(left_width + right_src_li.len());
+          combined.extend_from_slice(left_src_li);
+          combined.extend_from_slice(right_src_li);
+          combined
+        });
+        non_join_estimate(estimate_pred_selectivity(plan, conj, combined, stats))
       }
       (false, false) => {
-        if matches!(plan.expr.node(conj), Some(ExprNode::Bool(false))) {
+        let sel = if matches!(plan.expr.node(conj), Some(ExprNode::Bool(false))) {
           1e-9
         } else {
           1.0
-        }
+        };
+        non_join_estimate(sel)
       }
     };
-    sel *= step;
+    est_li.push(est);
   }
-  sel.clamp(1e-9, 1.0)
+  combine_join_selectivity(stats, &est_li, left_src_li, right_src_li)
+}
+
+fn non_join_estimate(selectivity: f64) -> EdgeEstimate {
+  EdgeEstimate {
+    equi: false,
+    selectivity,
+    key_type: SqlType::Int8,
+    key_nullable: false,
+    left_key: None,
+    right_key: None,
+  }
+}
+
+/// Combines the estimates of one relation pair, applying the primary/unique
+/// key row-bound when equality predicates cover every column of a unique key.
+pub(super) fn combine_join_selectivity(
+  stats: &dyn StatsCatalogSpi,
+  est_li: &[EdgeEstimate],
+  left_src_li: &[ColSource],
+  right_src_li: &[ColSource],
+) -> f64 {
+  let mut independent = 1.0_f64;
+  for est in est_li {
+    independent *= est.selectivity.clamp(1e-9, 1.0);
+  }
+  let left_table = single_source_table(left_src_li);
+  let right_table = single_source_table(right_src_li);
+  let left_col_li: Vec<ColId> = est_li
+    .iter()
+    .filter(|est| est.equi)
+    .filter_map(|est| est.left_key)
+    .filter(|(tid, _)| Some(*tid) == left_table)
+    .map(|(_, col_id)| col_id)
+    .collect();
+  let right_col_li: Vec<ColId> = est_li
+    .iter()
+    .filter(|est| est.equi)
+    .filter_map(|est| est.right_key)
+    .filter(|(tid, _)| Some(*tid) == right_table)
+    .map(|(_, col_id)| col_id)
+    .collect();
+  let mut covered_left = HashSet::new();
+  let mut covered_right = HashSet::new();
+  let left_bound = left_table
+    .and_then(|tid| unique_key_bound(stats, tid, &left_col_li, &mut covered_left));
+  let right_bound = right_table
+    .and_then(|tid| unique_key_bound(stats, tid, &right_col_li, &mut covered_right));
+  let constraint = match (left_bound, right_bound) {
+    (Some(a), Some(b)) => Some(a.min(b)),
+    (Some(a), None) | (None, Some(a)) => Some(a),
+    (None, None) => None,
+  };
+  let Some(constraint) = constraint else {
+    return independent.clamp(1e-9, 1.0);
+  };
+  let mut rest = 1.0_f64;
+  for est in est_li {
+    let covered = est.equi
+      && (est
+        .left_key
+        .is_some_and(|(_, col_id)| covered_left.contains(&col_id))
+        || est
+          .right_key
+          .is_some_and(|(_, col_id)| covered_right.contains(&col_id)));
+    if !covered {
+      rest *= est.selectivity.clamp(1e-9, 1.0);
+    }
+  }
+  (constraint * rest).clamp(1e-9, 1.0)
+}
+
+fn unique_key_bound(
+  stats: &dyn StatsCatalogSpi,
+  table_id: TableId,
+  join_col_li: &[ColId],
+  covered: &mut HashSet<ColId>,
+) -> Option<f64> {
+  if join_col_li.is_empty() || stats.table_stat(table_id).is_none() {
+    return None;
+  }
+  let rows = stats.table_row_cnt(table_id).max(1.0);
+  let mut bound: Option<f64> = None;
+  for key in stats.unique_key_li(table_id) {
+    if key.len() < 2 || !key.iter().all(|col_id| join_col_li.contains(col_id)) {
+      continue;
+    }
+    covered.extend(key.iter().copied());
+    let sel = (1.0 / rows).clamp(1e-9, 1.0);
+    bound = Some(bound.map_or(sel, |old: f64| old.min(sel)));
+  }
+  bound
+}
+
+fn single_source_table(src_li: &[ColSource]) -> Option<TableId> {
+  let mut found: Option<TableId> = None;
+  for src in src_li {
+    let Some((table_id, _)) = *src else {
+      continue;
+    };
+    match found {
+      None => found = Some(table_id),
+      Some(existing) if existing == table_id => {}
+      Some(_) => return None,
+    }
+  }
+  found
 }
 
 fn scan_expr_sides(

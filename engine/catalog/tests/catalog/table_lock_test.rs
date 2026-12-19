@@ -5,7 +5,7 @@ use std::error;
 use anydb_base::{LeaseOwnerId, TSO_LOGICAL_BIT, TimeoutBudget};
 use anydb_catalog::{
   Catalog, Error, TableLockAcquire, TableLockHolder, TableLockHolderId, TableLockScope,
-  table_lock_guard_key, table_lock_holder_key,
+  table_lock_guard_key, table_lock_holder_key, table_lock_mode_conflict,
 };
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_kv_proto::kvrpcpb::Op;
@@ -289,6 +289,159 @@ fn r9k5c_active_weak_lock_uses_explicit_tso_clock() -> TestResult {
         .release_table_lock(live_scope, contention, 7, budget)
         .await?
     );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+/// Decodes the active mode mask of one guard row value.
+fn guard_mask(raw: &[u8]) -> u16 {
+  u16::from_be_bytes([raw[8], raw[9]])
+}
+
+#[test]
+fn r11k1_multi_mode_holder_union_and_release_bitset() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let catalog = catalog(&cluster)?;
+    let budget = TimeoutBudget::empty();
+    let first = holder(7, 1);
+    let third = holder(9, 2);
+    let mut table_id = 100_u64;
+    for first_mode in 0_u8..8 {
+      for second_mode in 0_u8..8 {
+        table_id += 1;
+        let scope = TableLockScope {
+          org_id: 1,
+          db_id: 2,
+          table_id,
+        };
+        let guard_key = table_lock_guard_key(scope.org_id, scope.db_id, table_id);
+        let first_key = table_lock_holder_key(
+          scope.org_id,
+          scope.db_id,
+          table_id,
+          first.owner_id,
+          first.holder_id,
+          first_mode,
+        );
+        let second_key = table_lock_holder_key(
+          scope.org_id,
+          scope.db_id,
+          table_id,
+          first.owner_id,
+          first.holder_id,
+          second_mode,
+        );
+        assert_eq!(
+          catalog
+            .acquire_table_lock(scope, first, first_mode, budget)
+            .await?,
+          TableLockAcquire::Acquired
+        );
+        assert_eq!(
+          catalog
+            .acquire_table_lock(scope, first, second_mode, budget)
+            .await?,
+          TableLockAcquire::Acquired
+        );
+        assert!(catalog.get_raw(&first_key, budget).await?.is_some());
+        assert!(catalog.get_raw(&second_key, budget).await?.is_some());
+        let expected_guard = (1_u16 << first_mode) | (1_u16 << second_mode);
+        let guard_raw = catalog
+          .get_raw(&guard_key, budget)
+          .await?
+          .expect("guard row must exist while modes are held");
+        assert_eq!(guard_mask(&guard_raw), expected_guard);
+
+        for request_mode in 0_u8..8 {
+          let expected = table_lock_mode_conflict(first_mode, request_mode)
+            || table_lock_mode_conflict(second_mode, request_mode);
+          let wanted = if expected {
+            TableLockAcquire::Conflict
+          } else {
+            TableLockAcquire::Acquired
+          };
+          assert_eq!(
+            catalog
+              .check_table_lock_conflict(scope, third, request_mode, budget)
+              .await?,
+            wanted,
+            "check first={first_mode} second={second_mode} request={request_mode}"
+          );
+          assert_eq!(
+            catalog
+              .acquire_table_lock(scope, third, request_mode, budget)
+              .await?,
+            wanted,
+            "acquire first={first_mode} second={second_mode} request={request_mode}"
+          );
+          if !expected {
+            assert!(
+              catalog
+                .release_table_lock(scope, third, request_mode, budget)
+                .await?
+            );
+          }
+        }
+
+        assert!(
+          catalog
+            .release_table_lock(scope, first, first_mode, budget)
+            .await?
+        );
+        if first_mode == second_mode {
+          assert!(catalog.get_raw(&first_key, budget).await?.is_none());
+          assert!(catalog.get_raw(&guard_key, budget).await?.is_none());
+        } else {
+          assert!(catalog.get_raw(&first_key, budget).await?.is_none());
+          assert!(catalog.get_raw(&second_key, budget).await?.is_some());
+          let guard_raw = catalog
+            .get_raw(&guard_key, budget)
+            .await?
+            .expect("guard row must remain for the held mode");
+          assert_eq!(guard_mask(&guard_raw), 1_u16 << second_mode);
+          for request_mode in 0_u8..8 {
+            let wanted = if table_lock_mode_conflict(second_mode, request_mode) {
+              TableLockAcquire::Conflict
+            } else {
+              TableLockAcquire::Acquired
+            };
+            assert_eq!(
+              catalog
+                .check_table_lock_conflict(scope, third, request_mode, budget)
+                .await?,
+              wanted,
+              "remaining second={second_mode} request={request_mode}"
+            );
+          }
+          assert!(
+            catalog
+              .release_table_lock(scope, first, second_mode, budget)
+              .await?
+          );
+          assert!(catalog.get_raw(&second_key, budget).await?.is_none());
+          assert!(catalog.get_raw(&guard_key, budget).await?.is_none());
+        }
+        // A third holder on another node succeeds on every mode after release.
+        for request_mode in 0_u8..8 {
+          assert_eq!(
+            catalog
+              .acquire_table_lock(scope, third, request_mode, budget)
+              .await?,
+            TableLockAcquire::Acquired,
+            "retry first={first_mode} second={second_mode} request={request_mode}"
+          );
+          assert!(
+            catalog
+              .release_table_lock(scope, third, request_mode, budget)
+              .await?
+          );
+        }
+        assert!(catalog.get_raw(&guard_key, budget).await?.is_none());
+      }
+    }
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

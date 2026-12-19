@@ -2,15 +2,15 @@
 
 use anydb_base::{KeyspaceSlot, LeaseOwnerId, TimeoutBudget};
 use anydb_catalog::Catalog;
-use anydb_ddl::{
-  Error as DdlError, GcAdvance, GcQueue, GcRoute, GcRun, GcTarget, table_range,
-};
+use anydb_ddl::{Error as DdlError, GcAdvance, GcQueue, GcRoute, GcRun, GcTarget, table_range};
 use anydb_kv::{ConfirmedEnd, GcBound, GcCoordinator, GcLeaseStamp, GcLockCfg, KvError};
 use anydb_kv_mock::MockCluster;
 use anydb_kv_proto::kvrpcpb;
 use hio::MockRuntime;
 
-use super::common::{TestResult, abort_token, backend, drain_run, gc_run, table_gc_task, test_stamp};
+use super::common::{
+  TestResult, abort_token, backend, drain_run, gc_run, table_gc_task, test_stamp,
+};
 
 #[test]
 fn ddl_gc_without_lease_row_is_rejected() -> TestResult {
@@ -295,11 +295,7 @@ fn ddl_gc_stale_lease_holder_cannot_impersonate_new_holder() -> TestResult {
         .await?
         .is_none()
     );
-    assert!(
-      GcQueue::load_lock_proof(&kv, ks, budget)
-        .await?
-        .is_none()
-    );
+    assert!(GcQueue::load_lock_proof(&kv, ks, budget).await?.is_none());
     assert_eq!(cluster.lock_ts_li(codec.prefix()).len(), 1);
     assert!(cluster.destroy_li().is_empty());
     assert_eq!(queue_a.pending_li(&kv, budget).await?.len(), 1);
@@ -335,11 +331,7 @@ fn ddl_gc_stale_lease_holder_cannot_impersonate_new_holder() -> TestResult {
     let txn_safe_point = cluster.txn_safe_point(ks);
     assert!(txn_safe_point > 140);
     assert_eq!(cluster.gc_safe_point(ks), txn_safe_point);
-    assert!(
-      GcQueue::load_lock_proof(&kv, ks, budget)
-        .await?
-        .is_some()
-    );
+    assert!(GcQueue::load_lock_proof(&kv, ks, budget).await?.is_some());
     assert!(cluster.lock_ts_li(codec.prefix()).is_empty());
     assert_eq!(
       cluster.destroy_li(),
