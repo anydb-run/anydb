@@ -17,7 +17,7 @@ use crate::{
   context::resolve_null_order,
   ir::{
     AggFunc, AggItem, AggregateNode, BoundValue, IndexScanNode, PlanId, PlanNode, PlanRef,
-    ScanNode, ScanRoute, Slot, SortKey, StmtKind, WindowItem, WindowNode,
+    ScanNode, ScanRoute, Slot, SortKey, StmtKind, SubqueryKind, WindowItem, WindowNode,
   },
   opt::{
     analyze::{REQ_TYPE_DAG, output_offset_li},
@@ -63,7 +63,8 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
   /// Splits the pipeline rooted at `root`.
   pub fn split(self, root: PlanId) -> Result<PushdownPlan> {
     let mut active = vec![false; self.plan.node_li.len()];
-    let state = self.walk(root, &mut active)?;
+    let scalar_agg = scalar_agg_target(&self.plan, root);
+    let state = self.walk(root, &mut active, scalar_agg)?;
     let scope_id = state.scope_id;
     let tier_policy = state.tier_policy.unwrap_or(self.ctx.tier_policy);
     let scan_table_id = scan_table_id(&state);
@@ -216,8 +217,15 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         if analysis.pushable
           && analysis.partial.is_some()
           && self.aggregate_pushdown_safe(&state, agg)
+          && state
+            .corr_group_li
+            .as_ref()
+            .is_none_or(|group_li| self.aggregate_group_li_safe(&state, group_li))
         {
-          let group_by_li = group_expr_li(&self.plan, agg);
+          let group_by_li = state
+            .corr_group_li
+            .clone()
+            .unwrap_or_else(|| group_expr_li(&self.plan, agg));
           // Streaming requires the input to arrive ordered by the group keys.
           // No pushed operator guarantees that order, so only the single
           // global group may stream.
@@ -608,6 +616,18 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     true
   }
 
+  /// Whether every synthesized grouping key of a correlated scalar
+  /// aggregate may cross into TiKV under the same rules as a logical
+  /// aggregate group key.
+  fn aggregate_group_li_safe(&self, state: &WalkState, group_li: &[ExprId]) -> bool {
+    let (col_hint_li, param_hint_li, param_value_li) = self.schema_hint();
+    let hint = SchemaHint::with_param_value(&col_hint_li, &param_hint_li, &param_value_li);
+    group_li.iter().all(|&expr| {
+      group_key_blacklist(&self.plan, expr, &col_hint_li).is_none()
+        && self.pushable_expr(expr, &hint, state.rls)
+    })
+  }
+
   /// Whether one expression may cross into TiKV under the dialect policy.
   fn pushable_expr(&self, expr: ExprId, hint: &SchemaHint<'_>, require_leakproof: bool) -> bool {
     if require_leakproof && !is_leakproof(&self.plan, expr) {
@@ -852,11 +872,14 @@ fn scan_table_id(state: &WalkState) -> Option<anydb_base::TableId> {
 }
 
 mod agg;
+mod corr;
 mod guard;
 mod helper;
 mod topn;
 
 pub use agg::analyze_aggregate;
+pub(crate) use agg::group_key_blacklist;
+pub(crate) use corr::{corr_agg_pushdown, scalar_agg_target};
 pub(crate) use guard::*;
 pub use helper::conjunct_li;
 pub(crate) use helper::*;

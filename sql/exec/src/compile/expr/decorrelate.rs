@@ -258,6 +258,9 @@ where
         ),
         None => return Ok(None),
       };
+    let partial_layout = self
+      .partial_aggregate_input(agg.input)
+      .map(|(_, layout)| layout);
 
     let group_slice = plan_ref
       .expr_ref_li
@@ -328,6 +331,7 @@ where
         empty_value: OwnedDatum::Null,
         empty_agg_row: None,
         fast_probe,
+        partial_layout,
       },
     ))))
   }

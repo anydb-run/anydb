@@ -36,8 +36,8 @@ use smallvec::SmallVec;
 
 use crate::{
   aggregate::{
-    AggSpec, AggregateExec, GroupState, feed_group_row, finalize_group_agg, init_empty_percentile,
-    new_group_state,
+    AggSpec, AggregateExec, GroupState, PartialAggLayout, feed_group_row, finalize_group_agg,
+    init_empty_percentile, new_group_state,
   },
   analyze::AnalyzeExec,
   checkpoint::{sort_index_byte, try_sort_by, try_sort_by_fallback, try_sort_by_in_place},

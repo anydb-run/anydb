@@ -1191,6 +1191,7 @@ async fn scan_scalar_agg_groups<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     inner_key_li,
     group_expr_li,
     agg_li,
+    partial_layout,
     ..
   } = agg;
   let mut state_map: GroupAggStateMap = HashMap::default();
@@ -1200,6 +1201,91 @@ async fn scan_scalar_agg_groups<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   let Some(inner) = inner.as_mut() else {
     return Ok(Some(state_map));
   };
+  if let Some(layout) = partial_layout {
+    if layout.agg_state_li.len() != agg_li.len()
+      || layout.group_col_li.len() != inner_key_li.len()
+    {
+      return Err(Error::Invalid(
+        "correlated partial aggregate layout does not match the aggregate",
+      ));
+    }
+    let mut group_pos_li = Vec::with_capacity(group_expr_li.len());
+    for expr in group_expr_li.iter() {
+      let Some(slot) = direct_col_slot(expr) else {
+        return Err(Error::Invalid(
+          "grouping expression is not a direct column",
+        ));
+      };
+      let Some(pos) = inner_key_li
+        .iter()
+        .position(|key| direct_col_slot(key) == Some(slot))
+      else {
+        return Err(Error::Invalid(
+          "grouping expression is not a correlation key",
+        ));
+      };
+      let Some(&col) = layout.group_col_li.get(pos) else {
+        return Err(Error::Invalid("partial group column is out of range"));
+      };
+      group_pos_li.push(col);
+    }
+    let mut partial_agg_li = agg_li.clone();
+    for (spec, state) in partial_agg_li
+      .iter_mut()
+      .zip(layout.agg_state_li.iter().copied())
+    {
+      spec.partial = Some(state);
+    }
+    while let Some(chunk) = next_boxed(inner, ctx).await? {
+      ctx.checkpoint().await?;
+      let mut col_buf: Vec<Datum<'_>> = Vec::with_capacity(chunk.col_len());
+      for row_index in 0..chunk.row_len() {
+        ctx.tick(row_index)?;
+        if !encode_inner_key_slot_li(&chunk, row_index, &layout.group_col_li, &mut key_buf)?
+        {
+          continue;
+        }
+        if filter.is_some_and(|set| !set.contains(key_buf.as_slice())) {
+          continue;
+        }
+        chunk.datum_li_into(row_index, &mut col_buf)?;
+        if let Some((_, state)) = state_map.get_mut(key_buf.as_slice()) {
+          feed_group_row_opt(
+            &partial_agg_li,
+            &col_buf,
+            state,
+            &mut distinct_key_buf,
+            ctx,
+          )?;
+        } else {
+          let mut group_vals = Vec::with_capacity(group_pos_li.len());
+          for &col in &group_pos_li {
+            let value = col_buf
+              .get(col)
+              .copied()
+              .ok_or(Error::UnresolvedSlot("column"))?;
+            group_vals.push(value.into_owned());
+          }
+          let mut state = new_group_state(agg_li);
+          feed_group_row_opt(
+            &partial_agg_li,
+            &col_buf,
+            &mut state,
+            &mut distinct_key_buf,
+            ctx,
+          )?;
+          let add = scalar_agg_group_byte(&key_buf, &group_vals);
+          let next_used = used_byte.saturating_add(add);
+          if next_used > budget {
+            return Ok(None);
+          }
+          used_byte = next_used;
+          state_map.insert(key_buf.clone(), (group_vals, state));
+        }
+      }
+    }
+    return Ok(Some(state_map));
+  }
   let mut row_buf = DataRow::new();
   while let Some(chunk) = next_boxed(inner, ctx).await? {
     ctx.checkpoint().await?;

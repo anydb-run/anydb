@@ -135,6 +135,8 @@ pub struct DecorrelatedScalarAgg<B: KvClient = TiKvClient> {
   /// Whether probing only compares direct outer key columns and never reads
   /// the enclosing-row stack, so it can run without async key evaluation.
   pub fast_probe: bool,
+  /// Region-side partial aggregate layout returned by the inner scan leaf.
+  pub partial_layout: Option<PartialAggLayout>,
 }
 
 /// Group summary for ordered `ANY` / `ALL` comparisons (`<`, `<=`, `>`, `>=`).

@@ -73,7 +73,12 @@ fn merge_scope(left: Option<ScopeId>, right: Option<ScopeId>) -> Option<ScopeId>
 impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
   /// Post-order walk: every operator merges its children before deciding
   /// whether a filter sits above a shape-changing operator.
-  pub(crate) fn walk(&self, id: PlanId, active: &mut [bool]) -> Result<WalkState> {
+  pub(crate) fn walk(
+    &self,
+    id: PlanId,
+    active: &mut [bool],
+    scalar_agg: Option<PlanId>,
+  ) -> Result<WalkState> {
     let mut stack: Vec<(PlanId, u8)> = Vec::new();
     if self.enter(id, active)? {
       // A walk never starts inside its own subtree; treat a hot entry as a
@@ -93,7 +98,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       if done >= child_cnt {
         stack.pop();
         active[frame_id.index()] = false;
-        let state = self.merge_node(frame_id, node, &mut value_li)?;
+        let state = self.merge_node(frame_id, node, &mut value_li, scalar_agg)?;
         value_li.push(state);
         continue;
       }
@@ -140,6 +145,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     id: PlanId,
     node: &PlanNode,
     value_li: &mut Vec<WalkState>,
+    scalar_agg: Option<PlanId>,
   ) -> Result<WalkState> {
     match node {
       PlanNode::Scan(scan) => {
@@ -228,8 +234,18 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       }
       PlanNode::Aggregate(agg) => {
         let mut state = pop_one(value_li)?;
+        let corr_pushdown = (scalar_agg == Some(id)
+          && !state.shape_changed
+          && !state.rls
+          && state.scan.base().is_some())
+        .then(|| corr_agg_pushdown(&self.plan, agg, state.scan_id))
+        .flatten();
         state.agg_direct = !state.shape_changed;
         state.agg = Some(agg.as_ref().clone());
+        if let Some(pushdown) = corr_pushdown {
+          state.filter_li = pushdown.filter_li;
+          state.corr_group_li = Some(pushdown.group_by_li);
+        }
         state.shape_changed = true;
         Ok(state)
       }

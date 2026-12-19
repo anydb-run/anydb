@@ -390,7 +390,6 @@ where
     if want_pk_part && pk_part.is_none() && matches!(plan_ref.node(cur), Some(PlanNode::Scan(_))) {
       pk_part = self.leaf.borrow_mut().build_pk_scan_part(&plan_ref, cur)?;
     }
-
     let mut inner_key_li = Vec::with_capacity(corr_pair_li.len());
     let mut outer_key_li = Vec::with_capacity(corr_pair_li.len());
     let mut corr_ty_li = Vec::with_capacity(corr_pair_li.len());
