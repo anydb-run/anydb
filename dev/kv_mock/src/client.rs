@@ -635,7 +635,7 @@ impl MockCluster {
             start_ts: req.start_ts,
             primary: primary.clone(),
             ttl_ms: req.lock_ttl,
-            for_update_ts: req.for_update_ts.max(commit_ts.saturating_add(1)),
+            for_update_ts: req.for_update_ts.max(commit_ts),
             value: value.clone(),
             lock_type,
             min_commit_ts: 0,
