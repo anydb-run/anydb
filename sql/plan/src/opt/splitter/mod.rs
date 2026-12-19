@@ -491,7 +491,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     window: &WindowNode,
     topn: &PartitionTopN,
   ) -> bool {
-    if state.project_cnt != 0 || window.input_col_len != state.scan.row_width() {
+    if state.project_depth != 0 || window.input_col_len != state.scan.row_width() {
       return false;
     }
     let Some(window_ref) = self.plan.window_ref_li.get(window.window_li.start as usize) else {

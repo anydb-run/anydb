@@ -30,8 +30,8 @@ use anydb_srv::server::ledger::{
 };
 use anydb_usage::{
   Error as UsageError, GapEvidence, HOUR_MS, OperatorIdentity, Progress, SYS_USAGE_CPU_HOURLY,
-  SYS_USAGE_STORAGE_HOURLY, StorageGapKind, StorageObject, StorageTransition, TiKvUsageStore,
-  UsageOwner, UsageStore, UsageTarget, channel_pair, table_range,
+  SYS_USAGE_STORAGE_HOURLY, StorageBatch, StorageGapKind, StorageObject, StorageTransition,
+  TiKvUsageStore, UsageOwner, UsageStore, UsageTarget, channel_pair, table_range,
 };
 use hio::{
   MockRuntime,
@@ -1856,12 +1856,20 @@ fn storage_gap_rejects_zero_and_publishes_nonzero_status() -> TestResult {
     collector
       .flush_metered(&store, budget, &abort, |_| {})
       .await?;
+    // Gaps below the sealed hour are rejected, so record at the sealed hour
+    // and flush without a checkpoint before advancing one more hour.
     collector
       .storage
-      .record_gap(owner, JAN, StorageGapKind::Rejected)?;
+      .record_gap(owner, JAN + 3, StorageGapKind::Rejected)?;
     collector
       .storage
-      .record_gap(zero_owner, JAN, StorageGapKind::Rejected)?;
+      .record_gap(zero_owner, JAN + 3, StorageGapKind::Rejected)?;
+    collector
+      .flush_metered(&store, budget, &abort, |_| {})
+      .await?;
+    // The committed gap rows are durable; a fresh batch continues after them.
+    collector.storage = StorageBatch::default();
+    clock(&cluster, JAN + 4);
     collector
       .flush_metered(&store, budget, &abort, |_| {})
       .await?;
@@ -1878,10 +1886,10 @@ fn storage_gap_rejects_zero_and_publishes_nonzero_status() -> TestResult {
     let result = scheduler
       .run(&store, &directory, &publisher, budget, &abort)
       .await;
-    assert!(matches!(
-      result,
-      Err(PublishError::Admin(AdminError::Snapshot))
-    ));
+    assert!(
+      matches!(result, Err(PublishError::Admin(AdminError::Snapshot))),
+      "unexpected publish result: {result:?}"
+    );
     let month = month_of(JAN + 3)?;
     let usage = publisher
       .row(42, month, "pg", 9)
