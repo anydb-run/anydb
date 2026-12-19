@@ -360,10 +360,13 @@ impl<B: KvClient> UpdateExec<B> {
         // stale snapshot.
         let full = src_store.full_projection();
         let old_key = src_store.row_key(&old_handle);
+        // A later join match for a row this statement already updated must
+        // not re-read it, re-evaluate `WHERE`/`SET`, or fire row hooks again.
+        if self.touched.contains(old_key.as_slice()) {
+          continue;
+        }
         let mut fresh = fresh;
-        if self.touched.contains(old_key.as_slice())
-          || host.cascade_mutated_table(src_store.meta().phys_table_id)
-        {
+        if host.cascade_mutated_table(src_store.meta().phys_table_id) {
           let mut txn = ctx.race(self.txn.lock()).await?;
           let Some(latest) = fresh_row(src_store, &mut txn, &old_handle, &full, ctx).await? else {
             continue;
@@ -436,7 +439,8 @@ impl<B: KvClient> UpdateExec<B> {
           .await?;
         // A routed child renames or reorders its columns, so every clause bound
         // against the parent order observes the row projected back first.
-        let parent_check_row = (src_proj != self.cfg.projection.as_slice())
+        let parent_check_row = (full != src_proj
+          || src_proj != self.cfg.projection.as_slice())
           .then(|| parent_order_row(&full, src_proj, &check_row));
         let check_view: &[OwnedDatum] = parent_check_row.as_deref().unwrap_or(&check_row);
         if let Some(corr) = &mut self.correlated {
@@ -486,7 +490,7 @@ impl<B: KvClient> UpdateExec<B> {
             return Err(Error::Invalid("partition route is missing"));
           };
           let dest_full = target.store.full_projection();
-          let dest_row = project_into(&dest_full, &target.projection, &check_row, &target.store);
+          let dest_row = project_into(&dest_full, &target.projection, check_view, &target.store);
           let dest_pk = remap_pk_col_li(src_proj, &target.projection, src_pk);
           let new_handle = if dest_pk.is_empty() {
             host.resolve_handle(&target.store, &dest_full, &dest_row, &dest_pk)?

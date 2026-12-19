@@ -1,6 +1,7 @@
 //! Configurable `DmlHostSpi` test double built on top of [`BaseHost`].
 
 use core::cell::{Cell, RefCell};
+use core::future::Future;
 use std::rc::Rc;
 
 use anydb_base::{ColId, OwnedDatum};
@@ -10,7 +11,7 @@ use anydb_exec::{
 };
 use anydb_index::Handle;
 use anydb_kv_mock::MockTiKvClient;
-use anydb_store::TableStore;
+use anydb_store::{SqlTxn, TableStore};
 
 use crate::support::BaseHost;
 
@@ -71,6 +72,7 @@ pub struct TestDmlHost {
   on_capture_transition: Option<TransitionRowFn>,
   on_after_row: Option<AfterRowFn>,
   on_after_stmt: Option<AfterStmtFn>,
+  track_predicate_epoch: bool,
 }
 
 impl TestDmlHost {
@@ -94,6 +96,7 @@ impl TestDmlHost {
       on_capture_transition: None,
       on_after_row: None,
       on_after_stmt: None,
+      track_predicate_epoch: false,
     }
   }
 
@@ -227,6 +230,29 @@ impl TestDmlHost {
     self
   }
 
+  /// Overrides `before_row`.
+  #[must_use]
+  pub fn on_before_row(
+    mut self,
+    f: impl FnMut(
+        DmlEvent,
+        &mut DataRow,
+        Option<&[OwnedDatum]>,
+        (&TableStore, &[ColId]),
+      ) -> Result<BeforeOutcome>
+      + 'static,
+  ) -> Self {
+    self.on_before_row = Some(Box::new(f));
+    self
+  }
+
+  /// Enables production-style table-scope predicate epoch tracking.
+  #[must_use]
+  pub const fn with_predicate_epoch_tracking(mut self) -> Self {
+    self.track_predicate_epoch = true;
+    self
+  }
+
   /// Overrides `capture_transition_row`.
   #[must_use]
   pub fn on_capture_transition(
@@ -354,6 +380,27 @@ impl DmlHostSpi<MockTiKvClient> for TestDmlHost {
 
   fn target_meta(&self) -> Option<&TableMeta> {
     self.inner.target_meta()
+  }
+
+  fn track_predicate_epoch(
+    &self,
+    txn: &mut SqlTxn<MockTiKvClient>,
+    store: &TableStore,
+  ) -> impl Future<Output = Result<()>> {
+    let target = self.track_predicate_epoch.then(|| {
+      let meta = store.meta();
+      (meta.phys_table_id, meta.scope_id)
+    });
+    async move {
+      if let Some((phys_table_id, scope_id)) = target
+        && txn.isolation().is_serializable()
+      {
+        txn
+          .track_range_epoch(phys_table_id, scope_id, &[], &[])
+          .await?;
+      }
+      Ok(())
+    }
   }
 
   fn has_before_insert_trigger(&self) -> bool {

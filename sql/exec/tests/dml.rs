@@ -11,7 +11,7 @@ use std::{
 use anydb_autoid::{AutoIdCfg, AutoIdKey, AutoIdKind, BoundedAutoIdCache, TiKvAutoIdStore};
 use anydb_base::{
   AdaptiveWindow, ColId, DatabaseId, IndexId, LockStrength, OrgId, OwnedDatum, RoleId, SchemaId,
-  SqlType, StorageTier, TableId, TierPolicy, TierWritePolicy, TimeoutBudget,
+  SqlDecimal, SqlType, StorageTier, TableId, TierPolicy, TierWritePolicy, TimeoutBudget,
 };
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_USER_OID, GeneratedKind, IndexMeta,
@@ -360,6 +360,8 @@ include!("dml/merge_ext.rs");
 include!("dml/review.rs");
 
 include!("dml/generated.rs");
+include!("dml/r10p5_update.rs");
+include!("dml/r10p6_insert_batch.rs");
 
 #[path = "dml/copy_tz_array.rs"]
 mod copy_tz_array;

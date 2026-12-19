@@ -206,7 +206,15 @@ impl<B: KvClient> InsertExec<B> {
     if prep.row_li.is_empty() {
       return Ok(consumed_any);
     }
-    let raw_li = self.probe_dedup_key_li(ctx, &prep.dedup.key_li).await?;
+    let raw_li = {
+      let mut txn = ctx.race(self.txn.lock()).await?;
+      self
+        .track_batch_predicate_epoch(host, &mut txn, &prep.row_li)
+        .await?;
+      self
+        .probe_dedup_key_li(ctx, &mut txn, &prep.dedup.key_li)
+        .await?
+    };
     if host.has_fk() && !prep.row_li.is_empty() {
       let view = (self.store.as_ref(), self.cfg.table_col_li.as_slice());
       let fk_row_li: Vec<&[OwnedDatum]> = prep
@@ -365,12 +373,12 @@ impl<B: KvClient> InsertExec<B> {
   async fn probe_dedup_key_li<D: SqlDialect, P: SysViewHostSpi>(
     &self,
     ctx: &mut ExecContext<D, P, B>,
+    txn: &mut SqlTxn<B>,
     key_li: &[Vec<u8>],
   ) -> Result<Vec<Option<Vec<u8>>>> {
     if key_li.is_empty() {
       return Ok(Vec::new());
     }
-    let mut txn = ctx.race(self.txn.lock()).await?;
     if txn.can_pipeline() {
       ctx.race(txn.batch_get(key_li)).await?.map_err(Error::from)
     } else {
@@ -379,6 +387,32 @@ impl<B: KvClient> InsertExec<B> {
         .await?
         .map_err(Error::from)
     }
+  }
+
+  /// Tracks the partial-unique predicate epoch of every distinct write target.
+  ///
+  /// The single-row path tracks the epoch before any probe; batching must give
+  /// each routed child store the same serializable read-set coverage.
+  async fn track_batch_predicate_epoch<H: DmlHostSpi<B>>(
+    &self,
+    host: &mut H,
+    txn: &mut SqlTxn<B>,
+    row_li: &[PreparedBatchRow],
+  ) -> Result<()> {
+    let mut seen = HashSet::default();
+    for row in row_li {
+      let target = row.routed.as_deref();
+      let store = target.map_or(self.store.as_ref(), |target| &target.store);
+      let meta = store.meta();
+      if !seen.insert((meta.phys_table_id, meta.scope_id)) {
+        continue;
+      }
+      if let Some(target) = target {
+        txn.set_schema_fence(target.fence);
+      }
+      host.track_predicate_epoch(txn, store).await?;
+    }
+    Ok(())
   }
 
   /// Verifies primary-key and unique-index conflicts for one prepared row in
