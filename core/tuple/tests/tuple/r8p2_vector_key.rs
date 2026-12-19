@@ -4,7 +4,7 @@
 use core::cmp::Ordering;
 
 use anydb_tuple::{
-  Error, KeyDatum, VectorFloat32Ref, datum_len, decode, encode_key, encode_key_li,
+  Error, KeyDatum, VectorFloat32Ref, decode_key, encode_key, encode_key_li, key_datum_len,
 };
 
 use super::TestResult;
@@ -82,9 +82,13 @@ fn r8p2_vector_key_order_and_equality_match_sql() -> TestResult {
   let mut key_li = Vec::with_capacity(sample_li.len());
   for value in &sample_li {
     let key = encode_vector(value)?;
-    assert_eq!(datum_len(&key)?, key.len(), "width mismatch for {value:?}");
+    assert_eq!(
+      key_datum_len(&key)?,
+      key.len(),
+      "width mismatch for {value:?}"
+    );
     let mut cursor = key.as_slice();
-    let decoded = decode(&mut cursor)?;
+    let decoded = decode_key(&mut cursor)?;
     let KeyDatum::Vector(raw) = decoded else {
       return Err(Error::VectorLength(0));
     };
@@ -172,15 +176,15 @@ fn r8p2_vector_key_composite_following_column_order() -> TestResult {
 fn r8p2_vector_key_rejects_malformed_order_payload() -> TestResult {
   // Truncated memcomparable frame.
   let raw = vec![0x15_u8, 0x80, 0, 0, 0];
-  assert!(decode(&mut raw.as_slice()).is_err());
-  assert!(datum_len(&raw).is_err());
+  assert!(decode_key(&mut raw.as_slice()).is_err());
+  assert!(key_datum_len(&raw).is_err());
 
   // Non-finite element inside a valid frame (marker 0xFB = four-byte payload).
   let mut non_finite = vec![0x15_u8];
   non_finite.extend_from_slice(&0x007F_FFFF_u32.to_be_bytes());
   non_finite.extend_from_slice(&[0, 0, 0, 0]);
   non_finite.push(0xFB);
-  assert!(decode(&mut non_finite.as_slice()).is_err());
-  assert!(datum_len(&non_finite).is_err());
+  assert!(decode_key(&mut non_finite.as_slice()).is_err());
+  assert!(key_datum_len(&non_finite).is_err());
   Ok(())
 }

@@ -2,9 +2,10 @@
 
 use anydb_base::KeyBound;
 use anydb_tuple::{
-  KeyBuf, decode_i64, decode_memcmp, encode_common_handle_index_value, encode_i64,
-  encode_index_key, encode_memcmp, encode_scope_datum, push_record_prefix, scope_index_range,
-  scope_range,
+  CLUSTERED_VALUE_HEAD, CLUSTERED_VALUE_HEAD_LEN, KeyBuf, MIN_COMMON_HANDLE_LEN,
+  decode_common_handle_index_value, decode_i64, decode_memcmp, encode_common_handle_index_value,
+  encode_i64, encode_index_key, encode_memcmp, encode_scope_datum, push_record_prefix,
+  scope_index_range, scope_range,
 };
 
 use super::TestResult;
@@ -58,11 +59,55 @@ fn clustered_index_value_layout() -> TestResult {
   let mut handle = Vec::new();
   encode_memcmp(b"abc", &mut handle);
   let value = encode_common_handle_index_value(&handle)?;
-  let mut expected = vec![0, 125, 1, 127, 0, handle.len() as u8];
+  let mut expected = CLUSTERED_VALUE_HEAD.to_vec();
+  expected.extend_from_slice(&(handle.len() as u16).to_be_bytes());
   expected.extend_from_slice(&handle);
   assert_eq!(value.as_slice(), expected.as_slice());
   assert!(value.len() > 9);
-  assert!(encode_common_handle_index_value(b"abc").is_err());
+  assert_eq!(decode_common_handle_index_value(&value)?, handle.as_slice());
+
+  // Minimum valid length (4 bytes => total 10 > 9).
+  let min_handle = [1_u8, 2, 3, 4];
+  assert_eq!(min_handle.len(), MIN_COMMON_HANDLE_LEN);
+  let min_val = encode_common_handle_index_value(&min_handle)?;
+  assert_eq!(min_val.len(), CLUSTERED_VALUE_HEAD_LEN + MIN_COMMON_HANDLE_LEN);
+  assert!(min_val.len() > 9);
+  assert_eq!(
+    decode_common_handle_index_value(&min_val)?,
+    min_handle.as_slice()
+  );
+
+  // Declared lengths 0, 1, 2, 3 are rejected on both encode and decode.
+  for len in 0..MIN_COMMON_HANDLE_LEN {
+    let short = vec![0xAA_u8; len];
+    assert!(encode_common_handle_index_value(&short).is_err());
+    let mut forged = CLUSTERED_VALUE_HEAD.to_vec();
+    forged.extend_from_slice(&(len as u16).to_be_bytes());
+    forged.extend_from_slice(&short);
+    assert!(decode_common_handle_index_value(&forged).is_err());
+  }
+
+  // Max representable length (u16::MAX) round-trips; overflow fails on encode.
+  let max_handle = vec![0x5A_u8; usize::from(u16::MAX)];
+  let max_val = encode_common_handle_index_value(&max_handle)?;
+  assert_eq!(
+    decode_common_handle_index_value(&max_val)?,
+    max_handle.as_slice()
+  );
+  let overflow = vec![0x5A_u8; usize::from(u16::MAX) + 1];
+  assert!(encode_common_handle_index_value(&overflow).is_err());
+
+  // Bad header bytes, short header, truncated body and trailing bytes are rejected.
+  for idx in 0..CLUSTERED_VALUE_HEAD.len() {
+    let mut bad_head = min_val.clone();
+    bad_head[idx] ^= 0x01;
+    assert!(decode_common_handle_index_value(&bad_head).is_err());
+  }
+  assert!(decode_common_handle_index_value(&min_val[..CLUSTERED_VALUE_HEAD_LEN - 1]).is_err());
+  assert!(decode_common_handle_index_value(&min_val[..min_val.len() - 1]).is_err());
+  let mut trailing = min_val.clone();
+  trailing.push(0xFF);
+  assert!(decode_common_handle_index_value(&trailing).is_err());
   Ok(())
 }
 

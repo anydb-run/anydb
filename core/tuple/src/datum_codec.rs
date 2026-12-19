@@ -108,8 +108,10 @@ fn ensure_min_last(value_li: &[KeyDatum<'_>]) -> Result<()> {
 fn encode<B: TupleBuf>(value: &KeyDatum<'_>, comparable: bool, out: &mut B) -> Result<()> {
   match value {
     KeyDatum::Null => out.push(NIL_TAG),
-    KeyDatum::Min => out.push(BYTEA_TAG),
-    KeyDatum::Max => out.push(MAX_TAG),
+    KeyDatum::Min if comparable => out.push(BYTEA_TAG),
+    KeyDatum::Min => return Err(Error::InvalidTag(BYTEA_TAG)),
+    KeyDatum::Max if comparable => out.push(MAX_TAG),
+    KeyDatum::Max => return Err(Error::InvalidTag(MAX_TAG)),
     KeyDatum::Bytea(raw) => {
       if comparable {
         out.push(BYTEA_TAG);
@@ -178,41 +180,92 @@ fn encode<B: TupleBuf>(value: &KeyDatum<'_>, comparable: bool, out: &mut B) -> R
   Ok(())
 }
 
+/// Permitted tag domain for datum decoding and width measurement.
+#[derive(Clone, Copy)]
+enum DatumDomain {
+  /// Persisted comparable key entries (rejects value-only tags and sentinels).
+  Key,
+  /// Persisted non-comparable value entries (rejects key-only tags and sentinels).
+  Value,
+  /// External TiKV protocol boundary accepting both key and value forms plus `Min`/`Max`.
+  Protocol,
+}
+
+#[inline]
+const fn allows_key_tag(domain: DatumDomain) -> bool {
+  matches!(domain, DatumDomain::Key | DatumDomain::Protocol)
+}
+
+#[inline]
+const fn allows_value_tag(domain: DatumDomain) -> bool {
+  matches!(domain, DatumDomain::Value | DatumDomain::Protocol)
+}
+
+/// Validates a `COMPACT_BYTEA_TAG` payload and returns `(slice, total_width)`.
+fn compact_bytea_slice(rest: &[u8]) -> Result<(&[u8], usize)> {
+  let (len, prefix_len) = decode_var_i64(rest)?;
+  let len = usize::try_from(len).map_err(|_| Error::InvalidLength {
+    kind: "compact bytes",
+    actual: rest.len(),
+  })?;
+  let end = prefix_len.checked_add(len).ok_or(Error::InvalidLength {
+    kind: "compact bytes",
+    actual: rest.len(),
+  })?;
+  let raw = rest.get(prefix_len..end).ok_or(Error::InvalidLength {
+    kind: "compact bytes",
+    actual: rest.len(),
+  })?;
+  Ok((raw, end))
+}
+
+/// Decodes one persisted comparable key datum, advancing `data` past it.
+///
+/// Rejects value-only tags as well as `KeyDatum::Min` and `KeyDatum::Max` sentinels.
+pub fn decode_key<'a>(data: &mut &'a [u8]) -> Result<KeyDatum<'a>> {
+  decode_with_domain(data, DatumDomain::Key)
+}
+
+/// Decodes one persisted non-comparable value datum, advancing `data` past it.
+///
+/// Rejects key-only tags as well as `KeyDatum::Min` and `KeyDatum::Max` sentinels.
+pub fn decode_value<'a>(data: &mut &'a [u8]) -> Result<KeyDatum<'a>> {
+  decode_with_domain(data, DatumDomain::Value)
+}
+
 /// Decodes one datum, advancing `data` past it.
+///
+/// Exclusively for external TiKV protocol boundaries (`kv/tikv` coprocessor
+/// responses and `analyze` payloads) where key and value forms may appear
+/// alongside range sentinels. Internal persisted storage must call
+/// [`decode_key`] or [`decode_value`].
 pub fn decode<'a>(data: &mut &'a [u8]) -> Result<KeyDatum<'a>> {
+  decode_with_domain(data, DatumDomain::Protocol)
+}
+
+/// Decodes one datum restricted to `domain`, advancing `data` past it.
+fn decode_with_domain<'a>(data: &mut &'a [u8], domain: DatumDomain) -> Result<KeyDatum<'a>> {
   let (&tag, rest) = data
     .split_first()
     .ok_or(Error::UnexpectedEof("datum tag"))?;
   let (value, consumed) = match tag {
     NIL_TAG => (KeyDatum::Null, 0),
     // A lone `KeyDatum::Min` carries the tag without a frame, mirroring
-    // `encode`.
-    BYTEA_TAG if rest.is_empty() => (KeyDatum::Min, 0),
-    BYTEA_TAG => {
+    // `encode`; only external protocol decoding accepts sentinels.
+    BYTEA_TAG if matches!(domain, DatumDomain::Protocol) && rest.is_empty() => (KeyDatum::Min, 0),
+    BYTEA_TAG if allows_key_tag(domain) => {
       let (raw, used) = decode_memcmp(rest)?;
       (KeyDatum::Bytea(Cow::Owned(raw)), used)
     }
-    COMPACT_BYTEA_TAG => {
-      let (len, prefix_len) = decode_var_i64(rest)?;
-      let len = usize::try_from(len).map_err(|_| Error::InvalidLength {
-        kind: "compact bytes",
-        actual: rest.len(),
-      })?;
-      let end = prefix_len.checked_add(len).ok_or(Error::InvalidLength {
-        kind: "compact bytes",
-        actual: rest.len(),
-      })?;
-      let raw = rest.get(prefix_len..end).ok_or(Error::InvalidLength {
-        kind: "compact bytes",
-        actual: rest.len(),
-      })?;
+    COMPACT_BYTEA_TAG if allows_value_tag(domain) => {
+      let (raw, end) = compact_bytea_slice(rest)?;
       (KeyDatum::Bytea(Cow::Borrowed(raw)), end)
     }
-    INT_TAG => {
+    INT_TAG if allows_key_tag(domain) => {
       let chunk = rest.get(..8).ok_or(Error::UnexpectedEof("i64 datum"))?;
       (KeyDatum::Int(decode_i64(chunk)?), 8)
     }
-    UINT_TAG => {
+    UINT_TAG if allows_key_tag(domain) => {
       let chunk = rest.get(..8).ok_or(Error::UnexpectedEof("u64 datum"))?;
       let mut buf = [0_u8; 8];
       buf.copy_from_slice(chunk);
@@ -240,11 +293,11 @@ pub fn decode<'a>(data: &mut &'a [u8]) -> Result<KeyDatum<'a>> {
         .ok_or(Error::UnexpectedEof("duration datum"))?;
       (KeyDatum::Duration(decode_i64(chunk)?), 8)
     }
-    VAR_INT_TAG => {
+    VAR_INT_TAG if allows_value_tag(domain) => {
       let (value, used) = decode_var_i64(rest)?;
       (KeyDatum::Int(value), used)
     }
-    VAR_UINT_TAG => {
+    VAR_UINT_TAG if allows_value_tag(domain) => {
       let (value, used) = decode_var_u64(rest)?;
       (KeyDatum::Uint(value), used)
     }
@@ -253,17 +306,17 @@ pub fn decode<'a>(data: &mut &'a [u8]) -> Result<KeyDatum<'a>> {
       let raw = rest.get(..len).ok_or(Error::UnexpectedEof("json datum"))?;
       (KeyDatum::Json(raw), len)
     }
-    VECTOR_FLOAT32_TAG => {
+    VECTOR_FLOAT32_TAG if allows_value_tag(domain) => {
       let mut tail = rest;
       let vector = VectorFloat32Ref::decode(&mut tail)?;
       let used = rest.len() - tail.len();
       (KeyDatum::Vector(vector), used)
     }
-    VECTOR_KEY_TAG => {
+    VECTOR_KEY_TAG if allows_key_tag(domain) => {
       let (vector, used) = vector::decode_order_key(rest)?;
       (KeyDatum::Vector(vector), used)
     }
-    MAX_TAG => (KeyDatum::Max, 0),
+    MAX_TAG if matches!(domain, DatumDomain::Protocol) => (KeyDatum::Max, 0),
     other => return Err(Error::InvalidTag(other)),
   };
   *data = rest
@@ -272,49 +325,50 @@ pub fn decode<'a>(data: &mut &'a [u8]) -> Result<KeyDatum<'a>> {
   Ok(value)
 }
 
-/// Measures one datum without materializing it.
+/// Measures one persisted comparable key datum without materializing it.
 ///
-/// This mirrors [`decode`] validation but never allocates, so a caller that
-/// only needs the wire width of a run of datums can skip every owned copy.
-pub fn datum_len(raw: &[u8]) -> Result<usize> {
+/// Mirrors [`decode_key`] validation without allocating.
+pub fn key_datum_len(raw: &[u8]) -> Result<usize> {
+  datum_len_with_domain(raw, DatumDomain::Key)
+}
+
+/// Measures one persisted non-comparable value datum without materializing it.
+///
+/// Mirrors [`decode_value`] validation without allocating.
+pub fn value_datum_len(raw: &[u8]) -> Result<usize> {
+  datum_len_with_domain(raw, DatumDomain::Value)
+}
+
+/// Measures one datum restricted to `domain` without materializing it.
+fn datum_len_with_domain(raw: &[u8], domain: DatumDomain) -> Result<usize> {
   let (&tag, rest) = raw.split_first().ok_or(Error::UnexpectedEof("datum tag"))?;
   let width = match tag {
-    NIL_TAG | MAX_TAG => 0,
-    BYTEA_TAG if rest.is_empty() => 0,
-    BYTEA_TAG => memcmp_span(rest)?.total,
-    COMPACT_BYTEA_TAG => {
-      let (len, prefix_len) = decode_var_i64(rest)?;
-      let len = usize::try_from(len).map_err(|_| Error::InvalidLength {
-        kind: "compact bytes",
-        actual: rest.len(),
-      })?;
-      let total = prefix_len.checked_add(len).ok_or(Error::InvalidLength {
-        kind: "compact bytes",
-        actual: rest.len(),
-      })?;
-      if total > rest.len() {
-        return Err(Error::InvalidLength {
-          kind: "compact bytes",
-          actual: rest.len(),
-        });
+    NIL_TAG => 0,
+    MAX_TAG if matches!(domain, DatumDomain::Protocol) => 0,
+    BYTEA_TAG if matches!(domain, DatumDomain::Protocol) && rest.is_empty() => 0,
+    BYTEA_TAG if allows_key_tag(domain) => memcmp_span(rest)?.total,
+    COMPACT_BYTEA_TAG if allows_value_tag(domain) => compact_bytea_slice(rest)?.1,
+    INT_TAG | UINT_TAG if allows_key_tag(domain) => {
+      if rest.len() < 8 {
+        return Err(Error::UnexpectedEof("fixed-width datum"));
       }
-      total
+      8
     }
-    INT_TAG | UINT_TAG | FLOAT_TAG | DURATION_TAG => {
+    FLOAT_TAG | DURATION_TAG => {
       if rest.len() < 8 {
         return Err(Error::UnexpectedEof("fixed-width datum"));
       }
       8
     }
     DECIMAL_TAG => decimal::encoded_len(rest)?,
-    VAR_INT_TAG | VAR_UINT_TAG => decode_var_u64(rest)?.1,
+    VAR_INT_TAG | VAR_UINT_TAG if allows_value_tag(domain) => decode_var_u64(rest)?.1,
     JSON_TAG => json_len(rest)?,
-    VECTOR_FLOAT32_TAG => {
+    VECTOR_FLOAT32_TAG if allows_value_tag(domain) => {
       let mut tail = rest;
       VectorFloat32Ref::decode(&mut tail)?;
       rest.len() - tail.len()
     }
-    VECTOR_KEY_TAG => VectorFloat32Ref::order_key_len(rest)?,
+    VECTOR_KEY_TAG if allows_key_tag(domain) => VectorFloat32Ref::order_key_len(rest)?,
     other => return Err(Error::InvalidTag(other)),
   };
   Ok(1 + width)

@@ -111,10 +111,23 @@ const INDEX_VERSION_FLAG: u8 = 125;
 const INDEX_VERSION: u8 = 1;
 /// Common-handle flag of `IndexValueForClusteredIndexVersion1`.
 const INDEX_COMMON_HANDLE_FLAG: u8 = 127;
+/// Header prefix of `IndexValueForClusteredIndexVersion1`:
+/// `tail_len(0) | 125 | 1 | 127`.
+pub const CLUSTERED_VALUE_HEAD: [u8; 4] = [
+  0,
+  INDEX_VERSION_FLAG,
+  INDEX_VERSION,
+  INDEX_COMMON_HANDLE_FLAG,
+];
+/// Width of `tail_len(0) | 125 | 1 | 127 | u16_be(handle_len)`.
+pub const CLUSTERED_VALUE_HEAD_LEN: usize = CLUSTERED_VALUE_HEAD.len() + 2;
+/// Minimum common-handle length so `CLUSTERED_VALUE_HEAD_LEN + len > 9`,
+/// keeping every clustered value above TiKV's legacy integer/clustered layout.
+pub const MIN_COMMON_HANDLE_LEN: usize = 4;
 /// anydb marker written for a non-unique index entry.
 ///
 /// TiKV `IndexScan` ignores the payload of non-unique entries, so the one-byte
-/// value only needs to stay below `MAX_OLD_ENCODED_VALUE_LEN`.
+/// value stays below the legacy nine-byte layout threshold.
 pub const NON_UNIQUE_INDEX_VALUE: [u8; 1] = [0x01];
 
 /// Tag immediately above the comparable `u64` tag, used as the exclusive upper
@@ -185,27 +198,65 @@ pub fn encode_index_key(
 /// `read_u16`, not `read_u16_le`.
 pub fn encode_common_handle_index_value(handle: &[u8]) -> Result<KeyBuf> {
   // `IndexValueForClusteredIndexVersion1` adds a six-byte header, and TiKV
-  // decodes any value of at most `MAX_OLD_ENCODED_VALUE_LEN` bytes as the old
-  // integer/clustered layout. Requiring the handle itself to exceed three bytes
-  // keeps `6 + handle.len()` above that limit.
-  if handle.len() <= 3 {
+  // decodes any value of at most 9 bytes as the old integer/clustered layout.
+  // Requiring at least `MIN_COMMON_HANDLE_LEN` bytes keeps the total above 9.
+  if handle.len() < MIN_COMMON_HANDLE_LEN {
     return Err(Error::InvalidLength {
       kind: "clustered index value",
-      actual: 6 + handle.len(),
+      actual: CLUSTERED_VALUE_HEAD_LEN + handle.len(),
     });
   }
   let handle_len = u16::try_from(handle.len()).map_err(|_| Error::InvalidLength {
     kind: "common handle",
     actual: handle.len(),
   })?;
-  let mut out = KeyBuf::with_capacity(6 + handle.len());
-  out.push(0);
-  out.push(INDEX_VERSION_FLAG);
-  out.push(INDEX_VERSION);
-  out.push(INDEX_COMMON_HANDLE_FLAG);
+  let mut out = KeyBuf::with_capacity(CLUSTERED_VALUE_HEAD_LEN + handle.len());
+  out.extend_from_slice(&CLUSTERED_VALUE_HEAD);
   out.extend_from_slice(&handle_len.to_be_bytes());
   out.extend_from_slice(handle);
   Ok(out)
+}
+
+/// Validates and borrows the common handle inside an
+/// `IndexValueForClusteredIndexVersion1` value.
+///
+/// Enforces the exact header, declared length within
+/// `[MIN_COMMON_HANDLE_LEN, u16::MAX]`, no truncation and no trailing bytes.
+pub fn decode_common_handle_index_value(raw: &[u8]) -> Result<&[u8]> {
+  let (&head, body) = raw
+    .split_first_chunk::<CLUSTERED_VALUE_HEAD_LEN>()
+    .ok_or(Error::InvalidLength {
+      kind: "clustered index value",
+      actual: raw.len(),
+    })?;
+  let [b0, b1, b2, b3, len_hi, len_lo] = head;
+  if let Some(&bad) = [b0, b1, b2, b3]
+    .iter()
+    .zip(CLUSTERED_VALUE_HEAD)
+    .find_map(|(got, expected)| (*got != expected).then_some(got))
+  {
+    return Err(Error::InvalidTag(bad));
+  }
+  let handle_len = usize::from(u16::from_be_bytes([len_hi, len_lo]));
+  if handle_len < MIN_COMMON_HANDLE_LEN {
+    return Err(Error::InvalidLength {
+      kind: "common handle",
+      actual: handle_len,
+    });
+  }
+  let (handle, tail) = body
+    .split_at_checked(handle_len)
+    .ok_or(Error::InvalidLength {
+      kind: "clustered index value",
+      actual: raw.len(),
+    })?;
+  if !tail.is_empty() {
+    return Err(Error::InvalidLength {
+      kind: "clustered index value",
+      actual: raw.len(),
+    });
+  }
+  Ok(handle)
 }
 
 /// Encodes a `_scope_id` as a TiKV `Datum::U64`: `[0x04, u64_be(scope_id)]`.

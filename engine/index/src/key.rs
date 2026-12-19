@@ -18,11 +18,13 @@ use std::{borrow::Cow, net::IpAddr};
 use anydb_base::{Datum, HandleKind, IndexId, KeyRange, ScopeId, SqlType};
 use anydb_catalog::FIRST_USER_PHYS_TABLE_ID;
 use anydb_int::{ExtInt, Int128, Uint128};
+pub use anydb_tuple::CLUSTERED_VALUE_HEAD_LEN;
 use anydb_tuple::{
-  BYTEA_TAG, INT_HANDLE_LEN, INT_TAG, KeyDatum, MAX_TAG, NON_UNIQUE_INDEX_VALUE, TupleBuf,
-  VectorFloat32Ref, datum_len, decode, decode_i64, encode_common_handle_index_value, encode_i64,
-  encode_key, encode_numeric_key_into, encode_scope_datum, encode_value, push_index_prefix,
-  scope_index_range,
+  INT_HANDLE_LEN, INT_TAG, KeyDatum, NON_UNIQUE_INDEX_VALUE, TupleBuf, VectorFloat32Ref,
+  decode_common_handle_index_value, decode_i64, decode_key, decode_value,
+  encode_common_handle_index_value, encode_i64, encode_key, encode_numeric_key_into,
+  encode_scope_datum, encode_value, key_datum_len, push_index_prefix, scope_index_range,
+  value_datum_len,
 };
 use smallvec::SmallVec;
 
@@ -43,14 +45,10 @@ pub const fn index_key_order_preserving(ty: SqlType) -> bool {
 pub const LOCAL_INCLUDE_TAG: u8 = 0x02;
 /// Local value tag of a unique index that carries `INCLUDE` columns.
 pub const LOCAL_UNIQUE_INCLUDE_TAG: u8 = 0x04;
-/// Width of `tail_len | 125 | 1 | 127 | u16_be(len)`.
-pub const CLUSTERED_VALUE_HEAD_LEN: usize = 6;
 /// Width of a local unique `INCLUDE` integer header `tag | i64_be`.
 pub(crate) const LOCAL_UNIQUE_INCLUDE_INT_HEAD_LEN: usize = 1 + INT_HANDLE_LEN;
 /// Width of a local unique `INCLUDE` common header `tag | u16_le(len)`.
 pub(crate) const LOCAL_UNIQUE_INCLUDE_COMMON_HEAD_LEN: usize = 3;
-/// Longest value TiKV still decodes as the legacy integer/clustered layout.
-pub const MAX_OLD_ENCODED_VALUE_LEN: usize = 9;
 /// Width of one tagged non-unique integer handle key tail.
 pub const INDEX_INT_HANDLE_LEN: usize = 1 + INT_HANDLE_LEN;
 
@@ -204,24 +202,6 @@ pub fn encode_unique_value(handle: &Handle) -> Result<Vec<u8>> {
   }
 }
 
-/// Validates and returns the common-handle slice inside a unique value.
-fn unique_common_slice(value: &[u8]) -> Result<&[u8]> {
-  let (&head, body) = value
-    .split_first_chunk::<CLUSTERED_VALUE_HEAD_LEN>()
-    .ok_or(Error::CorruptEntry("clustered value header"))?;
-  if !head.starts_with(&[0, 125, 1, 127]) {
-    return Err(Error::CorruptEntry("common unique value header"));
-  }
-  let len = usize::from(u16::from_be_bytes([head[4], head[5]]));
-  let (raw, tail) = body
-    .split_at_checked(len)
-    .ok_or(Error::CorruptEntry("clustered handle bytes"))?;
-  if !tail.is_empty() {
-    return Err(Error::CorruptEntry("clustered value trailing bytes"));
-  }
-  Ok(raw)
-}
-
 /// Decodes a TiKV unique-index value without allocating.
 pub(crate) fn decode_unique_value_ref(value: &[u8], kind: HandleKind) -> Result<HandleRef<'_>> {
   match kind {
@@ -234,7 +214,9 @@ pub(crate) fn decode_unique_value_ref(value: &[u8], kind: HandleKind) -> Result<
       }
       Ok(HandleRef::Int(i64::from_be_bytes(raw)))
     }
-    HandleKind::CommonHandle => Ok(HandleRef::Common(unique_common_slice(value)?)),
+    HandleKind::CommonHandle => Ok(HandleRef::Common(
+      decode_common_handle_index_value(value).map_err(|_| Error::CorruptEntry("clustered value"))?,
+    )),
   }
 }
 
@@ -521,7 +503,7 @@ pub fn decode_key_datum_li(raw: &[u8], count: usize) -> Result<DecodedKeyTail> {
   let mut data = raw;
   let mut out = Vec::with_capacity(count);
   for _ in 0..count {
-    let value = decode(&mut data)?;
+    let value = decode_key(&mut data)?;
     out.push(scalar(value)?);
   }
   Ok((out, data.to_vec()))
@@ -532,7 +514,7 @@ pub fn decode_value_datum_li(raw: &[u8]) -> Result<Vec<ScalarValue>> {
   let mut data = raw;
   let mut out = Vec::new();
   while !data.is_empty() {
-    let value = decode(&mut data)?;
+    let value = decode_value(&mut data)?;
     out.push(scalar(value)?);
   }
   Ok(out)
@@ -541,17 +523,6 @@ pub fn decode_value_datum_li(raw: &[u8]) -> Result<Vec<ScalarValue>> {
 /// Validates the declared number of `INCLUDE` datums without allocating.
 pub(crate) fn validate_include_value(raw: &[u8], expected_len: usize) -> Result<()> {
   decode_covering_value_into(raw, expected_len, &[], &mut Vec::new())
-}
-
-/// Skips one encoded datum without allocating after rejecting sentinel tags.
-fn skip_entry_datum(data: &[u8]) -> Result<&[u8]> {
-  if data.first() == Some(&MAX_TAG) || (data.len() == 1 && data[0] == BYTEA_TAG) {
-    return Err(Error::CorruptEntry("sentinel datum in an index entry"));
-  }
-  let len = datum_len(data)?;
-  data
-    .get(len..)
-    .ok_or(Error::CorruptEntry("truncated datum in an index entry"))
 }
 
 /// Decodes only the sorted `need_pos_li` key columns from `raw` into `out`.
@@ -571,11 +542,14 @@ pub(crate) fn decode_covering_key_into<'a>(
   for pos in 0..count {
     any_null |= data.first() == Some(&0x00);
     if need_pos_li.get(next_idx) == Some(&pos) {
-      let value = decode(&mut data)?;
+      let value = decode_key(&mut data)?;
       out.push(scalar(value)?);
       next_idx += 1;
     } else {
-      data = skip_entry_datum(data)?;
+      let len = key_datum_len(data)?;
+      data = data
+        .get(len..)
+        .ok_or(Error::CorruptEntry("truncated datum in an index entry"))?;
     }
   }
   if next_idx != need_pos_li.len() {
@@ -668,11 +642,14 @@ pub(crate) fn decode_covering_value_into(
       return Err(Error::CorruptEntry("include column count mismatch"));
     }
     if need_pos_li.get(next_idx) == Some(&pos) {
-      let value = decode(&mut data)?;
+      let value = decode_value(&mut data)?;
       out.push(scalar(value)?);
       next_idx += 1;
     } else {
-      data = skip_entry_datum(data)?;
+      let len = value_datum_len(data)?;
+      data = data
+        .get(len..)
+        .ok_or(Error::CorruptEntry("truncated datum in an index entry"))?;
     }
   }
   if next_idx != need_pos_li.len() {

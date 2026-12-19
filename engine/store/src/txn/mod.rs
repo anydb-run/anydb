@@ -625,9 +625,21 @@ impl<B: KvClient> SqlTxn<B> {
     } else {
       self.txn.rollback_in_place().await
     };
+    if let Err(err) = result {
+      if self.txn.state().is_active() {
+        // Keep local state and stay non-idle so rollback can be retried.
+        if self.lifecycle == TxnLifecycle::Active {
+          self.lifecycle = TxnLifecycle::Failed;
+        }
+      } else {
+        self.clear_local();
+        self.lifecycle = TxnLifecycle::Idle;
+      }
+      return Err(err.into());
+    }
     self.clear_local();
     self.lifecycle = TxnLifecycle::Idle;
-    Ok(result?)
+    Ok(())
   }
 
   /// Restarts a fresh transaction after an implicit commit.

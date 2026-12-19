@@ -14,8 +14,9 @@ mod varint;
 mod vector;
 
 pub use datum_codec::{
-  BYTEA_TAG, INT_TAG, KeyDatum, MAX_TAG, UINT_TAG, datum_len, decode, decode_comparable_f64,
-  encode_key, encode_key_li, encode_value, encode_value_f64,
+  BYTEA_TAG, INT_TAG, KeyDatum, MAX_TAG, UINT_TAG, decode, decode_comparable_f64, decode_key,
+  decode_value, encode_key, encode_key_li, encode_value, encode_value_f64, key_datum_len,
+  value_datum_len,
 };
 pub use decimal::{
   DECIMAL_INFINITY, DECIMAL_NAN, DECIMAL_NEG_INFINITY, decode_chunk_decimal, decode_decimal,
@@ -23,8 +24,9 @@ pub use decimal::{
 };
 pub use error::Error;
 pub use key_codec::{
-  ID_LEN, INDEX_PREFIX_SEP, INT_HANDLE_LEN, KeyBuf, NON_UNIQUE_INDEX_VALUE, PREFIX_LEN,
-  RECORD_PREFIX_SEP, SCOPE_UPPER_TAG, SIGN_MARK, TABLE_PREFIX, TupleBuf, decode_i64, decode_memcmp,
+  CLUSTERED_VALUE_HEAD, CLUSTERED_VALUE_HEAD_LEN, ID_LEN, INDEX_PREFIX_SEP, INT_HANDLE_LEN, KeyBuf,
+  MIN_COMMON_HANDLE_LEN, NON_UNIQUE_INDEX_VALUE, PREFIX_LEN, RECORD_PREFIX_SEP, SCOPE_UPPER_TAG,
+  SIGN_MARK, TABLE_PREFIX, TupleBuf, decode_common_handle_index_value, decode_i64, decode_memcmp,
   decode_scope_datum, encode_common_handle_index_value, encode_i64, encode_index_key,
   encode_memcmp, encode_scope_datum, push_index_prefix, push_record_prefix, scope_index_range,
   scope_prefix_range, scope_range, sql_range_end, table_end,
