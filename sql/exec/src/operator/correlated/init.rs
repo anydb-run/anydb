@@ -202,20 +202,42 @@ fn exists_key_from_buf(key: &ScalarAggKey) -> ExistsKey {
   ExistsKey::from_slice(key.as_slice())
 }
 
+/// Memory charged for one new scalar aggregate group entry.
+fn scalar_agg_group_byte(key: &ScalarAggKey, group_vals: &[OwnedDatum]) -> usize {
+  key
+    .len()
+    .saturating_add(size_of::<ScalarAggKey>())
+    .saturating_add(32)
+    .saturating_add(row_work_mem_byte(group_vals))
+    .saturating_add(size_of::<GroupState>())
+}
+
 /// Adds a new non-null correlation key to the plain existence set.
-fn insert_exists_set(set: &mut HashSet<ExistsKey>, key: &ScalarAggKey) {
+fn insert_exists_set(set: &mut HashSet<ExistsKey>, key: &ScalarAggKey) -> usize {
   if !set.contains(key.as_slice()) {
-    set.insert(exists_key_from_buf(key));
+    let owned = exists_key_from_buf(key);
+    let byte = owned
+      .len()
+      .saturating_add(size_of::<ExistsKey>())
+      .saturating_add(32);
+    set.insert(owned);
+    return byte;
   }
+  0
 }
 
 /// Inserts one payload row into the generic flat-arena table, deduplicating
 /// only inside the same correlation key.
-fn insert_exists_generic(table: &mut ExistsGeneric, key: &ScalarAggKey, payload: &[OwnedDatum]) {
+fn insert_exists_generic(
+  table: &mut ExistsGeneric,
+  key: &ScalarAggKey,
+  payload: &[OwnedDatum],
+) -> usize {
   let width = table.width;
   if width == 0 {
-    return;
+    return 0;
   }
+  let row_byte = row_work_mem_byte(payload).saturating_add(size_of::<usize>());
   if let Some(group) = table.group_map.get_mut(key.as_slice()) {
     let duplicate = group.row_li.iter().any(|&row| {
       let start = row.saturating_mul(width);
@@ -228,15 +250,23 @@ fn insert_exists_generic(table: &mut ExistsGeneric, key: &ScalarAggKey, payload:
       let row = table.payload.len() / width;
       table.payload.extend_from_slice(payload);
       group.row_li.push(row);
+      return row_byte;
     }
+    0
   } else {
     let row = table.payload.len() / width;
     table.payload.extend_from_slice(payload);
     let mut row_li = SmallVec::new();
     row_li.push(row);
+    let byte = key
+      .len()
+      .saturating_add(size_of::<ExistsKey>())
+      .saturating_add(32)
+      .saturating_add(row_byte);
     table
       .group_map
       .insert(exists_key_from_buf(key), ExistsGroup { row_li });
+    byte
   }
 }
 
@@ -273,39 +303,56 @@ fn insert_summary_datum(
   key: &ScalarAggKey,
   kind: ExistsSummaryKind,
   value: Datum<'_>,
-) {
+) -> usize {
   if value.is_null() {
-    return;
+    return 0;
   }
   if let Some(group) = group_map.get_mut(key.as_slice()) {
     match kind {
       ExistsSummaryKind::Min => {
         if cmp_lane_datum(value, &group.first) == Ordering::Less {
-          group.first = value.into_owned();
+          let owned = value.into_owned();
+          let byte = row_work_mem_byte(slice::from_ref(&owned));
+          group.first = owned;
+          return byte;
         }
       }
       ExistsSummaryKind::Max => {
         if cmp_lane_datum(value, &group.first) == Ordering::Greater {
-          group.first = value.into_owned();
+          let owned = value.into_owned();
+          let byte = row_work_mem_byte(slice::from_ref(&owned));
+          group.first = owned;
+          return byte;
         }
       }
       ExistsSummaryKind::TwoDistinct => {
         if cmp_lane_datum(value, &group.first) == Ordering::Equal {
-          return;
+          return 0;
         }
         if group.second.is_none() {
-          group.second = Some(value.into_owned());
+          let owned = value.into_owned();
+          let byte = row_work_mem_byte(slice::from_ref(&owned));
+          group.second = Some(owned);
+          return byte;
         }
       }
     }
+    0
   } else {
+    let owned = value.into_owned();
+    let byte = key
+      .len()
+      .saturating_add(size_of::<ExistsKey>())
+      .saturating_add(32)
+      .saturating_add(row_work_mem_byte(slice::from_ref(&owned)));
     group_map.insert(
       exists_key_from_buf(key),
       ExistsSummaryGroup {
-        first: value.into_owned(),
+        first: owned,
         second: None,
       },
     );
+    byte
   }
 }
 
@@ -315,32 +362,42 @@ fn insert_summary_owned(
   key: &ScalarAggKey,
   kind: ExistsSummaryKind,
   value: OwnedDatum,
-) {
+) -> usize {
   if value.is_null() {
-    return;
+    return 0;
   }
   if let Some(group) = group_map.get_mut(key.as_slice()) {
+    let byte = row_work_mem_byte(slice::from_ref(&value));
     match kind {
       ExistsSummaryKind::Min => {
         if cmp_datum(&value, &group.first) == Ordering::Less {
           group.first = value;
+          return byte;
         }
       }
       ExistsSummaryKind::Max => {
         if cmp_datum(&value, &group.first) == Ordering::Greater {
           group.first = value;
+          return byte;
         }
       }
       ExistsSummaryKind::TwoDistinct => {
         if cmp_datum(&value, &group.first) == Ordering::Equal {
-          return;
+          return 0;
         }
         if group.second.is_none() {
           group.second = Some(value);
+          return byte;
         }
       }
     }
+    0
   } else {
+    let byte = key
+      .len()
+      .saturating_add(size_of::<ExistsKey>())
+      .saturating_add(32)
+      .saturating_add(row_work_mem_byte(slice::from_ref(&value)));
     group_map.insert(
       exists_key_from_buf(key),
       ExistsSummaryGroup {
@@ -348,6 +405,7 @@ fn insert_summary_owned(
         second: None,
       },
     );
+    byte
   }
 }
 
@@ -747,6 +805,8 @@ pub(super) async fn init_decorrelated_exists<D: SqlDialect, P: SysViewHostSpi, B
   let mut summary = summary_kind.map(|_| ExistsSummary {
     group_map: HashMap::default(),
   });
+  let budget = ctx.work_mem.min(ctx.spill_budget()).max(1);
+  let mut used_byte = 0usize;
   let mut key_buf = ScalarAggKey::new();
   let mut payload_buf = Vec::with_capacity(payload_width);
   if let Some(inner) = exists.inner.as_mut() {
@@ -772,7 +832,13 @@ pub(super) async fn init_decorrelated_exists<D: SqlDialect, P: SysViewHostSpi, B
             let Some(table) = summary.as_mut() else {
               return Err(Error::Invalid("missing exists summary"));
             };
-            insert_summary_datum(&mut table.group_map, &key_buf, kind, value);
+            used_byte = used_byte.saturating_add(insert_summary_datum(
+              &mut table.group_map,
+              &key_buf,
+              kind,
+              value,
+            ));
+            ensure_work_mem(used_byte, budget)?;
           } else if let Some(table) = generic.as_mut() {
             payload_buf.clear();
             for &col in payload_col_li {
@@ -781,9 +847,15 @@ pub(super) async fn init_decorrelated_exists<D: SqlDialect, P: SysViewHostSpi, B
                 .ok_or(Error::UnresolvedSlot("column"))?;
               payload_buf.push(value.into_owned());
             }
-            insert_exists_generic(table, &key_buf, &payload_buf);
+            used_byte = used_byte.saturating_add(insert_exists_generic(
+              table,
+              &key_buf,
+              &payload_buf,
+            ));
+            ensure_work_mem(used_byte, budget)?;
           } else if let Some(set) = set.as_mut() {
-            insert_exists_set(set, &key_buf);
+            used_byte = used_byte.saturating_add(insert_exists_set(set, &key_buf));
+            ensure_work_mem(used_byte, budget)?;
           }
         }
       } else {
@@ -811,7 +883,13 @@ pub(super) async fn init_decorrelated_exists<D: SqlDialect, P: SysViewHostSpi, B
             let Some(table) = summary.as_mut() else {
               return Err(Error::Invalid("missing exists summary"));
             };
-            insert_summary_owned(&mut table.group_map, &key_buf, kind, value);
+            used_byte = used_byte.saturating_add(insert_summary_owned(
+              &mut table.group_map,
+              &key_buf,
+              kind,
+              value,
+            ));
+            ensure_work_mem(used_byte, budget)?;
           } else if let Some(table) = generic.as_mut() {
             payload_buf.clear();
             if sync_inner {
@@ -823,9 +901,15 @@ pub(super) async fn init_decorrelated_exists<D: SqlDialect, P: SysViewHostSpi, B
                 payload_buf.push(eval_row_async(ctx, |ctx| expr.eval_in(&row_buf, ctx)).await?);
               }
             }
-            insert_exists_generic(table, &key_buf, &payload_buf);
+            used_byte = used_byte.saturating_add(insert_exists_generic(
+              table,
+              &key_buf,
+              &payload_buf,
+            ));
+            ensure_work_mem(used_byte, budget)?;
           } else if let Some(set) = set.as_mut() {
-            insert_exists_set(set, &key_buf);
+            used_byte = used_byte.saturating_add(insert_exists_set(set, &key_buf));
+            ensure_work_mem(used_byte, budget)?;
           }
         }
       }
@@ -896,6 +980,8 @@ pub(super) async fn init_decorrelated_scalar_agg<D: SqlDialect, P: SysViewHostSp
   }
 
   let mut state_map: GroupAggStateMap = HashMap::default();
+  let budget = ctx.work_mem.min(ctx.spill_budget()).max(1);
+  let mut used_byte = 0usize;
   let mut key_buf = ScalarAggKey::new();
   let mut distinct_key_buf = SmallVec::<[u8; 32]>::new();
   let lane_inner = scalar_agg_inner_lane_safe(agg);
@@ -925,6 +1011,9 @@ pub(super) async fn init_decorrelated_scalar_agg<D: SqlDialect, P: SysViewHostSp
               &mut distinct_key_buf,
               ctx,
             )?;
+            used_byte = used_byte
+              .saturating_add(scalar_agg_group_byte(&key_buf, &group_vals));
+            ensure_work_mem(used_byte, budget)?;
             state_map.insert(key_buf.clone(), (group_vals, state));
           }
         }
@@ -950,6 +1039,9 @@ pub(super) async fn init_decorrelated_scalar_agg<D: SqlDialect, P: SysViewHostSp
               &mut distinct_key_buf,
               ctx,
             )?;
+            used_byte = used_byte
+              .saturating_add(scalar_agg_group_byte(&key_buf, &group_vals));
+            ensure_work_mem(used_byte, budget)?;
             state_map.insert(key_buf.clone(), (group_vals, state));
           }
         }
@@ -975,6 +1067,9 @@ pub(super) async fn init_decorrelated_scalar_agg<D: SqlDialect, P: SysViewHostSp
               &mut distinct_key_buf,
               ctx,
             )?;
+            used_byte = used_byte
+              .saturating_add(scalar_agg_group_byte(&key_buf, &group_vals));
+            ensure_work_mem(used_byte, budget)?;
             state_map.insert(key_buf.clone(), (group_vals, state));
           }
         }
@@ -983,7 +1078,9 @@ pub(super) async fn init_decorrelated_scalar_agg<D: SqlDialect, P: SysViewHostSp
   }
 
   if agg.top_project_uses_outer {
-    let mut out_map = HashMap::with_capacity(state_map.len());
+    // Finalize into a flat list first so the source map is freed before the
+    // result map allocates, avoiding two full-capacity hash tables at once.
+    let mut finalized_li = Vec::with_capacity(state_map.len());
     for (index, (key, (group_vals, state))) in state_map.into_iter().enumerate() {
       ctx.tick(index)?;
       agg_row.clear();
@@ -995,11 +1092,11 @@ pub(super) async fn init_decorrelated_scalar_agg<D: SqlDialect, P: SysViewHostSp
         Some(having) => having.matches_in(&full_row, ctx)?,
         None => true,
       };
-      out_map.insert(key, passes.then(|| full_row.clone()));
+      finalized_li.push((key, passes.then(|| full_row.clone())));
     }
-    agg.result_agg_map = Some(out_map);
+    agg.result_agg_map = Some(finalized_li.into_iter().collect());
   } else {
-    let mut out_map = HashMap::with_capacity(state_map.len());
+    let mut finalized_li = Vec::with_capacity(state_map.len());
     for (index, (key, (group_vals, state))) in state_map.into_iter().enumerate() {
       ctx.tick(index)?;
       agg_row.clear();
@@ -1016,9 +1113,9 @@ pub(super) async fn init_decorrelated_scalar_agg<D: SqlDialect, P: SysViewHostSp
       } else {
         OwnedDatum::Null
       };
-      out_map.insert(key, value);
+      finalized_li.push((key, value));
     }
-    agg.result_map = Some(out_map);
+    agg.result_map = Some(finalized_li.into_iter().collect());
   }
   Ok(())
 }

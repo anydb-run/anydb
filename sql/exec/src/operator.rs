@@ -87,8 +87,6 @@ include!("operator/hash_join.rs");
 
 include!("operator/hash_join_grace.rs");
 
-include!("operator/merge_join/exec.rs");
-
 include!("operator/merge_join/collect.rs");
 
 include!("operator/merge_join/set_op.rs");

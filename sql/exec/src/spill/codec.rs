@@ -1,5 +1,12 @@
-use anydb_base::Error as BaseError;
-use anydb_tuple::{Error as TupleError, VectorFloat32, VectorFloat32Ref};
+use anydb_base::{Error as BaseError, decode_datum, encode_datum};
+
+/// Maps shared codec failures onto executor spill errors.
+fn map_codec_err(err: BaseError) -> Error {
+  match err {
+    BaseError::Codec(reason) => Error::CorruptSpill(reason),
+    other => Error::from(other),
+  }
+}
 
 /// Encodes a row range of one columnar chunk without transposing it.
 pub fn encode_chunk_range(
@@ -18,12 +25,13 @@ pub fn encode_chunk_range(
   for row in start..end {
     for col in 0..col_ty.len() {
       let value = chunk.datum(row, col).ok_or(Error::RowWidth)?;
-      encode_value(value, &mut out)?;
+      encode_datum(value, &mut out).map_err(map_codec_err)?;
     }
   }
   Ok(out)
 }
 
+/// Encodes dense rows using the shared tagged datum layout.
 pub fn encode_row_li(col_ty: &[SqlType], row_li: &[DataRow]) -> Result<Vec<u8>> {
   let col_cnt =
     u32::try_from(col_ty.len()).map_err(|_| Error::CorruptSpill("row column count overflow"))?;
@@ -37,7 +45,7 @@ pub fn encode_row_li(col_ty: &[SqlType], row_li: &[DataRow]) -> Result<Vec<u8>> 
       return Err(Error::RowWidth);
     }
     for value in row {
-      encode_value(value.as_datum(), &mut out)?;
+      encode_datum(value.as_datum(), &mut out).map_err(map_codec_err)?;
     }
   }
   Ok(out)
@@ -61,7 +69,7 @@ pub fn decode_row_li(raw: &[u8], expected_row_cnt: usize) -> Result<Vec<DataRow>
   for _ in 0..row_len {
     let mut row = Vec::with_capacity(col_len.min(payload_byte));
     for _ in 0..col_len {
-      let (value, used) = decode_value(raw, offset)?;
+      let (value, used) = decode_datum(raw, offset).map_err(map_codec_err)?;
       row.push(value);
       offset = offset
         .checked_add(used)
@@ -76,358 +84,14 @@ pub fn decode_row_li(raw: &[u8], expected_row_cnt: usize) -> Result<Vec<DataRow>
   }
   Ok(row_li)
 }
-fn encode_value(value: Datum<'_>, out: &mut Vec<u8>) -> Result<()> {
-  match value {
-    Datum::Null => out.push(TAG_NULL),
-    Datum::Bool(v) => {
-      out.push(TAG_BOOL);
-      out.push(u8::from(v));
-    }
-    Datum::Int1(v) => {
-      out.push(TAG_I8);
-      out.extend_from_slice(&v.to_le_bytes());
-    }
-    Datum::Int2(v) => {
-      out.push(TAG_I16);
-      out.extend_from_slice(&v.to_le_bytes());
-    }
-    Datum::Int4(v) => {
-      out.push(TAG_I32);
-      out.extend_from_slice(&v.to_le_bytes());
-    }
-    Datum::Int8(v) => {
-      out.push(TAG_I64);
-      out.extend_from_slice(&v.to_le_bytes());
-    }
-    Datum::Uint1(v) => {
-      out.push(TAG_U8);
-      out.push(v);
-    }
-    Datum::Uint2(v) => {
-      out.push(TAG_U16);
-      out.extend_from_slice(&v.to_le_bytes());
-    }
-    Datum::Uint4(v) => {
-      out.push(TAG_U32);
-      out.extend_from_slice(&v.to_le_bytes());
-    }
-    Datum::Uint8(v) => {
-      out.push(TAG_U64);
-      out.extend_from_slice(&v.to_le_bytes());
-    }
-    Datum::Int128(v) => {
-      out.push(TAG_I128);
-      out.extend_from_slice(&v.get().to_le_bytes());
-    }
-    Datum::Uint128(v) => {
-      out.push(TAG_U128);
-      out.extend_from_slice(&v.get().to_le_bytes());
-    }
-    Datum::Float4(v) => {
-      out.push(TAG_F32);
-      out.extend_from_slice(&v.to_bits().to_le_bytes());
-    }
-    Datum::Float8(v) => {
-      out.push(TAG_F64);
-      out.extend_from_slice(&v.to_bits().to_le_bytes());
-    }
-    Datum::Text(v) => {
-      out.push(TAG_TEXT);
-      put_byte(out, v.as_bytes())?;
-    }
-    Datum::Bytea(v) => {
-      out.push(TAG_BYTEA);
-      put_byte(out, v)?;
-    }
-    Datum::Uuid(v) => {
-      out.push(TAG_UUID);
-      out.extend_from_slice(v.as_bytes());
-    }
-    Datum::Timestamp(v) => {
-      out.push(TAG_TIMESTAMP);
-      out.extend_from_slice(&v.as_second().to_le_bytes());
-      out.extend_from_slice(&v.subsec_nanosecond().to_le_bytes());
-    }
-    Datum::Date(v) => {
-      out.push(TAG_DATE);
-      out.extend_from_slice(&v.to_le_bytes());
-    }
-    Datum::Time(v) => {
-      out.push(TAG_TIME);
-      out.extend_from_slice(&v.to_le_bytes());
-    }
-    Datum::TimeTz(v, offset) => {
-      out.push(TAG_TIMETZ);
-      out.extend_from_slice(&v.to_le_bytes());
-      out.extend_from_slice(&offset.to_le_bytes());
-    }
-    Datum::Interval(v) => {
-      out.push(TAG_INTERVAL);
-      out.extend_from_slice(&v.month.to_le_bytes());
-      out.extend_from_slice(&v.day.to_le_bytes());
-      out.extend_from_slice(&v.micro.to_le_bytes());
-    }
-    Datum::Vector(v) => {
-      out.push(TAG_VECTOR);
-      VectorFloat32::from_f32(v)
-        .map_err(|error| Error::from(BaseError::from(error)))?
-        .encode(out);
-    }
-    Datum::Oid(v) => {
-      out.push(TAG_OID);
-      out.extend_from_slice(&v.to_le_bytes());
-    }
-    Datum::Jsonb(v) => {
-      out.push(TAG_JSONB);
-      put_byte(out, v.as_bytes())?;
-    }
-    Datum::Inet(v) => {
-      out.push(TAG_INET);
-      put_byte(out, v.to_string().as_bytes())?;
-    }
-    Datum::Numeric(v) => match v {
-      SqlDecimal::Small(small) => {
-        out.push(TAG_NUMERIC_BIN);
-        out.extend_from_slice(&small.coef().to_le_bytes());
-        out.extend_from_slice(&small.scale().to_le_bytes());
-      }
-      SqlDecimal::NaN | SqlDecimal::Infinity | SqlDecimal::NegInfinity => {
-        out.push(TAG_NUMERIC);
-        match v {
-          SqlDecimal::NaN => put_byte(out, b"NaN")?,
-          SqlDecimal::Infinity => put_byte(out, b"Infinity")?,
-          _ => put_byte(out, b"-Infinity")?,
-        }
-      }
-      SqlDecimal::Big(_) => {
-        out.push(TAG_NUMERIC);
-        let mut text = Vec::with_capacity(32);
-        v.write_text_bytes(&mut text);
-        put_byte(out, &text)?;
-      }
-    },
-    Datum::Array(v) => {
-      out.push(TAG_ARRAY);
-      put_byte(out, v.as_bytes())?;
-    }
-  }
-  Ok(())
-}
-
-fn decode_value(raw: &[u8], offset: usize) -> Result<(OwnedDatum, usize)> {
-  let tag = *raw.get(offset).ok_or(Error::CorruptSpill("value tag"))?;
-  let body = offset
-    .checked_add(1)
-    .ok_or(Error::CorruptSpill("value offset overflow"))?;
-  let (value, used) = match tag {
-    TAG_NULL => (OwnedDatum::Null, 0),
-    TAG_BOOL => (
-      OwnedDatum::Bool(*raw.get(body).ok_or(Error::CorruptSpill("bool"))? != 0),
-      1,
-    ),
-    TAG_I8 => (OwnedDatum::Int1(read_i8(raw, body)?), 1),
-    TAG_I16 => (OwnedDatum::Int2(read_i16(raw, body)?), 2),
-    TAG_I32 => (OwnedDatum::Int4(read_i32(raw, body)?), 4),
-    TAG_I64 => (OwnedDatum::Int8(read_i64(raw, body)?), 8),
-    TAG_U8 => (OwnedDatum::Uint1(read_u8(raw, body)?), 1),
-    TAG_U16 => (OwnedDatum::Uint2(read_u16(raw, body)?), 2),
-    TAG_U32 => (OwnedDatum::Uint4(read_u32(raw, body)?), 4),
-    TAG_U64 => (OwnedDatum::Uint8(read_u64(raw, body)?), 8),
-    TAG_I128 => (OwnedDatum::Int128(read_i128(raw, body)?.into()), 16),
-    TAG_U128 => (OwnedDatum::Uint128(read_u128(raw, body)?.into()), 16),
-    TAG_F32 => (OwnedDatum::Float4(f32::from_bits(read_u32(raw, body)?)), 4),
-    TAG_F64 => (OwnedDatum::Float8(f64::from_bits(read_u64(raw, body)?)), 8),
-    TAG_TEXT => {
-      let (payload, used) = read_byte(raw, body)?;
-      let text = from_utf8(payload).map_err(|_| Error::CorruptSpill("text is not UTF-8"))?;
-      (OwnedDatum::Text(text.to_owned().into()), used)
-    }
-    TAG_BYTEA => {
-      let (payload, used) = read_byte(raw, body)?;
-      (OwnedDatum::Bytea(payload.to_vec().into()), used)
-    }
-    TAG_UUID => {
-      let end = body.checked_add(16).ok_or(Error::CorruptSpill("uuid"))?;
-      let raw_uuid: [u8; 16] = raw
-        .get(body..end)
-        .and_then(|slice| <[u8; 16]>::try_from(slice).ok())
-        .ok_or(Error::CorruptSpill("uuid"))?;
-      (OwnedDatum::Uuid(Uuid::from_bytes(raw_uuid)), 16)
-    }
-    TAG_TIMESTAMP => {
-      let second = read_i64(raw, body)?;
-      let nano = read_i32(
-        raw,
-        body
-          .checked_add(8)
-          .ok_or(Error::CorruptSpill("timestamp"))?,
-      )?;
-      let value = Timestamp::new(second, nano).map_err(|_| Error::CorruptSpill("timestamp"))?;
-      (OwnedDatum::Timestamp(value), 12)
-    }
-    TAG_DATE => (OwnedDatum::Date(read_i32(raw, body)?), 4),
-    TAG_TIME => (OwnedDatum::Time(read_i64(raw, body)?), 8),
-    TAG_TIMETZ => {
-      let micro = read_i64(raw, body)?;
-      let offset = read_i32(
-        raw,
-        body.checked_add(8).ok_or(Error::CorruptSpill("timetz"))?,
-      )?;
-      (OwnedDatum::TimeTz(micro, offset), 12)
-    }
-    TAG_INTERVAL => {
-      let month = read_i32(raw, body)?;
-      let day = read_i32(
-        raw,
-        body.checked_add(4).ok_or(Error::CorruptSpill("interval"))?,
-      )?;
-      let micro = read_i64(
-        raw,
-        body.checked_add(8).ok_or(Error::CorruptSpill("interval"))?,
-      )?;
-      (
-        OwnedDatum::Interval(anydb_base::SqlInterval { month, day, micro }),
-        16,
-      )
-    }
-    TAG_VECTOR => {
-      let rest = raw.get(body..).ok_or(Error::CorruptSpill("vector"))?;
-      let mut cursor = rest;
-      let vector = VectorFloat32Ref::decode(&mut cursor).map_err(|error| match error {
-        TupleError::VectorNotFinite(_) => {
-          Error::CorruptSpill("vector element is not finite")
-        }
-        _ => Error::CorruptSpill("malformed vector payload"),
-      })?;
-      let value = vector
-        .as_raw()
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|chunk| f32::from_le_bytes(*chunk))
-        .collect();
-      (OwnedDatum::Vector(value), rest.len() - cursor.len())
-    }
-    TAG_OID => (OwnedDatum::Oid(read_u32(raw, body)?), 4),
-    TAG_JSONB => {
-      let (payload, used) = read_byte(raw, body)?;
-      let doc = JsonbDoc::from_vec(payload.to_vec()).ok_or(Error::CorruptSpill("jsonb"))?;
-      (OwnedDatum::Jsonb(doc), used)
-    }
-    TAG_INET => {
-      let (payload, used) = read_byte(raw, body)?;
-      let text = from_utf8(payload).map_err(|_| Error::CorruptSpill("inet is not UTF-8"))?;
-      let net = text
-        .parse()
-        .map_err(|_| Error::CorruptSpill("inet is invalid"))?;
-      (OwnedDatum::Inet(net), used)
-    }
-    TAG_NUMERIC => {
-      let (payload, used) = read_byte(raw, body)?;
-      let text = from_utf8(payload).map_err(|_| Error::CorruptSpill("numeric is not UTF-8"))?;
-      let num = match text {
-        "NaN" => SqlDecimal::NaN,
-        "Infinity" => SqlDecimal::Infinity,
-        "-Infinity" => SqlDecimal::NegInfinity,
-        _ => {
-          let decimal: bigdecimal::BigDecimal =
-            FromStr::from_str(text).map_err(|_| Error::CorruptSpill("numeric is invalid"))?;
-          SqlDecimal::finite(decimal)
-        }
-      };
-      (OwnedDatum::Numeric(num), used)
-    }
-    TAG_NUMERIC_BIN => {
-      let coef = read_i128(raw, body)?;
-      let scale = read_i16(
-        raw,
-        body.checked_add(16).ok_or(Error::CorruptSpill("numeric"))?,
-      )?;
-      (OwnedDatum::Numeric(SqlDecimal::small(coef, scale)), 18)
-    }
-    TAG_ARRAY => {
-      let (payload, used) = read_byte(raw, body)?;
-      let arr = SqlArray::from_raw_bytes(payload.to_vec().into())
-        .ok_or(Error::CorruptSpill("array is invalid"))?;
-      (OwnedDatum::Array(arr), used)
-    }
-    _ => return Err(Error::CorruptSpill("unknown value tag")),
-  };
-  Ok((value, used + 1))
-}
-
-fn put_byte(out: &mut Vec<u8>, raw: &[u8]) -> Result<()> {
-  let len = u32::try_from(raw.len()).map_err(|_| Error::CorruptSpill("payload length overflow"))?;
-  out.extend_from_slice(&len.to_le_bytes());
-  out.extend_from_slice(raw);
-  Ok(())
-}
-
-fn read_byte(raw: &[u8], offset: usize) -> Result<(&[u8], usize)> {
-  let len = read_u32(raw, offset)? as usize;
-  let start = offset
-    .checked_add(4)
-    .ok_or(Error::CorruptSpill("byte offset overflow"))?;
-  let end = start
-    .checked_add(len)
-    .ok_or(Error::CorruptSpill("byte length overflow"))?;
-  let payload = raw
-    .get(start..end)
-    .ok_or(Error::CorruptSpill("byte payload"))?;
-  Ok((
-    payload,
-    len
-      .checked_add(4)
-      .ok_or(Error::CorruptSpill("byte length overflow"))?,
-  ))
-}
-
-fn read_u8(raw: &[u8], offset: usize) -> Result<u8> {
-  raw.get(offset).copied().ok_or(Error::CorruptSpill("u8"))
-}
-
-fn read_i8(raw: &[u8], offset: usize) -> Result<i8> {
-  read_u8(raw, offset).map(|value| value as i8)
-}
-
-fn read_u16(raw: &[u8], offset: usize) -> Result<u16> {
-  array::<2>(raw, offset).map(u16::from_le_bytes)
-}
-
-fn read_i16(raw: &[u8], offset: usize) -> Result<i16> {
-  array::<2>(raw, offset).map(i16::from_le_bytes)
-}
 
 fn read_u32(raw: &[u8], offset: usize) -> Result<u32> {
-  array::<4>(raw, offset).map(u32::from_le_bytes)
-}
-
-fn read_i32(raw: &[u8], offset: usize) -> Result<i32> {
-  array::<4>(raw, offset).map(i32::from_le_bytes)
-}
-
-fn read_u64(raw: &[u8], offset: usize) -> Result<u64> {
-  array::<8>(raw, offset).map(u64::from_le_bytes)
-}
-
-fn read_i64(raw: &[u8], offset: usize) -> Result<i64> {
-  array::<8>(raw, offset).map(i64::from_le_bytes)
-}
-
-fn read_u128(raw: &[u8], offset: usize) -> Result<u128> {
-  array::<16>(raw, offset).map(u128::from_le_bytes)
-}
-
-fn read_i128(raw: &[u8], offset: usize) -> Result<i128> {
-  array::<16>(raw, offset).map(i128::from_le_bytes)
-}
-
-fn array<const N: usize>(raw: &[u8], offset: usize) -> Result<[u8; N]> {
   let end = offset
-    .checked_add(N)
+    .checked_add(4)
     .ok_or(Error::CorruptSpill("fixed field offset overflow"))?;
   raw
     .get(offset..end)
-    .and_then(|slice| <[u8; N]>::try_from(slice).ok())
+    .and_then(|slice| <[u8; 4]>::try_from(slice).ok())
+    .map(u32::from_le_bytes)
     .ok_or(Error::CorruptSpill("fixed field"))
 }

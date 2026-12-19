@@ -4,7 +4,7 @@
 //! unbounded operators, work_mem fail-fast while collecting, and the bounded
 //! streaming probe of `IN` / row-`IN` subqueries.
 
-use core::{cell::RefCell, mem::size_of};
+use core::cell::RefCell;
 use std::{error, rc::Rc};
 
 use anydb_base::{
@@ -14,7 +14,7 @@ use anydb_base::{
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_exec::{
   DEFAULT_CHUNK_ROW_CNT, DataRow, Error as ExecError, ExecContext, HashJoinExec, InsertCfg,
-  InsertExec, JoinKind, LateralJoinCfg, LateralJoinExec, MergeJoinExec, OuterRowCell, PhysExec,
+  InsertExec, JoinKind, LateralJoinCfg, LateralJoinExec, OuterRowCell, PhysExec,
   PointGetExec, Result as ExecResult, ReturningSpec, ScalarExpr, ScanExec, SequenceExec,
   SequenceMeta, SequenceState, SubqueryCell, SubqueryExec, SubqueryPlan, TableFuncExec, ValuesExec,
 };
@@ -265,46 +265,6 @@ fn point_get_drains_in_batches() -> TestResult {
     assert_bounded(&batch_size_li, usize::try_from(row_cnt).unwrap_or(0));
     assert_eq!(row_li.first(), Some(&vec![int(0)]));
     assert_eq!(row_li.last(), Some(&vec![int(row_cnt - 1)]));
-    Ok::<(), Box<dyn error::Error>>(())
-  })?;
-  Ok(())
-}
-
-#[test]
-fn merge_join_charges_work_mem_while_collecting() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
-    // Wide text payloads make the real row weight far exceed the old
-    // `rows * width * 24` estimate, so collection must fail fast instead of
-    // materializing the side first.
-    let row_cnt = 30usize;
-    let wide = OwnedDatum::Text("y".repeat(100).into());
-    let left = values(
-      vec![SqlType::Int8, SqlType::Text],
-      (0..row_cnt as i64)
-        .map(|value| vec![int(value), wide.clone()])
-        .collect(),
-    );
-    let right = values(vec![SqlType::Int8], vec![vec![int(0)]]);
-    let mut exec = PhysExec::MergeJoin(Box::new(MergeJoinExec::new(
-      left,
-      right,
-      vec![ScalarExpr::Col(0)],
-      vec![ScalarExpr::Col(0)],
-      JoinKind::Inner,
-      vec![SqlType::Int8, SqlType::Text, SqlType::Int8],
-    )));
-    // The old estimate ignores the payload heap entirely and still fits.
-    let old_estimate = row_cnt
-      .saturating_mul(2)
-      .saturating_mul(size_of::<OwnedDatum>());
-    let mut ctx = ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty())
-      .with_work_mem(old_estimate.saturating_add(1));
-    let err = exec.next_chunk(&mut ctx).await.expect_err("over budget");
-    assert!(
-      matches!(err, ExecError::WorkMemExceeded),
-      "collection charges real rows: {err:?}"
-    );
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

@@ -705,3 +705,84 @@ fn compiler_chooses_pk_prefix_lookup_join() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn pk_lookup_join_prefix_scan_honors_work_mem() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let store = TableStore::new(partsupp_meta(), ColId::new(1))?;
+    let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
+    for suppkey in 1..=80_i32 {
+      insert_partsupp(&store, &mut txn, 1, suppkey, i64::from(suppkey))?;
+    }
+    txn.commit().await?;
+    let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
+    let outer = value_exec(vec![SqlType::Int4], vec![vec![OwnedDatum::Int4(1)]]);
+    let mut exec = PhysExec::PkLookupJoin(Box::new(PkLookupJoinExec::new(
+      outer,
+      TableStore::new(partsupp_meta(), ColId::new(1))?,
+      txn,
+      PkLookupJoinCfg {
+        projection: vec![ColId::new(1), ColId::new(2), ColId::new(3)],
+        pk_source_li: vec![PkKeySource::OuterCol(0)],
+        inner_scan_residual: None,
+        inner_right_residual: None,
+        join_residual: None,
+        swap_output: false,
+        left_join: false,
+        inner_width: 3,
+        out_ty: vec![SqlType::Int4, SqlType::Int4, SqlType::Int4, SqlType::Int8],
+      },
+    )));
+    let mut ctx = ctx().with_work_mem(256);
+    let err = exec
+      .next_chunk(&mut ctx)
+      .await
+      .expect_err("prefix join output must stay within work_mem");
+    assert!(matches!(err, Error::WorkMemExceeded), "{err:?}");
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn pk_lookup_join_prefix_scan_completes_across_pages() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let store = TableStore::new(partsupp_meta(), ColId::new(1))?;
+    let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
+    for suppkey in 1..=300_i32 {
+      insert_partsupp(&store, &mut txn, 1, suppkey, i64::from(suppkey))?;
+    }
+    txn.commit().await?;
+    let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
+    let outer = value_exec(vec![SqlType::Int4], vec![vec![OwnedDatum::Int4(1)]]);
+    let mut exec = PhysExec::PkLookupJoin(Box::new(PkLookupJoinExec::new(
+      outer,
+      TableStore::new(partsupp_meta(), ColId::new(1))?,
+      txn,
+      PkLookupJoinCfg {
+        projection: vec![ColId::new(1), ColId::new(2), ColId::new(3)],
+        pk_source_li: vec![PkKeySource::OuterCol(0)],
+        inner_scan_residual: None,
+        inner_right_residual: None,
+        join_residual: None,
+        swap_output: false,
+        left_join: false,
+        inner_width: 3,
+        out_ty: vec![SqlType::Int4, SqlType::Int4, SqlType::Int4, SqlType::Int8],
+      },
+    )));
+    let row_li = collect(&mut exec).await?;
+    assert_eq!(row_li.len(), 300);
+    for (index, row) in row_li.iter().enumerate() {
+      let want = i32::try_from(index + 1)?;
+      assert_eq!(row[1], OwnedDatum::Int4(1));
+      assert_eq!(row[2], OwnedDatum::Int4(want));
+    }
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

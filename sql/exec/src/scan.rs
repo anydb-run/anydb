@@ -27,7 +27,7 @@ use anydb_index::{
 };
 use anydb_kv::{
   CoprBatch, CoprClient, CoprOpt, CoprRowRef, CoprRun, CoprStream, CoprValue, DagPlan,
-  KeyspaceCodec, KvClient, LocalRegionCache, ReadMode, TiKvClient, decode_select,
+  KvClient, ReadMode, TiKvClient, decode_select,
   storage_field_type,
 };
 use anydb_kv_proto::tipb::{ColumnInfo, FieldType};

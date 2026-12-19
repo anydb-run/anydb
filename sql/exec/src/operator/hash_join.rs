@@ -555,18 +555,3 @@ include!("hash_join_build.rs");
 include!("hash_join_flat.rs");
 
 include!("hash_join_sort.rs");
-
-/// Sort-merge join with duplicate-group mark and restore.
-pub struct MergeJoinExec<B: KvClient = TiKvClient> {
-  out_ty: Vec<SqlType>,
-  left: Box<PhysExec<B>>,
-  right: Box<PhysExec<B>>,
-  left_key_li: Vec<ScalarExpr>,
-  right_key_li: Vec<ScalarExpr>,
-  kind: JoinKind,
-  left_width: usize,
-  right_width: usize,
-  initialized: bool,
-  output_li: Vec<DataRow>,
-  cursor: usize,
-}

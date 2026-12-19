@@ -81,10 +81,10 @@ pub use operator::{
   CorrelatedExecMode, CorrelatedMode, CorrelatedSubqueryExec, CorrelatedSubqueryPlan,
   CorrelatedSubquerySpec, DecorrelatedExists, DecorrelatedIn, DecorrelatedQuantified,
   DecorrelatedScalarAgg, DeltaExec, DistinctExec, ExecutorMeta, FilterExec, HashJoinExec, JoinKind,
-  LateralJoinCfg, LateralJoinExec, LimitExec, MergeJoinExec, OuterKeyExpr, PREFIX_EXISTS_KEY_LIMIT,
+  LateralJoinCfg, LateralJoinExec, LimitExec, OuterKeyExpr, PREFIX_EXISTS_KEY_LIMIT,
   PhysExec, PkKeySource, PkLookupJoinCfg, PkLookupJoinExec, ProjectExec, RecursiveCteExec,
   SetOpExec, SingleRowExec, SortKeySpec, SortedExec, SubqueryExec, SubqueryPlan, ValuesExec,
-  cmp_row, collect_all_async, default_null_order, unnest_item_li,
+  cmp_row, default_null_order, unnest_item_li,
 };
 pub use runtime_filter::{
   BLOB_BF8, MAX_BLOOM_KEY_CNT, RuntimeFilter, canonical_encode, canonical_hash, probe_blob,

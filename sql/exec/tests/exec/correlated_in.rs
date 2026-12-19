@@ -1420,3 +1420,45 @@ fn uncorrelated_scalar_subquery_is_evaluated_once() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn decorrelated_exists_enforces_work_mem_for_payload_tables() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let outer_schema = vec![SqlType::Int8, SqlType::Int8];
+    let inner_schema = vec![SqlType::Int8, SqlType::Int8];
+    let outer_rows = vec![vec![int(1), int(0)]];
+    let inner_rows: Vec<DataRow> = (1..=60_i64).map(|key| vec![int(key), int(key)]).collect();
+    for spec in [
+      ExistsResidualSpec::SingleCmp {
+        inner_col: 1,
+        outer_col: 1,
+        op: BinaryOp::Gt,
+      },
+      ExistsResidualSpec::OrNeIsNull {
+        inner_col: 1,
+        outer_col: 1,
+      },
+    ] {
+      let (mut exec, _) = compile_exists_filter_plan(
+        outer_schema.clone(),
+        outer_rows.clone(),
+        inner_schema.clone(),
+        inner_rows.clone(),
+        4,
+        spec,
+      )?;
+      let mut ctx =
+        ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty()).with_work_mem(64);
+      let err = drain_exec(&mut exec, &mut ctx)
+        .await
+        .expect_err("EXISTS payload table must honor work_mem");
+      assert!(
+        matches!(err, ExecError::WorkMemExceeded),
+        "unexpected error: {err:?}"
+      );
+    }
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

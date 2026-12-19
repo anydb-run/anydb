@@ -19,6 +19,7 @@ pub mod cpu;
 mod credential;
 pub mod crypto;
 mod datum;
+mod datum_codec;
 mod diag;
 mod duration;
 mod engine;
@@ -70,6 +71,7 @@ pub use datum::{
   Datum, MICRO_PER_DAY, OwnedDatum, SEC_PER_DAY, SqlInterval, inet_cmp, timetz_cmp, write_date,
   write_hex_bytea, write_time, write_time_tz, write_timestamp,
 };
+pub use datum_codec::{decode_datum, encode_datum};
 pub use diag::{PgDiag, SqlDiag};
 pub use duration::parse_duration_ms;
 pub use engine::{EngineKind, KeyspaceLayout, KeyspaceSlot};

@@ -81,3 +81,25 @@ fn copy_to_accounts_the_formatted_chunk_against_work_mem() -> TestResult {
 
 include!("r6s5_batch.rs");
 include!("r6s5_edge.rs");
+
+#[test]
+fn copy_from_accepts_special_numeric_and_rejects_nonfinite_money() -> TestResult {
+  let row_li = vec![
+    vec![OwnedDatum::Numeric(SqlDecimal::NaN)],
+    vec![OwnedDatum::Numeric(SqlDecimal::Infinity)],
+    vec![OwnedDatum::Numeric(SqlDecimal::NegInfinity)],
+  ];
+  let payload = copy_to_text(&row_li, '\t');
+  let parsed = parse_copy(payload.as_bytes(), CopyFormat::Text, &[SqlType::Numeric])?;
+  assert_eq!(parsed, row_li);
+  for token in ["NaN", "Infinity", "-Infinity"] {
+    let err = parse_copy(
+      format!("{token}\n").as_bytes(),
+      CopyFormat::Text,
+      &[SqlType::Money],
+    )
+    .expect_err("Money must reject non-finite values");
+    assert_eq!(err.sqlstate(), "22000");
+  }
+  Ok(())
+}

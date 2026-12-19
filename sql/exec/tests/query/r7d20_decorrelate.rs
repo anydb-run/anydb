@@ -1076,3 +1076,114 @@ fn quantified_ne_all_direct_subquery_kind_preserves_3vl_and_single_scan() -> Tes
     Ok(())
   })
 }
+
+#[test]
+fn correlated_scalar_agg_enforces_work_mem_for_group_state() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let outer_rows = vec![vec![int(1), int(1)]];
+    let inner_rows: Vec<DataRow> = (1..=80_i64)
+      .map(|key| vec![int(key), int(key)])
+      .collect();
+    let mut plan = PlanIr::default();
+    let o_scan = push_scan(&mut plan, OUTER_TABLE_ID, 2)?;
+    let i_scan = push_scan(&mut plan, INNER_TABLE_ID, 2)?;
+    let ik = plan.push_expr(ExprNode::Column(0), ty(SqlType::Int8))?;
+    let o_slot = plan.push_slot(Slot::OuterRef(OuterRef {
+      depth: 1,
+      col_slot: 1,
+    }))?;
+    let ok = plan.push_expr(ExprNode::Param(o_slot), ty(SqlType::Int8))?;
+    let eq = plan.push_expr(
+      ExprNode::Binary {
+        op: BinaryOp::Eq,
+        left: ik,
+        right: ok,
+      },
+      ty(SqlType::Bool),
+    )?;
+    let flt = plan.push_node(PlanNode::Filter {
+      input: i_scan,
+      pred: eq,
+    })?;
+    let agg_idx = plan.push_agg_item(AggItem {
+      func: AggFunc::Count,
+      arg: None,
+      delim: None,
+      order_li: 0..0,
+      distinct: false,
+      filter: None,
+      within_group_dir: None,
+    })?;
+    let ref_start = u32::try_from(plan.agg_ref_li.len())?;
+    plan.agg_ref_li.push(agg_idx);
+    let ref_end = u32::try_from(plan.agg_ref_li.len())?;
+    let agg_node = plan.push_node(PlanNode::Aggregate(Box::new(AggregateNode {
+      input: flt,
+      group_li: 0..0,
+      agg_li: ref_start..ref_end,
+      having: None,
+      grouping_set_li: Vec::new(),
+    })))?;
+    let sub_slot = plan.push_slot(Slot::Subquery(SubqueryRef {
+      plan: agg_node,
+      kind: SubqueryKind::Scalar,
+      left_li: 0..0,
+      elem_ty: SqlType::Unknown,
+    }))?;
+    let s_sub = plan.push_expr(ExprNode::Param(sub_slot), ty(SqlType::Int8))?;
+    let id_col = plan.push_expr(ExprNode::Column(0), ty(SqlType::Int8))?;
+    let p_start = u32::try_from(plan.project_item_li.len())?;
+    for expr in [id_col, s_sub] {
+      plan.project_item_li.push(ProjectItem { expr, name_id: 0 });
+    }
+    let p_end = u32::try_from(plan.project_item_li.len())?;
+    plan.root = plan.push_node(PlanNode::Project {
+      input: o_scan,
+      item_li: p_start..p_end,
+    })?;
+    plan.output_li = vec![
+      OutputCol {
+        name_id: 0,
+        sql_type: SqlType::Int8,
+        type_mod: -1,
+        elem_type: None,
+        enum_type_oid: None,
+        nullable: true,
+        hidden: false,
+      };
+      2
+    ];
+    let outer_cnt = Rc::new(Cell::new(0));
+    let inner_cnt = Rc::new(Cell::new(0));
+    let leaf = Rc::new(RefCell::new(TestLeaf {
+      outer: TableSpec {
+        schema: vec![SqlType::Int8, SqlType::Int8],
+        rows: outer_rows,
+        batch_size: 2,
+        scan_cnt: outer_cnt,
+      },
+      inner: TableSpec {
+        schema: vec![SqlType::Int8, SqlType::Int8],
+        rows: inner_rows,
+        batch_size: 4,
+        scan_cnt: inner_cnt,
+      },
+    }));
+    let mut exec = compile_rc::<PgDialect, NoSysView, _>(Rc::new(plan), leaf)?;
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty()).with_work_mem(64);
+    let err = loop {
+      match exec.next_chunk(&mut ctx).await {
+        Ok(Some(_)) => continue,
+        Ok(None) => panic!("scalar aggregate state must honor work_mem"),
+        Err(err) => break err,
+      }
+    };
+    assert!(
+      matches!(err, ExecError::WorkMemExceeded),
+      "unexpected error: {err:?}"
+    );
+    Ok(())
+  })
+}

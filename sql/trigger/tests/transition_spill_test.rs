@@ -372,3 +372,15 @@ fn sealed_segment_keeps_the_little_endian_row_format() {
   });
   assert_eq!(decoded, vec![row]);
 }
+
+#[test]
+fn transition_spill_rejects_non_finite_vector() {
+  let mut buffer = TransitionBuffer::new(1);
+  let mut spill = TestSpill::default();
+  let err = block_on(buffer.push(
+    &mut spill,
+    RowImage::new(vec![OwnedDatum::Vector(vec![1.0, f32::NAN])]),
+  ))
+  .expect_err("non-finite vector must not encode into a spill segment");
+  assert_eq!(err.sqlstate(), "XX000");
+}

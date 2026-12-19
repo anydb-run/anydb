@@ -53,59 +53,6 @@ fn index_lookup_streams_index_pages_and_applies_residual() -> TestResult {
 }
 
 #[test]
-fn table_sample_regions_reads_one_row_per_region() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
-    let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
-    let store = TableStore::new(table_meta(), ColId::new(1))?;
-    for id in 1..=3 {
-      store.insert(
-        &mut txn,
-        &Handle::Int(id),
-        &[
-          (ColId::new(1), OwnedDatum::Int8(id)),
-          (ColId::new(2), OwnedDatum::Text("row".into())),
-        ],
-      )?;
-    }
-    let split_two = codec.pack_key(&store.row_key(&Handle::Int(2)));
-    let split_three = codec.pack_key(&store.row_key(&Handle::Int(3)));
-    cluster.split_region(&split_two);
-    cluster.split_region(&split_three);
-    let mut cache = LocalRegionCache::default();
-    cluster.fill_cache(&mut cache);
-    let txn = Rc::new(Mutex::new(txn));
-    let exec = TableSampleExec::new(
-      store,
-      txn,
-      SampleMethod::Regions,
-      vec![ColId::new(1), ColId::new(2)],
-      vec![SqlType::Int8, SqlType::Text],
-    )
-    .with_region_cache(&cache, &codec)?;
-    let mut exec = PhysExec::Scan(Box::new(ScanExec::Sample(exec)));
-    let row_li = collect(&mut exec).await?;
-    assert_eq!(row_li.len(), 3);
-    assert_eq!(
-      row_li[0],
-      vec![OwnedDatum::Int8(1), OwnedDatum::Text("row".into())]
-    );
-    assert_eq!(
-      row_li[1],
-      vec![OwnedDatum::Int8(2), OwnedDatum::Text("row".into())]
-    );
-    assert_eq!(
-      row_li[2],
-      vec![OwnedDatum::Int8(3), OwnedDatum::Text("row".into())]
-    );
-    Ok::<(), Box<dyn error::Error>>(())
-  })?;
-  Ok(())
-}
-
-#[test]
 fn portal_limit_is_root_only_above_project_and_filter() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {

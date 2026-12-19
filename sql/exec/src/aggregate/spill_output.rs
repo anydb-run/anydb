@@ -60,9 +60,6 @@ impl<B: KvClient> AggregateExec<B> {
     let mut raw_buf = SmallVec::<[u8; 64]>::new();
     for (seed_index, (value, state)) in seed_part_li.iter().enumerate() {
       ctx.tick(seed_index)?;
-      // The partition hash must stay on the canonical row-key encoding so a
-      // seed group lands where its spilled rows were written.
-      group_part_salted(value, &dense, out.salt, &mut key_buf)?;
       // The group-table key, in contrast, must match what a folded spill row
       // computes, or an equal row would form a duplicate group.
       datum_li.clear();

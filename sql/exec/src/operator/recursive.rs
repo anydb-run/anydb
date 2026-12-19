@@ -1,5 +1,21 @@
 use crate::scan::{encode_pk_prefix_ordered, pk_col_li};
 
+/// Rows fetched per page while streaming one primary-key prefix range.
+const PK_PREFIX_PAGE_ROW_CNT: usize = 256;
+
+/// Charges one joined row against `work_mem` before appending it.
+fn push_pk_join_row(
+  out_row_li: &mut Vec<DataRow>,
+  out_byte: &mut usize,
+  row: DataRow,
+  work_mem: usize,
+) -> Result<()> {
+  *out_byte = out_byte.saturating_add(row_work_mem_byte(&row));
+  ensure_work_mem(*out_byte, work_mem)?;
+  out_row_li.push(row);
+  Ok(())
+}
+
 /// Work-table state shared by both recursive CTE operators.
 ///
 /// The seed is emitted immediately; each iteration dedups the new rows against
@@ -213,6 +229,19 @@ impl<B: KvClient> PkLookupJoinExec<B> {
     out
   }
 
+  /// Assembles one joined row from an outer and an inner row.
+  fn combine_row(&self, outer_row: &[OwnedDatum], inner_row: &[OwnedDatum]) -> DataRow {
+    let mut combined = Vec::with_capacity(outer_row.len() + inner_row.len());
+    if self.swap_output {
+      combined.extend(inner_row.iter().cloned());
+      combined.extend(outer_row.iter().cloned());
+    } else {
+      combined.extend(outer_row.iter().cloned());
+      combined.extend(inner_row.iter().cloned());
+    }
+    combined
+  }
+
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     ctx: &mut ExecContext<D, P, B>,
@@ -304,44 +333,138 @@ impl<B: KvClient> PkLookupJoinExec<B> {
         }
         continue;
       }
-      let fetched_li: Vec<Vec<DataRow>> = if point_key {
-        let fetched = {
-          let mut txn = ctx.race(self.txn.lock()).await?;
-          ctx
-            .race(self.store.batch_get_projected_row_li(
-              &mut txn,
-              &unique_handle_li,
-              &self.projection,
-            ))
-            .await?
-            .map_err(Error::from)?
-        };
-        fetched
-          .into_iter()
-          .map(|row_opt| row_opt.into_iter().collect())
-          .collect()
-      } else {
-        let mut rows_li = Vec::with_capacity(unique_prefix_li.len());
-        let mut txn = ctx.race(self.txn.lock()).await?;
-        for (index, prefix) in unique_prefix_li.iter().enumerate() {
-          ctx.tick(index)?;
-          let (begin, end) = PrefixRange::new(prefix.as_slice()).into_bound();
-          let row_li = ctx
-            .race(self.store.scan_projected_row_li(
-              &mut txn,
-              (Some(begin.as_slice()), end.as_deref()),
-              u32::MAX,
-              &self.projection,
-            ))
-            .await?
-            .map_err(Error::from)?;
-          rows_li.push(row_li);
+      if !point_key {
+        let mut slot_outer_li: Vec<Vec<usize>> = vec![Vec::new(); unique_prefix_li.len()];
+        for (outer_index, slot_opt) in row_slot_li.iter().enumerate() {
+          if let Some(slot) = *slot_opt
+            && let Some(group) = slot_outer_li.get_mut(slot)
+          {
+            group.push(outer_index);
+          }
         }
-        rows_li
+        let mut out_bucket_li: Vec<Vec<DataRow>> =
+          (0..outer_batch.len()).map(|_| Vec::new()).collect();
+        let mut out_byte = 0usize;
+        for (prefix_index, prefix) in unique_prefix_li.iter().enumerate() {
+          ctx.tick(prefix_index)?;
+          let Some(outer_index_li) = slot_outer_li.get(prefix_index) else {
+            continue;
+          };
+          if outer_index_li.is_empty() {
+            continue;
+          }
+          let (begin, end) = PrefixRange::new(prefix.as_slice()).into_bound();
+          let mut cursor = begin;
+          loop {
+            ctx.checkpoint().await?;
+            let pair_li = {
+              let mut txn = ctx.race(self.txn.lock()).await?;
+              ctx
+                .race(self.store.scan_raw_dir(
+                  &mut txn,
+                  (Some(cursor.as_slice()), end.as_deref()),
+                  u32::try_from(PK_PREFIX_PAGE_ROW_CNT).unwrap_or(u32::MAX),
+                  false,
+                ))
+                .await?
+                .map_err(Error::from)?
+            };
+            let page_len = pair_li.len();
+            let next_cursor = match pair_li.last() {
+              Some((key, _)) => {
+                let handle = self
+                  .store
+                  .decode_row_handle(key)
+                  .map_err(Error::from)?
+                  .encode_handle();
+                Some(anydb_base::next_key(&handle))
+              }
+              None => None,
+            };
+            for (page_index, (_, raw)) in pair_li.into_iter().enumerate() {
+              ctx.tick(page_index)?;
+              let inner_row = self
+                .store
+                .decode_projected(&raw, &self.projection)
+                .map_err(Error::from)?;
+              if let Some(pred) = &self.inner_scan_residual
+                && !pred.matches_in(&inner_row, ctx)?
+              {
+                continue;
+              }
+              if let Some(pred) = &self.inner_right_residual
+                && !pred.matches_in(&inner_row, ctx)?
+              {
+                continue;
+              }
+              for &outer_index in outer_index_li {
+                let Some(outer_row) = outer_batch.get(outer_index) else {
+                  continue;
+                };
+                let combined = self.combine_row(outer_row, &inner_row);
+                if let Some(pred) = &self.join_residual
+                  && !pred.matches_in(&combined, ctx)?
+                {
+                  continue;
+                }
+                out_byte = out_byte.saturating_add(row_work_mem_byte(&combined));
+                ensure_work_mem(out_byte, ctx.work_mem)?;
+                if let Some(bucket) = out_bucket_li.get_mut(outer_index) {
+                  bucket.push(combined);
+                }
+              }
+            }
+            if page_len < PK_PREFIX_PAGE_ROW_CNT {
+              break;
+            }
+            let Some(next_cursor) = next_cursor else {
+              break;
+            };
+            if next_cursor <= cursor {
+              break;
+            }
+            cursor = next_cursor;
+          }
+        }
+        let mut out_row_li = Vec::new();
+        for (outer_index, outer_row) in outer_batch.into_iter().enumerate() {
+          ctx.tick(outer_index)?;
+          let mut bucket = out_bucket_li
+            .get_mut(outer_index)
+            .map(take)
+            .unwrap_or_default();
+          if bucket.is_empty() {
+            if self.left_join {
+              let row = self.null_extended(outer_row);
+              push_pk_join_row(&mut out_row_li, &mut out_byte, row, ctx.work_mem)?;
+            }
+            continue;
+          }
+          out_row_li.append(&mut bucket);
+        }
+        if !out_row_li.is_empty() {
+          return Ok(Some(DataChunk::from_row_iter(
+            self.out_ty.clone(),
+            out_row_li,
+          )?));
+        }
+        continue;
+      }
+      let fetched_li = {
+        let mut txn = ctx.race(self.txn.lock()).await?;
+        ctx
+          .race(self.store.batch_get_projected_row_li(
+            &mut txn,
+            &unique_handle_li,
+            &self.projection,
+          ))
+          .await?
+          .map_err(Error::from)?
       };
       let mut resolved_li: Vec<Vec<DataRow>> = Vec::with_capacity(fetched_li.len());
-      for (index, row_li) in fetched_li.into_iter().enumerate() {
+      for (index, row_opt) in fetched_li.into_iter().enumerate() {
         ctx.tick(index)?;
+        let row_li: Vec<DataRow> = row_opt.into_iter().collect();
         let mut kept_li = Vec::with_capacity(row_li.len());
         for inner_row in row_li {
           if let Some(pred) = &self.inner_scan_residual
@@ -374,14 +497,7 @@ impl<B: KvClient> PkLookupJoinExec<B> {
         }
         let mut matched = false;
         for inner_row in inner_row_li {
-          let mut combined = Vec::with_capacity(outer_row.len() + inner_row.len());
-          if self.swap_output {
-            combined.extend(inner_row.iter().cloned());
-            combined.extend(outer_row.iter().cloned());
-          } else {
-            combined.extend(outer_row.iter().cloned());
-            combined.extend(inner_row.iter().cloned());
-          }
+          let combined = self.combine_row(&outer_row, inner_row);
           if let Some(pred) = &self.join_residual
             && !pred.matches_in(&combined, ctx)?
           {

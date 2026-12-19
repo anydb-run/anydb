@@ -42,22 +42,9 @@ fn hash_join_supports_every_kind_and_not_in_null() -> TestResult {
 }
 
 #[test]
-fn merge_join_and_external_sort_are_ordered() -> TestResult {
+fn external_sort_is_ordered() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let left = value_exec(vec![SqlType::Int8], vec![int(&[3]), int(&[1]), int(&[2])]);
-    let right = value_exec(vec![SqlType::Int8], vec![int(&[2]), int(&[3]), int(&[4])]);
-    let exec = MergeJoinExec::new(
-      left,
-      right,
-      vec![ScalarExpr::Col(0)],
-      vec![ScalarExpr::Col(0)],
-      JoinKind::Inner,
-      vec![SqlType::Int8, SqlType::Int8],
-    );
-    let mut exec = PhysExec::MergeJoin(Box::new(exec));
-    assert_eq!(collect(&mut exec).await?.len(), 2);
-
     let input = value_exec(
       vec![SqlType::Int8],
       vec![int(&[9]), int(&[1]), int(&[5]), int(&[3])],
@@ -107,27 +94,6 @@ fn hash_join_empty_build_pads_left_and_keeps_anti_null() -> TestResult {
         assert_eq!(row_li[0], vec![OwnedDatum::Null, OwnedDatum::Null]);
       }
     }
-    Ok::<(), Box<dyn error::Error>>(())
-  })?;
-  Ok(())
-}
-
-#[test]
-fn merge_join_null_keys_never_match() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
-    let exec = MergeJoinExec::new(
-      value_exec(vec![SqlType::Int8], vec![vec![OwnedDatum::Null], int(&[1])]),
-      value_exec(vec![SqlType::Int8], vec![vec![OwnedDatum::Null], int(&[1])]),
-      vec![ScalarExpr::Col(0)],
-      vec![ScalarExpr::Col(0)],
-      JoinKind::Inner,
-      vec![SqlType::Int8, SqlType::Int8],
-    );
-    let mut exec = PhysExec::MergeJoin(Box::new(exec));
-    let row_li = collect(&mut exec).await?;
-    assert_eq!(row_li.len(), 1);
-    assert_eq!(row_li[0], int(&[1, 1]));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -415,70 +381,6 @@ fn grace_hash_join_semi_and_anti_keep_one_copy() -> TestResult {
       let mut exec = PhysExec::HashJoin(Box::new(exec));
       assert_eq!(collect(&mut exec).await?, expected, "join kind {kind:?}");
     }
-    Ok::<(), Box<dyn error::Error>>(())
-  })?;
-  Ok(())
-}
-
-#[test]
-fn merge_join_anti_null_aware_is_per_column() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
-    let cell = |value: i64| OwnedDatum::Int8(value);
-    let right = value_exec(
-      vec![SqlType::Int8, SqlType::Int8],
-      vec![vec![cell(1), OwnedDatum::Null]],
-    );
-    let left = value_exec(
-      vec![SqlType::Int8, SqlType::Int8],
-      vec![vec![cell(2), cell(3)], vec![cell(1), cell(5)]],
-    );
-    let exec = MergeJoinExec::new(
-      left,
-      right,
-      vec![ScalarExpr::Col(0), ScalarExpr::Col(1)],
-      vec![ScalarExpr::Col(0), ScalarExpr::Col(1)],
-      JoinKind::AntiNullAware,
-      vec![SqlType::Int8, SqlType::Int8],
-    );
-    let mut exec = PhysExec::MergeJoin(Box::new(exec));
-    let row_li = collect(&mut exec).await?;
-    // `(2, 3) NOT IN ((1, NULL))` is TRUE, while `(1, 5)` is UNKNOWN.
-    assert_eq!(row_li, vec![vec![cell(2), cell(3)]]);
-    Ok::<(), Box<dyn error::Error>>(())
-  })?;
-  Ok(())
-}
-
-#[test]
-fn merge_join_anti_null_aware_handles_null_left_rows() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
-    let cell = |value: i64| OwnedDatum::Int8(value);
-    let right = value_exec(
-      vec![SqlType::Int8, SqlType::Int8],
-      vec![vec![cell(1), cell(2)]],
-    );
-    let left = value_exec(
-      vec![SqlType::Int8, SqlType::Int8],
-      vec![
-        vec![OwnedDatum::Null, cell(5)],
-        vec![OwnedDatum::Null, cell(2)],
-      ],
-    );
-    let exec = MergeJoinExec::new(
-      left,
-      right,
-      vec![ScalarExpr::Col(0), ScalarExpr::Col(1)],
-      vec![ScalarExpr::Col(0), ScalarExpr::Col(1)],
-      JoinKind::AntiNullAware,
-      vec![SqlType::Int8, SqlType::Int8],
-    );
-    let mut exec = PhysExec::MergeJoin(Box::new(exec));
-    let row_li = collect(&mut exec).await?;
-    // `(NULL, 5)` is definitely unequal on the second column; `(NULL, 2)` is
-    // UNKNOWN because the first pair is NULL and the second is equal.
-    assert_eq!(row_li, vec![vec![OwnedDatum::Null, cell(5)]]);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

@@ -15,11 +15,10 @@ use core::{
   cell::{Cell, Ref, RefCell, RefMut},
   future::Future,
   mem::take,
-  str::{FromStr, from_utf8},
 };
 use std::{borrow::Cow, fs, path::PathBuf, rc::Rc};
 
-use anydb_base::{Datum, JsonbDoc, OwnedDatum, SqlArray, SqlDecimal, SqlType, crc32};
+use anydb_base::{Datum, OwnedDatum, SqlType, crc32};
 use anydb_frame::Frame;
 use anydb_kv::KvClient;
 use anydb_sql_dialect::SqlDialect;
@@ -27,8 +26,6 @@ use anydb_tuple::{KeyDatum, encode_key_li};
 use hio::fs::{open, read, remove_file, write_owned};
 use hio_buf::AlignedBuf;
 use ihash::HashMap;
-use jiff::Timestamp;
-use uuid::Uuid;
 use xor_filter::{DEFAULT_MAX_LEN, RangeDigest, push_prefix_hash_after};
 
 use crate::{

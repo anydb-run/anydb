@@ -273,10 +273,10 @@ pub enum SampleMethod {
 
 /// `TABLESAMPLE` executor.
 ///
-/// TiKV 9 has no `TypeTableSample` DAG operator, so the executor splits the
-/// table range on cached region boundaries. `REGIONS()` reads one row per
-/// region; `BERNOULLI` filters individual rows and `SYSTEM` selects whole
-/// regions deterministically from their start key.
+/// TiKV 9 has no `TypeTableSample` DAG operator, so the executor pages through
+/// each table store range. `REGIONS()` reads one row per store partition;
+/// `BERNOULLI` filters individual rows and `SYSTEM` approximates block
+/// sampling per row deterministically from the key.
 pub struct TableSampleExec<B: KvClient = TiKvClient> {
   store_li: Vec<TableStore>,
   store_idx: usize,
@@ -291,7 +291,6 @@ pub struct TableSampleExec<B: KvClient = TiKvClient> {
   range_li: Vec<KeyPair>,
   range_index: usize,
   page_start: Vec<u8>,
-  cached_region: bool,
   initialized: bool,
   store_ready: bool,
   /// Effective projection of every partition child, keyed by logical table id.

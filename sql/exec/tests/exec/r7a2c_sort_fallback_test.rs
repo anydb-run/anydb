@@ -6,8 +6,8 @@ use std::error;
 
 use anydb_base::{OwnedDatum, SqlType, TimeoutBudget};
 use anydb_exec::{
-  AggOrderKey, AggSpec, AggregateExec, DataRow, ExecContext, HierarchyCfg, HierarchyExec, JoinKind,
-  MergeJoinExec, PhysExec, Predicate, ScalarExpr, SiblingKey, ValuesExec,
+  AggOrderKey, AggSpec, AggregateExec, DataRow, ExecContext, HierarchyCfg, HierarchyExec, PhysExec,
+  Predicate, ScalarExpr, SiblingKey, ValuesExec,
 };
 use anydb_plan::AggFunc;
 use anydb_sql_dialect::{NoSysView, PgDialect};
@@ -99,36 +99,6 @@ fn aggregate_order_and_percentile_return_ordered_output() -> TestResult {
       Some(OwnedDatum::Float8(value)) => assert!((value - 31.5).abs() < f64::EPSILON),
       other => return Err(format!("expected percentile_cont value, got {other:?}").into()),
     }
-    Ok::<(), Box<dyn error::Error>>(())
-  })?;
-  Ok(())
-}
-
-#[test]
-fn merge_join_sort_falls_back_under_tight_work_mem() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
-    let row_cnt = 64usize;
-    let left_row_li: Vec<DataRow> = (0..row_cnt as i64)
-      .map(|value| int_row((value * 37) % row_cnt as i64))
-      .collect();
-    let right_row_li = vec![int_row(0), int_row(1)];
-    let left = value_exec(vec![SqlType::Int8], left_row_li);
-    let right = value_exec(vec![SqlType::Int8], right_row_li);
-    let join = MergeJoinExec::new(
-      left,
-      right,
-      vec![ScalarExpr::Col(0)],
-      vec![ScalarExpr::Col(0)],
-      JoinKind::Inner,
-      vec![SqlType::Int8, SqlType::Int8],
-    );
-    let mut exec = PhysExec::MergeJoin(Box::new(join));
-    let used_byte = row_cnt.saturating_mul(size_of::<OwnedDatum>().saturating_add(24));
-    let mut ctx = context().with_work_mem(used_byte);
-    let out = drain(&mut exec, &mut ctx).await?;
-    assert_eq!(out.len(), 2);
-    assert!(out.iter().all(|row| row.len() == 2));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

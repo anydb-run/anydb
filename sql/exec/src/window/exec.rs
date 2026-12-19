@@ -86,14 +86,7 @@ impl<B: KvClient> WindowExec<B> {
         validate_frame(frame, &spec.order_key_li, &[])?;
       }
     }
-    let row_li = collect_all_async(&mut self.input, ctx).await?;
-    ensure_work_mem(
-      row_li
-        .len()
-        .saturating_mul(self.out_ty.len().max(1))
-        .saturating_mul(size_of::<OwnedDatum>()),
-      ctx.work_mem,
-    )?;
+    let row_li = collect_work_mem_async(&mut self.input, ctx, ctx.work_mem).await?;
     let sort_base_byte = row_li.iter().fold(0usize, |used, row| {
       used.saturating_add(row_work_mem_byte(row))
     });

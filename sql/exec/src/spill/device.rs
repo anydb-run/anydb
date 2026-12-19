@@ -40,36 +40,6 @@ fn next_device_tag() -> u64 {
   })
 }
 
-const TAG_NULL: u8 = 0;
-const TAG_BOOL: u8 = 1;
-const TAG_I8: u8 = 2;
-const TAG_I16: u8 = 3;
-const TAG_I32: u8 = 4;
-const TAG_I64: u8 = 5;
-const TAG_U8: u8 = 6;
-const TAG_U16: u8 = 7;
-const TAG_U32: u8 = 8;
-const TAG_U64: u8 = 9;
-const TAG_I128: u8 = 10;
-const TAG_U128: u8 = 11;
-const TAG_F32: u8 = 12;
-const TAG_F64: u8 = 13;
-const TAG_TEXT: u8 = 14;
-const TAG_BYTEA: u8 = 15;
-const TAG_UUID: u8 = 16;
-const TAG_TIMESTAMP: u8 = 17;
-const TAG_DATE: u8 = 18;
-const TAG_TIME: u8 = 19;
-const TAG_TIMETZ: u8 = 20;
-const TAG_INTERVAL: u8 = 21;
-const TAG_VECTOR: u8 = 22;
-const TAG_OID: u8 = 23;
-const TAG_JSONB: u8 = 24;
-const TAG_INET: u8 = 25;
-const TAG_NUMERIC: u8 = 26;
-const TAG_ARRAY: u8 = 27;
-const TAG_NUMERIC_BIN: u8 = 28;
-
 /// Selects the static filter attached to a sealed run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunFilterKind {

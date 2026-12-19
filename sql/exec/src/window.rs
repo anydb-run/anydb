@@ -2,7 +2,7 @@
 
 use core::{
   cmp::Ordering,
-  mem::{size_of, take},
+  mem::take,
   ops::Range,
 };
 use std::collections::VecDeque;
@@ -19,12 +19,12 @@ use jiff::Timestamp;
 use crate::{
   aggregate::AggState,
   checkpoint::{StepCounter, try_sort_by, try_sort_by_in_place},
-  chunk::{DataChunk, DataRow, ensure_work_mem, row_work_mem_byte, take_row_slice},
+  chunk::{DataChunk, DataRow, row_work_mem_byte, take_row_slice},
   context::ExecContext,
   error::{Error, Result},
   eval::SysViewHostSpi,
   expr::{ScalarExpr, cmp_datum, datum_text},
-  operator::{ExecutorMeta, PhysExec, SortKeySpec, cmp_row, collect_all_async, row_key},
+  operator::{ExecutorMeta, PhysExec, SortKeySpec, cmp_row, collect_work_mem_async, row_key},
 };
 
 include!("window/exec.rs");

@@ -58,8 +58,6 @@ pub enum PhysExec<B: KvClient = TiKvClient> {
   HashJoin(Box<HashJoinExec<B>>),
   /// Batched primary-key lookup join against an unpartitioned base table.
   PkLookupJoin(Box<PkLookupJoinExec<B>>),
-  /// Sort-merge join.
-  MergeJoin(Box<MergeJoinExec<B>>),
   /// Aggregation.
   Aggregate(Box<AggregateExec<B>>),
   /// Window evaluation.
@@ -172,7 +170,6 @@ impl<B: KvClient> PhysExec<B> {
         Self::Sort(exec) => exec.next_chunk(ctx).await,
         Self::HashJoin(exec) => exec.next_chunk(ctx).await,
         Self::PkLookupJoin(exec) => exec.next_chunk(ctx).await,
-        Self::MergeJoin(exec) => exec.next_chunk(ctx).await,
         Self::Aggregate(exec) => exec.next_chunk(ctx).await,
         Self::Window(exec) => exec.next_chunk(ctx).await,
         Self::SetOp(exec) => exec.next_chunk(ctx).await,
@@ -240,7 +237,6 @@ impl<B: KvClient> PhysExec<B> {
       Self::Sort(exec) => exec.reset(),
       Self::HashJoin(exec) => exec.reset(),
       Self::PkLookupJoin(exec) => exec.reset(),
-      Self::MergeJoin(exec) => exec.reset(),
       Self::Aggregate(exec) => exec.reset(),
       Self::Window(exec) => exec.reset(),
       Self::SetOp(exec) => exec.reset(),

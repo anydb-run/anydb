@@ -463,3 +463,44 @@ fn window_sliding_min_max_skips_null() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn window_charges_real_row_heap_against_work_mem() -> TestResult {
+  use core::mem::size_of;
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    // The old stack-width estimate ignores payload heap bytes. Choose a
+    // budget just above that estimate so only real per-row accounting fails.
+    let row_cnt = 10usize;
+    let wide = OwnedDatum::Text("y".repeat(100).into());
+    let input = value_exec(
+      vec![SqlType::Text, SqlType::Int8],
+      (0..row_cnt as i64)
+        .map(|value| vec![wide.clone(), int(value)])
+        .collect(),
+    );
+    let spec = WindowSpec {
+      partition_col_li: Vec::new(),
+      order_key_li: vec![SortKeySpec::asc(1)],
+      func: WindowFuncSpec::RowNumber,
+      filter: None,
+      frame: None,
+    };
+    let exec = WindowExec::new(
+      input,
+      vec![spec],
+      2,
+      vec![SqlType::Text, SqlType::Int8, SqlType::Int8],
+    );
+    let mut exec = PhysExec::Window(Box::new(exec));
+    let old_estimate = row_cnt * 3 * size_of::<OwnedDatum>();
+    let mut ctx = ExecContext::new(TimeoutBudget::empty()).with_work_mem(old_estimate + 1);
+    let err = exec
+      .next_chunk(&mut ctx)
+      .await
+      .expect_err("window input must charge real row bytes");
+    assert!(matches!(err, Error::WorkMemExceeded), "{err:?}");
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

@@ -36,7 +36,6 @@ impl<B: KvClient> TableSampleExec<B> {
       range_li: Vec::new(),
       range_index: 0,
       page_start: Vec::new(),
-      cached_region: false,
       initialized: false,
       store_ready: false,
       proj_cache: HashMap::default(),
@@ -74,55 +73,6 @@ impl<B: KvClient> TableSampleExec<B> {
     self
   }
 
-  /// Replaces the region layout with the cached boundaries of one table.
-  pub fn with_region_cache(
-    mut self,
-    cache: &LocalRegionCache,
-    codec: &KeyspaceCodec,
-  ) -> Result<Self> {
-    let Some(store) = self.store_li.first() else {
-      return Ok(self);
-    };
-    let (begin, end) = table_span(store);
-    let packed = codec.pack_range(&begin, &end);
-    let mut range_li = Vec::new();
-    for meta in cache.region_li() {
-      // Intersect in the packed keyspace first: a region may start before or
-      // end after the table, and stripping such a boundary would widen the
-      // scan back to a phantom full-table range.
-      let packed_begin = if meta.start_key.is_empty() {
-        packed.start.clone()
-      } else {
-        packed.start.clone().max(meta.start_key.clone())
-      };
-      let packed_end = if meta.end_key.is_empty() {
-        packed.end.clone()
-      } else {
-        packed.end.clone().min(meta.end_key.clone())
-      };
-      if packed_begin >= packed_end {
-        continue;
-      }
-      let Ok(raw_start) = codec.strip_key(&packed_begin) else {
-        continue;
-      };
-      let Ok(raw_end) = codec.strip_key(&packed_end) else {
-        continue;
-      };
-      let start = raw_start.to_vec().max(begin.clone());
-      let stop = raw_end.to_vec().min(end.clone());
-      if start < stop {
-        range_li.push((start, stop));
-      }
-    }
-    if range_li.is_empty() {
-      range_li.push((begin, end));
-    }
-    self.range_li = range_li;
-    self.cached_region = true;
-    Ok(self)
-  }
-
   /// Restarts the sampled ranges from their first page.
   pub fn reset(&mut self) {
     self.initialized = false;
@@ -131,9 +81,7 @@ impl<B: KvClient> TableSampleExec<B> {
     self.store_ready = false;
     self.page_start.clear();
     self.proj_cache.clear();
-    if !self.cached_region {
-      self.range_li.clear();
-    }
+    self.range_li.clear();
   }
 
   /// Loads the current store's full range when no explicit region layout exists.
@@ -158,13 +106,9 @@ impl<B: KvClient> TableSampleExec<B> {
     self.initialized = true;
     self.prepare_store();
     if let SampleMethod::System(rate) = self.method {
-      if self.cached_region {
-        self.range_li.retain(|(start, _)| keep(rate, start, self.seed));
-      } else {
-        // Without region metadata, approximate block sampling per row instead
-        // of degenerating into an all-or-nothing whole-table decision.
-        self.method = SampleMethod::Bernoulli(rate);
-      }
+      // Without region metadata, approximate block sampling per row instead
+      // of degenerating into an all-or-nothing whole-table decision.
+      self.method = SampleMethod::Bernoulli(rate);
     }
     self.page_start = self
       .range_li
@@ -306,9 +250,7 @@ impl<B: KvClient> TableSampleExec<B> {
     self.range_index = 0;
     self.store_ready = false;
     self.page_start.clear();
-    if !self.cached_region {
-      self.range_li.clear();
-    }
+    self.range_li.clear();
     self.prepare_store();
     if let Some((start, _)) = self.range_li.first() {
       self.page_start = start.clone();

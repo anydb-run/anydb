@@ -197,9 +197,13 @@ fn parse_field(field: CopyField, ty: SqlType) -> Result<OwnedDatum> {
     SqlType::Oid => OwnedDatum::Oid(parse_copy_int(&field, "oid")?),
     SqlType::Float4 => OwnedDatum::Float4(parse_copy_float(&field, "float4")?),
     SqlType::Float8 => OwnedDatum::Float8(parse_copy_float(&field, "float8")?),
-    SqlType::Numeric | SqlType::Money => match field.parse::<bigdecimal::BigDecimal>() {
-      Ok(decimal) => OwnedDatum::Numeric(SqlDecimal::finite(decimal)),
+    SqlType::Numeric => match SqlDecimal::from_str(&field) {
+      Ok(decimal) => OwnedDatum::Numeric(decimal),
       Err(_) => return Err(Error::Invalid("COPY numeric value is invalid")),
+    },
+    SqlType::Money => match SqlDecimal::from_str(&field) {
+      Ok(decimal) if decimal.is_finite() => OwnedDatum::Numeric(decimal),
+      _ => return Err(Error::Invalid("COPY numeric value is invalid")),
     },
     SqlType::Vector => parse_copy_vector(&field)?,
     SqlType::Jsonb => {
