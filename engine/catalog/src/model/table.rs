@@ -398,6 +398,10 @@ pub struct TableMeta {
   pub unlogged: bool,
   /// `pg_class.relreplident`.
   pub replica_identity: ReplicaIdentity,
+  /// Index selected by `REPLICA IDENTITY USING INDEX`.
+  ///
+  /// Only meaningful when `replica_identity` is [`ReplicaIdentity::Index`].
+  pub replica_identity_index_id: Option<IndexId>,
   /// `pg_class.relallfrozen`.
   pub relallfrozen: i64,
   /// Monotonic table schema version.

@@ -28,7 +28,7 @@ use crate::{
 };
 
 /// Canonical body layout written by every encoder.
-const FORMAT: u8 = 2;
+const FORMAT: u8 = 3;
 /// Critical TLV carrying the fixed core body of one catalog value.
 ///
 /// The body travels as a length-tagged item instead of the envelope core so a

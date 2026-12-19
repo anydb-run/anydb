@@ -4,12 +4,12 @@ use core::{cell::RefCell, fmt};
 use std::io::Error as IoError;
 
 use anydb_base::{
-  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TableId, TierPolicy,
-  TimeoutBudget,
+  ColId, DatabaseId, LeaseOwnerId, NodeId, OrgId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType,
+  TableId, TierPolicy, TimeoutBudget,
 };
 use anydb_catalog::{
-  Catalog, ColumnMeta, Error as CatalogError, FIRST_USER_OID, ReplicaIdentity, TableMeta, db_key,
-  schema_key,
+  Catalog, ColumnMeta, Error as CatalogError, FIRST_USER_OID, ReplicaIdentity, TableMeta,
+  advisory_owner_raw, db_key, schema_key,
 };
 use anydb_ddl::{
   DdlCall, Error as DdlError, GcAdvance, GcDrain, GcQueue, GcRoute, GcRun, GcTask, table_range,
@@ -181,6 +181,7 @@ pub fn table_meta(org: u64, table_id: u64, phys: i64, scope: Option<u64>) -> Tab
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
+    replica_identity_index_id: None,
     relallfrozen: 0,
     table_version: 1,
     identity_col: None,
@@ -196,6 +197,12 @@ pub fn table_meta(org: u64, table_id: u64, phys: i64, scope: Option<u64>) -> Tab
     force_rls: false,
     owner: RoleId::new(1),
   }
+}
+
+/// Node-owned durable lock owner encoded for table-lock liveness checks.
+pub fn node_lock_owner(node_id: u64) -> TestResult<LeaseOwnerId> {
+  let node_id = NodeId::new(node_id).ok_or("invalid node id")?;
+  Ok(advisory_owner_raw(node_id, 0))
 }
 
 /// One row with an `alpha` name.

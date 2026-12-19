@@ -40,6 +40,7 @@ fn table_meta(
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
+    replica_identity_index_id: None,
     relallfrozen: 0,
     table_version: table,
     identity_col: Some(ColId::new(1)),

@@ -352,6 +352,7 @@ fn table_meta(org_id: OrgId, db_id: DatabaseId, table_id: u64, name: &str) -> Ta
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
+    replica_identity_index_id: None,
     relallfrozen: 0,
     table_version: 1,
     identity_col: Some(ColId::new(1)),

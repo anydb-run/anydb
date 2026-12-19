@@ -2,14 +2,16 @@
 
 use core::num::NonZeroU32;
 
-use anydb_base::{ColId, DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy};
+use anydb_base::{
+  ColId, DatabaseId, IndexId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy,
+};
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, Error, FIRST_USER_OID, OBJ_HEADER_LEN,
   ReplicaIdentity, Result, TableMeta,
 };
 
 /// The one canonical body layout byte.
-const FORMAT: u8 = 2;
+const FORMAT: u8 = 3;
 
 /// Constraint OID chosen so its big-endian bytes occur once in the value.
 const CONSTRAINT_OID: u32 = 0x6A5B_3C1D;
@@ -27,6 +29,7 @@ fn meta() -> TableMeta {
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
+    replica_identity_index_id: None,
     relallfrozen: 0,
     table_version: 7,
     identity_col: None,
@@ -91,5 +94,16 @@ fn constraint_decode_rejects_a_zero_oid() -> Result<()> {
     .expect("constraint OID must be stored");
   raw[offset..offset + needle.len()].fill(0);
   assert!(matches!(TableMeta::decode(&raw), Err(Error::CorruptValue)));
+  Ok(())
+}
+
+#[test]
+fn replica_identity_index_id_round_trips() -> Result<()> {
+  let mut meta = meta();
+  meta.replica_identity = ReplicaIdentity::Index;
+  meta.replica_identity_index_id = Some(IndexId::new(42));
+  let decoded = TableMeta::decode(&meta.encode(0)?)?;
+  assert_eq!(decoded.replica_identity, ReplicaIdentity::Index);
+  assert_eq!(decoded.replica_identity_index_id, Some(IndexId::new(42)));
   Ok(())
 }

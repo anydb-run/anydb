@@ -62,6 +62,13 @@ fn encode_table_body(
   w.u8(u8::from(meta.temporary));
   w.u8(u8::from(meta.unlogged));
   w.u8(meta.replica_identity as u8);
+  match meta.replica_identity_index_id {
+    Some(index_id) => {
+      w.u8(1);
+      w.u64(index_id.get());
+    }
+    None => w.u8(0),
+  }
   w.i64(meta.relallfrozen);
   match meta.identity_col {
     Some(col_id) => {
@@ -342,6 +349,11 @@ fn decode_table_meta_inner(raw: &[u8]) -> Result<(ObjHeader, TableMeta, TableExt
   let temporary = read_bool(&mut r)?;
   let unlogged = read_bool(&mut r)?;
   let replica_identity = ReplicaIdentity::from_repr(r.u8()?).ok_or(Error::CorruptValue)?;
+  let replica_identity_index_id = match r.u8()? {
+    0 => None,
+    1 => Some(IndexId::new(r.u64()?)),
+    _ => return Err(Error::CorruptValue),
+  };
   let relallfrozen = r.i64()?;
   let identity_col = match r.u8()? {
     0 => None,
@@ -395,6 +407,7 @@ fn decode_table_meta_inner(raw: &[u8]) -> Result<(ObjHeader, TableMeta, TableExt
     temporary,
     unlogged,
     replica_identity,
+    replica_identity_index_id,
     relallfrozen,
     table_version: header.table_version,
     identity_col,

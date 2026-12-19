@@ -10,7 +10,7 @@ use anydb_catalog::{
 };
 
 /// The one canonical body layout byte.
-const FORMAT: u8 = 2;
+const FORMAT: u8 = 3;
 
 type TestResult = Result<()>;
 
@@ -27,6 +27,7 @@ fn table_meta() -> TableMeta {
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
+    replica_identity_index_id: None,
     relallfrozen: 0,
     table_version: 4,
     identity_col: Some(ColId::new(1)),

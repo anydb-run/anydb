@@ -35,6 +35,7 @@ fn table_meta(table_id: TableId, version: u64) -> TableMeta {
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
+    replica_identity_index_id: None,
     relallfrozen: 0,
     table_version: version,
     identity_col: None,
