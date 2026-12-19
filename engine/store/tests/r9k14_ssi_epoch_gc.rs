@@ -11,7 +11,7 @@ use hio::MockRuntime;
 
 mod support;
 
-use support::{TestResult, begin, table_meta};
+use support::{TestResult, begin, gc_ssi_epoch_all, table_meta};
 
 const PHYS_TABLE: i64 = 1024;
 const BATCH_ROWS: i64 = 600;
@@ -84,8 +84,7 @@ fn r9k14_historical_epoch_keys_reclaimed_in_batches_after_watermark() -> TestRes
     let gc = begin(&cluster, SqlTxnCfg::new()).await?;
     // The watermark predates every write, so nothing is historical yet.
     assert_eq!(
-      gc.gc_ssi_epoch(PHYS_TABLE, None, Some(early_watermark))
-        .await?,
+      gc_ssi_epoch_all(&gc, PHYS_TABLE, None, Some(early_watermark)).await?,
       0
     );
     for key in &key_li {
@@ -99,7 +98,7 @@ fn r9k14_historical_epoch_keys_reclaimed_in_batches_after_watermark() -> TestRes
     let safe_ts = cluster.tso_one();
     let prewrites_before = cluster.prewrite_call_cnt();
     assert_eq!(
-      gc.gc_ssi_epoch(PHYS_TABLE, None, Some(safe_ts)).await?,
+      gc_ssi_epoch_all(&gc, PHYS_TABLE, None, Some(safe_ts)).await?,
       BATCH_ROWS as usize
     );
     assert!(
@@ -147,8 +146,7 @@ fn r9k14_in_flight_conflicts_survive_epoch_gc() -> TestResult {
       let gc = begin(&cluster, SqlTxnCfg::new()).await?;
       // Reclaim historical epochs while the reader is still in flight.
       assert!(
-        gc.gc_ssi_epoch(PHYS_TABLE, None, Some(reader.start_ts()))
-          .await?
+        gc_ssi_epoch_all(&gc, PHYS_TABLE, None, Some(reader.start_ts())).await?
           >= 2
       );
       assert!(raw_get(&client, &old_key).await?.is_none());
@@ -210,8 +208,7 @@ fn r9k14_keys_newer_than_active_watermark_are_kept_and_still_conflict() -> TestR
     let new_key = ssi_write_key(PHYS_TABLE, None, &store.row_key(&Handle::Int(6)));
     let gc = begin(&cluster, SqlTxnCfg::new()).await?;
     assert_eq!(
-      gc.gc_ssi_epoch(PHYS_TABLE, None, Some(reader.start_ts()))
-        .await?,
+      gc_ssi_epoch_all(&gc, PHYS_TABLE, None, Some(reader.start_ts())).await?,
       1
     );
     assert!(raw_get(&client, &old_key).await?.is_none());
@@ -255,8 +252,7 @@ fn r10k12_gc_historical_epoch_does_not_abort_serializable_reader() -> TestResult
       let old_key = ssi_write_key(PHYS_TABLE, None, &store.row_key(&Handle::Int(5)));
       let gc = begin(&cluster, SqlTxnCfg::new()).await?;
       assert!(
-        gc.gc_ssi_epoch(PHYS_TABLE, None, Some(reader.start_ts()))
-          .await?
+        gc_ssi_epoch_all(&gc, PHYS_TABLE, None, Some(reader.start_ts())).await?
           >= 1,
         "historical epoch key must be reclaimed"
       );
@@ -301,8 +297,7 @@ fn r10k12_gc_still_detects_concurrent_predicate_write() -> TestResult {
         let old_key = ssi_write_key(PHYS_TABLE, None, &store.row_key(&Handle::Int(5)));
         let gc = begin(&cluster, SqlTxnCfg::new()).await?;
         assert!(
-          gc.gc_ssi_epoch(PHYS_TABLE, None, Some(reader.start_ts()))
-            .await?
+          gc_ssi_epoch_all(&gc, PHYS_TABLE, None, Some(reader.start_ts())).await?
             >= 1
         );
         assert!(raw_get(&client, &old_key).await?.is_none());

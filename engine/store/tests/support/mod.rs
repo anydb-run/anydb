@@ -6,6 +6,7 @@ use anydb_base::{
   ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
+use anydb_kv::KvClient;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_store::{SqlTxn, SqlTxnCfg};
 
@@ -59,4 +60,27 @@ pub async fn begin(
 ) -> Result<SqlTxn<MockTiKvClient>, Box<dyn error::Error>> {
   let codec = cluster.codec("anydb")?;
   Ok(SqlTxn::begin(MockTiKvClient::new(cluster.clone(), codec), cfg).await?)
+}
+
+/// Drives the paged epoch reclamation entry until one table or scope is
+/// exhausted.
+pub async fn gc_ssi_epoch_all<B: KvClient>(
+  txn: &SqlTxn<B>,
+  phys_table_id: i64,
+  scope_id: Option<ScopeId>,
+  safe_watermark_ts: Option<u64>,
+) -> Result<usize, Box<dyn error::Error>> {
+  let mut deleted = 0_usize;
+  let mut cursor = Vec::new();
+  loop {
+    let (page_deleted, next) = txn
+      .gc_ssi_epoch_page(phys_table_id, scope_id, safe_watermark_ts, &cursor)
+      .await?;
+    deleted += page_deleted;
+    let Some(next) = next else {
+      break;
+    };
+    cursor = next;
+  }
+  Ok(deleted)
 }

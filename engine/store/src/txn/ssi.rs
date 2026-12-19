@@ -494,45 +494,6 @@ impl<B: KvClient> SqlTxn<B> {
     Ok(())
   }
 
-  /// Reclaims historical `_s` predicate-epoch keys of one table or scope in
-  /// batches below the serializable safety watermark.
-  ///
-  /// `safe_watermark_ts` is the fixed deletion bound a GC round proved before
-  /// it started scanning node leases; `None` means no proof was obtained and
-  /// nothing is deleted. An epoch key is historical only when its value at that
-  /// watermark equals its latest committed value: its last update committed
-  /// before every active serializable snapshot, so removing it can never hide
-  /// a later write from an in-flight transaction. Keys created or changed
-  /// after the watermark stay intact. Returns the number of deleted epoch keys.
-  pub async fn gc_ssi_epoch(
-    &self,
-    phys_table_id: i64,
-    scope_id: Option<ScopeId>,
-    safe_watermark_ts: Option<u64>,
-  ) -> Result<usize> {
-    let (begin, end) = match scope_id {
-      Some(scope) => ssi_scope_range(phys_table_id, Some(scope)).to_kv_bounds(),
-      None => ssi_table_range(phys_table_id).to_kv_bounds(),
-    };
-    let mut cursor = begin;
-    let mut deleted = 0_usize;
-    loop {
-      let (page_deleted, next) = self
-        .gc_ssi_epoch_page_at(
-          &end,
-          cursor,
-          safe_watermark_ts,
-        )
-        .await?;
-      deleted += page_deleted;
-      let Some(next) = next else {
-        break;
-      };
-      cursor = next;
-    }
-    Ok(deleted)
-  }
-
   /// Reclaims at most one page of historical epoch keys and returns the
   /// deleted count with the cursor of the next page, or `None` at range end.
   ///

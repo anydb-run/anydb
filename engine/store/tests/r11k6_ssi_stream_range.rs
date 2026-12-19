@@ -27,7 +27,7 @@ use hio::{Either, MockRuntime};
 
 mod support;
 
-use support::{TestResult, begin, table_meta};
+use support::{TestResult, begin, gc_ssi_epoch_all, table_meta};
 
 const PHYS_TABLE: i64 = 1024;
 const EPOCH_BATCH: i64 = 128;
@@ -252,9 +252,8 @@ fn r11k6_old_snapshot_only_reclaimed_epoch_commits() -> TestResult {
       .await?;
 
     let mut gc = begin(&cluster, SqlTxnCfg::new()).await?;
-    let deleted = gc
-      .gc_ssi_epoch(PHYS_TABLE, None, Some(reader.start_ts()))
-      .await?;
+    let deleted =
+      gc_ssi_epoch_all(&gc, PHYS_TABLE, None, Some(reader.start_ts())).await?;
     assert!(deleted >= 2, "historical epoch keys must be reclaimed");
     gc.rollback().await?;
 

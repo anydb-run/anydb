@@ -26,7 +26,7 @@ use hio::MockRuntime;
 
 mod support;
 
-use support::{TestResult, begin, table_meta};
+use support::{TestResult, begin, gc_ssi_epoch_all, table_meta};
 
 const PHYS_TABLE: i64 = 1024;
 
@@ -354,7 +354,7 @@ fn conflicting_batch_retry_uses_fresh_txn_and_preserves_concurrent_update() -> T
 
     let gc = SqlTxn::begin(inject, SqlTxnCfg::new()).await?;
     assert_eq!(
-      gc.gc_ssi_epoch(PHYS_TABLE, None, Some(safe_ts)).await?,
+      gc_ssi_epoch_all(&gc, PHYS_TABLE, None, Some(safe_ts)).await?,
       3
     );
 
@@ -412,7 +412,7 @@ fn conflict_free_batch_deletes_in_one_commit() -> TestResult {
     let gc = SqlTxn::begin(inject, SqlTxnCfg::new()).await?;
     let prewrites_before = cluster.prewrite_call_cnt();
     assert_eq!(
-      gc.gc_ssi_epoch(PHYS_TABLE, None, Some(safe_ts)).await?,
+      gc_ssi_epoch_all(&gc, PHYS_TABLE, None, Some(safe_ts)).await?,
       5
     );
     assert_eq!(cluster.prewrite_call_cnt(), prewrites_before + 1);
