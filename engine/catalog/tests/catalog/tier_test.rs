@@ -82,7 +82,7 @@ fn coordination_bookkeeping_is_system_but_not_metadata() {
 fn table_meta_canonical_format_round_trips_tier_policy() -> Result<(), Box<dyn Error>> {
   let meta = table_meta(COLD);
   let raw = meta.encode(11)?;
-  assert_eq!(raw[OBJ_HEADER_LEN], 2);
+  assert_eq!(raw[OBJ_HEADER_LEN], 3);
   assert_eq!(TableMeta::decode(&raw)?, meta);
 
   let mut with_attr = meta.clone();
@@ -192,7 +192,7 @@ fn assert_format_rejected<T>(
   format_offset: usize,
   decode: impl Fn(&[u8]) -> CatalogResult<T>,
 ) {
-  for version in [1_u8, 3_u8] {
+  for version in [1_u8, 2_u8, 4_u8] {
     let mut bad = raw.to_vec();
     bad[format_offset] = version;
     assert!(
