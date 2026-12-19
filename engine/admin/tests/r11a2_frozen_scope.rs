@@ -10,6 +10,8 @@ use anydb_kv::KeyspaceCodec;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use hio::MockRuntime;
 
+type KeyValuePair = (Vec<u8>, Vec<u8>);
+
 fn budget() -> TimeoutBudget {
   TimeoutBudget::empty()
 }
@@ -41,7 +43,7 @@ fn tenant_identity(org_id: u64) -> AdminIdentity {
 fn seed_row_li(
   cluster: &MockCluster,
   codec: &KeyspaceCodec,
-  pair_li: Vec<(Vec<u8>, Vec<u8>)>,
+  pair_li: Vec<KeyValuePair>,
 ) {
   let write_li = pair_li
     .into_iter()

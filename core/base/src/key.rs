@@ -2,6 +2,9 @@
 
 use core::cmp::Ordering;
 
+/// Inclusive start and exclusive end keys of one KV scan.
+pub type KvScanBounds = (Vec<u8>, Vec<u8>);
+
 /// One endpoint of a [`KeyRange`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum KeyBound {
@@ -104,7 +107,7 @@ impl KeyRange {
   ///
   /// Callers that accept arbitrary ranges must prefer [`Self::try_to_kv_bounds`],
   /// because an empty range would otherwise collapse into an unbounded scan.
-  pub fn to_kv_bounds(&self) -> (Vec<u8>, Vec<u8>) {
+  pub fn to_kv_bounds(&self) -> KvScanBounds {
     let begin = match &self.begin {
       KeyBound::Included(key) => key.clone(),
       KeyBound::Excluded(key) => next_key(key),
@@ -122,7 +125,7 @@ impl KeyRange {
   ///
   /// Returns `None` when the range contains no key, so callers short-circuit
   /// instead of turning an empty bound into a full-keyspace scan.
-  pub fn try_to_kv_bounds(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+  pub fn try_to_kv_bounds(&self) -> Option<KvScanBounds> {
     if self.is_empty() {
       return None;
     }

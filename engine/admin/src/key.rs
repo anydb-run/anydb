@@ -150,8 +150,11 @@ pub fn group_user_all_prefix() -> Vec<u8> {
   table_prefix_with(SYS_ADMIN_GROUP_USER, 0)
 }
 
+/// Decoded `(org, user, group)` primary key fields.
+pub type GroupUserKey = (u64, u64, u32);
+
 #[inline]
-pub fn parse_group_user_key(key: &[u8]) -> Option<(u64, u64, u32)> {
+pub fn parse_group_user_key(key: &[u8]) -> Option<GroupUserKey> {
   if key.len() != PREFIX_LEN + 20 {
     return None;
   }

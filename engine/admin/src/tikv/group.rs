@@ -15,7 +15,7 @@ use crate::{
   key::{
     SYS_ADMIN_GROUP_USER, group_key, group_org_all_prefix, group_org_key, group_org_prefix,
     group_prefix, group_user_all_prefix, group_user_key, group_user_org_prefix,
-    group_user_prefix, org_weight_key, parse_group_key, parse_group_org_key,
+    GroupUserKey, group_user_prefix, org_weight_key, parse_group_key, parse_group_org_key,
     parse_group_user_key, prefix_range, scan_range_from,
   },
   model::{AdminIdentity, CpuGroup, OrgCpuGroup, Page, UserCpuGroup},
@@ -59,7 +59,7 @@ fn parse_group_user_reverse_key(key: &[u8]) -> Option<(u64, u32, u64)> {
   ))
 }
 
-fn parse_primary_group_user_key(key: &[u8]) -> Result<Option<(u64, u64, u32)>> {
+fn parse_primary_group_user_key(key: &[u8]) -> Result<Option<GroupUserKey>> {
   match parse_group_user_key(key) {
     Some(row) => Ok(Some(row)),
     None if parse_group_user_reverse_key(key).is_some() => Ok(None),
