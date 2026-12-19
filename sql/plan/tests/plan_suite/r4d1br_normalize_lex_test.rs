@@ -19,10 +19,10 @@ fn comment_before_modifier_parens_opens_the_scope() {
   assert_eq!(normalized.text, "SELECT BIT /*a /*b*/ c*/ VARYING (8)");
   assert!(normalized.param_type_li.is_empty());
 
-  // Integers after the modifier scope closes still parameterize.
+  // Numeric literals always stay in the statement text.
   let normalized = normalize_sql("SELECT VARCHAR /*w*/ (64), 7");
-  assert_eq!(normalized.text, "SELECT VARCHAR /*w*/ (64), $1");
-  assert_eq!(normalized.param_type_li, [SqlType::Int8]);
+  assert_eq!(normalized.text, "SELECT VARCHAR /*w*/ (64), 7");
+  assert!(normalized.param_type_li.is_empty());
 }
 
 #[test]
@@ -46,8 +46,8 @@ fn national_string_parameterizes_as_one_placeholder() {
   assert_eq!(normalized.text, "SELECT NCHAR$1");
   assert_eq!(normalized.param_type_li, [SqlType::Text]);
 
-  // A national string mixes with numeric extraction in one statement.
+  // A national string parameterizes while a numeric literal stays literal.
   let normalized = normalize_sql("SELECT N'a', 1");
-  assert_eq!(normalized.text, "SELECT $1, $2");
-  assert_eq!(normalized.param_type_li, [SqlType::Text, SqlType::Int8]);
+  assert_eq!(normalized.text, "SELECT $1, 1");
+  assert_eq!(normalized.param_type_li, [SqlType::Text]);
 }

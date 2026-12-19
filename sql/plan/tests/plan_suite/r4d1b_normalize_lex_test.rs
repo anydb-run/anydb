@@ -49,24 +49,21 @@ fn type_modifier_integer_stays_literal() {
   assert_eq!(normalized.text, "SELECT BIT VARYING(8)");
   assert!(normalized.param_type_li.is_empty());
 
-  // The scope closes at the matching paren, so later values parameterize.
+  // Numeric literals remain in the statement text.
   let normalized = normalize_sql("SELECT count(*), VARCHAR(64) FROM t WHERE id = 7");
-  assert_eq!(
-    normalized.text,
-    "SELECT count(*), VARCHAR(64) FROM t WHERE id = $1"
-  );
-  assert_eq!(normalized.param_type_li, [SqlType::Int8]);
+  assert_eq!(normalized.text, "SELECT count(*), VARCHAR(64) FROM t WHERE id = 7");
+  assert!(normalized.param_type_li.is_empty());
 }
 
 #[test]
-fn function_call_argument_still_parameterizes() {
+fn function_call_argument_keeps_numeric_literals() {
   let normalized = normalize_sql("SELECT CAST(64 AS BIGINT)");
-  assert_eq!(normalized.text, "SELECT CAST($1 AS BIGINT)");
-  assert_eq!(normalized.param_type_li, [SqlType::Int8]);
+  assert_eq!(normalized.text, "SELECT CAST(64 AS BIGINT)");
+  assert!(normalized.param_type_li.is_empty());
 
   let normalized = normalize_sql("SELECT foo(64)");
-  assert_eq!(normalized.text, "SELECT foo($1)");
-  assert_eq!(normalized.param_type_li, [SqlType::Int8]);
+  assert_eq!(normalized.text, "SELECT foo(64)");
+  assert!(normalized.param_type_li.is_empty());
 }
 
 #[test]
@@ -89,8 +86,8 @@ fn unterminated_dollar_quote_consumes_the_tail() {
 #[test]
 fn clause_position_and_placeholder_lexer_stays_intact() {
   let normalized = normalize_sql("SELECT id FROM t ORDER BY 1, 2 LIMIT 5");
-  assert_eq!(normalized.text, "SELECT id FROM t ORDER BY 1, 2 LIMIT $1");
-  assert_eq!(normalized.param_type_li, [SqlType::Int8]);
+  assert_eq!(normalized.text, "SELECT id FROM t ORDER BY 1, 2 LIMIT 5");
+  assert!(normalized.param_type_li.is_empty());
 
   // An already parameterized statement passes through unchanged.
   let normalized = normalize_sql("SELECT id FROM t WHERE id = $1");

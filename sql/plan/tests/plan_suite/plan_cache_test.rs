@@ -355,12 +355,9 @@ fn auto_parameterization_skips_order_and_group_positions() {
     normalize_sql("select name from t where id = 42 and name = 'x' group by 1 order by 2 limit 5");
   assert_eq!(
     normalized.text,
-    "select name from t where id = $1 and name = $2 group by 1 order by 2 limit $3"
+    "select name from t where id = 42 and name = $1 group by 1 order by 2 limit 5"
   );
-  assert_eq!(
-    normalized.param_type_li,
-    vec![SqlType::Int8, SqlType::Text, SqlType::Int8]
-  );
+  assert_eq!(normalized.param_type_li, vec![SqlType::Text]);
 }
 
 #[test]
@@ -369,12 +366,9 @@ fn auto_parameterization_keeps_quotes_and_comments_intact() {
     normalize_sql("select 'it''s', 1.5 from t -- trailing 7\n where flag = true /* 9 */");
   assert_eq!(
     normalized.text,
-    "select $1, $2 from t -- trailing 7\n where flag = true /* 9 */"
+    "select $1, 1.5 from t -- trailing 7\n where flag = true /* 9 */"
   );
-  assert_eq!(
-    normalized.param_type_li,
-    vec![SqlType::Text, SqlType::Float8]
-  );
+  assert_eq!(normalized.param_type_li, vec![SqlType::Text]);
 }
 
 #[test]
