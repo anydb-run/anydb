@@ -17,7 +17,6 @@ use anydb_base::{
 use anydb_catalog::is_cas_conflict;
 use anydb_kv::{MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
-use anydb_tuple::ID_LEN;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use super::{MAX_CAS_ROUND, REQUEST_SOURCE, TiKvOrgStore};
@@ -453,17 +452,13 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
     };
     let next = has_more.then_some(last_org);
     let mut binding_map: HashMap<OrgId, (u64, u64)> = HashMap::with_capacity(meta_li.len());
-    let binding_all = {
-      let mut all = org_binding_org_prefix(OrgId::new(0));
-      all.truncate(all.len().saturating_sub(ID_LEN));
-      all
-    };
-    let bind_end = PrefixRange::new(&binding_all)
-      .end()
-      .map(<[u8]>::to_vec)
-      .unwrap_or_default();
     let bind_begin = org_binding_org_prefix(meta_li[0].org_id);
-    if bind_begin < bind_end {
+    let bind_end = PrefixRange::new(&org_binding_org_prefix(last_org))
+      .end()
+      .map(<[u8]>::to_vec);
+    if let Some(bind_end) = bind_end
+      && bind_begin < bind_end
+    {
       let bind_pair_li = self
         .backend
         .scan(ScanReq {

@@ -1,5 +1,7 @@
 //! Organization, database and user directory operations on TiKV.
 
+use core::slice::from_ref;
+
 use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, TimeoutBudget, UserId};
 use anydb_kv::KvClient;
 use anydb_org::{
@@ -335,7 +337,7 @@ impl<B: KvClient + Clone + 'static> OrgAdminSpi for TiKvAdminPlane<B> {
     };
     let default_user = self
       .org
-      .default_user_li(core::slice::from_ref(&entry), budget)
+      .default_user_li(from_ref(&entry), budget)
       .await?
       .into_iter()
       .next()
