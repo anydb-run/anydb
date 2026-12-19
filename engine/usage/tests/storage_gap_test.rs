@@ -5,10 +5,12 @@ mod clock_client;
 
 use anydb_base::{DatabaseId, EngineKind, OrgId, TimeoutBudget, UserId};
 use anydb_kv_mock::MockCluster;
+use anydb_tuple::{KeyBuf, PREFIX_LEN, push_record_prefix};
 use anydb_usage::{
-  Error, HOUR_MS, OperatorId, Progress, Result, SYS_USAGE_STORAGE_GAP, StorageGap, StorageGapKind,
-  StorageObject, StoragePeriod, StorageState, StorageTransition, StorageUsage, TiKvUsageStore,
-  UsageOwner, UsageStore, UsageTarget, channel_pair, table_range,
+  Error, HOUR_MS, OperatorId, Progress, Result, SYS_USAGE_STORAGE_GAP, SYS_USAGE_STORAGE_HOURLY,
+  StorageGap, StorageGapKind, StorageObject, StoragePeriod, StorageState, StorageTransition,
+  StorageUsage, TiKvUsageStore, UsageOwner, UsageRow, UsageStore, UsageTarget, channel_pair,
+  table_range,
 };
 use clock_client::{ClockClient, clock_hour};
 use hio::MockRuntime;
@@ -48,6 +50,25 @@ fn create(owner: UsageOwner, at_ms: u64, byte: u64) -> StorageTransition {
     at_ms,
     before: None,
     after: Some(StorageObject { owner, byte }),
+  }
+}
+
+fn storage_row(owner: UsageOwner, hour: u64, net: i128) -> UsageRow {
+  let mut key = KeyBuf::with_capacity(PREFIX_LEN + 4 * 8 + 1);
+  push_record_prefix(&mut key, SYS_USAGE_STORAGE_HOURLY);
+  key.extend_from_slice(&owner.org_id.get().to_be_bytes());
+  key.push(owner.engine as u8);
+  key.extend_from_slice(&owner.db_id.get().to_be_bytes());
+  key.extend_from_slice(&owner.user_id.map_or(0, UserId::get).to_be_bytes());
+  key.extend_from_slice(&hour.to_be_bytes());
+  let weighted = net * i128::from(HOUR_MS);
+  let mut value = [0_u8; 32];
+  value[..16].copy_from_slice(&net.to_be_bytes());
+  value[16..].copy_from_slice(&weighted.to_be_bytes());
+  UsageRow {
+    target: UsageTarget::Engine(owner.engine),
+    key,
+    value: KeyBuf::from_slice(&value),
   }
 }
 
@@ -252,10 +273,6 @@ fn repair_follows_confirmed_progress_and_replay_does_not_double_bill() -> Result
       .flush_metered(&store, budget, &abort, |_| {})
       .await?;
     // The rejected change paused trusted progress at hour zero.
-    assert!(matches!(
-      store.repair_storage_gap(owner, 0, 1, budget, &abort).await,
-      Err(Error::InvalidUsage)
-    ));
     let source_li = store
       .source_progress(EngineKind::Pg, budget, &abort)
       .await?;
@@ -269,6 +286,9 @@ fn repair_follows_confirmed_progress_and_replay_does_not_double_bill() -> Result
         &abort,
       )
       .await?;
+    // Recovery clears the gap only when the missing hour is supplemented.
+    let mut evidence_rows = gap_rows.clone();
+    evidence_rows.push(storage_row(owner, 0, 1_024));
     let report = store
       .recover_gap(
         &anydb_usage::GapRecovery {
@@ -279,7 +299,7 @@ fn repair_follows_confirmed_progress_and_replay_does_not_double_bill() -> Result
             boot_epoch: source.boot_epoch,
             seq: source.seq,
             end_hour: 1,
-            row_li: gap_rows.clone(),
+            row_li: evidence_rows.clone(),
           },
         },
         budget,
@@ -287,6 +307,7 @@ fn repair_follows_confirmed_progress_and_replay_does_not_double_bill() -> Result
       )
       .await?;
     assert_eq!(report.after, Progress::Closed(1));
+    assert_eq!(report.audit.operator, 7);
     // Replaying the same gap evidence is idempotent and does not double it.
     let replay = store
       .recover_gap(
@@ -298,7 +319,7 @@ fn repair_follows_confirmed_progress_and_replay_does_not_double_bill() -> Result
             boot_epoch: source.boot_epoch,
             seq: source.seq,
             end_hour: 1,
-            row_li: gap_rows,
+            row_li: evidence_rows,
           },
         },
         budget,
@@ -307,18 +328,6 @@ fn repair_follows_confirmed_progress_and_replay_does_not_double_bill() -> Result
       .await?;
     assert!(replay.already_confirmed);
     assert_eq!(replay.after, Progress::Closed(1));
-    assert_eq!(
-      store
-        .storage_gap_li(owner, 0, 1, budget, &abort)
-        .await?
-        .len(),
-      1
-    );
-
-    // Confirmed progress now authorizes clearing the explicit gap evidence.
-    store
-      .repair_storage_gap(owner, 0, 1, budget, &abort)
-      .await?;
     assert!(
       store
         .storage_gap_li(owner, 0, 1, budget, &abort)
@@ -327,7 +336,13 @@ fn repair_follows_confirmed_progress_and_replay_does_not_double_bill() -> Result
     );
     let repaired = store.storage_report(owner, 0, 1, budget, &abort).await?;
     assert_eq!(repaired.state(1), StorageState::Confirmed);
-    assert_eq!(repaired.usage, StorageUsage::default());
+    assert_eq!(
+      repaired.usage,
+      StorageUsage {
+        closing_byte: 1_024,
+        byte_ms: u128::from(1_024_u64) * u128::from(HOUR_MS),
+      }
+    );
 
     let prewrite = cluster.prewrite_call_cnt();
     let commit = cluster.commit_call_cnt();

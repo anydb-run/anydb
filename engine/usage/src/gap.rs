@@ -303,6 +303,8 @@ struct Prepared<'a> {
   chunks: Vec<Vec<&'a UsageRow>>,
   chunk_cnt: u32,
   hash: [u8; 32],
+  /// Holder-hour tails of storage hourly rows that supplement gap evidence.
+  resolved_tail: HashSet<Vec<u8>>,
 }
 
 impl<'a> Prepared<'a> {
@@ -313,11 +315,18 @@ impl<'a> Prepared<'a> {
       return Err(Error::InvalidUsage);
     }
     let hash = evidence_hash(evidence, &chunks);
+    let mut resolved_tail = HashSet::with_capacity(evidence.row_li.len());
+    for row in &evidence.row_li {
+      if record_table_id(&row.key) == Some(SYS_USAGE_STORAGE_HOURLY) {
+        resolved_tail.insert(storage::StorageGap::key_tail(&row.key)?.to_vec());
+      }
+    }
     Ok(Self {
       evidence,
       chunks,
       chunk_cnt: u32::try_from(chunk_cnt).map_err(|_| Error::InvalidUsage)?,
       hash,
+      resolved_tail,
     })
   }
 }
@@ -407,6 +416,7 @@ struct RecoveryTx<'a, B: KvClient> {
   guard: StateGuard,
   chunk_cnt: u32,
   hash: [u8; 32],
+  resolved_tail: HashSet<Vec<u8>>,
   operator: u64,
   budget: TimeoutBudget,
   abort: &'a AbortToken,
@@ -462,15 +472,30 @@ impl<B: KvClient> RecoveryTx<'_, B> {
       }
       let mut state = remote;
       let mut mutation_li = Vec::with_capacity(chunk.len() + 1);
-      if !done {
-        for (row_idx, row) in chunk.iter().enumerate() {
-          let existing = value_li
-            .get(row_idx + 1)
-            .ok_or(Error::CorruptValue)?
-            .as_deref();
-          if let Some(merged) = merged_row(self.target, row, existing, state.progress)? {
-            mutation_li.push(MutationEntry::put(row.key.as_slice(), &merged));
+      for (row_idx, row) in chunk.iter().enumerate() {
+        let existing = value_li
+          .get(row_idx + 1)
+          .ok_or(Error::CorruptValue)?
+          .as_deref();
+        let clear_gap = record_table_id(&row.key) == Some(SYS_USAGE_STORAGE_GAP)
+          && self
+            .resolved_tail
+            .contains(storage::StorageGap::key_tail(&row.key)?);
+        // A done chunk only accepts newly supplemented rows when binding
+        // captured evidence, never a replay of already committed deltas.
+        if done && !clear_gap && !(need_bind && existing.is_none()) {
+          continue;
+        }
+        if clear_gap {
+          if let Some(cleared) = storage::StorageGap::clear_evidence(row, existing)? {
+            if cleared.is_empty() {
+              mutation_li.push(MutationEntry::delete(row.key.as_slice()));
+            } else {
+              mutation_li.push(MutationEntry::put(row.key.as_slice(), &cleared));
+            }
           }
+        } else if let Some(merged) = merged_row(self.target, row, existing, state.progress)? {
+          mutation_li.push(MutationEntry::put(row.key.as_slice(), &merged));
         }
       }
       let batch = match state.interrupted.as_mut() {
@@ -651,6 +676,7 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
       chunks,
       chunk_cnt,
       hash,
+      resolved_tail,
     } = Prepared::new(&recovery.evidence, {
       let now_ms = self.physical_now_ms(budget, abort).await?;
       now_ms / HOUR_MS
@@ -690,6 +716,7 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
       guard,
       chunk_cnt,
       hash,
+      resolved_tail,
       operator,
       budget,
       abort,

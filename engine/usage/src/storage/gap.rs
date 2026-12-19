@@ -2,7 +2,7 @@
 
 use anydb_base::{KeyBound, KeyRange, TimeoutBudget};
 use anydb_kv::KvClient;
-use anydb_tuple::KeyBuf;
+use anydb_tuple::{KeyBuf, PREFIX_LEN};
 use hio_sync::AbortToken;
 
 use super::{Balance, Change, StorageUsage, row_hour};
@@ -10,8 +10,7 @@ use crate::{
   Error, HOUR_MS, Result, TiKvUsageStore, UsageOwner, UsageRow, UsageTarget,
   cancel::{cold_fut, race},
   key::{SYS_USAGE_STORAGE_GAP, SYS_USAGE_STORAGE_HOURLY},
-  owner::validate_row,
-  store::UsageStore,
+  owner::{TAIL_LEN, validate_row},
   tikv::Snapshot,
 };
 
@@ -39,6 +38,37 @@ pub struct StorageGap {
   pub begin_hour: u64,
   pub end_hour: u64,
   pub kind: StorageGapKind,
+}
+
+impl StorageGap {
+  /// Tail shared by one holder's hourly ledger and gap keys.
+  pub(crate) fn key_tail(key: &[u8]) -> Result<&[u8]> {
+    if key.len() != PREFIX_LEN + TAIL_LEN {
+      return Err(Error::CorruptValue);
+    }
+    Ok(&key[PREFIX_LEN..])
+  }
+
+  /// Clears gap bits proven supplemented by a matching hourly ledger row.
+  /// Returns `None` when nothing changes, an empty key to delete the row, or
+  /// the remaining bits to keep.
+  pub(crate) fn clear_evidence(row: &UsageRow, existing: Option<&[u8]>) -> Result<Option<KeyBuf>> {
+    validate_row(row, SYS_USAGE_STORAGE_GAP)?;
+    let clear = decode_gap(&row.value)?;
+    let Some(existing) = existing else {
+      return Ok(None);
+    };
+    let current = decode_gap(existing)?;
+    let remaining = current & !clear;
+    if remaining == current {
+      return Ok(None);
+    }
+    Ok(Some(if remaining == 0 {
+      KeyBuf::new()
+    } else {
+      KeyBuf::from_slice(&[remaining])
+    }))
+  }
 }
 
 /// Whole-period completeness of one storage reading.
@@ -237,34 +267,6 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
     .await?
   }
 
-  /// Clear explicit gap evidence only through trusted confirmed progress.
-  ///
-  /// # Errors
-  /// Rejects unconfirmed ranges, invalid identities and failed writes.
-  pub async fn repair_storage_gap(
-    &self,
-    owner: UsageOwner,
-    begin_hour: u64,
-    end_hour: u64,
-    budget: TimeoutBudget,
-    abort: &AbortToken,
-  ) -> Result<()> {
-    owner.validate()?;
-    if begin_hour > end_hour || end_hour > u64::MAX / HOUR_MS {
-      return Err(Error::InvalidUsage);
-    }
-    let target = UsageTarget::Engine(owner.engine);
-    let snapshot = cold_fut(|| self.snapshot(target, budget, abort)).await?;
-    let confirmed = snapshot.confirmed_hour_opt().await?.unwrap_or(0);
-    if end_hour > confirmed || begin_hour == end_hour {
-      return Err(Error::InvalidUsage);
-    }
-    let range = KeyRange::with_bound(
-      KeyBound::Included(owner.storage_gap_key(begin_hour).to_vec()),
-      KeyBound::Excluded(owner.storage_gap_key(end_hour).to_vec()),
-    );
-    self.delete_range(target, &range, budget, abort).await
-  }
 }
 
 impl<B: KvClient> Snapshot<'_, B> {
