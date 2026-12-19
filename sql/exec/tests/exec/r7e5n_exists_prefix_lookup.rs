@@ -433,7 +433,9 @@ fn prefix_exists_handles_residual_local_filter_nulls_and_duplicates() -> TestRes
         outer_rows[6].clone(),
       ]
     );
-    assert_eq!(cluster.scan_call_cnt(), 4);
+    // The last outer batch repeats key 100 after earlier batches completed;
+    // residual payloads are no longer cached across batches, so it rescans.
+    assert_eq!(cluster.scan_call_cnt(), 5);
     Ok(())
   })
 }

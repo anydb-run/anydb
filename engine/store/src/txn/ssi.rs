@@ -131,28 +131,45 @@ impl<B: KvClient> SqlTxn<B> {
     Ok(pair_li)
   }
 
-  /// Scans several `[begin, end)` ranges and tracks each effective SSI interval.
-  pub async fn scan_scoped_multi(
+  /// Scans one bounded page from each `[begin, end)` range and tracks every
+  /// effective SSI interval actually consumed by the page.
+  pub async fn scan_scoped_multi_page(
     &mut self,
     target: (i64, Option<ScopeId>),
     range_li: &[anydb_kv::ScanRange],
     limit: u32,
-  ) -> Result<Vec<PairLi>> {
+    byte_max: usize,
+  ) -> Result<Vec<(PairLi, bool)>> {
     let (phys_table_id, scope_id) = target;
-    let pair_li_li = self.scan_untracked_multi(range_li, limit).await?;
+    let page_li = self
+      .scan_untracked_multi_page(range_li, limit, byte_max)
+      .await?;
     if self.isolation.is_serializable() {
-      for ((begin, end), pair_li) in range_li.iter().zip(&pair_li_li) {
+      for ((begin, end), (pair_li, has_more)) in range_li.iter().zip(&page_li) {
         if !end.is_empty() && begin >= end {
           continue;
         }
-        let (eff_begin, eff_end) =
-          effective_scan_bounds(begin, end, limit, false, pair_li);
-        self
-          .track_range_epoch(phys_table_id, scope_id, &eff_begin, &eff_end)
-          .await?;
+        if *has_more {
+          let Some((last_key, _)) = pair_li.last() else {
+            continue;
+          };
+          let next = next_key(last_key);
+          let eff_end = if end.is_empty() || next.as_slice() < end.as_slice() {
+            next
+          } else {
+            end.clone()
+          };
+          self
+            .track_range_epoch(phys_table_id, scope_id, begin, &eff_end)
+            .await?;
+        } else {
+          self
+            .track_range_epoch(phys_table_id, scope_id, begin, end)
+            .await?;
+        }
       }
     }
-    Ok(pair_li_li)
+    Ok(page_li)
   }
 
   /// Registers the predicate epochs a directly invoked scan depends on.

@@ -425,26 +425,56 @@ impl<B: KvClient> SqlTxn<B> {
     self.settle(result)
   }
 
-  /// Scans several ranges at one snapshot without interleaving local writes.
-  pub(super) async fn scan_untracked_multi(
+  /// Scans one bounded page from several ranges at one snapshot.
+  ///
+  /// Each range returns its rows and whether another page may follow. Every
+  /// page is bounded by `limit` rows per range and by `byte_max` key/value
+  /// bytes shared across all ranges. The first row of each non-empty range is
+  /// always kept so an oversized row still makes progress. Local overlays and
+  /// `READ COMMITTED` snapshots keep the sequential merge path.
+  pub(super) async fn scan_untracked_multi_page(
     &mut self,
     range_li: &[ScanRange],
     limit: u32,
-  ) -> Result<Vec<Vec<(Vec<u8>, Vec<u8>)>>> {
+    byte_max: usize,
+  ) -> Result<Vec<(PairLi, bool)>> {
     self.guard()?;
-    if self.isolation.is_read_committed()
+    let pair_li_li = if self.isolation.is_read_committed()
       || self.overlay().is_some_and(|overlay| !overlay.is_empty())
     {
       let mut out_li = Vec::with_capacity(range_li.len());
       for (begin, end) in range_li {
         out_li.push(self.scan_untracked(begin, end, limit, false).await?);
       }
-      return Ok(out_li);
+      out_li
+    } else {
+      let (cap, _) = scan_limit(limit);
+      let txn_limit = u32::try_from(cap).unwrap_or(u32::MAX);
+      let result = self.txn.scan_multi(range_li, txn_limit).await.map_err(Error::from);
+      self.settle(result)?
+    };
+    let range_cnt = range_li.len();
+    let mut remaining = byte_max;
+    let mut out_li = Vec::with_capacity(range_cnt);
+    for (index, (pair_li, (_, end))) in pair_li_li.into_iter().zip(range_li).enumerate() {
+      let left = range_cnt.saturating_sub(index).max(1);
+      let quota = if byte_max == 0 {
+        0
+      } else {
+        remaining.div_ceil(left).max(1)
+      };
+      let (kept, has_more) = trim_page(pair_li, limit, quota, end);
+      if byte_max != 0 {
+        let used = kept.iter().fold(0usize, |sum, (key, raw)| {
+          sum
+            .saturating_add(key.len())
+            .saturating_add(raw.len())
+        });
+        remaining = remaining.saturating_sub(used);
+      }
+      out_li.push((kept, has_more));
     }
-    let (cap, _) = scan_limit(limit);
-    let txn_limit = u32::try_from(cap).unwrap_or(u32::MAX);
-    let result = self.txn.scan_multi(range_li, txn_limit).await.map_err(Error::from);
-    self.settle(result)
+    Ok(out_li)
   }
   async fn scan_retry(
     &mut self,
@@ -920,4 +950,44 @@ impl<B: KvClient> SqlTxn<B> {
       self.settle(result)
     }
   }
+}
+
+/// Trims one fetched range page to the row, byte and range-end bounds.
+///
+/// Returns the kept rows and whether the range may continue past the last kept
+/// key. The first row is always kept so a bounded page still advances.
+fn trim_page(mut pair_li: PairLi, limit: u32, byte_max: usize, end: &[u8]) -> (PairLi, bool) {
+  let fetched = pair_li.len();
+  if fetched == 0 {
+    return (pair_li, false);
+  }
+  let mut keep = 0usize;
+  let mut byte_cnt = 0usize;
+  for (key, raw) in &pair_li {
+    let row_byte = key.len().saturating_add(raw.len());
+    if keep > 0 && byte_max > 0 && byte_cnt.saturating_add(row_byte) > byte_max {
+      break;
+    }
+    byte_cnt = byte_cnt.saturating_add(row_byte);
+    keep += 1;
+  }
+  let byte_stopped = keep < fetched;
+  let last_key = pair_li
+    .get(keep.saturating_sub(1))
+    .map(|(key, _)| key.clone());
+  pair_li.truncate(keep);
+  let limit_cap = usize::try_from(limit).unwrap_or(usize::MAX);
+  let row_stopped = limit_cap > 0 && fetched >= limit_cap;
+  let mut has_more = byte_stopped || row_stopped;
+  if has_more {
+    if let Some(last) = last_key {
+      let next = next_key(&last);
+      if !end.is_empty() && next.as_slice() >= end {
+        has_more = false;
+      }
+    } else {
+      has_more = false;
+    }
+  }
+  (pair_li, has_more)
 }

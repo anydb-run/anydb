@@ -1,12 +1,15 @@
 //! Table reads: point probes, batched probes and scoped scans.
 
-use anydb_base::{ColId, LockStrength, LockWait, OwnedDatum};
+use anydb_base::{ColId, LockStrength, LockWait, OwnedDatum, next_key};
 use anydb_catalog::IndexMeta;
 use anydb_index::Handle;
 use anydb_kv::KvClient;
 
 use super::{ScanBound, TableStore};
-use crate::{error::Result, txn::SqlTxn};
+use crate::{
+  error::{Error, Result},
+  txn::SqlTxn,
+};
 
 impl TableStore {
   /// Reads one row, filling absent columns from their catalog default.
@@ -184,32 +187,44 @@ impl TableStore {
       .await
   }
 
-  /// Scans several handle ranges inside the table scope, preserving range order.
-  pub async fn scan_projected_row_range_li<B: KvClient>(
+  /// Scans one bounded page from each handle range inside the table scope.
+  ///
+  /// Returns `(row_li, next_begin)` aligned with `range_li`. `next_begin` is
+  /// `None` when that range is exhausted, otherwise it is the exclusive start
+  /// key of the next page. Every page is bounded by `limit` rows per range and
+  /// by `byte_max` raw key/value bytes across all ranges.
+  pub async fn scan_projected_row_range_page_li<B: KvClient>(
     &self,
     txn: &mut SqlTxn<B>,
     range_li: &[ScanBound<'_>],
     limit: u32,
+    byte_max: usize,
     projection: &[ColId],
-  ) -> Result<Vec<Vec<Vec<OwnedDatum>>>> {
+  ) -> Result<Vec<(Vec<Vec<OwnedDatum>>, Option<Vec<u8>>)>> {
     let mut span_li = Vec::with_capacity(range_li.len());
     for range in range_li {
       span_li.push(self.row_span(range.0, range.1));
     }
-    let pair_li_li = txn
-      .scan_scoped_multi(
+    let page_li = txn
+      .scan_scoped_multi_page(
         (self.meta.phys_table_id, self.meta.scope_id),
         &span_li,
         limit,
+        byte_max,
       )
       .await?;
     let mut out_li = Vec::with_capacity(span_li.len());
-    for pair_li in pair_li_li {
+    for (pair_li, has_more) in page_li {
       let mut row_li = Vec::with_capacity(pair_li.len());
-      for (_, raw) in pair_li {
+      let mut next_begin = None;
+      for (key, raw) in pair_li {
         row_li.push(self.decode_projected(&raw, projection)?);
+        let handle_key = key
+          .strip_prefix(self.cached_row_prefix.as_slice())
+          .ok_or(Error::CorruptRow("row key prefix mismatch"))?;
+        next_begin = Some(next_key(handle_key));
       }
-      out_li.push(row_li);
+      out_li.push((row_li, if has_more { next_begin } else { None }));
     }
     Ok(out_li)
   }
