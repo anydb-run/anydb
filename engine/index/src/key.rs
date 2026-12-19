@@ -19,9 +19,10 @@ use anydb_base::{Datum, HandleKind, IndexId, KeyRange, ScopeId, SqlType};
 use anydb_catalog::FIRST_USER_PHYS_TABLE_ID;
 use anydb_int::{ExtInt, Int128, Uint128};
 use anydb_tuple::{
-  BYTEA_TAG, INT_HANDLE_LEN, INT_TAG, KeyDatum, MAX_TAG, NON_UNIQUE_INDEX_VALUE, VectorFloat32Ref,
-  datum_len, decode, decode_i64, encode_common_handle_index_value, encode_i64, encode_key,
-  encode_numeric_key_into, encode_scope_datum, encode_value, push_index_prefix, scope_index_range,
+  BYTEA_TAG, INT_HANDLE_LEN, INT_TAG, KeyDatum, MAX_TAG, NON_UNIQUE_INDEX_VALUE, TupleBuf,
+  VectorFloat32Ref, datum_len, decode, decode_i64, encode_common_handle_index_value, encode_i64,
+  encode_key, encode_numeric_key_into, encode_scope_datum, encode_value, push_index_prefix,
+  scope_index_range,
 };
 use smallvec::SmallVec;
 
@@ -44,6 +45,8 @@ pub const LOCAL_INCLUDE_TAG: u8 = 0x02;
 pub const LOCAL_UNIQUE_INCLUDE_TAG: u8 = 0x03;
 /// Width of `tail_len | 125 | 1 | 127 | u16_be(len)`.
 pub const CLUSTERED_VALUE_HEAD_LEN: usize = 6;
+/// Width of the local unique `INCLUDE` value header `tag | common | u16_le(len)`.
+pub(crate) const LOCAL_UNIQUE_INCLUDE_HEAD_LEN: usize = 4;
 /// Longest value TiKV still decodes as the legacy integer/clustered layout.
 pub const MAX_OLD_ENCODED_VALUE_LEN: usize = 9;
 /// Width of one tagged non-unique integer handle key tail.
@@ -89,24 +92,20 @@ impl Handle {
     }
   }
 
-  /// Bytes appended to a non-unique or demoted-unique index key.
-  ///
-  /// TiKV 9 `IndexScanExecutor::decode_int_handle_from_key` requires the
-  /// leading `INT_TAG`; a common handle stays in its memcomparable form.
-  pub fn encode_index_tail(&self) -> Vec<u8> {
+  /// Number of bytes [`Self::write_index_tail`] appends.
+  #[inline]
+  pub fn index_tail_len(&self) -> usize {
     match self {
-      Self::Int(value) => {
-        let mut out = Vec::with_capacity(INDEX_INT_HANDLE_LEN);
-        out.push(INT_TAG);
-        out.extend_from_slice(&encode_i64(*value));
-        out
-      }
-      Self::Common(raw) => raw.clone(),
+      Self::Int(_) => INDEX_INT_HANDLE_LEN,
+      Self::Common(raw) => raw.len(),
     }
   }
 
-  /// Writes the non-unique index key tail into a stack buffer.
-  pub fn write_index_tail(&self, out: &mut IndexKeyBuf) {
+  /// Writes the non-unique index key tail into a key or value buffer.
+  ///
+  /// TiKV 9 `IndexScanExecutor::decode_int_handle_from_key` requires the
+  /// leading `INT_TAG`; a common handle stays in its memcomparable form.
+  pub fn write_index_tail<B: TupleBuf>(&self, out: &mut B) {
     match self {
       Self::Int(value) => {
         out.push(INT_TAG);
@@ -604,14 +603,14 @@ pub(crate) fn split_local_unique_include(value: &[u8]) -> Result<LocalUniqueIncl
     None => return Err(Error::CorruptEntry("local unique include header")),
   };
   let len_raw = value
-    .get(2..4)
+    .get(2..LOCAL_UNIQUE_INCLUDE_HEAD_LEN)
     .ok_or(Error::CorruptEntry("local unique include header"))?;
   let len = usize::from(u16::from_le_bytes([len_raw[0], len_raw[1]]));
   let handle_byte = value
-    .get(4..4 + len)
+    .get(LOCAL_UNIQUE_INCLUDE_HEAD_LEN..LOCAL_UNIQUE_INCLUDE_HEAD_LEN + len)
     .ok_or(Error::CorruptEntry("local unique include handle"))?;
   let include_raw = value
-    .get(4 + len..)
+    .get(LOCAL_UNIQUE_INCLUDE_HEAD_LEN + len..)
     .ok_or(Error::CorruptEntry("local unique include payload"))?;
   if common && handle_byte.is_empty() {
     return Err(Error::CorruptEntry("empty common handle"));

@@ -18,11 +18,12 @@ use crate::{
   error::{Error, Result},
   expr::ExprPlan,
   key::{
-    Handle, IndexEntry, IndexKeyBuf, LOCAL_INCLUDE_TAG, LOCAL_UNIQUE_INCLUDE_TAG, ScalarValue,
-    covering_include_raw, decode_covering_key_into, decode_covering_value_into, decode_index_tail,
-    decode_key_datum_li, decode_unique_value, decode_value_datum_li, encode_key_col_into,
-    encode_unique_value, encode_value_datum, index_prefix, index_range, split_local_unique_include,
-    validate_include_value, validate_index_tail, validate_layout,
+    Handle, IndexEntry, IndexKeyBuf, LOCAL_INCLUDE_TAG, LOCAL_UNIQUE_INCLUDE_HEAD_LEN,
+    LOCAL_UNIQUE_INCLUDE_TAG, ScalarValue, covering_include_raw, decode_covering_key_into,
+    decode_covering_value_into, decode_index_tail, decode_key_datum_li, decode_unique_value,
+    decode_value_datum_li, encode_key_col_into, encode_unique_value, encode_value_datum,
+    index_prefix, index_range, split_local_unique_include, validate_include_value,
+    validate_index_tail, validate_layout,
   },
   row::RowView,
 };
@@ -438,13 +439,16 @@ impl IndexSpec {
     let has_include = !self.include_col_li.is_empty();
     let value = if layout.strict_unique {
       if has_include {
-        let handle_byte = handle.encode_index_tail();
-        let len = u16::try_from(handle_byte.len()).map_err(|_| Error::IdOverflow)?;
-        let mut value = Vec::with_capacity(4 + handle_byte.len() + 16);
+        let mut value =
+          Vec::with_capacity(LOCAL_UNIQUE_INCLUDE_HEAD_LEN + handle.index_tail_len() + 16);
         value.push(LOCAL_UNIQUE_INCLUDE_TAG);
         value.push(u8::from(handle.is_common()));
-        value.extend_from_slice(&len.to_le_bytes());
-        value.extend_from_slice(&handle_byte);
+        let len_pos = value.len();
+        value.extend_from_slice(&[0, 0]);
+        let handle_pos = value.len();
+        handle.write_index_tail(&mut value);
+        let len = u16::try_from(value.len() - handle_pos).map_err(|_| Error::IdOverflow)?;
+        value[len_pos..handle_pos].copy_from_slice(&len.to_le_bytes());
         self.encode_include(row, &mut value)?;
         value
       } else {

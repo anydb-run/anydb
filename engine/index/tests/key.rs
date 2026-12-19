@@ -17,6 +17,12 @@ use support::{row, unique_spec};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
+fn index_tail(handle: &Handle) -> Vec<u8> {
+  let mut out = Vec::new();
+  handle.write_index_tail(&mut out);
+  out
+}
+
 #[test]
 fn clustered_value_roundtrip_for_every_handle_width() -> TestResult {
   let int_value = encode_unique_value(&Handle::Int(42))?;
@@ -233,7 +239,7 @@ fn non_unique_integer_handle_tail_carries_the_tikv_int_tag() -> TestResult {
 #[test]
 fn decode_index_tail_routes_by_handle_kind() -> TestResult {
   assert!(decode_index_tail(&[0x03, 1, 2], HandleKind::IntHandle).is_err());
-  let int_tail = Handle::Int(7).encode_index_tail();
+  let int_tail = index_tail(&Handle::Int(7));
   assert_eq!(int_tail.len(), 9);
   assert_eq!(
     decode_index_tail(&int_tail, HandleKind::IntHandle)?,
@@ -262,7 +268,7 @@ fn composite_integer_common_handle_roundtrips_through_index_tail() -> TestResult
   let handle = Handle::from_pk_suffix(&raw, HandleKind::CommonHandle)?;
   assert_eq!(handle, Handle::Common(raw.clone()));
   assert_eq!(
-    decode_index_tail(&handle.encode_index_tail(), HandleKind::CommonHandle)?,
+    decode_index_tail(&index_tail(&handle), HandleKind::CommonHandle)?,
     handle
   );
 
