@@ -276,19 +276,16 @@ impl<'a> PreparedRow<'a> {
   }
 }
 
-/// Parses a stored row and optionally verifies its CRC32 checksum.
-pub fn parse_prepared_row<'a>(
-  raw: &'a [u8],
-  ctx: RowDecodeCtx<'a>,
-  verify_checksum: bool,
-) -> Result<PreparedRow<'a>> {
+/// Parses a stored row and verifies its CRC32 checksum when present.
+///
+/// Verification is part of the first parse, so every later projection or
+/// maintenance pass reuses a row that has already been authenticated.
+pub fn parse_prepared_row<'a>(raw: &'a [u8], ctx: RowDecodeCtx<'a>) -> Result<PreparedRow<'a>> {
   let row = RowV2::parse(raw)?;
-  if verify_checksum {
-    row.verify_checksum_stream(|id, value, sink| {
-      let pg_type = checksum_col_type(ctx.meta, ctx.col_type_by_id, id)?;
-      push_checksum_stream_v2(value, pg_type, sink)
-    })?;
-  }
+  row.verify_checksum_stream(|id, value, sink| {
+    let pg_type = checksum_col_type(ctx.meta, ctx.col_type_by_id, id)?;
+    push_checksum_stream_v2(value, pg_type, sink)
+  })?;
   Ok(PreparedRow {
     row,
     meta: ctx.meta,
@@ -312,17 +309,16 @@ pub fn decode_row(
     col_type_by_id: &[],
     col_slot_by_id: &[],
   };
-  decode_row_with_lookup_opt(raw, projection, ctx, true)
+  decode_row_with_lookup(raw, projection, ctx)
 }
 
-/// Decodes selected columns with configurable checksum verification.
-pub fn decode_row_with_lookup_opt(
+/// Decodes selected columns with the table catalog lookup tables.
+pub fn decode_row_with_lookup(
   raw: &[u8],
   projection: &[ColId],
   ctx: RowDecodeCtx<'_>,
-  verify_checksum: bool,
 ) -> Result<Vec<(ColId, OwnedDatum)>> {
-  let prepared = parse_prepared_row(raw, ctx, verify_checksum)?;
+  let prepared = parse_prepared_row(raw, ctx)?;
   let value_li = decode_projection(&prepared, projection)?;
   Ok(projection.iter().copied().zip(value_li).collect())
 }
@@ -338,9 +334,8 @@ pub fn decode_row_with_xmin(
   raw: &[u8],
   projection: &[ColId],
   ctx: RowDecodeCtx<'_>,
-  verify_checksum: bool,
 ) -> Result<DecodedRowXmin> {
-  let prepared = parse_prepared_row(raw, ctx, verify_checksum)?;
+  let prepared = parse_prepared_row(raw, ctx)?;
   let value_li = decode_projection(&prepared, projection)?;
   Ok((
     projection.iter().copied().zip(value_li).collect(),
@@ -354,42 +349,32 @@ pub fn decode_row_projected_with_xmin(
   raw: &[u8],
   projection: &[ColId],
   ctx: RowDecodeCtx<'_>,
-  verify_checksum: bool,
 ) -> Result<DecodedValueXmin> {
-  let prepared = parse_prepared_row(raw, ctx, verify_checksum)?;
+  let prepared = parse_prepared_row(raw, ctx)?;
   Ok((decode_projection(&prepared, projection)?, prepared.xmin()))
 }
 
 /// Decodes `projection` directly into dense values without intermediate `(ColId, OwnedDatum)` pairs.
 ///
-/// When `projection` is empty and `verify_checksum` is `false`, returns an empty
-/// vector immediately without parsing the v2 payload.
+/// The row is parsed and its checksum verified even when `projection` is empty.
 pub fn decode_row_projected(
   raw: &[u8],
   projection: &[ColId],
   ctx: RowDecodeCtx<'_>,
-  verify_checksum: bool,
 ) -> Result<Vec<OwnedDatum>> {
-  if projection.is_empty() && !verify_checksum {
-    return Ok(Vec::new());
-  }
-  let prepared = parse_prepared_row(raw, ctx, verify_checksum)?;
+  let prepared = parse_prepared_row(raw, ctx)?;
   decode_projection(&prepared, projection)
 }
 
-/// Decodes only `decode_slot_li` with configurable checksum verification.
-pub fn decode_row_sparse_opt(
+/// Decodes only `decode_slot_li`, still authenticating the whole stored row.
+pub fn decode_row_sparse(
   raw: &[u8],
   projection: &[ColId],
   decode_slot_li: &[usize],
   ctx: RowDecodeCtx<'_>,
-  verify_checksum: bool,
 ) -> Result<Vec<OwnedDatum>> {
   let mut out = vec![OwnedDatum::Null; projection.len()];
-  if decode_slot_li.is_empty() && !verify_checksum {
-    return Ok(out);
-  }
-  let prepared = parse_prepared_row(raw, ctx, verify_checksum)?;
+  let prepared = parse_prepared_row(raw, ctx)?;
   prepared.decode_slot_li(projection, decode_slot_li, &mut out)?;
   Ok(out)
 }

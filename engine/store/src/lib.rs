@@ -20,8 +20,8 @@ mod usage;
 
 pub use anydb_kv_proto::kvrpcpb::Assertion;
 pub use datum::{
-  PreparedRow, RowDecodeCtx, decode_row, decode_row_projected, decode_row_sparse_opt,
-  decode_row_with_lookup_opt, encode_row, encode_row_checked, encode_row_xmin, parse_prepared_row,
+  PreparedRow, RowDecodeCtx, decode_row, decode_row_projected, decode_row_sparse,
+  decode_row_with_lookup, encode_row, encode_row_checked, encode_row_xmin, parse_prepared_row,
   row_xmin,
 };
 pub use error::{Error, Result, SQLSTATE_READ_ONLY_TXN};

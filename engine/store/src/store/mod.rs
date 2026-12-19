@@ -21,7 +21,7 @@ use smallvec::SmallVec;
 use crate::{
   datum::{
     DecodedRowXmin, DecodedValueXmin, PreparedRow, RowDecodeCtx, decode_row_projected,
-    decode_row_projected_with_xmin, decode_row_sparse_opt, decode_row_with_lookup_opt,
+    decode_row_projected_with_xmin, decode_row_sparse, decode_row_with_lookup,
     decode_row_with_xmin, parse_prepared_row,
   },
   error::{Error, Result},
@@ -210,7 +210,7 @@ impl TableStore {
 
   /// Parses a stored row into a two-phase decoder.
   pub fn prepare_row<'a>(&'a self, raw: &'a [u8]) -> Result<PreparedRow<'a>> {
-    parse_prepared_row(raw, self.decode_ctx(), false)
+    parse_prepared_row(raw, self.decode_ctx())
   }
 
   /// Catalog lookup tables shared by the row decoders.
@@ -224,7 +224,7 @@ impl TableStore {
 
   /// Decodes a stored row with the requested projection.
   pub fn decode(&self, raw: &[u8], projection: &[ColId]) -> Result<Vec<(ColId, OwnedDatum)>> {
-    decode_row_with_lookup_opt(raw, projection, self.decode_ctx(), false)
+    decode_row_with_lookup(raw, projection, self.decode_ctx())
   }
 
   /// Decodes a stored row together with its writing transaction id.
@@ -232,12 +232,12 @@ impl TableStore {
   /// The row trailer is parsed once, so callers that expose `xmin` never scan
   /// the encoded row a second time.
   pub fn decode_with_xmin(&self, raw: &[u8], projection: &[ColId]) -> Result<DecodedRowXmin> {
-    decode_row_with_xmin(raw, projection, self.decode_ctx(), false)
+    decode_row_with_xmin(raw, projection, self.decode_ctx())
   }
 
   /// Decodes `projection` directly into dense values in projection order.
   pub fn decode_projected(&self, raw: &[u8], projection: &[ColId]) -> Result<Vec<OwnedDatum>> {
-    decode_row_projected(raw, projection, self.decode_ctx(), false)
+    decode_row_projected(raw, projection, self.decode_ctx())
   }
 
   /// Decodes `projection` into dense values together with its writing transaction id.
@@ -246,7 +246,7 @@ impl TableStore {
     raw: &[u8],
     projection: &[ColId],
   ) -> Result<DecodedValueXmin> {
-    decode_row_projected_with_xmin(raw, projection, self.decode_ctx(), false)
+    decode_row_projected_with_xmin(raw, projection, self.decode_ctx())
   }
 
   /// Decodes only `decode_slot_li` from `raw`, leaving other slots as `NULL`.
@@ -256,7 +256,7 @@ impl TableStore {
     projection: &[ColId],
     decode_slot_li: &[usize],
   ) -> Result<Vec<OwnedDatum>> {
-    decode_row_sparse_opt(raw, projection, decode_slot_li, self.decode_ctx(), false)
+    decode_row_sparse(raw, projection, decode_slot_li, self.decode_ctx())
   }
 
   /// Maintained index specification and lifecycle state at one position.

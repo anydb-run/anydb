@@ -7,7 +7,7 @@ use anydb_base::{
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_store::{
-  RowDecodeCtx, decode_row, decode_row_projected, decode_row_sparse_opt, encode_row,
+  RowDecodeCtx, decode_row, decode_row_projected, decode_row_sparse, encode_row,
   encode_row_checked, encode_row_xmin, row_xmin,
 };
 use anydb_tuple::{RowV2, decode_v2_i64};
@@ -162,7 +162,7 @@ fn temporal_checksum_uses_a_fixed_eight_byte_width() -> TestResult {
   );
 
   let projection = [ColId::new(1), ColId::new(2), ColId::new(3)];
-  let decoded = decode_row_projected(&raw, &projection, decode_ctx(&meta), true)?;
+  let decoded = decode_row_projected(&raw, &projection, decode_ctx(&meta))?;
   assert_eq!(
     decoded,
     vec![
@@ -183,7 +183,7 @@ fn unsorted_projection_and_defaults_match_per_column_decode() -> TestResult {
   let raw = encode_row(&row_a())?;
 
   let projection = [ColId::new(4), ColId::new(2), ColId::new(1), ColId::new(3)];
-  let dense = decode_row_projected(&raw, &projection, decode_ctx(&meta), false)?;
+  let dense = decode_row_projected(&raw, &projection, decode_ctx(&meta))?;
   let paired = decode_row(&raw, &projection, &meta)?;
   for (slot, (col_id, value)) in paired.iter().enumerate() {
     assert_eq!(*col_id, projection[slot]);
@@ -199,12 +199,11 @@ fn unsorted_projection_and_defaults_match_per_column_decode() -> TestResult {
     &raw,
     &[ColId::new(2), ColId::new(2)],
     decode_ctx(&meta),
-    false,
   )?;
   assert_eq!(duplicate, vec![OwnedDatum::Text("alpha".into()); 2]);
 
   // Sparse decoding touches only the requested slots.
-  let sparse = decode_row_sparse_opt(&raw, &projection, &[0, 2], decode_ctx(&meta), false)?;
+  let sparse = decode_row_sparse(&raw, &projection, &[0, 2], decode_ctx(&meta))?;
   assert_eq!(sparse[0], OwnedDatum::Int4(7));
   assert_eq!(sparse[1], OwnedDatum::Null);
   assert_eq!(sparse[2], OwnedDatum::Int8(5));

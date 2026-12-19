@@ -80,9 +80,8 @@ fn r8k9_swapped_ids_error_instead_of_backfilling_defaults() -> TestResult {
 
   let ctx = decode_ctx(&meta);
   assert!(decode_row(&corrupt, &[ColId::new(1)], &meta).is_err());
-  assert!(decode_row_projected(&corrupt, &[ColId::new(1)], ctx, false).is_err());
-  assert!(decode_row_projected(&corrupt, &[ColId::new(1)], ctx, true).is_err());
-  assert!(parse_prepared_row(&corrupt, ctx, false).is_err());
+  assert!(decode_row_projected(&corrupt, &[ColId::new(1)], ctx).is_err());
+  assert!(parse_prepared_row(&corrupt, ctx).is_err());
   Ok(())
 }
 
@@ -108,8 +107,7 @@ fn r8k9_big_checked_xmin_row_rejects_swapped_ids() -> TestResult {
   let mut corrupt = raw;
   swap_ids(&mut corrupt, 6, 10, 4);
   assert!(decode_row(&corrupt, &projection, &meta).is_err());
-  assert!(decode_row_projected(&corrupt, &projection, ctx, true).is_err());
-  assert!(decode_row_projected(&corrupt, &projection, ctx, false).is_err());
+  assert!(decode_row_projected(&corrupt, &projection, ctx).is_err());
   assert!(row_xmin(&corrupt).is_err());
   Ok(())
 }
@@ -129,13 +127,13 @@ fn r8k9_point_projection_and_backfill_agree_on_valid_rows() -> TestResult {
   ];
   assert_eq!(decode_row(&old_raw, &projection, &meta)?, expected);
   assert_eq!(
-    decode_row_projected(&old_raw, &projection, ctx, false)?,
+    decode_row_projected(&old_raw, &projection, ctx)?,
     expected
       .iter()
       .map(|(_, value)| value.clone())
       .collect::<Vec<_>>()
   );
-  let prepared = parse_prepared_row(&old_raw, ctx, false)?;
+  let prepared = parse_prepared_row(&old_raw, ctx)?;
   assert_eq!(prepared.decode_col(ColId::new(1))?, OwnedDatum::Int8(1));
   assert_eq!(
     prepared.decode_col(ColId::new(2))?,
@@ -151,13 +149,13 @@ fn r8k9_point_projection_and_backfill_agree_on_valid_rows() -> TestResult {
   ];
   let raw = encode_row_xmin(&value_li, 99)?;
   assert_eq!(
-    decode_row_projected(&raw, &projection, ctx, true)?,
+    decode_row_projected(&raw, &projection, ctx)?,
     value_li
       .iter()
       .map(|(_, value)| value.clone())
       .collect::<Vec<_>>()
   );
-  let prepared = parse_prepared_row(&raw, ctx, true)?;
+  let prepared = parse_prepared_row(&raw, ctx)?;
   assert_eq!(prepared.xmin(), Some(99));
   assert_eq!(
     prepared.decode_col(ColId::new(2))?,

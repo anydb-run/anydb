@@ -28,8 +28,8 @@ use anydb_tuple::{
 };
 pub use decode::{
   DecodedRowXmin, DecodedValueXmin, PreparedRow, RowDecodeCtx, decode_row, decode_row_projected,
-  decode_row_projected_with_xmin, decode_row_sparse_opt, decode_row_with_lookup_opt,
-  decode_row_with_xmin, parse_prepared_row,
+  decode_row_projected_with_xmin, decode_row_sparse, decode_row_with_lookup, decode_row_with_xmin,
+  parse_prepared_row,
 };
 use decode::{
   bytea_datum, int_datum, push_checksum_stream_v2, uint_datum, unpack_date, unpack_timestamp,

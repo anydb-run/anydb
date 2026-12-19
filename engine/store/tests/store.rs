@@ -239,14 +239,14 @@ fn scan_reaches_limit_past_overlay_delete() -> TestResult {
 }
 
 #[test]
-fn table_store_checksum_toggle_empty_proj_and_two_phase_prepared_decode() -> TestResult {
+fn table_store_checksum_empty_proj_and_two_phase_prepared_decode() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
     let meta = table_meta(None);
     let raw = encode_row_checked(&row_a())?;
 
-    // Empty projection with checksum disabled avoids parsing corrupted payload.
+    // An empty projection still authenticates the stored row before returning.
     let mut corrupt_empty = vec![0xFF; 8];
     corrupt_empty[0] = raw[0];
     let ctx = anydb_store::RowDecodeCtx {
@@ -254,12 +254,11 @@ fn table_store_checksum_toggle_empty_proj_and_two_phase_prepared_decode() -> Tes
       col_type_by_id: &[],
       col_slot_by_id: &[],
     };
-    let fast_empty = decode_row_projected(&corrupt_empty, &[], ctx, false)?;
-    assert!(fast_empty.is_empty());
+    assert!(decode_row_projected(&corrupt_empty, &[], ctx).is_err());
 
     // Two-phase selective PreparedRow decode matches full decode.
     let proj = [ColId::new(1), ColId::new(2)];
-    let prepared = parse_prepared_row(&raw, ctx, true)?;
+    let prepared = parse_prepared_row(&raw, ctx)?;
     let mut partial = vec![OwnedDatum::Null; 2];
     prepared.decode_slot_li(&proj, &[0], &mut partial)?;
     assert_eq!(partial[0], OwnedDatum::Int8(1));
@@ -267,13 +266,13 @@ fn table_store_checksum_toggle_empty_proj_and_two_phase_prepared_decode() -> Tes
     prepared.decode_slot_li(&proj, &[1], &mut partial)?;
     assert_eq!(partial[1], OwnedDatum::Text("alpha".into()));
 
-    // Explicit checksum verification catches payload corruption while TableStore
-    // skips checksum verification on the hot read path.
+    // Payload corruption is rejected by direct decode and the table store alike.
     let default_store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut corrupt = raw.clone();
     let last = corrupt.len() - 6;
     corrupt[last] ^= 0xFF;
-    assert!(decode_row_projected(&corrupt, &proj, ctx, true).is_err());
+    assert!(decode_row_projected(&corrupt, &proj, ctx).is_err());
+    assert!(default_store.decode_projected(&corrupt, &proj).is_err());
 
     // Roundtrip scan_projected_row_li against MockCluster overlay + snapshot.
     let mut txn = SqlTxn::begin(
