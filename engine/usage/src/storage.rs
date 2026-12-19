@@ -79,10 +79,14 @@ pub(crate) fn merge(row: &UsageRow, existing: Option<&[u8]>) -> Result<KeyBuf> {
 }
 
 /// Confirmed opening storage balance checkpoint per holder and UTC hour.
-const SYS_USAGE_STORAGE_CHECKPOINT: i64 = 201;
+pub const SYS_USAGE_STORAGE_CHECKPOINT: i64 = 201;
+/// Exclusive end of every reserved usage system table id.
+pub const SYS_USAGE_TABLE_END: i64 = SYS_USAGE_STORAGE_CHECKPOINT + 1;
 const _: () = assert!(
   SYS_USAGE_STORAGE_CHECKPOINT >= ZONE_USAGE_BEGIN && SYS_USAGE_STORAGE_CHECKPOINT < ZONE_USAGE_END
 );
+const _: () = assert!(SYS_USAGE_TABLE_END <= ZONE_USAGE_END);
+const _: () = assert!(SYS_USAGE_STORAGE_GAP < SYS_USAGE_STORAGE_CHECKPOINT);
 /// Encoded owner prefix width inside a storage ledger key: org, engine, db, user.
 const OWNER_BYTES_LEN: usize = TAIL_LEN - ID_LEN;
 
@@ -552,13 +556,15 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
     budget: TimeoutBudget,
     abort: &AbortToken,
   ) -> Result<()> {
-    if cutoff_hour == 0 || range.is_empty() {
+    if cutoff_hour == 0 {
       return Ok(());
     }
+    let Some((mut cursor, _)) = range.try_to_kv_bounds() else {
+      return Ok(());
+    };
     cold_fut(|| {
       race(budget, abort, async {
         let snapshot = self.snapshot(target, budget, abort).await?;
-        let (mut cursor, _) = range.to_kv_bounds();
         let mut seen: Option<KeyBuf> = None;
         let mut pending: Option<PendingCheckpoint> = None;
         loop {
@@ -761,7 +767,9 @@ impl<B: KvClient> Snapshot<'_, B> {
       })
       .await?;
     let gap_db_range = KeyRange::prefix_range(&owner.storage_gap_key(0)[..HOLDER_OFFSET]);
-    let (gap_db_begin, gap_db_end) = gap_db_range.to_kv_bounds();
+    let Some((gap_db_begin, gap_db_end)) = gap_db_range.try_to_kv_bounds() else {
+      return Ok(HashMap::default());
+    };
     let mut gap_next_begin = gap_db_begin;
     let mut gap_user = HashSet::<Option<UserId>>::default();
     loop {
@@ -816,7 +824,9 @@ impl<B: KvClient> Snapshot<'_, B> {
       gap_next_begin = next_owner.storage_gap_key(0).to_vec();
     }
     let db_range = KeyRange::prefix_range(&owner.storage_key(0)[..HOLDER_OFFSET]);
-    let (db_begin, db_end) = db_range.to_kv_bounds();
+    let Some((db_begin, db_end)) = db_range.try_to_kv_bounds() else {
+      return Ok(HashMap::default());
+    };
     let mut next_begin = db_begin;
     loop {
       let seek_range = KeyRange::with_bound(

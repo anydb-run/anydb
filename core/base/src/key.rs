@@ -101,6 +101,9 @@ impl KeyRange {
   /// An excluded lower bound and an included upper bound advance to their
   /// immediate successor ([`next_key`]); an unbounded side becomes an empty
   /// vector, the wire convention for "open at the keyspace edge".
+  ///
+  /// Callers that accept arbitrary ranges must prefer [`Self::try_to_kv_bounds`],
+  /// because an empty range would otherwise collapse into an unbounded scan.
   pub fn to_kv_bounds(&self) -> (Vec<u8>, Vec<u8>) {
     let begin = match &self.begin {
       KeyBound::Included(key) => key.clone(),
@@ -113,6 +116,17 @@ impl KeyRange {
       KeyBound::Unbounded => Vec::new(),
     };
     (begin, end)
+  }
+
+  /// Safe conversion to the inclusive start and exclusive end of a KV scan.
+  ///
+  /// Returns `None` when the range contains no key, so callers short-circuit
+  /// instead of turning an empty bound into a full-keyspace scan.
+  pub fn try_to_kv_bounds(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+    if self.is_empty() {
+      return None;
+    }
+    Some(self.to_kv_bounds())
   }
 
   /// Whether the range contains no key at all.

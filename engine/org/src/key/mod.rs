@@ -20,7 +20,9 @@ pub use access::{
   user_key, user_name_key, user_name_org_prefix, user_org_index_key, user_org_prefix,
 };
 use anydb_base::{KeyBound, KeyRange, OrgId, RoleId, Tso};
-use anydb_catalog::{META_STREAM_END, table_boundary, table_id_of, table_prefix_with};
+use anydb_catalog::{
+  META_STREAM_END, SYS_META_VIEW, table_boundary, table_id_of, table_prefix_with,
+};
 use anydb_tuple::{ID_LEN, PREFIX_LEN, RECORD_PREFIX_SEP};
 pub(crate) use database::{
   db_install_key, db_install_org_prefix, db_name_key, db_name_org_prefix, db_request_key,
@@ -82,17 +84,22 @@ pub const SYS_ORG_DESTROY: i64 = 22;
 /// database, login and role identifiers.
 pub const SYS_ORG_DB: i64 = 23;
 /// Durable per-database retirement tasks keyed by `(org, engine, db_id, generation)`.
-pub const SYS_ORG_DB_RETIRE: i64 = 24;
+///
+/// Slot `72` sits beside [`SYS_CONN_LEASE`] above the CDC metadata window, so a
+/// retirement task write never shares a table id with a metadata table.
+pub const SYS_ORG_DB_RETIRE: i64 = 72;
 /// Durable per-node connection-quota slices in `<prefix>_sys`.
 ///
 /// Slot `71` sits above the CDC metadata window, so a quota slice rewrite never
 /// reaches [`org_stream_range`] or `anydb_catalog::meta_stream_range`.
 pub const SYS_CONN_LEASE: i64 = 71;
 /// Exclusive end of the org control-plane table range.
-pub const ORG_TABLE_END: i64 = 25;
+pub const ORG_TABLE_END: i64 = 24;
 
 const _: () = assert!(ORG_TABLE_END <= META_STREAM_END);
+const _: () = assert!(ORG_TABLE_END <= SYS_META_VIEW);
 const _: () = assert!(SYS_CONN_LEASE >= META_STREAM_END);
+const _: () = assert!(SYS_ORG_DB_RETIRE > META_STREAM_END);
 
 /// Handle tag of one primary org row.
 pub(super) const ORG_MAIN_TAG: u8 = b'r';
@@ -140,7 +147,9 @@ fn org_tag_prefix(tag: u8, org: OrgId) -> Vec<u8> {
 /// Whether `key` belongs to the org control-plane table range.
 #[inline]
 pub fn is_org_key(key: &[u8]) -> bool {
-  record_table_id_of(key).is_some_and(|table_id| (SYS_ORG..ORG_TABLE_END).contains(&table_id))
+  record_table_id_of(key).is_some_and(|table_id| {
+    table_id == SYS_ORG_DB_RETIRE || (SYS_ORG..ORG_TABLE_END).contains(&table_id)
+  })
 }
 
 /// Extracts the leading org id of one primary org-plane row.
@@ -160,6 +169,7 @@ pub fn org_id_of(key: &[u8]) -> Option<OrgId> {
       fixed_org_id(key, PREFIX_LEN + 1)
     }
     SYS_ORG_ALLOC..ORG_TABLE_END => fixed_org_id(key, PREFIX_LEN),
+    SYS_ORG_DB_RETIRE => fixed_org_id(key, PREFIX_LEN),
     _ => None,
   }
 }
@@ -318,7 +328,8 @@ impl OrgStream {
         }
         _ => None,
       },
-      SYS_ORG_ALLOC..ORG_TABLE_END => org_id_of(key).map(|id| OrgInvalidation::org(id, commit_ts)),
+      SYS_ORG_ALLOC | SYS_ORG_ROLE | SYS_ORG_ACL | SYS_ORG_BINDING | SYS_ORG_ACL_DOC
+      | SYS_ORG_DESTROY => org_id_of(key).map(|id| OrgInvalidation::org(id, commit_ts)),
       _ => None,
     }
   }

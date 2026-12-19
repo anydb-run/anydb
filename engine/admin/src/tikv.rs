@@ -5,7 +5,7 @@
 use core::array::from_fn;
 use std::time::Instant;
 
-use anydb_base::{EngineKind, KeyBound, KeyRange, OrgId, TimeoutBudget};
+use anydb_base::{EngineKind, KeyRange, OrgId, TimeoutBudget};
 use anydb_kv::{GetReq, KvClient, ReadMode, ScanReq, TiKvTxn, TxnCfg, TxnMode};
 use anydb_org::{Error as AnydbOrgError, TiKvOrgStore};
 use anydb_usage::ENGINE_CNT;
@@ -146,13 +146,8 @@ impl<B: KvClient + Clone + 'static> TiKvAdminPlane<B> {
     budget: TimeoutBudget,
   ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     Self::check_budget(budget)?;
-    let begin = match range.begin {
-      KeyBound::Unbounded => Vec::new(),
-      KeyBound::Included(key) | KeyBound::Excluded(key) => key,
-    };
-    let end = match range.end {
-      KeyBound::Unbounded => Vec::new(),
-      KeyBound::Included(key) | KeyBound::Excluded(key) => key,
+    let Some((begin, end)) = range.try_to_kv_bounds() else {
+      return Ok(Vec::new());
     };
     Ok(
       self

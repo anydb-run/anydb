@@ -74,6 +74,41 @@ fn to_kv_bounds_advances_exclusive_endpoints() {
 }
 
 #[test]
+fn try_to_kv_bounds_rejects_empty_ranges() {
+  let closed = KeyRange::with_bound(
+    KeyBound::Included(b"k".to_vec()),
+    KeyBound::Included(b"k".to_vec()),
+  );
+  assert_eq!(
+    closed.try_to_kv_bounds(),
+    Some((b"k".to_vec(), b"k\0".to_vec()))
+  );
+
+  let excluded = KeyRange::with_bound(
+    KeyBound::Excluded(b"a".to_vec()),
+    KeyBound::Included(b"c".to_vec()),
+  );
+  assert_eq!(
+    excluded.try_to_kv_bounds(),
+    Some((b"a\0".to_vec(), b"c\0".to_vec()))
+  );
+
+  let empty_excluded_end = KeyRange::with_bound(
+    KeyBound::Included(b"k".to_vec()),
+    KeyBound::Excluded(Vec::new()),
+  );
+  assert!(empty_excluded_end.is_empty());
+  assert_eq!(empty_excluded_end.try_to_kv_bounds(), None);
+
+  let empty_equal = KeyRange::with_bound(
+    KeyBound::Excluded(b"k".to_vec()),
+    KeyBound::Excluded(b"k".to_vec()),
+  );
+  assert!(empty_equal.is_empty());
+  assert_eq!(empty_equal.try_to_kv_bounds(), None);
+}
+
+#[test]
 fn adjacent_excluded_bound_enclosing_no_key_are_empty() {
   let empty = KeyRange::with_bound(
     KeyBound::Excluded(b"a".to_vec()),

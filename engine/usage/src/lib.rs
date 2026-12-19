@@ -56,9 +56,9 @@ pub use sink::{
   boot_epoch_from, channel, channel_pair, channel_with_id,
 };
 pub use storage::{
-  STORAGE_THRESHOLD, Share, StorageBatch, StorageGap, StorageGapKind, StorageObject,
-  StorageOpening, StoragePeriod, StorageReport, StorageState, StorageTransition, StorageTxn,
-  StorageUsage,
+  STORAGE_THRESHOLD, SYS_USAGE_STORAGE_CHECKPOINT, SYS_USAGE_TABLE_END, Share, StorageBatch,
+  StorageGap, StorageGapKind, StorageObject, StorageOpening, StoragePeriod, StorageReport,
+  StorageState, StorageTransition, StorageTxn, StorageUsage,
 };
 pub use store::{FlushToken, UsageStore};
 pub use tikv::{ENGINE_CNT, MAX_CAS_ROUND, REQUEST_SOURCE, TiKvUsageStore};

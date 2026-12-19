@@ -544,6 +544,85 @@ fn excluded_begin_bound_skips_the_first_key() {
 }
 
 #[test]
+fn scan_range_preserves_included_bounds_and_skips_empty_ranges() {
+  let runtime = MockRuntime::new().expect("runtime");
+  runtime.block_on(async {
+    let cluster = MockCluster::new();
+    let pg = client(&cluster, "anydb_pg");
+    let store = TiKvUsageStore::new(client(&cluster, "anydb_sys")).with_engine(EngineKind::Pg, pg);
+    let (budget, abort) = budget_and_abort();
+    let token = FlushToken {
+      node_id: 9,
+      boot_epoch: 7,
+      seq: 1,
+    };
+    let row_li = [engine_row(0, 10), engine_row(1, 20), engine_row(2, 30)];
+    store
+      .merge_target(
+        UsageTarget::Engine(EngineKind::Pg),
+        token,
+        &row_li,
+        budget,
+        &abort,
+      )
+      .await
+      .expect("seed rows");
+
+    let whole = table_range(SYS_USAGE_ENGINE_HOURLY);
+    let scanned = store
+      .scan_range(UsageTarget::Engine(EngineKind::Pg), &whole, budget, &abort)
+      .await
+      .expect("scan seeded rows");
+    assert_eq!(scanned.len(), 3);
+    let middle_key = scanned[1].key.to_vec();
+    let last_key = scanned[2].key.to_vec();
+
+    let closed = KeyRange::with_bound(
+      KeyBound::Included(last_key.clone()),
+      KeyBound::Included(last_key.clone()),
+    );
+    let closed_rows = store
+      .scan_range(UsageTarget::Engine(EngineKind::Pg), &closed, budget, &abort)
+      .await
+      .expect("scan closed range");
+    assert_eq!(closed_rows.len(), 1);
+    assert_eq!(closed_rows[0].key.to_vec(), last_key);
+
+    let excluded = KeyRange::with_bound(
+      KeyBound::Excluded(middle_key.clone()),
+      KeyBound::Included(last_key.clone()),
+    );
+    let excluded_rows = store
+      .scan_range(
+        UsageTarget::Engine(EngineKind::Pg),
+        &excluded,
+        budget,
+        &abort,
+      )
+      .await
+      .expect("scan excluded begin");
+    assert_eq!(excluded_rows.len(), 1);
+    assert_eq!(excluded_rows[0].key.to_vec(), last_key);
+
+    let empty = KeyRange::with_bound(
+      KeyBound::Included(middle_key),
+      KeyBound::Excluded(Vec::new()),
+    );
+    let before = cluster.user_scan_call_cnt();
+    let empty_rows = store
+      .scan_range(UsageTarget::Engine(EngineKind::Pg), &empty, budget, &abort)
+      .await
+      .expect("empty scan");
+    assert!(empty_rows.is_empty());
+    assert_eq!(
+      cluster.user_scan_call_cnt(),
+      before,
+      "empty range must not issue a backing scan"
+    );
+  });
+}
+
+#[test]
 fn merge_chunks_a_batch_larger_than_one_transaction() {
   const ROW_CNT: u64 = 300;
   let runtime = MockRuntime::new().expect("runtime");

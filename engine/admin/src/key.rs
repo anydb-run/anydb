@@ -38,7 +38,8 @@ const _: () = assert!(in_zone(SYS_ADMIN_USAGE_PUB, SystemZone::Usage));
 const _: () = assert!(in_zone(SYS_ADMIN_BILL, SystemZone::Usage));
 const _: () = assert!(in_zone(SYS_ADMIN_PAYMENT, SystemZone::Usage));
 const _: () = assert!(in_zone(SYS_ADMIN_ORG_WEIGHT, SystemZone::Usage));
-const _: () = assert!(SYS_ADMIN_GROUP > anydb_usage::SYS_USAGE_STORAGE_GAP);
+const _: () = assert!(SYS_ADMIN_GROUP >= anydb_usage::SYS_USAGE_TABLE_END);
+const _: () = assert!(anydb_org::ORG_TABLE_END <= anydb_catalog::SYS_META_VIEW);
 const _: () = assert!(SYS_ADMIN_ORG_WEIGHT > SYS_ADMIN_PAYMENT);
 
 const TAG_USAGE_MANIFEST: u8 = b'm';

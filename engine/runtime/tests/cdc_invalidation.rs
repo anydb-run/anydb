@@ -2,12 +2,37 @@
 
 use core::slice::from_ref;
 
-use anydb_base::{DatabaseId, EngineKind, OrgId, Tso, UserId};
+use anydb_base::{DatabaseId, EngineKind, OrgId, SchemaId, Tso, UserId};
 use anydb_cdc::{CdcChange, InvalidationKey};
+use anydb_catalog::view_key;
 use anydb_org::{
   EnabledEngineSet, OrgMeta, OrgMetaRow, grant_key, grant_rev_key, org_key, user_key, user_name_key,
 };
 use anydb_runtime::runtime::coalesce_batch_invalidation_li;
+
+#[test]
+fn sys_meta_view_change_reaches_meta_stream() {
+  let ts = Tso::new(77);
+  let key = view_key(1, 2, 3, 4);
+  assert!(
+    anydb_org::OrgStream::invalidation(&key, ts).is_none(),
+    "SYS_META_VIEW must not be hijacked by the org stream"
+  );
+  let change = CdcChange::put(key, Vec::new(), Tso::ZERO, ts);
+  let mut out = Vec::new();
+  coalesce_batch_invalidation_li(from_ref(&change), &mut out);
+  assert_eq!(
+    out,
+    vec![(
+      InvalidationKey::Schema {
+        org_id: OrgId::new(1),
+        db_id: DatabaseId::new(2),
+        schema_id: SchemaId::new(3),
+      },
+      ts,
+    )]
+  );
+}
 
 fn org_meta_row(org: OrgId, enabled_engine_set: EnabledEngineSet) -> Vec<u8> {
   OrgMetaRow {

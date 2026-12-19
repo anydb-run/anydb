@@ -77,10 +77,12 @@ fn org_prefix_stays_inside_the_reserved_table_range() {
   assert_eq!(SYS_ORG_ACL_DOC, 21);
   assert_eq!(SYS_ORG_DESTROY, 22);
   assert_eq!(SYS_ORG_DB, 23);
-  assert_eq!(SYS_ORG_DB_RETIRE, 24);
-  assert_eq!(ORG_TABLE_END, 25);
+  assert_eq!(SYS_ORG_DB_RETIRE, 72);
+  assert_eq!(ORG_TABLE_END, 24);
+  assert!(ORG_TABLE_END <= anydb_catalog::SYS_META_VIEW);
   assert_eq!(SYS_CONN_LEASE, 71);
   assert_eq!(META_STREAM_END, 66);
+  assert!(SYS_ORG_DB_RETIRE > META_STREAM_END);
   for key in [
     org_prefix(),
     engine_alloc_prefix(OrgId::new(1)),
@@ -116,10 +118,15 @@ fn org_key_stays_in_the_catalog_metadata_window() {
     platform_binding_key(org_id, EngineKind::Pg, RoleId::new(11)),
     acl_doc_key(org_id, EngineKind::Valkey, 2, "~b:*"),
     db_resource_key(org_id, DatabaseId::new(5)),
-    db_retire_key(org_id, EngineKind::Valkey, DatabaseId::new(5), 9),
   ] {
     assert!(is_meta_key(&key));
   }
+  assert!(!is_meta_key(&db_retire_key(
+    org_id,
+    EngineKind::Valkey,
+    DatabaseId::new(5),
+    9
+  )));
   // A hot quota slice must stay outside the CDC metadata window.
   assert!(!is_meta_key(&conn_lease_key(
     ConnLeaseScope::Org { org_id },
@@ -152,6 +159,19 @@ fn org_stream_range_excludes_table_end_index_key() {
   assert_eq!(msg.target, OrgInvalidationTarget::Org(OrgId::new(7)));
   assert_eq!(msg.commit_ts, Tso::new(99));
   assert!(OrgStream::invalidation(b"foreign", Tso::new(1)).is_none());
+}
+
+#[test]
+fn db_directory_and_retire_rows_do_not_invalidate_login_snapshot() {
+  let org = OrgId::new(7);
+  for key in [
+    db_resource_key(org, DatabaseId::new(5)),
+    db_retire_key(org, EngineKind::Valkey, DatabaseId::new(5), 9),
+  ] {
+    assert!(is_org_key(&key));
+    assert_eq!(org_id_of(&key), Some(org));
+    assert!(OrgStream::invalidation(&key, Tso::new(3)).is_none());
+  }
 }
 
 #[test]

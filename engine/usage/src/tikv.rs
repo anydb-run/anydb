@@ -213,10 +213,9 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
     F: FnMut(&[u8]) -> Result<bool>,
   {
     let backend = self.client(target)?;
-    if range.is_empty() {
+    let Some((mut cursor, end)) = range.try_to_kv_bounds() else {
       return Ok(0);
-    }
-    let (mut cursor, end) = range.to_kv_bounds();
+    };
     let mut removed = 0_usize;
     loop {
       ensure_live(budget, abort)?;
@@ -374,10 +373,9 @@ impl<B: KvClient> Snapshot<'_, B> {
       budget,
       abort,
     } = *self;
-    if range.is_empty() {
+    let Some((mut cursor, end)) = range.try_to_kv_bounds() else {
       return Ok(());
-    }
-    let (mut cursor, end) = range.to_kv_bounds();
+    };
     loop {
       ensure_live(budget, abort)?;
       if !end.is_empty() && cursor.as_slice() >= end.as_slice() {
@@ -424,7 +422,9 @@ impl<B: KvClient> Snapshot<'_, B> {
     cursor: &mut Vec<u8>,
   ) -> Result<(Vec<UsageRow>, bool)> {
     ensure_live(self.budget, self.abort)?;
-    let (_, end) = range.to_kv_bounds();
+    let Some((_, end)) = range.try_to_kv_bounds() else {
+      return Ok((Vec::new(), false));
+    };
     if !end.is_empty() && cursor.as_slice() >= end.as_slice() {
       return Ok((Vec::new(), false));
     }
@@ -466,10 +466,9 @@ impl<B: KvClient> Snapshot<'_, B> {
   /// Reads the highest key of one range at this snapshot.
   pub(crate) async fn scan_reverse_one(&self, range: &KeyRange) -> Result<Option<UsageRow>> {
     ensure_live(self.budget, self.abort)?;
-    if range.is_empty() {
+    let Some((begin, end)) = range.try_to_kv_bounds() else {
       return Ok(None);
-    }
-    let (begin, end) = range.to_kv_bounds();
+    };
     let Self {
       backend,
       ts,
@@ -501,10 +500,9 @@ impl<B: KvClient> Snapshot<'_, B> {
   /// Reads the lowest key of one range at this snapshot.
   pub(crate) async fn scan_forward_one(&self, range: &KeyRange) -> Result<Option<UsageRow>> {
     ensure_live(self.budget, self.abort)?;
-    if range.is_empty() {
+    let Some((begin, end)) = range.try_to_kv_bounds() else {
       return Ok(None);
-    }
-    let (begin, end) = range.to_kv_bounds();
+    };
     let Self {
       backend,
       ts,
