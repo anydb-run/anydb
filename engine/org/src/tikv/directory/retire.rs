@@ -1,11 +1,16 @@
 //! Durable database retirement state machine.
 
-use anydb_base::{DatabaseId, EngineKind, OrgId, TimeoutBudget, Tso, cas_backoff_wait};
+use std::time::Instant;
+
+use anydb_base::{
+  DatabaseId, EngineKind, OrgId, PrefixRange, TimeoutBudget, Tso, UserId, cas_backoff_wait,
+  next_key,
+};
 use anydb_catalog::is_cas_conflict;
-use anydb_kv::MutationEntry;
+use anydb_kv::{MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
 
-use super::super::{MAX_CAS_ROUND, TiKvOrgStore, provision::parse_install_locator};
+use super::super::{MAX_CAS_ROUND, REQUEST_SOURCE, TiKvOrgStore, provision::parse_install_locator};
 use crate::{
   DbReservation, DbRetireTask, Error, OrgRole, Result,
   error::check_budget,
@@ -18,6 +23,36 @@ use crate::{
   model::{DbResource, DbRetirePhase, UserRecord},
   retire::{DbRetireTarget, cleanup_db_batch, prepare_db_retire},
 };
+
+/// Maximum directory rows removed by one retirement batch.
+const RETIRE_BATCH_ROWS: u32 = 64;
+/// Cursor stage removing forward database grants.
+const DIR_STAGE_GRANT_DB: u8 = 0;
+/// Cursor stage removing reverse grants of the dedicated login.
+const DIR_STAGE_GRANT_USER: u8 = 1;
+/// Cursor stage tombstoning request tickets of the retired generation.
+const DIR_STAGE_TICKET: u8 = 2;
+/// Cursor stage deleting the remaining resource rows atomically.
+const DIR_STAGE_FINAL: u8 = 3;
+
+/// Decodes one directory-finalization cursor into its stage and key cursor.
+fn decode_dir_cursor(raw: &[u8]) -> Result<(u8, Vec<u8>)> {
+  let Some((stage, cursor)) = raw.split_first() else {
+    return Ok((DIR_STAGE_GRANT_DB, Vec::new()));
+  };
+  if *stage > DIR_STAGE_FINAL {
+    return Err(Error::CorruptValue);
+  }
+  Ok((*stage, cursor.to_vec()))
+}
+
+/// Encodes one directory-finalization stage and continuation cursor.
+fn encode_dir_cursor(stage: u8, cursor: Vec<u8>) -> Vec<u8> {
+  let mut out = Vec::with_capacity(1 + cursor.len());
+  out.push(stage);
+  out.extend_from_slice(&cursor);
+  out
+}
 
 impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
   /// Retires one database generation and drives it to completion.
@@ -321,10 +356,8 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
       let mut next = current;
       next.phase = phase;
       next.cursor = cursor.clone();
-      let mutation_li = vec![
-        MutationEntry::lock(&task_key).with_assertion(Assertion::Exist),
-        MutationEntry::put(&task_key, &next.encode()?).with_assertion(Assertion::Exist),
-      ];
+      let mutation_li =
+        vec![MutationEntry::put(&task_key, &next.encode()?).with_assertion(Assertion::Exist)];
       match self.mutate(ts, mutation_li, &task_key, budget).await {
         Ok(_) => return Ok(()),
         Err(Error::Kv(err)) if is_cas_conflict(&err) && attempt < MAX_CAS_ROUND => {
@@ -339,29 +372,113 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
     }
   }
 
-  /// Removes directory rows of one retired generation and keeps ticket tombstones.
+  /// Scans one bounded page of a directory-finalization prefix.
+  async fn scan_retire_page(
+    &self,
+    prefix: &[u8],
+    cursor: &[u8],
+    ts: u64,
+    budget: TimeoutBudget,
+  ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let end = PrefixRange::new(prefix)
+      .end()
+      .map(<[u8]>::to_vec)
+      .ok_or(Error::CorruptKey)?;
+    let begin = if cursor.is_empty() {
+      prefix.to_vec()
+    } else {
+      cursor.to_vec()
+    };
+    if !begin.starts_with(prefix) || begin >= end {
+      return Err(Error::CorruptKey);
+    }
+    Ok(
+      self
+        .backend
+        .scan(ScanReq {
+          begin,
+          end,
+          limit: RETIRE_BATCH_ROWS,
+          ts,
+          mode: ReadMode::Leader,
+          busy_threshold_ms: 0,
+          not_fill_cache: true,
+          request_source: REQUEST_SOURCE.into(),
+          budget,
+          now: Instant::now(),
+        })
+        .await?,
+    )
+  }
+
+  /// Returns the dedicated login user of an install when it still belongs to
+  /// the retiring database generation.
+  async fn retire_dedicated_user(
+    &self,
+    org_id: OrgId,
+    db_id: DatabaseId,
+    generation: u64,
+    ts: u64,
+    budget: TimeoutBudget,
+  ) -> Result<Option<UserId>> {
+    let Some(install_raw) = self
+      .get_one(&db_install_key(org_id, generation), ts, budget)
+      .await?
+    else {
+      return Ok(None);
+    };
+    let locator = parse_install_locator(&install_raw)?;
+    if locator.db_id != db_id {
+      return Err(Error::CorruptValue);
+    }
+    let login = format!("db_{}", db_id.get());
+    let key = user_key(org_id, locator.user_id);
+    let Some(raw) = self.get_one(&key, ts, budget).await? else {
+      return Ok(None);
+    };
+    let Ok(user_row) = UserRecord::decode(&raw) else {
+      return Ok(None);
+    };
+    let matched = user_row.org_id == org_id
+      && user_row.user_id == locator.user_id
+      && user_row.name.as_str() == login.as_str()
+      && user_row.dedicated_db_id == Some(db_id);
+    Ok(matched.then_some(locator.user_id))
+  }
+
+  /// Removes directory rows of one retired generation in bounded, resumable
+  /// batches and deletes the resource row only in the final atomic step.
   async fn finalize_db_directory(&self, task: &DbRetireTask, budget: TimeoutBudget) -> Result<()> {
+    let org_id = task.org_id;
+    let engine = task.engine;
+    let db_id = task.db_id;
+    let generation = task.generation;
+    let task_key = db_retire_key(org_id, engine, db_id, generation);
+    let resource_key = db_resource_key(org_id, db_id);
     let mut attempt = 1;
     loop {
       check_budget(&budget)?;
       let ts = self.backend.tso().await?;
-      let org_id = task.org_id;
-      let engine = task.engine;
-      let db_id = task.db_id;
-      let generation = task.generation;
-      let resource_key = db_resource_key(org_id, db_id);
+      let Some(task_raw) = self.get_one(&task_key, ts, budget).await? else {
+        return Ok(());
+      };
+      let current = DbRetireTask::decode(&task_raw)?;
+      if current.org_id != org_id
+        || current.engine != engine
+        || current.db_id != db_id
+        || current.generation != generation
+      {
+        return Err(Error::CorruptValue);
+      }
       let Some(resource_raw) = self.get_one(&resource_key, ts, budget).await? else {
-        let task_key = db_retire_key(org_id, engine, db_id, generation);
-        if self.get_one(&task_key, ts, budget).await?.is_some() {
-          let _ = self
-            .mutate(
-              ts,
-              vec![MutationEntry::delete(&task_key).with_assertion(Assertion::Exist)],
-              &task_key,
-              budget,
-            )
-            .await;
-        }
+        self
+          .mutate(
+            ts,
+            vec![MutationEntry::delete(&task_key).with_assertion(Assertion::Exist)],
+            &task_key,
+            budget,
+          )
+          .await?;
         return Ok(());
       };
       let resource = DbResource::decode(&resource_raw)?;
@@ -372,114 +489,203 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
       {
         return Err(Error::CorruptValue);
       }
-      let mut mutation_li = Vec::new();
-      if self.get_one(&org_key(org_id), ts, budget).await?.is_some() {
-        mutation_li.push(MutationEntry::lock(&org_key(org_id)).with_assertion(Assertion::Exist));
-      }
-      let name_key = db_name_key(org_id, resource.namespace, engine, resource.name.as_str());
-      if let Some(name_raw) = self.get_one(&name_key, ts, budget).await?
-        && decode_u64_be(&name_raw)? == generation
-      {
-        mutation_li.push(MutationEntry::delete(&name_key).with_assertion(Assertion::Exist));
-      }
-      let install_key = db_install_key(org_id, generation);
-      if let Some(install_raw) = self.get_one(&install_key, ts, budget).await? {
-        let locator = parse_install_locator(&install_raw)?;
-        if locator.db_id != db_id {
-          return Err(Error::CorruptValue);
-        }
-        let login = format!("db_{}", db_id.get());
-        let role_key = org_role_key(org_id, engine, locator.role_id);
-        if let Some(role_raw) = self.get_one(&role_key, ts, budget).await? {
-          let role = OrgRole::decode(&role_raw)?;
-          if role.org_id != org_id
-            || role.engine != engine
-            || role.role_id != locator.role_id
-            || role.allowed_db_id != Some(db_id)
-          {
-            return Err(Error::CorruptValue);
-          }
-          mutation_li.push(MutationEntry::delete(&role_key).with_assertion(Assertion::Exist));
-          let role_name_key = org_role_name_key(org_id, engine, &login);
-          if let Some(raw) = self.get_one(&role_name_key, ts, budget).await?
-            && decode_u64_be(&raw)? == locator.role_id.get()
-          {
-            mutation_li
-              .push(MutationEntry::delete(&role_name_key).with_assertion(Assertion::Exist));
-          }
-        }
-        let user_key = user_key(org_id, locator.user_id);
-        if let Some(raw) = self.get_one(&user_key, ts, budget).await?
-          && let Ok(user_row) = UserRecord::decode(&raw)
-          && user_row.org_id == org_id
-          && user_row.user_id == locator.user_id
-          && user_row.name.as_str() == login.as_str()
-          && user_row.dedicated_db_id == Some(db_id)
-        {
-          mutation_li.push(MutationEntry::delete(&user_key).with_assertion(Assertion::Exist));
-          mutation_li.push(MutationEntry::delete(&user_org_index_key(locator.user_id)));
-          let name_key = user_name_key(org_id, &login);
-          if let Some(raw) = self.get_one(&name_key, ts, budget).await?
-            && decode_u64_be(&raw)? == locator.user_id.get()
-          {
-            mutation_li.push(MutationEntry::delete(&name_key).with_assertion(Assertion::Exist));
-          }
-          for (rev_key, _) in self
-            .scan_prefix(grant_user_prefix(org_id, locator.user_id), ts, budget)
-            .await?
-          {
-            if let Some((_, _, grant_db)) = parse_grant_rev_key(&rev_key) {
-              mutation_li.push(MutationEntry::delete(&rev_key));
-              mutation_li.push(MutationEntry::delete(&grant_key(
-                org_id,
-                grant_db,
-                locator.user_id,
+      let (mut stage, mut cursor) = decode_dir_cursor(&current.cursor)?;
+      let (mutation_li, final_step) = loop {
+        match stage {
+          DIR_STAGE_GRANT_DB => {
+            let prefix = grant_db_prefix(org_id, db_id);
+            let pair_li = self.scan_retire_page(&prefix, &cursor, ts, budget).await?;
+            if pair_li.is_empty() {
+              stage = DIR_STAGE_GRANT_USER;
+              cursor.clear();
+              continue;
+            }
+            let full = pair_li.len() == RETIRE_BATCH_ROWS as usize;
+            let next_cursor = if full {
+              next_key(&pair_li.last().ok_or(Error::CorruptKey)?.0)
+            } else {
+              Vec::new()
+            };
+            let next_stage = if full {
+              DIR_STAGE_GRANT_DB
+            } else {
+              DIR_STAGE_GRANT_USER
+            };
+            let mut mutation_li = Vec::with_capacity(pair_li.len() * 2 + 1);
+            for (fwd_key, _) in &pair_li {
+              let Some((_, grant_db, grant_user)) = parse_grant_key(fwd_key) else {
+                return Err(Error::CorruptKey);
+              };
+              if grant_db != db_id {
+                return Err(Error::CorruptKey);
+              }
+              mutation_li.push(MutationEntry::delete(fwd_key));
+              mutation_li.push(MutationEntry::delete(&grant_rev_key(
+                org_id, grant_user, grant_db,
               )));
             }
+            let mut next = current.clone();
+            next.cursor = encode_dir_cursor(next_stage, next_cursor);
+            mutation_li.push(
+              MutationEntry::put(&task_key, &next.encode()?).with_assertion(Assertion::Exist),
+            );
+            break (mutation_li, false);
           }
+          DIR_STAGE_GRANT_USER => {
+            let Some(user_id) = self
+              .retire_dedicated_user(org_id, db_id, generation, ts, budget)
+              .await?
+            else {
+              stage = DIR_STAGE_TICKET;
+              cursor.clear();
+              continue;
+            };
+            let prefix = grant_user_prefix(org_id, user_id);
+            let pair_li = self.scan_retire_page(&prefix, &cursor, ts, budget).await?;
+            if pair_li.is_empty() {
+              stage = DIR_STAGE_TICKET;
+              cursor.clear();
+              continue;
+            }
+            let full = pair_li.len() == RETIRE_BATCH_ROWS as usize;
+            let next_cursor = if full {
+              next_key(&pair_li.last().ok_or(Error::CorruptKey)?.0)
+            } else {
+              Vec::new()
+            };
+            let next_stage = if full {
+              DIR_STAGE_GRANT_USER
+            } else {
+              DIR_STAGE_TICKET
+            };
+            let mut mutation_li = Vec::with_capacity(pair_li.len() * 2 + 1);
+            for (rev_key, _) in &pair_li {
+              let Some((_, _, grant_db)) = parse_grant_rev_key(rev_key) else {
+                return Err(Error::CorruptKey);
+              };
+              mutation_li.push(MutationEntry::delete(rev_key));
+              mutation_li.push(MutationEntry::delete(&grant_key(
+                org_id, grant_db, user_id,
+              )));
+            }
+            let mut next = current.clone();
+            next.cursor = encode_dir_cursor(next_stage, next_cursor);
+            mutation_li.push(
+              MutationEntry::put(&task_key, &next.encode()?).with_assertion(Assertion::Exist),
+            );
+            break (mutation_li, false);
+          }
+          DIR_STAGE_TICKET => {
+            // Keep one tombstone per ticket row so replaying an old ticket is
+            // explicitly rejected instead of matching a later resource.
+            let prefix = db_request_org_prefix(org_id);
+            let pair_li = self.scan_retire_page(&prefix, &cursor, ts, budget).await?;
+            if pair_li.is_empty() {
+              stage = DIR_STAGE_FINAL;
+              cursor.clear();
+              continue;
+            }
+            let full = pair_li.len() == RETIRE_BATCH_ROWS as usize;
+            let next_cursor = if full {
+              next_key(&pair_li.last().ok_or(Error::CorruptKey)?.0)
+            } else {
+              Vec::new()
+            };
+            let next_stage = if full {
+              DIR_STAGE_TICKET
+            } else {
+              DIR_STAGE_FINAL
+            };
+            let mut mutation_li = Vec::with_capacity(pair_li.len() + 1);
+            for (key, raw) in &pair_li {
+              if raw.as_slice() == [0] {
+                continue;
+              }
+              if let Ok(row) = DbReservation::decode(org_id, raw)
+                && row.token == generation
+                && row.engine == engine
+              {
+                mutation_li.push(MutationEntry::put(key, &[0]).with_assertion(Assertion::Exist));
+              }
+            }
+            let mut next = current.clone();
+            next.cursor = encode_dir_cursor(next_stage, next_cursor);
+            mutation_li.push(
+              MutationEntry::put(&task_key, &next.encode()?).with_assertion(Assertion::Exist),
+            );
+            break (mutation_li, false);
+          }
+          DIR_STAGE_FINAL => {
+            let mut mutation_li = Vec::new();
+            if self.get_one(&org_key(org_id), ts, budget).await?.is_some() {
+              mutation_li
+                .push(MutationEntry::lock(&org_key(org_id)).with_assertion(Assertion::Exist));
+            }
+            let name_key =
+              db_name_key(org_id, resource.namespace, engine, resource.name.as_str());
+            if let Some(name_raw) = self.get_one(&name_key, ts, budget).await?
+              && decode_u64_be(&name_raw)? == generation
+            {
+              mutation_li.push(MutationEntry::delete(&name_key).with_assertion(Assertion::Exist));
+            }
+            let install_key = db_install_key(org_id, generation);
+            if let Some(install_raw) = self.get_one(&install_key, ts, budget).await? {
+              let locator = parse_install_locator(&install_raw)?;
+              if locator.db_id != db_id {
+                return Err(Error::CorruptValue);
+              }
+              let login = format!("db_{}", db_id.get());
+              let role_key = org_role_key(org_id, engine, locator.role_id);
+              if let Some(role_raw) = self.get_one(&role_key, ts, budget).await? {
+                let role = OrgRole::decode(&role_raw)?;
+                if role.org_id != org_id
+                  || role.engine != engine
+                  || role.role_id != locator.role_id
+                  || role.allowed_db_id != Some(db_id)
+                {
+                  return Err(Error::CorruptValue);
+                }
+                mutation_li.push(MutationEntry::delete(&role_key).with_assertion(Assertion::Exist));
+                let role_name_key = org_role_name_key(org_id, engine, &login);
+                if let Some(raw) = self.get_one(&role_name_key, ts, budget).await?
+                  && decode_u64_be(&raw)? == locator.role_id.get()
+                {
+                  mutation_li
+                    .push(MutationEntry::delete(&role_name_key).with_assertion(Assertion::Exist));
+                }
+              }
+              let user_key = user_key(org_id, locator.user_id);
+              if let Some(raw) = self.get_one(&user_key, ts, budget).await?
+                && let Ok(user_row) = UserRecord::decode(&raw)
+                && user_row.org_id == org_id
+                && user_row.user_id == locator.user_id
+                && user_row.name.as_str() == login.as_str()
+                && user_row.dedicated_db_id == Some(db_id)
+              {
+                mutation_li.push(MutationEntry::delete(&user_key).with_assertion(Assertion::Exist));
+                mutation_li.push(MutationEntry::delete(&user_org_index_key(locator.user_id)));
+                let name_key = user_name_key(org_id, &login);
+                if let Some(raw) = self.get_one(&name_key, ts, budget).await?
+                  && decode_u64_be(&raw)? == locator.user_id.get()
+                {
+                  mutation_li.push(MutationEntry::delete(&name_key).with_assertion(Assertion::Exist));
+                }
+              }
+              mutation_li.push(MutationEntry::delete(&install_key).with_assertion(Assertion::Exist));
+            }
+            mutation_li.push(MutationEntry::delete(&resource_key).with_assertion(Assertion::Exist));
+            mutation_li.push(MutationEntry::delete(&db_org_index_key(db_id)));
+            mutation_li.push(MutationEntry::delete(&task_key).with_assertion(Assertion::Exist));
+            break (mutation_li, true);
+          }
+          _ => return Err(Error::CorruptValue),
         }
-        mutation_li.push(MutationEntry::delete(&install_key).with_assertion(Assertion::Exist));
-      }
-      // Remove every grant that admitted users into this database generation.
-      for (fwd_key, _) in self
-        .scan_all(grant_db_prefix(org_id, db_id), ts, budget)
-        .await?
-      {
-        let Some((_, grant_db, grant_user)) = parse_grant_key(&fwd_key) else {
-          return Err(Error::CorruptKey);
-        };
-        if grant_db != db_id {
-          return Err(Error::CorruptKey);
+      };
+      match self.mutate(ts, mutation_li, &task_key, budget).await {
+        Ok(_) if final_step => return Ok(()),
+        Ok(_) => {
+          attempt = 1;
         }
-        mutation_li.push(MutationEntry::delete(&fwd_key));
-        mutation_li.push(MutationEntry::delete(&grant_rev_key(
-          org_id, grant_user, grant_db,
-        )));
-      }
-      // Keep one tombstone per ticket row so replaying an old ticket is
-      // explicitly rejected instead of matching a later resource.
-      for (key, raw) in self
-        .scan_all(db_request_org_prefix(org_id), ts, budget)
-        .await?
-      {
-        if raw == [0] {
-          continue;
-        }
-        if let Ok(row) = DbReservation::decode(org_id, &raw)
-          && row.token == generation
-          && row.engine == engine
-        {
-          mutation_li.push(MutationEntry::put(&key, &[0]).with_assertion(Assertion::Exist));
-        }
-      }
-      mutation_li.push(MutationEntry::delete(&resource_key).with_assertion(Assertion::Exist));
-      mutation_li.push(MutationEntry::delete(&db_org_index_key(db_id)));
-      mutation_li.push(
-        MutationEntry::delete(&db_retire_key(org_id, engine, db_id, generation))
-          .with_assertion(Assertion::Exist),
-      );
-      match self.mutate(ts, mutation_li, &resource_key, budget).await {
-        Ok(_) => return Ok(()),
         Err(Error::Kv(err)) if is_cas_conflict(&err) && attempt < MAX_CAS_ROUND => {
           cas_backoff_wait(attempt, budget).await?;
           attempt += 1;

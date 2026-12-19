@@ -605,9 +605,6 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
           Vec::new()
         };
         let mut mutation_li = Vec::with_capacity(pair_li.len() * 2 + 2);
-        if progress_present {
-          mutation_li.push(MutationEntry::lock(&progress_key).with_assertion(Assertion::Exist));
-        }
         mutation_li.push(
           MutationEntry::put(
             &progress_key,
