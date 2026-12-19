@@ -398,10 +398,7 @@ impl<B: KvClient> Catalog<B> {
         return Ok(TableLockAcquire::Acquired);
       }
       let next = TableLockHolder { owner_id, mode };
-      let mut mutation_li = Vec::with_capacity(
-        2_usize
-          .saturating_add(stale_key_li.len()),
-      );
+      let mut mutation_li = Vec::with_capacity(2_usize.saturating_add(stale_key_li.len()));
       for key in &stale_key_li {
         mutation_li.push(MutationEntry::delete(key).with_assertion(Assertion::Exist));
       }
