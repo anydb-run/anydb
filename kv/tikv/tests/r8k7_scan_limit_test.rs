@@ -38,6 +38,8 @@ use prost::Message;
 use support::{H2Server, bootstrap_channel, encode, ok_header, send_unary};
 
 type TestResult = Result<(), Box<dyn Error>>;
+type RawRow = (Vec<u8>, Vec<u8>);
+type Dataset = Vec<RawRow>;
 
 /// Largest row count one region scan request may carry.
 const SCAN_REQ_ROW_MAX: u32 = 256;
@@ -51,7 +53,7 @@ enum PdRequest {
 }
 
 enum PdReply {
-  Region(Option<PdRegion>),
+  Region(Option<Box<PdRegion>>),
   Scan(Vec<PdRegion>),
 }
 
@@ -198,7 +200,7 @@ fn pd_region(id: u64, start_phys: &[u8], end_phys: &[u8], version: u64) -> PdReg
   }
 }
 
-fn dataset(codec: &KeyspaceCodec, cnt: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+fn dataset(codec: &KeyspaceCodec, cnt: usize) -> Dataset {
   (0..cnt)
     .map(|idx| {
       let key = format!("k{idx:06}").into_bytes();
@@ -244,7 +246,7 @@ fn scan_batch_resp(req: &BatchReq, pair_li: Vec<kvrpcpb::KvPair>) -> BatchResp {
   }
 }
 
-fn scan_rows(dataset: &[(Vec<u8>, Vec<u8>)], scan: &kvrpcpb::ScanRequest) -> Vec<kvrpcpb::KvPair> {
+fn scan_rows(dataset: &[RawRow], scan: &kvrpcpb::ScanRequest) -> Vec<kvrpcpb::KvPair> {
   let mut rows: Vec<_> = dataset
     .iter()
     .filter(|(key, _)| {
@@ -275,7 +277,7 @@ fn scan_rows(dataset: &[(Vec<u8>, Vec<u8>)], scan: &kvrpcpb::ScanRequest) -> Vec
 }
 
 fn spawn_scan_store(
-  dataset: Rc<Vec<(Vec<u8>, Vec<u8>)>>,
+  dataset: Rc<Dataset>,
   limit_log: Rc<RefCell<Vec<u32>>>,
 ) -> Result<MockBatchStore, Box<dyn Error>> {
   spawn_batch_store(Rc::new(move |_, req| {
@@ -293,7 +295,7 @@ fn spawn_scan_store(
 }
 
 fn spawn_lock_retry_store(
-  dataset: Rc<Vec<(Vec<u8>, Vec<u8>)>>,
+  dataset: Rc<Dataset>,
   limit_log: Rc<RefCell<Vec<u32>>>,
 ) -> Result<MockBatchStore, Box<dyn Error>> {
   let locked_once = Rc::new(Cell::new(false));
@@ -349,7 +351,7 @@ async fn single_region_client(
     Rc::new(move |req| {
       let region = region.clone();
       match req {
-        PdRequest::Region(_) => Box::pin(async move { PdReply::Region(Some(region)) }),
+        PdRequest::Region(_) => Box::pin(async move { PdReply::Region(Some(Box::new(region))) }),
         PdRequest::Scan => Box::pin(async move { PdReply::Scan(vec![region]) }),
       }
     }),
@@ -425,7 +427,7 @@ fn r8k7_cross_region_scan_and_reverse_scan_stay_bounded() -> TestResult {
             } else {
               r2
             };
-            Box::pin(async move { PdReply::Region(Some(reply)) })
+            Box::pin(async move { PdReply::Region(Some(Box::new(reply))) })
           }
           PdRequest::Scan => {
             let region_li = vec![r1, r2];

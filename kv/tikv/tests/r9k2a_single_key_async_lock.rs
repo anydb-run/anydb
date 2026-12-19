@@ -260,10 +260,12 @@ fn r9k2a_multi_key_forbid_one_pc_keeps_async_commit() -> TestResult {
     txn.put(b"z", b"2")?;
     let outcome = txn.commit().await?;
     assert_eq!(outcome.kind, CommitKind::AsyncCommit);
-    let prewrite_req_li = backend.prewrite_req_li.borrow();
-    assert_eq!(prewrite_req_li.len(), 1);
-    assert!(prewrite_req_li[0].use_async_commit);
-    assert_eq!(prewrite_req_li[0].secondary_li, [b"z".to_vec()]);
+    {
+      let prewrite_req_li = backend.prewrite_req_li.borrow();
+      assert_eq!(prewrite_req_li.len(), 1);
+      assert!(prewrite_req_li[0].use_async_commit);
+      assert_eq!(prewrite_req_li[0].secondary_li, [b"z".to_vec()]);
+    }
     hio::yield_now().await;
     assert_eq!(backend.commit_req_li.borrow().len(), 1);
     Ok::<(), KvError>(())

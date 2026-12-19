@@ -45,6 +45,9 @@ use prost::Message;
 use support::{H2Server, bootstrap_channel, encode, ok_header, send_unary};
 
 type TestResult = Result<(), Box<dyn Error>>;
+type RawRow = (Vec<u8>, Vec<u8>);
+type Dataset = Vec<RawRow>;
+type SharedRowLog = Rc<RefCell<Vec<RawRow>>>;
 
 type PdFuture = Pin<Box<dyn Future<Output = PdReply>>>;
 type PdHandler = Rc<dyn Fn(PdRequest) -> PdFuture>;
@@ -55,8 +58,12 @@ enum PdRequest {
 }
 
 enum PdReply {
-  Region(Option<PdRegion>),
+  Region(Option<Box<PdRegion>>),
   Scan(Vec<PdRegion>),
+}
+
+fn region_reply(region: Option<PdRegion>) -> PdReply {
+  PdReply::Region(region.map(Box::new))
 }
 
 struct RoutePd {
@@ -119,7 +126,7 @@ async fn spawn_route_pd(store_addr: String, handler: PdHandler) -> Result<RouteP
           PdRequest::Scan(scan) => scan.range_li.len(),
         };
         let pd_region = match handler(request).await {
-          PdReply::Region(region) => region,
+          PdReply::Region(region) => region.map(|region| *region),
           PdReply::Scan(_) => None,
         };
         let (region, leader) = match pd_region {
@@ -164,7 +171,7 @@ async fn spawn_route_pd(store_addr: String, handler: PdHandler) -> Result<RouteP
 
 struct CoprStore {
   addr: String,
-  range_li: Rc<RefCell<Vec<(Vec<u8>, Vec<u8>)>>>,
+  range_li: SharedRowLog,
   stop: Option<oneshot::OneshotTx<()>>,
   task: JoinHandle<IoResult<()>>,
 }
@@ -181,7 +188,7 @@ impl CoprStore {
 async fn spawn_copr_store() -> Result<CoprStore, Box<dyn Error>> {
   let listener = listen((Ipv4Addr::LOCALHOST, 0))?;
   let addr = listener.local_addr()?.to_string();
-  let range_li: Rc<RefCell<Vec<(Vec<u8>, Vec<u8>)>>> = Rc::new(RefCell::new(Vec::new()));
+  let range_li: SharedRowLog = Rc::new(RefCell::new(Vec::new()));
   let srv_range = Rc::clone(&range_li);
   let (stop_tx, stop_rx) = oneshot::channel::<()>();
   let task = try_spawn_local(async move {
@@ -301,7 +308,7 @@ fn pb_region(id: u64, start_phys: &[u8], end_phys: &[u8], version: u64) -> Regio
   }
 }
 
-fn dataset(codec: &KeyspaceCodec, key_li: &[&[u8]]) -> Vec<(Vec<u8>, Vec<u8>)> {
+fn dataset(codec: &KeyspaceCodec, key_li: &[&[u8]]) -> Dataset {
   key_li
     .iter()
     .enumerate()
@@ -349,8 +356,8 @@ fn scan_batch_resp(req: &BatchReq, pair_li: Vec<kvrpcpb::KvPair>) -> BatchResp {
   }
 }
 
-fn scan_rows(dataset: &[(Vec<u8>, Vec<u8>)], scan: &kvrpcpb::ScanRequest) -> Vec<kvrpcpb::KvPair> {
-  let mut rows: Vec<(Vec<u8>, Vec<u8>)> = dataset
+fn scan_rows(dataset: &[RawRow], scan: &kvrpcpb::ScanRequest) -> Vec<kvrpcpb::KvPair> {
+  let mut rows: Vec<RawRow> = dataset
     .iter()
     .filter(|(key, _)| {
       if scan.reverse {
@@ -380,8 +387,8 @@ fn scan_rows(dataset: &[(Vec<u8>, Vec<u8>)], scan: &kvrpcpb::ScanRequest) -> Vec
 }
 
 fn spawn_scan_store(
-  dataset: Rc<Vec<(Vec<u8>, Vec<u8>)>>,
-  log: Rc<RefCell<Vec<(Vec<u8>, Vec<u8>)>>>,
+  dataset: Rc<Dataset>,
+  log: SharedRowLog,
 ) -> Result<MockBatchStore, Box<dyn Error>> {
   spawn_batch_store(Rc::new(move |_, req| {
     let dataset = Rc::clone(&dataset);
@@ -399,11 +406,11 @@ fn spawn_scan_store(
   }))
 }
 
-fn logical_rows(pair_li: &[(Vec<u8>, Vec<u8>)]) -> Vec<(Vec<u8>, Vec<u8>)> {
+fn logical_rows(pair_li: &[RawRow]) -> Vec<RawRow> {
   pair_li.to_vec()
 }
 
-fn expected_logical(key_li: &[&[u8]]) -> Vec<(Vec<u8>, Vec<u8>)> {
+fn expected_logical(key_li: &[&[u8]]) -> Vec<RawRow> {
   key_li
     .iter()
     .enumerate()
@@ -469,7 +476,7 @@ fn r8k1_reverse_single_region_crossing_keyspace_matches_forward_and_warms() -> T
         match req {
           PdRequest::Region(_) => {
             pd_calls.set(pd_calls.get() + 1);
-            Box::pin(async move { PdReply::Region(Some(pd_region)) })
+            Box::pin(async move { region_reply(Some(pd_region)) })
           }
           PdRequest::Scan(_) => Box::pin(async move { PdReply::Scan(vec![pd_region]) }),
         }
@@ -584,7 +591,7 @@ fn r8k1_reverse_boundary_aligned_keyspace_end_and_upper_strictly_decreases() -> 
             } else {
               None
             };
-            Box::pin(async move { PdReply::Region(reply) })
+            Box::pin(async move { region_reply(reply) })
           }
           PdRequest::Scan(_) => {
             let region_li = scan_regions.clone();
@@ -689,9 +696,9 @@ fn r8k1_reverse_gap_fails_instead_of_returning_partial_tail() -> TestResult {
               // GetRegion at the boundary starts at m; the predecessor lookup
               // gets a successful empty response, which is a gap here.
               let reply = if seq % 2 == 1 { Some(r2.clone()) } else { None };
-              Box::pin(async move { PdReply::Region(reply) })
+              Box::pin(async move { region_reply(reply) })
             } else {
-              Box::pin(async move { PdReply::Region(Some(r2.clone())) })
+              Box::pin(async move { region_reply(Some(r2.clone())) })
             }
           }
           PdRequest::Scan(_) => {
@@ -753,11 +760,11 @@ fn r8k1_reverse_second_region_timeout_fails_not_partial() -> TestResult {
             if req.region_key == mid_key {
               Box::pin(async move {
                 sleep(Duration::from_secs(1)).await;
-                PdReply::Region(Some(r2))
+                region_reply(Some(r2))
               })
             } else {
               let reply = Some(r2);
-              Box::pin(async move { PdReply::Region(reply) })
+              Box::pin(async move { region_reply(reply) })
             }
           }
           PdRequest::Scan(_) => {
@@ -842,7 +849,7 @@ fn r8k1_reverse_split_recovery_replays_unread_segment() -> TestResult {
       Rc::new(move |req| {
         pd_calls.set(pd_calls.get() + 1);
         match req {
-          PdRequest::Region(_) => Box::pin(async move { PdReply::Region(None) }),
+          PdRequest::Region(_) => Box::pin(async move { region_reply(None) }),
           PdRequest::Scan(_) => Box::pin(async move { PdReply::Scan(Vec::new()) }),
         }
       }),
@@ -913,9 +920,9 @@ fn r8k1_desc_copr_task_gap_fails_not_partial() -> TestResult {
               let seq = pd_mid_calls.get() + 1;
               pd_mid_calls.set(seq);
               let reply = if seq % 2 == 1 { Some(r2.clone()) } else { None };
-              Box::pin(async move { PdReply::Region(reply) })
+              Box::pin(async move { region_reply(reply) })
             } else {
-              Box::pin(async move { PdReply::Region(Some(r2.clone())) })
+              Box::pin(async move { region_reply(Some(r2.clone())) })
             }
           }
           PdRequest::Scan(_) => Box::pin(async move { PdReply::Scan(Vec::new()) }),
@@ -973,10 +980,10 @@ fn r8k1_desc_copr_single_page_second_page_timeout_fails() -> TestResult {
               pd_mid_calls.set(pd_mid_calls.get() + 1);
               Box::pin(async move {
                 sleep(Duration::from_secs(1)).await;
-                PdReply::Region(Some(r2))
+                region_reply(Some(r2))
               })
             } else {
-              Box::pin(async move { PdReply::Region(Some(r2)) })
+              Box::pin(async move { region_reply(Some(r2)) })
             }
           }
           PdRequest::Scan(_) => Box::pin(async move { PdReply::Scan(Vec::new()) }),

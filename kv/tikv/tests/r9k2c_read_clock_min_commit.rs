@@ -588,20 +588,22 @@ fn r9k2c_real_read_clears_expired_lock_with_fresh_clock() -> TestResult {
       1,
       "read resolution must fetch a fresh TSO"
     );
-    let checks = check_req_li.borrow();
-    assert_eq!(checks.len(), 1);
-    assert_eq!(checks[0].0, LOCK_TS);
-    assert_eq!(
-      checks[0].1, READ_TS,
-      "the true read timestamp must reach CheckTxnStatus as caller_start_ts"
-    );
-    assert_eq!(
-      checks[0].2, FRESH_TS,
-      "CheckTxnStatus current_ts must be a fresh TSO, not the frozen read timestamp"
-    );
-    let resolves = resolve_req_li.borrow();
-    assert_eq!(resolves.len(), 1);
-    assert_eq!(resolves[0], (LOCK_TS, 0));
+    {
+      let checks = check_req_li.borrow();
+      assert_eq!(checks.len(), 1);
+      assert_eq!(checks[0].0, LOCK_TS);
+      assert_eq!(
+        checks[0].1, READ_TS,
+        "the true read timestamp must reach CheckTxnStatus as caller_start_ts"
+      );
+      assert_eq!(
+        checks[0].2, FRESH_TS,
+        "CheckTxnStatus current_ts must be a fresh TSO, not the frozen read timestamp"
+      );
+      let resolves = resolve_req_li.borrow();
+      assert_eq!(resolves.len(), 1);
+      assert_eq!(resolves[0], (LOCK_TS, 0));
+    }
     test.shutdown().await;
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -683,19 +685,21 @@ fn r9k2c_real_read_bypasses_min_commit_ts_pushed_without_waiting() -> TestResult
       "bypassed lock must not issue ResolveLock"
     );
     assert_eq!(test.pd.tso_cnt.get(), 1);
-    let checks = check_req_li.borrow();
-    assert_eq!(checks.len(), 1);
-    assert_eq!(checks[0].0, LOCK_TS);
-    assert_eq!(checks[0].1, READ_TS);
-    assert_eq!(checks[0].2, FRESH_TS);
-    let log = get_log.borrow();
-    assert_eq!(log.len(), 2);
-    assert_eq!(log[0].0, READ_TS);
-    assert!(log[0].1.is_empty());
-    assert!(
-      log[1].1.contains(&LOCK_TS),
-      "the retried read must carry the bypassed lock as a resolved-lock hint"
-    );
+    {
+      let checks = check_req_li.borrow();
+      assert_eq!(checks.len(), 1);
+      assert_eq!(checks[0].0, LOCK_TS);
+      assert_eq!(checks[0].1, READ_TS);
+      assert_eq!(checks[0].2, FRESH_TS);
+      let log = get_log.borrow();
+      assert_eq!(log.len(), 2);
+      assert_eq!(log[0].0, READ_TS);
+      assert!(log[0].1.is_empty());
+      assert!(
+        log[1].1.contains(&LOCK_TS),
+        "the retried read must carry the bypassed lock as a resolved-lock hint"
+      );
+    }
     test.shutdown().await;
     Ok::<(), Box<dyn error::Error>>(())
   })?;

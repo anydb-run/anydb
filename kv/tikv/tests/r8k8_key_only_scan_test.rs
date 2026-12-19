@@ -39,6 +39,8 @@ use prost::Message;
 use support::{H2Server, bootstrap_channel, encode, ok_header, send_unary};
 
 type TestResult = Result<(), Box<dyn Error>>;
+type RawRow = (Vec<u8>, Vec<u8>);
+type Dataset = Vec<RawRow>;
 
 /// One scan request observed on the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,7 +58,7 @@ enum PdRequest {
 }
 
 enum PdReply {
-  Region(Option<PdRegion>),
+  Region(Option<Box<PdRegion>>),
   Scan(Vec<PdRegion>),
 }
 
@@ -219,7 +221,7 @@ fn pb_region(id: u64, start_phys: &[u8], end_phys: &[u8], version: u64) -> Regio
   }
 }
 
-fn dataset(codec: &KeyspaceCodec, cnt: usize, value: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+fn dataset(codec: &KeyspaceCodec, cnt: usize, value: &[u8]) -> Dataset {
   (0..cnt)
     .map(|idx| {
       let key = format!("k{idx:06}").into_bytes();
@@ -264,7 +266,7 @@ fn scan_batch_resp(req: &BatchReq, pair_li: Vec<kvrpcpb::KvPair>) -> BatchResp {
   }
 }
 
-fn scan_rows(dataset: &[(Vec<u8>, Vec<u8>)], scan: &kvrpcpb::ScanRequest) -> Vec<kvrpcpb::KvPair> {
+fn scan_rows(dataset: &[RawRow], scan: &kvrpcpb::ScanRequest) -> Vec<kvrpcpb::KvPair> {
   let mut rows: Vec<_> = dataset
     .iter()
     .filter(|(key, _)| {
@@ -307,7 +309,7 @@ fn record_call(
 }
 
 fn spawn_scan_store(
-  dataset: Rc<Vec<(Vec<u8>, Vec<u8>)>>,
+  dataset: Rc<Dataset>,
   log: Rc<RefCell<Vec<ScanCall>>>,
 ) -> Result<MockBatchStore, Box<dyn Error>> {
   spawn_batch_store(Rc::new(move |_, req| {
@@ -325,7 +327,7 @@ fn spawn_scan_store(
 }
 
 fn spawn_lock_retry_store(
-  dataset: Rc<Vec<(Vec<u8>, Vec<u8>)>>,
+  dataset: Rc<Dataset>,
   log: Rc<RefCell<Vec<ScanCall>>>,
 ) -> Result<MockBatchStore, Box<dyn Error>> {
   let locked_once = Rc::new(Cell::new(false));
@@ -382,7 +384,7 @@ async fn single_region_client(
     Rc::new(move |req| {
       let region = region.clone();
       match req {
-        PdRequest::Region => Box::pin(async move { PdReply::Region(Some(region)) }),
+        PdRequest::Region => Box::pin(async move { PdReply::Region(Some(Box::new(region))) }),
         PdRequest::Scan => Box::pin(async move { PdReply::Scan(vec![region]) }),
       }
     }),
@@ -603,14 +605,15 @@ fn r8k8_key_only_handles_region_split_and_lock_conflict() -> TestResult {
     let (client, pd, store) = single_region_client(codec, store, 450).await?;
     let key_li = client.scan_key(scan_req(&[], &[], 100)).await?;
     assert_eq!(key_li.len(), 5);
-    let call_li = log.borrow();
-    assert_eq!(
-      call_li.len(),
-      2,
-      "lock retry must reissue the key-only scan"
-    );
-    assert_key_only_zero_value(&call_li);
-    drop(call_li);
+    {
+      let call_li = log.borrow();
+      assert_eq!(
+        call_li.len(),
+        2,
+        "lock retry must reissue the key-only scan"
+      );
+      assert_key_only_zero_value(&call_li);
+    }
     pd.shutdown().await;
     store.shutdown().await;
     Ok::<(), Box<dyn Error>>(())

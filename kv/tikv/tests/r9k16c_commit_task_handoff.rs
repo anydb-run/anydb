@@ -9,7 +9,6 @@ use std::{
   cell::{Cell, RefCell},
   error,
   rc::Rc,
-  sync::atomic::{AtomicUsize, Ordering},
   time::Instant,
 };
 
@@ -29,15 +28,26 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 
 struct CountingAlloc;
 
-static ALLOCATED_BYTE: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+  static ALLOCATED_BYTE: Cell<usize> = const { Cell::new(0) };
+}
 
+fn note_alloc(size: usize) {
+  let _ = ALLOCATED_BYTE.try_with(|cell| cell.set(cell.get().saturating_add(size)));
+}
+
+// SAFETY: every method forwards the exact layout and pointer to `System`, and
+// the counter is thread-local, so no operation can race.
 unsafe impl GlobalAlloc for CountingAlloc {
   unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-    ALLOCATED_BYTE.fetch_add(layout.size(), Ordering::Relaxed);
+    note_alloc(layout.size());
+    // SAFETY: the caller upholds the `GlobalAlloc::alloc` contract and the
+    // layout is forwarded unchanged.
     unsafe { System.alloc(layout) }
   }
 
   unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+    // SAFETY: the pointer and layout come from a previous allocation.
     unsafe { System.dealloc(ptr, layout) }
   }
 }
@@ -46,7 +56,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
 static GLOBAL_ALLOC: CountingAlloc = CountingAlloc;
 
 fn allocated_byte() -> usize {
-  ALLOCATED_BYTE.load(Ordering::Relaxed)
+  ALLOCATED_BYTE.try_with(Cell::get).unwrap_or(0)
 }
 
 const KEY_CNT: usize = 512;

@@ -23,6 +23,8 @@ use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 type PairLi = Vec<(Vec<u8>, Vec<u8>)>;
+type KeyMap = BTreeMap<Vec<u8>, Vec<u8>>;
+type FlushMap = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
 
 #[derive(Default)]
 struct Stats {
@@ -49,8 +51,8 @@ impl Stats {
 struct MemKvClient {
   keyspace: KeyspaceCodec,
   window: Rc<AdaptiveWindow>,
-  committed: Rc<RefCell<BTreeMap<Vec<u8>, Vec<u8>>>>,
-  flushed: Rc<RefCell<BTreeMap<Vec<u8>, Option<Vec<u8>>>>>,
+  committed: Rc<RefCell<KeyMap>>,
+  flushed: Rc<RefCell<FlushMap>>,
   stats: Rc<Stats>,
 }
 
