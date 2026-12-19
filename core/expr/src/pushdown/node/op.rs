@@ -322,15 +322,35 @@ fn widens_numeric(kind: Option<SqlType>) -> bool {
   kind.is_none() || kind == Some(SqlType::Numeric) || is_integer(kind)
 }
 
+/// Whether a cast target honours a PostgreSQL type modifier.
+fn affects_cast_type_mod(to: SqlType) -> bool {
+  matches!(
+    to,
+    SqlType::Varchar
+      | SqlType::Char
+      | SqlType::Bpchar
+      | SqlType::Bit
+      | SqlType::VarBit
+      | SqlType::Numeric
+  )
+}
+
 /// Facts for a cast.
+///
+/// TiPB scalar functions carry no PostgreSQL type modifier, so a cast whose
+/// result depends on one can never be reproduced by the coprocessor.
 pub(super) fn cast_policy(
   to: SqlType,
+  type_mod: i32,
   child: NodeInfo,
   eval_policy: EvalPolicy,
 ) -> TiKvPushdownPolicy {
   let base = child.policy;
   if base == TiKvPushdownPolicy::LocalOnly {
     return base;
+  }
+  if type_mod >= 0 && affects_cast_type_mod(to) {
+    return TiKvPushdownPolicy::LocalOnly;
   }
   // The saturating overflow policy changes integer cast results, which TiKV
   // cannot reproduce.

@@ -1,6 +1,6 @@
 //! One slice of the scalar operator kernel.
 
-use core::str::FromStr;
+use core::str::{self, FromStr};
 use std::borrow::Cow;
 
 use anydb_base::{Datum, SqlDecimal, SqlType};
@@ -263,28 +263,172 @@ pub(crate) fn as_f64(datum: Datum<'_>) -> Result<f64> {
   })))
 }
 
+/// Binary float target used by text parsing and numeric conversion.
+trait FloatTarget: Copy {
+  const TYPE_NAME: &'static str;
+
+  fn parse_text(text: &str) -> Option<Self>;
+  fn is_infinite(self) -> bool;
+  fn is_nan(self) -> bool;
+  fn is_zero(self) -> bool;
+}
+
+impl FloatTarget for f32 {
+  const TYPE_NAME: &'static str = "real";
+
+  fn parse_text(text: &str) -> Option<Self> {
+    text.parse().ok()
+  }
+
+  fn is_infinite(self) -> bool {
+    f32::is_infinite(self)
+  }
+
+  fn is_nan(self) -> bool {
+    f32::is_nan(self)
+  }
+
+  fn is_zero(self) -> bool {
+    self == 0.0
+  }
+}
+
+impl FloatTarget for f64 {
+  const TYPE_NAME: &'static str = "double precision";
+
+  fn parse_text(text: &str) -> Option<Self> {
+    text.parse().ok()
+  }
+
+  fn is_infinite(self) -> bool {
+    f64::is_infinite(self)
+  }
+
+  fn is_nan(self) -> bool {
+    f64::is_nan(self)
+  }
+
+  fn is_zero(self) -> bool {
+    self == 0.0
+  }
+}
+
+/// Whether a literal explicitly names `NaN` or an infinity.
+fn is_special_float_text(text: &str) -> bool {
+  let body = text
+    .strip_prefix('+')
+    .or_else(|| text.strip_prefix('-'))
+    .unwrap_or(text);
+  body.eq_ignore_ascii_case("nan")
+    || body.eq_ignore_ascii_case("inf")
+    || body.eq_ignore_ascii_case("infinity")
+}
+
+/// Whether a numeric literal has a nonzero significand digit.
+fn mantissa_has_nonzero_digit(text: &str) -> bool {
+  let mantissa = text.split(['e', 'E']).next().unwrap_or(text);
+  mantissa.bytes().any(|byte| matches!(byte, b'1'..=b'9'))
+}
+
+/// Builds the invalid-text error for one float target.
+fn invalid_float_text<T: FloatTarget>(raw: &str) -> Error {
+  Error::InvalidText(Box::new(InvalidTextData {
+    ty: T::TYPE_NAME,
+    value: String::from(raw),
+  }))
+}
+
+/// Parses text directly at the target precision, rejecting finite overflow
+/// and underflow while keeping explicit NaN and infinity literals.
+fn parse_float_text<T: FloatTarget>(raw: &str) -> Result<T> {
+  let trimmed = raw.trim();
+  let value = T::parse_text(trimmed).ok_or_else(|| invalid_float_text::<T>(trimmed))?;
+  if is_special_float_text(trimmed) {
+    return Ok(value);
+  }
+  if value.is_nan() {
+    return Err(invalid_float_text::<T>(trimmed));
+  }
+  if value.is_infinite() {
+    return Err(Error::NumericOutOfRange("floating point overflow"));
+  }
+  if value.is_zero() && mantissa_has_nonzero_digit(trimmed) {
+    return Err(Error::NumericOutOfRange("floating point underflow"));
+  }
+  Ok(value)
+}
+
+/// Converts a finite decimal to `f64` with overflow and underflow checks.
+fn numeric_to_f64_checked(value: &SqlDecimal) -> Result<f64> {
+  if value.is_nan() {
+    return Ok(f64::NAN);
+  }
+  if value.is_infinite() {
+    return Ok(if value.is_negative() {
+      f64::NEG_INFINITY
+    } else {
+      f64::INFINITY
+    });
+  }
+  let wide = value
+    .to_f64_lossy()
+    .ok_or(Error::NumericOutOfRange("floating point conversion"))?;
+  if wide.is_infinite() {
+    return Err(Error::NumericOutOfRange("floating point overflow"));
+  }
+  if wide == 0.0 && !value.is_zero() {
+    return Err(Error::NumericOutOfRange("floating point underflow"));
+  }
+  Ok(wide)
+}
+
+/// Converts a finite decimal directly to `f32` without an `f64` round trip.
+fn numeric_to_f32_checked(value: &SqlDecimal) -> Result<f32> {
+  if value.is_nan() {
+    return Ok(f32::NAN);
+  }
+  if value.is_infinite() {
+    return Ok(if value.is_negative() {
+      f32::NEG_INFINITY
+    } else {
+      f32::INFINITY
+    });
+  }
+  let mut text = Vec::new();
+  value.write_text_bytes(&mut text);
+  let text =
+    str::from_utf8(&text).map_err(|_| Error::NumericInvalid("floating point conversion"))?;
+  parse_float_text::<f32>(text)
+}
+
+/// Narrows an `f64` to `f32`, rejecting finite overflow and underflow.
+fn narrow_f64_to_f32(value: f64) -> Result<f32> {
+  let narrow = value as f32;
+  if narrow.is_infinite() && value.is_finite() {
+    return Err(Error::NumericOutOfRange("floating point overflow"));
+  }
+  if narrow == 0.0 && value != 0.0 {
+    return Err(Error::NumericOutOfRange("floating point underflow"));
+  }
+  Ok(narrow)
+}
+
 /// Casts a numeric or text datum to `f64`.
 pub(crate) fn cast_to_f64(datum: Datum<'_>) -> Result<f64> {
   match datum {
-    Datum::Text(raw) => raw.trim().parse::<f64>().map_err(|_| {
-      Error::InvalidText(Box::new(InvalidTextData {
-        ty: "double precision",
-        value: String::from(raw.trim()),
-      }))
-    }),
+    Datum::Text(raw) => parse_float_text::<f64>(raw),
+    Datum::Numeric(value) => numeric_to_f64_checked(value),
     other => numeric_as_f64(other),
   }
 }
 
-/// Casts to `float4`, rejecting an overflow or underflow of the narrow type.
+/// Casts to `float4` at its own precision, rejecting overflow and underflow.
 pub(crate) fn cast_to_f32(value: Datum<'_>) -> Result<f32> {
-  let wide = cast_to_f64(value)?;
-  let narrow = wide as f32;
-  if narrow.is_infinite() && wide.is_finite() {
-    return Err(Error::NumericOutOfRange("floating point overflow"));
+  match value {
+    Datum::Text(raw) => parse_float_text::<f32>(raw),
+    Datum::Numeric(value) => numeric_to_f32_checked(value),
+    Datum::Float4(value) => Ok(value),
+    Datum::Float8(value) => narrow_f64_to_f32(value),
+    other => narrow_f64_to_f32(numeric_as_f64(other)?),
   }
-  if narrow == 0.0 && wide != 0.0 {
-    return Err(Error::NumericOutOfRange("floating point underflow"));
-  }
-  Ok(narrow)
 }

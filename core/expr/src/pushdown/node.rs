@@ -155,9 +155,9 @@ pub(super) fn evaluate(
         tail_escape: true,
       }
     }
-    ExprNode::Cast { arg, to, .. } => {
+    ExprNode::Cast { arg, to, type_mod } => {
       let child = child_info(memo, *arg);
-      let policy = cast_policy(*to, child, eval_policy);
+      let policy = cast_policy(*to, *type_mod, child, eval_policy);
       let numeric = *to == SqlType::Numeric;
       NodeInfo {
         policy,

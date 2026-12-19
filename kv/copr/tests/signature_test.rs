@@ -67,6 +67,42 @@ fn integer_to_real_cast_uses_int_signature() -> KvResult<()> {
 }
 
 #[test]
+fn type_mod_cast_is_rejected() -> KvResult<()> {
+  let hint_li = [ColumnHint::new(SqlType::Text)];
+  for (to, type_mod) in [
+    (SqlType::Varchar, 6),
+    (SqlType::Char, 6),
+    (SqlType::Bpchar, 8),
+    (SqlType::Bit, 8),
+    (SqlType::VarBit, 8),
+    (SqlType::Numeric, 655_364),
+  ] {
+    let node_li = [
+      ExprNode::Column(0),
+      ExprNode::Cast {
+        arg: ExprId(0),
+        to,
+        type_mod,
+      },
+    ];
+    assert!(
+      compile(&node_li, &[], ExprId(1), &hint_li).is_err(),
+      "typed cast to {to:?} must not compile"
+    );
+  }
+  let plain = [
+    ExprNode::Column(0),
+    ExprNode::Cast {
+      arg: ExprId(0),
+      to: SqlType::Varchar,
+      type_mod: -1,
+    },
+  ];
+  compile(&plain, &[], ExprId(1), &hint_li)?;
+  Ok(())
+}
+
+#[test]
 fn date_column_comparison_uses_stored_int_wire() -> KvResult<()> {
   let hint_li = [
     ColumnHint::new(SqlType::Date),

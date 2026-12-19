@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 
-use anydb_base::SqlType;
+use anydb_base::{Error as BaseError, SqlType};
 use anydb_expr::{
   BinaryOp, ColumnHint, EvalPolicy, ExprId, ExprIr, ExprNode, FuncId, ParamValue, SchemaHint,
   UnaryOp, is_tikv_pushable,
@@ -343,7 +343,12 @@ fn compile_node(
         vec![eq, null_expr(left_kind), left_expr],
       ))
     }
-    ExprNode::Cast { arg, to, .. } => {
+    ExprNode::Cast { arg, to, type_mod } => {
+      if *type_mod >= 0 && cast_type_mod_affected(*to) {
+        return Err(KvError::Base(BaseError::Unsupported(
+          "cast with a type modifier cannot be pushed to tikv",
+        )));
+      }
       let child = compile_node(ir, *arg, schema, memo)?;
       let from = wire_kind(infer_kind(ir, *arg, schema, memo));
       Ok(scalar(cast_sig(from, wire_kind(*to))?, *to, vec![child]))
@@ -645,6 +650,19 @@ fn case_when_sig(kind: Kind) -> ScalarFuncSig {
     Kind::Vector => ScalarFuncSig::CaseWhenVectorFloat32,
     _ => ScalarFuncSig::CaseWhenInt,
   }
+}
+
+/// Whether a cast target honours a PostgreSQL type modifier.
+fn cast_type_mod_affected(to: SqlType) -> bool {
+  matches!(
+    to,
+    SqlType::Varchar
+      | SqlType::Char
+      | SqlType::Bpchar
+      | SqlType::Bit
+      | SqlType::VarBit
+      | SqlType::Numeric
+  )
 }
 
 /// Cast signature from one family to another.

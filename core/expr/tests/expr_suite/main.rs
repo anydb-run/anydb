@@ -27,6 +27,7 @@ mod pad_test;
 mod pushdown_numeric_locale_test;
 mod pushdown_param_test;
 mod pushdown_test;
+mod r10k14_cast_test;
 mod r3a3_test;
 mod r9p4_cast_typmod_test;
 mod regex_cache_test;

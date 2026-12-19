@@ -485,9 +485,9 @@ pub(crate) fn parse_integer(raw: &str, to: SqlType) -> Result<Datum<'static>> {
   signed_datum(to, value.get())
 }
 
-/// Rounds a float to `i128`.
+/// Rounds a float to `i128` using banker's rounding.
 pub(crate) fn float_to_i128(value: f64) -> Result<i128> {
-  let rounded = value.round();
+  let rounded = value.round_ties_even();
   // `i128::MAX as f64` rounds to 2^127, so the exclusive bound is the exact
   // magnitude of `i128::MIN`; otherwise `2^127` would saturate silently.
   if !rounded.is_finite() || rounded < i128::MIN as f64 || rounded >= -(i128::MIN as f64) {
@@ -496,9 +496,9 @@ pub(crate) fn float_to_i128(value: f64) -> Result<i128> {
   Ok(rounded as i128)
 }
 
-/// Rounds a float to `u128`.
+/// Rounds a float to `u128` using banker's rounding.
 pub(crate) fn float_to_u128(value: f64) -> Result<u128> {
-  let rounded = value.round();
+  let rounded = value.round_ties_even();
   // `u128::MAX as f64` rounds to 2^128; `exp2(128.0)` is exact in IEEE-754.
   if !rounded.is_finite() || rounded < 0.0 || rounded >= 128.0_f64.exp2() {
     return Err(out_of_range());
