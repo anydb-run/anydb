@@ -36,7 +36,8 @@ pub use error::{Error, Result};
 pub use fence::{SchemaFence, check_schema_fence};
 pub use key::{
   AUTOID_KIND_COLUMN, AutoIdRowKey, CatalogNameKind, DATABASE_LAST_SYSTEM_OID, FIRST_USER_OID,
-  FIRST_USER_PHYS_TABLE_ID, META_STREAM_END, MetaNameKeyParts, SYS_ADVISORY_LOCK, SYS_AUTOID,
+  FIRST_USER_PHYS_TABLE_ID, META_STREAM_END, MetaNameKeyParts, REPL_NAME_MAX_LEN,
+  SYS_ADVISORY_LOCK, SYS_AUTOID,
   SYS_CANCEL_SIGNAL, SYS_COLD_MANIFEST, SYS_DDL_JOB, SYS_DDL_LEASE, SYS_GC_LEASE,
   SYS_GC_LEASE_TABLE, SYS_GC_TASK, SYS_HNSW_INTENT, SYS_IVM_LEASE, SYS_META_DB, SYS_META_ENUM,
   SYS_META_EXT, SYS_META_NAME, SYS_META_OBJ, SYS_META_OID, SYS_META_POLICY, SYS_META_PUB,
@@ -58,8 +59,9 @@ pub use key::{
   meta_stream_range, node_lease_key, node_lease_prefix, obj_db_prefix, obj_key, obj_schema_prefix,
   oid_db_prefix, oid_key, oid_value, parse_autoid_key, parse_cancel_signal_key, parse_db_key,
   parse_db_name_key, parse_meta_name_key, parse_meta_object_key, parse_obj_key, parse_oid_db_key,
-  parse_schema_key, parse_schema_ver_key, parse_table_lock_holder_key, policy_key, policy_prefix,
-  pub_key, pub_prefix, repl_slot_key, repl_slot_prefix, repl_snapshot_key, repl_snapshot_prefix,
+  parse_repl_slot_key, parse_repl_snapshot_key, parse_schema_key, parse_schema_ver_key,
+  parse_table_lock_holder_key, policy_key, policy_prefix, pub_key, pub_prefix, repl_slot_key,
+  repl_slot_prefix, repl_snapshot_key, repl_snapshot_prefix,
   schema_db_prefix, schema_diff_db_prefix, schema_diff_key, schema_diff_prefix, schema_key,
   schema_ver_db_prefix, schema_ver_key, schema_ver_prefix, seq_key, seq_prefix,
   sub_key, sub_lease_key, sub_prefix, system_zone, table_boundary, table_id_of,

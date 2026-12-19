@@ -263,6 +263,9 @@ pub fn autoid_org_end(org_id: u64) -> Vec<u8> {
   }
 }
 
+/// Maximum byte length of a replication slot or snapshot name.
+pub const REPL_NAME_MAX_LEN: usize = 63;
+
 /// Prefix of every replication slot of one database.
 pub fn repl_slot_prefix(org_id: u64, db_id: u64) -> Vec<u8> {
   let mut out = table_prefix_with(SYS_REPL_SLOT, ID_LEN * 2);
@@ -271,12 +274,20 @@ pub fn repl_slot_prefix(org_id: u64, db_id: u64) -> Vec<u8> {
   out
 }
 
-/// Key of one replication slot.
-pub fn repl_slot_key(org_id: u64, db_id: u64, slot_id: u64) -> Vec<u8> {
+/// Key of one replication slot: `SYS_REPL_SLOT(org, db, name)`.
+///
+/// The complete name is stored verbatim after the fixed prefix, so distinct
+/// legal names never share a row and the key decodes back to the exact name.
+pub fn repl_slot_key(org_id: u64, db_id: u64, name: &str) -> Vec<u8> {
   let mut out = repl_slot_prefix(org_id, db_id);
-  out.reserve(ID_LEN);
-  push_u64(&mut out, slot_id);
+  out.reserve(name.len());
+  out.extend_from_slice(name.as_bytes());
   out
+}
+
+/// Parses one replication slot key into `(org, database, name)`.
+pub fn parse_repl_slot_key(key: &[u8]) -> Option<(u64, u64, &str)> {
+  parse_repl_name_key(key, SYS_REPL_SLOT)
 }
 
 /// Prefix of every exported replication snapshot of one database.
@@ -287,12 +298,36 @@ pub fn repl_snapshot_prefix(org_id: u64, db_id: u64) -> Vec<u8> {
   out
 }
 
-/// Key of one exported replication snapshot.
-pub fn repl_snapshot_key(org_id: u64, db_id: u64, snapshot_id: u64) -> Vec<u8> {
+/// Key of one exported replication snapshot: `SYS_REPL_SNAPSHOT(org, db, name)`.
+///
+/// Like the slot key, the full snapshot name is stored verbatim so the mapping
+/// from a legal name to its row is injective and reversible.
+pub fn repl_snapshot_key(org_id: u64, db_id: u64, name: &str) -> Vec<u8> {
   let mut out = repl_snapshot_prefix(org_id, db_id);
-  out.reserve(ID_LEN);
-  push_u64(&mut out, snapshot_id);
+  out.reserve(name.len());
+  out.extend_from_slice(name.as_bytes());
   out
+}
+
+/// Parses one exported snapshot key into `(org, database, name)`.
+pub fn parse_repl_snapshot_key(key: &[u8]) -> Option<(u64, u64, &str)> {
+  parse_repl_name_key(key, SYS_REPL_SNAPSHOT)
+}
+
+/// Parses `(org, database, name)` shared by the replication tables.
+///
+/// Rejects another table prefix, a missing or overlong name, and any tail that
+/// is not valid UTF-8.
+fn parse_repl_name_key(key: &[u8], table_id: i64) -> Option<(u64, u64, &str)> {
+  let raw = strip_table_prefix(key, table_id)?;
+  let head_len = ID_LEN * 2;
+  if raw.len() <= head_len || raw.len() > head_len + REPL_NAME_MAX_LEN {
+    return None;
+  }
+  let org_id = read_u64(raw.get(..ID_LEN)?)?;
+  let db_id = read_u64(raw.get(ID_LEN..head_len)?)?;
+  let name = str::from_utf8(raw.get(head_len..)?).ok()?;
+  Some((org_id, db_id, name))
 }
 
 /// Tag of a quarantined `SYS_GC_TASK` row.
@@ -408,7 +443,7 @@ pub fn gc_task_quarantine_key(
   out
 }
 
-/// Prefix covering every pending HNSW intent of one database.
+/// Prefix covering every pending HNSW sync marker of one database.
 pub fn hnsw_intent_db_prefix(org_id: u64, db_id: u64) -> Vec<u8> {
   let mut out = table_prefix_with(SYS_HNSW_INTENT, ID_LEN * 2);
   push_u64(&mut out, org_id);
@@ -416,15 +451,27 @@ pub fn hnsw_intent_db_prefix(org_id: u64, db_id: u64) -> Vec<u8> {
   out
 }
 
-/// Key of one HNSW intent: `SYS_HNSW_INTENT(org, db, start_ts, seq)`.
+/// Key of one pending HNSW sync marker:
+/// `SYS_HNSW_INTENT(org, db, table_id, index_id, handle_space, handle)`.
 ///
-/// The transaction start timestamp keeps intents of concurrent commits apart,
-/// and the sequence number orders the mutations of one commit.
-pub fn hnsw_intent_key(org_id: u64, db_id: u64, start_ts: u64, seq: u64) -> Vec<u8> {
+/// The marker is addressed by the index generation `(table_id, index_id)` and
+/// the complete row handle, so every transaction touching the same row and
+/// index overwrites the same marker instead of stacking stale intents. The
+/// marker value is the version of the latest committing main transaction.
+pub fn hnsw_intent_key(
+  org_id: u64,
+  db_id: u64,
+  table_id: u64,
+  index_id: u64,
+  handle_space: u8,
+  handle: &[u8],
+) -> Vec<u8> {
   let mut out = hnsw_intent_db_prefix(org_id, db_id);
-  out.reserve(ID_LEN * 2);
-  push_u64(&mut out, start_ts);
-  push_u64(&mut out, seq);
+  out.reserve(ID_LEN * 2 + 1 + handle.len());
+  push_u64(&mut out, table_id);
+  push_u64(&mut out, index_id);
+  out.push(handle_space);
+  out.extend_from_slice(handle);
   out
 }
 

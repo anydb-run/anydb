@@ -60,7 +60,10 @@ const COLD: TierPolicy = TierPolicy {
 fn coordination_bookkeeping_is_system_but_not_metadata() {
   // Replication slots are rewritten by every status update, so they are system
   // tables but must stay outside the CDC-observed metadata range.
-  for key in [repl_slot_key(1, 2, 9), repl_snapshot_key(1, 2, 9)] {
+  for key in [
+    repl_slot_key(1, 2, "slot_a"),
+    repl_snapshot_key(1, 2, "snap_a"),
+  ] {
     assert!(!is_meta_key(&key));
     assert!(is_system_key(&key));
   }

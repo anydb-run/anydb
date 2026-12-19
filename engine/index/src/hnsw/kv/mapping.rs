@@ -167,13 +167,24 @@ impl<B: KvClient> KvHnswIndex<B> {
   /// receive a monotonic auto-id node so a reused handle never revives a node a
   /// merge is cleaning.
   pub async fn bind_node(&mut self, handle: &Handle, budget: TimeoutBudget) -> Result<u64> {
+    let ts = self.backend.tso().await?;
+    self.bind_node_at(handle, ts, budget).await
+  }
+
+  /// Resolves the graph node of one handle at an explicit snapshot timestamp.
+  pub async fn bind_node_at(
+    &mut self,
+    handle: &Handle,
+    ts: u64,
+    budget: TimeoutBudget,
+  ) -> Result<u64> {
     let raw = handle.encode_handle();
     if raw.is_empty() {
       return Err(Error::InvalidSpec("empty handle mapping"));
     }
     let space = space_of(handle);
-    if let Some(node) = self.node_of_handle(handle, budget).await? {
-      let node = self.confirm_binding(node, handle, &raw, budget).await?;
+    if let Some(node) = self.node_of_handle_at(handle, ts, budget).await? {
+      let node = self.confirm_binding(node, handle, &raw, ts, budget).await?;
       self.pending_bind.insert(node, space, raw);
       return Ok(node);
     }
@@ -182,7 +193,7 @@ impl<B: KvClient> KvHnswIndex<B> {
     }
     let node = match handle {
       Handle::Int(value) => *value as u64,
-      Handle::Common(_) => self.alloc_common_node(space, &raw, budget).await?,
+      Handle::Common(_) => self.alloc_common_node(space, &raw, ts, budget).await?,
     };
     self.pending_bind.insert(node, space, raw);
     Ok(node)
@@ -200,10 +211,11 @@ impl<B: KvClient> KvHnswIndex<B> {
     node: u64,
     handle: &Handle,
     raw: &[u8],
+    ts: u64,
     budget: TimeoutBudget,
   ) -> Result<u64> {
     let space = space_of(handle);
-    match self.handle_row_of_node(node, budget).await? {
+    match self.handle_row_of_node_at(node, ts, budget).await? {
       Some((existing_space, existing)) if existing_space == space && existing == raw => Ok(node),
       Some(_) => Err(Error::NodeCollision),
       None => Ok(node),
@@ -219,6 +231,7 @@ impl<B: KvClient> KvHnswIndex<B> {
     &self,
     space: HandleSpace,
     raw: &[u8],
+    ts: u64,
     budget: TimeoutBudget,
   ) -> Result<u64> {
     loop {
@@ -226,7 +239,6 @@ impl<B: KvClient> KvHnswIndex<B> {
       if self.pending_bind.node_exists(candidate) {
         continue;
       }
-      let ts = self.backend.tso().await?;
       let handle_key = self.handle_key(candidate);
       match self.get_row_at(&handle_key, ts, budget).await? {
         Some(stored) => {
@@ -421,7 +433,7 @@ impl<B: KvClient> KvHnswIndex<B> {
   }
 
   /// Reads one row at an explicit snapshot timestamp.
-  async fn get_row_at(
+  pub(super) async fn get_row_at(
     &self,
     key: &[u8],
     ts: u64,

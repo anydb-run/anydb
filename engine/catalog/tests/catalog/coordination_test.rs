@@ -156,7 +156,10 @@ fn delete_database_removes_every_namespace_row_in_one_snapshot() -> TestResult {
         .put_raw(key, b"object", TimeoutBudget::empty())
         .await?;
     }
-    let repl_key_li = [repl_slot_key(1, 2, 9), repl_snapshot_key(1, 2, 9)];
+    let repl_key_li = [
+      repl_slot_key(1, 2, "slot_a"),
+      repl_snapshot_key(1, 2, "snap_a"),
+    ];
     for key in &repl_key_li {
       catalog
         .put_raw(key, b"replication", TimeoutBudget::empty())

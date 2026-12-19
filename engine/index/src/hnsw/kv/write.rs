@@ -157,42 +157,12 @@ impl<B: KvClient> KvHnswIndex<B> {
         return Err(Error::InvalidVector);
       }
     }
-    let node_id_li: Vec<u64> = node_li.iter().map(|write| write.node).collect();
     let mut attempt = 0_u32;
     let (config, level0_li) = loop {
-      let result: WriteStaged = async {
-        let start_ts = self.backend.tso().await?;
-        let (config_missing, config) = self.config_for_write(start_ts, dim, budget).await?;
-        let existing = self
-          .load_existing_adjacency(start_ts, &node_id_li, config, budget)
-          .await?;
-        let mut mutation_li = Vec::with_capacity(node_li.len() * 6 + 1);
-        let level0_li = self.stage_node_batch(node_li, &existing, config, &mut mutation_li)?;
-        for write in node_li {
-          mutation_li.push(MutationEntry::put(
-            &self.delta_key(write.node),
-            &MARKER_VALUE,
-          ));
-        }
-        self
-          .stage_pending_mapping_li(&node_id_li, start_ts, budget, &mut mutation_li)
-          .await?;
-        if config_missing {
-          mutation_li.push(
-            MutationEntry::put(&self.meta_key(), &config.encode()?)
-              .with_assertion(Assertion::NotExist),
-          );
-        }
-        let primary = mutation_li
-          .first()
-          .map(|mutation| mutation.key.clone())
-          .ok_or(Error::InvalidSpec("batch has no mutation"))?;
-        self
-          .commit_at(mutation_li, &primary, ReadCtx::read(start_ts, budget))
-          .await?;
-        Ok((config, level0_li))
-      }
-      .await;
+      let start_ts = self.backend.tso().await?;
+      let result: WriteStaged = self
+        .stage_and_commit_batch(node_li, Vec::new(), start_ts, dim, budget)
+        .await;
       match result {
         Ok(out) => break out,
         Err(err) if is_conflict(&err) && attempt + 1 < WRITE_RETRY_MAX => {
@@ -202,6 +172,90 @@ impl<B: KvClient> KvHnswIndex<B> {
         Err(err) => return Err(err),
       }
     };
+    self.finish_batch(node_li, config, level0_li);
+    Ok(())
+  }
+
+  /// Persists and queues a batch of nodes together with caller mutations at
+  /// one explicit snapshot timestamp.
+  ///
+  /// The caller owns the retry loop because it must re-read the pending sync
+  /// marker and the current main row after a conflict before trying again.
+  pub async fn put_and_enqueue_batch_at(
+    &mut self,
+    node_li: &[NodeWrite<'_>],
+    extra_li: Vec<MutationEntry>,
+    start_ts: u64,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    let Some(first) = node_li.first() else {
+      return Ok(());
+    };
+    let dim = first.vector.len();
+    validate_vector(first.vector)?;
+    for write in node_li {
+      validate_vector(write.vector)?;
+      if write.vector.len() != dim {
+        return Err(Error::InvalidVector);
+      }
+    }
+    let (config, level0_li) = self
+      .stage_and_commit_batch(node_li, extra_li, start_ts, dim, budget)
+      .await?;
+    self.finish_batch(node_li, config, level0_li);
+    Ok(())
+  }
+
+  /// Stages and commits one node batch at `start_ts` without updating caches.
+  async fn stage_and_commit_batch(
+    &mut self,
+    node_li: &[NodeWrite<'_>],
+    extra_li: Vec<MutationEntry>,
+    start_ts: u64,
+    dim: usize,
+    budget: TimeoutBudget,
+  ) -> Result<(HnswConfig, Vec<Vec<u64>>)> {
+    let node_id_li: Vec<u64> = node_li.iter().map(|write| write.node).collect();
+    let (config_missing, config) = self.config_for_write(start_ts, dim, budget).await?;
+    let existing = self
+      .load_existing_adjacency(start_ts, &node_id_li, config, budget)
+      .await?;
+    let mut mutation_li = Vec::with_capacity(node_li.len() * 6 + 1 + extra_li.len());
+    let level0_li = self.stage_node_batch(node_li, &existing, config, &mut mutation_li)?;
+    for write in node_li {
+      mutation_li.push(MutationEntry::put(
+        &self.delta_key(write.node),
+        &MARKER_VALUE,
+      ));
+    }
+    self
+      .stage_pending_mapping_li(&node_id_li, start_ts, budget, &mut mutation_li)
+      .await?;
+    if config_missing {
+      mutation_li.push(
+        MutationEntry::put(&self.meta_key(), &config.encode()?)
+          .with_assertion(Assertion::NotExist),
+      );
+    }
+    mutation_li.extend(extra_li);
+    let primary = mutation_li
+      .first()
+      .map(|mutation| mutation.key.clone())
+      .ok_or(Error::InvalidSpec("batch has no mutation"))?;
+    self
+      .commit_at(mutation_li, &primary, ReadCtx::read(start_ts, budget))
+      .await?;
+    Ok((config, level0_li))
+  }
+
+  /// Publishes a committed batch into the warm caches and pending queue.
+  fn finish_batch(
+    &mut self,
+    node_li: &[NodeWrite<'_>],
+    config: HnswConfig,
+    level0_li: Vec<Vec<u64>>,
+  ) {
+    let node_id_li: Vec<u64> = node_li.iter().map(|write| write.node).collect();
     for (write, neighbor_li) in node_li.iter().zip(level0_li) {
       self.vector_cache.insert(write.node, Rc::from(write.vector));
       self.upper.remove_node(write.node, config.max_level);
@@ -209,6 +263,26 @@ impl<B: KvClient> KvHnswIndex<B> {
       self.pending.insert(write.node);
     }
     self.clear_pending_node_li(&node_id_li);
+  }
+
+  /// Deletes one pending sync marker inside its own validated transaction.
+  ///
+  /// Used when a tombstone has no mapped graph node: the marker still has to
+  /// be retired atomically against the snapshot it was read at.
+  pub async fn commit_marker_delete_at(
+    &self,
+    marker_key: &[u8],
+    start_ts: u64,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    let mutation = MutationEntry::delete(marker_key).with_assertion(Assertion::Exist);
+    self
+      .commit_at(
+        vec![mutation],
+        marker_key,
+        ReadCtx::read(start_ts, budget),
+      )
+      .await?;
     Ok(())
   }
 
@@ -348,17 +422,34 @@ impl<B: KvClient> KvHnswIndex<B> {
   /// timestamp of this write: it is strictly monotonic, so the merge can
   /// advance the state row's deletion frontier without reading every row.
   pub async fn mark_tombstone(&mut self, node: u64, budget: TimeoutBudget) -> Result<()> {
-    let tombstone_key = self.tombstone_key(node);
-    let delta_key = self.delta_key(node);
     let epoch = self.backend.tso().await?;
     self
+      .mark_tombstone_at(node, Vec::new(), epoch, budget)
+      .await
+  }
+
+  /// Persists a tombstone and its merge row at an explicit snapshot timestamp.
+  pub async fn mark_tombstone_at(
+    &mut self,
+    node: u64,
+    extra_li: Vec<MutationEntry>,
+    start_ts: u64,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    let tombstone_key = self.tombstone_key(node);
+    let delta_key = self.delta_key(node);
+    let mut mutation_li = Vec::with_capacity(2 + extra_li.len());
+    mutation_li.push(MutationEntry::put(
+      &tombstone_key,
+      &start_ts.to_be_bytes(),
+    ));
+    mutation_li.push(MutationEntry::put(&delta_key, &MARKER_VALUE));
+    mutation_li.extend(extra_li);
+    self
       .commit_at(
-        vec![
-          MutationEntry::put(&tombstone_key, &epoch.to_be_bytes()),
-          MutationEntry::put(&delta_key, &MARKER_VALUE),
-        ],
+        mutation_li,
         &tombstone_key,
-        ReadCtx::read(epoch, budget),
+        ReadCtx::read(start_ts, budget),
       )
       .await?;
     self.pending.insert(node);

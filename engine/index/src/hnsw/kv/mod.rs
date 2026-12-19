@@ -346,7 +346,18 @@ impl<B: KvClient> KvHnswIndex<B> {
     node: u64,
     budget: TimeoutBudget,
   ) -> Result<Option<(HandleSpace, Vec<u8>)>> {
-    let Some(raw) = self.get_row(self.handle_key(node), budget).await? else {
+    let ts = self.backend.tso().await?;
+    self.handle_row_of_node_at(node, ts, budget).await
+  }
+
+  /// Reads the handle space and bytes mapped to one node at a fixed snapshot.
+  async fn handle_row_of_node_at(
+    &self,
+    node: u64,
+    ts: u64,
+    budget: TimeoutBudget,
+  ) -> Result<Option<(HandleSpace, Vec<u8>)>> {
+    let Some(raw) = self.get_row_at(&self.handle_key(node), ts, budget).await? else {
       return Ok(None);
     };
     let (&code, rest) = raw
@@ -363,7 +374,18 @@ impl<B: KvClient> KvHnswIndex<B> {
     handle: &Handle,
     budget: TimeoutBudget,
   ) -> Result<Option<u64>> {
-    let Some(raw) = self.get_row(self.reverse_key(handle), budget).await? else {
+    let ts = self.backend.tso().await?;
+    self.node_of_handle_at(handle, ts, budget).await
+  }
+
+  /// Reads the node mapped to one handle at an explicit snapshot timestamp.
+  pub async fn node_of_handle_at(
+    &self,
+    handle: &Handle,
+    ts: u64,
+    budget: TimeoutBudget,
+  ) -> Result<Option<u64>> {
+    let Some(raw) = self.get_row_at(&self.reverse_key(handle), ts, budget).await? else {
       return Ok(None);
     };
     let node = raw
@@ -372,23 +394,6 @@ impl<B: KvClient> KvHnswIndex<B> {
       .map(u64::from_be_bytes)
       .map_err(|_| Error::CorruptEntry("hnsw reverse mapping width"))?;
     Ok(Some(node))
-  }
-
-  /// Reads one row at a fresh snapshot.
-  async fn get_row(&self, key: Vec<u8>, budget: TimeoutBudget) -> Result<Option<Vec<u8>>> {
-    let ts = self.backend.tso().await?;
-    let value_li = self
-      .backend
-      .get(GetReq {
-        key_li: vec![key],
-        ts,
-        mode: ReadMode::Leader,
-        budget,
-        now: Instant::now(),
-        request_source: Some(LocalHipStr::from(REQUEST_SOURCE)),
-      })
-      .await?;
-    Ok(value_li.into_iter().next().flatten())
   }
 
   /// Distance metric.
