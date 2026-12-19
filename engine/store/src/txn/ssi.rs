@@ -24,7 +24,9 @@
 
 use std::{borrow::Cow, cmp::Ordering, time::Instant, vec::IntoIter};
 
-use anydb_base::{LeaseOwnerId, ScopeId, TimeoutBudget, next_key, tso_physical_ms};
+use anydb_base::{
+  LeaseOwnerId, ScopeId, TimeoutBudget, cas_backoff_wait, next_key, tso_physical_ms,
+};
 use anydb_catalog::{
   FIRST_USER_PHYS_TABLE_ID, GcLease, NodeLease, commit_mutation_li_at, is_cas_conflict,
   node_lease_key,
@@ -53,6 +55,9 @@ use crate::{
 
 /// Epoch keys examined and deleted per SSI cleanup batch.
 const SSI_GC_PAGE: u32 = 256;
+
+/// Maximum batch retries after one confirmed optimistic conflict.
+const SSI_GC_RETRY_MAX: u32 = 16;
 
 /// Request source label of SSI epoch cleanup commits.
 const SSI_GC_SOURCE: &str = "internal_ssi_gc";
@@ -570,99 +575,88 @@ impl<B: KvClient> SqlTxn<B> {
       .request_source
       .clone()
       .unwrap_or_else(|| LocalHipStr::from(SSI_GC_SOURCE));
-    let start_ts = self.backend.tso().await?;
-    let watermark_ts = safe_watermark_ts.min(start_ts);
-    let pair_li = self
-      .backend
-      .scan(ScanReq {
-        begin: cursor.clone(),
-        end: end.to_vec(),
-        limit: SSI_GC_PAGE,
-        ts: start_ts,
-        mode: ReadMode::Leader,
-        busy_threshold_ms: 0,
-        not_fill_cache: true,
-        request_source: source,
-        budget: self.budget,
-        now: Instant::now(),
-      })
-      .await?;
-    let full_page = pair_li.len() == SSI_GC_PAGE as usize;
-    let last_key = pair_li.last().map(|(key, _)| key.clone());
-    if pair_li.is_empty() {
-      return Ok((0, None));
-    }
-    let key_li: Vec<Vec<u8>> = pair_li.iter().map(|(key, _)| key.clone()).collect();
-    let watermark_raw_li = self
-      .snapshot_batch_get(&key_li, watermark_ts, ReadMode::Leader)
-      .await?;
-    let historical_li: Vec<Vec<u8>> = pair_li
-      .iter()
-      .zip(watermark_raw_li)
-      .filter(|((_, latest), before)| before.as_deref() == Some(latest.as_slice()))
-      .map(|((key, _), _)| key.clone())
-      .collect();
-    let deleted = if historical_li.is_empty() {
-      0
-    } else {
-      self.delete_epoch_batch(historical_li, start_ts).await?
-    };
-    if !full_page {
-      return Ok((deleted, None));
-    }
-    let Some(last_key) = last_key else {
-      return Ok((deleted, None));
-    };
-    let next = next_key(&last_key);
-    if (!end.is_empty() && next.as_slice() >= end) || next <= cursor {
-      return Ok((deleted, None));
-    }
-    Ok((deleted, Some(next)))
-  }
-
-  /// Deletes one historical epoch batch, falling back to per-key deletes when
-  /// a concurrent write locks or changes one key of the batch.
-  async fn delete_epoch_batch(&self, key_li: Vec<Vec<u8>>, start_ts: u64) -> Result<usize> {
-    let Some(primary) = key_li.first().cloned() else {
-      return Ok(0);
-    };
-    let mutation_li: Vec<MutationEntry> = key_li
-      .iter()
-      .map(|key| MutationEntry::delete(key))
-      .collect();
-    match commit_mutation_li_at(
-      &self.backend,
-      start_ts,
-      mutation_li,
-      &primary,
-      self.budget,
-      SSI_GC_SOURCE,
-    )
-    .await
-    {
-      Ok(_) => Ok(key_li.len()),
-      Err(err) if is_cas_conflict(&err) => {
-        let mut deleted = 0_usize;
-        for key in key_li {
-          let mutation_li = vec![MutationEntry::delete(&key)];
-          match commit_mutation_li_at(
-            &self.backend,
-            start_ts,
-            mutation_li,
-            &key,
-            self.budget,
-            SSI_GC_SOURCE,
-          )
-          .await
-          {
-            Ok(_) => deleted += 1,
-            Err(err) if is_cas_conflict(&err) => {}
-            Err(err) => return Err(err.into()),
-          }
-        }
-        Ok(deleted)
+    let mut attempt = 0_u32;
+    loop {
+      self.budget.check(Instant::now())?;
+      // A retry is a new transaction: it must not reuse a failed `start_ts`,
+      // whose rollback records can turn every key into a permanent conflict.
+      let start_ts = self.backend.tso().await?;
+      let watermark_ts = safe_watermark_ts.min(start_ts);
+      let pair_li = self
+        .backend
+        .scan(ScanReq {
+          begin: cursor.clone(),
+          end: end.to_vec(),
+          limit: SSI_GC_PAGE,
+          ts: start_ts,
+          mode: ReadMode::Leader,
+          busy_threshold_ms: 0,
+          not_fill_cache: true,
+          request_source: source.clone(),
+          budget: self.budget,
+          now: Instant::now(),
+        })
+        .await?;
+      let full_page = pair_li.len() == SSI_GC_PAGE as usize;
+      let last_key = pair_li.last().map(|(key, _)| key.clone());
+      if pair_li.is_empty() {
+        return Ok((0, None));
       }
-      Err(err) => Err(err.into()),
+      let key_li: Vec<Vec<u8>> = pair_li.iter().map(|(key, _)| key.clone()).collect();
+      let watermark_raw_li = self
+        .snapshot_batch_get(&key_li, watermark_ts, ReadMode::Leader)
+        .await?;
+      // Re-filter against the fixed safe watermark after every conflict so a
+      // key updated since the previous scan can never enter the delete batch.
+      let historical_li: Vec<Vec<u8>> = pair_li
+        .iter()
+        .zip(watermark_raw_li)
+        .filter(|((_, latest), before)| before.as_deref() == Some(latest.as_slice()))
+        .map(|((key, _), _)| key.clone())
+        .collect();
+      let deleted = if historical_li.is_empty() {
+        0
+      } else {
+        let Some(primary) = historical_li.first().cloned() else {
+          return Ok((0, None));
+        };
+        let mutation_li: Vec<MutationEntry> = historical_li
+          .iter()
+          .map(|key| MutationEntry::delete(key))
+          .collect();
+        match commit_mutation_li_at(
+          &self.backend,
+          start_ts,
+          mutation_li,
+          &primary,
+          self.budget,
+          SSI_GC_SOURCE,
+        )
+        .await
+        {
+          Ok(_) => historical_li.len(),
+          Err(err) if is_cas_conflict(&err) => {
+            attempt = attempt.saturating_add(1);
+            if attempt >= SSI_GC_RETRY_MAX {
+              return Err(err.into());
+            }
+            cas_backoff_wait(attempt, self.budget).await?;
+            continue;
+          }
+          Err(err) => return Err(err.into()),
+        }
+      };
+      if !full_page {
+        return Ok((deleted, None));
+      }
+      let Some(last_key) = last_key else {
+        return Ok((deleted, None));
+      };
+      let next = next_key(&last_key);
+      if (!end.is_empty() && next.as_slice() >= end) || next <= cursor {
+        return Ok((deleted, None));
+      }
+      return Ok((deleted, Some(next)));
     }
   }
 }
