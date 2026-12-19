@@ -7,7 +7,7 @@ use anydb_kv::{GcBound, GcCoordinator, GcPd, MutationEntry};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use hio::MockRuntime;
 
-use super::common::{TestResult, abort_token, backend, drain_run};
+use super::common::{TestResult, abort_token, arm_gc_lease, backend, drain_run};
 
 #[test]
 fn routed_drain_follows_the_persisted_keyspace() -> TestResult {
@@ -19,6 +19,7 @@ fn routed_drain_follows_the_persisted_keyspace() -> TestResult {
     let pg_codec = cluster.codec("anydb_pg")?;
     let sys_kv = backend(&cluster)?;
     let pg_kv = MockTiKvClient::new(cluster.clone(), pg_codec.clone());
+    let stamp = arm_gc_lease(&sys_kv, sys_codec.id().get()).await?;
     let ts = cluster.tso_one();
     let range = table_range(1024);
     let mut write_li = Vec::with_capacity(1_025);
@@ -68,7 +69,7 @@ fn routed_drain_follows_the_persisted_keyspace() -> TestResult {
         &coordinator,
         &sys_kv,
         bound,
-        drain_run(true, &abort),
+        drain_run(stamp, &abort),
       )
       .await?;
     assert_eq!(done, 1);
@@ -96,6 +97,7 @@ fn routed_drain_gates_each_task_on_its_own_keyspace_safe_point() -> TestResult {
     let pg_codec = cluster.codec("anydb_pg")?;
     let sys_kv = backend(&cluster)?;
     let pg_kv = MockTiKvClient::new(cluster.clone(), pg_codec.clone());
+    let stamp = arm_gc_lease(&sys_kv, sys_codec.id().get()).await?;
     let ts = cluster.tso_one();
     let range = table_range(1024);
     let mut write_li = Vec::with_capacity(1_025);
@@ -143,7 +145,7 @@ fn routed_drain_gates_each_task_on_its_own_keyspace_safe_point() -> TestResult {
         &coordinator,
         &sys_kv,
         bound,
-        drain_run(true, &abort),
+        drain_run(stamp, &abort),
       )
       .await?;
     assert_eq!(done, 0, "the pg keyspace safe point must gate the destroy");
@@ -168,7 +170,7 @@ fn routed_drain_gates_each_task_on_its_own_keyspace_safe_point() -> TestResult {
         &coordinator,
         &sys_kv,
         bound,
-        drain_run(true, &abort),
+        drain_run(stamp, &abort),
       )
       .await?;
     assert_eq!(done, 1);

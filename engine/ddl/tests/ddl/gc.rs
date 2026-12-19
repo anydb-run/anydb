@@ -12,14 +12,14 @@ use anydb_ddl::{
   load_table, table_range,
 };
 use anydb_index::Handle;
-use anydb_kv::{GcCoordinator, GcPd, MutationEntry};
+use anydb_kv::{GcCoordinator, GcLeaseStamp, GcPd, MutationEntry};
 use anydb_kv_mock::MockCluster;
 use anydb_store::TableStore;
 use hio::MockRuntime;
 
 use super::common::{
   DB_ID, SCHEMA_ID, TestResult, abort_token, advance_gc, backend, begin, drain_run, drained,
-  gc_run, row_a, row_n, seed_parent, table_gc_task, table_meta,
+  gc_run, install_gc_lease, row_a, row_n, seed_parent, table_gc_task, table_meta, test_stamp,
 };
 
 #[test]
@@ -339,22 +339,22 @@ fn gc_drain_requires_the_lease() -> TestResult {
     let coordinator = GcCoordinator::new(&codec, 0);
     let abort = abort_token();
     let safe = advance_gc(&cluster, &coordinator, 1_000, &abort).await?;
-    // Without the lease the drain must be a no-op, so this path bypasses the
-    // holder-only helper and drives `drain_routed` directly.
-    assert_eq!(
-      queue
-        .drain_routed(
-          GcRoute {
-            target_li: &[],
-            pd: &cluster
-          },
-          &coordinator,
-          &kv,
-          safe,
-          drain_run(false, &abort)
-        )
-        .await?,
-      0
+    // An absent lease row must fail before touching any task or range.
+    let stale = queue
+      .drain_routed(
+        GcRoute {
+          target_li: &[],
+          pd: &cluster,
+        },
+        &coordinator,
+        &kv,
+        safe,
+        drain_run(test_stamp(codec.id().get()), &abort),
+      )
+      .await;
+    assert!(
+      stale.is_err(),
+      "drain without a live SYS_GC_LEASE row must fail"
     );
     assert!(cluster.destroy_li().is_empty());
     assert_eq!(
@@ -518,7 +518,7 @@ fn gc_drain_quarantines_a_corrupted_finalised_row() -> TestResult {
 async fn put_node_lease(
   cluster: &MockCluster,
   node_id: u64,
-  applied_schema_ver: u64,
+  applied_control_ts: u64,
   oldest_active_start_ts: u64,
 ) -> TestResult {
   let catalog = Catalog::new(backend(cluster)?)?;
@@ -526,7 +526,7 @@ async fn put_node_lease(
     node_id: NodeId::new(node_id).ok_or("invalid node id")?,
     owner_id: LeaseOwnerId::new([node_id as u8; 16]),
     expire_ts_ms: u64::MAX,
-    applied_schema_ver,
+    applied_control_ts,
     oldest_active_start_ts,
   };
   catalog
@@ -539,21 +539,11 @@ async fn put_node_lease(
   Ok(())
 }
 
-async fn put_gc_lease(cluster: &MockCluster, keyspace_id: u32) -> TestResult {
-  let catalog = Catalog::new(backend(cluster)?)?;
-  let lease = GcLease {
-    owner_id: LeaseOwnerId::new([9; 16]),
-    lease_epoch: 1,
-    expire_ts_ms: u64::MAX,
-  };
-  catalog
-    .put_raw(
-      &gc_lease_key(keyspace_id),
-      &lease.encode(),
-      TimeoutBudget::empty(),
-    )
-    .await?;
-  Ok(())
+async fn put_gc_lease(cluster: &MockCluster, keyspace_id: u32) -> TestResult<GcLeaseStamp> {
+  let kv = backend(cluster)?;
+  let stamp = test_stamp(keyspace_id);
+  install_gc_lease(&kv, stamp).await?;
+  Ok(stamp)
 }
 
 #[test]
@@ -566,7 +556,7 @@ fn gc_zero_idle_nodes_do_not_pin_the_safe_point() -> TestResult {
     let mut queue = GcQueue::new();
     let kv = backend(&cluster)?;
     let codec = cluster.codec("anydb")?;
-    put_gc_lease(&cluster, codec.id().get()).await?;
+    let stamp = put_gc_lease(&cluster, codec.id().get()).await?;
     let coordinator = GcCoordinator::new(&codec, 0);
     let abort = abort_token();
     assert_eq!(
@@ -575,7 +565,7 @@ fn gc_zero_idle_nodes_do_not_pin_the_safe_point() -> TestResult {
         .await?,
       None
     );
-    let run = gc_run(true, &abort);
+    let run = gc_run(stamp, &abort);
     queue
       .advance_and_drain(&coordinator, &cluster, &kv, run)
       .await?;
@@ -602,7 +592,7 @@ fn gc_oldest_active_ignores_idle_nodes() -> TestResult {
     let mut queue = GcQueue::new();
     let kv = backend(&cluster)?;
     let codec = cluster.codec("anydb")?;
-    put_gc_lease(&cluster, codec.id().get()).await?;
+    let stamp = put_gc_lease(&cluster, codec.id().get()).await?;
     let coordinator = GcCoordinator::new(&codec, 0);
     let abort = abort_token();
     assert_eq!(
@@ -611,7 +601,7 @@ fn gc_oldest_active_ignores_idle_nodes() -> TestResult {
         .await?,
       Some(12_345)
     );
-    let run = gc_run(true, &abort);
+    let run = gc_run(stamp, &abort);
     queue
       .advance_and_drain(&coordinator, &cluster, &kv, run)
       .await?;
@@ -622,7 +612,7 @@ fn gc_oldest_active_ignores_idle_nodes() -> TestResult {
 }
 
 #[test]
-fn gc_advance_is_skipped_without_the_lease() -> TestResult {
+fn gc_advance_fails_without_the_lease() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
@@ -631,12 +621,14 @@ fn gc_advance_is_skipped_without_the_lease() -> TestResult {
     let codec = cluster.codec("anydb")?;
     let coordinator = GcCoordinator::new(&codec, 0);
     let abort = abort_token();
-    let run = gc_run(false, &abort);
-    assert_eq!(
-      queue
-        .advance_and_drain(&coordinator, &cluster, &kv, run)
-        .await?,
-      0
+    let run = gc_run(test_stamp(codec.id().get()), &abort);
+    let err = queue
+      .advance_and_drain(&coordinator, &cluster, &kv, run)
+      .await
+      .expect_err("advance without a live SYS_GC_LEASE row must fail");
+    assert!(
+      matches!(err, DdlError::Kv(anydb_kv::KvError::RegionError(msg)) if msg.contains("lease lost")),
+      "unexpected missing-lease error: {err}"
     );
     assert_eq!(queue.last_safe_point(), 0);
     let state = cluster.get_gc_state(codec.id().get()).await?;

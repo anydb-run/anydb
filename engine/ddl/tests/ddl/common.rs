@@ -8,15 +8,16 @@ use anydb_base::{
   TableId, TierPolicy, TimeoutBudget,
 };
 use anydb_catalog::{
-  Catalog, ColumnMeta, Error as CatalogError, FIRST_USER_OID, ReplicaIdentity, TableMeta,
-  advisory_owner_raw, db_key, schema_key,
+  Catalog, ColumnMeta, Error as CatalogError, FIRST_USER_OID, GcLease, ReplicaIdentity, TableMeta,
+  advisory_owner_raw, db_key, gc_lease_key, schema_key,
 };
 use anydb_ddl::{
   DdlCall, Error as DdlError, GcAdvance, GcDrain, GcQueue, GcRoute, GcRun, GcTask, table_range,
 };
 use anydb_index::Error as IndexError;
 use anydb_kv::{
-  GcBarrier, GcBound, GcCoordinator, GcPd, GcState, KvError, KvResult, TxnSafePointAdvance,
+  GcBarrier, GcBound, GcCoordinator, GcLeaseStamp, GcPd, GcState, KvClient, KvError, KvResult,
+  TxnSafePointAdvance,
 };
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_store::{Error as StoreError, SqlTxn, SqlTxnCfg};
@@ -100,10 +101,55 @@ pub fn call(abort: &AbortToken) -> DdlCall<'_> {
   }
 }
 
-pub fn gc_run(lease_held: bool, abort: &AbortToken) -> GcRun<'_> {
+/// Owner nonce of the default leak-free test GC lease.
+const TEST_GC_OWNER: [u8; 16] = [0x51; 16];
+/// Epoch of the default leak-free test GC lease.
+const TEST_GC_EPOCH: u64 = 1;
+
+/// Builds the caller-held GC lease stamp of one test keyspace.
+pub fn test_stamp(keyspace_id: u32) -> GcLeaseStamp {
+  GcLeaseStamp {
+    keyspace_id,
+    owner_id: TEST_GC_OWNER,
+    lease_epoch: TEST_GC_EPOCH,
+  }
+}
+
+/// Installs a live `SYS_GC_LEASE` row matching `stamp` on `kv`.
+pub async fn install_gc_lease<B: KvClient + Clone>(
+  kv: &B,
+  stamp: GcLeaseStamp,
+) -> TestResult {
+  let catalog = Catalog::new(kv.clone())?;
+  let lease = GcLease {
+    owner_id: LeaseOwnerId::new(stamp.owner_id),
+    lease_epoch: stamp.lease_epoch,
+    expire_ts_ms: u64::MAX,
+  };
+  catalog
+    .put_raw(
+      &gc_lease_key(stamp.keyspace_id),
+      &lease.encode(),
+      TimeoutBudget::empty(),
+    )
+    .await?;
+  Ok(())
+}
+
+/// Installs and returns a live test lease stamp for `keyspace_id`.
+pub async fn arm_gc_lease<B: KvClient + Clone>(
+  kv: &B,
+  keyspace_id: u32,
+) -> TestResult<GcLeaseStamp> {
+  let stamp = test_stamp(keyspace_id);
+  install_gc_lease(kv, stamp).await?;
+  Ok(stamp)
+}
+
+pub fn gc_run(stamp: GcLeaseStamp, abort: &AbortToken) -> GcRun<'_> {
   GcRun {
     policy: GcAdvance {
-      lease_held,
+      stamp,
       candidate: 0,
       ttl: 600,
     },
@@ -112,9 +158,9 @@ pub fn gc_run(lease_held: bool, abort: &AbortToken) -> GcRun<'_> {
   }
 }
 
-pub fn drain_run(lease_held: bool, abort: &AbortToken) -> GcDrain<'_> {
+pub fn drain_run(stamp: GcLeaseStamp, abort: &AbortToken) -> GcDrain<'_> {
   GcDrain {
-    lease_held,
+    stamp,
     budget: TimeoutBudget::empty(),
     abort,
   }
@@ -152,6 +198,7 @@ pub async fn drained(
   safe_point: GcBound,
   abort: &AbortToken,
 ) -> TestResult<usize> {
+  let stamp = arm_gc_lease(kv, coordinator.keyspace().id().get()).await?;
   let destroyed = queue
     .drain_routed(
       GcRoute {
@@ -161,7 +208,7 @@ pub async fn drained(
       coordinator,
       kv,
       safe_point,
-      drain_run(true, abort),
+      drain_run(stamp, abort),
     )
     .await?;
   Ok(destroyed)

@@ -114,13 +114,17 @@ impl<B: KvClient, G: GcPd, S: CdcFeedSpi> CoreClusterRuntime<B, G, S> {
         target_li.push(GcTarget::new(KeyspaceSlot::Engine(engine), backend));
       }
     }
-    let run = GcRun {
-      policy,
-      budget,
-      abort,
-    };
     let mut done = 0_usize;
     for scan in &target_li {
+      // The caller supplies the lease owner and epoch; each target keyspace
+      // must still store a live `SYS_GC_LEASE` row matching that identity.
+      let mut target_policy = policy;
+      target_policy.stamp.keyspace_id = scan.coordinator.keyspace().id().get();
+      let run = GcRun {
+        policy: target_policy,
+        budget,
+        abort,
+      };
       done += advance_gc_routed(&self.gc_queue, &*self.gc, &target_li, scan, run)
         .await
         .map_err(Error::from)?;

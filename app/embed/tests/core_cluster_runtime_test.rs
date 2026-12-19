@@ -21,7 +21,7 @@ use anydb_catalog::{
 use anydb_cdc::{CdcChange, InvalidationKey};
 use anydb_ddl::{Error as DdlError, GcAdvance, GcQueue, GcRun};
 use anydb_engine_spi::{CdcOrigin, ChangeOp, UsageSinkSpi};
-use anydb_kv::{GetReq, KeyspaceCodec, KvClient, KvError, ReadMode, TxnCfg};
+use anydb_kv::{GcLeaseStamp, GetReq, KeyspaceCodec, KvClient, KvError, ReadMode, TxnCfg};
 use anydb_kv_mock::{MockCluster, MockTiKvClient, begin_mock};
 use anydb_runtime::{Error as RuntimeError, runtime::advance_gc_with_pd};
 use anydb_runtime_mock::{
@@ -481,8 +481,13 @@ fn cancel_hub_and_gc_tick_are_protocol_neutral() -> TestResult {
     let token = registry.register(7, b"secret");
     assert!(!token.is_aborted());
     let abort = AbortSource::new();
+    let stamp = GcLeaseStamp {
+      keyspace_id: runtime.keyspace().sys_codec().id().get(),
+      owner_id: [1_u8; 16],
+      lease_epoch: 1,
+    };
     let policy = GcAdvance {
-      lease_held: true,
+      stamp,
       candidate: Tso::new(1).get(),
       ttl: 60_000,
     };

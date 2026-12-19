@@ -20,8 +20,8 @@ use anydb_catalog::{
   gc_task_open_prefix, gc_task_quarantine_prefix, is_cas_conflict, node_lease_prefix,
 };
 use anydb_kv::{
-  GcBarrier, GcCoordinator, GcLockProof, GcPd, GcSafePointAdvance, GcState, GetReq, KvClient,
-  KvError, MutationEntry, ReadMode, ScanReq, TxnSafePointAdvance,
+  GcBarrier, GcCoordinator, GcLeaseStamp, GcLockProof, GcPd, GcSafePointAdvance, GcState, GetReq,
+  KvClient, KvError, MutationEntry, ReadMode, ScanReq, TxnSafePointAdvance,
 };
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_store::{index_scope_range, row_scope_range, ssi_scope_range};
@@ -625,11 +625,12 @@ impl GcQueue {
       budget,
       abort,
     } = run;
-    // A core without the GC lease must not advance the safe point or destroy
-    // ranges; only the durable lease holder drives this tick.
-    if !policy.lease_held {
-      return Ok(0);
-    }
+    // Only the caller holding the verified `SYS_GC_LEASE` stamp may advance
+    // the safe point or destroy ranges. Checking before `advance_txn` rejects
+    // a stale holder that lost the lease to a newer epoch.
+    let stamp = policy.stamp;
+    let keyspace_id = coordinator.keyspace().id().get();
+    Self::verify_stamp(backend, keyspace_id, stamp, budget).await?;
     let now_ts = backend.tso().await?;
     let oldest = self.oldest_active_start_ts(backend, budget).await?;
     let candidate = policy.safe_point(now_ts, oldest);
@@ -643,7 +644,7 @@ impl GcQueue {
       .await?;
     self.last_txn_safe_point = self.last_txn_safe_point.max(adv.new_txn_safe_point);
     let drain_run = GcDrain {
-      lease_held: true,
+      stamp,
       budget,
       abort,
     };
@@ -690,8 +691,8 @@ pub const GC_LIFE_TIME_MS: u64 = 600_000;
 /// Inputs of one safe-point advancement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GcAdvance {
-  /// Whether this core currently holds the `SYS_GC_LEASE` lease.
-  pub lease_held: bool,
+  /// Caller-held `SYS_GC_LEASE` stamp verified before advancing.
+  pub stamp: GcLeaseStamp,
   /// Candidate safe point, normally the oldest live transaction timestamp.
   pub candidate: u64,
   /// GC barrier lease in seconds.
@@ -733,8 +734,8 @@ pub struct GcRun<'a> {
 /// One drain bound to its holding state, deadline and cancellation token.
 #[derive(Debug, Clone, Copy)]
 pub struct GcDrain<'a> {
-  /// Whether the caller currently holds the `SYS_GC_LEASE` lease.
-  pub lease_held: bool,
+  /// Caller-held `SYS_GC_LEASE` stamp verified before draining.
+  pub stamp: GcLeaseStamp,
   /// Deadline shared by every storage call of the tick.
   pub budget: TimeoutBudget,
   /// Cooperative cancellation token of the tick.

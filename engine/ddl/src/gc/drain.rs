@@ -133,15 +133,19 @@ impl GcQueue {
   ) -> Result<usize> {
     let GcRoute { target_li, pd } = route;
     let GcDrain {
-      lease_held,
+      stamp,
       budget,
       abort,
     } = run;
     // Only the core that holds `SYS_GC_LEASE` may destroy ranges; a follower
     // reaching this path is a stale scheduler and must not touch data.
-    if !lease_held {
-      return Ok(0);
-    }
+    Self::verify_stamp(
+      backend,
+      backend.keyspace().id().get(),
+      stamp,
+      budget,
+    )
+    .await?;
     self.last_safe_point = self.last_safe_point.max(safe_point.gc_safe_point);
     let scan_keyspace = backend.keyspace().id().get();
     let ts = backend.tso().await?;

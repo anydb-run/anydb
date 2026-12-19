@@ -16,7 +16,7 @@ use anydb_kv_proto::kvrpcpb::Assertion;
 use super::{GcDrain, GcQueue, GcRange, GcRun, GcTarget};
 use crate::{
   INTERNAL_DDL_SOURCE,
-  error::{Error, Result},
+  error::Result,
 };
 
 /// Sub-row tag storing one keyspace's contiguous lock-resolution progress in `SYS_GC_LEASE`.
@@ -232,30 +232,50 @@ impl<B: KvClient> GcLockStore for CatalogGcLockStore<'_, B> {
 }
 
 impl GcQueue {
+  /// Verifies that `stamp` is the live `SYS_GC_LEASE` of `keyspace_id` on
+  /// `backend` before any safe point or range is mutated.
+  pub(super) async fn verify_stamp<B: KvClient>(
+    backend: &B,
+    keyspace_id: u32,
+    stamp: GcLeaseStamp,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    if stamp.keyspace_id != keyspace_id {
+      return Err(KvError::InvalidKeyspace("gc lease keyspace mismatch").into());
+    }
+    if stamp.lease_epoch == 0 {
+      return Err(KvError::RegionError("gc lease epoch must be positive").into());
+    }
+    if !CatalogGcLeaseGuard::new(backend)
+      .verify_lease(stamp, budget)
+      .await?
+    {
+      return Err(KvError::RegionError("gc lease lost or epoch superseded").into());
+    }
+    Ok(())
+  }
+
   /// Advances PD `txn_safe_point` and resolves all locks `< actual_txn_safe_point`
-  /// fenced by `lease`, persisting progress and proof in `SYS_GC_LEASE`.
+  /// fenced by `run.policy.stamp`, persisting progress and proof in `SYS_GC_LEASE`.
   ///
   /// Never advances physical `gc_safe_point`.
   pub async fn advance_and_resolve_with_lease<P: GcPd, B: KvClient>(
     &mut self,
     target: &GcTarget<'_, B>,
     pd: &P,
-    lease: GcLease,
     cfg: GcLockCfg,
     run: GcRun<'_>,
   ) -> Result<GcTxnResolveReport> {
-    if !run.policy.lease_held || lease.lease_epoch == 0 {
-      return Err(Error::InvalidJob(
-        "gc lease epoch must be positive and held",
-      ));
-    }
+    let stamp = run.policy.stamp;
+    Self::verify_stamp(
+      target.backend,
+      target.coordinator.keyspace().id().get(),
+      stamp,
+      run.budget,
+    )
+    .await?;
     let guard = CatalogGcLeaseGuard::new(target.backend);
     let store = CatalogGcLockStore::new(target.backend, run.budget);
-    let stamp = GcLeaseStamp {
-      keyspace_id: target.coordinator.keyspace().id().get(),
-      owner_id: lease.owner_id.get(),
-      lease_epoch: lease.lease_epoch,
-    };
     let report = target
       .coordinator
       .advance_and_resolve_locks(
@@ -284,11 +304,10 @@ impl GcQueue {
   }
 
   /// Resolves locks `< actual_txn_safe_point` across the full keyspace fenced
-  /// by `lease`, persisting progress and completion proof under `SYS_GC_LEASE`.
+  /// by `run.stamp`, persisting progress and completion proof under `SYS_GC_LEASE`.
   pub async fn resolve_locks_with_lease<B: KvClient>(
     &mut self,
     target: &GcTarget<'_, B>,
-    lease: GcLease,
     actual_txn_safe_point: u64,
     cfg: GcLockCfg,
     run: GcDrain<'_>,
@@ -296,7 +315,6 @@ impl GcQueue {
     self
       .resolve_locks_in_range_with_lease(
         target,
-        lease,
         (actual_txn_safe_point, (Vec::new(), Vec::new())),
         cfg,
         run,
@@ -304,29 +322,26 @@ impl GcQueue {
       .await
   }
 
-  /// Resolves locks `< actual_txn_safe_point` over `scope` fenced by `lease`,
+  /// Resolves locks `< actual_txn_safe_point` over `scope` fenced by `run.stamp`,
   /// persisting progress and completion proof under `SYS_GC_LEASE`.
   pub async fn resolve_locks_in_range_with_lease<B: KvClient>(
     &mut self,
     target: &GcTarget<'_, B>,
-    lease: GcLease,
     bound: (u64, GcRange),
     cfg: GcLockCfg,
     run: GcDrain<'_>,
   ) -> Result<Option<GcLockProof>> {
     let (actual_txn_safe_point, (range_start, range_end)) = bound;
-    if !run.lease_held || lease.lease_epoch == 0 {
-      return Err(Error::InvalidJob(
-        "gc lease epoch must be positive and held",
-      ));
-    }
+    let stamp = run.stamp;
+    Self::verify_stamp(
+      target.backend,
+      target.coordinator.keyspace().id().get(),
+      stamp,
+      run.budget,
+    )
+    .await?;
     let guard = CatalogGcLeaseGuard::new(target.backend);
     let store = CatalogGcLockStore::new(target.backend, run.budget);
-    let stamp = GcLeaseStamp {
-      keyspace_id: target.coordinator.keyspace().id().get(),
-      owner_id: lease.owner_id.get(),
-      lease_epoch: lease.lease_epoch,
-    };
     let proof = target
       .coordinator
       .resolve_locks_with(
@@ -349,27 +364,25 @@ impl GcQueue {
     Ok(proof)
   }
 
-  /// Advances PD physical `gc_safe_point` up to `proof.txn_safe_point` fenced by `lease`.
+  /// Advances PD physical `gc_safe_point` up to `proof.txn_safe_point` fenced
+  /// by `run.stamp`.
   pub async fn advance_gc_with_lease<P: GcPd, B: KvClient>(
     &mut self,
     target_gc: &GcTarget<'_, B>,
     pd: &P,
-    lease: GcLease,
     proof: &GcLockProof,
     run: GcDrain<'_>,
   ) -> Result<GcBound> {
-    if !run.lease_held || lease.lease_epoch == 0 {
-      return Err(Error::InvalidJob(
-        "gc lease epoch must be positive and held",
-      ));
-    }
+    let stamp = run.stamp;
+    Self::verify_stamp(
+      target_gc.backend,
+      target_gc.coordinator.keyspace().id().get(),
+      stamp,
+      run.budget,
+    )
+    .await?;
     let guard = CatalogGcLeaseGuard::new(target_gc.backend);
     let store = CatalogGcLockStore::new(target_gc.backend, run.budget);
-    let stamp = GcLeaseStamp {
-      keyspace_id: target_gc.coordinator.keyspace().id().get(),
-      owner_id: lease.owner_id.get(),
-      lease_epoch: lease.lease_epoch,
-    };
     let bound = target_gc
       .coordinator
       .advance_gc_safe_point(
@@ -424,36 +437,12 @@ impl GcQueue {
     run: GcDrain<'_>,
   ) -> Result<GcBound> {
     let ks = coordinator.keyspace().id().get();
+    let stamp = run.stamp;
+    Self::verify_stamp(backend, ks, stamp, run.budget).await?;
     if actual_txn_safe_point == 0 {
       self.last_lock_proof = None;
       return Ok(GcBound::from_state(&pd.get_gc_state(ks).await?));
     }
-    let ts = backend.tso().await?;
-    let now_ms = tso_physical_ms(ts);
-    let lease_raw = backend
-      .get(GetReq {
-        key_li: vec![gc_lease_key(ks)],
-        ts,
-        mode: ReadMode::Leader,
-        budget: run.budget,
-        now: Instant::now(),
-        request_source: Some(INTERNAL_DDL_SOURCE),
-      })
-      .await?
-      .into_iter()
-      .next()
-      .flatten();
-    let bytes = lease_raw.ok_or(KvError::RegionError("missing SYS_GC_LEASE row"))?;
-    let lease =
-      GcLease::decode(&bytes).map_err(|_| KvError::RegionError("corrupt SYS_GC_LEASE row"))?;
-    if !lease.is_live(now_ms) || lease.lease_epoch == 0 {
-      return Err(KvError::RegionError("expired SYS_GC_LEASE").into());
-    }
-    let stamp = GcLeaseStamp {
-      keyspace_id: ks,
-      owner_id: lease.owner_id.get(),
-      lease_epoch: lease.lease_epoch,
-    };
     let guard = CatalogGcLeaseGuard::new(backend);
     let store = CatalogGcLockStore::new(backend, run.budget);
     let proof = coordinator
