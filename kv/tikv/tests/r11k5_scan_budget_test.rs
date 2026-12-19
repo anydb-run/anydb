@@ -44,6 +44,8 @@ type WidthRowLi = Vec<(Vec<u8>, usize)>;
 
 /// Key and value byte budget of one region scan request.
 const SCAN_REQ_BYTE_MAX: usize = 1 << 20;
+/// Fixed row batch of a value scan request.
+const SCAN_REQ_ROW_MAX: u32 = 256;
 /// Proven physical key width ceiling enforced by TiKV.
 const SCAN_KEY_BYTE_MAX: usize = 8 * 1024;
 /// Conservative per-request row count for a key-only scan.
@@ -354,6 +356,29 @@ fn spawn_scan_store(
   }))
 }
 
+fn spawn_row_capped_scan_store(
+  dataset: Rc<PairLi>,
+  log: Rc<ScanLog>,
+  row_max: usize,
+) -> Result<MockBatchStore, Box<dyn Error>> {
+  spawn_batch_store(Rc::new(move |_, req| {
+    let dataset = Rc::clone(&dataset);
+    let log = Rc::clone(&log);
+    Box::pin(async move {
+      let Some(batch_req::Cmd::Scan(scan)) = req.cmd.as_ref() else {
+        return ok_batch_resp(&req);
+      };
+      let mut pair_li = scan_rows(&dataset, scan);
+      pair_li.truncate(row_max);
+      let resp = ScanResponse {
+        pair_li,
+        ..ScanResponse::default()
+      };
+      record_scan_resp(&log, scan, resp)
+    })
+  }))
+}
+
 fn spawn_split_retry_store(
   dataset: Rc<PairLi>,
   log: Rc<ScanLog>,
@@ -487,20 +512,17 @@ fn logical_keys(pair_li: &PairLi) -> Vec<Vec<u8>> {
   pair_li.iter().map(|(key, _)| key.clone()).collect()
 }
 
-fn assert_normal_packets(packet_li: &[ScanPacket], byte_max: usize) {
+fn assert_bounded_packets(packet_li: &[ScanPacket]) {
   assert!(!packet_li.is_empty(), "at least one scan packet is expected");
   for packet in packet_li {
     assert!(
-      packet.row_byte <= byte_max || packet.row_cnt <= 1,
-      "ordinary multi-row packet carried {} row bytes over {byte_max}: {packet:?}",
-      packet.row_byte
+      packet.limit >= 1 && packet.limit <= SCAN_REQ_ROW_MAX,
+      "every value scan packet must respect the fixed row batch: {packet:?}"
     );
-    if packet.row_byte > byte_max {
-      assert_eq!(
-        packet.row_cnt, 1,
-        "a packet over budget must be the single oversized-row contract: {packet:?}"
-      );
-    }
+    assert!(
+      packet.row_cnt <= packet.limit as usize,
+      "a packet cannot carry more rows than requested: {packet:?}"
+    );
   }
 }
 
@@ -613,19 +635,13 @@ fn r11k5_value_scans_bound_each_packet_without_history() -> TestResult {
       );
       let packet_li = log.records();
       assert!(
-        packet_li.iter().all(|packet| packet.limit == 1),
-        "{name}: unbounded value scans must request one row per packet: {packet_li:?}"
+        packet_li
+          .iter()
+          .all(|packet| packet.limit == SCAN_REQ_ROW_MAX),
+        "{name}: unbounded value scans must request the fixed batch: {packet_li:?}"
       );
-      assert!(
-        packet_li.iter().all(|packet| packet.row_cnt <= 1),
-        "{name}: a packet must never batch unbounded values"
-      );
-      assert_normal_packets(&packet_li, SCAN_REQ_BYTE_MAX);
-      assert!(
-        log.peak_packet_byte.get() <= SCAN_REQ_BYTE_MAX,
-        "{name}: normal packet exceeded the byte budget: {}",
-        log.peak_packet_byte.get()
-      );
+      assert_eq!(packet_li.len(), 1, "{name}: one batch covers the range");
+      assert_bounded_packets(&packet_li);
       pd.shutdown().await;
       store.shutdown().await;
     }
@@ -672,25 +688,7 @@ fn r11k5_byte_scan_single_oversized_row_contract_preserves_order() -> TestResult
       "peak page bytes must include the oversized row"
     );
     let packet_li = log.records();
-    assert!(
-      packet_li.iter().all(|packet| packet.limit == 1),
-      "value byte scan must request one row per packet: {packet_li:?}"
-    );
-    assert_normal_packets(&packet_li, page_max);
-    let oversized_packet = packet_li
-      .iter()
-      .filter(|packet| packet.row_byte > page_max)
-      .collect::<Vec<_>>();
-    assert!(
-      !oversized_packet.is_empty() && oversized_packet.len() <= 2,
-      "the oversized row is probed against a full page and then returned alone: {packet_li:?}"
-    );
-    assert!(
-      oversized_packet
-        .iter()
-        .all(|packet| packet.row_cnt == 1),
-      "every oversized packet must stay single-row: {packet_li:?}"
-    );
+    assert_bounded_packets(&packet_li);
     pd.shutdown().await;
     store.shutdown().await;
     Ok::<(), Box<dyn Error>>(())
@@ -758,8 +756,10 @@ fn r11k5_cross_region_retry_and_reverse_preserve_every_key_once() -> TestResult 
     );
     let forward_packets = log.records();
     assert!(
-      forward_packets.iter().all(|packet| packet.limit == 1),
-      "forward value scan must request one row per packet: {forward_packets:?}"
+      forward_packets
+        .iter()
+        .all(|packet| packet.limit == SCAN_REQ_ROW_MAX),
+      "forward value scan must request the fixed batch: {forward_packets:?}"
     );
     let seen_cnt: usize = forward_packets.iter().map(|packet| packet.row_cnt).sum();
     assert_eq!(seen_cnt, logical.len(), "retry must not fetch rows twice");
@@ -784,8 +784,10 @@ fn r11k5_cross_region_retry_and_reverse_preserve_every_key_once() -> TestResult 
     assert_eq!(logical_keys(&reverse), want_reverse);
     let reverse_packets = log.records();
     assert!(
-      reverse_packets.iter().all(|packet| packet.limit == 1 && packet.reverse),
-      "reverse value scan must request one reversed row per packet: {reverse_packets:?}"
+      reverse_packets
+        .iter()
+        .all(|packet| packet.limit == SCAN_REQ_ROW_MAX && packet.reverse),
+      "reverse value scan must request the fixed batch: {reverse_packets:?}"
     );
     let reverse_seen: usize = reverse_packets.iter().map(|packet| packet.row_cnt).sum();
     assert_eq!(reverse_seen, logical.len());
@@ -898,8 +900,10 @@ fn r11k5_lock_retry_resumes_without_losing_or_duplicating_rows() -> TestResult {
     );
     let packet_li = log.records();
     assert!(
-      packet_li.iter().all(|packet| packet.limit == 1),
-      "value scan after lock retry must still request one row: {packet_li:?}"
+      packet_li
+        .iter()
+        .all(|packet| packet.limit == SCAN_REQ_ROW_MAX),
+      "value scan after lock retry must still request the fixed batch: {packet_li:?}"
     );
     let fetched_rows: usize = packet_li.iter().map(|packet| packet.row_cnt).sum();
     assert_eq!(
@@ -909,9 +913,97 @@ fn r11k5_lock_retry_resumes_without_losing_or_duplicating_rows() -> TestResult {
     );
     assert_eq!(
       packet_li.iter().map(|packet| packet.row_cnt).max(),
-      Some(1),
-      "single-row contract keeps every packet at most one row: {packet_li:?}"
+      Some(logical.len()),
+      "the retried packet returns the remaining rows: {packet_li:?}"
     );
+    pd.shutdown().await;
+    store.shutdown().await;
+    Ok::<(), Box<dyn Error>>(())
+  })
+}
+
+#[test]
+fn r12k3_small_value_scan_batches_requests() -> TestResult {
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let codec = test_codec(76);
+    let logical = Rc::new(
+      (0..1024)
+        .map(|idx| (format!("s{idx:06}").into_bytes(), vec![b'v'; 16]))
+        .collect::<PairLi>(),
+    );
+    let dataset = Rc::new(
+      logical
+        .iter()
+        .map(|(key, value)| (codec.pack_key(key), value.clone()))
+        .collect::<PairLi>(),
+    );
+    let log = Rc::new(ScanLog::default());
+    let store = spawn_scan_store(Rc::clone(&dataset), Rc::clone(&log))?;
+    let (client, pd, store) = single_region_client(codec, store, 760).await?;
+    let out = client.scan(scan_req(&[], &[], 1024)).await?;
+    assert_eq!(logical_keys(&out), logical.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>());
+    let packet_li = log.records();
+    let request_max = 1024_usize.div_ceil(SCAN_REQ_ROW_MAX as usize);
+    assert!(
+      packet_li.len() <= request_max,
+      "1024 rows must take at most {request_max} requests: {packet_li:?}"
+    );
+    assert_bounded_packets(&packet_li);
+    pd.shutdown().await;
+    store.shutdown().await;
+    Ok::<(), Box<dyn Error>>(())
+  })
+}
+
+#[test]
+fn r12k3_large_value_scan_pages_single_rows_within_request_bound() -> TestResult {
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let codec = test_codec(77);
+    let row_byte = 2 * 1024 * 1024;
+    let logical = Rc::new(
+      (0..8)
+        .map(|idx| (format!("b{idx:03}").into_bytes(), vec![b'v'; row_byte]))
+        .collect::<PairLi>(),
+    );
+    let dataset = Rc::new(
+      logical
+        .iter()
+        .map(|(key, value)| (codec.pack_key(key), value.clone()))
+        .collect::<PairLi>(),
+    );
+    let log = Rc::new(ScanLog::default());
+    let store = spawn_row_capped_scan_store(Rc::clone(&dataset), Rc::clone(&log), 1)?;
+    let (client, pd, store) = single_region_client(codec, store, 770).await?;
+    let mut cursor = Vec::new();
+    let mut out = Vec::new();
+    while out.len() < logical.len() {
+      let page = client
+        .scan_byte(scan_req(&cursor, &[], u32::MAX), SCAN_REQ_BYTE_MAX)
+        .await?;
+      assert!(!page.is_empty(), "page must make progress");
+      let page_byte = pair_byte(&page);
+      assert!(
+        page.len() <= 1 || page_byte <= SCAN_REQ_BYTE_MAX,
+        "ordinary byte page carried {page_byte} bytes over {SCAN_REQ_BYTE_MAX}: {page:?}"
+      );
+      let last = page.last().expect("page nonempty").0.clone();
+      out.extend(page);
+      cursor = last;
+      cursor.push(0);
+    }
+    assert_eq!(
+      logical_keys(&out),
+      logical.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>()
+    );
+    assert!(out.iter().all(|(_, value)| value.len() == row_byte));
+    let packet_li = log.records();
+    assert!(
+      packet_li.len() <= logical.len(),
+      "each oversized row must cost at most one request: {packet_li:?}"
+    );
+    assert_bounded_packets(&packet_li);
     pd.shutdown().await;
     store.shutdown().await;
     Ok::<(), Box<dyn Error>>(())

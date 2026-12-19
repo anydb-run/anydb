@@ -379,7 +379,7 @@ fn assert_bounded(limit_li: &[u32]) {
 fn r8k7_scan_requests_stay_bounded_for_empty_short_and_full_pages() -> TestResult {
   let rt = Runtime::new()?;
   rt.block_on(async {
-    for (idx, (rows, want_log_cnt)) in [(0_usize, 1_usize), (5, 6), (300, 301), (256, 257)]
+    for (idx, (rows, want_log_cnt)) in [(0_usize, 1_usize), (5, 1), (300, 2), (256, 2)]
       .into_iter()
       .enumerate()
     {
@@ -472,8 +472,8 @@ fn r8k7_lock_retry_scan_stays_bounded_and_keeps_result() -> TestResult {
     let limit_li = limit_log.borrow().clone();
     assert_eq!(
       limit_li.len(),
-      7,
-      "lock retry must reissue and continue single-row scans"
+      2,
+      "lock retry must reissue the bounded batch and finish in one more request"
     );
     assert_bounded(&limit_li);
     pd.shutdown().await;

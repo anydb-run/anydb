@@ -3,7 +3,7 @@
 use std::{cell::RefCell, rc::Rc, time::Instant};
 
 use anydb_base::{AdaptiveWindow, TimeoutBudget, next_key};
-use anydb_grpc::sched::OLTP_GROUP;
+use anydb_grpc::{GrpcError, sched::OLTP_GROUP};
 use anydb_kv_proto::{kvrpcpb, path, tikvpb};
 use hio::try_spawn_local_in;
 use hipstr::LocalHipStr;
@@ -104,9 +104,15 @@ impl ScanProjection for KeyProj {
 /// The caller's `ScanReq::limit` is the logical result size; one region RPC
 /// must stay bounded independently so an unbounded directory request never
 /// asks a single region for billions of slots.
-const SCAN_REQ_ROW_MAX: u32 = 256;
+pub(super) const SCAN_REQ_ROW_MAX: u32 = 256;
 /// Key and value byte budget observed by one region scan request.
 pub(super) const SCAN_REQ_BYTE_MAX: usize = 1_usize << 20;
+/// gRPC status code for a rejected oversized message.
+const STATUS_RESOURCE_EXHAUSTED: i32 = 8;
+/// Explicit failure when one single-row scan response still exceeds the
+/// gRPC message limit.
+pub(super) const SCAN_RESPONSE_TOO_LARGE: &str =
+  "scan response exceeds the gRPC message size limit at one row";
 /// TiKV's default `storage.max_key_size`, the proven physical key width
 /// ceiling enforced on every stored key.
 const SCAN_KEY_BYTE_MAX: usize = 8 * 1024;
@@ -119,12 +125,12 @@ const SCAN_ROW_PROTO_OVERHEAD: usize = 64;
 ///
 /// The count comes from the projection's proven row width ceiling plus fixed
 /// protocol overhead, never from previously observed rows. A projection with
-/// an unbounded value has one row per request: that row is the explicit
-/// oversized-row contract, so a single row may exceed `byte_max` while no
-/// request ever batches two unbounded values.
+/// an unbounded value uses the fixed batch [`SCAN_REQ_ROW_MAX`]: its page bytes
+/// are truncated by the caller and an oversized response shrinks the request
+/// limit on the next attempt.
 pub(super) fn scan_req_limit<P: ScanProjection>(remaining: u32, byte_max: usize) -> u32 {
   let row_cap = match P::ROW_BYTE_MAX {
-    None => 1,
+    None => SCAN_REQ_ROW_MAX,
     Some(row_byte_max) => {
       let usable = byte_max.min(SCAN_REQ_BYTE_MAX).saturating_sub(SCAN_RESP_PROTO_OVERHEAD);
       let row_byte = row_byte_max.saturating_add(SCAN_ROW_PROTO_OVERHEAD);
@@ -133,6 +139,38 @@ pub(super) fn scan_req_limit<P: ScanProjection>(remaining: u32, byte_max: usize)
     }
   };
   remaining.min(row_cap).max(1)
+}
+
+/// Whether a transport failure reports that one gRPC message exceeded the
+/// configured size limit.
+pub(super) fn is_message_too_large(error: &KvError) -> bool {
+  match error {
+    KvError::Grpc(GrpcError::Protocol(msg)) => matches!(
+      *msg,
+      "response frame exceeds max_decode_byte_cnt"
+        | "decompressed response exceeds max_decode_byte_cnt"
+        | "message too large"
+        | "frame exceeds maximum size"
+    ),
+    KvError::Grpc(GrpcError::Status(status)) => {
+      if status.code != STATUS_RESOURCE_EXHAUSTED {
+        return false;
+      }
+      let message = status.message.to_ascii_lowercase();
+      message.is_empty()
+        || message.contains("large")
+        || message.contains("exceed")
+        || message.contains("length")
+        || message.contains("size")
+    }
+    _ => false,
+  }
+}
+
+/// Builds the explicit failure for a one-row scan response that still exceeds
+/// the gRPC message limit.
+pub(super) fn scan_response_too_large() -> KvError {
+  KvError::Grpc(GrpcError::Protocol(SCAN_RESPONSE_TOO_LARGE))
 }
 
 /// One concurrent region read of a multi-region `BatchGet`.
@@ -573,6 +611,7 @@ impl TiKvClient {
     let lock_cache = RefCell::new(ResolvedLockCache::new());
     let mut regrouped = 0_u32;
     let mut round = RequestRound::new(req.budget, self.abort());
+    let mut row_cap = SCAN_REQ_ROW_MAX;
     'region: while cursor < range.end {
       if out.len() >= req.limit as usize {
         break;
@@ -590,7 +629,8 @@ impl TiKvClient {
         if remaining_limit == 0 {
           break 'region;
         }
-        let issued_limit = scan_req_limit::<P>(remaining_limit, SCAN_REQ_BYTE_MAX);
+        let issued_limit =
+          scan_req_limit::<P>(remaining_limit, SCAN_REQ_BYTE_MAX).min(row_cap);
         let resp: kvrpcpb::ScanResponse = match self
           .kv_retry(
             KvRoute::new(&meta, req.ts, mode)
@@ -621,6 +661,13 @@ impl TiKvClient {
         {
           Ok(resp) => resp,
           Err(error) => {
+            if is_message_too_large(&error) {
+              if issued_limit <= 1 {
+                return Err(scan_response_too_large());
+              }
+              row_cap = (issued_limit / 2).max(1);
+              continue;
+            }
             step_regroup(error, &mut regrouped)?;
             // Keep the rows already read: restart from the last scanned key
             // instead of rescanning the whole region head.
@@ -721,6 +768,7 @@ impl TiKvClient {
     let lock_cache = RefCell::new(ResolvedLockCache::new());
     let mut regrouped = 0_u32;
     let mut round = RequestRound::new(req.budget, self.abort());
+    let mut row_cap = SCAN_REQ_ROW_MAX;
     'region: while range.start < upper {
       if out.len() >= req.limit as usize {
         break;
@@ -744,7 +792,8 @@ impl TiKvClient {
         if remaining_limit == 0 {
           break 'region;
         }
-        let issued_limit = scan_req_limit::<P>(remaining_limit, SCAN_REQ_BYTE_MAX);
+        let issued_limit =
+          scan_req_limit::<P>(remaining_limit, SCAN_REQ_BYTE_MAX).min(row_cap);
         let resp: kvrpcpb::ScanResponse = match self
           .kv_retry(
             KvRoute::new(&meta, req.ts, mode)
@@ -778,6 +827,13 @@ impl TiKvClient {
         {
           Ok(resp) => resp,
           Err(error) => {
+            if is_message_too_large(&error) {
+              if issued_limit <= 1 {
+                return Err(scan_response_too_large());
+              }
+              row_cap = (issued_limit / 2).max(1);
+              continue;
+            }
             step_regroup(error, &mut regrouped)?;
             // Descending scan: the next attempt resumes below the last row.
             upper = region_upper.clone();
