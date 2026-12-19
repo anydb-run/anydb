@@ -66,7 +66,6 @@ pub(super) fn bytea_datum(raw: &[u8], pg_type: SqlType) -> Result<OwnedDatum> {
     | SqlType::Name
     | SqlType::Char
     | SqlType::Varchar
-    | SqlType::Bpchar
     | SqlType::Clob
     | SqlType::Unknown
     | SqlType::Json
@@ -76,6 +75,10 @@ pub(super) fn bytea_datum(raw: &[u8], pg_type: SqlType) -> Result<OwnedDatum> {
     | SqlType::TsQuery => OwnedDatum::Text(LocalHipStr::from(
       from_utf8(raw).map_err(|_| Error::CorruptRow("text payload"))?,
     )),
+    SqlType::Bpchar => {
+      let text = from_utf8(raw).map_err(|_| Error::CorruptRow("text payload"))?;
+      OwnedDatum::Text(LocalHipStr::from(text.trim_end_matches(' ')))
+    }
     SqlType::Bytea | SqlType::Raw | SqlType::Blob => OwnedDatum::Bytea(LocalHipByt::from(raw)),
     SqlType::Uuid => {
       OwnedDatum::Uuid(Uuid::from_slice(raw).map_err(|_| Error::CorruptRow("uuid"))?)

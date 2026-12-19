@@ -120,6 +120,9 @@ fn copr_row_li_of(
 /// declared type.
 fn copr_borrowed<'a>(value: &'a CoprValue, ty: SqlType) -> Option<Datum<'a>> {
   match value {
+    CoprValue::Text(raw) if ty == SqlType::Bpchar => {
+      from_utf8(raw.as_ref()).ok().map(|text| Datum::Text(text.trim_end_matches(' ')))
+    }
     CoprValue::Text(raw) if is_text_ty(ty) => from_utf8(raw.as_ref()).ok().map(Datum::Text),
     CoprValue::Bytea(raw) if matches!(ty, SqlType::Bytea | SqlType::Raw | SqlType::Blob) => {
       Some(Datum::Bytea(raw.as_ref()))
@@ -174,6 +177,7 @@ fn copr_bytea(raw: &LocalHipByt<'static>, ty: SqlType) -> Result<OwnedDatum> {
       |_| bytea(),
       |text| text.parse().map_or_else(|_| bytea(), OwnedDatum::Inet),
     ),
+    SqlType::Bpchar => utf8_or_bytea_trimmed(raw),
     ty if is_text_ty(ty) => utf8_or_bytea(raw),
     _ => bytea(),
   })
@@ -184,6 +188,14 @@ fn utf8_or_bytea(raw: &LocalHipByt<'static>) -> OwnedDatum {
   from_utf8(raw).map_or_else(
     |_| OwnedDatum::Bytea(raw.clone()),
     |text| OwnedDatum::Text(LocalHipStr::from(text)),
+  )
+}
+
+/// Decodes UTF-8 text with trailing blank padding removed for `character(n)`.
+fn utf8_or_bytea_trimmed(raw: &LocalHipByt<'static>) -> OwnedDatum {
+  from_utf8(raw).map_or_else(
+    |_| OwnedDatum::Bytea(raw.clone()),
+    |text| OwnedDatum::Text(LocalHipStr::from(text.trim_end_matches(' '))),
   )
 }
 
@@ -302,6 +314,7 @@ fn copr_text(raw: &str, ty: SqlType) -> Result<OwnedDatum> {
       OwnedDatum::Inet,
     ),
     SqlType::Numeric | SqlType::Money => numeric_from_text(raw)?,
+    SqlType::Bpchar => OwnedDatum::Text(LocalHipStr::from(raw.trim_end_matches(' '))),
     _ => OwnedDatum::Text(raw.to_owned().into()),
   })
 }
