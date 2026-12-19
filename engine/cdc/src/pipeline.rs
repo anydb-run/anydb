@@ -24,7 +24,7 @@
 //! before they can reach a `ReplSinkSpi`, so an inbound `ReplSourceSpi` apply
 //! can never echo back through the outbound replication stream.
 
-use std::{collections::VecDeque, mem::take};
+use std::{collections::VecDeque, future::poll_fn, task::Poll};
 
 use anydb_base::{EngineKind, KeyspaceSlot, TimeoutBudget, Tso, cpu};
 use anydb_engine_spi::{
@@ -36,7 +36,7 @@ use anydb_kv::{
 use hio::{Either, select};
 use hio_sync::{AbortSource, AbortToken};
 
-use crate::{Error, Result, SafePointRegistration};
+use crate::{Error, ResolvedHeap, Result, SafePointRegistration};
 
 /// Default maximum number of changes emitted by one [`CdcPipeline::poll`].
 pub const DEFAULT_BATCH_MAX: usize = 1024;
@@ -262,8 +262,7 @@ pub struct CdcPipeline<S> {
   spill_li: VecDeque<CdcChange>,
   key_range_li: Vec<CdcKeyRange>,
   client_resolved_li: Vec<Tso>,
-  round_event_li: Vec<CdcEvent>,
-  round_done_cnt: usize,
+  event_heap: ResolvedHeap<CdcEvent>,
   source_resolved_ts: Tso,
   emitted_ts: Tso,
   abort: AbortSource,
@@ -282,8 +281,7 @@ impl<S: CdcSource> CdcPipeline<S> {
       spill_li: VecDeque::new(),
       key_range_li: cfg.key_range_li,
       client_resolved_li,
-      round_event_li: Vec::new(),
-      round_done_cnt: 0,
+      event_heap: ResolvedHeap::new(),
       source_resolved_ts: cfg.start_ts,
       emitted_ts: cfg.start_ts,
       abort: AbortSource::new(),
@@ -450,31 +448,59 @@ impl<S: CdcSource> CdcPipeline<S> {
       return Err(Error::Aborted);
     }
     let abort = self.abort.token();
-    let client_cnt = self.client_li.len();
-    // Poll every per-range client to the same round before releasing any
-    // change, so a cancellation mid-round keeps already polled events in
-    // `round_event_li` instead of advancing a single range ahead of the rest.
-    while self.round_done_cnt < client_cnt {
-      let idx = self.round_done_cnt;
-      let inner = select(self.client_li[idx].poll(), abort.aborted());
-      let batch = match external {
+    // Poll every per-range client concurrently and collect every sub-future
+    // that is ready in the same wakeup. Pending clients are cancelled and
+    // retried by the next fetch, so a slow range cannot head-of-line block a
+    // ready range.
+    let ready_li = {
+      let mut fut_li: Vec<_> = self
+        .client_li
+        .iter_mut()
+        .map(|client| Box::pin(client.poll()))
+        .collect();
+      let race = poll_fn(|cx| {
+        let mut ready = Vec::new();
+        for (idx, fut) in fut_li.iter_mut().enumerate() {
+          if let Poll::Ready(result) = fut.as_mut().poll(cx) {
+            ready.push((idx, result));
+          }
+        }
+        if ready.is_empty() {
+          Poll::Pending
+        } else {
+          Poll::Ready(ready)
+        }
+      });
+      let inner = select(race, abort.aborted());
+      match external {
         Some(external) => match select(inner, external.aborted()).await {
-          Either::Left(Either::Left(result)) => result?,
+          Either::Left(Either::Left(ready)) => ready,
           Either::Left(Either::Right(())) | Either::Right(()) => {
             return Err(Error::Aborted);
           }
         },
         None => match inner.await {
-          Either::Left(result) => result?,
+          Either::Left(ready) => ready,
           Either::Right(()) => return Err(Error::Aborted),
         },
-      };
-      self.client_resolved_li[idx] = self.client_resolved_li[idx].max(Tso::new(batch.resolved_ts));
-      self.round_event_li.extend(batch.event_li);
-      self.round_done_cnt = idx + 1;
+      }
+    };
+    let mut event_li = Vec::new();
+    let mut first_err = None;
+    for (idx, result) in ready_li {
+      match result {
+        Ok(batch) => {
+          self.client_resolved_li[idx] =
+            self.client_resolved_li[idx].max(Tso::new(batch.resolved_ts));
+          event_li.extend(batch.event_li);
+        }
+        Err(err) => {
+          if first_err.is_none() {
+            first_err = Some(err);
+          }
+        }
+      }
     }
-    let mut event_li = take(&mut self.round_event_li);
-    self.round_done_cnt = 0;
     // Drop the coordination tables that share the source range with the
     // metadata prefix before they can reach ordering or invalidation logic.
     if !self.key_range_li.is_empty() {
@@ -490,21 +516,10 @@ impl<S: CdcSource> CdcPipeline<S> {
         });
       }
     }
-    // A frame is always accepted, so the declared spill capacity can never
-    // reject it. A transaction above `batch_max` is streamed in slices by
-    // [`Self::plan_batch`], which keeps memory bounded by one source frame.
-    // A multi-range round can only advance to the slowest client's watermark.
-    let resolved_ts = self
-      .client_resolved_li
-      .iter()
-      .copied()
-      .min()
-      .unwrap_or(self.source_resolved_ts);
-    self.source_resolved_ts = self.source_resolved_ts.max(resolved_ts);
     // Reorder each transaction by physical key in place. Metadata rows sort
     // before their versioned sub-rows, so no slice can expose a sub-row before
-    // its container metadata arrives and slicing a large transaction needs no
-    // value buffering downstream. The reorder stays bounded by this frame.
+    // its container metadata arrives. Events above the minimum client
+    // watermark stay in `event_heap` until every range has resolved past them.
     cpu::checkpoint()?;
     event_li.sort_by(|left, right| {
       (left.commit_ts, left.start_ts)
@@ -513,11 +528,27 @@ impl<S: CdcSource> CdcPipeline<S> {
     });
     cpu::checkpoint()?;
     for event in event_li {
-      let change = change_of(event);
+      self
+        .event_heap
+        .push(event.commit_ts, event.start_ts, event);
+    }
+    // A multi-range round can only advance to the slowest client's watermark.
+    let resolved_ts = self
+      .client_resolved_li
+      .iter()
+      .copied()
+      .min()
+      .unwrap_or(self.source_resolved_ts);
+    self.source_resolved_ts = self.source_resolved_ts.max(resolved_ts);
+    while let Some(entry) = self.event_heap.pop_ready(self.source_resolved_ts.get()) {
+      let change = change_of(entry.item);
       if self.filter_loop && change.origin.is_replica() {
         continue;
       }
       self.spill_li.push_back(change);
+    }
+    if let Some(err) = first_err {
+      return Err(err.into());
     }
     Ok(())
   }
@@ -557,7 +588,7 @@ impl<S: CdcSource> CdcPipeline<S> {
     }
     let last = self.spill_li[take - 1].commit_ts;
     let batch_ts = if take == len {
-      self.source_resolved_ts.max(last)
+      self.source_resolved_ts
     } else if self.spill_li[take].commit_ts > last {
       last
     } else {
