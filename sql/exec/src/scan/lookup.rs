@@ -53,6 +53,8 @@ struct IndexSide<B: KvClient = TiKvClient> {
   dag_buf: VecDeque<DagIndexRow>,
   /// Whether the DAG stream reached its end.
   dag_done: bool,
+  /// Whether pushed index pages use the client-side coprocessor cache.
+  is_cop_cache: bool,
 }
 
 impl<B: KvClient> IndexSide<B> {
@@ -219,12 +221,7 @@ impl<B: KvClient> IndexSide<B> {
       {
         let mut txn = ctx.race(txn.lock()).await?;
         ctx
-          .race(txn.track_range_epoch(
-            table.phys_table_id,
-            table.scope_id,
-            &self.start,
-            &self.stop,
-          ))
+          .race(txn.track_range_epoch(table.phys_table_id, table.scope_id, &self.start, &self.stop))
           .await?
           .map_err(Error::from)?;
       }
@@ -235,6 +232,8 @@ impl<B: KvClient> IndexSide<B> {
         end: &self.stop,
         start_ts,
         opt: CoprOpt {
+          is_cache_enabled: self.is_cop_cache,
+          cache_if_match_version: 0,
           paging_size: page_size,
           read_mode: ReadMode::Leader,
           ..CoprOpt::new()
@@ -413,6 +412,7 @@ impl<B: KvClient> IndexLookUpExec<B> {
       local_pos: 0,
       dag_buf: VecDeque::new(),
       dag_done: false,
+      is_cop_cache: false,
     };
     Ok(Self {
       store: Box::new(store),
@@ -457,6 +457,19 @@ impl<B: KvClient> IndexLookUpExec<B> {
     match self.index.as_mut() {
       Some(index) => index.dag_plan_with(&table, need_handle),
       None => Ok(None),
+    }
+  }
+
+  /// Enables the client-side coprocessor cache on the pushed index DAG.
+  pub fn with_cop_cache(mut self, enabled: bool) -> Self {
+    self.set_cop_cache(enabled);
+    self
+  }
+
+  /// Enables or disables the client-side coprocessor cache in place.
+  pub fn set_cop_cache(&mut self, enabled: bool) {
+    if let Some(index) = &mut self.index {
+      index.is_cop_cache = enabled;
     }
   }
 

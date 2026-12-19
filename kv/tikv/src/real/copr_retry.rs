@@ -16,6 +16,7 @@ use super::{
   support::{run_stale_hedge, select_stale_peer_pair, stale_hedge_delay},
 };
 use crate::{
+  copr::CoprCacheStat,
   error::{KvError, KvResult},
   lock::ResolvedLockCache,
   region::RegionMeta,
@@ -78,7 +79,7 @@ impl TiKvClient {
     route: ReadRoute<'_>,
     desc: bool,
     spec: CoprCallCtx<'_>,
-  ) -> KvResult<(coprocessor::Response, RegionMeta)> {
+  ) -> KvResult<(coprocessor::Response, RegionMeta, CoprCacheStat)> {
     let (request_start, request_end) = match call.range_li.first() {
       Some(range) => (range.start.clone(), range.end.clone()),
       None => (Vec::new(), Vec::new()),
@@ -120,7 +121,7 @@ impl TiKvClient {
     attempt_cfg: CoprAttempt<'_>,
     spec: &CoprCallCtx<'_>,
     state: &CoprRetryState,
-  ) -> Result<(coprocessor::Response, RegionMeta), CoprFail> {
+  ) -> Result<(coprocessor::Response, RegionMeta, CoprCacheStat), CoprFail> {
     let CoprAttempt { call, route, desc } = attempt_cfg;
     let current = state.current.borrow().clone();
     let request_start = state.request_start.as_slice();
@@ -135,10 +136,18 @@ impl TiKvClient {
       {
         // The region does not reach the requested upper bound; the caller
         // must route from the upper bound before descending into it.
-        return Ok((coprocessor::Response::default(), current));
+        return Ok((
+          coprocessor::Response::default(),
+          current,
+          CoprCacheStat::default(),
+        ));
       }
     } else if !current.contains(request_start) {
-      return Ok((coprocessor::Response::default(), current));
+      return Ok((
+        coprocessor::Response::default(),
+        current,
+        CoprCacheStat::default(),
+      ));
     }
     let mode = route.mode;
     let attempt = state.attempt.get();
@@ -165,6 +174,10 @@ impl TiKvClient {
       wire_range_li.extend(copr_wire_range_li(range.start, range.end));
     }
     base_request.range_li = wire_range_li;
+    // Build the cache key from the exact wire request sent to TiKV. The probe
+    // sets `cache_if_match_version` only when the cached entry still covers
+    // this region and snapshot timestamp.
+    let cache_probe = self.prepare_copr_cache(&mut base_request, current.id);
     let busy_threshold_ms = call.context.as_ref().map_or(0, |ctx| ctx.busy_threshold_ms);
     let (primary_peer, backup_peer) = if mode.is_stale() {
       select_stale_peer_pair(&self.transport, &current, self.transport.next_peer_cursor())
@@ -205,6 +218,9 @@ impl TiKvClient {
       // the follower-read / cache hints set by the coprocessor caller.
       carry_copr_route(&mut ctx, call.context.as_ref());
       let mut request = req_template;
+      if request.is_cache_enabled {
+        ctx.record_time_stat = true;
+      }
       request.context = Some(ctx);
       let resp: coprocessor::Response = match conn
         .channel
@@ -262,7 +278,7 @@ impl TiKvClient {
       send_one(primary_peer, base_request, base_retry).await
     };
 
-    let resp = match outcome {
+    let mut resp = match outcome {
       Ok(resp) => resp,
       Err(CoprAttemptErr::Fatal(fail) | CoprAttemptErr::Transport { fail, .. }) => {
         return Err(fail);
@@ -312,7 +328,8 @@ impl TiKvClient {
         error: KvError::Coprocessor("tikv rejected the request range"),
       });
     }
-    Ok((resp, current))
+    let cache_stat = self.finish_copr_cache(&cache_probe, current.id, &mut resp)?;
+    Ok((resp, current, cache_stat))
   }
 
   /// Resolves the retry region of an ascending request by its lower bound.

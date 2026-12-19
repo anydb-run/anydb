@@ -8,12 +8,13 @@ use std::{net::SocketAddr, path::PathBuf};
 
 use anydb_autoid::AutoIdCfg;
 use anydb_base::{KeyspaceId, TimeoutCeiling};
+use anydb_kv::set_default_copr_cache_cfg;
 /// Retry policy shared with the TiKV client and every CDC reconnect loop.
 ///
 /// The runtime does not redefine the backoff fields: `anydb_kv::RetryCfg` is
 /// the single source, so a reconnect schedule and a request retry can never
 /// drift apart.
-pub use anydb_kv::{RetryCfg, RetryCfg as BackoffCfg};
+pub use anydb_kv::{CoprCacheCfg, RetryCfg, RetryCfg as BackoffCfg};
 use anydb_net::TlsMode;
 
 use crate::error::{Error, Result};
@@ -180,6 +181,8 @@ pub struct AnyDbConfig {
   pub paging_min: usize,
   /// Maximum coprocessor paging size.
   pub paging_max: usize,
+  /// Explicit client-side coprocessor cache capacity and admission policy.
+  pub copr_cache: CoprCacheCfg,
   /// Whether region buckets may split a scan.
   pub enable_region_bucket: bool,
   /// Busy threshold above which a replica read falls back to the leader.
@@ -236,6 +239,7 @@ impl Default for AnyDbConfig {
       ime_preferred: false,
       paging_min: DEFAULT_PAGING_MIN,
       paging_max: DEFAULT_PAGING_MAX,
+      copr_cache: CoprCacheCfg::DEFAULT,
       enable_region_bucket: true,
       replica_read_busy_threshold_ms: 100,
       enable_rc_check_ts: true,
@@ -290,6 +294,11 @@ impl AnyDbConfig {
     self.resource_group_external = resource_group.external().to_owned();
     self.resource_group_internal = resource_group.internal().to_owned();
     self.autoid.validate()?;
+    if !self.copr_cache.is_valid() {
+      return Err(Error::config(
+        "copr_cache.max_result_byte must be positive and not exceed copr_cache.capacity_byte",
+      ));
+    }
     let tls = match (self.tls_mode, self.tls_cert.clone(), self.tls_key.clone()) {
       (TlsMode::Disabled, ..) => TlsPolicy::Disabled,
       (mode, Some(cert), Some(key)) => TlsPolicy::Enabled { mode, cert, key },
@@ -299,6 +308,7 @@ impl AnyDbConfig {
         ));
       }
     };
+    set_default_copr_cache_cfg(self.copr_cache);
     Ok(ValidatedConfig {
       inner: self,
       tls,
@@ -313,6 +323,13 @@ impl AnyDbConfig {
   /// Returns [`Error::Config`] for an unusable resource group configuration.
   pub fn resource_group_policy(&self) -> Result<ResourceGroupPolicy> {
     ResourceGroupPolicy::new(&self.resource_group_external, &self.resource_group_internal)
+  }
+
+  /// Validated client-side coprocessor cache configuration.
+  #[inline]
+  #[must_use]
+  pub const fn copr_cache_cfg(&self) -> CoprCacheCfg {
+    self.copr_cache
   }
 
   /// Keyspace prefix shared by every engine (`<prefix>_sys` and `<prefix>_<engine>`).

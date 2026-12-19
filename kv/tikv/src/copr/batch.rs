@@ -6,6 +6,7 @@ use anydb_base::SqlDecimal;
 use anydb_kv_proto::coprocessor;
 use hipstr::{LocalHipByt, LocalHipStr};
 
+use super::CoprCacheStat;
 use crate::{
   error::{KvError, KvResult},
   usage::RpcUsage,
@@ -75,6 +76,8 @@ pub struct CoprBatch {
   pub usage: RpcUsage,
   /// Remaining range the next single-page request must cover.
   pub next_range: Option<coprocessor::KeyRange>,
+  /// Client-side coprocessor cache counters of this batch.
+  pub cache_stat: CoprCacheStat,
 }
 
 impl CoprBatch {
@@ -289,6 +292,7 @@ impl CoprBatch {
       rtt_us,
       usage,
       next_range,
+      cache_stat,
     } = batch;
     self.append(Self {
       col_cnt,
@@ -303,6 +307,7 @@ impl CoprBatch {
     self.slow_score = self.slow_score.max(slow_score);
     self.rtt_us = self.rtt_us.max(rtt_us);
     self.usage.add(usage);
+    self.cache_stat.add(cache_stat);
     if next_range.is_some() {
       self.next_range = next_range;
     }

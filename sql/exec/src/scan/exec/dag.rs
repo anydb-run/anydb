@@ -28,6 +28,7 @@ pub struct TiKvDagExec<B: KvClient = TiKvClient> {
   numeric_scale_li: Vec<Option<u16>>,
   epoch: Option<EpochSource<B>>,
   paging_size: u32,
+  is_cop_cache: bool,
   pending: VecDeque<DataChunk>,
   stream: Option<CoprStream<B>>,
 }
@@ -65,6 +66,7 @@ impl<B: KvClient> TiKvDagExec<B> {
       field_li,
       epoch: None,
       paging_size: 0,
+      is_cop_cache: false,
       pending: VecDeque::new(),
       stream: None,
     }
@@ -103,6 +105,12 @@ impl<B: KvClient> TiKvDagExec<B> {
   /// Sets the page size selected by the splitter; zero disables paging.
   pub const fn with_paging_size(mut self, paging_size: u32) -> Self {
     self.paging_size = paging_size;
+    self
+  }
+
+  /// Enables the client-side coprocessor cache for this DAG scan.
+  pub const fn with_cop_cache(mut self, enabled: bool) -> Self {
+    self.is_cop_cache = enabled;
     self
   }
 
@@ -215,9 +223,8 @@ impl<B: KvClient> TiKvDagExec<B> {
           end: &end,
           start_ts: self.start_ts,
           opt: CoprOpt {
-            // No client-side `CoprCache` is wired yet, so keep `is_cache_enabled`
-            // off instead of sending `cache_if_match_version: 0` on every RPC.
-            is_cache_enabled: false,
+            is_cache_enabled: self.is_cop_cache,
+            cache_if_match_version: 0,
             paging_size: u64::from(self.paging_size()),
             read_mode: self.read_mode,
             busy_threshold_ms: self.busy_threshold_ms,
@@ -298,10 +305,21 @@ fn record_dag_stat<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     .saturating_add(u32::try_from(batch.region_cnt).unwrap_or(u32::MAX));
   stat.request_cnt = stat.request_cnt.saturating_add(1);
   stat.total_ms = stat.total_ms.saturating_add(batch.rtt_us / 1_000);
-  if batch.is_cache_hit {
-    stat.cache_hit = stat.cache_hit.saturating_add(1);
+  if batch.cache_stat.is_zero() {
+    // Backends without a client cache (for example the in-process mock) only
+    // report the boolean hit flag, so keep the legacy accounting for them.
+    if batch.is_cache_hit {
+      stat.cache_hit = stat.cache_hit.saturating_add(1);
+    } else {
+      stat.cache_miss = stat.cache_miss.saturating_add(1);
+    }
   } else {
-    stat.cache_miss = stat.cache_miss.saturating_add(1);
+    let cache = batch.cache_stat;
+    stat.cache_hit = stat.cache_hit.saturating_add(cache.hit);
+    stat.cache_miss = stat.cache_miss.saturating_add(cache.miss);
+    stat.cache_evict = stat.cache_evict.saturating_add(cache.evict);
+    stat.cache_read_byte = stat.cache_read_byte.saturating_add(cache.read_byte);
+    stat.cache_write_byte = stat.cache_write_byte.saturating_add(cache.write_byte);
   }
   stat.processed_version_cnt = stat
     .processed_version_cnt

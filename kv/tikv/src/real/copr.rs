@@ -17,7 +17,7 @@ use super::{
 };
 use crate::{
   backend::{CoprReq, CoprTask, boxed_fut},
-  copr::{CoprBatch, MAX_PAGING_SIZE, PagingRamp},
+  copr::{CoprBatch, CoprCacheProbe, CoprCacheStat, MAX_PAGING_SIZE, PagingRamp},
   error::{KvError, KvResult, LockedKey},
   join::JoinGuard,
   lock::ResolvedLockCache,
@@ -67,6 +67,37 @@ fn ordered_task_li(req: &CoprReq, desc: bool) -> Vec<&CoprTask> {
 }
 
 impl TiKvClient {
+  /// Prepares one TiKV coprocessor request for the client cache protocol.
+  pub(super) fn prepare_copr_cache(
+    &self,
+    req: &mut coprocessor::Request,
+    region_id: u64,
+  ) -> CoprCacheProbe {
+    match self.copr_cache.as_ref() {
+      Some(cache) => cache.borrow_mut().prepare(req, region_id),
+      None => {
+        if req.is_cache_enabled {
+          req.is_cache_enabled = false;
+          req.cache_if_match_version = 0;
+        }
+        CoprCacheProbe::inactive()
+      }
+    }
+  }
+
+  /// Applies the client cache reply and stores fresh admitted responses.
+  pub(super) fn finish_copr_cache(
+    &self,
+    probe: &CoprCacheProbe,
+    region_id: u64,
+    resp: &mut coprocessor::Response,
+  ) -> KvResult<CoprCacheStat> {
+    match self.copr_cache.as_ref() {
+      Some(cache) => cache.borrow_mut().finish(probe, region_id, resp),
+      None => Ok(CoprCacheStat::default()),
+    }
+  }
+
   pub(super) async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
     // Share one immutable request across every region/store task.
     let req = Rc::new(req);
@@ -90,6 +121,7 @@ impl TiKvClient {
     }
     // Single-store non-paged requests (both ascending and descending) coalesce into `StoreBatchTask`.
     if !req.single_region
+      && !req.is_cache_enabled
       && req.paging_size == 0
       && let Some(first_store) = task_li.first().map(|task| task.store_id)
       && task_li.iter().all(|task| task.store_id == first_store)
@@ -236,7 +268,7 @@ impl TiKvClient {
         connection_id: 0,
         connection_alias: String::new(),
       };
-      let (resp, effective_meta) = self
+      let (resp, effective_meta, cache_stat) = self
         .retry_copr(
           &meta,
           &call,
@@ -299,6 +331,7 @@ impl TiKvClient {
       }
       out.is_cache_hit |= resp.is_cache_hit;
       out.cache_last_version = out.cache_last_version.max(resp.cache_last_version);
+      out.cache_stat.add(cache_stat);
       self.record_usage(
         Some(req.request_source.as_str()),
         resp.exec_detail_v2.as_deref(),
@@ -308,6 +341,12 @@ impl TiKvClient {
         resp.exec_detail_v2.as_deref(),
         Some(req.request_source.as_str()),
       );
+      if cache_stat.keys_read > 0 {
+        out.usage.processed_key_cnt = out
+          .usage
+          .processed_key_cnt
+          .saturating_add(cache_stat.keys_read);
+      }
       decode_copr_payload(req, out, resp.data)?;
       // Report this RPC's own latency; the cumulative maximum of earlier pages
       // would keep replaying one slow sample into the window.
@@ -455,7 +494,7 @@ impl TiKvClient {
         connection_id: 0,
         connection_alias: String::new(),
       };
-      let (resp, effective_meta) = self
+      let (resp, effective_meta, cache_stat) = self
         .retry_copr(
           &meta,
           &call,
@@ -516,18 +555,23 @@ impl TiKvClient {
       }
       out.is_cache_hit |= resp.is_cache_hit;
       out.cache_last_version = out.cache_last_version.max(resp.cache_last_version);
+      out.cache_stat.add(cache_stat);
       let detail = resp.exec_detail_v2.as_deref();
       self.record_usage(Some(req.request_source.as_str()), detail);
       sample_detail(out, detail, Some(req.request_source.as_str()));
+      if cache_stat.keys_read > 0 {
+        out.usage.processed_key_cnt = out
+          .usage
+          .processed_key_cnt
+          .saturating_add(cache_stat.keys_read);
+      }
       decode_copr_payload(req, out, resp.data)?;
       record_window(&window, response_rtt(detail));
       drop(permit);
       if desc {
         // The stream resumes from the lowest key this page covered.
         let next_upper = match resp.range.filter(|range| range.end > range.start) {
-          Some(range) if range.start.as_slice() < cursor.as_slice() => {
-            range.start.max(sent_start)
-          }
+          Some(range) if range.start.as_slice() < cursor.as_slice() => range.start.max(sent_start),
           _ => sent_start,
         };
         out.next_range =

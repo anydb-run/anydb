@@ -1,0 +1,726 @@
+//! Client-side coprocessor response cache.
+//!
+//! The cache key follows the TiPB request fields exactly: request type, encoded
+//! DAG payload, requested key ranges and a one-byte paging marker. Cached
+//! responses are only reused after TiKV confirms the region data version through
+//! `cache_if_match_version`.
+
+use core::mem::size_of;
+use std::{rc::Rc, sync::RwLock};
+
+use anydb_kv_proto::coprocessor;
+use ihash::{HashMap, HashMapExt};
+
+use super::REQ_TYPE_DAG;
+use crate::error::{KvError, KvResult};
+
+/// Default byte capacity of the client-side coprocessor cache.
+pub const DEFAULT_COPR_CACHE_CAPACITY_BYTE: usize = 256 * 1024 * 1024;
+/// Default largest response body admitted into the cache.
+pub const DEFAULT_COPR_CACHE_MAX_RESULT_BYTE: usize = 10 * 1024 * 1024;
+/// Default minimum server processing time before a response is cached.
+pub const DEFAULT_COPR_CACHE_MIN_PROCESS_MS: u64 = 5;
+/// Default request range admission limit; zero means unlimited.
+pub const DEFAULT_COPR_CACHE_MAX_RANGE_CNT: usize = 0;
+
+/// Nanoseconds in one millisecond.
+const NANOSECOND_PER_MILLISECOND: u64 = 1_000_000;
+
+/// Explicit configuration of the client-side coprocessor cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoprCacheCfg {
+  /// Bounded cache capacity in bytes; zero disables the cache.
+  pub capacity_byte: usize,
+  /// Largest response body in bytes admitted into the cache.
+  pub max_result_byte: usize,
+  /// Largest request range count admitted into the cache; zero is unlimited.
+  pub max_range_cnt: usize,
+  /// Minimum server processing time in milliseconds before caching a response.
+  pub min_process_ms: u64,
+}
+
+impl CoprCacheCfg {
+  /// Default configuration aligned with TiDB's coprocessor cache defaults.
+  pub const DEFAULT: Self = Self {
+    capacity_byte: DEFAULT_COPR_CACHE_CAPACITY_BYTE,
+    max_result_byte: DEFAULT_COPR_CACHE_MAX_RESULT_BYTE,
+    max_range_cnt: DEFAULT_COPR_CACHE_MAX_RANGE_CNT,
+    min_process_ms: DEFAULT_COPR_CACHE_MIN_PROCESS_MS,
+  };
+
+  /// Disabled configuration.
+  pub const DISABLED: Self = Self {
+    capacity_byte: 0,
+    max_result_byte: 0,
+    max_range_cnt: 0,
+    min_process_ms: 0,
+  };
+
+  /// Whether the configuration is internally consistent.
+  ///
+  /// A disabled cache (zero capacity) ignores admission thresholds. An enabled
+  /// cache requires a positive result limit no larger than its capacity.
+  #[inline]
+  pub const fn is_valid(&self) -> bool {
+    if self.capacity_byte == 0 {
+      return true;
+    }
+    self.max_result_byte > 0 && self.max_result_byte <= self.capacity_byte
+  }
+
+  /// Whether the configuration enables a usable cache.
+  #[inline]
+  pub const fn is_active(&self) -> bool {
+    self.capacity_byte > 0 && self.is_valid()
+  }
+}
+
+impl Default for CoprCacheCfg {
+  #[inline]
+  fn default() -> Self {
+    Self::DEFAULT
+  }
+}
+
+#[expect(
+  clippy::disallowed_types,
+  reason = "startup-only copr cache configuration shared across core threads"
+)]
+static DEFAULT_COPR_CACHE_CFG: RwLock<CoprCacheCfg> = RwLock::new(CoprCacheCfg::DEFAULT);
+
+/// Process-wide default coprocessor cache configuration used for new clients.
+#[inline]
+pub fn default_copr_cache_cfg() -> CoprCacheCfg {
+  let guard = match DEFAULT_COPR_CACHE_CFG.read() {
+    Ok(guard) => guard,
+    Err(err) => err.into_inner(),
+  };
+  *guard
+}
+
+/// Replaces the process-wide default coprocessor cache configuration.
+pub fn set_default_copr_cache_cfg(cfg: CoprCacheCfg) {
+  let mut guard = match DEFAULT_COPR_CACHE_CFG.write() {
+    Ok(guard) => guard,
+    Err(err) => err.into_inner(),
+  };
+  *guard = cfg;
+}
+
+/// Cache counters of one coprocessor request or of the whole cache.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CoprCacheStat {
+  /// Cache hits.
+  pub hit: u64,
+  /// Cache misses.
+  pub miss: u64,
+  /// Cache entries evicted.
+  pub evict: u64,
+  /// Response bytes served from the cache.
+  pub read_byte: u64,
+  /// Response bytes inserted into the cache.
+  pub write_byte: u64,
+  /// Keys read by responses served from the cache.
+  pub keys_read: u64,
+}
+
+impl CoprCacheStat {
+  /// Adds one request's counters.
+  #[inline]
+  pub fn add(&mut self, other: Self) {
+    self.hit = self.hit.saturating_add(other.hit);
+    self.miss = self.miss.saturating_add(other.miss);
+    self.evict = self.evict.saturating_add(other.evict);
+    self.read_byte = self.read_byte.saturating_add(other.read_byte);
+    self.write_byte = self.write_byte.saturating_add(other.write_byte);
+    self.keys_read = self.keys_read.saturating_add(other.keys_read);
+  }
+
+  /// Whether every counter is zero.
+  #[inline]
+  pub const fn is_zero(self) -> bool {
+    self.hit == 0
+      && self.miss == 0
+      && self.evict == 0
+      && self.read_byte == 0
+      && self.write_byte == 0
+      && self.keys_read == 0
+  }
+}
+
+/// Pagination boundaries stored with one cached response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoprCachePageRange {
+  /// Page lower bound.
+  pub start: Vec<u8>,
+  /// Page upper bound.
+  pub end: Vec<u8>,
+}
+
+/// One cached coprocessor response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoprCacheValue {
+  /// Raw `SelectResponse` payload.
+  pub data: Rc<[u8]>,
+  /// Snapshot timestamp of the request that produced this response.
+  pub timestamp: u64,
+  /// Region identifier the response belongs to.
+  pub region_id: u64,
+  /// Region data version reported by TiKV.
+  pub region_data_version: u64,
+  /// Number of keys read by this response.
+  pub keys_read: u64,
+  /// Pagination boundaries reported by TiKV.
+  pub page_range: Option<CoprCachePageRange>,
+}
+
+impl CoprCacheValue {
+  /// Deterministic heap cost of this entry under `key`.
+  fn cost(&self, key_byte: usize) -> usize {
+    let page_byte = self
+      .page_range
+      .as_ref()
+      .map_or(0, |page| page.start.len().saturating_add(page.end.len()));
+    size_of::<Self>()
+      .saturating_add(key_byte)
+      .saturating_add(self.data.len())
+      .saturating_add(page_byte)
+  }
+}
+
+/// Builds the stable cache key of one TiPB coprocessor request.
+///
+/// Layout: one byte request type, four-byte little-endian payload length,
+/// payload bytes, then for every range a two-byte little-endian start length,
+/// start bytes, a two-byte little-endian end length and end bytes. Requests
+/// that page carry one trailing marker byte; the exact page size is excluded so
+/// a cached self-describing page is shared across page granularities while
+/// non-paging requests stay in a separate key space.
+pub fn copr_cache_key(req: &coprocessor::Request) -> KvResult<Vec<u8>> {
+  let tp = u8::try_from(req.tp)
+    .map_err(|_| KvError::Coprocessor("copr cache request type exceeds one byte"))?;
+  let data_len = u32::try_from(req.data.len())
+    .map_err(|_| KvError::Coprocessor("copr cache request payload is too large"))?;
+  let paging = req.paging_size > 0;
+  let mut total_byte = 1usize
+    .checked_add(4)
+    .and_then(|byte| byte.checked_add(req.data.len()))
+    .ok_or(KvError::Coprocessor("copr cache key length overflow"))?;
+  for range in &req.range_li {
+    let start_len = u16::try_from(range.start.len())
+      .map_err(|_| KvError::Coprocessor("copr cache range start key is too large"))?;
+    let end_len = u16::try_from(range.end.len())
+      .map_err(|_| KvError::Coprocessor("copr cache range end key is too large"))?;
+    let range_byte = 2usize
+      .saturating_add(usize::from(start_len))
+      .saturating_add(2)
+      .saturating_add(usize::from(end_len));
+    total_byte = total_byte
+      .checked_add(range_byte)
+      .ok_or(KvError::Coprocessor("copr cache key length overflow"))?;
+  }
+  if paging {
+    total_byte = total_byte
+      .checked_add(1)
+      .ok_or(KvError::Coprocessor("copr cache key length overflow"))?;
+  }
+  let mut key = Vec::with_capacity(total_byte);
+  key.push(tp);
+  key.extend_from_slice(&data_len.to_le_bytes());
+  key.extend_from_slice(&req.data);
+  for range in &req.range_li {
+    let start_len = u16::try_from(range.start.len())
+      .map_err(|_| KvError::Coprocessor("copr cache range start key is too large"))?;
+    key.extend_from_slice(&start_len.to_le_bytes());
+    key.extend_from_slice(&range.start);
+    let end_len = u16::try_from(range.end.len())
+      .map_err(|_| KvError::Coprocessor("copr cache range end key is too large"))?;
+    key.extend_from_slice(&end_len.to_le_bytes());
+    key.extend_from_slice(&range.end);
+  }
+  if paging {
+    key.push(1);
+  }
+  Ok(key)
+}
+
+/// Per-request state retained across the RPC round trip.
+pub struct CoprCacheProbe {
+  key: Option<Box<[u8]>>,
+  entry: Option<CoprCacheValue>,
+  start_ts: u64,
+  paging: bool,
+  range_start: Vec<u8>,
+  range_end: Vec<u8>,
+}
+
+impl CoprCacheProbe {
+  /// Inactive probe that never modifies a request or response.
+  pub fn inactive() -> Self {
+    Self {
+      key: None,
+      entry: None,
+      start_ts: 0,
+      paging: false,
+      range_start: Vec::new(),
+      range_end: Vec::new(),
+    }
+  }
+
+  /// Whether the request passed request admission and carries a cache key.
+  #[inline]
+  pub fn is_active(&self) -> bool {
+    self.key.is_some()
+  }
+
+  /// Whether a version-compatible cached entry is ready to match TiKV's reply.
+  #[inline]
+  pub fn has_candidate(&self) -> bool {
+    self.entry.is_some()
+  }
+
+  /// Cache key of the request, when the probe is active.
+  #[inline]
+  pub fn key(&self) -> Option<&[u8]> {
+    self.key.as_deref()
+  }
+}
+
+/// Whether the request ranges admit the cache under `cfg`.
+#[inline]
+fn request_admitted(cfg: &CoprCacheCfg, range_cnt: usize) -> bool {
+  cfg.max_range_cnt == 0 || range_cnt <= cfg.max_range_cnt
+}
+
+/// Whether the response body and server processing time admit the cache.
+fn response_admitted(cfg: &CoprCacheCfg, resp: &coprocessor::Response) -> bool {
+  let data_len = resp.data.len();
+  if data_len == 0 || data_len > cfg.max_result_byte {
+    return false;
+  }
+  let Some(detail) = resp.exec_detail_v2.as_deref() else {
+    return false;
+  };
+  let process_ns = detail
+    .time_detail_v2
+    .map_or(0, |time| time.process_wall_time_ns);
+  let min_ns = cfg
+    .min_process_ms
+    .saturating_mul(NANOSECOND_PER_MILLISECOND);
+  process_ns >= min_ns
+}
+
+/// Lower bound of the requested ranges; empty means unbounded.
+fn request_range_start(range_li: &[coprocessor::KeyRange]) -> Vec<u8> {
+  let mut out: Option<Vec<u8>> = None;
+  for range in range_li {
+    if range.start.is_empty() {
+      return Vec::new();
+    }
+    out = Some(match out {
+      Some(current) if range.start < current => range.start.clone(),
+      Some(current) => current,
+      None => range.start.clone(),
+    });
+  }
+  out.unwrap_or_default()
+}
+
+/// Upper bound of the requested ranges; empty means unbounded.
+fn request_range_end(range_li: &[coprocessor::KeyRange]) -> Vec<u8> {
+  let mut out: Option<Vec<u8>> = None;
+  for range in range_li {
+    if range.end.is_empty() {
+      return Vec::new();
+    }
+    out = Some(match out {
+      Some(current) if range.end > current => range.end.clone(),
+      Some(current) => current,
+      None => range.end.clone(),
+    });
+  }
+  out.unwrap_or_default()
+}
+
+/// Whether a cached page range stays inside the request bounds.
+fn page_range_valid(
+  page_range: &Option<CoprCachePageRange>,
+  range_start: &[u8],
+  range_end: &[u8],
+) -> bool {
+  let Some(page) = page_range else {
+    return true;
+  };
+  if !page.start.is_empty() && !page.end.is_empty() && page.start.as_slice() > page.end.as_slice() {
+    return false;
+  }
+  if !page.start.is_empty() && !range_start.is_empty() && page.start.as_slice() < range_start {
+    return false;
+  }
+  if !page.end.is_empty() && !range_end.is_empty() && page.end.as_slice() > range_end {
+    return false;
+  }
+  true
+}
+
+/// Whether a cache entry may serve `region_id` at snapshot `start_ts`.
+fn value_compatible(
+  value: &CoprCacheValue,
+  region_id: u64,
+  start_ts: u64,
+  paging: bool,
+  range_start: &[u8],
+  range_end: &[u8],
+) -> bool {
+  value.region_id == region_id
+    && value.region_data_version > 0
+    && value.timestamp <= start_ts
+    && (!paging || page_range_valid(&value.page_range, range_start, range_end))
+}
+
+/// Number of keys a response read.
+fn processed_keys(resp: &coprocessor::Response) -> u64 {
+  resp
+    .exec_detail_v2
+    .as_deref()
+    .and_then(|detail| detail.scan_detail_v2)
+    .map_or(0, |scan| scan.processed_version)
+}
+
+/// One cache node of the intrusive LRU list.
+struct CacheNode {
+  key: Rc<[u8]>,
+  value: CoprCacheValue,
+  cost: usize,
+  prev: Option<usize>,
+  next: Option<usize>,
+}
+
+/// Bounded LRU coprocessor response cache with byte accounting.
+pub struct CoprCache {
+  cfg: CoprCacheCfg,
+  map: HashMap<Rc<[u8]>, usize>,
+  node_li: Vec<Option<CacheNode>>,
+  free_li: Vec<usize>,
+  head: Option<usize>,
+  tail: Option<usize>,
+  used_byte: usize,
+  stat: CoprCacheStat,
+}
+
+impl CoprCache {
+  /// Creates a cache under an explicit configuration.
+  pub fn new(cfg: CoprCacheCfg) -> Self {
+    Self {
+      cfg,
+      map: HashMap::new(),
+      node_li: Vec::new(),
+      free_li: Vec::new(),
+      head: None,
+      tail: None,
+      used_byte: 0,
+      stat: CoprCacheStat::default(),
+    }
+  }
+
+  /// Whether the cache is configured and valid.
+  #[inline]
+  pub const fn is_active(&self) -> bool {
+    self.cfg.is_active()
+  }
+
+  /// Explicit cache configuration.
+  #[inline]
+  pub const fn cfg(&self) -> CoprCacheCfg {
+    self.cfg
+  }
+
+  /// Cumulative counters of this cache.
+  #[inline]
+  pub const fn stat(&self) -> CoprCacheStat {
+    self.stat
+  }
+
+  /// Number of resident entries.
+  #[inline]
+  pub fn len(&self) -> usize {
+    self.map.len()
+  }
+
+  /// Whether the cache holds no entry.
+  #[inline]
+  pub fn is_empty(&self) -> bool {
+    self.map.is_empty()
+  }
+
+  /// Bytes currently retained by entries.
+  #[inline]
+  pub const fn used_byte(&self) -> usize {
+    self.used_byte
+  }
+
+  /// Borrows one node.
+  fn node(&self, idx: usize) -> Option<&CacheNode> {
+    self.node_li.get(idx).and_then(Option::as_ref)
+  }
+
+  /// Mutably borrows one node.
+  fn node_mut(&mut self, idx: usize) -> Option<&mut CacheNode> {
+    self.node_li.get_mut(idx).and_then(Option::as_mut)
+  }
+
+  /// Detaches one node from the LRU list without freeing its slot.
+  fn detach(&mut self, idx: usize) {
+    let Some((prev, next)) = self.node(idx).map(|node| (node.prev, node.next)) else {
+      return;
+    };
+    match prev {
+      Some(prev) => {
+        if let Some(node) = self.node_mut(prev) {
+          node.next = next;
+        }
+      }
+      None => self.head = next,
+    }
+    match next {
+      Some(next) => {
+        if let Some(node) = self.node_mut(next) {
+          node.prev = prev;
+        }
+      }
+      None => self.tail = prev,
+    }
+    if let Some(node) = self.node_mut(idx) {
+      node.prev = None;
+      node.next = None;
+    }
+  }
+
+  /// Moves one resident node to the MRU head.
+  fn move_to_head(&mut self, idx: usize) {
+    if self.head == Some(idx) {
+      return;
+    }
+    self.detach(idx);
+    let old_head = self.head;
+    if let Some(node) = self.node_mut(idx) {
+      node.prev = None;
+      node.next = old_head;
+    }
+    if let Some(old_head) = old_head {
+      if let Some(node) = self.node_mut(old_head) {
+        node.prev = Some(idx);
+      }
+    } else {
+      self.tail = Some(idx);
+    }
+    self.head = Some(idx);
+  }
+
+  /// Removes one node, returning its retained cost when it existed.
+  fn remove_node(&mut self, idx: usize) -> Option<usize> {
+    self.detach(idx);
+    let node = self.node_li.get_mut(idx).and_then(Option::take)?;
+    self.map.remove(node.key.as_ref());
+    self.used_byte = self.used_byte.saturating_sub(node.cost);
+    self.free_li.push(idx);
+    Some(node.cost)
+  }
+
+  /// Looks up a key and marks it most recently used.
+  pub fn lookup(&mut self, key: &[u8]) -> Option<CoprCacheValue> {
+    if !self.is_active() {
+      return None;
+    }
+    let idx = *self.map.get(key)?;
+    let value = self.node(idx)?.value.clone();
+    if self.node(idx)?.key.as_ref() != key {
+      return None;
+    }
+    self.move_to_head(idx);
+    Some(value)
+  }
+
+  /// Inserts or replaces one entry and evicts LRU entries to stay bounded.
+  pub fn insert(&mut self, key: &[u8], value: CoprCacheValue) -> CoprCacheStat {
+    let mut stat = CoprCacheStat::default();
+    if !self.is_active() {
+      return stat;
+    }
+    let cost = value.cost(key.len());
+    if cost > self.cfg.capacity_byte {
+      return stat;
+    }
+    if let Some(idx) = self.map.get(key).copied() {
+      self.remove_node(idx);
+    }
+    let mut evicted = 0_u64;
+    while self.used_byte.saturating_add(cost) > self.cfg.capacity_byte {
+      let Some(tail) = self.tail else {
+        break;
+      };
+      if self.remove_node(tail).is_none() {
+        break;
+      }
+      evicted = evicted.saturating_add(1);
+    }
+    let idx = match self.free_li.pop() {
+      Some(idx) => idx,
+      None => {
+        self.node_li.push(None);
+        self.node_li.len().saturating_sub(1)
+      }
+    };
+    let key_rc: Rc<[u8]> = Rc::from(key);
+    let old_head = self.head;
+    let write_byte = u64::try_from(value.data.len()).unwrap_or(u64::MAX);
+    let node = CacheNode {
+      key: Rc::clone(&key_rc),
+      value,
+      cost,
+      prev: None,
+      next: old_head,
+    };
+    let Some(slot) = self.node_li.get_mut(idx) else {
+      return stat;
+    };
+    self.map.insert(key_rc, idx);
+    *slot = Some(node);
+    if let Some(old_head) = old_head {
+      if let Some(node) = self.node_mut(old_head) {
+        node.prev = Some(idx);
+      }
+    } else {
+      self.tail = Some(idx);
+    }
+    self.head = Some(idx);
+    self.used_byte = self.used_byte.saturating_add(cost);
+    self.stat.evict = self.stat.evict.saturating_add(evicted);
+    self.stat.write_byte = self.stat.write_byte.saturating_add(write_byte);
+    stat.evict = evicted;
+    stat.write_byte = write_byte;
+    stat
+  }
+
+  /// Prepares one request for the cache protocol.
+  ///
+  /// When the cache is inactive, the request is not cacheable on this client,
+  /// or request admission rejects it, cache flags are cleared so TiKV never
+  /// receives a cache hint the client cannot validate.
+  pub fn prepare(&mut self, req: &mut coprocessor::Request, region_id: u64) -> CoprCacheProbe {
+    if !req.is_cache_enabled {
+      return CoprCacheProbe::inactive();
+    }
+    if !self.is_active()
+      || !req.task_li.is_empty()
+      || req.tp != REQ_TYPE_DAG
+      || !request_admitted(&self.cfg, req.range_li.len())
+    {
+      req.is_cache_enabled = false;
+      req.cache_if_match_version = 0;
+      return CoprCacheProbe::inactive();
+    }
+    let Ok(key) = copr_cache_key(req) else {
+      req.is_cache_enabled = false;
+      req.cache_if_match_version = 0;
+      return CoprCacheProbe::inactive();
+    };
+    let paging = req.paging_size > 0;
+    let range_start = request_range_start(&req.range_li);
+    let range_end = request_range_end(&req.range_li);
+    let entry = self.lookup(&key).filter(|value| {
+      value_compatible(
+        value,
+        region_id,
+        req.start_ts,
+        paging,
+        &range_start,
+        &range_end,
+      )
+    });
+    match entry.as_ref() {
+      Some(value) => req.cache_if_match_version = value.region_data_version,
+      None => req.cache_if_match_version = 0,
+    }
+    req.is_cache_enabled = true;
+    CoprCacheProbe {
+      key: Some(key.into_boxed_slice()),
+      entry,
+      start_ts: req.start_ts,
+      paging,
+      range_start,
+      range_end,
+    }
+  }
+
+  /// Applies TiKV's cache reply and stores an admitted fresh response.
+  pub fn finish(
+    &mut self,
+    probe: &CoprCacheProbe,
+    region_id: u64,
+    resp: &mut coprocessor::Response,
+  ) -> KvResult<CoprCacheStat> {
+    if resp.locked.is_some() || !resp.other_error.is_empty() {
+      return Ok(CoprCacheStat::default());
+    }
+    if resp.is_cache_hit {
+      let Some(value) = probe.entry.as_ref() else {
+        return Err(KvError::Coprocessor(
+          "cached coprocessor response has no matching entry",
+        ));
+      };
+      if value.region_id != region_id
+        || value.timestamp > probe.start_ts
+        || value.region_data_version == 0
+        || (probe.paging
+          && !page_range_valid(&value.page_range, &probe.range_start, &probe.range_end))
+      {
+        return Err(KvError::Coprocessor(
+          "cached coprocessor response failed validation",
+        ));
+      }
+      resp.data = value.data.as_ref().to_vec();
+      if probe.paging {
+        resp.range = value.page_range.as_ref().map(|page| coprocessor::KeyRange {
+          start: page.start.clone(),
+          end: page.end.clone(),
+        });
+      }
+      let read_byte = u64::try_from(value.data.len()).unwrap_or(u64::MAX);
+      self.stat.hit = self.stat.hit.saturating_add(1);
+      self.stat.read_byte = self.stat.read_byte.saturating_add(read_byte);
+      self.stat.keys_read = self.stat.keys_read.saturating_add(value.keys_read);
+      return Ok(CoprCacheStat {
+        hit: 1,
+        read_byte,
+        keys_read: value.keys_read,
+        ..CoprCacheStat::default()
+      });
+    }
+    let Some(key) = probe.key.as_deref() else {
+      return Ok(CoprCacheStat::default());
+    };
+    self.stat.miss = self.stat.miss.saturating_add(1);
+    let mut stat = CoprCacheStat {
+      miss: 1,
+      ..CoprCacheStat::default()
+    };
+    if resp.can_be_cached && resp.cache_last_version > 0 && response_admitted(&self.cfg, resp) {
+      let value = CoprCacheValue {
+        data: Rc::from(resp.data.as_slice()),
+        timestamp: probe.start_ts,
+        region_id,
+        region_data_version: resp.cache_last_version,
+        keys_read: processed_keys(resp),
+        page_range: resp.range.as_ref().map(|range| CoprCachePageRange {
+          start: range.start.clone(),
+          end: range.end.clone(),
+        }),
+      };
+      let inserted = self.insert(key, value);
+      stat.evict = inserted.evict;
+      stat.write_byte = inserted.write_byte;
+    }
+    Ok(stat)
+  }
+}

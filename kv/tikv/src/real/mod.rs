@@ -29,9 +29,7 @@ use std::{
   time::Instant,
 };
 
-use anydb_base::{
-  AdaptiveWindow, FlowError, KeyspaceId, KeyspaceSlot, TimeoutBudget, precheck,
-};
+use anydb_base::{AdaptiveWindow, FlowError, KeyspaceId, KeyspaceSlot, TimeoutBudget, precheck};
 use anydb_grpc::{GrpcChannel, H2Cfg, sched::OLTP_GROUP};
 use anydb_kv_proto::{errorpb, kvrpcpb};
 use hio::sync::{AbortSource, AbortToken};
@@ -46,7 +44,7 @@ use crate::{
     Route, ScanLockReq, ScanLockResp, ScanReq, ValueLi, boxed_fut,
   },
   cdc::GrpcCdcSource,
-  copr::CoprBatch,
+  copr::{CoprBatch, CoprCache, CoprCacheCfg, default_copr_cache_cfg},
   error::{KvError, KvResult, LockedKey},
   join::{FanoutCfg, FanoutCtx},
   keyspace::{ContextCfg, DEFAULT_RESOURCE_GROUP, KeyspaceCodec},
@@ -129,6 +127,8 @@ pub struct TiKvClient {
   route_diag: Option<Rc<RefCell<Vec<String>>>>,
   /// TiKV resource control group attached to every outbound request context.
   resource_group: LocalHipStr<'static>,
+  /// Client-side coprocessor response cache, shared by every clone of this view.
+  copr_cache: Option<Rc<RefCell<CoprCache>>>,
 }
 
 impl TiKvClient {
@@ -139,6 +139,7 @@ impl TiKvClient {
 
   /// Wraps a shared [`TiKvTransport`] for one API v2 `keyspace`.
   pub fn from_transport(transport: TiKvTransport, keyspace: KeyspaceCodec) -> Self {
+    let copr_cache_cfg = default_copr_cache_cfg();
     Self {
       transport,
       keyspace,
@@ -154,7 +155,28 @@ impl TiKvClient {
       ),
       route_diag: None,
       resource_group: LocalHipStr::from(DEFAULT_RESOURCE_GROUP),
+      copr_cache: copr_cache_cfg
+        .is_active()
+        .then(|| Rc::new(RefCell::new(CoprCache::new(copr_cache_cfg)))),
     }
+  }
+
+  /// Replaces the client-side coprocessor cache configuration of this view.
+  #[must_use]
+  pub fn with_copr_cache_cfg(mut self, cfg: CoprCacheCfg) -> Self {
+    self.copr_cache = cfg
+      .is_active()
+      .then(|| Rc::new(RefCell::new(CoprCache::new(cfg))));
+    self
+  }
+
+  /// Whether this client has a usable coprocessor cache.
+  #[inline]
+  pub fn has_copr_cache(&self) -> bool {
+    self
+      .copr_cache
+      .as_ref()
+      .is_some_and(|cache| RefCell::borrow(cache).is_active())
   }
 
   /// Configures the TiKV resource control group attached to requests from this client.
@@ -747,9 +769,7 @@ impl KvClient for TiKvClient {
     max_region: usize,
     budget: TimeoutBudget,
   ) -> KvResult<()> {
-    self
-      .warm_prefix_async(start, end, max_region, budget)
-      .await
+    self.warm_prefix_async(start, end, max_region, budget).await
   }
 
   async fn warm_suffix(
@@ -774,6 +794,10 @@ impl KvClient for TiKvClient {
 
   fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
     self.transport.window(store_id)
+  }
+
+  fn copr_cache_enabled(&self) -> bool {
+    self.has_copr_cache()
   }
 
   fn heartbeat_hub(&self) -> Option<Rc<super::txn::TxnHeartbeatHub<Self>>> {

@@ -331,6 +331,11 @@ pub trait KvClient: KvIdentity + KvTxnRpc {
   {
     None
   }
+
+  /// Whether this client has a usable client-side coprocessor cache.
+  fn copr_cache_enabled(&self) -> bool {
+    false
+  }
 }
 
 /// Zero-overhead static description of one cluster backend.

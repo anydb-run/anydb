@@ -1,0 +1,390 @@
+//! Client-side coprocessor cache protocol tests.
+
+use std::{error, rc::Rc};
+
+use anydb_kv::{CoprCache, CoprCacheCfg, CoprCachePageRange, CoprCacheValue, copr_cache_key};
+use anydb_kv_proto::{
+  coprocessor,
+  kvrpcpb::{ExecDetailsV2, ScanDetailV2, TimeDetailV2},
+};
+
+type TestResult = Result<(), Box<dyn error::Error>>;
+
+fn cache_cfg() -> CoprCacheCfg {
+  CoprCacheCfg {
+    capacity_byte: 1024 * 1024,
+    max_result_byte: 64 * 1024,
+    max_range_cnt: 4,
+    min_process_ms: 5,
+  }
+}
+
+fn request(
+  range_li: Vec<coprocessor::KeyRange>,
+  paging_size: u64,
+  start_ts: u64,
+) -> coprocessor::Request {
+  coprocessor::Request {
+    tp: anydb_kv::REQ_TYPE_DAG,
+    data: vec![1, 2, 3],
+    range_li,
+    is_cache_enabled: true,
+    cache_if_match_version: 0,
+    start_ts,
+    paging_size,
+    ..coprocessor::Request::default()
+  }
+}
+
+fn key_range(start: &[u8], end: &[u8]) -> coprocessor::KeyRange {
+  coprocessor::KeyRange {
+    start: start.to_vec(),
+    end: end.to_vec(),
+  }
+}
+
+fn detail(process_ms: u64, processed_version: u64) -> Option<Box<ExecDetailsV2>> {
+  Some(Box::new(ExecDetailsV2 {
+    scan_detail_v2: Some(ScanDetailV2 {
+      processed_version,
+      ..ScanDetailV2::default()
+    }),
+    write_detail: None,
+    time_detail_v2: Some(TimeDetailV2 {
+      process_wall_time_ns: process_ms.saturating_mul(1_000_000),
+      ..TimeDetailV2::default()
+    }),
+  }))
+}
+
+fn response(
+  data: &[u8],
+  can_be_cached: bool,
+  cache_last_version: u64,
+  range: Option<coprocessor::KeyRange>,
+) -> coprocessor::Response {
+  coprocessor::Response {
+    data: data.to_vec(),
+    is_cache_hit: false,
+    cache_last_version,
+    can_be_cached,
+    exec_detail_v2: detail(10, 7),
+    range,
+    ..coprocessor::Response::default()
+  }
+}
+
+#[test]
+fn cache_key_follows_the_tipb_field_layout() -> TestResult {
+  let req = request(
+    vec![
+      key_range(&[0xAA, 0xBB], &[0xCC]),
+      key_range(&[0x11], &[0x22, 0x33]),
+    ],
+    0,
+    10,
+  );
+  let key = copr_cache_key(&req)?;
+  let mut expected = Vec::new();
+  expected.push(103_u8);
+  expected.extend_from_slice(&3_u32.to_le_bytes());
+  expected.extend_from_slice(&[1, 2, 3]);
+  expected.extend_from_slice(&2_u16.to_le_bytes());
+  expected.extend_from_slice(&[0xAA, 0xBB]);
+  expected.extend_from_slice(&1_u16.to_le_bytes());
+  expected.extend_from_slice(&[0xCC]);
+  expected.extend_from_slice(&1_u16.to_le_bytes());
+  expected.extend_from_slice(&[0x11]);
+  expected.extend_from_slice(&2_u16.to_le_bytes());
+  expected.extend_from_slice(&[0x22, 0x33]);
+  assert_eq!(key, expected);
+
+  let paging_req = request(req.range_li.clone(), 64, 10);
+  let paging_key = copr_cache_key(&paging_req)?;
+  assert_eq!(paging_key.len(), expected.len() + 1);
+  assert_eq!(paging_key.last().copied(), Some(1));
+  // The exact page size is excluded from the key space.
+  let wider = request(req.range_li.clone(), 128, 10);
+  assert_eq!(paging_key, copr_cache_key(&wider)?);
+  assert_ne!(key, paging_key);
+
+  let mut bad_tp = req.clone();
+  bad_tp.tp = 300;
+  assert!(copr_cache_key(&bad_tp).is_err());
+
+  let mut bad_range = req.clone();
+  bad_range.range_li = vec![key_range(&vec![0_u8; 70_000], &[])];
+  assert!(copr_cache_key(&bad_range).is_err());
+  Ok(())
+}
+
+#[test]
+fn second_request_hits_and_replaces_response_data_and_page_range() -> TestResult {
+  let mut cache = CoprCache::new(cache_cfg());
+  let mut first = request(vec![key_range(b"a", b"z")], 64, 100);
+  let probe = cache.prepare(&mut first, 11);
+  assert!(probe.is_active());
+  assert!(!probe.has_candidate());
+  assert_eq!(first.cache_if_match_version, 0);
+  let mut resp = response(b"cached", true, 9, Some(key_range(b"m", b"p")));
+  let stat = cache.finish(&probe, 11, &mut resp)?;
+  assert_eq!(stat.miss, 1);
+  assert_eq!(stat.write_byte, 6);
+  assert_eq!(cache.len(), 1);
+
+  let mut second = request(vec![key_range(b"a", b"z")], 64, 100);
+  let probe = cache.prepare(&mut second, 11);
+  assert!(probe.has_candidate());
+  assert_eq!(second.cache_if_match_version, 9);
+  let mut resp = coprocessor::Response {
+    data: b"fresh".to_vec(),
+    is_cache_hit: true,
+    range: Some(key_range(b"x", b"y")),
+    ..coprocessor::Response::default()
+  };
+  let stat = cache.finish(&probe, 11, &mut resp)?;
+  assert_eq!(stat.hit, 1);
+  assert_eq!(stat.read_byte, 6);
+  assert_eq!(stat.keys_read, 7);
+  assert_eq!(resp.data, b"cached");
+  let range = resp.range.expect("cached page range must be restored");
+  assert_eq!(range.start, b"m");
+  assert_eq!(range.end, b"p");
+  Ok(())
+}
+
+#[test]
+fn non_paging_hit_keeps_the_wire_range() -> TestResult {
+  let mut cache = CoprCache::new(cache_cfg());
+  let mut first = request(vec![key_range(b"a", b"z")], 0, 100);
+  let probe = cache.prepare(&mut first, 11);
+  let mut resp = response(b"cached", true, 9, Some(key_range(b"m", b"p")));
+  cache.finish(&probe, 11, &mut resp)?;
+
+  let mut second = request(vec![key_range(b"a", b"z")], 0, 100);
+  let probe = cache.prepare(&mut second, 11);
+  let mut resp = coprocessor::Response {
+    data: Vec::new(),
+    is_cache_hit: true,
+    range: Some(key_range(b"x", b"y")),
+    ..coprocessor::Response::default()
+  };
+  cache.finish(&probe, 11, &mut resp)?;
+  let range = resp.range.expect("wire range must stay untouched");
+  assert_eq!(range.start, b"x");
+  assert_eq!(range.end, b"y");
+  Ok(())
+}
+
+#[test]
+fn region_timestamp_and_version_mismatches_are_misses() -> TestResult {
+  let mut cache = CoprCache::new(cache_cfg());
+  let mut first = request(vec![key_range(b"a", b"z")], 0, 100);
+  let probe = cache.prepare(&mut first, 11);
+  let mut resp = response(b"cached", true, 9, None);
+  cache.finish(&probe, 11, &mut resp)?;
+
+  // Region mismatch.
+  let mut other_region = request(vec![key_range(b"a", b"z")], 0, 100);
+  let probe = cache.prepare(&mut other_region, 12);
+  assert!(!probe.has_candidate());
+  assert_eq!(other_region.cache_if_match_version, 0);
+
+  // Snapshot older than the cached timestamp.
+  let mut older = request(vec![key_range(b"a", b"z")], 0, 99);
+  let probe = cache.prepare(&mut older, 11);
+  assert!(!probe.has_candidate());
+  assert_eq!(older.cache_if_match_version, 0);
+
+  // A newer snapshot may reuse the entry.
+  let mut newer = request(vec![key_range(b"a", b"z")], 0, 101);
+  let probe = cache.prepare(&mut newer, 11);
+  assert!(probe.has_candidate());
+  assert_eq!(newer.cache_if_match_version, 9);
+
+  // A new region data version replaces the stale entry.
+  let mut refresh = request(vec![key_range(b"a", b"z")], 0, 100);
+  let probe = cache.prepare(&mut refresh, 11);
+  let mut resp = response(b"new", true, 10, None);
+  cache.finish(&probe, 11, &mut resp)?;
+  let mut next = request(vec![key_range(b"a", b"z")], 0, 100);
+  let probe = cache.prepare(&mut next, 11);
+  assert_eq!(next.cache_if_match_version, 10);
+  assert_eq!(probe.key(), Some(copr_cache_key(&next)?.as_slice()));
+  Ok(())
+}
+
+#[test]
+fn admission_and_store_batch_flags_are_enforced() -> TestResult {
+  let mut cache = CoprCache::new(CoprCacheCfg {
+    max_range_cnt: 1,
+    ..cache_cfg()
+  });
+  let mut too_many = request(vec![key_range(b"a", b"b"), key_range(b"c", b"d")], 0, 10);
+  let probe = cache.prepare(&mut too_many, 1);
+  assert!(!probe.is_active());
+  assert!(!too_many.is_cache_enabled);
+  assert_eq!(too_many.cache_if_match_version, 0);
+
+  let mut batched = request(vec![key_range(b"a", b"z")], 0, 10);
+  batched.task_li.push(coprocessor::StoreBatchTask::default());
+  let probe = cache.prepare(&mut batched, 1);
+  assert!(!probe.is_active());
+  assert!(!batched.is_cache_enabled);
+
+  // Oversized, empty, fast or non-cacheable responses are not stored.
+  for resp in [
+    response(&vec![0_u8; 70_000], true, 1, None),
+    response(&[], true, 1, None),
+    response(b"x", true, 1, None),
+    response(b"x", false, 1, None),
+    response(b"x", true, 0, None),
+  ] {
+    let mut req = request(vec![key_range(b"a", b"z")], 0, 10);
+    let probe = cache.prepare(&mut req, 1);
+    let mut resp = resp;
+    if resp.exec_detail_v2.is_some() && resp.data == b"x" {
+      resp.exec_detail_v2 = detail(1, 0);
+    }
+    let stat = cache.finish(&probe, 1, &mut resp)?;
+    if stat.miss == 1 {
+      assert_eq!(cache.len(), 0);
+    }
+  }
+  Ok(())
+}
+
+#[test]
+fn paging_range_outside_request_is_not_a_hit_candidate() -> TestResult {
+  let mut cache = CoprCache::new(cache_cfg());
+  let value = CoprCacheValue {
+    data: Rc::from(b"cached".as_slice()),
+    timestamp: 10,
+    region_id: 1,
+    region_data_version: 5,
+    keys_read: 1,
+    page_range: Some(CoprCachePageRange {
+      start: b"a".to_vec(),
+      end: b"z".to_vec(),
+    }),
+  };
+  let mut first = request(vec![key_range(b"m", b"n")], 64, 10);
+  let key = copr_cache_key(&first)?;
+  cache.insert(&key, value);
+  let probe = cache.prepare(&mut first, 1);
+  assert!(!probe.has_candidate());
+  assert_eq!(first.cache_if_match_version, 0);
+
+  // A server hit without a matching candidate is rejected.
+  let mut resp = coprocessor::Response {
+    is_cache_hit: true,
+    ..coprocessor::Response::default()
+  };
+  assert!(cache.finish(&probe, 1, &mut resp).is_err());
+  Ok(())
+}
+
+#[test]
+fn lru_eviction_is_bounded_and_reports_counters() -> TestResult {
+  let entry_byte = 128;
+  let cfg = CoprCacheCfg {
+    capacity_byte: 1024,
+    max_result_byte: 512,
+    max_range_cnt: 0,
+    min_process_ms: 0,
+  };
+  let mut cache = CoprCache::new(cfg);
+  let value = |tag: u8| CoprCacheValue {
+    data: Rc::from(vec![tag; entry_byte].as_slice()),
+    timestamp: 1,
+    region_id: 1,
+    region_data_version: 1,
+    keys_read: 0,
+    page_range: None,
+  };
+  for tag in 0..4 {
+    let key = [tag];
+    cache.insert(&key, value(tag));
+  }
+  assert_eq!(cache.len(), 4);
+  // Touch the first entry so the second becomes the least recently used.
+  assert!(cache.lookup(&[0]).is_some());
+  cache.insert(&[4], value(4));
+  assert!(cache.used_byte() <= cfg.capacity_byte);
+  assert!(
+    cache.lookup(&[1]).is_none(),
+    "least recently used entry must be evicted"
+  );
+  assert!(cache.lookup(&[0]).is_some());
+  let stat = cache.stat();
+  assert_eq!(stat.write_byte, (entry_byte as u64) * 5);
+  assert!(stat.evict >= 1);
+  Ok(())
+}
+
+#[test]
+fn disabled_cache_clears_request_flags() -> TestResult {
+  let mut cache = CoprCache::new(CoprCacheCfg::DISABLED);
+  let mut req = request(vec![key_range(b"a", b"z")], 0, 10);
+  let probe = cache.prepare(&mut req, 1);
+  assert!(!probe.is_active());
+  assert!(!req.is_cache_enabled);
+  assert_eq!(req.cache_if_match_version, 0);
+  let mut resp = response(b"data", true, 1, None);
+  let stat = cache.finish(&probe, 1, &mut resp)?;
+  assert!(stat.is_zero());
+  assert!(cache.is_empty());
+  Ok(())
+}
+
+#[test]
+fn cache_rejects_response_without_a_matching_entry() -> TestResult {
+  let mut cache = CoprCache::new(cache_cfg());
+  let mut req = request(vec![key_range(b"a", b"z")], 0, 10);
+  let probe = cache.prepare(&mut req, 1);
+  let mut resp = coprocessor::Response {
+    is_cache_hit: true,
+    ..coprocessor::Response::default()
+  };
+  assert!(cache.finish(&probe, 1, &mut resp).is_err());
+  Ok(())
+}
+
+#[test]
+fn mock_backend_skips_the_second_dag_on_a_cache_hit() -> TestResult {
+  let mut cache = CoprCache::new(cache_cfg());
+  let mut dag_exec_cnt = 0_u32;
+  let run = |cache: &mut CoprCache,
+             dag_exec_cnt: &mut u32,
+             req: &mut coprocessor::Request|
+   -> Result<coprocessor::Response, anydb_kv::KvError> {
+    let probe = cache.prepare(req, 7);
+    let mut resp = if req.is_cache_enabled && req.cache_if_match_version == 5 {
+      coprocessor::Response {
+        is_cache_hit: true,
+        ..coprocessor::Response::default()
+      }
+    } else {
+      *dag_exec_cnt += 1;
+      response(b"rows", true, 5, Some(key_range(b"b", b"c")))
+    };
+    cache.finish(&probe, 7, &mut resp)?;
+    Ok(resp)
+  };
+
+  let mut first = request(vec![key_range(b"a", b"z")], 64, 100);
+  let first_resp = run(&mut cache, &mut dag_exec_cnt, &mut first)?;
+  assert_eq!(first_resp.data, b"rows");
+  assert_eq!(dag_exec_cnt, 1);
+  assert!(!first_resp.is_cache_hit);
+
+  let mut second = request(vec![key_range(b"a", b"z")], 64, 100);
+  let second_resp = run(&mut cache, &mut dag_exec_cnt, &mut second)?;
+  assert_eq!(dag_exec_cnt, 1, "the second DAG must not execute on a hit");
+  assert!(second_resp.is_cache_hit);
+  assert_eq!(second_resp.data, first_resp.data);
+  let range = second_resp.range.expect("cached page range");
+  assert_eq!(range.start, b"b");
+  assert_eq!(range.end, b"c");
+  Ok(())
+}

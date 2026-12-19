@@ -968,3 +968,47 @@ fn non_covering_lookup_compiles_against_its_logical_projection() -> TestResult {
   assert_eq!(column_li.len(), 2);
   Ok(())
 }
+
+#[test]
+fn dag_cop_cache_flag_reaches_the_backend_and_counts_hits() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    cluster.seed_table(
+      1024,
+      vec![CoprRow::new(
+        Vec::new(),
+        vec![CoprValue::Int(1), CoprValue::Text("a".into())],
+      )],
+    );
+    let client = MockTiKvClient::new(cluster.clone(), codec);
+    let dag = TiKvDagExec::new(
+      client,
+      DagPlan::table_scan(1024, Vec::new()),
+      Vec::new(),
+      Vec::new(),
+      cluster.tso_one(),
+      vec![SqlType::Int8, SqlType::Text],
+    )
+    .with_paging_size(64)
+    .with_cop_cache(true);
+    let mut exec = PhysExec::Scan(Box::new(ScanExec::Dag(dag)));
+    let stat = Rc::new(RefCell::new(DagRuntimeStat::default()));
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty())
+        .with_dag_stat(Rc::clone(&stat));
+    let mut rows = Vec::new();
+    while let Some(chunk) = exec.next_chunk(&mut ctx).await? {
+      for row in 0..chunk.row_len() {
+        rows.push(chunk.owned(row, 0).unwrap_or(OwnedDatum::Null));
+      }
+    }
+    assert_eq!(rows, vec![OwnedDatum::Int8(1)]);
+    let stat = stat.borrow();
+    assert_eq!(stat.cache_hit, 1, "the cache flag must reach the backend");
+    assert_eq!(stat.cache_miss, 0);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

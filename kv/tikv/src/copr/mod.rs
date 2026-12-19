@@ -7,6 +7,7 @@
 //! silently passes rows through when `2 * n > paging_size`.
 
 mod batch;
+mod cache;
 mod client;
 mod dag;
 mod decode;
@@ -21,6 +22,12 @@ use anydb_kv_proto::{
   tipb::{self, FieldType},
 };
 pub use batch::{CoprBatch, CoprRowRef, CoprValue};
+pub use cache::{
+  CoprCache, CoprCacheCfg, CoprCachePageRange, CoprCacheProbe, CoprCacheStat, CoprCacheValue,
+  DEFAULT_COPR_CACHE_CAPACITY_BYTE, DEFAULT_COPR_CACHE_MAX_RANGE_CNT,
+  DEFAULT_COPR_CACHE_MAX_RESULT_BYTE, DEFAULT_COPR_CACHE_MIN_PROCESS_MS, copr_cache_key,
+  default_copr_cache_cfg, set_default_copr_cache_cfg,
+};
 pub use client::CoprClient;
 pub use dag::{AnalyzeRun, CoprOpt, CoprRun, DagPlan, ExecNode, PagingRamp};
 pub use decode::decode_select;
@@ -342,7 +349,9 @@ pub(super) async fn route_chunk_reverse<B: KvClient + 'static>(
     .first()
     .is_none_or(|route| route.end.as_slice() != upper && !route.end.is_empty())
   {
-    backend.warm_suffix(lower, upper, max_region, budget).await?;
+    backend
+      .warm_suffix(lower, upper, max_region, budget)
+      .await?;
     route_li = backend.route_suffix(lower, upper, max_region);
   }
   Ok(route_li)
