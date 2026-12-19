@@ -21,16 +21,16 @@ use core::{
 use anydb_base::{ColId, OwnedDatum, SqlArray, SqlDecimal, SqlType};
 use anydb_catalog::ColumnMeta;
 use anydb_tuple::{
-  RowFieldLen, TupleBuf, VectorFloat32, VectorFloat32Ref, decode_comparable_f64, decode_v2_i64,
-  decode_v2_u64, encode_decimal_value, encode_row_layout, encode_row_layout_xmin, encode_v2_i64,
-  encode_v2_u64, encode_value_f64,
+  RowFieldLen, TupleBuf, VectorFloat32, VectorFloat32Ref, decode_comparable_f64, decode_date_wire,
+  decode_v2_i64, decode_v2_u64, encode_date_wire, encode_decimal_value, encode_row_layout,
+  encode_row_layout_xmin, encode_v2_i64, encode_v2_u64, encode_value_f64,
 };
 pub use decode::{
   DecodedRowXmin, DecodedValueXmin, PreparedRow, RowDecodeCtx, decode_canonical_row, decode_row,
   decode_row_projected, decode_row_projected_with_xmin, decode_row_sparse, decode_row_with_lookup,
   decode_row_with_xmin, parse_prepared_row,
 };
-use decode::{bytea_datum, int_datum, uint_datum, unpack_date, unpack_timestamp};
+use decode::{bytea_datum, int_datum, uint_datum, unpack_timestamp};
 use hipstr::LocalHipByt;
 use smallvec::SmallVec;
 
@@ -75,7 +75,7 @@ pub fn encode_v2_col(value: &OwnedDatum, out: &mut Vec<u8>) -> Result<()> {
     // integer form keeps BC years and the `i32::MIN`/`i32::MAX` date infinity
     // sentinels representable, and matches the i64 form used by index keys.
     OwnedDatum::Timestamp(value) => encode_v2_i64(value.as_microsecond(), out),
-    OwnedDatum::Date(value) => encode_v2_i64(date_to_wire(*value), out),
+    OwnedDatum::Date(value) => encode_v2_i64(encode_date_wire(*value), out),
     OwnedDatum::Time(value) => encode_v2_i64(*value, out),
     OwnedDatum::TimeTz(value, offset) => {
       out.extend_from_slice(&value.to_be_bytes());
@@ -135,7 +135,9 @@ pub fn decode_v2_col(raw: &[u8], pg_type: SqlType) -> Result<OwnedDatum> {
         _ => OwnedDatum::Float8(value),
       }
     }
-    SqlType::Date => OwnedDatum::Date(unpack_date(decode_v2_i64(raw)?)?),
+    SqlType::Date => OwnedDatum::Date(
+      decode_date_wire(decode_v2_i64(raw)?).ok_or(Error::CorruptRow("date day count"))?,
+    ),
     SqlType::Timestamp | SqlType::TimestampTz => {
       OwnedDatum::Timestamp(unpack_timestamp(decode_v2_i64(raw)?)?)
     }
@@ -169,21 +171,6 @@ pub fn decode_v2_col(raw: &[u8], pg_type: SqlType) -> Result<OwnedDatum> {
     }
     _ => bytea_datum(raw, pg_type)?,
   })
-}
-
-/// Maps a `date` day count onto the signed wire value.
-///
-/// `i32::MAX`/`i32::MIN` are the PostgreSQL infinity sentinels, promoted to the
-/// matching `i64` extremes so a finite day count can never collide with them.
-#[inline]
-const fn date_to_wire(days: i32) -> i64 {
-  if days == i32::MAX {
-    i64::MAX
-  } else if days == i32::MIN {
-    i64::MIN
-  } else {
-    days as i64
-  }
 }
 
 /// Append-only adapter letting `TupleBuf` encoders reuse a caller's buffer tail.

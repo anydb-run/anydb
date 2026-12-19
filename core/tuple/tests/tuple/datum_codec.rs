@@ -4,8 +4,8 @@ use std::borrow::Cow;
 
 use anydb_base::Error as AnydbBaseError;
 use anydb_tuple::{
-  Error, KeyDatum, VectorFloat32Ref, decode, decode_comparable_f64, encode_key, encode_key_li,
-  encode_value,
+  Error, KeyDatum, VectorFloat32Ref, decode, decode_bool_i64, decode_comparable_f64, encode_key,
+  encode_key_li, encode_value,
 };
 
 use super::TestResult;
@@ -361,5 +361,14 @@ fn decimal_rejects_zero_and_oversized_precision() {
   for raw in [&[0_u8, 0][..], &[82_u8, 0][..]] {
     let mut out = Vec::new();
     assert!(encode_key(&KeyDatum::Decimal(raw), &mut out).is_err());
+  }
+}
+
+#[test]
+fn decode_bool_i64_accepts_only_zero_and_one() {
+  assert_eq!(decode_bool_i64(0), Some(false));
+  assert_eq!(decode_bool_i64(1), Some(true));
+  for bad in [-1_i64, 2, i64::MIN, i64::MAX] {
+    assert_eq!(decode_bool_i64(bad), None, "bad={bad}");
   }
 }

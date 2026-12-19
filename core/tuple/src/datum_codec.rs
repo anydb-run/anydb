@@ -374,6 +374,16 @@ fn datum_len_with_domain(raw: &[u8], domain: DatumDomain) -> Result<usize> {
   Ok(1 + width)
 }
 
+/// Decodes a persisted boolean integer datum, accepting only `0` and `1`.
+#[inline]
+pub const fn decode_bool_i64(value: i64) -> Option<bool> {
+  match value {
+    0 => Some(false),
+    1 => Some(true),
+    _ => None,
+  }
+}
+
 /// Encodes a float so that PostgreSQL ordering holds after byte comparison.
 ///
 /// `-0.0` collapses to `+0.0`, and every `NaN` (including negative payloads)

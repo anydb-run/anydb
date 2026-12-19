@@ -1,13 +1,4 @@
-/// Reverses `date_key` mapping from `i64` back to PostgreSQL day offset.
-fn decode_date_key(raw: i64) -> Result<i32> {
-  if raw == i64::MAX {
-    Ok(i32::MAX)
-  } else if raw == i64::MIN {
-    Ok(i32::MIN)
-  } else {
-    i32::try_from(raw).map_err(|_| Error::Invalid("covering index date is out of range"))
-  }
-}
+use anydb_tuple::{decode_bool_i64, decode_date_wire};
 
 /// Converts a decoded integer or null `ScalarValue` into a typed `OwnedDatum`.
 fn scalar_int_to_datum(val: &ScalarValue, ty: SqlType) -> Result<OwnedDatum> {
@@ -15,12 +6,14 @@ fn scalar_int_to_datum(val: &ScalarValue, ty: SqlType) -> Result<OwnedDatum> {
   match val {
     ScalarValue::Null => Ok(OwnedDatum::Null),
     ScalarValue::Int(raw) => Ok(match ty {
-      SqlType::Bool => OwnedDatum::Bool(*raw != 0),
+      SqlType::Bool => OwnedDatum::Bool(decode_bool_i64(*raw).ok_or_else(bad)?),
       SqlType::Int1 => OwnedDatum::Int1(i8::try_from(*raw).map_err(|_| bad())?),
       SqlType::Int2 | SqlType::Year => OwnedDatum::Int2(i16::try_from(*raw).map_err(|_| bad())?),
       SqlType::Int4 => OwnedDatum::Int4(i32::try_from(*raw).map_err(|_| bad())?),
       SqlType::Int8 => OwnedDatum::Int8(*raw),
-      SqlType::Date => OwnedDatum::Date(decode_date_key(*raw)?),
+      SqlType::Date => OwnedDatum::Date(
+        decode_date_wire(*raw).ok_or(Error::Invalid("covering index date is out of range"))?,
+      ),
       SqlType::Time => OwnedDatum::Time(*raw),
       SqlType::Timestamp | SqlType::TimestampTz => OwnedDatum::Timestamp(
         Timestamp::from_microsecond(*raw)

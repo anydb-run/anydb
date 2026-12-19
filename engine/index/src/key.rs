@@ -22,9 +22,9 @@ pub use anydb_tuple::CLUSTERED_VALUE_HEAD_LEN;
 use anydb_tuple::{
   INT_HANDLE_LEN, INT_TAG, KeyDatum, NON_UNIQUE_INDEX_VALUE, TupleBuf, VectorFloat32Ref,
   decode_common_handle_index_value, decode_i64, decode_key, decode_value,
-  encode_common_handle_index_value, encode_i64, encode_key, encode_numeric_key_into,
-  encode_scope_datum, encode_value, key_datum_len, push_index_prefix, scope_index_range,
-  value_datum_len,
+  encode_common_handle_index_value, encode_date_wire, encode_i64, encode_key,
+  encode_numeric_key_into, encode_scope_datum, encode_value, key_datum_len, push_index_prefix,
+  scope_index_range, value_datum_len,
 };
 use smallvec::SmallVec;
 
@@ -228,22 +228,6 @@ pub fn decode_unique_value(value: &[u8], kind: HandleKind) -> Result<Handle> {
   decode_unique_value_ref(value, kind).map(HandleRef::to_owned_handle)
 }
 
-/// Maps a `date` day count onto the signed key space.
-///
-/// `i32::MAX`/`i32::MIN` are the PostgreSQL infinity sentinels; promoting them
-/// to the `i64` extremes keeps `-infinity < every finite day < infinity` in the
-/// index order while remaining unambiguous against finite day counts.
-#[inline]
-const fn date_key(days: i32) -> i64 {
-  if days == i32::MAX {
-    i64::MAX
-  } else if days == i32::MIN {
-    i64::MIN
-  } else {
-    days as i64
-  }
-}
-
 /// Converts scalar variants whose key and `INCLUDE` encodings are identical.
 fn common_datum(value: Datum<'_>) -> Option<Result<KeyDatum<'_>>> {
   Some(Ok(match value {
@@ -262,7 +246,7 @@ fn common_datum(value: Datum<'_>) -> Option<Result<KeyDatum<'_>>> {
     Datum::Text(value) => KeyDatum::Bytea(Cow::Borrowed(value.as_bytes())),
     Datum::Bytea(value) => KeyDatum::Bytea(Cow::Borrowed(value)),
     Datum::Uuid(value) => KeyDatum::Bytea(Cow::Owned(value.as_bytes().to_vec())),
-    Datum::Date(value) => KeyDatum::Int(date_key(value)),
+    Datum::Date(value) => KeyDatum::Int(encode_date_wire(value)),
     Datum::Time(value) => KeyDatum::Int(value),
     Datum::Timestamp(value) => KeyDatum::Int(value.as_microsecond()),
     Datum::Oid(value) => KeyDatum::Uint(u64::from(value)),

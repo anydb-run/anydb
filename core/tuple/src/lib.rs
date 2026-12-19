@@ -14,9 +14,9 @@ mod varint;
 mod vector;
 
 pub use datum_codec::{
-  BYTEA_TAG, INT_TAG, KeyDatum, MAX_TAG, UINT_TAG, decode, decode_comparable_f64, decode_key,
-  decode_value, encode_key, encode_key_li, encode_value, encode_value_f64, key_datum_len,
-  value_datum_len,
+  BYTEA_TAG, INT_TAG, KeyDatum, MAX_TAG, UINT_TAG, decode, decode_bool_i64, decode_comparable_f64,
+  decode_key, decode_value, encode_key, encode_key_li, encode_value, encode_value_f64,
+  key_datum_len, value_datum_len,
 };
 pub use decimal::{
   DECIMAL_INFINITY, DECIMAL_NAN, DECIMAL_NEG_INFINITY, decode_chunk_decimal, decode_decimal,
@@ -36,7 +36,8 @@ pub use row_v2::{
   encode_row_with_xmin,
 };
 pub use time::{
-  MyTime, NANO_PER_MICRO, decode_v2_i64, decode_v2_u64, encode_v2_i64, encode_v2_u64,
+  MyTime, NANO_PER_MICRO, decode_date_wire, decode_v2_i64, decode_v2_u64, encode_date_wire,
+  encode_v2_i64, encode_v2_u64,
 };
 pub use varint::{decode_var_i64, decode_var_u64, encode_var_i64, encode_var_u64};
 pub use vector::{VectorFloat32, VectorFloat32Ref};

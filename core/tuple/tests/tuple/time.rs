@@ -1,6 +1,8 @@
 //! Row v2 integer widths.
 
-use anydb_tuple::{decode_v2_i64, decode_v2_u64, encode_v2_i64, encode_v2_u64};
+use anydb_tuple::{
+  decode_date_wire, decode_v2_i64, decode_v2_u64, encode_date_wire, encode_v2_i64, encode_v2_u64,
+};
 
 use super::TestResult;
 
@@ -40,4 +42,28 @@ fn v2_integer_uses_the_minimal_width() -> TestResult {
 fn v2_integer_rejects_corrupt_width() {
   assert!(decode_v2_i64(&[1, 2, 3]).is_err());
   assert!(decode_v2_u64(&[1, 2, 3, 4, 5]).is_err());
+}
+
+#[test]
+fn date_wire_roundtrip_order_and_rejects_boundaries() {
+  let valid_li = [i32::MIN, i32::MIN + 1, 0, i32::MAX - 1, i32::MAX];
+  let wire_li: Vec<i64> = valid_li.iter().map(|&day| encode_date_wire(day)).collect();
+  for pair in wire_li.windows(2) {
+    assert!(pair[0] < pair[1], "date wire must be strictly ascending");
+  }
+  for (&day, &wire) in valid_li.iter().zip(&wire_li) {
+    assert_eq!(decode_date_wire(wire), Some(day), "day={day} wire={wire}");
+  }
+
+  let invalid_li = [
+    i64::from(i32::MIN),
+    i64::from(i32::MAX),
+    i64::from(i32::MIN) - 1,
+    i64::from(i32::MAX) + 1,
+    i64::MIN + 1,
+    i64::MAX - 1,
+  ];
+  for wire in invalid_li {
+    assert_eq!(decode_date_wire(wire), None, "wire={wire}");
+  }
 }

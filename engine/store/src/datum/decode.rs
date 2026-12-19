@@ -6,7 +6,7 @@ use anydb_base::{
   ColId, JsonbDoc, OwnedDatum, SqlArray, SqlInterval, SqlType, apply_numeric_scale,
 };
 use anydb_catalog::{ColumnMeta, TableMeta};
-use anydb_tuple::{RowCell, RowV2, decode_decimal};
+use anydb_tuple::{RowCell, RowV2, decode_bool_i64, decode_decimal};
 use hipstr::{LocalHipByt, LocalHipStr};
 use ipnet::IpNet;
 use jiff::Timestamp;
@@ -19,7 +19,9 @@ use crate::error::{Error, Result};
 /// Interprets a signed datum through the declared type.
 pub(super) fn int_datum(value: i64, pg_type: SqlType) -> Result<OwnedDatum> {
   Ok(match pg_type {
-    SqlType::Bool => OwnedDatum::Bool(value != 0),
+    SqlType::Bool => {
+      OwnedDatum::Bool(decode_bool_i64(value).ok_or(Error::CorruptRow("bool out of range"))?)
+    }
     SqlType::Int1 => {
       OwnedDatum::Int1(i8::try_from(value).map_err(|_| Error::CorruptRow("int1 out of range"))?)
     }
@@ -107,15 +109,6 @@ pub(super) fn bytea_datum(raw: &[u8], pg_type: SqlType) -> Result<OwnedDatum> {
     ),
     _ => OwnedDatum::Bytea(raw.into()),
   })
-}
-
-/// Unpacks one wire `date` day count into its `i32` sentinel form.
-pub(super) fn unpack_date(wire: i64) -> Result<i32> {
-  match wire {
-    i64::MAX => Ok(i32::MAX),
-    i64::MIN => Ok(i32::MIN),
-    day => i32::try_from(day).map_err(|_| Error::CorruptRow("date day count")),
-  }
 }
 
 /// Unpacks one wire `timestamp` microsecond count.

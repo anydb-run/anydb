@@ -7,7 +7,9 @@ use anydb_base::{
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta, obj_key};
 use anydb_store::{decode_row, encode_row};
-use anydb_tuple::{RowColumn, RowFieldLen, RowV2, encode_row_layout_xmin, encode_row_with_xmin};
+use anydb_tuple::{
+  RowColumn, RowFieldLen, RowV2, encode_row_layout_xmin, encode_row_with_xmin, encode_v2_i64,
+};
 use crc32fast::Hasher;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -403,6 +405,56 @@ fn numeric_typmod_restores_declared_scale() -> TestResult {
   match &decoded[0].1 {
     OwnedDatum::Numeric(value) => assert_eq!(value.to_string(), "17.000"),
     _ => return Err("expected an untagged numeric value".into()),
+  }
+  Ok(())
+}
+
+#[test]
+fn date_wire_domain_enforced_on_main_row() -> TestResult {
+  let mut meta = table_meta(None);
+  meta.column_li = vec![ColumnMeta::new(ColId::new(1), "d", SqlType::Date)];
+  for day in [i32::MIN, i32::MIN + 1, 0, i32::MAX - 1, i32::MAX] {
+    let raw = encode_row(&[(ColId::new(1), OwnedDatum::Date(day))])?;
+    let decoded = decode_row(&raw, &[ColId::new(1)], &meta)?;
+    assert_eq!(decoded, vec![(ColId::new(1), OwnedDatum::Date(day))]);
+  }
+  let bad_li = [
+    i64::from(i32::MIN),
+    i64::from(i32::MAX),
+    i64::from(i32::MIN) - 1,
+    i64::from(i32::MAX) + 1,
+    i64::MIN + 1,
+    i64::MAX - 1,
+  ];
+  for bad in bad_li {
+    let mut payload = Vec::new();
+    encode_v2_i64(bad, &mut payload);
+    let raw = encode_row_with_xmin(&[RowColumn::new(1, Some(payload.as_slice()))], 0)?;
+    assert!(
+      decode_row(&raw, &[ColId::new(1)], &meta).is_err(),
+      "expected reject for date wire {bad}"
+    );
+  }
+  Ok(())
+}
+
+#[test]
+fn bool_domain_enforced_on_main_row() -> TestResult {
+  let mut meta = table_meta(None);
+  meta.column_li = vec![ColumnMeta::new(ColId::new(1), "b", SqlType::Bool)];
+  for flag in [false, true] {
+    let raw = encode_row(&[(ColId::new(1), OwnedDatum::Bool(flag))])?;
+    let decoded = decode_row(&raw, &[ColId::new(1)], &meta)?;
+    assert_eq!(decoded, vec![(ColId::new(1), OwnedDatum::Bool(flag))]);
+  }
+  for bad in [-1_i64, 2, i64::MIN, i64::MAX] {
+    let mut payload = Vec::new();
+    encode_v2_i64(bad, &mut payload);
+    let raw = encode_row_with_xmin(&[RowColumn::new(1, Some(payload.as_slice()))], 0)?;
+    assert!(
+      decode_row(&raw, &[ColId::new(1)], &meta).is_err(),
+      "expected reject for bool wire {bad}"
+    );
   }
   Ok(())
 }
