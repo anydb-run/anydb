@@ -71,9 +71,9 @@ impl<B: KvClient> KvHnswIndex<B> {
         self
           .entry_live(
             None,
-            entry,
-            state.top_level,
+            (entry, state.top_level),
             config,
+            &pending_set,
             ReadCtx {
               overlay: Some(&overlay),
               ..ctx
@@ -94,9 +94,9 @@ impl<B: KvClient> KvHnswIndex<B> {
           current = self
             .entry_live(
               None,
-              *node,
-              current.map_or(0, |(_, top)| top),
+              (*node, current.map_or(0, |(_, top)| top)),
               config,
+              &pending_set,
               ReadCtx {
                 overlay: Some(&overlay),
                 ..ctx
@@ -252,7 +252,7 @@ impl<B: KvClient> KvHnswIndex<B> {
     // paged scan recovers one, and only an empty graph persists `None`.
     let next_entry = match current {
       Some(entry) => Some(entry),
-      None => self.entry_fallback(config, ctx).await?,
+      None => self.entry_fallback(config, &pending_set, ctx).await?,
     };
     let next_state = HnswState {
       entry: next_entry.map(|(entry, _)| entry),

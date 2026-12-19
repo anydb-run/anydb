@@ -61,11 +61,13 @@ impl<B: KvClient> KvHnswIndex<B> {
       return Err(Error::InvalidVector);
     }
     let ef = ef_search.max(k);
+    let pending_li = self.pending_node_li(ctx).await?;
+    let pending_set: HashSet<u64> = pending_li.iter().copied().collect();
     let mut out = Vec::new();
     let mut start = state.entry;
     if let Some(entry) = state.entry {
       let live = self
-        .entry_live(Some(query), entry, state.top_level, config, ctx)
+        .entry_live(Some(query), (entry, state.top_level), config, &pending_set, ctx)
         .await?;
       if let Some((entry, top_level)) = live {
         start = Some(entry);
@@ -94,7 +96,10 @@ impl<B: KvClient> KvHnswIndex<B> {
     }
     // Unflushed nodes live only in the pending-merge queue, so the scan is
     // merged into the result to make a fresh insert searchable immediately.
-    for (id, dist) in self.pending_live_at(query, config, ctx).await? {
+    for (id, dist) in self
+      .pending_live_at(query, &pending_li, config, ctx)
+      .await?
+    {
       if seen.insert(id) {
         out.push((id, dist));
       }
@@ -326,11 +331,12 @@ impl<B: KvClient> KvHnswIndex<B> {
   pub(super) async fn entry_live(
     &self,
     reference: Option<&[f32]>,
-    entry: u64,
-    top_level: usize,
+    entry: (u64, usize),
     config: HnswConfig,
+    pending_set: &HashSet<u64>,
     ctx: ReadCtx<'_>,
   ) -> Result<Option<(u64, usize)>> {
+    let (entry, top_level) = entry;
     let entry_level = level_of(entry, config.m, config.max_level);
     let top = top_level.min(config.max_level).max(entry_level);
     let data = self
@@ -398,7 +404,7 @@ impl<B: KvClient> KvHnswIndex<B> {
       }
     }
     if best.is_none() {
-      return self.entry_fallback(config, ctx).await;
+      return self.entry_fallback(config, pending_set, ctx).await;
     }
     Ok(best.map(|(neighbor, level, _)| (neighbor, level)))
   }
@@ -407,17 +413,22 @@ impl<B: KvClient> KvHnswIndex<B> {
   ///
   /// Tombstoned rows may linger until a merge cleans them, so each page is
   /// validated against the snapshot before accepting a candidate. The highest
-  /// live level wins, then the smallest identifier, mirroring the direct
-  /// neighbour choice. Paging bounds memory instead of dropping the entry once
-  /// a fixed number of tombstones has been visited.
+  /// merged live level wins, then the smallest identifier, mirroring the direct
+  /// neighbour choice. Unmerged queue nodes are never promoted while any merged
+  /// live node exists, because their empty adjacency would strand the graph; a
+  /// graph holding only pending nodes still recovers one of them. Paging bounds
+  /// memory instead of dropping the entry once a fixed number of tombstones has
+  /// been visited.
   pub(super) async fn entry_fallback(
     &self,
     config: HnswConfig,
+    pending_set: &HashSet<u64>,
     ctx: ReadCtx<'_>,
   ) -> Result<Option<(u64, usize)>> {
     let prefix = self.tag_key(VECTOR_TAG);
     let end = strinc(&prefix).unwrap_or_default();
     let mut cursor = prefix.clone();
+    let mut pending_best: Option<(u64, usize)> = None;
     loop {
       let pair_li = self
         .scan_page(cursor.clone(), end.clone(), SCAN_PAGE, ctx)
@@ -438,14 +449,13 @@ impl<B: KvClient> KvHnswIndex<B> {
             continue;
           }
           let level = level_of(node, config.m, config.max_level);
-          let replace = match best {
-            None => true,
-            Some((best_id, best_level)) => {
-              level > best_level || (level == best_level && node < best_id)
-            }
+          let slot = if pending_set.contains(&node) {
+            &mut pending_best
+          } else {
+            &mut best
           };
-          if replace {
-            best = Some((node, level));
+          if prefers_node(node, level, *slot) {
+            *slot = Some((node, level));
           }
         }
         if let Some(best) = best {
@@ -453,7 +463,7 @@ impl<B: KvClient> KvHnswIndex<B> {
         }
       }
       if exhausted {
-        return Ok(None);
+        return Ok(pending_best);
       }
       let Some(last) = pair_li.last().map(|(key, _)| key.clone()) else {
         return Ok(None);
@@ -473,9 +483,35 @@ impl<B: KvClient> KvHnswIndex<B> {
   async fn pending_live_at(
     &self,
     query: &[f32],
+    node_li: &[u64],
     config: HnswConfig,
     ctx: ReadCtx<'_>,
   ) -> Result<Vec<(u64, f64)>> {
+    if node_li.is_empty() {
+      return Ok(Vec::new());
+    }
+    let data_li = self.load_node_li(0, node_li, ctx).await?;
+    let mut out = Vec::with_capacity(node_li.len());
+    for node in node_li {
+      let Some(data) = data_li.get(node) else {
+        continue;
+      };
+      if data.tombstone {
+        continue;
+      }
+      let Some(vector) = data.vector.as_deref() else {
+        continue;
+      };
+      if !usable_vector(Some(vector), config.dim) {
+        continue;
+      }
+      out.push((*node, self.metric.distance(query, vector)));
+    }
+    Ok(out)
+  }
+
+  /// Collects the distinct nodes queued for merge at this snapshot.
+  async fn pending_node_li(&self, ctx: ReadCtx<'_>) -> Result<Vec<u64>> {
     let prefix = self.delta_prefix();
     let raw_li = self.scan_prefix(&prefix, u32::MAX, ctx).await?;
     if raw_li.is_empty() {
@@ -489,24 +525,18 @@ impl<B: KvClient> KvHnswIndex<B> {
         node_li.push(node);
       }
     }
-    let data_li = self.load_node_li(0, &node_li, ctx).await?;
-    let mut out = Vec::with_capacity(node_li.len());
-    for node in node_li {
-      let Some(data) = data_li.get(&node) else {
-        continue;
-      };
-      if data.tombstone {
-        continue;
-      }
-      let Some(vector) = data.vector.as_deref() else {
-        continue;
-      };
-      if !usable_vector(Some(vector), config.dim) {
-        continue;
-      }
-      out.push((node, self.metric.distance(query, vector)));
+    Ok(node_li)
+  }
+}
+
+/// Whether `node` at `level` beats the current entry candidate.
+#[inline]
+fn prefers_node(node: u64, level: usize, best: Option<(u64, usize)>) -> bool {
+  match best {
+    None => true,
+    Some((best_id, best_level)) => {
+      level > best_level || (level == best_level && node < best_id)
     }
-    Ok(out)
   }
 }
 
