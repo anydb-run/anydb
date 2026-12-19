@@ -3,9 +3,7 @@
 use std::error;
 
 use anydb_base::{LeaseOwnerId, NodeId, TimeoutBudget};
-use anydb_catalog::{
-  AdvisoryKind, AdvisoryLock, AdvisoryLockId, Catalog, DdlLease, NodeLease, SubLease,
-};
+use anydb_catalog::{AdvisoryKind, AdvisoryLock, AdvisoryLockId, Catalog, NodeLease, SubLease};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use hio::MockRuntime;
 
@@ -46,20 +44,6 @@ fn r9k5a_expired_lease_renew_never_revives() -> TestResult {
       )
       .await?
       .ok_or("node lease must be acquired")?;
-    let ddl = catalog
-      .acquire_ddl_shard_lease(
-        3,
-        DdlLease {
-          owner_id: owner,
-          lease_epoch: 0,
-          expire_ts_ms: 0,
-          job_id: 11,
-        },
-        ttl_ms,
-        budget,
-      )
-      .await?
-      .ok_or("ddl lease must be acquired")?;
     let id = AdvisoryLockId::new(AdvisoryKind::Big, 77);
     let advisory = catalog
       .acquire_advisory_lock(
@@ -119,23 +103,6 @@ fn r9k5a_expired_lease_renew_never_revives() -> TestResult {
     );
     assert!(
       catalog
-        .renew_ddl_shard_lease(
-          3,
-          DdlLease {
-            owner_id: owner,
-            lease_epoch: ddl.lease_epoch,
-            expire_ts_ms: 0,
-            job_id: 11,
-          },
-          60_000,
-          budget,
-        )
-        .await?
-        .is_none(),
-      "expired ddl lease must be lost"
-    );
-    assert!(
-      catalog
         .renew_advisory_lock(
           1,
           2,
@@ -173,7 +140,6 @@ fn r9k5a_expired_lease_renew_never_revives() -> TestResult {
     // A rejected renewal must leave the expired row untouched.
     assert_eq!(catalog.get_gc_lease(9, budget).await?, Some(gc));
     assert_eq!(catalog.get_node_lease(7, budget).await?, Some(node));
-    assert_eq!(catalog.get_ddl_shard_lease(3, budget).await?, Some(ddl));
     assert_eq!(
       catalog.get_advisory_lock(1, 2, id, budget).await?,
       Some(advisory)
@@ -238,42 +204,6 @@ fn r9k5a_live_lease_renew_and_release_still_work() -> TestResult {
         .is_some()
     );
     assert!(catalog.release_node_lease(7, owner, budget).await?);
-
-    let ddl = catalog
-      .acquire_ddl_shard_lease(
-        3,
-        DdlLease {
-          owner_id: owner,
-          lease_epoch: 0,
-          expire_ts_ms: 0,
-          job_id: 11,
-        },
-        ttl_ms,
-        budget,
-      )
-      .await?
-      .ok_or("ddl lease must be acquired")?;
-    assert!(
-      catalog
-        .renew_ddl_shard_lease(
-          3,
-          DdlLease {
-            owner_id: owner,
-            lease_epoch: ddl.lease_epoch,
-            expire_ts_ms: 0,
-            job_id: 11,
-          },
-          ttl_ms,
-          budget,
-        )
-        .await?
-        .is_some()
-    );
-    assert!(
-      catalog
-        .release_ddl_shard_lease(3, owner, ddl.lease_epoch, budget)
-        .await?
-    );
 
     let id = AdvisoryLockId::new(AdvisoryKind::Big, 77);
     catalog

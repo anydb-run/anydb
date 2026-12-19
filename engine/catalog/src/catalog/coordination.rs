@@ -1,7 +1,7 @@
 use anydb_base::tso_physical_ms;
 
 use super::*;
-use crate::{ADVISORY_LOCK_LEN, DDL_LEASE_LEN, GC_LEASE_LEN, NODE_LEASE_LEN, SUB_LEASE_LEN};
+use crate::{ADVISORY_LOCK_LEN, GC_LEASE_LEN, NODE_LEASE_LEN, SUB_LEASE_LEN};
 
 /// One fixed-width coordination lease record.
 ///
@@ -117,59 +117,6 @@ impl LeaseState for NodeLease {
       expire_ts_ms: now_ms.saturating_add(ttl_ms),
       applied_schema_ver: template.applied_schema_ver,
       oldest_active_start_ts: template.oldest_active_start_ts,
-      ..*self
-    })
-  }
-}
-
-impl LeaseState for DdlLease {
-  type Raw = [u8; DDL_LEASE_LEN];
-
-  fn decode(raw: &[u8]) -> Result<Self> {
-    DdlLease::decode(raw)
-  }
-
-  fn encode(&self) -> Self::Raw {
-    DdlLease::encode(self)
-  }
-
-  fn owner_id(&self) -> LeaseOwnerId {
-    self.owner_id
-  }
-
-  fn lease_epoch(&self) -> Option<u64> {
-    Some(self.lease_epoch)
-  }
-
-  fn acquire_next(current: Option<Self>, template: Self, now_ms: u64, ttl_ms: u64) -> Option<Self> {
-    let lease_epoch = match current {
-      Some(lease) if lease.is_live(now_ms) && lease.owner_id != template.owner_id => {
-        return None;
-      }
-      Some(lease) => lease
-        .lease_epoch
-        .max(template.lease_epoch)
-        .saturating_add(1),
-      None => template.lease_epoch.max(1),
-    };
-    Some(Self {
-      owner_id: template.owner_id,
-      lease_epoch,
-      expire_ts_ms: now_ms.saturating_add(ttl_ms),
-      job_id: template.job_id,
-    })
-  }
-
-  fn renew_next(&self, template: Self, now_ms: u64, ttl_ms: u64) -> Option<Self> {
-    if !self.is_live(now_ms)
-      || self.owner_id != template.owner_id
-      || self.lease_epoch != template.lease_epoch
-    {
-      return None;
-    }
-    Some(Self {
-      expire_ts_ms: now_ms.saturating_add(ttl_ms),
-      job_id: template.job_id,
       ..*self
     })
   }
@@ -556,59 +503,6 @@ impl<B: KvClient> Catalog<B> {
   ) -> Result<bool> {
     self
       .lease_release::<NodeLease>(&node_lease_key(node_id), owner_id, None, budget)
-      .await
-  }
-
-  /// Loads one online DDL shard lease.
-  pub async fn get_ddl_shard_lease(
-    &self,
-    shard: u16,
-    budget: TimeoutBudget,
-  ) -> Result<Option<DdlLease>> {
-    self.lease_get(&ddl_shard_lease_key(shard), budget).await
-  }
-
-  /// Acquires or takes over one online DDL shard lease.
-  pub async fn acquire_ddl_shard_lease(
-    &self,
-    shard: u16,
-    template: DdlLease,
-    ttl_ms: u64,
-    budget: TimeoutBudget,
-  ) -> Result<Option<DdlLease>> {
-    self
-      .lease_acquire(&ddl_shard_lease_key(shard), template, ttl_ms, budget)
-      .await
-  }
-
-  /// Renews one online DDL shard lease held by `template`.
-  pub async fn renew_ddl_shard_lease(
-    &self,
-    shard: u16,
-    template: DdlLease,
-    ttl_ms: u64,
-    budget: TimeoutBudget,
-  ) -> Result<Option<DdlLease>> {
-    self
-      .lease_renew(&ddl_shard_lease_key(shard), template, ttl_ms, budget)
-      .await
-  }
-
-  /// Releases one online DDL shard lease held by `owner_id` at `lease_epoch`.
-  pub async fn release_ddl_shard_lease(
-    &self,
-    shard: u16,
-    owner_id: LeaseOwnerId,
-    lease_epoch: u64,
-    budget: TimeoutBudget,
-  ) -> Result<bool> {
-    self
-      .lease_release::<DdlLease>(
-        &ddl_shard_lease_key(shard),
-        owner_id,
-        Some(lease_epoch),
-        budget,
-      )
       .await
   }
 

@@ -25,6 +25,7 @@ impl<B: KvClient> Catalog<B> {
       meta.object_id,
     );
     let mut old_name_to_delete = None;
+    let mut write_name = true;
     if let Some(old_raw) = self.get_at(&key, start_ts, budget).await? {
       let old_meta = MetaObject::decode(&old_raw)?;
       let old_index_name = match table_id {
@@ -39,22 +40,24 @@ impl<B: KvClient> Catalog<B> {
           name_kind,
           &old_index_name,
         ));
+      } else {
+        write_name = false;
       }
     }
-    let name_key = meta_name_key(
-      meta.org_id.get(),
-      meta.db_id.get(),
-      meta.schema_id.get(),
-      name_kind,
-      index_name,
-    );
     let mut mutation_li = vec![
       MutationEntry::lock(&parent_schema_key),
       MutationEntry::put(&key, &meta.encode()?),
-      MutationEntry::put(&name_key, &meta.object_id.to_be_bytes()),
     ];
-    if let Some(old_name_key) = old_name_to_delete {
-      mutation_li.push(MutationEntry::delete(&old_name_key));
+    if write_name {
+      let name_key = meta_name_key(
+        meta.org_id.get(),
+        meta.db_id.get(),
+        meta.schema_id.get(),
+        name_kind,
+        index_name,
+      );
+      let value = meta.object_id.to_be_bytes();
+      push_name_index_mutation_li(&mut mutation_li, old_name_to_delete, Some((&name_key, &value)));
     }
     self
       .mutate_at(start_ts, mutation_li, &key, budget)
@@ -120,6 +123,7 @@ impl<B: KvClient> Catalog<B> {
       meta.object_id,
     );
     let mut old_name_to_delete = None;
+    let mut write_name = true;
     if let Some(old_raw) = self.get_at(&key, start_ts, budget).await? {
       let old_meta = MetaObject::decode(&old_raw)?;
       if !old_meta.name.eq_ignore_ascii_case(meta.name.as_str()) {
@@ -130,25 +134,26 @@ impl<B: KvClient> Catalog<B> {
           name_kind,
           old_meta.name.as_str(),
         ));
+      } else {
+        write_name = false;
       }
     }
-    let name_key = meta_name_key(
-      meta.org_id.get(),
-      meta.db_id.get(),
-      0,
-      name_kind,
-      meta.name.as_str(),
-    );
-    let mut val = [0_u8; 16];
-    val[..8].copy_from_slice(&meta.schema_id.get().to_be_bytes());
-    val[8..].copy_from_slice(&meta.object_id.to_be_bytes());
     let mut mutation_li = vec![
       MutationEntry::lock(&parent_schema_key),
       MutationEntry::put(&key, &meta.encode()?),
-      MutationEntry::put(&name_key, &val),
     ];
-    if let Some(old_name_key) = old_name_to_delete {
-      mutation_li.push(MutationEntry::delete(&old_name_key));
+    if write_name {
+      let name_key = meta_name_key(
+        meta.org_id.get(),
+        meta.db_id.get(),
+        0,
+        name_kind,
+        meta.name.as_str(),
+      );
+      let mut val = [0_u8; 16];
+      val[..8].copy_from_slice(&meta.schema_id.get().to_be_bytes());
+      val[8..].copy_from_slice(&meta.object_id.to_be_bytes());
+      push_name_index_mutation_li(&mut mutation_li, old_name_to_delete, Some((&name_key, &val)));
     }
     self
       .mutate_at(start_ts, mutation_li, &key, budget)
@@ -187,34 +192,49 @@ impl<B: KvClient> Catalog<B> {
       meta.schema_id.get(),
       meta.object_id,
     );
+    let mut mutation_li = vec![
+      MutationEntry::lock(&dst_schema_key),
+      MutationEntry::delete(&old_key).with_assertion(Assertion::Exist),
+      MutationEntry::put(&new_key, &meta.encode()?).with_assertion(Assertion::NotExist),
+    ];
     let mut val = [0_u8; 16];
     val[..8].copy_from_slice(&meta.schema_id.get().to_be_bytes());
     val[8..].copy_from_slice(&meta.object_id.to_be_bytes());
-    let mut mutation_li = vec![
-      MutationEntry::lock(&dst_schema_key),
-      MutationEntry::delete(&old_key),
-      MutationEntry::put(&new_key, &meta.encode()?),
-      MutationEntry::put(
-        &meta_name_key(
-          meta.org_id.get(),
-          meta.db_id.get(),
-          0,
-          name_kind,
-          meta.name.as_str(),
-        ),
-        &val,
-      ),
-    ];
-    if let Some(old_raw) = self.get_at(&old_key, start_ts, budget).await? {
-      let old_meta = MetaObject::decode(&old_raw)?;
-      if !old_meta.name.eq_ignore_ascii_case(meta.name.as_str()) {
-        mutation_li.push(MutationEntry::delete(&meta_name_key(
+    let name_key = meta_name_key(
+      meta.org_id.get(),
+      meta.db_id.get(),
+      0,
+      name_kind,
+      meta.name.as_str(),
+    );
+    match self
+      .get_at(&old_key, start_ts, budget)
+      .await?
+      .as_deref()
+      .map(MetaObject::decode)
+      .transpose()?
+    {
+      Some(old_meta) if old_meta.name.eq_ignore_ascii_case(meta.name.as_str()) => {
+        // Database-scoped names keep the same key across schemas, so the
+        // existing entry is rewritten with its new schema pointer.
+        mutation_li.push(MutationEntry::put(&name_key, &val).with_assertion(Assertion::Exist));
+      }
+      Some(old_meta) => {
+        let old_name_key = meta_name_key(
           meta.org_id.get(),
           meta.db_id.get(),
           0,
           name_kind,
           old_meta.name.as_str(),
-        )));
+        );
+        push_name_index_mutation_li(
+          &mut mutation_li,
+          Some(old_name_key),
+          Some((&name_key, &val)),
+        );
+      }
+      None => {
+        push_name_index_mutation_li(&mut mutation_li, None, Some((&name_key, &val)));
       }
     }
     self

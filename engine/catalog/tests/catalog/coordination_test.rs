@@ -7,7 +7,7 @@ use anydb_base::{
 };
 use anydb_catalog::{
   AdvisoryKind, AdvisoryLock, AdvisoryLockId, CancelAuth, CancelReason, CancelSignal, Catalog,
-  CatalogCache, CatalogInvalidation, ColumnMeta, DatabaseMeta, DdlLease, FIRST_USER_OID,
+  CatalogCache, CatalogInvalidation, ColumnMeta, DatabaseMeta, FIRST_USER_OID,
   MAX_CANCEL_SECRET_LEN, MetaKind, MetaObject, NodeLease, PgTableExt, ReplicaIdentity, SchemaDiff,
   SchemaDiffKind, SchemaVer, SubLease, TableExt, TableExtList, TableKey, TableMeta, enum_key,
   ext_key, obj_key, oid_key, policy_key, pub_key, repl_slot_key, repl_snapshot_key,
@@ -356,34 +356,6 @@ fn node_lease_and_schema_diff_round_trip() -> TestResult {
     assert_eq!(
       catalog.list_schema_diff_li(TimeoutBudget::empty()).await?,
       vec![diff]
-    );
-
-    let ddl = catalog
-      .acquire_ddl_shard_lease(
-        3,
-        DdlLease {
-          owner_id: owner,
-          lease_epoch: 0,
-          expire_ts_ms: 0,
-          job_id: 11,
-        },
-        60_000,
-        TimeoutBudget::empty(),
-      )
-      .await?
-      .ok_or("ddl lease must be acquired")?;
-    assert_eq!(ddl.job_id, 11);
-    assert_eq!(ddl.lease_epoch, 1);
-    assert_eq!(
-      catalog
-        .get_ddl_shard_lease(3, TimeoutBudget::empty())
-        .await?,
-      Some(ddl)
-    );
-    assert!(
-      catalog
-        .release_ddl_shard_lease(3, owner, ddl.lease_epoch, TimeoutBudget::empty())
-        .await?
     );
 
     let advisory = catalog
@@ -749,81 +721,6 @@ fn r9k5c_lease_state_machine_consistent_across_kinds() -> TestResult {
     assert!(!catalog.release_node_lease(7, owner_b, budget).await?);
     assert!(catalog.release_node_lease(7, owner_a, budget).await?);
     assert!(catalog.get_node_lease(7, budget).await?.is_none());
-
-    let ddl = catalog
-      .acquire_ddl_shard_lease(
-        3,
-        DdlLease {
-          owner_id: owner_a,
-          lease_epoch: 0,
-          expire_ts_ms: 0,
-          job_id: 11,
-        },
-        ttl_ms,
-        budget,
-      )
-      .await?
-      .ok_or("ddl lease must be acquired")?;
-    assert_eq!(ddl.lease_epoch, 1);
-    assert!(
-      catalog
-        .acquire_ddl_shard_lease(
-          3,
-          DdlLease {
-            owner_id: owner_b,
-            lease_epoch: 0,
-            expire_ts_ms: 0,
-            job_id: 11,
-          },
-          ttl_ms,
-          budget
-        )
-        .await?
-        .is_none()
-    );
-    let ddl_next = catalog
-      .renew_ddl_shard_lease(
-        3,
-        DdlLease {
-          owner_id: owner_a,
-          lease_epoch: ddl.lease_epoch,
-          expire_ts_ms: 0,
-          job_id: 12,
-        },
-        ttl_ms,
-        budget,
-      )
-      .await?
-      .ok_or("ddl lease must renew")?;
-    assert_eq!(ddl_next.lease_epoch, ddl.lease_epoch);
-    assert_eq!(ddl_next.job_id, 12);
-    assert!(
-      catalog
-        .renew_ddl_shard_lease(
-          3,
-          DdlLease {
-            owner_id: owner_a,
-            lease_epoch: ddl.lease_epoch + 1,
-            expire_ts_ms: 0,
-            job_id: 12,
-          },
-          ttl_ms,
-          budget
-        )
-        .await?
-        .is_none()
-    );
-    assert!(
-      !catalog
-        .release_ddl_shard_lease(3, owner_a, ddl.lease_epoch + 1, budget)
-        .await?
-    );
-    assert!(
-      catalog
-        .release_ddl_shard_lease(3, owner_a, ddl.lease_epoch, budget)
-        .await?
-    );
-    assert!(catalog.get_ddl_shard_lease(3, budget).await?.is_none());
 
     let id = AdvisoryLockId::new(AdvisoryKind::Big, 77);
     let advisory_template = AdvisoryLock {

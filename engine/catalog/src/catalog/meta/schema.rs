@@ -41,6 +41,7 @@ impl<B: KvClient> Catalog<B> {
     }
     let key = schema_key(meta.org_id.get(), meta.db_id.get(), meta.schema_id.get());
     let mut old_name_to_delete = None;
+    let mut write_name = true;
     if assertion != Some(Assertion::NotExist)
       && let Some(old_raw) = self.get_at(&key, start_ts, budget).await?
     {
@@ -53,27 +54,28 @@ impl<B: KvClient> Catalog<B> {
           CatalogNameKind::Schema,
           old_meta.name.as_str(),
         ));
+      } else {
+        // The name key already points at this schema; keep its `NotExist`
+        // contract instead of rewriting an existing entry.
+        write_name = false;
       }
     }
-    let name_key = meta_name_key(
-      meta.org_id.get(),
-      meta.db_id.get(),
-      0,
-      CatalogNameKind::Schema,
-      meta.name.as_str(),
-    );
     let put = MutationEntry::put(&key, &meta.encode()?);
     let entry = match assertion {
       Some(assertion) => put.with_assertion(assertion),
       None => put,
     };
-    let mut mutation_li = vec![
-      MutationEntry::lock(&db_row_key),
-      entry,
-      MutationEntry::put(&name_key, &meta.schema_id.get().to_be_bytes()),
-    ];
-    if let Some(old_name_key) = old_name_to_delete {
-      mutation_li.push(MutationEntry::delete(&old_name_key));
+    let mut mutation_li = vec![MutationEntry::lock(&db_row_key), entry];
+    if write_name {
+      let name_key = meta_name_key(
+        meta.org_id.get(),
+        meta.db_id.get(),
+        0,
+        CatalogNameKind::Schema,
+        meta.name.as_str(),
+      );
+      let value = meta.schema_id.get().to_be_bytes();
+      push_name_index_mutation_li(&mut mutation_li, old_name_to_delete, Some((&name_key, &value)));
     }
     self
       .mutate_at(start_ts, mutation_li, &key, budget)

@@ -153,12 +153,8 @@ impl<B: KvClient> Catalog<B> {
         nk,
         meta.name.as_str(),
       );
-      let put_name = MutationEntry::put(&name_key, &meta.object_id.to_be_bytes())
-        .with_assertion(Assertion::NotExist);
-      mutation_li.push(put_name);
-      if let Some(old_name_key) = old_name_to_delete {
-        mutation_li.push(MutationEntry::delete(&old_name_key));
-      }
+      let value = meta.object_id.to_be_bytes();
+      push_name_index_mutation_li(&mut mutation_li, old_name_to_delete, Some((&name_key, &value)));
     }
     self
       .mutate_at(start_ts, mutation_li, &key, budget)
@@ -201,42 +197,36 @@ impl<B: KvClient> Catalog<B> {
       meta.schema_id.get(),
       meta.object_id,
     );
-    let mut old_name_to_delete = None;
     let name_kind = direct_name_kind(kind);
-    if let Some(nk) = name_kind
-      && let Some(old_raw) = self.get_at(&old_key, start_ts, budget).await?
-    {
-      let old_meta = MetaObject::decode(&old_raw)?;
-      old_name_to_delete = Some(meta_name_key(
-        meta.org_id.get(),
-        meta.db_id.get(),
-        old_schema_id.get(),
-        nk,
-        old_meta.name.as_str(),
-      ));
-    }
+    let old_raw = self.get_at(&old_key, start_ts, budget).await?;
+    let old_name_to_delete = match (name_kind, old_raw.as_deref()) {
+      (Some(nk), Some(raw)) => {
+        let old_meta = MetaObject::decode(raw)?;
+        Some(meta_name_key(
+          meta.org_id.get(),
+          meta.db_id.get(),
+          old_schema_id.get(),
+          nk,
+          old_meta.name.as_str(),
+        ))
+      }
+      _ => None,
+    };
     let mut mutation_li = vec![
       MutationEntry::lock(&dst_schema_key),
-      MutationEntry::delete(&old_key),
-      MutationEntry::put(&new_key, &meta.encode()?),
+      MutationEntry::delete(&old_key).with_assertion(Assertion::Exist),
+      MutationEntry::put(&new_key, &meta.encode()?).with_assertion(Assertion::NotExist),
     ];
     if let Some(nk) = name_kind {
-      mutation_li.push(
-        MutationEntry::put(
-          &meta_name_key(
-            meta.org_id.get(),
-            meta.db_id.get(),
-            meta.schema_id.get(),
-            nk,
-            meta.name.as_str(),
-          ),
-          &meta.object_id.to_be_bytes(),
-        )
-        .with_assertion(Assertion::NotExist),
+      let name_key = meta_name_key(
+        meta.org_id.get(),
+        meta.db_id.get(),
+        meta.schema_id.get(),
+        nk,
+        meta.name.as_str(),
       );
-      if let Some(old_name_key) = old_name_to_delete {
-        mutation_li.push(MutationEntry::delete(&old_name_key));
-      }
+      let value = meta.object_id.to_be_bytes();
+      push_name_index_mutation_li(&mut mutation_li, old_name_to_delete, Some((&name_key, &value)));
     }
     self
       .mutate_at(start_ts, mutation_li, &new_key, budget)
@@ -479,4 +469,21 @@ fn decode_db_named_val(raw: &[u8]) -> Option<(u64, u64)> {
   let sid = u64::from_be_bytes(raw.get(..8)?.try_into().ok()?);
   let oid = u64::from_be_bytes(raw.get(8..16)?.try_into().ok()?);
   Some((sid, oid))
+}
+
+/// Appends guarded `SYS_META_NAME` mutations for one write, rename or move.
+///
+/// The destination name key must be absent, while a removed source key must
+/// still exist so a concurrent rename or drop cannot be overwritten silently.
+pub(super) fn push_name_index_mutation_li(
+  mutation_li: &mut Vec<MutationEntry>,
+  old_name_key: Option<Vec<u8>>,
+  new_name: Option<(&[u8], &[u8])>,
+) {
+  if let Some((key, value)) = new_name {
+    mutation_li.push(MutationEntry::put(key, value).with_assertion(Assertion::NotExist));
+  }
+  if let Some(key) = old_name_key {
+    mutation_li.push(MutationEntry::delete(&key).with_assertion(Assertion::Exist));
+  }
 }

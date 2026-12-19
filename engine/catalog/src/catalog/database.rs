@@ -242,6 +242,13 @@ impl<B: KvClient> Catalog<B> {
       return Err(Error::CorruptValue);
     }
     let schema_key = schema_key(org_id.get(), meta.db_id.get(), schema.schema_id.get());
+    let schema_name_key = meta_name_key(
+      org_id.get(),
+      meta.db_id.get(),
+      0,
+      CatalogNameKind::Schema,
+      schema.name.as_str(),
+    );
     let policy_key = meta_object_key(
       MetaKind::Extension.table_id(),
       org_id.get(),
@@ -254,6 +261,8 @@ impl<B: KvClient> Catalog<B> {
       MutationEntry::put(&generation, &meta.owner_role_id.get().to_be_bytes())
         .with_assertion(Assertion::NotExist),
       MutationEntry::put(&schema_key, &schema.encode()?).with_assertion(Assertion::NotExist),
+      MutationEntry::put(&schema_name_key, &schema.schema_id.get().to_be_bytes())
+        .with_assertion(Assertion::NotExist),
       MutationEntry::put(&policy_key, &policy.encode()?).with_assertion(Assertion::NotExist),
     ];
     self
