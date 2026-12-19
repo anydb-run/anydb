@@ -266,6 +266,78 @@ fn partition_top_n_reads_the_row_number_filter_above_the_window() -> Result<(), 
 }
 
 #[test]
+fn partition_top_n_qualify_allows_outer_projection() -> Result<(), Error> {
+  let mut plan = PlanIr::new();
+  let col = expr(&mut plan, ExprNode::Column(0), SqlType::Int8)?;
+  let scan = build_scan(&mut plan, 2, None)?;
+  let partition = plan.push_expr_ref(col)?;
+  let order_key = plan.push_sort_key(SortKey {
+    expr: col,
+    dir: SortDir::Asc,
+    null_order: NullOrder::First,
+  })?;
+  let window_item = plan.push_window_item(WindowItem {
+    func: WindowFunc::RowNumber,
+    arg: None,
+    offset: None,
+    default: None,
+    filter: None,
+    partition_li: partition..partition.saturating_add(1),
+    order_li: order_key..order_key.saturating_add(1),
+    frame: None,
+  })?;
+  let window_ref = plan.push_window_ref(window_item)?;
+  let rn_slot = plan.push_slot(Slot::Window(0))?;
+  let rn = expr(&mut plan, ExprNode::Param(rn_slot), SqlType::Int8)?;
+  let five = expr(&mut plan, ExprNode::Int8(5), SqlType::Int8)?;
+  let qualify = expr(
+    &mut plan,
+    ExprNode::Binary {
+      op: BinaryOp::Le,
+      left: rn,
+      right: five,
+    },
+    SqlType::Bool,
+  )?;
+  let window = plan.push_node(PlanNode::Window(WindowNode {
+    input: scan,
+    window_li: window_ref..window_ref.saturating_add(1),
+    input_col_len: 2,
+    qualify: Some(qualify),
+  }))?;
+  let name = plan.push_name("v")?;
+  let item_expr = expr(&mut plan, ExprNode::Column(0), SqlType::Int8)?;
+  let start = plan.mark_project_item();
+  plan.push_project_item(ProjectItem {
+    expr: item_expr,
+    name_id: name,
+  })?;
+  let item_li = plan.project_range_tail(start)?;
+  let root = plan.push_node(PlanNode::Project {
+    input: window,
+    item_li,
+  })?;
+  let plan = plan.with_root(root);
+  let split = split_plan(
+    &plan,
+    SplitterCtx {
+      col_hint_li: vec![ColumnHint::new(SqlType::Int8); 2],
+      ..SplitterCtx::default()
+    },
+  )?;
+  assert!(split.has_exec(|exec| matches!(
+    exec,
+    TiKvExec::TopN {
+      k: 5,
+      vector_metric: None,
+      ..
+    }
+  )));
+  assert!(split.has_local(|local| matches!(local, LocalExec::PartitionTopN)));
+  Ok(())
+}
+
+#[test]
 fn non_covering_index_pushes_index_look_up() -> Result<(), Error> {
   let mut plan = PlanIr::new();
   let root = plan.push_node(PlanNode::IndexScan(Box::new(IndexScanNode {

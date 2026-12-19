@@ -252,6 +252,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       PlanNode::Window(window) => {
         let mut state = pop_one(value_li)?;
         state.window_k = window_limit(&self.plan, window, &state.filter_li);
+        state.window_input_project_depth = state.project_depth;
         state.window = Some(window.clone());
         state.shape_changed = true;
         Ok(state)

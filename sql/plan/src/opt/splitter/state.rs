@@ -87,6 +87,8 @@ pub(crate) struct WalkState {
   pub(crate) corr_group_li: Option<Vec<ExprId>>,
   pub(crate) window: Option<WindowNode>,
   pub(crate) window_k: Option<u64>,
+  /// Number of projections between the active window and its scan.
+  pub(crate) window_input_project_depth: u32,
   pub(crate) filter_li: Vec<ExprId>,
   /// Filters that belong to a row-security `USING` barrier.
   pub(crate) rls_filter_li: Vec<ExprId>,

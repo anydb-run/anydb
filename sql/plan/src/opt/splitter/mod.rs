@@ -241,12 +241,15 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         local_li.push(LocalExec::FinalAgg);
       }
       if let Some(window) = &state.window {
-        let k = state.window_k.or_else(|| {
-          state
-            .above_pred_li
-            .iter()
-            .find_map(|filter| partition_limit(&self.plan, window, &[*filter]))
-        });
+        let above_k = (state.project_depth == 0)
+          .then(|| {
+            state
+              .above_pred_li
+              .iter()
+              .find_map(|filter| partition_limit(&self.plan, window, &[*filter]))
+          })
+          .flatten();
+        let k = state.window_k.or(above_k);
         // Above-window filters only trim the window output, so they do not
         // invalidate a partition top-N. Filters below the window do, because
         // truncating before them can consume the retained slots.
@@ -499,7 +502,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     window: &WindowNode,
     topn: &PartitionTopN,
   ) -> bool {
-    if state.project_depth != 0 || window.input_col_len != state.scan.row_width() {
+    if state.window_input_project_depth != 0 || window.input_col_len != state.scan.row_width() {
       return false;
     }
     let Some(window_ref) = self.plan.window_ref_li.get(window.window_li.start as usize) else {
