@@ -1,6 +1,6 @@
 //! r3f2 regression tests: event-driven convergence and boxed DDL errors.
 
-use std::time::{Duration, Instant};
+use std::{cell::Cell, rc::Rc, time::{Duration, Instant}};
 
 use anydb_base::{DatabaseId, LeaseOwnerId, NodeId, OrgId, TimeoutBudget, Tso};
 use anydb_catalog::{Catalog, NodeLease, node_lease_key};
@@ -9,7 +9,7 @@ use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, SchemaEpoch};
 use anydb_kv_mock::MockCluster;
 use hio::{MockRuntime, time::sleep};
 
-use super::common::{TestError, TestResult, abort_token, backend};
+use super::common::{TestError, TestResult, abort_token, backend, seed_parent, table_meta};
 
 #[test]
 fn node_lease_event_wakes_the_schema_barrier() -> TestResult {
@@ -182,6 +182,44 @@ fn lagging_node_li_wake_aggregately_and_offline_node_is_pruned() -> TestResult {
     assert!(
       !executor.apply_node_lease_row(2, &converged_b, Tso::new(u64::MAX / 2))?,
       "the watcher of the offline node must be pruned"
+    );
+    Ok(())
+  })
+}
+
+#[test]
+fn local_ddl_phase_advances_watermark_and_waits_for_its_own_lease() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    seed_parent(&cluster, 1).await?;
+    let catalog = Catalog::new(backend(&cluster)?)?;
+    let watermark = Rc::new(Cell::new(0_u64));
+    let hook_watermark = Rc::clone(&watermark);
+    let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?
+      .with_commit_hook(move |ts| hook_watermark.set(ts));
+    let meta = table_meta(1, 4, 1024, None);
+    executor
+      .create_table(&meta, TimeoutBudget::empty())
+      .await?;
+    let lagging = lease_of(1, 1, u64::MAX)?;
+    catalog
+      .put_raw(
+        &node_lease_key(1),
+        &lagging.encode(),
+        TimeoutBudget::empty(),
+      )
+      .await?;
+    let watermark_floor = watermark.get();
+    let budget = TimeoutBudget::new(Some(Instant::now() + Duration::from_millis(60)), None, None);
+    let result = executor.alter_table(&meta, budget).await;
+    assert!(
+      result.is_err(),
+      "a local node lease below the commit timestamp must still block the barrier"
+    );
+    assert!(
+      watermark.get() > watermark_floor,
+      "the initiating core must advance its watermark to the commit timestamp"
     );
     Ok(())
   })

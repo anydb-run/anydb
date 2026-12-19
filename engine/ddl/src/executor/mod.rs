@@ -8,7 +8,7 @@
 //! convergence barrier. A user statement fences its commit through the
 //! zero-RPC [`anydb_catalog::SchemaValidator`].
 
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
 use anydb_autoid::{AutoIdCfg, SysIdAllocator, TiKvAutoIdStore};
@@ -55,6 +55,9 @@ type CatalogEpochLi = BoundedLru<(OrgId, DatabaseId), u64>;
 /// with hundreds of millions of them.
 const CATALOG_EPOCH_CAP: usize = 1 << 16;
 
+/// Callback invoked with the commit timestamp of a completed DDL phase.
+type CommitHook = Box<dyn Fn(u64)>;
+
 /// DDL executor bound to one TiKV backend and one shard configuration.
 pub struct DdlExecutor<B: KvClient> {
   /// Control-plane backend owning `SYS_AUTOID` and identifier allocation.
@@ -88,9 +91,10 @@ pub struct DdlExecutor<B: KvClient> {
   backfill_concurrency: usize,
   /// In-memory byte budget of one local index backfill sort run.
   backfill_sort_byte: usize,
-  /// Node that owns this executor; its own schema changes are already applied
-  /// locally and must not stall its own convergence barrier.
-  local_node_id: Option<u64>,
+  /// Highest commit TSO this core committed as a DDL phase.
+  commit_watermark: Cell<u64>,
+  /// Hook advancing the initiating core's control watermark at wait entry.
+  commit_hook: Option<CommitHook>,
 }
 
 impl<B: KvClient> DdlExecutor<B> {
@@ -119,7 +123,8 @@ impl<B: KvClient> DdlExecutor<B> {
       node_watch_li: RefCell::new(BTreeMap::new()),
       backfill_concurrency: DEFAULT_BACKFILL_CONCURRENCY,
       backfill_sort_byte: DEFAULT_BACKFILL_SORT_BYTE,
-      local_node_id: None,
+      commit_watermark: Cell::new(0),
+      commit_hook: None,
     })
   }
 
@@ -199,11 +204,17 @@ impl<B: KvClient> DdlExecutor<B> {
     &self.sys_backend
   }
 
-  /// Records the node that owns this executor so convergence barriers skip
-  /// its own lease: a node has already applied the schema change it committed.
-  pub fn with_local_node_id(mut self, node_id: u64) -> Self {
-    self.local_node_id = Some(node_id);
+  /// Installs the callback that advances the initiating core's control
+  /// watermark right after that core commits a DDL phase.
+  pub fn with_commit_hook(mut self, hook: impl Fn(u64) + 'static) -> Self {
+    self.commit_hook = Some(Box::new(hook));
     self
+  }
+
+  /// Highest DDL commit TSO this executor observed on its own core.
+  #[inline]
+  pub fn local_commit_watermark(&self) -> u64 {
+    self.commit_watermark.get()
   }
 
   /// Shared DDL shard count.

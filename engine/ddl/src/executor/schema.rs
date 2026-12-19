@@ -34,6 +34,12 @@ use crate::{
 const NODE_LEASE_PAGE: u32 = 256;
 /// Retries a schema-version CAS transaction before surfacing the conflict.
 const SCHEMA_CAS_RETRY_CNT: u32 = 8;
+/// Rescan interval while a convergence barrier waits on a lagging node.
+///
+/// A worker core receives node-lease updates only through the periodic scan,
+/// so a finite recheck interval lets it observe a freshly published lease
+/// instead of waiting the whole lease TTL.
+const CONVERGENCE_POLL_MS: u64 = 5;
 
 impl<B: KvClient> DdlExecutor<B> {
   /// Publishes a schema version bump and its incremental diff atomically.
@@ -90,7 +96,29 @@ impl<B: KvClient> DdlExecutor<B> {
     budget: TimeoutBudget,
     abort: &AbortToken,
   ) -> Result<()> {
-    self.wait_schema_convergence(fence, budget, abort).await
+    self.wait_schema_convergence_until(fence, budget, abort).await
+  }
+
+  /// Records a locally committed DDL phase and waits for convergence.
+  pub(super) async fn wait_schema_convergence(
+    &self,
+    fence: SchemaEpoch,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> Result<()> {
+    self.record_commit_watermark(fence.epoch);
+    self.wait_schema_convergence_until(fence, budget, abort).await
+  }
+
+  /// Advances this core's watermark to one commit it just published.
+  fn record_commit_watermark(&self, commit_ts: u64) {
+    if commit_ts == 0 || commit_ts <= self.commit_watermark.get() {
+      return;
+    }
+    self.commit_watermark.set(commit_ts);
+    if let Some(hook) = &self.commit_hook {
+      hook(commit_ts);
+    }
   }
 
   /// Waits until every live node applied the commit timestamp of one published
@@ -103,7 +131,7 @@ impl<B: KvClient> DdlExecutor<B> {
   /// earliest lagging lease expiry (or the statement deadline), so a lagging
   /// node is waited on for its whole lease TTL and a converged cluster arms no
   /// timer at all.
-  pub(super) async fn wait_schema_convergence(
+  async fn wait_schema_convergence_until(
     &self,
     fence: SchemaEpoch,
     budget: TimeoutBudget,
@@ -129,9 +157,6 @@ impl<B: KvClient> DdlExecutor<B> {
           continue;
         }
         live_id_li.insert(lease.node_id.get());
-        if self.local_node_id == Some(lease.node_id.get()) {
-          continue;
-        }
         let state = self.observe_node_lease(&lease, ts)?;
         let applied = state
           .lease
@@ -149,6 +174,10 @@ impl<B: KvClient> DdlExecutor<B> {
       self.prune_node_watch(&live_id_li);
       if lagging_cnt == 0 {
         return Ok(());
+      }
+      let poll = Instant::now().checked_add(Duration::from_millis(CONVERGENCE_POLL_MS));
+      if let Some(poll) = poll {
+        deadline = Some(deadline.map_or(poll, |current| current.min(poll)));
       }
       if let Some(deadline) = deadline {
         timer.as_mut().arm(deadline);
@@ -328,7 +357,11 @@ impl<B: KvClient> DdlExecutor<B> {
     mutation_li: Vec<MutationEntry>,
     budget: TimeoutBudget,
   ) -> Result<u64> {
-    commit_mutation_li_at(&self.backend, mutation_li, start_ts, budget).await
+    let commit_ts = commit_mutation_li_at(&self.backend, mutation_li, start_ts, budget).await?;
+    // This core just committed the schema change, so its local view already
+    // includes it and the core watermark advances before any barrier runs.
+    self.record_commit_watermark(commit_ts);
+    Ok(commit_ts)
   }
 }
 
