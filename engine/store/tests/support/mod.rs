@@ -1,4 +1,5 @@
 //! Shared fixtures for the store integration tests.
+#![allow(dead_code)]
 use std::error;
 
 use anydb_base::{

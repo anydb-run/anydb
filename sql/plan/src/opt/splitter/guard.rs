@@ -1,5 +1,7 @@
 //! Leakproof and arithmetic-guard proofs for the row-security barrier.
 
+use core::result::Result as CoreResult;
+
 use anydb_expr::FuncId;
 
 use super::*;
@@ -211,10 +213,13 @@ fn push_expr_children(plan: &PlanRef<'_>, node: &ExprNode, out: &mut Vec<ExprId>
   }
 }
 
-fn binary_int_ranges(
-  left: IntFacts,
-  right: IntFacts,
-) -> std::result::Result<Option<(IntRange, IntRange)>, ()> {
+/// Result of proving both operand intervals against a binary operator.
+///
+/// `Err(())` marks an operand whose range cannot be proven; `Ok(None)` marks an
+/// empty range that makes the comparison constant.
+type RangeProof = CoreResult<Option<(IntRange, IntRange)>, ()>;
+
+fn binary_int_ranges(left: IntFacts, right: IntFacts) -> RangeProof {
   if matches!(left, IntFacts::Bad) || matches!(right, IntFacts::Bad) {
     return Err(());
   }
@@ -307,13 +312,10 @@ fn integer_ranges_safe(
         min: *value as i128,
         max: *value as i128,
       }),
-      ExprNode::Uint8(value) => match i128::try_from(*value) {
-        Ok(value) => IntFacts::Range(IntRange {
-          min: value,
-          max: value,
-        }),
-        Err(_) => IntFacts::Other,
-      },
+      ExprNode::Uint8(value) => IntFacts::Range(IntRange {
+        min: i128::from(*value),
+        max: i128::from(*value),
+      }),
       ExprNode::Uint128(_) => IntFacts::Other,
       ExprNode::Column(slot) => {
         let kind = hint
@@ -330,13 +332,10 @@ fn integer_ranges_safe(
           min: value as i128,
           max: value as i128,
         }),
-        Some(ParamValue::Uint(value)) => match i128::try_from(value) {
-          Ok(value) => IntFacts::Range(IntRange {
-            min: value,
-            max: value,
-          }),
-          Err(_) => IntFacts::Other,
-        },
+        Some(ParamValue::Uint(value)) => IntFacts::Range(IntRange {
+          min: i128::from(value),
+          max: i128::from(value),
+        }),
         _ => IntFacts::Other,
       },
       ExprNode::Unary { op, arg } => {
@@ -398,12 +397,14 @@ fn integer_ranges_safe(
                 Ok(None) => IntFacts::Empty,
                 Ok(Some((left, right))) => {
                   let range = match op {
-                    BinaryOp::Add => left.min.checked_add(right.min).zip(
-                      left.max.checked_add(right.max),
-                    ),
-                    BinaryOp::Sub => left.min.checked_sub(right.max).zip(
-                      left.max.checked_sub(right.min),
-                    ),
+                    BinaryOp::Add => left
+                      .min
+                      .checked_add(right.min)
+                      .zip(left.max.checked_add(right.max)),
+                    BinaryOp::Sub => left
+                      .min
+                      .checked_sub(right.max)
+                      .zip(left.max.checked_sub(right.min)),
                     BinaryOp::Mul => {
                       let candidates = [
                         left.min.checked_mul(right.min),
@@ -457,9 +458,8 @@ fn integer_ranges_safe(
                   match result {
                     Some(result_domain) => {
                       let divisor_zero = right.min <= 0 && right.max >= 0;
-                      let min_neg_one = left.min <= result_domain.min
-                        && right.min <= -1
-                        && right.max >= -1;
+                      let min_neg_one =
+                        left.min <= result_domain.min && right.min <= -1 && right.max >= -1;
                       if divisor_zero || min_neg_one {
                         IntFacts::Bad
                       } else {
@@ -492,9 +492,7 @@ fn integer_ranges_safe(
           } else {
             match child {
               IntFacts::Empty => IntFacts::Empty,
-              IntFacts::Range(range) if range_fits(*to, range) => {
-                IntFacts::Range(range)
-              }
+              IntFacts::Range(range) if range_fits(*to, range) => IntFacts::Range(range),
               _ => IntFacts::Bad,
             }
           }

@@ -154,7 +154,11 @@ impl<B: KvClient> Catalog<B> {
         meta.name.as_str(),
       );
       let value = meta.object_id.to_be_bytes();
-      push_name_index_mutation_li(&mut mutation_li, old_name_to_delete, Some((&name_key, &value)));
+      push_name_index_mutation_li(
+        &mut mutation_li,
+        old_name_to_delete,
+        Some((&name_key, &value)),
+      );
     }
     self
       .mutate_at(start_ts, mutation_li, &key, budget)
@@ -226,7 +230,11 @@ impl<B: KvClient> Catalog<B> {
         meta.name.as_str(),
       );
       let value = meta.object_id.to_be_bytes();
-      push_name_index_mutation_li(&mut mutation_li, old_name_to_delete, Some((&name_key, &value)));
+      push_name_index_mutation_li(
+        &mut mutation_li,
+        old_name_to_delete,
+        Some((&name_key, &value)),
+      );
     }
     self
       .mutate_at(start_ts, mutation_li, &new_key, budget)
@@ -471,6 +479,8 @@ fn decode_db_named_val(raw: &[u8]) -> Option<(u64, u64)> {
   Some((sid, oid))
 }
 
+type NameKeyPair<'a> = (&'a [u8], &'a [u8]);
+
 /// Appends guarded `SYS_META_NAME` mutations for one write, rename or move.
 ///
 /// The destination name key must be absent, while a removed source key must
@@ -478,7 +488,7 @@ fn decode_db_named_val(raw: &[u8]) -> Option<(u64, u64)> {
 pub(super) fn push_name_index_mutation_li(
   mutation_li: &mut Vec<MutationEntry>,
   old_name_key: Option<Vec<u8>>,
-  new_name: Option<(&[u8], &[u8])>,
+  new_name: Option<NameKeyPair<'_>>,
 ) {
   if let Some((key, value)) = new_name {
     mutation_li.push(MutationEntry::put(key, value).with_assertion(Assertion::NotExist));

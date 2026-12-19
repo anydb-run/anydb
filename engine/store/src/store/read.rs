@@ -363,7 +363,9 @@ fn clamp_index_bounds(
 mod r9k11a_test {
   use super::clamp_index_bounds;
 
-  fn clamp(range: (Option<&[u8]>, Option<&[u8]>)) -> Option<super::OwnedScanBound> {
+  type ByteRange<'a> = (Option<&'a [u8]>, Option<&'a [u8]>);
+
+  fn clamp(range: ByteRange<'_>) -> Option<super::OwnedScanBound> {
     clamp_index_bounds(b"idx_a".to_vec(), b"idx_b".to_vec(), range)
   }
 

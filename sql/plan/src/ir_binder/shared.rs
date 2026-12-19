@@ -319,7 +319,9 @@ pub fn emit_bpchar_text(emit: &mut impl ExprEmitter, id: ExprId) -> Result<ExprI
     },
     ty,
   )?;
-  emit.plan_mut().set_func_name(out, FuncId::Rtrim.sql_name())?;
+  emit
+    .plan_mut()
+    .set_func_name(out, FuncId::Rtrim.sql_name())?;
   Ok(out)
 }
 

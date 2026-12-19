@@ -568,9 +568,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
         }
         CaseStage::WhenCond(idx) => {
           let cond = match case.operand_id {
-            Some(lhs) => {
-              emit_bool_binary(self, PlanBinaryOp::Eq, lhs, val.0)?
-            }
+            Some(lhs) => emit_bool_binary(self, PlanBinaryOp::Eq, lhs, val.0)?,
             None => val.0,
           };
           case.pending_cond = Some(cond);

@@ -223,8 +223,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
           | SqlType::Name
           | SqlType::Cstring
           | SqlType::Clob
-      )
-    {
+      ) {
       emit_bpchar_text(self, expr)?
     } else {
       expr

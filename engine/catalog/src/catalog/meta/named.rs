@@ -57,7 +57,11 @@ impl<B: KvClient> Catalog<B> {
         index_name,
       );
       let value = meta.object_id.to_be_bytes();
-      push_name_index_mutation_li(&mut mutation_li, old_name_to_delete, Some((&name_key, &value)));
+      push_name_index_mutation_li(
+        &mut mutation_li,
+        old_name_to_delete,
+        Some((&name_key, &value)),
+      );
     }
     self
       .mutate_at(start_ts, mutation_li, &key, budget)
@@ -153,7 +157,11 @@ impl<B: KvClient> Catalog<B> {
       let mut val = [0_u8; 16];
       val[..8].copy_from_slice(&meta.schema_id.get().to_be_bytes());
       val[8..].copy_from_slice(&meta.object_id.to_be_bytes());
-      push_name_index_mutation_li(&mut mutation_li, old_name_to_delete, Some((&name_key, &val)));
+      push_name_index_mutation_li(
+        &mut mutation_li,
+        old_name_to_delete,
+        Some((&name_key, &val)),
+      );
     }
     self
       .mutate_at(start_ts, mutation_li, &key, budget)

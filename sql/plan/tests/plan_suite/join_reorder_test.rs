@@ -1059,10 +1059,9 @@ enum R9p11bLimit {
   Dynamic,
 }
 
-fn r9p11b_limit_join_plan(
-  plan: &mut PlanIr,
-  limit: R9p11bLimit,
-) -> Result<(PlanId, PlanId), Box<dyn error::Error>> {
+type LimitJoinResult = Result<(PlanId, PlanId), Box<dyn error::Error>>;
+
+fn r9p11b_limit_join_plan(plan: &mut PlanIr, limit: R9p11bLimit) -> LimitJoinResult {
   let base = push_scan(plan, 1, 2)?;
   let limited = push_scan(plan, 2, 2)?;
   let limit_expr = match limit {

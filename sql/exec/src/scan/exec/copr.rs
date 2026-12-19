@@ -120,9 +120,9 @@ fn copr_row_li_of(
 /// declared type.
 fn copr_borrowed<'a>(value: &'a CoprValue, ty: SqlType) -> Option<Datum<'a>> {
   match value {
-    CoprValue::Text(raw) if ty == SqlType::Bpchar => {
-      from_utf8(raw.as_ref()).ok().map(|text| Datum::Text(text.trim_end_matches(' ')))
-    }
+    CoprValue::Text(raw) if ty == SqlType::Bpchar => from_utf8(raw.as_ref())
+      .ok()
+      .map(|text| Datum::Text(text.trim_end_matches(' '))),
     CoprValue::Text(raw) if is_text_ty(ty) => from_utf8(raw.as_ref()).ok().map(Datum::Text),
     CoprValue::Bytea(raw) if matches!(ty, SqlType::Bytea | SqlType::Raw | SqlType::Blob) => {
       Some(Datum::Bytea(raw.as_ref()))

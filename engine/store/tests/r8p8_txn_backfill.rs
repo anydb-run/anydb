@@ -17,8 +17,9 @@ use hio::MockRuntime;
 mod support;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
+type IndexedStoreResult = Result<(TableStore, IndexMeta), Box<dyn error::Error>>;
 
-fn indexed_store() -> Result<(anydb_store::TableStore, IndexMeta), Box<dyn error::Error>> {
+fn indexed_store() -> IndexedStoreResult {
   let mut meta = support::table_meta(None);
   meta.tier_policy = TierPolicy::HOT_ONLY;
   meta.index_li.push(IndexMeta::new(

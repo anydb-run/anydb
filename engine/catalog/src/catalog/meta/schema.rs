@@ -75,7 +75,11 @@ impl<B: KvClient> Catalog<B> {
         meta.name.as_str(),
       );
       let value = meta.schema_id.get().to_be_bytes();
-      push_name_index_mutation_li(&mut mutation_li, old_name_to_delete, Some((&name_key, &value)));
+      push_name_index_mutation_li(
+        &mut mutation_li,
+        old_name_to_delete,
+        Some((&name_key, &value)),
+      );
     }
     self
       .mutate_at(start_ts, mutation_li, &key, budget)

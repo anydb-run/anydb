@@ -22,8 +22,8 @@ use anydb_sql_ir::{
 use hipstr::LocalHipStr;
 use shared::{
   BetweenExpr, agg_arg_bounds, agg_result_type, column_id_by_name, common_numeric_type,
-  conflict_constraint, emit_between, emit_bool_binary, emit_case, emit_column_ref,
-  emit_bpchar_text, emit_exists_subquery, emit_in_subquery, emit_not, emit_or, emit_scalar_subquery,
+  conflict_constraint, emit_between, emit_bool_binary, emit_bpchar_text, emit_case,
+  emit_column_ref, emit_exists_subquery, emit_in_subquery, emit_not, emit_or, emit_scalar_subquery,
   primary_key_slot, push_assignment, push_fk_scan_li, push_table_source, system_column_of_name,
 };
 
