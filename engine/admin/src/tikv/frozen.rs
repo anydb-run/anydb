@@ -47,29 +47,6 @@ impl<B: KvClient + Clone + 'static> TiKvAdminPlane<B> {
         .is_some(),
     )
   }
-
-  /// Collects every `(key, org_id)` marker of `login` from one snapshot.
-  async fn frozen_marker_li(
-    &self,
-    login: &str,
-    budget: TimeoutBudget,
-  ) -> Result<Vec<(Vec<u8>, u64)>> {
-    let ts = self.control.tso().await?;
-    let pair_li = self
-      .scan_range_at(scan_range_from(&frozen_prefix(), None), u32::MAX, ts, budget)
-      .await?;
-    let mut marker_li = Vec::new();
-    for (key, _) in pair_li {
-      let org_id = {
-        let part = parse_frozen_key(&key).ok_or(Error::Corrupt)?;
-        (part.login == login).then_some(part.org_id)
-      };
-      if let Some(org_id) = org_id {
-        marker_li.push((key, org_id));
-      }
-    }
-    Ok(marker_li)
-  }
 }
 
 impl<B: KvClient + Clone + 'static> FrozenAdminSpi for TiKvAdminPlane<B> {
@@ -101,20 +78,21 @@ impl<B: KvClient + Clone + 'static> FrozenAdminSpi for TiKvAdminPlane<B> {
     &self,
     identity: &AdminIdentity,
     login: &str,
+    org_id: OrgId,
     budget: TimeoutBudget,
   ) -> Result<bool> {
     identity.require_platform()?;
     check_login(login)?;
-    // The platform operator removes the login from every organization that
-    // still holds a marker, using one read snapshot to locate the exact keys.
-    let marker_li = self.frozen_marker_li(login, budget).await?;
-    if marker_li.is_empty() {
+    if org_id.get() == 0 {
+      return Err(Error::InvalidInput("organization id must be positive"));
+    }
+    let key = frozen_key(org_id.get(), login);
+    let mut txn = self.begin_optimistic(budget).await?;
+    if txn.get(&key).await?.is_none() {
+      txn.rollback().await?;
       return Ok(false);
     }
-    let mut txn = self.begin_optimistic(budget).await?;
-    for (key, _) in &marker_li {
-      txn.delete(key)?;
-    }
+    txn.delete(&key)?;
     txn.commit().await?;
     Ok(true)
   }
@@ -123,25 +101,20 @@ impl<B: KvClient + Clone + 'static> FrozenAdminSpi for TiKvAdminPlane<B> {
     &self,
     identity: &AdminIdentity,
     login: &str,
+    org_id: OrgId,
     budget: TimeoutBudget,
   ) -> Result<Option<u64>> {
     identity.require_viewer()?;
     check_login(login)?;
-    if !identity.is_platform_admin() {
-      let org_id = identity.org_id;
-      let found = self
-        .get_one(frozen_key(org_id.get(), login), budget)
-        .await?
-        .is_some();
-      return Ok(found.then_some(org_id.get()));
+    if org_id.get() == 0 {
+      return Err(Error::InvalidInput("organization id must be positive"));
     }
-    Ok(
-      self
-        .frozen_marker_li(login, budget)
-        .await?
-        .first()
-        .map(|(_, org_id)| *org_id),
-    )
+    let org_id = identity.resolve_org(Some(org_id))?;
+    let found = self
+      .get_one(frozen_key(org_id.get(), login), budget)
+      .await?
+      .is_some();
+    Ok(found.then_some(org_id.get()))
   }
 
   async fn list_frozen_page(

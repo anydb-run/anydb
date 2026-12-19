@@ -361,14 +361,14 @@ fn group_policy_and_frozen_lifecycle() {
     );
     assert_eq!(
       plane
-        .get_frozen_org(&tenant, "a@x", budget())
+        .get_frozen_org(&tenant, "a@x", org_id, budget())
         .await
         .expect("get frozen a"),
       Some(org_id.get())
     );
     assert_eq!(
       plane
-        .get_frozen_org(&tenant, "b@x", budget())
+        .get_frozen_org(&tenant, "b@x", org_id, budget())
         .await
         .expect("other-org freeze is invisible"),
       None
@@ -381,13 +381,13 @@ fn group_policy_and_frozen_lifecycle() {
     assert_eq!(tenant_page.item_li[0].login, "a@x");
     assert!(
       plane
-        .unfreeze_account(&plat, "a@x", budget())
+        .unfreeze_account(&plat, "a@x", org_id, budget())
         .await
         .expect("unfreeze")
     );
     assert_eq!(
       plane
-        .get_frozen_org(&plat, "a@x", budget())
+        .get_frozen_org(&plat, "a@x", org_id, budget())
         .await
         .expect("gone"),
       None

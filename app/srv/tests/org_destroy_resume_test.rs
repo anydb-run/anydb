@@ -549,7 +549,7 @@ fn pg_startup_resumes_pending_destroy_task_and_drops_databases() -> TestResult {
     );
     assert_eq!(
       plane
-        .get_frozen_org(&plat, "victim_login", budget)
+        .get_frozen_org(&plat, "victim_login", victim.org_id, budget)
         .await?,
       None
     );

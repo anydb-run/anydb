@@ -438,19 +438,21 @@ pub trait FrozenAdminSpi {
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<bool>>;
 
-  /// Removes a freeze marker for `login` (platform only).
+  /// Removes the freeze marker for `(org_id, login)` (platform only).
   fn unfreeze_account(
     &self,
     identity: &AdminIdentity,
     login: &str,
+    org_id: OrgId,
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<bool>>;
 
-  /// Reads the frozen organization id for `login`.
+  /// Reads whether `(org_id, login)` is frozen, returning `org_id` on a hit.
   fn get_frozen_org(
     &self,
     identity: &AdminIdentity,
     login: &str,
+    org_id: OrgId,
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<Option<u64>>>;
 

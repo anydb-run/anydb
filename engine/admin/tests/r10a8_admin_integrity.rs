@@ -521,7 +521,7 @@ fn purge_org_admin_rows_is_scoped_and_idempotent() {
     );
     assert_eq!(
       plane
-        .get_frozen_org(&plat, &format!("login_{}", org_a.get()), budget())
+        .get_frozen_org(&plat, &format!("login_{}", org_a.get()), org_a, budget())
         .await
         .expect("frozen a"),
       None
@@ -553,7 +553,7 @@ fn purge_org_admin_rows_is_scoped_and_idempotent() {
     );
     assert_eq!(
       plane
-        .get_frozen_org(&plat, &format!("login_{}", org_b.get()), budget())
+        .get_frozen_org(&plat, &format!("login_{}", org_b.get()), org_b, budget())
         .await
         .expect("frozen b"),
       Some(org_b.get())

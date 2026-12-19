@@ -18,6 +18,9 @@ pub const SYS_ADMIN_GROUP_ORG: i64 = 209;
 /// User CPU group selection table: `(org_id u64 BE, user_id u64 BE, group_id u32 BE) -> 1B`.
 pub const SYS_ADMIN_GROUP_USER: i64 = 210;
 /// Frozen management account table: `(org_id u64 BE, login UTF-8) -> 1B`.
+///
+/// Every freeze, unfreeze and membership lookup addresses one exact
+/// `(org_id, login)` key; only paged listings scan the table prefix.
 pub const SYS_ADMIN_ACCOUNT_FROZEN: i64 = 211;
 /// Published monthly usage table:
 /// - `b'm' || org_id (8B) || month (4B) || field` -> manifest JSON;
@@ -186,6 +189,7 @@ pub fn frozen_key(org_id: u64, login: &str) -> Vec<u8> {
   out
 }
 
+/// Prefix of every frozen marker belonging to `org_id` for scoped scans.
 #[inline]
 pub fn frozen_org_prefix(org_id: u64) -> Vec<u8> {
   let mut out = table_prefix_with(SYS_ADMIN_ACCOUNT_FROZEN, 8);
@@ -193,6 +197,7 @@ pub fn frozen_org_prefix(org_id: u64) -> Vec<u8> {
   out
 }
 
+/// Prefix of the whole frozen marker table, used only by platform listings.
 #[inline]
 pub fn frozen_prefix() -> Vec<u8> {
   table_prefix_with(SYS_ADMIN_ACCOUNT_FROZEN, 0)
