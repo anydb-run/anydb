@@ -24,9 +24,12 @@
 
 use std::{borrow::Cow, cmp::Ordering, time::Instant, vec::IntoIter};
 
-use anydb_base::{ScopeId, TimeoutBudget, next_key};
-use anydb_catalog::{FIRST_USER_PHYS_TABLE_ID, commit_mutation_li_at, is_cas_conflict};
-use anydb_kv::{KvClient, KvError, MutationEntry, ReadMode, ScanLockReq, ScanReq};
+use anydb_base::{LeaseOwnerId, ScopeId, TimeoutBudget, next_key, tso_physical_ms};
+use anydb_catalog::{
+  FIRST_USER_PHYS_TABLE_ID, GcLease, NodeLease, commit_mutation_li_at, is_cas_conflict,
+  node_lease_key,
+};
+use anydb_kv::{GetReq, KvClient, KvError, MutationEntry, ReadMode, ScanLockReq, ScanReq};
 use anydb_kv_proto::kvrpcpb::{Op, PessimisticAction};
 use anydb_tuple::KeyBuf;
 use hipstr::LocalHipStr;
@@ -53,6 +56,37 @@ const SSI_GC_PAGE: u32 = 256;
 
 /// Request source label of SSI epoch cleanup commits.
 const SSI_GC_SOURCE: &str = "internal_ssi_gc";
+/// Request source label of snapshot registration proof checks.
+const SSI_PROOF_SOURCE: &str = "internal_ssi_proof";
+
+/// Node-incarnation safety proof attached to one serializable reader.
+///
+/// The proof binds the reader snapshot to the durable node lease, the node
+/// incarnation generation and the published SSI GC safe point. Dropping the
+/// proof releases the node-wide registration so a dead core cannot pin the GC
+/// watermark forever.
+pub(super) struct SsiSnapshotProof {
+  /// Compute node that published the lease.
+  pub(super) node_id: u64,
+  /// Node incarnation generation observed when the snapshot was registered.
+  pub(super) generation: u64,
+  /// Owner bytes of the node lease row.
+  pub(super) owner_id: LeaseOwnerId,
+  /// Snapshot timestamp registered with the node lease.
+  pub(super) start_ts: u64,
+  /// Core that owns the registration entry.
+  pub(super) core_id: u64,
+  /// Unique registration entry identifier inside the core.
+  pub(super) reg_id: u64,
+  /// Hook removing the registration entry from the node board.
+  pub(super) release: fn(u64, u64, u64),
+}
+
+impl Drop for SsiSnapshotProof {
+  fn drop(&mut self) {
+    (self.release)(self.node_id, self.core_id, self.reg_id);
+  }
+}
 
 impl<B: KvClient> SqlTxn<B> {
   /// Tracks the predicate epoch interval `[begin, end)` of one table or scope.
@@ -304,6 +338,80 @@ impl<B: KvClient> SqlTxn<B> {
     Ok(())
   }
 
+  /// Validates the node registration proof that protects this serializable
+  /// snapshot from GC reclamation.
+  ///
+  /// Losing the node lease, its incarnation generation or the published safe
+  /// point boundary blocks the commit before any overlaid write is staged.
+  pub(super) async fn validate_ssi_snapshot_proof(&self) -> Result<()> {
+    let Some(proof) = &self.ssi_snapshot else {
+      return Ok(());
+    };
+    if !self.isolation.is_serializable() {
+      return Ok(());
+    }
+    let start_ts = proof.start_ts;
+    let ts = self.backend.tso().await?;
+    let now_ms = tso_physical_ms(ts);
+    let keyspace_id = self.backend.keyspace().id().get();
+    let raw_li = self
+      .backend
+      .get(GetReq {
+        key_li: vec![
+          node_lease_key(proof.node_id),
+          GcLease::node_generation_key(proof.node_id),
+          GcLease::ssi_safe_point_key(keyspace_id),
+        ],
+        ts,
+        mode: ReadMode::Leader,
+        budget: self.budget,
+        now: Instant::now(),
+        request_source: self
+          .request_source
+          .clone()
+          .or_else(|| Some(LocalHipStr::from(SSI_PROOF_SOURCE))),
+      })
+      .await?
+      .into_iter();
+    let mut raw_li = raw_li;
+    let lease_raw = raw_li
+      .next()
+      .flatten()
+      .ok_or(Error::Serialization("snapshot registration lost"))?;
+    let lease = NodeLease::decode(&lease_raw)
+      .map_err(|_| Error::Serialization("snapshot registration lost"))?;
+    if !lease.is_live(now_ms)
+      || lease.owner_id != proof.owner_id
+      || lease.oldest_active_start_ts == 0
+      || lease.oldest_active_start_ts > start_ts
+    {
+      return Err(Error::Serialization("snapshot registration lost"));
+    }
+    let generation = raw_li
+      .next()
+      .flatten()
+      .as_deref()
+      .map(GcLease::decode_counter)
+      .transpose()
+      .map_err(|_| Error::Serialization("snapshot registration lost"))?
+      .unwrap_or(0);
+    if generation == 0 || generation != proof.generation {
+      return Err(Error::Serialization("snapshot registration lost"));
+    }
+    let safe_point = raw_li
+      .next()
+      .flatten()
+      .as_deref()
+      .map(GcLease::decode_counter)
+      .transpose()
+      .map_err(|_| Error::Serialization("snapshot registration lost"))?
+      .unwrap_or(0);
+    if safe_point > start_ts {
+      return Err(Error::Serialization("snapshot below GC safe point"));
+    }
+    Ok(())
+  }
+
   /// Whether any unprotected read-set key changed after `start_ts`.
   async fn read_conflict(&self, start_ts: u64) -> Result<bool> {
     let Some(state) = self.write_ref() else {
@@ -384,19 +492,18 @@ impl<B: KvClient> SqlTxn<B> {
   /// Reclaims historical `_s` predicate-epoch keys of one table or scope in
   /// batches below the serializable safety watermark.
   ///
-  /// `oldest_active_start_ts` is the oldest `start_ts` among active
-  /// serializable transactions; `None` or zero means no serializable
-  /// transaction is in flight. An epoch key is historical only when its value
-  /// at that watermark equals its latest committed value: its last update
-  /// committed before every active serializable snapshot, so removing it can
-  /// never hide a later write from an in-flight transaction. Keys created or
-  /// changed after the watermark stay intact. Returns the number of deleted
-  /// epoch keys.
+  /// `safe_watermark_ts` is the fixed deletion bound a GC round proved before
+  /// it started scanning node leases; `None` means no proof was obtained and
+  /// nothing is deleted. An epoch key is historical only when its value at that
+  /// watermark equals its latest committed value: its last update committed
+  /// before every active serializable snapshot, so removing it can never hide
+  /// a later write from an in-flight transaction. Keys created or changed
+  /// after the watermark stay intact. Returns the number of deleted epoch keys.
   pub async fn gc_ssi_epoch(
     &self,
     phys_table_id: i64,
     scope_id: Option<ScopeId>,
-    oldest_active_start_ts: Option<u64>,
+    safe_watermark_ts: Option<u64>,
   ) -> Result<usize> {
     let (begin, end) = match scope_id {
       Some(scope) => ssi_scope_range(phys_table_id, Some(scope)).to_kv_bounds(),
@@ -409,7 +516,7 @@ impl<B: KvClient> SqlTxn<B> {
         .gc_ssi_epoch_page_at(
           &end,
           cursor,
-          oldest_active_start_ts,
+          safe_watermark_ts,
         )
         .await?;
       deleted += page_deleted;
@@ -430,7 +537,7 @@ impl<B: KvClient> SqlTxn<B> {
     &self,
     phys_table_id: i64,
     scope_id: Option<ScopeId>,
-    oldest_active_start_ts: Option<u64>,
+    safe_watermark_ts: Option<u64>,
     cursor: &[u8],
   ) -> Result<(usize, Option<Vec<u8>>)> {
     let (begin, end) = match scope_id {
@@ -442,7 +549,7 @@ impl<B: KvClient> SqlTxn<B> {
       return Ok((0, None));
     }
     self
-      .gc_ssi_epoch_page_at(&end, start, oldest_active_start_ts)
+      .gc_ssi_epoch_page_at(&end, start, safe_watermark_ts)
       .await
   }
 
@@ -451,16 +558,20 @@ impl<B: KvClient> SqlTxn<B> {
     &self,
     end: &[u8],
     cursor: Vec<u8>,
-    oldest_active_start_ts: Option<u64>,
+    safe_watermark_ts: Option<u64>,
   ) -> Result<(usize, Option<Vec<u8>>)> {
+    // A round without a proven deletion bound must never fall back to its own
+    // page timestamp: readers may start after the node lease scan and still
+    // depend on the epoch keys this page would otherwise classify as history.
+    let Some(safe_watermark_ts) = safe_watermark_ts.filter(|&ts| ts != 0) else {
+      return Ok((0, None));
+    };
     let source = self
       .request_source
       .clone()
       .unwrap_or_else(|| LocalHipStr::from(SSI_GC_SOURCE));
     let start_ts = self.backend.tso().await?;
-    let watermark_ts = oldest_active_start_ts
-      .filter(|&ts| ts != 0)
-      .map_or(start_ts, |ts| ts.min(start_ts));
+    let watermark_ts = safe_watermark_ts.min(start_ts);
     let pair_li = self
       .backend
       .scan(ScanReq {

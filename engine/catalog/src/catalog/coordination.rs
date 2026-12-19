@@ -416,6 +416,119 @@ impl<B: KvClient> Catalog<B> {
       .await
   }
 
+  /// Reads the durable SSI GC safe point of one keyspace, or zero when no GC
+  /// round has published a proven deletion boundary yet.
+  pub async fn get_ssi_safe_point(
+    &self,
+    keyspace_id: u32,
+    budget: TimeoutBudget,
+  ) -> Result<u64> {
+    let raw = self
+      .get_raw(&GcLease::ssi_safe_point_key(keyspace_id), budget)
+      .await?;
+    raw
+      .as_deref()
+      .map(GcLease::decode_counter)
+      .transpose()
+      .map(|value| value.unwrap_or(0))
+  }
+
+  /// Publishes one monotonic SSI GC safe point fenced by the live GC lease.
+  ///
+  /// Returns the committed safe point when the caller still owns the live
+  /// lease generation, or `None` when the fence or the CAS lost.
+  pub async fn publish_ssi_safe_point(
+    &self,
+    keyspace_id: u32,
+    owner_id: LeaseOwnerId,
+    lease_epoch: u64,
+    safe_ts: u64,
+    budget: TimeoutBudget,
+  ) -> Result<Option<u64>> {
+    if safe_ts == 0 {
+      return Ok(None);
+    }
+    let start_ts = self.backend.tso().await?;
+    let now_ms = tso_physical_ms(start_ts);
+    let lease_raw = self
+      .get_at(&gc_lease_key(keyspace_id), start_ts, budget)
+      .await?;
+    let Some(lease) = lease_raw.as_deref().map(GcLease::decode).transpose()? else {
+      return Ok(None);
+    };
+    if !lease.is_live(now_ms) || lease.owner_id != owner_id || lease.lease_epoch != lease_epoch {
+      return Ok(None);
+    }
+    let key = GcLease::ssi_safe_point_key(keyspace_id);
+    let current_raw = self.get_at(&key, start_ts, budget).await?;
+    let current = current_raw
+      .as_deref()
+      .map(GcLease::decode_counter)
+      .transpose()?
+      .unwrap_or(0);
+    if safe_ts <= current {
+      return Ok(Some(current));
+    }
+    let encoded = GcLease::encode_counter(safe_ts);
+    if !self
+      .cas_put_observed(
+        start_ts,
+        &key,
+        current_raw.as_deref(),
+        &encoded,
+        budget,
+      )
+      .await?
+    {
+      return Ok(None);
+    }
+    Ok(Some(safe_ts))
+  }
+
+  /// Advances and returns the incarnation generation of one compute node.
+  pub async fn bump_node_generation(
+    &self,
+    node_id: u64,
+    budget: TimeoutBudget,
+  ) -> Result<u64> {
+    let key = GcLease::node_generation_key(node_id);
+    for _ in 0..UPDATE_CONFLICT_RETRY_MAX {
+      let start_ts = self.backend.tso().await?;
+      let raw = self.get_at(&key, start_ts, budget).await?;
+      let current = raw
+        .as_deref()
+        .map(GcLease::decode_counter)
+        .transpose()?
+        .unwrap_or(0);
+      let next = current.saturating_add(1);
+      let encoded = GcLease::encode_counter(next);
+      if self
+        .cas_put_observed(start_ts, &key, raw.as_deref(), &encoded, budget)
+        .await?
+      {
+        return Ok(next);
+      }
+    }
+    Err(KvError::Conflict.into())
+  }
+
+  /// Reads the incarnation generation of one compute node at `ts`.
+  pub async fn get_node_generation_at(
+    &self,
+    node_id: u64,
+    ts: u64,
+    budget: TimeoutBudget,
+  ) -> Result<u64> {
+    let raw = self
+      .get_at(&GcLease::node_generation_key(node_id), ts, budget)
+      .await?;
+    raw
+      .as_deref()
+      .map(GcLease::decode_counter)
+      .transpose()
+      .map(|value| value.unwrap_or(0))
+  }
+
   /// Loads one compute node lease.
   pub async fn get_node_lease(
     &self,

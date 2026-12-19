@@ -9,7 +9,10 @@ use zerocopy::{
   transmute,
 };
 
-use crate::error::{Error, Result};
+use crate::{
+  error::{Error, Result},
+  key::{SYS_GC_LEASE, table_prefix_with},
+};
 
 /// Encoded width of one GC lease row.
 pub const GC_LEASE_LEN: usize = 32;
@@ -119,6 +122,46 @@ pub struct GcLease {
 }
 
 impl GcLease {
+  /// Sub-row tag of the durable SSI GC safe point in `SYS_GC_LEASE`.
+  pub const SSI_SAFE_POINT_ROW_TAG: u8 = b's';
+  /// Sub-row tag of one compute node incarnation generation in `SYS_GC_LEASE`.
+  pub const NODE_GENERATION_ROW_TAG: u8 = b'g';
+
+  /// Catalog key of the durable SSI GC safe point of one keyspace.
+  ///
+  /// The safe point is the newest deletion boundary a GC round has proven.
+  /// Every new serializable reader verifies its snapshot is strictly newer
+  /// before it may use the snapshot.
+  pub fn ssi_safe_point_key(keyspace_id: u32) -> Vec<u8> {
+    let mut out = table_prefix_with(SYS_GC_LEASE, 1 + 4);
+    out.push(Self::SSI_SAFE_POINT_ROW_TAG);
+    out.extend_from_slice(&keyspace_id.to_be_bytes());
+    out
+  }
+
+  /// Catalog key of one compute node incarnation generation.
+  ///
+  /// A process restart bumps this value so every lease or safety proof issued
+  /// by the previous incarnation stops matching.
+  pub fn node_generation_key(node_id: u64) -> Vec<u8> {
+    let mut out = table_prefix_with(SYS_GC_LEASE, 1 + 8);
+    out.push(Self::NODE_GENERATION_ROW_TAG);
+    out.extend_from_slice(&node_id.to_be_bytes());
+    out
+  }
+
+  /// Encodes one monotonic coordination counter.
+  #[inline]
+  pub fn encode_counter(value: u64) -> [u8; 8] {
+    value.to_be_bytes()
+  }
+
+  /// Decodes one monotonic coordination counter.
+  pub fn decode_counter(raw: &[u8]) -> Result<u64> {
+    let bytes = <[u8; 8]>::try_from(raw).map_err(|_| Error::CorruptValue)?;
+    Ok(u64::from_be_bytes(bytes))
+  }
+
   /// Encodes the fixed-width lease value.
   #[inline]
   pub fn encode(&self) -> [u8; GC_LEASE_LEN] {

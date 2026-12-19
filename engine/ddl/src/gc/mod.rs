@@ -556,6 +556,72 @@ impl GcQueue {
     Ok(oldest)
   }
 
+  /// Collects the safety proof of one GC round and publishes its fixed bound.
+  ///
+  /// The round ceiling is captured before any node lease is read, so a reader
+  /// that starts after the round begins can never observe a deleted epoch key
+  /// it still needs. The proof records every live node incarnation generation
+  /// and its registered oldest snapshot; the candidate watermark is published
+  /// first and then verified against a fresh scan, so a reader registration
+  /// committed in between forces the round to abort instead of deleting.
+  pub async fn ssi_gc_bound<B: KvClient>(
+    &self,
+    catalog: &Catalog<B>,
+    backend: &B,
+    stamp: GcLeaseStamp,
+    budget: TimeoutBudget,
+  ) -> Result<Option<u64>> {
+    let keyspace_id = stamp.keyspace_id;
+    let round_ts = backend.tso().await?;
+    Self::verify_stamp(backend, keyspace_id, stamp, budget).await?;
+    let scan_ts = backend.tso().await?;
+    let proof_li = collect_ssi_node_proof(backend, scan_ts, budget).await?;
+    let oldest = proof_li
+      .iter()
+      .filter(|proof| proof.oldest != 0)
+      .map(|proof| proof.oldest)
+      .min();
+    let watermark = oldest.map_or(round_ts, |oldest| round_ts.min(oldest));
+    if watermark == 0 {
+      return Ok(None);
+    }
+    let owner_id = LeaseOwnerId::new(stamp.owner_id);
+    if catalog
+      .publish_ssi_safe_point(
+        keyspace_id,
+        owner_id,
+        stamp.lease_epoch,
+        watermark,
+        budget,
+      )
+      .await?
+      .is_none()
+    {
+      return Ok(None);
+    }
+    let verify_ts = backend.tso().await?;
+    Self::verify_stamp(backend, keyspace_id, stamp, budget).await?;
+    let after_li = collect_ssi_node_proof(backend, verify_ts, budget).await?;
+    for before in &proof_li {
+      let Some(after) = after_li
+        .iter()
+        .find(|proof| proof.node_id == before.node_id)
+      else {
+        return Ok(None);
+      };
+      if after.owner_id != before.owner_id || after.generation != before.generation {
+        return Ok(None);
+      }
+    }
+    if after_li
+      .iter()
+      .any(|proof| proof.oldest != 0 && proof.oldest < watermark)
+    {
+      return Ok(None);
+    }
+    Ok(Some(watermark))
+  }
+
   /// Acquires or renews the per-keyspace `SYS_GC_LEASE`.
   ///
   /// The owner is a 128-bit globally unique nonce and expiry is a PD TSO
@@ -661,6 +727,98 @@ impl GcQueue {
       )
       .await
   }
+}
+
+/// One live node's incarnation and registered oldest snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SsiNodeProof {
+  /// Global node identifier.
+  node_id: u64,
+  /// Process incarnation owner bytes of the current node lease.
+  owner_id: [u8; 16],
+  /// Durable incarnation generation of the node.
+  generation: u64,
+  /// Oldest active snapshot reported by the node, or zero when idle.
+  oldest: u64,
+}
+
+/// Scans every live node lease and its incarnation generation at one snapshot.
+async fn collect_ssi_node_proof<B: KvClient>(
+  backend: &B,
+  ts: u64,
+  budget: TimeoutBudget,
+) -> Result<Vec<SsiNodeProof>> {
+  let now_ms = tso_physical_ms(ts);
+  let begin = node_lease_prefix();
+  let end = strinc(&begin).unwrap_or_else(|| vec![TABLE_PREFIX + 1]);
+  let mut cursor = begin;
+  let mut lease_li = Vec::new();
+  loop {
+    let pair_li = backend
+      .scan(ScanReq {
+        begin: cursor.clone(),
+        end: end.clone(),
+        limit: GC_TASK_PAGE,
+        ts,
+        mode: ReadMode::Leader,
+        busy_threshold_ms: 0,
+        not_fill_cache: true,
+        request_source: crate::INTERNAL_SCHEMA_SOURCE,
+        budget,
+        now: Instant::now(),
+      })
+      .await?;
+    let Some(last) = pair_li.last().map(|(key, _)| key.clone()) else {
+      break;
+    };
+    let full_page = pair_li.len() == GC_TASK_PAGE as usize;
+    for (_, raw) in pair_li {
+      let lease = NodeLease::decode(&raw)?;
+      if lease.is_live(now_ms) {
+        lease_li.push(lease);
+      }
+    }
+    if !full_page {
+      break;
+    }
+    cursor = next_key(&last);
+    if cursor >= end {
+      break;
+    }
+  }
+  if lease_li.is_empty() {
+    return Ok(Vec::new());
+  }
+  let key_li: Vec<Vec<u8>> = lease_li
+    .iter()
+    .map(|lease| GcLease::node_generation_key(lease.node_id.get()))
+    .collect();
+  let generation_li = backend
+    .get(GetReq {
+      key_li,
+      ts,
+      mode: ReadMode::Leader,
+      budget,
+      now: Instant::now(),
+      request_source: Some(crate::INTERNAL_SCHEMA_SOURCE),
+    })
+    .await?;
+  let mut proof_li = Vec::with_capacity(lease_li.len());
+  for (lease, raw) in lease_li.into_iter().zip(generation_li) {
+    let generation = raw
+      .as_deref()
+      .map(GcLease::decode_counter)
+      .transpose()?
+      .unwrap_or(0);
+    proof_li.push(SsiNodeProof {
+      node_id: lease.node_id.get(),
+      owner_id: lease.owner_id.get(),
+      generation,
+      oldest: lease.oldest_active_start_ts,
+    });
+  }
+  proof_li.sort_unstable_by_key(|proof| proof.node_id);
+  Ok(proof_li)
 }
 
 /// Half-open range of one Valkey container version in one physical space.

@@ -21,7 +21,7 @@ pub(crate) mod types;
 
 use std::{collections::BTreeMap, mem::take, rc::Rc, time::Instant};
 
-use anydb_base::{TableId, TimeoutBudget, TimeoutKind, cold_stack};
+use anydb_base::{LeaseOwnerId, TableId, TimeoutBudget, TimeoutKind, cold_stack};
 use anydb_catalog::{
   Error as CatalogError, Result as CatalogResult, SchemaFence, SchemaValidator, TableMeta, obj_key,
 };
@@ -64,6 +64,7 @@ pub struct SqlTxn<B: KvClient = TiKvClient> {
   enable_rc_check_ts: bool,
   request_source: Option<LocalHipStr<'static>>,
   schema_validator: Option<Rc<SchemaValidator>>,
+  ssi_snapshot: Option<ssi::SsiSnapshotProof>,
   schema_fence_li: Vec<SchemaFence>,
   stmt_ts: Option<u64>,
   /// Physical-millisecond projection anchored at the newest observed TSO.
@@ -122,6 +123,7 @@ impl<B: KvClient> SqlTxn<B> {
       enable_rc_check_ts: cfg.enable_rc_check_ts,
       request_source,
       schema_validator: None,
+      ssi_snapshot: None,
       schema_fence_li: cfg.schema_fence.into_iter().collect(),
       stmt_ts: None,
       clock,
@@ -212,6 +214,27 @@ impl<B: KvClient> SqlTxn<B> {
   #[inline]
   pub fn attach_schema_validator(&mut self, validator: Rc<SchemaValidator>) {
     self.schema_validator = Some(validator);
+  }
+
+  /// Attaches the node registration proof protecting this serializable
+  /// snapshot from SSI epoch reclamation.
+  pub fn attach_ssi_snapshot_reg(
+    &mut self,
+    node: (u64, u64, u64),
+    snapshot: (u64, LeaseOwnerId, u64),
+    release: fn(u64, u64, u64),
+  ) {
+    let (node_id, core_id, reg_id) = node;
+    let (generation, owner_id, start_ts) = snapshot;
+    self.ssi_snapshot = Some(ssi::SsiSnapshotProof {
+      node_id,
+      generation,
+      owner_id,
+      start_ts,
+      core_id,
+      reg_id,
+      release,
+    });
   }
 
   /// Drops every fence of a table this transaction itself removed.
@@ -366,6 +389,10 @@ impl<B: KvClient> SqlTxn<B> {
     self.check_deadline()?;
     self.validate_schema_fence_li().await?;
     let start_ts = self.start_ts();
+    if let Err(err) = self.validate_ssi_snapshot_proof().await {
+      self.lifecycle = TxnLifecycle::Failed;
+      return Err(err);
+    }
     if self.isolation.is_serializable()
       && self.has_read_set()
       && let Err(err) = self.validate_ssi(start_ts).await
@@ -410,8 +437,12 @@ impl<B: KvClient> SqlTxn<B> {
     }
     self.check_deadline()?;
     self.validate_schema_fence_li().await?;
+    let start_ts = self.start_ts();
+    if let Err(err) = self.validate_ssi_snapshot_proof().await {
+      self.lifecycle = TxnLifecycle::Failed;
+      return Err(err);
+    }
     if !ssi_done {
-      let start_ts = self.start_ts();
       if self.isolation.is_serializable()
         && self.has_read_set()
         && let Err(err) = self.validate_ssi(start_ts).await
