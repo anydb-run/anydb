@@ -136,10 +136,13 @@ fn numeric_boundary_and_three_valued_logic() -> TestResult {
     let (_, _, row) = run(
       &mut session,
       "SELECT 'NaN'::float8 < 1::float8, 'NaN'::float8 = 'NaN'::float8, \
-       -0.0::float8 = 0.0::float8, (1e400::float8)::text",
+       -0.0::float8 = 0.0::float8",
     )
     .await?;
-    assert_eq!(row, vec![vec!["f", "t", "t", "Infinity"]]);
+    assert_eq!(row, vec![vec!["f", "t", "t"]]);
+    let diag = fail(execute(&mut session, "SELECT (1e400::float8)::text").await)?;
+    assert_eq!(diag.sqlstate, "22003");
+    assert!(diag.message.contains("numeric value out of range"));
 
     let (_, _, row) = run(
       &mut session,

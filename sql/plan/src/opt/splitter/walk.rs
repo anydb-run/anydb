@@ -203,9 +203,6 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       }
       PlanNode::Project { item_li, .. } => {
         let mut state = pop_one(value_li)?;
-        if state.window.is_some() {
-          state.window_projection = true;
-        }
         state.project_depth = state.project_depth.saturating_add(1);
         // Only a projection reading scan columns directly may be pushed into
         // TiKV. An outer projection over an inner one addresses the inner
@@ -270,12 +267,9 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
               all_ok = false;
               continue;
             };
-            // A projected composite expression cannot be handed to TiKV's
-            // top-N sort without rewriting its inner project slots.
-            if !matches!(self.plan.expr.node(item_expr), Some(ExprNode::Column(_))) {
-              all_ok = false;
-              continue;
-            }
+            // A direct adjacent projection already evaluates its item
+            // expressions over raw scan slots, so TiKV's top-N can sort by
+            // the projected vector metric or scalar expression directly.
             key.expr = item_expr;
             resolved_key_li.push(key);
           }

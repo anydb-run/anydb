@@ -472,7 +472,12 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
   fn sort_pushdown_safe(&self, state: &WalkState) -> bool {
     let (col_hint_li, param_hint_li, param_value_li) = self.schema_hint();
     let hint = SchemaHint::with_param_value(&col_hint_li, &param_hint_li, &param_value_li);
-    self.sort_key_li_safe(state, &state.sort_key_li, &hint)
+    self.sort_key_li_safe(
+      state,
+      &state.sort_key_li,
+      &hint,
+      state.project_depth == 0 || state.sort_slots_resolved,
+    )
   }
 
   /// Whether a window partition top-N may be pushed into TiKV.
@@ -486,10 +491,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     window: &WindowNode,
     topn: &PartitionTopN,
   ) -> bool {
-    if state.project_cnt != 0
-      || state.window_projection
-      || window.input_col_len != state.scan.row_width()
-    {
+    if state.project_cnt != 0 || window.input_col_len != state.scan.row_width() {
       return false;
     }
     let Some(window_ref) = self.plan.window_ref_li.get(window.window_li.start as usize) else {
@@ -519,14 +521,19 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         && !expr_has_locale(&self.plan, expr, &hint)
         && self.pushable_expr(expr, &hint, state.rls)
     });
-    partition_ok && self.sort_key_li_safe(state, &topn.order_li, &hint)
+    partition_ok && self.sort_key_li_safe(state, &topn.order_li, &hint, true)
   }
 
   /// Whether every key in `key_li` is exactly ordered the way TiKV's top-N
   /// sorts and may cross into TiKV.
-  fn sort_key_li_safe(&self, state: &WalkState, key_li: &[SortKey], hint: &SchemaHint<'_>) -> bool {
+  fn sort_key_li_safe(
+    &self,
+    state: &WalkState,
+    key_li: &[SortKey],
+    hint: &SchemaHint<'_>,
+    slots_are_scan: bool,
+  ) -> bool {
     key_li.iter().all(|key| {
-      let slots_are_scan = state.project_depth == 0 || state.sort_slots_resolved;
       let null_ok = resolve_null_order::<D>(key.dir, key.null_order) == natural_scan_null(key.dir)
         || (slots_are_scan
           && matches!(

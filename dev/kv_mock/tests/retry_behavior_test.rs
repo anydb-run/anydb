@@ -355,7 +355,7 @@ fn scan_retry_body() -> TestResult {
       .scan(ScanReq {
         begin: b"a".to_vec(),
         end: b"z".to_vec(),
-        limit: 4,
+        limit: 2,
         ts: cluster.tso_one(),
         mode: ReadMode::Leader,
         busy_threshold_ms: 0,

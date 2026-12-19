@@ -114,7 +114,6 @@ pub(crate) struct WalkState {
   pub(crate) project_direct: bool,
   pub(crate) project_item_li: Vec<ExprId>,
   /// Whether a projection sits above the window output.
-  pub(crate) window_projection: bool,
   pub(crate) key_slot: Option<u32>,
   pub(crate) has_join: bool,
   pub(crate) distinct: bool,
