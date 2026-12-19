@@ -439,22 +439,22 @@ fn concurrent_cold_logins_of_distinct_roles_do_not_block_each_other() -> TestRes
       let results = hio::join(
         hio::join(
           hio::join(
-            cold_login_role(&plane, "role0", &token),
-            cold_login_role(&plane, "role1", &token),
+            Box::pin(cold_login_role(&plane, "role0", &token)),
+            Box::pin(cold_login_role(&plane, "role1", &token)),
           ),
           hio::join(
-            cold_login_role(&plane, "role2", &token),
-            cold_login_role(&plane, "role3", &token),
+            Box::pin(cold_login_role(&plane, "role2", &token)),
+            Box::pin(cold_login_role(&plane, "role3", &token)),
           ),
         ),
         hio::join(
           hio::join(
-            cold_login_role(&plane, "role4", &token),
-            cold_login_role(&plane, "role5", &token),
+            Box::pin(cold_login_role(&plane, "role4", &token)),
+            Box::pin(cold_login_role(&plane, "role5", &token)),
           ),
           hio::join(
-            cold_login_role(&plane, "role6", &token),
-            cold_login_role(&plane, "role7", &token),
+            Box::pin(cold_login_role(&plane, "role6", &token)),
+            Box::pin(cold_login_role(&plane, "role7", &token)),
           ),
         ),
       )
