@@ -349,7 +349,10 @@ impl PartitionDirectory {
     collect_part_phys_entries(candidate, &mut path, &mut entries);
     let mut seen: HashSet<i64> = HashSet::with_capacity(entries.len());
     for (phys_table_id, _) in &entries {
-      if !seen.insert(*phys_table_id) || self.phys_index.contains_key(phys_table_id) {
+      if *phys_table_id == self.root.root_phys_table_id
+        || !seen.insert(*phys_table_id)
+        || self.phys_index.contains_key(phys_table_id)
+      {
         return Err(Error::DuplicatePhysTable(*phys_table_id));
       }
     }

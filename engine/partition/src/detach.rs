@@ -218,9 +218,10 @@ pub async fn poll_detach<H: PartitionHost>(
 /// Drops one partition: enqueues every leaf range in `SYS_GC_TASK` and only
 /// then removes the sub-tree from local routing.
 ///
-/// A previously detached child is a live standalone table and is skipped; a
-/// non-leaf parent owns no storage. A failure while enqueuing leaves the
-/// directory untouched, so the caller can retry without a half-destroyed tree.
+/// A previously detached partition, or detached child, is a live standalone
+/// table and is rejected or skipped; a non-leaf parent owns no storage. A
+/// failure while enqueuing leaves the directory untouched, so the caller can
+/// retry without a half-destroyed tree.
 pub async fn drop_partition<H: PartitionHost>(
   host: &mut H,
   dir: &mut PartitionDirectory,
@@ -228,6 +229,9 @@ pub async fn drop_partition<H: PartitionHost>(
   budget: TimeoutBudget,
 ) -> Result<i64> {
   let part = dir.part(path).ok_or(Error::InvalidPartitionPath)?;
+  if matches!(part.meta.state, PartitionState::Detached) {
+    return Err(Error::DetachState("partition is already detached"));
+  }
   let phys_table_id = part.meta.phys_table_id;
   let bound = part.bound.clone();
   let phys_li = dir.phys_subtree(path)?;

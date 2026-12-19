@@ -302,13 +302,16 @@ pub(crate) fn rebuild(
 }
 
 /// Collects the leaf physical tables below one partition that must be dropped.
+///
+/// A detached partition is a live standalone table, so neither it nor its
+/// sub-tree owns ranges that a drop may destroy.
 pub(crate) fn collect_leaf_phys_ref(part: &Partition, phys_li: &mut Vec<i64>) {
+  if matches!(part.meta.state, PartitionState::Detached) {
+    return;
+  }
   match &part.sub {
     Some(sub) => {
       for child in &sub.part_li {
-        if matches!(child.meta.state, PartitionState::Detached) {
-          continue;
-        }
         collect_leaf_phys_ref(child, phys_li);
       }
     }
