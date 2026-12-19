@@ -32,8 +32,8 @@ use anydb_tuple::{TABLE_PREFIX, encode_i64};
 use hio::MockRuntime;
 
 use super::common::{
-  DB_ID, SCHEMA_ID, TestResult, abort_token, backend, begin, call, row_a, row_n, seed_parent,
-  table_meta,
+  DB_ID, SCHEMA_ID, RecordingPd, TestResult, abort_token, backend, begin, call, pd_req, row_a,
+  row_n, seed_parent, table_meta,
 };
 
 const OWNER_A: [u8; 16] = [7; 16];
@@ -402,6 +402,7 @@ fn fenced_backfill_stops_on_takeover_without_rolling_back_the_index() -> TestRes
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(async {
     let cluster = MockCluster::new();
+    let pd = RecordingPd::new(&cluster);
     let budget = TimeoutBudget::empty();
     seed_parent(&cluster, 1).await?;
     let meta = table_meta(1, 4, 1024, None);
@@ -428,7 +429,7 @@ fn fenced_backfill_stops_on_takeover_without_rolling_back_the_index() -> TestRes
     );
     let token = abort_token();
     let err = builder
-      .create_index(&meta, index, ColId::new(1), 4, call(&token))
+      .create_index(&meta, index, ColId::new(1), 4, pd_req(&pd, call(&token)))
       .await;
     assert!(
       matches!(err, Err(DdlError::LeaseLost)),

@@ -2,11 +2,12 @@
 
 use std::time::{Duration, Instant};
 
-use anydb_base::{ColId, IndexId, ScopeId, TimeoutBudget, tso_physical_ms};
+use anydb_base::{ColId, Error as BaseError, IndexId, ScopeId, TimeoutBudget, tso_physical_ms};
 use anydb_catalog::{IndexKind, IndexState, SchemaDiffKind, TableMeta, gc_task_open_key, obj_key};
-use anydb_kv::{GcPd, KvClient, MutationEntry};
+use anydb_index::Error as IndexError;
+use anydb_kv::{GcPd, KvClient, KvError, MutationEntry};
 use anydb_kv_proto::kvrpcpb::Assertion;
-use anydb_store::index_scope_range;
+use anydb_store::{Error as StoreError, index_scope_range};
 use hio_sync::AbortToken;
 
 use super::{
@@ -72,7 +73,7 @@ impl<B: KvClient> DdlExecutor<B> {
   pub(super) async fn resume_index_inner<G: GinBackfillHost, P: GcPd>(
     &self,
     spec: ResumeIndexCall<'_>,
-    pd: Option<&P>,
+    pd: &P,
     req: IndexBuildReq<'_, G>,
   ) -> Result<CreateIndexReport>
   where
@@ -146,7 +147,7 @@ impl<B: KvClient> DdlExecutor<B> {
             handle_col,
             batch,
             hnsw_target: None,
-            pd,
+            pd: Some(pd),
           },
           job,
           &lease,
@@ -169,7 +170,7 @@ impl<B: KvClient> DdlExecutor<B> {
         Err(err) => {
           // A recovery worker stopped by shutdown must leave the job exactly as
           // it was so the next instance can resume it.
-          if preserve_on_abort && abort.is_aborted() {
+          if preserve_on_abort && (abort.is_aborted() || is_transient_recovery_error(&err)) {
             return Err(err);
           }
           let cleanup_abort = detached_abort();
@@ -540,4 +541,53 @@ impl<B: KvClient> DdlExecutor<B> {
     self.wait_schema_convergence(ver, budget, abort).await?;
     Ok((commit_ts, current, Some(task_id)))
   }
+}
+
+/// Whether a recovery failure is transient enough to keep the job resumable.
+///
+/// Timeouts, network failures and retryable storage conflicts say nothing
+/// about the index definition, so rolling the half-built index back would
+/// destroy a build that a later scan can finish.
+fn is_transient_recovery_error(error: &Error) -> bool {
+  match error {
+    Error::Timeout(_) => true,
+    Error::Kv(err) => is_transient_kv(err),
+    Error::Store(err) => match err.as_ref() {
+      StoreError::Kv(kv) => is_transient_kv(kv),
+      StoreError::Timeout(_) => true,
+      StoreError::Base(err) => is_transient_base(err),
+      StoreError::Index(IndexError::Kv(kv)) => is_transient_kv(kv),
+      other => other.timeout_kind().is_some() || other.is_retryable(),
+    },
+    Error::Index(err) => match err.as_ref() {
+      IndexError::Kv(kv) => is_transient_kv(kv),
+      _ => false,
+    },
+    Error::Cdc(err) => match err.as_ref() {
+      anydb_cdc::Error::Kv(kv) => is_transient_kv(kv),
+      anydb_cdc::Error::Base(err) => is_transient_base(err),
+      _ => false,
+    },
+    Error::Base(err) => is_transient_base(err),
+    _ => false,
+  }
+}
+
+/// Whether one store error reports a retryable timeout, conflict or transport.
+fn is_transient_base(error: &BaseError) -> bool {
+  matches!(
+    error,
+    BaseError::Timeout(_)
+      | BaseError::Io(_)
+      | BaseError::Conflict
+      | BaseError::Deadlock
+      | BaseError::Canceled
+  )
+}
+
+/// Whether one KV error reports a retryable timeout, conflict or transport.
+fn is_transient_kv(error: &KvError) -> bool {
+  error.timeout_kind().is_some()
+    || error.is_retryable()
+    || matches!(error, KvError::Base(BaseError::Io(_)))
 }

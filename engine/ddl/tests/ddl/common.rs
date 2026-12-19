@@ -12,7 +12,8 @@ use anydb_catalog::{
   advisory_owner_raw, db_key, gc_lease_key, schema_key,
 };
 use anydb_ddl::{
-  DdlCall, Error as DdlError, GcAdvance, GcDrain, GcQueue, GcRoute, GcRun, GcTask, table_range,
+  DdlCall, Error as DdlError, GcAdvance, GcDrain, GcQueue, GcRoute, GcRun, GcTask, SafePointReq,
+  table_range,
 };
 use anydb_index::Error as IndexError;
 use anydb_kv::{
@@ -99,6 +100,14 @@ pub fn call(abort: &AbortToken) -> DdlCall<'_> {
     budget: TimeoutBudget::empty(),
     abort,
   }
+}
+
+/// Binds one request to the PD handle that pins history for it.
+pub fn pd_req<'a, 'c, R>(
+  pd: &'a RecordingPd<'c>,
+  req: R,
+) -> SafePointReq<'a, R, RecordingPd<'c>> {
+  SafePointReq { pd, req }
 }
 
 /// Owner nonce of the default leak-free test GC lease.

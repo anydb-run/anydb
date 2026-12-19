@@ -15,7 +15,8 @@ use hio::MockRuntime;
 use hio_sync::AbortToken;
 
 use super::common::{
-  TestResult, abort_token, backend, begin, call, row_n, seed_parent, table_meta,
+  RecordingPd, TestResult, abort_token, backend, begin, call, pd_req, row_n, seed_parent,
+  table_meta,
 };
 
 /// Host that records every page it accepts without writing index rows.
@@ -102,6 +103,7 @@ fn a_short_tail_page_still_persists_its_cursor() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
+    let pd = RecordingPd::new(&cluster);
     let (meta, key_li) = seed_gin_table(&cluster).await?;
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
@@ -117,7 +119,7 @@ fn a_short_tail_page_still_persists_its_cursor() -> TestResult {
         ColId::new(1),
         // Two rows fill the first page; the third row is a short tail page.
         2,
-        gin_build(&mut host, &abort),
+        pd_req(&pd, gin_build(&mut host, &abort)),
       )
       .await?;
     let history = executor
@@ -145,6 +147,7 @@ fn a_crash_after_committed_pages_resumes_from_the_durable_cursor() -> TestResult
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
+    let pd = RecordingPd::new(&cluster);
     let (meta, key_li) = seed_gin_table(&cluster).await?;
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
@@ -160,7 +163,7 @@ fn a_crash_after_committed_pages_resumes_from_the_durable_cursor() -> TestResult
         gin_index(),
         ColId::new(1),
         2,
-        gin_build(&mut host, &abort),
+        pd_req(&pd, gin_build(&mut host, &abort)),
       )
       .await
       .err()

@@ -24,8 +24,8 @@ use hio::MockRuntime;
 use hio_sync::AbortToken;
 
 use super::common::{
-  DB_ID, SCHEMA_ID, TestResult, abort_token, backend, begin, call, row_a, row_n, seed_parent,
-  table_meta,
+  DB_ID, SCHEMA_ID, RecordingPd, TestResult, abort_token, backend, begin, call, pd_req, row_a,
+  row_n, seed_parent, table_meta,
 };
 
 /// Test-only GIN host that accumulates one build in the caller's transaction.
@@ -98,6 +98,7 @@ fn index_definition_mismatch_rejects_a_different_family() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
+    let pd = RecordingPd::new(&cluster);
     seed_parent(&cluster, 1).await?;
     let index_id = IndexId::new(31);
     let mut existing = IndexMeta::new(
@@ -120,7 +121,7 @@ fn index_definition_mismatch_rejects_a_different_family() -> TestResult {
     )
     .with_kind(IndexKind::Hnsw { raw: Vec::new() });
     let err = executor
-      .create_index(&meta, requested, ColId::new(1), 8, call(&abort))
+      .create_index(&meta, requested, ColId::new(1), 8, pd_req(&pd, call(&abort)))
       .await
       .expect_err("a family change must not resume the B-tree build");
     assert!(matches!(err, DdlError::InvalidTable(_)));
@@ -133,6 +134,7 @@ fn hnsw_build_writes_vector_rows_and_no_btree_keys() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
+    let pd = RecordingPd::new(&cluster);
     seed_parent(&cluster, 1).await?;
     let mut meta = table_meta(1, 32, 32768, None);
     meta
@@ -164,7 +166,7 @@ fn hnsw_build_writes_vector_rows_and_no_btree_keys() -> TestResult {
     )
     .with_kind(IndexKind::Hnsw { raw: Vec::new() });
     let report = executor
-      .create_index(&meta, index, ColId::new(1), 8, call(&abort))
+      .create_index(&meta, index, ColId::new(1), 8, pd_req(&pd, call(&abort)))
       .await?;
     assert_eq!(report.backfilled_n, 2);
     assert_eq!(
@@ -230,6 +232,7 @@ fn hnsw_build_skips_null_vectors() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
+    let pd = RecordingPd::new(&cluster);
     seed_parent(&cluster, 1).await?;
     let mut meta = table_meta(1, 34, 34816, None);
     meta
@@ -268,7 +271,7 @@ fn hnsw_build_skips_null_vectors() -> TestResult {
     )
     .with_kind(IndexKind::Hnsw { raw: Vec::new() });
     let report = executor
-      .create_index(&meta, index, ColId::new(1), 8, call(&abort))
+      .create_index(&meta, index, ColId::new(1), 8, pd_req(&pd, call(&abort)))
       .await?;
     assert_eq!(
       report.backfilled_n, 3,
@@ -305,6 +308,7 @@ fn gin_build_without_a_host_is_rejected_without_btree_keys() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
+    let pd = RecordingPd::new(&cluster);
     seed_parent(&cluster, 1).await?;
     let meta = table_meta(1, 33, 33792, None);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
@@ -324,7 +328,7 @@ fn gin_build_without_a_host_is_rejected_without_btree_keys() -> TestResult {
     )
     .with_kind(IndexKind::Gin { raw: Vec::new() });
     let err = executor
-      .create_index(&meta, index.clone(), ColId::new(1), 8, call(&abort))
+      .create_index(&meta, index.clone(), ColId::new(1), 8, pd_req(&pd, call(&abort)))
       .await
       .expect_err("GIN needs a text-search host");
     assert!(matches!(err, DdlError::Unsupported(_)));
@@ -348,6 +352,7 @@ fn gin_build_with_sharded_host_indexes_rows() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
+    let pd = RecordingPd::new(&cluster);
     seed_parent(&cluster, 1).await?;
     let meta = table_meta(1, 35, 35840, None);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
@@ -391,10 +396,13 @@ fn gin_build_with_sharded_host_indexes_rows() -> TestResult {
         index,
         ColId::new(1),
         8,
-        IndexBuildReq {
-          call: call(&abort),
-          gin: &mut host,
-        },
+        pd_req(
+          &pd,
+          IndexBuildReq {
+            call: call(&abort),
+            gin: &mut host,
+          },
+        ),
       )
       .await?;
     assert_eq!(report.backfilled_n, 2);
@@ -438,6 +446,7 @@ fn a_timed_out_build_still_rolls_back_on_a_fresh_cleanup_budget() -> TestResult 
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
+    let pd = RecordingPd::new(&cluster);
     seed_parent(&cluster, 1).await?;
     let meta = table_meta(1, 36, 36_864, None);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
@@ -462,13 +471,16 @@ fn a_timed_out_build_still_rolls_back_on_a_fresh_cleanup_budget() -> TestResult 
         index,
         ColId::new(1),
         8,
-        IndexBuildReq {
-          call: DdlCall {
-            budget,
-            abort: &abort,
+        pd_req(
+          &pd,
+          IndexBuildReq {
+            call: DdlCall {
+              budget,
+              abort: &abort,
+            },
+            gin: &mut SlowFailGin,
           },
-          gin: &mut SlowFailGin,
-        },
+        ),
       )
       .await
       .err()

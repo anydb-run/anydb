@@ -8,11 +8,13 @@
 
 use anydb_base::TimeoutBudget;
 use anydb_catalog::IndexKind;
-use anydb_kv::KvClient;
+use anydb_kv::{GcPd, KvClient};
 use hio_sync::AbortToken;
 
 use super::{
-  DdlCall, DdlExecutor, IndexBuildReq, NoGinHost, handle_col, index::ResumeIndexCall, load_table,
+  DdlCall, DdlExecutor, IndexBuildReq, NoGinHost, handle_col,
+  index::{ResumeIndexCall, cleanup_budget},
+  load_table,
 };
 use crate::{
   error::{Error, Result},
@@ -32,8 +34,9 @@ impl<B: KvClient> DdlExecutor<B> {
   /// The caller owns the scheduling cadence and the shutdown token. A job whose
   /// table is busy or whose row was claimed elsewhere is skipped, so a busy
   /// table never hides another table behind it.
-  pub async fn recover_index_jobs(
+  pub async fn recover_index_jobs<P: GcPd>(
     &self,
+    pd: &P,
     budget: TimeoutBudget,
     abort: &AbortToken,
     max_jobs: usize,
@@ -77,7 +80,7 @@ impl<B: KvClient> DdlExecutor<B> {
           let Some(held) = lease.as_ref() else {
             break;
           };
-          match self.recover_one(job, held, budget, abort).await {
+          match self.recover_one(job, held, pd, abort).await {
             Ok(true) => started = started.saturating_add(1),
             Ok(false) => {}
             Err(Error::LeaseLost) => {}
@@ -92,7 +95,7 @@ impl<B: KvClient> DdlExecutor<B> {
         }
       }
       if let Some(lease) = lease.as_ref()
-        && let Err(err) = self.queue.release(lease, budget).await
+        && let Err(err) = self.queue.release(lease, cleanup_budget()).await
       {
         log::warn!("DDL recovery lease release on shard {shard} failed: {err}");
       }
@@ -103,13 +106,16 @@ impl<B: KvClient> DdlExecutor<B> {
   /// Claims and resumes one active job.
   ///
   /// Returns whether this worker actually started the build.
-  async fn recover_one(
+  async fn recover_one<P: GcPd>(
     &self,
     job: &DdlJob,
     lease: &ShardLease<'_, B>,
-    budget: TimeoutBudget,
+    pd: &P,
     abort: &AbortToken,
   ) -> Result<bool> {
+    // Queue paging has a scan deadline, but one resumed job is bounded only by
+    // shutdown cancellation, lease renewal and each RPC's own timeout.
+    let budget = TimeoutBudget::empty();
     let Some(mut job) = self.queue.claim(job, lease, budget).await? else {
       return Ok(false);
     };
@@ -136,7 +142,7 @@ impl<B: KvClient> DdlExecutor<B> {
     }
     let call = DdlCall { budget, abort };
     match self
-      .resume_index_inner::<NoGinHost, super::safepoint::NoPd>(
+      .resume_index_inner::<NoGinHost, P>(
         ResumeIndexCall {
           meta: &meta,
           job: &mut job,
@@ -144,7 +150,7 @@ impl<B: KvClient> DdlExecutor<B> {
           batch: RECOVERY_BATCH,
           preserve_on_abort: true,
         },
-        None,
+        pd,
         IndexBuildReq {
           call,
           gin: &mut NoGinHost,

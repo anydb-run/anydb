@@ -308,7 +308,7 @@ fn gin_backfill_arms_and_releases_its_safe_point() -> TestResult {
     let abort = abort_token();
     let mut gin = CountingGin { applied: 0 };
     let report = executor
-      .create_index_with_gin_pd(
+      .create_index_with_gin(
         &meta,
         index,
         ColId::new(1),
@@ -363,7 +363,7 @@ fn hnsw_backfill_arms_and_releases_its_safe_point() -> TestResult {
     let pd = RecordingPd::new(&cluster);
     let abort = abort_token();
     let report = executor
-      .create_index_hnsw_pd(
+      .create_index_hnsw(
         &meta,
         index,
         ColId::new(1),

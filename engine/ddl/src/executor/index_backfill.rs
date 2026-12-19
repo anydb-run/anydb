@@ -3,7 +3,6 @@
 
 use core::{
   future::{Future, poll_fn},
-  mem::take,
   pin::Pin,
   task::Poll,
 };
@@ -36,8 +35,8 @@ use crate::{
 const IMPORT_ENTRY_CNT: usize = 4_096;
 /// Maximum key and value bytes committed by one bulk import chunk.
 const IMPORT_BYTE_CNT: usize = 4 * 1024 * 1024;
-/// Unit retries after a retryable write conflict once the scan batch is one.
-const UNIT_RETRY_MAX: u8 = 4;
+/// Retries of one conflicting import chunk after switching to reconciliation.
+const CHUNK_RETRY_MAX: u8 = 8;
 /// Rows decoded between cooperative cancellation checks.
 const ABORT_CHECK_STRIDE: usize = 64;
 
@@ -75,6 +74,12 @@ struct ImportMode {
   reconcile: bool,
 }
 
+/// Mutable progress of one import pass: the conflict mode and PD barrier.
+struct ImportState<'a, 'b, P: GcPd> {
+  mode: ImportMode,
+  barrier: Option<&'a mut BackfillBarrier<'b, P>>,
+}
+
 /// Entries and progress of one scanned main-table page.
 #[derive(Default)]
 struct PageResult {
@@ -92,7 +97,7 @@ struct RangeState {
 }
 
 /// Inputs of one concurrent scan group.
-struct GroupReq<'a, 'b, 'c, B: KvClient> {
+struct GroupReq<'a, 'b, 'c, 'd, B: KvClient, P: GcPd> {
   ctx: &'a BackfillCtx<'b>,
   range_li: &'a [BackfillRange],
   ts: u64,
@@ -102,6 +107,7 @@ struct GroupReq<'a, 'b, 'c, B: KvClient> {
   lease: &'a TableLease<'c, B>,
   lease_cadence: &'a mut CheckpointCadence,
   sorter: &'a mut BackfillSorter,
+  barrier: Option<&'a mut BackfillBarrier<'d, P>>,
 }
 
 /// Rows scanned by one completed group.
@@ -156,80 +162,61 @@ impl<B: KvClient> DdlExecutor<B> {
     let result = async {
       let mut scanned = 0_usize;
       for group in task_li.chunks(concurrency) {
-        let mut attempt_batch = batch;
-        let mut unit_retry = 0_u8;
-        let mut reconcile = false;
-        loop {
-          if abort.is_aborted() {
-            return Err(Error::Timeout(TimeoutKind::Statement));
-          }
-          if let Some(kind) = budget.expired_kind(Instant::now()) {
-            return Err(Error::Timeout(kind));
-          }
-          if let Some(barrier) = barrier.as_mut() {
-            barrier.renew_if_due().await?;
-          }
-          let mut sorter = BackfillSorter::new(sort_byte);
-          let group_scan = self
-            .scan_group(GroupReq {
-              ctx: &ctx,
-              range_li: group,
-              ts: read_ts,
-              batch: attempt_batch,
-              budget,
-              abort,
-              lease,
-              lease_cadence: &mut lease_cadence,
-              sorter: &mut sorter,
-            })
-            .await?;
-          let stream = sorter
-            .finish()
-            .map_err(|err| map_sort_error(err, ctx.index))?;
-          match self
-            .import_entries(
-              &ctx,
-              stream,
-              DdlCall { budget, abort },
-              lease,
-              ImportMode {
+        if abort.is_aborted() {
+          return Err(Error::Timeout(TimeoutKind::Statement));
+        }
+        if let Some(kind) = budget.expired_kind(Instant::now()) {
+          return Err(Error::Timeout(kind));
+        }
+        if let Some(barrier) = barrier.as_mut() {
+          barrier.renew_if_due().await?;
+        }
+        let mut sorter = BackfillSorter::new(sort_byte);
+        let group_scan = self
+          .scan_group(GroupReq {
+            ctx: &ctx,
+            range_li: group,
+            ts: read_ts,
+            batch,
+            budget,
+            abort,
+            lease,
+            lease_cadence: &mut lease_cadence,
+            sorter: &mut sorter,
+            barrier: barrier.as_mut(),
+          })
+          .await?;
+        let stream = sorter
+          .finish()
+          .map_err(|err| map_sort_error(err, ctx.index))?;
+        self
+          .import_entries(
+            &ctx,
+            stream,
+            DdlCall { budget, abort },
+            lease,
+            ImportState {
+              mode: ImportMode {
                 ts: read_ts,
-                reconcile,
+                reconcile: false,
               },
-            )
-            .await
-          {
-            Ok(()) => {
-              scanned = scanned.saturating_add(group_scan.scanned);
-              applied_n = applied_n.saturating_add(group_scan.scanned as u64);
-              if let Some(last_key) = group_scan.max_key {
-                job.set_checkpoint(&JobCheckpoint {
-                  object_id: ctx.index.index_id.get(),
-                  cursor: next_key(&last_key),
-                  applied_n,
-                  index: index_def.clone(),
-                })?;
-                dirty = true;
-                if checkpoint_cadence.due() {
-                  self.queue.checkpoint(job, lease, budget).await?;
-                  dirty = false;
-                }
-              }
-              break;
-            }
-            Err(err) if is_retryable_write(&err) => {
-              lease.validate(budget).await?;
-              if attempt_batch > 1 {
-                attempt_batch /= 2;
-              } else if unit_retry < UNIT_RETRY_MAX {
-                unit_retry = unit_retry.saturating_add(1);
-                reconcile = true;
-              } else {
-                return Err(err);
-              }
-              maybe_yield().await;
-            }
-            Err(err) => return Err(err),
+              barrier: barrier.as_mut(),
+            },
+          )
+          .await?;
+        scanned = scanned.saturating_add(group_scan.scanned);
+        applied_n = applied_n.saturating_add(group_scan.scanned as u64);
+        if let Some(last_key) = group_scan.max_key {
+          job.set_checkpoint(&JobCheckpoint {
+            object_id: ctx.index.index_id.get(),
+            cursor: next_key(&last_key),
+            applied_n,
+            index: index_def.clone(),
+          })?;
+          dirty = true;
+          if checkpoint_cadence.due() {
+            self.queue.checkpoint(job, lease, budget).await?;
+            dirty = false;
           }
         }
       }
@@ -261,7 +248,10 @@ impl<B: KvClient> DdlExecutor<B> {
   }
 
   /// Scans one group of region ranges concurrently into `sorter`.
-  async fn scan_group(&self, req: GroupReq<'_, '_, '_, B>) -> Result<GroupScan> {
+  async fn scan_group<P: GcPd>(
+    &self,
+    req: GroupReq<'_, '_, '_, '_, B, P>,
+  ) -> Result<GroupScan> {
     let GroupReq {
       ctx,
       range_li,
@@ -272,6 +262,7 @@ impl<B: KvClient> DdlExecutor<B> {
       lease,
       lease_cadence,
       sorter,
+      mut barrier,
     } = req;
     let mut state_li: Vec<RangeState> = range_li
       .iter()
@@ -289,6 +280,9 @@ impl<B: KvClient> DdlExecutor<B> {
       }
       if let Some(kind) = budget.expired_kind(Instant::now()) {
         return Err(Error::Timeout(kind));
+      }
+      if let Some(barrier) = barrier.as_mut() {
+        barrier.renew_if_due().await?;
       }
       if lease_cadence.due() {
         lease.renew(budget).await?;
@@ -371,13 +365,13 @@ impl<B: KvClient> DdlExecutor<B> {
   }
 
   /// Streams sorted entries into bounded bulk transactions.
-  async fn import_entries(
+  async fn import_entries<P: GcPd>(
     &self,
     ctx: &BackfillCtx<'_>,
     mut stream: SortedEntryStream,
     call: DdlCall<'_>,
     lease: &TableLease<'_, B>,
-    mode: ImportMode,
+    mut state: ImportState<'_, '_, P>,
   ) -> Result<()> {
     let DdlCall { budget, abort } = call;
     let mut chunk = Vec::new();
@@ -388,6 +382,9 @@ impl<B: KvClient> DdlExecutor<B> {
       }
       if let Some(kind) = budget.expired_kind(Instant::now()) {
         return Err(Error::Timeout(kind));
+      }
+      if let Some(barrier) = state.barrier.as_deref_mut() {
+        barrier.renew_if_due().await?;
       }
       let Some((key, value)) = stream
         .next_entry()
@@ -401,8 +398,9 @@ impl<B: KvClient> DdlExecutor<B> {
           || chunk_byte.saturating_add(entry_byte) >= IMPORT_BYTE_CNT)
       {
         self
-          .write_chunk(ctx, take(&mut chunk), call, lease, mode)
+          .write_chunk_with_retry(ctx, &chunk, call, lease, &mut state)
           .await?;
+        chunk.clear();
         chunk_byte = 0;
         maybe_yield().await;
       }
@@ -410,9 +408,51 @@ impl<B: KvClient> DdlExecutor<B> {
       chunk.push(KvMutation::put(key, value));
     }
     if !chunk.is_empty() {
-      self.write_chunk(ctx, chunk, call, lease, mode).await?;
+      self
+        .write_chunk_with_retry(ctx, &chunk, call, lease, &mut state)
+        .await?;
     }
     Ok(())
+  }
+
+  /// Commits one chunk, retrying only that chunk with reconciliation when a
+  /// concurrent writer caused a retryable conflict.
+  async fn write_chunk_with_retry<P: GcPd>(
+    &self,
+    ctx: &BackfillCtx<'_>,
+    chunk: &[KvMutation],
+    call: DdlCall<'_>,
+    lease: &TableLease<'_, B>,
+    state: &mut ImportState<'_, '_, P>,
+  ) -> Result<()> {
+    let DdlCall { budget, abort } = call;
+    let mut retry = 0_u8;
+    loop {
+      if abort.is_aborted() {
+        return Err(Error::Timeout(TimeoutKind::Statement));
+      }
+      if let Some(kind) = budget.expired_kind(Instant::now()) {
+        return Err(Error::Timeout(kind));
+      }
+      if let Some(barrier) = state.barrier.as_deref_mut() {
+        barrier.renew_if_due().await?;
+      }
+      match self.write_chunk(ctx, chunk, call, lease, state.mode).await {
+        Ok(()) => return Ok(()),
+        Err(err) if is_retryable_write(&err) => {
+          lease.validate(budget).await?;
+          // Reconcile the same chunk at a fresh timestamp instead of rescanning
+          // the group and re-writing the chunks that already committed.
+          state.mode.reconcile = true;
+          if retry >= CHUNK_RETRY_MAX {
+            return Err(err);
+          }
+          retry = retry.saturating_add(1);
+          maybe_yield().await;
+        }
+        Err(err) => return Err(err),
+      }
+    }
   }
 
   /// Commits one sorted chunk, reconciling entries a concurrent writer already
@@ -420,7 +460,7 @@ impl<B: KvClient> DdlExecutor<B> {
   async fn write_chunk(
     &self,
     ctx: &BackfillCtx<'_>,
-    chunk: Vec<KvMutation>,
+    chunk: &[KvMutation],
     call: DdlCall<'_>,
     lease: &TableLease<'_, B>,
     mode: ImportMode,
@@ -438,20 +478,30 @@ impl<B: KvClient> DdlExecutor<B> {
     } else {
       mode.ts
     };
-    let write_li = if mode.reconcile {
+    if mode.reconcile {
       let kept = self.reconcile_chunk(ctx, write_ts, chunk, budget).await?;
       if kept.is_empty() {
         return Ok(());
       }
-      kept
+      self.commit_chunk(ctx, write_ts, &kept, budget).await
     } else {
-      chunk
-    };
-    match write_reorg_batch(self.backend(), write_ts, &write_li, ctx.spec, budget).await {
+      self.commit_chunk(ctx, write_ts, chunk, budget).await
+    }
+  }
+
+  /// Writes one validated chunk and masks already-identical strict unique puts.
+  async fn commit_chunk(
+    &self,
+    ctx: &BackfillCtx<'_>,
+    write_ts: u64,
+    chunk: &[KvMutation],
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    match write_reorg_batch(self.backend(), write_ts, chunk, ctx.spec, budget).await {
       Ok(_) => Ok(()),
       Err(err) if is_already_exist(&err) => {
         let keep_li = self
-          .filter_existing_unique(ctx, write_ts, write_li, budget)
+          .filter_existing_unique(ctx, write_ts, chunk, budget)
           .await?;
         if keep_li.is_empty() {
           return Ok(());
@@ -474,14 +524,14 @@ impl<B: KvClient> DdlExecutor<B> {
     &self,
     ctx: &BackfillCtx<'_>,
     ts: u64,
-    chunk: Vec<KvMutation>,
+    chunk: &[KvMutation],
     budget: TimeoutBudget,
   ) -> Result<Vec<KvMutation>> {
     if chunk.is_empty() {
-      return Ok(chunk);
+      return Ok(Vec::new());
     }
     let mut handle_li = Vec::with_capacity(chunk.len());
-    for mutation in &chunk {
+    for mutation in chunk {
       let Some(value) = mutation.value.as_deref() else {
         return Err(Error::InvalidTable(
           "backfill produced a delete mutation for a put-only path",
@@ -509,7 +559,7 @@ impl<B: KvClient> DdlExecutor<B> {
       })
       .await?;
     let mut keep_li = Vec::with_capacity(chunk.len());
-    for ((mutation, handle), raw) in chunk.into_iter().zip(handle_li).zip(raw_li) {
+    for ((mutation, handle), raw) in chunk.iter().zip(handle_li).zip(raw_li) {
       let Some(raw) = raw else {
         continue;
       };
@@ -520,7 +570,7 @@ impl<B: KvClient> DdlExecutor<B> {
       };
       if mutation.key == current.key && mutation.value.as_deref() == Some(current.value.as_slice())
       {
-        keep_li.push(mutation);
+        keep_li.push(mutation.clone());
       }
     }
     Ok(keep_li)
@@ -531,11 +581,11 @@ impl<B: KvClient> DdlExecutor<B> {
     &self,
     ctx: &BackfillCtx<'_>,
     ts: u64,
-    chunk: Vec<KvMutation>,
+    chunk: &[KvMutation],
     budget: TimeoutBudget,
   ) -> Result<Vec<KvMutation>> {
     let mut key_li = Vec::new();
-    for mutation in &chunk {
+    for mutation in chunk {
       if let Some(value) = mutation.value.as_deref()
         && ctx.spec.unique
         && ctx.spec.value_is_strict_unique(value)?
@@ -568,10 +618,10 @@ impl<B: KvClient> DdlExecutor<B> {
         match existing_iter.next().flatten() {
           Some(previous) if Some(previous.as_slice()) == mutation.value.as_deref() => {}
           Some(_) => return Err(Error::UniqueViolation(ctx.index.index_id.get())),
-          None => keep_li.push(mutation),
+          None => keep_li.push(mutation.clone()),
         }
       } else {
-        keep_li.push(mutation);
+        keep_li.push(mutation.clone());
       }
     }
     Ok(keep_li)
@@ -708,6 +758,8 @@ fn map_sort_error(err: SortError, index: &IndexMeta) -> Error {
 
 #[cfg(test)]
 mod test {
+  use std::{error::Error as StdError, result::Result as StdResult};
+
   use anydb_base::{
     ColId, DatabaseId, IndexId, OrgId, RoleId, SchemaId, TableId, TierPolicy, TimeoutBudget,
   };
@@ -720,7 +772,7 @@ mod test {
 
   #[test]
   fn corrupt_unique_value_propagates_from_filter_existing_unique()
-  -> std::result::Result<(), Box<dyn std::error::Error>> {
+  -> StdResult<(), Box<dyn StdError>> {
     let rt = hio::MockRuntime::new()?;
     rt.block_on(async {
       let cluster = MockCluster::new();
@@ -779,7 +831,7 @@ mod test {
         .filter_existing_unique(
           &ctx,
           1,
-          vec![KvMutation::put(vec![b'k'], vec![0x02])],
+          &[KvMutation::put(vec![b'k'], vec![0x02])],
           TimeoutBudget::empty(),
         )
         .await
@@ -788,7 +840,7 @@ mod test {
         err,
         Error::Index(index_err) if matches!(*index_err, IndexError::CorruptEntry(_))
       ));
-      Ok::<(), Box<dyn std::error::Error>>(())
+      Ok::<(), Box<dyn StdError>>(())
     })?;
     Ok(())
   }

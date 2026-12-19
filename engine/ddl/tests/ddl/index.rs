@@ -13,8 +13,8 @@ use anydb_store::{TableStore, index_scope_range};
 use hio::MockRuntime;
 
 use super::common::{
-  DB_ID, SCHEMA_ID, TestResult, abort_token, arm_gc_lease, backend, begin, call, drain_run, row_a,
-  row_n, seed_parent, table_meta,
+  DB_ID, SCHEMA_ID, RecordingPd, TestResult, abort_token, arm_gc_lease, backend, begin, call,
+  drain_run, pd_req, row_a, row_n, seed_parent, table_meta,
 };
 
 /// Writes the index entries of the given handles, simulating a partial build.
@@ -49,6 +49,7 @@ fn online_create_index_runs_four_phases_and_backfills() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
+    let pd = RecordingPd::new(&cluster);
     seed_parent(&cluster, 1).await?;
     let meta = table_meta(1, 4, 1024, None);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
@@ -70,7 +71,7 @@ fn online_create_index_runs_four_phases_and_backfills() -> TestResult {
       vec![ColId::new(2)],
     );
     let report = executor
-      .create_index(&meta, index, ColId::new(1), 2, call(&abort))
+      .create_index(&meta, index, ColId::new(1), 2, pd_req(&pd, call(&abort)))
       .await?;
     assert_eq!(report.backfilled_n, 5);
     assert_eq!(
@@ -126,6 +127,7 @@ fn create_index_resumes_from_a_write_reorg_descriptor() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
+    let pd = RecordingPd::new(&cluster);
     seed_parent(&cluster, 1).await?;
     let index_id = IndexId::new(12);
     let mut index = IndexMeta::new(
@@ -149,7 +151,7 @@ fn create_index_resumes_from_a_write_reorg_descriptor() -> TestResult {
     let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
     executor.create_table(&meta, TimeoutBudget::empty()).await?;
     let report = executor
-      .create_index(&meta, index, ColId::new(1), 8, call(&abort))
+      .create_index(&meta, index, ColId::new(1), 8, pd_req(&pd, call(&abort)))
       .await?;
     assert_eq!(report.backfilled_n, 3);
     assert_eq!(
@@ -180,6 +182,7 @@ fn resume_index_continues_from_the_persisted_checkpoint() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
+    let pd = RecordingPd::new(&cluster);
     seed_parent(&cluster, 1).await?;
     let index_id = IndexId::new(13);
     let mut index = IndexMeta::new(
@@ -227,7 +230,7 @@ fn resume_index_continues_from_the_persisted_checkpoint() -> TestResult {
       .await?
       .ok_or("missing job")?;
     let report = executor
-      .resume_index(&meta, &mut claimed, ColId::new(1), 8, call(&abort))
+      .resume_index(&meta, &mut claimed, ColId::new(1), 8, pd_req(&pd, call(&abort)))
       .await?;
     // Only handles 3..=5 remain after the persisted cursor.
     assert_eq!(report.backfilled_n, 3);
@@ -326,6 +329,7 @@ fn drop_index_reverses_the_five_states_and_queues_its_range() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
+    let pd = RecordingPd::new(&cluster);
     seed_parent(&cluster, 1).await?;
     let meta = table_meta(1, 7, 1792, None);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
@@ -345,7 +349,7 @@ fn drop_index_reverses_the_five_states_and_queues_its_range() -> TestResult {
       vec![ColId::new(2)],
     );
     let created = executor
-      .create_index(&meta, index, ColId::new(1), 8, call(&abort))
+      .create_index(&meta, index, ColId::new(1), 8, pd_req(&pd, call(&abort)))
       .await?;
     let report = executor
       .drop_index(&created.meta, index_id, call(&abort))
@@ -447,6 +451,7 @@ fn rollback_index_reverses_monotonically_and_queues_only_the_final_range() -> Te
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
+    let pd = RecordingPd::new(&cluster);
     seed_parent(&cluster, 1).await?;
     let meta = table_meta(1, 8, 2048, None);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
@@ -467,7 +472,7 @@ fn rollback_index_reverses_monotonically_and_queues_only_the_final_range() -> Te
     );
     index.unique = true;
     let err = executor
-      .create_index(&meta, index, ColId::new(1), 8, call(&abort))
+      .create_index(&meta, index, ColId::new(1), 8, pd_req(&pd, call(&abort)))
       .await
       .err()
       .ok_or("duplicate unique build accepted")?;
@@ -694,6 +699,7 @@ fn tail_backfill_page_advances_the_durable_cursor() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
+    let pd = RecordingPd::new(&cluster);
     seed_parent(&cluster, 1).await?;
     let meta = table_meta(1, 50, 51_200, None);
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
@@ -712,7 +718,7 @@ fn tail_backfill_page_advances_the_durable_cursor() -> TestResult {
     let abort = abort_token();
     // One row is a short first page, which is also the tail page.
     let report = executor
-      .create_index(&meta, index, ColId::new(1), 8, call(&abort))
+      .create_index(&meta, index, ColId::new(1), 8, pd_req(&pd, call(&abort)))
       .await?;
     let job = executor
       .queue()

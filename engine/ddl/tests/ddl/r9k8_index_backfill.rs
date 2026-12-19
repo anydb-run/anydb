@@ -323,7 +323,7 @@ fn r9k8_btree_backfill_merges_concurrent_update_and_delete() -> TestResult {
     let pd = RecordingPd::new(&cluster);
     let abort = abort_token();
     let report = executor
-      .create_index_pd(
+      .create_index(
         &meta,
         index.clone(),
         ColId::new(1),
@@ -438,7 +438,7 @@ fn r9k8_gin_backfill_drops_concurrently_updated_and_deleted_rows() -> TestResult
       handle_li: Rc::clone(&handle_li),
     };
     let report = executor
-      .create_index_with_gin_pd(
+      .create_index_with_gin(
         &meta,
         index,
         ColId::new(1),
@@ -509,7 +509,7 @@ fn r9k8_hnsw_backfill_drops_concurrently_updated_and_deleted_rows() -> TestResul
     let pd = RecordingPd::new(&cluster);
     let abort = abort_token();
     let report = executor
-      .create_index_hnsw_pd(
+      .create_index_hnsw(
         &meta,
         index,
         ColId::new(1),
