@@ -7,7 +7,7 @@ use anydb_base::{
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_store::{Error, decode_row, encode_row};
-use anydb_tuple::{Error as TupleError, RowColumn, RowV2, encode_row as encode_row_v2};
+use anydb_tuple::{Error as TupleError, RowFieldLen, RowV2, encode_row_layout};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -40,7 +40,9 @@ fn table_meta() -> TableMeta {
 }
 
 fn row_with_payload(payload: &[u8]) -> Result<Vec<u8>, Box<dyn error::Error>> {
-  Ok(encode_row_v2(&[RowColumn::new(1, Some(payload))])?)
+  let mut raw = payload.to_vec();
+  encode_row_layout(&[RowFieldLen::new(1, Some(payload.len()))], &mut raw)?;
+  Ok(raw)
 }
 
 #[test]

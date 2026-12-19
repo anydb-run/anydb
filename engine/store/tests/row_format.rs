@@ -8,7 +8,7 @@ use anydb_base::{
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta, obj_key};
 use anydb_store::{decode_row, encode_row, encode_row_checked};
 use anydb_tuple::{
-  Error as TupleError, RowChecksumSpec, RowColumn, RowV2, encode_row as encode_row_v2,
+  Error as TupleError, RowChecksumSpec, RowColumn, RowFieldLen, RowV2, encode_row_layout,
   encode_row_with_checksum_stream,
 };
 use crc32fast::Hasher;
@@ -194,7 +194,8 @@ fn row_v2_decode_reads_the_tagless_layout() -> TestResult {
 fn float_v2_payload_requires_eight_byte_width() -> TestResult {
   let mut meta = table_meta(None);
   meta.column_li = vec![ColumnMeta::new(ColId::new(1), "score", SqlType::Float8)];
-  let raw = encode_row_v2(&[RowColumn::new(1, Some(&[0_u8; 9]))])?;
+  let mut raw = vec![0_u8; 9];
+  encode_row_layout(&[RowFieldLen::new(1, Some(raw.len()))], &mut raw)?;
   assert!(decode_row(&raw, &[ColId::new(1)], &meta).is_err());
   Ok(())
 }

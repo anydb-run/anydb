@@ -18,17 +18,25 @@ The local execution engine, TiKV row storage, and Coprocessor DAG all share this
 ## Usage
 
 ```rust
-use anydb_tuple::{KeyDatum, RowColumn, RowV2, VectorFloat32Ref, encode_key, encode_row};
+use anydb_tuple::{
+  KeyDatum, RowFieldLen, RowV2, VectorFloat32Ref, encode_key, encode_row_layout,
+};
 
 fn main() -> Result<(), anydb_tuple::Error> {
   // Row values use compact v2 payloads; NULL columns record only the column ID.
   let id = 7_i64.to_le_bytes();
   let text = b"hello";
-  let row = encode_row(&[
-    RowColumn::new(1, Some(&id)),
-    RowColumn::new(2, Some(text)),
-    RowColumn::new(3, None),
-  ])?;
+  let mut row = Vec::new();
+  row.extend_from_slice(&id);
+  row.extend_from_slice(text);
+  encode_row_layout(
+    &[
+      RowFieldLen::new(1, Some(id.len())),
+      RowFieldLen::new(2, Some(text.len())),
+      RowFieldLen::new(3, None),
+    ],
+    &mut row,
+  )?;
   let parsed = RowV2::parse(&row)?;
   assert_eq!(parsed.get(2)?, Some(text.as_slice()));
   assert_eq!(parsed.get(3)?, None);
@@ -53,7 +61,7 @@ fn main() -> Result<(), anydb_tuple::Error> {
 ### Row Format v2
 
 - `RowColumn`: a column's ID and compact payload; `None` denotes NULL.
-- `encode_row`: small rows use `u8`/`u16_le`; when a column ID exceeds 255 or a payload exceeds 65535 bytes, it automatically switches to large-row `u32_le`.
+- `encode_row_layout`: prepends the row v2 layout to a payload; small rows use `u8`/`u16_le` and a column ID above 255 or payload above 65535 bytes switches to large-row `u32_le`.
 - `encode_row_with_checksum_stream`: writes normalized column values in ascending column-ID order into a streaming CRC32, appends a 5-byte or 9-byte trailer, and allocates no intermediate buffer throughout.
 - `RowV2`: after parsing, performs binary search by column ID; `get` and `is_null` do not deserialize other columns. `verify_checksum_stream` recomputes the checksum in a streaming fashion and compares it against the trailer.
 

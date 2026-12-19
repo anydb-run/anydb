@@ -29,7 +29,7 @@ pub use scope::{
   SSI_PREFIX_SEP, decode_epoch, index_scope_range, row_prefix, row_scope_range, ssi_range_bounds,
   ssi_scope_prefix, ssi_scope_range, ssi_table_range, ssi_write_key,
 };
-pub use store::{TableStore, unique_value_is_strict};
+pub use store::TableStore;
 pub use txn::{
   SqlTxn,
   types::{

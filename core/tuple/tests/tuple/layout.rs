@@ -1,8 +1,6 @@
 //! Single-buffer row layout encoding against the value-slice encoder.
 
-use anydb_tuple::{
-  Error, RowColumn, RowFieldLen, RowV2, encode_row, encode_row_into, encode_row_layout,
-};
+use anydb_tuple::{Error, RowColumn, RowFieldLen, RowV2, encode_row_layout};
 
 use super::TestResult;
 
@@ -22,7 +20,7 @@ fn layout(col_li: &[RowColumn<'_>]) -> TestResult<Vec<u8>> {
 }
 
 #[test]
-fn layout_matches_value_encoder_with_nulls() -> TestResult {
+fn layout_encodes_nulls_between_values() -> TestResult {
   let first = [7_u8];
   let second = b"payload";
   let col_li = [
@@ -30,11 +28,11 @@ fn layout_matches_value_encoder_with_nulls() -> TestResult {
     RowColumn::new(2, None),
     RowColumn::new(3, Some(second)),
   ];
-  let mut expected = Vec::new();
-  encode_row_into(&col_li, &mut expected)?;
   let encoded = layout(&col_li)?;
-  assert_eq!(encoded, expected);
-  assert_eq!(encoded, encode_row(&col_li)?);
+  let row = RowV2::parse(&encoded)?;
+  assert_eq!(row.get(1)?, Some(first.as_slice()));
+  assert!(row.is_null(2));
+  assert_eq!(row.get(3)?, Some(second.as_slice()));
   Ok(())
 }
 

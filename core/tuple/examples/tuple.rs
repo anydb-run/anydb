@@ -1,15 +1,23 @@
 //! Encode and read a row, then compare two vectors.
 
-use anydb_tuple::{KeyDatum, RowColumn, RowV2, VectorFloat32Ref, encode_key, encode_row};
+use anydb_tuple::{
+  KeyDatum, RowFieldLen, RowV2, VectorFloat32Ref, encode_key, encode_row_layout,
+};
 
 fn main() -> Result<(), anydb_tuple::Error> {
   let id = 7_i64.to_le_bytes();
   let text = b"hello";
-  let row = encode_row(&[
-    RowColumn::new(1, Some(&id)),
-    RowColumn::new(2, Some(text)),
-    RowColumn::new(3, None),
-  ])?;
+  let mut row = Vec::new();
+  row.extend_from_slice(&id);
+  row.extend_from_slice(text);
+  encode_row_layout(
+    &[
+      RowFieldLen::new(1, Some(id.len())),
+      RowFieldLen::new(2, Some(text.len())),
+      RowFieldLen::new(3, None),
+    ],
+    &mut row,
+  )?;
   let parsed = RowV2::parse(&row)?;
   assert_eq!(parsed.get(2)?, Some(text.as_slice()));
   assert_eq!(parsed.get(3)?, None);

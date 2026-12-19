@@ -14,7 +14,7 @@ mod encode;
 
 pub use checksum::ChecksumSink;
 pub use encode::{
-  RowFieldLen, encode_row, encode_row_into, encode_row_layout, encode_row_with_checksum_stream,
+  RowFieldLen, encode_row_layout, encode_row_with_checksum_stream,
 };
 use zerocopy::{
   FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,

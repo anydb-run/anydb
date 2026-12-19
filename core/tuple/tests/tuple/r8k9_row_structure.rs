@@ -1,10 +1,10 @@
 //! Structural validation of row v2 identifiers and offsets.
 
 use anydb_tuple::{
-  Error, RowChecksumSpec, RowColumn, RowV2, encode_row, encode_row_with_checksum_stream,
+  Error, RowChecksumSpec, RowColumn, RowV2, encode_row_with_checksum_stream,
 };
 
-use super::TestResult;
+use super::{TestResult, encode_plain};
 
 fn swap(left: &mut [u8], right: &mut [u8]) {
   left.swap_with_slice(right);
@@ -20,7 +20,7 @@ fn checked_row(col_li: &[RowColumn<'_>], extra: Option<u32>) -> TestResult<Vec<u
 #[test]
 fn r8k9_rejects_disordered_duplicate_and_crossed_ids() -> TestResult {
   // Small plain row: header(6) | id 1 | id 2 | offsets(4) | values(2).
-  let encoded = encode_row(&[RowColumn::new(1, Some(&[1])), RowColumn::new(2, Some(&[2]))])?;
+  let encoded = encode_plain(&[RowColumn::new(1, Some(&[1])), RowColumn::new(2, Some(&[2]))])?;
   let mut unordered = encoded.clone();
   let (left, right) = unordered.split_at_mut(7);
   swap(&mut left[6..], &mut right[..1]);
@@ -37,7 +37,7 @@ fn r8k9_rejects_disordered_duplicate_and_crossed_ids() -> TestResult {
   ));
 
   // Small row with a null list: header(6) | value id 1 | null id 2 | offset | value.
-  let encoded = encode_row(&[RowColumn::new(1, Some(&[5])), RowColumn::new(2, None)])?;
+  let encoded = encode_plain(&[RowColumn::new(1, Some(&[5])), RowColumn::new(2, None)])?;
   let mut crossed = encoded;
   crossed[7] = 1;
   assert!(matches!(RowV2::parse(&crossed), Err(Error::ColumnOrder(1))));
@@ -67,7 +67,7 @@ fn r8k9_rejects_disordered_duplicate_and_crossed_ids() -> TestResult {
   ));
 
   // Big crossing list: header(6) | value id 300 | null id 301 | offset | value.
-  let encoded = encode_row(&[RowColumn::new(300, Some(&[7])), RowColumn::new(301, None)])?;
+  let encoded = encode_plain(&[RowColumn::new(300, Some(&[7])), RowColumn::new(301, None)])?;
   let mut crossed = encoded;
   crossed[10..14].copy_from_slice(&300_u32.to_le_bytes());
   assert!(matches!(
@@ -80,7 +80,7 @@ fn r8k9_rejects_disordered_duplicate_and_crossed_ids() -> TestResult {
 #[test]
 fn r8k9_rejects_regressing_offsets_and_bad_endpoints() -> TestResult {
   // Small plain row: header(6) | three ids | three u16 offsets | three values.
-  let encoded = encode_row(&[
+  let encoded = encode_plain(&[
     RowColumn::new(1, Some(&[1])),
     RowColumn::new(2, Some(&[2])),
     RowColumn::new(3, Some(&[3])),
@@ -130,7 +130,7 @@ fn r8k9_rejects_regressing_offsets_and_bad_endpoints() -> TestResult {
 
   // Big plain row regressing offset: header(6) | three u32 ids |
   // three u32 offsets | values.
-  let encoded = encode_row(&[
+  let encoded = encode_plain(&[
     RowColumn::new(300, Some(&[1])),
     RowColumn::new(301, Some(&[2])),
     RowColumn::new(302, Some(&[3])),
@@ -162,7 +162,7 @@ fn r8k9_rejects_zero_column_ids() {
 
 #[test]
 fn r8k9_accepts_empty_values_and_absent_columns() -> TestResult {
-  let encoded = encode_row(&[
+  let encoded = encode_plain(&[
     RowColumn::new(1, Some(&[])),
     RowColumn::new(2, Some(&[])),
     RowColumn::new(3, Some(&[7])),
@@ -177,7 +177,7 @@ fn r8k9_accepts_empty_values_and_absent_columns() -> TestResult {
   assert!(row.is_null(5));
 
   // Big row with equal consecutive offsets from empty values.
-  let encoded = encode_row(&[
+  let encoded = encode_plain(&[
     RowColumn::new(300, Some(&[])),
     RowColumn::new(301, Some(&[])),
     RowColumn::new(302, Some(&[9])),

@@ -18,8 +18,6 @@ use anydb_base::{ColId, KeyRange, OwnedDatum, PrefixRange, ScopeId, SqlType};
 use anydb_catalog::{FIRST_USER_PHYS_TABLE_ID, IndexMeta, IndexState, TableMeta};
 use anydb_index::{EXPR_MAGIC, Handle, IndexSpec, compile_expr, index_range};
 use smallvec::SmallVec;
-pub use write::unique_value_is_strict;
-
 use crate::{
   datum::{
     DecodedRowXmin, DecodedValueXmin, PreparedRow, RowDecodeCtx, decode_row_projected,

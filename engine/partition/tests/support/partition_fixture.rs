@@ -3,7 +3,7 @@
 use anydb_base::{ColId, TierPolicy};
 use anydb_partition::{
   BoundValue, PartBound, PartValue, Partition, PartitionMeta, PartitionScheme, PartitionStrategy,
-  Result, ScanRow, SchemeCfg, ValueKind,
+  Result, SchemeCfg, ValueKind,
 };
 
 use crate::support::MemHost;
@@ -89,12 +89,6 @@ pub fn hash_scheme(part_li: Vec<Partition>, modulus: u32) -> Result<PartitionSch
 /// Builds a hot-only tier policy.
 pub fn hot() -> TierPolicy {
   TierPolicy::HOT_ONLY
-}
-
-/// Inserts scan rows for one physical table.
-pub fn set_row_li(host: &mut MemHost, phys: i64, row_li: Vec<ScanRow>) {
-  let entry = host.table_li.entry(phys).or_default();
-  entry.row_li = row_li;
 }
 
 /// Inserts default-partition keys for one physical table.

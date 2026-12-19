@@ -15,7 +15,6 @@ For cross-partition `UPDATE`, one-phase commit is prohibited when the source and
 - [Usage](#usage)
 - [Interfaces](#interfaces)
   - [Partition Directory](#partition-directory)
-  - [Fanout and Ordered Early Termination](#fanout-and-ordered-early-termination)
   - [Cross-Partition Row Movement](#cross-partition-row-movement)
 
 ## Usage
@@ -23,9 +22,8 @@ For cross-partition `UPDATE`, one-phase commit is prohibited when the source and
 ```rust
 use anydb_base::ColId;
 use anydb_partition::{
-  AppendPlan, BoundValue, FanoutBudget, PartBound, PartPred, PartValue, Partition,
-  PartitionDirectory, PartitionHost, PartitionMeta, PartitionScheme, PartitionStrategy,
-  ScanReq, SchemeCfg,
+  BoundValue, PartBound, PartValue, Partition, PartitionDirectory, PartitionMeta, PartitionScheme,
+  PartitionStrategy, SchemeCfg,
 };
 
 fn directory() -> anydb_partition::Result<PartitionDirectory> {
@@ -56,21 +54,6 @@ fn directory() -> anydb_partition::Result<PartitionDirectory> {
   )?;
   Ok(PartitionDirectory::new(scheme))
 }
-
-async fn scan_window<H: PartitionHost>(
-  host: &H,
-  dir: &PartitionDirectory,
-  order_id: i64,
-) -> anydb_partition::Result<usize> {
-  let leaf = dir.route(&[vec![PartValue::Int(order_id)]])?;
-  let pruned = dir.prune(&[PartPred::Point(vec![PartValue::Int(order_id)])])?;
-  let plan = AppendPlan::new(pruned);
-  // Only a single scan is issued when one partition is matched; when tens of thousands of partitions are matched, the window still stays within budget.
-  let outcome = plan
-    .execute(host, &FanoutBudget::balanced(), &ScanReq::full(leaf.phys_table_id))
-    .await?;
-  Ok(outcome.row_cnt)
-}
 ```
 
 ## Interfaces
@@ -85,13 +68,6 @@ async fn scan_window<H: PartitionHost>(
 - `PartitionDirectory::set_tier_policy`: Override table-level policies on a per-partition basis; `Hash` partitions reject range-based automatic tiering.
 - `begin_detach`, `poll_detach`, `drop_partition`: Two-phase detachment; first reject new writes and wait for all outstanding transactions in the partition and its sub-tree leaf physical tables to drain, then destroy those physical tables. Retriable on failure.
 - `PartitionDirectory::publication_identity`: When `publish_via_partition_root` is true, the logical table ID is taken from the root table, while the physical table ID always points to the leaf partition.
-
-### Fanout and Ordered Early Termination
-
-- `FanoutBudget`: Wraps the adaptive window from `kv/flow`; `max_in_flight` determines the per-window concurrency cap.
-- `AppendPlan::execute`: Submit scans in windows; the host executes them concurrently within each window. The number of windows grows linearly with the number of partitions, while the number of in-flight scans remains bounded.
-- `AppendPlan::execute_stream`: Pass each completed page to the caller for consumption without retaining historical partition rows. If the callback returns `ControlFlow::Break`, stop immediately without scanning subsequent partitions, and check the statement budget at the start of each window.
-- `OrderedAppendPlan`: When `ORDER BY` begins with the full range partition key and no residual filter predicates exist, scan partitions in order and terminate early. Default partitions, non-range strategies, or misaligned sort orders automatically fall back to a regular `Append`. An unconsumed short page is treated as a host violation.
 
 ### Cross-Partition Row Movement
 

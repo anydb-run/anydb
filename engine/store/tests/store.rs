@@ -7,7 +7,7 @@ use anydb_index::{Handle, Maintainer, Row};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_store::{
   Error, SqlTxn, SqlTxnCfg, TableStore, decode_row_projected, encode_row_checked,
-  parse_prepared_row,
+  encode_row_xmin, parse_prepared_row,
 };
 use anydb_tuple::RowV2;
 use hio::MockRuntime;
@@ -32,14 +32,14 @@ fn batch_get_layers_overlay_and_catalog_defaults() -> TestResult {
         (ColId::new(1), OwnedDatum::Int8(id)),
         (ColId::new(2), OwnedDatum::Text(format!("row-{id}").into())),
       ];
-      store.put_row(&mut writer, &Handle::Int(id), &raw)?;
+      store.insert(&mut writer, &Handle::Int(id), &raw)?;
     }
     writer.commit().await?;
 
     let mut reader = begin(&cluster, SqlTxnCfg::new()).await?;
     // Handle 2 is rewritten in the local overlay; handles 1 and 3 come from
     // the snapshot, and handle 4 does not exist.
-    store.put_row(
+    store.insert(
       &mut reader,
       &Handle::Int(2),
       &[
@@ -183,7 +183,8 @@ fn row_default_is_not_written_at_insert_time() -> TestResult {
     let store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
     // Historical row written before column 3 existed.
-    store.put_row(&mut txn, &Handle::Int(1), &row_a())?;
+    let historical = encode_row_xmin(&row_a(), 0)?;
+    txn.put(&store.row_key(&Handle::Int(1)), &historical)?;
     txn.commit().await?;
     let key = store.row_key(&Handle::Int(1));
     let codec = cluster.codec("anydb")?;

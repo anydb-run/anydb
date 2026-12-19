@@ -1,24 +1,23 @@
-//! Range/list/hash routing, pruning, fan-out bounds and detach lifecycle.
+//! Range/list/hash routing, pruning and detach lifecycle.
 
-use anydb_base::KeyRange;
 use anydb_partition::ValueKind;
 #[path = "support/partition_fixture.rs"]
 mod fixture;
 mod support;
 
-use core::{future::Future, num::NonZeroU32, ops::ControlFlow};
+use core::{future::Future, num::NonZeroU32};
 use std::error::Error as StdError;
 
-use anydb_base::{ColId, StorageTier, TierPolicy, TimeoutBudget, WindowCfg};
+use anydb_base::{ColId, StorageTier, TierPolicy, TimeoutBudget};
 use anydb_partition::{
-  AppendPlan, BoundValue, DetachPhase, DetachPoll, FanoutBudget, OrderedAppendPlan, PartBound,
-  PartPred, PartValue, Partition, PartitionDirectory, PartitionMeta, PartitionScheme,
-  PartitionState, PartitionStrategy, Result as PartResult, ScanOrder, ScanReq, ScanRow, SchemeCfg,
-  TierPlacement, begin_detach, drop_partition, hash_remainder, partition_state, poll_detach,
+  BoundValue, DetachPhase, DetachPoll, PartBound, PartPred, PartValue, Partition,
+  PartitionDirectory, PartitionMeta, PartitionScheme, PartitionState, PartitionStrategy,
+  Result as PartResult, SchemeCfg, TierPlacement, begin_detach, drop_partition, hash_remainder,
+  partition_state, poll_detach,
 };
 use fixture::{
   default_part, hash_part, hash_scheme, hot, list_part, list_scheme, range_part, range_scheme,
-  set_matching, set_row_li,
+  set_matching,
 };
 use hio::MockRuntime;
 use support::MemHost;
@@ -354,189 +353,6 @@ fn detach_drains_and_drop_destroys_one_range() -> TestResult {
       .expect_err("no partition")
       .sqlstate(),
     "23514"
-  );
-  Ok(())
-}
-
-#[test]
-fn fanout_window_bounds_concurrent_scans() -> TestResult {
-  let part_li = (0..100)
-    .map(|idx| {
-      range_part(
-        &format!("p{idx}"),
-        idx,
-        1000 + idx as i64,
-        idx as i64 * 10,
-        (idx as i64 + 1) * 10,
-      )
-    })
-    .collect();
-  let scheme = range_scheme(part_li, false)?;
-  let dir = PartitionDirectory::new(scheme);
-  let mut host = MemHost::new();
-  for idx in 0..100 {
-    set_row_li(
-      &mut host,
-      1000 + idx,
-      vec![ScanRow {
-        key: vec![idx as u8],
-        value: vec![idx as u8],
-      }],
-    );
-  }
-  let plan = AppendPlan::new(dir.prune(&[PartPred::All])?);
-  let budget = FanoutBudget::new(WindowCfg {
-    init_cwnd: 4,
-    max_cwnd: 4,
-    min_cwnd: 1,
-    ..WindowCfg::new()
-  });
-  assert_eq!(budget.max_in_flight(), 4);
-  let outcome = block_on(plan.execute(&host, &budget, &ScanReq::full(0, TimeoutBudget::empty())))?;
-  assert_eq!(outcome.window_cnt, 25);
-  assert_eq!(outcome.row_cnt, 100);
-  assert!(
-    host
-      .scan_log
-      .borrow()
-      .iter()
-      .all(|window| window.len() <= 4),
-    "every window stays within the flow budget"
-  );
-  Ok(())
-}
-
-#[test]
-fn ordered_plan_stops_after_limit_rows() -> TestResult {
-  let part_li = (0..100)
-    .map(|idx| {
-      range_part(
-        &format!("p{idx}"),
-        idx,
-        1000 + idx as i64,
-        idx as i64 * 10,
-        (idx as i64 + 1) * 10,
-      )
-    })
-    .collect();
-  let scheme = range_scheme(part_li, false)?;
-  let dir = PartitionDirectory::new(scheme.clone());
-  let mut host = MemHost::new();
-  for idx in 0..100 {
-    set_row_li(
-      &mut host,
-      1000 + idx,
-      (0..5)
-        .map(|row| ScanRow {
-          key: vec![row],
-          value: vec![row],
-        })
-        .collect(),
-    );
-  }
-  let pruned = dir.prune(&[PartPred::All])?;
-  let plan = OrderedAppendPlan::try_new(
-    &scheme,
-    pruned,
-    &[anydb_partition::OrderCol {
-      col_id: ColId::new(1),
-      order: ScanOrder::Asc,
-    }],
-    7,
-  )
-  .expect("range-aligned plan");
-  let outcome = block_on(plan.execute_stream(
-    &host,
-    &KeyRange::all(),
-    TimeoutBudget::empty(),
-    7,
-    |_page| ControlFlow::Continue(()),
-  ))?;
-  assert_eq!(outcome.row_cnt, 7);
-  assert_eq!(outcome.part_scanned, 2);
-  assert!(outcome.stopped_early);
-
-  let pruned = dir.prune(&[PartPred::All])?;
-  let plan = OrderedAppendPlan::try_new(
-    &scheme,
-    pruned,
-    &[anydb_partition::OrderCol {
-      col_id: ColId::new(1),
-      order: ScanOrder::Desc,
-    }],
-    7,
-  )
-  .expect("descending plan");
-  let outcome = block_on(plan.execute_stream(
-    &host,
-    &KeyRange::all(),
-    TimeoutBudget::empty(),
-    7,
-    |_page| ControlFlow::Continue(()),
-  ))?;
-  assert_eq!(outcome.part_scanned, 2);
-  assert!(outcome.stopped_early);
-
-  let pruned = dir.prune(&[PartPred::All])?;
-  assert!(
-    OrderedAppendPlan::try_new(
-      &scheme,
-      pruned,
-      &[anydb_partition::OrderCol {
-        col_id: ColId::new(2),
-        order: ScanOrder::Asc,
-      }],
-      7,
-    )
-    .is_none(),
-    "non-aligned ordering cannot early-stop"
-  );
-  Ok(())
-}
-
-#[test]
-fn ordered_plan_rejects_a_short_non_exhausted_page() -> TestResult {
-  let scheme = range_scheme(
-    vec![
-      range_part("p1", 11, 101, 0, 10),
-      range_part("p2", 12, 102, 10, 20),
-    ],
-    false,
-  )?;
-  let dir = PartitionDirectory::new(scheme.clone());
-  let mut host = MemHost::new();
-  set_row_li(
-    &mut host,
-    101,
-    (0..3)
-      .map(|row| ScanRow {
-        key: vec![row],
-        value: vec![row],
-      })
-      .collect(),
-  );
-  host.short_page.set(true);
-  let pruned = dir.prune(&[PartPred::All])?;
-  let plan = OrderedAppendPlan::try_new(
-    &scheme,
-    pruned,
-    &[anydb_partition::OrderCol {
-      col_id: ColId::new(1),
-      order: ScanOrder::Asc,
-    }],
-    7,
-  )
-  .expect("range-aligned plan");
-  let outcome = block_on(plan.execute_stream(
-    &host,
-    &KeyRange::all(),
-    TimeoutBudget::empty(),
-    7,
-    |_page| ControlFlow::Continue(()),
-  ))?;
-  assert_eq!(
-    outcome.row_cnt, 3,
-    "a short non-exhausted page is paged through instead of rejected"
   );
   Ok(())
 }

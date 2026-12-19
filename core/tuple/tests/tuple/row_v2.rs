@@ -4,11 +4,10 @@ use core::mem::size_of;
 
 use anydb_base::Crc32;
 use anydb_tuple::{
-  Error, RowChecksumSpec, RowColumn, RowV2, encode_row, encode_row_into,
-  encode_row_with_checksum_stream,
+  Error, RowChecksumSpec, RowColumn, RowV2, encode_row_with_checksum_stream,
 };
 
-use super::TestResult;
+use super::{TestResult, encode_plain};
 
 const _: () = assert!(size_of::<RowV2<'static>>() == 88);
 
@@ -20,7 +19,7 @@ fn encode_unsigned_golden() -> TestResult {
     RowColumn::new(1, Some(&unsigned)),
     RowColumn::new(2, Some(&negative_one)),
   ];
-  let encoded = encode_row(&col_li)?;
+  let encoded = encode_plain(&col_li)?;
   assert_eq!(
     encoded,
     vec![
@@ -67,7 +66,7 @@ fn encode_small_golden() -> TestResult {
     1, 1, 0, 0, 0, 28, 0, 0, 0, 19, 0, 0, 0, 3, 0, 12, 22, 0, 0, 0, 107, 101, 121, 5, 118, 97, 108,
     117, 101, 0, 202, 154, 59,
   ];
-  let encoded = encode_row(&col_li)?;
+  let encoded = encode_plain(&col_li)?;
   assert_eq!(encoded, expected);
 
   let row = RowV2::parse(&encoded)?;
@@ -98,7 +97,7 @@ fn encode_big_golden() -> TestResult {
     128, 1, 4, 0, 1, 0, 1, 0, 0, 0, 3, 0, 0, 0, 8, 0, 0, 0, 12, 0, 0, 0, 79, 1, 0, 0, 2, 0, 0, 0,
     3, 0, 0, 0, 5, 0, 0, 0, 6, 0, 0, 0, 232, 3, 3, 255, 127, 2,
   ];
-  let encoded = encode_row(&col_li)?;
+  let encoded = encode_plain(&col_li)?;
   assert_eq!(encoded, expected);
 
   let row = RowV2::parse(&encoded)?;
@@ -120,7 +119,7 @@ fn value_null_and_absent_are_distinct() -> TestResult {
     RowColumn::new(3, None),
     RowColumn::new(5, Some(fifth)),
   ];
-  let encoded = encode_row(&col_li)?;
+  let encoded = encode_plain(&col_li)?;
   let row = RowV2::parse(&encoded)?;
   assert_eq!(row.get(1)?, Some(first.as_slice()));
   assert_eq!(row.get(2)?, None);
@@ -224,15 +223,15 @@ fn checksum_five_byte_trailer() -> TestResult {
 #[test]
 fn rejects_invalid_identifier() {
   assert!(matches!(
-    encode_row(&[RowColumn::new(0, Some(b"x"))]),
+    encode_plain(&[RowColumn::new(0, Some(b"x"))]),
     Err(Error::InvalidColumnId(0))
   ));
   assert!(matches!(
-    encode_row(&[RowColumn::new(4, Some(b"a")), RowColumn::new(4, Some(b"b")),]),
+    encode_plain(&[RowColumn::new(4, Some(b"a")), RowColumn::new(4, Some(b"b")),]),
     Err(Error::ColumnOrder(4))
   ));
   assert!(matches!(
-    encode_row(&[RowColumn::new(9, None), RowColumn::new(9, None)]),
+    encode_plain(&[RowColumn::new(9, None), RowColumn::new(9, None)]),
     Err(Error::ColumnOrder(9))
   ));
 }
@@ -260,23 +259,10 @@ fn r8k9_overlap_is_rejected_by_parse() {
 }
 
 #[test]
-fn encode_row_into_reuses_and_clears_the_buffer() -> TestResult {
-  let col_li = [RowColumn::new(1, Some(b"reuse"))];
-  let mut buf = vec![9_u8; 32];
-  encode_row_into(&col_li, &mut buf)?;
-  let first = encode_row(&col_li)?;
-  assert_eq!(buf, first);
-  // A second row must start from an empty buffer, not append to the first.
-  encode_row_into(&col_li, &mut buf)?;
-  assert_eq!(buf, first);
-  Ok(())
-}
-
-#[test]
 fn big_row_offsets_use_four_bytes() -> TestResult {
   let payload = vec![7_u8; u16::MAX as usize + 1];
   let col_li = [RowColumn::new(1, Some(&payload))];
-  let encoded = encode_row(&col_li)?;
+  let encoded = encode_plain(&col_li)?;
   assert_eq!(encoded[1] & 0x01, 0x01);
   let row = RowV2::parse(&encoded)?;
   assert_eq!(row.get(1)?, Some(payload.as_slice()));

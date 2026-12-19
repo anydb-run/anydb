@@ -323,7 +323,7 @@ fn single_row_serializable_write_uses_one_pc_even_when_system_table_is_split() -
     assert_eq!(cluster.commit_call_cnt(), 0);
 
     let mut txn_put = begin(&cluster, cfg.clone()).await?;
-    store.put_row(&mut txn_put, &Handle::Int(2), &row(2, "two"))?;
+    store.insert(&mut txn_put, &Handle::Int(2), &row(2, "two"))?;
     txn_put.commit().await?;
     assert_eq!(cluster.commit_call_cnt(), 0);
 

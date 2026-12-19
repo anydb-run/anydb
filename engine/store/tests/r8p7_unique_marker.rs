@@ -5,12 +5,12 @@
 
 use std::error;
 
-use anydb_base::{ColId, IndexId, OrgId, OwnedDatum};
+use anydb_base::{ColId, IndexId, OwnedDatum};
 use anydb_catalog::{FIRST_USER_OID, IndexMeta};
-use anydb_index::{Handle, IndexSpec};
+use anydb_index::Handle;
 use anydb_kv::KvError;
 use anydb_kv_mock::MockCluster;
-use anydb_store::{Error, SqlTxnCfg, TableStore, unique_value_is_strict};
+use anydb_store::{Error, SqlTxnCfg, TableStore};
 use hio::MockRuntime;
 
 mod support;
@@ -37,27 +37,6 @@ fn row_with_name(name: &'static str) -> Vec<(ColId, OwnedDatum)> {
     (ColId::new(1), OwnedDatum::Int8(1)),
     (ColId::new(2), OwnedDatum::Text(name.into())),
   ]
-}
-
-#[test]
-fn r8p7_unique_value_first_byte_is_not_a_demotion_marker() {
-  let spec = IndexSpec::new(
-    OrgId::new(1),
-    1024,
-    None,
-    IndexId::new(7),
-    vec![ColId::new(1)],
-  )
-  .with_unique(true);
-  for first in [0x00_u8, 0x01, 0x02, 0x03, 0xff] {
-    assert!(unique_value_is_strict(&spec, &[first; 8]));
-  }
-  assert!(!unique_value_is_strict(&spec, &[0x01]));
-  // A legacy partition-framed value is rejected, never guessed as local.
-  assert!(!unique_value_is_strict(
-    &spec,
-    &[vec![1_u8, 126], vec![0x02; 8]].concat()
-  ));
 }
 
 #[test]

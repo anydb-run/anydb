@@ -15,7 +15,7 @@ use anydb_index::{
   Error as IndexError, IndexEntry, IndexSpec, KvMutation, Maintainer, Row, write_reorg_batch,
 };
 use anydb_kv::{GcPd, GetReq, KvClient, KvError, ReadMode, ScanReq};
-use anydb_store::{TableStore, unique_value_is_strict};
+use anydb_store::TableStore;
 use hio::maybe_yield;
 use hio_sync::AbortToken;
 
@@ -538,7 +538,7 @@ impl<B: KvClient> DdlExecutor<B> {
     for mutation in &chunk {
       if let Some(value) = mutation.value.as_deref()
         && ctx.spec.unique
-        && unique_value_is_strict(ctx.spec, value)
+        && ctx.spec.value_is_strict_unique(value)?
       {
         key_li.push(mutation.key.clone());
       }
@@ -560,10 +560,10 @@ impl<B: KvClient> DdlExecutor<B> {
     let mut existing_iter = existing_li.into_iter();
     let mut keep_li = Vec::with_capacity(chunk.len());
     for mutation in chunk {
-      let strict = mutation
-        .value
-        .as_deref()
-        .is_some_and(|value| ctx.spec.unique && unique_value_is_strict(ctx.spec, value));
+      let strict = match mutation.value.as_deref() {
+        Some(value) => ctx.spec.unique && ctx.spec.value_is_strict_unique(value)?,
+        None => false,
+      };
       if strict {
         match existing_iter.next().flatten() {
           Some(previous) if Some(previous.as_slice()) == mutation.value.as_deref() => {}
@@ -703,5 +703,93 @@ fn map_sort_error(err: SortError, index: &IndexMeta) -> Error {
       }
     }
     SortError::Io(err) => Error::Base(Box::new(BaseError::Io(err))),
+  }
+}
+
+#[cfg(test)]
+mod test {
+  use anydb_base::{
+    ColId, DatabaseId, IndexId, OrgId, RoleId, SchemaId, TableId, TierPolicy, TimeoutBudget,
+  };
+  use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
+  use anydb_kv_mock::{MockCluster, MockTiKvClient};
+  use anydb_store::TableStore;
+
+  use super::*;
+  use crate::error::Error;
+
+  #[test]
+  fn corrupt_unique_value_propagates_from_filter_existing_unique()
+  -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let rt = hio::MockRuntime::new()?;
+    rt.block_on(async {
+      let cluster = MockCluster::new();
+      let backend = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
+      let executor = DdlExecutor::new(backend, 1, 0)?;
+      let meta = TableMeta {
+        org_id: OrgId::new(1),
+        db_id: DatabaseId::new(2),
+        schema_id: SchemaId::new(3),
+        table_id: TableId::new(4),
+        name: "t".into(),
+        pg_oid: FIRST_USER_OID,
+        phys_table_id: 1024,
+        scope_id: None,
+        temporary: false,
+        unlogged: false,
+        replica_identity: ReplicaIdentity::Default,
+        replica_identity_index_id: None,
+        relallfrozen: 0,
+        table_version: 1,
+        identity_col: None,
+        column_li: vec![
+          ColumnMeta::new(ColId::new(1), "id", anydb_base::SqlType::Int8),
+          ColumnMeta::new(ColId::new(2), "name", anydb_base::SqlType::Text),
+        ],
+        constraint_li: Vec::new(),
+        foreign_key_li: Vec::new(),
+        index_li: Vec::new(),
+        tier_policy: TierPolicy::HOT_ONLY,
+        rls: false,
+        force_rls: false,
+        owner: RoleId::new(1),
+      };
+      let store = TableStore::new(meta, ColId::new(1))?;
+      let index = IndexMeta::new(
+        IndexId::new(7),
+        "u",
+        FIRST_USER_OID + 1,
+        vec![ColId::new(2)],
+      );
+      let spec = IndexSpec::new(
+        OrgId::new(1),
+        1024,
+        None,
+        IndexId::new(7),
+        vec![ColId::new(2)],
+      )
+      .with_unique(true);
+      let ctx = BackfillCtx {
+        store: &store,
+        index: &index,
+        spec: &spec,
+        projection: &[],
+      };
+      let err = executor
+        .filter_existing_unique(
+          &ctx,
+          1,
+          vec![KvMutation::put(vec![b'k'], vec![0x02])],
+          TimeoutBudget::empty(),
+        )
+        .await
+        .expect_err("a corrupt unique value must not be skipped");
+      assert!(matches!(
+        err,
+        Error::Index(index_err) if matches!(*index_err, IndexError::CorruptEntry(_))
+      ));
+      Ok::<(), Box<dyn std::error::Error>>(())
+    })?;
+    Ok(())
   }
 }

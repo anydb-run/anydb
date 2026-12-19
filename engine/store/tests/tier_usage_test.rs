@@ -137,10 +137,6 @@ fn cold_and_read_only_tiers_reject_writes() -> TestResult {
       let store = TableStore::new(table_meta(policy), ColId::new(1))?;
       let mut txn = begin(&cluster).await?;
       assert!(matches!(
-        store.put_row(&mut txn, &Handle::Int(1), &row_a()),
-        Err(Error::ReadOnlyTier)
-      ));
-      assert!(matches!(
         store.insert(&mut txn, &Handle::Int(1), &row_a()),
         Err(Error::ReadOnlyTier)
       ));

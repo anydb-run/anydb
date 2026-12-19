@@ -30,31 +30,6 @@ use crate::{
 const ROW_VALUE_INLINE: usize = 16;
 
 impl TableStore {
-  /// Writes one already-encoded row without touching secondary indexes.
-  pub fn put_row<B: KvClient>(
-    &self,
-    txn: &mut SqlTxn<B>,
-    handle: &Handle,
-    value_li: &[(ColId, OwnedDatum)],
-  ) -> Result<()> {
-    self.check_writable()?;
-    let raw = encode_row_xmin(value_li, write_xmin(txn))?;
-    let key = self.row_key(handle);
-    let owner = txn.owner();
-    let byte = len_u64(raw.len());
-    txn.note_table_write(self.meta.phys_table_id, self.meta.scope_id, &key);
-    txn.put(&key, &raw)?;
-    txn.put(&usage_owner_key(&key), &encode_usage_owner(owner, byte))?;
-    txn.record_usage(UsageDelta {
-      object_li: vec![UsageObject {
-        key,
-        before: None,
-        after: Some(UsageHolder { owner, byte }),
-      }],
-    });
-    Ok(())
-  }
-
   /// Inserts one row and maintains every writable secondary index.
   ///
   /// Both the primary row key and every strict unique index key carry
@@ -504,14 +479,6 @@ fn strict_unique_assertion(spec: &IndexSpec, value: Option<&[u8]>) -> Result<Opt
       .value_is_strict_unique(value)?
       .then_some(Assertion::NotExist),
   )
-}
-
-/// Whether one encoded unique index value still enforces uniqueness.
-///
-/// The specification validates the declared layout before deciding; a corrupt
-/// value never becomes an unchecked write.
-pub fn unique_value_is_strict(spec: &IndexSpec, value: &[u8]) -> bool {
-  spec.value_is_strict_unique(value).unwrap_or(false)
 }
 
 /// Applies one index mutation with an optional prewrite assertion.

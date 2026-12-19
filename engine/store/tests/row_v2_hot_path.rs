@@ -10,7 +10,7 @@ use anydb_store::{
   RowDecodeCtx, decode_row, decode_row_projected, decode_row_sparse_opt, encode_row,
   encode_row_checked, encode_row_xmin, row_xmin,
 };
-use anydb_tuple::{RowV2, decode_duration};
+use anydb_tuple::{RowV2, decode_v2_i64};
 use crc32fast::Hasher;
 use hipstr::LocalHipByt;
 use jiff::Timestamp;
@@ -147,7 +147,7 @@ fn temporal_checksum_uses_a_fixed_eight_byte_width() -> TestResult {
   let raw = encode_row_checked(&value_li)?;
   let parsed = RowV2::parse(&raw)?;
   assert_eq!(
-    decode_duration(parsed.get(3)?.ok_or("missing time")?)?,
+    decode_v2_i64(parsed.get(3)?.ok_or("missing time")?)?,
     clock
   );
 

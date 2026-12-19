@@ -1,15 +1,12 @@
-//! TiKV Row v2 integers, `Duration` payloads and the packed MySQL `Time`.
+//! TiKV Row v2 integer widths and packed temporal values.
 //!
 //! Row v2 stores signed and unsigned integers in the narrowest little-endian
-//! width that preserves the value: one, two, four or eight bytes. `Duration`
-//! uses the signed form over nanoseconds, and `Time`/`Date`/`Timestamp` share
-//! the packed `u64` produced by [`MyTime::pack`].
+//! width that preserves the value: one, two, four or eight bytes.
 //!
-//! The chunk format is a different packing: TiKV's `TypeChunk` stores
-//! `Time(u64)` with the calendar fields in the high sixty bits and the `fsp`
-//! plus time type in the low four bits. [`MyTime::unpack_chunk_bit`] reads
-//! that layout and [`MyTime::to_unix_day`] / [`MyTime::to_unix_micro`] place
-//! a validated civil value on the Unix timeline.
+//! TiDB coprocessor responses carry date and timestamp cells in a packed
+//! `Time(u64)` layout. [`MyTime::unpack_chunk_bit`] reads that chunk layout and
+//! [`MyTime::to_unix_day`] / [`MyTime::to_unix_micro`] place a validated civil
+//! value on the Unix timeline.
 
 use crate::{
   error::{Error, Result},
@@ -110,18 +107,6 @@ pub fn decode_v2_u64(raw: &[u8]) -> Result<u64> {
   })
 }
 
-/// Appends a `Duration` in nanoseconds using the Row v2 signed width.
-#[inline]
-pub fn encode_duration<B: TupleBuf>(nano: i64, out: &mut B) {
-  encode_v2_i64(nano, out);
-}
-
-/// Reads a `Duration` in nanoseconds from its Row v2 signed width.
-#[inline]
-pub fn decode_duration(raw: &[u8]) -> Result<i64> {
-  decode_v2_i64(raw)
-}
-
 /// One MySQL civil date-time before packing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MyTime {
@@ -152,24 +137,6 @@ impl MyTime {
     second: 0,
     micro: 0,
   };
-
-  /// Packs the civil fields into TiKV's `u64` layout.
-  #[inline]
-  pub(crate) const fn pack(self) -> u64 {
-    if self.year == 0
-      && self.month == 0
-      && self.day == 0
-      && self.hour == 0
-      && self.minute == 0
-      && self.second == 0
-      && self.micro == 0
-    {
-      return 0;
-    }
-    let ymd = ((self.year as u64 * 13 + self.month as u64) << 5) | self.day as u64;
-    let hms = ((self.hour as u64) << 12) | ((self.minute as u64) << 6) | self.second as u64;
-    (((ymd << 17) | hms) << 24) | self.micro as u64
-  }
 
   /// Unpacks TiKV's Row v2 `u64` layout into the civil fields.
   #[inline]
@@ -285,16 +252,4 @@ fn day_from_civil(year: u32, month: u32, day: u32) -> i64 {
   let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + i64::from(day) - 1;
   let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
   era * 146_097 + doe - 719_468
-}
-
-/// Appends one packed MySQL `Time` using the Row v2 unsigned width.
-#[inline]
-pub fn encode_my_time<B: TupleBuf>(time: MyTime, out: &mut B) {
-  encode_v2_u64(time.pack(), out);
-}
-
-/// Reads one packed MySQL `Time` from its Row v2 unsigned width.
-#[inline]
-pub fn decode_my_time(raw: &[u8]) -> Result<MyTime> {
-  Ok(MyTime::unpack(decode_v2_u64(raw)?))
 }

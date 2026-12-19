@@ -6,12 +6,6 @@
 //! partition resolves to its own `phys_table_id`, so `DROP PARTITION` destroys
 //! one physical range instead of scanning historical rows.
 //!
-//! Pruned `Append` plans fan out through a bounded window derived from the
-//! `kv/flow` congestion window; a 10,000-partition table therefore issues at
-//! most `FanoutBudget::max_in_flight` concurrent scans. When `ORDER BY` starts
-//! with the range partition key, the ordered plan stops scanning as soon as
-//! `LIMIT` rows are collected.
-//!
 //! Cross-partition `UPDATE` moves use one Percolator transaction and forbid
 //! one-phase commit whenever the source and destination physical tables
 //! differ. The coordinator locks the old row, deletes it with its indexes,
@@ -23,7 +17,6 @@
 
 mod detach;
 mod error;
-mod fanout;
 mod host;
 mod scheme;
 mod value;
@@ -32,9 +25,6 @@ pub use detach::{
   DetachFsm, DetachPhase, DetachPoll, begin_detach, drop_partition, partition_state, poll_detach,
 };
 pub use error::{Error, Result};
-pub use fanout::{
-  AppendOutcome, AppendPlan, FanoutBudget, OrderedAppendOutcome, OrderedAppendPlan,
-};
 pub use host::{
   OrderCol, PartitionCatalogReq, PartitionHost, ScanOrder, ScanPartOutcome, ScanReq, ScanRow,
 };

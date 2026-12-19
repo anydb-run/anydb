@@ -37,21 +37,6 @@ impl RowFieldLen {
   }
 }
 
-/// Encodes a row without a checksum trailer.
-pub fn encode_row(col_li: &[RowColumn<'_>]) -> Result<Vec<u8>> {
-  let mut out = Vec::new();
-  encode_row_into(col_li, &mut out)?;
-  Ok(out)
-}
-
-/// Encodes a row without a checksum trailer into a caller-owned buffer.
-///
-/// The buffer is cleared first, so a hot loop can encode consecutive rows
-/// without allocating a fresh vector per row.
-pub fn encode_row_into(col_li: &[RowColumn<'_>], out: &mut Vec<u8>) -> Result<()> {
-  encode_row_inner(col_li, None, out, |_, _, _| Ok(()))
-}
-
 /// Prepends the v2 layout to an already encoded value payload.
 ///
 /// `field_li` must list the columns in ascending identifier order, and
