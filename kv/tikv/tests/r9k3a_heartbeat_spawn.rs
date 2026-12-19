@@ -24,6 +24,7 @@ use anydb_kv::{
 use hio::{MockRuntime, time::sleep};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
+type SharedHub = Rc<RefCell<Option<Rc<TxnHeartbeatHub<HubBackend>>>>>;
 
 /// Backend recording heartbeat requests and owning one shared hub.
 #[derive(Clone)]
@@ -31,7 +32,7 @@ struct HubBackend {
   keyspace: KeyspaceCodec,
   window: Rc<AdaptiveWindow>,
   heartbeat_req_li: Rc<RefCell<Vec<HeartbeatReq>>>,
-  hub: Rc<RefCell<Option<Rc<TxnHeartbeatHub<Self>>>>>,
+  hub: SharedHub,
 }
 
 impl HubBackend {
@@ -204,7 +205,11 @@ fn ttl_cfg(lock_ttl_ms: u64) -> TxnCfg {
 /// Waits until at least `count` heartbeat requests were recorded.
 async fn wait_heartbeats(backend: &HubBackend, count: usize) {
   let deadline = Instant::now() + Duration::from_secs(2);
-  while backend.heartbeat_req_li.borrow().len() < count && Instant::now() < deadline {
+  loop {
+    let seen = backend.heartbeat_req_li.borrow().len();
+    if seen >= count || Instant::now() >= deadline {
+      break;
+    }
     sleep(Duration::from_millis(1)).await;
   }
 }
@@ -223,15 +228,16 @@ fn r9k3a_first_register_in_executor_starts_driver_and_renews() -> TestResult {
     );
     // Two renewals prove the driver task was actually started by registration.
     wait_heartbeats(&backend, 2).await;
-    let req_li = backend.heartbeat_req_li.borrow();
-    assert!(
-      req_li.len() >= 2,
-      "driver must renew repeatedly, saw {} heartbeats",
-      req_li.len()
-    );
-    assert_eq!(req_li[0].primary, b"p");
-    assert!(req_li[0].ttl >= 30, "renewal keeps the configured lease");
-    drop(req_li);
+    {
+      let req_li = backend.heartbeat_req_li.borrow();
+      assert!(
+        req_li.len() >= 2,
+        "driver must renew repeatedly, saw {} heartbeats",
+        req_li.len()
+      );
+      assert_eq!(req_li[0].primary, b"p");
+      assert!(req_li[0].ttl >= 30, "renewal keeps the configured lease");
+    }
     txn.rollback().await?;
     Ok::<(), KvError>(())
   })?;
