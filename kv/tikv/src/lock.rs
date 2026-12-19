@@ -535,7 +535,13 @@ pub(crate) async fn resolve_with_cache<B: KvClient>(
     // A terminal rollback must be handled before async-commit recovery:
     // secondaries of an already rolled-back transaction may still hold locks
     // and must never be probed or committed.
-    if is_rollback_action(resp.action) || is_gone_response(&resp) {
+    // An expired async-commit primary reports `TtlExpireRollback` while its
+    // secondaries still determine whether the transaction reached quorum.
+    let probe_expired_async = use_async_commit
+      && lock_expired
+      && !secondary_li.is_empty()
+      && matches!(Action::try_from(resp.action), Ok(Action::TtlExpireRollback));
+    if (is_rollback_action(resp.action) || is_gone_response(&resp)) && !probe_expired_async {
       resolve_key_li_with(
         backend,
         lock,
@@ -771,12 +777,14 @@ fn is_gone_response(resp: &CheckTxnStatusResp) -> bool {
 /// TiKV 9 does not zero `lock_ttl` on an expired async-commit lock, so expiry
 /// is `lock start physical + remaining ttl < current physical`.
 fn lock_expired_of(resp: &CheckTxnStatusResp, current_ts: u64) -> bool {
-  let Some(primary_lock) = &resp.lock else {
-    return false;
-  };
   let current_phys = current_ts >> TSO_LOGICAL_BIT;
-  let lock_phys = primary_lock.lock_ts >> TSO_LOGICAL_BIT;
-  lock_phys.saturating_add(resp.lock_ttl) < current_phys
+  match &resp.lock {
+    Some(primary_lock) => {
+      let lock_phys = primary_lock.lock_ts >> TSO_LOGICAL_BIT;
+      lock_phys.saturating_add(resp.lock_ttl) < current_phys
+    }
+    None => resp.lock_ttl == 0,
+  }
 }
 
 /// Whether a `CheckTxnStatus` action means the transaction is gone.
