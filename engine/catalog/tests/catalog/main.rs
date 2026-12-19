@@ -27,7 +27,6 @@ mod r8k7_scan_limit;
 mod r9k15_schema_diff_prune;
 mod r9k5_table_lock_owner_test;
 mod r9k5a_lease_renew_liveness;
-mod r9k5b_table_lock_release;
 mod r10k19_named_meta_assert;
 mod r11k3_table_lock_pending;
 mod r9k7a_name_assert;

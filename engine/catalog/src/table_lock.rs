@@ -5,9 +5,9 @@ use anydb_base::LeaseOwnerId;
 use crate::error::{Error, Result};
 
 /// Fixed encoded width of one table-lock holder row.
-pub const TABLE_LOCK_HOLDER_LEN: usize = 18;
+pub const TABLE_LOCK_HOLDER_LEN: usize = 26;
 /// Codec version written into one holder row.
-const TABLE_LOCK_HOLDER_VER: u8 = 1;
+const TABLE_LOCK_HOLDER_VER: u8 = 2;
 
 /// One durable table-lock holder row value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,6 +16,8 @@ pub struct TableLockHolder {
   pub owner_id: LeaseOwnerId,
   /// Lock mode rank from weakest (`0`) to strongest (`7`).
   pub mode: u8,
+  /// Acquisition generation; every new acquisition picks a fresh value.
+  pub epoch: u64,
 }
 
 impl TableLockHolder {
@@ -26,6 +28,7 @@ impl TableLockHolder {
     out[..16].copy_from_slice(&self.owner_id.get());
     out[16] = self.mode;
     out[17] = TABLE_LOCK_HOLDER_VER;
+    out[18..26].copy_from_slice(&self.epoch.to_be_bytes());
     out
   }
 
@@ -39,6 +42,7 @@ impl TableLockHolder {
     Ok(Self {
       owner_id: LeaseOwnerId::new(owner),
       mode: raw[16],
+      epoch: u64::from_be_bytes(raw[18..26].try_into().map_err(|_| Error::CorruptValue)?),
     })
   }
 }

@@ -3,10 +3,10 @@
 
 use std::{cell::Cell, error, rc::Rc, time::Instant};
 
-use anydb_base::{AdaptiveWindow, LeaseOwnerId, TimeoutBudget};
+use anydb_base::{AdaptiveWindow, LeaseOwnerId, TimeoutBudget, strinc};
 use anydb_catalog::{
-  Catalog, TableLockAcquire, TableLockHolderId, TableLockScope, table_lock_guard_key,
-  table_lock_holder_key,
+  Catalog, TableLockAcquire, TableLockHolderId, TableLockScope, parse_table_lock_holder_key,
+  table_lock_guard_key, table_lock_holder_prefix,
 };
 use anydb_kv::{
   CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, KvResult,
@@ -31,8 +31,6 @@ enum Fault {
   CommitLost,
   /// The post-commit recheck timestamp fetch fails.
   RecheckTso,
-  /// The post-commit active-lock scan fails.
-  RecheckScan,
   /// Commit response is lost and the first cancel cleanup fails.
   CommitLostCleanupFail,
 }
@@ -56,17 +54,6 @@ fn scope() -> TableLockScope {
   }
 }
 
-fn holder_key(scope: TableLockScope, holder: TableLockHolderId, mode: u8) -> Vec<u8> {
-  table_lock_holder_key(
-    scope.org_id,
-    scope.db_id,
-    scope.table_id,
-    holder.owner_id,
-    holder.holder_id,
-    mode,
-  )
-}
-
 fn guard_key(scope: TableLockScope) -> Vec<u8> {
   table_lock_guard_key(scope.org_id, scope.db_id, scope.table_id)
 }
@@ -80,7 +67,6 @@ struct HookClient {
   fail_release_get: Rc<Cell<bool>>,
   release_key: Rc<Vec<u8>>,
   fail_next_tso: Rc<Cell<bool>>,
-  fail_next_scan_lock: Rc<Cell<bool>>,
 }
 
 impl HookClient {
@@ -95,7 +81,6 @@ impl HookClient {
       fail_release_get: Rc::new(Cell::new(false)),
       release_key: Rc::new(release_key),
       fail_next_tso: Rc::new(Cell::new(false)),
-      fail_next_scan_lock: Rc::new(Cell::new(false)),
     })
   }
 
@@ -121,10 +106,6 @@ impl HookClient {
       }
       Fault::RecheckTso => {
         self.fail_next_tso.set(true);
-        Ok(())
-      }
-      Fault::RecheckScan => {
-        self.fail_next_scan_lock.set(true);
         Ok(())
       }
     }
@@ -171,9 +152,6 @@ impl KvClient for HookClient {
   }
 
   async fn scan_lock(&self, req: ScanLockReq) -> KvResult<ScanLockResp> {
-    if self.fail_next_scan_lock.replace(false) {
-      return Err(KvError::RegionError("injected recheck scan failure"));
-    }
     self.inner.scan_lock(req).await
   }
 
@@ -306,6 +284,37 @@ fn expect_err<T>(result: Result<T, anydb_catalog::Error>, label: &str) -> TestRe
   }
 }
 
+async fn holder_keys_for(
+  catalog: &Catalog<HookClient>,
+  scope: TableLockScope,
+  holder: TableLockHolderId,
+  mode: u8,
+  budget: TimeoutBudget,
+) -> Result<Vec<Vec<u8>>, Box<dyn error::Error>> {
+  let begin = table_lock_holder_prefix(scope.org_id, scope.db_id, scope.table_id);
+  let end = strinc(&begin).ok_or("missing holder prefix end")?;
+  let ts = catalog.backend().tso().await?;
+  let (rows, _) = catalog
+    .scan_page_at(begin, end, ts, 64, budget)
+    .await?;
+  Ok(
+    rows
+      .into_iter()
+      .filter_map(|(key, _)| {
+        let (org_id, db_id, table_id, row_owner, row_holder, row_mode, _) =
+          parse_table_lock_holder_key(&key)?;
+        (org_id == scope.org_id
+          && db_id == scope.db_id
+          && table_id == scope.table_id
+          && row_owner == holder.owner_id
+          && row_holder == holder.holder_id
+          && row_mode == mode)
+          .then_some(key)
+      })
+      .collect(),
+  )
+}
+
 async fn assert_no_lock_rows(
   catalog: &Catalog<HookClient>,
   scope: TableLockScope,
@@ -313,8 +322,12 @@ async fn assert_no_lock_rows(
   mode: u8,
   budget: TimeoutBudget,
 ) -> TestResult {
-  let key = holder_key(scope, holder, mode);
-  assert_eq!(catalog.get_raw(&key, budget).await?, None, "holder row remains");
+  assert!(
+    holder_keys_for(catalog, scope, holder, mode, budget)
+      .await?
+      .is_empty(),
+    "holder row remains"
+  );
   assert_eq!(
     catalog.get_raw(&guard_key(scope), budget).await?,
     None,
@@ -334,9 +347,10 @@ async fn assert_exclusive_reacquirable(
     catalog.acquire_table_lock(scope, next, 7, budget).await?,
     TableLockAcquire::Acquired
   );
-  assert_eq!(
-    catalog.get_raw(&holder_key(scope, failed, 7), budget).await?,
-    None
+  assert!(
+    holder_keys_for(catalog, scope, failed, 7, budget)
+      .await?
+      .is_empty()
   );
   assert!(catalog.release_table_lock(scope, next, 7, budget).await?);
   assert_eq!(
@@ -353,7 +367,7 @@ fn r11k3_commit_response_lost_releases_holder() -> TestResult {
     let cluster = MockCluster::new();
     let scope = scope();
     let failed = holder(11, 3);
-    let client = HookClient::new(&cluster, holder_key(scope, failed, 7))?;
+    let client = HookClient::new(&cluster, guard_key(scope))?;
     client.arm(Fault::CommitLost);
     let catalog = Catalog::new(client)?;
     let budget = TimeoutBudget::empty();
@@ -373,7 +387,7 @@ fn r11k3_recheck_tso_failure_releases_holder() -> TestResult {
     let cluster = MockCluster::new();
     let scope = scope();
     let failed = holder(21, 4);
-    let client = HookClient::new(&cluster, holder_key(scope, failed, 7))?;
+    let client = HookClient::new(&cluster, guard_key(scope))?;
     client.arm(Fault::RecheckTso);
     let catalog = Catalog::new(client)?;
     let budget = TimeoutBudget::empty();
@@ -387,33 +401,13 @@ fn r11k3_recheck_tso_failure_releases_holder() -> TestResult {
 }
 
 #[test]
-fn r11k3_recheck_scan_failure_releases_holder() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
-    let cluster = MockCluster::new();
-    let scope = scope();
-    let failed = holder(31, 5);
-    let client = HookClient::new(&cluster, holder_key(scope, failed, 7))?;
-    client.arm(Fault::RecheckScan);
-    let catalog = Catalog::new(client)?;
-    let budget = TimeoutBudget::empty();
-    expect_err(
-      catalog.acquire_table_lock(scope, failed, 7, budget).await,
-      "recheck scan failure",
-    )?;
-    assert_no_lock_rows(&catalog, scope, failed, 7, budget).await?;
-    assert_exclusive_reacquirable(&catalog, scope, failed, budget).await
-  })
-}
-
-#[test]
 fn r11k3_cancel_cleanup_failure_stays_queued_until_retried() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
     let scope = scope();
     let failed = holder(41, 6);
-    let client = HookClient::new(&cluster, holder_key(scope, failed, 7))?;
+    let client = HookClient::new(&cluster, guard_key(scope))?;
     client.arm(Fault::CommitLostCleanupFail);
     let catalog = Catalog::new(client)?;
     let budget = TimeoutBudget::empty();
@@ -422,10 +416,9 @@ fn r11k3_cancel_cleanup_failure_stays_queued_until_retried() -> TestResult {
       "cancel cleanup failure",
     )?;
     assert!(
-      catalog
-        .get_raw(&holder_key(scope, failed, 7), budget)
+      !holder_keys_for(&catalog, scope, failed, 7, budget)
         .await?
-        .is_some(),
+        .is_empty(),
       "the failed cleanup must leave the holder row queued"
     );
     assert!(
@@ -445,7 +438,7 @@ fn r11k3_failed_mode_keeps_pre_existing_modes() -> TestResult {
     let cluster = MockCluster::new();
     let scope = scope();
     let held = holder(51, 7);
-    let client = HookClient::new(&cluster, holder_key(scope, held, 7))?;
+    let client = HookClient::new(&cluster, guard_key(scope))?;
     let fault_handle = client.fault_handle();
     let catalog = Catalog::new(client)?;
     let budget = TimeoutBudget::empty();
@@ -461,17 +454,15 @@ fn r11k3_failed_mode_keeps_pre_existing_modes() -> TestResult {
       "second mode commit loss",
     )?;
     assert!(
-      catalog
-        .get_raw(&holder_key(scope, held, 0), budget)
+      !holder_keys_for(&catalog, scope, held, 0, budget)
         .await?
-        .is_some(),
+        .is_empty(),
       "the pre-existing mode row must survive cleanup"
     );
-    assert_eq!(
-      catalog
-        .get_raw(&holder_key(scope, held, 7), budget)
-        .await?,
-      None
+    assert!(
+      holder_keys_for(&catalog, scope, held, 7, budget)
+        .await?
+        .is_empty()
     );
     let guard = catalog
       .get_raw(&guard_key(scope), budget)

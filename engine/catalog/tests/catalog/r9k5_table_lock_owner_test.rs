@@ -40,11 +40,11 @@ fn scope() -> TableLockScope {
 
 #[test]
 fn holder_key_round_trips_owner_and_rejects_old_layout() -> TestResult {
-  let key = table_lock_holder_key(1, 2, 4, owner(9), 77, 3);
+  let key = table_lock_holder_key(1, 2, 4, owner(9), 77, 3, 42);
   assert!(is_table_lock_key(&key));
   assert_eq!(
     parse_table_lock_holder_key(&key),
-    Some((1, 2, 4, owner(9), 77, 3))
+    Some((1, 2, 4, owner(9), 77, 3, 42))
   );
   // The previous 5-field layout without owner bytes must be rejected.
   let mut old = table_lock_holder_prefix(1, 2, 4);

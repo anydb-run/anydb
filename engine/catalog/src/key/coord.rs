@@ -436,8 +436,8 @@ pub const TABLE_LOCK_HOLDER_TAG: u8 = 0x80;
 pub const TABLE_LOCK_GUARD_TAG: u8 = 0x81;
 /// Encoded width of one `LeaseOwnerId` inside a table-lock holder key.
 const LEASE_OWNER_LEN: usize = 16;
-/// Fixed tail width after the table prefix: owner, holder and mode.
-const TABLE_LOCK_HOLDER_TAIL_LEN: usize = LEASE_OWNER_LEN + ID_LEN + 1;
+/// Fixed tail width after the table prefix: owner, holder, mode and epoch.
+const TABLE_LOCK_HOLDER_TAIL_LEN: usize = LEASE_OWNER_LEN + ID_LEN + 1 + ID_LEN;
 
 /// Shared key prefix of one `(org, database, table)` table-lock row group.
 fn table_lock_key_prefix(org_id: u64, db_id: u64, tag: u8, table_id: u64) -> Vec<u8> {
@@ -460,11 +460,13 @@ pub fn table_lock_holder_key(
   owner_id: LeaseOwnerId,
   holder_id: u64,
   mode: u8,
+  epoch: u64,
 ) -> Vec<u8> {
   let mut out = table_lock_key_prefix(org_id, db_id, TABLE_LOCK_HOLDER_TAG, table_id);
   out.extend_from_slice(owner_id.as_bytes());
   push_u64(&mut out, holder_id);
   out.push(mode);
+  push_u64(&mut out, epoch);
   out
 }
 
@@ -493,9 +495,9 @@ pub fn is_table_lock_key(key: &[u8]) -> bool {
 }
 
 /// Decoded identity of one table-lock holder key.
-pub type TableLockHolderKeyParts = (u64, u64, u64, LeaseOwnerId, u64, u8);
+pub type TableLockHolderKeyParts = (u64, u64, u64, LeaseOwnerId, u64, u8, u64);
 
-/// Parses one table-lock holder key into `(org, database, table, owner, holder, mode)`.
+/// Parses one table-lock holder key into `(org, database, table, owner, holder, mode, epoch)`.
 pub fn parse_table_lock_holder_key(key: &[u8]) -> Option<TableLockHolderKeyParts> {
   let raw = strip_table_prefix(key, SYS_ADVISORY_LOCK)?;
   if raw.len() != ID_LEN * 3 + 1 + TABLE_LOCK_HOLDER_TAIL_LEN
@@ -511,5 +513,7 @@ pub fn parse_table_lock_holder_key(key: &[u8]) -> Option<TableLockHolderKeyParts
   let holder_off = 25 + LEASE_OWNER_LEN;
   let holder_id = read_u64(raw.get(holder_off..holder_off + ID_LEN)?)?;
   let mode = *raw.get(holder_off + ID_LEN)?;
-  Some((org_id, db_id, table_id, owner_id, holder_id, mode))
+  let epoch_off = holder_off + ID_LEN + 1;
+  let epoch = read_u64(raw.get(epoch_off..epoch_off + ID_LEN)?)?;
+  Some((org_id, db_id, table_id, owner_id, holder_id, mode, epoch))
 }

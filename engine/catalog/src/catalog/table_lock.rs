@@ -11,17 +11,12 @@
 //!
 //! Autocommit statements whose modes are mutually compatible at the weak end
 //! of the matrix (ACCESS SHARE, ROW SHARE, ROW EXCLUSIVE) do not write durable
-//! holder rows. They observe the guard summary with one point read and hold an
-//! ephemeral shared pessimistic lock per mode, which explicit `LOCK TABLE`
-//! acquisitions inspect through the lock table when their mode conflicts.
+//! holder rows. Every holder row carries an acquisition generation that the
+//! owning statement can assert before it commits.
 
 use std::cell::{Cell, RefCell};
 
 use anydb_base::{LeaseOwnerId, TimeoutBudget, tso_physical_ms};
-use anydb_kv::{
-  LockedKey, ScanLockReq,
-  rpc::{PessimisticReq, RollbackReq},
-};
 use ihash::HashSet;
 
 use super::*;
@@ -31,12 +26,6 @@ use crate::table_lock::{
 
 /// Encoded width of one table-lock guard row: version plus active mode mask.
 const TABLE_LOCK_GUARD_LEN: usize = 10;
-/// Ephemeral active-lock lease; the owning statement releases it explicitly.
-const TABLE_LOCK_ACTIVE_TTL_MS: u64 = 60_000;
-/// Suffix byte that keeps active statement lock keys apart from CAS guards.
-const TABLE_LOCK_ACTIVE_TAG: u8 = 0xA2;
-/// Highest mode rank that uses the read-only/weak autocommit fast path.
-const TABLE_LOCK_WEAK_MAX: u8 = 2;
 /// Upper bound on per-core verified-empty table-lock scope entries.
 const TABLE_LOCK_EMPTY_CACHE_MAX: usize = 4_096;
 /// Identity of one table-lock scope within one catalog instance.
@@ -231,28 +220,6 @@ fn conflict_mode_mask(mode: u8) -> u16 {
   mask
 }
 
-/// Whether one scanned lock still has a live lease or live shared holder.
-fn active_lock_live(lock: &LockedKey, now_ms: u64) -> bool {
-  if !lock.shared_lock_li.is_empty() {
-    return lock
-      .shared_lock_li
-      .iter()
-      .any(|holder| active_lock_live(holder, now_ms));
-  }
-  if lock.ttl == 0 {
-    return false;
-  }
-  tso_physical_ms(lock.lock_ts).saturating_add(lock.ttl) > now_ms
-}
-
-/// Key of one ephemeral active-statement lock for a table and mode.
-fn table_lock_active_key(org_id: u64, db_id: u64, table_id: u64, mode: u8) -> Vec<u8> {
-  let mut out = table_lock_guard_key(org_id, db_id, table_id);
-  out.push(TABLE_LOCK_ACTIVE_TAG);
-  out.push(mode);
-  out
-}
-
 impl<B: KvClient> Catalog<B> {
   /// Whether the compute node behind `owner_id` no longer holds a live lease.
   ///
@@ -273,141 +240,6 @@ impl<B: KvClient> Catalog<B> {
     Ok(!lease.is_live(now_ms) || lease.node_id != node_id)
   }
 
-  /// Whether one weak active-statement lock exists for `mode`.
-  async fn table_lock_active_exists(
-    &self,
-    scope: TableLockScope,
-    mode: u8,
-    now_ms: u64,
-    budget: TimeoutBudget,
-  ) -> Result<bool> {
-    let TableLockScope {
-      org_id,
-      db_id,
-      table_id,
-    } = scope;
-    let begin = table_lock_active_key(org_id, db_id, table_id, mode);
-    let end = strinc(&begin).ok_or(Error::CorruptKey)?;
-    let resp = self
-      .backend
-      .scan_lock(ScanLockReq {
-        start: begin,
-        end,
-        max_version: u64::MAX,
-        limit: 1,
-        max_byte: 0,
-        budget,
-        now: Instant::now(),
-        request_source: Some(REQUEST_SOURCE.into()),
-      })
-      .await?;
-    Ok(
-      resp
-        .lock_li
-        .iter()
-        .any(|lock| active_lock_live(lock, now_ms)),
-    )
-  }
-
-  /// Whether any live weak autocommit statement conflicts with `mode`.
-  async fn table_lock_active_conflict(
-    &self,
-    scope: TableLockScope,
-    mode: u8,
-    now_ms: u64,
-    budget: TimeoutBudget,
-  ) -> Result<bool> {
-    for weak in 0..=TABLE_LOCK_WEAK_MAX {
-      if !table_lock_mode_conflict(mode, weak) {
-        continue;
-      }
-      if self
-        .table_lock_active_exists(scope, weak, now_ms, budget)
-        .await?
-      {
-        return Ok(true);
-      }
-    }
-    Ok(false)
-  }
-
-  /// Acquires one ephemeral shared active-statement lock without a durable row.
-  ///
-  /// Returns the lock owner timestamp used to release it. Weak modes are
-  /// mutually compatible, so all holders share one mode key and coexist as
-  /// shared pessimistic locks.
-  pub async fn acquire_table_active_lock(
-    &self,
-    scope: TableLockScope,
-    mode: u8,
-    budget: TimeoutBudget,
-  ) -> Result<u64> {
-    let TableLockScope {
-      org_id,
-      db_id,
-      table_id,
-    } = scope;
-    let key = table_lock_active_key(org_id, db_id, table_id, mode);
-    let mut attempt = 0_u32;
-    loop {
-      if let Some(kind) = budget.expired_kind(Instant::now()) {
-        return Err(Error::Kv(KvError::Base(AnydbBaseError::Timeout(kind))));
-      }
-      let start_ts = self.backend.tso().await?;
-      let req = PessimisticReq {
-        key_li: vec![key.clone()],
-        held_key_li: Vec::new(),
-        primary: key.clone(),
-        start_ts,
-        lock_ttl: TABLE_LOCK_ACTIVE_TTL_MS,
-        for_update_ts: start_ts,
-        wait_timeout: -1,
-        force_single: false,
-        return_value: false,
-        first_lock: true,
-        is_shared: true,
-        budget,
-        now: Instant::now(),
-        request_source: Some(REQUEST_SOURCE.into()),
-      };
-      match self.backend.pessimistic_lock(req).await {
-        Ok(_) => return Ok(start_ts),
-        Err(err) if is_cas_conflict(&err) && attempt < UPDATE_CONFLICT_RETRY_MAX => {
-          attempt = attempt.saturating_add(1);
-          hio::maybe_yield().await;
-        }
-        Err(err) => return Err(Error::Kv(err)),
-      }
-    }
-  }
-
-  /// Releases one ephemeral active-statement lock.
-  pub async fn release_table_active_lock(
-    &self,
-    scope: TableLockScope,
-    mode: u8,
-    start_ts: u64,
-    budget: TimeoutBudget,
-  ) -> Result<()> {
-    let TableLockScope {
-      org_id,
-      db_id,
-      table_id,
-    } = scope;
-    let key = table_lock_active_key(org_id, db_id, table_id, mode);
-    self
-      .backend
-      .pessimistic_rollback(RollbackReq {
-        key_li: vec![key],
-        start_ts,
-        for_update_ts: start_ts,
-        budget,
-        now: Instant::now(),
-      })
-      .await?;
-    Ok(())
-  }
-
   /// Attempts to hold `mode` on one relation for `holder_id`.
   ///
   /// Each mode is one holder row, so a session accumulates the set of modes it
@@ -423,6 +255,24 @@ impl<B: KvClient> Catalog<B> {
     mode: u8,
     budget: TimeoutBudget,
   ) -> Result<TableLockAcquire> {
+    let (outcome, _) = self
+      .acquire_table_lock_grant(scope, holder, mode, budget)
+      .await?;
+    Ok(outcome)
+  }
+
+  /// Acquires one durable table lock and returns its acquisition generation.
+  ///
+  /// A fresh acquisition uses its commit attempt timestamp as the generation,
+  /// so a re-acquisition by the same owner and session never reuses the prior
+  /// holder row key. A conflict returns epoch `0`.
+  pub async fn acquire_table_lock_grant(
+    &self,
+    scope: TableLockScope,
+    holder: TableLockHolderId,
+    mode: u8,
+    budget: TimeoutBudget,
+  ) -> Result<(TableLockAcquire, u64)> {
     let TableLockScope {
       org_id,
       db_id,
@@ -435,7 +285,6 @@ impl<B: KvClient> Catalog<B> {
     let guard_key = table_lock_guard_key(org_id, db_id, table_id);
     let prefix = table_lock_holder_prefix(org_id, db_id, table_id);
     let end = strinc(&prefix).ok_or(Error::CorruptKey)?;
-    let next_key = table_lock_holder_key(org_id, db_id, table_id, owner_id, holder_id, mode);
     self
       .drain_table_lock_pending_scope(scope, budget)
       .await?;
@@ -446,39 +295,34 @@ impl<B: KvClient> Catalog<B> {
       }
       let start_ts = self.backend.tso().await?;
       let now_ms = tso_physical_ms(start_ts);
-      if self
-        .table_lock_active_conflict(scope, mode, now_ms, budget)
-        .await?
-      {
-        return Ok(TableLockAcquire::Conflict);
-      }
       let guard_raw = self.get_at(&guard_key, start_ts, budget).await?;
       let guard = decode_guard(guard_raw.as_deref())?;
       let pair_li = self.scan_at(&prefix, &end, start_ts, budget).await?;
       let mut own_mask = 0_u8;
+      let mut own_epoch = None;
       let mut conflict = false;
       let mut stale_key_li = Vec::new();
-      let mut next_key_exists = false;
       for (key, raw) in &pair_li {
-        if *key == next_key {
-          next_key_exists = true;
-        }
-        let Some((_, _, _, row_owner, row_holder, row_mode)) = parse_table_lock_holder_key(key)
+        let Some((_, _, _, row_owner, row_holder, row_mode, row_epoch)) =
+          parse_table_lock_holder_key(key)
         else {
           continue;
         };
-        let Ok(holder) = TableLockHolder::decode(raw) else {
+        let Ok(row) = TableLockHolder::decode(raw) else {
           continue;
         };
-        if row_owner == owner_id && row_holder == holder_id {
-          own_mask |= 1_u8 << row_mode;
+        if row.owner_id != row_owner || row.mode != row_mode || row.epoch != row_epoch {
           continue;
         }
-        if table_lock_mode_conflict(holder.mode, mode) {
-          if self
-            .table_lock_owner_gone(holder.owner_id, now_ms, budget)
-            .await?
-          {
+        if row_owner == owner_id && row_holder == holder_id {
+          own_mask |= 1_u8 << row_mode;
+          if row_mode == mode {
+            own_epoch = Some(row_epoch);
+          }
+          continue;
+        }
+        if table_lock_mode_conflict(row.mode, mode) {
+          if self.table_lock_owner_gone(row.owner_id, now_ms, budget).await? {
             stale_key_li.push(key.clone());
           } else {
             conflict = true;
@@ -487,13 +331,26 @@ impl<B: KvClient> Catalog<B> {
         }
       }
       if conflict {
-        return Ok(TableLockAcquire::Conflict);
+        return Ok((TableLockAcquire::Conflict, 0));
       }
       let already_owned = own_mask & (1_u8 << mode) != 0;
       if already_owned && stale_key_li.is_empty() {
-        return Ok(TableLockAcquire::Acquired);
+        let epoch = own_epoch.ok_or(Error::CorruptValue)?;
+        return Ok((TableLockAcquire::Acquired, epoch));
       }
-      let next = TableLockHolder { owner_id, mode };
+      let next_epoch = if already_owned {
+        own_epoch.ok_or(Error::CorruptValue)?
+      } else {
+        start_ts
+      };
+      let next_key = table_lock_holder_key(
+        org_id, db_id, table_id, owner_id, holder_id, mode, next_epoch,
+      );
+      let next = TableLockHolder {
+        owner_id,
+        mode,
+        epoch: next_epoch,
+      };
       let mut mutation_li = Vec::with_capacity(2_usize.saturating_add(stale_key_li.len()));
       for key in &stale_key_li {
         mutation_li.push(MutationEntry::delete(key).with_assertion(Assertion::Exist));
@@ -503,19 +360,15 @@ impl<B: KvClient> Catalog<B> {
         if stale_key_li.contains(key) {
           continue;
         }
-        if let Some((_, _, _, _, _, row_mode)) = parse_table_lock_holder_key(key) {
+        if let Some((_, _, _, _, _, row_mode, _)) = parse_table_lock_holder_key(key) {
           mode_mask |= 1_u16 << row_mode;
         }
       }
       mode_mask |= 1_u16 << mode;
       if !already_owned {
-        let next_assertion = if next_key_exists {
-          Assertion::Exist
-        } else {
-          Assertion::NotExist
-        };
-        mutation_li
-          .push(MutationEntry::put(&next_key, &next.encode()).with_assertion(next_assertion));
+        mutation_li.push(
+          MutationEntry::put(&next_key, &next.encode()).with_assertion(Assertion::NotExist),
+        );
       }
       mutation_li.push(guard_put(&guard_key, guard, mode_mask));
       let pending = TableLockPending {
@@ -532,7 +385,12 @@ impl<B: KvClient> Catalog<B> {
         .mutate_at(start_ts, mutation_li, &guard_key, budget)
         .await
       {
-        Ok(_) => return self.confirm_table_lock_pending(pending, budget).await,
+        Ok(_) => {
+          return match self.confirm_table_lock_pending(pending, budget).await? {
+            TableLockAcquire::Acquired => Ok((TableLockAcquire::Acquired, next_epoch)),
+            TableLockAcquire::Conflict => Ok((TableLockAcquire::Conflict, 0)),
+          };
+        }
         Err(Error::Kv(err)) if is_cas_conflict(&err) && cas_attempt < UPDATE_CONFLICT_RETRY_MAX => {
           self.table_lock_empty.remove_pending(pending.req_id);
           drop(pending_guard);
@@ -549,10 +407,10 @@ impl<B: KvClient> Catalog<B> {
     }
   }
 
-  /// Confirms one committed application after the active-lock recheck.
+  /// Confirms one committed application while the owning node lease is live.
   ///
-  /// A recheck failure or conflict reconciles the same pending record against
-  /// storage, releasing only a mode this request added.
+  /// A recheck failure or an expired node lease reconciles the same pending
+  /// record against storage, releasing only a mode this request added.
   async fn confirm_table_lock_pending(
     &self,
     pending: TableLockPending,
@@ -565,22 +423,55 @@ impl<B: KvClient> Catalog<B> {
         return Err(Error::Kv(err));
       }
     };
-    let conflict = match self
-      .table_lock_active_conflict(pending.scope, pending.mode, tso_physical_ms(check_ts), budget)
+    let gone = match self
+      .table_lock_owner_gone(pending.holder.owner_id, tso_physical_ms(check_ts), budget)
       .await
     {
-      Ok(conflict) => conflict,
+      Ok(gone) => gone,
       Err(err) => {
         self.reconcile_table_lock_pending(pending, budget).await?;
         return Err(err);
       }
     };
-    if conflict {
+    if gone {
       self.reconcile_table_lock_pending(pending, budget).await?;
       return Ok(TableLockAcquire::Conflict);
     }
     self.table_lock_empty.remove_pending(pending.req_id);
     Ok(TableLockAcquire::Acquired)
+  }
+
+  /// Verifies that one durable holder row still matches the acquisition
+  /// generation and that its owning node lease is live.
+  pub async fn verify_table_lock_grant(
+    &self,
+    scope: TableLockScope,
+    holder: TableLockHolderId,
+    mode: u8,
+    epoch: u64,
+    budget: TimeoutBudget,
+  ) -> Result<bool> {
+    let TableLockScope {
+      org_id,
+      db_id,
+      table_id,
+    } = scope;
+    let TableLockHolderId {
+      holder_id,
+      owner_id,
+    } = holder;
+    let key = table_lock_holder_key(org_id, db_id, table_id, owner_id, holder_id, mode, epoch);
+    let start_ts = self.backend.tso().await?;
+    let Some(raw) = self.get_at(&key, start_ts, budget).await? else {
+      return Ok(false);
+    };
+    let Ok(row) = TableLockHolder::decode(&raw) else {
+      return Ok(false);
+    };
+    if row.owner_id != owner_id || row.mode != mode || row.epoch != epoch {
+      return Ok(false);
+    }
+    Ok(!self.table_lock_owner_gone(owner_id, tso_physical_ms(start_ts), budget).await?)
   }
 
   /// Reconciles one unconfirmed application against the durable holder rows.
@@ -646,9 +537,7 @@ impl<B: KvClient> Catalog<B> {
   /// Checks whether any live holder conflicts with `mode` without writing.
   ///
   /// Reads the guard summary with one point lookup and scans holder rows only
-  /// when the summary advertises a potentially conflicting mode. Weak
-  /// autocommit statement locks have no durable row, so only durable holders
-  /// appear here; active weak locks are compatible with weak modes.
+  /// when the summary advertises a potentially conflicting mode.
   pub async fn check_table_lock_conflict(
     &self,
     scope: TableLockScope,
@@ -683,7 +572,7 @@ impl<B: KvClient> Catalog<B> {
     }
     let pair_li = self.scan_at(&prefix, &end, start_ts, budget).await?;
     for (key, raw) in &pair_li {
-      let Some((_, _, _, row_owner, row_holder, _)) = parse_table_lock_holder_key(key) else {
+      let Some((_, _, _, row_owner, row_holder, _, _)) = parse_table_lock_holder_key(key) else {
         continue;
       };
       if row_owner == holder.owner_id && row_holder == holder.holder_id {
@@ -741,7 +630,6 @@ impl<B: KvClient> Catalog<B> {
       holder_id,
       owner_id,
     } = holder;
-    let holder_key = table_lock_holder_key(org_id, db_id, table_id, owner_id, holder_id, mode);
     let guard_key = table_lock_guard_key(org_id, db_id, table_id);
     let prefix = table_lock_holder_prefix(org_id, db_id, table_id);
     let end = strinc(&prefix).ok_or(Error::CorruptKey)?;
@@ -751,29 +639,28 @@ impl<B: KvClient> Catalog<B> {
         return Err(Error::Kv(KvError::Base(AnydbBaseError::Timeout(kind))));
       }
       let start_ts = self.backend.tso().await?;
-      let Some(raw) = self.get_at(&holder_key, start_ts, budget).await? else {
-        return Ok(false);
-      };
-      let Ok(holder) = TableLockHolder::decode(&raw) else {
-        return Ok(false);
-      };
-      if holder.owner_id != owner_id {
-        return Ok(false);
-      }
       let guard_raw = self.get_at(&guard_key, start_ts, budget).await?;
       let guard = decode_guard(guard_raw.as_deref())?;
       let pair_li = self.scan_at(&prefix, &end, start_ts, budget).await?;
+      let mut target_key = None;
       let mut other_exists = false;
       let mut mode_mask = 0_u16;
       for (key, _) in &pair_li {
-        if *key == holder_key {
+        let Some((_, _, _, row_owner, row_holder, row_mode, _)) =
+          parse_table_lock_holder_key(key)
+        else {
+          continue;
+        };
+        if row_owner == owner_id && row_holder == holder_id && row_mode == mode {
+          target_key = Some(key.clone());
           continue;
         }
         other_exists = true;
-        if let Some((_, _, _, _, _, row_mode)) = parse_table_lock_holder_key(key) {
-          mode_mask |= 1_u16 << row_mode;
-        }
+        mode_mask |= 1_u16 << row_mode;
       }
+      let Some(holder_key) = target_key else {
+        return Ok(false);
+      };
       let mut mutation_li = Vec::with_capacity(2);
       mutation_li.push(MutationEntry::delete(&holder_key).with_assertion(Assertion::Exist));
       if other_exists {
