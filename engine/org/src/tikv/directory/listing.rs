@@ -1,9 +1,10 @@
 //! Database resource point reads and visibility-filtered listings.
 
+use core::slice::from_ref;
 use std::time::Instant;
 
 use anydb_base::{DatabaseId, OrgId, PrefixRange, TimeoutBudget, next_key, tso_physical_ms};
-use anydb_kv::{ReadMode, ScanReq};
+use anydb_kv::{GetReq, ReadMode, ScanReq};
 
 use super::{
   super::{REQUEST_SOURCE, TiKvOrgStore, provision::parse_install_locator},
@@ -14,12 +15,37 @@ use crate::{
   error::check_budget,
   key::{
     db_install_key, db_org_index_key, db_resource_key, db_resource_prefix, decode_u64_be,
-    org_role_key, parse_db_resource_key,
+    org_role_key, parse_db_resource_key, user_key,
   },
-  model::{DbResourceEntry, DbResourcePage, DbResourceState, DbResourceVisibility},
+  model::{DbResourceEntry, DbResourcePage, DbResourceState, DbResourceVisibility, UserRecord},
 };
 
 impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
+  /// Reads one batch of keys at the same snapshot timestamp.
+  pub(super) async fn get_many(
+    &self,
+    key_li: &[Vec<u8>],
+    ts: u64,
+    budget: TimeoutBudget,
+  ) -> Result<Vec<Option<Vec<u8>>>> {
+    if key_li.is_empty() {
+      return Ok(Vec::new());
+    }
+    let req = GetReq {
+      key_li: key_li.to_vec(),
+      ts,
+      mode: ReadMode::Leader,
+      budget,
+      now: Instant::now(),
+      request_source: Some(REQUEST_SOURCE.into()),
+    };
+    let value_li = self.backend.get(req).await?;
+    if value_li.len() != key_li.len() {
+      return Err(Error::CorruptValue);
+    }
+    Ok(value_li)
+  }
+
   /// Resolves the owning organization of `db_id` in O(1).
   pub async fn org_of_db(&self, db_id: DatabaseId, budget: TimeoutBudget) -> Result<Option<OrgId>> {
     check_budget(&budget)?;
@@ -105,7 +131,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
     };
     let limit = limit.clamp(1, DB_RESOURCE_PAGE_MAX) as usize;
     let prefix = db_resource_prefix(org_id);
-    let begin = match after {
+    let mut begin = match after {
       Some(id) => next_key(&db_resource_key(org_id, id)),
       None => prefix.clone(),
     };
@@ -116,52 +142,71 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
     if begin >= end {
       return Ok(DbResourcePage::default());
     }
-    let pair_li = self
-      .backend
-      .scan(ScanReq {
-        begin,
-        end,
-        limit: u32::try_from(limit + 1).unwrap_or(u32::MAX),
-        ts,
-        mode: ReadMode::Leader,
-        busy_threshold_ms: 0,
-        not_fill_cache: true,
-        request_source: REQUEST_SOURCE.into(),
-        budget,
-        now: Instant::now(),
-      })
-      .await?;
-    let fetched_full = pair_li.len() == limit + 1;
-    let mut entry_li = Vec::with_capacity(limit);
-    let mut next_after = None;
-    let mut last_id = None;
-    for (key, raw) in &pair_li {
-      let Some((key_org, db_id)) = parse_db_resource_key(key) else {
-        return Err(Error::CorruptKey);
-      };
-      if key_org != org_id {
-        return Err(Error::CorruptKey);
-      }
-      let resource = DbResource::decode(raw)?;
-      if resource.org_id != org_id || resource.db_id != db_id {
-        return Err(Error::CorruptValue);
-      }
-      let state = self.db_resource_state(&meta, &resource, ts, budget).await?;
-      last_id = Some(db_id);
-      if visibility == DbResourceVisibility::Published && state != DbResourceState::Published {
-        continue;
-      }
-      entry_li.push(DbResourceEntry { resource, state });
-      if entry_li.len() == limit {
+    let mut entry_li: Vec<DbResourceEntry> = Vec::with_capacity(limit);
+    loop {
+      check_budget(&budget)?;
+      if begin >= end {
         break;
       }
-    }
-    if fetched_full || pair_li.len() > entry_li.len() {
-      next_after = last_id;
+      let pair_li = self
+        .backend
+        .scan(ScanReq {
+          begin: begin.clone(),
+          end: end.clone(),
+          limit: u32::try_from(limit + 1).unwrap_or(u32::MAX),
+          ts,
+          mode: ReadMode::Leader,
+          busy_threshold_ms: 0,
+          not_fill_cache: true,
+          request_source: REQUEST_SOURCE.into(),
+          budget,
+          now: Instant::now(),
+        })
+        .await?;
+      let Some(last_key) = pair_li.last().map(|(key, _)| key.clone()) else {
+        break;
+      };
+      let exhausted = pair_li.len() < limit + 1;
+      let mut resource_li = Vec::with_capacity(pair_li.len());
+      for (key, raw) in &pair_li {
+        let Some((key_org, db_id)) = parse_db_resource_key(key) else {
+          return Err(Error::CorruptKey);
+        };
+        if key_org != org_id {
+          return Err(Error::CorruptKey);
+        }
+        let resource = DbResource::decode(raw)?;
+        if resource.org_id != org_id || resource.db_id != db_id {
+          return Err(Error::CorruptValue);
+        }
+        resource_li.push(resource);
+      }
+      let state_li = self
+        .db_resource_state_li(&meta, &resource_li, ts, budget)
+        .await?;
+      for (resource, state) in resource_li.into_iter().zip(state_li) {
+        if visibility == DbResourceVisibility::Published && state != DbResourceState::Published {
+          continue;
+        }
+        if entry_li.len() == limit {
+          // One more readable row exists after a full page, so the cursor is
+          // the last entry actually returned.
+          let next_after = entry_li.last().map(|entry| entry.resource.db_id);
+          return Ok(DbResourcePage {
+            entry_li,
+            next_after,
+          });
+        }
+        entry_li.push(DbResourceEntry { resource, state });
+      }
+      if exhausted {
+        break;
+      }
+      begin = next_key(&last_key);
     }
     Ok(DbResourcePage {
       entry_li,
-      next_after,
+      next_after: None,
     })
   }
 
@@ -172,55 +217,103 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
     ts: u64,
     budget: TimeoutBudget,
   ) -> Result<DbResourceState> {
-    if resource.is_retired() {
-      return Ok(DbResourceState::Retired);
+    let state_li = self
+      .db_resource_state_li(meta, from_ref(resource), ts, budget)
+      .await?;
+    state_li.into_iter().next().ok_or(Error::CorruptValue)
+  }
+
+  /// Derives the visibility state of a batch of resources at one snapshot.
+  async fn db_resource_state_li(
+    &self,
+    meta: &OrgMeta,
+    resource_li: &[DbResource],
+    ts: u64,
+    budget: TimeoutBudget,
+  ) -> Result<Vec<DbResourceState>> {
+    let mut state_li = vec![DbResourceState::Unpublished; resource_li.len()];
+    let mut install_idx_li = Vec::with_capacity(resource_li.len());
+    let mut install_key_li = Vec::with_capacity(resource_li.len());
+    for (idx, resource) in resource_li.iter().enumerate() {
+      if resource.is_retired() {
+        state_li[idx] = DbResourceState::Retired;
+        continue;
+      }
+      install_idx_li.push(idx);
+      install_key_li.push(db_install_key(resource.org_id, resource.generation));
     }
-    let Some(install_raw) = self
-      .get_one(
-        &db_install_key(resource.org_id, resource.generation),
-        ts,
-        budget,
-      )
-      .await?
-    else {
-      return Ok(DbResourceState::Unpublished);
-    };
-    let locator = parse_install_locator(&install_raw)?;
-    if locator.db_id != resource.db_id {
-      return Err(Error::CorruptValue);
+    let install_raw_li = self.get_many(&install_key_li, ts, budget).await?;
+    let mut live_li = Vec::with_capacity(install_idx_li.len());
+    let mut role_key_li = Vec::with_capacity(install_idx_li.len());
+    for (idx, install_raw) in install_idx_li.into_iter().zip(install_raw_li) {
+      let Some(install_raw) = install_raw else {
+        continue;
+      };
+      let locator = parse_install_locator(&install_raw)?;
+      let resource = &resource_li[idx];
+      if locator.db_id != resource.db_id {
+        return Err(Error::CorruptValue);
+      }
+      if !locator.ready {
+        continue;
+      }
+      if meta.suspended || !meta.enabled_engine_set.contains(resource.engine) {
+        state_li[idx] = DbResourceState::Unavailable;
+        continue;
+      }
+      role_key_li.push(org_role_key(resource.org_id, resource.engine, locator.role_id));
+      live_li.push((idx, locator));
     }
-    if !locator.ready {
-      return Ok(DbResourceState::Unpublished);
-    }
-    if meta.suspended || !meta.enabled_engine_set.contains(resource.engine) {
-      return Ok(DbResourceState::Unavailable);
-    }
-    let Some(role_raw) = self
-      .get_one(
-        &org_role_key(resource.org_id, resource.engine, locator.role_id),
-        ts,
-        budget,
-      )
-      .await?
-    else {
-      return Ok(DbResourceState::Unavailable);
-    };
-    let role = OrgRole::decode(&role_raw)?;
-    if role.org_id != resource.org_id
-      || role.engine != resource.engine
-      || role.role_id != locator.role_id
-      || role.allowed_db_id != Some(resource.db_id)
-    {
-      return Err(Error::CorruptValue);
-    }
+    let role_raw_li = self.get_many(&role_key_li, ts, budget).await?;
     let now_us = tso_physical_ms(ts).saturating_mul(1_000);
-    let live = role.can_login
-      && role.conn_limit != 0
-      && role.valid_until_us.is_none_or(|until| until > now_us);
-    Ok(if live {
-      DbResourceState::Published
-    } else {
-      DbResourceState::Unavailable
-    })
+    let mut user_li = Vec::with_capacity(live_li.len());
+    let mut user_key_li = Vec::with_capacity(live_li.len());
+    for ((idx, locator), role_raw) in live_li.into_iter().zip(role_raw_li) {
+      let resource = &resource_li[idx];
+      let Some(role_raw) = role_raw else {
+        state_li[idx] = DbResourceState::Unavailable;
+        continue;
+      };
+      let role = OrgRole::decode(&role_raw)?;
+      if role.org_id != resource.org_id
+        || role.engine != resource.engine
+        || role.role_id != locator.role_id
+        || role.allowed_db_id != Some(resource.db_id)
+      {
+        return Err(Error::CorruptValue);
+      }
+      let live = role.can_login
+        && role.conn_limit != 0
+        && role.valid_until_us.is_none_or(|until| until > now_us);
+      if !live {
+        state_li[idx] = DbResourceState::Unavailable;
+        continue;
+      }
+      match role.user_id {
+        Some(user_id) => {
+          user_key_li.push(user_key(resource.org_id, user_id));
+          user_li.push((idx, user_id));
+        }
+        None => state_li[idx] = DbResourceState::Published,
+      }
+    }
+    let user_raw_li = self.get_many(&user_key_li, ts, budget).await?;
+    for ((idx, user_id), user_raw) in user_li.into_iter().zip(user_raw_li) {
+      let resource = &resource_li[idx];
+      let Some(user_raw) = user_raw else {
+        state_li[idx] = DbResourceState::Unavailable;
+        continue;
+      };
+      let user = UserRecord::decode(&user_raw)?;
+      if user.org_id != resource.org_id || user.user_id != user_id {
+        return Err(Error::CorruptValue);
+      }
+      state_li[idx] = if user.disabled {
+        DbResourceState::Unavailable
+      } else {
+        DbResourceState::Published
+      };
+    }
+    Ok(state_li)
   }
 }

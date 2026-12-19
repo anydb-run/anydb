@@ -2,12 +2,15 @@
 
 use std::{collections::hash_map::Entry, time::Instant};
 
-use anydb_base::{OrgId, PrefixRange, TimeoutBudget, next_key};
+use anydb_base::{DatabaseId, OrgId, PrefixRange, TimeoutBudget, next_key};
 use anydb_kv::{ReadMode, ScanReq};
-use ihash::{HashMap, HashMapExt};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use super::{
-  super::{REQUEST_SOURCE, TiKvOrgStore, provision::parse_install_locator},
+  super::{
+    REQUEST_SOURCE, TiKvOrgStore,
+    provision::{InstallLocator, parse_install_locator},
+  },
   DB_RESOURCE_PAGE_MAX,
 };
 use crate::{
@@ -22,6 +25,17 @@ use crate::{
 
 /// Reservation map of one org keyed by provision token and engine tag.
 type ReservationMap = HashMap<(u64, u8), DbReservation>;
+
+/// One readable resource candidate before its org binding is verified.
+struct Candidate {
+  org_id: OrgId,
+  db_id: DatabaseId,
+  resource: DbResource,
+  locator: InstallLocator,
+  source: u64,
+  binding: u64,
+  ticket: u64,
+}
 
 impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
   /// Pages every provisioned database resource in the directory, including
@@ -40,7 +54,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
     let ts = self.backend.tso().await?;
     let limit = limit.clamp(1, DB_RESOURCE_PAGE_MAX) as usize;
     let prefix = db_resource_all_prefix();
-    let begin = match after {
+    let mut begin = match after {
       Some(cursor) => next_key(&db_resource_key(cursor.org_id, cursor.db_id)),
       None => prefix.clone(),
     };
@@ -51,146 +65,192 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
     if begin >= end {
       return Ok(BillingResourcePage::default());
     }
-    let pair_li = self
-      .backend
-      .scan(ScanReq {
-        begin,
-        end,
-        limit: u32::try_from(limit + 1).unwrap_or(u32::MAX),
-        ts,
-        mode: ReadMode::Leader,
-        busy_threshold_ms: 0,
-        not_fill_cache: true,
-        request_source: REQUEST_SOURCE.into(),
-        budget,
-        now: Instant::now(),
-      })
-      .await?;
     let mut org_meta_map = HashMap::new();
     let mut request_map: HashMap<OrgId, ReservationMap> = HashMap::new();
     let mut binding_map: HashMap<(u64, u64), OrgId> = HashMap::new();
-    let mut entry_li = Vec::with_capacity(limit);
-    let mut last_cursor = None;
-    for (key, raw) in &pair_li {
-      if entry_li.len() == limit {
+    let mut entry_li: Vec<BillingResource> = Vec::with_capacity(limit);
+    loop {
+      check_budget(&budget)?;
+      if begin >= end {
         break;
       }
-      let Some((org_id, db_id)) = parse_db_resource_key(key) else {
-        return Err(Error::CorruptKey);
+      let pair_li = self
+        .backend
+        .scan(ScanReq {
+          begin: begin.clone(),
+          end: end.clone(),
+          limit: u32::try_from(limit + 1).unwrap_or(u32::MAX),
+          ts,
+          mode: ReadMode::Leader,
+          busy_threshold_ms: 0,
+          not_fill_cache: true,
+          request_source: REQUEST_SOURCE.into(),
+          budget,
+          now: Instant::now(),
+        })
+        .await?;
+      let Some(last_key) = pair_li.last().map(|(key, _)| key.clone()) else {
+        break;
       };
-      let resource = DbResource::decode(raw)?;
-      if resource.org_id != org_id || resource.db_id != db_id {
-        return Err(Error::CorruptValue);
-      }
-      last_cursor = Some(BillingCursor { org_id, db_id });
-      if let Entry::Vacant(slot) = org_meta_map.entry(org_id) {
-        let meta = self
-          .org_at(org_id, ts, budget)
-          .await?
-          .ok_or(Error::UnknownOrg)?;
-        slot.insert(meta);
-      }
-      if let Entry::Vacant(slot) = request_map.entry(org_id) {
-        let mut reservation_map = HashMap::new();
-        for (request_key, request_raw) in self
-          .scan_all(db_request_org_prefix(org_id), ts, budget)
-          .await?
-        {
-          let Some((key_org, source, namespace, ticket)) = parse_db_request_key(&request_key)
-          else {
-            return Err(Error::CorruptKey);
-          };
-          if key_org != org_id {
-            return Err(Error::CorruptKey);
-          }
-          if request_raw == [0] {
-            continue;
-          }
-          let reservation = DbReservation::decode(org_id, &request_raw)?;
-          if reservation.source != source
-            || reservation.namespace != namespace
-            || reservation.ticket != ticket
-          {
-            return Err(Error::CorruptValue);
-          }
-          if reservation_map
-            .insert((reservation.token, reservation.engine as u8), reservation)
-            .is_some()
-          {
-            return Err(Error::CorruptValue);
-          }
+      let exhausted = pair_li.len() < limit + 1;
+      let mut resource_li = Vec::with_capacity(pair_li.len());
+      for (key, raw) in &pair_li {
+        let Some((org_id, db_id)) = parse_db_resource_key(key) else {
+          return Err(Error::CorruptKey);
+        };
+        let resource = DbResource::decode(raw)?;
+        if resource.org_id != org_id || resource.db_id != db_id {
+          return Err(Error::CorruptValue);
         }
-        slot.insert(reservation_map);
+        resource_li.push((org_id, db_id, resource));
       }
-      let Some(install_raw) = self
-        .get_one(&db_install_key(org_id, resource.generation), ts, budget)
-        .await?
-      else {
-        continue;
-      };
-      let locator = parse_install_locator(&install_raw)?;
-      if locator.db_id != resource.db_id {
-        return Err(Error::CorruptValue);
-      }
-      if !locator.ready {
-        continue;
-      }
-      let Some(reservation) = request_map
-        .get(&org_id)
-        .and_then(|map| map.get(&(resource.generation, resource.engine as u8)))
-      else {
-        continue;
-      };
-      if reservation.org_id != org_id
-        || reservation.engine != resource.engine
-        || reservation.namespace != resource.namespace
-      {
-        return Err(Error::CorruptValue);
-      }
-      let pair = (reservation.source, reservation.binding);
-      let bound_org = match binding_map.entry(pair) {
-        Entry::Occupied(slot) => *slot.get(),
-        Entry::Vacant(slot) => {
-          let Some(raw) = self
-            .get_one(&org_binding_key(pair.0, pair.1), ts, budget)
+      for &(org_id, _, _) in &resource_li {
+        if let Entry::Vacant(slot) = org_meta_map.entry(org_id) {
+          let meta = self
+            .org_at(org_id, ts, budget)
             .await?
-          else {
-            return Err(Error::CorruptKey);
-          };
-          let bound = OrgId::new(decode_u64_be(&raw)?);
-          slot.insert(bound);
-          bound
+            .ok_or(Error::UnknownOrg)?;
+          slot.insert(meta);
         }
-      };
-      if bound_org != org_id {
-        return Err(Error::CorruptValue);
+        if let Entry::Vacant(slot) = request_map.entry(org_id) {
+          let mut reservation_map = HashMap::new();
+          for (request_key, request_raw) in self
+            .scan_all(db_request_org_prefix(org_id), ts, budget)
+            .await?
+          {
+            let Some((key_org, source, namespace, ticket)) = parse_db_request_key(&request_key)
+            else {
+              return Err(Error::CorruptKey);
+            };
+            if key_org != org_id {
+              return Err(Error::CorruptKey);
+            }
+            if request_raw == [0] {
+              continue;
+            }
+            let reservation = DbReservation::decode(org_id, &request_raw)?;
+            if reservation.source != source
+              || reservation.namespace != namespace
+              || reservation.ticket != ticket
+            {
+              return Err(Error::CorruptValue);
+            }
+            if reservation_map
+              .insert((reservation.token, reservation.engine as u8), reservation)
+              .is_some()
+            {
+              return Err(Error::CorruptValue);
+            }
+          }
+          slot.insert(reservation_map);
+        }
       }
-      let meta = org_meta_map.get(&org_id).ok_or(Error::UnknownOrg)?;
-      let retired = resource.is_retired();
-      entry_li.push(BillingResource {
-        org_id,
-        org_name: meta.name.clone(),
-        db_id,
-        engine: resource.engine,
-        name: resource.name,
-        namespace: resource.namespace,
-        source: reservation.source,
-        binding: reservation.binding,
-        ticket: reservation.ticket,
-        generation: resource.generation,
-        user_id: locator.user_id,
-        role_id: locator.role_id,
-        retired,
-      });
+      let install_key_li: Vec<Vec<u8>> = resource_li
+        .iter()
+        .map(|(org_id, _, resource)| db_install_key(*org_id, resource.generation))
+        .collect();
+      let install_raw_li = self.get_many(&install_key_li, ts, budget).await?;
+      let mut candidate_li = Vec::with_capacity(resource_li.len());
+      for ((org_id, db_id, resource), install_raw) in resource_li.into_iter().zip(install_raw_li) {
+        let Some(install_raw) = install_raw else {
+          continue;
+        };
+        let locator = parse_install_locator(&install_raw)?;
+        if locator.db_id != resource.db_id {
+          return Err(Error::CorruptValue);
+        }
+        if !locator.ready {
+          continue;
+        }
+        let Some(reservation) = request_map
+          .get(&org_id)
+          .and_then(|map| map.get(&(resource.generation, resource.engine as u8)))
+        else {
+          continue;
+        };
+        if reservation.org_id != org_id
+          || reservation.engine != resource.engine
+          || reservation.namespace != resource.namespace
+        {
+          return Err(Error::CorruptValue);
+        }
+        candidate_li.push(Candidate {
+          org_id,
+          db_id,
+          resource,
+          locator,
+          source: reservation.source,
+          binding: reservation.binding,
+          ticket: reservation.ticket,
+        });
+      }
+      let mut seen_pair = HashSet::new();
+      let mut missing_pair_li = Vec::new();
+      for candidate in &candidate_li {
+        let pair = (candidate.source, candidate.binding);
+        if !binding_map.contains_key(&pair) && seen_pair.insert(pair) {
+          missing_pair_li.push(pair);
+        }
+      }
+      let binding_key_li: Vec<Vec<u8>> = missing_pair_li
+        .iter()
+        .map(|pair| org_binding_key(pair.0, pair.1))
+        .collect();
+      let binding_raw_li = self.get_many(&binding_key_li, ts, budget).await?;
+      for (pair, raw) in missing_pair_li.into_iter().zip(binding_raw_li) {
+        let Some(raw) = raw else {
+          return Err(Error::CorruptKey);
+        };
+        let bound_org = OrgId::new(decode_u64_be(&raw)?);
+        binding_map.insert(pair, bound_org);
+      }
+      for candidate in candidate_li {
+        let bound_org = *binding_map
+          .get(&(candidate.source, candidate.binding))
+          .ok_or(Error::CorruptKey)?;
+        if bound_org != candidate.org_id {
+          return Err(Error::CorruptValue);
+        }
+        if entry_li.len() == limit {
+          // One more readable row exists after a full page, so the cursor is
+          // the last entry actually returned.
+          let next_after = entry_li.last().map(|entry| BillingCursor {
+            org_id: entry.org_id,
+            db_id: entry.db_id,
+          });
+          return Ok(BillingResourcePage {
+            entry_li,
+            next_after,
+          });
+        }
+        let meta = org_meta_map
+          .get(&candidate.org_id)
+          .ok_or(Error::UnknownOrg)?;
+        let retired = candidate.resource.is_retired();
+        entry_li.push(BillingResource {
+          org_id: candidate.org_id,
+          org_name: meta.name.clone(),
+          db_id: candidate.db_id,
+          engine: candidate.resource.engine,
+          name: candidate.resource.name,
+          namespace: candidate.resource.namespace,
+          source: candidate.source,
+          binding: candidate.binding,
+          ticket: candidate.ticket,
+          generation: candidate.resource.generation,
+          user_id: candidate.locator.user_id,
+          role_id: candidate.locator.role_id,
+          retired,
+        });
+      }
+      if exhausted {
+        break;
+      }
+      begin = next_key(&last_key);
     }
-    let next_after = if entry_li.len() == limit || pair_li.len() > limit {
-      last_cursor
-    } else {
-      None
-    };
     Ok(BillingResourcePage {
       entry_li,
-      next_after,
+      next_after: None,
     })
   }
 }

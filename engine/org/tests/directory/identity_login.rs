@@ -1,6 +1,7 @@
 //! Scoped cold-login footprint, identity cache accounting and invalidation.
 
-use std::{error, time::Instant};
+use core::cell::Cell;
+use std::{error, rc::Rc, time::Instant};
 
 use anydb_base::{
   AuthCredential, EngineKind, Error as BaseError, LeaseOwnerId, OrgId, RoleId, TimeoutBudget,
@@ -8,11 +9,20 @@ use anydb_base::{
 };
 use anydb_engine_spi::EngineAuthSpi;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_org::{AclRecord, OrgInvalidation, OrgLoader, OrgPlane, OrgSnapshot, TiKvOrgStore};
-use hio::MockRuntime;
+use anydb_org::{
+  AclRecord, ConnLeaseStore, OrgInvalidation, OrgLoader, OrgPlane, OrgSnapshot, TiKvOrgStore,
+};
+use hio::{MockRuntime, time::try_set_wall_clock_us};
 use hio_sync::AbortSource;
 
-use crate::support::{login::login_snapshot, *};
+use crate::support::{
+  clock_client::{ClockClient, clock_hour},
+  gate_client::{GatedClient, ReadGate},
+  login::login_snapshot,
+  *,
+};
+
+const HOUR_MS: u64 = 3_600_000;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -383,6 +393,148 @@ fn identity_bucket_tracks_name_invalidation() -> TestResult {
     assert_eq!(plane.name_bucket_entry_cnt(), 1);
     plane.clear();
     assert_eq!(plane.name_bucket_entry_cnt(), 0);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+async fn cold_login_role<L: OrgLoader, S: ConnLeaseStore>(
+  plane: &OrgPlane<L, S>,
+  role: &str,
+  token: &hio_sync::AbortToken,
+) -> Result<(), BaseError> {
+  let login = format!("{role}@acme");
+  let request = req(EngineKind::Pg, &login, "1", false);
+  plane
+    .resolve_auth(&request, TimeoutBudget::empty(), token)
+    .await
+    .map(|_| ())
+}
+
+#[test]
+fn concurrent_cold_logins_of_distinct_roles_do_not_block_each_other() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let mut snapshot = login_snapshot();
+    snapshot.role_li[0].role_id = RoleId::new(100);
+    snapshot.role_li[0].name = "role0".into();
+    for idx in 1..8 {
+      let mut role = snapshot.role_li[0].clone();
+      role.role_id = RoleId::new(100 + idx as u64);
+      role.name = format!("role{idx}").into();
+      snapshot.role_li.push(role);
+    }
+    let gate = ReadGate::new();
+    let client = GatedClient::new(cluster, codec, Rc::clone(&gate));
+    write_snapshot(&client, None, &snapshot, TimeoutBudget::empty()).await?;
+    let store = TiKvOrgStore::new(client);
+    let plane = OrgPlane::with_node(8, store.clone(), store, 1, 1, LeaseOwnerId::default())?;
+    gate.arm();
+    let abort = AbortSource::new();
+    let token = abort.token();
+    let done = Cell::new(false);
+    let work = async {
+      let results = hio::join(
+        hio::join(
+          hio::join(
+            cold_login_role(&plane, "role0", &token),
+            cold_login_role(&plane, "role1", &token),
+          ),
+          hio::join(
+            cold_login_role(&plane, "role2", &token),
+            cold_login_role(&plane, "role3", &token),
+          ),
+        ),
+        hio::join(
+          hio::join(
+            cold_login_role(&plane, "role4", &token),
+            cold_login_role(&plane, "role5", &token),
+          ),
+          hio::join(
+            cold_login_role(&plane, "role6", &token),
+            cold_login_role(&plane, "role7", &token),
+          ),
+        ),
+      )
+      .await;
+      done.set(true);
+      gate.entered.notify_one();
+      results
+    };
+    let opener = async {
+      while !done.get() {
+        gate.entered.notified().await;
+        if done.get() {
+          break;
+        }
+        gate.open_all();
+      }
+      gate.open_all();
+    };
+    let (results, ()) = hio::join(work, opener).await;
+    let (((r0, r1), (r2, r3)), ((r4, r5), (r6, r7))) = results;
+    for (idx, result) in [r0, r1, r2, r3, r4, r5, r6, r7].into_iter().enumerate() {
+      assert!(result.is_ok(), "role{idx} cold login failed: {result:?}");
+    }
+    assert_eq!(plane.cached_identity_cnt(), 8);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn expired_roles_follow_pd_tso_clock_not_local_wall_clock() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let codec = cluster.codec("anydb")?;
+    let client = ClockClient::new(cluster, codec);
+    let store = TiKvOrgStore::new(client.clone());
+    clock_hour(4);
+    try_set_wall_clock_us(4 * HOUR_MS * 1_000).expect("wall clock");
+    let mut snapshot = login_snapshot();
+    let org_id = snapshot.meta.org_id;
+    snapshot.role_li[0].valid_until_us = Some((4 * HOUR_MS - 60_000) * 1_000);
+    let mut maria = snapshot.role_li[0].clone();
+    maria.engine = EngineKind::MariaDb;
+    maria.role_id = RoleId::new(4);
+    snapshot.role_li.push(maria);
+    write_snapshot(&client, None, &snapshot, TimeoutBudget::empty()).await?;
+    let plane = OrgPlane::with_node(8, store.clone(), store, 1, 1, LeaseOwnerId::default())?;
+    let abort = AbortSource::new();
+    let token = abort.token();
+    // Rolling the host wall clock back one hour must not revive an expired role.
+    try_set_wall_clock_us(3 * HOUR_MS * 1_000).expect("wall clock");
+    let pg_req = req(EngineKind::Pg, "app@acme", "1", false);
+    assert!(matches!(
+      plane
+        .resolve_auth(&pg_req, TimeoutBudget::empty(), &token)
+        .await,
+      Err(BaseError::Auth)
+    ));
+    let maria_req = req(EngineKind::MariaDb, "app@acme", "1", false);
+    assert!(matches!(
+      plane
+        .resolve_auth(&maria_req, TimeoutBudget::empty(), &token)
+        .await,
+      Err(BaseError::Auth)
+    ));
+    // A live role stays accepted even after the wall clock jumps forward.
+    let mut live = snapshot.clone();
+    for role in &mut live.role_li {
+      role.valid_until_us = Some((4 * HOUR_MS + 2 * HOUR_MS) * 1_000);
+    }
+    let commit = write_snapshot(&client, Some(&snapshot), &live, TimeoutBudget::empty()).await?;
+    plane.apply_invalidation(OrgInvalidation::org(org_id, commit));
+    try_set_wall_clock_us(5 * HOUR_MS * 1_000).expect("wall clock");
+    assert!(
+      plane
+        .resolve_auth(&pg_req, TimeoutBudget::empty(), &token)
+        .await
+        .is_ok()
+    );
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

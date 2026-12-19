@@ -14,7 +14,7 @@
 use core::{array::from_fn, fmt};
 use std::{cell::RefCell, rc::Rc, time::Instant};
 
-use anydb_base::{BoundedLru, EngineKind, OrgId, RoleId, Tso, UserId};
+use anydb_base::{BoundedLru, EngineKind, OrgId, RoleId, SingleFlight, Tso, UserId};
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt};
 
@@ -56,6 +56,9 @@ pub struct OrgInvalidation {
   /// Commit timestamp of the transaction that wrote the change.
   pub commit_ts: Tso,
 }
+
+/// Single-flight key of one scoped identity load.
+pub(crate) type IdentityFlightKey = (LocalHipStr<'static>, EngineKind, LocalHipStr<'static>);
 
 impl OrgInvalidation {
   /// Invalidates one org.
@@ -385,6 +388,8 @@ pub struct OrgCache {
   pub(crate) lru: BoundedLru<OrgId, Rc<OrgEntry>>,
   pub(crate) meta: RefCell<CacheMeta>,
   pub(crate) identity: RefCell<IdentityCache>,
+  /// Per-role single-flight table for cold identity loads.
+  pub(crate) identity_flight: SingleFlight<IdentityFlightKey>,
 }
 
 impl OrgCache {
@@ -398,6 +403,7 @@ impl OrgCache {
     Ok(Self {
       lru,
       identity: RefCell::new(IdentityCache::new(cap)),
+      identity_flight: SingleFlight::new(),
       meta: RefCell::new(CacheMeta {
         cap,
         name_index: HashMap::with_capacity(cap),
@@ -615,6 +621,8 @@ impl OrgCache {
         self.lru.clear();
         meta.name_index.clear();
         meta.neg.clear();
+        meta.pos_bucket.clear();
+        meta.neg_bucket.clear();
         meta.clear_gen = meta.clear_gen.saturating_add(1);
         meta.global_commit_ts = meta.global_commit_ts.max(msg.commit_ts);
         drop(meta);

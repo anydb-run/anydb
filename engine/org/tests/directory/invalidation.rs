@@ -378,6 +378,20 @@ fn missing_name_probe(cap: usize, orgs: usize, absent: usize) -> Result<(u64, u6
 }
 
 #[test]
+fn all_invalidation_clears_resident_and_negative_name_buckets() -> TestResult {
+  let cache = OrgCache::new(4)?;
+  cache.install(snapshot(EnabledEngineSet::ALL, false, 0, 0, -1));
+  cache.mark_absent("ghost");
+  assert!(cache.name_bucket_entry_cnt() >= 2);
+  cache.apply_invalidation(OrgInvalidation::all(Tso::new(500)));
+  assert_eq!(cache.resident_cnt(), 0);
+  assert_eq!(cache.name_bucket_entry_cnt(), 0);
+  assert!(cache.org_by_name("acme").is_none());
+  assert!(!cache.is_absent("ghost"));
+  Ok(())
+}
+
+#[test]
 fn a_missing_name_invalidation_examines_no_resident_entry() -> TestResult {
   let (small_probe, small_resident) = missing_name_probe(64, 64, 256)?;
   let (large_probe, large_resident) = missing_name_probe(65_536, 65_536, 4_096)?;

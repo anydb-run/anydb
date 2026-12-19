@@ -505,6 +505,34 @@ fn rename_swaps_unique_index_and_keeps_old_ticket_on_the_same_resource() -> Test
     assert_eq!(renamed.name.as_str(), "market");
     assert_eq!(renamed.db_id, db_id);
     assert_eq!(renamed.generation, generation);
+    assert!(matches!(
+      store
+        .rename_db(
+          DbRename {
+            org_id: org,
+            db_id,
+            generation,
+            old_name: "completely_wrong",
+            new_name: "market",
+          },
+          budget,
+        )
+        .await,
+      Err(Error::RequestConflict)
+    ));
+    let noop = store
+      .rename_db(
+        DbRename {
+          org_id: org,
+          db_id,
+          generation,
+          old_name: "market",
+          new_name: "market",
+        },
+        budget,
+      )
+      .await?;
+    assert_eq!(noop.name.as_str(), "market");
 
     let resource = store
       .get_db_resource(org, db_id, budget)
@@ -1071,6 +1099,9 @@ fn billing_resource_pages_join_reservations_and_include_retiring_rows() -> TestR
         .windows(2)
         .all(|pair| { (pair[0].org_id, pair[0].db_id) < (pair[1].org_id, pair[1].db_id) })
     );
+    let exact = store.list_billing_resource_li(None, 3, budget).await?;
+    assert_eq!(exact.entry_li.len(), 3);
+    assert_eq!(exact.next_after, None);
     let shop = seen
       .iter()
       .find(|entry| entry.db_id == first.resource.db_id)
@@ -1173,6 +1204,60 @@ fn billing_directory_requires_matching_org_binding() -> TestResult {
       store.list_billing_resource_li(None, 10, budget).await,
       Err(Error::CorruptKey)
     ));
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn directory_pagination_ends_on_filtered_tail_and_reports_disabled_user() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let store = open_store(&cluster)?;
+    let budget = TimeoutBudget::empty();
+    let org = bind_only_pg(&store, 2, 42, budget).await?;
+    let engine = Engine::new(EngineKind::Pg);
+    let req = DbRequest {
+      source: 2,
+      binding: 42,
+      namespace: 0,
+      ticket: 1,
+    };
+    let mut created = Vec::new();
+    for (ticket, name) in [(1, "shop"), (2, "market"), (3, "other")] {
+      created.push(
+        store
+          .create_db(DbRequest { ticket, ..req }, &engine, name, b"fixture", budget)
+          .await?,
+      );
+    }
+    let disabled = created.last().expect("third resource");
+    store
+      .set_user_disabled(org, disabled.resource.user_id, true, budget)
+      .await?;
+    let entry = store
+      .get_db_resource_entry(org, disabled.resource.db_id, budget)
+      .await?
+      .expect("resource entry");
+    assert_eq!(entry.state, DbResourceState::Unavailable);
+
+    // The filtered tail must not emit a cursor past the last visible row.
+    let published = store
+      .list_db_resource_li(org, None, 10, DbResourceVisibility::Published, budget)
+      .await?;
+    assert_eq!(published.entry_li.len(), 2);
+    assert_eq!(published.next_after, None);
+    let exact = store
+      .list_db_resource_li(org, None, 2, DbResourceVisibility::Published, budget)
+      .await?;
+    assert_eq!(exact.entry_li.len(), 2);
+    assert_eq!(exact.next_after, None);
+    let all = store
+      .list_db_resource_li(org, None, 3, DbResourceVisibility::All, budget)
+      .await?;
+    assert_eq!(all.entry_li.len(), 3);
+    assert_eq!(all.next_after, None);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

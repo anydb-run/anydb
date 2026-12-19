@@ -11,7 +11,7 @@ use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq};
 use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
 
-use super::{FlightKey, OrgPlane, RELOAD_RETRY, idle::release_budget};
+use super::{OrgPlane, RELOAD_RETRY, idle::release_budget};
 use crate::{
   error::{Error, Result},
   key::ConnLeaseScope,
@@ -113,7 +113,12 @@ impl<L: OrgLoader, S: ConnLeaseStore> OrgPlane<L, S> {
     abort: &AbortToken,
   ) -> Result<AuthLookup> {
     let hook = self.identity.as_ref().ok_or(Error::OrgNotResident)?;
-    let key = FlightKey::Name(LocalHipStr::from(org_name));
+    let key = (
+      LocalHipStr::from(org_name),
+      req.engine,
+      LocalHipStr::from(role_name),
+    );
+    let flight = &self.cache.identity_flight;
     for _ in 0..RELOAD_RETRY {
       if abort.is_aborted() {
         return Err(Error::Canceled);
@@ -125,8 +130,8 @@ impl<L: OrgLoader, S: ConnLeaseStore> OrgPlane<L, S> {
         return build_lookup(&entry, req, role_name);
       }
       let observed = self.cache.observe_name(org_name);
-      let Some(lead) = self.flight.enter(key.clone()) else {
-        guarded_wait(self.flight.wait(&key), budget, abort).await?;
+      let Some(lead) = flight.enter(key.clone()) else {
+        guarded_wait(flight.wait(&key), budget, abort).await?;
         if let Some(entry) = self.cache.identity_entry(org_name, req.engine, role_name) {
           return build_lookup(&entry, req, role_name);
         }
@@ -159,6 +164,23 @@ impl<L: OrgLoader, S: ConnLeaseStore> OrgPlane<L, S> {
     }
     Err(Error::OrgNotResident)
   }
+
+  /// Rejects an expired role against the cluster-bound monotonic clock.
+  async fn ensure_role_live(
+    &self,
+    lookup: AuthLookup,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> CoreResult<AuthLookup, BaseError> {
+    let Some(until) = lookup.valid_until_us else {
+      return Ok(lookup);
+    };
+    let now_ms = self.monotonic_now(budget, abort).await.map_err(BaseError::from)?;
+    if until <= now_ms.saturating_mul(1_000) {
+      return Err(BaseError::Auth);
+    }
+    Ok(lookup)
+  }
 }
 
 impl<L: OrgLoader, S: ConnLeaseStore> EngineAuthSpi for OrgPlane<L, S> {
@@ -173,7 +195,7 @@ impl<L: OrgLoader, S: ConnLeaseStore> EngineAuthSpi for OrgPlane<L, S> {
     if abort.is_aborted() {
       return Err(BaseError::Canceled);
     }
-    match self.resolve_login(req) {
+    let lookup = match self.resolve_login(req) {
       Ok(lookup) => Ok(lookup),
       Err(Error::OrgNotResident) => {
         // The resident probe wins over any negative-cache hint: a name that
@@ -191,9 +213,8 @@ impl<L: OrgLoader, S: ConnLeaseStore> EngineAuthSpi for OrgPlane<L, S> {
           .cache
           .identity_entry(org_name, req.engine, resolved.role_name)
         {
-          return build_lookup(&entry, req, resolved.role_name).map_err(BaseError::from);
-        }
-        if self.identity.is_some() {
+          build_lookup(&entry, req, resolved.role_name).map_err(BaseError::from)
+        } else if self.identity.is_some() {
           self
             .resolve_identity(req, org_name, resolved.role_name, timeout, abort)
             .await
@@ -206,7 +227,8 @@ impl<L: OrgLoader, S: ConnLeaseStore> EngineAuthSpi for OrgPlane<L, S> {
         }
       }
       Err(error) => Err(error.into()),
-    }
+    }?;
+    self.ensure_role_live(lookup, timeout, abort).await
   }
 
   async fn acquire_conn_lease(

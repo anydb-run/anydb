@@ -64,11 +64,13 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
         return Err(Error::ProvisionPending);
       }
       if resource.name.as_str() == new_name {
-        // Idempotent retry after a successful rename (or a no-op rename).
-        if old_name == new_name || resource.name.as_str() != old_name {
-          return Ok(resource);
-        }
-        return Ok(resource);
+        // Only a true no-op rename may succeed when the resource already
+        // carries the requested name; every other old_name is a conflict.
+        return if old_name == new_name {
+          Ok(resource)
+        } else {
+          Err(Error::RequestConflict)
+        };
       }
       if resource.name.as_str() != old_name {
         return Err(Error::RequestConflict);
