@@ -227,16 +227,12 @@ impl ResolvedWatermark {
       self.node_li[moved_slot].pos = pos;
       self.fix(pos);
     }
-    let last = self.node_li.len() - 1;
-    if slot != last {
-      let moved = self.node_li.pop().expect("node slot exists");
-      let moved_heap_pos = moved.pos;
-      let moved_region_id = moved.region_id;
-      self.node_li[slot] = moved;
+    self.node_li.swap_remove(slot);
+    if slot < self.node_li.len() {
+      let moved_heap_pos = self.node_li[slot].pos;
+      let moved_region_id = self.node_li[slot].region_id;
       self.heap[moved_heap_pos] = slot as u32;
       self.latest.insert(moved_region_id, slot as u32);
-    } else {
-      self.node_li.pop();
     }
   }
 
