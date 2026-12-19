@@ -5,8 +5,8 @@ use std::rc::Rc;
 
 use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, SqlType, TableId};
 use anydb_plan::{
-  PlanCache, PlanId, PlanIr, PlanKey, PlanScope, normalize_sql, plan_cache::plan_ir_heap_bytes,
-  shared_plan_cache,
+  PlanCache, PlanId, PlanIr, PlanKey, PlanScope, normalize_sql, normalize_sql_key,
+  plan_cache::plan_ir_heap_bytes, shared_plan_cache,
 };
 use anydb_sql_dialect::MariaDbSqlMode;
 
@@ -355,14 +355,14 @@ fn auto_parameterization_skips_order_and_group_positions() {
     normalize_sql("select name from t where id = 42 and name = 'x' group by 1 order by 2 limit 5");
   assert_eq!(
     normalized.text,
-    "select name from t where id = $1 and name = $2 group by 1 order by 2 limit 5"
+    "select name from t where id = 42 and name = $1 group by 1 order by 2 limit 5"
   );
-  assert_eq!(normalized.param_type_li, vec![SqlType::Int8, SqlType::Text]);
+  assert_eq!(normalized.param_type_li, vec![SqlType::Text]);
 }
 
 #[test]
-fn auto_parameterization_keeps_limit_and_arithmetic_literals() {
-  let normalized = normalize_sql("select sum(w + 1), sum(w + 2) from t where id = 7 limit 10");
+fn shared_key_hides_comparison_numbers_but_keeps_limit_and_arithmetic_literals() {
+  let normalized = normalize_sql_key("select sum(w + 1), sum(w + 2) from t where id = 7 limit 10");
   assert_eq!(
     normalized.text,
     "select sum(w + 1), sum(w + 2) from t where id = $1 limit 10"

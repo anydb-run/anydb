@@ -25,7 +25,7 @@ mod heap;
 mod normalize;
 
 pub use heap::plan_ir_heap_bytes;
-pub use normalize::{NormalizedSql, normalize_sql};
+pub use normalize::{NormalizedSql, normalize_sql, normalize_sql_key};
 
 /// Largest plan count a [`BoundedLru`] accepts.
 const MAX_CAP: usize = u32::MAX as usize - 1;

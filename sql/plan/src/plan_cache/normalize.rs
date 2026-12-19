@@ -17,16 +17,26 @@ pub struct NormalizedSql {
   pub param_text_li: Vec<String>,
 }
 
-/// Replaces string literals and safe comparison numbers with bind placeholders.
+/// Replaces string literals with bind placeholders.
 ///
-/// Only a numeric literal immediately following a comparison operator is
-/// parameterized, so equality and range filters share one cached plan. Other
-/// numeric literals stay in the SQL because replacing them changes inferred
-/// operand types (`smallint + 1` would become `smallint + $1`) and hides
-/// constant limits from pushdown planning. A statement that already carries
-/// `$n` placeholders is returned unchanged, so a prepared statement never
-/// mixes two numbering schemes.
+/// Numeric literals stay in the SQL so plans keep their inferred operand types
+/// and constant limits remain visible to pushdown planning. A statement that
+/// already carries `$n` placeholders is returned unchanged, so a prepared
+/// statement never mixes two numbering schemes.
 pub fn normalize_sql(sql: &str) -> NormalizedSql {
+  normalize_impl(sql, false)
+}
+
+/// Builds a canonical lookup key that also hides comparison numeric literals.
+///
+/// The returned text is only a cache key: plans bound for this key keep the
+/// original literals, so different values share one cache slot without losing
+/// constant-only optimizations.
+pub fn normalize_sql_key(sql: &str) -> NormalizedSql {
+  normalize_impl(sql, true)
+}
+
+fn normalize_impl(sql: &str, numeric_key: bool) -> NormalizedSql {
   let bytes = sql.as_bytes();
   let mut out = String::with_capacity(sql.len());
   let mut param_type_li = Vec::new();
@@ -115,7 +125,7 @@ pub fn normalize_sql(sql: &str) -> NormalizedSql {
       let (ty, end) = scan_number(bytes, i);
       let comparison_operand =
         prev_significant.is_some_and(|last| matches!(last, b'=' | b'<' | b'>' | b'!'));
-      if comparison_operand {
+      if numeric_key && comparison_operand {
         out.push('$');
         push_param_number(&mut out, param_type_li.len() + 1);
         param_type_li.push(ty);
