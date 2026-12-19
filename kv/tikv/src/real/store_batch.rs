@@ -62,7 +62,7 @@ enum BatchSlot {
     mode: ReadMode,
   },
   /// Completed segment ready to merge once all preceding slots are ready.
-  Ready(CoprBatch),
+  Ready(Box<CoprBatch>),
   /// Already merged into `StoreBatchState::out`.
   Drained,
 }
@@ -71,7 +71,7 @@ impl ReadyBatchSlot for BatchSlot {
   #[inline]
   fn take_ready(&mut self) -> Option<CoprBatch> {
     match replace(self, Self::Drained) {
-      Self::Ready(batch) => Some(batch),
+      Self::Ready(batch) => Some(*batch),
       other @ (Self::Pending { .. } | Self::Drained) => {
         *self = other;
         None
@@ -471,7 +471,7 @@ impl TiKvClient {
         if let Some(first) = entry_li.first()
           && let Some(slot) = round.expanded_li.get_mut(first.slot_idx)
         {
-          *slot = BatchSlot::Ready(slot_batch);
+          *slot = BatchSlot::Ready(Box::new(slot_batch));
         }
       }
     }
@@ -542,7 +542,7 @@ impl TiKvClient {
         return Err((RetryClass::Fatal, error));
       }
       if let Some(slot) = round.expanded_li.get_mut(entry.slot_idx) {
-        *slot = BatchSlot::Ready(slot_batch);
+        *slot = BatchSlot::Ready(Box::new(slot_batch));
       }
     }
     // Any task without an explicit response was not executed (a busy read

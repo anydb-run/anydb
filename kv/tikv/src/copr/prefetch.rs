@@ -56,7 +56,7 @@ enum LaneState {
 /// Outcome of inspecting the head lane.
 enum HeadStep {
   /// The head page is ready to return.
-  Batch(CoprBatch),
+  Batch(Box<CoprBatch>),
   /// The head lane failed; the stream is terminal.
   Err(KvError),
   /// The head lane is still waiting.
@@ -324,7 +324,7 @@ impl<B: KvClient + 'static> Prefetch<B> {
             state: LaneState::Pending,
           });
         }
-        HeadStep::Batch(batch)
+        HeadStep::Batch(Box::new(batch))
       }
       LaneState::Failed(err) => {
         self.terminal = true;
@@ -473,7 +473,7 @@ async fn pull<B: KvClient + 'static>(
       st.take_head()
     };
     match head {
-      HeadStep::Batch(batch) => return Ok(Some(batch)),
+      HeadStep::Batch(batch) => return Ok(Some(*batch)),
       HeadStep::Err(err) => return Err(err),
       HeadStep::Wait => {}
     }
