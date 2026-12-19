@@ -457,9 +457,15 @@ fn partial_aggregate_compiles_over_a_zero_column_scan() -> TestResult {
   let leaf: Rc<RefCell<NoLeaf>> = Rc::new(RefCell::new(NoLeaf));
   let compiled = Compiler::<PgDialect, NoSysView, NoLeaf, MockTiKvClient>::new(&plan, leaf)
     .compile_dag(&pushdown, DagCompileCtx::new(&table_meta()))?;
-  let ExecNode::Aggregation { .. } = &compiled.plan.root else {
+  let ExecNode::Aggregation { child, .. } = &compiled.plan.root else {
     return Err("expected an aggregation root".into());
   };
+  let ExecNode::TableScan { column_li, .. } = child.as_ref() else {
+    return Err("expected a table scan below the aggregation".into());
+  };
+  assert_eq!(column_li.len(), 1, "TiKV needs one column to count rows");
+  assert_eq!(column_li[0].column_id, 1);
+  assert!(column_li[0].pk_handle);
   let layout = compiled
     .partial_agg
     .as_ref()

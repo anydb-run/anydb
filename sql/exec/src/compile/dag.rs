@@ -1,7 +1,7 @@
 use core::ops::Range;
 
 use anydb_base::{ColId, IndexId};
-use anydb_catalog::TableMeta;
+use anydb_catalog::{ConstraintKind, TableMeta};
 use anydb_copr::{column_ref, compile_expr_ir, int_literal, order_by};
 use anydb_expr::{ColumnHint, SchemaHint};
 use anydb_kv::{DagPlan, ExecNode, REQ_TYPE_DAG, storage_field_type};
@@ -473,7 +473,16 @@ fn compile_dag_scan(
           "pushed table scan does not match its plan node",
         ));
       };
-      let col_li = dag_scan_col_li(plan, scan_node.col_li.clone())?;
+      let mut col_li = dag_scan_col_li(plan, scan_node.col_li.clone())?;
+      // TiKV derives a batch's row count from its first output column, so a
+      // zero-column table scan reports every row as absent. `COUNT(*)` prunes
+      // the scan to zero columns; keep one tiny physical column so the scan
+      // still emits its row count.
+      if col_li.is_empty()
+        && let Some(fallback) = scan_fallback_col(table)
+      {
+        col_li.push(fallback);
+      }
       let pk_li = pk_col_li(table).unwrap_or(&[]);
       let int_handle_col = (table.scope_id.is_none() && pk_li.len() == 1)
         .then(|| pk_li[0])
@@ -516,6 +525,37 @@ fn compile_dag_scan(
     }
     _ => Err(Error::Invalid("pushed DAG does not start with a scan")),
   }
+}
+
+/// First physical column carried by a zero-column table scan.
+///
+/// Prefers the table handle column so TiKV can stay key-only for an integer
+/// primary key; any live column preserves the row stream for tables without a
+/// primary key.
+fn scan_fallback_col(table: &TableMeta) -> Option<ColId> {
+  let live = |col_id: ColId| {
+    table
+      .column(col_id)
+      .is_some_and(|column| !column.dropped)
+  };
+  table
+    .constraint_li
+    .iter()
+    .filter(|constraint| {
+      matches!(
+        constraint.kind,
+        ConstraintKind::PrimaryKey | ConstraintKind::Unique
+      )
+    })
+    .find_map(|constraint| constraint.col_li.first().copied())
+    .filter(|col_id| live(*col_id))
+    .or_else(|| {
+      table
+        .column_li
+        .iter()
+        .find(|column| !column.dropped)
+        .map(|column| column.col_id)
+    })
 }
 
 /// Builds an index scan over the key columns plus the handle columns.
