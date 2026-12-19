@@ -971,11 +971,6 @@ pub(super) fn scalar_agg_full_done<B: KvClient>(agg: &DecorrelatedScalarAgg<B>) 
   scalar_agg_map_contains(agg, SCALAR_AGG_SCAN_KEY)
 }
 
-/// Whether the scalar aggregate computes results only for requested outer keys.
-pub(super) fn scalar_agg_filtered<B: KvClient>(agg: &DecorrelatedScalarAgg<B>) -> bool {
-  matches!(scalar_agg_init_state(agg), ScalarAggInitState::Filtered)
-}
-
 fn scalar_agg_init_state<B: KvClient>(agg: &DecorrelatedScalarAgg<B>) -> ScalarAggInitState {
   if agg.result_map.is_none() && agg.result_agg_map.is_none() {
     ScalarAggInitState::Uninit
@@ -1334,10 +1329,12 @@ async fn run_filtered_scalar_agg<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
 
 /// Ensures scalar aggregate results exist for the requested outer keys.
 ///
-/// The first request attempts one full inner scan so common cases keep a
-/// single pass. If unrelated inner groups exceed `work_mem`, it resets the
-/// inner pipeline and retains only the requested outer keys, splitting key
-/// batches until each fits the memory budget.
+/// When `all_outer_known` is false the first request attempts one full inner
+/// scan so common cases keep a single pass. If unrelated inner groups exceed
+/// `work_mem`, it resets the inner pipeline and retains only the requested
+/// outer keys, splitting key batches until each fits the memory budget. When
+/// the caller has already collected every outer key it skips the full scan,
+/// which would only waste work before the filtered pass.
 pub(super) async fn ensure_decorrelated_scalar_agg_keys<
   D: SqlDialect,
   P: SysViewHostSpi,
@@ -1345,6 +1342,7 @@ pub(super) async fn ensure_decorrelated_scalar_agg_keys<
 >(
   agg: &mut DecorrelatedScalarAgg<B>,
   needed: &[&[u8]],
+  all_outer_known: bool,
   ctx: &mut ExecContext<D, P, B>,
 ) -> Result<()> {
   match scalar_agg_init_state(agg) {
@@ -1364,14 +1362,16 @@ pub(super) async fn ensure_decorrelated_scalar_agg_keys<
     return Ok(());
   }
   let budget = ctx.work_mem.min(ctx.spill_budget()).max(1);
-  let scan = scan_scalar_agg_groups(agg, None, budget, ctx).await?;
-  if let Some(state_map) = scan {
-    let finalized = finalize_scalar_agg_groups(agg, state_map, ctx)?;
-    install_full_scalar_agg(agg, finalized);
-    return Ok(());
-  }
-  if let Some(inner) = agg.inner.as_mut() {
-    inner.reset()?;
+  if !all_outer_known {
+    let scan = scan_scalar_agg_groups(agg, None, budget, ctx).await?;
+    if let Some(state_map) = scan {
+      let finalized = finalize_scalar_agg_groups(agg, state_map, ctx)?;
+      install_full_scalar_agg(agg, finalized);
+      return Ok(());
+    }
+    if let Some(inner) = agg.inner.as_mut() {
+      inner.reset()?;
+    }
   }
   insert_scalar_agg_sentinel(agg, SCALAR_AGG_FILTERED_KEY);
   let missing = scalar_agg_missing_keys(agg, needed);
