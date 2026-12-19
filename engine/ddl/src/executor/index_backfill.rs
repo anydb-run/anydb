@@ -67,16 +67,8 @@ struct PageReq {
   limit: u32,
 }
 
-/// Snapshot timestamp and conflict-merge mode of one import pass.
-#[derive(Clone, Copy)]
-struct ImportMode {
-  ts: u64,
-  reconcile: bool,
-}
-
-/// Mutable progress of one import pass: the conflict mode and PD barrier.
+/// Mutable progress of one import pass: the PD barrier.
 struct ImportState<'a, 'b, P: GcPd> {
-  mode: ImportMode,
   barrier: Option<&'a mut BackfillBarrier<'b, P>>,
 }
 
@@ -196,10 +188,6 @@ impl<B: KvClient> DdlExecutor<B> {
             DdlCall { budget, abort },
             lease,
             ImportState {
-              mode: ImportMode {
-                ts: read_ts,
-                reconcile: false,
-              },
               barrier: barrier.as_mut(),
             },
           )
@@ -415,8 +403,12 @@ impl<B: KvClient> DdlExecutor<B> {
     Ok(())
   }
 
-  /// Commits one chunk, retrying only that chunk with reconciliation when a
-  /// concurrent writer caused a retryable conflict.
+  /// Commits one chunk, retrying only that chunk when a concurrent writer
+  /// caused a retryable conflict.
+  ///
+  /// Every attempt opens a new transaction with its own start timestamp and
+  /// re-validates the main rows at that snapshot. A failed attempt never reuses
+  /// the rolled-back transaction timestamp.
   async fn write_chunk_with_retry<P: GcPd>(
     &self,
     ctx: &BackfillCtx<'_>,
@@ -427,6 +419,7 @@ impl<B: KvClient> DdlExecutor<B> {
   ) -> Result<()> {
     let DdlCall { budget, abort } = call;
     let mut retry = 0_u8;
+    let mut check_unique = false;
     loop {
       if abort.is_aborted() {
         return Err(Error::Timeout(TimeoutKind::Statement));
@@ -437,17 +430,44 @@ impl<B: KvClient> DdlExecutor<B> {
       if let Some(barrier) = state.barrier.as_deref_mut() {
         barrier.renew_if_due().await?;
       }
-      match self.write_chunk(ctx, chunk, call, lease, state.mode).await {
+      lease.renew(budget).await?;
+      let ts = self.backend().tso().await?;
+      let kept = self.reconcile_chunk(ctx, ts, chunk, budget).await?;
+      if kept.is_empty() {
+        return Ok(());
+      }
+      let kept = if check_unique {
+        self.filter_existing_unique(ctx, ts, &kept, budget).await?
+      } else {
+        kept
+      };
+      if kept.is_empty() {
+        return Ok(());
+      }
+      match self.write_chunk(ctx, ts, &kept, budget).await {
         Ok(()) => return Ok(()),
         Err(err) if is_retryable_write(&err) => {
           lease.validate(budget).await?;
-          // Reconcile the same chunk at a fresh timestamp instead of rescanning
-          // the group and re-writing the chunks that already committed.
-          state.mode.reconcile = true;
           if retry >= CHUNK_RETRY_MAX {
             return Err(err);
           }
           retry = retry.saturating_add(1);
+          // A strict unique assertion loss is resolved at the next fresh
+          // snapshot before another write; a plain conflict revalidates the
+          // main rows and relies on the assertion again.
+          check_unique = matches!(&err, Error::Kv(KvError::AlreadyExist));
+          maybe_yield().await;
+        }
+        Err(err) if is_undetermined_commit(&err) => {
+          let verify_ts = self.backend().tso().await?;
+          if self.chunk_present(verify_ts, &kept, budget).await? {
+            return Ok(());
+          }
+          if retry >= CHUNK_RETRY_MAX {
+            return Err(err);
+          }
+          retry = retry.saturating_add(1);
+          check_unique = false;
           maybe_yield().await;
         }
         Err(err) => return Err(err),
@@ -455,64 +475,48 @@ impl<B: KvClient> DdlExecutor<B> {
     }
   }
 
-  /// Commits one sorted chunk, reconciling entries a concurrent writer already
-  /// indexed with the same value.
+  /// Writes one chunk at the transaction snapshot timestamp of its attempt.
   async fn write_chunk(
     &self,
     ctx: &BackfillCtx<'_>,
+    ts: u64,
     chunk: &[KvMutation],
-    call: DdlCall<'_>,
-    lease: &TableLease<'_, B>,
-    mode: ImportMode,
+    budget: TimeoutBudget,
   ) -> Result<()> {
     if chunk.is_empty() {
       return Ok(());
     }
-    let DdlCall { budget, .. } = call;
-    lease.renew(budget).await?;
-    // A conflict merge validates the entry against the current main-table row
-    // at a fresh snapshot, so a stale snapshot entry is dropped instead of
-    // overwriting a concurrent update or delete.
-    let write_ts = if mode.reconcile {
-      self.backend().tso().await?
-    } else {
-      mode.ts
-    };
-    if mode.reconcile {
-      let kept = self.reconcile_chunk(ctx, write_ts, chunk, budget).await?;
-      if kept.is_empty() {
-        return Ok(());
-      }
-      self.commit_chunk(ctx, write_ts, &kept, budget).await
-    } else {
-      self.commit_chunk(ctx, write_ts, chunk, budget).await
-    }
+    write_reorg_batch(self.backend(), ts, chunk, ctx.spec, budget)
+      .await
+      .map(|_| ())
+      .map_err(|err| map_index_error(err, ctx.index.index_id.get()))
   }
 
-  /// Writes one validated chunk and masks already-identical strict unique puts.
-  async fn commit_chunk(
+  /// Whether every prepared mutation is already visible with the same value.
+  async fn chunk_present(
     &self,
-    ctx: &BackfillCtx<'_>,
-    write_ts: u64,
+    ts: u64,
     chunk: &[KvMutation],
     budget: TimeoutBudget,
-  ) -> Result<()> {
-    match write_reorg_batch(self.backend(), write_ts, chunk, ctx.spec, budget).await {
-      Ok(_) => Ok(()),
-      Err(err) if is_already_exist(&err) => {
-        let keep_li = self
-          .filter_existing_unique(ctx, write_ts, chunk, budget)
-          .await?;
-        if keep_li.is_empty() {
-          return Ok(());
-        }
-        match write_reorg_batch(self.backend(), write_ts, &keep_li, ctx.spec, budget).await {
-          Ok(_) => Ok(()),
-          Err(err) => Err(map_index_error(err, ctx.index.index_id.get())),
-        }
-      }
-      Err(err) => Err(map_index_error(err, ctx.index.index_id.get())),
-    }
+  ) -> Result<bool> {
+    let key_li: Vec<Vec<u8>> = chunk.iter().map(|mutation| mutation.key.clone()).collect();
+    let value_li = self
+      .backend()
+      .get(GetReq {
+        key_li,
+        ts,
+        mode: ReadMode::Leader,
+        budget,
+        now: Instant::now(),
+        request_source: Some(crate::INTERNAL_DDL_SOURCE),
+      })
+      .await?;
+    Ok(
+      chunk
+        .iter()
+        .zip(value_li)
+        .all(|(mutation, value)| mutation.value.as_deref() == value.as_deref()),
+    )
   }
 
   /// Keeps only backfill entries that still match the current main-table row.
@@ -585,16 +589,19 @@ impl<B: KvClient> DdlExecutor<B> {
     budget: TimeoutBudget,
   ) -> Result<Vec<KvMutation>> {
     let mut key_li = Vec::new();
+    let mut strict_li = Vec::with_capacity(chunk.len());
     for mutation in chunk {
-      if let Some(value) = mutation.value.as_deref()
-        && ctx.spec.unique
-        && ctx.spec.value_is_strict_unique(value)?
-      {
+      let strict = match mutation.value.as_deref() {
+        Some(value) => ctx.spec.unique && ctx.spec.value_is_strict_unique(value)?,
+        None => false,
+      };
+      strict_li.push(strict);
+      if strict {
         key_li.push(mutation.key.clone());
       }
     }
     if key_li.is_empty() {
-      return Err(Error::Kv(KvError::AlreadyExist));
+      return Ok(chunk.to_vec());
     }
     let existing_li = self
       .backend()
@@ -609,11 +616,7 @@ impl<B: KvClient> DdlExecutor<B> {
       .await?;
     let mut existing_iter = existing_li.into_iter();
     let mut keep_li = Vec::with_capacity(chunk.len());
-    for mutation in chunk {
-      let strict = match mutation.value.as_deref() {
-        Some(value) => ctx.spec.unique && ctx.spec.value_is_strict_unique(value)?,
-        None => false,
-      };
+    for (mutation, strict) in chunk.iter().zip(strict_li) {
       if strict {
         match existing_iter.next().flatten() {
           Some(previous) if Some(previous.as_slice()) == mutation.value.as_deref() => {}
@@ -728,9 +731,19 @@ fn clip_task_li(raw_task_li: Vec<BackfillRange>, start_cursor: &[u8]) -> Vec<Bac
   out
 }
 
-/// Whether a write failed because a `NotExist` assertion found an existing key.
-fn is_already_exist(err: &IndexError) -> bool {
-  matches!(err, IndexError::Kv(KvError::AlreadyExist))
+/// Whether a write failed with an outcome that may already have committed.
+fn is_undetermined_commit(err: &Error) -> bool {
+  matches!(
+    err,
+    Error::Kv(
+      KvError::Timeout(_)
+        | KvError::RegionError(_)
+        | KvError::Undetermined
+        | KvError::Grpc(_)
+        | KvError::Flow(_)
+        | KvError::Base(_)
+    )
+  )
 }
 
 /// Maps one bulk write failure onto the DDL error space.

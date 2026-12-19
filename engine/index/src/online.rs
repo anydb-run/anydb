@@ -176,12 +176,15 @@ pub fn diff_entry_mutation_li(
 
 /// Writes one bounded backfill batch in a single TiKV transaction.
 ///
-/// `start_ts` must be the snapshot timestamp the base rows were scanned at, so
-/// a concurrent DML committed between the scan and the write is detected as a
-/// write-write conflict rather than silently overwritten. A unique index adds
-/// `Assertion::NotExist` to every put. Two conflicting values for one key
-/// inside a single batch are a unique violation for a unique index and a
-/// caller bug otherwise.
+/// `start_ts` must be a fresh transaction start timestamp, never the shared
+/// scan snapshot of several batches: TiKV uses it as the transaction identity
+/// for prewrite, commit and lock resolution. The caller validates the main
+/// rows at that same timestamp, so a concurrent DML committed after it is
+/// detected as a write-write conflict rather than silently overwritten. A
+/// failed transaction must be retried with a new start timestamp. A unique
+/// index adds `Assertion::NotExist` to every put. Two conflicting values for
+/// one key inside a single batch are a unique violation for a unique index and
+/// a caller bug otherwise.
 pub async fn write_reorg_batch<B: KvClient>(
   backend: &B,
   start_ts: u64,
