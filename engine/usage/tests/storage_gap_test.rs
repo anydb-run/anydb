@@ -133,7 +133,6 @@ fn gap_evidence_survives_restart_and_classifies_states() -> Result<()> {
       begin_hour: 0,
       end_hour: 2,
       confirmed_until_hour: 3,
-      opening_byte: 0,
     };
     assert!(matches!(
       restarted.storage_usage(owner, period, budget, &abort).await,
@@ -147,7 +146,6 @@ fn gap_evidence_survives_restart_and_classifies_states() -> Result<()> {
             begin_hour: 0,
             end_hour: 2,
             confirmed_until_hour: 3,
-            opening_byte: 0,
           },
           budget,
           &abort,

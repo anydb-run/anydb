@@ -193,11 +193,9 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
           .await?;
         let opening_byte = snapshot.opening_byte(owner, begin_hour).await?;
         let confirmed_until_hour = snapshot.confirmed_hour_opt().await?.unwrap_or(0);
-        let gap_begin = snapshot
-          .latest_checkpoint(owner, begin_hour.saturating_add(1))
-          .await?
-          .map_or(0, |(hour, _)| hour);
-        let gap_li = snapshot.scan_gap_li(owner, gap_begin, end_hour).await?;
+        let gap_li = snapshot
+          .gap_li_from_checkpoint(owner, begin_hour, end_hour)
+          .await?;
         let usage = snapshot
           .read_storage(owner, begin_hour, end_hour, opening_byte)
           .await?;
@@ -270,6 +268,20 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
 }
 
 impl<B: KvClient> Snapshot<'_, B> {
+  /// Explicit gaps since the latest checkpoint affecting `begin_hour`.
+  pub(super) async fn gap_li_from_checkpoint(
+    &self,
+    owner: UsageOwner,
+    begin_hour: u64,
+    end_hour: u64,
+  ) -> Result<Vec<StorageGap>> {
+    let gap_begin = self
+      .latest_checkpoint(owner, begin_hour.saturating_add(1))
+      .await?
+      .map_or(0, |(hour, _)| hour);
+    self.scan_gap_li(owner, gap_begin, end_hour).await
+  }
+
   pub(super) async fn opening_byte(&self, owner: UsageOwner, begin_hour: u64) -> Result<u64> {
     if begin_hour == 0 {
       return Ok(0);

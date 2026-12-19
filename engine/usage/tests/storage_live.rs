@@ -81,7 +81,6 @@ fn run() -> Result<(), Box<dyn error::Error>> {
       begin_hour: 0,
       end_hour: 25,
       confirmed_until_hour: 25,
-      opening_byte: 0,
     };
     let result = store.storage_usage(owner, period, budget, &abort).await?;
     assert_eq!(result.closing_byte, STORAGE_THRESHOLD * 2);

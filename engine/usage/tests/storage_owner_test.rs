@@ -38,11 +38,10 @@ fn holder(id: u64) -> UsageOwner {
   }
 }
 
-fn period(begin_hour: u64, end_hour: u64, opening_byte: u64) -> StoragePeriod {
+fn period(begin_hour: u64, end_hour: u64) -> StoragePeriod {
   StoragePeriod {
     begin_hour,
     end_hour,
-    opening_byte,
     confirmed_until_hour: end_hour,
   }
 }
@@ -96,7 +95,7 @@ fn first_owner_is_billed_until_another_actor_deletes() -> Result<()> {
     collector.storage.advance(11 * HOUR_MS)?;
     assert_eq!(collector.flush(&store, budget, &abort).await?, 2);
     let usage = store
-      .storage_usage(alice, period(10, 11, 0), budget, &abort)
+      .storage_usage(alice, period(10, 11), budget, &abort)
       .await?;
     assert_eq!(
       usage,
@@ -107,7 +106,7 @@ fn first_owner_is_billed_until_another_actor_deletes() -> Result<()> {
     );
     assert_eq!(
       store
-        .storage_usage(bob, period(10, 11, 0), budget, &abort)
+        .storage_usage(bob, period(10, 11), budget, &abort)
         .await?,
       StorageUsage::default()
     );
@@ -160,7 +159,7 @@ fn another_actor_update_keeps_holder_and_transfer_moves_it() -> Result<()> {
       - u128::from(GIB) * u128::from(HOUR_MS - 30 * MINUTE_MS);
     assert_eq!(
       store
-        .storage_usage(alice, period(10, 11, 0), budget, &abort)
+        .storage_usage(alice, period(10, 11), budget, &abort)
         .await?,
       StorageUsage {
         closing_byte: 0,
@@ -169,7 +168,7 @@ fn another_actor_update_keeps_holder_and_transfer_moves_it() -> Result<()> {
     );
     assert_eq!(
       store
-        .storage_usage(carol, period(10, 11, 0), budget, &abort)
+        .storage_usage(carol, period(10, 11), budget, &abort)
         .await?,
       StorageUsage {
         closing_byte: GIB,
@@ -178,7 +177,7 @@ fn another_actor_update_keeps_holder_and_transfer_moves_it() -> Result<()> {
     );
     assert_eq!(
       store
-        .storage_usage(bob, period(10, 11, 0), budget, &abort)
+        .storage_usage(bob, period(10, 11), budget, &abort)
         .await?,
       StorageUsage::default()
     );
@@ -201,7 +200,7 @@ fn idle_object_adds_no_row_and_charges_a_full_day() -> Result<()> {
     assert_eq!(collector.flush(&store, budget, &abort).await?, 0);
     assert_eq!(storage_row_cnt(&store).await?, 1);
     let first = store
-      .storage_usage(owner, period(0, 1, 0), budget, &abort)
+      .storage_usage(owner, period(0, 1), budget, &abort)
       .await?;
     assert_eq!(
       first,
@@ -212,7 +211,7 @@ fn idle_object_adds_no_row_and_charges_a_full_day() -> Result<()> {
     );
     assert_eq!(
       store
-        .storage_usage(owner, period(1, 25, first.closing_byte), budget, &abort)
+        .storage_usage(owner, period(1, 25), budget, &abort)
         .await?,
       StorageUsage {
         closing_byte: GIB,
@@ -240,7 +239,7 @@ fn storage_txn_commit_applies_and_rollback_discards() -> Result<()> {
     assert_eq!(storage_row_cnt(&store).await?, 0);
     assert_eq!(
       store
-        .storage_usage(owner, period(10, 11, 0), budget, &abort)
+        .storage_usage(owner, period(10, 11), budget, &abort)
         .await?,
       StorageUsage::default()
     );
@@ -251,7 +250,7 @@ fn storage_txn_commit_applies_and_rollback_discards() -> Result<()> {
     assert_eq!(collector.flush(&store, budget, &abort).await?, 2);
     assert_eq!(
       store
-        .storage_usage(owner, period(12, 13, 0), budget, &abort)
+        .storage_usage(owner, period(12, 13), budget, &abort)
         .await?,
       StorageUsage {
         closing_byte: GIB,
@@ -278,7 +277,7 @@ fn expiry_charges_until_its_effective_time() -> Result<()> {
     assert_eq!(collector.flush(&store, budget, &abort).await?, 4);
     assert_eq!(
       store
-        .storage_usage(owner, period(10, 12, 0), budget, &abort)
+        .storage_usage(owner, period(10, 12), budget, &abort)
         .await?,
       StorageUsage {
         closing_byte: 0,
@@ -305,7 +304,7 @@ fn month_boundary_carries_balance_without_new_rows() -> Result<()> {
     assert_eq!(collector.flush(&store, budget, &abort).await?, 2);
     assert_eq!(
       store
-        .storage_usage(owner, period(743, 744, 0), budget, &abort)
+        .storage_usage(owner, period(743, 744), budget, &abort)
         .await?,
       StorageUsage {
         closing_byte: GIB,
@@ -317,7 +316,7 @@ fn month_boundary_carries_balance_without_new_rows() -> Result<()> {
     assert_eq!(storage_row_cnt(&store).await?, 1);
     assert_eq!(
       store
-        .storage_usage(owner, period(744, 745, GIB), budget, &abort)
+        .storage_usage(owner, period(744, 745), budget, &abort)
         .await?,
       StorageUsage {
         closing_byte: GIB,
@@ -331,7 +330,7 @@ fn month_boundary_carries_balance_without_new_rows() -> Result<()> {
     assert_eq!(collector.flush(&store, budget, &abort).await?, 2);
     assert_eq!(
       store
-        .storage_usage(owner, period(744, 757, GIB), budget, &abort)
+        .storage_usage(owner, period(744, 757), budget, &abort)
         .await?,
       StorageUsage {
         closing_byte: 0,
@@ -372,7 +371,7 @@ fn restart_replay_keeps_the_exact_charge_once() -> Result<()> {
     };
     assert_eq!(
       store
-        .storage_usage(owner, period(10, 11, 0), budget, &abort)
+        .storage_usage(owner, period(10, 11), budget, &abort)
         .await?,
       expected
     );
@@ -389,7 +388,7 @@ fn restart_replay_keeps_the_exact_charge_once() -> Result<()> {
     assert_eq!(cluster.commit_call_cnt(), commit);
     assert_eq!(
       store
-        .storage_usage(owner, period(10, 11, 0), budget, &abort)
+        .storage_usage(owner, period(10, 11), budget, &abort)
         .await?,
       expected
     );

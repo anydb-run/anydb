@@ -880,11 +880,10 @@ fn holder(id: u64) -> UsageOwner {
   }
 }
 
-fn period(begin_hour: u64, end_hour: u64, opening_byte: u64) -> StoragePeriod {
+fn period(begin_hour: u64, end_hour: u64) -> StoragePeriod {
   StoragePeriod {
     begin_hour,
     end_hour,
-    opening_byte,
     confirmed_until_hour: end_hour,
   }
 }
@@ -935,7 +934,7 @@ fn storage_flush_obeys_minute_threshold_and_hourly_tail() -> anydb_usage::Result
     c.storage.advance(HOUR_MS)?;
     assert_eq!(c.flush(&store, budget, &abort).await?, 1);
     let usage = store
-      .storage_usage(owner, period(0, 1, 0), budget, &abort)
+      .storage_usage(owner, period(0, 1), budget, &abort)
       .await?;
     assert_eq!(
       usage,
@@ -947,7 +946,7 @@ fn storage_flush_obeys_minute_threshold_and_hourly_tail() -> anydb_usage::Result
     c.storage.advance(25 * HOUR_MS)?;
     assert_eq!(c.flush(&store, budget, &abort).await?, 0);
     let usage = store
-      .storage_usage(owner, period(1, 25, usage.closing_byte), budget, &abort)
+      .storage_usage(owner, period(1, 25), budget, &abort)
       .await?;
     assert_eq!(usage.byte_ms, u128::from(48 * HOUR_MS));
     assert_eq!(
@@ -991,7 +990,7 @@ fn storage_preserves_transient_occupancy_and_merges_writer_replay() -> anydb_usa
       let written = c.flush(&store, budget, &abort).await?;
       assert_eq!(written, if node == 1 { 3 } else { 2 });
     }
-    let mut window = period(0, 1, 0);
+    let mut window = period(0, 1);
     let usage = store.storage_usage(owner, window, budget, &abort).await?;
     assert_eq!(
       usage,
@@ -1046,7 +1045,7 @@ fn concurrent_equal_growth_is_additive_but_lost_ack_is_idempotent() -> anydb_usa
     assert_eq!(cluster.prewrite_call_cnt(), write_cnt);
     assert_eq!(cluster.commit_call_cnt(), commit_cnt);
     let usage = store
-      .storage_usage(owner, period(0, 1, 0), budget, &abort)
+      .storage_usage(owner, period(0, 1), budget, &abort)
       .await?;
     assert_eq!(usage.closing_byte, 2 * STORAGE_THRESHOLD);
     assert_eq!(usage.byte_ms, u128::from(2 * STORAGE_THRESHOLD * HOUR_MS));

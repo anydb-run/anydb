@@ -256,13 +256,12 @@ impl StorageTxn {
   }
 }
 
-/// A complete range of UTC hours and its authenticated opening balance.
+/// A complete range of UTC hours to read from one snapshot.
 #[derive(Clone, Copy, Debug)]
 pub struct StoragePeriod {
   pub begin_hour: u64,
   pub end_hour: u64,
   pub confirmed_until_hour: u64,
-  pub opening_byte: u64,
 }
 
 /// Closing balance and exact occupancy integral, before billing unit conversion.
@@ -290,7 +289,6 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
       begin_hour,
       end_hour,
       confirmed_until_hour,
-      opening_byte,
     } = period;
     if begin_hour > end_hour || end_hour > confirmed_until_hour || end_hour > u64::MAX / HOUR_MS {
       return Err(Error::InvalidUsage);
@@ -301,12 +299,13 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
           .snapshot(UsageTarget::Engine(owner.engine), budget, abort)
           .await?;
         if !snapshot
-          .scan_gap_li(owner, begin_hour, end_hour)
+          .gap_li_from_checkpoint(owner, begin_hour, end_hour)
           .await?
           .is_empty()
         {
           return Err(Error::InvalidUsage);
         }
+        let opening_byte = snapshot.opening_byte(owner, begin_hour).await?;
         snapshot
           .read_storage(owner, begin_hour, end_hour, opening_byte)
           .await
