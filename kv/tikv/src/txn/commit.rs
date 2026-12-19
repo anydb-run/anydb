@@ -294,11 +294,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
     let max_commit_ts = approx_now
       .max(lock_ts)
       .saturating_add(self.async_commit_offset_ms << TSO_LOGICAL_BIT);
-    let min_commit_ts = if async_commit {
-      lock_ts.saturating_add(1)
-    } else {
-      0
-    };
+    let min_commit_ts = if one_pc { 0 } else { lock_ts.saturating_add(1) };
     let for_update_ts = if has_lock || self.state.mode == TxnMode::Pessimistic {
       self.state.for_update_ts
     } else {
@@ -501,7 +497,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
     } else {
       CommitKind::TwoPc
     };
-    let commit_req = CommitReq {
+    let mut commit_req = CommitReq {
       key_li,
       start_ts: self.state.start_ts,
       commit_ts,
@@ -516,7 +512,19 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
       spawn_commit(self.client.clone(), commit_req).await;
       None
     } else {
-      Some(boxed_fut(|| self.client.commit(commit_req)).await)
+      let mut result = boxed_fut(|| self.client.commit(commit_req.clone())).await;
+      if matches!(result, Err(KvError::CommitTsExpired)) {
+        result = match boxed_fut(|| self.client.tso()).await {
+          Ok(ts) => {
+            self.approx.observe(ts, Instant::now());
+            commit_ts = ts.max(min_commit_ts);
+            commit_req.commit_ts = commit_ts;
+            boxed_fut(|| self.client.commit(commit_req)).await
+          }
+          Err(err) => Err(err),
+        };
+      }
+      Some(result)
     };
     let commit_resp = match commit_result {
       None => None,
