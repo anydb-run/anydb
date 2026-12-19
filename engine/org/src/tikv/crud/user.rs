@@ -20,7 +20,7 @@ use crate::{
 };
 
 mod helper;
-use helper::{effective_scope, role_live_at, validate_user_name};
+use helper::{effective_scope, role_holds_admin, validate_user_name};
 
 async fn retry_cas(attempt: &mut u32, err: Error, budget: TimeoutBudget) -> Result<()> {
   match err {
@@ -123,7 +123,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
     let binding_li = self.list_bindings_at(org_id, ts, budget).await?;
     let now_us = tso_physical_ms(ts).saturating_mul(1_000);
     let is_admin = |role: &OrgRole| {
-      role_live_at(role, meta, now_us)
+      role_holds_admin(role, meta, now_us)
         && effective_scope(role, &binding_li) <= RoleScope::OrgAdmin
         && match role.user_id {
           None => true,
@@ -163,7 +163,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
     let binding_li = self.list_bindings_at(org_id, ts, budget).await?;
     let now_us = tso_physical_ms(ts).saturating_mul(1_000);
     let is_admin = |role: &OrgRole| {
-      role_live_at(role, meta, now_us) && effective_scope(role, &binding_li) <= RoleScope::OrgAdmin
+      role_holds_admin(role, meta, now_us) && effective_scope(role, &binding_li) <= RoleScope::OrgAdmin
     };
     if !role_li
       .iter()

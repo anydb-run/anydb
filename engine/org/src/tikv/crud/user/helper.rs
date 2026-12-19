@@ -5,11 +5,13 @@ use super::*;
 /// Largest user display name accepted by the directory.
 const USER_NAME_MAX_BYTE: usize = 128;
 
-pub(super) fn role_live_at(role: &OrgRole, meta: &OrgMeta, now_us: u64) -> bool {
+pub(super) fn role_holds_admin(role: &OrgRole, meta: &OrgMeta, now_us: u64) -> bool {
+  // `conn_limit = 0` denies new logins but does not remove the role's admin
+  // capability; PostgreSQL allows setting the last administrator to zero
+  // without deleting the role or downgrading its scope.
   !meta.suspended
     && meta.enabled_engine_set.contains(role.engine)
     && role.can_login
-    && role.conn_limit != 0
     && role.valid_until_us.is_none_or(|until| until > now_us)
 }
 
