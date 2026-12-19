@@ -284,3 +284,57 @@ fn fatal_condition_stays_uncatchable_through_class_code() {
   assert!(matches!(block_on(vm.run(&body)), Err(Error::Raised(_))));
   assert_eq!(vm.host().count("swallowed"), 0);
 }
+
+#[test]
+fn cursor_eof_does_not_enter_when_others_or_rollback() {
+  let body = RoutineBlock {
+    label: None,
+    decl_li: Vec::new(),
+    body_li: vec![
+      open_cursor("c", "SELECT 1"),
+      fetch_into("c", "a"),
+      exec("write"),
+      fetch_into("c", "a"),
+    ],
+    handler_li: vec![handler(
+      HandlerKind::Exit,
+      ExceptionWhen::CatchAll,
+      block(vec![exec("caught")]),
+    )],
+  };
+  let host = TestHost::with_row_li(vec![vec![OwnedDatum::Int8(1)]]);
+  let mut vm = RoutineVm::new(host);
+  bind(&mut vm, "a");
+  block_on(vm.run(&body)).expect("cursor EOF completes the block");
+  assert_eq!(vm.host().count("write"), 1);
+  assert_eq!(vm.host().count("caught"), 0);
+  assert_eq!(vm.host().rolled_back_savepoint, 0);
+  assert_eq!(vm.host().released, 1);
+  assert_eq!(vm.host().savepoint_depth(), 0);
+  assert!(!vm.found());
+}
+
+#[test]
+fn cursor_eof_reaches_explicit_no_data_found_handler() {
+  let body = RoutineBlock {
+    label: None,
+    decl_li: Vec::new(),
+    body_li: vec![
+      open_cursor("c", "SELECT 1"),
+      fetch_into("c", "a"),
+      fetch_into("c", "a"),
+    ],
+    handler_li: vec![handler(
+      HandlerKind::Exit,
+      ExceptionWhen::SqlState(state("02000")),
+      block(vec![exec("caught")]),
+    )],
+  };
+  let host = TestHost::with_row_li(vec![vec![OwnedDatum::Int8(1)]]);
+  let mut vm = RoutineVm::new(host);
+  bind(&mut vm, "a");
+  block_on(vm.run(&body)).expect("explicit handler catches cursor EOF");
+  assert_eq!(vm.host().count("caught"), 1);
+  assert_eq!(vm.host().rolled_back_savepoint, 1);
+  assert!(!vm.found());
+}

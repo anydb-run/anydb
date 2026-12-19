@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
   Error, Result,
-  diagnostic::{Diagnostic, SqlState, is_fatal},
+  diagnostic::{Diagnostic, ExceptionWhen, SqlState, is_fatal},
   host::RoutineHostSpi,
   stmt::{HandlerKind, RoutineBlock},
 };
@@ -61,7 +61,7 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
             .block
             .handler_li
             .iter()
-            .any(|handler| handler.when.matches(state))
+            .any(|handler| matches_condition(&handler.when, state))
       }
       Frame::Loop(_) => false,
     }) else {
@@ -78,7 +78,7 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
         .block
         .handler_li
         .iter()
-        .position(|handler| handler.when.matches(state))
+        .position(|handler| matches_condition(&handler.when, state))
       else {
         return Ok(());
       };
@@ -271,6 +271,19 @@ impl<H: RoutineHostSpi, D: SqlDialect> RoutineVm<H, D> {
       Some(err) => Err(err),
       None => Ok(()),
     }
+  }
+}
+
+/// Tests a handler predicate against a condition raised without an error
+/// value, such as cursor `NOT FOUND`.
+///
+/// Class `02` conditions are completion markers, so `WHEN OTHERS` must not
+/// catch them; only handlers naming the condition explicitly may.
+fn matches_condition(when: &ExceptionWhen, state: SqlState) -> bool {
+  match when {
+    ExceptionWhen::CatchAll => state != SqlState::NO_DATA_FOUND && when.matches(state),
+    ExceptionWhen::AnyOf(cond_li) => cond_li.iter().any(|cond| matches_condition(cond, state)),
+    _ => when.matches(state),
   }
 }
 
