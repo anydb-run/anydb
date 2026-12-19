@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use anydb_base::{OrgId, TimeoutBudget, UserId, cpu::ORG_WEIGHT_DEFAULT};
 use anydb_kv::KvClient;
-use anydb_org::Error as OrgError;
+use anydb_org::{Error as OrgError, OrgMetaRow, UserRecord, org_key, user_key};
 
 use super::TiKvAdminPlane;
 use crate::{
@@ -24,6 +24,35 @@ use crate::{
 fn decode_cpu_ms(raw: &[u8]) -> Result<u32> {
   let buf: [u8; 4] = raw.try_into().map_err(|_| Error::Corrupt)?;
   Ok(u32::from_be_bytes(buf))
+}
+
+fn decode_active_org(org_id: OrgId, raw: Option<&[u8]>) -> Result<()> {
+  let raw = raw.ok_or(OrgError::UnknownOrg)?;
+  let meta = OrgMetaRow::decode(raw)?.meta;
+  if meta.org_id != org_id {
+    return Err(Error::Corrupt);
+  }
+  if meta.suspended {
+    return Err(Error::Forbidden("organization is suspended"));
+  }
+  Ok(())
+}
+
+fn decode_active_user(
+  org_id: OrgId,
+  user_id: UserId,
+  require_enabled: bool,
+  raw: Option<&[u8]>,
+) -> Result<()> {
+  let raw = raw.ok_or(Error::InvalidInput("unknown user"))?;
+  let record = UserRecord::decode(raw)?;
+  if record.org_id != org_id || record.user_id != user_id {
+    return Err(Error::Corrupt);
+  }
+  if require_enabled && record.disabled {
+    return Err(Error::Forbidden("user is disabled"));
+  }
+  Ok(())
 }
 
 impl<B: KvClient + Clone + 'static> TiKvAdminPlane<B> {
@@ -93,7 +122,7 @@ impl<B: KvClient + Clone + 'static> GroupAdminSpi for TiKvAdminPlane<B> {
     group_id: u32,
     cpu_ms: u32,
     budget: TimeoutBudget,
-  ) -> Result<bool> {
+  ) -> Result<()> {
     identity.require_platform()?;
     if group_id == 0 {
       return Err(Error::GroupNotFound);
@@ -107,11 +136,11 @@ impl<B: KvClient + Clone + 'static> GroupAdminSpi for TiKvAdminPlane<B> {
     let existing = txn.get(&key).await?;
     if existing.as_deref() == Some(encoded.as_slice()) {
       txn.rollback().await?;
-      return Ok(false);
+      return Ok(());
     }
     txn.put(&key, &encoded)?;
     txn.commit().await?;
-    Ok(existing.is_none())
+    Ok(())
   }
 
   async fn delete_group(
@@ -124,12 +153,65 @@ impl<B: KvClient + Clone + 'static> GroupAdminSpi for TiKvAdminPlane<B> {
     if group_id == 0 {
       return Err(Error::GroupNotFound);
     }
-    let mut txn = self.begin_optimistic(budget).await?;
+    if group_id == DEFAULT_GROUP {
+      return Err(Error::Conflict("default cpu group cannot be deleted"));
+    }
+    let mut txn = self.begin_pessimistic(budget).await?;
     let key = group_key(group_id);
-    let Some(_) = txn.get(&key).await? else {
+    // Exclusive lock serializes with concurrent `grant_org_group` shared locks.
+    txn.ensure_primary(&key);
+    let val_li = txn.lock_and_fetch_li(from_ref(&key), false, false).await?;
+    if val_li[0].is_none() {
       txn.rollback().await?;
       return Ok(false);
+    }
+    // Any grant that held the shared lock has committed before this exclusive
+    // lock is granted, so a fresh timestamp observes every live grant while
+    // blocking new grants until deletion finishes.
+    let scan_ts = match self.control.tso().await {
+      Ok(ts) => ts,
+      Err(err) => {
+        txn.rollback().await?;
+        return Err(err.into());
+      }
     };
+    let pair_li = match self
+      .scan_range_at(
+        prefix_range(group_org_all_prefix()),
+        u32::MAX,
+        scan_ts,
+        budget,
+      )
+      .await
+    {
+      Ok(pair_li) => pair_li,
+      Err(err) => {
+        txn.rollback().await?;
+        return Err(err);
+      }
+    };
+    let in_use = pair_li
+      .iter()
+      .try_fold(false, |found, (key, _)| -> Result<bool> {
+        if found {
+          return Ok(true);
+        }
+        let (_, grant_group) = parse_group_org_key(key).ok_or(Error::Corrupt)?;
+        Ok(grant_group == group_id)
+      });
+    let in_use = match in_use {
+      Ok(in_use) => in_use,
+      Err(err) => {
+        txn.rollback().await?;
+        return Err(err);
+      }
+    };
+    if in_use {
+      txn.rollback().await?;
+      return Err(Error::Conflict(
+        "cpu group is still granted to organizations",
+      ));
+    }
     txn.delete(&key)?;
     txn.commit().await?;
     Ok(true)
@@ -192,12 +274,26 @@ impl<B: KvClient + Clone + 'static> GroupAdminSpi for TiKvAdminPlane<B> {
     }
     let mut txn = self.begin_pessimistic(budget).await?;
     let def_key = group_key(group_id);
-    if txn.get(&def_key).await?.is_none() {
+    let org_meta_key = org_key(org_id);
+    let grant_key = group_org_key(org_id.get(), group_id);
+    txn.ensure_primary(&def_key);
+    // Shared locks on the group definition and org metadata serialize against
+    // concurrent group deletion and organization suspension.
+    let val_li = txn
+      .lock_and_fetch_li(&[def_key, org_meta_key], false, true)
+      .await?;
+    if val_li[0].is_none() {
       txn.rollback().await?;
       return Err(Error::GroupNotFound);
     }
-    let grant_key = group_org_key(org_id.get(), group_id);
-    if txn.get(&grant_key).await?.is_some() {
+    if let Err(err) = decode_active_org(org_id, val_li[1].as_deref()) {
+      txn.rollback().await?;
+      return Err(err);
+    }
+    let existing = txn
+      .lock_and_fetch_li(from_ref(&grant_key), false, false)
+      .await?;
+    if existing[0].is_some() {
       txn.rollback().await?;
       return Ok(false);
     }
@@ -223,9 +319,12 @@ impl<B: KvClient + Clone + 'static> GroupAdminSpi for TiKvAdminPlane<B> {
     let mut txn = self.begin_pessimistic(budget).await?;
     let grant_key = group_org_key(org_id.get(), group_id);
     txn.ensure_primary(&grant_key);
-    // Exclusive lock serializes against `add_user_group`'s shared lock.
-    txn.lock(from_ref(&grant_key), false).await?;
-    if txn.get(&grant_key).await?.is_none() {
+    // Exclusive lock serializes against `add_user_group`'s shared lock and
+    // returns the latest committed value rather than the txn start snapshot.
+    let val_li = txn
+      .lock_and_fetch_li(from_ref(&grant_key), false, false)
+      .await?;
+    if val_li[0].is_none() {
       txn.rollback().await?;
       return Ok(false);
     }
@@ -276,26 +375,43 @@ impl<B: KvClient + Clone + 'static> GroupAdminSpi for TiKvAdminPlane<B> {
     if group_id == 0 {
       return Err(Error::GroupNotFound);
     }
+    if user_id.get() == 0 {
+      return Err(Error::InvalidInput("user id must be positive"));
+    }
     let target = identity.resolve_org(org_id)?;
-    self
-      .ensure_active_org_user(target, user_id, true, budget)
-      .await?;
-
-    let mut txn = self.begin_pessimistic(budget).await?;
     let grant_key = group_org_key(target.get(), group_id);
+    let mut txn = self.begin_pessimistic(budget).await?;
     txn.ensure_primary(&grant_key);
+    // Validate the organization and user inside the transaction against the
+    // latest committed rows, holding shared locks that block concurrent
+    // suspension, disabling and deletion until commit.
+    let val_li = txn
+      .lock_and_fetch_li(&[org_key(target), user_key(target, user_id)], false, true)
+      .await?;
+    let active = decode_active_org(target, val_li[0].as_deref()).and_then(|()| {
+      decode_active_user(target, user_id, true, val_li[1].as_deref())
+    });
+    if let Err(err) = active {
+      txn.rollback().await?;
+      return Err(err);
+    }
     // Shared lock allows concurrent user additions while blocking concurrent revocation.
-    txn.lock_shared(from_ref(&grant_key), false).await?;
-    if txn.get(&grant_key).await?.is_none() {
+    let grant_val = txn
+      .lock_and_fetch_li(from_ref(&grant_key), false, true)
+      .await?;
+    if grant_val[0].is_none() {
       txn.rollback().await?;
       return Err(Error::GroupNotGranted);
     }
-    let user_key = group_user_key(target.get(), user_id.get(), group_id);
-    if txn.get(&user_key).await?.is_some() {
+    let select_key = group_user_key(target.get(), user_id.get(), group_id);
+    let select_val = txn
+      .lock_and_fetch_li(from_ref(&select_key), false, false)
+      .await?;
+    if select_val[0].is_some() {
       txn.rollback().await?;
       return Ok(false);
     }
-    txn.put(&user_key, &[1])?;
+    txn.put(&select_key, &[1])?;
     txn.commit().await?;
     Ok(true)
   }
@@ -336,13 +452,18 @@ impl<B: KvClient + Clone + 'static> GroupAdminSpi for TiKvAdminPlane<B> {
     budget: TimeoutBudget,
   ) -> Result<Vec<UserCpuGroup>> {
     identity.require_viewer()?;
-    let prefix = if identity.platform && org_id.is_none() && user_id.is_none() {
-      group_user_all_prefix()
-    } else {
-      let target = identity.resolve_org(org_id)?;
-      match user_id {
-        Some(uid) => group_user_prefix(target.get(), uid.get()),
-        None => group_user_org_prefix(target.get()),
+    let prefix = match (identity.platform, org_id, user_id) {
+      (true, None, None) => group_user_all_prefix(),
+      (true, None, Some(uid)) => match self.org.org_of_user(uid, budget).await? {
+        Some(owner) => group_user_prefix(owner.get(), uid.get()),
+        None => return Ok(Vec::new()),
+      },
+      _ => {
+        let target = identity.resolve_org(org_id)?;
+        match user_id {
+          Some(uid) => group_user_prefix(target.get(), uid.get()),
+          None => group_user_org_prefix(target.get()),
+        }
       }
     };
     let pair_li = self
@@ -436,7 +557,7 @@ impl<B: KvClient + Clone + 'static> GroupAdminSpi for TiKvAdminPlane<B> {
     org_id: OrgId,
     weight: u32,
     budget: TimeoutBudget,
-  ) -> Result<bool> {
+  ) -> Result<()> {
     identity.require_platform()?;
     if org_id.get() == 0 {
       return Err(OrgError::UnknownOrg.into());
@@ -453,11 +574,11 @@ impl<B: KvClient + Clone + 'static> GroupAdminSpi for TiKvAdminPlane<B> {
     let existing = txn.get(&key).await?;
     if existing.as_deref() == Some(encoded.as_slice()) {
       txn.rollback().await?;
-      return Ok(false);
+      return Ok(());
     }
     txn.put(&key, &encoded)?;
     txn.commit().await?;
-    Ok(existing.is_none())
+    Ok(())
   }
 
   async fn effective_org_weight(&self, org_id: OrgId, budget: TimeoutBudget) -> Result<NonZeroU32> {

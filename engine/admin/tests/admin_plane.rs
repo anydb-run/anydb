@@ -266,12 +266,10 @@ fn group_policy_and_frozen_lifecycle() {
       1_000
     );
 
-    assert!(
-      plane
-        .set_group(&plat, 3, 5_000, budget())
-        .await
-        .expect("set group 3")
-    );
+    plane
+      .set_group(&plat, 3, 5_000, budget())
+      .await
+      .expect("set group 3");
     let org_id = plane.org_ensure(&plat, 20, 1, budget()).await.expect("org");
     let tenant = tenant_identity(org_id.get(), RoleScope::OrgAdmin);
     let (uid, _) = plane

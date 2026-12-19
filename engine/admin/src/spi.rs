@@ -235,7 +235,7 @@ pub trait GroupAdminSpi {
     group_id: u32,
     cpu_ms: u32,
     budget: TimeoutBudget,
-  ) -> impl Future<Output = Result<bool>>;
+  ) -> impl Future<Output = Result<()>>;
 
   /// Deletes a CPU group definition (platform only).
   fn delete_group(
@@ -329,7 +329,7 @@ pub trait GroupAdminSpi {
     org_id: OrgId,
     weight: u32,
     budget: TimeoutBudget,
-  ) -> impl Future<Output = Result<bool>>;
+  ) -> impl Future<Output = Result<()>>;
 
   /// Reads the effective relative scheduling weight of `org_id`.
   fn effective_org_weight(

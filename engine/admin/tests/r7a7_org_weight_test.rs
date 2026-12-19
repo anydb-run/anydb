@@ -55,18 +55,14 @@ fn r7a7_org_weight_lifecycle() {
       plane.set_org_weight(&plat, org, 0, budget()).await,
       Err(Error::InvalidInput(_))
     ));
-    assert!(
-      plane
-        .set_org_weight(&plat, org, 2_500, budget())
-        .await
-        .expect("set weight")
-    );
-    assert!(
-      !plane
-        .set_org_weight(&plat, org, 2_500, budget())
-        .await
-        .expect("idempotent weight")
-    );
+    plane
+      .set_org_weight(&plat, org, 2_500, budget())
+      .await
+      .expect("set weight");
+    plane
+      .set_org_weight(&plat, org, 2_500, budget())
+      .await
+      .expect("idempotent weight");
     assert_eq!(
       plane
         .effective_org_weight(org, budget())
