@@ -198,8 +198,8 @@ impl<B: KvClient> DeleteExec<B> {
       ensure_writable(&self.store)?;
       host.before_stmt(DmlEvent::Delete).await?;
       self.cur_xid = {
-        let txn = ctx.race(self.txn.lock()).await?;
-        txn_xid(&txn)
+        let mut txn = ctx.race(self.txn.lock()).await?;
+        ensure_txn_xid(&mut txn).await?
       };
     }
     let cur_xid = self.cur_xid;

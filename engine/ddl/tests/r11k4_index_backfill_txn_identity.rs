@@ -9,8 +9,8 @@ use anydb_base::{
   TimeoutBudget,
 };
 use anydb_catalog::{
-  Catalog, ColumnMeta, FIRST_USER_OID, IndexMeta, IndexState, ReplicaIdentity, TableMeta, db_key,
-  schema_key,
+  Catalog, ColumnMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, IndexMeta, IndexState, ReplicaIdentity,
+  TableMeta, db_key, schema_key,
 };
 use anydb_ddl::{
   DEFAULT_DDL_SHARD_CNT, DdlCall, DdlExecutor, DdlJob, DdlJobState, DdlKind, JobCheckpoint,
@@ -63,7 +63,9 @@ fn backend(cluster: &MockCluster) -> TestResult<MockTiKvClient> {
 }
 
 async fn begin(cluster: &MockCluster) -> TestResult<SqlTxn<MockTiKvClient>> {
-  Ok(SqlTxn::begin(backend(cluster)?, SqlTxnCfg::new()).await?)
+  let mut txn = SqlTxn::begin(backend(cluster)?, SqlTxnCfg::new()).await?;
+  txn.set_write_xid(FIRST_NORMAL_TXID)?;
+  Ok(txn)
 }
 
 async fn seed_parent(cluster: &MockCluster, org: u64) -> TestResult {

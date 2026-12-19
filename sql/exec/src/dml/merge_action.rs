@@ -8,9 +8,11 @@ impl<B: KvClient> MergeExec<B> {
     host: &mut H,
   ) -> Result<()> {
     let check = row.check;
-    let cur_xid = {
-      let txn = ctx.race(self.txn.lock()).await?;
-      txn_xid(&txn)
+    let cur_xid = if matches!(action, MergeActionSpec::Nothing) {
+      0
+    } else {
+      let mut txn = ctx.race(self.txn.lock()).await?;
+      ensure_txn_xid(&mut txn).await?
     };
     match action {
       MergeActionSpec::Nothing => {}

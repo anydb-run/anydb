@@ -14,8 +14,8 @@ use anydb_base::{
   SqlDecimal, SqlType, StorageTier, TableId, TierPolicy, TierWritePolicy, TimeoutBudget,
 };
 use anydb_catalog::{
-  ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_USER_OID, GeneratedKind, IndexMeta,
-  ReplicaIdentity, SchemaFence, TableMeta,
+  ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, GeneratedKind,
+  IndexMeta, ReplicaIdentity, SchemaFence, TableMeta,
 };
 use anydb_exec::{
   AnalyzeExec, AutoIdCache, BoundScalar, ConflictActionSpec, ConflictSpec, CopyCfg, CopyFormat,
@@ -293,7 +293,9 @@ async fn begin(
   cfg: SqlTxnCfg,
 ) -> Result<SqlTxn<MockTiKvClient>, Box<dyn error::Error>> {
   let codec = cluster.codec("anydb")?;
-  Ok(SqlTxn::begin(MockTiKvClient::new(cluster.clone(), codec), cfg).await?)
+  let mut txn = SqlTxn::begin(MockTiKvClient::new(cluster.clone(), codec), cfg).await?;
+  txn.set_write_xid(FIRST_NORMAL_TXID)?;
+  Ok(txn)
 }
 
 /// Builds the TiKV-backed auto-increment cache shared by every executor test.

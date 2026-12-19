@@ -407,10 +407,6 @@ impl<B: KvClient> InsertExec<B> {
     {
       return Err(Error::PolicyViolation);
     }
-    let cur_xid = {
-      let txn = ctx.race(self.txn.lock()).await?;
-      txn_xid(&txn)
-    };
     match &conflict.action {
       ConflictActionSpec::Nothing => Ok(()),
       ConflictActionSpec::Update {
@@ -422,6 +418,10 @@ impl<B: KvClient> InsertExec<B> {
         {
           return Ok(());
         }
+        let cur_xid = {
+          let mut txn = ctx.race(self.txn.lock()).await?;
+          ensure_txn_xid(&mut txn).await?
+        };
         let key = store.row_key(handle);
         // A row inserted earlier by this same statement cannot be replaced by
         // a later conflicting input; PostgreSQL reports it as a second update.
@@ -548,6 +548,7 @@ impl<B: KvClient> InsertExec<B> {
           if !deleted {
             return Ok(());
           }
+          ensure_txn_xid(&mut txn).await?;
           dest
             .store
             .insert(&mut txn, &new_handle, &value_li)

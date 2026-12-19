@@ -294,11 +294,9 @@ pub(crate) async fn eval_pred_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>
   eval_row_async(ctx, |ctx| pred.matches_in(row, ctx)).await
 }
 
-/// Narrows a transaction timestamp to the 32-bit `xid` reported by `RETURNING`.
-pub(crate) fn txn_xid<B: KvClient>(txn: &SqlTxn<B>) -> u32 {
-  u32::try_from(txn.start_ts() & u64::from(u32::MAX))
-    .unwrap_or(u32::MAX)
-    .max(1)
+/// Allocates and caches the transaction's durable 32-bit write xid.
+pub(crate) async fn ensure_txn_xid<B: KvClient>(txn: &mut SqlTxn<B>) -> Result<u32> {
+  txn.ensure_write_xid().await.map_err(Error::from)
 }
 
 /// Remaps the declared primary-key columns through the target projection.
@@ -791,6 +789,7 @@ async fn replace_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   if !deleted {
     return Ok(None);
   }
+  ensure_txn_xid(txn).await?;
   spec
     .store
     .insert(txn, &new_handle, &value_li)

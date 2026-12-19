@@ -7,7 +7,7 @@ use std::{error, rc::Rc};
 use anydb_base::{
   ColId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TableId, TierPolicy, TimeoutBudget,
 };
-use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
+use anydb_catalog::{ColumnMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, ReplicaIdentity, TableMeta, TxIdAllocator};
 use anydb_exec::{
   DataRow, ExecContext, MergeActionSpec, MergeCfg, MergeExec, MergeWhen, PhysExec, Predicate,
   ReturningSpec, ScalarExpr, ValuesExec,
@@ -68,12 +68,13 @@ fn text(value: &str) -> OwnedDatum {
 
 async fn begin(cluster: &MockCluster) -> Result<SqlTxn<MockTiKvClient>, Box<dyn error::Error>> {
   let codec = cluster.codec("anydb")?;
-  SqlTxn::begin(
+  let mut txn = SqlTxn::begin(
     MockTiKvClient::new(cluster.clone(), codec),
     SqlTxnCfg::new(),
   )
-  .await
-  .map_err(Into::into)
+  .await?;
+  txn.set_write_xid(FIRST_NORMAL_TXID)?;
+  Ok(txn)
 }
 
 fn when_li(delete_where: Predicate) -> Vec<MergeWhen> {
@@ -171,19 +172,19 @@ fn a_null_post_update_predicate_keeps_the_update() -> TestResult {
   })
 }
 
-fn xid_of(start_ts: u64) -> u32 {
-  u32::try_from(start_ts & u64::from(u32::MAX))
-    .unwrap_or(u32::MAX)
-    .max(1)
-}
-
 #[test]
 fn delete_where_returning_preserves_old_xmin_and_nulls_new_side() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockCluster::new();
     let mut seed_txn = begin(&cluster).await?;
-    let create_xid = xid_of(seed_txn.start_ts());
+    let alloc = Rc::new(TxIdAllocator::new(
+      MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?),
+      OFFLINE_ORG_ID.get(),
+      OFFLINE_DB_ID.get(),
+    ));
+    seed_txn.set_write_xid(alloc.alloc().await?)?;
+    let create_xid = seed_txn.write_xid()?;
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     store.insert(
       &mut seed_txn,
@@ -192,8 +193,9 @@ fn delete_where_returning_preserves_old_xmin_and_nulls_new_side() -> TestResult 
     )?;
     seed_txn.commit().await?;
 
-    let merge_txn = begin(&cluster).await?;
-    let merge_xid = xid_of(merge_txn.start_ts());
+    let mut merge_txn = begin(&cluster).await?;
+    merge_txn.set_write_xid(alloc.alloc().await?)?;
+    let merge_xid = merge_txn.write_xid()?;
     assert_ne!(create_xid, merge_xid);
     let txn = Rc::new(Mutex::new(merge_txn));
     let target = Box::new(PhysExec::Values(ValuesExec::new(
@@ -244,8 +246,9 @@ fn delete_where_returning_preserves_old_xmin_and_nulls_new_side() -> TestResult 
 
     // Fresh txn for OLD/NEW RETURNING:
     // old user(0,1), old sys(2,3), new user(4,5), new sys(6,7).
-    let old_new_txn = begin(&cluster).await?;
-    let on_xid = xid_of(old_new_txn.start_ts());
+    let mut old_new_txn = begin(&cluster).await?;
+    old_new_txn.set_write_xid(alloc.alloc().await?)?;
+    let on_xid = old_new_txn.write_xid()?;
     assert_ne!(create_xid, on_xid);
     let txn2 = Rc::new(Mutex::new(old_new_txn));
     let old_new = MergeExec::new(

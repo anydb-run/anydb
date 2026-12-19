@@ -5,8 +5,8 @@ use std::io;
 
 use anydb_base::{
   ColId, Error as BaseError, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_IN_FAILED_TXN,
-  SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_SERIALIZATION_FAILURE,
-  SQLSTATE_UNDEFINED_COLUMN, SqlDiag, TimeoutKind,
+  SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR, SQLSTATE_LOCK_NOT_AVAILABLE,
+  SQLSTATE_SERIALIZATION_FAILURE, SQLSTATE_UNDEFINED_COLUMN, SqlDiag, TimeoutKind,
 };
 use anydb_catalog::Error as CatalogError;
 use anydb_index::Error as IndexError;
@@ -96,6 +96,17 @@ pub enum Error {
   #[error("cannot execute write on a read-only tier")]
   ReadOnlyTier,
 
+  /// A row write was attempted before a durable write transaction id was allocated.
+  #[error("write transaction id has not been allocated for this transaction")]
+  MissingWriteXid,
+
+  /// A caller attempted to assign a reserved PostgreSQL transaction id (`0..=2`).
+  #[error("write transaction id {xid} is reserved")]
+  ReservedWriteXid {
+    /// Rejected transaction identifier.
+    xid: u32,
+  },
+
   /// A bound statement, transaction or lock deadline expired.
   #[error("{0}")]
   Timeout(TimeoutKind),
@@ -121,6 +132,7 @@ impl Error {
       Self::MissingSavepoint => SQLSTATE_UNDEFINED_SAVEPOINT,
       Self::Unsupported(_) => SQLSTATE_FEATURE_NOT_SUPPORTED,
       Self::ReadOnlyTier => SQLSTATE_READ_ONLY_TXN,
+      Self::MissingWriteXid | Self::ReservedWriteXid { .. } => SQLSTATE_INTERNAL_ERROR,
     }
   }
 

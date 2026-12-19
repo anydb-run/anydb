@@ -6,7 +6,7 @@ use anydb_base::{
   ColId, DatabaseId, LockStrength, LockWait, OrgId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType,
   TableId, TierPolicy, TimeoutKind,
 };
-use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
+use anydb_catalog::{ColumnMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_index::Handle;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_store::{Error, IsolationLevel, SqlTxn, SqlTxnCfg, TableStore, TxnStateTag};
@@ -47,7 +47,9 @@ fn table_meta(scope: Option<u64>) -> TableMeta {
 
 async fn begin(cluster: &MockCluster, cfg: SqlTxnCfg) -> Result<SqlTxn<MockTiKvClient>, Error> {
   let codec = cluster.codec("anydb")?;
-  SqlTxn::begin(MockTiKvClient::new(cluster.clone(), codec), cfg).await
+  let mut txn = SqlTxn::begin(MockTiKvClient::new(cluster.clone(), codec), cfg).await?;
+  txn.set_write_xid(FIRST_NORMAL_TXID)?;
+  Ok(txn)
 }
 
 fn projection() -> Vec<ColId> {

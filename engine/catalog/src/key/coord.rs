@@ -136,6 +136,18 @@ pub fn ivm_lease_key(org_id: u64, db_id: u64, view_id: u64) -> Vec<u8> {
 
 /// Domain byte reserved for user table column and SQL sequence rows in `SYS_AUTOID`.
 pub const AUTOID_KIND_COLUMN: u8 = 0;
+/// Domain byte reserved for per-database durable write transaction-id watermarks in `SYS_AUTOID`.
+pub const AUTOID_KIND_TXID: u8 = 250;
+
+/// Key of one database's durable write transaction-id watermark:
+/// `SYS_AUTOID(org, db, AUTOID_KIND_TXID, 0, 0)`.
+///
+/// Sharing `SYS_AUTOID` keeps the frozen system-table layout unchanged while
+/// placing the row under [`autoid_db_prefix`] so dropping a database or org
+/// cleans it up automatically.
+pub fn txid_watermark_key(org_id: u64, db_id: u64) -> Vec<u8> {
+  autoid_key(org_id, db_id, AUTOID_KIND_TXID, 0, 0)
+}
 
 /// Key of one auto-increment window:
 /// `SYS_AUTOID(org, db, kind, object_id, sub_id)`.

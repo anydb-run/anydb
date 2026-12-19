@@ -8,8 +8,8 @@ use anydb_base::{
   ScopeId, SqlType, TableId, TierPolicy, TimeoutBudget,
 };
 use anydb_catalog::{
-  Catalog, ColumnMeta, Error as CatalogError, FIRST_USER_OID, GcLease, ReplicaIdentity, TableMeta,
-  advisory_owner_raw, db_key, gc_lease_key, schema_key,
+  Catalog, ColumnMeta, Error as CatalogError, FIRST_NORMAL_TXID, FIRST_USER_OID, GcLease,
+  ReplicaIdentity, TableMeta, advisory_owner_raw, db_key, gc_lease_key, schema_key,
 };
 use anydb_ddl::{
   DdlCall, Error as DdlError, GcAdvance, GcDrain, GcQueue, GcRoute, GcRun, GcTask, SafePointReq,
@@ -276,7 +276,9 @@ pub fn row_n(handle: i64, name: &'static str) -> Vec<(ColId, OwnedDatum)> {
 
 /// Starts one mock transaction.
 pub async fn begin(cluster: &MockCluster) -> TestResult<SqlTxn<MockTiKvClient>> {
-  Ok(SqlTxn::begin(backend(cluster)?, SqlTxnCfg::new()).await?)
+  let mut txn = SqlTxn::begin(backend(cluster)?, SqlTxnCfg::new()).await?;
+  txn.set_write_xid(FIRST_NORMAL_TXID)?;
+  Ok(txn)
 }
 
 /// Builds one mock storage client.

@@ -306,8 +306,8 @@ impl<B: KvClient> UpdateExec<B> {
       ensure_writable(&self.store)?;
       host.before_stmt(DmlEvent::Update).await?;
       self.cur_xid = {
-        let txn = ctx.race(self.txn.lock()).await?;
-        txn_xid(&txn)
+        let mut txn = ctx.race(self.txn.lock()).await?;
+        ensure_txn_xid(&mut txn).await?
       };
     }
     let cur_xid = self.cur_xid;
@@ -542,6 +542,7 @@ impl<B: KvClient> UpdateExec<B> {
             // `RETURNING` hook may observe it.
             continue;
           }
+          ensure_txn_xid(&mut txn).await?;
           target
             .store
             .insert(&mut txn, &new_handle, &value_li)

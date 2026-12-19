@@ -8,7 +8,8 @@ use anydb_base::{
   TimeoutBudget,
 };
 use anydb_catalog::{
-  ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta,
+  ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, ReplicaIdentity,
+  TableMeta,
 };
 use anydb_exec::{
   BoundScalar, ChunkRowsExec, DataRow, Error as ExecError, ExecContext, LeafBuilder,
@@ -401,13 +402,13 @@ async fn drain_exec(
 
 async fn open_txn(cluster: &MockCluster) -> Result<SqlTxn<MockTiKvClient>, Box<dyn error::Error>> {
   let codec = cluster.codec("anydb")?;
-  Ok(
-    SqlTxn::begin(
-      MockTiKvClient::new(cluster.clone(), codec),
-      SqlTxnCfg::new(),
-    )
-    .await?,
+  let mut txn = SqlTxn::begin(
+    MockTiKvClient::new(cluster.clone(), codec),
+    SqlTxnCfg::new(),
   )
+  .await?;
+  txn.set_write_xid(FIRST_NORMAL_TXID)?;
+  Ok(txn)
 }
 
 fn outer_row(key: OwnedDatum, date: i64, flag: i64, limit: i64) -> DataRow {

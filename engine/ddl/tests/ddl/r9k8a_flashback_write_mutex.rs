@@ -4,8 +4,8 @@ use core::cell::RefCell;
 
 use anydb_base::{ColId, LeaseOwnerId, NodeId, OwnedDatum, TimeoutBudget};
 use anydb_catalog::{
-  AUTOID_KIND_COLUMN, Catalog, NodeLease, TableLockAcquire, TableLockHolderId, TableLockScope,
-  advisory_owner_raw, autoid_key, db_key, node_lease_key, schema_key,
+  AUTOID_KIND_COLUMN, Catalog, FIRST_NORMAL_TXID, NodeLease, TableLockAcquire, TableLockHolderId,
+  TableLockScope, advisory_owner_raw, autoid_key, db_key, node_lease_key, schema_key,
 };
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor};
 use anydb_index::Handle;
@@ -211,6 +211,7 @@ fn flashback_restores_sys_autoid_on_control_plane_keyspace() -> TestResult {
     executor.create_table(&meta, budget).await?;
 
     let mut txn = SqlTxn::begin(data.clone(), SqlTxnCfg::new()).await?;
+    txn.set_write_xid(FIRST_NORMAL_TXID)?;
     store.insert(&mut txn, &Handle::Int(1), &row_a())?;
     txn.commit().await?;
     let auto = autoid_key(1, DB_ID, AUTOID_KIND_COLUMN, 41, 1);
@@ -220,6 +221,7 @@ fn flashback_restores_sys_autoid_on_control_plane_keyspace() -> TestResult {
     let target_ts = cluster.tso_one();
 
     let mut txn = SqlTxn::begin(data.clone(), SqlTxnCfg::new()).await?;
+    txn.set_write_xid(FIRST_NORMAL_TXID)?;
     store
       .update(&mut txn, &Handle::Int(1), &row_n(1, "beta"))
       .await?;

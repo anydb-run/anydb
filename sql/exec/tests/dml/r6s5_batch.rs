@@ -352,7 +352,9 @@ mod r6s5_batch_test {
     } else {
       SqlTxnCfg::new()
     };
-    let txn = Rc::new(Mutex::new(SqlTxn::begin(client.clone(), txn_cfg).await?));
+    let mut raw_txn = SqlTxn::begin(client.clone(), txn_cfg).await?;
+    raw_txn.set_write_xid(FIRST_NORMAL_TXID)?;
+    let txn = Rc::new(Mutex::new(raw_txn));
     let input = Box::new(PhysExec::Values(ValuesExec::new(
       vec![SqlType::Int8, SqlType::Text, SqlType::Int8],
       narrow_row_li(row_cnt, 1),
@@ -456,9 +458,9 @@ mod r6s5_batch_test {
       let store = TableStore::new(meta.clone(), ColId::new(1))?;
       split_fixed_three_region(&cluster, &codec, &store)?;
       let client = ProbeCountClient::new(MockTiKvClient::new(cluster, codec));
-      let txn = Rc::new(Mutex::new(
-        SqlTxn::begin(client.clone(), SqlTxnCfg::new()).await?,
-      ));
+      let mut raw_txn = SqlTxn::begin(client.clone(), SqlTxnCfg::new()).await?;
+      raw_txn.set_write_xid(FIRST_NORMAL_TXID)?;
+      let txn = Rc::new(Mutex::new(raw_txn));
       let wide_payload = "x".repeat(64 * 1024);
       let row_li: Vec<DataRow> = (1_i64..=16)
         .map(|id| vec![int(id), text(&format!("{id:04}-{wide_payload}")), int(id)])

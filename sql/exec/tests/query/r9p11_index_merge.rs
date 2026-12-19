@@ -8,7 +8,8 @@ use anydb_base::{
   SqlType, TableId, TierPolicy, TimeoutBudget, strinc,
 };
 use anydb_catalog::{
-  ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta,
+  ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, IndexMeta,
+  ReplicaIdentity, TableMeta,
 };
 use anydb_exec::{
   DataRow, ExecContext, LeafBuilder, PhysExec, Result as ExecResult, ScanExec, TableScanExec,
@@ -192,13 +193,13 @@ fn output_col_li() -> Vec<OutputCol> {
 
 async fn begin(cluster: &MockCluster) -> Result<SqlTxn<MockTiKvClient>, Box<dyn error::Error>> {
   let codec = cluster.codec("anydb")?;
-  Ok(
-    SqlTxn::begin(
-      MockTiKvClient::new(cluster.clone(), codec),
-      SqlTxnCfg::new(),
-    )
-    .await?,
+  let mut txn = SqlTxn::begin(
+    MockTiKvClient::new(cluster.clone(), codec),
+    SqlTxnCfg::new(),
   )
+  .await?;
+  txn.set_write_xid(FIRST_NORMAL_TXID)?;
+  Ok(txn)
 }
 
 struct StoreLeaf {

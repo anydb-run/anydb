@@ -8,7 +8,8 @@ use anydb_base::{
   TableId, TierPolicy, TimeoutBudget,
 };
 use anydb_catalog::{
-  ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta,
+  ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, IndexMeta,
+  ReplicaIdentity, TableMeta,
 };
 use anydb_exec::{
   DataRow, Error as ExecError, ExecContext, LeafBuilder, PhysExec, Result as ExecResult, ScanExec,
@@ -174,13 +175,13 @@ fn selective_stats(table_id: TableId) -> StatsCatalog {
 
 async fn begin(cluster: &MockCluster) -> Result<SqlTxn<MockTiKvClient>, Box<dyn error::Error>> {
   let codec = cluster.codec("anydb")?;
-  Ok(
-    SqlTxn::begin(
-      MockTiKvClient::new(cluster.clone(), codec),
-      SqlTxnCfg::new(),
-    )
-    .await?,
+  let mut txn = SqlTxn::begin(
+    MockTiKvClient::new(cluster.clone(), codec),
+    SqlTxnCfg::new(),
   )
+  .await?;
+  txn.set_write_xid(FIRST_NORMAL_TXID)?;
+  Ok(txn)
 }
 
 struct StoreLeaf {

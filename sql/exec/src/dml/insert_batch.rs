@@ -555,7 +555,10 @@ impl<B: KvClient> InsertExec<B> {
       if let Some(target) = routed {
         txn.set_schema_fence(target.fence);
       }
-      store.insert(&mut txn, &handle, &value_li)
+      match ensure_txn_xid(&mut txn).await {
+        Ok(_) => store.insert(&mut txn, &handle, &value_li).map_err(Error::from),
+        Err(err) => Err(err),
+      }
     };
     if let Err(err) = inserted {
       if let Some(id) = allocated
@@ -563,7 +566,7 @@ impl<B: KvClient> InsertExec<B> {
       {
         auto_id.cache.try_rollback_last(auto_id.key, id);
       }
-      return Err(Error::from(err));
+      return Err(err);
     }
     if self.conflict.is_some() {
       self.written.insert(store.row_key(&handle));

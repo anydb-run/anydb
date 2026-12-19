@@ -18,7 +18,7 @@ use anydb_base::{
   ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
   TimeoutBudget,
 };
-use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
+use anydb_catalog::{ColumnMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_exec::{
   AutoIdCache, CopyCfg, CopyFormat, CopyFromExec, CopyToExec, DataRow, ExecContext, HierarchyCfg,
   HierarchyExec, InsertCfg, InsertExec, PhysExec, Predicate, ScalarExpr, SequenceExec,
@@ -106,13 +106,13 @@ fn default_meta() -> TableMeta {
 
 async fn begin(cluster: &MockCluster) -> Result<SqlTxn<MockTiKvClient>, Box<dyn error::Error>> {
   let codec = cluster.codec("anydb")?;
-  Ok(
-    SqlTxn::begin(
-      MockTiKvClient::new(cluster.clone(), codec),
-      SqlTxnCfg::new(),
-    )
-    .await?,
+  let mut txn = SqlTxn::begin(
+    MockTiKvClient::new(cluster.clone(), codec),
+    SqlTxnCfg::new(),
   )
+  .await?;
+  txn.set_write_xid(FIRST_NORMAL_TXID)?;
+  Ok(txn)
 }
 
 fn default_host(meta: TableMeta, next_seq: Rc<Cell<u64>>) -> TestDmlHost {

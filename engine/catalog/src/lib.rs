@@ -22,6 +22,7 @@ mod model;
 mod node_watch;
 mod table_lock;
 mod txn;
+mod txid;
 mod validator;
 pub mod wire;
 
@@ -35,7 +36,7 @@ pub use epoch::{SchemaPublish, SchemaPublishReq, SchemaVerState, schema_publish_
 pub use error::{Error, Result};
 pub use fence::{SchemaFence, check_schema_fence};
 pub use key::{
-  AUTOID_KIND_COLUMN, AutoIdRowKey, CatalogNameKind, DATABASE_LAST_SYSTEM_OID, FIRST_USER_OID,
+  AUTOID_KIND_COLUMN, AUTOID_KIND_TXID, AutoIdRowKey, CatalogNameKind, DATABASE_LAST_SYSTEM_OID, FIRST_USER_OID,
   FIRST_USER_PHYS_TABLE_ID, META_STREAM_END, MetaNameKeyParts, REPL_NAME_MAX_LEN,
   SYS_ADVISORY_LOCK, SYS_AUTOID,
   SYS_CANCEL_SIGNAL, SYS_COLD_MANIFEST, SYS_DDL_JOB, SYS_DDL_LEASE, SYS_GC_LEASE,
@@ -66,7 +67,8 @@ pub use key::{
   schema_ver_db_prefix, schema_ver_key, schema_ver_prefix, seq_key, seq_prefix,
   sub_key, sub_lease_key, sub_prefix, system_zone, table_boundary, table_id_of,
   table_lock_guard_key, table_lock_holder_key, table_lock_holder_prefix, table_prefix_with,
-  table_range, table_scoped_name, trigger_key, trigger_prefix, view_key, view_prefix,
+  table_range, table_scoped_name, trigger_key, trigger_prefix, txid_watermark_key, view_key,
+  view_prefix,
 };
 pub use lease::{
   ADVISORY_LOCK_LEN, AdvisoryKind, AdvisoryLock, AdvisoryLockId, CANCEL_SIGNAL_LEN, CancelAuth,
@@ -89,4 +91,7 @@ pub use table_lock::{
   table_lock_mode_conflict,
 };
 pub use txn::{commit_mutation_li, commit_mutation_li_at, is_cas_conflict};
+pub use txid::{
+  FIRST_NORMAL_TXID, TXID_BATCH_SIZE, TXID_WATERMARK_LEN, TxIdAllocator, TxIdWatermark,
+};
 pub use validator::SchemaValidator;

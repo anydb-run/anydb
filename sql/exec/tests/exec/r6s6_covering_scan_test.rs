@@ -9,7 +9,8 @@ use anydb_base::{
   TableId, TierPolicy, TimeoutBudget,
 };
 use anydb_catalog::{
-  ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta,
+  ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, IndexMeta,
+  ReplicaIdentity, TableMeta,
 };
 use anydb_exec::{
   ExecContext, ExecutorMeta, IndexLookUpExec, PhysExec, Predicate, Result as ExecResult,
@@ -288,7 +289,9 @@ async fn begin(
     inner: MockTiKvClient::new(cluster.clone(), codec),
     counter: Rc::clone(counter),
   };
-  Ok(SqlTxn::begin(client, SqlTxnCfg::new()).await?)
+  let mut txn = SqlTxn::begin(client, SqlTxnCfg::new()).await?;
+  txn.set_write_xid(FIRST_NORMAL_TXID)?;
+  Ok(txn)
 }
 
 async fn collect_rows(exec: &mut PhysExec<CountingClient>) -> ExecResult<Vec<Vec<OwnedDatum>>> {
@@ -631,6 +634,7 @@ fn empty_serializable_covering_scan_tracks_epoch() -> TestResult {
       serial(),
     )
     .await?;
+    writer.set_write_xid(FIRST_NORMAL_TXID)?;
     store.insert(
       &mut writer,
       &Handle::Int(1),

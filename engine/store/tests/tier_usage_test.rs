@@ -5,7 +5,9 @@ use anydb_base::{
   ColId, DatabaseId, IndexId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, StorageTier, TableId,
   TierPolicy, TierWritePolicy,
 };
-use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta};
+use anydb_catalog::{
+  ColumnMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta,
+};
 use anydb_index::{Handle, IndexEntry, IndexSpec, Row};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_store::{
@@ -68,13 +70,13 @@ fn row_b() -> Vec<(ColId, OwnedDatum)> {
 
 async fn begin(cluster: &MockCluster) -> Result<SqlTxn<MockTiKvClient>, Box<dyn error::Error>> {
   let codec = cluster.codec("anydb")?;
-  Ok(
-    SqlTxn::begin(
-      MockTiKvClient::new(cluster.clone(), codec),
-      SqlTxnCfg::new().with_owner(OWNER),
-    )
-    .await?,
+  let mut txn = SqlTxn::begin(
+    MockTiKvClient::new(cluster.clone(), codec),
+    SqlTxnCfg::new().with_owner(OWNER),
   )
+  .await?;
+  txn.set_write_xid(FIRST_NORMAL_TXID)?;
+  Ok(txn)
 }
 
 fn holder(byte: u64) -> UsageHolder {

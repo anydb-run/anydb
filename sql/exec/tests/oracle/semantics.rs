@@ -7,7 +7,7 @@ use std::{cell::RefCell, collections::VecDeque, error, rc::Rc};
 use anydb_base::{
   ColId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TableId, TierPolicy, TimeoutBudget,
 };
-use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
+use anydb_catalog::{ColumnMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_exec::{
   DataRow, Error as ExecError, ExecContext, LeafBuilder, MergeActionSpec, MergeCfg, MergeExec,
   MergeWhen, PhysExec, Predicate, ScalarExpr, ValuesExec, compile,
@@ -496,11 +496,12 @@ fn merge_duplicate_source_rows_report_instability() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb")?;
-    let txn = SqlTxn::begin(
+    let mut txn = SqlTxn::begin(
       MockTiKvClient::new(cluster.clone(), codec),
       SqlTxnCfg::new(),
     )
     .await?;
+    txn.set_write_xid(FIRST_NORMAL_TXID)?;
     let store = TableStore::new(merge_table_meta(), ColId::new(1))?;
     let txn = Rc::new(Mutex::new(txn));
     let target = Box::new(PhysExec::Values(ValuesExec::new(

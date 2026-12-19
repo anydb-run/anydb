@@ -5,7 +5,7 @@
 //! probing and lock release are no longer duplicated here.
 
 use anydb_base::TimeoutBudget;
-use anydb_kv::{KvClient, KvError, KvResult, MutationEntry, TiKvTxn, TxnCfg};
+use anydb_kv::{KvClient, KvError, KvResult, MutOp, MutationEntry, TiKvTxn, TxnCfg};
 
 /// Metrics label of one internal catalog request.
 pub const REQUEST_SOURCE: &str = "internal_catalog";
@@ -49,7 +49,13 @@ pub async fn commit_mutation_li_at<B: KvClient + Clone + 'static>(
   if mutation_li.is_empty() {
     return Ok(0);
   }
-  let mut txn = TiKvTxn::begin_at(backend.clone(), TxnCfg::optimistic(), budget, start_ts)
+  // Lock-only mutations leave live locks until phase two completes, so sequential
+  // DDL/catalog stages must commit them synchronously instead of spawning phase two.
+  let mut cfg = TxnCfg::optimistic();
+  cfg.forbid_async_commit = mutation_li
+    .iter()
+    .any(|entry| matches!(entry.op, MutOp::Lock | MutOp::SharedLock));
+  let mut txn = TiKvTxn::begin_at(backend.clone(), cfg, budget, start_ts)
     .await?
     .with_request_source(request_source);
   txn.record_mutation_li(mutation_li, primary)?;

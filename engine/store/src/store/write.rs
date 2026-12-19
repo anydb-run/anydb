@@ -46,8 +46,9 @@ impl TableStore {
     value_li: &[(ColId, OwnedDatum)],
   ) -> Result<()> {
     self.check_writable()?;
+    let xmin = txn.write_xid()?;
     let row = self.build_row(value_li);
-    let raw = encode_row_xmin(row.field_li(), write_xmin(txn))?;
+    let raw = encode_row_xmin(row.field_li(), xmin)?;
     let row_key = self.row_key(handle);
     let row_assertion = insert_assertion(txn, &row_key);
     let mut mutation_li: SmallVec<[KvMutation; MUTATION_INLINE]> = SmallVec::new();
@@ -193,9 +194,10 @@ impl TableStore {
     let Some(before) = load_usage_holder(txn, &key).await? else {
       return Err(Error::CorruptRow("missing usage owner record"));
     };
+    let xmin = txn.ensure_write_xid().await?;
     if self.maintain_pos_li.is_empty() {
       let new_row = self.build_row(value_li);
-      let new_raw = encode_row_xmin(new_row.field_li(), write_xmin(txn))?;
+      let new_raw = encode_row_xmin(new_row.field_li(), xmin)?;
       let owner = before.owner;
       let after = UsageHolder {
         owner,
@@ -266,7 +268,7 @@ impl TableStore {
         assertion_li.push(assertion);
       }
     }
-    let new_raw = encode_row_xmin(new_row.field_li(), write_xmin(txn))?;
+    let new_raw = encode_row_xmin(new_row.field_li(), xmin)?;
     txn.note_table_write(self.meta.phys_table_id, self.meta.scope_id, &key);
     for mutation in &mutation_li {
       txn.note_table_write(self.meta.phys_table_id, self.meta.scope_id, &mutation.key);
@@ -557,12 +559,4 @@ fn entry_len(entry: Option<&IndexEntry>) -> i64 {
   entry.map_or(0, |entry| {
     byte_len(entry.key.len()).saturating_add(byte_len(entry.value.len()))
   })
-}
-
-/// Writing transaction id recorded as `xmin` in the row trailer.
-///
-/// Only the low 32 bits are kept and zero is reserved for "never written", so
-/// the masking makes the narrowing cast lossless.
-fn write_xmin<B: KvClient>(txn: &SqlTxn<B>) -> u32 {
-  (txn.start_ts() & u64::from(u32::MAX)).max(1) as u32
 }

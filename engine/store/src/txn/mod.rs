@@ -10,6 +10,7 @@
 //! `ROLLBACK TO` or `RELEASE` costs O(K) in the subtransaction's own work.
 
 mod batch_lock;
+mod commit_util;
 mod lock_savepoint;
 mod lock_util;
 mod merge;
@@ -18,15 +19,15 @@ mod read;
 mod sidecar;
 mod ssi;
 pub(crate) mod types;
+mod xid;
 
 use std::{collections::BTreeMap, mem::take, rc::Rc, time::Instant};
 
 use anydb_base::{LeaseOwnerId, TableId, TimeoutBudget, TimeoutKind, cold_stack};
-use anydb_catalog::{
-  Error as CatalogError, Result as CatalogResult, SchemaFence, SchemaValidator, TableMeta, obj_key,
-};
-use anydb_kv::{CommitCheckErr, GetReq, KvClient, KvError, ReadMode, TiKvClient, TiKvTxn, TxnCfg};
+use anydb_catalog::{SchemaFence, SchemaValidator, TxIdAllocator};
+use anydb_kv::{CommitCheckErr, KvClient, KvError, ReadMode, TiKvClient, TiKvTxn, TxnCfg};
 use anydb_tuple::KeyBuf;
+use commit_util::{CommitAttemptGuard, check_schema_fence_batch, commit_error};
 use hipstr::LocalHipStr;
 use ihash::{HashSet, HashSetExt};
 use overlay::{SavepointLog, TxnWriteState};
@@ -75,6 +76,8 @@ pub struct SqlTxn<B: KvClient = TiKvClient> {
   notice_li: Vec<Notice>,
   usage: TxnUsageBuf,
   owner: Option<u64>,
+  txid_alloc: Option<Rc<TxIdAllocator<B>>>,
+  write_xid: Option<u32>,
   /// Physical sidecar key prefixes whose overlay writes are billed as objects.
   sidecar_prefix_li: Vec<(Vec<u8>, SidecarFilter)>,
   /// Latest sidecar value moved into a pipelined flush chunk, so commit-time
@@ -133,6 +136,8 @@ impl<B: KvClient> SqlTxn<B> {
       notice_li: Vec::new(),
       usage: TxnUsageBuf::new(),
       owner: cfg.owner,
+      txid_alloc: None,
+      write_xid: None,
       sidecar_prefix_li: Vec::new(),
       sidecar_flushed_after: BTreeMap::new(),
       outer_lock_lost: false,
@@ -725,95 +730,6 @@ impl<B: KvClient> SqlTxn<B> {
     self.depth = 0;
     self.outer_lock_lost = false;
     self.stmt_ts = None;
-  }
-}
-
-/// Marks an in-flight commit as undetermined if dropped after `TiKvTxn` left
-/// `Active` without reaching a commit timestamp.
-struct CommitAttemptGuard<'a, B: KvClient> {
-  txn: &'a mut TiKvTxn<B>,
-  lifecycle: &'a mut TxnLifecycle,
-  armed: bool,
-}
-
-impl<'a, B: KvClient> CommitAttemptGuard<'a, B> {
-  /// Arms cancellation detection around `commit_in_place`.
-  fn arm(txn: &'a mut TiKvTxn<B>, lifecycle: &'a mut TxnLifecycle) -> Self {
-    Self {
-      txn,
-      lifecycle,
-      armed: true,
-    }
-  }
-
-  /// Disarms the guard once `commit_in_place` returned a result.
-  fn disarm(&mut self) {
-    self.armed = false;
-  }
-}
-
-impl<B: KvClient> Drop for CommitAttemptGuard<'_, B> {
-  fn drop(&mut self) {
-    if !self.armed {
-      return;
-    }
-    if !self.txn.state().is_active() && self.txn.state().commit_ts().is_none() {
-      *self.lifecycle = TxnLifecycle::Undetermined;
-    }
-  }
-}
-
-/// Reloads every uncached schema fence in one `tso() + batch_get` round trip.
-async fn check_schema_fence_batch<B: KvClient>(
-  backend: &B,
-  fence_li: &[SchemaFence],
-  budget: TimeoutBudget,
-) -> CatalogResult<()> {
-  let ts = backend.tso().await?;
-  let key_li: Vec<Vec<u8>> = fence_li
-    .iter()
-    .map(|fence| {
-      obj_key(
-        fence.org_id.get(),
-        fence.db_id.get(),
-        fence.schema_id.get(),
-        fence.table_id.get(),
-      )
-    })
-    .collect();
-  let raw_li = backend
-    .get(GetReq {
-      key_li,
-      ts,
-      mode: ReadMode::Leader,
-      budget,
-      now: Instant::now(),
-      request_source: Some(LocalHipStr::from("internal_catalog")),
-    })
-    .await?;
-  for (idx, fence) in fence_li.iter().enumerate() {
-    let raw = raw_li
-      .get(idx)
-      .and_then(Option::as_deref)
-      .ok_or(CatalogError::FenceTableMissing(fence.table_id))?;
-    let actual = TableMeta::decode_version(raw)?;
-    if actual != fence.version {
-      return Err(CatalogError::SchemaFence {
-        table_id: fence.table_id,
-        expected: fence.version,
-        actual,
-      });
-    }
-  }
-  Ok(())
-}
-
-/// Maps a failed commit onto `40001` unless a deadline fired first.
-fn commit_error(err: KvError) -> Error {
-  match err {
-    KvError::Conflict | KvError::KeyLocked(_) => {
-      Error::Serialization("transaction commit conflict")
-    }
-    other => Error::from(other),
+    self.write_xid = None;
   }
 }

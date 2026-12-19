@@ -141,6 +141,28 @@ pub enum Error {
     db_version: u64,
   },
 
+  /// A database's 32-bit write transaction-id space cannot serve another batch without wrapping.
+  #[error(
+    "write transaction id space exhausted for org {org_id} database {db_id} at epoch {epoch}, next xid {next_xid}"
+  )]
+  TxIdExhausted {
+    /// Org owning the exhausted watermark.
+    org_id: u64,
+    /// Database owning the exhausted watermark.
+    db_id: u64,
+    /// Durable allocation epoch observed on the watermark.
+    epoch: u64,
+    /// Next unallocated transaction identifier.
+    next_xid: u64,
+  },
+
+  /// A write transaction-id allocator was configured with a zero batch size.
+  #[error("write transaction id batch size must be positive, got {batch_size}")]
+  InvalidTxIdBatch {
+    /// Rejected batch size.
+    batch_size: u64,
+  },
+
   /// The storage layer failed.
   #[error(transparent)]
   Kv(#[from] anydb_kv::KvError),
@@ -157,9 +179,10 @@ impl Error {
       Self::LimitExceedsOrg { .. }
       | Self::ConnLimitExceedsOrg { .. }
       | Self::ReservedDatabaseId => SQLSTATE_INSUFFICIENT_PRIVILEGE,
-      Self::ReservedOid { .. } | Self::InvalidTable { .. } | Self::InvalidLeaseTtl { .. } => {
-        SQLSTATE_INVALID_PARAMETER_VALUE
-      }
+      Self::ReservedOid { .. }
+      | Self::InvalidTable { .. }
+      | Self::InvalidLeaseTtl { .. }
+      | Self::InvalidTxIdBatch { .. } => SQLSTATE_INVALID_PARAMETER_VALUE,
       Self::DatabaseNotFound { .. } | Self::SchemaNotFound { .. } => SQLSTATE_UNDEFINED_OBJECT,
       Self::DatabaseExists { .. } => SQLSTATE_DUPLICATE_DATABASE,
       Self::FenceTableMissing(_) => SQLSTATE_UNDEFINED_TABLE,
@@ -214,6 +237,8 @@ impl From<Error> for anydb_base::Error {
       Error::SchemaFence { .. } | Error::SchemaLeaseExpired { .. } => Self::Conflict,
       Error::FenceTableMissing(_) => Self::UndefinedTable("table"),
       Error::MissingSchemaEpoch { .. } => Self::Catalog("cluster schema epoch row is missing"),
+      Error::TxIdExhausted { .. } => Self::LimitExceeded("write transaction id space exhausted"),
+      Error::InvalidTxIdBatch { .. } => Self::InvalidParameter("txid batch size must be positive"),
     }
   }
 }

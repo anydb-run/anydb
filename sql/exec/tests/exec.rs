@@ -13,7 +13,8 @@ use anydb_base::{
   SchemaId, SqlArray, SqlDecimal, SqlType, TableId, TierPolicy, TimeoutBudget,
 };
 use anydb_catalog::{
-  ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_USER_OID, IndexMeta, ReplicaIdentity, TableMeta,
+  ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, IndexMeta,
+  ReplicaIdentity, TableMeta,
 };
 use anydb_exec::{
   AggSpec, AggregateExec, DEFAULT_CHUNK_ROW_CNT, DataRow, DeltaExec, DistinctExec, Error,
@@ -104,7 +105,9 @@ async fn begin(
   cfg: SqlTxnCfg,
 ) -> Result<SqlTxn<MockTiKvClient>, Box<dyn error::Error>> {
   let codec = cluster.codec("anydb")?;
-  Ok(SqlTxn::begin(MockTiKvClient::new(cluster.clone(), codec), cfg).await?)
+  let mut txn = SqlTxn::begin(MockTiKvClient::new(cluster.clone(), codec), cfg).await?;
+  txn.set_write_xid(FIRST_NORMAL_TXID)?;
+  Ok(txn)
 }
 
 #[path = "support/mem_spill.rs"]

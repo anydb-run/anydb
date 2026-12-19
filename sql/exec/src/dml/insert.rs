@@ -289,15 +289,17 @@ impl<B: KvClient> InsertExec<B> {
       self.begun = true;
       ensure_writable(&self.store)?;
       host.before_stmt(DmlEvent::Insert).await?;
-      self.cur_xid = {
-        let txn = ctx.race(self.txn.lock()).await?;
-        txn_xid(&txn)
-      };
       // Materialize the source before mutating the target so a self-referencing
       // `INSERT INTO t SELECT ... FROM t` never observes its own writes.
       if self.source_li.is_none() {
         let source_li = collect_work_mem_async(&mut self.input, ctx, ctx.work_mem).await?;
         self.source_li = Some(source_li);
+      }
+      if self.source_li.as_ref().is_some_and(|li| !li.is_empty()) {
+        self.cur_xid = {
+          let mut txn = ctx.race(self.txn.lock()).await?;
+          ensure_txn_xid(&mut txn).await?
+        };
       }
     }
     let source_len = self.source_li.as_ref().map_or(0, Vec::len);

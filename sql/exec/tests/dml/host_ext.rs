@@ -254,10 +254,6 @@ fn returning_appends_system_columns() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     let txn = Rc::new(Mutex::new(begin(&cluster, SqlTxnCfg::new()).await?));
-    let start_ts = {
-      let guard = txn.lock().await;
-      guard.start_ts()
-    };
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     let input = Box::new(PhysExec::Values(ValuesExec::new(
       vec![SqlType::Int8, SqlType::Text],
@@ -289,9 +285,7 @@ fn returning_appends_system_columns() -> TestResult {
       .with_returning(returning),
     ));
     let row_li = collect(&mut exec).await?;
-    let xid = u32::try_from(start_ts & u64::from(u32::MAX))
-      .unwrap_or(u32::MAX)
-      .max(1);
+    let xid = FIRST_NORMAL_TXID;
     assert_eq!(
       row_li[0],
       vec![

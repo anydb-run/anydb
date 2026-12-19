@@ -2,7 +2,7 @@
 use std::{error, slice};
 
 use anydb_base::{ColId, IndexId, OwnedDatum, SqlType};
-use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta, IndexState};
+use anydb_catalog::{ColumnMeta, FIRST_NORMAL_TXID, FIRST_USER_OID, IndexMeta, IndexState};
 use anydb_index::{Handle, Maintainer, Row};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_store::{
@@ -279,6 +279,7 @@ fn table_store_checksum_empty_proj_and_two_phase_prepared_decode() -> TestResult
       SqlTxnCfg::new(),
     )
     .await?;
+    txn.set_write_xid(FIRST_NORMAL_TXID)?;
     default_store.insert(&mut txn, &Handle::Int(1), &row_a())?;
     let cnt_only = default_store
       .scan_projected_row_li(&mut txn, (None, None), 10, &[])

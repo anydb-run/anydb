@@ -16,10 +16,8 @@ fn sys_out_ty() -> Vec<SqlType> {
   vec![SqlType::Oid, SqlType::Uint4, SqlType::Uint4, SqlType::Text]
 }
 
-fn expected_xid(start_ts: u64) -> u32 {
-  u32::try_from(start_ts & u64::from(u32::MAX))
-    .unwrap_or(u32::MAX)
-    .max(1)
+fn expected_xid() -> u32 {
+  FIRST_NORMAL_TXID
 }
 
 #[test]
@@ -28,7 +26,6 @@ fn update_returning_reports_system_columns() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
-    let start_ts = txn.start_ts();
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed_row(&store, &mut txn, 1, "alpha", 0).await?;
     let txn = Rc::new(Mutex::new(txn));
@@ -58,7 +55,7 @@ fn update_returning_reports_system_columns() -> TestResult {
       ])),
     ));
     let row_li = collect(&mut exec).await?;
-    let xid = expected_xid(start_ts);
+    let xid = expected_xid();
     assert_eq!(
       row_li[0],
       vec![
@@ -79,7 +76,6 @@ fn delete_returning_reports_system_columns() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
-    let start_ts = txn.start_ts();
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed_row(&store, &mut txn, 1, "alpha", 0).await?;
     let txn = Rc::new(Mutex::new(txn));
@@ -106,7 +102,7 @@ fn delete_returning_reports_system_columns() -> TestResult {
       ScalarExpr::Col(6),
     ]))));
     let row_li = collect(&mut exec).await?;
-    let xid = expected_xid(start_ts);
+    let xid = expected_xid();
     assert_eq!(
       row_li[0],
       vec![
@@ -127,7 +123,6 @@ fn merge_returning_reports_system_columns() -> TestResult {
   rt.block_on(async {
     let cluster = MockCluster::new();
     let mut txn = begin(&cluster, SqlTxnCfg::new()).await?;
-    let start_ts = txn.start_ts();
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     seed_row(&store, &mut txn, 1, "alpha", 0).await?;
     let txn = Rc::new(Mutex::new(txn));
@@ -173,7 +168,7 @@ fn merge_returning_reports_system_columns() -> TestResult {
       ])),
     ));
     let row_li = collect(&mut exec).await?;
-    let xid = expected_xid(start_ts);
+    let xid = expected_xid();
     assert_eq!(
       row_li[0],
       vec![

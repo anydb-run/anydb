@@ -55,6 +55,7 @@ fn analyze_builds_internal_request_and_publishes_sys_stats() -> TestResult {
       raw_li: vec![analyze_columns_raw(3, 1, &[("alpha", 2), ("beta", 1)])],
     };
     let mut txn = SqlTxn::begin(backend.clone(), SqlTxnCfg::new()).await?;
+    txn.set_write_xid(FIRST_NORMAL_TXID)?;
     let store = TableStore::new(table_meta(), ColId::new(1))?;
     for (id, name) in [(1, "alpha"), (2, "beta"), (3, "alpha")] {
       seed_row(&store, &mut txn, id, name, 0).await?;
@@ -596,6 +597,7 @@ fn analyze_index_samples_the_index_prefix() -> TestResult {
       raw_li: vec![analyze_index_raw(3, 1, &[("x", 2), ("y", 1)])],
     };
     let mut txn = SqlTxn::begin(backend.clone(), SqlTxnCfg::new()).await?;
+    txn.set_write_xid(FIRST_NORMAL_TXID)?;
     let mut index = IndexMeta::new(
       IndexId::new(1),
       "idx_name",
