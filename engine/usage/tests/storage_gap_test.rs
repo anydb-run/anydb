@@ -89,28 +89,28 @@ fn gap_evidence_survives_restart_and_classifies_states() -> Result<()> {
     );
     collector
       .storage
-      .record_gap(owner, 0, StorageGapKind::Rejected)?;
+      .record_gap(owner, 3, StorageGapKind::Rejected)?;
     collector
       .storage
-      .record_gap(owner, 1, StorageGapKind::Replay)?;
+      .record_gap(owner, 4, StorageGapKind::Replay)?;
     collector
       .flush_metered(&store, budget, &abort, |_| {})
       .await?;
 
     let expected_gap_li = vec![
       StorageGap {
-        begin_hour: 0,
-        end_hour: 1,
+        begin_hour: 3,
+        end_hour: 4,
         kind: StorageGapKind::Rejected,
       },
       StorageGap {
-        begin_hour: 1,
-        end_hour: 2,
+        begin_hour: 4,
+        end_hour: 5,
         kind: StorageGapKind::Replay,
       },
     ];
     assert_eq!(
-      store.storage_gap_li(owner, 0, 3, budget, &abort).await?,
+      store.storage_gap_li(owner, 0, 5, budget, &abort).await?,
       expected_gap_li
     );
     let rows = store
@@ -126,12 +126,12 @@ fn gap_evidence_survives_restart_and_classifies_states() -> Result<()> {
     // A fresh store over the same cluster still sees the durable evidence.
     let restarted = tikv_store(&cluster);
     let missing = restarted
-      .storage_report(owner, 0, 2, budget, &abort)
+      .storage_report(owner, 3, 5, budget, &abort)
       .await?;
     assert_eq!(missing.confirmed_until_hour, 3);
-    assert_eq!(missing.state(2), StorageState::Missing);
+    assert_eq!(missing.state(5), StorageState::Missing);
     assert!(missing.is_missing());
-    assert!(!missing.is_unconfirmed(2));
+    assert!(missing.is_unconfirmed(5));
     assert_eq!(missing.usage, StorageUsage::default());
     assert_eq!(missing.gap_li, expected_gap_li);
 
@@ -152,8 +152,8 @@ fn gap_evidence_survives_restart_and_classifies_states() -> Result<()> {
     // The legacy fixed reading refuses a missing interval instead of zeroing.
     let period = StoragePeriod {
       begin_hour: 0,
-      end_hour: 2,
-      confirmed_until_hour: 3,
+      end_hour: 5,
+      confirmed_until_hour: 5,
     };
     assert!(matches!(
       restarted.storage_usage(owner, period, budget, &abort).await,
@@ -165,8 +165,8 @@ fn gap_evidence_survives_restart_and_classifies_states() -> Result<()> {
           other,
           StoragePeriod {
             begin_hour: 0,
-            end_hour: 2,
-            confirmed_until_hour: 3,
+            end_hour: 5,
+            confirmed_until_hour: 5,
           },
           budget,
           &abort,

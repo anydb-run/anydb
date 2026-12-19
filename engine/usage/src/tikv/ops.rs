@@ -180,27 +180,29 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
         cold_fut(|| self.delete_bounded(*target, &hourly, budget, abort)).await?;
         cold_fut(|| self.delete_bounded(*target, &daily, budget, abort)).await?;
         if matches!(target, UsageTarget::Engine(_)) && ledger_cutoff > 0 {
-          let blocked = cold_fut(|| {
-            self.checkpoint_storage(*target, org_id, ledger_cutoff, budget, abort)
-          })
-          .await?;
+          let _blocked =
+            cold_fut(|| self.checkpoint_storage(*target, org_id, ledger_cutoff, budget, abort))
+              .await?;
           for table in [
             SYS_USAGE_STORAGE_HOURLY,
             SYS_USAGE_CPU_HOURLY,
             SYS_USAGE_STORAGE_GAP,
           ] {
             let range = storage::ledger_org_range(table, org_id);
+            // Re-scan gap evidence at the same snapshot timestamp as this
+            // deletion page so a gap committed after the checkpoint scan
+            // still blocks its holder's ledger and gap rows.
             cold_fut(|| {
               self.delete_bounded_filtered(
                 *target,
-                &range,
-                |key| {
+                (&range, Some((org_id, ledger_cutoff))),
+                |key, blocked| {
                   if ledger_hour(key, table)? >= ledger_cutoff {
                     return Ok(false);
                   }
                   if table != SYS_USAGE_CPU_HOURLY {
                     let owner = storage::row_owner_bytes(key)?;
-                    if storage::owner_blocked(&blocked, owner) {
+                    if storage::owner_blocked(blocked, owner) {
                       return Ok(false);
                     }
                   }
@@ -221,6 +223,74 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
       cold_fut(|| self.delete_bounded(UsageTarget::Sys, &range, budget, abort)).await?;
     }
     Ok(removed)
+  }
+}
+
+impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
+  /// Collects owners with durable storage-gap evidence below `cutoff_hour`
+  /// at one fixed snapshot timestamp.
+  pub(crate) async fn blocked_storage_owner_li_at(
+    &self,
+    target: UsageTarget,
+    guard: (u64, u64, u64),
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> Result<Vec<KeyBuf>> {
+    let (org_id, cutoff_hour, ts) = guard;
+    if cutoff_hour == 0 {
+      return Ok(Vec::new());
+    }
+    let backend = self.client(target)?;
+    let range = storage::ledger_org_range(SYS_USAGE_STORAGE_GAP, org_id);
+    let Some((mut cursor, end)) = range.try_to_kv_bounds() else {
+      return Ok(Vec::new());
+    };
+    let mut blocked = Vec::<KeyBuf>::new();
+    loop {
+      ensure_live(budget, abort)?;
+      if !end.is_empty() && cursor.as_slice() >= end.as_slice() {
+        break;
+      }
+      let pair_li = cold_fut(|| {
+        backend.scan(ScanReq {
+          begin: cursor.clone(),
+          end: end.clone(),
+          limit: SCAN_PAGE_CNT,
+          ts,
+          mode: ReadMode::Leader,
+          busy_threshold_ms: 0,
+          not_fill_cache: true,
+          request_source: REQUEST_SOURCE.into(),
+          budget,
+          now: Instant::now(),
+        })
+      })
+      .await?;
+      if pair_li.is_empty() {
+        break;
+      }
+      let page_cnt = pair_li.len();
+      let last_key = pair_li.last().map(|(key, _)| key.clone());
+      for (key, value) in &pair_li {
+        if ledger_hour(key, SYS_USAGE_STORAGE_GAP)? >= cutoff_hour {
+          continue;
+        }
+        storage::validate_gap_value(value)?;
+        let owner = storage::row_owner_bytes(key)?;
+        if !storage::owner_blocked(&blocked, owner) {
+          blocked.push(KeyBuf::from_slice(owner));
+        }
+      }
+      if page_cnt < SCAN_PAGE_CNT as usize {
+        break;
+      }
+      let Some(last_key) = last_key else {
+        break;
+      };
+      cursor = next_key(&last_key);
+      hio::yield_now().await;
+    }
+    Ok(blocked)
   }
 }
 

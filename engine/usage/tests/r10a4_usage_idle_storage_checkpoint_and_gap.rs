@@ -3,6 +3,8 @@
 
 #[path = "support/clock_client.rs"]
 mod clock_client;
+#[path = "support/gap_seed.rs"]
+mod gap_seed;
 
 use anydb_base::{DatabaseId, EngineKind, OrgId, TimeoutBudget, UserId};
 use anydb_kv_mock::MockCluster;
@@ -12,6 +14,7 @@ use anydb_usage::{
   UsageOwner, UsageStore, UsageTarget, channel_pair, table_range,
 };
 use clock_client::{ClockClient, clock_hour};
+use gap_seed::put_gap_row;
 use hio::MockRuntime;
 use hio_sync::{AbortSource, AbortToken};
 
@@ -148,13 +151,13 @@ fn unresolved_gap_blocks_checkpoint_and_expired_cleanup() -> Result<()> {
     let store = store(&cluster);
     let (budget, abort) = budget_and_abort();
     let mut collector = seed_storage(&store, budget, &abort, 5, GIB).await?;
+    collector
+      .storage
+      .record_gap(owner(), 5, StorageGapKind::Rejected)?;
     clock_hour(6);
     collector
       .flush_metered(&store, budget, &abort, |_| {})
       .await?;
-    collector
-      .storage
-      .record_gap(owner(), 5, StorageGapKind::Rejected)?;
     clock_hour(7);
     collector
       .flush_metered(&store, budget, &abort, |_| {})
@@ -209,7 +212,9 @@ fn unresolved_gap_blocks_checkpoint_and_expired_cleanup() -> Result<()> {
 fn gap_scan_starts_at_begin_hour_checkpoint_not_end_hour() -> Result<()> {
   MockRuntime::new().expect("runtime").block_on(async {
     let cluster = MockCluster::new();
-    let store = store(&cluster);
+    let pg = client(&cluster, "anydb_pg");
+    let store =
+      TiKvUsageStore::new(client(&cluster, "anydb_sys")).with_engine(EngineKind::Pg, pg.clone());
     let (budget, abort) = budget_and_abort();
     let mut collector = seed_storage(&store, budget, &abort, 3, GIB).await?;
     clock_hour(9);
@@ -226,10 +231,8 @@ fn gap_scan_starts_at_begin_hour_checkpoint_not_end_hour() -> Result<()> {
         &abort,
       )
       .await?;
-    // Record a gap earlier than the mid-window checkpoint.
-    collector
-      .storage
-      .record_gap(owner(), 1, StorageGapKind::Rejected)?;
+    // Seed a historical gap earlier than the mid-window checkpoint.
+    put_gap_row(&pg, owner(), 1, 1).await;
     clock_hour(10);
     collector
       .flush_metered(&store, budget, &abort, |_| {})
@@ -237,11 +240,14 @@ fn gap_scan_starts_at_begin_hour_checkpoint_not_end_hour() -> Result<()> {
 
     let report = store.storage_report(owner(), 0, 4, budget, &abort).await?;
     assert_eq!(report.state(4), StorageState::Missing);
-    assert_eq!(report.gap_li, vec![StorageGap {
-      begin_hour: 1,
-      end_hour: 2,
-      kind: StorageGapKind::Rejected,
-    }]);
+    assert_eq!(
+      report.gap_li,
+      vec![StorageGap {
+        begin_hour: 1,
+        end_hour: 2,
+        kind: StorageGapKind::Rejected,
+      }]
+    );
     Ok(())
   })
 }

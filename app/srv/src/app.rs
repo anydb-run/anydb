@@ -24,7 +24,7 @@ pub struct Unconfigured;
 /// Marker state of a builder that owns one validated configuration.
 pub struct Configured(DaemonCfg);
 
-/// Built-in PostgreSQL protocol module for [`ServerApp::add`].
+/// Built-in PostgreSQL protocol module for [`ServerApp::with_module`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PgServerModule;
 
@@ -114,9 +114,8 @@ impl<M: ServerModuleSet> ServerApp<Unconfigured, M> {
 
 impl<S, M> ServerApp<S, M> {
   /// Registers an additional engine module into the static-dispatch chain.
-  #[allow(clippy::should_implement_trait)]
   #[must_use]
-  pub fn add<E: ServerModule>(self, engine: E) -> ServerApp<S, ModuleChain<M, E>>
+  pub fn with_module<E: ServerModule>(self, engine: E) -> ServerApp<S, ModuleChain<M, E>>
   where
     M: ServerModuleSet,
   {
@@ -139,7 +138,7 @@ impl<S, M> ServerApp<S, M> {
     self.module_set.desc_li()
   }
 
-  /// Returns `true` if `kind` was added via [`ServerApp::add`].
+  /// Returns `true` if `kind` was added via [`ServerApp::with_module`].
   #[must_use]
   pub fn contains_engine(&self, kind: EngineKind) -> bool
   where

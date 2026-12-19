@@ -2,6 +2,8 @@
 
 #[path = "support/clock_client.rs"]
 mod clock_client;
+#[path = "support/gap_seed.rs"]
+mod gap_seed;
 
 use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, TimeoutBudget, UsageSlice, UserId};
 use anydb_kv_mock::MockCluster;
@@ -12,6 +14,7 @@ use anydb_usage::{
   UsageOwner, UsageRow, UsageStore, UsageTarget, active_bucket_key, channel_pair, table_range,
 };
 use clock_client::{ClockClient, clock_hour};
+use gap_seed::put_gap_row;
 use hio::MockRuntime;
 use hio_sync::{AbortSource, AbortToken};
 
@@ -173,7 +176,9 @@ fn r9k12b_checkpoint_skips_expired_rows_and_keeps_query_equal() -> Result<()> {
 fn r9k12b_retention_stops_at_confirmed_hour_and_keeps_unconfirmed_ledger() -> Result<()> {
   MockRuntime::new().expect("runtime").block_on(async {
     let cluster = MockCluster::new();
-    let store = store(&cluster);
+    let pg = client(&cluster, "anydb_pg");
+    let store =
+      TiKvUsageStore::new(client(&cluster, "anydb_sys")).with_engine(EngineKind::Pg, pg.clone());
     let (budget, abort) = budget_and_abort();
     let owner = owner();
     clock_hour(0);
@@ -204,13 +209,11 @@ fn r9k12b_retention_stops_at_confirmed_hour_and_keeps_unconfirmed_ledger() -> Re
     second.storage.record(grow(owner, 6, 600, 700))?;
     second
       .storage
-      .record_gap(owner, 1, StorageGapKind::Rejected)?;
-    second
-      .storage
       .record_gap(owner, 6, StorageGapKind::Replay)?;
     second.storage.advance(7 * HOUR_MS)?;
     second.ingest(slice(6, 10));
     second.flush_metered(&store, budget, &abort, |_| {}).await?;
+    put_gap_row(&pg, owner, 1, 1).await;
 
     let before = store.storage_report(owner, 6, 7, budget, &abort).await?;
     let before_opening = store.storage_opening(owner, 6, budget, &abort).await?;

@@ -13,9 +13,9 @@ use super::TiKvAdminPlane;
 use crate::{
   error::{Error, Result},
   key::{
-    SYS_ADMIN_GROUP_USER, group_key, group_org_all_prefix, group_org_key, group_org_prefix,
-    group_prefix, group_user_all_prefix, group_user_key, group_user_org_prefix,
-    GroupUserKey, group_user_prefix, org_weight_key, parse_group_key, parse_group_org_key,
+    GroupUserKey, SYS_ADMIN_GROUP_ORG, SYS_ADMIN_GROUP_USER, group_key, group_org_all_prefix,
+    group_org_key, group_org_prefix, group_prefix, group_user_all_prefix, group_user_key,
+    group_user_org_prefix, group_user_prefix, org_weight_key, parse_group_key, parse_group_org_key,
     parse_group_user_key, prefix_range, scan_range_from,
   },
   model::{AdminIdentity, CpuGroup, OrgCpuGroup, Page, UserCpuGroup},
@@ -44,9 +44,7 @@ fn group_user_reverse_key(org_id: u64, group_id: u32, user_id: u64) -> Vec<u8> {
 }
 
 fn parse_group_user_reverse_key(key: &[u8]) -> Option<(u64, u32, u64)> {
-  if key.len() != GROUP_USER_REVERSE_LEN
-    || key[PREFIX_LEN + 8] != GROUP_USER_REVERSE_TAG
-  {
+  if key.len() != GROUP_USER_REVERSE_LEN || key[PREFIX_LEN + 8] != GROUP_USER_REVERSE_TAG {
     return None;
   }
   let org_buf: [u8; 8] = key[PREFIX_LEN..PREFIX_LEN + 8].try_into().ok()?;
@@ -63,6 +61,41 @@ fn parse_primary_group_user_key(key: &[u8]) -> Result<Option<GroupUserKey>> {
   match parse_group_user_key(key) {
     Some(row) => Ok(Some(row)),
     None if parse_group_user_reverse_key(key).is_some() => Ok(None),
+    None => Err(Error::Corrupt),
+  }
+}
+
+/// Tail tag separating reverse `(group, org)` grant rows from primary
+/// `(org, group)` rows in `SYS_ADMIN_GROUP_ORG`.
+const GROUP_ORG_REVERSE_TAG: u8 = 0xFF;
+const GROUP_ORG_REVERSE_LEN: usize = PREFIX_LEN + 1 + 4 + 8;
+
+fn group_org_reverse_prefix(group_id: u32) -> Vec<u8> {
+  let mut out = table_prefix_with(SYS_ADMIN_GROUP_ORG, 1 + 4 + 8);
+  out.push(GROUP_ORG_REVERSE_TAG);
+  out.extend_from_slice(&group_id.to_be_bytes());
+  out
+}
+
+fn group_org_reverse_key(org_id: u64, group_id: u32) -> Vec<u8> {
+  let mut out = group_org_reverse_prefix(group_id);
+  out.extend_from_slice(&org_id.to_be_bytes());
+  out
+}
+
+fn parse_group_org_reverse_key(key: &[u8]) -> Option<(u32, u64)> {
+  if key.len() != GROUP_ORG_REVERSE_LEN || key[PREFIX_LEN] != GROUP_ORG_REVERSE_TAG {
+    return None;
+  }
+  let grp_buf: [u8; 4] = key[PREFIX_LEN + 1..PREFIX_LEN + 5].try_into().ok()?;
+  let org_buf: [u8; 8] = key[PREFIX_LEN + 5..].try_into().ok()?;
+  Some((u32::from_be_bytes(grp_buf), u64::from_be_bytes(org_buf)))
+}
+
+fn parse_primary_group_org_key(key: &[u8]) -> Result<Option<(u64, u32)>> {
+  match parse_group_org_key(key) {
+    Some(row) => Ok(Some(row)),
+    None if parse_group_org_reverse_key(key).is_some() => Ok(None),
     None => Err(Error::Corrupt),
   }
 }
@@ -192,7 +225,7 @@ impl<B: KvClient + Clone + 'static> GroupAdminSpi for TiKvAdminPlane<B> {
     };
     let pair_li = match self
       .scan_range_at(
-        prefix_range(group_org_all_prefix()),
+        prefix_range(group_org_reverse_prefix(group_id)),
         u32::MAX,
         scan_ts,
         budget,
@@ -205,22 +238,36 @@ impl<B: KvClient + Clone + 'static> GroupAdminSpi for TiKvAdminPlane<B> {
         return Err(err);
       }
     };
-    let in_use = pair_li
-      .iter()
-      .try_fold(false, |found, (key, _)| -> Result<bool> {
-        if found {
-          return Ok(true);
+    let pair_cnt = pair_li.len();
+    let primary_key_li = match pair_li.into_iter().try_fold(
+      Vec::with_capacity(pair_cnt),
+      |mut key_li, (key, _)| -> Result<Vec<Vec<u8>>> {
+        let (row_group, row_org) = parse_group_org_reverse_key(&key).ok_or(Error::Corrupt)?;
+        if row_group != group_id {
+          return Err(Error::Corrupt);
         }
-        let (_, grant_group) = parse_group_org_key(key).ok_or(Error::Corrupt)?;
-        Ok(grant_group == group_id)
-      });
-    let in_use = match in_use {
-      Ok(in_use) => in_use,
+        key_li.push(group_org_key(row_org, row_group));
+        Ok(key_li)
+      },
+    ) {
+      Ok(key_li) => key_li,
       Err(err) => {
         txn.rollback().await?;
         return Err(err);
       }
     };
+    let primary_val_li = if primary_key_li.is_empty() {
+      Vec::new()
+    } else {
+      match self.batch_get_at(primary_key_li, scan_ts, budget).await {
+        Ok(val_li) => val_li,
+        Err(err) => {
+          txn.rollback().await?;
+          return Err(err);
+        }
+      }
+    };
+    let in_use = primary_val_li.iter().any(Option::is_some);
     if in_use {
       txn.rollback().await?;
       return Err(Error::Conflict(
@@ -291,6 +338,7 @@ impl<B: KvClient + Clone + 'static> GroupAdminSpi for TiKvAdminPlane<B> {
     let def_key = group_key(group_id);
     let org_meta_key = org_key(org_id);
     let grant_key = group_org_key(org_id.get(), group_id);
+    let reverse_key = group_org_reverse_key(org_id.get(), group_id);
     txn.ensure_primary(&def_key);
     // Shared locks on the group definition and org metadata serialize against
     // concurrent group deletion and organization suspension.
@@ -306,13 +354,14 @@ impl<B: KvClient + Clone + 'static> GroupAdminSpi for TiKvAdminPlane<B> {
       return Err(err);
     }
     let existing = txn
-      .lock_and_fetch_li(from_ref(&grant_key), false, false)
+      .lock_and_fetch_li(&[grant_key.clone(), reverse_key.clone()], false, false)
       .await?;
     if existing[0].is_some() {
       txn.rollback().await?;
       return Ok(false);
     }
     txn.put(&grant_key, &[1])?;
+    txn.put(&reverse_key, &[1])?;
     txn.commit().await?;
     Ok(true)
   }
@@ -333,15 +382,19 @@ impl<B: KvClient + Clone + 'static> GroupAdminSpi for TiKvAdminPlane<B> {
     }
     let mut txn = self.begin_pessimistic(budget).await?;
     let grant_key = group_org_key(org_id.get(), group_id);
+    let reverse_key = group_org_reverse_key(org_id.get(), group_id);
     txn.ensure_primary(&grant_key);
     // Exclusive lock serializes against `add_user_group`'s shared lock and
     // returns the latest committed value rather than the txn start snapshot.
     let val_li = txn
-      .lock_and_fetch_li(from_ref(&grant_key), false, false)
+      .lock_and_fetch_li(&[grant_key.clone(), reverse_key.clone()], false, false)
       .await?;
     if val_li[0].is_none() {
       txn.rollback().await?;
       return Ok(false);
+    }
+    if val_li[1].is_some() {
+      txn.delete(&reverse_key)?;
     }
     // A fresh timestamp after the exclusive grant lock observes every
     // selection committed by an earlier `add_user_group`, while blocking new
@@ -388,10 +441,7 @@ impl<B: KvClient + Clone + 'static> GroupAdminSpi for TiKvAdminPlane<B> {
         return Err(err);
       }
     };
-    let existing_li = match txn
-      .lock_and_fetch_li(&select_key_li, false, false)
-      .await
-    {
+    let existing_li = match txn.lock_and_fetch_li(&select_key_li, false, false).await {
       Ok(existing_li) => existing_li,
       Err(err) => {
         txn.rollback().await?;
@@ -429,7 +479,9 @@ impl<B: KvClient + Clone + 'static> GroupAdminSpi for TiKvAdminPlane<B> {
       .await?;
     let mut row_li = Vec::with_capacity(pair_li.len());
     for (key, _) in pair_li {
-      let (row_org, group_id) = parse_group_org_key(&key).ok_or(Error::Corrupt)?;
+      let Some((row_org, group_id)) = parse_primary_group_org_key(&key)? else {
+        continue;
+      };
       row_li.push(OrgCpuGroup {
         org_id: row_org,
         group_id,
@@ -463,9 +515,8 @@ impl<B: KvClient + Clone + 'static> GroupAdminSpi for TiKvAdminPlane<B> {
     let val_li = txn
       .lock_and_fetch_li(&[org_key(target), user_key(target, user_id)], false, true)
       .await?;
-    let active = decode_active_org(target, val_li[0].as_deref()).and_then(|()| {
-      decode_active_user(target, user_id, true, val_li[1].as_deref())
-    });
+    let active = decode_active_org(target, val_li[0].as_deref())
+      .and_then(|()| decode_active_user(target, user_id, true, val_li[1].as_deref()));
     if let Err(err) = active {
       txn.rollback().await?;
       return Err(err);
@@ -693,7 +744,9 @@ impl<B: KvClient + Clone + 'static> TiKvAdminPlane<B> {
       .await?;
     let mut grant_set = BTreeSet::new();
     for (key, _) in grant_pair_li {
-      let (_, group_id) = parse_group_org_key(&key).ok_or(Error::Corrupt)?;
+      let Some((_, group_id)) = parse_primary_group_org_key(&key)? else {
+        continue;
+      };
       grant_set.insert(group_id);
     }
     let mut matched_li = Vec::new();

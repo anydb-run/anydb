@@ -28,7 +28,10 @@ use crate::{
   },
   owner::{usage_hour, validate_row},
   storage,
-  tikv::{MAX_CAS_ROUND, MERGE_CHUNK_CNT, REQUEST_SOURCE, merged_row, sorted_chunks},
+  tikv::{
+    GapAnchor, MAX_CAS_ROUND, MERGE_CHUNK_CNT, REQUEST_SOURCE, decode_gap_anchor, gap_anchor_key,
+    merged_row, sorted_chunks,
+  },
 };
 
 /// Nonzero identity of the authorized backend operator that writes recovery.
@@ -191,10 +194,11 @@ struct StateGuard {
   chunk_cnt: u32,
   chunk_mask: Vec<u8>,
   interrupted: Option<InterruptedBatch>,
+  anchor: Option<GapAnchor>,
 }
 
 impl StateGuard {
-  fn of(state: &FlushState) -> Self {
+  fn of(state: &FlushState, anchor: Option<GapAnchor>) -> Self {
     Self {
       progress: state.progress,
       boot_epoch: state.boot_epoch,
@@ -202,6 +206,7 @@ impl StateGuard {
       chunk_cnt: state.chunk_cnt,
       chunk_mask: state.chunk_mask.clone(),
       interrupted: state.interrupted.clone(),
+      anchor,
     }
   }
 
@@ -378,6 +383,11 @@ fn check_state(
     if batch.evidence_hash != UNBOUND_EVIDENCE_HASH && batch.evidence_hash != *hash {
       return Err(Error::Conflict { attempt: 0 });
     }
+  } else {
+    let anchor = guard.anchor.ok_or(Error::InvalidUsage)?;
+    if anchor.boot_epoch != evidence.boot_epoch || anchor.seq != evidence.seq {
+      return Err(Error::InvalidUsage);
+    }
   }
   Ok(StateCheck::Proceed)
 }
@@ -406,6 +416,33 @@ async fn read_state<B: KvClient>(
   match value_li.first() {
     None | Some(None) => Ok(None),
     Some(Some(raw)) => Ok(Some(crate::decode_flush_state(raw)?)),
+  }
+}
+
+async fn read_gap_anchor<B: KvClient>(
+  backend: &B,
+  target: UsageTarget,
+  node_id: u64,
+  budget: TimeoutBudget,
+  abort: &AbortToken,
+) -> Result<Option<GapAnchor>> {
+  ensure_live(budget, abort)?;
+  let ts = cold_fut(|| backend.tso()).await?;
+  let key = gap_anchor_key(target, node_id);
+  let value_li = cold_fut(|| {
+    backend.get(GetReq {
+      key_li: vec![key.to_vec()],
+      ts,
+      mode: ReadMode::Leader,
+      budget,
+      now: Instant::now(),
+      request_source: Some(REQUEST_SOURCE.into()),
+    })
+  })
+  .await?;
+  match value_li.first() {
+    None | Some(None) => Ok(None),
+    Some(Some(raw)) => Ok(Some(decode_gap_anchor(raw)?)),
   }
 }
 
@@ -530,7 +567,7 @@ impl<B: KvClient> RecoveryTx<'_, B> {
       .await
       {
         Ok(_) => {
-          self.guard = StateGuard::of(&state);
+          self.guard = StateGuard::of(&state, self.guard.anchor);
           return Ok(!done);
         }
         Err(err) if is_cas_conflict(&err) && round + 1 < MAX_CAS_ROUND => {
@@ -599,9 +636,14 @@ impl<B: KvClient> RecoveryTx<'_, B> {
       state.progress = after;
       state.interrupted = None;
       state.recovery = Some(audit.clone());
-      let mutation_li = vec![
+      let mut mutation_li = vec![
         MutationEntry::put(seq_key.as_slice(), &state.encode()).with_assertion(Assertion::Exist),
       ];
+      if self.guard.anchor.is_some() {
+        mutation_li.push(MutationEntry::delete(
+          gap_anchor_key(self.target, self.evidence.node_id).as_slice(),
+        ));
+      }
       match cold_fut(|| {
         commit_mutation_li_at(
           self.backend,
@@ -688,7 +730,8 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
     let initial = read_state(backend, target, evidence.node_id, budget, abort)
       .await?
       .ok_or(Error::InvalidUsage)?;
-    let guard = StateGuard::of(&initial);
+    let initial_anchor = read_gap_anchor(backend, target, evidence.node_id, budget, abort).await?;
+    let guard = StateGuard::of(&initial, initial_anchor);
     let gap_last = match check_state(&initial, &guard, evidence, chunk_cnt, &hash, operator)? {
       StateCheck::Proceed => {
         let Progress::Gap(last) = initial.progress else {

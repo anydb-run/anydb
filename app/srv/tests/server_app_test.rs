@@ -1,4 +1,4 @@
-//! Static composition tests for `ServerApp::add(impl ServerModule)`.
+//! Static composition tests for `ServerApp::with_module(impl ServerModule)`.
 
 use anydb_base::EngineKind;
 use anydb_srv::{
@@ -21,11 +21,11 @@ impl ServerModule for MockMariaModule {
 }
 
 #[test]
-fn server_app_add_composes_multiple_engines_statically() {
+fn server_app_with_module_composes_multiple_engines_statically() {
   let app = ServerApp::empty()
-    .add(PgServerModule)
-    .add(MockValkeyModule)
-    .add(MockMariaModule);
+    .with_module(PgServerModule)
+    .with_module(MockValkeyModule)
+    .with_module(MockMariaModule);
 
   assert!(app.contains_engine(EngineKind::Pg));
   assert!(app.contains_engine(EngineKind::Valkey));

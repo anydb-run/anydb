@@ -31,9 +31,9 @@ use crate::{
   error::{Error, Result},
   key::{
     ACTIVE_SHARD_CNT, FlushState, SYS_USAGE_ENGINE_DAILY, SYS_USAGE_ENGINE_HOURLY,
-    SYS_USAGE_ORG_DAILY, SYS_USAGE_ORG_HOURLY, SYS_USAGE_STORAGE_GAP, SYS_USAGE_STORAGE_HOURLY,
-    active_shard_range, decode_active_key, decode_flush_state, flush_seq_key, org_retention_range,
-    record_table_id,
+    SYS_USAGE_FLUSH_SEQ, SYS_USAGE_ORG_DAILY, SYS_USAGE_ORG_HOURLY, SYS_USAGE_STORAGE_GAP,
+    SYS_USAGE_STORAGE_HOURLY, active_shard_range, decode_active_key, decode_flush_state,
+    flush_seq_key, flush_shard, org_retention_range, prefix_with, record_table_id,
   },
   owner::{TAIL_LEN, usage_hour},
   progress::{Checkpoint, MeterWriter, Progress},
@@ -59,6 +59,45 @@ const SCAN_PAGE_CNT: u32 = 256;
 pub(crate) const MERGE_CHUNK_CNT: usize = 16;
 /// Number of engine keyspace slots.
 pub const ENGINE_CNT: usize = EngineKind::ALL.len();
+
+type DeleteScope<'a> = (&'a KeyRange, Option<(u64, u64)>);
+
+/// Tail discriminant of the independent persistent gap anchor row.
+const GAP_ANCHOR_TAG: u8 = 0xFF;
+const GAP_ANCHOR_TAIL_LEN: usize = 1 + 1 + 8;
+const GAP_ANCHOR_MAGIC: [u8; 4] = *b"GA1\0";
+
+/// Persistent identity anchor for a gap opened without an interrupted batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GapAnchor {
+  pub boot_epoch: u64,
+  pub seq: u64,
+}
+
+pub(crate) fn gap_anchor_key(target: UsageTarget, node_id: u64) -> KeyBuf {
+  let mut out = prefix_with(SYS_USAGE_FLUSH_SEQ, GAP_ANCHOR_TAIL_LEN);
+  out.push(flush_shard(target, node_id));
+  out.push(GAP_ANCHOR_TAG);
+  out.extend_from_slice(&node_id.to_be_bytes());
+  out
+}
+
+pub(crate) fn encode_gap_anchor(anchor: &GapAnchor) -> Vec<u8> {
+  let mut out = Vec::with_capacity(GAP_ANCHOR_MAGIC.len() + 16);
+  out.extend_from_slice(&GAP_ANCHOR_MAGIC);
+  out.extend_from_slice(&anchor.boot_epoch.to_be_bytes());
+  out.extend_from_slice(&anchor.seq.to_be_bytes());
+  out
+}
+
+pub(crate) fn decode_gap_anchor(raw: &[u8]) -> Result<GapAnchor> {
+  if raw.len() != GAP_ANCHOR_MAGIC.len() + 16 || raw[..GAP_ANCHOR_MAGIC.len()] != GAP_ANCHOR_MAGIC {
+    return Err(Error::CorruptValue);
+  }
+  let boot_epoch = u64::from_be_bytes(raw[4..12].try_into().map_err(|_| Error::CorruptValue)?);
+  let seq = u64::from_be_bytes(raw[12..20].try_into().map_err(|_| Error::CorruptValue)?);
+  Ok(GapAnchor { boot_epoch, seq })
+}
 
 /// Usage store backed by one TiKV client per keyspace.
 pub struct TiKvUsageStore<B: KvClient + Clone + 'static> {
@@ -196,7 +235,7 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
     abort: &AbortToken,
   ) -> Result<()> {
     self
-      .delete_bounded_filtered(target, range, |_| Ok(true), budget, abort)
+      .delete_bounded_filtered(target, (range, None), |_, _| Ok(true), budget, abort)
       .await
       .map(|_| ())
   }
@@ -208,14 +247,15 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
   async fn delete_bounded_filtered<F>(
     &self,
     target: UsageTarget,
-    range: &KeyRange,
+    scope: DeleteScope<'_>,
     mut include: F,
     budget: TimeoutBudget,
     abort: &AbortToken,
   ) -> Result<usize>
   where
-    F: FnMut(&[u8]) -> Result<bool>,
+    F: FnMut(&[u8], &[KeyBuf]) -> Result<bool>,
   {
+    let (range, gap_guard) = scope;
     let backend = self.client(target)?;
     let Some((mut cursor, end)) = range.try_to_kv_bounds() else {
       return Ok(0);
@@ -232,6 +272,14 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
       let (page_cnt, last_key, deleted_cnt) = loop {
         ensure_live(budget, abort)?;
         let ts = backend.tso().await?;
+        let blocked = match gap_guard {
+          Some((org_id, cutoff_hour)) => {
+            self
+              .blocked_storage_owner_li_at(target, (org_id, cutoff_hour, ts), budget, abort)
+              .await?
+          }
+          None => Vec::new(),
+        };
         let pair_li = cold_fut(|| {
           backend.scan(ScanReq {
             begin: cursor.clone(),
@@ -256,7 +304,7 @@ impl<B: KvClient + Clone + 'static> TiKvUsageStore<B> {
         let mut primary = Vec::new();
         for (key, _) in pair_li {
           last_key = key;
-          if include(&last_key)? {
+          if include(&last_key, &blocked)? {
             primary = last_key.clone();
             mutation_li.push(MutationEntry::delete(&last_key));
           }
@@ -548,7 +596,8 @@ pub(crate) fn merged_row(
   // from two writers must still be added, never deduplicated by value.
   let table = record_table_id(&row.key);
   if let Progress::Active(hour) | Progress::Gap(hour) = progress
-    && let Some(table @ (SYS_USAGE_CPU_HOURLY | SYS_USAGE_STORAGE_HOURLY)) = table
+    && let Some(table @ (SYS_USAGE_CPU_HOURLY | SYS_USAGE_STORAGE_HOURLY | SYS_USAGE_STORAGE_GAP)) =
+      table
     && usage_hour(row, table)? < hour
   {
     return Err(Error::InvalidUsage);
@@ -691,6 +740,9 @@ async fn merge_chunk<B: KvClient>(backend: &B, chunk: MergeChunk<'_>) -> Result<
       None | Some(None) => None,
       Some(Some(raw)) => Some(decode_flush_state(raw)?),
     };
+    let prev_identity = remote
+      .as_ref()
+      .map(|state| (state.boot_epoch, state.seq, state.progress));
     let mut state = if let Some((action, hour)) = checkpoint {
       let Some(state) = FlushState::checkpoint(remote, token, action, hour)? else {
         return Ok(());
@@ -702,6 +754,21 @@ async fn merge_chunk<B: KvClient>(backend: &B, chunk: MergeChunk<'_>) -> Result<
       };
       state
     };
+    let anchor = if checkpoint.is_some()
+      && matches!(state.progress, Progress::Gap(_))
+      && state.interrupted.is_none()
+      && !matches!(prev_identity, Some((_, _, Progress::Gap(_))))
+    {
+      let Some((boot_epoch, seq, _)) = prev_identity else {
+        return Err(Error::InvalidUsage);
+      };
+      Some(GapAnchor {
+        boot_epoch,
+        seq: seq.checked_add(1).ok_or(Error::InvalidUsage)?,
+      })
+    } else {
+      None
+    };
     let mut mutation_li = Vec::with_capacity(row_li.len() + 1);
     for (idx, row) in row_li.iter().enumerate() {
       let existing = value_li.get(idx + 1).ok_or(Error::CorruptValue)?.as_deref();
@@ -711,6 +778,13 @@ async fn merge_chunk<B: KvClient>(backend: &B, chunk: MergeChunk<'_>) -> Result<
     }
     if checkpoint.is_none() {
       state.mark(chunk_idx);
+    }
+    if let Some(anchor) = anchor {
+      let anchor_key = gap_anchor_key(target, token.node_id);
+      mutation_li.push(MutationEntry::put(
+        anchor_key.as_slice(),
+        &encode_gap_anchor(&anchor),
+      ));
     }
     let assertion = if value_li.first().is_some_and(Option::is_some) {
       Assertion::Exist
@@ -749,4 +823,3 @@ async fn merge_chunk<B: KvClient>(backend: &B, chunk: MergeChunk<'_>) -> Result<
     attempt: MAX_CAS_ROUND,
   })
 }
-

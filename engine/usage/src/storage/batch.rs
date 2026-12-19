@@ -174,7 +174,7 @@ impl StorageBatch {
   /// Rejects an invalid holder or impossible hour.
   pub fn record_gap(&mut self, owner: UsageOwner, hour: u64, kind: StorageGapKind) -> Result<()> {
     owner.validate()?;
-    if hour > u64::MAX / HOUR_MS {
+    if hour > u64::MAX / HOUR_MS || hour < self.sealed_ms / HOUR_MS {
       return Err(Error::InvalidUsage);
     }
     self.record_gap_bits(owner, hour, kind.bit());
@@ -257,4 +257,3 @@ impl StorageBatch {
       .retain(|(owner, _), _| UsageTarget::Engine(owner.engine) != target);
   }
 }
-

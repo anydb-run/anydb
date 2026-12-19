@@ -71,7 +71,7 @@ impl PgPlugin for TickPlugin {
 
 fn main() -> ExitCode {
   ServerApp::new()
-    .add(PgServerModule)
+    .with_module(PgServerModule)
     .with_auto_plugin(HelloPlugin)
     .with_auto_plugin_factory(|| TickPlugin {
       next: Rc::new(Cell::new(0)),
