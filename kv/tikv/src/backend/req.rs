@@ -3,7 +3,11 @@
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{TimeoutBudget, next_key};
-use anydb_kv_proto::{coprocessor::KeyRange, tipb::FieldType};
+use anydb_kv_proto::{
+  coprocessor::KeyRange,
+  kvrpcpb::Op,
+  tipb::FieldType,
+};
 use hipstr::LocalHipStr;
 
 use crate::{
@@ -11,6 +15,20 @@ use crate::{
   keyspace::KeyspaceCodec,
   txn::{MutationEntry, ReadMode},
 };
+
+impl LockedKey {
+  /// Whether this lock itself is a pessimistic lock.
+  ///
+  /// A pessimistic transaction also keeps a non-zero `for_update_ts` on its
+  /// prewritten locks, so `for_update_ts` cannot identify the lock kind.
+  #[inline]
+  pub fn is_pessimistic_lock(&self) -> bool {
+    matches!(
+      Op::try_from(self.lock_type),
+      Ok(Op::PessimisticLock | Op::SharedPessimisticLock)
+    )
+  }
+}
 
 /// Read one batch of keys at a snapshot.
 #[derive(Debug, Clone)]

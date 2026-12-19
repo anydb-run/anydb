@@ -20,7 +20,8 @@ use hio::{Either, sync::AbortToken, time::sleep};
 
 use crate::{
   backend::{
-    CheckSecondaryReq, CheckTxnStatusReq, CheckTxnStatusResp, KvClient, ResolveLockReq, boxed_fut,
+    CheckSecondaryReq, CheckTxnStatusReq, CheckTxnStatusResp, KvClient, ResolveLockReq,
+    RollbackReq, boxed_fut,
   },
   error::{KvError, KvResult, LockedKey},
 };
@@ -448,7 +449,7 @@ pub(crate) async fn resolve_with_cache<B: KvClient>(
           caller_start_ts,
           current_ts,
           rollback_if_not_exist: true,
-          resolving_pessimistic_lock: lock.for_update_ts != 0,
+          resolving_pessimistic_lock: lock.is_pessimistic_lock(),
           verify_is_primary: true,
           force_sync_commit,
           budget,
@@ -506,6 +507,53 @@ pub(crate) async fn resolve_with_cache<B: KvClient>(
       return Ok(ResolveOutcome::Committed(min_commit_ts));
     }
     let lock_expired = lock_expired_of(&resp, current_ts);
+    // A pessimistic rollback action only clears this blocking key: the
+    // transaction itself has no tombstone and may still commit, so its status
+    // must not be cached.
+    if matches!(
+      Action::try_from(resp.action),
+      Ok(Action::TtlExpirePessimisticRollback | Action::LockNotExistDoNothing)
+    ) {
+      boxed_fut(|| {
+        with_budget(
+          backend.pessimistic_rollback(RollbackReq {
+            key_li: vec![lock.key.clone()],
+            start_ts: lock.lock_ts,
+            for_update_ts: lock.for_update_ts,
+            budget,
+            now: at,
+          }),
+          budget,
+          at,
+          abort,
+        )
+      })
+      .await
+      .map_err(flow_error)??;
+      return Ok(ResolveOutcome::RolledBack);
+    }
+    // A terminal rollback must be handled before async-commit recovery:
+    // secondaries of an already rolled-back transaction may still hold locks
+    // and must never be probed or committed.
+    if is_rollback_action(resp.action) || is_gone_response(&resp) {
+      resolve_key_li_with(
+        backend,
+        lock,
+        ResolvePlan {
+          use_async_commit,
+          secondary_li: &secondary_li,
+          commit_ts: 0,
+          budget,
+          now: at,
+        },
+        abort,
+      )
+      .await?;
+      let outcome = ResolveOutcome::RolledBack;
+      cache.borrow_mut().insert(lock.lock_ts, outcome);
+      status.borrow_mut().insert(lock.lock_ts, outcome);
+      return Ok(outcome);
+    }
     // Async-commit recovery runs only after the primary lock expired. Probing
     // secondaries while the owner is alive writes rollback records and aborts
     // healthy transactions.
@@ -625,25 +673,6 @@ pub(crate) async fn resolve_with_cache<B: KvClient>(
       status.borrow_mut().insert(lock.lock_ts, outcome);
       return Ok(outcome);
     }
-    if is_rollback_action(resp.action) || is_gone_response(&resp) {
-      resolve_key_li_with(
-        backend,
-        lock,
-        ResolvePlan {
-          use_async_commit,
-          secondary_li: &secondary_li,
-          commit_ts: 0,
-          budget,
-          now: at,
-        },
-        abort,
-      )
-      .await?;
-      let outcome = ResolveOutcome::RolledBack;
-      cache.borrow_mut().insert(lock.lock_ts, outcome);
-      status.borrow_mut().insert(lock.lock_ts, outcome);
-      return Ok(outcome);
-    }
     // The owner is still active. Sleep for a bounded slice of its remaining
     // lease so the next probe sees a newer status, then retry under budget.
     let wait = active_wait(&resp, budget, at);
@@ -670,10 +699,17 @@ async fn resolve_key_li_with<B: KvClient>(
   abort: Option<&AbortToken>,
 ) -> KvResult<()> {
   let key_li = if plan.use_async_commit {
-    if plan.secondary_li.len() < RESOLVE_LOCK_LITE_MAX_TXN_SIZE as usize {
-      let mut all = Vec::with_capacity(1 + plan.secondary_li.len());
+    if plan.secondary_li.is_empty()
+      || plan.secondary_li.len() < RESOLVE_LOCK_LITE_MAX_TXN_SIZE as usize
+    {
+      let mut all = Vec::with_capacity(2 + plan.secondary_li.len());
       all.push(lock.primary.clone());
       all.extend(plan.secondary_li.iter().cloned());
+      // Secondaries carry no sibling list, so the blocking key itself must
+      // always be resolved too.
+      if lock.key != lock.primary && !all.contains(&lock.key) {
+        all.push(lock.key.clone());
+      }
       all
     } else {
       Vec::new()
@@ -735,14 +771,12 @@ fn is_gone_response(resp: &CheckTxnStatusResp) -> bool {
 /// TiKV 9 does not zero `lock_ttl` on an expired async-commit lock, so expiry
 /// is `lock start physical + remaining ttl < current physical`.
 fn lock_expired_of(resp: &CheckTxnStatusResp, current_ts: u64) -> bool {
+  let Some(primary_lock) = &resp.lock else {
+    return false;
+  };
   let current_phys = current_ts >> TSO_LOGICAL_BIT;
-  match &resp.lock {
-    Some(primary_lock) => {
-      let lock_phys = primary_lock.lock_ts >> TSO_LOGICAL_BIT;
-      lock_phys.saturating_add(resp.lock_ttl) < current_phys
-    }
-    None => resp.lock_ttl == 0,
-  }
+  let lock_phys = primary_lock.lock_ts >> TSO_LOGICAL_BIT;
+  lock_phys.saturating_add(resp.lock_ttl) < current_phys
 }
 
 /// Whether a `CheckTxnStatus` action means the transaction is gone.
@@ -750,12 +784,7 @@ fn lock_expired_of(resp: &CheckTxnStatusResp, current_ts: u64) -> bool {
 pub fn is_rollback_action(action: i32) -> bool {
   matches!(
     Action::try_from(action),
-    Ok(
-      Action::TtlExpireRollback
-        | Action::LockNotExistRollback
-        | Action::TtlExpirePessimisticRollback
-        | Action::LockNotExistDoNothing
-    )
+    Ok(Action::TtlExpireRollback | Action::LockNotExistRollback)
   )
 }
 
