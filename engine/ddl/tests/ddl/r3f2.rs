@@ -225,6 +225,58 @@ fn local_ddl_phase_advances_watermark_and_waits_for_its_own_lease() -> TestResul
   })
 }
 
+#[test]
+fn local_live_watermark_settles_a_stale_local_lease() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let catalog = Catalog::new(backend(&cluster)?)?;
+    let lagging = lease_of(1, 1, u64::MAX)?;
+    catalog
+      .put_raw(
+        &node_lease_key(1),
+        &lagging.encode(),
+        TimeoutBudget::empty(),
+      )
+      .await?;
+    let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?
+      .with_local_watermark(1, || Some(5));
+    let budget = TimeoutBudget::new(Some(Instant::now() + Duration::from_millis(60)), None, None);
+    executor
+      .schema_barrier(barrier_fence(5), budget, &abort_token())
+      .await?;
+    Ok(())
+  })
+}
+
+#[test]
+fn local_live_watermark_below_fence_keeps_the_barrier_closed() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let catalog = Catalog::new(backend(&cluster)?)?;
+    let converged = lease_of(1, 5, u64::MAX)?;
+    catalog
+      .put_raw(
+        &node_lease_key(1),
+        &converged.encode(),
+        TimeoutBudget::empty(),
+      )
+      .await?;
+    let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?
+      .with_local_watermark(1, || Some(1));
+    let budget = TimeoutBudget::new(Some(Instant::now() + Duration::from_millis(30)), None, None);
+    assert!(
+      executor
+        .schema_barrier(barrier_fence(5), budget, &abort_token())
+        .await
+        .is_err(),
+      "a lagging local core must still block even when the durable lease is ahead"
+    );
+    Ok(())
+  })
+}
+
 const _: () = assert!(
   size_of::<anydb_ddl::Error>() <= 48,
   "cold variants stay boxed and the hot index variant bounds the size"

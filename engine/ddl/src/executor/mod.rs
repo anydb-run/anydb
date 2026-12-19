@@ -57,6 +57,16 @@ const CATALOG_EPOCH_CAP: usize = 1 << 16;
 
 /// Callback invoked with the commit timestamp of a completed DDL phase.
 type CommitHook = Box<dyn Fn(u64)>;
+/// Live applied control watermark of every registered core of the local node.
+type LocalWatermark = Box<dyn Fn() -> Option<u64>>;
+
+/// Node that shares this process's control-plane watermark registry.
+struct LocalNode {
+  /// Node identifier used to match one scanned lease row.
+  node_id: u64,
+  /// Reader of the minimum applied watermark across this node's live cores.
+  applied: LocalWatermark,
+}
 
 /// DDL executor bound to one TiKV backend and one shard configuration.
 pub struct DdlExecutor<B: KvClient> {
@@ -95,6 +105,8 @@ pub struct DdlExecutor<B: KvClient> {
   commit_watermark: Cell<u64>,
   /// Hook advancing the initiating core's control watermark at wait entry.
   commit_hook: Option<CommitHook>,
+  /// Local node whose current watermark outranks the durable lease copy.
+  local_node: Option<LocalNode>,
 }
 
 impl<B: KvClient> DdlExecutor<B> {
@@ -125,6 +137,7 @@ impl<B: KvClient> DdlExecutor<B> {
       backfill_sort_byte: DEFAULT_BACKFILL_SORT_BYTE,
       commit_watermark: Cell::new(0),
       commit_hook: None,
+      local_node: None,
     })
   }
 
@@ -208,6 +221,24 @@ impl<B: KvClient> DdlExecutor<B> {
   /// watermark right after that core commits a DDL phase.
   pub fn with_commit_hook(mut self, hook: impl Fn(u64) + 'static) -> Self {
     self.commit_hook = Some(Box::new(hook));
+    self
+  }
+
+  /// Installs the live watermark reader of the node running this executor.
+  ///
+  /// The durable lease row is refreshed by the Infra core, so a barrier in the
+  /// same node would wait for a heartbeat it has already satisfied locally.
+  /// Reading the in-process registry keeps every local core part of the
+  /// convergence decision without depending on that publication round trip.
+  pub fn with_local_watermark(
+    mut self,
+    node_id: u64,
+    applied: impl Fn() -> Option<u64> + 'static,
+  ) -> Self {
+    self.local_node = Some(LocalNode {
+      node_id,
+      applied: Box::new(applied),
+    });
     self
   }
 

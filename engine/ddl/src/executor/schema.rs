@@ -157,10 +157,19 @@ impl<B: KvClient> DdlExecutor<B> {
           continue;
         }
         live_id_li.insert(lease.node_id.get());
-        let state = self.observe_node_lease(&lease, ts)?;
-        let applied = state
-          .lease
-          .map_or(lease.applied_control_ts, |seen| seen.applied_control_ts);
+        let applied = match self
+          .local_node
+          .as_ref()
+          .filter(|local| local.node_id == lease.node_id.get())
+        {
+          Some(local) => (local.applied)().unwrap_or(lease.applied_control_ts),
+          None => {
+            let state = self.observe_node_lease(&lease, ts)?;
+            state
+              .lease
+              .map_or(lease.applied_control_ts, |seen| seen.applied_control_ts)
+          }
+        };
         if applied >= fence.epoch {
           continue;
         }
