@@ -329,11 +329,12 @@ impl<B: KvClient> DeleteExec<B> {
           &new_row,
           ReturningTail::new(
             BareSide::Old,
-            ReturningSys {
+            Some(ReturningSys {
               table_oid: store.meta().pg_oid,
-              xmin: cur_xid,
+              xmin: fresh.xmin,
               xmax: cur_xid,
-            },
+            }),
+            None,
           )
           .with_extra(extra),
           ctx,

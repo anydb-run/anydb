@@ -647,11 +647,16 @@ impl<B: KvClient> UpdateExec<B> {
           &new_row,
           ReturningTail::new(
             BareSide::New,
-            ReturningSys {
+            Some(ReturningSys {
+              table_oid: src_store.meta().pg_oid,
+              xmin: fresh.xmin,
+              xmax: cur_xid,
+            }),
+            Some(ReturningSys {
               table_oid: store.meta().pg_oid,
               xmin: cur_xid,
               xmax: cur_xid,
-            },
+            }),
           )
           .with_extra(extra),
           ctx,

@@ -63,13 +63,16 @@ fn expected_key(body: &[u8], handle: Option<&Handle>) -> Vec<u8> {
 }
 
 fn expected_unique_include_value(handle: &Handle, include: &[u8]) -> Result<Vec<u8>, TestError> {
-  let tail = expected_tail(handle);
-  let len = u16::try_from(tail.len())?;
-  let mut out = Vec::with_capacity(4 + tail.len() + include.len());
+  let mut out = Vec::new();
   out.push(LOCAL_UNIQUE_INCLUDE_TAG);
-  out.push(u8::from(handle.is_common()));
-  out.extend_from_slice(&len.to_le_bytes());
-  out.extend_from_slice(&tail);
+  match handle {
+    Handle::Int(value) => out.extend_from_slice(&value.to_be_bytes()),
+    Handle::Common(raw) => {
+      let len = u16::try_from(raw.len())?;
+      out.extend_from_slice(&len.to_le_bytes());
+      out.extend_from_slice(raw);
+    }
+  }
   out.extend_from_slice(include);
   Ok(out)
 }
@@ -156,7 +159,7 @@ fn r11k8_unique_covered_value_bytes_for_int_extremes_common_and_include() -> Tes
     .with_include(vec![ColId::new(2), ColId::new(3)]);
   let row = row_with(OwnedDatum::Int8(7), "v").with_field(ColId::new(3), OwnedDatum::Int8(100));
 
-  for value in [i64::MIN, i64::MAX] {
+  for value in [i64::MIN, 0, i64::MAX] {
     let handle = Handle::Int(value);
     let entry = spec_int
       .entry(&row, &handle)?
@@ -166,9 +169,8 @@ fn r11k8_unique_covered_value_bytes_for_int_extremes_common_and_include() -> Tes
       entry.value,
       expected_unique_include_value(&handle, &include)?
     );
-    let tail = &entry.value[4..13];
-    assert_eq!(tail[0], INT_TAG);
-    assert_eq!(&tail[1..], &encode_i64(value));
+    assert_eq!(entry.value[0], 0x04);
+    assert_eq!(&entry.value[1..9], &value.to_be_bytes());
     let decoded = spec_int.decode(&entry)?;
     assert_eq!(decoded.key_li, vec![ScalarValue::Int(7)]);
     assert_eq!(
@@ -190,7 +192,7 @@ fn r11k8_unique_covered_value_bytes_for_int_extremes_common_and_include() -> Tes
     entry.value,
     expected_unique_include_value(&handle, &include)?
   );
-  assert_eq!(entry.value.get(..4), Some(&[0x03, 1, 8, 0][..]));
+  assert_eq!(entry.value.get(..3), Some(&[0x04, 8, 0][..]));
   assert_eq!(spec_common.decode(&entry)?.handle, handle);
   Ok(())
 }
@@ -241,7 +243,7 @@ fn r11k8_handle_tail_length_limit_is_checked() -> TestResult {
   let entry = spec
     .entry(&row, &max_handle)?
     .ok_or("missing max-length covered entry")?;
-  assert_eq!(entry.value.get(..4), Some(&[0x03, 1, 0xFF, 0xFF][..]));
+  assert_eq!(entry.value.get(..3), Some(&[0x04, 0xFF, 0xFF][..]));
   assert_eq!(
     entry.value,
     expected_unique_include_value(&max_handle, &include)?

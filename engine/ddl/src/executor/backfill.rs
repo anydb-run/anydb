@@ -4,12 +4,12 @@ use std::time::Instant;
 
 use anydb_base::{ColId, OwnedDatum, TimeoutKind};
 use anydb_kv::{GcPd, KvClient, MutationEntry, ReadMode, ScanReq};
-use anydb_store::{TableStore, encode_row, encode_row_xmin, row_xmin};
+use anydb_store::{TableStore, encode_row_xmin};
 use hio::maybe_yield;
 
 use super::{
-  BACKFILL_BUSY_THRESHOLD_MS, BackfillJob, BackfillRange, DdlCall, DdlExecutor, decode_projected,
-  is_retryable_write, row_has_column,
+  BACKFILL_BUSY_THRESHOLD_MS, BackfillJob, BackfillRange, DdlCall, DdlExecutor,
+  is_retryable_write,
   safepoint::{BackfillBarrier, NoPd},
 };
 use crate::{
@@ -172,10 +172,11 @@ impl<B: KvClient> DdlExecutor<B> {
           let base = scanned;
           let mut mutation_li = Vec::with_capacity(pair_li.len());
           for (offset, (key, raw)) in pair_li.iter().enumerate() {
-            if row_has_column(raw, job.column.col_id)? {
+            let prepared = latest_store.prepare_row(raw)?;
+            if prepared.has_col(job.column.col_id)? {
               continue;
             }
-            let mut value_li = decode_projected(latest_store, raw, projection)?;
+            let mut value_li = prepared.decode_row_li(projection)?;
             let position =
               value_li.partition_point(|(col_id, _)| col_id.get() < job.column.col_id.get());
             value_li.insert(
@@ -184,10 +185,7 @@ impl<B: KvClient> DdlExecutor<B> {
             );
             // Keep the writing transaction id of the original row; rewriting only
             // one column must not make every row look freshly inserted to MVCC.
-            let new_raw = match row_xmin(raw)? {
-              Some(xmin) => encode_row_xmin(&value_li, xmin)?,
-              None => encode_row(&value_li)?,
-            };
+            let new_raw = encode_row_xmin(&value_li, prepared.xmin())?;
             mutation_li.push(MutationEntry::put(key, &new_raw));
           }
           match commit_mutation_li_at(self.backend(), mutation_li, ts, budget).await {

@@ -10,7 +10,6 @@ use anydb_catalog::{
 use anydb_kv::{GcPd, GetReq, KvClient, KvError, MutationEntry, ReadMode};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_store::{decode_row, index_scope_range};
-use anydb_tuple::RowV2;
 use hio_sync::{AbortSource, AbortToken};
 
 use super::DdlExecutor;
@@ -520,13 +519,6 @@ pub(crate) fn index_range_li(meta: &TableMeta, scope: ScopeId) -> Result<Vec<Key
       .map(|index_id| index_scope_range(meta.phys_table_id, index_id, Some(scope)))
       .collect(),
   )
-}
-
-/// Re-uses the row decoder to distinguish an absent column from SQL `NULL`.
-pub(crate) fn row_has_column(raw: &[u8], col_id: ColId) -> Result<bool> {
-  let row = RowV2::parse(raw).map_err(|err| Error::from(KvError::Tuple(err)))?;
-  let id = i64::from(col_id.get());
-  Ok(row.get(id).is_ok_and(|value| value.is_some()) || row.is_null(id))
 }
 
 /// Decodes one row through the dense column-type lookup table.

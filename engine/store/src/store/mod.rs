@@ -14,7 +14,7 @@ mod write;
 
 use std::borrow::Cow;
 
-use anydb_base::{ColId, KeyRange, OwnedDatum, PrefixRange, ScopeId, SqlType};
+use anydb_base::{ColId, KeyRange, OwnedDatum, PrefixRange, ScopeId};
 use anydb_catalog::{FIRST_USER_PHYS_TABLE_ID, IndexMeta, IndexState, TableMeta};
 use anydb_index::{EXPR_MAGIC, Handle, IndexSpec, compile_expr, index_range};
 use smallvec::SmallVec;
@@ -43,7 +43,6 @@ pub struct TableStore {
   index_spec_li: Vec<Option<IndexSpec>>,
   cached_row_prefix: SmallVec<[u8; 24]>,
   cached_row_upper: Option<SmallVec<[u8; 24]>>,
-  col_type_by_id: Vec<SqlType>,
   col_slot_by_id: Vec<Option<usize>>,
   /// Positions in `meta.index_li` whose index takes part in DML.
   maintain_pos_li: Vec<usize>,
@@ -103,22 +102,14 @@ impl TableStore {
       .map(|col| col.col_id.get() as usize)
       .max()
       .unwrap_or(0);
-    let mut col_type_by_id = if max_col_id <= DENSE_COL_TYPE_CAP {
-      vec![SqlType::Unknown; max_col_id.saturating_add(1)]
-    } else {
-      Vec::new()
-    };
     let mut col_slot_by_id = if max_col_id <= DENSE_COL_TYPE_CAP {
       vec![None; max_col_id.saturating_add(1)]
     } else {
       Vec::new()
     };
-    if !col_type_by_id.is_empty() {
+    if !col_slot_by_id.is_empty() {
       for (pos, col) in meta.column_li.iter().enumerate() {
         let idx = col.col_id.get() as usize;
-        if let Some(slot) = col_type_by_id.get_mut(idx) {
-          *slot = col.pg_type;
-        }
         if let Some(slot) = col_slot_by_id.get_mut(idx) {
           *slot = Some(pos);
         }
@@ -130,7 +121,6 @@ impl TableStore {
       index_spec_li,
       cached_row_prefix,
       cached_row_upper,
-      col_type_by_id,
       col_slot_by_id,
       maintain_pos_li,
       maintain_projection,
@@ -217,7 +207,6 @@ impl TableStore {
   fn decode_ctx(&self) -> RowDecodeCtx<'_> {
     RowDecodeCtx {
       meta: &self.meta,
-      col_type_by_id: &self.col_type_by_id,
       col_slot_by_id: &self.col_slot_by_id,
     }
   }

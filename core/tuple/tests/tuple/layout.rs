@@ -29,7 +29,8 @@ fn layout_encodes_nulls_between_values() -> TestResult {
     RowColumn::new(3, Some(second)),
   ];
   let encoded = layout(&col_li)?;
-  let row = RowV2::parse(&encoded)?;
+  assert!(matches!(RowV2::parse(&encoded), Err(Error::RowFlag(0))));
+  let row = RowV2::parse_plain(&encoded)?;
   assert_eq!(row.get(1)?, Some(first.as_slice()));
   assert!(row.is_null(2));
   assert_eq!(row.get(3)?, Some(second.as_slice()));
@@ -46,7 +47,8 @@ fn layout_selects_the_big_row_width() -> TestResult {
   ];
   let encoded = layout(&col_li)?;
   assert_eq!(encoded[1] & 0x01, 1);
-  let row = RowV2::parse(&encoded)?;
+  assert!(matches!(RowV2::parse(&encoded), Err(Error::RowFlag(1))));
+  let row = RowV2::parse_plain(&encoded)?;
   assert_eq!(row.get(300)?, Some(value.as_slice()));
   assert!(row.is_null(301));
   assert_eq!(row.get(1)?, Some(value.as_slice()));

@@ -6,18 +6,28 @@ use zerocopy::FromBytes;
 
 use super::{
   FLAG_BIG, FLAG_CHECKSUM, FLAG_MASK, ID_MAX, ID_MIN, ROW_VERSION, RowCell, RowV2, RowV2Header,
-  SMALL_ID_MAX, checksum::parse_checksum,
+  SMALL_ID_MAX, checksum::verify_checksum_trailer,
 };
 use crate::error::{Error, Result};
 
 impl<'a> RowV2<'a> {
-  /// Splits the frame and validates the column structure once.
+  /// Splits a persistent frame, validates its structure and verifies whole-frame CRC32.
   ///
-  /// Validation is a single `O(C)` pass over the identifiers and offsets. It
-  /// rejects unsorted or duplicated identifiers, non-null/null overlap,
-  /// regressing offsets and a payload endpoint that disagrees with the frame
-  /// before any accessor may trust the lists for binary search.
+  /// Strictly rejects plain tail-less frames, five-byte trailers and unknown
+  /// checksum trailer versions.
   pub fn parse(origin: &'a [u8]) -> Result<Self> {
+    Self::parse_inner(origin, true)
+  }
+
+  /// Splits a plain tail-less frame for canonical temporary comparisons.
+  ///
+  /// Strictly rejects frames carrying `FLAG_CHECKSUM`.
+  pub fn parse_plain(origin: &'a [u8]) -> Result<Self> {
+    Self::parse_inner(origin, false)
+  }
+
+  /// Shared single-pass frame parser and structural validator.
+  fn parse_inner(origin: &'a [u8], expect_checksum: bool) -> Result<Self> {
     let (header, mut cursor) =
       RowV2Header::ref_from_prefix(origin).map_err(|_| Error::UnexpectedEof("row v2 header"))?;
     if header.version != ROW_VERSION {
@@ -29,6 +39,9 @@ impl<'a> RowV2<'a> {
     }
     let big = flag & FLAG_BIG != 0;
     let with_checksum = flag & FLAG_CHECKSUM != 0;
+    if with_checksum != expect_checksum {
+      return Err(Error::RowFlag(flag));
+    }
     let non_null_cnt = usize::from(header.non_null_cnt.get());
     let null_cnt = usize::from(header.null_cnt.get());
     let id_len = if big { 4 } else { 1 };
@@ -62,7 +75,7 @@ impl<'a> RowV2<'a> {
       "offset list",
     )?;
 
-    let (value, checksum, extra, has_extra) = if with_checksum {
+    let (value, trailer_pos) = if expect_checksum {
       let payload_len = if non_null_cnt == 0 {
         0
       } else {
@@ -77,14 +90,8 @@ impl<'a> RowV2<'a> {
           actual: cursor.len(),
         });
       }
-      let trailer = &cursor[payload_len..];
-      let (checksum, extra) = parse_checksum(trailer)?;
-      (
-        &cursor[..payload_len],
-        Some(checksum),
-        extra.unwrap_or(0),
-        extra.is_some(),
-      )
+      let trailer_pos = origin.len() - cursor.len() + payload_len;
+      (&cursor[..payload_len], Some(trailer_pos))
     } else {
       if non_null_cnt != 0 {
         let payload_len =
@@ -104,21 +111,22 @@ impl<'a> RowV2<'a> {
           actual: cursor.len(),
         });
       }
-      (cursor, None, 0, false)
+      (cursor, None)
     };
 
-    let row = Self {
+    let mut row = Self {
       big,
       non_null_cnt,
       non_null_id,
       null_id,
       offset_raw,
       value,
-      checksum,
-      extra,
-      has_extra,
+      extra: 0,
     };
     row.validate_structure()?;
+    if let Some(pos) = trailer_pos {
+      row.extra = verify_checksum_trailer(origin, pos)?;
+    }
     Ok(row)
   }
 

@@ -203,7 +203,8 @@ impl CoreKeyspaceSet<TiKvClient> {
     verify_pd_resource_groups(pd, &policy).await?;
     let transport = connect_transport(Rc::clone(pd), compression_cfg(cfg))
       .await
-      .map_err(Error::from)?;
+      .map_err(Error::from)?
+      .with_copr_cache_cfg(cfg.copr_cache_cfg());
     let mut view_li: [Option<KeyspaceView<TiKvClient>>; SLOT_CNT] = array::from_fn(|_| None);
     match cfg.keyspace_id {
       Some(id) => {

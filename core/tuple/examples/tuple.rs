@@ -1,7 +1,7 @@
 //! Encode and read a row, then compare two vectors.
 
 use anydb_tuple::{
-  KeyDatum, RowFieldLen, RowV2, VectorFloat32Ref, encode_key, encode_row_layout,
+  KeyDatum, RowFieldLen, RowV2, VectorFloat32Ref, encode_key, encode_row_layout_xmin,
 };
 
 fn main() -> Result<(), anydb_tuple::Error> {
@@ -10,13 +10,14 @@ fn main() -> Result<(), anydb_tuple::Error> {
   let mut row = Vec::new();
   row.extend_from_slice(&id);
   row.extend_from_slice(text);
-  encode_row_layout(
+  encode_row_layout_xmin(
     &[
       RowFieldLen::new(1, Some(id.len())),
       RowFieldLen::new(2, Some(text.len())),
       RowFieldLen::new(3, None),
     ],
     &mut row,
+    0,
   )?;
   let parsed = RowV2::parse(&row)?;
   assert_eq!(parsed.get(2)?, Some(text.as_slice()));

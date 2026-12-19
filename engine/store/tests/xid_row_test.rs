@@ -1,4 +1,4 @@
-//! Row v2 round trip and CRC32 coverage for `xid` and `cid` columns.
+//! Row v2 round trip and whole-frame CRC32 coverage for `xid` and `cid` columns.
 
 use std::error;
 
@@ -6,11 +6,21 @@ use anydb_base::{
   ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
-use anydb_store::{decode_row, encode_row, encode_row_checked, encode_row_xmin, row_xmin};
+use anydb_store::{
+  decode_canonical_row, decode_row, encode_canonical_row, encode_row, encode_row_xmin,
+};
 use anydb_tuple::RowV2;
 use crc32fast::Hasher;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
+
+fn frame_crc32(frame: &[u8]) -> u32 {
+  let crc_pos = frame.len() - 8;
+  let mut hasher = Hasher::new();
+  hasher.update(&frame[..crc_pos]);
+  hasher.update(&frame[crc_pos + 4..]);
+  hasher.finalize()
+}
 
 fn table_meta() -> TableMeta {
   TableMeta {
@@ -53,53 +63,58 @@ fn row_value_li() -> Vec<(ColId, OwnedDatum)> {
 }
 
 #[test]
-fn xid_and_cid_round_trip_as_uint4_with_crc32() -> TestResult {
+fn xid_and_cid_round_trip_as_uint4_with_whole_frame_crc32() -> TestResult {
   let meta = table_meta();
   let value_li = row_value_li();
-  let raw = encode_row_checked(&value_li)?;
+  let raw = encode_row(&value_li)?;
 
   // Both columns use the minimal unsigned Row v2 width.
   let parsed = RowV2::parse(&raw)?;
   assert_eq!(parsed.get(2)?, Some([7_u8].as_slice()));
   assert_eq!(parsed.get(3)?, Some([9_u8].as_slice()));
+  assert_eq!(parsed.extra(), 0);
 
-  // `decode_row` verifies the CRC32 trailer with the catalog type of each
-  // column, so this round trip exercises the unsigned `xid`/`cid` branch.
   let projection = [ColId::new(1), ColId::new(2), ColId::new(3)];
   let decoded = decode_row(&raw, &projection, &meta)?;
   assert_eq!(decoded, value_li);
   assert_eq!(decoded[1].1, OwnedDatum::Uint4(7));
   assert_eq!(decoded[2].1, OwnedDatum::Uint4(9));
 
-  // Canonical checksum bytes feed every unsigned integer as little-endian u64.
-  let mut hasher = Hasher::new();
-  hasher.update(&1_u64.to_le_bytes());
-  hasher.update(&7_u64.to_le_bytes());
-  hasher.update(&9_u64.to_le_bytes());
-  let trailer = &raw[raw.len() - 5..];
+  let trailer = &raw[raw.len() - 9..];
+  assert_eq!(trailer[0], 0x0a);
   assert_eq!(
     u32::from_le_bytes([trailer[1], trailer[2], trailer[3], trailer[4]]),
-    hasher.finalize()
+    frame_crc32(&raw)
   );
 
   let mut corrupt = raw;
-  let last = corrupt.len() - 6;
+  let last = corrupt.len() - 10;
   corrupt[last] ^= 0xFF;
   assert!(decode_row(&corrupt, &projection, &meta).is_err());
   Ok(())
 }
 
 #[test]
-fn row_trailer_persists_writing_xmin() -> TestResult {
+fn row_trailer_persists_and_authenticates_xmin() -> TestResult {
   let meta = table_meta();
   let value_li = row_value_li();
-  let plain = encode_row(&value_li)?;
-  assert_eq!(row_xmin(&plain)?, None);
+  let projection = [ColId::new(1), ColId::new(2), ColId::new(3)];
+
+  let canonical = encode_canonical_row(&value_li)?;
+  assert!(decode_row(&canonical, &projection, &meta).is_err());
+  assert_eq!(decode_canonical_row(&canonical, &projection, &meta)?, value_li);
+
   let xmin = 0x1234_5678;
   let tagged = encode_row_xmin(&value_li, xmin)?;
-  assert_eq!(row_xmin(&tagged)?, Some(xmin));
-  // The extra word sits outside the CRC32 stream, so the row still decodes.
-  let projection = [ColId::new(1), ColId::new(2), ColId::new(3)];
+  assert!(decode_canonical_row(&tagged, &projection, &meta).is_err());
+  assert_eq!(RowV2::parse(&tagged)?.extra(), xmin);
   assert_eq!(decode_row(&tagged, &projection, &meta)?, value_li);
+
+  // Flipping the least significant bit of `xmin` must be rejected.
+  let mut corrupt = tagged;
+  let last = corrupt.len() - 4;
+  corrupt[last] ^= 0x01;
+  assert!(decode_row(&corrupt, &projection, &meta).is_err());
+  assert!(decode_row(&corrupt, &[], &meta).is_err());
   Ok(())
 }

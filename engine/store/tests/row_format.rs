@@ -6,11 +6,8 @@ use anydb_base::{
   ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta, obj_key};
-use anydb_store::{decode_row, encode_row, encode_row_checked};
-use anydb_tuple::{
-  Error as TupleError, RowChecksumSpec, RowColumn, RowFieldLen, RowV2, encode_row_layout,
-  encode_row_with_checksum_stream,
-};
+use anydb_store::{decode_row, encode_row};
+use anydb_tuple::{RowColumn, RowFieldLen, RowV2, encode_row_layout_xmin, encode_row_with_xmin};
 use crc32fast::Hasher;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -81,8 +78,8 @@ fn row_v2_roundtrip_default_backfill_and_checksum() -> TestResult {
   assert_eq!(backfilled[0].1, OwnedDatum::Int4(7));
   assert_eq!(backfilled[0].0, ColId::new(300));
 
-  let mut corrupt = encode_row_checked(&row_a())?;
-  let last = corrupt.len() - 6;
+  let mut corrupt = encode_row(&row_a())?;
+  let last = corrupt.len() - 10;
   corrupt[last] ^= 0xFF;
   let err = decode_row(&corrupt, &[ColId::new(1)], &meta).err();
   assert!(err.is_some());
@@ -90,10 +87,10 @@ fn row_v2_roundtrip_default_backfill_and_checksum() -> TestResult {
 }
 
 #[test]
-fn row_v2_payloads_are_tagless_and_checksum_matches_tikv() -> TestResult {
+fn row_v2_payloads_are_tagless_and_crc32_covers_entire_frame() -> TestResult {
   // A signed integer uses its minimal little-endian width; a v1 datum tag or
   // varint here would make TiKV decode 42 as 21512.
-  let row = encode_row_checked(&[
+  let row = encode_row(&[
     (ColId::new(1), OwnedDatum::Int8(42)),
     (ColId::new(2), OwnedDatum::Text("hi".into())),
     (ColId::new(3), OwnedDatum::Vector(vec![1.5, -2.0])),
@@ -107,15 +104,12 @@ fn row_v2_payloads_are_tagless_and_checksum_matches_tikv() -> TestResult {
   expected_vector.extend_from_slice(&(-2.0_f32).to_le_bytes());
   assert_eq!(vector_raw, expected_vector.as_slice());
 
-  // Canonical checksum bytes: i64_le/u64_le for integers, u32_le(len) || raw
-  // for variable-length values, matching TiKV's `encode_for_checksum`.
+  let crc_pos = row.len() - 8;
   let mut hasher = Hasher::new();
-  hasher.update(&42_u64.to_le_bytes());
-  hasher.update(&2_u32.to_le_bytes());
-  hasher.update(b"hi");
-  hasher.update(&u32::try_from(expected_vector.len())?.to_le_bytes());
-  hasher.update(&expected_vector);
-  let trailer = &row[row.len() - 5..];
+  hasher.update(&row[..crc_pos]);
+  hasher.update(&row[crc_pos + 4..]);
+  let trailer = &row[row.len() - 9..];
+  assert_eq!(trailer[0], 0x0a);
   assert_eq!(
     u32::from_le_bytes([trailer[1], trailer[2], trailer[3], trailer[4]]),
     hasher.finalize()
@@ -124,7 +118,7 @@ fn row_v2_payloads_are_tagless_and_checksum_matches_tikv() -> TestResult {
 }
 
 #[test]
-fn partial_projection_hashes_raw_slices_without_decoding_other_columns() -> TestResult {
+fn partial_projection_authenticates_frame_without_decoding_other_columns() -> TestResult {
   let mut meta = table_meta(None);
   meta.column_li = vec![
     ColumnMeta::new(ColId::new(1), "id", SqlType::Int8),
@@ -146,20 +140,7 @@ fn partial_projection_hashes_raw_slices_without_decoding_other_columns() -> Test
     RowColumn::new(3, Some(big_raw.as_slice())),
     RowColumn::new(4, Some(vector_raw.as_slice())),
   ];
-  let raw =
-    encode_row_with_checksum_stream(&col_li, RowChecksumSpec::new(0, None), |id, value, sink| {
-      if id == 1 {
-        sink.update(&42_u64.to_le_bytes());
-      } else {
-        let len = u32::try_from(value.len()).map_err(|_| TupleError::InvalidLength {
-          kind: "test column",
-          actual: value.len(),
-        })?;
-        sink.update(&len.to_le_bytes());
-        sink.update(value);
-      }
-      Ok(())
-    })?;
+  let raw = encode_row_with_xmin(&col_li, 0)?;
   let projected = decode_row(&raw, &[ColId::new(1)], &meta)?;
   assert_eq!(projected, vec![(ColId::new(1), OwnedDatum::Int8(42))]);
   // Asking for the invalid text column still reports the corrupt payload.
@@ -195,7 +176,7 @@ fn float_v2_payload_requires_eight_byte_width() -> TestResult {
   let mut meta = table_meta(None);
   meta.column_li = vec![ColumnMeta::new(ColId::new(1), "score", SqlType::Float8)];
   let mut raw = vec![0_u8; 9];
-  encode_row_layout(&[RowFieldLen::new(1, Some(raw.len()))], &mut raw)?;
+  encode_row_layout_xmin(&[RowFieldLen::new(1, Some(raw.len()))], &mut raw, 0)?;
   assert!(decode_row(&raw, &[ColId::new(1)], &meta).is_err());
   Ok(())
 }

@@ -1,20 +1,11 @@
 //! Structural validation of row v2 identifiers and offsets.
 
-use anydb_tuple::{
-  Error, RowChecksumSpec, RowColumn, RowV2, encode_row_with_checksum_stream,
-};
+use anydb_tuple::{Error, RowColumn, RowV2, encode_row_with_xmin};
 
 use super::{TestResult, encode_plain};
 
 fn swap(left: &mut [u8], right: &mut [u8]) {
   left.swap_with_slice(right);
-}
-
-fn checked_row(col_li: &[RowColumn<'_>], extra: Option<u32>) -> TestResult<Vec<u8>> {
-  encode_row_with_checksum_stream(col_li, RowChecksumSpec::new(0, extra), |_, value, sink| {
-    sink.update(value);
-    Ok(())
-  })
 }
 
 #[test]
@@ -25,14 +16,14 @@ fn r8k9_rejects_disordered_duplicate_and_crossed_ids() -> TestResult {
   let (left, right) = unordered.split_at_mut(7);
   swap(&mut left[6..], &mut right[..1]);
   assert!(matches!(
-    RowV2::parse(&unordered),
+    RowV2::parse_plain(&unordered),
     Err(Error::ColumnOrder(1))
   ));
 
   let mut duplicate = encoded.clone();
   duplicate[7] = 1;
   assert!(matches!(
-    RowV2::parse(&duplicate),
+    RowV2::parse_plain(&duplicate),
     Err(Error::ColumnOrder(1))
   ));
 
@@ -40,16 +31,19 @@ fn r8k9_rejects_disordered_duplicate_and_crossed_ids() -> TestResult {
   let encoded = encode_plain(&[RowColumn::new(1, Some(&[5])), RowColumn::new(2, None)])?;
   let mut crossed = encoded;
   crossed[7] = 1;
-  assert!(matches!(RowV2::parse(&crossed), Err(Error::ColumnOrder(1))));
+  assert!(matches!(
+    RowV2::parse_plain(&crossed),
+    Err(Error::ColumnOrder(1))
+  ));
 
   // Big checked row with xmin: header(6) | id 300(4) | id 301(4) | offsets(8) |
   // values(2) | trailer(9).
-  let encoded = checked_row(
+  let encoded = encode_row_with_xmin(
     &[
       RowColumn::new(300, Some(&[1])),
       RowColumn::new(301, Some(&[2])),
     ],
-    Some(0x1234),
+    0x1234,
   )?;
   let mut unordered = encoded.clone();
   let (left, right) = unordered.split_at_mut(10);
@@ -71,7 +65,7 @@ fn r8k9_rejects_disordered_duplicate_and_crossed_ids() -> TestResult {
   let mut crossed = encoded;
   crossed[10..14].copy_from_slice(&300_u32.to_le_bytes());
   assert!(matches!(
-    RowV2::parse(&crossed),
+    RowV2::parse_plain(&crossed),
     Err(Error::ColumnOrder(300))
   ));
   Ok(())
@@ -88,7 +82,7 @@ fn r8k9_rejects_regressing_offsets_and_bad_endpoints() -> TestResult {
   let mut regressed = encoded.clone();
   regressed[11..13].copy_from_slice(&0_u16.to_le_bytes());
   assert!(matches!(
-    RowV2::parse(&regressed),
+    RowV2::parse_plain(&regressed),
     Err(Error::InvalidLength {
       kind: "row offset",
       ..
@@ -98,7 +92,7 @@ fn r8k9_rejects_regressing_offsets_and_bad_endpoints() -> TestResult {
   let mut bad_end = encoded;
   bad_end[13..15].copy_from_slice(&2_u16.to_le_bytes());
   assert!(matches!(
-    RowV2::parse(&bad_end),
+    RowV2::parse_plain(&bad_end),
     Err(Error::InvalidLength {
       kind: "row payload",
       ..
@@ -106,14 +100,14 @@ fn r8k9_rejects_regressing_offsets_and_bad_endpoints() -> TestResult {
   ));
 
   // Small checked row: header(6) | three ids | three u16 offsets |
-  // values(3) | trailer(5).
-  let encoded = checked_row(
+  // values(3) | trailer(9).
+  let encoded = encode_row_with_xmin(
     &[
       RowColumn::new(1, Some(&[1])),
       RowColumn::new(2, Some(&[2])),
       RowColumn::new(3, Some(&[3])),
     ],
-    None,
+    0,
   )?;
   let mut regressed = encoded.clone();
   regressed[11..13].copy_from_slice(&0_u16.to_le_bytes());
@@ -138,7 +132,7 @@ fn r8k9_rejects_regressing_offsets_and_bad_endpoints() -> TestResult {
   let mut regressed = encoded;
   regressed[22..26].copy_from_slice(&0_u32.to_le_bytes());
   assert!(matches!(
-    RowV2::parse(&regressed),
+    RowV2::parse_plain(&regressed),
     Err(Error::InvalidLength {
       kind: "row offset",
       ..
@@ -152,22 +146,28 @@ fn r8k9_rejects_zero_column_ids() {
   // Small row with id zero.
   let small = [0x80, 0, 1, 0, 0, 0, 0, 1, 0, 7];
   assert!(matches!(
-    RowV2::parse(&small),
+    RowV2::parse_plain(&small),
     Err(Error::InvalidColumnId(0))
   ));
   // Big row with id zero.
   let big = [0x80, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 7];
-  assert!(matches!(RowV2::parse(&big), Err(Error::InvalidColumnId(0))));
+  assert!(matches!(
+    RowV2::parse_plain(&big),
+    Err(Error::InvalidColumnId(0))
+  ));
 }
 
 #[test]
 fn r8k9_accepts_empty_values_and_absent_columns() -> TestResult {
-  let encoded = encode_plain(&[
-    RowColumn::new(1, Some(&[])),
-    RowColumn::new(2, Some(&[])),
-    RowColumn::new(3, Some(&[7])),
-    RowColumn::new(5, None),
-  ])?;
+  let encoded = encode_row_with_xmin(
+    &[
+      RowColumn::new(1, Some(&[])),
+      RowColumn::new(2, Some(&[])),
+      RowColumn::new(3, Some(&[7])),
+      RowColumn::new(5, None),
+    ],
+    5,
+  )?;
   let row = RowV2::parse(&encoded)?;
   assert_eq!(row.get(1)?, Some(&[][..]));
   assert_eq!(row.get(2)?, Some(&[][..]));
@@ -177,12 +177,15 @@ fn r8k9_accepts_empty_values_and_absent_columns() -> TestResult {
   assert!(row.is_null(5));
 
   // Big row with equal consecutive offsets from empty values.
-  let encoded = encode_plain(&[
-    RowColumn::new(300, Some(&[])),
-    RowColumn::new(301, Some(&[])),
-    RowColumn::new(302, Some(&[9])),
-  ])?;
-  assert_eq!(encoded[1] & 0x01, 0x01);
+  let encoded = encode_row_with_xmin(
+    &[
+      RowColumn::new(300, Some(&[])),
+      RowColumn::new(301, Some(&[])),
+      RowColumn::new(302, Some(&[9])),
+    ],
+    6,
+  )?;
+  assert_eq!(encoded[1], 0x03);
   let row = RowV2::parse(&encoded)?;
   assert_eq!(row.get(300)?, Some(&[][..]));
   assert_eq!(row.get(301)?, Some(&[][..]));
@@ -193,20 +196,15 @@ fn r8k9_accepts_empty_values_and_absent_columns() -> TestResult {
 
 #[test]
 fn r8k9_checksum_does_not_substitute_for_structure() -> TestResult {
-  let encoded = checked_row(
+  let encoded = encode_row_with_xmin(
     &[RowColumn::new(1, Some(b"a")), RowColumn::new(2, Some(b"b"))],
-    Some(7),
+    7,
   )?;
   let mut swapped = encoded.clone();
   let (left, right) = swapped.split_at_mut(7);
   swap(&mut left[6..], &mut right[..1]);
-  // The CRC32 still matches the value stream: only the identifier order broke.
   assert!(matches!(RowV2::parse(&swapped), Err(Error::ColumnOrder(1))));
   let row = RowV2::parse(&encoded)?;
-  row.verify_checksum_stream(|_, value, sink| {
-    sink.update(value);
-    Ok(())
-  })?;
-  assert_eq!(row.extra(), Some(7));
+  assert_eq!(row.extra(), 7);
   Ok(())
 }

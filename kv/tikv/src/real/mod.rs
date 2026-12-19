@@ -44,7 +44,7 @@ use crate::{
     Route, ScanLockReq, ScanLockResp, ScanReq, ValueLi, boxed_fut,
   },
   cdc::GrpcCdcSource,
-  copr::{CoprBatch, CoprCache, CoprCacheCfg, default_copr_cache_cfg},
+  copr::{CoprBatch, CoprCache, CoprCacheCfg},
   error::{KvError, KvResult, LockedKey},
   join::{FanoutCfg, FanoutCtx},
   keyspace::{ContextCfg, DEFAULT_RESOURCE_GROUP, KeyspaceCodec},
@@ -139,7 +139,7 @@ impl TiKvClient {
 
   /// Wraps a shared [`TiKvTransport`] for one API v2 `keyspace`.
   pub fn from_transport(transport: TiKvTransport, keyspace: KeyspaceCodec) -> Self {
-    let copr_cache_cfg = default_copr_cache_cfg();
+    let copr_cache_cfg = transport.copr_cache_cfg();
     Self {
       transport,
       keyspace,
@@ -177,6 +177,15 @@ impl TiKvClient {
       .copr_cache
       .as_ref()
       .is_some_and(|cache| RefCell::borrow(cache).is_active())
+  }
+
+  /// Coprocessor cache configuration active on this client, when enabled.
+  #[inline]
+  pub fn copr_cache_cfg(&self) -> Option<CoprCacheCfg> {
+    self
+      .copr_cache
+      .as_ref()
+      .map(|cache| RefCell::borrow(cache).cfg())
   }
 
   /// Configures the TiKV resource control group attached to requests from this client.

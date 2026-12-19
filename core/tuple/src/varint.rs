@@ -2,8 +2,8 @@
 //!
 //! Unsigned values use the standard seven-bit groups, and signed values use the
 //! zigzag mapping TiKV applies before writing the unsigned form. The decoder
-//! rejects a tenth byte above one, so an overlong value cannot silently drop
-//! its high bits.
+//! enforces the shortest canonical encoding by rejecting a redundant zero
+//! terminating byte and requiring the tenth byte to equal one.
 
 use crate::{
   error::{Error, Result},
@@ -31,23 +31,32 @@ pub fn encode_var_i64<B: TupleBuf>(value: i64, out: &mut B) {
 
 /// Reads one unsigned varint, returning its value and encoded length.
 ///
-/// The tenth byte contributes exactly one bit; a value above one requests a
-/// continuation bit or an out-of-range bit and is rejected.
+/// Enforces the shortest canonical representation: a multi-byte encoding cannot
+/// end with a zero byte, and a tenth byte must equal one so no high bits are
+/// redundant or out of range.
 pub fn decode_var_u64(raw: &[u8]) -> Result<(u64, usize)> {
-  let mut value = 0_u64;
-  let mut shift = 0_u32;
-  for (index, byte) in raw.iter().copied().enumerate().take(10) {
+  let &first = raw.first().ok_or(Error::VarInt)?;
+  if first < 0x80 {
+    return Ok((u64::from(first), 1));
+  }
+  let mut value = u64::from(first & 0x7F);
+  let mut shift = 7_u32;
+  for (index, byte) in raw.iter().copied().enumerate().take(10).skip(1) {
     if index == 9 {
-      if byte > 1 {
+      if byte != 1 {
         return Err(Error::VarInt);
       }
       value |= u64::from(byte) << shift;
       return Ok((value, 10));
     }
-    value |= u64::from(byte & 0x7F) << shift;
     if byte < 0x80 {
+      if byte == 0 {
+        return Err(Error::VarInt);
+      }
+      value |= u64::from(byte) << shift;
       return Ok((value, index + 1));
     }
+    value |= u64::from(byte & 0x7F) << shift;
     shift += 7;
   }
   Err(Error::VarInt)

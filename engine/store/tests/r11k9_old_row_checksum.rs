@@ -188,7 +188,7 @@ fn r11k9_sparse_projection_dropped_column_and_null_still_verify() -> TestResult 
   )?;
   let live_projection = [ColId::new(1), ColId::new(2), ColId::new(4)];
   let (dense, xmin) = store.decode_projected_with_xmin(&raw, &live_projection)?;
-  assert_eq!(xmin, Some(7));
+  assert_eq!(xmin, 7);
   assert_eq!(
     dense,
     vec![

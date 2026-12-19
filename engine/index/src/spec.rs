@@ -10,20 +10,22 @@
 
 use core::cell::OnceCell;
 
-use anydb_base::{ColId, Datum, HandleKind, IndexId, KeyRange, OrgId, ScopeId, SqlType};
+use anydb_base::{
+  ColId, Datum, HandleKind, IndexId, KeyRange, OrgId, OwnedDatum, ScopeId, SqlDecimal, SqlType,
+};
 use anydb_catalog::{IndexKeyAttr, IndexMeta, IndexState};
-use anydb_tuple::{NON_UNIQUE_INDEX_VALUE, decode_i64};
+use anydb_tuple::NON_UNIQUE_INDEX_VALUE;
 
 use crate::{
   error::{Error, Result},
   expr::ExprPlan,
   key::{
-    Handle, IndexEntry, IndexKeyBuf, LOCAL_INCLUDE_TAG, LOCAL_UNIQUE_INCLUDE_HEAD_LEN,
-    LOCAL_UNIQUE_INCLUDE_TAG, ScalarValue, covering_include_raw, decode_covering_key_into,
-    decode_covering_value_into, decode_index_tail, decode_key_datum_li, decode_unique_value,
+    Handle, IndexEntry, IndexKeyBuf, LOCAL_INCLUDE_TAG, LOCAL_UNIQUE_INCLUDE_COMMON_HEAD_LEN,
+    LOCAL_UNIQUE_INCLUDE_INT_HEAD_LEN, LOCAL_UNIQUE_INCLUDE_TAG, ScalarValue,
+    decode_covering_key_into, decode_covering_value_into, decode_index_tail, decode_key_datum_li,
     decode_value_datum_li, encode_key_col_into, encode_unique_value, encode_value_datum,
-    index_prefix, index_range, split_local_unique_include, validate_include_value,
-    validate_index_tail, validate_layout,
+    index_prefix, index_range, parse_entry_value, validate_include_value, validate_index_tail,
+    validate_layout,
   },
   row::RowView,
 };
@@ -393,7 +395,7 @@ impl IndexSpec {
           .iter()
           .flat_map(|expr| expr.referenced_col_li().iter()),
       )
-      .all(|col_id| old.get(*col_id) == new.get(*col_id))
+      .all(|col_id| opt_datum_same_repr(old.get(*col_id), new.get(*col_id)))
   }
 
   /// Encodes key columns into `out` and reports whether any column is `NULL`.
@@ -439,16 +441,26 @@ impl IndexSpec {
     let has_include = !self.include_col_li.is_empty();
     let value = if layout.strict_unique {
       if has_include {
-        let mut value =
-          Vec::with_capacity(LOCAL_UNIQUE_INCLUDE_HEAD_LEN + handle.index_tail_len() + 16);
-        value.push(LOCAL_UNIQUE_INCLUDE_TAG);
-        value.push(u8::from(handle.is_common()));
-        let len_pos = value.len();
-        value.extend_from_slice(&[0, 0]);
-        let handle_pos = value.len();
-        handle.write_index_tail(&mut value);
-        let len = u16::try_from(value.len() - handle_pos).map_err(|_| Error::IdOverflow)?;
-        value[len_pos..handle_pos].copy_from_slice(&len.to_le_bytes());
+        let mut value = match (self.handle_kind, handle) {
+          (HandleKind::IntHandle, Handle::Int(val)) => {
+            let mut buf = Vec::with_capacity(LOCAL_UNIQUE_INCLUDE_INT_HEAD_LEN + 16);
+            buf.push(LOCAL_UNIQUE_INCLUDE_TAG);
+            buf.extend_from_slice(&val.to_be_bytes());
+            buf
+          }
+          (HandleKind::CommonHandle, Handle::Common(raw)) => {
+            if raw.is_empty() {
+              return Err(Error::CorruptEntry("empty common handle"));
+            }
+            let len = u16::try_from(raw.len()).map_err(|_| Error::IdOverflow)?;
+            let mut buf = Vec::with_capacity(LOCAL_UNIQUE_INCLUDE_COMMON_HEAD_LEN + raw.len() + 16);
+            buf.push(LOCAL_UNIQUE_INCLUDE_TAG);
+            buf.extend_from_slice(&len.to_le_bytes());
+            buf.extend_from_slice(raw);
+            buf
+          }
+          _ => return Err(Error::CorruptEntry("handle kind mismatch")),
+        };
         self.encode_include(row, &mut value)?;
         value
       } else {
@@ -512,6 +524,18 @@ impl IndexSpec {
     Ok(Some((key_buf, layout)))
   }
 
+  /// Validates key attributes and strips this index prefix from `key`.
+  fn entry_body<'a>(&self, key: &'a [u8]) -> Result<&'a [u8]> {
+    if !self.key_attr_li.is_empty() && self.key_attr_li.len() != self.key_col_li.len() {
+      return Err(Error::InvalidSpec(
+        "index key attribute count does not match key columns",
+      ));
+    }
+    key
+      .strip_prefix(self.cached_prefix()?)
+      .ok_or(Error::CorruptEntry("entry is outside the index prefix"))
+  }
+
   /// Whether one persisted entry value still enforces uniqueness.
   ///
   /// The declared layout selects the expected encoding before any byte is
@@ -525,25 +549,19 @@ impl IndexSpec {
     if !self.unique {
       return Ok(false);
     }
-    let payload = value;
     let has_include = !self.include_col_li.is_empty();
-    if self.nulls_not_distinct {
-      let include_raw = covering_include_raw(true, has_include, self.handle_kind, payload, false)?;
-      if let Some(raw) = include_raw {
-        validate_include_value(raw, self.include_col_li.len())?;
-      }
-      return Ok(true);
-    }
-    let demoted = if has_include {
-      match payload.first().copied() {
+    let demoted = if self.nulls_not_distinct {
+      false
+    } else if has_include {
+      match value.first().copied() {
         Some(LOCAL_UNIQUE_INCLUDE_TAG) => false,
         Some(LOCAL_INCLUDE_TAG) => true,
         _ => return Err(Error::CorruptEntry("unique include value tag")),
       }
     } else {
-      payload == NON_UNIQUE_INDEX_VALUE.as_slice()
+      value == NON_UNIQUE_INDEX_VALUE.as_slice()
     };
-    let include_raw = covering_include_raw(true, has_include, self.handle_kind, payload, demoted)?;
+    let (_, include_raw) = parse_entry_value(true, has_include, self.handle_kind, value, demoted)?;
     if let Some(raw) = include_raw {
       validate_include_value(raw, self.include_col_li.len())?;
     }
@@ -552,56 +570,36 @@ impl IndexSpec {
 
   /// Decodes one entry into key columns, `INCLUDE` columns and its handle.
   pub fn decode(&self, entry: &IndexEntry) -> Result<DecodedIndexEntry> {
-    if !self.key_attr_li.is_empty() && self.key_attr_li.len() != self.key_col_li.len() {
-      return Err(Error::InvalidSpec(
-        "index key attribute count does not match key columns",
-      ));
-    }
-    let body = entry
-      .key
-      .strip_prefix(self.cached_prefix()?)
-      .ok_or(Error::CorruptEntry("entry is outside the index prefix"))?;
+    let body = self.entry_body(&entry.key)?;
     let (key_li, tail) = decode_key_datum_li(body, self.key_column_cnt())?;
-    let value = entry.value.as_slice();
-    let tail_handle = if tail.is_empty() {
-      None
-    } else {
-      let handle = decode_index_tail(&tail, self.handle_kind)?;
-      // A unique key only carries a handle tail when a NULL key column was
-      // demoted by `NULLS DISTINCT`; every other trailing handle is corrupt.
-      if self.unique
-        && (self.nulls_not_distinct
-          || !key_li
-            .iter()
-            .any(|value| matches!(value, ScalarValue::Null)))
-      {
-        return Err(Error::CorruptEntry(
-          "unique entry carries an unexpected handle tail",
-        ));
-      }
-      Some(handle)
+    let any_null = key_li
+      .iter()
+      .any(|value| matches!(value, ScalarValue::Null));
+    let layout = self.entry_layout(any_null);
+    let has_tail = !tail.is_empty();
+    if has_tail != layout.append_handle {
+      return Err(Error::CorruptEntry(if has_tail {
+        "unique entry carries an unexpected handle tail"
+      } else {
+        "entry is missing expected handle tail"
+      }));
+    }
+    let tail_handle = has_tail
+      .then(|| decode_index_tail(&tail, self.handle_kind))
+      .transpose()?;
+    let (value_handle, include_raw) = parse_entry_value(
+      self.unique,
+      !self.include_col_li.is_empty(),
+      self.handle_kind,
+      &entry.value,
+      has_tail,
+    )?;
+    let handle = match (tail_handle, value_handle) {
+      (Some(handle), None) => handle,
+      (None, Some(handle_ref)) => handle_ref.to_owned_handle(),
+      _ => return Err(Error::CorruptEntry("entry handle layout mismatch")),
     };
-    let has_include = !self.include_col_li.is_empty();
-    let (handle, include_li) = match (self.unique, tail_handle, has_include) {
-      (true, Some(handle), _) => {
-        let include_raw = covering_include_raw(true, has_include, self.handle_kind, value, true)?;
-        let include_li =
-          include_raw.map_or_else(|| Ok(Vec::new()), |raw| decode_include(self, raw))?;
-        (handle, include_li)
-      }
-      (true, None, true) => {
-        let _ = covering_include_raw(true, true, self.handle_kind, value, false)?;
-        decode_local_unique_include(self, value)?
-      }
-      (true, None, false) => (decode_unique_value(value, self.handle_kind)?, Vec::new()),
-      (false, None, _) => return Err(Error::CorruptEntry("non-unique entry has no handle tail")),
-      (false, Some(handle), _) => {
-        let include_raw = covering_include_raw(false, has_include, self.handle_kind, value, true)?;
-        let include_li =
-          include_raw.map_or_else(|| Ok(Vec::new()), |raw| decode_include(self, raw))?;
-        (handle, include_li)
-      }
-    };
+    let include_li = include_raw.map_or_else(|| Ok(Vec::new()), |raw| decode_include(self, raw))?;
     Ok(DecodedIndexEntry {
       key_li,
       include_li,
@@ -622,35 +620,31 @@ impl IndexSpec {
     out_include_li: &mut Vec<ScalarValue>,
   ) -> Result<()> {
     let (need_key_pos_li, need_include_pos_li) = need_pos;
-    if !self.key_attr_li.is_empty() && self.key_attr_li.len() != self.key_col_li.len() {
-      return Err(Error::InvalidSpec(
-        "index key attribute count does not match key columns",
-      ));
-    }
-    let body = key
-      .strip_prefix(self.cached_prefix()?)
-      .ok_or(Error::CorruptEntry("entry is outside the index prefix"))?;
+    let body = self.entry_body(key)?;
     let (any_null, tail) =
       decode_covering_key_into(body, self.key_column_cnt(), need_key_pos_li, out_key_li)?;
+    let layout = self.entry_layout(any_null);
     let has_tail = !tail.is_empty();
+    if has_tail != layout.append_handle {
+      return Err(Error::CorruptEntry(if has_tail {
+        "unique entry carries an unexpected handle tail"
+      } else {
+        "entry is missing expected handle tail"
+      }));
+    }
     if has_tail {
       validate_index_tail(tail, self.handle_kind)?;
-      if self.unique && (self.nulls_not_distinct || !any_null) {
-        return Err(Error::CorruptEntry(
-          "unique entry carries an unexpected handle tail",
-        ));
-      }
     }
-    let payload = value;
-    if let Some(include_raw) = covering_include_raw(
+    let (_, include_raw) = parse_entry_value(
       self.unique,
       !self.include_col_li.is_empty(),
       self.handle_kind,
-      payload,
+      value,
       has_tail,
-    )? {
+    )?;
+    if let Some(raw) = include_raw {
       decode_covering_value_into(
-        include_raw,
+        raw,
         self.include_col_li.len(),
         need_include_pos_li,
         out_include_li,
@@ -659,6 +653,47 @@ impl IndexSpec {
       out_include_li.clear();
     }
     Ok(())
+  }
+}
+
+/// Whether two optional datums carry identical persisted representation.
+#[inline]
+fn opt_datum_same_repr(lhs: Option<&OwnedDatum>, rhs: Option<&OwnedDatum>) -> bool {
+  match (lhs, rhs) {
+    (Some(lhs), Some(rhs)) => datum_same_repr(lhs, rhs),
+    (None, None) => true,
+    _ => false,
+  }
+}
+
+/// Whether two datums share identical representation bytes.
+#[inline]
+fn datum_same_repr(lhs: &OwnedDatum, rhs: &OwnedDatum) -> bool {
+  match (lhs, rhs) {
+    (OwnedDatum::Float4(a), OwnedDatum::Float4(b)) => a.to_bits() == b.to_bits(),
+    (OwnedDatum::Float8(a), OwnedDatum::Float8(b)) => a.to_bits() == b.to_bits(),
+    (OwnedDatum::Vector(a), OwnedDatum::Vector(b)) => {
+      a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+    }
+    (OwnedDatum::Jsonb(a), OwnedDatum::Jsonb(b)) => a.as_bytes() == b.as_bytes(),
+    (OwnedDatum::Array(a), OwnedDatum::Array(b)) => a.as_bytes() == b.as_bytes(),
+    (OwnedDatum::Numeric(a), OwnedDatum::Numeric(b)) => decimal_same_repr(a, b),
+    _ => lhs == rhs,
+  }
+}
+
+/// Whether two decimals share identical scale and digits.
+#[inline]
+fn decimal_same_repr(lhs: &SqlDecimal, rhs: &SqlDecimal) -> bool {
+  match (lhs, rhs) {
+    (SqlDecimal::NaN, SqlDecimal::NaN)
+    | (SqlDecimal::Infinity, SqlDecimal::Infinity)
+    | (SqlDecimal::NegInfinity, SqlDecimal::NegInfinity) => true,
+    (SqlDecimal::Small(a), SqlDecimal::Small(b)) => a.coef() == b.coef() && a.scale() == b.scale(),
+    (SqlDecimal::Big(_), SqlDecimal::Big(_))
+    | (SqlDecimal::Small(_), SqlDecimal::Big(_))
+    | (SqlDecimal::Big(_), SqlDecimal::Small(_)) => lhs.scale() == rhs.scale() && lhs == rhs,
+    _ => false,
   }
 }
 
@@ -678,21 +713,6 @@ fn decode_include(spec: &IndexSpec, raw: &[u8]) -> Result<Vec<ScalarValue>> {
     return Err(Error::CorruptEntry("include column count mismatch"));
   }
   Ok(include_li)
-}
-
-/// Decodes the local unique-value layout that carries `INCLUDE` columns.
-fn decode_local_unique_include(
-  spec: &IndexSpec,
-  value: &[u8],
-) -> Result<(Handle, Vec<ScalarValue>)> {
-  let (common, handle_byte, include_raw) = split_local_unique_include(value)?;
-  let include_li = decode_include(spec, include_raw)?;
-  let handle = if common {
-    Handle::Common(handle_byte.to_vec())
-  } else {
-    Handle::Int(decode_i64(&handle_byte[1..])?)
-  };
-  Ok((handle, include_li))
 }
 
 /// Whether TiKV `IndexScanExecutor` can decode every returned column.

@@ -707,18 +707,10 @@ impl<B: KvClient> InsertExec<B> {
     out: &mut Vec<DataRow>,
     old_row: &[OwnedDatum],
     new_row: &[OwnedDatum],
-    sys: ReturningSys,
+    tail: ReturningTail<'_>,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<()> {
-    push_returning_row(
-      out,
-      self.returning.as_deref(),
-      old_row,
-      new_row,
-      ReturningTail::new(BareSide::New, sys),
-      ctx,
-    )
-    .await
+    push_returning_row(out, self.returning.as_deref(), old_row, new_row, tail, ctx).await
   }
 }
 

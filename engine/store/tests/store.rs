@@ -6,8 +6,8 @@ use anydb_catalog::{ColumnMeta, FIRST_USER_OID, IndexMeta, IndexState};
 use anydb_index::{Handle, Maintainer, Row};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_store::{
-  Error, SqlTxn, SqlTxnCfg, TableStore, decode_row_projected, encode_row_checked,
-  encode_row_xmin, parse_prepared_row,
+  Error, SqlTxn, SqlTxnCfg, TableStore, decode_row_projected, encode_row_xmin,
+  parse_prepared_row,
 };
 use anydb_tuple::RowV2;
 use hio::MockRuntime;
@@ -244,14 +244,13 @@ fn table_store_checksum_empty_proj_and_two_phase_prepared_decode() -> TestResult
   rt.block_on(async {
     let cluster = MockCluster::new();
     let meta = table_meta(None);
-    let raw = encode_row_checked(&row_a())?;
+    let raw = encode_row_xmin(&row_a(), 0)?;
 
     // An empty projection still authenticates the stored row before returning.
     let mut corrupt_empty = vec![0xFF; 8];
     corrupt_empty[0] = raw[0];
     let ctx = anydb_store::RowDecodeCtx {
       meta: &meta,
-      col_type_by_id: &[],
       col_slot_by_id: &[],
     };
     assert!(decode_row_projected(&corrupt_empty, &[], ctx).is_err());
@@ -269,7 +268,7 @@ fn table_store_checksum_empty_proj_and_two_phase_prepared_decode() -> TestResult
     // Payload corruption is rejected by direct decode and the table store alike.
     let default_store = TableStore::new(meta.clone(), ColId::new(1))?;
     let mut corrupt = raw.clone();
-    let last = corrupt.len() - 6;
+    let last = corrupt.len() - 10;
     corrupt[last] ^= 0xFF;
     assert!(decode_row_projected(&corrupt, &proj, ctx).is_err());
     assert!(default_store.decode_projected(&corrupt, &proj).is_err());

@@ -30,8 +30,8 @@ pub use key_codec::{
   scope_prefix_range, scope_range, sql_range_end, table_end,
 };
 pub use row_v2::{
-  ChecksumSink, RowCell, RowChecksumSpec, RowColumn, RowFieldLen, RowV2, encode_row_layout,
-  encode_row_with_checksum_stream,
+  RowCell, RowColumn, RowFieldLen, RowV2, encode_row_layout, encode_row_layout_xmin,
+  encode_row_with_xmin,
 };
 pub use time::{
   MyTime, NANO_PER_MICRO, decode_v2_i64, decode_v2_u64, encode_v2_i64, encode_v2_u64,

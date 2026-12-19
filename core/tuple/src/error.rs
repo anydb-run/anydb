@@ -47,15 +47,15 @@ pub enum Error {
   #[error("unknown row flag bits {0:#04x}")]
   RowFlag(u8),
 
-  /// A checksum trailer is neither five nor nine bytes long.
+  /// A checksum trailer is not nine bytes long.
   #[error("row checksum trailer length {0} is invalid")]
   ChecksumLength(usize),
 
-  /// The checksum header version is outside the supported three-bit range.
+  /// The checksum header is not the expected version marker.
   #[error("row checksum header {0:#04x} is invalid")]
   ChecksumHeader(u8),
 
-  /// The stored checksum differs from the checksum of the canonical column values.
+  /// The stored checksum differs from the CRC32 of the frame.
   #[error("row checksum mismatch: stored {stored:#010x}, computed {computed:#010x}")]
   ChecksumMismatch {
     /// Checksum trailer value.

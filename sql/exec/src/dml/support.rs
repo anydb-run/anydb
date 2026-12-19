@@ -150,17 +150,24 @@ pub(crate) struct ReturningTail<'a> {
   pub extra: &'a [OwnedDatum],
   /// Side a bare projection reads.
   pub side: BareSide,
-  /// System-column values of this row.
-  pub sys: ReturningSys,
+  /// System-column values of the pre-statement row, or `None` when absent.
+  pub old_sys: Option<ReturningSys>,
+  /// System-column values of the post-statement row, or `None` when absent.
+  pub new_sys: Option<ReturningSys>,
 }
 
 impl<'a> ReturningTail<'a> {
   /// Builds a tail without `FROM`/`USING` columns.
-  pub(crate) const fn new(side: BareSide, sys: ReturningSys) -> Self {
+  pub(crate) const fn new(
+    side: BareSide,
+    old_sys: Option<ReturningSys>,
+    new_sys: Option<ReturningSys>,
+  ) -> Self {
     Self {
       extra: &[],
       side,
-      sys,
+      old_sys,
+      new_sys,
     }
   }
 
@@ -183,7 +190,18 @@ pub(crate) struct ReturningSys {
 }
 
 /// Appends the implicit system columns of one returned row.
-fn append_sys_col(row: &mut Vec<OwnedDatum>, sys_col_li: &[SystemColumn], sys: ReturningSys) {
+///
+/// An absent side fills its system columns with `NULL` instead of copying the
+/// opposite side's transaction identifiers.
+fn append_sys_col(
+  row: &mut Vec<OwnedDatum>,
+  sys_col_li: &[SystemColumn],
+  sys: Option<ReturningSys>,
+) {
+  let Some(sys) = sys else {
+    row.resize(row.len().saturating_add(sys_col_li.len()), OwnedDatum::Null);
+    return;
+  };
   for entry in sys_col_li {
     row.push(match entry {
       SystemColumn::TableOid => OwnedDatum::Oid(sys.table_oid),
@@ -224,16 +242,16 @@ async fn push_returning_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     let mut combined =
       Vec::with_capacity(old_row.len() + new_row.len() + sys_len.saturating_mul(2));
     combined.extend_from_slice(old_row);
-    append_sys_col(&mut combined, &returning.sys_col_li, tail.sys);
+    append_sys_col(&mut combined, &returning.sys_col_li, tail.old_sys);
     combined.extend_from_slice(new_row);
-    append_sys_col(&mut combined, &returning.sys_col_li, tail.sys);
+    append_sys_col(&mut combined, &returning.sys_col_li, tail.new_sys);
     for item in item_li {
       row.push(eval_row_async(ctx, |ctx| item.eval_in(&combined, ctx)).await?);
     }
   } else {
-    let side = match tail.side {
-      BareSide::Old => old_row,
-      BareSide::New => new_row,
+    let (side, sys) = match tail.side {
+      BareSide::Old => (old_row, tail.old_sys),
+      BareSide::New => (new_row, tail.new_sys),
     };
     let mut source = Vec::with_capacity(
       side
@@ -242,7 +260,7 @@ async fn push_returning_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
         .saturating_add(tail.extra.len()),
     );
     source.extend_from_slice(side);
-    append_sys_col(&mut source, &returning.sys_col_li, tail.sys);
+    append_sys_col(&mut source, &returning.sys_col_li, sys);
     source.extend_from_slice(tail.extra);
     for item in item_li {
       row.push(eval_row_async(ctx, |ctx| item.eval_in(&source, ctx)).await?);

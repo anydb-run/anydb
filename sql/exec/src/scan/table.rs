@@ -644,7 +644,7 @@ impl<B: KvClient> TableScanExec<B> {
             if slot_li.contains(&slot) {
               sparse[slot] = match sys {
                 SystemColumn::TableOid => OwnedDatum::Oid(oid),
-                SystemColumn::Xmin => OwnedDatum::Uint4(xmin.unwrap_or(0)),
+                SystemColumn::Xmin => OwnedDatum::Uint4(xmin),
                 SystemColumn::Xmax | SystemColumn::Cmin | SystemColumn::Cmax => {
                   OwnedDatum::Uint4(0)
                 }

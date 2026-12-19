@@ -2,7 +2,7 @@
 
 use std::error;
 
-use anydb_base::{ColId, IndexId, OrgId, OwnedDatum, SqlType};
+use anydb_base::{ColId, IndexId, JsonbDoc, OrgId, OwnedDatum, SqlArray, SqlDecimal, SqlType};
 use anydb_catalog::{IndexKeyAttr, IndexMeta, IndexState};
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
 use anydb_index::{
@@ -415,5 +415,111 @@ fn untouched_check_ignores_non_indexed_columns_only() -> TestResult {
   )
   .with_include(vec![ColId::new(2)]);
   assert!(!covering.is_untouched(&old, &changed_unindexed));
+  Ok(())
+}
+
+#[test]
+fn r14k1_is_untouched_distinguishes_representation_differences() -> TestResult {
+  let plain = IndexSpec::new(
+    OrgId::new(1),
+    1024,
+    None,
+    IndexId::new(9),
+    vec![ColId::new(1)],
+  )
+  .with_include(vec![ColId::new(2)]);
+  let unique = plain.clone().with_unique(true);
+
+  let num_one_dp: SqlDecimal = "1.0".parse()?;
+  let num_two_dp: SqlDecimal = "1.00".parse()?;
+  let num_big_one_dp: SqlDecimal = format!("1{}.0", "0".repeat(45)).parse()?;
+  let num_big_two_dp: SqlDecimal = format!("1{}.00", "0".repeat(45)).parse()?;
+  let jb_int = JsonbDoc::from_json_str("1")?;
+  let jb_flt = JsonbDoc::from_json_str("1.0")?;
+  let arr_pos = SqlArray::from_f64_slice(&[0.0])?;
+  let arr_neg = SqlArray::from_f64_slice(&[-0.0])?;
+
+  let pair_li = [
+    (OwnedDatum::Float4(0.0), OwnedDatum::Float4(-0.0)),
+    (OwnedDatum::Float8(0.0), OwnedDatum::Float8(-0.0)),
+    (
+      OwnedDatum::Float4(f32::from_bits(0x7fc0_0001)),
+      OwnedDatum::Float4(f32::from_bits(0x7fc0_0002)),
+    ),
+    (
+      OwnedDatum::Vector(vec![0.0, 1.0]),
+      OwnedDatum::Vector(vec![-0.0, 1.0]),
+    ),
+    (
+      OwnedDatum::Numeric(num_one_dp.clone()),
+      OwnedDatum::Numeric(num_two_dp),
+    ),
+    (
+      OwnedDatum::Numeric(num_big_one_dp),
+      OwnedDatum::Numeric(num_big_two_dp),
+    ),
+    (OwnedDatum::Jsonb(jb_int.clone()), OwnedDatum::Jsonb(jb_flt)),
+    (
+      OwnedDatum::Array(arr_pos.clone()),
+      OwnedDatum::Array(arr_neg),
+    ),
+  ];
+
+  for spec in [&plain, &unique] {
+    for (lhs, rhs) in &pair_li {
+      let row_a = Row::new()
+        .with_field(ColId::new(1), OwnedDatum::Int8(1))
+        .with_field(ColId::new(2), lhs.clone());
+      let row_b = Row::new()
+        .with_field(ColId::new(1), OwnedDatum::Int8(1))
+        .with_field(ColId::new(2), rhs.clone());
+      assert!(
+        !spec.is_untouched(&row_a, &row_b),
+        "lhs={lhs:?} rhs={rhs:?}"
+      );
+      assert!(
+        !spec.is_untouched(&row_b, &row_a),
+        "rhs={rhs:?} lhs={lhs:?}"
+      );
+      assert!(spec.is_untouched(&row_a, &row_a), "same lhs={lhs:?}");
+      assert!(spec.is_untouched(&row_b, &row_b), "same rhs={rhs:?}");
+    }
+
+    // Identical NaN bit patterns are considered untouched.
+    let nan_val = OwnedDatum::Float8(f64::from_bits(0x7ff8_0000_0000_0001));
+    let nan_row = Row::new()
+      .with_field(ColId::new(1), OwnedDatum::Int8(1))
+      .with_field(ColId::new(2), nan_val);
+    assert!(spec.is_untouched(&nan_row, &nan_row));
+
+    // Unreferenced column change stays untouched.
+    let base = Row::new()
+      .with_field(ColId::new(1), OwnedDatum::Int8(1))
+      .with_field(ColId::new(2), OwnedDatum::Numeric(num_one_dp.clone()))
+      .with_field(ColId::new(3), OwnedDatum::Int8(10));
+    let other_changed = Row::new()
+      .with_field(ColId::new(1), OwnedDatum::Int8(1))
+      .with_field(ColId::new(2), OwnedDatum::Numeric(num_one_dp.clone()))
+      .with_field(ColId::new(3), OwnedDatum::Int8(20));
+    assert!(spec.is_untouched(&base, &other_changed));
+
+    // Missing vs present column and distinct variants are never untouched.
+    let missing = Row::new().with_field(ColId::new(1), OwnedDatum::Int8(1));
+    assert!(!spec.is_untouched(&missing, &base));
+    let diff_variant = Row::new()
+      .with_field(ColId::new(1), OwnedDatum::Int8(1))
+      .with_field(ColId::new(2), OwnedDatum::Jsonb(jb_int.clone()));
+    assert!(!spec.is_untouched(&base, &diff_variant));
+  }
+  assert!(
+    plain.is_untouched(
+      &Row::new()
+        .with_field(ColId::new(1), OwnedDatum::Int8(1))
+        .with_field(ColId::new(2), OwnedDatum::Array(arr_pos.clone())),
+      &Row::new()
+        .with_field(ColId::new(1), OwnedDatum::Int8(1))
+        .with_field(ColId::new(2), OwnedDatum::Array(arr_pos)),
+    )
+  );
   Ok(())
 }

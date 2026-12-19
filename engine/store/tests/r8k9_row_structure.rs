@@ -8,8 +8,8 @@ use anydb_base::{
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_store::{
   RowDecodeCtx, decode_row, decode_row_projected, encode_row, encode_row_xmin, parse_prepared_row,
-  row_xmin,
 };
+use anydb_tuple::RowV2;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -59,7 +59,6 @@ fn row_a() -> Vec<(ColId, OwnedDatum)> {
 fn decode_ctx(meta: &TableMeta) -> RowDecodeCtx<'_> {
   RowDecodeCtx {
     meta,
-    col_type_by_id: &[],
     col_slot_by_id: &[],
   }
 }
@@ -102,13 +101,13 @@ fn r8k9_big_checked_xmin_row_rejects_swapped_ids() -> TestResult {
   let projection = [ColId::new(1), ColId::new(300)];
   let ctx = decode_ctx(&meta);
   assert_eq!(decode_row(&raw, &projection, &meta)?, value_li);
-  assert_eq!(row_xmin(&raw)?, Some(0x1234_5678));
+  assert_eq!(RowV2::parse(&raw)?.extra(), 0x1234_5678);
 
   let mut corrupt = raw;
   swap_ids(&mut corrupt, 6, 10, 4);
   assert!(decode_row(&corrupt, &projection, &meta).is_err());
   assert!(decode_row_projected(&corrupt, &projection, ctx).is_err());
-  assert!(row_xmin(&corrupt).is_err());
+  assert!(RowV2::parse(&corrupt).is_err());
   Ok(())
 }
 
@@ -156,7 +155,7 @@ fn r8k9_point_projection_and_backfill_agree_on_valid_rows() -> TestResult {
       .collect::<Vec<_>>()
   );
   let prepared = parse_prepared_row(&raw, ctx)?;
-  assert_eq!(prepared.xmin(), Some(99));
+  assert_eq!(prepared.xmin(), 99);
   assert_eq!(
     prepared.decode_col(ColId::new(2))?,
     OwnedDatum::Text("".into())

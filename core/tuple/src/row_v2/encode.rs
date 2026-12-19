@@ -1,15 +1,13 @@
-//! Row v2 encoder with optional CRC32 trailer.
+//! Row v2 encoder with whole-frame CRC32 trailer.
 
 use core::cmp::Ordering;
 
-use anydb_base::Crc32;
 use smallvec::SmallVec;
 use zerocopy::IntoBytes;
 
 use super::{
-  COL_INLINE_CNT, ChecksumSink, ColumnPair, FLAG_BIG, FLAG_CHECKSUM, ID_MAX, ID_MIN, ROW_VERSION,
-  RowChecksumSpec, RowColumn, RowV2ChecksumTrailer, RowV2ChecksumTrailerExtra, RowV2Header,
-  SMALL_ID_MAX,
+  CHECKSUM_TRAILER_LEN, COL_INLINE_CNT, ColumnPair, FLAG_BIG, FLAG_CHECKSUM, ID_MAX, ID_MIN,
+  ROW_VERSION, RowColumn, RowV2Header, SMALL_ID_MAX, checksum::write_checksum_trailer,
 };
 use crate::{
   error::{Error, Result},
@@ -18,9 +16,9 @@ use crate::{
 
 /// One field of a row whose value bytes are already concatenated in a payload.
 ///
-/// [`encode_row_layout`] writes the v2 header, identifier and offset lists in
-/// front of the caller-owned payload, so a hot write path can encode every
-/// value once straight into its final buffer.
+/// [`encode_row_layout`] and [`encode_row_layout_xmin`] write the v2 header,
+/// identifier and offset lists in front of the caller-owned payload, so a hot
+/// write path can encode every value once straight into its final buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RowFieldLen {
   /// Column identifier, at least one.
@@ -37,13 +35,33 @@ impl RowFieldLen {
   }
 }
 
-/// Prepends the v2 layout to an already encoded value payload.
+/// Prepends the plain tail-less v2 layout to an already encoded value payload.
+///
+/// Reserved for canonical temporary comparisons; persistent rows must use
+/// [`encode_row_layout_xmin`].
+pub fn encode_row_layout(field_li: &[RowFieldLen], payload: &mut Vec<u8>) -> Result<()> {
+  encode_layout_inner(field_li, payload, None)
+}
+
+/// Prepends the v2 layout and appends the authenticated nine-byte trailer.
 ///
 /// `field_li` must list the columns in ascending identifier order, and
 /// `payload` must hold exactly the concatenated values of the non-null fields
-/// in that same order. The payload is shifted in place behind the header, so
-/// the hot write path allocates one buffer and copies every value once.
-pub fn encode_row_layout(field_li: &[RowFieldLen], payload: &mut Vec<u8>) -> Result<()> {
+/// in that same order.
+pub fn encode_row_layout_xmin(
+  field_li: &[RowFieldLen],
+  payload: &mut Vec<u8>,
+  xmin: u32,
+) -> Result<()> {
+  encode_layout_inner(field_li, payload, Some(xmin))
+}
+
+/// Shared single-buffer layout builder with an optional persistent trailer.
+fn encode_layout_inner(
+  field_li: &[RowFieldLen],
+  payload: &mut Vec<u8>,
+  xmin: Option<u32>,
+) -> Result<()> {
   let mut payload_len = 0_usize;
   let mut max_id = 0_i64;
   let mut non_null_cnt = 0_usize;
@@ -83,13 +101,28 @@ pub fn encode_row_layout(field_li: &[RowFieldLen], payload: &mut Vec<u8>) -> Res
   let id_w = if big { 4 } else { 1 };
   let off_w = if big { 4 } else { 2 };
   let header_len = 6 + (non_null_cnt + null_cnt) * id_w + non_null_cnt * off_w;
-  payload.resize(header_len + payload_len, 0);
-  payload.copy_within(0..payload_len, header_len);
+  let trailer_len = if xmin.is_some() {
+    CHECKSUM_TRAILER_LEN
+  } else {
+    0
+  };
+  let trailer_pos = header_len + payload_len;
+  payload.resize(trailer_pos + trailer_len, 0);
+  if payload_len > 0 {
+    payload.copy_within(0..payload_len, header_len);
+  }
 
   let mut head: SmallVec<[u8; 64]> = SmallVec::with_capacity(header_len);
+  let mut flag = 0_u8;
+  if big {
+    flag |= FLAG_BIG;
+  }
+  if xmin.is_some() {
+    flag |= FLAG_CHECKSUM;
+  }
   let header = RowV2Header {
     version: ROW_VERSION,
-    flag: if big { FLAG_BIG } else { 0 },
+    flag,
     non_null_cnt: (non_null_cnt as u16).into(),
     null_cnt: (null_cnt as u16).into(),
   };
@@ -101,54 +134,28 @@ pub fn encode_row_layout(field_li: &[RowFieldLen], payload: &mut Vec<u8>) -> Res
     push_id(&mut head, big, field.id);
   }
   let mut offset = 0_usize;
-  for field in field_li.iter().filter(|field| field.len.is_some()) {
-    offset += field.len.unwrap_or(0);
-    push_offset(&mut head, big, offset);
+  for field in field_li {
+    if let Some(len) = field.len {
+      offset += len;
+      push_offset(&mut head, big, offset);
+    }
   }
   payload[..header_len].copy_from_slice(&head);
+  if let Some(xmin) = xmin {
+    write_checksum_trailer(payload, trailer_pos, xmin)?;
+  }
   Ok(())
 }
 
-/// Encodes a row with a streaming CRC32 callback that avoids intermediate `Vec` buffers.
-pub fn encode_row_with_checksum_stream<F>(
-  col_li: &[RowColumn<'_>],
-  spec: RowChecksumSpec,
-  canonical: F,
-) -> Result<Vec<u8>>
-where
-  F: FnMut(i64, &[u8], &mut ChecksumSink<'_>) -> Result<()>,
-{
+/// Encodes a persistent row v2 frame with whole-frame CRC32 and `xmin`.
+pub fn encode_row_with_xmin(col_li: &[RowColumn<'_>], xmin: u32) -> Result<Vec<u8>> {
   let mut out = Vec::new();
-  encode_row_with_checksum_into(col_li, spec, &mut out, canonical)?;
+  encode_row_into(col_li, xmin, &mut out)?;
   Ok(out)
 }
 
-/// Encodes a row with a streaming CRC32 callback into a reusable buffer.
-pub(crate) fn encode_row_with_checksum_into<F>(
-  col_li: &[RowColumn<'_>],
-  spec: RowChecksumSpec,
-  out: &mut Vec<u8>,
-  canonical: F,
-) -> Result<()>
-where
-  F: FnMut(i64, &[u8], &mut ChecksumSink<'_>) -> Result<()>,
-{
-  if spec.version > 0b111 {
-    return Err(Error::ChecksumHeader(spec.version));
-  }
-  encode_row_inner(col_li, Some(spec), out, canonical)
-}
-
-/// Shared encoder; the canonicalizer is only invoked when a checksum is set.
-fn encode_row_inner<F>(
-  col_li: &[RowColumn<'_>],
-  checksum: Option<RowChecksumSpec>,
-  out: &mut Vec<u8>,
-  mut canonical: F,
-) -> Result<()>
-where
-  F: FnMut(i64, &[u8], &mut ChecksumSink<'_>) -> Result<()>,
-{
+/// Encodes a persistent row v2 frame into a reusable buffer.
+fn encode_row_into(col_li: &[RowColumn<'_>], xmin: u32, out: &mut Vec<u8>) -> Result<()> {
   let mut non_null: SmallVec<[ColumnPair<'_>; COL_INLINE_CNT]> =
     SmallVec::with_capacity(col_li.len());
   let mut null_id: SmallVec<[i64; COL_INLINE_CNT]> = SmallVec::new();
@@ -224,25 +231,14 @@ where
   let big = payload_len > u16::MAX as usize || max_id > SMALL_ID_MAX;
   let id_w = if big { 4 } else { 1 };
   let off_w = if big { 4 } else { 2 };
-  let trailer_len = match checksum {
-    None => 0,
-    Some(spec) if spec.extra.is_some() => 9,
-    Some(_) => 5,
-  };
-  let capacity = 6
-    + (non_null.len() + null_id.len()) * id_w
-    + non_null.len() * off_w
-    + payload_len
-    + trailer_len;
+  let header_len = 6 + (non_null.len() + null_id.len()) * id_w + non_null.len() * off_w;
+  let trailer_pos = header_len + payload_len;
   out.clear();
-  out.reserve(capacity);
+  out.reserve(trailer_pos + CHECKSUM_TRAILER_LEN);
 
-  let mut flag = 0_u8;
+  let mut flag = FLAG_CHECKSUM;
   if big {
     flag |= FLAG_BIG;
-  }
-  if checksum.is_some() {
-    flag |= FLAG_CHECKSUM;
   }
   let header = RowV2Header {
     version: ROW_VERSION,
@@ -267,37 +263,8 @@ where
   for (_, value) in &non_null {
     out.extend_from_slice(value);
   }
-
-  if let Some(spec) = checksum {
-    let mut hasher = Crc32::new();
-    let mut sink = ChecksumSink(&mut hasher);
-    for (id, value) in &non_null {
-      canonical(*id, value, &mut sink)?;
-    }
-    let mut header = spec.version & 0b111;
-    if spec.extra.is_some() {
-      header |= 0b1000;
-    }
-    let crc = hasher.finalize();
-    match spec.extra {
-      Some(extra) => {
-        let trailer = RowV2ChecksumTrailerExtra {
-          header,
-          crc: crc.into(),
-          extra: extra.into(),
-        };
-        out.extend_from_slice(trailer.as_bytes());
-      }
-      None => {
-        let trailer = RowV2ChecksumTrailer {
-          header,
-          crc: crc.into(),
-        };
-        out.extend_from_slice(trailer.as_bytes());
-      }
-    }
-  }
-  Ok(())
+  out.resize(trailer_pos + CHECKSUM_TRAILER_LEN, 0);
+  write_checksum_trailer(out, trailer_pos, xmin)
 }
 
 /// Whether two individually sorted identifier lists may intersect.

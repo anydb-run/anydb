@@ -26,7 +26,6 @@ pub use cache::{
   CoprCache, CoprCacheCfg, CoprCachePageRange, CoprCacheProbe, CoprCacheStat, CoprCacheValue,
   DEFAULT_COPR_CACHE_CAPACITY_BYTE, DEFAULT_COPR_CACHE_MAX_RANGE_CNT,
   DEFAULT_COPR_CACHE_MAX_RESULT_BYTE, DEFAULT_COPR_CACHE_MIN_PROCESS_MS, copr_cache_key,
-  default_copr_cache_cfg, set_default_copr_cache_cfg,
 };
 pub use client::CoprClient;
 pub use dag::{AnalyzeRun, CoprOpt, CoprRun, DagPlan, ExecNode, PagingRamp};

@@ -21,19 +21,16 @@ use core::{
 use anydb_base::{ColId, OwnedDatum, SqlArray, SqlDecimal, SqlType};
 use anydb_catalog::ColumnMeta;
 use anydb_tuple::{
-  Error as AnyDbTupleError, RowChecksumSpec, RowColumn, RowFieldLen, RowV2, TupleBuf,
-  VectorFloat32, VectorFloat32Ref, decode_comparable_f64, decode_v2_i64, decode_v2_u64,
-  encode_decimal_value, encode_row_layout, encode_row_with_checksum_stream, encode_v2_i64,
+  RowFieldLen, TupleBuf, VectorFloat32, VectorFloat32Ref, decode_comparable_f64, decode_v2_i64,
+  decode_v2_u64, encode_decimal_value, encode_row_layout, encode_row_layout_xmin, encode_v2_i64,
   encode_v2_u64, encode_value_f64,
 };
 pub use decode::{
-  DecodedRowXmin, DecodedValueXmin, PreparedRow, RowDecodeCtx, decode_row, decode_row_projected,
-  decode_row_projected_with_xmin, decode_row_sparse, decode_row_with_lookup, decode_row_with_xmin,
-  parse_prepared_row,
+  DecodedRowXmin, DecodedValueXmin, PreparedRow, RowDecodeCtx, decode_canonical_row, decode_row,
+  decode_row_projected, decode_row_projected_with_xmin, decode_row_sparse, decode_row_with_lookup,
+  decode_row_with_xmin, parse_prepared_row,
 };
-use decode::{
-  bytea_datum, int_datum, push_checksum_stream_v2, uint_datum, unpack_date, unpack_timestamp,
-};
+use decode::{bytea_datum, int_datum, uint_datum, unpack_date, unpack_timestamp};
 use hipstr::LocalHipByt;
 use smallvec::SmallVec;
 
@@ -276,11 +273,8 @@ fn stack_text<'a>(buf: &'a mut [u8], value: &impl fmt::Display) -> StdResult<&'a
 /// Inline column metadata stack capacity for single-buffer row encoding.
 const ENCODE_STACK_CAP: usize = 32;
 
-/// Payload span of one non-null encoded column.
-type EncodeSpan = (i64, usize, usize);
-
-/// Encodes one row in Row Format v2 without a checksum trailer.
-fn encode_row_into_plain(value_li: &[(ColId, OwnedDatum)]) -> Result<Vec<u8>> {
+/// Encodes one row into a single buffer, appending the nine-byte trailer when `xmin` is `Some`.
+fn encode_row_into(value_li: &[(ColId, OwnedDatum)], xmin: Option<u32>) -> Result<Vec<u8>> {
   let mut sorted: SmallVec<[(u32, &OwnedDatum); ENCODE_STACK_CAP]> =
     SmallVec::with_capacity(value_li.len());
   sorted.extend(value_li.iter().map(|(col_id, value)| (col_id.get(), value)));
@@ -300,88 +294,32 @@ fn encode_row_into_plain(value_li: &[(ColId, OwnedDatum)]) -> Result<Vec<u8>> {
     encode_v2_col(value, &mut out)?;
     field_li.push(RowFieldLen::new(id, Some(out.len() - start)));
   }
-  encode_row_layout(&field_li, &mut out)?;
+  match xmin {
+    Some(xmin) => encode_row_layout_xmin(&field_li, &mut out, xmin)?,
+    None => encode_row_layout(&field_li, &mut out)?,
+  }
   Ok(out)
 }
 
-/// Encodes one row in Row Format v2 without a checksum trailer.
-///
-/// This is the standard TiKV row layout written by every DML path: a narrow
-/// row stays inside the 255-byte `write` CF inline value, and no per-row
-/// metadata is charged. Column identifiers are variable width inside the
-/// tuple codec, so a column above `255` selects the big-row layout
-/// automatically. Values are encoded once into their final buffer.
+/// Encodes one persistent row with `xmin = 0` and the whole-frame CRC32 trailer.
 pub fn encode_row(value_li: &[(ColId, OwnedDatum)]) -> Result<Vec<u8>> {
-  encode_row_into_plain(value_li)
+  encode_row_xmin(value_li, 0)
 }
 
-/// Encodes one row with a five-byte CRC32 trailer.
+/// Encodes one persistent row with the writing transaction id and whole-frame CRC32 trailer.
 ///
-/// This form matches TiKV's plain checksummed row and is reserved for callers
-/// that do not need the writing transaction id; DML writes use
-/// [`encode_row_xmin`], which extends the same trailer with `xmin`.
-pub fn encode_row_checked(value_li: &[(ColId, OwnedDatum)]) -> Result<Vec<u8>> {
-  encode_row_meta(value_li, RowChecksumSpec::new(0, None))
-}
-
-/// Encodes one row with the writing transaction id in the extra metadata word.
-///
-/// The nine-byte TiKV Row v2 trailer carries the real CRC32 over the canonical
-/// column stream followed by the `xmin` word in the extended trailer word.
+/// The frame always sets `FLAG_CHECKSUM` and ends with the fixed nine-byte
+/// trailer `header(0x0a) | crc32_le(4) | xmin_le(4)`.
 pub fn encode_row_xmin(value_li: &[(ColId, OwnedDatum)], xmin: u32) -> Result<Vec<u8>> {
-  encode_row_meta(value_li, RowChecksumSpec::new(0, Some(xmin)))
+  encode_row_into(value_li, Some(xmin))
 }
 
-/// Decodes the writing transaction id stored beside a row's CRC32 trailer.
-pub fn row_xmin(raw: &[u8]) -> Result<Option<u32>> {
-  Ok(RowV2::parse(raw)?.extra())
-}
-
-fn encode_row_meta(value_li: &[(ColId, OwnedDatum)], spec: RowChecksumSpec) -> Result<Vec<u8>> {
-  let mut payload_buf = Vec::with_capacity(value_li.len().saturating_mul(16));
-  let mut span_li: SmallVec<[EncodeSpan; ENCODE_STACK_CAP]> =
-    SmallVec::with_capacity(value_li.len());
-  let mut type_li: SmallVec<[(i64, SqlType); ENCODE_STACK_CAP]> =
-    SmallVec::with_capacity(value_li.len());
-  for (col_id, value) in value_li {
-    let id = i64::from(col_id.get());
-    if matches!(value, OwnedDatum::Null) {
-      span_li.push((id, usize::MAX, 0));
-      continue;
-    }
-    let start = payload_buf.len();
-    encode_v2_col(value, &mut payload_buf)?;
-    let end = payload_buf.len();
-    let ty = value
-      .as_datum()
-      .sql_type()
-      .ok_or(Error::CorruptRow("datum without a SQL type"))?;
-    span_li.push((id, start, end));
-    type_li.push((id, ty));
-  }
-  let mut col_li: SmallVec<[RowColumn<'_>; ENCODE_STACK_CAP]> =
-    SmallVec::with_capacity(span_li.len());
-  for &(id, start, end) in &span_li {
-    let slice = if start == usize::MAX {
-      None
-    } else {
-      Some(&payload_buf[start..end])
-    };
-    col_li.push(RowColumn::new(id, slice));
-  }
-  if !type_li.is_sorted_by_key(|(id, _)| *id) {
-    type_li.sort_unstable_by_key(|(id, _)| *id);
-  }
-  Ok(encode_row_with_checksum_stream(
-    &col_li,
-    spec,
-    |id, raw, sink| {
-      let index = type_li
-        .binary_search_by_key(&id, |(column_id, _)| *column_id)
-        .map_err(|_| AnyDbTupleError::InvalidColumnId(id))?;
-      push_checksum_stream_v2(raw, type_li[index].1, sink)
-    },
-  )?)
+/// Encodes one plain tail-less row for canonical temporary comparisons.
+///
+/// Never write the output of this function to persistent storage; pair it
+/// strictly with [`decode_canonical_row`].
+pub fn encode_canonical_row(value_li: &[(ColId, OwnedDatum)]) -> Result<Vec<u8>> {
+  encode_row_into(value_li, None)
 }
 
 /// Materializes a column default, or `NULL` when none is configured.

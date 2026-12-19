@@ -1,15 +1,12 @@
 //! Row v2 decoding, checksum verification and column-default resolution.
 
-use core::{result::Result as StdResult, str::from_utf8};
+use core::str::from_utf8;
 
 use anydb_base::{
   ColId, JsonbDoc, OwnedDatum, SqlArray, SqlInterval, SqlType, apply_numeric_scale,
 };
 use anydb_catalog::{ColumnMeta, TableMeta};
-use anydb_tuple::{
-  ChecksumSink, Error as AnyDbTupleError, RowCell, RowV2, decode_comparable_f64, decode_decimal,
-  decode_v2_i64, decode_v2_u64,
-};
+use anydb_tuple::{RowCell, RowV2, decode_decimal};
 use hipstr::{LocalHipByt, LocalHipStr};
 use ipnet::IpNet;
 use jiff::Timestamp;
@@ -181,8 +178,6 @@ fn declared_numeric_scale(datum: OwnedDatum, column: &ColumnMeta) -> OwnedDatum 
 pub struct RowDecodeCtx<'a> {
   /// Table descriptor owning the row.
   pub meta: &'a TableMeta,
-  /// Dense column type table indexed by column id.
-  pub col_type_by_id: &'a [SqlType],
   /// Catalog slot of every column id, or `None` when the id is absent.
   pub col_slot_by_id: &'a [Option<usize>],
 }
@@ -196,10 +191,29 @@ pub struct PreparedRow<'a> {
 }
 
 impl<'a> PreparedRow<'a> {
-  /// Writing transaction id stored beside the row trailer, if any.
+  /// Writing transaction id stored in the persistent row trailer.
   #[inline]
-  pub fn xmin(&self) -> Option<u32> {
+  pub const fn xmin(&self) -> u32 {
     self.row.extra()
+  }
+
+  /// Whether `col_id` is physically stored in this row as a value or SQL `NULL`.
+  #[inline]
+  pub fn has_col(&self, col_id: ColId) -> Result<bool> {
+    let id = i64::from(col_id.get());
+    Ok(self.row.get(id)?.is_some() || self.row.is_null(id))
+  }
+
+  /// Whether `col_id` is physically stored in this row as a non-null value.
+  #[inline]
+  pub fn has_non_null(&self, col_id: ColId) -> Result<bool> {
+    Ok(self.row.get(i64::from(col_id.get()))?.is_some())
+  }
+
+  /// Decodes `projection` into `(ColId, OwnedDatum)` pairs in projection order.
+  pub fn decode_row_li(&self, projection: &[ColId]) -> Result<Vec<(ColId, OwnedDatum)>> {
+    let value_li = decode_projection(self, projection)?;
+    Ok(projection.iter().copied().zip(value_li).collect())
   }
 
   /// Decodes a single column from the parsed row, falling back to NULL or catalog default.
@@ -276,16 +290,12 @@ impl<'a> PreparedRow<'a> {
   }
 }
 
-/// Parses a stored row and verifies its CRC32 checksum when present.
+/// Parses a persistent row and verifies its structure and whole-frame CRC32.
 ///
 /// Verification is part of the first parse, so every later projection or
 /// maintenance pass reuses a row that has already been authenticated.
 pub fn parse_prepared_row<'a>(raw: &'a [u8], ctx: RowDecodeCtx<'a>) -> Result<PreparedRow<'a>> {
   let row = RowV2::parse(raw)?;
-  row.verify_checksum_stream(|id, value, sink| {
-    let pg_type = checksum_col_type(ctx.meta, ctx.col_type_by_id, id)?;
-    push_checksum_stream_v2(value, pg_type, sink)
-  })?;
   Ok(PreparedRow {
     row,
     meta: ctx.meta,
@@ -293,12 +303,8 @@ pub fn parse_prepared_row<'a>(raw: &'a [u8], ctx: RowDecodeCtx<'a>) -> Result<Pr
   })
 }
 
-/// Decodes a row, verifying its checksum and filling absent columns from
-/// their catalog default.
-///
-/// The checksum is recomputed from the raw v2 payload slices, so a partial
-/// projection never decodes or copies a column the caller did not ask for.
-/// Only the requested columns reach [`decode_v2_col`].
+/// Decodes a persistent row, verifying its whole-frame CRC32 and filling absent
+/// columns from their catalog default.
 pub fn decode_row(
   raw: &[u8],
   projection: &[ColId],
@@ -306,10 +312,26 @@ pub fn decode_row(
 ) -> Result<Vec<(ColId, OwnedDatum)>> {
   let ctx = RowDecodeCtx {
     meta,
-    col_type_by_id: &[],
     col_slot_by_id: &[],
   };
   decode_row_with_lookup(raw, projection, ctx)
+}
+
+/// Decodes a plain tail-less canonical row produced by `encode_canonical_row`.
+///
+/// Strictly rejects persistent checksummed frames; never use on persistent
+/// storage reads.
+pub fn decode_canonical_row(
+  raw: &[u8],
+  projection: &[ColId],
+  meta: &TableMeta,
+) -> Result<Vec<(ColId, OwnedDatum)>> {
+  let prepared = PreparedRow {
+    row: RowV2::parse_plain(raw)?,
+    meta,
+    col_slot_by_id: &[],
+  };
+  prepared.decode_row_li(projection)
 }
 
 /// Decodes selected columns with the table catalog lookup tables.
@@ -319,15 +341,14 @@ pub fn decode_row_with_lookup(
   ctx: RowDecodeCtx<'_>,
 ) -> Result<Vec<(ColId, OwnedDatum)>> {
   let prepared = parse_prepared_row(raw, ctx)?;
-  let value_li = decode_projection(&prepared, projection)?;
-  Ok(projection.iter().copied().zip(value_li).collect())
+  prepared.decode_row_li(projection)
 }
 
 /// Decoded `(column, value)` pairs plus the row's writing transaction id.
-pub type DecodedRowXmin = (Vec<(ColId, OwnedDatum)>, Option<u32>);
+pub type DecodedRowXmin = (Vec<(ColId, OwnedDatum)>, u32);
 
 /// Decoded dense values plus the row's writing transaction id.
-pub type DecodedValueXmin = (Vec<OwnedDatum>, Option<u32>);
+pub type DecodedValueXmin = (Vec<OwnedDatum>, u32);
 
 /// Decodes selected columns together with the row's writing transaction id.
 pub fn decode_row_with_xmin(
@@ -336,11 +357,8 @@ pub fn decode_row_with_xmin(
   ctx: RowDecodeCtx<'_>,
 ) -> Result<DecodedRowXmin> {
   let prepared = parse_prepared_row(raw, ctx)?;
-  let value_li = decode_projection(&prepared, projection)?;
-  Ok((
-    projection.iter().copied().zip(value_li).collect(),
-    prepared.xmin(),
-  ))
+  let row_li = prepared.decode_row_li(projection)?;
+  Ok((row_li, prepared.xmin()))
 }
 
 /// Decodes `projection` directly into dense values together with the row's
@@ -399,116 +417,4 @@ fn column_of(meta: &TableMeta, col_id: ColId) -> Result<&ColumnMeta> {
     .binary_search_by_key(&key, |column| column.col_id.get())
     .map(|index| &meta.column_li[index])
     .map_err(|_| Error::MissingColumn(col_id))
-}
-
-#[inline]
-fn checksum_col_type(
-  meta: &TableMeta,
-  col_type_by_id: &[SqlType],
-  id: i64,
-) -> StdResult<SqlType, AnyDbTupleError> {
-  if id >= 0 {
-    let idx = id as usize;
-    if let Some(&ty) = col_type_by_id.get(idx)
-      && ty != SqlType::Unknown
-    {
-      return Ok(ty);
-    }
-  }
-  checksum_column(meta, id).map(|col| col.pg_type)
-}
-
-/// Streams TiKV's canonical checksum bytes straight into `sink` without heap allocation.
-pub(super) fn push_checksum_stream_v2(
-  raw: &[u8],
-  pg_type: SqlType,
-  sink: &mut ChecksumSink<'_>,
-) -> StdResult<(), AnyDbTupleError> {
-  if pg_type.is_array() {
-    return push_variable(raw, sink);
-  }
-  match pg_type {
-    SqlType::Bool
-    | SqlType::Int1
-    | SqlType::Int2
-    | SqlType::Int4
-    | SqlType::Int8
-    | SqlType::Year => {
-      let value = decode_v2_i64(raw).map_err(|_| AnyDbTupleError::InvalidLength {
-        kind: "signed v2 integer",
-        actual: raw.len(),
-      })?;
-      sink.update(&(value as u64).to_le_bytes());
-    }
-    SqlType::Uint1
-    | SqlType::Uint2
-    | SqlType::Uint4
-    | SqlType::Uint8
-    | SqlType::Oid
-    | SqlType::Set64
-    | SqlType::Xid
-    | SqlType::Cid => {
-      let value = decode_v2_u64(raw).map_err(|_| AnyDbTupleError::InvalidLength {
-        kind: "unsigned v2 integer",
-        actual: raw.len(),
-      })?;
-      sink.update(&value.to_le_bytes());
-    }
-    SqlType::Float4 | SqlType::Float8 | SqlType::BinaryFloat | SqlType::BinaryDouble => {
-      let chunk: [u8; 8] = raw.try_into().map_err(|_| AnyDbTupleError::InvalidLength {
-        kind: "float v2 payload",
-        actual: raw.len(),
-      })?;
-      let value = decode_comparable_f64(u64::from_be_bytes(chunk));
-      let bit = if value.is_finite() {
-        value.to_bits()
-      } else {
-        0
-      };
-      sink.update(&bit.to_le_bytes());
-    }
-    // Temporal values enter the checksum stream as their canonical 64-bit
-    // little-endian integer (days for `date`, microseconds otherwise), so the
-    // CRC is independent of the variable Row v2 storage width.
-    SqlType::Date => {
-      let wire = decode_v2_i64(raw).map_err(|_| AnyDbTupleError::InvalidLength {
-        kind: "date v2 payload",
-        actual: raw.len(),
-      })?;
-      sink.update(&wire.to_le_bytes());
-    }
-    SqlType::Timestamp | SqlType::TimestampTz | SqlType::Time => {
-      let micro = decode_v2_i64(raw).map_err(|_| AnyDbTupleError::InvalidLength {
-        kind: "temporal v2 payload",
-        actual: raw.len(),
-      })?;
-      sink.update(&micro.to_le_bytes());
-    }
-    _ => push_variable(raw, sink)?,
-  }
-  Ok(())
-}
-
-/// Streams the length-prefixed canonical form of one variable-length value.
-fn push_variable(raw: &[u8], sink: &mut ChecksumSink<'_>) -> StdResult<(), AnyDbTupleError> {
-  let len = u32::try_from(raw.len()).map_err(|_| AnyDbTupleError::InvalidLength {
-    kind: "column value",
-    actual: raw.len(),
-  })?;
-  sink.update(&len.to_le_bytes());
-  sink.update(raw);
-  Ok(())
-}
-
-/// Looks up the catalog column addressed by one raw row identifier.
-///
-/// `TableMeta::column_li` is stored in ascending `col_id` order, so the
-/// checksum pass does not allocate a lookup table.
-fn checksum_column(meta: &TableMeta, id: i64) -> StdResult<&ColumnMeta, AnyDbTupleError> {
-  let key = u32::try_from(id).map_err(|_| AnyDbTupleError::InvalidColumnId(id))?;
-  meta
-    .column_li
-    .binary_search_by_key(&key, |column| column.col_id.get())
-    .map(|index| &meta.column_li[index])
-    .map_err(|_| AnyDbTupleError::InvalidColumnId(id))
 }

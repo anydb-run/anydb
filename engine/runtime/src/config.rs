@@ -8,7 +8,6 @@ use std::{net::SocketAddr, path::PathBuf};
 
 use anydb_autoid::AutoIdCfg;
 use anydb_base::{KeyspaceId, TimeoutCeiling};
-use anydb_kv::set_default_copr_cache_cfg;
 /// Retry policy shared with the TiKV client and every CDC reconnect loop.
 ///
 /// The runtime does not redefine the backoff fields: `anydb_kv::RetryCfg` is
@@ -308,7 +307,6 @@ impl AnyDbConfig {
         ));
       }
     };
-    set_default_copr_cache_cfg(self.copr_cache);
     Ok(ValidatedConfig {
       inner: self,
       tls,

@@ -51,7 +51,7 @@ fn r8p7_unique_value_first_byte_matrix_is_strict() -> TestResult {
     let strict_covered = covered
       .entry(&r, &handle)?
       .ok_or(Error::CorruptEntry("missing covered entry"))?;
-    assert_eq!(strict_covered.value.first().copied(), Some(0x03));
+    assert_eq!(strict_covered.value.first().copied(), Some(0x04));
     assert!(covered.value_is_strict_unique(&strict_covered.value)?);
     assert_eq!(
       covered.key_of(&r, &handle)?.as_deref(),
@@ -116,7 +116,7 @@ fn r8p7_composite_common_handle_and_include_layouts() -> TestResult {
   let entry = covered
     .entry(&row, &handle)?
     .ok_or(Error::CorruptEntry("missing covered entry"))?;
-  assert_eq!(entry.value.first().copied(), Some(0x03));
+  assert_eq!(entry.value.first().copied(), Some(0x04));
   assert!(covered.value_is_strict_unique(&entry.value)?);
   assert_eq!(covered.decode(&entry)?.handle, handle);
 
@@ -145,6 +145,7 @@ fn r8p7_persisted_value_layout_is_validated_not_guessed() -> TestResult {
     .entry(&row(b"pk", 1, "x"), &Handle::Int(1))?
     .ok_or(Error::CorruptEntry("missing entry"))?;
   assert!(covered.value_is_strict_unique(&strict.value)?);
+  assert!(covered.value_is_strict_unique(&[0x03, 0x00]).is_err());
   assert!(covered.value_is_strict_unique(&[0x04, 0x00]).is_err());
   let mut truncated = strict.value.clone();
   truncated.truncate(4);

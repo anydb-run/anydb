@@ -23,6 +23,7 @@ use ihash::{HashMap, HashMapExt};
 use prost::Message;
 
 use crate::{
+  copr::CoprCacheCfg,
   error::{KvError, KvResult},
   keyspace::{KeyspaceCodec, resolve_keyspace_layout},
   pd::{PdClient, TsoBatcher, TsoCfg},
@@ -63,6 +64,7 @@ struct TransportInner {
   peer_cursor: Cell<usize>,
   keyspace_map: RefCell<HashMap<KeyspaceSlot, KeyspaceCodec>>,
   store_flight: SingleFlight<u64>,
+  copr_cache_cfg: Cell<CoprCacheCfg>,
 }
 
 /// Single-core shared TiKV cluster transport.
@@ -115,6 +117,7 @@ impl TiKvTransport {
         peer_cursor: Cell::new(0),
         keyspace_map: RefCell::new(HashMap::new()),
         store_flight: SingleFlight::new(),
+        copr_cache_cfg: Cell::new(CoprCacheCfg::DEFAULT),
       }),
     }
   }
@@ -206,6 +209,19 @@ impl TiKvTransport {
   #[inline]
   pub fn tso_cfg(&self) -> TsoCfg {
     self.inner.pd.tso_cfg()
+  }
+
+  /// Client-side coprocessor cache configuration inherited by new clients.
+  #[inline]
+  pub fn copr_cache_cfg(&self) -> CoprCacheCfg {
+    self.inner.copr_cache_cfg.get()
+  }
+
+  /// Sets the client-side coprocessor cache configuration inherited by new clients.
+  #[must_use]
+  pub fn with_copr_cache_cfg(self, cfg: CoprCacheCfg) -> Self {
+    self.inner.copr_cache_cfg.set(cfg);
+    self
   }
 
   /// Cluster identifier reported by PD.

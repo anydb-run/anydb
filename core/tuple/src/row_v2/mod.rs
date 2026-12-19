@@ -1,21 +1,21 @@
 //! TiKV row format v2.
 //!
-//! Header layout:
+//! Persistent frame layout:
 //! `version(0x80) | flag | non_null_cnt(u16_le) | null_cnt(u16_le) |
-//! non_null_id | null_id | offset_li | value | [checksum]`.
+//! non_null_id | null_id | offset_li | value | header(0x0a) | crc32_le(4) |
+//! xmin_le(4)`.
 //!
 //! Small rows store identifiers and offsets as `u8`/`u16_le`; big rows use
-//! `u32_le`. Column identifiers start at one. A checksum trailer is either
-//! `header(1) | crc32_le(4)` or `header(1) | crc32_le(4) | extra_crc32_le(4)`.
+//! `u32_le`. Column identifiers start at one. Persistent frames always set
+//! `FLAG_CHECKSUM` and authenticate every byte outside the four-byte CRC32
+//! field with hardware CRC32. Plain tail-less frames are restricted to
+//! [`RowV2::parse_plain`] and [`encode_row_layout`].
 
 mod checksum;
 mod decode;
 mod encode;
 
-pub use checksum::ChecksumSink;
-pub use encode::{
-  RowFieldLen, encode_row_layout, encode_row_with_checksum_stream,
-};
+pub use encode::{RowFieldLen, encode_row_layout, encode_row_layout_xmin, encode_row_with_xmin};
 use zerocopy::{
   FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned,
   byteorder::little_endian::{U16, U32},
@@ -35,6 +35,14 @@ pub(crate) const FLAG_BIG: u8 = 0x01;
 pub(crate) const FLAG_CHECKSUM: u8 = 0x02;
 /// Every defined flag bit.
 pub(crate) const FLAG_MASK: u8 = FLAG_BIG | FLAG_CHECKSUM;
+/// Trailer header bit indicating the trailing `xmin` word.
+pub(crate) const FLAG_CHECKSUM_EXTRA: u8 = 0x08;
+/// Whole-frame CRC32 trailer version (distinct from TiDB's versions 0 and 1).
+pub(crate) const CHECKSUM_VERSION: u8 = 2;
+/// Fixed trailer header byte: `FLAG_CHECKSUM_EXTRA | CHECKSUM_VERSION`.
+pub(crate) const CHECKSUM_HEADER: u8 = FLAG_CHECKSUM_EXTRA | CHECKSUM_VERSION;
+/// Fixed byte length of the persistent checksum trailer (`header | crc32 | xmin`).
+pub(crate) const CHECKSUM_TRAILER_LEN: usize = 9;
 /// Largest identifier representable by a small row.
 pub(crate) const SMALL_ID_MAX: i64 = u8::MAX as i64;
 /// Smallest legal column identifier.
@@ -54,22 +62,12 @@ pub(crate) struct RowV2Header {
   pub null_cnt: U16,
 }
 
-/// Five-byte checksum trailer.
+/// Fixed nine-byte checksum trailer.
 ///
-/// `header | crc32_le`.
+/// `header(0x0a) | crc32_le | xmin_le`.
 #[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
 #[repr(C)]
 pub(crate) struct RowV2ChecksumTrailer {
-  pub header: u8,
-  pub crc: U32,
-}
-
-/// Nine-byte checksum trailer with the optional metadata word.
-///
-/// `header | crc32_le | extra_le`.
-#[derive(Debug, Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
-#[repr(C)]
-pub(crate) struct RowV2ChecksumTrailerExtra {
   pub header: u8,
   pub crc: U32,
   pub extra: U32,
@@ -103,23 +101,6 @@ pub enum RowCell<'a> {
   Absent,
 }
 
-/// Checksum trailer requested by the encoder.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RowChecksumSpec {
-  /// Three-bit format version.
-  pub version: u8,
-  /// Optional second CRC32 stored in the nine-byte trailer.
-  pub extra: Option<u32>,
-}
-
-impl RowChecksumSpec {
-  /// Builds a checksum request; the encoder rejects versions above seven.
-  #[inline]
-  pub const fn new(version: u8, extra: Option<u32>) -> Self {
-    Self { version, extra }
-  }
-}
-
 /// A parsed row v2 payload.
 #[derive(Debug, Clone, Copy)]
 pub struct RowV2<'a> {
@@ -135,22 +116,14 @@ pub struct RowV2<'a> {
   offset_raw: &'a [u8],
   /// Compact value payload.
   value: &'a [u8],
-  /// CRC32 trailer value, when present.
-  checksum: Option<u32>,
-  /// Extra metadata word carried by the nine-byte trailer.
+  /// Writing transaction id carried by the nine-byte trailer (`0` for plain frames).
   extra: u32,
-  /// Whether the trailer carried the extra metadata word.
-  has_extra: bool,
 }
 
 impl RowV2<'_> {
-  /// Optional metadata stored beside the CRC32, such as the writing `xmin`.
+  /// Writing transaction id stored in the persistent trailer (`0` for plain frames).
   #[inline]
-  pub const fn extra(&self) -> Option<u32> {
-    if self.has_extra {
-      Some(self.extra)
-    } else {
-      None
-    }
+  pub const fn extra(&self) -> u32 {
+    self.extra
   }
 }

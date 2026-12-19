@@ -209,19 +209,18 @@ impl<B: KvClient> MergeExec<B> {
                 )
                 .await?;
               let null_row = vec![OwnedDatum::Null; new_row.len()];
+              let old_sys = ReturningSys {
+                table_oid: source_store.meta().pg_oid,
+                xmin: fresh.xmin,
+                xmax: cur_xid,
+              };
+              let tail = ReturningTail::new(BareSide::Old, Some(old_sys), None);
               push_returning_row(
                 out,
                 self.returning.as_deref(),
                 &fresh_target,
                 &null_row,
-                ReturningTail::new(
-                  BareSide::Old,
-                  ReturningSys {
-                    table_oid: source_store.meta().pg_oid,
-                    xmin: cur_xid,
-                    xmax: cur_xid,
-                  },
-                ),
+                tail,
                 ctx,
               )
               .await?;
@@ -420,19 +419,23 @@ impl<B: KvClient> MergeExec<B> {
         host
           .after_row(DmlEvent::Update, Some(&fresh_target), &new_row, row_view)
           .await?;
+        let old_sys = ReturningSys {
+          table_oid: src_store.meta().pg_oid,
+          xmin: fresh.xmin,
+          xmax: cur_xid,
+        };
+        let new_sys = ReturningSys {
+          table_oid: store.meta().pg_oid,
+          xmin: cur_xid,
+          xmax: cur_xid,
+        };
+        let tail = ReturningTail::new(BareSide::New, Some(old_sys), Some(new_sys));
         push_returning_row(
           out,
           self.returning.as_deref(),
           &fresh_target,
           &new_row,
-          ReturningTail::new(
-            BareSide::New,
-            ReturningSys {
-              table_oid: store.meta().pg_oid,
-              xmin: cur_xid,
-              xmax: cur_xid,
-            },
-          ),
+          tail,
           ctx,
         )
         .await?;
@@ -600,19 +603,18 @@ impl<B: KvClient> MergeExec<B> {
           .after_row(DmlEvent::Delete, Some(&fresh_target), &delete_row, row_view)
           .await?;
         let new_row = vec![OwnedDatum::Null; fresh_target.len()];
+        let old_sys = ReturningSys {
+          table_oid: store.meta().pg_oid,
+          xmin: fresh.xmin,
+          xmax: cur_xid,
+        };
+        let tail = ReturningTail::new(BareSide::Old, Some(old_sys), None);
         push_returning_row(
           out,
           self.returning.as_deref(),
           &fresh_target,
           &new_row,
-          ReturningTail::new(
-            BareSide::Old,
-            ReturningSys {
-              table_oid: store.meta().pg_oid,
-              xmin: cur_xid,
-              xmax: cur_xid,
-            },
-          ),
+          tail,
           ctx,
         )
         .await?;
@@ -774,19 +776,18 @@ impl<B: KvClient> MergeExec<B> {
           .after_row(DmlEvent::Insert, None, &new_row, row_view)
           .await?;
         let old_row = vec![OwnedDatum::Null; new_row.len()];
+        let new_sys = ReturningSys {
+          table_oid: store.meta().pg_oid,
+          xmin: cur_xid,
+          xmax: 0,
+        };
+        let tail = ReturningTail::new(BareSide::New, None, Some(new_sys));
         push_returning_row(
           out,
           self.returning.as_deref(),
           &old_row,
           &new_row,
-          ReturningTail::new(
-            BareSide::New,
-            ReturningSys {
-              table_oid: store.meta().pg_oid,
-              xmin: cur_xid,
-              xmax: 0,
-            },
-          ),
+          tail,
           ctx,
         )
         .await?;

@@ -1,77 +1,77 @@
-//! Row v2 CRC32 trailer.
+//! Whole-frame CRC32 trailer for persistent row v2 frames.
 
 use anydb_base::Crc32;
-use zerocopy::FromBytes;
+use zerocopy::{FromBytes, IntoBytes};
 
-use super::{RowV2, RowV2ChecksumTrailer, RowV2ChecksumTrailerExtra};
+use super::{CHECKSUM_HEADER, CHECKSUM_TRAILER_LEN, RowV2ChecksumTrailer};
 use crate::error::{Error, Result};
 
-/// Streaming CRC32 sink passed to canonicalizers in
-/// [`encode_row_with_checksum_stream`](super::encode_row_with_checksum_stream)
-/// and [`RowV2::verify_checksum_stream`].
-pub struct ChecksumSink<'a>(pub(super) &'a mut Crc32);
-
-impl ChecksumSink<'_> {
-  /// Feeds canonical column bytes straight into the active CRC32 hasher.
-  #[inline]
-  pub fn update(&mut self, raw: &[u8]) {
-    self.0.update(raw);
-  }
+/// Computes IEEE CRC32 over every byte of `frame` outside `frame[crc_pos..crc_pos + 4]`.
+///
+/// Writers and readers share this helper so the authenticated byte spans can
+/// never drift apart.
+#[inline]
+pub(super) fn frame_crc32(frame: &[u8], crc_pos: usize) -> Result<u32> {
+  let (head, rest) = frame
+    .split_at_checked(crc_pos)
+    .ok_or(Error::ChecksumLength(frame.len()))?;
+  let tail = rest
+    .get(4..)
+    .ok_or(Error::ChecksumLength(frame.len()))?;
+  let mut hasher = Crc32::new();
+  hasher.update(head);
+  hasher.update(tail);
+  Ok(hasher.finalize())
 }
 
-impl RowV2<'_> {
-  /// Recomputes the CRC32 trailer by streaming canonical bytes without
-  /// intermediate allocations.
-  ///
-  /// Returns `Ok(())` when the row carries no checksum. `canonical` must append
-  /// the same type-specific bytes the writer used.
-  pub fn verify_checksum_stream<F>(&self, mut canonical: F) -> Result<()>
-  where
-    F: FnMut(i64, &[u8], &mut ChecksumSink<'_>) -> Result<()>,
-  {
-    let Some(stored) = self.checksum else {
-      return Ok(());
-    };
-    let mut hasher = Crc32::new();
-    let mut sink = ChecksumSink(&mut hasher);
-    for index in 0..self.non_null_cnt {
-      canonical(self.id_at(index), self.value_at(index)?, &mut sink)?;
-    }
-    let computed = hasher.finalize();
-    if computed == stored {
-      Ok(())
-    } else {
-      Err(Error::ChecksumMismatch { stored, computed })
-    }
-  }
+/// Writes the fixed nine-byte trailer at `trailer_pos` and populates its CRC32.
+///
+/// The caller must already have sized `frame` to `trailer_pos + CHECKSUM_TRAILER_LEN`
+/// and filled every preceding byte.
+pub(super) fn write_checksum_trailer(
+  frame: &mut [u8],
+  trailer_pos: usize,
+  xmin: u32,
+) -> Result<()> {
+  let frame_len = frame.len();
+  let end = trailer_pos
+    .checked_add(CHECKSUM_TRAILER_LEN)
+    .ok_or(Error::OffsetOverflow)?;
+  let trailer_slot = frame
+    .get_mut(trailer_pos..end)
+    .ok_or(Error::ChecksumLength(frame_len))?;
+  let init = RowV2ChecksumTrailer {
+    header: CHECKSUM_HEADER,
+    crc: 0.into(),
+    extra: xmin.into(),
+  };
+  trailer_slot.copy_from_slice(init.as_bytes());
+  let crc_pos = trailer_pos + 1;
+  let crc = frame_crc32(frame, crc_pos)?;
+  let crc_slot = frame
+    .get_mut(crc_pos..crc_pos + 4)
+    .ok_or(Error::ChecksumLength(frame_len))?;
+  crc_slot.copy_from_slice(&crc.to_le_bytes());
+  Ok(())
 }
 
-/// Parses a five- or nine-byte checksum trailer, returning its CRC32 value and
-/// the optional extra metadata word.
-pub(super) fn parse_checksum(trailer: &[u8]) -> Result<(u32, Option<u32>)> {
-  match trailer.len() {
-    5 => {
-      let parsed = RowV2ChecksumTrailer::ref_from_bytes(trailer)
-        .map_err(|_| Error::ChecksumLength(trailer.len()))?;
-      if parsed.header & !0b1111 != 0 {
-        return Err(Error::ChecksumHeader(parsed.header));
-      }
-      if parsed.header & 0b1000 != 0 {
-        return Err(Error::ChecksumHeader(parsed.header));
-      }
-      Ok((parsed.crc.get(), None))
-    }
-    9 => {
-      let parsed = RowV2ChecksumTrailerExtra::ref_from_bytes(trailer)
-        .map_err(|_| Error::ChecksumLength(trailer.len()))?;
-      if parsed.header & !0b1111 != 0 {
-        return Err(Error::ChecksumHeader(parsed.header));
-      }
-      if parsed.header & 0b1000 == 0 {
-        return Err(Error::ChecksumHeader(parsed.header));
-      }
-      Ok((parsed.crc.get(), Some(parsed.extra.get())))
-    }
-    len => Err(Error::ChecksumLength(len)),
+/// Validates the fixed nine-byte trailer and returns its `xmin` word.
+pub(super) fn verify_checksum_trailer(frame: &[u8], trailer_pos: usize) -> Result<u32> {
+  let trailer = frame
+    .get(trailer_pos..)
+    .ok_or(Error::ChecksumLength(0))?;
+  if trailer.len() != CHECKSUM_TRAILER_LEN {
+    return Err(Error::ChecksumLength(trailer.len()));
   }
+  let parsed = RowV2ChecksumTrailer::ref_from_bytes(trailer)
+    .map_err(|_| Error::ChecksumLength(trailer.len()))?;
+  if parsed.header != CHECKSUM_HEADER {
+    return Err(Error::ChecksumHeader(parsed.header));
+  }
+  let stored = parsed.crc.get();
+  let computed = frame_crc32(frame, trailer_pos + 1)?;
+  if computed != stored {
+    return Err(Error::ChecksumMismatch { stored, computed });
+  }
+  Ok(parsed.extra.get())
 }

@@ -1,8 +1,8 @@
 //! Table rows, Mode A scoping and the SQL transaction router.
 //!
-//! The crate is the last mile between SQL DML and TiKV: it encodes rows in the
-//! checksum-free TiKV Row Format v2 layout (a CRC32 trailer is opt-in), keeps
-//! every Mode A read and write
+//! The crate is the last mile between SQL DML and TiKV: it encodes persistent
+//! rows in the authenticated Row Format v2 layout (fixed nine-byte trailer with
+//! whole-frame CRC32 and `xmin`), keeps every Mode A read and write
 //! inside one `_scope_id`, and drives pessimistic, optimistic and pipelined
 //! transactions through [`SqlTxn`].
 //!
@@ -20,9 +20,9 @@ mod usage;
 
 pub use anydb_kv_proto::kvrpcpb::Assertion;
 pub use datum::{
-  PreparedRow, RowDecodeCtx, decode_row, decode_row_projected, decode_row_sparse,
-  decode_row_with_lookup, encode_row, encode_row_checked, encode_row_xmin, parse_prepared_row,
-  row_xmin,
+  PreparedRow, RowDecodeCtx, decode_canonical_row, decode_row, decode_row_projected,
+  decode_row_sparse, decode_row_with_lookup, encode_canonical_row, encode_row, encode_row_xmin,
+  parse_prepared_row,
 };
 pub use error::{Error, Result, SQLSTATE_READ_ONLY_TXN};
 pub use scope::{

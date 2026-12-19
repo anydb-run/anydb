@@ -10,11 +10,11 @@ use anydb_base::{
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_exec::{
   DataRow, ExecContext, MergeActionSpec, MergeCfg, MergeExec, MergeWhen, PhysExec, Predicate,
-  ScalarExpr, ValuesExec,
+  ReturningSpec, ScalarExpr, ValuesExec,
 };
 use anydb_index::Handle;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_plan::{OFFLINE_DB_ID, OFFLINE_ORG_ID};
+use anydb_plan::{OFFLINE_DB_ID, OFFLINE_ORG_ID, SystemColumn};
 use anydb_sql_dialect::{NoSysView, OracleDialect};
 use anydb_sql_ir::MergeMatch;
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
@@ -167,6 +167,139 @@ fn a_null_post_update_predicate_keeps_the_update() -> TestResult {
     let pred = Predicate::Eq(ScalarExpr::Col(1), ScalarExpr::Const(OwnedDatum::Null));
     let row = run_merge(pred).await?.expect("updated row survives");
     assert_eq!(row, vec![int(1), text("z")]);
+    Ok(())
+  })
+}
+
+fn xid_of(start_ts: u64) -> u32 {
+  u32::try_from(start_ts & u64::from(u32::MAX))
+    .unwrap_or(u32::MAX)
+    .max(1)
+}
+
+#[test]
+fn delete_where_returning_preserves_old_xmin_and_nulls_new_side() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let mut seed_txn = begin(&cluster).await?;
+    let create_xid = xid_of(seed_txn.start_ts());
+    let store = TableStore::new(table_meta(), ColId::new(1))?;
+    store.insert(
+      &mut seed_txn,
+      &Handle::Int(1),
+      &[(ColId::new(1), int(1)), (ColId::new(2), text("a"))],
+    )?;
+    seed_txn.commit().await?;
+
+    let merge_txn = begin(&cluster).await?;
+    let merge_xid = xid_of(merge_txn.start_ts());
+    assert_ne!(create_xid, merge_xid);
+    let txn = Rc::new(Mutex::new(merge_txn));
+    let target = Box::new(PhysExec::Values(ValuesExec::new(
+      vec![SqlType::Int8, SqlType::Text],
+      vec![vec![int(1), text("a")]],
+    )));
+    let source = Box::new(PhysExec::Values(ValuesExec::new(
+      vec![SqlType::Int8, SqlType::Text],
+      vec![vec![int(1), text("z")]],
+    )));
+    let on = Predicate::Eq(ScalarExpr::Col(0), ScalarExpr::Col(2));
+    let delete_where = Predicate::Eq(ScalarExpr::Col(1), ScalarExpr::Const(text("z")));
+    // Bare RETURNING reads old side: user(0,1), old sys(xmin=2, xmax=3).
+    let bare = MergeExec::new(
+      TableStore::new(table_meta(), ColId::new(1))?,
+      Rc::clone(&txn),
+      target,
+      source,
+      on.clone(),
+      MergeCfg {
+        target_projection: vec![ColId::new(1), ColId::new(2)],
+        pk_col_li: vec![ColId::new(1)],
+        where_pred: None,
+        out_ty: vec![SqlType::Uint4, SqlType::Uint4],
+      },
+    )
+    .with_when_li(when_li(delete_where.clone()))
+    .with_returning(ReturningSpec {
+      item_li: vec![ScalarExpr::Col(2), ScalarExpr::Col(3)],
+      old_new: false,
+      returning_into_li: Vec::new(),
+      sys_col_li: vec![SystemColumn::Xmin, SystemColumn::Xmax],
+    });
+    let mut exec = PhysExec::Merge(Box::new(bare));
+    let mut ctx =
+      ExecContext::<OracleDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut bare_row_li = Vec::new();
+    while let Some(chunk) = pull(&mut exec, &mut ctx).await? {
+      bare_row_li.extend(chunk.row_iter());
+    }
+    assert_eq!(
+      bare_row_li,
+      vec![vec![
+        OwnedDatum::Uint4(create_xid),
+        OwnedDatum::Uint4(merge_xid),
+      ]]
+    );
+
+    // Fresh txn for OLD/NEW RETURNING:
+    // old user(0,1), old sys(2,3), new user(4,5), new sys(6,7).
+    let old_new_txn = begin(&cluster).await?;
+    let on_xid = xid_of(old_new_txn.start_ts());
+    assert_ne!(create_xid, on_xid);
+    let txn2 = Rc::new(Mutex::new(old_new_txn));
+    let old_new = MergeExec::new(
+      TableStore::new(table_meta(), ColId::new(1))?,
+      Rc::clone(&txn2),
+      Box::new(PhysExec::Values(ValuesExec::new(
+        vec![SqlType::Int8, SqlType::Text],
+        vec![vec![int(1), text("a")]],
+      ))),
+      Box::new(PhysExec::Values(ValuesExec::new(
+        vec![SqlType::Int8, SqlType::Text],
+        vec![vec![int(1), text("z")]],
+      ))),
+      on,
+      MergeCfg {
+        target_projection: vec![ColId::new(1), ColId::new(2)],
+        pk_col_li: vec![ColId::new(1)],
+        where_pred: None,
+        out_ty: vec![
+          SqlType::Uint4,
+          SqlType::Uint4,
+          SqlType::Uint4,
+          SqlType::Uint4,
+        ],
+      },
+    )
+    .with_when_li(when_li(delete_where))
+    .with_returning(ReturningSpec {
+      item_li: vec![
+        ScalarExpr::Col(2),
+        ScalarExpr::Col(3),
+        ScalarExpr::Col(6),
+        ScalarExpr::Col(7),
+      ],
+      old_new: true,
+      returning_into_li: Vec::new(),
+      sys_col_li: vec![SystemColumn::Xmin, SystemColumn::Xmax],
+    });
+    let mut exec2 = PhysExec::Merge(Box::new(old_new));
+    let mut ctx2 =
+      ExecContext::<OracleDialect, NoSysView, MockTiKvClient>::new_in(TimeoutBudget::empty());
+    let mut on_row_li = Vec::new();
+    while let Some(chunk) = pull(&mut exec2, &mut ctx2).await? {
+      on_row_li.extend(chunk.row_iter());
+    }
+    assert_eq!(
+      on_row_li,
+      vec![vec![
+        OwnedDatum::Uint4(create_xid),
+        OwnedDatum::Uint4(on_xid),
+        OwnedDatum::Null,
+        OwnedDatum::Null,
+      ]]
+    );
     Ok(())
   })
 }

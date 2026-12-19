@@ -39,9 +39,8 @@ pub use copr::{
   CoprCacheStat, CoprCacheValue, CoprClient, CoprOpt, CoprRowRef, CoprRun, CoprStream, CoprValue,
   DEFAULT_COPR_CACHE_CAPACITY_BYTE, DEFAULT_COPR_CACHE_MAX_RANGE_CNT,
   DEFAULT_COPR_CACHE_MAX_RESULT_BYTE, DEFAULT_COPR_CACHE_MIN_PROCESS_MS, DagPlan, ExecNode,
-  PagingRamp, REQ_TYPE_ANALYZE, REQ_TYPE_DAG, copr_cache_key, decode_select,
-  default_copr_cache_cfg, field_tp, field_type, field_type_of_column, numeric_field_type,
-  set_default_copr_cache_cfg, storage_field_type, wider_sql_type,
+  PagingRamp, REQ_TYPE_ANALYZE, REQ_TYPE_DAG, copr_cache_key, decode_select, field_tp, field_type,
+  field_type_of_column, numeric_field_type, storage_field_type, wider_sql_type,
 };
 pub use error::{IncompatibleInfo, KvError, KvResult, LockedKey};
 pub use keyspace::{

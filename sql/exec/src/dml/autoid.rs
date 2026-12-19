@@ -428,6 +428,8 @@ pub(crate) struct FreshRow {
   pub value_li: Vec<(ColId, OwnedDatum)>,
   /// Dense projection-order values.
   pub row: DataRow,
+  /// Writing transaction id recorded in the persistent row trailer.
+  pub xmin: u32,
 }
 
 /// Decodes one payload already fetched under the write lock.
@@ -436,9 +438,16 @@ pub(crate) fn fresh_from_raw(
   raw: Vec<u8>,
   projection: &[ColId],
 ) -> Result<FreshRow> {
-  let value_li = store.decode(&raw, projection).map_err(Error::from)?;
+  let (value_li, xmin) = store
+    .decode_with_xmin(&raw, projection)
+    .map_err(Error::from)?;
   let row = project_row(&value_li, projection);
-  Ok(FreshRow { raw, value_li, row })
+  Ok(FreshRow {
+    raw,
+    value_li,
+    row,
+    xmin,
+  })
 }
 
 /// Reads one row under a write lock, returning the latest committed payload.
@@ -465,7 +474,5 @@ pub(crate) async fn fresh_row<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   let Some(raw) = raw.map_err(Error::from)? else {
     return Ok(None);
   };
-  let value_li = store.decode(&raw, projection).map_err(Error::from)?;
-  let row = project_row(&value_li, projection);
-  Ok(Some(FreshRow { raw, value_li, row }))
+  fresh_from_raw(store, raw, projection).map(Some)
 }

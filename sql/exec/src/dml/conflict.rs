@@ -619,11 +619,19 @@ impl<B: KvClient> InsertExec<B> {
             out,
             existing_row,
             &updated,
-            ReturningSys {
-              table_oid: dest_store.meta().pg_oid,
-              xmin: cur_xid,
-              xmax: cur_xid,
-            },
+            ReturningTail::new(
+              BareSide::New,
+              Some(ReturningSys {
+                table_oid: store.meta().pg_oid,
+                xmin: fresh.xmin,
+                xmax: cur_xid,
+              }),
+              Some(ReturningSys {
+                table_oid: dest_store.meta().pg_oid,
+                xmin: cur_xid,
+                xmax: cur_xid,
+              }),
+            ),
             ctx,
           )
           .await
@@ -658,11 +666,15 @@ impl<B: KvClient> InsertExec<B> {
             out,
             existing_row,
             existing_row,
-            ReturningSys {
-              table_oid: store.meta().pg_oid,
-              xmin: cur_xid,
-              xmax: 0,
-            },
+            ReturningTail::new(
+              BareSide::Old,
+              Some(ReturningSys {
+                table_oid: store.meta().pg_oid,
+                xmin: fresh.xmin,
+                xmax: 0,
+              }),
+              None,
+            ),
             ctx,
           )
           .await?;

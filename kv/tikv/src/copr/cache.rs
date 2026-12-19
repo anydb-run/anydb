@@ -6,7 +6,7 @@
 //! `cache_if_match_version`.
 
 use core::mem::size_of;
-use std::{rc::Rc, sync::RwLock};
+use std::rc::Rc;
 
 use anydb_kv_proto::coprocessor;
 use ihash::{HashMap, HashMapExt};
@@ -80,31 +80,6 @@ impl Default for CoprCacheCfg {
   fn default() -> Self {
     Self::DEFAULT
   }
-}
-
-#[expect(
-  clippy::disallowed_types,
-  reason = "startup-only copr cache configuration shared across core threads"
-)]
-static DEFAULT_COPR_CACHE_CFG: RwLock<CoprCacheCfg> = RwLock::new(CoprCacheCfg::DEFAULT);
-
-/// Process-wide default coprocessor cache configuration used for new clients.
-#[inline]
-pub fn default_copr_cache_cfg() -> CoprCacheCfg {
-  let guard = match DEFAULT_COPR_CACHE_CFG.read() {
-    Ok(guard) => guard,
-    Err(err) => err.into_inner(),
-  };
-  *guard
-}
-
-/// Replaces the process-wide default coprocessor cache configuration.
-pub fn set_default_copr_cache_cfg(cfg: CoprCacheCfg) {
-  let mut guard = match DEFAULT_COPR_CACHE_CFG.write() {
-    Ok(guard) => guard,
-    Err(err) => err.into_inner(),
-  };
-  *guard = cfg;
 }
 
 /// Cache counters of one coprocessor request or of the whole cache.
