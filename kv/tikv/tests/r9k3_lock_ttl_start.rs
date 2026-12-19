@@ -5,14 +5,14 @@
 //! heartbeat therefore starts at transaction begin, not at the first lock.
 
 use std::{
-  cell::RefCell,
+  cell::{Cell, RefCell},
   error,
   rc::Rc,
   thread,
   time::{Duration, Instant},
 };
 
-use anydb_base::{AdaptiveWindow, KeyspaceId, TimeoutBudget, WindowCfg};
+use anydb_base::{AdaptiveWindow, KeyspaceId, TimeoutBudget, TimeoutKind, WindowCfg};
 use anydb_kv::{
   CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, KvResult,
   Route, ScanReq, TiKvTxn, TxnCfg, TxnHeartbeatHub,
@@ -25,6 +25,7 @@ use anydb_kv::{
 use hio::{MockRuntime, time::sleep};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
+type SharedHub = Rc<RefCell<Option<Rc<TxnHeartbeatHub<LeaseBackend>>>>>;
 
 /// Backend recording every lease-bearing request and running a real hub.
 #[derive(Clone)]
@@ -35,7 +36,8 @@ struct LeaseBackend {
   prewrite_req_li: Rc<RefCell<Vec<PrewriteReq>>>,
   flush_req_li: Rc<RefCell<Vec<FlushReq>>>,
   heartbeat_req_li: Rc<RefCell<Vec<HeartbeatReq>>>,
-  hub: Rc<RefCell<Option<Rc<TxnHeartbeatHub<Self>>>>>,
+  heartbeat_timeout_cnt: Rc<Cell<u32>>,
+  hub: SharedHub,
 }
 
 impl LeaseBackend {
@@ -47,6 +49,7 @@ impl LeaseBackend {
       prewrite_req_li: Rc::new(RefCell::new(Vec::new())),
       flush_req_li: Rc::new(RefCell::new(Vec::new())),
       heartbeat_req_li: Rc::new(RefCell::new(Vec::new())),
+      heartbeat_timeout_cnt: Rc::new(Cell::new(0)),
       hub: Rc::new(RefCell::new(None)),
     }
   }
@@ -104,6 +107,14 @@ impl KvTxnRpc for LeaseBackend {
   }
 
   async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
+    if let Some(kind) = req.budget.expired_kind(req.now) {
+      return Err(KvError::Timeout(kind));
+    }
+    let timeout_cnt = self.heartbeat_timeout_cnt.get();
+    if timeout_cnt != 0 {
+      self.heartbeat_timeout_cnt.set(timeout_cnt - 1);
+      return Err(KvError::Timeout(TimeoutKind::Lock));
+    }
     let ttl = req.ttl;
     self.heartbeat_req_li.borrow_mut().push(req);
     Ok(ttl)
@@ -227,13 +238,14 @@ fn r9k3_short_read_lock_ttl_keeps_base_lease() -> TestResult {
     let mut txn = begin_ttl(backend.clone(), 10_000).await?;
     txn.ensure_primary(b"p");
     txn.lock(&[b"p".to_vec()], true).await?;
-    let req_li = backend.pessimistic_req_li.borrow();
-    let lock_ttl = req_li.first().expect("lock request").lock_ttl;
-    assert!(
-      (10_000..10_100).contains(&lock_ttl),
-      "a short read-only transaction keeps the configured base lease, got {lock_ttl}"
-    );
-    drop(req_li);
+    {
+      let req_li = backend.pessimistic_req_li.borrow();
+      let lock_ttl = req_li.first().expect("lock request").lock_ttl;
+      assert!(
+        (10_000..10_100).contains(&lock_ttl),
+        "a short read-only transaction keeps the configured base lease, got {lock_ttl}"
+      );
+    }
     txn.rollback().await?;
     Ok::<(), KvError>(())
   })?;
@@ -302,14 +314,91 @@ fn r9k3_heartbeat_ttl_anchored_to_transaction_start() -> TestResult {
     thread::sleep(Duration::from_millis(READ_ONLY_MS));
     txn.put(b"p", b"v")?;
     wait_heartbeat(&backend).await;
-    let req_li = backend.heartbeat_req_li.borrow();
-    let req = req_li.first().expect("heartbeat request");
-    assert!(
-      req.ttl >= BASE_TTL_MS + READ_ONLY_MS,
-      "heartbeat ttl {} must cover the elapsed lifetime from transaction start",
-      req.ttl
+    {
+      let req_li = backend.heartbeat_req_li.borrow();
+      let req = req_li.first().expect("heartbeat request");
+      assert!(
+        req.ttl >= BASE_TTL_MS + READ_ONLY_MS,
+        "heartbeat ttl {} must cover the elapsed lifetime from transaction start",
+        req.ttl
+      );
+    }
+    txn.rollback().await?;
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn r10k3_heartbeat_ignores_statement_and_lock_deadlines() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let backend = LeaseBackend::new();
+    const TTL_MS: u64 = 3_000;
+    let now = Instant::now();
+    // A short statement/lock timeout is active while the first lock registers
+    // the heartbeat, mirroring LockBudgetGuard::arm.
+    let statement_budget = TimeoutBudget::new(
+      Some(now + Duration::from_millis(1_000)),
+      Some(now + Duration::from_secs(30)),
+      Some(now + Duration::from_millis(1_000)),
     );
-    drop(req_li);
+    let mut txn = TiKvTxn::begin(backend.clone(), ttl_cfg(TTL_MS), statement_budget).await?;
+    txn.put(b"p", b"v")?;
+    txn.lock(&[b"p".to_vec()], false).await?;
+    // The statement finishes and restores the transaction-level budget, but
+    // the renewed lease must outlive the old statement and lock deadlines.
+    txn.set_budget(TimeoutBudget::new(
+      None,
+      Some(now + Duration::from_secs(30)),
+      None,
+    ));
+    // MockRuntime advances its virtual timer clock through `hio::time::sleep`
+    // while the timeout budget uses wall-clock `Instant`, so each round waits
+    // real time and then advances the scheduler past one renewal period.
+    for _ in 0..4 {
+      thread::sleep(Duration::from_millis(1_050));
+      sleep(Duration::from_millis(1_050)).await;
+    }
+    let heartbeat_cnt = backend.heartbeat_req_li.borrow().len();
+    assert!(
+      heartbeat_cnt >= 3,
+      "heartbeat must keep renewing after statement and lock deadlines, saw {heartbeat_cnt}"
+    );
+    let hub = backend.heartbeat_hub().expect("hub backend");
+    assert_eq!(hub.len(), 1, "the lease must stay registered");
+    assert!(
+      backend
+        .heartbeat_req_li
+        .borrow()
+        .iter()
+        .all(|req| req.ttl >= TTL_MS),
+      "renewals must keep the configured lease"
+    );
+    txn.rollback().await?;
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn r10k3_heartbeat_timeout_is_retried() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let backend = LeaseBackend::new();
+    backend.heartbeat_timeout_cnt.set(2);
+    let mut txn = begin_ttl(backend.clone(), 120).await?;
+    txn.ensure_primary(b"p");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while backend.heartbeat_req_li.borrow().is_empty() && Instant::now() < deadline {
+      sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+      !backend.heartbeat_req_li.borrow().is_empty(),
+      "a heartbeat timeout must be retried instead of unregistering the lease"
+    );
+    let hub = backend.heartbeat_hub().expect("hub backend");
+    assert_eq!(hub.len(), 1, "the lease must stay registered after a timeout");
     txn.rollback().await?;
     Ok::<(), KvError>(())
   })?;

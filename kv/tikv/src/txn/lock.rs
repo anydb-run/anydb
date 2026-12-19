@@ -9,7 +9,7 @@ use ihash::{HashMap, HashMapExt};
 
 use super::{MAX_WAIT_PER_ATTEMPT_MS, TiKvTxn};
 use crate::{
-  backend::{ForceLockResult, KvClient, PessimisticReq, RollbackReq},
+  backend::{ForceLockResult, KvClient, PessimisticReq, PessimisticResp, RollbackReq},
   error::{KvError, KvResult},
 };
 
@@ -196,7 +196,9 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
         self.state.for_update_ts,
       );
       let lock_result = self.client.pessimistic_lock(req).await;
-      cancel_guard.disarm();
+      if cancel_guard_disarmable(&lock_result) {
+        cancel_guard.disarm();
+      }
       match lock_result {
         Ok(resp) => {
           if !resp.force_li.is_empty() {
@@ -204,7 +206,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
               self.state.for_update_ts = self
                 .state
                 .for_update_ts
-                .max(force.conflict_ts.saturating_add(1));
+                .max(force.conflict_ts);
             }
             self.remember_lock(key_li, is_shared);
             self.start_heartbeat();
@@ -335,4 +337,18 @@ fn force_value_for_li(
       None => fallback_li.get(idx).cloned().flatten(),
     })
     .collect()
+}
+
+/// Whether the lock outcome proves no lock was left unrecorded.
+fn cancel_guard_disarmable(result: &KvResult<PessimisticResp>) -> bool {
+  matches!(
+    result,
+    Ok(_)
+      | Err(
+        KvError::KeyLocked(_)
+          | KvError::WriteConflict { .. }
+          | KvError::Deadlock
+          | KvError::AlreadyExist
+      )
+  )
 }

@@ -9,9 +9,11 @@
 use std::{cell::RefCell, error, rc::Rc, time::Instant};
 
 use anydb_base::{TimeoutBudget, TimeoutKind};
+use anydb_grpc::GrpcError;
 use anydb_kv::{
   CommitKind, KvError, LockResolver, LockedKey, MutOp, MutationEntry, ResolveOutcome,
-  ResolvedLockCache, TiKvClient, TiKvTxn, TxnCfg, TxnState, TxnStatusCache, rpc::PessimisticResp,
+  ResolvedLockCache, TiKvClient, TiKvTxn, TxnCfg, TxnState, TxnStatusCache,
+  rpc::{ForceLockResult, PessimisticResp},
 };
 use anydb_kv_proto::kvrpcpb::{KeyError, WriteConflict, WriteConflictReason};
 use hio::{Either, MockRuntime};
@@ -549,6 +551,98 @@ fn sustained_structured_conflict_stops_at_the_round_limit() -> TestResult {
     // Every round advances past the reported commit timestamp without a TSO.
     assert_eq!(backend.pessimistic_req_li.borrow().len(), 64);
     assert_eq!(backend.tso_cnt.get(), 0);
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn force_lock_advances_for_update_ts_to_conflict_ts() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let backend = RecordingBackend::new(None);
+    {
+      let mut result_li = backend.pessimistic_result_li.borrow_mut();
+      result_li.push_back(Ok(PessimisticResp {
+        value_li: vec![Some(b"v".to_vec())],
+        force_li: vec![ForceLockResult {
+          key: b"a".to_vec(),
+          value: Some(b"v".to_vec()),
+          conflict_ts: 105,
+        }],
+        ..PessimisticResp::default()
+      }));
+      // A concurrent writer committed at 106, one tick after the forced lock.
+      result_li.push_back(Err(KvError::WriteConflict { conflict_ts: 106 }));
+    }
+    let mut txn = txn_with(backend.clone()).await?;
+    txn.put(b"a", b"1")?;
+    txn.lock(&[b"a".to_vec()], false).await?;
+    assert_eq!(
+      txn.state().for_update_ts(),
+      105,
+      "force lock must advance for_update_ts to the conflict timestamp itself"
+    );
+    // The next request uses 105, so a commit at 106 is still a conflict and
+    // must trigger a retry instead of passing a strict `106 > 106` comparison.
+    txn.lock(&[b"a".to_vec()], false).await?;
+    assert_eq!(txn.state().for_update_ts(), 106);
+    let req_li = backend.pessimistic_req_li.borrow();
+    assert_eq!(req_li.len(), 3);
+    assert_eq!(req_li[1].for_update_ts, 105);
+    assert_eq!(req_li[2].for_update_ts, 106);
+    Ok::<(), KvError>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn uncertain_pessimistic_lock_rolls_back_only_new_keys() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let case_li = [
+      ("timeout", KvError::Timeout(TimeoutKind::Lock)),
+      ("disconnect", KvError::Grpc(GrpcError::Closed)),
+      (
+        "undetermined",
+        KvError::RegionError("pessimistic lock result is undetermined"),
+      ),
+    ];
+    for (label, err) in case_li {
+      let backend = RecordingBackend::new(None);
+      let mut txn = txn_with(backend.clone()).await?;
+      let held_li = vec![b"held".to_vec(), b"held2".to_vec()];
+      txn.ensure_primary(b"held");
+      txn.lock(&held_li, false).await?;
+      backend.pessimistic_result_li.borrow_mut().push_back(Err(err));
+      let request_li = vec![b"new".to_vec(), b"held".to_vec()];
+      let result = txn.lock(&request_li, false).await;
+      assert!(result.is_err(), "{label}: uncertain lock must fail");
+      for _ in 0..64 {
+        if !backend.pessimistic_rollback_li.borrow().is_empty() {
+          break;
+        }
+        hio::yield_now().await;
+      }
+      let rollback_li = backend.pessimistic_rollback_li.borrow();
+      let first = rollback_li
+        .first()
+        .unwrap_or_else(|| panic!("{label}: uncertain lock must roll back new keys"));
+      assert_eq!(
+        first,
+        &vec![b"new".to_vec()],
+        "{label}: rollback must contain only the new request key"
+      );
+      assert!(
+        !first.iter().any(|key| key == b"held"),
+        "{label}: held keys must never be released"
+      );
+      assert!(txn.state().has_lock(b"held"), "{label}: held lock stays recorded");
+      assert!(
+        !txn.state().has_lock(b"new"),
+        "{label}: failed key stays unrecorded"
+      );
+    }
     Ok::<(), KvError>(())
   })?;
   Ok(())

@@ -169,7 +169,7 @@ impl<B: KvClient> SqlTxn<B> {
 
   /// Replaces the deadline budget, typically for a new statement.
   #[inline]
-  pub const fn set_budget(&mut self, budget: TimeoutBudget) {
+  pub fn set_budget(&mut self, budget: TimeoutBudget) {
     self.budget = budget;
     self.txn.set_budget(budget);
   }

@@ -24,13 +24,15 @@ use crate::{
 
 /// Consecutive transient failures a heartbeat tolerates before it stops.
 const MAX_HEARTBEAT_RETRY: u32 = 8;
+/// Timeout of one renewal RPC; independent of statement and lock budgets.
+const HEARTBEAT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Inputs of one lease registration.
 pub struct HeartbeatLease {
   pub(crate) primary_cell: Rc<RefCell<Option<Vec<u8>>>>,
   pub(crate) start_ts: u64,
   pub(crate) ttl_ms: u64,
-  pub(crate) budget: TimeoutBudget,
+  pub(crate) txn_deadline: Rc<Cell<Option<Instant>>>,
   pub(crate) request_source: Option<LocalHipStr<'static>>,
   pub(crate) started: Instant,
 }
@@ -40,7 +42,7 @@ pub struct HeartbeatLease {
 struct HubEntry {
   primary_cell: Rc<RefCell<Option<Vec<u8>>>>,
   ttl_ms: u64,
-  budget: TimeoutBudget,
+  txn_deadline: Rc<Cell<Option<Instant>>>,
   request_source: Option<LocalHipStr<'static>>,
   started: Instant,
   retry: u32,
@@ -122,7 +124,7 @@ impl<C: KvClient + Clone + 'static> TxnHeartbeatHub<C> {
       primary_cell,
       start_ts,
       ttl_ms,
-      budget,
+      txn_deadline,
       request_source,
       started,
     } = lease;
@@ -130,7 +132,7 @@ impl<C: KvClient + Clone + 'static> TxnHeartbeatHub<C> {
     let entry = HubEntry {
       primary_cell,
       ttl_ms,
-      budget,
+      txn_deadline,
       request_source,
       started,
       retry: 0,
@@ -209,12 +211,18 @@ async fn drive<C: KvClient + Clone + 'static>(
       continue;
     };
     let elapsed_ms = u64::try_from(entry.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let now = Instant::now();
+    let budget = TimeoutBudget::new(
+      Some(now + HEARTBEAT_RPC_TIMEOUT),
+      entry.txn_deadline.get(),
+      None,
+    );
     let req = HeartbeatReq {
       primary,
       start_ts,
       ttl: entry.ttl_ms.saturating_add(elapsed_ms),
-      budget: entry.budget,
-      now: Instant::now(),
+      budget,
+      now,
       request_source: entry.request_source.clone(),
     };
     let outcome = client.heartbeat(req).await;
@@ -245,6 +253,10 @@ async fn drive<C: KvClient + Clone + 'static>(
 fn heartbeat_transient(err: &KvError) -> bool {
   matches!(
     err,
-    KvError::RegionError(_) | KvError::DataNotReady | KvError::Grpc(_) | KvError::Flow(_)
+    KvError::Timeout(_)
+      | KvError::RegionError(_)
+      | KvError::DataNotReady
+      | KvError::Grpc(_)
+      | KvError::Flow(_)
   )
 }

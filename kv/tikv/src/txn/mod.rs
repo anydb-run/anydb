@@ -14,7 +14,12 @@ mod lock;
 mod read;
 mod state;
 
-use std::{cell::RefCell, collections::VecDeque, rc::Rc, time::Instant};
+use std::{
+  cell::{Cell, RefCell},
+  collections::VecDeque,
+  rc::Rc,
+  time::Instant,
+};
 
 use anydb_base::{KeyspaceId, TSO_LOGICAL_BIT, TimeoutBudget};
 use anydb_kv_proto::kvrpcpb::{Assertion, IsolationLevel, PessimisticAction};
@@ -415,6 +420,8 @@ pub struct TiKvTxn<C: KvClient + Clone + 'static = TiKvClient> {
   async_commit_offset_ms: u64,
   /// Primary key visible to the heartbeat task while the transaction runs.
   primary_cell: Rc<RefCell<Option<Vec<u8>>>>,
+  /// Transaction-level deadline visible to the heartbeat hub.
+  txn_deadline_cell: Rc<Cell<Option<Instant>>>,
   /// Metrics label forwarded to every KV request of this transaction.
   request_source: Option<LocalHipStr<'static>>,
 }
@@ -439,6 +446,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
       client.tso().await?
     };
     let now = Instant::now();
+    let txn_deadline_cell = Rc::new(Cell::new(budget.txn_deadline));
     Ok(Self {
       state: TxnState::new(start_ts, cfg),
       client,
@@ -452,6 +460,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
       approx: ApproxNow::new(start_ts, now),
       async_commit_offset_ms: cfg.async_commit_offset_ms,
       primary_cell: Rc::new(RefCell::new(None)),
+      txn_deadline_cell,
       request_source: None,
     })
   }
@@ -575,8 +584,9 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
 
   /// Replaces the active timeout budget on this transaction.
   #[inline]
-  pub const fn set_budget(&mut self, budget: TimeoutBudget) {
+  pub fn set_budget(&mut self, budget: TimeoutBudget) {
     self.budget = budget;
+    self.txn_deadline_cell.set(budget.txn_deadline);
   }
 
   /// Sets the primary key when the transaction has none yet.

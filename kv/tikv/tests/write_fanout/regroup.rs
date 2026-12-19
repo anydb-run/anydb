@@ -1,7 +1,7 @@
 //! Regroup, cancellation, and spawn-failure acceptance tests for bounded fan-out.
 
 use std::{
-  cell::Cell,
+  cell::{Cell, RefCell},
   error::Error,
   future::Future,
   pin::pin,
@@ -18,7 +18,7 @@ use anydb_kv::{
   },
 };
 use anydb_kv_proto::{
-  errorpb::{EpochNotMatch, Error as RegionError},
+  errorpb::{EpochNotMatch, Error as RegionError, UndeterminedResult},
   kvrpcpb::{
     CheckSecondaryLocksResponse, CommitResponse, FlushResponse, PessimisticLockResponse,
     PrewriteResponse,
@@ -274,6 +274,161 @@ fn error_before_success_regroup_skips_succeeded_keys() -> TestResult {
     harness.shutdown().await;
     Ok::<(), Box<dyn Error>>(())
   })
+}
+
+#[test]
+fn uncertain_pessimistic_region_rolls_back_new_keys_only() -> TestResult {
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let key_li = make_key_li('k', 2);
+    let codec = test_codec();
+    let phys_li: Vec<Vec<u8>> = key_li.iter().map(|k| codec.pack_key(k)).collect();
+    let rollback_key_li = Rc::new(RefCell::new(Vec::<Vec<u8>>::new()));
+    let rollback_h = Rc::clone(&rollback_key_li);
+    let undetermined = RegionError {
+      undetermined_result: Some(Box::new(UndeterminedResult {
+        message: String::from("pessimistic lock reply lost"),
+      })),
+      ..RegionError::default()
+    };
+    let harness = FanoutHarness::start(Rc::new(move |_, req| {
+      let rollback_h = Rc::clone(&rollback_h);
+      let undetermined = undetermined.clone();
+      let info = inspect_batch_req(&req);
+      Box::pin(async move {
+        if info.cmd_name == "pessimistic_lock" {
+          return region_err_batch_resp(&req, undetermined);
+        }
+        if info.cmd_name == "pessimistic_rollback" {
+          rollback_h.borrow_mut().extend(info.key_li);
+        }
+        ok_batch_resp(&req)
+      })
+    }))
+    .await?;
+    *harness.pd_region_li.borrow_mut() = vec![
+      pd_region(1, &[], &phys_li[1], 1, 1),
+      pd_region(2, &phys_li[1], &[], 1, 1),
+    ];
+    harness.seed_cache(&key_li);
+    let err = harness
+      .client
+      .pessimistic_lock(PessimisticReq {
+        key_li: key_li.clone(),
+        held_key_li: vec![key_li[1].clone()],
+        primary: key_li[0].clone(),
+        start_ts: 700,
+        lock_ttl: 3_000,
+        for_update_ts: 700,
+        wait_timeout: 1_000,
+        force_single: false,
+        return_value: false,
+        first_lock: true,
+        is_shared: false,
+        budget: TimeoutBudget::empty(),
+        now: Instant::now(),
+        request_source: None,
+      })
+      .await
+      .expect_err("undetermined pessimistic lock must fail");
+    assert!(matches!(err, KvError::RegionError(_)));
+    for _ in 0..64 {
+      if !rollback_key_li.borrow().is_empty() {
+        break;
+      }
+      yield_now().await;
+    }
+    {
+      let rolled = rollback_key_li.borrow();
+      assert!(
+        rolled.contains(&phys_li[0]),
+        "the new region key must be rolled back"
+      );
+      assert!(
+        !rolled.contains(&phys_li[1]),
+        "the held key must not be rolled back"
+      );
+    }
+    harness.shutdown().await;
+    Ok::<(), Box<dyn Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn timed_out_pessimistic_region_rolls_back_new_keys_only() -> TestResult {
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let key_li = make_key_li('m', 2);
+    let codec = test_codec();
+    let phys_li: Vec<Vec<u8>> = key_li.iter().map(|k| codec.pack_key(k)).collect();
+    let rollback_key_li = Rc::new(RefCell::new(Vec::<Vec<u8>>::new()));
+    let rollback_h = Rc::clone(&rollback_key_li);
+    let harness = FanoutHarness::start(Rc::new(move |_, req| {
+      let rollback_h = Rc::clone(&rollback_h);
+      let info = inspect_batch_req(&req);
+      Box::pin(async move {
+        if info.cmd_name == "pessimistic_lock" {
+          sleep(Duration::from_millis(200)).await;
+        }
+        if info.cmd_name == "pessimistic_rollback" {
+          rollback_h.borrow_mut().extend(info.key_li);
+        }
+        ok_batch_resp(&req)
+      })
+    }))
+    .await?;
+    *harness.pd_region_li.borrow_mut() = vec![
+      pd_region(1, &[], &phys_li[1], 1, 1),
+      pd_region(2, &phys_li[1], &[], 1, 1),
+    ];
+    harness.seed_cache(&key_li);
+    let err = harness
+      .client
+      .pessimistic_lock(PessimisticReq {
+        key_li: key_li.clone(),
+        held_key_li: vec![key_li[1].clone()],
+        primary: key_li[0].clone(),
+        start_ts: 710,
+        lock_ttl: 3_000,
+        for_update_ts: 710,
+        wait_timeout: 1_000,
+        force_single: false,
+        return_value: false,
+        first_lock: true,
+        is_shared: false,
+        budget: TimeoutBudget::new(
+          Some(Instant::now() + Duration::from_millis(30)),
+          None,
+          None,
+        ),
+        now: Instant::now(),
+        request_source: None,
+      })
+      .await
+      .expect_err("timed out pessimistic lock must fail");
+    assert!(matches!(err, KvError::Timeout(_)));
+    for _ in 0..64 {
+      if !rollback_key_li.borrow().is_empty() {
+        break;
+      }
+      yield_now().await;
+    }
+    {
+      let rolled = rollback_key_li.borrow();
+      assert!(
+        rolled.contains(&phys_li[0]),
+        "the timed out region key must be rolled back"
+      );
+      assert!(
+        !rolled.contains(&phys_li[1]),
+        "the held key must not be rolled back"
+      );
+    }
+    harness.shutdown().await;
+    Ok::<(), Box<dyn Error>>(())
+  })?;
+  Ok(())
 }
 
 #[test]

@@ -190,6 +190,14 @@ fn register_locked(locked_li: &LockedKeyCell, logical_li: &[Vec<u8>], held_set: 
   );
 }
 
+/// Whether a failed lock RPC may still have acquired locks on the server.
+fn lock_result_uncertain(err: &KvError) -> bool {
+  matches!(
+    err,
+    KvError::Timeout(_) | KvError::Grpc(_) | KvError::Flow(_) | KvError::Undetermined
+  )
+}
+
 impl TiKvClient {
   /// Locks every key of one region and returns the observed values.
   async fn pessimistic_region(
@@ -206,6 +214,7 @@ impl TiKvClient {
       .map(|key| self.keyspace.strip_key(key).map(<[u8]>::to_vec))
       .collect::<KvResult<_>>()
       .map_err(RegionLockError::Fatal)?;
+    let held_set: HashSet<&[u8]> = cfg.held_key_li.iter().map(Vec::as_slice).collect();
     let sent_li = key_li;
     let region_byte_cnt: usize = sent_li.iter().map(Vec::len).sum();
     let mutation_li: Vec<kvrpcpb::Mutation> = sent_li
@@ -269,10 +278,16 @@ impl TiKvClient {
       {
         Ok(resp) => resp,
         Err(err @ KvError::RegionError(_)) => return Err(RegionLockError::Regroup(err)),
-        Err(err) => return Err(RegionLockError::Fatal(err)),
+        Err(err) => {
+          if lock_result_uncertain(&err) {
+            register_locked(locked_li, &logical_li, &held_set);
+          }
+          return Err(RegionLockError::Fatal(err));
+        }
       };
       if let Some(error) = resp.region_error {
         if error.undetermined_result.is_some() {
+          register_locked(locked_li, &logical_li, &held_set);
           return Err(RegionLockError::Fatal(KvError::RegionError(
             "pessimistic lock result is undetermined",
           )));
@@ -309,7 +324,6 @@ impl TiKvClient {
     // The region accepted the request, so its keys are locked even if a later
     // per-key error is fatal; register them before parsing the results so a
     // cancellation or a fatal error still releases them.
-    let held_set: HashSet<&[u8]> = cfg.held_key_li.iter().map(Vec::as_slice).collect();
     register_locked(locked_li, &logical_li, &held_set);
     let not_found_li = resp.not_found_li;
     let raw_val_li = resp.value_li;

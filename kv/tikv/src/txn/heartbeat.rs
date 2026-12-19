@@ -1,6 +1,6 @@
 //! Lock-lease heartbeat registration and transaction cleanup on drop.
 
-use std::time::Instant;
+use std::{rc::Rc, time::Instant};
 
 use anydb_base::TimeoutBudget;
 use anydb_grpc::sched::BACKGROUND_GROUP;
@@ -23,7 +23,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
       primary_cell: self.primary_cell.clone(),
       start_ts: self.state.start_ts,
       ttl_ms: self.state.lock_ttl_ms,
-      budget: self.budget,
+      txn_deadline: Rc::clone(&self.txn_deadline_cell),
       request_source: self.request_source.clone(),
       // Renewals measure the lease from the transaction start, matching
       // TiKV's `lock.ts.physical() + lock.ttl` expiry check.
