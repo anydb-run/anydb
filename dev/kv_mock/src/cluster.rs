@@ -102,6 +102,8 @@ impl MockCluster {
         scan_limit_li: Vec::new(),
         scan_key_only_li: Vec::new(),
         one_pc_enabled: true,
+        yield_each_call: false,
+        yield_permit: 0,
         conflict_once: false,
         prewrite_error_li: Vec::new(),
         commit_reply_loss_li: Vec::new(),
@@ -568,6 +570,22 @@ impl MockCluster {
     merged.into_iter().collect()
   }
 
+  /// Moves every value one transaction must commit out of its write maps.
+  ///
+  /// Commit owns the final write list, so taking the buffered entries avoids
+  /// duplicating the whole transaction payload while the commit applies it.
+  pub(super) fn take_txn_write_li(&self, start_ts: u64) -> WriteLi {
+    let mut state = self.state.borrow_mut();
+    let mut merged = TxnWriteMap::new();
+    if let Some(map) = state.txn_buffer.remove(&start_ts) {
+      merged.extend(map);
+    }
+    if let Some(map) = state.prewrite.remove(&start_ts) {
+      merged.extend(map);
+    }
+    merged.into_iter().collect()
+  }
+
   /// Returns the values flushed by one pipelined transaction.
   pub fn txn_buffer_li(&self, start_ts: u64) -> WriteLi {
     write_li_of(&self.state.borrow().txn_buffer, start_ts)
@@ -630,6 +648,36 @@ impl MockCluster {
   /// Enables or disables the mock one-phase prewrite short circuit.
   pub fn set_one_pc(&self, enabled: bool) {
     self.state.borrow_mut().one_pc_enabled = enabled;
+  }
+
+  /// Makes every async KV call yield once before executing.
+  pub fn set_yield_each_call(&self, enabled: bool) {
+    let mut state = self.state.borrow_mut();
+    state.yield_each_call = enabled;
+    if !enabled {
+      state.yield_permit = 0;
+    }
+  }
+
+  /// Lets one parked async KV call proceed.
+  pub fn grant_yield_call(&self) {
+    let mut state = self.state.borrow_mut();
+    state.yield_permit = state.yield_permit.saturating_add(1);
+  }
+
+  /// Whether async KV calls on this cluster yield before executing.
+  pub(super) fn yield_each_call(&self) -> bool {
+    self.state.borrow().yield_each_call
+  }
+
+  /// Consumes one granted KV-call permit, if present.
+  pub(super) fn take_yield_permit(&self) -> bool {
+    let mut state = self.state.borrow_mut();
+    if state.yield_permit == 0 {
+      return false;
+    }
+    state.yield_permit -= 1;
+    true
   }
 
   /// Makes the next prewrite report `KvError::Conflict` once.

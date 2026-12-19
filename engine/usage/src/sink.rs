@@ -90,7 +90,7 @@ impl UsageReceiver {
       .billing_only();
     collector.floor_hour = writer.hour;
     collector.storage.seal_before(writer.hour);
-    collector.clock_anchor = Some((Instant::now(), tso_physical_ms(writer.epoch)));
+    collector.clock_anchor = Some((Instant::now(), now_ms(), tso_physical_ms(writer.epoch)));
     collector.writer = Some(writer);
     collector
   }
@@ -259,8 +259,8 @@ pub struct UsageCollector {
   // Independent of hash traversal and the set of other active engines.
   seq: [u64; ENGINE_CNT + 1],
   window_start: Option<Instant>,
-  /// Last observed TSO physical millisecond and the local instant it was read.
-  clock_anchor: Option<(Instant, u64)>,
+  /// Last observed TSO physical millisecond, local instant and wall clock.
+  clock_anchor: Option<(Instant, u64, u64)>,
   retry: bool,
   fenced: bool,
   pending_ack_li: Vec<OneshotTx<Result<()>>>,
@@ -330,11 +330,14 @@ impl UsageCollector {
       return None;
     }
     let wait = self.writer.as_ref().map(|writer| {
-      let physical_ms = self.clock_anchor.map_or_else(now_ms, |(at, base)| {
-        let elapsed = u64::try_from(now.saturating_duration_since(at).as_millis())
-          .unwrap_or(u64::MAX);
-        base.saturating_add(elapsed)
-      });
+      let physical_ms = self
+        .clock_anchor
+        .map_or_else(now_ms, |(at, wall_at, base)| {
+          let monotonic =
+            u64::try_from(now.saturating_duration_since(at).as_millis()).unwrap_or(u64::MAX);
+          let wall = now_ms().saturating_sub(wall_at);
+          base.saturating_add(monotonic.max(wall))
+        });
       Duration::from_millis(
         ((writer.hour + 1) * HOUR_MS)
           .saturating_sub(physical_ms)

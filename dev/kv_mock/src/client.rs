@@ -8,17 +8,18 @@ use std::{
 
 use anydb_base::{AdaptiveWindow, TSO_LOGICAL_BIT, TimeoutBudget, WindowCfg};
 use anydb_kv::{
-  CoprBatch, CoprReq, DEFAULT_REGION_CAPACITY, DestroyReq, GetReq, KeyspaceCodec, KvClient,
-  KvError, KvIdentity, KvResult, LocalRegionCache, LockedKey, MIN_PHYSICAL_TABLE_ID, ReadMode,
-  KeyLi, KeyPage, Route, ScanLockReq, ScanLockResp, ScanReq, TxnHeartbeatHub, bound_scan_byte,
+  CoprBatch, CoprReq, DEFAULT_REGION_CAPACITY, DestroyReq, GetReq, KeyLi, KeyPage, KeyspaceCodec,
+  KvClient, KvError, KvIdentity, KvResult, LocalRegionCache, LockedKey, MIN_PHYSICAL_TABLE_ID,
+  ReadMode, Route, ScanLockReq, ScanLockResp, ScanReq, TxnHeartbeatHub, bound_scan_byte,
   rpc::{ForceLockResult, PessimisticReq, PessimisticResp},
 };
 use anydb_kv_proto::{coprocessor, kvrpcpb};
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use super::{
-  MOCK_LOG_CAP, MockCluster, MockCoprCall, MockLock, PairLi, ValueLi, compose, insert_holder,
+  MOCK_LOG_CAP, MockCluster, MockCoprCall, MockLock, PairLi, ValueLi,
   cluster::ScanRangeReq,
+  compose, insert_holder,
   route_util::{push_route_li, route_li_from_split},
 };
 
@@ -66,6 +67,24 @@ impl MockTiKvClient {
       cache_gen,
       capacity,
       window_map: RefCell::new(HashMap::new()),
+    }
+  }
+
+  /// Makes every async KV call yield once before executing.
+  pub fn set_yield_each_call(&self, enabled: bool) {
+    self.cluster.set_yield_each_call(enabled);
+  }
+
+  /// Cooperative point for tests that must observe intermediate DDL phases.
+  pub(super) async fn yield_point(&self) {
+    if !self.cluster.yield_each_call() {
+      return;
+    }
+    while !self.cluster.take_yield_permit() {
+      hio::yield_now().await;
+      if !self.cluster.yield_each_call() {
+        return;
+      }
     }
   }
 
@@ -261,10 +280,12 @@ impl KvClient for MockTiKvClient {
   }
 
   async fn tso(&self) -> KvResult<u64> {
+    self.yield_point().await;
     Ok(self.cluster.tso_one())
   }
 
   async fn get(&self, req: GetReq) -> KvResult<ValueLi> {
+    self.yield_point().await;
     match self.get_mode(&req, req.mode).await {
       Err(KvError::DataNotReady) => {
         self.cluster.record_stale_fallback();
@@ -275,15 +296,21 @@ impl KvClient for MockTiKvClient {
   }
 
   async fn scan(&self, req: ScanReq) -> KvResult<PairLi> {
+    self.yield_point().await;
     Ok(self.scan_with_fallback(&req, false, 0, false).await?.0)
   }
 
   async fn scan_reverse(&self, req: ScanReq) -> KvResult<PairLi> {
+    self.yield_point().await;
     Ok(self.scan_with_fallback(&req, true, 0, false).await?.0)
   }
 
   async fn scan_byte(&self, req: ScanReq, byte_max: usize) -> KvResult<PairLi> {
-    let pair_li = self.scan_with_fallback(&req, false, byte_max, false).await?.0;
+    self.yield_point().await;
+    let pair_li = self
+      .scan_with_fallback(&req, false, byte_max, false)
+      .await?
+      .0;
     Ok(bound_scan_byte(pair_li, byte_max))
   }
 

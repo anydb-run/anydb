@@ -21,6 +21,7 @@ anydb_base.workspace = true
 anydb_kv.workspace = true
 anydb_kv_proto.workspace = true
 anydb_tuple.workspace = true
+hio.workspace = true
 prost.workspace = true
 
 [dev-dependencies]

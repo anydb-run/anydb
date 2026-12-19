@@ -56,6 +56,7 @@ impl MockTiKvClient {
 
 impl KvTxnRpc for MockTiKvClient {
   async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
+    self.yield_point().await;
     let one_pc = {
       let mut state = self.cluster.state.borrow_mut();
       state.prewrite_call_cnt = state.prewrite_call_cnt.saturating_add(1);
@@ -148,6 +149,7 @@ impl KvTxnRpc for MockTiKvClient {
   }
 
   async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
+    self.yield_point().await;
     let (txn_source, reply_loss) = {
       let mut state = self.cluster.state.borrow_mut();
       state.commit_call_cnt = state.commit_call_cnt.saturating_add(1);
@@ -158,11 +160,11 @@ impl KvTxnRpc for MockTiKvClient {
       let reply_loss = state.commit_reply_loss_li.pop();
       (txn_source, reply_loss)
     };
-    let write_li = self.cluster.txn_write_li(req.start_ts);
+    let write_li = self.cluster.take_txn_write_li(req.start_ts);
+    self.cluster.drop_txn(req.start_ts);
     self
       .cluster
       .commit_write(write_li, req.start_ts, req.commit_ts, txn_source);
-    self.cluster.drop_txn(req.start_ts);
     if let Some(err) = reply_loss {
       return Err(err);
     }

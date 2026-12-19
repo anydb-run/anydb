@@ -625,6 +625,12 @@ where
           {
             combined.fill(true);
           }
+          // A `LATERAL` right child reads the join's left row through
+          // `OuterRef` slots that the top-down demand walk cannot follow, so
+          // keep every left output column available to its subplan.
+          if matches!(plan_ref.node(join.right), Some(PlanNode::Lateral { .. })) {
+            combined[..left_width].fill(true);
+          }
           push_plan_req(
             &mut req,
             &mut inited,

@@ -43,6 +43,23 @@ impl ScanPick {
     !matches!(self, Self::None)
   }
 
+  /// Number of row slots emitted by the chosen scan, including system columns.
+  pub(crate) fn row_width(&self) -> u32 {
+    match self {
+      Self::Base(scan) => scan
+        .col_li
+        .end
+        .saturating_sub(scan.col_li.start)
+        .saturating_add(u32::try_from(scan.sys_col_li.len()).unwrap_or(u32::MAX)),
+      Self::Index(scan) => scan
+        .col_li
+        .end
+        .saturating_sub(scan.col_li.start)
+        .saturating_add(u32::try_from(scan.sys_col_li.len()).unwrap_or(u32::MAX)),
+      Self::None => 0,
+    }
+  }
+
   /// Logical table id of the chosen scan.
   pub(crate) const fn table_id(&self) -> Option<anydb_base::TableId> {
     match self {

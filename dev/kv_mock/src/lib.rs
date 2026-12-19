@@ -360,6 +360,10 @@ struct ClusterState {
   scan_limit_li: Vec<u32>,
   scan_key_only_li: Vec<bool>,
   one_pc_enabled: bool,
+  /// Whether each async KV call yields once before running.
+  yield_each_call: bool,
+  /// Number of async KV calls the test permits to proceed.
+  yield_permit: u64,
   conflict_once: bool,
   /// Retryable failures consumed by the next prewrite calls.
   prewrite_error_li: Vec<KvError>,

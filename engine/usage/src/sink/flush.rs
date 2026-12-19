@@ -190,7 +190,7 @@ impl UsageCollector {
       return self.flush_with(store, budget, abort, on_slice).await;
     };
     let physical_now = store.physical_now_ms(budget, abort).await?;
-    self.clock_anchor = Some((Instant::now(), physical_now));
+    self.clock_anchor = Some((Instant::now(), now_ms(), physical_now));
     let hour = (physical_now / HOUR_MS).max(self.floor_hour);
     let due = hour > writer.hour || self.closing.is_some();
     if due {

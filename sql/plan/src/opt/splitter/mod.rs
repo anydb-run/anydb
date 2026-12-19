@@ -478,20 +478,19 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     window: &WindowNode,
     topn: &PartitionTopN,
   ) -> bool {
-    if state.project_cnt != 0 || window.input_col_len != state.scan_col_cnt {
+    if state.project_cnt != 0 || window.input_col_len != state.scan.row_width() {
       return false;
     }
-    let Some(window_ref) = self
-      .plan
-      .window_ref_li
-      .get(window.window_li.start as usize)
-    else {
+    let Some(window_ref) = self.plan.window_ref_li.get(window.window_li.start as usize) else {
       return false;
     };
     let Some(item) = self.plan.window_item_li.get(*window_ref as usize) else {
       return false;
     };
-    if item.partition_li.end.saturating_sub(item.partition_li.start)
+    if item
+      .partition_li
+      .end
+      .saturating_sub(item.partition_li.start)
       != u32::try_from(topn.partition_by.len()).unwrap_or(u32::MAX)
     {
       return false;
@@ -512,12 +511,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
 
   /// Whether every key in `key_li` is exactly ordered the way TiKV's top-N
   /// sorts and may cross into TiKV.
-  fn sort_key_li_safe(
-    &self,
-    state: &WalkState,
-    key_li: &[SortKey],
-    hint: &SchemaHint<'_>,
-  ) -> bool {
+  fn sort_key_li_safe(&self, state: &WalkState, key_li: &[SortKey], hint: &SchemaHint<'_>) -> bool {
     key_li.iter().all(|key| {
       let null_ok = resolve_null_order::<D>(key.dir, key.null_order) == natural_scan_null(key.dir)
         || (state.project_cnt == 0
