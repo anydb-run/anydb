@@ -17,7 +17,7 @@ pub const SYS_ADMIN_GROUP: i64 = 208;
 pub const SYS_ADMIN_GROUP_ORG: i64 = 209;
 /// User CPU group selection table: `(org_id u64 BE, user_id u64 BE, group_id u32 BE) -> 1B`.
 pub const SYS_ADMIN_GROUP_USER: i64 = 210;
-/// Frozen management account table: `login UTF-8 -> org_id (u64 BE)`.
+/// Frozen management account table: `(org_id u64 BE, login UTF-8) -> 1B`.
 pub const SYS_ADMIN_ACCOUNT_FROZEN: i64 = 211;
 /// Published monthly usage table:
 /// - `b'm' || org_id (8B) || month (4B) || field` -> manifest JSON;
@@ -179,9 +179,17 @@ pub fn parse_org_weight_key(key: &[u8]) -> Option<u64> {
 }
 
 #[inline]
-pub fn frozen_key(login: &str) -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_ADMIN_ACCOUNT_FROZEN, login.len());
+pub fn frozen_key(org_id: u64, login: &str) -> Vec<u8> {
+  let mut out = table_prefix_with(SYS_ADMIN_ACCOUNT_FROZEN, 8 + login.len());
+  out.extend_from_slice(&org_id.to_be_bytes());
   out.extend_from_slice(login.as_bytes());
+  out
+}
+
+#[inline]
+pub fn frozen_org_prefix(org_id: u64) -> Vec<u8> {
+  let mut out = table_prefix_with(SYS_ADMIN_ACCOUNT_FROZEN, 8);
+  out.extend_from_slice(&org_id.to_be_bytes());
   out
 }
 
@@ -190,12 +198,24 @@ pub fn frozen_prefix() -> Vec<u8> {
   table_prefix_with(SYS_ADMIN_ACCOUNT_FROZEN, 0)
 }
 
+/// Borrowed organization and login of one frozen account key.
+pub struct FrozenKeyPart<'a> {
+  pub org_id: u64,
+  pub login: &'a str,
+}
+
 #[inline]
-pub fn parse_frozen_key(key: &[u8]) -> Option<&str> {
-  if key.len() <= PREFIX_LEN {
+pub fn parse_frozen_key(key: &[u8]) -> Option<FrozenKeyPart<'_>> {
+  if key.len() <= PREFIX_LEN + 8 {
     return None;
   }
-  from_utf8(&key[PREFIX_LEN..]).ok()
+  let org_buf: [u8; 8] = key[PREFIX_LEN..PREFIX_LEN + 8].try_into().ok()?;
+  let org_id = u64::from_be_bytes(org_buf);
+  let login = from_utf8(&key[PREFIX_LEN + 8..]).ok()?;
+  if org_id == 0 || login.is_empty() {
+    return None;
+  }
+  Some(FrozenKeyPart { org_id, login })
 }
 
 #[inline]

@@ -10,12 +10,12 @@ fn node() -> NodeId {
   NodeId::new(7).expect("non-zero node id")
 }
 
-fn lease(applied_schema_ver: u64) -> NodeLease {
+fn lease(applied_control_ts: u64) -> NodeLease {
   NodeLease {
     node_id: node(),
     owner_id: LeaseOwnerId::new([7; 16]),
     expire_ts_ms: 1_000,
-    applied_schema_ver,
+    applied_control_ts,
     oldest_active_start_ts: 1,
   }
 }
@@ -53,7 +53,7 @@ fn watch_publishes_only_the_newest_commit() {
     "receiver observes the latest watch version"
   );
   assert_eq!(newest.version, Tso::new(12));
-  assert_eq!(newest.lease.expect("lease").applied_schema_ver, 2);
+  assert_eq!(newest.lease.expect("lease").applied_control_ts, 2);
   assert_eq!(watch.version(), 12);
 
   let stale = watch

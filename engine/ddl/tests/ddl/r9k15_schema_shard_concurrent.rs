@@ -2,7 +2,7 @@
 //! versions without contending on a cluster-global epoch key.
 
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget};
-use anydb_catalog::{Catalog, schema_diff_key, schema_epoch_key};
+use anydb_catalog::{Catalog, schema_diff_key};
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, load_table};
 use anydb_kv_mock::MockCluster;
 use hio::MockRuntime;
@@ -49,13 +49,6 @@ fn concurrent_ddl_of_two_orgs_has_zero_conflict() -> TestResult {
           .is_some()
       );
     }
-    assert!(
-      catalog
-        .get_raw(&schema_epoch_key(), budget)
-        .await?
-        .is_none(),
-      "concurrent DDL must not create a global epoch row"
-    );
     Ok(())
   })
 }

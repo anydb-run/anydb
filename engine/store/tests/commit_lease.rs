@@ -104,7 +104,7 @@ fn expired_node_lease_falls_back_to_the_schema_fence() -> TestResult {
         node_id: node,
         owner_id: owner,
         expire_ts_ms: expire_ms,
-        applied_schema_ver: 1,
+        applied_control_ts: 1,
         oldest_active_start_ts: 0,
       },
       lease_now,

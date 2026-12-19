@@ -21,7 +21,7 @@ impl<B: KvClient + Clone + 'static> TiKvAdminPlane<B> {
     budget: TimeoutBudget,
   ) -> Result<Option<OrgId>> {
     let bound = self.org.lookup_bound_org(source, binding, budget).await?;
-    if identity.platform {
+    if identity.is_platform_admin() {
       return Ok(bound);
     }
     match bound {
@@ -127,7 +127,7 @@ impl<B: KvClient + Clone + 'static> OrgAdminSpi for TiKvAdminPlane<B> {
   ) -> Result<Page<OrgView>> {
     identity.require_viewer()?;
     let limit = Self::page_limit(limit);
-    if !identity.platform {
+    if !identity.is_platform_admin() {
       if after.is_some_and(|cursor| identity.org_id.get() <= cursor) {
         return Ok(Page::default());
       }
@@ -179,7 +179,7 @@ impl<B: KvClient + Clone + 'static> OrgAdminSpi for TiKvAdminPlane<B> {
     budget: TimeoutBudget,
   ) -> Result<DbReceipt> {
     identity.require_org_admin()?;
-    if !identity.platform
+    if !identity.is_platform_admin()
       && self
         .resolve_db_request_org(identity, req.source, req.binding, budget)
         .await?
@@ -202,7 +202,7 @@ impl<B: KvClient + Clone + 'static> OrgAdminSpi for TiKvAdminPlane<B> {
     budget: TimeoutBudget,
   ) -> Result<Option<DbReceipt>> {
     identity.require_viewer()?;
-    if !identity.platform
+    if !identity.is_platform_admin()
       && self
         .resolve_db_request_org(identity, req.source, req.binding, budget)
         .await?

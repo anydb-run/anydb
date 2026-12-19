@@ -29,7 +29,7 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 
 fn partial_pred_bytes() -> Vec<u8> {
   let node_li = [
-    ExprNode::Column(2),
+    ExprNode::Column(3),
     ExprNode::Int8(0),
     ExprNode::Binary {
       op: BinaryOp::Gt,

@@ -23,7 +23,7 @@ fn fence_of(org: u64, db: u64, schema: u64, table: u64, version: u64) -> SchemaF
 }
 
 /// Builds a live validator whose lease reports the given applied epoch.
-fn live_validator(applied_schema_ver: u64) -> Result<SchemaValidator> {
+fn live_validator(applied_control_ts: u64) -> Result<SchemaValidator> {
   let node_id = NodeId::new(7).ok_or(Error::CorruptValue)?;
   let me = owner(1);
   let validator = SchemaValidator::new(node_id, me);
@@ -31,7 +31,7 @@ fn live_validator(applied_schema_ver: u64) -> Result<SchemaValidator> {
     node_id,
     owner_id: me,
     expire_ts_ms: 1_000,
-    applied_schema_ver,
+    applied_control_ts,
     oldest_active_start_ts: 0,
   };
   assert!(validator.observe_lease(&lease, 10));
@@ -103,7 +103,7 @@ fn the_epoch_watermark_never_lowers_and_never_proves_a_table() -> Result<()> {
     node_id: NodeId::new(7).ok_or(Error::CorruptValue)?,
     owner_id: owner(1),
     expire_ts_ms: 1_000,
-    applied_schema_ver: 4,
+    applied_control_ts: 4,
     oldest_active_start_ts: 0,
   };
   assert!(validator.observe_lease(&lagging, 10));
@@ -114,7 +114,7 @@ fn the_epoch_watermark_never_lowers_and_never_proves_a_table() -> Result<()> {
     node_id: NodeId::new(8).ok_or(Error::CorruptValue)?,
     owner_id: owner(1),
     expire_ts_ms: 1_000,
-    applied_schema_ver: 99,
+    applied_control_ts: 99,
     oldest_active_start_ts: 0,
   };
   assert!(!validator.observe_lease(&foreign, 10));
@@ -177,7 +177,7 @@ fn a_full_epoch_invalidation_expires_the_local_proof_window() -> Result<()> {
     node_id: NodeId::new(7).ok_or(Error::CorruptValue)?,
     owner_id: owner(1),
     expire_ts_ms: 2_000,
-    applied_schema_ver: 12,
+    applied_control_ts: 12,
     oldest_active_start_ts: 0,
   };
   assert!(validator.observe_lease(&fresh, 10));

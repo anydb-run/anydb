@@ -167,23 +167,6 @@ pub fn schema_ver_key(org_id: u64, db_id: u64) -> Vec<u8> {
   out
 }
 
-/// Marker byte of the cluster-global schema epoch row.
-///
-/// Per-database rows carry a sixteen-byte tail, so a one-byte tag can never
-/// collide with a database identifier.
-const SCHEMA_EPOCH_ROW_TAG: u8 = b'G';
-
-/// Key of the cluster-global schema epoch row.
-///
-/// The row carries no org or database dimension: one monotonic sequence
-/// orders every descriptor change of the cluster, so two writers can never
-/// publish the same epoch number even when they touch different orgs.
-pub fn schema_epoch_key() -> Vec<u8> {
-  let mut out = table_prefix_with(SYS_SCHEMA_VER, 1);
-  out.push(SCHEMA_EPOCH_ROW_TAG);
-  out
-}
-
 /// Prefix covering every per-database schema version row of one org.
 pub fn schema_ver_prefix(org_id: u64) -> Vec<u8> {
   let mut out = table_prefix_with(SYS_SCHEMA_VER, ID_LEN);

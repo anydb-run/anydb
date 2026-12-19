@@ -5,13 +5,13 @@ use core::cell::RefCell;
 use anydb_base::{ColId, LeaseOwnerId, NodeId, OwnedDatum, TimeoutBudget};
 use anydb_catalog::{
   AUTOID_KIND_COLUMN, Catalog, NodeLease, TableLockAcquire, TableLockHolderId, TableLockScope,
-  advisory_owner_raw, autoid_key, node_lease_key,
+  advisory_owner_raw, autoid_key, db_key, node_lease_key, schema_key,
 };
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor};
 use anydb_index::Handle;
 use anydb_kv::{GcBarrier, GcPd, GcState, KvResult, TxnSafePointAdvance};
-use anydb_kv_mock::MockCluster;
-use anydb_store::{TableStore, ssi_write_key};
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_store::{SqlTxn, SqlTxnCfg, TableStore, ssi_write_key};
 use hio::{
   MockRuntime,
   chan::{OneshotRx, OneshotTx, oneshot},
@@ -19,8 +19,8 @@ use hio::{
 };
 
 use super::common::{
-  DB_ID, TestError, TestResult, abort_token, backend, begin, call, node_lock_owner, row_a, row_n,
-  seed_parent, table_meta,
+  DB_ID, SCHEMA_ID, TestError, TestResult, abort_token, backend, begin, call, node_lock_owner,
+  row_a, row_n, seed_parent, table_meta,
 };
 
 /// PD double that parks the flashback on its first GC-state read.
@@ -193,6 +193,79 @@ fn r9k8a_flashback_holds_exclusive_table_lock_and_releases_it() -> TestResult {
 }
 
 #[test]
+fn flashback_restores_sys_autoid_on_control_plane_keyspace() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    cluster.add_keyspace("anydb_pg");
+    let sys = backend(&cluster)?;
+    let data = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb_pg")?);
+    let budget = TimeoutBudget::empty();
+    let data_catalog = Catalog::new(data.clone())?;
+    let sys_catalog = Catalog::new(sys.clone())?;
+    data_catalog
+      .put_raw(&db_key(1, DB_ID), b"db", budget)
+      .await?;
+    data_catalog
+      .put_raw(&schema_key(1, DB_ID, SCHEMA_ID), b"schema", budget)
+      .await?;
+    let meta = table_meta(1, 41, 41_984, Some(5));
+    let store = TableStore::new(meta.clone(), ColId::new(1))?;
+    let executor = DdlExecutor::new(data.clone(), DEFAULT_DDL_SHARD_CNT, 1)?
+      .with_sys_backend(sys.clone())?;
+    executor.create_table(&meta, budget).await?;
+
+    let mut txn = SqlTxn::begin(data.clone(), SqlTxnCfg::new()).await?;
+    store.insert(&mut txn, &Handle::Int(1), &row_a())?;
+    txn.commit().await?;
+    let auto = autoid_key(1, DB_ID, AUTOID_KIND_COLUMN, 41, 1);
+    sys_catalog
+      .put_raw(&auto, &5_i64.to_be_bytes(), budget)
+      .await?;
+    let target_ts = cluster.tso_one();
+
+    let mut txn = SqlTxn::begin(data.clone(), SqlTxnCfg::new()).await?;
+    store
+      .update(&mut txn, &Handle::Int(1), &row_n(1, "beta"))
+      .await?;
+    txn.commit().await?;
+    let auto_extra = autoid_key(1, DB_ID, AUTOID_KIND_COLUMN, 41, 2);
+    sys_catalog
+      .put_raw_li(
+        &[
+          (auto.clone(), 15_i64.to_be_bytes().to_vec()),
+          (auto_extra.clone(), 30_i64.to_be_bytes().to_vec()),
+        ],
+        budget,
+      )
+      .await?;
+
+    let abort = abort_token();
+    executor
+      .flashback_shared(&cluster, &meta, target_ts, node_lock_owner(1)?, call(&abort))
+      .await?;
+
+    assert_eq!(
+      sys_catalog.get_raw(&auto, budget).await?,
+      Some(5_i64.to_be_bytes().to_vec()),
+      "SYS_AUTOID on the control-plane keyspace must be restored"
+    );
+    assert!(
+      sys_catalog.get_raw(&auto_extra, budget).await?.is_none(),
+      "auto-id rows written after the target TSO must be removed"
+    );
+    let mut txn = SqlTxn::begin(data.clone(), SqlTxnCfg::new()).await?;
+    let restored = store
+      .get(&mut txn, &Handle::Int(1), &[ColId::new(2)])
+      .await?
+      .ok_or("missing row")?;
+    assert_eq!(restored[0].1, OwnedDatum::Text("alpha".into()));
+    txn.rollback().await?;
+    Ok(())
+  })
+}
+
+#[test]
 fn r9k8a_flashback_restores_ssi_epochs_and_autoid_watermarks() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
@@ -320,7 +393,7 @@ fn r10k18_dead_node_flashback_lock_is_reclaimed() -> TestResult {
       node_id: node1,
       owner_id: owner1,
       expire_ts_ms: u64::MAX,
-      applied_schema_ver: 0,
+      applied_control_ts: 0,
       oldest_active_start_ts: 0,
     };
     catalog

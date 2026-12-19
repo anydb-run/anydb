@@ -142,7 +142,7 @@ impl<B: KvClient + Clone + 'static> BillAdminSpi for TiKvAdminPlane<B> {
       return Err(Error::Snapshot);
     }
     let limit = Self::page_limit(limit);
-    let prefix = if identity.platform && org_id.is_none() {
+    let prefix = if identity.is_platform_admin() && org_id.is_none() {
       bill_all_prefix()
     } else {
       let target = identity.resolve_org(org_id)?;
@@ -273,7 +273,7 @@ impl<B: KvClient + Clone + 'static> BillAdminSpi for TiKvAdminPlane<B> {
       return Err(Error::Snapshot);
     }
     let limit = Self::page_limit(limit);
-    let prefix = if identity.platform && org_id.is_none() {
+    let prefix = if identity.is_platform_admin() && org_id.is_none() {
       payment_all_prefix()
     } else {
       let target = identity.resolve_org(org_id)?;

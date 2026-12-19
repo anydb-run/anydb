@@ -2,15 +2,17 @@
 
 use std::error;
 
-use anydb_base::{ColId, SqlType};
+use anydb_base::{ColId, OwnedDatum, SqlType};
 use anydb_expr::{ExprId, ExprNode, FuncId};
-use anydb_index::{Error, ExprPlan, compile_expr, deparse_expr, encode_expr};
+use anydb_index::{
+  Error, ExprPlan, Row, compile_expr, deparse_expr, encode_expr, remap_expr_slots,
+};
 
 fn row_cmp_plan(op: FuncId) -> Result<ExprPlan, Box<dyn error::Error>> {
   let node_li = [
-    ExprNode::Column(0),
-    ExprNode::Int4(10),
     ExprNode::Column(1),
+    ExprNode::Int4(10),
+    ExprNode::Column(2),
     ExprNode::Int4(20),
     ExprNode::FuncCall {
       id: op,
@@ -64,7 +66,7 @@ fn row_comparison_deparse_rejects_odd_arity() -> Result<(), Box<dyn error::Error
 #[test]
 fn cast_type_mod_survives_the_wire_roundtrip() -> Result<(), Box<dyn error::Error>> {
   let node_li = [
-    ExprNode::Column(0),
+    ExprNode::Column(3),
     ExprNode::Cast {
       arg: ExprId(0),
       to: SqlType::Int4,
@@ -107,5 +109,59 @@ fn over_deep_expression_chain_is_rejected() -> Result<(), Box<dyn error::Error>>
     .err()
     .map(|err| matches!(err, Error::InvalidSpec(_)));
   assert_eq!(err, Some(true), "an over-deep chain must be rejected");
+  Ok(())
+}
+
+#[test]
+fn persisted_column_id_survives_dropped_prefix_columns() -> Result<(), Box<dyn error::Error>> {
+  let node_li = [
+    ExprNode::Column(3),
+    ExprNode::Int8(1),
+    ExprNode::Binary {
+      op: anydb_expr::BinaryOp::Add,
+      left: ExprId(0),
+      right: ExprId(1),
+    },
+  ];
+  let raw = encode_expr(&node_li, &[], ExprId(2))?;
+  let active_col_li = vec![ColId::new(1), ColId::new(3), ColId::new(4)];
+  let plan = compile_expr(&raw, active_col_li.clone())?;
+  assert_eq!(plan.referenced_col_li(), &[ColId::new(3)]);
+  let row = Row::new()
+    .with_field(ColId::new(1), OwnedDatum::Int8(9))
+    .with_field(ColId::new(3), OwnedDatum::Int8(41))
+    .with_field(ColId::new(4), OwnedDatum::Int8(100));
+  assert_eq!(plan.eval(&row)?, OwnedDatum::Int8(42));
+
+  let dropped = encode_expr(&[ExprNode::Column(2)], &[], ExprId(0))?;
+  assert!(matches!(
+    compile_expr(&dropped, active_col_li),
+    Err(Error::InvalidSpec(_))
+  ));
+  Ok(())
+}
+
+#[test]
+fn legacy_expression_version_is_rejected() -> Result<(), Box<dyn error::Error>> {
+  let mut raw = encode_expr(&[ExprNode::Int8(1)], &[], ExprId(0))?;
+  raw[2] = 2;
+  assert!(matches!(
+    compile_expr(&raw, Vec::new()),
+    Err(Error::BadExprRaw)
+  ));
+  Ok(())
+}
+
+#[test]
+fn remap_expr_slots_rewrites_permanent_column_ids() -> Result<(), Box<dyn error::Error>> {
+  let raw = encode_expr(&[ExprNode::Column(3)], &[], ExprId(0))?;
+  let remapped = remap_expr_slots(
+    &raw,
+    &[ColId::new(1), ColId::new(3), ColId::new(4)],
+    &[(ColId::new(3), ColId::new(7))],
+    &[ColId::new(7)],
+  )?;
+  let plan = compile_expr(&remapped, vec![ColId::new(7)])?;
+  assert_eq!(plan.referenced_col_li(), &[ColId::new(7)]);
   Ok(())
 }

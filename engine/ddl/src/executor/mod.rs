@@ -57,6 +57,9 @@ const CATALOG_EPOCH_CAP: usize = 1 << 16;
 
 /// DDL executor bound to one TiKV backend and one shard configuration.
 pub struct DdlExecutor<B: KvClient> {
+  /// Control-plane backend owning `SYS_AUTOID` and identifier allocation.
+  sys_backend: B,
+  /// Data-plane backend owning user tables and indexes.
   backend: B,
   alloc: SysIdAllocator<TiKvAutoIdStore<B>>,
   /// Catalog epoch stamped on every descriptor this executor publishes, keyed
@@ -102,6 +105,7 @@ impl<B: KvClient> DdlExecutor<B> {
     let (node_wake, _initial_rx) = watch::channel(0_u64);
     Ok(Self {
       alloc: SysIdAllocator::new(TiKvAutoIdStore::new(backend.clone()), AutoIdCfg::default())?,
+      sys_backend: backend.clone(),
       backend,
       catalog_epoch_li: CatalogEpochLi::new(CATALOG_EPOCH_CAP)?,
       epoch_floor: catalog_epoch,
@@ -170,6 +174,25 @@ impl<B: KvClient> DdlExecutor<B> {
   #[inline]
   pub fn backend(&self) -> &B {
     &self.backend
+  }
+
+  /// Binds identifier allocation and `SYS_AUTOID` operations to the system
+  /// keyspace while user row and index I/O stays on the data keyspace.
+  ///
+  /// # Errors
+  ///
+  /// Returns the identifier allocator construction failure.
+  pub fn with_sys_backend(mut self, sys_backend: B) -> Result<Self> {
+    self.alloc =
+      SysIdAllocator::new(TiKvAutoIdStore::new(sys_backend.clone()), AutoIdCfg::default())?;
+    self.sys_backend = sys_backend;
+    Ok(self)
+  }
+
+  /// Borrows the control-plane backend that owns `SYS_AUTOID`.
+  #[inline]
+  pub fn sys_backend(&self) -> &B {
+    &self.sys_backend
   }
 
   /// Shared DDL shard count.

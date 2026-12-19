@@ -506,7 +506,7 @@ impl<B: KvClient> DdlExecutor<B> {
           vec![range],
         );
         task.stamp_keyspace(self.backend().keyspace());
-        let (ver, mut mutation_li) = self
+        let (mut ver, mut mutation_li) = self
           .schema_mutation_li(&current, start_ts, SchemaDiffKind::Alter, budget)
           .await?;
         let obj = obj_key(
@@ -527,6 +527,7 @@ impl<B: KvClient> DdlExecutor<B> {
         mutation_li
           .push(MutationEntry::put(&gc_key, &task.encode()?).with_assertion(Assertion::NotExist));
         let commit_ts = self.commit_schema_li(start_ts, mutation_li, budget).await?;
+        ver.epoch = commit_ts;
         if let Err(err) = self.finalise_task(&task, commit_ts, budget).await {
           log::warn!(
             "GC task {} stayed open after its DDL committed: {err}",

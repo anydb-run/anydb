@@ -29,7 +29,7 @@ fn live_validator() -> Result<SchemaValidator> {
     node_id,
     owner_id: me,
     expire_ts_ms: 1_000,
-    applied_schema_ver: 9,
+    applied_control_ts: 9,
     oldest_active_start_ts: 0,
   };
   assert!(validator.observe_lease(&lease, 10));

@@ -340,7 +340,7 @@ impl<B: KvClient + Clone + 'static> GroupAdminSpi for TiKvAdminPlane<B> {
     budget: TimeoutBudget,
   ) -> Result<Vec<OrgCpuGroup>> {
     identity.require_viewer()?;
-    let prefix = if identity.platform {
+    let prefix = if identity.is_platform_admin() {
       match org_id {
         Some(target) => group_org_prefix(target.get()),
         None => group_org_all_prefix(),
@@ -452,7 +452,7 @@ impl<B: KvClient + Clone + 'static> GroupAdminSpi for TiKvAdminPlane<B> {
     budget: TimeoutBudget,
   ) -> Result<Vec<UserCpuGroup>> {
     identity.require_viewer()?;
-    let prefix = match (identity.platform, org_id, user_id) {
+    let prefix = match (identity.is_platform_admin(), org_id, user_id) {
       (true, None, None) => group_user_all_prefix(),
       (true, None, Some(uid)) => match self.org.org_of_user(uid, budget).await? {
         Some(owner) => group_user_prefix(owner.get(), uid.get()),
@@ -493,62 +493,13 @@ impl<B: KvClient + Clone + 'static> GroupAdminSpi for TiKvAdminPlane<B> {
   ) -> Result<u32> {
     Self::check_budget(budget)?;
     let ts = self.control.tso().await?;
-    let group_id_li: Vec<u32> = match owner {
-      None => vec![DEFAULT_GROUP],
-      Some((org_id, user_id)) => {
-        let grant_pair_li = self
-          .scan_range_at(
-            prefix_range(group_org_prefix(org_id.get())),
-            u32::MAX,
-            ts,
-            budget,
-          )
-          .await?;
-        let user_pair_li = self
-          .scan_range_at(
-            prefix_range(group_user_prefix(org_id.get(), user_id.get())),
-            u32::MAX,
-            ts,
-            budget,
-          )
-          .await?;
-        let mut grant_set = BTreeSet::new();
-        for (key, _) in grant_pair_li {
-          let (_, group_id) = parse_group_org_key(&key).ok_or(Error::Corrupt)?;
-          grant_set.insert(group_id);
-        }
-        let mut matched_li = Vec::new();
-        for (key, _) in user_pair_li {
-          let (_, _, group_id) = parse_group_user_key(&key).ok_or(Error::Corrupt)?;
-          if grant_set.contains(&group_id) {
-            matched_li.push(group_id);
-          }
-        }
-        if matched_li.is_empty() {
-          vec![DEFAULT_GROUP]
-        } else {
-          matched_li
-        }
-      }
-    };
+    let group_id_li = self.effective_group_li(owner, ts, budget).await?;
     let key_li: Vec<Vec<u8>> = group_id_li
       .iter()
       .map(|&group_id| group_key(group_id))
       .collect();
     let val_li = self.batch_get_at(key_li, ts, budget).await?;
-    let mut max_ms = 0_u32;
-    for raw_opt in val_li {
-      let raw = raw_opt.ok_or(Error::GroupNotFound)?;
-      let ms = decode_cpu_ms(&raw)?;
-      if ms == 0 {
-        return Err(Error::InvalidBudget);
-      }
-      max_ms = max_ms.max(ms);
-    }
-    if max_ms == 0 {
-      return Err(Error::GroupNotFound);
-    }
-    Ok(max_ms)
+    decode_effective_cpu_ms(val_li)
   }
 
   async fn set_org_weight(
@@ -595,4 +546,100 @@ impl<B: KvClient + Clone + 'static> GroupAdminSpi for TiKvAdminPlane<B> {
     };
     NonZeroU32::new(decode_cpu_ms(&raw)?).ok_or(Error::Corrupt)
   }
+}
+
+impl<B: KvClient + Clone + 'static> TiKvAdminPlane<B> {
+  /// Resolves one user's effective CPU limit and organization scheduling weight
+  /// from one PD TSO snapshot and one batched key read.
+  ///
+  /// # Errors
+  ///
+  /// Forwards budget, TSO, scan, read or corrupt record failures.
+  pub async fn effective_policy(
+    &self,
+    owner: Option<(OrgId, UserId)>,
+    org_id: OrgId,
+    budget: TimeoutBudget,
+  ) -> Result<(NonZeroU32, NonZeroU32)> {
+    Self::check_budget(budget)?;
+    if org_id.get() == 0 {
+      return Err(OrgError::UnknownOrg.into());
+    }
+    let ts = self.control.tso().await?;
+    let group_id_li = self.effective_group_li(owner, ts, budget).await?;
+    let mut key_li: Vec<Vec<u8>> = group_id_li
+      .iter()
+      .map(|&group_id| group_key(group_id))
+      .collect();
+    key_li.push(org_weight_key(org_id.get()));
+    let mut val_li = self.batch_get_at(key_li, ts, budget).await?;
+    let weight_raw = val_li.pop().flatten();
+    let max_ms = decode_effective_cpu_ms(val_li)?;
+    let limit = NonZeroU32::new(max_ms).ok_or(Error::GroupNotFound)?;
+    let weight = match weight_raw {
+      None => ORG_WEIGHT_DEFAULT,
+      Some(raw) => NonZeroU32::new(decode_cpu_ms(&raw)?).ok_or(Error::Corrupt)?,
+    };
+    Ok((limit, weight))
+  }
+
+  async fn effective_group_li(
+    &self,
+    owner: Option<(OrgId, UserId)>,
+    ts: u64,
+    budget: TimeoutBudget,
+  ) -> Result<Vec<u32>> {
+    let Some((org_id, user_id)) = owner else {
+      return Ok(vec![DEFAULT_GROUP]);
+    };
+    let grant_pair_li = self
+      .scan_range_at(
+        prefix_range(group_org_prefix(org_id.get())),
+        u32::MAX,
+        ts,
+        budget,
+      )
+      .await?;
+    let user_pair_li = self
+      .scan_range_at(
+        prefix_range(group_user_prefix(org_id.get(), user_id.get())),
+        u32::MAX,
+        ts,
+        budget,
+      )
+      .await?;
+    let mut grant_set = BTreeSet::new();
+    for (key, _) in grant_pair_li {
+      let (_, group_id) = parse_group_org_key(&key).ok_or(Error::Corrupt)?;
+      grant_set.insert(group_id);
+    }
+    let mut matched_li = Vec::new();
+    for (key, _) in user_pair_li {
+      let (_, _, group_id) = parse_group_user_key(&key).ok_or(Error::Corrupt)?;
+      if grant_set.contains(&group_id) {
+        matched_li.push(group_id);
+      }
+    }
+    if matched_li.is_empty() {
+      Ok(vec![DEFAULT_GROUP])
+    } else {
+      Ok(matched_li)
+    }
+  }
+}
+
+fn decode_effective_cpu_ms(val_li: Vec<Option<Vec<u8>>>) -> Result<u32> {
+  let mut max_ms = 0_u32;
+  for raw_opt in val_li {
+    let raw = raw_opt.ok_or(Error::GroupNotFound)?;
+    let ms = decode_cpu_ms(&raw)?;
+    if ms == 0 {
+      return Err(Error::InvalidBudget);
+    }
+    max_ms = max_ms.max(ms);
+  }
+  if max_ms == 0 {
+    return Err(Error::GroupNotFound);
+  }
+  Ok(max_ms)
 }

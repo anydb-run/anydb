@@ -137,7 +137,7 @@ pub async fn begin_detach<H: PartitionHost>(
       part.bound.clone(),
     )
   };
-  host
+  let commit_ts = host
     .commit_catalog(
       PartitionCatalogReq {
         path,
@@ -157,10 +157,10 @@ pub async fn begin_detach<H: PartitionHost>(
   if let Some(scheme) = dir.scheme_mut(parent) {
     scheme.schema_epoch = epoch;
   }
-  dir.begin_detach(path, fence_ts)?;
+  dir.begin_detach(path, commit_ts)?;
   let mut fsm = DetachFsm::new(path.to_vec(), phys_table_id);
   fsm.phys_li = dir.phys_subtree(path)?;
-  fsm.begin(fence_ts)?;
+  fsm.begin(commit_ts)?;
   Ok(fsm)
 }
 

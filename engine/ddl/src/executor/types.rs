@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use anydb_base::{ColId, DatabaseId, KeyRange, OrgId, ScopeId, TableId, TimeoutBudget};
 use anydb_catalog::{
-  CatalogNameKind, ColumnMeta, ConstraintKind, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, IndexMeta,
+  CatalogNameKind, ColumnMeta, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, IndexMeta,
   IndexState, SchemaState, TableExtList, TableMeta, meta_name_key, obj_key, oid_key, oid_value,
 };
 use anydb_kv::{GcPd, GetReq, KvClient, KvError, MutationEntry, ReadMode};
@@ -20,25 +20,7 @@ use crate::error::{Error, Result};
 pub(crate) const FLASHBACK_SCAN_PAGE: u32 = 1_024;
 /// Maximum mutations committed by one bounded flashback batch.
 pub(crate) const FLASHBACK_COMMIT_BATCH: usize = 512;
-/// Primary key or leading column used as the row handle of a table.
-pub fn handle_col(meta: &TableMeta) -> ColId {
-  let is_active = |cid: ColId| meta.column(cid).is_some_and(|col| !col.dropped);
-  meta
-    .constraint_li
-    .iter()
-    .find(|constraint| constraint.kind == ConstraintKind::PrimaryKey)
-    .and_then(|constraint| constraint.col_li.first().copied())
-    .filter(|cid| is_active(*cid))
-    .or_else(|| {
-      meta
-        .constraint_li
-        .iter()
-        .find(|constraint| constraint.kind == ConstraintKind::Unique)
-        .and_then(|constraint| constraint.col_li.first().copied())
-        .filter(|cid| is_active(*cid))
-    })
-    .unwrap_or_else(|| ColId::new(1))
-}
+pub use anydb_catalog::handle_col;
 /// Backfill scan back-pressure threshold in milliseconds.
 ///
 /// A zero threshold lets a backfill scan keep preempting online traffic on a
@@ -223,10 +205,9 @@ pub struct FlashbackOutcome {
 
 /// Target of one schema convergence wait.
 ///
-/// The epoch is drawn from the cluster-global monotonic schema sequence, so it
-/// uniquely identifies one published descriptor change of the whole cluster. A
-/// node that reports a lower `applied_schema_ver` has not applied this exact
-/// change, and no change of another org can ever present the same number.
+/// The epoch is the PD TSO commit timestamp of one published descriptor change,
+/// so it uniquely identifies that change across every database and org. A node
+/// that reports a lower `applied_control_ts` has not consumed the change yet.
 /// `org_id` and `db_id` name the published change for diagnostics only and
 /// never take part in the barrier comparison.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,7 +216,7 @@ pub struct SchemaEpoch {
   pub org_id: OrgId,
   /// Database whose descriptor was published (diagnostic only).
   pub db_id: DatabaseId,
-  /// Cluster-global epoch every live node must have applied.
+  /// Commit TSO every live node must have consumed.
   pub epoch: u64,
 }
 

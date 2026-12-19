@@ -23,7 +23,9 @@ pub const EXPR_MAGIC: u16 = 0x4558;
 /// Version understood by this decoder.
 ///
 /// Version 2 adds the `Cast::type_mod` suffix that version 1 dropped.
-pub const EXPR_VERSION: u8 = 2;
+/// Version 3 persists permanent column identifiers in `ExprNode::Column`
+/// instead of dense active-column slot positions.
+pub const EXPR_VERSION: u8 = 3;
 
 /// Node tags of the serialized format.
 mod tag {

@@ -7,8 +7,7 @@ use std::io::Error as IoError;
 use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, TimeoutBudget};
 use anydb_catalog::{
   Catalog, Error as CatalogError, SchemaDiffKind, SchemaPublishReq, SchemaVer, SchemaVerState,
-  commit_mutation_li_at, is_cas_conflict, schema_diff_key, schema_epoch_key, schema_publish_li,
-  schema_ver_key,
+  commit_mutation_li_at, is_cas_conflict, schema_diff_key, schema_publish_li, schema_ver_key,
 };
 use anydb_kv::{KvClient, KvError};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
@@ -169,13 +168,6 @@ fn schema_publish_li_rejects_same_version_write() -> TestResult {
         .await?
         .version,
       2
-    );
-    assert!(
-      catalog
-        .get_raw(&schema_epoch_key(), budget)
-        .await?
-        .is_none(),
-      "publishing must not create the global epoch key"
     );
     assert!(
       catalog

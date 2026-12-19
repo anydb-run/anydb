@@ -60,8 +60,8 @@ pub use key::{
   parse_db_name_key, parse_meta_name_key, parse_meta_object_key, parse_obj_key, parse_oid_db_key,
   parse_schema_key, parse_schema_ver_key, parse_table_lock_holder_key, policy_key, policy_prefix,
   pub_key, pub_prefix, repl_slot_key, repl_slot_prefix, repl_snapshot_key, repl_snapshot_prefix,
-  schema_db_prefix, schema_diff_db_prefix, schema_diff_key, schema_diff_prefix, schema_epoch_key,
-  schema_key, schema_ver_db_prefix, schema_ver_key, schema_ver_prefix, seq_key, seq_prefix,
+  schema_db_prefix, schema_diff_db_prefix, schema_diff_key, schema_diff_prefix, schema_key,
+  schema_ver_db_prefix, schema_ver_key, schema_ver_prefix, seq_key, seq_prefix,
   sub_key, sub_lease_key, sub_prefix, system_zone, table_boundary, table_id_of,
   table_lock_guard_key, table_lock_holder_key, table_lock_holder_prefix, table_prefix_with,
   table_range, table_scoped_name, trigger_key, trigger_prefix, view_key, view_prefix,
@@ -79,7 +79,7 @@ pub use model::{
   IndexMeta, IndexState, MariaDbTableExt, MetaKind, MetaObject, MetaObjectKey, OBJ_HEADER_LEN,
   ObjHeader, OracleTableExt, OrgPolicy, PartitionMeta, PgTableExt, ReplicaIdentity, SCHEMA_VER_LEN,
   SchemaDiff, SchemaDiffKind, SchemaState, SchemaVer, TableExt, TableExtList, TableKey, TableMeta,
-  is_int_handle_type,
+  handle_col, is_int_handle_type,
 };
 pub use node_watch::{NodeLeaseState, NodeLeaseWatch, decode_live_cancel_signal};
 pub use table_lock::{

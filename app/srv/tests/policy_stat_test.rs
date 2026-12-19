@@ -133,7 +133,7 @@ fn attach_policy_reads_effective_limit_from_tikv_admin_plane() {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb").expect("codec");
     let client = MockTiKvClient::new(cluster, codec);
-    let plane = TiKvAdminPlane::new(client);
+    let plane = TiKvAdminPlane::new(client, seed_org_id(DEFAULT_ORG), DEFAULT_ORG);
     let budget = TimeoutBudget::empty();
     let plat = AdminIdentity {
       org_id: seed_org_id(DEFAULT_ORG),

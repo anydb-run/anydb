@@ -34,7 +34,7 @@ fn node_lease_matches_the_big_endian_row_layout() {
     node_id: NodeId::new(9).expect("node id"),
     owner_id: OWNER,
     expire_ts_ms: 0x11,
-    applied_schema_ver: 0x22,
+    applied_control_ts: 0x22,
     oldest_active_start_ts: 0x33,
   };
   let want = join(&[

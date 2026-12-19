@@ -1,13 +1,11 @@
 //! Per-database schema version shards: DDL of different orgs advances
 //! independent sequences and the convergence wait compares the published
-//! version with the node watermark.
+//! commit TSO with the node control-plane watermark.
 
 use std::time::{Duration, Instant};
 
 use anydb_base::{DatabaseId, LeaseOwnerId, NodeId, OrgId, TimeoutBudget, Tso};
-use anydb_catalog::{
-  Catalog, NodeLease, SchemaVer, node_lease_key, schema_epoch_key, schema_ver_key,
-};
+use anydb_catalog::{Catalog, NodeLease, SchemaVer, node_lease_key, schema_ver_key};
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, SchemaEpoch};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use hio::{MockRuntime, time::sleep};
@@ -60,13 +58,6 @@ fn ddl_shards_schema_versions_by_org_and_database() -> TestResult {
     assert_eq!(ver_a2.version, 2);
     let ver_b2 = ver_row(&catalog, &schema_ver_key(2, DB_ID), budget).await?;
     assert_eq!(ver_b2.version, 1);
-    assert!(
-      catalog
-        .get_raw(&schema_epoch_key(), budget)
-        .await?
-        .is_none(),
-      "DDL must not publish a cluster-global epoch row"
-    );
     Ok(())
   })
 }
@@ -82,7 +73,7 @@ fn barrier_compares_only_the_published_version() -> TestResult {
       node_id,
       owner_id: LeaseOwnerId::new([9; 16]),
       expire_ts_ms: u64::MAX,
-      applied_schema_ver: 4,
+      applied_control_ts: 4,
       oldest_active_start_ts: 0,
     };
     catalog
@@ -107,7 +98,7 @@ fn barrier_compares_only_the_published_version() -> TestResult {
     let feed = async {
       sleep(Duration::from_millis(1)).await;
       let converged = NodeLease {
-        applied_schema_ver: 5,
+        applied_control_ts: 5,
         ..lagging
       };
       executor.apply_node_lease_row(1, &converged, Tso::new(u64::MAX / 2))
@@ -115,6 +106,66 @@ fn barrier_compares_only_the_published_version() -> TestResult {
     let (barrier_result, applied) = hio::join(barrier, feed).await;
     barrier_result?;
     assert!(applied?, "the committed lease row must advance the watch");
+    Ok(())
+  })
+}
+
+#[test]
+fn barrier_waits_for_database_b_commit_ts_despite_high_version_database_a() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let catalog = Catalog::new(backend(&cluster)?)?;
+    let budget = TimeoutBudget::empty();
+    // Database A already reached version 10 from an old snapshot, while
+    // database B's pending change commits at TSO 100.
+    for (org, db, version, start_ts) in [(1, 1, 10, 10), (1, 2, 1, 40)] {
+      let ver = SchemaVer {
+        version,
+        updated_ts_ms: start_ts,
+      };
+      catalog
+        .put_raw(
+          &schema_ver_key(org, db),
+          &ver.encode(),
+          budget,
+        )
+        .await?;
+    }
+    let node_id = NodeId::new(2).ok_or("invalid node id")?;
+    let lagging = NodeLease {
+      node_id,
+      owner_id: LeaseOwnerId::new([9; 16]),
+      expire_ts_ms: u64::MAX,
+      applied_control_ts: 50,
+      oldest_active_start_ts: 0,
+    };
+    catalog
+      .put_raw(&node_lease_key(2), &lagging.encode(), budget)
+      .await?;
+    let executor = DdlExecutor::new(backend(&cluster)?, DEFAULT_DDL_SHARD_CNT, 1)?;
+    let abort = abort_token();
+    let fence = SchemaEpoch {
+      org_id: OrgId::new(1),
+      db_id: DatabaseId::new(2),
+      epoch: 100,
+    };
+    // Database A's version 10 is not a valid substitute for consuming B's
+    // commit timestamp.
+    let short = TimeoutBudget::new(Some(Instant::now() + Duration::from_millis(40)), None, None);
+    let blocked = executor.schema_barrier(fence, short, &abort).await;
+    assert!(
+      blocked.is_err(),
+      "a high version of database A must never release database B's barrier"
+    );
+    // Reporting the applied control timestamp releases it immediately.
+    let converged = NodeLease {
+      applied_control_ts: 100,
+      ..lagging
+    };
+    assert!(executor.apply_node_lease_row(2, &converged, Tso::new(u64::MAX / 2))?);
+    let wait = TimeoutBudget::new(Some(Instant::now() + Duration::from_secs(5)), None, None);
+    executor.schema_barrier(fence, wait, &abort).await?;
     Ok(())
   })
 }

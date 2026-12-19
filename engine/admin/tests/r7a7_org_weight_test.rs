@@ -30,7 +30,7 @@ fn r7a7_org_weight_lifecycle() {
   rt.block_on(async {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb").expect("codec");
-    let plane = TiKvAdminPlane::new(MockTiKvClient::new(cluster, codec));
+    let plane = TiKvAdminPlane::new(MockTiKvClient::new(cluster, codec), OrgId::new(1), "org");
     let plat = identity(1, true);
     let tenant = identity(1, false);
     let org = plane.org_ensure(&plat, 30, 1, budget()).await.expect("org");

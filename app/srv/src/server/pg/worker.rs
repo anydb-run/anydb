@@ -9,6 +9,7 @@ use anydb::{
   instance::{DEFAULT_ORG, InvalidationRx},
 };
 use anydb_admin_core::TiKvAdminPlane;
+use anydb_org::seed_org_id;
 use anydb_base::{DatabaseId, EngineKind, OrgId};
 use anydb_kv::{GcPd, KvClient};
 use anydb_net::{
@@ -163,7 +164,11 @@ where
   // Hosted queries always have a group, independent of how usage is collected.
   scope.attach_policy(
     engine.cpu_policy(),
-    TiKvAdminPlane::new(engine.sys_kv_backend()),
+    TiKvAdminPlane::new(
+      engine.sys_kv_backend(),
+      seed_org_id(DEFAULT_ORG),
+      DEFAULT_ORG,
+    ),
   )?;
   // Register the PostgreSQL cleanup hook before any module listener starts so
   // DROP ORG and recovery see the same engine hook on every worker core.

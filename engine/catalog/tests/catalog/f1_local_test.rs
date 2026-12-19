@@ -49,7 +49,7 @@ fn schema_validator_is_local_and_lease_backed() -> TestResult {
     node_id,
     owner_id: me,
     expire_ts_ms: 100,
-    applied_schema_ver: 5,
+    applied_control_ts: 5,
     oldest_active_start_ts: 0,
   };
   assert!(validator.observe_lease(&lease, 10));
@@ -110,7 +110,7 @@ fn targeted_invalidation_evicts_only_matching_proofs() -> TestResult {
     node_id,
     owner_id: me,
     expire_ts_ms: 100,
-    applied_schema_ver: 5,
+    applied_control_ts: 5,
     oldest_active_start_ts: 0,
   };
   assert!(validator.observe_lease(&lease, 10));
@@ -169,7 +169,7 @@ fn schema_validator_rejects_a_version_below_the_epoch_floor() -> TestResult {
     node_id,
     owner_id: me,
     expire_ts_ms: 100,
-    applied_schema_ver: 5,
+    applied_control_ts: 5,
     oldest_active_start_ts: 0,
   };
   assert!(validator.observe_lease(&lease, 10));
@@ -201,7 +201,7 @@ fn full_invalidation_expires_the_lease_until_a_heartbeat() -> TestResult {
     node_id,
     owner_id: me,
     expire_ts_ms: 100,
-    applied_schema_ver: 7,
+    applied_control_ts: 7,
     oldest_active_start_ts: 0,
   };
   assert!(validator.observe_lease(&lease, 10));
@@ -233,7 +233,7 @@ fn table_proof_never_extends_the_lease() -> TestResult {
     node_id,
     owner_id: me,
     expire_ts_ms: 100,
-    applied_schema_ver: 5,
+    applied_control_ts: 5,
     oldest_active_start_ts: 0,
   };
   assert!(validator.observe_lease(&lease, 10));
@@ -288,7 +288,7 @@ fn advisory_manager_waits_for_a_change_instead_of_polling() -> TestResult {
           node_id: holder_node,
           owner_id: holder_owner,
           expire_ts_ms: 0,
-          applied_schema_ver: 0,
+          applied_control_ts: 0,
           oldest_active_start_ts: 0,
         },
         60_000,
@@ -363,7 +363,7 @@ fn advisory_manager_reclaims_a_dead_holder() -> TestResult {
           node_id: dead_node,
           owner_id: dead_owner,
           expire_ts_ms: 0,
-          applied_schema_ver: 0,
+          applied_control_ts: 0,
           oldest_active_start_ts: 0,
         }
         .encode(),
@@ -558,7 +558,7 @@ fn same_node_distinct_cores_exclude_advisory_locks_and_survive_sweep_until_node_
       node_id,
       owner_id: node_owner,
       expire_ts_ms: now_ms.saturating_add(60_000),
-      applied_schema_ver: 0,
+      applied_control_ts: 0,
       oldest_active_start_ts: 0,
     };
     shared_catalog
@@ -643,7 +643,7 @@ fn advisory_conflict_reclaims_live_lock_whose_node_heartbeat_is_dead() -> TestRe
           node_id: dead_node,
           owner_id: dead_owner,
           expire_ts_ms: 0,
-          applied_schema_ver: 0,
+          applied_control_ts: 0,
           oldest_active_start_ts: 0,
         }
         .encode(),

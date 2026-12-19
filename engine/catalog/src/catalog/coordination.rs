@@ -104,7 +104,7 @@ impl LeaseState for NodeLease {
       node_id: template.node_id,
       owner_id: template.owner_id,
       expire_ts_ms: now_ms.saturating_add(ttl_ms),
-      applied_schema_ver: template.applied_schema_ver,
+      applied_control_ts: template.applied_control_ts,
       oldest_active_start_ts: template.oldest_active_start_ts,
     })
   }
@@ -115,7 +115,7 @@ impl LeaseState for NodeLease {
     }
     Some(Self {
       expire_ts_ms: now_ms.saturating_add(ttl_ms),
-      applied_schema_ver: template.applied_schema_ver,
+      applied_control_ts: template.applied_control_ts,
       oldest_active_start_ts: template.oldest_active_start_ts,
       ..*self
     })

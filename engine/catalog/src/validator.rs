@@ -8,11 +8,10 @@
 //! caller must renew the node lease before it may skip the commit-time fence
 //! again.
 //!
-//! A node-wide `applied_schema_ver` is the cluster-global schema epoch
-//! watermark, while a table carries its own descriptor version. The two belong
-//! to different counters, so comparing them is a cross-dimension comparison
-//! that both rejects fresh plans and accepts stale ones; a miss in the
-//! per-table proof cache always falls back to the durable read.
+//! A node-wide `applied_control_ts` is the control-plane CDC watermark, while a
+//! table carries its own descriptor version. The two belong to different
+//! counters, so a miss in the per-table proof cache always falls back to the
+//! durable read.
 
 use core::{cell::Cell, cmp::max, fmt};
 
@@ -95,7 +94,7 @@ impl SchemaValidator {
       return false;
     }
     self.lease_expire_ms.set(lease.expire_ts_ms);
-    self.apply_ver(lease.applied_schema_ver);
+    self.apply_ver(lease.applied_control_ts);
     true
   }
 

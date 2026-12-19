@@ -378,7 +378,7 @@ impl<B: KvClient + Clone + 'static> UsageAdminSpi for TiKvAdminPlane<B> {
       return Err(Error::Snapshot);
     }
     let limit = Self::page_limit(limit);
-    let prefix = if identity.platform && org_id.is_none() {
+    let prefix = if identity.is_platform_admin() && org_id.is_none() {
       usage_manifest_all_prefix()
     } else {
       let target = identity.resolve_org(org_id)?;
@@ -461,7 +461,7 @@ impl<B: KvClient + Clone + 'static> UsageAdminSpi for TiKvAdminPlane<B> {
       return Err(Error::Snapshot);
     }
     let limit = Self::page_limit(limit);
-    let prefix = if identity.platform && org_id.is_none() {
+    let prefix = if identity.is_platform_admin() && org_id.is_none() {
       usage_detail_all_prefix()
     } else {
       let target = identity.resolve_org(org_id)?;
@@ -539,6 +539,10 @@ impl<B: KvClient + Clone + 'static> UsageAdminSpi for TiKvAdminPlane<B> {
     abort: &AbortToken,
   ) -> Result<RecoveryReport> {
     identity.require_platform()?;
+    let (platform_id, platform_name) = &self.platform_org;
+    if identity.org_id != *platform_id || identity.org_name != *platform_name {
+      return Err(Error::Forbidden("platform organization required"));
+    }
     if evidence.engine != engine {
       return Err(Error::InvalidInput("gap evidence engine mismatch"));
     }
@@ -553,11 +557,7 @@ impl<B: KvClient + Clone + 'static> UsageAdminSpi for TiKvAdminPlane<B> {
       identity.user_id.map(UserId::get),
       identity.scope,
     );
-    let (platform_id, platform_name) = match &self.platform_org {
-      Some((org_id, name)) => (org_id.get(), name.as_str()),
-      None => (identity.org_id.get(), identity.org_name.as_str()),
-    };
-    let operator = principal.authorize_platform(platform_id, platform_name)?;
+    let operator = principal.authorize_platform(platform_id.get(), platform_name.as_str())?;
     let store = self.build_usage_store();
     let recovery = GapRecovery { operator, evidence };
     Ok(store.recover_gap(&recovery, budget, abort).await?)

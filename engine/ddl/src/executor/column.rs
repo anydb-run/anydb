@@ -389,13 +389,13 @@ fn set_column_state(meta: &mut TableMeta, col_id: ColId, state: SchemaState) -> 
 /// A payload that cannot be compiled is rejected rather than assumed safe:
 /// dropping a column under an unverifiable expression would corrupt the index.
 fn expr_references_column(meta: &TableMeta, raw: &[u8], col_id: ColId) -> Result<bool> {
-  let slot_col_li: Vec<ColId> = meta
+  let live_col_id_li: Vec<ColId> = meta
     .column_li
     .iter()
     .filter(|column| !column.dropped)
     .map(|column| column.col_id)
     .collect();
-  let plan = anydb_index::compile_expr(raw, slot_col_li)
+  let plan = anydb_index::compile_expr(raw, live_col_id_li)
     .map_err(|_| Error::InvalidTable("cannot verify a column reference in an index expression"))?;
   Ok(plan.referenced_col_li().contains(&col_id))
 }

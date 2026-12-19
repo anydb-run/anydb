@@ -373,6 +373,46 @@ pub const fn is_int_handle_type(ty: SqlType) -> bool {
   )
 }
 
+/// Primary key or leading column used as the row handle of a table.
+///
+/// The declaration order mirrors PostgreSQL's replica identity fallback:
+/// primary key, unique constraint, unique index, first live column, and the
+/// historical `ColId(1)` default for an empty table descriptor.
+pub fn handle_col(meta: &TableMeta) -> ColId {
+  let is_active = |cid: ColId| meta.column(cid).is_some_and(|column| !column.dropped);
+  meta
+    .pk_col_li()
+    .ok()
+    .flatten()
+    .and_then(<[ColId]>::first)
+    .copied()
+    .filter(|cid| is_active(*cid))
+    .or_else(|| {
+      meta
+        .constraint_li
+        .iter()
+        .find(|constraint| constraint.kind == ConstraintKind::Unique)
+        .and_then(|constraint| constraint.col_li.first().copied())
+        .filter(|cid| is_active(*cid))
+    })
+    .or_else(|| {
+      meta
+        .index_li
+        .iter()
+        .find(|index| index.unique)
+        .and_then(|index| index.key_col_li.first().copied())
+        .filter(|cid| is_active(*cid))
+    })
+    .or_else(|| {
+      meta
+        .column_li
+        .iter()
+        .find(|column| !column.dropped)
+        .map(|column| column.col_id)
+    })
+    .unwrap_or_else(|| ColId::new(1))
+}
+
 /// One `pg_class` table row and its physical placement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableMeta {

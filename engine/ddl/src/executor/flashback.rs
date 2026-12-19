@@ -232,24 +232,56 @@ impl<B: KvClient> DdlExecutor<B> {
     let mut range_li = vec![row_scope_range(meta.phys_table_id, Some(scope))];
     range_li.extend(index_range_li(meta, scope)?);
     range_li.push(ssi_scope_range(meta.phys_table_id, Some(scope)));
-    range_li.push(KeyRange::new(
+    let autoid_range = KeyRange::new(
       autoid_table_prefix(meta.org_id.get(), meta.db_id.get(), meta.table_id.get()),
       autoid_table_end(meta.org_id.get(), meta.db_id.get(), meta.table_id.get()),
-    ));
+    );
     let mut applied_n = 0;
     let mut deleted_n = 0;
     for range in &range_li {
       let span = range.to_kv_bounds();
-      for span in self.backfill_task_li(&span) {
+      for span in self.backfill_task_li_on(self.backend(), &span) {
         lease.renew_if_due().await?;
         let (applied, deleted) = self
-          .diff_snapshot_chunked(&span, (target_ts, current_ts), &mut writer, abort, lease)
+          .diff_snapshot_chunked(
+            &span,
+            (target_ts, current_ts),
+            &mut writer,
+            abort,
+            lease,
+          )
           .await?;
         applied_n += applied;
         deleted_n += deleted;
       }
     }
-    let commit_ts = writer.finish().await?;
+    let data_commit_ts = writer.finish().await?;
+    // `SYS_AUTOID` lives in the control plane, so its restore uses the system
+    // backend while the table rows and indexes above use the data backend.
+    let autoid_span = autoid_range.to_kv_bounds();
+    let mut autoid_writer =
+      DiffWriter::new_without_guard(self.sys_backend(), current_ts, budget);
+    let autoid_before = applied_n + deleted_n;
+    for span in self.backfill_task_li_on(self.sys_backend(), &autoid_span) {
+      lease.renew_if_due().await?;
+      let (applied, deleted) = self
+        .diff_snapshot_chunked(
+          &span,
+          (target_ts, current_ts),
+          &mut autoid_writer,
+          abort,
+          lease,
+        )
+        .await?;
+      applied_n += applied;
+      deleted_n += deleted;
+    }
+    let autoid_commit_ts = autoid_writer.finish().await?;
+    let commit_ts = if applied_n + deleted_n > autoid_before {
+      data_commit_ts.max(autoid_commit_ts)
+    } else {
+      data_commit_ts
+    };
     Ok(FlashbackOutcome {
       applied_n,
       deleted_n,
@@ -280,11 +312,11 @@ impl<B: KvClient> DdlExecutor<B> {
         return Err(Error::Timeout(kind));
       }
       lease.renew_if_due().await?;
-      let stale_li = self
-        .scan_at_limit(&cursor, end, target_ts, ReadMode::StaleRead, writer.budget)
+      let stale_li =
+        scan_at_limit(writer.backend, &cursor, end, target_ts, ReadMode::StaleRead, writer.budget)
         .await?;
-      let current_li = self
-        .scan_at_limit(&cursor, end, current_ts, ReadMode::Leader, writer.budget)
+      let current_li =
+        scan_at_limit(writer.backend, &cursor, end, current_ts, ReadMode::Leader, writer.budget)
         .await?;
       let page_cap = match (
         stale_li.len() >= FLASHBACK_SCAN_PAGE as usize,
@@ -352,34 +384,33 @@ impl<B: KvClient> DdlExecutor<B> {
     }
     Ok((applied_n, deleted_n))
   }
+}
 
-  /// Scans at most [`FLASHBACK_SCAN_PAGE`] pairs in `[begin, end)` at `ts`.
-  async fn scan_at_limit(
-    &self,
-    begin: &[u8],
-    end: &[u8],
-    ts: u64,
-    mode: ReadMode,
-    budget: TimeoutBudget,
-  ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    Ok(
-      self
-        .backend()
-        .scan(ScanReq {
-          begin: begin.to_vec(),
-          end: end.to_vec(),
-          limit: FLASHBACK_SCAN_PAGE,
-          ts,
-          mode,
-          busy_threshold_ms: 0,
-          not_fill_cache: true,
-          request_source: crate::INTERNAL_DDL_SOURCE,
-          budget,
-          now: Instant::now(),
-        })
-        .await?,
-    )
-  }
+/// Scans at most [`FLASHBACK_SCAN_PAGE`] pairs in `[begin, end)` at `ts`.
+async fn scan_at_limit<B: KvClient>(
+  backend: &B,
+  begin: &[u8],
+  end: &[u8],
+  ts: u64,
+  mode: ReadMode,
+  budget: TimeoutBudget,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+  Ok(
+    backend
+      .scan(ScanReq {
+        begin: begin.to_vec(),
+        end: end.to_vec(),
+        limit: FLASHBACK_SCAN_PAGE,
+        ts,
+        mode,
+        busy_threshold_ms: 0,
+        not_fill_cache: true,
+        request_source: crate::INTERNAL_DDL_SOURCE,
+        budget,
+        now: Instant::now(),
+      })
+      .await?,
+  )
 }
 
 /// Exclusive durable table lock held for one shared flashback.
@@ -479,6 +510,18 @@ impl<'a, B: KvClient> DiffWriter<'a, B> {
     }
   }
 
+  /// Builds a writer for rows in a keyspace that has no descriptor lock row.
+  fn new_without_guard(backend: &'a B, snapshot_ts: u64, budget: TimeoutBudget) -> Self {
+    Self {
+      backend,
+      budget,
+      lock_key: Vec::new(),
+      expected_version: 0,
+      mutation_li: Vec::new(),
+      commit_ts: snapshot_ts,
+    }
+  }
+
   fn put(&mut self, key: &[u8], value: &[u8]) {
     self.prepare_batch();
     self.mutation_li.push(MutationEntry::put(key, value));
@@ -491,6 +534,9 @@ impl<'a, B: KvClient> DiffWriter<'a, B> {
 
   /// Locks the descriptor row once per batch.
   fn prepare_batch(&mut self) {
+    if self.lock_key.is_empty() {
+      return;
+    }
     if self.mutation_li.is_empty() {
       self
         .mutation_li
@@ -514,25 +560,27 @@ impl<'a, B: KvClient> DiffWriter<'a, B> {
     // the first batch, so take a fresh snapshot and revalidate the descriptor
     // under it before publishing rows.
     let start_ts = self.backend.tso().await?;
-    let raw = self
-      .backend
-      .get(GetReq {
-        key_li: vec![self.lock_key.clone()],
-        ts: start_ts,
-        mode: ReadMode::Leader,
-        budget: self.budget,
-        now: Instant::now(),
-        request_source: Some(crate::INTERNAL_DDL_SOURCE),
-      })
-      .await?
-      .into_iter()
-      .next()
-      .flatten()
-      .ok_or(Error::InvalidTable("flashback table disappeared"))?;
-    if TableMeta::decode_version(&raw)? != self.expected_version {
-      return Err(Error::InvalidTable(
-        "concurrent ddl changed the table descriptor during flashback",
-      ));
+    if !self.lock_key.is_empty() {
+      let raw = self
+        .backend
+        .get(GetReq {
+          key_li: vec![self.lock_key.clone()],
+          ts: start_ts,
+          mode: ReadMode::Leader,
+          budget: self.budget,
+          now: Instant::now(),
+          request_source: Some(crate::INTERNAL_DDL_SOURCE),
+        })
+        .await?
+        .into_iter()
+        .next()
+        .flatten()
+        .ok_or(Error::InvalidTable("flashback table disappeared"))?;
+      if TableMeta::decode_version(&raw)? != self.expected_version {
+        return Err(Error::InvalidTable(
+          "concurrent ddl changed the table descriptor during flashback",
+        ));
+      }
     }
     let batch = take(&mut self.mutation_li);
     self.commit_ts = commit_mutation_li_at(self.backend, batch, start_ts, self.budget).await?;

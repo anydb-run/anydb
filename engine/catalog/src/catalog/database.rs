@@ -1,9 +1,13 @@
 //! Org, database and schema-version API.
 
 use anydb_base::Tso;
+use ihash::HashMap;
 
 use super::*;
-use crate::key::{db_generation_key, parse_schema_diff_key};
+use crate::key::{
+  SYS_SCHEMA_VER, db_generation_key, parse_schema_diff_key, parse_schema_ver_key,
+  table_prefix_with,
+};
 
 /// Inputs for an atomic database rename.
 #[derive(Clone, Copy)]
@@ -88,7 +92,8 @@ impl<B: KvClient> Catalog<B> {
     Ok(diff_li)
   }
 
-  /// Returns the minimum schema version applied by every live compute node.
+  /// Returns the minimum control-plane CDC timestamp applied by every live
+  /// compute node.
   ///
   /// An expired or missing node lease does not lower the watermark: only live
   /// nodes can still be in flight. Returns `None` when no node is live, so the
@@ -99,21 +104,23 @@ impl<B: KvClient> Catalog<B> {
     let mut watermark: Option<u64> = None;
     for lease in self.list_node_lease_li(budget).await? {
       if lease.is_live(now_ms) {
-        watermark = Some(watermark.map_or(lease.applied_schema_ver, |current| {
-          current.min(lease.applied_schema_ver)
+        watermark = Some(watermark.map_or(lease.applied_control_ts, |current| {
+          current.min(lease.applied_control_ts)
         }));
       }
     }
     Ok(watermark)
   }
 
-  /// Truncates schema diffs below the cluster-wide applied watermark.
+  /// Truncates schema diffs below each database's applied watermark.
   ///
-  /// The watermark is the minimum `applied_schema_ver` across live node leases.
-  /// A diff at the watermark or newer stays durable so an in-flight node can
-  /// still observe its last version, while every older diff is deleted in
-  /// bounded transactions. Without a live node the call is a no-op instead of
-  /// guessing that no node still needs history.
+  /// The cluster watermark is the minimum `applied_control_ts` across live node
+  /// leases. Pruning is strictly per `(org_id, db_id)`: version numbers are
+  /// database-local and never comparable across databases. For a database whose
+  /// latest publish snapshot is at or below the watermark, every diff below its
+  /// latest version is committed before that snapshot and can be deleted while
+  /// the latest version stays durable for an in-flight node. A database whose
+  /// latest publish is newer than the watermark is left untouched.
   pub async fn truncate_schema_diff(&self, budget: TimeoutBudget) -> Result<usize> {
     let Some(watermark) = self.schema_diff_watermark(budget).await? else {
       return Ok(0);
@@ -121,12 +128,50 @@ impl<B: KvClient> Catalog<B> {
     if watermark == 0 {
       return Ok(0);
     }
-    self.delete_schema_diff_below(watermark, budget).await
+    let ts = self.backend.tso().await?;
+    let begin = table_prefix_with(SYS_SCHEMA_VER, 0);
+    let end = strinc(&begin).ok_or(Error::CorruptKey)?;
+    let mut threshold_map: HashMap<(u64, u64), u64> = HashMap::default();
+    let mut cursor = begin;
+    loop {
+      let (pair_li, next) = self
+        .scan_page_at(cursor.clone(), end.clone(), ts, DELETE_CHUNK as u32, budget)
+        .await?;
+      for (key, raw) in pair_li {
+        let (org_id, db_id) = parse_schema_ver_key(&key).ok_or(Error::CorruptKey)?;
+        let ver = SchemaVer::decode(&raw)?;
+        if ver.version > 0 && watermark >= ver.updated_ts_ms {
+          threshold_map.insert((org_id, db_id), ver.version);
+        }
+      }
+      let Some(next) = next else {
+        break;
+      };
+      cursor = next;
+      if cursor >= end {
+        break;
+      }
+    }
+    let mut removed = 0_usize;
+    for ((org_id, db_id), version) in threshold_map {
+      removed = removed.saturating_add(
+        self
+          .delete_schema_diff_db_below(org_id, db_id, version, budget)
+          .await?,
+      );
+    }
+    Ok(removed)
   }
 
-  /// Deletes every schema diff row whose version is below `watermark`.
-  async fn delete_schema_diff_below(&self, watermark: u64, budget: TimeoutBudget) -> Result<usize> {
-    let begin = schema_diff_prefix();
+  /// Deletes schema diffs of one database whose version is below `watermark`.
+  async fn delete_schema_diff_db_below(
+    &self,
+    org_id: u64,
+    db_id: u64,
+    watermark: u64,
+    budget: TimeoutBudget,
+  ) -> Result<usize> {
+    let begin = schema_diff_db_prefix(org_id, db_id);
     let end = strinc(&begin).ok_or(Error::CorruptKey)?;
     let mut cursor = begin;
     let mut removed = 0_usize;
@@ -141,8 +186,9 @@ impl<B: KvClient> Catalog<B> {
       }
       let mut delete_key_li = Vec::new();
       for (key, _) in pair_li {
-        let (_, _, version) = parse_schema_diff_key(&key).ok_or(Error::CorruptKey)?;
-        if version < watermark {
+        let (key_org, key_db, version) =
+          parse_schema_diff_key(&key).ok_or(Error::CorruptKey)?;
+        if key_org == org_id && key_db == db_id && version < watermark {
           delete_key_li.push(key);
         }
       }

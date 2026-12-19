@@ -213,7 +213,7 @@ fn expression_and_partial_indexes_match_structural_terms() {
 
   let mut snapshot = table();
   let expr_nodes = [
-    ExprNode::Column(2),
+    ExprNode::Column(3),
     ExprNode::FuncCall {
       id: FuncId::Lower,
       arg_li: 0..1,
@@ -221,8 +221,8 @@ fn expression_and_partial_indexes_match_structural_terms() {
   ];
   let expr_args = [ExprId(0)];
   let expr_raw = encode_expr(&expr_nodes, &expr_args, ExprId(1)).expect("encode expression");
-  let pred_nodes = [ExprNode::Column(0)];
-  let pred_raw = encode_expr(&pred_nodes, &[], ExprId(0)).expect("encode predicate");
+  let pred_raw =
+    encode_expr(&[ExprNode::Column(1)], &[], ExprId(0)).expect("encode predicate");
   let mut idx = index(51, Vec::new());
   idx.expr_raw = Some(expr_raw);
   idx.pred_raw = Some(pred_raw);
@@ -248,8 +248,9 @@ fn expression_and_partial_indexes_match_structural_terms() {
     class: PredClass::Eq,
   }];
   let conj_slots = [ColId::new(1)];
+  let conj_nodes = [ExprNode::Column(0)];
   let conj = [ExprProbe {
-    ir: ExprIr::new(&pred_nodes, &[]),
+    ir: ExprIr::new(&conj_nodes, &[]),
     root: ExprId(0),
     slot_col_li: &conj_slots,
     param_li: &[],

@@ -7,7 +7,9 @@ use anydb_kv::GcCoordinator;
 use anydb_kv_mock::MockCluster;
 use hio::MockRuntime;
 
-use super::common::{TestResult, abort_token, advance_gc, backend, drain_run, table_gc_task};
+use super::common::{
+  TestResult, abort_token, advance_gc, arm_gc_lease, backend, drain_run, table_gc_task,
+};
 
 fn row_key(range: &(Vec<u8>, Vec<u8>), idx: u32, pad: usize) -> Vec<u8> {
   let mut key = range.0.clone();
@@ -70,6 +72,7 @@ fn r8k8_gc_probe_is_key_only_and_preserves_read_semantics() -> TestResult {
         .await?;
       let abort = abort_token();
       let coordinator = GcCoordinator::new(&codec, 0);
+      let stamp = arm_gc_lease(&kv, codec.id().get()).await?;
       let safe = advance_gc(&cluster, &coordinator, 1_000, &abort).await?;
       let scan_before = cluster.scan_key_only_li().len();
       let done = queue
@@ -81,7 +84,7 @@ fn r8k8_gc_probe_is_key_only_and_preserves_read_semantics() -> TestResult {
           &coordinator,
           &kv,
           safe,
-          drain_run(true, &abort),
+          drain_run(stamp, &abort),
         )
         .await?;
       assert_eq!(done, 1);
@@ -125,6 +128,7 @@ fn r8k8_gc_probe_stops_at_count_threshold_sides() -> TestResult {
         .await?;
       let abort = abort_token();
       let coordinator = GcCoordinator::new(&codec, 0);
+      let stamp = arm_gc_lease(&kv, codec.id().get()).await?;
       let safe = advance_gc(&cluster, &coordinator, 1_000, &abort).await?;
       let scan_before = cluster.scan_key_only_li().len();
       let done = queue
@@ -136,7 +140,7 @@ fn r8k8_gc_probe_stops_at_count_threshold_sides() -> TestResult {
           &coordinator,
           &kv,
           safe,
-          drain_run(true, &abort),
+          drain_run(stamp, &abort),
         )
         .await?;
       assert_eq!(done, 1);
@@ -192,6 +196,7 @@ fn r8k8_gc_probe_bounds_long_keys_by_bytes_and_count() -> TestResult {
         .await?;
       let abort = abort_token();
       let coordinator = GcCoordinator::new(&codec, 0);
+      let stamp = arm_gc_lease(&kv, codec.id().get()).await?;
       let safe = advance_gc(&cluster, &coordinator, 1_000, &abort).await?;
       let scan_before = cluster.scan_key_only_li().len();
       let done = queue
@@ -203,7 +208,7 @@ fn r8k8_gc_probe_bounds_long_keys_by_bytes_and_count() -> TestResult {
           &coordinator,
           &kv,
           safe,
-          drain_run(true, &abort),
+          drain_run(stamp, &abort),
         )
         .await?;
       assert_eq!(done, 1);

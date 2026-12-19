@@ -9,7 +9,7 @@ fn unique_index(id: u64, col_li: Vec<ColId>) -> IndexMeta {
 
 /// An expression index over the identity of the `name` slot.
 fn name_expr_index(id: u64) -> IndexMeta {
-  let raw = encode_expr(&[ExprNode::Column(1)], &[], ExprId(0)).expect("expr bytes");
+  let raw = encode_expr(&[ExprNode::Column(2)], &[], ExprId(0)).expect("expr bytes");
   let mut index = IndexMeta::new(
     IndexId::new(id),
     "uq_expr",
@@ -25,7 +25,7 @@ fn name_expr_index(id: u64) -> IndexMeta {
 fn partial_seq_index(id: u64) -> IndexMeta {
   let raw = encode_expr(
     &[
-      ExprNode::Column(2),
+      ExprNode::Column(3),
       ExprNode::Int8(0),
       ExprNode::Binary {
         op: BinaryOp::Gt,

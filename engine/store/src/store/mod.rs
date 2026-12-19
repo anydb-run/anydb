@@ -67,7 +67,7 @@ impl TableStore {
     if meta.column(handle_col).is_none() {
       return Err(Error::MissingColumn(handle_col));
     }
-    let slot_col_li: Vec<ColId> = meta
+    let live_col_id_li: Vec<ColId> = meta
       .column_li
       .iter()
       .filter(|column| !column.dropped)
@@ -75,7 +75,7 @@ impl TableStore {
       .collect();
     let mut index_spec_li = Vec::with_capacity(meta.index_li.len());
     for index in &meta.index_li {
-      index_spec_li.push(compile_index_spec(&meta, index, &slot_col_li)?);
+      index_spec_li.push(compile_index_spec(&meta, index, &live_col_id_li)?);
     }
     let mut maintain_pos_li = Vec::new();
     let mut maintain_projection = Vec::new();
@@ -278,8 +278,8 @@ impl TableStore {
     {
       return Ok(Cow::Borrowed(spec));
     }
-    let slot_col_li = self.full_projection();
-    let spec = compile_index_spec(&self.meta, index, &slot_col_li)?
+    let live_col_id_li = self.full_projection();
+    let spec = compile_index_spec(&self.meta, index, &live_col_id_li)?
       .ok_or(Error::Unsupported("index has no maintainable key"))?;
     Ok(Cow::Owned(spec))
   }
@@ -370,7 +370,7 @@ pub(super) fn byte_len(len: usize) -> i64 {
 fn compile_index_spec(
   meta: &TableMeta,
   index: &IndexMeta,
-  slot_col_li: &[ColId],
+  live_col_id_li: &[ColId],
 ) -> Result<Option<IndexSpec>> {
   let magic = EXPR_MAGIC.to_le_bytes();
   let is_binary = |raw: Option<&[u8]>| raw.is_none_or(|byte_li| byte_li.starts_with(&magic));
@@ -380,12 +380,12 @@ fn compile_index_spec(
   let pred = index
     .pred_raw
     .as_deref()
-    .map(|raw| compile_expr(raw, slot_col_li.to_vec()))
+    .map(|raw| compile_expr(raw, live_col_id_li.to_vec()))
     .transpose()?;
   let expr = index
     .expr_raw
     .as_deref()
-    .map(|raw| compile_expr(raw, slot_col_li.to_vec()))
+    .map(|raw| compile_expr(raw, live_col_id_li.to_vec()))
     .transpose()?;
   if index.key_col_li.is_empty() && expr.is_none() {
     return Ok(None);

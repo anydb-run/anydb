@@ -47,7 +47,7 @@ struct NodeLeaseWire {
   node_id: U64,
   owner_id: [u8; 16],
   expire_ts_ms: U64,
-  applied_schema_ver: U64,
+  applied_control_ts: U64,
   oldest_active_start_ts: U64,
 }
 
@@ -155,8 +155,12 @@ pub struct NodeLease {
   pub owner_id: LeaseOwnerId,
   /// PD TSO physical expiry in milliseconds.
   pub expire_ts_ms: u64,
-  /// Schema version this node has applied.
-  pub applied_schema_ver: u64,
+  /// Control-plane CDC watermark this node has applied, as a PD TSO.
+  ///
+  /// A DDL convergence barrier waits until every live node reports a value at
+  /// least the commit timestamp of the change, which is globally comparable
+  /// across databases and orgs.
+  pub applied_control_ts: u64,
   /// Oldest active transaction `start_ts` of this node.
   pub oldest_active_start_ts: u64,
 }
@@ -168,7 +172,7 @@ impl NodeLease {
       node_id: U64::new(self.node_id.get()),
       owner_id: self.owner_id.get(),
       expire_ts_ms: U64::new(self.expire_ts_ms),
-      applied_schema_ver: U64::new(self.applied_schema_ver),
+      applied_control_ts: U64::new(self.applied_control_ts),
       oldest_active_start_ts: U64::new(self.oldest_active_start_ts),
     })
   }
@@ -180,7 +184,7 @@ impl NodeLease {
       node_id: NodeId::new(wire.node_id.get()).ok_or(Error::CorruptValue)?,
       owner_id: LeaseOwnerId::new(wire.owner_id),
       expire_ts_ms: wire.expire_ts_ms.get(),
-      applied_schema_ver: wire.applied_schema_ver.get(),
+      applied_control_ts: wire.applied_control_ts.get(),
       oldest_active_start_ts: wire.oldest_active_start_ts.get(),
     })
   }

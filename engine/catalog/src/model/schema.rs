@@ -22,7 +22,7 @@ pub const SCHEMA_VER_LEN: usize = 16;
 pub struct SchemaVer {
   /// Latest committed schema version.
   pub version: u64,
-  /// PD TSO physical publication time in milliseconds.
+  /// Full PD TSO snapshot timestamp of the latest publish.
   pub updated_ts_ms: u64,
 }
 

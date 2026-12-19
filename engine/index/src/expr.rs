@@ -298,37 +298,39 @@ fn visit_node(
   Ok(())
 }
 
-/// Remaps column slots onto the subset the expression references.
+/// Maps persisted permanent column identifiers onto dense evaluation slots.
 ///
-/// The caller supplies the full table column list, but evaluation must not
-/// scan it per row nor fail on a column the expression never reads. Slots are
-/// deduplicated in first-use order and the surviving `Column` nodes are
-/// rewritten in place.
-fn remap_column(node_li: &mut [ExprNode], slot_col_li: &[ColId]) -> Result<Vec<ColId>> {
-  let mut slot_map = vec![u32::MAX; slot_col_li.len()];
-  let mut used = Vec::new();
+/// The caller supplies the live table columns. Every referenced `ColId` must
+/// exist in that set, so a dropped column is rejected instead of shifting the
+/// expression onto a neighbouring column. Evaluation slots are deduplicated in
+/// first-use order and the surviving `Column` nodes are rewritten in place.
+fn remap_column(node_li: &mut [ExprNode], col_id_li: &[ColId]) -> Result<Vec<ColId>> {
+  let mut slot_col_li = Vec::new();
+  let mut slot_by_col = Vec::<(u32, u32)>::new();
   for node in node_li.iter_mut() {
-    let ExprNode::Column(slot) = node else {
+    let ExprNode::Column(col_raw) = node else {
       continue;
     };
-    let old = *slot as usize;
-    let target = match slot_map.get(old) {
-      Some(&mapped) if mapped != u32::MAX => mapped,
-      Some(_) => {
-        let mapped = u32::try_from(used.len()).map_err(|_| Error::IdOverflow)?;
-        slot_map[old] = mapped;
-        used.push(slot_col_li[old]);
+    let slot = match slot_by_col.iter().find(|(raw, _)| raw == col_raw) {
+      Some(&(_, mapped)) => mapped,
+      None => {
+        let col_id = ColId::new(*col_raw);
+        if !col_id_li.contains(&col_id) {
+          return Err(Error::InvalidSpec("expression references an unavailable column"));
+        }
+        let mapped = u32::try_from(slot_col_li.len()).map_err(|_| Error::IdOverflow)?;
+        slot_col_li.push(col_id);
+        slot_by_col.push((*col_raw, mapped));
         mapped
       }
-      None => return Err(Error::InvalidSpec("column slot is out of range")),
     };
-    *slot = target;
+    *col_raw = slot;
   }
-  Ok(used)
+  Ok(slot_col_li)
 }
 
 /// Compiles serialized expression bytes into an evaluation plan.
-pub fn compile_expr(raw: &[u8], slot_col_li: Vec<ColId>) -> Result<ExprPlan> {
+pub fn compile_expr(raw: &[u8], col_id_li: Vec<ColId>) -> Result<ExprPlan> {
   let mut r = Reader::new(raw);
   if r.u16()? != EXPR_MAGIC || r.u8()? != EXPR_VERSION {
     return Err(Error::BadExprRaw);
@@ -355,7 +357,7 @@ pub fn compile_expr(raw: &[u8], slot_col_li: Vec<ColId>) -> Result<ExprPlan> {
   if !r.is_empty() {
     return Err(Error::BadExprRaw);
   }
-  let slot_col_li = remap_column(&mut node_li, &slot_col_li)?;
+  let slot_col_li = remap_column(&mut node_li, &col_id_li)?;
   let plan = ExprPlan {
     node_li,
     arg_li,

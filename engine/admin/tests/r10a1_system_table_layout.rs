@@ -7,7 +7,7 @@ use anydb_admin_core::{
     SYS_ADMIN_GROUP_USER, SYS_ADMIN_ORG_WEIGHT, SYS_ADMIN_PAYMENT, SYS_ADMIN_USAGE_PUB,
   },
 };
-use anydb_base::{KeyBound, KeyRange, TimeoutBudget};
+use anydb_base::{KeyBound, KeyRange, OrgId, TimeoutBudget};
 use anydb_catalog::{
   SYS_ADVISORY_LOCK, SYS_AUTOID, SYS_CANCEL_SIGNAL, SYS_COLD_MANIFEST, SYS_DDL_JOB, SYS_DDL_LEASE,
   SYS_GC_LEASE, SYS_GC_TASK, SYS_HNSW_INTENT, SYS_IVM_LEASE, SYS_META_DB, SYS_META_ENUM,
@@ -184,7 +184,7 @@ fn admin_scan_range_preserves_endpoints_and_skips_empty_ranges() {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb").expect("keyspace codec");
     let client = MockTiKvClient::new(cluster.clone(), codec);
-    let plane = TiKvAdminPlane::new(client.clone());
+    let plane = TiKvAdminPlane::new(client.clone(), OrgId::new(1), "sys");
     let budget = TimeoutBudget::empty();
     let key_li: [&[u8]; 3] = [b"a", b"b", b"c"];
     for key in key_li {

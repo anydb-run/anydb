@@ -199,7 +199,7 @@ fn plain_key_matches(probe: &UniqueProbe, col_li: &[ColId]) -> bool {
 /// parses the catalog expression bytes per row.
 pub(crate) fn compile_probe_li(
   store: &TableStore,
-  slot_col_li: &[ColId],
+  live_col_id_li: &[ColId],
 ) -> Result<Vec<UniqueProbe>> {
   let mut out = Vec::new();
   for index in &store.meta().index_li {
@@ -207,11 +207,11 @@ pub(crate) fn compile_probe_li(
       continue;
     }
     let pred = match index.pred_raw.as_deref() {
-      Some(raw) => Some(compile_expr(raw, slot_col_li.to_vec())?),
+      Some(raw) => Some(compile_expr(raw, live_col_id_li.to_vec())?),
       None => None,
     };
     let expr = match index.expr_raw.as_deref() {
-      Some(raw) => Some(compile_expr(raw, slot_col_li.to_vec())?),
+      Some(raw) => Some(compile_expr(raw, live_col_id_li.to_vec())?),
       None => None,
     };
     let meta = store.meta();

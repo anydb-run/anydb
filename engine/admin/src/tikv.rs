@@ -26,28 +26,26 @@ const REQUEST_SOURCE: &str = "admin_plane";
 pub struct TiKvAdminPlane<B: KvClient + Clone + 'static> {
   control: B,
   org: TiKvOrgStore<B>,
-  platform_org: Option<(OrgId, String)>,
+  platform_org: (OrgId, String),
   engine_slot: [Option<B>; ENGINE_CNT],
 }
 
 impl<B: KvClient + Clone + 'static> TiKvAdminPlane<B> {
-  /// Creates an admin control plane over the system/control KV client `control`.
+  /// Creates an admin control plane over `control` bound to the trusted
+  /// platform organization `(platform_org_id, platform_name)`.
+  ///
+  /// Gap recovery compares the authenticated operator against this mandatory
+  /// platform binding, so construction cannot fall back to self-asserted
+  /// organization values.
   #[must_use]
-  pub fn new(control: B) -> Self {
+  pub fn new(control: B, platform_org_id: OrgId, platform_name: impl Into<String>) -> Self {
     let org = TiKvOrgStore::new(control.clone());
     Self {
       control,
       org,
-      platform_org: None,
+      platform_org: (platform_org_id, platform_name.into()),
       engine_slot: from_fn(|_| None),
     }
-  }
-
-  /// Configures the trusted platform system organization identity for gap recovery.
-  #[must_use]
-  pub fn with_platform_org(mut self, org_id: OrgId, name: impl Into<String>) -> Self {
-    self.platform_org = Some((org_id, name.into()));
-    self
   }
 
   /// Attaches an engine data-plane KV client for usage gap recovery.

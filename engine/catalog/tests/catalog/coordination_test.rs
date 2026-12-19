@@ -285,7 +285,7 @@ fn node_lease_and_schema_diff_round_trip() -> TestResult {
       node_id: NodeId::new(7).ok_or("node id")?,
       owner_id: owner,
       expire_ts_ms: 0,
-      applied_schema_ver: 42,
+      applied_control_ts: 42,
       oldest_active_start_ts: 99,
     };
     let lease = catalog
@@ -293,7 +293,7 @@ fn node_lease_and_schema_diff_round_trip() -> TestResult {
       .await?
       .ok_or("node lease must be acquired")?;
     assert_eq!(lease.node_id.get(), 7);
-    assert_eq!(lease.applied_schema_ver, 42);
+    assert_eq!(lease.applied_control_ts, 42);
     assert_eq!(lease.oldest_active_start_ts, 99);
     assert_eq!(
       catalog.get_node_lease(7, TimeoutBudget::empty()).await?,
@@ -682,14 +682,14 @@ fn r9k5c_lease_state_machine_consistent_across_kinds() -> TestResult {
       node_id,
       owner_id: owner_a,
       expire_ts_ms: 0,
-      applied_schema_ver: 1,
+      applied_control_ts: 1,
       oldest_active_start_ts: 2,
     };
     let node = catalog
       .acquire_node_lease(node_template, ttl_ms, budget)
       .await?
       .ok_or("node lease must be acquired")?;
-    assert_eq!(node.applied_schema_ver, 1);
+    assert_eq!(node.applied_control_ts, 1);
     assert!(
       catalog
         .acquire_node_lease(
@@ -707,7 +707,7 @@ fn r9k5c_lease_state_machine_consistent_across_kinds() -> TestResult {
       .renew_node_lease(
         NodeLease {
           owner_id: owner_a,
-          applied_schema_ver: 3,
+          applied_control_ts: 3,
           oldest_active_start_ts: 4,
           ..node_template
         },
@@ -716,7 +716,7 @@ fn r9k5c_lease_state_machine_consistent_across_kinds() -> TestResult {
       )
       .await?
       .ok_or("node lease must renew")?;
-    assert_eq!(node_next.applied_schema_ver, 3);
+    assert_eq!(node_next.applied_control_ts, 3);
     assert_eq!(node_next.oldest_active_start_ts, 4);
     assert!(!catalog.release_node_lease(7, owner_b, budget).await?);
     assert!(catalog.release_node_lease(7, owner_a, budget).await?);

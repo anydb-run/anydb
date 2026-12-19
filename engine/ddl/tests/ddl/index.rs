@@ -13,8 +13,8 @@ use anydb_store::{TableStore, index_scope_range};
 use hio::MockRuntime;
 
 use super::common::{
-  DB_ID, SCHEMA_ID, TestResult, abort_token, backend, begin, call, drain_run, row_a, row_n,
-  seed_parent, table_meta,
+  DB_ID, SCHEMA_ID, TestResult, abort_token, arm_gc_lease, backend, begin, call, drain_run, row_a,
+  row_n, seed_parent, table_meta,
 };
 
 /// Writes the index entries of the given handles, simulating a partial build.
@@ -375,6 +375,7 @@ fn drop_index_reverses_the_five_states_and_queues_its_range() -> TestResult {
     let codec = cluster.codec("anydb")?;
     let kv = backend(&cluster)?;
     let coordinator = GcCoordinator::new(&codec, 0);
+    let stamp = arm_gc_lease(&kv, codec.id().get()).await?;
     let early = coordinator
       .advance(
         &cluster,
@@ -394,7 +395,7 @@ fn drop_index_reverses_the_five_states_and_queues_its_range() -> TestResult {
         &coordinator,
         &kv,
         early,
-        drain_run(true, &abort),
+        drain_run(stamp, &abort),
       )
       .await?;
     assert_eq!(destroyed, 0);
@@ -492,6 +493,7 @@ fn rollback_index_reverses_monotonically_and_queues_only_the_final_range() -> Te
     let codec = cluster.codec("anydb")?;
     let kv = backend(&cluster)?;
     let coordinator = GcCoordinator::new(&codec, 0);
+    let stamp = arm_gc_lease(&kv, codec.id().get()).await?;
     let safe = coordinator
       .advance(
         &cluster,
@@ -512,7 +514,7 @@ fn rollback_index_reverses_monotonically_and_queues_only_the_final_range() -> Te
           &coordinator,
           &kv,
           safe,
-          drain_run(true, &abort),
+          drain_run(stamp, &abort),
         )
         .await?,
       0

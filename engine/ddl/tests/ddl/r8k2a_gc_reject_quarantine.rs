@@ -7,7 +7,9 @@ use anydb_kv::GcCoordinator;
 use anydb_kv_mock::MockCluster;
 use hio::MockRuntime;
 
-use super::common::{TestResult, abort_token, advance_gc, backend, drain_run, table_gc_task};
+use super::common::{
+  TestResult, abort_token, advance_gc, arm_gc_lease, backend, drain_run, table_gc_task,
+};
 
 #[test]
 fn r8k2a_permanent_rejection_is_quarantined_and_can_resume() -> TestResult {
@@ -42,6 +44,7 @@ fn r8k2a_permanent_rejection_is_quarantined_and_can_resume() -> TestResult {
     let coordinator = GcCoordinator::new(&codec, 0);
     let safe = advance_gc(&cluster, &coordinator, 1_000, &abort).await?;
     let wrong = GcCoordinator::new(&other_codec, 0);
+    let stamp = arm_gc_lease(&kv, codec.id().get()).await?;
     let done = queue
       .drain_routed(
         GcRoute {
@@ -51,7 +54,7 @@ fn r8k2a_permanent_rejection_is_quarantined_and_can_resume() -> TestResult {
         &wrong,
         &kv,
         safe,
-        drain_run(true, &abort),
+        drain_run(stamp, &abort),
       )
       .await?;
     assert_eq!(
@@ -84,7 +87,7 @@ fn r8k2a_permanent_rejection_is_quarantined_and_can_resume() -> TestResult {
         &coordinator,
         &kv,
         safe,
-        drain_run(true, &abort),
+        drain_run(stamp, &abort),
       )
       .await?;
     assert_eq!(done, 1);

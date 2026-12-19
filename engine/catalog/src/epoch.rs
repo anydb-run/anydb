@@ -9,7 +9,7 @@
 //! The per-database version CAS arbitrates concurrent changes of that same
 //! database, while unrelated databases advance independently.
 
-use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, tso_physical_ms};
+use anydb_base::{DatabaseId, OrgId, SchemaId, TableId};
 use anydb_kv::MutationEntry;
 use anydb_kv_proto::kvrpcpb::Assertion;
 
@@ -90,9 +90,12 @@ pub fn schema_publish_li(req: SchemaPublishReq) -> Result<SchemaPublish> {
   let version = state
     .db_ver
     .map_or(1, |db_ver| db_ver.version.saturating_add(1));
+  // Store the full snapshot TSO: the schema-diff pruner compares it with the
+  // node control-plane watermark, and a physical-millisecond truncation could
+  // let a same-millisecond commit pass the barrier.
   let value = SchemaVer {
     version,
-    updated_ts_ms: tso_physical_ms(start_ts),
+    updated_ts_ms: start_ts,
   };
   let diff = SchemaDiff {
     version,

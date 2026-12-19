@@ -15,11 +15,11 @@ use crate::{
 /// layout into a child partition's column layout.
 pub fn remap_expr_slots(
   raw: &[u8],
-  src_slot_col_li: &[ColId],
+  src_col_id_li: &[ColId],
   src_to_dst: &[(ColId, ColId)],
-  dst_slot_col_li: &[ColId],
+  dst_col_id_li: &[ColId],
 ) -> Result<Vec<u8>> {
-  let plan = compile_expr(raw, src_slot_col_li.to_vec())?;
+  let plan = compile_expr(raw, src_col_id_li.to_vec())?;
   let mut node_li = plan.node_li().to_vec();
   let ref_li = plan.referenced_col_li();
   for node in &mut node_li {
@@ -34,11 +34,10 @@ pub fn remap_expr_slots(
       .find(|(s, _)| *s == src_col)
       .map(|(_, d)| *d)
       .ok_or(Error::InvalidSpec("partition column mapping missing"))?;
-    let dst_slot = dst_slot_col_li
-      .iter()
-      .position(|&c| c == dst_col)
-      .ok_or(Error::InvalidSpec("partition destination column missing"))?;
-    *slot = u32::try_from(dst_slot).map_err(|_| Error::IdOverflow)?;
+    if !dst_col_id_li.contains(&dst_col) {
+      return Err(Error::InvalidSpec("partition destination column missing"));
+    }
+    *slot = dst_col.get();
   }
   plan.encode_node_li(&node_li)
 }

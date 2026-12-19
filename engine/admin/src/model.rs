@@ -40,10 +40,20 @@ pub struct AdminIdentity {
 }
 
 impl AdminIdentity {
+  /// Whether the caller is a platform administrator.
+  ///
+  /// Both the platform organization membership flag and the organizational
+  /// administrator privilege tier are required, so a plain member of the
+  /// platform organization can never inherit cluster-wide visibility.
+  #[inline]
+  pub fn is_platform_admin(&self) -> bool {
+    self.platform && self.scope <= RoleScope::OrgAdmin
+  }
+
   /// Ensures the caller is a platform administrator.
   #[inline]
   pub fn require_platform(&self) -> Result<()> {
-    if self.platform && self.scope <= RoleScope::OrgAdmin {
+    if self.is_platform_admin() {
       Ok(())
     } else {
       Err(Error::Forbidden("platform administrator required"))
@@ -63,7 +73,7 @@ impl AdminIdentity {
   /// Ensures the caller has read access to the control-plane view.
   #[inline]
   pub fn require_viewer(&self) -> Result<()> {
-    if self.platform || self.scope <= RoleScope::OrgAdmin {
+    if self.is_platform_admin() || self.scope <= RoleScope::OrgAdmin {
       Ok(())
     } else {
       Err(Error::Forbidden("management viewer permission required"))
@@ -76,7 +86,7 @@ impl AdminIdentity {
   /// sessions may inspect any requested organization or default to their own.
   #[inline]
   pub fn resolve_org(&self, requested: Option<OrgId>) -> Result<OrgId> {
-    if self.platform {
+    if self.is_platform_admin() {
       return Ok(requested.unwrap_or(self.org_id));
     }
     match requested {

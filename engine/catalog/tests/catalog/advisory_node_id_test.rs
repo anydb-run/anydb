@@ -37,7 +37,7 @@ fn a_node_above_u32_max_keeps_its_advisory_lease_while_its_heartbeat_is_live() -
           node_id: big_node,
           owner_id: big_owner,
           expire_ts_ms: now_ms.saturating_add(60_000),
-          applied_schema_ver: 0,
+          applied_control_ts: 0,
           oldest_active_start_ts: 0,
         }
         .encode(),

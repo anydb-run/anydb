@@ -1916,3 +1916,76 @@ fn storage_gap_rejects_zero_and_publishes_nonzero_status() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn pending_month_follows_pd_tso_when_local_clock_drifts() -> TestResult {
+  let runtime = MockRuntime::new()?;
+  runtime.block_on(async {
+    let (cluster, store) = mock_store();
+    let (budget, abort) = budget_abort().await;
+    // PD TSO is already in February while the node wall clock still reports January.
+    cluster.set_physical_ms(FEB * HOUR_MS);
+    try_set_wall_clock_us(JAN * HOUR_MS * 1000).expect("clock");
+    let directory = TestDirectory::new(
+      vec![resource(ResourceSpec::new(42, 9, "pg", "shop").ticket(3))],
+      8,
+    );
+    let publisher = MemoryPublisher::default();
+    let mut scheduler = UsagePublisher::new();
+    let report = scheduler
+      .run(&store, &directory, &publisher, budget, &abort)
+      .await?;
+    assert_eq!(report.pending_cnt, 1);
+    let pd_month = month_of(FEB + 1)?;
+    let local_month = month_of(JAN + 1)?;
+    assert_ne!(pd_month, local_month);
+    assert!(publisher.row(42, pd_month, "pg", 9).is_some());
+    assert!(publisher.row(42, local_month, "pg", 9).is_none());
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn retry_pending_scans_directory_once_per_run() -> TestResult {
+  let runtime = MockRuntime::new()?;
+  runtime.block_on(async {
+    let (cluster, store) = mock_store();
+    let (budget, abort) = budget_abort().await;
+    let hour = JAN + 2;
+    clock(&cluster, hour - 1);
+    let (_tx, rx) = channel_pair(8);
+    let mut collector = rx.into_metered(
+      store
+        .register_writer(EngineKind::Pg, 1, budget, &abort)
+        .await?,
+    );
+    clock(&cluster, hour);
+    collector
+      .flush_metered(&store, budget, &abort, |_| {})
+      .await?;
+    let directory = TestDirectory::new(
+      vec![resource(ResourceSpec::new(42, 9, "pg", "shop").ticket(3))],
+      8,
+    );
+    let publisher = MemoryPublisher::default();
+    *publisher.fail_db.borrow_mut() = Some(9);
+    publisher.fail_remaining.set(1);
+    let mut scheduler = UsagePublisher::new();
+    assert!(
+      scheduler
+        .run(&store, &directory, &publisher, budget, &abort)
+        .await
+        .is_err()
+    );
+    assert!(scheduler.retry_pending());
+    let before = directory.calls.get();
+    scheduler
+      .run(&store, &directory, &publisher, budget, &abort)
+      .await?;
+    assert!(!scheduler.retry_pending());
+    assert_eq!(directory.calls.get() - before, 1);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

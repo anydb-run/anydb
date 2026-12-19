@@ -236,7 +236,7 @@ impl<B: KvClient> DdlExecutor<B> {
           range_li,
         );
         task.stamp_keyspace(self.backend().keyspace());
-        let (fence, mut mutation_li) = self
+        let (mut fence, mut mutation_li) = self
           .schema_mutation_li(&next, start_ts, SchemaDiffKind::Alter, budget)
           .await?;
         let obj = obj_key(
@@ -256,6 +256,7 @@ impl<B: KvClient> DdlExecutor<B> {
         mutation_li
           .push(MutationEntry::put(&gc_key, &task.encode()?).with_assertion(Assertion::NotExist));
         let commit_ts = self.commit_schema_li(start_ts, mutation_li, budget).await?;
+        fence.epoch = commit_ts;
         if let Err(err) = self.finalise_task(&task, commit_ts, budget).await {
           warn!(
             "GC task {} stayed open after its DDL committed: {err}",
@@ -329,7 +330,7 @@ impl<B: KvClient> DdlExecutor<B> {
           range_li,
         );
         task.stamp_keyspace(self.backend().keyspace());
-        let (fence, mut mutation_li) = self
+        let (mut fence, mut mutation_li) = self
           .schema_mutation_li(&current, start_ts, SchemaDiffKind::Drop, budget)
           .await?;
         let obj = obj_key(
@@ -355,6 +356,7 @@ impl<B: KvClient> DdlExecutor<B> {
         mutation_li
           .push(MutationEntry::put(&gc_key, &task.encode()?).with_assertion(Assertion::NotExist));
         let commit_ts = self.commit_schema_li(start_ts, mutation_li, budget).await?;
+        fence.epoch = commit_ts;
         if let Err(err) = self.finalise_task(&task, commit_ts, budget).await {
           warn!(
             "GC task {} stayed open after its DDL committed: {err}",
@@ -428,7 +430,7 @@ impl<B: KvClient> DdlExecutor<B> {
         }
         let mut next = meta.clone();
         next.table_version = current.table_version.saturating_add(1);
-        let (fence, mut mutation_li) = self
+        let (mut fence, mut mutation_li) = self
           .schema_mutation_li(&next, start_ts, SchemaDiffKind::Alter, budget)
           .await?;
         let obj = obj_key(
@@ -445,6 +447,7 @@ impl<B: KvClient> DdlExecutor<B> {
           .with_assertion(Assertion::Exist),
         );
         let commit_ts = self.commit_schema_li(start_ts, mutation_li, budget).await?;
+        fence.epoch = commit_ts;
         let outcome = super::DdlOutcome {
           commit_ts,
           table_version: next.table_version,
@@ -579,9 +582,10 @@ impl<B: KvClient> DdlExecutor<B> {
       if let Some(kind) = budget.expired_kind(Instant::now()) {
         return Err(Error::Timeout(kind));
       }
-      let start_ts = self.backend.tso().await?;
+      let sys_backend = self.sys_backend();
+      let start_ts = sys_backend.tso().await?;
       let seen_li = self
-        .backend
+        .sys_backend
         .get(GetReq {
           key_li: key_li.clone(),
           ts: start_ts,
@@ -603,7 +607,7 @@ impl<B: KvClient> DdlExecutor<B> {
           MutationEntry::put(key, &zero).with_assertion(assertion)
         })
         .collect();
-      match commit_mutation_li_at(&self.backend, mutation_li, start_ts, budget).await {
+      match commit_mutation_li_at(sys_backend, mutation_li, start_ts, budget).await {
         Ok(_) => break,
         Err(err) if is_retryable_write(&err) && retry < IDENTITY_RESET_RETRY_CNT => {
           retry = retry.saturating_add(1);
@@ -704,7 +708,7 @@ impl<B: KvClient> DdlExecutor<B> {
           }
           let mut next = snapshot;
           next.table_version = current.table_version.saturating_add(1);
-          let (fence, mut mutation_li) = self
+          let (mut fence, mut mutation_li) = self
             .schema_mutation_li(&next, start_ts, SchemaDiffKind::Alter, budget)
             .await?;
           let obj = obj_key(
@@ -724,6 +728,7 @@ impl<B: KvClient> DdlExecutor<B> {
             mutation_li.extend(lease.fence_mutation_li(start_ts, true, budget).await?);
           }
           let commit_ts = self.commit_schema_li(start_ts, mutation_li, budget).await?;
+          fence.epoch = commit_ts;
           Ok((next, fence, commit_ts))
         }
       })

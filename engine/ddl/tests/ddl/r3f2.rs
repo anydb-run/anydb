@@ -33,7 +33,7 @@ fn node_lease_event_wakes_the_schema_barrier() -> TestResult {
     let feed = async {
       sleep(Duration::from_millis(1)).await;
       let converged = NodeLease {
-        applied_schema_ver: 5,
+        applied_control_ts: 5,
         ..lagging
       };
       executor.apply_node_lease_row(1, &converged, Tso::new(u64::MAX / 2))
@@ -46,12 +46,12 @@ fn node_lease_event_wakes_the_schema_barrier() -> TestResult {
 }
 
 /// One live lease row with the supplied applied epoch.
-fn lease_of(node: u64, applied_schema_ver: u64, expire_ts_ms: u64) -> TestResult<NodeLease> {
+fn lease_of(node: u64, applied_control_ts: u64, expire_ts_ms: u64) -> TestResult<NodeLease> {
   Ok(NodeLease {
     node_id: NodeId::new(node).ok_or("invalid node id")?,
     owner_id: LeaseOwnerId::new([9; 16]),
     expire_ts_ms,
-    applied_schema_ver,
+    applied_control_ts,
     oldest_active_start_ts: 0,
   })
 }
@@ -85,7 +85,7 @@ fn unwatched_lease_change_still_wakes_the_barrier() -> TestResult {
     let feed = async {
       sleep(Duration::from_millis(1)).await;
       let converged = NodeLease {
-        applied_schema_ver: 5,
+        applied_control_ts: 5,
         ..lagging
       };
       catalog
@@ -138,7 +138,7 @@ fn lagging_node_li_wake_aggregately_and_offline_node_is_pruned() -> TestResult {
     let feed = async {
       sleep(Duration::from_millis(1)).await;
       let converged_a = NodeLease {
-        applied_schema_ver: 5,
+        applied_control_ts: 5,
         ..lagging_a
       };
       catalog
@@ -176,7 +176,7 @@ fn lagging_node_li_wake_aggregately_and_offline_node_is_pruned() -> TestResult {
     barrier_result?;
     feed_result?;
     let converged_b = NodeLease {
-      applied_schema_ver: 5,
+      applied_control_ts: 5,
       ..lagging_b
     };
     assert!(

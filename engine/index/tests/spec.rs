@@ -107,7 +107,7 @@ fn include_col_decode_without_table_lookup() -> TestResult {
 #[test]
 fn partial_and_expression_index_handle_update_transition() -> TestResult {
   let predicate_node = [
-    ExprNode::Column(0),
+    ExprNode::Column(1),
     ExprNode::Int8(10),
     ExprNode::Binary {
       op: BinaryOp::Gt,
@@ -140,7 +140,7 @@ fn partial_and_expression_index_handle_update_transition() -> TestResult {
   assert!(become_hidden[0].value.is_none());
 
   let expr_node = [
-    ExprNode::Column(0),
+    ExprNode::Column(1),
     ExprNode::Int8(1),
     ExprNode::Binary {
       op: BinaryOp::Add,
@@ -165,7 +165,7 @@ fn partial_and_expression_index_handle_update_transition() -> TestResult {
 #[test]
 fn expression_text_literal_roundtrip_via_param_arena() -> TestResult {
   let node_li = [
-    ExprNode::Column(0),
+    ExprNode::Column(2),
     ExprNode::Text("ACTIVE"),
     ExprNode::Binary {
       op: BinaryOp::Eq,
@@ -346,7 +346,7 @@ fn index_spec_preserves_and_validates_key_attributes() -> TestResult {
   expr_meta.expr_raw = Some(vec![0x58, 0x45]);
   expr_meta.key_attr_li = vec![IndexKeyAttr::new("c", "")];
   let expr_node = [
-    ExprNode::Column(0),
+    ExprNode::Column(1),
     ExprNode::Int8(1),
     ExprNode::Binary {
       op: BinaryOp::Add,

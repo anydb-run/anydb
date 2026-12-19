@@ -2,8 +2,9 @@
 //!
 //! Every `(org_id, db_id)` advances its own monotonic schema version through
 //! [`anydb_catalog::schema_publish_li`], so unrelated databases never publish
-//! through one global version key. A convergence wait compares the version of
-//! the published change with the scalar a node reports.
+//! through one global version key. A convergence wait compares the PD TSO
+//! commit timestamp of the published change with each node's applied
+//! control-plane CDC watermark, which is comparable across databases.
 
 use core::{
   future::Future,
@@ -74,12 +75,15 @@ impl<B: KvClient> DdlExecutor<B> {
     let fence = SchemaEpoch {
       org_id: meta.org_id,
       db_id: meta.db_id,
-      epoch: publish.version,
+      // Callers replace this placeholder with the transaction commit TSO once
+      // the publish batch commits.
+      epoch: start_ts,
     };
     Ok((fence, publish.mutation_li))
   }
 
-  /// Waits until every live node applied `fence.epoch`, or its lease expired.
+  /// Waits until every live node applied `fence.epoch` (a commit TSO), or its
+  /// lease expired.
   pub async fn schema_barrier(
     &self,
     fence: SchemaEpoch,
@@ -89,7 +93,8 @@ impl<B: KvClient> DdlExecutor<B> {
     self.wait_schema_convergence(fence, budget, abort).await
   }
 
-  /// Waits until every live node applied the epoch of one published change.
+  /// Waits until every live node applied the commit timestamp of one published
+  /// change.
   ///
   /// One lease scan seeds a [`NodeLeaseWatch`] per live node. The barrier then
   /// blocks on one aggregate wake channel instead of selecting a single node's
@@ -127,7 +132,7 @@ impl<B: KvClient> DdlExecutor<B> {
         let state = self.observe_node_lease(&lease, ts)?;
         let applied = state
           .lease
-          .map_or(lease.applied_schema_ver, |seen| seen.applied_schema_ver);
+          .map_or(lease.applied_control_ts, |seen| seen.applied_control_ts);
         if applied >= fence.epoch {
           continue;
         }

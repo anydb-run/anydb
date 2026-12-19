@@ -12,8 +12,8 @@ use anydb_store::TableStore;
 use hio::MockRuntime;
 
 use super::common::{
-  DB_ID, SCHEMA_ID, TestResult, abort_token, advance_gc, backend, begin, drain_run, row_n,
-  seed_parent, table_meta,
+  DB_ID, SCHEMA_ID, TestResult, abort_token, advance_gc, arm_gc_lease, backend, begin, drain_run,
+  row_n, seed_parent, table_meta,
 };
 
 /// Inserts `count` rows into one physical table and returns its first key.
@@ -46,6 +46,7 @@ async fn drain_after_restart(
   let kv = backend(cluster)?;
   let mut queue = GcQueue::new();
   let coordinator = GcCoordinator::new(codec, 0);
+  let stamp = arm_gc_lease(&kv, codec.id().get()).await?;
   let abort = abort_token();
   let done = queue
     .drain_routed(
@@ -56,7 +57,7 @@ async fn drain_after_restart(
       &coordinator,
       &kv,
       safe_point,
-      drain_run(true, &abort),
+      drain_run(stamp, &abort),
     )
     .await?;
   Ok(done)

@@ -241,11 +241,20 @@ impl<B: KvClient> DdlExecutor<B> {
   /// cache never re-scans the whole span; an unusable boundary falls back to
   /// the whole span, which is still correct.
   pub(crate) fn backfill_task_li(&self, span: &BackfillRange) -> Vec<BackfillRange> {
+    self.backfill_task_li_on(self.backend(), span)
+  }
+
+  /// Splits a logical span along the region cache of an explicit backend.
+  pub(crate) fn backfill_task_li_on(
+    &self,
+    backend: &B,
+    span: &BackfillRange,
+  ) -> Vec<BackfillRange> {
     let (begin, end) = (span.0.as_slice(), span.1.as_slice());
     let full = || vec![(begin.to_vec(), end.to_vec())];
-    let codec = self.backend().keyspace();
+    let codec = backend.keyspace();
     let physical = codec.pack_range(begin, end);
-    let route_li = self.backend().route(&physical.start, &physical.end);
+    let route_li = backend.route(&physical.start, &physical.end);
     if route_li.is_empty() {
       return full();
     }

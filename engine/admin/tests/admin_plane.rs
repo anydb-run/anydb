@@ -114,7 +114,7 @@ fn org_db_user_and_grant_flow() {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb").expect("codec");
     let client = MockTiKvClient::new(cluster, codec);
-    let plane = TiKvAdminPlane::new(client);
+    let plane = TiKvAdminPlane::new(client, OrgId::new(1), "sys");
     let plat = platform_identity(1);
 
     let org_a = plane
@@ -251,7 +251,7 @@ fn group_policy_and_frozen_lifecycle() {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb").expect("codec");
     let client = MockTiKvClient::new(cluster, codec);
-    let plane = TiKvAdminPlane::new(client);
+    let plane = TiKvAdminPlane::new(client, OrgId::new(1), "sys");
     let plat = platform_identity(1);
 
     plane
@@ -362,10 +362,13 @@ fn group_policy_and_frozen_lifecycle() {
         .expect("get frozen a"),
       Some(org_id.get())
     );
-    assert!(matches!(
-      plane.get_frozen_org(&tenant, "b@x", budget()).await,
-      Err(Error::Forbidden(_))
-    ));
+    assert_eq!(
+      plane
+        .get_frozen_org(&tenant, "b@x", budget())
+        .await
+        .expect("other-org freeze is invisible"),
+      None
+    );
     let tenant_page = plane
       .list_frozen_page(&tenant, None, 10, budget())
       .await
@@ -395,7 +398,7 @@ fn usage_bill_and_payment_atomicity() {
     let cluster = MockCluster::new();
     let codec = cluster.codec("anydb").expect("codec");
     let client = MockTiKvClient::new(cluster, codec);
-    let plane = TiKvAdminPlane::new(client);
+    let plane = TiKvAdminPlane::new(client, OrgId::new(1), "sys");
     let plat = platform_identity(1);
 
     let org_id = plane.org_ensure(&plat, 30, 1, budget()).await.expect("org");

@@ -367,10 +367,12 @@ pub trait FrozenAdminSpi {
   ) -> impl Future<Output = Result<Option<u64>>>;
 
   /// Paginates frozen accounts visible to `identity`.
+  ///
+  /// `after` is the opaque key suffix returned by the previous page.
   fn list_frozen_page(
     &self,
     identity: &AdminIdentity,
-    after: Option<&str>,
+    after: Option<&[u8]>,
     limit: usize,
     budget: TimeoutBudget,
   ) -> impl Future<Output = Result<Page<AccountFrozen>>>;
