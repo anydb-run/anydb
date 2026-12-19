@@ -5,6 +5,8 @@
 //! selection mapping, and null bits are masked off with 64-bit validity words.
 //! The kernel never materializes an owning row.
 
+use core::cmp::Ordering;
+
 use anydb_base::{ColumnView, Datum, SqlType};
 use fearless_simd::{Level, Simd, dispatch, f32x8, f64x4, i32x8, i64x4, prelude::*};
 
@@ -15,7 +17,7 @@ use super::{
 };
 use crate::{
   error::{Error, Result},
-  eval::MAX_FRAME,
+  eval::{MAX_FRAME, op::float_ordering},
   ir::{BinaryOp, ExprId, ExprIr, ExprNode},
 };
 
@@ -244,7 +246,7 @@ fn compare<'a, V: ColumnView>(
 }
 
 /// Whether one column has a dense lane of the requested SIMD kind.
-fn lane_matches<V: ColumnView>(view: &V, col: usize, kind: SqlType) -> bool {
+pub(super) fn lane_matches<V: ColumnView>(view: &V, col: usize, kind: SqlType) -> bool {
   match kind {
     SqlType::Int4 => view.i32_lane(col).is_some(),
     SqlType::Int8 => view.i64_lane(col).is_some(),
@@ -441,7 +443,7 @@ fn compare_f32<S: Simd, V: ColumnView>(
       && let Some(right) = right_f32(job.view, &job.right, row)
     {
       set_bit(non_null, row);
-      if compare_f64_scalar(job.op, f64::from(left), f64::from(right)) {
+      if compare_float_scalar(job.op, f64::from(left), f64::from(right)) {
         set_bit(true_mask, row);
       }
     }
@@ -492,7 +494,7 @@ fn compare_f64<S: Simd, V: ColumnView>(
       && let Some(right) = right_f64(job.view, &job.right, row)
     {
       set_bit(non_null, row);
-      if compare_f64_scalar(job.op, left, right) {
+      if compare_float_scalar(job.op, left, right) {
         set_bit(true_mask, row);
       }
     }
@@ -633,25 +635,28 @@ fn apply_i64<S: Simd>(left: i64x4<S>, right: i64x4<S>, op: BinaryOp) -> fearless
 
 /// Applies one operator to `float4` vectors.
 fn apply_f32<S: Simd>(left: f32x8<S>, right: f32x8<S>, op: BinaryOp) -> fearless_simd::mask32x8<S> {
-  match op {
-    BinaryOp::Eq => left.simd_eq(right),
-    BinaryOp::Ne => left.simd_ne(right),
-    BinaryOp::Lt => left.simd_lt(right),
-    BinaryOp::Le => left.simd_le(right),
-    BinaryOp::Gt => left.simd_gt(right),
-    _ => left.simd_ge(right),
-  }
+  apply_float(left, right, op)
 }
 
 /// Applies one operator to `float8` vectors.
 fn apply_f64<S: Simd>(left: f64x4<S>, right: f64x4<S>, op: BinaryOp) -> fearless_simd::mask64x4<S> {
+  apply_float(left, right, op)
+}
+
+/// Applies one operator with PostgreSQL NaN ordering: `NaN` equals `NaN` and
+/// sorts above every non-`NaN` value.
+fn apply_float<S: Simd, V: SimdFloat<S>>(left: V, right: V, op: BinaryOp) -> V::Mask {
+  let left_nan = left.is_nan();
+  let right_nan = right.is_nan();
+  let neither_nan = !left_nan & !right_nan;
+  let equal = (left_nan & right_nan) | (neither_nan & left.simd_eq(right));
   match op {
-    BinaryOp::Eq => left.simd_eq(right),
-    BinaryOp::Ne => left.simd_ne(right),
-    BinaryOp::Lt => left.simd_lt(right),
-    BinaryOp::Le => left.simd_le(right),
-    BinaryOp::Gt => left.simd_gt(right),
-    _ => left.simd_ge(right),
+    BinaryOp::Eq => equal,
+    BinaryOp::Ne => !equal,
+    BinaryOp::Lt => !left_nan & (right_nan | left.simd_lt(right)),
+    BinaryOp::Le => (left_nan & right_nan) | (!left_nan & (right_nan | left.simd_le(right))),
+    BinaryOp::Gt => !right_nan & (left_nan | left.simd_gt(right)),
+    _ => left_nan | (!right_nan & left.simd_ge(right)),
   }
 }
 
@@ -667,15 +672,16 @@ const fn compare_i64_scalar(op: BinaryOp, left: i64, right: i64) -> bool {
   }
 }
 
-/// Scalar `float8` comparison used for the tail rows.
-fn compare_f64_scalar(op: BinaryOp, left: f64, right: f64) -> bool {
+/// Scalar floating-point comparison used for the tail rows.
+fn compare_float_scalar(op: BinaryOp, left: f64, right: f64) -> bool {
+  let ordering = float_ordering(left, right);
   match op {
-    BinaryOp::Eq => left == right,
-    BinaryOp::Ne => left != right,
-    BinaryOp::Lt => left < right,
-    BinaryOp::Le => left <= right,
-    BinaryOp::Gt => left > right,
-    _ => left >= right,
+    BinaryOp::Eq => ordering == Ordering::Equal,
+    BinaryOp::Ne => ordering != Ordering::Equal,
+    BinaryOp::Lt => ordering == Ordering::Less,
+    BinaryOp::Le => ordering != Ordering::Greater,
+    BinaryOp::Gt => ordering == Ordering::Greater,
+    _ => ordering != Ordering::Less,
   }
 }
 
@@ -710,14 +716,13 @@ pub(super) fn const_i64(value: Datum<'_>) -> Option<i64> {
 }
 
 /// Extracts a constant as `f32`.
+/// Only values that convert to `f32` without loss are accepted; a wider value
+/// must fall back to the scalar evaluator, which widens the column instead.
 pub(super) fn const_f32(value: Datum<'_>) -> Option<f32> {
   match value {
     Datum::Float4(value) => Some(value),
-    Datum::Float8(value) => Some(value as f32),
     Datum::Int1(value) => Some(f32::from(value)),
     Datum::Int2(value) => Some(f32::from(value)),
-    Datum::Int4(value) => Some(value as f32),
-    Datum::Int8(value) => Some(value as f32),
     _ => None,
   }
 }

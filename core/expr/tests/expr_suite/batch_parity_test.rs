@@ -2,7 +2,8 @@
 
 use anydb_base::{BatchChunk, Datum, SelVec, SqlType};
 use anydb_expr::{
-  BinaryOp, EvalCtx, EvalPolicy, ExprId, ExprIr, ExprNode, eval_batch, eval_batch_project, eval_row,
+  BinaryOp, ColumnSink, EvalCtx, EvalPolicy, ExprId, ExprIr, ExprNode, eval_batch,
+  eval_batch_project, eval_batch_project_into, eval_row,
 };
 use proptest::prelude::*;
 
@@ -510,4 +511,297 @@ fn owning_lane_declines_the_vector_kernel() {
     anydb_expr::eval_batch_mask(&ir, ExprId(2), &view, &[]).expect("mask"),
     None
   );
+}
+
+fn build_float4(value_li: &[Option<f32>]) -> BatchChunk {
+  let mut batch = BatchChunk::new(&[SqlType::Float4]).expect("chunk");
+  for value in value_li {
+    batch
+      .push_row(&[value.map_or(Datum::Null, Datum::Float4)])
+      .expect("row");
+  }
+  batch
+}
+
+fn build_float8(value_li: &[Option<f64>]) -> BatchChunk {
+  let mut batch = BatchChunk::new(&[SqlType::Float8]).expect("chunk");
+  for value in value_li {
+    batch
+      .push_row(&[value.map_or(Datum::Null, Datum::Float8)])
+      .expect("row");
+  }
+  batch
+}
+
+const COMPARE_OP_LI: [BinaryOp; 6] = [
+  BinaryOp::Eq,
+  BinaryOp::Ne,
+  BinaryOp::Lt,
+  BinaryOp::Le,
+  BinaryOp::Gt,
+  BinaryOp::Ge,
+];
+
+#[test]
+fn float4_comparison_matches_scalar_nan_order() {
+  // Includes NaNs, infinities, signed zeros, nulls and tail rows past the
+  // eight-lane SIMD width.
+  let batch = build_float4(&[
+    Some(f32::NAN),
+    Some(f32::INFINITY),
+    Some(f32::NEG_INFINITY),
+    Some(0.0),
+    Some(-0.0),
+    Some(1.0),
+    None,
+    Some(-2.5),
+    Some(f32::NAN),
+    Some(f32::INFINITY),
+  ]);
+  for constant in [
+    f32::NAN,
+    f32::INFINITY,
+    f32::NEG_INFINITY,
+    0.0,
+    -0.0,
+    1.0,
+    -3.0,
+  ] {
+    for op in COMPARE_OP_LI {
+      let node_li = [
+        ExprNode::Column(0),
+        ExprNode::Float4(constant),
+        ExprNode::Binary {
+          op,
+          left: ExprId(0),
+          right: ExprId(1),
+        },
+      ];
+      let expected = scalar_selection(&node_li, &[], ExprId(2), &batch);
+      let ir = ExprIr::from_node_li(&node_li);
+      let mut actual_batch = batch.clone();
+      eval_batch(&ir, ExprId(2), &mut actual_batch, &[], EvalPolicy::PG).expect("batch eval");
+      assert_eq!(
+        actual_batch.selected().collect::<Vec<_>>(),
+        expected,
+        "float4 {op:?} {constant}"
+      );
+    }
+  }
+}
+
+#[test]
+fn float8_comparison_matches_scalar_nan_order() {
+  // Seven rows exercise the four-lane body and the scalar tail.
+  let batch = build_float8(&[
+    Some(f64::NAN),
+    Some(f64::INFINITY),
+    Some(f64::NEG_INFINITY),
+    Some(-0.0),
+    Some(0.0),
+    Some(f64::NAN),
+    Some(f64::NEG_INFINITY),
+  ]);
+  for constant in [
+    f64::NAN,
+    f64::INFINITY,
+    f64::NEG_INFINITY,
+    0.0,
+    -0.0,
+    1.0,
+  ] {
+    for op in COMPARE_OP_LI {
+      let node_li = [
+        ExprNode::Column(0),
+        ExprNode::Float8(constant),
+        ExprNode::Binary {
+          op,
+          left: ExprId(0),
+          right: ExprId(1),
+        },
+      ];
+      let expected = scalar_selection(&node_li, &[], ExprId(2), &batch);
+      let ir = ExprIr::from_node_li(&node_li);
+      let mut actual_batch = batch.clone();
+      eval_batch(&ir, ExprId(2), &mut actual_batch, &[], EvalPolicy::PG).expect("batch eval");
+      assert_eq!(
+        actual_batch.selected().collect::<Vec<_>>(),
+        expected,
+        "float8 {op:?} {constant}"
+      );
+    }
+  }
+}
+
+#[test]
+fn float4_comparison_rejects_lossy_constants() {
+  let batch = build_float4(&[Some(1.0), Some(16_777_216.0), Some(f32::INFINITY)]);
+  let cases = [
+    (ExprNode::Float8(1.000_000_01), BinaryOp::Eq, Vec::<usize>::new()),
+    (ExprNode::Float8(1.000_000_01), BinaryOp::Lt, vec![0]),
+    (ExprNode::Int4(16_777_217), BinaryOp::Eq, Vec::new()),
+    (ExprNode::Int4(16_777_217), BinaryOp::Lt, vec![0, 1]),
+    (ExprNode::Float8(1e40), BinaryOp::Eq, Vec::new()),
+  ];
+  for (constant, op, expected) in cases {
+    let node_li = [
+      ExprNode::Column(0),
+      constant,
+      ExprNode::Binary {
+        op,
+        left: ExprId(0),
+        right: ExprId(1),
+      },
+    ];
+    let ir = ExprIr::from_node_li(&node_li);
+    let mut actual_batch = batch.clone();
+    eval_batch(&ir, ExprId(2), &mut actual_batch, &[], EvalPolicy::PG).expect("batch eval");
+    assert_eq!(
+      actual_batch.selected().collect::<Vec<_>>(),
+      expected,
+      "float4 {op:?}"
+    );
+    assert_eq!(scalar_selection(&node_li, &[], ExprId(2), &batch), expected);
+  }
+}
+
+#[test]
+fn float_projection_reports_overflow_and_underflow() {
+  let float8_block = build_float8(&[Some(1e200); 5]);
+  let node_li = [
+    ExprNode::Column(0),
+    ExprNode::Float8(1e200),
+    ExprNode::Binary {
+      op: BinaryOp::Mul,
+      left: ExprId(0),
+      right: ExprId(1),
+    },
+  ];
+  let ir = ExprIr::from_node_li(&node_li);
+  assert!(matches!(
+    eval_batch_project(&ir, ExprId(2), &float8_block, &[], EvalPolicy::PG),
+    Err(anydb_expr::Error::NumericOutOfRange(_))
+  ));
+
+  let float8_tail = build_float8(&[Some(1.0), Some(1.0), Some(1.0), Some(1.0), Some(1e200)]);
+  assert!(matches!(
+    eval_batch_project(&ir, ExprId(2), &float8_tail, &[], EvalPolicy::PG),
+    Err(anydb_expr::Error::NumericOutOfRange(_))
+  ));
+
+  let underflow_node_li = [
+    ExprNode::Column(0),
+    ExprNode::Float8(1e-200),
+    ExprNode::Binary {
+      op: BinaryOp::Mul,
+      left: ExprId(0),
+      right: ExprId(1),
+    },
+  ];
+  let underflow_ir = ExprIr::from_node_li(&underflow_node_li);
+  let float8_underflow = build_float8(&[Some(1e-200); 5]);
+  assert!(matches!(
+    eval_batch_project(
+      &underflow_ir,
+      ExprId(2),
+      &float8_underflow,
+      &[],
+      EvalPolicy::PG
+    ),
+    Err(anydb_expr::Error::NumericOutOfRange(_))
+  ));
+
+  let float4_overflow = build_float4(&[Some(3.0e38); 9]);
+  let f32_node_li = [
+    ExprNode::Column(0),
+    ExprNode::Float4(3.0e38),
+    ExprNode::Binary {
+      op: BinaryOp::Mul,
+      left: ExprId(0),
+      right: ExprId(1),
+    },
+  ];
+  let f32_ir = ExprIr::from_node_li(&f32_node_li);
+  assert!(matches!(
+    eval_batch_project(&f32_ir, ExprId(2), &float4_overflow, &[], EvalPolicy::PG),
+    Err(anydb_expr::Error::NumericOutOfRange(_))
+  ));
+
+  let float4_underflow_node_li = [
+    ExprNode::Column(0),
+    ExprNode::Float4(1.0e-30),
+    ExprNode::Binary {
+      op: BinaryOp::Mul,
+      left: ExprId(0),
+      right: ExprId(1),
+    },
+  ];
+  let f32_underflow_ir = ExprIr::from_node_li(&float4_underflow_node_li);
+  let float4_underflow = build_float4(&[Some(1.0e-30); 9]);
+  assert!(matches!(
+    eval_batch_project(
+      &f32_underflow_ir,
+      ExprId(2),
+      &float4_underflow,
+      &[],
+      EvalPolicy::PG
+    ),
+    Err(anydb_expr::Error::NumericOutOfRange(_))
+  ));
+}
+
+/// Sink used to verify a declined projection writes nothing.
+#[derive(Default)]
+struct CountSink {
+  /// Number of values or nulls appended.
+  pushed: usize,
+}
+
+impl ColumnSink for CountSink {
+  fn push_null(&mut self) -> anydb_expr::Result<()> {
+    self.pushed += 1;
+    Ok(())
+  }
+
+  fn push_i32(&mut self, _value: i32) -> anydb_expr::Result<()> {
+    self.pushed += 1;
+    Ok(())
+  }
+
+  fn push_i64(&mut self, _value: i64) -> anydb_expr::Result<()> {
+    self.pushed += 1;
+    Ok(())
+  }
+
+  fn push_f32(&mut self, _value: f32) -> anydb_expr::Result<()> {
+    self.pushed += 1;
+    Ok(())
+  }
+
+  fn push_f64(&mut self, _value: f64) -> anydb_expr::Result<()> {
+    self.pushed += 1;
+    Ok(())
+  }
+}
+
+#[test]
+fn owning_lane_projection_falls_back_without_writing() {
+  // An owning lane exposes no contiguous slice; the vector projection must
+  // decline instead of treating every missing cell as zero.
+  let view = OwningView { row_len: 12 };
+  let node_li = [
+    ExprNode::Column(0),
+    ExprNode::Int4(1),
+    ExprNode::Binary {
+      op: BinaryOp::Add,
+      left: ExprId(0),
+      right: ExprId(1),
+    },
+  ];
+  let ir = ExprIr::from_node_li(&node_li);
+  let mut sink = CountSink::default();
+  let handled =
+    eval_batch_project_into(&ir, ExprId(2), &view, &[], EvalPolicy::PG, &mut sink).expect("project");
+  assert!(!handled);
+  assert_eq!(sink.pushed, 0);
 }
