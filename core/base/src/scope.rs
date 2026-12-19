@@ -589,6 +589,39 @@ pub fn parse_valkey_data_key(raw: &[u8]) -> Option<(ValkeyDbHead, ValkeyKeyKind<
   Some((head, kind))
 }
 
+/// Rejects the reserved org identifier before building its handle.
+fn destroy_org(org: u64) -> Result<OrgId> {
+  if org == 0 {
+    return Err(Error::Scope("valkey range uses the reserved org"));
+  }
+  Ok(OrgId::new(org))
+}
+
+/// Rejects the admin generation wherever an interval names one.
+fn check_destroy_org_gen(org_gen: u64) -> Result<()> {
+  if org_gen == VALKEY_ADMIN_ORG_GEN {
+    return Err(Error::Scope("valkey range targets admin generation"));
+  }
+  Ok(())
+}
+
+/// Rejects every space except the identity and rotation business spaces.
+fn check_destroy_space(space: u8) -> Result<()> {
+  if !matches!(space, VALKEY_SPACE_IDENTITY | VALKEY_SPACE_ROTATION) {
+    return Err(Error::Scope("valkey range targets non-business space"));
+  }
+  Ok(())
+}
+
+/// Parses one database head and applies the shared destroy guards.
+fn parse_destroy_db_head(start: &[u8]) -> Result<(ValkeyDbHead, &[u8])> {
+  let (head, rest) = parse_valkey_db_head(start)
+    .ok_or(Error::Scope("valkey range uses reserved org or unknown space"))?;
+  check_destroy_org_gen(head.org_gen)?;
+  check_destroy_space(head.space)?;
+  Ok((head, rest))
+}
+
 /// Validates and parses one half-open Valkey range authorized for
 /// `unsafe_destroy_range`.
 ///
@@ -598,11 +631,11 @@ pub fn parse_valkey_data_key(raw: &[u8]) -> Option<(ValkeyDbHead, ValkeyKeyKind<
 /// - Physical database: `[v{oid}{gen}{space}{db}, strinc(v{oid}{gen}{space}{db}))`
 /// - Container version: `[v{oid}{gen}{space}{db}V{biject(ver)}, strinc(...))`
 ///
-/// Rejecting `Control` keys, org `0`, unknown spaces (`> 1`), metadata
-/// prefixes (`M`/`S`), sub-family prefixes, and any end key not equal to the
-/// strict prefix successor prevents range destruction from ever touching a
-/// `SYS_VALKEY_*` table or an adjacent org, generation, database, or
-/// version.
+/// Rejecting `Control` keys, org `0`, the admin org generation and space,
+/// non-business spaces, metadata prefixes (`M`/`S`), sub-family prefixes, and
+/// any end key not equal to the strict prefix successor prevents range
+/// destruction from ever touching a `SYS_VALKEY_*` table, admin metadata, or an
+/// adjacent org, generation, database, or version.
 pub fn parse_valkey_destroy_scope(start: &[u8], end: &[u8]) -> Result<ValkeyDestroyScope> {
   if valkey_key_domain(start) != Some(ValkeyDomain::Data) {
     return Err(Error::Scope(
@@ -619,38 +652,23 @@ pub fn parse_valkey_destroy_scope(start: &[u8], end: &[u8]) -> Result<ValkeyDest
     VALKEY_ORG_PREFIX_LEN => {
       let org = be_u64(&start[1..VALKEY_ORG_PREFIX_LEN])
         .ok_or(Error::Scope("malformed valkey org range"))?;
-      if org == 0 {
-        return Err(Error::Scope("valkey range uses the reserved org"));
-      }
       Ok(ValkeyDestroyScope::Org {
-        org_id: OrgId::new(org),
+        org_id: destroy_org(org)?,
       })
     }
     VALKEY_GEN_PREFIX_LEN => {
       let org = be_u64(&start[1..VALKEY_ORG_PREFIX_LEN])
         .ok_or(Error::Scope("malformed valkey generation range"))?;
-      if org == 0 {
-        return Err(Error::Scope("valkey range uses the reserved org"));
-      }
+      let org_id = destroy_org(org)?;
       let org_gen = be_u64(&start[VALKEY_ORG_PREFIX_LEN..VALKEY_GEN_PREFIX_LEN])
         .ok_or(Error::Scope("malformed valkey generation range"))?;
-      if org_gen == VALKEY_ADMIN_ORG_GEN {
-        return Err(Error::Scope("valkey range targets admin generation"));
-      }
-      Ok(ValkeyDestroyScope::OrgGen {
-        org_id: OrgId::new(org),
-        org_gen,
-      })
+      check_destroy_org_gen(org_gen)?;
+      Ok(ValkeyDestroyScope::OrgGen { org_id, org_gen })
     }
     VALKEY_DB_HEAD_LEN => {
-      let (head, rest) = parse_valkey_db_head(start).ok_or(Error::Scope(
-        "valkey range uses reserved org or unknown space",
-      ))?;
+      let (head, rest) = parse_destroy_db_head(start)?;
       if !rest.is_empty() {
         return Err(Error::Scope("malformed valkey database range"));
-      }
-      if head.space == VALKEY_SPACE_ADMIN {
-        return Err(Error::Scope("valkey range targets admin database"));
       }
       Ok(ValkeyDestroyScope::Db {
         org_id: head.org_id,
@@ -660,9 +678,7 @@ pub fn parse_valkey_destroy_scope(start: &[u8], end: &[u8]) -> Result<ValkeyDest
       })
     }
     VALKEY_VERSION_START_LEN => {
-      let (head, rest) = parse_valkey_db_head(start).ok_or(Error::Scope(
-        "valkey range uses reserved org or unknown space",
-      ))?;
+      let (head, rest) = parse_destroy_db_head(start)?;
       if rest.first() != Some(&VALKEY_VERSION_TAG) {
         return Err(Error::Scope(
           "valkey range does not name one version interval",

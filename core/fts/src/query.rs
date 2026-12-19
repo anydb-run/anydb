@@ -523,14 +523,15 @@ pub(crate) fn phrase_range_span(
   let max_dist = u32::from(max_dist);
   let mut pos_li = Vec::new();
   for &left_pos in &left.pos_li {
-    let left_end = left_pos.saturating_add(left.width);
+    let left_start = left_pos.saturating_sub(left.width);
     let hit = right.pos_li.iter().any(|&right_pos| {
-      if right_pos >= left_end {
-        right_pos - left_end <= max_dist
+      let right_start = right_pos.saturating_sub(right.width);
+      if right_start >= left_pos {
+        right_start - left_pos <= max_dist
       } else if ordered {
         false
       } else {
-        left_pos.saturating_sub(right_pos.saturating_add(right.width)) <= max_dist
+        left_start.saturating_sub(right_pos) <= max_dist
       }
     });
     if hit {

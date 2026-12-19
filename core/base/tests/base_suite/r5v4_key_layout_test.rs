@@ -280,14 +280,46 @@ fn control_and_data_domains_are_disjoint_and_destroy_scope_validates() {
   assert!(validate_valkey_destroy_range(&admin_db_start, &admin_db_end).is_err());
   let (admin_v_start, admin_v_end) =
     valkey_version_bounds(oid, VALKEY_ADMIN_ORG_GEN, VALKEY_SPACE_ADMIN, 0, 12);
-  assert_eq!(
-    parse_valkey_destroy_scope(&admin_v_start, &admin_v_end).unwrap(),
-    ValkeyDestroyScope::Version {
-      org_id: oid,
-      org_gen: VALKEY_ADMIN_ORG_GEN,
-      space: VALKEY_SPACE_ADMIN,
-      db_id: 0,
-      version: 12,
-    }
-  );
+  assert!(parse_valkey_destroy_scope(&admin_v_start, &admin_v_end).is_err());
+}
+
+#[test]
+fn destroy_scope_rejects_admin_space_and_generation_on_every_interval() {
+  let oid = OrgId::new(10);
+  let normal_gen = 5;
+
+  let (admin_g_start, admin_g_end) = valkey_gen_range(oid, VALKEY_ADMIN_ORG_GEN);
+  assert!(parse_valkey_destroy_scope(&admin_g_start, &admin_g_end).is_err());
+  let (normal_g_start, normal_g_end) = valkey_gen_range(oid, normal_gen);
+  assert!(parse_valkey_destroy_scope(&normal_g_start, &normal_g_end).is_ok());
+
+  for (org_gen, space) in [
+    (VALKEY_ADMIN_ORG_GEN, VALKEY_SPACE_IDENTITY),
+    (VALKEY_ADMIN_ORG_GEN, VALKEY_SPACE_ROTATION),
+    (VALKEY_ADMIN_ORG_GEN, VALKEY_SPACE_ADMIN),
+    (normal_gen, VALKEY_SPACE_ADMIN),
+  ] {
+    let (db_start, db_end) = valkey_db_bounds(oid, org_gen, space, 77);
+    assert!(
+      parse_valkey_destroy_scope(&db_start, &db_end).is_err(),
+      "db gen {org_gen} space {space}"
+    );
+    let (ver_start, ver_end) = valkey_version_bounds(oid, org_gen, space, 77, 12);
+    assert!(
+      parse_valkey_destroy_scope(&ver_start, &ver_end).is_err(),
+      "version gen {org_gen} space {space}"
+    );
+  }
+
+  for space in [VALKEY_SPACE_IDENTITY, VALKEY_SPACE_ROTATION] {
+    let (db_start, db_end) = valkey_db_bounds(oid, normal_gen, space, 77);
+    assert!(parse_valkey_destroy_scope(&db_start, &db_end).is_ok());
+    let (ver_start, ver_end) = valkey_version_bounds(oid, normal_gen, space, 77, 12);
+    assert!(parse_valkey_destroy_scope(&ver_start, &ver_end).is_ok());
+  }
+
+  let (org_start, org_end) = valkey_org_bounds(oid);
+  assert!(parse_valkey_destroy_scope(&org_start, &org_end).is_ok());
+  let (zero_org_start, zero_org_end) = valkey_org_bounds(OrgId::new(0));
+  assert!(parse_valkey_destroy_scope(&zero_org_start, &zero_org_end).is_err());
 }

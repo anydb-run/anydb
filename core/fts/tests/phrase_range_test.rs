@@ -61,3 +61,21 @@ fn range_composes_with_boolean_and_weighted_operands() {
       .matches(&TsVector::parse("'alpha':1 'beta':2").expect(ERROR_VECTOR))
   );
 }
+
+#[test]
+fn phrase_range_uses_span_bounds_without_double_counting_width() {
+  let phrase = TsQuery::lexeme("alpha")
+    .followed_by(TsQuery::lexeme("beta"), 1)
+    .followed_by(TsQuery::lexeme("gamma"), 1);
+  let dense = TsVector::parse("'alpha':1 'beta':2 'gamma':3 'delta':4").expect(ERROR_VECTOR);
+  let ordered = TsQuery::phrase_range(phrase.clone(), TsQuery::lexeme("delta"), 1, true);
+  assert!(ordered.matches(&dense));
+  let too_narrow = TsQuery::phrase_range(phrase.clone(), TsQuery::lexeme("delta"), 0, true);
+  assert!(!too_narrow.matches(&dense));
+
+  let sparse = TsVector::parse("'alpha':1 'beta':2 'gamma':3 'delta':7").expect(ERROR_VECTOR);
+  let unordered = TsQuery::phrase_range(TsQuery::lexeme("delta"), phrase.clone(), 2, false);
+  assert!(!unordered.matches(&sparse));
+  let reachable = TsQuery::phrase_range(TsQuery::lexeme("delta"), phrase, 4, false);
+  assert!(reachable.matches(&sparse));
+}
