@@ -1989,3 +1989,54 @@ fn retry_pending_scans_directory_once_per_run() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn retry_conflict_is_observable_and_discards_single_retry() -> TestResult {
+  let runtime = MockRuntime::new()?;
+  runtime.block_on(async {
+    let (cluster, store) = mock_store();
+    let (budget, abort) = budget_abort().await;
+    let hour = JAN + 2;
+    clock(&cluster, hour - 1);
+    let (_tx, rx) = channel_pair(8);
+    let mut collector = rx.into_metered(
+      store
+        .register_writer(EngineKind::Pg, 1, budget, &abort)
+        .await?,
+    );
+    clock(&cluster, hour);
+    collector
+      .flush_metered(&store, budget, &abort, |_| {})
+      .await?;
+    let directory = TestDirectory::new(
+      vec![resource(ResourceSpec::new(42, 9, "pg", "shop").ticket(3))],
+      8,
+    );
+    let publisher = MemoryPublisher::default();
+    *publisher.fail_db.borrow_mut() = Some(9);
+    // One conflict on the original pass and one on the retry pass.
+    publisher.fail_remaining.set(2);
+    let mut scheduler = UsagePublisher::new();
+    assert!(
+      scheduler
+        .run(&store, &directory, &publisher, budget, &abort)
+        .await
+        .is_err()
+    );
+    assert!(scheduler.retry_pending());
+    let report = scheduler
+      .run(&store, &directory, &publisher, budget, &abort)
+      .await?;
+    assert_eq!(report.retry_conflict_cnt, 1);
+    assert!(!scheduler.retry_pending());
+    let month = month_of(hour)?;
+    assert!(
+      publisher
+        .row(42, month, "pg", 9)
+        .and_then(|row| row.usage)
+        .is_some()
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

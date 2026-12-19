@@ -2,7 +2,9 @@
 
 use std::{
   cell::{Cell, RefCell},
+  num::NonZeroU32,
   rc::Rc,
+  thread,
   time::{Duration, Instant},
 };
 
@@ -10,8 +12,8 @@ use anydb_admin_core::{
   AdminIdentity, GroupAdminSpi as _, OrgAdminSpi as _, TiKvAdminPlane, key::org_weight_key,
 };
 use anydb_base::{
-  AdaptiveWindow, OrgId, RoleId, RoleScope, TimeoutBudget, TimeoutKind,
-  cpu::{self, GroupPolicy},
+  AdaptiveWindow, RoleId, RoleScope, TimeoutBudget, TimeoutKind,
+  cpu::{self, GroupPolicy, org_set_weight},
 };
 use anydb_kv::{
   CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, KvResult,
@@ -27,12 +29,14 @@ use anydb_org::{DEFAULT_ORG, seed_org_id};
 use anydb_srv::server::scope::ModuleScope;
 use hio::{MockRuntime, sync::Notify, time::timeout};
 
+type KeySlot = Rc<RefCell<Option<Vec<u8>>>>;
+
 #[derive(Clone)]
 struct TestClient {
   inner: MockTiKvClient,
-  fail_key: Rc<RefCell<Option<Vec<u8>>>>,
+  fail_key: KeySlot,
   fail_once: Rc<Cell<bool>>,
-  slow_key: Rc<RefCell<Option<Vec<u8>>>>,
+  slow_key: KeySlot,
   slow_gate: Rc<Cell<bool>>,
   entered: Rc<Notify>,
   resume: Rc<Notify>,
@@ -51,7 +55,7 @@ impl TestClient {
     }
   }
 
-  fn has_key(req: &GetReq, needle: &Rc<RefCell<Option<Vec<u8>>>>) -> bool {
+  fn has_key(req: &GetReq, needle: &KeySlot) -> bool {
     let needle = needle.borrow();
     let Some(needle) = needle.as_ref() else {
       return false;
@@ -240,17 +244,20 @@ fn policy_failure_never_caches_default_weight() {
       .expect("set weight");
     *client.fail_key.borrow_mut() = Some(org_weight_key(org.get()));
     client.fail_once.set(true);
+    org_set_weight(org, NonZeroU32::new(2_500).expect("weight"));
 
     let policy = GroupPolicy::default();
     let scope = ModuleScope::new();
     scope
       .attach_policy(&policy, plane.clone())
       .expect("attach policy");
+    let before = scope.policy_error_cnt();
     assert!(
       policy.resolve(org, RoleId::new(1), None).await.is_err(),
       "a failed weight load must reject rather than schedule default weight"
     );
-    assert_eq!(cpu::org_weight(org).get(), 1_000);
+    assert!(scope.policy_error_cnt() > before);
+    assert_eq!(cpu::org_weight(org).get(), 2_500);
 
     // A fresh worker recovers normally once storage responds.
     let policy = GroupPolicy::default();
@@ -264,6 +271,58 @@ fn policy_failure_never_caches_default_weight() {
       .expect("recovered lookup")
       .expect("limit");
     assert_eq!(limit.get(), 1_000);
+    assert_eq!(cpu::org_weight(org).get(), 2_500);
+  });
+}
+
+#[test]
+fn policy_failure_serves_recent_snapshot_with_short_backoff() {
+  let rt = MockRuntime::new().expect("mock runtime");
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let client = TestClient::new(&cluster);
+    let plane = TiKvAdminPlane::new(client.clone(), seed_org_id(DEFAULT_ORG), DEFAULT_ORG);
+    let budget = TimeoutBudget::empty();
+    let plat = platform_identity();
+    plane
+      .init_default_groups(&plat, budget)
+      .await
+      .expect("init");
+    let org = plane.org_ensure(&plat, 1, 78, budget).await.expect("org");
+    plane
+      .set_org_weight(&plat, org, 2_500, budget)
+      .await
+      .expect("set weight");
+    *client.fail_key.borrow_mut() = Some(org_weight_key(org.get()));
+
+    let policy = GroupPolicy::default();
+    let scope = ModuleScope::new();
+    scope
+      .attach_policy_with_ttl(&policy, plane.clone(), Duration::from_millis(80))
+      .expect("attach policy");
+    assert_eq!(
+      policy
+        .resolve(org, RoleId::new(1), None)
+        .await
+        .expect("cold lookup")
+        .expect("limit")
+        .get(),
+      1_000
+    );
+    assert_eq!(cpu::org_weight(org).get(), 2_500);
+
+    // Let the cache entry expire, then fail the reload. The recent snapshot
+    // must keep its real weight instead of being replaced by the default.
+    thread::sleep(Duration::from_millis(120));
+    client.fail_once.set(true);
+    let before = scope.policy_error_cnt();
+    let limit = policy
+      .resolve(org, RoleId::new(1), None)
+      .await
+      .expect("stale snapshot")
+      .expect("limit");
+    assert_eq!(limit.get(), 1_000);
+    assert!(scope.policy_error_cnt() > before);
     assert_eq!(cpu::org_weight(org).get(), 2_500);
   });
 }

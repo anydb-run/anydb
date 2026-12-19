@@ -9,13 +9,13 @@ use anydb_admin_core::{
 };
 use anydb_base::{
   DatabaseId, EngineKind, GuardedError, OrgId, RoleId, RoleScope, TimeoutBudget, UserId, guarded,
-  now_ms,
+  tso_physical_ms,
 };
 use anydb_kv::KvClient;
 use anydb_org::{DEFAULT_ORG, DbInstall, DbReceipt, DbReservation, Error, seed_org_id};
 use anydb_usage::{
   Error as UsageError, GapEvidence, GapRecovery, HOUR_MS, OperatorIdentity, RecoveryReport,
-  StorageState, TiKvUsageStore, UsageOwner,
+  StorageState, TiKvUsageStore, UsageOwner, UsageStore as _,
 };
 use hio::sync::AbortToken;
 
@@ -414,6 +414,8 @@ pub struct PublishReport {
   pub skipped_cnt: usize,
   /// Retiring resources included in this pass.
   pub retired_cnt: usize,
+  /// Retried batches discarded because publication reported a conflict.
+  pub retry_conflict_cnt: usize,
 }
 
 /// Publishes trusted directory resources through their confirmed engine hours.
@@ -503,9 +505,20 @@ impl UsagePublisher {
   {
     let identity = platform_identity();
     let mut report = PublishReport::default();
+    let (resource_map, snapshot) = match scan_directory(directory, budget, abort).await {
+      Ok(scanned) => scanned,
+      Err(error) => {
+        if let Some(batch) = self.retry.take()
+          && !directory_changed(&error)
+        {
+          self.retry = Some(batch);
+        }
+        return Err(error);
+      }
+    };
     if let Some(batch) = self.retry.take() {
-      let snapshot = match scan_directory(directory, budget, abort).await {
-        Ok((_, snapshot)) => snapshot,
+      let verified = match VerifiedDb::resolve(&snapshot, &batch.receipt, budget).await {
+        Ok(verified) => verified,
         Err(error) => {
           if !directory_changed(&error) {
             self.retry = Some(batch);
@@ -513,21 +526,31 @@ impl UsagePublisher {
           return Err(error);
         }
       };
-      let verified = VerifiedDb::resolve(&snapshot, &batch.receipt, budget).await?;
       match publish_verified(store, publisher, &verified, batch.end_hour, budget, abort).await {
         Ok(changed) => report.published_cnt += usize::from(changed),
-        Err(PublishError::Admin(AdminError::Conflict(_))) => {}
+        Err(PublishError::Admin(AdminError::Conflict(reason))) => {
+          report.retry_conflict_cnt += 1;
+          let receipt = &batch.receipt;
+          let res = &receipt.resource.reservation;
+          log::warn!(
+            "anydbd: ledger retry conflict discarded org={} engine={} db={} end_hour={} reason={reason}",
+            res.org_id.get(),
+            res.engine.as_str(),
+            receipt.resource.db_id.get(),
+            batch.end_hour,
+          );
+        }
         Err(error) => {
           self.retry = Some(batch);
           return Err(error);
         }
       }
     }
-    let (resource_map, snapshot) = scan_directory(directory, budget, abort).await?;
     report.resource_cnt = resource_map.len();
     report.retired_cnt = resource_map.values().filter(|v| v.retired).count();
 
-    let now_hour = now_ms() / HOUR_MS;
+    // Billing periods follow the PD TSO physical clock, never node wall time.
+    let now_hour = tso_physical_ms(store.writer_epoch().await?) / HOUR_MS;
     let now_month = match now_hour.checked_add(1) {
       Some(hour) => scope_through_hour(hour)?.0,
       None => return Err(AdminError::Snapshot.into()),
