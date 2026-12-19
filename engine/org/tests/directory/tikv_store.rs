@@ -369,7 +369,7 @@ fn expired_host_lease_reclaims_every_worker_slice() -> TestResult {
           node_id: NodeId::new(u64::from(host_id)).expect("non-zero"),
           owner_id: LeaseOwnerId::new([5; 16]),
           expire_ts_ms: 0,
-          applied_schema_ver: 0,
+          applied_control_ts: 0,
           oldest_active_start_ts: 0,
         }
         .encode(),
@@ -464,7 +464,7 @@ fn lease_reconciliation_reads_only_slice_owner_leases() -> TestResult {
             node_id: NodeId::new(u64::from(host)).expect("non-zero"),
             owner_id: LeaseOwnerId::new([5; 16]),
             expire_ts_ms: u64::MAX,
-            applied_schema_ver: 0,
+            applied_control_ts: 0,
             oldest_active_start_ts: 0,
           }
           .encode(),
@@ -500,7 +500,7 @@ fn lease_reconciliation_reads_only_slice_owner_leases() -> TestResult {
         node_id: NodeId::new(node_id).expect("non-zero"),
         owner_id: LeaseOwnerId::new([1; 16]),
         expire_ts_ms: u64::MAX,
-        applied_schema_ver: 0,
+        applied_control_ts: 0,
         oldest_active_start_ts: 0,
       };
       mutation_li.push(
@@ -576,7 +576,7 @@ fn empty_scope_reservation_reads_no_node_leases() -> TestResult {
             node_id: NodeId::new(node_id).expect("non-zero"),
             owner_id: LeaseOwnerId::new([5; 16]),
             expire_ts_ms: u64::MAX,
-            applied_schema_ver: 0,
+            applied_control_ts: 0,
             oldest_active_start_ts: 0,
           }
           .encode(),

@@ -8,14 +8,13 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
     }
     let start_ts = self.backend.tso().await?;
     let org_row_key = org_key(role.org_id);
-    let Some(org) = self.read_org_at(role.org_id, start_ts, budget).await? else {
-      return Err(Error::UnknownOrg);
-    };
+    let org = self.active_org_at(role.org_id, start_ts, budget).await?;
     validate_role_limit(role, Some(&org))?;
     let role_row_key = org_role_key(role.org_id, role.engine, role.role_id);
     let name_key = org_role_name_key(role.org_id, role.engine, role.name.as_str());
     let mutation_li = vec![
       MutationEntry::lock(&org_row_key).with_assertion(Assertion::Exist),
+      MutationEntry::put(&org_rbac_fence_key(role.org_id), &start_ts.to_be_bytes()),
       MutationEntry::put(&role_row_key, &role.encode()?).with_assertion(Assertion::NotExist),
       MutationEntry::put(&name_key, &role.role_id.get().to_be_bytes())
         .with_assertion(Assertion::NotExist),
@@ -45,13 +44,14 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
       });
     };
     let org_row_key = org_key(role.org_id);
-    let Some(org) = self.read_org_at(role.org_id, start_ts, budget).await? else {
-      return Err(Error::UnknownOrg);
-    };
+    let org = self.active_org_at(role.org_id, start_ts, budget).await?;
     if old.user_id != role.user_id {
       return Err(Error::RoleNotAuthorized);
     }
     validate_role_limit(role, Some(&org))?;
+    self
+      .ensure_admin_role_remains(&org, &old, Some(role), start_ts, budget)
+      .await?;
     let mut mutation_li = vec![
       MutationEntry::lock(&org_row_key).with_assertion(Assertion::Exist),
       MutationEntry::put(&org_rbac_fence_key(role.org_id), &start_ts.to_be_bytes()),
@@ -97,6 +97,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
     budget: TimeoutBudget,
   ) -> Result<Tso> {
     let start_ts = self.backend.tso().await?;
+    let org = self.active_org_at(org_id, start_ts, budget).await?;
     let role_row_key = org_role_key(org_id, engine, role_id);
     let Some(role) = self
       .get_one(&role_row_key, start_ts, budget)
@@ -106,6 +107,9 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
     else {
       return Ok(Tso::ZERO);
     };
+    self
+      .ensure_admin_role_remains(&org, &role, None, start_ts, budget)
+      .await?;
     let name_key = org_role_name_key(org_id, engine, role.name.as_str());
     let owns_name = self
       .get_one(&name_key, start_ts, budget)
@@ -120,6 +124,20 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
     ];
     if owns_name {
       mutation_li.push(MutationEntry::delete(&name_key));
+    }
+    let acl_begin = acl_key(org_id, engine, role_id, "");
+    for (key, _) in self.scan_prefix(acl_begin, start_ts, budget).await? {
+      let Some((key_org, key_engine, key_role, _)) = parse_acl_key(&key) else {
+        return Err(Error::CorruptKey);
+      };
+      if key_org != org_id || key_engine != engine || key_role != role_id {
+        return Err(Error::CorruptKey);
+      }
+      mutation_li.push(MutationEntry::delete(&key));
+    }
+    let binding_key = platform_binding_key(org_id, engine, role_id);
+    if self.get_one(&binding_key, start_ts, budget).await?.is_some() {
+      mutation_li.push(MutationEntry::delete(&binding_key));
     }
     let mut edge_key = HashSet::with_capacity(16);
     for prefix in [

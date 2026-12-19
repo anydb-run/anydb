@@ -11,25 +11,27 @@
 use std::time::Instant;
 
 use anydb_base::{
-  EngineKind, OrgId, PrefixRange, RoleId, TimeoutBudget, TimeoutCeiling, Tso, next_key,
+  EngineKind, OrgId, PrefixRange, RoleId, TimeoutBudget, TimeoutCeiling, Tso, cas_backoff_wait,
+  next_key,
 };
 use anydb_catalog::is_cas_conflict;
 use anydb_kv::{MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use ihash::{HashSet, HashSetExt};
 
-use super::{REQUEST_SOURCE, TiKvOrgStore};
+use super::{MAX_CAS_ROUND, REQUEST_SOURCE, TiKvOrgStore};
 
 mod role;
 mod user;
 use crate::{
   error::{Error, Result},
   key::{
-    decode_u64_be, engine_alloc_key, org_binding_key, org_binding_org_key, org_binding_org_prefix,
-    org_key, org_main_prefix, org_name_key, org_rbac_fence_key, org_role_key, org_role_main_prefix,
-    org_role_member_key, org_role_member_org_prefix, org_role_member_prefix,
-    org_role_member_rev_key, org_role_member_rev_prefix, org_role_name_key,
-    parse_org_binding_org_key, parse_org_key, parse_role_member_key,
+    acl_key, decode_u64_be, engine_alloc_key, org_binding_key, org_binding_org_key,
+    org_binding_org_prefix, org_destroy_key, org_key, org_main_prefix, org_name_key,
+    org_rbac_fence_key, org_role_key, org_role_main_prefix, org_role_member_key,
+    org_role_member_org_prefix, org_role_member_prefix, org_role_member_rev_key,
+    org_role_member_rev_prefix, org_role_name_key, parse_acl_key, parse_org_binding_org_key,
+    parse_org_key, parse_role_member_key, platform_binding_key,
   },
   model::{EnabledEngineSet, EngineAllocation, OrgMeta, OrgMetaRow, OrgRole, RoleMember},
 };
@@ -164,6 +166,32 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
       .mutate(start_ts, mutation_li, &main_key, budget)
       .await?;
     Ok(meta.clone())
+  }
+
+  /// Loads one org that still accepts directory writes.
+  ///
+  /// A pending destroy intent wins over the suspended bit so callers get the
+  /// more precise diagnostic while both still reject every RBAC mutation.
+  pub(super) async fn active_org_at(
+    &self,
+    org_id: OrgId,
+    ts: u64,
+    budget: TimeoutBudget,
+  ) -> Result<OrgMeta> {
+    let Some(meta) = self.org_at(org_id, ts, budget).await? else {
+      return Err(Error::UnknownOrg);
+    };
+    if self
+      .get_one(&org_destroy_key(org_id), ts, budget)
+      .await?
+      .is_some()
+    {
+      return Err(Error::OrgDestroyPending { org_id });
+    }
+    if meta.suspended {
+      return Err(Error::OrgSuspended);
+    }
+    Ok(meta)
   }
 
   /// Resolve an external reference at one snapshot. A dangling binding must
@@ -394,47 +422,69 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
   }
 
   /// Grants `member.role_id` to `member.member_id` with both edges atomically.
+  ///
+  /// The org RBAC fence row is written in the same transaction, so concurrent
+  /// inheritance writers conflict and retry instead of forming a write-skew
+  /// cycle from disjoint edge locks.
   pub async fn grant_role_member(&self, member: &RoleMember, budget: TimeoutBudget) -> Result<Tso> {
-    let start_ts = self.backend.tso().await?;
-    let role_key = org_role_key(member.org_id, member.engine, member.role_id);
-    let member_key = org_role_key(member.org_id, member.engine, member.member_id);
-    if self.get_one(&role_key, start_ts, budget).await?.is_none() {
-      return Err(Error::RoleNotFound {
-        org_id: member.org_id,
-        role_id: member.role_id,
-      });
+    let mut attempt = 1;
+    loop {
+      let start_ts = self.backend.tso().await?;
+      self.active_org_at(member.org_id, start_ts, budget).await?;
+      let role_key = org_role_key(member.org_id, member.engine, member.role_id);
+      let member_key = org_role_key(member.org_id, member.engine, member.member_id);
+      if self.get_one(&role_key, start_ts, budget).await?.is_none() {
+        return Err(Error::RoleNotFound {
+          org_id: member.org_id,
+          role_id: member.role_id,
+        });
+      }
+      if self.get_one(&member_key, start_ts, budget).await?.is_none() {
+        return Err(Error::RoleNotFound {
+          org_id: member.org_id,
+          role_id: member.member_id,
+        });
+      }
+      if self.creates_cycle(member, start_ts, budget).await? {
+        return Err(Error::InvalidRole {
+          reason: "role membership cycle",
+        });
+      }
+      let forward = org_role_member_key(
+        member.org_id,
+        member.engine,
+        member.role_id,
+        member.member_id,
+      );
+      let reverse = org_role_member_rev_key(
+        member.org_id,
+        member.engine,
+        member.member_id,
+        member.role_id,
+      );
+      let mutation_li = vec![
+        MutationEntry::lock(&org_key(member.org_id)).with_assertion(Assertion::Exist),
+        MutationEntry::put(
+          &org_rbac_fence_key(member.org_id),
+          &start_ts.to_be_bytes(),
+        ),
+        MutationEntry::lock(&role_key),
+        MutationEntry::lock(&member_key),
+        MutationEntry::put(&forward, &member.encode_flag()),
+        MutationEntry::put(&reverse, &[]),
+      ];
+      match self.mutate(start_ts, mutation_li, &forward, budget).await {
+        Ok(commit_ts) => return Ok(Tso::new(commit_ts)),
+        Err(Error::Kv(err)) if is_cas_conflict(&err) && attempt < MAX_CAS_ROUND => {
+          cas_backoff_wait(attempt, budget).await?;
+          attempt += 1;
+        }
+        Err(Error::Kv(err)) if is_cas_conflict(&err) => {
+          return Err(Error::Conflict { attempt });
+        }
+        Err(err) => return Err(err),
+      }
     }
-    if self.get_one(&member_key, start_ts, budget).await?.is_none() {
-      return Err(Error::RoleNotFound {
-        org_id: member.org_id,
-        role_id: member.member_id,
-      });
-    }
-    if self.creates_cycle(member, start_ts, budget).await? {
-      return Err(Error::InvalidRole {
-        reason: "role membership cycle",
-      });
-    }
-    let forward = org_role_member_key(
-      member.org_id,
-      member.engine,
-      member.role_id,
-      member.member_id,
-    );
-    let reverse = org_role_member_rev_key(
-      member.org_id,
-      member.engine,
-      member.member_id,
-      member.role_id,
-    );
-    let mutation_li = vec![
-      MutationEntry::lock(&role_key),
-      MutationEntry::lock(&member_key),
-      MutationEntry::put(&forward, &member.encode_flag()),
-      MutationEntry::put(&reverse, &[]),
-    ];
-    let commit_ts = self.mutate(start_ts, mutation_li, &forward, budget).await?;
-    Ok(Tso::new(commit_ts))
   }
 
   /// Revokes one membership edge and both of its index directions.
@@ -446,15 +496,30 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
     member_id: RoleId,
     budget: TimeoutBudget,
   ) -> Result<Tso> {
-    let forward = org_role_member_key(org_id, engine, role_id, member_id);
-    let reverse = org_role_member_rev_key(org_id, engine, member_id, role_id);
-    let start_ts = self.backend.tso().await?;
-    let mutation_li = vec![
-      MutationEntry::delete(&forward),
-      MutationEntry::delete(&reverse),
-    ];
-    let commit_ts = self.mutate(start_ts, mutation_li, &forward, budget).await?;
-    Ok(Tso::new(commit_ts))
+    let mut attempt = 1;
+    loop {
+      let start_ts = self.backend.tso().await?;
+      self.active_org_at(org_id, start_ts, budget).await?;
+      let forward = org_role_member_key(org_id, engine, role_id, member_id);
+      let reverse = org_role_member_rev_key(org_id, engine, member_id, role_id);
+      let mutation_li = vec![
+        MutationEntry::lock(&org_key(org_id)).with_assertion(Assertion::Exist),
+        MutationEntry::put(&org_rbac_fence_key(org_id), &start_ts.to_be_bytes()),
+        MutationEntry::delete(&forward),
+        MutationEntry::delete(&reverse),
+      ];
+      match self.mutate(start_ts, mutation_li, &forward, budget).await {
+        Ok(commit_ts) => return Ok(Tso::new(commit_ts)),
+        Err(Error::Kv(err)) if is_cas_conflict(&err) && attempt < MAX_CAS_ROUND => {
+          cas_backoff_wait(attempt, budget).await?;
+          attempt += 1;
+        }
+        Err(Error::Kv(err)) if is_cas_conflict(&err) => {
+          return Err(Error::Conflict { attempt });
+        }
+        Err(err) => return Err(err),
+      }
+    }
   }
 
   /// Lists every membership edge of one org.
@@ -480,20 +545,6 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
       )?);
     }
     Ok(member_li)
-  }
-
-  /// Reads one org row at an existing snapshot.
-  async fn read_org_at(
-    &self,
-    org_id: OrgId,
-    read_ts: u64,
-    budget: TimeoutBudget,
-  ) -> Result<Option<OrgMeta>> {
-    self
-      .get_one(&org_key(org_id), read_ts, budget)
-      .await?
-      .map(|raw| OrgMetaRow::decode(&raw).map(|row| row.meta))
-      .transpose()
   }
 
   /// Walks the forward edges of `member_id` to reject a cycle.

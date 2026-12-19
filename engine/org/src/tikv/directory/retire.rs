@@ -646,9 +646,9 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
                   return Err(Error::CorruptValue);
                 }
                 mutation_li.push(MutationEntry::delete(&role_key).with_assertion(Assertion::Exist));
-                let role_name_key = org_role_name_key(org_id, engine, &login);
+                let role_name_key = org_role_name_key(org_id, engine, role.name.as_str());
                 if let Some(raw) = self.get_one(&role_name_key, ts, budget).await?
-                  && decode_u64_be(&raw)? == locator.role_id.get()
+                  && decode_u64_be(&raw)? == role.role_id.get()
                 {
                   mutation_li
                     .push(MutationEntry::delete(&role_name_key).with_assertion(Assertion::Exist));

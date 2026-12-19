@@ -79,10 +79,10 @@ fn org_prefix_stays_inside_the_reserved_table_range() {
   assert_eq!(SYS_ORG_DB, 23);
   assert_eq!(SYS_ORG_DB_RETIRE, 72);
   assert_eq!(ORG_TABLE_END, 24);
-  assert!(ORG_TABLE_END <= anydb_catalog::SYS_META_VIEW);
+  const { assert!(ORG_TABLE_END <= anydb_catalog::SYS_META_VIEW) };
   assert_eq!(SYS_CONN_LEASE, 71);
   assert_eq!(META_STREAM_END, 66);
-  assert!(SYS_ORG_DB_RETIRE > META_STREAM_END);
+  const { assert!(SYS_ORG_DB_RETIRE > META_STREAM_END) };
   for key in [
     org_prefix(),
     engine_alloc_prefix(OrgId::new(1)),

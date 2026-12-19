@@ -230,7 +230,7 @@ fn expired_node_lease_slice_is_reclaimed() -> TestResult {
           node_id: dead_node,
           owner_id: LeaseOwnerId::new([2; 16]),
           expire_ts_ms: 0,
-          applied_schema_ver: 0,
+          applied_control_ts: 0,
           oldest_active_start_ts: 0,
         }
         .encode(),

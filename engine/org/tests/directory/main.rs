@@ -14,6 +14,7 @@ mod lifecycle;
 mod org_destroy;
 mod org_plane;
 mod provision;
+mod r10a6_role_retire_invariants;
 mod r10k24_retire_bounded;
 mod r9k12a_credential_clock;
 mod r9k15b_delete_prefix_cleanup;

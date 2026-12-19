@@ -45,7 +45,9 @@ fn role_live_at(role: &OrgRole, meta: &OrgMeta, now_us: u64) -> bool {
 fn effective_scope(role: &OrgRole, binding_li: &[PlatformRoleBinding]) -> RoleScope {
   binding_li
     .iter()
-    .find(|binding| binding.engine == role.engine && binding.role_id == role.role_id)
+    .find(|binding| {
+      binding.enabled && binding.engine == role.engine && binding.role_id == role.role_id
+    })
     .map_or(role.scope, |binding| binding.scope.min(role.scope))
 }
 
@@ -64,16 +66,6 @@ fn validate_user_name(name: &str) -> Result<()> {
 }
 
 impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
-  async fn active_org_at(&self, org_id: OrgId, ts: u64, budget: TimeoutBudget) -> Result<OrgMeta> {
-    let Some(meta) = self.org_at(org_id, ts, budget).await? else {
-      return Err(Error::UnknownOrg);
-    };
-    if meta.suspended {
-      return Err(Error::OrgSuspended);
-    }
-    Ok(meta)
-  }
-
   async fn list_roles_at(
     &self,
     org_id: OrgId,
@@ -141,6 +133,52 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
       binding_li.push(binding);
     }
     Ok(binding_li)
+  }
+
+  /// Rejects an alter or drop that would leave the org without any active admin.
+  ///
+  /// `replacement` is the post-change role row for an alter and `None` for a
+  /// drop, so a rename or credential rotation of the last admin stays allowed
+  /// while a downgrade or deletion is refused.
+  pub(super) async fn ensure_admin_role_remains(
+    &self,
+    meta: &OrgMeta,
+    target: &OrgRole,
+    replacement: Option<&OrgRole>,
+    ts: u64,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    let org_id = target.org_id;
+    let role_li = self.list_roles_at(org_id, ts, budget).await?;
+    let user_li = self.list_users_at(org_id, ts, budget).await?;
+    let binding_li = self.list_bindings_at(org_id, ts, budget).await?;
+    let now_us = tso_physical_ms(ts).saturating_mul(1_000);
+    let is_admin = |role: &OrgRole| {
+      role_live_at(role, meta, now_us)
+        && effective_scope(role, &binding_li) <= RoleScope::OrgAdmin
+        && match role.user_id {
+          None => true,
+          Some(owner) => user_li
+            .iter()
+            .any(|user| user.user_id == owner && !user.disabled),
+        }
+    };
+    let is_target = |role: &OrgRole| {
+      role.engine == target.engine && role.role_id == target.role_id
+    };
+    if !role_li.iter().any(|role| is_target(role) && is_admin(role)) {
+      return Ok(());
+    }
+    if replacement.is_some_and(is_admin) {
+      return Ok(());
+    }
+    if role_li
+      .iter()
+      .any(|role| !is_target(role) && is_admin(role))
+    {
+      return Ok(());
+    }
+    Err(Error::LastAdmin)
   }
 
   async fn ensure_admin_remains(
@@ -650,51 +688,59 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
     user_id: UserId,
     budget: TimeoutBudget,
   ) -> Result<Option<Tso>> {
-    let start = self.backend.tso().await?;
-    let key = user_key(org_id, user_id);
-    let Some(raw) = self.get_one(&key, start, budget).await? else {
-      return Ok(None);
-    };
-    let user = UserRecord::decode(&raw)?;
-    if user.org_id != org_id || user.user_id != user_id {
-      return Err(Error::CorruptValue);
-    }
-    if user.dedicated_db_id.is_some() {
-      return Err(Error::UserOwnsResource { org_id, user_id });
-    }
-    let mut mutation_li = vec![
-      MutationEntry::delete(&key),
-      MutationEntry::delete(&user_org_index_key(user_id)),
-    ];
-    let name_key = user_name_key(org_id, user.name.as_str());
-    if let Some(raw) = self.get_one(&name_key, start, budget).await?
-      && decode_u64_be(&raw)? == user_id.get()
-    {
-      mutation_li.push(MutationEntry::delete(&name_key));
-    }
-    let role_pair = self
-      .scan_prefix(org_role_prefix(org_id), start, budget)
-      .await?;
-    for (role_key, role_raw) in role_pair {
-      let Some((..)) = parse_role_key(&role_key) else {
-        continue;
+    let mut attempt = 1;
+    loop {
+      let start = self.backend.tso().await?;
+      self.active_org_at(org_id, start, budget).await?;
+      let key = user_key(org_id, user_id);
+      let Some(raw) = self.get_one(&key, start, budget).await? else {
+        return Ok(None);
       };
-      let role = OrgRole::decode(&role_raw)?;
-      if role.user_id == Some(user_id) {
+      let user = UserRecord::decode(&raw)?;
+      if user.org_id != org_id || user.user_id != user_id {
+        return Err(Error::CorruptValue);
+      }
+      if user.dedicated_db_id.is_some() {
         return Err(Error::UserOwnsResource { org_id, user_id });
       }
+      let mut mutation_li = vec![
+        MutationEntry::lock(&org_key(org_id)).with_assertion(Assertion::Exist),
+        MutationEntry::put(&org_rbac_fence_key(org_id), &start.to_be_bytes()),
+        MutationEntry::delete(&key),
+        MutationEntry::delete(&user_org_index_key(user_id)),
+      ];
+      let name_key = user_name_key(org_id, user.name.as_str());
+      if let Some(raw) = self.get_one(&name_key, start, budget).await?
+        && decode_u64_be(&raw)? == user_id.get()
+      {
+        mutation_li.push(MutationEntry::delete(&name_key));
+      }
+      let role_pair = self
+        .scan_prefix(org_role_prefix(org_id), start, budget)
+        .await?;
+      for (role_key, role_raw) in role_pair {
+        let Some((..)) = parse_role_key(&role_key) else {
+          continue;
+        };
+        let role = OrgRole::decode(&role_raw)?;
+        if role.user_id == Some(user_id) {
+          return Err(Error::UserOwnsResource { org_id, user_id });
+        }
+      }
+      for (rev_key, _) in self
+        .scan_prefix(grant_user_prefix(org_id, user_id), start, budget)
+        .await?
+      {
+        let Some((_, _, db_id)) = parse_grant_rev_key(&rev_key) else {
+          return Err(Error::CorruptKey);
+        };
+        mutation_li.push(MutationEntry::delete(&rev_key));
+        mutation_li.push(MutationEntry::delete(&grant_key(org_id, db_id, user_id)));
+      }
+      match self.mutate(start, mutation_li, &key, budget).await {
+        Ok(commit_ts) => return Ok(Some(Tso::new(commit_ts))),
+        Err(err) => retry_cas(&mut attempt, err, budget).await?,
+      }
     }
-    for (rev_key, _) in self
-      .scan_prefix(grant_user_prefix(org_id, user_id), start, budget)
-      .await?
-    {
-      let Some((_, _, db_id)) = parse_grant_rev_key(&rev_key) else {
-        return Err(Error::CorruptKey);
-      };
-      mutation_li.push(MutationEntry::delete(&rev_key));
-      mutation_li.push(MutationEntry::delete(&grant_key(org_id, db_id, user_id)));
-    }
-    let commit_ts = self.mutate(start, mutation_li, &key, budget).await?;
-    Ok(Some(Tso::new(commit_ts)))
   }
 }

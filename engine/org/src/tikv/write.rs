@@ -754,6 +754,43 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
     Ok(())
   }
 
+  /// Mutates one RBAC row only while the owning org still accepts writes.
+  ///
+  /// The org main row is locked in the same transaction, so a concurrent
+  /// suspend or destroy intent conflicts and the retry observes the gate.
+  async fn mutate_active_org_row(
+    &self,
+    org_id: OrgId,
+    key: Vec<u8>,
+    value: Option<&[u8]>,
+    budget: TimeoutBudget,
+  ) -> Result<Tso> {
+    let mut attempt = 1;
+    loop {
+      let start_ts = self.backend.tso().await?;
+      self.active_org_at(org_id, start_ts, budget).await?;
+      let row = match value {
+        Some(raw) => MutationEntry::put(&key, raw),
+        None => MutationEntry::delete(&key),
+      };
+      let mutation_li = vec![
+        MutationEntry::lock(&org_key(org_id)).with_assertion(Assertion::Exist),
+        row,
+      ];
+      match self.mutate(start_ts, mutation_li, &key, budget).await {
+        Ok(commit_ts) => return Ok(Tso::new(commit_ts)),
+        Err(Error::Kv(err)) if is_cas_conflict(&err) && attempt < MAX_CAS_ROUND => {
+          cas_backoff_wait(attempt, budget).await?;
+          attempt += 1;
+        }
+        Err(Error::Kv(err)) if is_cas_conflict(&err) => {
+          return Err(Error::Conflict { attempt });
+        }
+        Err(err) => return Err(err),
+      }
+    }
+  }
+
   /// Upserts one ACL record into `<prefix>_sys` and returns its commit timestamp.
   ///
   /// The commit timestamp is what the CDC stream publishes, so every peer drops
@@ -766,11 +803,10 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
       record.role_id,
       record.pattern.as_str(),
     );
-    let start_ts = self.backend.tso().await?;
-    let mutation_li = vec![MutationEntry::put(&key, &record.encode()?)];
-    Ok(Tso::new(
-      self.mutate(start_ts, mutation_li, &key, budget).await?,
-    ))
+    let raw = record.encode()?;
+    self
+      .mutate_active_org_row(record.org_id, key, Some(&raw), budget)
+      .await
   }
 
   /// Deletes one ACL record and returns its commit timestamp.
@@ -783,21 +819,18 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
     budget: TimeoutBudget,
   ) -> Result<Tso> {
     let key = acl_key(org_id, engine, role_id, pattern);
-    let start_ts = self.backend.tso().await?;
-    let mutation_li = vec![MutationEntry::delete(&key)];
-    Ok(Tso::new(
-      self.mutate(start_ts, mutation_li, &key, budget).await?,
-    ))
+    self
+      .mutate_active_org_row(org_id, key, None, budget)
+      .await
   }
 
   /// Upserts one generic ACL document and returns its commit timestamp.
   pub async fn upsert_acl_doc(&self, doc: &AclDoc, budget: TimeoutBudget) -> Result<Tso> {
     let key = acl_doc_key(doc.org_id, doc.engine, doc.kind.as_u8(), doc.name.as_str());
-    let start_ts = self.backend.tso().await?;
-    let mutation_li = vec![MutationEntry::put(&key, &doc.encode()?)];
-    Ok(Tso::new(
-      self.mutate(start_ts, mutation_li, &key, budget).await?,
-    ))
+    let raw = doc.encode()?;
+    self
+      .mutate_active_org_row(doc.org_id, key, Some(&raw), budget)
+      .await
   }
 
   /// Deletes one generic ACL document and returns its commit timestamp.
@@ -810,11 +843,9 @@ impl<B: KvClient + Clone + 'static> TiKvOrgStore<B> {
     budget: TimeoutBudget,
   ) -> Result<Tso> {
     let key = acl_doc_key(org_id, engine, kind.as_u8(), name);
-    let start_ts = self.backend.tso().await?;
-    let mutation_li = vec![MutationEntry::delete(&key)];
-    Ok(Tso::new(
-      self.mutate(start_ts, mutation_li, &key, budget).await?,
-    ))
+    self
+      .mutate_active_org_row(org_id, key, None, budget)
+      .await
   }
 
   /// Lists every generic ACL document of one engine inside an org.
