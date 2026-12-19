@@ -5,7 +5,7 @@ use core::slice;
 use anydb_expr::{ExprId, ExprNode, FuncId};
 
 use super::*;
-use crate::ir::{PlanId, PlanRef, WindowFunc, WindowNode};
+use crate::ir::{PlanRef, WindowFunc, WindowNode};
 
 /// Extracts a `ROW_NUMBER() OVER (PARTITION BY ... ORDER BY ...)` top-N.
 ///
@@ -50,26 +50,6 @@ pub fn detect_partition_top_n(
     });
   }
   None
-}
-
-/// Resolves a sort key that projects a hidden item back to its expression.
-pub(crate) fn resolve_sort_expr(plan: &PlanRef<'_>, input: PlanId, expr: ExprId) -> ExprId {
-  let Some(ExprNode::Column(slot)) = plan.expr.node(expr) else {
-    return expr;
-  };
-  let Some(PlanNode::Project { item_li, .. }) = plan.node(input) else {
-    return expr;
-  };
-  let Some(index) = item_li.start.checked_add(*slot) else {
-    return expr;
-  };
-  if index >= item_li.end {
-    return expr;
-  }
-  plan
-    .project_item_li
-    .get(index as usize)
-    .map_or(expr, |item| item.expr)
 }
 
 /// Extracts a vector `ORDER BY distance LIMIT k`.
@@ -159,7 +139,7 @@ pub(crate) fn partition_limit(
       let Some(ExprNode::Column(slot)) = plan.expr.node(*left) else {
         continue;
       };
-      if *slot < window.input_col_len {
+      if *slot != window.input_col_len {
         continue;
       }
       let Some(value) = literal_u64(plan, *right) else {

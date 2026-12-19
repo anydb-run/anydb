@@ -108,11 +108,13 @@ pub(crate) struct WalkState {
   pub(crate) offset_non_const: bool,
   pub(crate) limit_non_const: bool,
   pub(crate) project_cnt: u32,
+  /// Number of `Project` nodes seen since the scan.
+  pub(crate) project_depth: u32,
   /// Whether the outermost projection reads scan columns directly.
   pub(crate) project_direct: bool,
-  /// Whether the projection emits scan slots in their original order.
-  pub(crate) project_identity: bool,
   pub(crate) project_item_li: Vec<ExprId>,
+  /// Whether a projection sits above the window output.
+  pub(crate) window_projection: bool,
   pub(crate) key_slot: Option<u32>,
   pub(crate) has_join: bool,
   pub(crate) distinct: bool,

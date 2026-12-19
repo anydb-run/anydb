@@ -767,6 +767,25 @@ pub(crate) fn expr_has_float(plan: &PlanRef<'_>, root: ExprId, hint: &SchemaHint
   has_float
 }
 
+pub(crate) fn expr_has_locale(plan: &PlanRef<'_>, root: ExprId, hint: &SchemaHint<'_>) -> bool {
+  let mut has_locale = false;
+  visit_expr(plan, root, &mut |_, node| {
+    let locale = match node {
+      ExprNode::Column(slot) => hint
+        .column(*slot)
+        .is_some_and(|item| item.collation == CollationHint::Locale),
+      ExprNode::Param(slot) => hint
+        .param(*slot)
+        .is_some_and(|item| item.collation == CollationHint::Locale),
+      _ => false,
+    };
+    if locale {
+      has_locale = true;
+    }
+  });
+  has_locale
+}
+
 pub(crate) fn expr_has_unsafe_numeric(
   plan: &PlanRef<'_>,
   root: ExprId,

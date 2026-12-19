@@ -13,8 +13,8 @@ use crate::support::{build_scan, expr, split_plan};
 fn count_sum_plan() -> Result<PlanIr, Error> {
   let mut plan = PlanIr::new();
   // The wire carries an exact decimal partial state for integer and decimal
-  // arguments, and a double partial state for float arguments.
-  let col = expr(&mut plan, ExprNode::Column(0), SqlType::Float8)?;
+  // arguments.
+  let col = expr(&mut plan, ExprNode::Column(0), SqlType::Int8)?;
   let scan = build_scan(&mut plan, 1, None)?;
   let count = plan.push_agg_item(AggItem {
     func: AggFunc::Count,
@@ -61,7 +61,7 @@ fn several_plain_aggregates_share_one_partial_pass() -> Result<(), Error> {
   assert!(analysis.pushable);
   assert_eq!(analysis.partial, Some(PartialAggKind::PlainList));
   let ctx = SplitterCtx {
-    col_hint_li: vec![ColumnHint::new(SqlType::Float8)],
+    col_hint_li: vec![ColumnHint::new(SqlType::Int8)],
     ..SplitterCtx::default()
   };
   let split = split_plan(&plan, ctx)?;
@@ -505,6 +505,26 @@ fn non_finite_float_and_unsupported_sum_arguments_stay_local() -> Result<(), Err
     },
   )?;
   assert!(!has_partial_agg(&split), "{:?}", split.exec_li);
+  Ok(())
+}
+
+#[test]
+fn r10p2_float_column_aggregates_stay_local() -> Result<(), Error> {
+  for func in [AggFunc::Max, AggFunc::Sum] {
+    let plan = single_agg_plan_ty(func, false, false, SqlType::Float8)?;
+    let split = split_plan(
+      &plan,
+      SplitterCtx {
+        col_hint_li: vec![ColumnHint::new(SqlType::Float8)],
+        ..SplitterCtx::default()
+      },
+    )?;
+    assert!(
+      !has_partial_agg(&split),
+      "{func:?} over a float column must stay local: {:?}",
+      split.exec_li
+    );
+  }
   Ok(())
 }
 

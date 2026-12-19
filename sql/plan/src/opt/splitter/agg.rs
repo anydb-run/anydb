@@ -159,6 +159,10 @@ pub(crate) fn expr_blacklist(
   root: ExprId,
   hint_li: &[ColumnHint],
 ) -> Option<()> {
+  let hint = SchemaHint::new(hint_li, &[]);
+  if expr_has_float(plan, root, &hint) || expr_has_locale(plan, root, &hint) {
+    return Some(());
+  }
   // Only leaves carry a declared precision. An arithmetic subtree is vetted
   // by `aggregate_pushdown_safe`, which runs the full pushdown policy and the
   // decimal guard over every slot hint; treating any computed `numeric` node

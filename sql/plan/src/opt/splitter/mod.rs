@@ -139,7 +139,10 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       if self.index_pushdown_safe(index) {
         let handle_cnt = self.index_handle_col_cnt(index);
         let (desc, sort_ok) = self.index_sort_ok(index, &state);
-        pushed_sort = sort_ok && order_preserved;
+        pushed_sort = sort_ok
+          && order_preserved
+          && state.sort_slots_resolved
+          && self.sort_pushdown_safe(&state);
         let primary_col_id_len = handle_cnt + if index.scope_id.is_some() { 1 } else { 0 };
         exec_li.push(if index.index_only {
           TiKvExec::IndexScan {
@@ -164,7 +167,10 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       }
     } else if let Some(scan) = state.scan.base() {
       let (desc, sort_ok) = table_sort_ok::<D>(&self.plan, scan, &state);
-      pushed_sort = sort_ok && order_preserved;
+      pushed_sort = sort_ok
+        && order_preserved
+        && state.sort_slots_resolved
+        && self.sort_pushdown_safe(&state);
       exec_li.push(TiKvExec::TableScan {
         desc,
         primary_col_id_li: primary_col_id_li.clone(),
@@ -273,7 +279,9 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         });
       }
       let mut pushed_topn = false;
-      let topn_input_ok = local_cnt == state.above_filter_cnt
+      let topn_input_ok = local_cnt == 0
+        && !state.filter_above
+        && state.sort_slots_resolved
         && offset_ok
         && state.sort_cnt > 0
         // A filter above the sort must run before the truncation; pushing the
@@ -478,7 +486,10 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     window: &WindowNode,
     topn: &PartitionTopN,
   ) -> bool {
-    if state.project_cnt != 0 || window.input_col_len != state.scan.row_width() {
+    if state.project_cnt != 0
+      || state.window_projection
+      || window.input_col_len != state.scan.row_width()
+    {
       return false;
     }
     let Some(window_ref) = self.plan.window_ref_li.get(window.window_li.start as usize) else {
@@ -504,7 +515,9 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       matches!(
         self.plan.expr.node(expr),
         Some(ExprNode::Column(slot)) if *slot < window.input_col_len
-      ) && self.pushable_expr(expr, &hint, state.rls)
+      ) && !expr_has_float(&self.plan, expr, &hint)
+        && !expr_has_locale(&self.plan, expr, &hint)
+        && self.pushable_expr(expr, &hint, state.rls)
     });
     partition_ok && self.sort_key_li_safe(state, &topn.order_li, &hint)
   }
@@ -513,7 +526,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
   /// sorts and may cross into TiKV.
   fn sort_key_li_safe(&self, state: &WalkState, key_li: &[SortKey], hint: &SchemaHint<'_>) -> bool {
     key_li.iter().all(|key| {
-      let slots_are_scan = state.project_cnt == 0 || state.sort_slots_resolved;
+      let slots_are_scan = state.project_depth == 0 || state.sort_slots_resolved;
       let null_ok = resolve_null_order::<D>(key.dir, key.null_order) == natural_scan_null(key.dir)
         || (slots_are_scan
           && matches!(
@@ -521,7 +534,15 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
             Some(ExprNode::Column(slot))
               if hint.column(*slot).is_some_and(|col| col.not_null)
           ));
-      null_ok && self.pushable_expr(key.expr, hint, state.rls)
+      let vector_metric = matches!(
+        self.plan.expr.node(key.expr),
+        Some(ExprNode::FuncCall { id, .. }) if is_vector_metric(*id)
+      );
+      null_ok
+        && (vector_metric
+          || (!expr_has_float(&self.plan, key.expr, hint)
+            && !expr_has_locale(&self.plan, key.expr, hint)))
+        && self.pushable_expr(key.expr, hint, state.rls)
     })
   }
 
@@ -676,7 +697,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
     local_li: &mut Vec<LocalExec>,
   ) -> u32 {
     let mut local_cnt = state.above_filter_cnt;
-    let mut local_pred_li = state.above_pred_li.clone();
+    let mut local_pred_li = Vec::new();
     if !state.filter_li.is_empty() {
       let (col_hint_li, param_hint_li, param_value_li) = self.schema_hint();
       let hint = SchemaHint::with_param_value(&col_hint_li, &param_hint_li, &param_value_li);
@@ -708,6 +729,7 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         exec_li.push(TiKvExec::Selection { pred_li: push_li });
       }
     }
+    local_pred_li.extend_from_slice(&state.above_pred_li);
     if !local_pred_li.is_empty() {
       local_li.push(LocalExec::LocalFilter {
         pred_li: local_pred_li,
@@ -833,4 +855,4 @@ pub use helper::conjunct_li;
 pub(crate) use helper::*;
 pub(crate) use state::{ScanPick, WalkState};
 pub use topn::{detect_partition_top_n, detect_vector_top_n};
-pub(crate) use topn::{partition_limit, resolve_sort_expr, window_limit};
+pub(crate) use topn::{is_vector_metric, partition_limit, window_limit};

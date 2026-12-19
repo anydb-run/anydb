@@ -203,6 +203,10 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
       }
       PlanNode::Project { item_li, .. } => {
         let mut state = pop_one(value_li)?;
+        if state.window.is_some() {
+          state.window_projection = true;
+        }
+        state.project_depth = state.project_depth.saturating_add(1);
         // Only a projection reading scan columns directly may be pushed into
         // TiKV. An outer projection over an inner one addresses the inner
         // output slots, which must not be mistaken for scan slots.
@@ -212,16 +216,6 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         } else {
           0
         };
-        state.project_identity = state.project_direct
-          && state.project_cnt == state.scan.row_width()
-          && (item_li.start..item_li.end).enumerate().all(|(slot, index)| {
-            self.plan.project_item_li.get(index as usize).is_some_and(|item| {
-              matches!(
-                self.plan.expr.node(item.expr),
-                Some(ExprNode::Column(inner)) if u32::try_from(slot).ok() == Some(*inner)
-              )
-            })
-          });
         state.project_item_li.clear();
         // The outermost projection defines the result schema; a later
         // post-order visit overwrites an inner projection's metadata.
@@ -256,16 +250,39 @@ impl<'a, D: SqlDialect> TiKvPushdownSplitter<'a, D> {
         state.filter_above_sort = false;
         let direct_project =
           matches!(self.plan.node(*input), Some(PlanNode::Project { .. }));
-        state.sort_slots_resolved = state.project_identity
-          || (direct_project && state.project_direct);
-        state.sort_key_li.clear();
+        let project_adjacent = state.project_depth == 1 && direct_project && state.project_direct;
+        let mut raw_key_li = Vec::new();
+        let mut resolved_key_li = Vec::new();
+        let mut all_ok = true;
         for index in key_li.start..key_li.end {
           if let Some(key) = self.plan.sort_key_li.get(index as usize) {
             let mut key = *key;
-            key.expr = resolve_sort_expr(&self.plan, *input, key.expr);
-            state.sort_key_li.push(key);
+            raw_key_li.push(key);
+            if state.project_depth == 0 {
+              resolved_key_li.push(key);
+              continue;
+            }
+            let Some(item_expr) = (if project_adjacent {
+              resolve_project_column(&self.plan, *input, key.expr)
+            } else {
+              None
+            }) else {
+              all_ok = false;
+              continue;
+            };
+            // A projected composite expression cannot be handed to TiKV's
+            // top-N sort without rewriting its inner project slots.
+            if !matches!(self.plan.expr.node(item_expr), Some(ExprNode::Column(_))) {
+              all_ok = false;
+              continue;
+            }
+            key.expr = item_expr;
+            resolved_key_li.push(key);
           }
         }
+        state.sort_key_li =
+          if state.project_depth == 0 || all_ok { resolved_key_li } else { raw_key_li };
+        state.sort_slots_resolved = state.project_depth == 0 || all_ok;
         state.sort_cnt = state.sort_key_li.len() as u32;
         Ok(state)
       }
@@ -366,4 +383,19 @@ fn pop_one(value_li: &mut Vec<WalkState>) -> Result<WalkState> {
   value_li
     .pop()
     .ok_or(Error::InvalidPlan("plan child is missing"))
+}
+
+/// Maps a bare column read of a projection output back to its item.
+fn resolve_project_column(plan: &PlanRef<'_>, input: PlanId, expr: ExprId) -> Option<ExprId> {
+  let ExprNode::Column(slot) = plan.expr.node(expr)? else {
+    return None;
+  };
+  let PlanNode::Project { item_li, .. } = plan.node(input)? else {
+    return None;
+  };
+  let index = item_li.start.checked_add(*slot)?;
+  if index >= item_li.end {
+    return None;
+  }
+  plan.project_item_li.get(index as usize).map(|item| item.expr)
 }
