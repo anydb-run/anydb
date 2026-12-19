@@ -396,7 +396,7 @@ fn incremental_range_primitive_and_full_table_fallback_work_as_expected() -> Tes
 
     // Scope isolation: scanning scope 9 does not conflict with writes in scope 10.
     let mut reader = begin(&cluster, cfg.clone()).await?;
-    let _ = reader
+    reader
       .track_range_epoch(1024, Some(9.into()), &lo, &hi)
       .await?;
     assert_eq!(
@@ -404,7 +404,7 @@ fn incremental_range_primitive_and_full_table_fallback_work_as_expected() -> Tes
       &[ssi_range_bounds(1024, Some(9.into()), &lo, &hi)]
     );
     // Overlapping sub-range merges cleanly without duplicating intervals.
-    let _ = reader
+    reader
       .track_range_epoch(
         1024,
         Some(9.into()),
@@ -425,7 +425,7 @@ fn incremental_range_primitive_and_full_table_fallback_work_as_expected() -> Tes
 
     // Explicit full-scope registration catches any write in that scope.
     let mut full_reader = begin(&cluster, cfg.clone()).await?;
-    let _ = full_reader
+    full_reader
       .track_range_epoch(1024, Some(9.into()), &[], &[])
       .await?;
     let full_range = ssi_scope_range(1024, Some(9.into())).to_kv_bounds();

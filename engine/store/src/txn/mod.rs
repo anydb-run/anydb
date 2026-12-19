@@ -458,19 +458,9 @@ impl<B: KvClient> SqlTxn<B> {
   /// Returns whether any serializable point or predicate read was recorded.
   #[inline]
   fn has_read_set(&self) -> bool {
-    self.write_ref().is_some_and(|state| {
-      !state.read_key_li.is_empty()
-        || !state.epoch_read_li.is_empty()
-        || !state.range_epoch_li.is_empty()
-    })
-  }
-
-  /// Returns whether any predicate range interval was recorded.
-  #[inline]
-  fn has_range_epoch_set(&self) -> bool {
     self
       .write_ref()
-      .is_some_and(|state| !state.range_epoch_li.is_empty())
+      .is_some_and(|state| !state.read_key_li.is_empty() || !state.range_epoch_li.is_empty())
   }
 
   /// Collects every written or flushed key that must stay out of read-set locks.
@@ -519,7 +509,10 @@ impl<B: KvClient> SqlTxn<B> {
 
   /// Drives `commit_in_place` while guarding against cancelled commit attempts.
   async fn commit_staged(&mut self) -> Result<TxnOutcome> {
-    let range_check = self.isolation.is_serializable() && self.has_range_epoch_set();
+    let range_check = self.isolation.is_serializable()
+      && self
+        .write_ref()
+        .is_some_and(|state| !state.range_epoch_li.is_empty());
     let start_ts = self.start_ts();
     let budget = self.budget;
     let mut guard = CommitAttemptGuard::arm(&mut self.txn, &mut self.lifecycle);
@@ -529,7 +522,14 @@ impl<B: KvClient> SqlTxn<B> {
       let request_source = &self.request_source;
       cold_stack(guard.txn.commit_in_place_checked(true, || async move {
         if let Some(state) = write {
-          ssi::validate_range_epochs(backend, state, start_ts, budget, request_source).await?;
+          ssi::validate_range_epochs(
+            backend,
+            &state.range_epoch_li,
+            start_ts,
+            budget,
+            request_source,
+          )
+          .await?;
         }
         Ok(())
       }))

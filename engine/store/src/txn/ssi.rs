@@ -22,7 +22,7 @@
 //! appear in a key the probe already covers. [`SqlTxn::track_read`] makes that
 //! read shape explicit instead of letting a layer infer it from key bytes.
 
-use std::{borrow::Cow, time::Instant};
+use std::{borrow::Cow, cmp::Ordering, time::Instant, vec::IntoIter};
 
 use anydb_base::{ScopeId, TimeoutBudget, next_key};
 use anydb_catalog::{FIRST_USER_PHYS_TABLE_ID, commit_mutation_li_at, is_cas_conflict};
@@ -35,11 +35,11 @@ use ihash::HashSet;
 use super::{
   SqlTxn,
   merge::PairLi,
-  overlay::TxnWriteState,
   types::{ReadShape, SCAN_PAGE_MAX, SsiRange},
 };
 
 type KeyBoundPair<'a> = (Cow<'a, [u8]>, Cow<'a, [u8]>);
+type EpochRow = (Vec<u8>, Vec<u8>);
 use crate::{
   error::{Error, Result},
   scope::{
@@ -55,51 +55,29 @@ const SSI_GC_PAGE: u32 = 256;
 const SSI_GC_SOURCE: &str = "internal_ssi_gc";
 
 impl<B: KvClient> SqlTxn<B> {
-  /// Reads the predicate epochs inside `[begin, end)` of one table or scope at
-  /// the transaction snapshot.
+  /// Tracks the predicate epoch interval `[begin, end)` of one table or scope.
   ///
-  /// An empty `(begin, end)` pair covers the entire table or scope. Overlapping
-  /// or repeated calls only scan the uncovered sub-intervals.
+  /// An empty `(begin, end)` pair covers the entire table or scope. The read
+  /// set stores only the interval and the transaction snapshot timestamp;
+  /// commit validates it by streaming both snapshots in key order, so no
+  /// per-key epoch copy stays resident.
   pub async fn track_range_epoch(
     &mut self,
     phys_table_id: i64,
     scope_id: Option<ScopeId>,
     begin: &[u8],
     end: &[u8],
-  ) -> Result<u64> {
+  ) -> Result<()> {
     self.guard()?;
     if !self.isolation.is_serializable() {
-      return Ok(0);
+      return Ok(());
     }
     let (ssi_begin, ssi_end) = ssi_range_bounds(phys_table_id, scope_id, begin, end);
     if ssi_begin >= ssi_end {
-      return Ok(0);
+      return Ok(());
     }
-    let missing_li = self.write_ref().map_or_else(
-      || vec![(ssi_begin.clone(), ssi_end.clone())],
-      |state| uncovered_intervals(&state.range_epoch_li, &ssi_begin, &ssi_end),
-    );
-    let start_ts = self.start_ts();
-    for (sub_begin, sub_end) in missing_li {
-      let pair_li = self.snapshot_scan_all(&sub_begin, &sub_end, start_ts).await;
-      let pair_li = self.settle(pair_li)?;
-      let mut decoded_li = Vec::with_capacity(pair_li.len());
-      for (key, raw) in pair_li {
-        let epoch = decode_epoch(Some(&raw))?;
-        decoded_li.push((key, epoch));
-      }
-      let state = self.write();
-      for (key, epoch) in decoded_li {
-        state
-          .epoch_read_li
-          .entry(KeyBuf::from_slice(&key))
-          .or_insert(epoch);
-      }
-      insert_interval(&mut state.range_epoch_li, sub_begin, sub_end);
-    }
-    Ok(self.write_ref().map_or(0, |state| {
-      max_epoch_in_range(&state.epoch_read_li, &ssi_begin, &ssi_end)
-    }))
+    insert_interval(&mut self.write().range_epoch_li, ssi_begin, ssi_end);
+    Ok(())
   }
 
   /// Tracks the predicate epochs a serializable read depends on.
@@ -205,24 +183,6 @@ impl<B: KvClient> SqlTxn<B> {
     (has_unscoped, has_scoped)
   }
 
-  /// Scans all SSI epoch entries inside `[begin, end)` at `ts`.
-  async fn snapshot_scan_all(
-    &self,
-    begin: &[u8],
-    end: &[u8],
-    ts: u64,
-  ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    snapshot_scan_range(
-      &self.backend,
-      begin,
-      end,
-      ts,
-      self.budget,
-      &self.request_source,
-    )
-    .await
-  }
-
   /// Records that this transaction wrote one key of a table or scope.
   ///
   /// The epoch key preserves `(scope, domain, key)` ordering inside the table's
@@ -293,7 +253,7 @@ impl<B: KvClient> SqlTxn<B> {
     {
       validate_range_epochs(
         &self.backend,
-        state,
+        &state.range_epoch_li,
         start_ts,
         self.budget,
         &self.request_source,
@@ -331,14 +291,6 @@ impl<B: KvClient> SqlTxn<B> {
       Err(Error::Kv(KvError::Conflict | KvError::KeyLocked(_))) => Ok(true),
       Err(err) => Err(err),
     }
-  }
-
-  /// Epoch keys the serializable read set currently protects.
-  pub fn epoch_read_key_li(&self) -> impl Iterator<Item = &[u8]> {
-    self
-      .write_ref()
-      .into_iter()
-      .flat_map(|state| state.epoch_read_li.keys().map(KeyBuf::as_slice))
   }
 
   /// Tracked SSI range intervals `(begin, end)` in `_s` key space.
@@ -515,37 +467,179 @@ impl<B: KvClient> SqlTxn<B> {
   }
 }
 
-/// Checks every tracked SSI interval for live locks or newly committed epoch
-/// keys since `start_ts`.
+/// Checks every tracked SSI interval for live locks and compares the original
+/// snapshot with the validation snapshot in key order.
 pub(super) async fn validate_range_epochs<B: KvClient>(
   backend: &B,
-  state: &TxnWriteState,
+  range_epoch_li: &[SsiRange],
   start_ts: u64,
   budget: TimeoutBudget,
   request_source: &Option<LocalHipStr<'static>>,
 ) -> Result<()> {
-  if state.range_epoch_li.is_empty() {
+  if range_epoch_li.is_empty() {
     return Ok(());
   }
-  for (begin, end) in &state.range_epoch_li {
+  for (begin, end) in range_epoch_li {
     check_range_locks(backend, begin, end, start_ts, budget, request_source).await?;
   }
   let latest_ts = backend.tso().await?;
-  for (begin, end) in &state.range_epoch_li {
-    let pair_li =
-      snapshot_scan_range(backend, begin, end, latest_ts, budget, request_source).await?;
-    for (key, raw) in pair_li {
-      match state.epoch_read_li.get(key.as_slice()) {
-        None => return Err(Error::Serialization("predicate range changed")),
-        Some(&snap_epoch) => {
-          if decode_epoch(Some(&raw))? != snap_epoch {
-            return Err(Error::Serialization("predicate range changed"));
+  let compare = SnapshotCompare {
+    backend,
+    start_ts,
+    latest_ts,
+    budget,
+    source: request_source
+      .clone()
+      .unwrap_or_else(|| LocalHipStr::from("internal_sql")),
+  };
+  for (begin, end) in range_epoch_li {
+    compare.validate(begin, end).await?;
+  }
+  Ok(())
+}
+
+/// Validation view of one stored range interval across two snapshots.
+struct SnapshotCompare<'a, B: KvClient> {
+  backend: &'a B,
+  start_ts: u64,
+  latest_ts: u64,
+  budget: TimeoutBudget,
+  source: LocalHipStr<'static>,
+}
+
+impl<B: KvClient> SnapshotCompare<'_, B> {
+  /// Streams the original and validation snapshots of one interval in key order.
+  ///
+  /// Keys visible only in the original snapshot were reclaimed historical
+  /// epochs and are ignored. Keys visible only in the validation snapshot or
+  /// carrying a different epoch token changed the predicate range.
+  async fn validate(&self, begin: &[u8], end: &[u8]) -> Result<()> {
+    let mut old_scan = PageScan::new(
+      self.backend,
+      begin,
+      end,
+      self.start_ts,
+      self.budget,
+      self.source.clone(),
+    );
+    let mut new_scan = PageScan::new(
+      self.backend,
+      begin,
+      end,
+      self.latest_ts,
+      self.budget,
+      self.source.clone(),
+    );
+    let mut old_row = next_epoch_row(&mut old_scan).await?;
+    let mut new_row = next_epoch_row(&mut new_scan).await?;
+    loop {
+      match (&old_row, &new_row) {
+        (None, None) => return Ok(()),
+        (Some(_), None) => old_row = next_epoch_row(&mut old_scan).await?,
+        (None, Some(_)) => return Err(Error::Serialization("predicate range changed")),
+        (Some((old_key, old_epoch)), Some((new_key, new_epoch))) => match old_key.cmp(new_key) {
+          Ordering::Less => old_row = next_epoch_row(&mut old_scan).await?,
+          Ordering::Greater => return Err(Error::Serialization("predicate range changed")),
+          Ordering::Equal => {
+            if old_epoch != new_epoch {
+              return Err(Error::Serialization("predicate range changed"));
+            }
+            old_row = next_epoch_row(&mut old_scan).await?;
+            new_row = next_epoch_row(&mut new_scan).await?;
           }
-        }
+        },
       }
     }
   }
-  Ok(())
+}
+
+/// Reads and decodes one epoch row from a paged snapshot cursor.
+async fn next_epoch_row<B: KvClient>(scan: &mut PageScan<'_, B>) -> Result<Option<(Vec<u8>, u64)>> {
+  let Some((key, raw)) = scan.next().await? else {
+    return Ok(None);
+  };
+  Ok(Some((key, decode_epoch(Some(&raw))?)))
+}
+
+/// Paged key-ordered scan over one `[begin, end)` interval at one snapshot.
+///
+/// Only one storage page is resident at a time, so validation memory stays
+/// bounded by the page limit instead of the number of epoch keys.
+struct PageScan<'a, B: KvClient> {
+  backend: &'a B,
+  end: Vec<u8>,
+  ts: u64,
+  budget: TimeoutBudget,
+  source: LocalHipStr<'static>,
+  cursor: Vec<u8>,
+  page: IntoIter<EpochRow>,
+  done: bool,
+}
+
+impl<'a, B: KvClient> PageScan<'a, B> {
+  fn new(
+    backend: &'a B,
+    begin: &[u8],
+    end: &[u8],
+    ts: u64,
+    budget: TimeoutBudget,
+    source: LocalHipStr<'static>,
+  ) -> Self {
+    Self {
+      backend,
+      end: end.to_vec(),
+      ts,
+      budget,
+      source,
+      cursor: begin.to_vec(),
+      page: Vec::new().into_iter(),
+      done: false,
+    }
+  }
+
+  async fn next(&mut self) -> Result<Option<EpochRow>> {
+    loop {
+      if let Some(row) = self.page.next() {
+        return Ok(Some(row));
+      }
+      if self.done {
+        return Ok(None);
+      }
+      // Drop the exhausted page buffer before requesting the next page.
+      self.page = Vec::new().into_iter();
+      let page = self
+        .backend
+        .scan(ScanReq {
+          begin: self.cursor.clone(),
+          end: self.end.clone(),
+          limit: SCAN_PAGE_MAX,
+          ts: self.ts,
+          mode: ReadMode::Leader,
+          busy_threshold_ms: 0,
+          not_fill_cache: false,
+          request_source: self.source.clone(),
+          budget: self.budget,
+          now: Instant::now(),
+        })
+        .await?;
+      if page.is_empty() {
+        self.done = true;
+        return Ok(None);
+      }
+      let full_page = page.len() == SCAN_PAGE_MAX as usize;
+      if full_page
+        && let Some((last, _)) = page.last()
+        && let next = next_key(last)
+        && next > self.cursor
+        && (self.end.is_empty() || next.as_slice() < self.end.as_slice())
+      {
+        self.cursor = next;
+      } else {
+        self.done = true;
+      }
+      self.page = page.into_iter();
+    }
+  }
 }
 
 /// Scans live locks inside `[begin, end)` to detect concurrent prewrite intents.
@@ -599,83 +693,6 @@ async fn check_range_locks<B: KvClient>(
   Ok(())
 }
 
-/// Pages `[begin, end)` at `ts` on the region leader.
-async fn snapshot_scan_range<B: KvClient>(
-  backend: &B,
-  begin: &[u8],
-  end: &[u8],
-  ts: u64,
-  budget: TimeoutBudget,
-  request_source: &Option<LocalHipStr<'static>>,
-) -> Result<PairLi> {
-  let mut out = Vec::new();
-  let mut cursor = begin.to_vec();
-  let source = request_source
-    .clone()
-    .unwrap_or_else(|| LocalHipStr::from("internal_sql"));
-  loop {
-    let page = backend
-      .scan(ScanReq {
-        begin: cursor.clone(),
-        end: end.to_vec(),
-        limit: SCAN_PAGE_MAX,
-        ts,
-        mode: ReadMode::Leader,
-        busy_threshold_ms: 0,
-        not_fill_cache: false,
-        request_source: source.clone(),
-        budget,
-        now: Instant::now(),
-      })
-      .await?;
-    let full_page = page.len() == SCAN_PAGE_MAX as usize;
-    let last_key = page.last().map(|(k, _)| k.clone());
-    out.extend(page);
-    if !full_page {
-      break;
-    }
-    let Some(last) = last_key else {
-      break;
-    };
-    let next = next_key(&last);
-    if (!end.is_empty() && next.as_slice() >= end) || next <= cursor {
-      break;
-    }
-    cursor = next;
-  }
-  Ok(out)
-}
-
-/// Subtracts sorted, disjoint `existing` intervals from `[begin, end)`.
-fn uncovered_intervals(existing: &[SsiRange], begin: &[u8], end: &[u8]) -> Vec<SsiRange> {
-  if begin >= end {
-    return Vec::new();
-  }
-  let mut out = Vec::new();
-  let mut cursor = begin;
-  for (iv_begin, iv_end) in existing {
-    if iv_end.as_slice() <= cursor {
-      continue;
-    }
-    if iv_begin.as_slice() >= end {
-      break;
-    }
-    if iv_begin.as_slice() > cursor {
-      out.push((cursor.to_vec(), iv_begin.clone()));
-    }
-    if iv_end.as_slice() > cursor {
-      cursor = iv_end.as_slice();
-    }
-    if cursor >= end {
-      break;
-    }
-  }
-  if cursor < end {
-    out.push((cursor.to_vec(), end.to_vec()));
-  }
-  out
-}
-
 /// Inserts `[begin, end)` and coalesces overlapping or adjacent intervals.
 fn insert_interval(existing: &mut Vec<SsiRange>, begin: Vec<u8>, end: Vec<u8>) {
   if begin >= end {
@@ -697,20 +714,6 @@ fn insert_interval(existing: &mut Vec<SsiRange>, begin: Vec<u8>, end: Vec<u8>) {
     }
   }
   existing.truncate(write_idx + 1);
-}
-
-/// Maximum observed epoch inside `[begin, end)`.
-fn max_epoch_in_range(
-  epoch_read_li: &ihash::HashMap<KeyBuf, u64>,
-  begin: &[u8],
-  end: &[u8],
-) -> u64 {
-  epoch_read_li
-    .iter()
-    .filter(|(k, _)| k.as_slice() >= begin && k.as_slice() < end)
-    .map(|(_, &epoch)| epoch)
-    .max()
-    .unwrap_or(0)
 }
 
 /// Tightens `[begin, end)` to the exact key span covered by a limit-bounded scan.

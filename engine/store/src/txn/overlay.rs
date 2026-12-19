@@ -50,8 +50,7 @@ pub(super) struct TxnWriteState {
   /// later row write reuses it instead of issuing a second lock round trip.
   pub(super) usage_owner_record: HashMap<KeyBuf, Option<Vec<u8>>>,
   pub(super) read_key_li: HashSet<KeyBuf>,
-  pub(super) epoch_read_li: HashMap<KeyBuf, u64>,
-  /// Disjoint half-open SSI range-epoch intervals already scanned at `start_ts`.
+  /// Disjoint half-open SSI range-epoch intervals tracked at `start_ts`.
   pub(super) range_epoch_li: Vec<SsiRange>,
   pub(super) epoch_write_li: HashMap<KeyBuf, u16>,
 }
@@ -66,7 +65,6 @@ impl TxnWriteState {
       first_locked_depth: HashMap::new(),
       usage_owner_record: HashMap::new(),
       read_key_li: HashSet::new(),
-      epoch_read_li: HashMap::new(),
       range_epoch_li: Vec::new(),
       epoch_write_li: HashMap::new(),
     }
