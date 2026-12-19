@@ -390,14 +390,23 @@ use in_probe::{
 };
 use init::{
   encode_outer_col_key_into, encode_outer_key_into, ensure_decorrelated_scalar_agg_keys,
+  ensure_decorrelated_scalar_agg_keys_owned,
   eval_agg_scalar, exists_residual_match, init_decorrelated_exists, init_decorrelated_quantified,
   predicate_may_signal, probe_decorrelated_quantified, quantified_probe_async,
-  scalar_agg_full_done, scalar_expr_may_signal,
+  release_filtered_scalar_agg, scalar_agg_full_done, scalar_agg_key_entry_byte,
+  scalar_agg_map_contains, scalar_agg_total_result_byte, scalar_expr_may_signal,
 };
 pub use prefix::PREFIX_EXISTS_KEY_LIMIT;
 pub(crate) use prefix::PkExistsProbe;
 use prefix::fill_outer_stack;
-use std::iter;
+
+/// Borrowed execution state shared by one correlated row evaluation.
+struct CorrelatedEvalScope<'a> {
+  outer: Option<&'a OuterRowCell>,
+  parent_outer: Option<&'a OuterRowCell>,
+  subquery: &'a SubqueryCell,
+  used_byte: &'a mut usize,
+}
 
 /// Evaluates every correlated subquery plan over one outer row and publishes
 /// the results into `subquery`, keyed by each plan's slot index.
@@ -412,19 +421,36 @@ pub(crate) async fn eval_correlated_plan_li<D: SqlDialect, P: SysViewHostSpi, B:
   row: &[OwnedDatum],
   ctx: &mut ExecContext<D, P, B>,
 ) -> Result<()> {
-  eval_correlated_plan_li_opt(plan_li, Some(outer), parent_outer, subquery, row, ctx).await
+  let mut used_byte = scalar_agg_total_result_byte(plan_li);
+  eval_correlated_plan_li_opt(
+    plan_li,
+    CorrelatedEvalScope {
+      outer: Some(outer),
+      parent_outer,
+      subquery,
+      used_byte: &mut used_byte,
+    },
+    row,
+    ctx,
+  )
+  .await
 }
 
 /// Evaluates every plan against one row, optionally skipping the enclosing
 /// row stack when no plan can read it.
 async fn eval_correlated_plan_li_opt<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
   plan_li: &mut [CorrelatedSubqueryPlan<B>],
-  outer: Option<&OuterRowCell>,
-  parent_outer: Option<&OuterRowCell>,
-  subquery: &SubqueryCell,
+  scope: CorrelatedEvalScope<'_>,
   row: &[OwnedDatum],
   ctx: &mut ExecContext<D, P, B>,
 ) -> Result<()> {
+  let CorrelatedEvalScope {
+    outer,
+    parent_outer,
+    subquery,
+    used_byte,
+  } = scope;
+  let limit = ctx.work_mem.min(ctx.spill_budget()).max(1);
   let mut key_buf = Vec::new();
   let mut scalar_key_buf = ScalarAggKey::new();
   // A decorrelated scalar aggregate that probes through direct columns and
@@ -524,8 +550,16 @@ async fn eval_correlated_plan_li_opt<D: SqlDialect, P: SysViewHostSpi, B: KvClie
       CorrelatedExecMode::HashScalarAgg(agg) => {
         if agg.fast_probe {
           if encode_outer_col_key_into(&agg.outer_key_li, row, &mut scalar_key_buf) {
-            ensure_decorrelated_scalar_agg_keys(agg, &[scalar_key_buf.as_slice()], false, ctx)
-              .await?;
+            let budget = limit.saturating_sub(*used_byte);
+            let added = ensure_decorrelated_scalar_agg_keys(
+              agg,
+              &[scalar_key_buf.as_slice()],
+              false,
+              budget,
+              ctx,
+            )
+            .await?;
+            *used_byte = used_byte.saturating_add(added);
             agg
               .result_map
               .as_ref()
@@ -533,15 +567,30 @@ async fn eval_correlated_plan_li_opt<D: SqlDialect, P: SysViewHostSpi, B: KvClie
               .cloned()
               .unwrap_or_else(|| agg.empty_value.clone())
           } else {
-            ensure_decorrelated_scalar_agg_keys(agg, &[], false, ctx).await?;
+            let budget = limit.saturating_sub(*used_byte);
+            let added =
+              ensure_decorrelated_scalar_agg_keys(agg, &[], false, budget, ctx).await?;
+            *used_byte = used_byte.saturating_add(added);
             agg.empty_value.clone()
           }
         } else if agg.top_project_uses_outer {
           let key_ready = encode_outer_key_into(&agg.outer_key_li, row, &mut key_buf, ctx).await?;
           if key_ready {
-            ensure_decorrelated_scalar_agg_keys(agg, &[key_buf.as_slice()], false, ctx).await?;
+            let budget = limit.saturating_sub(*used_byte);
+            let added = ensure_decorrelated_scalar_agg_keys(
+              agg,
+              &[key_buf.as_slice()],
+              false,
+              budget,
+              ctx,
+            )
+            .await?;
+            *used_byte = used_byte.saturating_add(added);
           } else {
-            ensure_decorrelated_scalar_agg_keys(agg, &[], false, ctx).await?;
+            let budget = limit.saturating_sub(*used_byte);
+            let added =
+              ensure_decorrelated_scalar_agg_keys(agg, &[], false, budget, ctx).await?;
+            *used_byte = used_byte.saturating_add(added);
           }
           let row_opt = if key_ready {
             match agg
@@ -567,7 +616,16 @@ async fn eval_correlated_plan_li_opt<D: SqlDialect, P: SysViewHostSpi, B: KvClie
         } else {
           let key_ready = encode_outer_key_into(&agg.outer_key_li, row, &mut key_buf, ctx).await?;
           if key_ready {
-            ensure_decorrelated_scalar_agg_keys(agg, &[key_buf.as_slice()], false, ctx).await?;
+            let budget = limit.saturating_sub(*used_byte);
+            let added = ensure_decorrelated_scalar_agg_keys(
+              agg,
+              &[key_buf.as_slice()],
+              false,
+              budget,
+              ctx,
+            )
+            .await?;
+            *used_byte = used_byte.saturating_add(added);
             agg
               .result_map
               .as_ref()
@@ -575,7 +633,10 @@ async fn eval_correlated_plan_li_opt<D: SqlDialect, P: SysViewHostSpi, B: KvClie
               .cloned()
               .unwrap_or_else(|| agg.empty_value.clone())
           } else {
-            ensure_decorrelated_scalar_agg_keys(agg, &[], false, ctx).await?;
+            let budget = limit.saturating_sub(*used_byte);
+            let added =
+              ensure_decorrelated_scalar_agg_keys(agg, &[], false, budget, ctx).await?;
+            *used_byte = used_byte.saturating_add(added);
             agg.empty_value.clone()
           }
         }
@@ -643,6 +704,116 @@ async fn eval_correlated_plan_li_opt<D: SqlDialect, P: SysViewHostSpi, B: KvClie
     publish_subquery(subquery, plan.index, value);
   }
   Ok(())
+}
+
+/// Deduplicated outer correlation keys collected for one bounded batch.
+struct CollectedScalarAggKeys {
+  sets: Vec<Option<HashSet<ScalarAggKey>>>,
+  byte: usize,
+  rows_consumed: usize,
+  overflow: bool,
+}
+
+/// Collects deduplicated scalar aggregate keys for the given outer row ranges
+/// until the inline key budget is reached.
+async fn collect_scalar_agg_keys<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
+  plan_li: &[CorrelatedSubqueryPlan<B>],
+  outer: &OuterRowCell,
+  parent_outer: Option<&OuterRowCell>,
+  source_li: &[(&DataChunk, usize, usize)],
+  cap: usize,
+  ctx: &mut ExecContext<D, P, B>,
+) -> Result<CollectedScalarAggKeys> {
+  let mut sets: Vec<Option<HashSet<ScalarAggKey>>> = (0..plan_li.len()).map(|_| None).collect();
+  let mut byte = 0usize;
+  let mut rows_consumed = 0usize;
+  let mut key_buf = ScalarAggKey::new();
+  let mut expr_key_buf = Vec::new();
+  let mut row_buf = DataRow::new();
+  let any_expr_key = plan_li.iter().any(|plan| {
+    matches!(
+      &plan.mode,
+      CorrelatedExecMode::HashScalarAgg(agg)
+        if !scalar_agg_full_done(agg)
+          && agg
+            .outer_key_li
+            .iter()
+            .any(|key| matches!(key, OuterKeyExpr::Expr(_)))
+    )
+  });
+  for &(chunk, start, end) in source_li {
+    for row_index in start..end {
+      chunk.fill_row(row_index, &mut row_buf);
+      if any_expr_key {
+        fill_outer_stack(Some(outer), parent_outer, &row_buf);
+      }
+      let mut row_added: Vec<(usize, ScalarAggKey)> = Vec::new();
+      let mut row_byte = 0usize;
+      let mut row_overflow = false;
+      for (plan_idx, plan) in plan_li.iter().enumerate() {
+        let CorrelatedExecMode::HashScalarAgg(agg) = &plan.mode else {
+          continue;
+        };
+        if scalar_agg_full_done(agg) {
+          continue;
+        }
+        let direct_outer = agg
+          .outer_key_li
+          .iter()
+          .all(|key| matches!(key, OuterKeyExpr::Col(_)));
+        let key_ready = if direct_outer {
+          encode_outer_col_key_into(&agg.outer_key_li, &row_buf, &mut key_buf)
+        } else {
+          encode_outer_key_into(&agg.outer_key_li, &row_buf, &mut expr_key_buf, ctx).await?
+        };
+        if !key_ready {
+          continue;
+        }
+        let key_slice = if direct_outer {
+          key_buf.as_slice()
+        } else {
+          expr_key_buf.as_slice()
+        };
+        if scalar_agg_map_contains(agg, key_slice) {
+          continue;
+        }
+        let set = sets[plan_idx].get_or_insert_with(HashSet::default);
+        if set.contains(key_slice) {
+          continue;
+        }
+        let cost = scalar_agg_key_entry_byte(key_slice.len());
+        if byte.saturating_add(row_byte).saturating_add(cost) > cap {
+          row_overflow = true;
+          break;
+        }
+        let owned = ScalarAggKey::from_slice(key_slice);
+        set.insert(owned.clone());
+        row_added.push((plan_idx, owned));
+        row_byte = row_byte.saturating_add(cost);
+      }
+      if row_overflow {
+        for (plan_idx, key) in row_added {
+          if let Some(set) = sets[plan_idx].as_mut() {
+            set.remove(&key);
+          }
+        }
+        return Ok(CollectedScalarAggKeys {
+          sets,
+          byte,
+          rows_consumed,
+          overflow: true,
+        });
+      }
+      byte = byte.saturating_add(row_byte);
+      rows_consumed = rows_consumed.saturating_add(1);
+    }
+  }
+  Ok(CollectedScalarAggKeys {
+    sets,
+    byte,
+    rows_consumed,
+    overflow: false,
+  })
 }
 
 /// Stores one correlated subquery result in its slot.
@@ -782,6 +953,14 @@ fn eval_correlated_project<D: SqlDialect, P: SysViewHostSpi, B: KvClient>(
     out_li.push(proj);
   }
   Ok(())
+}
+
+/// One outer row slice evaluated with a shared output batch.
+struct CorrelatedRowSlice {
+  start: usize,
+  end: usize,
+  mode_sync: bool,
+  needs_outer_stack: bool,
 }
 
 impl<B: KvClient> CorrelatedSubqueryExec<B> {
@@ -995,20 +1174,24 @@ impl<B: KvClient> CorrelatedSubqueryExec<B> {
   async fn pull_scalar_agg_ahead<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     held_byte: usize,
+    allow_ahead: bool,
     ctx: &mut ExecContext<D, P, B>,
   ) -> Result<(Vec<DataChunk>, bool)> {
-    if !self.prefetch_li.is_empty()
+    if !allow_ahead
+      || !self.prefetch_li.is_empty()
       || !self.plan_li.iter().any(|plan| {
         matches!(&plan.mode, CorrelatedExecMode::HashScalarAgg(agg) if !scalar_agg_full_done(agg))
       })
     {
       return Ok((Vec::new(), false));
     }
-    let budget = ctx.work_mem.min(ctx.spill_budget()).max(1) / 2;
+    let limit = ctx.work_mem.min(ctx.spill_budget()).max(1);
+    let existing = scalar_agg_total_result_byte(&self.plan_li);
+    let budget = limit.saturating_sub(existing) / 2;
     let mut chunk_li = Vec::new();
     let mut buffered_byte = held_byte;
     let mut complete = false;
-    while buffered_byte < budget {
+    while buffered_byte < budget.max(1) {
       let Some(chunk) = next_boxed(&mut self.input, ctx).await? else {
         complete = true;
         break;
@@ -1026,49 +1209,163 @@ impl<B: KvClient> CorrelatedSubqueryExec<B> {
   async fn prepare_scalar_agg_batch<D: SqlDialect, P: SysViewHostSpi>(
     &mut self,
     chunk: &DataChunk,
+    allow_ahead: bool,
     ctx: &mut ExecContext<D, P, B>,
-  ) -> Result<()> {
+  ) -> Result<bool> {
     let (ahead_li, all_outer_known) =
-      self.pull_scalar_agg_ahead(chunk.byte_len(), ctx).await?;
-    let mut row_buf = DataRow::new();
-    let mut key_buf = ScalarAggKey::new();
-    let mut expr_key_buf = Vec::new();
-    for plan in self.plan_li.iter_mut() {
-      let CorrelatedExecMode::HashScalarAgg(agg) = &mut plan.mode else {
-        continue;
-      };
-      if scalar_agg_full_done(agg) {
-        continue;
+      self.pull_scalar_agg_ahead(chunk.byte_len(), allow_ahead, ctx).await?;
+    let limit = ctx.work_mem.min(ctx.spill_budget()).max(1);
+    let ahead_byte: usize = ahead_li.iter().map(DataChunk::byte_len).sum();
+    let reserved = self
+      .prefetch_byte
+      .saturating_add(chunk.byte_len())
+      .saturating_add(ahead_byte);
+    let mut existing = scalar_agg_total_result_byte(&self.plan_li);
+    if allow_ahead
+      && !all_outer_known
+      && existing > 0
+      && existing.saturating_add(reserved) > limit.saturating_sub(limit / 4)
+    {
+      self.release_filtered_scalar_agg_results();
+      existing = scalar_agg_total_result_byte(&self.plan_li);
+    }
+    let remaining = limit.saturating_sub(reserved.saturating_add(existing));
+    let key_cap = (remaining / 3).max(1);
+    let mut source_li: Vec<(&DataChunk, usize, usize)> =
+      Vec::with_capacity(1usize.saturating_add(ahead_li.len()));
+    source_li.push((chunk, 0, chunk.row_len()));
+    if all_outer_known {
+      for ahead in &ahead_li {
+        source_li.push((ahead, 0, ahead.row_len()));
       }
-      let direct_outer = agg
-        .outer_key_li
-        .iter()
-        .all(|key| matches!(key, OuterKeyExpr::Col(_)));
-      let mut needed_set: HashSet<ScalarAggKey> = HashSet::default();
-      for source in iter::once(chunk).chain(ahead_li.iter()) {
-        for row_index in 0..source.row_len() {
-          source.fill_row(row_index, &mut row_buf);
-          if direct_outer {
-            if encode_outer_col_key_into(&agg.outer_key_li, &row_buf, &mut key_buf) {
-              needed_set.insert(key_buf.clone());
-            }
-          } else {
-            fill_outer_stack(Some(&self.outer), self.parent_outer.as_ref(), &row_buf);
-            if encode_outer_key_into(&agg.outer_key_li, &row_buf, &mut expr_key_buf, ctx).await? {
-              needed_set.insert(ScalarAggKey::from_slice(&expr_key_buf));
-            }
-          }
-        }
-      }
-      let needed_li: Vec<ScalarAggKey> = needed_set.into_iter().collect();
-      let needed_ref_li: Vec<&[u8]> = needed_li.iter().map(|key| key.as_slice()).collect();
-      ensure_decorrelated_scalar_agg_keys(agg, &needed_ref_li, all_outer_known, ctx).await?;
+    }
+    let collected = collect_scalar_agg_keys(
+      &self.plan_li,
+      &self.outer,
+      self.parent_outer.as_ref(),
+      &source_li,
+      key_cap,
+      ctx,
+    )
+    .await?;
+    drop(source_li);
+    let overflow = collected.overflow;
+    if !overflow {
+      self
+        .ensure_scalar_agg_key_sets(
+          collected.sets,
+          all_outer_known,
+          reserved,
+          collected.byte,
+          ctx,
+        )
+        .await?;
     }
     for chunk in ahead_li {
       self.prefetch_byte = self.prefetch_byte.saturating_add(chunk.byte_len());
       self.prefetch_li.push_back(chunk);
     }
+    Ok(overflow)
+  }
+
+  /// Ensures collected outer keys against the shared operator budget.
+  async fn ensure_scalar_agg_key_sets<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    sets: Vec<Option<HashSet<ScalarAggKey>>>,
+    all_outer_known: bool,
+    reserved_byte: usize,
+    key_byte: usize,
+    ctx: &mut ExecContext<D, P, B>,
+  ) -> Result<()> {
+    let limit = ctx.work_mem.min(ctx.spill_budget()).max(1);
+    let mut needed_li_li = Vec::with_capacity(sets.len());
+    for set in sets {
+      needed_li_li.push(set.map(|set| set.into_iter().collect::<Vec<_>>()));
+    }
+    let mut result_total = scalar_agg_total_result_byte(&self.plan_li);
+    for (plan, needed_opt) in self.plan_li.iter_mut().zip(needed_li_li) {
+      let Some(needed_li) = needed_opt else {
+        continue;
+      };
+      let CorrelatedExecMode::HashScalarAgg(agg) = &mut plan.mode else {
+        continue;
+      };
+      let budget = limit.saturating_sub(
+        reserved_byte
+          .saturating_add(key_byte)
+          .saturating_add(result_total),
+      );
+      let added =
+        ensure_decorrelated_scalar_agg_keys_owned(agg, needed_li, all_outer_known, budget, ctx)
+          .await?;
+      result_total = result_total.saturating_add(added);
+    }
     Ok(())
+  }
+
+  /// Evaluates one contiguous outer row range and appends surviving rows.
+  async fn eval_correlated_rows<D: SqlDialect, P: SysViewHostSpi>(
+    &mut self,
+    chunk: &DataChunk,
+    slice: CorrelatedRowSlice,
+    used_byte: &mut usize,
+    out_li: &mut Vec<DataRow>,
+    ctx: &mut ExecContext<D, P, B>,
+  ) -> Result<()> {
+    let mut row_buf = DataRow::new();
+    for row_index in slice.start..slice.end {
+      ctx.tick(row_index)?;
+      chunk.fill_row(row_index, &mut row_buf);
+      eval_correlated_plan_li_opt(
+        &mut self.plan_li,
+        CorrelatedEvalScope {
+          outer: slice.needs_outer_stack.then_some(&self.outer),
+          parent_outer: self.parent_outer.as_ref(),
+          subquery: &self.subquery,
+          used_byte: &mut *used_byte,
+        },
+        &row_buf,
+        ctx,
+      )
+      .await?;
+      if slice.mode_sync {
+        match &self.mode {
+          CorrelatedMode::Filter(pred) => {
+            if pred.matches_in(&row_buf, ctx)? {
+              out_li.push(row_buf.clone());
+            }
+          }
+          CorrelatedMode::Project(expr_li) => {
+            eval_correlated_project(expr_li, &row_buf, ctx, out_li)?;
+          }
+        }
+      } else {
+        match &self.mode {
+          CorrelatedMode::Filter(pred) => {
+            if eval_row_async(ctx, |ctx| pred.matches_in(&row_buf, ctx)).await? {
+              out_li.push(row_buf.clone());
+            }
+          }
+          CorrelatedMode::Project(expr_li) => {
+            eval_row_async(ctx, |ctx| {
+              eval_correlated_project(expr_li, &row_buf, ctx, out_li)
+            })
+            .await?;
+          }
+        }
+      }
+    }
+    Ok(())
+  }
+
+  /// Releases filtered scalar aggregate entries that are no longer consumed.
+  fn release_filtered_scalar_agg_results(&mut self) {
+    for plan in &mut self.plan_li {
+      let CorrelatedExecMode::HashScalarAgg(agg) = &mut plan.mode else {
+        continue;
+      };
+      release_filtered_scalar_agg(agg);
+    }
   }
 
   pub(crate) async fn next_chunk<D: SqlDialect, P: SysViewHostSpi>(
@@ -1081,13 +1378,13 @@ impl<B: KvClient> CorrelatedSubqueryExec<B> {
       CorrelatedMode::Project(expr_li) => expr_li.iter().all(|expr| !scalar_expr_may_signal(expr)),
     };
     loop {
-      let chunk = match self.prefetch_li.pop_front() {
+      let (chunk, from_prefetch) = match self.prefetch_li.pop_front() {
         Some(chunk) => {
           self.prefetch_byte = self.prefetch_byte.saturating_sub(chunk.byte_len());
-          chunk
+          (chunk, true)
         }
         None => match next_boxed(&mut self.input, ctx).await? {
-          Some(chunk) => chunk,
+          Some(chunk) => (chunk, false),
           None => break,
         },
       };
@@ -1127,48 +1424,87 @@ impl<B: KvClient> CorrelatedSubqueryExec<B> {
           }
           continue;
         }
-        self.prepare_scalar_agg_batch(&chunk, ctx).await?;
         let needs_outer_stack = !self.plan_li.iter().all(
           |plan| matches!(&plan.mode, CorrelatedExecMode::HashScalarAgg(agg) if agg.fast_probe),
         );
-        let mut row_buf = DataRow::new();
-        for row_index in 0..row_cnt {
-          ctx.tick(row_index)?;
-          chunk.fill_row(row_index, &mut row_buf);
-          eval_correlated_plan_li_opt(
-            &mut self.plan_li,
-            needs_outer_stack.then_some(&self.outer),
-            self.parent_outer.as_ref(),
-            &self.subquery,
-            &row_buf,
-            ctx,
-          )
+        let overflow = self
+          .prepare_scalar_agg_batch(&chunk, !from_prefetch, ctx)
           .await?;
-          if mode_sync {
-            match &self.mode {
-              CorrelatedMode::Filter(pred) => {
-                if pred.matches_in(&row_buf, ctx)? {
-                  out_li.push(row_buf.clone());
-                }
-              }
-              CorrelatedMode::Project(expr_li) => {
-                eval_correlated_project(expr_li, &row_buf, ctx, &mut out_li)?;
-              }
+        if overflow {
+          self.release_filtered_scalar_agg_results();
+          let mut start = 0usize;
+          while start < row_cnt {
+            let limit = ctx.work_mem.min(ctx.spill_budget()).max(1);
+            let existing = scalar_agg_total_result_byte(&self.plan_li);
+            let reserved = self.prefetch_byte.saturating_add(chunk.byte_len());
+            let remaining = limit.saturating_sub(reserved.saturating_add(existing));
+            let key_cap = (remaining / 3).max(1);
+            let source_li = [(&chunk, start, row_cnt)];
+            let collected = collect_scalar_agg_keys(
+              &self.plan_li,
+              &self.outer,
+              self.parent_outer.as_ref(),
+              &source_li,
+              key_cap,
+              ctx,
+            )
+            .await?;
+            if collected.overflow && collected.rows_consumed == 0 {
+              return Err(Error::WorkMemExceeded);
             }
-          } else {
-            match &self.mode {
-              CorrelatedMode::Filter(pred) => {
-                if eval_row_async(ctx, |ctx| pred.matches_in(&row_buf, ctx)).await? {
-                  out_li.push(row_buf.clone());
-                }
-              }
-              CorrelatedMode::Project(expr_li) => {
-                eval_row_async(ctx, |ctx| {
-                  eval_correlated_project(expr_li, &row_buf, ctx, &mut out_li)
-                })
-                .await?;
-              }
-            }
+            let end = if collected.overflow {
+              start.saturating_add(collected.rows_consumed).min(row_cnt)
+            } else {
+              row_cnt
+            };
+            self
+              .ensure_scalar_agg_key_sets(
+                collected.sets,
+                false,
+                reserved,
+                collected.byte,
+                ctx,
+              )
+              .await?;
+            let mut used_byte =
+              reserved.saturating_add(scalar_agg_total_result_byte(&self.plan_li));
+            self
+              .eval_correlated_rows(
+                &chunk,
+                CorrelatedRowSlice {
+                  start,
+                  end,
+                  mode_sync,
+                  needs_outer_stack,
+                },
+                &mut used_byte,
+                &mut out_li,
+                ctx,
+              )
+              .await?;
+            self.release_filtered_scalar_agg_results();
+            start = end;
+          }
+        } else {
+          let reserved = self.prefetch_byte.saturating_add(chunk.byte_len());
+          let mut used_byte =
+            reserved.saturating_add(scalar_agg_total_result_byte(&self.plan_li));
+          self
+            .eval_correlated_rows(
+              &chunk,
+              CorrelatedRowSlice {
+                start: 0,
+                end: row_cnt,
+                mode_sync,
+                needs_outer_stack,
+              },
+              &mut used_byte,
+              &mut out_li,
+              ctx,
+            )
+            .await?;
+          if self.prefetch_li.is_empty() {
+            self.release_filtered_scalar_agg_results();
           }
         }
       }

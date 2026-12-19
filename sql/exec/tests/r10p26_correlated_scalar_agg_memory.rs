@@ -478,3 +478,134 @@ fn scalar_agg_filters_group_by_having_and_outer_projection() -> TestResult {
     Ok(())
   })
 }
+
+#[test]
+fn scalar_agg_amplified_outer_keys_stay_within_work_mem() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let outer_cnt = 20_000_i64;
+    let outer_rows: Vec<DataRow> = (0..outer_cnt)
+      .map(|idx| vec![int(idx), int(idx + 1), int(1)])
+      .collect();
+    let inner_rows: Vec<DataRow> = (0..500_i64)
+      .map(|idx| vec![int(100_000 + idx), int(idx), int(1)])
+      .collect();
+    let mut plan = PlanIr::default();
+    let o_scan = push_scan(&mut plan, OUTER_TABLE_ID, 3)?;
+    let sub = push_scalar_agg_sub(
+      &mut plan,
+      &AggShape {
+        func: AggFunc::Count,
+        argc: None,
+        having_lt: None,
+        group_by_keys: false,
+        outer_bias_col: None,
+      },
+    )?;
+    let id_col = plan.push_expr(ExprNode::Column(0), ty(SqlType::Int8))?;
+    let p_start = u32::try_from(plan.project_item_li.len())?;
+    for expr in [id_col, sub] {
+      plan.project_item_li.push(ProjectItem { expr, name_id: 0 });
+    }
+    let p_end = u32::try_from(plan.project_item_li.len())?;
+    plan.root = plan.push_node(PlanNode::Project {
+      input: o_scan,
+      item_li: p_start..p_end,
+    })?;
+    let (mut exec, inner_cnt) = finish_plan(
+      plan,
+      outer_rows,
+      inner_rows,
+      256,
+      17,
+      vec![SqlType::Int8, SqlType::Int8],
+    )?;
+    let rows = drain_exec(&mut exec, 64 * 1024).await?;
+    assert_eq!(rows.len(), outer_cnt as usize);
+    assert_eq!(rows.first(), Some(&vec![int(0), int(0)]));
+    assert_eq!(
+      rows.last(),
+      Some(&vec![int(outer_cnt - 1), int(0)])
+    );
+    assert!(
+      inner_cnt.get() > 1,
+      "amplified outer keys must spill into bounded filtered batches"
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn scalar_agg_reset_after_work_mem_error_clears_partial_batches() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let outer_rows = vec![
+      vec![int(1), int(10), int(1)],
+      vec![int(2), int(10), int(1)],
+      vec![int(3), int(20), int(1)],
+      vec![int(4), OwnedDatum::Null, int(1)],
+    ];
+    let inner_rows = vec![
+      vec![int(10), int(1), int(2)],
+      vec![int(10), int(1), int(3)],
+      vec![int(20), int(1), int(5)],
+    ];
+    let mut plan = PlanIr::default();
+    let o_scan = push_scan(&mut plan, OUTER_TABLE_ID, 3)?;
+    let sub = push_scalar_agg_sub(
+      &mut plan,
+      &AggShape {
+        func: AggFunc::Sum,
+        argc: Some(2),
+        having_lt: None,
+        group_by_keys: false,
+        outer_bias_col: None,
+      },
+    )?;
+    let id_col = plan.push_expr(ExprNode::Column(0), ty(SqlType::Int8))?;
+    let p_start = u32::try_from(plan.project_item_li.len())?;
+    for expr in [id_col, sub] {
+      plan.project_item_li.push(ProjectItem { expr, name_id: 0 });
+    }
+    let p_end = u32::try_from(plan.project_item_li.len())?;
+    plan.root = plan.push_node(PlanNode::Project {
+      input: o_scan,
+      item_li: p_start..p_end,
+    })?;
+    let (mut exec, _) = finish_plan(
+      plan,
+      outer_rows,
+      inner_rows,
+      2,
+      2,
+      vec![SqlType::Int8, SqlType::Numeric],
+    )?;
+    let mut ctx =
+      ExecContext::<PgDialect, NoSysView>::new_in(TimeoutBudget::empty()).with_work_mem(32);
+    let err = loop {
+      match exec.next_chunk(&mut ctx).await {
+        Ok(Some(_)) => continue,
+        Ok(None) => panic!("expected work_mem error"),
+        Err(err) => break err,
+      }
+    };
+    assert!(
+      matches!(err, ExecError::WorkMemExceeded),
+      "unexpected error: {err:?}"
+    );
+    exec.reset()?;
+    let rows = drain_exec(&mut exec, 1 << 20).await?;
+    assert_eq!(
+      rows,
+      vec![
+        vec![int(1), sum_num(5)],
+        vec![int(2), sum_num(5)],
+        vec![int(3), sum_num(5)],
+        vec![int(4), OwnedDatum::Null],
+      ]
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
