@@ -53,6 +53,12 @@ impl Fixture {
             ("n", SqlType::Numeric),
           ],
         ),
+        table(
+          SchemaId::new(1),
+          TableId::new(4),
+          "bp",
+          &[("c", SqlType::Bpchar)],
+        ),
       ],
     }
   }
@@ -155,6 +161,39 @@ fn symmetric_between_expands_both_bound_orders() {
   for arm in [left, right] {
     assert!(matches!(plan.expr_node_li[arm.index()], ExprNode::And(..)));
   }
+}
+
+#[test]
+fn bpchar_comparison_trims_trailing_spaces() {
+  let fixture = Fixture::new();
+  let stmt = query(
+    vec![item(column("c"))],
+    "bp",
+    Some(Box::new(IrExpr::Binary {
+      op: BinaryOp::Eq,
+      left: Box::new(column("c")),
+      right: Box::new(IrExpr::Text("x".into())),
+    })),
+    Vec::new(),
+    None,
+  );
+  let plan = bind::<PgDialect>(&fixture, OFFLINE_DB_NAME, &stmt).expect("bind");
+  let pred = plan.node_li.iter().find_map(|node| match node {
+    PlanNode::Filter { pred, .. } => Some(*pred),
+    _ => None,
+  });
+  let Some(pred) = pred else {
+    panic!("missing filter");
+  };
+  let ExprNode::Binary { op, left, right } = plan.expr_node_li[pred.index()].clone() else {
+    panic!("filter must be a binary comparison");
+  };
+  assert_eq!(op, PlanBinaryOp::Eq);
+  assert!(
+    matches!(plan.expr_node_li[left.index()], ExprNode::FuncCall { id, .. } if id == anydb_expr::FuncId::Rtrim),
+    "bpchar operand must be right-trimmed before comparison"
+  );
+  let _ = right;
 }
 
 #[test]

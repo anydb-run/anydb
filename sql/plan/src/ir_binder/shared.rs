@@ -10,7 +10,7 @@ use core::ops::Range;
 
 use anydb_base::{ColId, ScopeId, SqlType, TableId};
 use anydb_catalog::ConstraintMeta;
-use anydb_expr::{BinaryOp as PlanBinaryOp, CastContext, ExprId, ExprNode, can_cast};
+use anydb_expr::{BinaryOp as PlanBinaryOp, CastContext, ExprId, ExprNode, FuncId, can_cast};
 use anydb_sql_dialect::SqlDialect;
 
 use crate::{
@@ -287,7 +287,40 @@ pub fn emit_bool_binary(
   left: ExprId,
   right: ExprId,
 ) -> Result<ExprId> {
+  let left = emit_bpchar_text(emit, left)?;
+  let right = emit_bpchar_text(emit, right)?;
   emit.emit_expr(ExprNode::Binary { op, left, right }, BOOL_TY)
+}
+
+/// Trims trailing spaces when a blank-padded `character(n)` value crosses into
+/// a text operation.
+///
+/// PostgreSQL ignores trailing spaces in `bpchar` comparisons and removes them
+/// when casting `character(n)` to another string type. Values keep their
+/// padded storage so plain column output is unchanged.
+pub fn emit_bpchar_text(emit: &mut impl ExprEmitter, id: ExprId) -> Result<ExprId> {
+  if emit.plan_mut().expr_ty(id).sql_type != SqlType::Bpchar {
+    return Ok(id);
+  }
+  let arg_li = {
+    let plan = emit.plan_mut();
+    let start = plan.mark_expr_arg();
+    plan.push_expr_arg(id)?;
+    plan.expr_arg_range_tail(start)?
+  };
+  let ty = ExprTy {
+    sql_type: SqlType::Text,
+    nullable: true,
+  };
+  let out = emit.emit_expr(
+    ExprNode::FuncCall {
+      id: FuncId::Rtrim,
+      arg_li,
+    },
+    ty,
+  )?;
+  emit.plan_mut().set_func_name(out, FuncId::Rtrim.sql_name())?;
+  Ok(out)
 }
 
 /// Emits `left AND right`.

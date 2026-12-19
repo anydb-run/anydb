@@ -279,8 +279,32 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
         let target = match op {
           BinaryOp::Concat => SqlType::Text,
           BinaryOp::And | BinaryOp::Or => SqlType::Bool,
+          _ if left_ty.sql_type == SqlType::Bpchar || right_ty.sql_type == SqlType::Bpchar => {
+            SqlType::Text
+          }
           _ => common_numeric_type(left_ty.sql_type, right_ty.sql_type),
         };
+        if matches!(
+          op,
+          BinaryOp::Eq
+            | BinaryOp::NotEq
+            | BinaryOp::Lt
+            | BinaryOp::LtEq
+            | BinaryOp::Gt
+            | BinaryOp::GtEq
+            | BinaryOp::IsDistinctFrom
+            | BinaryOp::IsNotDistinctFrom
+            | BinaryOp::Concat
+        ) {
+          if left_ty.sql_type == SqlType::Bpchar {
+            left = emit_bpchar_text(self, left)?;
+            left_ty.sql_type = SqlType::Text;
+          }
+          if right_ty.sql_type == SqlType::Bpchar {
+            right = emit_bpchar_text(self, right)?;
+            right_ty.sql_type = SqlType::Text;
+          }
+        }
         (left, left_ty) = self.coerce_operand(left, left_ty, target)?;
         (right, right_ty) = self.coerce_operand(right, right_ty, target)?;
         let nullable = left_ty.nullable || right_ty.nullable;
@@ -343,7 +367,8 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
           });
           return Ok(StepNext::Child(pattern, depth));
         };
-        let right = val.0;
+        let left = emit_bpchar_text(self, left)?;
+        let right = emit_bpchar_text(self, val.0)?;
         let bool_ty = ExprTy {
           sql_type: SqlType::Bool,
           nullable: true,
@@ -368,11 +393,24 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
         Ok(StepNext::Done(val))
       }
       BindExprFrame::Cast { to } => {
-        let (arg, arg_ty) = val;
+        let (mut arg, arg_ty) = val;
         if D::KIND == EngineKind::MariaDb
           && let Some(res) = self.lower_mariadb_bytes_cast(arg, arg_ty.sql_type, to)?
         {
           return Ok(StepNext::Done(res));
+        }
+        if arg_ty.sql_type == SqlType::Bpchar
+          && matches!(
+            to,
+            SqlType::Text
+              | SqlType::Varchar
+              | SqlType::Char
+              | SqlType::Name
+              | SqlType::Cstring
+              | SqlType::Clob
+          )
+        {
+          arg = emit_bpchar_text(self, arg)?;
         }
         let ty = ExprTy {
           sql_type: to,
@@ -531,18 +569,7 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
         CaseStage::WhenCond(idx) => {
           let cond = match case.operand_id {
             Some(lhs) => {
-              let bool_ty = ExprTy {
-                sql_type: SqlType::Bool,
-                nullable: true,
-              };
-              self.plan.push_expr(
-                ExprNode::Binary {
-                  op: PlanBinaryOp::Eq,
-                  left: lhs,
-                  right: val.0,
-                },
-                bool_ty,
-              )?
+              emit_bool_binary(self, PlanBinaryOp::Eq, lhs, val.0)?
             }
             None => val.0,
           };

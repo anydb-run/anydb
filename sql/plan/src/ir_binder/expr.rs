@@ -214,6 +214,21 @@ impl<'c, C: CatalogView, D: SqlDialect, S: SysCatalogProvider> IrBinder<'c, C, D
       sql_type: target,
       nullable: ty.nullable,
     };
+    let expr = if ty.sql_type == SqlType::Bpchar
+      && matches!(
+        target,
+        SqlType::Text
+          | SqlType::Varchar
+          | SqlType::Char
+          | SqlType::Name
+          | SqlType::Cstring
+          | SqlType::Clob
+      )
+    {
+      emit_bpchar_text(self, expr)?
+    } else {
+      expr
+    };
     let id = self.plan.push_expr(
       ExprNode::Cast {
         arg: expr,
