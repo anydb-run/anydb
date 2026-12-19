@@ -248,6 +248,11 @@ impl TiKvClient {
           },
         )
         .await?;
+      // Clamp progress to the range that was actually sent to TiKV. A region
+      // merge widens `effective_meta` beyond the stale cached range, and
+      // following the merged boundary would silently skip the expanded part.
+      let sent_start = region_lower.clone().max(effective_meta.start_key.clone());
+      let sent_end = clamp_region_end(&effective_meta.end_key, &upper);
       // Verify the returned region still covers the requested boundary before
       // any response is merged. A descending scan follows the upper bound; an
       // ascending scan follows its lower bound. Using `contains` for a
@@ -308,8 +313,6 @@ impl TiKvClient {
       // would keep replaying one slow sample into the window.
       record_window(&window, response_rtt(resp.exec_detail_v2.as_deref()));
       drop(permit);
-      let has_more_region = !effective_meta.end_key.is_empty()
-        && (task.range.end.is_empty() || effective_meta.end_key < task.range.end);
       if desc {
         // TiKV reports the covered prefix; the next page starts at its start.
         let Some(range) = resp
@@ -318,38 +321,48 @@ impl TiKvClient {
         else {
           // No page boundary: continue into the previous region when the task
           // spans a split or several regions.
-          let lower = effective_meta.start_key.clone();
+          let lower = sent_start;
           if lower.as_slice() > task.range.start.as_slice() && lower.as_slice() < cursor.as_slice()
           {
             cursor = lower;
+            round = RequestRound::new(req.budget, self.abort());
             continue;
           }
           break;
         };
-        if range.start <= region_lower {
-          if region_lower.as_slice() <= task.range.start.as_slice() {
+        let range_start = range.start.max(sent_start.clone());
+        if range_start <= sent_start {
+          if sent_start.as_slice() <= task.range.start.as_slice() {
             break;
           }
-          cursor = region_lower;
+          cursor = sent_start;
+          round = RequestRound::new(req.budget, self.abort());
           continue;
         }
-        cursor = range.start;
+        cursor = range_start;
+        round = RequestRound::new(req.budget, self.abort());
         ramp.grow();
         continue;
       }
-      match resp.range {
-        Some(range)
-          if ramp.size() != 0
-            && range.end > cursor
-            && (task.range.end.is_empty() || range.end < task.range.end) =>
-        {
-          cursor = range.end;
+      let page_end = resp
+        .range
+        .filter(|range| ramp.size() != 0 && range.end > cursor)
+        .map(|range| range.end.min(sent_end.clone()))
+        .filter(|end| {
+          end.as_slice() > cursor.as_slice()
+            && (task.range.end.is_empty() || end.as_slice() < task.range.end.as_slice())
+        });
+      match page_end {
+        Some(end) => {
+          cursor = end;
+          round = RequestRound::new(req.budget, self.abort());
           // Grow the page size geometrically so a long range converges in
           // `O(log n)` round trips instead of `O(n / min_size)`.
           ramp.grow();
         }
-        _ if has_more_region && effective_meta.end_key > cursor => {
-          cursor = effective_meta.end_key.clone();
+        _ if sent_end > cursor && (task.range.end.is_empty() || sent_end < task.range.end) => {
+          cursor = sent_end;
+          round = RequestRound::new(req.budget, self.abort());
         }
         _ => break,
       }
@@ -454,6 +467,8 @@ impl TiKvClient {
           },
         )
         .await?;
+      let sent_start = region_lower.clone().max(effective_meta.start_key.clone());
+      let sent_end = clamp_region_end(&effective_meta.end_key, &region_end);
       // Validate coverage before touching the output or decoding rows. A split
       // can move the requested boundary into the right sibling while the cache
       // still points at the stale left half; evict it and route the page again.
@@ -510,11 +525,10 @@ impl TiKvClient {
       if desc {
         // The stream resumes from the lowest key this page covered.
         let next_upper = match resp.range.filter(|range| range.end > range.start) {
-          Some(range) if range.start.as_slice() < cursor.as_slice() => range.start,
-          _ => effective_meta
-            .start_key
-            .clone()
-            .max(task.range.start.clone()),
+          Some(range) if range.start.as_slice() < cursor.as_slice() => {
+            range.start.max(sent_start)
+          }
+          _ => sent_start,
         };
         out.next_range =
           (next_upper.as_slice() < cursor.as_slice()).then(|| coprocessor::KeyRange {
@@ -525,13 +539,19 @@ impl TiKvClient {
       }
       let covered = resp.range.filter(|range| range.end > range.start);
       out.next_range = match covered {
-        Some(range) if range.end > cursor => Some(range),
+        Some(range) if range.end > cursor => {
+          let end = range.end.min(sent_end.clone());
+          (end > cursor).then_some(coprocessor::KeyRange {
+            start: range.start,
+            end,
+          })
+        }
         // A split may move the requested key into the right sibling before the
         // page starts; report the region end as the covered prefix so the
         // stream re-routes instead of dropping the remainder.
-        _ if effective_meta.end_key > cursor => Some(coprocessor::KeyRange {
+        _ if sent_end > cursor => Some(coprocessor::KeyRange {
           start: cursor,
-          end: clamp_region_end(&effective_meta.end_key, &task.range.end),
+          end: sent_end,
         }),
         _ => None,
       };

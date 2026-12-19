@@ -594,6 +594,7 @@ impl TiKvClient {
       }
       let mut region_cursor = cursor.clone();
       loop {
+        let mut progressed = false;
         let taken = u32::try_from(out.len()).unwrap_or(u32::MAX);
         let remaining_limit = req.limit.saturating_sub(taken);
         if remaining_limit == 0 {
@@ -684,6 +685,11 @@ impl TiKvClient {
           page_budget.observe(P::row_byte(&pair.key, &pair.value));
           region_cursor = next_key(&pair.key);
           out.push(P::convert(&self.keyspace, &pair.key, pair.value)?);
+          progressed = true;
+        }
+        if progressed {
+          round = RequestRound::new(req.budget, self.abort());
+          regrouped = 0;
         }
         if retry {
           continue;
@@ -699,6 +705,8 @@ impl TiKvClient {
         break;
       }
       cursor = region_end;
+      round = RequestRound::new(req.budget, self.abort());
+      regrouped = 0;
     }
     Ok(out)
   }
@@ -742,6 +750,7 @@ impl TiKvClient {
         ));
       }
       loop {
+        let mut progressed = false;
         let taken = u32::try_from(out.len()).unwrap_or(u32::MAX);
         let remaining_limit = req.limit.saturating_sub(taken);
         if remaining_limit == 0 {
@@ -834,6 +843,11 @@ impl TiKvClient {
           page_budget.observe(P::row_byte(&pair.key, &pair.value));
           region_upper = pair.key.to_vec();
           out.push(P::convert(&self.keyspace, &pair.key, pair.value)?);
+          progressed = true;
+        }
+        if progressed {
+          round = RequestRound::new(req.budget, self.abort());
+          regrouped = 0;
         }
         if retry {
           continue;
@@ -846,6 +860,8 @@ impl TiKvClient {
         }
       }
       upper = region_lower;
+      round = RequestRound::new(req.budget, self.abort());
+      regrouped = 0;
     }
     Ok(out)
   }
