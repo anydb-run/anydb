@@ -200,6 +200,21 @@ pub trait KvClient: KvIdentity + KvTxnRpc {
   /// Scans one range.
   fn scan(&self, req: ScanReq) -> impl Future<Output = KvResult<PairLi>>;
 
+  /// Scans several ranges at the same snapshot, preserving input order.
+  ///
+  /// The default implementation issues one scan per range so backends that
+  /// cannot batch range probes keep their existing request and error
+  /// semantics.
+  fn scan_multi(&self, req_li: Vec<ScanReq>) -> impl Future<Output = KvResult<Vec<PairLi>>> {
+    async move {
+      let mut out_li = Vec::with_capacity(req_li.len());
+      for req in req_li {
+        out_li.push(self.scan(req).await?);
+      }
+      Ok(out_li)
+    }
+  }
+
   /// Scans one range in descending key order.
   fn scan_reverse(&self, req: ScanReq) -> impl Future<Output = KvResult<PairLi>>;
 

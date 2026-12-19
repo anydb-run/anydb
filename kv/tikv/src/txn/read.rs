@@ -4,15 +4,12 @@ use core::cmp::Ordering;
 use std::{collections::VecDeque, time::Instant};
 
 use anydb_base::next_key;
-use anydb_grpc::sched::OLTP_GROUP;
 use hipstr::LocalHipStr;
-use hio::try_spawn_local_in;
 
 use super::{MutOp, MutationEntry, TiKvTxn};
 use crate::{
   backend::{BufferGetReq, GetReq, KvClient, ScanRange, ScanReq},
-  error::{KvError, KvResult},
-  join::JoinGuard,
+  error::KvResult,
 };
 
 /// One scanned key/value pair.
@@ -30,9 +27,6 @@ const LOCAL_WINDOW_MAX: usize = 1_024;
 const LOCAL_WINDOW_BYTE: usize = 1 << 20;
 /// Largest remote row page fetched during one merge.
 const REMOTE_PAGE_MAX: u32 = 1_024;
-/// Concurrent region scans issued for one multi-range request wave.
-const SCAN_BATCH_CONCURRENCY: usize = 32;
-
 /// One local mutation before flushed values are resolved.
 enum LocalRaw {
   /// Persisted key whose value is read from the KV write buffer.
@@ -550,11 +544,7 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
   /// scans, so partial primary-key probes stop waiting for one round trip
   /// per outer key. Ranges overlapped by buffered or flushed writes keep the
   /// sequential merge path so their local mutations stay visible.
-  pub async fn scan_multi(
-    &self,
-    range_li: &[ScanRange],
-    limit: u32,
-  ) -> KvResult<Vec<PairLi>> {
+  pub async fn scan_multi(&self, range_li: &[ScanRange], limit: u32) -> KvResult<Vec<PairLi>> {
     if range_li.is_empty() {
       return Ok(Vec::new());
     }
@@ -573,35 +563,11 @@ impl<C: KvClient + Clone + 'static> TiKvTxn<C> {
       }
       return Ok(out_li);
     }
-    let mut out_li: Vec<PairLi> = vec![Vec::new(); range_li.len()];
-    for (wave_idx, wave) in range_li.chunks(SCAN_BATCH_CONCURRENCY).enumerate() {
-      let mut result_li = Vec::with_capacity(wave.len());
-      let mut handle_li = JoinGuard::<(usize, KvResult<PairLi>)>::new();
-      for (offset, (begin, end)) in wave.iter().enumerate() {
-        let position = wave_idx
-          .saturating_mul(SCAN_BATCH_CONCURRENCY)
-          .saturating_add(offset);
-        let req = self.remote_scan_req(begin, end, limit);
-        let spawn_req = req.clone();
-        let client = self.client.clone();
-        match try_spawn_local_in(OLTP_GROUP, async move {
-          (position, client.scan(spawn_req).await)
-        }) {
-          Ok(handle) => handle_li.push(handle),
-          Err(_) => result_li.push((position, self.client.scan(req).await)),
-        }
-      }
-      while let Some(joined) = handle_li.join_next().await {
-        match joined {
-          Ok(completed) => result_li.push(completed),
-          Err(_) => return Err(KvError::RegionError("scan batch task failed")),
-        }
-      }
-      for (position, result) in result_li {
-        out_li[position] = result?;
-      }
-    }
-    Ok(out_li)
+    let req_li = range_li
+      .iter()
+      .map(|(begin, end)| self.remote_scan_req(begin, end, limit))
+      .collect();
+    self.client.scan_multi(req_li).await
   }
 
   /// Scans one logical range in descending key order at the transaction snapshot.

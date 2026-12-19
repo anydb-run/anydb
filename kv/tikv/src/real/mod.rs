@@ -707,6 +707,10 @@ impl KvClient for TiKvClient {
     TiKvClient::scan(self, req).await
   }
 
+  async fn scan_multi(&self, req_li: Vec<ScanReq>) -> KvResult<Vec<PairLi>> {
+    TiKvClient::scan_multi(self, req_li).await
+  }
+
   async fn scan_reverse(&self, req: ScanReq) -> KvResult<PairLi> {
     TiKvClient::scan_reverse(self, req).await
   }

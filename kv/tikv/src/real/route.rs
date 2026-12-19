@@ -1,8 +1,14 @@
 //! Region routing, KV call plumbing, response decoding and per-store windows.
 
+use core::{
+  future::Future,
+  pin::Pin,
+  task::{Context as TaskContext, Poll},
+};
 use std::{cell::RefCell, rc::Rc, time::Instant};
 
 use anydb_base::{FlowError, TimeoutBudget, precheck, with_budget};
+use anydb_grpc::GrpcError;
 use anydb_kv_proto::{errorpb, kvrpcpb, metapb, tikvpb};
 use anydb_tuple::encode_memcmp;
 use ihash::{HashMap, HashMapExt};
@@ -26,6 +32,7 @@ use crate::{
   lock::ResolvedLockCache,
   region::RegionMeta,
   retry::RetryClass,
+  transport::is_conn_gone,
   txn::{MutOp, MutationEntry, ReadMode},
 };
 
@@ -138,6 +145,62 @@ impl<'a> ReadRoute<'a> {
 }
 
 impl TiKvClient {
+  /// Sends several KV commands to one store in a single multiplexed batch.
+  ///
+  /// Every command future is polled on the calling task before yielding, so
+  /// the store mux coalesces them into one `BatchCommands` frame while each
+  /// command keeps its own response and error.
+  pub(super) async fn kv_call_multi<Resp, Pick>(
+    &self,
+    store_id: u64,
+    cmd_li: Vec<tikvpb::batch_req::Cmd>,
+    pick: Pick,
+    budget: TimeoutBudget,
+  ) -> KvResult<Vec<KvResult<Resp>>>
+  where
+    Resp: Message + Default,
+    Pick: Fn(tikvpb::batch_resp::Cmd) -> Result<Resp, KvError> + Copy,
+  {
+    if cmd_li.is_empty() {
+      return Ok(Vec::new());
+    }
+    let now = Instant::now();
+    if let Some(kind) = budget.expired_kind(now) {
+      return Err(KvError::Timeout(kind));
+    }
+    let conn = self.transport.store_conn_within(store_id, budget).await?;
+    if !conn.mux.is_usable() {
+      let mut out_li = Vec::with_capacity(cmd_li.len());
+      for cmd in cmd_li {
+        out_li.push(self.kv_call(store_id, cmd, pick, budget).await);
+      }
+      return Ok(out_li);
+    }
+    let mux = Rc::clone(&conn.mux);
+    let client = self.clone();
+    let fut_li = cmd_li.into_iter().map(|cmd| {
+      let mux = Rc::clone(&mux);
+      let client = client.clone();
+      async move {
+        let batch = tikvpb::BatchReq { cmd: Some(cmd) };
+        match mux.submit(batch, budget, now).await {
+          Ok(resp) => match resp.cmd {
+            Some(cmd) => pick(cmd),
+            None => Err(KvError::RegionError("empty batch command response")),
+          },
+          Err(GrpcError::Timeout(kind)) => Err(KvError::Timeout(kind)),
+          Err(error) => {
+            if is_conn_gone(&error) {
+              client.transport.evict_store(store_id);
+            }
+            Err(error.into())
+          }
+        }
+      }
+    });
+    Ok(JoinAll::new(fut_li).await)
+  }
+
   /// Sends one KV command through the target store's `BatchCmdMux`.
   ///
   /// Falls back to a unary call on the pooled channel when the multiplexed
@@ -356,6 +419,58 @@ fn is_kv_hedge_fallback(err: &RegionAttemptError) -> bool {
 /// Rejects a multiplexed response of the wrong kind.
 fn wrong_cmd<T>(_got: &'static str) -> KvResult<T> {
   Err(KvError::RegionError("unexpected batch command response"))
+}
+
+/// Polls every future on the calling task before yielding.
+///
+/// Polling all operands inside one task lets the store mux observe every
+/// command of a batch before its flush task sends the frame.
+struct JoinAll<F: Future> {
+  fut_li: Vec<Pin<Box<F>>>,
+  out_li: Vec<Option<Box<F::Output>>>,
+  done_cnt: usize,
+}
+
+impl<F: Future> JoinAll<F> {
+  fn new(fut_li: impl IntoIterator<Item = F>) -> Self {
+    let mut pinned_li = Vec::new();
+    let mut out_li = Vec::new();
+    for fut in fut_li {
+      pinned_li.push(Box::pin(fut));
+      out_li.push(None);
+    }
+    Self {
+      fut_li: pinned_li,
+      out_li,
+      done_cnt: 0,
+    }
+  }
+}
+
+impl<F: Future> Future for JoinAll<F> {
+  type Output = Vec<F::Output>;
+
+  fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+    let this = self.get_mut();
+    for (idx, fut) in this.fut_li.iter_mut().enumerate() {
+      if this.out_li[idx].is_some() {
+        continue;
+      }
+      if let Poll::Ready(out) = fut.as_mut().poll(cx) {
+        this.out_li[idx] = Some(Box::new(out));
+        this.done_cnt = this.done_cnt.saturating_add(1);
+      }
+    }
+    if this.done_cnt < this.out_li.len() {
+      return Poll::Pending;
+    }
+    let out_li = this
+      .out_li
+      .drain(..)
+      .map(|out| *out.expect("join all slot filled"))
+      .collect();
+    Poll::Ready(out_li)
+  }
 }
 
 /// Extracts a `Get` response.
