@@ -25,7 +25,7 @@ mod role;
 mod user;
 mod validate;
 
-use validate::validate_role_limit;
+use validate::{validate_role_limit, validate_role_update};
 use crate::{
   error::{Error, Result},
   key::{
@@ -781,4 +781,3 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
     }
   }
 }
-

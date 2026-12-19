@@ -45,9 +45,7 @@ impl<B: anydb_kv::KvClient + Clone + 'static> TiKvOrgStore<B> {
     };
     let org_row_key = org_key(role.org_id);
     let org = self.active_org_at(role.org_id, start_ts, budget).await?;
-    if old.user_id != role.user_id {
-      return Err(Error::RoleNotAuthorized);
-    }
+    validate_role_update(&old, role)?;
     validate_role_limit(role, Some(&org))?;
     self
       .ensure_admin_role_remains(&org, &old, Some(role), start_ts, budget)
