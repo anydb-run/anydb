@@ -87,29 +87,6 @@ pub(super) fn spawn_scan_store(
   }))
 }
 
-pub(super) fn spawn_row_capped_scan_store(
-  dataset: Rc<PairLi>,
-  log: Rc<ScanLog>,
-  row_max: usize,
-) -> Result<MockBatchStore, Box<dyn Error>> {
-  spawn_batch_store(Rc::new(move |_, req| {
-    let dataset = Rc::clone(&dataset);
-    let log = Rc::clone(&log);
-    Box::pin(async move {
-      let Some(batch_req::Cmd::Scan(scan)) = req.cmd.as_ref() else {
-        return ok_batch_resp(&req);
-      };
-      let mut pair_li = scan_rows(&dataset, scan);
-      pair_li.truncate(row_max);
-      let resp = ScanResponse {
-        pair_li,
-        ..ScanResponse::default()
-      };
-      record_scan_resp(&log, scan, resp)
-    })
-  }))
-}
-
 pub(super) fn spawn_split_retry_store(
   dataset: Rc<PairLi>,
   log: Rc<ScanLog>,

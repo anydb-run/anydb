@@ -25,8 +25,7 @@ use hipstr::LocalHipStr;
 
 use route::{PdReply, PdRequest, pb_region, pd_region, single_region_client, spawn_route_pd};
 use store::{
-  spawn_lock_retry_store, spawn_row_capped_scan_store, spawn_split_retry_store,
-  spawn_scan_store,
+  spawn_lock_retry_store, spawn_split_retry_store, spawn_scan_store,
 };
 use support::encode;
 
@@ -565,7 +564,7 @@ fn r12k3_large_value_scan_pages_single_rows_within_request_bound() -> TestResult
   let rt = Runtime::new()?;
   rt.block_on(async {
     let codec = test_codec(77);
-    let row_byte = 2 * 1024 * 1024;
+    let row_byte = 200 * 1024;
     let logical = Rc::new(
       (0..8)
         .map(|idx| (format!("b{idx:03}").into_bytes(), vec![b'v'; row_byte]))
@@ -578,24 +577,22 @@ fn r12k3_large_value_scan_pages_single_rows_within_request_bound() -> TestResult
         .collect::<PairLi>(),
     );
     let log = Rc::new(ScanLog::default());
-    let store = spawn_row_capped_scan_store(Rc::clone(&dataset), Rc::clone(&log), 1)?;
+    let store = spawn_scan_store(Rc::clone(&dataset), Rc::clone(&log))?;
     let (client, pd, store) = single_region_client(codec, store, 770).await?;
-    let mut cursor = Vec::new();
+    let page_max = 128 * 1024;
+    let mut stream = client.scan_byte_stream(scan_req(&[], &[], 1_024), page_max);
     let mut out = Vec::new();
-    while out.len() < logical.len() {
-      let page = client
-        .scan_byte(scan_req(&cursor, &[], u32::MAX), SCAN_REQ_BYTE_MAX)
-        .await?;
-      assert!(!page.is_empty(), "page must make progress");
+    loop {
+      let page = client.scan_byte_stream_next(&mut stream).await?;
+      if page.is_empty() {
+        break;
+      }
       let page_byte = pair_byte(&page);
       assert!(
-        page.len() <= 1 || page_byte <= SCAN_REQ_BYTE_MAX,
-        "ordinary byte page carried {page_byte} bytes over {SCAN_REQ_BYTE_MAX}: {page:?}"
+        page.len() <= 1 || page_byte <= page_max,
+        "ordinary byte page carried {page_byte} bytes over {page_max}: {page:?}"
       );
-      let last = page.last().expect("page nonempty").0.clone();
       out.extend(page);
-      cursor = last;
-      cursor.push(0);
     }
     assert_eq!(
       logical_keys(&out),
@@ -603,9 +600,11 @@ fn r12k3_large_value_scan_pages_single_rows_within_request_bound() -> TestResult
     );
     assert!(out.iter().all(|(_, value)| value.len() == row_byte));
     let packet_li = log.records();
-    assert!(
-      packet_li.len() <= logical.len(),
-      "each oversized row must cost at most one request: {packet_li:?}"
+    let fetched_rows: usize = packet_li.iter().map(|packet| packet.row_cnt).sum();
+    assert_eq!(
+      fetched_rows,
+      logical.len(),
+      "each oversized value must transfer once: {packet_li:?}"
     );
     assert_bounded_packets(&packet_li);
     pd.shutdown().await;

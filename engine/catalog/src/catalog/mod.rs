@@ -318,16 +318,27 @@ impl<B: KvClient> Catalog<B> {
     budget: TimeoutBudget,
   ) -> Result<Vec<RawPair>> {
     let mut out = Vec::new();
-    let mut cursor = begin.to_vec();
+    let mut stream = self.backend.scan_byte_stream(
+      ScanReq {
+        begin: begin.to_vec(),
+        end: end.to_vec(),
+        limit: CATALOG_SCAN_PAGE_ROW_MAX,
+        ts,
+        mode: ReadMode::Leader,
+        busy_threshold_ms: 0,
+        not_fill_cache: true,
+        request_source: REQUEST_SOURCE.into(),
+        budget,
+        now: Instant::now(),
+      },
+      CATALOG_SCAN_PAGE_BYTE_MAX,
+    );
     loop {
-      let (pair_li, next) = self
-        .scan_page_at(cursor, end.to_vec(), ts, CATALOG_SCAN_PAGE_ROW_MAX, budget)
-        .await?;
-      out.extend(pair_li);
-      let Some(next) = next else {
+      let pair_li = self.backend.scan_byte_stream_next(&mut stream).await?;
+      if pair_li.is_empty() {
         break;
-      };
-      cursor = next;
+      }
+      out.extend(pair_li);
       if let Some(kind) = budget.expired_kind(Instant::now()) {
         return Err(Error::Kv(KvError::Base(AnydbBaseError::Timeout(kind))));
       }

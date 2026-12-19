@@ -1,12 +1,14 @@
 //! Backend abstraction shared by every KV client implementation.
 
 mod req;
+mod scan_byte;
 
 use core::{future::Future, pin::Pin};
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{AdaptiveWindow, TimeoutBudget};
 pub use req::*;
+use scan_byte::ScanStream;
 
 use crate::{
   cdc::{CdcSource, GrpcCdcSource},
@@ -21,6 +23,13 @@ use crate::{
 
 /// Encoded key/value pair list.
 pub type PairLi = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// Largest number of rows issued by one region scan request.
+///
+/// The caller's `ScanReq::limit` is the logical result size; one region RPC
+/// must stay bounded independently so an unbounded directory request never
+/// asks a single region for billions of slots.
+pub(crate) const SCAN_REQ_ROW_MAX: u32 = 256;
 
 /// One logical half-open scan range.
 pub type ScanRange = (Vec<u8>, Vec<u8>);
@@ -280,6 +289,23 @@ pub trait KvClient: KvIdentity + KvTxnRpc {
       let pair_li = self.scan(req).await?;
       Ok(bound_scan_byte(pair_li, byte_max))
     }
+  }
+
+  /// Opens a stateful byte-bounded ascending scan stream at one snapshot.
+  ///
+  /// Every page consumes cached rows before requesting more, and the stream
+  /// keeps the tail and true continuation cursor of the last fetched chunk.
+  /// Zero `byte_max` disables the byte cap.
+  fn scan_byte_stream(&self, req: ScanReq, byte_max: usize) -> ScanStream {
+    ScanStream::new(req, byte_max)
+  }
+
+  /// Returns the next page of one byte-bounded ascending scan stream.
+  fn scan_byte_stream_next(
+    &self,
+    stream: &mut ScanStream,
+  ) -> impl Future<Output = KvResult<PairLi>> {
+    async move { stream.next_page(self).await }
   }
 
   /// Scans one page of unresolved locks within one region of this keyspace.

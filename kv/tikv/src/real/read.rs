@@ -24,7 +24,9 @@ mod scan;
 
 use scan::ScanOversize;
 use crate::{
-  backend::{BufferGetReq, GetReq, HeartbeatReq, KeyLi, PairLi, ScanReq, ValueLi},
+  backend::{
+    BufferGetReq, GetReq, HeartbeatReq, KeyLi, PairLi, SCAN_REQ_ROW_MAX, ScanReq, ValueLi,
+  },
   copr::CoprBatch,
   error::{KvError, KvResult, LockedKey},
   join::JoinGuard,
@@ -104,12 +106,6 @@ impl ScanProjection for KeyProj {
   }
 }
 
-/// Largest number of rows issued by one region scan request.
-///
-/// The caller's `ScanReq::limit` is the logical result size; one region RPC
-/// must stay bounded independently so an unbounded directory request never
-/// asks a single region for billions of slots.
-pub(super) const SCAN_REQ_ROW_MAX: u32 = 256;
 /// Key and value byte budget observed by one region scan request.
 pub(super) const SCAN_REQ_BYTE_MAX: usize = 1_usize << 20;
 /// gRPC status code for a rejected oversized message.

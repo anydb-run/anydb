@@ -7,7 +7,7 @@ use super::{
   read::{KeyProj, PairProj, ScanProjection, scan_req_limit},
 };
 use crate::{
-  backend::{KeyPage, PairLi, ScanReq},
+  backend::{KeyPage, KvClient, PairLi, ScanReq},
   error::KvResult,
 };
 
@@ -92,12 +92,8 @@ impl TiKvClient {
     if byte_max == 0 {
       return self.scan_mode::<PairProj>(&req, req.mode).await;
     }
-    let mode = req.mode;
-    let (pair_li, _) = scan_byte_chunked::<PairProj, _, _>(req, byte_max, |sub| async move {
-      self.scan_mode::<PairProj>(&sub, mode).await
-    })
-    .await?;
-    Ok(pair_li)
+    let mut stream = self.scan_byte_stream(req, byte_max);
+    self.scan_byte_stream_next(&mut stream).await
   }
 
   /// Scans one ascending range returning keys within count and key byte bounds.
@@ -118,4 +114,3 @@ impl TiKvClient {
     Ok(KeyPage { key_li, has_more })
   }
 }
-
