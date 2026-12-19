@@ -132,6 +132,49 @@ where
               out_ty.clone(),
             ));
           }
+          // Row-level filters such as an uncorrelated IN or an EXISTS must
+          // run before a correlated scalar aggregate collects outer keys.
+          // Otherwise the aggregate computes groups for every scanned row
+          // and only then discards rows the other conjunct would reject.
+          let mut pre_corr_expr_li = Vec::new();
+          let mut scalar_expr_li = Vec::new();
+          for &expr in &corr_expr_li {
+            let scalar_corr = expr_subquery_li(&plan_ref, expr).iter().any(|reference| {
+              reference.kind == SubqueryKind::Scalar
+                && plan_uses_outer(&plan_ref, reference.plan)
+            });
+            if scalar_corr {
+              scalar_expr_li.push(expr);
+            } else {
+              pre_corr_expr_li.push(expr);
+            }
+          }
+          if !pre_corr_expr_li.is_empty() && !scalar_expr_li.is_empty() {
+            let pre_corr_li = self.correlated_subquery_li(&pre_corr_expr_li);
+            let (pre_plan_li, pre_outer) = self.build_correlated_plan_li(&pre_corr_li)?;
+            let mut pre_pred_li = pre_corr_expr_li
+              .iter()
+              .map(|&expr| self.pred(expr))
+              .collect::<Vec<_>>();
+            let pre_pred = match pre_pred_li.len() {
+              0 => return Err(Error::Invalid("correlated filter has no conjunct")),
+              1 => pre_pred_li.remove(0),
+              _ => Predicate::And(pre_pred_li),
+            };
+            let pre_out_ty = child.schema().to_vec();
+            child = PhysExec::<B>::CorrelatedSubquery(Box::new(CorrelatedSubqueryExec::new(
+              CorrelatedSubquerySpec {
+                out_ty: pre_out_ty,
+                input: Box::new(child),
+                mode: CorrelatedMode::Filter(Box::new(pre_pred)),
+                plan_li: pre_plan_li,
+                outer: pre_outer,
+                parent_outer: self.outer_shared.clone(),
+                subquery: Rc::clone(&self.subquery_shared),
+              },
+            )));
+            corr_expr_li = scalar_expr_li;
+          }
           let corr_li = self.correlated_subquery_li(&corr_expr_li);
           let (plan_li, outer) = self.build_correlated_plan_li(&corr_li)?;
           let mut pred_li = corr_expr_li
