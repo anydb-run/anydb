@@ -50,43 +50,19 @@ pub fn clamp_range(range: &KeyRange, scope_id: ScopeId) -> Option<KeyRange> {
 
 /// Orders two lower bounds and returns the tighter endpoint.
 pub fn max_lower(left: KeyBound, right: KeyBound) -> KeyBound {
-  match (left.as_key(), right.as_key()) {
-    (None, _) => right,
-    (_, None) => left,
-    (Some(left_key), Some(right_key)) => {
-      if left_key > right_key {
-        left
-      } else if right_key > left_key {
-        right
-      } else {
-        tighter(left, right)
-      }
-    }
+  if lower_cmp(&left, &right) == Ordering::Less {
+    right
+  } else {
+    left
   }
 }
 
 /// Orders two upper bounds and returns the tighter endpoint.
 pub fn min_upper(left: KeyBound, right: KeyBound) -> KeyBound {
-  match (left.as_key(), right.as_key()) {
-    (None, _) => right,
-    (_, None) => left,
-    (Some(left_key), Some(right_key)) => {
-      if left_key < right_key {
-        left
-      } else if right_key < left_key {
-        right
-      } else {
-        tighter(left, right)
-      }
-    }
-  }
-}
-
-fn tighter(left: KeyBound, right: KeyBound) -> KeyBound {
-  match (left, right) {
-    (KeyBound::Excluded(key), _) | (_, KeyBound::Excluded(key)) => KeyBound::Excluded(key),
-    (KeyBound::Included(key), _) | (_, KeyBound::Included(key)) => KeyBound::Included(key),
-    (KeyBound::Unbounded, _) => KeyBound::Unbounded,
+  if upper_cmp(&left, &right) == Ordering::Greater {
+    right
+  } else {
+    left
   }
 }
 
@@ -1115,7 +1091,7 @@ pub fn normalize(mut range_li: Vec<KeyRange>) -> Vec<KeyRange> {
       continue;
     };
     if overlaps(last, &range) {
-      if upper_extends(&range.end, &last.end) {
+      if upper_cmp(&range.end, &last.end) == Ordering::Greater {
         last.end = range.end;
       }
     } else {
@@ -1165,21 +1141,5 @@ fn overlaps(left: &KeyRange, right: &KeyRange) -> bool {
     | (KeyBound::Included(end), KeyBound::Excluded(begin))
     | (KeyBound::Excluded(end), KeyBound::Included(begin)) => end >= begin,
     (KeyBound::Excluded(end), KeyBound::Excluded(begin)) => end > begin,
-  }
-}
-
-fn upper_extends(candidate: &KeyBound, current: &KeyBound) -> bool {
-  match (candidate.as_key(), current.as_key()) {
-    (None, _) => true,
-    (Some(_), None) => false,
-    (Some(candidate_key), Some(current_key)) => {
-      if candidate_key > current_key {
-        true
-      } else {
-        candidate_key == current_key
-          && matches!(candidate, KeyBound::Included(_))
-          && matches!(current, KeyBound::Excluded(_))
-      }
-    }
   }
 }

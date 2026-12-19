@@ -20,6 +20,7 @@ mod prune_subquery_test;
 mod pushdown_parity;
 mod r10p21_pushdown_test;
 mod r10p24_composite_join_test;
+mod r11p13_keyrange_endpoint_test;
 mod r4d1a_conflict_slot_test;
 mod r4d1a_prune_having_test;
 mod r4d1a_scope_case_test;
