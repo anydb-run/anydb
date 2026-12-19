@@ -1,11 +1,11 @@
 //! Shared fixtures of the DDL integration tests.
 
 use core::{cell::RefCell, fmt};
-use std::io::Error as IoError;
+use std::{cell::Cell, io::Error as IoError, rc::Rc, time::Instant};
 
 use anydb_base::{
-  ColId, DatabaseId, LeaseOwnerId, NodeId, OrgId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType,
-  TableId, TierPolicy, TimeoutBudget,
+  AdaptiveWindow, ColId, DatabaseId, LeaseOwnerId, NodeId, OrgId, OwnedDatum, RoleId, SchemaId,
+  ScopeId, SqlType, TableId, TierPolicy, TimeoutBudget,
 };
 use anydb_catalog::{
   Catalog, ColumnMeta, Error as CatalogError, FIRST_USER_OID, GcLease, ReplicaIdentity, TableMeta,
@@ -17,8 +17,14 @@ use anydb_ddl::{
 };
 use anydb_index::Error as IndexError;
 use anydb_kv::{
-  GcBarrier, GcBound, GcCoordinator, GcLeaseStamp, GcPd, GcState, KvClient, KvError, KvResult,
+  CoprBatch, CoprReq, DestroyReq, GcBarrier, GcBound, GcCoordinator, GcLeaseStamp, GcPd, GcState,
+  GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, KvResult, Route, ScanReq,
   TxnSafePointAdvance,
+  rpc::{
+    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
+    CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
+    PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
+  },
 };
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_store::{Error as StoreError, SqlTxn, SqlTxnCfg};
@@ -103,10 +109,7 @@ pub fn call(abort: &AbortToken) -> DdlCall<'_> {
 }
 
 /// Binds one request to the PD handle that pins history for it.
-pub fn pd_req<'a, 'c, R>(
-  pd: &'a RecordingPd<'c>,
-  req: R,
-) -> SafePointReq<'a, R, RecordingPd<'c>> {
+pub fn pd_req<'a, 'c, R>(pd: &'a RecordingPd<'c>, req: R) -> SafePointReq<'a, R, RecordingPd<'c>> {
   SafePointReq { pd, req }
 }
 
@@ -125,10 +128,7 @@ pub fn test_stamp(keyspace_id: u32) -> GcLeaseStamp {
 }
 
 /// Installs a live `SYS_GC_LEASE` row matching `stamp` on `kv`.
-pub async fn install_gc_lease<B: KvClient + Clone>(
-  kv: &B,
-  stamp: GcLeaseStamp,
-) -> TestResult {
+pub async fn install_gc_lease<B: KvClient + Clone>(kv: &B, stamp: GcLeaseStamp) -> TestResult {
   let catalog = Catalog::new(kv.clone())?;
   let lease = GcLease {
     owner_id: LeaseOwnerId::new(stamp.owner_id),
@@ -356,5 +356,179 @@ impl GcPd for RecordingPd<'_> {
   async fn delete_gc_barrier(&self, keyspace_id: u32, barrier_id: &str) -> KvResult<()> {
     self.del_li.borrow_mut().push(barrier_id.to_owned());
     self.inner.delete_gc_barrier(keyspace_id, barrier_id).await
+  }
+}
+
+/// Client wrapper that aborts the token on the Nth scan call.
+#[derive(Clone)]
+pub struct AbortAfterScan {
+  inner: MockTiKvClient,
+  source: Rc<AbortSource>,
+  remaining: Rc<Cell<u32>>,
+}
+
+impl AbortAfterScan {
+  /// Wraps `inner` so the returned token aborts during scan number `after`.
+  pub fn new(inner: MockTiKvClient, after: u32) -> (Self, AbortToken) {
+    let source = Rc::new(AbortSource::new());
+    let token = source.token();
+    (
+      Self {
+        inner,
+        source,
+        remaining: Rc::new(Cell::new(after)),
+      },
+      token,
+    )
+  }
+}
+
+impl KvIdentity for AbortAfterScan {
+  fn keyspace(&self) -> &KeyspaceCodec {
+    self.inner.keyspace()
+  }
+
+  fn cluster_id(&self) -> u64 {
+    self.inner.cluster_id()
+  }
+}
+
+impl KvTxnRpc for AbortAfterScan {
+  async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
+    self.inner.prewrite(req).await
+  }
+
+  async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
+    self.inner.commit(req).await
+  }
+
+  async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
+    self.inner.rollback(req).await
+  }
+
+  async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
+    self.inner.pessimistic_lock(req).await
+  }
+
+  async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
+    self.inner.pessimistic_rollback(req).await
+  }
+
+  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
+    self.inner.check_secondary_lock(req).await
+  }
+
+  async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
+    self.inner.check_txn_status(req).await
+  }
+
+  async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
+    self.inner.resolve_lock(req).await
+  }
+
+  async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
+    self.inner.heartbeat(req).await
+  }
+
+  async fn flush(&self, req: FlushReq) -> KvResult<()> {
+    self.inner.flush(req).await
+  }
+
+  async fn buffer_get(&self, req: BufferGetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.buffer_get(req).await
+  }
+}
+
+impl KvClient for AbortAfterScan {
+  async fn tso(&self) -> KvResult<u64> {
+    self.inner.tso().await
+  }
+
+  async fn get(&self, req: GetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.get(req).await
+  }
+
+  async fn scan(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
+    let left = self.remaining.get();
+    if left > 0 {
+      self.remaining.set(left - 1);
+      if left == 1 {
+        self.source.abort();
+      }
+    }
+    self.inner.scan(req).await
+  }
+
+  async fn scan_reverse(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
+    self.inner.scan_reverse(req).await
+  }
+
+  async fn get_store_safe_ts(
+    &self,
+    store_id: u64,
+    start: &[u8],
+    end: &[u8],
+    budget: TimeoutBudget,
+    now: Instant,
+  ) -> KvResult<u64> {
+    self
+      .inner
+      .get_store_safe_ts(store_id, start, end, budget, now)
+      .await
+  }
+
+  async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
+    self.inner.coprocessor(req).await
+  }
+
+  async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
+    self.inner.destroy_range(req).await
+  }
+
+  fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
+    self.inner.route(start, end)
+  }
+
+  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
+    self.inner.window(store_id)
+  }
+
+  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
+    self.inner.route_prefix(start, end, max_region)
+  }
+
+  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
+    self.inner.route_suffix(lower, upper, max_region)
+  }
+
+  async fn warm_prefix(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    max_region: usize,
+    budget: TimeoutBudget,
+  ) -> KvResult<()> {
+    self.inner.warm_prefix(start, end, max_region, budget).await
+  }
+
+  async fn warm_suffix(
+    &self,
+    lower: &[u8],
+    upper: &[u8],
+    max_region: usize,
+    budget: TimeoutBudget,
+  ) -> KvResult<()> {
+    self
+      .inner
+      .warm_suffix(lower, upper, max_region, budget)
+      .await
+  }
+
+  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
+    self.inner.region_cnt(key_li)
+  }
+
+  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
+    self.inner.warm_region_cnt(key_li).await
   }
 }

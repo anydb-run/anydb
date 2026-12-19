@@ -15,6 +15,7 @@ mod index;
 mod index_family;
 mod index_merge;
 mod lease_expiry;
+mod r11k7_gc_drain_queues;
 mod r2g;
 mod r3f2;
 mod r6s4_archive_order;

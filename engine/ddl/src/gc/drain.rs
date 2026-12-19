@@ -20,7 +20,6 @@ use anydb_kv::{
   GcBound, GcCoordinator, GcDestroyTask, GcPd, KvClient, KvError, MutationEntry, ReadMode, ScanReq,
 };
 use anydb_kv_proto::kvrpcpb::Assertion;
-use anydb_tuple::TABLE_PREFIX;
 use hio_sync::AbortToken;
 use log::warn;
 
@@ -40,28 +39,102 @@ const GC_SMALL_RANGE_BYTE_MAX: usize = 1 << 20;
 /// Deletions committed by one small-range MVCC batch.
 const GC_DELETE_BATCH: usize = 256;
 /// Exclusive upper bound of one tagged GC task prefix.
-fn prefix_end(prefix: &[u8]) -> Vec<u8> {
-  strinc(prefix).unwrap_or_else(|| vec![TABLE_PREFIX + 1])
+fn prefix_end(prefix: &[u8]) -> Result<Vec<u8>> {
+  strinc(prefix).ok_or(Error::UnsafeRange("GC task prefix has no successor"))
 }
 
-/// Exclusive end of the finalised tasks of one keyspace the bound can retire.
-fn final_scan_end(keyspace_id: u32, bound: GcBound) -> Vec<u8> {
-  let prefix = gc_task_final_keyspace_prefix(keyspace_id);
-  if bound.min() == u64::MAX {
-    prefix_end(&prefix)
-  } else {
-    gc_task_key(keyspace_id, bound.min() + 1, 0, 0)
+/// One durable GC task queue scanned by a drain pass.
+#[derive(Clone, Copy)]
+enum GcQueueTag {
+  Final,
+  Quarantine,
+}
+
+impl GcQueueTag {
+  /// Keyspace prefix of this queue.
+  fn prefix(self, keyspace_id: u32) -> Vec<u8> {
+    match self {
+      Self::Final => gc_task_final_keyspace_prefix(keyspace_id),
+      Self::Quarantine => gc_task_quarantine_keyspace_prefix(keyspace_id),
+    }
+  }
+
+  /// Key of one task of this queue dropped at `drop_ts`.
+  fn key(self, keyspace_id: u32, drop_ts: u64) -> Vec<u8> {
+    match self {
+      Self::Final => gc_task_key(keyspace_id, drop_ts, 0, 0),
+      Self::Quarantine => gc_task_quarantine_key(keyspace_id, drop_ts, 0, 0),
+    }
+  }
+
+  /// Exclusive end of one keyspace queue the bound can retire.
+  fn scan_end(self, keyspace_id: u32, bound: GcBound) -> Result<Vec<u8>> {
+    if bound.min() == u64::MAX {
+      prefix_end(&self.prefix(keyspace_id))
+    } else {
+      Ok(self.key(keyspace_id, bound.min() + 1))
+    }
+  }
+
+  /// Classifies one scanned row, rejecting or preserving invalid rows by queue.
+  fn classify(self, keyspace_id: u32, raw: &[u8]) -> QueueRow {
+    let task = match GcTask::decode(raw) {
+      Ok(task) => task,
+      Err(err) => {
+        return match self {
+          Self::Final => {
+            warn!("quarantining malformed SYS_GC_TASK row: {err}");
+            QueueRow::Poison
+          }
+          Self::Quarantine => {
+            warn!("leaving malformed quarantined SYS_GC_TASK row for manual repair: {err}");
+            QueueRow::Leave
+          }
+        };
+      }
+    };
+    if matches!(self, Self::Quarantine) && !task.is_finalised() {
+      warn!("leaving unfinalised quarantined SYS_GC_TASK row untouched");
+      return QueueRow::Leave;
+    }
+    if task.keyspace_id != keyspace_id {
+      return match self {
+        Self::Final => {
+          warn!("quarantining SYS_GC_TASK row stored under a foreign keyspace");
+          QueueRow::Poison
+        }
+        Self::Quarantine => {
+          warn!("leaving quarantined SYS_GC_TASK row stored under a foreign keyspace");
+          QueueRow::Leave
+        }
+      };
+    }
+    if let Err(err) = validate_task(&task) {
+      match self {
+        Self::Final => warn!("quarantining invalid SYS_GC_TASK row: {err}"),
+        Self::Quarantine => {
+          warn!("leaving invalid quarantined SYS_GC_TASK row for manual repair: {err}");
+        }
+      }
+      return self.invalid_row();
+    }
+    QueueRow::Task(task)
+  }
+
+  /// Outcome of an invalid row: live rows are removed, quarantined rows kept.
+  fn invalid_row(self) -> QueueRow {
+    match self {
+      Self::Final => QueueRow::Poison,
+      Self::Quarantine => QueueRow::Leave,
+    }
   }
 }
 
-/// Exclusive end of the quarantined tasks of one keyspace the bound can retry.
-fn quarantine_scan_end(keyspace_id: u32, bound: GcBound) -> Vec<u8> {
-  let prefix = gc_task_quarantine_keyspace_prefix(keyspace_id);
-  if bound.min() == u64::MAX {
-    prefix_end(&prefix)
-  } else {
-    gc_task_quarantine_key(keyspace_id, bound.min() + 1, 0, 0)
-  }
+/// Classification of one scanned GC task row.
+enum QueueRow {
+  Task(GcTask),
+  Poison,
+  Leave,
 }
 
 /// Shared state of one routed drain pass over a keyspace segment.
@@ -73,6 +146,28 @@ struct DrainCtx<'a, B: KvClient> {
   ts: u64,
   budget: TimeoutBudget,
   abort: &'a AbortToken,
+}
+
+impl<B: KvClient> DrainCtx<'_, B> {
+  /// Snapshots one page of a GC task range.
+  async fn scan(&self, begin: Vec<u8>, end: Vec<u8>) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    self
+      .backend
+      .scan(ScanReq {
+        begin,
+        end,
+        limit: GC_TASK_PAGE,
+        ts: self.ts,
+        mode: ReadMode::Leader,
+        busy_threshold_ms: 0,
+        not_fill_cache: true,
+        request_source: crate::INTERNAL_DDL_SOURCE,
+        budget: self.budget,
+        now: Instant::now(),
+      })
+      .await
+      .map_err(Error::from)
+  }
 }
 
 impl GcQueue {
@@ -139,13 +234,7 @@ impl GcQueue {
     } = run;
     // Only the core that holds `SYS_GC_LEASE` may destroy ranges; a follower
     // reaching this path is a stale scheduler and must not touch data.
-    Self::verify_stamp(
-      backend,
-      backend.keyspace().id().get(),
-      stamp,
-      budget,
-    )
-    .await?;
+    Self::verify_stamp(backend, backend.keyspace().id().get(), stamp, budget).await?;
     self.last_safe_point = self.last_safe_point.max(safe_point.gc_safe_point);
     let scan_keyspace = backend.keyspace().id().get();
     let ts = backend.tso().await?;
@@ -187,11 +276,12 @@ impl GcQueue {
       if bound.min() == 0 {
         continue;
       }
-      done = done.saturating_add(self.drain_final_ks(&ctx, keyspace_id, bound).await?);
-      if abort.is_aborted() {
-        break;
+      for tag in [GcQueueTag::Final, GcQueueTag::Quarantine] {
+        done = done.saturating_add(self.drain_queue_ks(&ctx, tag, keyspace_id, bound).await?);
+        if abort.is_aborted() {
+          break;
+        }
       }
-      done = done.saturating_add(self.drain_quarantine_ks(&ctx, keyspace_id, bound).await?);
     }
     Ok(done)
   }
@@ -202,22 +292,8 @@ impl GcQueue {
     keyspace_id: u32,
   ) -> Result<Vec<(Vec<u8>, GcTask)>> {
     let begin = gc_task_open_keyspace_prefix(keyspace_id);
-    let end = prefix_end(&begin);
-    let pair_li = ctx
-      .backend
-      .scan(ScanReq {
-        begin,
-        end,
-        limit: GC_TASK_PAGE,
-        ts: ctx.ts,
-        mode: ReadMode::Leader,
-        busy_threshold_ms: 0,
-        not_fill_cache: true,
-        request_source: crate::INTERNAL_DDL_SOURCE,
-        budget: ctx.budget,
-        now: Instant::now(),
-      })
-      .await?;
+    let end = prefix_end(&begin)?;
+    let pair_li = ctx.scan(begin, end).await?;
     let mut out = Vec::new();
     let mut poison_key_li = Vec::new();
     for (key, raw) in pair_li {
@@ -251,36 +327,22 @@ impl GcQueue {
     Ok(out)
   }
 
-  /// Streams the finalised queue of one keyspace up to its safe point.
-  async fn drain_final_ks<B: KvClient>(
+  /// Streams one queue of one keyspace up to its safe point.
+  async fn drain_queue_ks<B: KvClient>(
     &self,
     ctx: &DrainCtx<'_, B>,
+    tag: GcQueueTag,
     keyspace_id: u32,
     bound: GcBound,
   ) -> Result<usize> {
-    let begin = gc_task_final_keyspace_prefix(keyspace_id);
-    let end = final_scan_end(keyspace_id, bound);
-    let mut cursor = begin;
+    let end = tag.scan_end(keyspace_id, bound)?;
+    let mut cursor = tag.prefix(keyspace_id);
     let mut done = 0_usize;
     loop {
       if ctx.abort.is_aborted() {
         break;
       }
-      let pair_li = ctx
-        .backend
-        .scan(ScanReq {
-          begin: cursor.clone(),
-          end: end.clone(),
-          limit: GC_TASK_PAGE,
-          ts: ctx.ts,
-          mode: ReadMode::Leader,
-          busy_threshold_ms: 0,
-          not_fill_cache: true,
-          request_source: crate::INTERNAL_DDL_SOURCE,
-          budget: ctx.budget,
-          now: Instant::now(),
-        })
-        .await?;
+      let pair_li = ctx.scan(cursor.clone(), end.clone()).await?;
       let Some(last) = pair_li.last().map(|(key, _)| key.clone()) else {
         break;
       };
@@ -290,98 +352,22 @@ impl GcQueue {
         if ctx.abort.is_aborted() {
           break;
         }
-        let task = match GcTask::decode(&raw) {
-          Ok(task) => task,
-          Err(err) => {
-            warn!("quarantining malformed SYS_GC_TASK row: {err}");
-            poison_key_li.push(key);
-            continue;
+        match tag.classify(keyspace_id, &raw) {
+          QueueRow::Task(task) => {
+            let retired = match tag {
+              GcQueueTag::Final => self.handle_final_task(ctx, &task, bound, &key).await?,
+              GcQueueTag::Quarantine => {
+                self.handle_quarantine_task(ctx, &task, bound, &key).await?
+              }
+            };
+            done = done.saturating_add(retired);
           }
-        };
-        if task.keyspace_id != keyspace_id {
-          warn!("quarantining SYS_GC_TASK row stored under a foreign keyspace");
-          poison_key_li.push(key);
-          continue;
+          QueueRow::Poison => poison_key_li.push(key),
+          QueueRow::Leave => {}
         }
-        if let Err(err) = validate_task(&task) {
-          warn!("quarantining invalid SYS_GC_TASK row: {err}");
-          poison_key_li.push(key);
-          continue;
-        }
-        done = done.saturating_add(self.handle_final_task(ctx, &task, bound, &key).await?);
       }
       if !poison_key_li.is_empty() && !ctx.abort.is_aborted() {
         Self::delete_task_li(ctx.backend, poison_key_li, ctx.budget).await?;
-      }
-      if ctx.abort.is_aborted() || !full_page {
-        break;
-      }
-      cursor = next_key(&last);
-      if cursor >= end {
-        break;
-      }
-    }
-    Ok(done)
-  }
-
-  /// Retries the quarantined queue of one keyspace up to its safe point.
-  async fn drain_quarantine_ks<B: KvClient>(
-    &self,
-    ctx: &DrainCtx<'_, B>,
-    keyspace_id: u32,
-    bound: GcBound,
-  ) -> Result<usize> {
-    let begin = gc_task_quarantine_keyspace_prefix(keyspace_id);
-    let end = quarantine_scan_end(keyspace_id, bound);
-    let mut cursor = begin;
-    let mut done = 0_usize;
-    loop {
-      if ctx.abort.is_aborted() {
-        break;
-      }
-      let pair_li = ctx
-        .backend
-        .scan(ScanReq {
-          begin: cursor.clone(),
-          end: end.clone(),
-          limit: GC_TASK_PAGE,
-          ts: ctx.ts,
-          mode: ReadMode::Leader,
-          busy_threshold_ms: 0,
-          not_fill_cache: true,
-          request_source: crate::INTERNAL_DDL_SOURCE,
-          budget: ctx.budget,
-          now: Instant::now(),
-        })
-        .await?;
-      let Some(last) = pair_li.last().map(|(key, _)| key.clone()) else {
-        break;
-      };
-      let full_page = pair_li.len() == GC_TASK_PAGE as usize;
-      for (key, raw) in pair_li {
-        if ctx.abort.is_aborted() {
-          break;
-        }
-        let task = match GcTask::decode(&raw) {
-          Ok(task) if task.is_finalised() => task,
-          Ok(_) => {
-            warn!("leaving unfinalised quarantined SYS_GC_TASK row untouched");
-            continue;
-          }
-          Err(err) => {
-            warn!("leaving malformed quarantined SYS_GC_TASK row for manual repair: {err}");
-            continue;
-          }
-        };
-        if task.keyspace_id != keyspace_id {
-          warn!("leaving quarantined SYS_GC_TASK row stored under a foreign keyspace");
-          continue;
-        }
-        if let Err(err) = validate_task(&task) {
-          warn!("leaving invalid quarantined SYS_GC_TASK row for manual repair: {err}");
-          continue;
-        }
-        done = done.saturating_add(self.handle_quarantine_task(ctx, &task, bound, &key).await?);
       }
       if ctx.abort.is_aborted() || !full_page {
         break;
