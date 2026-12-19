@@ -184,6 +184,36 @@ impl TableStore {
       .await
   }
 
+  /// Scans several handle ranges inside the table scope, preserving range order.
+  pub async fn scan_projected_row_range_li<B: KvClient>(
+    &self,
+    txn: &mut SqlTxn<B>,
+    range_li: &[ScanBound<'_>],
+    limit: u32,
+    projection: &[ColId],
+  ) -> Result<Vec<Vec<Vec<OwnedDatum>>>> {
+    let mut span_li = Vec::with_capacity(range_li.len());
+    for range in range_li {
+      span_li.push(self.row_span(range.0, range.1));
+    }
+    let pair_li_li = txn
+      .scan_scoped_multi(
+        (self.meta.phys_table_id, self.meta.scope_id),
+        &span_li,
+        limit,
+      )
+      .await?;
+    let mut out_li = Vec::with_capacity(span_li.len());
+    for pair_li in pair_li_li {
+      let mut row_li = Vec::with_capacity(pair_li.len());
+      for (_, raw) in pair_li {
+        row_li.push(self.decode_projected(&raw, projection)?);
+      }
+      out_li.push(row_li);
+    }
+    Ok(out_li)
+  }
+
   /// Scans a handle range in reverse order, decoding dense projection-order rows.
   pub async fn scan_projected_row_li_reverse<B: KvClient>(
     &self,

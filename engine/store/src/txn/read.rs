@@ -7,7 +7,7 @@ use core::{mem, ops::Bound};
 use std::time::Instant;
 
 use anydb_base::next_key;
-use anydb_kv::{GetReq, KvClient, KvError, ReadMode, ScanReq};
+use anydb_kv::{GetReq, KvClient, KvError, ReadMode, ScanRange, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_tuple::KeyBuf;
 use hipstr::LocalHipStr;
@@ -422,6 +422,28 @@ impl<B: KvClient> SqlTxn<B> {
     }
     let (cap, page) = scan_limit(limit);
     let result = self.scan_retry(begin, end, cap, page, reverse).await;
+    self.settle(result)
+  }
+
+  /// Scans several ranges at one snapshot without interleaving local writes.
+  pub(super) async fn scan_untracked_multi(
+    &mut self,
+    range_li: &[ScanRange],
+    limit: u32,
+  ) -> Result<Vec<Vec<(Vec<u8>, Vec<u8>)>>> {
+    self.guard()?;
+    if self.isolation.is_read_committed()
+      || self.overlay().is_some_and(|overlay| !overlay.is_empty())
+    {
+      let mut out_li = Vec::with_capacity(range_li.len());
+      for (begin, end) in range_li {
+        out_li.push(self.scan_untracked(begin, end, limit, false).await?);
+      }
+      return Ok(out_li);
+    }
+    let (cap, _) = scan_limit(limit);
+    let txn_limit = u32::try_from(cap).unwrap_or(u32::MAX);
+    let result = self.txn.scan_multi(range_li, txn_limit).await.map_err(Error::from);
     self.settle(result)
   }
   async fn scan_retry(

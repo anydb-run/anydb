@@ -131,6 +131,30 @@ impl<B: KvClient> SqlTxn<B> {
     Ok(pair_li)
   }
 
+  /// Scans several `[begin, end)` ranges and tracks each effective SSI interval.
+  pub async fn scan_scoped_multi(
+    &mut self,
+    target: (i64, Option<ScopeId>),
+    range_li: &[anydb_kv::ScanRange],
+    limit: u32,
+  ) -> Result<Vec<PairLi>> {
+    let (phys_table_id, scope_id) = target;
+    let pair_li_li = self.scan_untracked_multi(range_li, limit).await?;
+    if self.isolation.is_serializable() {
+      for ((begin, end), pair_li) in range_li.iter().zip(&pair_li_li) {
+        if !end.is_empty() && begin >= end {
+          continue;
+        }
+        let (eff_begin, eff_end) =
+          effective_scan_bounds(begin, end, limit, false, pair_li);
+        self
+          .track_range_epoch(phys_table_id, scope_id, &eff_begin, &eff_end)
+          .await?;
+      }
+    }
+    Ok(pair_li_li)
+  }
+
   /// Registers the predicate epochs a directly invoked scan depends on.
   ///
   /// `SqlTxn::scan*` callers may not own a `TableStore`, but the range prefix
@@ -361,63 +385,111 @@ impl<B: KvClient> SqlTxn<B> {
       Some(scope) => ssi_scope_range(phys_table_id, Some(scope)).to_kv_bounds(),
       None => ssi_table_range(phys_table_id).to_kv_bounds(),
     };
+    let mut cursor = begin;
+    let mut deleted = 0_usize;
+    loop {
+      let (page_deleted, next) = self
+        .gc_ssi_epoch_page_at(
+          &end,
+          cursor,
+          oldest_active_start_ts,
+        )
+        .await?;
+      deleted += page_deleted;
+      let Some(next) = next else {
+        break;
+      };
+      cursor = next;
+    }
+    Ok(deleted)
+  }
+
+  /// Reclaims at most one page of historical epoch keys and returns the
+  /// deleted count with the cursor of the next page, or `None` at range end.
+  ///
+  /// The scheduler calls this once per budgeted page so one infra tick never
+  /// deletes an unbounded number of epoch keys.
+  pub async fn gc_ssi_epoch_page(
+    &self,
+    phys_table_id: i64,
+    scope_id: Option<ScopeId>,
+    oldest_active_start_ts: Option<u64>,
+    cursor: &[u8],
+  ) -> Result<(usize, Option<Vec<u8>>)> {
+    let (begin, end) = match scope_id {
+      Some(scope) => ssi_scope_range(phys_table_id, Some(scope)).to_kv_bounds(),
+      None => ssi_table_range(phys_table_id).to_kv_bounds(),
+    };
+    let start = if cursor.is_empty() { begin } else { cursor.to_vec() };
+    if !end.is_empty() && start.as_slice() >= end.as_slice() {
+      return Ok((0, None));
+    }
+    self
+      .gc_ssi_epoch_page_at(&end, start, oldest_active_start_ts)
+      .await
+  }
+
+  /// Reclaims one `SSI_GC_PAGE` slice starting at `cursor`.
+  async fn gc_ssi_epoch_page_at(
+    &self,
+    end: &[u8],
+    cursor: Vec<u8>,
+    oldest_active_start_ts: Option<u64>,
+  ) -> Result<(usize, Option<Vec<u8>>)> {
     let source = self
       .request_source
       .clone()
       .unwrap_or_else(|| LocalHipStr::from(SSI_GC_SOURCE));
-    let mut cursor = begin;
-    let mut deleted = 0_usize;
-    loop {
-      let start_ts = self.backend.tso().await?;
-      let watermark_ts = oldest_active_start_ts
-        .filter(|&ts| ts != 0)
-        .map_or(start_ts, |ts| ts.min(start_ts));
-      let pair_li = self
-        .backend
-        .scan(ScanReq {
-          begin: cursor.clone(),
-          end: end.clone(),
-          limit: SSI_GC_PAGE,
-          ts: start_ts,
-          mode: ReadMode::Leader,
-          busy_threshold_ms: 0,
-          not_fill_cache: true,
-          request_source: source.clone(),
-          budget: self.budget,
-          now: Instant::now(),
-        })
-        .await?;
-      let full_page = pair_li.len() == SSI_GC_PAGE as usize;
-      let last_key = pair_li.last().map(|(key, _)| key.clone());
-      if pair_li.is_empty() {
-        break;
-      }
-      let key_li: Vec<Vec<u8>> = pair_li.iter().map(|(key, _)| key.clone()).collect();
-      let watermark_raw_li = self
-        .snapshot_batch_get(&key_li, watermark_ts, ReadMode::Leader)
-        .await?;
-      let historical_li: Vec<Vec<u8>> = pair_li
-        .iter()
-        .zip(watermark_raw_li)
-        .filter(|((_, latest), before)| before.as_deref() == Some(latest.as_slice()))
-        .map(|((key, _), _)| key.clone())
-        .collect();
-      if !historical_li.is_empty() {
-        deleted += self.delete_epoch_batch(historical_li, start_ts).await?;
-      }
-      if !full_page {
-        break;
-      }
-      let Some(last_key) = last_key else {
-        break;
-      };
-      let next = next_key(&last_key);
-      if (!end.is_empty() && next.as_slice() >= end.as_slice()) || next <= cursor {
-        break;
-      }
-      cursor = next;
+    let start_ts = self.backend.tso().await?;
+    let watermark_ts = oldest_active_start_ts
+      .filter(|&ts| ts != 0)
+      .map_or(start_ts, |ts| ts.min(start_ts));
+    let pair_li = self
+      .backend
+      .scan(ScanReq {
+        begin: cursor.clone(),
+        end: end.to_vec(),
+        limit: SSI_GC_PAGE,
+        ts: start_ts,
+        mode: ReadMode::Leader,
+        busy_threshold_ms: 0,
+        not_fill_cache: true,
+        request_source: source,
+        budget: self.budget,
+        now: Instant::now(),
+      })
+      .await?;
+    let full_page = pair_li.len() == SSI_GC_PAGE as usize;
+    let last_key = pair_li.last().map(|(key, _)| key.clone());
+    if pair_li.is_empty() {
+      return Ok((0, None));
     }
-    Ok(deleted)
+    let key_li: Vec<Vec<u8>> = pair_li.iter().map(|(key, _)| key.clone()).collect();
+    let watermark_raw_li = self
+      .snapshot_batch_get(&key_li, watermark_ts, ReadMode::Leader)
+      .await?;
+    let historical_li: Vec<Vec<u8>> = pair_li
+      .iter()
+      .zip(watermark_raw_li)
+      .filter(|((_, latest), before)| before.as_deref() == Some(latest.as_slice()))
+      .map(|((key, _), _)| key.clone())
+      .collect();
+    let deleted = if historical_li.is_empty() {
+      0
+    } else {
+      self.delete_epoch_batch(historical_li, start_ts).await?
+    };
+    if !full_page {
+      return Ok((deleted, None));
+    }
+    let Some(last_key) = last_key else {
+      return Ok((deleted, None));
+    };
+    let next = next_key(&last_key);
+    if (!end.is_empty() && next.as_slice() >= end) || next <= cursor {
+      return Ok((deleted, None));
+    }
+    Ok((deleted, Some(next)))
   }
 
   /// Deletes one historical epoch batch, falling back to per-key deletes when

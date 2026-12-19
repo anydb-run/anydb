@@ -22,6 +22,9 @@ use crate::{
 /// Encoded key/value pair list.
 pub type PairLi = Vec<(Vec<u8>, Vec<u8>)>;
 
+/// One logical half-open scan range.
+pub type ScanRange = (Vec<u8>, Vec<u8>);
+
 /// Keys returned by a key-only scan.
 ///
 /// Keeping a distinct type from [`PairLi`] makes a projected key impossible to

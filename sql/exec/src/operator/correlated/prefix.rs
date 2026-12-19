@@ -303,18 +303,25 @@ impl<B: KvClient> DecorrelatedExists<B> {
               fetched_li.push((idx, row_opt.into_iter().collect()));
             }
           } else {
-            for (step, &idx) in chunk.iter().enumerate() {
-              ctx.tick(step)?;
+            let mut range_li = Vec::with_capacity(chunk.len());
+            for &idx in chunk {
               let (begin, end) = PrefixRange::new(key_li[idx].bytes.as_slice()).into_bound();
-              let row_li = ctx
-                .race(store.scan_projected_row_li(
-                  &mut txn,
-                  (Some(begin.as_slice()), end.as_deref()),
-                  u32::MAX,
-                  projection,
-                ))
-                .await?
-                .map_err(Error::from)?;
+              range_li.push((Some(begin), end));
+            }
+            let bound_li: Vec<_> = range_li
+              .iter()
+              .map(|(begin, end)| (begin.as_deref(), end.as_deref()))
+              .collect();
+            let row_li_li = ctx
+              .race(store.scan_projected_row_range_li(
+                &mut txn,
+                &bound_li,
+                u32::MAX,
+                projection,
+              ))
+              .await?
+              .map_err(Error::from)?;
+            for (&idx, row_li) in chunk.iter().zip(row_li_li) {
               fetched_li.push((idx, row_li));
             }
           }
